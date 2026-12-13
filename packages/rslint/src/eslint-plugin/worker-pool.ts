@@ -40,6 +40,7 @@ import os from 'node:os';
 
 import { CancelFlagPool } from './cancel-flag.js';
 import type {
+  CompactFileLintInput,
   LintFileRequest,
   LintFileResult,
 } from './linter/ecma-language-plugin.js';
@@ -92,6 +93,21 @@ export type LintTask = Omit<LintFileRequest, 'cancelFlag'>;
 
 // ─── Internal types ────────────────────────────────────────────────────
 
+export type WorkerRuleSeed = Pick<LintTask, 'configKey' | 'cwd' | 'rules'>;
+
+export type WorkerTask = {
+  kind: 'task';
+  taskId: number;
+  cancelSlot: number;
+} & (
+  | { request: LintTask; contextId?: undefined }
+  | {
+      request: CompactFileLintInput;
+      contextId: string;
+      registerContext?: WorkerRuleSeed;
+    }
+);
+
 interface WorkerSlot {
   id: number;
   worker: Worker;
@@ -125,6 +141,8 @@ interface WorkerSlot {
    *  postMessage), before its async 'exit' event fires. */
   condemnedAtWave?: number;
   typeSessions: Set<string>;
+  /** The last native rule plan successfully sent to this worker. */
+  ruleContextId?: string;
   /** Persistent synchronous type-service channel owned by this worker. */
   typeBridge?: HostTypeBridge;
   /** Optional leased shared-memory RPC slot for direct Worker↔Go queries. */
@@ -243,6 +261,7 @@ async function terminateWorker(worker: Worker): Promise<number> {
  */
 interface QueuedTask {
   task: LintTask;
+  ruleContextId?: string;
   taskId: number;
   cancelSlot: number;
   resolve: (r: LintFileResult) => void;
@@ -874,6 +893,16 @@ function desiredAdaptiveWorkers(totalDemand: number): number {
   return DEFAULT_MAX_WORKERS;
 }
 
+// The native host can pass a Go-owned rule identity. Keep this entry point
+// internal to the package and off the public WorkerPool prototype.
+export let enqueueLintBatch: (
+  pool: WorkerPool,
+  tasks: LintTask[],
+  ruleContextId: string | undefined,
+  onTaskDispatched?: (taskId: number) => void,
+  typeServices?: WorkerTypeTransport,
+) => Promise<LintFileResult[]>;
+
 export class WorkerPool {
   private readonly opts: Required<Omit<WorkerPoolOptions, 'onLog'>> & {
     onLog?: WorkerPoolOptions['onLog'];
@@ -1138,145 +1167,166 @@ export class WorkerPool {
     onTaskDispatched?: (taskId: number) => void,
     typeServices?: WorkerTypeTransport,
   ): Promise<LintFileResult[]> {
-    if (this.closed) throw new Error('WorkerPool: closed');
-    if (this.opts.workerCount === 0) {
-      // Empty pool: should not normally be invoked (Go side has no compat
-      // rules to batch when entries=[]), but tolerate it gracefully so a
-      // misconfigured caller doesn't crash. Each task gets a fully
-      // populated empty result so downstream merge code is unchanged.
-      return tasks.map((t) => ({
-        filePath: t.filePath,
-        diagnostics: [],
-        fixes: [],
-        suggestionsCount: 0,
-        cancelled: false,
-      }));
-    }
-    if (this.workers.length === 0)
-      throw new Error('WorkerPool: not initialized');
-
-    let hadBusyPoolBeforeEnqueue = false;
-    if (this.adaptiveGrowth) {
-      let availableIdleSlots = 0;
-      for (const s of this.workers) {
-        if (s.ready && !this.hasUncancelledInflight(s)) availableIdleSlots++;
-      }
-      hadBusyPoolBeforeEnqueue =
-        (this.workers.some((s) => s.ready) || this.pendingQueue.length > 0) &&
-        this.pendingQueue.length >= availableIdleSlots;
-      if (
-        !hadBusyPoolBeforeEnqueue &&
-        tasks.length > 0 &&
-        !this.closed &&
-        (this.congestedBatchArrivals > 0 ||
-          this.congestionTracker.hasState ||
-          this.activeWaveCounts.size === 0)
-      ) {
-        this.resetCongestionEpoch();
-      }
-    }
-    const epochAtEnqueue = this.congestionEpoch;
-
-    // Enqueue every task synchronously (no awaits before this loop
-    // finishes — `onTaskDispatched` runs in caller order so the
-    // VS Code extension's reqId→taskId map stays consistent with the
-    // input array). `cancelTask` works against in-queue entries too,
-    // so callers can cancel before the task ever hits a worker.
-    const candidateWave = ++this.nextWaveId;
-    let enqueuedUncancelled = 0;
-    const promises = tasks.map(
-      async (task) =>
-        new Promise<LintFileResult>((resolve) => {
-          // The callback for an earlier task may synchronously shut down
-          // the pool. That shutdown already drained the queue; never add
-          // later tasks to a closed pool with no worker left to settle them.
-          if (this.closed) {
-            resolve({
-              filePath: task.filePath,
-              diagnostics: [],
-              fixes: [],
-              suggestionsCount: 0,
-              cancelled: false,
-              parseError: 'shutdown',
-            });
-            return;
-          }
-          const taskId = this.allocateTaskId();
-          const cancelSlot = this.cancelPool.acquire();
-          const taskEpoch = this.adaptiveGrowth ? this.congestionEpoch : 0;
-          const measureCursor = this.adaptiveGrowth
-            ? this.congestionTracker.size
-            : 0;
-          const q: QueuedTask = {
-            task,
-            taskId,
-            cancelSlot,
-            resolve,
-            cancelled: false,
-            typeServices,
-            wave: candidateWave,
-            measureEpoch: taskEpoch,
-            measureStart: measureCursor,
-            measureEnd: measureCursor,
-            waveReleased: false,
-          };
-          this.pendingQueue.push(q);
-          this.retainWave(candidateWave, this.congestionEpoch);
-          onTaskDispatched?.(taskId);
-          if (!q.cancelled) {
-            enqueuedUncancelled++;
-          }
-        }),
+    return enqueueLintBatch(
+      this,
+      tasks,
+      undefined,
+      onTaskDispatched,
+      typeServices,
     );
-    const waveState = this.activeWaveCounts.get(candidateWave);
-    const hasActiveWave = (waveState?.active ?? 0) > 0;
-    const isBusyArrival =
-      this.adaptiveGrowth &&
-      hadBusyPoolBeforeEnqueue &&
-      this.congestionEpoch === epochAtEnqueue &&
-      this.activeWaveCounts.size > 1;
-    if (hasActiveWave && !this.closed) {
-      this.batchWave = Math.max(this.batchWave, candidateWave);
-    }
-    const arrivalWave =
-      isBusyArrival && hasActiveWave && enqueuedUncancelled > 0
-        ? candidateWave
-        : undefined;
-    // Drain as many queued tasks as there are idle workers right now (and if
-    // queued work remains, scale or probe recovery for exited slots within
-    // remaining budgets). Subsequent drains run from result/exit/respawn handlers.
-    this.kickQueue(arrivalWave, true);
-    // If the pool has ALREADY settled into the terminal degraded state
-    // (every worker thread has EXITED on a PRIOR batch — each slot's
-    // respawn cap exhausted, or a respawn rejected — so none is ready,
-    // respawning, or even alive), there is no future event left to
-    // drain THIS freshly-enqueued batch: `kickQueue` above skipped
-    // every not-ready slot, and the exit/respawn handlers that normally
-    // call `drainQueueIfAllSlotsDegraded` already fired for the earlier
-    // crashes and won't fire again. Without draining here the tasks sit
-    // in `pendingQueue` forever and `Promise.all(promises)` never
-    // settles → permanent hang.
-    //
-    // Gate strictly on `every slot has exited`. This is the ONLY
-    // genuinely-terminal shape:
-    //   - a ready/respawning slot ⇒ normal path, leave the batch to the
-    //     worker / a later handler (the task's "normal path unchanged"
-    //     requirement);
-    //   - a slot that is merely `ready=false` but still ALIVE
-    //     (`exited=false`) — e.g. a worker briefly busy, or a caller
-    //     that toggled readiness — is NOT terminal: `shutdown()` /
-    //     `kickQueue` will still service or drain its queued tasks, so
-    //     stamping them `pool_degraded` here would be wrong (it would
-    //     preempt a pending `cancelTask`/`shutdown` outcome).
-    // `drainQueueIfAllSlotsDegraded`'s own guard (`some(ready ||
-    // respawning)`) can't make this distinction (it ignores `exited`),
-    // so the discriminator lives here at the call site; we still reuse
-    // the function for its `pool_degraded` result shape rather than
-    // duplicating it.
-    if (this.workers.length > 0 && this.workers.every((s) => s.exited)) {
-      this.drainQueueIfAllSlotsDegraded();
-    }
-    return Promise.all(promises);
+  }
+
+  static {
+    // A static block gives the shared queue access to private pool state
+    // without adding a member to the exported class or its declaration.
+    enqueueLintBatch = async (
+      pool,
+      tasks,
+      ruleContextId,
+      onTaskDispatched,
+      typeServices,
+    ) => {
+      if (pool.closed) throw new Error('WorkerPool: closed');
+      if (pool.opts.workerCount === 0) {
+        // Empty pool: should not normally be invoked (Go side has no compat
+        // rules to batch when entries=[]), but tolerate it gracefully so a
+        // misconfigured caller doesn't crash. Each task gets a fully
+        // populated empty result so downstream merge code is unchanged.
+        return tasks.map((t) => ({
+          filePath: t.filePath,
+          diagnostics: [],
+          fixes: [],
+          suggestionsCount: 0,
+          cancelled: false,
+        }));
+      }
+      if (pool.workers.length === 0)
+        throw new Error('WorkerPool: not initialized');
+
+      let hadBusyPoolBeforeEnqueue = false;
+      if (pool.adaptiveGrowth) {
+        let availableIdleSlots = 0;
+        for (const s of pool.workers) {
+          if (s.ready && !pool.hasUncancelledInflight(s)) availableIdleSlots++;
+        }
+        hadBusyPoolBeforeEnqueue =
+          (pool.workers.some((s) => s.ready) || pool.pendingQueue.length > 0) &&
+          pool.pendingQueue.length >= availableIdleSlots;
+        if (
+          !hadBusyPoolBeforeEnqueue &&
+          tasks.length > 0 &&
+          !pool.closed &&
+          (pool.congestedBatchArrivals > 0 ||
+            pool.congestionTracker.hasState ||
+            pool.activeWaveCounts.size === 0)
+        ) {
+          pool.resetCongestionEpoch();
+        }
+      }
+      const epochAtEnqueue = pool.congestionEpoch;
+
+      // Enqueue every task synchronously (no awaits before this loop
+      // finishes — `onTaskDispatched` runs in caller order so the
+      // VS Code extension's reqId→taskId map stays consistent with the
+      // input array). `cancelTask` works against in-queue entries too,
+      // so callers can cancel before the task ever hits a worker.
+      const candidateWave = ++pool.nextWaveId;
+      let enqueuedUncancelled = 0;
+      const promises = tasks.map(
+        async (task) =>
+          new Promise<LintFileResult>((resolve) => {
+            // The callback for an earlier task may synchronously shut down
+            // the pool. That shutdown already drained the queue; never add
+            // later tasks to a closed pool with no worker left to settle them.
+            if (pool.closed) {
+              resolve({
+                filePath: task.filePath,
+                diagnostics: [],
+                fixes: [],
+                suggestionsCount: 0,
+                cancelled: false,
+                parseError: 'shutdown',
+              });
+              return;
+            }
+            const taskId = pool.allocateTaskId();
+            const cancelSlot = pool.cancelPool.acquire();
+            const taskEpoch = pool.adaptiveGrowth ? pool.congestionEpoch : 0;
+            const measureCursor = pool.adaptiveGrowth
+              ? pool.congestionTracker.size
+              : 0;
+            const q: QueuedTask = {
+              task,
+              ruleContextId,
+              taskId,
+              cancelSlot,
+              resolve,
+              cancelled: false,
+              typeServices,
+              wave: candidateWave,
+              measureEpoch: taskEpoch,
+              measureStart: measureCursor,
+              measureEnd: measureCursor,
+              waveReleased: false,
+            };
+            pool.pendingQueue.push(q);
+            pool.retainWave(candidateWave, pool.congestionEpoch);
+            onTaskDispatched?.(taskId);
+            if (!q.cancelled) {
+              enqueuedUncancelled++;
+            }
+          }),
+      );
+      const waveState = pool.activeWaveCounts.get(candidateWave);
+      const hasActiveWave = (waveState?.active ?? 0) > 0;
+      const isBusyArrival =
+        pool.adaptiveGrowth &&
+        hadBusyPoolBeforeEnqueue &&
+        pool.congestionEpoch === epochAtEnqueue &&
+        pool.activeWaveCounts.size > 1;
+      if (hasActiveWave && !pool.closed) {
+        pool.batchWave = Math.max(pool.batchWave, candidateWave);
+      }
+      const arrivalWave =
+        isBusyArrival && hasActiveWave && enqueuedUncancelled > 0
+          ? candidateWave
+          : undefined;
+      // Drain as many queued tasks as there are idle workers right now (and if
+      // queued work remains, scale or probe recovery for exited slots within
+      // remaining budgets). Subsequent drains run from result/exit/respawn handlers.
+      pool.kickQueue(arrivalWave, true);
+      // If the pool has ALREADY settled into the terminal degraded state
+      // (every worker thread has EXITED on a PRIOR batch — each slot's
+      // respawn cap exhausted, or a respawn rejected — so none is ready,
+      // respawning, or even alive), there is no future event left to
+      // drain THIS freshly-enqueued batch: `kickQueue` above skipped
+      // every not-ready slot, and the exit/respawn handlers that normally
+      // call `drainQueueIfAllSlotsDegraded` already fired for the earlier
+      // crashes and won't fire again. Without draining here the tasks sit
+      // in `pendingQueue` forever and `Promise.all(promises)` never
+      // settles → permanent hang.
+      //
+      // Gate strictly on `every slot has exited`. This is the ONLY
+      // genuinely-terminal shape:
+      //   - a ready/respawning slot ⇒ normal path, leave the batch to the
+      //     worker / a later handler (the task's "normal path unchanged"
+      //     requirement);
+      //   - a slot that is merely `ready=false` but still ALIVE
+      //     (`exited=false`) — e.g. a worker briefly busy, or a caller
+      //     that toggled readiness — is NOT terminal: `shutdown()` /
+      //     `kickQueue` will still service or drain its queued tasks, so
+      //     stamping them `pool_degraded` here would be wrong (it would
+      //     preempt a pending `cancelTask`/`shutdown` outcome).
+      // `drainQueueIfAllSlotsDegraded`'s own guard (`some(ready ||
+      // respawning)`) can't make this distinction (it ignores `exited`),
+      // so the discriminator lives here at the call site; we still reuse
+      // the function for its `pool_degraded` result shape rather than
+      // duplicating it.
+      if (pool.workers.length > 0 && pool.workers.every((s) => s.exited)) {
+        pool.drainQueueIfAllSlotsDegraded();
+      }
+      return Promise.all(promises);
+    };
   }
 
   /**
@@ -2684,12 +2734,30 @@ export class WorkerPool {
     // at best wasted work, at worst spurious termination of an
     // innocent successor.
     try {
-      slot.worker.postMessage({
-        kind: 'task',
-        taskId,
-        cancelSlot,
-        request: task,
-      });
+      const contextId = q.ruleContextId;
+      if (contextId === undefined) {
+        slot.worker.postMessage({
+          kind: 'task',
+          taskId,
+          cancelSlot,
+          request: task,
+        });
+      } else {
+        const { configKey, cwd, rules, ...request } = task;
+        const message: WorkerTask = {
+          kind: 'task',
+          taskId,
+          cancelSlot,
+          contextId,
+          request,
+        };
+        if (slot.ruleContextId !== contextId) {
+          message.registerContext = { configKey, cwd, rules };
+        }
+        slot.worker.postMessage(message);
+        // A failed structured clone leaves the worker on its previous plan.
+        slot.ruleContextId = contextId;
+      }
       if (pending.typeSession && !task.typeServices?.syntaxOnly)
         slot.typeSessions.add(pending.typeSession);
     } catch (err) {

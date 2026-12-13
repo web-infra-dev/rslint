@@ -1,8 +1,30 @@
 import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-import { describe, expect, test } from 'rstack/test';
+import { Worker } from 'node:worker_threads';
+import { describe, expect, rs, test } from 'rstack/test';
 
-import { WorkerPool } from '../../src/eslint-plugin/worker-pool.js';
+import {
+  createPluginLintHost,
+  createPluginLintHostWithRpc,
+} from '../../src/eslint-plugin/host.js';
+import {
+  WorkerPool,
+  setWorkerEntryForTests,
+  type LintTask,
+  type WorkerTask,
+} from '../../src/eslint-plugin/worker-pool.js';
+import { makeMinimalProgramFrame } from './program-frame.js';
+import { cleanupTempDir } from '../cleanup-temp-dir.js';
+
+setWorkerEntryForTests(
+  fileURLToPath(
+    new URL('../../dist/eslint-plugin/lint-worker.js', import.meta.url),
+  ),
+);
 
 class FakePipe {
   constructor(
@@ -762,5 +784,336 @@ describe('WorkerPool shutdown state machine (no real Worker)', () => {
     const withoutPrewarmAttempts = await runSequence(false);
     expect(withoutPrewarmAttempts).toBe(1);
     expect(withPrewarmAttempts).toBe(withoutPrewarmAttempts);
+  });
+});
+
+describe('Worker rule contexts', () => {
+  test('public queue sees task replacements and reads only at dispatch', async () => {
+    const worker = new FakeWorker([]);
+    const { pool, slots, state } = makePool(worker);
+    const handlers = state as TestPoolState & {
+      attachOngoingHandlers(slot: TestSlot): void;
+    };
+    handlers.attachOngoingHandlers(slots[0]);
+    worker.onPostMessage = () => {
+      const msg = worker.posted.at(-1) as WorkerTask | { kind: 'shutdown' };
+      if (msg.kind === 'shutdown') {
+        worker.emit('exit', 0);
+        return;
+      }
+      setImmediate(() =>
+        worker.emit('message', {
+          kind: 'result',
+          taskId: msg.taskId,
+          result: {
+            filePath: msg.request.filePath,
+            diagnostics: [],
+            fixes: [],
+            suggestionsCount: 0,
+            cancelled: false,
+          },
+        }),
+      );
+    };
+    const base: LintTask = {
+      filePath: 'first.js',
+      frame: makeMinimalProgramFrame(Buffer.alloc(0), 0),
+      rules: {},
+      collectFixes: false,
+      suggestionsMode: 'off',
+    };
+    const tasks = [base, { ...base, filePath: 'original.js' }];
+    let reads = 0;
+    const replaced = {
+      ...base,
+      filePath: 'replacement.js',
+      get settings() {
+        reads++;
+        return {};
+      },
+    };
+    try {
+      // A transparent wrapper must preserve the public receiver contract.
+      const wrapped = new Proxy(pool, {});
+      const results = await wrapped.lintBatch(tasks, () => {
+        tasks[1] = replaced;
+      });
+      expect(results.map((r) => r.filePath)).toEqual([
+        'first.js',
+        'replacement.js',
+      ]);
+      // A fake port does no structured cloning. The pool must forward the
+      // original object without inspecting it for cache eligibility.
+      expect(reads).toBe(0);
+      expect((worker.posted[1] as WorkerTask).request).toBe(replaced);
+    } finally {
+      await pool.shutdown();
+    }
+  });
+
+  function probeProject() {
+    const dir = fs.mkdtempSync(
+      path.join(os.tmpdir(), 'rslint-worker-context-'),
+    );
+    const configPath = path.join(dir, 'rslint.config.mjs');
+    fs.writeFileSync(
+      configPath,
+      `
+      const mutate = {
+        create(ctx) {
+          ctx.settings.ref.items[0] = 'written';
+          if (ctx.settings.task) ctx.settings.task.cwd = 'changed';
+          return {};
+        }
+      };
+      const probe = {
+        create(ctx) {
+          if (ctx.settings.crash) process.exit(1);
+          const option = ctx.options[0];
+          const value = option.items.join();
+          option.items.sort();
+          return { Program(node) {
+            const globals = ctx.sourceCode.getScope(node).set;
+            ctx.report({node,message:[value,ctx.settings.label ?? ctx.cwd,globals.has('One')].join('|')});
+            if (ctx.settings.failNextCwd) {
+              const cwd = process.cwd;
+              process.cwd = () => {
+                process.cwd = cwd;
+                throw new Error('simulated cwd failure');
+              };
+            }
+          }};
+        }
+      };
+      const plugin = {meta:{name:'plug',version:'1.0.0'},rules:{probe,mutate}};
+      export default [{plugins:{plug:plugin},rules:{'plug/probe':'error'}}];
+    `,
+    );
+    const config = [{ configDirectory: dir, configPath }];
+    const frame = makeMinimalProgramFrame(Buffer.alloc(0), 0);
+    const request = (key: string, size = 1) => ({
+      ruleContextId: key,
+      cwd: dir,
+      collectFixes: false,
+      rules: { 'plug/probe': { options: [{ items: [key, 'a'] }] } },
+      files: Array.from({ length: size }, (_, i) => ({
+        path: path.join(dir, i + '.js'),
+        frameAttachment: 0,
+        configKey: dir,
+        settings: { label: String(i) },
+        languageOptions: {
+          sourceType: 'script',
+          globals: { One: i === 0 ? 'readonly' : 'off' },
+        },
+      })),
+    });
+    return { dir, config, frame, request };
+  }
+
+  test('IPC windows isolate file options and retain only the active rule plan', async () => {
+    const { dir, config, frame, request } = probeProject();
+    const host = await createPluginLintHostWithRpc(config, undefined, true);
+    const sent = rs.spyOn(Worker.prototype, 'postMessage');
+    try {
+      for (const count of [32, 1]) {
+        const out = await host.lint(request('z', count), undefined, [frame]);
+        expect(out.results.map((f) => f.diagnostics[0])).toEqual(
+          Array.from({ length: count }, (_, i) =>
+            expect.objectContaining({ message: `z,a|${i}|${i === 0}` }),
+          ),
+        );
+      }
+      const messages = sent.mock.calls
+        .map(([message]) => message)
+        .filter((m) => m.kind === 'task');
+      expect(messages).toHaveLength(33);
+      expect(messages[0].registerContext.rules['plug/probe']).toBeDefined();
+      expect(
+        messages
+          .slice(1)
+          .every(
+            (m) =>
+              m.contextId === messages[0].contextId &&
+              !m.registerContext &&
+              !m.request.rules,
+          ),
+      ).toBe(true);
+      // An older Go binary sends no identity. It must not reuse this plan.
+      const legacy = { ...request('legacy'), ruleContextId: undefined };
+      const plain = await host.lint(legacy, undefined, [frame]);
+      expect(plain.results[0].diagnostics[0]).toMatchObject({
+        message: 'legacy,a|0|true',
+      });
+      const aborted = AbortSignal.abort();
+      const stopped = await host.lint(request('other'), aborted, [frame]);
+      expect(stopped.results[0].cancelled).toBe(true);
+      // A rejected send cannot change either side of the current plan.
+      const broken = request('broken');
+      Object.assign(broken.files[0].settings, { bad: Symbol() });
+      const failed = await host.lint(broken, undefined, [frame]);
+      expect(failed.results[0].parseError).toContain('postMessage_failed');
+      sent.mockClear();
+      const keys = ['z', 'b', 'b', 'z'];
+      const switched = await Promise.all(
+        keys.map((key) => host.lint(request(key), undefined, [frame])),
+      );
+      expect(
+        switched.map((out) => out.results[0].diagnostics[0].message),
+      ).toEqual(keys.map((key) => key + ',a|0|true'));
+      expect(
+        sent.mock.calls
+          .filter(([msg]) => msg.kind === 'task')
+          .map(
+            ([msg]) =>
+              msg.registerContext?.rules['plug/probe'].options[0].items[0],
+          ),
+      ).toEqual([undefined, 'b', undefined, 'z']);
+    } finally {
+      sent.mockRestore();
+      await host.shutdown();
+      await cleanupTempDir(dir);
+    }
+  });
+
+  test('compact tasks retry the current plan after preparation fails', async () => {
+    const { dir, config, frame, request } = probeProject();
+    const host = await createPluginLintHostWithRpc(config, undefined, true);
+    try {
+      const arm = request('z');
+      Object.assign(arm.files[0].settings, { failNextCwd: true });
+      await host.lint(arm, undefined, [frame]);
+      const retry = () =>
+        host.lint({ ...request('retry'), cwd: undefined }, undefined, [frame]);
+      expect((await retry()).results[0].parseError).toContain(
+        'simulated cwd failure',
+      );
+      expect((await retry()).results[0].diagnostics[0]).toMatchObject({
+        message: 'retry,a|0|true',
+      });
+      const bad = request('broken');
+      bad.files[0].configKey = '/undeclared';
+      for (let i = 0; i < 2; i++) {
+        const result = await host.lint(bad, undefined, [frame]);
+        expect(result.results[0].parseError).toContain('not declared');
+      }
+    } finally {
+      await host.shutdown();
+      await cleanupTempDir(dir);
+    }
+  });
+
+  test('a replacement worker receives the rules again for the same IPC key', async () => {
+    const { dir, config, frame, request } = probeProject();
+    const host = await createPluginLintHostWithRpc(config, undefined, true);
+    try {
+      const run = () => host.lint(request('z'), undefined, [frame]);
+      const expected = { message: 'z,a|0|true' };
+      expect((await run()).results[0].diagnostics[0]).toMatchObject(expected);
+      const crash = request('z');
+      Object.assign(crash.files[0].settings, { crash: true });
+      const failed = await host.lint(crash, undefined, [frame]);
+      expect(failed.results[0].parseError).toContain('worker_crashed');
+      expect((await run()).results[0].diagnostics[0]).toMatchObject(expected);
+    } finally {
+      await host.shutdown();
+      await cleanupTempDir(dir);
+    }
+  });
+
+  test('a public task keeps its own cwd when settings refer back to the task', async () => {
+    const { dir, config, frame, request } = probeProject();
+    const pool = new WorkerPool({ configs: config, workerCount: 1 });
+    try {
+      await pool.init();
+      const { rules } = request('z');
+      const ref = rules['plug/probe'].options[0];
+      const task: LintTask = {
+        filePath: path.join(dir, 'a.js'),
+        configKey: dir,
+        cwd: dir,
+        rules: { 'plug/mutate': { options: [] }, ...rules },
+        frame,
+        collectFixes: false,
+        suggestionsMode: 'off',
+      };
+      task.settings = { task, ref };
+      const [result] = await pool.lintBatch([task]);
+      // Top-level fields are copied for the run. Nested references still alias.
+      expect(result.diagnostics[0]?.message).toBe(`written,a|${dir}|false`);
+      expect(task.cwd).toBe(dir);
+      expect(ref.items).toEqual(['z', 'a']);
+    } finally {
+      await pool.shutdown();
+      await cleanupTempDir(dir);
+    }
+  });
+
+  test('public hosts preserve whole-task cloning even with caller-supplied keys', async () => {
+    const { dir, config, frame, request } = probeProject();
+    const publicHost = await createPluginLintHost(config, undefined, true);
+    try {
+      expect(publicHost).toHaveProperty('prewarm', expect.any(Function));
+      expect(publicHost).not.toHaveProperty('lintIpc');
+      const req = request('z');
+      let reads = 0;
+      const option = req.rules['plug/probe'].options[0];
+      const settings = {
+        get label() {
+          reads++;
+          option.items[0] = 'updated';
+          return 'public';
+        },
+      };
+      req.files[0].settings = settings;
+      const out = await publicHost.lint(req, undefined, [frame]);
+      expect(out.results[0].diagnostics[0]).toMatchObject({
+        message: 'updated,a|public|true',
+      });
+      expect(reads).toBe(1);
+      expect(option.items).toEqual(['updated', 'a']);
+      const next = await publicHost.lint(request('z'), undefined, [frame]);
+      expect(next.results[0].diagnostics[0]).toMatchObject({
+        message: 'z,a|0|true',
+      });
+      // Whole-task cloning preserves references shared between settings
+      // and the next rule's options. The caller's graph stays unchanged.
+      for (const shared of [true, false]) {
+        const input = request('z');
+        const ref = input.rules['plug/probe'].options[0];
+        const aliased = {
+          ...input,
+          rules: { 'plug/mutate': { options: [] }, ...input.rules },
+          files: [
+            {
+              ...input.files[0],
+              settings: {
+                label: 'alias',
+                ref: shared ? ref : structuredClone(ref),
+              },
+            },
+          ],
+        };
+        const result = await publicHost.lint(aliased, undefined, [frame]);
+        expect(result.results[0].diagnostics[0]).toMatchObject({
+          message: (shared ? 'written' : 'z') + ',a|alias|true',
+        });
+        expect(ref.items).toEqual(['z', 'a']);
+      }
+      const invalid = {
+        ...req,
+        files: [{ ...req.files[0], settings: { bad: Symbol() } }],
+      };
+      expect(
+        (await publicHost.lint(invalid, undefined, [frame])).results[0]
+          .parseError,
+      ).toBeTruthy();
+      expect(
+        (await publicHost.lint(request('again'), undefined, [frame])).results[0]
+          .parseError,
+      ).toBeUndefined();
+    } finally {
+      await publicHost.shutdown();
+      await cleanupTempDir(dir);
+    }
   });
 });

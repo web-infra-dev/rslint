@@ -167,10 +167,80 @@ export interface LintFileResult {
   ruleTimes?: Record<string, number>;
 }
 
+/** Per-file fields sent on compact interned worker tasks. */
+export type CompactFileLintInput = Omit<
+  LintFileRequest,
+  'cwd' | 'configKey' | 'rules'
+>;
+export type LintContextSeed = Pick<LintFileRequest, 'cwd' | 'rules'>;
+
+type RuleDefinitionLike = {
+  meta?: RuleConfig['meta'] & { defaultOptions?: readonly unknown[] };
+  create?: (ctx: RuleContext) => Record<string, ListenerFn | ListenerFn[]>;
+};
+
+type PreparedRuleSlot =
+  | {
+      readonly kind: 'missing';
+      readonly ruleName: string;
+    }
+  | {
+      readonly kind: 'resolved';
+      readonly ruleName: string;
+      readonly rule: RuleDefinitionLike;
+      readonly config: RuleConfig;
+    };
+
+/**
+ * Pre-resolved rule context state reusable across every file task sharing an
+ * interned `(configKey, cwd, rules)` context. Eliminates per-file
+ * `Object.entries(rules)`, `LoadedPlugins.rules` lookups, and `process.cwd()`
+ * calls while running the existing per-file `applyOptionDefaults` so plugin
+ * option merging, object identity, and dynamic defaults match ESLint v10.
+ */
+export interface PreparedLintContext {
+  readonly cwd: string;
+  readonly ruleSlots: readonly PreparedRuleSlot[];
+}
+
+export function prepareLintContext(
+  seed: LintContextSeed,
+  loadedPlugins: LoadedPlugins,
+): PreparedLintContext {
+  return {
+    cwd: seed.cwd || process.cwd(),
+    ruleSlots: Array.from(resolveRuleSlots(seed, loadedPlugins)),
+  };
+}
+
+// Direct JS callers resolve each rule just before create(), preserving option
+// getters and plugin lookups. A worker can materialize the same sequence once.
+function* resolveRuleSlots(
+  seed: LintContextSeed,
+  loadedPlugins: LoadedPlugins,
+): Generator<PreparedRuleSlot> {
+  for (const [ruleName, cfg] of Object.entries(seed.rules)) {
+    const rule = resolveRule(ruleName, loadedPlugins);
+    if (rule == null) {
+      yield { kind: 'missing', ruleName };
+    } else {
+      yield {
+        kind: 'resolved',
+        ruleName,
+        rule,
+        config: cfg,
+      };
+    }
+  }
+}
+
+export type LintContext =
+  PreparedLintContext | { seed: LintContextSeed; loadedPlugins: LoadedPlugins };
+
 // End the private native-copy stack frame before rule execution starts. A
 // block-local Buffer in lintFile can remain a stack root throughout the visit.
 // Caller-owned inline frames retain their existing ownership.
-function readFrame(req: LintFileRequest): ReturnType<typeof decodeFrame> {
+function readFrame(req: CompactFileLintInput): ReturnType<typeof decodeFrame> {
   checkFrameCancellation(req.cancelFlag);
   return decodeFrame(
     req.frame instanceof Uint8Array
@@ -204,8 +274,19 @@ export function lintFile(
     parserOptions?: ParserOptions,
   ) => ParserServices,
 ): LintFileResult {
+  return lintFileWithContext(req, { seed: req, loadedPlugins }, services);
+}
+
+export function lintFileWithContext(
+  fileReq: CompactFileLintInput,
+  context: LintContext,
+  services?: (
+    frame: ReturnType<typeof decodeFrame>,
+    parserOptions?: ParserOptions,
+  ) => ParserServices,
+): LintFileResult {
   const result: LintFileResult = {
-    filePath: req.filePath,
+    filePath: fileReq.filePath,
     diagnostics: [],
     fixes: [],
     suggestionsCount: 0,
@@ -213,11 +294,11 @@ export function lintFile(
   };
 
   try {
-    return lintFileBody(req, loadedPlugins, services, result);
+    return lintFileBody(fileReq, context, services, result);
   } catch (err) {
     if (err instanceof FrameCancelled) {
       return {
-        filePath: req.filePath,
+        filePath: fileReq.filePath,
         diagnostics: [],
         fixes: [],
         suggestionsCount: 0,
@@ -229,8 +310,8 @@ export function lintFile(
 }
 
 function lintFileBody(
-  req: LintFileRequest,
-  loadedPlugins: LoadedPlugins,
+  fileInput: CompactFileLintInput,
+  context: LintContext,
   services:
     | ((
         frame: ReturnType<typeof decodeFrame>,
@@ -242,8 +323,11 @@ function lintFileBody(
   let parsed: ReturnType<typeof decodeFrame> | undefined;
   let parserServices: ParserServices | undefined;
   try {
-    parsed = readFrame(req);
-    parserServices = services?.(parsed, req.languageOptions?.parserOptions);
+    parsed = readFrame(fileInput);
+    parserServices = services?.(
+      parsed,
+      fileInput.languageOptions?.parserOptions,
+    );
   } catch (err) {
     if (err instanceof FrameCancelled) result.cancelled = true;
     else
@@ -266,18 +350,21 @@ function lintFileBody(
   // directly). Default missing `parserOptions` to `{}` when parser services
   // are attached without writing derived parser flags back into it.
   const languageOptions =
-    services && !req.languageOptions?.parserOptions
-      ? { ...req.languageOptions, parserOptions: {} }
-      : req.languageOptions;
+    services && !fileInput.languageOptions?.parserOptions
+      ? { ...fileInput.languageOptions, parserOptions: {} }
+      : fileInput.languageOptions;
+  // Bind the same globals object for the whole file. Rules may replace
+  // languageOptions.globals before the first lazy scope access.
   const globals = languageOptions?.globals;
   const parserOptions = languageOptions?.parserOptions;
   const ecmaFeatures = parserOptions?.ecmaFeatures;
-  const scope = req.scope;
-  const typeServices = req.typeServices;
+  const scope = fileInput.scope;
+  const typeServices = fileInput.typeServices;
   // Extract primitives before declaring any closure in `lintFileBody`: V8
-  // allocates one shared FunctionContext per scope, so capturing `req` inside
-  // any closure here would cause closures retained on `SourceCode`/`AST`
-  // (`scopeManagerFactory`, lazy token/comment getters) to pin `req.frame`.
+  // allocates one shared FunctionContext per scope, so capturing `fileInput` or
+  // `context` inside any closure here would cause closures retained on
+  // `SourceCode`/`AST` (`scopeManagerFactory`, lazy token/comment getters) to
+  // pin `frame`.
   const hasWorkerTypeServices =
     parserServices !== undefined && typeServices !== undefined;
   const workerHasTypedProgram =
@@ -286,12 +373,11 @@ function lintFileBody(
     hasWorkerTypeServices
       ? workerHasTypedProgram
       : parserServices?.program != null;
-  const isTsxFile = req.filePath.toLowerCase().endsWith('.tsx');
+  const isTsxFile = fileInput.filePath.toLowerCase().endsWith('.tsx');
   const createScopeManager = makeScopeManagerFactory(ast, {
-    filePath: req.filePath,
+    filePath: fileInput.filePath,
     sourceType: languageOptions?.sourceType ?? 'module',
     ecmaVersion: languageOptions?.ecmaVersion,
-    globals,
     // Forward each ecmaFeatures-derived knob the scope analyzers
     // honour. Pre-fix, the runner hard-coded `impliedStrict: true`
     // and ignored `globalReturn` entirely, silently breaking
@@ -320,9 +406,6 @@ function lintFileBody(
     // Seed lazily in a single pass matching ESLint v10 precedence:
     //   ECMAScript version defaults < CommonJS defaults < languageOptions.globals
     //   < file-level inline global declarations.
-    // Computing the effective global table before resolving `through`
-    // references preserves source order for disabled (`'off'`) names and lets
-    // inline declarations override CommonJS/config defaults.
     const inlineScope = getEngineInlineScopeConfig(sharedSourceCode);
     applyDeclaredGlobals(sm, {
       ecmaVersion: languageOptions?.ecmaVersion,
@@ -418,33 +501,35 @@ function lintFileBody(
   // Per-rule execution time (ms). Allocated only when the wire request
   // asked for timing; listeners are wrapped at registration below, so
   // the disabled path pays nothing per visited node.
-  const ruleTimes: Record<string, number> | undefined = req.collectTiming
+  const ruleTimes: Record<string, number> | undefined = fileInput.collectTiming
     ? {}
     : undefined;
 
-  for (const [ruleName, cfg] of Object.entries(req.rules)) {
-    const ruleDef = resolveRule(ruleName, loadedPlugins);
-    if (ruleDef == null) {
-      // Rule reached us but the plugin doesn't expose it — record and skip.
+  // Keep rule state local to this loop. A closure capturing either output
+  // array would let the AST's lazy accessors retain every rule and listener.
+  const prepared = 'ruleSlots' in context;
+  const slots = prepared
+    ? context.ruleSlots
+    : resolveRuleSlots(context.seed, context.loadedPlugins);
+  for (const slot of slots) {
+    const { ruleName } = slot;
+    if (slot.kind === 'missing') {
       ruleErrors.push({
         rule: ruleName,
-        message: `rule not found in any loaded plugin`,
+        message: 'rule not found in any loaded plugin',
       });
       continue;
     }
-    const ruleAny = ruleDef as {
-      meta?: RuleConfig['meta'] & { defaultOptions?: readonly unknown[] };
-      create?: (ctx: RuleContext) => Record<string, ListenerFn | ListenerFn[]>;
-    };
-
+    const { rule: ruleAny, config } = slot;
     const ctx = createRuleContext({
       ruleName,
-      filePath: req.filePath,
-      cwd: req.cwd,
-      userOptions: cfg.options ?? [],
+      filePath: fileInput.filePath,
+      cwd: prepared ? context.cwd : context.seed.cwd,
+      userOptions: config.options ?? [],
+      sharedJsonOptions: prepared,
       schema: ruleAny.meta?.schema as never,
       defaultOptions: ruleAny.meta?.defaultOptions,
-      settings: req.settings ?? {},
+      settings: fileInput.settings ?? {},
       // Forward `languageOptions` as-is. The wire shape mirrors
       // ESLint v10 exactly — `ecmaVersion` / `sourceType` / `globals`
       // at the top level, parser-specific `ecmaFeatures` nested under
@@ -458,15 +543,13 @@ function lintFileBody(
       lsoCache: lso,
       sourceCode: sharedSourceCode,
       messages: ruleAny.meta?.messages,
-      collectFixes: req.collectFixes,
-      suggestionsMode: req.suggestionsMode,
+      collectFixes: fileInput.collectFixes,
+      suggestionsMode: fileInput.suggestionsMode,
     });
 
     let returnedListeners: Record<string, ListenerFn | ListenerFn[]>;
     const createStart = ruleTimes ? performance.now() : 0;
     try {
-      // ruleAny is `any` so the RHS is `any` and assigns to the typed
-      // target without a cast.
       returnedListeners = ruleAny.create?.(ctx) ?? {};
     } catch (err) {
       if (err instanceof FrameCancelled) throw err;
@@ -527,7 +610,7 @@ function lintFileBody(
   }
   const fatalTypeServiceRules = new Set<string>();
   const visitResult = visit(ast, mergedListeners, {
-    cancelFlag: req.cancelFlag,
+    cancelFlag: fileInput.cancelFlag,
     onListenerError: ({ ruleName, selector, node, err }) => {
       if (err instanceof FrameCancelled) throw err;
       const message = (err as Error)?.message ?? String(err);

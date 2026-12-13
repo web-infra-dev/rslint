@@ -10,8 +10,8 @@
  *        configDirectory for the worker's entire lifetime
  *     2. send {kind:'ready'} to parent
  *     3. on every {kind:'task'} message:
- *          - select LoadedPlugins via request.configKey
- *          - dispatch to lintFile()
+ *          - resolve a registered rule plan or select plugins by configKey
+ *          - run lintFileWithContext()
  *          - postMessage {kind:'result', taskId, result}
  *     4. on {kind:'shutdown'} → process.exit(0)
  *
@@ -26,15 +26,18 @@
 import { parentPort, workerData } from 'node:worker_threads';
 
 import {
-  lintFile,
-  type LintFileRequest,
+  lintFileWithContext,
+  prepareLintContext,
   type LintFileResult,
+  type LintContext,
+  type PreparedLintContext,
 } from './linter/ecma-language-plugin.js';
 import {
   loadPluginsFromConfigs,
   type LoadedPlugins,
 } from './plugin/plugin-loader.js';
 import { viewForSlot } from './cancel-flag.js';
+import type { WorkerRuleSeed, WorkerTask } from './worker-pool.js';
 import type { ConfigDescriptor } from './types.js';
 import type { WorkerTypeServices } from './type-service-worker.js';
 import type { WorkerRpcDescriptor } from '../native/types.js';
@@ -61,20 +64,12 @@ interface WorkerInitData {
 
 // ─── Messages ──────────────────────────────────────────────────────────
 
-interface TaskMessage {
-  kind: 'task';
-  taskId: number;
-  /** Cancel-pool slot index for this task; -1 if no cancel support. */
-  cancelSlot: number;
-  request: Omit<LintFileRequest, 'cancelFlag'>;
-}
-
 interface ShutdownMessage {
   kind: 'shutdown';
 }
 
 type InboundMessage =
-  | TaskMessage
+  | WorkerTask
   | ShutdownMessage
   | { kind: 'retire-types'; sessions: string[] }
   | { kind: 'attach-rpc'; rpc: WorkerRpcDescriptor };
@@ -156,6 +151,44 @@ let workerRpc: WorkerRpcDescriptor | undefined = (workerData as WorkerInitData)
   .rpc;
 let closing = false;
 
+// Go groups files by rule configuration. Keep only the current plan and
+// select it synchronously before awaiting type services for an individual file.
+let activePlan:
+  { id: string; value: PreparedLintContext | WorkerRuleSeed } | undefined;
+
+function selectPlugins(configKey?: string): LoadedPlugins | string {
+  const key = configKey ?? '';
+  return (
+    loadedPluginsByDir.get(key) ??
+    `worker: configKey ${JSON.stringify(key)} not declared in workerData.configs[]; known: [${Array.from(loadedPluginsByDir.keys()).join(', ')}]`
+  );
+}
+
+function resolveContext(msg: WorkerTask): LintContext | string {
+  if (msg.contextId === undefined) {
+    // Settings can refer back to a public task. Snapshot its top-level
+    // fields just like the file input, preserving aliases inside the task.
+    const { configKey, cwd, rules } = msg.request;
+    const selected = selectPlugins(configKey);
+    return typeof selected === 'string'
+      ? selected
+      : { seed: { cwd, rules }, loadedPlugins: selected };
+  }
+  const { contextId, registerContext } = msg;
+  // Publish the new seed before preparation. If it throws, the next
+  // compact task retries this seed and never runs the previous rules.
+  if (registerContext) activePlan = { id: contextId, value: registerContext };
+  if (activePlan?.id !== contextId)
+    return `worker: contextId ${contextId} not registered`;
+  const current = activePlan.value;
+  if ('ruleSlots' in current) return current;
+  const selected = selectPlugins(current.configKey);
+  if (typeof selected === 'string') return selected;
+  const prepared = prepareLintContext(current, selected);
+  activePlan.value = prepared;
+  return prepared;
+}
+
 // ── 2. Task dispatch ──
 parentPort.on('message', (msg: InboundMessage) => {
   void handleInboundMessage(msg).catch((err: unknown) => {
@@ -177,6 +210,7 @@ async function handleInboundMessage(msg: InboundMessage): Promise<void> {
   }
   if (msg.kind === 'shutdown') {
     closing = true;
+    activePlan = undefined;
     typeServices?.close();
     // Use `parentPort.close()` instead of `process.exit(0)`. Per Node
     // docs, `MessagePort.close()` delivers any already-queued
@@ -202,64 +236,48 @@ async function handleInboundMessage(msg: InboundMessage): Promise<void> {
     if (data.cancelSab && msg.cancelSlot >= 0) {
       cancelFlag = viewForSlot(data.cancelSab, msg.cancelSlot);
     }
-    const request: LintFileRequest = { ...msg.request, cancelFlag };
-
-    // Pick the right `LoadedPlugins` from the per-config map via
-    // `request.configKey`. The CLI host / LSP host produce tasks
-    // with `configKey` set to the file's owning configDirectory — the
-    // same string Go writes into `EslintPluginLintFile.ConfigKey`. A miss
-    // is an internal-invariant violation (the host contract guarantees
-    // every configKey on the wire was declared in this worker's
-    // `data.configs[]`); silently lint-ing the file with empty rules
-    // would mask it.
-    const key = request.configKey ?? '';
-    const selected = loadedPluginsByDir.get(key);
-    if (selected == null) {
-      const knownKeys = Array.from(loadedPluginsByDir.keys()).join(', ');
-      const result: LintFileResult = {
-        filePath: msg.request.filePath,
-        diagnostics: [],
-        fixes: [],
-        suggestionsCount: 0,
-        cancelled: false,
-        parseError:
-          `worker: configKey ${JSON.stringify(key)} not declared in workerData.configs[]; ` +
-          `known: [${knownKeys}]`,
-      };
-      const out: ResultMessage = {
-        kind: 'result',
-        taskId: msg.taskId,
-        result,
-      };
-      if (!closing) parentPort!.postMessage(out);
-      return;
-    }
 
     let result: LintFileResult;
     let fileTypes: ReturnType<WorkerTypeServices['file']> | undefined;
     try {
-      if (request.typeServices) {
-        checkFrameCancellation(cancelFlag);
-        if (!typeServices) {
-          const { WorkerTypeServices } =
-            await import('./type-service-worker.js');
+      const context = resolveContext(msg);
+      if (typeof context === 'string') {
+        result = {
+          filePath: msg.request.filePath,
+          diagnostics: [],
+          fixes: [],
+          suggestionsCount: 0,
+          cancelled: false,
+          parseError: context,
+        };
+      } else {
+        if (msg.request.typeServices) {
+          checkFrameCancellation(cancelFlag);
+          if (!typeServices) {
+            const { WorkerTypeServices } =
+              await import('./type-service-worker.js');
+            checkFrameCancellation(cancelFlag);
+            if (closing) throw new FrameCancelled();
+            typeServices = new WorkerTypeServices(parentPort!, workerRpc);
+          }
           checkFrameCancellation(cancelFlag);
           if (closing) throw new FrameCancelled();
-          typeServices = new WorkerTypeServices(parentPort!, workerRpc);
+          fileTypes = typeServices.file(
+            msg.request.typeServices,
+            msg.taskId,
+            cancelFlag,
+          );
         }
-        checkFrameCancellation(cancelFlag);
-        if (closing) throw new FrameCancelled();
-        fileTypes = typeServices.file(
-          request.typeServices,
-          msg.taskId,
-          cancelFlag,
+        result = lintFileWithContext(
+          { ...msg.request, cancelFlag },
+          context,
+          fileTypes?.services,
         );
       }
-      result = lintFile(request, selected, fileTypes?.services);
     } catch (err) {
-      // lintFile is expected to capture errors internally; this catch
-      // is purely belt-and-suspenders so a programming bug in the
-      // pipeline doesn't kill the worker.
+      // The runner captures expected errors internally; this catch
+      // is purely belt-and-suspenders so a programming bug or broken
+      // plugin metadata getter doesn't kill the worker.
       result = {
         filePath: msg.request.filePath,
         diagnostics: [],

@@ -12,6 +12,7 @@
 import {
   WorkerPool,
   attachWorkerPoolRpc,
+  enqueueLintBatch,
   type WorkerPoolOptions,
 } from './worker-pool.js';
 import {
@@ -25,6 +26,7 @@ import type { ByteInput, RpcHostChannel } from '../native/types.js';
 import { PluginTypeServices } from './type-service-host.js';
 import type { TypeServiceHostTransport } from './plugin/type-service-protocol.js';
 import { resolvePluginAttachments } from './plugin/attachments.js';
+import type { WorkerTypeTransport } from './type-service-bridge.js';
 
 export interface PluginLintHost {
   /**
@@ -65,7 +67,7 @@ export async function createPluginLintHost(
   onLog?: WorkerPoolOptions['onLog'],
   singleThreaded?: boolean,
 ): Promise<PluginLintHost> {
-  return createPluginLintHostWithRpc(configs, onLog, singleThreaded, undefined);
+  return createHost('public', configs, onLog, singleThreaded);
 }
 
 export type RpcChannelProvider =
@@ -80,6 +82,18 @@ export type RpcChannelProvider =
  * entrypoint so `.d.ts` and editor contracts stay unchanged.
  */
 export async function createPluginLintHostWithRpc(
+  configs: ConfigDescriptor[],
+  onLog?: WorkerPoolOptions['onLog'],
+  singleThreaded?: boolean,
+  rpcChannel?: RpcChannelProvider,
+): Promise<CliPluginLintHost> {
+  return createHost('native', configs, onLog, singleThreaded, rpcChannel);
+}
+
+type NativeLintRequest = EslintPluginLintRequest & { ruleContextId?: string };
+
+async function createHost(
+  source: 'public' | 'native',
   configs: ConfigDescriptor[],
   onLog?: WorkerPoolOptions['onLog'],
   singleThreaded?: boolean,
@@ -118,7 +132,7 @@ export async function createPluginLintHostWithRpc(
   const types = new PluginTypeServices();
   await pool.init();
   return {
-    async lint(req, signal, attachments, transport) {
+    async lint(req: NativeLintRequest, signal, attachments, transport) {
       if (req.retiredTypeServices?.length) {
         // Cancel workers before retiring host sessions so in-flight reads
         // observe cancellation rather than a closed-session error.
@@ -149,17 +163,21 @@ export async function createPluginLintHostWithRpc(
       };
       signal?.addEventListener('abort', onAbort);
       try {
-        const results = await pool.lintBatch(
-          tasks,
-          (taskId) => {
-            dispatchedTaskIds.push(taskId);
-            if (signal?.aborted) pool.cancelTask(taskId);
-          },
-          transport
-            ? async (request, taskSignal) =>
-                types.query(request, taskSignal, transport)
-            : undefined,
-        );
+        // Only the native host receives Go-owned homogeneous batches.
+        // Public JS and editor requests always use whole-task cloning.
+        const ruleContextId =
+          source === 'native' ? req.ruleContextId : undefined;
+        const onDispatch = (taskId: number) => {
+          dispatchedTaskIds.push(taskId);
+          if (signal?.aborted) pool.cancelTask(taskId);
+        };
+        const query: WorkerTypeTransport | undefined = transport
+          ? async (request, taskSignal) =>
+              types.query(request, taskSignal, transport)
+          : undefined;
+        const results = await (ruleContextId
+          ? enqueueLintBatch(pool, tasks, ruleContextId, onDispatch, query)
+          : pool.lintBatch(tasks, onDispatch, query));
         return buildPluginLintResult(results);
       } finally {
         signal?.removeEventListener('abort', onAbort);

@@ -62,13 +62,6 @@ export interface ScopeFactoryOptions {
   sourceType?: 'module' | 'script' | 'commonjs';
   ecmaVersion?: number | 'latest';
   /**
-   * `languageOptions.globals` from the user's flat-config — a map of
-   * global names to ESLint-compatible access values. Used to seed the
-   * scope-manager so user-declared globals don't false-positive `no-undef`
-   * and similar rules.
-   */
-  globals?: Record<string, GlobalAccess>;
-  /**
    * `languageOptions.parserOptions.ecmaFeatures.impliedStrict`. ESLint
    * v10 default is `false`; setting it `true` treats the source as if
    * it begins with `'use strict'`. Strict mode reserves additional
@@ -282,9 +275,6 @@ function analyze(ast: object, opts: ScopeFactoryOptions): unknown {
     nodejsScope: opts.globalReturn === true,
     fallback: getVisitorKeys,
     childVisitorKeys: VISITOR_KEYS,
-    // `opts.globals` is intentionally NOT passed here — neither eslint-scope
-    // nor the TS analyzer takes globals at construct time, so both paths seed
-    // them post-analysis via seedGlobals below.
   });
 }
 
@@ -571,6 +561,44 @@ function disableGlobal(gs: GlobalScopeLike, name: string): void {
   }
 }
 
+// Only editions that introduce a builtin need distinct tables. This bounds
+// the cache by the language catalog, including for arbitrary version numbers.
+const editions = [
+  ...new Set(ECMASCRIPT_GLOBALS.map(([, version]) => version)),
+].sort((a, b) => b - a);
+interface BuiltinGlobals {
+  map: Record<string, NormalizedGlobalAccess>;
+  names: string[];
+  excluded: string[];
+}
+const builtinTables = new Map<string, BuiltinGlobals>();
+
+function builtinGlobals(version: number, commonjs: boolean): BuiltinGlobals {
+  const edition = editions.find((v) => v <= version) ?? 0;
+  const key = `${edition}:${commonjs}`;
+  const cached = builtinTables.get(key);
+  if (cached) return cached;
+  const map: Record<string, NormalizedGlobalAccess> = Object.create(null);
+  const excluded: string[] = [];
+  for (const [name, introduced] of ECMASCRIPT_GLOBALS) {
+    if (introduced <= edition) map[name] = 'readonly';
+    else excluded.push(name);
+  }
+  if (commonjs) {
+    for (const [name, access] of COMMONJS_GLOBALS) map[name] = access;
+  }
+  const table = { map, names: Object.keys(map), excluded };
+  builtinTables.set(key, table);
+  return table;
+}
+
+function copyBuiltinGlobals(builtin: BuiltinGlobals) {
+  // Reuse the edition's key list when a file first overrides a builtin.
+  const globals: Record<string, NormalizedGlobalAccess> = Object.create(null);
+  for (const name of builtin.names) globals[name] = builtin.map[name];
+  return globals;
+}
+
 /**
  * Apply effective globals (ECMAScript version defaults, CommonJS defaults,
  * flat-config `languageOptions.globals`, and file-level `/* global ... *\/`
@@ -591,29 +619,18 @@ export function applyDeclaredGlobals(
   const gs = sm.globalScope;
   if (!gs) return;
 
-  const normalizedVersion = normalizeEcmaVersion(options.ecmaVersion);
-  const configGlobals: Record<string, NormalizedGlobalAccess> =
-    Object.create(null);
-  const excludedEcmaNames: string[] = [];
-
-  for (const [name, introducedIn] of ECMASCRIPT_GLOBALS) {
-    if (introducedIn <= normalizedVersion) {
-      configGlobals[name] = 'readonly';
-    } else {
-      excludedEcmaNames.push(name);
-    }
-  }
-  if (options.sourceType === 'commonjs') {
-    for (const [name, access] of COMMONJS_GLOBALS) {
-      configGlobals[name] = access;
-    }
-  }
+  const builtin = builtinGlobals(
+    normalizeEcmaVersion(options.ecmaVersion),
+    options.sourceType === 'commonjs',
+  );
+  let configGlobals = builtin.map;
   if (options.globals) {
     for (const [name, access] of Object.entries(options.globals)) {
       const mode = normalizeGlobalAccess(access);
-      if (mode != null) {
-        configGlobals[name] = mode;
-      }
+      if (mode == null) continue;
+      if (configGlobals === builtin.map)
+        configGlobals = copyBuiltinGlobals(builtin);
+      configGlobals[name] = mode;
     }
   }
 
@@ -622,14 +639,17 @@ export function applyDeclaredGlobals(
   if (inlineGlobals) {
     const inlineEntries = Object.entries(inlineGlobals);
     if (inlineEntries.length > 0) {
-      effectiveGlobals = Object.assign(Object.create(null), configGlobals);
+      effectiveGlobals =
+        configGlobals === builtin.map
+          ? copyBuiltinGlobals(builtin)
+          : Object.assign(Object.create(null), configGlobals);
       for (const [name, entry] of inlineEntries) {
         effectiveGlobals[name] = entry.value;
       }
     }
   }
 
-  for (const name of excludedEcmaNames) {
+  for (const name of builtin.excluded) {
     const effective = effectiveGlobals[name];
     if (effective === 'readonly' || effective === 'writable') continue;
     const variable = gs.set?.get(name);
@@ -642,7 +662,12 @@ export function applyDeclaredGlobals(
     }
   }
 
-  for (const [name, mode] of Object.entries(effectiveGlobals)) {
+  const names =
+    effectiveGlobals === builtin.map
+      ? builtin.names
+      : Object.keys(effectiveGlobals);
+  for (const name of names) {
+    const mode = effectiveGlobals[name];
     if (mode === 'off') {
       disableGlobal(gs, name);
       continue;

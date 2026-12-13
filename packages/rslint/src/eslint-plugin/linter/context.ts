@@ -100,6 +100,8 @@ export interface CreateContextOptions {
   cwd?: string;
   /** Raw user options (before schema defaults). */
   userOptions: readonly unknown[];
+  /** A native Worker plan reuses the same JSON user options across files. */
+  sharedJsonOptions?: boolean;
   /** rule.meta.schema for default-filling user options. */
   schema?: RuleSchema;
   /**
@@ -222,6 +224,7 @@ export function createRuleContext(opts: CreateContextOptions): RuleContext {
     opts.userOptions,
     opts.schema,
     opts.defaultOptions,
+    opts.sharedJsonOptions,
   );
 
   // lintFile builds one SourceCode per file (carrying the Go-projected token/comment
