@@ -21,12 +21,13 @@ type classifiedReference struct {
 // logicalVariable groups all declarations of a single name within one lexical
 // scope, mirroring @typescript-eslint/scope-manager's Variable.
 type logicalVariable struct {
-	scope      *scope.Scope
-	name       string
-	defs       []*scope.Variable
-	refs       []classifiedReference
-	refCount   uint32
-	eslintUsed bool
+	scope         *scope.Scope
+	name          string
+	defs          []*scope.Variable
+	refs          []classifiedReference
+	refCount      uint32
+	eslintUsed    bool
+	keepJSXImport bool
 }
 
 type scopeParamBoundary struct {
@@ -40,10 +41,43 @@ type collectedVariables struct {
 	unresolvedByName    map[string][]classifiedReference
 	usedInlineGlobals   map[string]bool
 	paramBoundaries     map[*scope.Scope]scopeParamBoundary
-	// jsxFactoryUnknown reports that the file's JSX may call a factory or
-	// fragment named only by an unseen tsconfig, so any unused value import
-	// might still be required at runtime.
-	jsxFactoryUnknown bool
+	// compilerJSX caches TypeScript's own compiler JSX runtime lazily so
+	// import autofix removal never deletes a binding that tsc may still need
+	// without triggering SubtreeFacts() on files with no unused imports.
+	compilerJSX           scopeanalysis.JSXRuntime
+	compilerJSXChecked    bool
+	hasJSX                bool
+	hasJSXFragmentChecked bool
+	hasJSXFragment        bool
+}
+
+func (c *collectedVariables) mayBeCompilerJSXBinding(ctx rule.RuleContext, name string) bool {
+	file := ctx.SourceFile
+	if file == nil || file.LanguageVariant != core.LanguageVariantJSX {
+		return false
+	}
+	if !c.compilerJSXChecked {
+		c.compilerJSXChecked = true
+		c.compilerJSX = scopeanalysis.CompilerJSXRuntimeFor(ctx)
+		if !c.compilerJSX.Automatic {
+			c.hasJSX = file.SubtreeFacts()&ast.SubtreeContainsJsx != 0
+		}
+	}
+	if !c.hasJSX || c.compilerJSX.Automatic {
+		return false
+	}
+	// Scan for fragments only if their presence could change the result.
+	if c.compilerJSX.MayRequireBinding(name, false) {
+		return true
+	}
+	if !c.compilerJSX.MayRequireBinding(name, true) {
+		return false
+	}
+	if !c.hasJSXFragmentChecked {
+		c.hasJSXFragmentChecked = true
+		c.hasJSXFragment = scopeanalysis.ContainsJSXFragment(file)
+	}
+	return c.hasJSXFragment
 }
 
 func (c *collectedVariables) lookupByFirstDecl(firstDecl *scope.Variable) *logicalVariable {
@@ -382,20 +416,28 @@ func markVariableByNameFromScope(start *scope.Scope, name string, collected *col
 // as used. It returns the number of newly-marked bindings so the caller's
 // remaining counter stays exact.
 func markClassicJSXFactoryInScope(
+	ctx rule.RuleContext,
 	manager *scope.Manager,
 	node *ast.Node,
 	name string,
 	collected *collectedVariables,
-	preserveConstEnums bool,
+	jsx scopeanalysis.JSXRuntime,
 	hasNonGlobalScope bool,
 ) int {
 	marked := 0
-	resolved := scopeanalysis.WalkJSXFactoryBindings(manager, node, name, preserveConstEnums, func(decls []*scope.Variable, _ bool) {
+	resolved := scopeanalysis.WalkJSXFactoryBindings(manager, node, name, jsx.PreserveConstEnums, func(decls []*scope.Variable, _ bool) {
 		if len(decls) == 0 {
 			return
 		}
 		lv := collected.lookupByFirstDecl(decls[0])
 		if lv == nil || lv.eslintUsed {
+			return
+		}
+		// A lint-only factory name cannot turn a type-only import into
+		// a value read. Its module may still supply global JSX declarations.
+		if isImportedAsType(lv) && jsx.Configured && ctx.TypeChecker != nil &&
+			!scopeanalysis.CompilerReadsJSXImport(ctx, node, decls[0]) {
+			lv.keepJSXImport = true
 			return
 		}
 		wasUsed := isVariableUsed(lv)
@@ -642,11 +684,71 @@ func markJSXFactoryUses(ctx rule.RuleContext, manager *scope.Manager, collected 
 	}
 
 	jsx := scopeanalysis.JSXRuntimeFor(ctx)
-	if jsx.Automatic {
+	if !jsx.Automatic {
+		markClassicJSXFactoryUses(ctx, manager, collected, jsx, hasNonGlobalScope)
+	}
+	if typeNS := scopeanalysis.JSXTypeNamespaceFor(ctx); typeNS != "" {
+		markJSXTypeNamespaceUses(ctx, collected, typeNS)
+	}
+}
+
+// markJSXTypeNamespaceUses preserves local bindings that supply TypeScript's
+// `JSX` type namespace (for example `React.JSX` under `jsx: "preserve"` when
+// `settings.react` selects automatic runtime or a custom pragma), so removing
+// them cannot cause `TS7026`.
+func markJSXTypeNamespaceUses(ctx rule.RuleContext, collected *collectedVariables, typeNS string) {
+	var idToVar map[*ast.Node]*logicalVariable
+	remaining := 0
+	for i := range collected.allVars {
+		lv := &collected.allVars[i]
+		if lv.name != typeNS || lv.eslintUsed || isVariableUsed(lv) {
+			continue
+		}
+		if idToVar == nil {
+			idToVar = make(map[*ast.Node]*logicalVariable)
+		}
+		remaining++
+		for _, def := range lv.defs {
+			if def.ID != nil {
+				idToVar[def.ID] = lv
+			}
+		}
+	}
+	if remaining == 0 || ctx.SourceFile.SubtreeFacts()&ast.SubtreeContainsJsx == 0 {
 		return
 	}
-	collected.jsxFactoryUnknown = jsx.RequiresUnknownName(ctx.SourceFile)
-	markClassicJSXFactoryUses(ctx.SourceFile, manager, collected, jsx.Factory, jsx.Fragment, jsx.PreserveConstEnums, hasNonGlobalScope)
+
+	var visit func(*ast.Node) bool
+	visit = func(node *ast.Node) bool {
+		if remaining == 0 {
+			return true
+		}
+		if utils.IsJSDocCommentSyntax(node) {
+			return false
+		}
+		switch node.Kind {
+		case ast.KindJsxOpeningElement, ast.KindJsxSelfClosingElement, ast.KindJsxFragment:
+			if sym := scopeanalysis.ResolveJSXTypeNamespaceBinding(ctx.TypeChecker, node, typeNS); sym != nil {
+				for _, decl := range sym.Declarations() {
+					if name := decl.Name(); name != nil {
+						if lv := idToVar[name]; lv != nil && !lv.eslintUsed {
+							lv.eslintUsed = true
+							remaining--
+							break
+						}
+					}
+				}
+			}
+		}
+		if remaining == 0 {
+			return true
+		}
+		if node.SubtreeFacts()&ast.SubtreeContainsJsx != 0 {
+			return node.ForEachChild(visit)
+		}
+		return false
+	}
+	ctx.SourceFile.AsNode().ForEachChild(visit)
 }
 
 // markClassicJSXFactoryUses handles classic, preserved, and syntax-only JSX
@@ -656,14 +758,13 @@ func markJSXFactoryUses(ctx rule.RuleContext, manager *scope.Manager, collected 
 // preserves hoisted imports and prevents import autofix removal from deleting
 // a runtime-required factory import.
 func markClassicJSXFactoryUses(
-	sourceFile *ast.SourceFile,
+	ctx rule.RuleContext,
 	manager *scope.Manager,
 	collected *collectedVariables,
-	factoryName string,
-	fragmentName string,
-	preserveConstEnums bool,
+	jsx scopeanalysis.JSXRuntime,
 	hasNonGlobalScope bool,
 ) {
+	factoryName, fragmentName := jsx.Factory, jsx.Fragment
 	if fragmentName == factoryName {
 		fragmentName = ""
 	}
@@ -706,14 +807,14 @@ func markClassicJSXFactoryUses(
 		switch node.Kind {
 		case ast.KindJsxOpeningElement, ast.KindJsxSelfClosingElement:
 			if remainingFactory > 0 {
-				remainingFactory -= markClassicJSXFactoryInScope(manager, node, factoryName, collected, preserveConstEnums, hasNonGlobalScope)
+				remainingFactory -= markClassicJSXFactoryInScope(ctx, manager, node, factoryName, collected, jsx, hasNonGlobalScope)
 			}
 		case ast.KindJsxOpeningFragment:
 			if remainingFactory > 0 {
-				remainingFactory -= markClassicJSXFactoryInScope(manager, node, factoryName, collected, preserveConstEnums, hasNonGlobalScope)
+				remainingFactory -= markClassicJSXFactoryInScope(ctx, manager, node, factoryName, collected, jsx, hasNonGlobalScope)
 			}
 			if remainingFragment > 0 {
-				remainingFragment -= markClassicJSXFactoryInScope(manager, node, fragmentName, collected, preserveConstEnums, hasNonGlobalScope)
+				remainingFragment -= markClassicJSXFactoryInScope(ctx, manager, node, fragmentName, collected, jsx, hasNonGlobalScope)
 			}
 		}
 		if remainingFactory == 0 && remainingFragment == 0 {
@@ -721,7 +822,7 @@ func markClassicJSXFactoryUses(
 		}
 		return node.ForEachChild(visit)
 	}
-	sourceFile.AsNode().ForEachChild(visit)
+	ctx.SourceFile.AsNode().ForEachChild(visit)
 }
 
 func forInBodyIsSingleReturn(body *ast.Node) bool {

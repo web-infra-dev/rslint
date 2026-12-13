@@ -45,21 +45,28 @@ func labelsOf(node *ast.Node) []string {
 // isAlwaysTruthyTest mirrors ESLint's `getBooleanValueIfSimpleConstant`: only a
 // literal test can mark the loop infinite, so the code after it is unreachable.
 func isAlwaysTruthyTest(node *ast.Node) bool {
+	value, _ := literalTruthiness(node)
+	return value
+}
+
+func literalTruthiness(node *ast.Node) (value, known bool) {
 	node = ast.SkipParentheses(node)
 	if node == nil {
-		return false
+		return false, false
 	}
 	switch node.Kind {
 	case ast.KindTrueKeyword, ast.KindRegularExpressionLiteral:
-		return true
+		return true, true
+	case ast.KindFalseKeyword, ast.KindNullKeyword:
+		return false, true
 	case ast.KindNumericLiteral:
-		return utils.NormalizeNumericLiteral(node.AsNumericLiteral().Text) != "0"
+		return utils.NormalizeNumericLiteral(node.AsNumericLiteral().Text) != "0", true
 	case ast.KindBigIntLiteral:
-		return utils.NormalizeBigIntLiteral(node.AsBigIntLiteral().Text) != "0"
+		return utils.NormalizeBigIntLiteral(node.AsBigIntLiteral().Text) != "0", true
 	case ast.KindStringLiteral:
-		return node.AsStringLiteral().Text != ""
+		return node.AsStringLiteral().Text != "", true
 	}
-	return false
+	return false, false
 }
 
 // isThrowableIdentifier reports whether completing this identifier is one of
@@ -82,6 +89,9 @@ func isThrowableIdentifier(node *ast.Node) bool {
 		return false
 	case ast.KindBindingElement:
 		binding := parent.AsBindingElement()
+		if binding.Initializer == node {
+			return true
+		}
 		if binding.DotDotDotToken != nil || binding.PropertyName == node {
 			return false
 		}

@@ -72,6 +72,20 @@ function qux() {
 }
 ```
 
+## Differences from upstream
+
+Rslint keeps a return that skips a TypeScript enum emitted as JavaScript.
+Even an empty enum creates an object that a closure can observe. For example,
+removing the return below would initialize `E` before the saved callback runs.
+
+```typescript
+function run(save: (read: () => unknown) => void) {
+  save(() => E);
+  return;
+  enum E {}
+}
+```
+
 ## Original Documentation
 
 - [ESLint: no-useless-return](https://eslint.org/docs/latest/rules/no-useless-return)

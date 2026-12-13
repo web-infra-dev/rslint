@@ -151,12 +151,7 @@ func singleIterationLoops(root *ast.Node, opts ruleOptions) []*ast.Node {
 			if bit == 0 || opts.ignored&bit != 0 {
 				return
 			}
-			if _, known := repeats[node]; !known {
-				// A loop inside a `finally` block is laid out twice; the
-				// candidate list holds it once.
-				candidates = append(candidates, node)
-				repeats[node] = false
-			}
+			candidates = append(candidates, node)
 		},
 		Loop: func(b *cfg.Builder[struct{}], loop *ast.Node) {
 			// Ignored loops are not candidates, so retaining their repeat edge
@@ -178,12 +173,7 @@ func singleIterationLoopsDefault(root *ast.Node) []*ast.Node {
 			if !b.Current().Reachable || !isLoop(node) {
 				return
 			}
-			if _, known := repeats[node]; !known {
-				// A loop inside a `finally` block is laid out twice; the
-				// candidate list holds it once.
-				candidates = append(candidates, node)
-				repeats[node] = false
-			}
+			candidates = append(candidates, node)
 		},
 		Loop: func(b *cfg.Builder[struct{}], loop *ast.Node) {
 			if !b.Current().Reachable {

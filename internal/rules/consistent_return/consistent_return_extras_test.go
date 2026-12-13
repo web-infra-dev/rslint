@@ -24,6 +24,7 @@ func TestConsistentReturnExtras(t *testing.T) {
 		t,
 		&ConsistentReturnRule,
 		[]rule_tester.ValidTestCase{
+			{Code: `function f() { try { try { throw [1]; } catch ([x]) { return 1; } } catch {} }`},
 			// ---- Dimension 4: parenthesized return argument ----
 			{Code: `function foo() { if (a) return (undefined); return; }`, Options: map[string]interface{}{"treatUndefinedAsUnspecified": true}},
 			{Code: `function foo() { if (a) return ((undefined)); return; }`, Options: map[string]interface{}{"treatUndefinedAsUnspecified": true}},
@@ -92,6 +93,11 @@ func TestConsistentReturnExtras(t *testing.T) {
 			{Code: `function foo() { if (a) return undefined; return; }`, Options: []interface{}{map[string]interface{}{"treatUndefinedAsUnspecified": true}}},
 		},
 		[]rule_tester.InvalidTestCase{
+			// ESLint visits the default on its own segment even for a known input.
+			{
+				Code:   `function f() { try { try { throw [1]; } catch ([x = x]) { return 1; } } catch {} }`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "missingReturn", Line: 1, Column: 10, EndLine: 1, EndColumn: 11}},
+			},
 			// ---- Dimension 4: TS type-expression wrappers around the return argument ----
 			{
 				Code:    `function foo() { if (a) return undefined as any; return; }`,

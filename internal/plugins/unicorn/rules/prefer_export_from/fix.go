@@ -10,7 +10,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
 )
 
-func reexportFixes(ctx rule.RuleContext, match reexport, directExports []*ast.ExportDeclaration, exportedText string, jsdocRefs *scopeanalysis.JSDocBindingIndex) []rule.RuleFix {
+func reexportFixes(ctx rule.RuleContext, match reexport, requests *moduleRequests, exportedText string, jsdocRefs *scopeanalysis.JSDocBindingIndex) []rule.RuleFix {
 	file := ctx.SourceFile
 	importDecl := match.imported.DefNode.AsImportDeclaration()
 	exportStmt := match.statement()
@@ -56,10 +56,12 @@ func reexportFixes(ctx rule.RuleContext, match reexport, directExports []*ast.Ex
 		return nil
 	}
 	typeOnly := match.typeOnly || match.imported.IsTypeOnlyImport
+	opts := ctx.Program().Options()
+	verbatim := opts != nil && opts.VerbatimModuleSyntax.IsTrue()
 	// Under verbatimModuleSyntax, a lone inline type import still loads the
 	// module. A type-only re-export can omit that request entirely.
 	if match.removeImport && match.importCount == 1 && match.imported.IsTypeOnlyImport && !importDecl.ImportClause.IsTypeOnly() {
-		if options := ctx.Program().Options(); options != nil && options.VerbatimModuleSyntax.IsTrue() {
+		if verbatim {
 			match.removeImport = false
 		}
 	}
@@ -81,16 +83,36 @@ func reexportFixes(ctx rule.RuleContext, match reexport, directExports []*ast.Ex
 		if !sameModuleName(importedName, match.name) {
 			specifierText = nameText(file, importedName) + " as " + exportedText
 		}
-		target = reusableExport(importDecl, directExports, typeOnly)
-		if typeOnly && (target == nil || !target.IsTypeOnly) {
-			specifierText = "type " + specifierText
+		target = reusableExport(importDecl, requests.directExports, typeOnly)
+		// With verbatim emit, a standalone inline type specifier emits
+		// an empty runtime export from a potentially type-only module.
+		if typeOnly && target == nil && verbatim {
+			prefix = "export type {" + specifierText + "}"
+		} else {
+			if typeOnly && (target == nil || !target.IsTypeOnly) {
+				specifierText = "type " + specifierText
+			}
+			prefix = "export {" + specifierText + "}"
 		}
-		prefix = "export {" + specifierText + "}"
 	}
 
-	// Keep the first request in place when moving the entire runtime import
-	// would cross another dependency and could change evaluation order.
-	inPlace := match.removeImport && match.importCount == 1 && !typeOnly && crossesModuleRequest(file, importDecl, target)
+	// TypeScript can erase an earlier export or a retained import. CommonJS
+	// also installs export getters at the point where it loads the dependency.
+	// Preserve that position when crossing another module request.
+	inPlace := false
+	if !typeOnly {
+		wholeImport := match.removeImport && match.importCount == 1
+		earlier := target != nil && target.Pos() < importDecl.Pos()
+		mayElide := !verbatim && !ast.IsInJSFile(file.AsNode()) && (earlier || match.mayElideImport)
+		if (wholeImport || mayElide || requests.commonJS) && requests.crosses(file, importDecl, match.node, target) {
+			// In CommonJS a named export is bound at the import. An
+			// default expression or variable initializer runs at its own statement.
+			if !wholeImport || requests.commonJS && match.node.Kind != ast.KindExportSpecifier {
+				return nil
+			}
+			inPlace = true
+		}
+	}
 	var insertion rule.RuleFix
 	switch {
 	case inPlace:
@@ -141,12 +163,30 @@ func reexportFixes(ctx rule.RuleContext, match reexport, directExports []*ast.Ex
 	return append(fixes, removeDeclaration(file, exportStmt))
 }
 
-func crossesModuleRequest(file *ast.SourceFile, imported *ast.ImportDeclaration, target *ast.ExportDeclaration) bool {
+type moduleRequests struct {
+	commonJS      bool
+	directExports []*ast.ExportDeclaration
+	requires      []*ast.Node
+}
+
+func (m *moduleRequests) crosses(file *ast.SourceFile, imported *ast.ImportDeclaration, exported *ast.Node, target *ast.ExportDeclaration) bool {
 	destination := len(file.Text())
 	if target != nil {
 		destination = target.Pos()
 	}
 	start, end := min(imported.Pos(), destination), max(imported.Pos(), destination)
+	if m.commonJS {
+		// An assignment can be on the other side of a dependency from
+		// both the import and the proposed direct export.
+		if exported.Kind != ast.KindExportSpecifier {
+			start, end = min(start, exported.Pos()), max(end, exported.Pos())
+		}
+		for _, load := range m.requires {
+			if start < load.Pos() && load.Pos() < end {
+				return true
+			}
+		}
+	}
 	attributes := modules.SourceFromSpecifier(imported.ModuleSpecifier).Attributes()
 	for _, source := range modules.Collect(file, modules.ESModuleReferences) {
 		decl := source.Declaration()

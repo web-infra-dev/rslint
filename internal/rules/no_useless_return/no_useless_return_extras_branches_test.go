@@ -18,6 +18,25 @@ func TestNoUselessReturnExtrasBranches(t *testing.T) {
 		t,
 		&NoUselessReturnRule,
 		[]rule_tester.ValidTestCase{
+			// Emitted enum declarations run, even with no members.
+			{Code: `function f() { return; enum E {} }`},
+			{Code: `/** @jsx h */
+			/** @jsxFrag E */
+			function f(flag: boolean, save: (read: () => unknown) => void) {
+				try { return { ...{ get x(): number { throw 1; } } }; }
+				catch { save(() => <></>); if (flag) { return; } enum E {} }
+			}`, Tsx: true},
+			{Code: `function f(flag: boolean, save: (read: () => unknown) => void) {
+				try { return { ...{ get x(): number { throw 1; } } }; }
+				catch { save(() => E); if (flag) { return; } enum E { X } }
+			}`},
+			{Code: `function f(flag: boolean, save: (read: () => unknown) => void) {
+				save(() => E); if (flag) { return; } enum E {}
+			}`},
+			{Code: `function f(flag: boolean, post: () => number) {
+				try { return { ...{ get x() { throw 1; } } }; }
+				catch { if (flag) return; enum E { X = post() } }
+			}`},
 			// ---- Locks in upstream ReturnStatement() arm 1: an argument marks the earlier returns used. ----
 			{Code: `function f() { if (c) { return; } return 5; }`},
 			// ---- Locks in upstream ReturnStatement() arm 2: isInLoop. ----
@@ -149,6 +168,8 @@ import 'x';`},
 			{Code: `function f() { try { return; } catch (e) { post(); } tail(); }`},
 			// ---- Past the `try` block the shield is gone: what follows the statement clears the return. ----
 			{Code: `function f() { try { if (c) { return; } } catch (e) { post(); } tail(); }`},
+			// Removing the return would execute post() after work() succeeds.
+			{Code: `function f(flag) { if (flag) { try { throw 1; } catch { work(); return; } finally {} } post(); }`},
 			// ---- A return in the `catch` clause is not shielded from the `finally` block. ----
 			{Code: `function f() { try {} catch (e) { return; } finally { post(); } }`},
 			// ---- Locks in upstream getUselessReturns: a segment reached only through the branch that returned still carries the return. ----
@@ -264,8 +285,8 @@ import 'x';`},
 			},
 			// ---- A TypeScript-only declaration is not one of the ESTree types ESLint lists, so it does not clear the return. ----
 			{
-				Code:   `function f() { return; enum E {} }`,
-				Output: []string{`function f() {  enum E {} }`},
+				Code:   `function f() { return; const enum E {} }`,
+				Output: []string{`function f() {  const enum E {} }`},
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "unnecessaryReturn", Line: 1, Column: 16, EndLine: 1, EndColumn: 23},
 				},

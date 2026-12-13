@@ -32,9 +32,10 @@ var PreferExportFromRule = rule.Rule{
 		}
 
 		var imports []*ast.ImportClause
-		var directExports []*ast.ExportDeclaration
+		var requests moduleRequests
 		var localExports map[*ast.Node]localExport
 		var jsxNodes []*ast.Node
+		var hasJSXFragment bool
 		var hasDirectEval bool
 		addExport := func(local *ast.Node, exported localExport) {
 			if local == nil || local.Kind != ast.KindIdentifier {
@@ -60,7 +61,7 @@ var PreferExportFromRule = rule.Rule{
 				}
 				if decl.ModuleSpecifier != nil {
 					if ast.IsStringLiteral(decl.ModuleSpecifier) {
-						directExports = append(directExports, decl)
+						requests.directExports = append(requests.directExports, decl)
 					}
 					return
 				}
@@ -87,12 +88,23 @@ var PreferExportFromRule = rule.Rule{
 					}
 				}
 			},
+			ast.KindImportEqualsDeclaration: func(node *ast.Node) {
+				if ast.IsExternalModuleImportEqualsDeclaration(node) && !node.IsTypeOnly() {
+					requests.requires = append(requests.requires, node)
+				}
+			},
 			ast.KindCallExpression: func(node *ast.Node) {
-				if hasDirectEval || node.AsCallExpression().QuestionDotToken != nil {
+				// TypeScript erases assertions around the callee before emit.
+				callee := ast.SkipOuterExpressions(node.Expression(), ast.OEKAll)
+				if !ast.IsIdentifier(callee) {
 					return
 				}
-				callee := ast.SkipOuterExpressions(node.Expression(), ast.OEKAll)
-				hasDirectEval = ast.IsIdentifier(callee) && callee.Text() == "eval"
+				switch callee.Text() {
+				case "require":
+					requests.requires = append(requests.requires, node)
+				case "eval":
+					hasDirectEval = hasDirectEval || node.AsCallExpression().QuestionDotToken == nil
+				}
 			},
 			// The linter traverses the source file's children, ending at EOF.
 			ast.KindEndOfFile: func(_ *ast.Node) {
@@ -104,6 +116,8 @@ var PreferExportFromRule = rule.Rule{
 					if len(matches) == 0 {
 						return
 					}
+					file, opts := ctx.SourceFile, ctx.Program().Options()
+					requests.commonJS = opts != nil && ast.GetEmitModuleFormatOfFileWorker(file.FileName(), opts, ctx.Program().SourceFileMetadata(file)) == core.ModuleKindCommonJS
 					var jsdocRefs *scopeanalysis.JSDocBindingIndex
 					if ast.IsInJSFile(ctx.SourceFile.AsNode()) && strings.Contains(ctx.SourceFile.Text(), "/**") {
 						index := scopeanalysis.NewJSDocBindingIndex(ctx)
@@ -115,8 +129,13 @@ var PreferExportFromRule = rule.Rule{
 						}
 						jsdocRefs = &index
 					}
+					var compilerJSX *scopeanalysis.JSXRuntime
+					if len(jsxNodes) > 0 {
+						runtime := scopeanalysis.CompilerJSXRuntimeFor(ctx)
+						compilerJSX = &runtime
+					}
 					for _, match := range matches {
-						reportReexport(ctx, match, directExports, hasDirectEval, jsdocRefs)
+						reportReexport(ctx, match, &requests, hasDirectEval, compilerJSX, hasJSXFragment, jsdocRefs)
 					}
 				}
 			},
@@ -125,7 +144,10 @@ var PreferExportFromRule = rule.Rule{
 			collectJSX := func(node *ast.Node) { jsxNodes = append(jsxNodes, node) }
 			listeners[ast.KindJsxOpeningElement] = collectJSX
 			listeners[ast.KindJsxSelfClosingElement] = collectJSX
-			listeners[ast.KindJsxFragment] = collectJSX
+			listeners[ast.KindJsxOpeningFragment] = func(node *ast.Node) {
+				hasJSXFragment = true
+				jsxNodes = append(jsxNodes, node)
+			}
 		}
 		return listeners
 	},
@@ -144,12 +166,25 @@ func (exported localExport) statement() *ast.Node {
 	return exported.node
 }
 
+// A local binding can be required for JSX without counting as a value
+// reference for the compiler's noUnusedLocals check.
+type jsxUse uint8
+
+const (
+	noJSXUse jsxUse = iota
+	namespaceJSXUse
+	implicitJSXUse
+	compilerValueUse
+)
+
 type reexport struct {
 	localExport
-	imported     *scope.Variable
-	importCount  int
-	removeImport bool
-	suggest      bool
+	imported       *scope.Variable
+	importCount    int
+	removeImport   bool
+	soleJSXUse     jsxUse
+	mayElideImport bool
+	suggest        bool
 }
 
 // Include every import name because checkUsedVariables considers the whole
@@ -204,8 +239,10 @@ func findReexports(ctx rule.RuleContext, localExports map[*ast.Node]localExport,
 			references[binding] = append(references[binding], reference.Identifier)
 		}
 	}
+	var jsxUses map[*scope.Variable]jsxUse
 	if len(jsxNodes) != 0 {
-		addJSXFactoryUses(ctx, manager, jsxNodes, references)
+		jsxUses = make(map[*scope.Variable]jsxUse)
+		addJSXFactoryUses(ctx, manager, jsxNodes, jsxUses)
 	}
 
 	var matches []reexport
@@ -223,7 +260,7 @@ func findReexports(ctx rule.RuleContext, localExports map[*ast.Node]localExport,
 			}
 			source := first.DefNode.AsImportDeclaration().ModuleSpecifier
 			if source != nil && ast.IsStringLiteral(source) {
-				matches = appendReexports(matches, bindings[:end], localExports, manager, references, checkUsedVariables)
+				matches = appendReexports(&ctx, matches, bindings[:end], localExports, manager, references, jsxUses, checkUsedVariables)
 			}
 			bindings = bindings[end:]
 		}
@@ -232,17 +269,56 @@ func findReexports(ctx rule.RuleContext, localExports map[*ast.Node]localExport,
 	return matches
 }
 
-func appendReexports(matches []reexport, bindings []*scope.Variable, localExports map[*ast.Node]localExport, manager *scope.Manager, references map[*scope.Variable][]*ast.Node, checkUsedVariables bool) []reexport {
+// A value-space reference can still disappear at emit. TypeScript inlines
+// const enum members in both direct and namespace accesses (E.A, UI.E['A']).
+func keepsRuntimeAlias(ctx *rule.RuleContext, use *ast.Node) bool {
+	if ast.IsValidTypeOnlyAliasUseSite(use) {
+		return false
+	}
+	if ast.IsInJSFile(use) || ctx.Program().Options().GetIsolatedModules() {
+		return true
+	}
+	for ast.IsAccessExpression(use.Parent) && use.Parent.Expression() == use {
+		access := use.Parent
+		if ctx.TypeChecker == nil || ctx.TypeChecker.GetConstantValue(access) != nil {
+			return false
+		}
+		// markPropertyAliasReferenced also skips E in enum Copy { A = E.A }
+		// for ordinary enums. E['A'] and UI.E.A still retain their aliases.
+		if ast.IsIdentifier(use) && ast.IsPropertyAccessExpression(access) && ast.IsEnumMember(access.Parent) {
+			if prop := ctx.TypeChecker.GetSymbolAtLocation(access); prop != nil && prop.Flags()&ast.SymbolFlagsEnumMember != 0 {
+				return false
+			}
+		}
+		use = access
+	}
+	return true
+}
+
+func appendReexports(ctx *rule.RuleContext, matches []reexport, bindings []*scope.Variable, localExports map[*ast.Node]localExport, manager *scope.Manager, references map[*scope.Variable][]*ast.Node, jsxUses map[*scope.Variable]jsxUse, checkUsedVariables bool) []reexport {
 	start := len(matches)
 	var referenceCount int
-	var hasUnusedBinding bool
+	var hasUnusedBinding, keepsImport bool
 	for _, imported := range bindings {
 		if len(imported.Scope.Declarations(imported.Name)) != 1 {
 			return matches[:start]
 		}
 		uses := references[imported]
 		referenceCount += len(uses)
-		hasUnusedBinding = hasUnusedBinding || len(uses) == 0
+		usedInJSX := jsxUses[imported] != noJSXUse
+		if usedInJSX {
+			referenceCount++
+		}
+		hasUnusedBinding = hasUnusedBinding || (len(uses) == 0 && !usedInJSX)
+		soleJSXUse := jsxUses[imported]
+		if (usedInJSX || !keepsImport) && !imported.IsTypeOnlyImport && slices.ContainsFunc(uses, func(use *ast.Node) bool {
+			_, exported := localExports[use]
+			return !exported && keepsRuntimeAlias(ctx, use)
+		}) {
+			soleJSXUse = noJSXUse
+			keepsImport = true
+		}
+		keepsImport = keepsImport || soleJSXUse == compilerValueUse
 		for _, use := range uses {
 			exported, ok := localExports[use]
 			if !ok || imported.ID.Parent.Kind == ast.KindNamespaceImport && isDefaultName(exported.name) {
@@ -250,7 +326,7 @@ func appendReexports(matches []reexport, bindings []*scope.Variable, localExport
 			}
 			if exported.node.Kind == ast.KindVariableStatement {
 				alias := manager.Acquire(exported.node).Declarations(exported.name.Text())
-				if len(alias) != 1 || alias[0].ID != exported.name || len(references[alias[0]]) != 0 {
+				if len(alias) != 1 || alias[0].ID != exported.name || len(references[alias[0]]) != 0 || jsxUses[alias[0]] != noJSXUse {
 					continue
 				}
 			}
@@ -258,8 +334,16 @@ func appendReexports(matches []reexport, bindings []*scope.Variable, localExport
 				localExport:  exported,
 				imported:     imported,
 				importCount:  len(bindings),
-				removeImport: len(uses) == 1 && (!exported.typeOnly || imported.IsTypeOnlyImport),
+				removeImport: !usedInJSX && len(uses) == 1 && (!exported.typeOnly || imported.IsTypeOnlyImport),
+				soleJSXUse:   soleJSXUse,
 			})
+		}
+	}
+	// Module evaluation order belongs to the whole import, including
+	// siblings whose only remaining reference can be erased.
+	if !keepsImport {
+		for i := start; i < len(matches); i++ {
+			matches[i].mayElideImport = !matches[i].removeImport || len(bindings) > 1
 		}
 	}
 	if !checkUsedVariables {
@@ -275,30 +359,82 @@ func appendReexports(matches []reexport, bindings []*scope.Variable, localExport
 
 // JSX can use a local factory without spelling its name at the use site.
 // Resolve each site so an earlier shadowed factory cannot hide a later use.
-func addJSXFactoryUses(ctx rule.RuleContext, manager *scope.Manager, nodes []*ast.Node, references map[*scope.Variable][]*ast.Node) {
+func addJSXFactoryUses(ctx rule.RuleContext, manager *scope.Manager, nodes []*ast.Node, jsxUses map[*scope.Variable]jsxUse) {
 	jsx := scopeanalysis.JSXRuntimeFor(ctx)
-	if jsx.Automatic {
-		return
-	}
-	factory, fragment := jsx.Factory, jsx.Fragment
-	if fragment == factory {
-		fragment = ""
-	}
-	mark := func(node *ast.Node, name string) {
-		decls, _ := scopeanalysis.ResolveJSXFactoryBinding(manager, node, name, jsx.PreserveConstEnums)
-		for _, binding := range decls {
-			if binding.IsValueBinding {
-				references[binding] = append(references[binding], node)
-				return
+	if !jsx.Automatic {
+		factory, fragment := jsx.Factory, jsx.Fragment
+		if fragment == factory {
+			fragment = ""
+		}
+		mark := func(node *ast.Node, name string) {
+			decls, _ := scopeanalysis.ResolveJSXFactoryBinding(manager, node, name, jsx.PreserveConstEnums)
+			for _, binding := range decls {
+				if binding.IsValueBinding {
+					if jsxUses[binding] == compilerValueUse {
+						return
+					}
+					jsxUses[binding] = implicitJSXUse
+					// The checker credits the additional factory of a fragment
+					// and type-only re-exports without retaining their imports.
+					if scopeanalysis.CompilerReadsJSXImport(ctx, node, binding) &&
+						ctx.TypeChecker.GetJsxNamespace(node) == binding.Name {
+						alias := ctx.TypeChecker.GetSymbolAtLocation(binding.ID)
+						if alias != nil && ctx.TypeChecker.GetTypeOnlyAliasDeclaration(alias) == nil {
+							jsxUses[binding] = compilerValueUse
+						}
+					}
+					return
+				}
+			}
+		}
+		for _, node := range nodes {
+			if factory != "" {
+				mark(node, factory)
+			}
+			if fragment != "" && node.Kind == ast.KindJsxOpeningFragment {
+				mark(node, fragment)
 			}
 		}
 	}
-	for _, node := range nodes {
-		if factory != "" {
-			mark(node, factory)
+
+	// Under `jsx: "preserve"` / `"react-native"` with `settings.react`, removing
+	// a local import that supplies TypeScript's `JSX` type namespace (for
+	// example `React.JSX`) breaks type-checking with `TS7026`.
+	typeNS := scopeanalysis.JSXTypeNamespaceFor(ctx)
+	if typeNS == "" {
+		return
+	}
+	var idToVar map[*ast.Node]*scope.Variable
+	for _, lexicalScope := range manager.Scopes {
+		for _, binding := range lexicalScope.ByName[typeNS] {
+			if binding.Kind != scope.DefImport || binding.ID == nil || jsxUses[binding] != noJSXUse {
+				continue
+			}
+			if idToVar == nil {
+				idToVar = make(map[*ast.Node]*scope.Variable)
+			}
+			idToVar[binding.ID] = binding
 		}
-		if fragment != "" && node.Kind == ast.KindJsxFragment {
-			mark(node, fragment)
+	}
+	if len(idToVar) == 0 {
+		return
+	}
+	for _, node := range nodes {
+		sym := scopeanalysis.ResolveJSXTypeNamespaceBinding(ctx.TypeChecker, node, typeNS)
+		if sym == nil {
+			continue
+		}
+		for _, decl := range sym.Declarations() {
+			if name := decl.Name(); name != nil {
+				if binding := idToVar[name]; binding != nil {
+					jsxUses[binding] = namespaceJSXUse
+					delete(idToVar, name)
+					if len(idToVar) == 0 {
+						return
+					}
+					break
+				}
+			}
 		}
 	}
 }
@@ -314,7 +450,15 @@ func nameText(sourceFile *ast.SourceFile, name *ast.Node) string {
 	return utils.TrimmedNodeText(sourceFile, name)
 }
 
-func reportReexport(ctx rule.RuleContext, match reexport, directExports []*ast.ExportDeclaration, hasDirectEval bool, jsdocRefs *scopeanalysis.JSDocBindingIndex) {
+func reportReexport(
+	ctx rule.RuleContext,
+	match reexport,
+	requests *moduleRequests,
+	hasDirectEval bool,
+	compilerJSX *scopeanalysis.JSXRuntime,
+	hasJSXFragment bool,
+	jsdocRefs *scopeanalysis.JSDocBindingIndex,
+) {
 	if match.node.Kind == ast.KindVariableStatement && hasAttachedJSDoc(ctx, match.node) {
 		return
 	}
@@ -325,14 +469,36 @@ func reportReexport(ctx rule.RuleContext, match reexport, directExports []*ast.E
 		Data:        map[string]string{"exported": name},
 	}
 	// Direct eval may read a local binding without an identifier reference in
-	// the source. Keep diagnostics, but don't remove that binding.
-	if hasDirectEval && (match.removeImport || match.node.Kind == ast.KindVariableStatement) {
+	// the source. It can also observe the CommonJS exports object directly.
+	if hasDirectEval && (requests.commonJS || match.removeImport || match.node.Kind == ast.KindVariableStatement) {
 		ctx.ReportNode(match.node, message)
 		return
 	}
+	// A type namespace and a lint-only factory may keep a local binding in
+	// scope without counting as a read for TypeScript's noUnusedLocals.
+	if match.soleJSXUse == implicitJSXUse || match.soleJSXUse == namespaceJSXUse {
+		opts := ctx.Program().Options()
+		// With elision, removing the last explicit use can also remove
+		// the value read by a subsequent JSX transform or direct eval.
+		needsValue := (hasDirectEval || match.soleJSXUse == implicitJSXUse) && !ast.IsInJSFile(ctx.SourceFile.AsNode())
+		if !compilerJSX.Configured || opts.NoUnusedLocals.IsTrue() || (needsValue && !opts.VerbatimModuleSyntax.IsTrue()) {
+			ctx.ReportNode(match.node, message)
+			return
+		}
+	}
+	// Without a project we cannot rule out an unseen factory. Type-only
+	// aliases can also supply compiler bindings absent from runtime scope.
+	if compilerJSX != nil && (!compilerJSX.Configured || match.imported.IsTypeOnlyImport) {
+		removesCompilerJSX := (match.removeImport && compilerJSX.MayRequireBinding(match.imported.Name, hasJSXFragment)) ||
+			(match.node.Kind == ast.KindVariableStatement && compilerJSX.MayRequireBinding(match.name.Text(), hasJSXFragment))
+		if removesCompilerJSX {
+			ctx.ReportNode(match.node, message)
+			return
+		}
+	}
 	if match.suggest {
 		ctx.ReportNodeWithDeferredSuggestions(match.node, message, func() []rule.RuleSuggestion {
-			fixes := reexportFixes(ctx, match, directExports, name, jsdocRefs)
+			fixes := reexportFixes(ctx, match, requests, name, jsdocRefs)
 			if len(fixes) == 0 {
 				return nil
 			}
@@ -344,7 +510,7 @@ func reportReexport(ctx rule.RuleContext, match reexport, directExports []*ast.E
 		return
 	}
 	ctx.ReportNodeWithDeferredFixes(match.node, message, func() []rule.RuleFix {
-		return reexportFixes(ctx, match, directExports, name, jsdocRefs)
+		return reexportFixes(ctx, match, requests, name, jsdocRefs)
 	})
 }
 
