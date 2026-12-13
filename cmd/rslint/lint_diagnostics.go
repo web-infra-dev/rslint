@@ -113,10 +113,7 @@ const (
 	allowFileUnsupported
 )
 
-// allowFileWarning is the structured form of a "this CLI-specified file
-// won't be linted" diagnostic. Returned by collectAllowFileWarnings so the
-// emission policy (skip in --type-check-only, format with relative paths,
-// etc.) can be unit-tested without capturing stderr.
+// allowFileWarning records why the linter skipped an explicitly requested file.
 type allowFileWarning struct {
 	Path string // absolute, normalized — matches what was put in allowFiles
 	Kind allowFileWarningKind
@@ -142,18 +139,12 @@ func formatAllowFileWarning(w allowFileWarning, currentDirectory tspath.RootedDi
 	return ""
 }
 
-// collectAllowFileWarnings maps target-plan explicit-file outcomes to CLI
-// messages. It performs no filesystem or config lookup: target selection has
-// already frozen the file identity, owner, ignore decision, existence, and
-// extension support. Program membership is deliberately not consulted because
-// a file outside every tsconfig can still be linted.
+// collectAllowFileWarnings classifies skipped files using the target plan
+// without repeating filesystem or config lookups. A file outside every
+// tsconfig can still be linted, so program membership is irrelevant here.
 //
-// This is a Phase-1 concern only. In --type-check-only mode the lint phase
-// is skipped, so callers MUST gate emission on `!typeCheckOnly` — otherwise
-// users see misleading messages like "is ignored because of a matching
-// ignore pattern" while Phase 2 happily reports type errors for that same
-// file. See website/docs/en/guide/type-checking.md ("type-check is not
-// constrained by `files`/`ignores`").
+// handleLintCommand decides whether to print these notices. --quiet hides
+// them, and --type-check-only skips the lint phase they describe.
 func collectAllowFileWarnings(
 	outcomes []target.ExplicitFileOutcome,
 ) []allowFileWarning {

@@ -1693,10 +1693,8 @@ func TestShouldShortCircuitMachineOutput_LintModeKeepsRunningOtherwise(t *testin
 
 // --- allowFileWarning ---
 //
-// collectAllowFileWarnings is the structured form of "this CLI file won't
-// be linted" diagnostics. formatAllowFileWarning is the message renderer.
-// We test them separately so the policy (when to emit) and the wording
-// (what the message looks like) are pinned independently.
+// These tests check skip reasons and message formatting separately.
+// CLI tests cover when the notices appear on stderr.
 
 func TestFormatAllowFileWarning_NotFound(t *testing.T) {
 	msg := formatAllowFileWarning(
