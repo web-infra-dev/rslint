@@ -284,6 +284,15 @@ func (c *buildContext) enableConcurrentProgramQueries() {
 	}
 }
 
+func (c *buildContext) hintSourceCount(n int) {
+	if c == nil || n <= 0 {
+		return
+	}
+	if g := c.current.Load(); g != nil {
+		g.sources.HintSourceCount(n)
+	}
+}
+
 func (c *buildContext) compilerFS() vfs.FS {
 	return c.current.Load().compilerFS()
 }

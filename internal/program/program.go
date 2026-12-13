@@ -548,7 +548,14 @@ func (p *Program) NoEmitDiagnostics(ctx context.Context) []*ast.Diagnostic {
 // IsSourceFileDefaultLibrary answers against the source generation's compiler
 // options and host without exposing its private adapter.
 func (p *Program) IsSourceFileDefaultLibrary(file *ast.SourceFile) bool {
-	if !p.OwnsSourceFile(file) || !file.IsDeclarationFile {
+	if file == nil || !file.IsDeclarationFile || !p.OwnsSourceFile(file) {
+		return false
+	}
+	return p.isOwnedSourceFileDefaultLibrary(file)
+}
+
+func (p *Program) isOwnedSourceFileDefaultLibrary(file *ast.SourceFile) bool {
+	if !file.IsDeclarationFile {
 		return false
 	}
 	if p.source.isSourceFileDefaultLibrary(file) {
@@ -601,7 +608,7 @@ func (p *Program) NonDefaultLibrarySourceFileCount() int {
 	}
 	count := 0
 	for _, sf := range p.source.sourceFiles() {
-		if !p.IsSourceFileDefaultLibrary(sf) {
+		if sf != nil && !p.isOwnedSourceFileDefaultLibrary(sf) {
 			count++
 		}
 	}
@@ -617,11 +624,11 @@ func (p *Program) FirstPartySourceFiles() []*ast.SourceFile {
 	if !p.IsValid() {
 		return nil
 	}
-	all := p.SourceFiles()
+	all := p.source.sourceFiles()
 	var rootFiles map[*ast.SourceFile]struct{}
-	out := make([]*ast.SourceFile, 0, len(all))
+	out := make([]*ast.SourceFile, 0, min(len(all), 64))
 	for _, sf := range all {
-		if sf == nil || p.IsSourceFileDefaultLibrary(sf) || p.IsSourceFileFromExternalLibrary(sf) {
+		if sf == nil || p.isOwnedSourceFileDefaultLibrary(sf) || p.source.isSourceFileFromExternalLibrary(sf) {
 			continue
 		}
 		if sf.IsDeclarationFile {

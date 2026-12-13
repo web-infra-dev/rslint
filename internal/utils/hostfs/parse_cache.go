@@ -81,11 +81,19 @@ type SourceSnapshotFSProvider interface {
 	SourceSnapshotFS() vfs.FS
 }
 
+const sourceSnapshotShardCount = 64
+
 type sourceSnapshotGeneration struct {
-	overlay  *OverlayVFS
-	base     *sourceSnapshotGeneration
-	entries  sync.Map // exact opts.FileName -> sourceSnapshot
-	inflight sync.Map // exact opts.FileName -> *sourceSnapshotFlight
+	overlay   *OverlayVFS
+	base      *sourceSnapshotGeneration
+	shardHint atomic.Int32
+	shards    [sourceSnapshotShardCount]sourceSnapshotShard
+}
+
+type sourceSnapshotShard struct {
+	mu       sync.RWMutex
+	entries  map[string]sourceSnapshot
+	inflight map[string]*sourceSnapshotFlight
 }
 
 type sourceSnapshot struct {
@@ -94,7 +102,7 @@ type sourceSnapshot struct {
 }
 
 type sourceSnapshotFlight struct {
-	ready     chan struct{}
+	wg        sync.WaitGroup
 	snapshot  sourceSnapshot
 	ok        bool
 	completed bool
@@ -429,10 +437,38 @@ func WithSourceSnapshots(host compiler.CompilerHost, cache *ParseCache) compiler
 	return WithCompilerCaches(host, nil, cache)
 }
 
+// HintSourceCount pre-sizes shard entry maps lazily when their first snapshot
+// is published, avoiding repeated map growth during large batch preflight reads
+// without allocating maps for untouched shards or empty caches.
+func (c *ParseCache) HintSourceCount(n int) {
+	if c == nil || n <= 0 {
+		return
+	}
+	generation := c.currentSourceGeneration()
+	for generation.base != nil {
+		generation = generation.base
+	}
+	perShard := int32(min((n+sourceSnapshotShardCount-1)/sourceSnapshotShardCount, 1<<20))
+	for {
+		old := generation.shardHint.Load()
+		if perShard <= old || generation.shardHint.CompareAndSwap(old, perShard) {
+			return
+		}
+	}
+}
+
 // ReadSourceText lets construction preflight share the same immutable bytes
 // later consumed by compiler hosts. It does not parse or retain an AST.
 func (c *ParseCache) ReadSourceText(fsys vfs.FS, fileName string) (string, bool) {
-	return c.SnapshotReader(fsys)(fileName)
+	rooted, ok := tspath.TryRootedFilePathFromAbsolute(fileName)
+	if !ok {
+		return "", false
+	}
+	if c != nil && c.bindSourceSnapshotFS(fsys) {
+		snapshot, ok := c.acquireSourceSnapshot(fsys, c.currentSourceGeneration(), rooted)
+		return snapshot.text, ok
+	}
+	return fsys.ReadFile(rooted)
 }
 
 // SnapshotReader binds a batch of reads to a single source generation.
@@ -491,98 +527,103 @@ func (h *cachingCompilerHost) GetSourceFile(opts ast.SourceFileParseOptions) *as
 	return parser.ParseSourceFile(opts, text, core.EnsureScriptKindFromFileName(opts.FileName))
 }
 
+func (g *sourceSnapshotGeneration) shardFor(fileName string) *sourceSnapshotShard {
+	return &g.shards[xxh3.HashString(fileName)&(sourceSnapshotShardCount-1)]
+}
+
 func (c *ParseCache) acquireSourceSnapshot(
 	fsys vfs.FS,
 	generation *sourceSnapshotGeneration,
 	path tspath.RootedFilePath,
 ) (sourceSnapshot, bool) {
 	fileName := path.AsString()
-	if generation.base != nil && !generation.overlay.HasVirtualFile(fileName) {
+	for generation.base != nil && !generation.overlay.HasVirtualFile(fileName) {
 		generation = generation.base
 	}
+	shard := generation.shardFor(fileName)
 	for {
-		if value, ok := generation.entries.Load(fileName); ok {
-			if snapshot, ok := value.(sourceSnapshot); ok {
-				return snapshot, true
-			}
+		shard.mu.RLock()
+		snapshot, ok := shard.entries[fileName]
+		shard.mu.RUnlock()
+		if ok {
+			return snapshot, true
 		}
 
-		candidate := &sourceSnapshotFlight{ready: make(chan struct{})}
-		actual, loaded := generation.inflight.LoadOrStore(fileName, candidate)
-		if loaded {
-			flight := mustSourceSnapshotFlight(actual)
-			<-flight.ready
+		shard.mu.Lock()
+		if snapshot, ok := shard.entries[fileName]; ok {
+			shard.mu.Unlock()
+			return snapshot, true
+		}
+		if flight, inflight := shard.inflight[fileName]; inflight {
+			shard.mu.Unlock()
+			flight.wg.Wait()
 			if flight.completed {
 				return flight.snapshot, flight.ok
 			}
 			// The owner panicked. Retry rather than leaving this caller blocked.
 			continue
 		}
-
-		// As with the AST layer, close the small race between the initial
-		// cache lookup and becoming the single-flight owner.
-		if value, ok := generation.entries.Load(fileName); ok {
-			if snapshot, ok := value.(sourceSnapshot); ok {
-				candidate.snapshot = snapshot
-				candidate.ok = true
-				candidate.completed = true
-				completeSourceSnapshotFlight(generation, fileName, candidate)
-				return snapshot, true
-			}
+		flight := &sourceSnapshotFlight{}
+		flight.wg.Add(1)
+		if shard.inflight == nil {
+			shard.inflight = make(map[string]*sourceSnapshotFlight)
 		}
-		return c.readAndPublishSourceSnapshot(fsys, generation, path, candidate)
+		shard.inflight[fileName] = flight
+		shard.mu.Unlock()
+
+		return c.readAndPublishSourceSnapshot(fsys, generation, shard, path, flight)
 	}
 }
 
 func (c *ParseCache) readAndPublishSourceSnapshot(
 	fsys vfs.FS,
 	generation *sourceSnapshotGeneration,
+	shard *sourceSnapshotShard,
 	path tspath.RootedFilePath,
 	flight *sourceSnapshotFlight,
 ) (sourceSnapshot, bool) {
 	fileName := path.AsString()
-	completed := false
 	defer func() {
-		if !completed {
+		if !flight.completed {
 			// A panicking VFS must not strand Programs waiting on the same file.
-			completeSourceSnapshotFlight(generation, fileName, flight)
+			shard.mu.Lock()
+			if shard.inflight[fileName] == flight {
+				delete(shard.inflight, fileName)
+			}
+			shard.mu.Unlock()
+			flight.wg.Done()
 		}
 	}()
 
 	text, ok := fsys.ReadFile(path)
-	if !ok {
-		flight.completed = true
-		completed = true
-		completeSourceSnapshotFlight(generation, fileName, flight)
-		return sourceSnapshot{}, false
+	var snapshot sourceSnapshot
+	if ok {
+		snapshot = sourceSnapshot{text: text, hash: xxh3.HashString128(text)}
 	}
 
-	snapshot := sourceSnapshot{text: text, hash: xxh3.HashString128(text)}
-	actual, _ := generation.entries.LoadOrStore(fileName, snapshot)
+	shard.mu.Lock()
+	if ok {
+		if existing, exists := shard.entries[fileName]; exists {
+			snapshot = existing
+		} else {
+			if shard.entries == nil {
+				if hint := int(generation.shardHint.Load()); hint > 0 {
+					shard.entries = make(map[string]sourceSnapshot, hint)
+				} else {
+					shard.entries = make(map[string]sourceSnapshot)
+				}
+			}
+			shard.entries[fileName] = snapshot
+		}
+	}
+	if shard.inflight[fileName] == flight {
+		delete(shard.inflight, fileName)
+	}
 	flight.snapshot = snapshot
-	if winner, ok := actual.(sourceSnapshot); ok {
-		flight.snapshot = winner
-	}
-	flight.ok = true
+	flight.ok = ok
 	flight.completed = true
-	completed = true
-	completeSourceSnapshotFlight(generation, fileName, flight)
-	return flight.snapshot, true
-}
+	shard.mu.Unlock()
 
-func completeSourceSnapshotFlight(
-	generation *sourceSnapshotGeneration,
-	fileName string,
-	flight *sourceSnapshotFlight,
-) {
-	generation.inflight.CompareAndDelete(fileName, flight)
-	close(flight.ready)
-}
-
-func mustSourceSnapshotFlight(value any) *sourceSnapshotFlight {
-	flight, ok := value.(*sourceSnapshotFlight)
-	if !ok {
-		panic("source snapshot in-flight map contains an unexpected value")
-	}
-	return flight
+	flight.wg.Done()
+	return snapshot, ok
 }

@@ -32,6 +32,35 @@ type readCountingFS struct {
 	reads map[string]int
 }
 
+func (g *sourceSnapshotGeneration) loadSnapshot(fileName string) (sourceSnapshot, bool) {
+	shard := g.shardFor(fileName)
+	shard.mu.RLock()
+	snapshot, ok := shard.entries[fileName]
+	shard.mu.RUnlock()
+	return snapshot, ok
+}
+
+func (g *sourceSnapshotGeneration) hasInflight(fileName string) bool {
+	shard := g.shardFor(fileName)
+	shard.mu.RLock()
+	_, ok := shard.inflight[fileName]
+	shard.mu.RUnlock()
+	return ok
+}
+
+func (g *sourceSnapshotGeneration) allocatedShardCount() int {
+	count := 0
+	for i := range g.shards {
+		shard := &g.shards[i]
+		shard.mu.RLock()
+		if shard.entries != nil || shard.inflight != nil {
+			count++
+		}
+		shard.mu.RUnlock()
+	}
+	return count
+}
+
 func newReadCountingFS(base vfs.FS) *readCountingFS {
 	return &readCountingFS{FS: base, reads: make(map[string]int)}
 }
@@ -423,11 +452,10 @@ func TestCachingHost_ChangedContentRequiresInvalidation(t *testing.T) {
 	if got := fs.readCount(fileName); got != 2 {
 		t.Fatalf("new generation must perform one new read, reads = %d", got)
 	}
-	value, ok := cache.currentSourceGeneration().entries.Load(fileName)
+	snapshot, ok := cache.currentSourceGeneration().loadSnapshot(fileName)
 	if !ok {
 		t.Fatal("changed source snapshot was not published")
 	}
-	snapshot := value.(sourceSnapshot)
 	if snapshot.text != newText || snapshot.hash != xxh3.HashString128(newText) {
 		t.Fatalf("snapshot text/hash pair is inconsistent: %+v", snapshot)
 	}
@@ -783,11 +811,10 @@ func TestCachingHost_ConcurrentMissesUseOneWinningSnapshot(t *testing.T) {
 	if got := fs.readCount(); got != 1 {
 		t.Fatalf("concurrent source lookup performed %d reads, want 1", got)
 	}
-	value, ok := cache.currentSourceGeneration().entries.Load(fileName)
+	snapshot, ok := cache.currentSourceGeneration().loadSnapshot(fileName)
 	if !ok {
 		t.Fatal("winning source snapshot was not stored")
 	}
-	snapshot := value.(sourceSnapshot)
 	if winner.Text() != snapshot.text || snapshot.hash != xxh3.HashString128(snapshot.text) {
 		t.Fatal("winner AST and immutable source text/hash pair diverged")
 	}
@@ -891,7 +918,7 @@ func TestCachingHost_PanicReleasesConcurrentSourceMiss(t *testing.T) {
 	if got := fs.readCount(); got != 2 {
 		t.Fatalf("source reads after one panic = %d, want 2", got)
 	}
-	if _, loaded := cache.currentSourceGeneration().inflight.Load(fileName); loaded {
+	if cache.currentSourceGeneration().hasInflight(fileName) {
 		t.Fatal("panicking source read remained in the in-flight map")
 	}
 }
@@ -1050,20 +1077,168 @@ func TestCachingHost_BypassReadFailureNotCached(t *testing.T) {
 	}
 }
 
-func TestCachingHost_InvalidSourceEntryFallsBackSafely(t *testing.T) {
-	fileName := "/virtual/invalid-entry.ts"
-	text := "export const valid = true;\n"
-	fs := newMemoryReadFS(map[string]string{fileName: text})
-	cache := &ParseCache{}
-	cache.currentSourceGeneration().entries.Store(fileName, "invalid internal value")
-	host := WithParseCache(CreateCompilerHost("/virtual", fs), cache)
+func TestParseCache_LazyShardsAndOverlayHinting(t *testing.T) {
+	t.Setenv("RSLINT_DISABLE_PARSE_CACHE", "")
+	var nilCache *ParseCache
+	nilCache.HintSourceCount(1024)
 
-	source := host.GetSourceFile(testParseOpts(fileName, ast.ExternalModuleIndicatorOptions{}))
-	if source == nil || source.Text() != text {
-		t.Fatalf("invalid internal entry did not fall back to the fresh read: %v", source)
+	baseFS := newMemoryReadFS(map[string]string{
+		"/virtual/base_a.ts": "export const a = 1;\n",
+		"/virtual/base_b.ts": "export const b = 2;\n",
+	})
+	cache := NewParseCache()
+	if got := cache.currentSourceGeneration().allocatedShardCount(); got != 0 {
+		t.Fatalf("fresh generation allocated %d shard maps, want 0", got)
 	}
-	if got := fs.readCount(fileName); got != 1 {
-		t.Fatalf("fallback reads = %d, want 1", got)
+	cache.HintSourceCount(18656)
+	if got := cache.currentSourceGeneration().allocatedShardCount(); got != 0 {
+		t.Fatalf("HintSourceCount eagerly allocated %d shard maps, want 0", got)
+	}
+
+	overlay := NewTypedOverlayVFS(baseFS, map[string]string{
+		"/virtual/base_a.ts": "export const a = 10;\n",
+	})
+	view := cache.OverlaySources(overlay)
+	if got := view.currentSourceGeneration().allocatedShardCount(); got != 0 {
+		t.Fatalf("fresh overlay generation allocated %d shard maps, want 0", got)
+	}
+	// Hinting through an overlay view forwards the bulk capacity hint to the
+	// base generation rather than bloating the 1-file overlay generation.
+	view.HintSourceCount(32768)
+	if got := view.currentSourceGeneration().shardHint.Load(); got != 0 {
+		t.Fatalf("overlay generation shardHint = %d, want 0", got)
+	}
+	if got := cache.currentSourceGeneration().shardHint.Load(); got < 512 {
+		t.Fatalf("base generation shardHint = %d, want >= 512", got)
+	}
+
+	read := view.SnapshotReader(overlay)
+	if text, ok := read("/virtual/base_b.ts"); !ok || text != "export const b = 2;\n" {
+		t.Fatalf("unchanged disk read through overlay = (%q, %v)", text, ok)
+	}
+	if got := view.currentSourceGeneration().allocatedShardCount(); got != 0 {
+		t.Fatalf("unchanged base read allocated %d overlay shard maps, want 0", got)
+	}
+	if text, ok := read("/virtual/base_a.ts"); !ok || text != "export const a = 10;\n" {
+		t.Fatalf("virtual file read through overlay = (%q, %v)", text, ok)
+	}
+	if got := view.currentSourceGeneration().allocatedShardCount(); got != 1 {
+		t.Fatalf("single virtual file allocated %d overlay shard maps, want 1", got)
+	}
+}
+
+func TestParseCache_ShardedSnapshotReaderSingleFlightAndPanicIsolation(t *testing.T) {
+	t.Setenv("RSLINT_DISABLE_PARSE_CACHE", "")
+	// Pick two distinct paths that collide on the exact same source shard so we
+	// verify both per-key single-flight coalescing and same-shard independence
+	// when one key panics in ReadFile.
+	panicPath := "/virtual/shard-panic.ts"
+	targetShard := xxh3.HashString(panicPath) & (sourceSnapshotShardCount - 1)
+	var siblingPath string
+	for i := range 4096 {
+		candidate := fmt.Sprintf("/virtual/shard-sibling-%d.ts", i)
+		if xxh3.HashString(candidate)&(sourceSnapshotShardCount-1) == targetShard {
+			siblingPath = candidate
+			break
+		}
+	}
+	if siblingPath == "" {
+		t.Fatal("failed to construct colliding shard key")
+	}
+
+	contents := map[string]string{
+		siblingPath: "export const sibling = 1;\n",
+	}
+	for i := range 256 {
+		p := fmt.Sprintf("/virtual/batch_%03d.ts", i)
+		contents[p] = fmt.Sprintf("export const v%d = %d;\n", i, i)
+	}
+	base := newMemoryReadFS(contents)
+	fs := &panicOnceSourceFS{
+		FS:      base,
+		path:    panicPath,
+		text:    "export const recovered = 2;\n",
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	cache := NewParseCache()
+	cache.HintSourceCount(len(contents) + 2)
+	read := cache.SnapshotReader(fs)
+
+	ownerPanic := make(chan any, 1)
+	go func() {
+		defer func() { ownerPanic <- recover() }()
+		read(panicPath)
+	}()
+	<-fs.started
+
+	// While panicPath is blocked mid-ReadFile, a colliding key on the SAME shard
+	// must NOT block behind panicPath's flight.
+	siblingDone := make(chan string, 1)
+	go func() {
+		text, ok := read(siblingPath)
+		if !ok {
+			siblingDone <- ""
+			return
+		}
+		siblingDone <- text
+	}()
+	select {
+	case got := <-siblingDone:
+		if got != "export const sibling = 1;\n" {
+			t.Fatalf("same-shard sibling read = %q", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("in-flight read blocked an unrelated file on the same shard")
+	}
+
+	waiter := make(chan string, 1)
+	go func() {
+		text, ok := read(panicPath)
+		if !ok {
+			waiter <- ""
+			return
+		}
+		waiter <- text
+	}()
+	close(fs.release)
+
+	if recovered := <-ownerPanic; recovered == nil {
+		t.Fatal("expected ReadFile panic to propagate to owner")
+	}
+	if got := <-waiter; got != "export const recovered = 2;\n" {
+		t.Fatalf("waiter after panic = %q", got)
+	}
+
+	// Concurrent batch reads across all shards must perform at most 1 cold read
+	// per present file and must not cache missing files.
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range 256 {
+				p := fmt.Sprintf("/virtual/batch_%03d.ts", i)
+				want := fmt.Sprintf("export const v%d = %d;\n", i, i)
+				if got, ok := read(p); !ok || got != want {
+					t.Errorf("read(%q) = (%q, %v), want (%q, true)", p, got, ok, want)
+					return
+				}
+			}
+			if _, ok := read("/virtual/missing.ts"); ok {
+				t.Error("missing file unexpectedly succeeded")
+			}
+		}()
+	}
+	wg.Wait()
+	for i := range 256 {
+		p := fmt.Sprintf("/virtual/batch_%03d.ts", i)
+		if got := base.readCount(p); got != 1 {
+			t.Fatalf("reads for %s = %d, want 1", p, got)
+		}
+	}
+	if got := base.readCount(siblingPath); got != 1 {
+		t.Fatalf("reads for siblingPath = %d, want 1", got)
 	}
 }
 

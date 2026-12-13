@@ -159,6 +159,7 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 		}
 	}
 	if len(roots) > 0 {
+		s.context.hintSourceCount(len(roots))
 		workers := min(runtime.GOMAXPROCS(0), len(roots))
 		if request.SingleThreaded {
 			workers = 1

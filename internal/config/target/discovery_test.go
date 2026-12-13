@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1200,6 +1201,112 @@ func TestDiscoverLintTargets_MissingSymlinkMetadataResolvesFileIdentity(t *testi
 		},
 		ConfigDirectory: configDir,
 	}}, cmpopts.IgnoreFields(File{}, "match"))
+}
+
+func TestDiscoverLintTargets_NestedFrozenPathSpacesAndSlabMatches(t *testing.T) {
+	const (
+		configDir      = "/repo"
+		physicalRoot   = "/real/repo"
+		nestedLexical  = "/repo/packages/sub"
+		nestedPhysical = "/mounted/sub"
+	)
+	const subFileCount = 20 // crosses initial 8-slot TargetMatch slab chunk into 32-slot chunk
+	subFiles := make([]string, 0, subFileCount+2)
+	for i := range subFileCount {
+		subFiles = append(subFiles, "f_"+strconvI(i)+".ts")
+	}
+	subFiles = append(subFiles, "README.md", "data.json")
+
+	fsys := &discoveryMockFS{
+		FS: osvfs.FS(),
+		entries: map[string]vfs.Entries{
+			physicalRoot: {
+				Directories: []string{"packages", "top"},
+				Symlinks:    map[string]struct{}{},
+			},
+			"/real/repo/top": {
+				Files:    []string{"root.ts", "notes.txt"},
+				Symlinks: map[string]struct{}{},
+			},
+			"/real/repo/packages": {
+				Directories: []string{"sub"},
+				Symlinks:    map[string]struct{}{},
+			},
+			nestedPhysical: {
+				Directories: []string{"src"},
+				Symlinks:    map[string]struct{}{},
+			},
+			"/mounted/sub/src": {
+				Files:    subFiles,
+				Symlinks: map[string]struct{}{},
+			},
+		},
+		resolvedPaths: map[string]string{
+			configDir:     physicalRoot,
+			nestedLexical: nestedPhysical,
+		},
+		caseSensitiveFS: true,
+	}
+
+	authored := rslintconfig.RslintConfig{
+		{Files: []string{"**/*.ts"}, Rules: rslintconfig.Rules{"no-console": "error"}},
+	}
+	pathSpaces := rslintconfig.NewPathSpaceSnapshot(
+		map[string]rslintconfig.RslintConfig{configDir: authored},
+		fsys,
+		rslintconfig.DirectoryIdentity{LexicalPath: configDir, CanonicalPath: physicalRoot},
+		rslintconfig.DirectoryIdentity{LexicalPath: nestedLexical, CanonicalPath: nestedPhysical},
+	)
+	gitPolicy := rslintconfig.CollectGitPolicy(
+		authored,
+		configDir,
+		fsys,
+		nil,
+		[]rslintconfig.DirectoryIdentity{{LexicalPath: configDir, CanonicalPath: physicalRoot}},
+	)
+
+	parallel := discoverLintTargetsWithPreparedFiles(
+		authored, configDir, configDir, fsys, nil, nil, nil, false, pathSpaces, gitPolicy,
+	)
+	serial := discoverLintTargetsWithPreparedFiles(
+		authored, configDir, configDir, fsys, nil, nil, nil, true, pathSpaces, gitPolicy,
+	)
+	assert.Equal(t, len(parallel), subFileCount+1)
+	assert.Equal(t, len(serial), len(parallel))
+
+	resolver, err := rslintconfig.NewFileConfigResolverWithPathSpaces(
+		authored, configDir, fsys, pathSpaces, testRuleCatalog(), gitPolicy,
+	)
+	assert.NilError(t, err)
+
+	seenMatchPtrs := make(map[*rslintconfig.TargetMatch]struct{}, len(parallel))
+	byTargetKey := make(map[File]int, len(parallel))
+	cloned := slices.Clone(parallel)
+	assert.Assert(t, slices.Equal(parallel, cloned))
+
+	for i, file := range parallel {
+		assert.Equal(t, file.Path, serial[i].Path)
+		assert.Equal(t, file.CanonicalPath, serial[i].CanonicalPath)
+		assert.Equal(t, file.CanonicalParentPath, serial[i].CanonicalParentPath)
+		if file.Path == "/repo/top/root.ts" {
+			assert.Equal(t, file.CanonicalPath, "/real/repo/top/root.ts")
+			assert.Equal(t, file.CanonicalParentPath, "/real/repo/top")
+		} else {
+			assert.Equal(t, file.CanonicalParentPath, "/mounted/sub/src")
+			assert.Assert(t, strings.HasPrefix(file.CanonicalPath, "/mounted/sub/src/f_"))
+		}
+		match := file.Match()
+		assert.Assert(t, match != nil && match.Selected() && !match.GloballyIgnored())
+		_, dupPtr := seenMatchPtrs[match]
+		assert.Assert(t, !dupPtr, "each discovered target must own a distinct TargetMatch slot")
+		seenMatchPtrs[match] = struct{}{}
+		byTargetKey[file] = i
+
+		resolved := resolver.ResolveTargetWithMatch(file.Identity(), match)
+		assert.Equal(t, len(resolved.EnabledRules), 1)
+		assert.Equal(t, resolved.EnabledRules[0].Name, "no-console")
+	}
+	assert.Equal(t, len(byTargetKey), len(parallel))
 }
 
 func TestDiscoverWalkRootsMapsCanonicalDirectoryAlias(t *testing.T) {

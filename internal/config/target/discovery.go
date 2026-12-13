@@ -133,9 +133,26 @@ func discoverLintTargetsWithinRoot(
 		}
 	}
 
+	var (
+		matchChunk     []rslintconfig.TargetMatch
+		nextMatchChunk = 8
+	)
+	allocTargetMatch := func(match rslintconfig.TargetMatch) *rslintconfig.TargetMatch {
+		if len(matchChunk) == 0 {
+			matchChunk = make([]rslintconfig.TargetMatch, nextMatchChunk)
+			if nextMatchChunk < 512 {
+				nextMatchChunk = min(nextMatchChunk*4, 512)
+			}
+		}
+		slot := &matchChunk[0]
+		*slot = match
+		matchChunk = matchChunk[1:]
+		return slot
+	}
+
 	targetFiles := []File{}
 	seenTargets := make(map[string]struct{})
-	addTarget := func(target File) {
+	addTargetWithMatch := func(target File, match rslintconfig.TargetMatch, allocMatch bool) {
 		target.Path = tspath.NormalizePath(target.Path)
 		if target.CanonicalPath == "" {
 			target.CanonicalPath = target.Path
@@ -152,8 +169,14 @@ func discoverLintTargetsWithinRoot(
 			return
 		}
 		seenTargets[key] = struct{}{}
+		if allocMatch {
+			target.match = allocTargetMatch(match)
+		}
 		target.ConfigDirectory = configDir
 		targetFiles = append(targetFiles, target)
+	}
+	addTarget := func(target File) {
+		addTargetWithMatch(target, rslintconfig.TargetMatch{}, false)
 	}
 
 	addExplicitTargets := func() {
@@ -181,10 +204,11 @@ func discoverLintTargetsWithinRoot(
 	}
 
 	normalizedScanRoot := normalizeWalkPath(scanRoot)
+	directWalkRootID := rslintconfig.ExactPathID(directWalkRoot.LexicalPath)
 	physicalWalkPath := func(walkPath string) string {
 		fullPath := tspath.NormalizePath(tspath.CombinePaths(normalizedScanRoot, walkPath))
 		for current := fullPath; current != ""; current = tspath.GetDirectoryPath(current) {
-			if rslintconfig.ExactPathID(current) == rslintconfig.ExactPathID(directWalkRoot.LexicalPath) {
+			if rslintconfig.ExactPathID(current) == directWalkRootID {
 				break
 			}
 			if physical, frozen := pathSpaces.PhysicalDirectory(current); frozen {
@@ -199,10 +223,29 @@ func discoverLintTargetsWithinRoot(
 		}
 		return tspath.ResolvePath(directWalkRoot.CanonicalPath, walkPath)
 	}
+	childPhysicalDirectory := func(childFullPath, parentPhysicalDir, name string) string {
+		if rslintconfig.ExactPathID(childFullPath) == directWalkRootID {
+			return tspath.ResolvePath(directWalkRoot.CanonicalPath, "")
+		}
+		if physical, frozen := pathSpaces.PhysicalDirectory(childFullPath); frozen {
+			return tspath.ResolvePath(physical, "")
+		}
+		return tspath.ResolvePath(parentPhysicalDir, name)
+	}
+
+	type walkDirectory struct {
+		walkPath    string
+		fullPath    string
+		physicalDir string
+	}
+	type matchedTarget struct {
+		file  File
+		match rslintconfig.TargetMatch
+	}
 
 	var (
 		targetMu  sync.Mutex
-		dirIgnore sync.Map // map[string]bool — pattern check cache
+		dirIgnore sync.Map // map[string]bool — pattern check cache when multiple walk roots overlap
 	)
 
 	stopWalkDirs := normalizeStopWalkDirs(normalizedScanRoot, stopDirs, useCaseSensitive)
@@ -242,9 +285,43 @@ func discoverLintTargetsWithinRoot(
 		return true
 	}
 
-	processFile := func(walkPath, physicalPath string, needsRealpath, gitEntryBlocked bool) {
-		fullPath := tspath.NormalizePath(tspath.CombinePaths(normalizedScanRoot, walkPath))
-		projections := pathProjectionsForWalk(fullPath, physicalPath)
+	processFile := func(
+		parentFullPath, parentPhysicalDir, name string,
+		needsRealpath, gitEntryBlocked bool,
+		matched *[]matchedTarget,
+	) {
+		fullPath := tspath.ResolvePath(parentFullPath, name)
+		physicalPath := tspath.ResolvePath(parentPhysicalDir, name)
+		if directWalkProjection {
+			if rslintconfig.IsDefaultExcludedPath(fullPath, scanRoot, useCaseSensitive) {
+				return
+			}
+			canonicalPath := physicalPath
+			if needsRealpath && fsys != nil {
+				if resolved := hostfs.VFSRealpath(fsys, physicalPath); resolved != "" {
+					canonicalPath = resolved
+				}
+			}
+			// A leaf symlink changes the file identity, never its containing directory.
+			target := File{
+				PathIdentity: rslintconfig.PathIdentity{
+					Path:                fullPath,
+					CanonicalPath:       canonicalPath,
+					CanonicalParentPath: tspath.GetDirectoryPath(physicalPath),
+				},
+				ConfigDirectory: configDir,
+			}
+			match := targetMatcher.MatchFileWithGitEntryBlock(target.Identity(), gitEntryBlocked)
+			if !match.Selected() || match.GloballyIgnored() {
+				return
+			}
+			*matched = append(*matched, matchedTarget{file: target, match: match})
+			return
+		}
+
+		projections := projectPathThroughRequestedDirectories(
+			fullPath, physicalPath, resolvedAllowDirs, useCaseSensitive,
+		)
 		if len(projections) == 0 {
 			if allowFileSet == nil {
 				return
@@ -266,6 +343,9 @@ func discoverLintTargetsWithinRoot(
 			if rslintconfig.IsDefaultExcludedPath(projection, scanRoot, useCaseSensitive) {
 				continue
 			}
+			if !rslintconfig.IsSupportedLintFile(projection) {
+				continue
+			}
 			target := File{
 				PathIdentity: rslintconfig.PathIdentity{
 					Path:                projection,
@@ -274,91 +354,137 @@ func discoverLintTargetsWithinRoot(
 				},
 				ConfigDirectory: configDir,
 			}
-			if !rslintconfig.IsSupportedLintFile(target.Path) {
-				continue
-			}
 			match := targetMatcher.MatchFileWithGitEntryBlock(target.Identity(), gitEntryBlocked)
 			if !match.Selected() || match.GloballyIgnored() {
 				continue
 			}
-			target.match = new(rslintconfig.TargetMatch)
-			*target.match = match
-
-			targetMu.Lock()
-			addTarget(target)
-			targetMu.Unlock()
+			*matched = append(*matched, matchedTarget{file: target, match: match})
 		}
 	}
 
-	work := func(walkPath string) []string {
-		physicalDirectory := physicalWalkPath(walkPath)
-		gitEntryBlocked := allProjectedDirectoriesMatch(
-			tspath.CombinePaths(normalizedScanRoot, walkPath), physicalDirectory,
-			func(directory rslintconfig.DirectoryIdentity) bool {
-				return targetMatcher.GitEntryBlocked(directory, gitWalkRoot)
-			},
-		)
-		entries := readLintDirectory(fsys, physicalDirectory)
-
-		var childDirs []string
-		for _, e := range entries {
-			name := e.name
-			if e.directory {
-				if rslintconfig.IsDefaultExcludedDirectoryName(name, useCaseSensitive) {
-					continue
-				}
-				childPath := path.Join(walkPath, name)
-				if isStoppedWalkPath(childPath, stopWalkDirs, useCaseSensitive) {
-					continue
-				}
-				if cached, ok := dirIgnore.Load(childPath); ok {
-					blocked, _ := cached.(bool)
-					if blocked {
-						continue
-					}
-				} else {
-					childFullPath := tspath.NormalizePath(tspath.CombinePaths(normalizedScanRoot, childPath))
-					blocked := allProjectedDirectoriesMatch(
-						childFullPath, tspath.CombinePaths(physicalDirectory, name),
-						targetMatcher.CanPruneDirectoryEntry,
-					)
-					dirIgnore.Store(childPath, blocked)
-					if blocked {
-						continue
-					}
-				}
-				childDirs = append(childDirs, childPath)
-			} else {
-				processFile(path.Join(walkPath, name), tspath.CombinePaths(physicalDirectory, name), e.needsRealpath, gitEntryBlocked)
-			}
-		}
-		return childDirs
-	}
-
-	pool := newWalkPool(workers)
 	walkRoots := discoverWalkRoots(directWalkRoot, allowDirs)
+	rootInfos := make(map[string]walkDirectory, len(walkRoots))
+	resolveInitialRoot := func(walkPath string) walkDirectory {
+		if info, ok := rootInfos[walkPath]; ok {
+			return info
+		}
+		info := walkDirectory{
+			walkPath:    walkPath,
+			fullPath:    tspath.NormalizePath(tspath.CombinePaths(normalizedScanRoot, walkPath)),
+			physicalDir: physicalWalkPath(walkPath),
+		}
+		rootInfos[walkPath] = info
+		return info
+	}
 	walkRoots = filterInitialWalkRoots(
 		walkRoots,
 		func(walkPath string) bool {
-			fullPath := tspath.NormalizePath(tspath.CombinePaths(normalizedScanRoot, walkPath))
+			info := resolveInitialRoot(walkPath)
 			return allProjectedDirectoriesMatch(
-				fullPath, physicalWalkPath(walkPath),
+				info.fullPath, info.physicalDir,
 				func(directory rslintconfig.DirectoryIdentity) bool {
 					return rslintconfig.IsDefaultExcludedPath(directory.LexicalPath, scanRoot, useCaseSensitive)
 				},
 			)
 		},
 		func(walkPath string) bool {
-			fullPath := tspath.NormalizePath(tspath.CombinePaths(normalizedScanRoot, walkPath))
+			info := resolveInitialRoot(walkPath)
 			return allProjectedDirectoriesMatch(
-				fullPath, physicalWalkPath(walkPath),
+				info.fullPath, info.physicalDir,
 				targetMatcher.CanPruneDirectory,
 			)
 		},
 		stopWalkDirs,
 		useCaseSensitive,
 	)
-	pool.submitMany(walkRoots)
+	if len(walkRoots) == 0 {
+		sort.Slice(targetFiles, func(i, j int) bool { return targetFiles[i].Path < targetFiles[j].Path })
+		return targetFiles
+	}
+
+	useDirIgnoreCache := len(walkRoots) > 1
+	needWalkPath := len(stopWalkDirs) > 0 || useDirIgnoreCache
+
+	work := func(dir walkDirectory) []walkDirectory {
+		gitEntryBlocked := allProjectedDirectoriesMatch(
+			dir.fullPath, dir.physicalDir,
+			func(directory rslintconfig.DirectoryIdentity) bool {
+				return targetMatcher.GitEntryBlocked(directory, gitWalkRoot)
+			},
+		)
+		entries := readLintDirectory(fsys, dir.physicalDir)
+
+		var (
+			childDirs []walkDirectory
+			matched   []matchedTarget
+		)
+		for i, e := range entries {
+			if i > 0 && e.name == entries[i-1].name && e.directory == entries[i-1].directory {
+				continue
+			}
+			name := e.name
+			if e.directory {
+				if rslintconfig.IsDefaultExcludedDirectoryName(name, useCaseSensitive) {
+					continue
+				}
+				var childPath string
+				if needWalkPath {
+					childPath = path.Join(dir.walkPath, name)
+					if isStoppedWalkPath(childPath, stopWalkDirs, useCaseSensitive) {
+						continue
+					}
+					if useDirIgnoreCache {
+						if cached, ok := dirIgnore.Load(childPath); ok {
+							if blocked, _ := cached.(bool); blocked {
+								continue
+							}
+							childFullPath := tspath.ResolvePath(dir.fullPath, name)
+							childDirs = append(childDirs, walkDirectory{
+								walkPath:    childPath,
+								fullPath:    childFullPath,
+								physicalDir: childPhysicalDirectory(childFullPath, dir.physicalDir, name),
+							})
+							continue
+						}
+					}
+				}
+				childFullPath := tspath.ResolvePath(dir.fullPath, name)
+				childPhysical := childPhysicalDirectory(childFullPath, dir.physicalDir, name)
+				blocked := allProjectedDirectoriesMatch(
+					childFullPath, childPhysical,
+					targetMatcher.CanPruneDirectoryEntry,
+				)
+				if useDirIgnoreCache {
+					dirIgnore.Store(childPath, blocked)
+				}
+				if blocked {
+					continue
+				}
+				childDirs = append(childDirs, walkDirectory{
+					walkPath:    childPath,
+					fullPath:    childFullPath,
+					physicalDir: childPhysical,
+				})
+			} else if rslintconfig.IsSupportedLintFile(name) {
+				processFile(dir.fullPath, dir.physicalDir, name, e.needsRealpath, gitEntryBlocked, &matched)
+			}
+		}
+		if len(matched) > 0 {
+			targetMu.Lock()
+			for _, item := range matched {
+				addTargetWithMatch(item.file, item.match, true)
+			}
+			targetMu.Unlock()
+		}
+		return childDirs
+	}
+
+	initialDirs := make([]walkDirectory, len(walkRoots))
+	for i, root := range walkRoots {
+		initialDirs[i] = resolveInitialRoot(root)
+	}
+	pool := newWalkPoolFor[walkDirectory](workers)
+	pool.submitMany(initialDirs)
 	pool.run(work)
 
 	sort.Slice(targetFiles, func(i, j int) bool { return targetFiles[i].Path < targetFiles[j].Path })

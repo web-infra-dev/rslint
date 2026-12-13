@@ -1414,6 +1414,28 @@ func TestIsSourceFileDefaultLibraryAndNonDefaultCount(t *testing.T) {
 		}
 	})
 
+	t.Run("FirstPartySourceFiles excludes external libraries and non-root declarations", func(t *testing.T) {
+		baseFS := bundled.WrapFS(osvfs.FS())
+		dir := "/virtual-first-party-filter"
+		fsys := hostfs.NewOverlayVFS(baseFS, map[string]string{
+			"/virtual-first-party-filter/tsconfig.json":                     `{"compilerOptions":{"noLib":true,"moduleResolution":"node10"},"files":["entry.ts","public.d.ts"]}`,
+			"/virtual-first-party-filter/entry.ts":                          `import "ext-pkg"; import "./dep"; export const ok = 1;`,
+			"/virtual-first-party-filter/public.d.ts":                       "export declare const pub: string;",
+			"/virtual-first-party-filter/dep.d.ts":                          "export declare const dep: number;",
+			"/virtual-first-party-filter/node_modules/ext-pkg/package.json": `{"name":"ext-pkg","types":"index.d.ts"}`,
+			"/virtual-first-party-filter/node_modules/ext-pkg/index.d.ts":   "export declare const ext: boolean;",
+		})
+		cp, err := hostfs.CreateProgram(false, fsys, dir, "tsconfig.json", hostfs.CreateCompilerHost(dir, fsys))
+		if err != nil {
+			t.Fatalf("CreateProgram: %v", err)
+		}
+		prog := lintprogram.NewFromCompiler(cp)
+		first := prog.FirstPartySourceFiles()
+		if len(first) != 2 {
+			t.Fatalf("len(FirstPartySourceFiles()) = %d, want 2 (entry.ts + root public.d.ts)", len(first))
+		}
+	})
+
 	t.Run("explicitly listed standard library in files still classifies as default library", func(t *testing.T) {
 		baseFS := bundled.WrapFS(osvfs.FS())
 		dir := "/virtual-explicit-lib"

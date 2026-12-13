@@ -6230,6 +6230,35 @@ func TestPlanLoadsCompletionPreservesSessionSnapshotsForReuse(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("preflight shares sharded snapshots with Load and falls back on unreadable root", func(t *testing.T) {
+		if err := os.WriteFile(pathA, []byte(originalA), 0o644); err != nil {
+			t.Fatalf("reset a.ts: %v", err)
+		}
+		countingFS := &programReadCountingFS{FS: fsys, reads: make(map[string]int)}
+		session := NewSession(countingFS)
+		loads, err := session.PlanLoads(request, dir, false)
+		if err != nil || len(loads) != 2 {
+			t.Fatalf("PlanLoads loads=%d, err=%v", len(loads), err)
+		}
+		for i, load := range loads {
+			if _, loadErr := load.Load(); loadErr != nil {
+				t.Fatalf("load %d: %v", i, loadErr)
+			}
+		}
+		if gotA, gotB := countingFS.readCount(pathA), countingFS.readCount(pathB); gotA != 1 || gotB != 1 {
+			t.Fatalf("preflight + Program construction reads = (%d, %d), want (1, 1)", gotA, gotB)
+		}
+
+		// When Stat/FileExists succeeds but byte-level ReadFile fails (e.g. chmod 000),
+		// PlanLoads must reject streaming and store the authoritative whole-binding fallback.
+		unreadableFS := &unreadableProjectConfigFS{FS: fsys, configPath: pathB}
+		fallbackSession := NewSession(unreadableFS)
+		fallbackLoads, err := fallbackSession.PlanLoads(request, dir, false)
+		if err != nil || len(fallbackLoads) != 0 {
+			t.Fatalf("unreadable root PlanLoads = (%d, %v), want fallback (0, nil)", len(fallbackLoads), err)
+		}
+	})
 }
 
 type dirEntriesCountingFS struct {

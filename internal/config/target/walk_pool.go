@@ -16,27 +16,31 @@ import "sync"
 // workers=1 degenerates to an effectively serial DFS-style traversal (LIFO
 // pops the most recently submitted dir); the only goroutine is the worker
 // itself. This is what --singleThreaded relies on.
-type walkPool struct {
+type walkPool[T any] struct {
 	mu      sync.Mutex
 	cond    *sync.Cond
-	queue   []string
+	queue   []T
 	idle    int
 	workers int
 	done    bool
 }
 
-func newWalkPool(workers int) *walkPool {
+func newWalkPool(workers int) *walkPool[string] {
+	return newWalkPoolFor[string](workers)
+}
+
+func newWalkPoolFor[T any](workers int) *walkPool[T] {
 	if workers < 1 {
 		workers = 1
 	}
-	p := &walkPool{workers: workers}
+	p := &walkPool[T]{workers: workers}
 	p.cond = sync.NewCond(&p.mu)
 	return p
 }
 
 // submitMany appends dirs to the queue and wakes idle workers. Safe to call
 // from any goroutine.
-func (p *walkPool) submitMany(dirs []string) {
+func (p *walkPool[T]) submitMany(dirs []T) {
 	if len(dirs) == 0 {
 		return
 	}
@@ -50,16 +54,18 @@ func (p *walkPool) submitMany(dirs []string) {
 	}
 }
 
-// take pops a job from the queue, blocking if empty. Returns ("", false)
+// take pops a job from the queue, blocking if empty. Returns (zero, false)
 // only when the queue is empty AND every worker is simultaneously idle —
 // which means no more work will ever appear.
-func (p *walkPool) take() (string, bool) {
+func (p *walkPool[T]) take() (T, bool) {
+	var zero T
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for {
 		if len(p.queue) > 0 {
 			n := len(p.queue) - 1
 			dir := p.queue[n]
+			p.queue[n] = zero
 			p.queue = p.queue[:n]
 			return dir, true
 		}
@@ -67,11 +73,11 @@ func (p *walkPool) take() (string, bool) {
 		if p.idle == p.workers {
 			p.done = true
 			p.cond.Broadcast()
-			return "", false
+			return zero, false
 		}
 		p.cond.Wait()
 		if p.done {
-			return "", false
+			return zero, false
 		}
 		p.idle--
 	}
@@ -84,7 +90,7 @@ func (p *walkPool) take() (string, bool) {
 // When workers == 1, runs the loop on the calling goroutine directly — no
 // goroutines are spawned at all. This is what --singleThreaded relies on:
 // callers can rely on the Go side spawning no extra goroutines.
-func (p *walkPool) run(work func(string) []string) {
+func (p *walkPool[T]) run(work func(T) []T) {
 	if p.workers == 1 {
 		for {
 			dir, ok := p.take()
