@@ -5,6 +5,8 @@
 package typescriptutil
 
 import (
+	"slices"
+
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -156,61 +158,36 @@ func IsClassImplementsOrInterfaceExtends(node *ast.Node) bool {
 	return false
 }
 
-// FirstSpreadIndex returns the index of the first SpreadElement argument in a
-// call expression, or -1 when there is none. Arguments before the first spread
-// can still be mapped to parameters by index; arguments at or past it cannot.
-//
-// Extracted from no_unnecessary_condition because strict_boolean_expressions
-// needs the same predicate-parameter mapping; mirrors typescript-eslint's
-// `firstSpreadIndex` helper.
-func FirstSpreadIndex(callExpr *ast.CallExpression) int {
-	for i, arg := range callExpr.Arguments.Nodes {
-		if ast.IsSpreadElement(arg) {
-			return i
-		}
-	}
-	return -1
-}
-
-// FindTruthinessAssertedArgument returns the argument node corresponding to a
-// truthiness-assertion call (`function f(x): asserts x`), or nil when the call
-// is not such an assertion. Mirrors typescript-eslint's
-// `findTruthinessAssertedArgument`:
-//   - the resolved signature must carry an `asserts` type predicate with no
-//     `Type()` (a truthiness assertion, not a type guard);
-//   - the asserted parameter index must map to an argument before any spread.
-//
-// Extracted from no_unnecessary_condition to satisfy the plugin's
-// duplicate-across-rules rule (strict_boolean_expressions consumes the same
-// helper for its CallExpression listener).
-func FindTruthinessAssertedArgument(tc *checker.Checker, callExpr *ast.CallExpression) *ast.Node {
+// CallPredicateArgument resolves an identifier predicate once and maps
+// its parameter to the call argument. A spread at or before the parameter
+// makes the correspondence ambiguous.
+func CallPredicateArgument(tc *checker.Checker, callExpr *ast.CallExpression) (*ast.Node, *checker.TypePredicate) {
 	sig := checker.Checker_getResolvedSignature(tc, callExpr.AsNode(), nil, checker.CheckModeNormal)
 	if sig == nil {
-		return nil
+		return nil, nil
 	}
+	pred := tc.GetTypePredicateOfSignature(sig)
+	if pred == nil || (pred.Kind() != checker.TypePredicateKindIdentifier && pred.Kind() != checker.TypePredicateKindAssertsIdentifier) {
+		return nil, nil
+	}
+	index := int(pred.ParameterIndex())
+	if index < 0 || index >= len(callExpr.Arguments.Nodes) {
+		return nil, nil
+	}
+	if slices.ContainsFunc(callExpr.Arguments.Nodes[:index+1], ast.IsSpreadElement) {
+		return nil, nil
+	}
+	return callExpr.Arguments.Nodes[index], pred
+}
 
-	predicate := tc.GetTypePredicateOfSignature(sig)
-	if predicate == nil {
-		return nil
+// FindTruthinessAssertedArgument returns the argument of an 'asserts x'
+// call. Typed predicates such as 'asserts x is T' assert a different fact.
+func FindTruthinessAssertedArgument(tc *checker.Checker, callExpr *ast.CallExpression) *ast.Node {
+	arg, pred := CallPredicateArgument(tc, callExpr)
+	if pred != nil && pred.Kind() == checker.TypePredicateKindAssertsIdentifier && pred.Type() == nil {
+		return arg
 	}
-
-	if predicate.Type() != nil {
-		return nil
-	}
-
-	if predicate.Kind() != checker.TypePredicateKindAssertsIdentifier {
-		return nil
-	}
-
-	paramIndex := predicate.ParameterIndex()
-	spreadIdx := FirstSpreadIndex(callExpr)
-	if spreadIdx >= 0 && int(paramIndex) >= spreadIdx {
-		return nil
-	}
-	if int(paramIndex) >= len(callExpr.Arguments.Nodes) {
-		return nil
-	}
-	return callExpr.Arguments.Nodes[paramIndex]
+	return nil
 }
 
 // IsWeakPrecedenceParent mirrors typescript-eslint's `isWeakPrecedenceParent`

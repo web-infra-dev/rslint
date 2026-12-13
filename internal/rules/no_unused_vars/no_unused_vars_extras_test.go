@@ -4,6 +4,7 @@
 package no_unused_vars
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
@@ -627,5 +628,39 @@ func extraUsedIgnoredError(name string, additional string, line int, column int,
 		Column:    column,
 		EndLine:   line,
 		EndColumn: endColumn,
+	}
+}
+
+func TestNoUnusedVarsOptionsCachedByRuleSet(t *testing.T) {
+	ctx := (rule.RuleContext{}).WithFileCache(&rule.FileCache{Options: new(rule.OptionCache)})
+	opts := []any{map[string]any{"varsIgnorePattern": "^_"}}
+
+	first := parseOptionsForContext(ctx, opts)
+	second := parseOptionsForContext(ctx, opts)
+	if first != second {
+		t.Fatal("same rule set and options should reuse compiled Config")
+	}
+	if allocs := testing.AllocsPerRun(100, func() {
+		if parseOptionsForContext(ctx, opts) != first {
+			t.Fatal("expected cached Config")
+		}
+	}); allocs != 0 {
+		t.Fatalf("expected 0 B / 0 allocs on warm option lookup, got %v", allocs)
+	}
+
+	otherCtx := (rule.RuleContext{}).WithFileCache(&rule.FileCache{Options: new(rule.OptionCache)})
+	if parseOptionsForContext(otherCtx, opts) == first {
+		t.Fatal("different rule sets must not share compiled Config")
+	}
+
+	// A rule-local global cache would retain handles past their
+	// rule set, even for patterns too large for the shared cache.
+	large := []any{map[string]any{"varsIgnorePattern": "^" + strings.Repeat("a", 5000) + "$"}}
+	re := parseOptionsForContext(ctx, large).varsIgnoreRe
+	if re == nil || parseOptionsForContext(ctx, large).varsIgnoreRe != re {
+		t.Fatal("expected to reuse the compiled pattern within the rule set")
+	}
+	if parseOptionsForContext(otherCtx, large).varsIgnoreRe == re {
+		t.Fatal("an oversized pattern escaped its rule set")
 	}
 }

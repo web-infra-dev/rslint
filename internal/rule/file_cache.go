@@ -7,6 +7,9 @@ type FileCache struct {
 	values                  map[any]any
 	processCurrentDirectory string
 	environment             *RuleEnvironment
+
+	// Options is shared by files using the same prepared rule set.
+	Options *OptionCache
 }
 
 // NewFileCache creates the cache that the linter shares with every rule on one

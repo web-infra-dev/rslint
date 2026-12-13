@@ -71,54 +71,52 @@ func functionReturnsJSXInternal(
 	if fn == nil {
 		return false
 	}
-	var body *ast.Node
 	switch fn.Kind {
-	case ast.KindFunctionDeclaration:
-		body = fn.AsFunctionDeclaration().Body
-	case ast.KindFunctionExpression:
-		body = fn.AsFunctionExpression().Body
-	case ast.KindArrowFunction:
-		body = fn.AsArrowFunction().Body
-		if body != nil && body.Kind != ast.KindBlock {
-			return isJSXExpression(body, acceptNull, pragma, tc, scopes)
-		}
-	case ast.KindMethodDeclaration:
-		body = fn.AsMethodDeclaration().Body
-	case ast.KindGetAccessor:
-		body = fn.AsGetAccessorDeclaration().Body
-	case ast.KindSetAccessor:
-		body = fn.AsSetAccessorDeclaration().Body
+	case ast.KindFunctionDeclaration, ast.KindFunctionExpression, ast.KindArrowFunction,
+		ast.KindMethodDeclaration, ast.KindGetAccessor, ast.KindSetAccessor:
+	default:
+		return false
 	}
+	body := fn.Body()
 	if body == nil {
 		return false
 	}
-	found := false
-	var visit ast.Visitor
-	visit = func(n *ast.Node) bool {
-		if found || n == nil {
-			return found
-		}
-		switch n.Kind {
-		case ast.KindReturnStatement:
-			rs := n.AsReturnStatement()
-			if rs.Expression != nil && isJSXExpression(rs.Expression, acceptNull, pragma, tc, scopes) {
-				found = true
+	if pragma == "" {
+		pragma = DefaultReactPragma
+	}
+	if !ast.IsBlock(body) {
+		return isJSXExpression(body, acceptNull, pragma, tc, scopes)
+	}
+	// A literal return can skip all preceding setup. Delay name lookup
+	// until the source-order walk in case an earlier return already matches.
+	statements := body.AsBlock().Statements.Nodes
+	if len(statements) == 0 {
+		return false
+	}
+	if last := statements[len(statements)-1]; ast.IsReturnStatement(last) {
+		if expr := last.Expression(); expr != nil {
+			value := ast.SkipParentheses(expr)
+			if IsJsxLike(value) || acceptNull && value.Kind == ast.KindNullKeyword {
 				return true
 			}
-		case ast.KindFunctionExpression,
-			ast.KindFunctionDeclaration,
-			ast.KindArrowFunction,
-			ast.KindMethodDeclaration,
-			ast.KindGetAccessor,
-			ast.KindSetAccessor,
-			ast.KindConstructor:
-			return false
 		}
-		n.ForEachChild(visit)
-		return found
 	}
-	visit(body)
-	return found
+
+	// Keep the visitor local. Passing the captured scope provider through
+	// the tsgo shim would allocate a closure for every function.
+	var visit ast.Visitor
+	visit = func(n *ast.Node) bool {
+		switch n.Kind {
+		case ast.KindReturnStatement:
+			expr := n.Expression()
+			return expr != nil && isJSXExpression(expr, acceptNull, pragma, tc, scopes)
+		case ast.KindBlock, ast.KindCaseBlock, ast.KindCaseClause, ast.KindDefaultClause, ast.KindCatchClause:
+			return n.ForEachChild(visit)
+		default:
+			return ast.IsStatementButNotDeclaration(n) && n.ForEachChild(visit)
+		}
+	}
+	return visit(body)
 }
 
 // isJSXExpression reports whether `expr` may evaluate to JSX (or to `null`
@@ -194,12 +192,7 @@ func isJSXExpression(
 		if init == nil {
 			return false
 		}
-		init = ast.SkipParentheses(init)
-		switch init.Kind {
-		case ast.KindJsxElement, ast.KindJsxSelfClosingElement, ast.KindJsxFragment:
-			return true
-		}
-		return false
+		return IsJsxLike(ast.SkipParentheses(init))
 	case ast.KindConditionalExpression:
 		ce := expr.AsConditionalExpression()
 		return isJSXExpression(ce.WhenTrue, acceptNull, pragma, tc, scopes) || isJSXExpression(ce.WhenFalse, acceptNull, pragma, tc, scopes)

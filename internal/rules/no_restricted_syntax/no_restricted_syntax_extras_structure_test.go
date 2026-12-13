@@ -2276,9 +2276,9 @@ func TestNoRestrictedSyntaxSourceAuthoredTypeSyntax(t *testing.T) {
 		}
 	}
 	combined := buildRulePlan([]any{"TSJSDocAllType", "WithStatement"})
-	if combined.empty || combined.eager || len(combined.triggerKinds) != 1 || combined.triggerKinds[0] != ast.KindWithStatement {
+	if combined.empty || combined.triggers.root == nil || len(combined.triggers.kinds) != 1 || combined.triggers.kinds[ast.KindWithStatement] == nil {
 		t.Fatalf("buildRulePlan(TSJSDocAllType, WithStatement) = (empty=%v eager=%v triggers=%v), want lazy [WithStatement]",
-			combined.empty, combined.eager, combined.triggerKinds)
+			combined.empty, combined.triggers.root == nil, combined.triggers.kinds)
 	}
 
 	const jsdocTypes = "type T = ?number; type U = number!; type V = *;"

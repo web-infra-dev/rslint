@@ -5,14 +5,32 @@ package unified_signatures
 // lives in unified_signatures_upstream_test.go.
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
 func TestUnifiedSignaturesExtras(t *testing.T) {
 	valid := []rule_tester.ValidTestCase{
+		// A recoverable JSDoc parse error can leave a missing parameter type.
+		{
+			Code: `/**
+ * @overload
+ * @param { } x
+ * @overload
+ * @param {number} x
+ */
+function f(x) {}`,
+			FileName: "file.mjs",
+			TSConfig: "tsconfig.allow-js.json",
+		},
 		// ---- Dimension 4: receiver/expression wrappers ----
 		// N/A: the rule inspects declarations and type nodes, not runtime receivers.
 		// ---- Dimension 4: access/key forms ----
@@ -85,6 +103,8 @@ function p(key: string, defaultValue?: string): Promise<string | undefined> { th
 		{Code: `function f<T>(x: T): void; function f<U>(x: U): void;`},
 		// Locks in upstream constraint-text equality arm.
 		{Code: `function f<T extends number>(x: T): void; function f<T extends string>(x: T): void;`},
+		// Different parameters after the same prefix must stay distinct.
+		{Code: "interface I { f<T, U extends string>(x: T): void; f<T, U extends number>(x: T): void; f<T, V extends string>(x: T): void; }"},
 		// A missing constraint is distinct from a present constraint.
 		{Code: `function f<T>(x: T, y: string): void; function f<T extends number>(x: T): void;`},
 		// Constraint equality is textual after transparent outer parentheses.
@@ -124,6 +144,14 @@ function p(key: string, defaultValue?: string): Promise<string | undefined> { th
 	}
 
 	invalid := []rule_tester.InvalidTestCase{
+		{
+			Code: "declare function f(x: string): void;\ndeclare function f(this: void, x: string): void;\ndeclare function f(x: number): void;",
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "singleParameterDifference",
+				Line:      3,
+				Message:   "This overload and the one on line 1 can be combined into one signature taking `string | number`.",
+			}},
+		},
 		// JSDoc @overload signatures reach the same type-text comparison through
 		// tsgo's reparsed declarations and retain its JSDoc trivia semantics.
 		{
@@ -600,4 +628,150 @@ interface I {
 	}
 
 	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &UnifiedSignaturesRule, valid, invalid)
+}
+
+func build40OverloadsInterfaceSource(unifiableLastPair bool) string {
+	var sb strings.Builder
+	for i := range 50 {
+		fmt.Fprintf(&sb, "// leading file comment %d\n", i)
+	}
+	sb.WriteString("interface Registry<T> {\n")
+	for i := range 39 {
+		fmt.Fprintf(&sb, "  /** doc for overload %d */\n", i)
+		if i%3 == 0 {
+			fmt.Fprintf(&sb, "  handle(key: 'k%d', item: T): R%d;\n", i, i)
+		} else {
+			fmt.Fprintf(&sb, "  handle(key: 'k%d', count: number): R%d;\n", i, i)
+		}
+	}
+	if unifiableLastPair {
+		sb.WriteString("  /** doc for overload 38 */\n")
+		sb.WriteString("  handle(key: 'k39', count: number): R38;\n")
+	} else {
+		sb.WriteString("  /** doc for overload 39 */\n")
+		sb.WriteString("  handle(key: 'k39', count: number): R39;\n")
+	}
+	sb.WriteString("}\n")
+	return sb.String()
+}
+
+func TestUnifiedSignatures40OverloadsJSDocAndGeneric(t *testing.T) {
+	opts := []any{map[string]any{"ignoreOverloadsWithDifferentJSDoc": true}}
+	rule_tester.RunRuleTester(
+		fixtures.GetRootDir(),
+		"tsconfig.json",
+		t,
+		&UnifiedSignaturesRule,
+		[]rule_tester.ValidTestCase{
+			{
+				Code:    build40OverloadsInterfaceSource(false),
+				Options: opts,
+			},
+		},
+		[]rule_tester.InvalidTestCase{
+			{
+				Code:    build40OverloadsInterfaceSource(true),
+				Options: opts,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "singleParameterDifference"},
+				},
+			},
+			{
+				// Interleaved return-type buckets must preserve exact upstream (i, j)
+				// diagnostic order: pair (0, 2) on RetA reports before pair (1, 3) on RetB.
+				Code: `interface Interleaved {
+  create(tag: "a1"): RetA;
+  create(tag: "b1"): RetB;
+  create(tag: "a2"): RetA;
+  create(tag: "b2"): RetB;
+}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "singleParameterDifference", Line: 4},
+					{MessageId: "singleParameterDifference", Line: 5},
+				},
+			},
+		},
+	)
+}
+
+func BenchmarkUnifiedSignaturesColdNoOverloads(b *testing.B) {
+	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/cold.ts",
+		PathKey:  "/cold.ts",
+	}, `interface Plain { a(x: string): void; b(y: number): number; c: boolean; }`, core.ScriptKindTS)
+	var iface *ast.Node
+	sf.AsNode().ForEachChild(func(n *ast.Node) bool {
+		if n.Kind == ast.KindInterfaceDeclaration {
+			iface = n
+			return true
+		}
+		return false
+	})
+	ctx := rule.RuleContext{SourceFile: sf}
+	listeners := UnifiedSignaturesRule.Run(ctx, nil)
+	onExit := listeners[rule.ListenerOnExit(ast.KindInterfaceDeclaration)]
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		onExit(iface)
+	}
+}
+
+func BenchmarkUnifiedSignatures40OverloadsJSDoc(b *testing.B) {
+	src := build40OverloadsInterfaceSource(false)
+	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/overloads.ts",
+		PathKey:  "/overloads.ts",
+	}, src, core.ScriptKindTS)
+	var iface *ast.Node
+	sf.AsNode().ForEachChild(func(n *ast.Node) bool {
+		if n.Kind == ast.KindInterfaceDeclaration {
+			iface = n
+			return true
+		}
+		return false
+	})
+	opts := []any{map[string]any{"ignoreOverloadsWithDifferentJSDoc": true}}
+	ctx := rule.RuleContext{
+		SourceFile: sf,
+		Comments:   rule.NewCommentStore(sf),
+	}
+	_ = ctx.Comments.All()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		listeners := UnifiedSignaturesRule.Run(ctx, opts)
+		listeners[rule.ListenerOnExit(ast.KindInterfaceDeclaration)](iface)
+	}
+}
+
+func BenchmarkUnifiedSignatures60DistinctReturnTypes(b *testing.B) {
+	var sb strings.Builder
+	sb.WriteString("interface DOMFactory {\n")
+	for i := range 60 {
+		fmt.Fprintf(&sb, "  createElement(tagName: \"tag%d\"): Element%d;\n", i, i)
+	}
+	sb.WriteString("}\n")
+	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/dom.ts",
+		PathKey:  "/dom.ts",
+	}, sb.String(), core.ScriptKindTS)
+	var iface *ast.Node
+	sf.AsNode().ForEachChild(func(n *ast.Node) bool {
+		if n.Kind == ast.KindInterfaceDeclaration {
+			iface = n
+			return true
+		}
+		return false
+	})
+	ctx := rule.RuleContext{SourceFile: sf}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		listeners := UnifiedSignaturesRule.Run(ctx, nil)
+		listeners[rule.ListenerOnExit(ast.KindInterfaceDeclaration)](iface)
+	}
 }

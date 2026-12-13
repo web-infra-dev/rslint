@@ -253,6 +253,18 @@ type VariableInfo struct {
 	Definition     *ast.Node
 }
 
+var defaultConfig = parseOptions(nil)
+
+func parseOptionsForContext(ctx rule.RuleContext, options []any) *Config {
+	if len(options) == 0 {
+		return &defaultConfig
+	}
+	return rule.CachedByOptions(ctx, options, func() *Config {
+		parsed := parseOptions(options)
+		return &parsed
+	})
+}
+
 func parseOptions(options []any) Config {
 	config := Config{
 		Vars:         "all",
@@ -315,6 +327,8 @@ func parseOptionsFromMap(optsMap map[string]any, config *Config) {
 }
 
 func compilePatterns(config Config) Config {
+	// Cross-configuration retention and size bounds (4 KiB source / 64 KiB
+	// rewritten) are owned by internal/utils/ecmascript/regexp.
 	if config.VarsIgnorePattern != "" {
 		config.varsIgnoreRe, _ = esregexp.Compile(config.VarsIgnorePattern, "u")
 	}
@@ -2283,8 +2297,7 @@ func newRule() rule.Rule {
 			if ctx.SourceFile == nil {
 				return rule.RuleListeners{}
 			}
-			parsedOptions := parseOptions(options)
-			opts := &parsedOptions
+			opts := parseOptionsForContext(ctx, options)
 			reporter := &diagnosticReporter{ctx: ctx}
 			inlineGlobals := ctx.Globals.InlineDeclarations()
 			var globalRefsByName map[string][]*ast.Node

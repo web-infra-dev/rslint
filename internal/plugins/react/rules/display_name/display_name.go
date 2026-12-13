@@ -1019,23 +1019,13 @@ func (w *nodeWalker) collect() {
 			if n.Parent != nil && n.Parent.Kind != ast.KindObjectLiteralExpression {
 				break
 			}
-			if reactutil.IsStatelessReactComponentWithWrappers(n, w.pragma, w.tc, w.wrappers, w.scopes) {
-				w.classifyAndRegisterFunctionLike(n)
-				// Shorthand methods carry a transpiler-derivable name —
-				// upstream's `hasTranspilerName` recognizes
-				// `node.parent.method === true` (ESTree's shape for
-				// `{ Foo() { ... } }`). tsgo collapses that into a
-				// MethodDeclaration directly under the
-				// ObjectLiteralExpression; `parent.method` doesn't exist as
-				// a separate signal but the kind itself is the equivalent.
-				// Don't apply the `outermostWrapperCall == nil` gate here —
-				// shorthand methods can't be inside a pragma-wrapper call
-				// argument anyway (the wrapper would receive the surrounding
-				// ObjectLiteralExpression, not the bare method).
-				if !w.opts.IgnoreTranspilerName {
-					if entry, ok := w.byNode[n]; ok {
-						entry.hasDisplayName = true
-					}
+			w.classifyAndRegisterFunctionLike(n)
+			// A registered shorthand method carries its own transpiler-
+			// derivable name. Its object, rather than the method itself,
+			// would be the argument of a component wrapper.
+			if !w.opts.IgnoreTranspilerName {
+				if entry, ok := w.byNode[n]; ok {
+					entry.hasDisplayName = true
 				}
 			}
 

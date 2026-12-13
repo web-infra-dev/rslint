@@ -167,7 +167,7 @@ func (ca *ChainAnalyzer) analyzeRun(
 			if prev != nil &&
 				(operand.ComparisonType == ComparisonStrictEqualUndefined ||
 					operand.ComparisonType == ComparisonNotStrictEqualUndefined) &&
-				compareNodesUncached(prev.ComparedNode, operand.ComparedNode) == NodeComparisonSubset {
+				compareNodes(prev.ComparedNode, operand.ComparedNode) == NodeComparisonSubset {
 				lastChain = &chain[i]
 			}
 			reportThenReset(nil)
@@ -184,7 +184,7 @@ func (ca *ChainAnalyzer) analyzeRun(
 		}
 		// Compare against the last operand of the group: the earlier ones check
 		// the same access, so `foo !== null && foo !== undefined` stays one unit.
-		switch compareNodesUncached(prev.ComparedNode, group[len(group)-1].ComparedNode) {
+		switch compareNodes(prev.ComparedNode, group[len(group)-1].ComparedNode) {
 		case NodeComparisonSubset:
 			subChain = append(subChain, group[0])
 			links++
@@ -211,7 +211,7 @@ func (ca *ChainAnalyzer) analyzeGuard(chain []Operand, index int, operator ast.K
 	pairsWith := func(want NullishComparisonType) bool {
 		return hasMore &&
 			chain[index+1].ComparisonType == want &&
-			compareNodesUncached(operand.ComparedNode, chain[index+1].ComparedNode) == NodeComparisonEqual
+			nodesEqual(operand.ComparedNode, chain[index+1].ComparedNode)
 	}
 
 	if operator == ast.KindAmpersandAmpersandToken {
@@ -303,12 +303,12 @@ func (ca *ChainAnalyzer) resolveLastChainOperand(
 // one is a subset of the preceding guard — if both are, or neither is, the
 // chain cannot be folded.
 func resolveOperandSubset(prev, last Operand) (comparedNode, comparisonValue *ast.Node, isYoda, ok bool) {
-	nameIsSubset := compareNodesUncached(prev.ComparedNode, last.ComparedNode) == NodeComparisonSubset
+	nameIsSubset := compareNodes(prev.ComparedNode, last.ComparedNode) == NodeComparisonSubset
 	if last.Yoda != YodaUnknown {
 		return last.ComparedNode, last.ComparisonValue, last.Yoda == YodaYes, nameIsSubset
 	}
 
-	valueIsSubset := compareNodesUncached(prev.ComparedNode, last.ComparisonValue) == NodeComparisonSubset
+	valueIsSubset := compareNodes(prev.ComparedNode, last.ComparisonValue) == NodeComparisonSubset
 	switch {
 	case nameIsSubset && !valueIsSubset:
 		return last.ComparedNode, last.ComparisonValue, false, true

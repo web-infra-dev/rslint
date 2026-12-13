@@ -36,27 +36,15 @@ var NoRestrictedSyntaxRule = rule.Rule{
 	Name:   "no-restricted-syntax",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		plan := cachedRulePlan(options)
-		if plan.empty {
+		if len(options) == 0 {
 			return nil
 		}
-		if plan.eager {
-			evaluateFile(ctx, plan)
-			return nil
-		}
-		ran := false
-		trigger := func(*ast.Node) {
-			if ran {
-				return
-			}
-			ran = true
-			evaluateFile(ctx, plan)
-		}
-		listeners := make(rule.RuleListeners, len(plan.triggerKinds))
-		for _, kind := range plan.triggerKinds {
-			listeners[kind] = trigger
-		}
-		return listeners
+		// Options have a stable identity only within one immutable config.
+		// Direct callers without an environment use the content cache.
+		plan := rule.CachedByOptions(ctx, options, func() *rulePlan {
+			return cachedRulePlan(options)
+		})
+		return plan.listeners(ctx.SourceFile, func() { evaluateFile(ctx, plan) })
 	},
 }
 
@@ -131,12 +119,10 @@ func (e ruleEntry) formatMessage() string {
 const maxCachedRulePlans = 64
 
 type rulePlan struct {
-	enter        []*ruleBucket
-	exit         []*ruleBucket
-	triggerKinds []ast.Kind
-	eager        bool
-	empty        bool
-	hasMemo      bool
+	enter, exit    []*ruleBucket
+	triggers       fileTriggers
+	triggerKinds   map[ast.Kind]struct{} // nil when a target requires eager evaluation
+	empty, hasMemo bool
 }
 
 var emptyRulePlan = &rulePlan{empty: true}
@@ -420,29 +406,18 @@ func buildRulePlan(options []any) *rulePlan {
 	typeCount := estree.TypeCount()
 	enterPerType := make([][]ruleEntry, typeCount)
 	exitPerType := make([][]ruleEntry, typeCount)
-	hasAny := false
-	eager := false
-	seenTrigger := make(map[ast.Kind]struct{})
-	var triggerKinds []ast.Kind
-
-	addTrigger := func(tid estree.TypeID) {
-		if eager {
-			return
-		}
-		kinds, ok := estree.TriggerKinds(tid)
-		if !ok {
-			eager = true
-			triggerKinds = nil
-			return
-		}
-		for _, k := range kinds {
-			if _, exists := seenTrigger[k]; !exists {
-				seenTrigger[k] = struct{}{}
-				triggerKinds = append(triggerKinds, k)
-			}
-		}
+	plan := &rulePlan{
+		enter:    make([]*ruleBucket, typeCount),
+		exit:     make([]*ruleBucket, typeCount),
+		hasMemo:  memoCounter > 0,
+		triggers: fileTriggers{kinds: make(map[ast.Kind]*condition), names: make(map[string]*condition)},
 	}
-
+	compiler := triggerCompiler{
+		fileTriggers: &plan.triggers,
+		byType:       make(map[estree.TypeID]*condition),
+		pairs:        make(map[[2]*condition]*condition),
+	}
+	var alternatives []*condition
 	for _, entry := range entries {
 		targets := candidateTypes(entry.compiled)
 		perType := enterPerType
@@ -450,33 +425,40 @@ func buildRulePlan(options []any) *rulePlan {
 			perType = exitPerType
 		}
 		if targets.all {
-			hasAny = true
-			eager = true
-			triggerKinds = nil
 			for i := range typeCount {
 				perType[i] = append(perType[i], entry)
 			}
+		} else {
+			for tid := range targets.types {
+				perType[tid] = append(perType[tid], entry)
+			}
+		}
+		if !targets.all && len(targets.types) == 0 {
 			continue
 		}
-		for tid := range targets.types {
-			hasAny = true
-			perType[tid] = append(perType[tid], entry)
-			addTrigger(tid)
-		}
+
+		alternatives = append(alternatives, compiler.compile(entry.compiled, targets))
 	}
 
-	if !hasAny || (!eager && len(triggerKinds) == 0) {
+	root := compiler.anyOf(alternatives)
+	if root == impossible {
 		return emptyRulePlan
 	}
-
-	plan := &rulePlan{
-		enter:        make([]*ruleBucket, typeCount),
-		exit:         make([]*ruleBucket, typeCount),
-		triggerKinds: triggerKinds,
-		eager:        eager,
-		hasMemo:      memoCounter > 0,
-	}
+	plan.triggers.bind(root)
+	plan.triggerKinds = make(map[ast.Kind]struct{})
 	for i := range typeCount {
+		if len(enterPerType[i]) == 0 && len(exitPerType[i]) == 0 {
+			continue
+		}
+		if plan.triggerKinds != nil {
+			kinds, ok := estree.TriggerKinds(estree.TypeID(i))
+			if !ok {
+				plan.triggerKinds = nil
+			}
+			for _, kind := range kinds {
+				plan.triggerKinds[kind] = struct{}{}
+			}
+		}
 		if len(enterPerType[i]) > 0 {
 			bucket := buildRuleBucket(enterPerType[i])
 			plan.enter[i] = &bucket

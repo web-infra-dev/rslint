@@ -931,9 +931,11 @@ func TestTriggerKindsSoundness(t *testing.T) {
 	}
 
 	var builder Builder
+	nameField, _ := FieldIDByName("name")
 	for path, text := range corpus {
 		file := source(path, text)
 		visitedKinds := make(map[ast.Kind]bool)
+		identifiers := make(map[string]bool)
 		var visit func(*ast.Node) bool
 		visit = func(node *ast.Node) bool {
 			if expression := utils.JSDocTypeCastExpression(node); expression != nil {
@@ -944,6 +946,12 @@ func TestTriggerKindsSoundness(t *testing.T) {
 				return false
 			}
 			visitedKinds[node.Kind] = true
+			switch node.Kind {
+			case ast.KindIdentifier:
+				identifiers[node.AsIdentifier().Text] = true
+			case ast.KindPrivateIdentifier:
+				identifiers[strings.TrimPrefix(node.AsPrivateIdentifier().Text, "#")] = true
+			}
 			node.ForEachChild(visit)
 			return false
 		}
@@ -954,6 +962,10 @@ func TestTriggerKindsSoundness(t *testing.T) {
 			var check func(NodeID)
 			check = func(id NodeID) {
 				tid := tree.Type(id)
+				name := tree.Field(id, nameField)
+				if name.Kind == ValueString && RequiresIdentifier(name.Str) && !identifiers[name.Str] {
+					t.Errorf("%s: %s.name = %q without a native identifier", path, tid, name.Str)
+				}
 				if kinds, ok := TriggerKinds(tid); ok {
 					matched := false
 					for _, k := range kinds {

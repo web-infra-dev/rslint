@@ -1,11 +1,15 @@
 package reactutil
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
+	"github.com/web-infra-dev/rslint/internal/rule"
+	scopeAnalysis "github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
 )
 
 func TestGetJsxStringLiteralValue(t *testing.T) {
@@ -41,5 +45,124 @@ func TestGetJsxStringLiteralValue(t *testing.T) {
 				t.Fatalf("GetJsxStringLiteralValue() = %q, %v; want %q, true", got, ok, testCase.want)
 			}
 		})
+	}
+}
+
+func TestFunctionReturnsJSXBranches(t *testing.T) {
+	t.Parallel()
+	sf := parser.ParseSourceFile(
+		ast.SourceFileParseOptions{FileName: "/comp.tsx", PathKey: "/comp.tsx"},
+		`function NullComp() { if (ok) return null; }
+function PragmaComp() { if (ok) return h.createElement("div", null); }
+function ThirdComp() { return <span />; }
+function FourthComp() { return <p />; }
+function FifthComp() { return 0; }
+function Early() { if (ok) return <span />; return null; }
+function Outer() { const Inner = () => { return <span />; }; return 0; }
+function Cases() { try { switch (x) { case 1: return <i/>; } } finally { done(); } }
+function Loading({children, loading}) { if (loading) return <Loader/>; return children; }`,
+		core.ScriptKindTSX,
+	)
+	var fns []*ast.Node
+	sf.AsNode().ForEachChild(func(n *ast.Node) bool {
+		if n.Kind == ast.KindFunctionDeclaration {
+			fns = append(fns, n)
+		}
+		return false
+	})
+	if len(fns) != 9 {
+		t.Fatalf("expected 9 functions, got %d", len(fns))
+	}
+
+	ctx := (rule.RuleContext{SourceFile: sf}).WithFileCache(rule.NewFileCache())
+	scopes := scopeAnalysis.For(ctx)
+
+	if !FunctionReturnsJSXOrNull(fns[0], "", scopes) {
+		t.Fatal("ReturnsJSXOrNull should accept null return")
+	}
+	if FunctionReturnsJSX(fns[0], "", scopes) {
+		t.Fatal("ReturnsJSX must not reuse acceptNull=true result")
+	}
+	if FunctionReturnsJSX(fns[1], "", scopes) {
+		t.Fatal("ReturnsJSX with pragma React should not match h.createElement")
+	}
+	if !FunctionReturnsJSX(fns[1], "h", scopes) {
+		t.Fatal("ReturnsJSX with pragma h must not collide with pragma React")
+	}
+	if !FunctionReturnsJSX(fns[2], "", scopes) || !FunctionReturnsJSX(fns[3], "", scopes) || FunctionReturnsJSX(fns[4], "", scopes) {
+		t.Fatal("incorrect direct return classification")
+	}
+	if !FunctionReturnsJSX(fns[5], "", scopes) || FunctionReturnsJSXOrNull(fns[6], "", scopes) || !FunctionReturnsJSX(fns[7], "", scopes) || !FunctionReturnsJSX(fns[8], "", scopes) {
+		t.Fatal("expected only returns in the current function, including earlier branches")
+	}
+}
+
+func BenchmarkJSXReturnsInBranches64(b *testing.B) {
+	var sb strings.Builder
+	for i := range 64 {
+		fmt.Fprintf(&sb, "export function Comp%d() { if (ok) return <div>%d</div>; }\n", i, i)
+	}
+	sf := parser.ParseSourceFile(
+		ast.SourceFileParseOptions{FileName: "/many.tsx", PathKey: "/many.tsx"},
+		sb.String(),
+		core.ScriptKindTSX,
+	)
+	var fns []*ast.Node
+	sf.AsNode().ForEachChild(func(n *ast.Node) bool {
+		if ast.IsFunctionLike(n) {
+			fns = append(fns, n)
+		}
+		return false
+	})
+	ctx := (rule.RuleContext{SourceFile: sf}).WithFileCache(rule.NewFileCache())
+	scopes := scopeAnalysis.For(ctx)
+	for _, fn := range fns {
+		if !FunctionReturnsJSX(fn, "React", scopes) {
+			b.Fatal("expected JSX return")
+		}
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		for _, fn := range fns {
+			if !FunctionReturnsJSX(fn, "React", scopes) {
+				b.Fatal("expected JSX return")
+			}
+		}
+	}
+}
+
+func BenchmarkFunctionReturnsJSXRepeated(b *testing.B) {
+	var sb strings.Builder
+	sb.WriteString("export function BigComponent(props: any) {\n")
+	for i := range 40 {
+		fmt.Fprintf(&sb, "  const v%d = compute(%d, props.a, props.b);\n", i, i)
+	}
+	sb.WriteString("  return <div>{v0}</div>;\n}\n")
+	sf := parser.ParseSourceFile(
+		ast.SourceFileParseOptions{FileName: "/big.tsx", PathKey: "/big.tsx"},
+		sb.String(),
+		core.ScriptKindTSX,
+	)
+	var fn *ast.Node
+	sf.AsNode().ForEachChild(func(n *ast.Node) bool {
+		if ast.IsFunctionLike(n) {
+			fn = n
+			return true
+		}
+		return false
+	})
+
+	// Perform the three component classifications used on the same file.
+	b.ReportAllocs()
+	for b.Loop() {
+		ctx := (rule.RuleContext{SourceFile: sf}).WithFileCache(rule.NewFileCache())
+		scopes := scopeAnalysis.For(ctx)
+		for range 3 {
+			if !IsStatelessReactComponent(fn, "React", scopes) {
+				b.Fatal("expected true")
+			}
+		}
 	}
 }

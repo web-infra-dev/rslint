@@ -296,6 +296,7 @@ func runLintRulesInProgramWithAutofix(
 		// rule asks about never does.
 		sourceBOM := rule.NewSourceBOM(sourceProgram.FS(), file.FileName().AsString())
 		fileCache := rule.NewFileCacheWithEnvironment(opts.Cwd, filePlan.rules.environment)
+		fileCache.Options = &filePlan.rules.options
 		baseContext := (rule.RuleContext{
 			SourceFile:          file,
 			Settings:            environment.Settings,

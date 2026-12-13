@@ -1,7 +1,6 @@
 package no_unused_vars
 
 import (
-	"fmt"
 	"testing"
 
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
@@ -213,29 +212,4 @@ func TestNoUnusedVarsTypeOnlyLocalExports(t *testing.T) {
 			},
 		},
 	)
-}
-
-func TestNoUnusedVarsPatternCacheBounded(t *testing.T) {
-	for i := range maxCachedPatterns + 32 {
-		cachedPattern(fmt.Sprintf("^cache-attack-%d$", i))
-	}
-
-	patternCache.RLock()
-	defer patternCache.RUnlock()
-	if got := len(patternCache.entries); got > maxCachedPatterns {
-		t.Fatalf("pattern cache has %d entries, want at most %d", got, maxCachedPatterns)
-	}
-	if len(patternCache.order) != len(patternCache.entries) {
-		t.Fatalf("pattern cache order has %d entries, map has %d", len(patternCache.order), len(patternCache.entries))
-	}
-	seen := make(map[string]struct{}, len(patternCache.order))
-	for _, pattern := range patternCache.order {
-		if _, ok := patternCache.entries[pattern]; !ok {
-			t.Fatalf("pattern cache order contains missing entry %q", pattern)
-		}
-		if _, duplicate := seen[pattern]; duplicate {
-			t.Fatalf("pattern cache order contains duplicate entry %q", pattern)
-		}
-		seen[pattern] = struct{}{}
-	}
 }

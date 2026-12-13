@@ -21,6 +21,9 @@ func TestStrictBooleanExpressionsExtras(t *testing.T) {
 		// Single & multi-level parenthesized boolean stays valid.
 		{Code: "declare const x: boolean;\nif ((x)) {}"},
 		{Code: "declare const x: boolean;\nif (((x))) {}"},
+		// TypeScript reports an unresolved predicate parameter with index -1.
+		{Code: "declare function assert(x: unknown): asserts y; assert('x');"},
+		{Code: "declare function isString(x: unknown): y is string; isString('x');"},
 		// Non-null assertion narrows `string | undefined` to `string`.
 		{Code: "declare const x: string | undefined;\nif (x!) {}"},
 		// `as boolean` is a transparent type assertion.

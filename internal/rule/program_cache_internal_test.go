@@ -55,6 +55,48 @@ func TestCachedByEnvironmentSharesFilesAndSeparatesInputs(t *testing.T) {
 	}
 }
 
+func TestCachedByOptionsIdentity(t *testing.T) {
+	ctx := (RuleContext{}).WithFileCache(&FileCache{Options: new(OptionCache)})
+	type one int
+	type two int
+	options := []any{"first", "second", "third"}
+	if CachedByOptions(ctx, options[:1], func() one { return 1 }) != 1 ||
+		CachedByOptions(ctx, options[:1], func() two { return 2 }) != 2 ||
+		CachedByOptions(ctx, options[:2], func() one { return 3 }) != 3 ||
+		CachedByOptions(ctx, options, func() one { return 4 }) != 4 ||
+		CachedByOptions(ctx, options[:2], func() two { return 5 }) != 5 ||
+		CachedByOptions(ctx, options[:1], func() one { return 6 }) != 1 {
+		t.Fatal("rule type, option identity or slice length was lost")
+	}
+}
+
+func TestCachedByOptionsDoesNotObserveProgram(t *testing.T) {
+	p := lintprogram.NewFromCompiler(programCacheTestProgram(t))
+	var cache OptionCache
+	context := func(p *lintprogram.Program) RuleContext {
+		return (RuleContext{}).WithProgram(p).WithFileCache(&FileCache{Options: &cache})
+	}
+	preloaded, fresh := []any{"local"}, []any{"local"}
+	var builds atomic.Int32
+	build := func() int32 { return builds.Add(1) }
+	CachedByOptions(context(p), preloaded, build)
+	var workers sync.WaitGroup
+	for _, options := range [][]any{fresh, fresh, preloaded} {
+		workers.Go(func() {
+			var reads lintprogram.ExternalReadTracker
+			ctx := context(p.WithExternalReadTracker(&reads))
+			CachedByOptions(ctx, options, build)
+			if reads.ObservedProgram() || reads.ObservedExternalFS() {
+				t.Error("parsing or reusing options introduced a source dependency")
+			}
+		})
+	}
+	workers.Wait()
+	if builds.Load() != 2 {
+		t.Fatalf("parsed options %d times, want 2", builds.Load())
+	}
+}
+
 func TestCachedByEnvironmentWithoutIdentityBuildsEveryTime(t *testing.T) {
 	for _, ctx := range []RuleContext{{}, (RuleContext{}).WithFileCache(NewFileCache())} {
 		builds := 0
