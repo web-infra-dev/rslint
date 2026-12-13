@@ -195,6 +195,66 @@ func TestDispatchEslintPlugin_GroupsBySignature(t *testing.T) {
 	}
 }
 
+func TestDispatchEslintPlugin_NativeRuleContext(t *testing.T) {
+	var files []EslintPluginFileInput
+	for i := range pluginWindowFiles + 1 {
+		files = append(files, EslintPluginFileInput{
+			Path: fmt.Sprintf("/file%d.js", i), ConfigKey: "/cfg", Cwd: "/project",
+			Rules:    []rule.ConfiguredRule{pluginRule("uc/x", []any{"a"}, rule.SeverityError)},
+			Settings: map[string]any{"index": i},
+		})
+	}
+	for _, change := range []string{"cwd", "config", "options"} {
+		f := files[0]
+		f.Path = "/" + change + ".js"
+		switch change {
+		case "cwd":
+			f.Cwd = "/other"
+		case "config":
+			f.ConfigKey = "/other"
+		case "options":
+			f.Rules = []rule.ConfiguredRule{pluginRule("uc/x", []any{"b"}, rule.SeverityError)}
+		}
+		files = append(files, f)
+	}
+
+	var mu sync.Mutex
+	windows := map[string]int{}
+	contextByFile := map[string]string{}
+	dispatch := EslintPluginDispatchFunc(func(_ context.Context, req EslintPluginLintRequest) (*EslintPluginLintResult, error) {
+		wire, _ := req.WithFrameAttachments()
+		if req.RuleContextID != "" || wire.RuleContextID == "" {
+			t.Errorf("expected a rule context ID only on the native attachment transport")
+		}
+		mu.Lock()
+		windows[wire.RuleContextID]++
+		for _, file := range wire.Files {
+			contextByFile[file.Path] = wire.RuleContextID
+		}
+		mu.Unlock()
+		result := &EslintPluginLintResult{}
+		for _, f := range req.Files {
+			result.Results = append(result.Results, EslintPluginFileResult{FilePath: f.Path})
+		}
+		return result, nil
+	})
+	if err := testDispatchEslintPluginRules(t.Context(), dispatch, files, false, SuggestionsModeOff, nil, func(rule.RuleDiagnostic) {}); err != nil {
+		t.Fatal(err)
+	}
+	if len(contextByFile) != len(files) || len(windows) != 4 {
+		t.Fatalf("got %d files and %d contexts, want %d and 4", len(contextByFile), len(windows), len(files))
+	}
+	common := contextByFile[files[0].Path]
+	if windows[common] < 2 {
+		t.Fatal("the common rule context was not reused across windows")
+	}
+	for _, file := range files[:pluginWindowFiles+1] {
+		if contextByFile[file.Path] != common {
+			t.Errorf("per-file settings changed the rule context of %s", file.Path)
+		}
+	}
+}
+
 func TestDispatchEslintPlugin_SeverityDoesNotFragmentBatches(t *testing.T) {
 	// Same configKey + rule + options, differing ONLY in severity. Severity is
 	// not part of the batch key (it never goes on the wire, reattached per-file),
@@ -693,7 +753,8 @@ func TestEslintPluginWire_FrameAttachmentsPreserveBytesAndMetadata(t *testing.T)
 func TestEslintPluginWire_RoundTrip(t *testing.T) {
 	text := "const x = 1;"
 	req := EslintPluginLintRequest{
-		Cwd: "/proj",
+		batchKey: "plugin-group",
+		Cwd:      "/proj",
 		Files: []EslintPluginLintFile{{
 			Path:            "/proj/a.ts",
 			Frame:           []byte(text),
@@ -721,6 +782,18 @@ func TestEslintPluginWire_RoundTrip(t *testing.T) {
 	if _, ok := got["fix"]; ok {
 		t.Error(`request JSON unexpectedly contains obsolete key "fix"`)
 	}
+	wire, _ := req.WithFrameAttachments()
+	native, err := json.Marshal(wire)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]any
+	if err := json.Unmarshal(native, &fields); err != nil {
+		t.Fatal(err)
+	}
+	if wire.RuleContextID == "" || fields["ruleContextId"] != wire.RuleContextID {
+		t.Fatalf("native request missing ruleContextId: %s", native)
+	}
 	f0 := got["files"].([]any)[0].(map[string]any)
 	for _, k := range []string{"path", "frame", "configKey", "languageOptions", "settings"} {
 		if _, ok := f0[k]; !ok {
@@ -736,6 +809,7 @@ func TestEslintPluginWire_RoundTrip(t *testing.T) {
 	// pragma/fragment), and classic JSX (string pragma/fragment + libs).
 	h, frag := "h", "Frag"
 	scopeReq := EslintPluginLintRequest{
+		batchKey: "plugin-group",
 		Files: []EslintPluginLintFile{
 			{Path: "/proj/plain.js", Frame: []byte("export {};"), Scope: &EslintPluginScope{}},
 			{Path: "/proj/auto.tsx", Frame: []byte("export {};"), Scope: &EslintPluginScope{TypeScript: true, Lib: []string{}}},
@@ -756,6 +830,9 @@ func TestEslintPluginWire_RoundTrip(t *testing.T) {
 		var scopeGot map[string]any
 		if err := json.Unmarshal(scopeData, &scopeGot); err != nil {
 			t.Fatalf("unmarshal scope request (%s): %v", enc.name, err)
+		}
+		if _, ok := scopeGot["ruleContextId"]; ok {
+			t.Errorf("%s: inline request gained a native context ID", enc.name)
 		}
 		scopeFiles := scopeGot["files"].([]any)
 		plainScope, ok := scopeFiles[0].(map[string]any)["scope"].(map[string]any)

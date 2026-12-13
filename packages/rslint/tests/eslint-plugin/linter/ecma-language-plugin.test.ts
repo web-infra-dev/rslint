@@ -1,0 +1,664 @@
+import { describe, test, expect, rs } from 'rstack/test';
+import { makeMinimalProgramFrame } from '../program-frame.js';
+import {
+  lintFile,
+  lintFileWithContext,
+  prepareLintContext,
+} from '../../../src/eslint-plugin/linter/ecma-language-plugin.js';
+import {
+  applyDeclaredGlobals,
+  makeScopeManagerFactory,
+} from '../../../src/languages/js/scope-factory.js';
+import { decodeFrame } from '../../../src/languages/js/frame.js';
+
+describe('Global bindings and prepared rule isolation', () => {
+  test('applies frozen and mutable globals with per-file inline overrides', () => {
+    const frozenGlobals = Object.freeze({
+      window: 'readonly' as const,
+      CustomWritable: 'writable' as const,
+      Array: 'off' as const,
+    });
+
+    const src = 'const x = 1;';
+    const decoded = decodeFrame(
+      makeMinimalProgramFrame(Buffer.from(src, 'utf8'), src.length),
+    );
+    const makeSm = (sourceType: 'commonjs' | 'module' = 'commonjs') =>
+      makeScopeManagerFactory(decoded.ast, {
+        filePath: sourceType === 'commonjs' ? 'a.cjs' : 'a.mjs',
+        sourceType,
+        ecmaVersion: 2024,
+        useTsScope: false,
+      })();
+
+    const summarize = (sm: unknown) => {
+      const gs = (
+        sm as {
+          globalScope: {
+            variables: Array<{
+              name: string;
+              writeable?: boolean;
+              eslintImplicitGlobalSetting?: string;
+              eslintExplicitGlobal?: boolean;
+              eslintExported?: boolean;
+              eslintUsed?: boolean;
+            }>;
+          };
+        }
+      ).globalScope;
+      return gs.variables.map((v) => ({
+        name: v.name,
+        writeable: v.writeable,
+        implicit: v.eslintImplicitGlobalSetting,
+        explicit: v.eslintExplicitGlobal,
+        exported: v.eslintExported,
+        used: v.eslintUsed,
+      }));
+    };
+
+    const inlineGlobals = {
+      require: { value: 'off' as const },
+      InlineAdded: { value: 'writable' as const, comments: ['c1'] },
+    };
+    const smCold = makeSm('commonjs');
+    const smWarm = makeSm('commonjs');
+    applyDeclaredGlobals(smCold, {
+      ecmaVersion: 2024,
+      sourceType: 'commonjs',
+      globals: frozenGlobals,
+      inlineGlobals,
+      exportedVariables: ['InlineAdded'],
+    });
+    applyDeclaredGlobals(smWarm, {
+      ecmaVersion: 2024,
+      sourceType: 'commonjs',
+      globals: frozenGlobals,
+      inlineGlobals,
+      exportedVariables: ['InlineAdded'],
+    });
+    expect(summarize(smWarm)).toEqual(summarize(smCold));
+
+    // Inline declarations stay local to a file.
+    const smClean = makeSm('commonjs');
+    applyDeclaredGlobals(smClean, {
+      ecmaVersion: 2024,
+      sourceType: 'commonjs',
+      globals: frozenGlobals,
+    });
+    const cleanNames = new Set(summarize(smClean).map((v) => v.name));
+    expect(cleanNames.has('require')).toBe(true);
+    expect(cleanNames.has('InlineAdded')).toBe(false);
+    expect(cleanNames.has('Array')).toBe(false);
+
+    const plain = makeSm('commonjs');
+    applyDeclaredGlobals(plain, { ecmaVersion: 2024, sourceType: 'commonjs' });
+    const plainNames = new Set(summarize(plain).map((v) => v.name));
+    expect(plainNames.has('Array')).toBe(true);
+    expect(plainNames.has('require')).toBe(true);
+    for (const name of ['window', 'CustomWritable', 'InlineAdded']) {
+      expect(plainNames.has(name)).toBe(false);
+    }
+
+    // Mutable globals objects are NOT memoized across in-place mutations.
+    const mutableGlobals: Record<string, 'readonly' | 'writable'> = {
+      Alpha: 'readonly',
+    };
+    const smMut1 = makeSm('module');
+    applyDeclaredGlobals(smMut1, {
+      ecmaVersion: 2024,
+      sourceType: 'module',
+      globals: mutableGlobals,
+    });
+    mutableGlobals.Beta = 'writable';
+    const smMut2 = makeSm('module');
+    applyDeclaredGlobals(smMut2, {
+      ecmaVersion: 2024,
+      sourceType: 'module',
+      globals: mutableGlobals,
+    });
+    expect(summarize(smMut1).some((v) => v.name === 'Beta')).toBe(false);
+    expect(summarize(smMut2).some((v) => v.name === 'Beta')).toBe(true);
+  });
+
+  test('keeps builtin globals isolated across editions and source types', () => {
+    const names = (ecmaVersion: number, sourceType: 'commonjs' | 'module') => {
+      const globalScope = {
+        set: new Map<string, unknown>(),
+        variables: [],
+        through: [],
+      };
+      applyDeclaredGlobals({ globalScope }, { ecmaVersion, sourceType });
+      return globalScope.set;
+    };
+    expect(names(5, 'commonjs').has('Promise')).toBe(false);
+    expect(names(2015, 'commonjs').has('Promise')).toBe(true);
+    expect(names(2015, 'commonjs').has('require')).toBe(true);
+    expect(names(2015, 'module').has('require')).toBe(false);
+    expect(names(5, 'commonjs').has('Promise')).toBe(false);
+  });
+
+  test('a clone failure cannot expose shared rule options to a plugin', () => {
+    const original = { allow: ['original'] };
+    const seen: string[][] = [];
+    const rule = {
+      create({ options }: { options: [typeof original] }) {
+        seen.push([...options[0].allow]);
+        options[0].allow.push('modified');
+        return {};
+      },
+    };
+    const prepared = prepareLintContext(
+      { cwd: '/workspace', rules: { 'test/a': { options: [original] } } },
+      { plugins: [], rules: new Map([['test/a', rule]]) },
+    );
+    const frame = makeMinimalProgramFrame(Buffer.alloc(0), 0);
+    // Deep JSON can cross the Worker boundary and still exceed the available
+    // stack in structuredClone. The exact depth depends on the Node build.
+    const clone = rs
+      .spyOn(globalThis, 'structuredClone')
+      .mockImplementationOnce(() => {
+        throw new RangeError('Maximum call stack size exceeded');
+      });
+    try {
+      for (const filePath of ['a.js', 'b.js']) {
+        lintFileWithContext(
+          { filePath, frame, collectFixes: false, suggestionsMode: 'off' },
+          prepared,
+        );
+      }
+    } finally {
+      clone.mockRestore();
+    }
+    expect(seen).toEqual([['original'], ['original']]);
+    expect(original.allow).toEqual(['original']);
+  });
+
+  test('PreparedLintContext preserves writable user options, WeakMap identity on frozen default presets, prototype-inherited defaultOptions, and dynamic defaults across files', () => {
+    const observations: Array<{
+      file: string;
+      sortedAllow: string[];
+      mode: unknown;
+      strict: unknown;
+      presetHit: boolean;
+      inheritedMode: unknown;
+      reactVersion: unknown;
+      globalWin: unknown;
+    }> = [];
+
+    const frozenPreset = Object.freeze({ tag: 'preset-v1' });
+    const presetRegistry = new WeakMap<object, string>([
+      [frozenPreset, 'hit-v1'],
+    ]);
+
+    const sharedMetaProto: { defaultOptions?: readonly unknown[] } = {};
+    const inheritedMeta = Object.freeze(Object.create(sharedMetaProto)) as {
+      defaultOptions?: readonly unknown[];
+    };
+
+    const userMutatingAndPresetRule = Object.freeze({
+      meta: Object.freeze({
+        defaultOptions: Object.freeze([
+          Object.freeze({
+            preset: frozenPreset,
+            enabled: false,
+          }),
+        ]),
+        schema: Object.freeze([
+          Object.freeze({
+            type: 'object',
+            properties: Object.freeze({
+              allow: Object.freeze({
+                type: 'array',
+                default: Object.freeze(['z', 'a']),
+              }),
+              mode: Object.freeze({ type: 'string', default: 'auto' }),
+              strict: Object.freeze({ type: 'boolean', default: false }),
+              enabled: Object.freeze({ type: 'boolean', default: false }),
+            }),
+          }),
+        ]),
+      }),
+      create(ctx: {
+        filename: string;
+        options: readonly unknown[];
+        settings: Record<string, unknown>;
+        languageOptions: {
+          globals?: Record<string, unknown>;
+          ecmaVersion?: unknown;
+        };
+      }) {
+        const opt0 = ctx.options[0] as {
+          allow: string[];
+          mode: string;
+          strict: boolean;
+          preset: object;
+        };
+        const react = ctx.settings.react as { version: string };
+
+        expect(Object.isFrozen(ctx.options)).toBe(false);
+        expect(Object.isFrozen(opt0)).toBe(false);
+        expect(Object.isFrozen(opt0.allow)).toBe(false);
+        expect(Object.isFrozen(ctx.settings)).toBe(false);
+        expect(Object.isFrozen(react)).toBe(false);
+        expect(Object.isFrozen(ctx.languageOptions)).toBe(false);
+
+        opt0.allow.sort();
+        observations.push({
+          file: ctx.filename,
+          sortedAllow: [...opt0.allow],
+          mode: opt0.mode,
+          strict: opt0.strict,
+          presetHit: presetRegistry.get(opt0.preset) === 'hit-v1',
+          inheritedMode: undefined,
+          reactVersion: react.version,
+          globalWin: ctx.languageOptions.globals?.window,
+        });
+
+        // Mutate file-local user/schema-defaulted copy — must not corrupt interned userOptions.
+        opt0.allow.push('injected');
+        opt0.mode = 'corrupted';
+        react.version = '0.0.0';
+        return {};
+      },
+    });
+
+    const protoInheritedRule = Object.freeze({
+      meta: inheritedMeta,
+      create(ctx: { filename: string; options: readonly unknown[] }) {
+        const last = observations.at(-1);
+        if (last && last.file === ctx.filename) {
+          last.inheritedMode =
+            (ctx.options[0] as { mode?: string } | undefined)?.mode ?? 'empty';
+        }
+        return {};
+      },
+    });
+
+    // Mutable plugin rule with nested getter and writable defaultOptions updates across files.
+    let nestedGetterState = 'first';
+    const nestedGetterDefaultObj: Record<string, unknown> = {};
+    Object.defineProperty(nestedGetterDefaultObj, 'mode', {
+      get() {
+        return nestedGetterState;
+      },
+      enumerable: true,
+    });
+    const writableDefaultObj = { mode: 'first' };
+
+    const dynamicDefaultsRule = {
+      meta: {
+        defaultOptions: [nestedGetterDefaultObj, writableDefaultObj],
+      },
+      create(ctx: {
+        options: readonly unknown[];
+        report: (d: {
+          loc: { line: number; column: number };
+          message: string;
+        }) => void;
+      }) {
+        const slot0 = ctx.options[0] as { mode: string };
+        const slot1 = ctx.options[1] as { mode: string };
+        ctx.report({
+          loc: { line: 1, column: 0 },
+          message: `${slot0.mode}|${slot1.mode}`,
+        });
+        nestedGetterState = 'second';
+        writableDefaultObj.mode = 'second';
+        return {};
+      },
+    };
+
+    const loadedPlugins = {
+      plugins: [],
+      rules: new Map<string, unknown>([
+        ['test/mutator', userMutatingAndPresetRule],
+        ['test/proto-inherited', protoInheritedRule],
+        ['test/dynamic-defaults', dynamicDefaultsRule],
+      ]),
+    };
+
+    const prepared = prepareLintContext(
+      {
+        cwd: '/workspace',
+        rules: {
+          'test/mutator': { options: [{ strict: true, enabled: true }] },
+          'test/proto-inherited': { options: [] },
+          'test/dynamic-defaults': { options: [] },
+        },
+      },
+      loadedPlugins,
+    );
+
+    const src = 'const alpha = 1;';
+    const frame = makeMinimalProgramFrame(Buffer.from(src, 'utf8'), src.length);
+
+    const res1 = lintFileWithContext(
+      {
+        filePath: 'file1.ts',
+        frame,
+        settings: { react: { version: '19.1.0' } },
+        languageOptions: {
+          ecmaVersion: 2024,
+          sourceType: 'module',
+          globals: { window: 'readonly' },
+        },
+        collectFixes: false,
+        suggestionsMode: 'off',
+      },
+      prepared,
+    );
+
+    // Attach `defaultOptions` to the shared prototype AFTER File 1 ran.
+    sharedMetaProto.defaultOptions = [{ mode: 'inherited' }];
+
+    const res2 = lintFileWithContext(
+      {
+        filePath: 'file2.ts',
+        frame,
+        settings: { react: { version: '19.1.0' } },
+        languageOptions: {
+          ecmaVersion: 2024,
+          sourceType: 'module',
+          globals: { window: 'readonly' },
+        },
+        collectFixes: false,
+        suggestionsMode: 'off',
+      },
+      prepared,
+    );
+
+    expect(res1.ruleErrors).toBeUndefined();
+    expect(res2.ruleErrors).toBeUndefined();
+    expect(res1.diagnostics.map((d) => d.message)).toEqual(['first|first']);
+    expect(res2.diagnostics.map((d) => d.message)).toEqual(['second|second']);
+    expect(observations).toEqual([
+      {
+        file: 'file1.ts',
+        sortedAllow: ['a', 'z'],
+        mode: 'auto',
+        strict: true,
+        presetHit: true,
+        inheritedMode: 'empty',
+        reactVersion: '19.1.0',
+        globalWin: 'readonly',
+      },
+      {
+        file: 'file2.ts',
+        sortedAllow: ['a', 'z'],
+        mode: 'auto',
+        strict: true,
+        presetHit: true,
+        inheritedMode: 'inherited',
+        reactVersion: '19.1.0',
+        globalWin: 'readonly',
+      },
+    ]);
+  });
+
+  test('cancelled and unresolved files skip unused public input accessors', () => {
+    const plugins = { plugins: [], rules: new Map() };
+    const empty = {
+      filePath: 'empty.js',
+      rules: {},
+      collectFixes: false,
+      suggestionsMode: 'off' as const,
+    };
+    const cancelled = lintFile(
+      {
+        ...empty,
+        cancelFlag: Int32Array.of(1),
+        get frame(): never {
+          throw Error('frame accessed');
+        },
+        get languageOptions(): never {
+          throw Error('options accessed');
+        },
+      },
+      plugins,
+    );
+    expect(cancelled.cancelled).toBe(true);
+    expect(cancelled.parseError).toBeUndefined();
+    const failed = lintFile(
+      {
+        ...empty,
+        frame: makeMinimalProgramFrame(Buffer.alloc(0), 0),
+        get cancelFlag(): never {
+          throw Error('flag unavailable');
+        },
+      },
+      plugins,
+    );
+    expect(failed.parseError).toBe('frame: flag unavailable');
+    const missing = lintFile(
+      {
+        ...empty,
+        frame: makeMinimalProgramFrame(Buffer.alloc(0), 0),
+        rules: { 'probe/absent': { options: [] } },
+        get settings(): never {
+          throw Error('settings accessed');
+        },
+        get cwd(): never {
+          throw Error('cwd accessed');
+        },
+      },
+      plugins,
+    );
+    expect(missing.ruleErrors?.[0].rule).toBe('probe/absent');
+  });
+
+  test('scope selection uses the filename after public scope getters run', () => {
+    let filename = 'virtual.js';
+    const seen: unknown[] = [];
+    const probe = {
+      create(ctx: {
+        filename: string;
+        sourceCode: {
+          scopeManager: {
+            globalScope: { set: Map<string, { isTypeVariable?: boolean }> };
+          };
+        };
+      }) {
+        // Only the TypeScript scope manager models the type side of Array.
+        const array = ctx.sourceCode.scopeManager.globalScope.set.get('Array');
+        seen.push(ctx.filename, array?.isTypeVariable);
+        return {};
+      },
+    };
+    const result = lintFile(
+      {
+        get filePath() {
+          return filename;
+        },
+        get scope() {
+          filename = 'normalized.ts';
+          return undefined;
+        },
+        frame: makeMinimalProgramFrame(Buffer.alloc(0), 0),
+        rules: { 'probe/check': { options: [] } },
+        collectFixes: false,
+        suggestionsMode: 'off',
+      },
+      { plugins: [], rules: new Map([['probe/check', probe]]) },
+    );
+    expect(result.parseError).toBeUndefined();
+    expect(result.ruleErrors).toBeUndefined();
+    expect(seen).toEqual(['normalized.ts', true]);
+  });
+
+  test('omitted settings and language options are private to a rule', () => {
+    const seen: unknown[] = [];
+    const probe = {
+      create(ctx: {
+        settings: Record<string, unknown>;
+        languageOptions: Record<string, unknown>;
+      }) {
+        seen.push(ctx.settings.flag, ctx.languageOptions.sourceType);
+        ctx.settings.flag = true;
+        ctx.languageOptions.sourceType = 'commonjs';
+        return {};
+      },
+    };
+    const files = {
+      filePath: 'defaults.js',
+      frame: makeMinimalProgramFrame(Buffer.alloc(0), 0),
+      rules: {
+        'probe/first': { options: [] },
+        'probe/second': { options: [] },
+      },
+      collectFixes: false,
+      suggestionsMode: 'off' as const,
+    };
+    const plugins = {
+      plugins: [],
+      rules: new Map([
+        ['probe/first', probe],
+        ['probe/second', probe],
+      ]),
+    };
+    lintFile(files, plugins);
+    lintFile({ ...files, settings: {}, languageOptions: {} }, plugins);
+    expect(seen).toEqual([
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      true,
+      'commonjs',
+    ]);
+  });
+
+  test('lazy scope uses the file globals selected before rule creation', () => {
+    for (const early of [true, false]) {
+      let reads = 0;
+      const globals = {
+        get First() {
+          Object.defineProperty(this, 'Hidden', { enumerable: false });
+          return 'readonly' as const;
+        },
+        Hidden: 'readonly' as const,
+        Existing: 'readonly' as const,
+      };
+      const languageOptions = {
+        sourceType: 'script' as const,
+        get globals() {
+          reads++;
+          return globals;
+        },
+      };
+      const probe = {
+        create(ctx: {
+          languageOptions: object;
+          sourceCode: {
+            ast: object;
+            getScope(n: object): { set: Map<string, unknown> };
+          };
+          report(d: { node: object; message: string }): void;
+        }) {
+          if (early) ctx.sourceCode.getScope(ctx.sourceCode.ast);
+          Object.defineProperty(ctx.languageOptions, 'globals', {
+            value: { Injected: 'readonly' },
+          });
+          return {
+            Program(node: object) {
+              const { set } = ctx.sourceCode.getScope(node);
+              ctx.report({
+                node,
+                message: ['Existing', 'Injected', 'Hidden']
+                  .filter((name) => set.has(name))
+                  .join(),
+              });
+            },
+          };
+        },
+      };
+      const out = lintFile(
+        {
+          filePath: 'globals.js',
+          frame: makeMinimalProgramFrame(Buffer.alloc(0), 0),
+          languageOptions,
+          rules: { 'test/check': { options: [] } },
+          collectFixes: false,
+          suggestionsMode: 'off',
+        },
+        { plugins: [], rules: new Map([['test/check', probe]]) },
+      );
+      expect(reads).toBe(1);
+      expect(out.diagnostics.map((d) => d.message)).toEqual(['Existing']);
+    }
+  });
+
+  test('in-process lintFile does not cache frozen globals objects with accessor getters', () => {
+    let reviewGlobalMode: 'readonly' | 'off' = 'readonly';
+    const dynamicFrozenGlobals = Object.freeze({
+      get ReviewGlobal() {
+        return reviewGlobalMode;
+      },
+    });
+
+    const probeGlobalsRule = {
+      create(ctx: {
+        sourceCode: {
+          getScope: (node: unknown) => {
+            set: Map<string, unknown>;
+          };
+        };
+        report: (d: { node: unknown; message: string }) => void;
+      }) {
+        return {
+          Program(node: unknown) {
+            const globalScope = ctx.sourceCode.getScope(node);
+            ctx.report({
+              node,
+              message: String(globalScope.set.has('ReviewGlobal')),
+            });
+          },
+        };
+      },
+    };
+
+    const loadedPlugins = {
+      plugins: [],
+      rules: new Map<string, unknown>([['test/globals', probeGlobalsRule]]),
+    };
+
+    const src = 'const x = 1;';
+    const frame = makeMinimalProgramFrame(Buffer.from(src, 'utf8'), src.length);
+
+    const first = lintFile(
+      {
+        filePath: 'first.js',
+        frame,
+        languageOptions: {
+          ecmaVersion: 2024,
+          sourceType: 'module',
+          globals: dynamicFrozenGlobals,
+        },
+        rules: { 'test/globals': { options: [] } },
+        collectFixes: false,
+        suggestionsMode: 'off',
+      },
+      loadedPlugins,
+    );
+    reviewGlobalMode = 'off';
+    const second = lintFile(
+      {
+        filePath: 'second.js',
+        frame,
+        languageOptions: {
+          ecmaVersion: 2024,
+          sourceType: 'module',
+          globals: dynamicFrozenGlobals,
+        },
+        rules: { 'test/globals': { options: [] } },
+        collectFixes: false,
+        suggestionsMode: 'off',
+      },
+      loadedPlugins,
+    );
+
+    expect(first.diagnostics.map((d) => d.message)).toEqual(['true']);
+    expect(second.diagnostics.map((d) => d.message)).toEqual(['false']);
+  });
+});

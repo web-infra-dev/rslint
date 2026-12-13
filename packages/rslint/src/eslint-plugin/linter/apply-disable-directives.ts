@@ -37,26 +37,14 @@ import {
 } from '../source-code/directive-comments.js';
 
 interface BlockDirective {
-  type: 'disable' | 'enable';
-  line: number;
-  column: number;
-  // null = applies to all rules; otherwise the specific rule id this
-  // directive targets.
-  ruleId: string | null;
-  // Monotonic index in the `(line, column)`-sorted directive stream, used to
-  // tie-break wildcard (`ruleId === null`) vs rule-specific events in O(1).
-  order: number;
+  readonly type: 'disable' | 'enable';
+  readonly line: number;
+  readonly column: number;
+  readonly order: number;
 }
 
-interface BlockDirectiveIndex {
-  readonly wildcards: readonly BlockDirective[];
-  readonly byRule: ReadonlyMap<string, readonly BlockDirective[]>;
-}
-
-// Below these thresholds, linear scan avoids allocating the per-rule bucket
-// Map and wrapper arrays so cold/small files pay zero extra allocations.
-const BLOCK_INDEX_MIN_DIRECTIVES = 5;
-const BLOCK_INDEX_MIN_DIAGNOSTICS = 2;
+// The null bucket holds wildcard events. A rule queries only that bucket and its own.
+type BlockIndex = Map<string | null, BlockDirective[]>;
 
 /**
  * Per-line suppression entry: `null` suppresses all rules on that line;
@@ -83,24 +71,22 @@ export function applyDisableDirectives(
   if (opts.diagnostics.length === 0) return [];
   if (opts.directives.length === 0) return opts.diagnostics.slice();
 
-  const { blockDirectives, lineDisabled, hasNaNBlockLoc } = collectDirectives(
-    opts.directives,
-  );
-
-  const hasBlocks = blockDirectives !== undefined && blockDirectives.length > 0;
-  const hasLines = lineDisabled !== undefined && lineDisabled.size > 0;
-  if (!hasBlocks && !hasLines) {
-    return opts.diagnostics.slice();
+  let lineDisabled: Map<number, LineDisableEntry> | undefined;
+  let hasBlocks = false;
+  for (const d of opts.directives) {
+    if (d.type === 'disable' || d.type === 'enable') {
+      hasBlocks = true;
+      continue;
+    }
+    const line = d.type === 'disable-line' ? d.startLine : d.endLine + 1;
+    addLineDisable(
+      (lineDisabled ??= new Map<number, LineDisableEntry>()),
+      line,
+      parseDirectiveRuleIds(d.value),
+    );
   }
 
-  const blockIndex =
-    hasBlocks &&
-    !hasNaNBlockLoc &&
-    blockDirectives.length >= BLOCK_INDEX_MIN_DIRECTIVES &&
-    opts.diagnostics.length >= BLOCK_INDEX_MIN_DIAGNOSTICS
-      ? buildBlockDirectiveIndex(blockDirectives)
-      : undefined;
-
+  let blocks: BlockIndex | undefined;
   const out: Diagnostic[] = [];
   for (const d of opts.diagnostics) {
     const loc =
@@ -108,167 +94,67 @@ export function applyDisableDirectives(
       (opts.lineStartOffsets.length === 0
         ? { line: 1, column: d.startPos }
         : offsetToLineColumn(d.startPos, opts.lineStartOffsets));
-    if (hasLines && isLineDisabled(lineDisabled, loc, d.ruleName)) {
-      continue;
-    }
-    if (
-      hasBlocks &&
-      (blockIndex !== undefined
-        ? isBlockDisabledIndexed(blockIndex, loc, d.ruleName)
-        : isBlockDisabled(blockDirectives, loc, d.ruleName))
-    ) {
-      continue;
+    if (lineDisabled && isLineDisabled(lineDisabled, loc, d.ruleName)) continue;
+    if (hasBlocks) {
+      // Avoid even parsing block rule IDs when line directives cover every report.
+      blocks ??= indexBlocks(opts.directives);
+      const wildcard = lastAtOrBefore(blocks.get(null), loc);
+      const rule = lastAtOrBefore(blocks.get(d.ruleName), loc);
+      // Any matching enable resets suppression, so the last matching event wins.
+      const last =
+        !wildcard || (rule && byLoc(wildcard, rule) < 0) ? rule : wildcard;
+      if (last?.type === 'disable') continue;
     }
     out.push(d);
   }
   return out;
 }
 
-// ─────────────────────────────────────────────────────────────────────
-// Internals
-// ─────────────────────────────────────────────────────────────────────
-
-interface CollectedDirectives {
-  blockDirectives: BlockDirective[] | undefined;
-  lineDisabled: Map<number, LineDisableEntry> | undefined;
-  hasNaNBlockLoc: boolean;
-}
-
-function collectDirectives(
-  directives: readonly EngineDisableDirective[],
-): CollectedDirectives {
-  let blockDirectives: BlockDirective[] | undefined;
-  let lineDisabled: Map<number, LineDisableEntry> | undefined;
-  let hasNaNBlockLoc = false;
-
-  for (const d of directives) {
-    const ruleIds = parseDirectiveRuleIds(d.value);
-
-    if (d.type === 'disable' || d.type === 'enable') {
-      blockDirectives ??= [];
-      if (Number.isNaN(d.startLine) || Number.isNaN(d.startColumn)) {
-        hasNaNBlockLoc = true;
-      }
-      pushPerRule(blockDirectives, d.type, d.startLine, d.startColumn, ruleIds);
-    } else {
-      // `disable-next-line` anchors on `endLine + 1` so a multi-line block
-      // comment suppresses the line after it closes; `disable-line` targets
-      // its own line (`startLine`).
-      lineDisabled ??= new Map<number, LineDisableEntry>();
-      const targetLine =
-        d.type === 'disable-line' ? d.startLine : d.endLine + 1;
-      addLineDisable(lineDisabled, targetLine, ruleIds);
-    }
-  }
-
-  if (blockDirectives !== undefined && blockDirectives.length > 1) {
-    blockDirectives.sort(byLoc);
-  }
-  return { blockDirectives, lineDisabled, hasNaNBlockLoc };
-}
-
 function byLoc(a: BlockDirective, b: BlockDirective): number {
-  return a.line - b.line || a.column - b.column;
+  return a.line - b.line || a.column - b.column || a.order - b.order;
 }
 
-function pushPerRule(
-  dst: BlockDirective[],
-  type: 'disable' | 'enable',
-  line: number,
-  column: number,
-  ruleIds: string[] | null,
-): void {
-  if (ruleIds === null) {
-    dst.push({ type, line, column, ruleId: null, order: 0 });
-    return;
-  }
-  for (const r of ruleIds) {
-    dst.push({ type, line, column, ruleId: r, order: 0 });
-  }
-}
-
-function buildBlockDirectiveIndex(
-  sortedDirectives: BlockDirective[],
-): BlockDirectiveIndex {
-  const wildcards: BlockDirective[] = [];
-  const byRule = new Map<string, BlockDirective[]>();
-  for (let i = 0; i < sortedDirectives.length; i++) {
-    const dir = sortedDirectives[i];
-    dir.order = i;
-    if (dir.ruleId === null) {
-      wildcards.push(dir);
-    } else {
-      const bucket = byRule.get(dir.ruleId);
-      if (bucket !== undefined) {
-        bucket.push(dir);
-      } else {
-        byRule.set(dir.ruleId, [dir]);
-      }
+function indexBlocks(
+  directives: readonly EngineDisableDirective[],
+): BlockIndex {
+  const index: BlockIndex = new Map();
+  for (let order = 0; order < directives.length; order++) {
+    const d = directives[order];
+    if (d.type !== 'disable' && d.type !== 'enable') continue;
+    const event: BlockDirective = {
+      type: d.type,
+      line: d.startLine,
+      column: d.startColumn,
+      order,
+    };
+    for (const rule of parseDirectiveRuleIds(d.value) ?? [null]) {
+      const bucket = index.get(rule);
+      if (bucket) bucket.push(event);
+      else index.set(rule, [event]);
     }
   }
-  return { wildcards, byRule };
+  for (const bucket of index.values()) {
+    if (bucket.length > 1) bucket.sort(byLoc);
+  }
+  return index;
 }
 
-function findLastAtOrBefore(
-  arr: readonly BlockDirective[],
-  line: number,
-  column: number,
+function lastAtOrBefore(
+  events: readonly BlockDirective[] | undefined,
+  loc: Readonly<LocPosition>,
 ): BlockDirective | undefined {
-  if (Number.isNaN(line)) return undefined;
+  if (!events) return undefined;
   let lo = 0;
-  let hi = arr.length;
-  if (Number.isNaN(column)) {
-    // When `loc.column` is NaN (omitted column on `context.report({ loc: { line } })`),
-    // `dir.column <= NaN` is always false, so only `dir.line < loc.line` fires.
-    while (lo < hi) {
-      const mid = (lo + hi) >>> 1;
-      if (arr[mid].line < line) {
-        lo = mid + 1;
-      } else {
-        hi = mid;
-      }
-    }
-  } else {
-    while (lo < hi) {
-      const mid = (lo + hi) >>> 1;
-      const dir = arr[mid];
-      if (dir.line < line || (dir.line === line && dir.column <= column)) {
-        lo = mid + 1;
-      } else {
-        hi = mid;
-      }
-    }
+  let hi = events.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    const d = events[mid];
+    // An omitted report column (NaN) excludes every event on that same line.
+    if (d.line < loc.line || (d.line === loc.line && d.column <= loc.column))
+      lo = mid + 1;
+    else hi = mid;
   }
-  return lo > 0 ? arr[lo - 1] : undefined;
-}
-
-/**
- * O(log B_wildcard + log B_rule) equivalent of `isBlockDisabled`.
- *
- * In ESLint v10's block-directive state machine, any matching `disable`
- * increments active > 0 and any matching `enable` resets active = 0 (not a
- * decrement). Consequently, whether `ruleName` is suppressed at `loc` depends
- * strictly on whether the latest matching directive at or before `loc` (across
- * `{ ruleId === null } ∪ { ruleId === ruleName }` ordered by `order`) has
- * `type === 'disable'`.
- */
-function isBlockDisabledIndexed(
-  index: BlockDirectiveIndex,
-  loc: LocPosition,
-  ruleName: string,
-): boolean {
-  const w =
-    index.wildcards.length > 0
-      ? findLastAtOrBefore(index.wildcards, loc.line, loc.column)
-      : undefined;
-  const ruleBucket = index.byRule.get(ruleName);
-  const r =
-    ruleBucket !== undefined
-      ? findLastAtOrBefore(ruleBucket, loc.line, loc.column)
-      : undefined;
-  if (w === undefined) return r !== undefined && r.type === 'disable';
-  if (r === undefined) return w.type === 'disable';
-  return (w.order > r.order ? w.type : r.type) === 'disable';
+  return events[lo - 1];
 }
 
 function addLineDisable(
@@ -314,31 +200,4 @@ function isLineDisabled(
   const entry = lineDisabled.get(targetLine);
   if (entry === undefined) return false;
   return entry === null || entry.has(ruleName);
-}
-
-function isBlockDisabled(
-  sortedDirectives: readonly BlockDirective[],
-  loc: LocPosition,
-  ruleName: string,
-): boolean {
-  let active = 0;
-  for (let i = 0; i < sortedDirectives.length; i++) {
-    const dir = sortedDirectives[i];
-    if (!(
-      dir.line < loc.line ||
-      (dir.line === loc.line && dir.column <= loc.column)
-    )) {
-      break;
-    }
-    if (dir.ruleId === null || dir.ruleId === ruleName) {
-      if (dir.type === 'disable') {
-        active++;
-      } else {
-        // ESLint's `disableDirectivesForProblem = []` — any matching
-        // `enable` resets the active count to 0 (not a decrement).
-        active = 0;
-      }
-    }
-  }
-  return active > 0;
 }

@@ -21,7 +21,6 @@
  * `languageOptions`, which Go computes via `GetConfigForFile`).
  */
 
-import { types as utilTypes } from 'node:util';
 import type { ScopeManager as EslintScopeManager } from 'eslint-scope';
 // CJS-only scope analyzers, imported statically so rslib bundles them into the
 // worker (consumers of @rslint/core don't need them at runtime). They run in
@@ -48,12 +47,6 @@ export interface InlineGlobalEntry {
   readonly comments?: unknown[];
 }
 
-interface PreparedConfigGlobals {
-  readonly map: Readonly<Record<string, NormalizedGlobalAccess>>;
-  readonly entries: ReadonlyArray<readonly [string, NormalizedGlobalAccess]>;
-  readonly excludedEcmaNames: readonly string[];
-}
-
 export interface ApplyDeclaredGlobalsOptions {
   readonly ecmaVersion?: number | 'latest';
   readonly sourceType?: 'module' | 'script' | 'commonjs';
@@ -68,13 +61,6 @@ export interface ScopeFactoryOptions {
   /** Optional overrides; sane defaults are used when missing. */
   sourceType?: 'module' | 'script' | 'commonjs';
   ecmaVersion?: number | 'latest';
-  /**
-   * `languageOptions.globals` from the user's flat-config — a map of
-   * global names to ESLint-compatible access values. Used to seed the
-   * scope-manager so user-declared globals don't false-positive `no-undef`
-   * and similar rules.
-   */
-  globals?: Record<string, GlobalAccess>;
   /**
    * `languageOptions.parserOptions.ecmaFeatures.impliedStrict`. ESLint
    * v10 default is `false`; setting it `true` treats the source as if
@@ -289,9 +275,6 @@ function analyze(ast: object, opts: ScopeFactoryOptions): unknown {
     nodejsScope: opts.globalReturn === true,
     fallback: getVisitorKeys,
     childVisitorKeys: VISITOR_KEYS,
-    // `opts.globals` is intentionally NOT passed here — neither eslint-scope
-    // nor the TS analyzer takes globals at construct time, so both paths seed
-    // them post-analysis via seedGlobals below.
   });
 }
 
@@ -578,142 +561,42 @@ function disableGlobal(gs: GlobalScopeLike, name: string): void {
   }
 }
 
-const BUILTIN_CONFIG_GLOBALS_CACHE_MAX = 32;
-const FROZEN_GLOBALS_VARIANT_MAX = 8;
-const builtinConfigGlobalsCache = new Map<string, PreparedConfigGlobals>();
-const frozenGlobalsCache = new WeakMap<
-  object,
-  Map<string, PreparedConfigGlobals>
->();
-const verifiedFrozenDataGlobals = new WeakSet<object>();
-const rejectedFrozenGlobals = new WeakSet<object>();
+// Only editions that introduce a builtin need distinct tables. This bounds
+// the cache by the language catalog, including for arbitrary version numbers.
+const editions = [
+  ...new Set(ECMASCRIPT_GLOBALS.map(([, version]) => version)),
+].sort((a, b) => b - a);
+interface BuiltinGlobals {
+  map: Record<string, NormalizedGlobalAccess>;
+  names: string[];
+  excluded: string[];
+}
+const builtinTables = new Map<string, BuiltinGlobals>();
 
-function isCacheableFrozenDataGlobals(
-  globals: Record<string, GlobalAccess>,
-): boolean {
-  if (verifiedFrozenDataGlobals.has(globals)) return true;
-  if (rejectedFrozenGlobals.has(globals)) return false;
-  if (utilTypes.isProxy(globals) || !Object.isFrozen(globals)) {
-    return false;
+function builtinGlobals(version: number, commonjs: boolean): BuiltinGlobals {
+  const edition = editions.find((v) => v <= version) ?? 0;
+  const key = `${edition}:${commonjs}`;
+  const cached = builtinTables.get(key);
+  if (cached) return cached;
+  const map: Record<string, NormalizedGlobalAccess> = Object.create(null);
+  const excluded: string[] = [];
+  for (const [name, introduced] of ECMASCRIPT_GLOBALS) {
+    if (introduced <= edition) map[name] = 'readonly';
+    else excluded.push(name);
   }
-  const proto = Object.getPrototypeOf(globals);
-  if (
-    (proto !== Object.prototype && proto !== null) ||
-    Object.getOwnPropertySymbols(globals).length !== 0
-  ) {
-    rejectedFrozenGlobals.add(globals);
-    return false;
+  if (commonjs) {
+    for (const [name, access] of COMMONJS_GLOBALS) map[name] = access;
   }
-  const names = Object.getOwnPropertyNames(globals);
-  for (let i = 0; i < names.length; i++) {
-    const desc = Object.getOwnPropertyDescriptor(globals, names[i]);
-    if (!desc || desc.get !== undefined || desc.set !== undefined) {
-      rejectedFrozenGlobals.add(globals);
-      return false;
-    }
-  }
-  verifiedFrozenDataGlobals.add(globals);
-  return true;
+  const table = { map, names: Object.keys(map), excluded };
+  builtinTables.set(key, table);
+  return table;
 }
 
-function buildPreparedConfigGlobals(
-  normalizedVersion: number,
-  isCommonJs: boolean,
-  globals: Record<string, GlobalAccess> | undefined,
-): PreparedConfigGlobals {
-  const configGlobals: Record<string, NormalizedGlobalAccess> =
-    Object.create(null);
-  const excludedEcmaNames: string[] = [];
-
-  for (const [name, introducedIn] of ECMASCRIPT_GLOBALS) {
-    if (introducedIn <= normalizedVersion) {
-      configGlobals[name] = 'readonly';
-    } else {
-      excludedEcmaNames.push(name);
-    }
-  }
-  if (isCommonJs) {
-    for (const [name, access] of COMMONJS_GLOBALS) {
-      configGlobals[name] = access;
-    }
-  }
-  if (globals) {
-    for (const [name, access] of Object.entries(globals)) {
-      const mode = normalizeGlobalAccess(access);
-      if (mode != null) {
-        configGlobals[name] = mode;
-      }
-    }
-  }
-
-  const entries = Object.entries(configGlobals).map((pair) =>
-    Object.freeze<[string, NormalizedGlobalAccess]>(pair),
-  );
-  Object.freeze(configGlobals);
-  Object.freeze(entries);
-  Object.freeze(excludedEcmaNames);
-  return Object.freeze({
-    map: configGlobals,
-    entries,
-    excludedEcmaNames,
-  });
-}
-
-/**
- * Pre-normalize `(ecmaVersion, sourceType, languageOptions.globals)` into an
- * immutable table reusable across files sharing that configuration. Memoizes
- * empty-globals variants in a bounded map and frozen plain-data `globals`
- * objects in a `WeakMap` (mutable user objects are normalized fresh so
- * mutations are never masked).
- */
-function prepareConfigGlobals(
-  ecmaVersion?: number | 'latest',
-  sourceType?: 'module' | 'script' | 'commonjs',
-  globals?: Record<string, GlobalAccess>,
-): PreparedConfigGlobals {
-  const normalizedVersion = normalizeEcmaVersion(ecmaVersion);
-  const isCommonJs = sourceType === 'commonjs';
-  const variantKey = `${normalizedVersion}:${isCommonJs ? 1 : 0}`;
-
-  if (!globals) {
-    let cached = builtinConfigGlobalsCache.get(variantKey);
-    if (!cached) {
-      if (builtinConfigGlobalsCache.size >= BUILTIN_CONFIG_GLOBALS_CACHE_MAX) {
-        const oldest = builtinConfigGlobalsCache.keys().next().value;
-        if (oldest !== undefined) builtinConfigGlobalsCache.delete(oldest);
-      }
-      cached = buildPreparedConfigGlobals(
-        normalizedVersion,
-        isCommonJs,
-        undefined,
-      );
-      builtinConfigGlobalsCache.set(variantKey, cached);
-    }
-    return cached;
-  }
-
-  if (isCacheableFrozenDataGlobals(globals)) {
-    let byVariant = frozenGlobalsCache.get(globals);
-    let cached = byVariant?.get(variantKey);
-    if (!cached) {
-      cached = buildPreparedConfigGlobals(
-        normalizedVersion,
-        isCommonJs,
-        globals,
-      );
-      if (!byVariant) {
-        byVariant = new Map();
-        frozenGlobalsCache.set(globals, byVariant);
-      } else if (byVariant.size >= FROZEN_GLOBALS_VARIANT_MAX) {
-        const oldest = byVariant.keys().next().value;
-        if (oldest !== undefined) byVariant.delete(oldest);
-      }
-      byVariant.set(variantKey, cached);
-    }
-    return cached;
-  }
-
-  return buildPreparedConfigGlobals(normalizedVersion, isCommonJs, globals);
+function copyBuiltinGlobals(builtin: BuiltinGlobals) {
+  // Reuse the edition's key list when a file first overrides a builtin.
+  const globals: Record<string, NormalizedGlobalAccess> = Object.create(null);
+  for (const name of builtin.names) globals[name] = builtin.map[name];
+  return globals;
 }
 
 /**
@@ -736,130 +619,72 @@ export function applyDeclaredGlobals(
   const gs = sm.globalScope;
   if (!gs) return;
 
-  let configGlobals: Record<string, NormalizedGlobalAccess>;
-  let excludedEcmaNames: readonly string[];
-  let cachedEntries:
-    ReadonlyArray<readonly [string, NormalizedGlobalAccess]> | undefined;
+  const builtin = builtinGlobals(
+    normalizeEcmaVersion(options.ecmaVersion),
+    options.sourceType === 'commonjs',
+  );
+  let configGlobals = builtin.map;
+  if (options.globals) {
+    for (const [name, access] of Object.entries(options.globals)) {
+      const mode = normalizeGlobalAccess(access);
+      if (mode == null) continue;
+      if (configGlobals === builtin.map)
+        configGlobals = copyBuiltinGlobals(builtin);
+      configGlobals[name] = mode;
+    }
+  }
 
-  if (!options.globals || isCacheableFrozenDataGlobals(options.globals)) {
-    const prepared = prepareConfigGlobals(
-      options.ecmaVersion,
-      options.sourceType,
-      options.globals,
-    );
-    configGlobals = prepared.map;
-    excludedEcmaNames = prepared.excludedEcmaNames;
-    cachedEntries = prepared.entries;
-  } else {
-    // Fast per-file overlay on top of the cached builtin ECMAScript/CommonJS
-    // base: avoids allocating `[name, access]` tuples or calling `Object.freeze`
-    // on one-shot per-file `globals` maps while still reading dynamic getters
-    // and `rule.create(ctx)` mutations fresh.
-    const builtin = prepareConfigGlobals(
-      options.ecmaVersion,
-      options.sourceType,
-      undefined,
-    );
-    configGlobals = Object.assign(Object.create(null), builtin.map);
-    excludedEcmaNames = builtin.excludedEcmaNames;
-    const rawGlobals = options.globals;
-    const rawKeys = Object.keys(rawGlobals);
-    for (let i = 0; i < rawKeys.length; i++) {
-      const name = rawKeys[i];
-      const mode = normalizeGlobalAccess(rawGlobals[name]);
-      if (mode != null) {
-        configGlobals[name] = mode;
+  let effectiveGlobals = configGlobals;
+  const inlineGlobals = options.inlineGlobals;
+  if (inlineGlobals) {
+    const inlineEntries = Object.entries(inlineGlobals);
+    if (inlineEntries.length > 0) {
+      effectiveGlobals =
+        configGlobals === builtin.map
+          ? copyBuiltinGlobals(builtin)
+          : Object.assign(Object.create(null), configGlobals);
+      for (const [name, entry] of inlineEntries) {
+        effectiveGlobals[name] = entry.value;
       }
     }
   }
 
-  const inlineGlobals = options.inlineGlobals;
-  const inlineEntries = inlineGlobals
-    ? Object.entries(inlineGlobals)
-    : undefined;
-
-  if (!inlineEntries || inlineEntries.length === 0) {
-    for (let i = 0; i < excludedEcmaNames.length; i++) {
-      const name = excludedEcmaNames[i];
-      const effective = configGlobals[name];
-      if (effective === 'readonly' || effective === 'writable') continue;
-      const variable = gs.set?.get(name);
-      if (!variable || !isTypeScriptImplicitLibVariable(variable)) continue;
-      if (hasRuntimeDefinition(variable)) {
-        variable.isValueVariable = true;
-        clearGlobalMode(variable);
-      } else {
-        demoteTypeScriptValueGlobal(gs, variable);
-      }
-    }
-
-    if (cachedEntries !== undefined) {
-      for (let i = 0; i < cachedEntries.length; i++) {
-        const [name, mode] = cachedEntries[i];
-        if (mode === 'off') {
-          disableGlobal(gs, name);
-          continue;
-        }
-        const variable = ensureGlobal(gs, name, mode);
-        variable.eslintImplicitGlobalSetting = mode;
-        variable.eslintExplicitGlobal = false;
-        variable.eslintExplicitGlobalComments = undefined;
-      }
+  for (const name of builtin.excluded) {
+    const effective = effectiveGlobals[name];
+    if (effective === 'readonly' || effective === 'writable') continue;
+    const variable = gs.set?.get(name);
+    if (!variable || !isTypeScriptImplicitLibVariable(variable)) continue;
+    if (hasRuntimeDefinition(variable)) {
+      variable.isValueVariable = true;
+      clearGlobalMode(variable);
     } else {
-      const names = Object.keys(configGlobals);
-      for (let i = 0; i < names.length; i++) {
-        const name = names[i];
-        const mode = configGlobals[name];
-        if (mode === 'off') {
-          disableGlobal(gs, name);
-          continue;
-        }
-        const variable = ensureGlobal(gs, name, mode);
-        variable.eslintImplicitGlobalSetting = mode;
-        variable.eslintExplicitGlobal = false;
-        variable.eslintExplicitGlobalComments = undefined;
-      }
+      demoteTypeScriptValueGlobal(gs, variable);
     }
-  } else {
-    const effectiveGlobals: Record<string, NormalizedGlobalAccess> =
-      Object.assign(Object.create(null), configGlobals);
-    for (const [name, entry] of inlineEntries) {
-      effectiveGlobals[name] = entry.value;
-    }
+  }
 
-    for (let i = 0; i < excludedEcmaNames.length; i++) {
-      const name = excludedEcmaNames[i];
-      const effective = effectiveGlobals[name];
-      if (effective === 'readonly' || effective === 'writable') continue;
-      const variable = gs.set?.get(name);
-      if (!variable || !isTypeScriptImplicitLibVariable(variable)) continue;
-      if (hasRuntimeDefinition(variable)) {
-        variable.isValueVariable = true;
-        clearGlobalMode(variable);
-      } else {
-        demoteTypeScriptValueGlobal(gs, variable);
-      }
+  const names =
+    effectiveGlobals === builtin.map
+      ? builtin.names
+      : Object.keys(effectiveGlobals);
+  for (const name of names) {
+    const mode = effectiveGlobals[name];
+    if (mode === 'off') {
+      disableGlobal(gs, name);
+      continue;
     }
-
-    for (const [name, mode] of Object.entries(effectiveGlobals)) {
-      if (mode === 'off') {
-        disableGlobal(gs, name);
-        continue;
-      }
-      const variable = ensureGlobal(gs, name, mode);
-      const implicitSetting = configGlobals[name];
-      if (implicitSetting !== undefined) {
-        variable.eslintImplicitGlobalSetting = implicitSetting;
-      } else {
-        Reflect.deleteProperty(variable, 'eslintImplicitGlobalSetting');
-      }
-      const inlineEntry =
-        inlineGlobals && Object.hasOwn(inlineGlobals, name)
-          ? inlineGlobals[name]
-          : undefined;
-      variable.eslintExplicitGlobal = Boolean(inlineEntry);
-      variable.eslintExplicitGlobalComments = inlineEntry?.comments;
+    const variable = ensureGlobal(gs, name, mode);
+    const implicitSetting = configGlobals[name];
+    if (implicitSetting !== undefined) {
+      variable.eslintImplicitGlobalSetting = implicitSetting;
+    } else {
+      Reflect.deleteProperty(variable, 'eslintImplicitGlobalSetting');
     }
+    const inlineEntry =
+      inlineGlobals && Object.hasOwn(inlineGlobals, name)
+        ? inlineGlobals[name]
+        : undefined;
+    variable.eslintExplicitGlobal = Boolean(inlineEntry);
+    variable.eslintExplicitGlobalComments = inlineEntry?.comments;
   }
 
   resolveThroughReferences(gs);

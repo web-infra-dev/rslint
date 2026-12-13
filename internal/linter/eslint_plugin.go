@@ -3,6 +3,7 @@ package linter
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -50,6 +51,11 @@ type EslintPluginLintFile struct {
 }
 
 type EslintPluginLintRequest struct {
+	// The grouping key is private to the linter. Only the native attachment
+	// transport publishes its digest, leaving the editor protocol unchanged.
+	batchKey      string
+	RuleContextID string `json:"ruleContextId,omitempty"`
+
 	RetiredTypeServices []string                          `json:"retiredTypeServices,omitempty"`
 	Generation          string                            `json:"generation,omitempty"`
 	Cwd                 string                            `json:"cwd,omitempty"`
@@ -64,6 +70,9 @@ type EslintPluginLintRequest struct {
 // attachment channel. LSP serializes the same frames inline as base64 instead.
 // It preserves the request and does not own storage or transport lifetimes.
 func (req EslintPluginLintRequest) WithFrameAttachments() (EslintPluginLintRequest, [][]byte) {
+	if req.batchKey != "" {
+		req.RuleContextID = fmt.Sprintf("%x", sha256.Sum256([]byte(req.batchKey)))
+	}
 	files := make([]EslintPluginLintFile, len(req.Files))
 	frames := make([][]byte, 0, len(req.Files))
 	for i, file := range req.Files {
@@ -478,14 +487,12 @@ func (resources *pluginDispatchResources) dispatchWithSourceRelease(
 	// original file slots so diagnostics/notices publish in 100% input order.
 	fileDiags := make([][]rule.RuleDiagnostic, len(files))
 	fileNotices := make([][]EslintPluginProtocolNotice, len(files))
-	var batches [][]EslintPluginFileInput
-	var batchSlots [][]int
-	var batchMinSlot []int
+	var batches []scheduledPluginBatch
 	var groupMetas []groupMeta
 	nextFileSlot := 0
 	parallelDispatch := cap(resources.slots) > 1
-	for _, group := range groupEslintPluginFiles(files) {
-		key := eslintPluginBatchKey(group[0])
+	for _, g := range groupEslintPluginFiles(files) {
+		group, key := g.files, g.key
 		fileStart := nextFileSlot
 		fileEnd := fileStart + len(group)
 		nextFileSlot = fileEnd
@@ -517,9 +524,7 @@ func (resources *pluginDispatchResources) dispatchWithSourceRelease(
 					}
 					items[k] = scheduledPluginFile{}
 				}
-				batches = append(batches, bInputs)
-				batchSlots = append(batchSlots, bSlots)
-				batchMinSlot = append(batchMinSlot, minOrig)
+				batches = append(batches, scheduledPluginBatch{key: key, files: bInputs, slots: bSlots, minSlot: minOrig})
 				start = end
 			}
 		} else {
@@ -529,9 +534,7 @@ func (resources *pluginDispatchResources) dispatchWithSourceRelease(
 				for pos := start; pos < end; pos++ {
 					bSlots[pos-start] = fileStart + pos
 				}
-				batches = append(batches, group[start:end])
-				batchSlots = append(batchSlots, bSlots)
-				batchMinSlot = append(batchMinSlot, fileStart+start)
+				batches = append(batches, scheduledPluginBatch{key: key, files: group[start:end], slots: bSlots, minSlot: fileStart + start})
 			}
 		}
 		groupMetas = append(groupMetas, groupMeta{
@@ -546,8 +549,8 @@ func (resources *pluginDispatchResources) dispatchWithSourceRelease(
 	batchErrs := make([]error, len(batches))
 
 	var g errgroup.Group
-	for i, batch := range batches {
-		slots := batchSlots[i]
+	for i, scheduled := range batches {
+		batch := scheduled.files
 		select {
 		case resources.slots <- struct{}{}:
 		case <-ctx.Done():
@@ -567,8 +570,7 @@ func (resources *pluginDispatchResources) dispatchWithSourceRelease(
 			batchErrs[i] = dispatchOneBatchWithSlots(
 				ctx,
 				dispatch,
-				batch,
-				slots,
+				scheduled,
 				resources.builders,
 				collectFixes,
 				suggestionsMode,
@@ -609,7 +611,7 @@ func (resources *pluginDispatchResources) dispatchWithSourceRelease(
 		}
 		if len(batchOrder) > 1 {
 			slices.SortFunc(batchOrder, func(a, b int) int {
-				return cmp.Compare(batchMinSlot[a], batchMinSlot[b])
+				return cmp.Compare(batches[a].minSlot, batches[b].minSlot)
 			})
 		}
 		var groupErr error
@@ -783,6 +785,13 @@ func (b *pluginProjectionBuffers) allocate(size int) []byte {
 	return block[:size:size]
 }
 
+type scheduledPluginBatch struct {
+	key     string
+	files   []EslintPluginFileInput
+	slots   []int
+	minSlot int
+}
+
 // dispatchOneBatch sends one batch's reverse request and rebuilds its
 // diagnostics through onDiagnostic. A panic is trapped and returned as an error
 // so a worker-side failure can't crash the driver process (each batch runs in
@@ -811,8 +820,7 @@ func dispatchOneBatch(
 	return dispatchOneBatchWithSlots(
 		ctx,
 		dispatch,
-		batch,
-		nil,
+		scheduledPluginBatch{files: batch},
 		builders,
 		collectFixes,
 		suggestionsMode,
@@ -828,8 +836,7 @@ func dispatchOneBatch(
 func dispatchOneBatchWithSlots(
 	ctx context.Context,
 	dispatch EslintPluginDispatcher,
-	batch []EslintPluginFileInput,
-	slots []int,
+	scheduled scheduledPluginBatch,
 	builders chan *pluginProjectionBuffers,
 	collectFixes bool,
 	suggestionsMode string,
@@ -840,6 +847,7 @@ func dispatchOneBatchWithSlots(
 	onDispatched func(EslintPluginLintRequest),
 	onSourcesReleased func([]*ast.SourceFile),
 ) (err error) {
+	batch, slots := scheduled.files, scheduled.slots
 	var projected []*ast.SourceFile
 	flushProjected := func() {
 		if len(projected) > 0 {
@@ -1010,6 +1018,7 @@ func dispatchOneBatchWithSlots(
 			continue
 		}
 		req := buildEslintPluginRequest(ready, collectFixes, suggestionsMode, timing != nil)
+		req.batchKey = scheduled.key
 		// Results use source/rule metadata. Drop their frame references and
 		// oversized scratch buffers before dispatch. Owned output remains borrowed
 		// until return; shared publication consumes the producer's byte access.
@@ -1083,6 +1092,11 @@ func dispatchConcurrency() int {
 	return n + roundTripBuffer
 }
 
+type eslintPluginGroup struct {
+	key   string
+	files []EslintPluginFileInput
+}
+
 // groupEslintPluginFiles buckets files by (configKey + cwd + rule-config
 // signature). A batch shares a single `rules` map and request `cwd` on the wire, so every file
 // in it must agree on the configured rules' names AND options. Severity is
@@ -1090,21 +1104,20 @@ func dispatchConcurrency() int {
 // do) and is reattached per-file in applyEslintPluginResults, so two files
 // configuring the same rule at different severities produce a byte-identical
 // request and SHOULD share a batch rather than needlessly fragment the pool.
-func groupEslintPluginFiles(files []EslintPluginFileInput) [][]EslintPluginFileInput {
-	order := []string{}
-	groups := map[string][]EslintPluginFileInput{}
+func groupEslintPluginFiles(files []EslintPluginFileInput) []eslintPluginGroup {
+	index := make(map[string]int)
+	var groups []eslintPluginGroup
 	for _, f := range files {
 		key := eslintPluginBatchKey(f)
-		if _, ok := groups[key]; !ok {
-			order = append(order, key)
+		i, ok := index[key]
+		if !ok {
+			i = len(groups)
+			index[key] = i
+			groups = append(groups, eslintPluginGroup{key: key})
 		}
-		groups[key] = append(groups[key], f)
+		groups[i].files = append(groups[i].files, f)
 	}
-	out := make([][]EslintPluginFileInput, 0, len(order))
-	for _, k := range order {
-		out = append(out, groups[k])
-	}
-	return out
+	return groups
 }
 
 func eslintPluginBatchKey(f EslintPluginFileInput) string {

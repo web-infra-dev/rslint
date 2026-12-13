@@ -168,23 +168,11 @@ export interface LintFileResult {
 }
 
 /** Per-file fields sent on compact interned worker tasks. */
-export interface CompactFileLintInput {
-  readonly filePath: string;
-  readonly typeServices?: PluginFileTypeServices;
-  readonly scope?: PluginFileScope;
-  readonly frame: Uint8Array | SharedBytes;
-  readonly languageOptions?: LanguageOptions;
-  readonly settings?: Record<string, unknown>;
-  readonly collectFixes: boolean;
-  readonly suggestionsMode: SuggestionsMode;
-  readonly collectTiming?: boolean;
-}
-
-/** Shared rule-level fields interned per worker slot. */
-export interface LintContextSeed {
-  readonly cwd?: string;
-  readonly rules: Record<string, RuleConfig>;
-}
+export type CompactFileLintInput = Omit<
+  LintFileRequest,
+  'cwd' | 'configKey' | 'rules'
+>;
+export type LintContextSeed = Pick<LintFileRequest, 'cwd' | 'rules'>;
 
 type RuleDefinitionLike = {
   meta?: RuleConfig['meta'] & { defaultOptions?: readonly unknown[] };
@@ -200,7 +188,7 @@ type PreparedRuleSlot =
       readonly kind: 'resolved';
       readonly ruleName: string;
       readonly rule: RuleDefinitionLike;
-      readonly userOptions: readonly unknown[];
+      readonly config: RuleConfig;
     };
 
 /**
@@ -219,39 +207,46 @@ export function prepareLintContext(
   seed: LintContextSeed,
   loadedPlugins: LoadedPlugins,
 ): PreparedLintContext {
-  const cwd = seed.cwd || process.cwd();
-
-  const ruleSlots: PreparedRuleSlot[] = [];
-  for (const [ruleName, cfg] of Object.entries(seed.rules)) {
-    const ruleDef = resolveRule(ruleName, loadedPlugins);
-    if (ruleDef == null) {
-      ruleSlots.push({ kind: 'missing', ruleName });
-      continue;
-    }
-    ruleSlots.push({
-      kind: 'resolved',
-      ruleName,
-      rule: ruleDef,
-      userOptions: cfg.options ?? [],
-    });
-  }
   return {
-    cwd,
-    ruleSlots,
+    cwd: seed.cwd || process.cwd(),
+    ruleSlots: Array.from(resolveRuleSlots(seed, loadedPlugins)),
   };
 }
+
+// Direct JS callers resolve each rule just before create(), preserving option
+// getters and plugin lookups. A worker can materialize the same sequence once.
+function* resolveRuleSlots(
+  seed: LintContextSeed,
+  loadedPlugins: LoadedPlugins,
+): Generator<PreparedRuleSlot> {
+  for (const [ruleName, cfg] of Object.entries(seed.rules)) {
+    const rule = resolveRule(ruleName, loadedPlugins);
+    if (rule == null) {
+      yield { kind: 'missing', ruleName };
+    } else {
+      yield {
+        kind: 'resolved',
+        ruleName,
+        rule,
+        config: cfg,
+      };
+    }
+  }
+}
+
+export type LintContext =
+  PreparedLintContext | { seed: LintContextSeed; loadedPlugins: LoadedPlugins };
 
 // End the private native-copy stack frame before rule execution starts. A
 // block-local Buffer in lintFile can remain a stack root throughout the visit.
 // Caller-owned inline frames retain their existing ownership.
-function readFrame(
-  frame: Uint8Array | SharedBytes,
-  cancelFlag?: Int32Array,
-): ReturnType<typeof decodeFrame> {
-  checkFrameCancellation(cancelFlag);
+function readFrame(req: CompactFileLintInput): ReturnType<typeof decodeFrame> {
+  checkFrameCancellation(req.cancelFlag);
   return decodeFrame(
-    frame instanceof Uint8Array ? frame : getNativeBinding().readBytes(frame),
-    cancelFlag,
+    req.frame instanceof Uint8Array
+      ? req.frame
+      : getNativeBinding().readBytes(req.frame),
+    req.cancelFlag,
   );
 }
 
@@ -279,48 +274,12 @@ export function lintFile(
     parserOptions?: ParserOptions,
   ) => ParserServices,
 ): LintFileResult {
-  const result: LintFileResult = {
-    filePath: req.filePath,
-    diagnostics: [],
-    fixes: [],
-    suggestionsCount: 0,
-    cancelled: false,
-  };
-
-  try {
-    return lintFileBody(
-      req,
-      req.cancelFlag,
-      loadedPlugins,
-      undefined,
-      req,
-      services,
-      result,
-    );
-  } catch (err) {
-    if (err instanceof FrameCancelled) {
-      return {
-        filePath: req.filePath,
-        diagnostics: [],
-        fixes: [],
-        suggestionsCount: 0,
-        cancelled: true,
-      };
-    }
-    throw err;
-  }
+  return lintFileWithContext(req, { seed: req, loadedPlugins }, services);
 }
 
-/**
- * Worker-internal fast path executing `lintFile` against a pre-computed
- * {@link PreparedLintContext}. Kept separate from `lintFile` so
- * `@rslint/core/eslint-plugin`'s public signature and `.d.ts` remain unchanged.
- */
 export function lintFileWithContext(
   fileReq: CompactFileLintInput,
-  cancelFlag: Int32Array | undefined,
-  loadedPlugins: LoadedPlugins,
-  preparedCtx: PreparedLintContext,
+  context: LintContext,
   services?: (
     frame: ReturnType<typeof decodeFrame>,
     parserOptions?: ParserOptions,
@@ -335,15 +294,7 @@ export function lintFileWithContext(
   };
 
   try {
-    return lintFileBody(
-      fileReq,
-      cancelFlag,
-      loadedPlugins,
-      preparedCtx,
-      undefined,
-      services,
-      result,
-    );
+    return lintFileBody(fileReq, context, services, result);
   } catch (err) {
     if (err instanceof FrameCancelled) {
       return {
@@ -360,10 +311,7 @@ export function lintFileWithContext(
 
 function lintFileBody(
   fileInput: CompactFileLintInput,
-  cancelFlag: Int32Array | undefined,
-  loadedPlugins: LoadedPlugins,
-  preparedCtx: PreparedLintContext | undefined,
-  rawReq: LintFileRequest | undefined,
+  context: LintContext,
   services:
     | ((
         frame: ReturnType<typeof decodeFrame>,
@@ -372,12 +320,14 @@ function lintFileBody(
     | undefined,
   result: LintFileResult,
 ): LintFileResult {
-  const rawLanguageOptions = fileInput.languageOptions;
   let parsed: ReturnType<typeof decodeFrame> | undefined;
   let parserServices: ParserServices | undefined;
   try {
-    parsed = readFrame(fileInput.frame, cancelFlag);
-    parserServices = services?.(parsed, rawLanguageOptions?.parserOptions);
+    parsed = readFrame(fileInput);
+    parserServices = services?.(
+      parsed,
+      fileInput.languageOptions?.parserOptions,
+    );
   } catch (err) {
     if (err instanceof FrameCancelled) result.cancelled = true;
     else
@@ -399,22 +349,20 @@ function lintFileBody(
   // parser runs (e.g. `@typescript-eslint/no-deprecated` destructures it
   // directly). Default missing `parserOptions` to `{}` when parser services
   // are attached without writing derived parser flags back into it.
-  const languageOptions: LanguageOptions =
-    services && !rawLanguageOptions?.parserOptions
-      ? { ...rawLanguageOptions, parserOptions: {} }
-      : (rawLanguageOptions ?? {});
-  const parserOptions = languageOptions.parserOptions;
+  const languageOptions =
+    services && !fileInput.languageOptions?.parserOptions
+      ? { ...fileInput.languageOptions, parserOptions: {} }
+      : fileInput.languageOptions;
+  // Bind the same globals object for the whole file. Rules may replace
+  // languageOptions.globals before the first lazy scope access.
+  const globals = languageOptions?.globals;
+  const parserOptions = languageOptions?.parserOptions;
   const ecmaFeatures = parserOptions?.ecmaFeatures;
-  const fileSettings = fileInput.settings ?? {};
-  const filePath = fileInput.filePath;
   const scope = fileInput.scope;
   const typeServices = fileInput.typeServices;
-  const collectFixes = fileInput.collectFixes;
-  const suggestionsMode = fileInput.suggestionsMode;
-  const collectTiming = fileInput.collectTiming;
   // Extract primitives before declaring any closure in `lintFileBody`: V8
   // allocates one shared FunctionContext per scope, so capturing `fileInput` or
-  // `rawReq` inside any closure here would cause closures retained on
+  // `context` inside any closure here would cause closures retained on
   // `SourceCode`/`AST` (`scopeManagerFactory`, lazy token/comment getters) to
   // pin `frame`.
   const hasWorkerTypeServices =
@@ -425,12 +373,11 @@ function lintFileBody(
     hasWorkerTypeServices
       ? workerHasTypedProgram
       : parserServices?.program != null;
-  const isTsxFile = filePath.toLowerCase().endsWith('.tsx');
+  const isTsxFile = fileInput.filePath.toLowerCase().endsWith('.tsx');
   const createScopeManager = makeScopeManagerFactory(ast, {
-    filePath,
-    sourceType: languageOptions.sourceType ?? 'module',
-    ecmaVersion: languageOptions.ecmaVersion,
-    globals: languageOptions.globals,
+    filePath: fileInput.filePath,
+    sourceType: languageOptions?.sourceType ?? 'module',
+    ecmaVersion: languageOptions?.ecmaVersion,
     // Forward each ecmaFeatures-derived knob the scope analyzers
     // honour. Pre-fix, the runner hard-coded `impliedStrict: true`
     // and ignored `globalReturn` entirely, silently breaking
@@ -459,14 +406,11 @@ function lintFileBody(
     // Seed lazily in a single pass matching ESLint v10 precedence:
     //   ECMAScript version defaults < CommonJS defaults < languageOptions.globals
     //   < file-level inline global declarations.
-    // Read `languageOptions.globals` lazily at first `getScope()` time so any
-    // per-file updates made during `rule.create(ctx)` take effect on this file
-    // without affecting any other file.
     const inlineScope = getEngineInlineScopeConfig(sharedSourceCode);
     applyDeclaredGlobals(sm, {
-      ecmaVersion: languageOptions.ecmaVersion,
-      sourceType: languageOptions.sourceType,
-      globals: languageOptions.globals,
+      ecmaVersion: languageOptions?.ecmaVersion,
+      sourceType: languageOptions?.sourceType,
+      globals,
       inlineGlobals: inlineScope.inlineGlobals,
       exportedVariables: inlineScope.exportedVariables,
     });
@@ -557,25 +501,35 @@ function lintFileBody(
   // Per-rule execution time (ms). Allocated only when the wire request
   // asked for timing; listeners are wrapped at registration below, so
   // the disabled path pays nothing per visited node.
-  const ruleTimes: Record<string, number> | undefined = collectTiming
+  const ruleTimes: Record<string, number> | undefined = fileInput.collectTiming
     ? {}
     : undefined;
 
-  const activateRule = (
-    ruleName: string,
-    ruleAny: RuleDefinitionLike,
-    userOptions: readonly unknown[],
-    cwd: string | undefined,
-    settings: Record<string, unknown>,
-  ): void => {
+  // Keep rule state local to this loop. A closure capturing either output
+  // array would let the AST's lazy accessors retain every rule and listener.
+  const prepared = 'ruleSlots' in context;
+  const slots = prepared
+    ? context.ruleSlots
+    : resolveRuleSlots(context.seed, context.loadedPlugins);
+  for (const slot of slots) {
+    const { ruleName } = slot;
+    if (slot.kind === 'missing') {
+      ruleErrors.push({
+        rule: ruleName,
+        message: 'rule not found in any loaded plugin',
+      });
+      continue;
+    }
+    const { rule: ruleAny, config } = slot;
     const ctx = createRuleContext({
       ruleName,
-      filePath,
-      cwd,
-      userOptions,
+      filePath: fileInput.filePath,
+      cwd: prepared ? context.cwd : context.seed.cwd,
+      userOptions: config.options ?? [],
+      sharedJsonOptions: prepared,
       schema: ruleAny.meta?.schema as never,
       defaultOptions: ruleAny.meta?.defaultOptions,
-      settings,
+      settings: fileInput.settings ?? {},
       // Forward `languageOptions` as-is. The wire shape mirrors
       // ESLint v10 exactly — `ecmaVersion` / `sourceType` / `globals`
       // at the top level, parser-specific `ecmaFeatures` nested under
@@ -589,8 +543,8 @@ function lintFileBody(
       lsoCache: lso,
       sourceCode: sharedSourceCode,
       messages: ruleAny.meta?.messages,
-      collectFixes,
-      suggestionsMode,
+      collectFixes: fileInput.collectFixes,
+      suggestionsMode: fileInput.suggestionsMode,
     });
 
     let returnedListeners: Record<string, ListenerFn | ListenerFn[]>;
@@ -605,13 +559,13 @@ function lintFileBody(
       // missing-type-info throws instead of failing the file, matching native
       // `RequiresTypeInfo` rule filtering.
       if (isMissingTypeInfoError(err, message) && !hasTypedProgram()) {
-        return;
+        continue;
       }
       ruleErrors.push({
         rule: ruleName,
         message: `create: ${message}`,
       });
-      return;
+      continue;
     } finally {
       if (ruleTimes) {
         ruleTimes[ruleName] =
@@ -639,46 +593,6 @@ function lintFileBody(
     // and listeners flow straight to the merger.
     ruleContexts.push({ name: ruleName, ctx });
     taggedListenerMaps.push({ ruleName, listeners: returnedListeners });
-  };
-
-  if (preparedCtx !== undefined) {
-    const slots = preparedCtx.ruleSlots;
-    for (let i = 0; i < slots.length; i++) {
-      const slot = slots[i];
-      if (slot.kind === 'missing') {
-        ruleErrors.push({
-          rule: slot.ruleName,
-          message: `rule not found in any loaded plugin`,
-        });
-        continue;
-      }
-      activateRule(
-        slot.ruleName,
-        slot.rule,
-        slot.userOptions,
-        preparedCtx.cwd,
-        fileSettings,
-      );
-    }
-  } else if (rawReq !== undefined) {
-    const fallbackCwd = rawReq.cwd;
-    for (const [ruleName, cfg] of Object.entries(rawReq.rules)) {
-      const ruleDef = resolveRule(ruleName, loadedPlugins);
-      if (ruleDef == null) {
-        ruleErrors.push({
-          rule: ruleName,
-          message: `rule not found in any loaded plugin`,
-        });
-        continue;
-      }
-      activateRule(
-        ruleName,
-        ruleDef,
-        cfg.options ?? [],
-        fallbackCwd,
-        fileSettings,
-      );
-    }
   }
 
   // ── 5. merge + visit ──────────────────────────────────────────────
@@ -696,7 +610,7 @@ function lintFileBody(
   }
   const fatalTypeServiceRules = new Set<string>();
   const visitResult = visit(ast, mergedListeners, {
-    cancelFlag,
+    cancelFlag: fileInput.cancelFlag,
     onListenerError: ({ ruleName, selector, node, err }) => {
       if (err instanceof FrameCancelled) throw err;
       const message = (err as Error)?.message ?? String(err);

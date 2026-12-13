@@ -51,8 +51,11 @@ export function applyOptionDefaults(
   userOptions: readonly unknown[] | undefined,
   schema: RuleSchema,
   defaultOptions?: readonly unknown[],
+  sharedJsonOptions = false,
 ): unknown[] {
-  const ua = userOptions ? userOptions.map(cloneDefault) : [];
+  const ua = userOptions
+    ? userOptions.map((value) => cloneDefault(value, sharedJsonOptions))
+    : [];
 
   // ── Step 1: `rule.meta.defaultOptions` overlay ──
   // Deep-merge each entry under the user's value for the same positional
@@ -176,38 +179,17 @@ function mergeDefault(userValue: unknown, defaultValue: unknown): unknown {
   return userValue;
 }
 
-function cloneDefault(value: unknown): unknown {
-  // Deep-clone the schema's / rule's default value before handing it to
-  // a plugin rule's `create()`. A rule that mutates `context.options[0]`
-  // (push to an array, assign to a property — common cache / hit-counter
-  // / lazy-init pattern) would otherwise corrupt the schema's default
-  // in place, and the NEXT file's lint would see the mutated value as
-  // its starting state.
-  //
-  // Matches ESLint v10's effective behavior: schema.default is inserted
-  // via ajv with `useDefaults: true`, which internally JSON-clones the
-  // default before mutation. `defaultOptions` overlay goes through
-  // `deepMergeArrays` → fresh nested objects. Our previous shallow
-  // clone (`{ ...value }` / `value.slice()`) left inner arrays /
-  // objects shared, so a rule pushing to `opts.ignored` still
-  // polluted the schema's default across calls.
-  //
-  // `structuredClone` (Node 17+; runner engines >= 20) handles arrays,
-  // plain objects, Date, Map, Set, etc. Primitives pass through.
+function cloneDefault(value: unknown, sharedJson = false): unknown {
   if (value == null || typeof value !== 'object') return value;
   try {
     return structuredClone(value);
   } catch {
-    // `structuredClone` throws `DataCloneError` on a non-cloneable value
-    // — most commonly a function on an option object (`{ cb() {} }`) or
-    // a Proxy. ESLint never deep-clones options (it passes them by
-    // reference), so the safe and v10-matching fallback is to return the
-    // value by reference. The clone exists only to stop a rule mutating
-    // a SHARED default in place and leaking into the next file's lint; a
-    // function / Proxy can't be mutated that way (their identity, not
-    // their contents, is what a rule reads), so by-ref is harmless here.
-    // Without this guard the throw escaped the per-rule try/catch on the
-    // in-process `lintFile` path and failed the WHOLE file.
+    // A deep native JSON option can exhaust the structured clone stack even
+    // after Worker delivery. Never hand the cached object to a rule.
+    if (sharedJson) return JSON.parse(JSON.stringify(value)) as unknown;
+
+    // JS callers and plugin defaults may contain functions or proxies.
+    // Preserve their identity when structured cloning is unsupported.
     return value;
   }
 }
