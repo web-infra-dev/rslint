@@ -11,6 +11,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	internalUtils "github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/cfg"
+	"github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
 	testFramework "github.com/web-infra-dev/rslint/internal/utils/test_framework"
 )
 
@@ -75,6 +76,7 @@ type flowEvent struct {
 }
 
 type analyzer struct {
+	values    *internalUtils.StaticStringEvaluator
 	ctx       rule.RuleContext
 	runtime   Runtime
 	functions map[*ast.Node]*functionSummary
@@ -326,7 +328,11 @@ func (a *analyzer) resolveFunctionConsumption(
 		}
 	}
 
-	graph := cfg.Build(function.function, cfg.Hooks[flowEvent]{
+	if a.values == nil {
+		a.values = internalUtils.NewStaticStringEvaluatorWithPrimitiveConstants(a.ctx.SourceFile, a.ctx.Refs)
+	}
+	safety := scopeanalysis.NewIdentifierSafety(&a.ctx, function.function)
+	graph := cfg.BuildDataflow(function.function, cfg.Hooks[flowEvent]{
 		Expression: func(builder *cfg.Builder[flowEvent], node *ast.Node) {
 			if builder.Current().Reachable {
 				for _, group := range groupsByRoot[node] {
@@ -380,6 +386,12 @@ func (a *analyzer) resolveFunctionConsumption(
 				builder.Emit(flowEvent{kind: flowFailureExit})
 			}
 		},
+	}, cfg.DataflowOptions{
+		Emit:           safety.EmitOptions(scopeanalysis.ClassicJSXRuntimeWithReactSettings(a.ctx)),
+		SafeGlobalRead: safety.SafeGlobalRead,
+		SafeCatchRead:  safety.SafeRead,
+		SafeCatchWrite: safety.SafeWrite,
+		Values:         a.values,
 	})
 
 	a.runDataflow(graph)
@@ -635,9 +647,11 @@ func (a *analyzer) isSafeIdentifierUse(identifier, function *ast.Node) (bool, bo
 			}
 			current = parent
 		case ast.KindElementAccessExpression:
-			if parent.AsElementAccessExpression().Expression == current {
-				viaElement = true
+			// A computed key cannot supply the returned promise.
+			if parent.AsElementAccessExpression().Expression != current {
+				return false, false
 			}
+			viaElement = true
 			current = parent
 		case ast.KindPropertyAccessExpression:
 			current = parent
@@ -889,39 +903,72 @@ func LeftMostCallExpression(node *ast.Node) *ast.Node {
 	return leftMost
 }
 
-func (a *analyzer) runDataflow(graph *cfg.Graph[flowEvent]) {
-	type state map[*ast.Symbol]map[*chainGroup]bool
+func (a *analyzer) runDataflow(graph cfg.DataflowGraph[flowEvent]) {
+	// Tag a live chain with the innermost invocation in which it was
+	// generated. Call sites precede the blocks of the body, so a tag
+	// inside a body at its end means that some path bound the chain
+	// during this invocation. Loop-carried bindings enter as inputs.
+	type origins map[*chainGroup]*cfg.Block[flowEvent]
+	type state map[*ast.Symbol]origins
 	in := make([]state, len(graph.Blocks))
 	queued := make([]bool, len(graph.Blocks))
 	queue := []*cfg.Block[flowEvent]{graph.Blocks[0]}
 	in[0] = state{}
 	queued[0] = true
 
-	clone := func(input state) state {
-		result := state{}
-		for symbol, candidates := range input {
-			copyCandidates := map[*chainGroup]bool{}
-			for candidate := range candidates {
-				copyCandidates[candidate] = true
-			}
-			result[symbol] = copyCandidates
-		}
-		return result
-	}
 	merge := func(target state, source state) bool {
 		changed := false
 		for symbol, candidates := range source {
 			if target[symbol] == nil {
-				target[symbol] = map[*chainGroup]bool{}
+				target[symbol] = origins{}
 			}
-			for candidate := range candidates {
-				if !target[symbol][candidate] {
-					target[symbol][candidate] = true
+			for candidate, origin := range candidates {
+				if prev := target[symbol][candidate]; prev == nil || prev.Index() < origin.Index() {
+					target[symbol][candidate] = origin
 					changed = true
 				}
 			}
 		}
 		return changed
+	}
+	clone := func(input state) state {
+		result := state{}
+		merge(result, input)
+		return result
+	}
+
+	enqueue := func(block *cfg.Block[flowEvent]) {
+		if !queued[block.Index()] {
+			queue = append(queue, block)
+			queued[block.Index()] = true
+		}
+	}
+	send := func(to *cfg.Block[flowEvent], current state) {
+		input := in[to.Index()]
+		if input == nil {
+			in[to.Index()] = clone(current)
+			enqueue(to)
+		} else if merge(input, current) {
+			enqueue(to)
+		}
+	}
+	// Every event operates independently on each pending chain. The body
+	// can therefore process the union of its inputs. At its exit, each
+	// caller gets its own surviving chains plus those bound in the body.
+	type cleanup struct {
+		cfg.Finalizer[flowEvent]
+		out state
+	}
+	var cleanups map[*cfg.Block[flowEvent]]*cleanup
+	if len(graph.Finalizers) != 0 {
+		cleanups = make(map[*cfg.Block[flowEvent]]*cleanup, 3*len(graph.Finalizers))
+		for _, f := range graph.Finalizers {
+			c := &cleanup{Finalizer: f}
+			cleanups[f.End] = c
+			for caller := range f.Callers() {
+				cleanups[caller] = c
+			}
+		}
 	}
 
 	for len(queue) > 0 {
@@ -963,26 +1010,53 @@ func (a *analyzer) runDataflow(graph *cfg.Graph[flowEvent]) {
 					delete(current, event.symbol)
 				}
 				if current[event.symbol] == nil {
-					current[event.symbol] = map[*chainGroup]bool{}
+					current[event.symbol] = origins{}
 				}
-				current[event.symbol][event.candidate] = true
+				current[event.symbol][event.candidate] = block
 			}
 		}
 
-		reachableSuccessor := false
-		for _, successor := range block.Successors {
-			if !successor.Reachable {
+		if c := cleanups[block]; c != nil {
+			if block == c.End {
+				c.out = current
+				for caller := range c.Callers() {
+					if in[caller.Index()] != nil {
+						enqueue(caller)
+					}
+				}
 				continue
 			}
-			reachableSuccessor = true
-			firstVisit := in[successor.Index()] == nil
-			if in[successor.Index()] == nil {
-				in[successor.Index()] = state{}
+			// Even a binding made at this exact site on a previous
+			// iteration is an input of the current call.
+			for _, candidates := range current {
+				for candidate, origin := range candidates {
+					if origin.Index() > block.Index() {
+						candidates[candidate] = block
+					}
+				}
 			}
-			changed := merge(in[successor.Index()], current)
-			if (firstVisit || changed) && !queued[successor.Index()] {
-				queue = append(queue, successor)
-				queued[successor.Index()] = true
+			send(c.Entry, current)
+			if c.out == nil {
+				continue
+			}
+			current = clone(c.out)
+			for symbol, candidates := range current {
+				for candidate, origin := range candidates {
+					if c.Contains(origin) {
+						candidates[candidate] = block
+					} else if input := in[block.Index()][symbol][candidate]; input != nil {
+						candidates[candidate] = input
+					} else {
+						delete(candidates, candidate)
+					}
+				}
+			}
+		}
+		reachableSuccessor := false
+		for _, successor := range block.Successors {
+			if successor.Reachable {
+				reachableSuccessor = true
+				send(successor, current)
 			}
 		}
 		if !reachableSuccessor {

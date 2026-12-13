@@ -3,18 +3,125 @@ package valid_expect_in_promise_test
 import (
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/plugins/jest/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/jest/rules/valid_expect_in_promise"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
+	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
 func TestValidExpectInPromiseRule(t *testing.T) {
+	root := fixtures.GetRootDir()
+	const assignFields = "tsconfig.assign.json"
+	root.FS = utils.NewOverlayVFS(root.FS, map[string]string{
+		tspath.ResolvePath(root.Dir, assignFields): `{"extends":"./tsconfig.json","compilerOptions":{"useDefineForClassFields":false}}`,
+	})
 	rule_tester.RunRuleTester(
-		fixtures.GetRootDir(),
+		root,
 		"tsconfig.json",
 		t,
 		&valid_expect_in_promise.ValidExpectInPromiseRule,
 		[]rule_tester.ValidTestCase{
+			// The local factory is initialized before the await. A later
+			// failure in the factory cannot skip consuming the promise.
+			{Code: `/** @jsx h */
+test("case", async () => {
+  const h = () => null;
+  const p = promise.then(v => expect(v).toBe(1));
+  try { throw 1; } catch { <div data={await p} />; } finally {}
+});`, Tsx: true},
+			// A compound assignment must read the property before its RHS.
+			{Code: `test("case", () => { try { (null as any).x += promise.then(v => expect(v).toBe(1)); } catch {} });`},
+			{Code: `test("case", () => { try { (null as any).x = 1; promise.then(v => expect(v).toBe(1)); } catch {} });`},
+			// An internally caught null dereference cannot invoke a getter.
+			{Code: `test("case", () => { const p = promise.then(v => expect(v).toBe(1)); try { class C { static { try { (null as any).x; } catch {} } static x = 1; } return p; } catch {} });`},
+			// Defining a public field on a fresh class bypasses inherited setters.
+			{Code: `test("case", () => { const p = promise.then(v => expect(v).toBe(1)); try { class C { static x = 1; } return p; } catch {} });`},
+			{Code: `test("case", () => { const p = promise.then(v => expect(v).toBe(1)); try { class C { static x: number; } return p; } catch {} });`, TSConfig: assignFields},
+			{Code: `test("case", () => { const p = promise.then(v => expect(v).toBe(1)); try { class C { static { try { Object.freeze(this); } catch {} } static #x = 1; } return p; } catch {} });`},
+			{Code: `test("case", () => { const p = promise.then(v => expect(v).toBe(1)); try { class C { static { try { Object.freeze(this); } catch {} } } return p; } catch {} });`},
+			{Code: `test("case", () => { Object.defineProperty(Object.prototype, "x", { configurable: true, get() { throw 1; } }); const p = promise.then(v => expect(v).toBe(1)); try { try { throw {x: undefined}; } catch ({x}) { return p; } finally {} } catch {} });`},
+			{Code: `test("case", () => { Object.defineProperty(Array.prototype, "0", { configurable: true, get() { throw 1; } }); const p = promise.then(v => expect(v).toBe(1)); try { try { throw [undefined]; } catch ({0: x}) { return p; } finally {} } catch {} });`},
+			{Code: `test("case", async () => { const p = promise.then(v => expect(v).toBe(1)); String.prototype[Symbol.iterator] = () => { throw 1; }; try { throw 1; } catch { for (const x of [1]) {} return p; } finally {} });`},
+			{Code: `test("case", async () => { const p = promise.then(v => expect(v).toBe(1)); String.prototype[Symbol.iterator] = () => { throw 1; }; try { throw 1; } catch { [...[1]]; return p; } finally {} });`},
+			{Code: `test("case", async () => { const p = promise.then(v => expect(v).toBe(1)); Array.prototype[Symbol.iterator] = () => { throw 1; }; try { throw 1; } catch { [..."a"]; return p; } finally {} });`},
+			{Code: `test("case", () => { Object.defineProperty(Object.prototype, "x", { configurable: true, get() { throw 1; } }); const p = promise.then(v => expect(v).toBe(1)); try { try { throw {x: 1}; } catch ({x}) { return p; } finally {} } catch {} });`},
+			{Code: `test("case", () => { Object.defineProperty(Array.prototype, "0", { configurable: true, get() { throw 1; } }); const p = promise.then(v => expect(v).toBe(1)); try { try { throw [void 0]; } catch ({0: x}) { return p; } finally {} } catch {} });`},
+			{Code: `test("case", async () => { const p = promise.then(v => expect(v).toBe(1)); const x = 1n; try { throw 1; } catch { await x; return p; } finally {} });`},
+			{Code: `test("case", async () => { const p = promise.then(v => expect(v).toBe(1)); try { throw 1; } catch { for (const [x = x] of "a") {} return p; } finally {} });`},
+			{Code: `test("case", async () => { const p = promise.then(v => expect(v).toBe(1)); const key = 'value'; try { throw {value: 1}; } catch ({[key]: x = x}) {} finally {} return p; });`},
+			{Code: `test("case", async () => { const p = promise.then(v => expect(v).toBe(1)); try { throw 'a'; } catch ([x = x]) {} finally {} return p; });`},
+			{Code: `test("case", async () => { const p = promise.then(v => expect(v).toBe(1)); try { throw {__proto__: {}, x: 1}; } catch ({x, ...rest}) {} finally {} return p; });`},
+			{Code: `test("case", () => { const p = promise.then(v => expect(v).toBe(1)); try { throw { __proto__: /a/, source: 1 }; } catch ({source}) { return p; } finally {} });`},
+			{Code: `test("case", async () => { const p = promise.then(v => expect(v).toBe(1)); try { await { then: 0 }; return p; } catch {} });`},
+			{Code: `test("case", () => { const p = promise.then(v => expect(v).toBe(1)); try { throw 1; } catch (e) { if (e != null) {} } finally {} return p; });`},
+			{Code: `test("case", () => { const p = promise.then(v => expect(v).toBe(1)); const n = 1; try { throw 1; } catch { const x = n + 1; } finally {} return p; });`},
+			{Code: `test("case", () => { const p = promise.then(v => expect(v).toBe(1)); try { throw 1; } catch { for (let i = 0, j = i; false;) {} } finally {} return p; });`},
+			{Code: `test("case", () => { const p = promise.then(v => expect(v).toBe(1)); try { throw [1]; } catch ([x = x]) { return p; } finally {} });`},
+			{Code: `test("case", () => { const p = promise.then(v => expect(v).toBe(1)); try { if (this) throw [1]; throw [null]; } catch ([x = x]) { return p; } finally {} });`},
+			{Code: `test("case", () => { const p = promise.then(v => expect(v).toBe(1)); try { throw { value: [0] }; } catch ({ value: [x = x] }) { return p; } finally {} });`},
+			{Code: `test("case", () => { const p = promise.then(v => expect(v).toBe(1)); const key = "value"; try { throw {}; } catch ({ [key]: x = 0 }) { return p; } finally {} });`},
+			{Code: `test("case", () => { const p = promise.then(v => expect(v).toBe(1)); globalThis.console.log("ok"); const key = "value"; try { throw {}; } catch ({ [key]: x = 0 }) { return p; } finally {} });`},
+			{Code: `test("case", async () => { let p; <div key={(p = promise.then(v => expect(v).toBe(1)), 1)}>{(await p, null)}</div>; });`, Tsx: true},
+			{Code: `test("case", () => { const p = promise.then(v => expect(v).toBe(1)); let err; try { throw 1; } catch (e) { err = e; } finally {} return p; });`},
+			{Code: `test("case", () => { const p = promise.then(v => expect(v).toBe(1)); try { throw { message: 1 }; } catch ({message}) { void message; } finally {} return p; });`},
+			{Code: `test("case", () => { const p = promise.then(v => expect(v).toBe(1)); try { throw [1]; } catch ([x, y = x]) {} finally {} return p; });`},
+			{Code: `test("case", () => { const p = promise.then(v => expect(v).toBe(1)); try { throw 1; } catch { for (const x of [1]) { void x; } } finally {} return p; });`},
+			{Code: `test("case", () => { let p; do { try { continue; } finally { p = promise.then(v => expect(v).toBe(1)); } } while (false); return p; });`},
+			{Code: `test("case", async () => { const p = promise.then(v => expect(v).toBe(1)); done: { try { break done; } finally { await p; } } });`},
+			{Code: `test("case", async () => { const p = promise.then(v => expect(v).toBe(1)); do { try { continue; } finally { await p; } } while (false); });`},
+			{Code: `test("case", async () => { const p = promise.then(v => expect(v).toBe(1)); outer: { try { try { if (flag) break outer; } finally { log(); } } finally { await p; } } });`},
+			{Code: `test("case", async () => { const p = promise.then(v => expect(v).toBe(1)); let failed = false; try { throw 1; } catch { failed = true; } finally {} return p; });`},
+			{Code: `test("case", async () => { const p = promise.then(v => expect(v).toBe(1)); let x; const key = 0; try { throw 1; } catch { ({ [key]: x } = [1]); return p; } finally {} });`},
+			{Code: `test("case", async () => { const p = promise.then(v => expect(v).toBe(1)); const key = 0; try { throw 1; } catch { const { [key]: x } = [1]; return p; } finally {} });`},
+			{Code: `test("case", () => { const p = promise.then(v => expect(v).toBe(1)); try { try { throw {values: [0]}; } catch ({values: [i]}) { return p; } } catch {} });`},
+			{Code: `test("case", () => { const p = promise.then(v => expect(v).toBe(1)); try { try { throw (this ? [[0]] : [[1]]); } catch ([[i]]) { return p; } } catch {} });`},
+			{Code: `test("case", () => { const p = promise.then(v => expect(v).toBe(1)); try { try { throw (true ? [[0]] : [null]); } catch ([[i]]) { return p; } } catch {} });`},
+			{Code: `test("case", () => { const p = promise.then(v => expect(v).toBe(1)); try { throw 1; } catch { for (const [[x]] of [[[0]]]) {} return p; } finally {} });`},
+			{Code: `test("case", async () => { const p = promise.then(v => expect(v).toBe(1)); try { throw 1; } catch { for await (const x of [...[1], , 2]) {} return p; } finally {} });`},
+			{Code: `test("case", () => { const p = promise.then(v => expect(v).toBe(1)); try { try { throw [[0]]; } catch ([[i]]) { return p; } } catch {} });`},
+			{Code: `test("case", () => { const a = [promise.then(v => expect(v).toBe(1))]; try { const { [0 as const]: [i] } = [[0]]; return a[i]; } catch {} });`},
+			{Code: `test("case", () => { const a = [promise.then(v => expect(v).toBe(1))]; try { const { [-0]: [i] } = [[0]]; return a[i]; } catch {} });`},
+			{Code: `test("case", () => { const a = [promise.then(v => expect(v).toBe(1))]; try { const { [0]: [i] = [0] } = []; return a[i]; } catch {} });`},
+			{Code: `test("case", () => { const a = [promise.then(v => expect(v).toBe(1))]; try { const { [0]: [i] } = ['0']; return a[i]; } catch {} });`},
+			{Code: `test("case", () => { const a = [promise.then(v => expect(v).toBe(1))]; try { const { [0]: [i] } = [[0]]; return a[i]; } catch {} });`},
+			{Code: `test("case", () => { const p = promise.then(v => expect(v).toBe(1)); try { throw 1; } catch { for (const k in { get x() { throw 2; } }) {} return p; } finally {} });`},
+			{Code: `test("case", () => { const p = promise.then(v => expect(v).toBe(1)); try { ({...{ __proto__: null, x: 1 }}); return p; } catch {} });`},
+			{Code: `test("case", async () => { const p = promise.then(v => expect(v).toBe(1)); try { throw 1; } catch { for await (const k of [1]) {} return p; } finally {} });`},
+			{Code: `test("case", () => { const a = [promise.then(v => expect(v).toBe(1))]; try { const [[i]] = [[0]]; return a[i]; } catch {} });`},
+			{Code: `test("case", () => { const a = [promise.then(v => expect(v).toBe(1))]; try { const idx = [...(true ? [0] : [0])]; return a[idx[0]]; } catch {} });`},
+			{Code: `test("case", () => { const p = promise.then(v => expect(v).toBe(1)); try { throw 1; } catch { for (const k in {}) {} return p; } finally {} });`},
+			{Code: `test("case", () => { const a = [promise.then(v => expect(v).toBe(1))]; try { throw [0]; } catch ([i]) { return a[i]; } finally {} });`},
+			{Code: `test("case", () => { const a = [promise.then(v => expect(v).toBe(1))]; try { const idx = [...[0]]; return a[idx[0]]; } catch {} });`},
+			{Code: `test("case", () => { const a = [promise.then(v => expect(v).toBe(1))]; try { const [i] = [0]; return a[i]; } catch {} });`},
+			{Code: `test("case", () => { const p = promise.then(v => expect(v).toBe(1)); try { throw {}; } catch ({}) { return p; } finally {} });`},
+			{Code: `test("case", () => { const p = promise.then(v => expect(v).toBe(1)); try { throw {}; } catch ({...rest}) { return p; } finally {} });`},
+			{Code: `test("case", () => { let p; try { try { throw 1; } catch { if (flag) return; p = promise.then(v => expect(v).toBe(1)); } finally {} return p; } catch {} });`},
+			{Code: `test("case", async () => { let p; try { for (;;) { try { if (!p) return; await expect(p).resolves.toBeUndefined(); } finally { if (retry()) { p ??= promise.then(v => expect(v).toBe(1)); continue; } } p = null; return; } } finally { await p; } });`},
+			{Code: `test("case", function () { let p; for (;;) { try { try { if (this) return p; } finally { if (retry()) { p ??= promise.then(v => expect(v).toBe(1)); throw 1; } } return p; } catch {} } });`},
+			{Code: `test("case", () => { try { const p = promise.then(v => expect(v).toBe(1)); try { work(); } catch {} void p; return p; } finally {} });`},
+			{Code: `test("case", async () => { const p = promise.then(v => expect(v).toBe(1)); try { await 0; return p; } catch {} finally {} });`},
+			{Code: `test("case", () => { let p; try { try { if (a) return; p = promise.then(v => expect(v).toBe(1)); throw 1; } finally {} } catch { return p; } });`},
+			{Code: `test("case", () => { const p = promise.then(v => expect(v).toBe(1)); try { const {...rest} = {}; return p; } catch {} finally {} });`},
+			{Code: `test("case", () => { const p = promise.then(v => expect(v).toBe(1)); try { try { throw 1; } catch { void p; } finally {} return p; } catch {} });`},
+			{Code: `test("case", async () => { const p = promise.then(v => expect(v).toBe(1)); try { await void 0; return p; } catch {} finally {} });`},
+			{Code: `test("case", () => {
+				const p = promise.then(v => expect(v).toBe(1));
+				let failed = false;
+				if (flag) {
+					try { work(); return p; }
+					catch { failed = true; return p; }
+					finally { log(failed); }
+				}
+				return p;
+			});`},
+			{Code: `test("case", async () => { const p = promise.then(v => expect(v).toBe(1)); try { await (null ?? 0); return p; } catch {} });`},
+			{Code: `test("case", async () => { const p = promise.then(v => expect(v).toBe(1)); const n = 1; try { throw 1; } catch { await n; } finally {} return p; });`},
+			{Code: `test("case", async () => { const p = promise.then(v => expect(v).toBe(1)); try { await (true && 1); await (false && work()); await (true || work()); await (0 ?? work()); return p; } catch {} });`},
+			// A chain created only on normal completion must not leak into the throw path.
+			{Code: `test("case", async () => { let p; try { work(); p = promise.then(v => expect(v).toBe(1)); } finally { cleanup(); } await p; });`},
+			{Code: `test("case", async () => { const p = promise.then(v => expect(v).toBe(1)); try { if (flag) return; } finally { await p; } });`},
+			{Code: `test("case", async () => { const p = promise.then(v => expect(v).toBe(1)); try { work(); } finally { try { more(); } finally { await p; } } });`},
 			{Code: `test("case", async () => { await promise.then(value => expect(value).toBe(1)); });`},
 			{Code: `test("case", () => promise.then(value => expect(value).toBe(1)));`},
 			{Code: `test("case", () => { try { return promise.then(value => expect(value).toBe(1)); } catch (error) {} });`},
@@ -89,6 +196,197 @@ func TestValidExpectInPromiseRule(t *testing.T) {
 			{Code: `test("done", done => { test("nested", () => {}); promise.then(value => { expect(value).toBe(1); done(); }); });`},
 		},
 		[]rule_tester.InvalidTestCase{
+			// Plain assignment evaluates the RHS before the member store fails.
+			{Code: `test("case", () => { try { (null as any).x = promise.then(v => expect(v).toBe(1)); } catch {} });`, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}}},
+			{Code: `test("case", () => { try { (null as any)[0] = promise.then(v => expect(v).toBe(1)); } catch {} });`, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}}},
+			// The assignment to p completes, but the failing store prevents
+			// the test callback from returning it.
+			{Code: `test("case", () => { let p; try { (null as any)[0] = (p = promise.then(v => expect(v).toBe(1))); return p; } catch {} });`, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}}},
+			// A throwing invocation can still skip a subsequent return.
+			{Code: `/** @jsx h */
+test("case", () => {
+  const h = () => { throw 1; };
+  const p = promise.then(v => expect(v).toBe(1));
+  try { <div />; return p; } catch {}
+});`, Tsx: true, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}}},
+			// A component lookup can fail before the first attribute.
+			{Code: `/** @jsx h */
+test("case", async () => {
+  const h = () => null;
+  const p = promise.then(v => expect(v).toBe(1));
+  try { throw 1; } catch { <Widget data={await p} />; const Widget = h; } finally {}
+});`, Tsx: true, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}}},
+			// The block handles its own errors. Defining the field afterwards
+			// can independently fail because the constructor is frozen.
+			{Code: `test("case", () => { const p = promise.then(v => expect(v).toBe(1)); try { class C { static { try { Object.freeze(this); } catch {} } static x = 1; } return p; } catch {} });`, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}}},
+			{Code: `test("case", () => { const p = promise.then(v => expect(v).toBe(1)); try { class C { static { try { Object.freeze(this); } catch {} } static x: number; } return p; } catch {} });`, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}}},
+			{Code: `test("case", () => { const p = promise.then(v => expect(v).toBe(1)); try { (null as any)["x"]; return p; } catch {} });`, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}}},
+			// Assignment emit can invoke an inherited setter even on a fresh class.
+			{Code: `test("case", () => { const p = promise.then(v => expect(v).toBe(1)); try { class C { static x = 1; } return p; } catch {} });`, TSConfig: assignFields, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}}},
+			{Code: `test("case", () => { const p = promise.then(v => expect(v).toBe(1)); try { class Outer { static { class Inner { static x = 1; } } } return p; } catch {} });`, TSConfig: assignFields, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}}},
+			{Code: `test("case", () => { const p = promise.then(v => expect(v).toBe(1)); try { with (undefined) {} return p; } catch {} });`, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}}},
+			{Code: `test("case", () => { const p = promise.then(v => expect(v).toBe(1)); try { for (const x of undefined) {} return p; } catch {} });`, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}}},
+			{Code: `test("case", () => { const p = promise.then(v => expect(v).toBe(1)); try { class C extends undefined {} return p; } catch {} });`, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}}},
+			{Code: `test("case", () => { const p = promise.then(v => expect(v).toBe(1)); try { using r = Infinity; return p; } catch {} });`, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}}},
+			{Code: `test("case", () => { const p = promise.then(v => expect(v).toBe(1)); try { void undefined; let undefined; return p; } catch {} });`, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}}},
+			{Code: `test("case", () => { const p = promise.then(v => expect(v).toBe(1)); with ({get undefined() { throw 1; }}) { try { class C { static x = undefined; } return p; } catch {} } });`, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}}},
+			{Code: `test("case", () => { const p = promise.then(v => expect(v).toBe(1)); Array.prototype[Symbol.iterator] = () => { throw 1; }; try { throw 1; } catch { [...(this ? [1] : "s")]; return p; } finally {} });`, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}}},
+			{Code: `test("case", () => { const p = promise.then(v => expect(v).toBe(1)); String.prototype[Symbol.iterator] = () => { throw 1; }; try { throw 1; } catch { [...(this ? [1] : "s")]; return p; } finally {} });`, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}}},
+			{Code: `test("case", () => { Object.defineProperty(globalThis.Object.prototype, "x", { configurable: true, get() { throw 1; } }); const p = promise.then(v => expect(v).toBe(1)); try { try { throw {}; } catch ({x}) { return p; } finally {} } catch {} });`, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}}},
+			{Code: `test("case", () => { globalThis.Object.defineProperty(globalThis.Object.prototype, "x", { configurable: true, get() { throw 1; } }); const p = promise.then(v => expect(v).toBe(1)); try { try { throw {}; } catch ({x}) { return p; } finally {} } catch {} });`, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}}},
+			{Code: `test("case", () => { function install(target) { Object.defineProperty(target, "x", { get() { throw 1; } }); } install(Object.prototype); const p = promise.then(v => expect(v).toBe(1)); try { try { throw {}; } catch ({x}) { return p; } finally {} } catch {} });`, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}}},
+			{Code: `test("case", () => { Object.defineProperty(Array.prototype, "x", { configurable: true, get() { throw 1; } }); const p = promise.then(v => expect(v).toBe(1)); try { try { throw []; } catch ({x}) { return p; } finally {} } catch {} });`, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}}},
+			{Code: `test("case", () => { const old = Object.prototype.toString; Object.prototype.toString = () => 'other'; try { throw {'[object Object]': 0}; } catch ({[{}]: x = promise.then(v => expect(v).toBe(1))}) {} finally { Object.prototype.toString = old; } });`, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}}},
+			{Code: `test("case", () => { const old = Object.prototype.toString; Object.prototype.toString = () => 'other'; with ({}) { try { throw {'[object Object]': 0}; } catch ({[{}]: x = promise.then(v => expect(v).toBe(1))}) {} finally { Object.prototype.toString = old; } } });`, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}}},
+			{Code: "test(\"case\", async () => { const p = promise.then(v => expect(v).toBe(1)); const x = Symbol.iterator; try { try { throw 1; } catch { `${x}`; return p; } finally {} } catch {} });", Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}}},
+			{Code: "test(\"case\", async () => { const p = promise.then(v => expect(v).toBe(1)); Object.prototype.k = Symbol.iterator; const x = ({}).k; delete Object.prototype.k; try { try { throw 1; } catch { `${x}`; return p; } finally {} } catch {} });", Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}}},
+			{Code: "test(\"case\", async () => { const old = Symbol; globalThis.Symbol = {iterator: Promise.reject(1)}; const x = Symbol.iterator; globalThis.Symbol = old; const p = promise.then(v => expect(v).toBe(1)); try { try { throw 1; } catch { await x; return p; } finally {} } catch {} });", Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}}},
+			{Code: "test(\"case\", () => { const old = Object.prototype.toString; Object.prototype.toString = () => 'changed'; const x = `${{}}` === '[object Object]' ? 0 : Symbol.iterator; Object.prototype.toString = old; const p = promise.then(v => expect(v).toBe(1)); try { try { throw 1; } catch { `${x}`; return p; } finally {} } catch {} });", Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}}},
+			{Code: `test("case", async () => { const p = promise.then(v => expect(v).toBe(1)); const m = Math; m.abs = () => ({then(_, reject) { reject(1); }}); const x = m.abs(1); try { throw 1; } catch { await x; return p; } finally {} });`, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}}},
+			{Code: `test("case", async () => { const p = promise.then(v => expect(v).toBe(1)); String.prototype[Symbol.iterator] = () => { throw 1; }; try { throw "a"; } catch ([x]) { return p; } finally {} });`, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}}},
+			{Code: `test("case", async () => { const p = promise.then(v => expect(v).toBe(1)); Array.prototype[Symbol.iterator] = () => { throw 1; }; try { throw 1; } catch { for (const x of [1]) {} return p; } finally {} });`, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}}},
+			{Code: `test("case", async () => { const p = promise.then(v => expect(v).toBe(1)); Array.prototype[Symbol.iterator] = () => { throw 1; }; try { throw 1; } catch { [...[1]]; return p; } finally {} });`, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}}},
+			{Code: `test("case", async () => { const p = promise.then(v => expect(v).toBe(1)); globalThis.String.prototype[Symbol.iterator] = () => { throw 1; }; try { throw "a"; } catch ([x]) { return p; } finally {} });`, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}}},
+			{Code: `test("case", async () => { const p = promise.then(v => expect(v).toBe(1)); const table = {ok: () => Promise.reject(1)}; const skip = () => null; const f = table[skip()?.[f()] ?? "ok"]; const result = f(); try { throw 1; } catch { await result; return p; } finally {} });`, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}}},
+			{Code: `test("case", async () => { const p = promise.then(v => expect(v).toBe(1)); try { throw '😀'; } catch ([a, x = x]) {} finally {} return p; });`, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}}},
+			{Code: `test("case", async () => { const p = promise.then(v => expect(v).toBe(1)); const t = {then: 0}; let alias; alias = t; alias.then = (_, reject) => reject(1); try { throw 1; } catch { await t; return p; } finally {} });`, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}}},
+			{Code: `test("case", async () => { const t = {then: 0}; function change(o) { o.then = (_, reject) => reject(1); } change(t); const p = promise.then(v => expect(v).toBe(1)); try { throw 1; } catch { await t; return p; } finally {} });`, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}}},
+			{Code: `test("case", () => { const p = promise.then(v => expect(v).toBe(1)); try { throw { __proto__: /a/ }; } catch ({source}) { return p; } finally {} });`, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}}},
+			{
+				Code:   `test("case", () => { const p = promise.then(v => expect(v).toBe(1)); const key = "value"; try { throw {}; } catch ({ [key]: x = x }) { return p; } finally {} });`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}},
+			},
+			{
+				Code:   `test("case", () => { const p = promise.then(v => expect(v).toBe(1)); try { if (this) throw [1]; throw []; } catch ([x = x]) { return p; } finally {} });`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}},
+			},
+			{
+				Code:   `test("case", () => { const p = promise.then(v => expect(v).toBe(1)); try { throw (this ? [1] : [void 0]); } catch ([x = x]) { return p; } finally {} });`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}},
+			},
+			{
+				Code:   `test("case", async () => { const p = promise.then(v => expect(v).toBe(1)); try { await { then() { throw 1; } }; return p; } catch {} });`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}},
+			},
+			{
+				Code:   `test("case", () => { const p = promise.then(v => expect(v).toBe(1)); const n = 1n; try { throw 1; } catch { const x = n + 1; } finally {} return p; });`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}},
+			},
+			{
+				Code:   `test("case", () => { const p = promise.then(v => expect(v).toBe(1)); try { throw 1; } catch { for (let i = j, j = 0; false;) {} } finally {} return p; });`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}},
+			},
+			{Code: `/** @jsxRuntime automatic */
+test("case", async () => { let p; <div key={(p = promise.then(v => expect(v).toBe(1)), 1)}>{(await p, null)}</div>; });`, Tsx: true, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}}},
+			{
+				Code:   `test("case", () => { const p = promise.then(v => expect(v).toBe(1)); try { throw null; } catch ([x]) { return p; } finally {} });`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}},
+			},
+			{
+				Code:   `test("case", () => { const p = promise.then(v => expect(v).toBe(1)); try { throw []; } catch ([x = x]) { return p; } finally {} });`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}},
+			},
+			{
+				Code:   `test("case", () => { const p = promise.then(v => expect(v).toBe(1)); try { throw []; } catch ([[x] = [x]]) { return p; } finally {} });`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}},
+			},
+			{
+				Code:   `test("case", () => { done: { try { break done; } finally { const p = promise.then(v => expect(v).toBe(1)); } } });`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}},
+			},
+			{
+				Code:   `test("case", async () => { const p = promise.then(v => expect(v).toBe(1)); done: { try { break done; } finally { return; } } await p; });`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}},
+			},
+			{
+				Code:   `test("case", async () => { const p = promise.then(v => expect(v).toBe(1)); const failed = false; try { throw 1; } catch { failed = true; } finally {} return p; });`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}},
+			},
+			{
+				Code:   `test("case", async () => { const p = promise.then(v => expect(v).toBe(1)); let x; const key: any = { toString() { throw 2; } }; try { try { throw 1; } catch { ({ [key]: x } = [1]); return p; } finally {} } catch {} });`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}},
+			},
+			{
+				Code:   `test("case", () => { const p = promise.then(v => expect(v).toBe(1)); try { try { throw {values: null}; } catch ({values: [i]}) { return p; } } catch {} });`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}},
+			},
+			{
+				Code:   `test("case", () => { const p = promise.then(v => expect(v).toBe(1)); try { try { throw (this ? [[0]] : [null]); } catch ([[i]]) { return p; } } catch {} });`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}},
+			},
+			{
+				Code:   `test("case", () => { const p = promise.then(v => expect(v).toBe(1)); try { throw 1; } catch { for (const [[x]] of [[[0]], [null]]) {} return p; } finally {} });`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}},
+			},
+			{
+				Code:   `test("case", async () => { const p = promise.then(v => expect(v).toBe(1)); const failed = Promise.reject(1); try { throw 1; } catch { for await (const x of [...[failed], , 2]) {} return p; } finally {} });`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}},
+			},
+			{
+				Code:   `test("case", () => { const p = promise.then(v => expect(v).toBe(1)); let x; try { try { throw 1; } catch { for ([[x] = []] of [[null]]) {} return p; } finally {} } catch {} });`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}},
+			},
+			{
+				Code:   `test("case", async () => { const p = promise.then(v => expect(v).toBe(1)); const failed = Promise.reject(1); try { try { throw 1; } catch { for await (const x of ([failed] as const satisfies { [([] as const).length]: unknown })) {} return p; } finally {} } catch {} });`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}},
+			},
+			{
+				Code:   `test("case", async () => { const p = promise.then(v => expect(v).toBe(1)); const failed = Promise.reject(1); try { try { throw 1; } catch { for await (const x of [failed]) {} return p; } finally {} } catch {} });`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}},
+			},
+			{
+				Code:   `test("case", () => { const p = promise.then(v => expect(v).toBe(1)); const value = null; try { try { throw 1; } catch { for (const [x] of [value]) {} return p; } finally {} } catch {} });`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}},
+			},
+			// Destructuring the exception can itself throw before the return.
+			{
+				Code:   `test("case", () => { const p = promise.then(v => expect(v).toBe(1)); const key = "values"; try { throw { values: null }; } catch ({ [key]: [v] }) { return p; } finally {} });`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}},
+			},
+			// A throw before the return leaves the original chain pending.
+			{
+				Code:   `test("case", () => { const p = promise.then(v => expect(v).toBe(1)); const obj = null; try { return obj[p]; } catch {} });`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}},
+			},
+			{
+				Code:   `test("case", async () => { const p = promise.then(v => expect(v).toBe(1)); const ready = true; try { return ready ? p.then : p; } catch {} });`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}},
+			},
+			{
+				Code:   `test("case", () => { let p; try { try { throw 1; } catch { work(); return; } finally { p = promise.then(v => expect(v).toBe(1)); } } catch { return p; } });`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}},
+			},
+			{
+				// Assigning to a const throws before the pending chain is returned.
+				Code: `test("case", () => {
+					const p = promise.then(v => expect(v).toBe(1));
+					const failed = false;
+					try { throw 1; } catch { failed = true; return p; } finally {}
+				});`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}},
+			},
+			{
+				// Resolving the source is safe, but copying it can invoke a getter.
+				Code: `test("case", () => {
+					const p = promise.then(v => expect(v).toBe(1));
+					const source = { get x() { throw 1; } };
+					try { ({ ...source }); } finally {} return p;
+				});`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}},
+			},
+			{
+				Code:   "test('case', () => { const p = promise.then(v => expect(v).toBe(1)); const x = Symbol(); try { `${x}`; } finally {} return p; });",
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}},
+			},
+			{
+				// A binding created in the body reaches both callers, including the early return.
+				Code:   `test("case", async () => { let p; try { if (flag) return; } finally { p = promise.then(v => expect(v).toBe(1)); } await p; });`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}},
+			},
+			{
+				Code:   `test("case", async () => { const p = promise.then(v => expect(v).toBe(1)); try { if (flag) return; } finally { if (shouldWait) await p; } await p; });`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}},
+			},
 			{
 				Code: `test("case", () => { promise.then(value => expect(value).toBe(1)); });`,
 				Errors: []rule_tester.InvalidTestCaseError{{

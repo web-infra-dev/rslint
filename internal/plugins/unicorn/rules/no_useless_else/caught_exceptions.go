@@ -102,7 +102,12 @@ func (a *exitAnalysis) mayThrowOutsideGraph(node *ast.Node) bool {
 		if decl != nil && decl.Name() != nil && ast.IsBindingPattern(decl.Name()) {
 			return true
 		}
-	case ast.KindThisKeyword:
+	case ast.KindThisKeyword, ast.KindSuperKeyword:
+		// Super property access gets the constructor's receiver before
+		// evaluating a computed key. A super() call evaluates arguments first.
+		if node.Kind == ast.KindSuperKeyword && ast.IsCallExpression(node.Parent) {
+			return false
+		}
 		// Arrows can capture the constructor's still-uninitialized this.
 		container := ast.GetThisContainer(node, false, false)
 		return container.Kind == ast.KindConstructor && container.Parent != nil &&

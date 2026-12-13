@@ -14,12 +14,12 @@ type VariableWrite struct {
 	Variable int
 }
 
-// IdentifierSafety supplies semantic predicates for identifier accesses inside
-// `try` and `catch` blocks. A nil receiver or nil field falls back
-// conservatively to treating identifier accesses as potentially throwing.
-type IdentifierSafety struct {
+// DeadWriteOptions describes runtime behavior the CFG cannot infer from
+// syntax alone. Missing predicates treat identifier accesses as throwable.
+type DeadWriteOptions struct {
 	Read  func(*ast.Node) bool
 	Write func(*ast.Node) bool
+	Emit  EmitOptions
 }
 
 type variableEvent struct {
@@ -40,8 +40,7 @@ type variableBlock = Block[variableEvent]
 // children (such as JSX opening/fragment nodes for implicit factory reads).
 // Writes associate identifier nodes with variable indices. References must
 // belong to root; binding, export and capture policy stays with the caller.
-// Optional safety identifies identifier reads and writes that are provably
-// incapable of throwing so they do not synthesize spurious exception paths.
+// Options specify which accesses can throw and how class fields are emitted.
 // Repeated input nodes and CFG copies of a write share one result; unreachable
 // writes are excluded. The result order is unspecified. Inputs and compiler
 // data are not modified.
@@ -54,7 +53,7 @@ func DeadWrites(
 	reads map[*ast.Node]int,
 	writes []VariableWrite,
 	variableCount int,
-	safety *IdentifierSafety,
+	options *DeadWriteOptions,
 ) []*ast.Node {
 	if len(writes) == 0 {
 		return nil
@@ -71,7 +70,7 @@ func DeadWrites(
 			return dead
 		}
 	}
-	return deadWritesFromCFG(root, reads, writes, variableCount, hasExpressionReads, safety)
+	return deadWritesFromCFG(root, reads, writes, variableCount, hasExpressionReads, options)
 }
 
 func deadWritesFromCFG(
@@ -80,7 +79,7 @@ func deadWritesFromCFG(
 	writes []VariableWrite,
 	variableCount int,
 	hasExpressionReads bool,
-	safety *IdentifierSafety,
+	options *DeadWriteOptions,
 ) []*ast.Node {
 	// Only the last occurrence of a repeated input node is used. All CFG copies
 	// of that write point at one flag, so a read from any copy keeps it live.
@@ -116,14 +115,13 @@ func deadWritesFromCFG(
 		}
 	}
 	b := newBuilder(hooks, nil)
-	var safeWrite func(*ast.Node) bool
-	if safety != nil {
-		b.safeRead = safety.Read
-		safeWrite = safety.Write
+	if options != nil {
+		b.safeRead = options.Read
+		b.safeWrite = options.Write
+		b.emit = options.Emit
 	}
 	b.inlineStatic = true
 	b.catchFinally = &catchFinallyTracker[variableEvent]{
-		safeWrite:      safeWrite,
 		currentFinally: -1,
 		onCall: func(b *Builder[variableEvent], callID int) {
 			encoded := ^callID
@@ -273,7 +271,7 @@ type finallySolver struct {
 	blocks     []*variableBlock
 	regions    []finallyRegion[variableEvent]
 	calls      []finallyCall[variableEvent]
-	callUsed   []bool
+	callState  []finallyCallState
 	blockOwner []int
 	callParent []int
 	words      int
@@ -332,7 +330,7 @@ func solveFinallyLiveness(
 		blocks:          blocks,
 		regions:         cf.regions,
 		calls:           cf.calls,
-		callUsed:        cf.callUsed,
+		callState:       cf.callState,
 		blockOwner:      cf.blockOwner,
 		callParent:      callParent,
 		words:           words,
@@ -451,7 +449,7 @@ func solveFinallyLiveness(
 				di := c.dest.Index()
 				contLive = blockLiveIn[di*words : (di+1)*words]
 			}
-			if s.callUsed[callID] && !isAllZero(contLive) {
+			if s.callState[callID].used && !isAllZero(contLive) {
 				if regionNormalExitLive[targetRegion] == nil {
 					regionNormalExitLive[targetRegion] = make([]uint64, words)
 				}

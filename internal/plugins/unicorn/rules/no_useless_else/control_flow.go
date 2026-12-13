@@ -83,6 +83,8 @@ func (a *exitAnalysis) safeExpression(node *ast.Node) bool {
 	switch node.Kind {
 	case ast.KindSpreadElement, ast.KindSpreadAssignment:
 		return false
+	case ast.KindTemplateSpan:
+		return a.safeTemplateSubstitution(node.Expression())
 	}
 	_, known := a.evaluator().EvalControlFlowValue(node)
 	return known

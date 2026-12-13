@@ -1,11 +1,84 @@
 package cfg
 
 import (
+	"slices"
+
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
+// The possible results of a successfully evaluated expression. A join
+// unions the alternatives. Short-circuit operators can exclude nullish
+// values. Symbol and object conversions may execute code or throw.
+type expressionValue uint8
+
+const (
+	nullishValue expressionValue = 1 << iota
+	numberOrBoolean
+	stringValue
+	bigIntValue
+	dataObject
+	dataArray
+	ownAccessors
+	customPrototype
+	opaqueObjectOrSymbol = ownAccessors | customPrototype
+	objectOrSymbol       = dataObject | dataArray | opaqueObjectOrSymbol
+	numericValue         = numberOrBoolean | bigIntValue
+	unknownValue         = nullishValue | numericValue | stringValue | objectOrSymbol
+)
+
+func (v expressionValue) safePrimitive() bool { return v&objectOrSymbol == 0 }
+
+// binaryValue describes the successful result and whether the operator
+// itself is safe. Operand exceptions have already been recorded.
+func binaryValue(op ast.Kind, left, right expressionValue) (expressionValue, bool) {
+	operands := left | right
+	switch {
+	case op == ast.KindInKeyword || op == ast.KindInstanceOfKeyword:
+		return numberOrBoolean, false
+	case op == ast.KindEqualsEqualsToken || op == ast.KindExclamationEqualsToken:
+		// Loose equality with null or undefined never coerces the other operand.
+		return numberOrBoolean, left == nullishValue || right == nullishValue || operands.safePrimitive()
+	case ast.IsRelationalOperator(op):
+		return numberOrBoolean, operands.safePrimitive()
+	case op == ast.KindPlusToken && (left == stringValue || right == stringValue):
+		return stringValue, operands.safePrimitive()
+	case operands&(bigIntValue|objectOrSymbol) == 0:
+		if op == ast.KindPlusToken && operands&stringValue != 0 {
+			return stringValue | numberOrBoolean, true
+		}
+		return numberOrBoolean, true
+	case operands == bigIntValue:
+		switch op {
+		case ast.KindPlusToken, ast.KindMinusToken, ast.KindAsteriskToken,
+			ast.KindAmpersandToken, ast.KindBarToken, ast.KindCaretToken:
+			return bigIntValue, true
+		}
+		return bigIntValue, false
+	case op == ast.KindPlusToken:
+		return numericValue | stringValue, false
+	}
+	return numericValue, false
+}
+
+func (b *Builder[E]) staticResult(node *ast.Node, check func(any) bool) bool {
+	if b.dataflow == nil || b.dataflow.Values == nil || b.withDepth != 0 || !b.needsThrowableFork() {
+		return false
+	}
+	value, ok := b.dataflow.Values.EvalValue(node)
+	return ok && check(value)
+}
+
+func (b *Builder[E]) primitiveResult(node *ast.Node) bool {
+	return b.lastValue.safePrimitive() || b.staticResult(node, utils.IsPrimitiveStaticValue)
+}
+
+func (b *Builder[E]) safeToAwait(node *ast.Node) bool {
+	return b.lastValue.safePrimitive() || b.staticResult(node, utils.IsNonThenableStaticValue)
+}
+
 func (b *Builder[E]) expr(node *ast.Node) {
-	b.lastSafePrimitive = false
+	b.lastValue = unknownValue
 	if node == nil {
 		return
 	}
@@ -14,9 +87,20 @@ func (b *Builder[E]) expr(node *ast.Node) {
 	}
 
 	switch node.Kind {
-	case ast.KindNumericLiteral, ast.KindStringLiteral, ast.KindNoSubstitutionTemplateLiteral,
-		ast.KindTrueKeyword, ast.KindFalseKeyword, ast.KindNullKeyword:
-		b.lastSafePrimitive = true
+	case ast.KindNumericLiteral, ast.KindTrueKeyword, ast.KindFalseKeyword:
+		b.lastValue = numberOrBoolean
+	case ast.KindStringLiteral, ast.KindNoSubstitutionTemplateLiteral:
+		b.lastValue = stringValue
+	case ast.KindNullKeyword:
+		b.lastValue = nullishValue
+	case ast.KindBigIntLiteral:
+		b.lastValue = bigIntValue
+	case ast.KindVoidExpression:
+		b.expr(node.Expression())
+		b.lastValue = nullishValue
+	case ast.KindTypeOfExpression:
+		b.expr(node.Expression())
+		b.lastValue = stringValue
 
 	case ast.KindThisKeyword:
 		if b.inDerivedCtor && !b.cur.superCalled {
@@ -45,16 +129,12 @@ func (b *Builder[E]) expr(node *ast.Node) {
 	case ast.KindAsExpression:
 		asExpr := node.AsAsExpression()
 		b.expr(asExpr.Expression)
-		safe := b.lastSafePrimitive
 		b.visitType(asExpr.Type)
-		b.lastSafePrimitive = safe
 
 	case ast.KindSatisfiesExpression:
 		satExpr := node.AsSatisfiesExpression()
 		b.expr(satExpr.Expression)
-		safe := b.lastSafePrimitive
 		b.visitType(satExpr.Type)
-		b.lastSafePrimitive = safe
 
 	case ast.KindTypeAssertionExpression:
 		taExpr := node.AsTypeAssertion()
@@ -74,103 +154,104 @@ func (b *Builder[E]) expr(node *ast.Node) {
 		unary := node.AsPrefixUnaryExpression()
 		if unary.Operator == ast.KindPlusPlusToken || unary.Operator == ast.KindMinusMinusToken {
 			b.updateExpression(unary.Operand)
-			b.lastSafePrimitive = false
+			b.lastValue = numericValue
 			return
 		}
 		b.expr(unary.Operand)
-		safeOperand := b.lastSafePrimitive
+		operand := b.lastValue
 		if unary.Operator == ast.KindExclamationToken {
-			b.lastSafePrimitive = true
+			b.lastValue = numberOrBoolean
 			return
 		}
 		if b.branches != nil {
 			b.possibleExpressionThrow(node)
-		} else if !safeOperand {
-			if b.safeRead != nil {
-				b.firstThrowableFork()
-			}
-			b.emitCatchThrow()
+		} else if !operand.safePrimitive() || unary.Operator == ast.KindPlusToken && operand&bigIntValue != 0 {
+			b.coercionThrow(node, unary.Operand)
 		}
-		b.lastSafePrimitive = safeOperand
+		switch {
+		case unary.Operator == ast.KindPlusToken || operand&(bigIntValue|objectOrSymbol) == 0:
+			b.lastValue = numberOrBoolean
+		case operand == bigIntValue:
+			b.lastValue = bigIntValue
+		default:
+			b.lastValue = numericValue
+		}
 
 	case ast.KindPostfixUnaryExpression:
 		b.updateExpression(node.AsPostfixUnaryExpression().Operand)
-		b.lastSafePrimitive = false
+		b.lastValue = numericValue
 
 	case ast.KindPropertyAccessExpression, ast.KindElementAccessExpression,
 		ast.KindCallExpression, ast.KindNewExpression, ast.KindTaggedTemplateExpression:
 		b.accessOrCall(node)
-		b.lastSafePrimitive = false
+		b.lastValue = unknownValue
+		if node.Kind == ast.KindNewExpression {
+			b.lastValue = objectOrSymbol
+		}
+
+	case ast.KindArrayLiteralExpression:
+		var elements expressionValue
+		for _, element := range node.Elements() {
+			b.expr(element)
+			switch {
+			case ast.IsOmittedExpression(element):
+				elements |= nullishValue
+			case ast.IsSpreadElement(element):
+				elements |= b.lastElements
+			default:
+				elements |= b.lastValue
+			}
+		}
+		b.lastValue = dataArray
+		b.lastElements = elements
+
+	case ast.KindAwaitExpression:
+		b.expr(node.Expression())
+		if !b.safeToAwait(node.Expression()) {
+			b.possibleExpressionThrow(node)
+			// A thenable may fulfill with any value, including null.
+			b.lastValue = unknownValue
+		}
 
 	case ast.KindYieldExpression:
 		b.expr(node.AsYieldExpression().Expression)
 		b.makeYield()
-		b.lastSafePrimitive = false
+		b.lastValue = unknownValue
 
 	case ast.KindClassExpression:
 		b.classLike(node)
-		b.lastSafePrimitive = false
+		b.lastValue = objectOrSymbol
 
 	case ast.KindTemplateExpression:
-		allSafe := true
 		isTagged := node.Parent != nil && node.Parent.Kind == ast.KindTaggedTemplateExpression
 		for _, span := range node.AsTemplateExpression().TemplateSpans.Nodes {
 			b.expr(span.AsTemplateSpan().Expression)
-			if !b.lastSafePrimitive {
-				allSafe = false
-				if !isTagged && (b.safeRead != nil || b.needsCatchThrow()) {
-					// An untagged template coerces each span via ToString before
-					// evaluating the next span, so an exception can occur here.
-					b.recordThrow()
-				}
+			// Coercion can throw before the next substitution even runs.
+			if !isTagged && !b.lastValue.safePrimitive() && !b.staticResult(span.AsTemplateSpan().Expression, utils.IsStringCoerciblePrimitive) {
+				b.possibleExpressionThrow(span)
 			}
 		}
-		if b.branches != nil {
-			b.possibleExpressionThrow(node)
-		} else if b.safeRead != nil && !allSafe {
-			b.firstThrowableFork()
-		}
-		b.lastSafePrimitive = true
+		b.lastValue = stringValue
 
 	case ast.KindComputedPropertyName:
 		b.expr(node.AsComputedPropertyName().Expression)
-		safeKey := b.lastSafePrimitive
-		if b.branches != nil {
+		if b.branches != nil || !b.primitiveResult(node.Expression()) {
 			b.possibleExpressionThrow(node)
-		} else if !safeKey {
-			if b.safeRead != nil {
-				b.firstThrowableFork()
-			}
-			b.emitCatchThrow()
 		}
-		b.lastSafePrimitive = false
+		b.lastValue = unknownValue
 
-	case ast.KindJsxElement, ast.KindJsxFragment:
-		node.ForEachChild(func(child *ast.Node) bool {
-			b.visitUnknown(child)
-			return false
-		})
-		if b.branches == nil {
-			b.emitCatchThrow()
+	case ast.KindJsxExpression:
+		child := node.AsJsxExpression()
+		b.expr(child.Expression)
+		if child.DotDotDotToken != nil {
+			// Spreading a child consumes the iterator before the next child.
+			b.possibleExpressionThrow(node)
 		}
-		b.lastSafePrimitive = false
+		b.lastValue = unknownValue
 
-	case ast.KindJsxOpeningElement, ast.KindJsxSelfClosingElement, ast.KindJsxOpeningFragment:
-		// A JSX expression invokes its implicit factory function (which can
-		// throw on lookup before attributes/children or on call after them).
-		// BranchAnalysis callers model JSX exceptions separately so terminal
-		// attributes like `process.exit()` stop execution before the factory call.
-		if b.branches == nil {
-			b.recordThrow()
-		}
-		node.ForEachChild(func(child *ast.Node) bool {
-			b.visitUnknown(child)
-			return false
-		})
-		if node.Kind == ast.KindJsxSelfClosingElement && b.branches == nil {
-			b.emitCatchThrow()
-		}
-		b.lastSafePrimitive = false
+	case ast.KindJsxElement, ast.KindJsxSelfClosingElement, ast.KindJsxFragment:
+		b.jsx(node)
+		b.lastValue = unknownValue
 
 	default:
 		if ast.IsTypeNode(node) || node.Kind == ast.KindTypeParameter ||
@@ -184,12 +265,12 @@ func (b *Builder[E]) expr(node *ast.Node) {
 				return false
 			})
 			b.typeDepth--
-			b.lastSafePrimitive = false
+			b.lastValue = unknownValue
 			return
 		}
 		if IsRoot(node) {
 			b.nestedFunction(node)
-			b.lastSafePrimitive = false
+			b.lastValue = objectOrSymbol
 			return
 		}
 		node.ForEachChild(func(child *ast.Node) bool {
@@ -197,14 +278,141 @@ func (b *Builder[E]) expr(node *ast.Node) {
 			return false
 		})
 		switch node.Kind {
-		case ast.KindAwaitExpression, ast.KindSpreadElement, ast.KindSpreadAssignment,
-			ast.KindJsxSpreadAttribute, ast.KindDeleteExpression:
-			if b.branches != nil || b.safeRead != nil || b.needsCatchThrow() {
+		case ast.KindObjectLiteralExpression:
+			b.lastValue = dataObject
+			for _, property := range node.Properties() {
+				// Copying own properties can invoke a getter. Enumerating
+				// inherited properties can also encounter a Proxy.
+				if ast.IsGetAccessorDeclaration(property) {
+					b.lastValue |= ownAccessors
+				} else if ast.IsPropertyAssignment(property) && ast.IsProtoSetter(property.Name()) {
+					b.lastValue |= customPrototype
+				}
+			}
+			return
+		case ast.KindRegularExpressionLiteral:
+			b.lastValue = dataObject
+			return
+		case ast.KindSpreadAssignment, ast.KindJsxSpreadAttribute:
+			// Only the ordinary graph models native object spread. Branch
+			// and write analyses must account for downlevel assignment,
+			// which can call a setter on the destination.
+			if b.branches != nil || b.catchFinally != nil || b.lastValue&ownAccessors != 0 {
+				b.possibleExpressionThrow(node)
+			}
+		case ast.KindDeleteExpression:
+			target := ast.SkipOuterExpressions(node.Expression(), ast.OEKAll)
+			if ast.IsIdentifier(target) || ast.IsPropertyAccessExpression(target) || ast.IsElementAccessExpression(target) {
+				b.possibleExpressionThrow(node)
+			}
+			b.lastValue = numberOrBoolean
+			return
+		case ast.KindSpreadElement:
+			// A spread contributes the iterator's values, not its receiver.
+			if b.lastValue == stringValue {
+				b.lastElements = stringValue
+			} else if !ast.IsArrayLiteralExpression(ast.SkipOuterExpressions(node.Expression(), ast.OEKAll)) {
+				b.lastElements = unknownValue
+			}
+			if b.branches != nil || b.catchFinally != nil || !b.intrinsicIterable(b.lastValue) {
 				b.possibleExpressionThrow(node)
 			}
 		}
-		b.lastSafePrimitive = false
+		b.lastValue = unknownValue
 	}
+}
+
+// JSX evaluates the factory and opening tag once. A paired element's closing
+// tag is syntax only, even when a child reassigns the component binding.
+func (b *Builder[E]) jsx(node *ast.Node) {
+	opening := node
+	var children *ast.NodeList
+	switch node.Kind {
+	case ast.KindJsxElement:
+		opening, children = node.AsJsxElement().OpeningElement, node.Children()
+	case ast.KindJsxFragment:
+		opening, children = node.AsJsxFragment().OpeningFragment, node.Children()
+	}
+	if opening != node && b.hooks.Expression != nil {
+		b.hooks.Expression(b, opening)
+	}
+	// Lookup happens before the props. A component in its TDZ or a
+	// getter on the runtime namespace can fail before any argument runs.
+	if b.branches == nil && b.needsThrowableFork() &&
+		(b.withDepth > 0 || b.emit.SafeJSXLookup == nil || !b.emit.SafeJSXLookup(opening)) {
+		b.recordThrow()
+	}
+	var key *ast.Node
+	if node.Kind != ast.KindJsxFragment {
+		b.expr(opening.TagName())
+		b.typeArguments(opening)
+		attrs := opening.Attributes()
+		if b.hooks.Expression != nil {
+			b.hooks.Expression(b, attrs)
+		}
+		props := attrs.Properties()
+		if b.emit.AutomaticJSX {
+			key = jsxKeyArgument(props)
+		}
+		for _, prop := range props {
+			if prop != key {
+				b.expr(prop)
+			}
+		}
+	}
+	if children != nil {
+		for _, child := range children.Nodes {
+			b.expr(child)
+		}
+	}
+	if key != nil {
+		b.expr(key)
+	}
+	if b.branches == nil {
+		// Even a safely resolved factory can throw when invoked.
+		b.recordThrow()
+	}
+}
+
+// TypeScript emits jsx(tag, props, key) unless an explicit key follows a
+// spread, in which case createElement keeps the attributes in source order.
+// An inline object without further spreads is flattened into ordinary props.
+func jsxKeyArgument(props []*ast.Node) *ast.Node {
+	var key *ast.Node
+	spread := false
+	for _, prop := range props {
+		if ast.IsJsxSpreadAttribute(prop) {
+			value := prop.Expression()
+			if !ast.IsObjectLiteralExpression(value) || slices.ContainsFunc(value.Properties(), ast.IsSpreadAssignment) {
+				spread = true
+			}
+		} else if name := prop.Name(); name != nil && ast.IsIdentifier(name) && name.Text() == "key" {
+			if spread {
+				return nil
+			}
+			if key == nil {
+				key = prop
+			}
+		}
+	}
+	return key
+}
+
+// Ordinary code paths model the native iterators of arrays and strings.
+// Branch and write analyses retain possible iterator and downlevel calls.
+func (b *Builder[E]) intrinsicIterable(v expressionValue) bool {
+	if v&^(dataArray|stringValue) != 0 {
+		return false
+	}
+	// Spread, for-of and array binding all invoke the same iterator.
+	if b.dataflow == nil || !b.needsThrowableFork() {
+		return true
+	}
+	if b.dataflow.Values == nil {
+		return false
+	}
+	array, str := b.dataflow.Values.ModifiedBuiltinIterators()
+	return (v&dataArray == 0 || !array) && (v&stringValue == 0 || !str)
 }
 
 // condition evaluates node while keeping its truthy and falsy continuations
@@ -322,6 +530,35 @@ func (b *Builder[E]) visitUnknown(node *ast.Node) {
 	b.expr(node)
 }
 
+// Fold literal operations in the existing JavaScript evaluator. A BigInt
+// can be valid, mixed with a Number or used as a zero divisor. Restrict
+// folding to immediate literals and identifiers so long chains remain linear.
+func (b *Builder[E]) coercionThrow(node *ast.Node, operands ...*ast.Node) {
+	if !b.needsCatchThrow() && ((b.safeRead == nil && b.openCatches == 0) || !b.needsThrowableFork()) {
+		return
+	}
+	hasIdentifier := false
+	for _, operand := range operands {
+		operand = ast.SkipOuterExpressions(operand, ast.OEKAll)
+		if ast.IsIdentifier(operand) {
+			hasIdentifier = true
+		} else if !ast.IsPrimitiveLiteralValue(operand, true) {
+			b.recordThrow()
+			return
+		}
+	}
+	if b.staticResult(node, utils.IsPrimitiveStaticValue) {
+		return
+	}
+	// The scope-free evaluator cannot resolve even built-in identifiers.
+	if !hasIdentifier {
+		if _, known := utils.NewStaticStringEvaluatorWithoutScope().EvalControlFlowValue(node); known {
+			return
+		}
+	}
+	b.recordThrow()
+}
+
 func (b *Builder[E]) binaryExpression(node *ast.Node) {
 	binary := node.AsBinaryExpression()
 	operator := binary.OperatorToken.Kind
@@ -333,11 +570,13 @@ func (b *Builder[E]) binaryExpression(node *ast.Node) {
 		if evaluateRight, known := b.logicalRightOperand(operator, binary.Left); known {
 			if evaluateRight {
 				b.expr(binary.Right)
+			} else {
+				b.expr(binary.Left)
 			}
-			b.lastSafePrimitive = false
 			return
 		}
 		b.expr(binary.Left)
+		left := b.lastValue
 		join := b.newBlock()
 		b.link(b.cur, join)
 		right := b.newBlock()
@@ -346,71 +585,70 @@ func (b *Builder[E]) binaryExpression(node *ast.Node) {
 		b.expr(binary.Right)
 		b.link(b.cur, join)
 		b.enter(join)
-		b.lastSafePrimitive = false
+		if operator == ast.KindQuestionQuestionToken || operator == ast.KindBarBarToken {
+			left &^= nullishValue
+		}
+		b.lastValue |= left
 
 	case ast.IsLogicalOrCoalescingAssignmentOperator(operator):
 		// `a ||= b` reads a, then conditionally evaluates b and writes a.
-		b.patternReads(binary.Left)
-		b.emitReadWriteTargetThrow(binary.Left)
+		ref := b.readWriteTarget(binary.Left)
 		join := b.newBlock()
 		b.link(b.cur, join)
 		right := b.newBlock()
 		b.link(b.cur, right)
 		b.enter(right)
 		b.expr(binary.Right)
-		b.patternWrites(binary.Left)
+		b.patternWrites(ref)
 		b.link(b.cur, join)
 		b.enter(join)
-		b.lastSafePrimitive = false
+		b.lastValue = unknownValue
 
 	case operator == ast.KindEqualsToken:
 		if isDestructuringTarget(binary.Left) {
 			// Run-time evaluation order: the right-hand side produces the
 			// value first, then the pattern binds element by element.
-			b.expr(binary.Right)
-			if b.branches != nil || b.safeRead != nil {
-				b.firstThrowableFork()
-			}
-			b.emitCatchThrow()
-			b.patternBind(binary.Left)
-			b.lastSafePrimitive = false
+			b.destructure(binary.Left, binary.Right)
+			b.lastValue = unknownValue
 			return
 		}
-		b.patternTarget(binary.Left, false)
+		ref := b.patternTarget(binary.Left, false)
 		b.expr(binary.Right)
-		b.patternWrites(binary.Left)
-		b.lastSafePrimitive = false
+		value := b.lastValue
+		b.patternWrites(ref)
+		// A store can expose a fresh object to user code before the
+		// assignment expression produces its result.
+		if value&(dataArray|dataObject) != 0 {
+			value |= opaqueObjectOrSymbol
+		}
+		b.lastValue = value
 
 	case ast.IsAssignmentOperator(operator):
 		// Compound assignment reads the target before writing it.
-		b.patternReads(binary.Left)
-		b.emitReadWriteTargetThrow(binary.Left)
+		ref := b.readWriteTarget(binary.Left)
 		b.expr(binary.Right)
 		b.recordThrow()
-		b.patternWrites(binary.Left)
-		b.lastSafePrimitive = false
+		b.patternWrites(ref)
+		b.lastValue = unknownValue
 
 	default:
 		b.expr(binary.Left)
-		leftSafe := b.lastSafePrimitive
+		leftValue := b.lastValue
 		b.expr(binary.Right)
-		rightSafe := b.lastSafePrimitive
+		rightValue := b.lastValue
 		switch operator {
 		case ast.KindCommaToken:
-			b.lastSafePrimitive = rightSafe
+			b.lastValue = rightValue
 		case ast.KindEqualsEqualsEqualsToken, ast.KindExclamationEqualsEqualsToken:
-			b.lastSafePrimitive = true
+			b.lastValue = numberOrBoolean
 		default:
-			safe := operator != ast.KindInKeyword && operator != ast.KindInstanceOfKeyword && leftSafe && rightSafe
+			value, safe := binaryValue(operator, leftValue, rightValue)
 			if b.branches != nil {
 				b.possibleExpressionThrow(node)
 			} else if !safe {
-				if b.safeRead != nil {
-					b.firstThrowableFork()
-				}
-				b.emitCatchThrow()
+				b.coercionThrow(node, binary.Left, binary.Right)
 			}
-			b.lastSafePrimitive = safe
+			b.lastValue = value
 		}
 	}
 }
@@ -433,25 +671,24 @@ func (b *Builder[E]) conditionalExpression(node *ast.Node) {
 	b.link(testEnd, whenTrue)
 	b.enter(whenTrue)
 	b.expr(cond.WhenTrue)
-	trueSafe := b.lastSafePrimitive
+	whenTrueValue := b.lastValue
 	b.link(b.cur, join)
 
 	whenFalse := b.newBlock()
 	b.link(testEnd, whenFalse)
 	b.enter(whenFalse)
 	b.expr(cond.WhenFalse)
-	falseSafe := b.lastSafePrimitive
+	whenFalseValue := b.lastValue
 	b.link(b.cur, join)
 
 	b.enter(join)
-	b.lastSafePrimitive = trueSafe && falseSafe
+	b.lastValue = whenTrueValue | whenFalseValue
 }
 
 func (b *Builder[E]) updateExpression(operand *ast.Node) {
-	b.patternReads(operand)
-	b.emitReadWriteTargetThrow(operand)
+	ref := b.readWriteTarget(operand)
 	b.recordThrow()
-	b.patternWrites(operand)
+	b.patternWrites(ref)
 }
 
 // accessOrCall walks a member access or call and forks around each `?.` link so
@@ -463,14 +700,19 @@ func (b *Builder[E]) accessOrCall(node *ast.Node) {
 	}
 
 	switch node.Kind {
-	case ast.KindPropertyAccessExpression:
-		b.expr(node.AsPropertyAccessExpression().Expression)
+	case ast.KindPropertyAccessExpression, ast.KindElementAccessExpression:
+		b.expr(node.Expression())
+		receiver := b.lastValue
 		b.forkOptionalChain(node)
-	case ast.KindElementAccessExpression:
-		access := node.AsElementAccessExpression()
-		b.expr(access.Expression)
-		b.forkOptionalChain(node)
-		b.expr(access.ArgumentExpression)
+		if ast.IsElementAccessExpression(node) {
+			b.expr(node.AsElementAccessExpression().ArgumentExpression)
+		}
+		// A nullish base fails before a getter can run. A surrounding
+		// catch can handle this TypeError without exposing the class.
+		if b.dataflow != nil && receiver == nullishValue && !ast.IsOptionalChain(node) && b.typeDepth == 0 {
+			b.makeTypeError()
+			return
+		}
 	case ast.KindCallExpression:
 		call := node.AsCallExpression()
 		if b.branches != nil && b.branches.TerminalCall != nil && b.cur.Reachable &&
@@ -557,6 +799,7 @@ func (b *Builder[E]) typeParameters(node *ast.Node) {
 // the enclosing code path — a computed member name and decorators — while its
 // parameters and body form their own code path root.
 func (b *Builder[E]) nestedFunction(node *ast.Node) {
+	b.decoratorExpressions(node)
 	b.memberHeader(node)
 }
 
@@ -565,7 +808,8 @@ func (b *Builder[E]) classLike(node *ast.Node) {
 	if class == nil {
 		return
 	}
-	hasDecorators := b.decorators(node)
+	legacy := b.emit.LegacyDecorators && node.SubtreeFacts()&ast.SubtreeContainsDecorators != 0
+	hasDecorators := !legacy && b.decoratorExpressions(node)
 	b.typeParameters(node)
 	if class.HeritageClauses != nil {
 		for _, clause := range class.HeritageClauses.Nodes {
@@ -592,80 +836,169 @@ func (b *Builder[E]) classLike(node *ast.Node) {
 	}
 	if class.Members != nil {
 		for _, member := range class.Members.Nodes {
-			if b.memberHeader(member) {
-				hasDecorators = true
-			}
-		}
-		if b.branches != nil || b.inlineStatic {
-			// All computed names are evaluated before any static initializer.
-			// Static blocks and static field initializers bind `this` to the class
-			// itself, not to an enclosing derived constructor.
-			savedInDerivedCtor := b.inDerivedCtor
-			b.inDerivedCtor = false
-			staticMayMutateClass := hasDecorators
-			for _, member := range class.Members.Nodes {
-				switch member.Kind {
-				case ast.KindClassStaticBlockDeclaration:
-					staticMayMutateClass = true
-					if b.inlineStatic {
-						// Static blocks cannot target outer loops or switches.
-						savedJumps := b.jumps
-						b.jumps = nil
-						b.statement(member.AsClassStaticBlockDeclaration().Body)
-						b.jumps = savedJumps
-					} else {
-						b.statement(member.AsClassStaticBlockDeclaration().Body)
-					}
-					if hasDecorators && b.branches == nil {
-						b.recordThrow()
-					}
-				case ast.KindPropertyDeclaration:
-					if ast.HasStaticModifier(member) {
-						init := member.Initializer()
-						beforeThrows := b.throwPoints
-						b.expr(init)
-						if init != nil && b.throwPoints != beforeThrows {
-							staticMayMutateClass = true
-						}
-						// `DefineField` (`CreateDataPropertyOrThrow`) can throw
-						// if a static block, decorator, or prior initializer froze,
-						// sealed, or locked a property on the class constructor.
-						if staticMayMutateClass && b.branches == nil {
-							b.recordThrow()
-						}
-					}
+			if erasedClassMember(member) {
+				// A decorated legacy field evaluates its name when the
+				// decorator is applied. Other signatures are erased.
+				if !ast.HasDecorators(member) {
+					b.visitType(member.Name())
+					b.visitType(member.Type())
+					continue
+				}
+				if legacy {
+					continue
 				}
 			}
-			b.inDerivedCtor = savedInDerivedCtor
+			if !legacy && b.decoratorExpressions(member) {
+				hasDecorators = true
+			}
+			b.memberHeader(member)
+		}
+		// Standard decorators are applied after evaluating all computed
+		// names and before running static initializers.
+		if hasDecorators {
+			b.recordThrow()
+		}
+		if b.branches != nil || b.inlineStatic {
+			b.staticInitializers(class.Members.Nodes, hasDecorators, nil)
+		} else if b.needsThrowableFork() && b.staticInitializersMayThrow(class.Members.Nodes, hasDecorators) {
+			b.recordThrow()
 		}
 	}
-	if hasDecorators && b.branches == nil {
-		// Class decorators and Stage 3 decorator initializers can run and throw
-		// after static class initializers complete.
+	if legacy {
+		b.legacyClassDecorators(node)
+	} else if hasDecorators && b.catchFinally != nil {
+		// Standard class decorator initializers run after static fields.
 		b.recordThrow()
 	}
 }
 
+// Computed names have already run. Static code has its own this binding
+// and cannot jump to a loop or switch enclosing the class.
+func (b *Builder[E]) staticInitializers(members []*ast.Node, decorated bool, escape *Block[E]) {
+	derived, jumps := b.inDerivedCtor, b.jumps
+	b.inDerivedCtor, b.jumps = false, nil
+	mayMutate := decorated
+	for _, member := range members {
+		before := b.throwPoints
+		switch member.Kind {
+		case ast.KindClassStaticBlockDeclaration:
+			b.statement(member.AsClassStaticBlockDeclaration().Body)
+			if decorated && b.branches == nil {
+				b.recordThrow()
+			}
+		case ast.KindPropertyDeclaration:
+			if !ast.HasStaticModifier(member) || erasedClassMember(member) {
+				continue
+			}
+			init := member.Initializer()
+			b.expr(init)
+			// Runtime analyses also observe the store after the expression.
+			if (b.dataflow != nil || b.catchFinally != nil) &&
+				b.staticFieldMayThrow(member, mayMutate || b.throwPoints != before) {
+				b.recordThrow()
+			}
+		}
+		if escape != nil && escape.hasIncoming {
+			break
+		}
+		mayMutate = mayMutate || b.throwPoints != before
+	}
+	b.inDerivedCtor, b.jumps = derived, jumps
+}
+
+func (b *Builder[E]) staticFieldMayThrow(member *ast.Node, mayMutate bool) bool {
+	// Standard decorators can run initializers even on private storage.
+	if !b.emit.LegacyDecorators && ast.HasDecorators(member) {
+		return true
+	}
+	if ast.IsPrivateIdentifierClassElementDeclaration(member) || ast.IsAutoAccessorPropertyDeclaration(member) {
+		return false
+	}
+	// Assignment emit skips uninitialized fields but can hit a setter.
+	// A native definition can fail if earlier code froze the class.
+	if b.emit.AssignClassFields {
+		return member.Initializer() != nil
+	}
+	return mayMutate
+}
+
+// Observe only exceptions escaping the static roots. Their own reads,
+// writes and hooks must not be replayed in the enclosing code path.
+func (b *Builder[E]) staticInitializersMayThrow(members []*ast.Node, decorated bool) bool {
+	first := slices.IndexFunc(members, isStaticClassInitializer)
+	if first < 0 {
+		return false
+	}
+	probe := newBuilder(Hooks[struct{}]{}, nil)
+	probe.inlineStatic = true
+	probe.emit = b.emit
+	probe.dataflow = b.dataflow
+	probe.withDepth = b.withDepth
+	probe.safeRead, probe.safeWrite = b.safeRead, b.safeWrite
+	probe.openCatches = 1
+	handler := probe.newBlock()
+	probe.tryStack = []*tryFrame[struct{}]{{catchEntry: handler}}
+	probe.staticInitializers(members[first:], decorated, handler)
+	return handler.hasIncoming
+}
+
+// TypeScript emits legacy decorators after static initialization, grouped
+// by instance members, static members, and finally the class and constructor.
+func (b *Builder[E]) legacyClassDecorators(node *ast.Node) {
+	for _, static := range []bool{false, true} {
+		for _, member := range node.Members() {
+			if member.Kind == ast.KindConstructor || ast.HasStaticModifier(member) != static {
+				continue
+			}
+			if ast.IsAccessor(member) {
+				// Legacy emit combines the decorated accessor and the setter's
+				// parameter decorators in one call, even for a decorated getter.
+				if !ast.HasDecorators(member) {
+					continue
+				}
+				accessors := ast.GetAllAccessorDeclarations(node.Members(), member)
+				b.decoratorExpressions(member)
+				if member.Kind == ast.KindGetAccessor && accessors.SetAccessor != nil {
+					for _, parameter := range accessors.SetAccessor.AsNode().Parameters() {
+						b.decoratorExpressions(parameter)
+					}
+				}
+				b.recordThrow()
+			} else if b.decoratorExpressions(member) {
+				if erasedClassMember(member) {
+					b.memberHeader(member)
+				}
+				b.recordThrow()
+			}
+		}
+	}
+	decorated := b.decoratorExpressions(node)
+	if ctor := ast.GetFirstConstructorWithBody(node); ctor != nil && b.decoratorExpressions(ctor) {
+		decorated = true
+	}
+	if decorated {
+		b.recordThrow()
+	}
+}
+
+func erasedClassMember(member *ast.Node) bool {
+	return member.Flags&ast.NodeFlagsAmbient != 0 ||
+		ast.HasSyntacticModifier(member, ast.ModifierFlagsAbstract|ast.ModifierFlagsAmbient) ||
+		(ast.IsFunctionLikeDeclaration(member) && member.Body() == nil)
+}
+
 // memberHeader evaluates the parts of a class or object member that belong to
-// the enclosing code path: its decorators, its computed key, and its type
+// the enclosing code path: its computed key and its type
 // annotation. A member with a body of its own — a method, accessor, or
 // property initializer — forms its own code path, so its parameters and
 // return type are walked there instead; an index signature has no body, so
 // its parameter and return types are walked here.
-func (b *Builder[E]) memberHeader(node *ast.Node) bool {
-	hasDecorators := b.decorators(node)
-	if ast.IsFunctionLikeDeclaration(node) {
-		for _, parameter := range node.Parameters() {
-			if b.decorators(parameter) {
-				hasDecorators = true
-			}
-		}
-	}
+func (b *Builder[E]) memberHeader(node *ast.Node) {
 	name := node.Name()
 	if name != nil && name.Kind == ast.KindComputedPropertyName {
 		keyExpr := name.AsComputedPropertyName().Expression
 		b.expr(keyExpr)
-		safeKey := b.lastSafePrimitive
+		safeKey := b.lastValue.safePrimitive()
 		if b.branches != nil {
 			b.possibleExpressionThrow(name)
 		} else {
@@ -689,7 +1022,6 @@ func (b *Builder[E]) memberHeader(node *ast.Node) bool {
 		}
 		b.visitType(node.Type())
 	}
-	return hasDecorators
 }
 
 func staticKeyCanBePrototype(expr *ast.Node) bool {
@@ -718,20 +1050,22 @@ func staticKeyCanBePrototype(expr *ast.Node) bool {
 	return false
 }
 
-func (b *Builder[E]) decorators(node *ast.Node) bool {
+// Evaluate decorator expressions in source order. The invocation itself
+// belongs to the application phase selected by classLike.
+func (b *Builder[E]) decoratorExpressions(node *ast.Node) bool {
 	decorators := node.Decorators()
 	for _, decorator := range decorators {
 		b.expr(decorator.AsDecorator().Expression)
-		if b.branches == nil {
-			// Applying a decorator invokes it even when the expression itself
-			// is a safe identifier read (for example `@decorate class C {}`).
-			if b.safeRead != nil {
-				b.firstThrowableFork()
+	}
+	decorated := len(decorators) != 0
+	if ast.IsFunctionLikeDeclaration(node) {
+		for _, parameter := range node.Parameters() {
+			if b.decoratorExpressions(parameter) {
+				decorated = true
 			}
-			b.emitCatchThrow()
 		}
 	}
-	return len(decorators) > 0
+	return decorated
 }
 
 func isNullExtendsClause(heritage *ast.HeritageClause) bool {

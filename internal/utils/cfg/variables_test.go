@@ -709,7 +709,7 @@ func TestDeadWritesSafeReadAndStaticInitializers(t *testing.T) {
 		if fnRoot == nil || firstWrite == nil || valueRead == nil {
 			t.Fatal("missing fixture nodes")
 		}
-		dead := DeadWrites(fnRoot, reads, writes, 1, &IdentifierSafety{Read: func(n *ast.Node) bool { return n == valueRead }})
+		dead := DeadWrites(fnRoot, reads, writes, 1, &DeadWriteOptions{Read: func(n *ast.Node) bool { return n == valueRead }})
 		if len(dead) != 1 || dead[0] != firstWrite {
 			t.Fatalf("DeadWrites = %v, want [firstWrite]", dead)
 		}
@@ -858,7 +858,7 @@ func TestDeadWritesSafeReadAndStaticInitializers(t *testing.T) {
 			n.ForEachChild(func(c *ast.Node) bool { walk(c); return false })
 		}
 		walk(sf.AsNode())
-		dead := DeadWrites(fnRoot, reads, writes, 1, &IdentifierSafety{Read: func(*ast.Node) bool { return true }})
+		dead := DeadWrites(fnRoot, reads, writes, 1, &DeadWriteOptions{Read: func(*ast.Node) bool { return true }})
 		if len(dead) != 1 || dead[0] != firstWrite {
 			t.Fatalf("DeadWrites = %v, want [firstWrite]", dead)
 		}
@@ -942,7 +942,7 @@ func TestDeadWritesSafeReadAndStaticInitializers(t *testing.T) {
 		}
 		walk(sf.AsNode())
 		calls := 0
-		if dead := DeadWrites(fnRoot, reads, writes, 1, &IdentifierSafety{Read: func(*ast.Node) bool {
+		if dead := DeadWrites(fnRoot, reads, writes, 1, &DeadWriteOptions{Read: func(*ast.Node) bool {
 			calls++
 			return true
 		}}); len(dead) != 0 {
@@ -995,7 +995,7 @@ func TestDeadWritesSafeReadAndStaticInitializers(t *testing.T) {
 		if fnRoot == nil || len(writes) != count+1 || len(reads) != count {
 			t.Fatalf("unexpected fixture nodes: writes=%d reads=%d", len(writes), len(reads))
 		}
-		dead := DeadWrites(fnRoot, reads, writes, 1, &IdentifierSafety{
+		dead := DeadWrites(fnRoot, reads, writes, 1, &DeadWriteOptions{
 			Read:  func(n *ast.Node) bool { return n.Text() == "phase" },
 			Write: func(n *ast.Node) bool { return n.Text() == "phase" },
 		})
@@ -1043,7 +1043,7 @@ func TestDeadWritesSafeReadAndStaticInitializers(t *testing.T) {
 			n.ForEachChild(func(c *ast.Node) bool { walk(c); return false })
 		}
 		walk(sf.AsNode())
-		dead := DeadWrites(fnRoot, reads, writes, 1, &IdentifierSafety{
+		dead := DeadWrites(fnRoot, reads, writes, 1, &DeadWriteOptions{
 			Read:  func(n *ast.Node) bool { return n.Text() == "phase" || n.Text() == "k" },
 			Write: func(n *ast.Node) bool { return n.Text() == "phase" },
 		})
@@ -1092,7 +1092,7 @@ func TestDeadWritesSafeReadAndStaticInitializers(t *testing.T) {
 		}
 		walk(sf.AsNode())
 		// Must finish in milliseconds (O(depth), not 2^25) and not panic.
-		_ = DeadWrites(fnRoot, reads, writes, 1, &IdentifierSafety{
+		_ = DeadWrites(fnRoot, reads, writes, 1, &DeadWriteOptions{
 			Read:  func(n *ast.Node) bool { return n.Text() == "x" || n.Text() == "c" },
 			Write: func(n *ast.Node) bool { return n.Text() == "x" },
 		})
@@ -1136,7 +1136,7 @@ func TestDeadWritesSafeReadAndStaticInitializers(t *testing.T) {
 			n.ForEachChild(func(c *ast.Node) bool { walk(c); return false })
 		}
 		walk(sf.AsNode())
-		dead := DeadWrites(fnRoot, reads, writes, 1, &IdentifierSafety{
+		dead := DeadWrites(fnRoot, reads, writes, 1, &DeadWriteOptions{
 			Read:  func(n *ast.Node) bool { return n.Text() == "x" },
 			Write: func(n *ast.Node) bool { return n.Text() == "x" },
 		})
@@ -1345,7 +1345,7 @@ func TestDeadWritesSafeReadAndStaticInitializers(t *testing.T) {
 					n.ForEachChild(func(c *ast.Node) bool { walk(c); return false })
 				}
 				walk(sf.AsNode())
-				dead := DeadWrites(fnRoot, reads, writes, 1, &IdentifierSafety{
+				dead := DeadWrites(fnRoot, reads, writes, 1, &DeadWriteOptions{
 					Read:  func(n *ast.Node) bool { return n.Text() == "x" },
 					Write: func(n *ast.Node) bool { return n.Text() == "x" },
 				})

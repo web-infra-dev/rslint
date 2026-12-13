@@ -31,9 +31,8 @@ func buildHookCodePath(root *ast.Node) *hookCodePath {
 			}
 			call := node.AsCallExpression()
 			if call != nil && isHookCallee(call.Expression) {
-				// A finally block is laid out once for normal flow and again for
-				// abrupt flow. ESLint visits its AST once while the latter segment
-				// is active, so the last layout is the observable location.
+				// AnalyzePaths selects ESLint's observable segment for
+				// a shared finally body. Each hook has one location.
 				locations[node] = builder.Current()
 			}
 		},

@@ -43,19 +43,30 @@ type JSXRuntime struct {
 	FactoryKnown       bool
 	FragmentKnown      bool
 	PreserveConstEnums bool
+	// A direct identifier lookup can be safe even when a member access
+	// rooted at the same binding could invoke a getter.
+	directFactory, directFragment bool
 }
 
 // JSXFactoryRoot parses a JSX factory or fragment-factory expression such as
 // `"React.createElement"` or `"preact.h"` as a TypeScript entity name and
 // returns its root identifier, or `""` when empty or invalid.
 func JSXFactoryRoot(raw string) string {
-	if raw == "" {
-		return ""
+	return parseJSXName(raw).root
+}
+
+type jsxName struct {
+	root   string
+	direct bool
+}
+
+func parseJSXName(raw string) jsxName {
+	if raw != "" {
+		if entity := parser.ParseIsolatedEntityName(raw); entity != nil {
+			return jsxName{root: ast.GetFirstIdentifier(entity).Text(), direct: ast.IsIdentifier(entity)}
+		}
 	}
-	if entity := parser.ParseIsolatedEntityName(raw); entity != nil {
-		return ast.GetFirstIdentifier(entity).Text()
-	}
-	return ""
+	return jsxName{}
 }
 
 // JSXRuntimeFor returns the cached effective JSX runtime configuration for
@@ -134,34 +145,34 @@ func resolveJSXRuntime(
 		value, _ := reactSettings[name].(string)
 		return value
 	}
-	factoryPragma, fragmentPragma := jsxPragmaArg(file, "jsx"), jsxPragmaArg(file, "jsxfrag")
-	factorySettingRoot := JSXFactoryRoot(setting("pragma"))
-	fragmentSettingRoot := JSXFactoryRoot(setting("fragment"))
+	factoryPragma := parseJSXName(jsxPragmaArg(file, "jsx"))
+	fragmentPragma := jsxPragma(file, "jsxfrag")
+	fragmentName := parseJSXName(ast.GetPragmaArgument(fragmentPragma, "factory"))
+	factorySetting := parseJSXName(setting("pragma"))
+	fragmentSetting := parseJSXName(setting("fragment"))
 
-	// Resolve runtime before using factory declarations to infer classic JSX.
-	// A stale classic factory never overrides an explicit automatic runtime.
-	// Precedence: file pragmas -> explicit settings.react -> compiler options
-	// (or file pragmas -> explicit compiler options -> settings.react when
-	// preferCompiler is true).
+	// A transform consuming preserved JSX still needs its file factories.
+	// Core JS rules honor an explicit lint runtime even with stale factories.
+	hasFileFactory := factoryPragma.root != "" || fragmentName.root != ""
+	settingRuntime := setting("runtime")
+	if preferCompiler && hasFileFactory {
+		settingRuntime = ""
+	}
 	runtime := jsxPragmaArg(file, "jsxruntime")
 	compilerOrFileAutomatic := runtime == "automatic"
 	if runtime != "classic" && runtime != "automatic" {
-		compilerAutomatic := opts.Jsx == core.JsxEmitReactJSX ||
-			opts.Jsx == core.JsxEmitReactJSXDev ||
-			opts.JsxImportSource != ""
+		compilerAutomatic := ast.GetJSXImplicitImportBase(opts, file) != ""
 		switch {
 		case jsxPragma(file, "jsximportsource") != nil:
 			runtime = "automatic"
 			compilerOrFileAutomatic = true
-		case setting("runtime") == "classic" || setting("runtime") == "automatic":
-			runtime = setting("runtime")
+		case settingRuntime == "classic" || settingRuntime == "automatic":
+			runtime = settingRuntime
 		case compilerAutomatic:
 			runtime = "automatic"
 			compilerOrFileAutomatic = true
-		case opts.Jsx == core.JsxEmitReact:
-			runtime = "classic"
-		case factoryPragma != "" || fragmentPragma != "" ||
-			factorySettingRoot != "" || fragmentSettingRoot != "" ||
+		case hasFileFactory || opts.Jsx == core.JsxEmitReact ||
+			factorySetting.root != "" || fragmentSetting.root != "" ||
 			opts.JsxFactory != "" || opts.JsxFragmentFactory != "" || opts.ReactNamespace != "":
 			runtime = "classic"
 		case !requireExplicitClassic:
@@ -191,38 +202,29 @@ func resolveJSXRuntime(
 	if namespace == "" {
 		namespace = "React"
 	}
-	compilerFactory := namespace
+	compilerFactory := jsxName{root: namespace} // <namespace>.createElement
 	if opts.JsxFactory != "" {
-		if root := JSXFactoryRoot(opts.JsxFactory); root != "" {
-			compilerFactory = root
-		} else {
-			compilerFactory = "React"
-		}
+		compilerFactory = firstJSXName(parseJSXName(opts.JsxFactory), jsxName{root: "React"})
 	}
-	factoryPragmaRoot := JSXFactoryRoot(factoryPragma)
-	factory := firstNonEmpty(factoryPragmaRoot, factorySettingRoot, compilerFactory)
+	factory := firstJSXName(factoryPragma, factorySetting, compilerFactory)
 
-	var fragment string
-	var fragmentPragmaExplicit bool
-	if fragPragma := jsxPragma(file, "jsxfrag"); fragPragma != nil {
-		fragment = JSXFactoryRoot(ast.GetPragmaArgument(fragPragma, "factory"))
-		fragmentPragmaExplicit = fragment != ""
-	} else if fragmentSettingRoot != "" {
-		fragment = fragmentSettingRoot
-	} else {
-		fragment = JSXFactoryRoot(opts.JsxFragmentFactory)
+	fragment := fragmentName
+	if fragmentPragma == nil {
+		fragment = firstJSXName(fragmentSetting, parseJSXName(opts.JsxFragmentFactory))
 	}
-	if fragment == "" && factory != namespace {
+	if fragment.root == "" && factory.root != namespace {
 		// Under classic emit without an explicit fragment factory, TypeScript
 		// emits `factory(<namespace>.Fragment, null)`.
-		fragment = namespace
+		fragment.root = namespace
 	}
 	return JSXRuntime{
-		Factory:            factory,
-		Fragment:           fragment,
+		Factory:            factory.root,
+		Fragment:           fragment.root,
+		directFactory:      factory.direct,
+		directFragment:     fragment.direct,
 		Configured:         configured,
-		FactoryKnown:       configured || factoryPragmaRoot != "",
-		FragmentKnown:      configured || fragmentPragmaExplicit,
+		FactoryKnown:       configured || factoryPragma.root != "",
+		FragmentKnown:      configured || fragmentName.root != "",
 		PreserveConstEnums: preserveConstEnums,
 	}
 }
@@ -231,7 +233,7 @@ func resolveJSXRuntime(
 // at JSX site `node`, matching TypeScript's evaluation scopes (parameter
 // defaults, decorators, computed method names, switch discriminants), skipping
 // function-body declarations when `node` sits in a function header, skipping
-// non-instantiated (type-only) namespaces, and walking past ambient (`declare`)
+// erased const enums and namespaces, and walking past ambient (`declare`)
 // or bodyless declarations that emit no local runtime binding.
 //
 // It returns `(decls, true)` when `name` resolves to an emitted lexical binding
@@ -316,6 +318,9 @@ func classifyJSXValueBindingsAt(s *scope.Scope, pos int, decls []*scope.Variable
 		if !decl.Kind.DeclaresValue() {
 			continue
 		}
+		if decl.Kind == scope.DefEnumName && !preserveConstEnums && decl.DefNode != nil && ast.IsEnumConst(decl.DefNode) {
+			continue
+		}
 		if decl.Kind == scope.DefNamespaceName &&
 			decl.DefNode != nil && decl.DefNode.Kind == ast.KindModuleDeclaration &&
 			!ast.IsInstantiatedModule(decl.DefNode, preserveConstEnums) {
@@ -346,25 +351,15 @@ func (r JSXRuntime) RequiresUnknownName(file *ast.SourceFile) bool {
 	return !r.FactoryKnown || containsJSXFragment(file.AsNode())
 }
 
-// MayRequireBinding reports whether an import binding named `name` may still be
-// required by TypeScript for JSX checking or emit when the file contains JSX.
-// Callers invoke this on `CompilerJSXRuntimeFor(ctx)` to withhold destructive
-// autofixes whenever lint-only `settings.react` relaxes diagnostics in bare
-// `preserve`, `react-native`, or unconfigured files.
-func (r JSXRuntime) MayRequireBinding(name string, isTypeOnly bool, hasJSX bool, hasFragment bool) bool {
-	if r.Automatic || !hasJSX {
+// MayRequireBinding applies to files containing JSX. A type-only import can
+// supply Factory.JSX or be resolved by the checker as a fragment factory in
+// preserve mode. Syntax alone cannot exclude either use.
+func (r JSXRuntime) MayRequireBinding(name string, hasFragment bool) bool {
+	if r.Automatic {
 		return false
 	}
-	if name == r.Factory || (hasFragment && r.Fragment != "" && name == r.Fragment) {
-		return true
-	}
-	if isTypeOnly {
-		return false
-	}
-	if !r.FactoryKnown {
-		return true
-	}
-	return hasFragment && !r.FragmentKnown
+	return !r.FactoryKnown || name == r.Factory ||
+		(hasFragment && (!r.FragmentKnown || (r.Fragment != "" && name == r.Fragment)))
 }
 
 // ContainsJSXFragment reports whether `file` contains at least one shorthand
@@ -376,20 +371,48 @@ func ContainsJSXFragment(file *ast.SourceFile) bool {
 	return containsJSXFragment(file.AsNode())
 }
 
-// JSXTypeNamespaceFor returns the compiler's classic JSX namespace root name
-// (for example `"React"`) when TypeScript still resolves `JSX` type namespaces
-// through that identifier even though the effective lint runtime (`jsx`) no
-// longer marks it as a factory (such as `jsx: "preserve"` paired with
-// `settings.react.runtime: "automatic"` or a custom `settings.react.pragma`).
-func JSXTypeNamespaceFor(ctx rule.RuleContext, jsx JSXRuntime) string {
+// CompilerReadsJSXImport checks the alias that TypeScript credits as a
+// value in markJsxAliasReferenced. An ambient declaration may satisfy the
+// checker even though the emitted factory call resolves to an outer import.
+func CompilerReadsJSXImport(ctx rule.RuleContext, node *ast.Node, binding *scope.Variable) bool {
+	if ctx.TypeChecker == nil || binding.Kind != scope.DefImport {
+		return false
+	}
+	jsx := CompilerJSXRuntimeFor(ctx)
+	// At an opening fragment the checker resolves the fragment namespace
+	// independently of a file's @jsx directive, then credits the factory.
+	if !jsx.Configured || jsx.Automatic {
+		return false
+	}
+	if binding.Name != jsx.Factory &&
+		(node.Kind != ast.KindJsxOpeningFragment || binding.Name != ctx.TypeChecker.GetJsxNamespace(node)) {
+		return false
+	}
+	flags := ast.SymbolFlagsValue
+	if opts := compilerOptionsFor(ctx); opts.Jsx == core.JsxEmitPreserve || opts.Jsx == core.JsxEmitReactNative {
+		flags &^= ast.SymbolFlagsEnum
+	}
+	if ast.IsJsxOpeningLikeElement(node) {
+		node = node.TagName()
+	}
+	if sym := ctx.TypeChecker.ResolveName(binding.Name, node, flags, false); sym != nil {
+		for _, decl := range sym.Declarations() {
+			if decl.Name() == binding.ID {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// JSXTypeNamespaceFor returns the compiler's classic namespace root. A
+// same-named value (for example a function parameter) can shadow a factory
+// without shadowing the namespace that supplies its JSX types.
+func JSXTypeNamespaceFor(ctx rule.RuleContext) string {
 	if ctx.TypeChecker == nil {
 		return ""
 	}
-	compiler := CompilerJSXRuntimeFor(ctx)
-	if compiler.Automatic || compiler.Factory == "" || (!jsx.Automatic && compiler.Factory == jsx.Factory) {
-		return ""
-	}
-	return compiler.Factory
+	return CompilerJSXRuntimeFor(ctx).Factory
 }
 
 // ResolveJSXTypeNamespaceBinding resolves `name` as a namespace at JSX site
@@ -451,13 +474,13 @@ func ClassicJSXRuntimeWithReactSettings(ctx rule.RuleContext) JSXRuntime {
 	})
 }
 
-func firstNonEmpty(values ...string) string {
-	for _, value := range values {
-		if value != "" {
-			return value
+func firstJSXName(values ...jsxName) jsxName {
+	for _, name := range values {
+		if name.root != "" {
+			return name
 		}
 	}
-	return ""
+	return jsxName{}
 }
 
 func jsxPragma(file *ast.SourceFile, name string) *ast.Pragma {

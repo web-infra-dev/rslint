@@ -59,7 +59,7 @@ var NoUselessReturnRule = rule.Rule{
 func reportUselessReturns(ctx *rule.RuleContext, rootOrder []*ast.Node) {
 	var reports []*ast.Node
 	for _, root := range rootOrder {
-		reports = append(reports, uselessReturns(root)...)
+		reports = append(reports, uselessReturns(ctx, root)...)
 	}
 	slices.SortFunc(reports, func(a, b *ast.Node) int { return a.Pos() - b.Pos() })
 	for _, returnStatement := range reports {
@@ -101,11 +101,11 @@ type block = cfg.Block[event]
 // created, which is the path the code would take without it. The same question
 // over a control-flow graph is whether any clearing statement stands in a block
 // the return's block leads to.
-func uselessReturns(root *ast.Node) []*ast.Node {
+func uselessReturns(ctx *rule.RuleContext, root *ast.Node) []*ast.Node {
 	graph := cfg.Build(root, cfg.Hooks[event]{
 		Statement: func(b *cfg.Builder[event], node *ast.Node) {
 			if node.Kind != ast.KindReturnStatement {
-				if clears(node) {
+				if clears(ctx, node) {
 					b.Emit(event{kind: eventClear, node: node})
 				}
 				return
@@ -129,6 +129,16 @@ func uselessReturns(root *ast.Node) []*ast.Node {
 		root:        root,
 		leftThrough: make([]bool, len(graph.Blocks)),
 		seen:        make([]int, len(graph.Blocks)),
+	}
+	// A candidate never starts inside a finally. A clearing event in
+	// either the body or a reachable continuation is sufficient.
+	if len(graph.Finalizers) != 0 {
+		w.cleanup = make(map[*block]*block, len(graph.Finalizers)*2)
+		for _, f := range graph.Finalizers {
+			for caller := range f.Callers() {
+				w.cleanup[caller] = f.Entry
+			}
+		}
 	}
 	// A block that holds a bare return is one control left through, which is
 	// what lets the walk step from it into the code that no longer runs.
@@ -161,6 +171,7 @@ type walk struct {
 	seen        []int
 	round       int
 	frontier    []*block
+	cleanup     map[*block]*block
 }
 
 // runsAfter reports whether a clearing statement stands anywhere the return
@@ -195,6 +206,9 @@ func (w *walk) runsAfter(start *block, index int) bool {
 // carries them only where that exit was a return, so a `break` does not hand
 // them on to the statements it skips.
 func (w *walk) step(blk *block) {
+	if entry := w.cleanup[blk]; entry != nil {
+		w.frontier = append(w.frontier, entry)
+	}
 	carries := !blk.Reachable || w.leftThrough[blk.Index()]
 	for _, next := range blk.Successors {
 		if next.Reachable || carries {
@@ -221,11 +235,9 @@ func clearedBy(events []event, shields []shield) bool {
 // ESLint clears them on every statement node except `FunctionDeclaration`,
 // `BlockStatement`, and `BreakStatement` — a function declaration is hoisted
 // and runs either way, a block only holds statements of its own, and a break
-// merely goes to the next segment. Nothing clears them for the TypeScript-only
-// declarations either, because ESLint's listener list names ESTree types and
-// those parse to types of their own; an `export` modifier puts one back inside
-// an `ExportNamedDeclaration`, which does clear.
-func clears(node *ast.Node) bool {
+// merely goes to the next segment. Most TypeScript declarations are
+// erased. An explicit export still counts as an ExportNamedDeclaration.
+func clears(ctx *rule.RuleContext, node *ast.Node) bool {
 	switch node.Kind {
 	case ast.KindBlock, ast.KindBreakStatement:
 		return false
@@ -239,8 +251,14 @@ func clears(node *ast.Node) bool {
 		// TypeScript-only node rather than moving inside an export wrapper.
 		return false
 
+	case ast.KindEnumDeclaration:
+		// Even an empty emitted enum initializes an object that a
+		// closure can observe, including through an implicit JSX read.
+		return hasExportKeyword(node) || node.Flags&ast.NodeFlagsAmbient == 0 &&
+			(!ast.IsEnumConst(node) || ctx.Program().Options().ShouldPreserveConstEnums())
+
 	case ast.KindFunctionDeclaration, ast.KindInterfaceDeclaration,
-		ast.KindTypeAliasDeclaration, ast.KindEnumDeclaration,
+		ast.KindTypeAliasDeclaration,
 		ast.KindModuleDeclaration, ast.KindImportEqualsDeclaration,
 		ast.KindMissingDeclaration:
 		return hasExportKeyword(node)

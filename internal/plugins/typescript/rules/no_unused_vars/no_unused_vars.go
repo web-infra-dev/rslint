@@ -1402,11 +1402,7 @@ func analyzeSourceFile(ctx rule.RuleContext, opts *Config) {
 		msg := buildUnusedVarMessage(lv.name, assigned, additional)
 		if len(lv.defs) == 1 && def.Kind == scope.DefImport {
 			if importNode := importBindingNode(def); importNode != nil {
-				mayBeJSXFactory := collected.mayBeCompilerJSXBinding(
-					ctx,
-					lv.name,
-					ast.IsPartOfTypeOnlyImportOrExportDeclaration(importNode),
-				)
+				mayBeJSXFactory := lv.keepJSXImport || collected.mayBeCompilerJSXBinding(ctx, lv.name)
 				reportUnusedImport(
 					ctx,
 					reportNode,

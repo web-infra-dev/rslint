@@ -1599,7 +1599,8 @@ func TestNoUnusedVarsIndependentJsxFactoryAndFragment(t *testing.T) {
 		fileName := tspath.ResolvePath(root, "app.tsx")
 		fsys := utils.NewOverlayVFS(osvfs.FS(), map[string]string{
 			tspath.ResolvePath(root, "tsconfig.json"): tsconfig,
-			fileName: code,
+			tspath.ResolvePath(root, "ui.ts"):         "export interface h { key: string } export const React = { Fragment: 0 };",
+			fileName:                                  code,
 		})
 		host := utils.CreateCompilerHost(root, fsys)
 		cp, err := utils.CreateProgram(true, fsys, root, "tsconfig.json", host)
@@ -1627,6 +1628,22 @@ func TestNoUnusedVarsIndependentJsxFactoryAndFragment(t *testing.T) {
 		})
 		return diags
 	}
+
+	t.Run("the default fragment namespace is independent of a file factory", func(t *testing.T) {
+		config := `{"compilerOptions":{"jsx":"preserve","module":"esnext","noLib":true},"files":["app.tsx"]}`
+		code := "/** @jsx make */\nimport type {React} from './ui';\ndeclare function make(): void;\nexport const view = <></>;"
+		if diags := runTSX(t, config, code); len(diags) != 0 {
+			t.Fatalf("the checker credits React on the opening fragment, got %#v", diags)
+		}
+	})
+
+	t.Run("a type-only interface cannot be a JSX factory", func(t *testing.T) {
+		config := `{"compilerOptions":{"jsx":"preserve","module":"esnext","noLib":true},"files":["app.tsx"]}`
+		code := "/** @jsx h */\nimport type {h} from './ui';\nexport const view = <box />;"
+		if diags := runTSX(t, config, code); len(diags) != 1 {
+			t.Fatalf("expected an unused import, got %#v", diags)
+		}
+	})
 
 	t.Run("shared root name for jsxFactory and jsxFragmentFactory tracks classic and ignores stale options in react-jsx", func(t *testing.T) {
 		code := `import preact from 'preact';
@@ -1720,6 +1737,17 @@ export const a = <></>;
 		}
 	})
 
+	t.Run("syntax-only lint cannot rule out a type-only factory namespace", func(t *testing.T) {
+		for _, code := range []string{
+			"import type * as React from './ui';\nexport const view = <box />;",
+			"/** @jsx h */\nimport type * as h from './ui';\nexport const view = <box />;",
+		} {
+			if diags := lintSyntaxOnlyTSX(t, code); len(diags) != 0 {
+				t.Fatalf("unexpected unused JSX namespace in %s: %#v", code, diags)
+			}
+		}
+	})
+
 	t.Run("syntax-only lint honors @jsxRuntime classic with @jsx and @jsxFrag pragmas", func(t *testing.T) {
 		diags := lintSyntaxOnlyTSX(t, `/** @jsxRuntime classic */
 /** @jsx h */
@@ -1767,9 +1795,19 @@ export const root = <><div />{label}</>;
 			want string
 		}{
 			{
-				name: "type specifier fix does not expand over a withheld factory",
+				name: "a type alias can supply JSX types when the factory is unknown",
 				code: "import { h, type Props } from './factory.js';\nexport const root = <div />;\n",
-				want: "import { h } from './factory.js';\nexport const root = <div />;\n",
+				want: "import { h, type Props } from './factory.js';\nexport const root = <div />;\n",
+			},
+			{
+				name: "a type-only alias may be the unknown fragment factory",
+				code: "/** @jsx h */\nimport { Frag, type Props } from './factory.js';\nexport const root = <></>;\n",
+				want: "/** @jsx h */\nimport { Frag, type Props } from './factory.js';\nexport const root = <></>;\n",
+			},
+			{
+				name: "known factories allow a partial import fix",
+				code: "/** @jsx h */\n/** @jsxFrag Frag */\nimport { Frag, type Props } from './factory.js';\nexport const root = <></>;\n",
+				want: "/** @jsx h */\n/** @jsxFrag Frag */\nimport { Frag } from './factory.js';\nexport const root = <></>;\n",
 			},
 			{
 				name: "whole-import removal starts at the import keyword",
@@ -1961,6 +1999,11 @@ func TestNoUnusedVarsSyntaxOnlyReactSettings(t *testing.T) {
 			settings: map[string]any{"react": map[string]any{"runtime": "automatic"}},
 		},
 		{
+			name:     "a type-only alias may provide a custom factory's JSX namespace",
+			code:     "import type { Local } from './factory.js';\nexport const view = <box />;\n",
+			settings: map[string]any{"react": map[string]any{"runtime": "automatic"}},
+		},
+		{
 			name:     "settings.react.pragma h with sole unused import",
 			code:     "import { unused } from './dep.js';\nconsole.log(<box />);\n",
 			settings: map[string]any{"react": map[string]any{"pragma": "h"}},
@@ -1985,17 +2028,16 @@ func TestNoUnusedVarsSyntaxOnlyReactSettings(t *testing.T) {
 		})
 	}
 
-	// Unrelated `import type` bindings when an `export` keeps the file a module,
-	// or files whose own `@jsxRuntime classic` + `@jsx` pragmas fully determine
-	// the compiler JSX behavior, still autofix cleanly.
+	// A file factory rules out unrelated type namespaces. A surviving export
+	// or explicit classic runtime also rules out losing the module marker.
 	for _, tc := range []struct {
 		name     string
 		code     string
 		settings map[string]any
 	}{
 		{
-			name:     "unrelated import type autofixes when export keeps module status",
-			code:     "import type { Props } from './dep.js';\nexport const view = <box />;\n",
+			name:     "unrelated import type autofixes with known factory and surviving export",
+			code:     "/** @jsx h */\nimport type { Props } from './dep.js';\nexport const view = <box />;\n",
 			settings: map[string]any{"react": map[string]any{"pragma": "h"}},
 		},
 		{

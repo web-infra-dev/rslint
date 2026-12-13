@@ -4,7 +4,6 @@ import (
 	"slices"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/microsoft/TypeScript/tsc/shim/core"
 
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
@@ -85,11 +84,12 @@ func reportAssignments(
 	if isModule {
 		exportedSymbols = collectLocallyExportedSymbols(ctx)
 	}
-	jsxReads := collectClassicJSXFactoryReads(ctx, byRoot, isModule, exportedSymbols)
+	jsx := scopeanalysis.ClassicJSXRuntimeWithReactSettings(*ctx)
+	jsxReads := collectClassicJSXFactoryReads(ctx, byRoot, isModule, exportedSymbols, jsx)
 
 	var reports []*ast.Node
 	for _, root := range rootOrder {
-		reports = append(reports, analyzeRoot(ctx, root, byRoot[root], isModule, exportedSymbols, jsxReads)...)
+		reports = append(reports, analyzeRoot(ctx, root, byRoot[root], isModule, exportedSymbols, jsxReads, jsx)...)
 	}
 
 	// ESLint verifies one code path at a time and its reports are ordered by
@@ -226,6 +226,7 @@ func analyzeRoot(
 	isModule bool,
 	exportedSymbols map[*ast.Symbol]bool,
 	jsxReads map[*ast.Symbol][]*ast.Node,
+	jsx scopeanalysis.JSXRuntime,
 ) []*ast.Node {
 	readNodes := make(map[*ast.Node]int)
 	// Nonnegative indices identify tracked variables in the liveness bit sets;
@@ -280,10 +281,11 @@ func analyzeRoot(
 		writes = append(writes, cfg.VariableWrite{Node: raw.identifier, Variable: variable})
 	}
 
-	checker := identifierSafetyChecker{ctx: ctx, root: root, isModule: isModule}
-	reports := cfg.DeadWrites(root, readNodes, writes, variableCount, &cfg.IdentifierSafety{
-		Read:  checker.isSafeRead,
-		Write: checker.isSafeWrite,
+	checker := scopeanalysis.NewIdentifierSafety(ctx, root)
+	reports := cfg.DeadWrites(root, readNodes, writes, variableCount, &cfg.DeadWriteOptions{
+		Emit:  checker.EmitOptions(jsx),
+		Read:  checker.SafeRead,
+		Write: checker.SafeWrite,
 	})
 	// Try-block writes still overwrite variables, but this rule never reports
 	// them because their values can escape through an exception.
@@ -426,12 +428,9 @@ func collectClassicJSXFactoryReads(
 	byRoot map[*ast.Node][]rawAssignment,
 	isModule bool,
 	exportedSymbols map[*ast.Symbol]bool,
+	jsx scopeanalysis.JSXRuntime,
 ) map[*ast.Symbol][]*ast.Node {
 	sourceFile := ctx.SourceFile
-	if sourceFile == nil || sourceFile.LanguageVariant != core.LanguageVariantJSX {
-		return nil
-	}
-	jsx := scopeanalysis.ClassicJSXRuntimeWithReactSettings(*ctx)
 	factory, fragment := jsx.Factory, jsx.Fragment
 	if fragment == factory {
 		fragment = ""
@@ -577,280 +576,4 @@ func inTryBlockOfRoot(node *ast.Node, root *ast.Node) bool {
 		previous = current
 	}
 	return false
-}
-
-type safeAccessRange struct {
-	minPos int
-	maxEnd int
-}
-
-type safeAccessInfo struct {
-	readAlways  bool
-	writeAlways bool
-	readRanges  []safeAccessRange
-	writeRanges []safeAccessRange
-}
-
-// identifierSafetyChecker evaluates whether an identifier read or write inside
-// `root` is provably incapable of throwing (no enclosing `with` lookup, no
-// unresolved global, no temporal dead zone, and for writes no immutable binding)
-// in O(1) per reference by caching each symbol's initialized source ranges once
-// per root. Inside-root `with` blocks are filtered by `cfg.Builder.withDepth`.
-type identifierSafetyChecker struct {
-	ctx           *rule.RuleContext
-	root          *ast.Node
-	isModule      bool
-	checkedWith   bool
-	rootInWith    bool
-	bySymbolCache map[*ast.Symbol]safeAccessInfo
-}
-
-func (c *identifierSafetyChecker) hasOuterWith() bool {
-	if !c.checkedWith {
-		c.checkedWith = true
-		c.rootInWith = ast.FindAncestorKind(c.root, ast.KindWithStatement) != nil
-	}
-	return c.rootInWith
-}
-
-func (c *identifierSafetyChecker) symbolInfo(sym *ast.Symbol) safeAccessInfo {
-	info, ok := c.bySymbolCache[sym]
-	if !ok {
-		if c.bySymbolCache == nil {
-			c.bySymbolCache = make(map[*ast.Symbol]safeAccessInfo)
-		}
-		info = c.computeSymbolInfo(sym)
-		c.bySymbolCache[sym] = info
-	}
-	return info
-}
-
-func (c *identifierSafetyChecker) isSafeRead(node *ast.Node) bool {
-	sym := c.ctx.Refs.ResolveInFile(node)
-	if sym == nil {
-		switch node.Text() {
-		case "undefined", "Infinity", "NaN":
-			return !c.hasOuterWith() &&
-				c.ctx.Globals.Access(node.Text()) == utils.GlobalAccessReadonly &&
-				c.ctx.Refs.IsGlobalReference(node)
-		}
-		return false
-	}
-	info := c.symbolInfo(sym)
-	if info.readAlways {
-		return true
-	}
-	pos, end := node.Pos(), node.End()
-	for _, r := range info.readRanges {
-		if r.minPos <= pos && end <= r.maxEnd {
-			return true
-		}
-	}
-	return false
-}
-
-func (c *identifierSafetyChecker) isSafeWrite(node *ast.Node) bool {
-	if node == nil || node.Kind != ast.KindIdentifier {
-		return false
-	}
-	// Initializing a block-scoped variable, parameter, or catch binding cannot
-	// fail with TypeError on `const`/`using` or a read-only global property.
-	// Non-block-scoped `var` declarations still resolve through their symbol so
-	// top-level script `var` bindings (which write to `globalThis`) remain unsafe.
-	var sym *ast.Symbol
-	if parent := node.Parent; parent != nil && parent.Name() == node {
-		switch parent.Kind {
-		case ast.KindVariableDeclaration:
-			if parent.Parent != nil &&
-				(parent.Parent.Kind == ast.KindCatchClause || parent.Parent.Flags&ast.NodeFlagsBlockScoped != 0) {
-				return true
-			}
-			sym = parent.Symbol()
-		case ast.KindBindingElement:
-			if isBlockScopedBindingElement(parent) {
-				return true
-			}
-			sym = parent.Symbol()
-		}
-	}
-	if sym == nil {
-		sym = c.ctx.Refs.ResolveInFile(node)
-	}
-	if sym == nil {
-		return false
-	}
-	info := c.symbolInfo(sym)
-	if info.writeAlways {
-		return true
-	}
-	pos, end := node.Pos(), node.End()
-	for _, r := range info.writeRanges {
-		if r.minPos <= pos && end <= r.maxEnd {
-			return true
-		}
-	}
-	return false
-}
-
-func isBlockScopedBindingElement(node *ast.Node) bool {
-	for current := node; current != nil; current = current.Parent {
-		switch current.Kind {
-		case ast.KindBindingElement, ast.KindObjectBindingPattern, ast.KindArrayBindingPattern:
-			continue
-		case ast.KindParameter, ast.KindCatchClause:
-			return true
-		case ast.KindVariableDeclaration:
-			return current.Parent != nil &&
-				(current.Parent.Kind == ast.KindCatchClause || current.Parent.Flags&ast.NodeFlagsBlockScoped != 0)
-		default:
-			return false
-		}
-	}
-	return false
-}
-
-func (c *identifierSafetyChecker) computeSymbolInfo(sym *ast.Symbol) safeAccessInfo {
-	var info safeAccessInfo
-	hasImmutableDecl := false
-	for _, decl := range sym.Declarations() {
-		for decl != nil {
-			switch decl.Kind {
-			case ast.KindBindingElement, ast.KindObjectBindingPattern, ast.KindArrayBindingPattern:
-				decl = decl.Parent
-				continue
-			}
-			break
-		}
-		if decl == nil || decl.Flags&ast.NodeFlagsAmbient != 0 {
-			continue
-		}
-		switch decl.Kind {
-		case ast.KindParameter:
-			fn := decl.Parent
-			if fn == nil {
-				continue
-			}
-			if fn != c.root && c.hasOuterWith() {
-				continue
-			}
-			if body := fn.Body(); body != nil {
-				r := safeAccessRange{minPos: body.Pos(), maxEnd: body.End()}
-				info.readRanges = append(info.readRanges, r)
-				info.writeRanges = append(info.writeRanges, r)
-			}
-			if fn == c.root {
-				r := safeAccessRange{minPos: decl.End(), maxEnd: fn.End()}
-				info.readRanges = append(info.readRanges, r)
-				info.writeRanges = append(info.writeRanges, r)
-			}
-
-		case ast.KindFunctionDeclaration:
-			fnRoot := cfg.RootOf(decl)
-			if decl.Body() != nil && fnRoot != nil && (fnRoot.Kind != ast.KindSourceFile || c.isModule) &&
-				(cfg.RunsSynchronouslyIn(decl, c.root) || !c.hasOuterWith()) {
-				info.readAlways = true
-				info.writeAlways = true
-			}
-
-		case ast.KindFunctionExpression:
-			hasImmutableDecl = true
-			if body := decl.Body(); body != nil && (decl == c.root || !c.hasOuterWith()) {
-				info.readRanges = append(info.readRanges, safeAccessRange{minPos: body.Pos(), maxEnd: body.End()})
-			}
-
-		case ast.KindClassExpression, ast.KindImportSpecifier, ast.KindImportClause, ast.KindNamespaceImport:
-			hasImmutableDecl = true
-
-		case ast.KindClassDeclaration:
-			if ast.HasSyntacticModifier(decl, ast.ModifierFlagsAmbient) {
-				continue
-			}
-			if r, ok := precedingListRange(decl, c.root); ok {
-				info.readRanges = append(info.readRanges, r)
-				info.writeRanges = append(info.writeRanges, r)
-			}
-
-		case ast.KindVariableDeclaration:
-			parent := decl.Parent
-			if parent == nil {
-				continue
-			}
-			if parent.Kind == ast.KindCatchClause {
-				if block := parent.AsCatchClause().Block; block != nil && (cfg.RunsSynchronouslyIn(parent, c.root) || !c.hasOuterWith()) {
-					r := safeAccessRange{minPos: block.Pos(), maxEnd: block.End()}
-					info.readRanges = append(info.readRanges, r)
-					info.writeRanges = append(info.writeRanges, r)
-				}
-				continue
-			}
-			if parent.Kind != ast.KindVariableDeclarationList {
-				continue
-			}
-			stmt := parent.Parent
-			if stmt != nil && (stmt.Flags&ast.NodeFlagsAmbient != 0 || ast.HasSyntacticModifier(stmt, ast.ModifierFlagsAmbient)) {
-				continue
-			}
-			if parent.Flags&ast.NodeFlagsBlockScoped == 0 {
-				// Non-ambient `var` is hoisted and initialized to `undefined` on
-				// entering its var-scope (function, static block, or ES module).
-				// Exclude script-level `var`, which binds on the global object.
-				varRoot := cfg.RootOf(decl)
-				if varRoot != nil && (varRoot.Kind != ast.KindSourceFile || c.isModule) &&
-					(cfg.RunsSynchronouslyIn(decl, c.root) || !c.hasOuterWith()) {
-					info.readAlways = true
-					info.writeAlways = true
-				}
-				continue
-			}
-			mutable := parent.Flags&ast.NodeFlagsConst == 0 && !ast.IsVarUsing(parent) && !ast.IsVarAwaitUsing(parent)
-			if !mutable {
-				hasImmutableDecl = true
-			}
-			if stmt == nil || !cfg.RunsSynchronouslyIn(stmt, c.root) {
-				continue
-			}
-			addRange := func(r safeAccessRange) {
-				info.readRanges = append(info.readRanges, r)
-				if mutable {
-					info.writeRanges = append(info.writeRanges, r)
-				}
-			}
-			switch stmt.Kind {
-			case ast.KindVariableStatement:
-				if r, ok := precedingListRange(stmt, c.root); ok {
-					addRange(r)
-				}
-				addRange(safeAccessRange{minPos: decl.End(), maxEnd: parent.End()})
-			case ast.KindForStatement:
-				if stmt.AsForStatement().Initializer == parent {
-					addRange(safeAccessRange{minPos: parent.End(), maxEnd: stmt.End()})
-				}
-			case ast.KindForInStatement, ast.KindForOfStatement:
-				if body := stmt.AsForInOrOfStatement().Statement; body != nil {
-					addRange(safeAccessRange{minPos: body.Pos(), maxEnd: body.End()})
-				}
-			}
-		}
-	}
-	if hasImmutableDecl {
-		info.writeAlways = false
-		info.writeRanges = nil
-	}
-	return info
-}
-
-func precedingListRange(stmt *ast.Node, root *ast.Node) (safeAccessRange, bool) {
-	parent := stmt.Parent
-	if parent == nil {
-		return safeAccessRange{}, false
-	}
-	switch parent.Kind {
-	case ast.KindBlock, ast.KindSourceFile, ast.KindCaseClause, ast.KindDefaultClause:
-	default:
-		return safeAccessRange{}, false
-	}
-	if !cfg.RunsSynchronouslyIn(stmt, root) {
-		return safeAccessRange{}, false
-	}
-	return safeAccessRange{minPos: stmt.End(), maxEnd: parent.End()}, true
 }

@@ -3,9 +3,11 @@ package prefer_export_from_test
 import (
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_export_from"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
+	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
 // Inputs and expected results from eslint-plugin-unicorn v79.0.0.
@@ -43,7 +45,12 @@ export const snapshot = /* keep */ value;`,
 		)
 	})
 	t.Run("JavaScript", func(t *testing.T) {
-		rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, upstreamRule,
+		root := fixtures.GetRootDir()
+		const esm = "tsconfig.esm.json"
+		root.FS = utils.NewOverlayVFS(root.FS, map[string]string{
+			tspath.ResolvePath(root.Dir, esm): `{"extends":"./tsconfig.json","compilerOptions":{"module":"esnext"}}`,
+		})
+		rule_tester.RunRuleTester(root, "tsconfig.json", t, upstreamRule,
 			[]rule_tester.ValidTestCase{
 				{FileName: "test.js", Code: "import \"foo\";"},
 				{FileName: "test.js", Code: "import {} from \"foo\";"},
@@ -458,7 +465,8 @@ export {named, default} from './foo.js';
 `},
 					Errors: []rule_tester.InvalidTestCaseError{reexportError("default", 3, 1, 3, 30)},
 				},
-				{FileName: "test.js", Code: `import defaultExport from './foo.js';
+				// Test the ESM output here. CommonJS assignment timing is covered in extras.
+				{FileName: "test.js", TSConfig: esm, Code: `import defaultExport from './foo.js';
 export {named} from './foo.js?query';
 export default defaultExport;`,
 					// Keep the dependency requests in their original order.

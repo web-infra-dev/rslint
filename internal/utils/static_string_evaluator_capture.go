@@ -113,6 +113,7 @@ func (e *StaticStringEvaluator) useReferenceFacts(source *StaticStringEvaluator)
 	e.escapeFacts = source.escapeFacts
 	e.arrayPrototypeMutated = source.arrayPrototypeMutated
 	e.stringPrototypeMutated = source.stringPrototypeMutated
+	e.objectPrototypeMutated = source.objectPrototypeMutated
 	e.referenceFlagsComputed = true
 }
 

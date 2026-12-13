@@ -9,9 +9,9 @@
 //   - the first node inside a `try` block (or inside the `catch` block of a
 //     `try` that has a `finally`) that could throw forks to the handler, so an
 //     assignment later in the block is bypassed on the throwing path;
-//   - a `finally` block is laid out twice, once for normal completion and once
-//     for the path that leaves the `try` statement through `return`, `throw`,
-//     or a suspended `yield`; `break` and `continue` do not take that path;
+//   - a `finally` block has one body. Normal and abrupt callers resume at
+//     distinct destinations if that body falls through. ESLint's path view
+//     observes the abrupt segment when both callers are present;
 //   - `&&`, `||`, `??`, `?:`, optional chains, and destructuring defaults fork
 //     around the operand they may skip;
 //   - the code after a `return`, `throw`, `break`, or `continue` is laid out in
@@ -21,19 +21,23 @@
 // The graph carries no meaning of its own beyond that shape. A consumer names
 // an event type and supplies Hooks; the builder calls them where a reference is
 // read and where one is written, in evaluation order, and the consumer records
-// whatever it needs into the current block. Analysis is then a plain dataflow
-// over Graph.Blocks.
+// whatever it needs into the current block. Dataflow consumers follow Graph.Blocks
+// and the shared bodies in Graph.Finalizers.
 package cfg
 
 import (
+	"iter"
+
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
 // Block is one basic block: the events its consumer recorded, in evaluation
 // order, and the blocks led to from it.
 //
-// Successors spans the whole graph, unreachable blocks included, so a walk that
-// only wants the code that runs skips the blocks whose Reachable is false.
+// Successors includes unreachable blocks. At a call to a shared finalizer it
+// lists where that caller resumes after the body completes normally. See
+// Graph.Finalizers for the body and its call sites.
 type Block[E any] struct {
 	Events     []E
 	Successors []*Block[E]
@@ -54,7 +58,7 @@ type Block[E any] struct {
 	final        bool
 	thrown       bool
 	superCalled  bool
-	thrownMask   uint64
+	forkedTo     *Block[E]
 	cycleBarrier []bool
 	successors   [2]*Block[E]
 }
@@ -78,8 +82,8 @@ func (blk *Block[E]) Index() int {
 // where an uncaught throw leaves the root. A block can be in both sets when a
 // yield gives the caller both ways to terminate the generator. Keeping the two
 // sets separate lets consumers mirror analyses, such as ESLint code paths,
-// that deliberately exclude thrown exits. Different abrupt completions can
-// also share one block after a finally clause, placing that block in both sets.
+// that deliberately exclude thrown exits. AnalyzePaths can also group
+// return and throw segments in the ESLint view of a finally clause.
 //
 // EndReachable reports whether control can run off the end of the root — the
 // question ESLint answers with `isAnySegmentReachable(codePath.currentSegments)`
@@ -90,6 +94,41 @@ type Graph[E any] struct {
 	FinalBlocks  []*Block[E]
 	ThrownBlocks []*Block[E]
 	EndReachable bool
+	// Finalizers contains shared bodies, innermost first. Single-caller
+	// finalizers are inline and need no extra representation.
+	Finalizers []Finalizer[E]
+}
+
+// Finalizer associates the call sites of a cleanup with its shared body.
+// A return, throw or jump inside the body bypasses End and overrides the
+// pending completion.
+type Finalizer[E any] struct {
+	Entry, End                         *Block[E]
+	normal, returned, thrown, implicit *Block[E]
+	jumps                              []pendingJump[E]
+	limit                              int
+}
+
+// Callers returns the sites that invoke this body. Each site's successors
+// describe its own continuation when the body reaches End.
+func (f Finalizer[E]) Callers() iter.Seq[*Block[E]] {
+	return func(yield func(*Block[E]) bool) {
+		for _, site := range [...]*Block[E]{f.normal, f.returned, f.thrown, f.implicit} {
+			if site != nil && !yield(site) {
+				return
+			}
+		}
+		for _, jump := range f.jumps {
+			if !yield(jump.site) {
+				return
+			}
+		}
+	}
+}
+
+// Contains reports whether a block belongs to this body or one nested in it.
+func (f Finalizer[E]) Contains(block *Block[E]) bool {
+	return f.Entry.Index() <= block.Index() && block.Index() < f.limit
 }
 
 // Hooks are the points where a consumer turns a position in the walk into an
@@ -122,24 +161,27 @@ const (
 
 // tryFrame tracks one enclosing `try` statement while its blocks are built.
 type tryFrame[E any] struct {
-	position       tryPosition
-	hasFinally     bool
-	catchEntry     *Block[E]
-	finallyEntry   *Block[E]
-	thrownForked   bool
-	thrownAny      bool
-	implicit       []*Block[E]
-	returnedAny    bool
-	pendingJumps   []pendingJump[E]
-	finallyID      int
-	hasCaller               bool
-	pendingContinuations    []finallyContinuation[E]
-	pendingContinuationSeen map[finallyContinuation[E]]struct{}
-}
+	position     tryPosition
+	hasFinally   bool
+	catchEntry   *Block[E]
+	finallyEntry *Block[E]
+	returnEntry  *Block[E]
+	thrownForked bool
+	thrownAny    bool
+	catchBinding utils.BindingFacts
+	catchName    *ast.Node
+	implicit     *Block[E]
+	pendingJumps []pendingJump[E]
+	finallyID    int
+	callers      []int
 
-type finallyContinuation[E any] struct {
-	nextCallID int
-	dest       *Block[E]
+	// The enclosing frames are stable while this frame is on the stack.
+	// Reuse their continuations across sibling try statements.
+	throwCached  bool
+	throwCallID  int
+	throwDest    *Block[E]
+	returnCached bool
+	returnCallID int
 }
 
 // jumpTarget is one `break`/`continue` destination. continueTo is nil for
@@ -165,6 +207,7 @@ type jumpTarget[E any] struct {
 }
 
 type pendingJump[E any] struct {
+	site        *Block[E]
 	destination *Block[E]
 	tryDepth    int
 }
@@ -185,43 +228,44 @@ type finallyRegion[E any] struct {
 	endBlock *Block[E]
 }
 
-type catchFinallyTracker[E any] struct {
-	safeWrite        func(*ast.Node) bool
-	onCall           func(b *Builder[E], callID int)
-	regions          []finallyRegion[E]
-	calls            []finallyCall[E]
-	callUsed         []bool
-	callIndex        map[finallyCall[E]]int
-	blockOwner       []int
-	frameByID        []*tryFrame[E]
-	currentFinally   int
-	activeFrame      *tryFrame[E]
-	throwCallCached  bool
-	throwCallID      int
-	throwCatchDest   *Block[E]
-	returnCallCached bool
-	returnCallID     int
+// A call ID uniquely identifies a finally region and its continuation.
+// Intersect the facts from callers that will resume at the same destination.
+type finallyCallState struct {
+	used        bool
+	superCalled bool
 }
 
-func (cf *catchFinallyTracker[E]) invalidateTryStackCache() {
-	cf.throwCallCached = false
-	cf.returnCallCached = false
+type catchFinallyTracker[E any] struct {
+	onCall         func(b *Builder[E], callID int)
+	regions        []finallyRegion[E]
+	calls          []finallyCall[E]
+	callState      []finallyCallState
+	callIndex      map[finallyCall[E]]int
+	blockOwner     []int
+	frameByID      []*tryFrame[E]
+	currentFinally int
+	activeFrame    *tryFrame[E]
 }
 
 // Builder lays out a graph. Consumers only see it through their Hooks, where
 // Current and Emit are the operations that matter.
 type Builder[E any] struct {
-	hooks             Hooks[E]
-	branches          *BranchAnalysis
-	safeRead          func(*ast.Node) bool
-	catchFinally      *catchFinallyTracker[E]
-	inlineStatic      bool
-	inDerivedCtor     bool
-	lastSafePrimitive bool
-	withDepth         int
-	typeDepth         int
-	throwPoints       int
-	usingTryDepths    []int
+	dataflow            *DataflowOptions
+	safeRead, safeWrite func(*ast.Node) bool
+	hooks               Hooks[E]
+	branches            *BranchAnalysis
+	catchFinally        *catchFinallyTracker[E]
+	inlineStatic        bool
+	emit                EmitOptions
+	inDerivedCtor       bool
+	asyncGenerator      bool
+	lastValue           expressionValue
+	lastElements        expressionValue // Valid immediately after evaluating an array literal.
+	skippedDefaults     map[*ast.Node]bool
+	withDepth           int
+	typeDepth           int
+	throwPoints         int
+	usingTryDepths      []int
 
 	blocks      []*Block[E]
 	blockCount  int
@@ -230,14 +274,51 @@ type Builder[E any] struct {
 	thrown      []*Block[E]
 	blockChunks []*blockChunk[E]
 
-	jumps      []jumpTarget[E]
-	tryStack   []*tryFrame[E]
-	chainJoins []*Block[E]
+	jumps       []jumpTarget[E]
+	tryStack    []*tryFrame[E]
+	openCatches int
+	chainJoins  []*Block[E]
+	finalizers  []Finalizer[E]
 }
 
 // Build lays out the control-flow graph of one code path root.
 func Build[E any](root *ast.Node, hooks Hooks[E]) *Graph[E] {
 	return newBuilder(hooks, nil).build(root)
+}
+
+// EmitOptions describes the emitted operations shared by runtime analyses.
+// A nil SafeJSXLookup keeps the possible throw before the JSX arguments.
+type EmitOptions struct {
+	AssignClassFields bool
+	LegacyDecorators  bool
+	AutomaticJSX      bool
+	SafeJSXLookup     func(opening *ast.Node) bool
+}
+
+// DataflowOptions supplies runtime settings and facts about local accesses.
+// Reading a binding safely does not imply that coercing its value is safe.
+type DataflowOptions struct {
+	Emit                          EmitOptions
+	SafeGlobalRead                func(*ast.Node) bool
+	SafeCatchRead, SafeCatchWrite func(*ast.Node) bool
+	Values                        *utils.StaticStringEvaluator
+}
+
+// DataflowGraph keeps separate continuations for all exits through a
+// finally, including jumps, which ESLint segments route directly.
+type DataflowGraph[E any] struct {
+	Blocks     []*Block[E]
+	Finalizers []Finalizer[E]
+}
+
+// BuildDataflow builds an event graph for forward flow analysis. Use
+// Build for ESLint code-path queries.
+func BuildDataflow[E any](root *ast.Node, hooks Hooks[E], options DataflowOptions) DataflowGraph[E] {
+	b := newBuilder(hooks, nil)
+	b.dataflow = &options
+	b.emit = options.Emit
+	graph := b.build(root)
+	return DataflowGraph[E]{Blocks: graph.Blocks, Finalizers: graph.Finalizers}
 }
 
 func (b *Builder[E]) build(root *ast.Node) *Graph[E] {
@@ -257,6 +338,7 @@ func (b *Builder[E]) build(root *ast.Node) *Graph[E] {
 		FinalBlocks:  b.finals,
 		ThrownBlocks: b.thrown,
 		EndReachable: endReachable,
+		Finalizers:   b.finalizers,
 	}
 }
 
@@ -283,6 +365,7 @@ func (b *Builder[E]) visitRoot(root *ast.Node) {
 		b.expr(root.AsPropertyDeclaration().Initializer)
 
 	default:
+		b.asyncGenerator = ast.GetFunctionFlags(root) == ast.FunctionFlagsAsyncGenerator
 		for _, parameter := range root.Parameters() {
 			b.parameter(parameter)
 		}
@@ -305,9 +388,11 @@ func (b *Builder[E]) visitType(node *ast.Node) {
 	if node == nil || b.branches != nil {
 		return
 	}
+	value, elements := b.lastValue, b.lastElements
 	b.typeDepth++
 	b.expr(node)
 	b.typeDepth--
+	b.lastValue, b.lastElements = value, elements
 }
 
 // parameter models a parameter binding: its default value is skipped when an
@@ -382,14 +467,7 @@ func (b *Builder[E]) linkWithCycleBarrier(from, to *Block[E], barrier bool) int 
 		return -1
 	}
 	if from.Reachable {
-		if !to.hasIncoming {
-			to.thrownMask = from.thrownMask
-			to.superCalled = from.superCalled
-		} else {
-			to.thrownMask &= from.thrownMask
-			to.superCalled = to.superCalled && from.superCalled
-		}
-		to.hasIncoming = true
+		b.markBlockReachable(to, from.forkedTo, from.superCalled)
 	}
 	if b.branches != nil {
 		// Branch analysis reads reachability while laying out the graph and
@@ -458,14 +536,7 @@ func (b *Builder[E]) makeUnreachable() {
 // which is the order ESLint traverses one in.
 func (b *Builder[E]) enterDisconnected(blk *Block[E]) {
 	if b.cur.Reachable {
-		if !blk.hasIncoming {
-			blk.thrownMask = b.cur.thrownMask
-			blk.superCalled = b.cur.superCalled
-		} else {
-			blk.thrownMask &= b.cur.thrownMask
-			blk.superCalled = blk.superCalled && b.cur.superCalled
-		}
-		blk.hasIncoming = true
+		b.markBlockReachable(blk, b.cur.forkedTo, b.cur.superCalled)
 	}
 	b.enter(blk)
 }
@@ -528,12 +599,9 @@ func (b *Builder[E]) returnFrame() int {
 	return -1
 }
 
-// firstThrowableFork forks to the enclosing handler the first time a node that
-// could throw completes on the current path inside a `try` block (or inside the
-// `catch` block of a `try` that has a `finally`). Per-block `thrownMask` bits
-// propagate by intersection across CFG edges so straight-line code forks once
-// (O(1) blocks) while sibling branches that have not yet thrown each get their
-// own exception edge to the handler.
+// Track the handler already reached by an implicit throw on this path.
+// At a join, a fork can only be skipped if all predecessors reached the
+// same handler. Handler identity is independent of try nesting depth.
 func (b *Builder[E]) needsThrowableFork() bool {
 	if !b.cur.Reachable || b.typeDepth > 0 {
 		return false
@@ -543,22 +611,13 @@ func (b *Builder[E]) needsThrowableFork() bool {
 		return false
 	}
 	f := b.tryStack[i]
-	if b.catchFinally != nil {
-		if f.position == posTry && f.catchEntry != nil {
-			if i < 64 {
-				return b.cur.thrownMask&(uint64(1)<<i) == 0
-			}
-			return !f.thrownForked
-		}
+	if b.catchFinally != nil && (f.position != posTry || f.catchEntry == nil) {
 		return true
 	}
-	if f.position == posCatch && f.hasFinally && b.branches == nil {
-		return !f.thrownForked
+	if f.position == posCatch && b.branches == nil {
+		return f.implicit == nil
 	}
-	if i < 64 {
-		return b.cur.thrownMask&(uint64(1)<<i) == 0
-	}
-	return !f.thrownForked
+	return b.cur.forkedTo != throwTarget(f)
 }
 
 func (b *Builder[E]) firstThrowableFork() {
@@ -575,37 +634,28 @@ func (b *Builder[E]) firstThrowableFork() {
 		b.emitCatchThrow()
 		return
 	}
-	if b.catchFinally == nil && f.position == posCatch && f.hasFinally && b.branches == nil {
-		if f.thrownForked {
-			return
+	if f.position == posCatch && b.branches == nil {
+		// Defer routing until we know whether the catch can fall
+		// through into the ordinary cleanup segment.
+		if f.implicit == nil {
+			f.implicit = b.cur
+			next := b.newBlock()
+			b.link(b.cur, next)
+			b.enter(next)
 		}
-		// ESLint merges an implicit exception from a catch body into the
-		// catch's ordinary finally continuation once per catch clause.
-		f.thrownForked = true
-		f.implicit = append(f.implicit, b.cur)
-		next := b.newBlock()
-		b.link(b.cur, next)
-		b.enter(next)
 		return
 	}
-	if i < 64 {
-		if b.cur.thrownMask&(uint64(1)<<i) != 0 {
-			return
-		}
-	} else if f.thrownForked {
+	target := throwTarget(f)
+	if b.cur.forkedTo == target {
 		return
 	}
 	f.thrownAny = true
-	target := throwTarget(f)
+	f.catchBinding = utils.BindingFacts{}
 	b.link(b.cur, target)
 	next := b.newBlock()
 	b.link(b.cur, next)
 	b.enter(next)
-	if i < 64 {
-		next.thrownMask |= uint64(1) << i
-	} else {
-		f.thrownForked = true
-	}
+	next.forkedTo = target
 }
 
 func (b *Builder[E]) needsCatchThrow() bool {
@@ -617,44 +667,22 @@ func (b *Builder[E]) emitCatchThrow() {
 		return
 	}
 	b.throwPoints++
-	if callID, _ := b.currentThrowCall(); callID >= 0 {
+	if callID, _ := b.throwCallAt(len(b.tryStack)); callID >= 0 {
 		b.emitCall(callID)
 	}
 }
 
-func (f *tryFrame[E]) addPendingContinuation(nextCallID int, dest *Block[E]) {
-	key := finallyContinuation[E]{nextCallID: nextCallID, dest: dest}
-	if f.pendingContinuationSeen != nil {
-		if _, seen := f.pendingContinuationSeen[key]; seen {
-			return
-		}
-		f.pendingContinuationSeen[key] = struct{}{}
-	} else {
-		for _, existing := range f.pendingContinuations {
-			if existing == key {
-				return
-			}
-		}
-		if len(f.pendingContinuations) >= 8 {
-			f.pendingContinuationSeen = make(map[finallyContinuation[E]]struct{}, len(f.pendingContinuations)+1)
-			for _, existing := range f.pendingContinuations {
-				f.pendingContinuationSeen[existing] = struct{}{}
-			}
-			f.pendingContinuationSeen[key] = struct{}{}
-		}
-	}
-	f.pendingContinuations = append(f.pendingContinuations, key)
-}
-
-func (b *Builder[E]) markBlockReachable(to *Block[E], thrownMask uint64, superCalled bool) {
+func (b *Builder[E]) markBlockReachable(to, forkedTo *Block[E], superCalled bool) {
 	if to == nil {
 		return
 	}
 	if !to.hasIncoming {
-		to.thrownMask = thrownMask
+		to.forkedTo = forkedTo
 		to.superCalled = superCalled
 	} else {
-		to.thrownMask &= thrownMask
+		if to.forkedTo != forkedTo {
+			to.forkedTo = nil
+		}
 		to.superCalled = to.superCalled && superCalled
 	}
 	to.hasIncoming = true
@@ -672,23 +700,21 @@ func (b *Builder[E]) internCall(finallyID, nextCallID int, dest *Block[E]) int {
 	}
 	id := len(cf.calls)
 	cf.calls = append(cf.calls, key)
-	cf.callUsed = append(cf.callUsed, false)
+	cf.callState = append(cf.callState, finallyCallState{})
 	cf.callIndex[key] = id
 	return id
 }
 
-func (b *Builder[E]) recordCallCaller(callID int) {
+func (b *Builder[E]) recordCaller(callID int, superCalled bool) {
 	cf := b.catchFinally
-	if cf == nil || callID < 0 || cf.callUsed[callID] {
+	state := &cf.callState[callID]
+	if state.used {
+		state.superCalled = state.superCalled && superCalled
 		return
 	}
-	cf.callUsed[callID] = true
-	c := cf.calls[callID]
-	f := cf.frameByID[c.finallyID]
-	f.hasCaller = true
-	if c.nextCallID >= 0 || c.dest != nil {
-		f.addPendingContinuation(c.nextCallID, c.dest)
-	}
+	state.used, state.superCalled = true, superCalled
+	frame := cf.frameByID[cf.calls[callID].finallyID]
+	frame.callers = append(frame.callers, callID)
 }
 
 func (b *Builder[E]) emitCall(callID int) {
@@ -696,70 +722,45 @@ func (b *Builder[E]) emitCall(callID int) {
 	if cf == nil || callID < 0 || !b.cur.Reachable {
 		return
 	}
-	b.recordCallCaller(callID)
+	b.recordCaller(callID, b.cur.superCalled)
 	cf.onCall(b, callID)
 }
 
-// buildThrowCallAt constructs the composed `finally` call chain for an
-// exception raised at try-stack depth `depth`, stopping at the first enclosing
-// `try` with a `catch` clause (`catchDest`) or the function root (`nil`).
-func (b *Builder[E]) buildThrowCallAt(depth int) (int, *Block[E]) {
-	if depth > len(b.tryStack) {
-		depth = len(b.tryStack)
+// throwCallAt returns either a finally chain or a direct catch destination.
+// A try's own handler takes precedence until we enter the catch clause.
+// Only the route out of the frame is cached, so switching clauses cannot
+// leave a stale catch destination.
+func (b *Builder[E]) throwCallAt(depth int) (int, *Block[E]) {
+	if depth == 0 {
+		return -1, nil
 	}
-	var catchDest *Block[E]
-	var crossed []int
-	for i := depth - 1; i >= 0; i-- {
-		f := b.tryStack[i]
-		if f.position == posTry {
-			if f.catchEntry != nil {
-				catchDest = f.catchEntry
-				break
-			}
-			if f.hasFinally {
-				crossed = append(crossed, f.finallyID)
-			}
-		} else if f.position == posCatch && f.hasFinally {
-			crossed = append(crossed, f.finallyID)
-		}
+	f := b.tryStack[depth-1]
+	if f.position == posTry && f.catchEntry != nil {
+		return -1, f.catchEntry
 	}
-	callID := -1
-	for k := len(crossed) - 1; k >= 0; k-- {
-		if callID < 0 {
-			callID = b.internCall(crossed[k], -1, catchDest)
-		} else {
-			callID = b.internCall(crossed[k], callID, nil)
-		}
-	}
-	return callID, catchDest
-}
-
-func (b *Builder[E]) currentThrowCall() (int, *Block[E]) {
-	cf := b.catchFinally
-	if cf.throwCallCached {
-		return cf.throwCallID, cf.throwCatchDest
-	}
-	callID, catchDest := b.buildThrowCallAt(len(b.tryStack))
-	cf.throwCallCached = true
-	cf.throwCallID = callID
-	cf.throwCatchDest = catchDest
-	return callID, catchDest
-}
-
-func (b *Builder[E]) currentReturnCall() int {
-	cf := b.catchFinally
-	if cf.returnCallCached {
-		return cf.returnCallID
-	}
-	callID := -1
-	for _, f := range b.tryStack {
+	if !f.throwCached {
+		id, dest := b.throwCallAt(depth - 1)
 		if f.hasFinally {
-			callID = b.internCall(f.finallyID, callID, nil)
+			id, dest = b.internCall(f.finallyID, id, dest), nil
 		}
+		f.throwCallID, f.throwDest, f.throwCached = id, dest, true
 	}
-	cf.returnCallCached = true
-	cf.returnCallID = callID
-	return callID
+	return f.throwCallID, f.throwDest
+}
+
+func (b *Builder[E]) returnCallAt(depth int) int {
+	if depth == 0 {
+		return -1
+	}
+	f := b.tryStack[depth-1]
+	if !f.returnCached {
+		id := b.returnCallAt(depth - 1)
+		if f.hasFinally {
+			id = b.internCall(f.finallyID, id, nil)
+		}
+		f.returnCallID, f.returnCached = id, true
+	}
+	return f.returnCallID
 }
 
 func (b *Builder[E]) recordThrow() {

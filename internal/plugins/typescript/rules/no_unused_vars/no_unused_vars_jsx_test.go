@@ -18,13 +18,13 @@ import (
 func TestNoUnusedVarsJsxFactory(t *testing.T) {
 	root := fixtures.GetRootDir()
 	const (
-		reactJSXDevConfig          = "tsconfig.react-jsxdev.json"
+		reactJSXDevConfig             = "tsconfig.react-jsxdev.json"
 		preserveImportSourceConfig    = "tsconfig.preserve-import-source.json"
 		reactNativeImportSourceConfig = "tsconfig.react-native-import-source.json"
 		reactJSXStaleFactoryConfig    = "tsconfig.react-jsx-stale-factory.json"
-		reactJSXLegacyModuleConfig = "tsconfig.react-jsx-legacy-module.json"
-		reactLegacyModuleConfig    = "tsconfig.react-legacy-module.json"
-		preserveLegacyModuleConfig = "tsconfig.preserve-legacy-module.json"
+		reactJSXLegacyModuleConfig    = "tsconfig.react-jsx-legacy-module.json"
+		reactLegacyModuleConfig       = "tsconfig.react-legacy-module.json"
+		preserveLegacyModuleConfig    = "tsconfig.preserve-legacy-module.json"
 	)
 	root.FS = utils.NewOverlayVFS(root.FS, map[string]string{
 		tspath.ResolvePath(root.Dir, reactJSXDevConfig): `{
@@ -70,6 +70,11 @@ declare global {
 	})
 
 	valid := []rule_tester.ValidTestCase{
+		{
+			Code:     "import type {h} from './ui';\nconst h = () => null;\nexport const view = <box />;",
+			Tsx:      true,
+			Settings: map[string]any{"react": map[string]any{"pragma": "h"}},
+		},
 		// classic react runtime: TS resolves JSX to React.createElement.
 		{
 			Code:     "import React from 'react';\nexport const A = () => <div />;\n",
@@ -570,6 +575,21 @@ export namespace Outer {
 					}},
 				},
 			},
+		},
+		// The lint factory name is type-only but this module also provides global JSX types.
+		{
+			Code:     "import type * as h from './legacy-jsx.js';\nexport const view = <box />;\n",
+			Tsx:      true,
+			TSConfig: "tsconfig.preserve-no-types.json",
+			Settings: map[string]any{"react": map[string]any{"pragma": "h"}},
+			Options:  map[string]any{"enableAutofixRemoval": map[string]any{"imports": true}},
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "unusedVar", Line: 1, Column: 18,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: "removeUnusedImportDeclaration",
+					Output:    "export const view = <box />;\n",
+				}},
+			}},
 		},
 		// Under bare `jsx: "preserve"` + `settings.react.runtime: "automatic"`, unrelated unused
 		// imports still autofix cleanly while keeping the withheld `React` binding intact.

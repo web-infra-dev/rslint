@@ -4,6 +4,7 @@ import (
 	"slices"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
 func (b *Builder[E]) statements(list *ast.NodeList) {
@@ -61,12 +62,19 @@ func (b *Builder[E]) statement(node *ast.Node) {
 		b.labeledStatement(node)
 
 	case ast.KindReturnStatement:
-		b.expr(node.AsReturnStatement().Expression)
+		value := node.AsReturnStatement().Expression
+		b.expr(value)
+		// Async generators await a return value before leaving this
+		// statement, so rejection can still enter the current catch.
+		if b.asyncGenerator && value != nil && !b.safeToAwait(value) {
+			b.possibleExpressionThrow(value)
+		}
 		b.makeReturn()
 
 	case ast.KindThrowStatement:
-		b.expr(node.AsThrowStatement().Expression)
-		b.makeThrow()
+		source := node.AsThrowStatement().Expression
+		b.expr(source)
+		b.makeThrow(source)
 
 	case ast.KindBreakStatement:
 		b.makeBreak(node.AsBreakStatement().Label)
@@ -79,7 +87,7 @@ func (b *Builder[E]) statement(node *ast.Node) {
 		b.expr(with.Expression)
 		if b.branches == nil {
 			// `with (x)` calls `ToObject(x)`, which throws on `null`/`undefined`.
-			if b.safeRead != nil {
+			if b.safeRead != nil && (b.dataflow == nil || b.lastValue&nullishValue != 0) {
 				b.firstThrowableFork()
 			}
 			b.emitCatchThrow()
@@ -153,33 +161,28 @@ func (b *Builder[E]) variableDeclaration(node *ast.Node) {
 	if name != nil && (name.Kind == ast.KindObjectBindingPattern || name.Kind == ast.KindArrayBindingPattern) {
 		// Run-time evaluation order: the initializer produces the value
 		// first, then the pattern binds element by element.
-		b.expr(decl.Initializer)
-		if b.branches != nil || b.safeRead != nil {
-			b.firstThrowableFork()
-		}
-		b.emitCatchThrow()
-		b.patternBind(name)
+		b.destructure(name, decl.Initializer)
 		return
 	}
 	if decl.Initializer == nil {
 		// `let x;` stores no value.
-		b.patternReads(name)
+		b.patternTarget(name, true)
 		return
 	}
-	b.patternReads(name)
+	ref := b.patternTarget(name, true)
 	b.expr(decl.Initializer)
 	if name != nil && name.Kind == ast.KindIdentifier {
 		if decl.Parent != nil && decl.Parent.Flags&ast.NodeFlagsBlockScoped == 0 {
 			// `var x = init` inside `with (obj)` or at top level of a non-module
 			// script can invoke a setter or fail on a non-writable global property.
-			if b.needsCatchThrow() && (b.withDepth > 0 || b.catchFinally.safeWrite == nil || !b.catchFinally.safeWrite(name)) {
+			if b.needsCatchThrow() && (b.withDepth > 0 || b.safeWrite == nil || !b.safeWrite(name)) {
 				b.emitCatchThrow()
 			}
 		}
 		b.write(name)
 		return
 	}
-	b.patternWrites(name)
+	b.patternWrites(ref)
 }
 
 func (b *Builder[E]) ifStatement(node *ast.Node) {
@@ -248,7 +251,7 @@ func (b *Builder[E]) doStatement(node *ast.Node) {
 	b.popJump()
 
 	b.enter(test)
-	if b.branches != nil {
+	if b.branches != nil || b.dataflow != nil {
 		b.condition(stmt.Expression, body, after)
 		b.enter(after)
 		return
@@ -306,15 +309,15 @@ func (b *Builder[E]) forStatement(node *ast.Node) {
 	}
 	b.condition(stmt.Condition, body, falseEntry)
 
-	// The incrementor runs after the body and is laid out before it, so a body
-	// that always leaves abruptly does not make it unreachable and lose the
-	// fork a throwable node in it makes.
 	update := test
 	if stmt.Incrementor != nil {
 		update = b.newBlock()
-		b.enterDisconnected(update)
-		b.expr(stmt.Incrementor)
-		b.link(b.cur, test)
+		// ESLint's syntax traversal visits the update before the body.
+		if b.catchFinally == nil {
+			b.enterDisconnected(update)
+			b.expr(stmt.Incrementor)
+			b.link(b.cur, test)
+		}
 	}
 
 	b.pushJumpWithUsing(node, after, update, node, savedUsing, len(b.usingTryDepths))
@@ -324,6 +327,13 @@ func (b *Builder[E]) forStatement(node *ast.Node) {
 	b.link(b.cur, update)
 	b.popJump()
 
+	// Liveness needs the actual incoming edges, including continues that a
+	// finally block may have replaced with a different completion.
+	if stmt.Incrementor != nil && b.catchFinally != nil {
+		b.enter(update)
+		b.expr(stmt.Incrementor)
+		b.link(b.cur, test)
+	}
 	b.enter(after)
 	if len(b.usingTryDepths) > savedUsing {
 		b.emitCatchThrow()
@@ -334,11 +344,26 @@ func (b *Builder[E]) forStatement(node *ast.Node) {
 func (b *Builder[E]) forInOfStatement(node *ast.Node) {
 	stmt := node.AsForInOrOfStatement()
 	b.expr(stmt.Expression)
-	if (b.branches != nil && node.Kind == ast.KindForOfStatement) ||
-		(b.safeRead != nil && b.branches == nil) {
-		// `for..of` invokes `[Symbol.iterator]` and `for..in` enumerates keys
-		// (which can invoke a Proxy's `ownKeys` / descriptor traps).
-		b.firstThrowableFork()
+	element := unknownValue
+	if node.Kind == ast.KindForInStatement || b.lastValue == stringValue {
+		element = stringValue
+	} else if ast.IsArrayLiteralExpression(ast.SkipOuterExpressions(stmt.Expression, ast.OEKAll)) {
+		element = b.lastElements
+	}
+	if b.branches != nil {
+		if node.Kind == ast.KindForOfStatement {
+			b.firstThrowableFork()
+		}
+	} else if b.safeRead != nil {
+		// for-in enumerates keys, while for-of calls an iterator.
+		// Safe identifier lookup says nothing about either operation.
+		mayThrow := b.lastValue&customPrototype != 0
+		if node.Kind == ast.KindForOfStatement {
+			mayThrow = !b.intrinsicIterable(b.lastValue) || stmt.AwaitModifier != nil && !element.safePrimitive()
+		}
+		if b.catchFinally != nil || mayThrow {
+			b.firstThrowableFork()
+		}
 	}
 	b.emitCatchThrow()
 
@@ -357,6 +382,18 @@ func (b *Builder[E]) forInOfStatement(node *ast.Node) {
 	b.pushJump(node, after, head, node)
 	b.enter(body)
 	savedBodyUsing := len(b.usingTryDepths)
+	bindIteration := func(target *ast.Node) {
+		if b.safeRead != nil && b.catchFinally == nil && b.branches == nil &&
+			(ast.IsBindingPattern(target) || isDestructuringTarget(target)) {
+			var source *ast.Node
+			if node.Kind == ast.KindForOfStatement {
+				source = stmt.Expression
+			}
+			b.bindDestructured(target, b.bindingFacts(target, element, source, true))
+		} else {
+			b.patternBind(target)
+		}
+	}
 	if stmt.Initializer != nil {
 		// The loop variable takes its value from the iteration, so it binds
 		// with no expression of its own; its computed keys and destructuring
@@ -367,7 +404,7 @@ func (b *Builder[E]) forInOfStatement(node *ast.Node) {
 				(ast.IsVarUsing(stmt.Initializer) || ast.IsVarAwaitUsing(stmt.Initializer))
 			if declList != nil && declList.Declarations != nil {
 				for _, decl := range declList.Declarations.Nodes {
-					b.patternBind(decl.Name())
+					bindIteration(decl.Name())
 					if isUsing {
 						if b.branches != nil || b.safeRead != nil {
 							b.firstThrowableFork()
@@ -380,7 +417,7 @@ func (b *Builder[E]) forInOfStatement(node *ast.Node) {
 				}
 			}
 		} else {
-			b.patternBind(stmt.Initializer)
+			bindIteration(stmt.Initializer)
 		}
 	}
 	b.statement(stmt.Statement)
@@ -496,6 +533,9 @@ func (b *Builder[E]) tryStatement(node *ast.Node) {
 	hasCatch := stmt.CatchClause != nil
 	hasFinally := stmt.FinallyBlock != nil
 
+	// A nested handler shadows the outer fork only within this try.
+	// Every path leaving it still passed through the original fork.
+	inherited := b.cur.forkedTo
 	frame := &tryFrame[E]{position: posTry, hasFinally: hasFinally, finallyID: -1}
 	var prevCatchFrame *tryFrame[E]
 	if b.catchFinally != nil {
@@ -515,21 +555,27 @@ func (b *Builder[E]) tryStatement(node *ast.Node) {
 		}
 	}
 	if hasCatch {
+		b.openCatches++
 		frame.catchEntry = b.newBlock()
+		if decl := stmt.CatchClause.AsCatchClause().VariableDeclaration; decl != nil {
+			frame.catchName = decl.Name()
+		}
 	}
 	if hasFinally && b.catchFinally == nil {
 		frame.finallyEntry = b.newBlock()
+		frame.returnEntry = b.newBlock()
 	}
-	preTrySuperCalled := b.cur.superCalled
-	depth := len(b.tryStack)
 	b.tryStack = append(b.tryStack, frame)
-	if b.catchFinally != nil {
-		b.catchFinally.invalidateTryStackCache()
-	}
-	if depth < 64 {
-		b.cur.thrownMask &^= uint64(1) << depth
-	}
 
+	// The try block has its own throw target. In the catch body
+	// a new finally handles implicit throws, or the enclosing
+	// handler takes over again. The cleanup itself runs outside it.
+	previousRead, previousWrite := b.safeRead, b.safeWrite
+	if b.dataflow != nil {
+		// A safe lookup can still feed a throwing operation. Keep the
+		// operand checks active while using only global facts in a try.
+		b.safeRead, b.safeWrite = b.dataflow.SafeGlobalRead, nil
+	}
 	b.statement(stmt.TryBlock)
 
 	// The normal completion of a `try` statement carries on from the end of its
@@ -541,13 +587,13 @@ func (b *Builder[E]) tryStatement(node *ast.Node) {
 		// as past the statement.
 		b.link(b.cur, frame.catchEntry)
 		normalEnds = append(normalEnds, b.cur)
+		b.openCatches--
 		frame.position = posCatch
+		// Exceptions that entered this handler have been consumed. Only
+		// exceptions raised by the handler itself can leave through finally.
+		frame.thrownAny = false
 		frame.thrownForked = false
-		if depth < 64 {
-			frame.catchEntry.thrownMask &^= uint64(1) << depth
-		}
 		if b.catchFinally != nil {
-			b.catchFinally.invalidateTryStackCache()
 			if hasFinally {
 				b.catchFinally.activeFrame = frame
 			} else {
@@ -555,26 +601,27 @@ func (b *Builder[E]) tryStatement(node *ast.Node) {
 			}
 		}
 		b.enter(frame.catchEntry)
-		catchClause := stmt.CatchClause.AsCatchClause()
-		if catchClause.VariableDeclaration != nil {
-			catchName := catchClause.VariableDeclaration.Name()
-			if b.branches == nil && catchName != nil &&
-				(catchName.Kind == ast.KindObjectBindingPattern || catchName.Kind == ast.KindArrayBindingPattern) {
-				if b.safeRead != nil {
-					b.firstThrowableFork()
-				}
-				b.emitCatchThrow()
-			}
-			b.patternBind(catchName)
+		frame.catchEntry.forkedTo = inherited
+		if hasFinally && b.dataflow != nil {
+			b.safeRead, b.safeWrite = b.dataflow.SafeCatchRead, b.dataflow.SafeCatchWrite
+		} else {
+			b.safeRead, b.safeWrite = previousRead, previousWrite
 		}
-		b.statement(catchClause.Block)
+		if name := frame.catchName; name != nil {
+			if ast.IsBindingPattern(name) {
+				b.bindDestructured(name, frame.catchBinding)
+			} else {
+				b.patternBind(name)
+			}
+		}
+		b.statement(stmt.CatchClause.AsCatchClause().Block)
 	}
+	b.safeRead, b.safeWrite = previousRead, previousWrite
 	normalEnds = append(normalEnds, b.cur)
 
 	b.tryStack = b.tryStack[:len(b.tryStack)-1]
 	if b.catchFinally != nil {
 		b.catchFinally.activeFrame = prevCatchFrame
-		b.catchFinally.invalidateTryStackCache()
 	}
 
 	after := b.newBlock()
@@ -583,95 +630,163 @@ func (b *Builder[E]) tryStatement(node *ast.Node) {
 			b.link(end, after)
 		}
 		b.enter(after)
+		if inherited != nil {
+			after.forkedTo = inherited
+		}
 		return
 	}
 
 	if b.catchFinally != nil {
-		cf := b.catchFinally
-		normalCallID := b.internCall(frame.finallyID, -1, after)
-		for _, end := range normalEnds {
-			if end.Reachable {
-				b.cur = end
-				b.emitCall(normalCallID)
-			}
-		}
+		b.buildFinallyCalls(stmt.FinallyBlock, frame, normalEnds, after)
+	} else {
+		b.buildFinally(stmt.FinallyBlock, frame, normalEnds, after, inherited)
+	}
+	b.enter(after)
+}
 
-		// Single layout for `stmt.FinallyBlock`: all callers (normal, throw,
-		// return, break, continue, yield) invoke this region via `finallyCall`
-		// events rather than duplicating the CFG.
-		prevFinally := cf.currentFinally
-		cf.currentFinally = frame.finallyID
-		finallyEntry := b.newBlock()
-		finallyEntry.superCalled = preTrySuperCalled
-		if frame.hasCaller {
-			finallyEntry.hasIncoming = true
+// Write liveness records the continuation at the exact event that invokes
+// a cleanup, including throws in the middle of a basic block.
+func (b *Builder[E]) buildFinallyCalls(body *ast.Node, frame *tryFrame[E], normalEnds []*Block[E], after *Block[E]) {
+	cf := b.catchFinally
+	normalCallID := b.internCall(frame.finallyID, -1, after)
+	for _, end := range normalEnds {
+		if end.Reachable {
+			b.cur = end
+			b.emitCall(normalCallID)
 		}
-		b.enter(finallyEntry)
-		b.statement(stmt.FinallyBlock)
-		finallyEnd := b.cur
-		cf.currentFinally = prevFinally
-
-		cf.regions[frame.finallyID].entry = finallyEntry
-		cf.regions[frame.finallyID].endBlock = finallyEnd
-
-		if finallyEnd.Reachable {
-			for _, cont := range frame.pendingContinuations {
-				if cont.nextCallID >= 0 {
-					b.recordCallCaller(cont.nextCallID)
-				} else if cont.dest != nil {
-					b.markBlockReachable(cont.dest, finallyEnd.thrownMask, finallyEnd.superCalled)
-				}
-			}
-		}
-		b.enter(after)
-		return
 	}
 
+	prevFinally := cf.currentFinally
+	cf.currentFinally = frame.finallyID
+	finallyEntry := b.newBlock()
+	for _, id := range frame.callers {
+		b.markBlockReachable(finallyEntry, nil, cf.callState[id].superCalled)
+	}
+	b.enter(finallyEntry)
+	b.statement(body)
+	finallyEnd := b.cur
+	cf.currentFinally = prevFinally
+
+	cf.regions[frame.finallyID].entry = finallyEntry
+	cf.regions[frame.finallyID].endBlock = finallyEnd
+
+	if finallyEnd.Reachable {
+		for _, id := range frame.callers {
+			call := cf.calls[id]
+			// A successful super() is permanent. Keep each continuation's
+			// incoming fact, even if another caller threw before super().
+			initialized := cf.callState[id].superCalled || finallyEnd.superCalled
+			if call.nextCallID >= 0 {
+				b.recordCaller(call.nextCallID, initialized)
+			} else if call.dest != nil {
+				b.markBlockReachable(call.dest, finallyEnd.forkedTo, initialized)
+			}
+		}
+	}
+}
+
+// Ordinary graphs represent each completion by a call site. Reachability
+// analysis can use the same traversal without retaining the call sites.
+func (b *Builder[E]) buildFinally(body *ast.Node, frame *tryFrame[E], normalEnds []*Block[E], after, inherited *Block[E]) {
 	normalEntry := b.newBlock()
 	for _, end := range normalEnds {
 		b.link(end, normalEntry)
 	}
-	for _, source := range frame.implicit {
-		b.link(source, normalEntry)
+	// A throw from the catch can enter an outer handler before the
+	// remaining assignments run. Keep its input distinct even when
+	// ESLint observes the same segment for this and normal completion.
+	var f Finalizer[E]
+	if b.dataflow != nil {
+		f.jumps = frame.pendingJumps
 	}
-	b.enter(normalEntry)
-	b.statement(stmt.FinallyBlock)
-	b.link(b.cur, after)
-
+	if normalEntry.hasIncoming {
+		f.normal = normalEntry
+	}
+	if frame.implicit != nil {
+		switch {
+		case f.normal == nil:
+			frame.thrownAny = true
+			b.link(frame.implicit, frame.finallyEntry)
+		case b.dataflow != nil || b.throwFrame() >= 0:
+			f.implicit = b.newBlock()
+			b.link(frame.implicit, f.implicit)
+		default:
+			b.link(frame.implicit, normalEntry)
+		}
+	}
+	if frame.returnEntry.hasIncoming {
+		f.returned = frame.returnEntry
+	}
 	if frame.finallyEntry.hasIncoming {
-		// The `finally` block also runs on the path that leaves the statement
-		// abruptly, so it is laid out a second time.
-		b.enter(frame.finallyEntry)
-		b.statement(stmt.FinallyBlock)
-		if b.cur.Reachable {
-			for _, jump := range frame.pendingJumps {
-				b.reachJump(jump.destination, jump.tryDepth)
-			}
-			// A `return` inside this `try`/`catch` still needs to run every
-			// enclosing `finally` on its way out, not just this one — so this
-			// second copy's own abrupt exit must keep propagating outward.
-			if frame.returnedAny {
-				if i := b.returnFrame(); i >= 0 {
-					outer := b.tryStack[i]
-					outer.returnedAny = true
-					b.link(b.cur, outer.finallyEntry)
-				} else {
-					b.markFinal(b.cur)
-				}
-			}
-			if frame.thrownAny {
-				if i := b.throwFrame(); i >= 0 {
-					outer := b.tryStack[i]
-					outer.thrownAny = true
-					b.link(b.cur, throwTarget(outer))
-				} else {
-					b.markThrown(b.cur)
-				}
+		f.thrown = frame.finallyEntry
+	}
+	// Preserve the path a removed return would have taken.
+	if f.normal == nil && (f.thrown != nil || f.returned != nil) {
+		b.link(normalEntry, after)
+	}
+
+	// A single caller runs inline. Branch analysis only needs reachability
+	// during construction, so it uses the incoming block directly.
+	var entry *Block[E]
+	shared := false
+	for caller := range f.Callers() {
+		caller.Reachable = true
+		if entry == nil {
+			entry = caller
+			continue
+		}
+		if !shared && b.branches == nil {
+			first := entry
+			entry = b.newBlock()
+			b.markBlockReachable(entry, first.forkedTo, first.superCalled)
+			shared = true
+		}
+		b.markBlockReachable(entry, caller.forkedTo, caller.superCalled)
+	}
+	if entry == nil {
+		entry = normalEntry
+	}
+	entry.forkedTo = inherited
+	b.enter(entry)
+	b.statement(body)
+	end := b.cur
+	if shared {
+		f.Entry, f.End, f.limit = entry, end, b.blockCount
+		b.finalizers = append(b.finalizers, f)
+	}
+	if !entry.Reachable {
+		b.link(end, after)
+		return
+	}
+	if !end.Reachable {
+		return
+	}
+
+	for caller := range f.Callers() {
+		if shared {
+			caller.forkedTo = end.forkedTo
+			caller.superCalled = caller.superCalled || end.superCalled
+			b.cur = caller
+		} else {
+			b.cur = end
+		}
+		switch caller {
+		case f.normal:
+			b.link(b.cur, after)
+		case f.returned:
+			b.routeReturn()
+		case f.implicit, f.thrown:
+			if caller == f.implicit || frame.thrownAny {
+				b.routeThrow(unknownValue, nil)
 			}
 		}
 	}
-
-	b.enter(after)
+	for _, jump := range frame.pendingJumps {
+		if shared {
+			b.cur = jump.site
+		}
+		b.reachJump(jump.destination, jump.tryDepth)
+	}
 }
 
 func (b *Builder[E]) labeledStatement(node *ast.Node) {
@@ -734,7 +849,7 @@ func (b *Builder[E]) emitJumpUnwind(matchIndex int, isContinue bool) bool {
 	}
 	recordDisposal := func(td int) {
 		// Disposal at tryDepth `td` runs after all `finally` blocks at depth >= td.
-		callID, catchDest := b.buildThrowCallAt(td)
+		callID, catchDest := b.throwCallAt(td)
 		for i := td; i < len(b.tryStack); i++ {
 			if f := b.tryStack[i]; f.hasFinally {
 				if callID < 0 {
@@ -805,7 +920,7 @@ func (b *Builder[E]) makeBreak(label *ast.Node) {
 			if !b.emitJumpUnwind(i, false) {
 				b.link(b.cur, target.breakTo)
 			}
-		} else if b.branches != nil {
+		} else if b.branches != nil || b.dataflow != nil {
 			b.reachJump(target.breakTo, target.tryDepth)
 		} else {
 			b.link(b.cur, target.breakTo)
@@ -838,7 +953,7 @@ func (b *Builder[E]) makeContinue(label *ast.Node) {
 				if !b.emitJumpUnwind(i, true) {
 					b.link(b.cur, target.continueTo)
 				}
-			} else if b.branches != nil {
+			} else if b.branches != nil || b.dataflow != nil {
 				b.reachJump(target.continueTo, target.tryDepth)
 			} else {
 				b.link(b.cur, target.continueTo)
@@ -859,7 +974,7 @@ func (b *Builder[E]) makeReturn() {
 		return
 	}
 	if b.catchFinally != nil {
-		if callID := b.currentReturnCall(); callID >= 0 {
+		if callID := b.returnCallAt(len(b.tryStack)); callID >= 0 {
 			b.emitCall(callID)
 		} else {
 			b.markFinal(b.cur)
@@ -867,22 +982,30 @@ func (b *Builder[E]) makeReturn() {
 		b.makeUnreachable()
 		return
 	}
-	if i := b.returnFrame(); i >= 0 {
-		frame := b.tryStack[i]
-		frame.returnedAny = true
-		b.link(b.cur, frame.finallyEntry)
-	} else {
-		b.markFinal(b.cur)
-	}
+	b.routeReturn()
 	b.makeUnreachable()
 }
 
-func (b *Builder[E]) makeThrow() {
+func (b *Builder[E]) routeReturn() {
+	if i := b.returnFrame(); i >= 0 {
+		frame := b.tryStack[i]
+		b.link(b.cur, frame.returnEntry)
+	} else {
+		b.markFinal(b.cur)
+	}
+}
+
+func (b *Builder[E]) makeTypeError() {
+	b.lastValue = opaqueObjectOrSymbol
+	b.makeThrow(nil)
+}
+
+func (b *Builder[E]) makeThrow(source *ast.Node) {
 	if !b.cur.Reachable {
 		return
 	}
 	if b.catchFinally != nil {
-		callID, catchDest := b.currentThrowCall()
+		callID, catchDest := b.throwCallAt(len(b.tryStack))
 		if callID >= 0 {
 			b.emitCall(callID)
 		} else if catchDest != nil {
@@ -893,14 +1016,31 @@ func (b *Builder[E]) makeThrow() {
 		b.makeUnreachable()
 		return
 	}
+	b.routeThrow(b.lastValue, source)
+	b.makeUnreachable()
+}
+
+func (b *Builder[E]) routeThrow(value expressionValue, source *ast.Node) {
 	if i := b.throwFrame(); i >= 0 {
 		frame := b.tryStack[i]
+		// Check the binding before joining throws. Different literals
+		// can have the same value category but different nested elements.
+		if frame.position == posTry && frame.catchName != nil && ast.IsBindingPattern(frame.catchName) {
+			if !frame.thrownAny {
+				frame.catchBinding = b.bindingFacts(frame.catchName, value, source, false)
+			} else if frame.catchBinding.Safe {
+				next := b.bindingFacts(frame.catchName, value, source, false)
+				frame.catchBinding.Safe = next.Safe
+				for init, skipped := range frame.catchBinding.SkippedDefaults {
+					frame.catchBinding.SkippedDefaults[init] = skipped && next.SkippedDefaults[init]
+				}
+			}
+		}
 		frame.thrownAny = true
 		b.link(b.cur, throwTarget(frame))
 	} else {
 		b.markThrown(b.cur)
 	}
-	b.makeUnreachable()
 }
 
 // makeYield mirrors ESLint's handling of a suspended generator: the caller may
@@ -911,12 +1051,12 @@ func (b *Builder[E]) makeYield() {
 		return
 	}
 	if b.catchFinally != nil {
-		if callID := b.currentReturnCall(); callID >= 0 {
+		if callID := b.returnCallAt(len(b.tryStack)); callID >= 0 {
 			b.emitCall(callID)
 		} else {
 			b.markFinal(b.cur)
 		}
-		callID, catchDest := b.currentThrowCall()
+		callID, catchDest := b.throwCallAt(len(b.tryStack))
 		if callID >= 0 {
 			b.emitCall(callID)
 		} else if catchDest != nil {
@@ -931,14 +1071,14 @@ func (b *Builder[E]) makeYield() {
 	}
 	if i := b.returnFrame(); i >= 0 {
 		frame := b.tryStack[i]
-		frame.returnedAny = true
-		b.link(b.cur, frame.finallyEntry)
+		b.link(b.cur, frame.returnEntry)
 	} else {
 		b.markFinal(b.cur)
 	}
 	if i := b.throwFrame(); i >= 0 {
 		frame := b.tryStack[i]
 		frame.thrownAny = true
+		frame.catchBinding = utils.BindingFacts{}
 		b.link(b.cur, throwTarget(frame))
 	} else {
 		b.markThrown(b.cur)

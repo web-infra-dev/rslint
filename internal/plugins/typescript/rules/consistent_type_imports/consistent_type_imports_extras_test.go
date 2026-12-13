@@ -77,6 +77,11 @@ export namespace JSX {
 		},
 		// ---- Per-file `@jsx` / `@jsxFrag` pragmas and classic compiler options mark factory/fragment as value imports ----
 		{
+			Code:     "/** @jsx h */\nimport { h } from './ui'; export type H = typeof h; export const view = <box />;",
+			FileName: "test.tsx",
+			Settings: map[string]any{"react": map[string]any{"runtime": "automatic"}},
+		},
+		{
 			Code:     "/** @jsx h */\nimport { h } from 'preact'; export const C: h.FC = () => <div />;",
 			FileName: "test.tsx",
 			TSConfig: "tsconfig.react.json",

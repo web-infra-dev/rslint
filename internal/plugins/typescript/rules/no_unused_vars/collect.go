@@ -21,12 +21,13 @@ type classifiedReference struct {
 // logicalVariable groups all declarations of a single name within one lexical
 // scope, mirroring @typescript-eslint/scope-manager's Variable.
 type logicalVariable struct {
-	scope      *scope.Scope
-	name       string
-	defs       []*scope.Variable
-	refs       []classifiedReference
-	refCount   uint32
-	eslintUsed bool
+	scope         *scope.Scope
+	name          string
+	defs          []*scope.Variable
+	refs          []classifiedReference
+	refCount      uint32
+	eslintUsed    bool
+	keepJSXImport bool
 }
 
 type scopeParamBoundary struct {
@@ -50,7 +51,7 @@ type collectedVariables struct {
 	hasJSXFragment        bool
 }
 
-func (c *collectedVariables) mayBeCompilerJSXBinding(ctx rule.RuleContext, name string, isTypeOnly bool) bool {
+func (c *collectedVariables) mayBeCompilerJSXBinding(ctx rule.RuleContext, name string) bool {
 	file := ctx.SourceFile
 	if file == nil || file.LanguageVariant != core.LanguageVariantJSX {
 		return false
@@ -65,19 +66,18 @@ func (c *collectedVariables) mayBeCompilerJSXBinding(ctx rule.RuleContext, name 
 	if !c.hasJSX || c.compilerJSX.Automatic {
 		return false
 	}
-	if name == c.compilerJSX.Factory || (!isTypeOnly && !c.compilerJSX.FactoryKnown) {
+	// Scan for fragments only if their presence could change the result.
+	if c.compilerJSX.MayRequireBinding(name, false) {
 		return true
 	}
-	needFragment := (c.compilerJSX.Fragment != "" && name == c.compilerJSX.Fragment) ||
-		(!isTypeOnly && !c.compilerJSX.FragmentKnown)
-	if !needFragment {
+	if !c.compilerJSX.MayRequireBinding(name, true) {
 		return false
 	}
 	if !c.hasJSXFragmentChecked {
 		c.hasJSXFragmentChecked = true
 		c.hasJSXFragment = scopeanalysis.ContainsJSXFragment(file)
 	}
-	return c.compilerJSX.MayRequireBinding(name, isTypeOnly, true, c.hasJSXFragment)
+	return c.hasJSXFragment
 }
 
 func (c *collectedVariables) lookupByFirstDecl(firstDecl *scope.Variable) *logicalVariable {
@@ -416,20 +416,28 @@ func markVariableByNameFromScope(start *scope.Scope, name string, collected *col
 // as used. It returns the number of newly-marked bindings so the caller's
 // remaining counter stays exact.
 func markClassicJSXFactoryInScope(
+	ctx rule.RuleContext,
 	manager *scope.Manager,
 	node *ast.Node,
 	name string,
 	collected *collectedVariables,
-	preserveConstEnums bool,
+	jsx scopeanalysis.JSXRuntime,
 	hasNonGlobalScope bool,
 ) int {
 	marked := 0
-	resolved := scopeanalysis.WalkJSXFactoryBindings(manager, node, name, preserveConstEnums, func(decls []*scope.Variable, _ bool) {
+	resolved := scopeanalysis.WalkJSXFactoryBindings(manager, node, name, jsx.PreserveConstEnums, func(decls []*scope.Variable, _ bool) {
 		if len(decls) == 0 {
 			return
 		}
 		lv := collected.lookupByFirstDecl(decls[0])
 		if lv == nil || lv.eslintUsed {
+			return
+		}
+		// A lint-only factory name cannot turn a type-only import into
+		// a value read. Its module may still supply global JSX declarations.
+		if isImportedAsType(lv) && jsx.Configured && ctx.TypeChecker != nil &&
+			!scopeanalysis.CompilerReadsJSXImport(ctx, node, decls[0]) {
+			lv.keepJSXImport = true
 			return
 		}
 		wasUsed := isVariableUsed(lv)
@@ -677,9 +685,9 @@ func markJSXFactoryUses(ctx rule.RuleContext, manager *scope.Manager, collected 
 
 	jsx := scopeanalysis.JSXRuntimeFor(ctx)
 	if !jsx.Automatic {
-		markClassicJSXFactoryUses(ctx.SourceFile, manager, collected, jsx.Factory, jsx.Fragment, jsx.PreserveConstEnums, hasNonGlobalScope)
+		markClassicJSXFactoryUses(ctx, manager, collected, jsx, hasNonGlobalScope)
 	}
-	if typeNS := scopeanalysis.JSXTypeNamespaceFor(ctx, jsx); typeNS != "" {
+	if typeNS := scopeanalysis.JSXTypeNamespaceFor(ctx); typeNS != "" {
 		markJSXTypeNamespaceUses(ctx, collected, typeNS)
 	}
 }
@@ -750,14 +758,13 @@ func markJSXTypeNamespaceUses(ctx rule.RuleContext, collected *collectedVariable
 // preserves hoisted imports and prevents import autofix removal from deleting
 // a runtime-required factory import.
 func markClassicJSXFactoryUses(
-	sourceFile *ast.SourceFile,
+	ctx rule.RuleContext,
 	manager *scope.Manager,
 	collected *collectedVariables,
-	factoryName string,
-	fragmentName string,
-	preserveConstEnums bool,
+	jsx scopeanalysis.JSXRuntime,
 	hasNonGlobalScope bool,
 ) {
+	factoryName, fragmentName := jsx.Factory, jsx.Fragment
 	if fragmentName == factoryName {
 		fragmentName = ""
 	}
@@ -800,14 +807,14 @@ func markClassicJSXFactoryUses(
 		switch node.Kind {
 		case ast.KindJsxOpeningElement, ast.KindJsxSelfClosingElement:
 			if remainingFactory > 0 {
-				remainingFactory -= markClassicJSXFactoryInScope(manager, node, factoryName, collected, preserveConstEnums, hasNonGlobalScope)
+				remainingFactory -= markClassicJSXFactoryInScope(ctx, manager, node, factoryName, collected, jsx, hasNonGlobalScope)
 			}
 		case ast.KindJsxOpeningFragment:
 			if remainingFactory > 0 {
-				remainingFactory -= markClassicJSXFactoryInScope(manager, node, factoryName, collected, preserveConstEnums, hasNonGlobalScope)
+				remainingFactory -= markClassicJSXFactoryInScope(ctx, manager, node, factoryName, collected, jsx, hasNonGlobalScope)
 			}
 			if remainingFragment > 0 {
-				remainingFragment -= markClassicJSXFactoryInScope(manager, node, fragmentName, collected, preserveConstEnums, hasNonGlobalScope)
+				remainingFragment -= markClassicJSXFactoryInScope(ctx, manager, node, fragmentName, collected, jsx, hasNonGlobalScope)
 			}
 		}
 		if remainingFactory == 0 && remainingFragment == 0 {
@@ -815,7 +822,7 @@ func markClassicJSXFactoryUses(
 		}
 		return node.ForEachChild(visit)
 	}
-	sourceFile.AsNode().ForEachChild(visit)
+	ctx.SourceFile.AsNode().ForEachChild(visit)
 }
 
 func forInBodyIsSingleReturn(body *ast.Node) bool {

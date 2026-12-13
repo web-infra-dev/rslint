@@ -195,6 +195,7 @@ fieldset
 figcaption
 fileless
 finalizer
+finalizers
 firstname
 fixability
 fixall

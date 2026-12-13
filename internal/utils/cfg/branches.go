@@ -17,8 +17,7 @@ type BranchAnalysis struct {
 	// SafeExpression recognizes expressions whose implicit operations
 	// (such as numeric coercion) cannot throw.
 	SafeExpression func(*ast.Node) bool
-	// IfConsequent visits the consequent of each reachable if. A finally body
-	// may run on multiple paths, so a node may be visited more than once.
+	// IfConsequent visits the consequent of each reachable if.
 	IfConsequent func(node *ast.Node, entered, fallsThrough bool)
 }
 
@@ -32,10 +31,11 @@ func (b *Builder[E]) possibleExpressionThrow(node *ast.Node) {
 		}
 		return
 	}
-	if b.safeRead != nil {
-		b.firstThrowableFork()
+	// Even if reading an identifier cannot throw, consuming the resulting
+	// value may invoke an iterator, a getter or a conversion method.
+	if b.catchFinally != nil || b.safeRead != nil || b.openCatches != 0 {
+		b.recordThrow()
 	}
-	b.emitCatchThrow()
 }
 
 // AnalyzeIfBranches visits the if branches in one control-flow root.
@@ -54,6 +54,9 @@ func StatementFallsThrough(statement *ast.Node, analysis BranchAnalysis) bool {
 }
 
 func (b *Builder[E]) truthiness(node *ast.Node) (bool, bool) {
+	if b.dataflow != nil {
+		return literalTruthiness(ast.SkipOuterExpressions(node, ast.OEKAll))
+	}
 	if b.branches != nil && b.branches.Truthiness != nil && b.cur.Reachable {
 		return b.branches.Truthiness(node)
 	}
@@ -62,6 +65,10 @@ func (b *Builder[E]) truthiness(node *ast.Node) (bool, bool) {
 
 func (b *Builder[E]) logicalRightOperand(operator ast.Kind, left *ast.Node) (bool, bool) {
 	if operator == ast.KindQuestionQuestionToken {
+		if b.dataflow != nil {
+			left = ast.SkipOuterExpressions(left, ast.OEKAll)
+			return left.Kind == ast.KindNullKeyword, left.Kind == ast.KindNullKeyword || ast.IsPrimitiveLiteralValue(left, true)
+		}
 		if b.branches != nil && b.branches.Nullish != nil && b.cur.Reachable {
 			return b.branches.Nullish(left)
 		}
@@ -78,8 +85,12 @@ func (b *Builder[E]) reachJump(destination *Block[E], tryDepth int) {
 	for i := len(b.tryStack) - 1; i >= tryDepth; i-- {
 		frame := b.tryStack[i]
 		if frame.hasFinally {
-			frame.pendingJumps = append(frame.pendingJumps, pendingJump[E]{destination, tryDepth})
-			b.link(b.cur, frame.finallyEntry)
+			site := frame.finallyEntry
+			if b.dataflow != nil {
+				site = b.newBlock()
+			}
+			frame.pendingJumps = append(frame.pendingJumps, pendingJump[E]{site, destination, tryDepth})
+			b.link(b.cur, site)
 			return
 		}
 	}

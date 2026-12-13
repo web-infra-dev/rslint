@@ -20,6 +20,11 @@ func TestNoUnreachableLoopExtras(t *testing.T) {
 		t,
 		&NoUnreachableLoopRule,
 		[]rule_tester.ValidTestCase{
+			// A throw during class evaluation can run the outer catch after cleanup.
+			{Code: `function f() { let n = 0; while (n++ < 2) { try { try { throw 0; } catch { class C { static { throw 1; } } return -1; } finally {} } catch { continue; } } return n; }`},
+			{Code: `function f() { while (true) { try { try { throw 0; } catch { class C { static value = load(); } return -1; } finally {} } catch { continue; } } }`},
+			// A nested binding can fail even when the thrown array is iterable.
+			{Code: `function f() { let n = 0; while (n++ < 2) { try { try { throw [null]; } catch ([[x]]) { return -1; } finally {} } catch { continue; } } return n; }`},
 			// ---- Dimension 4: parenthesized and type-wrapped iterables ----
 			// tsgo keeps parentheses and TS type expressions as nodes of their
 			// own; the loop shape underneath has to be recognised through them.
@@ -109,6 +114,20 @@ func TestNoUnreachableLoopExtras(t *testing.T) {
 			{Code: `async function f() { for (;;) { try { await value; return; } finally { continue; } } }`},
 		},
 		[]rule_tester.InvalidTestCase{
+			// Neither an inert initializer nor a locally caught error escapes the class.
+			{
+				Code:   `function f() { while (true) { try { try { throw 0; } catch { class C { static value = 1; static { try { throw 1; } catch {} } } return -1; } finally {} } catch { continue; } } }`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "invalid"}},
+			},
+			// A loop in a static block is checked once, in its own code path.
+			{
+				Code:   `function f() { while (true) { try { class C { static { for (;;) break; throw 1; } } return -1; } catch { continue; } } }`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "invalid", Column: 56}},
+			},
+			{
+				Code:   `function f() { while (true) { try { try { throw [[0]]; } catch ([[x]]) { return -1; } } catch { continue; } } }`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "invalid"}},
+			},
 			// ---- Dimension 4: parenthesized and type-wrapped iterables ----
 			{
 				Code: `for (const x of (arr)) break;`,

@@ -90,8 +90,12 @@ function fn() {
 - In classic JSX (configured via `@jsx` / `@jsxFrag` / `@jsxRuntime` comments,
   `settings.react`, or `tsconfig.json`), JSX elements and shorthand fragments
   count as reads of their factory and fragment functions before attributes and
-  children run. Under automatic JSX runtimes, JSX does not read local factory
-  variables.
+  children run. Closing tags never read the component again.
+- Automatic JSX runtimes do not read local factory variables. TypeScript
+  passes an explicit `key` after the props and children, so
+  `<div key={(x = 2)}>{x}</div>` reads the earlier value of `x`. When a
+  preceding spread forces TypeScript to use `createElement`, the attributes
+  run in source order, as in classic JSX.
 - Reading an outer variable in a class `static` field or `static {}` block does
   not stop the rule from checking later assignments to that variable, since
   static initializers run immediately when the class is defined: in
@@ -99,6 +103,10 @@ function fn() {
   reported (ESLint misses it). Reads in instance fields, methods,
   getters/setters, or functions inside static blocks are still treated as
   deferred.
+- A `for` update runs only when the loop body finishes normally or a
+  `continue` reaches it. For example, `for (;; x = 1) { try { continue; }
+  finally { break; } }` never assigns to `x`. An unreachable update cannot
+  make a surrounding `catch` reachable.
 - Inside a `try` block with branches, an operation that can throw in one branch
   does not hide an error that could be thrown in another branch. For example, in
   `var v = 1; try { if (this) { var v = 2; return a(); } return b(); } catch { return v; }`,

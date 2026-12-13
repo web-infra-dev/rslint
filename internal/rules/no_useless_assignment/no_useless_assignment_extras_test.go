@@ -24,12 +24,92 @@ import (
 // The rule reports only; TestNoUselessAssignmentReporting checks that no edit
 // demand changes its diagnostics or produces fixes or suggestions.
 func TestNoUselessAssignmentExtras(t *testing.T) {
+	const staticFieldWrites = `function run(Base: new () => object, work: () => void, observe: (v: number) => void) {
+  let state = 0;
+  try { work(); } catch {
+    class Result extends Base {
+      static x = (state = 1);
+      static y = (state = 2);
+    }
+  } finally { observe(state); }
+}`
 	rule_tester.RunRuleTester(
 		fixtures.GetRootDir(),
 		"tsconfig.json",
 		t,
 		&NoUselessAssignmentRule,
 		[]rule_tester.ValidTestCase{
+			// Async generators implicitly await a returned value inside the try.
+			{Code: `async function* run(p: Promise<number>) { let x = 1; try { await 0; return p; } catch { return x; } }`},
+			// Await can produce null even when its input is a non-null object.
+			{Code: `async function run() { let x; try { throw 1; } catch { const {} = (x = await new Promise(r => r(null))); x = 2; } finally { return x; } }`},
+			// Downlevel rest assignment can invoke an inherited setter.
+			{Code: `function run() { let state = 1; try { const {...copy} = {marker: 0}; return 2; } catch { return state; } }`},
+			// A binding error can escape a handler even without a finally.
+			{Code: `function run() { let x = 1; try { try { throw null; } catch ({}) { return 0; } } catch { return x; } }`},
+			// An unreachable increment cannot throw into the catch.
+			{Code: `function f() { try { for (var i = 0;; i++) { break; } return 1; } catch (e) {} let x = 1; x = 2; return x; }`},
+			// Abrupt completion in finally can cancel a pending continue.
+			{Code: `function run(use: (v: number) => void) { let v = 0; use(v); for (;; v = 1) { try { continue; } finally { break; } } }`},
+			// The setter's parameter decorators are evaluated with the getter.
+			{
+				Code: `function run(dec: any) {
+  let state!: number;
+  class Row {
+    @dec get x() { return 0; }
+    @dec(state = 2) m() {}
+    set x(@dec(state) n: number) {}
+    static marker = (state = 1);
+  }
+  return state;
+}`,
+			},
+			// Standard decorator initializers can throw after the RHS even
+			// when the field itself uses private storage.
+			{
+				TSConfig: "tsconfig.strict-null-checks-only.json",
+				Code: `function run(dec: any) {
+  let state = 0;
+  try { work(); } catch {
+    class C { @dec static accessor x = (state = 1); static y = (state = 2); }
+  } finally { observe(state); }
+}`,
+			},
+			{
+				TSConfig: "tsconfig.strict-null-checks-only.json",
+				Code: `function run(dec: any) {
+  let state = 0;
+  try { work(); } catch {
+    class C { @dec static #x = (state = 1); static y = (state = 2); }
+  } finally { observe(state); }
+}`,
+			},
+			// Standard decorators are applied after computed keys, before static fields.
+			{
+				TSConfig: "tsconfig.es5.json",
+				Code: `function run(work: () => void, observe: (v: number) => void, dec: any) {
+  let state = 0;
+  try { work(); } catch {
+    class Row { @dec m() {} [(state = 1, "key")]() {} static x = (state = 2); }
+  } finally { observe(state); }
+}`,
+			},
+			// Assignment emit can invoke an inherited setter between the writes.
+			{
+				TSConfig: "tsconfig.es5.json",
+				Code:     staticFieldWrites,
+			},
+			// Decorators still run on a declared field with legacy decorator emit.
+			{
+				Code: `function run(work: () => void, observe: (v: number) => void, dec: PropertyDecorator) {
+  let state = 0;
+  try { work(); } catch {
+    state = 1;
+    class Row { @dec declare value: string; }
+    state = 2;
+  } finally { observe(state); }
+}`,
+			},
 			// ---- Dimension 4: parenthesized read of the assigned value ----
 			{Code: `function f() { let v = 1; g((v)); v = 2; g(v); }`},
 			{Code: `function f() { let v = 1; g(((v))); v = 2; g(v); }`},
@@ -598,6 +678,13 @@ v = 2;`, LanguageOptions: rule.LanguageOptions{SourceType: "script"}},
     use(x);
   }
 }`},
+			// A later default can make an earlier script var read-only.
+			// The failed store skips the overwrite, so finally observes 1.
+			{Code: `"use strict";
+let x = 0;
+try { foo(); } catch {
+  var {slot, b = (Object.defineProperty(globalThis, "slot", {writable: false}), x = 1, slot = 2, x = 3)} = {slot: 1};
+} finally { use(x); }`, LanguageOptions: rule.LanguageOptions{SourceType: "script"}},
 			// Non-module script `var` / `function` writes target `globalThis` and can throw.
 			{Code: `"use strict";
 let x = 0;
@@ -1195,6 +1282,21 @@ class C {
 v = 2;`, LanguageOptions: rule.LanguageOptions{SourceType: "script"}},
 		},
 		[]rule_tester.InvalidTestCase{
+			// Function-scoped var still has a safe store in the next default.
+			{
+				Code: `function f() {
+  let x = 0;
+  try { foo(); } catch {
+    var {slot, b = (x = 1, slot = 2, x = 3)} = {slot: 1};
+  } finally { use(x); }
+}`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 4, Column: 21}},
+			},
+			// An ordinary async function leaves the try before adopting p.
+			{
+				Code:   `async function run(p: Promise<number>) { let x = 1; try { await 0; return p; } catch { return x; } }`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment"}},
+			},
 			// ---- Provably safe local reads in sibling branch do not hide dead assignment before `try` ----
 			{
 				Code: `export function run(this: unknown, fail: () => never) {
@@ -2033,14 +2135,17 @@ var obj;`,
 				},
 			},
 
-			// ---- A `for` incrementor inside a `try` block is laid out before
-			// the body, so it is one of the throwable nodes the block forks on
-			// even when the body always leaves the loop abruptly; the code after
-			// the `catch` clause stays reachable and is analysed ----
+			// A reachable update can throw into the catch, making the code
+			// after the return reachable on that path.
 			{
-				Code: `function f() { try { for (var i = 0;; i++) { break; } return 1; } catch (e) {} let x = 1; x = 2; return x; }`,
+				Code: `function f(done: boolean, update: () => void) {
+  try { for (;; update()) { if (done) break; } return 1; } catch {}
+  let x = 1;
+  x = 2;
+  return x;
+}`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "unnecessaryAssignment", Line: 1, Column: 84, EndLine: 1, EndColumn: 85},
+					{MessageId: "unnecessaryAssignment", Line: 3, Column: 7},
 				},
 			},
 
@@ -2180,6 +2285,72 @@ function run(work: () => void, record: (n: number) => void, input: any) {
 }`,
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "unnecessaryAssignment", Line: 4, Column: 5},
+				},
+			},
+			// A declared field has no earlier key evaluation to cache.
+			{
+				Code: `interface Keys { readonly tag: unique symbol }
+function run(first: Keys, second: Keys, dec: any) {
+  let keys = first;
+  class Row { @dec(keys = second) declare [keys.tag]: string; }
+  return Row;
+}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssignment", Line: 3, Column: 7},
+				},
+			},
+			// Legacy decorators observe the value written by the static field.
+			{
+				Code: `function run(dec: any) {
+  let state = 1;
+  class Row { @dec(state) m() {} static x = (state = 2); }
+  return Row;
+}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssignment", Line: 2, Column: 7},
+				},
+			},
+			// Native field definitions bypass inherited setters.
+			{
+				Code: staticFieldWrites,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssignment", Line: 5, Column: 19},
+				},
+			},
+			// TypeScript erases the computed names along with these class members.
+			{
+				Code: `interface Keys { readonly tag: unique symbol }
+function run(keys: Keys, work: () => void, observe: (v: number) => void) {
+  let state = 0;
+  try { work(); } catch {
+    state = 1;
+    class Row { declare [keys.tag]: string; }
+    state = 2;
+    abstract class Column { abstract [keys.tag](): void; }
+    state = 3;
+  } finally { observe(state); }
+}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssignment", Line: 5, Column: 5},
+					{MessageId: "unnecessaryAssignment", Line: 7, Column: 5},
+				},
+			},
+			// Only successful super() calls can reach the normal continuation.
+			{
+				Code: `class Base {}
+class Derived extends Base {
+  constructor(work: () => void, cleanup: () => void, observe: (v: number) => void) {
+    try { super(); } finally { cleanup(); }
+    let state = 0;
+    try { work(); } catch {
+      state = 1;
+      void this;
+      state = 2;
+    } finally { observe(state); }
+  }
+}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssignment", Line: 7, Column: 7},
 				},
 			},
 			// Review #3: static computed method name `"create"` cannot equal
@@ -2802,7 +2973,150 @@ func TestNoUselessAssignmentReporting(t *testing.T) {
 }
 
 func TestNoUselessAssignmentClassicJSXFactory(t *testing.T) {
+	const keyAfterSpread = `function render(props: any) {
+  let state = 1;
+  return <div {...props} key={(state = 2)}>{state}</div>;
+}`
 	valid := []rule_tester.ValidTestCase{
+		// A getter on the factory or a tag in its TDZ can stop props from running.
+		{
+			Code: `/** @jsx ui.h */
+function render(ui: any) {
+  let phase = 0;
+  try { work(); } catch { phase = 1; <div a={(phase = 2)} />; }
+  finally { record(phase); }
+}`, Tsx: true,
+		},
+		{
+			Code: `/** @jsx h */
+function render(h: any) {
+  let phase = 0;
+  try { work(); } catch { phase = 1; <Widget a={(phase = 2)} />; let Widget = h; use(Widget); }
+  finally { record(phase); }
+}`, Tsx: true,
+		},
+		{
+			Code: `/** @jsx h */
+function render() {
+  let phase = 0;
+  try { work(); } catch { phase = 1; <div a={(phase = 2)} />; const h = make(); use(h); }
+  finally { record(phase); }
+}`, Tsx: true,
+		},
+		{
+			Code: `/** @jsx h */
+/** @jsxFrag ui.Fragment */
+function render(h: any, ui: any) {
+  let phase = 0;
+  try { work(); } catch { phase = 1; <>{phase = 2}</>; }
+  finally { record(phase); }
+}`, Tsx: true,
+		},
+		// A bare identifier can be emitted as a namespace or exports property.
+		{
+			Code: `/** @jsx h */
+export namespace N {
+  export var h = () => null;
+  export function render() {
+    let phase = 0;
+    try { work(); } catch { phase = 1; <div a={(phase = 2)} />; }
+    finally { record(phase); }
+  }
+}`, Tsx: true, TSConfig: "tsconfig.react.json",
+		},
+		{
+			Code: `/** @jsx h */
+export var h = () => null;
+export function render() {
+  let phase = 0;
+  try { work(); } catch { phase = 1; <div a={(phase = 2)} />; }
+  finally { record(phase); }
+}`, Tsx: true, TSConfig: "tsconfig.react.json",
+		},
+		// An export in a different declaration of N hides the outer h.
+		{
+			Code: `/** @jsx h */
+function h() {}
+export namespace N { export var h = () => null; }
+export namespace N {
+  export function render() {
+    let phase = 0;
+    try { work(); } catch { phase = 1; <div a={(phase = 2)} />; }
+    finally { record(phase); }
+  }
+}`, Tsx: true, TSConfig: "tsconfig.react.json",
+		},
+		// Import aliases participate in the same namespace lookup.
+		{
+			Code: `/** @jsx h */
+function h() {}
+namespace F { export function create() {} }
+export namespace N { export import h = F.create; }
+export namespace N {
+  export function render() {
+    let phase = 0;
+    try { work(); } catch { phase = 1; <div a={(phase = 2)} />; }
+    finally { record(phase); }
+  }
+}`, Tsx: true, TSConfig: "tsconfig.react.json",
+		},
+		// The compiler reads React.createElement despite the lint setting.
+		{
+			Code: `function render(React: any) {
+  let phase = 0;
+  try { work(); } catch { phase = 1; <div a={(phase = 2)} />; }
+  finally { record(phase); }
+}`, Tsx: true, TSConfig: "tsconfig.react.json",
+			Settings: map[string]any{"react": map[string]any{"pragma": "React"}},
+		},
+		// An automatic CommonJS runtime can expose jsx through a getter.
+		{
+			Code: `export function render() {
+  let phase = 0;
+  try { work(); } catch { phase = 1; <div a={(phase = 2)} />; }
+  finally { record(phase); }
+}`, Tsx: true, TSConfig: "tsconfig.react-jsx.json",
+		},
+		// The nested child reads the old value, and the return reads the key assignment.
+		{
+			Code: `function render() {
+  let state = 1;
+  const view = <div key={(state = 2)}><span>{state}</span></div>;
+  return [view, state];
+}`,
+			Tsx:      true,
+			TSConfig: "tsconfig.react-jsx.json",
+		},
+		// Iteration can fail after the first child and before the last one.
+		{
+			Code: `/** @jsx h */
+function render(first: any, middle: any, last: any, items: any[]) {
+  let h = first;
+  try { throw 0; } catch {
+    <div>{(h = middle)}{...items}{(h = last)}</div>;
+  } finally { return <div />; }
+}`,
+			Tsx: true,
+		},
+		// A member reference is evaluated before the element's default.
+		{
+			Code: `/** @jsx h */
+function render(data: any, dst: any, present: any, fallback: any) {
+  let h: any;
+  ({ value: dst[(h = present, "x")] = (h = fallback) } = data);
+  return <div />;
+}`,
+			Tsx: true,
+		},
+		{
+			Code: `/** @jsx h */
+function render(data: any, dst: any, present: any, fallback: any) {
+  let h: any;
+  [dst[(h = present, "x")] = (h = fallback)] = data;
+  return <div />;
+}`,
+			Tsx: true,
+		},
 		// File @jsx pragma: reassignment read by self-closing and opening JSX elements.
 		{
 			Code: `/** @jsx h */
@@ -3043,6 +3357,20 @@ export function render(this: unknown, h: any, fail: () => never) {
 }`,
 			Tsx: true,
 		},
+		// Nesting must not make the first branch suppress the sibling's
+		// exception edge when the handler lies beyond one machine word.
+		{
+			Code: `/** @jsx h */
+export function render(this: unknown, h: any, fail: () => never) {
+  var saved = 1;
+` + strings.Repeat("try {", 65) + `
+  try {
+    if (this) { var saved = 2; return <div />; }
+    return fail();
+  } catch { return saved; }
+` + strings.Repeat("} finally {}", 65) + "}",
+			Tsx: true,
+		},
 		// Static JSX initializer reads `h` synchronously; without a later dead write, `let h = first` is live.
 		{
 			Code: `/** @jsx h */
@@ -3274,6 +3602,36 @@ function render(first: any, next: any) {
 	}
 
 	invalid := []rule_tester.InvalidTestCase{
+		// Resolving these bindings cannot throw. Props and children run
+		// before the call, even if the factory body ultimately throws.
+		{
+			Code: `/** @jsx h */
+function render(h: any) {
+  let phase = 0;
+  try { work(); } catch { phase = 1; <div a={(phase = 2)} />; }
+  finally { record(phase); }
+}`, Tsx: true,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 4, Column: 27}},
+		},
+		{
+			Code: `/** @jsx h */
+function render(h: any, Widget: any) {
+  let phase = 0;
+  try { work(); } catch { phase = 1; <Widget>{phase = 2}</Widget>; }
+  finally { record(phase); }
+}`, Tsx: true,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 4, Column: 27}},
+		},
+		{
+			Code: `/** @jsx h */
+/** @jsxFrag Frag */
+function render(h: any, Frag: any) {
+  let phase = 0;
+  try { work(); } catch { phase = 1; <>{phase = 2}</>; }
+  finally { record(phase); }
+}`, Tsx: true,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 5, Column: 27}},
+		},
 		// Initial write overwritten before JSX is genuinely dead; second write is live.
 		{
 			Code: `/** @jsx h */
@@ -3431,6 +3789,89 @@ function render(make1: any, make2: any) {
 			Tsx: true,
 			Errors: []rule_tester.InvalidTestCaseError{
 				{MessageId: "unnecessaryAssignment", Line: 4, Column: 24},
+			},
+		},
+		// The closing tag performs no second component or factory lookup.
+		{
+			Code: `/** @jsx H */
+function render(first: any, next: any) {
+  let H = first;
+  return <H>{(H = next)}</H>;
+}`,
+			Tsx: true,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unnecessaryAssignment", Line: 4, Column: 15},
+			},
+		},
+		{
+			Code: `function render(first: any, next: any) {
+  let UI = first;
+  return <UI.Box prop={(UI = next)}></UI.Box>;
+}`,
+			Tsx: true,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unnecessaryAssignment", Line: 3, Column: 25},
+			},
+		},
+		// Automatic JSX passes the key after the props object, including its children.
+		{
+			Code: `function render() {
+  let state = 1;
+  class View { static value = <div key={(state = 2)}>{state}</div>; }
+  return View;
+}`,
+			Tsx:      true,
+			TSConfig: "tsconfig.react-jsx.json",
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unnecessaryAssignment", Line: 3, Column: 42},
+			},
+		},
+		{
+			Code: `function render() {
+  let state = 1;
+  return <div key={state} id={(state = 2)} />;
+}`,
+			Tsx:      true,
+			Settings: map[string]any{"react": map[string]any{"runtime": "automatic"}},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unnecessaryAssignment", Line: 2, Column: 7},
+			},
+		},
+		// Classic emit and the automatic createElement fallback keep source order.
+		{
+			Code: `function render() {
+  let state = 1;
+  return <div key={(state = 2)}>{state}</div>;
+}`,
+			Tsx:      true,
+			TSConfig: "tsconfig.react.json",
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unnecessaryAssignment", Line: 2, Column: 7},
+			},
+		},
+		{
+			Code:     keyAfterSpread,
+			Tsx:      true,
+			TSConfig: "tsconfig.react-jsx.json",
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unnecessaryAssignment", Line: 2, Column: 7},
+			},
+		},
+		{
+			Code:     strings.Replace(keyAfterSpread, "{...props}", "{...{...props}}", 1),
+			Tsx:      true,
+			TSConfig: "tsconfig.react-jsx.json",
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unnecessaryAssignment", Line: 2, Column: 7},
+			},
+		},
+		// A spread of an inline object can be flattened before lowering to jsx().
+		{
+			Code:     strings.Replace(keyAfterSpread, "{...props}", "{...{id: props.id}}", 1),
+			Tsx:      true,
+			TSConfig: "tsconfig.react-jsx.json",
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unnecessaryAssignment", Line: 3, Column: 41},
 			},
 		},
 		// Unreachable JSX after `return` does not keep the earlier assignment live.

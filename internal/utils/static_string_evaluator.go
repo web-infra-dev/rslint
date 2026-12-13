@@ -29,6 +29,7 @@ type StaticStringEvaluator struct {
 	sourceFile             *ast.SourceFile
 	referenceResolver      StaticReferenceResolver
 	evaluator              evaluator.Evaluator
+	primitiveConstantsOnly bool
 	resolveIdentifiers     bool
 	resolving              map[*ast.Symbol]bool
 	evaluation             *staticEvaluationState
@@ -41,6 +42,7 @@ type StaticStringEvaluator struct {
 	capturePoint           *ast.Node
 	arrayPrototypeMutated  bool
 	stringPrototypeMutated bool
+	objectPrototypeMutated bool
 }
 
 func NewStaticStringEvaluator(typeChecker *checker.Checker) *StaticStringEvaluator {
@@ -72,6 +74,17 @@ func NewStaticStringEvaluatorWithReferenceResolver(
 	}
 	staticEvaluator.evaluator = evaluator.NewEvaluator(staticEvaluator.evaluateEntity, ast.OEKAssertions)
 	return staticEvaluator
+}
+
+// NewStaticStringEvaluatorWithPrimitiveConstants allows local constants
+// without carrying object identity across reads. An alias can mutate an
+// object after initialization, including changing its then method.
+func NewStaticStringEvaluatorWithPrimitiveConstants(file *ast.SourceFile, refs StaticReferenceResolver) *StaticStringEvaluator {
+	// A prototype passed to another function can acquire a getter
+	// even if the write is not made through a direct built-in call.
+	e := NewStaticStringEvaluatorWithCallEscapes(nil, file, refs)
+	e.primitiveConstantsOnly = true
+	return e
 }
 
 // NewStaticStringEvaluatorWithCallEscapes adds conservative object-escape
@@ -201,7 +214,7 @@ func (staticEvaluator *StaticStringEvaluator) EvalToString(node *ast.Node) (stri
 	if staticEvaluator == nil || node == nil {
 		return "", false
 	}
-	result := staticEvaluator.evalValue(node)
+	result := staticEvaluator.evalCoercionOperand(node)
 	if !result.ok {
 		return "", false
 	}
@@ -279,6 +292,232 @@ func StaticPlainObjectOnlyProperty(value any, name string) (any, bool) {
 	return propertyValue, true
 }
 
+// IsStringCoerciblePrimitive excludes Symbol, which throws during
+// implicit string conversion even though it is a valid property key.
+func IsStringCoerciblePrimitive(value any) bool {
+	kind := staticValueKindOf(value)
+	return kind != staticKindUnknown && kind != staticKindSymbol
+}
+
+// IsNonThenableStaticValue requires a primitive or a known own data property.
+// An absent property could leave an inherited then method or getter visible.
+func IsNonThenableStaticValue(value any) bool {
+	if object, ok := value.(*staticObjectValue); ok {
+		then, own := staticObjectOwnProperty(object, "then")
+		return own && IsPrimitiveStaticValue(then)
+	}
+	return IsPrimitiveStaticValue(value)
+}
+
+// BindingFacts describes receiver safety and which initializers are skipped
+// on every input. Keys and assignment destinations still need evaluation.
+type BindingFacts struct {
+	Safe            bool
+	SkippedDefaults map[*ast.Node]bool
+}
+
+// EvalBinding checks a pattern against the source or, in a for-of loop,
+// against every element of the source.
+func (e *StaticStringEvaluator) EvalBinding(pattern, source *ast.Node, forOf bool) BindingFacts {
+	var facts BindingFacts
+	facts.Safe = e.everyBindingInput(source, func(value any) bool {
+		if !forOf {
+			return e.canDestructureValue(pattern, value, &facts)
+		}
+		array, ok := e.bindingElements(value)
+		if !ok {
+			return false
+		}
+		for i := range array.length {
+			if !e.canDestructureValue(pattern, array.element(i), &facts) {
+				return false
+			}
+		}
+		return true
+	})
+	if !facts.Safe {
+		return BindingFacts{}
+	}
+	return facts
+}
+
+func (e *StaticStringEvaluator) everyBindingInput(source *ast.Node, accepts func(any) bool) bool {
+	source = ast.SkipOuterExpressions(source, ast.OEKAll)
+	if ast.IsConditionalExpression(source) {
+		cond := source.AsConditionalExpression()
+		if test := e.evalValue(cond.Condition); test.ok {
+			if truthy, known := staticValueTruthy(test.value); known {
+				if truthy {
+					return e.everyBindingInput(cond.WhenTrue, accepts)
+				}
+				return e.everyBindingInput(cond.WhenFalse, accepts)
+			}
+		}
+		return e.everyBindingInput(cond.WhenTrue, accepts) && e.everyBindingInput(cond.WhenFalse, accepts)
+	}
+	input := e.evalValue(source)
+	return input.ok && accepts(input.value)
+}
+
+func (e *StaticStringEvaluator) bindingElements(value any) (*staticArrayValue, bool) {
+	if e.hasModifiedIterator(value) {
+		return nil, false
+	}
+	if array, ok := value.(*staticArrayValue); ok {
+		return array, true
+	}
+	text, ok := staticValueAsString(value)
+	if !ok {
+		return nil, false
+	}
+	items, ok := appendStaticStringElements(nil, text)
+	if !ok {
+		return nil, false
+	}
+	return staticArrayFromValues(items), true
+}
+
+// Own data properties shadow inherited getters, even when their value
+// is undefined. Use the evaluator's standard prototype assumptions for
+// a missing key only if the reference analysis found no mutation.
+func (e *StaticStringEvaluator) bindingProperty(value any, key string) staticEvalResult {
+	if !e.primitiveConstantsOnly {
+		return staticMemberValue(value, key)
+	}
+	switch v := value.(type) {
+	case *staticObjectValue:
+		if item, own := staticObjectOwnProperty(v, key); own {
+			return staticEvalResult{value: item, ok: true}
+		}
+		if !v.prototypeSet {
+			e.ensureReferenceFlags()
+			if e.objectPrototypeMutated {
+				return staticEvalResult{}
+			}
+			return staticDefaultObjectMember(key)
+		}
+		if v.prototype == nil {
+			return staticEvalResult{value: staticUndefinedValue{}, ok: true}
+		}
+		return e.bindingProperty(v.prototype, key)
+	case *staticArrayValue:
+		if index, ok := staticArrayIndex(key); ok && index < v.length {
+			item, own := v.ownElement(index)
+			if own {
+				return staticEvalResult{value: item, ok: true}
+			}
+		}
+	}
+	// Strings have own indexed code units. Arrays and strings have
+	// their own length, and a RegExp has its own lastIndex.
+	member := staticPrototypeMemberValue(value, key)
+	if member.ok && staticValueUndefined(member.value) {
+		e.ensureReferenceFlags()
+		if e.objectPrototypeMutated || e.hasModifiedIterator(value) {
+			return staticEvalResult{}
+		}
+	}
+	return member
+}
+
+func (e *StaticStringEvaluator) canDestructureValue(pattern *ast.Node, value any, facts *BindingFacts) bool {
+	if staticValueNullish(value) {
+		return false
+	}
+	arrayPattern := ast.IsArrayBindingPattern(pattern) || ast.IsArrayLiteralExpression(pattern)
+	var array *staticArrayValue
+	if arrayPattern {
+		var ok bool
+		array, ok = e.bindingElements(value)
+		if !ok {
+			return false
+		}
+	}
+	object, _ := value.(*staticObjectValue)
+	customPrototype := object != nil && object.prototypeSet && object.prototype != nil
+	for i, element := range ast.GetElementsOfBindingOrAssignmentPattern(pattern) {
+		target := ast.GetTargetOfBindingOrAssignmentElement(element)
+		nested := target != nil && (ast.IsBindingPattern(target) || ast.IsArrayLiteralExpression(target) || ast.IsObjectLiteralExpression(target))
+		init := element
+		if ast.IsPropertyAssignment(init) {
+			init = init.Initializer()
+		}
+		var fallback *ast.Node
+		switch {
+		case ast.IsBindingElement(init):
+			fallback = init.Initializer()
+		case ast.IsShorthandPropertyAssignment(init):
+			fallback = init.AsShorthandPropertyAssignment().ObjectAssignmentInitializer
+		case ast.IsAssignmentExpression(init, true):
+			fallback = init.AsBinaryExpression().Right
+		}
+		if !nested && fallback == nil && !customPrototype && (arrayPattern || !e.primitiveConstantsOnly) {
+			continue
+		}
+		var item any
+		switch {
+		case ast.GetRestIndicatorOfBindingOrAssignmentElement(element) != nil:
+			if !arrayPattern {
+				// Object rest copies own enumerable properties only.
+				continue
+			}
+			// Array rest constructs a fresh array, even when empty.
+			var rest []any
+			for j := i; j < array.length; j++ {
+				rest = append(rest, array.element(j))
+			}
+			item = staticArrayFromValues(rest)
+		case arrayPattern:
+			item = staticUndefinedValue{}
+			if i < array.length {
+				item = array.element(i)
+			}
+		default:
+			key, ok := e.EvalPropertyName(ast.TryGetPropertyNameOfBindingOrAssignmentElement(element))
+			var member staticEvalResult
+			if ok {
+				member = e.bindingProperty(value, key)
+			}
+			if !member.ok && (e.primitiveConstantsOnly || customPrototype) {
+				return false
+			}
+			if member.ok {
+				item = member.value
+			}
+		}
+		// An unknown item leaves the default reachable. Its value is
+		// required for receiver safety only when the target is nested.
+		if fallback != nil {
+			if facts.SkippedDefaults == nil {
+				facts.SkippedDefaults = make(map[*ast.Node]bool)
+			}
+			skipped, seen := facts.SkippedDefaults[fallback]
+			// A nested default has the same source for every undefined
+			// input. Its first visit checked all possible results.
+			if nested && seen && !skipped && staticValueUndefined(item) {
+				continue
+			}
+			facts.SkippedDefaults[fallback] = (!seen || skipped) && item != nil && !staticValueUndefined(item)
+		}
+		if !nested {
+			continue
+		}
+		if item == nil {
+			return false
+		}
+		if staticValueUndefined(item) {
+			if fallback == nil || !e.everyBindingInput(fallback, func(value any) bool {
+				return e.canDestructureValue(target, value, facts)
+			}) {
+				return false
+			}
+		} else if !e.canDestructureValue(target, item, facts) {
+			return false
+		}
+	}
+	return true
+}
+
 // EvalArrayValue classifies a statically known value by whether it is an
 // array. The second result is false when the expression cannot be folded. It
 // keeps the evaluator's private aggregate representation encapsulated while
@@ -335,6 +574,11 @@ func (staticEvaluator *StaticStringEvaluator) EvalStringValue(node *ast.Node) (s
 }
 
 func (staticEvaluator *StaticStringEvaluator) evalUncachedValue(node *ast.Node) staticEvalResult {
+	// A call or property read can yield an arbitrary value. Even a fresh
+	// literal can inherit a property, and global constructors are writable.
+	if staticEvaluator.primitiveConstantsOnly && (ast.IsAccessExpression(node) || ast.IsCallExpression(node) || ast.IsTaggedTemplateExpression(node)) {
+		return staticEvalResult{}
+	}
 	if staticEvaluator.evaluation.optionalChainShortCircuits(node, staticEvaluator) {
 		return staticEvalResult{value: staticUndefinedValue{}, ok: true}
 	}
@@ -466,6 +710,13 @@ func (staticEvaluator *StaticStringEvaluator) evalIdentifier(node *ast.Node) sta
 
 	staticEvaluator.resolving[symbol] = true
 	defer delete(staticEvaluator.resolving, symbol)
+	if staticEvaluator.primitiveConstantsOnly {
+		result := staticEvaluator.evalValue(initializer)
+		if result.ok && IsPrimitiveStaticValue(result.value) {
+			return result
+		}
+		return staticEvalResult{}
+	}
 	if isAggregateLiteral(initializer) && staticEvaluator.hasPropertyMutation(symbol) {
 		return staticEvalResult{}
 	}
@@ -528,6 +779,10 @@ func (staticEvaluator *StaticStringEvaluator) resolveIdentifierInitializer(node 
 	if declarationList == nil || declarationList.Kind != ast.KindVariableDeclarationList {
 		return nil, nil, false
 	}
+	if staticEvaluator.primitiveConstantsOnly && (!ast.IsVarConst(declarationList) ||
+		declarationNode.End() > expr.Pos() || isAggregateLiteral(declaration.Initializer)) {
+		return nil, nil, false
+	}
 	if ast.IsVarUsing(declarationList) || ast.IsVarAwaitUsing(declarationList) {
 		return nil, nil, false
 	}
@@ -535,6 +790,17 @@ func (staticEvaluator *StaticStringEvaluator) resolveIdentifierInitializer(node 
 		return nil, nil, false
 	}
 	return declaration.Initializer, symbol, true
+}
+
+// Coercing an object can invoke user code, including inherited methods.
+// The dataflow evaluator can inspect fresh literal structure for binding
+// patterns, but cannot use its assumed string or numeric representation.
+func (e *StaticStringEvaluator) evalCoercionOperand(node *ast.Node) staticEvalResult {
+	result := e.evalValue(node)
+	if e.primitiveConstantsOnly && result.ok && !IsPrimitiveStaticValue(result.value) {
+		return staticEvalResult{}
+	}
+	return result
 }
 
 func (staticEvaluator *StaticStringEvaluator) evalTemplateExpression(node *ast.Node, raw bool) staticEvalResult {
@@ -553,7 +819,7 @@ func (staticEvaluator *StaticStringEvaluator) evalTemplateExpression(node *ast.N
 			if span == nil {
 				return staticEvalResult{}
 			}
-			result := staticEvaluator.evalValue(span.Expression)
+			result := staticEvaluator.evalCoercionOperand(span.Expression)
 			if !result.ok {
 				return staticEvalResult{}
 			}
@@ -640,8 +906,8 @@ func (staticEvaluator *StaticStringEvaluator) evalBinaryExpression(node *ast.Nod
 		}
 		return staticEvalResult{value: equal, ok: true}
 	case ast.KindPlusToken:
-		left := staticEvaluator.evalValue(binary.Left)
-		right := staticEvaluator.evalValue(binary.Right)
+		left := staticEvaluator.evalCoercionOperand(binary.Left)
+		right := staticEvaluator.evalCoercionOperand(binary.Right)
 		if !left.ok || !right.ok {
 			return staticEvalResult{}
 		}
@@ -651,8 +917,8 @@ func (staticEvaluator *StaticStringEvaluator) evalBinaryExpression(node *ast.Nod
 	if result := staticEvaluator.evalWithTsgo(node); result.ok {
 		return result
 	}
-	left := staticEvaluator.evalValue(binary.Left)
-	right := staticEvaluator.evalValue(binary.Right)
+	left := staticEvaluator.evalCoercionOperand(binary.Left)
+	right := staticEvaluator.evalCoercionOperand(binary.Right)
 	if left.ok && right.ok {
 		return staticEvaluator.evalBinaryValues(binary.OperatorToken.Kind, left.value, right.value)
 	}
@@ -701,7 +967,7 @@ func (staticEvaluator *StaticStringEvaluator) evalPrefixUnaryExpression(node *as
 // evaluator folds these operators only when the operand is already a number,
 // so string, boolean and nullish operands reach here unfolded.
 func (staticEvaluator *StaticStringEvaluator) evalNumericPrefix(prefix *ast.PrefixUnaryExpression) staticEvalResult {
-	operand := staticEvaluator.evalValue(prefix.Operand)
+	operand := staticEvaluator.evalCoercionOperand(prefix.Operand)
 	if !operand.ok {
 		return staticEvalResult{}
 	}
@@ -1024,7 +1290,7 @@ func (staticEvaluator *StaticStringEvaluator) evalPropertyKey(name *ast.Node) (s
 		if computed == nil {
 			return "", false
 		}
-		result := staticEvaluator.evalValue(computed.Expression)
+		result := staticEvaluator.evalCoercionOperand(computed.Expression)
 		if !result.ok {
 			return "", false
 		}
@@ -1555,15 +1821,9 @@ func (staticEvaluator *StaticStringEvaluator) evalElementValues(nodes []*ast.Nod
 					values = append(values, array.element(index))
 				}
 			} else if text, ok := staticValueAsString(spread.value); ok {
-				// String iteration uses code points, preserving lone surrogates.
-				text = ecmascript.CombineSurrogatePairs(text)
-				for len(text) > 0 {
-					if len(values) == maxStaticArrayLength {
-						return nil, false
-					}
-					_, size := ecmascript.DecodeStringRune(text)
-					values = append(values, text[:size])
-					text = text[size:]
+				values, ok = appendStaticStringElements(values, text)
+				if !ok {
+					return nil, false
 				}
 			} else {
 				return nil, false
@@ -1582,6 +1842,20 @@ func (staticEvaluator *StaticStringEvaluator) evalElementValues(nodes []*ast.Nod
 			return nil, false
 		}
 		values = append(values, argument.value)
+	}
+	return values, true
+}
+
+func appendStaticStringElements(values []any, text string) ([]any, bool) {
+	// String iteration uses code points, preserving lone surrogates.
+	text = ecmascript.CombineSurrogatePairs(text)
+	for len(text) > 0 {
+		if len(values) == maxStaticArrayLength {
+			return nil, false
+		}
+		_, size := ecmascript.DecodeStringRune(text)
+		values = append(values, text[:size])
+		text = text[size:]
 	}
 	return values, true
 }
@@ -1955,15 +2229,23 @@ func (staticEvaluator *StaticStringEvaluator) ensureReferenceFlags() {
 	}
 }
 
-func (staticEvaluator *StaticStringEvaluator) hasModifiedIterator(value any) bool {
-	staticEvaluator.ensureReferenceFlags()
+// ModifiedBuiltinIterators reports the two possible iterator sources
+// independently so a change to one cannot invalidate the other.
+func (e *StaticStringEvaluator) ModifiedBuiltinIterators() (array, str bool) {
+	e.ensureReferenceFlags()
+	// Array iteration reads holes through the prototype chain.
+	return e.arrayPrototypeMutated || e.primitiveConstantsOnly && e.objectPrototypeMutated, e.stringPrototypeMutated
+}
+
+func (e *StaticStringEvaluator) hasModifiedIterator(value any) bool {
+	array, str := e.ModifiedBuiltinIterators()
 	if _, ok := value.(*staticArrayValue); ok {
-		return staticEvaluator.arrayPrototypeMutated
+		return array
 	}
 	if staticValueIsString(value) {
-		return staticEvaluator.stringPrototypeMutated
+		return str
 	}
-	return staticEvaluator.arrayPrototypeMutated || staticEvaluator.stringPrototypeMutated
+	return array || str
 }
 
 type staticMutationCandidate struct {
@@ -2117,6 +2399,27 @@ func (staticEvaluator *StaticStringEvaluator) markMutationArgument(arguments []*
 	}
 }
 
+// The constructor can be a global identifier or a qualified property
+// such as globalThis.String. A write through globalThis.console, for
+// example, says nothing about the prototypes of literal values.
+func (e *StaticStringEvaluator) markPrototypeMutation(node *ast.Node) {
+	matches := func(name string) bool {
+		if ast.IsIdentifier(node) {
+			return e.isBuiltinIdentifier(node, name)
+		}
+		return IsBuiltinGlobalCallee(node, name, func(global string) bool {
+			return e.GlobalAccess == nil || e.GlobalAccess(global).IsDeclared()
+		})
+	}
+	array, str := matches("Array"), matches("String")
+	if array && !e.arrayPrototypeMutated || str && !e.stringPrototypeMutated {
+		e.invalidateMutationValues()
+	}
+	e.arrayPrototypeMutated = e.arrayPrototypeMutated || array
+	e.stringPrototypeMutated = e.stringPrototypeMutated || str
+	e.objectPrototypeMutated = e.objectPrototypeMutated || matches("Object")
+}
+
 func (staticEvaluator *StaticStringEvaluator) markReference(node *ast.Node, flag staticReferenceFlags) {
 	node = SkipAssertionsAndParens(node)
 	if flag&staticReferenceCallEscape != 0 && node != nil {
@@ -2138,13 +2441,7 @@ func (staticEvaluator *StaticStringEvaluator) markReference(node *ast.Node, flag
 		if flag&staticReferenceNestedMutation != 0 && flag&staticReferenceCallReceiver == 0 {
 			// Destructuring a constructor can reach its prototype without a
 			// property-access node, e.g. const {prototype: proto} = Array.
-			array := staticEvaluator.isBuiltinIdentifier(node, "Array")
-			str := staticEvaluator.isBuiltinIdentifier(node, "String")
-			if array && !staticEvaluator.arrayPrototypeMutated || str && !staticEvaluator.stringPrototypeMutated {
-				staticEvaluator.invalidateMutationValues()
-			}
-			staticEvaluator.arrayPrototypeMutated = staticEvaluator.arrayPrototypeMutated || array
-			staticEvaluator.stringPrototypeMutated = staticEvaluator.stringPrototypeMutated || str
+			staticEvaluator.markPrototypeMutation(node)
 		}
 		symbol := staticEvaluator.referenceSymbol(node)
 		if symbol == nil {
@@ -2251,6 +2548,9 @@ func (staticEvaluator *StaticStringEvaluator) markReference(node *ast.Node, flag
 			staticEvaluator.markReference(expression.Right, flag)
 		}
 	case ast.KindPropertyAccessExpression, ast.KindElementAccessExpression:
+		if flag&staticReferenceNestedMutation != 0 && flag&staticReferenceCallReceiver == 0 {
+			staticEvaluator.markPrototypeMutation(node)
+		}
 		staticEvaluator.markReference(AccessExpressionObject(node), (flag&^staticReferenceCallReceiver)|staticReferenceNestedMutation)
 	case ast.KindObjectLiteralExpression:
 		if flag&staticReferenceNestedMutation != 0 {

@@ -26,15 +26,29 @@ func TestPreferExportFromExtras(t *testing.T) {
 		preserveImportSourceConfig = "tsconfig.preserve-import-source.json"
 		reactJSXStaleFactoryConfig = "tsconfig.react-jsx-stale-factory.json"
 		reactClassicConfig         = "tsconfig.react.json"
+		unusedConfig               = "tsconfig.no-unused.json"
+		isolatedConfig             = "tsconfig.isolated.json"
+		enumCopy                   = "import {React, Frag, Choice} from './ui';\nimport './after.js';\nexport {Frag};\nexport function view(React: unknown) { return <box />; }\nexport enum Copy { A = Choice.A }"
 	)
 	root.FS = utils.NewOverlayVFS(root.FS, map[string]string{
-		tspath.ResolvePath(root.Dir, verbatimConfig):             `{"compilerOptions":{"module":"esnext","verbatimModuleSyntax":true}}`,
+		tspath.ResolvePath(root.Dir, isolatedConfig):             `{"compilerOptions":{"module":"esnext","jsx":"preserve","isolatedModules":true,"target":"esnext","noLib":true}}`,
+		tspath.ResolvePath(root.Dir, unusedConfig):               `{"compilerOptions":{"module":"esnext","jsx":"preserve","noUnusedLocals":true,"target":"esnext","noLib":true}}`,
+		tspath.ResolvePath(root.Dir, verbatimConfig):             `{"compilerOptions":{"module":"esnext","jsx":"preserve","verbatimModuleSyntax":true}}`,
 		tspath.ResolvePath(root.Dir, reactJSXConfig):             `{"compilerOptions":{"jsx":"react-jsx","target":"esnext","module":"esnext","noLib":true}}`,
 		tspath.ResolvePath(root.Dir, reactJSXDevConfig):          `{"compilerOptions":{"jsx":"react-jsxdev","target":"esnext","module":"esnext","noLib":true}}`,
 		tspath.ResolvePath(root.Dir, preserveImportSourceConfig): `{"compilerOptions":{"jsx":"preserve","jsxImportSource":"preact","target":"esnext","module":"esnext","noLib":true}}`,
 		tspath.ResolvePath(root.Dir, reactJSXStaleFactoryConfig): `{"compilerOptions":{"jsx":"react-jsx","jsxFactory":"h","jsxFragmentFactory":"Fragment","target":"esnext","module":"esnext","noLib":true}}`,
-		tspath.ResolvePath(root.Dir, reactClassicConfig): `{"compilerOptions":{"jsx":"react","target":"esnext","module":"esnext","noLib":true}}`,
-		tspath.ResolvePath(root.Dir, "jsx-factory.ts"): `export function createElement(_tag: unknown, _props: unknown) { return null; }
+		tspath.ResolvePath(root.Dir, reactClassicConfig):         `{"compilerOptions":{"jsx":"react","target":"esnext","module":"esnext","noLib":true}}`,
+		tspath.ResolvePath(root.Dir, "barrel-factory.ts"):        "export const React = { createElement() {} };",
+		tspath.ResolvePath(root.Dir, "barrel.ts"):                "export type * from './barrel-factory'; export const Frag = 0;",
+		tspath.ResolvePath(root.Dir, "plain-runtime.ts"):         "export const React = {}; export interface Props {}",
+		tspath.ResolvePath(root.Dir, "ui.ts"): `export function h() {}
+export const Frag = 0;
+export enum Choice { A }
+export const enum InlineChoice { A }
+export namespace React { export namespace JSX { export interface IntrinsicElements { box: {} } } }`,
+		tspath.ResolvePath(root.Dir, "jsx-factory.ts"): `export default 1;
+export function createElement(_tag: unknown, _props: unknown) { return null; }
 export namespace JSX {
   export interface IntrinsicElements {
     box: {};
@@ -113,6 +127,13 @@ export const a = value, b = value;`},
 				Options:  map[string]any{"checkUsedVariables": false},
 			},
 			{
+				// A downstream classic transform still needs the file's factory in scope.
+				Code:     "/** @jsx h */\nimport {h} from './ui';\nexport const view = <box />;\nexport {h};",
+				Tsx:      true,
+				Settings: map[string]any{"react": map[string]any{"runtime": "automatic"}},
+				Options:  map[string]any{"checkUsedVariables": false},
+			},
+			{
 				// settings.react pragma + fragment keep factory imports alive under preserve mode.
 				Code:     "import {h, Fragment} from 'preact';\nexport const view = <><div /></>;\nexport {h, Fragment};",
 				Tsx:      true,
@@ -128,6 +149,15 @@ export const a = value, b = value;`},
 				Settings: map[string]any{"react": map[string]any{"runtime": "automatic"}},
 				Options:  map[string]any{"checkUsedVariables": false},
 			},
+			// Factory value and JSX type namespace need not refer to the same binding.
+			{
+				Code: "import type * as React from './jsx-factory.js';\nexport type {React};\nexport const view = <box />;",
+				Tsx:  true, Options: map[string]any{"checkUsedVariables": false},
+			},
+			{
+				Code: "import * as React from './jsx-factory.js';\nexport {React};\nexport function view(React: unknown) { return <box />; }",
+				Tsx:  true, Options: map[string]any{"checkUsedVariables": false},
+			},
 			{
 				// Under bare `jsx: "preserve"` + `settings.react.runtime: "automatic"`, an import
 				// supplying `React.JSX` stays local so removing it cannot trigger TS7026.
@@ -138,6 +168,218 @@ export const a = value, b = value;`},
 			},
 		},
 		[]rule_tester.InvalidTestCase{
+			{
+				// The getter for h must be installed before the cyclic import.
+				Code:     "/** @jsx h */\nimport {h} from './ui';\nexport {h};\nimport {read} from './observer';\nread();\nexport const view = <box />;",
+				Tsx:      true,
+				Settings: map[string]any{"react": map[string]any{"runtime": "automatic"}},
+				Errors:   []rule_tester.InvalidTestCaseError{reexportError("h", 3, 9, 3, 10)},
+			},
+			{
+				// CommonJS getter timing applies to JSX as well as TSX.
+				Code:     "/** @jsx h */\nimport {h} from './ui';\nexport {h};\nimport {read} from './observer';\nread();\nexport const view = <box />;",
+				FileName: "case.jsx",
+				Settings: map[string]any{"react": map[string]any{"runtime": "automatic"}},
+				Errors:   []rule_tester.InvalidTestCaseError{reexportError("h", 3, 9, 3, 10)},
+			},
+			{
+				// TypeScript import-equals also loads the observer synchronously.
+				Code:     "/** @jsx h */\nimport {h} from './ui';\nexport {h};\nimport observer = require('./observer');\nobserver();\nexport const view = <box />;",
+				Tsx:      true,
+				Settings: map[string]any{"react": map[string]any{"runtime": "automatic"}},
+				Errors:   []rule_tester.InvalidTestCaseError{reexportError("h", 3, 9, 3, 10)},
+			},
+			{
+				// A require call can observe the export before the end of the file.
+				Code:     "/** @jsx h */\nimport {h} from './ui';\nexport {h};\nrequire('./observer');\nexport const view = <box />;",
+				FileName: "case.jsx",
+				Settings: map[string]any{"react": map[string]any{"runtime": "automatic"}},
+				Errors:   []rule_tester.InvalidTestCaseError{reexportError("h", 3, 9, 3, 10)},
+			},
+			{
+				// Direct eval can observe the CommonJS getter even without a second module.
+				Code:     "/** @jsx h */\nimport {h} from './ui';\nexport {h};\neval('exports.h');\nexport const view = <box />;",
+				Tsx:      true,
+				Settings: map[string]any{"react": map[string]any{"runtime": "automatic"}},
+				Errors:   []rule_tester.InvalidTestCaseError{reexportError("h", 3, 9, 3, 10)},
+			},
+			{
+				// A non-null assertion disappears before the require call.
+				Code:     "/** @jsx h */\nimport {h} from './ui';\nexport {h};\nrequire!('./observer');\nexport const view = <box />;",
+				Tsx:      true,
+				Settings: map[string]any{"react": map[string]any{"runtime": "automatic"}},
+				Errors:   []rule_tester.InvalidTestCaseError{reexportError("h", 3, 9, 3, 10)},
+			},
+			{
+				// Both aliases are assigned at their own statements, after the observer runs.
+				Code:   "import {h} from './ui';\nrequire('./observer');\nexport const alias = h;",
+				Errors: []rule_tester.InvalidTestCaseError{reexportError("alias", 3, 1, 3, 24)},
+			},
+			{
+				Code:   "import {h} from './ui';\nimport observer = require('./observer');\nobserver();\nexport default h;",
+				Errors: []rule_tester.InvalidTestCaseError{reexportError("default", 4, 1, 4, 18)},
+			},
+			{
+				// Moving the default assignment before a second module is unsafe in CommonJS.
+				Code:     "import defaultExport from './foo.js';\nexport {named} from './foo.js?query';\nexport default defaultExport;",
+				FileName: "test.js",
+				Errors:   []rule_tester.InvalidTestCaseError{reexportError("default", 3, 1, 3, 30)},
+			},
+			{
+				// The reusable export can precede the observer even when the alias follows it.
+				Code:   "import {h} from './ui';\nexport {Frag} from './ui';\nrequire('./observer');\nexport const alias = h;",
+				Errors: []rule_tester.InvalidTestCaseError{reexportError("alias", 4, 1, 4, 24)},
+			},
+			{
+				// CommonJS emits require at the original statement's position.
+				Code:   "export {type Choice} from './ui';\nimport './after.js';\nimport {h} from './ui';\nrun();\nexport {h};",
+				Output: []string{"export {type Choice} from './ui';\nimport './after.js';\nexport {h} from './ui';\nrun();\n"},
+				Errors: []rule_tester.InvalidTestCaseError{reexportError("h", 5, 9, 5, 10)},
+			},
+			{
+				// A cyclic CommonJS consumer must see h before the read.
+				Code:   "export {Choice} from './ui';\nimport {read} from './observer';\nimport {h} from './ui';\nexport {h};\nread(h);",
+				Errors: []rule_tester.InvalidTestCaseError{reexportError("h", 4, 9, 4, 10)},
+			},
+			{
+				// Merging into the erased export would load ./ui before ./after.js,
+				// even though the file factory keeps its import alive.
+				Code:     "/** @jsx h */\nexport {type Choice} from './ui';\nimport './after.js';\nimport {h} from './ui';\nexport {h};\nexport const view = <box />;",
+				Tsx:      true,
+				Settings: map[string]any{"react": map[string]any{"runtime": "automatic"}},
+				Errors:   []rule_tester.InvalidTestCaseError{reexportError("h", 5, 9, 5, 10)},
+			},
+			{
+				// An interface export can disappear without an explicit type modifier.
+				// The remaining import also disappears, so appending is unsafe too.
+				Code:   "export {Props} from './plain-runtime';\nimport './before.js';\nimport {React, type Props} from './plain-runtime';\nimport './after.js';\nexport {React};\nexport type P = Props;",
+				Errors: []rule_tester.InvalidTestCaseError{reexportError("React", 5, 9, 5, 14)},
+			},
+			{
+				// The remaining type specifier cannot keep the first module request.
+				Code:     "import {React, type Props} from './plain-runtime';\nimport './after.js';\nexport {React};\nexport type P = Props;\nexport const view = <box />;",
+				Tsx:      true,
+				Settings: map[string]any{"react": map[string]any{"runtime": "automatic"}},
+				Errors:   []rule_tester.InvalidTestCaseError{reexportError("React", 3, 9, 3, 14)},
+			},
+			{
+				// Only the fragment reference keeps its alias in the emitted module.
+				Code:     "/** @jsx h */\n/** @jsxFrag Frag */\nimport {h} from './ui';\nimport './after.js';\nexport {h};\nconst Frag = 0;\nexport const view = <></>;",
+				Tsx:      true,
+				Settings: map[string]any{"react": map[string]any{"runtime": "automatic"}},
+				Errors:   []rule_tester.InvalidTestCaseError{reexportError("h", 5, 9, 5, 10)},
+			},
+			{
+				// A typeof query cannot keep a fragment's additional factory at emit.
+				Code:   "/** @jsx h */\n/** @jsxFrag Frag */\nimport {h} from './ui';\nexport {h};\nconst Frag = 0;\nexport const view = <></>;\nexport type H = typeof h;",
+				Tsx:    true,
+				Errors: []rule_tester.InvalidTestCaseError{reexportError("h", 4, 9, 4, 10)},
+			},
+			{
+				// Inlining the enum member leaves no runtime read of UI after re-export.
+				Code:   "/** @jsx UI.h */\n/** @jsxFrag Frag */\nimport * as UI from './ui';\nexport {UI};\nconst Frag = 0;\nexport const view = <></>;\nexport const value = UI.InlineChoice.A;",
+				Tsx:    true,
+				Errors: []rule_tester.InvalidTestCaseError{reexportError("UI", 4, 9, 4, 11)},
+			},
+			{
+				// A regular enum member does retain the local namespace import.
+				Code:   "/** @jsx UI.h */\n/** @jsxFrag Frag */\nimport * as UI from './ui';\nexport {UI};\nconst Frag = 0;\nexport const view = <></>;\nexport const value = UI.Choice.A;",
+				Tsx:    true,
+				Output: []string{"/** @jsx UI.h */\n/** @jsxFrag Frag */\nimport * as UI from './ui';\n\nconst Frag = 0;\nexport const view = <></>;\nexport const value = UI.Choice.A;\nexport * as UI from './ui';"},
+				Errors: []rule_tester.InvalidTestCaseError{reexportError("UI", 4, 9, 4, 11)},
+			},
+			{
+				// The local enum disappears, so the factory still needs the import.
+				Code:   "/** @jsx h */\nimport {h} from './ui';\nexport {h};\nexport function view() { const enum h { A } return <box n={h.A} />; }",
+				Tsx:    true,
+				Output: []string{"/** @jsx h */\nimport {h} from './ui';\n\nexport function view() { const enum h { A } return <box n={h.A} />; }\nexport {h} from './ui';"},
+				Errors: []rule_tester.InvalidTestCaseError{reexportError("h", 3, 9, 3, 10)},
+			},
+			{
+				// A sibling const enum cannot keep the first module request in place.
+				Code:   "import {React, Frag, InlineChoice} from './ui';\nimport './after.js';\nexport {Frag};\nexport function view(React: unknown) { return <box />; }\nexport const value = InlineChoice['A'];",
+				Tsx:    true,
+				Errors: []rule_tester.InvalidTestCaseError{reexportError("Frag", 3, 9, 3, 13)},
+			},
+			{
+				// In an enum initializer, even a regular enum member can lose its import.
+				Code:   enumCopy,
+				Tsx:    true,
+				Errors: []rule_tester.InvalidTestCaseError{reexportError("Frag", 3, 9, 3, 13)},
+			},
+			{
+				// isolatedModules keeps the Choice import, preserving evaluation order.
+				Code:     enumCopy,
+				Tsx:      true,
+				TSConfig: isolatedConfig,
+				Output:   []string{"import {React,  Choice} from './ui';\nimport './after.js';\n\nexport function view(React: unknown) { return <box />; }\nexport enum Copy { A = Choice.A }\nexport {Frag} from './ui';"},
+				Errors:   []rule_tester.InvalidTestCaseError{reexportError("Frag", 3, 9, 3, 13)},
+			},
+			{
+				// JSX can resolve React through a type-only export without keeping its import.
+				Code:   "import {React, Frag} from './barrel';\nimport './after.js';\nexport {Frag};\nexport const view = <box />;\ndeclare global { namespace JSX { interface IntrinsicElements { box: {} } } }",
+				Tsx:    true,
+				Errors: []rule_tester.InvalidTestCaseError{reexportError("Frag", 3, 9, 3, 13)},
+			},
+			{
+				// The surviving namespace sibling can vanish during emit.
+				Code:   "import other, * as React from './jsx-factory.js';\nimport './after.js';\nexport {other};\nexport function view(React: unknown) { return <box />; }",
+				Tsx:    true,
+				Errors: []rule_tester.InvalidTestCaseError{reexportError("other", 3, 9, 3, 14)},
+			},
+			{
+				Code: "import type {React} from './ui';\nexport type {React};\nexport const view = <box />;",
+				Tsx:  true, TSConfig: verbatimConfig,
+				Output: []string{"import type {React} from './ui';\n\nexport const view = <box />;\nexport type {React} from './ui';"},
+				Errors: []rule_tester.InvalidTestCaseError{reexportError("React", 2, 14, 2, 19)},
+			},
+			{
+				// Direct eval observes the original value even though JSX uses only its namespace.
+				Code:   "import * as React from './jsx-factory.js';\nexport {React};\neval('React.createElement');\nexport function view(React: unknown) { return <box />; }",
+				Tsx:    true,
+				Errors: []rule_tester.InvalidTestCaseError{reexportError("React", 2, 9, 2, 14)},
+			},
+			{
+				// Elision would move the first runtime request past ./after.js.
+				Code:   "import * as React from './jsx-factory.js';\nimport './after.js';\nexport {React};\nexport function view(React: unknown) { return <box />; }",
+				Tsx:    true,
+				Errors: []rule_tester.InvalidTestCaseError{reexportError("React", 3, 9, 3, 14)},
+			},
+			{
+				// The checker credits the local ambient h, but emitted code sees the import.
+				Code: "/** @jsx h */\nimport {h} from './ui';\nexport {h};\nexport namespace N { declare const h: unknown; export const view = <box />; }",
+				Tsx:  true, TSConfig: unusedConfig,
+				Errors: []rule_tester.InvalidTestCaseError{reexportError("h", 3, 9, 3, 10)},
+			},
+			{
+				// Preserved JSX does not count an enum as a value reference.
+				Code: "/** @jsx h */\nimport {Choice as h} from './ui';\nexport {h};\nexport const view = <box />;",
+				Tsx:  true, TSConfig: unusedConfig,
+				Errors: []rule_tester.InvalidTestCaseError{reexportError("h", 3, 9, 3, 10)},
+			},
+			{
+				Code:     "/** @jsx h */\n/** @jsxFrag Frag */\nimport {h, Frag} from './ui';\nexport const view = <></>;\nexport {Frag};",
+				Tsx:      true,
+				TSConfig: unusedConfig,
+				Output:   []string{"/** @jsx h */\n/** @jsxFrag Frag */\nimport {h, Frag} from './ui';\nexport const view = <></>;\n\nexport {Frag} from './ui';"},
+				Errors:   []rule_tester.InvalidTestCaseError{reexportError("Frag", 5, 9, 5, 13)},
+			},
+			{
+				// A real factory read counts for noUnusedLocals.
+				Code:     "import * as React from './jsx-factory.js';\nexport {React};\nexport const view = <box />;",
+				Tsx:      true,
+				TSConfig: unusedConfig,
+				Output:   []string{"import * as React from './jsx-factory.js';\n\nexport const view = <box />;\nexport * as React from './jsx-factory.js';"},
+				Errors:   []rule_tester.InvalidTestCaseError{reexportError("React", 2, 9, 2, 14)},
+			},
+			{
+				// The parameter shadows the value. The namespace alone cannot
+				// satisfy noUnusedLocals after removing the explicit reference.
+				Code:     "import * as React from './jsx-factory.js';\nexport {React};\nexport function view(React: unknown) { return <box />; }",
+				Tsx:      true,
+				TSConfig: unusedConfig,
+				Errors:   []rule_tester.InvalidTestCaseError{reexportError("React", 2, 9, 2, 14)},
+			},
 			{
 				// The shadowed parameter does not keep the import alive.
 				Code:    "import {value} from 'm';\nfunction read(value) { return value; }\nexport {value};",
@@ -748,6 +990,7 @@ func TestPreferExportFromSyntaxOnlyReactSettings(t *testing.T) {
 		name      string
 		code      string
 		options   map[string]any
+		usedAlias bool
 		wantFixed bool
 	}{
 		{
@@ -762,7 +1005,18 @@ func TestPreferExportFromSyntaxOnlyReactSettings(t *testing.T) {
 			wantFixed: false,
 		},
 		{
-			name:      "exported const matching @jsx pragma withholds autofix",
+			name:      "an unseen automatic runtime can ignore a file factory",
+			code:      "/** @jsx h */\nimport {h} from './factory.js';\nexport {h};\nexport const view = <div />;\n",
+			wantFixed: false,
+		},
+		{
+			name:      "type-only namespace can supply a custom factory's JSX types",
+			code:      "import type * as Local from './factory.js';\nexport type { Local };\nexport const view = <box />;\n",
+			wantFixed: false,
+		},
+		{
+			name:      "exported const matching @jsx is used by the file transform",
+			usedAlias: true,
 			code:      "/** @jsx h */\nimport { runtime } from './factory.js';\nexport const h = runtime;\nvoid runtime;\nexport const view = <div />;\n",
 			wantFixed: false,
 		},
@@ -815,6 +1069,12 @@ func TestPreferExportFromSyntaxOnlyReactSettings(t *testing.T) {
 					Report: func(d rule.RuleDiagnostic) { diagnostics = append(diagnostics, d) },
 				},
 			})
+			if tc.usedAlias {
+				if len(diagnostics) != 0 {
+					t.Fatalf("cannot re-export a locally used alias: %+v", diagnostics)
+				}
+				return
+			}
 			if len(diagnostics) != 1 {
 				t.Fatalf("expected 1 diagnostic, got %d: %+v", len(diagnostics), diagnostics)
 			}

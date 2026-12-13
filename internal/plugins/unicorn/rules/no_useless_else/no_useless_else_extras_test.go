@@ -22,6 +22,25 @@ func TestNoUselessElseCaughtExceptions(t *testing.T) {
 		return branchStart + body + "\n  } else {\n    fallback();\n  }\n}"
 	}
 	valid := []rule_tester.ValidTestCase{
+		// Getting the receiver for super[key] can throw before key runs.
+		{FileName: "case.js", Code: `class C extends Object {
+  constructor(flag, early) {
+    if (flag) {
+      try {
+        try { throw 0; } catch { if (early) return {}; return super[process.exit()]; } finally {}
+      } catch {}
+    } else {
+      fallback();
+    }
+    return {};
+  }
+}`},
+		// Downlevel Object.assign can invoke the destination's setter.
+		{Code: branch("    try { return { __proto__: { set x(v: number) { throw 1; } }, ...{x: 1} }; } catch {}")},
+		{Code: branch("    try { class C { @value() declare x: number; } return; } catch {}")},
+		{Code: branch("    try { class C { @value(`${value}${process.exit()}`) m() {} } } catch {}")},
+		{Code: branch("    try { @value class C {} return; } catch {}")},
+		{Code: branch("    try { class C { @value m() {} static stop = process.exit(); } } catch {}")},
 		{FileName: "case.js", Code: branch("    try { `${value}${process.exit()}`; } catch {}")},
 		{FileName: "case.js", Code: branch("    inner: {\n      try { `${value}${process.exit()}`; } catch { break inner; }\n    }")},
 		{FileName: "case.js", Code: branch("    inner: {\n      try { `${value}${process.exit()}`; } catch {} finally { break inner; }\n    }")},
@@ -118,6 +137,7 @@ func TestNoUselessElseSafeOperations(t *testing.T) {
 	var invalid []rule_tester.InvalidTestCase
 	const prefix = "function run(flag, value) {\n  const status = 1;\n  if (flag) {\n"
 	for _, body := range []string{
+		"    try { try { @value class C {} return; } catch { return; } finally {} } catch {}",
 		"    try { process.exit(status); } catch {}",
 		"    try { process.exit(undefined); } catch {}",
 		"    try { value = 1; process.exit(); } catch {}",
@@ -130,6 +150,7 @@ func TestNoUselessElseSafeOperations(t *testing.T) {
 		"    try { for (const key in process.exit()) {} } catch {}",
 		"    try { return; ({} = value); } catch {}",
 		"    try { `${1}${process.exit()}`; } catch {}",
+		"    try { return `status=${status}`; } catch {}",
 		"    try { value`${value}${process.exit()}`; } catch {}",
 		"    try { value`${value}`; return; } catch { return; }",
 		"    try { if (false) { `${value}${process.exit()}`; } return; } catch {}",
@@ -142,6 +163,12 @@ func TestNoUselessElseSafeOperations(t *testing.T) {
 			Output:   []string{prefix + body + "\n  }\n  fallback();\n}"},
 		})
 	}
+	invalid = append(invalid, rule_tester.InvalidTestCase{
+		FileName: "case.js",
+		Code:     "function run(flag, value) {\n  try { `${value}${process.exit()}`; } catch {\n    if (flag) {\n      return;\n    } else {\n      fallback();\n    }\n  }\n}",
+		Errors:   []rule_tester.InvalidTestCaseError{elseAt(5, 7)},
+		Output:   []string{"function run(flag, value) {\n  try { `${value}${process.exit()}`; } catch {\n    if (flag) {\n      return;\n    }\n    fallback();\n  }\n}"},
+	})
 	const jsx = "    try { return <div title=\"status\" value={process.exit()} />; } catch {}"
 	invalid = append(invalid, rule_tester.InvalidTestCase{
 		FileName: "case.jsx",

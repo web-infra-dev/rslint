@@ -283,6 +283,16 @@ func (s *RefStore) ResolveInFileWithMeaning(node *ast.Node, meaning ast.SymbolFl
 	return sym
 }
 
+// ResolveNameInFile looks up a value by name at a source location, including
+// implicit reads such as JSX factories that have no identifier node. Like
+// ResolveInFile it only consults the file's binder.
+func (s *RefStore) ResolveNameInFile(location *ast.Node, name string) *ast.Symbol {
+	// Match tsgo's value reference lookup. An export or import alias in
+	// a merged namespace can shadow a same-named outer function.
+	sym, _ := s.resolveName(location, name, ast.SymbolFlagsValue|ast.SymbolFlagsExportValue|ast.SymbolFlagsAlias)
+	return sym
+}
+
 // HasImplicitWrapperBinding reports whether the resolved file wrapper supplies
 // a declaration-less, non-global binding with name.
 func (s *RefStore) HasImplicitWrapperBinding(name string) bool {

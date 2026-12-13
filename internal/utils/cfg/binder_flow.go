@@ -103,8 +103,7 @@ func deadWritesFromBinder(
 // Unknown syntax falls back automatically. Among the excluded forms are
 // destructuring (binder groups its writes), literal boolean conditions (binder
 // prunes branches), nested flow roots, and try/finally (different path models).
-// Short-circuit conditions can join differently, and CFG treats for-loop
-// increment expressions as reachable before considering the body's exits.
+// Short-circuit conditions and loop updates can join different flow paths.
 func unsupportedBinderFlow(node *ast.Node) bool {
 	if ast.IsOptionalChain(node) {
 		return true

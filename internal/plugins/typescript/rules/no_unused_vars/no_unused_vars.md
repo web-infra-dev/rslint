@@ -122,14 +122,15 @@ scope, so their top-level bindings can be marked by the comment.
   TypeScript JSX compilation — for example, when linting a JSX file without a
   `tsconfig.json` (and without file JSX comments), or when `settings.react`
   relaxes linting on a `jsx: "preserve"` / `"react-native"` file while
-  TypeScript may still rely on the import for `React`, `React.JSX`, global `JSX`
-  types, or a custom `jsxFactory` configured only in `tsconfig.json` (such as
-  `"jsxFactory": "h"`). Unrelated `import type` declarations are still autofixed
-  normally:
+  TypeScript may still rely on the import for `React`, `React.JSX`, or a
+  custom `jsxFactory` configured only in `tsconfig.json` (such as
+  `"jsxFactory": "h"`). A type-only import can also provide the factory's
+  `JSX` namespace or a fragment factory. If the relevant factory is unknown,
+  removal remains a suggestion. File pragmas can identify unrelated types.
 
   ```tsx
-  // Linted without tsconfig.json (project build uses { "jsx": "react", "jsxFactory": "h" })
-  import { h, type Props } from './factory.js'; // `Props` autofixed; `h` suggested only
+  /** @jsx h */
+  import { h, type Props } from './factory.js'; // --fix removes only Props
   export const root = <div />;
   ```
 

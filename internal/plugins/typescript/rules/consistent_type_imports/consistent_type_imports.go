@@ -247,7 +247,7 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 			}
 			hasFragment := len(jsxFragmentSites) > 0
 			for _, specifier := range specifiers {
-				if unconfiguredCompilerJSX.MayRequireBinding(specifier.name.Text(), false, true, hasFragment) {
+				if unconfiguredCompilerJSX.MayRequireBinding(specifier.name.Text(), hasFragment) {
 					return true
 				}
 			}
