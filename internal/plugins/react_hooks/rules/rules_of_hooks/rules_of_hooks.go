@@ -603,177 +603,177 @@ func runRulesOfHooks(ctx rule.RuleContext, options []any) rule.RuleListeners {
 			additionalRe = parseAdditionalHooks(options, ctx.Settings)
 		}
 	}
-		sourceText := sf.Text()
-		flowSuppressionChecked := false
-		mayHaveFlowSuppression := false
-		var codePaths map[*ast.Node]*hookCodePath
-		pathStateFor := func(node *ast.Node) (hookPathState, *ast.Node) {
-			root := cfg.RootOf(node)
-			if root == nil {
-				return hookPathState{}, nil
-			}
-			codePath := codePaths[root]
-			if codePath == nil {
-				if codePaths == nil {
-					codePaths = make(map[*ast.Node]*hookCodePath)
-				}
-				codePath = buildHookCodePath(root)
-				codePaths[root] = codePath
-			}
-			return codePath.state(node), root
+	sourceText := sf.Text()
+	flowSuppressionChecked := false
+	mayHaveFlowSuppression := false
+	var codePaths map[*ast.Node]*hookCodePath
+	pathStateFor := func(node *ast.Node) (hookPathState, *ast.Node) {
+		root := cfg.RootOf(node)
+		if root == nil {
+			return hookPathState{}, nil
 		}
-		isFlowSuppressed := func(node *ast.Node) bool {
-			if !flowSuppressionChecked {
-				flowSuppressionChecked = true
-				mayHaveFlowSuppression = strings.Contains(sourceText, "$FlowFixMe[react-rule-hook]")
+		codePath := codePaths[root]
+		if codePath == nil {
+			if codePaths == nil {
+				codePaths = make(map[*ast.Node]*hookCodePath)
 			}
-			return mayHaveFlowSuppression && hasFlowSuppression(sf, node)
+			codePath = buildHookCodePath(root)
+			codePaths[root] = codePath
 		}
+		return codePath.state(node), root
+	}
+	isFlowSuppressed := func(node *ast.Node) bool {
+		if !flowSuppressionChecked {
+			flowSuppressionChecked = true
+			mayHaveFlowSuppression = strings.Contains(sourceText, "$FlowFixMe[react-rule-hook]")
+		}
+		return mayHaveFlowSuppression && hasFlowSuppression(sf, node)
+	}
 
-		report := func(node *ast.Node, msg string) {
+	report := func(node *ast.Node, msg string) {
+		if isFlowSuppressed(node) {
+			return
+		}
+		ctx.ReportRange(reportRange(sourceText, node), rule.RuleMessage{Description: msg})
+	}
+
+	listeners := rule.RuleListeners{
+		ast.KindCallExpression: func(node *ast.Node) {
+			call := node.AsCallExpression()
+			callee := call.Expression
+			if !mayBeHookCallee(callee) || !isHookCallee(callee) {
+				return
+			}
+
+			// Inline-call useEffectEvent that isn't being assigned.
+			// Mirrors upstream's standalone check: useEffectEvent must
+			// either bind to a variable or be a top-level expression
+			// statement. Anything else (`<Child onClick={useEffectEvent(...)} />`)
+			// is reported as the "passed down" variant.
+			if isUseEffectEventCallee(callee) {
+				p := node.Parent
+				if p != nil && p.Kind != ast.KindVariableDeclaration && p.Kind != ast.KindExpressionStatement {
+					report(node, useEffectEventErrorMessage("", false))
+				}
+			}
+
+			fn := findEnclosingFunction(node)
+			isUse := isUseIdentifier(callee)
+			pathState, codePathRoot := pathStateFor(node)
+
+			// Upstream skips every rule-of-hooks diagnostic for an
+			// unreachable code path segment.
+			if !pathState.reachable {
+				return
+			}
+
+			// Try/catch + use(): hard error, distinct from any other.
+			if isUse && isInsideTryCatchOfFunction(node, fn) {
+				report(callee, fmt.Sprintf(`React Hook "%s" cannot be called in a try/catch block.`, makeHookText(callee, sf)))
+			}
+
+			// ESLint checks both cyclic code path segments and a syntactic
+			// do/while ancestor. The latter is an explicit upstream special
+			// case, while cycle membership comes from the shared CFG.
+			inAnyLoop := pathState.cyclic || isInsideDoWhileLoop(node, codePathRoot)
+			if !isUse {
+				if inAnyLoop {
+					report(callee, fmt.Sprintf(
+						`React Hook "%s" may be executed more than once. Possibly because it is called in a loop. React Hooks must be called in the exact same order in every component render.`,
+						makeHookText(callee, sf),
+					))
+				}
+			}
+
+			// Container classification.
+			if fn == nil {
+				report(callee, fmt.Sprintf(
+					`React Hook "%s" cannot be called at the top level. React Hooks must be called in a React function component or a custom React Hook function.`,
+					makeHookText(callee, sf),
+				))
+				return
+			}
+
+			if isComponentOrHookFn(fn) {
+				if hasAsyncModifier(fn) {
+					report(callee, fmt.Sprintf(`React Hook "%s" cannot be called in an async function.`, makeHookText(callee, sf)))
+					return
+				}
+				if isUse || inAnyLoop {
+					return
+				}
+				if !pathState.onEveryFinalPath {
+					suffix := ""
+					if pathState.possiblyEarlyReturn {
+						suffix = " Did you accidentally call a React Hook after an early return?"
+					}
+					report(callee, fmt.Sprintf(
+						`React Hook "%s" is called conditionally. React Hooks must be called in the exact same order in every component render.%s`,
+						makeHookText(callee, sf), suffix,
+					))
+				}
+				return
+			}
+
+			// Class member.
+			if isClassMember(fn) {
+				report(callee, fmt.Sprintf(
+					`React Hook "%s" cannot be called in a class component. React Hooks must be called in a React function component or a custom React Hook function.`,
+					makeHookText(callee, sf),
+				))
+				return
+			}
+
+			// Named function (non-component, non-hook).
+			if name := getFunctionName(fn); name != nil {
+				report(callee, fmt.Sprintf(
+					`React Hook "%s" is called in function "%s" that is neither a React function component nor a custom React Hook function. React component names must start with an uppercase letter. React Hook names must start with the word "use".`,
+					makeHookText(callee, sf), nameText(name, sf),
+				))
+				return
+			}
+
+			// Anonymous callback inside (somewhere) a component or hook.
+			if !isUse && isInsideComponentOrHook(node) {
+				report(callee, fmt.Sprintf(
+					`React Hook "%s" cannot be called inside a callback. React Hooks must be called in a React function component or a custom React Hook function.`,
+					makeHookText(callee, sf),
+				))
+			}
+		},
+	}
+
+	if registry != nil {
+		listeners[ast.KindIdentifier] = func(node *ast.Node) {
+			name := node.AsIdentifier().Text
+			if !registry.hasName(name) || !isReferenceIdentifier(node) {
+				return
+			}
+
+			// RefStore resolves the common local-binding path without a
+			// TypeChecker round trip. A name-based fallback remains for
+			// direct callers that provide neither facility.
+			container, resolved := resolveBinding(ctx, node)
+			if !resolved {
+				container = registry.resolveContainer(node, name)
+			}
+			if container == nil {
+				return
+			}
+			if isInsideEffectArgument(node, additionalRe) {
+				return
+			}
+			called := false
+			if p := node.Parent; p != nil && p.Kind == ast.KindCallExpression {
+				if p.AsCallExpression().Expression == node {
+					called = true
+				}
+			}
 			if isFlowSuppressed(node) {
 				return
 			}
-			ctx.ReportRange(reportRange(sourceText, node), rule.RuleMessage{Description: msg})
+			ctx.ReportRange(reportRange(sourceText, node), rule.RuleMessage{Description: useEffectEventErrorMessage(name, called)})
 		}
-
-		listeners := rule.RuleListeners{
-			ast.KindCallExpression: func(node *ast.Node) {
-				call := node.AsCallExpression()
-				callee := call.Expression
-				if !mayBeHookCallee(callee) || !isHookCallee(callee) {
-					return
-				}
-
-				// Inline-call useEffectEvent that isn't being assigned.
-				// Mirrors upstream's standalone check: useEffectEvent must
-				// either bind to a variable or be a top-level expression
-				// statement. Anything else (`<Child onClick={useEffectEvent(...)} />`)
-				// is reported as the "passed down" variant.
-				if isUseEffectEventCallee(callee) {
-					p := node.Parent
-					if p != nil && p.Kind != ast.KindVariableDeclaration && p.Kind != ast.KindExpressionStatement {
-						report(node, useEffectEventErrorMessage("", false))
-					}
-				}
-
-				fn := findEnclosingFunction(node)
-				isUse := isUseIdentifier(callee)
-				pathState, codePathRoot := pathStateFor(node)
-
-				// Upstream skips every rule-of-hooks diagnostic for an
-				// unreachable code path segment.
-				if !pathState.reachable {
-					return
-				}
-
-				// Try/catch + use(): hard error, distinct from any other.
-				if isUse && isInsideTryCatchOfFunction(node, fn) {
-					report(callee, fmt.Sprintf(`React Hook "%s" cannot be called in a try/catch block.`, makeHookText(callee, sf)))
-				}
-
-				// ESLint checks both cyclic code path segments and a syntactic
-				// do/while ancestor. The latter is an explicit upstream special
-				// case, while cycle membership comes from the shared CFG.
-				inAnyLoop := pathState.cyclic || isInsideDoWhileLoop(node, codePathRoot)
-				if !isUse {
-					if inAnyLoop {
-						report(callee, fmt.Sprintf(
-							`React Hook "%s" may be executed more than once. Possibly because it is called in a loop. React Hooks must be called in the exact same order in every component render.`,
-							makeHookText(callee, sf),
-						))
-					}
-				}
-
-				// Container classification.
-				if fn == nil {
-					report(callee, fmt.Sprintf(
-						`React Hook "%s" cannot be called at the top level. React Hooks must be called in a React function component or a custom React Hook function.`,
-						makeHookText(callee, sf),
-					))
-					return
-				}
-
-				if isComponentOrHookFn(fn) {
-					if hasAsyncModifier(fn) {
-						report(callee, fmt.Sprintf(`React Hook "%s" cannot be called in an async function.`, makeHookText(callee, sf)))
-						return
-					}
-					if isUse || inAnyLoop {
-						return
-					}
-					if !pathState.onEveryFinalPath {
-						suffix := ""
-						if pathState.possiblyEarlyReturn {
-							suffix = " Did you accidentally call a React Hook after an early return?"
-						}
-						report(callee, fmt.Sprintf(
-							`React Hook "%s" is called conditionally. React Hooks must be called in the exact same order in every component render.%s`,
-							makeHookText(callee, sf), suffix,
-						))
-					}
-					return
-				}
-
-				// Class member.
-				if isClassMember(fn) {
-					report(callee, fmt.Sprintf(
-						`React Hook "%s" cannot be called in a class component. React Hooks must be called in a React function component or a custom React Hook function.`,
-						makeHookText(callee, sf),
-					))
-					return
-				}
-
-				// Named function (non-component, non-hook).
-				if name := getFunctionName(fn); name != nil {
-					report(callee, fmt.Sprintf(
-						`React Hook "%s" is called in function "%s" that is neither a React function component nor a custom React Hook function. React component names must start with an uppercase letter. React Hook names must start with the word "use".`,
-						makeHookText(callee, sf), nameText(name, sf),
-					))
-					return
-				}
-
-				// Anonymous callback inside (somewhere) a component or hook.
-				if !isUse && isInsideComponentOrHook(node) {
-					report(callee, fmt.Sprintf(
-						`React Hook "%s" cannot be called inside a callback. React Hooks must be called in a React function component or a custom React Hook function.`,
-						makeHookText(callee, sf),
-					))
-				}
-			},
-		}
-
-		if registry != nil {
-			listeners[ast.KindIdentifier] = func(node *ast.Node) {
-				name := node.AsIdentifier().Text
-				if !registry.hasName(name) || !isReferenceIdentifier(node) {
-					return
-				}
-
-				// RefStore resolves the common local-binding path without a
-				// TypeChecker round trip. A name-based fallback remains for
-				// direct callers that provide neither facility.
-				container, resolved := resolveBinding(ctx, node)
-				if !resolved {
-					container = registry.resolveContainer(node, name)
-				}
-				if container == nil {
-					return
-				}
-				if isInsideEffectArgument(node, additionalRe) {
-					return
-				}
-				called := false
-				if p := node.Parent; p != nil && p.Kind == ast.KindCallExpression {
-					if p.AsCallExpression().Expression == node {
-						called = true
-					}
-				}
-				if isFlowSuppressed(node) {
-					return
-				}
-				ctx.ReportRange(reportRange(sourceText, node), rule.RuleMessage{Description: useEffectEventErrorMessage(name, called)})
-			}
-		}
-		return listeners
 	}
+	return listeners
+}

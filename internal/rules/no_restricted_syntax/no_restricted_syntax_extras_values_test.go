@@ -10,7 +10,6 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	tsparser "github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
-	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
@@ -940,14 +939,8 @@ func BenchmarkNoRestrictedSyntaxNonMatchingFile(b *testing.B) {
 		}
 	})
 
-	b.Run("pure_ident_environment_bound", func(b *testing.B) {
-		raw, progSF, err := rule_tester.NewProgramHelper(fixtures.GetRootDir()).CreateTestProgram(sb.String(), "file.ts", "tsconfig.json")
-		if err != nil {
-			b.Fatal(err)
-		}
-		p := program.NewFromCompiler(raw)
-		env := &rule.RuleEnvironment{}
-		boundCtx := (rule.RuleContext{SourceFile: progSF}).WithProgram(p).WithFileCache(rule.NewFileCacheWithEnvironment("/", env))
+	b.Run("pure_ident_prepared", func(b *testing.B) {
+		boundCtx := ctx.WithFileCache(&rule.FileCache{Options: new(rule.OptionCache)})
 		pureOpts := []any{
 			"CallExpression[callee.name='eval']",
 			"MemberExpression[object.name='console'][property.name='log']",
@@ -957,7 +950,7 @@ func BenchmarkNoRestrictedSyntaxNonMatchingFile(b *testing.B) {
 		b.ResetTimer()
 		for b.Loop() {
 			listeners := NoRestrictedSyntaxRule.Run(boundCtx, pureOpts)
-			dispatchListenersForTest(progSF, listeners)
+			dispatchListenersForTest(sf, listeners)
 		}
 	})
 }

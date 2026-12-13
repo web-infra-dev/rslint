@@ -476,17 +476,26 @@ func snapshotOverlayMap(snapshot SourceSnapshot) map[string]string {
 func TestAutofixProviderReusesRuleBufferAfterRelease(t *testing.T) {
 	// The provider owns a reusable selection buffer for the unchanged target.
 	// Its content is immutable until the generation is released.
-	cold := []rule.ConfiguredRule{{Name: "test/second", Severity: rule.SeverityError, Run: func(ctx rule.RuleContext) rule.RuleListeners { return nil }}}
-	rewrite := func(name, old, next string) rule.ConfiguredRule {
-		return rule.ConfiguredRule{Name: name, Severity: rule.SeverityError, Run: func(ctx rule.RuleContext) rule.RuleListeners {
-			if ctx.SourceFile.Text() == old {
-				r := core.NewTextRange(0, len(old))
-				ctx.ReportRangeWithFixes(r, rule.RuleMessage{Id: "rewrite", Description: "rewrite"}, rule.RuleFix{Range: r, Text: next})
-			}
-			return nil
-		}}
+	environment := &rule.RuleEnvironment{}
+	rewrite := func(name string, options []any, next string) rule.ConfiguredRule {
+		return rule.ConfiguredRule{
+			Name:        name,
+			Severity:    rule.SeverityError,
+			Environment: environment,
+			Options:     options,
+			Run: func(ctx rule.RuleContext) rule.RuleListeners {
+				old := rule.CachedByOptions(ctx, options, func() string { return options[0].(string) })
+				if ctx.SourceFile.Text() == old {
+					r := core.NewTextRange(0, len(old))
+					ctx.ReportRangeWithFixes(r, rule.RuleMessage{Id: "rewrite", Description: "rewrite"}, rule.RuleFix{Range: r, Text: next})
+				}
+				return nil
+			},
+		}
 	}
-	hot := []rule.ConfiguredRule{rewrite("test/first", "a", "b")}
+	hot := []rule.ConfiguredRule{rewrite("test/first", []any{"a"}, "b")}
+	options := []any{"x"}
+	cold := []rule.ConfiguredRule{rewrite("test/second", options, "d")}
 	base := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{"/proj/a.js": "a", "/proj/b.js": "c"})
 	pc := utils.NewParseCache()
 	paths := []string{"/proj/a.js", "/proj/b.js"}
@@ -497,6 +506,10 @@ func TestAutofixProviderReusesRuleBufferAfterRelease(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		release := func() {
+			options[0] = "c"
+			cold[0] = rewrite("test/second", options, "d")
+		}
 		return Generation{Native: NativeGeneration{
 			Programs: []*program.Program{prog}, TargetsByProgram: [][]string{paths}, SingleThreaded: true, Cwd: "/proj",
 			RulesForFile: func(file *ast.SourceFile) []rule.ConfiguredRule {
@@ -506,7 +519,7 @@ func TestAutofixProviderReusesRuleBufferAfterRelease(t *testing.T) {
 				return hot
 			}},
 			Target: TargetProjection{ReadText: func(path string, source ast.SourceFileLike) (string, error) { return source.Text(), nil }},
-		}, func() { cold[0] = rewrite("test/second", "c", "d") }, nil
+		}, release, nil
 	})
 	result, err := RunPipeline(context.Background(), NewAutofixRequest(provider, ObservationPolicy{Demand: ArtifactDemand{Native: rule.EditDemandAutofix}}, AutofixPolicy{}, nil))
 	if err != nil {
@@ -566,15 +579,20 @@ func TestAutofixDirtyConeSkipsUntouchedProgramsAndPureSyntaxFiles(t *testing.T) 
 		countsMu.Unlock()
 	}
 
+	environment := &rule.RuleEnvironment{}
+	options := []any{"let"}
 	configured := []rule.ConfiguredRule{
 		{
-			Name:     "test/fix-let",
-			Severity: rule.SeverityError,
+			Name:        "test/fix-let",
+			Environment: environment,
+			Options:     options,
+			Severity:    rule.SeverityError,
 			Run: func(ctx rule.RuleContext) rule.RuleListeners {
 				recordRun(ctx.SourceFile.FileName().AsString())
 				text := ctx.SourceFile.Text()
-				if idx := strings.Index(text, "let "); idx >= 0 {
-					r := core.NewTextRange(idx, idx+3)
+				keyword := rule.CachedByOptions(ctx, options, func() string { return options[0].(string) })
+				if idx := strings.Index(text, keyword+" "); idx >= 0 {
+					r := core.NewTextRange(idx, idx+len(keyword))
 					ctx.ReportRangeWithFixes(r, rule.RuleMessage{Id: "let", Description: "use const"}, rule.RuleFix{
 						Range: r,
 						Text:  "const",
@@ -584,8 +602,9 @@ func TestAutofixDirtyConeSkipsUntouchedProgramsAndPureSyntaxFiles(t *testing.T) 
 			},
 		},
 		{
-			Name:     "test/unfixable-marker",
-			Severity: rule.SeverityWarning,
+			Name:        "test/unfixable-marker",
+			Environment: environment,
+			Severity:    rule.SeverityWarning,
 			Run: func(ctx rule.RuleContext) rule.RuleListeners {
 				text := ctx.SourceFile.Text()
 				if strings.Contains(text, "b1:") || strings.Contains(text, "keepWarn") {

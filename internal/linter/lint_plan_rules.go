@@ -16,6 +16,7 @@ type preparedRuleSet struct {
 	plugins []rule.ConfiguredRule
 
 	environment           *rule.RuleEnvironment
+	options               rule.OptionCache
 	pluginLanguageOptions rule.LanguageOptions
 	key                   ruleSetKey
 	requiresCrossFileAST  bool
