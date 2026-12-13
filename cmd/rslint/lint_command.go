@@ -510,6 +510,7 @@ func handleLintCommand(args lintArgs, ctx context.Context, dispatch linter.Eslin
 	provider := &cliGenerationProvider{
 		typeCheckPaths: preferredCallerPaths,
 		initial: func(ctx context.Context) (loader.LoadResult, vfs.FS, error) {
+			generationFS := programSession.FS()
 			binding, err := createPrograms(programSession, projectRequest)
 			if err != nil {
 				return loader.LoadResult{}, nil, err
@@ -517,7 +518,7 @@ func handleLintCommand(args lintArgs, ctx context.Context, dispatch linter.Eslin
 			if err := activate(); err != nil {
 				return loader.LoadResult{}, nil, err
 			}
-			return binding, programSession.FS(), nil
+			return binding, generationFS, nil
 		},
 		rebuild: func(ctx context.Context, snapshot linter.SourceSnapshot) (loader.LoadResult, vfs.FS, error) {
 			if err := ctx.Err(); err != nil {
@@ -537,6 +538,7 @@ func handleLintCommand(args lintArgs, ctx context.Context, dispatch linter.Eslin
 			roundSession := loader.NewSession(utils.NewOverlayVFS(sourceFS, overrides))
 			roundRequest := projectRequest
 			roundRequest.IncludeProgramRootIdentities = false
+			generationFS := roundSession.FS()
 			binding, err := createPrograms(roundSession, roundRequest)
 			if err != nil {
 				return loader.LoadResult{}, nil, err
@@ -544,7 +546,7 @@ func handleLintCommand(args lintArgs, ctx context.Context, dispatch linter.Eslin
 			if err := ctx.Err(); err != nil {
 				return loader.LoadResult{}, nil, err
 			}
-			return binding, roundSession.FS(), nil
+			return binding, generationFS, nil
 		},
 		generation: generationForBinding,
 	}

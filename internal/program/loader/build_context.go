@@ -34,86 +34,96 @@ import (
 // or concurrent-query coalescing, and tsconfig extends parsing uses the upstream
 // no-cache path. ParseCache keeps its own independent escape hatch.
 type buildContext struct {
-	fs                  vfs.FS
-	parseCache          *utils.ParseCache
-	metadataFS          *programMetadataFS
-	extendedConfigCache *programExtendedConfigCache
+	parseCache *utils.ParseCache // content-keyed ASTs survive source changes
+	current    atomic.Pointer[sourceGeneration]
 }
 
-// newBuildContext creates a context for exactly one final VFS view.
-// Callers must apply overlays and canonical-path wrappers before constructing
-// the context so cached bytes can never bypass request-local file contents.
+// The source reader and its filesystem are published together. Disabling
+// compiler metadata caching does not change the lifetime of disk observations.
+type sourceGeneration struct {
+	*programSourceFS
+	sources *utils.ParseCache
+	read    func(string) (string, bool)
+}
+
+// Callers compose path projections and overlays before constructing a context.
 func newBuildContext(fs vfs.FS) *buildContext {
-	context := &buildContext{
-		fs:         fs,
-		parseCache: utils.NewParseCache(),
-	}
-	if os.Getenv("RSLINT_DISABLE_PROGRAM_METADATA_CACHE") != "" {
-		return context
-	}
-
-	metadataFS := newProgramMetadataFS(fs)
-	context.fs = metadataFS
-	context.metadataFS = metadataFS
-	context.extendedConfigCache = &programExtendedConfigCache{
-		metadataFS: metadataFS,
-	}
-	return context
+	c := &buildContext{parseCache: utils.NewParseCache()}
+	c.current.Store(c.newGeneration(fs, os.Getenv("RSLINT_DISABLE_PROGRAM_METADATA_CACHE") == ""))
+	return c
 }
 
-// FS returns the logical VFS view used by non-compiler consumers for this
-// invocation/request. Compiler hosts may use a context-owned derived view that
-// delegates to this one without changing its path or content semantics.
+func (c *buildContext) newGeneration(base vfs.FS, cacheMetadata bool) *sourceGeneration {
+	g := &sourceGeneration{
+		programSourceFS: &programSourceFS{FS: base, current: &c.current},
+		sources:         utils.NewParseCache(),
+	}
+	if cacheMetadata {
+		g.metadata = newMetadataView(g.programSourceFS)
+	}
+	g.read = g.sources.SnapshotReader(g.fs())
+	return g
+}
+
+func (g *sourceGeneration) fs() vfs.FS {
+	if g.metadata != nil {
+		return g.metadata
+	}
+	// Managed disk views still need cross-generation write notifications
+	// when the compiler metadata cache is disabled.
+	if _, managed := g.FS.(utils.SourceView); managed {
+		return g.programSourceFS
+	}
+	return g.FS
+}
+
+func (g *sourceGeneration) compilerFS() vfs.FS {
+	if g.metadata != nil {
+		if parallel := g.metadata.parallelFS.Load(); parallel != nil {
+			return parallel
+		}
+	}
+	return g.fs()
+}
+
 func (c *buildContext) FS() vfs.FS {
-	return c.fs
+	return c.current.Load().fs()
 }
 
-// enableConcurrentProgramQueries switches future compiler hosts in this
-// context to one shared VFS view that caches cross-Program metadata queries
-// and coalesces same-path Realpath misses. It must be called only after
-// choosing a genuinely parallel Program build; FS and every non-Program
-// consumer retain the original view.
 func (c *buildContext) enableConcurrentProgramQueries() {
-	if c.metadataFS == nil || c.metadataFS.parallelFS.Load() != nil {
-		return
+	if view := c.current.Load().metadata; view != nil {
+		view.enableParallel()
 	}
-	c.metadataFS.parallelFS.CompareAndSwap(nil, newParallelProgramFS(c.fs))
 }
 
 func (c *buildContext) compilerFS() vfs.FS {
-	if c.metadataFS != nil {
-		if fs := c.metadataFS.parallelFS.Load(); fs != nil {
-			return fs
-		}
-	}
-	return c.fs
+	return c.current.Load().compilerFS()
 }
 
-// newCompilerHostWithCache returns a host wired to every cache owned by the context.
-// Project-reference configs are registered before ts-go reads them; extended
-// configs are registered by programExtendedConfigCache.
 func (c *buildContext) newCompilerHostWithCache(cwd string) compiler.CompilerHost {
-	host := c.newCompilerHost(cwd)
-	return utils.WithParseCache(host, c.parseCache)
+	host, sources := c.compilerHost(cwd)
+	return utils.WithCompilerCaches(host, c.parseCache, sources)
 }
 
-// newTransientCompilerHost shares source snapshots with Program construction
-// without publishing its bound ASTs into the project-owned parse cache.
 func (c *buildContext) newTransientCompilerHost(cwd string) compiler.CompilerHost {
-	host := c.newCompilerHost(cwd)
-	return utils.WithSourceSnapshots(host, c.parseCache)
+	host, sources := c.compilerHost(cwd)
+	return utils.WithSourceSnapshots(host, sources)
 }
 
 func (c *buildContext) newCompilerHost(cwd string) compiler.CompilerHost {
-	host := compiler.NewCompilerHost(c.compilerFS(), bundled.LibPath(), c.extendedConfigCacheInterface(), nil, nil)
-	host = utils.WithCurrentDirectory(host, cwd)
-	if c.metadataFS != nil {
-		host = &programBuildCompilerHost{
-			CompilerHost: host,
-			context:      c,
-		}
-	}
+	host, _ := c.compilerHost(cwd)
 	return host
+}
+
+func (c *buildContext) compilerHost(cwd string) (compiler.CompilerHost, *utils.ParseCache) {
+	g := c.current.Load()
+	view := g.metadata
+	if view == nil {
+		host := compiler.NewCompilerHost(g.fs(), bundled.LibPath(), nil, nil, nil)
+		return utils.WithCurrentDirectory(host, cwd), g.sources
+	}
+	host := compiler.NewCompilerHost(g.compilerFS(), bundled.LibPath(), &view.extended, nil, nil)
+	return &programBuildCompilerHost{CompilerHost: utils.WithCurrentDirectory(host, cwd), view: view}, g.sources
 }
 
 // createProjectProgram creates a tsconfig-backed Program and preserves the
@@ -173,49 +183,36 @@ func (c *buildContext) setWeakASTs(weakASTs bool) {
 	c.parseCache.SetWeakASTs(weakASTs)
 }
 
-func (c *buildContext) rotateParallelFS() {
-	if c.metadataFS == nil {
-		return
-	}
-	for {
-		current := c.metadataFS.parallelFS.Load()
-		if current == nil {
-			return
-		}
-		if c.metadataFS.parallelFS.CompareAndSwap(current, newParallelProgramFS(c.fs)) {
-			return
-		}
-	}
-}
-
-// invalidateSourceSnapshots begins a fresh source generation before Programs
-// are rebuilt after a fix write. Published Programs retain their immutable
-// parallelProgramFS snapshot, while future compiler hosts receive a fresh instance.
+// Publish one complete generation. Previously returned Programs retain their
+// own filesystem and config reads. Source text is released after the swap.
 func (c *buildContext) invalidateSourceSnapshots() {
-	c.parseCache.InvalidateSourceSnapshots()
-	c.rotateParallelFS()
+	previous := c.current.Load()
+	next := c.newGeneration(utils.NextSourceFS(previous.FS), previous.metadata != nil)
+	if previous.metadata != nil && previous.metadata.parallelFS.Load() != nil {
+		next.metadata.enableParallel()
+	}
+	c.current.Store(next)
+	previous.sources.InvalidateSourceSnapshots()
 }
 
 func (c *buildContext) registerTSConfig(fileName string) {
-	if c.metadataFS != nil {
-		c.metadataFS.registerTSConfig(fileName)
+	if view := c.current.Load().metadata; view != nil {
+		view.registerTSConfig(fileName)
 	}
 }
 
-// extendedConfigCacheInterface avoids converting a nil concrete pointer into a
-// non-nil interface when the diagnostic escape hatch disables metadata caches.
 func (c *buildContext) extendedConfigCacheInterface() tsoptions.ExtendedConfigCache {
-	if c.extendedConfigCache == nil {
-		return nil
+	if view := c.current.Load().metadata; view != nil {
+		return &view.extended
 	}
-	return c.extendedConfigCache
+	return nil
 }
 
 // programBuildCompilerHost only adds project-reference registration to the
 // upstream compiler host. All other CompilerHost behavior remains delegated.
 type programBuildCompilerHost struct {
 	compiler.CompilerHost
-	context *buildContext
+	view *programMetadataFS
 }
 
 func (h *programBuildCompilerHost) GetCurrentDirectory() tspath.RootedDirectoryPath {
@@ -223,14 +220,14 @@ func (h *programBuildCompilerHost) GetCurrentDirectory() tspath.RootedDirectoryP
 }
 
 func (h *programBuildCompilerHost) GetResolvedProjectReference(fileName tspath.RootedFilePath, path tspath.PathKey) *tsoptions.ParsedCommandLine {
-	h.context.registerTSConfig(fileName.AsString())
+	h.view.registerTSConfig(fileName.AsString())
 	commandLine, _ := tsoptions.GetParsedCommandLineOfConfigFilePath(
 		fileName,
 		path,
 		nil,
 		nil,
 		tsoptions.NewDefaultParseConfigHost(h.FS()),
-		h.context.extendedConfigCacheInterface(),
+		&h.view.extended,
 	)
 	return commandLine
 }
@@ -259,7 +256,7 @@ func (c *programExtendedConfigCache) GetExtendedConfig(
 ) *tsoptions.ExtendedConfigCacheEntry {
 	key := fileName.AsString()
 	c.metadataFS.registerTSConfig(key)
-	generation := c.metadataFS.currentExtendedConfigGeneration()
+	generation := c.metadataFS.extendedConfigGeneration.Load()
 	if cached, ok := generation.entries.Load(key); ok {
 		return mustExtendedConfigCacheEntry(cached)
 	}
@@ -286,11 +283,12 @@ func mustExtendedConfigCacheEntry(value any) *tsoptions.ExtendedConfigCacheEntry
 // or resolves the key to a real path; lexical, symlink, case, and overlay
 // aliases therefore cannot be merged accidentally.
 type programMetadataFS struct {
-	vfs.FS
+	*programSourceFS
+	parallelFS               atomic.Pointer[parallelProgramFS]
+	extended                 programExtendedConfigCache
 	configPaths              sync.Map // exact fileName -> struct{}
 	generation               atomic.Pointer[programMetadataGeneration]
 	extendedConfigGeneration atomic.Pointer[programExtendedConfigGeneration]
-	parallelFS               atomic.Pointer[parallelProgramFS]
 }
 
 type programMetadataGeneration struct {
@@ -306,11 +304,12 @@ type programMetadataRead struct {
 
 var _ vfs.FS = (*programMetadataFS)(nil)
 
-func newProgramMetadataFS(fs vfs.FS) *programMetadataFS {
-	result := &programMetadataFS{FS: fs}
-	result.generation.Store(&programMetadataGeneration{})
-	result.extendedConfigGeneration.Store(&programExtendedConfigGeneration{})
-	return result
+func newMetadataView(base *programSourceFS) *programMetadataFS {
+	f := &programMetadataFS{programSourceFS: base}
+	f.extended.metadataFS = f
+	f.generation.Store(&programMetadataGeneration{})
+	f.extendedConfigGeneration.Store(&programExtendedConfigGeneration{})
+	return f
 }
 
 func (f *programMetadataFS) registerTSConfig(fileName string) {
@@ -338,7 +337,7 @@ func (f *programMetadataFS) ReadFile(fileName tspath.RootedFilePath) (string, bo
 		return f.FS.ReadFile(fileName)
 	}
 
-	generation := f.currentGeneration()
+	generation := f.generation.Load()
 	for {
 		actual, ok := generation.entries.Load(key)
 		if !ok {
@@ -363,7 +362,7 @@ func (f *programMetadataFS) ReadFile(fileName tspath.RootedFilePath) (string, bo
 // ReadSourceBOM forwards to the wrapped VFS. Embedding vfs.FS promotes only
 // that interface's methods, so this layer has to pass [BOMSource] through by
 // hand or every overlay identity below it becomes invisible.
-func (f *programMetadataFS) ReadSourceBOM(path string) (bool, error) {
+func (f *programSourceFS) ReadSourceBOM(path string) (bool, error) {
 	return utils.ReadSourceBOM(f.FS, path)
 }
 
@@ -411,101 +410,65 @@ func (f *programMetadataFS) readAndPublish(
 	return content, ok
 }
 
-func (f *programMetadataFS) currentGeneration() *programMetadataGeneration {
-	for {
-		if generation := f.generation.Load(); generation != nil {
-			return generation
-		}
-		generation := &programMetadataGeneration{}
-		if f.generation.CompareAndSwap(nil, generation) {
-			return generation
-		}
+// programSourceFS forwards mutations to the active disk view even when
+// compiler metadata caching is disabled. It holds no source text.
+type programSourceFS struct {
+	vfs.FS
+	current  *atomic.Pointer[sourceGeneration]
+	metadata *programMetadataFS
+}
+
+// An older Program can still write through its own FS. The writer's VFS
+// observes the mutation directly. Notify the active view as well, without
+// modifying disk or compiler caches belonging to other published Programs.
+func (f *programSourceFS) afterWrite(timestampsOnly bool) {
+	f.metadata.invalidate(timestampsOnly)
+	if active := f.current.Load(); active.programSourceFS != f {
+		utils.InvalidateSourceFS(active.FS, timestampsOnly)
+		active.metadata.invalidate(timestampsOnly)
 	}
 }
 
-func (f *programMetadataFS) currentExtendedConfigGeneration() *programExtendedConfigGeneration {
-	for {
-		if generation := f.extendedConfigGeneration.Load(); generation != nil {
-			return generation
-		}
-		generation := &programExtendedConfigGeneration{}
-		if f.extendedConfigGeneration.CompareAndSwap(nil, generation) {
-			return generation
-		}
+func (f *programMetadataFS) resetMetadata() {
+	if parallel := f.parallelFS.Load(); parallel != nil {
+		parallel.resetMetadata()
 	}
 }
 
-func (f *programMetadataFS) invalidate() {
-	f.invalidateAll(nil)
-}
-
-func (f *programMetadataFS) forEachParallelFS(caller *parallelProgramFS, visit func(*parallelProgramFS)) {
-	active := f.parallelFS.Load()
-	if caller != nil {
-		visit(caller)
+func (f *programMetadataFS) invalidate(timestampsOnly bool) {
+	if f == nil {
+		return
 	}
-	if active != nil && active != caller {
-		visit(active)
+	if timestampsOnly {
+		f.resetMetadata()
+		return
 	}
-}
-
-func (f *programMetadataFS) invalidateAll(caller *parallelProgramFS) {
-	// Publish the raw-read and compiler existence generations before the
-	// parsed extended-config generation. A concurrent config parse that
-	// captures the old parsed-config generation can observe either raw
-	// generation, but its result is discarded when the parsed generation is
-	// replaced below. Publishing in the opposite order could let an old raw
-	// read or stale FileExists observation populate the new parsed generation.
+	// Retire the parsed-config cache last. An in-flight parse using an old
+	// file or existence observation may only populate the old config cache.
 	f.generation.Store(&programMetadataGeneration{})
-	f.forEachParallelFS(caller, (*parallelProgramFS).invalidate)
+	if parallel := f.parallelFS.Load(); parallel != nil {
+		parallel.invalidate()
+	}
 	f.extendedConfigGeneration.Store(&programExtendedConfigGeneration{})
 }
 
-func (f *programMetadataFS) invalidateStat(caller *parallelProgramFS, path tspath.RootedPath) {
-	f.forEachParallelFS(caller, func(parallel *parallelProgramFS) {
-		parallel.invalidateStat(path)
-	})
+func (f *programSourceFS) WriteFile(path tspath.RootedFilePath, data string) error {
+	defer f.afterWrite(false)
+	return f.FS.WriteFile(path, data)
 }
 
-func (f *programMetadataFS) mutateAllFrom(caller *parallelProgramFS, op func(vfs.FS) error) error {
-	f.invalidateAll(caller)
-	defer f.invalidateAll(caller)
-	return op(f.FS)
+func (f *programSourceFS) AppendFile(path tspath.RootedFilePath, data string) error {
+	defer f.afterWrite(false)
+	return f.FS.AppendFile(path, data)
 }
 
-func (f *programMetadataFS) chtimesFrom(caller *parallelProgramFS, path tspath.RootedPath, aTime time.Time, mTime time.Time) error {
-	f.invalidateStat(caller, path)
-	defer f.invalidateStat(caller, path)
+func (f *programSourceFS) Remove(path tspath.RootedPath) error {
+	defer f.afterWrite(false)
+	return f.FS.Remove(path)
+}
+
+// Timestamp changes leave source text, config reads and resolved paths intact.
+func (f *programSourceFS) Chtimes(path tspath.RootedPath, aTime time.Time, mTime time.Time) error {
+	defer f.afterWrite(true)
 	return f.FS.Chtimes(path, aTime, mTime)
-}
-
-// Writes are not used by the current CLI/API Program pipeline, but delegating
-// them without invalidation would make this VFS abstraction unsafe for future
-// callers. Swap generations both before and after the mutation: an in-flight
-// old read may complete, while every read begun after the write returns does
-// so against a fresh generation.
-func (f *programMetadataFS) WriteFile(path tspath.RootedFilePath, data string) error {
-	return f.mutateAllFrom(nil, func(fs vfs.FS) error {
-		return fs.WriteFile(path, data)
-	})
-}
-
-func (f *programMetadataFS) AppendFile(path tspath.RootedFilePath, data string) error {
-	return f.mutateAllFrom(nil, func(fs vfs.FS) error {
-		return fs.AppendFile(path, data)
-	})
-}
-
-func (f *programMetadataFS) Remove(path tspath.RootedPath) error {
-	return f.mutateAllFrom(nil, func(fs vfs.FS) error {
-		return fs.Remove(path)
-	})
-}
-
-// Chtimes updates access and modification timestamps without changing file
-// contents or existence, so metadata content snapshots, parsed extended
-// configs, and other files' cached metadata remain valid; only cached Stat
-// entries referring to the target file are invalidated.
-func (f *programMetadataFS) Chtimes(path tspath.RootedPath, aTime time.Time, mTime time.Time) error {
-	return f.chtimesFrom(nil, path, aTime, mTime)
 }

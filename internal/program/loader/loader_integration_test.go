@@ -227,13 +227,37 @@ func TestSessionReleaseBuildCachePreservesPublishedProgramRealpath(t *testing.T)
 		runtime.GOMAXPROCS(previousGOMAXPROCS)
 	})
 
+	t.Run("uncached", func(t *testing.T) {
+		verifyProgramGenerationPaths(t, bundled.WrapFS(osvfs.FS()), false)
+	})
+	t.Run("cached disk", func(t *testing.T) {
+		verifyProgramGenerationPaths(t, utils.NewCachedDiskFS(), false)
+	})
+	t.Run("serial cached disk", func(t *testing.T) {
+		verifyProgramGenerationPaths(t, utils.NewCachedDiskFS(), true)
+	})
+	t.Run("cached disk without compiler metadata", func(t *testing.T) {
+		t.Setenv("RSLINT_DISABLE_PROGRAM_METADATA_CACHE", "1")
+		verifyProgramGenerationPaths(t, utils.NewCachedDiskFS(), true)
+	})
+	t.Run("overlay and frozen IO", func(t *testing.T) {
+		frozen, err := WithFrozenIO(utils.NewCachedDiskFS(), nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		verifyProgramGenerationPaths(t, utils.NewOverlayVFS(frozen, nil), false)
+	})
+}
+
+func verifyProgramGenerationPaths(t *testing.T, disk vfs.FS, serial bool) {
+	t.Helper()
 	root := tspath.NormalizePath(t.TempDir())
 	writeProgramTestFiles(t, root, map[string]string{
 		"a.json":    `{"compilerOptions":{"noLib":true},"files":["a.ts"]}`,
 		"b.json":    `{"compilerOptions":{"noLib":true},"files":["b.ts"]}`,
 		"a.ts":      `import { value } from "./linked/dep"; export { value };`,
 		"b.ts":      "export const b = 1;",
-		"v1/dep.ts": "export const value = 1;",
+		"v1/dep.ts": utils.BOM + "export const value = 1;",
 		"v2/dep.ts": "export const value = 2;",
 	})
 	linked := filepath.FromSlash(tspath.ResolvePath(root, "linked"))
@@ -242,11 +266,11 @@ func TestSessionReleaseBuildCachePreservesPublishedProgramRealpath(t *testing.T)
 	if err := os.Symlink(v1Dir, linked); err != nil {
 		t.Skipf("symlink unavailable: %v", err)
 	}
-	disk := bundled.WrapFS(osvfs.FS())
 	session := NewSession(disk)
 	request := ProjectBuildRequest{
-		Configs: map[string]rslintconfig.RslintConfig{root: projectConfig("./a.json", "./b.json")},
-		Scope:   AllDeclared,
+		Configs:        map[string]rslintconfig.RslintConfig{root: projectConfig("./a.json", "./b.json")},
+		Scope:          AllDeclared,
+		SingleThreaded: serial,
 	}
 	set, err := session.BuildProjects(request)
 	if err != nil || set.Len() != 2 {
@@ -294,6 +318,13 @@ func TestSessionReleaseBuildCachePreservesPublishedProgramRealpath(t *testing.T)
 		t.Fatalf("rebuilding Session mutated earlier published Program Realpath from %s to %s", original, got)
 	}
 	rebuiltProgram := rebuilt.Programs()[0]
+	if _, tracked := disk.(utils.BOMSource); tracked {
+		before, oldErr := utils.ReadSourceBOM(program.FS(), ref)
+		after, newErr := utils.ReadSourceBOM(rebuiltProgram.FS(), ref)
+		if !before || after || oldErr != nil || newErr != nil {
+			t.Fatalf("BOM observations crossed source generations: v1=(%t,%v) v2=(%t,%v)", before, oldErr, after, newErr)
+		}
+	}
 	if got := rebuiltProgram.GetSourceFile(ref); got == nil || got.Text() != "export const value = 2;" {
 		t.Fatalf("rebuilt Program did not read v2 dependency: %v", got)
 	}
@@ -6783,7 +6814,7 @@ func TestProgramLoadsRootFileCountAndSnapshotRelease(t *testing.T) {
 		t.Fatalf("Session reuse read mutated disk instead of frozen snapshot: %v", sf)
 	}
 	session.InvalidateSourceSnapshots()
-	text, ok := session.context.parseCache.ReadSourceText(session.context.compilerFS(), tspath.ResolvePath(dir, "a.ts"))
+	text, ok := session.ReadSnapshotFile(tspath.ResolvePath(dir, "a.ts"))
 	if !ok || text != "export const a = 42;" {
 		t.Fatalf("InvalidateSourceSnapshots did not advance source snapshot: ok=%t text=%q", ok, text)
 	}
@@ -7031,6 +7062,15 @@ func TestFrozenFileSystemLazyFoldingAndProportionalShardCapacity(t *testing.T) {
 			t.Fatal(err)
 		}
 		view := frozen.(*frozenFileSystem)
+
+		for _, file := range files {
+			if got, known := view.resolvePath(file.Path); !known || got != file.CanonicalPath {
+				t.Fatalf("frozen target %q resolved to (%q, %v)", file.Path, got, known)
+			}
+		}
+		if paths, _, _, _ := frozenCachedStats(view); paths != 0 {
+			t.Fatalf("duplicated %d frozen targets in the projection cache", paths)
+		}
 
 		// Cold queries populate both shard.paths (20,000 > 16,384) and shard.dirs
 		// (20,000 nested directories > 16,384).

@@ -705,6 +705,50 @@ func TestBundledFSReadSourceBOM(t *testing.T) {
 	}
 }
 
+// A new cache per subtest makes each operation the first write to a
+// previously read-only view.
+func TestCachedDiskFSRefreshesMetadataOnMutation(t *testing.T) {
+	t.Parallel()
+	for _, op := range []string{"write", "append", "remove", "chtimes"} {
+		t.Run(op, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			path := tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(tspath.NormalizePath(dir), "file.ts"))
+			if op != "write" {
+				writeTestFile(t, dir, "file.ts", []byte("a"))
+			}
+			disk := NewCachedDiskFS()
+			before := disk.Stat(path.AsPath())
+			if disk.FileExists(path) != (op != "write") || (before != nil) != (op != "write") {
+				t.Fatal("unexpected initial state")
+			}
+			var err error
+			switch op {
+			case "write":
+				err = disk.WriteFile(path, "x")
+			case "append":
+				err = disk.AppendFile(path, "b")
+			case "remove":
+				err = disk.Remove(path.AsPath())
+			case "chtimes":
+				ts := time.Unix(1700000000, 0)
+				err = disk.Chtimes(path.AsPath(), ts, ts)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			actual := osvfs.FS().Stat(path.AsPath())
+			got := disk.Stat(path.AsPath())
+			if disk.FileExists(path) != (actual != nil) || (got != nil) != (actual != nil) {
+				t.Fatalf("post-mutation metadata disagrees with disk: got %v, want %v", got, actual)
+			}
+			if got != nil && (got.Size() != actual.Size() || !got.ModTime().Equal(actual.ModTime())) {
+				t.Fatalf("post-mutation Stat = %v, want %v", got, actual)
+			}
+		})
+	}
+}
+
 func TestBOMTrackingDiskFSInvalidationAndFixGenerations(t *testing.T) {
 	t.Parallel()
 

@@ -63,6 +63,7 @@ func WithFrozenIO(baseFS vfs.FS, pathSpaces *config.PathSpaceSnapshot, files []t
 		FS:      baseFS,
 		parents: make(map[string]string, len(directories)),
 		seed:    maphash.MakeSeed(),
+		shards:  new([frozenPathShardCount]frozenPathShard),
 	}
 	if len(files) > 0 {
 		view.files = make(map[string]string, len(files))
@@ -250,6 +251,20 @@ func (f *frozenIdentityFS) ioRootedPath(path tspath.RootedPath) tspath.RootedPat
 	return toRootedPath(physical)
 }
 
+func (f *frozenIdentityFS) HasCachedMetadata() bool {
+	return utils.HasCachedMetadata(f.FS)
+}
+
+func (f *frozenIdentityFS) NextSourceFS() vfs.FS {
+	view := *f
+	view.FS = utils.NextSourceFS(f.FS)
+	return &view
+}
+
+func (f *frozenIdentityFS) InvalidateSourceFS(timestampsOnly bool) {
+	utils.InvalidateSourceFS(f.FS, timestampsOnly)
+}
+
 func (f *frozenIdentityFS) FileExists(path tspath.RootedFilePath) bool {
 	return f.FS.FileExists(f.ioFilePath(path))
 }
@@ -322,7 +337,7 @@ type frozenFileSystem struct {
 	pathLimit       int
 	dirLimit        int
 	seed            maphash.Seed
-	shards          [frozenPathShardCount]frozenPathShard
+	shards          *[frozenPathShardCount]frozenPathShard
 }
 
 const (
@@ -417,9 +432,24 @@ func (f *frozenFileSystem) shardFor(key string) *frozenPathShard {
 	return &f.shards[maphash.String(f.seed, key)&(frozenPathShardCount-1)]
 }
 
+// Retain just the path bytes, even when a key borrows a larger source buffer.
+// Identity projections only need one copy.
+func cloneProjection(key, physical string) (string, string) {
+	if key == physical {
+		path := strings.Clone(key)
+		return path, path
+	}
+	return strings.Clone(key), strings.Clone(physical)
+}
+
 // resolvePath also reports frozen file identities: Realpath must return those
 // directly instead of observing a file alias again in the underlying FS.
 func (f *frozenFileSystem) resolvePath(path string) (string, bool) {
+	// The frozen table already owns exact target spellings. Only derived
+	// projections need space in the bounded shard cache.
+	if physical, ok := f.files[path]; ok {
+		return physical, true
+	}
 	shard := f.shardFor(path)
 	shard.mu.RLock()
 	cached, ok := shard.paths[path]
@@ -435,8 +465,8 @@ func (f *frozenFileSystem) resolvePath(path string) (string, bool) {
 			if shard.paths == nil {
 				shard.paths = make(map[string]frozenPath)
 			}
-			// Path strings may borrow source buffers; retain only their own bytes.
-			shard.paths[strings.Clone(path)] = frozenPath{path: strings.Clone(physical), file: file}
+			key, value := cloneProjection(path, physical)
+			shard.paths[key] = frozenPath{path: value, file: file}
 		}
 		shard.mu.Unlock()
 	}
@@ -459,7 +489,8 @@ func (f *frozenFileSystem) resolveDirectory(dir string) string {
 			if shard.dirs == nil {
 				shard.dirs = make(map[string]string)
 			}
-			shard.dirs[strings.Clone(dir)] = strings.Clone(physical)
+			key, value := cloneProjection(dir, physical)
+			shard.dirs[key] = value
 		}
 		shard.mu.Unlock()
 	}
@@ -620,6 +651,20 @@ func (f *frozenFileSystem) ioRootedPath(path tspath.RootedPath) tspath.RootedPat
 		return path
 	}
 	return toRootedPath(physical)
+}
+
+func (f *frozenFileSystem) HasCachedMetadata() bool {
+	return utils.HasCachedMetadata(f.FS)
+}
+
+func (f *frozenFileSystem) NextSourceFS() vfs.FS {
+	view := *f
+	view.FS = utils.NextSourceFS(f.FS)
+	return &view
+}
+
+func (f *frozenFileSystem) InvalidateSourceFS(timestampsOnly bool) {
+	utils.InvalidateSourceFS(f.FS, timestampsOnly)
 }
 
 func (f *frozenFileSystem) FileExists(path tspath.RootedFilePath) bool {

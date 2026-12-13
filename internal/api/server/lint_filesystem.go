@@ -20,6 +20,18 @@ type canonicalPathVFS struct {
 	canonicalPaths map[string]string
 }
 
+func (fs *canonicalPathVFS) HasCachedMetadata() bool {
+	return utils.HasCachedMetadata(fs.FS)
+}
+
+func (fs *canonicalPathVFS) NextSourceFS() vfs.FS {
+	return &canonicalPathVFS{FS: utils.NextSourceFS(fs.FS), canonicalPaths: fs.canonicalPaths}
+}
+
+func (fs *canonicalPathVFS) InvalidateSourceFS(timestampsOnly bool) {
+	utils.InvalidateSourceFS(fs.FS, timestampsOnly)
+}
+
 func (fs *canonicalPathVFS) Realpath(filePath tspath.RootedPath) tspath.RootedPath {
 	if canonicalPath := fs.canonicalPaths[rslintconfig.ExactPathID(filePath.AsString())]; canonicalPath != "" {
 		if rooted, ok := tspath.TryRootedPathFromNormalized(canonicalPath); ok {
@@ -325,6 +337,14 @@ func newTrackingOverlayVFS(overlayFS *utils.OverlayVFS, baseFS vfs.FS) *tracking
 	}
 }
 
+// The embedded overlay only knows how to renew its own files. A new
+// request view must keep tracking reads without sharing the previous log.
+func (f *trackingOverlayVFS) NextSourceFS() vfs.FS {
+	base := utils.NextSourceFS(f.baseFS)
+	overlay, _ := utils.NewOverlayVFS(base, f.VirtualFiles).(*utils.OverlayVFS)
+	return newTrackingOverlayVFS(overlay, base)
+}
+
 func (f *trackingOverlayVFS) recordReadKey(key string) {
 	if f == nil || key == "" {
 		return
@@ -482,13 +502,13 @@ func findMismatchedProgramTargets(
 // rawFS (the filesystem directly beneath baseOverlay) so each probe resolves
 // Realpath at most once with exact OverlayVFS precedence over the combined
 // (overrides over baseOverlay) virtual map, while non-virtual ReadFile misses
-// consult snapshotSession's immutable generation snapshot.
+// use the snapshot reader captured when this Program was built.
 type scopedOverrideVFS struct {
 	vfs.FS
-	baseOverlay     *utils.OverlayVFS
-	snapshotSession *loader.Session
-	readTracker     *trackingOverlayVFS
-	overrideView    utils.OverlayVFS
+	baseOverlay  *utils.OverlayVFS
+	readSnapshot func(path string) (string, bool)
+	readTracker  *trackingOverlayVFS
+	overrideView utils.OverlayVFS
 }
 
 var (
@@ -499,7 +519,7 @@ var (
 func newScopedOverrideVFS(
 	rawFS vfs.FS,
 	baseOverlay *utils.OverlayVFS,
-	snapshotSession *loader.Session,
+	readSnapshot func(path string) (string, bool),
 	readTracker *trackingOverlayVFS,
 	mismatches map[string]selectedDirectBuffer,
 	currentDirect map[string]string,
@@ -571,11 +591,11 @@ func newScopedOverrideVFS(
 		}
 	}
 	return &scopedOverrideVFS{
-		FS:              rawFS,
-		baseOverlay:     baseOverlay,
-		snapshotSession: snapshotSession,
-		readTracker:     readTracker,
-		overrideView:    utils.OverlayVFS{VirtualFiles: overrides},
+		FS:           rawFS,
+		baseOverlay:  baseOverlay,
+		readSnapshot: readSnapshot,
+		readTracker:  readTracker,
+		overrideView: utils.OverlayVFS{VirtualFiles: overrides},
 	}
 }
 
@@ -620,8 +640,8 @@ func (f *scopedOverrideVFS) ReadFile(path tspath.RootedFilePath) (string, bool) 
 		}
 		return strings.TrimPrefix(src, utils.BOM), true
 	}
-	if f.snapshotSession != nil {
-		return f.snapshotSession.ReadSnapshotFile(path.AsString())
+	if f.readSnapshot != nil {
+		return f.readSnapshot(path.AsString())
 	}
 	return f.FS.ReadFile(path)
 }

@@ -58,14 +58,19 @@ func (s *Session) FS() vfs.FS {
 	return s.context.FS()
 }
 
-// ReadSnapshotFile reads path through the Session's active immutable source
-// snapshot generation so local rebuilds within one generation observe the same
-// on-disk bytes as unaffected Programs built in the same Session.
-func (s *Session) ReadSnapshotFile(path string) (string, bool) {
+// SnapshotReader binds reads to this generation's filesystem and source
+// cache. A local rebuild can keep this reader after its parent Session advances.
+func (s *Session) SnapshotReader() func(path string) (string, bool) {
 	if s == nil || s.context == nil {
-		return "", false
+		return func(string) (string, bool) { return "", false }
 	}
-	return s.context.parseCache.ReadSourceText(s.context.compilerFS(), path)
+	return s.context.current.Load().read
+}
+
+// ReadSnapshotFile reads from the active generation at the time of the call.
+func (s *Session) ReadSnapshotFile(path string) (string, bool) {
+	read := s.SnapshotReader()
+	return read(path)
 }
 
 // InvalidateSourceSnapshots begins a fresh source generation before a fix

@@ -711,7 +711,7 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 			localFS := newScopedOverrideVFS(
 				frozenSourceFS,
 				baseOverlay,
-				session,
+				session.SnapshotReader(),
 				readTracker,
 				mismatches,
 				currentDirect,

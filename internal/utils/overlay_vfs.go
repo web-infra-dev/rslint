@@ -19,6 +19,14 @@ type OverlayVFS struct {
 
 var _ vfs.FS = (*OverlayVFS)(nil)
 
+func (f *OverlayVFS) NextSourceFS() vfs.FS {
+	return NewOverlayVFS(NextSourceFS(f.fs), f.VirtualFiles)
+}
+
+func (f *OverlayVFS) InvalidateSourceFS(timestampsOnly bool) {
+	InvalidateSourceFS(f.fs, timestampsOnly)
+}
+
 func (vfs *OverlayVFS) Chtimes(path tspath.RootedPath, atime time.Time, mtime time.Time) error {
 	return vfs.fs.Chtimes(path, atime, mtime)
 }
@@ -145,18 +153,6 @@ func (fi *overlayVFSFileInfo) Info() (fs.FileInfo, error) {
 
 func (fi *overlayVFSFileInfo) Type() fs.FileMode {
 	return fi.mode.Type()
-}
-
-// BaseFS returns the underlying filesystem wrapped by this overlay.
-func (vfs *OverlayVFS) BaseFS() vfs.FS {
-	return vfs.fs
-}
-
-// IsVirtualFileInfo reports whether info was synthesized by OverlayVFS for an
-// in-memory virtual file rather than returned by the underlying filesystem.
-func IsVirtualFileInfo(info vfs.FileInfo) bool {
-	_, ok := info.(*overlayVFSFileInfo)
-	return ok
 }
 
 // NewVirtualFileInfo constructs a vfs.FileInfo for a resolved virtual file

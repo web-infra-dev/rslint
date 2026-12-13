@@ -2258,6 +2258,20 @@ func TestTrackingOverlayVFS_DiskReadsRecordNoKeys(t *testing.T) {
 	if keys := tracker.snapshotReadKeys(); len(keys) != 1 || keys[0] != normReal {
 		t.Fatalf("snapshotReadKeys after symlink read = %v, want [%s]", keys, normReal)
 	}
+
+	next, ok := utils.NextSourceFS(tracker).(*trackingOverlayVFS)
+	if !ok {
+		t.Fatal("source rotation lost overlay tracking")
+	}
+	if _, ok := next.ReadFile(tspath.RootedFilePathFromAbsolute(normConfig)); !ok {
+		t.Fatal("new view lost the virtual config")
+	}
+	if keys := next.snapshotReadKeys(); len(keys) != 1 || keys[0] != normConfig {
+		t.Fatalf("new overlay recorded %v, want only the config", keys)
+	}
+	if keys := tracker.snapshotReadKeys(); len(keys) != 1 || keys[0] != normReal {
+		t.Fatalf("new overlay changed the original read log: %v", keys)
+	}
 }
 
 func TestHandleLint_PatternSelectedSymlinkBeatsNonTargetRealPathUnderSymlinkedDir(t *testing.T) {
@@ -3081,8 +3095,9 @@ func TestHandleLint_LocalReconciliationPreservesGenerationDiskSnapshot(t *testin
 		"p/tsconfig.json": `{"compilerOptions":{"target":"ES2022","strict":true},"files":["main.ts","real.ts"]}`,
 		"p/main.ts":       "import { read } from '../shared';\nread();\n",
 		"p/real.ts":       "export const disk = 0;\n",
-		"q/tsconfig.json": `{"compilerOptions":{"target":"ES2022","strict":true},"files":["main.ts"]}`,
-		"q/main.ts":       "import { read } from '../shared';\nread();\n",
+		"q/tsconfig.json": `{"compilerOptions":{"target":"ES2022","strict":true,"moduleResolution":"Node","module":"CommonJS","resolveJsonModule":true},"files":["main.ts"]}`,
+		"q/package.json":  `{"name":"q"}`,
+		"q/main.ts":       "import data from './package.json'; export { data };\nimport { read } from '../shared';\nread();\n",
 	})
 	pReal := filepath.Join(pDir, "real.ts")
 	pChosen := filepath.Join(pDir, "chosen.ts")
@@ -3093,9 +3108,12 @@ func TestHandleLint_LocalReconciliationPreservesGenerationDiskSnapshot(t *testin
 	sharedPath := filepath.Join(root, "shared.ts")
 	config := json.RawMessage(`[{
 		"files":["**/*.ts"],
-		"plugins":["@typescript-eslint"],
+		"plugins":["@typescript-eslint","import"],
 		"languageOptions":{"parserOptions":{"project":["./p/tsconfig.json","./q/tsconfig.json"]}},
-		"rules":{"@typescript-eslint/no-floating-promises":"error"}
+		"rules":{
+			"@typescript-eslint/no-floating-promises":"error",
+			"import/no-extraneous-dependencies":["error",{"packageDir":"./q"}]
+		}
 	}]`)
 
 	// Simulate an external disk save of shared.ts immediately after the initial
@@ -3111,6 +3129,11 @@ func TestHandleLint_LocalReconciliationPreservesGenerationDiskSnapshot(t *testin
 			saved = true
 			if err := os.WriteFile(sharedPath, []byte("export declare function read(): void;\n"), 0o644); err != nil {
 				t.Errorf("WriteFile(shared.ts): %v", err)
+			}
+			// q loaded this package during compilation. Both projects must
+			// still see that JSON when the rule reads it after reconciliation.
+			if err := os.WriteFile(filepath.Join(qDir, "package.json"), []byte("{"), 0o644); err != nil {
+				t.Fatal(err)
 			}
 		},
 	}
@@ -3134,6 +3157,9 @@ func TestHandleLint_LocalReconciliationPreservesGenerationDiskSnapshot(t *testin
 	}
 	floatingFiles := map[string]bool{}
 	for _, diag := range response.Diagnostics {
+		if diag.RuleName == "import/no-extraneous-dependencies" {
+			t.Fatalf("published Program read the changed package.json: %+v", diag)
+		}
 		if diag.RuleName == "@typescript-eslint/no-floating-promises" {
 			floatingFiles[diag.FilePath] = true
 		}
@@ -3731,7 +3757,7 @@ func TestScopedOverrideVFS_NoDuplicateRealpathOnUnrelatedImports(t *testing.T) {
 	scopedFS := newScopedOverrideVFS(
 		frozenFS,
 		baseOverlay,
-		session,
+		session.SnapshotReader(),
 		nil,
 		map[string]selectedDirectBuffer{
 			realPath: {path: chosenPath, content: directFileContents[chosenPath]},
