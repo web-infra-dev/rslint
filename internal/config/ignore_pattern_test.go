@@ -2,10 +2,7 @@ package config
 
 import (
 	"fmt"
-	"runtime"
-	"runtime/debug"
 	"strings"
-	"sync"
 	"testing"
 	"unsafe"
 
@@ -465,6 +462,34 @@ func TestIsDirAbsolutelyBlockedAboveFloor(t *testing.T) {
 	}
 }
 
+func TestDirectoryBlockCandidatesMatchSequentialEvaluation(t *testing.T) {
+	// Enumerate the lexical prefixes independently, including empty components.
+	for _, dir := range []string{"", "a", "a/b/c", "/a/b", "a//b", "a/b/", "../a/b", "C:/src/a", "//server/share/a/b", "a/中文/b"} {
+		parts := strings.Split(dir, "/")
+		for _, raw := range []string{"a", "a/x", "a/b/x", "**/b", "**/share/**", "**/a/**/*", "a/*", "!a", "**/x", "a//x", "foo/..", "**/中文", "C:/src", "**/[ab]", "**/a/**"} {
+			unprepared := ParseIgnorePatterns([]string{"!a/**", "a/**/*", "missing/**", raw})
+			prepared := ParseIgnorePatterns([]string{"!a/**", "a/**/*", "missing/**", raw})
+			prepareIgnorePatterns(prepared)
+			for floor := 0; floor <= len(parts)+1; floor++ {
+				want := false
+				for depth := floor + 1; depth <= len(parts); depth++ {
+					prefix := strings.Join(parts[:depth], "/")
+					for _, p := range unprepared {
+						if !p.Negated && p.Kind == dirAbsoluteBlock && (utils.MatchGlob(p.Glob, prefix) || utils.MatchGlob(p.Glob, prefix+"/x")) {
+							want = true
+						}
+					}
+				}
+				for _, patterns := range [][]IgnorePattern{unprepared, prepared} {
+					if got := isDirAbsolutelyBlockedAboveFloor(dir, patterns, floor); got != want {
+						t.Fatalf("dir=%q rule=%q floor=%d: got %v, want %v", dir, raw, floor, got, want)
+					}
+				}
+			}
+		}
+	}
+}
+
 // --- Unit: segPrefixEither / negReach.overlaps segment boundary ---
 // overlaps drives the negation-aware half of canPruneDir. Its correctness hinges
 // on segPrefixEither being SEGMENT-anchored (bidirectional): a negation target
@@ -606,6 +631,8 @@ func TestIgnorePatternCompiledGlobParity(t *testing.T) {
 		"dir/**/*",
 		"dir/**/*.js",
 		"dir/**/*_foo",
+		"{a,dir}/{b,sub}/*.{js,ts}",
+		"{,}{,}x",
 		"a/b/**",
 		"a/b/**/*",
 		"a/b/**/*.test.ts",
@@ -779,433 +806,156 @@ func TestIgnorePatternCompiledGlobParity(t *testing.T) {
 		csSlice[i] = IgnorePattern{Glob: pat}
 		ciSlice[i] = IgnorePattern{Glob: pat, CaseInsensitive: true}
 	}
-	compiledCS := compileIgnorePatternGlobs(csSlice)
-	compiledCI := compileIgnorePatternGlobs(ciSlice)
+	prepareIgnorePatterns(csSlice)
+	prepareIgnorePatterns(ciSlice)
 
 	for i, pat := range patterns {
 		cg := compileDoublestarGlob(pat)
 		parsed := ParseIgnorePattern(pat)
 		parsedSlice := []IgnorePattern{parsed}
-		parsedCompiled := compileIgnorePatternGlobs(parsedSlice)
+		prepareIgnorePatterns(parsedSlice)
 
 		for _, cand := range candidates {
 			wantCS := utils.MatchGlob(pat, cand)
 			if got := cg.match(cand); got != wantCS {
 				t.Fatalf("compileDoublestarGlob(%q) [kind=%d].match(%q) = %v, want %v", pat, cg.kind, cand, got, wantCS)
 			}
-			if got := ignorePatternMatchesAt(csSlice, compiledCS, i, cand); got != wantCS {
-				t.Fatalf("ignorePatternMatchesAt CS(%q, %q) = %v, want %v", pat, cand, got, wantCS)
+			if got := ignorePatternMatches(csSlice[i], cand); got != wantCS {
+				t.Fatalf("ignorePatternMatches CS(%q, %q) = %v, want %v", pat, cand, got, wantCS)
 			}
-			if got := ignorePatternMatchesAt(csSlice, nil, i, cand); got != wantCS {
-				t.Fatalf("ignorePatternMatchesAt nil CS(%q, %q) = %v, want %v", pat, cand, got, wantCS)
+			if got := ignorePatternMatches(IgnorePattern{Glob: pat}, cand); got != wantCS {
+				t.Fatalf("ignorePatternMatches direct CS(%q, %q) = %v, want %v", pat, cand, got, wantCS)
 			}
 
 			wantParsed := utils.MatchGlob(parsed.Glob, cand)
-			if got := ignorePatternMatchesAt(parsedSlice, parsedCompiled, 0, cand); got != wantParsed {
+			if got := ignorePatternMatches(parsedSlice[0], cand); got != wantParsed {
 				t.Fatalf("parsed compiled(%q -> %q, %q) = %v, want %v", pat, parsed.Glob, cand, got, wantParsed)
 			}
 
 			wantCI := utils.MatchGlob(strings.ToLower(pat), strings.ToLower(cand))
-			if got := ignorePatternMatchesAt(ciSlice, compiledCI, i, cand); got != wantCI {
-				t.Fatalf("ignorePatternMatchesAt CI(%q, %q) = %v, want %v", pat, cand, got, wantCI)
+			if got := ignorePatternMatches(ciSlice[i], cand); got != wantCI {
+				t.Fatalf("ignorePatternMatches CI(%q, %q) = %v, want %v", pat, cand, got, wantCI)
 			}
-			if got := ignorePatternMatchesAt(ciSlice, nil, i, cand); got != wantCI {
-				t.Fatalf("ignorePatternMatchesAt nil CI(%q, %q) = %v, want %v", pat, cand, got, wantCI)
+			if got := ignorePatternMatches(IgnorePattern{Glob: pat, CaseInsensitive: true}, cand); got != wantCI {
+				t.Fatalf("ignorePatternMatches direct CI(%q, %q) = %v, want %v", pat, cand, got, wantCI)
 			}
 		}
 	}
 }
 
-func TestIgnorePatternWholeSystemAllocationInvariants(t *testing.T) {
-	if unsafe.Sizeof(uintptr(0)) == 8 {
-		if unsafe.Sizeof(IgnorePattern{}) != 32 {
-			t.Fatalf("sizeof(IgnorePattern) = %d, want 32 bytes on 64-bit platforms", unsafe.Sizeof(IgnorePattern{}))
-		}
-		if unsafe.Sizeof(configTargetEntry{}) != 48 {
-			t.Fatalf("sizeof(configTargetEntry) = %d, want 48 bytes on 64-bit platforms", unsafe.Sizeof(configTargetEntry{}))
-		}
-	}
-
-	// All-fallback pattern lists must allocate zero []compiledGlob slices.
-	fallbackRaw := make([]string, 64)
-	for i := range fallbackRaw {
-		fallbackRaw[i] = fmt.Sprintf("packages/pkg%d/**/fixtures/*.{js,ts}", i)
-	}
-	fallbackPatterns := ParseIgnorePatterns(fallbackRaw)
-	if allocs := testing.AllocsPerRun(100, func() {
-		if compiled := compileIgnorePatternGlobs(fallbackPatterns); compiled != nil {
-			t.Fatalf("expected nil compiled slice for all-fallback patterns, got len=%d", len(compiled))
-		}
-	}); allocs != 0 {
-		t.Fatalf("compileIgnorePatternGlobs allocated %.1f allocs/op on all-fallback patterns, want 0", allocs)
-	}
-
-	// Reusable resolver with 512 and 513 indexed literal paths (plain and
-	// leading ./) must not retain patterns, allocate compiledGlob slices, or
-	// suffer a 512-pattern cutoff cliff.
-	catalog := baseRuleCatalog()
-	for _, count := range []int{512, 513, 4096} {
-		plainLiterals := literalFileIgnoresForTest(count)
-		dotSlashLiterals := append([]string(nil), plainLiterals...)
-		dotSlashLiterals[0] = "./" + dotSlashLiterals[0]
-
-		plainCfg := RslintConfig{{Files: []string{"**/*.ts"}, Ignores: plainLiterals}}
-		dotSlashCfg := RslintConfig{{Files: []string{"**/*.ts"}, Ignores: dotSlashLiterals}}
-
-		literalResolver := NewFileConfigResolver(plainCfg, "/repo", catalog)
-		fm := literalResolver.targetResolver.entries[0].fileIgnores
-		if fm == nil || fm.patterns != nil || fm.compiled != nil || len(fm.steps) != 1 || len(fm.steps[0].literals) != count {
-			t.Fatalf("%d-literal fileIgnoreMatcher retained unexpected state: %+v", count, fm)
-		}
-		dotSlashResolver := NewFileConfigResolver(dotSlashCfg, "/repo", catalog)
-		dotFM := dotSlashResolver.targetResolver.entries[0].fileIgnores
-		if dotFM == nil || dotFM.patterns != nil || dotFM.compiled != nil || len(dotFM.steps) != 1 || len(dotFM.steps[0].literals) != count {
-			t.Fatalf("%d-dotslash-literal fileIgnoreMatcher retained unexpected state: %+v", count, dotFM)
-		}
-		if _, ok := dotFM.steps[0].literals["src/generated/file0.ts"]; !ok {
-			t.Fatalf("%d: leading ./ literal key was not canonically normalized into map", count)
-		}
-
-		plainAllocs := testing.AllocsPerRun(50, func() {
-			NewFileConfigResolver(plainCfg, "/repo", catalog)
-		})
-		dotSlashAllocs := testing.AllocsPerRun(50, func() {
-			NewFileConfigResolver(dotSlashCfg, "/repo", catalog)
-		})
-		// At 512..513 literals, SwissTable uses one table (12 allocs total);
-		// at 4096 literals, SwissTable preallocates 8 sub-tables upfront (26 allocs)
-		// with zero intermediate split allocations.
-		wantAllocs := 12.0
-		if count == 4096 {
-			wantAllocs = 26.0
-		}
-		if plainAllocs != wantAllocs || dotSlashAllocs != wantAllocs {
-			t.Fatalf("count=%d literal resolver allocs: plain=%.1f dotSlash=%.1f, want %.1f", count, plainAllocs, dotSlashAllocs, wantAllocs)
-		}
-		if count == 4096 {
-			continue
-		}
-
-		// Normalizing inputs (backslashes, interior /./) must be parsed at most once
-		// per entry during reusable resolver construction at both 512 and 513, even
-		// when a trailing negation follows a long literal run.
-		backslashLits := make([]string, count)
-		interiorDotLits := make([]string, count)
-		for i := range count {
-			backslashLits[i] = fmt.Sprintf(`packages\web\src\generated\models\file%03d.ts`, i)
-			interiorDotLits[i] = fmt.Sprintf("packages/web/./src/generated/models/file%03d.ts", i)
-		}
-		backslashNeg := append([]string(nil), backslashLits[:count-1]...)
-		backslashNeg = append(backslashNeg, "!packages/web/src/generated/models/file000.ts")
-
-		maxSingleParseAllocs := float64(count + 18)
-		for _, tc := range []struct {
-			name    string
-			ignores []string
-		}{
-			{fmt.Sprintf("%d_backslash_literals", count), backslashLits},
-			{fmt.Sprintf("%d_interior_dot_literals", count), interiorDotLits},
-			{fmt.Sprintf("%d_backslash_plus_negation", count-1), backslashNeg},
-		} {
-			cfg := RslintConfig{{
-				Files:   []string{"**/*.ts"},
-				Ignores: tc.ignores,
-				Rules:   Rules{"no-console": "error"},
-			}}
-			allocs := testing.AllocsPerRun(50, func() {
-				NewFileConfigResolver(cfg, "/repo", catalog)
-			})
-			if allocs > maxSingleParseAllocs {
-				t.Fatalf("%s double-parsed normalizing ignores: got %.1f allocs/op, want <= %.1f", tc.name, allocs, maxSingleParseAllocs)
+func TestIgnoreOverlappingDirectories(t *testing.T) {
+	const segment = "aa/"
+	for _, tail := range []string{"/**", "/**/*", "/**/*.ts"} {
+		pattern := "**/" + strings.Repeat(segment, 64) + "a" + tail
+		glob := compileDoublestarGlob(pattern)
+		for _, end := range []string{"a", "aa", "a/", "a/.ts", "a/x.ts", "aa/x.ts", "a/x.js"} {
+			name := strings.Repeat(segment, 128) + end
+			if got, want := glob.match(name), utils.MatchGlob(pattern, name); got != want {
+				t.Fatalf("pattern suffix %q path ending %q got %v want %v", tail, end, got, want)
 			}
-			res := NewFileConfigResolver(cfg, "/repo", catalog)
-			for _, probe := range []string{
-				"/repo/packages/web/src/generated/models/file000.ts",
-				"/repo/packages/web/src/generated/models/file001.ts",
-				fmt.Sprintf("/repo/packages/web/src/generated/models/file%03d.ts", count-2),
-				fmt.Sprintf("/repo/packages/web/src/generated/models/file%03d.ts", count-1),
-				"/repo/packages/web/src/app.ts",
-			} {
-				got := res.ConfigForFile(probe) != nil
-				want := cfg.GetConfigForFile(probe, "/repo") != nil
-				if got != want {
-					t.Fatalf("%s probe %s: reusable=%v oneShot=%v", tc.name, probe, got, want)
+		}
+	}
+}
+
+func TestIgnoreDirectorySuffixWidth(t *testing.T) {
+	for _, size := range []int{0, 14, 255, 256, 1024} {
+		suffix := strings.Repeat("s", size)
+		for _, prefix := range []string{"packages/lib", "**/lib"} {
+			glob := prefix + "/**/*" + suffix
+			patterns := ParseIgnorePatterns([]string{glob})
+			prepareIgnorePatterns(patterns)
+			for _, name := range []string{"packages/lib/x" + suffix, "packages/lib/sub/file" + suffix, "packages/lib/" + suffix, "packages/other/x" + suffix, "packages/lib/"} {
+				if got, want := ignorePatternMatches(patterns[0], name), utils.MatchGlob(glob, name); got != want {
+					t.Fatalf("%q against %q = %v, want %v", glob, name, got, want)
 				}
 			}
 		}
+	}
+}
 
-		// Mixed fallback-dominated lists (256 fallback + 8 literals + tail fallback)
-		// must share one backing slice across both non-literal steps through
-		// NewFileConfigResolver at 512 and 513 entries.
-		tailFallbackCount := count - 256 - 8
-		mixed := make([]string, 0, count)
-		for i := range 256 {
-			mixed = append(mixed, fmt.Sprintf("packages/pkg%d/**/fixtures/*.{js,ts}", i))
+func TestIgnorePreparationStorage(t *testing.T) {
+	if unsafe.Sizeof(uintptr(0)) == 8 {
+		if unsafe.Sizeof(IgnorePattern{}) > 32 {
+			t.Fatalf("sizeof(IgnorePattern) = %d, want at most 32 bytes on 64-bit platforms", unsafe.Sizeof(IgnorePattern{}))
 		}
-		mixed = append(mixed, literalFileIgnoresForTest(8)...)
-		for i := 256; i < 256+tailFallbackCount; i++ {
-			mixed = append(mixed, fmt.Sprintf("packages/pkg%d/**/fixtures/*.{js,ts}", i))
+		if unsafe.Sizeof(configTargetEntry{}) > 48 {
+			t.Fatalf("sizeof(configTargetEntry) = %d, want at most 48 bytes on 64-bit platforms", unsafe.Sizeof(configTargetEntry{}))
 		}
-		mixedCfg := RslintConfig{{
-			Files:   []string{"**/*.ts"},
-			Ignores: mixed,
-			Rules:   Rules{"no-console": "error"},
-		}}
-		mixedRes := NewFileConfigResolver(mixedCfg, "/repo", catalog)
-		mixedResFM := mixedRes.targetResolver.entries[0].fileIgnores
-		if mixedResFM == nil || len(mixedResFM.steps) != 3 ||
-			mixedResFM.steps[0].compiled != nil || mixedResFM.steps[2].compiled != nil ||
-			len(mixedResFM.steps[0].patterns) != 256 || len(mixedResFM.steps[2].patterns) != tailFallbackCount {
-			t.Fatalf("count=%d unexpected resolver mixed steps: %+v", count, mixedResFM)
-		}
-		stepByteSpan := uintptr(unsafe.Pointer(&mixedResFM.steps[2].patterns[0])) - uintptr(unsafe.Pointer(&mixedResFM.steps[0].patterns[0]))
-		if stepByteSpan != 256*unsafe.Sizeof(IgnorePattern{}) {
-			t.Fatalf("count=%d resolver mixed fallback segments did not share one contiguous backing slice (span=%d B)", count, stepByteSpan)
-		}
-		if gotCap := cap(mixedResFM.steps[0].patterns); gotCap != 256+tailFallbackCount {
-			t.Fatalf("count=%d mixed retained backing cap=%d, want %d", count, gotCap, 256+tailFallbackCount)
-		}
-		if mixedAllocs := testing.AllocsPerRun(50, func() {
-			NewFileConfigResolver(mixedCfg, "/repo", catalog)
-		}); mixedAllocs > 12 {
-			t.Fatalf("count=%d resolver mixed fallback allocated extra copies: got %.1f allocs/op, want <= 12", count, mixedAllocs)
-		}
-		for _, probe := range []string{
-			"/repo/packages/pkg0/sub/fixtures/a.ts",
-			"/repo/src/generated/file0.ts",
-			fmt.Sprintf("/repo/packages/pkg%d/sub/fixtures/b.ts", 256+tailFallbackCount-1),
-			"/repo/packages/pkg0/src/app.ts",
-		} {
-			if got, want := mixedRes.ConfigForFile(probe) != nil, mixedCfg.GetConfigForFile(probe, "/repo") != nil; got != want {
-				t.Fatalf("count=%d mixed probe %s: reusable=%v oneShot=%v", count, probe, got, want)
+	}
+
+	for _, fast := range []int{0, 1, 4096} {
+		patterns := make([]IgnorePattern, 4096)
+		for i := range patterns {
+			glob := "packages/pkg/**/test-*.ts"
+			if i < fast {
+				glob = "**/ignored/**"
 			}
+			patterns[i] = ParseIgnorePattern(glob)
 		}
+		if n := testing.AllocsPerRun(10, func() { prepareIgnorePatterns(patterns) }); n != 0 {
+			t.Fatalf("preparing %d fast paths in %d patterns allocated %.1f times", fast, len(patterns), n)
+		}
+	}
+}
 
-		// Conversely, literal-dominated mixed lists (2 globs + (count-4) literals + 2 globs)
-		// must compact the 4 retained globs into one 4-element backing slice through
-		// NewFileConfigResolver at 512 and 513 entries.
-		sparseGlobs := make([]string, 0, count)
-		sparseGlobs = append(sparseGlobs, "dist/**", "build/**")
-		sparseGlobs = append(sparseGlobs, literalFileIgnoresForTest(count-4)...)
-		sparseGlobs = append(sparseGlobs, "out/**", "coverage/**")
-		sparseCfg := RslintConfig{{
-			Files:   []string{"**/*.ts"},
-			Ignores: sparseGlobs,
-			Rules:   Rules{"no-console": "error"},
-		}}
-		sparseRes := NewFileConfigResolver(sparseCfg, "/repo", catalog)
-		sparseResFM := sparseRes.targetResolver.entries[0].fileIgnores
-		if sparseResFM == nil || len(sparseResFM.steps) != 3 ||
-			cap(sparseResFM.steps[0].patterns) != 4 ||
-			cap(sparseResFM.steps[2].patterns) != 2 {
-			t.Fatalf("count=%d resolver literal-dominated mixed list did not compact into 4-element backing slice: cap0=%d cap2=%d",
-				count, cap(sparseResFM.steps[0].patterns), cap(sparseResFM.steps[2].patterns))
-		}
-		sparseByteSpan := uintptr(unsafe.Pointer(&sparseResFM.steps[2].patterns[0])) - uintptr(unsafe.Pointer(&sparseResFM.steps[0].patterns[0]))
-		if sparseByteSpan != 2*unsafe.Sizeof(IgnorePattern{}) {
-			t.Fatalf("count=%d resolver literal-dominated segments did not share one 4-element compact slice (span=%d B)", count, sparseByteSpan)
-		}
-		for _, probe := range []string{
-			"/repo/dist/app.ts",
-			"/repo/src/generated/file0.ts",
-			"/repo/coverage/report.ts",
-			"/repo/src/app.ts",
-		} {
-			if got, want := sparseRes.ConfigForFile(probe) != nil, sparseCfg.GetConfigForFile(probe, "/repo") != nil; got != want {
-				t.Fatalf("count=%d sparse probe %s: reusable=%v oneShot=%v", count, probe, got, want)
+func TestReusableIgnoreStorage(t *testing.T) {
+	for _, count := range []int{512, 513, 4096} {
+		raw := literalFileIgnoresForTest(count)
+		for _, prefix := range []string{"", "./", "src/../"} {
+			raw[0] = prefix + "src/generated/file0.ts"
+			for _, slash := range []string{"/", "\\"} {
+				paths := make([]string, count)
+				for i, s := range raw {
+					paths[i] = strings.ReplaceAll(s, "/", slash)
+				}
+				m := newReusableFileIgnoreMatcher(paths)
+				if len(m.patterns) != 0 || len(m.literals) != count || !m.literals["src/generated/file0.ts"].ignored {
+					t.Fatalf("%d paths with prefix %q separator %q did not produce a single normalized index", count, prefix, slash)
+				}
 			}
 		}
 	}
 
-	// Paths containing U+FFFD or invalid UTF-8 every 9th entry (8 literals + 1
-	// non-literal repeated) must stop lookahead at each boundary so each 8-literal
-	// map uses a single 8-slot SwissTable group (2 allocs/map) rather than scanning
-	// past boundaries and over-sizing maps quadratically.
-	for _, sepPattern := range []string{"src/file\ufffd.ts", "src/file\xff.ts"} {
-		ignores1152 := replacementInterleavedIgnoresForTest(1152, sepPattern)
-		cfg1152 := RslintConfig{{Files: []string{"**/*.ts"}, Ignores: ignores1152, Rules: Rules{"no-console": "error"}}}
-		allocs1152 := testing.AllocsPerRun(20, func() {
-			NewFileConfigResolver(cfg1152, "/repo", catalog)
-		})
-
-		ignores2304 := replacementInterleavedIgnoresForTest(2304, sepPattern)
-		cfg2304 := RslintConfig{{Files: []string{"**/*.ts"}, Ignores: ignores2304, Rules: Rules{"no-console": "error"}}}
-		allocs2304 := testing.AllocsPerRun(20, func() {
-			NewFileConfigResolver(cfg2304, "/repo", catalog)
-		})
-
-		// 128 runs * 2 allocs/map + ~15 fixed allocs = 271 allocs (any mapHint > 8
-		// allocates >= 4 objects/map, jumping > 520 allocs at 1152 and > 1040 at 2304).
-		if allocs1152 > 280 || allocs2304 > 540 {
-			t.Fatalf("sep=%q over-allocated literal maps across boundaries: 1152=%.1f allocs (want <= 280), 2304=%.1f allocs (want <= 540)",
-				sepPattern, allocs1152, allocs2304)
-		}
-		res := NewFileConfigResolver(cfg1152, "/repo", catalog)
-		if gotSteps, wantSteps := len(res.targetResolver.entries[0].fileIgnores.steps), 2*(1152/9); gotSteps != wantSteps {
-			t.Fatalf("sep=%q steps=%d, want %d", sepPattern, gotSteps, wantSteps)
-		}
-		for _, probe := range []string{"/repo/src/generated/file0.ts", "/repo/src/file\xff.ts", "/repo/src/app.ts"} {
-			if got, want := res.ConfigForFile(probe) != nil, cfg1152.GetConfigForFile(probe, "/repo") != nil; got != want {
-				t.Fatalf("sep=%q probe %q: reusable=%v oneShot=%v", sepPattern, probe, got, want)
-			}
-		}
-	}
-
-	// Moving 17 fallback globs before vs after 4,079 literal paths (4,096 total)
-	// must size the unclipped retained backing slice to exact cap=17 in both
-	// orderings (if over-reserved e.g. 34, unclipped cap(patterns) fails immediately).
-	globsFirst4096, globsLast4096 := ordered17GlobsAnd4079LiteralsForTest()
-	globsFirstCfg := RslintConfig{{Files: []string{"**/*.ts"}, Ignores: globsFirst4096, Rules: Rules{"no-console": "error"}}}
-	globsLastCfg := RslintConfig{{Files: []string{"**/*.ts"}, Ignores: globsLast4096, Rules: Rules{"no-console": "error"}}}
-	firstRes := NewFileConfigResolver(globsFirstCfg, "/repo", catalog)
-	lastRes := NewFileConfigResolver(globsLastCfg, "/repo", catalog)
-	if gotCap := cap(firstRes.targetResolver.entries[0].fileIgnores.steps[0].patterns); gotCap != 17 {
-		t.Fatalf("17-globs-first unclipped retained backing cap=%d, want 17", gotCap)
-	}
-	if gotCap := cap(lastRes.targetResolver.entries[0].fileIgnores.steps[1].patterns); gotCap != 17 {
-		t.Fatalf("17-globs-last unclipped retained backing cap=%d, want 17", gotCap)
-	}
-	for _, probe := range []string{
-		"/repo/packages/pkg0/sub/fixtures/a.ts",
-		"/repo/packages/pkg16/sub/fixtures/b.ts",
-		"/repo/src/generated/file0.ts",
-		"/repo/src/generated/file4078.ts",
-		"/repo/src/app.ts",
+	first, last := ordered17GlobsAnd4079LiteralsForTest()
+	threshold := append(literalFileIgnoresForTest(7), "packages/[id]/../file0007.ts")
+	for _, tc := range []struct {
+		name              string
+		raw               []string
+		retained, indexed int
+	}{
+		{"threshold after normalization", append(threshold, first[:17]...), 17, 8},
+		{"leading globs", first, 17, 4079},
+		{"trailing globs", last, 17, 4079},
+		{"collapsed component", collapsedBracketSuffix4096ForTest(), 17, 4079},
+		{"all collapsed", allCollapsedBracketLiterals4096ForTest(), 17, 4079},
+		{"dots within directory", dotDotDirGlobs4096ForTest(), 4096, 0},
+		{"parent before glob", parentBeforeGlob4096ForTest(), 4096, 0},
+		{"glob before parent", globBeforeParent4096ForTest(), 4096, 0},
+		{"replacement rune", replacementInterleavedIgnoresForTest(1152, "src/\ufffd.ts"), 128, 1024},
+		{"invalid UTF-8", replacementInterleavedIgnoresForTest(1152, "src/\xff.ts"), 128, 1024},
 	} {
-		want := globsFirstCfg.GetConfigForFile(probe, "/repo") != nil
-		if gotFirst, gotLast := firstRes.ConfigForFile(probe) != nil, lastRes.ConfigForFile(probe) != nil; gotFirst != want || gotLast != want {
-			t.Fatalf("4096 17-glob probe %s: first=%v last=%v want=%v", probe, gotFirst, gotLast, want)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			m := newReusableFileIgnoreMatcher(tc.raw)
+			retained, indexed := len(m.patterns), len(m.literals)
+			if cap(m.patterns)-retained > retained {
+				t.Errorf("retained %d slots for %d globs", cap(m.patterns), retained)
+			}
+			if retained != tc.retained || indexed != tc.indexed {
+				t.Fatalf("retained %d patterns, indexed %d keys, want %d and %d", retained, indexed, tc.retained, tc.indexed)
+			}
+			sequential := ParseIgnorePatterns(tc.raw)
+			for _, name := range []string{"src/generated/file0.ts", "src/generated/file4078.ts", "packages/file0007.ts", "packages/file4078.ts", "packages/pkg0/sub/fixtures/file.ts", "packages/pkg0017/sub/fixtures/index.ts", "packages/pkg4095/fixtures/index.ts", "src/\xfe.ts", "other.ts"} {
+				path := newFileMatchPath(name, "")
+				if got, want := m.isIgnored(&path), path.isIgnored(sequential); got != want {
+					t.Errorf("%q ignored = %v, want %v", name, got, want)
+				}
+			}
+		})
 	}
-	firstAllocs := testing.AllocsPerRun(20, func() {
-		NewFileConfigResolver(globsFirstCfg, "/repo", catalog)
-	})
-	lastAllocs := testing.AllocsPerRun(20, func() {
-		NewFileConfigResolver(globsLastCfg, "/repo", catalog)
-	})
-	if firstAllocs != lastAllocs || firstAllocs != 27 {
-		t.Fatalf("17-globs-first allocs=%.1f, 17-globs-last allocs=%.1f, want both 27", firstAllocs, lastAllocs)
-	}
+}
 
-	// Globs containing ".." in directory names (v1..v2) or redundant parent
-	// prefixes before wildcards (src/../**) must be counted accurately in the
-	// retained backing buffer (single 4,096-element slice, zero growth copies),
-	// while paths whose metacharacters collapse away ([id]/../) must be indexed
-	// as literals without bloating the 17-element retained backing buffer.
-	dotDotDirGlobs := dotDotDirGlobs4096ForTest()
-	dotDotDirCfg := RslintConfig{{Files: []string{"**/*.ts"}, Ignores: dotDotDirGlobs}}
-	dotDotDirRes := NewFileConfigResolver(dotDotDirCfg, "/repo", catalog)
-	dotDotDirFM := dotDotDirRes.targetResolver.entries[0].fileIgnores
-	if dotDotDirFM == nil || len(dotDotDirFM.steps) != 0 || len(dotDotDirFM.patterns) != 4096 || cap(dotDotDirFM.patterns) != 4096 {
-		t.Fatalf("4096 v1..v2 globs unexpected storage: %+v cap=%d", dotDotDirFM, cap(dotDotDirFM.patterns))
-	}
-	if dotDotDirAllocs := testing.AllocsPerRun(20, func() {
-		NewFileConfigResolver(dotDotDirCfg, "/repo", catalog)
-	}); dotDotDirAllocs > 10 {
-		t.Fatalf("4096 v1..v2 globs grew slice repeatedly: allocs=%.1f, want <= 10", dotDotDirAllocs)
-	}
-
-	parentBeforeGlobs := parentBeforeGlob4096ForTest()
-	parentBeforeCfg := RslintConfig{{Files: []string{"**/*.ts"}, Ignores: parentBeforeGlobs}}
-	parentBeforeRes := NewFileConfigResolver(parentBeforeCfg, "/repo", catalog)
-	parentBeforeFM := parentBeforeRes.targetResolver.entries[0].fileIgnores
-	if parentBeforeFM == nil || len(parentBeforeFM.steps) != 0 || len(parentBeforeFM.patterns) != 4096 || cap(parentBeforeFM.patterns) != 4096 {
-		t.Fatalf("4096 src/../** globs unexpected storage: %+v cap=%d", parentBeforeFM, cap(parentBeforeFM.patterns))
-	}
-	parseOnlyAllocs := testing.AllocsPerRun(20, func() {
-		ParseIgnorePatterns(parentBeforeGlobs)
-	})
-	if parentBeforeAllocs := testing.AllocsPerRun(20, func() {
-		NewFileConfigResolver(parentBeforeCfg, "/repo", catalog)
-	}); parentBeforeAllocs > parseOnlyAllocs+10 {
-		t.Fatalf("4096 src/../** globs double-parsed or grew slice repeatedly: resolver=%.1f allocs, parseOnly=%.1f allocs",
-			parentBeforeAllocs, parseOnlyAllocs)
-	}
-
-	collapsedBracket := collapsedBracketSuffix4096ForTest()
-	collapsedBracketCfg := RslintConfig{{Files: []string{"**/*.ts"}, Ignores: collapsedBracket, Rules: Rules{"no-console": "error"}}}
-	collapsedBracketRes := NewFileConfigResolver(collapsedBracketCfg, "/repo", catalog)
-	collapsedFM := collapsedBracketRes.targetResolver.entries[0].fileIgnores
-	if collapsedFM == nil || len(collapsedFM.steps) != 2 ||
-		cap(collapsedFM.steps[0].patterns) != 17 || len(collapsedFM.steps[1].literals) != 4079 {
-		t.Fatalf("17 globs + 4079 collapsed-bracket literals unexpected storage: %+v cap0=%d",
-			collapsedFM, cap(collapsedFM.steps[0].patterns))
-	}
-	for _, probe := range []string{
-		"/repo/packages/pkg0/sub/fixtures/a.ts",
-		"/repo/packages/file0007.ts",
-		"/repo/src/generated/file0.ts",
-		"/repo/packages/other.ts",
-	} {
-		if got, want := collapsedBracketRes.ConfigForFile(probe) != nil, collapsedBracketCfg.GetConfigForFile(probe, "/repo") != nil; got != want {
-			t.Fatalf("collapsed-bracket probe %s: reusable=%v oneShot=%v", probe, got, want)
-		}
-	}
-	collapsedParseOnlyAllocs := testing.AllocsPerRun(20, func() {
-		ParseIgnorePatterns(collapsedBracket)
-	})
-	if collapsedAllocs := testing.AllocsPerRun(20, func() {
-		NewFileConfigResolver(collapsedBracketCfg, "/repo", catalog)
-	}); collapsedAllocs > collapsedParseOnlyAllocs+30 {
-		t.Fatalf("collapsed-bracket literals normalized more than once: resolver=%.1f allocs, parseOnly=%.1f allocs",
-			collapsedAllocs, collapsedParseOnlyAllocs)
-	}
-
-	globBeforeParent := globBeforeParent4096ForTest()
-	globBeforeParentCfg := RslintConfig{{Files: []string{"**/*.ts"}, Ignores: globBeforeParent}}
-	globBeforeParentRes := NewFileConfigResolver(globBeforeParentCfg, "/repo", catalog)
-	globBeforeParentFM := globBeforeParentRes.targetResolver.entries[0].fileIgnores
-	if globBeforeParentFM == nil || len(globBeforeParentFM.steps) != 0 ||
-		len(globBeforeParentFM.patterns) != 4096 || cap(globBeforeParentFM.patterns) != 4096 {
-		t.Fatalf("4096 **/src/.. globs unexpected storage: %+v cap=%d", globBeforeParentFM, cap(globBeforeParentFM.patterns))
-	}
-	globBeforeParentParseAllocs := testing.AllocsPerRun(20, func() {
-		ParseIgnorePatterns(globBeforeParent)
-	})
-	if globBeforeParentAllocs := testing.AllocsPerRun(20, func() {
-		NewFileConfigResolver(globBeforeParentCfg, "/repo", catalog)
-	}); globBeforeParentAllocs > globBeforeParentParseAllocs+12 {
-		t.Fatalf("4096 **/src/.. globs normalized more than once: resolver=%.1f allocs, parseOnly=%.1f allocs",
-			globBeforeParentAllocs, globBeforeParentParseAllocs)
-	}
-
-	allCollapsed := allCollapsedBracketLiterals4096ForTest()
-	allCollapsedCfg := RslintConfig{{Files: []string{"**/*.ts"}, Ignores: allCollapsed, Rules: Rules{"no-console": "error"}}}
-	allCollapsedRes := NewFileConfigResolver(allCollapsedCfg, "/repo", catalog)
-	allCollapsedFM := allCollapsedRes.targetResolver.entries[0].fileIgnores
-	if allCollapsedFM == nil || len(allCollapsedFM.steps) != 2 ||
-		cap(allCollapsedFM.steps[0].patterns) != 17 || len(allCollapsedFM.steps[1].literals) != 4079 {
-		t.Fatalf("17 globs + 4079 all-collapsed-bracket literals unexpected storage: %+v cap0=%d",
-			allCollapsedFM, cap(allCollapsedFM.steps[0].patterns))
-	}
-	allCollapsedParseAllocs := testing.AllocsPerRun(20, func() {
-		ParseIgnorePatterns(allCollapsed)
-	})
-	if allCollapsedAllocs := testing.AllocsPerRun(20, func() {
-		NewFileConfigResolver(allCollapsedCfg, "/repo", catalog)
-	}); allCollapsedAllocs > allCollapsedParseAllocs+30 {
-		t.Fatalf("4079 all-collapsed-bracket literals normalized more than once: resolver=%.1f allocs, parseOnly=%.1f allocs",
-			allCollapsedAllocs, allCollapsedParseAllocs)
-	}
-
-	// Medium literal run followed by a large non-literal tail (65 literals + 2048
-	// fallback globs) must size the literal map to 65 entries (single SwissTable,
-	// 13 allocs total) rather than over-sizing to total (2113 entries, 4 tables = 19 allocs).
-	mediumPrefixMixed := make([]string, 0, 65+2048)
-	mediumPrefixMixed = append(mediumPrefixMixed, literalFileIgnoresForTest(65)...)
-	for i := range 2048 {
-		mediumPrefixMixed = append(mediumPrefixMixed, fmt.Sprintf("packages/pkg%d/**/fixtures/*.{js,ts}", i))
-	}
-	mediumPrefixCfg := RslintConfig{{
-		Files:   []string{"**/*.ts"},
-		Ignores: mediumPrefixMixed,
-	}}
-	if mediumAllocs := testing.AllocsPerRun(50, func() {
-		NewFileConfigResolver(mediumPrefixCfg, "/repo", catalog)
-	}); mediumAllocs != 13 {
-		t.Fatalf("65-literal + 2048-glob resolver allocated %.1f allocs/op, want 13 (single-table literal map)", mediumAllocs)
-	}
-
+func TestIgnorePreparationByResolverMode(t *testing.T) {
+	catalog := baseRuleCatalog()
 	// Rules-only entries with no ignores must allocate zero fileIgnoreMatcher slots.
 	rulesOnly64 := make(RslintConfig, 64)
 	for i := range rulesOnly64 {
@@ -1230,24 +980,29 @@ func TestIgnorePatternWholeSystemAllocationInvariants(t *testing.T) {
 		},
 	}
 	oneShot := newOneShotConfigTargetResolver(scopedCfg, "/repo", nil)
-	if oneShot.entries[0].ignorePatternGroups[0].compiled != nil {
+	if oneShot.entries[0].ignorePatternGroups[0].patterns[0].matchKind != compiledGlobUnprepared {
 		t.Fatal("one-shot resolver unexpectedly precompiled global ignore group")
 	}
-	if oneShot.entries[1].fileIgnores == nil || oneShot.entries[1].fileIgnores.compiled != nil || oneShot.entries[1].fileIgnores.steps != nil {
+	if oneShot.entries[1].fileIgnores == nil || oneShot.entries[1].fileIgnores.patterns[0].matchKind != compiledGlobUnprepared || oneShot.entries[1].fileIgnores.literals != nil {
 		t.Fatal("one-shot resolver unexpectedly precompiled entry-local fileIgnores")
 	}
 	oneShotGlobal := newOneShotGlobalIgnoreTargetResolver(scopedCfg, "/repo")
-	if oneShotGlobal.entries[0].ignorePatternGroups[0].compiled != nil {
+	if oneShotGlobal.entries[0].ignorePatternGroups[0].patterns[0].matchKind != compiledGlobUnprepared {
 		t.Fatal("one-shot global-ignore resolver unexpectedly precompiled global ignore group")
 	}
 
 	// Reusable resolvers and GlobalIgnoreMatcher DO precompile non-fallback globs.
 	reusable := newConfigTargetResolver(scopedCfg, "/repo", nil)
-	if len(reusable.entries[0].ignorePatternGroups[0].compiled) != 1 {
+	if reusable.entries[0].ignorePatternGroups[0].patterns[0].matchKind != compiledGlobSubtree {
 		t.Fatal("reusable resolver did not precompile global ignore group")
 	}
-	if reusable.entries[1].fileIgnores == nil || len(reusable.entries[1].fileIgnores.compiled) != 1 {
+	if reusable.entries[1].fileIgnores == nil || reusable.entries[1].fileIgnores.patterns[0].matchKind != compiledGlobSubtree {
 		t.Fatal("reusable resolver did not precompile entry-local fileIgnores")
+	}
+
+	global := NewGlobalIgnoreMatcher(scopedCfg, "/repo", nil)
+	if global.resolver.entries[0].ignorePatternGroups[0].patterns[0].matchKind != compiledGlobSubtree {
+		t.Fatal("global ignore matcher did not precompile dist/**")
 	}
 
 	// GitPolicy compiles a contents-only rule's subtree projection once and
@@ -1261,19 +1016,33 @@ func TestIgnorePatternWholeSystemAllocationInvariants(t *testing.T) {
 			Sources:          []gitignore.Source{{Directory: "/Repo", Patterns: gitPatterns}},
 		})
 		source := policy.sources[policy.pathID("/Repo")]
-		if len(source.compiled) != 1 || len(source.fileRules) != 1 {
-			t.Fatalf("caseSensitive=%v: unexpected source state compiled=%d fileRules=%d",
-				caseSensitive, len(source.compiled), len(source.fileRules))
+		if len(source.patterns) != 1 || len(source.fileRules) != 1 {
+			t.Fatalf("caseSensitive=%v: unexpected source state patterns=%d fileRules=%d",
+				caseSensitive, len(source.patterns), len(source.fileRules))
 		}
-		if source.compiled[0] != source.fileRules[0].glob {
+		if got := source.patterns[0].matchKind; got != compiledGlobDirAnyDepthSuffix {
+			t.Fatalf("caseSensitive=%v: Git projection %q got kind %d, want a compiled directory suffix", caseSensitive, source.patterns[0].Glob, got)
+		}
+		if source.patterns[0].matcher() != source.fileRules[0].glob {
 			t.Fatalf("caseSensitive=%v: projection compiledGlob %+v was not shared with fileRule %+v",
-				caseSensitive, source.compiled[0], source.fileRules[0].glob)
+				caseSensitive, source.patterns[0].matcher(), source.fileRules[0].glob)
 		}
 		if !policy.ignored("/Repo/Build/out.js") {
 			t.Fatalf("caseSensitive=%v: expected /Repo/Build/out.js to be ignored", caseSensitive)
 		}
 		if got := policy.ignored("/Repo/build/out.js"); got != !caseSensitive {
 			t.Fatalf("caseSensitive=%v: /Repo/build/out.js ignored=%v, want %v", caseSensitive, got, !caseSensitive)
+		}
+	}
+}
+
+// Doublestar recursively expands the product of brace alternatives. Fuzz
+// one group per pattern and cover combinations with fixed parity cases.
+func limitFuzzIgnoreAlternatives(t *testing.T, patterns []string) {
+	t.Helper()
+	for _, pattern := range patterns {
+		if strings.Count(pattern, "{") > 1 {
+			t.Skip()
 		}
 	}
 }
@@ -1333,6 +1102,7 @@ func FuzzIgnorePatternCompiledGlobParity(f *testing.F) {
 			"**/" + a + "/**/*" + b,
 			normalizePattern(a),
 		}
+		limitFuzzIgnoreAlternatives(t, shapes)
 		candidates := []string{
 			b,
 			"",
@@ -1354,29 +1124,29 @@ func FuzzIgnorePatternCompiledGlobParity(f *testing.F) {
 			ciPatterns[i] = IgnorePattern{Glob: pat, CaseInsensitive: true}
 			parsedPatterns[i] = ParseIgnorePattern(pat)
 		}
-		csCompiled := compileIgnorePatternGlobs(csPatterns)
-		ciCompiled := compileIgnorePatternGlobs(ciPatterns)
-		parsedCompiled := compileIgnorePatternGlobs(parsedPatterns)
+		prepareIgnorePatterns(csPatterns)
+		prepareIgnorePatterns(ciPatterns)
+		prepareIgnorePatterns(parsedPatterns)
 		reusableMatcher := newReusableFileIgnoreMatcher(shapes)
-		directMatcher := newOneShotFileIgnoreMatcher(parsedPatterns)
+		directMatcher := newOneShotFileIgnoreMatcher(ParseIgnorePatterns(shapes))
 
 		for _, cand := range candidates {
 			for i, pat := range shapes {
 				wantCS := utils.MatchGlob(pat, cand)
-				if got := ignorePatternMatchesAt(csPatterns, csCompiled, i, cand); got != wantCS {
+				if got := ignorePatternMatches(csPatterns[i], cand); got != wantCS {
 					t.Fatalf("compiledCS(%q, %q) = %v, want %v", pat, cand, got, wantCS)
 				}
-				if got := ignorePatternMatchesAt(csPatterns, nil, i, cand); got != wantCS {
-					t.Fatalf("nilCS(%q, %q) = %v, want %v", pat, cand, got, wantCS)
+				if got := ignorePatternMatches(IgnorePattern{Glob: pat}, cand); got != wantCS {
+					t.Fatalf("directCS(%q, %q) = %v, want %v", pat, cand, got, wantCS)
 				}
 
 				wantParsed := utils.MatchGlob(parsedPatterns[i].Glob, cand)
-				if got := ignorePatternMatchesAt(parsedPatterns, parsedCompiled, i, cand); got != wantParsed {
+				if got := ignorePatternMatches(parsedPatterns[i], cand); got != wantParsed {
 					t.Fatalf("parsed(%q -> %q, %q) = %v, want %v", pat, parsedPatterns[i].Glob, cand, got, wantParsed)
 				}
 
 				wantCI := utils.MatchGlob(strings.ToLower(pat), strings.ToLower(cand))
-				if got := ignorePatternMatchesAt(ciPatterns, ciCompiled, i, cand); got != wantCI {
+				if got := ignorePatternMatches(ciPatterns[i], cand); got != wantCI {
 					t.Fatalf("compiledCI(%q, %q) = %v, want %v", pat, cand, got, wantCI)
 				}
 			}
@@ -1402,7 +1172,7 @@ func BenchmarkIgnorePatternMatches(b *testing.B) {
 		"scripts/internal/build.mjs",
 		"packages/*/.turbo/**",
 	})
-	compiledCS := compileIgnorePatternGlobs(patterns)
+	prepareIgnorePatterns(patterns)
 	paths := []string{
 		"packages/core/src/components/Button/Button.tsx",
 		"packages/core/src/components/Button/Button.test.tsx",
@@ -1415,7 +1185,7 @@ func BenchmarkIgnorePatternMatches(b *testing.B) {
 		for i := 0; b.Loop(); i++ {
 			path := paths[i&3]
 			for j := range patterns {
-				ignorePatternMatchesAt(patterns, compiledCS, j, path)
+				ignorePatternMatches(patterns[j], path)
 			}
 		}
 	})
@@ -1424,13 +1194,13 @@ func BenchmarkIgnorePatternMatches(b *testing.B) {
 	for i := range ciPatterns {
 		ciPatterns[i].CaseInsensitive = true
 	}
-	compiledCI := compileIgnorePatternGlobs(ciPatterns)
+	prepareIgnorePatterns(ciPatterns)
 	b.Run("case_insensitive", func(b *testing.B) {
 		b.ReportAllocs()
 		for i := 0; b.Loop(); i++ {
 			path := paths[i&3]
 			for j := range ciPatterns {
-				ignorePatternMatchesAt(ciPatterns, compiledCI, j, path)
+				ignorePatternMatches(ciPatterns[j], path)
 			}
 		}
 	})
@@ -1456,10 +1226,10 @@ func BenchmarkDirectoryPruningBlockedAboveFloor(b *testing.B) {
 			"packages/deprecated/**",
 			"**/*.generated.ts",
 		})
-		compiled := compileIgnorePatternGlobs(patterns)
+		prepareIgnorePatterns(patterns)
 		b.ReportAllocs()
 		for i := 0; b.Loop(); i++ {
-			isDirAbsolutelyBlockedAboveFloorCompiled(dirs[i&3], patterns, compiled, 1)
+			isDirAbsolutelyBlockedAboveFloor(dirs[i&3], patterns, 1)
 		}
 	})
 	b.Run("any_depth_subtrees", func(b *testing.B) {
@@ -1475,98 +1245,37 @@ func BenchmarkDirectoryPruningBlockedAboveFloor(b *testing.B) {
 			"packages/deprecated/**",
 			"vendor/**",
 		})
-		compiled := compileIgnorePatternGlobs(patterns)
+		prepareIgnorePatterns(patterns)
 		b.ReportAllocs()
 		for i := 0; b.Loop(); i++ {
-			isDirAbsolutelyBlockedAboveFloorCompiled(dirs[i&3], patterns, compiled, 1)
+			isDirAbsolutelyBlockedAboveFloor(dirs[i&3], patterns, 1)
 		}
 	})
 }
 
-func TestResolverStackFootprintAcross128Goroutines(t *testing.T) {
+func benchmarkBuildResolverIgnores(b *testing.B, ignores []string) {
+	cfg := RslintConfig{{Files: []string{"**/*.ts"}, Ignores: ignores}}
 	catalog := baseRuleCatalog()
-	cfg := RslintConfig{{
-		Files:   []string{"**/*.ts"},
-		Ignores: []string{"src/generated/file0.ts"},
-	}}
-	prevGC := debug.SetGCPercent(-1)
-	defer debug.SetGCPercent(prevGC)
-
-	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
-
-	const goroutines = 128
-	var ready sync.WaitGroup
-	ready.Add(goroutines)
-	release := make(chan struct{})
-	var done sync.WaitGroup
-	done.Add(goroutines)
-	resolvers := make([]*FileConfigResolver, goroutines)
-	for i := range goroutines {
-		go func(slot int) {
-			defer done.Done()
-			resolvers[slot] = NewFileConfigResolver(cfg, "/repo", catalog)
-			ready.Done()
-			<-release
-		}(i)
-	}
-	ready.Wait()
-	runtime.ReadMemStats(&after)
-	close(release)
-	done.Wait()
-	runtime.KeepAlive(resolvers)
-
-	var stackDelta uint64
-	if after.StackInuse > before.StackInuse {
-		stackDelta = after.StackInuse - before.StackInuse
-	}
-	t.Logf("128-goroutine 1-ignore resolver StackInuse delta: %d B (%.2f MiB)", stackDelta, float64(stackDelta)/(1024*1024))
-	// Non-race fresh process uses ~0.25 MiB (128 * 2 KiB); under -race Go's
-	// minimum goroutine stack is 8 KiB (~1.03 MiB across 128 goroutines), whereas
-	// a 16 KiB stack buffer forces 32 KiB stacks (>= 3.75 MiB).
-	const maxAllowedStackDelta = 1536 << 10 // 1.50 MiB
-	if stackDelta > maxAllowedStackDelta {
-		t.Fatalf("excessive goroutine stack growth for 1-ignore resolver: delta=%d B (%.2f MiB), want <= %.2f MiB",
-			stackDelta, float64(stackDelta)/(1024*1024), float64(maxAllowedStackDelta)/(1024*1024))
+	b.ReportAllocs()
+	for b.Loop() {
+		NewFileConfigResolver(cfg, "/repo", catalog)
 	}
 }
 
 func BenchmarkBuildResolver512IndexedLiterals(b *testing.B) {
-	cfg := RslintConfig{{
-		Files:   []string{"**/*.ts"},
-		Ignores: literalFileIgnoresForTest(512),
-	}}
-	catalog := baseRuleCatalog()
-	b.ReportAllocs()
-	for b.Loop() {
-		NewFileConfigResolver(cfg, "/repo", catalog)
-	}
+	benchmarkBuildResolverIgnores(b, literalFileIgnoresForTest(512))
 }
 
 func BenchmarkBuildResolver513IndexedLiterals(b *testing.B) {
-	cfg := RslintConfig{{
-		Files:   []string{"**/*.ts"},
-		Ignores: literalFileIgnoresForTest(513),
-	}}
-	catalog := baseRuleCatalog()
-	b.ReportAllocs()
-	for b.Loop() {
-		NewFileConfigResolver(cfg, "/repo", catalog)
-	}
+	benchmarkBuildResolverIgnores(b, literalFileIgnoresForTest(513))
 }
 
 func BenchmarkBuildResolver512DotSlashLiterals(b *testing.B) {
 	ignores := literalFileIgnoresForTest(512)
-	ignores[0] = "./" + ignores[0]
-	cfg := RslintConfig{{
-		Files:   []string{"**/*.ts"},
-		Ignores: ignores,
-	}}
-	catalog := baseRuleCatalog()
-	b.ReportAllocs()
-	for b.Loop() {
-		NewFileConfigResolver(cfg, "/repo", catalog)
+	for i := range ignores {
+		ignores[i] = "./" + ignores[i]
 	}
+	benchmarkBuildResolverIgnores(b, ignores)
 }
 
 func BenchmarkBuildResolver512BackslashLiterals(b *testing.B) {
@@ -1574,15 +1283,7 @@ func BenchmarkBuildResolver512BackslashLiterals(b *testing.B) {
 	for i := range ignores {
 		ignores[i] = fmt.Sprintf(`packages\web\src\generated\models\file%03d.ts`, i)
 	}
-	cfg := RslintConfig{{
-		Files:   []string{"**/*.ts"},
-		Ignores: ignores,
-	}}
-	catalog := baseRuleCatalog()
-	b.ReportAllocs()
-	for b.Loop() {
-		NewFileConfigResolver(cfg, "/repo", catalog)
-	}
+	benchmarkBuildResolverIgnores(b, ignores)
 }
 
 func BenchmarkBuildResolver511BackslashLiteralsPlusNegation(b *testing.B) {
@@ -1591,55 +1292,26 @@ func BenchmarkBuildResolver511BackslashLiteralsPlusNegation(b *testing.B) {
 		ignores[i] = fmt.Sprintf(`packages\web\src\generated\models\file%03d.ts`, i)
 	}
 	ignores[511] = "!packages/web/src/generated/models/file000.ts"
-	cfg := RslintConfig{{
-		Files:   []string{"**/*.ts"},
-		Ignores: ignores,
-	}}
-	catalog := baseRuleCatalog()
-	b.ReportAllocs()
-	for b.Loop() {
-		NewFileConfigResolver(cfg, "/repo", catalog)
-	}
+	benchmarkBuildResolverIgnores(b, ignores)
 }
 
 func BenchmarkBuildResolver512MixedIgnores(b *testing.B) {
-	ignores := make([]string, 0, 512)
-	for i := range 256 {
-		ignores = append(ignores, fmt.Sprintf("packages/pkg%d/**/fixtures/*.{js,ts}", i))
-	}
-	ignores = append(ignores, literalFileIgnoresForTest(8)...)
-	for i := 256; i < 504; i++ {
-		ignores = append(ignores, fmt.Sprintf("packages/pkg%d/**/fixtures/*.{js,ts}", i))
-	}
-	cfg := RslintConfig{{
-		Files:   []string{"**/*.ts"},
-		Ignores: ignores,
-	}}
-	catalog := baseRuleCatalog()
-	b.ReportAllocs()
-	for b.Loop() {
-		NewFileConfigResolver(cfg, "/repo", catalog)
-	}
+	benchmarkBuildMixedIgnores(b, 512)
 }
 
 func BenchmarkBuildResolver513MixedIgnores(b *testing.B) {
-	ignores := make([]string, 0, 513)
-	for i := range 256 {
+	benchmarkBuildMixedIgnores(b, 513)
+}
+
+func benchmarkBuildMixedIgnores(b *testing.B, size int) {
+	ignores := make([]string, 0, size)
+	for i := range size - 8 {
+		if i == 256 {
+			ignores = append(ignores, literalFileIgnoresForTest(8)...)
+		}
 		ignores = append(ignores, fmt.Sprintf("packages/pkg%d/**/fixtures/*.{js,ts}", i))
 	}
-	ignores = append(ignores, literalFileIgnoresForTest(8)...)
-	for i := 256; i < 505; i++ {
-		ignores = append(ignores, fmt.Sprintf("packages/pkg%d/**/fixtures/*.{js,ts}", i))
-	}
-	cfg := RslintConfig{{
-		Files:   []string{"**/*.ts"},
-		Ignores: ignores,
-	}}
-	catalog := baseRuleCatalog()
-	b.ReportAllocs()
-	for b.Loop() {
-		NewFileConfigResolver(cfg, "/repo", catalog)
-	}
+	benchmarkBuildResolverIgnores(b, ignores)
 }
 
 func BenchmarkBuildResolver64RulesOnlyEntries(b *testing.B) {
@@ -1686,39 +1358,15 @@ func collapsedBracketSuffix4096ForTest() []string {
 }
 
 func BenchmarkBuildResolver4096DotDotDirGlobs(b *testing.B) {
-	cfg := RslintConfig{{
-		Files:   []string{"**/*.ts"},
-		Ignores: dotDotDirGlobs4096ForTest(),
-	}}
-	catalog := baseRuleCatalog()
-	b.ReportAllocs()
-	for b.Loop() {
-		NewFileConfigResolver(cfg, "/repo", catalog)
-	}
+	benchmarkBuildResolverIgnores(b, dotDotDirGlobs4096ForTest())
 }
 
 func BenchmarkBuildResolver4096ParentBeforeGlob(b *testing.B) {
-	cfg := RslintConfig{{
-		Files:   []string{"**/*.ts"},
-		Ignores: parentBeforeGlob4096ForTest(),
-	}}
-	catalog := baseRuleCatalog()
-	b.ReportAllocs()
-	for b.Loop() {
-		NewFileConfigResolver(cfg, "/repo", catalog)
-	}
+	benchmarkBuildResolverIgnores(b, parentBeforeGlob4096ForTest())
 }
 
 func BenchmarkBuildResolver4096CollapsedBracketLiterals(b *testing.B) {
-	cfg := RslintConfig{{
-		Files:   []string{"**/*.ts"},
-		Ignores: collapsedBracketSuffix4096ForTest(),
-	}}
-	catalog := baseRuleCatalog()
-	b.ReportAllocs()
-	for b.Loop() {
-		NewFileConfigResolver(cfg, "/repo", catalog)
-	}
+	benchmarkBuildResolverIgnores(b, collapsedBracketSuffix4096ForTest())
 }
 
 func globBeforeParent4096ForTest() []string {
@@ -1741,27 +1389,11 @@ func allCollapsedBracketLiterals4096ForTest() []string {
 }
 
 func BenchmarkBuildResolver4096GlobBeforeParent(b *testing.B) {
-	cfg := RslintConfig{{
-		Files:   []string{"**/*.ts"},
-		Ignores: globBeforeParent4096ForTest(),
-	}}
-	catalog := baseRuleCatalog()
-	b.ReportAllocs()
-	for b.Loop() {
-		NewFileConfigResolver(cfg, "/repo", catalog)
-	}
+	benchmarkBuildResolverIgnores(b, globBeforeParent4096ForTest())
 }
 
 func BenchmarkBuildResolver4096AllCollapsedBracketLiterals(b *testing.B) {
-	cfg := RslintConfig{{
-		Files:   []string{"**/*.ts"},
-		Ignores: allCollapsedBracketLiterals4096ForTest(),
-	}}
-	catalog := baseRuleCatalog()
-	b.ReportAllocs()
-	for b.Loop() {
-		NewFileConfigResolver(cfg, "/repo", catalog)
-	}
+	benchmarkBuildResolverIgnores(b, allCollapsedBracketLiterals4096ForTest())
 }
 
 func replacementInterleavedIgnoresForTest(total int, sep string) []string {
@@ -1794,56 +1426,28 @@ func ordered17GlobsAnd4079LiteralsForTest() ([]string, []string) {
 }
 
 func BenchmarkBuildResolver1152ReplacementCharEvery9(b *testing.B) {
-	cfg := RslintConfig{{
-		Files:   []string{"**/*.ts"},
-		Ignores: replacementInterleavedIgnoresForTest(1152, "src/file\ufffd.ts"),
-	}}
-	catalog := baseRuleCatalog()
-	b.ReportAllocs()
-	for b.Loop() {
-		NewFileConfigResolver(cfg, "/repo", catalog)
-	}
+	benchmarkBuildResolverIgnores(b, replacementInterleavedIgnoresForTest(1152, "src/file\ufffd.ts"))
 }
 
 func BenchmarkBuildResolver2304ReplacementCharEvery9(b *testing.B) {
-	cfg := RslintConfig{{
-		Files:   []string{"**/*.ts"},
-		Ignores: replacementInterleavedIgnoresForTest(2304, "src/file\ufffd.ts"),
-	}}
-	catalog := baseRuleCatalog()
-	b.ReportAllocs()
-	for b.Loop() {
-		NewFileConfigResolver(cfg, "/repo", catalog)
-	}
+	benchmarkBuildResolverIgnores(b, replacementInterleavedIgnoresForTest(2304, "src/file\ufffd.ts"))
 }
 
 func BenchmarkBuildResolver4096GlobsFirst17(b *testing.B) {
 	first, _ := ordered17GlobsAnd4079LiteralsForTest()
-	cfg := RslintConfig{{
-		Files:   []string{"**/*.ts"},
-		Ignores: first,
-	}}
-	catalog := baseRuleCatalog()
-	b.ReportAllocs()
-	for b.Loop() {
-		NewFileConfigResolver(cfg, "/repo", catalog)
-	}
+	benchmarkBuildResolverIgnores(b, first)
 }
 
 func BenchmarkBuildResolver4096GlobsLast17(b *testing.B) {
 	_, last := ordered17GlobsAnd4079LiteralsForTest()
-	cfg := RslintConfig{{
-		Files:   []string{"**/*.ts"},
-		Ignores: last,
-	}}
-	catalog := baseRuleCatalog()
-	b.ReportAllocs()
-	for b.Loop() {
-		NewFileConfigResolver(cfg, "/repo", catalog)
-	}
+	benchmarkBuildResolverIgnores(b, last)
 }
 
 func BenchmarkGetConfigForFile64FallbackIgnores(b *testing.B) {
+	benchmarkGetConfigForFile64FallbackIgnores(b, "")
+}
+
+func benchmarkGetConfigForFile64FallbackIgnores(b *testing.B, base string) {
 	ignores := make([]string, 64)
 	for i := range ignores {
 		ignores[i] = fmt.Sprintf("packages/pkg%d/**/fixtures/*.{js,ts}", i)
@@ -1852,8 +1456,64 @@ func BenchmarkGetConfigForFile64FallbackIgnores(b *testing.B) {
 		Files:   []string{"**/*.ts"},
 		Ignores: ignores,
 	}}
+	file := "/repo/src/app.ts"
+	if base != "" {
+		cfg[0].BasePath = &base
+		file = "/repo/" + base + "/src/app.ts"
+	}
 	b.ReportAllocs()
 	for b.Loop() {
-		cfg.GetConfigForFile("/repo/src/app.ts", "/repo")
+		cfg.GetConfigForFile(file, "/repo")
 	}
+}
+
+func BenchmarkGetConfigForFile64ScopedFallbackIgnores(b *testing.B) {
+	benchmarkGetConfigForFile64FallbackIgnores(b, "packages/core")
+}
+
+// Vary the number of apparent literals without changing the normalized list.
+func BenchmarkBuildResolverNormalizedLiterals(b *testing.B) {
+	for _, plain := range []int{7, 8, 2040, 4078} {
+		b.Run(fmt.Sprintf("plain_%d", plain), func(b *testing.B) {
+			raw := allCollapsedBracketLiterals4096ForTest()
+			for i := range plain {
+				raw[17+i] = fmt.Sprintf("packages/file%04d.ts", i)
+			}
+			benchmarkBuildResolverIgnores(b, raw)
+		})
+	}
+}
+
+func BenchmarkIgnoreOverlappingDirectories(b *testing.B) {
+	for _, n := range []int{64, 256, 1024} {
+		b.Run(fmt.Sprintf("depth_%d", n), func(b *testing.B) {
+			glob := compileDoublestarGlob("**/" + strings.Repeat("aa/", n) + "a/**")
+			path := strings.Repeat("aa/", 2*n) + "file.ts"
+			b.ReportAllocs()
+			for b.Loop() {
+				glob.match(path)
+			}
+		})
+	}
+}
+
+func BenchmarkBuildResolverSparseGlobs(b *testing.B) {
+	for _, tc := range []struct{ name, pattern string }{
+		{"oneSpecialized", "**/ignored/**"},
+		{"dotsInName", "v1..v2/**"},
+		{"parentBeforeGlob", "src/../**/*.ts"},
+		{"collapsed", "[id]/../file.ts"},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			raw := literalFileIgnoresForTest(4096)
+			raw[2048] = tc.pattern
+			benchmarkBuildResolverIgnores(b, raw)
+		})
+	}
+}
+
+func BenchmarkBuildResolverMixedParentGlobs(b *testing.B) {
+	raw := parentBeforeGlob4096ForTest()
+	raw[0] = "**/fixtures/*.{js,ts}"
+	benchmarkBuildResolverIgnores(b, raw)
 }

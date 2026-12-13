@@ -150,7 +150,7 @@ func TestFileIgnoreMatcherMatchesSequentialEvaluation(t *testing.T) {
 		}
 		patterns := ParseIgnorePatterns(raw)
 		matcher := newReusableFileIgnoreMatcher(raw)
-		if len(matcher.steps) == 0 {
+		if matcher.literals == nil {
 			t.Fatal("the differential corpus must exercise indexed literals")
 		}
 		for _, target := range targets {
@@ -168,7 +168,7 @@ func TestFileIgnoreMatcherMatchesSequentialEvaluation(t *testing.T) {
 	} {
 		patterns := append(ParseIgnorePatterns(literals), unsupported)
 		matcher := newOneShotFileIgnoreMatcher(patterns)
-		if matcher.steps != nil {
+		if matcher.literals != nil {
 			t.Fatalf("special path semantics must use the unindexed matcher: %+v", unsupported)
 		}
 		for _, target := range targets {
@@ -223,10 +223,108 @@ func TestFileIgnoreMatcherOrderedOverrides(t *testing.T) {
 	}
 }
 
+func TestFileIgnoreMatcherLastMatchAcrossGlobs(t *testing.T) {
+	// Exhaust all four-rule sequences. Padding guarantees an index even
+	// when the four rules are all globs.
+	rules := []string{"src/a.ts", "!./src/a.ts", "[id]/../src/a.ts", "!src\\a.ts",
+		"src/**", "!**/*.ts", "src/[ab].ts", "!src/b.ts"}
+	padding := literalFileIgnoresForTest(8)
+	var pairs [][]string
+	for _, first := range rules {
+		for _, second := range rules {
+			pairs = append(pairs, []string{first, second})
+		}
+	}
+	for _, before := range pairs {
+		for _, after := range pairs {
+			raw := slices.Concat(before, padding, after)
+			m := newReusableFileIgnoreMatcher(raw)
+			sequential := ParseIgnorePatterns(raw)
+			for _, name := range []string{"src/a.ts", "src\\a.ts", "src/b.ts", "src/c.js", padding[0], "other.ts"} {
+				path := newFileMatchPath(name, "")
+				if got, want := m.isIgnored(&path), path.isIgnored(sequential); got != want {
+					t.Fatalf("%q with %q: ignored = %v, want %v", name, raw, got, want)
+				}
+			}
+		}
+	}
+}
+
+func TestFileIgnoreMatcherIndexesNegatedLiterals(t *testing.T) {
+	raw := literalFileIgnoresForTest(4096)
+	for j := 7; j < len(raw); j += 8 {
+		raw[j] = "!./" + raw[j-1]
+	}
+	matcher := newReusableFileIgnoreMatcher(raw)
+	if len(matcher.patterns) != 0 || len(matcher.literals) != len(raw)-len(raw)/8 {
+		t.Fatal("negated literals should share one index with positive literals")
+	}
+	for name, want := range map[string]bool{
+		"src/generated/file0.ts":      true,
+		"src/generated/file6.ts":      false,
+		"src\\generated\\file4094.ts": false,
+		"src/generated/file4093.ts":   true,
+		"src/other.ts":                false,
+	} {
+		path := newFileMatchPath(name, "")
+		if got := matcher.isIgnored(&path); got != want {
+			t.Errorf("%q ignored = %v, want %v", name, got, want)
+		}
+	}
+}
+
+func TestFileIgnoreMatcherIndexesNormalizedRuns(t *testing.T) {
+	for _, interval := range []int{7, 8, 9, 17} {
+		raw := literalFileIgnoresForTest(1152)
+		for j := interval - 1; j < len(raw); j += interval {
+			raw[j] = "[id]/../" + raw[j]
+		}
+		m := newReusableFileIgnoreMatcher(raw)
+		if cap(m.patterns) != 0 || len(m.literals) != len(raw) {
+			t.Errorf("every %dth path collapses to a literal, indexed %d of %d paths", interval, len(m.literals), len(raw))
+		}
+	}
+}
+
+func TestFileIgnoreMatcherCollapsedPathsReleaseStorage(t *testing.T) {
+	for _, plain := range []int{minimumIndexedLiterals - 1, minimumIndexedLiterals} {
+		raw := literalFileIgnoresForTest(4096)
+		for i := plain; i < len(raw); i++ {
+			raw[i] = "[id]/../" + raw[i]
+		}
+		m := newReusableFileIgnoreMatcher(raw)
+		if cap(m.patterns) != 0 || len(m.literals) != len(raw) {
+			t.Fatalf("%d plain paths: retained %d glob slots and %d indexed paths, want 0 and %d", plain, cap(m.patterns), len(m.literals), len(raw))
+		}
+	}
+}
+
+func TestFileIgnoreMatcherNormalizedBoundaries(t *testing.T) {
+	literals := literalFileIgnoresForTest(8)
+	raw := slices.Concat(
+		[]string{"packages/**/src/../fixtures/index.ts", "**/fixtures/*.{js,ts}", "[id]/../first.ts"},
+		literals,
+		[]string{"!*/../src/generated/file0.ts", "packages/pkg/src/../**/*.ts", "**/keep/../[ab].ts"},
+		literals,
+		[]string{"!**/src/../test.ts", "[id]/../v1..v2/last.ts"},
+	)
+	m := newReusableFileIgnoreMatcher(raw)
+	if len(m.patterns) != 5 || len(m.literals) != 10 {
+		t.Fatalf("got %d globs and %d distinct paths, want 5 and 10", len(m.patterns), len(m.literals))
+	}
+	sequential := ParseIgnorePatterns(raw)
+	for _, name := range []string{"first.ts", "src/generated/file0.ts", "packages/pkg/x.ts", "packages/pkg/fixtures/index.ts", "a.ts", "test.ts", "v1..v2/last.ts", "other.ts"} {
+		path := newFileMatchPath(name, "")
+		if got, want := m.isIgnored(&path), path.isIgnored(sequential); got != want {
+			t.Errorf("%q ignored = %v, want %v", name, got, want)
+		}
+	}
+}
+
 func TestFileIgnoreMatcherFallback(t *testing.T) {
 	for _, count := range []int{0, 1, 7, 8} {
 		matcher := newReusableFileIgnoreMatcher(literalFileIgnoresForTest(count))
-		if indexed := len(matcher.steps) > 0; indexed != (count == 8) {
+		if indexed := matcher.literals != nil; indexed != (count == 8) {
 			t.Fatalf("%d literals: indexed = %v", count, indexed)
 		}
 		path := newFileMatchPath("/repo/src/generated/file0.ts", "/repo")
@@ -251,7 +349,7 @@ func TestFileIgnoreMatcherFallback(t *testing.T) {
 		}
 		matcher := newReusableFileIgnoreMatcher(raw)
 		path := newFileMatchPath(test.path, "")
-		if len(matcher.steps) != 0 || !matcher.isIgnored(&path) {
+		if matcher.literals != nil || !matcher.isIgnored(&path) {
 			t.Fatalf("pattern %q must keep glob semantics for %q", test.raw, test.path)
 		}
 	}
@@ -272,14 +370,9 @@ func FuzzFileIgnoreMatcherMatchesSequentialEvaluation(f *testing.F) {
 			t.Skip()
 		}
 		split := strings.Split(encodedPatterns, "\n")
-		for _, pat := range split {
-			if got, want := isPositiveFileIgnoreLiteralRaw(pat), isPositiveFileIgnoreLiteral(ParseIgnorePattern(pat)); got != want {
-				t.Fatalf("isPositiveFileIgnoreLiteralRaw(%q) = %v, want %v (parsed=%+v)",
-					pat, got, want, ParseIgnorePattern(pat))
-			}
-		}
+		limitFuzzIgnoreAlternatives(t, split)
 		// Surround arbitrary ordered patterns with literal runs so mutations
-		// exercise transitions into and out of indexed segments as well.
+		// exercise exact overrides before and after arbitrary globs.
 		raw := slices.Concat(literalFileIgnoresForTest(8), split)
 		for index := range 8 {
 			raw = append(raw, fmt.Sprintf("other/file%d.ts", index))

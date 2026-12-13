@@ -9,23 +9,16 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
+type targetResolverOptions struct {
+	globalOnly bool
+	reusable   bool
+}
+
 // configTargetResolver matches one immutable flat-config array while retaining
 // the authored base of every composed entry. Most entries share the owning
 // config directory; API overrideConfig entries may instead use invocation cwd.
 // Each distinct base resolves the target identity once per decision, so target
 // selection and effective config merging cannot drift onto different spaces.
-type targetResolverMode uint8
-
-const (
-	targetResolverReusable targetResolverMode = iota
-	targetResolverOneShot
-	// targetResolverGlobalIgnoresOnly freezes authored bases and global-ignore
-	// coordinate groups for GlobalIgnoreMatcher without compiling per-entry
-	// file selectors or entry-local ignores.
-	targetResolverGlobalIgnoresOnly
-	targetResolverOneShotGlobalIgnoresOnly
-)
-
 type configTargetResolver struct {
 	config             RslintConfig
 	fs                 vfs.FS
@@ -58,7 +51,6 @@ type configTargetEntry struct {
 // pattern.
 type ignorePatternCoordinateGroup struct {
 	patterns      []IgnorePattern
-	compiled      []compiledGlob
 	negationReach negReach
 }
 
@@ -216,11 +208,11 @@ type configTargetDecision struct {
 }
 
 func newConfigTargetResolver(config RslintConfig, defaultDirectory string, fsys vfs.FS) *configTargetResolver {
-	return newConfigTargetResolverWithOptions(config, defaultDirectory, fsys, nil, nil, targetResolverReusable)
+	return newConfigTargetResolverWithOptions(config, defaultDirectory, fsys, nil, nil, targetResolverOptions{reusable: true})
 }
 
 func newOneShotConfigTargetResolver(config RslintConfig, defaultDirectory string, fsys vfs.FS) *configTargetResolver {
-	return newConfigTargetResolverWithOptions(config, defaultDirectory, fsys, nil, nil, targetResolverOneShot)
+	return newConfigTargetResolverWithOptions(config, defaultDirectory, fsys, nil, nil, targetResolverOptions{})
 }
 
 func newGlobalIgnoreTargetResolver(
@@ -229,14 +221,14 @@ func newGlobalIgnoreTargetResolver(
 	fsys vfs.FS,
 	frozenBases map[string]configTargetBase,
 ) *configTargetResolver {
-	return newConfigTargetResolverWithOptions(config, defaultDirectory, fsys, frozenBases, nil, targetResolverGlobalIgnoresOnly)
+	return newConfigTargetResolverWithOptions(config, defaultDirectory, fsys, frozenBases, nil, targetResolverOptions{globalOnly: true, reusable: true})
 }
 
 func newOneShotGlobalIgnoreTargetResolver(
 	config RslintConfig,
 	defaultDirectory string,
 ) *configTargetResolver {
-	return newConfigTargetResolverWithOptions(config, defaultDirectory, nil, nil, nil, targetResolverOneShotGlobalIgnoresOnly)
+	return newConfigTargetResolverWithOptions(config, defaultDirectory, nil, nil, nil, targetResolverOptions{globalOnly: true})
 }
 
 func validateConfigPathSpaces(config RslintConfig, configDirectory string, pathSpaces *PathSpaceSnapshot) error {
@@ -267,7 +259,7 @@ func newConfigTargetResolverWithBases(
 	frozenBases map[string]configTargetBase,
 	gitPolicy *GitPolicy,
 ) *configTargetResolver {
-	return newConfigTargetResolverWithOptions(config, defaultDirectory, fsys, frozenBases, gitPolicy, targetResolverReusable)
+	return newConfigTargetResolverWithOptions(config, defaultDirectory, fsys, frozenBases, gitPolicy, targetResolverOptions{reusable: true})
 }
 
 func newConfigTargetResolverWithOptions(
@@ -276,7 +268,7 @@ func newConfigTargetResolverWithOptions(
 	fsys vfs.FS,
 	frozenBases map[string]configTargetBase,
 	gitPolicy *GitPolicy,
-	mode targetResolverMode,
+	options targetResolverOptions,
 ) *configTargetResolver {
 	resolver := &configTargetResolver{
 		config:           config,
@@ -303,14 +295,14 @@ func newConfigTargetResolverWithOptions(
 	}
 	var compiled []compiledEntrySelectors
 	var fileIgnores []fileIgnoreMatcher
-	if mode != targetResolverGlobalIgnoresOnly && mode != targetResolverOneShotGlobalIgnoresOnly {
+	if !options.globalOnly {
 		selectorEntryCount := 0
 		fileIgnoreEntryCount := 0
 		for _, entry := range config {
 			if isGlobalIgnoreEntry(entry) {
 				continue
 			}
-			if mode == targetResolverReusable && hasFileSelectors(entry) {
+			if options.reusable && hasFileSelectors(entry) {
 				selectorEntryCount++
 			}
 			if len(entry.Ignores) > 0 {
@@ -339,10 +331,12 @@ func newConfigTargetResolverWithOptions(
 		}
 		if isGlobalIgnoreEntry(entry) {
 			patterns := configEntryIgnorePatterns(entry)
-			compileGlobs := mode != targetResolverOneShot && mode != targetResolverOneShotGlobalIgnoresOnly
-			resolver.entries[index].ignorePatternGroups = buildIgnorePatternCoordinateGroups(patterns, compileGlobs)
+			if options.reusable {
+				prepareIgnorePatterns(patterns)
+			}
+			resolver.entries[index].ignorePatternGroups = buildIgnorePatternCoordinateGroups(patterns)
 			resolver.globalEntryIndexes = append(resolver.globalEntryIndexes, index)
-		} else if mode != targetResolverGlobalIgnoresOnly && mode != targetResolverOneShotGlobalIgnoresOnly {
+		} else if !options.globalOnly {
 			if compiled != nil && hasFileSelectors(entry) {
 				slot := nextSelectorSlot
 				nextSelectorSlot++
@@ -352,7 +346,7 @@ func newConfigTargetResolverWithOptions(
 			if len(entry.Ignores) > 0 {
 				slot := nextFileIgnoreSlot
 				nextFileIgnoreSlot++
-				if mode == targetResolverReusable {
+				if options.reusable {
 					fileIgnores[slot] = newReusableFileIgnoreMatcher(entry.Ignores)
 				} else {
 					fileIgnores[slot] = newOneShotFileIgnoreMatcher(configEntryIgnorePatterns(entry))
@@ -381,7 +375,7 @@ func configEntryIgnorePatterns(entry ConfigEntry) []IgnorePattern {
 	return ParseIgnorePatterns(entry.Ignores)
 }
 
-func buildIgnorePatternCoordinateGroups(patterns []IgnorePattern, compileGlobs bool) []ignorePatternCoordinateGroup {
+func buildIgnorePatternCoordinateGroups(patterns []IgnorePattern) []ignorePatternCoordinateGroup {
 	var groups []ignorePatternCoordinateGroup
 	for start := 0; start < len(patterns); {
 		end := start + 1
@@ -389,13 +383,8 @@ func buildIgnorePatternCoordinateGroups(patterns []IgnorePattern, compileGlobs b
 			end++
 		}
 		groupPatterns := patterns[start:end]
-		var compiled []compiledGlob
-		if compileGlobs {
-			compiled = compileIgnorePatternGlobs(groupPatterns)
-		}
 		groups = append(groups, ignorePatternCoordinateGroup{
 			patterns:      groupPatterns,
-			compiled:      compiled,
 			negationReach: buildNegReach(groupPatterns),
 		})
 		start = end
@@ -631,7 +620,7 @@ func (match *configTargetMatch) applyIgnorePatternGroups(
 		patterns := group.patterns
 		normalizedPath, unixPath, ok := match.matcher.pathsForPatternGroup(patterns)
 		if ok {
-			ignored = applyIgnorePatternGroupCompiled(patterns, group.compiled, normalizedPath, unixPath, ignored)
+			ignored = applyIgnorePatternGroup(patterns, normalizedPath, unixPath, ignored)
 		}
 	}
 	return ignored
@@ -702,13 +691,7 @@ func (resolver *configTargetResolver) hasAbsoluteDirectoryBlockForDirectory(
 					&configArrayMatch,
 				)
 			}
-			if minimumDirectoryDepth == 0 {
-				if isDirAbsolutelyBlockedCompiled(relative, group.patterns, group.compiled) {
-					return true
-				}
-				continue
-			}
-			if isDirAbsolutelyBlockedAboveFloorCompiled(relative, group.patterns, group.compiled, minimumDirectoryDepth) {
+			if isDirAbsolutelyBlockedAboveFloor(relative, group.patterns, minimumDirectoryDepth) {
 				return true
 			}
 		}
@@ -767,36 +750,13 @@ func (resolver *configTargetResolver) canPruneDirectoryWithEntry(path string, ca
 					&matches[entry.configArrayBaseIndex],
 				)
 			}
-			if minimumDirectoryDepth == 0 {
-				if isDirAbsolutelyBlockedCompiled(relative, group.patterns, group.compiled) {
-					return true
-				}
-			} else if isDirAbsolutelyBlockedAboveFloorCompiled(
-				relative,
-				group.patterns,
-				group.compiled,
-				minimumDirectoryDepth,
-			) {
+			if isDirAbsolutelyBlockedAboveFloor(relative, group.patterns, minimumDirectoryDepth) {
 				return true
 			}
 			if !negationCanReach && group.negationReach.overlaps(relative) {
 				negationCanReach = true
 			}
-			if !fileLevelCovered {
-				var probe string
-				for i, pattern := range group.patterns {
-					if pattern.Negated || pattern.Kind != dirFileLevelCover {
-						continue
-					}
-					if probe == "" {
-						probe = relative + "/x"
-					}
-					if ignorePatternMatchesAt(group.patterns, group.compiled, i, probe) {
-						fileLevelCovered = true
-						break
-					}
-				}
-			}
+			fileLevelCovered = fileLevelCovered || hasFileLevelCover(relative, group.patterns)
 		}
 	}
 	return fileLevelCovered && !negationCanReach
@@ -840,14 +800,9 @@ func (resolver *configTargetResolver) reopensDirectory(path string, canonicalPat
 					if pattern.CaseInsensitive {
 						gitPath = strings.ToLower(gitPath)
 					}
-					var cg *compiledGlob
-					if patternIndex < len(group.compiled) {
-						cg = &group.compiled[patternIndex]
-					}
-					matched = gitIgnorePatternMatchesNode(pattern, cg, gitPath)
+					matched = gitIgnorePatternMatchesNode(pattern, gitPath)
 				} else {
-					matched = ignorePatternMatchesAt(group.patterns, group.compiled, patternIndex, relativePath) ||
-						ignorePatternMatchesAt(group.patterns, group.compiled, patternIndex, relativePath+"/")
+					matched = ignorePatternMatches(*pattern, relativePath) || ignorePatternMatches(*pattern, relativePath+"/")
 				}
 				if matched {
 					reopened = pattern.Negated
