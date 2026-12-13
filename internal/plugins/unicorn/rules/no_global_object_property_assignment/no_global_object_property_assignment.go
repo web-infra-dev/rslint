@@ -5,6 +5,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/unicornutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
 const messageID = "no-global-object-property-assignment"
@@ -25,7 +26,7 @@ var NoGlobalObjectPropertyAssignmentRule = rule.Rule{
 	Name:   "unicorn/no-global-object-property-assignment",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		propertyNames := utils.NewStaticStringEvaluatorWithReferenceResolver(
+		propertyNames := staticeval.NewStaticStringEvaluatorWithReferenceResolver(
 			ctx.TypeChecker,
 			ctx.SourceFile,
 			ctx.Refs,

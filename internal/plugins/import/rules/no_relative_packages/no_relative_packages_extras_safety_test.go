@@ -17,7 +17,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/testutil/txtarfs"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func safetyRoot(t *testing.T, id string, link, shadow bool) rule_tester.Root {
@@ -149,7 +149,7 @@ func TestNoRelativePackagesVerifiedEditDemand(t *testing.T) {
 	} {
 		root := safetyRoot(t, tc.id, true, false)
 		file := tspath.ResolvePath(root.Dir, tc.file)
-		p, err := program.NewFromRoots(program.RootOptions{Host: utils.CreateCompilerHost(root.Dir, root.FS), CompilerOptions: program.SourceOnlyCompilerOptions(), RootFileNames: []string{file}, SingleThreaded: true})
+		p, err := program.NewFromRoots(program.RootOptions{Host: hostfs.CreateCompilerHost(root.Dir, root.FS), CompilerOptions: program.SourceOnlyCompilerOptions(), RootFileNames: []string{file}, SingleThreaded: true})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -291,7 +291,7 @@ func TestNoRelativePackagesResolverOptionsShareProgram(t *testing.T) {
 			name = "empty first"
 		}
 		t.Run(name, func(t *testing.T) {
-			p, err := program.NewFromRoots(program.RootOptions{Host: utils.CreateCompilerHost(root.Dir, root.FS), CompilerOptions: program.SourceOnlyCompilerOptions(), RootFileNames: []string{file}, SingleThreaded: true})
+			p, err := program.NewFromRoots(program.RootOptions{Host: hostfs.CreateCompilerHost(root.Dir, root.FS), CompilerOptions: program.SourceOnlyCompilerOptions(), RootFileNames: []string{file}, SingleThreaded: true})
 			if err != nil {
 				t.Fatal(err)
 			}

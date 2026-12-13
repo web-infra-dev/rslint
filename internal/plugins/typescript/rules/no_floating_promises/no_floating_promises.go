@@ -8,14 +8,15 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/typeutil"
 )
 
 //go:embed no_floating_promises.schema.json
 var schemaJSON []byte
 
 type NoFloatingPromisesOptions struct {
-	AllowForKnownSafeCalls    []utils.TypeOrValueSpecifier
-	AllowForKnownSafePromises []utils.TypeOrValueSpecifier
+	AllowForKnownSafeCalls    []typeutil.TypeOrValueSpecifier
+	AllowForKnownSafePromises []typeutil.TypeOrValueSpecifier
 	CheckThenables            bool
 	IgnoreIIFE                bool
 	IgnoreVoid                bool
@@ -23,18 +24,18 @@ type NoFloatingPromisesOptions struct {
 
 func parseOptions(options []any) NoFloatingPromisesOptions {
 	opts := NoFloatingPromisesOptions{
-		AllowForKnownSafeCalls:    []utils.TypeOrValueSpecifier{},
-		AllowForKnownSafePromises: []utils.TypeOrValueSpecifier{},
+		AllowForKnownSafeCalls:    []typeutil.TypeOrValueSpecifier{},
+		AllowForKnownSafePromises: []typeutil.TypeOrValueSpecifier{},
 		IgnoreVoid:                true,
 	}
 	if len(options) == 0 {
 		return opts
 	}
 	optsMap, _ := options[0].(map[string]any)
-	if specifiers := utils.ParseTypeOrValueSpecifiers(optsMap["allowForKnownSafeCalls"]); specifiers != nil {
+	if specifiers := typeutil.ParseTypeOrValueSpecifiers(optsMap["allowForKnownSafeCalls"]); specifiers != nil {
 		opts.AllowForKnownSafeCalls = specifiers
 	}
-	if specifiers := utils.ParseTypeOrValueSpecifiers(optsMap["allowForKnownSafePromises"]); specifiers != nil {
+	if specifiers := typeutil.ParseTypeOrValueSpecifiers(optsMap["allowForKnownSafePromises"]); specifiers != nil {
 		opts.AllowForKnownSafePromises = specifiers
 	}
 	if value, ok := optsMap["checkThenables"].(bool); ok {
@@ -188,7 +189,7 @@ var NoFloatingPromisesRule = rule.CreateRule(rule.Rule{
 			}
 
 			// The highest priority is to allow anything allowlisted
-			if len(opts.AllowForKnownSafePromises) > 0 && utils.TypeMatchesSomeSpecifier(
+			if len(opts.AllowForKnownSafePromises) > 0 && typeutil.TypeMatchesSomeSpecifier(
 				t,
 				opts.AllowForKnownSafePromises,
 				nil,
@@ -205,7 +206,7 @@ var NoFloatingPromisesRule = rule.CreateRule(rule.Rule{
 				if utils.IsTypeFlagSet(typePart, nonPromiseTypeFlags) {
 					continue
 				}
-				if utils.IsPromiseLike(ctx.Program(), ctx.TypeChecker, typePart) {
+				if typeutil.IsPromiseLike(ctx.Program(), ctx.TypeChecker, typePart) {
 					return true
 				}
 			}
@@ -284,7 +285,7 @@ var NoFloatingPromisesRule = rule.CreateRule(rule.Rule{
 				calleeNames = append(calleeNames, callee.AsPropertyAccessExpression().Name().Text())
 			}
 
-			return utils.TypeMatchesSomeSpecifierWithCalleeNames(
+			return typeutil.TypeMatchesSomeSpecifierWithCalleeNames(
 				t,
 				opts.AllowForKnownSafeCalls,
 				nil,

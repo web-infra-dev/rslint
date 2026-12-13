@@ -8,7 +8,6 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/config/gitignore"
-	"github.com/web-infra-dev/rslint/internal/utils"
 	"gotest.tools/v3/assert"
 )
 
@@ -475,7 +474,7 @@ func TestDirectoryBlockCandidatesMatchSequentialEvaluation(t *testing.T) {
 				for depth := floor + 1; depth <= len(parts); depth++ {
 					prefix := strings.Join(parts[:depth], "/")
 					for _, p := range unprepared {
-						if !p.Negated && p.Kind == dirAbsoluteBlock && (utils.MatchGlob(p.Glob, prefix) || utils.MatchGlob(p.Glob, prefix+"/x")) {
+						if !p.Negated && p.Kind == dirAbsoluteBlock && (MatchGlob(p.Glob, prefix) || MatchGlob(p.Glob, prefix+"/x")) {
 							want = true
 						}
 					}
@@ -816,7 +815,7 @@ func TestIgnorePatternCompiledGlobParity(t *testing.T) {
 		prepareIgnorePatterns(parsedSlice)
 
 		for _, cand := range candidates {
-			wantCS := utils.MatchGlob(pat, cand)
+			wantCS := MatchGlob(pat, cand)
 			if got := cg.match(cand); got != wantCS {
 				t.Fatalf("compileDoublestarGlob(%q) [kind=%d].match(%q) = %v, want %v", pat, cg.kind, cand, got, wantCS)
 			}
@@ -827,12 +826,12 @@ func TestIgnorePatternCompiledGlobParity(t *testing.T) {
 				t.Fatalf("ignorePatternMatches direct CS(%q, %q) = %v, want %v", pat, cand, got, wantCS)
 			}
 
-			wantParsed := utils.MatchGlob(parsed.Glob, cand)
+			wantParsed := MatchGlob(parsed.Glob, cand)
 			if got := ignorePatternMatches(parsedSlice[0], cand); got != wantParsed {
 				t.Fatalf("parsed compiled(%q -> %q, %q) = %v, want %v", pat, parsed.Glob, cand, got, wantParsed)
 			}
 
-			wantCI := utils.MatchGlob(strings.ToLower(pat), strings.ToLower(cand))
+			wantCI := MatchGlob(strings.ToLower(pat), strings.ToLower(cand))
 			if got := ignorePatternMatches(ciSlice[i], cand); got != wantCI {
 				t.Fatalf("ignorePatternMatches CI(%q, %q) = %v, want %v", pat, cand, got, wantCI)
 			}
@@ -850,7 +849,7 @@ func TestIgnoreOverlappingDirectories(t *testing.T) {
 		glob := compileDoublestarGlob(pattern)
 		for _, end := range []string{"a", "aa", "a/", "a/.ts", "a/x.ts", "aa/x.ts", "a/x.js"} {
 			name := strings.Repeat(segment, 128) + end
-			if got, want := glob.match(name), utils.MatchGlob(pattern, name); got != want {
+			if got, want := glob.match(name), MatchGlob(pattern, name); got != want {
 				t.Fatalf("pattern suffix %q path ending %q got %v want %v", tail, end, got, want)
 			}
 		}
@@ -865,7 +864,7 @@ func TestIgnoreDirectorySuffixWidth(t *testing.T) {
 			patterns := ParseIgnorePatterns([]string{glob})
 			prepareIgnorePatterns(patterns)
 			for _, name := range []string{"packages/lib/x" + suffix, "packages/lib/sub/file" + suffix, "packages/lib/" + suffix, "packages/other/x" + suffix, "packages/lib/"} {
-				if got, want := ignorePatternMatches(patterns[0], name), utils.MatchGlob(glob, name); got != want {
+				if got, want := ignorePatternMatches(patterns[0], name), MatchGlob(glob, name); got != want {
 					t.Fatalf("%q against %q = %v, want %v", glob, name, got, want)
 				}
 			}
@@ -1132,7 +1131,7 @@ func FuzzIgnorePatternCompiledGlobParity(f *testing.F) {
 
 		for _, cand := range candidates {
 			for i, pat := range shapes {
-				wantCS := utils.MatchGlob(pat, cand)
+				wantCS := MatchGlob(pat, cand)
 				if got := ignorePatternMatches(csPatterns[i], cand); got != wantCS {
 					t.Fatalf("compiledCS(%q, %q) = %v, want %v", pat, cand, got, wantCS)
 				}
@@ -1140,12 +1139,12 @@ func FuzzIgnorePatternCompiledGlobParity(f *testing.F) {
 					t.Fatalf("directCS(%q, %q) = %v, want %v", pat, cand, got, wantCS)
 				}
 
-				wantParsed := utils.MatchGlob(parsedPatterns[i].Glob, cand)
+				wantParsed := MatchGlob(parsedPatterns[i].Glob, cand)
 				if got := ignorePatternMatches(parsedPatterns[i], cand); got != wantParsed {
 					t.Fatalf("parsed(%q -> %q, %q) = %v, want %v", pat, parsedPatterns[i].Glob, cand, got, wantParsed)
 				}
 
-				wantCI := utils.MatchGlob(strings.ToLower(pat), strings.ToLower(cand))
+				wantCI := MatchGlob(strings.ToLower(pat), strings.ToLower(cand))
 				if got := ignorePatternMatches(ciPatterns[i], cand); got != wantCI {
 					t.Fatalf("compiledCI(%q, %q) = %v, want %v", pat, cand, got, wantCI)
 				}

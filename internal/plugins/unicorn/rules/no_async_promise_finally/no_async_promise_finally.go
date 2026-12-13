@@ -5,6 +5,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
 const messageID = "no-async-promise-finally"
@@ -21,7 +22,7 @@ var NoAsyncPromiseFinallyRule = rule.Rule{
 	Name:   "unicorn/no-async-promise-finally",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		propertyNames := utils.NewStaticStringEvaluatorWithReferenceResolver(
+		propertyNames := staticeval.NewStaticStringEvaluatorWithReferenceResolver(
 			ctx.TypeChecker,
 			ctx.SourceFile,
 			ctx.Refs,

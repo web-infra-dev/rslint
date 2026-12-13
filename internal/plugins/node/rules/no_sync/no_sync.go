@@ -10,6 +10,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/typeutil"
 )
 
 //go:embed no_sync.schema.json
@@ -55,7 +56,7 @@ var NoSyncRule = rule.Rule{
 							name = fullName
 						}
 					}
-					specifier, ok := utils.ParseTypeOrValueSpecifier(ignore)
+					specifier, ok := typeutil.ParseTypeOrValueSpecifier(ignore)
 					fields, _ := ignore.(map[string]any)
 					if !ok || fields["from"] == nil || fields["name"] != nil && !slices.Contains(specifier.Name, name) {
 						continue
@@ -65,7 +66,7 @@ var NoSyncRule = rule.Rule{
 					}
 					matches, cached := declarationMatches[index][typ]
 					if !cached {
-						matches = utils.TypeMatchesDeclarationSpecifier(typ, specifier, ctx.Program())
+						matches = typeutil.TypeMatchesDeclarationSpecifier(typ, specifier, ctx.Program())
 						if declarationMatches[index] == nil {
 							declarationMatches[index] = make(map[*checker.Type]bool)
 						}

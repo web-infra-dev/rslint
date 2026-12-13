@@ -6,7 +6,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 type targetResolverOptions struct {
@@ -274,7 +274,7 @@ func newConfigTargetResolverWithOptions(
 		config:           config,
 		gitPolicy:        gitPolicy,
 		fs:               fsys,
-		useCaseSensitive: utils.VFSCaseSensitive(fsys),
+		useCaseSensitive: hostfs.VFSCaseSensitive(fsys),
 		entries:          make([]configTargetEntry, len(config)),
 	}
 	baseIndexByDirectory := make(map[string]int32)
@@ -361,7 +361,7 @@ func newConfigTargetResolverWithOptions(
 func freezeConfigTargetBase(directory string, fsys vfs.FS) configTargetBase {
 	directory = normalizeAuthoredBase(directory)
 	physicalDirectory := directory
-	if realPath := utils.VFSRealpath(fsys, directory); realPath != "" {
+	if realPath := hostfs.VFSRealpath(fsys, directory); realPath != "" {
 		physicalDirectory = tspath.NormalizePath(realPath)
 	}
 	return configTargetBase{
@@ -490,7 +490,7 @@ func (resolver *configTargetResolver) resolvePathSpacesWithCanonicalParent(
 	if canonicalPath != "" {
 		canonicalPath = tspath.NormalizePath(canonicalPath)
 	} else if resolver.fs != nil && resolver.needsCanonicalPath(path) {
-		if realPath := utils.VFSRealpath(resolver.fs, path); realPath != "" {
+		if realPath := hostfs.VFSRealpath(resolver.fs, path); realPath != "" {
 			canonicalPath = tspath.NormalizePath(realPath)
 		}
 	}

@@ -16,7 +16,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	api "github.com/web-infra-dev/rslint/internal/api"
 	"github.com/web-infra-dev/rslint/internal/inspector"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 // programCache holds a cached Program instance for AST info requests
@@ -165,18 +165,18 @@ func createAndCacheProgram(fileName, fileContent, compilerOptionsJSON string, co
 	fileContents := map[string]string{
 		fileName: fileContent,
 	}
-	fs = utils.NewOverlayVFS(fs, fileContents)
+	fs = hostfs.NewOverlayVFS(fs, fileContents)
 
 	// Build tsconfig from request options or use defaults
 	tsconfigContent := buildTsConfigContent(fileName, compilerOptions)
 	tsconfigPath := "/tsconfig.json"
-	fs = utils.NewOverlayVFS(fs, map[string]string{
+	fs = hostfs.NewOverlayVFS(fs, map[string]string{
 		tsconfigPath: tsconfigContent,
 	})
 
 	// Create compiler host and program
-	host := utils.CreateCompilerHost("/", fs)
-	program, err := utils.CreateProgram(false, fs, "/", tsconfigPath, host)
+	host := hostfs.CreateCompilerHost("/", fs)
+	program, err := hostfs.CreateProgram(false, fs, "/", tsconfigPath, host)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to create program: %w", err)
 	}

@@ -6,7 +6,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 // PathSpaceSnapshot freezes every authored config base used by one evaluation
@@ -204,7 +204,7 @@ func (snapshot *PathSpaceSnapshot) ResolvePath(
 // canonical-file deduplication. Windows drive letters are case-insensitive;
 // directory and file names retain their exact casing.
 func ExactPathID(filePath string) string {
-	return utils.ExactPathID(filePath)
+	return hostfs.ExactPathID(filePath)
 }
 
 // PathsEqual compares two paths using TypeScript's cross-platform path rules.
@@ -212,7 +212,7 @@ func PathsEqual(left string, right string, useCaseSensitive bool) bool {
 	return tspath.ComparePaths(
 		left,
 		right,
-		utils.CaseSensitivityFromBool(useCaseSensitive),
+		hostfs.CaseSensitivityFromBool(useCaseSensitive),
 	) == 0
 }
 

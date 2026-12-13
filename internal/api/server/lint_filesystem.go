@@ -13,6 +13,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/config/target"
 	"github.com/web-infra-dev/rslint/internal/program/loader"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 type canonicalPathVFS struct {
@@ -21,15 +22,15 @@ type canonicalPathVFS struct {
 }
 
 func (fs *canonicalPathVFS) HasCachedMetadata() bool {
-	return utils.HasCachedMetadata(fs.FS)
+	return hostfs.HasCachedMetadata(fs.FS)
 }
 
 func (fs *canonicalPathVFS) NextSourceFS() vfs.FS {
-	return &canonicalPathVFS{FS: utils.NextSourceFS(fs.FS), canonicalPaths: fs.canonicalPaths}
+	return &canonicalPathVFS{FS: hostfs.NextSourceFS(fs.FS), canonicalPaths: fs.canonicalPaths}
 }
 
 func (fs *canonicalPathVFS) InvalidateSourceFS(timestampsOnly bool) {
-	utils.InvalidateSourceFS(fs.FS, timestampsOnly)
+	hostfs.InvalidateSourceFS(fs.FS, timestampsOnly)
 }
 
 func (fs *canonicalPathVFS) Realpath(filePath tspath.RootedPath) tspath.RootedPath {
@@ -104,7 +105,7 @@ func addEquivalentFileContentPathsWithIndex(
 		return tspath.ResolvePath(toDir, relativePath)
 	}
 
-	realConfigDirectory := utils.VFSRealpath(fs, configDirectory)
+	realConfigDirectory := hostfs.VFSRealpath(fs, configDirectory)
 	if realConfigDirectory != "" {
 		realConfigDirectory = tspath.NormalizePath(realConfigDirectory)
 	}
@@ -160,7 +161,7 @@ func addEquivalentFileContentPathsWithIndex(
 		if alias == "" {
 			return
 		}
-		if _, _, exists := (&utils.OverlayVFS{VirtualFiles: fileContents}).ResolveDirectVirtualFile(alias); exists {
+		if _, _, exists := (&hostfs.OverlayVFS{VirtualFiles: fileContents}).ResolveDirectVirtualFile(alias); exists {
 			return
 		}
 		// Never project a generated overlay alias onto a path whose frozen
@@ -324,13 +325,13 @@ type programOverlay struct {
 // directly or through Realpath fallback). Disk misses never acquire the lock or
 // allocate, eliminating any post-load traversal over Program.SourceFiles().
 type trackingOverlayVFS struct {
-	*utils.OverlayVFS
+	*hostfs.OverlayVFS
 	baseFS   vfs.FS
 	mu       sync.Mutex
 	readKeys map[string]struct{}
 }
 
-func newTrackingOverlayVFS(overlayFS *utils.OverlayVFS, baseFS vfs.FS) *trackingOverlayVFS {
+func newTrackingOverlayVFS(overlayFS *hostfs.OverlayVFS, baseFS vfs.FS) *trackingOverlayVFS {
 	return &trackingOverlayVFS{
 		OverlayVFS: overlayFS.Snapshot(),
 		baseFS:     baseFS,
@@ -340,8 +341,8 @@ func newTrackingOverlayVFS(overlayFS *utils.OverlayVFS, baseFS vfs.FS) *tracking
 // The embedded overlay only knows how to renew its own files. A new
 // request view must keep tracking reads without sharing the previous log.
 func (f *trackingOverlayVFS) NextSourceFS() vfs.FS {
-	base := utils.NextSourceFS(f.baseFS)
-	return newTrackingOverlayVFS(utils.NewTypedOverlayVFS(base, f.VirtualFiles), base)
+	base := hostfs.NextSourceFS(f.baseFS)
+	return newTrackingOverlayVFS(hostfs.NewTypedOverlayVFS(base, f.VirtualFiles), base)
 }
 
 // Tracking observes which virtual keys were read without changing their bytes.
@@ -392,7 +393,7 @@ func lookupDirectFileContent(directFileContents map[string]string, filePath stri
 	if len(directFileContents) == 0 || filePath == "" {
 		return "", "", false
 	}
-	return (&utils.OverlayVFS{VirtualFiles: directFileContents}).ResolveDirectVirtualFile(filePath)
+	return (&hostfs.OverlayVFS{VirtualFiles: directFileContents}).ResolveDirectVirtualFile(filePath)
 }
 
 func isSelectedDirectTarget(
@@ -507,10 +508,10 @@ func findMismatchedProgramTargets(
 // use the snapshot reader captured when this Program was built.
 type scopedOverrideVFS struct {
 	vfs.FS
-	baseOverlay  *utils.OverlayVFS
+	baseOverlay  *hostfs.OverlayVFS
 	readSnapshot func(path string) (string, bool)
 	readTracker  *trackingOverlayVFS
-	overrideView utils.OverlayVFS
+	overrideView hostfs.OverlayVFS
 }
 
 var (
@@ -520,7 +521,7 @@ var (
 
 func newScopedOverrideVFS(
 	rawFS vfs.FS,
-	baseOverlay *utils.OverlayVFS,
+	baseOverlay *hostfs.OverlayVFS,
 	readSnapshot func(path string) (string, bool),
 	readTracker *trackingOverlayVFS,
 	mismatches map[string]selectedDirectBuffer,
@@ -540,7 +541,7 @@ func newScopedOverrideVFS(
 		var parentRealCache map[string]string
 		resolveParent := func(parentDir string) string {
 			if len(mismatches) <= 1 {
-				return utils.VFSRealpath(rawFS, parentDir)
+				return hostfs.VFSRealpath(rawFS, parentDir)
 			}
 			if parentRealCache == nil {
 				parentRealCache = make(map[string]string)
@@ -548,12 +549,12 @@ func newScopedOverrideVFS(
 			if cached, ok := parentRealCache[parentDir]; ok {
 				return cached
 			}
-			resolved := utils.VFSRealpath(rawFS, parentDir)
+			resolved := hostfs.VFSRealpath(rawFS, parentDir)
 			parentRealCache[parentDir] = resolved
 			return resolved
 		}
 		addParentAlias := func(sourcePath string, content string) {
-			realPath := utils.VFSRealpath(rawFS, sourcePath)
+			realPath := hostfs.VFSRealpath(rawFS, sourcePath)
 			if realPath == "" || realPath == sourcePath {
 				return
 			}
@@ -597,7 +598,7 @@ func newScopedOverrideVFS(
 		baseOverlay:  baseOverlay,
 		readSnapshot: readSnapshot,
 		readTracker:  readTracker,
-		overrideView: utils.OverlayVFS{VirtualFiles: overrides},
+		overrideView: hostfs.OverlayVFS{VirtualFiles: overrides},
 	}
 }
 
@@ -671,7 +672,7 @@ func (f *scopedOverrideVFS) GetAccessibleEntries(path tspath.RootedDirectoryPath
 
 func (f *scopedOverrideVFS) Stat(path tspath.RootedPath) vfs.FileInfo {
 	if _, src, _, ok := f.resolveVirtual(path.AsString()); ok {
-		return utils.NewVirtualFileInfo(path.AsString(), src)
+		return hostfs.NewVirtualFileInfo(path.AsString(), src)
 	}
 	return f.FS.Stat(path)
 }
@@ -798,7 +799,7 @@ func (o *programOverlay) ensureDepsByCanonical(diskFS vfs.FS, sourceFS vfs.FS) {
 		canonID := rslintconfig.ExactPathID(canon)
 		addDep(canonID, key)
 		if !diskFS.CaseSensitivity().IsCaseSensitive() && sourceFS != nil {
-			if folded := utils.VFSRealpath(sourceFS, canon); folded != "" &&
+			if folded := hostfs.VFSRealpath(sourceFS, canon); folded != "" &&
 				rslintconfig.PathsEqual(canon, folded, false) {
 				if foldedID := rslintconfig.ExactPathID(folded); foldedID != canonID {
 					addDep(foldedID, key)
@@ -817,7 +818,7 @@ func (o *programOverlay) ensureDepsByCanonical(diskFS vfs.FS, sourceFS vfs.FS) {
 func (o *programOverlay) applyOverrides(
 	overrides map[string]string,
 	sourcePathsByTarget map[string][]string,
-	overlayFS *utils.OverlayVFS,
+	overlayFS *hostfs.OverlayVFS,
 	diskFS vfs.FS,
 	sourceFS vfs.FS,
 	configDirectory string,
@@ -831,7 +832,7 @@ func (o *programOverlay) applyOverrides(
 		return roundFiles
 	}
 	if overlayFS == nil && len(o.files) > 0 {
-		overlayFS, _ = utils.NewOverlayVFS(sourceFS, o.files).(*utils.OverlayVFS)
+		overlayFS, _ = hostfs.NewOverlayVFS(sourceFS, o.files).(*hostfs.OverlayVFS)
 	}
 
 	changed := make(map[string]string, len(overrides)*2)
@@ -883,7 +884,7 @@ func (o *programOverlay) applyOverrides(
 				canonIDs := [2]string{targetCanonID, ""}
 				nCanon := 1
 				if !diskFS.CaseSensitivity().IsCaseSensitive() && sourceFS != nil {
-					if folded := utils.VFSRealpath(sourceFS, targetCanon); folded != "" &&
+					if folded := hostfs.VFSRealpath(sourceFS, targetCanon); folded != "" &&
 						rslintconfig.PathsEqual(targetCanon, folded, false) {
 						if foldedID := rslintconfig.ExactPathID(folded); foldedID != canonIDs[0] {
 							canonIDs[1] = foldedID
@@ -951,7 +952,7 @@ func (o *programOverlay) applyOverrides(
 		nil,
 	)
 	for path, text := range changed {
-		existingKey, _, hadRound1 := (&utils.OverlayVFS{VirtualFiles: o.files}).ResolveDirectVirtualFile(path)
+		existingKey, _, hadRound1 := (&hostfs.OverlayVFS{VirtualFiles: o.files}).ResolveDirectVirtualFile(path)
 		if _, explicit := explicitChanged[path]; !explicit {
 			if hadRound1 {
 				// Preserve independent Round-1 buffers that did not supply the edited source.

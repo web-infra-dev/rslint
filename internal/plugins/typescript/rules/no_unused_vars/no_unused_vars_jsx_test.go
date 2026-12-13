@@ -7,7 +7,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 // TestNoUnusedVarsJsxFactory covers implicit JSX factory usage across classic,
@@ -26,7 +26,7 @@ func TestNoUnusedVarsJsxFactory(t *testing.T) {
 		reactLegacyModuleConfig       = "tsconfig.react-legacy-module.json"
 		preserveLegacyModuleConfig    = "tsconfig.preserve-legacy-module.json"
 	)
-	root.FS = utils.NewOverlayVFS(root.FS, map[string]string{
+	root.FS = hostfs.NewOverlayVFS(root.FS, map[string]string{
 		tspath.ResolvePath(root.Dir, reactJSXDevConfig): `{
   "compilerOptions": { "jsx": "react-jsxdev", "target": "esnext", "module": "esnext", "strict": true, "noLib": true }
 }`,

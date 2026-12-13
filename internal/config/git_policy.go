@@ -8,6 +8,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/web-infra-dev/rslint/internal/config/gitignore"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 type gitCompiledFileRule struct {
@@ -483,16 +484,16 @@ func CollectGitPolicy(
 	matcher := NewGlobalIgnoreMatcher(authored, configDirectory, fsys)
 	var visit func(string, string, gitignore.Cursor)
 	visit = func(lexical, physical string, cursor gitignore.Cursor) {
-		if IsDefaultExcludedPath(lexical, "", utils.VFSCaseSensitive(fsys)) || matcher.CanPruneDirectory(lexical, physical) {
+		if IsDefaultExcludedPath(lexical, "", hostfs.VFSCaseSensitive(fsys)) || matcher.CanPruneDirectory(lexical, physical) {
 			return
 		}
 		cursor = reader.Observe(cursor, physical)
 		if fsys == nil {
 			return
 		}
-		entries := utils.VFSGetAccessibleEntries(fsys, physical)
+		entries := hostfs.VFSGetAccessibleEntries(fsys, physical)
 		for _, name := range entries.Directories {
-			if excludedGitDirectory(name, utils.VFSCaseSensitive(fsys)) {
+			if excludedGitDirectory(name, hostfs.VFSCaseSensitive(fsys)) {
 				continue
 			}
 			childLexical := tspath.CombinePaths(lexical, name)
@@ -501,8 +502,8 @@ func CollectGitPolicy(
 					continue
 				}
 			} else {
-				if resolved := utils.VFSRealpath(fsys, tspath.CombinePaths(physical, name)); resolved != "" &&
-					!PathsEqual(resolved, tspath.CombinePaths(physical, name), utils.VFSCaseSensitive(fsys)) {
+				if resolved := hostfs.VFSRealpath(fsys, tspath.CombinePaths(physical, name)); resolved != "" &&
+					!PathsEqual(resolved, tspath.CombinePaths(physical, name), hostfs.VFSCaseSensitive(fsys)) {
 					continue
 				}
 			}

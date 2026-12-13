@@ -9,7 +9,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/testutil/txtarfs"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestNoLateEventControlExtras(t *testing.T) {
@@ -200,7 +200,7 @@ func TestNoLateEventControlIntersections(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	root.FS = utils.NewOverlayVFS(root.FS, map[string]string{tspath.ResolvePath(root.Dir, "types.ts"): string(types)})
+	root.FS = hostfs.NewOverlayVFS(root.FS, map[string]string{tspath.ResolvePath(root.Dir, "types.ts"): string(types)})
 	rule_tester.RunRuleTester(root, "tsconfig.json", t, &no_late_event_control.NoLateEventControlRule,
 		[]rule_tester.ValidTestCase{
 			{FileName: "file.ts", Code: `import type { Opaque } from "./types";

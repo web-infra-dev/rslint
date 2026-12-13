@@ -27,6 +27,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	internalUtils "github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 	testFramework "github.com/web-infra-dev/rslint/internal/utils/test_framework"
 )
 
@@ -219,7 +220,7 @@ type AsyncAssertionResolver struct {
 	typeChecker                           *checker.Checker
 	compilerOptions                       *core.CompilerOptions
 	refs                                  *rule.RefStore
-	staticStrings                         *internalUtils.StaticStringEvaluator
+	staticStrings                         *staticeval.StaticStringEvaluator
 	disallowBuiltinToResolveReject        bool
 	checkedFileExtend                     bool
 	fileHasExtend                         bool
@@ -314,16 +315,16 @@ func (r *AsyncAssertionResolver) DisableBuiltinToResolveReject() {
 	}
 }
 
-func (r *AsyncAssertionResolver) staticStringEvaluator() *internalUtils.StaticStringEvaluator {
+func (r *AsyncAssertionResolver) staticStringEvaluator() *staticeval.StaticStringEvaluator {
 	if r == nil || r.sourceFile == nil {
 		return nil
 	}
 	if r.staticStrings == nil {
-		var refResolver internalUtils.StaticReferenceResolver
+		var refResolver staticeval.StaticReferenceResolver
 		if r.refs != nil {
 			refResolver = r.refs
 		}
-		r.staticStrings = internalUtils.NewStaticStringEvaluatorWithCallEscapes(
+		r.staticStrings = staticeval.NewStaticStringEvaluatorWithCallEscapes(
 			r.typeChecker,
 			r.sourceFile,
 			refResolver,
@@ -494,9 +495,9 @@ func (r *AsyncAssertionResolver) evalInterfaceMemberName(name *ast.Node) (prop s
 		return "", false, false
 	}
 	if ev := r.staticStringEvaluator(); ev != nil {
-		if str, kind := ev.EvalStringValue(expr); kind == internalUtils.StaticEvalString {
+		if str, kind := ev.EvalStringValue(expr); kind == staticeval.StaticEvalString {
 			return str, true, false
-		} else if kind == internalUtils.StaticEvalNonString {
+		} else if kind == staticeval.StaticEvalNonString {
 			// Known non-string key (e.g. `Symbol.toStringTag`, `Symbol('x')`,
 			// numeric/boolean constant) cannot collide with string member names
 			// like `test`, `then`, `catch`, `finally`, `Promise`, or `rstest`.

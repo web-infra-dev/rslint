@@ -4,6 +4,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
 const (
@@ -69,7 +70,7 @@ var ErrorMessageRule = rule.Rule{
 	Name:   "unicorn/error-message",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		staticStrings := utils.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
+		staticStrings := staticeval.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
 
 		checkExpression := func(node *ast.Node) {
 			if ast.IsOptionalChain(node) {
@@ -147,11 +148,11 @@ var ErrorMessageRule = rule.Rule{
 			}
 
 			strVal, valueKind := staticStrings.EvalStringValue(argNode)
-			if valueKind == utils.StaticEvalUnknown {
+			if valueKind == staticeval.StaticEvalUnknown {
 				return
 			}
 
-			if valueKind == utils.StaticEvalNonString {
+			if valueKind == staticeval.StaticEvalNonString {
 				ctx.ReportNode(argNode, notStringMessage)
 				return
 			}

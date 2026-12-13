@@ -5,7 +5,7 @@ import (
 	"sync"
 
 	"github.com/web-infra-dev/rslint/internal/rule"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 // nativeObservationUnit keeps diagnostic groups private until every load has
@@ -151,7 +151,7 @@ func runNativeObservation(ctx context.Context, work *nativeObservationWork) (nat
 	for _, collected := range typeDiagnostics {
 		for index := range collected {
 			entry := &collected[index]
-			path := work.typeCheckPaths[utils.NormalizeAbsoluteDrive(entry.key.path)]
+			path := work.typeCheckPaths[hostfs.NormalizeAbsoluteDrive(entry.key.path)]
 			if path == "" {
 				path = projectTargetPath(work.targetPath, entry.ruleDiagnostic.FilePath)
 			}

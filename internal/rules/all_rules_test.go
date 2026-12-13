@@ -30,7 +30,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rules"
 	"github.com/web-infra-dev/rslint/internal/testutil"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestBundledPluginDeclarationsCoverCatalogNamespaces(t *testing.T) {
@@ -1751,8 +1751,8 @@ func countDiagnosticsForRule(t *testing.T, fileName, source string, impl rule.Ru
 		SkipLibCheck:    core.TSTrue,
 	}
 	fs := bundled.WrapFS(cachedvfs.From(osvfs.FS()))
-	host := utils.CreateCompilerHost(tmpDir, fs)
-	program, err := utils.CreateProgramFromOptionsLenient(true, compilerOptions, []string{filePath}, host)
+	host := hostfs.CreateCompilerHost(tmpDir, fs)
+	program, err := hostfs.CreateProgramFromOptionsLenient(true, compilerOptions, []string{filePath}, host)
 	if err != nil {
 		t.Fatalf("create program: %v", err)
 	}
@@ -1968,8 +1968,8 @@ func createGapFileProgram(t *testing.T, sourceFiles map[string]string) *compiler
 	}
 
 	fs := bundled.WrapFS(cachedvfs.From(osvfs.FS()))
-	host := utils.CreateCompilerHost(tmpDir, fs)
-	program, err := utils.CreateProgramFromOptionsLenient(true, compilerOptions, rootFiles, host)
+	host := hostfs.CreateCompilerHost(tmpDir, fs)
+	program, err := hostfs.CreateProgramFromOptionsLenient(true, compilerOptions, rootFiles, host)
 	if err != nil {
 		t.Fatalf("create program: %v", err)
 	}

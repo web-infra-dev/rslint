@@ -23,7 +23,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	rslintconfig "github.com/web-infra-dev/rslint/internal/config"
 	"github.com/web-infra-dev/rslint/internal/config/target"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 type fakeConfigModuleLoader struct {
@@ -1021,7 +1021,7 @@ func TestConfigDiscoveryAutomaticCandidateWinsSameDirectoryLiteralConflict(t *te
 		}
 	}
 	windowsFS := &configDiscoveryRealpathFS{
-		FS: utils.NewOverlayVFS(&configDiscoveryCaseSensitivityFS{
+		FS: hostfs.NewOverlayVFS(&configDiscoveryCaseSensitivityFS{
 			FS: discoveryTestFS(), caseSensitive: false,
 		}, virtualFiles),
 		realPaths: realPaths,

@@ -17,7 +17,7 @@ import (
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/testutil/txtarfs"
-	rslint_utils "github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 	"github.com/web-infra-dev/rslint/internal/utils/modules"
 )
 
@@ -99,7 +99,7 @@ func TestDefaultExportsAcrossNodeModuleFormats(t *testing.T) {
 	root := tspath.NormalizePath(txtarfs.MustParseFile(t, "testdata/default-interop.txtar").Materialize(t, ""))
 	for _, config := range []string{"tsconfig.json", "tsconfig.interop.json", "tsconfig.no-interop.json", "tsconfig.no-synthetic.json"} {
 		t.Run(config, func(t *testing.T) {
-			raw, err := rslint_utils.CreateProgram(true, osvfs.FS(), root, config, rslint_utils.CreateCompilerHost(root, osvfs.FS()))
+			raw, err := hostfs.CreateProgram(true, osvfs.FS(), root, config, hostfs.CreateCompilerHost(root, osvfs.FS()))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -159,7 +159,7 @@ func TestDefaultExportsAcrossNodeModuleFormats(t *testing.T) {
 func TestGetLocalExportNamesWithSyntaxErrors(t *testing.T) {
 	t.Parallel()
 	root := tspath.NormalizePath(txtarfs.MustParseFile(t, "testdata/local-export-syntax-errors.txtar").Materialize(t, ""))
-	raw, err := rslint_utils.CreateProgramLenient(true, osvfs.FS(), root, "tsconfig.json", rslint_utils.CreateCompilerHost(root, osvfs.FS()))
+	raw, err := hostfs.CreateProgramLenient(true, osvfs.FS(), root, "tsconfig.json", hostfs.CreateCompilerHost(root, osvfs.FS()))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -197,7 +197,7 @@ func TestExportMapsGlobalNamespace(t *testing.T) {
 			tsconfig = "tsconfig.interop.json"
 		}
 		t.Run(tsconfig, func(t *testing.T) {
-			raw, err := rslint_utils.CreateProgram(true, osvfs.FS(), root, tsconfig, rslint_utils.CreateCompilerHost(root, osvfs.FS()))
+			raw, err := hostfs.CreateProgram(true, osvfs.FS(), root, tsconfig, hostfs.CreateCompilerHost(root, osvfs.FS()))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -385,7 +385,7 @@ func TestExportQueriesSupportSourceOnlyProgram(t *testing.T) {
 	t.Run("root selection bounds dependency visibility", func(t *testing.T) {
 		root := fixtures.GetRootDir()
 		consumer := tspath.ResolvePath(root.Dir, "source-only-consumer.ts")
-		fs := rslint_utils.NewOverlayVFS(root.FS, map[string]string{
+		fs := hostfs.NewOverlayVFS(root.FS, map[string]string{
 			consumer: `import foo from "./bar";`,
 		})
 		for _, includeDependency := range []bool{false, true} {
@@ -395,7 +395,7 @@ func TestExportQueriesSupportSourceOnlyProgram(t *testing.T) {
 			}
 			sourceProgram, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
 				RootFileNames:   roots,
-				Host:            rslint_utils.CreateCompilerHost(root.Dir, fs),
+				Host:            hostfs.CreateCompilerHost(root.Dir, fs),
 				CompilerOptions: lintprogram.SourceOnlyCompilerOptions(),
 			})
 			if err != nil {
@@ -419,12 +419,12 @@ func TestExportQueriesRespectIgnoredResolvedPathWithoutTargetAST(t *testing.T) {
 
 	root := fixtures.GetRootDir()
 	consumer := tspath.ResolvePath(root.Dir, "ignored-source-only-consumer.ts")
-	fs := rslint_utils.NewOverlayVFS(root.FS, map[string]string{
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{
 		consumer: `import { value } from "./bar" with { type: "text" };`,
 	})
 	sourceProgram, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
 		RootFileNames:   []string{consumer},
-		Host:            rslint_utils.CreateCompilerHost(root.Dir, fs),
+		Host:            hostfs.CreateCompilerHost(root.Dir, fs),
 		CompilerOptions: lintprogram.SourceOnlyCompilerOptions(),
 	})
 	if err != nil {
@@ -979,7 +979,7 @@ func TestHasDefaultExportFollowsHostCaseSensitivity(t *testing.T) {
 	}{
 		{
 			name:        "case-sensitive host leaves mismatched import unresolved",
-			fs:          rslint_utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), virtualFiles),
+			fs:          hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), virtualFiles),
 			wantFound:   false,
 			wantOK:      false,
 			wantResolve: false,
@@ -1017,7 +1017,7 @@ type caseInsensitiveOverlayFS struct {
 }
 
 func newCaseInsensitiveOverlayFS(virtualFiles map[string]string) vfs.FS {
-	base := rslint_utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), virtualFiles)
+	base := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), virtualFiles)
 	return &caseInsensitiveOverlayFS{
 		FS:           base,
 		virtualFiles: virtualFiles,
@@ -1077,9 +1077,9 @@ func contextForImportWithCompiler(t *testing.T, source string) (rule.RuleContext
 	fileName := "file.ts"
 	filePath := tspath.ResolvePath(rootDir.Dir, fileName)
 	code := `import value from "` + source + `";`
-	fs := rslint_utils.NewOverlayVFS(rootDir.FS, map[string]string{filePath: code})
-	host := rslint_utils.CreateCompilerHost(rootDir.Dir, fs)
-	program, err := rslint_utils.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", host)
+	fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{filePath: code})
+	host := hostfs.CreateCompilerHost(rootDir.Dir, fs)
+	program, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", host)
 	if err != nil {
 		t.Fatalf("CreateProgram: %v", err)
 	}
@@ -1101,8 +1101,8 @@ func contextForImportWithCompiler(t *testing.T, source string) (rule.RuleContext
 func contextForImportWithFS(t *testing.T, fs vfs.FS, filePath string) (rule.RuleContext, *ast.Node) {
 	t.Helper()
 
-	host := rslint_utils.CreateCompilerHost(fixtures.GetRootDir().Dir, fs)
-	program, err := rslint_utils.CreateProgramFromOptions(true, &core.CompilerOptions{
+	host := hostfs.CreateCompilerHost(fixtures.GetRootDir().Dir, fs)
+	program, err := hostfs.CreateProgramFromOptions(true, &core.CompilerOptions{
 		ESModuleInterop: core.TSFalse, //nolint:staticcheck
 		Module:          core.ModuleKindCommonJS,
 	}, []string{filePath}, host)
@@ -1131,9 +1131,9 @@ func contextForImportWithCompilerOptions(t *testing.T, source string, options *c
 	fileName := "file.ts"
 	filePath := tspath.ResolvePath(rootDir.Dir, fileName)
 	code := `import value from "` + source + `";`
-	fs := rslint_utils.NewOverlayVFS(rootDir.FS, map[string]string{filePath: code})
-	host := rslint_utils.CreateCompilerHost(rootDir.Dir, fs)
-	program, err := rslint_utils.CreateProgramFromOptions(true, options, []string{filePath}, host)
+	fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{filePath: code})
+	host := hostfs.CreateCompilerHost(rootDir.Dir, fs)
+	program, err := hostfs.CreateProgramFromOptions(true, options, []string{filePath}, host)
 	if err != nil {
 		t.Fatalf("CreateProgramFromOptions: %v", err)
 	}

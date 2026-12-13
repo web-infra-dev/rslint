@@ -13,7 +13,7 @@ import (
 	rstestUtils "github.com/web-infra-dev/rslint/internal/plugins/rstest/utils"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestParseRstestExpectCallResolvesInSourceOnlyProgram(t *testing.T) {
@@ -83,8 +83,8 @@ function localAssertion() {
 
 	root := fixtures.GetRootDir()
 	fileName := tspath.ResolvePath(root.Dir, "parse-rstest-expect-source-only.ts")
-	fs := utils.NewOverlayVFS(root.FS, map[string]string{fileName: code})
-	host := utils.CreateCompilerHost(root.Dir, fs)
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{fileName: code})
+	host := hostfs.CreateCompilerHost(root.Dir, fs)
 	sourceProgram, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
 		RootFileNames:   []string{fileName},
 		Host:            host,
@@ -178,10 +178,10 @@ func sourceOnlyParsedExpectCount(t *testing.T, code string) int {
 	t.Helper()
 	root := fixtures.GetRootDir()
 	fileName := tspath.ResolvePath(root.Dir, "parse-rstest-expect-global-write.ts")
-	fs := utils.NewOverlayVFS(root.FS, map[string]string{fileName: code})
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{fileName: code})
 	program, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
 		RootFileNames:   []string{fileName},
-		Host:            utils.CreateCompilerHost(root.Dir, fs),
+		Host:            hostfs.CreateCompilerHost(root.Dir, fs),
 		CompilerOptions: &core.CompilerOptions{Module: core.ModuleKindESNext},
 		SingleThreaded:  true,
 	})
@@ -252,8 +252,8 @@ probe();
 
 	root := fixtures.GetRootDir()
 	fileName := tspath.ResolvePath(root.Dir, "expect-customization-source-only.ts")
-	fs := utils.NewOverlayVFS(root.FS, map[string]string{fileName: code})
-	host := utils.CreateCompilerHost(root.Dir, fs)
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{fileName: code})
+	host := hostfs.CreateCompilerHost(root.Dir, fs)
 	sourceProgram, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
 		RootFileNames:   []string{fileName},
 		Host:            host,

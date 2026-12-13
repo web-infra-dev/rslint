@@ -5,6 +5,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/unicornutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
 var useIndexedAccess = rule.RuleMessage{
@@ -12,7 +13,7 @@ var useIndexedAccess = rule.RuleMessage{
 	Description: "Use the indexed access directly.",
 }
 
-func checkConditionalExpression(ctx rule.RuleContext, node *ast.Node, effects **utils.StaticStringEvaluator) {
+func checkConditionalExpression(ctx rule.RuleContext, node *ast.Node, effects **staticeval.StaticStringEvaluator) {
 	conditional := node.AsConditionalExpression()
 	trueUndefined := estreeUndefined(conditional.WhenTrue)
 	falseUndefined := estreeUndefined(conditional.WhenFalse)
@@ -40,7 +41,7 @@ func checkConditionalExpression(ctx rule.RuleContext, node *ast.Node, effects **
 		return
 	}
 	if *effects == nil {
-		*effects = utils.NewStaticStringEvaluatorWithoutScope()
+		*effects = staticeval.NewStaticStringEvaluatorWithoutScope()
 	}
 	if (*effects).HasSideEffect(element.Expression, true) || (*effects).HasSideEffect(element.ArgumentExpression, true) ||
 		!unicornutil.IsGlobalReference(ctx, undefined) {

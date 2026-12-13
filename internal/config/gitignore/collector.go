@@ -4,7 +4,7 @@ import (
 	"strings"
 
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/bmatcuk/doublestar/v4"
 	ignore "github.com/web-infra-dev/rslint/internal/utils/gitignore"
 )
 
@@ -26,7 +26,7 @@ func matchGitignoreGlob(pattern string, path string, useCaseSensitive bool) bool
 		pattern = strings.ToLower(pattern)
 		path = strings.ToLower(path)
 	}
-	return utils.MatchGlob(pattern, path)
+	return doublestar.MatchUnvalidated(pattern, path)
 }
 
 func patternGlobs(patterns []Pattern) []string {

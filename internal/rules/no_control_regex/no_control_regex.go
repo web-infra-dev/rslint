@@ -8,6 +8,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
+	"github.com/web-infra-dev/rslint/internal/utils/regexputil"
 )
 
 var controlCharNames = func() [0x20]string {
@@ -126,7 +127,7 @@ func stringLiteralValue(ctx rule.RuleContext, node *ast.Node) (string, bool) {
 // escapes (\t, \n, \r, \v, \f, \0, \cX) are NOT reported — matching ESLint.
 func collectControlChars(pattern, flagsStr string) []string {
 	pattern = ecmascript.CombineSurrogatePairs(pattern)
-	flags := utils.ParseRegexFlags(flagsStr)
+	flags := regexputil.ParseRegexFlags(flagsStr)
 	uvMode := flags.UV()
 	results, uncertainEscape := scanControlChars(pattern, uvMode)
 	if len(results) == 0 {
@@ -135,7 +136,7 @@ func collectControlChars(pattern, flagsStr string) []string {
 	if (!flags.Unicode || !flags.UnicodeSets) && !uncertainEscape && !strings.ContainsAny(pattern, `^$.*+?()[]{|}`) {
 		return results
 	}
-	if errorPosition, invalid := utils.RegexPatternCharacterEventCutoff(pattern, flags); invalid {
+	if errorPosition, invalid := regexputil.RegexPatternCharacterEventCutoff(pattern, flags); invalid {
 		if errorPosition <= 0 {
 			return nil
 		}

@@ -17,7 +17,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/cachedvfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	"github.com/web-infra-dev/rslint/internal/rule"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 // Cross-matrix tests for --type-check semantics.
@@ -648,7 +648,7 @@ func TestMatrix_NoEmitSemantics_SyntacticErrorStillShortCircuits(t *testing.T) {
 	// utils.CreateProgram and would fail the test, so build the program
 	// directly instead.
 	dirAbs, _ := filepath.Abs(dir)
-	host := utils.CreateCompilerHost(dirAbs, bundled.WrapFS(cachedvfs.From(osvfs.FS())))
+	host := hostfs.CreateCompilerHost(dirAbs, bundled.WrapFS(cachedvfs.From(osvfs.FS())))
 	configParse, _ := tsoptions.GetParsedCommandLineOfConfigFile(
 		tspath.RootedFilePathFromAbsolute(filepath.Join(dirAbs, "tsconfig.json")), &core.CompilerOptions{}, nil, tsoptions.NewDefaultParseConfigHost(host.FS()), nil)
 	program, err := compiler.NewProgram(context.Background(), compiler.ProgramOptions{

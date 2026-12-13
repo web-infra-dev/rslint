@@ -10,7 +10,7 @@ import (
 	rslintconfig "github.com/web-infra-dev/rslint/internal/config"
 	"github.com/web-infra-dev/rslint/internal/config/target"
 	"github.com/web-infra-dev/rslint/internal/linter"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 // cliFinalChangeCommitter performs the CLI's one terminal disk projection.
@@ -81,5 +81,5 @@ func (committer cliFinalChangeCommitter) CommitFinalChanges(
 }
 
 func readPhysicalFileText(path string) (string, bool) {
-	return utils.ReadDiskFileWithBOM(path)
+	return hostfs.ReadDiskFileWithBOM(path)
 }

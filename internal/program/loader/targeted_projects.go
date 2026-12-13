@@ -12,7 +12,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/config/target"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 type projectTargetBinding struct {
@@ -50,7 +50,7 @@ type targetedProjectSlot struct {
 
 	lookupOnce sync.Once
 	lookupMu   sync.Mutex
-	lookup     *utils.ProgramSourceLookup
+	lookup     *hostfs.ProgramSourceLookup
 }
 
 type targetedProjectExecution struct {
@@ -156,7 +156,7 @@ func (c *buildContext) createProjectProgramFromParsedConfigWithPool(
 	sourceReferences bool,
 	createCheckerPool func(*compiler.Program) compiler.CheckerPool,
 ) (*compiler.Program, error) {
-	return utils.CreateProgramFromParsedConfigLenientWithCheckerPool(
+	return hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
 		singleThreaded,
 		config,
 		c.newCompilerHostWithCache(cwd),
@@ -236,7 +236,7 @@ func (execution *targetedProjectExecution) containsTarget(
 		return false
 	}
 	slot.lookupOnce.Do(func() {
-		slot.lookup = utils.NewProgramSourceLookup(slot.program, execution.session.FS())
+		slot.lookup = hostfs.NewProgramSourceLookup(slot.program, execution.session.FS())
 	})
 	slot.lookupMu.Lock()
 	defer slot.lookupMu.Unlock()
@@ -281,7 +281,7 @@ func (execution *targetedProjectExecution) predictedProjectPosition(
 	orderedProjectIndexes []int,
 	target target.File,
 ) int {
-	cs := utils.VFSCaseSensitivity(execution.session.FS())
+	cs := hostfs.VFSCaseSensitivity(execution.session.FS())
 	bestPosition := -1
 	bestDirectoryLength := -1
 	for position, projectIndex := range orderedProjectIndexes {

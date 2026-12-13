@@ -13,7 +13,7 @@ import (
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestPreferBlockStatementOverIIFEExtras(t *testing.T) {
@@ -165,7 +165,7 @@ func TestPreferBlockStatementOverIIFEExtras(t *testing.T) {
 
 func TestPreferBlockStatementOverIIFELegacyTarget(t *testing.T) {
 	root := fixtures.GetRootDir()
-	root.FS = utils.NewOverlayVFS(root.FS, map[string]string{
+	root.FS = hostfs.NewOverlayVFS(root.FS, map[string]string{
 		tspath.ResolvePath(root.Dir, "tsconfig.es5.json"): `{"extends":"./tsconfig.json","compilerOptions":{"target":"es5"}}`,
 	})
 	rule_tester.RunRuleTester(root, "tsconfig.es5.json", t,

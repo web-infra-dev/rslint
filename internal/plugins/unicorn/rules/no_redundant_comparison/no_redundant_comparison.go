@@ -10,6 +10,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/unicornutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
 const expressionWrappers = ast.OEKParentheses | ast.OEKAssertions | ast.OEKExpressionsWithTypeArguments
@@ -18,7 +19,7 @@ var NoRedundantComparisonRule = rule.Rule{
 	Name:   "unicorn/no-redundant-comparison",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		var evaluator *utils.StaticStringEvaluator
+		var evaluator *staticeval.StaticStringEvaluator
 		return rule.RuleListeners{ast.KindBinaryExpression: func(node *ast.Node) {
 			if !isLogicalAnd(node) || isLogicalAnd(utils.ESTreeParent(node)) {
 				return
@@ -30,7 +31,7 @@ var NoRedundantComparisonRule = rule.Rule{
 				return
 			}
 			if evaluator == nil {
-				evaluator = utils.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
+				evaluator = staticeval.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
 				evaluator.GlobalAccess = ctx.Globals.Access
 			}
 			for _, operand := range conditions.analyzedOperands {
@@ -125,7 +126,7 @@ func collectOperands(node *ast.Node, operands *[]*ast.Node) {
 	collectOperands(node.AsBinaryExpression().Right, operands)
 }
 
-func canRemoveComparison(ctx rule.RuleContext, chain *ast.Node, operands []*ast.Node, redundant *ast.Node, evaluator *utils.StaticStringEvaluator) bool {
+func canRemoveComparison(ctx rule.RuleContext, chain *ast.Node, operands []*ast.Node, redundant *ast.Node, evaluator *staticeval.StaticStringEvaluator) bool {
 	// A with environment can invoke getters even for plain identifier reads.
 	if ast.FindAncestorKind(chain, ast.KindWithStatement) != nil {
 		return false
@@ -163,7 +164,7 @@ func canRemoveComparison(ctx rule.RuleContext, chain *ast.Node, operands []*ast.
 	return false
 }
 
-func hasBooleanValue(node *ast.Node, evaluator *utils.StaticStringEvaluator) bool {
+func hasBooleanValue(node *ast.Node, evaluator *staticeval.StaticStringEvaluator) bool {
 	node = ast.SkipOuterExpressions(node, expressionWrappers)
 	if node.Kind == ast.KindTrueKeyword || node.Kind == ast.KindFalseKeyword || unicornutil.IsLogicalNot(node) ||
 		(node.Kind == ast.KindBinaryExpression && (ast.IsEqualityOperator(node.AsBinaryExpression().OperatorToken.Kind) || ast.IsRelationalOperator(node.AsBinaryExpression().OperatorToken.Kind))) {
@@ -176,7 +177,7 @@ func hasBooleanValue(node *ast.Node, evaluator *utils.StaticStringEvaluator) boo
 
 // Only known primitive coercions and evaluation without user-defined hooks
 // may support an edit. Other expressions still receive the upstream diagnostic.
-func hasStableEvaluation(ctx rule.RuleContext, node *ast.Node, evaluator *utils.StaticStringEvaluator) bool {
+func hasStableEvaluation(ctx rule.RuleContext, node *ast.Node, evaluator *staticeval.StaticStringEvaluator) bool {
 	node = ast.SkipOuterExpressions(node, expressionWrappers)
 	if ast.IsIdentifier(node) {
 		// Unresolved globals can be accessor-backed properties. Resolve through
@@ -322,7 +323,7 @@ func predicateForClass(item comparison, members []*ast.Node) (predicate, bool) {
 	return predicate{operator: unicornutil.FlipComparisonOperator(item.operator), value: item.left, node: item.node}, true
 }
 
-func findRedundantComparison(conditions conditions, evaluator *utils.StaticStringEvaluator) *ast.Node {
+func findRedundantComparison(conditions conditions, evaluator *staticeval.StaticStringEvaluator) *ast.Node {
 	var numericBounds map[*ast.Node]numericBound
 	for _, members := range buildEqualityClasses(conditions.equalities) {
 		var predicates []predicate
@@ -371,7 +372,7 @@ func isOrdering(operator ast.Kind) bool {
 
 // getNumericBound evaluates each bound at most once within the analyzed chain,
 // including unknown values. Strict comparisons never allocate this cache.
-func getNumericBound(node *ast.Node, evaluator *utils.StaticStringEvaluator, cache *map[*ast.Node]numericBound) numericBound {
+func getNumericBound(node *ast.Node, evaluator *staticeval.StaticStringEvaluator, cache *map[*ast.Node]numericBound) numericBound {
 	if bound, ok := (*cache)[node]; ok {
 		return bound
 	}
@@ -385,7 +386,7 @@ func getNumericBound(node *ast.Node, evaluator *utils.StaticStringEvaluator, cac
 	return bound
 }
 
-func evalNumericBoundValue(node *ast.Node, evaluator *utils.StaticStringEvaluator) (any, bool) {
+func evalNumericBoundValue(node *ast.Node, evaluator *staticeval.StaticStringEvaluator) (any, bool) {
 	node = ast.SkipOuterExpressions(node, expressionWrappers)
 	if value, known := evaluator.EvalValueIfNoSideEffects(node); known {
 		return value, true
@@ -417,7 +418,7 @@ func evalNumericBoundValue(node *ast.Node, evaluator *utils.StaticStringEvaluato
 	return nil, false
 }
 
-func entails(first, second predicate, evaluator *utils.StaticStringEvaluator, numericBounds *map[*ast.Node]numericBound) bool {
+func entails(first, second predicate, evaluator *staticeval.StaticStringEvaluator, numericBounds *map[*ast.Node]numericBound) bool {
 	if first.operator == second.operator && unicornutil.IsSameComparisonOperand(first.value, second.value) {
 		return true
 	}

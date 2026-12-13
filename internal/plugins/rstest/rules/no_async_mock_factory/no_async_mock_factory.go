@@ -9,6 +9,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
+	"github.com/web-infra-dev/rslint/internal/utils/typeutil"
 )
 
 // Rstest installs the second argument of a module mock as the module's own
@@ -436,7 +437,7 @@ func isPromiseInstanceType(sourceProgram *lintprogram.Program, typeChecker *chec
 		resolved = resolved.Target()
 	}
 	if symbol := checker.Type_symbol(resolved); symbol != nil && symbol.Name() == "Promise" &&
-		utils.IsSymbolFromDefaultLibrary(sourceProgram, symbol) {
+		typeutil.IsSymbolFromDefaultLibrary(sourceProgram, symbol) {
 		return true
 	}
 	if checker.Type_objectFlags(resolved)&checker.ObjectFlagsClassOrInterface == 0 {

@@ -19,7 +19,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	"github.com/web-infra-dev/rslint/internal/plugins/import/rules/no_restricted_paths"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
-	rslint_utils "github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 const packageRootDir = "/restricted-package"
@@ -38,7 +38,7 @@ func packageRoot() rule_tester.Root {
 
 	return rule_tester.Root{
 		Dir: packageRootDir,
-		FS:  rslint_utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), files),
+		FS:  hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), files),
 	}
 }
 

@@ -14,6 +14,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
+	"github.com/web-infra-dev/rslint/internal/utils/typeutil"
 )
 
 //go:embed no_deprecated.schema.json
@@ -707,12 +708,12 @@ func deprecatedReasonFromDeclaration(typeChecker *checker.Checker, declaration *
 
 // parseAllowSpecifiers decodes the `allow` option — type specifiers written
 // either in the string shorthand or in object form.
-func parseAllowSpecifiers(options []any) []utils.TypeOrValueSpecifier {
+func parseAllowSpecifiers(options []any) []typeutil.TypeOrValueSpecifier {
 	if len(options) == 0 {
 		return nil
 	}
 	optsMap, _ := options[0].(map[string]any)
-	return utils.ParseTypeOrValueSpecifiers(optsMap["allow"])
+	return typeutil.ParseTypeOrValueSpecifiers(optsMap["allow"])
 }
 
 func mostSpecificNodeContainingRange(node *ast.Node, position int, end int) *ast.Node {
@@ -2343,8 +2344,8 @@ var NoDeprecatedRule = rule.CreateRule(rule.Rule{
 				return false
 			}
 			nodeType := ctx.TypeChecker.GetTypeAtLocation(node)
-			return utils.TypeMatchesSomeSpecifier(nodeType, allowSpecifiers, nil, ctx.Program()) ||
-				utils.ValueMatchesSomeSpecifier(node, allowSpecifiers, ctx.Program(), nodeType)
+			return typeutil.TypeMatchesSomeSpecifier(nodeType, allowSpecifiers, nil, ctx.Program()) ||
+				typeutil.ValueMatchesSomeSpecifier(node, allowSpecifiers, ctx.Program(), nodeType)
 		}
 		// A computed access names no value of its own, so only the type carrying
 		// the deprecated property can be allowed there. That type is the one
@@ -2355,7 +2356,7 @@ var NoDeprecatedRule = rule.CreateRule(rule.Rule{
 				return false
 			}
 			objectType := ctx.TypeChecker.GetTypeAtLocation(expression)
-			return utils.TypeMatchesSomeSpecifier(objectType, allowSpecifiers, nil, ctx.Program())
+			return typeutil.TypeMatchesSomeSpecifier(objectType, allowSpecifiers, nil, ctx.Program())
 		}
 		sourceFile := ctx.SourceFile
 		if sourceFile.AsNode().Flags&ast.NodeFlagsAmbient != 0 {

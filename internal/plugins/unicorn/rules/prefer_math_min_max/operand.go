@@ -9,6 +9,8 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/unicornutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
+	"github.com/web-infra-dev/rslint/internal/utils/typeutil"
 )
 
 var (
@@ -52,15 +54,15 @@ var (
 type operandAnalyzer struct {
 	ctx                 *rule.RuleContext
 	isTypeScript        bool
-	staticEvaluator     *utils.StaticStringEvaluator
+	staticEvaluator     *staticeval.StaticStringEvaluator
 	booleanAnalyzer     *unicornutil.BooleanAnalyzer
 	checkedJSDocComment bool
 	hasJSDocComments    bool
 }
 
-func (a *operandAnalyzer) evaluator() *utils.StaticStringEvaluator {
+func (a *operandAnalyzer) evaluator() *staticeval.StaticStringEvaluator {
 	if a.staticEvaluator == nil {
-		a.staticEvaluator = utils.NewStaticStringEvaluatorWithReferenceResolver(a.ctx.TypeChecker, a.ctx.SourceFile, a.ctx.Refs)
+		a.staticEvaluator = staticeval.NewStaticStringEvaluatorWithReferenceResolver(a.ctx.TypeChecker, a.ctx.SourceFile, a.ctx.Refs)
 		a.staticEvaluator.GlobalAccess = a.ctx.Globals.Access
 	}
 	return a.staticEvaluator
@@ -684,7 +686,7 @@ func (a *operandAnalyzer) isNamedBuiltin(
 					return false
 				}
 				program := a.ctx.Program()
-				return program == nil || utils.IsSymbolFromDefaultLibrary(program, symbol)
+				return program == nil || typeutil.IsSymbolFromDefaultLibrary(program, symbol)
 			},
 			NonTargetSymbolLessTypeFlags: checker.TypeFlagsObject,
 		}) == unicornutil.TypeTarget

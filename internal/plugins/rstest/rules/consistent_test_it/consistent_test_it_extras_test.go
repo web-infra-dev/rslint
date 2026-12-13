@@ -16,7 +16,7 @@ import (
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestConsistentTestItExtras(t *testing.T) {
@@ -268,10 +268,10 @@ import { test as browser } from '@rstest/playwright';
 describe('browser', () => { browser('ignored'); });
 namespace test {}; it('namespace collision');
 namespace local { namespace it {}; it('not a registration'); }`
-	fs := utils.NewOverlayVFS(root.FS, map[string]string{fileName: code})
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{fileName: code})
 	program, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
 		RootFileNames:   []string{fileName},
-		Host:            utils.CreateCompilerHost(root.Dir, fs),
+		Host:            hostfs.CreateCompilerHost(root.Dir, fs),
 		CompilerOptions: &core.CompilerOptions{Module: core.ModuleKindESNext},
 		SingleThreaded:  true,
 	})
@@ -324,10 +324,10 @@ function outer() { namespace it {}; it('function body'); }
 class Holder { static { namespace it {}; it('static block'); } }
 namespace group { namespace it {}; it('module block'); }
 it('after');`
-	fs := utils.NewOverlayVFS(root.FS, map[string]string{fileName: code})
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{fileName: code})
 	program, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
 		RootFileNames:   []string{fileName},
-		Host:            utils.CreateCompilerHost(root.Dir, fs),
+		Host:            hostfs.CreateCompilerHost(root.Dir, fs),
 		CompilerOptions: &core.CompilerOptions{Module: core.ModuleKindESNext},
 		SingleThreaded:  true,
 	})
@@ -376,10 +376,10 @@ func BenchmarkConsistentTestItRegistrations(b *testing.B) {
 	for _, variant := range preludes {
 		b.Run(variant.name, func(b *testing.B) {
 			fileName := tspath.ResolvePath(root.Dir, "consistent-test-it-bench-"+variant.name+".ts")
-			fs := utils.NewOverlayVFS(root.FS, map[string]string{fileName: variant.prelude + body.String()})
+			fs := hostfs.NewOverlayVFS(root.FS, map[string]string{fileName: variant.prelude + body.String()})
 			program, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
 				RootFileNames:   []string{fileName},
-				Host:            utils.CreateCompilerHost(root.Dir, fs),
+				Host:            hostfs.CreateCompilerHost(root.Dir, fs),
 				CompilerOptions: &core.CompilerOptions{Module: core.ModuleKindESNext},
 				SingleThreaded:  true,
 			})

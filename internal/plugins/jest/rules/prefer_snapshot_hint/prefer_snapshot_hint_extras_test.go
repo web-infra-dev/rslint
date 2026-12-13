@@ -14,7 +14,7 @@ import (
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestPreferSnapshotHintExtras(t *testing.T) {
@@ -248,7 +248,7 @@ func runPreferSnapshotHintSourceOnly(t *testing.T, code string, options []any, w
 	t.Helper()
 	root := fixtures.GetRootDir()
 	name := tspath.ResolvePath(root.Dir, "snapshot-hint-source-only.ts")
-	host := utils.CreateCompilerHost(root.Dir, utils.NewOverlayVFS(root.FS, map[string]string{name: code}))
+	host := hostfs.CreateCompilerHost(root.Dir, hostfs.NewOverlayVFS(root.FS, map[string]string{name: code}))
 	program, err := lintprogram.NewFromRoots(lintprogram.RootOptions{RootFileNames: []string{name}, Host: host, CompilerOptions: &core.CompilerOptions{Module: core.ModuleKindESNext}, SingleThreaded: true})
 	if err != nil {
 		t.Fatal(err)

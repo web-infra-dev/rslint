@@ -10,7 +10,7 @@ import (
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestNoParamReassignRule(t *testing.T) {
@@ -899,13 +899,13 @@ function shadowed(a: number) {
 
 	root := fixtures.GetRootDir()
 	filePath := tspath.ResolvePath(root.Dir, "no-param-reassign-demand.ts")
-	fs := utils.NewOverlayVFS(root.FS, map[string]string{filePath: code})
-	program, err := utils.CreateProgram(
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{filePath: code})
+	program, err := hostfs.CreateProgram(
 		true,
 		fs,
 		root.Dir,
 		"tsconfig.json",
-		utils.CreateCompilerHost(root.Dir, fs),
+		hostfs.CreateCompilerHost(root.Dir, fs),
 	)
 	if err != nil {
 		t.Fatalf("CreateProgram: %v", err)

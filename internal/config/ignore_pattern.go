@@ -6,7 +6,6 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
-	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
 // GlobalIgnoreMatcher is the config-candidate discovery view of authored
@@ -538,7 +537,7 @@ func (state *gitIgnorePathState) applyRootBasename(pattern *IgnorePattern, path 
 	} else {
 		start := strings.LastIndexByte(path, '/') + 1
 		if !state.depthResolved(depth) &&
-			utils.MatchGlob(glob, path[start:]) {
+			MatchGlob(glob, path[start:]) {
 			if state.applyDepth(depth, pattern.Negated) {
 				return true
 			}
@@ -564,7 +563,7 @@ func (state *gitIgnorePathState) applyRootBasename(pattern *IgnorePattern, path 
 		start := strings.LastIndexByte(path[:end], '/') + 1
 		component := path[start:end]
 		if !state.depthResolved(depth) &&
-			((literal && component == glob) || (!literal && utils.MatchGlob(glob, component))) {
+			((literal && component == glob) || (!literal && MatchGlob(glob, component))) {
 			if state.applyDepth(depth, pattern.Negated) {
 				return true
 			}
@@ -627,7 +626,7 @@ func gitIgnorePatternMatchesNode(pattern *IgnorePattern, path string) bool {
 		// an earlier doublestar can match the same complete path.
 		return pattern.matcher().match(path)
 	}
-	return utils.MatchGlob(gitIgnoreNodeGlob(pattern), path)
+	return MatchGlob(gitIgnoreNodeGlob(pattern), path)
 }
 
 func gitIgnoreNodeGlob(pattern *IgnorePattern) string {

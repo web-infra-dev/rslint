@@ -6,7 +6,6 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
-	rslint_utils "github.com/web-infra-dev/rslint/internal/utils"
 )
 
 // ModuleIndex answers what each file of one Program says about its own exports.
@@ -25,10 +24,10 @@ import (
 type ModuleIndex struct {
 	settings *ModuleSettings
 
-	exports        rslint_utils.LazyMap[*ast.SourceFile, *localExports]
-	defaultImports rslint_utils.LazyMap[*ast.SourceFile, defaultImportInfo]
-	documentation  rslint_utils.LazyMap[*ast.SourceFile, *exportDocumentation]
-	possibilities  rslint_utils.LazyMap[*ast.SourceFile, exportPossibilities]
+	exports        LazyMap[*ast.SourceFile, *localExports]
+	defaultImports LazyMap[*ast.SourceFile, defaultImportInfo]
+	documentation  LazyMap[*ast.SourceFile, *exportDocumentation]
+	possibilities  LazyMap[*ast.SourceFile, exportPossibilities]
 
 	mu sync.Mutex
 	// exportMaps holds the fully merged export maps that turned out not to

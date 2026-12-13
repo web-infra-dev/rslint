@@ -277,6 +277,7 @@ hecker
 hgroup
 hoge
 hooksutil
+hostfs
 hotpink
 HTTPSURL
 hujson
@@ -532,6 +533,7 @@ reducable
 referencetracker
 Referer
 Refy
+regexputil
 relint
 relinting
 relints
@@ -607,6 +609,7 @@ spinbutton
 splitwords
 spreadassignment
 spreadelement
+staticeval
 stdjson
 stdlib
 stmts
@@ -627,6 +630,7 @@ supersets
 supertypes
 symb
 symbolname
+sysmem
 Søknad
 tabindex
 tablist
@@ -679,6 +683,7 @@ txtarfs
 typeparam
 typeservice
 typescriptutil
+typeutil
 Über
 über
 unaliased

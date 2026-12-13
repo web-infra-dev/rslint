@@ -14,7 +14,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func resolveLocationPath(cwd, location string) string {
@@ -123,7 +123,7 @@ func relativeToBase(base, path string) string {
 	if runtime.GOOS == "windows" {
 		from, to := filepath.ToSlash(filepath.VolumeName(base)), filepath.ToSlash(filepath.VolumeName(path))
 		if !strings.EqualFold(from, to) {
-			return utils.NormalizeAbsoluteDrive(path) // Another drive or share has no relative path.
+			return hostfs.NormalizeAbsoluteDrive(path) // Another drive or share has no relative path.
 		}
 		// Windows volumes are case-insensitive. Inside a volume, preserve the
 		// file and directory spellings that the rule actually received.

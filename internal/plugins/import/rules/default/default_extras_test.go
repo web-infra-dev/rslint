@@ -14,7 +14,7 @@ import (
 	default_rule "github.com/web-infra-dev/rslint/internal/plugins/import/rules/default"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/testutil/txtarfs"
-	rslint_utils "github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestDefaultModuleBoundaries(t *testing.T) {
@@ -292,13 +292,13 @@ func TestDefaultSkippedBabelReExportSyntaxIsNotParsedByTsgo(t *testing.T) {
 
 			rootDir := fixtures.GetRootDir()
 			fileName := "file.ts"
-			fs := rslint_utils.NewOverlayVFS(rootDir.FS, map[string]string{tspath.ResolvePath(rootDir.Dir, fileName): tc.code})
-			host := rslint_utils.CreateCompilerHost(rootDir.Dir, fs)
-			_, err := rslint_utils.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", host)
+			fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{tspath.ResolvePath(rootDir.Dir, fileName): tc.code})
+			host := hostfs.CreateCompilerHost(rootDir.Dir, fs)
+			_, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", host)
 			if err == nil {
 				t.Fatalf("expected tsgo parse error for %q", tc.code)
 			}
-			var syntacticError *rslint_utils.SyntacticError
+			var syntacticError *hostfs.SyntacticError
 			if !errors.As(err, &syntacticError) {
 				t.Fatalf("expected *utils.SyntacticError for %q, got %T: %v", tc.code, err, err)
 			}
@@ -312,9 +312,9 @@ func TestDefaultSkippedFooES7ParseErrorIsParsedByTsgo(t *testing.T) {
 	rootDir := fixtures.GetRootDir()
 	fileName := "foo-es7-consumer.ts"
 	code := `import Foo from "./jsx/FooES7.js";`
-	fs := rslint_utils.NewOverlayVFS(rootDir.FS, map[string]string{tspath.ResolvePath(rootDir.Dir, fileName): code})
-	host := rslint_utils.CreateCompilerHost(rootDir.Dir, fs)
-	if _, err := rslint_utils.CreateProgram(true, fs, rootDir.Dir, "tsconfig.allow-js.json", host); err != nil {
+	fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{tspath.ResolvePath(rootDir.Dir, fileName): code})
+	host := hostfs.CreateCompilerHost(rootDir.Dir, fs)
+	if _, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.allow-js.json", host); err != nil {
 		t.Fatalf("expected tsgo to parse upstream FooES7.js fixture, got %T: %v", err, err)
 	}
 }

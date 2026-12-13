@@ -1,4 +1,4 @@
-package utils
+package utils_test
 
 import (
 	"strings"
@@ -9,6 +9,8 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestIsNameShadowedBetweenEnumDeclaration(t *testing.T) {
@@ -22,13 +24,13 @@ value.outside;
 		PathKey:  "/test.ts",
 	}, source, core.ScriptKindTS)
 
-	shadowed := AccessExpressionObject(findNodeWithText(t, sourceFile, "value.present"))
-	if shadowed == nil || !IsNameShadowedBetween(shadowed, sourceFile.AsNode(), "value") {
+	shadowed := utils.AccessExpressionObject(findNodeWithText(t, sourceFile, "value.present"))
+	if shadowed == nil || !utils.IsNameShadowedBetween(shadowed, sourceFile.AsNode(), "value") {
 		t.Fatal("expected enum declaration to shadow the namespace before the source-file boundary")
 	}
 
-	outsideRef := AccessExpressionObject(findNodeWithText(t, sourceFile, "value.outside"))
-	if outsideRef == nil || IsNameShadowedBetween(outsideRef, sourceFile.AsNode(), "value") {
+	outsideRef := utils.AccessExpressionObject(findNodeWithText(t, sourceFile, "value.outside"))
+	if outsideRef == nil || utils.IsNameShadowedBetween(outsideRef, sourceFile.AsNode(), "value") {
 		t.Fatal("expected reference outside enum scope not to be shadowed")
 	}
 }
@@ -81,8 +83,8 @@ try {} catch (caught) {
 }
 `
 
-	fs := NewOverlayVFS(rootDir.FS, map[string]string{filePath: code})
-	program, err := CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", CreateCompilerHost(rootDir.Dir, fs))
+	fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{filePath: code})
+	program, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", hostfs.CreateCompilerHost(rootDir.Dir, fs))
 	if err != nil {
 		t.Fatalf("CreateProgram() error = %v", err)
 	}
@@ -121,33 +123,33 @@ try {} catch (caught) {
 			if !ast.IsCallExpression(call) || len(call.Arguments()) != 1 {
 				t.Fatalf("%q is not a one-argument call", test.callText)
 			}
-			initializer := GetConstVariableInitializer(call.Arguments()[0], typeChecker)
+			initializer := utils.GetConstVariableInitializer(call.Arguments()[0], typeChecker)
 			if test.want == "" {
 				if initializer != nil {
 					t.Fatalf("GetConstVariableInitializer() = %q, want nil",
-						TrimmedNodeText(sourceFile, initializer))
+						utils.TrimmedNodeText(sourceFile, initializer))
 				}
-				if withoutChecker := GetConstVariableInitializer(
+				if withoutChecker := utils.GetConstVariableInitializer(
 					call.Arguments()[0],
 					nil,
 				); withoutChecker != nil {
 					t.Fatalf("GetConstVariableInitializer(nil checker) = %q, want nil",
-						TrimmedNodeText(sourceFile, withoutChecker))
+						utils.TrimmedNodeText(sourceFile, withoutChecker))
 				}
 				return
 			}
 			if initializer == nil {
 				t.Fatalf("GetConstVariableInitializer() = nil, want %q", test.want)
 			}
-			if got := TrimmedNodeText(sourceFile, initializer); got != test.want {
+			if got := utils.TrimmedNodeText(sourceFile, initializer); got != test.want {
 				t.Fatalf("GetConstVariableInitializer() = %q, want %q", got, test.want)
 			}
 
-			initializerWithoutChecker := GetConstVariableInitializer(call.Arguments()[0], nil)
+			initializerWithoutChecker := utils.GetConstVariableInitializer(call.Arguments()[0], nil)
 			if initializerWithoutChecker == nil {
 				t.Fatalf("GetConstVariableInitializer(nil checker) = nil, want %q", test.want)
 			}
-			if got := TrimmedNodeText(sourceFile, initializerWithoutChecker); got != test.want {
+			if got := utils.TrimmedNodeText(sourceFile, initializerWithoutChecker); got != test.want {
 				t.Fatalf("GetConstVariableInitializer(nil checker) = %q, want %q",
 					got, test.want)
 			}
@@ -405,16 +407,16 @@ func TestShadowingScopeModels(t *testing.T) {
 			}, test.code, core.ScriptKindTS)
 
 			callee := findNodeWithText(t, sourceFile, "Target()").Expression()
-			if got := IsShadowed(callee, "Target"); got != test.shadowed {
+			if got := utils.IsShadowed(callee, "Target"); got != test.shadowed {
 				t.Errorf("IsShadowed() = %v, want %v", got, test.shadowed)
 			}
-			if got := IsShadowedFromParameterInitializer(callee, "Target"); got != test.fromParameterInit {
+			if got := utils.IsShadowedFromParameterInitializer(callee, "Target"); got != test.fromParameterInit {
 				t.Errorf("IsShadowedFromParameterInitializer() = %v, want %v", got, test.fromParameterInit)
 			}
-			if got := HasEnclosingParameter(callee, "Target"); got != test.enclosingParameter {
+			if got := utils.HasEnclosingParameter(callee, "Target"); got != test.enclosingParameter {
 				t.Errorf("HasEnclosingParameter() = %v, want %v", got, test.enclosingParameter)
 			}
-			if got := HasEnclosingTypeParameter(callee, "Target"); got != test.enclosingTypeParameter {
+			if got := utils.HasEnclosingTypeParameter(callee, "Target"); got != test.enclosingTypeParameter {
 				t.Errorf("HasEnclosingTypeParameter() = %v, want %v", got, test.enclosingTypeParameter)
 			}
 		})
@@ -430,13 +432,13 @@ func TestScopeManagerShadowPackageHelpersDoNotAllocateCaches(t *testing.T) {
 	callee := findNodeWithText(t, sourceFile, "Target()").Expression()
 
 	allocs := testing.AllocsPerRun(100, func() {
-		if !HasEnclosingTypeParameter(callee, "Target") {
+		if !utils.HasEnclosingTypeParameter(callee, "Target") {
 			panic("type parameter should be visible")
 		}
-		if !HasEnclosingParameter(callee, "Target") {
+		if !utils.HasEnclosingParameter(callee, "Target") {
 			panic("parameter should be visible")
 		}
-		if !IsShadowedFromParameterInitializer(callee, "Target") {
+		if !utils.IsShadowedFromParameterInitializer(callee, "Target") {
 			panic("body declaration should be visible")
 		}
 	})
@@ -453,8 +455,8 @@ func hasHoistedVarDeclarationOracle(node *ast.Node, name string) bool {
 	switch node.Kind {
 	case ast.KindVariableStatement:
 		varStmt := node.AsVariableStatement()
-		if varStmt != nil && varStmt.DeclarationList != nil && IsVarKeyword(varStmt.DeclarationList) {
-			if HasVarDeclListWithName(varStmt.DeclarationList, name) {
+		if varStmt != nil && varStmt.DeclarationList != nil && utils.IsVarKeyword(varStmt.DeclarationList) {
+			if utils.HasVarDeclListWithName(varStmt.DeclarationList, name) {
 				return true
 			}
 		}
@@ -464,8 +466,8 @@ func hasHoistedVarDeclarationOracle(node *ast.Node, name string) bool {
 		forStmt := node.AsForStatement()
 		if forStmt != nil && forStmt.Initializer != nil &&
 			forStmt.Initializer.Kind == ast.KindVariableDeclarationList &&
-			IsVarKeyword(forStmt.Initializer) &&
-			HasVarDeclListWithName(forStmt.Initializer, name) {
+			utils.IsVarKeyword(forStmt.Initializer) &&
+			utils.HasVarDeclListWithName(forStmt.Initializer, name) {
 			return true
 		}
 
@@ -473,8 +475,8 @@ func hasHoistedVarDeclarationOracle(node *ast.Node, name string) bool {
 		stmt := node.AsForInOrOfStatement()
 		if stmt != nil && stmt.Initializer != nil &&
 			stmt.Initializer.Kind == ast.KindVariableDeclarationList &&
-			IsVarKeyword(stmt.Initializer) &&
-			HasVarDeclListWithName(stmt.Initializer, name) {
+			utils.IsVarKeyword(stmt.Initializer) &&
+			utils.HasVarDeclListWithName(stmt.Initializer, name) {
 			return true
 		}
 
@@ -595,7 +597,7 @@ if (cond) for (var inNestedRecovery of items) var inNestedRecoveryBody = 1;
 		"missingName",
 	}
 
-	if HasHoistedVarDeclaration(nil, "exportedVar") != hasHoistedVarDeclarationOracle(nil, "exportedVar") {
+	if utils.HasHoistedVarDeclaration(nil, "exportedVar") != hasHoistedVarDeclarationOracle(nil, "exportedVar") {
 		t.Fatal("nil node mismatch")
 	}
 
@@ -617,7 +619,7 @@ if (cond) for (var inNestedRecovery of items) var inNestedRecoveryBody = 1;
 
 			for _, node := range nodes {
 				for _, name := range names {
-					got := HasHoistedVarDeclaration(node, name)
+					got := utils.HasHoistedVarDeclaration(node, name)
 					want := hasHoistedVarDeclarationOracle(node, name)
 					if got != want {
 						t.Fatalf("HasHoistedVarDeclaration(kind=%v pos=%d, %q) = %v, oracle = %v",
@@ -647,7 +649,7 @@ func BenchmarkHasHoistedVarDeclarationExpressionHeavy(b *testing.B) {
 		b.ReportAllocs()
 		b.ResetTimer()
 		for range b.N {
-			if HasHoistedVarDeclaration(fnBody, "Promise") {
+			if utils.HasHoistedVarDeclaration(fnBody, "Promise") {
 				b.Fatal("unexpected var declaration")
 			}
 		}
@@ -662,4 +664,28 @@ func BenchmarkHasHoistedVarDeclarationExpressionHeavy(b *testing.B) {
 			}
 		}
 	})
+}
+
+func findNodeWithText(t *testing.T, sourceFile *ast.SourceFile, text string) *ast.Node {
+	t.Helper()
+	var found *ast.Node
+	var visit func(*ast.Node)
+	visit = func(node *ast.Node) {
+		if found != nil || node == nil {
+			return
+		}
+		if utils.TrimmedNodeText(sourceFile, node) == text {
+			found = node
+			return
+		}
+		node.ForEachChild(func(child *ast.Node) bool {
+			visit(child)
+			return found != nil
+		})
+	}
+	visit(&sourceFile.Node)
+	if found == nil {
+		t.Fatalf("missing node with text %q", text)
+	}
+	return found
 }

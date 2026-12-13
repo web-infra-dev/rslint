@@ -225,6 +225,30 @@ linters:
               desc: 'Shared internal/utils must not import internal/api.'
             - pkg: 'github.com/web-infra-dev/rslint/internal/output'
               desc: 'Shared internal/utils must not import internal/output.'
+        utils-root-boundary:
+          # Root internal/utils is imported by hundreds of rules. Keep heavy
+          # host/VFS, program, glob, regexp, static-evaluation, and type-matcher
+          # subpackages out of root internal/utils so unrelated edits do not
+          # invalidate rule caches.
+          list-mode: lax
+          files:
+            - '**/internal/utils/*.go'
+            - '!**/internal/utils/*_test.go'
+          deny:
+            - pkg: 'github.com/web-infra-dev/rslint/internal/program'
+              desc: 'Root internal/utils must not import internal/program; place program-dependent helpers in internal/utils/typeutil or internal/utils/hostfs.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/utils/minimatch3'
+              desc: 'Root internal/utils must not import minimatch3; place glob-matching helpers in internal/utils/typeutil or callers.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/utils/ecmascript/regexp'
+              desc: 'Root internal/utils must not import ecmascript/regexp; place regexp helpers in internal/utils/regexputil.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/utils/hostfs'
+              desc: 'Root internal/utils must not import hostfs.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/utils/typeutil'
+              desc: 'Root internal/utils must not import typeutil.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/utils/staticeval'
+              desc: 'Root internal/utils must not import staticeval.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/utils/regexputil'
+              desc: 'Root internal/utils must not import regexputil.'
         estree-projection-boundary:
           list-mode: lax
           files:

@@ -25,7 +25,7 @@ type exportDocumentation struct {
 	file         *ast.SourceFile
 	comments     []*ast.CommentRange
 	styles       []string
-	deprecations rslint_utils.LazyMap[*exportDocSource, *Deprecation]
+	deprecations LazyMap[*exportDocSource, *Deprecation]
 	module       *Deprecation
 }
 

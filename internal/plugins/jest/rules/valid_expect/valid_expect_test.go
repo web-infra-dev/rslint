@@ -14,7 +14,7 @@ import (
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 	sharedValidExpect "github.com/web-infra-dev/rslint/internal/utils/test_framework/rules/valid_expect"
 )
 
@@ -2861,7 +2861,7 @@ func TestValidExpectRule(t *testing.T) {
 
 func TestJestValidExpectAmbientAndGlobalPromiseDeclarations(t *testing.T) {
 	root := fixtures.GetRootDir()
-	root.FS = utils.NewOverlayVFS(root.FS, map[string]string{
+	root.FS = hostfs.NewOverlayVFS(root.FS, map[string]string{
 		tspath.ResolvePath(root.Dir, "vendor-promise.d.ts"): `declare namespace Vendor {
   interface Promise<T> {
     then<R>(cb: (value: T) => R): R;
@@ -2967,7 +2967,7 @@ declare global {
 	// would trigger TS1064.
 	t.Run("module-detection-force", func(t *testing.T) {
 		forceRoot := fixtures.GetRootDir()
-		forceRoot.FS = utils.NewOverlayVFS(forceRoot.FS, map[string]string{
+		forceRoot.FS = hostfs.NewOverlayVFS(forceRoot.FS, map[string]string{
 			tspath.ResolvePath(forceRoot.Dir, "tsconfig-module-force.json"): `{
   "extends": "./tsconfig.json",
   "compilerOptions": {
@@ -2998,7 +2998,7 @@ declare global {
 	// `Promise` in modules containing async functions (TS2529).
 	t.Run("target-es5", func(t *testing.T) {
 		es5Root := fixtures.GetRootDir()
-		es5Root.FS = utils.NewOverlayVFS(es5Root.FS, map[string]string{
+		es5Root.FS = hostfs.NewOverlayVFS(es5Root.FS, map[string]string{
 			tspath.ResolvePath(es5Root.Dir, "contract.ts"): `export interface Result { value: number }
 `,
 			tspath.ResolvePath(es5Root.Dir, "tsconfig-es5.json"): `{
@@ -3106,7 +3106,7 @@ declare global {
 	// declarations, while type aliases like `Task<void>` no longer trigger ES5 TS1055.
 	t.Run("target-es2016", func(t *testing.T) {
 		es2016Root := fixtures.GetRootDir()
-		es2016Root.FS = utils.NewOverlayVFS(es2016Root.FS, map[string]string{
+		es2016Root.FS = hostfs.NewOverlayVFS(es2016Root.FS, map[string]string{
 			tspath.ResolvePath(es2016Root.Dir, "tsconfig-es2016.json"): `{
   "extends": "./tsconfig.json",
   "compilerOptions": {
@@ -3144,7 +3144,7 @@ declare global {
 	// Under `target: "es2022"`, native async emit avoids both TS1055 and TS2529.
 	t.Run("target-es2022", func(t *testing.T) {
 		es2022Root := fixtures.GetRootDir()
-		es2022Root.FS = utils.NewOverlayVFS(es2022Root.FS, map[string]string{
+		es2022Root.FS = hostfs.NewOverlayVFS(es2022Root.FS, map[string]string{
 			tspath.ResolvePath(es2022Root.Dir, "tsconfig-es2022.json"): `{
   "extends": "./tsconfig.json",
   "compilerOptions": {
@@ -3189,7 +3189,7 @@ declare global {
 	// is independent of `R` (`number`) still autofix.
 	t.Run("exported-generic-result-alias-preserved", func(t *testing.T) {
 		aliasRoot := fixtures.GetRootDir()
-		aliasRoot.FS = utils.NewOverlayVFS(aliasRoot.FS, map[string]string{
+		aliasRoot.FS = hostfs.NewOverlayVFS(aliasRoot.FS, map[string]string{
 			tspath.ResolvePath(aliasRoot.Dir, "factory.ts"): `interface Secret { status: string }
 export type Task = Promise<Secret>;
 export declare function idle(): Task;
@@ -3266,7 +3266,7 @@ export declare function idle(): Task;
 	// private parameter type (TS4023).
 	t.Run("exported-named-function-return-types", func(t *testing.T) {
 		fnRoot := fixtures.GetRootDir()
-		fnRoot.FS = utils.NewOverlayVFS(fnRoot.FS, map[string]string{
+		fnRoot.FS = hostfs.NewOverlayVFS(fnRoot.FS, map[string]string{
 			tspath.ResolvePath(fnRoot.Dir, "factory-fn.ts"): `interface Secret { status: string }
 declare function hidden(x: Secret): void;
 export declare function visible(x: Secret): void;
@@ -3724,7 +3724,7 @@ export function changedDomKey() { return domKeyChanged; }
 	// captured/exported (e.g. `/** @internal */ export { status }` + `stripInternal`).
 	t.Run("distinct-module-namespace-return-types", func(t *testing.T) {
 		nsRoot := fixtures.GetRootDir()
-		nsRoot.FS = utils.NewOverlayVFS(nsRoot.FS, map[string]string{
+		nsRoot.FS = hostfs.NewOverlayVFS(nsRoot.FS, map[string]string{
 			tspath.ResolvePath(nsRoot.Dir, "common.ts"): `export const status: string = 'ok';
 `,
 			tspath.ResolvePath(nsRoot.Dir, "sync-api.ts"): `export { status } from './common';
@@ -3756,7 +3756,7 @@ export const code = 1;
 	// (distinct pointer from `undefinedType`), which must still match `fail?: null` in `byLiteral`.
 	t.Run("exact-optional-property-types", func(t *testing.T) {
 		exactRoot := fixtures.GetRootDir()
-		exactRoot.FS = utils.NewOverlayVFS(exactRoot.FS, map[string]string{
+		exactRoot.FS = hostfs.NewOverlayVFS(exactRoot.FS, map[string]string{
 			tspath.ResolvePath(exactRoot.Dir, "tsconfig-exact-opt.json"): `{
   "extends": "./tsconfig.json",
   "compilerOptions": {
@@ -3789,7 +3789,7 @@ export const code = 1;
 	// - explicit `(): Promise<void>` under `target: "es5"` stays report-only (TS2705).
 	t.Run("lib-es5-no-promise-value", func(t *testing.T) {
 		noValRoot := fixtures.GetRootDir()
-		noValRoot.FS = utils.NewOverlayVFS(noValRoot.FS, map[string]string{
+		noValRoot.FS = hostfs.NewOverlayVFS(noValRoot.FS, map[string]string{
 			tspath.ResolvePath(noValRoot.Dir, "env.d.ts"): `interface Promise<T> {
   then<R1 = T>(onfulfilled?: ((v: T) => R1 | Promise<R1>) | null): Promise<R1>;
 }
@@ -3895,7 +3895,7 @@ declare function idle(): Promise<void>;
 	// (modern native-async target across CommonJS, Node16, and NodeNext).
 	t.Run("target-omitted", func(t *testing.T) {
 		omittedRoot := fixtures.GetRootDir()
-		omittedRoot.FS = utils.NewOverlayVFS(omittedRoot.FS, map[string]string{
+		omittedRoot.FS = hostfs.NewOverlayVFS(omittedRoot.FS, map[string]string{
 			tspath.ResolvePath(omittedRoot.Dir, "tsconfig-omitted-target.json"): `{
   "compilerOptions": {
     "module": "commonjs",
@@ -4655,8 +4655,8 @@ func TestJestValidExpectSourceOnlyMode(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fileName := tspath.ResolvePath(root.Dir, tc.name)
-			fs := utils.NewOverlayVFS(root.FS, map[string]string{fileName: tc.code})
-			host := utils.CreateCompilerHost(root.Dir, fs)
+			fs := hostfs.NewOverlayVFS(root.FS, map[string]string{fileName: tc.code})
+			host := hostfs.CreateCompilerHost(root.Dir, fs)
 			sourceProgram, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
 				RootFileNames:   []string{fileName},
 				Host:            host,

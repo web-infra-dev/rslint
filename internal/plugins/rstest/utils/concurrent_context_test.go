@@ -17,7 +17,7 @@ import (
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
-	internalUtils "github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 // TestRstestConcurrentContextIsSharedPerFile covers the part only this test
@@ -331,8 +331,8 @@ test.concurrent("destructured", destructured);`
 
 	root := fixtures.GetRootDir()
 	fileName := tspath.ResolvePath(root.Dir, "concurrent-ownership-source-only.ts")
-	fs := internalUtils.NewOverlayVFS(root.FS, map[string]string{fileName: code})
-	host := internalUtils.CreateCompilerHost(root.Dir, fs)
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{fileName: code})
+	host := hostfs.CreateCompilerHost(root.Dir, fs)
 	sourceProgram, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
 		RootFileNames:   []string{fileName},
 		Host:            host,

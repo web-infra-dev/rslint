@@ -12,6 +12,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/config"
 	"github.com/web-infra-dev/rslint/internal/config/target"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func (s *Server) currentEditorOverlayFSForTarget(
@@ -110,7 +111,7 @@ func newFrozenLintTargetOverlayFS(baseFS vfs.FS, files map[string]string, target
 	}
 	canonicalPath = tspath.NormalizePath(canonicalPath)
 	return &frozenLintTargetOverlayFS{
-		FS:              utils.NewOverlayVFS(baseFS, files),
+		FS:              hostfs.NewOverlayVFS(baseFS, files),
 		overlayFiles:    files,
 		lexicalPathID:   lspLexicalPathID(target.Path, caseSensitive),
 		canonicalPathID: lspLexicalPathID(canonicalPath, caseSensitive),
@@ -122,7 +123,7 @@ func newFrozenLintTargetOverlayFS(baseFS vfs.FS, files map[string]string, target
 // target identity and editor texts. The returned view belongs to one event.
 func (fs *frozenLintTargetOverlayFS) withBaseFS(baseFS vfs.FS) *frozenLintTargetOverlayFS {
 	view := *fs
-	view.FS = utils.NewOverlayVFS(baseFS, fs.overlayFiles)
+	view.FS = hostfs.NewOverlayVFS(baseFS, fs.overlayFiles)
 	return &view
 }
 
@@ -219,16 +220,16 @@ func (fs *frozenLintTargetOverlayFS) ReadSourceBOM(filePath string) (bool, error
 
 func (fs *frozenLintTargetOverlayFS) overlayPath(filePath string) (string, bool) {
 	canonical := fs.Realpath(lspToRootedPath(filePath)).AsString()
-	_, overlay := fs.overlayFiles[utils.NormalizeAbsoluteDrive(tspath.NormalizePath(canonical))]
+	_, overlay := fs.overlayFiles[hostfs.NormalizeAbsoluteDrive(tspath.NormalizePath(canonical))]
 	return canonical, overlay
 }
 
 func addEditorOverlayTarget(files map[string]string, target target.File, content string) {
 	if target.Path != "" {
-		files[utils.NormalizeAbsoluteDrive(tspath.NormalizePath(target.Path))] = content
+		files[hostfs.NormalizeAbsoluteDrive(tspath.NormalizePath(target.Path))] = content
 	}
 	if target.CanonicalPath != "" {
-		files[utils.NormalizeAbsoluteDrive(tspath.NormalizePath(target.CanonicalPath))] = content
+		files[hostfs.NormalizeAbsoluteDrive(tspath.NormalizePath(target.CanonicalPath))] = content
 	}
 }
 
@@ -236,7 +237,7 @@ func (s *Server) addEditorOverlayFile(files map[string]string, filePath string, 
 	filePath = tspath.NormalizePath(filePath)
 	// Use one overlay key for drive aliases, so the selected target's later
 	// write replaces any competing editor content for its physical file.
-	files[utils.NormalizeAbsoluteDrive(filePath)] = content
+	files[hostfs.NormalizeAbsoluteDrive(filePath)] = content
 	caseSensitive := true
 	if s.fs != nil {
 		caseSensitive = s.fs.CaseSensitivity().IsCaseSensitive()
@@ -245,7 +246,7 @@ func (s *Server) addEditorOverlayFile(files map[string]string, filePath string, 
 		return lspLexicalPathID(filePath, caseSensitive)
 	}
 	if realPath := config.FreezeFileIdentity(filePath, s.fs).CanonicalPath; realPath != "" {
-		files[utils.NormalizeAbsoluteDrive(realPath)] = content
+		files[hostfs.NormalizeAbsoluteDrive(realPath)] = content
 		return lspLexicalPathID(realPath, caseSensitive)
 	}
 	return lspLexicalPathID(filePath, caseSensitive)

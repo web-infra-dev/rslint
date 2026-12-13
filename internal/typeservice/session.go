@@ -18,7 +18,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/program"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 var nextGeneration atomic.Uint32
@@ -252,7 +252,7 @@ func (d *syntaxSessionData) lookup(name string) *syntaxSourceEntry {
 	if canonical, ok := d.byKey[tspath.NormalizePath(name)]; ok {
 		return d.files[canonical]
 	}
-	if canonical, ok := d.byKey[utils.PathKey(name, d.currentDirectory, d.caseSensitivity).AsString()]; ok {
+	if canonical, ok := d.byKey[hostfs.PathKey(name, d.currentDirectory, d.caseSensitivity).AsString()]; ok {
 		return d.files[canonical]
 	}
 	return nil
@@ -364,7 +364,7 @@ func newSession(ctx context.Context, p *program.Program, eligible []*ast.SourceF
 			if pathKey := string(f.PathKey()); pathKey != "" {
 				data.byKey[pathKey] = fileName
 			}
-			data.byKey[utils.PathKey(fileName, currentDir, caseSensitivity).AsString()] = fileName
+			data.byKey[hostfs.PathKey(fileName, currentDir, caseSensitivity).AsString()] = fileName
 		}
 		slices.Sort(data.order)
 		if err := ctx.Err(); err != nil {
@@ -436,8 +436,8 @@ func (s *Session) extraSource(name string) *ast.SourceFile {
 		return f
 	}
 	if s.program != nil {
-		cs := utils.VFSCaseSensitivity(s.program.FS())
-		if path := utils.PathKey(name, s.program.CurrentDirectory(), cs).AsString(); path != "" {
+		cs := hostfs.VFSCaseSensitivity(s.program.FS())
+		if path := hostfs.PathKey(name, s.program.CurrentDirectory(), cs).AsString(); path != "" {
 			return s.extraSources[path]
 		}
 	}

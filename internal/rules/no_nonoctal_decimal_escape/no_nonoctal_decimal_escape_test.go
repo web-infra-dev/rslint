@@ -22,7 +22,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/testutil"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 // TestScanDecimalEscapes locks in the byte-level scanner used by the rule.
@@ -1313,8 +1313,8 @@ func runRuleLeniently(t *testing.T, code string, tsx bool) []rule.RuleDiagnostic
 		t.Fatalf("write fixture: %v", err)
 	}
 	fs := bundled.WrapFS(cachedvfs.From(osvfs.FS()))
-	host := utils.CreateCompilerHost(tmpDir, fs)
-	program, err := utils.CreateProgramFromOptionsLenient(true, &core.CompilerOptions{
+	host := hostfs.CreateCompilerHost(tmpDir, fs)
+	program, err := hostfs.CreateProgramFromOptionsLenient(true, &core.CompilerOptions{
 		Target:       core.ScriptTargetESNext,
 		Module:       core.ModuleKindESNext,
 		SkipLibCheck: core.TSTrue,

@@ -11,7 +11,7 @@ import (
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestNoUnnecessarySpliceExtras(t *testing.T) {
@@ -109,9 +109,9 @@ array.splice(array.length, 0, (0, [options.index]));
 function custom(x) { x.splice(); }`
 	root := fixtures.GetRootDir()
 	filename := tspath.ResolvePath(root.Dir, "input.js")
-	fs := utils.NewOverlayVFS(root.FS, map[string]string{filename: code})
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{filename: code})
 	sourceProgram, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
-		Host:            utils.CreateCompilerHost(root.Dir, fs),
+		Host:            hostfs.CreateCompilerHost(root.Dir, fs),
 		RootFileNames:   []string{filename},
 		CompilerOptions: lintprogram.SourceOnlyCompilerOptions(),
 	})

@@ -12,7 +12,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/testutil"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 // Expected diagnostics were checked against eslint-plugin-n v18.3.0 with
@@ -122,12 +122,12 @@ func TestNoTopLevelAwaitPathCasing(t *testing.T) {
 	}
 	// Model both spellings in the overlay, and share the resolver's package cache
 	// as an insensitive filesystem does. The first source primes that cache.
-	fs := caseInsensitiveFS{utils.NewOverlayVFS(root.FS, map[string]string{
+	fs := caseInsensitiveFS{hostfs.NewOverlayVFS(root.FS, map[string]string{
 		first: "await load();", second: "await load();",
 		tspath.ResolvePath(root.Dir, "FILES/package.json"): metadata,
 	})}
 	p, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
-		RootFileNames: []string{first, second}, Host: utils.CreateCompilerHost(root.Dir, fs),
+		RootFileNames: []string{first, second}, Host: hostfs.CreateCompilerHost(root.Dir, fs),
 		CompilerOptions: &core.CompilerOptions{AllowJs: core.TSTrue, NoLib: core.TSTrue}, SingleThreaded: true,
 	})
 	if err != nil {

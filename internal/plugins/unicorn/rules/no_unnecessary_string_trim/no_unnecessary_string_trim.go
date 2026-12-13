@@ -8,6 +8,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
 const messageID = "no-unnecessary-string-trim"
@@ -37,7 +38,7 @@ var NoUnnecessaryStringTrimRule = rule.Rule{
 			Methods: []string{"startsWith", "endsWith"}, MaximumArguments: &one, RejectSpreadElement: true,
 		}
 		trimOptions := unicornutil.DotMethodCallOptions{Method: "trim", ArgumentsLength: &zero}
-		var evaluator *utils.StaticStringEvaluator
+		var evaluator *staticeval.StaticStringEvaluator
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
 				search, ok := unicornutil.MatchDotMethodCall(node, searchOptions)
@@ -53,9 +54,9 @@ var NoUnnecessaryStringTrimRule = rule.Rule{
 					return
 				}
 
-				getEvaluator := func() *utils.StaticStringEvaluator {
+				getEvaluator := func() *staticeval.StaticStringEvaluator {
 					if evaluator == nil {
-						evaluator = utils.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
+						evaluator = staticeval.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
 						evaluator.GlobalAccess = ctx.Globals.Access
 					}
 					return evaluator
@@ -87,9 +88,9 @@ var NoUnnecessaryStringTrimRule = rule.Rule{
 	},
 }
 
-func staticSearchString(evaluator *utils.StaticStringEvaluator, node *ast.Node) (string, bool) {
+func staticSearchString(evaluator *staticeval.StaticStringEvaluator, node *ast.Node) (string, bool) {
 	value, known := evaluator.EvalValueIfNoSideEffects(node)
-	if !known || !utils.IsPrimitiveStaticValue(value) {
+	if !known || !staticeval.IsPrimitiveStaticValue(value) {
 		return "", false
 	}
 	if text, ok := value.(string); ok {
@@ -98,7 +99,7 @@ func staticSearchString(evaluator *utils.StaticStringEvaluator, node *ast.Node) 
 	return evaluator.EvalToString(node)
 }
 
-func isStaticNonString(file *ast.SourceFile, evaluator *utils.StaticStringEvaluator, node *ast.Node) bool {
+func isStaticNonString(file *ast.SourceFile, evaluator *staticeval.StaticStringEvaluator, node *ast.Node) bool {
 	// A direct const initializer can prove the receiver is an object even
 	// when evaluating the initializer would have side effects.
 	if initializer, ok := evaluator.ResolveIdentifierInitializer(node); ok &&

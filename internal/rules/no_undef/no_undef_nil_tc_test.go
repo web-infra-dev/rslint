@@ -11,6 +11,7 @@ import (
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 // TestNoUndefRuleTypeCheckerInvariant is the regression barrier against the
@@ -40,13 +41,13 @@ myOffGlobal;
 var myOffLocal = 1; myOffLocal;
 undeclaredName123;
 `
-	fs := utils.NewOverlayVFS(root.FS, map[string]string{
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{
 		filePath:      code,
 		crossFilePath: "var crossFileGlobal123 = 1; interface crossFileType123 {}",
 		ambientPath:   "declare var externalAmbientGlobal123: string; interface externalAmbientType123 {}",
 	})
-	program, err := utils.CreateProgram(
-		true, fs, root.Dir, "tsconfig.json", utils.CreateCompilerHost(root.Dir, fs),
+	program, err := hostfs.CreateProgram(
+		true, fs, root.Dir, "tsconfig.json", hostfs.CreateCompilerHost(root.Dir, fs),
 	)
 	if err != nil {
 		t.Fatalf("CreateProgram: %v", err)

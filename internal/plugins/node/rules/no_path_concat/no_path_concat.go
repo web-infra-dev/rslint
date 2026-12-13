@@ -9,6 +9,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/node/nodeutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
 // https://github.com/eslint-community/eslint-plugin-n/blob/v18.3.0/lib/rules/no-path-concat.js
@@ -26,7 +27,7 @@ var NoPathConcatRule = rule.Rule{
 			modified   bool
 		}
 		var separators map[*ast.Node]bool
-		var evaluator *utils.StaticStringEvaluator
+		var evaluator *staticeval.StaticStringEvaluator
 		var startsWithSeparator func(*ast.Node) bool
 
 		templateElementStartsWithSeparator := func(literal, nextExpression *ast.Node) bool {
@@ -75,7 +76,7 @@ var NoPathConcatRule = rule.Rule{
 				}
 			}
 			if evaluator == nil {
-				evaluator = utils.NewStaticStringEvaluatorWithReferenceResolver(nil, ctx.SourceFile, ctx.Refs)
+				evaluator = staticeval.NewStaticStringEvaluatorWithReferenceResolver(nil, ctx.SourceFile, ctx.Refs)
 			}
 			// Reuse the shared static evaluator; uncommon calls such as
 			// String.fromCodePoint remain unknown (see Differences from upstream).

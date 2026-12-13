@@ -10,7 +10,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/no_anonymous_default_export"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/testutil/embedfs"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestNoAnonymousDefaultExportUpstream(t *testing.T) {
@@ -232,7 +232,7 @@ func filenameTestRoot() embedfs.Root {
 	root := fixtures.GetRootDir()
 	// TypeScript's default wildcard excludes dotfiles. Explicit inclusion keeps
 	// upstream's no-suggestion case in the normal rule tester.
-	root.FS = utils.NewOverlayVFS(root.FS, map[string]string{
+	root.FS = hostfs.NewOverlayVFS(root.FS, map[string]string{
 		tspath.ResolvePath(root.Dir, "filename-tests.json"): `{"extends":"./tsconfig.json","include":["**/*","/path/to/.foo.js","/path/to/.hidden.js"]}`,
 	})
 	return root

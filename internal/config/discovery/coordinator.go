@@ -8,7 +8,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	rslintconfig "github.com/web-infra-dev/rslint/internal/config"
 	"github.com/web-infra-dev/rslint/internal/config/gitignore"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 type discoveryCoordinator struct {
@@ -146,7 +146,7 @@ func (coordinator *discoveryCoordinator) build() (*ConfigCatalog, error) {
 		if boundedDirectoryWalk && targetsByRoot[directory] == nil && !coordinator.recursiveDirectory(directory) {
 			continue
 		}
-		useCaseSensitive := utils.VFSCaseSensitive(coordinator.fs)
+		useCaseSensitive := hostfs.VFSCaseSensitive(coordinator.fs)
 		defaultExcluded := isDefaultDiscoveryExcluded(directory, cwd, useCaseSensitive)
 		ancestryOnly := defaultExcluded
 		searchDirectory := directory
@@ -186,7 +186,7 @@ func (coordinator *discoveryCoordinator) build() (*ConfigCatalog, error) {
 			continue
 		}
 		fileDirectory := tspath.GetDirectoryPath(file.Path)
-		defaultExcluded := isDefaultDiscoveryExcluded(file.Path, cwd, utils.VFSCaseSensitive(coordinator.fs))
+		defaultExcluded := isDefaultDiscoveryExcluded(file.Path, cwd, hostfs.VFSCaseSensitive(coordinator.fs))
 		seed := &discoverySeed{
 			path:         file.Path,
 			searchDir:    fileDirectory,
@@ -297,7 +297,7 @@ func (coordinator *discoveryCoordinator) adoptCandidate(state *configLoadState, 
 }
 
 func (coordinator *discoveryCoordinator) catalog() (*ConfigCatalog, error) {
-	configs, scopes, effectiveIDs, err := coordinator.draft.finalize(coordinator.physicalDirectory, utils.VFSCaseSensitive(coordinator.fs))
+	configs, scopes, effectiveIDs, err := coordinator.draft.finalize(coordinator.physicalDirectory, hostfs.VFSCaseSensitive(coordinator.fs))
 	if err != nil {
 		return nil, err
 	}

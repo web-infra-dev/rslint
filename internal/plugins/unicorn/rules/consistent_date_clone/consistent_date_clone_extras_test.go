@@ -16,7 +16,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestConsistentDateCloneExtras(t *testing.T) {
@@ -241,9 +241,9 @@ func createConsistentDateCloneProgram(t testing.TB, fileName, source string) (*c
 	t.Helper()
 	rootDir := fixtures.GetRootDir()
 	filePath := tspath.ResolvePath(rootDir.Dir, fileName)
-	fs := utils.NewOverlayVFS(rootDir.FS, map[string]string{filePath: source})
-	host := utils.CreateCompilerHost(rootDir.Dir, fs)
-	compilerProgram, err := utils.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", host)
+	fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{filePath: source})
+	host := hostfs.CreateCompilerHost(rootDir.Dir, fs)
+	compilerProgram, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", host)
 	if err != nil {
 		t.Fatalf("failed to create program: %v", err)
 	}

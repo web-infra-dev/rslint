@@ -12,7 +12,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
-	rslint_utils "github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestCachedByEnvironmentSharesFilesAndSeparatesInputs(t *testing.T) {
@@ -186,9 +186,9 @@ func programCacheTestProgram(t *testing.T) *compiler.Program {
 		"/program-cache-fixture/file.ts":       `import "./dependency"; export const value = 1;`,
 		"/program-cache-fixture/dependency.ts": "export const dependency = 1;\n",
 	}
-	fs := rslint_utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), files)
-	host := rslint_utils.CreateCompilerHost("/", fs)
-	raw, err := rslint_utils.CreateProgramFromOptions(true, &core.CompilerOptions{}, []string{"/program-cache-fixture/file.ts"}, host)
+	fs := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), files)
+	host := hostfs.CreateCompilerHost("/", fs)
+	raw, err := hostfs.CreateProgramFromOptions(true, &core.CompilerOptions{}, []string{"/program-cache-fixture/file.ts"}, host)
 	if err != nil {
 		t.Fatalf("CreateProgramFromOptions: %v", err)
 	}

@@ -8,7 +8,7 @@ import (
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 	"github.com/web-infra-dev/rslint/internal/utils/npmsemver"
 )
 
@@ -42,7 +42,7 @@ func TestConfiguredNodeVersion(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			root := packageRoot(t)
-			root.FS = utils.NewOverlayVFS(root.FS, map[string]string{
+			root.FS = hostfs.NewOverlayVFS(root.FS, map[string]string{
 				tspath.ResolvePath(root.Dir, "package.json"): test.metadata,
 			})
 			program, file, err := rule_tester.NewProgramHelper(root).CreateTestProgram(`import "fs";`, "nested/input.js", "tsconfig.json")

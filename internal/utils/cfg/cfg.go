@@ -29,7 +29,7 @@ import (
 	"iter"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
 // Block is one basic block: the events its consumer recorded, in evaluation
@@ -168,7 +168,7 @@ type tryFrame[E any] struct {
 	returnEntry  *Block[E]
 	thrownForked bool
 	thrownAny    bool
-	catchBinding utils.BindingFacts
+	catchBinding staticeval.BindingFacts
 	catchName    *ast.Node
 	implicit     *Block[E]
 	pendingJumps []pendingJump[E]
@@ -301,7 +301,7 @@ type DataflowOptions struct {
 	Emit                          EmitOptions
 	SafeGlobalRead                func(*ast.Node) bool
 	SafeCatchRead, SafeCatchWrite func(*ast.Node) bool
-	Values                        *utils.StaticStringEvaluator
+	Values                        *staticeval.StaticStringEvaluator
 }
 
 // DataflowGraph keeps separate continuations for all exits through a
@@ -650,7 +650,7 @@ func (b *Builder[E]) firstThrowableFork() {
 		return
 	}
 	f.thrownAny = true
-	f.catchBinding = utils.BindingFacts{}
+	f.catchBinding = staticeval.BindingFacts{}
 	b.link(b.cur, target)
 	next := b.newBlock()
 	b.link(b.cur, next)

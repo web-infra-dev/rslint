@@ -5,11 +5,12 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/cfg"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
 type exitAnalysis struct {
 	ctx    *rule.RuleContext
-	values *utils.StaticStringEvaluator
+	values *staticeval.StaticStringEvaluator
 }
 
 func (a *exitAnalysis) analyze(root *ast.Node) map[*ast.Node]bool {
@@ -52,9 +53,9 @@ func (a *exitAnalysis) analyze(root *ast.Node) map[*ast.Node]bool {
 	return exits
 }
 
-func (a *exitAnalysis) evaluator() *utils.StaticStringEvaluator {
+func (a *exitAnalysis) evaluator() *staticeval.StaticStringEvaluator {
 	if a.values == nil {
-		a.values = utils.NewStaticStringEvaluatorWithReferenceResolver(nil, a.ctx.SourceFile, a.ctx.Refs)
+		a.values = staticeval.NewStaticStringEvaluatorWithReferenceResolver(nil, a.ctx.SourceFile, a.ctx.Refs)
 		a.values.GlobalAccess = a.ctx.Globals.Access
 	}
 	return a.values

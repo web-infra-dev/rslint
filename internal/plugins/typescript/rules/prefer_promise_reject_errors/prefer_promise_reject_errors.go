@@ -7,6 +7,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/typeutil"
 )
 
 //go:embed prefer_promise_reject_errors.schema.json
@@ -62,7 +63,7 @@ var PreferPromiseRejectErrorsRule = rule.CreateRule(rule.Rule{
 					return
 				}
 
-				if utils.IsErrorLike(ctx.Program(), ctx.TypeChecker, t) || utils.IsReadonlyErrorLike(ctx.Program(), ctx.TypeChecker, t) {
+				if typeutil.IsErrorLike(ctx.Program(), ctx.TypeChecker, t) || typeutil.IsReadonlyErrorLike(ctx.Program(), ctx.TypeChecker, t) {
 					return
 				}
 			} else if opts.AllowEmptyReject {
@@ -73,7 +74,7 @@ var PreferPromiseRejectErrorsRule = rule.CreateRule(rule.Rule{
 
 		typeAtLocationIsLikePromise := func(node *ast.Node) bool {
 			t := ctx.TypeChecker.GetTypeAtLocation(node)
-			return (utils.IsPromiseConstructorLike(ctx.Program(), ctx.TypeChecker, t) || utils.IsPromiseLike(ctx.Program(), ctx.TypeChecker, t))
+			return (typeutil.IsPromiseConstructorLike(ctx.Program(), ctx.TypeChecker, t) || typeutil.IsPromiseLike(ctx.Program(), ctx.TypeChecker, t))
 		}
 
 		return rule.RuleListeners{
@@ -138,7 +139,7 @@ var PreferPromiseRejectErrorsRule = rule.CreateRule(rule.Rule{
 						return
 					}
 
-					if !utils.IsPromiseConstructorLike(ctx.Program(), ctx.TypeChecker, ctx.TypeChecker.GetTypeAtLocation(parentNode.Expression())) {
+					if !typeutil.IsPromiseConstructorLike(ctx.Program(), ctx.TypeChecker, ctx.TypeChecker.GetTypeAtLocation(parentNode.Expression())) {
 						return
 					}
 

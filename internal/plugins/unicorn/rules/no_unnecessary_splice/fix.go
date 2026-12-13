@@ -10,9 +10,10 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/unicornutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
-func spliceFixes(ctx rule.RuleContext, call unicornutil.DotMethodCall, replacement string, effects *utils.StaticStringEvaluator) []rule.RuleFix {
+func spliceFixes(ctx rule.RuleContext, call unicornutil.DotMethodCall, replacement string, effects *staticeval.StaticStringEvaluator) []rule.RuleFix {
 	if replacement == "no-op" {
 		return removeNoOp(ctx, call, effects)
 	}
@@ -56,7 +57,7 @@ func spliceFixes(ctx rule.RuleContext, call unicornutil.DotMethodCall, replaceme
 	return []rule.RuleFix{rule.RuleFixReplaceRange(span, utils.SafeReplacementText(source, call.Call, text))}
 }
 
-func removeNoOp(ctx rule.RuleContext, call unicornutil.DotMethodCall, effects *utils.StaticStringEvaluator) []rule.RuleFix {
+func removeNoOp(ctx rule.RuleContext, call unicornutil.DotMethodCall, effects *staticeval.StaticStringEvaluator) []rule.RuleFix {
 	statement := utils.ESTreeParent(call.Call)
 	if !ast.IsExpressionStatement(statement) {
 		return nil
@@ -104,7 +105,7 @@ func precedesDirective(statement *ast.Node) bool {
 
 // Objects can run conversion methods and BigInt or Symbol indices throw.
 // Only remove a call when the index can be converted without those effects.
-func hasSafeIndexConversion(effects *utils.StaticStringEvaluator, node *ast.Node) bool {
+func hasSafeIndexConversion(effects *staticeval.StaticStringEvaluator, node *ast.Node) bool {
 	node = ast.SkipOuterExpressions(node, expressionWrappers)
 	switch node.Kind {
 	case ast.KindNumericLiteral, ast.KindStringLiteral, ast.KindNoSubstitutionTemplateLiteral,
@@ -129,13 +130,13 @@ func hasSafeIndexConversion(effects *utils.StaticStringEvaluator, node *ast.Node
 	return false
 }
 
-func hasSpliceSideEffect(ctx rule.RuleContext, effects *utils.StaticStringEvaluator, node *ast.Node) bool {
+func hasSpliceSideEffect(ctx rule.RuleContext, effects *staticeval.StaticStringEvaluator, node *ast.Node) bool {
 	return effects.HasSideEffect(node, false) || hasImplicitSpliceEffect(ctx, effects, node)
 }
 
 // HasSideEffect handles explicit evaluation. Check getter reads and iterator
 // execution as well, since either can mutate the array during argument evaluation.
-func hasImplicitSpliceEffect(ctx rule.RuleContext, effects *utils.StaticStringEvaluator, node *ast.Node) bool {
+func hasImplicitSpliceEffect(ctx rule.RuleContext, effects *staticeval.StaticStringEvaluator, node *ast.Node) bool {
 	if node == nil || ast.IsPartOfTypeNode(node) {
 		return false
 	}
@@ -168,7 +169,7 @@ func hasImplicitSpliceEffect(ctx rule.RuleContext, effects *utils.StaticStringEv
 	return node.ForEachChild(func(child *ast.Node) bool { return hasImplicitSpliceEffect(ctx, effects, child) })
 }
 
-func readsKnownGetter(ctx rule.RuleContext, effects *utils.StaticStringEvaluator, node *ast.Node) bool {
+func readsKnownGetter(ctx rule.RuleContext, effects *staticeval.StaticStringEvaluator, node *ast.Node) bool {
 	if ctx.TypeChecker == nil {
 		return readsObjectLiteralGetter(effects, node)
 	}
@@ -185,7 +186,7 @@ func readsKnownGetter(ctx rule.RuleContext, effects *utils.StaticStringEvaluator
 	return unicornutil.AccessHasGetter(ctx.TypeChecker, node)
 }
 
-func readsObjectLiteralGetter(effects *utils.StaticStringEvaluator, access *ast.Node) bool {
+func readsObjectLiteralGetter(effects *staticeval.StaticStringEvaluator, access *ast.Node) bool {
 	object := ast.SkipOuterExpressions(access.Expression(), expressionWrappers)
 	if initializer, ok := effects.ResolveIdentifierInitializer(object); ok {
 		object = ast.SkipOuterExpressions(initializer, expressionWrappers)

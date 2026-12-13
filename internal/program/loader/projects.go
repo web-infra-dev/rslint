@@ -13,7 +13,7 @@ import (
 	rslintconfig "github.com/web-infra-dev/rslint/internal/config"
 	"github.com/web-infra-dev/rslint/internal/config/target"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 type configOrders map[string]int
@@ -449,7 +449,7 @@ func (s *Session) BuildProjects(request ProjectBuildRequest) (ProjectSet, error)
 }
 
 func validateProjectSource(program *compiler.Program, fsys vfs.FS, file target.File) error {
-	if utils.NewProgramSourceLookup(program, fsys).SourceFileForTarget(file.Path, file.CanonicalPath) == nil {
+	if hostfs.NewProgramSourceLookup(program, fsys).SourceFileForTarget(file.Path, file.CanonicalPath) == nil {
 		return fmt.Errorf("project root %q from %q was absent from its TypeScript Program", file.Path, program.CommandLine().ConfigName())
 	}
 	return nil

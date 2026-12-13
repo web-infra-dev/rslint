@@ -22,7 +22,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/config/target"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rules"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 const (
@@ -584,7 +584,7 @@ func lspTryRootedFilePath(filePath string) (tspath.RootedFilePath, bool) {
 }
 
 func lspLexicalPathID(filePath string, caseSensitive bool) string {
-	return string(utils.PathKey(filePath, "", utils.CaseSensitivityFromBool(caseSensitive)))
+	return string(hostfs.PathKey(filePath, "", hostfs.CaseSensitivityFromBool(caseSensitive)))
 }
 
 func (s *Server) abortFailedConfigRefresh(
@@ -799,7 +799,7 @@ func unavailableConfigBoundaryDirectories(fsys vfs.FS, catalog *discovery.Config
 		covered := false
 		for _, boundary := range boundaries {
 			if pathStringsEqual(candidate, boundary, caseSensitive) ||
-				tspath.StartsWithDirectory(candidate, boundary, utils.CaseSensitivityFromBool(caseSensitive)) {
+				tspath.StartsWithDirectory(candidate, boundary, hostfs.CaseSensitivityFromBool(caseSensitive)) {
 				covered = true
 				break
 			}
@@ -819,7 +819,7 @@ func hasUsableLexicalConfigAncestor(
 	for configDir := range configs {
 		configDir = tspath.NormalizePath(configDir)
 		if pathStringsEqual(directory, configDir, caseSensitive) ||
-			tspath.StartsWithDirectory(directory, configDir, utils.CaseSensitivityFromBool(caseSensitive)) {
+			tspath.StartsWithDirectory(directory, configDir, hostfs.CaseSensitivityFromBool(caseSensitive)) {
 			return true
 		}
 	}

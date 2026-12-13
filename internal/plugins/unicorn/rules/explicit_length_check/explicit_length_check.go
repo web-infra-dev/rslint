@@ -10,6 +10,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/unicornutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
 //go:embed explicit_length_check.schema.json
@@ -25,7 +26,7 @@ var ExplicitLengthCheckRule = rule.Rule{
 				nonZeroOperator = ast.KindExclamationEqualsEqualsToken
 			}
 		}
-		var evaluator *utils.StaticStringEvaluator
+		var evaluator *staticeval.StaticStringEvaluator
 		var unsafeObjects map[*ast.Node]bool
 		return rule.RuleListeners{
 			ast.KindPropertyAccessExpression: func(length *ast.Node) {
@@ -62,7 +63,7 @@ var ExplicitLengthCheckRule = rule.Rule{
 					return
 				}
 				if evaluator == nil {
-					evaluator = utils.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
+					evaluator = staticeval.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
 					evaluator.GlobalAccess = ctx.Globals.Access
 					unsafeObjects = make(map[*ast.Node]bool)
 				}
@@ -118,7 +119,7 @@ var ExplicitLengthCheckRule = rule.Rule{
 	},
 }
 
-func shouldSkipLengthCheck(ctx rule.RuleContext, evaluator *utils.StaticStringEvaluator, unsafeObjects map[*ast.Node]bool, member *ast.Node) bool {
+func shouldSkipLengthCheck(ctx rule.RuleContext, evaluator *staticeval.StaticStringEvaluator, unsafeObjects map[*ast.Node]bool, member *ast.Node) bool {
 	object := utils.SkipAssertionsAndParens(member.Expression())
 	if ast.IsIdentifier(object) {
 		initializer, known := evaluator.ResolveIdentifierInitializer(object)

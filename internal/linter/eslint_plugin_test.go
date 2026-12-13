@@ -26,7 +26,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func pluginRule(name string, opts []any, sev rule.DiagnosticSeverity) rule.ConfiguredRule {
@@ -2242,14 +2242,14 @@ func TestBindPluginTypeServicesProjectsScope(t *testing.T) {
 	t.Run("programmatic typed TSX clears syntax-only Fragment fallback and honors NoLib", func(t *testing.T) {
 		const root = "/programmatic-jsx"
 		tsxPath := tspath.ResolvePath(root, "view.tsx")
-		fs := utils.NewOverlayVFS(osvfs.FS(), map[string]string{
+		fs := hostfs.NewOverlayVFS(osvfs.FS(), map[string]string{
 			tsxPath: "export const v = <></>;\n",
 		})
-		rawProgrammatic, err := utils.CreateProgramFromOptions(
+		rawProgrammatic, err := hostfs.CreateProgramFromOptions(
 			true,
 			&core.CompilerOptions{Jsx: core.JsxEmitReact, NoLib: core.TSTrue},
 			[]string{tsxPath},
-			utils.CreateCompilerHost(root, fs),
+			hostfs.CreateCompilerHost(root, fs),
 		)
 		if err != nil {
 			t.Fatalf("CreateProgramFromOptions: %v", err)

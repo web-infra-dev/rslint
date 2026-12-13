@@ -13,7 +13,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/cachedvfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	"github.com/web-infra-dev/rslint/internal/rule"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 // --- helpers ---
@@ -34,8 +34,8 @@ func writeTestFiles(t *testing.T, dir string, files map[string]string) {
 func programFromTsconfig(t *testing.T, dir, tsconfig string) *compiler.Program {
 	t.Helper()
 	fs := bundled.WrapFS(cachedvfs.From(osvfs.FS()))
-	host := utils.CreateCompilerHost(dir, fs)
-	prog, err := utils.CreateProgram(true, fs, dir, tsconfig, host)
+	host := hostfs.CreateCompilerHost(dir, fs)
+	prog, err := hostfs.CreateProgram(true, fs, dir, tsconfig, host)
 	if err != nil {
 		t.Fatalf("CreateProgram(%s): %v", tsconfig, err)
 	}
@@ -45,8 +45,8 @@ func programFromTsconfig(t *testing.T, dir, tsconfig string) *compiler.Program {
 func gapProgram(t *testing.T, dir string, rootFiles []string) *compiler.Program {
 	t.Helper()
 	fs := bundled.WrapFS(cachedvfs.From(osvfs.FS()))
-	host := utils.CreateCompilerHost(dir, fs)
-	prog, err := utils.CreateProgramFromOptionsLenient(true, &core.CompilerOptions{
+	host := hostfs.CreateCompilerHost(dir, fs)
+	prog, err := hostfs.CreateProgramFromOptionsLenient(true, &core.CompilerOptions{
 		Target: core.ScriptTargetESNext,
 		Module: core.ModuleKindESNext,
 	}, rootFiles, host)

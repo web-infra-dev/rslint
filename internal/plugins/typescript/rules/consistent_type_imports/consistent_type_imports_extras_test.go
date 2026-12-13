@@ -12,7 +12,7 @@ import (
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 // TestConsistentTypeImportsExtras locks in branches and edge shapes that the
@@ -29,7 +29,7 @@ func TestConsistentTypeImportsExtras(t *testing.T) {
 		customFactoryNoFragConfig  = "tsconfig.custom-factory-no-frag.json"
 		reactVerbatimConfig        = "tsconfig.react-verbatim.json"
 	)
-	root.FS = utils.NewOverlayVFS(root.FS, map[string]string{
+	root.FS = hostfs.NewOverlayVFS(root.FS, map[string]string{
 		tspath.ResolvePath(root.Dir, reactJSXDevConfig): `{
   "compilerOptions": { "jsx": "react-jsxdev", "target": "esnext", "module": "esnext", "strict": true, "noLib": true }
 }`,
@@ -436,10 +436,10 @@ func TestConsistentTypeImportsSyntaxOnlyReactSettings(t *testing.T) {
 	rootDir := "/virtual-consistent-type-imports-syntax-only"
 	fileName := tspath.ResolvePath(rootDir, "app.tsx")
 	code := "import * as React from './factory.js';\nexport type Factory = typeof React;\nexport const view = <box />;\n"
-	fs := utils.NewOverlayVFS(osvfs.FS(), map[string]string{fileName: code})
+	fs := hostfs.NewOverlayVFS(osvfs.FS(), map[string]string{fileName: code})
 	prog, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
 		RootFileNames:   []string{fileName},
-		Host:            utils.CreateCompilerHost(rootDir, fs),
+		Host:            hostfs.CreateCompilerHost(rootDir, fs),
 		CompilerOptions: lintprogram.SourceOnlyCompilerOptions(),
 		SingleThreaded:  true,
 	})

@@ -29,6 +29,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rules"
 	"github.com/web-infra-dev/rslint/internal/testutil/txtarfs"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 // newTestServer creates a minimal Server for handler unit tests.
@@ -1985,8 +1986,8 @@ func TestLSPActiveRulesForFile_RespectsFiles(t *testing.T) {
 	}
 
 	fs := bundled.WrapFS(cachedvfs.From(osvfs.FS()))
-	host := utils.CreateCompilerHost(dir, fs)
-	program, err := utils.CreateProgramFromOptionsLenient(true, &core.CompilerOptions{
+	host := hostfs.CreateCompilerHost(dir, fs)
+	program, err := hostfs.CreateProgramFromOptionsLenient(true, &core.CompilerOptions{
 		Target:  core.ScriptTargetESNext,
 		Module:  core.ModuleKindESNext,
 		AllowJs: core.TSTrue,
@@ -2086,10 +2087,10 @@ func TestSourceFileForPath_RejectsCaseFoldedDifferentFile(t *testing.T) {
 			lower: "export const lower = 2;\n",
 		},
 	}
-	program, err := utils.CreateProgramFromOptionsLenient(true, &core.CompilerOptions{
+	program, err := hostfs.CreateProgramFromOptionsLenient(true, &core.CompilerOptions{
 		NoLib:     core.TSTrue,
 		NoResolve: core.TSTrue,
-	}, []string{upper}, utils.CreateCompilerHost("/repo", fsys))
+	}, []string{upper}, hostfs.CreateCompilerHost("/repo", fsys))
 	if err != nil {
 		t.Fatalf("CreateProgramFromOptionsLenient: %v", err)
 	}
@@ -2116,10 +2117,10 @@ func TestSourceFileForPath_FindsProgramFileSymlinkFromRealTarget(t *testing.T) {
 	fsys := bundled.WrapFS(cachedvfs.From(osvfs.FS()))
 	linkedPath = tspath.NormalizePath(linkedPath)
 	realTarget = tspath.NormalizePath(realTarget)
-	program, err := utils.CreateProgramFromOptionsLenient(true, &core.CompilerOptions{
+	program, err := hostfs.CreateProgramFromOptionsLenient(true, &core.CompilerOptions{
 		NoLib:     core.TSTrue,
 		NoResolve: core.TSTrue,
-	}, []string{linkedPath}, utils.CreateCompilerHost(repoDir, fsys))
+	}, []string{linkedPath}, hostfs.CreateCompilerHost(repoDir, fsys))
 	if err != nil {
 		t.Fatalf("CreateProgramFromOptionsLenient: %v", err)
 	}
@@ -2430,7 +2431,7 @@ func TestRunConfiguredLintForContent_OverlaysLexicalTargetIntoDefaultExcludedRea
 					files[drive+strings.TrimPrefix(realFile, "C:")] = diskContent
 					files[drive+strings.TrimPrefix(tsConfigPath, "C:")] = tsConfigContent
 				}
-				baseFS = &exactCaseLSPProgramFS{FS: utils.NewOverlayVFS(&mockFS{}, files), files: files}
+				baseFS = &exactCaseLSPProgramFS{FS: hostfs.NewOverlayVFS(&mockFS{}, files), files: files}
 			} else {
 				if err := os.MkdirAll(tspath.GetDirectoryPath(realFile), 0o755); err != nil {
 					t.Fatal(err)
@@ -2949,7 +2950,7 @@ func TestRunLint_IgnoredFileShortCircuits(t *testing.T) {
 			if projectRequests != 1 || len(diags) != 1 || diags[0].RuleName != "no-debugger" {
 				t.Fatalf("non-ignored file requested projects %d times and produced diagnostics: %+v", projectRequests, diags)
 			}
-			if utils.PathKey(diags[0].FilePath, "", cs) != utils.PathKey(filePath, "", cs) {
+			if hostfs.PathKey(diags[0].FilePath, "", cs) != hostfs.PathKey(filePath, "", cs) {
 				t.Fatalf("diagnostic path = %q, want %q", diags[0].FilePath, filePath)
 			}
 		})

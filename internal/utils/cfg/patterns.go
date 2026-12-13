@@ -4,7 +4,7 @@ import (
 	"slices"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
 // An assignment keeps its evaluated reference across the RHS or a
@@ -134,32 +134,32 @@ func nestedBinding(element *ast.Node) bool {
 // Check the receiver separately from keys, defaults and assignment targets,
 // which patternBind evaluates in order. Branch and liveness analyses also
 // allow downlevel helpers and patched iterators to throw.
-func (b *Builder[E]) bindingFacts(target *ast.Node, value expressionValue, source *ast.Node, forOf bool) utils.BindingFacts {
+func (b *Builder[E]) bindingFacts(target *ast.Node, value expressionValue, source *ast.Node, forOf bool) staticeval.BindingFacts {
 	pattern := ast.SkipOuterExpressions(target, ast.OEKAll)
 	if emptyObjectPattern(pattern) {
-		return utils.BindingFacts{Safe: value&nullishValue == 0}
+		return staticeval.BindingFacts{Safe: value&nullishValue == 0}
 	}
 	if b.branches != nil || b.catchFinally != nil {
-		return utils.BindingFacts{}
+		return staticeval.BindingFacts{}
 	}
 	if ast.IsObjectBindingPattern(pattern) && len(pattern.Elements()) == 1 &&
 		pattern.Elements()[0].AsBindingElement().DotDotDotToken != nil {
-		return utils.BindingFacts{Safe: value&(nullishValue|ownAccessors) == 0}
+		return staticeval.BindingFacts{Safe: value&(nullishValue|ownAccessors) == 0}
 	}
 	simple := b.intrinsicIterable(value) && !slices.ContainsFunc(ast.GetElementsOfBindingOrAssignmentPattern(pattern), nestedBinding)
 	if source == nil || b.safeRead == nil && b.openCatches == 0 || simple && b.dataflow == nil {
-		return utils.BindingFacts{Safe: simple}
+		return staticeval.BindingFacts{Safe: simple}
 	}
-	var evaluator *utils.StaticStringEvaluator
+	var evaluator *staticeval.StaticStringEvaluator
 	if b.dataflow != nil {
 		// Dynamic scope can replace a key or initializer. Never prune
 		// a default with a less restrictive evaluator.
 		if b.withDepth != 0 || b.dataflow.Values == nil {
-			return utils.BindingFacts{}
+			return staticeval.BindingFacts{}
 		}
 		evaluator = b.dataflow.Values
 	} else {
-		evaluator = utils.NewStaticStringEvaluatorWithoutScope()
+		evaluator = staticeval.NewStaticStringEvaluatorWithoutScope()
 	}
 	facts := evaluator.EvalBinding(pattern, source, forOf)
 	// A built-in iterator only proves array binding safe. Object
@@ -175,7 +175,7 @@ func emptyObjectPattern(pattern *ast.Node) bool {
 		ast.IsObjectLiteralExpression(pattern) && len(pattern.Properties()) == 0
 }
 
-func (b *Builder[E]) bindDestructured(target *ast.Node, facts utils.BindingFacts) {
+func (b *Builder[E]) bindDestructured(target *ast.Node, facts staticeval.BindingFacts) {
 	if !facts.Safe && (b.branches != nil || b.safeRead != nil || b.openCatches != 0) {
 		b.firstThrowableFork()
 	}

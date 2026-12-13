@@ -10,7 +10,7 @@ import (
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 // TestRequireOptimizationRuleExtra collects rslint-specific edge cases that
@@ -2423,9 +2423,9 @@ class Disabled extends React.Component {}
 
 	rootDir := fixtures.GetRootDir()
 	filePath := tspath.ResolvePath(rootDir.Dir, "react.tsx")
-	fs := utils.NewOverlayVFS(rootDir.FS, map[string]string{filePath: code})
-	program, err := utils.CreateProgram(
-		true, fs, rootDir.Dir, "tsconfig.json", utils.CreateCompilerHost(rootDir.Dir, fs),
+	fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{filePath: code})
+	program, err := hostfs.CreateProgram(
+		true, fs, rootDir.Dir, "tsconfig.json", hostfs.CreateCompilerHost(rootDir.Dir, fs),
 	)
 	if err != nil {
 		t.Fatalf("CreateProgram: %v", err)
@@ -2558,9 +2558,9 @@ class F extends Component {}
 function TopLevelComp(props) { return <div />; }
 const ArrowComp = (p) => <div />;
 `
-	fs := utils.NewOverlayVFS(rootDir.FS, map[string]string{filePath: code})
-	program, err := utils.CreateProgram(
-		true, fs, rootDir.Dir, "tsconfig.json", utils.CreateCompilerHost(rootDir.Dir, fs),
+	fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{filePath: code})
+	program, err := hostfs.CreateProgram(
+		true, fs, rootDir.Dir, "tsconfig.json", hostfs.CreateCompilerHost(rootDir.Dir, fs),
 	)
 	if err != nil {
 		t.Fatalf("CreateProgram: %v", err)

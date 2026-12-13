@@ -9,7 +9,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/iovfs"
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
-	internalUtils "github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestJestVersionPackageLookup(t *testing.T) {
@@ -21,13 +21,13 @@ func TestJestVersionPackageLookup(t *testing.T) {
 		{`{}`, ""}, {`null`, ""}, {`["jest"]`, ""}, {`{`, ""},
 	} {
 		t.Run(test.metadata, func(t *testing.T) {
-			fs := internalUtils.NewOverlayVFS(iovfs.From(fstest.MapFS{}, tspath.CaseSensitive), map[string]string{
+			fs := hostfs.NewOverlayVFS(iovfs.From(fstest.MapFS{}, tspath.CaseSensitive), map[string]string{
 				"/jest-metadata/nested/file.js":      "jest.resetModuleRegistry();",
 				"/jest-metadata/package.json":        `{"dependencies":{"jest":"^20"}}`,
 				"/jest-metadata/nested/package.json": test.metadata,
 			})
 			p, err := program.NewFromRoots(program.RootOptions{
-				Host: internalUtils.CreateCompilerHost("/jest-metadata", fs), CompilerOptions: &core.CompilerOptions{NoLib: core.TSTrue, AllowJs: core.TSTrue}, RootFileNames: []string{"/jest-metadata/nested/file.js"},
+				Host: hostfs.CreateCompilerHost("/jest-metadata", fs), CompilerOptions: &core.CompilerOptions{NoLib: core.TSTrue, AllowJs: core.TSTrue}, RootFileNames: []string{"/jest-metadata/nested/file.js"},
 			})
 			if err != nil {
 				t.Fatal(err)

@@ -9,7 +9,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/testutil/txtarfs"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 // Expected diagnostics were checked with eslint-plugin-n v18.3.0, ESLint 9.39.5
@@ -441,7 +441,7 @@ func TestESBuiltinsPackageVersions(t *testing.T) {
 		}
 		files[tspath.ResolvePath(directory, name)] = string(content)
 	}
-	root := rule_tester.Root{Dir: directory, FS: utils.NewOverlayVFS(base.FS, files)}
+	root := rule_tester.Root{Dir: directory, FS: hostfs.NewOverlayVFS(base.FS, files)}
 	rule_tester.RunRuleTester(root, "tsconfig.json", t, &es_builtins.ESBuiltinsRule,
 		[]rule_tester.ValidTestCase{
 			{Code: "Promise.any(xs)", FileName: "engines/nested/input.ts"},

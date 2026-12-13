@@ -9,6 +9,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
 func buildMissingAwaitMessage(node *ast.Node) rule.RuleMessage {
@@ -128,7 +129,7 @@ func functionPropertyName(owner *ast.Node) (string, bool) {
 	if expression == nil || expression.Kind == ast.KindIdentifier {
 		return "", false
 	}
-	return utils.NewStaticStringEvaluatorWithoutScope().EvalToString(expression)
+	return staticeval.NewStaticStringEvaluatorWithoutScope().EvalToString(expression)
 }
 
 func functionOwnName(node *ast.Node) string {

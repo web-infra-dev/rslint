@@ -44,7 +44,7 @@ High-level system map, module ownership, and cross-process contracts for Rslint.
   - `internal/languages/js/estree/`, `internal/typeservice/`: Projects tsgo `SourceFile`s to ESTree binary wire frames for JS plugins and serves typed checker queries back from Go's `Program`.
   - `internal/ipc/`, `internal/api/`, `internal/lsp/`: Generic IPC transport/shared-memory arenas, `--api` wire protocol (`6.0.0`) & server, and `--lsp` resident server.
   - `internal/output/`, `internal/suppressions/`, `internal/inspector/`: CLI formatters & terminal output (`internal/term`), bulk suppression baselines, and AST/type inspector used by Playground/API.
-  - `internal/utils/`, `internal/rule_tester/`, `internal/testutil/`: Shared JS/AST/scope/module helpers, Go `RuleTester`, and shared test fixtures/utilities.
+  - `internal/utils/`, `internal/rule_tester/`, `internal/testutil/`: Shared JS/AST/scope/module helpers (with host VFS/program utilities in `hostfs/`, static expression evaluation in `staticeval/`, type/specifier matchers in `typeutil/`, and regexp validation in `regexputil/`), Go `RuleTester`, and shared test fixtures/utilities.
 - **JS/TS packages (`packages/`)**
   - `packages/rslint/` (`@rslint/core`): Node CLI wrapper (forwards raw `argv` plus `stdoutIsTTY`/`startTimeMs` to Go), JS API, `./config-loader`, and `./eslint-plugin` worker host (`languages/js` stays strictly below `eslint-plugin`).
   - `packages/rslint-wasm/` (`@rslint/wasm`): Browser WASM wrapper running `cmd/rslint --api` for both linting and AST inspection.

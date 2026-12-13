@@ -15,6 +15,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/trackingvfs"
 
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 // lintTrackingFS keeps the CompilerHost stable while swapping the upstream
@@ -227,7 +228,7 @@ func (c *lintProgramCoverage) ensure(
 
 	inputs := &collections.SyncMap[tspath.PathKey, tspath.RootedFilePath]{}
 	cs := c.server.fs.CaseSensitivity()
-	currentDirectoryPath := utils.PathKey(currentDirectory, currentDirectory, cs)
+	currentDirectoryPath := hostfs.PathKey(currentDirectory, currentDirectory, cs)
 	watchKind := lsproto.WatchKindCreate |
 		lsproto.WatchKindChange |
 		lsproto.WatchKindDelete

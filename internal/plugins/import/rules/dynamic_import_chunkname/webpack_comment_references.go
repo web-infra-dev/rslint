@@ -3,6 +3,7 @@ package dynamic_import_chunkname
 import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
 // referencesUndefinedGlobal reports whether evaluating the wrapper would read
@@ -10,13 +11,13 @@ import (
 // function runs, so the bodies of functions and classes created inside it are
 // not searched, and code that short-circuiting skips is not searched either.
 func referencesUndefinedGlobal(root *ast.Node) bool {
-	checker := &referenceChecker{evaluator: utils.NewStaticStringEvaluator(nil)}
+	checker := &referenceChecker{evaluator: staticeval.NewStaticStringEvaluator(nil)}
 	root.ForEachChild(checker.visit)
 	return checker.found
 }
 
 type referenceChecker struct {
-	evaluator      *utils.StaticStringEvaluator
+	evaluator      *staticeval.StaticStringEvaluator
 	wrapperVisited bool
 	found          bool
 	// strict is set while a class's evaluated parts run: class code is strict.

@@ -9,7 +9,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func outOfScopeTSX(code string, errors ...rule_tester.InvalidTestCaseError) rule_tester.InvalidTestCase {
@@ -40,7 +40,7 @@ func TestBlockScopedVarExtras(t *testing.T) {
 		reactNamespaceConfig       = "tsconfig.react-namespace.json"
 		customFactoryNoFragConfig  = "tsconfig.custom-factory-no-frag.json"
 	)
-	root.FS = utils.NewOverlayVFS(root.FS, map[string]string{
+	root.FS = hostfs.NewOverlayVFS(root.FS, map[string]string{
 		tspath.ResolvePath(root.Dir, reactJSXDevConfig): `{
   "compilerOptions": { "jsx": "react-jsxdev", "target": "esnext", "module": "esnext", "strict": true, "noLib": true }
 }`,

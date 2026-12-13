@@ -8,7 +8,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/import/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/import/rules/no_default_export"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
-	rslint_utils "github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 // TestNoDefaultExportExtras locks in branches and edge shapes that the upstream
@@ -268,13 +268,13 @@ func TestNoDefaultExportSkippedBabelReExportSyntaxIsNotParsedByTsgo(t *testing.T
 
 			rootDir := fixtures.GetRootDir()
 			fileName := "file.ts"
-			fs := rslint_utils.NewOverlayVFS(rootDir.FS, map[string]string{tspath.ResolvePath(rootDir.Dir, fileName): tc.code})
-			host := rslint_utils.CreateCompilerHost(rootDir.Dir, fs)
-			_, err := rslint_utils.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", host)
+			fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{tspath.ResolvePath(rootDir.Dir, fileName): tc.code})
+			host := hostfs.CreateCompilerHost(rootDir.Dir, fs)
+			_, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", host)
 			if err == nil {
 				t.Fatalf("expected tsgo parse error for %q", tc.code)
 			}
-			var syntacticError *rslint_utils.SyntacticError
+			var syntacticError *hostfs.SyntacticError
 			if !errors.As(err, &syntacticError) {
 				t.Fatalf("expected *utils.SyntacticError for %q, got %T: %v", tc.code, err, err)
 			}

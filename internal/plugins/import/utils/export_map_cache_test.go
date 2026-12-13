@@ -19,7 +19,7 @@ import (
 	import_utils "github.com/web-infra-dev/rslint/internal/plugins/import/utils"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
-	rslint_utils "github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 	"github.com/web-infra-dev/rslint/internal/utils/modules"
 )
 
@@ -135,15 +135,15 @@ func TestExportSyntaxRebindsSharedSourceFiles(t *testing.T) {
 	root := fixtures.GetRootDir()
 	entry := tspath.ResolvePath(root.Dir, "syntax-entry.ts")
 	barrel := tspath.ResolvePath(root.Dir, "syntax-barrel.ts")
-	cache := rslint_utils.NewParseCache()
+	cache := hostfs.NewParseCache()
 	build := func(name, barrelText string) (*compiler.Program, rule.RuleContext) {
-		fs := rslint_utils.NewOverlayVFS(root.FS, map[string]string{
+		fs := hostfs.NewOverlayVFS(root.FS, map[string]string{
 			entry:  `import * as all from "./syntax-barrel";`,
 			barrel: barrelText,
 			tspath.ResolvePath(root.Dir, "syntax-target.ts"): "export const " + name + " = 1;",
 		})
-		host := rslint_utils.WithParseCache(rslint_utils.CreateCompilerHost(root.Dir, fs), cache)
-		raw, err := rslint_utils.CreateProgramFromOptions(true, &core.CompilerOptions{NoLib: core.TSTrue}, []string{entry}, host)
+		host := hostfs.WithParseCache(hostfs.CreateCompilerHost(root.Dir, fs), cache)
+		raw, err := hostfs.CreateProgramFromOptions(true, &core.CompilerOptions{NoLib: core.TSTrue}, []string{entry}, host)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -207,9 +207,9 @@ func contextsForFilesWithCompiler(t testing.TB, files map[string]string, entries
 	for name, code := range files {
 		resolved[tspath.ResolvePath(rootDir.Dir, name)] = code
 	}
-	fs := rslint_utils.NewOverlayVFS(rootDir.FS, resolved)
-	host := rslint_utils.CreateCompilerHost(rootDir.Dir, fs)
-	program, err := rslint_utils.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", host)
+	fs := hostfs.NewOverlayVFS(rootDir.FS, resolved)
+	host := hostfs.CreateCompilerHost(rootDir.Dir, fs)
+	program, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", host)
 	if err != nil {
 		t.Fatalf("CreateProgram: %v", err)
 	}
@@ -673,10 +673,10 @@ func TestResolveExportLookupNodeDefaultSkipsBarrelReexports(t *testing.T) {
 	}
 	overlay[barrelPath] = barrelCode.String()
 
-	fs := rslint_utils.NewOverlayVFS(root.FS, overlay)
+	fs := hostfs.NewOverlayVFS(root.FS, overlay)
 	sourceProgram, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
 		RootFileNames: roots,
-		Host:          rslint_utils.CreateCompilerHost(root.Dir, fs),
+		Host:          hostfs.CreateCompilerHost(root.Dir, fs),
 		CompilerOptions: &core.CompilerOptions{
 			Module: core.ModuleKindNodeNext,
 			NoLib:  core.TSTrue,

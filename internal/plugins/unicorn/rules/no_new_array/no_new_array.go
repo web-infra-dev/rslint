@@ -6,13 +6,14 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/unicornutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
 var NoNewArrayRule = rule.Rule{
 	Name:   "unicorn/no-new-array",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		var evaluator *utils.StaticStringEvaluator
+		var evaluator *staticeval.StaticStringEvaluator
 		return rule.RuleListeners{
 			ast.KindNewExpression: func(node *ast.Node) {
 				construction := node.AsNewExpression()
@@ -38,7 +39,7 @@ var NoNewArrayRule = rule.Rule{
 					}
 					if argument.Kind != ast.KindSpreadElement {
 						if evaluator == nil {
-							evaluator = utils.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
+							evaluator = staticeval.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
 							evaluator.GlobalAccess = ctx.Globals.Access
 						}
 						value, known := evaluator.EvalControlFlowValue(argument)

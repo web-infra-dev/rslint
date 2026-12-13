@@ -7,7 +7,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/regexputil"
 )
 
 // TreeOptions configures in-memory ESTree projection via Builder.WithTree.
@@ -486,7 +486,7 @@ func isValidRegExpLiteral(raw, pattern, flags string) bool {
 		}
 		seen |= bit
 	}
-	return utils.IsValidRegexPattern(pattern, utils.ParseRegexFlags(flags))
+	return regexputil.IsValidRegexPattern(pattern, regexputil.ParseRegexFlags(flags))
 }
 
 // triggerKindsTable maps provably closed ESTree TypeIDs to the complete set of

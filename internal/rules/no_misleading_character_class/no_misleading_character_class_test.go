@@ -11,7 +11,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/regexputil"
 )
 
 func TestNoMisleadingCharacterClassRule(t *testing.T) {
@@ -1503,7 +1503,7 @@ func TestRunDetectorsOnCharsParity(t *testing.T) {
 		}
 		for encoded := range combinations {
 			chars := detectorParityChars(encoded, length)
-			for _, flags := range []utils.RegexFlags{
+			for _, flags := range []regexputil.RegexFlags{
 				{},
 				{Unicode: true},
 				{UnicodeSets: true},
@@ -1523,7 +1523,7 @@ func TestRunDetectorsOnCharsParity(t *testing.T) {
 		detectorParityCharsFromIndexes(5, 9, 11, 9, 5),
 		detectorParityCharsFromIndexes(5, 9, 5, 12, 5, 9, 5),
 	} {
-		for _, flags := range []utils.RegexFlags{{}, {Unicode: true}} {
+		for _, flags := range []regexputil.RegexFlags{{}, {Unicode: true}} {
 			for _, allowEscape := range []bool{false, true} {
 				assertDetectorParity(t, chars, flags, allowEscape)
 			}
@@ -1581,7 +1581,7 @@ func FuzzRunDetectorsOnCharsParity(f *testing.F) {
 		for i, value := range input {
 			chars[i] = detectorParityChar(int(value)%detectorParityAlphabetSize, i)
 		}
-		var flags utils.RegexFlags
+		var flags regexputil.RegexFlags
 		switch mode % 3 {
 		case 1:
 			flags.Unicode = true
@@ -1592,7 +1592,7 @@ func FuzzRunDetectorsOnCharsParity(f *testing.F) {
 	})
 }
 
-func assertDetectorParity(t *testing.T, chars []regexChar, flags utils.RegexFlags, allowEscape bool) {
+func assertDetectorParity(t *testing.T, chars []regexChar, flags regexputil.RegexFlags, allowEscape bool) {
 	t.Helper()
 	got := runDetectorsOnChars(chars, flags, ruleOptions{allowEscape: allowEscape})
 	want := runDetectorsBeforeOptimization(chars, flags, ruleOptions{allowEscape: allowEscape})
@@ -1647,7 +1647,7 @@ func detectorParityChar(index, position int) regexChar {
 // runDetectorsBeforeOptimization is a frozen copy of the pre-optimization
 // sequence materialization and detector dispatch. It is intentionally kept in
 // test code as an independent behavioral oracle for the flat-slice rewrite.
-func runDetectorsBeforeOptimization(chars []regexChar, flags utils.RegexFlags, opts ruleOptions) []foundMatch {
+func runDetectorsBeforeOptimization(chars []regexChar, flags regexputil.RegexFlags, opts ruleOptions) []foundMatch {
 	var matches []foundMatch
 	for _, sequence := range splitOnBreakerBeforeOptimization(chars) {
 		active := sequence
@@ -1688,7 +1688,7 @@ func splitOnBreakerBeforeOptimization(chars []regexChar) [][]*regexChar {
 	return sequences
 }
 
-func appendDetectorMatchesBeforeOptimization(matches []foundMatch, chars, unfiltered []*regexChar, flags utils.RegexFlags) []foundMatch {
+func appendDetectorMatchesBeforeOptimization(matches []foundMatch, chars, unfiltered []*regexChar, flags regexputil.RegexFlags) []foundMatch {
 	if !flags.UV() {
 		for i := 1; i < len(chars); i++ {
 			previous, current := chars[i-1], chars[i]

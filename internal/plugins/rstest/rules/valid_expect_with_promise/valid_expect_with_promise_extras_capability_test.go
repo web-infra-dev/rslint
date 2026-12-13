@@ -15,7 +15,9 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/testutil/txtarfs"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 	shared "github.com/web-infra-dev/rslint/internal/utils/test_framework/rules/valid_expect_with_promise"
+	"github.com/web-infra-dev/rslint/internal/utils/typeutil"
 )
 
 func TestValidExpectWithPromiseTypeCapability(t *testing.T) {
@@ -23,7 +25,7 @@ func TestValidExpectWithPromiseTypeCapability(t *testing.T) {
 	fs := bundled.WrapFS(osvfs.FS())
 	for _, config := range []string{"tsconfig.json", "loose.json"} {
 		t.Run(config, func(t *testing.T) {
-			raw, err := utils.CreateProgram(true, fs, dir, config, utils.CreateCompilerHost(dir, fs))
+			raw, err := hostfs.CreateProgram(true, fs, dir, config, hostfs.CreateCompilerHost(dir, fs))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -48,7 +50,7 @@ func TestValidExpectWithPromiseTypeCapability(t *testing.T) {
 						seen[name] = true
 						typ := ctx.TypeChecker.GetTypeAtLocation(subject)
 						wantPromise := name == "external" || name == "derived" || name == "ambient" || name == "narrowed" || name == "constraint" || (name == "nullable" && !strict)
-						if got := utils.IsPromiseLike(ctx.Program(), ctx.TypeChecker, typ); got != wantPromise {
+						if got := typeutil.IsPromiseLike(ctx.Program(), ctx.TypeChecker, typ); got != wantPromise {
 							t.Errorf("%s IsPromiseLike = %v, want %v", name, got, wantPromise)
 						}
 						if name == "thenable" || name == "chainable" {
@@ -79,7 +81,7 @@ func TestValidExpectWithPromiseTypeCapability(t *testing.T) {
 							t.Error("awaited value is not number")
 						}
 						if name == "constructor" || name == "derived" {
-							if got := utils.IsPromiseConstructorLike(ctx.Program(), ctx.TypeChecker, typ); got != (name == "constructor") {
+							if got := typeutil.IsPromiseConstructorLike(ctx.Program(), ctx.TypeChecker, typ); got != (name == "constructor") {
 								t.Errorf("%s constructor predicate = %v", name, got)
 							}
 						}
@@ -90,7 +92,7 @@ func TestValidExpectWithPromiseTypeCapability(t *testing.T) {
 							}
 						}
 						if name == "external" {
-							if !utils.IsSymbolFromDefaultLibrary(ctx.Program(), checker.Type_symbol(typ)) {
+							if !typeutil.IsSymbolFromDefaultLibrary(ctx.Program(), checker.Type_symbol(typ)) {
 								t.Error("Promise symbol is not from default library")
 							}
 							awaited := checker.Checker_getAwaitedType(ctx.TypeChecker, typ)
@@ -149,7 +151,7 @@ func TestValidExpectWithPromiseTypeCapability(t *testing.T) {
 func TestValidExpectWithPromiseNoLib(t *testing.T) {
 	dir := tspath.NormalizePath(txtarfs.MustParseFile(t, "testdata/capability.txtar").Materialize(t, "no-lib"))
 	fs := bundled.WrapFS(osvfs.FS())
-	raw, err := utils.CreateProgram(true, fs, dir, "tsconfig.json", utils.CreateCompilerHost(dir, fs))
+	raw, err := hostfs.CreateProgram(true, fs, dir, "tsconfig.json", hostfs.CreateCompilerHost(dir, fs))
 	if err != nil {
 		t.Fatal(err)
 	}

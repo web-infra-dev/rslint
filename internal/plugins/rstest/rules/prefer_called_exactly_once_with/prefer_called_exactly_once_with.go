@@ -13,6 +13,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	internalUtils "github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/test_framework"
+	"github.com/web-infra-dev/rslint/internal/utils/typeutil"
 )
 
 // Rstest ships both matcher spellings on one Chai Assertion prototype:
@@ -591,7 +592,7 @@ func (scanner *betweenScanner) isLibraryCall(node *ast.Node) bool {
 		return false
 	}
 	symbol := scanner.ctx.TypeChecker.GetSymbolAtLocation(ast.SkipParentheses(call.Expression))
-	if symbol == nil || !internalUtils.IsSymbolFromDefaultLibrary(scanner.ctx.Program(), symbol) {
+	if symbol == nil || !typeutil.IsSymbolFromDefaultLibrary(scanner.ctx.Program(), symbol) {
 		return false
 	}
 	switch symbol.Name() {

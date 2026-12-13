@@ -16,7 +16,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/testutil/txtarfs"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestNoDoubleComparisonExtras(t *testing.T) {
@@ -162,8 +162,8 @@ func TestNoDoubleComparisonCrossFileRegExp(t *testing.T) {
 		}
 		files[tspath.ResolvePath(root.Dir, "global-regexp/"+name)] = string(content)
 	}
-	fs := utils.NewOverlayVFS(root.FS, files)
-	program, err := utils.CreateProgram(true, fs, root.Dir, "global-regexp/tsconfig.json", utils.CreateCompilerHost(root.Dir, fs))
+	fs := hostfs.NewOverlayVFS(root.FS, files)
+	program, err := hostfs.CreateProgram(true, fs, root.Dir, "global-regexp/tsconfig.json", hostfs.CreateCompilerHost(root.Dir, fs))
 	if err != nil {
 		t.Fatal(err)
 	}

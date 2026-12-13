@@ -15,7 +15,7 @@ import (
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestPreferComparisonMatcherSourceOnlyReferences(t *testing.T) {
@@ -36,9 +36,9 @@ func TestPreferComparisonMatcherSourceOnlyReferences(t *testing.T) {
 		} {
 			root := fixtures.GetRootDir()
 			fileName := tspath.ResolvePath(root.Dir, "references.ts")
-			fs := utils.NewOverlayVFS(root.FS, map[string]string{fileName: test.code})
+			fs := hostfs.NewOverlayVFS(root.FS, map[string]string{fileName: test.code})
 			program, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
-				RootFileNames: []string{fileName}, Host: utils.CreateCompilerHost(root.Dir, fs),
+				RootFileNames: []string{fileName}, Host: hostfs.CreateCompilerHost(root.Dir, fs),
 				CompilerOptions: &core.CompilerOptions{Module: core.ModuleKindESNext}, SingleThreaded: true,
 			})
 			if err != nil {

@@ -12,7 +12,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/web-infra-dev/rslint/internal/config/target"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 // LoadResult is the complete Program input for one lint generation. It carries
@@ -40,7 +40,7 @@ func rootedFilePathsToStrings(paths []tspath.RootedFilePath) []string {
 
 func authoritativePath(filePath string, fsys vfs.FS) string {
 	filePath = tspath.NormalizePath(filePath)
-	if realPath := utils.VFSRealpath(fsys, filePath); realPath != "" {
+	if realPath := hostfs.VFSRealpath(fsys, filePath); realPath != "" {
 		return tspath.NormalizePath(realPath)
 	}
 	return filePath
@@ -97,7 +97,7 @@ func exactProgramSourceFile(program *compiler.Program, targetPath string) *ast.S
 	// Keep canonical fallback in the target-aware batch index below. This
 	// shared lookup accepts only the exact lexical source, including when the
 	// compiler itself indexes sources case-insensitively.
-	return utils.NewProgramSourceLookup(program, nil).SourceFileForCandidate(targetPath, "")
+	return hostfs.NewProgramSourceLookup(program, nil).SourceFileForCandidate(targetPath, "")
 }
 
 // programFileIndex joins lint targets to Program sources by exact physical
@@ -373,7 +373,7 @@ func groupUnboundTargets(
 	groups := make([][]target.File, 0, 1)
 	keysByGroup := make([]map[tspath.PathKey]struct{}, 0, 1)
 	for _, target := range targets {
-		key := utils.PathKey(target.Path, currentDirectory, cs)
+		key := hostfs.PathKey(target.Path, currentDirectory, cs)
 		groupIndex := -1
 		for i, keys := range keysByGroup {
 			if _, exists := keys[key]; !exists {
@@ -422,7 +422,7 @@ func (s *Session) appendCompatibilityPrograms(
 	if len(targets) == 0 {
 		return nil
 	}
-	cs := utils.VFSCaseSensitivity(s.FS())
+	cs := hostfs.VFSCaseSensitivity(s.FS())
 	for _, group := range groupUnboundTargets(targets, currentDirectory, cs) {
 		rootFileNames := make([]string, 0, len(group))
 		for _, target := range group {
@@ -614,7 +614,7 @@ func (s *Session) LoadCLI(
 		return LoadResult{}, err
 	}
 	binding, unbound := s.bindTargetsToProjects(set, plan, singleThreaded)
-	cs := utils.VFSCaseSensitivity(s.FS())
+	cs := hostfs.VFSCaseSensitivity(s.FS())
 	if !allRootsSupportedByParser(unbound, cs) {
 		if err := s.appendCompatibilityPrograms(&binding, unbound, currentDirectory, singleThreaded); err != nil {
 			return LoadResult{}, err

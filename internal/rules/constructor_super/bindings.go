@@ -2,7 +2,7 @@ package constructor_super
 
 import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
 // Facts describe the value on successful evaluation; they never skip effects.
@@ -209,7 +209,7 @@ func (a *analyzer) propertyKey(n *ast.Node) (string, bool) {
 		return n.Text(), true
 	}
 	if a.truth == nil {
-		a.truth = utils.NewStaticStringEvaluatorWithoutScope()
+		a.truth = staticeval.NewStaticStringEvaluatorWithoutScope()
 	}
 	return a.truth.EvalPropertyName(n)
 }

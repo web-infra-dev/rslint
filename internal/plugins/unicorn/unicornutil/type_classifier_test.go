@@ -10,6 +10,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 	"gotest.tools/v3/assert"
 )
 
@@ -44,8 +45,8 @@ void inheritedString;
 void inheritedClassString;
 void inheritedClassConstructor;
 `
-	fs := utils.NewOverlayVFS(root.FS, map[string]string{filePath: code})
-	program, err := utils.CreateProgram(true, fs, root.Dir, "tsconfig.json", utils.CreateCompilerHost(root.Dir, fs))
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{filePath: code})
+	program, err := hostfs.CreateProgram(true, fs, root.Dir, "tsconfig.json", hostfs.CreateCompilerHost(root.Dir, fs))
 	assert.NilError(t, err)
 	sourceFile := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath))
 	assert.Assert(t, sourceFile != nil)
@@ -121,8 +122,8 @@ declare const mixedNumber: number | string;
 declare const nullableNumber: number | undefined;
 declare const plainString: string;
 `
-	fs := utils.NewOverlayVFS(root.FS, map[string]string{filePath: code})
-	program, err := utils.CreateProgram(true, fs, root.Dir, "tsconfig.json", utils.CreateCompilerHost(root.Dir, fs))
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{filePath: code})
+	program, err := hostfs.CreateProgram(true, fs, root.Dir, "tsconfig.json", hostfs.CreateCompilerHost(root.Dir, fs))
 	assert.NilError(t, err)
 	sourceFile := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath))
 	assert.Assert(t, sourceFile != nil)
@@ -175,8 +176,8 @@ function run(formatter, opts, limit) {
 	return [formatter, opts, limit];
 }
 `
-	fs := utils.NewOverlayVFS(root.FS, map[string]string{filePath: code})
-	program, err := utils.CreateProgram(true, fs, root.Dir, "tsconfig.json", utils.CreateCompilerHost(root.Dir, fs))
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{filePath: code})
+	program, err := hostfs.CreateProgram(true, fs, root.Dir, "tsconfig.json", hostfs.CreateCompilerHost(root.Dir, fs))
 	assert.NilError(t, err)
 	sourceFile := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath))
 	assert.Assert(t, sourceFile != nil)

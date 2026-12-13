@@ -15,7 +15,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
-	rslint_utils "github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 const specifierCacheImporter = "/specifier-cache-fixture/importer.ts"
@@ -271,9 +271,9 @@ func specifierCacheFiles(withRequire bool) map[string]string {
 func specifierCacheProgram(t *testing.T, files map[string]string) (*compiler.Program, vfs.FS) {
 	t.Helper()
 
-	fs := rslint_utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), files)
-	host := rslint_utils.CreateCompilerHost("/", fs)
-	program, err := rslint_utils.CreateProgramFromOptions(
+	fs := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), files)
+	host := hostfs.CreateCompilerHost("/", fs)
+	program, err := hostfs.CreateProgramFromOptions(
 		true,
 		&core.CompilerOptions{AllowJs: core.TSTrue},
 		[]string{specifierCacheImporter},

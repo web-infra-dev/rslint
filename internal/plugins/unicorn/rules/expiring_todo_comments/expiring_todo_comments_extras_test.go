@@ -10,7 +10,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 // Expected diagnostics were compared with eslint-plugin-unicorn v76.0.0.
@@ -522,7 +522,7 @@ func TestExpiringTodoCommentsExtras(t *testing.T) {
 
 func TestExpiringTodoCommentsWithoutCwdPackage(t *testing.T) {
 	base := fixtures.GetRootDir()
-	root := rule_tester.Root{Dir: base.Dir, FS: utils.NewOverlayVFS(base.FS, map[string]string{
+	root := rule_tester.Root{Dir: base.Dir, FS: hostfs.NewOverlayVFS(base.FS, map[string]string{
 		tspath.ResolvePath(base.Dir, "nested/package.json"): `{"version":"10.0.0"}`,
 	})}
 	// Match upstream's cwd-based availability check even when the file has a package.
@@ -541,7 +541,7 @@ func TestExpiringTodoCommentsWithoutCwdPackage(t *testing.T) {
 
 func TestExpiringTodoCommentsProcessDirectory(t *testing.T) {
 	base := fixtures.GetRootDir()
-	root := rule_tester.Root{Dir: base.Dir, FS: utils.NewOverlayVFS(base.FS, map[string]string{
+	root := rule_tester.Root{Dir: base.Dir, FS: hostfs.NewOverlayVFS(base.FS, map[string]string{
 		tspath.ResolvePath(base.Dir, "nested/package.json"): `{"version":"10.0.0"}`,
 		tspath.ResolvePath(base.Dir, "other/package.json"):  `{"version":"0.0.0"}`,
 	})}

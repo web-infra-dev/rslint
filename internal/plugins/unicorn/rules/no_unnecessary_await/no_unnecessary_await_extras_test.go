@@ -12,13 +12,13 @@ import (
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 // Upstream parses every snippet as a module, including JSX with top-level await.
 func moduleRoot() rule_tester.Root {
 	root := fixtures.GetRootDir()
-	root.FS = utils.NewOverlayVFS(root.FS, map[string]string{
+	root.FS = hostfs.NewOverlayVFS(root.FS, map[string]string{
 		tspath.ResolvePath(root.Dir, "tsconfig.await.json"): `{"extends":"./tsconfig.json","compilerOptions":{"moduleDetection":"force"}}`,
 	})
 	return root

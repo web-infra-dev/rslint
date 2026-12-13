@@ -9,13 +9,14 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/jsnum"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 	"golang.org/x/text/unicode/norm"
 )
 
 // ComputedKeyEvaluator folds computed keys without resolving bindings. The zero
 // value is ready to use. Keep one evaluator per file or comparison.
 type ComputedKeyEvaluator struct {
-	evaluator *utils.StaticStringEvaluator
+	evaluator *staticeval.StaticStringEvaluator
 }
 
 // Eval keeps ordinary keys on the shared evaluator. It lowers supported pure
@@ -25,7 +26,7 @@ func (keys *ComputedKeyEvaluator) Eval(node *ast.Node) (string, bool) {
 		return "", false
 	}
 	if keys.evaluator == nil {
-		keys.evaluator = utils.NewStaticStringEvaluatorWithoutScope()
+		keys.evaluator = staticeval.NewStaticStringEvaluatorWithoutScope()
 	}
 	evaluator := keys.evaluator
 	if text, ok := evaluator.EvalToString(node); ok {
@@ -50,7 +51,7 @@ func (keys *ComputedKeyEvaluator) Eval(node *ast.Node) (string, bool) {
 }
 
 type literalMethodFolder struct {
-	evaluator *utils.StaticStringEvaluator
+	evaluator *staticeval.StaticStringEvaluator
 	factory   *ast.NodeFactory
 }
 

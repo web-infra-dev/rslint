@@ -11,7 +11,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	"github.com/web-infra-dev/rslint/internal/rule"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestResolveTestCaseFileName(t *testing.T) {
@@ -142,7 +142,7 @@ func TestRunRuleTesterParseCacheIsolation(t *testing.T) {
 	baseRoot := fixtures.GetRootDir()
 	root := Root{
 		Dir: baseRoot.Dir,
-		FS: utils.NewOverlayVFS(baseRoot.FS, map[string]string{
+		FS: hostfs.NewOverlayVFS(baseRoot.FS, map[string]string{
 			tspath.ResolvePath(baseRoot.Dir, "tsconfig.force-module.json"): `{"extends":"./tsconfig.json","compilerOptions":{"moduleDetection":"force"}}`,
 		}),
 	}

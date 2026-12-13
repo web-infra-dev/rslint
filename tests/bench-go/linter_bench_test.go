@@ -16,7 +16,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/linter"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 var (
@@ -234,8 +234,8 @@ func loadBenchmarkProgramInDir(b *testing.B, configDir string) *compiler.Program
 	b.Helper()
 
 	fs := bundled.WrapFS(cachedvfs.From(osvfs.FS()))
-	host := utils.CreateCompilerHost(configDir, fs)
-	program, err := utils.CreateProgram(true, fs, configDir, "tsconfig.json", host)
+	host := hostfs.CreateCompilerHost(configDir, fs)
+	program, err := hostfs.CreateProgram(true, fs, configDir, "tsconfig.json", host)
 	if err != nil {
 		b.Fatalf("failed to create program: %v", err)
 	}

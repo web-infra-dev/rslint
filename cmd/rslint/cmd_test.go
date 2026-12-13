@@ -39,6 +39,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/testutil/estree"
 	"github.com/web-infra-dev/rslint/internal/testutil/txtarfs"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 type commandReadCountingFS struct {
@@ -202,8 +203,8 @@ func TestPrintDiagnosticUTF8(t *testing.T) {
 
 			// Create program
 			fs := bundled.WrapFS(cachedvfs.From(osvfs.FS()))
-			host := utils.CreateCompilerHost(tmpDir, fs)
-			program, err := utils.CreateProgram(true, fs, tmpDir, "tsconfig.json", host)
+			host := hostfs.CreateCompilerHost(tmpDir, fs)
+			program, err := hostfs.CreateProgram(true, fs, tmpDir, "tsconfig.json", host)
 			if err != nil {
 				t.Fatalf("Failed to create program: %v", err)
 			}
@@ -279,8 +280,8 @@ func createTestDiagnostic(t *testing.T, source string, startOffset, endOffset in
 	}
 
 	fs := bundled.WrapFS(cachedvfs.From(osvfs.FS()))
-	host := utils.CreateCompilerHost(tmpDir, fs)
-	program, err := utils.CreateProgram(true, fs, tmpDir, "tsconfig.json", host)
+	host := hostfs.CreateCompilerHost(tmpDir, fs)
+	program, err := hostfs.CreateProgram(true, fs, tmpDir, "tsconfig.json", host)
 	if err != nil {
 		t.Fatalf("Failed to create program: %v", err)
 	}
@@ -601,8 +602,8 @@ func TestSyntaxErrorFormat(t *testing.T) {
 	}
 
 	fs := bundled.WrapFS(cachedvfs.From(osvfs.FS()))
-	host := utils.CreateCompilerHost(tmpDir, fs)
-	_, err := utils.CreateProgram(true, fs, tmpDir, "tsconfig.json", host)
+	host := hostfs.CreateCompilerHost(tmpDir, fs)
+	_, err := hostfs.CreateProgram(true, fs, tmpDir, "tsconfig.json", host)
 	if err == nil {
 		t.Fatal("Expected error for file with syntax errors")
 	}
@@ -639,8 +640,8 @@ func TestSyntaxErrorFormatMultiple(t *testing.T) {
 	}
 
 	fs := bundled.WrapFS(cachedvfs.From(osvfs.FS()))
-	host := utils.CreateCompilerHost(tmpDir, fs)
-	_, err := utils.CreateProgram(true, fs, tmpDir, "tsconfig.json", host)
+	host := hostfs.CreateCompilerHost(tmpDir, fs)
+	_, err := hostfs.CreateProgram(true, fs, tmpDir, "tsconfig.json", host)
 	if err == nil {
 		t.Fatal("Expected error for file with syntax errors")
 	}
@@ -681,13 +682,13 @@ func TestSyntacticErrorType(t *testing.T) {
 	os.WriteFile(filepath.Join(tmpDir, "index.ts"), []byte("const x = ;\n"), 0644)
 
 	fs := bundled.WrapFS(cachedvfs.From(osvfs.FS()))
-	host := utils.CreateCompilerHost(tmpDir, fs)
-	_, err := utils.CreateProgram(true, fs, tmpDir, "tsconfig.json", host)
+	host := hostfs.CreateCompilerHost(tmpDir, fs)
+	_, err := hostfs.CreateProgram(true, fs, tmpDir, "tsconfig.json", host)
 	if err == nil {
 		t.Fatal("Expected error")
 	}
 
-	var syntacticErr *utils.SyntacticError
+	var syntacticErr *hostfs.SyntacticError
 	if !errors.As(err, &syntacticErr) {
 		t.Fatalf("Error should be *utils.SyntacticError, got %T", err)
 	}
@@ -2891,7 +2892,7 @@ func TestCLIFixReusesDiskReadsAcrossMultiRoundMultiProjectFix(t *testing.T) {
 	}}
 
 	countingFS := &commandReadCountingFS{
-		FS:    utils.NewCachedDiskFS(),
+		FS:    hostfs.NewCachedDiskFS(),
 		reads: make(map[string]int),
 	}
 	code, stdout, stderr := runLintCommandForTest(t, root, lintArgs{
@@ -3028,7 +3029,7 @@ func BenchmarkCLIMultiRoundAutofix(b *testing.B) {
 			b.Fatal(err)
 		}
 		args := baseArgs
-		args.FS = utils.NewCachedDiskFS()
+		args.FS = hostfs.NewCachedDiskFS()
 		b.StartTimer()
 
 		if code := handleLintCommand(args, context.Background(), nil); code != 0 {
@@ -3071,7 +3072,7 @@ func BenchmarkCLISinglePassNoFix(b *testing.B) {
 	b.ResetTimer()
 	for b.Loop() {
 		args := baseArgs
-		args.FS = utils.NewCachedDiskFS()
+		args.FS = hostfs.NewCachedDiskFS()
 		if code := handleLintCommand(args, context.Background(), nil); code != 0 {
 			b.Fatalf("handleLintCommand exit code = %d, want 0", code)
 		}
@@ -3266,7 +3267,7 @@ func TestCLIFixTypeCheckRetriesFailedMetadata(t *testing.T) {
 	} {
 		t.Run(tc.path+"/"+tc.operation, func(t *testing.T) {
 			root := autofixFixture(t, "recovery")
-			fs := &failFirstMetadataFS{FS: utils.NewCachedDiskFS(), path: tspath.ResolvePath(root, tc.path), existence: tc.operation == "FileExists"}
+			fs := &failFirstMetadataFS{FS: hostfs.NewCachedDiskFS(), path: tspath.ResolvePath(root, tc.path), existence: tc.operation == "FileExists"}
 			run := func(fix bool) (int, string) {
 				code, stdout, stderr := runLintCommandForTest(t, root, lintArgs{
 					ConfigCatalog: explicitConfigCatalogForTest(root, rslintconfig.RslintConfig{{

@@ -22,7 +22,7 @@ import (
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 type deferredEditCase struct {
@@ -161,9 +161,9 @@ func deferredEditProgram(t *testing.T, code string, typed bool) (*lintprogram.Pr
 		return lintprogram.NewFromCompiler(program), sourceFile
 	}
 	fileName := tspath.ResolvePath(root.Dir, "deferred-edits.ts")
-	fs := utils.NewOverlayVFS(root.FS, map[string]string{fileName: code})
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{fileName: code})
 	program, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
-		RootFileNames: []string{fileName}, Host: utils.CreateCompilerHost(root.Dir, fs),
+		RootFileNames: []string{fileName}, Host: hostfs.CreateCompilerHost(root.Dir, fs),
 		CompilerOptions: &core.CompilerOptions{Module: core.ModuleKindESNext}, SingleThreaded: true,
 	})
 	if err != nil {

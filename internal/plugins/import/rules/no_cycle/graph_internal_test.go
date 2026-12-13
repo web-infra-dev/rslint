@@ -13,7 +13,7 @@ import (
 	import_utils "github.com/web-infra-dev/rslint/internal/plugins/import/utils"
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 // The rule's fixtures can only describe graphs someone is willing to write out
@@ -437,7 +437,7 @@ func TestEnsureExploredHandlesUnreferencedFilesWithoutRetainingScratch(t *testin
 	fileGlobals := tspath.ResolvePath(root, "globals.d.ts")
 	fileIgnored := tspath.ResolvePath(root, "ignored.ts")
 
-	fs := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
+	fs := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
 		fileA:       `import "./b"; export const a = 1;`,
 		fileB:       `import "./a"; export const b = 1;`,
 		fileGlobals: `declare global { interface Window { customFlag?: boolean } } export {};`,
@@ -445,7 +445,7 @@ func TestEnsureExploredHandlesUnreferencedFilesWithoutRetainingScratch(t *testin
 	})
 	p, err := program.NewFromRoots(program.RootOptions{
 		RootFileNames: []string{fileA, fileB, fileGlobals, fileIgnored},
-		Host:          utils.CreateCompilerHost(root, fs),
+		Host:          hostfs.CreateCompilerHost(root, fs),
 		CompilerOptions: &core.CompilerOptions{
 			NoLib:            core.TSTrue,
 			Module:           core.ModuleKindESNext,

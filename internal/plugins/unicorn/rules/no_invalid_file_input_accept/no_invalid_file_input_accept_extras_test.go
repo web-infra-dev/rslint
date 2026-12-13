@@ -12,8 +12,8 @@ import (
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
-	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestNoInvalidFileInputAcceptExtras(t *testing.T) {
@@ -98,8 +98,8 @@ func TestNoInvalidFileInputAcceptEditDemand(t *testing.T) {
 	const source = `<><input type="file" accept="image/jpg" /><input type="file" accept={"IMAGE/PNG"} /></>`
 	root := fixtures.GetRootDir()
 	file := tspath.ResolvePath(root.Dir, "case.tsx")
-	fs := utils.NewOverlayVFS(root.FS, map[string]string{file: source})
-	compiler, err := utils.CreateProgramLenient(true, fs, root.Dir, "tsconfig.json", utils.CreateCompilerHost(root.Dir, fs))
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{file: source})
+	compiler, err := hostfs.CreateProgramLenient(true, fs, root.Dir, "tsconfig.json", hostfs.CreateCompilerHost(root.Dir, fs))
 	if err != nil {
 		t.Fatal(err)
 	}

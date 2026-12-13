@@ -12,7 +12,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestPreferMathConstantsExtras(t *testing.T) {
@@ -80,8 +80,8 @@ func TestPreferMathConstantsEditDemand(t *testing.T) {
 	const replacement = "function f() { return Math.LN2; }"
 	root := fixtures.GetRootDir()
 	fileName := tspath.ResolvePath(root.Dir, "edit-demand.js")
-	fs := utils.NewOverlayVFS(root.FS, map[string]string{fileName: source})
-	compiler, err := utils.CreateProgram(true, fs, root.Dir, "tsconfig.json", utils.CreateCompilerHost(root.Dir, fs))
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{fileName: source})
+	compiler, err := hostfs.CreateProgram(true, fs, root.Dir, "tsconfig.json", hostfs.CreateCompilerHost(root.Dir, fs))
 	if err != nil {
 		t.Fatal(err)
 	}

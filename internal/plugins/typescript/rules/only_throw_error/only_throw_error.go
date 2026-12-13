@@ -7,13 +7,14 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/typeutil"
 )
 
 //go:embed only_throw_error.schema.json
 var schemaJSON []byte
 
 type OnlyThrowErrorOptions struct {
-	Allow                []utils.TypeOrValueSpecifier
+	Allow                []typeutil.TypeOrValueSpecifier
 	AllowRethrowing      bool
 	AllowThrowingAny     bool
 	AllowThrowingUnknown bool
@@ -21,7 +22,7 @@ type OnlyThrowErrorOptions struct {
 
 func parseOptions(options []any) OnlyThrowErrorOptions {
 	opts := OnlyThrowErrorOptions{
-		Allow:                []utils.TypeOrValueSpecifier{},
+		Allow:                []typeutil.TypeOrValueSpecifier{},
 		AllowRethrowing:      true,
 		AllowThrowingAny:     true,
 		AllowThrowingUnknown: true,
@@ -30,7 +31,7 @@ func parseOptions(options []any) OnlyThrowErrorOptions {
 		return opts
 	}
 	optsMap, _ := options[0].(map[string]any)
-	if specifiers := utils.ParseTypeOrValueSpecifiers(optsMap["allow"]); specifiers != nil {
+	if specifiers := typeutil.ParseTypeOrValueSpecifiers(optsMap["allow"]); specifiers != nil {
 		opts.Allow = specifiers
 	}
 	if value, ok := optsMap["allowRethrowing"].(bool); ok {
@@ -177,7 +178,7 @@ var OnlyThrowErrorRule = rule.CreateRule(rule.Rule{
 
 				t := ctx.TypeChecker.GetTypeAtLocation(expr)
 
-				if utils.TypeMatchesSomeSpecifier(t, opts.Allow, nil, ctx.Program()) {
+				if typeutil.TypeMatchesSomeSpecifier(t, opts.Allow, nil, ctx.Program()) {
 					return
 				}
 
@@ -194,7 +195,7 @@ var OnlyThrowErrorRule = rule.CreateRule(rule.Rule{
 					return
 				}
 
-				if utils.IsErrorLike(ctx.Program(), ctx.TypeChecker, t) {
+				if typeutil.IsErrorLike(ctx.Program(), ctx.TypeChecker, t) {
 					return
 				}
 

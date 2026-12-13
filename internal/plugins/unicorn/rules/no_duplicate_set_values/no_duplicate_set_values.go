@@ -5,6 +5,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/unicornutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
 // typeScriptWrappers mirrors upstream unwrapTypeScriptExpression: parentheses,
@@ -26,21 +27,21 @@ var NoDuplicateSetValuesRule = rule.Rule{
 	Name:   "unicorn/no-duplicate-set-values",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		var evaluator *utils.StaticStringEvaluator
+		var evaluator *staticeval.StaticStringEvaluator
 		// staticValue returns the SameValueZero key of a side-effect-free
 		// comparable primitive (upstream isComparableStaticValue).
 		staticValue := func(node *ast.Node) (any, bool) {
 			if evaluator == nil {
-				evaluator = utils.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
+				evaluator = staticeval.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
 				evaluator.GlobalAccess = ctx.Globals.Access
 			}
 			value, known := evaluator.EvalValueIfNoSideEffects(node)
 			if !known {
 				return nil, false
 			}
-			return utils.StaticValueSameValueZeroKey(value)
+			return staticeval.StaticValueSameValueZeroKey(value)
 		}
-		undefinedKey, _ := utils.StaticValueSameValueZeroKey(utils.StaticUndefinedValue())
+		undefinedKey, _ := staticeval.StaticValueSameValueZeroKey(staticeval.StaticUndefinedValue())
 
 		return rule.RuleListeners{
 			ast.KindNewExpression: func(node *ast.Node) {

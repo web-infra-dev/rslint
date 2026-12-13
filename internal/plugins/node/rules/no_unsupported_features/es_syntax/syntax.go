@@ -7,6 +7,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
 func (c *syntaxChecker) visit(node *ast.Node) {
@@ -216,7 +217,7 @@ func (c *syntaxChecker) visit(node *ast.Node) {
 			c.report("keyword-properties", node)
 		}
 		if _, enabled := c.enabled["legacy-object-prototype-accessor-methods"]; enabled {
-			if name, ok := utils.NewStaticStringEvaluatorWithoutScope().EvalAccessExpressionName(node); ok && isLegacyAccessor(name) {
+			if name, ok := staticeval.NewStaticStringEvaluatorWithoutScope().EvalAccessExpressionName(node); ok && isLegacyAccessor(name) {
 				c.report("legacy-object-prototype-accessor-methods", propertyKey(node))
 			}
 		}

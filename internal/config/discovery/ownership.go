@@ -6,7 +6,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	rslintconfig "github.com/web-infra-dev/rslint/internal/config"
 	"github.com/web-infra-dev/rslint/internal/config/gitignore"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 type discoverySeed struct {
@@ -83,7 +83,7 @@ func (coordinator *discoveryCoordinator) resolveDirectorySeedOwners(seeds []*dis
 				reachable, authoredBlocked := coordinator.advanceDirectorySeedGit(
 					resolution,
 					candidateDirectory,
-					discoveryPathsEqual(candidateDirectory, rootDirectory, utils.VFSCaseSensitive(coordinator.fs)),
+					discoveryPathsEqual(candidateDirectory, rootDirectory, hostfs.VFSCaseSensitive(coordinator.fs)),
 				)
 				if authoredBlocked {
 					resolution.next = len(resolution.candidates)
@@ -153,7 +153,7 @@ func (coordinator *discoveryCoordinator) advanceDirectorySeedGit(
 	destination string,
 	reopenDestination bool,
 ) (reachable bool, authoredBlocked bool) {
-	useCaseSensitive := utils.VFSCaseSensitive(coordinator.fs)
+	useCaseSensitive := hostfs.VFSCaseSensitive(coordinator.fs)
 	destination = tspath.NormalizePath(destination)
 	var reverse []string
 	for directory := destination; directory != ""; directory = configDiscoveryParent(directory) {
@@ -316,8 +316,8 @@ func (coordinator *discoveryCoordinator) findCandidateForOwner(
 	for _, name := range AutoJSConfigFileNames {
 		candidatePath := tspath.CombinePaths(directory, name)
 		canonicalCandidate := tspath.CombinePaths(canonicalDirectory, name)
-		if isDefaultDiscoveryExcluded(candidatePath, coordinator.request.CWD, utils.VFSCaseSensitive(coordinator.fs)) ||
-			!utils.VFSFileExists(coordinator.fs, canonicalCandidate) {
+		if isDefaultDiscoveryExcluded(candidatePath, coordinator.request.CWD, hostfs.VFSCaseSensitive(coordinator.fs)) ||
+			!hostfs.VFSFileExists(coordinator.fs, canonicalCandidate) {
 			continue
 		}
 		if coordinator.isGloballyIgnoredCandidate(ownerPath, rslintconfig.PathIdentity{

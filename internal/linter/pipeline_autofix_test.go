@@ -31,6 +31,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/testutil/txtarfs"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestAutofixPipelineOwnsMemoryRoundsAndReobservesSnapshots(t *testing.T) {
@@ -496,12 +497,12 @@ func TestAutofixProviderReusesRuleBufferAfterRelease(t *testing.T) {
 	hot := []rule.ConfiguredRule{rewrite("test/first", []any{"a"}, "b")}
 	options := []any{"x"}
 	cold := []rule.ConfiguredRule{rewrite("test/second", options, "d")}
-	base := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{"/proj/a.js": "a", "/proj/b.js": "c"})
-	pc := utils.NewParseCache()
+	base := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{"/proj/a.js": "a", "/proj/b.js": "c"})
+	pc := hostfs.NewParseCache()
 	paths := []string{"/proj/a.js", "/proj/b.js"}
 	provider := GenerationProviderFunc(func(_ context.Context, snapshot SourceSnapshot) (Generation, ReleaseFunc, error) {
-		ov := utils.NewTypedOverlayVFS(base, snapshotOverlayMap(snapshot))
-		host := utils.WithCompilerCaches(utils.CreateCompilerHost("/proj", ov), pc, pc.OverlaySources(ov))
+		ov := hostfs.NewTypedOverlayVFS(base, snapshotOverlayMap(snapshot))
+		host := hostfs.WithCompilerCaches(hostfs.CreateCompilerHost("/proj", ov), pc, pc.OverlaySources(ov))
 		prog, err := program.NewFromRoots(program.RootOptions{RootFileNames: paths, Host: host, CompilerOptions: &core.CompilerOptions{}, SingleThreaded: true})
 		if err != nil {
 			t.Fatal(err)
@@ -533,7 +534,7 @@ func TestAutofixProviderReusesRuleBufferAfterRelease(t *testing.T) {
 
 // Load each round through a real request session. Stable compiler inputs
 // must hit even after the previous round's compiler has been collected.
-func autofixProjects(t *testing.T, fs vfs.FS, root string, configs ...string) func(*utils.OverlayVFS) []*program.Program {
+func autofixProjects(t *testing.T, fs vfs.FS, root string, configs ...string) func(*hostfs.OverlayVFS) []*program.Program {
 	t.Helper()
 	session := loader.NewSession(fs)
 	session.EnableASTReuse()
@@ -543,7 +544,7 @@ func autofixProjects(t *testing.T, fs vfs.FS, root string, configs ...string) fu
 			LanguageOptions: &rslintconfig.LanguageOptions{ParserOptions: &rslintconfig.ParserOptions{Project: configs}},
 		}}},
 	}
-	return func(overlay *utils.OverlayVFS) []*program.Program {
+	return func(overlay *hostfs.OverlayVFS) []*program.Program {
 		t.Helper()
 		current := session
 		if overlay != nil {
@@ -568,7 +569,7 @@ func TestAutofixDirtyConeSkipsUntouchedProgramsAndPureSyntaxFiles(t *testing.T) 
 	c3Path := tspath.ResolvePath(root, "scripts/c3.js")
 
 	baseFS := bundled.WrapFS(cachedvfs.From(osvfs.FS()))
-	parseCache := utils.NewParseCache()
+	parseCache := hostfs.NewParseCache()
 	projects := autofixProjects(t, baseFS, root, "pkg-a/tsconfig.json", "pkg-b/tsconfig.json")
 
 	var countsMu sync.Mutex
@@ -618,15 +619,15 @@ func TestAutofixDirtyConeSkipsUntouchedProgramsAndPureSyntaxFiles(t *testing.T) 
 	provider := GenerationProviderFunc(func(_ context.Context, snapshot SourceSnapshot) (Generation, ReleaseFunc, error) {
 		overrides := snapshotOverlayMap(snapshot)
 		fsys := baseFS
-		var ov *utils.OverlayVFS
+		var ov *hostfs.OverlayVFS
 		if len(overrides) > 0 {
-			ov = utils.NewTypedOverlayVFS(baseFS, overrides)
+			ov = hostfs.NewTypedOverlayVFS(baseFS, overrides)
 			fsys = ov
 		}
 		typed := projects(ov)
-		rootHost := utils.WithParseCache(utils.CreateCompilerHost(root, fsys), parseCache)
+		rootHost := hostfs.WithParseCache(hostfs.CreateCompilerHost(root, fsys), parseCache)
 		if ov != nil {
-			rootHost = utils.WithCompilerCaches(utils.CreateCompilerHost(root, fsys), parseCache, parseCache.OverlaySources(ov))
+			rootHost = hostfs.WithCompilerCaches(hostfs.CreateCompilerHost(root, fsys), parseCache, parseCache.OverlaySources(ov))
 		}
 		progC, err := program.NewFromRoots(program.RootOptions{
 			RootFileNames:   []string{c1Path, c2Path, c3Path},
@@ -838,9 +839,9 @@ func TestAutofixReevaluatesUntouchedImporterInTypedProgram(t *testing.T) {
 	}
 
 	provider := GenerationProviderFunc(func(_ context.Context, snapshot SourceSnapshot) (Generation, ReleaseFunc, error) {
-		var ov *utils.OverlayVFS
+		var ov *hostfs.OverlayVFS
 		if !snapshot.Empty() {
-			ov = utils.NewTypedOverlayVFS(baseFS, snapshotOverlayMap(snapshot))
+			ov = hostfs.NewTypedOverlayVFS(baseFS, snapshotOverlayMap(snapshot))
 		}
 		programs := projects(ov)
 		current := programs[0].GetSourceFile(importerPath)
@@ -922,7 +923,7 @@ func testAutofixImporter(t *testing.T, separate bool) {
 	}
 
 	baseFS := bundled.WrapFS(cachedvfs.From(osvfs.FS()))
-	parseCache := utils.NewParseCache()
+	parseCache := hostfs.NewParseCache()
 
 	var exporter *ast.SourceFile
 	crossFileRules := []rule.ConfiguredRule{
@@ -968,13 +969,13 @@ func testAutofixImporter(t *testing.T, separate bool) {
 	provider := GenerationProviderFunc(func(_ context.Context, snapshot SourceSnapshot) (Generation, ReleaseFunc, error) {
 		overrides := snapshotOverlayMap(snapshot)
 		fsys := baseFS
-		baseHost := utils.CreateCompilerHost(root, fsys)
-		host := utils.WithParseCache(baseHost, parseCache)
+		baseHost := hostfs.CreateCompilerHost(root, fsys)
+		host := hostfs.WithParseCache(baseHost, parseCache)
 		if len(overrides) > 0 {
-			ov := utils.NewTypedOverlayVFS(baseFS, overrides)
+			ov := hostfs.NewTypedOverlayVFS(baseFS, overrides)
 			fsys = ov
-			baseHost = utils.CreateCompilerHost(root, fsys)
-			host = utils.WithCompilerCaches(baseHost, parseCache, parseCache.OverlaySources(ov))
+			baseHost = hostfs.CreateCompilerHost(root, fsys)
+			host = hostfs.WithCompilerCaches(baseHost, parseCache, parseCache.OverlaySources(ov))
 		}
 		prog, err := program.NewFromRoots(program.RootOptions{
 			RootFileNames:   []string{exporterPath, importerPath},
@@ -1033,12 +1034,12 @@ func testAutofixImporter(t *testing.T, separate bool) {
 
 func TestAutofixCrossFileMetadataChangesWithStableASTs(t *testing.T) {
 	const app, dep, manifest = "/proj/app.ts", "/proj/sub/types.d.ts", "/proj/sub/package.json"
-	fs := utils.NewTypedOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
+	fs := hostfs.NewTypedOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
 		app:      "export {};",
 		dep:      "export declare const a: number;",
 		manifest: `{"type":"commonjs"}`,
 	})
-	cache := utils.NewParseCache()
+	cache := hostfs.NewParseCache()
 	rules := []rule.ConfiguredRule{{
 		Name: "test/package-type", Severity: rule.SeverityError, RequiresCrossFileAST: true,
 		Run: func(ctx rule.RuleContext) rule.RuleListeners {
@@ -1059,8 +1060,8 @@ func TestAutofixCrossFileMetadataChangesWithStableASTs(t *testing.T) {
 	}}
 	var original *ast.SourceFile
 	provider := GenerationProviderFunc(func(_ context.Context, snapshot SourceSnapshot) (Generation, ReleaseFunc, error) {
-		ov := utils.NewTypedOverlayVFS(fs, snapshotOverlayMap(snapshot))
-		host := utils.WithCompilerCaches(utils.CreateCompilerHost("/proj", ov), cache, cache.OverlaySources(ov))
+		ov := hostfs.NewTypedOverlayVFS(fs, snapshotOverlayMap(snapshot))
+		host := hostfs.WithCompilerCaches(hostfs.CreateCompilerHost("/proj", ov), cache, cache.OverlaySources(ov))
 		build := func(roots ...string) *program.Program {
 			p, err := program.NewFromRoots(program.RootOptions{
 				RootFileNames: roots, Host: host, SingleThreaded: true,
@@ -1126,7 +1127,7 @@ func testAutofixBOM(t *testing.T, throughAlias bool) {
 	var aliasRuns int
 	var aliasAST *ast.SourceFile
 	baseFS := bundled.WrapFS(cachedvfs.From(osvfs.FS()))
-	parseCache := utils.NewParseCache()
+	parseCache := hostfs.NewParseCache()
 	var markedASTs []*ast.SourceFile
 
 	bomAndStepRules := []rule.ConfiguredRule{
@@ -1176,13 +1177,13 @@ func testAutofixBOM(t *testing.T, throughAlias bool) {
 	provider := GenerationProviderFunc(func(_ context.Context, snapshot SourceSnapshot) (Generation, ReleaseFunc, error) {
 		overrides := snapshotOverlayMap(snapshot)
 		fsys := baseFS
-		baseHost := utils.CreateCompilerHost(root, fsys)
-		host := utils.WithParseCache(baseHost, parseCache)
+		baseHost := hostfs.CreateCompilerHost(root, fsys)
+		host := hostfs.WithParseCache(baseHost, parseCache)
 		if len(overrides) > 0 {
-			ov := utils.NewTypedOverlayVFS(baseFS, overrides)
+			ov := hostfs.NewTypedOverlayVFS(baseFS, overrides)
 			fsys = ov
-			baseHost = utils.CreateCompilerHost(root, fsys)
-			host = utils.WithCompilerCaches(baseHost, parseCache, parseCache.OverlaySources(ov))
+			baseHost = hostfs.CreateCompilerHost(root, fsys)
+			host = hostfs.WithCompilerCaches(baseHost, parseCache, parseCache.OverlaySources(ov))
 		}
 		prog, err := program.NewFromRoots(program.RootOptions{
 			RootFileNames:   paths,
@@ -1291,12 +1292,12 @@ func BenchmarkPipelineSingleTargetAutofix1000SourcesAllocations(b *testing.B) {
 		rootNames = append(rootNames, path)
 	}
 	targetFile := rootNames[0]
-	fsys := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), files)
-	rawProg, err := utils.CreateProgramFromOptions(
+	fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), files)
+	rawProg, err := hostfs.CreateProgramFromOptions(
 		true,
 		&core.CompilerOptions{NoLib: core.TSTrue, Strict: core.TSTrue},
 		rootNames,
-		utils.CreateCompilerHost(root, fsys),
+		hostfs.CreateCompilerHost(root, fsys),
 	)
 	if err != nil {
 		b.Fatal(err)
@@ -1353,7 +1354,7 @@ func TestAutofixCacheMatchesEquivalentCompilerOptionsWithDistinctEmptyPaths(t *t
 	}
 
 	baseFS := bundled.WrapFS(cachedvfs.From(osvfs.FS()))
-	parseCache := utils.NewParseCache()
+	parseCache := hostfs.NewParseCache()
 	var stayRuns atomic.Int32
 	var roundNum atomic.Int32
 
@@ -1380,13 +1381,13 @@ func TestAutofixCacheMatchesEquivalentCompilerOptionsWithDistinctEmptyPaths(t *t
 	provider := GenerationProviderFunc(func(_ context.Context, snapshot SourceSnapshot) (Generation, ReleaseFunc, error) {
 		overrides := snapshotOverlayMap(snapshot)
 		fsys := baseFS
-		baseHost := utils.CreateCompilerHost(root, fsys)
-		host := utils.WithParseCache(baseHost, parseCache)
+		baseHost := hostfs.CreateCompilerHost(root, fsys)
+		host := hostfs.WithParseCache(baseHost, parseCache)
 		if len(overrides) > 0 {
-			ov := utils.NewTypedOverlayVFS(baseFS, overrides)
+			ov := hostfs.NewTypedOverlayVFS(baseFS, overrides)
 			fsys = ov
-			baseHost = utils.CreateCompilerHost(root, fsys)
-			host = utils.WithCompilerCaches(baseHost, parseCache, parseCache.OverlaySources(ov))
+			baseHost = hostfs.CreateCompilerHost(root, fsys)
+			host = hostfs.WithCompilerCaches(baseHost, parseCache, parseCache.OverlaySources(ov))
 		}
 		// Construct two non-nil empty Paths OrderedMaps with different allocation
 		// histories: round 0 uses a zero-allocated empty OrderedMap, while round 1
@@ -1475,7 +1476,7 @@ func testAutofixSubpath(t *testing.T, remap bool) {
 	}
 
 	baseFS := bundled.WrapFS(cachedvfs.From(osvfs.FS()))
-	parseCache := utils.NewParseCache()
+	parseCache := hostfs.NewParseCache()
 	var appASTs []*ast.SourceFile
 	var typedNumberObservations atomic.Int32
 
@@ -1537,12 +1538,12 @@ func testAutofixSubpath(t *testing.T, remap bool) {
 	provider := GenerationProviderFunc(func(_ context.Context, snapshot SourceSnapshot) (Generation, ReleaseFunc, error) {
 		overrides := snapshotOverlayMap(snapshot)
 		fsys := baseFS
-		var ov *utils.OverlayVFS
-		rootHost := utils.WithParseCache(utils.CreateCompilerHost(root, fsys), parseCache)
+		var ov *hostfs.OverlayVFS
+		rootHost := hostfs.WithParseCache(hostfs.CreateCompilerHost(root, fsys), parseCache)
 		if len(overrides) > 0 {
-			ov = utils.NewTypedOverlayVFS(baseFS, overrides)
+			ov = hostfs.NewTypedOverlayVFS(baseFS, overrides)
 			fsys = ov
-			rootHost = utils.WithCompilerCaches(utils.CreateCompilerHost(root, fsys), parseCache, parseCache.OverlaySources(ov))
+			rootHost = hostfs.WithCompilerCaches(hostfs.CreateCompilerHost(root, fsys), parseCache, parseCache.OverlaySources(ov))
 		}
 		tsProg := projects(ov)[0]
 		appASTs = append(appASTs, tsProg.GetSourceFile(appPath))
@@ -1620,7 +1621,7 @@ func TestAutofixSourceFilesEnumerationPreservesUntouchedProjectReuseAndRerunsTou
 	cStay := tspath.ResolvePath(root, "scripts/c_stay.js")
 
 	baseFS := bundled.WrapFS(cachedvfs.From(osvfs.FS()))
-	parseCache := utils.NewParseCache()
+	parseCache := hostfs.NewParseCache()
 	projects := autofixProjects(t, baseFS, root, "proj-a/tsconfig.json", "proj-b/tsconfig.json")
 	var untouchedScriptRuns atomic.Int32
 	var touchedSiblingRuns atomic.Int32
@@ -1663,15 +1664,15 @@ func TestAutofixSourceFilesEnumerationPreservesUntouchedProjectReuseAndRerunsTou
 	provider := GenerationProviderFunc(func(_ context.Context, snapshot SourceSnapshot) (Generation, ReleaseFunc, error) {
 		overrides := snapshotOverlayMap(snapshot)
 		fsys := baseFS
-		var ov *utils.OverlayVFS
+		var ov *hostfs.OverlayVFS
 		if len(overrides) > 0 {
-			ov = utils.NewTypedOverlayVFS(baseFS, overrides)
+			ov = hostfs.NewTypedOverlayVFS(baseFS, overrides)
 			fsys = ov
 		}
 		typed := projects(ov)
-		rootHost := utils.WithParseCache(utils.CreateCompilerHost(root, fsys), parseCache)
+		rootHost := hostfs.WithParseCache(hostfs.CreateCompilerHost(root, fsys), parseCache)
 		if ov != nil {
-			rootHost = utils.WithCompilerCaches(utils.CreateCompilerHost(root, fsys), parseCache, parseCache.OverlaySources(ov))
+			rootHost = hostfs.WithCompilerCaches(hostfs.CreateCompilerHost(root, fsys), parseCache, parseCache.OverlaySources(ov))
 		}
 		progC, err := program.NewFromRoots(program.RootOptions{
 			RootFileNames:   []string{cEdit, cStay},
@@ -1743,7 +1744,7 @@ func testAutofixConfigDiagnostic(t *testing.T, from, to, want string) {
 	}
 
 	baseFS := bundled.WrapFS(cachedvfs.From(osvfs.FS()))
-	parseCache := utils.NewParseCache()
+	parseCache := hostfs.NewParseCache()
 
 	// Hold provenance constant so both the native and type-check caches
 	// have to validate the compiler inputs.
@@ -1778,16 +1779,16 @@ func testAutofixConfigDiagnostic(t *testing.T, from, to, want string) {
 	provider := GenerationProviderFunc(func(_ context.Context, snapshot SourceSnapshot) (Generation, ReleaseFunc, error) {
 		overrides := snapshotOverlayMap(snapshot)
 		fsys := baseFS
-		tsHost := utils.WithParseCache(utils.CreateCompilerHost(root, fsys), parseCache)
-		rootHost := utils.WithParseCache(utils.CreateCompilerHost(root, fsys), parseCache)
+		tsHost := hostfs.WithParseCache(hostfs.CreateCompilerHost(root, fsys), parseCache)
+		rootHost := hostfs.WithParseCache(hostfs.CreateCompilerHost(root, fsys), parseCache)
 		if len(overrides) > 0 {
-			ov := utils.NewTypedOverlayVFS(baseFS, overrides)
+			ov := hostfs.NewTypedOverlayVFS(baseFS, overrides)
 			fsys = ov
 			view := parseCache.OverlaySources(ov)
-			tsHost = utils.WithCompilerCaches(utils.CreateCompilerHost(root, fsys), parseCache, view)
-			rootHost = utils.WithCompilerCaches(utils.CreateCompilerHost(root, fsys), parseCache, view)
+			tsHost = hostfs.WithCompilerCaches(hostfs.CreateCompilerHost(root, fsys), parseCache, view)
+			rootHost = hostfs.WithCompilerCaches(hostfs.CreateCompilerHost(root, fsys), parseCache, view)
 		}
-		cp, err := utils.CreateProgram(true, fsys, root, "tsconfig.json", tsHost)
+		cp, err := hostfs.CreateProgram(true, fsys, root, "tsconfig.json", tsHost)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1862,8 +1863,8 @@ func build1000Source999ImportProgram(tb testing.TB) (*compiler.Program, string, 
 		}
 		rootNames = append(rootNames, path)
 	}
-	fsys := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), files)
-	rawProg, err := utils.CreateProgramFromOptions(
+	fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), files)
+	rawProg, err := hostfs.CreateProgramFromOptions(
 		true,
 		&core.CompilerOptions{
 			NoLib:            core.TSTrue,
@@ -1872,7 +1873,7 @@ func build1000Source999ImportProgram(tb testing.TB) (*compiler.Program, string, 
 			ModuleResolution: core.ModuleResolutionKindBundler,
 		},
 		rootNames,
-		utils.CreateCompilerHost(root, fsys),
+		hostfs.CreateCompilerHost(root, fsys),
 	)
 	if err != nil {
 		tb.Fatal(err)
@@ -1956,7 +1957,7 @@ func TestAutofixDirectCompilerProgramDetectsCompositeRootListChangeTS6307(t *tes
 	}
 
 	baseFS := bundled.WrapFS(cachedvfs.From(osvfs.FS()))
-	parseCache := utils.NewParseCache()
+	parseCache := hostfs.NewParseCache()
 
 	// Hold provenance constant so both the native and type-check caches
 	// have to validate the compiler inputs.
@@ -1991,16 +1992,16 @@ func TestAutofixDirectCompilerProgramDetectsCompositeRootListChangeTS6307(t *tes
 	provider := GenerationProviderFunc(func(_ context.Context, snapshot SourceSnapshot) (Generation, ReleaseFunc, error) {
 		overrides := snapshotOverlayMap(snapshot)
 		fsys := baseFS
-		tsHost := utils.WithParseCache(utils.CreateCompilerHost(root, fsys), parseCache)
-		cfgHost := utils.WithParseCache(utils.CreateCompilerHost(root, fsys), parseCache)
+		tsHost := hostfs.WithParseCache(hostfs.CreateCompilerHost(root, fsys), parseCache)
+		cfgHost := hostfs.WithParseCache(hostfs.CreateCompilerHost(root, fsys), parseCache)
 		if len(overrides) > 0 {
-			ov := utils.NewTypedOverlayVFS(baseFS, overrides)
+			ov := hostfs.NewTypedOverlayVFS(baseFS, overrides)
 			fsys = ov
 			view := parseCache.OverlaySources(ov)
-			tsHost = utils.WithCompilerCaches(utils.CreateCompilerHost(root, fsys), parseCache, view)
-			cfgHost = utils.WithCompilerCaches(utils.CreateCompilerHost(root, fsys), parseCache, view)
+			tsHost = hostfs.WithCompilerCaches(hostfs.CreateCompilerHost(root, fsys), parseCache, view)
+			cfgHost = hostfs.WithCompilerCaches(hostfs.CreateCompilerHost(root, fsys), parseCache, view)
 		}
-		cp, err := utils.CreateProgram(true, fsys, root, "tsconfig.json", tsHost)
+		cp, err := hostfs.CreateProgram(true, fsys, root, "tsconfig.json", tsHost)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2148,17 +2149,17 @@ func buildSecondProjectFixPrograms(tb testing.TB) (*compiler.Program, *compiler.
 		fixPath = "/proj2/fix.ts"
 	)
 	opts := &core.CompilerOptions{NoLib: core.TSTrue, Strict: core.TSTrue}
-	fs0 := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
+	fs0 := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
 		fixPath: "export let fixed = 1;\n",
 	})
-	raw0, err := utils.CreateProgramFromOptions(true, opts, []string{fixPath}, utils.CreateCompilerHost(root2, fs0))
+	raw0, err := hostfs.CreateProgramFromOptions(true, opts, []string{fixPath}, hostfs.CreateCompilerHost(root2, fs0))
 	if err != nil {
 		tb.Fatal(err)
 	}
-	fs1 := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
+	fs1 := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
 		fixPath: "export const fixed = 1;\n",
 	})
-	raw1, err := utils.CreateProgramFromOptions(true, opts, []string{fixPath}, utils.CreateCompilerHost(root2, fs1))
+	raw1, err := hostfs.CreateProgramFromOptions(true, opts, []string{fixPath}, hostfs.CreateCompilerHost(root2, fs1))
 	if err != nil {
 		tb.Fatal(err)
 	}
@@ -2168,12 +2169,12 @@ func buildSecondProjectFixPrograms(tb testing.TB) (*compiler.Program, *compiler.
 func TestAutofixNativeAndTypeDiagnosticsShareCheckerOrder(t *testing.T) {
 	const dependency = "/proj/dep.ts"
 	paths := []string{"/proj/a.ts", "/proj/b.ts"}
-	fs := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
+	fs := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
 		paths[0]:   "export const a: string = 0;",
 		paths[1]:   "export const b = 1;",
 		dependency: "export {};",
 	})
-	raw, err := utils.CreateProgramFromOptions(true, &core.CompilerOptions{Strict: core.TSTrue}, append(paths, dependency), utils.CreateCompilerHost("/proj", fs))
+	raw, err := hostfs.CreateProgramFromOptions(true, &core.CompilerOptions{Strict: core.TSTrue}, append(paths, dependency), hostfs.CreateCompilerHost("/proj", fs))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2201,7 +2202,7 @@ func TestAutofixNativeAndTypeDiagnosticsShareCheckerOrder(t *testing.T) {
 	})
 	t.Run("record only replayable native inputs", func(t *testing.T) {
 		source, err := program.NewFromRoots(program.RootOptions{
-			RootFileNames: paths, Host: utils.CreateCompilerHost("/proj", fs),
+			RootFileNames: paths, Host: hostfs.CreateCompilerHost("/proj", fs),
 			CompilerOptions: &core.CompilerOptions{}, SingleThreaded: true,
 		})
 		if err != nil {
@@ -2334,13 +2335,13 @@ func TestAutofixTwoRoundExternalFSReadSkipsWholeProjectSnapshot(t *testing.T) {
 		fsTarget   = "/unbound/fs.ts"
 		pureTarget = "/unbound/pure.ts"
 	)
-	unboundFS := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
+	unboundFS := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
 		fsTarget:   "export const a = 1;\n",
 		pureTarget: "export const b = 2;\n",
 	})
 	unboundProg, err := program.NewFromRoots(program.RootOptions{
 		RootFileNames:   []string{fsTarget, pureTarget},
-		Host:            utils.CreateCompilerHost("/unbound", unboundFS),
+		Host:            hostfs.CreateCompilerHost("/unbound", unboundFS),
 		CompilerOptions: &core.CompilerOptions{},
 		SingleThreaded:  true,
 	})

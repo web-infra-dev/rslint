@@ -2,12 +2,12 @@ package unicornutil
 
 import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
 // IsStaticPrimitiveArgument reports whether an expression has a statically known
 // primitive value whose numeric coercion cannot invoke user code.
-func IsStaticPrimitiveArgument(evaluator *utils.StaticStringEvaluator, node *ast.Node) bool {
+func IsStaticPrimitiveArgument(evaluator *staticeval.StaticStringEvaluator, node *ast.Node) bool {
 	if evaluator == nil || node == nil {
 		return false
 	}

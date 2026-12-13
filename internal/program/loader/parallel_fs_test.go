@@ -20,7 +20,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	rslintconfig "github.com/web-infra-dev/rslint/internal/config"
 	"github.com/web-infra-dev/rslint/internal/config/target"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func testParallelFS(base vfs.FS) *parallelProgramFS {
@@ -952,7 +952,7 @@ func TestParallelProgramFSChtimesDoesNotProbeTheWriteDestination(t *testing.T) {
 	warm := tspath.RootedPathFromAbsolute(tspath.ResolvePath(root, "warm"))
 	fresh := tspath.RootedPathFromAbsolute(tspath.ResolvePath(root, "fresh"))
 	var probes atomic.Int32
-	disk := utils.NewCachedDiskFS()
+	disk := hostfs.NewCachedDiskFS()
 	base := &parallelProgramTestFS{
 		FS: disk,
 		stat: func(p tspath.RootedPath) vfs.FileInfo {
@@ -998,8 +998,8 @@ func TestParallelProgramFSChtimesThroughOverlay(t *testing.T) {
 			if err := link(filepath.FromSlash(path.AsString()), filepath.FromSlash(alias.AsString())); err != nil {
 				t.Skipf("%s unavailable: %v", kind, err)
 			}
-			disk := utils.NewCachedDiskFS()
-			overlay := utils.NewOverlayVFS(disk, map[string]string{alias.AsString(): "virtual"})
+			disk := hostfs.NewCachedDiskFS()
+			overlay := hostfs.NewOverlayVFS(disk, map[string]string{alias.AsString(): "virtual"})
 			session := NewSession(overlay)
 			session.context.enableConcurrentProgramQueries()
 			view := session.context.compilerFS()
@@ -1211,7 +1211,7 @@ func TestParallelProgramFSMetadataAcrossVFSWrappers(t *testing.T) {
 		writeProgramBuildFixture(t, root, map[string]string{"disk.ts": "export {};"})
 		path := tspath.ResolvePath(root, "disk.ts")
 		alias := tspath.ResolvePath(root, "alias.ts")
-		disk := utils.NewCachedDiskFS()
+		disk := hostfs.NewCachedDiskFS()
 		for _, name := range []string{path, alias} {
 			frozen, err := WithFrozenIO(disk, nil, []target.File{{PathIdentity: rslintconfig.PathIdentity{
 				Path: name, CanonicalPath: path, CanonicalParentPath: root,
@@ -1224,7 +1224,7 @@ func TestParallelProgramFSMetadataAcrossVFSWrappers(t *testing.T) {
 				t.Fatalf("expected %s to use the projected disk cache", name)
 			}
 			virtual := tspath.ResolvePath(root, "virtual.ts")
-			overlay := testParallelFS(utils.NewOverlayVFS(frozen, map[string]string{virtual: "export {};"}))
+			overlay := testParallelFS(hostfs.NewOverlayVFS(frozen, map[string]string{virtual: "export {};"}))
 			if overlay.metadata.Load() == nil || !overlay.FileExists(tspath.RootedFilePathFromAbsolute(virtual)) {
 				t.Fatal("overlay needs its own metadata cache")
 			}
@@ -1442,7 +1442,7 @@ func TestParallelProgramFSMetadataAcrossVFSWrappers(t *testing.T) {
 				return base.Realpath(path)
 			},
 		}
-		overlay := utils.NewOverlayVFS(counting, virtual)
+		overlay := hostfs.NewOverlayVFS(counting, virtual)
 		session, programFS := openParallelSessionProgramFS(t, root, overlay)
 		for vPath := range virtual {
 			if programFS.Stat(tspath.RootedPathFromAbsolute(vPath)) == nil {
@@ -1565,7 +1565,7 @@ func TestParallelProgramFSMetadataAcrossVFSWrappers(t *testing.T) {
 			t.Fatal(err)
 		}
 		writeProgramBuildFixture(t, root, map[string]string{"alias.ts": "unrelated host file"})
-		backing := utils.NewOverlayVFS(frozen, nil)
+		backing := hostfs.NewOverlayVFS(frozen, nil)
 		initial := time.Unix(1700000000, 0)
 		updated := initial.Add(2 * time.Hour)
 		for _, p := range []tspath.RootedPath{alias, physical} {
@@ -1647,11 +1647,11 @@ func BenchmarkParallelProgramFSCachedQueries(b *testing.B) {
 			CanonicalParentPath: srcDir,
 		}},
 	}
-	frozen, err := WithFrozenIO(utils.NewCachedDiskFS(), spaces, files)
+	frozen, err := WithFrozenIO(hostfs.NewCachedDiskFS(), spaces, files)
 	if err != nil {
 		b.Fatal(err)
 	}
-	overlay := utils.NewOverlayVFS(frozen, map[string]string{filePath: "export const value = 2;"})
+	overlay := hostfs.NewOverlayVFS(frozen, map[string]string{filePath: "export const value = 2;"})
 	for _, backend := range []struct {
 		name string
 		fs   vfs.FS

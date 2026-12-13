@@ -21,7 +21,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	"github.com/web-infra-dev/rslint/internal/config"
 	"github.com/web-infra-dev/rslint/internal/testutil/txtarfs"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 type lintProgramStoreFixture struct {
@@ -1278,7 +1278,7 @@ func TestLintProgramStoreWindowsDriveURIs(t *testing.T) {
 			}
 			server := newTestServer()
 			server.cwd = "C:/repo"
-			server.fs = &exactCaseLSPProgramFS{FS: utils.NewOverlayVFS(&mockFS{}, files), files: files}
+			server.fs = &exactCaseLSPProgramFS{FS: hostfs.NewOverlayVFS(&mockFS{}, files), files: files}
 			server.initializeParams = &lsproto.InitializeParams{}
 			fixture := &lintProgramStoreFixture{
 				server: server, store: newLintProgramStore(server),

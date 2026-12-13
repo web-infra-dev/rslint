@@ -10,6 +10,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/modules"
 	"github.com/web-infra-dev/rslint/internal/utils/referencetracker"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
 // ReferenceTrace describes the reads, calls and constructors a Node rule needs.
@@ -21,7 +22,7 @@ type ReferenceTrace = referencetracker.Trace
 type ReferenceTracker struct {
 	*referencetracker.Tracker
 	ctx             rule.RuleContext
-	moduleEvaluator *utils.StaticStringEvaluator
+	moduleEvaluator *staticeval.StaticStringEvaluator
 }
 
 func NewReferenceTracker(ctx rule.RuleContext) *ReferenceTracker {
@@ -30,7 +31,7 @@ func NewReferenceTracker(ctx rule.RuleContext) *ReferenceTracker {
 
 func (tracker *ReferenceTracker) constantString(node *ast.Node) (string, bool) {
 	if tracker.moduleEvaluator == nil {
-		tracker.moduleEvaluator = utils.NewStaticStringEvaluatorWithoutScope()
+		tracker.moduleEvaluator = staticeval.NewStaticStringEvaluatorWithoutScope()
 	}
 	return tracker.moduleEvaluator.EvalToString(node)
 }

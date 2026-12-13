@@ -27,7 +27,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestOwnedCompilerProgramsShareCacheOnlyWithinBatch(t *testing.T) {
@@ -166,9 +166,9 @@ func TestSourceOnlyProgramOwnsBoundUniverseWithoutCheckerCapability(t *testing.T
 		tspath.ResolvePath(root, "a.ts"): `import "./b"; export const a = 1;`,
 		tspath.ResolvePath(root, "b.ts"): `import "./a"; export const b = 1;`,
 	}
-	fs := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), files)
-	host := utils.CreateCompilerHost(root, fs)
-	raw, err := utils.CreateProgramFromOptions(true, &core.CompilerOptions{
+	fs := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), files)
+	host := hostfs.CreateCompilerHost(root, fs)
+	raw, err := hostfs.CreateProgramFromOptions(true, &core.CompilerOptions{
 		Module: core.ModuleKindESNext,
 	}, []string{tspath.ResolvePath(root, "a.ts"), tspath.ResolvePath(root, "b.ts")}, host)
 	if err != nil {
@@ -215,11 +215,11 @@ func TestSourceOnlyProgramOwnsBoundUniverseWithoutCheckerCapability(t *testing.T
 func TestSourceOnlyProgramRejectsInvalidSourceGeneration(t *testing.T) {
 	const root = "/program-source-only-invalid-test"
 	fileName := tspath.ResolvePath(root, "a.ts")
-	fs := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
+	fs := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
 		fileName: "export const a = 1;",
 	})
-	host := utils.CreateCompilerHost(root, fs)
-	raw, err := utils.CreateProgramFromOptions(true, &core.CompilerOptions{}, []string{fileName}, host)
+	host := hostfs.CreateCompilerHost(root, fs)
+	raw, err := hostfs.CreateProgramFromOptions(true, &core.CompilerOptions{}, []string{fileName}, host)
 	if err != nil {
 		t.Fatalf("CreateProgramFromOptions: %v", err)
 	}
@@ -267,7 +267,7 @@ func TestRootProgramRejectsMissingHost(t *testing.T) {
 func TestRootProgramRejectsCaseFoldedRootCollision(t *testing.T) {
 	const root = "/program-case-fold-test"
 	fs := caseInsensitiveFS{FS: bundled.WrapFS(osvfs.FS())}
-	host := utils.CreateCompilerHost(root, fs)
+	host := hostfs.CreateCompilerHost(root, fs)
 	_, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
 		RootFileNames: []string{
 			tspath.ResolvePath(root, "Pkg.ts"),
@@ -284,12 +284,12 @@ func TestRootProgramRejectsCaseFoldedRootCollision(t *testing.T) {
 func TestRootProgramCachesSyntacticDiagnosticsDuringConstruction(t *testing.T) {
 	const root = "/program-root-syntax-test"
 	fileName := tspath.ResolvePath(root, "invalid.js")
-	fs := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
+	fs := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
 		fileName: "const value = ;",
 	})
 	sourceProgram, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
 		RootFileNames:   []string{fileName},
-		Host:            utils.CreateCompilerHost(root, fs),
+		Host:            hostfs.CreateCompilerHost(root, fs),
 		CompilerOptions: &core.CompilerOptions{AllowJs: core.TSTrue},
 	})
 	if err != nil {
@@ -344,10 +344,10 @@ func TestSourceFileLookupFastPathCaseSensitivityAndConcurrency(t *testing.T) {
 			} else {
 				baseFS = caseInsensitiveFS{FS: baseFS}
 			}
-			fs := utils.NewOverlayVFS(baseFS, files)
-			host := utils.CreateCompilerHost(root, fs)
+			fs := hostfs.NewOverlayVFS(baseFS, files)
+			host := hostfs.CreateCompilerHost(root, fs)
 
-			raw, err := utils.CreateProgramFromOptions(true, &core.CompilerOptions{
+			raw, err := hostfs.CreateProgramFromOptions(true, &core.CompilerOptions{
 				Module: core.ModuleKindESNext,
 				NoLib:  core.TSTrue,
 			}, []string{importerPath, upperPath}, host)
@@ -420,9 +420,9 @@ func TestSourceFileLookupFastPathCaseSensitivityAndConcurrency(t *testing.T) {
 
 func TestResolvedModuleFileCacheIsolatesProgramGenerations(t *testing.T) {
 	files := specifierCacheFiles(false)
-	fs := utils.NewOverlayVFS(caseInsensitiveFS{FS: bundled.WrapFS(osvfs.FS())}, files)
-	host := utils.CreateCompilerHost("/", fs)
-	raw, err := utils.CreateProgramFromOptions(
+	fs := hostfs.NewOverlayVFS(caseInsensitiveFS{FS: bundled.WrapFS(osvfs.FS())}, files)
+	host := hostfs.CreateCompilerHost("/", fs)
+	raw, err := hostfs.CreateProgramFromOptions(
 		true,
 		&core.CompilerOptions{AllowJs: core.TSTrue},
 		[]string{specifierCacheImporter},
@@ -506,10 +506,10 @@ func TestCaseInsensitiveResolvedModuleLookupOrder(t *testing.T) {
 	t.Run("case-insensitive", func(t *testing.T) {
 		t.Parallel()
 		counter := &countingCaseFS{FS: bundled.WrapFS(osvfs.FS()), caseSensitive: false}
-		fs := utils.NewOverlayVFS(counter, map[string]string{
+		fs := hostfs.NewOverlayVFS(counter, map[string]string{
 			mixedPath: `export const value = 1;`,
 		})
-		host := utils.CreateCompilerHost(root, fs)
+		host := hostfs.CreateCompilerHost(root, fs)
 		rootProg, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
 			RootFileNames:   []string{mixedPath},
 			Host:            host,
@@ -519,7 +519,7 @@ func TestCaseInsensitiveResolvedModuleLookupOrder(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewFromRoots: %v", err)
 		}
-		raw, err := utils.CreateProgramFromOptions(true, &core.CompilerOptions{
+		raw, err := hostfs.CreateProgramFromOptions(true, &core.CompilerOptions{
 			Module: core.ModuleKindESNext,
 			NoLib:  core.TSTrue,
 		}, []string{mixedPath}, host)
@@ -662,10 +662,10 @@ func TestCaseInsensitiveResolvedModuleLookupOrder(t *testing.T) {
 	t.Run("case-sensitive", func(t *testing.T) {
 		t.Parallel()
 		counter := &countingCaseFS{FS: bundled.WrapFS(osvfs.FS()), caseSensitive: true}
-		fs := utils.NewOverlayVFS(counter, map[string]string{
+		fs := hostfs.NewOverlayVFS(counter, map[string]string{
 			mixedPath: `export const value = 1;`,
 		})
-		host := utils.CreateCompilerHost(root, fs)
+		host := hostfs.CreateCompilerHost(root, fs)
 		rootProg, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
 			RootFileNames:   []string{mixedPath},
 			Host:            host,
@@ -714,9 +714,9 @@ func TestCaseInsensitiveFirstResolvedModuleLookupAvoidsWholeProgramIndex(t *test
 		roots = append(roots, name)
 	}
 	counter := &countingCaseFS{FS: bundled.WrapFS(osvfs.FS()), caseSensitive: false}
-	fs := utils.NewOverlayVFS(counter, files)
-	host := utils.CreateCompilerHost(root, fs)
-	raw, err := utils.CreateProgramFromOptions(true, &core.CompilerOptions{
+	fs := hostfs.NewOverlayVFS(counter, files)
+	host := hostfs.CreateCompilerHost(root, fs)
+	raw, err := hostfs.CreateProgramFromOptions(true, &core.CompilerOptions{
 		Module: core.ModuleKindESNext,
 		NoLib:  core.TSTrue,
 	}, roots, host)
@@ -813,12 +813,12 @@ func TestCompilerQueriesDeclarationDiagnosticsDoesNotDeadlockWithSingleSlotPool(
 	const root = "/program-decl-pool-test"
 	fileA := tspath.ResolvePath(root, "a.ts")
 	fileB := tspath.ResolvePath(root, "b.ts")
-	fs := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
+	fs := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
 		fileA: "export const answer = 42;\n",
 		fileB: "import { answer } from './a';\nexport const doubled = answer * 2;\n",
 	})
-	host := utils.CreateCompilerHost(root, fs)
-	base, err := utils.CreateProgramFromOptions(true, &core.CompilerOptions{
+	host := hostfs.CreateCompilerHost(root, fs)
+	base, err := hostfs.CreateProgramFromOptions(true, &core.CompilerOptions{
 		Declaration: core.TSTrue,
 		NoLib:       core.TSTrue,
 	}, []string{fileA, fileB}, host)
@@ -871,9 +871,9 @@ func TestCompilerQueriesDeclarationDiagnosticsDoesNotDeadlockWithSingleSlotPool(
 				i, i, i,
 			)
 		}
-		isoFS := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), isoFiles)
-		isoHost := utils.CreateCompilerHost(isoRoot, isoFS)
-		isoRaw, err := utils.CreateProgramFromOptions(false, &core.CompilerOptions{
+		isoFS := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), isoFiles)
+		isoHost := hostfs.CreateCompilerHost(isoRoot, isoFS)
+		isoRaw, err := hostfs.CreateProgramFromOptions(false, &core.CompilerOptions{
 			Declaration:          core.TSTrue,
 			IsolatedDeclarations: core.TSTrue,
 			NoLib:                core.TSTrue,
@@ -976,7 +976,7 @@ func TestNoEmitDiagnosticsCachesCompleteResultAndIgnoresCanceledCalls(t *testing
 	const root = "/program-no-emit-cache-test"
 	errorFile := tspath.ResolvePath(root, "error.ts")
 	queriesFile := tspath.ResolvePath(root, "queries.ts")
-	fs := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
+	fs := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
 		errorFile: "export const count: number = \"bad\";\n",
 		queriesFile: `// @ts-nocheck
 export {};
@@ -987,8 +987,8 @@ declare const eventName: string;
 getCallback()(eventName);
 `,
 	})
-	host := utils.CreateCompilerHost(root, fs)
-	raw, err := utils.CreateProgramFromOptions(true, &core.CompilerOptions{
+	host := hostfs.CreateCompilerHost(root, fs)
+	raw, err := hostfs.CreateProgramFromOptions(true, &core.CompilerOptions{
 		Strict:       core.TSTrue,
 		NoEmit:       core.TSTrue,
 		SkipLibCheck: core.TSTrue,
@@ -1118,11 +1118,11 @@ func (p *pausingCheckerPool) GetGlobalDiagnostics() []*ast.Diagnostic {
 func TestNoEmitDiagnosticsWaiterRespectsContextDeadlineAndLeaderCancel(t *testing.T) {
 	const root = "/program-no-emit-waiter-test"
 	errorFile := tspath.ResolvePath(root, "error.ts")
-	fs := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
+	fs := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
 		errorFile: "export const count: number = \"bad\";\n",
 	})
-	host := utils.CreateCompilerHost(root, fs)
-	base, err := utils.CreateProgramFromOptions(true, &core.CompilerOptions{
+	host := hostfs.CreateCompilerHost(root, fs)
+	base, err := hostfs.CreateProgramFromOptions(true, &core.CompilerOptions{
 		Strict:       core.TSTrue,
 		NoEmit:       core.TSTrue,
 		SkipLibCheck: core.TSTrue,
@@ -1290,8 +1290,8 @@ func buildDeclarationHeavyCompilerProgram(tb testing.TB, declCount int) *compile
 	}
 	virtualFiles[tspath.ResolvePath(dir, "index.ts")] = imports.String() + "export const root = 1;"
 	virtualFiles[tspath.ResolvePath(dir, "tsconfig.json")] = `{"compilerOptions":{"lib":["es2022","dom","dom.iterable"]},"files":["./index.ts"]}`
-	fsys := utils.NewOverlayVFS(baseFS, virtualFiles)
-	cp, err := utils.CreateProgram(false, fsys, dir, "tsconfig.json", utils.CreateCompilerHost(dir, fsys))
+	fsys := hostfs.NewOverlayVFS(baseFS, virtualFiles)
+	cp, err := hostfs.CreateProgram(false, fsys, dir, "tsconfig.json", hostfs.CreateCompilerHost(dir, fsys))
 	if err != nil {
 		tb.Fatalf("CreateProgram: %v", err)
 	}
@@ -1320,14 +1320,14 @@ func TestIsSourceFileDefaultLibraryAndNonDefaultCount(t *testing.T) {
 	})
 
 	t.Run("matches declaration roots by resolved source identity across case folding, extensionless roots, and project-reference redirects", func(t *testing.T) {
-		ciOverlay := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
+		ciOverlay := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
 			"/virtual-ci/entry.ts":      `import "./types"; export const x = 1;`,
 			"/virtual-ci/Types.d.ts":    "export declare const y: number;",
 			"/virtual-ci/types.d.ts":    "export declare const y: number;",
 			"/virtual-ci/tsconfig.json": `{"compilerOptions":{"noLib":true},"files":["entry.ts","Types.d.ts"]}`,
 		})
 		baseFS := &caseInsensitiveTestFS{FS: ciOverlay}
-		cp, err := utils.CreateProgram(false, baseFS, "/virtual-ci", "tsconfig.json", utils.CreateCompilerHost("/virtual-ci", baseFS))
+		cp, err := hostfs.CreateProgram(false, baseFS, "/virtual-ci", "tsconfig.json", hostfs.CreateCompilerHost("/virtual-ci", baseFS))
 		if err != nil {
 			t.Fatalf("CreateProgram case-folded root: %v", err)
 		}
@@ -1348,11 +1348,11 @@ func TestIsSourceFileDefaultLibraryAndNonDefaultCount(t *testing.T) {
 			t.Fatalf("case-folded root len(FirstPartySourceFiles()) = %d, want 2 (entry.ts + Types.d.ts)", got)
 		}
 
-		extensionlessFS := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
+		extensionlessFS := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
 			"/virtual-extensionless/Types.d.ts":    "export declare const z: string;",
 			"/virtual-extensionless/tsconfig.json": `{"compilerOptions":{"noLib":true},"files":["Types"]}`,
 		})
-		cpExtensionless, err := utils.CreateProgram(false, extensionlessFS, "/virtual-extensionless", "tsconfig.json", utils.CreateCompilerHost("/virtual-extensionless", extensionlessFS))
+		cpExtensionless, err := hostfs.CreateProgram(false, extensionlessFS, "/virtual-extensionless", "tsconfig.json", hostfs.CreateCompilerHost("/virtual-extensionless", extensionlessFS))
 		if err != nil {
 			t.Fatalf("CreateProgram extensionless root: %v", err)
 		}
@@ -1361,14 +1361,14 @@ func TestIsSourceFileDefaultLibraryAndNonDefaultCount(t *testing.T) {
 			t.Fatalf("extensionless root len(FirstPartySourceFiles()) = %d, want 1 (Types.d.ts)", got)
 		}
 
-		redirectFS := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
+		redirectFS := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
 			"/virtual-ref/lib/tsconfig.json":   `{"compilerOptions":{"composite":true,"noLib":true,"rootDir":"src","outDir":"dist"},"files":["src/model.ts"]}`,
 			"/virtual-ref/lib/src/model.ts":    "export interface Model { id: string }",
 			"/virtual-ref/lib/dist/model.d.ts": "export interface Model { id: string }\n",
 			"/virtual-ref/app/tsconfig.json":   `{"compilerOptions":{"noLib":true},"files":["entry.ts","../lib/src/model.ts"],"references":[{"path":"../lib"}]}`,
 			"/virtual-ref/app/entry.ts":        "export const ok = 1;\n",
 		})
-		cpRedirect, err := utils.CreateProgram(false, redirectFS, "/virtual-ref/app", "tsconfig.json", utils.CreateCompilerHost("/virtual-ref/app", redirectFS))
+		cpRedirect, err := hostfs.CreateProgram(false, redirectFS, "/virtual-ref/app", "tsconfig.json", hostfs.CreateCompilerHost("/virtual-ref/app", redirectFS))
 		if err != nil {
 			t.Fatalf("CreateProgram project-reference redirect: %v", err)
 		}
@@ -1392,8 +1392,8 @@ func TestIsSourceFileDefaultLibraryAndNonDefaultCount(t *testing.T) {
 			fileList.WriteString(`,"` + name + `"`)
 		}
 		mixedFiles["/workspace/App/tsconfig.json"] = `{"compilerOptions":{"noLib":true},"files":[` + fileList.String() + `]}`
-		mixedFS := utils.NewOverlayVFS(counter, mixedFiles)
-		cpMixed, err := utils.CreateProgram(false, mixedFS, "/workspace/App", "tsconfig.json", utils.CreateCompilerHost("/workspace/App", mixedFS))
+		mixedFS := hostfs.NewOverlayVFS(counter, mixedFiles)
+		cpMixed, err := hostfs.CreateProgram(false, mixedFS, "/workspace/App", "tsconfig.json", hostfs.CreateCompilerHost("/workspace/App", mixedFS))
 		if err != nil {
 			t.Fatalf("CreateProgram mixed-case directory: %v", err)
 		}
@@ -1421,8 +1421,8 @@ func TestIsSourceFileDefaultLibraryAndNonDefaultCount(t *testing.T) {
 			"/virtual-explicit-lib/index.ts":      "export const s = Symbol();",
 			"/virtual-explicit-lib/tsconfig.json": `{"compilerOptions":{"lib":["es5","es2015.symbol"],"types":[]},"files":["index.ts","bundled:///libs/lib.es2015.symbol.d.ts"]}`,
 		}
-		fsys := utils.NewOverlayVFS(baseFS, virtualFiles)
-		cp, err := utils.CreateProgram(false, fsys, dir, "tsconfig.json", utils.CreateCompilerHost(dir, fsys))
+		fsys := hostfs.NewOverlayVFS(baseFS, virtualFiles)
+		cp, err := hostfs.CreateProgram(false, fsys, dir, "tsconfig.json", hostfs.CreateCompilerHost(dir, fsys))
 		if err != nil {
 			t.Fatalf("CreateProgram: %v", err)
 		}
@@ -1441,14 +1441,14 @@ func TestIsSourceFileDefaultLibraryAndNonDefaultCount(t *testing.T) {
 
 	t.Run("roots-backed fallback prepares default-library paths once", func(t *testing.T) {
 		baseFS := bundled.WrapFS(osvfs.FS())
-		host := utils.CreateCompilerHost("/virtual-roots", baseFS)
+		host := hostfs.CreateCompilerHost("/virtual-roots", baseFS)
 		defaultLibFile := tspath.CombinePaths(host.DefaultLibraryPath().AsString(), "lib.es2022.d.ts")
 		virtualFiles := map[string]string{
 			"/virtual-roots/user.d.ts": "export declare const u: number;",
 			"/virtual-roots/index.ts":  "export const x = 1;",
 		}
-		fsys := utils.NewOverlayVFS(baseFS, virtualFiles)
-		rootsHost := utils.CreateCompilerHost("/virtual-roots", fsys)
+		fsys := hostfs.NewOverlayVFS(baseFS, virtualFiles)
+		rootsHost := hostfs.CreateCompilerHost("/virtual-roots", fsys)
 		rootsProg, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
 			RootFileNames: []string{defaultLibFile, "/virtual-roots/user.d.ts", "/virtual-roots/index.ts"},
 			Host:          rootsHost,
@@ -1479,9 +1479,9 @@ func TestNewFromBoundSourcesPreservesDefaultLibraryFlag(t *testing.T) {
 		"/virtual-es2015/tsconfig.json": `{"compilerOptions":{"target":"es2015","lib":["es2015"],"types":[]},"files":["index.ts"]}`,
 		"/virtual-es2015/index.ts":      `interface Array<T> { custom(): T }`,
 	}
-	fsys := utils.NewOverlayVFS(baseFS, virtualFiles)
-	host := utils.CreateCompilerHost("/virtual-es2015", fsys)
-	cp, err := utils.CreateProgram(true, fsys, "/virtual-es2015", "tsconfig.json", host)
+	fsys := hostfs.NewOverlayVFS(baseFS, virtualFiles)
+	host := hostfs.CreateCompilerHost("/virtual-es2015", fsys)
+	cp, err := hostfs.CreateProgram(true, fsys, "/virtual-es2015", "tsconfig.json", host)
 	if err != nil {
 		t.Fatalf("CreateProgram: %v", err)
 	}
@@ -1546,7 +1546,7 @@ func (f *caseInsensitiveTestFS) CaseSensitivity() tspath.CaseSensitivity {
 }
 
 func testParsedCommandLine(opts *core.CompilerOptions, fileNames []string, host compiler.CompilerHost) *tsoptions.ParsedCommandLine {
-	cwd := utils.HostCurrentDirectory(host)
+	cwd := hostfs.HostCurrentDirectory(host)
 	rooted := make([]tspath.RootedFilePath, len(fileNames))
 	for i, name := range fileNames {
 		rooted[i] = tspath.ToRootedFilePath(name, cwd)
@@ -1610,8 +1610,8 @@ func TestReclaimableCheckerPoolZeroAllocDeclarationDiagnosticsAndShrink(t *testi
 			)
 		}
 	}
-	fsys := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), files)
-	host := utils.CreateCompilerHost(root, fsys)
+	fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), files)
+	host := hostfs.CreateCompilerHost(root, fsys)
 	targetNames := names[1:]
 
 	buildReclaimable := func(targets int, isolatedDecls bool) *lintprogram.Program {
@@ -1624,7 +1624,7 @@ func TestReclaimableCheckerPoolZeroAllocDeclarationDiagnosticsAndShrink(t *testi
 			opts.IsolatedDeclarations = core.TSTrue
 		}
 		cfg := testParsedCommandLine(opts, names, host)
-		raw, err := utils.CreateProgramFromParsedConfigLenientWithCheckerPool(
+		raw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
 			false,
 			cfg,
 			host,
@@ -1758,13 +1758,13 @@ func TestReclaimableCheckerPoolTargetPartitioningAndBoundedWholeProgramDiagnosti
 			files[name] = "export const ok: number = 1234567890;\n"
 		}
 	}
-	fsys := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), files)
-	host := utils.CreateCompilerHost(root, fsys)
+	fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), files)
+	host := hostfs.CreateCompilerHost(root, fsys)
 
 	t.Run("balances 64 selected targets across all 4 checkers in 256-file program", func(t *testing.T) {
 		targetSlice := names[:selectedTargets]
 		cfg := testParsedCommandLine(&core.CompilerOptions{NoLib: core.TSTrue}, names, host)
-		raw, err := utils.CreateProgramFromParsedConfigLenientWithCheckerPool(
+		raw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
 			false,
 			cfg,
 			host,
@@ -1804,7 +1804,7 @@ func TestReclaimableCheckerPoolTargetPartitioningAndBoundedWholeProgramDiagnosti
 
 	t.Run("whole-program SemanticDiagnostics with 1 held checker bounds waiters to caller", func(t *testing.T) {
 		cfg := testParsedCommandLine(&core.CompilerOptions{NoLib: core.TSTrue}, names, host)
-		raw, err := utils.CreateProgramFromParsedConfigLenientWithCheckerPool(
+		raw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
 			false,
 			cfg,
 			host,
@@ -1856,10 +1856,10 @@ func TestReclaimableCheckerPoolConcurrentQueriesDuringShrink(t *testing.T) {
 		names = append(names, name)
 		files[name] = fmt.Sprintf("export const x%d = %d;\n", i, i)
 	}
-	fsys := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), files)
-	host := utils.CreateCompilerHost(root, fsys)
+	fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), files)
+	host := hostfs.CreateCompilerHost(root, fsys)
 	cfg := testParsedCommandLine(&core.CompilerOptions{NoLib: core.TSTrue}, names, host)
-	raw, err := utils.CreateProgramFromParsedConfigLenientWithCheckerPool(
+	raw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
 		false,
 		cfg,
 		host,
@@ -1921,9 +1921,9 @@ func TestReclaimableCheckerPoolSymlinkTargetsNoCheckAndPathGC(t *testing.T) {
 		}
 		cwd := tspath.NormalizePath(tmp)
 		fsys := bundled.WrapFS(osvfs.FS())
-		host := utils.CreateCompilerHost(cwd, fsys)
+		host := hostfs.CreateCompilerHost(cwd, fsys)
 		cfg := testParsedCommandLine(&core.CompilerOptions{NoLib: core.TSTrue}, rootNames, host)
-		raw, err := utils.CreateProgramFromParsedConfigLenientWithCheckerPool(
+		raw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
 			false,
 			cfg,
 			host,
@@ -1967,14 +1967,14 @@ func TestReclaimableCheckerPoolSymlinkTargetsNoCheckAndPathGC(t *testing.T) {
 			names = append(names, name)
 			files[name] = fmt.Sprintf("export const bad%d: string = %d;\n", i, i)
 		}
-		fsys := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), files)
-		host := utils.CreateCompilerHost(root, fsys)
+		fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), files)
+		host := hostfs.CreateCompilerHost(root, fsys)
 		for _, shrinkFirst := range []bool{false, true} {
 			cfg := testParsedCommandLine(&core.CompilerOptions{
 				NoLib:   core.TSTrue,
 				NoCheck: core.TSTrue,
 			}, names, host)
-			raw, err := utils.CreateProgramFromParsedConfigLenientWithCheckerPool(
+			raw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
 				false,
 				cfg,
 				host,
@@ -2015,8 +2015,8 @@ func TestReclaimableCheckerPoolSymlinkTargetsNoCheckAndPathGC(t *testing.T) {
 			names = append(names, name)
 			files[name] = fmt.Sprintf("export const v%d = %d;\n", i, i)
 		}
-		fsys := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), files)
-		host := utils.CreateCompilerHost(root, fsys)
+		fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), files)
+		host := hostfs.CreateCompilerHost(root, fsys)
 		cfg := testParsedCommandLine(&core.CompilerOptions{NoLib: core.TSTrue}, names, host)
 
 		buildAndPartition := func() (*lintprogram.Program, func(*compiler.Program) compiler.CheckerPool, weak.Pointer[byte]) {
@@ -2026,7 +2026,7 @@ func TestReclaimableCheckerPoolSymlinkTargetsNoCheckAndPathGC(t *testing.T) {
 			heapTarget = ""
 			_ = heapTarget
 
-			raw, err := utils.CreateProgramFromParsedConfigLenientWithCheckerPool(false, cfg, host, false, factory)
+			raw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(false, cfg, host, false, factory)
 			if err != nil {
 				t.Fatalf("CreateProgramFromParsedConfigLenientWithCheckerPool: %v", err)
 			}
@@ -2066,7 +2066,7 @@ func TestProgramResolutionFSProjectReferenceRedirects(t *testing.T) {
 }`,
 		tspath.ResolvePath(root, "child/feature.ts"): `export const feature = 1;`,
 	}
-	fsys := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), files)
+	fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), files)
 	distDir := tspath.ResolvePath(root, "dist")
 	dtsFile := tspath.ResolvePath(root, "dist/feature.d.ts")
 
@@ -2074,8 +2074,8 @@ func TestProgramResolutionFSProjectReferenceRedirects(t *testing.T) {
 	// declaration directories and files without retaining *compiler.Program.
 	var rawWeak weak.Pointer[compiler.Program]
 	func() {
-		host := utils.CreateCompilerHost(root, fsys)
-		raw, err := utils.CreateProgramUsingProjectReferenceSources(true, fsys, root, "tsconfig.json", host)
+		host := hostfs.CreateCompilerHost(root, fsys)
+		raw, err := hostfs.CreateProgramUsingProjectReferenceSources(true, fsys, root, "tsconfig.json", host)
 		if err != nil {
 			t.Fatalf("CreateProgramUsingProjectReferenceSources: %v", err)
 		}
@@ -2138,8 +2138,8 @@ func TestProgramResolutionFSProjectReferenceRedirects(t *testing.T) {
 		}
 		rootDir := tspath.NormalizePath(diskRoot)
 		counter := &countingProgramVFS{FS: bundled.WrapFS(osvfs.FS())}
-		host := utils.CreateCompilerHost(rootDir, counter)
-		raw, err := utils.CreateProgramUsingProjectReferenceSources(true, counter, rootDir, "tsconfig.json", host)
+		host := hostfs.CreateCompilerHost(rootDir, counter)
+		raw, err := hostfs.CreateProgramUsingProjectReferenceSources(true, counter, rootDir, "tsconfig.json", host)
 		if err != nil {
 			t.Fatalf("CreateProgramUsingProjectReferenceSources: %v", err)
 		}
@@ -2167,8 +2167,8 @@ func TestProgramResolutionFSProjectReferenceRedirects(t *testing.T) {
 	})
 
 	// Without source redirects active, ResolutionFS returns p.FS() unchanged.
-	host := utils.CreateCompilerHost(root, fsys)
-	rawNoRedirect, err := utils.CreateProgram(true, fsys, root, "tsconfig.json", host)
+	host := hostfs.CreateCompilerHost(root, fsys)
+	rawNoRedirect, err := hostfs.CreateProgram(true, fsys, root, "tsconfig.json", host)
 	if err != nil {
 		t.Fatalf("CreateProgram: %v", err)
 	}
@@ -2209,10 +2209,10 @@ func (c *countingProgramVFS) GetAccessibleEntries(path tspath.RootedDirectoryPat
 func TestReclaimableCheckerPoolReplacesCanceledCheckerOnRelease(t *testing.T) {
 	const root = "/reclaimable-pool-cancel-test"
 	file := tspath.ResolvePath(root, "a.ts")
-	fs := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
+	fs := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
 		file: "export const value: number = 1;\n",
 	})
-	host := utils.CreateCompilerHost(root, fs)
+	host := hostfs.CreateCompilerHost(root, fs)
 	cfg := tsoptions.NewParsedCommandLine(
 		&core.CompilerOptions{
 			Strict:       core.TSTrue,
@@ -2221,10 +2221,10 @@ func TestReclaimableCheckerPoolReplacesCanceledCheckerOnRelease(t *testing.T) {
 		},
 		[]tspath.RootedFilePath{tspath.RootedFilePathFromAbsolute(file)},
 		nil,
-		utils.HostCurrentDirectory(host),
+		hostfs.HostCurrentDirectory(host),
 		host.FS().CaseSensitivity(),
 	)
-	raw, err := utils.CreateProgramFromParsedConfigLenientWithCheckerPool(
+	raw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
 		false,
 		cfg,
 		host,
@@ -2286,8 +2286,8 @@ func TestProgramPackageNamesImmutableAcrossDiskManifestEdits(t *testing.T) {
 		mainPath := write("main.ts", `export const x = AMBIENT;`+"\n")
 
 		normDir := tspath.NormalizePath(dir)
-		host := utils.CreateCompilerHost(normDir, osvfs.FS())
-		raw, err := utils.CreateProgramFromOptions(
+		host := hostfs.CreateCompilerHost(normDir, osvfs.FS())
+		raw, err := hostfs.CreateProgramFromOptions(
 			false,
 			&core.CompilerOptions{
 				NoLib:            core.TSTrue,
@@ -2374,8 +2374,8 @@ func TestProgramPackageNamesImmutableAcrossDiskManifestEdits(t *testing.T) {
 		mainPath := write("main.ts", "export const fn = runAmbient;\n")
 
 		normDir := tspath.NormalizePath(dir)
-		host := utils.CreateCompilerHost(normDir, osvfs.FS())
-		raw, err := utils.CreateProgramFromOptions(
+		host := hostfs.CreateCompilerHost(normDir, osvfs.FS())
+		raw, err := hostfs.CreateProgramFromOptions(
 			false,
 			&core.CompilerOptions{
 				NoLib:            core.TSTrue,
@@ -2432,8 +2432,8 @@ func TestProgramPackageNamesImmutableAcrossDiskManifestEdits(t *testing.T) {
 		mainPath := write("main.ts", "export const fn = runSafe;\n")
 
 		normDir := tspath.NormalizePath(dir)
-		host := utils.CreateCompilerHost(normDir, osvfs.FS())
-		raw, err := utils.CreateProgramFromOptions(
+		host := hostfs.CreateCompilerHost(normDir, osvfs.FS())
+		raw, err := hostfs.CreateProgramFromOptions(
 			false,
 			&core.CompilerOptions{
 				NoLib:            core.TSTrue,
@@ -2503,8 +2503,8 @@ func TestProgramPackageNamesImmutableAcrossDiskManifestEdits(t *testing.T) {
 
 		normDir := tspath.NormalizePath(dir)
 		counter := &countingProgramVFS{FS: osvfs.FS()}
-		host := utils.CreateCompilerHost(normDir, counter)
-		raw, err := utils.CreateProgramFromOptions(
+		host := hostfs.CreateCompilerHost(normDir, counter)
+		raw, err := hostfs.CreateProgramFromOptions(
 			true,
 			&core.CompilerOptions{
 				NoLib:            core.TSTrue,
@@ -2650,8 +2650,8 @@ func TestProgramPackageNamesReviewRegressions(t *testing.T) {
 			}
 			resolvedOpts.RootDirs = roots
 		}
-		host := utils.CreateCompilerHost(normDir, osvfs.FS())
-		raw, err := utils.CreateProgramFromOptions(
+		host := hostfs.CreateCompilerHost(normDir, osvfs.FS())
+		raw, err := hostfs.CreateProgramFromOptions(
 			false,
 			resolvedOpts,
 			[]string{tspath.ResolvePath(normDir, rootRel)},
@@ -2980,8 +2980,8 @@ func TestProgramPackageNamesReviewRegressions(t *testing.T) {
 
 		normDir := tspath.NormalizePath(dir)
 		fsys := mapFieldFS{FS: bundled.WrapFS(osvfs.FS()), meta: map[string]bool{"ok": true}}
-		host := utils.CreateCompilerHost(normDir, fsys)
-		raw, err := utils.CreateProgram(true, fsys, normDir, "tsconfig.json", host)
+		host := hostfs.CreateCompilerHost(normDir, fsys)
+		raw, err := hostfs.CreateProgram(true, fsys, normDir, "tsconfig.json", host)
 		if err != nil {
 			t.Fatalf("CreateProgram with non-comparable value-struct vfs.FS: %v", err)
 		}
@@ -3073,8 +3073,8 @@ func TestProgramPackageNamesReviewRegressions(t *testing.T) {
 
 				normDir := tspath.NormalizePath(dir)
 				fsys := bundled.WrapFS(osvfs.FS())
-				host := utils.CreateCompilerHost(normDir, fsys)
-				raw, err := utils.CreateProgram(false, fsys, normDir, "tsconfig.json", host)
+				host := hostfs.CreateCompilerHost(normDir, fsys)
+				raw, err := hostfs.CreateProgram(false, fsys, normDir, "tsconfig.json", host)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -3255,8 +3255,8 @@ func TestProgramPackageNamesReviewRegressions(t *testing.T) {
 
 				normDir := tspath.NormalizePath(dir)
 				fsys := bundled.WrapFS(osvfs.FS())
-				host := utils.CreateCompilerHost(normDir, fsys)
-				raw, err := utils.CreateProgram(false, fsys, normDir, "tsconfig.json", host)
+				host := hostfs.CreateCompilerHost(normDir, fsys)
+				raw, err := hostfs.CreateProgram(false, fsys, normDir, "tsconfig.json", host)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -3301,7 +3301,7 @@ func BenchmarkSourceFilePackageNamesThreeTypeRootsStandaloneOverrides(b *testing
 	mainPath := write("main.ts", "export const x = H_0000 + V_0000 + OMEGA;\n")
 
 	normDir := tspath.NormalizePath(dir)
-	host := utils.CreateCompilerHost(normDir, osvfs.FS())
+	host := hostfs.CreateCompilerHost(normDir, osvfs.FS())
 	opts := &core.CompilerOptions{
 		NoLib:            core.TSTrue,
 		Module:           core.ModuleKindESNext,
@@ -3318,7 +3318,7 @@ func BenchmarkSourceFilePackageNamesThreeTypeRootsStandaloneOverrides(b *testing
 	b.ResetTimer()
 	for range b.N {
 		b.StopTimer()
-		cp, err := utils.CreateProgramFromOptions(false, opts, roots, host)
+		cp, err := hostfs.CreateProgramFromOptions(false, opts, roots, host)
 		if err != nil {
 			b.Fatalf("CreateProgramFromOptions: %v", err)
 		}
@@ -3348,13 +3348,13 @@ func BenchmarkSourceFilePackageNamesTwoThousandRootFilesOneWildcard(b *testing.B
 		`{"compilerOptions":{"noLib":true,"module":"esnext","moduleResolution":"bundler","types":["*"]},"files":[%s]}`,
 		strings.Join(filesJSON, ","),
 	)
-	fsys := utils.NewOverlayVFS(baseFS, virtualFiles)
-	host := utils.CreateCompilerHost(dir, fsys)
+	fsys := hostfs.NewOverlayVFS(baseFS, virtualFiles)
+	host := hostfs.CreateCompilerHost(dir, fsys)
 	b.ReportAllocs()
 	b.ResetTimer()
 	for range b.N {
 		b.StopTimer()
-		cp, err := utils.CreateProgram(true, fsys, dir, "tsconfig.json", host)
+		cp, err := hostfs.CreateProgram(true, fsys, dir, "tsconfig.json", host)
 		if err != nil {
 			b.Fatalf("CreateProgram: %v", err)
 		}
@@ -3387,13 +3387,13 @@ func BenchmarkSourceFilePackageNamesMixedASCIIAndSingleUnicodePackage(b *testing
 			fmt.Fprintf(&imports, "import { m } from './src/%s/helper';\nexport const total = m + v0;\n", helperDir)
 			virtualFiles[tspath.ResolvePath(dir, "main.ts")] = imports.String()
 			virtualFiles[tspath.ResolvePath(dir, "tsconfig.json")] = `{"compilerOptions":{"noLib":true,"module":"esnext","moduleResolution":"bundler"},"files":["./main.ts"]}`
-			fsys := utils.NewOverlayVFS(baseFS, virtualFiles)
-			host := utils.CreateCompilerHost(dir, fsys)
+			fsys := hostfs.NewOverlayVFS(baseFS, virtualFiles)
+			host := hostfs.CreateCompilerHost(dir, fsys)
 			b.ReportAllocs()
 			b.ResetTimer()
 			for range b.N {
 				b.StopTimer()
-				cp, err := utils.CreateProgram(false, fsys, dir, "tsconfig.json", host)
+				cp, err := hostfs.CreateProgram(false, fsys, dir, "tsconfig.json", host)
 				if err != nil {
 					b.Fatalf("CreateProgram: %v", err)
 				}
@@ -3414,14 +3414,14 @@ func TestProgramExternalReadTrackerAndCachedPropagation(t *testing.T) {
 	fileA := tspath.ResolvePath(dir, "a.ts")
 	fileB := tspath.ResolvePath(dir, "b.ts")
 	pkgPath := tspath.ResolvePath(dir, "package.json")
-	fsys := utils.NewOverlayVFS(baseFS, map[string]string{
+	fsys := hostfs.NewOverlayVFS(baseFS, map[string]string{
 		pkgPath: `{"name":"tracker-fixture"}`,
 		fileA:   "export const a = 1;\n",
 		fileB:   "export const b = 2;\n",
 	})
 	baseProg, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
 		RootFileNames:   []string{fileA, fileB},
-		Host:            utils.CreateCompilerHost(dir, fsys),
+		Host:            hostfs.CreateCompilerHost(dir, fsys),
 		CompilerOptions: &core.CompilerOptions{NoLib: core.TSTrue},
 		SingleThreaded:  true,
 	})
@@ -3518,13 +3518,13 @@ func TestProgramProjectKeyRequiresClosedConfigInputs(t *testing.T) {
 		{"wildcard type roots", `{"compilerOptions":{"types":["*"]},"files":["a.ts"]}`, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			fs := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
+			fs := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
 				root + "/tsconfig.json":     tc.config,
 				root + "/a.ts":              "export {};",
 				root + "/lib/tsconfig.json": `{"compilerOptions":{"composite":true},"files":["lib.ts"]}`,
 				root + "/lib/lib.ts":        "export {};",
 			})
-			raw, err := utils.CreateProgramLenient(true, fs, root, "tsconfig.json", utils.CreateCompilerHost(root, fs))
+			raw, err := hostfs.CreateProgramLenient(true, fs, root, "tsconfig.json", hostfs.CreateCompilerHost(root, fs))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -3545,17 +3545,17 @@ func TestProgramUnversionedCompilerHasNoProjectKeyAcrossSubpathRemap(t *testing.
 	pkgPath := tspath.ResolvePath(dir, "package.json")
 	tsconfigPath := tspath.ResolvePath(dir, "tsconfig.json")
 
-	parseCache := utils.NewParseCache()
+	parseCache := hostfs.NewParseCache()
 	buildWithTarget := func(subpathTarget string) *lintprogram.Program {
-		ov := utils.NewTypedOverlayVFS(baseFS, map[string]string{
+		ov := hostfs.NewTypedOverlayVFS(baseFS, map[string]string{
 			pkgPath:      fmt.Sprintf(`{"name":"remap-test","imports":{"#value":%q}}`, subpathTarget),
 			tsconfigPath: `{"compilerOptions":{"noLib":true,"module":"esnext","moduleResolution":"bundler","strict":true},"files":["./str.ts","./num.ts","./app.ts"]}`,
 			appPath:      "import { v } from '#value';\nexport const s: string = v;\n",
 			strPath:      "export const v = 'ok';\n",
 			numPath:      "export const v = 42;\n",
 		})
-		host := utils.WithCompilerCaches(utils.CreateCompilerHost(dir, ov), parseCache, parseCache.OverlaySources(ov))
-		cp, err := utils.CreateProgram(true, ov, dir, "tsconfig.json", host)
+		host := hostfs.WithCompilerCaches(hostfs.CreateCompilerHost(dir, ov), parseCache, parseCache.OverlaySources(ov))
+		cp, err := hostfs.CreateProgram(true, ov, dir, "tsconfig.json", host)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -11,7 +11,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/testutil/txtarfs"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestNoDeprecatedAPIExtras(t *testing.T) {
@@ -695,7 +695,7 @@ func TestNoDeprecatedAPIVersionMetadata(t *testing.T) {
 		}
 		files[tspath.ResolvePath(dir, name)] = string(data)
 	}
-	root := rule_tester.Root{Dir: dir, FS: utils.NewOverlayVFS(base.FS, files)}
+	root := rule_tester.Root{Dir: dir, FS: hostfs.NewOverlayVFS(base.FS, files)}
 	var invalid []rule_tester.InvalidTestCase
 	for _, tc := range []struct {
 		file     string

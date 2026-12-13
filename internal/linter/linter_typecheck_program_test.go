@@ -13,7 +13,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/cachedvfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	"github.com/web-infra-dev/rslint/internal/rule"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 // createProgramFromTsconfigDir builds a Program from an existing tsconfig.json
@@ -21,8 +21,8 @@ import (
 func createProgramFromTsconfigDir(t *testing.T, dir string) *compiler.Program {
 	t.Helper()
 	fs := bundled.WrapFS(cachedvfs.From(osvfs.FS()))
-	host := utils.CreateCompilerHost(dir, fs)
-	program, err := utils.CreateProgram(true, fs, dir, "tsconfig.json", host)
+	host := hostfs.CreateCompilerHost(dir, fs)
+	program, err := hostfs.CreateProgram(true, fs, dir, "tsconfig.json", host)
 	if err != nil {
 		t.Fatalf("create program in %s: %v", dir, err)
 	}

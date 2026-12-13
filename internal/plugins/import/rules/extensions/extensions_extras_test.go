@@ -10,8 +10,8 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/testutil/embedfs"
 	"github.com/web-infra-dev/rslint/internal/testutil/txtarfs"
-	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func extensionsRoot(t *testing.T) embedfs.Root {
@@ -31,7 +31,7 @@ func extensionsRoot(t *testing.T) embedfs.Root {
 		}
 		files[tspath.ResolvePath(root.Dir, name)] = string(content)
 	}
-	root.FS = utils.NewOverlayVFS(root.FS, files)
+	root.FS = hostfs.NewOverlayVFS(root.FS, files)
 	return root
 }
 
@@ -269,7 +269,7 @@ func TestExtensionsPackageSettings(t *testing.T) {
 		}
 		files[tspath.ResolvePath(root.Dir, name)] = string(data)
 	}
-	root.FS = utils.NewOverlayVFS(root.FS, files)
+	root.FS = hostfs.NewOverlayVFS(root.FS, files)
 	opts := []any{"always", map[string]any{"ignorePackages": true}}
 	typescript := map[string]any{"import/resolver": "typescript"}
 	valid := []rule_tester.ValidTestCase{

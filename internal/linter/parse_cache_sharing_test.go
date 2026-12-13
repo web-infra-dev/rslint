@@ -16,7 +16,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/cachedvfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	"github.com/web-infra-dev/rslint/internal/rule"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 // setupDualRootFixture writes a fixture where the same file is a root of two
@@ -122,13 +122,13 @@ func collectDiags(t *testing.T, programs []*compiler.Program, singleThreaded boo
 	return got
 }
 
-func buildDualRootPrograms(t *testing.T, tmpDir string, cache *utils.ParseCache) []*compiler.Program {
+func buildDualRootPrograms(t *testing.T, tmpDir string, cache *hostfs.ParseCache) []*compiler.Program {
 	t.Helper()
 	fs := bundled.WrapFS(cachedvfs.From(osvfs.FS()))
-	host := utils.WithParseCache(utils.CreateCompilerHost(tmpDir, fs), cache)
+	host := hostfs.WithParseCache(hostfs.CreateCompilerHost(tmpDir, fs), cache)
 	var programs []*compiler.Program
 	for _, tc := range []string{"tsconfig.a.json", "tsconfig.b.json"} {
-		p, err := utils.CreateProgram(false, fs, tmpDir, tc, host)
+		p, err := hostfs.CreateProgram(false, fs, tmpDir, tc, host)
 		if err != nil {
 			t.Fatalf("CreateProgram(%s): %v", tc, err)
 		}
@@ -154,7 +154,7 @@ func findByName(t *testing.T, p *compiler.Program, match func(string) bool) *ast
 func TestParseCacheSharing_DualRootDiagnosticsMatchBaseline(t *testing.T) {
 	tmpDir := setupDualRootFixture(t)
 
-	cache := &utils.ParseCache{}
+	cache := &hostfs.ParseCache{}
 	cached := buildDualRootPrograms(t, tmpDir, cache)
 
 	// Sharing preconditions: the dual-root source, the shared import and a

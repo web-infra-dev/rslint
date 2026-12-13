@@ -13,7 +13,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestPreferMathAbsExtras(t *testing.T) {
@@ -200,10 +200,10 @@ func sourceOnlyLint(t *testing.T, name, code string) func(rule.EditDemand) []rul
 	t.Helper()
 	root := fixtures.GetRootDir()
 	filename := tspath.ResolvePath(root.Dir, name)
-	fs := utils.NewOverlayVFS(root.FS, map[string]string{filename: code})
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{filename: code})
 	sourceProgram, err := program.NewFromRoots(program.RootOptions{
 		RootFileNames:   []string{filename},
-		Host:            utils.CreateCompilerHost(root.Dir, fs),
+		Host:            hostfs.CreateCompilerHost(root.Dir, fs),
 		CompilerOptions: program.SourceOnlyCompilerOptions(),
 		SingleThreaded:  true,
 	})

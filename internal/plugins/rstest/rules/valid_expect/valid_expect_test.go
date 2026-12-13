@@ -15,6 +15,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestValidExpectRule(t *testing.T) {
@@ -1287,7 +1288,7 @@ func TestValidExpectRule(t *testing.T) {
 
 func TestRstestValidExpectAmbientAndGlobalPromiseDeclarations(t *testing.T) {
 	root := fixtures.GetRootDir()
-	root.FS = utils.NewOverlayVFS(root.FS, map[string]string{
+	root.FS = hostfs.NewOverlayVFS(root.FS, map[string]string{
 		tspath.ResolvePath(root.Dir, "vendor-promise.d.ts"): `declare namespace Vendor {
   interface Promise<T> {
     then<R>(cb: (value: T) => R): R;
@@ -1364,7 +1365,7 @@ declare global {
 
 	t.Run("target-es5", func(t *testing.T) {
 		es5Root := fixtures.GetRootDir()
-		es5Root.FS = utils.NewOverlayVFS(es5Root.FS, map[string]string{
+		es5Root.FS = hostfs.NewOverlayVFS(es5Root.FS, map[string]string{
 			tspath.ResolvePath(es5Root.Dir, "contract.ts"): `export interface Result { value: number }
 `,
 			tspath.ResolvePath(es5Root.Dir, "tsconfig-es5.json"): `{
@@ -1406,7 +1407,7 @@ declare global {
 
 	t.Run("target-es2022", func(t *testing.T) {
 		es2022Root := fixtures.GetRootDir()
-		es2022Root.FS = utils.NewOverlayVFS(es2022Root.FS, map[string]string{
+		es2022Root.FS = hostfs.NewOverlayVFS(es2022Root.FS, map[string]string{
 			tspath.ResolvePath(es2022Root.Dir, "tsconfig-es2022.json"): `{
   "extends": "./tsconfig.json",
   "compilerOptions": {
@@ -1437,7 +1438,7 @@ declare global {
 
 	t.Run("target-omitted-nodenext-and-lib-es5", func(t *testing.T) {
 		nodeRoot := fixtures.GetRootDir()
-		nodeRoot.FS = utils.NewOverlayVFS(nodeRoot.FS, map[string]string{
+		nodeRoot.FS = hostfs.NewOverlayVFS(nodeRoot.FS, map[string]string{
 			tspath.ResolvePath(nodeRoot.Dir, "tsconfig-nodenext.json"): `{
   "compilerOptions": {
     "module": "NodeNext",
@@ -1505,7 +1506,7 @@ declare function idle(): Promise<void>;
 		})
 		t.Run("exported-generic-result-alias-preserved", func(t *testing.T) {
 			aliasRoot := fixtures.GetRootDir()
-			aliasRoot.FS = utils.NewOverlayVFS(aliasRoot.FS, map[string]string{
+			aliasRoot.FS = hostfs.NewOverlayVFS(aliasRoot.FS, map[string]string{
 				tspath.ResolvePath(aliasRoot.Dir, "factory.ts"): `interface Secret { status: string }
 export type Task = Promise<Secret>;
 export declare function idle(): Task;
@@ -1926,7 +1927,7 @@ export function changedDomKey() { return domKeyChanged; }
 		// instead of stripping `return` to `Promise<void>` (TS2345).
 		t.Run("preserve-returned-assertion-object", func(t *testing.T) {
 			constrainedRoot := fixtures.GetRootDir()
-			constrainedRoot.FS = utils.NewOverlayVFS(constrainedRoot.FS, map[string]string{
+			constrainedRoot.FS = hostfs.NewOverlayVFS(constrainedRoot.FS, map[string]string{
 				tspath.ResolvePath(constrainedRoot.Dir, "runner.d.ts"): `interface Assertion {
   to: { equal(v: unknown): Promise<Assertion> };
 }
@@ -2562,8 +2563,8 @@ func TestValidExpectSourceOnlyMode(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fileName := tspath.ResolvePath(root.Dir, tc.name)
-			fs := utils.NewOverlayVFS(root.FS, map[string]string{fileName: tc.code})
-			host := utils.CreateCompilerHost(root.Dir, fs)
+			fs := hostfs.NewOverlayVFS(root.FS, map[string]string{fileName: tc.code})
+			host := hostfs.CreateCompilerHost(root.Dir, fs)
 			sourceProgram, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
 				RootFileNames:   []string{fileName},
 				Host:            host,

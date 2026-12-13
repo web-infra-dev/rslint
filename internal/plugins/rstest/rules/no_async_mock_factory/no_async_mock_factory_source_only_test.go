@@ -17,7 +17,7 @@ import (
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/testutil"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestNoAsyncMockFactorySourceOnly(t *testing.T) {
@@ -97,12 +97,12 @@ func lintSourceOnly(t *testing.T, source string) int {
 	if err := os.WriteFile(filePath, []byte(source), 0644); err != nil {
 		t.Fatal(err)
 	}
-	program, err := utils.CreateProgramFromOptionsLenient(true, &core.CompilerOptions{
+	program, err := hostfs.CreateProgramFromOptionsLenient(true, &core.CompilerOptions{
 		Target:          core.ScriptTargetESNext,
 		Module:          core.ModuleKindCommonJS,
 		ESModuleInterop: core.TSTrue, //nolint:staticcheck
 		SkipLibCheck:    core.TSTrue,
-	}, []string{filePath}, utils.CreateCompilerHost(tmpDir, bundled.WrapFS(cachedvfs.From(osvfs.FS()))))
+	}, []string{filePath}, hostfs.CreateCompilerHost(tmpDir, bundled.WrapFS(cachedvfs.From(osvfs.FS()))))
 	if err != nil {
 		t.Fatal(err)
 	}

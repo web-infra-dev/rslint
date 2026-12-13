@@ -7,6 +7,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
 // Trace describes the reads, calls and constructors a rule needs.
@@ -29,7 +30,7 @@ func (trace *Trace) read(node *ast.Node) {
 type Tracker struct {
 	ctx               rule.RuleContext
 	names             *utils.ReferenceIndex
-	propertyEvaluator *utils.StaticStringEvaluator
+	propertyEvaluator *staticeval.StaticStringEvaluator
 	variableStack     map[*ast.Symbol]bool
 	globalStack       map[string]bool
 	stableOnly        bool
@@ -284,9 +285,9 @@ func (tracker *Tracker) staticPropertyName(node *ast.Node) (string, bool) {
 	return utils.GetStaticPropertyName(node)
 }
 
-func (tracker *Tracker) propertyNames() *utils.StaticStringEvaluator {
+func (tracker *Tracker) propertyNames() *staticeval.StaticStringEvaluator {
 	if tracker.propertyEvaluator == nil {
-		tracker.propertyEvaluator = utils.NewStaticStringEvaluatorWithoutScope()
+		tracker.propertyEvaluator = staticeval.NewStaticStringEvaluatorWithoutScope()
 	}
 	return tracker.propertyEvaluator
 }

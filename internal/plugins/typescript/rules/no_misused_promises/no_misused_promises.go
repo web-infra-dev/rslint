@@ -8,6 +8,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/typeutil"
 )
 
 //go:embed no_misused_promises.schema.json
@@ -684,7 +685,7 @@ var NoMisusedPromisesRule = rule.CreateRule(rule.Rule{
 				return false
 			}
 			objectType := utils.GetConstrainedTypeAtLocation(ctx.TypeChecker, callee.Expression())
-			return utils.IsPromiseLike(ctx.Program(), ctx.TypeChecker, objectType)
+			return typeutil.IsPromiseLike(ctx.Program(), ctx.TypeChecker, objectType)
 		}
 
 		checkArguments := func(

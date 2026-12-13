@@ -7,6 +7,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/typeutil"
 )
 
 func buildNoFunctionConstructorMessage() rule.RuleMessage {
@@ -59,7 +60,7 @@ var NoImpliedEvalRule = rule.CreateRule(rule.Rule{
 				return true
 			}
 
-			if utils.IsBuiltinSymbolLike(ctx.Program(), ctx.TypeChecker, t, "Function") {
+			if typeutil.IsBuiltinSymbolLike(ctx.Program(), ctx.TypeChecker, t, "Function") {
 				return true
 			}
 
@@ -99,7 +100,7 @@ var NoImpliedEvalRule = rule.CreateRule(rule.Rule{
 				symbol := checker.Type_symbol(t)
 
 				if symbol != nil {
-					if utils.IsBuiltinSymbolLike(ctx.Program(), ctx.TypeChecker, t, "FunctionConstructor") {
+					if typeutil.IsBuiltinSymbolLike(ctx.Program(), ctx.TypeChecker, t, "FunctionConstructor") {
 						ctx.ReportNode(node, buildNoFunctionConstructorMessage())
 						return
 					}

@@ -17,7 +17,7 @@ import (
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func extraReadonlyError(column, endColumn int) rule_tester.InvalidTestCaseError {
@@ -166,9 +166,9 @@ func benchmarkPreferReadonlyParameters(b *testing.B, source string, options []an
 	virtualFiles := map[string]string{
 		tspath.ResolvePath(rootDir.Dir, "main.ts"): source,
 	}
-	fs := utils.NewOverlayVFS(cachedvfs.From(rootDir.FS), virtualFiles)
-	host := utils.CreateCompilerHost(rootDir.Dir, fs)
-	compilerProgram, err := utils.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", host)
+	fs := hostfs.NewOverlayVFS(cachedvfs.From(rootDir.FS), virtualFiles)
+	host := hostfs.CreateCompilerHost(rootDir.Dir, fs)
+	compilerProgram, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", host)
 	if err != nil {
 		b.Fatalf("failed to create program: %v", err)
 	}

@@ -14,6 +14,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
+	"github.com/web-infra-dev/rslint/internal/utils/regexputil"
 )
 
 //go:embed prefer_regex_literals.schema.json
@@ -389,7 +390,7 @@ func canFixTo(ctx rule.RuleContext, node *ast.Node, literal string) bool {
 		return false
 	}
 	pattern, flags := utils.ExtractRegexPatternAndFlags(literal)
-	return utils.IsValidRegexPatternForECMAVersion(pattern, utils.ParseRegexFlags(flags), ecmaVersion)
+	return regexputil.IsValidRegexPatternForECMAVersion(pattern, regexputil.ParseRegexFlags(flags), ecmaVersion)
 }
 
 func areFlagsEqual(flagsA string, flagsB string) bool {

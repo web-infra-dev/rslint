@@ -9,7 +9,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/import/rules/no_import_module_exports"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestNoImportModuleExportsExtras(t *testing.T) {
@@ -75,7 +75,7 @@ func TestNoImportModuleExportsAbsolutePackageMain(t *testing.T) {
 	root := upstreamRoot(t)
 	packageFile := tspath.ResolvePath(root.Dir, "absolute-main/package.json")
 	entryFile := tspath.ResolvePath(root.Dir, "absolute-main/entry.js")
-	root.FS = utils.NewOverlayVFS(root.FS, map[string]string{
+	root.FS = hostfs.NewOverlayVFS(root.FS, map[string]string{
 		packageFile: `{"main":` + strconv.Quote(entryFile) + `}`,
 		entryFile:   `export {};`,
 		tspath.ResolvePath(root.Dir, "absolute-main/index.js"): `export {};`,

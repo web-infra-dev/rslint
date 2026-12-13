@@ -18,8 +18,8 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/testutil/embedfs"
 	"github.com/web-infra-dev/rslint/internal/testutil/txtarfs"
-	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 // BenchmarkNoUnresolvedResolverConfiguration measures a warm per-file rule
@@ -46,11 +46,11 @@ func BenchmarkNoUnresolvedResolverConfiguration(b *testing.B) {
 			}
 			b.Run(configured.name+"/"+mode, func(b *testing.B) {
 				const file = "/resolver-bench/input.ts"
-				fs := utils.NewOverlayVFS(osvfs.FS(), map[string]string{
+				fs := hostfs.NewOverlayVFS(osvfs.FS(), map[string]string{
 					file: "import './dep';", "/resolver-bench/dep.ts": "export {};",
 				})
 				p, err := program.NewFromRoots(program.RootOptions{
-					Host: utils.CreateCompilerHost("/resolver-bench", fs), CompilerOptions: &core.CompilerOptions{},
+					Host: hostfs.CreateCompilerHost("/resolver-bench", fs), CompilerOptions: &core.CompilerOptions{},
 					RootFileNames: []string{file}, SingleThreaded: true,
 				})
 				if err != nil {
@@ -91,7 +91,7 @@ func unresolvedRoot(t *testing.T, insensitive bool) embedfs.Root {
 			files[tspath.ResolvePath(root.Dir, name)] = string(data)
 		}
 	}
-	root.FS = utils.NewOverlayVFS(root.FS, files)
+	root.FS = hostfs.NewOverlayVFS(root.FS, files)
 	if insensitive {
 		paths := map[string]string{}
 		for file := range files {
@@ -319,9 +319,9 @@ func TestNoUnresolvedCaseCache(t *testing.T) {
 	root := unresolvedRoot(t, true)
 	file := tspath.ResolvePath(root.Dir, "input.js")
 	code := `import '/NO-UNRESOLVED/bar.js';`
-	fs := utils.NewOverlayVFS(root.FS, map[string]string{file: code})
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{file: code})
 	p, err := program.NewFromRoots(program.RootOptions{
-		Host: utils.CreateCompilerHost(root.Dir, fs), CompilerOptions: program.SourceOnlyCompilerOptions(),
+		Host: hostfs.CreateCompilerHost(root.Dir, fs), CompilerOptions: program.SourceOnlyCompilerOptions(),
 		RootFileNames: []string{file}, SingleThreaded: true,
 	})
 	if err != nil {
@@ -357,9 +357,9 @@ func TestNoUnresolvedSourceOnly(t *testing.T) {
 	root := unresolvedRoot(t, false)
 	file := tspath.ResolvePath(root.Dir, "input.js")
 	code := `import './malformed.js'; import './bar.json'; import 'missing';`
-	fs := utils.NewOverlayVFS(root.FS, map[string]string{file: code})
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{file: code})
 	p, err := program.NewFromRoots(program.RootOptions{
-		Host:            utils.CreateCompilerHost(root.Dir, fs),
+		Host:            hostfs.CreateCompilerHost(root.Dir, fs),
 		CompilerOptions: &core.CompilerOptions{AllowJs: core.TSTrue},
 		RootFileNames:   []string{file}, SingleThreaded: true,
 	})
@@ -400,7 +400,7 @@ func TestNoUnresolvedSymlinkImporter(t *testing.T) {
 	}
 	file := tspath.ResolvePath(project, "source/input.js")
 	p, err := program.NewFromRoots(program.RootOptions{
-		Host: utils.CreateCompilerHost(root, osvfs.FS()), CompilerOptions: program.SourceOnlyCompilerOptions(),
+		Host: hostfs.CreateCompilerHost(root, osvfs.FS()), CompilerOptions: program.SourceOnlyCompilerOptions(),
 		RootFileNames: []string{file}, SingleThreaded: true,
 	})
 	if err != nil {

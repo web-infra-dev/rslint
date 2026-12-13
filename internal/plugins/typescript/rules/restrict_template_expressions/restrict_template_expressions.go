@@ -10,13 +10,14 @@ import (
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/typeutil"
 )
 
 //go:embed restrict_template_expressions.schema.json
 var schemaJSON []byte
 
 type RestrictTemplateExpressionsOptions struct {
-	Allow        []utils.TypeOrValueSpecifier
+	Allow        []typeutil.TypeOrValueSpecifier
 	AllowAny     bool
 	AllowArray   bool
 	AllowBoolean bool
@@ -26,9 +27,9 @@ type RestrictTemplateExpressionsOptions struct {
 	AllowRegExp  bool
 }
 
-var defaultAllowedTypes = []utils.TypeOrValueSpecifier{{
-	From: utils.TypeOrValueSpecifierFromLib,
-	Name: utils.NameList{"Error", "URL", "URLSearchParams"},
+var defaultAllowedTypes = []typeutil.TypeOrValueSpecifier{{
+	From: typeutil.TypeOrValueSpecifierFromLib,
+	Name: typeutil.NameList{"Error", "URL", "URLSearchParams"},
 }}
 
 func parseOptions(options []any) RestrictTemplateExpressionsOptions {
@@ -45,7 +46,7 @@ func parseOptions(options []any) RestrictTemplateExpressionsOptions {
 	}
 	optsMap, _ := options[0].(map[string]any)
 	if raw, ok := optsMap["allow"]; ok {
-		opts.Allow = utils.ParseTypeOrValueSpecifiers(raw)
+		opts.Allow = typeutil.ParseTypeOrValueSpecifiers(raw)
 	}
 	if v, ok := optsMap["allowAny"].(bool); ok {
 		opts.AllowAny = v
@@ -145,7 +146,7 @@ func (c *templateExpressionTypeChecker) isAllowed(innerType *checker.Type, array
 		c.typeChecker,
 		innerType,
 		func(candidate *checker.Type) bool {
-			return utils.TypeMatchesSomeSpecifier(candidate, c.options.Allow, nil, c.program)
+			return typeutil.TypeMatchesSomeSpecifier(candidate, c.options.Allow, nil, c.program)
 		},
 	) {
 		return true

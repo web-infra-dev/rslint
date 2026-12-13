@@ -8,6 +8,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
 // MayHaveRequire uses the parser's decoded identifiers to skip files that cannot
@@ -46,7 +47,7 @@ func CollectRequireTargets(ctx rule.RuleContext) []RequireTarget {
 	calls := CollectRequireCalls(ctx)
 	slices.SortStableFunc(calls, func(a, b *ast.Node) int { return cmp.Compare(a.Pos(), b.Pos()) })
 	var targets []RequireTarget
-	var evaluator *utils.StaticStringEvaluator
+	var evaluator *staticeval.StaticStringEvaluator
 	for _, call := range calls {
 		args := call.Arguments()
 		if len(args) == 0 {
@@ -56,7 +57,7 @@ func CollectRequireTargets(ctx rule.RuleContext) []RequireTarget {
 		name, ok := utils.GetStaticExpressionValue(utils.SkipAssertionsAndParens(source))
 		if !ok {
 			if evaluator == nil {
-				evaluator = utils.NewStaticStringEvaluatorWithoutScope()
+				evaluator = staticeval.NewStaticStringEvaluatorWithoutScope()
 			}
 			name, ok = evaluator.EvalToString(source)
 		}

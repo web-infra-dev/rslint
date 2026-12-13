@@ -13,6 +13,8 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
+	"github.com/web-infra-dev/rslint/internal/utils/typeutil"
 )
 
 type compiledTypesFixture struct {
@@ -29,9 +31,9 @@ func compileTypesFixture(tb testing.TB, files map[string]string, entryFile strin
 	for name, content := range files {
 		virtualFiles[tspath.ResolvePath(rootDir.Dir, name)] = content
 	}
-	fs := utils.NewOverlayVFS(cachedvfs.From(rootDir.FS), virtualFiles)
-	host := utils.CreateCompilerHost(rootDir.Dir, fs)
-	compilerProgram, err := utils.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", host)
+	fs := hostfs.NewOverlayVFS(cachedvfs.From(rootDir.FS), virtualFiles)
+	host := hostfs.CreateCompilerHost(rootDir.Dir, fs)
+	compilerProgram, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", host)
 	if err != nil {
 		tb.Fatalf("failed to create program: %v", err)
 	}
@@ -90,7 +92,7 @@ func referenceIsTypeReadonly(
 			}
 		}
 	}
-	if utils.TypeMatchesSomeSpecifier(t, options.Allow, nil, sourceProgram) {
+	if typeutil.TypeMatchesSomeSpecifier(t, options.Allow, nil, sourceProgram) {
 		return readonlynessReadonly
 	}
 
@@ -414,7 +416,7 @@ interface ObjectWithAllowed { readonly leaf: AllowedLeaf }
 		defer fixture.release()
 
 		opts := ReadonlynessOptions{
-			Allow: utils.ParseTypeOrValueSpecifiers([]any{"AllowedBoth", "AllowedLeaf"}),
+			Allow: typeutil.ParseTypeOrValueSpecifiers([]any{"AllowedBoth", "AllowedLeaf"}),
 		}
 		for _, name := range []string{
 			"Both",

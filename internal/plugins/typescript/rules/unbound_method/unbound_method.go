@@ -7,6 +7,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/typeutil"
 )
 
 //go:embed unbound_method.schema.json
@@ -260,7 +261,7 @@ func CreateListeners(ctx rule.RuleContext, options []any, exempt func(*ast.Node)
 
 		// if `${object.name}.${property.name}` doesn't match any of
 		// the nativelyBoundMembers, then we fallback to type-level checks
-		return utils.IsBuiltinSymbolLike(ctx.Program(), ctx.TypeChecker, ctx.TypeChecker.GetTypeAtLocation(object), supportedGlobalTypes...) && utils.IsAnyBuiltinSymbolLike(ctx.Program(), ctx.TypeChecker, ctx.TypeChecker.GetTypeAtLocation(property))
+		return typeutil.IsBuiltinSymbolLike(ctx.Program(), ctx.TypeChecker, ctx.TypeChecker.GetTypeAtLocation(object), supportedGlobalTypes...) && typeutil.IsAnyBuiltinSymbolLike(ctx.Program(), ctx.TypeChecker, ctx.TypeChecker.GetTypeAtLocation(property))
 	}
 
 	checkIfMethodAndReport := func(node *ast.Node, symbol *ast.Symbol) bool {

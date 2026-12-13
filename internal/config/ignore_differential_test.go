@@ -6,7 +6,6 @@ import (
 
 	"github.com/bmatcuk/doublestar/v4"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
-	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
 // Permanent differential guard for the IgnorePattern refactor.
@@ -52,9 +51,9 @@ func mainX_isFileIgnored(filePath string, ignorePatterns []string, cwd string) b
 			pattern = pattern[1:]
 		}
 		normalizedPattern := normalizePattern(pattern)
-		matched := utils.MatchGlob(normalizedPattern, normalizedPath)
+		matched := MatchGlob(normalizedPattern, normalizedPath)
 		if !matched && unixPath != normalizedPath {
-			matched = utils.MatchGlob(normalizedPattern, unixPath)
+			matched = MatchGlob(normalizedPattern, unixPath)
 		}
 		if matched {
 			ignored = !negated
@@ -92,13 +91,13 @@ func mainX_isDirPathBlocked(dirPath string, ignorePatterns []string) bool {
 			continue
 		}
 		normalizedPattern := normalizePattern(pattern)
-		if utils.MatchGlob(normalizedPattern, dirPath) || utils.MatchGlob(normalizedPattern, dirPath+"/x") {
+		if MatchGlob(normalizedPattern, dirPath) || MatchGlob(normalizedPattern, dirPath+"/x") {
 			return true
 		}
 		segments := strings.Split(dirPath, "/")
 		for i := 1; i < len(segments); i++ {
 			partial := strings.Join(segments[:i], "/")
-			if utils.MatchGlob(normalizedPattern, partial) || utils.MatchGlob(normalizedPattern, partial+"/x") {
+			if MatchGlob(normalizedPattern, partial) || MatchGlob(normalizedPattern, partial+"/x") {
 				return true
 			}
 		}

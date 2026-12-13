@@ -5,7 +5,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 // ResolveConfigFilePathSpace returns the path pair used for files and ignores
@@ -41,7 +41,7 @@ func ResolveConfigFilePathSpaceForTarget(
 		return filePath, ""
 	}
 	physicalConfigDir := configDir
-	if realPath := utils.VFSRealpath(fsys, configDir); realPath != "" {
+	if realPath := hostfs.VFSRealpath(fsys, configDir); realPath != "" {
 		physicalConfigDir = tspath.NormalizePath(realPath)
 	}
 
@@ -70,10 +70,10 @@ func ResolveConfigDirectoryPathSpace(directory string, configDir string, fsys vf
 	}
 	physicalConfigDir := configDir
 	canonicalDirectory := directory
-	if realPath := utils.VFSRealpath(fsys, configDir); realPath != "" {
+	if realPath := hostfs.VFSRealpath(fsys, configDir); realPath != "" {
 		physicalConfigDir = tspath.NormalizePath(realPath)
 	}
-	if realPath := utils.VFSRealpath(fsys, directory); realPath != "" {
+	if realPath := hostfs.VFSRealpath(fsys, directory); realPath != "" {
 		canonicalDirectory = tspath.NormalizePath(realPath)
 	}
 	// A requested directory that physically contains the config root selects
@@ -106,7 +106,7 @@ func ResolveConfigDirectoryPathSpace(directory string, configDir string, fsys vf
 func verifiedConfigAliasAncestors(configDir string, physicalConfigDir string, fsys vfs.FS) []string {
 	var lookup func(string) string
 	if fsys != nil {
-		lookup = func(path string) string { return utils.VFSRealpath(fsys, path) }
+		lookup = func(path string) string { return hostfs.VFSRealpath(fsys, path) }
 	}
 	return verifiedConfigAliasAncestorsWithLookup(configDir, physicalConfigDir, fsys, lookup)
 }
@@ -229,7 +229,7 @@ func resolveConfigPathSpaceWithCanonicalParent(
 			for remaining := relative; remaining != ""; remaining = tspath.GetDirectoryPath(remaining) {
 				aliasRoot = tspath.GetDirectoryPath(aliasRoot)
 			}
-			if realRoot := utils.VFSRealpath(fsys, aliasRoot); realRoot != "" &&
+			if realRoot := hostfs.VFSRealpath(fsys, aliasRoot); realRoot != "" &&
 				tspath.ComparePaths(
 					tspath.NormalizePath(realRoot),
 					physicalConfigDir,
@@ -246,7 +246,7 @@ func resolveConfigPathSpaceWithCanonicalParent(
 	}
 	if physicalFilePath == "" {
 		physicalFilePath = filePath
-		if realPath := utils.VFSRealpath(fsys, filePath); realPath != "" {
+		if realPath := hostfs.VFSRealpath(fsys, filePath); realPath != "" {
 			physicalFilePath = tspath.NormalizePath(realPath)
 		}
 	}
@@ -313,7 +313,7 @@ func expectedPhysicalFileFromLexicalPathWithCanonicalParent(
 	expectedPhysicalFile := filePath
 	physicalParent := canonicalParentPath
 	if physicalParent == "" && fsys != nil {
-		physicalParent = utils.VFSRealpath(fsys, tspath.GetDirectoryPath(filePath))
+		physicalParent = hostfs.VFSRealpath(fsys, tspath.GetDirectoryPath(filePath))
 	}
 	if physicalParent == "" {
 		return expectedPhysicalFile
@@ -362,9 +362,9 @@ func RelativePathWithinConfigRoot(filePath string, configDir string, useCaseSens
 			return filePath[len(configDir)+1:], true
 		}
 	}
-	filePath = utils.NormalizeAbsoluteDrive(filePath)
-	configDir = utils.NormalizeAbsoluteDrive(configDir)
-	cs := utils.CaseSensitivityFromBool(useCaseSensitive)
+	filePath = hostfs.NormalizeAbsoluteDrive(filePath)
+	configDir = hostfs.NormalizeAbsoluteDrive(configDir)
+	cs := hostfs.CaseSensitivityFromBool(useCaseSensitive)
 	if tspath.ComparePaths(filePath, configDir, cs) == 0 {
 		return "", true
 	}
@@ -377,7 +377,7 @@ func RelativePathWithinConfigRoot(filePath string, configDir string, useCaseSens
 // isPathWithinNormalizedRoot checks containment for already-normalized paths,
 // retaining exact directory names while ignoring Windows drive-letter case.
 func isPathWithinNormalizedRoot(filePath string, root string) bool {
-	filePath = utils.NormalizeAbsoluteDrive(filePath)
-	root = utils.NormalizeAbsoluteDrive(root)
+	filePath = hostfs.NormalizeAbsoluteDrive(filePath)
+	root = hostfs.NormalizeAbsoluteDrive(root)
 	return filePath == root || tspath.StartsWithDirectory(filePath, root, tspath.CaseSensitive)
 }

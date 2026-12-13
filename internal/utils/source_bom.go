@@ -17,8 +17,8 @@ const BOM = "\uFEFF"
 // BOMSource is implemented by a VFS layer that knows whether the text it hands
 // out for a path began with a byte order mark. Source text always reaches the
 // linter with the mark already removed — ts-go's file reader decodes it away,
-// and [OverlayVFS] strips it from caller-supplied content so both shapes agree
-// — which leaves the layer that removed it as the only one able to answer.
+// and hostfs.OverlayVFS strips it from caller-supplied content so both shapes
+// agree — which leaves the layer that removed it as the only one able to answer.
 //
 // A wrapping VFS must forward this explicitly. Wrappers embed the vfs.FS
 // interface, and interface embedding promotes only that interface's own

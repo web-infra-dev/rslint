@@ -7,6 +7,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/unicornutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
 const messageID = "prefer-flat-math-min-max"
@@ -15,7 +16,7 @@ var PreferFlatMathMinMaxRule = rule.Rule{
 	Name:   "unicorn/prefer-flat-math-min-max",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		primitiveValues := utils.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
+		primitiveValues := staticeval.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
 		primitiveValues.GlobalAccess = ctx.Globals.Access
 
 		return rule.RuleListeners{
@@ -96,7 +97,7 @@ func flattenedArguments(ctx rule.RuleContext, call unicornutil.DotMethodCall, me
 
 func nestedArgumentsHaveSafeCoercion(
 	ctx rule.RuleContext,
-	evaluator *utils.StaticStringEvaluator,
+	evaluator *staticeval.StaticStringEvaluator,
 	call unicornutil.DotMethodCall,
 	method string,
 ) bool {
@@ -111,7 +112,7 @@ func nestedArgumentsHaveSafeCoercion(
 
 func flattenedCallArgumentsHaveSafeCoercion(
 	ctx rule.RuleContext,
-	evaluator *utils.StaticStringEvaluator,
+	evaluator *staticeval.StaticStringEvaluator,
 	call unicornutil.DotMethodCall,
 	method string,
 ) bool {

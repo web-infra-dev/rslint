@@ -18,7 +18,7 @@ import (
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 // Additional syntax and filesystem cases checked against eslint-plugin-n v18.3.0.
@@ -194,10 +194,10 @@ func TestFileExtensionInImportUnterminatedLiteral(t *testing.T) {
 	root := extensionRoot(t, "testdata/upstream.txtar")
 	code := `import './missing\'`
 	filename := tspath.ResolvePath(root.Dir, "test.ts")
-	fs := utils.NewOverlayVFS(root.FS, map[string]string{filename: code})
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{filename: code})
 	// RuleTester rejects syntax errors; retain this partial editor input in a Program.
 	p, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
-		Host: utils.CreateCompilerHost(root.Dir, fs), CompilerOptions: &core.CompilerOptions{},
+		Host: hostfs.CreateCompilerHost(root.Dir, fs), CompilerOptions: &core.CompilerOptions{},
 		RootFileNames: []string{filename}, SingleThreaded: true,
 	})
 	if err != nil {

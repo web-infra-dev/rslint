@@ -10,6 +10,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
 func TestArrayClassificationQueryOrder(t *testing.T) {
@@ -182,7 +183,7 @@ consume(null);
 consume({});
 consume(value);
 `)
-	evaluator := utils.NewStaticStringEvaluatorWithoutScope()
+	evaluator := staticeval.NewStaticStringEvaluatorWithoutScope()
 
 	for _, test := range []struct {
 		text string

@@ -9,11 +9,12 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
 // IsBigInt recognizes BigInt expressions using available types, authored syntax,
 // and side-effect-free static values.
-func IsBigInt(ctx *rule.RuleContext, evaluator *utils.StaticStringEvaluator, node *ast.Node) bool {
+func IsBigInt(ctx *rule.RuleContext, evaluator *staticeval.StaticStringEvaluator, node *ast.Node) bool {
 	if node == nil {
 		return false
 	}

@@ -7,7 +7,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 	"gotest.tools/v3/assert"
 )
 
@@ -185,7 +185,7 @@ func TestResolveDeclaredProjectPaths_GlobExpansionWithOverlayVFS(t *testing.T) {
 		filepath.ToSlash(filepath.Join(tmpDir, "packages/utils/tsconfig.json")): `{}`,
 	}
 
-	fsys := utils.NewOverlayVFS(osvfs.FS(), virtualFiles)
+	fsys := hostfs.NewOverlayVFS(osvfs.FS(), virtualFiles)
 	rslintConfig := RslintConfig{
 		{
 			LanguageOptions: &LanguageOptions{

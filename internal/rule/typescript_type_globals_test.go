@@ -9,7 +9,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/bundled"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestDefaultTypeScriptTypeGlobals(t *testing.T) {
@@ -27,9 +27,9 @@ func TestDefaultTypeScriptTypeGlobals(t *testing.T) {
 		"/virtual-esnext/tsconfig.json": `{"compilerOptions":{"target":"esnext","lib":["esnext"],"libReplacement":false,"types":[]},"files":["index.ts"]}`,
 		"/virtual-esnext/index.ts":      ``,
 	}
-	fsys := utils.NewOverlayVFS(baseFS, virtualFiles)
-	host := utils.CreateCompilerHost("/virtual-esnext", fsys)
-	cp, err := utils.CreateProgram(true, fsys, "/virtual-esnext", "tsconfig.json", host)
+	fsys := hostfs.NewOverlayVFS(baseFS, virtualFiles)
+	host := hostfs.CreateCompilerHost("/virtual-esnext", fsys)
+	cp, err := hostfs.CreateProgram(true, fsys, "/virtual-esnext", "tsconfig.json", host)
 	if err != nil {
 		t.Fatalf("CreateProgram: %v", err)
 	}
@@ -101,9 +101,9 @@ func TestDefaultLibraryTypeGlobalsFor(t *testing.T) {
 			"/virtual-es5/tsconfig.json": `{"compilerOptions":{"target":"es5","lib":["es5"],"types":[]},"files":["index.ts"]}`,
 			"/virtual-es5/index.ts":      `type Set = { size: number };`,
 		}
-		fsys := utils.NewOverlayVFS(baseFS, virtualFiles)
-		host := utils.CreateCompilerHost("/virtual-es5", fsys)
-		cp, err := utils.CreateProgram(true, fsys, "/virtual-es5", "tsconfig.json", host)
+		fsys := hostfs.NewOverlayVFS(baseFS, virtualFiles)
+		host := hostfs.CreateCompilerHost("/virtual-es5", fsys)
+		cp, err := hostfs.CreateProgram(true, fsys, "/virtual-es5", "tsconfig.json", host)
 		if err != nil {
 			t.Fatalf("CreateProgram: %v", err)
 		}
@@ -128,9 +128,9 @@ func TestDefaultLibraryTypeGlobalsFor(t *testing.T) {
 			"/virtual-es2015/tsconfig.json": `{"compilerOptions":{"target":"es2015","lib":["es2015"],"types":[]},"files":["index.ts"]}`,
 			"/virtual-es2015/index.ts":      `interface Array<T> { custom(): T }`,
 		}
-		fsys := utils.NewOverlayVFS(baseFS, virtualFiles)
-		host := utils.CreateCompilerHost("/virtual-es2015", fsys)
-		cp, err := utils.CreateProgram(true, fsys, "/virtual-es2015", "tsconfig.json", host)
+		fsys := hostfs.NewOverlayVFS(baseFS, virtualFiles)
+		host := hostfs.CreateCompilerHost("/virtual-es2015", fsys)
+		cp, err := hostfs.CreateProgram(true, fsys, "/virtual-es2015", "tsconfig.json", host)
 		if err != nil {
 			t.Fatalf("CreateProgram: %v", err)
 		}
@@ -151,9 +151,9 @@ func TestDefaultLibraryTypeGlobalsFor(t *testing.T) {
 			"/virtual-no-lib/tsconfig.json": `{"compilerOptions":{"noLib":true,"types":[]},"files":["index.ts"]}`,
 			"/virtual-no-lib/index.ts":      `type Array = { length: number };`,
 		}
-		fsys := utils.NewOverlayVFS(baseFS, virtualFiles)
-		host := utils.CreateCompilerHost("/virtual-no-lib", fsys)
-		cp, err := utils.CreateProgram(true, fsys, "/virtual-no-lib", "tsconfig.json", host)
+		fsys := hostfs.NewOverlayVFS(baseFS, virtualFiles)
+		host := hostfs.CreateCompilerHost("/virtual-no-lib", fsys)
+		cp, err := hostfs.CreateProgram(true, fsys, "/virtual-no-lib", "tsconfig.json", host)
 		if err != nil {
 			t.Fatalf("CreateProgram: %v", err)
 		}
@@ -168,8 +168,8 @@ func TestDefaultLibraryTypeGlobalsFor(t *testing.T) {
 		virtualFiles := map[string]string{
 			"/virtual-source-only/index.ts": `type Set = { size: number };`,
 		}
-		fsys := utils.NewOverlayVFS(baseFS, virtualFiles)
-		host := utils.CreateCompilerHost("/virtual-source-only", fsys)
+		fsys := hostfs.NewOverlayVFS(baseFS, virtualFiles)
+		host := hostfs.CreateCompilerHost("/virtual-source-only", fsys)
 		prog, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
 			RootFileNames:   []string{"/virtual-source-only/index.ts"},
 			Host:            host,
@@ -203,9 +203,9 @@ declare global {
 `,
 			"/virtual-lib-replace/index.ts": `type InternalOptions = string;`,
 		}
-		fsys := utils.NewOverlayVFS(baseFS, virtualFiles)
-		host := utils.CreateCompilerHost("/virtual-lib-replace", fsys)
-		cp, err := utils.CreateProgram(true, fsys, "/virtual-lib-replace", "tsconfig.json", host)
+		fsys := hostfs.NewOverlayVFS(baseFS, virtualFiles)
+		host := hostfs.CreateCompilerHost("/virtual-lib-replace", fsys)
+		cp, err := hostfs.CreateProgram(true, fsys, "/virtual-lib-replace", "tsconfig.json", host)
 		if err != nil {
 			t.Fatalf("CreateProgram: %v", err)
 		}
@@ -401,9 +401,9 @@ export as namespace Toolkit;
 					root + "/node_modules/@typescript/lib-dom/index.d.ts":   tc.libCode,
 					root + "/index.ts":                                      `type Toolkit = string;`,
 				}
-				fsys := utils.NewOverlayVFS(baseFS, virtualFiles)
-				host := utils.CreateCompilerHost(root, fsys)
-				cp, err := utils.CreateProgram(true, fsys, root, "tsconfig.json", host)
+				fsys := hostfs.NewOverlayVFS(baseFS, virtualFiles)
+				host := hostfs.CreateCompilerHost(root, fsys)
+				cp, err := hostfs.CreateProgram(true, fsys, root, "tsconfig.json", host)
 				if err != nil {
 					t.Fatalf("CreateProgram: %v", err)
 				}
@@ -874,9 +874,9 @@ export as namespace Toolkit;
 `,
 			"/virtual-lib-ambient-mod/index.ts": `type ModuleLocal = string;`,
 		}
-		fsys := utils.NewOverlayVFS(baseFS, virtualFiles)
-		host := utils.CreateCompilerHost("/virtual-lib-ambient-mod", fsys)
-		cp, err := utils.CreateProgram(true, fsys, "/virtual-lib-ambient-mod", "tsconfig.json", host)
+		fsys := hostfs.NewOverlayVFS(baseFS, virtualFiles)
+		host := hostfs.CreateCompilerHost("/virtual-lib-ambient-mod", fsys)
+		cp, err := hostfs.CreateProgram(true, fsys, "/virtual-lib-ambient-mod", "tsconfig.json", host)
 		if err != nil {
 			t.Fatalf("CreateProgram: %v", err)
 		}
@@ -961,9 +961,9 @@ export as namespace Toolkit;
 				for rel, content := range tc.files {
 					virtualFiles[root+"/node_modules/@typescript/lib-dom/"+rel] = content
 				}
-				fsys := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), virtualFiles)
-				host := utils.CreateCompilerHost(root, fsys)
-				cp, err := utils.CreateProgram(true, fsys, root, "tsconfig.json", host)
+				fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), virtualFiles)
+				host := hostfs.CreateCompilerHost(root, fsys)
+				cp, err := hostfs.CreateProgram(true, fsys, root, "tsconfig.json", host)
 				if err != nil {
 					t.Fatalf("CreateProgram: %v", err)
 				}
@@ -991,9 +991,9 @@ func libDOMReplacementPrograms(t *testing.T, files map[string]string) []*lintpro
 	for rel, content := range files {
 		virtualFiles[root+"/node_modules/@typescript/lib-dom/"+rel] = content
 	}
-	fsys := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), virtualFiles)
-	host := utils.CreateCompilerHost(root, fsys)
-	cp, err := utils.CreateProgram(true, fsys, root, "tsconfig.json", host)
+	fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), virtualFiles)
+	host := hostfs.CreateCompilerHost(root, fsys)
+	cp, err := hostfs.CreateProgram(true, fsys, root, "tsconfig.json", host)
 	if err != nil {
 		t.Fatalf("CreateProgram: %v", err)
 	}

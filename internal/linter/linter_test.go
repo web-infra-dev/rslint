@@ -19,6 +19,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 // noopRule returns a rule that reports on every identifier (for testing file filtering).
@@ -71,8 +72,8 @@ func createTestProgramWithFilesAndCompilerOptions(t *testing.T, sourceFiles map[
 	}
 
 	fs := bundled.WrapFS(cachedvfs.From(osvfs.FS()))
-	host := utils.CreateCompilerHost(tmpDir, fs)
-	program, err := utils.CreateProgram(true, fs, tmpDir, "tsconfig.json", host)
+	host := hostfs.CreateCompilerHost(tmpDir, fs)
+	program, err := hostfs.CreateProgram(true, fs, tmpDir, "tsconfig.json", host)
 	if err != nil {
 		t.Fatalf("Failed to create program: %v", err)
 	}

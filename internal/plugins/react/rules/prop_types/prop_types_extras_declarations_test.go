@@ -12,7 +12,7 @@ import (
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 // TestPropTypesRuleExtrasDeclarations locks in runtime declarations, validator
@@ -117,7 +117,7 @@ func TestPropTypesRuleExtrasUnresolvedReact(t *testing.T) {
 	root := fixtures.GetRootDir()
 	// The shared ambient declaration makes React resolve even without an import.
 	// Keep it empty here to exercise projects where React is unresolved.
-	root.FS = utils.NewOverlayVFS(root.FS, map[string]string{
+	root.FS = hostfs.NewOverlayVFS(root.FS, map[string]string{
 		tspath.ResolvePath(root.Dir, "ambient-react.d.ts"): "",
 	})
 	const props = `type Props = { title: string; LinkComp?: unknown; companyList: string[] }; `
@@ -174,10 +174,10 @@ func TestPropTypesRuleExtrasSourceOnlyReactImports(t *testing.T) {
 			code := tc.prefix + `type Props = { title: string; LinkComp?: unknown; companyList: string[] };
 export const C: ` + tc.annotation + ` = ({ title, LinkComp, companyList }) =>
   <div>{title}<LinkComp />{companyList.map(name => <span>{name}</span>)}</div>;`
-			fs := utils.NewOverlayVFS(root.FS, map[string]string{fileName: code})
+			fs := hostfs.NewOverlayVFS(root.FS, map[string]string{fileName: code})
 			program, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
 				RootFileNames: []string{fileName},
-				Host:          utils.CreateCompilerHost(root.Dir, fs),
+				Host:          hostfs.CreateCompilerHost(root.Dir, fs),
 				CompilerOptions: &core.CompilerOptions{
 					Jsx: core.JsxEmitPreserve, Module: core.ModuleKindESNext, Target: core.ScriptTargetESNext,
 				},

@@ -1,4 +1,4 @@
-package utils
+package utils_test
 
 import (
 	"testing"
@@ -6,6 +6,8 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 	"gotest.tools/v3/assert"
 )
 
@@ -14,8 +16,8 @@ func parseFunctionNode(t *testing.T, code string) *ast.Node {
 	t.Helper()
 	rootDir := fixtures.GetRootDir()
 	filePath := tspath.ResolvePath(rootDir.Dir, "file.ts")
-	fs := NewOverlayVFS(rootDir.FS, map[string]string{filePath: code})
-	program, err := CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", CreateCompilerHost(rootDir.Dir, fs))
+	fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{filePath: code})
+	program, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", hostfs.CreateCompilerHost(rootDir.Dir, fs))
 	assert.NilError(t, err, "couldn't create program for code: "+code)
 	sourceFile := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath))
 
@@ -176,7 +178,7 @@ func TestAnalyzeFunctionReturns(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			funcNode := parseFunctionNode(t, tt.code)
-			result := AnalyzeFunctionReturns(funcNode)
+			result := utils.AnalyzeFunctionReturns(funcNode)
 
 			if result.EndReachable != tt.endReachable {
 				t.Errorf("EndReachable: got %v, want %v", result.EndReachable, tt.endReachable)
@@ -210,7 +212,7 @@ func TestIsFunctionEndReachable(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			funcNode := parseFunctionNode(t, tt.code)
-			result := IsFunctionEndReachable(funcNode)
+			result := utils.IsFunctionEndReachable(funcNode)
 			if result != tt.expected {
 				t.Errorf("IsFunctionEndReachable: got %v, want %v", result, tt.expected)
 			}
@@ -219,7 +221,7 @@ func TestIsFunctionEndReachable(t *testing.T) {
 
 	// Test nil case separately
 	t.Run("nil node", func(t *testing.T) {
-		result := IsFunctionEndReachable(nil)
+		result := utils.IsFunctionEndReachable(nil)
 		if result != true {
 			t.Errorf("IsFunctionEndReachable(nil): got %v, want true", result)
 		}

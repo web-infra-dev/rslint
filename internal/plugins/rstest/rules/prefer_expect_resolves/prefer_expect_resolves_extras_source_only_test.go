@@ -12,7 +12,7 @@ import (
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestRstestResolvesSourceOnlyAndEditDemand(t *testing.T) {
@@ -20,7 +20,7 @@ func TestRstestResolvesSourceOnlyAndEditDemand(t *testing.T) {
 	root := fixtures.GetRootDir()
 	filename := tspath.ResolvePath(root.Dir, "resolves-source.ts")
 	program, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
-		RootFileNames: []string{filename}, Host: utils.CreateCompilerHost(root.Dir, utils.NewOverlayVFS(root.FS, map[string]string{filename: code})),
+		RootFileNames: []string{filename}, Host: hostfs.CreateCompilerHost(root.Dir, hostfs.NewOverlayVFS(root.FS, map[string]string{filename: code})),
 		CompilerOptions: &core.CompilerOptions{Module: core.ModuleKindESNext}, SingleThreaded: true,
 	})
 	if err != nil {

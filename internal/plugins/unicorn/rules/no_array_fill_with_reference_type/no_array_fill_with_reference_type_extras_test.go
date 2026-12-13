@@ -20,7 +20,7 @@ import (
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func extraError(line, column, endLine, endColumn int) rule_tester.InvalidTestCaseError {
@@ -217,12 +217,12 @@ func TestNoArrayFillWithReferenceTypeDoesNotResolveConstAcrossFiles(t *testing.T
 	dir := tspath.NormalizePath(t.TempDir())
 	declarationFile := tspath.NormalizePath(filepath.Join(dir, "declaration.ts"))
 	usageFile := tspath.NormalizePath(filepath.Join(dir, "usage.ts"))
-	fs := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
+	fs := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
 		declarationFile: `const value = {}`,
 		usageFile:       `array.fill(value)`,
 	})
-	host := utils.CreateCompilerHost(dir, fs)
-	program, err := utils.CreateProgramFromOptions(true, &core.CompilerOptions{
+	host := hostfs.CreateCompilerHost(dir, fs)
+	program, err := hostfs.CreateProgramFromOptions(true, &core.CompilerOptions{
 		Target: core.ScriptTargetESNext,
 	}, []string{declarationFile, usageFile}, host)
 	if err != nil {
@@ -258,10 +258,10 @@ func lintSourceOnly(t *testing.T, code string) []rule.RuleDiagnostic {
 
 	dir := tspath.NormalizePath(t.TempDir())
 	fileName := tspath.NormalizePath(filepath.Join(dir, "file.ts"))
-	fs := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{fileName: code})
+	fs := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{fileName: code})
 	sourceProgram, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
 		RootFileNames:   []string{fileName},
-		Host:            utils.CreateCompilerHost(dir, fs),
+		Host:            hostfs.CreateCompilerHost(dir, fs),
 		CompilerOptions: &core.CompilerOptions{Target: core.ScriptTargetESNext},
 		SingleThreaded:  true,
 	})

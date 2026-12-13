@@ -16,6 +16,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/regexputil"
 )
 
 //go:embed no_useless_escape.schema.json
@@ -481,7 +482,7 @@ func validateRegExp(ctx rule.RuleContext, node *ast.Node, allowed map[string]boo
 	if pattern == "" {
 		return
 	}
-	flags := utils.ParseRegexFlags(flagsStr)
+	flags := regexputil.ParseRegexFlags(flagsStr)
 	patternStart := rawStart + 1 // past the opening `/`
 
 	// Match ESLint's "wrap regexpp.parsePattern in try/catch and skip on any
@@ -536,7 +537,7 @@ func validateRegExp(ctx rule.RuleContext, node *ast.Node, allowed map[string]boo
 //     Multi-byte structural escapes (`\xHH`, `\uHHHH`, `\u{H…}`, `\p{…}`,
 //     `\q{…}`, `\k<…>`, decimal continuations) return false here so the rule
 //     never inspects them.
-func readRegexEscape(pattern string, i int, flags utils.RegexFlags, inClass bool) (advance int, escapedByte byte, escapedSize int, isSingleIdentity bool) {
+func readRegexEscape(pattern string, i int, flags regexputil.RegexFlags, inClass bool) (advance int, escapedByte byte, escapedSize int, isSingleIdentity bool) {
 	if i+1 >= len(pattern) {
 		return 1, 0, 0, false
 	}
@@ -635,7 +636,7 @@ func handleRegexIdentityEscape(
 	escapedByte byte,
 	escapedSize int,
 	stack []regexClassFrame,
-	flags utils.RegexFlags,
+	flags regexputil.RegexFlags,
 	allowed map[string]bool,
 ) {
 	if escapedSize == 0 {
@@ -723,7 +724,7 @@ func handleRegexIdentityEscape(
 // end, and a `]` literal inside `\q{a]b}` must NOT close the outer class.
 // (Outside this scanner, the main walker re-walks `\q{…}` body to flag
 // nested escapes — see readRegexEscape for the rationale.)
-func preScanClass(pattern string, start int, flags utils.RegexFlags) regexClassFrame {
+func preScanClass(pattern string, start int, flags regexputil.RegexFlags) regexClassFrame {
 	frame := regexClassFrame{start: start, end: len(pattern)}
 	i := start + 1
 	if i < len(pattern) && pattern[i] == '^' {
@@ -778,7 +779,7 @@ func preScanClass(pattern string, start int, flags utils.RegexFlags) regexClassF
 //     `}` or `>`.
 //
 // Anything else (legal-but-weird patterns) is left to the walker.
-func patternParses(pattern string, flags utils.RegexFlags) bool {
+func patternParses(pattern string, flags regexputil.RegexFlags) bool {
 	depth := 0
 	i := 0
 	for i < len(pattern) {

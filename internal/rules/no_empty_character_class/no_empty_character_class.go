@@ -4,6 +4,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/regexputil"
 )
 
 // https://eslint.org/docs/latest/rules/no-empty-character-class
@@ -23,10 +24,10 @@ var NoEmptyCharacterClassRule = rule.Rule{
 			ast.KindRegularExpressionLiteral: func(node *ast.Node) {
 				text := node.Text()
 				pattern, flagsStr := utils.ExtractRegexPatternAndFlags(text)
-				flags := utils.ParseRegexFlags(flagsStr)
+				flags := regexputil.ParseRegexFlags(flagsStr)
 
 				empty := false
-				utils.IterateRegexCharacterClasses(pattern, flags, func(start, end int) {
+				regexputil.IterateRegexCharacterClasses(pattern, flags, func(start, end int) {
 					if empty {
 						return
 					}

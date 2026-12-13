@@ -13,7 +13,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/testutil"
 	"github.com/web-infra-dev/rslint/internal/testutil/txtarfs"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 	"github.com/web-infra-dev/rslint/internal/utils/scope"
 )
 
@@ -63,7 +63,7 @@ func TestIdMatchExternalTypeAndNamespaceReferences(t *testing.T) {
 	archive := txtarfs.MustParseFile(t, "testdata/external_references.txtar")
 	root := tspath.NormalizePath(archive.Materialize(t, "external-references"))
 	fs := bundled.WrapFS(osvfs.FS())
-	program, err := utils.CreateProgram(true, fs, root, "tsconfig.json", utils.CreateCompilerHost(root, fs))
+	program, err := hostfs.CreateProgram(true, fs, root, "tsconfig.json", hostfs.CreateCompilerHost(root, fs))
 	if err != nil {
 		t.Fatalf("CreateProgram: %v", err)
 	}

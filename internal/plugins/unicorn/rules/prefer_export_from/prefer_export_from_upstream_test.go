@@ -7,7 +7,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_export_from"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 // Inputs and expected results from eslint-plugin-unicorn v79.0.0.
@@ -47,7 +47,7 @@ export const snapshot = /* keep */ value;`,
 	t.Run("JavaScript", func(t *testing.T) {
 		root := fixtures.GetRootDir()
 		const esm = "tsconfig.esm.json"
-		root.FS = utils.NewOverlayVFS(root.FS, map[string]string{
+		root.FS = hostfs.NewOverlayVFS(root.FS, map[string]string{
 			tspath.ResolvePath(root.Dir, esm): `{"extends":"./tsconfig.json","compilerOptions":{"module":"esnext"}}`,
 		})
 		rule_tester.RunRuleTester(root, "tsconfig.json", t, upstreamRule,

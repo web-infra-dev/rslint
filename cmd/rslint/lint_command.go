@@ -27,6 +27,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/suppressions"
 	"github.com/web-infra-dev/rslint/internal/term"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func isBroadProjectLoadScope(
@@ -198,7 +199,7 @@ func handleLintCommand(args lintArgs, ctx context.Context, dispatch linter.Eslin
 
 	fs := args.FS
 	if fs == nil {
-		fs = utils.NewCachedDiskFS()
+		fs = hostfs.NewCachedDiskFS()
 	}
 	eslintPlugins := configCatalog.EslintPlugins
 	ruleCatalog, shadowedPluginRules := rules.All().ForESLintPlugins(eslintPlugins)
@@ -540,7 +541,7 @@ func handleLintCommand(args lintArgs, ctx context.Context, dispatch linter.Eslin
 					}
 				}
 			}
-			overlayFS := utils.NewTypedOverlayVFS(sourceFS, overrides)
+			overlayFS := hostfs.NewTypedOverlayVFS(sourceFS, overrides)
 			roundSession := programSession.WithOverlay(overlayFS)
 			roundRequest := projectRequest
 			roundRequest.IncludeProgramRootIdentities = false

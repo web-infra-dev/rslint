@@ -6,6 +6,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 // DefaultLintFileExtensions are the file extensions rslint discovers when a
@@ -62,7 +63,7 @@ func IsDefaultExcludedPath(filePath string, scanRoot string, useCaseSensitive bo
 	if hasDefaultExcludedSegment(scanRoot, useCaseSensitive) {
 		return true
 	}
-	cs := utils.CaseSensitivityFromBool(useCaseSensitive)
+	cs := hostfs.CaseSensitivityFromBool(useCaseSensitive)
 	if pathsEqual(filePath, scanRoot, useCaseSensitive) ||
 		tspath.StartsWithDirectory(filePath, scanRoot, cs) {
 		relativePath := tspath.GetRelativePathFromDirectory(

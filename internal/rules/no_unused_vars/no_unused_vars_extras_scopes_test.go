@@ -23,7 +23,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/testutil"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestNoUnusedVarsExtrasScopes(t *testing.T) {
@@ -538,8 +538,8 @@ consume(outer);
 	}
 
 	fs := bundled.WrapFS(cachedvfs.From(osvfs.FS()))
-	host := utils.CreateCompilerHost(tmpDir, fs)
-	program, err := utils.CreateProgramFromOptionsLenient(true, &core.CompilerOptions{
+	host := hostfs.CreateCompilerHost(tmpDir, fs)
+	program, err := hostfs.CreateProgramFromOptionsLenient(true, &core.CompilerOptions{
 		AllowJs:      core.TSTrue,
 		CheckJs:      core.TSTrue,
 		Module:       core.ModuleKindESNext,
@@ -1278,7 +1278,7 @@ export const obj = { method(view = <div />) { const React = factory; return view
 			run := func(expectChecker bool) ([]observedDiagnostic, []string) {
 				t.Helper()
 				fs := bundled.WrapFS(cachedvfs.From(osvfs.FS()))
-				host := utils.CreateCompilerHost(tmpDir, fs)
+				host := hostfs.CreateCompilerHost(tmpDir, fs)
 				compilerOptions := &core.CompilerOptions{
 					AllowJs:      core.TSTrue,
 					CheckJs:      core.TSTrue,
@@ -1294,7 +1294,7 @@ export const obj = { method(view = <div />) { const React = factory; return view
 				compilerOptions.JsxFragmentFactory = test.fragment
 				compilerOptions.JsxImportSource = test.importSource
 				compilerOptions.ReactNamespace = test.namespace
-				program, err := utils.CreateProgramFromOptionsLenient(true, compilerOptions, []string{filePath}, host)
+				program, err := hostfs.CreateProgramFromOptionsLenient(true, compilerOptions, []string{filePath}, host)
 				if err != nil {
 					t.Fatalf("create program: %v", err)
 				}
@@ -1398,8 +1398,8 @@ assigned = 2;
 	}
 
 	fs := bundled.WrapFS(cachedvfs.From(osvfs.FS()))
-	host := utils.CreateCompilerHost(tmpDir, fs)
-	program, err := utils.CreateProgramFromOptionsLenient(true, &core.CompilerOptions{
+	host := hostfs.CreateCompilerHost(tmpDir, fs)
+	program, err := hostfs.CreateProgramFromOptionsLenient(true, &core.CompilerOptions{
 		SkipLibCheck: core.TSTrue,
 		Target:       core.ScriptTargetESNext,
 	}, []string{filePath}, host)

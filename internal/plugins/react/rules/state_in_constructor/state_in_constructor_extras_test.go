@@ -6,12 +6,12 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/plugins/react/rules/fixtures"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestStateInConstructorExtras(t *testing.T) {
 	root := fixtures.GetRootDir()
-	root.FS = utils.NewOverlayVFS(root.FS, map[string]string{
+	root.FS = hostfs.NewOverlayVFS(root.FS, map[string]string{
 		tspath.ResolvePath(root.Dir, "tsconfig-js.json"): `{"extends":"./tsconfig.json","compilerOptions":{"allowJs":true}}`,
 	})
 	rule_tester.RunRuleTester(root, "tsconfig-js.json", t, &StateInConstructorRule, []rule_tester.ValidTestCase{

@@ -7,7 +7,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/regexputil"
 )
 
 // Names that exist in a fresh `vm` context, so referencing them in a magic
@@ -88,7 +88,7 @@ func isInvalidRegexLiteral(node *ast.Node) bool {
 		return true
 	}
 	pattern, flags := text[1:end], text[end+1:]
-	return !isValidRegexFlags(flags) || !utils.IsValidRegexPattern(pattern, utils.ParseRegexFlags(flags))
+	return !isValidRegexFlags(flags) || !regexputil.IsValidRegexPattern(pattern, regexputil.ParseRegexFlags(flags))
 }
 
 // isValidRegexFlags reports whether flags is a set of known flags without

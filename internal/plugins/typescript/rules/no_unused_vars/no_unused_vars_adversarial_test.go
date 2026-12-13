@@ -14,7 +14,7 @@ import (
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestNoUnusedVarsDoesNotRequireTypeInfo(t *testing.T) {
@@ -377,8 +377,8 @@ console.log(usedGlobal);
 			// 2. Source-only Program built via NewFromRoots (nil TypeChecker).
 			rootDir := fixtures.GetRootDir()
 			filePath := tspath.ResolvePath(rootDir.Dir, tc.fileName)
-			fs := utils.NewOverlayVFS(rootDir.FS, map[string]string{filePath: tc.code})
-			host := utils.CreateCompilerHost(rootDir.Dir, fs)
+			fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{filePath: tc.code})
+			host := hostfs.CreateCompilerHost(rootDir.Dir, fs)
 			sourceOnlyProg, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
 				RootFileNames:   []string{filePath},
 				Host:            host,
@@ -1597,13 +1597,13 @@ func TestNoUnusedVarsIndependentJsxFactoryAndFragment(t *testing.T) {
 		t.Helper()
 		root := "/virtual-jsx-factory"
 		fileName := tspath.ResolvePath(root, "app.tsx")
-		fsys := utils.NewOverlayVFS(osvfs.FS(), map[string]string{
+		fsys := hostfs.NewOverlayVFS(osvfs.FS(), map[string]string{
 			tspath.ResolvePath(root, "tsconfig.json"): tsconfig,
 			tspath.ResolvePath(root, "ui.ts"):         "export interface h { key: string } export const React = { Fragment: 0 };",
 			fileName:                                  code,
 		})
-		host := utils.CreateCompilerHost(root, fsys)
-		cp, err := utils.CreateProgram(true, fsys, root, "tsconfig.json", host)
+		host := hostfs.CreateCompilerHost(root, fsys)
+		cp, err := hostfs.CreateProgram(true, fsys, root, "tsconfig.json", host)
 		if err != nil {
 			t.Fatalf("CreateProgram: %v", err)
 		}
@@ -1938,8 +1938,8 @@ func lintSyntaxOnlyTSXWithSettings(t *testing.T, code string, settings map[strin
 	t.Helper()
 	root := "/virtual-syntax-only-jsx"
 	fileName := tspath.ResolvePath(root, "app.tsx")
-	fsys := utils.NewOverlayVFS(osvfs.FS(), map[string]string{fileName: code})
-	host := utils.CreateCompilerHost(root, fsys)
+	fsys := hostfs.NewOverlayVFS(osvfs.FS(), map[string]string{fileName: code})
+	host := hostfs.CreateCompilerHost(root, fsys)
 	prog, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
 		RootFileNames:   []string{fileName},
 		Host:            host,

@@ -4,6 +4,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
 var message = rule.RuleMessage{
@@ -19,7 +20,7 @@ var PreferReflectApplyRule = rule.Rule{
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		// Upstream deliberately does not resolve variables in computed keys.
-		evaluator := utils.NewStaticStringEvaluatorWithoutScope()
+		evaluator := staticeval.NewStaticStringEvaluatorWithoutScope()
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
 				if ast.IsOptionalChainRoot(node) {
@@ -111,7 +112,7 @@ var PreferReflectApplyRule = rule.Rule{
 // Control-flow evaluation does not model implicit execution from class/JSX
 // creation, tagged templates or spread iteration. Unknown references may also
 // throw even when the evaluator can fold the containing sequence expression.
-func hasImplicitKeyEffects(evaluator *utils.StaticStringEvaluator, node *ast.Node) bool {
+func hasImplicitKeyEffects(evaluator *staticeval.StaticStringEvaluator, node *ast.Node) bool {
 	node = utils.SkipAssertionsAndParens(node)
 	if node == nil || ast.IsTypeNode(node) {
 		return false
@@ -141,7 +142,7 @@ func isMember(node *ast.Node) bool {
 	return node != nil && (node.Kind == ast.KindPropertyAccessExpression || node.Kind == ast.KindElementAccessExpression)
 }
 
-func isMemberNamed(evaluator *utils.StaticStringEvaluator, node *ast.Node, name string) bool {
+func isMemberNamed(evaluator *staticeval.StaticStringEvaluator, node *ast.Node, name string) bool {
 	if !isMember(node) {
 		return false
 	}

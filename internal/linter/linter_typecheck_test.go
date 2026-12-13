@@ -20,7 +20,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 // --- Type-check basic functionality ---
@@ -717,8 +717,8 @@ func TestTypeCheckFilesystemPathIDPreservesDistinctCanonicalCase(t *testing.T) {
 			lower: lower,
 		},
 	}
-	host := utils.CreateCompilerHost(dir, fsys)
-	program, err := utils.CreateProgramFromOptionsLenient(true, &core.CompilerOptions{}, nil, host)
+	host := hostfs.CreateCompilerHost(dir, fsys)
+	program, err := hostfs.CreateProgramFromOptionsLenient(true, &core.CompilerOptions{}, nil, host)
 	if err != nil {
 		t.Fatalf("CreateProgramFromOptionsLenient: %v", err)
 	}

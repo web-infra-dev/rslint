@@ -12,7 +12,7 @@ import (
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestNoUnsafeReturnFastPathBoundaries(t *testing.T) {
@@ -320,9 +320,9 @@ const mustBeNumber: number = "bad";
 
 			root := fixtures.GetRootDir()
 			entryPath := tspath.ResolvePath(root.Dir, fileName)
-			fs := utils.NewOverlayVFS(root.FS, map[string]string{entryPath: code})
-			host := utils.CreateCompilerHost(root.Dir, fs)
-			program, err := utils.CreateProgramFromOptionsLenient(
+			fs := hostfs.NewOverlayVFS(root.FS, map[string]string{entryPath: code})
+			host := hostfs.CreateCompilerHost(root.Dir, fs)
+			program, err := hostfs.CreateProgramFromOptionsLenient(
 				false,
 				&core.CompilerOptions{
 					Target: core.ScriptTargetES2020,

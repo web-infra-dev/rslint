@@ -4,7 +4,7 @@ import (
 	"slices"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
 func (b *Builder[E]) statements(list *ast.NodeList) {
@@ -1078,7 +1078,7 @@ func (b *Builder[E]) makeYield() {
 	if i := b.throwFrame(); i >= 0 {
 		frame := b.tryStack[i]
 		frame.thrownAny = true
-		frame.catchBinding = utils.BindingFacts{}
+		frame.catchBinding = staticeval.BindingFacts{}
 		b.link(b.cur, throwTarget(frame))
 	} else {
 		b.markThrown(b.cur)

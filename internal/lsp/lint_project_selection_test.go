@@ -27,7 +27,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/testutil/txtarfs"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func lintProjectMetadataForTest(
@@ -352,7 +352,7 @@ func TestLintProjectSnapshotNormalizesWindowsDrive(t *testing.T) {
 		}
 		files[tspath.ResolvePath("c:/Repo", name)] = string(content)
 	}
-	fsys := utils.NewOverlayVFS(&caseInsensitiveLSPTestFS{}, files)
+	fsys := hostfs.NewOverlayVFS(&caseInsensitiveLSPTestFS{}, files)
 	upper, err := parseStandaloneLintProject("C:/Repo/tsconfig.json", fsys, fsys)
 	if err != nil {
 		t.Fatal(err)
@@ -661,7 +661,7 @@ func TestLSPWindowsAbsoluteRootsKeepGenerationContext(t *testing.T) {
 			}
 			server := newTestServer()
 			server.cwd = "C:/Repo"
-			server.fs = &exactCaseLSPProgramFS{FS: utils.NewOverlayVFS(&mockFS{}, files), files: files}
+			server.fs = &exactCaseLSPProgramFS{FS: hostfs.NewOverlayVFS(&mockFS{}, files), files: files}
 			server.backgroundCtx = context.Background()
 			server.initializeParams = &lsproto.InitializeParams{}
 			if err := server.handleInitialized(context.Background(), &lsproto.InitializedParams{}); err != nil {
@@ -969,7 +969,7 @@ func TestStandaloneFallbackProgramKeepsSourceBoundary(t *testing.T) {
 			if extension == "jsx" || extension == "tsx" {
 				content += "export const view = <div />;\n"
 			}
-			fs := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
+			fs := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
 				fileName: content, dependency: "export const dependency = 1;\n",
 			})
 			for generation := range 2 {
@@ -1698,7 +1698,7 @@ func TestDocumentServiceBoundaryVerifiesDirectoryCaseIdentity(t *testing.T) {
 				folders = append(folders, &lsproto.WorkspaceFolder{Uri: lsproto.URI(documentURIFromPath(workspace))})
 				server := newTestServer()
 				server.cwd = root
-				server.fs = bundled.WrapFS(utils.NewOverlayVFS(fsys, map[string]string{
+				server.fs = bundled.WrapFS(hostfs.NewOverlayVFS(fsys, map[string]string{
 					root + "/app/tsconfig.json":     `{"files":["pkg/target.ts"]}`,
 					root + "/app/pkg/tsconfig.json": `{"files":[]}`,
 					root + "/APP/pkg/tsconfig.json": `{"files":[]}`,

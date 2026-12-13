@@ -12,7 +12,7 @@ import (
 	rslintconfig "github.com/web-infra-dev/rslint/internal/config"
 	"github.com/web-infra-dev/rslint/internal/linter"
 	programLoader "github.com/web-infra-dev/rslint/internal/program/loader"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestReleaseSnapshotsWhenComplete(t *testing.T) {
@@ -36,7 +36,7 @@ func testReleaseSnapshots(t *testing.T, overlay bool) {
 	fsys := bundled.WrapFS(osvfs.FS())
 	session := programLoader.NewSession(fsys)
 	if overlay {
-		ov := utils.NewTypedOverlayVFS(fsys, map[string]string{
+		ov := hostfs.NewTypedOverlayVFS(fsys, map[string]string{
 			tspath.ResolvePath(dir, "a.ts"): "import './b'; export const a = 10;",
 		})
 		session = programLoader.NewOverlaySession(ov)
@@ -107,7 +107,7 @@ func TestReleaseSnapshotsWhenCompletePreservesPublishedProgramPaths(t *testing.T
 		verifyOneShotCompletionKeepsPublishedPaths(t, bundled.WrapFS(osvfs.FS()))
 	})
 	t.Run("default-cached-disk", func(t *testing.T) {
-		verifyOneShotCompletionKeepsPublishedPaths(t, utils.NewCachedDiskFS())
+		verifyOneShotCompletionKeepsPublishedPaths(t, hostfs.NewCachedDiskFS())
 	})
 }
 

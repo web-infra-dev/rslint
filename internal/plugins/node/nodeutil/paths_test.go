@@ -13,7 +13,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 	"github.com/web-infra-dev/rslint/internal/utils/packagejson"
 )
 
@@ -21,7 +21,7 @@ func packageRoot(t testing.TB) rule_tester.Root {
 	t.Helper()
 	base := fixtures.GetRootDir()
 	directory := tspath.ResolvePath(base.Dir, "node-package-tests")
-	return rule_tester.Root{Dir: directory, FS: utils.NewOverlayVFS(base.FS, map[string]string{
+	return rule_tester.Root{Dir: directory, FS: hostfs.NewOverlayVFS(base.FS, map[string]string{
 		tspath.ResolvePath(directory, "tsconfig.json"): `{"compilerOptions":{"allowJs":true,"noEmit":true},"include":["**/*"]}`,
 	})}
 }
@@ -166,7 +166,7 @@ func TestPublicationGenerationAndConfiguration(t *testing.T) {
 	create := func(ignore string) *lintprogram.Program {
 		t.Helper()
 		root := base
-		root.FS = utils.NewOverlayVFS(root.FS, map[string]string{
+		root.FS = hostfs.NewOverlayVFS(root.FS, map[string]string{
 			tspath.ResolvePath(root.Dir, "pkg/package.json"):            `{"files":["lib"],"main":"main.js"}`,
 			tspath.ResolvePath(root.Dir, "pkg/.npmignore"):              ignore,
 			tspath.ResolvePath(root.Dir, "pkg/nested/package.json"):     `{"files":["lib"],"main":"README.js"}`,
@@ -290,7 +290,7 @@ func TestPublicationCrossPlatformPaths(t *testing.T) {
 					fs.files[fs.CaseSensitivity().Canonicalize(tspath.ResolvePath(directory, relative))] = text
 				}
 				p, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
-					Host: utils.CreateCompilerHost(directory, fs), CompilerOptions: &core.CompilerOptions{},
+					Host: hostfs.CreateCompilerHost(directory, fs), CompilerOptions: &core.CompilerOptions{},
 				})
 				if err != nil {
 					t.Fatal(err)

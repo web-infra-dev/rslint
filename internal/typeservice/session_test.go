@@ -24,7 +24,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	"github.com/web-infra-dev/rslint/internal/program"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func buildTestProgram(t *testing.T, files map[string]string, roots []string) (*program.Program, *compiler.Program, string) {
@@ -38,8 +38,8 @@ func buildTestProgram(t *testing.T, files map[string]string, roots []string) (*p
 	for i, name := range roots {
 		resolvedRoots[i] = tspath.ResolvePath(root, name)
 	}
-	fs := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), overlay)
-	raw, err := utils.CreateProgramFromOptions(
+	fs := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), overlay)
+	raw, err := hostfs.CreateProgramFromOptions(
 		false,
 		&core.CompilerOptions{
 			NoLib:   core.TSTrue,
@@ -48,7 +48,7 @@ func buildTestProgram(t *testing.T, files map[string]string, roots []string) (*p
 			AllowJs: core.TSTrue,
 		},
 		resolvedRoots,
-		utils.CreateCompilerHost(root, fs),
+		hostfs.CreateCompilerHost(root, fs),
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -236,11 +236,11 @@ func TestSyntaxOnlyDescriptorPreservesCompilerOptions(t *testing.T) {
 	const root = "/type-service-test"
 	fileName := tspath.ResolvePath(root, "input.ts")
 	configName := tspath.ResolvePath(root, "tsconfig.json")
-	fs := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
+	fs := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
 		configName: `{"compilerOptions":{"noLib":true,"experimentalDecorators":true,"emitDecoratorMetadata":true,"isolatedDeclarations":true}}`,
 		fileName:   "export class A {}",
 	})
-	raw, err := utils.CreateProgram(false, fs, root, configName, utils.CreateCompilerHost(root, fs))
+	raw, err := hostfs.CreateProgram(false, fs, root, configName, hostfs.CreateCompilerHost(root, fs))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -282,11 +282,11 @@ func TestConfigDiagnosticSourceAvailableWithoutLeakingIntoProgramSources(t *test
 	const root = "/type-service-config-diag"
 	fileName := tspath.ResolvePath(root, "input.ts")
 	configName := tspath.ResolvePath(root, "tsconfig.json")
-	fs := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
+	fs := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
 		configName: "{\n  \"compilerOptions\": {\n    \"noLib\": true,\n    \"inlineSources\": true\n  },\n  \"include\": [\"input.ts\"]\n}\n",
 		fileName:   "export const x = 1;\n",
 	})
-	raw, err := utils.CreateProgram(false, fs, root, configName, utils.CreateCompilerHost(root, fs))
+	raw, err := hostfs.CreateProgram(false, fs, root, configName, hostfs.CreateCompilerHost(root, fs))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -342,7 +342,7 @@ func TestConfigDiagnosticSourcePreservesCaseSensitivePath(t *testing.T) {
 	lowerCfg := tspath.ResolvePath(root, "pkg/tsconfig.json")
 	lowerFile := tspath.ResolvePath(root, "pkg/input.ts")
 	cfgBody := "{\n  \"compilerOptions\": {\n    \"noLib\": true,\n    \"inlineSources\": true\n  },\n  \"include\": [\"input.ts\"]\n}\n"
-	fs := caseSensitiveFS{utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
+	fs := caseSensitiveFS{hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
 		upperCfg:  cfgBody,
 		upperFile: "export const upper = 1;\n",
 		lowerCfg:  cfgBody,
@@ -350,7 +350,7 @@ func TestConfigDiagnosticSourcePreservesCaseSensitivePath(t *testing.T) {
 	})}
 
 	openDiagPath := func(cfg, file string) string {
-		raw, err := utils.CreateProgram(false, fs, root, cfg, utils.CreateCompilerHost(root, fs))
+		raw, err := hostfs.CreateProgram(false, fs, root, cfg, hostfs.CreateCompilerHost(root, fs))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1226,12 +1226,12 @@ func buildTestProgramWithOptions(t *testing.T, opts *core.CompilerOptions, files
 	for i, name := range roots {
 		resolvedRoots[i] = tspath.ResolvePath(root, name)
 	}
-	fs := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), overlay)
-	raw, err := utils.CreateProgramFromOptions(
+	fs := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), overlay)
+	raw, err := hostfs.CreateProgramFromOptions(
 		false,
 		opts,
 		resolvedRoots,
-		utils.CreateCompilerHost(root, fs),
+		hostfs.CreateCompilerHost(root, fs),
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -2154,8 +2154,8 @@ func TestDescriptorAndSourceLanguageVersion(t *testing.T) {
 			tspath.ResolvePath(root, "input.ts"):  "import data from './data.json';\nexport const x = data;\n",
 			tspath.ResolvePath(root, "data.json"): `{"ok":true}`,
 		}
-		fs := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), overlay)
-		raw, err := utils.CreateProgramFromOptions(
+		fs := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), overlay)
+		raw, err := hostfs.CreateProgramFromOptions(
 			false,
 			&core.CompilerOptions{
 				NoLib:             core.TSTrue,
@@ -2164,7 +2164,7 @@ func TestDescriptorAndSourceLanguageVersion(t *testing.T) {
 				ResolveJsonModule: core.TSTrue,
 			},
 			[]string{tspath.ResolvePath(root, "input.ts")},
-			utils.CreateCompilerHost(root, fs),
+			hostfs.CreateCompilerHost(root, fs),
 		)
 		if err != nil {
 			t.Fatal(err)
@@ -2646,8 +2646,8 @@ export function check(b: ExactBox | undefined) {
 		{"exactOptionalPropertyTypes=true", core.TSTrue, core.TSTrue, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			fs := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{optFile: optSource})
-			raw, err := utils.CreateProgramFromOptions(
+			fs := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{optFile: optSource})
+			raw, err := hostfs.CreateProgramFromOptions(
 				false,
 				&core.CompilerOptions{
 					NoLib:                      core.TSTrue,
@@ -2656,7 +2656,7 @@ export function check(b: ExactBox | undefined) {
 					Module:                     core.ModuleKindESNext,
 				},
 				[]string{optFile},
-				utils.CreateCompilerHost(optRoot, fs),
+				hostfs.CreateCompilerHost(optRoot, fs),
 			)
 			if err != nil {
 				t.Fatal(err)
@@ -2733,8 +2733,8 @@ exports.foo = 1;
 		tspath.ResolvePath(root, "node_modules/pkg-c/node_modules/pkg-shared/package.json"): `{"name":"pkg-shared","version":"1.0.0","types":"index.d.ts"}`,
 		tspath.ResolvePath(root, "node_modules/pkg-c/node_modules/pkg-shared/index.d.ts"):   `export declare const s: string;`,
 	}
-	fs := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), files)
-	raw, err := utils.CreateProgramFromOptions(
+	fs := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), files)
+	raw, err := hostfs.CreateProgramFromOptions(
 		false,
 		&core.CompilerOptions{
 			NoLib:            core.TSTrue,
@@ -2745,7 +2745,7 @@ exports.foo = 1;
 			ModuleResolution: core.ModuleResolutionKindBundler,
 		},
 		[]string{entryFile, defineFile},
-		utils.CreateCompilerHost(root, fs),
+		hostfs.CreateCompilerHost(root, fs),
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -2884,8 +2884,8 @@ func TestSourceFilePackageNamesFilteringAndImplicitOrder(t *testing.T) {
 		for i, r := range roots {
 			resolvedRoots[i] = tspath.ResolvePath(root, r)
 		}
-		fs := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), resolvedFiles)
-		raw, err := utils.CreateProgramFromOptions(false, opts, resolvedRoots, utils.CreateCompilerHost(root, fs))
+		fs := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), resolvedFiles)
+		raw, err := hostfs.CreateProgramFromOptions(false, opts, resolvedRoots, hostfs.CreateCompilerHost(root, fs))
 		if err != nil {
 			t.Fatal(err)
 		}

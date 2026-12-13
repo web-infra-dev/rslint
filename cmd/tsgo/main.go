@@ -18,7 +18,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/cachedvfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 type EncodedSourceFile = []byte
@@ -53,8 +53,8 @@ func CreateProgram(config string) (*compiler.Program, error) {
 		return nil, err
 	}
 	currentDirectory = tspath.NormalizePath(currentDirectory)
-	host := utils.CreateCompilerHost(currentDirectory, fs)
-	program, err := utils.CreateProgramUsingProjectReferenceSources(
+	host := hostfs.CreateCompilerHost(currentDirectory, fs)
+	program, err := hostfs.CreateProgramUsingProjectReferenceSources(
 		true,
 		fs,
 		currentDirectory,

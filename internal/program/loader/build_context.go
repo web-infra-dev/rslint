@@ -18,6 +18,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 // buildContext owns the services shared by every TypeScript Program
@@ -37,7 +38,7 @@ import (
 // or concurrent-query coalescing, and tsconfig extends parsing uses the upstream
 // no-cache path. ParseCache keeps its own independent escape hatch.
 type buildContext struct {
-	parseCache *utils.ParseCache
+	parseCache *hostfs.ParseCache
 	current    atomic.Pointer[sourceGeneration]
 	request    *requestSources
 }
@@ -53,8 +54,8 @@ type requestSources struct {
 type sourceGeneration struct {
 	*programSourceFS
 	input       vfs.FS
-	baseSources *utils.ParseCache
-	sources     *utils.ParseCache
+	baseSources *hostfs.ParseCache
+	sources     *hostfs.ParseCache
 	read        func(string) (string, bool)
 	probe       *overlayProbe
 	epoch       uint64
@@ -64,7 +65,7 @@ func newBuildContext(fs vfs.FS) *buildContext {
 	return newOverlayBuildContext(fs, nil, nil)
 }
 
-func overlayAddsNewFileOrPackageJSON(overlay *utils.OverlayVFS) bool {
+func overlayAddsNewFileOrPackageJSON(overlay *hostfs.OverlayVFS) bool {
 	if overlay == nil || len(overlay.VirtualFiles) == 0 {
 		return false
 	}
@@ -101,7 +102,7 @@ func overlayAddsNewFileOrPackageJSON(overlay *utils.OverlayVFS) bool {
 // FileExists can succeed even when a glob cannot see that exact entry.
 // Only listings read by this plan can affect project membership. Walking
 // unrelated ancestor directories also makes cost depend on their size.
-func (inputs configInputs) hasNewEntries(overlay *utils.OverlayVFS) bool {
+func (inputs configInputs) hasNewEntries(overlay *hostfs.OverlayVFS) bool {
 	if len(inputs.directories) == 0 {
 		return false
 	}
@@ -113,7 +114,7 @@ func (inputs configInputs) hasNewEntries(overlay *utils.OverlayVFS) bool {
 	}
 	additions := make(map[string]*collections.Set[entry])
 	for file := range overlay.VirtualFiles {
-		path := utils.ExactPathID(file)
+		path := hostfs.ExactPathID(file)
 		for directory := false; ; directory = true {
 			parent := tspath.GetDirectoryPath(path)
 			if path == parent {
@@ -137,7 +138,7 @@ func (inputs configInputs) hasNewEntries(overlay *utils.OverlayVFS) bool {
 	}
 	// Scan each directory at most once, even for a batch of sibling edits.
 	for dir, names := range additions {
-		entries := utils.VFSGetAccessibleEntries(overlay.BaseFS(), dir)
+		entries := hostfs.VFSGetAccessibleEntries(overlay.BaseFS(), dir)
 		for _, name := range entries.Files {
 			names.Delete(entry{name, false})
 		}
@@ -156,14 +157,14 @@ func (inputs configInputs) hasNewEntries(overlay *utils.OverlayVFS) bool {
 // overlaid file's base existence and each queried config/manifest path's
 // Realpath is probed at most once across serial and parallel callers.
 type overlayProbe struct {
-	overlay              *utils.OverlayVFS
+	overlay              *hostfs.OverlayVFS
 	newOrPkgMu           sync.Mutex
 	checkedNewOrPkg      bool
 	addsNewOrPackageJSON bool
 	touchedPaths         sync.Map // exact path string -> bool or pending path query
 }
 
-func newOverlayProbe(overlay *utils.OverlayVFS) *overlayProbe {
+func newOverlayProbe(overlay *hostfs.OverlayVFS) *overlayProbe {
 	if overlay == nil {
 		return nil
 	}
@@ -202,11 +203,11 @@ func (g *sourceGeneration) baseFS() vfs.FS {
 	return g.FS
 }
 
-func newOverlayBuildContext(fs vfs.FS, overlay *utils.OverlayVFS, parent *buildContext) *buildContext {
+func newOverlayBuildContext(fs vfs.FS, overlay *hostfs.OverlayVFS, parent *buildContext) *buildContext {
 	c := &buildContext{}
 	var previous *sourceGeneration
 	if parent == nil {
-		c.parseCache = utils.NewParseCache()
+		c.parseCache = hostfs.NewParseCache()
 		c.request = &requestSources{root: &c.current}
 	} else {
 		c.parseCache = parent.parseCache
@@ -217,7 +218,7 @@ func newOverlayBuildContext(fs vfs.FS, overlay *utils.OverlayVFS, parent *buildC
 	return c
 }
 
-func (c *buildContext) newGeneration(fs vfs.FS, cacheMetadata bool, overlay *utils.OverlayVFS, parent *sourceGeneration) *sourceGeneration {
+func (c *buildContext) newGeneration(fs vfs.FS, cacheMetadata bool, overlay *hostfs.OverlayVFS, parent *sourceGeneration) *sourceGeneration {
 	// Capture both lookup and read semantics before constructing any cache.
 	// Keep the caller's map for the next generation only. Transparent wrappers
 	// own their immutable view and any read observers attached to it.
@@ -232,7 +233,7 @@ func (c *buildContext) newGeneration(fs vfs.FS, cacheMetadata bool, overlay *uti
 		probe:           newOverlayProbe(overlay),
 	}
 	if parent == nil {
-		g.baseSources = utils.NewParseCache()
+		g.baseSources = hostfs.NewParseCache()
 	} else {
 		g.root = c.request.root
 		g.baseSources = parent.baseSources
@@ -258,7 +259,7 @@ func (g *sourceGeneration) fs() vfs.FS {
 	}
 	// Managed disk views still need cross-generation write notifications
 	// when the compiler metadata cache is disabled.
-	if _, managed := g.FS.(utils.SourceView); managed {
+	if _, managed := g.FS.(hostfs.SourceView); managed {
 		return g.programSourceFS
 	}
 	return g.FS
@@ -289,12 +290,12 @@ func (c *buildContext) compilerFS() vfs.FS {
 
 func (c *buildContext) newCompilerHostWithCache(cwd string) compiler.CompilerHost {
 	host, sources := c.compilerHost(cwd)
-	return utils.WithCompilerCaches(host, c.parseCache, sources)
+	return hostfs.WithCompilerCaches(host, c.parseCache, sources)
 }
 
 func (c *buildContext) newTransientCompilerHost(cwd string) compiler.CompilerHost {
 	host, sources := c.compilerHost(cwd)
-	return utils.WithSourceSnapshots(host, sources)
+	return hostfs.WithSourceSnapshots(host, sources)
 }
 
 func (c *buildContext) newCompilerHost(cwd string) compiler.CompilerHost {
@@ -302,15 +303,15 @@ func (c *buildContext) newCompilerHost(cwd string) compiler.CompilerHost {
 	return host
 }
 
-func (c *buildContext) compilerHost(cwd string) (compiler.CompilerHost, *utils.ParseCache) {
+func (c *buildContext) compilerHost(cwd string) (compiler.CompilerHost, *hostfs.ParseCache) {
 	g := c.current.Load()
 	view := g.metadata
 	if view == nil {
 		host := compiler.NewCompilerHost(g.fs(), bundled.LibPath(), nil, nil, nil)
-		return utils.WithCurrentDirectory(host, cwd), g.sources
+		return hostfs.WithCurrentDirectory(host, cwd), g.sources
 	}
 	host := compiler.NewCompilerHost(g.compilerFS(), bundled.LibPath(), &view.extended, nil, nil)
-	return &programBuildCompilerHost{CompilerHost: utils.WithCurrentDirectory(host, cwd), view: view}, g.sources
+	return &programBuildCompilerHost{CompilerHost: hostfs.WithCurrentDirectory(host, cwd), view: view}, g.sources
 }
 
 // createProjectProgram creates a tsconfig-backed Program and preserves the
@@ -320,7 +321,7 @@ func (c *buildContext) createProjectProgram(singleThreaded bool, cwd string, tsc
 	if err != nil {
 		return nil, err
 	}
-	return utils.CreateProgramFromParsedConfigLenient(singleThreaded, config, c.newCompilerHostWithCache(cwd))
+	return hostfs.CreateProgramFromParsedConfigLenient(singleThreaded, config, c.newCompilerHostWithCache(cwd))
 }
 
 // parseConfig reads metadata without binding the source cache to a filesystem.
@@ -357,7 +358,7 @@ func (c *buildContext) createCompatibilityProgram(
 	compilerOptions *core.CompilerOptions,
 	rootFileNames []string,
 ) (*compiler.Program, error) {
-	return utils.CreateProgramFromOptionsLenient(
+	return hostfs.CreateProgramFromOptionsLenient(
 		singleThreaded,
 		compilerOptions,
 		rootFileNames,
@@ -382,10 +383,10 @@ func (c *buildContext) setWeakASTs(weakASTs bool) {
 // Callers hold the request lock. Rebuild the filesystem and metadata together
 // so a previous compiler never observes a later generation's config cache.
 func (c *buildContext) nextGeneration(previous *sourceGeneration) *sourceGeneration {
-	fs := utils.NextSourceFS(previous.input)
-	var overlay *utils.OverlayVFS
+	fs := hostfs.NextSourceFS(previous.input)
+	var overlay *hostfs.OverlayVFS
 	if previous.probe != nil {
-		overlay, _ = utils.SourceSnapshotIdentity(fs).(*utils.OverlayVFS)
+		overlay, _ = hostfs.SourceSnapshotIdentity(fs).(*hostfs.OverlayVFS)
 	}
 	next := c.newGeneration(fs, previous.metadata != nil, overlay, nil)
 	next.root = previous.root
@@ -417,7 +418,7 @@ type programBuildCompilerHost struct {
 }
 
 func (h *programBuildCompilerHost) GetCurrentDirectory() tspath.RootedDirectoryPath {
-	return utils.HostCurrentDirectory(h.CompilerHost)
+	return hostfs.HostCurrentDirectory(h.CompilerHost)
 }
 
 func (h *programBuildCompilerHost) GetResolvedProjectReference(fileName tspath.RootedFilePath, path tspath.PathKey) *tsoptions.ParsedCommandLine {
@@ -516,7 +517,7 @@ func (d *configDependencies) recordDirectory(path string) {
 	if d.directories == nil {
 		d.directories = make(map[string]string)
 	}
-	d.directories[utils.ExactPathID(path)] = path
+	d.directories[hostfs.ExactPathID(path)] = path
 }
 
 func (d *configDepTrackingFS) GetAccessibleEntries(path tspath.RootedDirectoryPath) vfs.Entries {
@@ -912,11 +913,11 @@ type programSourceFS struct {
 // An overlay may have been created on top of Session.FS(). Retire that
 // generation's metadata wrapper when renewing the underlying filesystem.
 func (f *programSourceFS) NextSourceFS() vfs.FS {
-	return utils.NextSourceFS(f.FS)
+	return hostfs.NextSourceFS(f.FS)
 }
 
 func (f *programSourceFS) InvalidateSourceFS(timestampsOnly bool) {
-	utils.InvalidateSourceFS(f.FS, timestampsOnly)
+	hostfs.InvalidateSourceFS(f.FS, timestampsOnly)
 	f.metadata.invalidate(timestampsOnly)
 }
 

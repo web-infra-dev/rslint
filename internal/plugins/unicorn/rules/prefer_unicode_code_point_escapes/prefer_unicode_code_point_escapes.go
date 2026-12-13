@@ -10,6 +10,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/regexputil"
 )
 
 var message = rule.RuleMessage{
@@ -81,7 +82,7 @@ var PreferUnicodeCodePointEscapesRule = rule.Rule{
 					return
 				}
 				pattern, flags := utils.ExtractRegexPatternAndFlags(raw)
-				unicodeFlags := utils.ParseRegexFlags(flags)
+				unicodeFlags := regexputil.ParseRegexFlags(flags)
 				changed := scanEscapes(pattern, true, unicodeFlags.UnicodeSets, nil)
 				if !changed && (unicodeFlags.UV() || !hasCodePointEscape(pattern)) {
 					return
@@ -89,7 +90,7 @@ var PreferUnicodeCodePointEscapesRule = rule.Rule{
 				if unicodeFlags.UV() {
 					ctx.ReportNodeWithDeferredFixes(node, message, func() []rule.RuleFix {
 						fixed := replaceEscapes(pattern, true, unicodeFlags.UnicodeSets)
-						if !utils.IsValidRegexPattern(fixed, unicodeFlags) {
+						if !regexputil.IsValidRegexPattern(fixed, unicodeFlags) {
 							return nil
 						}
 						return []rule.RuleFix{rule.RuleFixReplace(ctx.SourceFile, node, "/"+fixed+"/"+flags)}
@@ -98,7 +99,7 @@ var PreferUnicodeCodePointEscapesRule = rule.Rule{
 				}
 				ctx.ReportNodeWithDeferredSuggestions(node, message, func() []rule.RuleSuggestion {
 					fixed := replaceEscapes(pattern, true, false)
-					if !utils.IsValidRegexPattern(fixed, utils.RegexFlags{Unicode: true}) {
+					if !regexputil.IsValidRegexPattern(fixed, regexputil.RegexFlags{Unicode: true}) {
 						return nil
 					}
 					return []rule.RuleSuggestion{{

@@ -27,7 +27,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/testutil/txtarfs"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestOrderBranchCoverage(t *testing.T) {
@@ -574,13 +574,13 @@ func createOrderProgram(t testing.TB, fileName, code string) (*compiler.Program,
 	t.Helper()
 	root := fixtures.GetRootDir()
 	filePath := tspath.ResolvePath(root.Dir, fileName)
-	fs := utils.NewOverlayVFS(root.FS, map[string]string{filePath: code})
-	host := utils.CreateCompilerHost(root.Dir, fs)
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{filePath: code})
+	host := hostfs.CreateCompilerHost(root.Dir, fs)
 	tsconfig := "tsconfig.json"
 	if strings.HasSuffix(fileName, ".js") {
 		tsconfig = "tsconfig.allow-js.json"
 	}
-	program, err := utils.CreateProgram(true, fs, root.Dir, tsconfig, host)
+	program, err := hostfs.CreateProgram(true, fs, root.Dir, tsconfig, host)
 	if err != nil {
 		t.Fatalf("create program: %v", err)
 	}
@@ -745,8 +745,8 @@ func TestOrderWorkspacePackages(t *testing.T) {
 			}
 			directory := tspath.NormalizePath(filepath.Join(root, "packages", "app"))
 			fs := bundled.WrapFS(osvfs.FS())
-			host := utils.CreateCompilerHost(directory, fs)
-			program, err := utils.CreateProgram(true, fs, directory, "tsconfig.json", host)
+			host := hostfs.CreateCompilerHost(directory, fs)
+			program, err := hostfs.CreateProgram(true, fs, directory, "tsconfig.json", host)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -786,7 +786,7 @@ func TestOrderResolver(t *testing.T) {
 		}
 		files[tspath.ResolvePath(root.Dir, name)] = string(data)
 	}
-	root.FS = utils.NewOverlayVFS(root.FS, files)
+	root.FS = hostfs.NewOverlayVFS(root.FS, files)
 
 	const fileName = "src/main.ts"
 	reproOptions := map[string]any{
@@ -1750,9 +1750,9 @@ func TestOrderSelfReferenceSymlink(t *testing.T) {
 			{name: "missing blank line between external and internal alias", code: invalidCode, wantCount: 1},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				fsys := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{childFile: tc.code})
-				host := utils.CreateCompilerHost(parentDir, fsys)
-				prog, err := utils.CreateProgramUsingProjectReferenceSources(true, fsys, parentDir, "tsconfig.project-ref.json", host)
+				fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{childFile: tc.code})
+				host := hostfs.CreateCompilerHost(parentDir, fsys)
+				prog, err := hostfs.CreateProgramUsingProjectReferenceSources(true, fsys, parentDir, "tsconfig.project-ref.json", host)
 				if err != nil {
 					t.Fatalf("create parent program: %v", err)
 				}
@@ -1805,12 +1805,12 @@ func TestOrderSelfReferenceSymlink(t *testing.T) {
 			{name: "invalid server then client", clientCode: clientInvalid, serverCode: serverInvalid, firstClient: false, wantClientId: "groupNewline", wantServerId: "withinGroupNewline"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				fsys := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
+				fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
 					clientFile: tc.clientCode,
 					serverFile: tc.serverCode,
 				})
-				host := utils.CreateCompilerHost(pkgDir, fsys)
-				prog, err := utils.CreateProgramUsingProjectReferenceSources(true, fsys, pkgDir, "tsconfig.json", host)
+				host := hostfs.CreateCompilerHost(pkgDir, fsys)
+				prog, err := hostfs.CreateProgramUsingProjectReferenceSources(true, fsys, pkgDir, "tsconfig.json", host)
 				if err != nil {
 					t.Fatalf("create program: %v", err)
 				}
@@ -1914,9 +1914,9 @@ func TestOrderSelfReferenceSymlink(t *testing.T) {
 
 				runCase := func(label string, overlays map[string]string, wantId string) {
 					t.Helper()
-					fsys := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), overlays)
-					host := utils.CreateCompilerHost(pkgDir, fsys)
-					prog, err := utils.CreateProgramUsingProjectReferenceSources(true, fsys, pkgDir, "tsconfig.json", host)
+					fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), overlays)
+					host := hostfs.CreateCompilerHost(pkgDir, fsys)
+					prog, err := hostfs.CreateProgramUsingProjectReferenceSources(true, fsys, pkgDir, "tsconfig.json", host)
 					if err != nil {
 						t.Fatalf("%s: create program: %v", label, err)
 					}
@@ -1977,9 +1977,9 @@ func TestOrderSelfReferenceSymlink(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		counter := &countingVFS{FS: utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), overlays)}
-		host := utils.CreateCompilerHost(pkgDir, counter)
-		prog, err := utils.CreateProgram(true, counter, pkgDir, "tsconfig.json", host)
+		counter := &countingVFS{FS: hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), overlays)}
+		host := hostfs.CreateCompilerHost(pkgDir, counter)
+		prog, err := hostfs.CreateProgram(true, counter, pkgDir, "tsconfig.json", host)
 		if err != nil {
 			t.Fatalf("create program: %v", err)
 		}

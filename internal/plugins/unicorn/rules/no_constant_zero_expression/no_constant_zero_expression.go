@@ -8,13 +8,14 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/jsnum"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
 var NoConstantZeroExpressionRule = rule.Rule{
 	Name:   "unicorn/no-constant-zero-expression",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		var evaluator *utils.StaticStringEvaluator
+		var evaluator *staticeval.StaticStringEvaluator
 		return rule.RuleListeners{ast.KindBinaryExpression: func(node *ast.Node) {
 			binary := node.AsBinaryExpression()
 			switch binary.OperatorToken.Kind {
@@ -39,7 +40,7 @@ var NoConstantZeroExpressionRule = rule.Rule{
 					return nil
 				}
 				if evaluator == nil {
-					evaluator = utils.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
+					evaluator = staticeval.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
 					evaluator.GlobalAccess = ctx.Globals.Access
 				}
 				value, known := evaluator.EvalControlFlowValue(node)
@@ -100,7 +101,7 @@ func withinEvaluationBudget(ctx rule.RuleContext, node *ast.Node) bool {
 
 // A folded result does not prove that discarded operands complete normally.
 // Keep the diagnostic but withhold a suggestion when their values are unknown.
-func hasUnknownDiscardedOperand(node *ast.Node, evaluator *utils.StaticStringEvaluator) bool {
+func hasUnknownDiscardedOperand(node *ast.Node, evaluator *staticeval.StaticStringEvaluator) bool {
 	node = utils.SkipAssertionsAndParens(node)
 	if node == nil || ast.IsTypeNode(node) || ast.IsFunctionLike(node) {
 		return false

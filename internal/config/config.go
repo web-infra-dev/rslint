@@ -12,6 +12,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 // RslintConfig represents the top-level configuration array
@@ -829,7 +830,7 @@ func normalizePathWithCaseSensitivity(filePath, cwd string, useCaseSensitive boo
 	if dir, ok := tspath.TryRootedPathFromAbsolute(cwd); ok {
 		currentDir = tspath.RootedDirectoryPath(dir)
 	}
-	return tspath.NormalizePath(tspath.ConvertToRelativePath(filePath, currentDir, utils.CaseSensitivityFromBool(useCaseSensitive)))
+	return tspath.NormalizePath(tspath.ConvertToRelativePath(filePath, currentDir, hostfs.CaseSensitivityFromBool(useCaseSensitive)))
 }
 
 // fileMatchPath keeps the path representations shared by config-entry
@@ -1074,16 +1075,16 @@ func (path *fileMatchPath) matchesPositive(pattern string) bool {
 
 	normalizedPattern := normalizePattern(pattern)
 
-	if utils.MatchGlob(normalizedPattern, normalizedPath) {
+	if MatchGlob(normalizedPattern, normalizedPath) {
 		return true
 	}
 	if normalizedPath != path.original {
-		if utils.MatchGlob(normalizedPattern, path.original) {
+		if MatchGlob(normalizedPattern, path.original) {
 			return true
 		}
 	}
 	if unixPath != normalizedPath {
-		if utils.MatchGlob(normalizedPattern, unixPath) {
+		if MatchGlob(normalizedPattern, unixPath) {
 			return true
 		}
 	}
@@ -1221,7 +1222,7 @@ func (g compiledGlob) match(candidate string) bool {
 		return end >= len(dir)-1 && strings.HasSuffix(candidate, suffix) &&
 			containsDirectory(candidate[:end], dir)
 	default:
-		return utils.MatchGlob(pattern, candidate)
+		return MatchGlob(pattern, candidate)
 	}
 }
 

@@ -12,7 +12,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	import_utils "github.com/web-infra-dev/rslint/internal/plugins/import/utils"
 	"github.com/web-infra-dev/rslint/internal/program"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestNodeVersion(t *testing.T) {
@@ -362,7 +362,7 @@ func TestModuleSettingsIsExternalModuleInFolder(t *testing.T) {
 	newProgram := func() *program.Program {
 		t.Helper()
 		p, err := program.NewFromRoots(program.RootOptions{
-			Host:            utils.CreateCompilerHost(packagePath, osvfs.FS()),
+			Host:            hostfs.CreateCompilerHost(packagePath, osvfs.FS()),
 			CompilerOptions: &core.CompilerOptions{AllowJs: core.TSTrue, NoLib: core.TSTrue},
 			RootFileNames:   []string{tspath.ResolvePath(root, "node_modules/single.js")},
 			SingleThreaded:  true,
@@ -524,7 +524,7 @@ func TestModuleSettingsIsExternalModuleInFolderSymlinks(t *testing.T) {
 		}
 	}
 	p, err := program.NewFromRoots(program.RootOptions{
-		Host:            utils.CreateCompilerHost(packagePath, osvfs.FS()),
+		Host:            hostfs.CreateCompilerHost(packagePath, osvfs.FS()),
 		CompilerOptions: &core.CompilerOptions{AllowJs: core.TSTrue, NoLib: core.TSTrue},
 		RootFileNames:   []string{tspath.ResolvePath(root, "packages/app/src/index.ts")},
 		SingleThreaded:  true,

@@ -9,7 +9,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	rslintconfig "github.com/web-infra-dev/rslint/internal/config"
 	"github.com/web-infra-dev/rslint/internal/config/gitignore"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 type discoveryWalkNode struct {
@@ -229,7 +229,7 @@ func (coordinator *discoveryCoordinator) processWalkNode(node discoveryWalkNode,
 		return result
 	}
 
-	entries := utils.VFSGetAccessibleEntries(coordinator.fs, node.canonicalDirectory)
+	entries := hostfs.VFSGetAccessibleEntries(coordinator.fs, node.canonicalDirectory)
 	directories := append([]string(nil), entries.Directories...)
 	sort.Strings(directories)
 	parentRealPath := ""
@@ -240,12 +240,12 @@ func (coordinator *discoveryCoordinator) processWalkNode(node discoveryWalkNode,
 	for _, name := range directories {
 		var childTargets *discoveryTargetTrie
 		if walkTargets != nil {
-			childTargets = walkTargets.child(name, utils.VFSCaseSensitive(coordinator.fs))
+			childTargets = walkTargets.child(name, hostfs.VFSCaseSensitive(coordinator.fs))
 			if childTargets == nil && !node.recursive {
 				continue
 			}
 		}
-		if rslintconfig.IsDefaultExcludedPath(name, "", utils.VFSCaseSensitive(coordinator.fs)) {
+		if rslintconfig.IsDefaultExcludedPath(name, "", hostfs.VFSCaseSensitive(coordinator.fs)) {
 			continue
 		}
 		if child, ok := coordinator.resolveWalkChild(node, name, parentRealPath, entries, childTargets, &result); ok {

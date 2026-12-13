@@ -13,7 +13,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/linter"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 // TestContainsNodeRejectsCrossFileNodes pins the same-SourceFile
@@ -55,9 +55,9 @@ func TestContainsNodeRejectsCrossFileNodes(t *testing.T) {
 		pathB:        srcB,
 		tsconfigPath: tsconfig,
 	}
-	fs := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), virtual)
-	host := utils.CreateCompilerHost(rootDir, fs)
-	program, err := utils.CreateProgram(true, fs, rootDir, "tsconfig.json", host)
+	fs := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), virtual)
+	host := hostfs.CreateCompilerHost(rootDir, fs)
+	program, err := hostfs.CreateProgram(true, fs, rootDir, "tsconfig.json", host)
 	if err != nil {
 		t.Fatalf("CreateProgram: %v", err)
 	}
@@ -192,9 +192,9 @@ declare function setTimeout(handler: () => void, timeout: number): number;
 		bigLibPath:   bigLib,
 		tsconfigPath: tsconfig,
 	}
-	fs := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), virtual)
-	host := utils.CreateCompilerHost(rootDir, fs)
-	program, err := utils.CreateProgram(true, fs, rootDir, "tsconfig.json", host)
+	fs := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), virtual)
+	host := hostfs.CreateCompilerHost(rootDir, fs)
+	program, err := hostfs.CreateProgram(true, fs, rootDir, "tsconfig.json", host)
 	if err != nil {
 		t.Fatalf("CreateProgram: %v", err)
 	}

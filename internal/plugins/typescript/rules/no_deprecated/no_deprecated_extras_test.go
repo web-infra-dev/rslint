@@ -13,7 +13,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 // referenceSourceLookup implements the original per-query full-file walkAst scans
@@ -293,9 +293,9 @@ function fnBodyOnly(a: string): string { return a; }
 	virtualFiles := map[string]string{
 		tspath.ResolvePath(rootDir.Dir, "main.ts"): code,
 	}
-	fs := utils.NewOverlayVFS(cachedvfs.From(rootDir.FS), virtualFiles)
-	host := utils.CreateCompilerHost(rootDir.Dir, fs)
-	compilerProgram, err := utils.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", host)
+	fs := hostfs.NewOverlayVFS(cachedvfs.From(rootDir.FS), virtualFiles)
+	host := hostfs.CreateCompilerHost(rootDir.Dir, fs)
+	compilerProgram, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", host)
 	if err != nil {
 		t.Fatalf("failed to create program: %v", err)
 	}
@@ -438,9 +438,9 @@ export const keys = Object.keys(catalog);
 	virtualFiles := map[string]string{
 		tspath.ResolvePath(rootDir.Dir, "main.ts"): code,
 	}
-	fs := utils.NewOverlayVFS(cachedvfs.From(rootDir.FS), virtualFiles)
-	host := utils.CreateCompilerHost(rootDir.Dir, fs)
-	compilerProgram, err := utils.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", host)
+	fs := hostfs.NewOverlayVFS(cachedvfs.From(rootDir.FS), virtualFiles)
+	host := hostfs.CreateCompilerHost(rootDir.Dir, fs)
+	compilerProgram, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", host)
 	if err != nil {
 		t.Fatalf("failed to create program: %v", err)
 	}
@@ -505,9 +505,9 @@ func TestNoDeprecatedDoesNotParseUnrelatedJSDoc(t *testing.T) {
 		virtualFiles := map[string]string{
 			tspath.ResolvePath(rootDir.Dir, "main.ts"): source.String(),
 		}
-		fs := utils.NewOverlayVFS(cachedvfs.From(rootDir.FS), virtualFiles)
-		host := utils.CreateCompilerHost(rootDir.Dir, fs)
-		compilerProgram, err := utils.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", host)
+		fs := hostfs.NewOverlayVFS(cachedvfs.From(rootDir.FS), virtualFiles)
+		host := hostfs.CreateCompilerHost(rootDir.Dir, fs)
+		compilerProgram, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", host)
 		if err != nil {
 			t.Fatalf("failed to create program: %v", err)
 		}
@@ -574,9 +574,9 @@ func TestNoDeprecatedDoesNotParseUnrelatedJSDoc(t *testing.T) {
 		virtualFiles := map[string]string{
 			tspath.ResolvePath(rootDir.Dir, "main.ts"): source.String(),
 		}
-		fs := utils.NewOverlayVFS(cachedvfs.From(rootDir.FS), virtualFiles)
-		host := utils.CreateCompilerHost(rootDir.Dir, fs)
-		compilerProgram, err := utils.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", host)
+		fs := hostfs.NewOverlayVFS(cachedvfs.From(rootDir.FS), virtualFiles)
+		host := hostfs.CreateCompilerHost(rootDir.Dir, fs)
+		compilerProgram, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", host)
 		if err != nil {
 			t.Fatalf("failed to create program: %v", err)
 		}
@@ -677,9 +677,9 @@ func TestNoDeprecatedScannerMissedJSDocSeparators(t *testing.T) {
 		virtualFiles := map[string]string{
 			tspath.ResolvePath(rootDir.Dir, "main.ts"): source,
 		}
-		fs := utils.NewOverlayVFS(cachedvfs.From(rootDir.FS), virtualFiles)
-		host := utils.CreateCompilerHost(rootDir.Dir, fs)
-		compilerProgram, err := utils.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", host)
+		fs := hostfs.NewOverlayVFS(cachedvfs.From(rootDir.FS), virtualFiles)
+		host := hostfs.CreateCompilerHost(rootDir.Dir, fs)
+		compilerProgram, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", host)
 		if err != nil {
 			t.Fatalf("failed to create program: %v", err)
 		}
@@ -717,9 +717,9 @@ func TestNoDeprecatedCommonNameGlobalLocationExercisesFirstLookup(t *testing.T) 
 	virtualFiles := map[string]string{
 		tspath.ResolvePath(rootDir.Dir, "main.ts"): source,
 	}
-	fs := utils.NewOverlayVFS(cachedvfs.From(rootDir.FS), virtualFiles)
-	host := utils.CreateCompilerHost(rootDir.Dir, fs)
-	compilerProgram, err := utils.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", host)
+	fs := hostfs.NewOverlayVFS(cachedvfs.From(rootDir.FS), virtualFiles)
+	host := hostfs.CreateCompilerHost(rootDir.Dir, fs)
+	compilerProgram, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", host)
 	if err != nil {
 		t.Fatalf("failed to create program: %v", err)
 	}
@@ -780,9 +780,9 @@ func TestSourceDeprecationIndexInterfaceHeaderScansAndEntries(t *testing.T) {
 			virtualFiles := map[string]string{
 				tspath.ResolvePath(rootDir.Dir, "main.ts"): buildInterfaceHeaderCatalogSource(header, fieldCount),
 			}
-			fs := utils.NewOverlayVFS(cachedvfs.From(rootDir.FS), virtualFiles)
-			host := utils.CreateCompilerHost(rootDir.Dir, fs)
-			compilerProgram, err := utils.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", host)
+			fs := hostfs.NewOverlayVFS(cachedvfs.From(rootDir.FS), virtualFiles)
+			host := hostfs.CreateCompilerHost(rootDir.Dir, fs)
+			compilerProgram, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", host)
 			if err != nil {
 				t.Fatalf("fieldCount=%d: failed to create program: %v", fieldCount, err)
 			}
@@ -820,9 +820,9 @@ func TestSourceDeprecationIndexInterfaceHeaderScansAndEntries(t *testing.T) {
 			virtualFiles := map[string]string{
 				tspath.ResolvePath(rootDir.Dir, "main.ts"): buildInterfaceHeaderCatalogSource(header, 1000),
 			}
-			fs := utils.NewOverlayVFS(cachedvfs.From(rootDir.FS), virtualFiles)
-			host := utils.CreateCompilerHost(rootDir.Dir, fs)
-			compilerProgram, err := utils.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", host)
+			fs := hostfs.NewOverlayVFS(cachedvfs.From(rootDir.FS), virtualFiles)
+			host := hostfs.CreateCompilerHost(rootDir.Dir, fs)
+			compilerProgram, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", host)
 			if err != nil {
 				t.Fatalf("header=%q: failed to create program: %v", header, err)
 			}
@@ -854,9 +854,9 @@ func TestSourceDeprecationIndexInterfaceHeaderScansAndEntries(t *testing.T) {
 		virtualFiles := map[string]string{
 			tspath.ResolvePath(rootDir.Dir, "main.ts"): source,
 		}
-		fs := utils.NewOverlayVFS(cachedvfs.From(rootDir.FS), virtualFiles)
-		host := utils.CreateCompilerHost(rootDir.Dir, fs)
-		compilerProgram, err := utils.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", host)
+		fs := hostfs.NewOverlayVFS(cachedvfs.From(rootDir.FS), virtualFiles)
+		host := hostfs.CreateCompilerHost(rootDir.Dir, fs)
+		compilerProgram, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", host)
 		if err != nil {
 			t.Fatalf("failed to create program: %v", err)
 		}
@@ -963,9 +963,9 @@ function legacyLocal(x: number): number { return x; }
 		tspath.ResolvePath(rootDir.Dir, "dep.ts"):   depBuilder.String(),
 		tspath.ResolvePath(rootDir.Dir, "main.tsx"): mainBuilder.String(),
 	}
-	fs := utils.NewOverlayVFS(cachedvfs.From(rootDir.FS), virtualFiles)
-	host := utils.CreateCompilerHost(rootDir.Dir, fs)
-	compilerProgram, err := utils.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", host)
+	fs := hostfs.NewOverlayVFS(cachedvfs.From(rootDir.FS), virtualFiles)
+	host := hostfs.CreateCompilerHost(rootDir.Dir, fs)
+	compilerProgram, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", host)
 	if err != nil {
 		b.Fatalf("failed to create program: %v", err)
 	}
@@ -1028,9 +1028,9 @@ func benchmarkNoDeprecatedSingleFile(b *testing.B, source string, wantDiagnostic
 	virtualFiles := map[string]string{
 		tspath.ResolvePath(rootDir.Dir, "main.ts"): source,
 	}
-	fs := utils.NewOverlayVFS(cachedvfs.From(rootDir.FS), virtualFiles)
-	host := utils.CreateCompilerHost(rootDir.Dir, fs)
-	compilerProgram, err := utils.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", host)
+	fs := hostfs.NewOverlayVFS(cachedvfs.From(rootDir.FS), virtualFiles)
+	host := hostfs.CreateCompilerHost(rootDir.Dir, fs)
+	compilerProgram, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", host)
 	if err != nil {
 		b.Fatalf("failed to create program: %v", err)
 	}
