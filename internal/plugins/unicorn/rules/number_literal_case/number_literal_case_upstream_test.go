@@ -11,6 +11,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/number_literal_case"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -139,10 +140,10 @@ func invalidLiteral(t testing.TB, code, output, literal string, options any) rul
 func lintLiteralSource(t testing.TB, sourceFile *ast.SourceFile, demand rule.EditDemand) []rule.RuleDiagnostic {
 	t.Helper()
 	var diagnostics []rule.RuleDiagnostic
-	comments := rule.NewCommentStore(sourceFile)
+	comments := ruleruntime.NewCommentStore(sourceFile)
 	ctx := rule.RuleContext{
 		SourceFile: sourceFile, Comments: comments,
-		DisableManager: rule.NewDisableManager(sourceFile, comments),
+		DisableManager: ruleruntime.NewDisableManager(sourceFile, comments),
 	}.WithDiagnosticConsumer(number_literal_case.NumberLiteralCaseRule.Name, rule.SeverityError, rule.DiagnosticConsumer{
 		Demand: demand,
 		Report: func(diagnostic rule.RuleDiagnostic) { diagnostics = append(diagnostics, diagnostic) },

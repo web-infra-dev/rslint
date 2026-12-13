@@ -8,6 +8,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/typeglobals"
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
@@ -426,7 +427,7 @@ func (declarations *programGlobalDeclarations) isImplicitBuiltin(name string) bo
 	}
 
 	if declarations.builtinMode == builtinGlobalsTypeScriptLibs {
-		isTypeScriptTypeGlobal := rule.IsDefaultTypeScriptTypeGlobal(name)
+		isTypeScriptTypeGlobal := typeglobals.IsDefaultTypeScriptTypeGlobal(name)
 		if declarations.ctx.Globals.LanguageAccess(name).IsDeclared() || isTypeScriptTypeGlobal {
 			if declarations.ctx.Globals.ConfigOverride(name) == utils.GlobalAccessOff {
 				if _, hasActiveDirective := declarations.inlineByName[name]; hasActiveDirective {

@@ -147,7 +147,7 @@ func TestExportSyntaxRebindsSharedSourceFiles(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return raw, (rule.RuleContext{SourceFile: raw.GetSourceFile(tspath.RootedFilePathFromAbsolute(entry))}).WithProgram(lintprogram.NewFromCompiler(raw))
+		return raw, lintprogram.BindContext(rule.RuleContext{SourceFile: raw.GetSourceFile(tspath.RootedFilePathFromAbsolute(entry))}, lintprogram.NewFromCompiler(raw))
 	}
 	first, firstCtx := build("first", `export * from "./syntax-target";`)
 	second, secondCtx := build("second", `export * from "./syntax-target";`)
@@ -221,7 +221,7 @@ func contextsForFilesWithCompiler(t testing.TB, files map[string]string, entries
 		if sourceFile == nil {
 			t.Fatalf("entry %q was not parsed", entry)
 		}
-		contexts = append(contexts, (rule.RuleContext{SourceFile: sourceFile}).WithProgram(sourceProgram))
+		contexts = append(contexts, lintprogram.BindContext(rule.RuleContext{SourceFile: sourceFile}, sourceProgram))
 	}
 	return contexts, program
 }
@@ -638,13 +638,13 @@ func BenchmarkCollectLocalExportsNamespaceReexports(b *testing.B) {
 	}
 	settings := import_utils.SettingsFor(contexts[0])
 	// Warm syntax and module resolution caches once before timing collection.
-	if got := import_utils.CollectLocalExportsForTest(contexts[0].Program(), barrel, settings); got != count {
+	if got := import_utils.CollectLocalExportsForTest(lintprogram.FromContext(&contexts[0]), barrel, settings); got != count {
 		b.Fatalf("warm CollectLocalExportsForTest = %d, want %d", got, count)
 	}
 
 	b.ReportAllocs()
 	for b.Loop() {
-		if got := import_utils.CollectLocalExportsForTest(contexts[0].Program(), barrel, settings); got != count {
+		if got := import_utils.CollectLocalExportsForTest(lintprogram.FromContext(&contexts[0]), barrel, settings); got != count {
 			b.Fatalf("CollectLocalExportsForTest = %d, want %d", got, count)
 		}
 	}
@@ -691,7 +691,7 @@ func TestResolveExportLookupNodeDefaultSkipsBarrelReexports(t *testing.T) {
 	}
 	exportSpec := entryFile.Statements.Nodes[0].AsExportDeclaration().ModuleSpecifier
 
-	ctx := (rule.RuleContext{SourceFile: entryFile}).WithProgram(sourceProgram)
+	ctx := lintprogram.BindContext(rule.RuleContext{SourceFile: entryFile}, sourceProgram)
 	lookup := import_utils.ResolveExportLookup(ctx, modules.SourceFromSpecifier(exportSpec))
 	if got := import_utils.ExportLookupRootLocalForTest(lookup); got != nil {
 		t.Fatalf("ResolveExportLookup eagerly loaded rootLocal: %v", got)
@@ -777,7 +777,7 @@ func TestMixedNamespaceReexportResolvesEachImportOnce(t *testing.T) {
 			var barrelResolutions atomic.Int64
 			var mu sync.Mutex
 			perSpecifier := make(map[string]int, tc.namespaceCount+1)
-			import_utils.ObserveModuleResolutionsForTest(t, ctx.Program(), func(origin *ast.SourceFile, source modules.Source) {
+			import_utils.ObserveModuleResolutionsForTest(t, lintprogram.FromContext(&ctx), func(origin *ast.SourceFile, source modules.Source) {
 				if origin != barrel {
 					return
 				}
@@ -871,17 +871,17 @@ func TestCollectLocalExportsPrivateNamespace(t *testing.T) {
 			}
 			settings := import_utils.SettingsFor(ctx)
 			// Warm syntax cache once before observing collection behavior.
-			if got := import_utils.CollectLocalExportsForTest(ctx.Program(), barrel, settings); got != 0 {
+			if got := import_utils.CollectLocalExportsForTest(lintprogram.FromContext(&ctx), barrel, settings); got != 0 {
 				t.Fatalf("warm CollectLocalExportsForTest = %d, want 0", got)
 			}
 
 			var barrelResolutions atomic.Int64
-			import_utils.ObserveModuleResolutionsForTest(t, ctx.Program(), func(origin *ast.SourceFile, _ modules.Source) {
+			import_utils.ObserveModuleResolutionsForTest(t, lintprogram.FromContext(&ctx), func(origin *ast.SourceFile, _ modules.Source) {
 				if origin == barrel {
 					barrelResolutions.Add(1)
 				}
 			})
-			if got := import_utils.CollectLocalExportsForTest(ctx.Program(), barrel, settings); got != 0 {
+			if got := import_utils.CollectLocalExportsForTest(lintprogram.FromContext(&ctx), barrel, settings); got != 0 {
 				t.Fatalf("CollectLocalExportsForTest = %d, want 0", got)
 			}
 			if got := barrelResolutions.Load(); got != 0 {
@@ -917,14 +917,14 @@ func TestCollectLocalExportsPrivateNamespaceAllocs(t *testing.T) {
 			t.Fatal("private-ns-barrel.ts was not parsed")
 		}
 		settings := import_utils.SettingsFor(contexts[0])
-		if got := import_utils.CollectLocalExportsForTest(contexts[0].Program(), barrel, settings); got != 0 {
+		if got := import_utils.CollectLocalExportsForTest(lintprogram.FromContext(&contexts[0]), barrel, settings); got != 0 {
 			t.Fatalf("warm CollectLocalExportsForTest = %d, want 0", got)
 		}
 
 		var before, after runtime.MemStats
 		runtime.ReadMemStats(&before)
 		for range runs {
-			if got := import_utils.CollectLocalExportsForTest(contexts[0].Program(), barrel, settings); got != 0 {
+			if got := import_utils.CollectLocalExportsForTest(lintprogram.FromContext(&contexts[0]), barrel, settings); got != 0 {
 				t.Fatalf("CollectLocalExportsForTest = %d, want 0", got)
 			}
 		}
@@ -949,13 +949,13 @@ func BenchmarkCollectLocalExportsPrivateNamespace(b *testing.B) {
 				b.Fatal("private-ns-barrel.ts was not parsed")
 			}
 			settings := import_utils.SettingsFor(contexts[0])
-			if got := import_utils.CollectLocalExportsForTest(contexts[0].Program(), barrel, settings); got != 0 {
+			if got := import_utils.CollectLocalExportsForTest(lintprogram.FromContext(&contexts[0]), barrel, settings); got != 0 {
 				b.Fatalf("warm CollectLocalExportsForTest = %d, want 0", got)
 			}
 
 			b.ReportAllocs()
 			for b.Loop() {
-				if got := import_utils.CollectLocalExportsForTest(contexts[0].Program(), barrel, settings); got != 0 {
+				if got := import_utils.CollectLocalExportsForTest(lintprogram.FromContext(&contexts[0]), barrel, settings); got != 0 {
 					b.Fatalf("CollectLocalExportsForTest = %d, want 0", got)
 				}
 			}

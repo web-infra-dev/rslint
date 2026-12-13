@@ -3,8 +3,12 @@ package rule
 import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 )
+
+func trimNodeTextRange(sourceFile *ast.SourceFile, node *ast.Node) core.TextRange {
+	return scanner.GetRangeOfTokenAtPosition(sourceFile, node.Pos()).WithEnd(node.End())
+}
 
 type RuleMessage struct {
 	Id          string
@@ -22,7 +26,7 @@ type RuleFix struct {
 }
 
 func RuleFixInsertBefore(file *ast.SourceFile, node *ast.Node, text string) RuleFix {
-	trimmed := utils.TrimNodeTextRange(file, node)
+	trimmed := trimNodeTextRange(file, node)
 	return RuleFix{
 		Text:  text,
 		Range: trimmed.WithEnd(trimmed.Pos()),
@@ -35,7 +39,7 @@ func RuleFixInsertAfter(node *ast.Node, text string) RuleFix {
 	}
 }
 func RuleFixReplace(file *ast.SourceFile, node *ast.Node, text string) RuleFix {
-	return RuleFixReplaceRange(utils.TrimNodeTextRange(file, node), text)
+	return RuleFixReplaceRange(trimNodeTextRange(file, node), text)
 }
 func RuleFixReplaceRange(textRange core.TextRange, text string) RuleFix {
 	return RuleFix{

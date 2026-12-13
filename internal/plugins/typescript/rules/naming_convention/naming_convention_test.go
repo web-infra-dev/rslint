@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -655,7 +656,7 @@ func TestNamingConventionRegexSchema(t *testing.T) {
 		"bare string":  "(",
 		"regex object": map[string]any{"match": true, "regex": "("},
 	} {
-		if err := NamingConventionRule.Schema.Validate(selector(filter)); err == nil {
+		if err := ruleschema.Validate(NamingConventionRule.Schema, selector(filter)); err == nil {
 			t.Errorf("expected an invalid filter %s to fail schema validation", name)
 		}
 	}
@@ -663,7 +664,7 @@ func TestNamingConventionRegexSchema(t *testing.T) {
 		"bare string":  "^ignored",
 		"regex object": map[string]any{"match": true, "regex": "^ignored"},
 	} {
-		if err := NamingConventionRule.Schema.Validate(selector(filter)); err != nil {
+		if err := ruleschema.Validate(NamingConventionRule.Schema, selector(filter)); err != nil {
 			t.Errorf("expected a valid filter %s to pass schema validation, got: %v", name, err)
 		}
 	}

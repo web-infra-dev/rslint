@@ -10,6 +10,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
@@ -96,15 +97,15 @@ func TestRunRuleTesterParseCacheIsolation(t *testing.T) {
 		Name: "parse-cache-probe",
 		Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
 			mu.Lock()
-			for _, sf := range ctx.Program().SourceFiles() {
-				if ctx.Program().IsSourceFileDefaultLibrary(sf) {
+			for _, sf := range lintprogram.FromContext(&ctx).SourceFiles() {
+				if lintprogram.FromContext(&ctx).IsSourceFileDefaultLibrary(sf) {
 					libPtrs[sf] = struct{}{}
 					break
 				}
 			}
 			overlaySaw[ctx.SourceFile.FileName().AsString()+"|"+ctx.SourceFile.Text()] = ctx.SourceFile.Text()
 			if ctx.SourceFile.FileName() != "/file.ts" {
-				if baseFile := ctx.Program().GetSourceFile("/file.ts"); baseFile != nil {
+				if baseFile := lintprogram.FromContext(&ctx).GetSourceFile("/file.ts"); baseFile != nil {
 					if len(baseFile.Text()) != 0 {
 						nonOverlayBaseLenOk = false
 					}

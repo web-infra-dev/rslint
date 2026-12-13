@@ -33,7 +33,7 @@ func TestJestVersionPackageLookup(t *testing.T) {
 				t.Fatal(err)
 			}
 			file := p.GetSourceFile("/jest-metadata/nested/file.js")
-			ctx := (rule.RuleContext{SourceFile: file}).WithProgram(p)
+			ctx := program.BindContext(rule.RuleContext{SourceFile: file}, p)
 			if got := readJestVersionFromPackageJson(ctx); got != test.want {
 				t.Fatalf("Jest version = %q, want %q", got, test.want)
 			}

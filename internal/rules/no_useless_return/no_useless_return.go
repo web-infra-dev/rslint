@@ -6,6 +6,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 
+	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/cfg"
@@ -255,7 +256,7 @@ func clears(ctx *rule.RuleContext, node *ast.Node) bool {
 		// Even an empty emitted enum initializes an object that a
 		// closure can observe, including through an implicit JSX read.
 		return hasExportKeyword(node) || node.Flags&ast.NodeFlagsAmbient == 0 &&
-			(!ast.IsEnumConst(node) || ctx.Program().Options().ShouldPreserveConstEnums())
+			(!ast.IsEnumConst(node) || program.FromContext(ctx).Options().ShouldPreserveConstEnums())
 
 	case ast.KindFunctionDeclaration, ast.KindInterfaceDeclaration,
 		ast.KindTypeAliasDeclaration,

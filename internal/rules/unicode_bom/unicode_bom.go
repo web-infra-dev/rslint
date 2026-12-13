@@ -14,6 +14,7 @@ import (
 	"os"
 
 	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
@@ -40,7 +41,7 @@ func parseOptions(options []any) bool {
 // overlays on the authoritative ctx.HasBOM path, while the metadata comparison
 // detects stale cached stats after a fix rewrites only the mark.
 func hasBOM(ctx rule.RuleContext) bool {
-	fileSystem := ctx.Program().FS()
+	fileSystem := program.FromContext(&ctx).FS()
 	if fileSystem != nil && ctx.SourceFile != nil && sourceIsASCII(ctx.SourceFile.Text()) {
 		path := ctx.SourceFile.FileName()
 		vfsInfo := fileSystem.Stat(path.AsPath())

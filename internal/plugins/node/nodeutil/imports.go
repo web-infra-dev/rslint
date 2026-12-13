@@ -207,7 +207,7 @@ func ImportResolutionOptions(ctx rule.RuleContext, typeOnly bool, options map[st
 }
 
 func importResolutionOptions(ctx rule.RuleContext, conditions []string, options map[string]any) moduleresolver.Options {
-	p, fileName, settings := ctx.Program(), ctx.SourceFile.FileName().AsString(), ctx.Settings
+	p, fileName, settings := program.FromContext(&ctx), ctx.SourceFile.FileName().AsString(), ctx.Settings
 	result := moduleresolver.Options{
 		Extensions: StringListSetting("tryExtensions", options, settings),
 		Paths:      StringListSetting("resolvePaths", options, settings),

@@ -9,6 +9,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/collections"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
+	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
@@ -89,11 +90,11 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 				// exports and type-only star re-exports are resolved by the checker.
 				// Upstream resolves without a usage mode, including in NodeNext
 				// files; the import/require-specific cached resolution can differ.
-				resolved := ctx.Program().ResolveModuleName(declaration.ModuleSpecifier.Text(), ctx.SourceFile.FileName().AsString(), core.ResolutionModeNone)
+				resolved := program.FromContext(&ctx).ResolveModuleName(declaration.ModuleSpecifier.Text(), ctx.SourceFile.FileName().AsString(), core.ResolutionModeNone)
 				if resolved == nil {
 					return
 				}
-				source := ctx.Program().GetSourceFileForResolvedModule(resolved.ResolvedFileName.AsString())
+				source := program.FromContext(&ctx).GetSourceFileForResolvedModule(resolved.ResolvedFileName.AsString())
 				if source == nil {
 					return
 				}

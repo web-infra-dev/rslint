@@ -8,6 +8,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/testutil/txtarfs"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
@@ -309,7 +310,7 @@ func TestNoRestrictedRequireSchema(t *testing.T) {
 		{[]any{[]any{map[string]any{"name": "fs", "message": false}}}, false},
 		{[]any{[]any{map[string]any{"name": "fs", "extra": true}}}, false},
 	} {
-		err := NoRestrictedRequireRule.Schema.Validate(tc.options)
+		err := ruleschema.Validate(NoRestrictedRequireRule.Schema, tc.options)
 		if (err == nil) != tc.valid {
 			t.Errorf("options %#v: valid = %v, error = %v", tc.options, tc.valid, err)
 		}

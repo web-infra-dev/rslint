@@ -12,6 +12,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/import/fixtures"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
 )
@@ -533,27 +534,27 @@ func TestNoAbsolutePathIgnoreUTF16(t *testing.T) {
 
 func TestNoAbsolutePathIgnoreSchema(t *testing.T) {
 	for _, pattern := range []string{"[", "(", "*"} {
-		if err := NoAbsolutePathRule.Schema.Validate([]any{map[string]any{"ignore": []any{pattern}}}); err == nil {
+		if err := ruleschema.Validate(NoAbsolutePathRule.Schema, []any{map[string]any{"ignore": []any{pattern}}}); err == nil {
 			t.Errorf("invalid ignore pattern %q must fail schema validation", pattern)
 		}
 	}
 	for _, pattern := range []string{`(?<=/)foo$`, `(foo)/\1$`, `\ud800$`, "😀$"} {
-		if err := NoAbsolutePathRule.Schema.Validate([]any{map[string]any{"ignore": []any{pattern}}}); err != nil {
+		if err := ruleschema.Validate(NoAbsolutePathRule.Schema, []any{map[string]any{"ignore": []any{pattern}}}); err != nil {
 			t.Errorf("valid JavaScript ignore pattern %q: %v", pattern, err)
 		}
 	}
 	// Documented limitation: spell this range using explicit UTF-16 escapes.
-	if err := NoAbsolutePathRule.Schema.Validate([]any{map[string]any{"ignore": []any{`[😀-\uFFFF]`}}}); err == nil {
+	if err := ruleschema.Validate(NoAbsolutePathRule.Schema, []any{map[string]any{"ignore": []any{`[😀-\uFFFF]`}}}); err == nil {
 		t.Fatal("expected unsupported supplementary character range to fail validation")
 	}
-	if err := NoAbsolutePathRule.Schema.Validate([]any{map[string]any{"ignore": []any{`[\ud83d\ude00-\uFFFF]`}}}); err != nil {
+	if err := ruleschema.Validate(NoAbsolutePathRule.Schema, []any{map[string]any{"ignore": []any{`[\ud83d\ude00-\uFFFF]`}}}); err != nil {
 		t.Fatalf("explicit surrogate escapes must remain supported: %v", err)
 	}
 	// Documented limitation: put both alternatives inside one named group.
-	if err := NoAbsolutePathRule.Schema.Validate([]any{map[string]any{"ignore": []any{`(?:(?<x>/foo)|(?<x>/bar))`}}}); err == nil {
+	if err := ruleschema.Validate(NoAbsolutePathRule.Schema, []any{map[string]any{"ignore": []any{`(?:(?<x>/foo)|(?<x>/bar))`}}}); err == nil {
 		t.Fatal("expected duplicate capture names in separate alternatives to fail validation")
 	}
-	if err := NoAbsolutePathRule.Schema.Validate([]any{map[string]any{"ignore": []any{`(?<x>/foo|/bar)`}}}); err != nil {
+	if err := ruleschema.Validate(NoAbsolutePathRule.Schema, []any{map[string]any{"ignore": []any{`(?<x>/foo|/bar)`}}}); err != nil {
 		t.Fatalf("alternatives in a single named group must remain supported: %v", err)
 	}
 }

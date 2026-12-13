@@ -10,6 +10,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
+	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/scope"
@@ -116,8 +117,8 @@ var PreferExportFromRule = rule.Rule{
 					if len(matches) == 0 {
 						return
 					}
-					file, opts := ctx.SourceFile, ctx.Program().Options()
-					requests.commonJS = opts != nil && ast.GetEmitModuleFormatOfFileWorker(file.FileName(), opts, ctx.Program().SourceFileMetadata(file)) == core.ModuleKindCommonJS
+					file, opts := ctx.SourceFile, program.FromContext(&ctx).Options()
+					requests.commonJS = opts != nil && ast.GetEmitModuleFormatOfFileWorker(file.FileName(), opts, program.FromContext(&ctx).SourceFileMetadata(file)) == core.ModuleKindCommonJS
 					var jsdocRefs *scopeanalysis.JSDocBindingIndex
 					if ast.IsInJSFile(ctx.SourceFile.AsNode()) && strings.Contains(ctx.SourceFile.Text(), "/**") {
 						index := scopeanalysis.NewJSDocBindingIndex(ctx)
@@ -275,7 +276,7 @@ func keepsRuntimeAlias(ctx *rule.RuleContext, use *ast.Node) bool {
 	if ast.IsValidTypeOnlyAliasUseSite(use) {
 		return false
 	}
-	if ast.IsInJSFile(use) || ctx.Program().Options().GetIsolatedModules() {
+	if ast.IsInJSFile(use) || program.FromContext(ctx).Options().GetIsolatedModules() {
 		return true
 	}
 	for ast.IsAccessExpression(use.Parent) && use.Parent.Expression() == use {
@@ -477,7 +478,7 @@ func reportReexport(
 	// A type namespace and a lint-only factory may keep a local binding in
 	// scope without counting as a read for TypeScript's noUnusedLocals.
 	if match.soleJSXUse == implicitJSXUse || match.soleJSXUse == namespaceJSXUse {
-		opts := ctx.Program().Options()
+		opts := program.FromContext(&ctx).Options()
 		// With elision, removing the last explicit use can also remove
 		// the value read by a subsequent JSX transform or direct eval.
 		needsValue := (hasDirectEval || match.soleJSXUse == implicitJSXUse) && !ast.IsInJSFile(ctx.SourceFile.AsNode())

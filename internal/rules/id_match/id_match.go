@@ -9,6 +9,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/typeglobals"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	esregexp "github.com/web-infra-dev/rslint/internal/utils/ecmascript/regexp"
 	"github.com/web-infra-dev/rslint/internal/utils/scope"
@@ -415,7 +416,7 @@ func mayReferenceExternalTypeOrNamespace(node *ast.Node) bool {
 // default global catalog. ESLint's scope model does not read the linted
 // project's configured `lib` / `noLib` set for this rule.
 func (r *idMatch) isDefaultTypeGlobal(name string) bool {
-	return rule.IsDefaultTypeScriptTypeGlobal(name)
+	return typeglobals.IsDefaultTypeScriptTypeGlobal(name)
 }
 
 // isTypeGlobalReference reports whether node is a reference that can resolve

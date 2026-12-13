@@ -20,6 +20,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/testutil"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
@@ -465,12 +466,12 @@ func TestNoNonoctalDecimalEscapeEditDemand(t *testing.T) {
 
 func runRuleOnParsedSource(t *testing.T, sourceFile *ast.SourceFile, demand rule.EditDemand) []rule.RuleDiagnostic {
 	t.Helper()
-	comments := rule.NewCommentStore(sourceFile)
+	comments := ruleruntime.NewCommentStore(sourceFile)
 	var diagnostics []rule.RuleDiagnostic
 	ctx := rule.RuleContext{
 		SourceFile:     sourceFile,
 		Comments:       comments,
-		DisableManager: rule.NewDisableManager(sourceFile, comments),
+		DisableManager: ruleruntime.NewDisableManager(sourceFile, comments),
 	}.WithDiagnosticConsumer(NoNonoctalDecimalEscapeRule.Name, rule.SeverityError, rule.DiagnosticConsumer{
 		Demand: demand,
 		Report: func(diagnostic rule.RuleDiagnostic) {

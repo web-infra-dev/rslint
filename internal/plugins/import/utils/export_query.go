@@ -1,6 +1,7 @@
 package utils
 
 import (
+	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils/modules"
 )
@@ -25,7 +26,7 @@ func MayHaveNamespaceExport(ctx rule.RuleContext, source modules.Source, name st
 
 func mayHaveExport(ctx rule.RuleContext, source modules.Source, name string, namespaceOnly bool) bool {
 	index := IndexFor(ctx)
-	link := resolveExportLink(ctx.Program(), ctx.SourceFile, index.settings, source)
+	link := resolveExportLink(program.FromContext(&ctx), ctx.SourceFile, index.settings, source)
 	if !link.Resolved {
 		return true
 	}
@@ -39,7 +40,7 @@ func mayHaveExport(ctx rule.RuleContext, source modules.Source, name string, nam
 		return true
 	}
 	possible := index.possibilities.Get(link.Target, func() exportPossibilities {
-		return localExportPossibilities(index.localExportsOf(ctx.Program(), link.Target))
+		return localExportPossibilities(index.localExportsOf(program.FromContext(&ctx), link.Target))
 	})
 	namespace, exists := possible.names[name]
 	return possible.star && name != defaultExportName || exists && (!namespaceOnly || namespace)

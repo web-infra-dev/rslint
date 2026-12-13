@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/web-infra-dev/rslint/internal/plugins/rstest/fixtures"
+	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -225,12 +226,12 @@ expect(needsThis).rejects.toThrow();`,
 
 func TestValidExpectWithPromiseSchema(t *testing.T) {
 	for _, options := range [][]any{[]any{}, []any{map[string]any{}}, []any{map[string]any{"checkThenables": false}}, []any{map[string]any{"checkThenables": true}}} {
-		if err := ValidExpectWithPromiseRule.Schema.Validate(options); err != nil {
+		if err := ruleschema.Validate(ValidExpectWithPromiseRule.Schema, options); err != nil {
 			t.Fatal(err)
 		}
 	}
 	for _, options := range [][]any{[]any{map[string]any{"checkThenables": "true"}}, []any{map[string]any{"unknown": true}}, []any{map[string]any{}, map[string]any{}}} {
-		if err := ValidExpectWithPromiseRule.Schema.Validate(options); err == nil {
+		if err := ruleschema.Validate(ValidExpectWithPromiseRule.Schema, options); err == nil {
 			t.Fatalf("accepted invalid options %v", options)
 		}
 	}

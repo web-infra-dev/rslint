@@ -7,6 +7,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/plugins/import/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/import/rules/no_nodejs_modules"
+	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/testutil/txtarfs"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
@@ -80,7 +81,7 @@ func TestNoNodejsModulesSchema(t *testing.T) {
 		{map[string]any{}, map[string]any{}},
 		{"fs"},
 	} {
-		if err := no_nodejs_modules.NoNodejsModulesRule.Schema.Validate(options); err == nil {
+		if err := ruleschema.Validate(no_nodejs_modules.NoNodejsModulesRule.Schema, options); err == nil {
 			t.Errorf("expected invalid options to be rejected: %#v", options)
 		}
 	}

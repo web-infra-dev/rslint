@@ -5,13 +5,14 @@ import (
 	"strings"
 
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 )
 
 // ResolveEnabledRules evaluates config for filePath and resolves its enabled
 // rule names against catalog. It returns nil rules and a nil merged config when
 // no config entry selects the file.
 func ResolveEnabledRules(
-	catalog *rule.Catalog,
+	catalog *ruleruntime.Catalog,
 	config RslintConfig,
 	filePath string,
 	cwd string,
@@ -29,7 +30,7 @@ func ResolveEnabledRules(
 // ConfiguredRules converts an already-resolved config into enabled rule
 // handlers without re-running files or ignores matching.
 func ConfiguredRules(
-	catalog *rule.Catalog,
+	catalog *ruleruntime.Catalog,
 	mergedConfig *MergedConfig,
 ) []rule.ConfiguredRule {
 	if catalog == nil {
@@ -46,7 +47,7 @@ func ConfiguredRules(
 			continue
 		}
 
-		prefix := rule.Namespace(ruleName)
+		prefix := ruleruntime.Namespace(ruleName)
 		if prefix != "" {
 			if _, declared := mergedConfig.Plugins[prefix]; !declared {
 				continue

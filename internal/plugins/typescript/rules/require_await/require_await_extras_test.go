@@ -17,6 +17,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
@@ -837,7 +838,7 @@ func TestRequireAwaitRecoveryAST(t *testing.T) {
 			}, source, core.ScriptKindTS)
 			ctx := rule.RuleContext{
 				SourceFile:     sourceFile,
-				DisableManager: rule.NewDisableManager(sourceFile, rule.NewCommentStore(sourceFile)),
+				DisableManager: ruleruntime.NewDisableManager(sourceFile, ruleruntime.NewCommentStore(sourceFile)),
 			}.WithReporter(
 				RequireAwaitRule.Name,
 				rule.SeverityError,

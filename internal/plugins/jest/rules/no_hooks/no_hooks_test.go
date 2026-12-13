@@ -5,6 +5,7 @@ import (
 
 	"github.com/web-infra-dev/rslint/internal/plugins/jest/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/jest/rules/no_hooks"
+	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -102,11 +103,11 @@ func TestNoHooksRule(t *testing.T) {
 // says, so a typo fails validation instead of silently never matching.
 func TestNoHooksAllowSchema(t *testing.T) {
 	valid := []any{map[string]any{"allow": []any{"beforeEach", "afterAll"}}}
-	if err := no_hooks.NoHooksRule.Schema.Validate(valid); err != nil {
+	if err := ruleschema.Validate(no_hooks.NoHooksRule.Schema, valid); err != nil {
 		t.Errorf("expected hook names to pass schema validation, got: %v", err)
 	}
 	invalid := []any{map[string]any{"allow": []any{"beforeeach"}}} // cspell:ignore beforeeach
-	if err := no_hooks.NoHooksRule.Schema.Validate(invalid); err == nil {
+	if err := ruleschema.Validate(no_hooks.NoHooksRule.Schema, invalid); err == nil {
 		t.Error("expected a non-hook name to fail schema validation")
 	}
 }

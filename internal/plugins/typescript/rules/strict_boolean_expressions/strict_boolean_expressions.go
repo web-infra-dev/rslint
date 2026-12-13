@@ -18,6 +18,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/typescriptutil"
+	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
@@ -264,7 +265,7 @@ var StrictBooleanExpressionsRule = rule.CreateRule(rule.Rule{
 		// I am doing" flag, the rule reports a single noStrictNullCheck
 		// diagnostic anchored at the start of the file and still walks the
 		// rest of the file.
-		compilerOptions := ctx.Program().Options()
+		compilerOptions := program.FromContext(&ctx).Options()
 		isStrictNullChecks := utils.IsStrictCompilerOptionEnabled(
 			compilerOptions,
 			compilerOptions.StrictNullChecks,

@@ -10,6 +10,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
@@ -109,21 +110,21 @@ Object = 4; // eslint-disable-line no-global-assign`,
 				FileName: "/no-global-assign.ts", PathKey: "/no-global-assign.ts",
 			}, test.code, core.ScriptKindTS)
 			binder.BindSourceFile(sourceFile)
-			globalsInit, refsInit, language := rule.ResolveLanguageDefaults(sourceFile.FileName().AsString(), rule.LanguageOptions{})
+			globalsInit, refsInit, language := ruleruntime.ResolveLanguageDefaults(sourceFile.FileName().AsString(), rule.LanguageOptions{})
 			for _, withRefs := range []bool{false, true} {
 				for _, demand := range []rule.EditDemand{rule.EditDemandNone, rule.EditDemandAutofix, rule.EditDemandSuggestion, rule.EditDemandAll} {
 					t.Run(fmt.Sprintf("refs=%t/demand=%d", withRefs, demand), func(t *testing.T) {
-						comments := rule.NewCommentStore(sourceFile)
-						inline, declarations := rule.ParseInlineGlobals(sourceFile, comments)
+						comments := ruleruntime.NewCommentStore(sourceFile)
+						inline, declarations := ruleruntime.ParseInlineGlobals(sourceFile, comments)
 						ctx := rule.RuleContext{
 							SourceFile:      sourceFile,
 							LanguageOptions: language,
 							Globals:         rule.NewGlobals(language, globalsInit, test.globals, inline, declarations),
 							Comments:        comments,
-							DisableManager:  rule.NewDisableManager(sourceFile, comments),
+							DisableManager:  ruleruntime.NewDisableManager(sourceFile, comments),
 						}
 						if withRefs {
-							ctx.Refs = rule.NewRefStore(sourceFile, &core.CompilerOptions{}, nil, refsInit)
+							ctx.Refs = ruleruntime.NewRefStore(sourceFile, &core.CompilerOptions{}, nil, refsInit)
 						}
 						var diagnostics []rule.RuleDiagnostic
 						ctx = ctx.WithDiagnosticConsumer(NoGlobalAssignRule.Name, rule.SeverityWarning, rule.DiagnosticConsumer{

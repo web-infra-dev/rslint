@@ -6,6 +6,7 @@ import (
 
 	"github.com/web-infra-dev/rslint/internal/plugins/rstest/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/rstest/rules/valid_title"
+	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -667,7 +668,7 @@ func TestValidTitleMatcherSchema(t *testing.T) {
 	for _, matcher := range valid {
 		for _, key := range []string{"mustMatch", "mustNotMatch"} {
 			options := []any{map[string]any{key: matcher}}
-			if err := valid_title.ValidTitleRule.Schema.Validate(options); err != nil {
+			if err := ruleschema.Validate(valid_title.ValidTitleRule.Schema, options); err != nil {
 				t.Errorf("expected %s: %v to pass schema validation, got: %v", key, matcher, err)
 			}
 		}
@@ -681,13 +682,13 @@ func TestValidTitleMatcherSchema(t *testing.T) {
 	}
 	for _, matcher := range invalid {
 		options := []any{map[string]any{"mustMatch": matcher}}
-		if err := valid_title.ValidTitleRule.Schema.Validate(options); err == nil {
+		if err := ruleschema.Validate(valid_title.ValidTitleRule.Schema, options); err == nil {
 			t.Errorf("expected mustMatch: %v to fail schema validation", matcher)
 		}
 	}
 
 	options := []any{map[string]any{"mustAlsoMatch": "^\\d+"}}
-	if err := valid_title.ValidTitleRule.Schema.Validate(options); err == nil {
+	if err := ruleschema.Validate(valid_title.ValidTitleRule.Schema, options); err == nil {
 		t.Error("expected an unknown option name to fail schema validation")
 	}
 }

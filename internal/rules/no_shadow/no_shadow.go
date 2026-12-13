@@ -8,6 +8,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/typeglobals"
 	"github.com/web-infra-dev/rslint/internal/utils/scope"
 	scopeAnalysis "github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
 )
@@ -251,7 +252,7 @@ func (c *checker) checkVariable(ctx rule.RuleContext, s *scope.Scope, v *scope.V
 		return
 	}
 	shadowedDefaultTypeScriptGlobal := shadowed == nil && opts.builtinGlobals &&
-		c.includeDefaultTypeScriptTypeGlobals && rule.IsDefaultTypeScriptTypeGlobal(v.Name)
+		c.includeDefaultTypeScriptTypeGlobals && typeglobals.IsDefaultTypeScriptTypeGlobal(v.Name)
 	shadowedGlobal := shadowed == nil && opts.builtinGlobals &&
 		(c.builtinGlobals[v.Name] || shadowedDefaultTypeScriptGlobal)
 	if shadowed == nil && !shadowedGlobal {

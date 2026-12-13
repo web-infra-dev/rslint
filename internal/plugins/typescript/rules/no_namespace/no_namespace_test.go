@@ -9,6 +9,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
@@ -593,12 +594,12 @@ func runNoNamespaceRule(fileName string, source string, options []any) []rule.Ru
 	sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
 		FileName: tspath.RootedFilePath(fileName),
 	}, source, core.ScriptKindTS)
-	comments := rule.NewCommentStore(sourceFile)
+	comments := ruleruntime.NewCommentStore(sourceFile)
 	var diagnostics []rule.RuleDiagnostic
 	ctx := rule.RuleContext{
 		SourceFile:     sourceFile,
 		Comments:       comments,
-		DisableManager: rule.NewDisableManager(sourceFile, comments),
+		DisableManager: ruleruntime.NewDisableManager(sourceFile, comments),
 	}.WithReporter("test", rule.SeverityError, func(diagnostic rule.RuleDiagnostic) {
 		diagnostics = append(diagnostics, diagnostic)
 	})

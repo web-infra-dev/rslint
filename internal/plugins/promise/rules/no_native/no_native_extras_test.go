@@ -10,6 +10,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/plugins/promise/rules/no_native"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
@@ -495,7 +496,7 @@ func TestNoNativeCheckerInvariant(t *testing.T) {
 	}
 	checker, done := program.GetTypeChecker(t.Context())
 	t.Cleanup(done)
-	_, refsInit, language := rule.ResolveLanguageDefaults(filePath, rule.LanguageOptions{})
+	_, refsInit, language := ruleruntime.ResolveLanguageDefaults(filePath, rule.LanguageOptions{})
 	for _, withChecker := range []bool{false, true} {
 		name := "without checker"
 		if withChecker {
@@ -509,7 +510,7 @@ func TestNoNativeCheckerInvariant(t *testing.T) {
 			var diagnostics []rule.RuleDiagnostic
 			ctx := (rule.RuleContext{
 				SourceFile: file, TypeChecker: tc, LanguageOptions: language,
-				Refs: rule.NewRefStore(file, program.Options(), tc, refsInit),
+				Refs: ruleruntime.NewRefStore(file, program.Options(), tc, refsInit),
 			}).WithReporter(no_native.NoNativeRule.Name, rule.SeverityError, func(d rule.RuleDiagnostic) {
 				diagnostics = append(diagnostics, d)
 			})

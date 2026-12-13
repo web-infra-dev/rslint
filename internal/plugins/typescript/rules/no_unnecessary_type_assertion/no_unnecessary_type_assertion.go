@@ -10,6 +10,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
+	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
@@ -407,7 +408,7 @@ func assertionIsGlobalSymbolCall(ctx rule.RuleContext, expression *ast.Node) boo
 		return false
 	}
 	symbol := ctx.TypeChecker.GetSymbolAtLocation(callee)
-	return symbol != nil && typeutil.IsSymbolFromDefaultLibrary(ctx.Program(), symbol)
+	return symbol != nil && typeutil.IsSymbolFromDefaultLibrary(program.FromContext(&ctx), symbol)
 }
 
 func assertionIsValidUniqueSymbolDeclaration(node *ast.Node) bool {
@@ -1289,7 +1290,7 @@ var NoUnnecessaryTypeAssertionRule = rule.CreateRule(rule.Rule{
 			return fixes
 		}
 
-		compilerOptions := ctx.Program().Options()
+		compilerOptions := program.FromContext(&ctx).Options()
 		isStrictNullChecks := utils.IsStrictCompilerOptionEnabled(
 			compilerOptions,
 			compilerOptions.StrictNullChecks,

@@ -7,6 +7,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 )
 
 // TestPreferTernarySourceOnlyComputedKey verifies the no-TypeChecker path
@@ -18,12 +19,12 @@ func TestPreferTernarySourceOnlyComputedKey(t *testing.T) {
 		PathKey:  "/test.js",
 	}, `if (t) { (x)['b' + 'ar'] = a; } else { x.bar = b; }`, core.ScriptKindJS)
 
-	comments := rule.NewCommentStore(source)
+	comments := ruleruntime.NewCommentStore(source)
 	var diagnostics []rule.RuleDiagnostic
 	ctx := (rule.RuleContext{
 		SourceFile:     source,
 		Comments:       comments,
-		DisableManager: rule.NewDisableManager(source, comments),
+		DisableManager: ruleruntime.NewDisableManager(source, comments),
 	}).WithReporter(PreferTernaryRule.Name, rule.SeverityError, func(d rule.RuleDiagnostic) {
 		diagnostics = append(diagnostics, d)
 	})

@@ -10,6 +10,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
@@ -88,16 +89,16 @@ undeclaredName123;
 				tc = nil
 			}
 			var reported []string
-			ctx := (rule.RuleContext{
+			ctx := lintprogram.BindContext(rule.RuleContext{
 				SourceFile:  sourceFile,
 				TypeChecker: tc,
-				Refs:        rule.NewRefStore(sourceFile, program.Options(), tc, rule.RefStoreInit{}),
+				Refs:        ruleruntime.NewRefStore(sourceFile, program.Options(), tc, ruleruntime.RefStoreInit{}),
 				Globals: rule.NewGlobals(rule.LanguageOptions{}, rule.GlobalsInit{}, map[string]utils.GlobalAccess{
 					"myConfiguredGlobal": utils.GlobalAccessReadonly,
 					"myOffGlobal":        utils.GlobalAccessOff,
 					"myOffLocal":         utils.GlobalAccessOff,
 				}, nil, nil),
-			}).WithProgram(lintprogram.NewFromCompiler(program)).WithReporter("test/no-undef", rule.SeverityError, func(d rule.RuleDiagnostic) {
+			}, lintprogram.NewFromCompiler(program)).WithReporter("test/no-undef", rule.SeverityError, func(d rule.RuleDiagnostic) {
 				reported = append(reported, d.Message.Description)
 			})
 

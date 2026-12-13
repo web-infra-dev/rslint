@@ -12,6 +12,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
@@ -208,17 +209,17 @@ func TestNoDeprecatedSchemaRejectsUnknownFrom(t *testing.T) {
 		return []any{map[string]any{"allow": []any{entry}}}
 	}
 
-	if err := NoDeprecatedRule.Schema.Validate(allow(map[string]any{
+	if err := ruleschema.Validate(NoDeprecatedRule.Schema, allow(map[string]any{
 		"from": "package", "name": "oldValue", "package": "demo-pkg",
 	})); err != nil {
 		t.Fatalf("expected a well-formed specifier to validate, got %v", err)
 	}
-	if err := NoDeprecatedRule.Schema.Validate(allow(map[string]any{
+	if err := ruleschema.Validate(NoDeprecatedRule.Schema, allow(map[string]any{
 		"from": "module", "name": "oldValue",
 	})); err == nil {
 		t.Fatal("expected an unknown `from` to be rejected")
 	}
-	if err := NoDeprecatedRule.Schema.Validate(allow(map[string]any{
+	if err := ruleschema.Validate(NoDeprecatedRule.Schema, allow(map[string]any{
 		"from": "package", "name": "oldValue",
 	})); err == nil {
 		t.Fatal("expected `from: package` without a package to be rejected")

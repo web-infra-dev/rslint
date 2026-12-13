@@ -11,6 +11,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/name_replacements"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -107,7 +108,7 @@ func TestNameReplacementsExtras(t *testing.T) {
 
 func TestNameReplacementsRejectsInvalidIgnorePattern(t *testing.T) {
 	options := []any{map[string]any{"ignore": []any{"["}}}
-	err := name_replacements.NameReplacementsRule.Schema.Validate(options)
+	err := ruleschema.Validate(name_replacements.NameReplacementsRule.Schema, options)
 	if err == nil || !strings.Contains(err.Error(), "ignore") {
 		t.Fatalf("expected invalid ignore regexp to be rejected, got %v", err)
 	}

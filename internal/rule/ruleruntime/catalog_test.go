@@ -1,9 +1,11 @@
-package rule
+package ruleruntime
 
 import (
 	"slices"
 	"sync"
 	"testing"
+
+	"github.com/web-infra-dev/rslint/internal/rule"
 )
 
 func requireCatalogPanic(t *testing.T, run func()) {
@@ -59,10 +61,10 @@ func TestNamespace(t *testing.T) {
 
 func TestCatalogRuleNamesForNamespaceReturnsCopy(t *testing.T) {
 	catalog := NewCatalog(
-		Rule{Name: "core"},
-		Rule{Name: "plugin/first"},
-		Rule{Name: "plugin/second"},
-		Rule{Name: "plugin/nested/rule"},
+		rule.Rule{Name: "core"},
+		rule.Rule{Name: "plugin/first"},
+		rule.Rule{Name: "plugin/second"},
+		rule.Rule{Name: "plugin/nested/rule"},
 	)
 	coreNames := catalog.RuleNamesForNamespace("")
 	if len(coreNames) != 1 || coreNames[0] != "core" {
@@ -101,7 +103,7 @@ func TestCatalogForESLintPluginsUsesParsedNamespace(t *testing.T) {
 			}
 		}
 		// Invalid splits alone must not expose a rule or shadow a native rule.
-		invalid, shadowed := NewCatalog(Rule{Name: "n/prefer-global/url"}).ForESLintPlugins([]ESLintPluginMetadata{
+		invalid, shadowed := NewCatalog(rule.Rule{Name: "n/prefer-global/url"}).ForESLintPlugins([]ESLintPluginMetadata{
 			{Prefix: "n/prefer-global", RuleNames: []string{"url"}},
 			{Prefix: "@scope/plugin", RuleNames: []string{"a/b"}},
 		})
@@ -115,10 +117,10 @@ func TestCatalogForESLintPluginsUsesParsedNamespace(t *testing.T) {
 }
 
 func TestCatalogAllRulesReturnsCopy(t *testing.T) {
-	catalog := NewCatalog(Rule{Name: "base"})
+	catalog := NewCatalog(rule.Rule{Name: "base"})
 	rules := catalog.AllRules()
 	delete(rules, "base")
-	rules["injected"] = Rule{Name: "injected"}
+	rules["injected"] = rule.Rule{Name: "injected"}
 
 	if _, ok := catalog.Lookup("base"); !ok {
 		t.Fatal("deleting from All result mutated catalog")
@@ -130,8 +132,8 @@ func TestCatalogAllRulesReturnsCopy(t *testing.T) {
 
 func TestCatalogDuplicateNameUsesLastRule(t *testing.T) {
 	catalog := NewCatalog(
-		Rule{Name: "duplicate", RequiresTypeInfo: false},
-		Rule{Name: "duplicate", RequiresTypeInfo: true},
+		rule.Rule{Name: "duplicate", RequiresTypeInfo: false},
+		rule.Rule{Name: "duplicate", RequiresTypeInfo: true},
 	)
 	ruleImpl, ok := catalog.Lookup("duplicate")
 	if !ok || !ruleImpl.RequiresTypeInfo {
@@ -140,7 +142,7 @@ func TestCatalogDuplicateNameUsesLastRule(t *testing.T) {
 }
 
 func TestCatalogForESLintPluginsReplacesTheExactPluginSet(t *testing.T) {
-	base := NewCatalog(Rule{Name: "go-rule"})
+	base := NewCatalog(rule.Rule{Name: "go-rule"})
 	first, shadowed := base.ForESLintPlugins([]ESLintPluginMetadata{{
 		Prefix:    "community",
 		RuleNames: []string{"first"},
@@ -175,7 +177,7 @@ func TestCatalogForESLintPluginsReplacesTheExactPluginSet(t *testing.T) {
 }
 
 func TestCatalogForESLintPluginsKeepsGoRule(t *testing.T) {
-	builtIn := Rule{Name: "community/check", RequiresTypeInfo: true}
+	builtIn := rule.Rule{Name: "community/check", RequiresTypeInfo: true}
 	derived, shadowed := NewCatalog(builtIn).ForESLintPlugins([]ESLintPluginMetadata{{
 		Prefix:    "community",
 		RuleNames: []string{"check"},
@@ -191,8 +193,8 @@ func TestCatalogForESLintPluginsKeepsGoRule(t *testing.T) {
 
 func TestCatalogForESLintPluginsKeepsMetadataOrderForGoRuleCollisions(t *testing.T) {
 	base := NewCatalog(
-		Rule{Name: "second/check"},
-		Rule{Name: "first/check"},
+		rule.Rule{Name: "second/check"},
+		rule.Rule{Name: "first/check"},
 	)
 	_, shadowed := base.ForESLintPlugins([]ESLintPluginMetadata{
 		{Prefix: "first", RuleNames: []string{"check"}},
@@ -235,7 +237,7 @@ func TestCatalogForESLintPluginsIgnoresEmptyPrefixButKeepsEmptyRuleName(t *testi
 }
 
 func TestCatalogSupportsConcurrentReads(t *testing.T) {
-	catalog := NewCatalog(Rule{Name: "base"})
+	catalog := NewCatalog(rule.Rule{Name: "base"})
 	const readers = 32
 	var wait sync.WaitGroup
 	wait.Add(readers)

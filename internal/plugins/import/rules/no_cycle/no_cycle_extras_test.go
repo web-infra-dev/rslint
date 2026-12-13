@@ -650,7 +650,7 @@ func noCycleDepthOneReports(t *testing.T, p *program.Program, root rule_tester.R
 		t.Fatalf("no-cycle depth-one fixture is missing %s", name)
 	}
 	var reports []rule.RuleDiagnostic
-	ctx := (rule.RuleContext{SourceFile: file, Settings: settings}).WithProgram(p).WithDiagnosticConsumer(
+	ctx := program.BindContext(rule.RuleContext{SourceFile: file, Settings: settings}, p).WithDiagnosticConsumer(
 		no_cycle.NoCycleRule.Name, rule.SeverityWarning,
 		rule.DiagnosticConsumer{Demand: demand, Report: func(diagnostic rule.RuleDiagnostic) { reports = append(reports, diagnostic) }},
 	)

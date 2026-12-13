@@ -23,7 +23,7 @@ type PublicationCheck struct {
 // NewPublicationCheck returns nil when the source is unpublished, belongs to an
 // ignored private package, or has no usable package metadata.
 func NewPublicationCheck(ctx rule.RuleContext, options map[string]any) *PublicationCheck {
-	p, fileName := ctx.Program(), ctx.SourceFile.FileName().AsString()
+	p, fileName := program.FromContext(&ctx), ctx.SourceFile.FileName().AsString()
 	if p == nil || fileName == "<input>" {
 		return nil
 	}

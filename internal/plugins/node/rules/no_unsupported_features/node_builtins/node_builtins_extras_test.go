@@ -6,6 +6,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/testutil/txtarfs"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
@@ -428,7 +429,7 @@ func TestNodeBuiltinsSchema(t *testing.T) {
 		{map[string]any{"extra": true}},
 		{map[string]any{}, map[string]any{}},
 	} {
-		if err := NodeBuiltinsRule.Schema.Validate(options); err == nil {
+		if err := ruleschema.Validate(NodeBuiltinsRule.Schema, options); err == nil {
 			t.Errorf("accepted invalid options: %#v", options)
 		}
 	}

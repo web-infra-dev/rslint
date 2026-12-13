@@ -26,7 +26,7 @@ var NoImportModuleExportsRule = rule.Rule{
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		fileName := tspath.NormalizePath(ctx.SourceFile.FileName().AsString())
-		if program := ctx.Program(); program != nil {
+		if program := program.FromContext(&ctx); program != nil {
 			fileName = tspath.ResolvePath(program.CurrentDirectory(), fileName)
 		}
 		entryPoint := packageEntryPoint(ctx)
@@ -101,7 +101,7 @@ func compileExceptionMatchers(patterns []string, windows bool) []*minimatch3.Mat
 }
 
 func packageEntryPoint(ctx rule.RuleContext) string {
-	program := ctx.Program()
+	program := program.FromContext(&ctx)
 	if program == nil || ctx.SourceFile == nil {
 		return ""
 	}

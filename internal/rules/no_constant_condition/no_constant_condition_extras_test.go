@@ -6,6 +6,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -23,8 +24,8 @@ func TestNoConstantConditionExtras(t *testing.T) {
 			if withoutChecker {
 				testedRule.Run = func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 					ctx.TypeChecker = nil
-					_, refs, _ := rule.ResolveLanguageDefaults(ctx.SourceFile.FileName().AsString(), ctx.LanguageOptions)
-					ctx.Refs = rule.NewRefStore(ctx.SourceFile, &core.CompilerOptions{}, nil, refs)
+					_, refs, _ := ruleruntime.ResolveLanguageDefaults(ctx.SourceFile.FileName().AsString(), ctx.LanguageOptions)
+					ctx.Refs = ruleruntime.NewRefStore(ctx.SourceFile, &core.CompilerOptions{}, nil, refs)
 					return NoConstantConditionRule.Run(ctx, options)
 				}
 			}

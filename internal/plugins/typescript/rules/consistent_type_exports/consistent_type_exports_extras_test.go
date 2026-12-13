@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -901,12 +902,12 @@ func TestConsistentTypeExportsEditDemandAndDirectives(t *testing.T) {
 
 func TestConsistentTypeExportsSchema(t *testing.T) {
 	for _, options := range [][]any{nil, {}, {map[string]any{}}, {map[string]any{"fixMixedExportsWithInlineTypeSpecifier": false}}, {map[string]any{"fixMixedExportsWithInlineTypeSpecifier": true}}} {
-		if err := ConsistentTypeExportsRule.Schema.Validate(options); err != nil {
+		if err := ruleschema.Validate(ConsistentTypeExportsRule.Schema, options); err != nil {
 			t.Errorf("rejected valid options %v: %v", options, err)
 		}
 	}
 	for _, options := range [][]any{{nil}, {"inline"}, {map[string]any{"unknown": true}}, {map[string]any{"fixMixedExportsWithInlineTypeSpecifier": "true"}}, {map[string]any{"fixMixedExportsWithInlineTypeSpecifier": nil}}, {map[string]any{}, map[string]any{}}} {
-		if err := ConsistentTypeExportsRule.Schema.Validate(options); err == nil {
+		if err := ruleschema.Validate(ConsistentTypeExportsRule.Schema, options); err == nil {
 			t.Errorf("accepted invalid options %v", options)
 		}
 	}

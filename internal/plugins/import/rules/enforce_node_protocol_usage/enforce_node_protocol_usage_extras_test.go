@@ -11,12 +11,13 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/import/fixtures"
 	target "github.com/web-infra-dev/rslint/internal/plugins/import/rules/enforce_node_protocol_usage"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
 func TestEnforceNodeProtocolUsageSchema(t *testing.T) {
 	for _, options := range [][]any{nil, {}, {"sometimes"}, {true}, {map[string]any{}}, {"always", "never"}} {
-		if err := target.EnforceNodeProtocolUsageRule.Schema.Validate(options); err == nil {
+		if err := ruleschema.Validate(target.EnforceNodeProtocolUsageRule.Schema, options); err == nil {
 			t.Fatalf("accepted invalid options: %v", options)
 		}
 	}

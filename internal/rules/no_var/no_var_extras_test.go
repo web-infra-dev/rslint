@@ -11,6 +11,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -138,12 +139,12 @@ func TestNoVarDeferredInitializerEditDemand(t *testing.T) {
 		for _, demand := range []rule.EditDemand{rule.EditDemandNone, rule.EditDemandAutofix, rule.EditDemandSuggestion, rule.EditDemandAll} {
 			sf := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/demand.js", PathKey: tspath.PathKey("/demand.js")}, prefix+body, core.ScriptKindJS)
 			binder.BindSourceFile(sf)
-			_, init, language := rule.ResolveLanguageDefaults(sf.FileName().AsString(), rule.LanguageOptions{})
+			_, init, language := ruleruntime.ResolveLanguageDefaults(sf.FileName().AsString(), rule.LanguageOptions{})
 			var diagnostics []rule.RuleDiagnostic
 			ctx := rule.RuleContext{
 				SourceFile: sf, LanguageOptions: language,
-				Refs:           rule.NewRefStore(sf, &core.CompilerOptions{}, nil, init),
-				DisableManager: rule.NewDisableManager(sf, rule.NewCommentStore(sf)),
+				Refs:           ruleruntime.NewRefStore(sf, &core.CompilerOptions{}, nil, init),
+				DisableManager: ruleruntime.NewDisableManager(sf, ruleruntime.NewCommentStore(sf)),
 			}.WithDiagnosticConsumer("no-var", rule.SeverityError, rule.DiagnosticConsumer{
 				Demand: demand,
 				Report: func(d rule.RuleDiagnostic) { diagnostics = append(diagnostics, d) },

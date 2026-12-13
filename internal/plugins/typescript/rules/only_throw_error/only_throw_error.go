@@ -5,6 +5,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
+	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/typeutil"
@@ -178,7 +179,7 @@ var OnlyThrowErrorRule = rule.CreateRule(rule.Rule{
 
 				t := ctx.TypeChecker.GetTypeAtLocation(expr)
 
-				if typeutil.TypeMatchesSomeSpecifier(t, opts.Allow, nil, ctx.Program()) {
+				if typeutil.TypeMatchesSomeSpecifier(t, opts.Allow, nil, program.FromContext(&ctx)) {
 					return
 				}
 
@@ -195,7 +196,7 @@ var OnlyThrowErrorRule = rule.CreateRule(rule.Rule{
 					return
 				}
 
-				if typeutil.IsErrorLike(ctx.Program(), ctx.TypeChecker, t) {
+				if typeutil.IsErrorLike(program.FromContext(&ctx), ctx.TypeChecker, t) {
 					return
 				}
 

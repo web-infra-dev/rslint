@@ -1,4 +1,4 @@
-package rule
+package ruleruntime
 
 import (
 	"reflect"
@@ -7,9 +7,10 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
+	"github.com/web-infra-dev/rslint/internal/rule"
 )
 
-func parseInlineExportedForTest(t *testing.T, source string) (map[string]bool, []InlineExported) {
+func parseInlineExportedForTest(t *testing.T, source string) (map[string]bool, []rule.InlineExported) {
 	t.Helper()
 	sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
 		FileName: "/test.ts",

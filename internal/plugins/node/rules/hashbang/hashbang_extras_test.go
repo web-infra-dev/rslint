@@ -10,6 +10,8 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/node/nodeutil"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
+	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/testutil/txtarfs"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
@@ -91,7 +93,7 @@ func TestHashbangPaths(t *testing.T) {
 		}
 	}
 	for _, options := range []any{map[string]any{"convertPath": nil}, map[string]any{"ignoreUnpublished": "yes"}, map[string]any{"additionalExecutables": []any{42}}, map[string]any{"executableMap": map[string]any{"ts": "node"}}, map[string]any{"executableMap": map[string]any{".ts": "ts node"}}} {
-		if err := HashbangRule.Schema.Validate(rule.NormalizeOptions(options)); err == nil {
+		if err := ruleschema.Validate(HashbangRule.Schema, rule.NormalizeOptions(options)); err == nil {
 			t.Errorf("accepted invalid options %#v", options)
 		}
 	}
@@ -310,7 +312,7 @@ func TestHashbangEditDemand(t *testing.T) {
 		p := lintprogram.NewFromCompiler(program)
 		run := func(demand rule.EditDemand) []rule.RuleDiagnostic {
 			var diags []rule.RuleDiagnostic
-			ctx := rule.RuleContext{SourceFile: file, BOM: rule.NewSourceBOM(p.FS(), file.FileName().AsString())}.WithProgram(p).WithDiagnosticConsumer(HashbangRule.Name, rule.SeverityError, rule.DiagnosticConsumer{Demand: demand, Report: func(d rule.RuleDiagnostic) { diags = append(diags, d) }})
+			ctx := lintprogram.BindContext(rule.RuleContext{SourceFile: file, BOM: ruleruntime.NewSourceBOM(p.FS(), file.FileName().AsString())}, p).WithDiagnosticConsumer(HashbangRule.Name, rule.SeverityError, rule.DiagnosticConsumer{Demand: demand, Report: func(d rule.RuleDiagnostic) { diags = append(diags, d) }})
 			HashbangRule.Run(ctx, nil)
 			return diags
 		}

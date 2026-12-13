@@ -11,6 +11,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/import/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/import/rules/no_empty_named_blocks"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -131,7 +132,7 @@ func TestNoEmptyNamedBlocksExtras(t *testing.T) {
 
 func TestNoEmptyNamedBlocksSchema(t *testing.T) {
 	for _, options := range [][]any{{true}, {"always"}, {map[string]any{}}} {
-		if err := no_empty_named_blocks.NoEmptyNamedBlocksRule.Schema.Validate(options); err == nil {
+		if err := ruleschema.Validate(no_empty_named_blocks.NoEmptyNamedBlocksRule.Schema, options); err == nil {
 			t.Errorf("accepted options for a rule without options: %#v", options)
 		}
 	}

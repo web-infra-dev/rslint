@@ -11,6 +11,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/import/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/import/rules/dynamic_import_chunkname"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -1550,7 +1551,7 @@ func TestDynamicImportChunknameSchema(t *testing.T) {
 		{map[string]any{"importFunctions": []any{}, "allowEmpty": true, "webpackChunknameFormat": "[a-z]+"}},
 		{map[string]any{"importFunctions": []any{"a", "b"}}},
 	} {
-		if err := schema.Validate(options); err != nil {
+		if err := ruleschema.Validate(schema, options); err != nil {
 			t.Errorf("rejected valid options %#v: %v", options, err)
 		}
 	}
@@ -1563,7 +1564,7 @@ func TestDynamicImportChunknameSchema(t *testing.T) {
 		{map[string]any{"webpackChunknameFormat": 1}},
 		{map[string]any{}, map[string]any{}},
 	} {
-		if err := schema.Validate(options); err == nil {
+		if err := ruleschema.Validate(schema, options); err == nil {
 			t.Errorf("accepted invalid options %#v", options)
 		}
 	}

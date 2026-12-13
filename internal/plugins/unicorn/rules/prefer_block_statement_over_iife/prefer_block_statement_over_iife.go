@@ -8,6 +8,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/unicornutil"
+	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
@@ -64,7 +65,7 @@ var PreferBlockStatementOverIIFERule = rule.Rule{
 						return nil
 					}
 					// An ES5 target rejects function declarations moved into a block.
-					if options := ctx.Program().Options(); options != nil &&
+					if options := program.FromContext(&ctx).Options(); options != nil &&
 						options.GetEmitScriptTarget() < core.ScriptTargetES2015 &&
 						slices.ContainsFunc(statements, ast.IsFunctionDeclaration) {
 						return nil

@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/web-infra-dev/rslint/internal/plugins/react/rules/fixtures"
+	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -1830,7 +1831,7 @@ func TestForbidDomPropsSchema(t *testing.T) {
 	valid := []any{map[string]any{"forbid": []any{
 		map[string]any{"propName": "id", "disallowedValues": []any{"foo"}, "message": "no foo ids"},
 	}}}
-	if err := ForbidDomPropsRule.Schema.Validate(valid); err != nil {
+	if err := ruleschema.Validate(ForbidDomPropsRule.Schema, valid); err != nil {
 		t.Errorf("expected disallowedValues to pass schema validation, got: %v", err)
 	}
 }

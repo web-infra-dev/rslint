@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_array_flat"
+	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 )
 
 // TestPreferArrayFlatExtrasSchema locks the public option schema to unicorn
@@ -61,7 +62,7 @@ func TestPreferArrayFlatExtrasSchema(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			err := prefer_array_flat.PreferArrayFlatRule.Schema.Validate(test.options)
+			err := ruleschema.Validate(prefer_array_flat.PreferArrayFlatRule.Schema, test.options)
 			if (err != nil) != test.wantErr {
 				t.Fatalf("Schema.Validate(%#v) error = %v, wantErr %v",
 					test.options, err, test.wantErr)

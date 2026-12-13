@@ -12,6 +12,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/typescriptutil"
+	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
@@ -98,7 +99,7 @@ func checkNode(ctx rule.RuleContext, node *ast.Node, descriptor string) {
 			counts = countTypeParameterUsage(
 				ctx.TypeChecker,
 				node,
-				ctx.Program() != nil && needsLegacyObjectSpreadRecovery(ctx.Program().Options()),
+				program.FromContext(&ctx) != nil && needsLegacyObjectSpreadRecovery(program.FromContext(&ctx).Options()),
 			)
 		}
 		useCount := counts[nameNode]

@@ -53,7 +53,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/config/discovery"
 	"github.com/web-infra-dev/rslint/internal/ipc"
 	"github.com/web-infra-dev/rslint/internal/output"
-	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
@@ -135,7 +135,7 @@ func (loader *ipcConfigModuleLoader) ActivateConfigs(ctx context.Context, reques
 			}
 			if activated.TransactionID != response.TransactionID || !slices.EqualFunc(
 				activated.EslintPluginEntries, response.EslintPluginEntries,
-				func(a, b rule.ESLintPluginMetadata) bool {
+				func(a, b ruleruntime.ESLintPluginMetadata) bool {
 					return a.Prefix == b.Prefix && slices.Equal(a.RuleNames, b.RuleNames)
 				},
 			) {

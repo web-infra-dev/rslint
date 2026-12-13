@@ -19,6 +19,7 @@ import (
 
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -630,7 +631,7 @@ func TestNoRedeclareSchemaMatrix(t *testing.T) {
 	}
 	for _, test := range valid {
 		t.Run("valid/"+test.name, func(t *testing.T) {
-			if err := NoRedeclareRule.Schema.Validate(test.options); err != nil {
+			if err := ruleschema.Validate(NoRedeclareRule.Schema, test.options); err != nil {
 				t.Fatalf("unexpected schema error: %v", err)
 			}
 		})
@@ -648,7 +649,7 @@ func TestNoRedeclareSchemaMatrix(t *testing.T) {
 	}
 	for _, test := range invalid {
 		t.Run("invalid/"+test.name, func(t *testing.T) {
-			if err := NoRedeclareRule.Schema.Validate(test.options); err == nil {
+			if err := ruleschema.Validate(NoRedeclareRule.Schema, test.options); err == nil {
 				t.Fatal("expected schema validation to reject options")
 			}
 		})

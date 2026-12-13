@@ -8,6 +8,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	import_utils "github.com/web-infra-dev/rslint/internal/plugins/import/utils"
+	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/modules"
@@ -30,7 +31,7 @@ var NamedRule = rule.Rule{
 		}
 		var index *import_utils.ModuleIndex
 		lookupFor := func(source *ast.Node) import_utils.ExportLookup {
-			if !ctx.Program().IsValid() || ctx.SourceFile == nil {
+			if !program.FromContext(&ctx).IsValid() || ctx.SourceFile == nil {
 				return import_utils.ExportLookup{}
 			}
 			if index == nil {

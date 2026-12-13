@@ -9,6 +9,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
@@ -160,8 +161,7 @@ func TestNoUnpublishedImportProcessDirectory(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			var diagnostics []rule.RuleDiagnostic
-			ctx := (rule.RuleContext{SourceFile: p.GetSourceFile(fileName), Settings: map[string]any{"cwd": directory}}).
-				WithProgram(p).WithFileCache(rule.NewFileCacheWithProcessCurrentDirectory(test.cwd)).
+			ctx := program.BindContext(rule.RuleContext{SourceFile: p.GetSourceFile(fileName), Settings: map[string]any{"cwd": directory}}, p).WithFileCache(rule.NewFileCacheWithProcessCurrentDirectory(test.cwd)).
 				WithReporter(NoUnpublishedImportRule.Name, rule.SeverityError, func(diagnostic rule.RuleDiagnostic) { diagnostics = append(diagnostics, diagnostic) })
 			listeners := NoUnpublishedImportRule.Run(ctx, nil)
 			listeners[rule.ListenerOnExit(ast.KindEndOfFile)](ctx.SourceFile.AsNode())
@@ -181,7 +181,7 @@ func TestNoUnpublishedImportProcessDirectory(t *testing.T) {
 // The upstream docs show convertPath: null, but the upstream schema rejects it.
 func TestNoUnpublishedImportSchema(t *testing.T) {
 	for _, options := range []any{map[string]any{"convertPath": nil}, map[string]any{"ignorePrivate": "true"}, map[string]any{"ignoreTypeImport": 1}, map[string]any{"allowModules": []any{"dev", "dev"}}, map[string]any{"tryExtensions": []any{"js"}}, map[string]any{"unknown": true}} {
-		if err := NoUnpublishedImportRule.Schema.Validate([]any{options}); err == nil {
+		if err := ruleschema.Validate(NoUnpublishedImportRule.Schema, []any{options}); err == nil {
 			t.Fatalf("expected invalid options: %#v", options)
 		}
 	}

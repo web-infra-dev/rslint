@@ -13,6 +13,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_string_starts_ends_with"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -451,8 +452,8 @@ func TestPreferStringStartsEndsWithEditDemand(t *testing.T) {
 			run := func(demand rule.EditDemand) rule.RuleDiagnostic {
 				t.Helper()
 				var diagnostics []rule.RuleDiagnostic
-				comments := rule.NewCommentStore(source)
-				ctx := rule.RuleContext{SourceFile: source, Comments: comments, DisableManager: rule.NewDisableManager(source, comments)}.WithDiagnosticConsumer(
+				comments := ruleruntime.NewCommentStore(source)
+				ctx := rule.RuleContext{SourceFile: source, Comments: comments, DisableManager: ruleruntime.NewDisableManager(source, comments)}.WithDiagnosticConsumer(
 					prefer_string_starts_ends_with.PreferStringStartsEndsWithRule.Name, rule.SeverityError,
 					rule.DiagnosticConsumer{Demand: demand, Report: func(diagnostic rule.RuleDiagnostic) { diagnostics = append(diagnostics, diagnostic) }},
 				)

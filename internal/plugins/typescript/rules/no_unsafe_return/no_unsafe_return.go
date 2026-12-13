@@ -3,6 +3,7 @@ package no_unsafe_return
 import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
+	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
@@ -59,7 +60,7 @@ var NoUnsafeReturnRule = rule.CreateRule(rule.Rule{
 	Schema:           rule.EmptyArraySchema,
 	RequiresTypeInfo: true,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		compilerOptions := ctx.Program().Options()
+		compilerOptions := program.FromContext(&ctx).Options()
 		// When noImplicitThis is not enabled (considering strict mode), object literal methods
 		// can have implicit any this. We need to use IsStrictCompilerOptionEnabled to properly
 		// handle the case where noImplicitThis is inherited from strict mode.

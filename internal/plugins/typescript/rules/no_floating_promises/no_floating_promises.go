@@ -6,6 +6,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
+	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/typeutil"
@@ -193,7 +194,7 @@ var NoFloatingPromisesRule = rule.CreateRule(rule.Rule{
 				t,
 				opts.AllowForKnownSafePromises,
 				nil,
-				ctx.Program(),
+				program.FromContext(&ctx),
 			) {
 				return false
 			}
@@ -206,7 +207,7 @@ var NoFloatingPromisesRule = rule.CreateRule(rule.Rule{
 				if utils.IsTypeFlagSet(typePart, nonPromiseTypeFlags) {
 					continue
 				}
-				if typeutil.IsPromiseLike(ctx.Program(), ctx.TypeChecker, typePart) {
+				if typeutil.IsPromiseLike(program.FromContext(&ctx), ctx.TypeChecker, typePart) {
 					return true
 				}
 			}
@@ -289,7 +290,7 @@ var NoFloatingPromisesRule = rule.CreateRule(rule.Rule{
 				t,
 				opts.AllowForKnownSafeCalls,
 				nil,
-				ctx.Program(),
+				program.FromContext(&ctx),
 				calleeNames,
 			)
 		}

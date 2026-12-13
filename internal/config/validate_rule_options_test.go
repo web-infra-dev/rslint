@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 )
 
 type ruleCatalogBuilder struct {
@@ -18,15 +19,15 @@ func (b *ruleCatalogBuilder) Add(name string, ruleImpl rule.Rule) {
 	b.rules = append(b.rules, ruleImpl)
 }
 
-func (b *ruleCatalogBuilder) Catalog() *rule.Catalog {
-	return rule.NewCatalog(b.rules...)
+func (b *ruleCatalogBuilder) Catalog() *ruleruntime.Catalog {
+	return ruleruntime.NewCatalog(b.rules...)
 }
 
 // newOptionsTestCatalog builds a catalog with a representative mix of
 // schema situations: a rule with a real options schema, a no-options rule on
 // the shared EmptyArraySchema, a not-yet-migrated rule without a schema, and
 // a rule whose schema JSON is broken (an authoring bug).
-func newOptionsTestCatalog() *rule.Catalog {
+func newOptionsTestCatalog() *ruleruntime.Catalog {
 	catalog := &ruleCatalogBuilder{}
 	noopRun := func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		return rule.RuleListeners{}
@@ -66,7 +67,7 @@ func newOptionsTestCatalog() *rule.Catalog {
 	return catalog.Catalog()
 }
 
-func newDefaultsOptionsTestCatalog() *rule.Catalog {
+func newDefaultsOptionsTestCatalog() *ruleruntime.Catalog {
 	catalog := &ruleCatalogBuilder{}
 	noopRun := func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		return rule.RuleListeners{}

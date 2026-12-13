@@ -12,6 +12,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
@@ -855,7 +856,7 @@ func TestConsistentGenericConstructorsWithoutProgram(t *testing.T) {
 	code := "const x: Foo<string> = new Foo();"
 	file := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/without-program.ts", PathKey: "/without-program.ts"}, code, core.ScriptKindTS)
 	var diagnostics []rule.RuleDiagnostic
-	ctx := rule.RuleContext{SourceFile: file, Comments: rule.NewCommentStore(file)}.WithDiagnosticConsumer(ConsistentGenericConstructorsRule.Name, rule.SeverityError, rule.DiagnosticConsumer{Demand: rule.EditDemandAll, Report: func(d rule.RuleDiagnostic) { diagnostics = append(diagnostics, d) }})
+	ctx := rule.RuleContext{SourceFile: file, Comments: ruleruntime.NewCommentStore(file)}.WithDiagnosticConsumer(ConsistentGenericConstructorsRule.Name, rule.SeverityError, rule.DiagnosticConsumer{Demand: rule.EditDemandAll, Report: func(d rule.RuleDiagnostic) { diagnostics = append(diagnostics, d) }})
 	listeners := ConsistentGenericConstructorsRule.Run(ctx, nil)
 	var visit func(*ast.Node) bool
 	visit = func(node *ast.Node) bool {

@@ -4,6 +4,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
+	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
@@ -81,7 +82,7 @@ var AwaitThenableRule = rule.CreateRule(rule.Rule{
 				calleeType := utils.GetConstrainedTypeAtLocation(ctx.TypeChecker, callee.Expression())
 				// Upstream recognizes PromiseConstructor and its derived interfaces,
 				// not the broader Promise class constructors accepted by our helper.
-				if !typeutil.IsBuiltinSymbolLike(ctx.Program(), ctx.TypeChecker, calleeType, "PromiseConstructor") {
+				if !typeutil.IsBuiltinSymbolLike(program.FromContext(&ctx), ctx.TypeChecker, calleeType, "PromiseConstructor") {
 					return
 				}
 

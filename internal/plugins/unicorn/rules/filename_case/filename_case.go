@@ -703,7 +703,7 @@ var FilenameCaseRule = rule.Rule{
 		// returning case reports based on a partially-broken ignore list
 		// would be misleading.
 		if len(opts.invalidIgnores) > 0 {
-			if ctx.DisableManager.IsRuleDisabled(filenameCaseRuleName, reportRange.Pos()) {
+			if ctx.DisableManager != nil && ctx.DisableManager.IsRuleDisabled(filenameCaseRuleName, reportRange.Pos()) {
 				return nil
 			}
 			for _, bad := range opts.invalidIgnores {
@@ -736,7 +736,7 @@ var FilenameCaseRule = rule.Rule{
 				if valid {
 					continue
 				}
-				if ctx.DisableManager.IsRuleDisabled(filenameCaseRuleName, reportRange.Pos()) {
+				if ctx.DisableManager != nil && ctx.DisableManager.IsRuleDisabled(filenameCaseRuleName, reportRange.Pos()) {
 					return nil
 				}
 				renamed := fixFilename(words, cases, invalidWord, invalidCandidates, leading, "")
@@ -770,7 +770,7 @@ var FilenameCaseRule = rule.Rule{
 		lowerExt := ecmascript.StringToLowerCase(ext)
 		if valid {
 			if ext != lowerExt {
-				if ctx.DisableManager.IsRuleDisabled(filenameCaseRuleName, reportRange.Pos()) {
+				if ctx.DisableManager != nil && ctx.DisableManager.IsRuleDisabled(filenameCaseRuleName, reportRange.Pos()) {
 					return nil
 				}
 				ctx.ReportRange(reportRange, rule.RuleMessage{
@@ -786,7 +786,7 @@ var FilenameCaseRule = rule.Rule{
 		// deferred reporting APIs to gate. Check suppression here, after cheap
 		// validation but before building the potentially combinatorial rename
 		// list and message; ReportRange repeats only the cached lookup.
-		if ctx.DisableManager.IsRuleDisabled(filenameCaseRuleName, reportRange.Pos()) {
+		if ctx.DisableManager != nil && ctx.DisableManager.IsRuleDisabled(filenameCaseRuleName, reportRange.Pos()) {
 			return nil
 		}
 

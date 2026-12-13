@@ -253,7 +253,10 @@ func (analysis *JestCallAnalysis) resolveJestFunctionIdentifierReference(
 	if identifier == nil || identifier.Kind != ast.KindIdentifier {
 		return localName, identifier, JEST_GLOBAL_MODE
 	}
-	sym := analysis.ctx.Refs.Resolve(identifier)
+	var sym *ast.Symbol
+	if analysis.ctx.Refs != nil {
+		sym = analysis.ctx.Refs.Resolve(identifier)
+	}
 	if sym == nil {
 		return localName, identifier, JEST_GLOBAL_MODE
 	}
@@ -310,10 +313,14 @@ func ResolveFunctionReferenceForModule(
 	if identifier == nil || identifier.Kind != ast.KindIdentifier {
 		return "", nil, JEST_GLOBAL_MODE
 	}
+	var sym *ast.Symbol
+	if ctx.Refs != nil {
+		sym = ctx.Refs.Resolve(identifier)
+	}
 	return testFramework.ResolveFunctionIdentifierReferenceFromSymbol(
 		localName,
 		identifier,
-		ctx.Refs.Resolve(identifier),
+		sym,
 		ctx.SourceFile,
 		importModule,
 	)

@@ -18,11 +18,11 @@ import (
 // resolved module. An authored default in a generic declaration does not imply
 // that the module's named exports are properties of that default.
 func HasCommonJSNamespaceDefault(ctx rule.RuleContext, source modules.Source) bool {
-	if !ctx.Program().IsValid() || ctx.SourceFile == nil {
+	if !program.FromContext(&ctx).IsValid() || ctx.SourceFile == nil {
 		return false
 	}
 	index := IndexFor(ctx)
-	link := resolveExportLinkForLookup(ctx.Program(), ctx.SourceFile, index.settings, source)
+	link := resolveExportLinkForLookup(program.FromContext(&ctx), ctx.SourceFile, index.settings, source)
 	if !link.Resolved {
 		return false
 	}
@@ -44,13 +44,13 @@ func HasCommonJSNamespaceDefault(ctx rule.RuleContext, source modules.Source) bo
 			return false
 		}
 	}
-	meta := ctx.Program().SourceFileMetadata(link.Target)
+	meta := program.FromContext(&ctx).SourceFileMetadata(link.Target)
 	if meta.PackageJsonType == "commonjs" {
 		return true
 	}
 	if (strings.Contains(link.Path, "/node_modules/") || strings.Contains(link.Path, "\\node_modules\\")) && meta.PackageJsonType != "module" {
 		if link.Target.IsDeclarationFile {
-			return isCommonJSDeclaration(ctx.Program(), link.Target)
+			return isCommonJSDeclaration(program.FromContext(&ctx), link.Target)
 		}
 		if link.Target.ExternalModuleIndicator == nil || !ast.IsExternalModuleIndicator(link.Target.ExternalModuleIndicator) {
 			return true
@@ -65,11 +65,11 @@ func HasCommonJSNamespaceDefault(ctx rule.RuleContext, source modules.Source) bo
 // Unresolved, ignored, syntactically invalid and non-ES modules return no names.
 // GetLocalExportNames returns the local exports visible through one complete module request.
 func GetLocalExportNames(ctx rule.RuleContext, source modules.Source) []string {
-	if !ctx.Program().IsValid() || ctx.SourceFile == nil {
+	if !program.FromContext(&ctx).IsValid() || ctx.SourceFile == nil {
 		return nil
 	}
 	index := IndexFor(ctx)
-	link := resolveExportLink(ctx.Program(), ctx.SourceFile, index.settings, source)
+	link := resolveExportLink(program.FromContext(&ctx), ctx.SourceFile, index.settings, source)
 	if !link.Resolved {
 		return nil
 	}
@@ -79,11 +79,11 @@ func GetLocalExportNames(ctx rule.RuleContext, source modules.Source) []string {
 	if link.Target == nil || !exportExtensionAllowed(ctx.Settings, link.Target.FileName().AsString()) {
 		return nil
 	}
-	if len(ctx.Program().SyntacticDiagnostics(context.Background(), link.Target)) != 0 {
+	if len(program.FromContext(&ctx).SyntacticDiagnostics(context.Background(), link.Target)) != 0 {
 		return nil
 	}
 	var names []string
-	for _, step := range index.localExportsOf(ctx.Program(), link.Target).Steps {
+	for _, step := range index.localExportsOf(program.FromContext(&ctx), link.Target).Steps {
 		switch step.Kind {
 		case exportStepNames:
 			names = append(names, step.Names...)

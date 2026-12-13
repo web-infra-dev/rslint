@@ -6,6 +6,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/plugins/node/nodeutil"
+	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils/moduleresolver"
 )
@@ -21,7 +22,7 @@ var NoMissingRequireRule = rule.Rule{
 		if !nodeutil.MayHaveRequire(ctx.SourceFile) {
 			return nil
 		}
-		p := ctx.Program()
+		p := program.FromContext(&ctx)
 		fileName := ctx.SourceFile.FileName().AsString()
 		if p == nil || fileName == "<input>" {
 			return nil

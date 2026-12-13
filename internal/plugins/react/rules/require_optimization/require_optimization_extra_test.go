@@ -9,6 +9,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/react/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
@@ -2454,15 +2455,15 @@ class Disabled extends React.Component {}
 		rule.EditDemandSuggestion,
 		rule.EditDemandAll,
 	} {
-		comments := rule.NewCommentStore(sourceFile)
+		comments := ruleruntime.NewCommentStore(sourceFile)
 		var diagnostics []rule.RuleDiagnostic
-		ctx := (rule.RuleContext{
+		ctx := lintprogram.BindContext(rule.RuleContext{
 			SourceFile:     sourceFile,
 			Settings:       map[string]interface{}{},
 			TypeChecker:    typeChecker,
 			Comments:       comments,
-			DisableManager: rule.NewDisableManager(sourceFile, comments),
-		}).WithProgram(lintprogram.NewFromCompiler(program)).WithDiagnosticConsumer(RequireOptimizationRule.Name, rule.SeverityWarning, rule.DiagnosticConsumer{
+			DisableManager: ruleruntime.NewDisableManager(sourceFile, comments),
+		}, lintprogram.NewFromCompiler(program)).WithDiagnosticConsumer(RequireOptimizationRule.Name, rule.SeverityWarning, rule.DiagnosticConsumer{
 			Demand: demand,
 			Report: func(diagnostic rule.RuleDiagnostic) {
 				diagnostics = append(diagnostics, diagnostic)
@@ -2571,11 +2572,11 @@ const ArrowComp = (p) => <div />;
 		return
 	}
 
-	ctx := (rule.RuleContext{
+	ctx := lintprogram.BindContext(rule.RuleContext{
 		SourceFile:  sourceFile,
 		Settings:    map[string]interface{}{},
 		TypeChecker: nil, // explicitly nil — this is the path under test
-	}).WithProgram(lintprogram.NewFromCompiler(program)).WithReporter("test/require-optimization", rule.SeverityWarning, func(rule.RuleDiagnostic) {})
+	}, lintprogram.NewFromCompiler(program)).WithReporter("test/require-optimization", rule.SeverityWarning, func(rule.RuleDiagnostic) {})
 
 	defer func() {
 		if r := recover(); r != nil {

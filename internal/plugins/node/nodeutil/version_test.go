@@ -49,7 +49,7 @@ func TestConfiguredNodeVersion(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			ctx := (rule.RuleContext{SourceFile: file, Settings: test.settings}).WithProgram(lintprogram.NewFromCompiler(program))
+			ctx := lintprogram.BindContext(rule.RuleContext{SourceFile: file, Settings: test.settings}, lintprogram.NewFromCompiler(program))
 			got := ConfiguredNodeVersion(ctx, test.options)
 			want, ok := npmsemver.Parse(test.expected)
 			if !ok {

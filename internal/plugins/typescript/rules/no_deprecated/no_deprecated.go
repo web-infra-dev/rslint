@@ -11,6 +11,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
+	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
@@ -2344,8 +2345,8 @@ var NoDeprecatedRule = rule.CreateRule(rule.Rule{
 				return false
 			}
 			nodeType := ctx.TypeChecker.GetTypeAtLocation(node)
-			return typeutil.TypeMatchesSomeSpecifier(nodeType, allowSpecifiers, nil, ctx.Program()) ||
-				typeutil.ValueMatchesSomeSpecifier(node, allowSpecifiers, ctx.Program(), nodeType)
+			return typeutil.TypeMatchesSomeSpecifier(nodeType, allowSpecifiers, nil, program.FromContext(&ctx)) ||
+				typeutil.ValueMatchesSomeSpecifier(node, allowSpecifiers, program.FromContext(&ctx), nodeType)
 		}
 		// A computed access names no value of its own, so only the type carrying
 		// the deprecated property can be allowed there. That type is the one
@@ -2356,7 +2357,7 @@ var NoDeprecatedRule = rule.CreateRule(rule.Rule{
 				return false
 			}
 			objectType := ctx.TypeChecker.GetTypeAtLocation(expression)
-			return typeutil.TypeMatchesSomeSpecifier(objectType, allowSpecifiers, nil, ctx.Program())
+			return typeutil.TypeMatchesSomeSpecifier(objectType, allowSpecifiers, nil, program.FromContext(&ctx))
 		}
 		sourceFile := ctx.SourceFile
 		if sourceFile.AsNode().Flags&ast.NodeFlagsAmbient != 0 {

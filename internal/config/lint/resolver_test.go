@@ -18,11 +18,12 @@ import (
 	"github.com/web-infra-dev/rslint/internal/config"
 	"github.com/web-infra-dev/rslint/internal/config/target"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
-func testRuleCatalog() *rule.Catalog {
-	return rule.NewCatalog(
+func testRuleCatalog() *ruleruntime.Catalog {
+	return ruleruntime.NewCatalog(
 		rule.Rule{Name: "no-console", Schema: rule.EmptyArraySchema},
 		rule.Rule{Name: "no-debugger", Schema: rule.EmptyArraySchema},
 		rule.Rule{Name: "@typescript-eslint/require-await", RequiresTypeInfo: true, Schema: rule.EmptyArraySchema},

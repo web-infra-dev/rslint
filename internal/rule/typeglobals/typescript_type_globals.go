@@ -1,5 +1,5 @@
 // cspell:ignore Newable
-package rule
+package typeglobals
 
 import (
 	"context"

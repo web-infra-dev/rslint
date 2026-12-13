@@ -4,6 +4,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/unicornutil"
+	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/modules"
@@ -56,7 +57,7 @@ func reexportFixes(ctx rule.RuleContext, match reexport, requests *moduleRequest
 		return nil
 	}
 	typeOnly := match.typeOnly || match.imported.IsTypeOnlyImport
-	opts := ctx.Program().Options()
+	opts := program.FromContext(&ctx).Options()
 	verbatim := opts != nil && opts.VerbatimModuleSyntax.IsTrue()
 	// Under verbatimModuleSyntax, a lone inline type import still loads the
 	// module. A type-only re-export can omit that request entirely.

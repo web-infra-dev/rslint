@@ -305,7 +305,7 @@ func TestPreparedLintPlanFreezesProgramTypeCapability(t *testing.T) {
 						Name:             "type-aware-probe",
 						RequiresTypeInfo: true,
 						Run: func(ctx rule.RuleContext) rule.RuleListeners {
-							if ctx.TypeChecker == nil || ctx.Program() != test.program {
+							if ctx.TypeChecker == nil || lintprogram.FromContext(&ctx) != test.program {
 								t.Fatal("prepared rule received incoherent Program capabilities")
 							}
 							runs.Add(1)

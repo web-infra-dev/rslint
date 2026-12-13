@@ -3,6 +3,7 @@ package no_error_equal
 import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	jestUtils "github.com/web-infra-dev/rslint/internal/plugins/jest/utils"
+	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils/typeutil"
 )
@@ -39,7 +40,7 @@ var NoErrorEqualRule = rule.Rule{
 				}
 
 				argument := arguments.Nodes[0]
-				if !typeutil.IsBuiltinSymbolLike(ctx.Program(), ctx.TypeChecker, ctx.TypeChecker.GetTypeAtLocation(argument), "Error") {
+				if !typeutil.IsBuiltinSymbolLike(program.FromContext(&ctx), ctx.TypeChecker, ctx.TypeChecker.GetTypeAtLocation(argument), "Error") {
 					return
 				}
 

@@ -11,6 +11,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/no_useless_spread"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -21,10 +22,10 @@ func TestNoUselessSpreadEditDemand(t *testing.T) {
 		FileName: "/edit-demand.js", PathKey: "/edit-demand.js",
 	}, source, core.ScriptKindJS)
 	run := func(demand rule.EditDemand) []rule.RuleDiagnostic {
-		comments := rule.NewCommentStore(file)
+		comments := ruleruntime.NewCommentStore(file)
 		var diagnostics []rule.RuleDiagnostic
 		ctx := rule.RuleContext{
-			SourceFile: file, Comments: comments, DisableManager: rule.NewDisableManager(file, comments),
+			SourceFile: file, Comments: comments, DisableManager: ruleruntime.NewDisableManager(file, comments),
 		}.WithDiagnosticConsumer(no_useless_spread.NoUselessSpreadRule.Name, rule.SeverityError, rule.DiagnosticConsumer{
 			Demand: demand, Report: func(diagnostic rule.RuleDiagnostic) { diagnostics = append(diagnostics, diagnostic) },
 		})

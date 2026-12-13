@@ -16,6 +16,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/web-infra-dev/rslint/internal/languages/js/estree"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
 	"golang.org/x/sync/errgroup"
@@ -215,7 +216,7 @@ type EslintPluginFileInput struct {
 // buildEslintPluginFileInput adds file-specific defaults and routing to an
 // already prepared plugin projection. It never selects or copies rules.
 func buildEslintPluginFileInput(filePath, configKey string, rules *preparedRuleSet, languageOptions, settings map[string]any, text *string, sourceFile *ast.SourceFile) EslintPluginFileInput {
-	_, _, normalizedLanguageOptions := rule.ResolveLanguageDefaults(filePath, rules.pluginLanguageOptions)
+	_, _, normalizedLanguageOptions := ruleruntime.ResolveLanguageDefaults(filePath, rules.pluginLanguageOptions)
 	effectiveLanguageOptions := make(map[string]any, len(languageOptions)+2)
 	for name, value := range languageOptions {
 		effectiveLanguageOptions[name] = value

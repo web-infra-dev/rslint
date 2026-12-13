@@ -16,6 +16,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/rstest/rules/padding_around_expect_groups"
 	"github.com/web-infra-dev/rslint/internal/plugins/rstest/rules/padding_around_test_blocks"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -90,8 +91,8 @@ func TestRstestAtomicPaddingRuleOwnsAggregateBoundary(t *testing.T) {
 		FileName: "/padding.ts",
 		PathKey:  "/padding.ts",
 	}, code, core.ScriptKindTS)
-	comments := rule.NewCommentStore(sourceFile)
-	disableManager := rule.NewDisableManager(sourceFile, comments)
+	comments := ruleruntime.NewCommentStore(sourceFile)
+	disableManager := ruleruntime.NewDisableManager(sourceFile, comments)
 	cache := rule.NewFileCache()
 	var diagnostics []rule.RuleDiagnostic
 	var listenersForTraversal []rule.RuleListeners

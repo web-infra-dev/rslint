@@ -14,6 +14,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -735,7 +736,7 @@ func BenchmarkUnifiedSignatures40OverloadsJSDoc(b *testing.B) {
 	opts := []any{map[string]any{"ignoreOverloadsWithDifferentJSDoc": true}}
 	ctx := rule.RuleContext{
 		SourceFile: sf,
-		Comments:   rule.NewCommentStore(sf),
+		Comments:   ruleruntime.NewCommentStore(sf),
 	}
 	_ = ctx.Comments.All()
 

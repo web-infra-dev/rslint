@@ -10,6 +10,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/no_empty_file"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -33,9 +34,9 @@ func TestNoEmptyFileDirectiveSuppression(t *testing.T) {
 			code := strings.ReplaceAll(tc.code, "PREFIX", prefix)
 			t.Run(code, func(t *testing.T) {
 				sf := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/example.js", PathKey: "/example.js"}, code, core.ScriptKindJS)
-				comments := rule.NewCommentStore(sf)
+				comments := ruleruntime.NewCommentStore(sf)
 				var diagnostics []rule.RuleDiagnostic
-				ctx := rule.RuleContext{SourceFile: sf, Comments: comments, DisableManager: rule.NewDisableManager(sf, comments)}.
+				ctx := rule.RuleContext{SourceFile: sf, Comments: comments, DisableManager: ruleruntime.NewDisableManager(sf, comments)}.
 					WithReporter(no_empty_file.NoEmptyFileRule.Name, rule.SeverityError, func(d rule.RuleDiagnostic) { diagnostics = append(diagnostics, d) })
 				no_empty_file.NoEmptyFileRule.Run(ctx, []any{map[string]any{"allowComments": true}})
 				if len(diagnostics) != tc.want {

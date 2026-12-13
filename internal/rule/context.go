@@ -4,9 +4,17 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
-	"github.com/web-infra-dev/rslint/internal/program"
-	"github.com/web-infra-dev/rslint/internal/utils"
 )
+
+// ProgramBinding is the minimal source-authority contract bound onto a
+// RuleContext. Concrete program queries live in internal/program via
+// program.FromContext so internal/rule stays decoupled from compiler and
+// program internals.
+type ProgramBinding interface {
+	IsValid() bool
+	OwnsSourceFile(file *ast.SourceFile) bool
+	ObserveRuleAccess()
+}
 
 // EditDemand is a native diagnostic consumer's demand for optional edit
 // artifacts. It controls materialization only: diagnostic detection, message,
@@ -75,7 +83,7 @@ type RuleContext struct {
 	// program is the sole source authority for this context. Parser, filesystem,
 	// package, module-resolution, syntax, and optional type services all derive
 	// from this one immutable generation.
-	program        *program.Program
+	program        ProgramBinding
 	TypeChecker    *checker.Checker
 	DisableManager *DisableManager
 	// TypeServicesEnabled reports whether this file is bound to an enabled
@@ -86,20 +94,34 @@ type RuleContext struct {
 	reporter            ruleContextReporter
 }
 
-// Program returns the authoritative rslint source universe.
-func (ctx *RuleContext) Program() *program.Program {
+// HasBOM reports whether this file's source text began with a Unicode byte
+// order mark, U+FEFF. It is ESLint's `SourceCode#hasBOM`: SourceFile.Text()
+// never contains the mark, so a rule that cares about one asks here.
+func (ctx RuleContext) HasBOM() bool {
+	if ctx.BOM == nil {
+		return false
+	}
+	return ctx.BOM.Value()
+}
+
+// ProgramBinding returns the authoritative source binding after recording a
+// rule access observation. Callers that need the concrete *program.Program
+// should call program.FromContext.
+func (ctx *RuleContext) ProgramBinding() ProgramBinding {
 	if ctx == nil {
 		return nil
 	}
-	ctx.program.ObserveRuleAccess()
+	if ctx.program != nil {
+		ctx.program.ObserveRuleAccess()
+	}
 	return ctx.program
 }
 
-// WithProgram binds the source authority. It is a one-time assembly hook for
-// the linter and rule tests. Rebinding an assembled context to a different
-// Program would leave its other source-derived state incoherent and therefore
-// panics.
-func (ctx RuleContext) WithProgram(sourceProgram *program.Program) RuleContext {
+// WithProgramBinding binds the source authority. It is a one-time assembly hook
+// for the linter, internal/program, and rule tests. Rebinding an assembled
+// context to a different Program would leave its other source-derived state
+// incoherent and therefore panics.
+func (ctx RuleContext) WithProgramBinding(sourceProgram ProgramBinding) RuleContext {
 	if ctx.program != nil && ctx.program != sourceProgram {
 		panic("rule: cannot rebind RuleContext to a different Program")
 	}
@@ -121,16 +143,6 @@ func (ctx *RuleContext) ProcessCurrentDirectory() string {
 		return ""
 	}
 	return ctx.fileCache.processCurrentDirectory
-}
-
-type shadowCacheFileKey struct{}
-
-// ShadowCache returns the per-file scope-shadowing cache for SourceFile.
-// Contexts without a FileCache construct a fresh cache.
-func (ctx RuleContext) ShadowCache() *utils.ShadowCache {
-	return CachedByFile(ctx, shadowCacheFileKey{}, func() *utils.ShadowCache {
-		return utils.NewShadowCache(ctx.SourceFile)
-	})
 }
 
 // Severity returns the configured severity of the rule bound to this context.
@@ -200,6 +212,9 @@ func (ctx *RuleContext) requireReporter() {
 
 // shouldReportRange assumes requireReporter has already run.
 func (ctx *RuleContext) shouldReportRange(textRange core.TextRange) bool {
+	if ctx.DisableManager == nil {
+		return true
+	}
 	reporter := &ctx.reporter
 	return !ctx.DisableManager.IsRuleDisabled(reporter.ruleName, textRange.Pos())
 }
@@ -376,17 +391,17 @@ func (ctx *RuleContext) ReportRangeWithDeferredFixesAndSuggestions(
 
 func (ctx *RuleContext) ReportNode(node *ast.Node, msg RuleMessage) {
 	ctx.requireReporter()
-	ctx.reportRange(utils.TrimNodeTextRange(ctx.SourceFile, node), msg, nil, nil)
+	ctx.reportRange(trimNodeTextRange(ctx.SourceFile, node), msg, nil, nil)
 }
 
 func (ctx *RuleContext) ReportNodeWithFixes(node *ast.Node, msg RuleMessage, fixes ...RuleFix) {
 	ctx.requireReporter()
-	ctx.reportRange(utils.TrimNodeTextRange(ctx.SourceFile, node), msg, &fixes, nil)
+	ctx.reportRange(trimNodeTextRange(ctx.SourceFile, node), msg, &fixes, nil)
 }
 
 func (ctx *RuleContext) ReportNodeWithSuggestions(node *ast.Node, msg RuleMessage, suggestions ...RuleSuggestion) {
 	ctx.requireReporter()
-	ctx.reportRange(utils.TrimNodeTextRange(ctx.SourceFile, node), msg, nil, &suggestions)
+	ctx.reportRange(trimNodeTextRange(ctx.SourceFile, node), msg, nil, &suggestions)
 }
 
 // ReportNodeWithDeferredFixes is the node-keyed twin of
@@ -396,7 +411,7 @@ func (ctx *RuleContext) ReportNodeWithDeferredFixes(node *ast.Node, msg RuleMess
 	if build == nil {
 		panic("rule: deferred fixes require a builder")
 	}
-	ctx.reportRangeWithDeferredFixes(utils.TrimNodeTextRange(ctx.SourceFile, node), msg, build)
+	ctx.reportRangeWithDeferredFixes(trimNodeTextRange(ctx.SourceFile, node), msg, build)
 }
 
 // ReportNodeWithDeferredSuggestions is the node-keyed twin of
@@ -406,7 +421,7 @@ func (ctx *RuleContext) ReportNodeWithDeferredSuggestions(node *ast.Node, msg Ru
 	if build == nil {
 		panic("rule: deferred suggestions require a builder")
 	}
-	ctx.reportRangeWithDeferredSuggestions(utils.TrimNodeTextRange(ctx.SourceFile, node), msg, build)
+	ctx.reportRangeWithDeferredSuggestions(trimNodeTextRange(ctx.SourceFile, node), msg, build)
 }
 
 // ReportNodeWithDeferredFixesAndSuggestions is the node-keyed twin of
@@ -425,7 +440,7 @@ func (ctx *RuleContext) ReportNodeWithDeferredFixesAndSuggestions(
 		panic("rule: deferred suggestions require a builder")
 	}
 	ctx.reportRangeWithDeferredFixesAndSuggestions(
-		utils.TrimNodeTextRange(ctx.SourceFile, node),
+		trimNodeTextRange(ctx.SourceFile, node),
 		msg,
 		buildFixes,
 		buildSuggestions,
@@ -437,7 +452,7 @@ func (ctx *RuleContext) ReportNodeWithDeferredFixesAndSuggestions(
 // suggestion to an autofix while keeping the suggestion available.
 func (ctx *RuleContext) ReportNodeWithFixesAndSuggestions(node *ast.Node, msg RuleMessage, fixes []RuleFix, suggestions []RuleSuggestion) {
 	ctx.requireReporter()
-	ctx.reportRange(utils.TrimNodeTextRange(ctx.SourceFile, node), msg, &fixes, &suggestions)
+	ctx.reportRange(trimNodeTextRange(ctx.SourceFile, node), msg, &fixes, &suggestions)
 }
 
 // ReportRangeWithFixesAndSuggestions is the range-keyed twin of

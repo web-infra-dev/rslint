@@ -9,6 +9,32 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
 )
 
+type stubDisableManager struct {
+	disabled func(ruleName string, pos int) bool
+}
+
+func (s stubDisableManager) IsRuleDisabled(ruleName string, pos int) bool {
+	return s.disabled != nil && s.disabled(ruleName, pos)
+}
+
+type stubProgramBinding struct {
+	valid    bool
+	owned    *ast.SourceFile
+	observed int
+}
+
+func (s *stubProgramBinding) IsValid() bool {
+	return s.valid
+}
+
+func (s *stubProgramBinding) OwnsSourceFile(sf *ast.SourceFile) bool {
+	return s.owned == nil || s.owned == sf
+}
+
+func (s *stubProgramBinding) ObserveRuleAccess() {
+	s.observed++
+}
+
 func TestRuleContextReportWithoutReporterPanics(t *testing.T) {
 	textRange := core.NewTextRange(0, 0)
 	message := RuleMessage{Description: "must not be dropped silently"}
@@ -204,8 +230,7 @@ func TestDeferredFixesAndSuggestionsDemand(t *testing.T) {
 			suggestionBuilderCalls := 0
 			var got []RuleDiagnostic
 			ctx := RuleContext{
-				SourceFile:     sourceFile,
-				DisableManager: NewDisableManager(sourceFile, NewCommentStore(sourceFile)),
+				SourceFile: sourceFile,
 			}.WithDiagnosticConsumer("test", SeverityWarning, DiagnosticConsumer{
 				Demand: testCase.demand,
 				Report: func(diagnostic RuleDiagnostic) {
@@ -289,8 +314,7 @@ func TestDeferredFixesAndSuggestionsAttachOnlyNonEmptyCategories(t *testing.T) {
 		t.Run(testCase.name, func(t *testing.T) {
 			var got []RuleDiagnostic
 			ctx := RuleContext{
-				SourceFile:     sourceFile,
-				DisableManager: NewDisableManager(sourceFile, NewCommentStore(sourceFile)),
+				SourceFile: sourceFile,
 			}.WithDiagnosticConsumer("test", SeverityWarning, DiagnosticConsumer{
 				Demand: EditDemandAll,
 				Report: func(diagnostic RuleDiagnostic) {
@@ -338,9 +362,15 @@ func TestNodeDeferredFixesAndSuggestionsSkipsSuppressedBuilders(t *testing.T) {
 	fixBuilderCalls := 0
 	suggestionBuilderCalls := 0
 	var got []RuleDiagnostic
+	blockedNode := sourceFile.Statements.Nodes[1]
+	blockedPos := trimNodeTextRange(sourceFile, blockedNode).Pos()
 	ctx := RuleContext{
-		SourceFile:     sourceFile,
-		DisableManager: NewDisableManager(sourceFile, NewCommentStore(sourceFile)),
+		SourceFile: sourceFile,
+		DisableManager: WrapDisableManager(stubDisableManager{
+			disabled: func(ruleName string, pos int) bool {
+				return ruleName == "test" && pos == blockedPos
+			},
+		}),
 	}.WithDiagnosticConsumer("test", SeverityWarning, DiagnosticConsumer{
 		Demand: EditDemandAll,
 		Report: func(diagnostic RuleDiagnostic) {
@@ -396,8 +426,7 @@ func TestWithReporterPreservesAllEditArtifacts(t *testing.T) {
 	var got []RuleDiagnostic
 
 	ctx := RuleContext{
-		SourceFile:     sourceFile,
-		DisableManager: NewDisableManager(sourceFile, NewCommentStore(sourceFile)),
+		SourceFile: sourceFile,
 	}.WithReporter("test", SeverityWarning, func(d RuleDiagnostic) {
 		got = append(got, d)
 	})
@@ -414,47 +443,115 @@ func TestWithReporterPreservesAllEditArtifacts(t *testing.T) {
 	}
 }
 
-func TestRuleContextPerFileHelperSharingAndIsolation(t *testing.T) {
-	sf1, refs1 := newBoundRefStore(
-		t,
-		"/file1.ts",
-		core.ScriptKindTS,
-		`const box = { key: "alpha" }; escapeCall(box); const readKey = box.key; const builtinVal = String(42);`,
-	)
-	sf2, refs2 := newBoundRefStore(
-		t,
-		"/file2.ts",
-		core.ScriptKindTS,
-		`const Promise = 1; const readKey = "beta";`,
-	)
+func TestProgramBindingInvariants(t *testing.T) {
+	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/a.ts",
+		PathKey:  "/a.ts",
+	}, "const x = 1;", core.ScriptKindTS)
+	otherSF := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/b.ts",
+		PathKey:  "/b.ts",
+	}, "const y = 2;", core.ScriptKindTS)
 
-	fileCache1 := NewFileCache()
-	base1 := RuleContext{
-		SourceFile: sf1,
-		Refs:       refs1,
-	}.WithFileCache(fileCache1)
-	ruleA := base1.WithReporter("rule-a", SeverityError, func(RuleDiagnostic) {})
-	ruleB := base1.WithReporter("rule-b", SeverityWarning, func(RuleDiagnostic) {})
-
-	if ruleA.ShadowCache() != ruleB.ShadowCache() {
-		t.Fatal("rules on the same file did not share ShadowCache")
+	var nilCtx *RuleContext
+	if nilCtx.ProgramBinding() != nil {
+		t.Fatal("nil RuleContext.ProgramBinding() must return nil")
 	}
 
-	ctx2 := RuleContext{
-		SourceFile: sf2,
-		Refs:       refs2,
-	}.WithFileCache(NewFileCache())
-	if ctx2.ShadowCache() == ruleA.ShadowCache() {
-		t.Fatal("distinct FileCache instances must isolate per-file helpers")
+	empty := RuleContext{SourceFile: sf}
+	if empty.ProgramBinding() != nil {
+		t.Fatal("unbound RuleContext.ProgramBinding() must return nil")
 	}
-	if ruleA.ShadowCache().DeclaresName("Promise") || !ctx2.ShadowCache().DeclaresName("Promise") {
-		t.Fatal("ShadowCache state leaked or bound wrong SourceFile")
+	if empty.HasBOM() {
+		t.Fatal("nil BOM must return false")
 	}
 
-	// Direct unit-test contexts with nil fileCache must not retain ShadowCache.
-	uncached := RuleContext{SourceFile: sf1}
-	firstShadow, secondShadow := uncached.ShadowCache(), uncached.ShadowCache()
-	if firstShadow == secondShadow {
-		t.Fatal("nil FileCache unexpectedly retained ShadowCache")
+	binding1 := &stubProgramBinding{valid: true, owned: sf}
+	binding2 := &stubProgramBinding{valid: true, owned: sf}
+	bound := empty.WithProgramBinding(binding1)
+	if binding1.observed != 0 {
+		t.Fatal("WithProgramBinding must not record a rule access")
+	}
+	// Rebinding to the exact same binding is allowed.
+	_ = bound.WithProgramBinding(binding1)
+	if got := bound.ProgramBinding(); got != binding1 || binding1.observed != 1 {
+		t.Fatalf("ProgramBinding() = %v (observed=%d), want binding1 (observed=1)", got, binding1.observed)
+	}
+
+	assertPanics := func(name string, want string, fn func()) {
+		t.Helper()
+		t.Run(name, func(t *testing.T) {
+			defer func() {
+				if got := recover(); got != want {
+					t.Fatalf("panic = %v, want %q", got, want)
+				}
+			}()
+			fn()
+		})
+	}
+	assertPanics("rebind to different program", "rule: cannot rebind RuleContext to a different Program", func() {
+		_ = bound.WithProgramBinding(binding2)
+	})
+	assertPanics("rebind to nil", "rule: cannot rebind RuleContext to a different Program", func() {
+		_ = bound.WithProgramBinding(nil)
+	})
+	assertPanics("bind invalid program", "rule: cannot bind RuleContext to an invalid Program", func() {
+		_ = empty.WithProgramBinding(&stubProgramBinding{valid: false})
+	})
+	assertPanics("bind foreign source file", "rule: RuleContext source file does not belong to Program", func() {
+		_ = (RuleContext{SourceFile: otherSF}).WithProgramBinding(binding1)
+	})
+}
+
+func TestNilStoreHandlesReturnZeroValues(t *testing.T) {
+	t.Parallel()
+
+	ctx := RuleContext{}
+	if ctx.Comments != nil || ctx.Refs != nil || ctx.DisableManager != nil || ctx.BOM != nil {
+		t.Fatal("zero RuleContext store handles must compare equal to nil")
+	}
+	if WrapCommentStore(nil) != nil || WrapRefStore(nil) != nil || WrapDisableManager(nil) != nil || WrapSourceBOM(nil) != nil {
+		t.Fatal("Wrap*(nil) must return nil handles")
+	}
+
+	// Verify both nil handles and zero-value handles with nil backends return
+	// zero values for every method without panicking.
+	for _, tc := range []struct {
+		name     string
+		comments *CommentStore
+		disable  *DisableManager
+		bom      *SourceBOM
+		refs     *RefStore
+	}{
+		{name: "nil handles"},
+		{name: "zero-value handles", comments: &CommentStore{}, disable: &DisableManager{}, bom: &SourceBOM{}, refs: &RefStore{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := tc.comments.All(); got != nil {
+				t.Fatalf("Comments.All() = %v, want nil", got)
+			}
+			if tc.disable.IsRuleDisabled("no-console", 0) {
+				t.Fatal("DisableManager.IsRuleDisabled() = true, want false")
+			}
+			if tc.bom.Observed() || tc.bom.Value() {
+				t.Fatal("SourceBOM Observed/Value = true, want false")
+			}
+			if tc.refs.References(nil) != nil ||
+				tc.refs.Resolve(nil) != nil ||
+				tc.refs.ResolveTypeOrNamespace(nil) != nil ||
+				tc.refs.ResolveInFile(nil) != nil ||
+				tc.refs.ResolveInFileWithMeaning(nil, 0) != nil ||
+				tc.refs.ResolveNameInFile(nil, "x") != nil ||
+				tc.refs.HasImplicitWrapperBinding("require") ||
+				tc.refs.IsDefinedInFile(nil) ||
+				tc.refs.IsNameDefinedInFile(nil, "x") ||
+				tc.refs.IsNameDefinedInFileWithMeaning(nil, "x", 0) ||
+				tc.refs.IsGlobalNameReference(nil, "x", 0) ||
+				tc.refs.IsGlobalReference(nil) ||
+				tc.refs.HasNonGlobalProgramScope() {
+				t.Fatal("nil/zero RefStore returned non-zero value")
+			}
+		})
 	}
 }

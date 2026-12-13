@@ -126,7 +126,7 @@ func TestPreparedLintPlanSharesExecutorRuleViews(t *testing.T) {
 	input := []rule.ConfiguredRule{
 		{Name: "native", Environment: environment, Severity: rule.SeverityWarning, Run: func(ctx rule.RuleContext) rule.RuleListeners {
 			nativeRuns.Add(1)
-			if (ctx.TypeChecker != nil) != ctx.Program().CanProvideTypeChecker(ctx.SourceFile) {
+			if (ctx.TypeChecker != nil) != lintprogram.FromContext(&ctx).CanProvideTypeChecker(ctx.SourceFile) {
 				t.Error("shared rules changed per-file checker authorization")
 			}
 			return nil
@@ -390,10 +390,10 @@ func TestLintPlanRunsSourceOnlyProgramWithoutChecker(t *testing.T) {
 					Severity: rule.SeverityError,
 					Run: func(ctx rule.RuleContext) rule.RuleListeners {
 						nativeRuns++
-						if ctx.Program() != sourceOnly || ctx.Program().CanProvideTypeChecker(ctx.SourceFile) || ctx.TypeChecker != nil {
+						if lintprogram.FromContext(&ctx) != sourceOnly || lintprogram.FromContext(&ctx).CanProvideTypeChecker(ctx.SourceFile) || ctx.TypeChecker != nil {
 							t.Fatal("source-only Program received the wrong capabilities")
 						}
-						if !ctx.Program().IsValid() || ctx.Refs == nil || !ctx.SourceFile.IsBound() {
+						if !lintprogram.FromContext(&ctx).IsValid() || ctx.Refs == nil || !ctx.SourceFile.IsBound() {
 							t.Fatal("source-only Program lost source or binder services")
 						}
 						return rule.RuleListeners{
@@ -538,10 +538,10 @@ func TestSourceOnlyProgramSharesModuleGraphAndDerivedCache(t *testing.T) {
 				Name:     "source-only-modules",
 				Severity: rule.SeverityError,
 				Run: func(ctx rule.RuleContext) rule.RuleListeners {
-					if ctx.Program() != sourceOnly || !ctx.Program().IsValid() || ctx.Program().CanProvideTypeChecker(ctx.SourceFile) {
+					if lintprogram.FromContext(&ctx) != sourceOnly || !lintprogram.FromContext(&ctx).IsValid() || lintprogram.FromContext(&ctx).CanProvideTypeChecker(ctx.SourceFile) {
 						t.Fatal("source-only rule context lost its Program capabilities")
 					}
-					moduleGraph := ctx.Program().ModuleGraph()
+					moduleGraph := lintprogram.FromContext(&ctx).ModuleGraph()
 					if got := len(moduleGraph.Files()); got != len(files) {
 						t.Fatalf("source-only module graph has %d files, want %d", got, len(files))
 					}
@@ -549,7 +549,7 @@ func TestSourceOnlyProgramSharesModuleGraphAndDerivedCache(t *testing.T) {
 					if len(references) != 1 || references[0].Target == nil {
 						t.Fatalf("source-only module references = %+v", references)
 					}
-					value := rule.CachedByProgram(ctx, sourceOnlyDerivedCacheTestKey{}, func() int {
+					value := lintprogram.CachedByProgram(ctx, sourceOnlyDerivedCacheTestKey{}, func() int {
 						cacheBuilds.Add(1)
 						return 42
 					})
@@ -603,7 +603,7 @@ func TestSourceOnlyProgramRunsProgramIndexedImportRule(t *testing.T) {
 				Name:     no_cycle.NoCycleRule.Name,
 				Severity: rule.SeverityError,
 				Run: func(ctx rule.RuleContext) rule.RuleListeners {
-					if got := ctx.Program().ModuleGraph().Files(); !slices.Equal(got, files) {
+					if got := lintprogram.FromContext(&ctx).ModuleGraph().Files(); !slices.Equal(got, files) {
 						t.Fatalf("module graph files = %v, want complete source set", got)
 					}
 					return no_cycle.NoCycleRule.Run(ctx, nil)

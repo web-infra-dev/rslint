@@ -10,6 +10,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/jsnum"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/unicornutil"
+	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
@@ -28,7 +29,7 @@ var PreferBigIntLiteralsRule = rule.Rule{
 			return nil
 		}
 		if !ast.IsInJSFile(ctx.SourceFile.AsNode()) {
-			if options := ctx.Program().Options(); options != nil && options.GetEmitScriptTarget() < core.ScriptTargetES2020 {
+			if options := program.FromContext(&ctx).Options(); options != nil && options.GetEmitScriptTarget() < core.ScriptTargetES2020 {
 				return nil
 			}
 		}

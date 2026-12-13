@@ -161,7 +161,7 @@ var RestrictTemplateExpressionsRule = rule.CreateRule(rule.Rule{
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		typeChecker := templateExpressionTypeChecker{
 			typeChecker: ctx.TypeChecker,
-			program:     ctx.Program(),
+			program:     program.FromContext(&ctx),
 			options:     parseOptions(options),
 		}
 

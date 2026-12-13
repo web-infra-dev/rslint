@@ -9,6 +9,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -2274,12 +2275,12 @@ function enabled() {}`,
 				PathKey:  "/disable-directive.ts",
 			}, testCase.code, core.ScriptKindTS)
 			node := sourceFile.Statements.Nodes[0]
-			comments := rule.NewCommentStore(sourceFile)
+			comments := ruleruntime.NewCommentStore(sourceFile)
 			diagnostics := 0
 			ctx := rule.RuleContext{
 				SourceFile:     sourceFile,
 				Comments:       comments,
-				DisableManager: rule.NewDisableManager(sourceFile, comments),
+				DisableManager: ruleruntime.NewDisableManager(sourceFile, comments),
 			}.WithDiagnosticConsumer(
 				MaxLinesPerFunctionRule.Name,
 				rule.SeverityWarning,
@@ -2317,12 +2318,12 @@ func TestMaxLinesPerFunctionEditDemandParity(t *testing.T) {
 		{name: "all edits", demand: rule.EditDemandAll},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
-			comments := rule.NewCommentStore(sourceFile)
+			comments := ruleruntime.NewCommentStore(sourceFile)
 			var diagnostics []rule.RuleDiagnostic
 			ctx := rule.RuleContext{
 				SourceFile:     sourceFile,
 				Comments:       comments,
-				DisableManager: rule.NewDisableManager(sourceFile, comments),
+				DisableManager: ruleruntime.NewDisableManager(sourceFile, comments),
 			}.WithDiagnosticConsumer(
 				MaxLinesPerFunctionRule.Name,
 				rule.SeverityWarning,

@@ -11,6 +11,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/react/rules/fixtures"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"gotest.tools/v3/assert"
 )
@@ -229,9 +230,9 @@ func TestJsxOneExpressionPerLineEditDemand(t *testing.T) {
 		sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
 			FileName: "/demand.tsx", PathKey: "/demand.tsx",
 		}, "<A>{x}text  {y}</A>", core.ScriptKindTSX)
-		comments := rule.NewCommentStore(sourceFile)
+		comments := ruleruntime.NewCommentStore(sourceFile)
 		var diagnostics []rule.RuleDiagnostic
-		ctx := rule.RuleContext{SourceFile: sourceFile, Comments: comments, DisableManager: rule.NewDisableManager(sourceFile, comments)}.WithDiagnosticConsumer(ruleName, rule.SeverityError, rule.DiagnosticConsumer{
+		ctx := rule.RuleContext{SourceFile: sourceFile, Comments: comments, DisableManager: ruleruntime.NewDisableManager(sourceFile, comments)}.WithDiagnosticConsumer(ruleName, rule.SeverityError, rule.DiagnosticConsumer{
 			Demand: demand, Report: func(d rule.RuleDiagnostic) { diagnostics = append(diagnostics, d) },
 		})
 		listeners := JsxOneExpressionPerLineRule.Run(ctx, nil)

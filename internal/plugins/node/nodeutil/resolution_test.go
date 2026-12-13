@@ -363,8 +363,7 @@ func TestImportResolutionProcessDirectory(t *testing.T) {
 	options := map[string]any{"resolvePaths": []any{"deps"}, "tsconfigPath": "./extensions.json"}
 	for _, cwd := range []string{"", "vendor"} {
 		t.Run(cwd, func(t *testing.T) {
-			ctx := (rule.RuleContext{SourceFile: p.SourceFiles()[0], Settings: map[string]any{}}).
-				WithProgram(p).WithFileCache(rule.NewFileCacheWithProcessCurrentDirectory("/process"))
+			ctx := program.BindContext(rule.RuleContext{SourceFile: p.SourceFiles()[0], Settings: map[string]any{}}, p).WithFileCache(rule.NewFileCacheWithProcessCurrentDirectory("/process"))
 			if cwd != "" {
 				ctx.Settings["cwd"] = cwd
 			}
@@ -501,7 +500,7 @@ func TestResolverOverrides(t *testing.T) {
 				{"conditional", map[string]any{"conditionNames": []any{}}, ""},
 			} {
 				t.Run(test.name, func(t *testing.T) {
-					ctx := (rule.RuleContext{SourceFile: p.SourceFiles()[0], Settings: map[string]any{"node": map[string]any{"resolverConfig": test.config}}}).WithProgram(p)
+					ctx := program.BindContext(rule.RuleContext{SourceFile: p.SourceFiles()[0], Settings: map[string]any{"node": map[string]any{"resolverConfig": test.config}}}, p)
 					options := RequireResolutionOptions(ctx, nil)
 					if got := moduleresolver.ResolveModule(p, test.name, fileName, options); got != test.want {
 						t.Errorf("moduleresolver.ResolveModule(%q, %#v) = %q, want %q", test.name, test.config, got, test.want)

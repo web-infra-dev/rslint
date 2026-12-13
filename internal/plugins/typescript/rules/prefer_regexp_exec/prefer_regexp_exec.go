@@ -6,6 +6,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/typescriptutil"
+	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
@@ -159,7 +160,7 @@ func isUndefinedLiteral(ctx rule.RuleContext, node *ast.Node) bool {
 	if id == nil || id.Text != "undefined" {
 		return false
 	}
-	if ctx.TypeChecker == nil || ctx.Program() == nil {
+	if ctx.TypeChecker == nil || program.FromContext(&ctx) == nil {
 		return true
 	}
 	sym := ctx.TypeChecker.GetSymbolAtLocation(node)

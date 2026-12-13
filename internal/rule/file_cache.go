@@ -39,6 +39,15 @@ func (ctx RuleContext) WithFileCache(cache *FileCache) RuleContext {
 	return ctx
 }
 
+// Environment returns the immutable rule environment attached to this context's
+// FileCache, or nil when the context has no bound environment.
+func (ctx RuleContext) Environment() *RuleEnvironment {
+	if ctx.fileCache == nil {
+		return nil
+	}
+	return ctx.fileCache.environment
+}
+
 // CachedByFile returns the value stored for the current file under key,
 // calling build on the first request. A manually constructed RuleContext with
 // no file cache calls build every time, preserving direct rule-test behavior.

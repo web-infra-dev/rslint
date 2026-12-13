@@ -8,6 +8,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/plugins/import/rules/no_import_module_exports"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
@@ -121,12 +122,12 @@ func TestNoImportModuleExportsNodeEntryResolution(t *testing.T) {
 
 func TestNoImportModuleExportsSchema(t *testing.T) {
 	valid := []any{map[string]any{"exceptions": []any{"**/*.js"}}}
-	if err := no_import_module_exports.NoImportModuleExportsRule.Schema.Validate(valid); err != nil {
+	if err := ruleschema.Validate(no_import_module_exports.NoImportModuleExportsRule.Schema, valid); err != nil {
 		t.Fatalf("rejected valid options: %v", err)
 	}
 
 	invalid := []any{map[string]any{"exceptions": []any{42}}}
-	if err := no_import_module_exports.NoImportModuleExportsRule.Schema.Validate(invalid); err == nil {
+	if err := ruleschema.Validate(no_import_module_exports.NoImportModuleExportsRule.Schema, invalid); err == nil {
 		t.Fatalf("accepted non-string exception: %#v", invalid)
 	}
 }

@@ -5,6 +5,7 @@ import (
 
 	"github.com/web-infra-dev/rslint/internal/plugins/node/rules/prefer_global/buffer"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -473,7 +474,7 @@ func TestPreferGlobalBufferExtras(t *testing.T) {
 
 func TestPreferGlobalBufferSchema(t *testing.T) {
 	for _, options := range [][]any{{"sometimes"}, {true}, {nil}, {map[string]any{}}, {"always", "never"}} {
-		if err := buffer.PreferGlobalBufferRule.Schema.Validate(options); err == nil {
+		if err := ruleschema.Validate(buffer.PreferGlobalBufferRule.Schema, options); err == nil {
 			t.Errorf("expected invalid options: %#v", options)
 		}
 	}

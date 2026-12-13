@@ -7,6 +7,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
 	"github.com/web-infra-dev/rslint/internal/utils/packagejson"
@@ -369,10 +370,10 @@ func readJestVersionFromPackageJson(ctx rule.RuleContext) string {
 	if ctx.SourceFile == nil {
 		return ""
 	}
-	if !ctx.Program().IsValid() {
+	if !program.FromContext(&ctx).IsValid() {
 		return ""
 	}
-	pkg := packagejson.FindNearest(ctx.Program(), ctx.SourceFile.FileName().AsString())
+	pkg := packagejson.FindNearest(program.FromContext(&ctx), ctx.SourceFile.FileName().AsString())
 	if pkg == nil {
 		return ""
 	}

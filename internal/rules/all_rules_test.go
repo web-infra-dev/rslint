@@ -22,12 +22,15 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/bundled"
 	"github.com/microsoft/TypeScript/tsc/shim/compiler"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
+	tsparser "github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/cachedvfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	"github.com/web-infra-dev/rslint/internal/config"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
+	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rules"
 	"github.com/web-infra-dev/rslint/internal/testutil"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
@@ -41,7 +44,7 @@ func TestBundledPluginDeclarationsCoverCatalogNamespaces(t *testing.T) {
 	}
 	hasCoreRule := false
 	for ruleName := range rules.All().AllRules() {
-		namespace := rule.Namespace(ruleName)
+		namespace := ruleruntime.Namespace(ruleName)
 		if namespace == "" {
 			hasCoreRule = true
 			continue
@@ -391,6 +394,18 @@ func classifyExpr(expr ast.Expr, s *declScope, dots dotImports) declKind {
 				}
 			}
 		} else if len(e.Args) == 1 {
+			if sel, ok := unwrapParens(e.Fun).(*ast.SelectorExpr); ok && sel.Sel.Name == "FromContext" {
+				if pkgIdent, ok := unwrapParens(sel.X).(*ast.Ident); ok {
+					if kind, found := s.lookup(pkgIdent.Name); found && kind == declImportProgram {
+						return declInferredProgram
+					}
+				}
+			}
+			if id, ok := unwrapParens(e.Fun).(*ast.Ident); ok && id.Name == "FromContext" && dots.program {
+				if _, found := s.lookup(id.Name); !found {
+					return declInferredProgram
+				}
+			}
 			if kind := classifyType(e.Fun, s, dots); kind.isProgram() || kind.isRuleContext() {
 				return kind.asInferred()
 			}
@@ -1118,6 +1133,37 @@ func run(ctx rule.RuleContext) {
 			want: "",
 		},
 		{
+			name: "program-from-context-direct-call-detected",
+			src: `package sample
+import (
+	"github.com/web-infra-dev/rslint/internal/program"
+	"github.com/web-infra-dev/rslint/internal/rule"
+)
+func run(ctx rule.RuleContext) {
+	_ = program.FromContext(&ctx).RootFileNames()
+}`,
+			want: "Program.RootFileNames",
+		},
+		{
+			name: "program-from-context-local-detected-in-closure",
+			src: `package sample
+import (
+	lintprogram "github.com/web-infra-dev/rslint/internal/program"
+	"github.com/web-infra-dev/rslint/internal/rule"
+)
+var Rule = rule.Rule{
+	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		prog := lintprogram.FromContext(&ctx)
+		return rule.RuleListeners{
+			1: func() {
+				_ = prog.SourceFiles()
+			},
+		}
+	},
+}`,
+			want: "Program.SourceFiles",
+		},
+		{
 			name: "direct-ctx-program-call-detected",
 			src: `package sample
 import "github.com/web-infra-dev/rslint/internal/rule"
@@ -1624,7 +1670,7 @@ func TestAllRules_DeclaredSchemasCompile(t *testing.T) {
 			t.Errorf("rule %s declares no options schema; every registered rule must declare one", name)
 			continue
 		}
-		if _, err := ruleImpl.Schema.Compile(); err != nil {
+		if _, err := ruleschema.Compile(ruleImpl.Schema); err != nil {
 			t.Errorf("rule %s: options schema failed to compile: %v", name, err)
 		}
 	}
@@ -1974,4 +2020,51 @@ func createGapFileProgram(t *testing.T, sourceFiles map[string]string) *compiler
 		t.Fatalf("create program: %v", err)
 	}
 	return program
+}
+
+func TestDirectRuleCallsWithOmittedStoresDoNotPanic(t *testing.T) {
+	t.Parallel()
+
+	catalog := rules.All()
+	cases := []struct {
+		ruleName string
+		source   string
+		want     int
+	}{
+		{ruleName: "no-const-assign", source: "const x = 1; x = 2;", want: 0},
+		{ruleName: "no-array-constructor", source: "Array();", want: 1},
+		{ruleName: "no-warning-comments", source: "let x = 1;", want: 0},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.ruleName, func(t *testing.T) {
+			t.Parallel()
+			r, ok := catalog.Lookup(tc.ruleName)
+			if !ok {
+				t.Fatalf("rule %q not found in catalog", tc.ruleName)
+			}
+			file := tsparser.ParseSourceFile(tsast.SourceFileParseOptions{
+				FileName: "/probe.ts",
+				PathKey:  "/probe.ts",
+			}, tc.source, core.ScriptKindTS)
+			got := 0
+			ctx := rule.RuleContext{SourceFile: file}.WithReporter(
+				r.Name,
+				rule.SeverityError,
+				func(rule.RuleDiagnostic) { got++ },
+			)
+			listeners := r.Run(ctx, nil)
+			var walk func(*tsast.Node) bool
+			walk = func(n *tsast.Node) bool {
+				if fn := listeners[n.Kind]; fn != nil {
+					fn(n)
+				}
+				return n.ForEachChild(walk)
+			}
+			walk(file.AsNode())
+			if got != tc.want {
+				t.Fatalf("rule %q reported %d diagnostics, want %d", tc.ruleName, got, tc.want)
+			}
+		})
+	}
 }

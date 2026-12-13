@@ -9,6 +9,7 @@ import (
 
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/catch_error_name"
+	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -150,7 +151,7 @@ func TestCatchErrorNameExtras(t *testing.T) {
 
 func TestCatchErrorNameRejectsInvalidIgnorePattern(t *testing.T) {
 	options := []any{map[string]any{"ignore": []any{"["}}}
-	err := catch_error_name.CatchErrorNameRule.Schema.Validate(options)
+	err := ruleschema.Validate(catch_error_name.CatchErrorNameRule.Schema, options)
 	if err == nil || !strings.Contains(err.Error(), "ignore") {
 		t.Fatalf("expected invalid ignore regexp to be rejected, got %v", err)
 	}

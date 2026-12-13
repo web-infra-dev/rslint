@@ -11,6 +11,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
@@ -379,7 +380,7 @@ func resolveCallReferences(t *testing.T, source string, withRefs bool) []string 
 	ctx := rule.RuleContext{SourceFile: sourceFile}
 	if withRefs {
 		options := core.CompilerOptions{}
-		ctx.Refs = rule.NewRefStore(sourceFile, &options, nil, rule.RefStoreInit{})
+		ctx.Refs = ruleruntime.NewRefStore(sourceFile, &options, nil, ruleruntime.RefStoreInit{})
 	}
 	state := newRuleState(ctx)
 
@@ -422,12 +423,12 @@ func runRuleForTest(t *testing.T, source string, demand rule.EditDemand) []rule.
 	}, source, core.ScriptKindTS)
 	binder.BindSourceFile(sourceFile)
 
-	comments := rule.NewCommentStore(sourceFile)
+	comments := ruleruntime.NewCommentStore(sourceFile)
 	diagnostics := make([]rule.RuleDiagnostic, 0)
 	ctx := rule.RuleContext{
 		SourceFile:     sourceFile,
 		Comments:       comments,
-		DisableManager: rule.NewDisableManager(sourceFile, comments),
+		DisableManager: ruleruntime.NewDisableManager(sourceFile, comments),
 		Globals: rule.NewGlobals(
 			rule.LanguageOptions{},
 			rule.GlobalsInit{},
@@ -442,7 +443,7 @@ func runRuleForTest(t *testing.T, source string, demand rule.EditDemand) []rule.
 		},
 	})
 	options := core.CompilerOptions{}
-	ctx.Refs = rule.NewRefStore(sourceFile, &options, nil, rule.RefStoreInit{})
+	ctx.Refs = ruleruntime.NewRefStore(sourceFile, &options, nil, ruleruntime.RefStoreInit{})
 
 	listeners := NewForBuiltinsRule.Run(ctx, nil)
 	var visit ast.Visitor

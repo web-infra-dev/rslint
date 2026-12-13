@@ -14,6 +14,7 @@ import (
 	typescriptPlugin "github.com/web-infra-dev/rslint/internal/plugins/typescript"
 	unicornPlugin "github.com/web-infra-dev/rslint/internal/plugins/unicorn"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/rules/accessor_pairs"
 	"github.com/web-infra-dev/rslint/internal/rules/array_callback_return"
 	"github.com/web-infra-dev/rslint/internal/rules/arrow_body_style"
@@ -217,8 +218,8 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rules/yoda"
 )
 
-var allRuleCatalog = sync.OnceValue(func() *rule.Catalog {
-	return rule.NewCatalog(allRules()...)
+var allRuleCatalog = sync.OnceValue(func() *ruleruntime.Catalog {
+	return ruleruntime.NewCatalog(allRules()...)
 })
 
 func allRules() []rule.Rule {
@@ -239,7 +240,7 @@ func allRules() []rule.Rule {
 
 // All returns the shared immutable catalog containing every rule implemented
 // in Go. It is safe to share across concurrent lint runs.
-func All() *rule.Catalog {
+func All() *ruleruntime.Catalog {
 	return allRuleCatalog()
 }
 

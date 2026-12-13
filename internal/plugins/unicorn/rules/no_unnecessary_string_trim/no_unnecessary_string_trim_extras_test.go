@@ -10,6 +10,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/no_unnecessary_string_trim"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -159,7 +160,7 @@ func TestNoUnnecessaryStringTrimEditDemand(t *testing.T) {
 		FileName: "/edit-demand.js",
 		PathKey:  "/edit-demand.js",
 	}, source, core.ScriptKindJS)
-	comments := rule.NewCommentStore(sourceFile)
+	comments := ruleruntime.NewCommentStore(sourceFile)
 	lintRule := no_unnecessary_string_trim.NoUnnecessaryStringTrimRule
 
 	var all rule.RuleDiagnostic
@@ -168,7 +169,7 @@ func TestNoUnnecessaryStringTrimEditDemand(t *testing.T) {
 		ctx := rule.RuleContext{
 			SourceFile:     sourceFile,
 			Comments:       comments,
-			DisableManager: rule.NewDisableManager(sourceFile, comments),
+			DisableManager: ruleruntime.NewDisableManager(sourceFile, comments),
 		}.WithDiagnosticConsumer(lintRule.Name, rule.SeverityError, rule.DiagnosticConsumer{
 			Demand: demand,
 			Report: func(diagnostic rule.RuleDiagnostic) { diagnostics = append(diagnostics, diagnostic) },

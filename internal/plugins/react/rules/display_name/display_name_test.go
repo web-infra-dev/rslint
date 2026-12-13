@@ -9,6 +9,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/react/reactutil"
 	"github.com/web-infra-dev/rslint/internal/plugins/react/rules/fixtures"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -27,12 +28,12 @@ func TestDisplayNameRuleWithoutSemanticContext(t *testing.T) {
 		FileName: "/react.tsx",
 		PathKey:  "/react.tsx",
 	}, code, core.ScriptKindTSX)
-	comments := rule.NewCommentStore(sourceFile)
+	comments := ruleruntime.NewCommentStore(sourceFile)
 	var diagnostics []rule.RuleDiagnostic
 	ctx := rule.RuleContext{
 		SourceFile:     sourceFile,
 		Comments:       comments,
-		DisableManager: rule.NewDisableManager(sourceFile, comments),
+		DisableManager: ruleruntime.NewDisableManager(sourceFile, comments),
 	}.WithReporter(DisplayNameRule.Name, rule.SeverityError, func(diagnostic rule.RuleDiagnostic) {
 		diagnostics = append(diagnostics, diagnostic)
 	})

@@ -11,7 +11,7 @@ import (
 
 	"github.com/web-infra-dev/rslint/internal/config"
 	"github.com/web-infra-dev/rslint/internal/config/target"
-	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/rules"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
@@ -26,7 +26,7 @@ type documentLintSnapshot struct {
 	resolvedConfig        config.ResolvedFileConfig
 	pathSpaces            *config.PathSpaceSnapshot
 	gitPolicy             *config.GitPolicy
-	ruleCatalog           *rule.Catalog
+	ruleCatalog           *ruleruntime.Catalog
 	configResolved        bool
 	projectPolicy         config.ProjectPolicy
 	projectPolicyError    error
@@ -37,7 +37,7 @@ type documentLintSnapshot struct {
 	unavailable           bool
 }
 
-func (s *Server) currentRuleCatalog() *rule.Catalog {
+func (s *Server) currentRuleCatalog() *ruleruntime.Catalog {
 	if s == nil || s.ruleCatalog == nil {
 		panic("LSP rule catalog is not initialized")
 	}
@@ -150,7 +150,7 @@ type documentConfigSelection struct {
 	pathSpaces    *config.PathSpaceSnapshot
 	gitPolicy     *config.GitPolicy
 	unavailable   bool
-	ruleCatalog   *rule.Catalog
+	ruleCatalog   *ruleruntime.Catalog
 	directory     string
 	configKey     string
 	configMissing bool
@@ -185,7 +185,7 @@ func (s *Server) selectDocumentConfig(lintFile target.File) documentConfigSelect
 		configDirectory string,
 		ownerIndex *target.OwnerIndex,
 		fileConfigResolver *config.FileConfigResolver,
-		catalog *rule.Catalog,
+		catalog *ruleruntime.Catalog,
 	) (config.RslintConfig, config.ResolvedFileConfig, *config.PathSpaceSnapshot, bool) {
 		configDirectory = tspath.NormalizePath(configDirectory)
 		if s.gitPolicy == nil {

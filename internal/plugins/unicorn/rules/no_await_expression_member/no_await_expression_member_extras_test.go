@@ -14,6 +14,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/no_await_expression_member"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -153,10 +154,10 @@ func TestNoAwaitExpressionMemberEditDemand(t *testing.T) {
 				rule.EditDemandNone, rule.EditDemandAutofix, rule.EditDemandSuggestion, rule.EditDemandAll,
 			} {
 				var diagnostics []rule.RuleDiagnostic
-				comments := rule.NewCommentStore(sourceFile)
+				comments := ruleruntime.NewCommentStore(sourceFile)
 				ctx := rule.RuleContext{
 					SourceFile: sourceFile, Comments: comments,
-					DisableManager: rule.NewDisableManager(sourceFile, comments),
+					DisableManager: ruleruntime.NewDisableManager(sourceFile, comments),
 				}.WithDiagnosticConsumer(no_await_expression_member.NoAwaitExpressionMemberRule.Name,
 					rule.SeverityError, rule.DiagnosticConsumer{
 						Demand: demand,

@@ -197,7 +197,7 @@ var ValidMockModulePathRule = rule.Rule{
 	Name:   "jest/valid-mock-module-path",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		sourceProgram := ctx.Program()
+		sourceProgram := program.FromContext(&ctx)
 		if !sourceProgram.IsValid() || ctx.SourceFile == nil {
 			return rule.RuleListeners{}
 		}

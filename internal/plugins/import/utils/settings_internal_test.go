@@ -162,8 +162,8 @@ func TestImportResolverPreparedConfiguration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx := (rule.RuleContext{SourceFile: p.GetSourceFile("/import-prepare/input.ts")}).WithProgram(p)
-	other := (rule.RuleContext{SourceFile: p.GetSourceFile("/import-prepare/other/input.ts")}).WithProgram(p)
+	ctx := program.BindContext(rule.RuleContext{SourceFile: p.GetSourceFile("/import-prepare/input.ts")}, p)
+	other := program.BindContext(rule.RuleContext{SourceFile: p.GetSourceFile("/import-prepare/other/input.ts")}, p)
 	source := modules.SourceFromSpecifier(nil)
 	check := func(t *testing.T, r *ImportResolver, name, want string, found bool, wantError string) {
 		t.Helper()
@@ -257,7 +257,7 @@ func TestImportResolverPreparedConfiguration(t *testing.T) {
 					}
 					resolve := func(file string, settings map[string]any) *ImportResolver {
 						environment := &rule.RuleEnvironment{Settings: settings}
-						configured := (rule.RuleContext{SourceFile: p.GetSourceFile(file), Settings: settings}).WithProgram(p)
+						configured := program.BindContext(rule.RuleContext{SourceFile: p.GetSourceFile(file), Settings: settings}, p)
 						return NewImportResolver(configured.WithFileCache(rule.NewFileCacheWithEnvironment("/import-prepare", environment)))
 					}
 					var empty, configured *ImportResolver
@@ -380,7 +380,7 @@ func loadFileSources(t *testing.T, p *program.Program, filePath string) (rule.Ru
 	for _, ref := range modules.Collect(sf, modules.ESModuleReferences) {
 		sources[ref.Specifier().Text()] = ref
 	}
-	return (rule.RuleContext{SourceFile: sf}).WithProgram(p), sources
+	return program.BindContext(rule.RuleContext{SourceFile: sf}, p), sources
 }
 
 func assertTSResolved(t *testing.T, ctx rule.RuleContext, sources map[string]modules.Source, wantByReq map[string]string) {
@@ -688,7 +688,7 @@ func TestResolveTypeScript(t *testing.T) {
 			if dualFile == nil {
 				t.Fatalf("missing dual entry file %q", dualEntry)
 			}
-			dualCtx := (rule.RuleContext{SourceFile: dualFile}).WithProgram(dualProgram)
+			dualCtx := program.BindContext(rule.RuleContext{SourceFile: dualFile}, dualProgram)
 			refs := modules.Collect(dualFile, modules.ESModuleReferences|modules.CommonJSReferences)
 			if len(refs) != 2 {
 				t.Fatalf("collected %d refs, want 2", len(refs))

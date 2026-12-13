@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -337,13 +338,13 @@ func TestCamelcaseExtras(t *testing.T) {
 func TestCamelcaseAllowSchemaRejectsInvalidRegexp(t *testing.T) {
 	for _, pattern := range []string{"[", `\a`} {
 		invalid := []any{map[string]any{"allow": []any{pattern}}}
-		if err := CamelcaseRule.Schema.Validate(invalid); err == nil {
+		if err := ruleschema.Validate(CamelcaseRule.Schema, invalid); err == nil {
 			t.Errorf("expected invalid allow regexp %q to fail schema validation", pattern)
 		}
 	}
 
 	valid := []any{map[string]any{"allow": []any{`^(?=snake_)snake_case$`}}}
-	if err := CamelcaseRule.Schema.Validate(valid); err != nil {
+	if err := ruleschema.Validate(CamelcaseRule.Schema, valid); err != nil {
 		t.Fatalf("expected a valid JavaScript regexp to pass schema validation: %v", err)
 	}
 }

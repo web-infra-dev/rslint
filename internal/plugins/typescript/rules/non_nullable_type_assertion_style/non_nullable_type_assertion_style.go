@@ -3,6 +3,7 @@ package non_nullable_type_assertion_style
 import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
+	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
@@ -195,7 +196,7 @@ func (s *nonNullableTypeAssertionStyleState) checkAssertion(node *ast.Node) {
 }
 
 func runNonNullableTypeAssertionStyle(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-	compilerOptions := ctx.Program().Options()
+	compilerOptions := program.FromContext(&ctx).Options()
 	if !compilerOptions.GetStrictOptionValue(compilerOptions.StrictNullChecks) {
 		// Use the compiler's effective value: TypeScript 6 enables strictness by
 		// default when neither strict nor strictNullChecks is specified, while an

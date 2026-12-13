@@ -1,13 +1,16 @@
-package rule
+package ruleruntime
 
 import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/binder"
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/scope"
 )
+
+var _ rule.RefStoreBackend = (*RefStore)(nil)
 
 // RefStore owns the per-file identifier-reference index for one linted source
 // file: given a symbol declared in the file, it returns every identifier that
@@ -68,7 +71,7 @@ type RefStore struct {
 // disables both (Resolve then never falls back, and References behaves as if
 // every such symbol were never queried). init supplies only declaration-less
 // wrapper bindings and top-level scope facts resolved by the linter.
-func NewRefStore(sourceFile *ast.SourceFile, options *core.CompilerOptions, tc *checker.Checker, init RefStoreInit) *RefStore {
+func NewRefStore(sourceFile *ast.SourceFile, options *core.CompilerOptions, tc *checker.Checker, init RefStoreInit) *rule.RefStore {
 	resolver := binder.NameResolver{CompilerOptions: options}
 	if ast.IsGlobalSourceFile(sourceFile.AsNode()) {
 		// A script file's own top-level locals are never consulted by the
@@ -78,12 +81,12 @@ func NewRefStore(sourceFile *ast.SourceFile, options *core.CompilerOptions, tc *
 		// resolves.
 		resolver.Globals = sourceFile.Locals
 	}
-	return &RefStore{
+	return rule.WrapRefStore(&RefStore{
 		sourceFile: sourceFile,
 		resolver:   resolver,
 		tc:         tc,
 		init:       init,
-	}
+	})
 }
 
 // References returns every identifier in the file that references sym, in

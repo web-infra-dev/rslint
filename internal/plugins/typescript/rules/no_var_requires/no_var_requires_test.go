@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -146,11 +147,11 @@ func TestNoVarRequiresRule(t *testing.T) {
 // reporting. Upstream's schema declares a plain array of strings.
 func TestNoVarRequiresAllowSchema(t *testing.T) {
 	invalid := []any{map[string]any{"allow": []any{"("}}}
-	if err := NoVarRequiresRule.Schema.Validate(invalid); err == nil {
+	if err := ruleschema.Validate(NoVarRequiresRule.Schema, invalid); err == nil {
 		t.Error("expected an invalid allow pattern to fail schema validation")
 	}
 	valid := []any{map[string]any{"allow": []any{"/package\\.json$"}}}
-	if err := NoVarRequiresRule.Schema.Validate(valid); err != nil {
+	if err := ruleschema.Validate(NoVarRequiresRule.Schema, valid); err != nil {
 		t.Errorf("expected a valid allow pattern to pass schema validation, got: %v", err)
 	}
 }

@@ -159,6 +159,18 @@ linters:
               desc: 'Rules must not depend on CLI output formatting.'
             - pkg: 'github.com/web-infra-dev/rslint/internal/ipc'
               desc: 'Rules must not depend on IPC transport.'
+        rule-runtime-boundary:
+          list-mode: lax
+          files:
+            - '**/internal/rules/*/**'
+            - '**/internal/plugins/**'
+            - '!**/internal/rules/**_test.go'
+            - '!**/internal/plugins/**_test.go'
+          deny:
+            - pkg: 'github.com/web-infra-dev/rslint/internal/rule/ruleruntime'
+              desc: 'Rules consume store interfaces on RuleContext, not concrete ruleruntime implementations.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/rule/schema'
+              desc: 'Rules declare raw rule.Schema bytes; schema compilation and validation belong to linter/config/tests.'
         rule-framework-boundary:
           list-mode: lax
           files:
@@ -179,6 +191,34 @@ linters:
               desc: 'internal/rule must not import internal/lsp.'
             - pkg: 'github.com/web-infra-dev/rslint/internal/output'
               desc: 'internal/rule must not import internal/output.'
+        rule-root-boundary:
+          # Root internal/rule is imported by every native rule. Keep heavy
+          # runtime stores, schema compilation, program/scope/regexp engines,
+          # and internal/utils out of root internal/rule so unrelated edits do
+          # not invalidate all rule packages.
+          list-mode: lax
+          files:
+            - '**/internal/rule/*.go'
+            - '!**/internal/rule/*_test.go'
+          deny:
+            - pkg: 'github.com/web-infra-dev/rslint/internal/program'
+              desc: 'Root internal/rule must not import internal/program; use ProgramBinding and program.FromContext.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/utils'
+              desc: 'Root internal/rule must not import internal/utils.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/utils/scope'
+              desc: 'Root internal/rule must not import internal/utils/scope.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/utils/ecmascript'
+              desc: 'Root internal/rule must not import internal/utils/ecmascript.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/utils/ecmascript/regexp'
+              desc: 'Root internal/rule must not import internal/utils/ecmascript/regexp.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/rule/schema'
+              desc: 'Root internal/rule must not import internal/rule/schema.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/rule/ruleruntime'
+              desc: 'Root internal/rule must not import internal/rule/ruleruntime.'
+            - pkg: 'github.com/web-infra-dev/rslint/internal/rule/typeglobals'
+              desc: 'Root internal/rule must not import internal/rule/typeglobals.'
+            - pkg: 'github.com/santhosh-tekuri/jsonschema/v6'
+              desc: 'Root internal/rule must not import jsonschema; schema compilation belongs in internal/rule/schema.'
         program-facade-boundary:
           list-mode: lax
           files:

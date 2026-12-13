@@ -2,6 +2,7 @@ package symbol_description
 
 import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
@@ -63,7 +64,7 @@ func isUserBoundSymbol(ctx rule.RuleContext, callee *ast.Node) bool {
 	if !ctx.Globals.Access("Symbol").IsDeclared() {
 		return true
 	}
-	if ctx.TypeChecker == nil || ctx.Program() == nil {
+	if ctx.TypeChecker == nil || program.FromContext(&ctx) == nil {
 		return false
 	}
 	sym := ctx.TypeChecker.GetSymbolAtLocation(callee)
@@ -81,7 +82,7 @@ func isUserBoundSymbol(ctx rule.RuleContext, callee *ast.Node) bool {
 			continue
 		}
 		sf := ast.GetSourceFileOfNode(decl)
-		if sf != nil && !ctx.Program().IsSourceFileDefaultLibrary(sf) {
+		if sf != nil && !program.FromContext(&ctx).IsSourceFileDefaultLibrary(sf) {
 			return true
 		}
 	}

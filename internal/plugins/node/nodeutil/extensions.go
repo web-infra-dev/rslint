@@ -34,7 +34,7 @@ func typescriptExtensions(jsx core.JsxEmit) extensionMapping {
 }
 
 func importExtensionMapping(ctx rule.RuleContext, options map[string]any) extensionMapping {
-	p := ctx.Program()
+	p := program.FromContext(&ctx)
 	cwd := ctx.ProcessCurrentDirectory()
 	if cwd == "" {
 		cwd = p.CurrentDirectory()

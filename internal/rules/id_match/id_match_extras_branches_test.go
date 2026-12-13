@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -1022,7 +1023,7 @@ Object.keys(x);`,
 }
 
 func TestIdMatchUnicodePatternSchema(t *testing.T) {
-	if err := IdMatchRule.Schema.Validate([]any{`\p`}); err == nil {
+	if err := ruleschema.Validate(IdMatchRule.Schema, []any{`\p`}); err == nil {
 		t.Error("expected a pattern invalid under the u flag to fail schema validation")
 	}
 }

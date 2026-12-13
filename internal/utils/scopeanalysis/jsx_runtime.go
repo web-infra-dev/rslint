@@ -5,6 +5,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
+	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils/scope"
 )
@@ -118,8 +119,8 @@ func hasExplicitCompilerJSX(opts *core.CompilerOptions) bool {
 }
 
 func compilerOptionsFor(ctx rule.RuleContext) *core.CompilerOptions {
-	if program := ctx.Program(); program != nil {
-		return program.Options()
+	if prog := program.FromContext(&ctx); prog != nil {
+		return prog.Options()
 	}
 	return nil
 }

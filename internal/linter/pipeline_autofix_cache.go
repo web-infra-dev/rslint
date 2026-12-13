@@ -10,6 +10,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 )
 
 // autofixNativeCache carries immutable, AST-detached native rule and type-check
@@ -232,7 +233,7 @@ func (c *autofixNativeCache) matchProject(
 		}
 		path := fp.file.FileName().AsString()
 		if projectTargetPath(targetPath, path) != cached.targetPath || c.isChangedPath(cached.targetPath) ||
-			(cached.bomObserved && rule.NewSourceBOM(plan.program.FS(), path).Value() != cached.hadBOM) {
+			(cached.bomObserved && ruleruntime.NewSourceBOM(plan.program.FS(), path).Value() != cached.hadBOM) {
 			return nil
 		}
 	}
@@ -259,7 +260,7 @@ func (c *autofixNativeCache) matchPureSyntaxFile(
 		entry.metadata != file.metadata {
 		return nil
 	}
-	if entry.bomObserved && rule.NewSourceBOM(prog.FS(), rawPath).Value() != entry.hadBOM {
+	if entry.bomObserved && ruleruntime.NewSourceBOM(prog.FS(), rawPath).Value() != entry.hadBOM {
 		return nil
 	}
 	return entry

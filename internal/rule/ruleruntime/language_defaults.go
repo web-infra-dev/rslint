@@ -1,34 +1,9 @@
-package rule
+package ruleruntime
 
 import (
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/rule"
 )
-
-// languageGlobal is one global supplied by the resolved language defaults,
-// independently of authored languageOptions.globals.
-type languageGlobal struct {
-	name   string
-	access utils.GlobalAccess
-}
-
-// GlobalsInit is immutable initialization data supplied to Globals by the
-// resolved language defaults. Its zero value supplies no additional names.
-//
-// The backing entries are package-owned static data. Callers must treat values
-// returned by ResolveLanguageDefaults as read-only.
-type GlobalsInit struct {
-	entries []languageGlobal
-}
-
-func (i GlobalsInit) access(name string) utils.GlobalAccess {
-	for _, entry := range i.entries {
-		if entry.name == name {
-			return entry.access
-		}
-	}
-	return utils.GlobalAccessUnset
-}
 
 // RefStoreInit is immutable initialization data supplied to RefStore by the
 // resolved language defaults. Its zero value adds no reference or scope facts.
@@ -47,18 +22,6 @@ func (i RefStoreInit) hasImplicitWrapperBinding(name string) bool {
 	}
 	return false
 }
-
-// languageGlobalCatalog is the set ApplyTo must gate even when the resolved
-// defaults supply no entry. This prevents a caller-provided seed (or a reused
-// destination map) from leaking one source's defaults into another.
-var languageGlobalCatalog = []languageGlobal{
-	{name: "exports", access: utils.GlobalAccessWritable},
-	{name: "global", access: utils.GlobalAccessReadonly},
-	{name: "module", access: utils.GlobalAccessReadonly},
-	{name: "require", access: utils.GlobalAccessReadonly},
-}
-
-var commonJSGlobalsInit = GlobalsInit{entries: languageGlobalCatalog}
 
 var moduleRefStoreInit = RefStoreInit{nonGlobalTopLevelScope: true}
 
@@ -95,7 +58,7 @@ func isJavaScriptSourceExtension(fileName string) bool {
 // TypeScript-flavoured extensions keep a global program scope, matching
 // typescript-eslint's scope manager. script forces a global program scope even
 // when module syntax is present.
-func ResolveLanguageDefaults(fileName string, languageOptions LanguageOptions) (GlobalsInit, RefStoreInit, LanguageOptions) {
+func ResolveLanguageDefaults(fileName string, languageOptions rule.LanguageOptions) (rule.GlobalsInit, RefStoreInit, rule.LanguageOptions) {
 	if languageOptions.SourceType == "" {
 		if tspath.GetAnyExtensionFromPath(fileName, nil, tspath.CaseSensitive) == tspath.ExtensionCjs {
 			languageOptions.SourceType = "commonjs"
@@ -106,13 +69,13 @@ func ResolveLanguageDefaults(fileName string, languageOptions LanguageOptions) (
 	switch languageOptions.SourceType {
 	case "commonjs":
 		if isJavaScriptSourceExtension(fileName) {
-			return commonJSGlobalsInit, commonJSRefStoreInit, languageOptions
+			return rule.CommonJSGlobalsInit(), commonJSRefStoreInit, languageOptions
 		}
-		return commonJSGlobalsInit, globalProgramRefStoreInit, languageOptions
+		return rule.CommonJSGlobalsInit(), globalProgramRefStoreInit, languageOptions
 	case "module":
-		return GlobalsInit{}, moduleRefStoreInit, languageOptions
+		return rule.GlobalsInit{}, moduleRefStoreInit, languageOptions
 	case "script":
-		return GlobalsInit{}, globalProgramRefStoreInit, languageOptions
+		return rule.GlobalsInit{}, globalProgramRefStoreInit, languageOptions
 	}
-	return GlobalsInit{}, RefStoreInit{}, languageOptions
+	return rule.GlobalsInit{}, RefStoreInit{}, languageOptions
 }

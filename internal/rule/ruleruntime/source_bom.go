@@ -1,11 +1,14 @@
-package rule
+package ruleruntime
 
 import (
 	"sync"
 
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
+
+var _ rule.SourceBOMBackend = (*SourceBOM)(nil)
 
 // SourceBOM lazily answers whether one file's source text began with a Unicode
 // byte order mark. The text a rule sees never contains the mark — see
@@ -23,8 +26,8 @@ type SourceBOM struct {
 // NewSourceBOM returns the store for one file. A nil file system yields a
 // store that answers false, which is what a context with no program has to
 // say.
-func NewSourceBOM(fileSystem vfs.FS, path string) *SourceBOM {
-	return &SourceBOM{fs: fileSystem, path: path}
+func NewSourceBOM(fileSystem vfs.FS, path string) *rule.SourceBOM {
+	return rule.WrapSourceBOM(&SourceBOM{fs: fileSystem, path: path})
 }
 
 // Observed reports whether Value was ever queried on this store. Stores belong
@@ -44,11 +47,4 @@ func (s *SourceBOM) Value() bool {
 		s.has = utils.SourceHasBOM(s.fs, s.path)
 	})
 	return s.has
-}
-
-// HasBOM reports whether this file's source text began with a Unicode byte
-// order mark, U+FEFF. It is ESLint's `SourceCode#hasBOM`: SourceFile.Text()
-// never contains the mark, so a rule that cares about one asks here.
-func (ctx RuleContext) HasBOM() bool {
-	return ctx.BOM.Value()
 }

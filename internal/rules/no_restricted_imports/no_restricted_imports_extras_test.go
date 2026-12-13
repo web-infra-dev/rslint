@@ -127,7 +127,7 @@ func TestEngineCachedByEnvironment(t *testing.T) {
 	}
 	p := program.NewFromCompiler(raw)
 	env := &rule.RuleEnvironment{}
-	ctx := (rule.RuleContext{}).WithProgram(p).WithFileCache(rule.NewFileCacheWithEnvironment("/", env))
+	ctx := program.BindContext(rule.RuleContext{}, p).WithFileCache(rule.NewFileCacheWithEnvironment("/", env))
 	opts := groupOption("shared/lib/**")
 
 	first := NewEngineForContext(ctx, "no-restricted-imports", opts)
@@ -141,7 +141,7 @@ func TestEngineCachedByEnvironment(t *testing.T) {
 		t.Fatal("different rule names in the same environment must not collide")
 	}
 
-	otherEnvCtx := (rule.RuleContext{}).WithProgram(p).WithFileCache(rule.NewFileCacheWithEnvironment("/", &rule.RuleEnvironment{}))
+	otherEnvCtx := program.BindContext(rule.RuleContext{}, p).WithFileCache(rule.NewFileCacheWithEnvironment("/", &rule.RuleEnvironment{}))
 	if NewEngineForContext(otherEnvCtx, "no-restricted-imports", opts) == first {
 		t.Fatal("different environments must not share compiled Engine")
 	}
@@ -178,7 +178,7 @@ func BenchmarkNoRestrictedImportsInit10Patterns(b *testing.B) {
 		}
 		p := program.NewFromCompiler(raw)
 		env := &rule.RuleEnvironment{}
-		ctx := (rule.RuleContext{}).WithProgram(p).WithFileCache(rule.NewFileCacheWithEnvironment("/", env))
+		ctx := program.BindContext(rule.RuleContext{}, p).WithFileCache(rule.NewFileCacheWithEnvironment("/", env))
 		_ = NoRestrictedImportsRule.Run(ctx, opts)
 		b.ReportAllocs()
 		b.ResetTimer()

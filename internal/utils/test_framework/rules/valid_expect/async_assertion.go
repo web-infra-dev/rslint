@@ -25,6 +25,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/nodebuilder"
 	"github.com/microsoft/TypeScript/tsc/shim/printer"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
+	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	internalUtils "github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
@@ -296,7 +297,7 @@ type AsyncAssertionResolver struct {
 // NewAsyncAssertionResolver creates a per-file resolver backed by ctx.
 func NewAsyncAssertionResolver(ctx rule.RuleContext) *AsyncAssertionResolver {
 	var compilerOptions *core.CompilerOptions
-	if prog := ctx.Program(); prog != nil {
+	if prog := program.FromContext(&ctx); prog != nil {
 		compilerOptions = prog.Options()
 	}
 	return &AsyncAssertionResolver{

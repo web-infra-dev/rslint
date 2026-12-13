@@ -20,7 +20,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/config"
 	"github.com/web-infra-dev/rslint/internal/config/discovery"
 	"github.com/web-infra-dev/rslint/internal/config/target"
-	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/rules"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
@@ -316,7 +316,7 @@ type preparedLSPConfigSnapshot struct {
 // exact rule catalog always belong to the same Node transaction.
 type lspDiscoveredConfigSnapshot struct {
 	preparedLSPConfigSnapshot
-	ruleCatalog                *rule.Catalog
+	ruleCatalog                *ruleruntime.Catalog
 	fileConfigResolvers        map[string]*config.FileConfigResolver
 	fallbackFileConfigResolver *config.FileConfigResolver
 	shadowedPluginRules        []string

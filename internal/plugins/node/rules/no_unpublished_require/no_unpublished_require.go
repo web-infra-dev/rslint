@@ -5,6 +5,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/plugins/node/nodeutil"
+	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils/moduleresolver"
 	"github.com/web-infra-dev/rslint/internal/utils/modules"
@@ -48,7 +49,7 @@ var NoUnpublishedRequireRule = rule.Rule{
 								value := nodeutil.RequireResolutionOptions(ctx, opts)
 								resolution = &value
 							}
-							filePath := nodeutil.RequireFilePath(ctx.Program(), resource, ctx.SourceFile.FileName().AsString(), *resolution)
+							filePath := nodeutil.RequireFilePath(program.FromContext(&ctx), resource, ctx.SourceFile.FileName().AsString(), *resolution)
 							ignored = publication.IsUnpublishedFile(filePath)
 						}
 						if ignored {

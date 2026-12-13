@@ -12,6 +12,7 @@ import (
 	target "github.com/web-infra-dev/rslint/internal/plugins/import/rules/no_useless_path_segments"
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
@@ -158,7 +159,7 @@ func TestNoUselessPathSegmentsExtras(t *testing.T) {
 
 func TestNoUselessPathSegmentsSchema(t *testing.T) {
 	for _, options := range [][]any{{true}, {"always"}, {map[string]any{"commonjs": "true"}}, {map[string]any{"noUselessIndex": 1}}, {map[string]any{"unknown": true}}, {map[string]any{}, map[string]any{}}} {
-		if err := target.NoUselessPathSegmentsRule.Schema.Validate(options); err == nil {
+		if err := ruleschema.Validate(target.NoUselessPathSegmentsRule.Schema, options); err == nil {
 			t.Fatalf("accepted invalid options: %v", options)
 		}
 	}
@@ -181,7 +182,7 @@ func TestNoUselessPathSegmentsEditDemand(t *testing.T) {
 		var all rule.RuleDiagnostic
 		for _, demand := range []rule.EditDemand{rule.EditDemandAll, rule.EditDemandNone, rule.EditDemandAutofix, rule.EditDemandSuggestion} {
 			var diagnostics []rule.RuleDiagnostic
-			ctx := rule.RuleContext{SourceFile: p.GetSourceFile(file)}.WithProgram(p).WithDiagnosticConsumer(r.Name, rule.SeverityError, rule.DiagnosticConsumer{Demand: demand, Report: func(d rule.RuleDiagnostic) { diagnostics = append(diagnostics, d) }})
+			ctx := program.BindContext(rule.RuleContext{SourceFile: p.GetSourceFile(file)}, p).WithDiagnosticConsumer(r.Name, rule.SeverityError, rule.DiagnosticConsumer{Demand: demand, Report: func(d rule.RuleDiagnostic) { diagnostics = append(diagnostics, d) }})
 			listeners := r.Run(ctx, rule_tester.ResolveTestCaseOptions(t, r, map[string]any{"noUselessIndex": true}))
 			listeners[ast.KindImportDeclaration](ctx.SourceFile.Statements.Nodes[0])
 			if len(diagnostics) != 1 {

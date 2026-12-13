@@ -25,6 +25,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/import/rules/order"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/testutil/txtarfs"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
@@ -356,13 +357,13 @@ func TestOrderSchema(t *testing.T) {
 		"groups": []any{"builtin", []any{"parent", "sibling"}, "type"},
 		"named":  map[string]any{"enabled": true, "types": "types-first"},
 	}}
-	if err := order.OrderRule.Schema.Validate(valid); err != nil {
+	if err := ruleschema.Validate(order.OrderRule.Schema, valid); err != nil {
 		t.Fatalf("valid upstream options rejected: %v", err)
 	}
 	crossNestedDuplicate := []any{map[string]any{
 		"groups": []any{"external", []any{"external", "builtin"}},
 	}}
-	if err := order.OrderRule.Schema.Validate(crossNestedDuplicate); err != nil {
+	if err := ruleschema.Validate(order.OrderRule.Schema, crossNestedDuplicate); err != nil {
 		t.Fatalf("cross-nested duplicate rejected: %v", err)
 	}
 	invalid := []struct {
@@ -375,7 +376,7 @@ func TestOrderSchema(t *testing.T) {
 		{name: "type newline dependency", options: []any{map[string]any{"newlines-between-types": "always"}}},
 	}
 	for _, test := range invalid {
-		if err := order.OrderRule.Schema.Validate(test.options); err == nil {
+		if err := ruleschema.Validate(order.OrderRule.Schema, test.options); err == nil {
 			t.Errorf("%s: invalid options accepted", test.name)
 		}
 	}

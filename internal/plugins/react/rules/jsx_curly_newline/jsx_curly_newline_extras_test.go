@@ -9,6 +9,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/react/reactutil"
 	"github.com/web-infra-dev/rslint/internal/plugins/react/rules/fixtures"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"gotest.tools/v3/assert"
 )
@@ -74,9 +75,9 @@ func TestJsxCurlyNewlineExtras(t *testing.T) {
 func TestJsxCurlyNewlineEditDemand(t *testing.T) {
 	for _, demand := range []rule.EditDemand{rule.EditDemandNone, rule.EditDemandAutofix, rule.EditDemandSuggestion, rule.EditDemandAll} {
 		sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/demand.tsx", PathKey: "/demand.tsx"}, "<App>{value}</App>", core.ScriptKindTSX)
-		comments := rule.NewCommentStore(sourceFile)
+		comments := ruleruntime.NewCommentStore(sourceFile)
 		var diagnostics []rule.RuleDiagnostic
-		ctx := rule.RuleContext{SourceFile: sourceFile, Comments: comments, DisableManager: rule.NewDisableManager(sourceFile, comments)}.WithDiagnosticConsumer("react/jsx-curly-newline", rule.SeverityError, rule.DiagnosticConsumer{
+		ctx := rule.RuleContext{SourceFile: sourceFile, Comments: comments, DisableManager: ruleruntime.NewDisableManager(sourceFile, comments)}.WithDiagnosticConsumer("react/jsx-curly-newline", rule.SeverityError, rule.DiagnosticConsumer{
 			Demand: demand,
 			Report: func(diagnostic rule.RuleDiagnostic) { diagnostics = append(diagnostics, diagnostic) },
 		})

@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -522,11 +523,11 @@ configValidator.addSchema(require('./a.json'));
 // reporting. Upstream's schema declares a plain array of strings.
 func TestNoRequireImportsAllowSchema(t *testing.T) {
 	invalid := []any{map[string]any{"allow": []any{"("}}}
-	if err := NoRequireImportsRule.Schema.Validate(invalid); err == nil {
+	if err := ruleschema.Validate(NoRequireImportsRule.Schema, invalid); err == nil {
 		t.Error("expected an invalid allow pattern to fail schema validation")
 	}
 	valid := []any{map[string]any{"allow": []any{"/package\\.json$"}}}
-	if err := NoRequireImportsRule.Schema.Validate(valid); err != nil {
+	if err := ruleschema.Validate(NoRequireImportsRule.Schema, valid); err != nil {
 		t.Errorf("expected a valid allow pattern to pass schema validation, got: %v", err)
 	}
 }

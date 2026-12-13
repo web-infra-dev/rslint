@@ -10,6 +10,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/no_useless_switch_case"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -465,12 +466,12 @@ func TestNoUselessSwitchCaseEditDemand(t *testing.T) {
 	run := func(demand rule.EditDemand) rule.RuleDiagnostic {
 		t.Helper()
 
-		comments := rule.NewCommentStore(sourceFile)
+		comments := ruleruntime.NewCommentStore(sourceFile)
 		diagnostics := make([]rule.RuleDiagnostic, 0, 1)
 		ctx := rule.RuleContext{
 			SourceFile:     sourceFile,
 			Comments:       comments,
-			DisableManager: rule.NewDisableManager(sourceFile, comments),
+			DisableManager: ruleruntime.NewDisableManager(sourceFile, comments),
 		}.WithDiagnosticConsumer(
 			no_useless_switch_case.NoUselessSwitchCaseRule.Name,
 			rule.SeverityError,

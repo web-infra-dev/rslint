@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
@@ -22,9 +23,9 @@ func TestResolveEnabledRules_MultiSlashNames(t *testing.T) {
 		t.Run(tc.prefix+"/"+tc.name, func(t *testing.T) {
 			fullName := tc.prefix + "/" + tc.name
 			for _, community := range []bool{false, true} {
-				catalog := rule.NewCatalog(rule.Rule{Name: fullName, Schema: rule.EmptyArraySchema})
+				catalog := ruleruntime.NewCatalog(rule.Rule{Name: fullName, Schema: rule.EmptyArraySchema})
 				if community {
-					catalog, _ = rule.NewCatalog().ForESLintPlugins([]rule.ESLintPluginMetadata{{Prefix: tc.prefix, RuleNames: []string{tc.name}}})
+					catalog, _ = ruleruntime.NewCatalog().ForESLintPlugins([]ruleruntime.ESLintPluginMetadata{{Prefix: tc.prefix, RuleNames: []string{tc.name}}})
 				}
 				cfg := RslintConfig{
 					{Plugins: []string{tc.prefix}},

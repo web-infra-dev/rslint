@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/web-infra-dev/rslint/internal/rule"
+	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -177,7 +178,7 @@ func TestNoUnpublishedRequireSchema(t *testing.T) {
 		map[string]any{"tryExtensions": []any{"js"}},
 		map[string]any{"unknown": true},
 	} {
-		if err := NoUnpublishedRequireRule.Schema.Validate([]any{options}); err == nil {
+		if err := ruleschema.Validate(NoUnpublishedRequireRule.Schema, []any{options}); err == nil {
 			t.Fatalf("expected invalid options: %#v", options)
 		}
 	}

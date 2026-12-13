@@ -1,24 +1,16 @@
-package rule
+package ruleruntime
 
 import (
 	"strings"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/web-infra-dev/rslint/internal/rule"
 )
 
 // inlineExportedKeywords lists the directive keyword that introduces an
 // `/* exported */` comment.
 var inlineExportedKeywords = []string{"exported"}
-
-// InlineExported describes one name declared by `/* exported */` comments.
-// NameRanges contains one exact name range per comment that lists the name, in
-// source order. Repeating a name within one comment still contributes only its
-// first range, matching ESLint's comment metadata.
-type InlineExported struct {
-	Name       string
-	NameRanges []core.TextRange
-}
 
 type inlineExportedName struct {
 	name      string
@@ -36,7 +28,7 @@ type inlineExportedName struct {
 // commas, and each entry is trimmed and unwrapped of one matching layer of
 // single or double quotes, mirroring @eslint/plugin-kit's parseListConfig; a
 // trailing ` -- justification ` is dropped before the list is read.
-func ParseInlineExported(sourceFile *ast.SourceFile, comments *CommentStore) (map[string]bool, []InlineExported) {
+func ParseInlineExported(sourceFile *ast.SourceFile, comments *rule.CommentStore) (map[string]bool, []rule.InlineExported) {
 	if sourceFile == nil || sourceFile.Text() == "" || !mayContainDirective(sourceFile.Text(), inlineExportedKeywords) {
 		return nil, nil
 	}
@@ -46,7 +38,7 @@ func ParseInlineExported(sourceFile *ast.SourceFile, comments *CommentStore) (ma
 	if len(sourceComments) == 0 {
 		return nil, nil
 	}
-	var exported []InlineExported
+	var exported []rule.InlineExported
 	var entryIndexes map[string]int
 
 	for _, comment := range sourceComments {
@@ -72,7 +64,7 @@ func ParseInlineExported(sourceFile *ast.SourceFile, comments *CommentStore) (ma
 				continue
 			}
 			entryIndexes[entry.name] = len(exported)
-			exported = append(exported, InlineExported{
+			exported = append(exported, rule.InlineExported{
 				Name:       entry.name,
 				NameRanges: []core.TextRange{entry.nameRange},
 			})

@@ -11,6 +11,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/react/rules/fixtures"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
@@ -102,12 +103,12 @@ func TestJsxCurlyBracePresenceEditDemand(t *testing.T) {
 			run := func(demand rule.EditDemand) rule.RuleDiagnostic {
 				t.Helper()
 
-				comments := rule.NewCommentStore(sourceFile)
+				comments := ruleruntime.NewCommentStore(sourceFile)
 				var diagnostics []rule.RuleDiagnostic
 				ctx := rule.RuleContext{
 					SourceFile:     sourceFile,
 					Comments:       comments,
-					DisableManager: rule.NewDisableManager(sourceFile, comments),
+					DisableManager: ruleruntime.NewDisableManager(sourceFile, comments),
 				}.WithDiagnosticConsumer(JsxCurlyBracePresenceRule.Name, rule.SeverityError, rule.DiagnosticConsumer{
 					Demand: demand,
 					Report: func(diagnostic rule.RuleDiagnostic) {

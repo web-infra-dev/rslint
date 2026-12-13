@@ -338,6 +338,9 @@ func parseImportMetaRstestChain(node *ast.Node) (*ast.Node, []rstestChainPart, b
 // its binder scope walk still resolves every local import and declaration
 // needed to distinguish Rstest APIs from foreign and shadowing bindings.
 func resolveRstestRootSymbol(ctx rule.RuleContext, root *ast.Node) *ast.Symbol {
+	if ctx.Refs == nil {
+		return nil
+	}
 	return ctx.Refs.Resolve(root)
 }
 

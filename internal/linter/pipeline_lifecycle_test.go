@@ -336,7 +336,7 @@ func TestConcurrentPipelineJoinsNativeShardsBeforeReleaseOnPanic(t *testing.T) {
 		case strings.HasSuffix(ctx.SourceFile.FileName().AsString(), "/file-128.ts"):
 			close(waitStarted)
 			<-resume
-			if !ctx.Program().IsValid() || ctx.SourceFile.Text() != "const value = 1;" {
+			if !program.FromContext(&ctx).IsValid() || ctx.SourceFile.Text() != "const value = 1;" {
 				t.Error("sibling shard lost its source generation")
 			}
 			ctx.ReportRange(core.NewTextRange(0, 5), rule.RuleMessage{Description: "sibling still reporting"})
@@ -412,7 +412,7 @@ func TestPipelineSharedCompilerRemainsValidUntilLastProjectCompletes(t *testing.
 					if strings.HasSuffix(ctx.SourceFile.FileName().AsString(), "/second.ts") {
 						close(blocked)
 						<-resume
-						if !ctx.Program().IsValid() || len(ctx.Program().SourceFiles()) != 2 || ctx.TypeChecker == nil {
+						if !program.FromContext(&ctx).IsValid() || len(program.FromContext(&ctx).SourceFiles()) != 2 || ctx.TypeChecker == nil {
 							t.Error("ending the first task invalidated the shared compiler generation")
 						}
 					}

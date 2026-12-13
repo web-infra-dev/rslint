@@ -13,6 +13,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	import_utils "github.com/web-infra-dev/rslint/internal/plugins/import/utils"
 	"github.com/web-infra-dev/rslint/internal/plugins/node/nodeutil"
+	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
@@ -42,8 +43,8 @@ var NoAbsolutePathRule = rule.Rule{
 			}, func() []rule.RuleFix {
 				if fromParts == nil {
 					cwd = ctx.ProcessCurrentDirectory()
-					if cwd == "" && ctx.Program().IsValid() {
-						cwd = ctx.Program().CurrentDirectory()
+					if cwd == "" && program.FromContext(&ctx).IsValid() {
+						cwd = program.FromContext(&ctx).CurrentDirectory()
 					}
 					// Node's path.posix resolves relative inputs against the cwd
 					// without its Windows drive prefix.

@@ -10,6 +10,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/binder"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
+	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"golang.org/x/text/cases"
@@ -87,7 +88,7 @@ func run(ctx rule.RuleContext, _ []any) rule.RuleListeners {
 	}
 
 	options := &core.CompilerOptions{}
-	if sourceProgram := ctx.Program(); sourceProgram != nil {
+	if sourceProgram := program.FromContext(&ctx); sourceProgram != nil {
 		options = sourceProgram.Options()
 	}
 	resolver := binder.NameResolver{CompilerOptions: options}

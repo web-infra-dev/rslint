@@ -86,7 +86,7 @@ export const ECMASCRIPT_GLOBALS: readonly (readonly [string, number])[] = [
 
 /**
  * CommonJS language globals seeded for `sourceType: 'commonjs'` files
- * (matching ESLint v10 and Go's `internal/rule/language_defaults.go`).
+ * (matching ESLint v10 and Go's `internal/rule/globals.go`).
  * Checked for drift by `builtin-globals.test.ts`.
  */
 export const COMMONJS_GLOBALS: readonly (readonly [

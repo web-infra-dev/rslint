@@ -12,6 +12,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_unicode_code_point_escapes"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -102,9 +103,9 @@ func TestPreferUnicodeCodePointEscapesExtras(t *testing.T) {
 
 func lintEscapesSource(code string, demand rule.EditDemand) []rule.RuleDiagnostic {
 	source := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/test.js", PathKey: "/test.js"}, code, core.ScriptKindJS)
-	comments := rule.NewCommentStore(source)
+	comments := ruleruntime.NewCommentStore(source)
 	var diagnostics []rule.RuleDiagnostic
-	ctx := (rule.RuleContext{SourceFile: source, Comments: comments, DisableManager: rule.NewDisableManager(source, comments)}).WithDiagnosticConsumer(
+	ctx := (rule.RuleContext{SourceFile: source, Comments: comments, DisableManager: ruleruntime.NewDisableManager(source, comments)}).WithDiagnosticConsumer(
 		prefer_unicode_code_point_escapes.PreferUnicodeCodePointEscapesRule.Name,
 		rule.SeverityError,
 		rule.DiagnosticConsumer{Demand: demand, Report: func(d rule.RuleDiagnostic) { diagnostics = append(diagnostics, d) }},

@@ -15,6 +15,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
+	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
@@ -82,7 +83,7 @@ var NameReplacementsRule = rule.Rule{
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
 		var opts options
 		if encoded, err := json.Marshal(rawOptions); err == nil {
-			opts = rule.CachedByProgram(ctx, preparedOptionsCacheKey{encoded: string(encoded)}, func() options {
+			opts = program.CachedByProgram(ctx, preparedOptionsCacheKey{encoded: string(encoded)}, func() options {
 				return parseOptions(rawOptions)
 			})
 		} else {

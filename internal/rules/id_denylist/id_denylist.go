@@ -9,6 +9,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/typeglobals"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/scope"
 )
@@ -392,7 +393,7 @@ func isReferenceToGlobalVariable(ctx rule.RuleContext, node *ast.Node) bool {
 	// Keep the exemption space-sensitive: `Record` is external in a type, but
 	// the same spelling in a value expression remains authored code.
 	return referenceSpace.IncludesType() &&
-		rule.IsDefaultTypeScriptTypeGlobal(name)
+		typeglobals.IsDefaultTypeScriptTypeGlobal(name)
 }
 
 // isVariableReference reports whether node occupies a position that upstream's

@@ -7,6 +7,7 @@ import (
 
 	"github.com/web-infra-dev/rslint/internal/plugins/node/rules/handle_callback_err"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -170,7 +171,7 @@ func TestHandleCallbackErrOptions(t *testing.T) {
 		{name: "extra option", options: []any{"err", "error"}, wantErr: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			err := handle_callback_err.HandleCallbackErrRule.Schema.Validate(tc.options)
+			err := ruleschema.Validate(handle_callback_err.HandleCallbackErrRule.Schema, tc.options)
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("Validate(%#v) = %v; want error: %v", tc.options, err, tc.wantErr)
 			}

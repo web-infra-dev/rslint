@@ -10,6 +10,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -344,18 +345,18 @@ func TestArrayTypeSyntaxAndScopes(t *testing.T) {
 func TestArrayTypeOptions(t *testing.T) {
 	for _, option := range []string{"array", "array-simple", "generic"} {
 		for _, readonly := range []string{"array", "array-simple", "generic"} {
-			if err := ArrayTypeRule.Schema.Validate([]any{map[string]any{"default": option, "readonly": readonly}}); err != nil {
+			if err := ruleschema.Validate(ArrayTypeRule.Schema, []any{map[string]any{"default": option, "readonly": readonly}}); err != nil {
 				t.Fatal(err)
 			}
 		}
 	}
 	for _, options := range [][]any{nil, {map[string]any{}}, {map[string]any{"readonly": "generic"}}} {
-		if err := ArrayTypeRule.Schema.Validate(options); err != nil {
+		if err := ruleschema.Validate(ArrayTypeRule.Schema, options); err != nil {
 			t.Fatal(err)
 		}
 	}
 	for _, options := range [][]any{{map[string]any{"default": nil}}, {map[string]any{"readonly": "other"}}, {map[string]any{"extra": true}}, {map[string]any{}, map[string]any{}}} {
-		if err := ArrayTypeRule.Schema.Validate(options); err == nil {
+		if err := ruleschema.Validate(ArrayTypeRule.Schema, options); err == nil {
 			t.Errorf("expected invalid options: %#v", options)
 		}
 	}

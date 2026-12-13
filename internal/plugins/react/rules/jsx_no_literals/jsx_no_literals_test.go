@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/web-infra-dev/rslint/internal/plugins/react/rules/fixtures"
+	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -1815,11 +1816,11 @@ func TestJsxNoLiteralsSchema(t *testing.T) {
 			"Trans": map[string]any{"allowElement": true, "restrictedAttributes": []any{"title"}},
 		},
 	}}
-	if err := JsxNoLiteralsRule.Schema.Validate(valid); err != nil {
+	if err := ruleschema.Validate(JsxNoLiteralsRule.Schema, valid); err != nil {
 		t.Errorf("expected rslint's own options to pass schema validation, got: %v", err)
 	}
 	invalid := []any{map[string]any{"restrictedAttribute": []any{"className"}}}
-	if err := JsxNoLiteralsRule.Schema.Validate(invalid); err == nil {
+	if err := ruleschema.Validate(JsxNoLiteralsRule.Schema, invalid); err == nil {
 		t.Error("expected an unknown option name to fail schema validation")
 	}
 }

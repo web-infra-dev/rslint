@@ -6,6 +6,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
+	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
@@ -164,7 +165,7 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 	jsxSites := []*ast.Node{}
 	jsxFragmentSites := []*ast.Node{}
 	guardDecoratorMetadata := false
-	if program := ctx.Program(); program != nil && program.Options() != nil {
+	if program := lintprogram.FromContext(&ctx); program != nil && program.Options() != nil {
 		compilerOptions := program.Options()
 		guardDecoratorMetadata = compilerOptions.ExperimentalDecorators.IsTrue() && compilerOptions.EmitDecoratorMetadata.IsTrue()
 	}

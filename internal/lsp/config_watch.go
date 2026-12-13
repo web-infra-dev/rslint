@@ -16,7 +16,7 @@ import (
 
 	"github.com/web-infra-dev/rslint/internal/config"
 	"github.com/web-infra-dev/rslint/internal/config/discovery"
-	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 )
 
 const gitignoreWatcherID project.WatcherID = "rslint-gitignore-policy"
@@ -191,7 +191,7 @@ func (s *Server) invalidateLintProjectCaches() {
 func validateRuleOptionsForConfig(
 	entries config.RslintConfig,
 	configDirectory string,
-	catalog *rule.Catalog,
+	catalog *ruleruntime.Catalog,
 ) (config.RslintConfig, error) {
 	normalized, optionsErrs := config.ValidateRuleOptions(entries, catalog)
 	if len(optionsErrs) == 0 {

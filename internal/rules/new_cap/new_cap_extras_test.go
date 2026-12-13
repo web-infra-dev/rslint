@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -185,11 +186,11 @@ func TestGetCapLongNameAllocation(t *testing.T) {
 func TestNewCapPatternSchema(t *testing.T) {
 	for _, key := range []string{"newIsCapExceptionPattern", "capIsNewExceptionPattern"} {
 		invalid := []any{map[string]any{key: "("}}
-		if err := NewCapRule.Schema.Validate(invalid); err == nil {
+		if err := ruleschema.Validate(NewCapRule.Schema, invalid); err == nil {
 			t.Errorf("expected invalid %s regexp to fail schema validation", key)
 		}
 		valid := []any{map[string]any{key: "(?<=namespace\\.)Factory$"}}
-		if err := NewCapRule.Schema.Validate(valid); err != nil {
+		if err := ruleschema.Validate(NewCapRule.Schema, valid); err != nil {
 			t.Errorf("expected ECMAScript lookbehind in %s to validate: %v", key, err)
 		}
 	}

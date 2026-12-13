@@ -9,6 +9,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
@@ -98,7 +99,7 @@ func NewRule(config Config) rule.Rule {
 		Schema:           rule.EmptyArraySchema,
 		RequiresTypeInfo: true,
 		Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-			compilerOptions := ctx.Program().Options()
+			compilerOptions := program.FromContext(&ctx).Options()
 			if !utils.IsStrictCompilerOptionEnabled(compilerOptions, compilerOptions.StrictNullChecks) {
 				ctx.ReportRange(core.NewTextRange(0, 0), noStrictNullCheckMessage())
 			}

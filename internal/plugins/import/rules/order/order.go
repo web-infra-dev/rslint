@@ -571,7 +571,7 @@ func newImportClassifier(ctx rule.RuleContext) *importClassifier {
 		explicitResolver: import_utils.HasExplicitResolverSettings(ctx.Settings),
 		caseSensitive:    true,
 	}
-	if sourceProgram := ctx.Program(); sourceProgram != nil && sourceProgram.IsValid() && sourceProgram.FS() != nil {
+	if sourceProgram := program.FromContext(&ctx); sourceProgram != nil && sourceProgram.IsValid() && sourceProgram.FS() != nil {
 		classifier.caseSensitive = sourceProgram.FS().CaseSensitivity().IsCaseSensitive()
 		classifier.canResolve = ctx.SourceFile != nil && sourceProgram.OwnsSourceFile(ctx.SourceFile)
 	}
@@ -616,7 +616,7 @@ func (classifier *importClassifier) classify(name string, specifier *ast.Node) s
 		return "external"
 	}
 	if resolvedPath != "" {
-		if sourceProgram := classifier.ctx.Program(); sourceProgram != nil && isExternalLookingName(name) &&
+		if sourceProgram := program.FromContext(&classifier.ctx); sourceProgram != nil && isExternalLookingName(name) &&
 			classifier.settings.IsExternalModuleInFolder(
 				sourceProgram,
 				packagePath,
@@ -733,7 +733,7 @@ func (classifier *importClassifier) contextPackagePath() string {
 	if classifier.ctx.SourceFile != nil {
 		start = tspath.GetDirectoryPath(classifier.ctx.SourceFile.FileName().AsString())
 	}
-	if sourceProgram := classifier.ctx.Program(); sourceProgram != nil && start != "" {
+	if sourceProgram := program.FromContext(&classifier.ctx); sourceProgram != nil && start != "" {
 		if packageDir := sourceProgram.NearestPackageJSONDirectory(start); packageDir != "" {
 			classifier.packagePath = tspath.NormalizePath(packageDir)
 			return classifier.packagePath
@@ -743,7 +743,7 @@ func (classifier *importClassifier) contextPackagePath() string {
 		classifier.packagePath = tspath.NormalizePath(cwd)
 		return classifier.packagePath
 	}
-	if sourceProgram := classifier.ctx.Program(); sourceProgram != nil && sourceProgram.CurrentDirectory() != "" {
+	if sourceProgram := program.FromContext(&classifier.ctx); sourceProgram != nil && sourceProgram.CurrentDirectory() != "" {
 		classifier.packagePath = tspath.NormalizePath(sourceProgram.CurrentDirectory())
 		return classifier.packagePath
 	}

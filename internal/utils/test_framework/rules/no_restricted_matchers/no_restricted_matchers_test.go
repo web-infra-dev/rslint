@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/web-infra-dev/rslint/internal/rule"
+	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 )
 
 func TestNewRuleDoesNotPrepareWithoutRestrictions(t *testing.T) {
@@ -34,7 +35,7 @@ func TestNewRuleSchema(t *testing.T) {
 		{map[string]any{"toBe": nil, "not.toEqual": "Use another matcher"}},
 	}
 	for _, options := range valid {
-		if err := r.Schema.Validate(options); err != nil {
+		if err := ruleschema.Validate(r.Schema, options); err != nil {
 			t.Errorf("Schema.Validate(%#v) returned %v", options, err)
 		}
 	}
@@ -45,7 +46,7 @@ func TestNewRuleSchema(t *testing.T) {
 		{map[string]any{}, map[string]any{}},
 	}
 	for _, options := range invalid {
-		if err := r.Schema.Validate(options); err == nil {
+		if err := ruleschema.Validate(r.Schema, options); err == nil {
 			t.Errorf("Schema.Validate(%#v) unexpectedly succeeded", options)
 		}
 	}

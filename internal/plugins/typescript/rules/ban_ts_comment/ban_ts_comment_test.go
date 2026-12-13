@@ -10,6 +10,8 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
+	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -614,12 +616,12 @@ func TestBanTsCommentSuggestionDemand(t *testing.T) {
 
 	run := func(demand rule.EditDemand) rule.RuleDiagnostic {
 		t.Helper()
-		comments := rule.NewCommentStore(sourceFile)
+		comments := ruleruntime.NewCommentStore(sourceFile)
 		var diagnostics []rule.RuleDiagnostic
 		ctx := rule.RuleContext{
 			SourceFile:     sourceFile,
 			Comments:       comments,
-			DisableManager: rule.NewDisableManager(sourceFile, comments),
+			DisableManager: ruleruntime.NewDisableManager(sourceFile, comments),
 		}.WithDiagnosticConsumer(BanTsCommentRule.Name, rule.SeverityError, rule.DiagnosticConsumer{
 			Demand: demand,
 			Report: func(diagnostic rule.RuleDiagnostic) {
@@ -674,13 +676,13 @@ func TestBanTsCommentDescriptionFormatSchema(t *testing.T) {
 	invalid := []any{map[string]any{
 		"ts-ignore": map[string]any{"descriptionFormat": "("},
 	}}
-	if err := BanTsCommentRule.Schema.Validate(invalid); err == nil {
+	if err := ruleschema.Validate(BanTsCommentRule.Schema, invalid); err == nil {
 		t.Error("expected an invalid descriptionFormat regex to fail schema validation")
 	}
 	valid := []any{map[string]any{
 		"ts-ignore": map[string]any{"descriptionFormat": "^: TS\\d+ because .+$"},
 	}}
-	if err := BanTsCommentRule.Schema.Validate(valid); err != nil {
+	if err := ruleschema.Validate(BanTsCommentRule.Schema, valid); err != nil {
 		t.Errorf("expected a valid descriptionFormat regex to pass schema validation, got: %v", err)
 	}
 }

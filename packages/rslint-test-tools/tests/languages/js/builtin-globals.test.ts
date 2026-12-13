@@ -358,11 +358,11 @@ describe('edition-aware ECMAScript global data', () => {
     ).toBe(false);
   });
 
-  test('COMMONJS_GLOBALS matches internal/rule/language_defaults.go and seeds sourceType: commonjs without polluting languageOptions', () => {
+  test('COMMONJS_GLOBALS matches internal/rule/globals.go and seeds sourceType: commonjs without polluting languageOptions', () => {
     const testDirectory = path.dirname(fileURLToPath(import.meta.url));
     const sourcePath = path.resolve(
       testDirectory,
-      '../../../../../internal/rule/language_defaults.go',
+      '../../../../../internal/rule/globals.go',
     );
     const source = fs.readFileSync(sourcePath, 'utf8').replaceAll('\r\n', '\n');
     const decl = 'var languageGlobalCatalog = []languageGlobal{';
@@ -377,7 +377,7 @@ describe('edition-aware ECMAScript global data', () => {
       .filter((line) => line.length > 0 && !line.startsWith('//'))
       .map((line) => {
         const match = line.match(
-          /^\{name:\s*"([^"]+)",\s*access:\s*utils\.GlobalAccess(Readonly|Writable)\},$/,
+          /^\{name:\s*"([^"]+)",\s*access:\s*GlobalAccess(Readonly|Writable)\},$/,
         );
         expect(match).not.toBeNull();
         return [match?.[1], match?.[2].toLowerCase()];

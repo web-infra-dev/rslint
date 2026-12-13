@@ -11,6 +11,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -68,7 +69,7 @@ func TestPreferNodeProtocolEditDemand(t *testing.T) {
 
 func TestPreferNodeProtocolSchema(t *testing.T) {
 	for _, options := range [][]any{{true}, {"16"}, {map[string]any{"version": 16}}, {map[string]any{"unknown": true}}, {map[string]any{}, map[string]any{}}} {
-		if err := prefer_node_protocol.PreferNodeProtocolRule.Schema.Validate(options); err == nil {
+		if err := ruleschema.Validate(prefer_node_protocol.PreferNodeProtocolRule.Schema, options); err == nil {
 			t.Errorf("accepted invalid options: %#v", options)
 		}
 	}

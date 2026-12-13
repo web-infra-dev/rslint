@@ -10,6 +10,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/unicornutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/typeglobals"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
 	esregexp "github.com/web-infra-dev/rslint/internal/utils/ecmascript/regexp"
@@ -312,7 +313,7 @@ func availableName(ctx rule.RuleContext, identifier *ast.Node, references []*ast
 		) {
 			available = false
 		}
-		if available && !ast.IsInJSFile(identifier) && rule.IsDefaultTypeScriptTypeGlobal(candidate) {
+		if available && !ast.IsInJSFile(identifier) && typeglobals.IsDefaultTypeScriptTypeGlobal(candidate) {
 			available = false
 		}
 		if available && candidate == "arguments" {

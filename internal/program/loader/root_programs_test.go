@@ -211,7 +211,7 @@ func TestRootProgramSupportsCrossFileImportRules(t *testing.T) {
 					Name:     no_cycle.NoCycleRule.Name,
 					Severity: rule.SeverityError,
 					Run: func(ctx rule.RuleContext) rule.RuleListeners {
-						if !ctx.Program().IsValid() || ctx.Program().CanProvideTypeChecker(ctx.SourceFile) {
+						if !lintprogram.FromContext(&ctx).IsValid() || lintprogram.FromContext(&ctx).CanProvideTypeChecker(ctx.SourceFile) {
 							t.Fatal("source-only import rule received the wrong Program capabilities")
 						}
 						return no_cycle.NoCycleRule.Run(ctx, nil)

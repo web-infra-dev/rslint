@@ -8,6 +8,8 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/react/rules/fixtures"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
+	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"gotest.tools/v3/assert"
 )
@@ -72,9 +74,9 @@ func TestJsxNewlineEditDemand(t *testing.T) {
 	} {
 		for _, demand := range []rule.EditDemand{rule.EditDemandNone, rule.EditDemandAutofix, rule.EditDemandSuggestion, rule.EditDemandAll} {
 			sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/demand.tsx", PathKey: "/demand.tsx"}, test.code, core.ScriptKindTSX)
-			comments := rule.NewCommentStore(sourceFile)
+			comments := ruleruntime.NewCommentStore(sourceFile)
 			var diagnostics []rule.RuleDiagnostic
-			ctx := rule.RuleContext{SourceFile: sourceFile, Comments: comments, DisableManager: rule.NewDisableManager(sourceFile, comments)}.WithDiagnosticConsumer("react/jsx-newline", rule.SeverityError, rule.DiagnosticConsumer{
+			ctx := rule.RuleContext{SourceFile: sourceFile, Comments: comments, DisableManager: ruleruntime.NewDisableManager(sourceFile, comments)}.WithDiagnosticConsumer("react/jsx-newline", rule.SeverityError, rule.DiagnosticConsumer{
 				Demand: demand,
 				Report: func(diagnostic rule.RuleDiagnostic) { diagnostics = append(diagnostics, diagnostic) },
 			})
@@ -105,7 +107,7 @@ func TestJsxNewlineSchema(t *testing.T) {
 		{map[string]any{"allowMultilines": true}},
 		{map[string]any{"prevent": false, "allowMultilines": true}},
 	} {
-		assert.Assert(t, JsxNewlineRule.Schema.Validate(options) != nil, "options must be rejected: %#v", options)
+		assert.Assert(t, ruleschema.Validate(JsxNewlineRule.Schema, options) != nil, "options must be rejected: %#v", options)
 	}
 }
 
