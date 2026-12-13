@@ -640,4 +640,55 @@ describe('ConfigModuleHost', () => {
       await cleanupTempDir(root);
     }
   });
+
+  test('hasEffectivePlugins detects plugin candidates and prepare-free activation avoids a second source read', async () => {
+    const root = createTempDir();
+    const nativeOnly = candidate(root, 'native');
+    const withPlugins = candidate(root, 'plugins');
+    let readCount = 0;
+    const host = new ConfigModuleHost({
+      loadCached: async (configPath) => {
+        if (configPath === withPlugins.configPath) {
+          return [{ plugins: { p: { rules: { r: {} } } } }];
+        }
+        return [{ rules: { 'no-console': 'error' } }];
+      },
+      readSource: async (configPath) => {
+        readCount++;
+        return fs.promises.readFile(configPath);
+      },
+    });
+
+    try {
+      await host.loadConfigs(
+        request('tx-fast-native', [nativeOnly, withPlugins]),
+      );
+      expect(host.hasEffectivePlugins('tx-fast-native', ['native'])).toBe(
+        false,
+      );
+      expect(host.hasEffectivePlugins('tx-fast-native', ['plugins'])).toBe(
+        true,
+      );
+      expect(
+        host.hasEffectivePlugins('tx-fast-native', ['native', 'plugins']),
+      ).toBe(true);
+      expect(host.hasEffectivePlugins('unknown-tx', ['native'])).toBe(false);
+
+      const readsBefore = readCount;
+      const response = await host.activateConfigs({
+        protocolVersion: CONFIG_DISCOVERY_PROTOCOL_VERSION,
+        transactionId: 'tx-fast-native',
+        effectiveConfigIds: ['native'],
+      });
+      // Without a prepare callback, activation verifies fingerprints once.
+      expect(readCount - readsBefore).toBe(1);
+      expect(response).toEqual({
+        transactionId: 'tx-fast-native',
+        eslintPluginEntries: [],
+      });
+    } finally {
+      host.deleteSession('tx-fast-native');
+      await cleanupTempDir(root);
+    }
+  });
 });

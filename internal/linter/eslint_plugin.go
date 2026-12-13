@@ -9,12 +9,14 @@ import (
 	"fmt"
 	"runtime"
 	"slices"
-	"sort"
+	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/web-infra-dev/rslint/internal/languages/js/estree"
+	"github.com/web-infra-dev/rslint/internal/linter/sysmem"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/utils"
@@ -211,6 +213,12 @@ type EslintPluginFileInput struct {
 	// Rules are the plugin rules (IsEslintPluginRule) configured for this
 	// file, carrying Name / Options / Severity.
 	Rules []rule.ConfiguredRule
+
+	wireRules      []rule.ConfiguredRule
+	rulesJSON      string
+	rulesCount     int
+	rulesJSONInit  bool
+	rulesJSONValid bool
 }
 
 // buildEslintPluginFileInput adds file-specific defaults and routing to an
@@ -223,6 +231,7 @@ func buildEslintPluginFileInput(filePath, configKey string, rules *preparedRuleS
 	}
 	effectiveLanguageOptions["ecmaVersion"] = normalizedLanguageOptions.EffectiveECMAVersion()
 	effectiveLanguageOptions["sourceType"] = normalizedLanguageOptions.EffectiveSourceType()
+	wireRules, rulesJSON, rulesOK := rules.preparePluginBatch()
 	return EslintPluginFileInput{
 		Path:            filePath,
 		Text:            text,
@@ -231,6 +240,11 @@ func buildEslintPluginFileInput(filePath, configKey string, rules *preparedRuleS
 		LanguageOptions: effectiveLanguageOptions,
 		Settings:        settings,
 		Rules:           rules.plugins,
+		wireRules:       wireRules,
+		rulesJSON:       rulesJSON,
+		rulesCount:      len(rules.plugins),
+		rulesJSONInit:   true,
+		rulesJSONValid:  rulesOK,
 	}
 }
 
@@ -411,13 +425,28 @@ func dispatchEslintPluginRules(
 // Program units share both admission and reusable buffers; splitting loading
 // must never multiply ESTree capacity or Node requests.
 type pluginDispatchResources struct {
-	slots    chan struct{}
-	builders chan *pluginProjectionBuffers
+	singleThreaded bool
+	initOnce       sync.Once
+	slots          chan struct{}
+	builders       chan *pluginProjectionBuffers
 }
 
 func newPluginDispatchResources() *pluginDispatchResources {
-	limit := dispatchConcurrency()
-	return &pluginDispatchResources{slots: make(chan struct{}, limit), builders: make(chan *pluginProjectionBuffers, limit)}
+	return &pluginDispatchResources{}
+}
+
+func (resources *pluginDispatchResources) ensureInit() {
+	resources.initOnce.Do(func() {
+		if resources.slots != nil {
+			return
+		}
+		limit := 2
+		if !resources.singleThreaded {
+			limit = dispatchConcurrency()
+		}
+		resources.slots = make(chan struct{}, limit)
+		resources.builders = make(chan *pluginProjectionBuffers, limit)
+	})
 }
 
 func releasePluginInputSliceSources(files []EslintPluginFileInput, onSourcesReleased func([]*ast.SourceFile)) {
@@ -467,6 +496,7 @@ func (resources *pluginDispatchResources) dispatchWithSourceRelease(
 		releasePluginInputSliceSources(files, onSourcesReleased)
 		return nil, nil
 	}
+	resources.ensureInit()
 
 	type scheduledPluginFile struct {
 		input EslintPluginFileInput
@@ -1074,23 +1104,39 @@ func recoverPluginDispatchPanic(err *error) {
 	}
 }
 
-// dispatchConcurrency bounds how many plugin-lint batches are dispatched
-// concurrently. The Node worker pool defaults to up to 6 workers (capped at the
-// core count; see worker-pool.ts), so to keep it saturated the in-flight batch
-// count must at least match that worker count; a 1-batch buffer on top lets a
-// freed worker pick up the next batch's tasks from the shared queue without
-// idling during the Go↔Node round trip between batches. Capping it keeps a
-// heavily fragmented file set from dispatching every batch's reverse request at
-// once — Each bounded file window is one batch. Byte-heavy windows may make
-// smaller sequential requests while retaining this same concurrency slot.
-func dispatchConcurrency() int {
-	const poolWorkers = 6 // mirrors the default Node worker pool cap (worker-pool.ts)
+const pluginWorkerMemoryBudgetBytes = 2 * gib // 2 GiB per V8 worker isolate (mirrors worker-pool.ts)
+
+func computeDispatchConcurrency(gomaxprocs int, limit sysmem.MemoryLimit) int {
 	const roundTripBuffer = 1
-	n := max(1, runtime.GOMAXPROCS(0))
-	if n > poolWorkers {
-		n = poolWorkers
+	cpuCap := max(1, gomaxprocs)
+	poolWorkers := (cpuCap + 2) / 3
+	if limit.UnresolvedConstraint {
+		poolWorkers = 1
+	} else if limit.Known && limit.Bytes > 0 {
+		memWorkers := max(1, int(min(uint64(poolWorkers), limit.Bytes/pluginWorkerMemoryBudgetBytes)))
+		poolWorkers = min(poolWorkers, memWorkers)
 	}
-	return n + roundTripBuffer
+	// Never throttle in-flight plugin dispatches below the active Program
+	// admission ceiling; otherwise downgraded typed-plugin subprojects could queue
+	// behind the Go dispatch semaphore instead of entering the Node pool.
+	_, maxPrograms := computeProgramSchedulingLimits(limit, cpuCap)
+	poolWorkers = max(poolWorkers, maxPrograms)
+	return poolWorkers + roundTripBuffer
+}
+
+// dispatchConcurrency bounds how many plugin-lint batches are dispatched
+// concurrently. The Node worker pool defaults to ceil(CPU / 3) intersected with
+// a 2 GiB per-worker memory ceiling (see worker-pool.ts), floored at the active
+// Program admission limit so typed-plugin subprojects never stall behind Go's
+// semaphore, plus a 1-batch round-trip buffer. Each bounded file window is one
+// batch; byte-heavy windows may make smaller sequential requests while
+// retaining this same concurrency slot.
+func dispatchConcurrency() int {
+	gomaxprocs := runtime.GOMAXPROCS(0)
+	if gomaxprocs <= 1 {
+		return 2
+	}
+	return computeDispatchConcurrency(gomaxprocs, hostMemoryLimit())
 }
 
 type eslintPluginGroup struct {
@@ -1106,10 +1152,28 @@ type eslintPluginGroup struct {
 // configuring the same rule at different severities produce a byte-identical
 // request and SHOULD share a batch rather than needlessly fragment the pool.
 func groupEslintPluginFiles(files []EslintPluginFileInput) []eslintPluginGroup {
+	if len(files) == 0 {
+		return nil
+	}
 	index := make(map[string]int)
 	var groups []eslintPluginGroup
+	var lastConfigKey, lastCwd, lastRulesJSON, lastKey string
+	hasLast := false
 	for _, f := range files {
-		key := eslintPluginBatchKey(f)
+		var key string
+		if hasLast && f.rulesJSONInit && f.rulesJSONValid && len(f.Rules) == f.rulesCount &&
+			f.ConfigKey == lastConfigKey && f.Cwd == lastCwd && f.rulesJSON == lastRulesJSON {
+			key = lastKey
+		} else {
+			key = eslintPluginBatchKey(f)
+			if f.rulesJSONInit && f.rulesJSONValid && len(f.Rules) == f.rulesCount {
+				lastConfigKey = f.ConfigKey
+				lastCwd = f.Cwd
+				lastRulesJSON = f.rulesJSON
+				lastKey = key
+				hasLast = true
+			}
+		}
 		i, ok := index[key]
 		if !ok {
 			i = len(groups)
@@ -1121,32 +1185,60 @@ func groupEslintPluginFiles(files []EslintPluginFileInput) []eslintPluginGroup {
 	return groups
 }
 
-func eslintPluginBatchKey(f EslintPluginFileInput) string {
-	type sigRule struct {
-		Name    string `json:"name"`
-		Options []any  `json:"options"`
+type eslintPluginSigRule struct {
+	Name    string `json:"name"`
+	Options []any  `json:"options"`
+}
+
+func marshalEslintPluginRulesJSON(rules []rule.ConfiguredRule) (string, bool) {
+	if len(rules) == 0 {
+		return "[]", true
 	}
-	sig := make([]sigRule, 0, len(f.Rules))
-	for _, r := range f.Rules {
-		sig = append(sig, sigRule{Name: r.Name, Options: r.Options})
+	sig := make([]eslintPluginSigRule, len(rules))
+	for i, r := range rules {
+		sig[i] = eslintPluginSigRule{Name: r.Name, Options: r.Options}
 	}
-	sort.Slice(sig, func(i, j int) bool { return sig[i].Name < sig[j].Name })
-	b, err := json.Marshal(struct {
-		ConfigKey string    `json:"configKey"`
-		Cwd       string    `json:"cwd,omitempty"`
-		Rules     []sigRule `json:"rules"`
-	}{f.ConfigKey, f.Cwd, sig})
+	slices.SortFunc(sig, func(a, b eslintPluginSigRule) int {
+		return cmp.Compare(a.Name, b.Name)
+	})
+	b, err := json.Marshal(sig)
 	if err != nil {
+		return "", false
+	}
+	return string(b), true
+}
+
+func eslintPluginBatchKey(f EslintPluginFileInput) string {
+	var rulesJSON string
+	var ok bool
+	if f.rulesJSONInit && len(f.Rules) == f.rulesCount {
+		rulesJSON, ok = f.rulesJSON, f.rulesJSONValid
+	} else {
+		rulesJSON, ok = marshalEslintPluginRulesJSON(f.Rules)
+	}
+	if !ok {
 		// A non-serializable option value would break
 		// the batch key. Fall back to a per-file key so the file lints in its own
 		// batch rather than silently mis-grouping with others.
 		return f.Path
 	}
-	return string(b)
+	var sb strings.Builder
+	sb.Grow(len(f.ConfigKey) + len(f.Cwd) + len(rulesJSON) + 32)
+	sb.WriteString("batch:")
+	sb.WriteString(strconv.Itoa(len(f.ConfigKey)))
+	sb.WriteByte(':')
+	sb.WriteString(f.ConfigKey)
+	sb.WriteByte('|')
+	sb.WriteString(strconv.Itoa(len(f.Cwd)))
+	sb.WriteByte(':')
+	sb.WriteString(f.Cwd)
+	sb.WriteByte('|')
+	sb.WriteString(rulesJSON)
+	return sb.String()
 }
 
 func buildEslintPluginRequest(batch []EslintPluginFileInput, collectFixes bool, suggestionsMode string, collectTiming bool) EslintPluginLintRequest {
-	rules := map[string]EslintPluginRuleConfig{}
+	rules := make(map[string]EslintPluginRuleConfig, len(batch[0].Rules))
 	for _, r := range batch[0].Rules {
 		rules[r.Name] = EslintPluginRuleConfig{Options: r.Options}
 	}

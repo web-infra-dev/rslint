@@ -63,7 +63,7 @@ func executeObservation(
 			}
 		}
 	}()
-	resources := newPluginDispatchResources()
+	resources := &pluginDispatchResources{singleThreaded: plan.SingleThreaded}
 	sourceReadLimit := runtime.GOMAXPROCS(0)
 	if plan.SingleThreaded {
 		sourceReadLimit = 1

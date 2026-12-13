@@ -61,12 +61,16 @@ interface StoredCandidate {
   result: StoredLoadResult;
 }
 
+const EMPTY_PLUGIN_ENTRIES: ReadonlyArray<ConfigModuleEslintPluginEntry> = [];
+
 interface StoredLoadedResult {
   id: string;
   status: 'loaded';
   /** Full normalized snapshot; `cloneWireEntries` drops Node-only `eslintPlugins` at the wire boundary. */
   entriesJSON: string;
   sourceFingerprint: string;
+  hasEslintPlugins: boolean;
+  pluginEntries: ReadonlyArray<ConfigModuleEslintPluginEntry>;
 }
 
 type StoredLoadResult = StoredLoadedResult | FailedConfigModuleResult;
@@ -74,6 +78,7 @@ type StoredLoadResult = StoredLoadedResult | FailedConfigModuleResult;
 interface ConfigModuleSession {
   loadMode: ConfigModuleLoadMode;
   singleThreaded: boolean;
+  pendingLoads: number;
   candidatesById: Map<string, StoredCandidate>;
   idByCandidateKey: Map<string, string>;
   operation: Promise<void>;
@@ -166,6 +171,41 @@ function clonePluginEntries(
   }));
 }
 
+function mergeStoredPluginMeta(
+  stored: ReadonlyArray<{
+    candidate: ConfigModuleCandidate;
+    result: StoredLoadedResult;
+  }>,
+): {
+  eslintPluginEntries: ConfigModuleEslintPluginEntry[];
+  pluginConfigs: ConfigModulePluginDescriptor[];
+} {
+  const byPrefix = new Map<string, string[]>();
+  const pluginConfigs: ConfigModulePluginDescriptor[] = [];
+  for (const { candidate, result } of stored) {
+    if (!result.hasEslintPlugins) continue;
+    for (const { prefix, ruleNames } of result.pluginEntries) {
+      const existing = byPrefix.get(prefix);
+      if (existing) {
+        for (const name of ruleNames) {
+          if (!existing.includes(name)) existing.push(name);
+        }
+      } else {
+        byPrefix.set(prefix, [...ruleNames]);
+      }
+    }
+    pluginConfigs.push({
+      configPath: candidate.configPath,
+      configDirectory: candidate.configDirectory,
+      sourceFingerprint: result.sourceFingerprint,
+    });
+  }
+  const eslintPluginEntries = [...byPrefix.entries()].map(
+    ([prefix, ruleNames]) => ({ prefix, ruleNames }),
+  );
+  return { eslintPluginEntries, pluginConfigs };
+}
+
 function cloneWireEntries(entriesJSON: string): Record<string, unknown>[] {
   const entries = cloneEntries(entriesJSON);
   for (const entry of entries) {
@@ -240,53 +280,58 @@ export class ConfigModuleHost {
       request.loadMode,
       request.singleThreaded === true,
     );
+    session.pendingLoads++;
     return this.#enqueue(session, async () => {
-      assertNotAborted(signal);
-      this.#validateCandidateBatch(session, candidates);
+      try {
+        assertNotAborted(signal);
+        this.#validateCandidateBatch(session, candidates);
 
-      const newCandidates = candidates.filter(
-        ({ id }) => !session.candidatesById.has(id),
-      );
-      let loaded: StoredLoadResult[];
-      if (request.singleThreaded) {
-        loaded = [];
-        for (const candidate of newCandidates) {
-          loaded.push(await this.#loadCandidate(candidate, session.loadMode));
-        }
-      } else {
-        loaded = await Promise.all(
-          newCandidates.map(async (candidate) => {
-            const result = await this.#loadCandidate(
-              candidate,
-              session.loadMode,
-            );
-            return result;
-          }),
+        const newCandidates = candidates.filter(
+          ({ id }) => !session.candidatesById.has(id),
         );
-      }
-      // Module evaluation itself cannot always be interrupted. Do not publish
-      // any of its results into session state after a superseding transaction.
-      assertNotAborted(signal);
-
-      for (let index = 0; index < newCandidates.length; index++) {
-        const candidate = newCandidates[index];
-        const result = loaded[index];
-        session.candidatesById.set(candidate.id, { candidate, result });
-        session.idByCandidateKey.set(candidateKey(candidate), candidate.id);
-      }
-
-      return {
-        transactionId: request.transactionId,
-        results: candidates.map(({ id }) => {
-          const stored = session.candidatesById.get(id);
-          if (!stored) {
-            throw protocolError(
-              `candidate ${JSON.stringify(id)} was not loaded`,
-            );
+        let loaded: StoredLoadResult[];
+        if (request.singleThreaded) {
+          loaded = [];
+          for (const candidate of newCandidates) {
+            loaded.push(await this.#loadCandidate(candidate, session.loadMode));
           }
-          return cloneStoredResult(stored.result);
-        }),
-      };
+        } else {
+          loaded = await Promise.all(
+            newCandidates.map(async (candidate) => {
+              const result = await this.#loadCandidate(
+                candidate,
+                session.loadMode,
+              );
+              return result;
+            }),
+          );
+        }
+        // Module evaluation itself cannot always be interrupted. Do not publish
+        // any of its results into session state after a superseding transaction.
+        assertNotAborted(signal);
+
+        for (let index = 0; index < newCandidates.length; index++) {
+          const candidate = newCandidates[index];
+          const result = loaded[index];
+          session.candidatesById.set(candidate.id, { candidate, result });
+          session.idByCandidateKey.set(candidateKey(candidate), candidate.id);
+        }
+
+        return {
+          transactionId: request.transactionId,
+          results: candidates.map(({ id }) => {
+            const stored = session.candidatesById.get(id);
+            if (!stored) {
+              throw protocolError(
+                `candidate ${JSON.stringify(id)} was not loaded`,
+              );
+            }
+            return cloneStoredResult(stored.result);
+          }),
+        };
+      } finally {
+        session.pendingLoads--;
+      }
     });
   }
 
@@ -299,6 +344,7 @@ export class ConfigModuleHost {
     transactionId: string,
     effectiveConfigIds: readonly string[],
     signal?: AbortSignal,
+    includeEntries = true,
   ): Promise<ConfigModuleActivationPlan> {
     const session = this.#sessions.get(transactionId);
     if (!session) {
@@ -311,21 +357,49 @@ export class ConfigModuleHost {
       const stored = this.#effectiveCandidates(session, effectiveConfigIds);
       await this.#verifyFingerprints(stored, 'load', signal);
 
-      const configs = stored.map(({ candidate, result }) => ({
-        id: candidate.id,
-        configPath: candidate.configPath,
-        configDirectory: candidate.configDirectory,
-        entries: cloneEntries(result.entriesJSON),
-        sourceFingerprint: result.sourceFingerprint,
-      }));
-      const { eslintPluginEntries, pluginConfigs } = collectPluginMeta(configs);
+      const configs = includeEntries
+        ? stored.map(({ candidate, result }) => ({
+            id: candidate.id,
+            configPath: candidate.configPath,
+            configDirectory: candidate.configDirectory,
+            entries: cloneEntries(result.entriesJSON),
+            sourceFingerprint: result.sourceFingerprint,
+          }))
+        : [];
+      const { eslintPluginEntries, pluginConfigs } =
+        mergeStoredPluginMeta(stored);
       return {
         transactionId,
         configs,
-        eslintPluginEntries: clonePluginEntries(eslintPluginEntries),
-        pluginConfigs: pluginConfigs.map((descriptor) => ({ ...descriptor })),
+        eslintPluginEntries,
+        pluginConfigs,
       };
     });
+  }
+
+  /**
+   * Report whether any loaded effective config in `transactionId` declares
+   * object-form ESLint plugins. When false, callers without plugin preparation
+   * work can invoke `activateConfigs` with `prepare === undefined` to skip
+   * redundant entry deserialization and the second post-prepare disk read.
+   */
+  hasEffectivePlugins(
+    transactionId: string,
+    effectiveConfigIds: readonly string[],
+  ): boolean {
+    const session = this.#sessions.get(transactionId);
+    if (!session || !Array.isArray(effectiveConfigIds)) return false;
+    for (const id of effectiveConfigIds) {
+      const stored = session.candidatesById.get(id);
+      if (!stored) {
+        if (session.pendingLoads > 0) return true;
+        continue;
+      }
+      if (stored.result.status === 'loaded' && stored.result.hasEslintPlugins) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /**
@@ -333,8 +407,8 @@ export class ConfigModuleHost {
    *
    * Plugin workers re-import plugin-bearing config modules. The optional
    * prepare callback therefore runs between two source-fingerprint checks.
-   * A caller cannot publish the normalized activation until every effective
-   * source still matches the bytes from which that activation was derived.
+   * When no prepare callback is provided, the pre-summary fingerprint check is
+   * already authoritative and no second disk read or JSON entry clone is needed.
    */
   async activateConfigs(
     request: ActivateConfigsRequest,
@@ -342,19 +416,25 @@ export class ConfigModuleHost {
     prepare?: (plan: ConfigModuleActivationPlan) => Promise<void>,
   ): Promise<ActivateConfigsResponse> {
     this.#validateActivationRequest(request);
+    const includeEntries = prepare !== undefined;
     const plan = await this.#summarizeEffectiveConfigs(
       request.transactionId,
       request.effectiveConfigIds,
       signal,
+      includeEntries,
     );
     const response: ActivateConfigsResponse = {
       transactionId: plan.transactionId,
-      eslintPluginEntries: clonePluginEntries(plan.eslintPluginEntries),
+      eslintPluginEntries: includeEntries
+        ? clonePluginEntries(plan.eslintPluginEntries)
+        : plan.eslintPluginEntries,
     };
     assertNotAborted(signal);
-    await prepare?.(plan);
-    assertNotAborted(signal);
-    await this.#verifyEffectiveConfigs(request, signal);
+    if (prepare !== undefined) {
+      await prepare(plan);
+      assertNotAborted(signal);
+      await this.#verifyEffectiveConfigs(request, signal);
+    }
     return response;
   }
 
@@ -460,6 +540,7 @@ export class ConfigModuleHost {
     const session: ConfigModuleSession = {
       loadMode,
       singleThreaded,
+      pendingLoads: 0,
       candidatesById: new Map(),
       idByCandidateKey: new Map(),
       operation: Promise.resolve(),
@@ -582,6 +663,14 @@ export class ConfigModuleHost {
         : this.#loadCached(candidate.configPath));
       failureCode = 'invalid';
       const normalized = normalizeConfig(rawConfig);
+      const { eslintPluginEntries } = collectPluginMeta([
+        {
+          configPath: candidate.configPath,
+          configDirectory: candidate.configDirectory,
+          entries: normalized,
+        },
+      ]);
+      const hasEslintPlugins = eslintPluginEntries.length > 0;
       // This is the cross-process serialization boundary. Keeping one canonical
       // JSON snapshot evaluates getters / `toJSON()` once and isolates session
       // state from caller mutations; `cloneWireEntries` drops Node-only
@@ -596,6 +685,10 @@ export class ConfigModuleHost {
         status: 'loaded',
         entriesJSON,
         sourceFingerprint: afterFingerprint,
+        hasEslintPlugins,
+        pluginEntries: hasEslintPlugins
+          ? eslintPluginEntries
+          : EMPTY_PLUGIN_ENTRIES,
       };
     } catch (error) {
       return {

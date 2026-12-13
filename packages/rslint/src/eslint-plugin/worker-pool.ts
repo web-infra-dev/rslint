@@ -67,7 +67,7 @@ export interface WorkerPoolOptions {
    * empty per-file results.
    */
   configs: ConfigDescriptor[];
-  /** Maximum worker count, including workers starting up. Default min(6, availableParallelism()). */
+  /** Maximum worker count, including workers starting up. Default `defaultMaxWorkers()`. */
   workerCount?: number;
   /**
    * Initial workers, capped by workerCount. Default 1 when workerCount is
@@ -872,25 +872,63 @@ function releaseSlotRpc(pool: WorkerPool, slot: WorkerSlot): void {
   getRpcChannel(pool)?.releaseSlot(rpc.slot);
 }
 
-const DEFAULT_MAX_WORKERS = 6;
+/**
+ * Per-isolate RAM budget accounting for both V8 isolate heap and concurrent Go
+ * compiler/typechecker memory on the same host/container.
+ */
+const WORKER_MEMORY_BUDGET_BYTES = 2 * 1024 * 1024 * 1024; // 2 GiB per V8 worker
+
+/**
+ * Hardware-derived default worker ceiling: one-third of available CPU
+ * parallelism (reserving two-thirds for the concurrent Go compiler,
+ * typechecker, native rules, and ESTree frame projection), bounded by
+ * effective available memory (`process.constrainedMemory()` intersected with
+ * `os.totalmem()` at 2 GiB per worker, minimum 1).
+ */
+export function defaultMaxWorkers(
+  parallelism = os.availableParallelism(),
+  totalMemoryBytes = os.totalmem(),
+  constrainedMemoryBytes = process.constrainedMemory?.(),
+): number {
+  const cpuWorkers = Math.max(1, Math.ceil(parallelism / 3));
+  let effectiveMemory = totalMemoryBytes;
+  if (
+    typeof constrainedMemoryBytes === 'number' &&
+    Number.isFinite(constrainedMemoryBytes) &&
+    constrainedMemoryBytes > 0 &&
+    (!Number.isFinite(effectiveMemory) ||
+      effectiveMemory <= 0 ||
+      constrainedMemoryBytes < effectiveMemory)
+  ) {
+    effectiveMemory = constrainedMemoryBytes;
+  }
+  if (!Number.isFinite(effectiveMemory) || effectiveMemory <= 0) {
+    return cpuWorkers;
+  }
+  const memoryWorkers = Math.max(
+    1,
+    Math.floor(effectiveMemory / WORKER_MEMORY_BUDGET_BYTES),
+  );
+  return Math.min(cpuWorkers, memoryWorkers);
+}
 
 /**
  * Target live worker count for default adaptive pools, stepped by total
  * non-cancelled demand (inflight + queued). Small/medium thresholds (24 / 64 /
- * 96 / 160 = 0.75×, 2×, 3×, 5× of Go's 32-file pluginWindowFiles) keep single
- * small batches on 1 V8 isolate and medium runs within 1–4 workers, while
- * sustained high-backlog bursts up to Go's observation-wide dispatch ceiling
- * (dispatchConcurrency() * pluginWindowFiles = 7 * 32 = 224 tasks in
- * internal/linter/eslint_plugin.go, or congestedBatchArrivals) reach up to 6
- * workers.
+ * 96 / 160 / 224 = 0.75×, 2×, 3×, 5×, 7× of Go's 32-file pluginWindowFiles)
+ * keep small batches on 1 V8 isolate and medium runs within 1–5 workers, while
+ * larger backlogs step every 2 windows (64 tasks) up to `maxWorkers`.
  */
-function desiredAdaptiveWorkers(totalDemand: number): number {
+export function desiredAdaptiveWorkers(
+  totalDemand: number,
+  maxWorkers: number,
+): number {
+  const limit = Math.max(1, maxWorkers);
   if (totalDemand < 24) return 1;
-  if (totalDemand < 64) return 2;
-  if (totalDemand < 96) return 3;
-  if (totalDemand < 160) return 4;
-  if (totalDemand < 224) return 5;
-  return DEFAULT_MAX_WORKERS;
+  if (totalDemand < 64) return Math.min(limit, 2);
+  if (totalDemand < 96) return Math.min(limit, 3);
+  if (totalDemand < 160) return Math.min(limit, 4);
+  return Math.min(limit, 5 + Math.floor((totalDemand - 160) / 64));
 }
 
 // The native host can pass a Go-owned rule identity. Keep this entry point
@@ -973,13 +1011,7 @@ export class WorkerPool {
     this.adaptiveGrowth =
       opts.configs.length > 0 && opts.workerCount === undefined;
     const workerCount =
-      opts.configs.length === 0
-        ? 0
-        : (opts.workerCount ??
-          Math.min(
-            DEFAULT_MAX_WORKERS,
-            Math.max(1, os.availableParallelism()),
-          ));
+      opts.configs.length === 0 ? 0 : (opts.workerCount ?? defaultMaxWorkers());
     const warmupWorkerCount =
       opts.warmupWorkerCount ??
       (opts.workerCount === undefined
@@ -1132,7 +1164,10 @@ export class WorkerPool {
     const desired = Math.min(
       this.opts.workerCount,
       demand,
-      Math.max(this.opts.warmupWorkerCount, desiredAdaptiveWorkers(demand)),
+      Math.max(
+        this.opts.warmupWorkerCount,
+        desiredAdaptiveWorkers(demand, this.opts.workerCount),
+      ),
     );
     const spareSlots =
       this.opts.workerCount - this.workers.length - this.startingWorkers.size;
@@ -1848,11 +1883,14 @@ export class WorkerPool {
       // so a condemned slot mid-terminate (ready=false, respawning=false, exited=false)
       // does not block spare-slot replacement and race into pool_degraded.
       const totalDemand = activeUncancelled + queued;
-      const currentTarget = desiredAdaptiveWorkers(totalDemand);
+      const currentTarget = desiredAdaptiveWorkers(
+        totalDemand,
+        this.opts.workerCount,
+      );
       const sustainedTarget =
         this.congestedBatchArrivals >= 2
           ? Math.min(
-              DEFAULT_MAX_WORKERS,
+              this.opts.workerCount,
               Math.max(
                 this.congestedBatchArrivals,
                 arrivalWave !== undefined ? liveOrReserved + 1 : 1,

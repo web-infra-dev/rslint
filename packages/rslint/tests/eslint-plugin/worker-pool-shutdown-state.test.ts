@@ -13,6 +13,8 @@ import {
 } from '../../src/eslint-plugin/host.js';
 import {
   WorkerPool,
+  defaultMaxWorkers,
+  desiredAdaptiveWorkers,
   setWorkerEntryForTests,
   type LintTask,
   type WorkerTask,
@@ -1115,5 +1117,32 @@ describe('Worker rule contexts', () => {
       await publicHost.shutdown();
       await cleanupTempDir(dir);
     }
+  });
+
+  test('defaultMaxWorkers and desiredAdaptiveWorkers scale from ceil(CPU/3) and memory ceiling', () => {
+    const gib = 1024 * 1024 * 1024;
+    expect(defaultMaxWorkers(1, 16 * gib, 0)).toBe(1);
+    expect(defaultMaxWorkers(3, 16 * gib, 0)).toBe(1);
+    expect(defaultMaxWorkers(4, 16 * gib, 0)).toBe(2);
+    expect(defaultMaxWorkers(8, 16 * gib, 0)).toBe(3);
+    expect(defaultMaxWorkers(12, 16 * gib, 0)).toBe(4);
+    expect(defaultMaxWorkers(18, 64 * gib, 0)).toBe(6);
+    expect(defaultMaxWorkers(32, 64 * gib, 0)).toBe(11);
+    // Container memory limits bound V8 worker count cleanly.
+    expect(defaultMaxWorkers(18, 64 * gib, 4 * gib)).toBe(2);
+    expect(defaultMaxWorkers(18, 64 * gib, 3 * gib)).toBe(1);
+    expect(defaultMaxWorkers(18, 1024 * 1024 * 1024, 0)).toBe(1);
+
+    // Small/medium demand thresholds stay preserved, then step every 64 tasks (2 windows).
+    expect(desiredAdaptiveWorkers(12, 8)).toBe(1);
+    expect(desiredAdaptiveWorkers(32, 8)).toBe(2);
+    expect(desiredAdaptiveWorkers(64, 8)).toBe(3);
+    expect(desiredAdaptiveWorkers(96, 8)).toBe(4);
+    expect(desiredAdaptiveWorkers(160, 8)).toBe(5);
+    expect(desiredAdaptiveWorkers(224, 8)).toBe(6);
+    expect(desiredAdaptiveWorkers(288, 8)).toBe(7);
+    expect(desiredAdaptiveWorkers(352, 8)).toBe(8);
+    expect(desiredAdaptiveWorkers(512, 8)).toBe(8);
+    expect(desiredAdaptiveWorkers(256, 2)).toBe(2);
   });
 });

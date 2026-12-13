@@ -47,6 +47,8 @@ export function normalizeConfig(config: unknown): Record<string, unknown>[] {
     }
   }
 
+  const seenPlugins = new Map<string, unknown>();
+
   return entries.map((rawEntry: unknown, index: number) => {
     if (rawEntry === null) {
       throw new Error(
@@ -190,6 +192,14 @@ export function normalizeConfig(config: unknown): Record<string, unknown>[] {
           throw new Error(
             `[rslint] Config entry at index ${index}: plugins["${prefix}"] must expose a "rules" object.`,
           );
+        }
+        const existingPlugin = seenPlugins.get(prefix);
+        if (existingPlugin !== undefined) {
+          if (existingPlugin !== plugin) {
+            throw new Error(`Cannot redefine plugin "${prefix}".`);
+          }
+        } else {
+          seenPlugins.set(prefix, plugin);
         }
         eslintPluginMeta[prefix] = {
           ruleNames: Object.keys(pluginRules).sort(),

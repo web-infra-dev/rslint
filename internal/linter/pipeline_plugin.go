@@ -393,6 +393,10 @@ func finishPluginInput(ctx context.Context, builder *estree.Builder, input *Esli
 	}
 	// Joined wire tasks also need only rule identity, options and
 	// severity. Never retain native Run closures or rule environments.
+	if len(input.wireRules) == len(input.Rules) {
+		input.Rules = input.wireRules
+		return nil
+	}
 	rules := make([]rule.ConfiguredRule, len(input.Rules))
 	for ruleIndex, configured := range input.Rules {
 		rules[ruleIndex] = rule.ConfiguredRule{
@@ -504,6 +508,12 @@ func detachPluginInput(input EslintPluginFileInput) (EslintPluginFileInput, erro
 			Options:            options,
 		}
 	}
+	rulesJSON, rulesValid := input.rulesJSON, input.rulesJSONValid
+	rulesInit := input.rulesJSONInit && len(input.Rules) == input.rulesCount
+	if !rulesInit {
+		rulesJSON, rulesValid = marshalEslintPluginRulesJSON(rules)
+		rulesInit = true
+	}
 	return EslintPluginFileInput{
 		Path:            input.Path,
 		Text:            &text,
@@ -517,6 +527,10 @@ func detachPluginInput(input EslintPluginFileInput) (EslintPluginFileInput, erro
 		Rules:           rules,
 		TypeServices:    input.TypeServices,
 		Scope:           scopeanalysis.ClonePluginScope(input.Scope),
+		rulesJSON:       rulesJSON,
+		rulesCount:      len(rules),
+		rulesJSONInit:   rulesInit,
+		rulesJSONValid:  rulesValid,
 	}, nil
 }
 

@@ -542,6 +542,30 @@ describe('normalizeConfig — community plugins (object-form)', () => {
     expect(entry.plugins).toEqual([]);
     expect(Object.hasOwn(entry, 'plugins')).toBe(true);
   });
+
+  test('dedupes identical unwrapped plugin instance across entries in normalizeConfig', () => {
+    const entries = normalizeConfig([
+      { files: ['a/**/*.ts'], plugins: { local: mockPlugin }, rules: {} },
+      {
+        files: ['b/**/*.ts'],
+        plugins: { local: { default: mockPlugin } },
+        rules: {},
+      },
+    ]) as NormalizedPluginEntry[];
+    expect(entries).toHaveLength(2);
+    expect(entries[0].plugins).toEqual(['local']);
+    expect(entries[1].plugins).toEqual(['local']);
+  });
+
+  test('rejects conflicting plugin instances sharing a prefix across entries in normalizeConfig', () => {
+    const otherPlugin = { meta: { name: 'other' }, rules: { 'no-baz': {} } };
+    expect(() =>
+      normalizeConfig([
+        { files: ['a/**/*.ts'], plugins: { local: mockPlugin }, rules: {} },
+        { files: ['b/**/*.ts'], plugins: { local: otherPlugin }, rules: {} },
+      ]),
+    ).toThrow('Cannot redefine plugin "local".');
+  });
 });
 
 describe('collectPluginMeta', () => {

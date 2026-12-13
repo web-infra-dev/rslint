@@ -24,6 +24,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
+	"github.com/web-infra-dev/rslint/internal/linter/sysmem"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
@@ -2103,15 +2104,55 @@ func TestDispatchEslintPlugin_CancelledHeavyFilePreservesSiblingDiagnostics(t *t
 }
 
 func TestDispatchConcurrencyUsesEffectiveGOMAXPROCS(t *testing.T) {
-	previous := runtime.GOMAXPROCS(1)
-	t.Cleanup(func() { runtime.GOMAXPROCS(previous) })
+	previousMaxProcs := runtime.GOMAXPROCS(1)
+	previousMem := hostMemoryLimit
+	t.Cleanup(func() {
+		runtime.GOMAXPROCS(previousMaxProcs)
+		hostMemoryLimit = previousMem
+	})
 
+	hostMemoryLimit = func() sysmem.MemoryLimit {
+		return sysmem.MemoryLimit{Bytes: 64 * gib, Known: true}
+	}
 	if got := dispatchConcurrency(); got != 2 {
 		t.Fatalf("dispatchConcurrency() under GOMAXPROCS=1 = %d, want 2", got)
 	}
-	runtime.GOMAXPROCS(2)
+	runtime.GOMAXPROCS(3)
+	if got := dispatchConcurrency(); got != 4 {
+		t.Fatalf("dispatchConcurrency() under GOMAXPROCS=3/64GiB = %d, want 4 (floored at maxPrograms=3 + 1)", got)
+	}
+	runtime.GOMAXPROCS(8)
+	if got := dispatchConcurrency(); got != 5 {
+		t.Fatalf("dispatchConcurrency() under GOMAXPROCS=8/64GiB = %d, want 5 (floored at maxPrograms=4 + 1)", got)
+	}
+	runtime.GOMAXPROCS(18)
+	if got := dispatchConcurrency(); got != 7 {
+		t.Fatalf("dispatchConcurrency() under GOMAXPROCS=18/64GiB = %d, want 7", got)
+	}
+	runtime.GOMAXPROCS(32)
+	if got := dispatchConcurrency(); got != 12 {
+		t.Fatalf("dispatchConcurrency() under GOMAXPROCS=32/64GiB = %d, want 12", got)
+	}
+
+	hostMemoryLimit = func() sysmem.MemoryLimit {
+		return sysmem.MemoryLimit{Bytes: 4 * gib, Known: true}
+	}
 	if got := dispatchConcurrency(); got != 3 {
-		t.Fatalf("dispatchConcurrency() under GOMAXPROCS=2 = %d, want 3", got)
+		t.Fatalf("dispatchConcurrency() under GOMAXPROCS=32/4GiB = %d, want 3", got)
+	}
+
+	hostMemoryLimit = func() sysmem.MemoryLimit {
+		return sysmem.MemoryLimit{Bytes: 512 << 20, Known: true}
+	}
+	if got := dispatchConcurrency(); got != 3 {
+		t.Fatalf("dispatchConcurrency() under GOMAXPROCS=32/512MiB = %d, want 3 (constrainedMaxAdmittedPrograms=2 + 1)", got)
+	}
+
+	hostMemoryLimit = func() sysmem.MemoryLimit {
+		return sysmem.MemoryLimit{UnresolvedConstraint: true}
+	}
+	if got := dispatchConcurrency(); got != 3 {
+		t.Fatalf("dispatchConcurrency() under UnresolvedConstraint = %d, want 3 (constrainedMaxAdmittedPrograms=2 + 1)", got)
 	}
 }
 
@@ -2282,4 +2323,55 @@ func TestBindPluginTypeServicesProjectsScope(t *testing.T) {
 			t.Fatalf("post-bind Scope = %+v, want TypeScript=true, JSXPragma=React, JSXFragment=nil, Lib=[]", got)
 		}
 	})
+}
+
+func TestPrecomputedEslintPluginBatchKey(t *testing.T) {
+	var builder ruleSetBuilder
+	setWarn := builder.prepare([]rule.ConfiguredRule{
+		pluginRule("plug/b", []any{"opt"}, rule.SeverityWarning),
+		pluginRule("plug/a", nil, rule.SeverityError),
+	}, false)
+	setErr := builder.prepare([]rule.ConfiguredRule{
+		pluginRule("plug/a", nil, rule.SeverityWarning),
+		pluginRule("plug/b", []any{"opt"}, rule.SeverityError),
+	}, false)
+
+	in1 := buildEslintPluginFileInput("/repo/a.ts", "/repo", setWarn, nil, nil, nil, nil)
+	in2 := buildEslintPluginFileInput("/repo/b.ts", "/repo", setErr, nil, nil, nil, nil)
+	in1.Cwd = "/repo"
+	in2.Cwd = "/repo"
+	manual := EslintPluginFileInput{
+		Path:      "/repo/c.ts",
+		ConfigKey: "/repo",
+		Cwd:       "/repo",
+		Rules: []rule.ConfiguredRule{
+			pluginRule("plug/b", []any{"opt"}, rule.SeverityError),
+			pluginRule("plug/a", nil, rule.SeverityError),
+		},
+	}
+
+	k1 := eslintPluginBatchKey(in1)
+	k2 := eslintPluginBatchKey(in2)
+	kManual := eslintPluginBatchKey(manual)
+	if k1 != k2 || k1 != kManual {
+		t.Fatalf("batch keys diverged: k1=%q k2=%q manual=%q", k1, k2, kManual)
+	}
+	groups := groupEslintPluginFiles([]EslintPluginFileInput{in1, in2, manual})
+	if len(groups) != 1 || len(groups[0].files) != 3 {
+		t.Fatalf("groupEslintPluginFiles = %d groups, want 1 group of 3 files", len(groups))
+	}
+
+	// Non-serializable option values must still fall back to f.Path per file.
+	unserializable := builder.prepare([]rule.ConfiguredRule{
+		pluginRule("plug/bad", []any{func() {}}, rule.SeverityError),
+	}, false)
+	bad1 := buildEslintPluginFileInput("/repo/bad1.ts", "/repo", unserializable, nil, nil, nil, nil)
+	bad2 := buildEslintPluginFileInput("/repo/bad2.ts", "/repo", unserializable, nil, nil, nil, nil)
+	if got := eslintPluginBatchKey(bad1); got != "/repo/bad1.ts" {
+		t.Fatalf("unserializable batch key = %q, want /repo/bad1.ts", got)
+	}
+	badGroups := groupEslintPluginFiles([]EslintPluginFileInput{bad1, bad2})
+	if len(badGroups) != 2 {
+		t.Fatalf("unserializable files grouped into %d batches, want 2 separate batches", len(badGroups))
+	}
 }

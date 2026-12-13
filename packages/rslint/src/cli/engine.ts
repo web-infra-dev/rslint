@@ -503,22 +503,35 @@ export async function runEngine(opts: EngineRunOptions): Promise<number> {
     let stagedPluginHost: CliPluginLintHost | null = null;
     const ready = (async () => {
       try {
-        const response = await configModuleHost.activateConfigs(
-          selected,
-          configAbort.signal,
-          async (activation) => {
-            if (activation.pluginConfigs.length > 0) {
-              // This response permits read-only Go planning, never execution.
-              // The original activation still owns preparation and its second
-              // fingerprint check; activateConfigs below awaits that result.
-              resolveMetadata({
-                transactionId: activation.transactionId,
-                eslintPluginEntries: activation.eslintPluginEntries,
-              });
-            }
-            stagedPluginHost = await buildPluginHost(activation.pluginConfigs);
-          },
-        );
+        const needsPluginPrepare =
+          typeof configModuleHost.hasEffectivePlugins !== 'function' ||
+          configModuleHost.hasEffectivePlugins(
+            selected.transactionId,
+            selected.effectiveConfigIds,
+          );
+        const response = needsPluginPrepare
+          ? await configModuleHost.activateConfigs(
+              selected,
+              configAbort.signal,
+              async (activation) => {
+                if (activation.pluginConfigs.length > 0) {
+                  // This response permits read-only Go planning, never execution.
+                  // The original activation still owns preparation and its second
+                  // fingerprint check; activateConfigs below awaits that result.
+                  resolveMetadata({
+                    transactionId: activation.transactionId,
+                    eslintPluginEntries: activation.eslintPluginEntries,
+                  });
+                }
+                stagedPluginHost = await buildPluginHost(
+                  activation.pluginConfigs,
+                );
+              },
+            )
+          : await configModuleHost.activateConfigs(
+              selected,
+              configAbort.signal,
+            );
         await publishPluginHost(stagedPluginHost);
         stagedPluginHost = null;
         return response;

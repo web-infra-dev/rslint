@@ -296,7 +296,7 @@ describe.each([false, true])(
           loadCached: async () => [],
           readSource: async (sourcePath) => {
             reads++;
-            if (reads === 4) {
+            if (reads === 3) {
               preparationStarted.resolve();
               await preparation.promise;
             }

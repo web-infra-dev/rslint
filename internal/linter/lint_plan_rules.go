@@ -20,6 +20,31 @@ type preparedRuleSet struct {
 	pluginLanguageOptions rule.LanguageOptions
 	key                   ruleSetKey
 	requiresCrossFileAST  bool
+
+	pluginBatchOnce sync.Once
+	pluginWireRules []rule.ConfiguredRule
+	pluginRulesJSON string
+	pluginRulesOK   bool
+}
+
+func (prepared *preparedRuleSet) preparePluginBatch() ([]rule.ConfiguredRule, string, bool) {
+	if prepared == nil || len(prepared.plugins) == 0 {
+		return nil, "[]", true
+	}
+	prepared.pluginBatchOnce.Do(func() {
+		wire := make([]rule.ConfiguredRule, len(prepared.plugins))
+		for i, configured := range prepared.plugins {
+			wire[i] = rule.ConfiguredRule{
+				Name:               configured.Name,
+				Severity:           configured.Severity,
+				IsEslintPluginRule: true,
+				Options:            configured.Options,
+			}
+		}
+		prepared.pluginWireRules = wire
+		prepared.pluginRulesJSON, prepared.pluginRulesOK = marshalEslintPluginRulesJSON(wire)
+	})
+	return prepared.pluginWireRules, prepared.pluginRulesJSON, prepared.pluginRulesOK
 }
 
 // ruleSetBuilder belongs only to plan preparation. Its identity table is
