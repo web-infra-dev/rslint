@@ -117,7 +117,6 @@ type nodeWalker struct {
 	wrappers            []reactutil.ComponentWrapperEntry
 	tc                  *checker.Checker
 	scopes              scopeAnalysis.Provider
-	jsxReturns          reactutil.JSXReturnMatcher
 	checkContextObjects bool
 	nestedMemoSupported bool
 
@@ -880,13 +879,13 @@ func (w *nodeWalker) classifyAndRegisterFunctionLike(n *ast.Node) {
 	if directInWrapper && w.wrapperWrapsKnownSiblingComponent(directParent, n) {
 		return
 	}
-	classifies := w.jsxReturns.IsStatelessComponent(n, w.wrappers)
+	classifies := reactutil.IsStatelessReactComponentWithWrappers(n, w.pragma, w.tc, w.wrappers, w.scopes)
 	if !classifies {
 		// User-configured wrapper fallback — mirrors
 		// `IsDetectedComponent` FunctionLike arm. Some wrappers don't
 		// imply Branch 11 but still register the inner function as a
 		// component.
-		if directInWrapper && w.jsxReturns.ReturnsJSXOrNull(n) {
+		if directInWrapper && reactutil.FunctionReturnsJSXOrNullWithChecker(n, w.pragma, w.tc, w.scopes) {
 			outer := w.outermostWrapperCall(n)
 			if outer != nil {
 				w.addComponent(outer, bindingNameForCallExpression(outer))
@@ -1020,23 +1019,13 @@ func (w *nodeWalker) collect() {
 			if n.Parent != nil && n.Parent.Kind != ast.KindObjectLiteralExpression {
 				break
 			}
-			if reactutil.IsStatelessReactComponentWithWrappers(n, w.pragma, w.tc, w.wrappers, w.scopes) {
-				w.classifyAndRegisterFunctionLike(n)
-				// Shorthand methods carry a transpiler-derivable name —
-				// upstream's `hasTranspilerName` recognizes
-				// `node.parent.method === true` (ESTree's shape for
-				// `{ Foo() { ... } }`). tsgo collapses that into a
-				// MethodDeclaration directly under the
-				// ObjectLiteralExpression; `parent.method` doesn't exist as
-				// a separate signal but the kind itself is the equivalent.
-				// Don't apply the `outermostWrapperCall == nil` gate here —
-				// shorthand methods can't be inside a pragma-wrapper call
-				// argument anyway (the wrapper would receive the surrounding
-				// ObjectLiteralExpression, not the bare method).
-				if !w.opts.IgnoreTranspilerName {
-					if entry, ok := w.byNode[n]; ok {
-						entry.hasDisplayName = true
-					}
+			w.classifyAndRegisterFunctionLike(n)
+			// A registered shorthand method carries its own transpiler-
+			// derivable name. Its object, rather than the method itself,
+			// would be the argument of a component wrapper.
+			if !w.opts.IgnoreTranspilerName {
+				if entry, ok := w.byNode[n]; ok {
+					entry.hasDisplayName = true
 				}
 			}
 
@@ -1485,7 +1474,6 @@ var DisplayNameRule = rule.Rule{
 		checkContextObjects := opts.CheckContextObjects && reactVersionAtLeast(ctx.Settings, 16, 3, 0)
 		nestedMemoSupported := supportsNestedMemo(ctx.Settings)
 
-		scopes := scopeAnalysis.For(ctx)
 		w := &nodeWalker{
 			ctx:                 ctx,
 			opts:                opts,
@@ -1493,8 +1481,7 @@ var DisplayNameRule = rule.Rule{
 			createClass:         createClass,
 			wrappers:            wrappers,
 			tc:                  ctx.TypeChecker,
-			scopes:              scopes,
-			jsxReturns:          reactutil.NewJSXReturnMatcher(ctx, pragma, scopes),
+			scopes:              scopeAnalysis.For(ctx),
 			checkContextObjects: checkContextObjects,
 			nestedMemoSupported: nestedMemoSupported,
 			byNode:              map[*ast.Node]*detectedComponent{},

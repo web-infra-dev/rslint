@@ -801,21 +801,21 @@ var NoUnnecessaryConditionRule = rule.CreateRule(rule.Rule{
 			}
 
 			if opts.checkTypePredicates {
-				truthinessArg, typeGuardResult := classifyCallTypePredicate(tc, callExpr)
-				if truthinessArg != nil {
-					checkNode(truthinessArg, false, nil)
-				} else if typeGuardResult != nil {
-					typeOfArgument := utils.GetConstrainedTypeAtLocation(tc, typeGuardResult.argument)
-					predType := typeGuardResult.predicateType
+				arg, predicate := typescriptutil.CallPredicateArgument(tc, callExpr)
+				if predicate != nil && predicate.Type() == nil && predicate.Kind() == checker.TypePredicateKindAssertsIdentifier {
+					checkNode(arg, false, nil)
+				} else if predicate != nil && predicate.Type() != nil {
+					typeOfArgument := utils.GetConstrainedTypeAtLocation(tc, arg)
+					predType := predicate.Type()
 					// Match original: skip any/unknown, check mutual assignability or union predicate
 					if !utils.IsTypeAnyType(typeOfArgument) && !utils.IsTypeUnknownType(typeOfArgument) &&
 						checker.Checker_isTypeAssignableTo(tc, typeOfArgument, predType) &&
 						(checker.Checker_isTypeAssignableTo(tc, predType, typeOfArgument) || predType.IsUnion()) {
 						label := "type guard"
-						if typeGuardResult.asserts {
+						if predicate.Kind() == checker.TypePredicateKindAssertsIdentifier {
 							label = "assertion function"
 						}
-						ctx.ReportNode(typeGuardResult.argument, buildTypeGuardAlreadyIsTypeMessage(label))
+						ctx.ReportNode(arg, buildTypeGuardAlreadyIsTypeMessage(label))
 					}
 				}
 			}
@@ -895,30 +895,13 @@ var NoUnnecessaryConditionRule = rule.CreateRule(rule.Rule{
 			}
 		}
 
-		type cachedSwitchOperand struct {
-			node     *ast.Node
+		// A case block owns one discriminant. Keep the enclosing one
+		// while visiting a nested switch, in native diagnostic order.
+		type switchOperand struct {
 			condType *checker.Type
 			static   staticValue
 		}
-		var switchSlot0, switchSlot1 cachedSwitchOperand
-		getSwitchOperand := func(switchNode *ast.Node, expr *ast.Node) cachedSwitchOperand {
-			if switchNode == switchSlot0.node {
-				return switchSlot0
-			}
-			if switchNode == switchSlot1.node {
-				switchSlot0, switchSlot1 = switchSlot1, switchSlot0
-				return switchSlot0
-			}
-			condType := getConditionType(expr)
-			entry := cachedSwitchOperand{
-				node:     switchNode,
-				condType: condType,
-				static:   toStaticValue(condType),
-			}
-			switchSlot1 = switchSlot0
-			switchSlot0 = entry
-			return entry
-		}
+		var switches []switchOperand
 
 		return rule.RuleListeners{
 			ast.KindIfStatement: func(node *ast.Node) {
@@ -979,29 +962,21 @@ var NoUnnecessaryConditionRule = rule.CreateRule(rule.Rule{
 					checkOptionalChain(node, "")
 				}
 			},
+			ast.KindCaseBlock: func(*ast.Node) {
+				switches = append(switches, switchOperand{})
+			},
+			rule.ListenerOnExit(ast.KindCaseBlock): func(*ast.Node) {
+				switches = switches[:len(switches)-1]
+			},
 			ast.KindCaseClause: func(node *ast.Node) {
-				caseClause := node.AsCaseClause()
-				if caseClause == nil || caseClause.Expression == nil {
-					return
+				operand := &switches[len(switches)-1]
+				if operand.condType == nil {
+					expression := node.Parent.Parent.AsSwitchStatement().Expression
+					operand.condType = getConditionType(expression)
+					operand.static = toStaticValue(operand.condType)
 				}
-				// Navigate up from CaseClause -> CaseBlock -> SwitchStatement
-				caseBlock := node.Parent
-				if caseBlock == nil {
-					return
-				}
-				switchNode := caseBlock.Parent
-				if switchNode == nil || !ast.IsSwitchStatement(switchNode) {
-					return
-				}
-				switchStmt := switchNode.AsSwitchStatement()
-				sw := getSwitchOperand(switchNode, switchStmt.Expression)
-				checkBoolExpressionWithLeftType(
-					caseClause.Expression,
-					sw.condType,
-					sw.static,
-					caseClause.Expression,
-					"===",
-				)
+				expr := node.AsCaseClause().Expression
+				checkBoolExpressionWithLeftType(expr, operand.condType, operand.static, expr, "===")
 			},
 		}
 	},
@@ -1122,61 +1097,6 @@ func collectReturnTypes(tc *checker.Checker, callbackType *checker.Type) []*chec
 		result = append(result, checker.Checker_getReturnTypeOfSignature(tc, sig))
 	}
 	return result
-}
-
-type typeGuardResult struct {
-	argument      *ast.Node
-	predicateType *checker.Type
-	asserts       bool
-}
-
-// firstSpreadIndex / findTruthinessAssertedArgument were moved to
-// typescriptutil because strict_boolean_expressions needs the same predicate
-// mapping. Callers should use typescriptutil.FirstSpreadIndex /
-// typescriptutil.FindTruthinessAssertedArgument directly.
-
-// classifyCallTypePredicate resolves callExpr's signature and type predicate at
-// most once, partitioning into either a truthiness assertion (`asserts x`) or a
-// type guard / type assertion (`x is T` / `asserts x is T`).
-func classifyCallTypePredicate(tc *checker.Checker, callExpr *ast.CallExpression) (*ast.Node, *typeGuardResult) {
-	sig := checker.Checker_getResolvedSignature(tc, callExpr.AsNode(), nil, checker.CheckModeNormal)
-	if sig == nil {
-		return nil, nil
-	}
-
-	predicate := tc.GetTypePredicateOfSignature(sig)
-	if predicate == nil {
-		return nil, nil
-	}
-
-	kind := predicate.Kind()
-	if kind != checker.TypePredicateKindIdentifier && kind != checker.TypePredicateKindAssertsIdentifier {
-		return nil, nil
-	}
-
-	paramIndex := predicate.ParameterIndex()
-	// Skip if parameter index is at or past a spread element (unreliable mapping)
-	spreadIdx := typescriptutil.FirstSpreadIndex(callExpr)
-	if spreadIdx >= 0 && int(paramIndex) >= spreadIdx {
-		return nil, nil
-	}
-	if int(paramIndex) >= len(callExpr.Arguments.Nodes) {
-		return nil, nil
-	}
-
-	arg := callExpr.Arguments.Nodes[paramIndex]
-	if predicate.Type() == nil {
-		if kind == checker.TypePredicateKindAssertsIdentifier {
-			return arg, nil
-		}
-		return nil, nil
-	}
-
-	return nil, &typeGuardResult{
-		argument:      arg,
-		predicateType: predicate.Type(),
-		asserts:       kind == checker.TypePredicateKindAssertsIdentifier,
-	}
 }
 
 func isChainExpressionWithOptionalArrayIndex(node *ast.Node, isArrayIndexExpr func(n *ast.Node) bool) bool {

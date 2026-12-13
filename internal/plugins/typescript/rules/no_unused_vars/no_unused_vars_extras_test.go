@@ -2,6 +2,7 @@ package no_unused_vars
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
@@ -2383,5 +2384,16 @@ func TestTSNoUnusedVarsOptionsCachedByEnvironment(t *testing.T) {
 	otherEnvCtx := (rule.RuleContext{}).WithProgram(p).WithFileCache(rule.NewFileCacheWithEnvironment("/", &rule.RuleEnvironment{}))
 	if parseOptionsForContext(otherEnvCtx, opts) == first {
 		t.Fatal("different environments must not share compiled Config")
+	}
+
+	// A rule-local global cache would retain handles past their
+	// environment, even for patterns too large for the shared cache.
+	large := []any{map[string]any{"varsIgnorePattern": "^" + strings.Repeat("a", 5000) + "$"}}
+	re := parseOptionsForContext(ctx, large).varsIgnoreRe
+	if re == nil || parseOptionsForContext(ctx, large).varsIgnoreRe != re {
+		t.Fatal("expected to reuse the compiled pattern within the environment")
+	}
+	if parseOptionsForContext(otherEnvCtx, large).varsIgnoreRe == re {
+		t.Fatal("an oversized pattern escaped its environment")
 	}
 }

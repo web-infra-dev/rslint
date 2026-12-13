@@ -5,7 +5,6 @@ import (
 	"slices"
 	"sort"
 	"strings"
-	"sync"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
@@ -54,47 +53,13 @@ type Config struct {
 	destructuredArrayIgnoreRe *esregexp.RegExp
 }
 
-// Config is rebuilt for every linted file. Reuse compiled patterns across
-// files, but cap the cache for long-lived LSP processes and evict in FIFO
-// order so a burst of one-off configurations cannot disable future caching.
-const maxCachedPatterns = 64
-
-var patternCache = struct {
-	sync.RWMutex
-	entries map[string]*esregexp.RegExp
-	order   []string
-}{
-	entries: make(map[string]*esregexp.RegExp),
-	order:   make([]string, 0, maxCachedPatterns),
-}
-
-type configOptionSlotKey *any
-
-type configEnvironmentKey struct {
-	first  *any
-	length int
-}
-
-var defaultConfig = Config{
-	Vars:         "all",
-	Args:         "after-used",
-	CaughtErrors: "all",
-}
+var defaultConfig = parseOptions(nil)
 
 func parseOptionsForContext(ctx rule.RuleContext, options []any) *Config {
 	if len(options) == 0 {
 		return &defaultConfig
 	}
-	var key any
-	if len(options) == 1 {
-		key = configOptionSlotKey(&options[0])
-	} else {
-		key = configEnvironmentKey{
-			first:  &options[0],
-			length: len(options),
-		}
-	}
-	return rule.CachedByEnvironment(ctx, key, func() *Config {
+	return rule.CachedByOptions(ctx, options, func() *Config {
 		parsed := parseOptions(options)
 		return &parsed
 	})
@@ -165,39 +130,19 @@ func parseOptionsFromMap(optsMap map[string]interface{}, config *Config) {
 }
 
 func compilePatterns(config Config) Config {
-	config.varsIgnoreRe = cachedPattern(config.VarsIgnorePattern)
-	config.argsIgnoreRe = cachedPattern(config.ArgsIgnorePattern)
-	config.caughtErrorsIgnoreRe = cachedPattern(config.CaughtErrorsIgnorePattern)
-	config.destructuredArrayIgnoreRe = cachedPattern(config.DestructuredArrayIgnorePattern)
+	// Global admission and eviction belong to esregexp.
+	compile := func(pattern string) *esregexp.RegExp {
+		if pattern == "" {
+			return nil
+		}
+		re, _ := esregexp.Compile(pattern, "u")
+		return re
+	}
+	config.varsIgnoreRe = compile(config.VarsIgnorePattern)
+	config.argsIgnoreRe = compile(config.ArgsIgnorePattern)
+	config.caughtErrorsIgnoreRe = compile(config.CaughtErrorsIgnorePattern)
+	config.destructuredArrayIgnoreRe = compile(config.DestructuredArrayIgnorePattern)
 	return config
-}
-
-func cachedPattern(pattern string) *esregexp.RegExp {
-	if pattern == "" {
-		return nil
-	}
-	patternCache.RLock()
-	cached, ok := patternCache.entries[pattern]
-	patternCache.RUnlock()
-	if ok {
-		return cached
-	}
-	re, _ := esregexp.Compile(pattern, "u")
-	patternCache.Lock()
-	if cached, ok := patternCache.entries[pattern]; ok {
-		patternCache.Unlock()
-		return cached
-	}
-	if len(patternCache.order) == maxCachedPatterns {
-		delete(patternCache.entries, patternCache.order[0])
-		copy(patternCache.order, patternCache.order[1:])
-		patternCache.order[len(patternCache.order)-1] = pattern
-	} else {
-		patternCache.order = append(patternCache.order, pattern)
-	}
-	patternCache.entries[pattern] = re
-	patternCache.Unlock()
-	return re
 }
 
 // isTypeOnlyReference mirrors typescript-eslint's narrow type-only reference

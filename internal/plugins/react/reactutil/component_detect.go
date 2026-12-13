@@ -338,7 +338,7 @@ func GetParentStatelessComponent(node *ast.Node, pragma string, wrappers []Compo
 // the function returns a name bound elsewhere — `return view` ↔
 // `let view = <div/>` etc).
 func IsStatelessReactComponent(fn *ast.Node, pragma string, scopes scopeAnalysis.Provider) bool {
-	return isStatelessReactComponentCore(fn, pragma, nil, nil, scopes, nil)
+	return IsStatelessReactComponentWithWrappers(fn, pragma, nil, nil, scopes)
 }
 
 // IsStatelessReactComponentWithChecker mirrors IsStatelessReactComponent and
@@ -351,7 +351,7 @@ func IsStatelessReactComponent(fn *ast.Node, pragma string, scopes scopeAnalysis
 // honor `settings.componentWrapperFunctions` here, use
 // `IsStatelessReactComponentWithWrappers` instead.
 func IsStatelessReactComponentWithChecker(fn *ast.Node, pragma string, tc *checker.Checker, scopes scopeAnalysis.Provider) bool {
-	return isStatelessReactComponentCore(fn, pragma, tc, nil, scopes, nil)
+	return IsStatelessReactComponentWithWrappers(fn, pragma, tc, nil, scopes)
 }
 
 // IsStatelessReactComponentWithWrappers is the variant that consults a
@@ -370,39 +370,12 @@ func IsStatelessReactComponentWithChecker(fn *ast.Node, pragma string, tc *check
 // Pass `wrappers = nil` for hardcoded defaults; pass the configured
 // `GetComponentWrapperFunctions(...)` list to honor user settings.
 func IsStatelessReactComponentWithWrappers(fn *ast.Node, pragma string, tc *checker.Checker, wrappers []ComponentWrapperEntry, scopes scopeAnalysis.Provider) bool {
-	return isStatelessReactComponentCore(fn, pragma, tc, wrappers, scopes, nil)
-}
-
-// IsStatelessComponent classifies fn as a stateless React component while
-// reusing m's per-file JSX-return cache.
-func (m JSXReturnMatcher) IsStatelessComponent(fn *ast.Node, wrappers []ComponentWrapperEntry) bool {
-	return isStatelessReactComponentCore(fn, m.pragma, m.tc, wrappers, m.scopes, m.query)
-}
-
-// isStatelessReactComponentCore is the shared decision tree. `wrappers`
-// nil means "use hardcoded memo/forwardRef defaults" (matching the legacy
-// public API); non-nil means "consult this list in Branch 11 instead".
-func isStatelessReactComponentCore(
-	fn *ast.Node,
-	pragma string,
-	tc *checker.Checker,
-	wrappers []ComponentWrapperEntry,
-	scopes scopeAnalysis.Provider,
-	jsxQuery func(target *ast.Node, acceptNull bool) bool,
-) bool {
 	if fn == nil {
 		return false
 	}
 	if pragma == "" {
 		pragma = DefaultReactPragma
 	}
-	returnsJSX := func(target *ast.Node, acceptNull bool) bool {
-		if jsxQuery != nil {
-			return jsxQuery(target, acceptNull)
-		}
-		return functionReturnsJSXInternal(target, acceptNull, pragma, tc, scopes)
-	}
-
 	switch fn.Kind {
 	case ast.KindMethodDeclaration, ast.KindGetAccessor, ast.KindSetAccessor:
 		// Object-literal shorthand method / accessor. Upstream's Property
@@ -422,20 +395,17 @@ func isStatelessReactComponentCore(
 				return false
 			}
 			if ast.IsAccessExpression(key) && !ast.IsOptionalChain(key) {
-				return returnsJSX(fn, false)
+				return functionReturnsJSXInternal(fn, false, pragma, tc, scopes)
 			}
-			return returnsJSX(fn, true) && !functionReturnsOnlyNull(fn)
+			return functionReturnsJSXInternal(fn, true, pragma, tc, scopes) && !functionReturnsOnlyNull(fn)
 		}
 		if name == nil || name.Kind != ast.KindIdentifier {
 			return false
 		}
-		return isFirstLetterCapitalized(name.AsIdentifier().Text) && returnsJSX(fn, false)
+		return isFirstLetterCapitalized(name.AsIdentifier().Text) && functionReturnsJSXInternal(fn, false, pragma, tc, scopes)
 	case ast.KindFunctionDeclaration:
-		// Branch: FunctionDeclaration requires (no id && default || capitalized)
-		// AND isReturningJSXOrNull. Anonymous FD is only legal as
-		// `export default function() {...}`. Check the cheap declaration name /
-		// modifier gate before walking the function body or touching the per-file
-		// JSX return cache so lowercase helper declarations exit in O(1).
+		// Anonymous declarations require a default export. Check names
+		// before scanning the body of a potential component.
 		name := fn.Name()
 		if name == nil {
 			if ast.GetCombinedModifierFlags(fn)&ast.ModifierFlagsDefault == 0 {
@@ -444,7 +414,7 @@ func isStatelessReactComponentCore(
 		} else if name.Kind != ast.KindIdentifier || !isFirstLetterCapitalized(name.AsIdentifier().Text) {
 			return false
 		}
-		return returnsJSX(fn, true)
+		return functionReturnsJSXInternal(fn, true, pragma, tc, scopes)
 	case ast.KindFunctionExpression, ast.KindArrowFunction:
 	default:
 		return false
@@ -477,7 +447,7 @@ func isStatelessReactComponentCore(
 
 	// Branch 1 — ExportDefault (strict isReturningJSX).
 	if isExportDefaultAssignment(parent) {
-		return returnsJSX(fn, false)
+		return functionReturnsJSXInternal(fn, false, pragma, tc, scopes)
 	}
 
 	// Branch 2 — VariableDeclarator.
@@ -486,14 +456,14 @@ func isStatelessReactComponentCore(
 		if binding == nil || binding.Kind != ast.KindIdentifier || !isFirstLetterCapitalized(binding.AsIdentifier().Text) {
 			return false
 		}
-		return returnsJSX(fn, true)
+		return functionReturnsJSXInternal(fn, true, pragma, tc, scopes)
 	}
 
 	// Branch 3 — early-reject in ReturnStatement / arrow-expression-body
 	// when not strictly returning JSX.
 	if parent.Kind == ast.KindReturnStatement ||
 		(parent.Kind == ast.KindArrowFunction && utils.ESTreeRuntimeExpression(parent.AsArrowFunction().Body) == fn) {
-		if !returnsJSX(fn, false) {
+		if !functionReturnsJSXInternal(fn, false, pragma, tc, scopes) {
 			return false
 		}
 	}
@@ -507,7 +477,7 @@ func isStatelessReactComponentCore(
 			if left.Kind != ast.KindIdentifier || !isFirstLetterCapitalized(left.AsIdentifier().Text) {
 				return false
 			}
-			return returnsJSX(fn, true)
+			return functionReturnsJSXInternal(fn, true, pragma, tc, scopes)
 		}
 	}
 
@@ -515,7 +485,7 @@ func isStatelessReactComponentCore(
 	// AssignmentExpression / PropertyAssignment position.
 	if parent.Kind == ast.KindArrowFunction && utils.ESTreeRuntimeExpression(parent.AsArrowFunction().Body) == fn {
 		grand := utils.ESTreeParent(parent)
-		if grand != nil && !isMEAssign && returnsJSX(fn, true) {
+		if grand != nil && !isMEAssign && functionReturnsJSXInternal(fn, true, pragma, tc, scopes) {
 			switch grand.Kind {
 			case ast.KindBinaryExpression:
 				bin := grand.AsBinaryExpression()
@@ -552,7 +522,7 @@ func isStatelessReactComponentCore(
 		if funcExpr != nil {
 			funcExpr = funcExpr.Parent
 		}
-		if funcExpr != nil && funcExpr.Parent != nil && !isMEAssign && returnsJSX(fn, true) {
+		if funcExpr != nil && funcExpr.Parent != nil && !isMEAssign && functionReturnsJSXInternal(fn, true, pragma, tc, scopes) {
 			gp := funcExpr.Parent
 			switch gp.Kind {
 			case ast.KindBinaryExpression:
@@ -581,7 +551,7 @@ func isStatelessReactComponentCore(
 		if nameNode != nil && nameNode.Kind == ast.KindComputedPropertyName {
 			keyExpr := ast.SkipParentheses(nameNode.AsComputedPropertyName().Expression)
 			if keyExpr.Kind == ast.KindPropertyAccessExpression || keyExpr.Kind == ast.KindElementAccessExpression {
-				if !returnsJSX(fn, false) && !functionReturnsOnlyNull(fn) {
+				if !functionReturnsJSXInternal(fn, false, pragma, tc, scopes) && !functionReturnsOnlyNull(fn) {
 					return false
 				}
 			}
@@ -603,7 +573,7 @@ func isStatelessReactComponentCore(
 				if !isFirstLetterCapitalized(name.AsIdentifier().Text) {
 					return false
 				}
-				return returnsJSX(fn, false)
+				return functionReturnsJSXInternal(fn, false, pragma, tc, scopes)
 			}
 			return false
 		}
@@ -631,13 +601,13 @@ func isStatelessReactComponentCore(
 		} else {
 			matched = isPragmaComponentWrapperCall(effectiveParent, fn, pragma)
 		}
-		if matched && returnsJSX(fn, true) {
+		if matched && functionReturnsJSXInternal(fn, true, pragma, tc, scopes) {
 			return true
 		}
 	}
 
 	// Branch 12 — require allowed position AND isReturningJSXOrNull.
-	if !isInAllowedPositionForComponent(fn) || !returnsJSX(fn, true) {
+	if !isInAllowedPositionForComponent(fn) || !functionReturnsJSXInternal(fn, true, pragma, tc, scopes) {
 		return false
 	}
 
@@ -975,27 +945,6 @@ func IsDetectedComponent(
 	tc *checker.Checker,
 	scopes scopeAnalysis.Provider,
 ) bool {
-	return isDetectedComponentCore(node, pragma, createClass, wrappers, tc, scopes, nil)
-}
-
-// IsDetectedComponent reports whether node is classified as a React component
-// while reusing m's per-file JSX-return cache.
-func (m JSXReturnMatcher) IsDetectedComponent(
-	node *ast.Node,
-	createClass string,
-	wrappers []ComponentWrapperEntry,
-) bool {
-	return isDetectedComponentCore(node, m.pragma, createClass, wrappers, m.tc, m.scopes, m.query)
-}
-
-func isDetectedComponentCore(
-	node *ast.Node,
-	pragma, createClass string,
-	wrappers []ComponentWrapperEntry,
-	tc *checker.Checker,
-	scopes scopeAnalysis.Provider,
-	jsxQuery func(target *ast.Node, acceptNull bool) bool,
-) bool {
 	if node == nil {
 		return false
 	}
@@ -1006,21 +955,14 @@ func isDetectedComponentCore(
 		ast.KindMethodDeclaration,
 		ast.KindGetAccessor,
 		ast.KindSetAccessor:
-		if isStatelessReactComponentCore(node, pragma, tc, wrappers, scopes, jsxQuery) {
+		if IsStatelessReactComponentWithWrappers(node, pragma, tc, wrappers, scopes) {
 			return true
 		}
 		parent := SkipExpressionWrappersUp(node)
 		if parent != nil && parent.Kind == ast.KindCallExpression &&
-			MatchesAnyComponentWrapperWithChecker(parent, node, wrappers, pragma, tc, scopes) {
-			returnsJSXOrNull := false
-			if jsxQuery != nil {
-				returnsJSXOrNull = jsxQuery(node, true)
-			} else {
-				returnsJSXOrNull = FunctionReturnsJSXOrNullWithChecker(node, pragma, tc, scopes)
-			}
-			if returnsJSXOrNull {
-				return true
-			}
+			MatchesAnyComponentWrapperWithChecker(parent, node, wrappers, pragma, tc, scopes) &&
+			FunctionReturnsJSXOrNullWithChecker(node, pragma, tc, scopes) {
+			return true
 		}
 		return false
 	case ast.KindClassDeclaration, ast.KindClassExpression:

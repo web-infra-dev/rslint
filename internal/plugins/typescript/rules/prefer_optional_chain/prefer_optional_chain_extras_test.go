@@ -361,6 +361,12 @@ func TestCompareNodesDifferentialFuzz(t *testing.T) {
 		"foo.a.b",
 		"(foo?.a).b",
 		"(foo?.a).b.b",
+		"(foo?.a).b()",
+		"(foo?.a).b()!.b()",
+		"(foo?.a).b[0]",
+		"(foo?.a).b[0].b[0]",
+		"(foo?.a).b[0]()",
+		"(foo?.a).b[0]().b[0]()",
 		"foo?.a.b",
 		"foo.#priv",
 		"foo.#priv.b",
@@ -382,124 +388,64 @@ func TestCompareNodesDifferentialFuzz(t *testing.T) {
 	}
 
 	nodes := parseExpressionList(t, exprs)
-	warm := &nodeComparator{
-		memoActive: true,
-		memo:       make(map[[2]*ast.Node]memoComparisonEntry, 256),
-	}
-	var reused nodeComparator
-
 	for i, a := range nodes {
 		for j, b := range nodes {
 			want := baselineCompareNodes(a, b)
-			var cold nodeComparator
-			if gotCold := cold.compareNodes(a, b); gotCold != want {
-				t.Fatalf("cold compareNodes(%q, %q) = %v, want %v", exprs[i], exprs[j], gotCold, want)
+			if got := compareNodes(a, b); got != want {
+				t.Fatalf("compareNodes(%q, %q) = %v, want %v", exprs[i], exprs[j], got, want)
 			}
-			if gotWarm := warm.compareSubNodes(a, b); gotWarm != want {
-				t.Fatalf("warm compareSubNodes(%q, %q) = %v, want %v", exprs[i], exprs[j], gotWarm, want)
-			}
-			reused.resetChain()
-			if gotReused := reused.compareNodes(a, b); gotReused != want {
-				t.Fatalf("reused compareNodes(%q, %q) = %v, want %v", exprs[i], exprs[j], gotReused, want)
+			if nodesEqual(a, b) != (want == NodeComparisonEqual) {
+				t.Fatalf("inconsistent equality for %q and %q", exprs[i], exprs[j])
 			}
 		}
 	}
 }
 
-func TestCompareNodesAsymmetricDepthAndMemoScope(t *testing.T) {
-	// 1. Asymmetric D vs 2D chains (`left.next...(D) && right.next...(2D)`) must
-	// traverse right's spine linearly (2D alignment steps total, not D*(D+1)).
-	for _, d := range []int{64, 128, 256} {
-		nodes := parseExpressionList(t, []string{
-			"left" + strings.Repeat(".next", d),
-			"right" + strings.Repeat(".next", 2*d),
-		})
-		var comp nodeComparator
-		comp.resetChain()
-		if got := comp.compareNodes(nodes[0], nodes[1]); got != NodeComparisonInvalid {
+func TestCompareNodesPrefixes(t *testing.T) {
+	// A long repeated suffix must not restart a prefix search at each depth.
+	for _, d := range []int{64, 128, 256, 1024} {
+		nodes := parseExpressionList(t, []string{"left" + strings.Repeat(".next", d), "right" + strings.Repeat(".next", 2*d)})
+		if got := compareNodes(nodes[0], nodes[1]); got != NodeComparisonInvalid {
 			t.Fatalf("depth %d/%d: compareNodes = %v, want Invalid", d, 2*d, got)
 		}
-		if comp.alignmentSteps > 2*d {
-			t.Fatalf("depth %d/%d: alignmentSteps = %d, want <= %d (strictly O(D))", d, 2*d, comp.alignmentSteps, 2*d)
-		}
 	}
 
-	// 2. One deep chain at the top of a file must not leave memoization active
-	// for subsequent independent shallow chains after resetChain().
-	deepNodes := parseExpressionList(t, []string{
-		"left" + strings.Repeat(".next", 16),
-		"right" + strings.Repeat(".next", 32),
-	})
-	shallowNodes := parseExpressionList(t, []string{"user0", "user0.name", "user1", "user1.name"})
-
-	var comp nodeComparator
-	comp.resetChain()
-	if comp.compareNodes(deepNodes[0], deepNodes[1]) != NodeComparisonInvalid {
-		t.Fatal("expected Invalid on deep 16/32 comparison")
-	}
-	if !comp.memoActive || len(comp.memo) == 0 {
-		t.Fatal("expected deep 16/32 comparison to activate memo")
-	}
-	deepMemoEntries := len(comp.memo)
-
-	for i := 0; i < len(shallowNodes); i += 2 {
-		comp.resetChain()
-		if comp.compareNodes(shallowNodes[i], shallowNodes[i+1]) != NodeComparisonSubset {
-			t.Fatal("expected Subset on shallow comparison")
-		}
-		if comp.memoActive {
-			t.Fatal("expected shallow comparison after resetChain() to keep memoActive == false")
-		}
-		if len(comp.memo) != deepMemoEntries {
-			t.Fatalf("shallow comparison wrote to memo: len = %d, want %d", len(comp.memo), deepMemoEntries)
-		}
-	}
-
-	// 3. Ordinary optional-chain prefixes on a fresh comparator must allocate 0 B
-	// (0 spine index slots and 0 memo entries).
 	for _, exprPair := range [][2]string{
 		{"user", "user.profile.name"},
+		{"x[0]", "x[0][0]"},
+		{"f()", "f()()"},
+		{"rows[key(0, 1, 2, 3, 4, 5)]", "rows[key(0, 1, 2, 3, 4, 5)][key(0, 1, 2, 3, 4, 5).length]"},
+		{"cache[user.a.b.c.d.e.f.g.h]", "cache[user.a.b.c.d.e.f.g.h][user.a.b.c.d.e.f.g.h.id]"},
 		{"user", "user.profile.name.first"},
 		{"user", "user.profile.account.contact.name.first"},
 		{"user.profile.account.contact.name", "user.profile.account.contact.name.first"},
 	} {
 		pairNodes := parseExpressionList(t, []string{exprPair[0], exprPair[1]})
-		var fresh nodeComparator
-		if fresh.compareNodes(pairNodes[0], pairNodes[1]) != NodeComparisonSubset {
+
+		if compareNodes(pairNodes[0], pairNodes[1]) != NodeComparisonSubset {
 			t.Fatalf("compareNodes(%q, %q) != Subset", exprPair[0], exprPair[1])
 		}
-		if cap(fresh.spineNodes) != 0 || fresh.memoActive || fresh.memo != nil {
-			t.Fatalf("ordinary prefix (%q, %q) allocated spine/memo state (spineCap=%d memoActive=%v memo=%v)",
-				exprPair[0], exprPair[1], cap(fresh.spineNodes), fresh.memoActive, fresh.memo != nil)
-		}
 		if allocs := testing.AllocsPerRun(100, func() {
-			var c nodeComparator
-			if c.compareNodes(pairNodes[0], pairNodes[1]) != NodeComparisonSubset {
+			if compareNodes(pairNodes[0], pairNodes[1]) != NodeComparisonSubset {
 				t.Fatal("expected Subset")
 			}
 		}); allocs != 0 {
-			t.Fatalf("ordinary prefix (%q, %q) allocated %v allocs/op on fresh comparator, want 0",
+			t.Fatalf("ordinary prefix (%q, %q) allocated %v allocs/op, want 0",
 				exprPair[0], exprPair[1], allocs)
 		}
 	}
 
-	// 4. Successive prefix ladders (`user && user.p1 && user.p1.p2 && ...`)
-	// compare disjoint operand subtrees and must keep memoization inactive with
-	// zero cache writes and zero comparator allocations across 4..24 operands.
+	// Successive prefix ladders (`user && user.p1 && user.p1.p2 && ...`)
+	// compare disjoint operand subtrees and must have
+	// zero comparator allocations across 4..24 operands.
 	for _, count := range []int{4, 6, 8, 12, 24} {
 		exprs := buildOperandLadderExprs(count)
 		ladderNodes := parseExpressionList(t, exprs)
 		if allocs := testing.AllocsPerRun(50, func() {
-			var ladderComp nodeComparator
-			ladderComp.resetChain()
 			for i := range len(ladderNodes) - 1 {
-				if ladderComp.compareNodes(ladderNodes[i], ladderNodes[i+1]) != NodeComparisonSubset {
+				if compareNodes(ladderNodes[i], ladderNodes[i+1]) != NodeComparisonSubset {
 					t.Fatalf("count=%d step=%d: expected Subset", count, i)
 				}
-			}
-			if ladderComp.memoActive || ladderComp.memo != nil || ladderComp.memoWrites != 0 || ladderComp.memoHits != 0 {
-				t.Fatalf("count=%d: unexpected memo state (active=%v writes=%d hits=%d)",
-					count, ladderComp.memoActive, ladderComp.memoWrites, ladderComp.memoHits)
 			}
 		}); allocs != 0 {
 			t.Fatalf("count=%d operand ladder allocated %v allocs/op, want 0", count, allocs)
@@ -541,10 +487,7 @@ func TestCompareNodesAsymmetricDepthAndMemoScope(t *testing.T) {
 		if reports != 1 {
 			t.Fatalf("count=%d typed AnalyzeChain reports = %d, want 1", count, reports)
 		}
-		if chainAnalyzer.comparator.memoWrites != 0 || chainAnalyzer.comparator.memoHits != 0 || chainAnalyzer.comparator.memo != nil {
-			t.Fatalf("count=%d typed AnalyzeChain memoWrites=%d memoHits=%d, want 0/0",
-				count, chainAnalyzer.comparator.memoWrites, chainAnalyzer.comparator.memoHits)
-		}
+
 	}
 }
 
@@ -671,8 +614,8 @@ func BenchmarkCompareNodesRealPrefixes(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			for b.Loop() {
-				var fresh nodeComparator
-				if fresh.compareNodes(left, right) != NodeComparisonSubset {
+
+				if compareNodes(left, right) != NodeComparisonSubset {
 					b.Fatal("expected Subset")
 				}
 			}
@@ -683,12 +626,12 @@ func BenchmarkCompareNodesRealPrefixes(b *testing.B) {
 func BenchmarkCompareNodesShallow(b *testing.B) {
 	nodes := parseExpressionList(b, []string{"a", "a.b"})
 	a, ab := nodes[0], nodes[1]
-	var comp nodeComparator
+
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		comp.resetChain()
-		if comp.compareNodes(a, ab) != NodeComparisonSubset {
+
+		if compareNodes(a, ab) != NodeComparisonSubset {
 			b.Fatal("unexpected comparison result")
 		}
 	}
@@ -698,12 +641,12 @@ func BenchmarkCompareNodesDeepLeftVsBareRight(b *testing.B) {
 	deep := "source" + strings.Repeat(".next", 128)
 	nodes := parseExpressionList(b, []string{deep, "enabled"})
 	left, right := nodes[0], nodes[1]
-	var comp nodeComparator
+
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		comp.resetChain()
-		if comp.compareNodes(left, right) != NodeComparisonInvalid {
+
+		if compareNodes(left, right) != NodeComparisonInvalid {
 			b.Fatal("unexpected comparison result")
 		}
 	}
@@ -715,12 +658,12 @@ func BenchmarkCompareNodesEqualDepthMismatchedRoots(b *testing.B) {
 			suffix := strings.Repeat(".next", depth)
 			nodes := parseExpressionList(b, []string{"left" + suffix, "right" + suffix})
 			left, right := nodes[0], nodes[1]
-			var comp nodeComparator
+
 			b.ReportAllocs()
 			b.ResetTimer()
 			for b.Loop() {
-				comp.resetChain()
-				if comp.compareNodes(left, right) != NodeComparisonInvalid {
+
+				if compareNodes(left, right) != NodeComparisonInvalid {
 					b.Fatal("unexpected comparison result")
 				}
 			}
@@ -736,58 +679,13 @@ func BenchmarkCompareNodesAsymmetricDepth(b *testing.B) {
 				"right" + strings.Repeat(".next", 2*d),
 			})
 			left, right := nodes[0], nodes[1]
-			var comp nodeComparator
+
 			b.ReportAllocs()
 			b.ResetTimer()
 			for b.Loop() {
-				comp.resetChain()
-				if comp.compareNodes(left, right) != NodeComparisonInvalid {
+
+				if compareNodes(left, right) != NodeComparisonInvalid {
 					b.Fatal("unexpected comparison result")
-				}
-			}
-		})
-	}
-}
-
-func BenchmarkCompareNodesMemoOrder(b *testing.B) {
-	deep := parseExpressionList(b, []string{
-		"left" + strings.Repeat(".next", 16),
-		"right" + strings.Repeat(".next", 32),
-	})
-	shallowExprs := make([]string, 0, 512)
-	for i := range 256 {
-		name := "user" + strconv.Itoa(i)
-		shallowExprs = append(shallowExprs, name, name+".name")
-	}
-	shallow := parseExpressionList(b, shallowExprs)
-
-	for _, deepFirst := range []bool{false, true} {
-		label := "deep_last"
-		if deepFirst {
-			label = "deep_first"
-		}
-		b.Run(label, func(b *testing.B) {
-			b.ReportAllocs()
-			b.ResetTimer()
-			for b.Loop() {
-				var comp nodeComparator
-				if deepFirst {
-					comp.resetChain()
-					if comp.compareNodes(deep[0], deep[1]) != NodeComparisonInvalid {
-						b.Fatal("unexpected deep comparison result")
-					}
-				}
-				for i := 0; i < len(shallow); i += 2 {
-					comp.resetChain()
-					if comp.compareNodes(shallow[i], shallow[i+1]) != NodeComparisonSubset {
-						b.Fatal("unexpected shallow comparison result")
-					}
-				}
-				if !deepFirst {
-					comp.resetChain()
-					if comp.compareNodes(deep[0], deep[1]) != NodeComparisonInvalid {
-						b.Fatal("unexpected deep comparison result")
-					}
 				}
 			}
 		})
@@ -806,38 +704,23 @@ func BenchmarkCompareNodesDeepWhere12(b *testing.B) {
 	nodes := parseExpressionList(b, []string{e1.String(), e2.String()})
 	n1, n2 := nodes[0], nodes[1]
 
-	var comp nodeComparator
-	b.Run("cold_per_file", func(b *testing.B) {
-		b.ReportAllocs()
-		b.ResetTimer()
-		for b.Loop() {
-			var cold nodeComparator
-			if cold.compareNodes(n1, n2) != NodeComparisonInvalid {
-				b.Fatal("unexpected comparison result")
-			}
+	b.ReportAllocs()
+	for b.Loop() {
+		if compareNodes(n1, n2) != NodeComparisonInvalid {
+			b.Fatal("unexpected comparison result")
 		}
-	})
-	b.Run("warm_same_file", func(b *testing.B) {
-		b.ReportAllocs()
-		b.ResetTimer()
-		for b.Loop() {
-			comp.resetChain()
-			if comp.compareNodes(n1, n2) != NodeComparisonInvalid {
-				b.Fatal("unexpected comparison result")
-			}
-		}
-	})
+	}
 }
 
 func BenchmarkCompareNodesOperandLadder12(b *testing.B) {
 	nodes := parseExpressionList(b, buildOperandLadderExprs(12))
-	var comp nodeComparator
+
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		comp.resetChain()
+
 		for i := range len(nodes) - 1 {
-			if comp.compareNodes(nodes[i], nodes[i+1]) != NodeComparisonSubset {
+			if compareNodes(nodes[i], nodes[i+1]) != NodeComparisonSubset {
 				b.Fatal("expected Subset")
 			}
 		}

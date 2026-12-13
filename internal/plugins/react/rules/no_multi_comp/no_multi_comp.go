@@ -5,6 +5,7 @@ import (
 	"sort"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/checker"
 	"github.com/web-infra-dev/rslint/internal/plugins/react/reactutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
@@ -65,14 +66,12 @@ type componentEntry struct {
 //     own (capitalized name, returns JSX, in an allowed position): register
 //     the FunctionLike itself.
 func collectComponents(
-	ctx rule.RuleContext,
+	sf *ast.SourceFile,
 	pragma, createClass string,
 	wrappers []reactutil.ComponentWrapperEntry,
+	tc *checker.Checker,
 	scopes scopeAnalysis.Provider,
 ) []componentEntry {
-	sf := ctx.SourceFile
-	tc := ctx.TypeChecker
-	jsxReturns := reactutil.NewJSXReturnMatcher(ctx, pragma, scopes)
 	seen := map[*ast.Node]bool{}
 	var entries []componentEntry
 
@@ -124,7 +123,7 @@ func collectComponents(
 			if reactutil.IsAsyncGeneratorFunction(n) {
 				break
 			}
-			if jsxReturns.IsStatelessComponent(n, wrappers) {
+			if reactutil.IsStatelessReactComponentWithWrappers(n, pragma, tc, wrappers, scopes) {
 				add(n)
 			}
 		case ast.KindFunctionDeclaration,
@@ -158,7 +157,7 @@ func collectComponents(
 			if directInWrapper && reactutil.WrapperWrapsKnownSiblingComponent(directParent, n) {
 				break
 			}
-			if jsxReturns.IsStatelessComponent(n, wrappers) {
+			if reactutil.IsStatelessReactComponentWithWrappers(n, pragma, tc, wrappers, scopes) {
 				// Pragma-wrapper redirect: upstream's
 				// `getStatelessComponent` returns
 				// `getPragmaComponentWrapper(node)` — the OUTER-MOST
@@ -171,7 +170,7 @@ func collectComponents(
 				} else {
 					add(n)
 				}
-			} else if directInWrapper && jsxReturns.ReturnsJSXOrNull(n) {
+			} else if directInWrapper && reactutil.FunctionReturnsJSXOrNullWithChecker(n, pragma, tc, scopes) {
 				// User-configured wrapper fallback — same shape as
 				// reactutil.IsDetectedComponent's FunctionLike arm. The
 				// `IsStatelessReactComponentWithWrappers` decision tree
@@ -267,7 +266,7 @@ var NoMultiCompRule = rule.Rule{
 		wrappers := reactutil.GetComponentWrapperFunctions(ctx.Settings, pragma)
 		scopes := scopeAnalysis.For(ctx)
 
-		entries := collectComponents(ctx, pragma, createClass, wrappers, scopes)
+		entries := collectComponents(ctx.SourceFile, pragma, createClass, wrappers, ctx.TypeChecker, scopes)
 
 		kept := entries
 		if opts.IgnoreStateless {

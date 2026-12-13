@@ -211,6 +211,23 @@ func TestNesting_SwitchCaseCompositions(t *testing.T) {
 		// String switch with multiple cases
 		{Code: "declare const s: string;\nswitch (s) { case 'a': break; case 'b': break; default: break; }\n"},
 	}, []rule_tester.InvalidTestCase{
+		{
+			Code: "declare const s: string;\nswitch (s) { case 'a':\n switch (true) { case false: break; }\n case 'b': break;\n case null: break; }",
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "comparisonBetweenLiteralTypes", Line: 3, Column: 23},
+				{MessageId: "noOverlapBooleanExpression", Line: 5, Column: 7},
+			},
+		},
+		{
+			Code: "switch (true) { case false:\n switch (1) { case 2:\n switch ('a') { case 'b': break; }\n case 3: break; }\n case false: break; }",
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "comparisonBetweenLiteralTypes", Line: 1},
+				{MessageId: "comparisonBetweenLiteralTypes", Line: 2},
+				{MessageId: "comparisonBetweenLiteralTypes", Line: 3},
+				{MessageId: "comparisonBetweenLiteralTypes", Line: 4},
+				{MessageId: "comparisonBetweenLiteralTypes", Line: 5},
+			},
+		},
 		// Literal discriminant vs impossible case
 		{
 			Code:   "const x = 'a' as const;\nswitch (x) { case 'b': break; }\n",
@@ -363,6 +380,8 @@ func TestNesting_TypePredicateCombinations(t *testing.T) {
 	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &NoUnnecessaryConditionRule, []rule_tester.ValidTestCase{
 		// Type guard on unknown — necessary
 		{Code: "function isString(x: unknown): x is string { return typeof x === 'string'; }\ndeclare const u: unknown;\nif (isString(u)) {}\n", Options: map[string]interface{}{"checkTypePredicates": true}},
+		// Unresolved predicate parameter names have no argument index.
+		{Code: "declare function isString(x: unknown): y is string; isString('x');", Options: map[string]any{"checkTypePredicates": true}},
 		// Type guard narrowing wider → narrower (not subtype)
 		{Code: "interface A { a: string }\ninterface B { a: string; b: number }\nfunction isB(x: A): x is B { return 'b' in x; }\ndeclare const a: A;\nif (isB(a)) {}\n", Options: map[string]interface{}{"checkTypePredicates": true}},
 		// Assertion on boolean condition — necessary

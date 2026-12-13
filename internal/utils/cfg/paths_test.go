@@ -1,6 +1,8 @@
 package cfg
 
 import (
+	"fmt"
+	"math/rand/v2"
 	"strings"
 	"testing"
 
@@ -635,4 +637,694 @@ func buildPathTestGraph(t *testing.T, code string) (*Graph[string], map[string][
 		}
 	}
 	return graph, locations
+}
+
+type baselineCycleAnalyzer[E any] struct {
+	graph  *Graph[E]
+	blocks []pathBlockState
+	state  []cycleBlockState
+	path   []int
+}
+
+func newBaselineCycleAnalyzer[E any](graph *Graph[E]) *baselineCycleAnalyzer[E] {
+	blockCount := len(graph.Blocks)
+	blocks := make([]pathBlockState, blockCount)
+	for _, block := range graph.ThrownBlocks {
+		if block != nil && block.Reachable {
+			blocks[block.Index()].flags |= pathThrown | pathExit
+		}
+	}
+	for _, block := range graph.FinalBlocks {
+		if block != nil && block.Reachable {
+			blocks[block.Index()].flags |= pathExit
+			if blocks[block.Index()].flags&pathThrown != 0 {
+				continue
+			}
+			blocks[block.Index()].flags |= pathFinal
+		}
+	}
+	cp := newCyclePaths(graph, blocks, nil)
+	b := &baselineCycleAnalyzer[E]{
+		graph:  graph,
+		blocks: blocks,
+		state:  cp.state,
+		path:   cp.path,
+	}
+	b.countToEnd(0)
+	return b
+}
+
+func (b *baselineCycleAnalyzer[E]) countToEnd(index int) bool {
+	return b.count(index, -1)
+}
+
+func (b *baselineCycleAnalyzer[E]) isCyclic(block *Block[E]) bool {
+	b.countToEnd(block.Index())
+	return b.blocks[block.Index()].flags&pathCyclic != 0
+}
+
+func (b *baselineCycleAnalyzer[E]) count(index int, barrierStart int) bool {
+	if active := b.state[index].activeAt; active >= 0 {
+		cycleStart := int(active) + 1
+		cycleEnd := len(b.path)
+		if barrierStart > int(active) {
+			cycleEnd = barrierStart
+		}
+		for _, member := range b.path[cycleStart:cycleEnd] {
+			b.blocks[member].flags |= pathCyclic
+		}
+		return false
+	}
+	if b.state[index].flags&cycleToKnown != 0 {
+		return b.state[index].flags&cycleToEnd != 0
+	}
+
+	b.state[index].activeAt = int32(len(b.path))
+	b.path = append(b.path, index)
+	hasPath := false
+	block := b.graph.Blocks[index]
+	traverse := b.state[index].flags&cycleThrown == 0
+	if !traverse {
+		for _, successor := range block.Successors {
+			if successor != nil && successor.Reachable {
+				traverse = true
+				break
+			}
+		}
+	}
+	if traverse {
+		hasPath = b.blocks[index].flags&pathFinal != 0
+		hasSuccessor := false
+		for successorIndex, successor := range block.Successors {
+			if successor == nil || !successor.Reachable {
+				continue
+			}
+			hasSuccessor = true
+			nextBarrier := barrierStart
+			if successorIndex < len(block.cycleBarrier) && block.cycleBarrier[successorIndex] {
+				nextBarrier = len(b.path)
+			}
+			if b.count(successor.Index(), nextBarrier) {
+				hasPath = true
+			}
+		}
+		if !hasSuccessor && b.state[index].flags&cycleThrown == 0 {
+			hasPath = true
+		}
+	}
+	b.path = b.path[:len(b.path)-1]
+	b.state[index].activeAt = -1
+
+	if hasPath || !b.graph.Blocks[index].Reachable {
+		b.state[index].flags |= cycleToKnown
+		if hasPath {
+			b.state[index].flags |= cycleToEnd
+		} else {
+			b.state[index].flags &^= cycleToEnd
+		}
+	} else {
+		b.state[index].flags &^= cycleToKnown
+	}
+	return hasPath
+}
+
+func TestCycleEntryHeadDeadEndIsMarkedFromInsideCycle(t *testing.T) {
+	t.Parallel()
+	// 0 -> 1 <-> 2 -> 3 (thrown dead-end).
+	// During AnalyzePaths (countToEnd(0)), block 1 is the cycle entry head so
+	// cycleStart = active(1)+1 marks only block 2 as cyclic. Block 1 MUST NOT
+	// cache a permanent result because a subsequent
+	// IsCyclic(block 1) after IsCyclic(block 2) marks block 1 as cyclic.
+	blocks := make([]*Block[int], 4)
+	for i := range blocks {
+		blocks[i] = &Block[int]{Reachable: true, index: int32(i)}
+	}
+	blocks[0].Successors = []*Block[int]{blocks[1]}
+	blocks[1].Successors = []*Block[int]{blocks[2]}
+	blocks[2].Successors = []*Block[int]{blocks[1], blocks[3]}
+	graph := &Graph[int]{
+		Blocks:       blocks,
+		ThrownBlocks: []*Block[int]{blocks[3]},
+	}
+
+	got := AnalyzePaths(graph)
+	want := newBaselineCycleAnalyzer(graph)
+	for _, idx := range []int{2, 1, 0, 3} {
+		if gotC, wantC := got.IsCyclic(blocks[idx]), want.isCyclic(blocks[idx]); gotC != wantC {
+			t.Fatalf("block %d IsCyclic = %v, want %v", idx, gotC, wantC)
+		}
+	}
+	if !got.IsCyclic(blocks[1]) {
+		t.Fatal("cycle entry head leading only to throw should be cyclic once queried from inside cycle")
+	}
+}
+
+func TestSwitchReentryExcludesTheInnerHeader(t *testing.T) {
+	t.Parallel()
+	// The switch enters 2 through a barrier. The cycle 2 -> 3 -> 2
+	// must exclude its own header until a query enters through 3.
+	blocks := make([]*Block[int], 5)
+	for i := range blocks {
+		blocks[i] = &Block[int]{Reachable: true, index: int32(i)}
+	}
+	blocks[0].Successors = []*Block[int]{blocks[1]}
+	blocks[1].Successors = []*Block[int]{blocks[2]}
+	blocks[1].cycleBarrier = []bool{true}
+	blocks[2].Successors = []*Block[int]{blocks[3], blocks[4]}
+	blocks[3].Successors = []*Block[int]{blocks[4], blocks[2]}
+	blocks[4].Successors = []*Block[int]{blocks[1]}
+
+	analysis := AnalyzePaths(&Graph[int]{Blocks: blocks})
+	if analysis.IsCyclic(blocks[2]) {
+		t.Fatal("entering through the inner header must exclude it")
+	}
+	if !analysis.IsCyclic(blocks[3]) || !analysis.IsCyclic(blocks[2]) {
+		t.Fatal("entering from inside must mark the inner header")
+	}
+}
+
+func TestCyclePathsDifferentialFuzz(t *testing.T) {
+	t.Parallel()
+	rng := rand.New(rand.NewPCG(0x5eed1234, 0x99887766))
+
+	for graphIdx := range 1000 {
+		// Keep n <= 12 so the un-memoized exponential baseline reference finishes quickly.
+		n := 2 + rng.IntN(11)
+		blocks := make([]*Block[int], n)
+		for i := range n {
+			reachable := i == 0 || rng.IntN(8) != 0
+			blocks[i] = &Block[int]{
+				Reachable: reachable,
+				index:     int32(i),
+			}
+		}
+
+		var finals, thrownBlocks []*Block[int]
+		for i := range n {
+			deg := rng.IntN(4)
+			if deg > 0 {
+				successors := make([]*Block[int], 0, deg)
+				var barriers []bool
+				for s := range deg {
+					target := blocks[rng.IntN(n)]
+					successors = append(successors, target)
+					if rng.IntN(6) == 0 {
+						if barriers == nil {
+							barriers = make([]bool, deg)
+						}
+						barriers[s] = true
+					}
+				}
+				blocks[i].Successors = successors
+				blocks[i].cycleBarrier = barriers
+			}
+			if rng.IntN(5) == 0 {
+				thrownBlocks = append(thrownBlocks, blocks[i])
+			}
+			if rng.IntN(5) == 0 {
+				finals = append(finals, blocks[i])
+			}
+		}
+
+		graph := &Graph[int]{
+			Blocks:       blocks,
+			FinalBlocks:  finals,
+			ThrownBlocks: thrownBlocks,
+		}
+
+		// Check three distinct query schedules (forward, reverse, random permutation)
+		// because cyclePaths memoization order is intentionally order-sensitive.
+		for schedule := range 3 {
+			got := AnalyzePaths(graph)
+			want := newBaselineCycleAnalyzer(graph)
+
+			for i := range n {
+				gotHas := got.cyclePaths.state[i].flags&cycleToEnd != 0
+				wantHas := want.state[i].flags&cycleToEnd != 0
+				if gotHas != wantHas {
+					t.Fatalf("graph %d schedule %d initial block %d cycleToEnd = %v, want %v", graphIdx, schedule, i, gotHas, wantHas)
+				}
+				gotFlag := got.blocks[i].flags&pathCyclic != 0
+				wantFlag := want.blocks[i].flags&pathCyclic != 0
+				if gotFlag != wantFlag {
+					t.Fatalf("graph %d schedule %d initial block %d pathCyclic = %v, want %v", graphIdx, schedule, i, gotFlag, wantFlag)
+				}
+			}
+
+			order := make([]int, n)
+			for i := range n {
+				switch schedule {
+				case 0:
+					order[i] = i
+				case 1:
+					order[i] = n - 1 - i
+				default:
+					order[i] = i
+				}
+			}
+			if schedule == 2 {
+				rng.Shuffle(n, func(i, j int) { order[i], order[j] = order[j], order[i] })
+			}
+
+			for _, idx := range order {
+				gotEnd := got.cyclePaths.countToEnd(idx)
+				wantEnd := want.countToEnd(idx)
+				if gotEnd != wantEnd {
+					t.Fatalf("graph %d schedule %d countToEnd(%d) = %v, want %v", graphIdx, schedule, idx, gotEnd, wantEnd)
+				}
+				gotC := got.IsCyclic(blocks[idx])
+				wantC := want.isCyclic(blocks[idx])
+				if gotC != wantC {
+					t.Fatalf("graph %d schedule %d IsCyclic(%d) = %v, want %v", graphIdx, schedule, idx, gotC, wantC)
+				}
+				// A query may mark a different block that is read much later.
+				for j := range n {
+					marked := want.blocks[j].flags&pathCyclic != 0
+					if got.cyclePaths.marked(j) != marked {
+						t.Fatalf("graph %d schedule %d after %d, block %d cyclic = %v, want %v", graphIdx, schedule, idx, j, !marked, marked)
+					}
+				}
+			}
+		}
+	}
+}
+
+func buildDiamondThrowGraph(b testing.TB, diamonds int, endWithThrow bool) *Graph[string] {
+	b.Helper()
+	var sb strings.Builder
+	sb.WriteString("function f(x) {\n")
+	for i := range diamonds {
+		fmt.Fprintf(&sb, "  if (x[%d]) step(%d); else other(%d);\n", i, i, i)
+	}
+	if endWithThrow {
+		sb.WriteString("  throw new Error('boom');\n}\n")
+	} else {
+		sb.WriteString("  return x;\n}\n")
+	}
+	source := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/bench.ts",
+		PathKey:  "/bench.ts",
+	}, sb.String(), core.ScriptKindTS)
+	var root *ast.Node
+	source.AsNode().ForEachChild(func(node *ast.Node) bool {
+		if ast.IsFunctionLike(node) {
+			root = node
+			return true
+		}
+		return false
+	})
+	if root == nil {
+		b.Fatal("benchmark source has no function root")
+	}
+	return Build(root, Hooks[string]{})
+}
+
+func TestAnalyzePaths22DiamondThrow(t *testing.T) {
+	t.Parallel()
+	graph := buildDiamondThrowGraph(t, 22, true)
+	analysis := AnalyzePaths(graph)
+	for _, blk := range graph.Blocks {
+		if analysis.IsCyclic(blk) {
+			t.Fatalf("acyclic diamond-throw block %d reported cyclic", blk.Index())
+		}
+	}
+}
+
+func TestDeadEndDiamondsAcrossLoop(t *testing.T) {
+	t.Parallel()
+	branches := strings.Repeat("if (x.flag) a(); else b(); ", 20)
+	for _, body := range []string{
+		branches + "while (x.more) work();",
+		"while (x.more) {" + branches + "}",
+		"while (x.more) {" + branches + "while (x.inner) work(); }",
+		"while (x.more) {switch (x) { case 0: break; case 1:" + branches + "}}",
+		"while (x.more) {" + strings.Repeat("switch (x) { case 0: break; case 1: a(); }", 16) + "}",
+		strings.Repeat("while(x){ if(x){ switch(x){default: a();} } ", 16) + "b();" + strings.Repeat("}", 16),
+	} {
+		graph, marks := buildPathTestGraph(t, "function f(x){markHook(); "+body+" throw Error();}")
+		analysis := AnalyzePaths(graph)
+		if analysis.IsCyclic(marks["markHook"][0]) {
+			t.Fatal("the hook before the loop cannot be cyclic")
+		}
+		if visits := analysis.cyclePaths.visits; visits > len(graph.Blocks) {
+			t.Fatalf("expanded %d blocks for %d distinct blocks", visits, len(graph.Blocks))
+		}
+	}
+}
+
+func TestDeadEndNestedLoopReentry(t *testing.T) {
+	t.Parallel()
+	const depth = 18
+	for _, tc := range []struct {
+		before, after string
+		cyclic        bool
+	}{
+		{"", "", true},
+		{"", "switch(x){default: work();}", true},
+		{"", "while(x){switch(x){default: work();}}", true},
+		{"switch(x){default: work();}", "", false},
+		{"switch(x){default: work();}", "switch(x){default: work();}", true},
+		{"switch(x){case 0: break; case 1: work();}", "", true},
+	} {
+		code := "function f(x){" + strings.Repeat("do{if (x) break; "+tc.before, depth) + "markHook();" + tc.after + strings.Repeat("}while(x);", depth) + "throw Error();}"
+		graph, marks := buildPathTestGraph(t, code)
+		analysis := AnalyzePaths(graph)
+		if got := analysis.IsCyclic(marks["markHook"][0]); got != tc.cyclic {
+			t.Fatalf("switches %q / %q: cyclic=%v, want %v", tc.before, tc.after, got, tc.cyclic)
+		}
+		if visits := analysis.cyclePaths.visits; visits > 2*len(graph.Blocks) {
+			t.Fatalf("expanded %d blocks for %d blocks across analysis and reentry", visits, len(graph.Blocks))
+		}
+	}
+}
+
+func TestDeadEndLoopExitSwitches(t *testing.T) {
+	t.Parallel()
+	const depth = 16
+	for _, tail := range []string{
+		strings.Repeat("switch(x){default:work();}}while(x);", depth),
+		"switch(x){default:}" + strings.Repeat("while(x){}}while(x);", depth),
+		"switch(x){default:}" + strings.Repeat("while(x){switch(x){default:}}}while(x);", depth),
+	} {
+		code := "function f(x){" + strings.Repeat("do{if (x) break;", depth) + "markHook();" + tail + "throw Error();}"
+		graph, marks := buildPathTestGraph(t, code)
+		analysis := AnalyzePaths(graph)
+		analysis.IsCyclic(marks["markHook"][0])
+		if visits := analysis.cyclePaths.visits; visits > 2*len(graph.Blocks) {
+			t.Fatalf("expanded %d blocks for %d distinct blocks", visits, len(graph.Blocks))
+		}
+	}
+}
+
+func TestSwitchReentryMarksOnlyReachablePrefixes(t *testing.T) {
+	t.Parallel()
+	const arms = 16
+	body := "while(x){switch(x){case 0: break;default:markHook(); if(x) continue; while(y){" + strings.Repeat("if(u) bar(); else foo();", arms) + "}}}throw Error();"
+	graph, marks := buildPathTestGraph(t, "function f(x){"+body+"}")
+	analysis := AnalyzePaths(graph)
+	analysis.IsCyclic(marks["markHook"][0])
+	// Observe all deferred effects as well as the directly queried block.
+	for _, b := range graph.Blocks {
+		analysis.cyclePaths.marked(b.Index())
+	}
+	if visits := analysis.cyclePaths.visits; visits > 2*len(graph.Blocks) {
+		t.Fatalf("expanded %d blocks for %d distinct blocks", visits, len(graph.Blocks))
+	}
+}
+
+func TestSwitchReentryKeepsTheReturnPathOpen(t *testing.T) {
+	t.Parallel()
+	branches := strings.Repeat("if(x) work();", 18)
+	for _, body := range []string{
+		strings.Repeat("while(y){", 16) + "markA();switch(x){default:markB();}" + strings.Repeat("if(z)break;}", 16),
+		"do{if(x)break;markA();switch(x){default:markB();}}while(x);" + branches,
+		"while(y){markA();switch(x){default:markB();}if(z)y();else break;" + branches + "}",
+	} {
+		graph, marks := buildPathTestGraph(t, "function f(x){while(x){switch(x){default:"+body+"}}throw e;}")
+		analysis := AnalyzePaths(graph)
+		for _, name := range []string{"markA", "markB"} {
+			before := analysis.cyclePaths.visits
+			if !analysis.IsCyclic(marks[name][0]) {
+				t.Fatalf("%s should be cyclic", name)
+			}
+			if visits := analysis.cyclePaths.visits - before; visits > 2*len(graph.Blocks) {
+				t.Fatalf("%s expanded %d blocks for %d distinct blocks", name, visits, len(graph.Blocks))
+			}
+		}
+	}
+}
+
+func TestSwitchFallthroughSharesLoopSuffixes(t *testing.T) {
+	t.Parallel()
+	const hooks = 256
+	for _, statement := range []string{
+		"if(x)markHook();",
+		"if(x){markHook();while(y){switch(x){default:}}}",
+	} {
+		body := "function f(x){while(x){switch(x){case -1:break;default:" + strings.Repeat(statement, hooks) + "}}throw e;}"
+		graph, marks := buildPathTestGraph(t, body)
+		if len(marks["markHook"]) != hooks {
+			t.Fatalf("got %d hook blocks, want %d", len(marks["markHook"]), hooks)
+		}
+		analysis := AnalyzePaths(graph)
+		for i, block := range marks["markHook"] {
+			// The first query excludes its own header and marks the suffix.
+			if got := analysis.IsCyclic(block); got != (i > 0) {
+				t.Fatalf("hook %d cyclic = %v, want %v", i, got, i > 0)
+			}
+		}
+		if visits := analysis.cyclePaths.visits; visits > 3*len(graph.Blocks) {
+			t.Fatalf("expanded %d blocks for %d distinct blocks", visits, len(graph.Blocks))
+		}
+	}
+}
+
+func TestNestedContinuesShareCompletedHeaders(t *testing.T) {
+	t.Parallel()
+	const depth = 22
+	code := "function C(a,b,c,z){" + strings.Repeat("while(a){if(b)continue;", depth) +
+		"switch(z){default:markHook();}" + strings.Repeat("if(c)continue;}", depth) + "throw e;}"
+	g, marks := buildPathTestGraph(t, code)
+	paths := AnalyzePaths(g)
+	if paths.IsCyclic(marks["markHook"][0]) {
+		t.Fatal("the switch barrier should exclude the Hook")
+	}
+	if visits := paths.cyclePaths.visits; visits > 3*len(g.Blocks) {
+		t.Fatalf("expanded %d blocks for %d blocks", visits, len(g.Blocks))
+	}
+}
+
+func TestCatchAndNormalExitShareLoopSuffix(t *testing.T) {
+	t.Parallel()
+	const depth = 18
+	code := "function C(x){" + strings.Repeat("while(x){try{x();", depth) +
+		"switch(x){default:markHook();}" + strings.Repeat("}catch{}}", depth) + "throw e;}"
+	g, marks := buildPathTestGraph(t, code)
+	paths := AnalyzePaths(g)
+	if paths.IsCyclic(marks["markHook"][0]) {
+		t.Fatal("the switch barrier should exclude the Hook")
+	}
+	if visits := paths.cyclePaths.visits; visits > 3*len(g.Blocks) {
+		t.Fatalf("expanded %d blocks for %d blocks", visits, len(g.Blocks))
+	}
+}
+
+func TestReenterAtSoleClippedHeader(t *testing.T) {
+	t.Parallel()
+	const depth = 18
+	code := "function C(x){while(x){" + strings.Repeat("while(x){switch(x){case 1:break;default:", depth) +
+		"markHook();" + strings.Repeat("}}if(y)continue;", depth) + "}throw e;}"
+	g, marks := buildPathTestGraph(t, code)
+	paths := AnalyzePaths(g)
+	if paths.IsCyclic(marks["markHook"][0]) {
+		t.Fatal("re-entering the sole header cannot undo its switch barrier")
+	}
+	if visits := paths.cyclePaths.visits; visits > 2*len(g.Blocks) {
+		t.Fatalf("expanded %d blocks for %d blocks", visits, len(g.Blocks))
+	}
+}
+
+func TestSiblingLoopsReleaseClosedHeaders(t *testing.T) {
+	t.Parallel()
+	headers := activeHeaders{first: 1, last: 1}
+	headers.addHeader(2)
+	// Each sibling closes while both outer loops are still active.
+	for depth := 3; depth <= 130; depth++ {
+		headers.merge(activeHeaders{first: depth, last: depth})
+		headers.popHeader()
+		if headers.last != 2 || headers.size() != 2 {
+			t.Fatalf("closing depth %d left headers %+v", depth, headers)
+		}
+	}
+}
+
+func TestJoinsShareActiveHeaderLists(t *testing.T) {
+	t.Parallel()
+	const depth = 128
+	var outer, inner, back, alternating, jumps strings.Builder
+	for i := range depth {
+		fmt.Fprintf(&outer, "a%d:while(x){", i)
+		fmt.Fprintf(&inner, "b%d:while(x){", i)
+		fmt.Fprintf(&back, "if(y)continue b%d;", i)
+		fmt.Fprintf(&alternating, "}if(z)continue a%d;", i)
+		fmt.Fprintf(&jumps, "if(y)continue a%d;", i)
+	}
+	// The first example closes an inner header and adds an outer
+	// dependency at each join. Others accumulate labels before closing.
+	bodies := []string{
+		inner.String() + back.String() + alternating.String(),
+		strings.Repeat("while(x){if(y)continue;", depth) + jumps.String() + strings.Repeat("}", depth),
+	}
+	for _, prefix := range []string{"while(x){}", "if(y){}", "for(;;y){break;}"} {
+		var body strings.Builder
+		for i := range depth {
+			fmt.Fprintf(&body, "%sif(x)continue a%d;", prefix, i)
+		}
+		bodies = append(bodies, body.String())
+	}
+	for _, body := range bodies {
+		code := "function C(x){markHook();" + outer.String() + body + strings.Repeat("}", depth) + "return x;}"
+		g, marks := buildPathTestGraph(t, code)
+		paths := AnalyzePaths(g)
+		if paths.IsCyclic(marks["markHook"][0]) {
+			t.Fatal("the Hook before the loops cannot be cyclic")
+		}
+		// Count distinct links independently of the visit count.
+		retained := make(map[*headerLink]bool)
+		for _, memo := range paths.cyclePaths.dead {
+			if memo.cached != nil {
+				for h := memo.cached.nested; h != nil && !retained[h]; h = h.outer {
+					retained[h] = true
+				}
+			}
+		}
+		if len(retained) > len(g.Blocks) {
+			t.Fatalf("%d loop labels retained %d distinct header slots", depth, len(retained))
+		}
+	}
+}
+
+func TestReenterClippedSwitchArms(t *testing.T) {
+	t.Parallel()
+	const depth = 18
+	for _, body := range []string{
+		strings.Repeat("while(y){switch(x){default:markB();}}", 128),
+		strings.Repeat("while(x){", depth) + "markA();switch(x){case 0:break;default:markB();}" + strings.Repeat("if(y)break;}", depth),
+		strings.Repeat("while(x){", depth) + "markA();switch(x){default:if(y)markB();}" + strings.Repeat("if(y)break;}", depth) + "while(y){switch(x){default:markB();}}",
+	} {
+		g, marks := buildPathTestGraph(t, "function C(x,y){while(x){"+body+"}throw e;}")
+		paths := AnalyzePaths(g)
+		for _, b := range marks["markA"] {
+			if !paths.IsCyclic(b) {
+				t.Fatal("the switch test must remain cyclic")
+			}
+		}
+		if len(marks["markB"]) == 0 {
+			t.Fatal("missing switch arm")
+		}
+		for _, b := range marks["markB"] {
+			if paths.IsCyclic(b) {
+				t.Fatal("the entry barrier must clip the arm")
+			}
+		}
+		if visits := paths.cyclePaths.visits; visits > 4*len(g.Blocks) {
+			t.Fatalf("expanded %d blocks for %d distinct blocks", visits, len(g.Blocks))
+		}
+	}
+}
+
+func TestSwitchReentryCanReleaseAnInnerArm(t *testing.T) {
+	t.Parallel()
+	const depth = 16
+	const closeLoop = "}if(y)break;}"
+	for _, middle := range []string{
+		"markA();" + closeLoop + "markB();",
+		"markA();switch(z){default:markB();}" + closeLoop,
+		"markA();switch(z){case 0:break;default:markB();}" + closeLoop,
+	} {
+		code := "function C(x,y){" + strings.Repeat("while(y){switch(x){default:", depth) + middle + strings.Repeat(closeLoop, depth-1) + "throw e;}"
+		g, marks := buildPathTestGraph(t, code)
+		paths := AnalyzePaths(g)
+		paths.IsCyclic(marks["markA"][0])
+		if !paths.IsCyclic(marks["markB"][0]) {
+			t.Fatalf("the earlier entry should expose markB in %s", middle)
+		}
+		if visits := paths.cyclePaths.visits; visits > 5*len(g.Blocks) {
+			t.Fatalf("%s expanded %d blocks for %d distinct blocks", middle, visits, len(g.Blocks))
+		}
+	}
+}
+
+func TestReenterSwitchLoopHeaders(t *testing.T) {
+	t.Parallel()
+	const loops = 64
+	for _, tc := range []struct {
+		body   string
+		nested bool
+	}{
+		{strings.Repeat("while(markHook()){switch(x){default:work();}}", loops), false},
+		{strings.Repeat("while(markHook()){switch(x){default:", loops) + "work();" + strings.Repeat("}}", loops), true},
+	} {
+		g, marks := buildPathTestGraph(t, "function C(x){while(x){switch(x){default:"+tc.body+"}}throw e;}")
+		if len(marks["markHook"]) != loops {
+			t.Fatalf("expected %d loop headers", loops)
+		}
+		paths := AnalyzePaths(g)
+		ref := newBaselineCycleAnalyzer(g)
+		for _, b := range marks["markHook"] {
+			if paths.IsCyclic(b) != ref.isCyclic(b) {
+				t.Fatalf("nested=%v: mismatch at block %d", tc.nested, b.Index())
+			}
+		}
+		// The first entry covers all following siblings. Nested headers
+		// can require another walk, but never a walk per switch edge.
+		limit := 4 * len(g.Blocks)
+		if tc.nested {
+			limit = (loops + 2) * len(g.Blocks)
+		}
+		if visits := paths.cyclePaths.visits; visits > limit {
+			t.Fatalf("nested=%v: expanded %d blocks, limit %d", tc.nested, visits, limit)
+		}
+	}
+}
+
+func TestSwitchCasesSharingALoopExit(t *testing.T) {
+	t.Parallel()
+	const arms = 200
+	for _, arm := range []string{"markHook();break;", "markHook();if(y)work();break;"} {
+		var body strings.Builder
+		body.WriteString("switch(x){case 0:break;")
+		for i := range arms {
+			fmt.Fprintf(&body, "case %d:%s", i+1, arm)
+		}
+		body.WriteString("}")
+		for _, loop := range []string{
+			body.String(),
+			"while(y){" + body.String() + "}",
+			body.String() + "while(y){switch(z){default:work();}}",
+		} {
+			graph, marks := buildPathTestGraph(t, "function f(x){while(x){"+loop+"}throw Error();}")
+			if len(marks["markHook"]) != arms {
+				t.Fatalf("got %d hook blocks, want %d", len(marks["markHook"]), arms)
+			}
+			analysis := AnalyzePaths(graph)
+			for _, block := range marks["markHook"] {
+				if analysis.IsCyclic(block) {
+					t.Fatalf("unexpected mark on switch arm %d", block.Index())
+				}
+			}
+			// One initial traversal, one expansion of proven cycles
+			// and one walk of candidates for deferred queries.
+			if visits := analysis.cyclePaths.visits; visits > 3*len(graph.Blocks) {
+				t.Fatalf("expanded %d blocks for %d distinct blocks", visits, len(graph.Blocks))
+			}
+			if loop == body.String() && len(analysis.cyclePaths.queries) != 0 {
+				t.Fatal("a single loop with a shared exit needs no deferred queries")
+			}
+		}
+	}
+}
+
+func BenchmarkAnalyzePathsNormal4Diamonds(b *testing.B) {
+	graph := buildDiamondThrowGraph(b, 4, false)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		analysis := AnalyzePaths(graph)
+		for _, blk := range graph.Blocks {
+			_ = analysis.IsCyclic(blk)
+		}
+	}
+}
+
+func BenchmarkAnalyzePaths22DiamondThrow(b *testing.B) {
+	graph := buildDiamondThrowGraph(b, 22, true)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		analysis := AnalyzePaths(graph)
+		for _, blk := range graph.Blocks {
+			_ = analysis.IsCyclic(blk)
+		}
+	}
 }

@@ -55,6 +55,22 @@ func TestCachedByEnvironmentSharesFilesAndSeparatesInputs(t *testing.T) {
 	}
 }
 
+func TestCachedByOptionsIdentity(t *testing.T) {
+	p := lintprogram.NewFromCompiler(programCacheTestProgram(t))
+	ctx := (RuleContext{}).WithProgram(p).WithFileCache(NewFileCacheWithEnvironment("/", &RuleEnvironment{}))
+	type one int
+	type two int
+	options := []any{"first", "second", "third"}
+	if CachedByOptions(ctx, options[:1], func() one { return 1 }) != 1 ||
+		CachedByOptions(ctx, options[:1], func() two { return 2 }) != 2 ||
+		CachedByOptions(ctx, options[:2], func() one { return 3 }) != 3 ||
+		CachedByOptions(ctx, options, func() one { return 4 }) != 4 ||
+		CachedByOptions(ctx, options[:2], func() two { return 5 }) != 5 ||
+		CachedByOptions(ctx, options[:1], func() one { return 6 }) != 1 {
+		t.Fatal("rule type, option identity or slice length was lost")
+	}
+}
+
 func TestCachedByEnvironmentWithoutIdentityBuildsEveryTime(t *testing.T) {
 	for _, ctx := range []RuleContext{{}, (RuleContext{}).WithFileCache(NewFileCache())} {
 		builds := 0

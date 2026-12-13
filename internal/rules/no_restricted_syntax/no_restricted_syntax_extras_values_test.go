@@ -365,15 +365,46 @@ func dispatchListenersForTest(sf *ast.SourceFile, listeners rule.RuleListeners) 
 	sf.AsNode().ForEachChild(walk)
 }
 
+func TestNoRestrictedSyntaxReloadOptions(t *testing.T) {
+	sf := tsparser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/reload.js", PathKey: "/reload.js"}, "run();", core.ScriptKindJS)
+	options := make([]any, 1)
+	for i, name := range []string{"other", "run", "other"} {
+		options[0] = "CallExpression[callee.name='" + name + "']"
+		reports := 0
+		ctx := (rule.RuleContext{SourceFile: sf}).WithReporter("no-restricted-syntax", rule.SeverityWarning, func(rule.RuleDiagnostic) { reports++ })
+		dispatchListenersForTest(sf, NoRestrictedSyntaxRule.Run(ctx, options))
+		if reports != i%2 {
+			t.Fatalf("selector %s after reload: got %d reports, want %d", options[0], reports, i%2)
+		}
+	}
+}
+
+func wouldProject(sf *ast.SourceFile, plan *rulePlan) bool {
+	projected := false
+	dispatchListenersForTest(sf, plan.listeners(sf, func() { projected = true }))
+	return projected
+}
+
 func TestNoRestrictedSyntaxIdentGuardPreFilter(t *testing.T) {
-	// 1. Direct AST identifier pre-filter assertions on cold SourceFiles (never
-	// touching SourceFile.HasIdentifier):
-	//   - Lazy selectors register AST kind triggers immediately without scanning
-	//     file text up front (so files without candidate AST nodes never scan
-	//     1 MiB string literals or walk identifiers).
-	//   - When a candidate AST node fires, matchesClauses inspects only cooked
-	//     Identifier / PrivateIdentifier AST nodes and skips ESTree projection
-	//     when required identifiers are absent (including substring decoys).
+	for _, sel := range []string{
+		"FooUnknown, CallExpression[callee.name='bad']",
+		":matches(callExpression[callee.name='helper'], WithStatement[object.name='missing'])",
+	} {
+		sf := tsparser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/none.js", PathKey: "/none.js"}, "helper();", core.ScriptKindJS)
+		if wouldProject(sf, cachedRulePlan([]any{sel})) {
+			t.Fatalf("unreachable branch triggered projection for %s", sel)
+		}
+	}
+	for _, sel := range []string{"CallExpression[callee.name='eval']", "Identifier[name='eval']"} {
+		for _, name := range []string{"helper", "eval"} {
+			code := "/** @type {eval} */ const x = /** @type {eval} */ (" + name + "());"
+			sf := tsparser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/cast.js", PathKey: "/cast.js"}, code, core.ScriptKindJS)
+			if wouldProject(sf, cachedRulePlan([]any{sel})) != (name == "eval") {
+				t.Fatalf("expected %s to see only the authored expression in %s", sel, code)
+			}
+		}
+	}
+	// Only cooked identifier tokens can satisfy a name requirement.
 	coldSF := tsparser.ParseSourceFile(ast.SourceFileParseOptions{
 		FileName: "/clean.ts",
 		PathKey:  "/clean.ts",
@@ -383,11 +414,8 @@ function evaluate(medieval: number, _eval: number, eval2: number) {
 }`, core.ScriptKindTS)
 	ctx := rule.RuleContext{SourceFile: coldSF}
 
-	// Eager identifier-guarded selector (`Identifier[name='only']`) skips ESTree
-	// build and returns nil listeners on cold file with `readonly` decoy.
-	eagerOpts := []any{"Identifier[name='only']"}
-	if listeners := NoRestrictedSyntaxRule.Run(ctx, eagerOpts); len(listeners) != 0 {
-		t.Fatalf("expected 0 listeners for absent eager Identifier guard, got %d", len(listeners))
+	if wouldProject(coldSF, cachedRulePlan([]any{"Identifier[name='only']"})) {
+		t.Fatal("readonly must not satisfy the identifier only")
 	}
 
 	lazyOpts := []any{
@@ -395,16 +423,14 @@ function evaluate(medieval: number, _eval: number, eval2: number) {
 		"MemberExpression[object.name='console'][property.name='log']",
 		"CallExpression:matches([callee.name='execScript'], [callee.name='setImmediate'])",
 	}
-	plan := cachedRulePlanForSlice(lazyOpts)
-	if plan.matchesFileGuards(coldSF, plan.guardedGroups) {
-		t.Fatal("expected matchesFileGuards to reject substring decoys evaluate/medieval/_eval/eval2")
+	plan := cachedRulePlan(lazyOpts)
+	if wouldProject(coldSF, plan) {
+		t.Fatal("expected identifier filter to reject substring decoys evaluate/medieval/_eval/eval2")
 	}
 	dispatchListenersForTest(coldSF, NoRestrictedSyntaxRule.Run(ctx, lazyOpts))
 
-	// 65+ absent banned callees (exceeding 64-bit word width, plus >256 heap
-	// fallback) and crossed trigger-kind + identifier selectors
-	// (`CallExpression[callee.name='blocked0']` + `WithStatement[object.name='marker']`
-	// on `const marker = 1; helper(1);`) must build zero ESTrees.
+	// A name and a kind belonging to different alternatives must not
+	// trigger projection, even with many alternatives.
 	markerAndCallsSF := tsparser.ParseSourceFile(ast.SourceFileParseOptions{
 		FileName: "/marker_calls.js",
 		PathKey:  "/marker_calls.js",
@@ -414,12 +440,12 @@ function evaluate(medieval: number, _eval: number, eval2: number) {
 	for i := range manyCallees {
 		manyCallees[i] = fmt.Sprintf("CallExpression[callee.name='blocked%d']", i)
 	}
-	plan65 := cachedRulePlanForSlice(manyCallees[:65])
-	if len(plan65.unconstrainedTriggerKinds) != 0 || plan65.matchesFileGuards(markerAndCallsSF, plan65.guardedGroups) {
+	plan65 := cachedRulePlan(manyCallees[:65])
+	if wouldProject(markerAndCallsSF, plan65) {
 		t.Fatal("expected 65 absent banned callees to remain guarded and skip ESTree build")
 	}
-	plan300 := cachedRulePlanForSlice(manyCallees)
-	if len(plan300.unconstrainedTriggerKinds) != 0 || plan300.matchesFileGuards(markerAndCallsSF, plan300.guardedGroups) {
+	plan300 := cachedRulePlan(manyCallees)
+	if wouldProject(markerAndCallsSF, plan300) {
 		t.Fatal("expected 300 absent banned callees to remain guarded and skip ESTree build")
 	}
 
@@ -434,9 +460,7 @@ function evaluate(medieval: number, _eval: number, eval2: number) {
 		":matches(CallExpression[callee.name='blocked0'], WithStatement[object.name='marker'])",
 	}
 
-	// 17+ and 65+ banned callees expressed via comma lists or `:matches(...)`
-	// must compile into single-identifier bitmasks without hitting DNF expansion
-	// limits, matching separate selector entries identically.
+	// Comma lists and :matches must behave like separate entries.
 	calleeSelectors65 := make([]string, 65)
 	calleeAttrs65 := make([]string, 65)
 	for i := range 65 {
@@ -458,23 +482,22 @@ function evaluate(medieval: number, _eval: number, eval2: number) {
 		"comma_65":        comma65Opts,
 		"matches_65":      matches65Opts,
 	} {
-		casePlan := cachedRulePlanForSlice(caseOpts)
-		if len(casePlan.unconstrainedTriggerKinds) != 0 || casePlan.matchesFileGuards(markerAndCallsSF, casePlan.guardedGroups) {
+		casePlan := cachedRulePlan(caseOpts)
+		if wouldProject(markerAndCallsSF, casePlan) {
 			t.Fatalf("%s: expected selector plan to stay guarded and skip ESTree build", name)
 		}
-		// Allocation guard: when ESTree construction is skipped on 256 calls,
-		// Run + dispatching all listeners allocates only the tiny listener map/closure
-		// (<= 8 allocs), whereas building an ESTree would allocate thousands of bytes.
+		// Check the listener path separately from loading the configuration.
 		if allocs := testing.AllocsPerRun(20, func() {
-			caseCtx := rule.RuleContext{SourceFile: markerAndCallsSF}
-			dispatchListenersForTest(markerAndCallsSF, NoRestrictedSyntaxRule.Run(caseCtx, caseOpts))
+			if wouldProject(markerAndCallsSF, casePlan) {
+				t.Fatal("unexpected projection")
+			}
 		}); allocs > 8 {
 			t.Fatalf("%s: expected ESTree build to be skipped (<= 8 allocs), got %v", name, allocs)
 		}
 	}
 
 	// 1 MiB string literal module with 16 restricted callees and 0 calls:
-	// listener never fires and matchesFileGuards is not even needed.
+	// the literal should never trigger projection.
 	largePayload := strings.Repeat("eval console.log execScript ", (1<<20)/28+1)[:1<<20]
 	largeNoCallsSF := tsparser.ParseSourceFile(ast.SourceFileParseOptions{
 		FileName: "/large_data.ts",
@@ -484,30 +507,32 @@ function evaluate(medieval: number, _eval: number, eval2: number) {
 	for i := range 16 {
 		sixteenCallees[i] = fmt.Sprintf("CallExpression[callee.name='restrictedCallee%d']", i)
 	}
-	dispatchListenersForTest(largeNoCallsSF, NoRestrictedSyntaxRule.Run(rule.RuleContext{SourceFile: largeNoCallsSF}, sixteenCallees))
+	if wouldProject(largeNoCallsSF, cachedRulePlan(sixteenCallees)) {
+		t.Fatal("literal triggered projection")
+	}
 
 	// Error-recovery numeric prefix (`123foo();`): in an expression statement,
 	// tsgo recovers `foo()` as a CallExpression after `123`, whereas inside
 	// `const x = 123foo();` it recovers `foo` as a second VariableDeclaration
-	// (no CallExpression). matchesFileGuards reflects both presentKinds and
+	// (no CallExpression). The pre-filter must account for both kinds and
 	// recovered Identifier tokens accurately.
 	recoveredCallSF := tsparser.ParseSourceFile(ast.SourceFileParseOptions{
 		FileName: "/recovered_call.ts",
 		PathKey:  "/recovered_call.ts",
 	}, `123foo();`, core.ScriptKindTS)
-	fooCallPlan := cachedRulePlanForSlice([]any{"CallExpression[callee.name='foo']"})
-	if !fooCallPlan.matchesFileGuards(recoveredCallSF, fooCallPlan.guardedGroups) {
+	fooCallPlan := cachedRulePlan([]any{"CallExpression[callee.name='foo']"})
+	if !wouldProject(recoveredCallSF, fooCallPlan) {
 		t.Fatal("expected numeric-prefixed recovery input 123foo(); to match CallExpression foo guard")
 	}
 	recoveredDeclSF := tsparser.ParseSourceFile(ast.SourceFileParseOptions{
 		FileName: "/recovered_decl.ts",
 		PathKey:  "/recovered_decl.ts",
 	}, `const x = 123foo();`, core.ScriptKindTS)
-	fooIdentPlan := cachedRulePlanForSlice([]any{"Identifier[name='foo']"})
-	if !fooIdentPlan.matchesFileGuards(recoveredDeclSF, fooIdentPlan.eagerGroups) {
+	fooIdentPlan := cachedRulePlan([]any{"Identifier[name='foo']"})
+	if !wouldProject(recoveredDeclSF, fooIdentPlan) {
 		t.Fatal("expected numeric-prefixed recovery input const x = 123foo(); to match eager Identifier foo guard")
 	}
-	if fooCallPlan.matchesFileGuards(recoveredDeclSF, fooCallPlan.guardedGroups) {
+	if wouldProject(recoveredDeclSF, fooCallPlan) {
 		t.Fatal("expected const x = 123foo(); (no CallExpression in AST) to skip CallExpression guard")
 	}
 
@@ -654,98 +679,96 @@ function evaluate(medieval: number, _eval: number, eval2: number) {
 		})
 }
 
-func TestNoRestrictedSyntaxBranchPreFilterSoundnessAndScanReuse(t *testing.T) {
-	// 1. Native AST pre-filter visit-count invariants:
-	// (a) Single-identifier guard (`CallExpression[callee.name='eval']`) with
-	// `eval('test')` at the top of a 4,096-call file stops on the 3rd AST node
-	// (`ExpressionStatement -> CallExpression -> Identifier("eval")`) rather
-	// than finishing all 16,389 AST nodes.
-	trailingCallsSrc := "eval('test');\n" + strings.Repeat("work(1);\n", 4096)
-	trailingCallsSF := tsparser.ParseSourceFile(ast.SourceFileParseOptions{
-		FileName: "/early_stop.js",
-		PathKey:  "/early_stop.js",
-	}, trailingCallsSrc, core.ScriptKindJS)
+func TestNoRestrictedSyntaxSharedTriggerKinds(t *testing.T) {
+	// Either native kind proves this alternative at the listener.
+	// There is no need to walk the file again.
+	for _, opts := range [][]any{{"MemberExpression"}, {"CallExpression", "MemberExpression"}} {
+		plan := buildRulePlan(opts)
+		if !plan.triggers.mayMatch(nil, &ast.Node{Kind: ast.KindPropertyAccessExpression}) {
+			t.Fatalf("property access did not satisfy %v", opts)
+		}
+	}
+	// MemberExpression covers multiple native kinds. One more banned
+	// property should add a name lookup, not another counter per file.
+	options := make([]any, 256)
+	for i := range options {
+		options[i] = fmt.Sprintf("MemberExpression[property.name='blocked%d']", i)
+	}
+	small, large := buildRulePlan(options[:2]), buildRulePlan(options)
+	if large.triggers.slots != small.triggers.slots {
+		t.Fatal("per-file trigger state grew with the number of member names")
+	}
+	for _, name := range []string{"read", "blocked255"} {
+		sf := tsparser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/members.js", PathKey: "/members.js"}, "ok."+name+"();", core.ScriptKindJS)
+		if wouldProject(sf, large) != (name == "blocked255") {
+			t.Fatalf("wrong projection for %q", name)
+		}
+	}
+	for _, pattern := range []string{
+		"CallExpression[callee.object.name='client'][callee.property.name='blocked%d']",
+		"CallExpression[callee.property.name='blocked%d'][callee.object.name='client']",
+	} {
+		for i := range options {
+			options[i] = fmt.Sprintf(pattern, i)
+		}
+		small := buildRulePlan([]any{options[0], options[1], "DebuggerStatement"})
+		large := buildRulePlan(append([]any{"DebuggerStatement"}, options...))
+		if large.triggers.slots != small.triggers.slots {
+			t.Fatalf("%s: per-file state grew from %d to %d slots", pattern, small.triggers.slots, large.triggers.slots)
+		}
+		for _, code := range []string{"helper();", "client.read();", "other.blocked255();", "client.blocked255();", "debugger;"} {
+			sf := tsparser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/members.js", PathKey: "/members.js"}, code, core.ScriptKindJS)
+			if wouldProject(sf, large) != (code == "client.blocked255();" || code == "debugger;") {
+				t.Fatalf("wrong projection for %s with %s", code, pattern)
+			}
+		}
+	}
+	for _, selectors := range [][]any{
+		{"CallExpression:matches([callee.type='MemberExpression'], [callee.name='foo'])"},
+		{"CallExpression[arguments.length=0]", "CallExpression[callee.name='eval']"},
+		{"CallExpression[arguments.length=0], CallExpression[callee.name='eval']"},
+	} {
+		listeners := buildRulePlan(selectors).listeners(nil, func() {})
+		if listeners[ast.KindCallExpression] == nil || listeners[ast.KindIdentifier] != nil || listeners[ast.KindPrivateIdentifier] != nil {
+			t.Fatalf("a name dropped by an unrestricted alternative must not register identifier listeners for %v", selectors)
+		}
+	}
+}
 
-	earlyReports := 0
-	earlyVisits := 0
-	earlyCtx := (rule.RuleContext{SourceFile: trailingCallsSF}).WithReporter(
-		"no-restricted-syntax",
-		rule.SeverityWarning,
-		func(rule.RuleDiagnostic) { earlyReports++ },
-	)
-	earlyListeners := runNoRestrictedSyntax(earlyCtx, []any{"CallExpression[callee.name='eval']"}, &earlyVisits)
-	dispatchListenersForTest(trailingCallsSF, earlyListeners)
-	if earlyReports != 1 {
-		t.Fatalf("early eval reports = %d, want 1", earlyReports)
+func TestNoRestrictedSyntaxProjectionTiming(t *testing.T) {
+	for _, tc := range []struct {
+		source  string
+		options []any
+		trigger ast.Kind // Unknown means during rule setup.
+	}{
+		{"eval(0);", []any{"CallExpression[callee.name='eval']"}, ast.KindCallExpression},
+		{"console.log(0);", []any{"CallExpression[callee.object.name='console'][callee.property.name='log']"}, ast.KindCallExpression},
+		{"alert(1);", []any{"Identifier[name='alert']"}, ast.KindUnknown},
+		{"debugger;", []any{"Program:has(DebuggerStatement)"}, ast.KindUnknown},
+		{"eval(0);", []any{"[name='missing']", "CallExpression[callee.name='eval']"}, ast.KindUnknown},
+		{"function f(marker) { helper(1); with (marker) {} }", []any{"CallExpression[callee.name='blocked'], WithStatement[object.name='marker']"}, ast.KindCallExpression},
+	} {
+		sf := tsparser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/early.js", PathKey: "/early.js"}, tc.source+"other(0);", core.ScriptKindJS)
+		var current *ast.Node
+		projections := 0
+		listeners := cachedRulePlan(tc.options).listeners(sf, func() {
+			projections++
+			if current == nil && tc.trigger != ast.KindUnknown || current != nil && current.Kind != tc.trigger {
+				t.Fatalf("%v projected at the wrong node", tc.options)
+			}
+		})
+		for kind, fn := range listeners {
+			listeners[kind] = func(n *ast.Node) { current = n; fn(n) }
+		}
+		dispatchListenersForTest(sf, listeners)
+		if projections != 1 {
+			t.Fatalf("%v projected %d times, want 1", tc.options, projections)
+		}
 	}
-	if earlyVisits != 3 {
-		t.Fatalf("early eval pre-filter AST visits = %d, want 3", earlyVisits)
-	}
+}
 
-	// (b) Identifier seen before its trigger kind (`const marker = 1; ... with (marker)`):
-	// pendingKinds stops immediately when `WithStatement` is entered without
-	// walking the 4,096 trailing calls.
-	pendingKindSrc := "function f(marker: any) { helper(1); with (marker) { work(1); }\n" +
-		strings.Repeat("work(1);\n", 4096) + "}\n"
-	pendingKindSF := tsparser.ParseSourceFile(ast.SourceFileParseOptions{
-		FileName: "/pending_kind.ts",
-		PathKey:  "/pending_kind.ts",
-	}, pendingKindSrc, core.ScriptKindTS)
-	pendingReports := 0
-	pendingVisits := 0
-	pendingCtx := (rule.RuleContext{SourceFile: pendingKindSF}).WithReporter(
-		"no-restricted-syntax",
-		rule.SeverityWarning,
-		func(rule.RuleDiagnostic) { pendingReports++ },
-	)
-	pendingOpts := []any{"CallExpression[callee.name='blocked0'], WithStatement[object.name='marker']"}
-	dispatchListenersForTest(pendingKindSF, runNoRestrictedSyntax(pendingCtx, pendingOpts, &pendingVisits))
-	if pendingReports != 1 {
-		t.Fatalf("pendingKind reports = %d, want 1", pendingReports)
-	}
-	if pendingVisits > 20 {
-		t.Fatalf("pendingKind pre-filter AST visits = %d, want <= 20 (early stop on WithStatement)", pendingVisits)
-	}
-
-	// (c) Mixed eager + guarded configuration (`[name='absentEager']` +
-	// `CallExpression[callee.name='absentCall']`) must walk the file once
-	// (reusing the completed eager scan for guardedGroups instead of doubling
-	// 16,389 -> 32,778 visits).
-	countVisits := func(opts []any) (int, int) {
-		reports := 0
-		visits := 0
-		ctx := (rule.RuleContext{SourceFile: trailingCallsSF}).WithReporter(
-			"no-restricted-syntax",
-			rule.SeverityWarning,
-			func(rule.RuleDiagnostic) { reports++ },
-		)
-		dispatchListenersForTest(trailingCallsSF, runNoRestrictedSyntax(ctx, opts, &visits))
-		return visits, reports
-	}
-	wildcardVisits, wildcardReports := countVisits([]any{"[name='absentEager']"})
-	callVisits, callReports := countVisits([]any{"CallExpression[callee.name='absentCall']"})
-	bothVisits, bothReports := countVisits([]any{"[name='absentEager']", "CallExpression[callee.name='absentCall']"})
-	if wildcardReports != 0 || callReports != 0 || bothReports != 0 {
-		t.Fatalf("unexpected reports: wildcard=%d call=%d both=%d", wildcardReports, callReports, bothReports)
-	}
-	if wildcardVisits == 0 || callVisits != wildcardVisits {
-		t.Fatalf("expected equal single-pass visit counts, got wildcard=%d call=%d", wildcardVisits, callVisits)
-	}
-	if bothVisits != wildcardVisits {
-		t.Fatalf("mixed eager+guarded configuration scanned twice: got %d visits, want %d", bothVisits, wildcardVisits)
-	}
-
-	// Also verify mixed eager miss + guarded hit reuses the eager scan without
-	// running a second pre-filter scan when `KindCallExpression` fires.
-	mixedHitVisits, mixedHitReports := countVisits([]any{"[name='absentEager']", "CallExpression[callee.name='eval']"})
-	if mixedHitReports != 1 {
-		t.Fatalf("mixed eager-miss + guarded-hit reports = %d, want 1", mixedHitReports)
-	}
-	if mixedHitVisits != wildcardVisits {
-		t.Fatalf("mixed eager-miss + guarded-hit pre-filter visits = %d, want %d", mixedHitVisits, wildcardVisits)
-	}
-
-	// 2. Case-insensitive type branches and reverse sibling subjects admitted by
+func TestNoRestrictedSyntaxBranchPreFilterSoundness(t *testing.T) {
+	// Case-insensitive type branches and reverse sibling subjects admitted by
 	// another branch's listener registration must never have diagnostics suppressed.
 	lowerCallType := strings.ToLower("CallExpression")
 	mixedCaseComma := lowerCallType + "[callee.name='bad'], CallExpression[callee.name='unused']"
@@ -822,7 +845,7 @@ func BenchmarkNoRestrictedSyntax_LargeStringDataModule(b *testing.B) {
 	for i := range 16 {
 		opts[i] = fmt.Sprintf("CallExpression[callee.name='restrictedCallee%d']", i)
 	}
-	_ = cachedRulePlanForSlice(opts)
+	_ = cachedRulePlan(opts)
 
 	b.Run("no_calls", func(b *testing.B) {
 		sf := tsparser.ParseSourceFile(ast.SourceFileParseOptions{
@@ -876,7 +899,7 @@ func BenchmarkNoRestrictedSyntax_ColdSourceFile(b *testing.B) {
 		"CallExpression[callee.name='eval']",
 		"MemberExpression[object.name='console'][property.name='log']",
 	}
-	_ = cachedRulePlanForSlice(pureOpts)
+	_ = cachedRulePlan(pureOpts)
 
 	b.ReportAllocs()
 	b.ResetTimer()
@@ -907,28 +930,13 @@ func BenchmarkNoRestrictedSyntaxNonMatchingFile(b *testing.B) {
 	}
 	ctx := rule.RuleContext{SourceFile: sf}
 
-	var callNodes []*ast.Node
-	var collectCalls func(*ast.Node) bool
-	collectCalls = func(n *ast.Node) bool {
-		if n.Kind == ast.KindCallExpression {
-			callNodes = append(callNodes, n)
-		}
-		n.ForEachChild(collectCalls)
-		return false
-	}
-	sf.AsNode().ForEachChild(collectCalls)
-
 	b.Run("mixed_unbound", func(b *testing.B) {
 		_ = NoRestrictedSyntaxRule.Run(ctx, opts)
 		b.ReportAllocs()
 		b.ResetTimer()
 		for b.Loop() {
 			listeners := NoRestrictedSyntaxRule.Run(ctx, opts)
-			if fn, ok := listeners[ast.KindCallExpression]; ok {
-				for _, c := range callNodes {
-					fn(c)
-				}
-			}
+			dispatchListenersForTest(sf, listeners)
 		}
 	})
 

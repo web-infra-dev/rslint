@@ -647,3 +647,15 @@ func TriggerKinds(id TypeID) ([]ast.Kind, bool) {
 	}
 	return slices.Clone(kinds), true
 }
+
+// RequiresIdentifier reports whether a projected string-valued name
+// requires a matching Identifier or PrivateIdentifier in the native AST.
+// The projection can synthesize names from missing nodes, import.meta,
+// new.target, constructors, import attributes and JSX this references.
+func RequiresIdentifier(name string) bool {
+	switch name {
+	case "", "import", "new", "constructor", "with", "assert", "this":
+		return false
+	}
+	return true
+}

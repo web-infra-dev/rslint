@@ -3,6 +3,7 @@ package unified_signatures
 import (
 	_ "embed"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -113,14 +114,11 @@ func (a *overloadAnalyzer) checkScope(scope *ast.Node) {
 		return
 	}
 
-	hasMultiGroup := false
+	maxGroupSize := 0
 	for _, group := range overloads {
-		if len(group) >= 2 {
-			hasMultiGroup = true
-			break
-		}
+		maxGroupSize = max(maxGroupSize, len(group))
 	}
-	if !hasMultiGroup {
+	if maxGroupSize < 2 {
 		return
 	}
 
@@ -135,198 +133,89 @@ func (a *overloadAnalyzer) checkScope(scope *ast.Node) {
 		}
 	}
 
+	// Keep ESLint's (left, right) report order. Link only signatures with
+	// compatible return types, JSDoc and outer type parameter use. Reuse
+	// link storage, but size each lookup table for its own group.
+	var next []int
+	if maxGroupSize > 2 {
+		next = make([]int, maxGroupSize)
+	}
 	for _, group := range overloads {
-		switch len(group) {
-		case 0, 1:
+		if len(group) < 2 {
 			continue
-		case 2:
-			if result, ok := a.compareSignatures(group[0], group[1], outerTypeParamNames); ok {
-				a.report(result, true)
+		}
+		// A this: void signature cannot unify with any other signature.
+		// Diagnostics still use the size of the original overload group.
+		onlyTwo := len(group) == 2
+		group = slices.DeleteFunc(group, func(sig *ast.Node) bool {
+			return isThisVoidParameter(firstParameter(sig.Parameters()))
+		})
+		if len(group) < 2 {
+			continue
+		}
+		parameters := make(map[typeParameterKey]int)
+		if len(group) == 2 {
+			if a.signatureKey(group[0], outerTypeParamNames, parameters) == a.signatureKey(group[1], outerTypeParamNames, parameters) {
+				a.checkPair(group[0], group[1], onlyTwo)
 			}
-		default:
-			a.checkOverloadGroup(group, outerTypeParamNames)
+			continue
 		}
-	}
-}
-
-type signatureMeta struct {
-	paramCount         int
-	typeParamCount     int
-	firstTypeParamName string
-	hasReturnType      bool
-	specialReturn      bool
-	returnTypeKey      string
-	usesOuterTypeParam bool
-	comment            string
-	hasThisParam       bool
-	hasThisVoid        bool
-	lastNonMissingIdx  int
-}
-
-func (a *overloadAnalyzer) buildSignatureMeta(sig *ast.Node, outerTypeParamNames map[string]struct{}) signatureMeta {
-	params := sig.Parameters()
-	typeParams := sig.TypeParameters()
-	firstTP := ""
-	if len(typeParams) > 0 {
-		firstTP = typeParams[0].Name().Text()
-	}
-	hasRet, specialRet, retKey := canonicalReturnTypeKey(a.ctx.SourceFile, sig.Type())
-	comment := ""
-	if a.options.ignoreOverloadsWithDifferentJSDoc {
-		comment = a.blockCommentValue(sig)
-	}
-	firstParam := firstParameter(params)
-	lastNonMissing := -1
-	for idx := len(params) - 1; idx >= 0; idx-- {
-		if !parameterMayBeMissing(params[idx]) {
-			lastNonMissing = idx
-			break
-		}
-	}
-	return signatureMeta{
-		paramCount:         len(params),
-		typeParamCount:     len(typeParams),
-		firstTypeParamName: firstTP,
-		hasReturnType:      hasRet,
-		specialReturn:      specialRet,
-		returnTypeKey:      retKey,
-		usesOuterTypeParam: signatureUsesOuterTypeParameterNames(sig, outerTypeParamNames),
-		comment:            comment,
-		hasThisParam:       isThisParameter(firstParam),
-		hasThisVoid:        isThisVoidParameter(firstParam),
-		lastNonMissingIdx:  lastNonMissing,
-	}
-}
-
-func canonicalReturnTypeKey(sourceFile *ast.SourceFile, node *ast.Node) (hasType bool, special bool, key string) {
-	node = skipParenthesizedType(node)
-	if node == nil {
-		return false, false, ""
-	}
-	if ast.NodeIsMissing(node) || ast.NodeIsSynthesized(node) ||
-		node.Flags&ast.NodeFlagsJSDoc != 0 || ast.IsJSDocNode(node) {
-		return true, true, ""
-	}
-	text := sourceFile.Text()
-	start := scanner.GetTokenPosOfNode(node, sourceFile, false)
-	return true, false, text[start:node.End()]
-}
-
-type signatureBucketKey struct {
-	typeParamCount     int
-	firstTypeParamName string
-	returnTypeKey      string
-	comment            string
-	hasReturnType      bool
-	usesOuterTypeParam bool
-}
-
-func (a *overloadAnalyzer) checkOverloadGroup(group []*ast.Node, outerTypeParamNames map[string]struct{}) {
-	meta := make([]signatureMeta, len(group))
-	anySpecialReturn := false
-	for i, sig := range group {
-		m := a.buildSignatureMeta(sig, outerTypeParamNames)
-		if m.specialReturn {
-			anySpecialReturn = true
-		}
-		meta[i] = m
-	}
-
-	if !anySpecialReturn {
-		// Group compatible signatures by (typeParamCount, firstTypeParamName,
-		// returnTypeKey, hasReturnType, usesOuterTypeParam, comment) into forward
-		// index chains. Iterating j along nextSameBucket[i] preserves the exact
-		// (i, j) pair visitation order while examining zero pairs across distinct
-		// return-type buckets (e.g. 60 overloads with 60 distinct return types).
-		nextSameBucket := make([]int, len(group))
-		heads := make(map[signatureBucketKey]int, len(group))
+		heads := make(map[signatureKey]int, len(group))
 		for i := len(group) - 1; i >= 0; i-- {
-			mi := &meta[i]
-			if mi.hasThisVoid {
-				nextSameBucket[i] = -1
-				continue
-			}
-			key := signatureBucketKey{
-				typeParamCount:     mi.typeParamCount,
-				firstTypeParamName: mi.firstTypeParamName,
-				returnTypeKey:      mi.returnTypeKey,
-				comment:            mi.comment,
-				hasReturnType:      mi.hasReturnType,
-				usesOuterTypeParam: mi.usesOuterTypeParam,
-			}
-			if nextIdx, ok := heads[key]; ok {
-				nextSameBucket[i] = nextIdx
-			} else {
-				nextSameBucket[i] = -1
-			}
+			key := a.signatureKey(group[i], outerTypeParamNames, parameters)
+			next[i] = heads[key]
 			heads[key] = i
 		}
-
-		for i := range group {
-			mi := &meta[i]
-			if mi.hasThisVoid {
-				continue
-			}
-			for j := nextSameBucket[i]; j != -1; j = nextSameBucket[j] {
-				mj := &meta[j]
-				if mi.paramCount != mj.paramCount {
-					if mi.hasThisParam != mj.hasThisParam {
-						continue
-					}
-					if mi.paramCount < mj.paramCount {
-						if mj.lastNonMissingIdx > mi.paramCount {
-							continue
-						}
-					} else if mi.lastNonMissingIdx > mj.paramCount {
-						continue
-					}
-				}
-				if result, ok := a.compareSignaturesWithMeta(group[i], group[j], true); ok {
-					a.report(result, false)
-				}
-			}
-		}
-		return
-	}
-
-	for i := range group {
-		mi := &meta[i]
-		if mi.hasThisVoid {
-			continue
-		}
-		for j := i + 1; j < len(group); j++ {
-			mj := &meta[j]
-			if mj.hasThisVoid ||
-				mi.typeParamCount != mj.typeParamCount ||
-				mi.firstTypeParamName != mj.firstTypeParamName ||
-				mi.usesOuterTypeParam != mj.usesOuterTypeParam ||
-				mi.comment != mj.comment {
-				continue
-			}
-			returnEqualChecked := false
-			if !mi.specialReturn && !mj.specialReturn {
-				if mi.hasReturnType != mj.hasReturnType || mi.returnTypeKey != mj.returnTypeKey {
-					continue
-				}
-				returnEqualChecked = true
-			}
-			if mi.paramCount != mj.paramCount {
-				if mi.hasThisParam != mj.hasThisParam {
-					continue
-				}
-				if mi.paramCount < mj.paramCount {
-					if mj.lastNonMissingIdx > mi.paramCount {
-						continue
-					}
-				} else if mi.lastNonMissingIdx > mj.paramCount {
-					continue
-				}
-			}
-			if result, ok := a.compareSignaturesWithMeta(group[i], group[j], returnEqualChecked); ok {
-				a.report(result, false)
+		// A successor is always strictly positive, so zero ends a chain.
+		for i, left := range group {
+			for j := next[i]; j != 0; j = next[j] {
+				a.checkPair(left, group[j], false)
 			}
 		}
 	}
+}
+
+// A type parameter is identified by its name and constraint. As in
+// typescript-eslint, defaults do not affect overload compatibility.
+type typeParameterKey struct {
+	prefix           int
+	name, constraint string
+	hasConstraint    bool
+}
+
+type signatureKey struct {
+	typeParameters     int
+	returnType         string
+	comment            string
+	hasReturnType      bool
+	usesOuterTypeParam bool
+}
+
+func (a *overloadAnalyzer) signatureKey(sig *ast.Node, outerTypeParamNames map[string]struct{}, parameters map[typeParameterKey]int) signatureKey {
+	key := signatureKey{usesOuterTypeParam: signatureUsesOuterTypeParameterNames(sig, outerTypeParamNames)}
+	// Give equal parameter lists the same group-local ID without
+	// constructing a string key or comparing every pair of declarations.
+	for _, param := range sig.TypeParameters() {
+		item := typeParameterKey{prefix: key.typeParameters, name: param.Name().Text()}
+		if constraint := skipParenthesizedType(param.AsTypeParameterDeclaration().Constraint); constraint != nil {
+			item.hasConstraint = true
+			item.constraint = typeText(a.ctx.SourceFile, constraint)
+		}
+		id, ok := parameters[item]
+		if !ok {
+			id = len(parameters) + 1
+			parameters[item] = id
+		}
+		key.typeParameters = id
+	}
+	if typ := skipParenthesizedType(sig.Type()); typ != nil {
+		key.hasReturnType = true
+		key.returnType = typeText(a.ctx.SourceFile, typ)
+	}
+	if a.options.ignoreOverloadsWithDifferentJSDoc {
+		key.comment = a.blockCommentValue(sig)
+	}
+	return key
 }
 
 func scopeChildren(scope *ast.Node) []*ast.Node {
@@ -454,59 +343,29 @@ func (a *overloadAnalyzer) methodOverloadKey(node *ast.Node) (string, bool) {
 	}
 }
 
-func (a *overloadAnalyzer) compareSignatures(left, right *ast.Node, outerTypeParamNames map[string]struct{}) (unifyResult, bool) {
-	if !a.signaturesCanBeUnified(left, right, outerTypeParamNames) {
-		return unifyResult{}, false
-	}
-	if len(left.Parameters()) == len(right.Parameters()) {
-		return a.signaturesHaveSameAmountOfParameters(left, right)
-	}
-	return signaturesDifferByOptionalOrRestParameter(a.ctx.SourceFile, left, right)
-}
-
-func (a *overloadAnalyzer) compareSignaturesWithMeta(left, right *ast.Node, returnEqualChecked bool) (unifyResult, bool) {
+func (a *overloadAnalyzer) checkPair(left, right *ast.Node, onlyTwo bool) {
 	leftParams, rightParams := left.Parameters(), right.Parameters()
 	if a.options.ignoreDifferentlyNamedParameters {
 		for i := range min(len(leftParams), len(rightParams)) {
 			if parametersHaveSameESTreeShape(leftParams[i], rightParams[i]) && staticParameterName(leftParams[i]) != staticParameterName(rightParams[i]) {
-				return unifyResult{}, false
+				return
 			}
 		}
 	}
-	if !returnEqualChecked && !typesAreEqual(a.ctx.SourceFile, left.Type(), right.Type()) {
-		return unifyResult{}, false
-	}
-	if !typeParametersAreEqual(a.ctx.SourceFile, left.TypeParameters(), right.TypeParameters()) {
-		return unifyResult{}, false
-	}
+	var result unifyResult
+	var ok bool
 	if len(leftParams) == len(rightParams) {
-		return a.signaturesHaveSameAmountOfParameters(left, right)
+		result, ok = a.signaturesHaveSameAmountOfParameters(left, right)
+	} else {
+		result, ok = signaturesDifferByOptionalOrRestParameter(a.ctx.SourceFile, left, right)
 	}
-	return signaturesDifferByOptionalOrRestParameter(a.ctx.SourceFile, left, right)
-}
-
-func (a *overloadAnalyzer) signaturesCanBeUnified(left, right *ast.Node, outerTypeParamNames map[string]struct{}) bool {
-	leftParams, rightParams := left.Parameters(), right.Parameters()
-	if a.options.ignoreDifferentlyNamedParameters {
-		for i := range min(len(leftParams), len(rightParams)) {
-			if parametersHaveSameESTreeShape(leftParams[i], rightParams[i]) && staticParameterName(leftParams[i]) != staticParameterName(rightParams[i]) {
-				return false
-			}
-		}
+	if ok {
+		a.report(result, onlyTwo)
 	}
-	if a.options.ignoreOverloadsWithDifferentJSDoc && a.blockCommentValue(left) != a.blockCommentValue(right) {
-		return false
-	}
-	return typesAreEqual(a.ctx.SourceFile, left.Type(), right.Type()) &&
-		typeParametersAreEqual(a.ctx.SourceFile, left.TypeParameters(), right.TypeParameters()) &&
-		signatureUsesOuterTypeParameterNames(left, outerTypeParamNames) == signatureUsesOuterTypeParameterNames(right, outerTypeParamNames)
 }
 
 func (a *overloadAnalyzer) signaturesHaveSameAmountOfParameters(left, right *ast.Node) (unifyResult, bool) {
 	leftParams, rightParams := left.Parameters(), right.Parameters()
-	if isThisVoidParameter(firstParameter(leftParams)) || isThisVoidParameter(firstParameter(rightParams)) {
-		return unifyResult{}, false
-	}
 	index := firstParameterDifference(a.ctx.SourceFile, leftParams, rightParams)
 	if index < 0 {
 		return unifyResult{kind: unifyAllParametersAreSame, signature0: left, signature1: right}, true
@@ -534,8 +393,7 @@ func signaturesDifferByOptionalOrRestParameter(sourceFile *ast.SourceFile, left,
 	if len(leftParams) > len(rightParams) {
 		shorter, longer, shorterSignature = rightParams, leftParams, right
 	}
-	if isThisParameter(firstParameter(leftParams)) != isThisParameter(firstParameter(rightParams)) ||
-		isThisVoidParameter(firstParameter(leftParams)) || isThisVoidParameter(firstParameter(rightParams)) {
+	if isThisParameter(firstParameter(leftParams)) != isThisParameter(firstParameter(rightParams)) {
 		return unifyResult{}, false
 	}
 	for i := len(shorter) + 1; i < len(longer); i++ {
@@ -558,12 +416,16 @@ func (a *overloadAnalyzer) report(result unifyResult, onlyTwo bool) {
 	otherLine := 0
 	switch result.kind {
 	case unifySingleParameterDifference:
+		types := a.unifiedTypeText(parameterTypeAnnotation(result.parameter0), parameterTypeAnnotation(result.parameter1))
+		if types == "" {
+			return
+		}
 		if !onlyTwo {
 			otherLine = lineOfRange(a.ctx.SourceFile, utils.TrimNodeTextRange(a.ctx.SourceFile, result.parameter0))
 		}
 		a.ctx.ReportNode(result.parameter1, rule.RuleMessage{
 			Id:          "singleParameterDifference",
-			Description: fmt.Sprintf("%s taking `%s`.", failureStringStart(otherLine), a.unifiedTypeText(parameterTypeAnnotation(result.parameter0), parameterTypeAnnotation(result.parameter1))),
+			Description: fmt.Sprintf("%s taking `%s`.", failureStringStart(otherLine), types),
 		})
 	case unifyExtraParameter:
 		if !onlyTwo {
@@ -641,17 +503,23 @@ func (a *overloadAnalyzer) unifiedTypeText(left, right *ast.Node) string {
 	}
 	var text strings.Builder
 	for i, member := range unique {
+		// JSDoc may contain a missing type even in a valid JS file.
+		// A partial union would describe a different signature.
+		part := unionMemberText(a.ctx.SourceFile, member)
+		if part == "" {
+			return ""
+		}
 		if i > 0 {
 			text.WriteString(" | ")
 		}
-		text.WriteString(unionMemberText(a.ctx.SourceFile, member))
+		text.WriteString(part)
 	}
 	return text.String()
 }
 
 func unionMemberText(sourceFile *ast.SourceFile, member *ast.Node) string {
 	member = skipParenthesizedType(member)
-	text := utils.TrimmedNodeText(sourceFile, member)
+	text := typeText(sourceFile, member)
 	if member.Kind == ast.KindConditionalType || member.Kind == ast.KindConstructorType || member.Kind == ast.KindFunctionType {
 		return "(" + text + ")"
 	}
@@ -793,31 +661,20 @@ func typesAreEqual(sourceFile *ast.SourceFile, left, right *ast.Node) bool {
 	if left == nil || right == nil {
 		return false
 	}
-	// Preserve TrimNodeTextRange's scanner-based recovery and JSDoc behavior
-	// where GetTokenPosOfNode intentionally uses different trivia rules.
-	if ast.NodeIsMissing(left) || ast.NodeIsMissing(right) ||
-		ast.NodeIsSynthesized(left) || ast.NodeIsSynthesized(right) ||
-		left.Flags&ast.NodeFlagsJSDoc != 0 || right.Flags&ast.NodeFlagsJSDoc != 0 ||
-		ast.IsJSDocNode(left) || ast.IsJSDocNode(right) {
-		return utils.TrimmedNodeText(sourceFile, left) == utils.TrimmedNodeText(sourceFile, right)
-	}
-	text := sourceFile.Text()
-	leftStart := scanner.GetTokenPosOfNode(left, sourceFile, false)
-	rightStart := scanner.GetTokenPosOfNode(right, sourceFile, false)
-	return text[leftStart:left.End()] == text[rightStart:right.End()]
+	return typeText(sourceFile, left) == typeText(sourceFile, right)
 }
 
-func typeParametersAreEqual(sourceFile *ast.SourceFile, left, right []*ast.Node) bool {
-	if len(left) != len(right) {
-		return false
+func typeText(sourceFile *ast.SourceFile, node *ast.Node) string {
+	// Preserve scanner-based recovery and JSDoc trivia rules.
+	if ast.NodeIsMissing(node) {
+		return ""
 	}
-	for i := range left {
-		leftParam, rightParam := left[i].AsTypeParameterDeclaration(), right[i].AsTypeParameterDeclaration()
-		if left[i].Name().Text() != right[i].Name().Text() || !typesAreEqual(sourceFile, leftParam.Constraint, rightParam.Constraint) {
-			return false
-		}
+	if ast.NodeIsSynthesized(node) ||
+		node.Flags&ast.NodeFlagsJSDoc != 0 || ast.IsJSDocNode(node) {
+		return utils.TrimmedNodeText(sourceFile, node)
 	}
-	return true
+	start := scanner.GetTokenPosOfNode(node, sourceFile, false)
+	return sourceFile.Text()[start:node.End()]
 }
 
 func skipParenthesizedType(node *ast.Node) *ast.Node {

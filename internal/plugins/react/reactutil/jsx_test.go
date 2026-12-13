@@ -48,15 +48,19 @@ func TestGetJsxStringLiteralValue(t *testing.T) {
 	}
 }
 
-func TestFunctionReturnsJSXSharedFileCache(t *testing.T) {
+func TestFunctionReturnsJSXBranches(t *testing.T) {
 	t.Parallel()
 	sf := parser.ParseSourceFile(
 		ast.SourceFileParseOptions{FileName: "/comp.tsx", PathKey: "/comp.tsx"},
-		`function NullComp() { return null; }
-function PragmaComp() { return h.createElement("div", null); }
+		`function NullComp() { if (ok) return null; }
+function PragmaComp() { if (ok) return h.createElement("div", null); }
 function ThirdComp() { return <span />; }
 function FourthComp() { return <p />; }
-function FifthComp() { return 0; }`,
+function FifthComp() { return 0; }
+function Early() { if (ok) return <span />; return null; }
+function Outer() { const Inner = () => { return <span />; }; return 0; }
+function Cases() { try { switch (x) { case 1: return <i/>; } } finally { done(); } }
+function Loading({children, loading}) { if (loading) return <Loader/>; return children; }`,
 		core.ScriptKindTSX,
 	)
 	var fns []*ast.Node
@@ -66,46 +70,37 @@ function FifthComp() { return 0; }`,
 		}
 		return false
 	})
-	if len(fns) != 5 {
-		t.Fatalf("expected 5 functions, got %d", len(fns))
+	if len(fns) != 9 {
+		t.Fatalf("expected 9 functions, got %d", len(fns))
 	}
 
 	ctx := (rule.RuleContext{SourceFile: sf}).WithFileCache(rule.NewFileCache())
 	scopes := scopeAnalysis.For(ctx)
-	reactMatcher := NewJSXReturnMatcher(ctx, "", scopes)
-	preactMatcher := NewJSXReturnMatcher(ctx, "h", scopes)
 
-	if !reactMatcher.ReturnsJSXOrNull(fns[0]) {
+	if !FunctionReturnsJSXOrNull(fns[0], "", scopes) {
 		t.Fatal("ReturnsJSXOrNull should accept null return")
 	}
-	if reactMatcher.ReturnsJSX(fns[0]) {
+	if FunctionReturnsJSX(fns[0], "", scopes) {
 		t.Fatal("ReturnsJSX must not reuse acceptNull=true result")
 	}
-	if reactMatcher.ReturnsJSX(fns[1]) {
+	if FunctionReturnsJSX(fns[1], "", scopes) {
 		t.Fatal("ReturnsJSX with pragma React should not match h.createElement")
 	}
-	if !preactMatcher.ReturnsJSX(fns[1]) {
+	if !FunctionReturnsJSX(fns[1], "h", scopes) {
 		t.Fatal("ReturnsJSX with pragma h must not collide with pragma React")
 	}
-	// Exercise overflow promotion beyond the 4 inline cache slots and confirm
-	// inline entries spill into the overflow map so count drops to 0 (0 inline
-	// probes on subsequent warm lookups).
-	if !reactMatcher.ReturnsJSX(fns[2]) || !reactMatcher.ReturnsJSX(fns[3]) || reactMatcher.ReturnsJSX(fns[4]) {
-		t.Fatal("unexpected JSX return result across inline->map overflow promotion")
+	if !FunctionReturnsJSX(fns[2], "", scopes) || !FunctionReturnsJSX(fns[3], "", scopes) || FunctionReturnsJSX(fns[4], "", scopes) {
+		t.Fatal("incorrect direct return classification")
 	}
-	rawCache := rule.CachedByFile(ctx, jsxReturnCacheKey{}, newJSXReturnCache)
-	if rawCache.entries == nil || rawCache.count != 0 {
-		t.Fatalf("expected inline slots to spill into overflow map (entries=%v count=%d)", rawCache.entries != nil, rawCache.count)
-	}
-	if !reactMatcher.ReturnsJSXOrNull(fns[0]) || !reactMatcher.ReturnsJSX(fns[2]) || reactMatcher.ReturnsJSX(fns[4]) {
-		t.Fatal("warm reads across spilled inline and overflow entries returned unexpected result")
+	if !FunctionReturnsJSX(fns[5], "", scopes) || FunctionReturnsJSXOrNull(fns[6], "", scopes) || !FunctionReturnsJSX(fns[7], "", scopes) || !FunctionReturnsJSX(fns[8], "", scopes) {
+		t.Fatal("expected only returns in the current function, including earlier branches")
 	}
 }
 
-func BenchmarkJSXReturnMatcherWarm64(b *testing.B) {
+func BenchmarkJSXReturnsInBranches64(b *testing.B) {
 	var sb strings.Builder
 	for i := range 64 {
-		fmt.Fprintf(&sb, "export function Comp%d() { return <div>%d</div>; }\n", i, i)
+		fmt.Fprintf(&sb, "export function Comp%d() { if (ok) return <div>%d</div>; }\n", i, i)
 	}
 	sf := parser.ParseSourceFile(
 		ast.SourceFileParseOptions{FileName: "/many.tsx", PathKey: "/many.tsx"},
@@ -120,9 +115,9 @@ func BenchmarkJSXReturnMatcherWarm64(b *testing.B) {
 		return false
 	})
 	ctx := (rule.RuleContext{SourceFile: sf}).WithFileCache(rule.NewFileCache())
-	matcher := NewJSXReturnMatcher(ctx, "React", scopeAnalysis.For(ctx))
+	scopes := scopeAnalysis.For(ctx)
 	for _, fn := range fns {
-		if !matcher.ReturnsJSX(fn) {
+		if !FunctionReturnsJSX(fn, "React", scopes) {
 			b.Fatal("expected JSX return")
 		}
 	}
@@ -131,7 +126,7 @@ func BenchmarkJSXReturnMatcherWarm64(b *testing.B) {
 	b.ResetTimer()
 	for b.Loop() {
 		for _, fn := range fns {
-			if !matcher.ReturnsJSX(fn) {
+			if !FunctionReturnsJSX(fn, "React", scopes) {
 				b.Fatal("expected JSX return")
 			}
 		}
@@ -159,29 +154,15 @@ func BenchmarkFunctionReturnsJSXRepeated(b *testing.B) {
 		return false
 	})
 
-	b.Run("unbound", func(b *testing.B) {
-		var scopes scopeAnalysis.Provider
-		b.ReportAllocs()
-		b.ResetTimer()
-		for b.Loop() {
-			if !FunctionReturnsJSXOrNull(fn, "React", scopes) {
+	// Perform the three component classifications used on the same file.
+	b.ReportAllocs()
+	for b.Loop() {
+		ctx := (rule.RuleContext{SourceFile: sf}).WithFileCache(rule.NewFileCache())
+		scopes := scopeAnalysis.For(ctx)
+		for range 3 {
+			if !IsStatelessReactComponent(fn, "React", scopes) {
 				b.Fatal("expected true")
 			}
 		}
-	})
-
-	b.Run("file_cached_10_rules", func(b *testing.B) {
-		b.ReportAllocs()
-		b.ResetTimer()
-		for b.Loop() {
-			ctx := (rule.RuleContext{SourceFile: sf}).WithFileCache(rule.NewFileCache())
-			scopes := scopeAnalysis.For(ctx)
-			for range 10 {
-				matcher := NewJSXReturnMatcher(ctx, "React", scopes)
-				if !matcher.IsStatelessComponent(fn, nil) {
-					b.Fatal("expected true")
-				}
-			}
-		}
-	})
+	}
 }

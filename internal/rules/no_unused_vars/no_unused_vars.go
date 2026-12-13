@@ -253,36 +253,13 @@ type VariableInfo struct {
 	Definition     *ast.Node
 }
 
-// configOptionSlotKey is a pointer-shaped key for single-element option slices
-// (the rule schema's maxItems is 1), avoiding interface-boxing heap allocations
-// on warm CachedByEnvironment lookups.
-type configOptionSlotKey *any
-
-type configEnvironmentKey struct {
-	first  *any
-	length int
-}
-
-var defaultConfig = Config{
-	Vars:         "all",
-	Args:         "after-used",
-	CaughtErrors: "all",
-}
+var defaultConfig = parseOptions(nil)
 
 func parseOptionsForContext(ctx rule.RuleContext, options []any) *Config {
 	if len(options) == 0 {
 		return &defaultConfig
 	}
-	var key any
-	if len(options) == 1 {
-		key = configOptionSlotKey(&options[0])
-	} else {
-		key = configEnvironmentKey{
-			first:  &options[0],
-			length: len(options),
-		}
-	}
-	return rule.CachedByEnvironment(ctx, key, func() *Config {
+	return rule.CachedByOptions(ctx, options, func() *Config {
 		parsed := parseOptions(options)
 		return &parsed
 	})

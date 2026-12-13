@@ -19,6 +19,18 @@ import (
 
 func TestUnifiedSignaturesExtras(t *testing.T) {
 	valid := []rule_tester.ValidTestCase{
+		// A recoverable JSDoc parse error can leave a missing parameter type.
+		{
+			Code: `/**
+ * @overload
+ * @param { } x
+ * @overload
+ * @param {number} x
+ */
+function f(x) {}`,
+			FileName: "file.mjs",
+			TSConfig: "tsconfig.allow-js.json",
+		},
 		// ---- Dimension 4: receiver/expression wrappers ----
 		// N/A: the rule inspects declarations and type nodes, not runtime receivers.
 		// ---- Dimension 4: access/key forms ----
@@ -91,6 +103,8 @@ function p(key: string, defaultValue?: string): Promise<string | undefined> { th
 		{Code: `function f<T>(x: T): void; function f<U>(x: U): void;`},
 		// Locks in upstream constraint-text equality arm.
 		{Code: `function f<T extends number>(x: T): void; function f<T extends string>(x: T): void;`},
+		// Different parameters after the same prefix must stay distinct.
+		{Code: "interface I { f<T, U extends string>(x: T): void; f<T, U extends number>(x: T): void; f<T, V extends string>(x: T): void; }"},
 		// A missing constraint is distinct from a present constraint.
 		{Code: `function f<T>(x: T, y: string): void; function f<T extends number>(x: T): void;`},
 		// Constraint equality is textual after transparent outer parentheses.
@@ -130,6 +144,14 @@ function p(key: string, defaultValue?: string): Promise<string | undefined> { th
 	}
 
 	invalid := []rule_tester.InvalidTestCase{
+		{
+			Code: "declare function f(x: string): void;\ndeclare function f(this: void, x: string): void;\ndeclare function f(x: number): void;",
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "singleParameterDifference",
+				Line:      3,
+				Message:   "This overload and the one on line 1 can be combined into one signature taking `string | number`.",
+			}},
+		},
 		// JSDoc @overload signatures reach the same type-text comparison through
 		// tsgo's reparsed declarations and retain its JSDoc trivia semantics.
 		{

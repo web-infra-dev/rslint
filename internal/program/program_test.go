@@ -99,16 +99,17 @@ func TestOwnedCompilerCacheReleasesWhileRawGenerationLives(t *testing.T) {
 	raw, _ := specifierCacheProgram(t, specifierCacheFiles(false))
 	type key int
 	type payload [128]byte
-	var cached weak.Pointer[payload]
+	var cached, scoped weak.Pointer[payload]
 	var facade weak.Pointer[lintprogram.Program]
 	var retained []string
 	func() {
 		program := lintprogram.NewOwnedFromCompilers([]*compiler.Program{raw})[0]
 		facade = weak.Make(program)
 		cached = weak.Make(lintprogram.Cached(program, key(0), func() *payload { return &payload{} }))
+		scoped = weak.Make(lintprogram.CachedScoped(program, "owner", key(0), func() *payload { return &payload{} }))
 		retained = lintprogram.Cached(program, key(1), func() []string { return []string{"immutable answer"} })
 	}()
-	waitForProgramCacheCollection(t, func() bool { return facade.Value() == nil && cached.Value() == nil })
+	waitForProgramCacheCollection(t, func() bool { return facade.Value() == nil && cached.Value() == nil && scoped.Value() == nil })
 	if len(retained) != 1 || retained[0] != "immutable answer" {
 		t.Fatal("releasing a cache invalidated its independently retained answer")
 	}

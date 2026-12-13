@@ -15,3 +15,25 @@ func CachedByEnvironment[T any](ctx RuleContext, key any, build func() T) T {
 	}
 	return program.CachedScoped(ctx.Program(), ctx.fileCache.environment, key, build)
 }
+
+type optionSlot[T any] *any
+type optionSpan[T any] struct {
+	first  *any
+	length int
+}
+
+// CachedByOptions shares a value derived solely from one rule's immutable
+// options. T must be a distinct configuration type owned by the caller.
+// A pointer keeps the backing array live and lets the common single-option
+// lookup avoid boxing a slice key. Slices with the same start may differ
+// in length. Callers can handle constant defaults before this lookup.
+func CachedByOptions[T any](ctx RuleContext, options []any, build func() T) T {
+	if len(options) == 0 {
+		return build()
+	}
+	var key any = optionSlot[T](&options[0])
+	if len(options) > 1 {
+		key = optionSpan[T]{&options[0], len(options)}
+	}
+	return CachedByEnvironment(ctx, key, build)
+}
