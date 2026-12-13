@@ -82,6 +82,8 @@ type SourceSnapshotFSProvider interface {
 }
 
 type sourceSnapshotGeneration struct {
+	overlay  *OverlayVFS
+	base     *sourceSnapshotGeneration
 	entries  sync.Map // exact opts.FileName -> sourceSnapshot
 	inflight sync.Map // exact opts.FileName -> *sourceSnapshotFlight
 }
@@ -284,6 +286,34 @@ func (c *ParseCache) RetainOnly(programs []*compiler.Program) {
 			live[sf] = struct{}{}
 		}
 	}
+	c.retainLiveSet(live)
+}
+
+// RetainOnlyFileGroups evicts every entry whose SourceFile is absent from all
+// supplied file slices (covering both compiler-backed and source-only root
+// Programs without requiring callers to retain *compiler.Program instances).
+func (c *ParseCache) RetainOnlyFileGroups(groups [][]*ast.SourceFile) {
+	if c == nil {
+		return
+	}
+	// Projects share libraries and dependencies. Size the set for a single
+	// group and let it grow only as new source identities arrive.
+	largest := 0
+	for _, group := range groups {
+		largest = max(largest, len(group))
+	}
+	live := make(map[*ast.SourceFile]struct{}, largest)
+	for _, group := range groups {
+		for _, sf := range group {
+			if sf != nil {
+				live[sf] = struct{}{}
+			}
+		}
+	}
+	c.retainLiveSet(live)
+}
+
+func (c *ParseCache) retainLiveSet(live map[*ast.SourceFile]struct{}) {
 	c.m.Range(func(k, v any) bool {
 		sourceFile := cachedSourceFile(v)
 		if _, ok := live[sourceFile]; !ok {
@@ -316,29 +346,37 @@ func (c *ParseCache) currentSourceGeneration() *sourceSnapshotGeneration {
 	}
 }
 
-// bindSourceSnapshotFS binds the source layer owned by this cache to one exact
-// FS instance across all generations. Only pointer-backed implementations have
-// unambiguous instance identity; all other implementations conservatively
-// bypass the source layer. This check runs once per compiler-host wrapper,
-// never on the GetSourceFile hot path.
-func (c *ParseCache) bindSourceSnapshotFS(fs vfs.FS) bool {
+// SourceSnapshotIdentity unwraps transparent views to the innermost
+// pointer that owns the bytes. A wrapper over a value filesystem can keep
+// its own snapshots but cannot identify other wrappers as the same view.
+func SourceSnapshotIdentity(fs vfs.FS) vfs.FS {
+	var owner vfs.FS
 	for fs != nil {
+		if reflect.TypeOf(fs).Kind() == reflect.Pointer {
+			if reflect.ValueOf(fs).IsNil() {
+				return nil
+			}
+			owner = fs
+		}
 		provider, ok := fs.(SourceSnapshotFSProvider)
 		if !ok {
-			break
+			return owner
 		}
 		fs = provider.SourceSnapshotFS()
 	}
+	return nil
+}
 
-	c.sourceFSMu.Lock()
-	defer c.sourceFSMu.Unlock()
-
-	if fs == nil || reflect.TypeOf(fs).Kind() != reflect.Pointer {
+// Bind once per compiler host, never on the GetSourceFile hot path.
+func (c *ParseCache) bindSourceSnapshotFS(fs vfs.FS) bool {
+	fs = SourceSnapshotIdentity(fs)
+	if fs == nil {
 		return false
 	}
+	c.sourceFSMu.Lock()
+	defer c.sourceFSMu.Unlock()
 	if c.sourceFS == nil {
 		c.sourceFS = fs
-		return true
 	}
 	return c.sourceFS == fs
 }
@@ -400,26 +438,40 @@ func (c *ParseCache) ReadSourceText(fsys vfs.FS, fileName string) (string, bool)
 // SnapshotReader binds a batch of reads to a single source generation.
 // Retained readers keep that generation alive when the cache moves on.
 func (c *ParseCache) SnapshotReader(fsys vfs.FS) func(string) (string, bool) {
-	if c == nil || !c.bindSourceSnapshotFS(fsys) {
-		return func(fileName string) (string, bool) {
-			rooted, ok := tspath.TryRootedFilePathFromAbsolute(fileName)
-			if !ok {
-				return "", false
-			}
+	var generation *sourceSnapshotGeneration
+	if c != nil && c.bindSourceSnapshotFS(fsys) {
+		generation = c.currentSourceGeneration()
+	}
+	return func(fileName string) (string, bool) {
+		rooted, ok := tspath.TryRootedFilePathFromAbsolute(fileName)
+		if !ok {
+			return "", false
+		}
+		if generation == nil {
 			return fsys.ReadFile(rooted)
 		}
-	}
-	generation := c.currentSourceGeneration()
-	return func(fileName string) (string, bool) {
-		snapshot, ok := c.acquireSourceSnapshot(fsys, generation, fileName)
+		snapshot, ok := c.acquireSourceSnapshot(fsys, generation, rooted)
 		return snapshot.text, ok
 	}
+}
+
+// OverlaySources binds to the same immutable overlay as the reader and
+// compiler host. Only unchanged files share the captured base generation.
+func (c *ParseCache) OverlaySources(overlay *OverlayVFS) *ParseCache {
+	if c == nil || overlay == nil {
+		return c
+	}
+	view := &ParseCache{sourceFS: overlay}
+	if c.bindSourceSnapshotFS(overlay.BaseFS()) {
+		view.sourceGeneration.Store(&sourceSnapshotGeneration{base: c.currentSourceGeneration(), overlay: overlay})
+	}
+	return view
 }
 
 func (h *cachingCompilerHost) GetSourceFile(opts ast.SourceFileParseOptions) *ast.SourceFile {
 	if h.sources != nil {
 		generation := h.sources.currentSourceGeneration() // I7: capture exactly one generation
-		snapshot, ok := h.sources.acquireSourceSnapshot(h.FS(), generation, opts.FileName.AsString())
+		snapshot, ok := h.sources.acquireSourceSnapshot(h.FS(), generation, opts.FileName)
 		if !ok {
 			return nil // I1: failed reads are never published
 		}
@@ -442,8 +494,12 @@ func (h *cachingCompilerHost) GetSourceFile(opts ast.SourceFileParseOptions) *as
 func (c *ParseCache) acquireSourceSnapshot(
 	fsys vfs.FS,
 	generation *sourceSnapshotGeneration,
-	fileName string,
+	path tspath.RootedFilePath,
 ) (sourceSnapshot, bool) {
+	fileName := path.AsString()
+	if generation.base != nil && !generation.overlay.HasVirtualFile(fileName) {
+		generation = generation.base
+	}
 	for {
 		if value, ok := generation.entries.Load(fileName); ok {
 			if snapshot, ok := value.(sourceSnapshot); ok {
@@ -474,16 +530,17 @@ func (c *ParseCache) acquireSourceSnapshot(
 				return snapshot, true
 			}
 		}
-		return c.readAndPublishSourceSnapshot(fsys, generation, fileName, candidate)
+		return c.readAndPublishSourceSnapshot(fsys, generation, path, candidate)
 	}
 }
 
 func (c *ParseCache) readAndPublishSourceSnapshot(
 	fsys vfs.FS,
 	generation *sourceSnapshotGeneration,
-	fileName string,
+	path tspath.RootedFilePath,
 	flight *sourceSnapshotFlight,
 ) (sourceSnapshot, bool) {
+	fileName := path.AsString()
 	completed := false
 	defer func() {
 		if !completed {
@@ -492,11 +549,7 @@ func (c *ParseCache) readAndPublishSourceSnapshot(
 		}
 	}()
 
-	rooted, ok := tspath.TryRootedFilePathFromAbsolute(fileName)
-	var text string
-	if ok {
-		text, ok = fsys.ReadFile(rooted)
-	}
+	text, ok := fsys.ReadFile(path)
 	if !ok {
 		flight.completed = true
 		completed = true

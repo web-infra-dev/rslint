@@ -40,11 +40,31 @@ type derivedCache struct {
 	noEmitReady  atomic.Bool
 	noEmitActive chan struct{}
 	noEmitDiags  []*ast.Diagnostic
+
+	projectKey ProjectKey
 }
 
 type derivedValue struct {
-	once  sync.Once
-	value any
+	once     sync.Once
+	value    any
+	external bool
+}
+
+// ExternalReadTracker covers one file pass. Obtaining the Program makes a
+// result project-dependent. External queries also prevent project replay.
+// Count those queries so nested derived-cache builds can record their own
+// dependencies even after an earlier rule read the filesystem.
+type ExternalReadTracker struct {
+	program    atomic.Bool
+	externalFS atomic.Uint64
+}
+
+func (t *ExternalReadTracker) ObservedProgram() bool {
+	return t != nil && t.program.Load()
+}
+
+func (t *ExternalReadTracker) ObservedExternalFS() bool {
+	return t != nil && t.externalFS.Load() != 0
 }
 
 var compilerCaches sync.Map // weak.Pointer[compiler.Program] -> *derivedCache
@@ -92,7 +112,21 @@ func Cached[T any](p *Program, key any, build func() T) T {
 	}
 	p.cache.mu.Unlock()
 
-	entry.once.Do(func() { entry.value = build() })
+	tracker := p.externalTracker
+	entry.once.Do(func() {
+		if tracker == nil {
+			// A future tracked reader cannot infer an unobserved build's inputs.
+			entry.external = true
+			entry.value = build()
+			return
+		}
+		before := tracker.externalFS.Load()
+		entry.value = build()
+		entry.external = tracker.externalFS.Load() != before
+	})
+	if entry.external {
+		p.noteExternalFSRead()
+	}
 	value, _ := entry.value.(T)
 	return value
 }

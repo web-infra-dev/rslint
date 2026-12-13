@@ -17,6 +17,8 @@ type preparedRuleSet struct {
 
 	environment           *rule.RuleEnvironment
 	pluginLanguageOptions rule.LanguageOptions
+	key                   ruleSetKey
+	requiresCrossFileAST  bool
 }
 
 // ruleSetBuilder belongs only to plan preparation. Its identity table is
@@ -49,13 +51,17 @@ func (builder *ruleSetBuilder) prepare(rules []rule.ConfiguredRule, hasTypeCheck
 }
 
 func prepareRuleSet(rules []rule.ConfiguredRule, hasTypeChecker bool) *preparedRuleSet {
+	if len(rules) == 0 {
+		return nil
+	}
+	key := ruleSetKey{first: &rules[0], length: len(rules), hasTypeChecker: hasTypeChecker}
 	if !hasTypeChecker {
 		rules = rule.FilterNonTypeAwareRules(rules)
 	}
 	if len(rules) == 0 {
 		return nil
 	}
-	prepared := &preparedRuleSet{all: rules}
+	prepared := &preparedRuleSet{all: rules, key: key}
 	nativeCount := 0
 	for _, configured := range rules {
 		// Preserve the plugin projection's last configured environment, while
@@ -65,6 +71,7 @@ func prepareRuleSet(rules []rule.ConfiguredRule, hasTypeChecker bool) *preparedR
 		}
 		if !configured.IsEslintPluginRule {
 			nativeCount++
+			prepared.requiresCrossFileAST = prepared.requiresCrossFileAST || configured.RequiresCrossFileAST
 			if prepared.environment == nil {
 				prepared.environment = configured.Environment
 			}

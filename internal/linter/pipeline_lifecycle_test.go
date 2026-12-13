@@ -34,7 +34,8 @@ import (
 func TestPipelineReclaimsCompletedProgramWhileOtherConsumersRun(t *testing.T) {
 	for _, mode := range []PluginExecution{PluginConcurrentJoined, PluginAfterNativeJoined} {
 		for _, singleThreaded := range []bool{false, true} {
-			for _, demand := range []rule.EditDemand{rule.EditDemandNone, rule.EditDemandAll} {
+			for _, demand := range []rule.EditDemand{rule.EditDemandNone, rule.EditDemandAll, rule.EditDemandAutofix} {
+				fixing := demand == rule.EditDemandAutofix
 				t.Run(fmt.Sprintf("mode-%d-serial-%t-demand-%d", mode, singleThreaded, demand), func(t *testing.T) {
 					var completedProgram weak.Pointer[compiler.Program]
 					var completedSource weak.Pointer[ast.SourceFile]
@@ -58,10 +59,20 @@ func TestPipelineReclaimsCompletedProgramWhileOtherConsumersRun(t *testing.T) {
 							runtime.KeepAlive(completed)
 							return nil
 						}
+						readText := func(_ string, source ast.SourceFileLike) (string, error) {
+							return source.Text(), nil
+						}
+						if !fixing {
+							// Non-fix requests only need this closure during preparation.
+							readText = func(_ string, source ast.SourceFileLike) (string, error) {
+								runtime.KeepAlive(completed)
+								return source.Text(), nil
+							}
+						}
 						return Generation{
 							Native: NativeGeneration{
 								// Serial work groups execute in reverse queue order.
-								Programs:         []*program.Program{program.NewFromCompiler(other), program.NewFromCompiler(completed)},
+								Programs:         program.NewOwnedFromProjectPlan([]*compiler.Program{other, completed}, new(byte)),
 								TargetsByProgram: [][]string{{otherPaths["other.ts"]}, {completedPaths["completed.ts"]}},
 								SingleThreaded:   singleThreaded,
 								RulesForFile: func(file *ast.SourceFile) []rule.ConfiguredRule {
@@ -75,6 +86,10 @@ func TestPipelineReclaimsCompletedProgramWhileOtherConsumersRun(t *testing.T) {
 									return []rule.ConfiguredRule{
 										{Name: "native/check", Run: func(ctx rule.RuleContext) rule.RuleListeners {
 											span := core.NewTextRange(6, 11)
+											if fixing {
+												ctx.ReportRange(span, rule.RuleMessage{Description: "native"})
+												return nil
+											}
 											ctx.ReportRangeWithDeferredFixes(span, rule.RuleMessage{Description: "native"}, func() []rule.RuleFix {
 												return []rule.RuleFix{rule.RuleFixReplaceRange(span, "replacement")}
 											})
@@ -84,12 +99,7 @@ func TestPipelineReclaimsCompletedProgramWhileOtherConsumersRun(t *testing.T) {
 									}
 								},
 							},
-							Target: TargetProjection{ReadText: func(_ string, source ast.SourceFileLike) (string, error) {
-								// Even an adapter reader that captures the compiler is
-								// preparation-only when no source changes are planned.
-								runtime.KeepAlive(completed)
-								return source.Text(), nil
-							}},
+							Target: TargetProjection{ReadText: readText},
 							Plugin: &PluginGeneration{ConfigForFile: func(string) EslintPluginFileConfig { return EslintPluginFileConfig{} }},
 						}, func() { releases.Add(1) }, nil
 					})
@@ -104,17 +114,23 @@ func TestPipelineReclaimsCompletedProgramWhileOtherConsumersRun(t *testing.T) {
 					})
 					go func() {
 						defer close(done)
-						result, err := RunPipeline(context.Background(), NewLintRequest(provider, ObservationPolicy{
+						policy := ObservationPolicy{
 							Plugin: mode,
 							Demand: ArtifactDemand{Native: demand, Plugin: demand},
-						}, EslintPluginDispatchFunc(func(_ context.Context, request EslintPluginLintRequest) (*EslintPluginLintResult, error) {
+						}
+						dispatch := EslintPluginDispatchFunc(func(_ context.Context, request EslintPluginLintRequest) (*EslintPluginLintResult, error) {
 							close(pluginStarted)
 							<-resume
 							return &EslintPluginLintResult{Results: []EslintPluginFileResult{{
 								FilePath:    request.Files[0].Path,
 								Diagnostics: []EslintPluginDiagnostic{{RuleName: "plugin/check", Message: "plugin", StartPos: 6, EndPos: 11}},
 							}}}, nil
-						})))
+						})
+						request := NewLintRequest(provider, policy, dispatch)
+						if fixing {
+							request = NewAutofixRequest(provider, policy, AutofixPolicy{StableRuleSets: true, VerifyAfterLastRound: true}, dispatch)
+						}
+						result, err := RunPipeline(context.Background(), request)
 						done <- outcome{result, err}
 					}()
 					startedConsumers := []<-chan struct{}{otherStarted}
@@ -129,7 +145,7 @@ func TestPipelineReclaimsCompletedProgramWhileOtherConsumersRun(t *testing.T) {
 						}
 					}
 					deadline := time.Now().Add(5 * time.Second)
-					for completedProgram.Value() != nil || completedSource.Value() != nil {
+					for completedProgram.Value() != nil || (!fixing && completedSource.Value() != nil) {
 						if time.Now().After(deadline) {
 							t.Fatal("completed project remains reachable while another project and the plugin are blocked")
 						}

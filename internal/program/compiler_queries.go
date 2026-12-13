@@ -27,7 +27,12 @@ const (
 	DeclarationDiagnostics
 )
 
-func (p *Program) CompilerQueries() CompilerQueries { return p.types }
+func (p *Program) CompilerQueries() CompilerQueries {
+	// Includes the complete config source, even when it has no diagnostics.
+	p.noteExternalFSRead()
+	return p.types
+}
+
 func (b *compilerBackend) ConfigSourceFile() *ast.SourceFile {
 	if cmd := b.raw.CommandLine(); cmd != nil && cmd.ConfigFile != nil {
 		return cmd.ConfigFile.SourceFile

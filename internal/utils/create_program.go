@@ -172,6 +172,20 @@ func CreateProgramFromParsedConfigLenientWithProjectReferences(singleThreaded bo
 	return CreateProgramFromParsedConfigLenientWithCheckerPool(singleThreaded, config, host, true, nil)
 }
 
+// ProjectServiceConfig enables non-TS roots only after the authored extension
+// filters have been applied. Keep the original config immutable for explicit
+// projects and allow a service plan to retain its own prepared config.
+func ProjectServiceConfig(config *tsoptions.ParsedCommandLine) *tsoptions.ParsedCommandLine {
+	if config.CompilerOptions().AllowNonTsExtensions.IsTrue() {
+		return config
+	}
+	options := *config.CompilerOptions()
+	options.AllowNonTsExtensions = core.TSTrue
+	service := config.WithFileNames(config.FileNames())
+	service.SetCompilerOptions(&options)
+	return service
+}
+
 // CreateProgramFromParsedConfigLenientWithCheckerPool creates and binds a
 // Program from an already parsed command line with an optional custom
 // CheckerPool factory. When useSourceOfProjectReference is true, project
@@ -184,13 +198,7 @@ func CreateProgramFromParsedConfigLenientWithCheckerPool(
 	createCheckerPool func(*compiler.Program) compiler.CheckerPool,
 ) (*compiler.Program, error) {
 	if useSourceOfProjectReference {
-		// Parsing must retain the authored extension filters. Clone only after
-		// roots are resolved so service options cannot leak into explicit Programs
-		// that share the caller's parsed-config cache.
-		options := *config.CompilerOptions()
-		options.AllowNonTsExtensions = core.TSTrue
-		config = config.WithFileNames(config.FileNames())
-		config.SetCompilerOptions(&options)
+		config = ProjectServiceConfig(config)
 		var rootPath tspath.PathKey
 		if configName := config.ConfigName(); configName != "" {
 			rootPath = host.FS().CaseSensitivity().PathKey(configName.AsPath())

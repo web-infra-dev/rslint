@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -2810,5 +2811,840 @@ func TestParseLintFlagsTiming(t *testing.T) {
 			t.Errorf("%s: parseLintFlags(%v) = timing %v limit %d, want timing %v limit %d",
 				c.name, c.argv, args.Timing, args.TimingLimit, c.wantEnabled, c.wantLimit)
 		}
+	}
+}
+
+func TestCLIFixReusesDiskReadsAcrossMultiRoundMultiProjectFix(t *testing.T) {
+	root := tspath.NormalizePath(osvfs.FS().Realpath(tspath.RootedPathFromAbsolute(t.TempDir())).AsString())
+	files := map[string]string{
+		"pkg-a/tsconfig.json": `{"compilerOptions":{"strict":true},"files":["exporter.ts","importer.ts","types.d.ts"]}`,
+		"pkg-a/types.d.ts":    "export interface SharedRecord { readonly id: string; }\n",
+		"pkg-a/exporter.ts":   "import type { SharedRecord } from './types';\n/** @deprecated use replacement */\nexport let legacyList: Array<SharedRecord> = [];\n",
+		"pkg-a/importer.ts":   "import { legacyList } from './exporter';\nexport const count = legacyList.length;\n",
+		"pkg-b/tsconfig.json": `{"compilerOptions":{"strict":true},"files":["stay1.ts","stay2.ts"]}`,
+		"pkg-b/stay1.ts":      "export const stay1 = 'unchanged';\n",
+		"pkg-b/stay2.ts":      "import { stay1 } from './stay1';\nexport const stay2 = stay1;\n",
+	}
+	for rel, content := range files {
+		full := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	configEntries := rslintconfig.RslintConfig{{
+		Files: []string{"pkg-a/**/*.ts", "pkg-b/**/*.ts"},
+		LanguageOptions: &rslintconfig.LanguageOptions{
+			ParserOptions: &rslintconfig.ParserOptions{
+				Project: rslintconfig.ProjectPaths{"./pkg-a/tsconfig.json", "./pkg-b/tsconfig.json"},
+			},
+		},
+		Plugins: []string{"@typescript-eslint"},
+		Rules: rslintconfig.Rules{
+			"prefer-const":                     "error",
+			"@typescript-eslint/array-type":    "error",
+			"@typescript-eslint/no-deprecated": "error",
+		},
+	}}
+
+	countingFS := &commandReadCountingFS{
+		FS:    utils.NewCachedDiskFS(),
+		reads: make(map[string]int),
+	}
+	code, stdout, stderr := runLintCommandForTest(t, root, lintArgs{
+		ConfigCatalog: explicitConfigCatalogForTest(root, configEntries),
+		Fix:           true,
+		Format:        "jsonline",
+		FS:            countingFS,
+	})
+	// importer.ts still reports unfixable @typescript-eslint/no-deprecated -> exit code 1.
+	if code != 1 {
+		t.Fatalf("exit code = %d, want 1; stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	if !strings.Contains(stdout+stderr, "@typescript-eslint/no-deprecated") {
+		t.Fatalf("expected cross-file @typescript-eslint/no-deprecated diagnostic on importer.ts, got stdout=%q stderr=%q", stdout, stderr)
+	}
+	fixedExporter, err := os.ReadFile(filepath.Join(root, "pkg-a", "exporter.ts"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantExporter := "import type { SharedRecord } from './types';\n/** @deprecated use replacement */\nexport const legacyList: SharedRecord[] = [];\n"
+	if string(fixedExporter) != wantExporter {
+		t.Fatalf("fixed exporter.ts = %q, want %q", string(fixedExporter), wantExporter)
+	}
+
+	// Unchanged .ts and .d.ts files must be read through the VFS only once
+	// across the multi-round autofix rebuilds.
+	for _, rel := range []string{
+		"pkg-a/types.d.ts",
+		"pkg-a/importer.ts",
+		"pkg-b/stay1.ts",
+		"pkg-b/stay2.ts",
+	} {
+		full := tspath.ResolvePath(root, rel)
+		if got := countingFS.readCount(full); got != 1 {
+			t.Fatalf("VFS read count for unchanged %s = %d, want 1", rel, got)
+		}
+	}
+}
+
+func setupAutofixBenchmarkWorkspace(b *testing.B) (root string, catalog *discovery.ConfigCatalog, dirtyFileA string, dirtyContentA string) {
+	b.Helper()
+	root = tspath.NormalizePath(osvfs.FS().Realpath(tspath.RootedPathFromAbsolute(b.TempDir())).AsString())
+	write := func(rel, content string) string {
+		full := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			b.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			b.Fatal(err)
+		}
+		return full
+	}
+
+	configEntries := rslintconfig.RslintConfig{{
+		Files: []string{"pkg-a/**/*.ts", "pkg-b/**/*.ts"},
+		LanguageOptions: &rslintconfig.LanguageOptions{
+			ParserOptions: &rslintconfig.ParserOptions{
+				Project: rslintconfig.ProjectPaths{"./pkg-a/tsconfig.json", "./pkg-b/tsconfig.json"},
+			},
+		},
+		Plugins: []string{"@typescript-eslint"},
+		Rules: rslintconfig.Rules{
+			"prefer-const":                       "error",
+			"no-var":                             "error",
+			"@typescript-eslint/array-type":      "error",
+			"@typescript-eslint/no-explicit-any": "warn",
+		},
+	}}
+	catalog = explicitConfigCatalogForTest(root, configEntries)
+
+	var pkgAFiles, pkgBFiles []string
+	var dtsBuilder strings.Builder
+	for i := range 80 {
+		fmt.Fprintf(&dtsBuilder, "export interface BenchModel%d { readonly id: number; readonly tags: readonly string[]; readonly next?: BenchModel%d; }\n", i, (i+1)%80)
+	}
+	write("pkg-a/types.d.ts", dtsBuilder.String())
+	write("pkg-b/types.d.ts", dtsBuilder.String())
+	pkgAFiles = append(pkgAFiles, `"types.d.ts"`, `"dirty.ts"`)
+	pkgBFiles = append(pkgBFiles, `"types.d.ts"`)
+
+	dirtyContentA = "import type { BenchModel0 } from './types';\nexport let activeItems: Array<Array<BenchModel0>> = [];\n"
+	dirtyFileA = write("pkg-a/dirty.ts", dirtyContentA)
+
+	makeCleanModule := func(idx int) string {
+		var sb strings.Builder
+		fmt.Fprintf(&sb, "import type { BenchModel%d } from './types';\n", idx%80)
+		for fn := range 12 {
+			fmt.Fprintf(&sb, "export function compute_%d_%d(items: readonly BenchModel%d[]): number {\n", idx, fn, idx%80)
+			sb.WriteString("  let total = 0;\n  for (const item of items) {\n    total += item.id + item.tags.length;\n  }\n  return total;\n}\n")
+		}
+		return sb.String()
+	}
+	for i := range 15 {
+		name := fmt.Sprintf("mod_%02d.ts", i)
+		write("pkg-a/"+name, makeCleanModule(i))
+		pkgAFiles = append(pkgAFiles, fmt.Sprintf("%q", name))
+	}
+	for i := range 15 {
+		name := fmt.Sprintf("mod_%02d.ts", i)
+		write("pkg-b/"+name, makeCleanModule(i+20))
+		pkgBFiles = append(pkgBFiles, fmt.Sprintf("%q", name))
+	}
+	write("pkg-a/tsconfig.json", fmt.Sprintf(`{"compilerOptions":{"strict":true},"files":[%s]}`, strings.Join(pkgAFiles, ",")))
+	write("pkg-b/tsconfig.json", fmt.Sprintf(`{"compilerOptions":{"strict":true},"files":[%s]}`, strings.Join(pkgBFiles, ",")))
+	return root, catalog, dirtyFileA, dirtyContentA
+}
+
+func BenchmarkCLIMultiRoundAutofix(b *testing.B) {
+	root, catalog, dirtyFileA, dirtyContentA := setupAutofixBenchmarkWorkspace(b)
+	b.Chdir(root)
+	baseArgs := lintArgs{
+		ConfigCatalog: catalog,
+		Fix:           true,
+		Format:        "jsonline",
+	}
+	prepareCommandCatalogForTest(root, &baseArgs)
+
+	devNull, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer devNull.Close()
+	origStdout, origStderr := os.Stdout, os.Stderr
+	os.Stdout, os.Stderr = devNull, devNull
+	defer func() {
+		os.Stdout, os.Stderr = origStdout, origStderr
+	}()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		b.StopTimer()
+		if err := os.WriteFile(dirtyFileA, []byte(dirtyContentA), 0o644); err != nil {
+			b.Fatal(err)
+		}
+		args := baseArgs
+		args.FS = utils.NewCachedDiskFS()
+		b.StartTimer()
+
+		if code := handleLintCommand(args, context.Background(), nil); code != 0 {
+			b.Fatalf("handleLintCommand(--fix) exit code = %d, want 0", code)
+		}
+	}
+	// b.Loop has stopped the timer. Reject a zero-exit no-op or an
+	// incomplete cascade so the benchmark always measures real edits.
+	final, err := os.ReadFile(dirtyFileA)
+	if err != nil || !strings.Contains(string(final), "export const activeItems: BenchModel0[][] = [];") {
+		b.Fatalf("unexpected final source %q (read error %v)", final, err)
+	}
+}
+
+func BenchmarkCLISinglePassNoFix(b *testing.B) {
+	root, catalog, dirtyFileA, _ := setupAutofixBenchmarkWorkspace(b)
+	if err := os.WriteFile(dirtyFileA, []byte("import type { BenchModel0 } from './types';\nexport const activeItems: BenchModel0[] = [];\n"), 0o644); err != nil {
+		b.Fatal(err)
+	}
+	b.Chdir(root)
+	baseArgs := lintArgs{
+		ConfigCatalog: catalog,
+		Fix:           false,
+		Format:        "jsonline",
+	}
+	prepareCommandCatalogForTest(root, &baseArgs)
+
+	devNull, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer devNull.Close()
+	origStdout, origStderr := os.Stdout, os.Stderr
+	os.Stdout, os.Stderr = devNull, devNull
+	defer func() {
+		os.Stdout, os.Stderr = origStdout, origStderr
+	}()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		args := baseArgs
+		args.FS = utils.NewCachedDiskFS()
+		if code := handleLintCommand(args, context.Background(), nil); code != 0 {
+			b.Fatalf("handleLintCommand exit code = %d, want 0", code)
+		}
+	}
+}
+
+func autofixFixture(t *testing.T, name string) string {
+	t.Helper()
+	dir := txtarfs.MustParseFile(t, "testdata/autofix.txtar").Materialize(t, name)
+	root, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tspath.NormalizePath(root)
+}
+
+func TestCLIFixTypeCheckReportsTS2322AfterSymlinkedPackageImportsRemap(t *testing.T) {
+	runScenario := func(t *testing.T, disableParseCache bool) (int, string, int, string) {
+		t.Helper()
+		if disableParseCache {
+			t.Setenv("RSLINT_DISABLE_PARSE_CACHE", "1")
+		}
+		root := autofixFixture(t, "remap")
+		manifestPath := tspath.ResolvePath(root, "manifest.js")
+		pkgPath := tspath.ResolvePath(root, "package.json")
+
+		fixedManifest := "{\"name\":\"cli-subpath-remap\",\"imports\":{\"#value\":\"./num.ts\"}}\n"
+		if err := os.Symlink(pkgPath, manifestPath); err != nil {
+			t.Skipf("symlink unavailable: %v", err)
+		}
+
+		catalog := func() *discovery.ConfigCatalog {
+			return &discovery.ConfigCatalog{
+				Configs: map[string]rslintconfig.RslintConfig{
+					root: {
+						{
+							Files: []string{"**/*.ts"},
+							LanguageOptions: &rslintconfig.LanguageOptions{
+								ParserOptions: &rslintconfig.ParserOptions{
+									Project: rslintconfig.ProjectPaths{"./tsconfig.json"},
+								},
+							},
+							Rules: rslintconfig.Rules{"no-debugger": "error"},
+						},
+						{
+							Files: []string{"manifest.js"},
+							LanguageOptions: &rslintconfig.LanguageOptions{
+								ParserOptions: &rslintconfig.ParserOptions{
+									Project: rslintconfig.ProjectPaths{"./tsconfig.manifest.json"},
+								},
+							},
+							Plugins: []string{"manifest-fixer"},
+							Rules:   rslintconfig.Rules{"manifest-fixer/remap": "error"},
+						},
+					},
+				},
+				EslintPlugins: []rslintconfig.EslintPluginEntry{{
+					Prefix:    "manifest-fixer",
+					RuleNames: []string{"remap"},
+				}},
+				Explicit: true,
+			}
+		}
+		dispatcher := linter.EslintPluginDispatchFunc(func(_ context.Context, req linter.EslintPluginLintRequest) (*linter.EslintPluginLintResult, error) {
+			results := make([]linter.EslintPluginFileResult, len(req.Files))
+			for i, f := range req.Files {
+				results[i].FilePath = f.Path
+				text := estree.SourceText(t, f.Frame)
+				normPath := tspath.NormalizePath(f.Path)
+				if (normPath == manifestPath || normPath == pkgPath) && strings.Contains(text, "./str.ts") {
+					idx := strings.Index(text, "./str.ts")
+					end := idx + len("./str.ts")
+					results[i].Diagnostics = []linter.EslintPluginDiagnostic{{
+						RuleName: "manifest-fixer/remap",
+						Message:  "remap #value to ./num.ts",
+						StartPos: idx,
+						EndPos:   end,
+						Fixes: []linter.EslintPluginFix{{
+							Range: [2]int{idx, end},
+							Text:  "./num.ts",
+						}},
+					}}
+				}
+			}
+			return &linter.EslintPluginLintResult{Results: results}, nil
+		})
+
+		fixCode, fixStdout, fixStderr := runLintCommandWithDispatcherForTest(t, root, lintArgs{
+			ConfigCatalog: catalog(),
+			Fix:           true,
+			TypeCheck:     true,
+			Format:        "jsonline",
+			NoColor:       true,
+		}, dispatcher)
+		writtenManifest, err := os.ReadFile(pkgPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(writtenManifest) != fixedManifest {
+			t.Fatalf("package.json after --fix = %q, want %q (code=%d out=%q)", string(writtenManifest), fixedManifest, fixCode, fixStdout+fixStderr)
+		}
+
+		freshCode, freshStdout, freshStderr := runLintCommandWithDispatcherForTest(t, root, lintArgs{
+			ConfigCatalog: catalog(),
+			Fix:           false,
+			TypeCheck:     true,
+			Format:        "jsonline",
+			NoColor:       true,
+		}, dispatcher)
+		return fixCode, fixStdout + fixStderr, freshCode, freshStdout + freshStderr
+	}
+
+	for _, disabled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("disableParseCache=%t", disabled), func(t *testing.T) {
+			fixCode, fixOut, freshCode, freshOut := runScenario(t, disabled)
+			if fixCode != 1 || !strings.Contains(fixOut, "TS2322") {
+				t.Fatalf("rslint --fix --type-check missed TS2322: code=%d out=%q", fixCode, fixOut)
+			}
+			if freshCode != 1 || !strings.Contains(freshOut, "TS2322") {
+				t.Fatalf("fresh rslint --type-check missed TS2322: code=%d out=%q", freshCode, freshOut)
+			}
+		})
+	}
+}
+
+func TestCLIFixPreservesNoUnusedVarsDiagnosticFromUntouchedScriptProject(t *testing.T) {
+	root := autofixFixture(t, "script")
+	editPath := tspath.ResolvePath(root, "pkg-edit/edit.ts")
+	scriptPath := tspath.ResolvePath(root, "pkg-script/script.ts")
+
+	code, stdout, stderr := runLintCommandForTest(t, root, lintArgs{
+		ConfigCatalog: explicitConfigCatalogForTest(root, rslintconfig.RslintConfig{{
+			Files: []string{"pkg-edit/**/*.ts", "pkg-script/**/*.ts"},
+			LanguageOptions: &rslintconfig.LanguageOptions{
+				ParserOptions: &rslintconfig.ParserOptions{
+					Project: rslintconfig.ProjectPaths{"./pkg-edit/tsconfig.json", "./pkg-script/tsconfig.json"},
+				},
+			},
+			Plugins: []string{"@typescript-eslint"},
+			Rules: rslintconfig.Rules{
+				"prefer-const":                      "error",
+				"@typescript-eslint/no-unused-vars": "error",
+			},
+		}}),
+		Fix:     true,
+		Format:  "jsonline",
+		NoColor: true,
+	})
+	out := stdout + stderr
+	if code != 1 || !strings.Contains(out, "@typescript-eslint/no-unused-vars") {
+		t.Fatalf("expected unused-vars diagnostic on script.ts after fixing edit.ts: code=%d out=%q", code, out)
+	}
+	gotEdit, err := os.ReadFile(editPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(gotEdit), "export const value = 1;") {
+		t.Fatalf("edit.ts was not autofixed: %q (script=%s)", string(gotEdit), scriptPath)
+	}
+}
+
+type failFirstMetadataFS struct {
+	existence bool
+	vfs.FS
+	path  string
+	reads atomic.Int32
+}
+
+func (f *failFirstMetadataFS) FileExists(path tspath.RootedFilePath) bool {
+	if f.existence && path.AsString() == f.path && f.reads.Add(1) == 1 {
+		return false
+	}
+	return f.FS.FileExists(path)
+}
+
+func (f *failFirstMetadataFS) ReadFile(path tspath.RootedFilePath) (string, bool) {
+	if !f.existence && path.AsString() == f.path && f.reads.Add(1) == 1 {
+		return "", false
+	}
+	return f.FS.ReadFile(path)
+}
+
+func TestCLIFixTypeCheckRetriesFailedMetadata(t *testing.T) {
+	for _, tc := range []struct {
+		project, path, operation string
+		wantCode                 int
+	}{
+		{"module", "package.json", "ReadFile", 0},
+		{"module", "package.json", "FileExists", 0},
+		{"strict", "base.json", "ReadFile", 1},
+		{"strict", "base.json", "FileExists", 1},
+	} {
+		t.Run(tc.path+"/"+tc.operation, func(t *testing.T) {
+			root := autofixFixture(t, "recovery")
+			fs := &failFirstMetadataFS{FS: utils.NewCachedDiskFS(), path: tspath.ResolvePath(root, tc.path), existence: tc.operation == "FileExists"}
+			run := func(fix bool) (int, string) {
+				code, stdout, stderr := runLintCommandForTest(t, root, lintArgs{
+					ConfigCatalog: explicitConfigCatalogForTest(root, rslintconfig.RslintConfig{{
+						Files: []string{"edit.ts", tc.project + ".ts"},
+						LanguageOptions: &rslintconfig.LanguageOptions{
+							ParserOptions: &rslintconfig.ParserOptions{
+								Project: rslintconfig.ProjectPaths{"./edit.json", "./" + tc.project + ".json"},
+							},
+						},
+						Rules: rslintconfig.Rules{"prefer-const": "error"},
+					}}),
+					FS: fs, Fix: fix, TypeCheck: true, Format: "jsonline", NoColor: true,
+				})
+				return code, stdout + stderr
+			}
+			code, out := run(true)
+			reads := fs.reads.Load()
+			freshCode, fresh := run(false)
+			if freshCode != tc.wantCode || (tc.wantCode == 1 && !strings.Contains(fresh, "TS2322")) {
+				t.Fatalf("unexpected fresh check: code=%d out=%q", freshCode, fresh)
+			}
+			if reads < 2 || code != freshCode || out != fresh {
+				t.Fatalf("after %d reads, fix got (%d, %q), fresh got (%d, %q)", reads, code, out, freshCode, fresh)
+			}
+		})
+	}
+}
+
+// The import rule reads external state, so the untouched project must run
+// its native rules again. Without a preceding type check, circular inference
+// changes and both remaining unsafe calls disappear from the final report.
+func TestCLIFixTypeCheckPreservesCheckerOrder(t *testing.T) {
+	root := autofixFixture(t, "checker-order")
+	run := func(fix bool) string {
+		t.Helper()
+		code, stdout, stderr := runLintCommandForTest(t, root, lintArgs{
+			ConfigCatalog: explicitConfigCatalogForTest(root, rslintconfig.RslintConfig{{
+				Files: []string{"edit.ts", "stay.ts"},
+				LanguageOptions: &rslintconfig.LanguageOptions{ParserOptions: &rslintconfig.ParserOptions{
+					Project: rslintconfig.ProjectPaths{"./edit.json", "./stay.json"},
+				}},
+				Plugins: []string{"@typescript-eslint", "import"},
+				Rules: rslintconfig.Rules{
+					"prefer-const":                            "error",
+					"import/no-unresolved":                    "error",
+					"@typescript-eslint/no-unsafe-assignment": "error",
+					"@typescript-eslint/no-unsafe-call":       "error",
+				},
+			}}),
+			Format: "jsonline", NoColor: true, SingleThreaded: true, TypeCheck: true, Fix: fix,
+		})
+		if code != 1 || strings.Count(stdout, "@typescript-eslint/no-unsafe-call") != 2 {
+			t.Fatalf("fix=%t: exit %d, stdout %q, stderr %q", fix, code, stdout, stderr)
+		}
+		return stdout
+	}
+	fixed := run(true)
+	if text, err := os.ReadFile(tspath.ResolvePath(root, "edit.ts")); err != nil || string(text) != "export const x = 1;\n" {
+		t.Fatalf("edit.ts = %q, err = %v", text, err)
+	}
+	if fresh := run(false); fresh != fixed {
+		t.Fatalf("after fix %s, fresh %s", fixed, fresh)
+	}
+}
+
+func TestCLIFixTypeCheckLateDiscoveredSymlinkedPackageManifestDoesNotLeakAcrossRounds(t *testing.T) {
+	for _, mode := range []struct {
+		name string
+		env  string
+	}{
+		{name: "default"},
+		{name: "disable_parse_cache", env: "RSLINT_DISABLE_PARSE_CACHE"},
+		{name: "disable_metadata_cache", env: "RSLINT_DISABLE_PROGRAM_METADATA_CACHE"},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			if mode.env != "" {
+				t.Setenv(mode.env, "1")
+			}
+			root := autofixFixture(t, "late")
+			manifestDataPath := tspath.ResolvePath(root, "manifest-data.json")
+			manifestLinkPath := tspath.ResolvePath(root, "manifest.js")
+			latePkgLinkPath := tspath.ResolvePath(root, "node_modules/late/package.json")
+			appPath := tspath.ResolvePath(root, "app.ts")
+
+			initialManifest := "{\"name\":\"late\",\"types\":\"./num.d.ts\"}\n"
+			round1Manifest := "{\"name\":\"late\",\"types\":\"./str.d.ts\",\"stage\":\"round1\"}\n"
+			fixedApp := "import { lateValue } from 'late';\nexport const assigned: string = lateValue;\n"
+
+			if err := os.Symlink(manifestDataPath, manifestLinkPath); err != nil {
+				t.Skipf("symlink unavailable: %v", err)
+			}
+			if err := os.Symlink(manifestDataPath, latePkgLinkPath); err != nil {
+				t.Skipf("symlink unavailable: %v", err)
+			}
+
+			catalog := func() *discovery.ConfigCatalog {
+				return &discovery.ConfigCatalog{
+					Configs: map[string]rslintconfig.RslintConfig{
+						root: {
+							{
+								Files: []string{"**/*.ts"},
+								LanguageOptions: &rslintconfig.LanguageOptions{
+									ParserOptions: &rslintconfig.ParserOptions{
+										Project: rslintconfig.ProjectPaths{"./tsconfig.json"},
+									},
+								},
+								Plugins: []string{"late-fixer"},
+								Rules:   rslintconfig.Rules{"late-fixer/import-late": "error"},
+							},
+							{
+								Files: []string{"manifest.js"},
+								LanguageOptions: &rslintconfig.LanguageOptions{
+									ParserOptions: &rslintconfig.ParserOptions{
+										Project: rslintconfig.ProjectPaths{"./tsconfig.manifest.json"},
+									},
+								},
+								Plugins: []string{"late-fixer"},
+								Rules:   rslintconfig.Rules{"late-fixer/toggle-manifest": "error"},
+							},
+						},
+					},
+					EslintPlugins: []rslintconfig.EslintPluginEntry{{
+						Prefix:    "late-fixer",
+						RuleNames: []string{"import-late", "toggle-manifest"},
+					}},
+					Explicit: true,
+				}
+			}
+
+			var manifestEditStep atomic.Int32
+			dispatcher := linter.EslintPluginDispatchFunc(func(_ context.Context, req linter.EslintPluginLintRequest) (*linter.EslintPluginLintResult, error) {
+				results := make([]linter.EslintPluginFileResult, len(req.Files))
+				for i, f := range req.Files {
+					results[i].FilePath = f.Path
+					norm := tspath.NormalizePath(f.Path)
+					text := estree.SourceText(t, f.Frame)
+					if norm == appPath && strings.Contains(text, "// round0-seed") {
+						results[i].Diagnostics = []linter.EslintPluginDiagnostic{{
+							RuleName: "late-fixer/import-late",
+							Message:  "import lateValue",
+							StartPos: 0,
+							EndPos:   len(text),
+							Fixes: []linter.EslintPluginFix{{
+								Range: [2]int{0, len(text)},
+								Text:  fixedApp,
+							}},
+						}}
+					}
+					if norm == manifestLinkPath || norm == manifestDataPath {
+						switch {
+						case text == initialManifest && manifestEditStep.CompareAndSwap(0, 1):
+							results[i].Diagnostics = []linter.EslintPluginDiagnostic{{
+								RuleName: "late-fixer/toggle-manifest",
+								Message:  "switch to str.d.ts",
+								StartPos: 0,
+								EndPos:   len(text),
+								Fixes: []linter.EslintPluginFix{{
+									Range: [2]int{0, len(text)},
+									Text:  round1Manifest,
+								}},
+							}}
+						case text == round1Manifest && manifestEditStep.CompareAndSwap(1, 2):
+							results[i].Diagnostics = []linter.EslintPluginDiagnostic{{
+								RuleName: "late-fixer/toggle-manifest",
+								Message:  "restore num.d.ts",
+								StartPos: 0,
+								EndPos:   len(text),
+								Fixes: []linter.EslintPluginFix{{
+									Range: [2]int{0, len(text)},
+									Text:  initialManifest,
+								}},
+							}}
+						}
+					}
+				}
+				return &linter.EslintPluginLintResult{Results: results}, nil
+			})
+
+			fixCode, fixStdout, fixStderr := runLintCommandWithDispatcherForTest(t, root, lintArgs{
+				ConfigCatalog: catalog(),
+				Fix:           true,
+				TypeCheck:     true,
+				Format:        "jsonline",
+				NoColor:       true,
+			}, dispatcher)
+			if steps := manifestEditStep.Load(); steps != 2 {
+				t.Fatalf("manifest edits = %d, want both the remap and the restore", steps)
+			}
+			fixOut := fixStdout + fixStderr
+			if fixCode != 1 || !strings.Contains(fixOut, "TS2322") {
+				t.Fatalf("rslint --fix --type-check (%s) missed TS2322: code=%d out=%q", mode.name, fixCode, fixOut)
+			}
+
+			freshCode, freshStdout, freshStderr := runLintCommandWithDispatcherForTest(t, root, lintArgs{
+				ConfigCatalog: catalog(),
+				Fix:           false,
+				TypeCheck:     true,
+				Format:        "jsonline",
+				NoColor:       true,
+			}, dispatcher)
+			freshOut := freshStdout + freshStderr
+			if freshCode != 1 || !strings.Contains(freshOut, "TS2322") {
+				t.Fatalf("fresh rslint --type-check (%s) missed TS2322: code=%d out=%q", mode.name, freshCode, freshOut)
+			}
+		})
+	}
+}
+
+func TestCLIFixTypeCheckSymlinkedPackageExtendsManifestInvalidatesPlan(t *testing.T) {
+	for _, mode := range []struct {
+		name string
+		env  string
+	}{
+		{name: "default"},
+		{name: "disable_parse_cache", env: "RSLINT_DISABLE_PARSE_CACHE"},
+		{name: "disable_metadata_cache", env: "RSLINT_DISABLE_PROGRAM_METADATA_CACHE"},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			if mode.env != "" {
+				t.Setenv(mode.env, "1")
+			}
+			root := autofixFixture(t, "policy")
+			manifestDataPath := tspath.ResolvePath(root, "policy-data.json")
+			manifestEditLinkPath := tspath.ResolvePath(root, "policy-edit.js")
+			policyPkgLinkPath := tspath.ResolvePath(root, "node_modules/policy/package.json")
+
+			initialManifest := "{\"name\":\"policy\",\"tsconfig\":\"./loose.json\"}\n"
+			fixedManifest := "{\"name\":\"policy\",\"tsconfig\":\"./tight.json\"}\n"
+
+			if err := os.Symlink(manifestDataPath, policyPkgLinkPath); err != nil {
+				t.Skipf("symlink unavailable: %v", err)
+			}
+			if err := os.Symlink(manifestDataPath, manifestEditLinkPath); err != nil {
+				t.Skipf("symlink unavailable: %v", err)
+			}
+
+			catalog := func() *discovery.ConfigCatalog {
+				return &discovery.ConfigCatalog{
+					Configs: map[string]rslintconfig.RslintConfig{
+						root: {
+							{
+								Files: []string{"**/*.ts"},
+								LanguageOptions: &rslintconfig.LanguageOptions{
+									ParserOptions: &rslintconfig.ParserOptions{
+										Project: rslintconfig.ProjectPaths{"./tsconfig.json"},
+									},
+								},
+							},
+							{
+								Files: []string{"policy-edit.js"},
+								LanguageOptions: &rslintconfig.LanguageOptions{
+									ParserOptions: &rslintconfig.ParserOptions{
+										Project: rslintconfig.ProjectPaths{"./tsconfig.manifest.json"},
+									},
+								},
+								Plugins: []string{"policy-fixer"},
+								Rules:   rslintconfig.Rules{"policy-fixer/tighten": "error"},
+							},
+						},
+					},
+					EslintPlugins: []rslintconfig.EslintPluginEntry{{
+						Prefix:    "policy-fixer",
+						RuleNames: []string{"tighten"},
+					}},
+					Explicit: true,
+				}
+			}
+
+			dispatcher := linter.EslintPluginDispatchFunc(func(_ context.Context, req linter.EslintPluginLintRequest) (*linter.EslintPluginLintResult, error) {
+				results := make([]linter.EslintPluginFileResult, len(req.Files))
+				for i, f := range req.Files {
+					results[i].FilePath = f.Path
+					norm := tspath.NormalizePath(f.Path)
+					text := estree.SourceText(t, f.Frame)
+					if (norm == manifestEditLinkPath || norm == manifestDataPath) && text == initialManifest {
+						results[i].Diagnostics = []linter.EslintPluginDiagnostic{{
+							RuleName: "policy-fixer/tighten",
+							Message:  "switch to tight.json",
+							StartPos: 0,
+							EndPos:   len(text),
+							Fixes: []linter.EslintPluginFix{{
+								Range: [2]int{0, len(text)},
+								Text:  fixedManifest,
+							}},
+						}}
+					}
+				}
+				return &linter.EslintPluginLintResult{Results: results}, nil
+			})
+
+			fixCode, fixStdout, fixStderr := runLintCommandWithDispatcherForTest(t, root, lintArgs{
+				ConfigCatalog: catalog(),
+				Fix:           true,
+				TypeCheck:     true,
+				Format:        "jsonline",
+				NoColor:       true,
+			}, dispatcher)
+			fixOut := fixStdout + fixStderr
+			if fixCode != 1 || !strings.Contains(fixOut, "TS2322") {
+				t.Fatalf("rslint --fix --type-check (%s) missed TS2322: code=%d out=%q", mode.name, fixCode, fixOut)
+			}
+
+			freshCode, freshStdout, freshStderr := runLintCommandWithDispatcherForTest(t, root, lintArgs{
+				ConfigCatalog: catalog(),
+				Fix:           false,
+				TypeCheck:     true,
+				Format:        "jsonline",
+				NoColor:       true,
+			}, dispatcher)
+			freshOut := freshStdout + freshStderr
+			if freshCode != 1 || !strings.Contains(freshOut, "TS2322") {
+				t.Fatalf("fresh rslint --type-check (%s) missed TS2322: code=%d out=%q", mode.name, freshCode, freshOut)
+			}
+		})
+	}
+}
+
+func TestCLIFixTypeCheckDiamondNestedExtendsPropagatesLeafDependency(t *testing.T) {
+	for _, mode := range []struct {
+		name string
+		env  string
+	}{
+		{name: "default"},
+		{name: "disable_parse_cache", env: "RSLINT_DISABLE_PARSE_CACHE"},
+		{name: "disable_metadata_cache", env: "RSLINT_DISABLE_PROGRAM_METADATA_CACHE"},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			if mode.env != "" {
+				t.Setenv(mode.env, "1")
+			}
+			root := autofixFixture(t, "diamond")
+
+			leafPath := tspath.ResolvePath(root, "leaf.json")
+			leafEditLinkPath := tspath.ResolvePath(root, "leaf-edit.js")
+
+			initialLeaf := "{\"compilerOptions\":{\"strictNullChecks\":false}}\n"
+			fixedLeaf := "{\"compilerOptions\":{\"strictNullChecks\":true}}\n"
+
+			if err := os.Symlink(leafPath, leafEditLinkPath); err != nil {
+				t.Skipf("symlink unavailable: %v", err)
+			}
+
+			catalog := func() *discovery.ConfigCatalog {
+				return &discovery.ConfigCatalog{
+					Configs: map[string]rslintconfig.RslintConfig{
+						root: {
+							{
+								Files: []string{"**/*.ts"},
+								LanguageOptions: &rslintconfig.LanguageOptions{
+									ParserOptions: &rslintconfig.ParserOptions{
+										Project: rslintconfig.ProjectPaths{"./tsconfig.json"},
+									},
+								},
+							},
+							{
+								Files: []string{"leaf-edit.js"},
+								LanguageOptions: &rslintconfig.LanguageOptions{
+									ParserOptions: &rslintconfig.ParserOptions{
+										Project: rslintconfig.ProjectPaths{"./tsconfig.leaf.json"},
+									},
+								},
+								Plugins: []string{"leaf-fixer"},
+								Rules:   rslintconfig.Rules{"leaf-fixer/enable-strict-null": "error"},
+							},
+						},
+					},
+					EslintPlugins: []rslintconfig.EslintPluginEntry{{
+						Prefix:    "leaf-fixer",
+						RuleNames: []string{"enable-strict-null"},
+					}},
+					Explicit: true,
+				}
+			}
+
+			dispatcher := linter.EslintPluginDispatchFunc(func(_ context.Context, req linter.EslintPluginLintRequest) (*linter.EslintPluginLintResult, error) {
+				results := make([]linter.EslintPluginFileResult, len(req.Files))
+				for i, f := range req.Files {
+					results[i].FilePath = f.Path
+					norm := tspath.NormalizePath(f.Path)
+					text := estree.SourceText(t, f.Frame)
+					if (norm == leafEditLinkPath || norm == leafPath) && text == initialLeaf {
+						results[i].Diagnostics = []linter.EslintPluginDiagnostic{{
+							RuleName: "leaf-fixer/enable-strict-null",
+							Message:  "enable strictNullChecks",
+							StartPos: 0,
+							EndPos:   len(text),
+							Fixes: []linter.EslintPluginFix{{
+								Range: [2]int{0, len(text)},
+								Text:  fixedLeaf,
+							}},
+						}}
+					}
+				}
+				return &linter.EslintPluginLintResult{Results: results}, nil
+			})
+
+			fixCode, fixStdout, fixStderr := runLintCommandWithDispatcherForTest(t, root, lintArgs{
+				ConfigCatalog: catalog(),
+				Fix:           true,
+				TypeCheck:     true,
+				Format:        "jsonline",
+				NoColor:       true,
+			}, dispatcher)
+			fixOut := fixStdout + fixStderr
+			if fixCode != 1 || !strings.Contains(fixOut, "TS2322") {
+				t.Fatalf("rslint --fix --type-check (%s) missed TS2322: code=%d out=%q", mode.name, fixCode, fixOut)
+			}
+
+			freshCode, freshStdout, freshStderr := runLintCommandWithDispatcherForTest(t, root, lintArgs{
+				ConfigCatalog: catalog(),
+				Fix:           false,
+				TypeCheck:     true,
+				Format:        "jsonline",
+				NoColor:       true,
+			}, dispatcher)
+			freshOut := freshStdout + freshStderr
+			if freshCode != 1 || !strings.Contains(freshOut, "TS2322") {
+				t.Fatalf("fresh rslint --type-check (%s) missed TS2322: code=%d out=%q", mode.name, freshCode, freshOut)
+			}
+		})
 	}
 }

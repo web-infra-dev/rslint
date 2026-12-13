@@ -1,0 +1,41 @@
+-- declaration/tsconfig.json --
+{"compilerOptions":{"moduleResolution":"bundler","module":"esnext","declaration":true,"skipLibCheck":true},"files":["main.ts","node_modules/pkg/sub/model.d.ts"]}
+-- declaration/main.ts --
+export const api = fn();
+-- declaration/node_modules/pkg/sub/model.d.ts --
+export declare class X { private identity; }
+declare global { function fn(): X; }
+-- declaration/node_modules/pkg/sub/package.json --
+{}
+-- declaration/manifest.js --
+{}
+-- cycle/tsconfig.json --
+{"extends":"./a.json","compilerOptions":{"strict":false},"files":["main.ts"]}
+-- cycle/a.json --
+{"extends":"./b.json","compilerOptions":{"strictNullChecks":true}}
+-- cycle/b.json --
+{"extends":"./a.json"}
+-- cycle/main.ts --
+const x: number = null;
+-- duplicate/tsconfig.json --
+{"compilerOptions":{"composite":true,"module":"esnext","moduleResolution":"bundler"},"files":["main.ts","node_modules/other/node_modules/pkg/index.ts"]}
+-- duplicate/main.ts --
+import "pkg";
+import "other";
+import "victim";
+-- duplicate/node_modules/pkg/package.json --
+{"name":"pkg","version":"1.0.0","types":"index.ts"}
+-- duplicate/node_modules/pkg/index.ts --
+export {};
+-- duplicate/node_modules/other/package.json --
+{"name":"other","version":"1.0.0","types":"index.ts"}
+-- duplicate/node_modules/other/index.ts --
+import "pkg";
+-- duplicate/node_modules/other/node_modules/pkg/package.json --
+{"name":"pkg","version":"1.0.0","types":"index.ts"}
+-- duplicate/node_modules/other/node_modules/pkg/index.ts --
+export {};
+-- duplicate/node_modules/victim/package.json --
+{"name":"victim","version":"1.0.0","types":"index.ts"}
+-- duplicate/node_modules/victim/index.ts --
+export {};

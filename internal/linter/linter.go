@@ -66,7 +66,7 @@ func checkerFreeLintWorkerCount(fileCount int, maxWorkers int) int {
 
 type lintShard struct {
 	checker *checker.Checker
-	files   []*lintFilePlan
+	files   []int
 }
 
 type programLintResult struct {
@@ -212,6 +212,15 @@ func (r *listenerRegistry) reset() {
 // consumer is passed separately because edit demand belongs to the reporting
 // pass, not to the immutable plan or the Program itself.
 func runLintRulesInProgram(plan *programLintPlan, opts programRunOptions, consumer rule.DiagnosticConsumer) programLintResult {
+	return runLintRulesInProgramWithAutofix(plan, opts, consumer, nil)
+}
+
+func runLintRulesInProgramWithAutofix(
+	plan *programLintPlan,
+	opts programRunOptions,
+	consumer rule.DiagnosticConsumer,
+	slot *autofixProgramSlot,
+) programLintResult {
 	if plan == nil || !plan.program.IsValid() {
 		return programLintResult{}
 	}
@@ -231,9 +240,16 @@ func runLintRulesInProgram(plan *programLintPlan, opts programRunOptions, consum
 	// comments, DisableManager, and rule contexts are per-file. The listener
 	// registry belongs to the calling checker-shard task and is empty on entry;
 	// reset clears all captured per-file state before the next serial file.
-	lintFile := func(filePlan *lintFilePlan, chk *checker.Checker, registeredListeners *listenerRegistry) {
+	lintFile := func(fileIndex int, chk *checker.Checker, registeredListeners *listenerRegistry) {
+		filePlan := &filesToLint[fileIndex]
 		file := filePlan.file
 		rules := filePlan.rules.native
+		fileConsumer := consumer
+		fileProgram := sourceProgram
+		var tracker *program.ExternalReadTracker
+		if slot.shouldRecord(fileIndex) {
+			fileConsumer, fileProgram, tracker = slot.record.files[fileIndex].begin(consumer, sourceProgram, file)
+		}
 
 		// Per-rule durations for this file, parallel to rules. Listeners are
 		// wrapped at registration time, so when timing is off the traversal
@@ -292,14 +308,14 @@ func runLintRulesInProgram(plan *programLintPlan, opts programRunOptions, consum
 			TypeChecker:         fileChecker,
 			DisableManager:      disableManager,
 			TypeServicesEnabled: environment.TypeServicesEnabled && filePlan.hasTypeChecker,
-		}).WithProgram(sourceProgram).WithFileCache(fileCache)
+		}).WithProgram(fileProgram).WithFileCache(fileCache)
 
 		for ruleIndex, r := range rules {
 			ctx := baseContext
 			ctx = ctx.WithDiagnosticConsumer(
 				r.Name,
 				r.Severity,
-				consumer,
+				fileConsumer,
 			)
 
 			var runStart time.Time
@@ -412,6 +428,9 @@ func runLintRulesInProgram(plan *programLintPlan, opts programRunOptions, consum
 			return false
 		}
 		file.Node.ForEachChild(childVisitor)
+		if tracker != nil {
+			slot.finishFile(fileIndex, sourceBOM, tracker)
+		}
 		if opts.Timing != nil {
 			opts.Timing.addFile(file.FileName().AsString(), rules, ruleDurations)
 		}
@@ -441,7 +460,7 @@ func runLintRulesInProgram(plan *programLintPlan, opts programRunOptions, consum
 	// Correctness never depends on the grouping: each task only uses the
 	// checker it acquired exclusively for its own shard.
 	ctx := context.Background()
-	checkerGroups := make(map[*checker.Checker][]*lintFilePlan)
+	checkerGroups := make(map[*checker.Checker][]int)
 	checkerFreeGeneration := true
 	for fileIndex := range filesToLint {
 		filePlan := &filesToLint[fileIndex]
@@ -464,13 +483,25 @@ func runLintRulesInProgram(plan *programLintPlan, opts programRunOptions, consum
 		if len(rules.native) == 0 {
 			continue
 		}
+		if slot != nil && fileIndex < len(slot.reusableFiles) {
+			if reusable := slot.reusableFiles[fileIndex]; reusable != nil {
+				for _, cached := range reusable.diagnostics {
+					consumer.Report(cached.materialize(file))
+				}
+				rec := &slot.record.files[fileIndex]
+				rec.bomObserved = reusable.bomObserved
+				rec.hadBOM = reusable.hadBOM
+				rec.diagnostics = reusable.diagnostics
+				continue
+			}
+		}
 		if !filePlan.hasTypeChecker {
-			checkerGroups[nil] = append(checkerGroups[nil], filePlan)
+			checkerGroups[nil] = append(checkerGroups[nil], fileIndex)
 			continue
 		}
 		chk, release := sourceProgram.TypeCheckerForFile(ctx, file)
 		release()
-		checkerGroups[chk] = append(checkerGroups[chk], filePlan)
+		checkerGroups[chk] = append(checkerGroups[chk], fileIndex)
 	}
 
 	shards := make([]lintShard, 0, len(checkerGroups))
@@ -508,11 +539,11 @@ func runLintRulesInProgram(plan *programLintPlan, opts programRunOptions, consum
 			chk := shard.checker
 			if chk != nil {
 				var done func()
-				chk, done = sourceProgram.TypeCheckerForFileExclusive(ctx, shard.files[0].file)
+				chk, done = sourceProgram.TypeCheckerForFileExclusive(ctx, filesToLint[shard.files[0]].file)
 				defer done()
 			}
-			for _, task := range shard.files {
-				lintFile(task, chk, registeredListeners)
+			for _, fileIndex := range shard.files {
+				lintFile(fileIndex, chk, registeredListeners)
 			}
 		})
 	}

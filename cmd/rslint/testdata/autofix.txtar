@@ -1,0 +1,90 @@
+-- remap/package.json --
+{"name":"cli-subpath-remap","imports":{"#value":"./str.ts"}}
+-- remap/tsconfig.json --
+{"compilerOptions":{"module":"esnext","moduleResolution":"bundler","strict":true},"files":["str.ts","num.ts","app.ts"]}
+-- remap/tsconfig.manifest.json --
+{"compilerOptions":{"resolveJsonModule":true},"files":["package.json"]}
+-- remap/app.ts --
+import { v } from '#value';
+export const s: string = v;
+-- remap/str.ts --
+export const v = 'ok';
+-- remap/num.ts --
+export const v = 42;
+-- script/pkg-edit/tsconfig.json --
+{"compilerOptions":{"strict":true},"files":["edit.ts"]}
+-- script/pkg-edit/edit.ts --
+export let value = 1;
+export const next = value + 1;
+-- script/pkg-script/tsconfig.json --
+{"compilerOptions":{"strict":true},"files":["script.ts"]}
+-- script/pkg-script/script.ts --
+const topLevelUnusedInScript = 1;
+-- late/manifest-data.json --
+{"name":"late","types":"./num.d.ts"}
+-- late/node_modules/late/num.d.ts --
+export declare const lateValue: number;
+-- late/node_modules/late/str.d.ts --
+export declare const lateValue: string;
+-- late/app.ts --
+// round0-seed
+export const assigned: string = 'seed';
+-- late/tsconfig.json --
+{"compilerOptions":{"module":"esnext","moduleResolution":"bundler","strict":true},"files":["app.ts"]}
+-- late/tsconfig.manifest.json --
+{"compilerOptions":{"resolveJsonModule":true},"files":["manifest-data.json"]}
+-- policy/policy-data.json --
+{"name":"policy","tsconfig":"./loose.json"}
+-- policy/node_modules/policy/loose.json --
+{"compilerOptions":{"strictNullChecks":false}}
+-- policy/node_modules/policy/tight.json --
+{"compilerOptions":{"strictNullChecks":true}}
+-- policy/app.ts --
+export const result: string = null;
+-- policy/tsconfig.json --
+{"extends":"policy","files":["app.ts"]}
+-- policy/tsconfig.manifest.json --
+{"compilerOptions":{"resolveJsonModule":true},"files":["policy-data.json"]}
+-- diamond/leaf.json --
+{"compilerOptions":{"strictNullChecks":false}}
+-- diamond/middle.json --
+{"extends":"./leaf.json","compilerOptions":{}}
+-- diamond/top.json --
+{"extends":"./middle.json","compilerOptions":{}}
+-- diamond/tsconfig.json --
+{"extends":["./middle.json","./top.json"],"files":["app.ts"]}
+-- diamond/app.ts --
+export const result: string = null;
+-- diamond/tsconfig.leaf.json --
+{"compilerOptions":{"resolveJsonModule":true},"files":["leaf.json"]}
+-- checker-order/edit.json --
+{"compilerOptions":{"strict":true,"noImplicitAny":false,"skipLibCheck":true,"target":"ES2022"},"files":["edit.ts"]}
+-- checker-order/stay.json --
+{"compilerOptions":{"strict":true,"noImplicitAny":false,"skipLibCheck":true,"target":"ES2022"},"files":["stay.ts"]}
+-- checker-order/edit.ts --
+export let x = 1;
+-- checker-order/dep.ts --
+export {};
+-- checker-order/stay.ts --
+import './dep';
+/* eslint-disable @typescript-eslint/no-unsafe-assignment */
+// eslint-disable-next-line @typescript-eslint/no-unsafe-call
+const f = (x = g())=>x;
+const g = (x = f())=>x;
+const c = f();
+-- recovery/edit.json --
+{"files":["edit.ts"]}
+-- recovery/edit.ts --
+export let value = 1;
+-- recovery/package.json --
+{"type":"module"}
+-- recovery/module.json --
+{"compilerOptions":{"module":"nodenext","moduleDetection":"force","skipLibCheck":true},"files":["module.ts"]}
+-- recovery/module.ts --
+export {}; await 1;
+-- recovery/strict.json --
+{"extends":"./base","compilerOptions":{"strict":false,"skipLibCheck":true},"files":["strict.ts"]}
+-- recovery/base.json --
+{"compilerOptions":{"strictNullChecks":true}}
+-- recovery/strict.ts --
+export const x: number = null;

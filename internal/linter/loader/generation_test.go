@@ -16,6 +16,11 @@ import (
 )
 
 func TestReleaseSnapshotsWhenComplete(t *testing.T) {
+	t.Run("disk", func(t *testing.T) { testReleaseSnapshots(t, false) })
+	t.Run("overlay", func(t *testing.T) { testReleaseSnapshots(t, true) })
+}
+
+func testReleaseSnapshots(t *testing.T, overlay bool) {
 	rawDir := t.TempDir()
 	dir := tspath.NormalizePath(rawDir)
 	for name, content := range map[string]string{
@@ -30,6 +35,12 @@ func TestReleaseSnapshotsWhenComplete(t *testing.T) {
 	}
 	fsys := bundled.WrapFS(osvfs.FS())
 	session := programLoader.NewSession(fsys)
+	if overlay {
+		ov := utils.NewTypedOverlayVFS(fsys, map[string]string{
+			tspath.ResolvePath(dir, "a.ts"): "import './b'; export const a = 10;",
+		})
+		session = programLoader.NewOverlaySession(ov)
+	}
 	config := rslintconfig.RslintConfig{{LanguageOptions: &rslintconfig.LanguageOptions{
 		ParserOptions: &rslintconfig.ParserOptions{Project: rslintconfig.ProjectPaths{"a.json", "b.json"}},
 	}}}
@@ -43,19 +54,41 @@ func TestReleaseSnapshotsWhenComplete(t *testing.T) {
 	}
 	ReleaseSnapshotsWhenComplete(loads, session)
 
-	if _, err := loads[0].Load(); err != nil {
+	first, err := loads[0].Load()
+	if err != nil {
 		t.Fatal(err)
 	}
+	configPath := tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(dir, "a.json"))
+	firstFS := first.Programs[0].FS()
+	original, ok := firstFS.ReadFile(configPath)
+	if !ok {
+		t.Fatal("first project config missing")
+	}
+	if err := os.WriteFile(configPath.AsString(), []byte(`{"files":["a.ts"],"compilerOptions":{"strict":true}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
 	if err := os.WriteFile(filepath.Join(rawDir, "b.ts"), []byte("export const b = 99;"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	// Before the final load completes, snapshots remain frozen.
+	// A completed project can still be queried while the last load
+	// drops the session's raw snapshots. Keep both reads unordered.
+	read := make(chan string, 1)
+	go func() { text, _ := firstFS.ReadFile(configPath); read <- text }()
 	secondBinding, err := loads[1].Load()
+	if got := <-read; got != original {
+		t.Fatalf("concurrent config read = %q", got)
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
 	if sf := secondBinding.Programs[0].GetSourceFile(tspath.ResolvePath(dir, "b.ts")); sf == nil || sf.Text() != "export const b = 2;" {
 		t.Fatalf("second load observed mid-run edit before completion: %v", sf)
+	}
+
+	if got, ok := firstFS.ReadFile(configPath); !ok || got != original {
+		t.Fatalf("published Program re-read its config after source release: %q", got)
 	}
 
 	// After the final load completes, ReleaseSnapshotsWhenComplete invalidates

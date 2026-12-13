@@ -53,6 +53,7 @@ type ProgramLoad struct {
 // batch also releases its source text upon completion. AST construction caches
 // are released once the final planned unit finishes loading.
 func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoots bool) ([]ProgramLoad, error) {
+	s.refreshSnapshots()
 	if s != nil {
 		s.plannedFallback = nil
 	}
@@ -328,7 +329,7 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 					return LoadResult{}, fmt.Errorf("create TypeScript Program from %q: %w", spec.tsconfigPath, err)
 				}
 				compilerPrograms := []*compiler.Program{cp}
-				binding := LoadResult{Programs: lintprogram.NewOwnedFromCompilers(compilerPrograms)}
+				binding := LoadResult{Programs: s.wrapCompilerPrograms(compilerPrograms)}
 				if request.SkipLintBinding {
 					for _, file := range validationFiles {
 						if err := validateProjectSource(cp, s.FS(), file); err != nil {
@@ -381,7 +382,9 @@ type plannedProjectFallback struct {
 	targets          []target.File
 	policies         []plannedTargetPolicy
 
-	plan                    projectPlan
+	plan projectPlan
+	configInputs
+	sourceProbe             *overlayProbe
 	execution               *targetedProjectExecution
 	hasOwners               bool
 	groups                  []projectTargetGroup
@@ -445,7 +448,7 @@ func (f *plannedProjectFallback) matches(request ProjectBuildRequest) bool {
 	return true
 }
 
-func (s *Session) storePlannedFallback(
+func (s *Session) buildPlannedFallback(
 	request ProjectBuildRequest,
 	plan projectPlan,
 	execution *targetedProjectExecution,
@@ -453,16 +456,15 @@ func (s *Session) storePlannedFallback(
 	groups []projectTargetGroup,
 	rootOwners []int,
 	allDeclaredDirectOwners []int,
-) {
-	if s == nil {
-		return
-	}
+) *plannedProjectFallback {
 	if execution != nil {
-		for i := range plan.specs {
-			if plan.specs[i].parsed == nil && execution.slots[i].parseErr == nil && execution.slots[i].config != nil {
-				plan.specs[i].parsed = execution.slots[i].config
+		specs := slices.Clone(plan.specs)
+		for i := range specs {
+			if specs[i].parsed == nil && execution.slots[i].parseErr == nil && execution.slots[i].config != nil {
+				specs[i].parsed = execution.slots[i].config
 			}
 		}
+		plan.specs = specs
 		execution.plan = plan
 	}
 	var clonedDecls map[*rslintconfig.ProjectDeclaration]*rslintconfig.ProjectDeclaration
@@ -489,7 +491,7 @@ func (s *Session) storePlannedFallback(
 	if request.Scope == AllDeclared {
 		declaredProjects = rslintconfig.SnapshotDeclaredProjects(request.Configs)
 	}
-	s.plannedFallback = &plannedProjectFallback{
+	return &plannedProjectFallback{
 		scope:                   request.Scope,
 		singleThreaded:          request.SingleThreaded,
 		skipLintBinding:         request.SkipLintBinding,
@@ -505,16 +507,119 @@ func (s *Session) storePlannedFallback(
 	}
 }
 
+// Freeze the dependency list after all config parsers have joined. Retain
+// neither the mutable set nor the parsing filesystem in the reusable plan.
+func (plan *projectPlan) freezeConfigInputs() configInputs {
+	deps := plan.configDeps
+	plan.configDeps = nil
+	if deps == nil {
+		deps = &configDependencies{}
+	}
+	for _, spec := range plan.specs {
+		deps.record(spec.tsconfigPath)
+		if parsed := spec.parsed; parsed != nil {
+			deps.record(parsed.ConfigName().AsString(), parsed.ConfigFileName().AsString())
+			for _, ext := range parsed.ExtendedSourceFiles() {
+				deps.record(ext.AsString())
+			}
+			for _, ref := range parsed.ResolvedProjectReferencePaths() {
+				deps.record(ref.AsString())
+			}
+		}
+	}
+	return deps.configInputs
+}
+
+func (s *Session) storePlannedFallback(
+	request ProjectBuildRequest,
+	plan projectPlan,
+	execution *targetedProjectExecution,
+	hasOwners bool,
+	groups []projectTargetGroup,
+	rootOwners []int,
+	allDeclaredDirectOwners []int,
+) {
+	if s == nil {
+		return
+	}
+	s.plannedFallback = s.buildPlannedFallback(
+		request,
+		plan,
+		execution,
+		hasOwners,
+		groups,
+		rootOwners,
+		allDeclaredDirectOwners,
+	)
+}
+
+func (f *plannedProjectFallback) validFor(probe *overlayProbe) bool {
+	return !f.invalidatedByProbe(probe) && (f.sourceProbe == probe || !f.invalidatedByProbe(f.sourceProbe))
+}
+
+func (s *Session) storeReusableProjectPlan(
+	request ProjectBuildRequest,
+	plan projectPlan,
+	hasOwners bool,
+	groups []projectTargetGroup,
+	rootOwners []int,
+	allDeclaredDirectOwners []int,
+) {
+	if s == nil || s.reuseState == nil {
+		return
+	}
+	// TypeScript may return a partial command line after an unreadable
+	// extends file. Retry parsing it on the next generation.
+	if plan.configDeps != nil && plan.configDeps.readFailed.Load() {
+		return
+	}
+	// Never retain *targetedProjectExecution across generations: execution slots
+	// hold built *compiler.Program references and session-specific VFS pointers.
+	fallback := s.buildPlannedFallback(
+		request,
+		plan,
+		nil,
+		hasOwners,
+		groups,
+		rootOwners,
+		allDeclaredDirectOwners,
+	)
+	fallback.configInputs = fallback.plan.freezeConfigInputs()
+	if s.context != nil {
+		fallback.sourceProbe = s.context.current.Load().probe
+	}
+	s.reuseState.projectPlan = fallback
+	s.validatedPlan = fallback
+}
+
 func (s *Session) takePlannedFallback(request ProjectBuildRequest) *plannedProjectFallback {
-	if s == nil || s.plannedFallback == nil {
+	if s == nil {
 		return nil
 	}
-	fallback := s.plannedFallback
-	s.plannedFallback = nil
-	if !fallback.matches(request) {
-		return nil
+	if s.plannedFallback != nil {
+		fallback := s.plannedFallback
+		s.plannedFallback = nil
+		if fallback.matches(request) {
+			return fallback
+		}
 	}
-	return fallback
+	if s.reuseState != nil && s.reuseState.projectPlan != nil {
+		candidate := s.reuseState.projectPlan
+		if s.validatedPlan != candidate {
+			var probe *overlayProbe
+			if s.context != nil {
+				probe = s.context.current.Load().probe
+			}
+			if !candidate.validFor(probe) {
+				return nil
+			}
+			s.validatedPlan = candidate
+		}
+		if candidate.matches(request) {
+			return candidate
+		}
+	}
+	return nil
 }
 
 func mayHaveUnboundRootBatches(

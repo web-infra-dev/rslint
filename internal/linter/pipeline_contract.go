@@ -307,6 +307,10 @@ type ProgressiveDiagnostics interface {
 // AutofixPolicy configures the observable result and syntax behavior of the
 // product-owned bounded apply-and-observe operation.
 type AutofixPolicy struct {
+	// StableRuleSets enables replay when each rule slice identifies the same
+	// immutable configuration across the entire request, including after
+	// generation release. A provider that recycles rule storage leaves it off.
+	StableRuleSets           bool
 	VerifyAfterLastRound     bool
 	VerificationDemand       ArtifactDemand
 	StopOnTargetSyntaxErrors bool

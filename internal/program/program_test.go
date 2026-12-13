@@ -3407,3 +3407,174 @@ func BenchmarkSourceFilePackageNamesMixedASCIIAndSingleUnicodePackage(b *testing
 		})
 	}
 }
+
+func TestProgramExternalReadTrackerAndCachedPropagation(t *testing.T) {
+	baseFS := bundled.WrapFS(osvfs.FS())
+	dir := "/virtual-external-tracker"
+	fileA := tspath.ResolvePath(dir, "a.ts")
+	fileB := tspath.ResolvePath(dir, "b.ts")
+	pkgPath := tspath.ResolvePath(dir, "package.json")
+	fsys := utils.NewOverlayVFS(baseFS, map[string]string{
+		pkgPath: `{"name":"tracker-fixture"}`,
+		fileA:   "export const a = 1;\n",
+		fileB:   "export const b = 2;\n",
+	})
+	baseProg, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
+		RootFileNames:   []string{fileA, fileB},
+		Host:            utils.CreateCompilerHost(dir, fsys),
+		CompilerOptions: &core.CompilerOptions{NoLib: core.TSTrue},
+		SingleThreaded:  true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sfA := baseProg.GetSourceFile(fileA)
+	if sfA == nil {
+		t.Fatal("missing source file a.ts")
+	}
+
+	var selfTracker lintprogram.ExternalReadTracker
+	selfView := baseProg.WithExternalReadTracker(&selfTracker)
+	_ = selfView.Options()
+	_ = selfView.OwnsSourceFile(sfA)
+	_ = selfView.SourceFileMetadata(sfA)
+	_ = selfView.IsSourceFileDefaultLibrary(sfA)
+	_ = selfView.SyntacticDiagnostics(context.Background(), sfA)
+	if selfTracker.ObservedExternalFS() {
+		t.Fatal("self-only Program metadata queries must not mark ExternalReadTracker observed")
+	}
+
+	var configTracker lintprogram.ExternalReadTracker
+	_ = baseProg.WithExternalReadTracker(&configTracker).CompilerQueries()
+	if !configTracker.ObservedExternalFS() {
+		t.Fatal("compiler queries expose config text outside the program sources")
+	}
+
+	type pureKey struct{}
+	pureVal := lintprogram.Cached(selfView, pureKey{}, func() int {
+		_ = selfView.Options()
+		return 7
+	})
+	if pureVal != 7 || selfTracker.ObservedExternalFS() {
+		t.Fatalf("pure Cached computation unexpectedly marked tracker: val=%d observed=%v", pureVal, selfTracker.ObservedExternalFS())
+	}
+	var pureHitTracker lintprogram.ExternalReadTracker
+	pureHitView := baseProg.WithExternalReadTracker(&pureHitTracker)
+	if got := lintprogram.Cached(pureHitView, pureKey{}, func() int { return 99 }); got != 7 || pureHitTracker.ObservedExternalFS() {
+		t.Fatalf("pure Cached hit unexpectedly marked tracker: val=%d observed=%v", got, pureHitTracker.ObservedExternalFS())
+	}
+
+	type untrackedKey struct{}
+	lintprogram.Cached(baseProg, untrackedKey{}, func() bool { return baseProg.FileExists(fileB) })
+	var warm lintprogram.ExternalReadTracker
+	if !lintprogram.Cached(baseProg.WithExternalReadTracker(&warm), untrackedKey{}, func() bool { return false }) || !warm.ObservedExternalFS() {
+		t.Fatal("an untracked cache fill must not look file-local to a later caller")
+	}
+
+	type externalKey struct{}
+	var buildRuns atomic.Int32
+	var missTracker lintprogram.ExternalReadTracker
+	missView := baseProg.WithExternalReadTracker(&missTracker)
+	// A previous read on this tracker must not hide the builder's own read.
+	_ = missView.FS()
+	pkgDir := lintprogram.Cached(missView, externalKey{}, func() string {
+		buildRuns.Add(1)
+		return missView.NearestPackageJSONDirectory(fileA)
+	})
+	if pkgDir != dir || !missTracker.ObservedExternalFS() || missTracker.ObservedProgram() || buildRuns.Load() != 1 {
+		t.Fatalf("Cached external miss: pkgDir=%q ext=%v ast=%v runs=%d", pkgDir, missTracker.ObservedExternalFS(), missTracker.ObservedProgram(), buildRuns.Load())
+	}
+
+	var hitTracker lintprogram.ExternalReadTracker
+	hitView := baseProg.WithExternalReadTracker(&hitTracker)
+	hitDir := lintprogram.Cached(hitView, externalKey{}, func() string {
+		buildRuns.Add(1)
+		return ""
+	})
+	if hitDir != dir || buildRuns.Load() != 1 || !hitTracker.ObservedExternalFS() || hitTracker.ObservedProgram() {
+		t.Fatalf("Cached external hit must propagate ExternalFS without ProgramAST: dir=%q runs=%d ext=%v ast=%v", hitDir, buildRuns.Load(), hitTracker.ObservedExternalFS(), hitTracker.ObservedProgram())
+	}
+
+	// Cache hits inside another builder must propagate their dependency.
+	type nestedKey struct{}
+	lintprogram.Cached(hitView, nestedKey{}, func() string {
+		return lintprogram.Cached(hitView, externalKey{}, func() string { return "" })
+	})
+	var nested lintprogram.ExternalReadTracker
+	if got := lintprogram.Cached(baseProg.WithExternalReadTracker(&nested), nestedKey{}, func() string { return "" }); got != dir || !nested.ObservedExternalFS() {
+		t.Fatal("nested derived cache lost its external dependency")
+	}
+}
+
+func TestProgramProjectKeyRequiresClosedConfigInputs(t *testing.T) {
+	const root = "/project-key"
+	generation := new(byte)
+	for _, tc := range []struct {
+		name, config string
+		reusable     bool
+	}{
+		{"explicit roots", `{"files":["a.ts"]}`, true},
+		{"referenced config", `{"files":["a.ts"],"references":[{"path":"./lib"}]}`, false},
+		{"wildcard type roots", `{"compilerOptions":{"types":["*"]},"files":["a.ts"]}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
+				root + "/tsconfig.json":     tc.config,
+				root + "/a.ts":              "export {};",
+				root + "/lib/tsconfig.json": `{"compilerOptions":{"composite":true},"files":["lib.ts"]}`,
+				root + "/lib/lib.ts":        "export {};",
+			})
+			raw, err := utils.CreateProgramLenient(true, fs, root, "tsconfig.json", utils.CreateCompilerHost(root, fs))
+			if err != nil {
+				t.Fatal(err)
+			}
+			p := lintprogram.NewOwnedFromProjectPlan([]*compiler.Program{raw}, generation)[0]
+			if got := p.ProjectKey() != (lintprogram.ProjectKey{}); got != tc.reusable {
+				t.Fatalf("project reuse allowed = %t, want %t", got, tc.reusable)
+			}
+		})
+	}
+}
+
+func TestProgramUnversionedCompilerHasNoProjectKeyAcrossSubpathRemap(t *testing.T) {
+	baseFS := bundled.WrapFS(osvfs.FS())
+	dir := "/virtual-resolution-snapshot"
+	appPath := tspath.ResolvePath(dir, "app.ts")
+	strPath := tspath.ResolvePath(dir, "str.ts")
+	numPath := tspath.ResolvePath(dir, "num.ts")
+	pkgPath := tspath.ResolvePath(dir, "package.json")
+	tsconfigPath := tspath.ResolvePath(dir, "tsconfig.json")
+
+	parseCache := utils.NewParseCache()
+	buildWithTarget := func(subpathTarget string) *lintprogram.Program {
+		ov := utils.NewTypedOverlayVFS(baseFS, map[string]string{
+			pkgPath:      fmt.Sprintf(`{"name":"remap-test","imports":{"#value":%q}}`, subpathTarget),
+			tsconfigPath: `{"compilerOptions":{"noLib":true,"module":"esnext","moduleResolution":"bundler","strict":true},"files":["./str.ts","./num.ts","./app.ts"]}`,
+			appPath:      "import { v } from '#value';\nexport const s: string = v;\n",
+			strPath:      "export const v = 'ok';\n",
+			numPath:      "export const v = 42;\n",
+		})
+		host := utils.WithCompilerCaches(utils.CreateCompilerHost(dir, ov), parseCache, parseCache.OverlaySources(ov))
+		cp, err := utils.CreateProgram(true, ov, dir, "tsconfig.json", host)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return lintprogram.NewFromCompiler(cp)
+	}
+
+	progStr0 := buildWithTarget("./str.ts")
+	progStr1 := buildWithTarget("./str.ts")
+	progNum := buildWithTarget("./num.ts")
+
+	if !slices.Equal(progStr0.SourceFiles(), progNum.SourceFiles()) {
+		t.Fatal("expected identical *ast.SourceFile slice across #value remap between existing roots")
+	}
+	if !progStr0.Options().Equals(progNum.Options()) {
+		t.Fatal("expected CompilerOptions.Equals across #value remap")
+	}
+	for _, p := range []*lintprogram.Program{progStr0, progStr1, progNum} {
+		if p.ProjectKey() != (lintprogram.ProjectKey{}) {
+			t.Fatal("an independently constructed compiler cannot certify its filesystem inputs")
+		}
+	}
+}

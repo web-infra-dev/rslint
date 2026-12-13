@@ -1,0 +1,57 @@
+-- mixed/pkg-a/tsconfig.json --
+{"compilerOptions":{"strict":true},"files":["a1.ts","a2.ts"]}
+-- mixed/pkg-a/a1.ts --
+export let a1 = 1;
+-- mixed/pkg-a/a2.ts --
+import { a1 } from './a1';
+export const a2 = a1;
+-- mixed/pkg-b/tsconfig.json --
+{"compilerOptions":{"strict":true},"files":["b1.ts"]}
+-- mixed/pkg-b/b1.ts --
+export const b1: string = 123;
+-- mixed/scripts/c1.js --
+let c1 = 1;
+-- mixed/scripts/c2.js --
+// eslint-disable-next-line test/fix-let
+let suppressed = 1;
+export const keepWarn = 2;
+-- mixed/scripts/c3.js --
+export const c3 = 3;
+-- imports/app.json --
+{"compilerOptions":{"strict":true},"files":["importer.ts"]}
+-- imports/editor.json --
+{"compilerOptions":{"strict":true},"files":["exporter.ts"]}
+-- imports/stable.json --
+{"files":["stable.ts"]}
+-- imports/stable.ts --
+export {};
+-- imports/exporter.ts --
+export let exportedValue: string | number = 'legacy';
+-- imports/importer.ts --
+import { exportedValue } from './exporter';
+export const received: string = exportedValue;
+-- remap/manifest.json --
+{"name":"subpath-remap","imports":{"#value":"./str.ts"}}
+-- remap/tsconfig.json --
+{"compilerOptions":{"module":"esnext","moduleResolution":"bundler","strict":true},"files":["str.ts","num.ts","app.ts"]}
+-- remap/app.ts --
+import { v } from '#value';
+export const s: string = v;
+-- remap/str.ts --
+export const v = 'ok';
+-- remap/num.ts --
+export const v = 42;
+-- enumeration/proj-a/tsconfig.json --
+{"compilerOptions":{"noLib":true,"strict":true},"files":["edit.ts"]}
+-- enumeration/proj-a/edit.ts --
+let a = 1;
+export const outA = a;
+-- enumeration/proj-b/tsconfig.json --
+{"compilerOptions":{"noLib":true,"strict":true},"files":["script.ts"]}
+-- enumeration/proj-b/script.ts --
+const topLevelScriptVar = 1;
+-- enumeration/scripts/c_edit.js --
+let c = 1;
+export const outC = c;
+-- enumeration/scripts/c_stay.js --
+export const stay = 1;

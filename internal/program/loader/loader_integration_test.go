@@ -333,6 +333,68 @@ func verifyProgramGenerationPaths(t *testing.T, disk vfs.FS, serial bool) {
 	}
 }
 
+func TestSessionWithOverlayReusesServiceConfiguration(t *testing.T) {
+	root := tspath.NormalizePath(txtarfs.MustParseFile(t, "testdata/project_service.txtar").Materialize(t, ""))
+	fs := bundled.WrapFS(osvfs.FS())
+	a := testLintTarget(fs, root, tspath.ResolvePath(root, "a/src/file.ts"))
+	b := testLintTarget(fs, root, tspath.ResolvePath(root, "b/src/file.ts"))
+	req := ProjectBuildRequest{
+		Targets: target.Plan{Files: []target.File{a, b}},
+		Policies: map[target.File]rslintconfig.ProjectPolicy{
+			a: {ServiceRootDirectory: root},
+			b: {ServiceRootDirectory: root},
+		},
+		Scope: ActiveOwners, SingleThreaded: true,
+	}
+	load := func(session *Session) *lintprogram.Program {
+		t.Helper()
+		set, err := session.BuildProjects(req)
+		if err != nil || set.Len() != 2 {
+			t.Fatalf("expected two service projects, got %d, err=%v", set.Len(), err)
+		}
+		for _, p := range set.Programs() {
+			if p.GetSourceFile(b.Path) != nil {
+				return p
+			}
+		}
+		t.Fatal("missing unchanged project")
+		return nil
+	}
+	session := NewSession(fs)
+	session.EnableASTReuse()
+	first := load(session)
+	overlay := utils.NewTypedOverlayVFS(fs, map[string]string{a.Path: "export const selected = 2;"})
+	second := load(session.WithOverlay(overlay))
+	if first.ProjectKey() == (lintprogram.ProjectKey{}) || first.ProjectKey() != second.ProjectKey() ||
+		first.GetSourceFile(b.Path) != second.GetSourceFile(b.Path) {
+		t.Fatal("editing a different project invalidated the unchanged service project's inputs")
+	}
+}
+
+func TestSessionWithOverlayReusesRejectedServiceSelection(t *testing.T) {
+	root := tspath.NormalizePath(txtarfs.MustParseFile(t, "testdata/project_service.txtar").Materialize(t, ""))
+	fs := bundled.WrapFS(osvfs.FS())
+	file := testLintTarget(fs, root, tspath.ResolvePath(root, "outside/file.ts"))
+	req := ProjectBuildRequest{
+		Targets:  target.Plan{Files: []target.File{file}},
+		Policies: map[target.File]rslintconfig.ProjectPolicy{file: {ServiceRootDirectory: root}},
+		Scope:    ActiveOwners, SingleThreaded: true,
+	}
+	s := NewSession(fs)
+	s.EnableASTReuse()
+	if set, err := s.BuildProjects(req); err != nil || set.Len() != 0 {
+		t.Fatalf("initial projects %d, err=%v", set.Len(), err)
+	}
+	edit := utils.NewTypedOverlayVFS(fs, map[string]string{file.Path: "export {};"})
+	if s.WithOverlay(edit).takePlannedFallback(req) == nil {
+		t.Fatal("unchanged service exclusion should be reusable")
+	}
+	cfg := utils.NewTypedOverlayVFS(fs, map[string]string{tspath.ResolvePath(root, "tsconfig.json"): `{"files":["outside/file.ts"]}`})
+	if set, err := s.WithOverlay(cfg).BuildProjects(req); err != nil || set.Len() != 1 {
+		t.Fatalf("updated service selection %d, err=%v", set.Len(), err)
+	}
+}
+
 func TestBuildProjectsSeparatesProjectPolicies(t *testing.T) {
 	dir := tspath.NormalizePath(txtarfs.MustParseFile(t, "testdata/project_service.txtar").Materialize(t, ""))
 	config := rslintconfig.RslintConfig{
@@ -3208,7 +3270,8 @@ func TestLoadProgramsKeepsGapAfterImportGraphChange(t *testing.T) {
 	dir = tspath.NormalizePath(dir)
 	config := projectConfig("./tsconfig.json")
 	fsys := bundled.WrapFS(cachedvfs.From(osvfs.FS()))
-	buildContext := newBuildContext(fsys)
+	session := NewSession(fsys)
+	buildContext := session.context
 	set, err := buildProjectsForConfig(dir, config, true, buildContext)
 	if err != nil {
 		t.Fatalf("initial buildProjectsForConfig: %v", err)
@@ -3231,7 +3294,7 @@ func TestLoadProgramsKeepsGapAfterImportGraphChange(t *testing.T) {
 	// Replacing the source-snapshot generation before rebuilding makes the new
 	// text/hash visible while retaining content-keyed AST entries for unchanged
 	// files.
-	buildContext.invalidateSourceSnapshots()
+	session.InvalidateSourceSnapshots()
 	rebuilt, err := buildProjectsForConfig(dir, config, true, buildContext)
 	if err != nil {
 		t.Fatalf("rebuilt buildProjectsForConfig: %v", err)
@@ -6083,6 +6146,28 @@ func TestPlanLoadsCompletionPreservesSessionSnapshotsForReuse(t *testing.T) {
 		Policies: policies,
 		Scope:    ActiveOwners,
 	}
+
+	t.Run("overlay preflight freezes disk sources", func(t *testing.T) {
+		const overlayB = "export const b: number = 20;\n"
+		overlay := utils.NewTypedOverlayVFS(fsys, map[string]string{pathB: overlayB})
+		session := NewOverlaySession(overlay)
+		loads, err := session.PlanLoads(request, dir, false)
+		if err != nil || len(loads) != 2 {
+			t.Fatalf("PlanLoads loads=%d, err=%v", len(loads), err)
+		}
+		if err := os.WriteFile(pathA, []byte(editedA), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		for i, tc := range []struct{ path, want string }{{pathA, originalA}, {pathB, overlayB}} {
+			binding, err := loads[i].Load()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := binding.Programs[0].GetSourceFile(tc.path).Text(); got != tc.want {
+				t.Fatalf("load %d observed %q, want %q", i, got, tc.want)
+			}
+		}
+	})
 
 	for _, serialPlan := range []bool{false, true} {
 		t.Run(fmt.Sprintf("serialPlan=%t", serialPlan), func(t *testing.T) {

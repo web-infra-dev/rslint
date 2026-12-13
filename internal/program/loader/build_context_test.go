@@ -6,12 +6,15 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
+	"weak"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/bundled"
 	"github.com/microsoft/TypeScript/tsc/shim/compiler"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
@@ -23,6 +26,7 @@ import (
 	rslintconfig "github.com/web-infra-dev/rslint/internal/config"
 	"github.com/web-infra-dev/rslint/internal/config/target"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
+	"github.com/web-infra-dev/rslint/internal/testutil/txtarfs"
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
@@ -71,7 +75,7 @@ func (f *programMetadataTestFS) readCount(path string) int {
 
 func newProgramMetadataFS(base vfs.FS) *programMetadataFS {
 	c := &buildContext{}
-	g := c.newGeneration(base, true)
+	g := c.newGeneration(base, true, nil, nil)
 	c.current.Store(g)
 	return g.metadata
 }
@@ -1052,6 +1056,24 @@ func buildTwoProjectSessionForMutationTest(t *testing.T, root string, base vfs.F
 }
 
 func TestProgramFSWriteAcrossSnapshotRotation(t *testing.T) {
+	t.Run("retained overlay writes to the active base", func(t *testing.T) {
+		root := tspath.NormalizePath(t.TempDir())
+		path := tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(root, "created.ts"))
+		disk := utils.NewCachedDiskFS()
+		parent := NewSession(disk)
+		writer := parent.WithOverlay(utils.NewTypedOverlayVFS(disk, nil)).FS()
+		parent.InvalidateSourceSnapshots()
+		if parent.FS().FileExists(path) {
+			t.Fatal("file already exists")
+		}
+		if err := writer.WriteFile(path, "export {};"); err != nil {
+			t.Fatal(err)
+		}
+		if !parent.FS().FileExists(path) {
+			t.Fatal("active base retained a missing file after an overlay write")
+		}
+	})
+
 	for _, rotateAt := range []string{"before-write", "during-write"} {
 		t.Run(rotateAt, func(t *testing.T) {
 			root := tspath.NormalizePath(t.TempDir())
@@ -1071,6 +1093,7 @@ func TestProgramFSWriteAcrossSnapshotRotation(t *testing.T) {
 				},
 			}
 			session, published := buildTwoProjectSessionForMutationTest(t, root, utils.CachedFS(disk))
+			session.EnableASTReuse()
 			writer := published.FS()
 			if rotateAt == "before-write" {
 				session.InvalidateSourceSnapshots()
@@ -1400,11 +1423,218 @@ func TestSessionRejectsNilFilesystemBeforeLoading(t *testing.T) {
 	}
 }
 
-func TestSessionRecordsEmptyInitialCompilerGeneration(t *testing.T) {
-	session := &Session{context: &buildContext{parseCache: utils.NewParseCache()}}
+func TestSessionRetainDoesNotPinSupersededCompilerPrograms(t *testing.T) {
+	root := tspath.NormalizePath(t.TempDir())
+	writeProgramBuildFixture(t, root, map[string]string{
+		"tsconfig.json": `{"compilerOptions":{"noLib":true},"files":["a.ts"]}`,
+		"a.ts":          "export const a = 1;\n",
+	})
+	baseFS := bundled.WrapFS(cachedvfs.From(osvfs.FS()))
+	session := NewSession(baseFS)
+	session.EnableASTReuse()
+
+	firstProg, err := session.context.createProjectProgram(true, root, filepath.Join(root, "tsconfig.json"))
+	if err != nil {
+		t.Fatalf("create first Program: %v", err)
+	}
+	session.retainCompilerPrograms([]*compiler.Program{firstProg})
+
+	aPath := tspath.ResolvePath(root, "a.ts")
+	overlay := utils.NewTypedOverlayVFS(baseFS, map[string]string{
+		aPath: "export const a = 2;\n",
+	})
+	roundSession := session.WithOverlay(overlay)
+	secondProg, err := roundSession.context.createProjectProgram(true, root, filepath.Join(root, "tsconfig.json"))
+	if err != nil {
+		t.Fatalf("create second Program: %v", err)
+	}
+	roundSession.retainCompilerPrograms([]*compiler.Program{secondProg})
+
+	// Drop firstProg and verify Session does not pin superseded *compiler.Program
+	// instances or their old ASTs across autofix rounds.
+	firstSource := firstProg.GetSourceFile(tspath.RootedFilePathFromAbsolute(aPath))
+	if firstSource == nil || secondProg.GetSourceFile(tspath.RootedFilePathFromAbsolute(aPath)) == firstSource {
+		t.Fatal("expected distinct AST after overlay update")
+	}
 	session.retainCompilerPrograms(nil)
-	if !session.initialProgramsSet {
-		t.Fatal("empty initial compiler generation was not recorded")
+}
+
+func TestSessionWithOverlay_ReusesASTsSnapshotsAndProjectPlanAcrossAutofixRounds(t *testing.T) {
+	root := tspath.NormalizePath(t.TempDir())
+	writeProgramBuildFixture(t, root, map[string]string{
+		"package.json":        `{"name":"fixture","type":"module"}`,
+		"pkg-a/tsconfig.json": `{"compilerOptions":{"noLib":true,"strict":true},"files":["a.ts","unchanged.ts"]}`,
+		"pkg-a/a.ts":          "import { keep } from './unchanged';\nexport let a = keep;\n",
+		"pkg-a/unchanged.ts":  "export const keep = 1;\n",
+		"pkg-b/tsconfig.json": `{"compilerOptions":{"noLib":true,"strict":true},"files":["b.ts"]}`,
+		"pkg-b/b.ts":          "export const b = 2;\n",
+		"scripts/untyped.js":  "export const untyped = 3;\n",
+	})
+
+	aPath := tspath.ResolvePath(root, "pkg-a/a.ts")
+	unchangedPath := tspath.ResolvePath(root, "pkg-a/unchanged.ts")
+	bPath := tspath.ResolvePath(root, "pkg-b/b.ts")
+	untypedPath := tspath.ResolvePath(root, "scripts/untyped.js")
+	tsconfigA := tspath.ResolvePath(root, "pkg-a/tsconfig.json")
+	tsconfigB := tspath.ResolvePath(root, "pkg-b/tsconfig.json")
+
+	rawFS := bundled.WrapFS(cachedvfs.From(osvfs.FS()))
+	aTarget := testLintTarget(rawFS, root, aPath)
+	unchangedTarget := testLintTarget(rawFS, root, unchangedPath)
+	bTarget := testLintTarget(rawFS, root, bPath)
+	untypedTarget := testLintTarget(rawFS, root, untypedPath)
+	targetPlan := target.Plan{
+		Files: []target.File{aTarget, unchangedTarget, bTarget, untypedTarget},
+	}
+	declaration := &rslintconfig.ProjectDeclaration{
+		Patterns:      rslintconfig.ProjectPaths{"./pkg-a/tsconfig.json", "./pkg-b/tsconfig.json"},
+		BaseDirectory: root,
+	}
+	cfg := rslintconfig.RslintConfig{{
+		Files: []string{"pkg-a/**/*.ts", "pkg-b/**/*.ts"},
+		LanguageOptions: &rslintconfig.LanguageOptions{
+			ParserOptions: &rslintconfig.ParserOptions{
+				Project: rslintconfig.ProjectPaths{"./pkg-a/tsconfig.json", "./pkg-b/tsconfig.json"},
+			},
+		},
+	}, {
+		Files: []string{"scripts/**/*.js"},
+	}}
+	req := ProjectBuildRequest{
+		Configs: map[string]rslintconfig.RslintConfig{root: cfg},
+		Targets: targetPlan,
+		Policies: map[target.File]rslintconfig.ProjectPolicy{
+			aTarget:         {ExplicitProject: declaration},
+			unchangedTarget: {ExplicitProject: declaration},
+			bTarget:         {ExplicitProject: declaration},
+			untypedTarget:   {DefaultProjectDisabled: true},
+		},
+		Scope:          ActiveOwners,
+		SingleThreaded: true,
+	}
+
+	baseFS := &programReadCountingFS{
+		FS:    rawFS,
+		reads: make(map[string]int),
+	}
+	session := NewSession(baseFS)
+	session.EnableASTReuse()
+
+	var weakProg0 weak.Pointer[compiler.Program]
+	var weakA0 weak.Pointer[ast.SourceFile]
+	var unchanged0, b0, untyped0 *ast.SourceFile
+	func() {
+		projects0, err := session.BuildProjects(req)
+		if err != nil {
+			t.Fatalf("round 0 BuildProjects: %v", err)
+		}
+		weakProg0 = weak.Make(projects0.compilerPrograms[0])
+		binding0, err := session.LoadCLI(projects0, targetPlan, root, true)
+		if err != nil {
+			t.Fatalf("round 0 LoadCLI: %v", err)
+		}
+		findSource := func(path string) *ast.SourceFile {
+			for _, prog := range binding0.Programs {
+				if sf := prog.GetSourceFile(path); sf != nil {
+					return sf
+				}
+			}
+			t.Fatalf("source %s missing from round 0 binding", path)
+			return nil
+		}
+		weakA0 = weak.Make(findSource(aPath))
+		unchanged0 = findSource(unchangedPath)
+		b0 = findSource(bPath)
+		untyped0 = findSource(untypedPath)
+	}()
+
+	readsAfterRound0 := map[string]int{
+		unchangedPath: baseFS.readCount(unchangedPath),
+		bPath:         baseFS.readCount(bPath),
+		untypedPath:   baseFS.readCount(untypedPath),
+		tsconfigA:     baseFS.readCount(tsconfigA),
+		tsconfigB:     baseFS.readCount(tsconfigB),
+	}
+	for path, count := range readsAfterRound0 {
+		if count != 1 {
+			t.Fatalf("round 0 read count for %s = %d, want 1", path, count)
+		}
+	}
+
+	// Round 1 modifies only pkg-a/a.ts in memory.
+	overlay1 := utils.NewTypedOverlayVFS(baseFS, map[string]string{
+		aPath: "import { keep } from './unchanged';\nexport const a = keep + 1;\n",
+	})
+	round1 := session.WithOverlay(overlay1)
+	projects1, err := round1.BuildProjects(req)
+	if err != nil {
+		t.Fatalf("round 1 BuildProjects: %v", err)
+	}
+	binding1, err := round1.LoadCLI(projects1, targetPlan, root, true)
+	if err != nil {
+		t.Fatalf("round 1 LoadCLI: %v", err)
+	}
+	findSource1 := func(path string) *ast.SourceFile {
+		for _, prog := range binding1.Programs {
+			if sf := prog.GetSourceFile(path); sf != nil {
+				return sf
+			}
+		}
+		t.Fatalf("source %s missing from round 1 binding", path)
+		return nil
+	}
+	if findSource1(unchangedPath) != unchanged0 {
+		t.Fatal("unchanged.ts AST was reparsed instead of reused in round 1")
+	}
+	if findSource1(bPath) != b0 {
+		t.Fatal("pkg-b/b.ts AST was reparsed instead of reused in round 1")
+	}
+	if findSource1(untypedPath) != untyped0 {
+		t.Fatal("untyped.js AST was reparsed instead of reused in round 1")
+	}
+	for path, want := range readsAfterRound0 {
+		if got := baseFS.readCount(path); got != want {
+			t.Fatalf("round 1 performed extra disk read on %s: got %d, want %d", path, got, want)
+		}
+	}
+
+	// Superseded Round 0 *compiler.Program and modified pkg-a/a.ts AST must be
+	// garbage-collectible immediately without waiting for ReleaseBuildCache().
+	deadline := time.Now().Add(5 * time.Second)
+	for weakProg0.Value() != nil || weakA0.Value() != nil {
+		if time.Now().After(deadline) {
+			t.Fatalf("round 0 resources retained across rounds: prog=%v ast=%v", weakProg0.Value() != nil, weakA0.Value() != nil)
+		}
+		runtime.GC()
+		runtime.Gosched()
+	}
+
+	session.ReleaseBuildCache()
+	session.InvalidateSourceSnapshots()
+}
+
+type valueBackedTestFS struct {
+	vfs.FS
+}
+
+func TestSessionWithOverlaySharesColdMetadataThroughParentFS(t *testing.T) {
+	const path = "/repo/package.json"
+	base := newProgramMetadataTestFS(map[string]string{path: "{}"})
+	parent := NewSession(base)
+	parent.EnableASTReuse()
+	view := utils.NewTypedOverlayVFS(parent.FS(), nil)
+	child := parent.WithOverlay(view)
+	// The child owns the first read. Calling the parent's metadata wrapper
+	// from inside that read would wait on the same in-flight entry.
+	synctest.Test(t, func(t *testing.T) {
+		for _, session := range []*Session{child, parent} {
+			if text, ok := session.FS().ReadFile(path); !ok || text != "{}" {
+				t.Fatalf("read manifest = (%q, %v)", text, ok)
+			}
+		}
+	})
+	if got := base.readCount(path); got != 1 {
+		t.Fatalf("base reads = %d, want 1", got)
 	}
 }
 
@@ -1456,5 +1686,1252 @@ func BenchmarkProgramMetadataFSReadFileHit(b *testing.B) {
 				}
 			}
 		})
+	})
+}
+
+func TestSessionWithOverlayRechecksProjectMembership(t *testing.T) {
+	const root, entry = "/p", "/p/main.ts"
+	base := newBindingIndexTestFS([]string{entry, "/p/app.TS", "/p/app.ts"}, nil)
+	base.caseSensitive = false
+	// Two lookup names represent one disk entry. Only the lower-case name
+	// matches the include pattern when it appears in the overlay.
+	base.files["/p/tsconfig.json"] = `{"include":["*.ts"],"compilerOptions":{"noLib":true}}`
+	base.entries["/"] = vfs.Entries{Directories: []string{"p"}}
+	base.entries[root] = vfs.Entries{Files: []string{"app.TS", "main.ts", "tsconfig.json"}, Directories: []string{"app"}}
+	base.FS = utils.NewTypedOverlayVFS(base.FS, base.files)
+	fs := bundled.WrapFS(base)
+	file := testLintTarget(fs, root, entry)
+	req := ProjectBuildRequest{
+		Targets: target.Plan{Files: []target.File{file}},
+		Policies: map[target.File]rslintconfig.ProjectPolicy{file: {ExplicitProject: &rslintconfig.ProjectDeclaration{
+			Patterns: rslintconfig.ProjectPaths{"./tsconfig.json"}, BaseDirectory: root,
+		}}},
+		Scope: ActiveOwners, SingleThreaded: true,
+	}
+	roots := func(s *Session) []string {
+		t.Helper()
+		set, err := s.BuildProjects(req)
+		if err != nil || set.Len() != 1 {
+			t.Fatalf("BuildProjects returned %d projects, err=%v", set.Len(), err)
+		}
+		return set.Programs()[0].RootFileNames()
+	}
+	t.Run("case alias", func(t *testing.T) {
+		session := NewSession(fs)
+		session.EnableASTReuse()
+		before := roots(session)
+		overlay := utils.NewTypedOverlayVFS(fs, map[string]string{"/p/app.ts": "export const app = 1;"})
+		want := roots(NewSession(overlay))
+		if got := roots(session.WithOverlay(overlay)); slices.Equal(before, want) || !slices.Equal(got, want) {
+			t.Fatalf("initial roots %v, reused %v, fresh %v", before, got, want)
+		}
+	})
+	for _, tc := range []struct {
+		name, dir, file string
+		caseSensitive   bool
+	}{
+		{"alternate drive spelling", "C:/p", "c:/p/app.ts", false},
+		{"lookup succeeds but directory listing omits file", "/p", "/p/app.ts", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fsys := newBindingIndexTestFS([]string{tc.file}, nil)
+			fsys.caseSensitive = tc.caseSensitive
+			// A frozen target can be readable even when a directory now
+			// occupies its original name. That is not a matching file.
+			fsys.entries[tc.dir] = vfs.Entries{Files: []string{"app.TS"}, Directories: []string{"app.ts"}}
+			overlay := utils.NewTypedOverlayVFS(fsys, map[string]string{tc.file: "export const app = 1;"})
+			tracker := &configDepTrackingFS{FS: fsys, lookup: fsys, configDependencies: &configDependencies{}}
+			_ = utils.VFSGetAccessibleEntries(tracker, tc.dir)
+			if !slices.Contains(utils.VFSGetAccessibleEntries(overlay, tc.dir).Files, "app.ts") ||
+				!tracker.invalidatedByProbe(newOverlayProbe(overlay)) {
+				t.Fatal("new directory entry must invalidate glob results")
+			}
+		})
+	}
+	t.Run("owner ranking without config globs", func(t *testing.T) {
+		// Ranking consults directory spelling for batched roots. The
+		// additional spelling forces it to resolve the physical alias.
+		disk := newBindingIndexTestFS([]string{entry, "/p/app.ts", "/p/APP.ts", "/p/link.ts"},
+			map[string]string{"/p/link.ts": "/p/APP.ts"})
+		disk.caseSensitive = false
+		disk.files["/p/tsconfig.json"] = `{"compilerOptions":{"noLib":true},"files":["app.ts","main.ts"]}`
+		disk.entries[root] = vfs.Entries{
+			Files:    []string{"app.ts", "link.ts", "main.ts", "tsconfig.json"},
+			Symlinks: map[string]struct{}{"link.ts": {}},
+		}
+		disk.FS = utils.NewTypedOverlayVFS(disk.FS, disk.files)
+		link := testLintTarget(disk, root, "/p/link.ts")
+		frozen, err := WithFrozenIO(disk, nil, []target.File{link})
+		if err != nil {
+			t.Fatal(err)
+		}
+		request := req
+		request.Targets = target.Plan{Files: []target.File{link}}
+		request.Policies = map[target.File]rslintconfig.ProjectPolicy{link: req.Policies[file]}
+		count := func(s *Session) int {
+			t.Helper()
+			set, err := s.BuildProjects(request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return set.Len()
+		}
+		session := NewSession(frozen)
+		session.EnableASTReuse()
+		before := count(session)
+		overlay := utils.NewTypedOverlayVFS(frozen, map[string]string{link.Path: "export {};", link.CanonicalPath: "export {};"})
+		got, fresh := count(session.WithOverlay(overlay)), count(NewSession(overlay))
+		if before != 0 || fresh != 1 || got != fresh {
+			t.Fatalf("project count before %d, reused %d, fresh %d", before, got, fresh)
+		}
+	})
+	t.Run("directory alias", func(t *testing.T) {
+		base.entries["/p/APP"] = vfs.Entries{Files: []string{"main.ts"}}
+		base.files["/p/APP/main.ts"] = "export {};"
+		overlay := utils.NewTypedOverlayVFS(fs, map[string]string{"/p/APP/main.ts": "export const x = 1;"})
+		tracker := &configDepTrackingFS{FS: fs, lookup: fs, configDependencies: &configDependencies{}}
+		probe := newOverlayProbe(overlay)
+		if tracker.invalidatedByProbe(probe) {
+			t.Fatal("an unread directory cannot affect this plan")
+		}
+		_ = utils.VFSGetAccessibleEntries(tracker, root)
+		if !tracker.invalidatedByProbe(probe) {
+			t.Fatal("overlay adds a directory spelling visible to project globs")
+		}
+	})
+	for _, name := range []string{"invalidate child", "invalidate parent", "invalidate parent without parse cache"} {
+		t.Run(name, func(t *testing.T) {
+			if name == "invalidate parent without parse cache" {
+				t.Setenv("RSLINT_DISABLE_PARSE_CACHE", "1")
+			}
+			parent := NewSession(fs)
+			parent.EnableASTReuse()
+			edits := map[string]string{entry: "export const x = 1;"}
+			overlay := utils.NewTypedOverlayVFS(fs, edits)
+			child := parent.WithOverlay(overlay)
+			before := roots(child)
+			edits["/p/new.ts"] = "export const added = 1;"
+			if name != "invalidate child" {
+				parent.InvalidateSourceSnapshots()
+			} else {
+				child.InvalidateSourceSnapshots()
+			}
+			if after := roots(child); !slices.Contains(after, "/p/new.ts") {
+				t.Fatalf("missing new root in %v", after)
+			}
+			clean := utils.NewTypedOverlayVFS(fs, map[string]string{entry: "export const x = 2;"})
+			if got := roots(child.WithOverlay(clean)); !slices.Equal(got, before) {
+				t.Fatalf("new root leaked into next overlay: got %v, want %v", got, before)
+			}
+		})
+	}
+}
+
+func TestSessionWithOverlayChangesLookup(t *testing.T) {
+	for _, mode := range []struct {
+		name     string
+		parallel bool
+	}{{"serial", false}, {"parallel", true}} {
+		t.Run(mode.name, func(t *testing.T) {
+			testSessionWithOverlayChangesLookup(t, mode.parallel)
+		})
+	}
+}
+func testSessionWithOverlayChangesLookup(t *testing.T, parallel bool) {
+	const root, config = "/p", "/p/tsconfig.json"
+	for _, tc := range []struct {
+		name, app, alias, physical, options, source, content string
+		recoveredFile                                        string
+		before, after                                        []int
+	}{
+		{
+			"extended config", "/p/main.ts", "/p/base.json", "/p/physical.json",
+			`{"extends":"./base","files":["main.ts"],"compilerOptions":{"strict":false}}`,
+			"export const x: number = null;", `{"compilerOptions":{"strictNullChecks":true}}`, "", nil, []int{2322},
+		},
+		{
+			"untyped module", "/p/main.ts", "/p/dep.js", "/p/physical.js",
+			`{"files":["main.ts"],"compilerOptions":{"strict":true,"moduleResolution":"bundler","module":"esnext","allowJs":false}}`,
+			"import {x} from './dep'; export const a = x;", "export const x = 1;", "", []int{2307}, []int{7016},
+		},
+		{
+			"checker extension suggestion", "/p/main.mts", "/p/dep.mts", "/p/physical.mts",
+			`{"files":["main.mts"],"compilerOptions":{"strict":true,"moduleResolution":"nodenext","module":"nodenext"}}`,
+			"import {x} from './dep'; export const a = x;", "export const x = 1;", "", []int{2834}, []int{2835},
+		},
+		{
+			"hidden directory", "/p/main.ts", "", "/p/ghost/fix.ts",
+			`{"files":["ghost/helper.ts","main.ts"],"compilerOptions":{"strict":true,"moduleResolution":"bundler","module":"esnext"}}`,
+			"import {x} from './ghost/helper'; export const a = x;", "export {};", "", []int{2307}, nil,
+		},
+		{
+			"module directory recovers", "/p/main.ts", "", "/p/edit.ts",
+			`{"files":["ghost/helper.ts","main.ts"],"compilerOptions":{"strict":true,"moduleResolution":"bundler","module":"esnext"}}`,
+			"import {x} from './ghost/helper'; export const a = x;", "export const x = 1;", "/p/ghost/helper.ts", []int{2307}, nil,
+		},
+		{
+			"extends directory recovers", "/p/main.ts", "", "/p/edit.ts",
+			`{"extends":"policy/base","files":["main.ts"],"compilerOptions":{"strict":false}}`,
+			"export const x: number = null;", `{"compilerOptions":{"strictNullChecks":true}}`, "/p/node_modules/policy/base.json", nil, []int{2322},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			app := tc.app
+			base := newBindingIndexTestFS([]string{app, tc.physical, config}, nil)
+			base.files[app], base.files[config], base.files[tc.physical] = tc.source, tc.options, tc.content
+			// A virtual file can be readable even if its parent directory or
+			// an alias for the file is missing from the original view.
+			if tc.recoveredFile != "" {
+				base.files[tc.recoveredFile] = tc.content
+				base.files[tc.physical] = "export {};"
+			} else if tc.alias != "" {
+				base.realPaths = map[string]string{tc.alias: tc.physical}
+			} else {
+				base.files["/p/ghost/helper.ts"] = "export const x = 1;"
+			}
+			base.FS = utils.NewTypedOverlayVFS(base.FS, map[string]string{app: tc.source, config: tc.options})
+			fs := bundled.WrapFS(base)
+			file := testLintTarget(fs, root, app)
+			req := ProjectBuildRequest{
+				Targets:  target.Plan{Files: []target.File{file}},
+				Policies: map[target.File]rslintconfig.ProjectPolicy{file: {ExplicitProject: &rslintconfig.ProjectDeclaration{BaseDirectory: root, Patterns: rslintconfig.ProjectPaths{"./tsconfig.json"}}}},
+				Scope:    ActiveOwners, SingleThreaded: true,
+			}
+			build := func(s *Session) (*lintprogram.Program, []int) {
+				t.Helper()
+				// A single project normally skips the parallel query cache.
+				if parallel {
+					s.context.enableConcurrentProgramQueries()
+				}
+				set, err := s.BuildProjects(req)
+				if err != nil || set.Len() != 1 {
+					t.Fatalf("BuildProjects: len=%d err=%v", set.Len(), err)
+				}
+				p := set.Programs()[0]
+				var codes []int
+				for _, d := range p.NoEmitDiagnostics(t.Context()) {
+					codes = append(codes, int(d.Code()))
+				}
+				return p, codes
+			}
+			s := NewSession(fs)
+			s.EnableASTReuse()
+			first, before := build(s)
+			if tc.recoveredFile != "" {
+				// Only the directory lookup recovers. All files were readable
+				// from the start, and the edit is outside the missing directory.
+				base.FS = utils.NewTypedOverlayVFS(base.FS, base.files)
+			}
+			overlay := utils.NewTypedOverlayVFS(fs, map[string]string{tc.physical: base.files[tc.physical]})
+			second, after := build(s.WithOverlay(overlay))
+			_, fresh := build(NewSession(overlay))
+			if !slices.Equal(before, tc.before) || !slices.Equal(fresh, tc.after) || !slices.Equal(after, fresh) {
+				t.Fatalf("diagnostics before %v, after %v, fresh %v", before, after, fresh)
+			}
+			if !slices.Equal(first.SourceFiles(), second.SourceFiles()) || first.ProjectKey() == (lintprogram.ProjectKey{}) || first.ProjectKey() == second.ProjectKey() {
+				t.Fatal("resolution changed with stable ASTs and must invalidate the project key")
+			}
+		})
+	}
+}
+
+func TestSessionWithOverlayCompilerInputs(t *testing.T) {
+	fixtures := txtarfs.MustParseFile(t, "testdata/autofix.txtar")
+	for _, tc := range []struct {
+		name, fixture, path, replacement string
+		initial, edited                  []int
+		restore                          bool
+	}{
+		// Only declaration diagnostics need the outer manifest.
+		{"late manifest edit", "declaration", "manifest.js", `{"exports":{}}`, nil, []int{2883}, false},
+		{"late manifest restore", "declaration", "manifest.js", `{"exports":{}}`, nil, []int{2883}, true},
+		// Reentering a cycle through a different config must change where
+		// resolution stops without losing the inherited strictNullChecks.
+		{"cycle entry", "cycle", "tsconfig.json", `{"extends":"./b.json","compilerOptions":{"strict":false},"files":["main.ts"]}`, []int{2322}, []int{2322}, false},
+		// The duplicate package file is omitted from SourceFiles, but its
+		// reference makes victim a first-party file missing from the root list.
+		{"duplicate source", "duplicate", "node_modules/other/node_modules/pkg/index.ts",
+			`/// <reference path="../../../victim/index.ts" />
+export {};`, nil, []int{6307}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, err := filepath.EvalSymlinks(fixtures.Materialize(t, tc.fixture))
+			if err != nil {
+				t.Fatal(err)
+			}
+			root := tspath.NormalizePath(dir)
+			path := tspath.ResolvePath(root, tc.path)
+			if tc.fixture == "declaration" {
+				if err := os.Symlink(path, tspath.ResolvePath(root, "node_modules/pkg/package.json")); err != nil {
+					t.Skipf("symlink unavailable: %v", err)
+				}
+			}
+			disk := bundled.WrapFS(osvfs.FS())
+			file := testLintTarget(disk, root, tspath.ResolvePath(root, "main.ts"))
+			req := ProjectBuildRequest{
+				Targets:  target.Plan{Files: []target.File{file}},
+				Policies: map[target.File]rslintconfig.ProjectPolicy{file: {ServiceRootDirectory: root}},
+				Scope:    ActiveOwners, SingleThreaded: true,
+			}
+			load := func(s *Session, want []int) *lintprogram.Program {
+				t.Helper()
+				set, err := s.BuildProjects(req)
+				if err != nil || set.Len() != 1 {
+					t.Fatalf("BuildProjects: len=%d err=%v", set.Len(), err)
+				}
+				p := set.Programs()[0]
+				var codes []int
+				for _, d := range p.NoEmitDiagnostics(t.Context()) {
+					codes = append(codes, int(d.Code()))
+				}
+				if !slices.Equal(codes, want) {
+					t.Fatalf("diagnostics %v, want %v", codes, want)
+				}
+				return p
+			}
+			s := NewSession(disk)
+			after := utils.NewTypedOverlayVFS(disk, map[string]string{path: tc.replacement})
+			initial, edited := tc.initial, tc.edited
+			if tc.restore {
+				s = NewOverlaySession(after)
+				after = utils.NewTypedOverlayVFS(disk, nil)
+				initial, edited = edited, initial
+			}
+			s.EnableASTReuse()
+			p := load(s, initial)
+			q := load(s.WithOverlay(after), edited)
+			load(NewSession(after), edited)
+			if !slices.Equal(p.SourceFiles(), q.SourceFiles()) {
+				t.Fatal("expected unchanged source identities")
+			}
+			if tc.fixture == "duplicate" {
+				if p.ProjectKey() != (lintprogram.ProjectKey{}) || q.ProjectKey() != (lintprogram.ProjectKey{}) {
+					t.Fatal("duplicate package inputs cannot be certified by SourceFiles")
+				}
+			} else if p.ProjectKey() == (lintprogram.ProjectKey{}) || p.ProjectKey() == q.ProjectKey() {
+				t.Fatal("changed configuration or metadata must invalidate the project key")
+			}
+		})
+	}
+}
+
+func TestSessionSnapshotNormalizesBeforeOverlaySelection(t *testing.T) {
+	root := tspath.NormalizePath(t.TempDir())
+	physical := tspath.ResolvePath(root, "source.ts")
+	link := tspath.ResolvePath(root, "link.ts")
+	if err := os.WriteFile(physical, []byte("disk"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(physical, link); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	disk := bundled.WrapFS(osvfs.FS())
+	overlay := utils.NewTypedOverlayVFS(disk, map[string]string{link: "edit"})
+	for _, baseFirst := range []bool{false, true} {
+		s := NewSession(disk)
+		child := s.WithOverlay(overlay)
+		// Leave the dot segment intact until the snapshot API receives it.
+		path := root + "/./link.ts"
+		if baseFirst {
+			s.ReadSnapshotFile(path)
+		}
+		edited, _ := child.ReadSnapshotFile(path)
+		base, _ := s.ReadSnapshotFile(path)
+		if edited != "edit" || base != "disk" {
+			t.Fatalf("base first %t, overlay %q, disk %q", baseFirst, edited, base)
+		}
+	}
+}
+
+func TestSessionWithOverlaySnapshotIsolation(t *testing.T) {
+	root := tspath.NormalizePath(t.TempDir())
+	path := tspath.ResolvePath(root, "entry.ts")
+	disk := bundled.WrapFS(osvfs.FS())
+	base := utils.NewTypedOverlayVFS(disk, map[string]string{path: "base"})
+	view := utils.NewTypedOverlayVFS(base, nil)
+	nested := utils.NewTypedOverlayVFS(view, map[string]string{path: "nested"})
+	parent := NewOverlaySession(base)
+	parent.EnableASTReuse()
+	child := parent.WithOverlay(nested)
+	var readers sync.WaitGroup
+	for session, want := range map[*Session]string{parent: "base", child: "nested"} {
+		readers.Go(func() {
+			for range 32 {
+				if got, ok := session.ReadSnapshotFile(path); !ok || got != want {
+					t.Errorf("ReadSnapshotFile = (%q, %v), want %q", got, ok, want)
+					return
+				}
+			}
+		})
+	}
+	for range 32 {
+		child.InvalidateSourceSnapshots()
+		parent.InvalidateSourceSnapshots()
+	}
+	readers.Wait()
+}
+
+func TestSessionWithOverlayUsesSuppliedBase(t *testing.T) {
+	root := tspath.NormalizePath(t.TempDir())
+	entry := tspath.ResolvePath(root, "entry.ts")
+	config := tspath.ResolvePath(root, "tsconfig.json")
+	writeProgramBuildFixture(t, root, map[string]string{
+		"entry.ts":      "export const result: number = 0;",
+		"tsconfig.json": `{"compilerOptions":{"strictNullChecks":false},"files":["entry.ts"]}`,
+	})
+	disk := bundled.WrapFS(osvfs.FS())
+	file := testLintTarget(disk, root, entry)
+	request := ProjectBuildRequest{
+		Targets:  target.Plan{Files: []target.File{file}},
+		Policies: map[target.File]rslintconfig.ProjectPolicy{file: {ServiceRootDirectory: root}},
+		Scope:    ActiveOwners, SingleThreaded: true,
+	}
+	strict := utils.NewTypedOverlayVFS(disk, map[string]string{
+		config: `{"compilerOptions":{"strictNullChecks":true},"files":["entry.ts"]}`,
+	})
+	for _, name := range []string{"nested", "parent session view", "different base"} {
+		t.Run(name, func(t *testing.T) {
+			parent := NewOverlaySession(strict)
+			if name == "different base" {
+				parent = NewSession(disk)
+			}
+			parent.EnableASTReuse()
+			if _, err := parent.BuildProjects(request); err != nil {
+				t.Fatal(err)
+			}
+			var base vfs.FS = strict
+			if name == "parent session view" {
+				base = parent.FS()
+			}
+			view := utils.NewTypedOverlayVFS(base, map[string]string{entry: "export const result: number = null;"})
+			child := parent.WithOverlay(view)
+			projects, err := child.BuildProjects(request)
+			if err != nil || projects.Len() != 1 {
+				t.Fatalf("BuildProjects = (%d, %v)", projects.Len(), err)
+			}
+			for _, d := range projects.Programs()[0].NoEmitDiagnostics(t.Context()) {
+				if d.Code() == 2322 {
+					return
+				}
+			}
+			t.Fatal("missing TS2322 from strictNullChecks supplied by the overlay base")
+		})
+	}
+}
+
+func TestSessionValueBackedFilesystemDoesNotSpin(t *testing.T) {
+	root := tspath.NormalizePath(t.TempDir())
+	aPath := tspath.ResolvePath(root, "a.ts")
+	writeProgramBuildFixture(t, root, map[string]string{
+		"tsconfig.json": `{"compilerOptions":{"noLib":true},"files":["a.ts"]}`,
+		"a.ts":          "export const a = 1;\n",
+	})
+
+	valFS := valueBackedTestFS{FS: bundled.WrapFS(osvfs.FS())}
+	session := NewSession(valFS)
+	text, ok := session.ReadSnapshotFile(aPath)
+	if !ok || text != "export const a = 1;\n" {
+		t.Fatalf("ReadSnapshotFile on value-backed FS = (%q, %v)", text, ok)
+	}
+	aTarget := testLintTarget(valFS, root, aPath)
+	declaration := &rslintconfig.ProjectDeclaration{
+		Patterns:      rslintconfig.ProjectPaths{"./tsconfig.json"},
+		BaseDirectory: root,
+	}
+	projects, err := session.BuildProjects(ProjectBuildRequest{
+		Targets: target.Plan{Files: []target.File{aTarget}},
+		Policies: map[target.File]rslintconfig.ProjectPolicy{
+			aTarget: {ExplicitProject: declaration},
+		},
+		Scope:          ActiveOwners,
+		SingleThreaded: true,
+	})
+	if err != nil || projects.Len() != 1 {
+		t.Fatalf("BuildProjects on value-backed FS = (%d, %v)", projects.Len(), err)
+	}
+}
+
+func TestOverlaySessionInvalidateSourceSnapshotsRotatesOverlayAndBaseGenerations(t *testing.T) {
+	t.Run("mutable overlay map entry", func(t *testing.T) {
+		root := tspath.NormalizePath(t.TempDir())
+		filePath := tspath.ResolvePath(root, "virtual.ts")
+		baseFS := bundled.WrapFS(cachedvfs.From(osvfs.FS()))
+		virtualFiles := map[string]string{filePath: "one"}
+		overlay := utils.NewTypedOverlayVFS(baseFS, virtualFiles)
+
+		session := NewOverlaySession(overlay)
+		if got, ok := session.ReadSnapshotFile(filePath); !ok || got != "one" {
+			t.Fatalf("initial ReadSnapshotFile = (%q, %v), want one", got, ok)
+		}
+		virtualFiles[filePath] = "two"
+		session.InvalidateSourceSnapshots()
+		if got, ok := session.ReadSnapshotFile(filePath); !ok || got != "two" {
+			t.Fatalf("post-invalidation ReadSnapshotFile = (%q, %v), want two", got, ok)
+		}
+
+		// A package manifest is cached by both the metadata and source views.
+		manifest := tspath.ResolvePath(root, "package.json")
+		virtualFiles[manifest] = "{}"
+		// Parent invalidation must also rotate child WithOverlay snapshot views.
+		parent := NewSession(baseFS)
+		child := parent.WithOverlay(overlay)
+		if got, ok := child.ReadSnapshotFile(filePath); !ok || got != "two" {
+			t.Fatalf("child initial ReadSnapshotFile = (%q, %v), want two", got, ok)
+		}
+		if got, ok := child.ReadSnapshotFile(manifest); !ok || got != "{}" {
+			t.Fatalf("initial manifest = %q", got)
+		}
+		const updated = `{"type":"module"}`
+		virtualFiles[manifest] = updated
+		virtualFiles[filePath] = "three"
+		parent.InvalidateSourceSnapshots()
+		var readers sync.WaitGroup
+		for range 8 {
+			readers.Go(func() {
+				if got, ok := child.ReadSnapshotFile(manifest); !ok || got != updated {
+					t.Errorf("manifest after invalidation = %q", got)
+				}
+			})
+		}
+		readers.Wait()
+		if got, ok := child.ReadSnapshotFile(filePath); !ok || got != "three" {
+			t.Fatalf("child ReadSnapshotFile after parent invalidation = (%q, %v), want three", got, ok)
+		}
+	})
+
+	t.Run("first read after overlay changes", func(t *testing.T) {
+		const added, removed = "/repo/added.ts", "/repo/removed.ts"
+		base := newProgramMetadataTestFS(map[string]string{added: "disk", removed: "disk"})
+		files := map[string]string{removed: "original"}
+		parent := NewSession(base)
+		child := parent.WithOverlay(utils.NewTypedOverlayVFS(base, files))
+		oldBase, oldChild := parent.SnapshotReader(), child.SnapshotReader()
+
+		files[added] = "new"
+		delete(files, removed)
+		parent.InvalidateSourceSnapshots()
+		for _, check := range []struct {
+			read func(string) (string, bool)
+			path string
+			want string
+		}{
+			{oldChild, added, "disk"},
+			{oldBase, added, "disk"},
+			{oldChild, removed, "original"},
+			{child.SnapshotReader(), added, "new"},
+			{child.SnapshotReader(), removed, "disk"},
+		} {
+			if got, ok := check.read(check.path); !ok || got != check.want {
+				t.Errorf("read(%q) = %q, %v, want %q", check.path, got, ok, check.want)
+			}
+		}
+	})
+
+	t.Run("disk metadata through a parent session and retained reader", func(t *testing.T) {
+		root := tspath.NormalizePath(t.TempDir())
+		manifest := tspath.ResolvePath(root, "package.json")
+		writeProgramBuildFixture(t, root, map[string]string{"package.json": "{}"})
+		base := utils.NewCachedDiskFS()
+		parent := NewSession(base)
+		child := parent.WithOverlay(utils.NewTypedOverlayVFS(parent.FS(), nil))
+		read := child.SnapshotReader()
+		if text, ok := read(manifest); !ok || text != "{}" {
+			t.Fatalf("initial = %q, %v", text, ok)
+		}
+		const updated = `{"type":"module"}`
+		writeProgramBuildFixture(t, root, map[string]string{"package.json": updated})
+		parent.InvalidateSourceSnapshots()
+		if text, ok := child.ReadSnapshotFile(manifest); !ok || text != updated {
+			t.Fatalf("rotated = %q, %v", text, ok)
+		}
+		if text, ok := read(manifest); !ok || text != "{}" {
+			t.Fatalf("retained = %q, %v", text, ok)
+		}
+	})
+
+	t.Run("empty overlay over value-backed filesystem", func(t *testing.T) {
+		root := tspath.NormalizePath(t.TempDir())
+		diskPath := tspath.ResolvePath(root, "disk.ts")
+		if err := os.WriteFile(diskPath, []byte("one"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		valBase := valueBackedTestFS{FS: bundled.WrapFS(osvfs.FS())}
+		overlay := utils.NewTypedOverlayVFS(valBase, nil)
+		session := NewOverlaySession(overlay)
+
+		if got, ok := session.ReadSnapshotFile(diskPath); !ok || got != "one" {
+			t.Fatalf("initial ReadSnapshotFile = (%q, %v), want one", got, ok)
+		}
+		if err := os.WriteFile(diskPath, []byte("two"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		session.InvalidateSourceSnapshots()
+		if got, ok := session.ReadSnapshotFile(diskPath); !ok || got != "two" {
+			t.Fatalf("post-invalidation ReadSnapshotFile = (%q, %v), want two", got, ok)
+		}
+	})
+}
+
+func TestSessionWithOverlay_InvalidatesJsoncProjectAndExtendedConfigs(t *testing.T) {
+	for _, disableMetadataCache := range []bool{false, true} {
+		name := "metadata_cache_enabled"
+		if disableMetadataCache {
+			name = "metadata_cache_disabled"
+		}
+		t.Run(name, func(t *testing.T) {
+			if disableMetadataCache {
+				t.Setenv("RSLINT_DISABLE_PROGRAM_METADATA_CACHE", "1")
+			}
+			root := tspath.NormalizePath(t.TempDir())
+			writeProgramBuildFixture(t, root, map[string]string{
+				"base.jsonc":   "// extended jsonc\n{\n  \"compilerOptions\": { \"noImplicitAny\": false }\n}\n",
+				"checks.jsonc": "// custom project config\n{\n  \"extends\": \"./base.jsonc\",\n  \"compilerOptions\": { \"noLib\": true, \"strict\": false },\n  \"files\": [\"a.ts\"]\n}\n",
+				"a.ts":         "export function f(x) { return x; }\n",
+			})
+
+			aPath := tspath.ResolvePath(root, "a.ts")
+			checksPath := tspath.ResolvePath(root, "checks.jsonc")
+			basePath := tspath.ResolvePath(root, "base.jsonc")
+			baseFS := bundled.WrapFS(cachedvfs.From(osvfs.FS()))
+
+			aTarget := testLintTarget(baseFS, root, aPath)
+			declaration := &rslintconfig.ProjectDeclaration{
+				Patterns:      rslintconfig.ProjectPaths{"./checks.jsonc"},
+				BaseDirectory: root,
+			}
+			req := ProjectBuildRequest{
+				Targets: target.Plan{Files: []target.File{aTarget}},
+				Policies: map[target.File]rslintconfig.ProjectPolicy{
+					aTarget: {ExplicitProject: declaration},
+				},
+				Scope:          ActiveOwners,
+				SingleThreaded: true,
+			}
+
+			session := NewSession(baseFS)
+			session.EnableASTReuse()
+			initialSet, err := session.BuildProjects(req)
+			if err != nil || initialSet.Len() != 1 {
+				t.Fatalf("initial BuildProjects: len=%d err=%v", initialSet.Len(), err)
+			}
+			if got := initialSet.Programs()[0].Options().Strict; got != core.TSFalse {
+				t.Fatalf("initial Strict = %v, want false", got)
+			}
+
+			// Overlay modifies checks.jsonc (strict: false -> true).
+			overlayProject := utils.NewTypedOverlayVFS(baseFS, map[string]string{
+				checksPath: "{\n  \"extends\": \"./base.jsonc\",\n  \"compilerOptions\": { \"noLib\": true, \"strict\": true },\n  \"files\": [\"a.ts\"]\n}\n",
+			})
+			reusedProject := session.WithOverlay(overlayProject)
+			projectSet, err := reusedProject.BuildProjects(req)
+			if err != nil || projectSet.Len() != 1 {
+				t.Fatalf("reused BuildProjects after checks.jsonc update: len=%d err=%v", projectSet.Len(), err)
+			}
+			freshProject, err := NewSession(overlayProject).BuildProjects(req)
+			if err != nil || freshProject.Len() != 1 {
+				t.Fatalf("fresh BuildProjects: len=%d err=%v", freshProject.Len(), err)
+			}
+			if got, want := projectSet.Programs()[0].Options().Strict, freshProject.Programs()[0].Options().Strict; got != core.TSTrue || got != want {
+				t.Fatalf("reused Strict after checks.jsonc overlay = %v, fresh = %v, want true", got, want)
+			}
+
+			// Overlay modifies extended base.jsonc (noImplicitAny: false -> true).
+			overlayExt := utils.NewTypedOverlayVFS(baseFS, map[string]string{
+				basePath: "{\n  \"compilerOptions\": { \"noImplicitAny\": true }\n}\n",
+			})
+			reusedExt := session.WithOverlay(overlayExt)
+			extSet, err := reusedExt.BuildProjects(req)
+			if err != nil || extSet.Len() != 1 {
+				t.Fatalf("reused BuildProjects after base.jsonc update: len=%d err=%v", extSet.Len(), err)
+			}
+			if got := extSet.Programs()[0].Options().NoImplicitAny; got != core.TSTrue {
+				t.Fatalf("reused NoImplicitAny after base.jsonc overlay = %v, want true", got)
+			}
+		})
+	}
+}
+
+type overlayProbeCountingFS struct {
+	vfs.FS
+	mu         sync.Mutex
+	fileExists map[string]int
+	realPaths  map[string]int
+}
+
+func (f *overlayProbeCountingFS) resetCounts() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	clear(f.fileExists)
+	clear(f.realPaths)
+}
+
+func (f *overlayProbeCountingFS) FileExists(path tspath.RootedFilePath) bool {
+	norm := tspath.NormalizePath(path.AsString())
+	f.mu.Lock()
+	f.fileExists[norm]++
+	f.mu.Unlock()
+	return f.FS.FileExists(path)
+}
+
+func (f *overlayProbeCountingFS) Realpath(path tspath.RootedPath) tspath.RootedPath {
+	norm := tspath.NormalizePath(path.AsString())
+	f.mu.Lock()
+	f.realPaths[norm]++
+	f.mu.Unlock()
+	return f.FS.Realpath(path)
+}
+
+func (f *overlayProbeCountingFS) fileExistsCount(path string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.fileExists[tspath.NormalizePath(path)]
+}
+
+func (f *overlayProbeCountingFS) realPathCount(path string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.realPaths[tspath.NormalizePath(path)]
+}
+
+func TestSessionWithOverlayMissingFileProbes(t *testing.T) {
+	const app = "/p/app.ts"
+	for _, wrapped := range []bool{false, true} {
+		base := &overlayProbeCountingFS{
+			FS:         newBindingIndexTestFS([]string{app}, nil),
+			fileExists: make(map[string]int), realPaths: make(map[string]int),
+		}
+		var fs vfs.FS = utils.NewTypedOverlayVFS(base, map[string]string{app: "export {};"})
+		if wrapped {
+			fs = newProgramMetadataFS(fs)
+		}
+		session := NewOverlaySession(fs)
+		session.EnableASTReuse()
+		missing := tspath.RootedFilePathFromAbsolute("/p/missing.ts")
+		if session.FS().FileExists(missing) || base.fileExistsCount(missing.AsString()) != 1 {
+			t.Errorf("wrapped=%v: expected a miss and exactly one base lookup", wrapped)
+		}
+	}
+}
+
+func TestSessionWithOverlayServiceProbes(t *testing.T) {
+	const root, app = "/p", "/p/src/app.ts"
+	base := newBindingIndexTestFS([]string{app, "/p/tsconfig.json"}, nil)
+	base.files[app] = "export const app = 1;"
+	base.files["/p/tsconfig.json"] = `{"compilerOptions":{"noLib":true},"files":["src/app.ts"]}`
+	base.FS = utils.NewTypedOverlayVFS(base.FS, base.files)
+	fs := &overlayProbeCountingFS{FS: bundled.WrapFS(base), fileExists: make(map[string]int), realPaths: make(map[string]int)}
+	file := testLintTarget(fs, root, app)
+	req := ProjectBuildRequest{
+		Targets:  target.Plan{Files: []target.File{file}},
+		Policies: map[target.File]rslintconfig.ProjectPolicy{file: {ServiceRootDirectory: root}},
+		Scope:    ActiveOwners, SingleThreaded: true,
+	}
+	load := func(s *Session) {
+		t.Helper()
+		set, err := s.BuildProjects(req)
+		if err != nil || set.Len() != 1 {
+			t.Fatalf("projects=%d err=%v", set.Len(), err)
+		}
+	}
+	s := NewSession(fs)
+	s.EnableASTReuse()
+	load(s)
+	fs.resetCounts()
+	load(s.WithOverlay(utils.NewTypedOverlayVFS(fs, map[string]string{app: "export const app = 2;"})))
+	for _, path := range []string{"/p/src/tsconfig.json", "/p/src/jsconfig.json"} {
+		if probes, realPaths := fs.fileExistsCount(path), fs.realPathCount(path); probes != 1 || realPaths != 1 {
+			t.Errorf("%s: FileExists=%d, Realpath=%d, want one of each", path, probes, realPaths)
+		}
+	}
+}
+
+func TestSessionWithOverlay_DeduplicatesOverlayInvalidationProbes(t *testing.T) {
+	realDir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := tspath.NormalizePath(realDir)
+	writeProgramBuildFixture(t, root, map[string]string{
+		"tsconfig.json": `{"compilerOptions":{"noLib":true,"strict":true},"files":["app.ts"]}`,
+		"app.ts":        "export const app = 1;\n",
+		"manifest.js":   `{"name":"probe-count-fixture"}`,
+	})
+	manifestPath := tspath.ResolvePath(root, "manifest.js")
+	pkgLinkPath := tspath.ResolvePath(root, "package.json")
+	if err := os.Symlink(manifestPath, pkgLinkPath); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	appPath := tspath.ResolvePath(root, "app.ts")
+	tsconfigPath := tspath.ResolvePath(root, "tsconfig.json")
+
+	rawFS := bundled.WrapFS(osvfs.FS())
+	countingFS := &overlayProbeCountingFS{
+		FS:         rawFS,
+		fileExists: make(map[string]int),
+		realPaths:  make(map[string]int),
+	}
+	appTarget := testLintTarget(rawFS, root, appPath)
+	decl := &rslintconfig.ProjectDeclaration{
+		Patterns:      rslintconfig.ProjectPaths{"./tsconfig.json"},
+		BaseDirectory: root,
+	}
+	req := ProjectBuildRequest{
+		Configs: map[string]rslintconfig.RslintConfig{
+			root: {{
+				Files: []string{"**/*.ts"},
+				LanguageOptions: &rslintconfig.LanguageOptions{
+					ParserOptions: &rslintconfig.ParserOptions{
+						Project: rslintconfig.ProjectPaths{"./tsconfig.json"},
+					},
+				},
+			}},
+		},
+		Targets: target.Plan{Files: []target.File{appTarget}},
+		Policies: map[target.File]rslintconfig.ProjectPolicy{
+			appTarget: {ExplicitProject: decl},
+		},
+		Scope:          ActiveOwners,
+		SingleThreaded: true,
+	}
+
+	session := NewSession(countingFS)
+	session.EnableASTReuse()
+	missing := tspath.ResolvePath(root, "absent.ts")
+	repeated := tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(root, "repeated.ts"))
+	if session.FS().FileExists(tspath.RootedFilePathFromAbsolute(missing)) || session.FS().FileExists(repeated) {
+		t.Fatal("unexpected file")
+	}
+	set0, err := session.BuildProjects(req)
+	if err != nil || set0.Len() != 1 {
+		t.Fatalf("round 0 BuildProjects: len=%d err=%v", set0.Len(), err)
+	}
+	if got := countingFS.fileExistsCount(missing); got != 1 {
+		t.Fatalf("first publication made %d lookups for absent.ts, want 1", got)
+	}
+	metaGen0 := set0.Programs()[0].ProjectKey()
+	if metaGen0 == (lintprogram.ProjectKey{}) {
+		t.Fatal("expected nonzero ProjectKey on reusable loader Program")
+	}
+
+	countingFS.resetCounts()
+	overlay := utils.NewTypedOverlayVFS(countingFS, map[string]string{
+		appPath: "export const app = 2;\n",
+	})
+	round1 := session.WithOverlay(overlay)
+	before := countingFS.fileExistsCount(manifestPath)
+	if !round1.FS().FileExists(tspath.RootedFilePathFromAbsolute(manifestPath)) || countingFS.fileExistsCount(manifestPath) != before+1 {
+		t.Fatal("an unchanged dependency should require exactly one base existence check")
+	}
+	fallback := round1.takePlannedFallback(req)
+	if fallback == nil {
+		t.Fatal("expected cached project plan to be returned for existing app.ts edit")
+	}
+	if got := countingFS.fileExistsCount(appPath); got != 1 {
+		t.Fatalf("FileExists(app.ts) count before returning cached plan = %d, want 1", got)
+	}
+	if got := countingFS.realPathCount(tsconfigPath); got != 1 {
+		t.Fatalf("Realpath(tsconfig.json) count before returning cached plan = %d, want 1", got)
+	}
+
+	// Rebuilding on another fresh overlay child must preserve ProjectKey
+	// for app.ts edits while rotating ProjectKey when symlinked manifest.js
+	// modifies package.json.
+	round1Build := session.WithOverlay(overlay)
+	if round1Build.FS().FileExists(repeated) {
+		t.Fatal("unexpected file after overlay")
+	}
+	set1, err := round1Build.BuildProjects(req)
+	if err != nil || set1.Len() != 1 {
+		t.Fatalf("round 1 BuildProjects: len=%d err=%v", set1.Len(), err)
+	}
+	if got := countingFS.fileExistsCount(repeated.AsString()); got != 1 {
+		t.Fatalf("an already confirmed miss was probed %d times, want 1", got)
+	}
+	if got := countingFS.fileExistsCount(missing); got != 1 {
+		t.Fatalf("next publication made %d lookups for absent.ts, want 1", got)
+	}
+	if set1.Programs()[0].ProjectKey() != metaGen0 {
+		t.Fatal("ProjectKey changed unexpectedly for pure source edit")
+	}
+
+	manifestOverlay := utils.NewTypedOverlayVFS(countingFS, map[string]string{
+		manifestPath: `{"name":"probe-count-fixture","type":"module"}`,
+	})
+	round2 := session.WithOverlay(manifestOverlay)
+	set2, err := round2.BuildProjects(req)
+	if err != nil || set2.Len() != 1 {
+		t.Fatalf("round 2 BuildProjects: len=%d err=%v", set2.Len(), err)
+	}
+	if set2.Programs()[0].ProjectKey() == metaGen0 {
+		t.Fatal("ProjectKey did not rotate after symlinked package.json target changed")
+	}
+}
+
+func TestSessionWithOverlay_RevalidatesReplacedProjectPlan(t *testing.T) {
+	for _, disableMetadataCache := range []bool{false, true} {
+		name := "metadata_cache_enabled"
+		if disableMetadataCache {
+			name = "metadata_cache_disabled"
+		}
+		t.Run(name, func(t *testing.T) {
+			if disableMetadataCache {
+				t.Setenv("RSLINT_DISABLE_PROGRAM_METADATA_CACHE", "1")
+			}
+			root := tspath.NormalizePath(t.TempDir())
+			writeProgramBuildFixture(t, root, map[string]string{
+				"proj-a/tsconfig.json": `{"compilerOptions":{"noLib":true,"strict":false},"files":["a.ts"]}`,
+				"proj-a/a.ts":          "export const a = 1;\n",
+				"proj-b/tsconfig.json": `{"compilerOptions":{"noLib":true,"strict":false},"files":["b.ts"]}`,
+				"proj-b/b.ts":          "export const b = 2;\n",
+			})
+			aPath := tspath.ResolvePath(root, "proj-a/a.ts")
+			bPath := tspath.ResolvePath(root, "proj-b/b.ts")
+			tsconfigB := tspath.ResolvePath(root, "proj-b/tsconfig.json")
+
+			baseFS := bundled.WrapFS(osvfs.FS())
+			aTarget := testLintTarget(baseFS, root, aPath)
+			bTarget := testLintTarget(baseFS, root, bPath)
+			declA := &rslintconfig.ProjectDeclaration{
+				Patterns:      rslintconfig.ProjectPaths{"./proj-a/tsconfig.json"},
+				BaseDirectory: root,
+			}
+			declB := &rslintconfig.ProjectDeclaration{
+				Patterns:      rslintconfig.ProjectPaths{"./proj-b/tsconfig.json"},
+				BaseDirectory: root,
+			}
+			reqA := ProjectBuildRequest{
+				Configs: map[string]rslintconfig.RslintConfig{
+					root: {{
+						Files: []string{"proj-a/**/*.ts"},
+						LanguageOptions: &rslintconfig.LanguageOptions{
+							ParserOptions: &rslintconfig.ParserOptions{Project: declA.Patterns},
+						},
+					}},
+				},
+				Targets:        target.Plan{Files: []target.File{aTarget}},
+				Policies:       map[target.File]rslintconfig.ProjectPolicy{aTarget: {ExplicitProject: declA}},
+				Scope:          ActiveOwners,
+				SingleThreaded: true,
+			}
+			reqB := ProjectBuildRequest{
+				Configs: map[string]rslintconfig.RslintConfig{
+					root: {{
+						Files: []string{"proj-b/**/*.ts"},
+						LanguageOptions: &rslintconfig.LanguageOptions{
+							ParserOptions: &rslintconfig.ParserOptions{Project: declB.Patterns},
+						},
+					}},
+				},
+				Targets:        target.Plan{Files: []target.File{bTarget}},
+				Policies:       map[target.File]rslintconfig.ProjectPolicy{bTarget: {ExplicitProject: declB}},
+				Scope:          ActiveOwners,
+				SingleThreaded: true,
+			}
+
+			parent := NewSession(baseFS)
+			parent.EnableASTReuse()
+			if setA, err := parent.BuildProjects(reqA); err != nil || setA.Len() != 1 {
+				t.Fatalf("parent BuildProjects(A): len=%d err=%v", setA.Len(), err)
+			}
+
+			overlayB := utils.NewTypedOverlayVFS(baseFS, map[string]string{
+				tsconfigB: `{"compilerOptions":{"noLib":true,"strict":true},"files":["b.ts"]}`,
+			})
+			child := parent.WithOverlay(overlayB)
+
+			parent.ReleaseBuildCache()
+			parentSetB, err := parent.BuildProjects(reqB)
+			if err != nil || parentSetB.Len() != 1 {
+				t.Fatalf("parent BuildProjects(B): len=%d err=%v", parentSetB.Len(), err)
+			}
+			if got := parentSetB.Programs()[0].Options().Strict; got != core.TSFalse {
+				t.Fatalf("parent Strict on disk = %v, want false", got)
+			}
+
+			childSetB, err := child.BuildProjects(reqB)
+			if err != nil || childSetB.Len() != 1 {
+				t.Fatalf("child BuildProjects(B): len=%d err=%v", childSetB.Len(), err)
+			}
+			freshSetB, err := NewSession(overlayB).BuildProjects(reqB)
+			if err != nil || freshSetB.Len() != 1 {
+				t.Fatalf("fresh BuildProjects(B): len=%d err=%v", freshSetB.Len(), err)
+			}
+			if got, want := childSetB.Programs()[0].Options().Strict, freshSetB.Programs()[0].Options().Strict; got != core.TSTrue || got != want {
+				t.Fatalf("child Strict after parent replaced plan = %v, fresh = %v, want true", got, want)
+			}
+		})
+	}
+}
+
+func TestSessionWithOverlay_InvalidatesProjectPlanWhenPackageExtendsManifestChanges(t *testing.T) {
+	for _, disableMetadataCache := range []bool{false, true} {
+		name := "metadata_cache_enabled"
+		if disableMetadataCache {
+			name = "metadata_cache_disabled"
+		}
+		t.Run(name, func(t *testing.T) {
+			if disableMetadataCache {
+				t.Setenv("RSLINT_DISABLE_PROGRAM_METADATA_CACHE", "1")
+			}
+			realDir, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			root := tspath.NormalizePath(realDir)
+			writeProgramBuildFixture(t, root, map[string]string{
+				"manifest-data.json":             `{"name":"policy","tsconfig":"./loose.json"}`,
+				"node_modules/policy/loose.json": `{"compilerOptions":{"strictNullChecks":false}}`,
+				"node_modules/policy/tight.json": `{"compilerOptions":{"strictNullChecks":true}}`,
+				"tsconfig.json":                  `{"extends":"policy","compilerOptions":{"noLib":true},"files":["app.ts"]}`,
+				"app.ts":                         "export const result: string = null;\n",
+			})
+			manifestDataPath := tspath.ResolvePath(root, "manifest-data.json")
+			policyPkgPath := tspath.ResolvePath(root, "node_modules/policy/package.json")
+			aliasEditPath := tspath.ResolvePath(root, "policy-manifest.js")
+			if err := os.Symlink(manifestDataPath, policyPkgPath); err != nil {
+				t.Skipf("symlink unavailable: %v", err)
+			}
+			if err := os.Symlink(manifestDataPath, aliasEditPath); err != nil {
+				t.Skipf("symlink unavailable: %v", err)
+			}
+
+			appPath := tspath.ResolvePath(root, "app.ts")
+			baseFS := bundled.WrapFS(osvfs.FS())
+			appTarget := testLintTarget(baseFS, root, appPath)
+			decl := &rslintconfig.ProjectDeclaration{
+				Patterns:      rslintconfig.ProjectPaths{"./tsconfig.json"},
+				BaseDirectory: root,
+			}
+
+			for _, scope := range []struct {
+				name   string
+				scope  ProjectScope
+				policy rslintconfig.ProjectPolicy
+			}{
+				{
+					name:   "all_declared",
+					scope:  AllDeclared,
+					policy: rslintconfig.ProjectPolicy{ExplicitProject: decl},
+				},
+				{
+					name:   "active_owners",
+					scope:  ActiveOwners,
+					policy: rslintconfig.ProjectPolicy{ExplicitProject: decl},
+				},
+				{
+					name:   "project_service",
+					scope:  ActiveOwners,
+					policy: rslintconfig.ProjectPolicy{ServiceRootDirectory: root, DefaultProjectDisabled: true},
+				},
+			} {
+				t.Run(scope.name, func(t *testing.T) {
+					req := ProjectBuildRequest{
+						Configs: map[string]rslintconfig.RslintConfig{
+							root: {{
+								Files: []string{"**/*.ts"},
+								LanguageOptions: &rslintconfig.LanguageOptions{
+									ParserOptions: &rslintconfig.ParserOptions{Project: decl.Patterns},
+								},
+							}},
+						},
+						Targets:        target.Plan{Files: []target.File{appTarget}},
+						Policies:       map[target.File]rslintconfig.ProjectPolicy{appTarget: scope.policy},
+						Scope:          scope.scope,
+						SingleThreaded: true,
+					}
+
+					session := NewSession(baseFS)
+					session.EnableASTReuse()
+					initialSet, err := session.BuildProjects(req)
+					if err != nil || initialSet.Len() != 1 {
+						t.Fatalf("initial BuildProjects: len=%d err=%v", initialSet.Len(), err)
+					}
+					if got := initialSet.Programs()[0].Options().StrictNullChecks; got != core.TSFalse {
+						t.Fatalf("initial StrictNullChecks = %v, want false", got)
+					}
+
+					updatedManifest := `{"name":"policy","tsconfig":"./tight.json"}`
+					overlay := utils.NewTypedOverlayVFS(baseFS, map[string]string{
+						aliasEditPath:    updatedManifest,
+						manifestDataPath: updatedManifest,
+					})
+					round1 := session.WithOverlay(overlay)
+					reusedSet, err := round1.BuildProjects(req)
+					if err != nil || reusedSet.Len() != 1 {
+						t.Fatalf("reused BuildProjects: len=%d err=%v", reusedSet.Len(), err)
+					}
+					freshSet, err := NewSession(overlay).BuildProjects(req)
+					if err != nil || freshSet.Len() != 1 {
+						t.Fatalf("fresh BuildProjects: len=%d err=%v", freshSet.Len(), err)
+					}
+					if got, want := reusedSet.Programs()[0].Options().StrictNullChecks, freshSet.Programs()[0].Options().StrictNullChecks; got != core.TSTrue || got != want {
+						t.Fatalf("reused StrictNullChecks = %v, fresh = %v, want true", got, want)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestSessionWithOverlay_PropagatesNestedCachedExtendsDependencies(t *testing.T) {
+	for _, clearPlanOnly := range []bool{false, true} {
+		mode := "with_project_plan"
+		if clearPlanOnly {
+			mode = "cleared_project_plan"
+		}
+		t.Run(mode, func(t *testing.T) {
+			root := tspath.NormalizePath(t.TempDir())
+			writeProgramBuildFixture(t, root, map[string]string{
+				"leaf.json":     `{"compilerOptions":{"strictNullChecks":false}}`,
+				"middle.json":   `{"extends":"./leaf.json","compilerOptions":{}}`,
+				"top.json":      `{"extends":"./middle.json","compilerOptions":{}}`,
+				"tsconfig.json": `{"extends":["./middle.json","./top.json"],"compilerOptions":{"noLib":true},"files":["app.ts"]}`,
+				"app.ts":        "export const result: string = null;\n",
+			})
+			appPath := tspath.ResolvePath(root, "app.ts")
+			leafPath := tspath.ResolvePath(root, "leaf.json")
+
+			baseFS := bundled.WrapFS(osvfs.FS())
+			appTarget := testLintTarget(baseFS, root, appPath)
+			decl := &rslintconfig.ProjectDeclaration{
+				Patterns:      rslintconfig.ProjectPaths{"./tsconfig.json"},
+				BaseDirectory: root,
+			}
+			req := ProjectBuildRequest{
+				Configs: map[string]rslintconfig.RslintConfig{
+					root: {{
+						Files: []string{"**/*.ts"},
+						LanguageOptions: &rslintconfig.LanguageOptions{
+							ParserOptions: &rslintconfig.ParserOptions{Project: decl.Patterns},
+						},
+					}},
+				},
+				Targets:        target.Plan{Files: []target.File{appTarget}},
+				Policies:       map[target.File]rslintconfig.ProjectPolicy{appTarget: {ExplicitProject: decl}},
+				Scope:          ActiveOwners,
+				SingleThreaded: true,
+			}
+
+			session := NewSession(baseFS)
+			session.EnableASTReuse()
+			initialSet, err := session.BuildProjects(req)
+			if err != nil || initialSet.Len() != 1 {
+				t.Fatalf("initial BuildProjects: len=%d err=%v", initialSet.Len(), err)
+			}
+			if got := initialSet.Programs()[0].Options().StrictNullChecks; got != core.TSFalse {
+				t.Fatalf("initial StrictNullChecks = %v, want false", got)
+			}
+			if clearPlanOnly {
+				session.reuseState.projectPlan = nil
+			}
+
+			overlay := utils.NewTypedOverlayVFS(baseFS, map[string]string{
+				leafPath: `{"compilerOptions":{"strictNullChecks":true}}`,
+			})
+			round1 := session.WithOverlay(overlay)
+			reusedSet, err := round1.BuildProjects(req)
+			if err != nil || reusedSet.Len() != 1 {
+				t.Fatalf("reused BuildProjects: len=%d err=%v", reusedSet.Len(), err)
+			}
+			freshSet, err := NewSession(overlay).BuildProjects(req)
+			if err != nil || freshSet.Len() != 1 {
+				t.Fatalf("fresh BuildProjects: len=%d err=%v", freshSet.Len(), err)
+			}
+			if got, want := reusedSet.Programs()[0].Options().StrictNullChecks, freshSet.Programs()[0].Options().StrictNullChecks; got != core.TSTrue || got != want {
+				t.Fatalf("reused StrictNullChecks = %v, fresh = %v, want true", got, want)
+			}
+		})
+	}
+}
+
+func TestProgramMetadataFSOverlayCoalescesConcurrentManifestRealpathAndRead(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const (
+			pkgPath = "/repo/package.json"
+			appPath = "/repo/app.ts"
+			pkgJSON = `{"name":"coalesce-fixture"}`
+		)
+		var (
+			realpathCalls atomic.Int32
+			readCalls     atomic.Int32
+			releaseGate   = make(chan struct{})
+			releaseOnce   sync.Once
+		)
+		releaseAll := func() {
+			releaseOnce.Do(func() { close(releaseGate) })
+		}
+		defer releaseAll()
+
+		base := &parallelProgramTestFS{
+			FS: newBindingIndexTestFS(nil, nil),
+			directoryExists: func(path tspath.RootedDirectoryPath) bool {
+				return path == "/repo" || path == "/"
+			},
+			fileExists: func(path tspath.RootedFilePath) bool {
+				p := path.AsString()
+				return p == pkgPath || p == appPath
+			},
+			readFile: func(path tspath.RootedFilePath) (string, bool) {
+				if path.AsString() == pkgPath {
+					readCalls.Add(1)
+					return pkgJSON, true
+				}
+				return "", false
+			},
+			realpath: func(path tspath.RootedPath) tspath.RootedPath {
+				if path.AsString() == pkgPath {
+					realpathCalls.Add(1)
+					<-releaseGate
+				}
+				return path
+			},
+		}
+
+		parent := NewSession(base)
+		parent.EnableASTReuse()
+		overlay := utils.NewTypedOverlayVFS(base, map[string]string{
+			appPath: "export const app = 2;\n",
+		})
+		child := parent.WithOverlay(overlay)
+		fsys := child.FS()
+
+		const readers = 16
+		start := make(chan struct{})
+		var ready sync.WaitGroup
+		ready.Add(readers)
+		type readOutcome struct {
+			content string
+			ok      bool
+		}
+		results := make(chan readOutcome, readers)
+		for range readers {
+			go func() {
+				ready.Done()
+				<-start
+				content, ok := fsys.ReadFile(pkgPath)
+				results <- readOutcome{content: content, ok: ok}
+			}()
+		}
+		ready.Wait()
+		close(start)
+
+		synctest.Wait()
+		if got := realpathCalls.Load(); got != 1 {
+			t.Fatalf("underlying Realpath(package.json) calls while first lookup held open = %d, want 1", got)
+		}
+		releaseAll()
+
+		for range readers {
+			got := <-results
+			if !got.ok || got.content != pkgJSON {
+				t.Fatalf("concurrent ReadFile(package.json) = (%q, %v), want (%q, true)", got.content, got.ok, pkgJSON)
+			}
+		}
+		if got := realpathCalls.Load(); got != 1 {
+			t.Fatalf("total Realpath(package.json) calls across %d readers = %d, want 1", readers, got)
+		}
+		if got := readCalls.Load(); got != 1 {
+			t.Fatalf("total ReadFile(package.json) calls across %d readers = %d, want 1", readers, got)
+		}
 	})
 }

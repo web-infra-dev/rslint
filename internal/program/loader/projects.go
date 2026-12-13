@@ -94,6 +94,7 @@ type projectSpec struct {
 
 type projectPlan struct {
 	specs       []projectSpec
+	configDeps  *configDependencies
 	terminalErr error
 	// These indexes refer to specs until execution compacts the retained set.
 	targetProjects map[target.File][]int
@@ -262,6 +263,10 @@ func buildDeclaredProjectPlan(request ProjectBuildRequest, fsys vfs.FS) projectP
 }
 
 func (s *Session) executeProjectPlan(plan projectPlan, singleThreaded bool) (ProjectSet, error) {
+	return s.executeProjectPlanWithCache(&plan, singleThreaded, false)
+}
+
+func (s *Session) executeProjectPlanWithCache(plan *projectPlan, singleThreaded bool, recordParsed bool) (ProjectSet, error) {
 	if err := s.validate(); err != nil {
 		return ProjectSet{}, err
 	}
@@ -272,6 +277,10 @@ func (s *Session) executeProjectPlan(plan projectPlan, singleThreaded bool) (Pro
 		return ProjectSet{targetProjects: plan.targetProjects}, nil
 	}
 	compilerPrograms := make([]*compiler.Program, len(plan.specs))
+	var parsedConfigs []*tsoptions.ParsedCommandLine
+	if recordParsed {
+		parsedConfigs = make([]*tsoptions.ParsedCommandLine, len(plan.specs))
+	}
 	errs := make([]error, len(plan.specs))
 	workerCount := min(runtime.GOMAXPROCS(0), len(plan.specs))
 	parallel := !singleThreaded && workerCount > 1
@@ -281,8 +290,23 @@ func (s *Session) executeProjectPlan(plan projectPlan, singleThreaded bool) (Pro
 	build := func(index int) {
 		spec := plan.specs[index]
 		if spec.parsed != nil {
+			if parsedConfigs != nil {
+				parsedConfigs[index] = spec.parsed
+			}
 			compilerPrograms[index], errs[index] = s.context.createProjectProgramFromParsedConfig(
 				singleThreaded, spec.programCwd, spec.parsed, spec.sourceReferences,
+			)
+			return
+		}
+		if parsedConfigs != nil {
+			parsed, err := s.context.parsePlanConfig(spec.programCwd, spec.tsconfigPath, plan.configDeps)
+			if err != nil {
+				errs[index] = err
+				return
+			}
+			parsedConfigs[index] = parsed
+			compilerPrograms[index], errs[index] = s.context.createProjectProgramFromParsedConfig(
+				singleThreaded, spec.programCwd, parsed, spec.sourceReferences,
 			)
 			return
 		}
@@ -336,9 +360,19 @@ func (s *Session) executeProjectPlan(plan projectPlan, singleThreaded bool) (Pro
 	for index := range plan.specs {
 		orders[index] = plan.specs[index].configOrders
 	}
+	if parsedConfigs != nil {
+		specs := make([]projectSpec, len(plan.specs))
+		copy(specs, plan.specs)
+		for index, parsed := range parsedConfigs {
+			if specs[index].parsed == nil {
+				specs[index].parsed = parsed
+			}
+		}
+		plan.specs = specs
+	}
 	return ProjectSet{
 		compilerPrograms: compilerPrograms,
-		programs:         lintprogram.NewOwnedFromCompilers(compilerPrograms),
+		programs:         s.wrapCompilerPrograms(compilerPrograms),
 		configOrders:     orders,
 		targetProjects:   plan.targetProjects,
 	}, nil
@@ -348,6 +382,7 @@ func (s *Session) executeProjectPlan(plan projectPlan, singleThreaded bool) (Pro
 // then applies the caller's existing construction scope. LoadCLI/LoadAPI bind
 // targets to that plan once; discovery never creates a separate Program set.
 func (s *Session) BuildProjects(request ProjectBuildRequest) (ProjectSet, error) {
+	s.refreshSnapshots()
 	if s != nil && s.context != nil {
 		s.context.setWeakASTs(false)
 	}
@@ -365,9 +400,11 @@ func (s *Session) BuildProjects(request ProjectBuildRequest) (ProjectSet, error)
 			return ProjectSet{}, err
 		}
 	}
+	canRecordReusable := fallback == nil && s != nil && s.reuseState != nil &&
+		s.reuseState.projectPlan == nil && s.context != nil
 	var set ProjectSet
 	if request.Scope == AllDeclared {
-		set, err = s.executeProjectPlan(plan, request.SingleThreaded)
+		set, err = s.executeProjectPlanWithCache(&plan, request.SingleThreaded, canRecordReusable)
 		if err == nil && fallback != nil && fallback.allDeclaredDirectOwners != nil {
 			set.targetBinding = &projectTargetBinding{
 				targets: append([]target.File(nil), request.Targets.Files...),
@@ -379,6 +416,11 @@ func (s *Session) BuildProjects(request ProjectBuildRequest) (ProjectSet, error)
 	}
 	if err != nil {
 		return ProjectSet{}, err
+	}
+	// Discovery also has a reusable negative result when no service project
+	// owns a target. The rejected configs are still inputs to that decision.
+	if canRecordReusable && (request.Scope == AllDeclared || (len(plan.specs) == 0 && len(plan.targetProjects) != 0)) {
+		s.storeReusableProjectPlan(request, plan, false, nil, nil, nil)
 	}
 	if request.Scope == AllDeclared {
 		// Target-driven execution validates every selected direct root. The
@@ -419,9 +461,15 @@ func (s *Session) prepareProjectPlan(request ProjectBuildRequest) (projectPlan, 
 	if err := s.validate(); err != nil {
 		return projectPlan{}, err
 	}
-	plan := buildProjectPlan(request, s.FS())
+	var deps *configDependencies
+	if s.reuseASTsEnabled() {
+		deps = &configDependencies{}
+	}
+	fsys := s.context.configFS(deps)
+	plan := buildProjectPlan(request, fsys)
+	plan.configDeps = deps
 	if plan.terminalErr == nil {
-		if err := s.discoverServiceProjects(&plan, request.Targets, request.Policies); err != nil {
+		if err := s.discoverServiceProjects(&plan, fsys, request.Targets, request.Policies); err != nil {
 			return projectPlan{}, err
 		}
 	}
