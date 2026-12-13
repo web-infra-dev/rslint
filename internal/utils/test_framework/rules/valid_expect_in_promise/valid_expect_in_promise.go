@@ -12,6 +12,7 @@ import (
 	internalUtils "github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/cfg"
 	"github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 	testFramework "github.com/web-infra-dev/rslint/internal/utils/test_framework"
 )
 
@@ -76,7 +77,7 @@ type flowEvent struct {
 }
 
 type analyzer struct {
-	values    *internalUtils.StaticStringEvaluator
+	values    *staticeval.StaticStringEvaluator
 	ctx       rule.RuleContext
 	runtime   Runtime
 	functions map[*ast.Node]*functionSummary
@@ -329,7 +330,7 @@ func (a *analyzer) resolveFunctionConsumption(
 	}
 
 	if a.values == nil {
-		a.values = internalUtils.NewStaticStringEvaluatorWithPrimitiveConstants(a.ctx.SourceFile, a.ctx.Refs)
+		a.values = staticeval.NewStaticStringEvaluatorWithPrimitiveConstants(a.ctx.SourceFile, a.ctx.Refs)
 	}
 	safety := scopeanalysis.NewIdentifierSafety(&a.ctx, function.function)
 	graph := cfg.BuildDataflow(function.function, cfg.Hooks[flowEvent]{

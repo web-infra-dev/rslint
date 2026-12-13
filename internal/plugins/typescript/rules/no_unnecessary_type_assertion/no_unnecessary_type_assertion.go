@@ -13,6 +13,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
+	"github.com/web-infra-dev/rslint/internal/utils/typeutil"
 )
 
 //go:embed no_unnecessary_type_assertion.schema.json
@@ -406,7 +407,7 @@ func assertionIsGlobalSymbolCall(ctx rule.RuleContext, expression *ast.Node) boo
 		return false
 	}
 	symbol := ctx.TypeChecker.GetSymbolAtLocation(callee)
-	return symbol != nil && utils.IsSymbolFromDefaultLibrary(ctx.Program(), symbol)
+	return symbol != nil && typeutil.IsSymbolFromDefaultLibrary(ctx.Program(), symbol)
 }
 
 func assertionIsValidUniqueSymbolDeclaration(node *ast.Node) bool {

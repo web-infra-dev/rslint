@@ -7,7 +7,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/iovfs"
 	"github.com/web-infra-dev/rslint/internal/program"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 	"github.com/web-infra-dev/rslint/internal/utils/packagejson"
 )
 
@@ -113,9 +113,9 @@ func TestResolveNodePackageEntry(t *testing.T) {
 				}
 				files[fileName] = ""
 			}
-			fs := utils.NewOverlayVFS(iovfs.From(fstest.MapFS{}, tspath.CaseSensitive), files)
+			fs := hostfs.NewOverlayVFS(iovfs.From(fstest.MapFS{}, tspath.CaseSensitive), files)
 			p, err := program.NewFromRoots(program.RootOptions{
-				Host: utils.CreateCompilerHost(root, fs), CompilerOptions: program.SourceOnlyCompilerOptions(),
+				Host: hostfs.CreateCompilerHost(root, fs), CompilerOptions: program.SourceOnlyCompilerOptions(),
 				SingleThreaded: true,
 			})
 			if err != nil {

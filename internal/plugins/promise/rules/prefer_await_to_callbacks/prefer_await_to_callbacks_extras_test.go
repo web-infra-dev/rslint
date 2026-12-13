@@ -7,13 +7,13 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/promise/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/promise/rules/prefer_await_to_callbacks"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 // Additional AST and branch coverage, checked against eslint-plugin-promise v7.3.0.
 func TestPreferAwaitToCallbacksExtras(t *testing.T) {
 	root := fixtures.GetRootDir()
-	root.FS = utils.NewOverlayVFS(root.FS, map[string]string{
+	root.FS = hostfs.NewOverlayVFS(root.FS, map[string]string{
 		// The fixture VFS uses forward-slash paths on every platform.
 		tspath.ResolvePath(root.Dir, "tsconfig.callbacks.json"): `{"extends":"./tsconfig.json","compilerOptions":{"allowJs":true}}`,
 	})

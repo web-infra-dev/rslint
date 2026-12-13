@@ -7,7 +7,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 // Source is one observed .gitignore in physical repository coordinates.
@@ -63,7 +63,7 @@ func (reader *Reader) hasMarker(directory string) bool {
 	if !ok {
 		marker := tspath.CombinePaths(directory, ".git")
 		load = sync.OnceValue(func() bool {
-			return utils.VFSDirectoryExists(reader.fs, marker) || utils.VFSFileExists(reader.fs, marker)
+			return hostfs.VFSDirectoryExists(reader.fs, marker) || hostfs.VFSFileExists(reader.fs, marker)
 		})
 		reader.markers[id] = load
 	}
@@ -228,8 +228,8 @@ func DirectoryPathID(directory string, useCaseSensitive bool) tspath.PathKey {
 	if directory != "/" && (len(directory) != 3 || directory[1] != ':') {
 		directory = strings.TrimSuffix(directory, "/")
 	}
-	normalized := utils.NormalizeAbsoluteDrive(directory)
-	cs := utils.CaseSensitivityFromBool(useCaseSensitive)
+	normalized := hostfs.NormalizeAbsoluteDrive(directory)
+	cs := hostfs.CaseSensitivityFromBool(useCaseSensitive)
 	if rooted, ok := tspath.TryRootedPathFromAbsolute(normalized); ok {
 		return cs.PathKey(rooted)
 	}

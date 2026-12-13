@@ -11,7 +11,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/rules"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 // Exercise every catalog rule, including deferred edits, on compiler recovery
@@ -34,9 +34,9 @@ function unreachableForOf() { for (const value of (() => { throw 1; })()) { cons
 `
 	root := fixtures.GetRootDir()
 	fileName := tspath.ResolvePath(root.Dir, "compiler-compatibility.tsx")
-	fs := utils.NewOverlayVFS(root.FS, map[string]string{fileName: code})
-	host := utils.CreateCompilerHost(root.Dir, fs)
-	compilerProgram, err := utils.CreateProgram(true, fs, root.Dir, "tsconfig.json", host)
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{fileName: code})
+	host := hostfs.CreateCompilerHost(root.Dir, fs)
+	compilerProgram, err := hostfs.CreateProgram(true, fs, root.Dir, "tsconfig.json", host)
 	if err != nil {
 		t.Fatal(err)
 	}

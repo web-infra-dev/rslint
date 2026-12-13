@@ -7,6 +7,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
 func buildUseUnknownMessageBase(method string) string {
@@ -61,7 +62,7 @@ var UseUnknownInCatchCallbackVariableRule = rule.CreateRule(rule.Rule{
 	Schema:           rule.EmptyArraySchema,
 	RequiresTypeInfo: true,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		var evaluator *utils.StaticStringEvaluator
+		var evaluator *staticeval.StaticStringEvaluator
 		var collectFlaggedNodes func(node *ast.Node) []*ast.Node
 
 		isFlaggableHandlerType := func(t *checker.Type) bool {
@@ -130,7 +131,7 @@ var UseUnknownInCatchCallbackVariableRule = rule.CreateRule(rule.Rule{
 				propertyName, found := utils.AccessExpressionStaticName(callee)
 				if !found {
 					if evaluator == nil {
-						evaluator = utils.NewStaticStringEvaluatorWithCallEscapes(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
+						evaluator = staticeval.NewStaticStringEvaluatorWithCallEscapes(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
 						evaluator.GlobalAccess = ctx.Globals.Access
 					}
 					propertyName, found = evaluator.EvalAccessExpressionName(callee)

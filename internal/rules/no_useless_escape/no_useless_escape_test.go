@@ -14,6 +14,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/regexputil"
 )
 
 func TestNoUselessEscapeRule(t *testing.T) {
@@ -1836,6 +1837,6 @@ func TestPreScanClass(t *testing.T) {
 	}
 }
 
-func parseFlagsFromStr(s string) utils.RegexFlags {
-	return utils.ParseRegexFlags(s)
+func parseFlagsFromStr(s string) regexputil.RegexFlags {
+	return regexputil.ParseRegexFlags(s)
 }

@@ -14,7 +14,7 @@ import (
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 // TestNoTestReturnStatementExtras covers Rstest call shapes, API provenance and
@@ -192,10 +192,10 @@ func BenchmarkNoTestReturnStatementSharedCallback(b *testing.B) {
 				fmt.Fprintf(&code, "test('case %d', callback);\n", index)
 			}
 			fileName := tspath.ResolvePath(root.Dir, fmt.Sprintf("no-test-return-statement-bench-%d.ts", registrations))
-			fs := utils.NewOverlayVFS(root.FS, map[string]string{fileName: code.String()})
+			fs := hostfs.NewOverlayVFS(root.FS, map[string]string{fileName: code.String()})
 			program, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
 				RootFileNames:   []string{fileName},
-				Host:            utils.CreateCompilerHost(root.Dir, fs),
+				Host:            hostfs.CreateCompilerHost(root.Dir, fs),
 				CompilerOptions: &core.CompilerOptions{Module: core.ModuleKindESNext},
 				SingleThreaded:  true,
 			})

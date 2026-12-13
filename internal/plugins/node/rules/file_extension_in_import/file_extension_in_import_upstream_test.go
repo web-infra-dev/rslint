@@ -8,7 +8,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/testutil/txtarfs"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func extensionRoot(t *testing.T, archives ...string) rule_tester.Root {
@@ -30,7 +30,7 @@ func extensionRoot(t *testing.T, archives ...string) rule_tester.Root {
 			files[tspath.ResolvePath(directory, name)] = string(data)
 		}
 	}
-	return rule_tester.Root{Dir: directory, FS: utils.NewOverlayVFS(base.FS, files)}
+	return rule_tester.Root{Dir: directory, FS: hostfs.NewOverlayVFS(base.FS, files)}
 }
 
 // All 62 upstream cases and six documentation examples from eslint-plugin-n v18.3.0.

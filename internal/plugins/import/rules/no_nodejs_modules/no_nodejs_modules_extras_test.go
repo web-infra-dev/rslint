@@ -9,7 +9,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/import/rules/no_nodejs_modules"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/testutil/txtarfs"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestNoNodejsModulesResolution(t *testing.T) {
@@ -28,7 +28,7 @@ func TestNoNodejsModulesResolution(t *testing.T) {
 		}
 		files[tspath.ResolvePath(root.Dir, name)] = string(data)
 	}
-	root.FS = utils.NewOverlayVFS(root.FS, files)
+	root.FS = hostfs.NewOverlayVFS(root.FS, files)
 	for _, resolver := range []string{"node", "typescript"} {
 		t.Run(resolver, func(t *testing.T) {
 			settings := map[string]any{"import/core-modules": []any{"virtual"}, "import/resolver": resolver}

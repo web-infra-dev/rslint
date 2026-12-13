@@ -10,6 +10,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	shared "github.com/web-infra-dev/rslint/internal/utils/test_framework/rules/valid_expect_with_promise"
+	"github.com/web-infra-dev/rslint/internal/utils/typeutil"
 )
 
 var ValidExpectWithPromiseRule = rule.Rule{
@@ -20,7 +21,7 @@ var ValidExpectWithPromiseRule = rule.Rule{
 		checkThenables := shared.ParseOptions(options).CheckThenables
 		analysis := rstestUtils.GetRstestCallAnalysis(ctx)
 		isPromise := func(node *ast.Node, typ *checker.Type) bool {
-			return utils.IsPromiseLike(ctx.Program(), ctx.TypeChecker, typ) ||
+			return typeutil.IsPromiseLike(ctx.Program(), ctx.TypeChecker, typ) ||
 				(checkThenables && shared.IsStrictThenable(ctx.TypeChecker, node, typ))
 		}
 		return rule.RuleListeners{ast.KindCallExpression: func(node *ast.Node) {

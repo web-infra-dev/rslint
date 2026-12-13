@@ -8,12 +8,13 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/typeutil"
 )
 
 // ReadonlynessOptions mirrors the options shared by typescript-eslint rules
 // that ask whether a TypeScript type is deeply readonly.
 type ReadonlynessOptions struct {
-	Allow                  []utils.TypeOrValueSpecifier
+	Allow                  []typeutil.TypeOrValueSpecifier
 	TreatMethodsAsReadonly bool
 }
 
@@ -123,7 +124,7 @@ func IsTypeReadonly(
 
 func isAllowedReadonlyType(
 	t *checker.Type,
-	allow []utils.TypeOrValueSpecifier,
+	allow []typeutil.TypeOrValueSpecifier,
 	sourceProgram *program.Program,
 ) bool {
 	// Upstream checks alias names before provenance-aware specifier matching.
@@ -139,7 +140,7 @@ func isAllowedReadonlyType(
 			}
 		}
 	}
-	return utils.TypeMatchesSomeSpecifier(t, allow, nil, sourceProgram)
+	return typeutil.TypeMatchesSomeSpecifier(t, allow, nil, sourceProgram)
 }
 
 func isRootObjectReadonly(

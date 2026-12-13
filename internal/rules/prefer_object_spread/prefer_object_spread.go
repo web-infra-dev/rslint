@@ -7,6 +7,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
 func buildUseSpreadMessage() rule.RuleMessage {
@@ -123,7 +124,7 @@ type symbolWrite struct {
 // on some branches still counts for everything after it.
 type objectTracker struct {
 	ctx            rule.RuleContext
-	evaluator      *utils.StaticStringEvaluator
+	evaluator      *staticeval.StaticStringEvaluator
 	globals        *globalWrites
 	writesComputed bool
 	symbolWrites   map[*ast.Symbol][]symbolWrite
@@ -361,7 +362,7 @@ func memberOf(value trackedValue, name string) trackedValue {
 // computed member access. Computed names go through the full static string
 // evaluator, so folded forms like `Object["as" + "sign"]` resolve — mirroring
 // ESLint's ReferenceTracker, which resolves member names via getStaticValue.
-func memberAccessName(node *ast.Node, evaluator *utils.StaticStringEvaluator) (string, bool) {
+func memberAccessName(node *ast.Node, evaluator *staticeval.StaticStringEvaluator) (string, bool) {
 	switch node.Kind {
 	case ast.KindPropertyAccessExpression:
 		name := node.AsPropertyAccessExpression().Name()
@@ -378,7 +379,7 @@ func memberAccessName(node *ast.Node, evaluator *utils.StaticStringEvaluator) (s
 // — an identifier (`{assign}`), a string literal (`{"assign": a}`), or a
 // computed name whose expression statically evaluates (`{["as" + "sign"]:
 // a}`). Mirrors ESLint's getPropertyName over destructuring patterns.
-func bindingPropertyName(propertyName *ast.Node, evaluator *utils.StaticStringEvaluator) (string, bool) {
+func bindingPropertyName(propertyName *ast.Node, evaluator *staticeval.StaticStringEvaluator) (string, bool) {
 	if propertyName == nil {
 		return "", false
 	}
@@ -736,7 +737,7 @@ var PreferObjectSpreadRule = rule.Rule{
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		tracker := &objectTracker{
 			ctx:       ctx,
-			evaluator: utils.NewStaticStringEvaluatorWithSourceFile(ctx.TypeChecker, ctx.SourceFile),
+			evaluator: staticeval.NewStaticStringEvaluatorWithSourceFile(ctx.TypeChecker, ctx.SourceFile),
 			globals:   &globalWrites{sourceFile: ctx.SourceFile},
 		}
 		return rule.RuleListeners{

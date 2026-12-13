@@ -21,7 +21,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/testutil/txtarfs"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 	"github.com/web-infra-dev/rslint/internal/utils/moduleresolver"
 	"github.com/web-infra-dev/rslint/internal/utils/modules"
 )
@@ -103,8 +103,8 @@ func TestResolverCachePreservesRecursiveErrorIdentity(t *testing.T) {
 
 func programForResolutionFS(t testing.TB, files map[string]string, fileName string, base vfs.FS) *program.Program {
 	t.Helper()
-	fs := utils.NewOverlayVFS(bundled.WrapFS(base), maps.Clone(files))
-	host := utils.CreateCompilerHost(tspath.GetDirectoryPath(fileName), fs)
+	fs := hostfs.NewOverlayVFS(bundled.WrapFS(base), maps.Clone(files))
+	host := hostfs.CreateCompilerHost(tspath.GetDirectoryPath(fileName), fs)
 	p, err := program.NewFromRoots(program.RootOptions{
 		Host: host, CompilerOptions: &core.CompilerOptions{AllowJs: core.TSTrue},
 		RootFileNames: []string{fileName}, SingleThreaded: true,
@@ -314,8 +314,8 @@ func TestPathAliasRequestContext(t *testing.T) {
 		files[tspath.ResolvePath(root, name)] = string(data)
 	}
 	create := func() *program.Program {
-		fs := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), files)
-		raw, err := utils.CreateProgram(true, fs, root, "tsconfig.json", utils.CreateCompilerHost(root, fs))
+		fs := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), files)
+		raw, err := hostfs.CreateProgram(true, fs, root, "tsconfig.json", hostfs.CreateCompilerHost(root, fs))
 		if err != nil {
 			t.Fatal(err)
 		}

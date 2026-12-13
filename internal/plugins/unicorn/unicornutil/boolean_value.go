@@ -5,13 +5,14 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
 // BooleanAnalyzer proves primitive boolean values using source syntax and, if
 // available, type information. It is used serially for one linted file.
 type BooleanAnalyzer struct {
 	ctx       *rule.RuleContext
-	evaluator *utils.StaticStringEvaluator
+	evaluator *staticeval.StaticStringEvaluator
 	completed map[*ast.Node]bool
 }
 
@@ -19,9 +20,9 @@ func NewBooleanAnalyzer(ctx *rule.RuleContext) *BooleanAnalyzer {
 	return &BooleanAnalyzer{ctx: ctx}
 }
 
-func (a *BooleanAnalyzer) StaticEvaluator() *utils.StaticStringEvaluator {
+func (a *BooleanAnalyzer) StaticEvaluator() *staticeval.StaticStringEvaluator {
 	if a.evaluator == nil {
-		a.evaluator = utils.NewStaticStringEvaluatorWithReferenceResolver(a.ctx.TypeChecker, a.ctx.SourceFile, a.ctx.Refs)
+		a.evaluator = staticeval.NewStaticStringEvaluatorWithReferenceResolver(a.ctx.TypeChecker, a.ctx.SourceFile, a.ctx.Refs)
 	}
 	return a.evaluator
 }

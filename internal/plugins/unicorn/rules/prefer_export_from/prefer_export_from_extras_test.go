@@ -14,7 +14,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestPreferExportFromExtras(t *testing.T) {
@@ -30,7 +30,7 @@ func TestPreferExportFromExtras(t *testing.T) {
 		isolatedConfig             = "tsconfig.isolated.json"
 		enumCopy                   = "import {React, Frag, Choice} from './ui';\nimport './after.js';\nexport {Frag};\nexport function view(React: unknown) { return <box />; }\nexport enum Copy { A = Choice.A }"
 	)
-	root.FS = utils.NewOverlayVFS(root.FS, map[string]string{
+	root.FS = hostfs.NewOverlayVFS(root.FS, map[string]string{
 		tspath.ResolvePath(root.Dir, isolatedConfig):             `{"compilerOptions":{"module":"esnext","jsx":"preserve","isolatedModules":true,"target":"esnext","noLib":true}}`,
 		tspath.ResolvePath(root.Dir, unusedConfig):               `{"compilerOptions":{"module":"esnext","jsx":"preserve","noUnusedLocals":true,"target":"esnext","noLib":true}}`,
 		tspath.ResolvePath(root.Dir, verbatimConfig):             `{"compilerOptions":{"module":"esnext","jsx":"preserve","verbatimModuleSyntax":true}}`,
@@ -925,13 +925,13 @@ func TestPreferExportFromJSDocNoUnusedLocals(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			rootDir := "/virtual-prefer-export-from-tsgo"
 			buildProg := func(src string) (*program.Program, []*ast.Diagnostic, *ast.SourceFile) {
-				fs := utils.NewOverlayVFS(osvfs.FS(), map[string]string{
+				fs := hostfs.NewOverlayVFS(osvfs.FS(), map[string]string{
 					tspath.ResolvePath(rootDir, "tsconfig.json"): tsconfig,
 					tspath.ResolvePath(rootDir, "model.js"):      modelCode,
 					tspath.ResolvePath(rootDir, "case.js"):       src,
 				})
-				host := utils.CreateCompilerHost(rootDir, fs)
-				raw, err := utils.CreateProgram(true, fs, rootDir, "tsconfig.json", host)
+				host := hostfs.CreateCompilerHost(rootDir, fs)
+				raw, err := hostfs.CreateProgram(true, fs, rootDir, "tsconfig.json", host)
 				if err != nil {
 					t.Fatalf("CreateProgram: %v", err)
 				}
@@ -1039,10 +1039,10 @@ func TestPreferExportFromSyntaxOnlyReactSettings(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			rootDir := "/virtual-prefer-export-from-syntax-only"
 			fileName := tspath.ResolvePath(rootDir, "app.tsx")
-			fs := utils.NewOverlayVFS(osvfs.FS(), map[string]string{fileName: tc.code})
+			fs := hostfs.NewOverlayVFS(osvfs.FS(), map[string]string{fileName: tc.code})
 			prog, err := program.NewFromRoots(program.RootOptions{
 				RootFileNames:   []string{fileName},
-				Host:            utils.CreateCompilerHost(rootDir, fs),
+				Host:            hostfs.CreateCompilerHost(rootDir, fs),
 				CompilerOptions: program.SourceOnlyCompilerOptions(),
 				SingleThreaded:  true,
 			})

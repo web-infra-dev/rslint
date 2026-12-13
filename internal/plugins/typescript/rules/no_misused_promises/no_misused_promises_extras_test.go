@@ -14,7 +14,7 @@ import (
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestNoMisusedPromisesArgumentTypes(t *testing.T) {
@@ -173,9 +173,9 @@ func prepareNoMisusedPromisesLintPlan(tb testing.TB, fileName string, code strin
 	tb.Helper()
 	root := fixtures.GetRootDir()
 	filePath := tspath.ResolvePath(root.Dir, fileName)
-	fs := utils.NewOverlayVFS(root.FS, map[string]string{filePath: code})
-	host := utils.CreateCompilerHost(root.Dir, fs)
-	program, err := utils.CreateProgram(true, fs, root.Dir, "tsconfig.json", host)
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{filePath: code})
+	host := hostfs.CreateCompilerHost(root.Dir, fs)
+	program, err := hostfs.CreateProgram(true, fs, root.Dir, "tsconfig.json", host)
 	if err != nil {
 		tb.Fatal(err)
 	}

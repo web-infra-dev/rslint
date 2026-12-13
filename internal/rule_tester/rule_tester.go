@@ -15,6 +15,7 @@ import (
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 	"gotest.tools/v3/assert"
 )
 
@@ -161,12 +162,12 @@ func resolveTestCaseLanguageOptions(t *testing.T, languageOptions rule.LanguageO
 // always parsing the case's overlaid virtual file directly from overlay.
 type ruleTesterHost struct {
 	compiler.CompilerHost
-	overlay *utils.OverlayVFS
+	overlay *hostfs.OverlayVFS
 	base    compiler.CompilerHost
 }
 
 func (h *ruleTesterHost) GetCurrentDirectory() tspath.RootedDirectoryPath {
-	return utils.HostCurrentDirectory(h.CompilerHost)
+	return hostfs.HostCurrentDirectory(h.CompilerHost)
 }
 
 func (h *ruleTesterHost) GetSourceFile(opts ast.SourceFileParseOptions) *ast.SourceFile {
@@ -190,8 +191,8 @@ func RunRuleTester(root Root, tsconfigPath string, t *testing.T, r *rule.Rule, v
 
 	var baseHost compiler.CompilerHost
 	if root.FS != nil {
-		if parseCache := utils.NewParseCache(); parseCache != nil {
-			baseHost = utils.WithParseCache(utils.CreateCompilerHost(root.Dir, root.FS), parseCache)
+		if parseCache := hostfs.NewParseCache(); parseCache != nil {
+			baseHost = hostfs.WithParseCache(hostfs.CreateCompilerHost(root.Dir, root.FS), parseCache)
 		}
 	}
 
@@ -203,9 +204,9 @@ func RunRuleTester(root Root, tsconfigPath string, t *testing.T, r *rule.Rule, v
 		var diagnosticsMu sync.Mutex
 		diagnostics := make([]rule.RuleDiagnostic, 0, 3)
 
-		fs := utils.NewOverlayVFS(root.FS, map[string]string{tspath.ResolvePath(root.Dir, fileName): code})
-		host := utils.CreateCompilerHost(root.Dir, fs)
-		if overlayFS, ok := fs.(*utils.OverlayVFS); ok && baseHost != nil {
+		fs := hostfs.NewOverlayVFS(root.FS, map[string]string{tspath.ResolvePath(root.Dir, fileName): code})
+		host := hostfs.CreateCompilerHost(root.Dir, fs)
+		if overlayFS, ok := fs.(*hostfs.OverlayVFS); ok && baseHost != nil {
 			host = &ruleTesterHost{
 				CompilerHost: host,
 				overlay:      overlayFS,
@@ -218,7 +219,7 @@ func RunRuleTester(root Root, tsconfigPath string, t *testing.T, r *rule.Rule, v
 			tsconfigPath = tsconfigPathOverride
 		}
 
-		program, err := utils.CreateProgram(true, fs, root.Dir, tsconfigPath, host)
+		program, err := hostfs.CreateProgram(true, fs, root.Dir, tsconfigPath, host)
 		assert.NilError(t, err, "couldn't create program. code: "+code)
 
 		resolvedFileName, _ := tspath.TryRootedFilePathFromAbsolute(tspath.ResolvePath(root.Dir, fileName))

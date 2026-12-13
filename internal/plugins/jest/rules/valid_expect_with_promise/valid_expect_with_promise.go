@@ -4,8 +4,8 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	jestUtils "github.com/web-infra-dev/rslint/internal/plugins/jest/utils"
 	"github.com/web-infra-dev/rslint/internal/rule"
-	"github.com/web-infra-dev/rslint/internal/utils"
 	shared "github.com/web-infra-dev/rslint/internal/utils/test_framework/rules/valid_expect_with_promise"
+	"github.com/web-infra-dev/rslint/internal/utils/typeutil"
 )
 
 var ValidExpectWithPromiseRule = rule.Rule{
@@ -33,7 +33,7 @@ var ValidExpectWithPromiseRule = rule.Rule{
 				typ := ctx.TypeChecker.GetTypeAtLocation(subject)
 				// Unlike utils.IsPromiseLike, constructors of Promise subclasses
 				// also count, since their declared type extends Promise.
-				promise = utils.IsBuiltinSymbolLike(ctx.Program(), ctx.TypeChecker, typ, "Promise") ||
+				promise = typeutil.IsBuiltinSymbolLike(ctx.Program(), ctx.TypeChecker, typ, "Promise") ||
 					(checkThenables && shared.IsStrictThenable(ctx.TypeChecker, subject, typ))
 			}
 

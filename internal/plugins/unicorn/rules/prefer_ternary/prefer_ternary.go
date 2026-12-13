@@ -15,6 +15,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
 const (
@@ -52,7 +53,7 @@ var PreferTernaryRule = rule.Rule{
 		// Upstream evaluates property keys without scope. Keep the comparison
 		// literal-only even when a TypeChecker is available: local constants
 		// must not make `x[key]` equivalent to `x.bar`.
-		staticStrings := utils.NewStaticStringEvaluatorWithoutScope()
+		staticStrings := staticeval.NewStaticStringEvaluatorWithoutScope()
 
 		return rule.RuleListeners{
 			ast.KindIfStatement: func(node *ast.Node) {
@@ -67,7 +68,7 @@ var PreferTernaryRule = rule.Rule{
 
 // checkIfStatement dispatches to the simple-return/assignment branch when the
 // if has an else, otherwise to the let-then-if branch.
-func checkIfStatement(ctx rule.RuleContext, node *ast.Node, isOnlySingleLine bool, staticStrings *utils.StaticStringEvaluator) {
+func checkIfStatement(ctx rule.RuleContext, node *ast.Node, isOnlySingleLine bool, staticStrings *staticeval.StaticStringEvaluator) {
 	ifStmt := node.AsIfStatement()
 
 	if ifStmt.ElseStatement == nil {
@@ -234,7 +235,7 @@ func isMergeableReturnStatement(consequent, alternate *ast.Node) bool {
 // evaluator so that `(x)['b' + 'ar']` matches `x.bar` (the literal-only
 // `AccessExpressionStaticName` used by IsSameReference cannot fold string
 // concatenation).
-func isMergeableAssignmentExpression(consequent, alternate *ast.Node, staticStrings *utils.StaticStringEvaluator) bool {
+func isMergeableAssignmentExpression(consequent, alternate *ast.Node, staticStrings *staticeval.StaticStringEvaluator) bool {
 	if consequent.Kind != ast.KindBinaryExpression || alternate.Kind != ast.KindBinaryExpression {
 		return false
 	}
@@ -276,7 +277,7 @@ func isMergeableAssignmentExpression(consequent, alternate *ast.Node, staticStri
 // that e.g. (x)['b' + 'ar'] and x.bar are considered the same reference. The
 // fallback to utils.IsSameReference handles literal-only computed keys and
 // structural comparison for non-access nodes.
-func isSameAssignmentTarget(staticStrings *utils.StaticStringEvaluator, left, right *ast.Node) bool {
+func isSameAssignmentTarget(staticStrings *staticeval.StaticStringEvaluator, left, right *ast.Node) bool {
 	if left == nil || right == nil {
 		return false
 	}
@@ -343,7 +344,7 @@ func isSamePrivateAccessTarget(left, right *ast.Node) bool {
 // evaluating a computed argument through the static evaluator so that
 // `x['b' + 'ar']` and `x.bar` produce the same name. Mirrors upstream's
 // `astUtils.getStaticPropertyName` but with broader computed-key support.
-func staticAccessName(staticStrings *utils.StaticStringEvaluator, node *ast.Node) (string, bool) {
+func staticAccessName(staticStrings *staticeval.StaticStringEvaluator, node *ast.Node) (string, bool) {
 	if staticStrings == nil || node == nil {
 		return "", false
 	}
@@ -893,7 +894,7 @@ type mergeResult struct {
 // buildMerge walks the two bodies, descending into ReturnStatement and
 // AssignmentExpression one level, exactly as upstream's `merge` function does.
 // The boolean returned is false when the pair is not mergeable.
-func buildMerge(ctx rule.RuleContext, consequent, alternate *ast.Node, staticStrings *utils.StaticStringEvaluator) (mergeResult, bool) {
+func buildMerge(ctx rule.RuleContext, consequent, alternate *ast.Node, staticStrings *staticeval.StaticStringEvaluator) (mergeResult, bool) {
 	if consequent == nil || alternate == nil || consequent.Kind != alternate.Kind {
 		return mergeResult{}, false
 	}

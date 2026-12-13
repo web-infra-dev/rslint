@@ -18,6 +18,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/testutil"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 	"gotest.tools/v3/assert"
 )
 
@@ -99,7 +100,7 @@ func TestUnicodeBomFastPathDefersToOverlay(t *testing.T) {
 
 	const source = "var a = 123;\n"
 	filePath := writeFixture(t, source)
-	fs := utils.NewOverlayVFS(
+	fs := hostfs.NewOverlayVFS(
 		bundled.WrapFS(cachedvfs.From(osvfs.FS())),
 		map[string]string{filePath: utils.BOM + source},
 	)
@@ -172,8 +173,8 @@ func lintOnDisk(t *testing.T, filePath string) []rule.RuleDiagnostic {
 func lintFile(t *testing.T, filePath string, fs vfs.FS) []rule.RuleDiagnostic {
 	t.Helper()
 
-	host := utils.CreateCompilerHost(filepath.Dir(filePath), fs)
-	program, err := utils.CreateProgramFromOptionsLenient(true, &core.CompilerOptions{
+	host := hostfs.CreateCompilerHost(filepath.Dir(filePath), fs)
+	program, err := hostfs.CreateProgramFromOptionsLenient(true, &core.CompilerOptions{
 		Module:       core.ModuleKindESNext,
 		SkipLibCheck: core.TSTrue,
 		Target:       core.ScriptTargetESNext,

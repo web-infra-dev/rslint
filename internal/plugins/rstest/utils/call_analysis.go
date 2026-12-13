@@ -5,6 +5,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	internalUtils "github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/scope"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 	testFramework "github.com/web-infra-dev/rslint/internal/utils/test_framework"
 )
 
@@ -53,7 +54,7 @@ type RstestCallAnalysis struct {
 	safeMatcherChecks           []safeExpectMatcherCheck
 	shallowCopyKilledProps      map[*ast.Symbol]map[string]bool
 	stmtIndices                 map[*ast.Node]map[*ast.Node]int
-	staticStrings               *internalUtils.StaticStringEvaluator
+	staticStrings               *staticeval.StaticStringEvaluator
 	hasImportMetaRstestWrites   bool
 	// functions indexes named function declarations by name so a callback
 	// passed by an identifier the checker could not resolve still has a
@@ -259,16 +260,16 @@ func (analysis *RstestCallAnalysis) HasCustomEqualityTesters() bool {
 	return analysis.hasCustomEqualityTesters
 }
 
-func (analysis *RstestCallAnalysis) staticStringEvaluator() *internalUtils.StaticStringEvaluator {
+func (analysis *RstestCallAnalysis) staticStringEvaluator() *staticeval.StaticStringEvaluator {
 	if analysis.staticStrings == nil {
 		// Avoid passing a typed-nil `*rule.RefStore` into the interface
 		// parameter, which would disable StaticStringEvaluator's nil-resolver
 		// fallbacks when ctx.Refs is nil.
-		var refResolver internalUtils.StaticReferenceResolver
+		var refResolver staticeval.StaticReferenceResolver
 		if analysis.ctx.Refs != nil {
 			refResolver = analysis.ctx.Refs
 		}
-		analysis.staticStrings = internalUtils.NewStaticStringEvaluatorWithCallEscapes(
+		analysis.staticStrings = staticeval.NewStaticStringEvaluatorWithCallEscapes(
 			analysis.ctx.TypeChecker,
 			analysis.ctx.SourceFile,
 			refResolver,

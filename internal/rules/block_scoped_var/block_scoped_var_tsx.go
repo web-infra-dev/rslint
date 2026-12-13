@@ -6,6 +6,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
+	"github.com/web-infra-dev/rslint/internal/utils/typeutil"
 )
 
 // blockScopedVarReferenceMeaning mirrors RefStore's declaration-space model.
@@ -280,7 +281,7 @@ func (state *blockScopedVarState) implicitTypeGlobalGroups() map[string]*varGrou
 	activeTypeGlobals := make(map[string]bool)
 	sourceProgram := state.ctx.Program()
 	if sourceProgram != nil && state.ctx.TypeChecker != nil {
-		utils.AddDefaultLibraryTypeGlobalNames(activeTypeGlobals, sourceProgram, state.ctx.TypeChecker)
+		typeutil.AddDefaultLibraryTypeGlobalNames(activeTypeGlobals, sourceProgram, state.ctx.TypeChecker)
 	}
 	// Without a Program, or when noLib + ESNext omits default library files from
 	// the checker, fall back to tsgo's bundled esnext type-global catalog.
@@ -320,7 +321,7 @@ func (state *blockScopedVarState) implicitTypeGlobalGroups() map[string]*varGrou
 
 func (state *blockScopedVarState) isDefaultLibrarySymbol(symbol *ast.Symbol) bool {
 	sourceProgram := state.ctx.Program()
-	return sourceProgram != nil && utils.IsSymbolFromDefaultLibrary(sourceProgram, symbol)
+	return sourceProgram != nil && typeutil.IsSymbolFromDefaultLibrary(sourceProgram, symbol)
 }
 
 // mergedGroupForTypeTarget joins TypeScript's local/export symbol pair without

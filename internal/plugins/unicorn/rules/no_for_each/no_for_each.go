@@ -11,6 +11,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/scope"
 	"github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
 const (
@@ -41,7 +42,7 @@ var NoForEachRule = rule.Rule{
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
 		var calls []unicornutil.DotMethodCall
-		staticEvaluator := utils.NewStaticStringEvaluatorWithReferenceResolver(
+		staticEvaluator := staticeval.NewStaticStringEvaluatorWithReferenceResolver(
 			ctx.TypeChecker,
 			ctx.SourceFile,
 			ctx.Refs,

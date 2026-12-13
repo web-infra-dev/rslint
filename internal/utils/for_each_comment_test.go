@@ -1,4 +1,4 @@
-package utils
+package utils_test
 
 import (
 	"os"
@@ -16,6 +16,8 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/cachedvfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
+	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 // ForEachComment now reuses one *ast.NodeFactory across every token of a file
@@ -39,8 +41,8 @@ func TestForEachComment_ReuseFactoryReportsAllCommentsPerToken(t *testing.T) {
 		t.Fatal(err)
 	}
 	fs := bundled.WrapFS(cachedvfs.From(osvfs.FS()))
-	host := CreateCompilerHost(tmpDir, fs)
-	prog, err := CreateProgramFromOptions(true, &core.CompilerOptions{}, []string{file}, host)
+	host := hostfs.CreateCompilerHost(tmpDir, fs)
+	prog, err := hostfs.CreateProgramFromOptions(true, &core.CompilerOptions{}, []string{file}, host)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -59,7 +61,7 @@ func TestForEachComment_ReuseFactoryReportsAllCommentsPerToken(t *testing.T) {
 		line bool
 	}
 	var got []cmt
-	ForEachComment(sf.AsNode(), func(c *ast.CommentRange) {
+	utils.ForEachComment(sf.AsNode(), func(c *ast.CommentRange) {
 		got = append(got, cmt{
 			text: src[c.Pos():c.End()],
 			line: c.Kind == ast.KindSingleLineCommentTrivia,
@@ -117,7 +119,7 @@ func TestForEachComment_CommentOnlySourceFile(t *testing.T) {
 			}, test.source, core.ScriptKindTS)
 
 			var got []string
-			ForEachComment(sourceFile.AsNode(), func(comment *ast.CommentRange) {
+			utils.ForEachComment(sourceFile.AsNode(), func(comment *ast.CommentRange) {
 				got = append(got, test.source[comment.Pos():comment.End()])
 			}, sourceFile)
 			if !reflect.DeepEqual(got, test.want) {
@@ -136,8 +138,8 @@ func TestHasCommentInSpan(t *testing.T) {
 		t.Fatal(err)
 	}
 	fs := bundled.WrapFS(cachedvfs.From(osvfs.FS()))
-	host := CreateCompilerHost(tmpDir, fs)
-	prog, err := CreateProgramFromOptions(true, &core.CompilerOptions{}, []string{file}, host)
+	host := hostfs.CreateCompilerHost(tmpDir, fs)
+	prog, err := hostfs.CreateProgramFromOptions(true, &core.CompilerOptions{}, []string{file}, host)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -150,7 +152,7 @@ func TestHasCommentInSpan(t *testing.T) {
 	// (what ctx.Comments.All() returns in production) rather than the source file
 	// itself — mirrors how linter.go builds it once per file.
 	var comments []*ast.CommentRange
-	ForEachComment(sf.AsNode(), func(comment *ast.CommentRange) {
+	utils.ForEachComment(sf.AsNode(), func(comment *ast.CommentRange) {
 		comments = append(comments, comment)
 	}, sf)
 	sort.Slice(comments, func(i, j int) bool { return comments[i].Pos() < comments[j].Pos() })
@@ -160,36 +162,36 @@ func TestHasCommentInSpan(t *testing.T) {
 
 	commentGapStart := strings.Index(src, "1")
 	commentGapEnd := strings.Index(src, "+")
-	commentsInGap := CommentsInSpan(comments, commentGapStart, commentGapEnd)
+	commentsInGap := utils.CommentsInSpan(comments, commentGapStart, commentGapEnd)
 	if len(commentsInGap) != 1 || src[commentsInGap[0].Pos():commentsInGap[0].End()] != "/* real */" {
 		t.Fatalf("CommentsInSpan returned %#v, want the real block comment", commentsInGap)
 	}
-	if !HasCommentInSpan(comments, commentGapStart, commentGapEnd) {
+	if !utils.HasCommentInSpan(comments, commentGapStart, commentGapEnd) {
 		t.Fatal("expected real block comment in numeric-expression gap")
 	}
-	if got := CommentsInSpan(comments, commentsInGap[0].Pos()+1, commentsInGap[0].End()); len(got) != 1 {
+	if got := utils.CommentsInSpan(comments, commentsInGap[0].Pos()+1, commentsInGap[0].End()); len(got) != 1 {
 		t.Fatalf("span beginning inside a comment returned %d comments, want 1", len(got))
 	}
-	if got := CommentsInSpan(comments, commentsInGap[0].Pos()-1, commentsInGap[0].Pos()); len(got) != 0 {
+	if got := utils.CommentsInSpan(comments, commentsInGap[0].Pos()-1, commentsInGap[0].Pos()); len(got) != 0 {
 		t.Fatalf("span ending at a comment returned %d comments, want 0", len(got))
 	}
-	if got := CommentsInSpan(comments, commentsInGap[0].End(), commentsInGap[0].End()+1); len(got) != 0 {
+	if got := utils.CommentsInSpan(comments, commentsInGap[0].End(), commentsInGap[0].End()+1); len(got) != 0 {
 		t.Fatalf("span starting after a comment returned %d comments, want 0", len(got))
 	}
 
 	stringStart := strings.Index(src, `"/*`)
 	stringEnd := strings.Index(src, `*/"`) + len(`*/"`)
-	if got := CommentsInSpan(comments, stringStart, stringEnd); len(got) != 0 {
+	if got := utils.CommentsInSpan(comments, stringStart, stringEnd); len(got) != 0 {
 		t.Fatalf("string literal comment markers returned %d comments, want 0", len(got))
 	}
-	if HasCommentInSpan(comments, stringStart, stringEnd) {
+	if utils.HasCommentInSpan(comments, stringStart, stringEnd) {
 		t.Fatal("string literal comment markers must not count as comments")
 	}
 
-	if got := CommentsInSpan(comments, commentGapStart, commentGapStart); got != nil {
+	if got := utils.CommentsInSpan(comments, commentGapStart, commentGapStart); got != nil {
 		t.Fatalf("empty span returned comments: %#v", got)
 	}
-	if HasCommentInSpan(comments, commentGapStart, commentGapStart) {
+	if utils.HasCommentInSpan(comments, commentGapStart, commentGapStart) {
 		t.Fatal("empty span must not contain comments")
 	}
 }

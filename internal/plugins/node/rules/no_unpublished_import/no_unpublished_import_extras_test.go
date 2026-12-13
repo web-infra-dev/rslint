@@ -10,7 +10,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestNoUnpublishedImportExtras(t *testing.T) {
@@ -139,12 +139,12 @@ func TestNoUnpublishedImportProcessDirectory(t *testing.T) {
 	directory := tspath.ResolvePath(base.Dir, "process-directory")
 	fileName := tspath.ResolvePath(directory, "input.ts")
 	const code = "import '#missing';"
-	fs := utils.NewOverlayVFS(base.FS, map[string]string{
+	fs := hostfs.NewOverlayVFS(base.FS, map[string]string{
 		fileName: code,
 		tspath.ResolvePath(directory, "package.json"): `{}`,
 	})
 	p, err := program.NewFromRoots(program.RootOptions{
-		Host: utils.CreateCompilerHost(directory, fs), CompilerOptions: &core.CompilerOptions{},
+		Host: hostfs.CreateCompilerHost(directory, fs), CompilerOptions: &core.CompilerOptions{},
 		RootFileNames: []string{fileName}, SingleThreaded: true,
 	})
 	if err != nil {

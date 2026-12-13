@@ -29,7 +29,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/languages/js/estree"
 	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/testutil/txtarfs"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 type canonicalPathBaseFS struct {
@@ -105,11 +105,11 @@ func TestCanonicalPathVFS_UsesRequestHintBeforeBaseFilesystem(t *testing.T) {
 		FS:             base,
 		canonicalPaths: map[string]string{rslintconfig.ExactPathID("/lexical/a.ts"): "/physical/a.ts"},
 	}
-	if utils.HasCachedMetadata(fsys) {
+	if hostfs.HasCachedMetadata(fsys) {
 		t.Fatal("canonical hints do not cache file metadata")
 	}
-	fsys.FS = utils.CachedFS(base)
-	if !utils.HasCachedMetadata(fsys) {
+	fsys.FS = hostfs.CachedFS(base)
+	if !hostfs.HasCachedMetadata(fsys) {
 		t.Fatal("canonical hints must preserve the underlying metadata cache")
 	}
 	if got := fsys.Realpath("/lexical/a.ts"); got != "/physical/a.ts" {
@@ -125,21 +125,21 @@ func TestCanonicalPathVFSRefreshesMetadataAndPreservesHints(t *testing.T) {
 	path := tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(root, "a.ts"))
 	physical := tspath.ResolvePath(root, "physical.ts")
 	original := &canonicalPathVFS{
-		FS:             utils.NewCachedDiskFS(),
+		FS:             hostfs.NewCachedDiskFS(),
 		canonicalPaths: map[string]string{rslintconfig.ExactPathID(path.AsString()): physical},
 	}
 	if original.FileExists(path) {
 		t.Fatal("unexpected file before creation")
 	}
 	writeProgramTestFiles(t, root, map[string]string{"a.ts": "export {};"})
-	next := utils.NextSourceFS(original)
+	next := hostfs.NextSourceFS(original)
 	if !next.FileExists(path) || original.FileExists(path) {
 		t.Fatal("the new view must refresh metadata without changing the old view")
 	}
 	if got := next.Realpath(path.AsPath()); got.AsString() != physical {
 		t.Fatalf("new view lost canonical hint: got %q, want %q", got, physical)
 	}
-	utils.InvalidateSourceFS(original, false)
+	hostfs.InvalidateSourceFS(original, false)
 	if !original.FileExists(path) {
 		t.Fatal("explicit invalidation did not reach the underlying disk cache")
 	}

@@ -13,6 +13,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/config"
 	"github.com/web-infra-dev/rslint/internal/config/target"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 // WithFrozenIO keeps Program filenames in their authored path space while
@@ -252,17 +253,17 @@ func (f *frozenIdentityFS) ioRootedPath(path tspath.RootedPath) tspath.RootedPat
 }
 
 func (f *frozenIdentityFS) HasCachedMetadata() bool {
-	return utils.HasCachedMetadata(f.FS)
+	return hostfs.HasCachedMetadata(f.FS)
 }
 
 func (f *frozenIdentityFS) NextSourceFS() vfs.FS {
 	view := *f
-	view.FS = utils.NextSourceFS(f.FS)
+	view.FS = hostfs.NextSourceFS(f.FS)
 	return &view
 }
 
 func (f *frozenIdentityFS) InvalidateSourceFS(timestampsOnly bool) {
-	utils.InvalidateSourceFS(f.FS, timestampsOnly)
+	hostfs.InvalidateSourceFS(f.FS, timestampsOnly)
 }
 
 func (f *frozenIdentityFS) FileExists(path tspath.RootedFilePath) bool {
@@ -499,7 +500,7 @@ func (f *frozenFileSystem) resolveDirectory(dir string) string {
 
 func (f *frozenFileSystem) computeDirectory(dir string) string {
 	diskPath := tspath.IsRootedDiskPath(dir)
-	id := utils.NormalizeAbsoluteDrive(dir)
+	id := hostfs.NormalizeAbsoluteDrive(dir)
 	if !diskPath {
 		id = config.ExactPathID(dir)
 	}
@@ -509,7 +510,7 @@ func (f *frozenFileSystem) computeDirectory(dir string) string {
 func (f *frozenFileSystem) computePath(path string) (string, bool) {
 	normalized := tspath.NormalizePath(path)
 	diskPath := tspath.IsRootedDiskPath(normalized)
-	id := utils.NormalizeAbsoluteDrive(normalized)
+	id := hostfs.NormalizeAbsoluteDrive(normalized)
 	if !diskPath {
 		id = config.ExactPathID(normalized)
 	}
@@ -654,17 +655,17 @@ func (f *frozenFileSystem) ioRootedPath(path tspath.RootedPath) tspath.RootedPat
 }
 
 func (f *frozenFileSystem) HasCachedMetadata() bool {
-	return utils.HasCachedMetadata(f.FS)
+	return hostfs.HasCachedMetadata(f.FS)
 }
 
 func (f *frozenFileSystem) NextSourceFS() vfs.FS {
 	view := *f
-	view.FS = utils.NextSourceFS(f.FS)
+	view.FS = hostfs.NextSourceFS(f.FS)
 	return &view
 }
 
 func (f *frozenFileSystem) InvalidateSourceFS(timestampsOnly bool) {
-	utils.InvalidateSourceFS(f.FS, timestampsOnly)
+	hostfs.InvalidateSourceFS(f.FS, timestampsOnly)
 }
 
 func (f *frozenFileSystem) FileExists(path tspath.RootedFilePath) bool {

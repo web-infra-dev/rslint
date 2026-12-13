@@ -28,6 +28,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rules"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch linter.EslintPluginDispatcher, requester api.Requester) (*api.LintResponse, error) {
@@ -48,7 +49,7 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 	currentDirectory = tspath.NormalizePath(currentDirectory)
 
 	// Create filesystem (shared with CLI and LSP).
-	fs := utils.NewCachedDiskFS()
+	fs := hostfs.NewCachedDiskFS()
 	programBaseFS := fs
 	var allowedFiles []string
 	seenAllowedFiles := make(map[string]struct{})
@@ -170,7 +171,7 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 	if len(directFileContents) > 0 {
 		discoveryFileContents := maps.Clone(directFileContents)
 		addEquivalentFileContentPaths(discoveryFileContents, configDirectory, currentDirectory, fs, canonicalPaths)
-		fs = utils.NewOverlayVFS(fs, discoveryFileContents)
+		fs = hostfs.NewOverlayVFS(fs, discoveryFileContents)
 	}
 	var inputDirectories, globRoots []string
 	scanDirectories := make(map[string][]string)
@@ -515,7 +516,7 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 	}
 	var initialOverlay programOverlay
 	var overlayBuilt bool
-	var initialOverlayFS *utils.OverlayVFS
+	var initialOverlayFS *hostfs.OverlayVFS
 	sourceFS := frozenSourceFS
 	if len(directFileContents) > 0 {
 		initialOverlay = buildProgramOverlay(
@@ -529,7 +530,7 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 		)
 		overlayBuilt = true
 		if len(initialOverlay.files) > 0 {
-			initialOverlayFS = utils.NewTypedOverlayVFS(frozenSourceFS, initialOverlay.files)
+			initialOverlayFS = hostfs.NewTypedOverlayVFS(frozenSourceFS, initialOverlay.files)
 			if req.Fix {
 				initialOverlay.readTracker = newTrackingOverlayVFS(initialOverlayFS, frozenSourceFS)
 				sourceFS = initialOverlay.readTracker
@@ -671,7 +672,7 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 	}
 	reconcileBinding := func(
 		session *loader.Session,
-		baseOverlay *utils.OverlayVFS,
+		baseOverlay *hostfs.OverlayVFS,
 		readTracker *trackingOverlayVFS,
 		binding loader.LoadResult,
 		currentDirect map[string]string,
@@ -799,7 +800,7 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 				configDirectory,
 				currentDirectory,
 			)
-			roundOverlayFS := utils.NewTypedOverlayVFS(frozenSourceFS, roundFiles)
+			roundOverlayFS := hostfs.NewTypedOverlayVFS(frozenSourceFS, roundFiles)
 			roundSession := programSession.WithOverlay(roundOverlayFS)
 			roundBinding, rebuildErr := buildBinding(roundSession)
 			if rebuildErr != nil {

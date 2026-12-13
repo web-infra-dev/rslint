@@ -7,6 +7,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
 var nonCallableGlobalNames = [...]string{
@@ -98,7 +99,7 @@ type ruleState struct {
 	// global references. Assignment aliases resolve directly through ctx.Refs.
 	localRootSymbols map[string][]*ast.Symbol
 
-	propertyEvaluator *utils.StaticStringEvaluator
+	propertyEvaluator *staticeval.StaticStringEvaluator
 	calls             []trackedCall
 	callsNeedSort     bool
 
@@ -376,7 +377,7 @@ func (state *ruleState) accessExpressionStaticName(node *ast.Node) (string, bool
 			// ReferenceTracker evaluates computed keys without a scope
 			// argument: literal expressions can fold, but identifiers cannot.
 			// A nil-checker evaluator has exactly that property.
-			state.propertyEvaluator = utils.NewStaticStringEvaluatorWithSourceFile(nil, state.ctx.SourceFile)
+			state.propertyEvaluator = staticeval.NewStaticStringEvaluatorWithSourceFile(nil, state.ctx.SourceFile)
 		}
 		return state.propertyEvaluator.Eval(access.ArgumentExpression)
 	}
@@ -393,7 +394,7 @@ func (state *ruleState) staticPropertyName(node *ast.Node) (string, bool) {
 			return "", false
 		}
 		if state.propertyEvaluator == nil {
-			state.propertyEvaluator = utils.NewStaticStringEvaluatorWithSourceFile(nil, state.ctx.SourceFile)
+			state.propertyEvaluator = staticeval.NewStaticStringEvaluatorWithSourceFile(nil, state.ctx.SourceFile)
 		}
 		return state.propertyEvaluator.Eval(computed.Expression)
 	}

@@ -17,7 +17,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/testutil"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestNoNamespaceSourceOnlyRespectsShadowing(t *testing.T) {
@@ -377,13 +377,13 @@ func TestNoNamespaceDoesNotUseMergedGlobalDeclarationOrder(t *testing.T) {
 	root := fixtures.GetRootDir()
 	declarationFile := tspath.ResolvePath(root.Dir, "declaration.ts")
 	usageFile := tspath.ResolvePath(root.Dir, "usage.ts")
-	fs := utils.NewOverlayVFS(root.FS, map[string]string{
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{
 		declarationFile: `var createElement = React.createElement;`,
 		usageFile: `var createElement = other;
 createElement("ns:Panel");`,
 	})
-	host := utils.CreateCompilerHost(root.Dir, fs)
-	program, err := utils.CreateProgram(true, fs, root.Dir, "tsconfig.json", host)
+	host := hostfs.CreateCompilerHost(root.Dir, fs)
+	program, err := hostfs.CreateProgram(true, fs, root.Dir, "tsconfig.json", host)
 	if err != nil {
 		t.Fatalf("create fixture program: %v", err)
 	}
@@ -415,12 +415,12 @@ func TestNoNamespaceDoesNotUseCrossFileCheckerBinding(t *testing.T) {
 	root := fixtures.GetRootDir()
 	declarationFile := tspath.ResolvePath(root.Dir, "declaration.ts")
 	usageFile := tspath.ResolvePath(root.Dir, "usage.ts")
-	fs := utils.NewOverlayVFS(root.FS, map[string]string{
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{
 		declarationFile: `var createElement = React.createElement;`,
 		usageFile:       `createElement("ns:Panel");`,
 	})
-	host := utils.CreateCompilerHost(root.Dir, fs)
-	program, err := utils.CreateProgram(true, fs, root.Dir, "tsconfig.json", host)
+	host := hostfs.CreateCompilerHost(root.Dir, fs)
+	program, err := hostfs.CreateProgram(true, fs, root.Dir, "tsconfig.json", host)
 	if err != nil {
 		t.Fatalf("create fixture program: %v", err)
 	}

@@ -13,12 +13,12 @@ import (
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestPreferBigIntLiteralsExtras(t *testing.T) {
 	root := fixtures.GetRootDir()
-	root.FS = utils.NewOverlayVFS(root.FS, map[string]string{
+	root.FS = hostfs.NewOverlayVFS(root.FS, map[string]string{
 		tspath.ResolvePath(root.Dir, "tsconfig.es2019.json"): `{"extends": "./tsconfig.json", "compilerOptions": {"target": "es2019"}}`,
 	})
 	typed := fixed("const value = (BigInt(-1) as bigint) ** 2n;", "const value = ((-1n) as bigint) ** 2n;", at(1, 16, 1, 26))
@@ -154,9 +154,9 @@ func lintBigIntSource(t *testing.T, source string, languageOptions rule.Language
 	t.Helper()
 	root := fixtures.GetRootDir()
 	file := tspath.ResolvePath(root.Dir, "case.js")
-	fs := utils.NewOverlayVFS(root.FS, map[string]string{file: source})
-	host := utils.CreateCompilerHost(root.Dir, fs)
-	compiler, err := utils.CreateProgramLenient(true, fs, root.Dir, "tsconfig.json", host)
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{file: source})
+	host := hostfs.CreateCompilerHost(root.Dir, fs)
+	compiler, err := hostfs.CreateProgramLenient(true, fs, root.Dir, "tsconfig.json", host)
 	if err != nil {
 		t.Fatal(err)
 	}

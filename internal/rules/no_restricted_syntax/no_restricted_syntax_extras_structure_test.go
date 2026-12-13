@@ -17,7 +17,7 @@ import (
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 // Regression expectations were checked against ESLint 10.10.0, esquery 1.7.0,
@@ -2336,12 +2336,12 @@ func TestNoRestrictedSyntaxSourceAuthoredTypeSyntax(t *testing.T) {
 func TestNoRestrictedSyntaxTypedJSDialect(t *testing.T) {
 	rootDir := tspath.NormalizePath(t.TempDir())
 	filePath := tspath.ResolvePath(rootDir, "input.js")
-	fs := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
+	fs := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
 		tspath.ResolvePath(rootDir, "jsconfig.json"): `{"compilerOptions":{"allowJs":true},"include":["input.js"]}`,
 		filePath: "import 'node:path';\nfoo;\n",
 	})
-	host := utils.CreateCompilerHost(rootDir, fs)
-	rawProgram, err := utils.CreateProgram(true, fs, rootDir, "jsconfig.json", host)
+	host := hostfs.CreateCompilerHost(rootDir, fs)
+	rawProgram, err := hostfs.CreateProgram(true, fs, rootDir, "jsconfig.json", host)
 	if err != nil {
 		t.Fatalf("create program: %v", err)
 	}

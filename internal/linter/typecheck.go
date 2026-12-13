@@ -11,7 +11,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 // typeCheckRequest bundles the inputs for runTypeCheckAcrossPrograms.
@@ -181,12 +181,12 @@ func typeCheckFilesystemPathID(prog *program.Program, filePath string) string {
 	if prog == nil {
 		return filePath
 	}
-	currentDir, _ := utils.RootedDirectoryPath(prog.CurrentDirectory())
+	currentDir, _ := hostfs.RootedDirectoryPath(prog.CurrentDirectory())
 	filePath = tspath.GetNormalizedAbsolutePath(filePath, currentDir)
-	if realPath := utils.VFSRealpath(prog.FS(), filePath); realPath != "" {
+	if realPath := hostfs.VFSRealpath(prog.FS(), filePath); realPath != "" {
 		filePath = tspath.NormalizePath(realPath)
 	}
-	return utils.PathKey(filePath, "", tspath.CaseSensitive).AsString()
+	return hostfs.PathKey(filePath, "", tspath.CaseSensitive).AsString()
 }
 
 // flattenDiagnosticMessage builds a human-readable message from a

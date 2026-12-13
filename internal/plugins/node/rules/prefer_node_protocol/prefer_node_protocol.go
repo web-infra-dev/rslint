@@ -8,6 +8,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/node/nodeutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
 //go:embed prefer_node_protocol.schema.json
@@ -71,14 +72,14 @@ var PreferNodeProtocolRule = rule.Rule{
 		checkModule := func(node *ast.Node) {
 			check(ast.GetExternalModuleName(node), "import")
 		}
-		var propertyEvaluator *utils.StaticStringEvaluator
+		var propertyEvaluator *staticeval.StaticStringEvaluator
 		propertyName := func(node *ast.Node) string {
 			if name, ok := utils.AccessExpressionStaticName(node); ok {
 				return name
 			}
 			if node.Kind == ast.KindElementAccessExpression {
 				if propertyEvaluator == nil {
-					propertyEvaluator = utils.NewStaticStringEvaluatorWithoutScope()
+					propertyEvaluator = staticeval.NewStaticStringEvaluatorWithoutScope()
 				}
 				name, _ := propertyEvaluator.EvalToString(node.AsElementAccessExpression().ArgumentExpression)
 				return name

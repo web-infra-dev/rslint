@@ -2,7 +2,7 @@ package discovery
 
 import (
 	rslintconfig "github.com/web-infra-dev/rslint/internal/config"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 // collectExplicitGitSources walks only the requested directory entries.
@@ -14,7 +14,7 @@ func (coordinator *discoveryCoordinator) collectExplicitGitSources(ownerDirector
 		if targetsByRoot != nil && targetsByRoot[directory.LexicalPath] == nil && !coordinator.recursiveDirectory(directory.LexicalPath) {
 			continue
 		}
-		if isDefaultDiscoveryExcluded(directory.LexicalPath, coordinator.request.CWD, utils.VFSCaseSensitive(coordinator.fs)) {
+		if isDefaultDiscoveryExcluded(directory.LexicalPath, coordinator.request.CWD, hostfs.VFSCaseSensitive(coordinator.fs)) {
 			coordinator.walkStats.directoriesPruned++
 			continue
 		}

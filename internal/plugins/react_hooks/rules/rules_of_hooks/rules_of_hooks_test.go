@@ -14,6 +14,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 // Test suites in this package are split across three files by case origin
@@ -47,9 +48,9 @@ function MyComponent({ theme }: { theme: string }) {
   return <Child onClick={onClick} />;
 }
 `
-	fs := utils.NewOverlayVFS(rootDir.FS, map[string]string{filePath: code})
-	program, err := utils.CreateProgram(
-		true, fs, rootDir.Dir, "tsconfig.json", utils.CreateCompilerHost(rootDir.Dir, fs),
+	fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{filePath: code})
+	program, err := hostfs.CreateProgram(
+		true, fs, rootDir.Dir, "tsconfig.json", hostfs.CreateCompilerHost(rootDir.Dir, fs),
 	)
 	if err != nil {
 		t.Fatalf("CreateProgram: %v", err)

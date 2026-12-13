@@ -9,6 +9,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/unicornutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
 //go:embed prefer_single_call.schema.json
@@ -28,7 +29,7 @@ var PreferSingleCallRule = rule.Rule{
 				}
 			}
 		}
-		var evaluator *utils.StaticStringEvaluator
+		var evaluator *staticeval.StaticStringEvaluator
 
 		return rule.RuleListeners{ast.KindCallExpression: func(node *ast.Node) {
 			second, ok := matchCall(node)
@@ -73,7 +74,7 @@ var PreferSingleCallRule = rule.Rule{
 					return
 				}
 				if evaluator == nil {
-					evaluator = utils.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
+					evaluator = staticeval.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
 					evaluator.GlobalAccess = ctx.Globals.Access
 				}
 				suggest = needsSuggestion(ctx, evaluator, first, second)
@@ -177,7 +178,7 @@ func previousStatement(statement *ast.Node) *ast.Node {
 	return nil
 }
 
-func needsSuggestion(ctx rule.RuleContext, evaluator *utils.StaticStringEvaluator, first, second mergeCall) bool {
+func needsSuggestion(ctx rule.RuleContext, evaluator *staticeval.StaticStringEvaluator, first, second mergeCall) bool {
 	if second.isArrayMethod() {
 		if !unicornutil.IsArray(ctx, second.receiver) {
 			return true

@@ -8,6 +8,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/unicornutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
 var NoMismatchedMapKeyRule = rule.Rule{
@@ -26,7 +27,7 @@ var NoMismatchedMapKeyRule = rule.Rule{
 
 type analyzer struct {
 	ctx          rule.RuleContext
-	keyValues    *utils.StaticStringEvaluator
+	keyValues    *staticeval.StaticStringEvaluator
 	computedKeys unicornutil.ComputedKeyEvaluator
 	reported     map[*ast.Node]struct{}
 }
@@ -163,7 +164,7 @@ func (a *analyzer) reportMismatchedKeys(checkedKey *ast.Node, keys []*ast.Node) 
 		}
 		if !evaluated {
 			checkedValue, checkedKnown = a.evaluateKey(checkedKey)
-			checkedKnown = checkedKnown && utils.IsPrimitiveStaticValue(checkedValue)
+			checkedKnown = checkedKnown && staticeval.IsPrimitiveStaticValue(checkedValue)
 			evaluated = true
 		}
 		if !a.differentKeys(checkedKey, unwrap(key), checkedValue, checkedKnown) {
@@ -198,7 +199,7 @@ func (a *analyzer) isNestedGuard(node, receiver *ast.Node) bool {
 
 func (a *analyzer) evaluateKey(node *ast.Node) (any, bool) {
 	if a.keyValues == nil {
-		a.keyValues = utils.NewStaticStringEvaluatorWithReferenceResolver(a.ctx.TypeChecker, a.ctx.SourceFile, a.ctx.Refs)
+		a.keyValues = staticeval.NewStaticStringEvaluatorWithReferenceResolver(a.ctx.TypeChecker, a.ctx.SourceFile, a.ctx.Refs)
 		a.keyValues.GlobalAccess = a.ctx.Globals.Access
 	}
 	return a.keyValues.EvalValueIfNoSideEffects(node)
@@ -207,7 +208,7 @@ func (a *analyzer) evaluateKey(node *ast.Node) (any, bool) {
 func (a *analyzer) differentKeys(left, right *ast.Node, leftValue any, leftKnown bool) bool {
 	if leftKnown {
 		if rightValue, rightKnown := a.evaluateKey(right); rightKnown {
-			if equal, known := utils.StaticValuesSameValueZero(leftValue, rightValue); known {
+			if equal, known := staticeval.StaticValuesSameValueZero(leftValue, rightValue); known {
 				return !equal
 			}
 		}

@@ -9,7 +9,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 // vfsAdapter adapts a vfs.FS to the standard fs.FS used by
@@ -62,7 +62,7 @@ func (a *vfsAdapter) cachedRealpath(path string) string {
 	if a.resolvedPaths == nil {
 		a.resolvedPaths = make(map[string]string)
 	}
-	realpath := utils.VFSRealpath(a.vfs, path)
+	realpath := hostfs.VFSRealpath(a.vfs, path)
 	a.resolvedPaths[path] = realpath
 	return realpath
 }
@@ -109,7 +109,7 @@ func (f *vfsDirFile) Close() error { return nil }
 
 func (f *vfsDirFile) ReadDir(n int) ([]fs.DirEntry, error) {
 	if f.entries == nil {
-		accessible := utils.VFSGetAccessibleEntries(f.adapter.vfs, f.path)
+		accessible := hostfs.VFSGetAccessibleEntries(f.adapter.vfs, f.path)
 
 		f.entries = make([]fs.DirEntry, 0, len(accessible.Directories)+len(accessible.Files))
 

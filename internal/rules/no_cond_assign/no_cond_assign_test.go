@@ -11,7 +11,7 @@ import (
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 	"gotest.tools/v3/assert"
 )
 
@@ -396,11 +396,11 @@ func runNoCondAssign(t *testing.T, code string, options []any, demand rule.EditD
 	root := fixtures.GetRootDir()
 	const fileName = "file.ts"
 	filePath := tspath.ResolvePath(root.Dir, fileName)
-	fs := utils.NewOverlayVFS(root.FS, map[string]string{
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{
 		filePath: code,
 	})
-	host := utils.CreateCompilerHost(root.Dir, fs)
-	compilerProgram, err := utils.CreateProgram(true, fs, root.Dir, "tsconfig.json", host)
+	host := hostfs.CreateCompilerHost(root.Dir, fs)
+	compilerProgram, err := hostfs.CreateProgram(true, fs, root.Dir, "tsconfig.json", host)
 	assert.NilError(t, err)
 	sourceFile := compilerProgram.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath))
 	assert.Assert(t, sourceFile != nil)

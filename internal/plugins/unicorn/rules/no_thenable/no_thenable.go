@@ -5,6 +5,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/unicornutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
 const (
@@ -53,7 +54,7 @@ var NoThenableRule = rule.Rule{
 
 type ruleState struct {
 	ctx               rule.RuleContext
-	staticStrings     *utils.StaticStringEvaluator
+	staticStrings     *staticeval.StaticStringEvaluator
 	staticStringCache *staticStringCacheEntry
 }
 
@@ -372,9 +373,9 @@ func (state *ruleState) rememberStaticIdentifier(identifier *ast.Node, value str
 	}
 }
 
-func (state *ruleState) staticStringEvaluator() *utils.StaticStringEvaluator {
+func (state *ruleState) staticStringEvaluator() *staticeval.StaticStringEvaluator {
 	if state.staticStrings == nil {
-		state.staticStrings = utils.NewStaticStringEvaluatorWithSourceFile(state.ctx.TypeChecker, state.ctx.SourceFile)
+		state.staticStrings = staticeval.NewStaticStringEvaluatorWithSourceFile(state.ctx.TypeChecker, state.ctx.SourceFile)
 	}
 	return state.staticStrings
 }

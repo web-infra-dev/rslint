@@ -15,9 +15,9 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/node/nodeutil"
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
-	rslintUtils "github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
 	esregexp "github.com/web-infra-dev/rslint/internal/utils/ecmascript/regexp"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 	"github.com/web-infra-dev/rslint/internal/utils/modules"
 )
 
@@ -318,7 +318,7 @@ func (compiled *ModuleSettings) IsExternalPathFromPackage(packagePath, resolvedP
 	if compiled == nil || resolvedPath == "" {
 		return false
 	}
-	cs := rslintUtils.CaseSensitivityFromBool(caseSensitive)
+	cs := hostfs.CaseSensitivityFromBool(caseSensitive)
 	outsidePackage := packagePath != "" && !tspath.ContainsPath(packagePath, resolvedPath, cs)
 	for _, folder := range compiled.externalFolders {
 		folderPath := folder
@@ -387,7 +387,7 @@ func (compiled *ModuleSettings) IsExternalModuleInFolder(
 	cs := fsys.CaseSensitivity()
 	caseSensitive := cs.IsCaseSensitive()
 	toCanonicalPath := func(path string) tspath.PathKey {
-		return tspath.PathKey(cs.Canonicalize(rslintUtils.NormalizeAbsoluteDrive(path)))
+		return tspath.PathKey(cs.Canonicalize(hostfs.NormalizeAbsoluteDrive(path)))
 	}
 	// Every subpath of one installed package shares the same external-folder
 	// match. Share this filesystem lookup across files, scoped to the immutable
@@ -522,7 +522,7 @@ func relativeExternalFolderParts(folder string, caseSensitive bool) []string {
 	if normalized == "" || normalized == "." || normalized == ".." || strings.HasPrefix(normalized, "../") {
 		return nil
 	}
-	return strings.Split(rslintUtils.CaseSensitivityFromBool(caseSensitive).Canonicalize(normalized), "/")
+	return strings.Split(hostfs.CaseSensitivityFromBool(caseSensitive).Canonicalize(normalized), "/")
 }
 
 func (compiled *ModuleSettings) hasExternalPackagePath(
@@ -532,7 +532,7 @@ func (compiled *ModuleSettings) hasExternalPackagePath(
 	caseSensitive bool,
 	toCanonicalPath func(string) tspath.PathKey,
 ) bool {
-	cs := rslintUtils.CaseSensitivityFromBool(caseSensitive)
+	cs := hostfs.CaseSensitivityFromBool(caseSensitive)
 	var rel string
 	if tspath.ContainsPath(normalizedPackagePath, normalizedResolvedPath, cs) {
 		rel = tspath.GetRelativePathFromDirectory(normalizedPackagePath, normalizedResolvedPath, cs)
@@ -632,7 +632,7 @@ func (compiled *ModuleSettings) cachedNonSelfHiddenFS(sourceProgram *program.Pro
 				rootedFolders = append(rootedFolders, realNorm)
 			}
 		}
-		cs := rslintUtils.CaseSensitivityFromBool(caseSensitive)
+		cs := hostfs.CaseSensitivityFromBool(caseSensitive)
 		var realPackageDir string
 		for _, folder := range compiled.externalFolders {
 			if tspath.IsRootedDiskPath(folder) {
@@ -734,7 +734,7 @@ func (f *nonSelfHiddenFS) isHidden(path string) bool {
 	if !tspath.PathIsAbsolute(normalized) {
 		return false
 	}
-	cs := rslintUtils.CaseSensitivityFromBool(f.caseSensitive)
+	cs := hostfs.CaseSensitivityFromBool(f.caseSensitive)
 	for _, folderNorm := range f.rootedFolders {
 		if !tspath.ContainsPath(folderNorm, normalized, cs) {
 			continue
@@ -778,7 +778,7 @@ func (f *nonSelfHiddenFS) hasHiddenRelativePackage(root string, parts, folderPar
 	if len(parts) <= len(folderParts) {
 		return false
 	}
-	cs := rslintUtils.CaseSensitivityFromBool(f.caseSensitive)
+	cs := hostfs.CaseSensitivityFromBool(f.caseSensitive)
 	for i := 0; i <= len(parts)-len(folderParts)-1; i++ {
 		matched := true
 		for j, fp := range folderParts {
@@ -812,7 +812,7 @@ func (f *nonSelfHiddenFS) isNonSelfPackage(pkgRoot string) bool {
 	if hidden, ok := f.hiddenCache.Load(pkgRoot); ok {
 		return hidden
 	}
-	target := tspath.PathKey(rslintUtils.CaseSensitivityFromBool(f.caseSensitive).Canonicalize(rslintUtils.NormalizeAbsoluteDrive(canonicalDiskPath(f.FS, pkgRoot))))
+	target := tspath.PathKey(hostfs.CaseSensitivityFromBool(f.caseSensitive).Canonicalize(hostfs.NormalizeAbsoluteDrive(canonicalDiskPath(f.FS, pkgRoot))))
 	hidden := !target.ContainsPath(f.realPackage)
 	f.hiddenCache.Store(pkgRoot, hidden)
 	return hidden

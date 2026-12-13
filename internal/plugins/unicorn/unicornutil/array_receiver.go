@@ -9,6 +9,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
 // IsKnownNonArray reports whether node is definitely not an Array or
@@ -352,9 +353,9 @@ func classifyArrayReceiverInner(
 	return arrayClassUnknown
 }
 
-func arrayReceiverStaticEvaluator(ctx rule.RuleContext) *utils.StaticStringEvaluator {
-	return rule.CachedByFile(ctx, arrayReceiverStaticEvaluatorFileCacheKey{}, func() *utils.StaticStringEvaluator {
-		return utils.NewStaticStringEvaluatorWithReferenceResolver(
+func arrayReceiverStaticEvaluator(ctx rule.RuleContext) *staticeval.StaticStringEvaluator {
+	return rule.CachedByFile(ctx, arrayReceiverStaticEvaluatorFileCacheKey{}, func() *staticeval.StaticStringEvaluator {
+		return staticeval.NewStaticStringEvaluatorWithReferenceResolver(
 			ctx.TypeChecker, ctx.SourceFile, ctx.Refs,
 		)
 	})
@@ -494,7 +495,7 @@ func staticBuiltinCall(ctx rule.RuleContext, rawCallee *ast.Node) (root, method 
 
 func staticCallArgumentsKnown(
 	ctx rule.RuleContext,
-	evaluator *utils.StaticStringEvaluator,
+	evaluator *staticeval.StaticStringEvaluator,
 	arguments []*ast.Node,
 ) bool {
 	for _, argument := range arguments {
@@ -537,7 +538,7 @@ func isStaticallyValidBigIntArgument(node *ast.Node) bool {
 	return false
 }
 
-func canStaticallyConvertToString(evaluator *utils.StaticStringEvaluator, node *ast.Node) bool {
+func canStaticallyConvertToString(evaluator *staticeval.StaticStringEvaluator, node *ast.Node) bool {
 	if isBigIntLiteral(node) {
 		return true
 	}
@@ -545,7 +546,7 @@ func canStaticallyConvertToString(evaluator *utils.StaticStringEvaluator, node *
 	return ok
 }
 
-func staticPrimitiveArguments(evaluator *utils.StaticStringEvaluator, arguments []*ast.Node) bool {
+func staticPrimitiveArguments(evaluator *staticeval.StaticStringEvaluator, arguments []*ast.Node) bool {
 	for _, argument := range arguments {
 		if !IsStaticPrimitiveArgument(evaluator, argument) {
 			return false

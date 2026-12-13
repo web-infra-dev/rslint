@@ -18,7 +18,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/regexputil"
 )
 
 // ---------------------------------------------------------------------------
@@ -121,11 +121,11 @@ func TestRule_Combo_SafeClassesNeverFire(t *testing.T) {
 
 	flagsTable := []struct {
 		name  string
-		flags utils.RegexFlags
+		flags regexputil.RegexFlags
 	}{
-		{"non-u", utils.RegexFlags{}},
-		{"u", utils.RegexFlags{Unicode: true}},
-		{"v", utils.RegexFlags{UnicodeSets: true}},
+		{"non-u", regexputil.RegexFlags{}},
+		{"u", regexputil.RegexFlags{Unicode: true}},
+		{"v", regexputil.RegexFlags{UnicodeSets: true}},
 	}
 
 	for _, pattern := range classes {
@@ -151,7 +151,7 @@ func TestRule_Combo_EmojiModifierEveryPair(t *testing.T) {
 			name := fmt.Sprintf("%s+%s", runeName(base), runeName(mod))
 			t.Run(name, func(t *testing.T) {
 				pattern := fmt.Sprintf("[%c%c]", base, mod)
-				matches := scanPatternForMatches(pattern, utils.RegexFlags{Unicode: true}, ruleOptions{}, 0)
+				matches := scanPatternForMatches(pattern, regexputil.RegexFlags{Unicode: true}, ruleOptions{}, 0)
 				if !hasKind(matches, "emojiModifier") {
 					t.Errorf("expected emojiModifier for %q; got %+v", pattern, matches)
 				}
@@ -170,7 +170,7 @@ func TestRule_Combo_RegionalIndicatorEveryPair(t *testing.T) {
 			name := fmt.Sprintf("%s+%s", runeName(a), runeName(b))
 			t.Run(name, func(t *testing.T) {
 				pattern := fmt.Sprintf("[%c%c]", a, b)
-				matches := scanPatternForMatches(pattern, utils.RegexFlags{Unicode: true}, ruleOptions{}, 0)
+				matches := scanPatternForMatches(pattern, regexputil.RegexFlags{Unicode: true}, ruleOptions{}, 0)
 				if !hasKind(matches, "regionalIndicatorSymbol") {
 					t.Errorf("expected regionalIndicatorSymbol for %q; got %+v", pattern, matches)
 				}
@@ -190,7 +190,7 @@ func TestRule_Combo_CombiningEveryPair(t *testing.T) {
 			name := fmt.Sprintf("%c+%s", base, runeName(mark))
 			t.Run(name, func(t *testing.T) {
 				pattern := fmt.Sprintf("[%c%c]", base, mark)
-				matches := scanPatternForMatches(pattern, utils.RegexFlags{Unicode: true}, ruleOptions{}, 0)
+				matches := scanPatternForMatches(pattern, regexputil.RegexFlags{Unicode: true}, ruleOptions{}, 0)
 				if !hasKind(matches, "combiningClass") {
 					t.Errorf("expected combiningClass for %q; got %+v", pattern, matches)
 				}
@@ -210,7 +210,7 @@ func TestRule_Combo_SurrogatePairWithoutUFlagEveryAstral(t *testing.T) {
 	for _, a := range astrals {
 		t.Run(runeName(a), func(t *testing.T) {
 			pattern := fmt.Sprintf("[%c]", a)
-			matches := scanPatternForMatches(pattern, utils.RegexFlags{}, ruleOptions{}, 0)
+			matches := scanPatternForMatches(pattern, regexputil.RegexFlags{}, ruleOptions{}, 0)
 			if !hasKind(matches, "surrogatePairWithoutUFlag") {
 				t.Errorf("expected surrogatePairWithoutUFlag for %q; got %+v", pattern, matches)
 			}
@@ -230,7 +230,7 @@ func TestRule_Combo_BreakerSplitsEveryPair(t *testing.T) {
 				name = strings.ReplaceAll(name, `\`, "")
 				t.Run(name, func(t *testing.T) {
 					pattern := fmt.Sprintf("[%c%s%c]", base, br, mod)
-					matches := scanPatternForMatches(pattern, utils.RegexFlags{Unicode: true}, ruleOptions{}, 0)
+					matches := scanPatternForMatches(pattern, regexputil.RegexFlags{Unicode: true}, ruleOptions{}, 0)
 					if hasKind(matches, "emojiModifier") {
 						t.Errorf("breaker %q did not split pair in %q; got %+v",
 							br, pattern, matches)
@@ -255,7 +255,7 @@ func TestRule_Combo_RangeSplitsEveryPair(t *testing.T) {
 			name := fmt.Sprintf("%s-%s", runeName(base), runeName(mod))
 			t.Run(name, func(t *testing.T) {
 				pattern := fmt.Sprintf("[%c-%c]", base, mod)
-				matches := scanPatternForMatches(pattern, utils.RegexFlags{Unicode: true}, ruleOptions{}, 0)
+				matches := scanPatternForMatches(pattern, regexputil.RegexFlags{Unicode: true}, ruleOptions{}, 0)
 				if hasKind(matches, "emojiModifier") {
 					t.Errorf("range %q falsely fired emojiModifier; got %+v", pattern, matches)
 				}
@@ -283,7 +283,7 @@ func TestRule_Combo_OutsideClassNeverFires(t *testing.T) {
 			cases = append(cases, fmt.Sprintf("%c%c", a, b))
 		}
 	}
-	flagsTable := []utils.RegexFlags{{}, {Unicode: true}}
+	flagsTable := []regexputil.RegexFlags{{}, {Unicode: true}}
 	for _, pattern := range cases {
 		for _, flags := range flagsTable {
 			fname := "non-u"
@@ -300,4 +300,3 @@ func TestRule_Combo_OutsideClassNeverFires(t *testing.T) {
 		}
 	}
 }
-

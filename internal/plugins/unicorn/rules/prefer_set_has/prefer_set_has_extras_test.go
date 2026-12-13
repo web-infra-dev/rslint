@@ -18,7 +18,7 @@ import (
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestPreferSetHasExtras(t *testing.T) {
@@ -512,11 +512,11 @@ func createPreferSetHasProgram(t testing.TB, fileName, code string) (*compiler.P
 	t.Helper()
 	rootDir := fixtures.GetRootDir()
 	filePath := tspath.ResolvePath(rootDir.Dir, fileName)
-	fs := utils.NewOverlayVFS(rootDir.FS, map[string]string{
+	fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{
 		filePath: code,
 	})
-	host := utils.CreateCompilerHost(rootDir.Dir, fs)
-	program, err := utils.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", host)
+	host := hostfs.CreateCompilerHost(rootDir.Dir, fs)
+	program, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", host)
 	if err != nil {
 		t.Fatalf("failed to create program: %v", err)
 	}

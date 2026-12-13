@@ -17,9 +17,10 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
+	"github.com/web-infra-dev/rslint/internal/linter/sysmem"
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestPreparedRuleSetsPublishCompleteConcurrentViews(t *testing.T) {
@@ -860,8 +861,8 @@ func TestDynamicProgramAdmissionReusesMixedPlan(t *testing.T) {
 	for _, count := range []int{1, 4, 8} {
 		options := *raw.Options()
 		options.Checkers = &count
-		parallel, err := utils.CreateProgramFromOptions(false, &options, template.RootFileNames(),
-			utils.CreateCompilerHost(template.CurrentDirectory(), template.FS()))
+		parallel, err := hostfs.CreateProgramFromOptions(false, &options, template.RootFileNames(),
+			hostfs.CreateCompilerHost(template.CurrentDirectory(), template.FS()))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1555,8 +1556,8 @@ func TestLoadedProgramWeightCountsTransitiveSourceFiles(t *testing.T) {
 		"/virtual-small/ext_1.d.ts":    "export declare const e1: string;",
 		"/virtual-small/tsconfig.json": `{"compilerOptions":{"lib":["es2022","dom","dom.iterable"]},"files":["./index.ts"]}`,
 	}
-	smallFS := utils.NewOverlayVFS(baseFS, smallVirtual)
-	smallCP, err := utils.CreateProgram(false, smallFS, "/virtual-small", "tsconfig.json", utils.CreateCompilerHost("/virtual-small", smallFS))
+	smallFS := hostfs.NewOverlayVFS(baseFS, smallVirtual)
+	smallCP, err := hostfs.CreateProgram(false, smallFS, "/virtual-small", "tsconfig.json", hostfs.CreateCompilerHost("/virtual-small", smallFS))
 	if err != nil {
 		t.Fatalf("CreateProgram small: %v", err)
 	}
@@ -1586,7 +1587,7 @@ func TestLoadedProgramWeightCountsTransitiveSourceFiles(t *testing.T) {
 		virtualFiles[entryPath] = imports.String() + "export const entry = 1;"
 		virtualFiles[tspath.ResolvePath(dir, "tsconfig.json")] = `{"compilerOptions":{"noLib":true},"files":["./index.ts"]}`
 
-		fsys := utils.NewOverlayVFS(baseFS, virtualFiles)
+		fsys := hostfs.NewOverlayVFS(baseFS, virtualFiles)
 		if withDiag {
 			fsys = countingRealpathFS{
 				FS:     fsys,
@@ -1594,8 +1595,8 @@ func TestLoadedProgramWeightCountsTransitiveSourceFiles(t *testing.T) {
 				calls:  &secondRealpathCalls,
 			}
 		}
-		host := utils.CreateCompilerHost(dir, fsys)
-		cp, err := utils.CreateProgramLenient(false, fsys, dir, "tsconfig.json", host)
+		host := hostfs.CreateCompilerHost(dir, fsys)
+		cp, err := hostfs.CreateProgramLenient(false, fsys, dir, "tsconfig.json", host)
 		if err != nil {
 			t.Fatalf("CreateProgramLenient: %v", err)
 		}
@@ -1782,37 +1783,37 @@ func BenchmarkWeightedProgramAdmissionSlotsFull(b *testing.B) {
 func pinStandardTestMemoryBudget(t *testing.T) {
 	t.Helper()
 	prev := hostMemoryLimit
-	hostMemoryLimit = func() utils.MemoryLimit {
-		return utils.MemoryLimit{Bytes: 8 << 30, Known: true}
+	hostMemoryLimit = func() sysmem.MemoryLimit {
+		return sysmem.MemoryLimit{Bytes: 8 << 30, Known: true}
 	}
 	t.Cleanup(func() { hostMemoryLimit = prev })
 }
 
 func TestComputeProgramSchedulingLimits(t *testing.T) {
 	cases := []struct {
-		limit       utils.MemoryLimit
+		limit       sysmem.MemoryLimit
 		procs       int
 		wantBudget  int
 		wantMaxProg int
 	}{
-		{utils.MemoryLimit{}, 1, defaultProgramMemoryBudget, 1},
-		{utils.MemoryLimit{}, 8, defaultProgramMemoryBudget, 4},
-		{utils.MemoryLimit{Bytes: 64 * gib, Known: true, UnresolvedConstraint: true}, 8, 1200, 2},
-		{utils.MemoryLimit{UnresolvedConstraint: true}, 8, 1200, 2},
-		{utils.MemoryLimit{Bytes: 0, Known: true}, 8, 1200, 2},
-		{utils.MemoryLimit{Bytes: 1 * gib, Known: true}, 8, 1200, 2},
-		{utils.MemoryLimit{Bytes: 2 * gib, Known: true}, 1, 1200, 1},
-		{utils.MemoryLimit{Bytes: 4 * gib, Known: true}, 8, 1200, 2},
-		{utils.MemoryLimit{Bytes: 4*gib + 1, Known: true}, 8, defaultProgramMemoryBudget, 4},
-		{utils.MemoryLimit{Bytes: 6 * gib, Known: true}, 3, defaultProgramMemoryBudget, 3},
-		{utils.MemoryLimit{Bytes: 8 * gib, Known: true}, 8, defaultProgramMemoryBudget, 4},
-		{utils.MemoryLimit{Bytes: 12 * gib, Known: true}, 8, 2125, 4},
-		{utils.MemoryLimit{Bytes: 16 * gib, Known: true}, 12, 2600, 4},
-		{utils.MemoryLimit{Bytes: 24 * gib, Known: true}, 12, 2850, 4},
-		{utils.MemoryLimit{Bytes: 32 * gib, Known: true}, 16, 3100, 4},
-		{utils.MemoryLimit{Bytes: 48 * gib, Known: true}, 18, 3600, 4},
-		{utils.MemoryLimit{Bytes: 64 * gib, Known: true}, 18, 3600, 4},
-		{utils.MemoryLimit{Bytes: math.MaxUint64, Known: true}, 18, 3600, 4},
+		{sysmem.MemoryLimit{}, 1, defaultProgramMemoryBudget, 1},
+		{sysmem.MemoryLimit{}, 8, defaultProgramMemoryBudget, 4},
+		{sysmem.MemoryLimit{Bytes: 64 * gib, Known: true, UnresolvedConstraint: true}, 8, 1200, 2},
+		{sysmem.MemoryLimit{UnresolvedConstraint: true}, 8, 1200, 2},
+		{sysmem.MemoryLimit{Bytes: 0, Known: true}, 8, 1200, 2},
+		{sysmem.MemoryLimit{Bytes: 1 * gib, Known: true}, 8, 1200, 2},
+		{sysmem.MemoryLimit{Bytes: 2 * gib, Known: true}, 1, 1200, 1},
+		{sysmem.MemoryLimit{Bytes: 4 * gib, Known: true}, 8, 1200, 2},
+		{sysmem.MemoryLimit{Bytes: 4*gib + 1, Known: true}, 8, defaultProgramMemoryBudget, 4},
+		{sysmem.MemoryLimit{Bytes: 6 * gib, Known: true}, 3, defaultProgramMemoryBudget, 3},
+		{sysmem.MemoryLimit{Bytes: 8 * gib, Known: true}, 8, defaultProgramMemoryBudget, 4},
+		{sysmem.MemoryLimit{Bytes: 12 * gib, Known: true}, 8, 2125, 4},
+		{sysmem.MemoryLimit{Bytes: 16 * gib, Known: true}, 12, 2600, 4},
+		{sysmem.MemoryLimit{Bytes: 24 * gib, Known: true}, 12, 2850, 4},
+		{sysmem.MemoryLimit{Bytes: 32 * gib, Known: true}, 16, 3100, 4},
+		{sysmem.MemoryLimit{Bytes: 48 * gib, Known: true}, 18, 3600, 4},
+		{sysmem.MemoryLimit{Bytes: 64 * gib, Known: true}, 18, 3600, 4},
+		{sysmem.MemoryLimit{Bytes: math.MaxUint64, Known: true}, 18, 3600, 4},
 	}
 	for _, tc := range cases {
 		gotBudget, gotProg := computeProgramSchedulingLimits(tc.limit, tc.procs)
@@ -1825,8 +1826,8 @@ func TestComputeProgramSchedulingLimits(t *testing.T) {
 
 func TestConstrainedMemoryLimitCapsConcurrentProgramsAtTwo(t *testing.T) {
 	prevLimit := hostMemoryLimit
-	hostMemoryLimit = func() utils.MemoryLimit {
-		return utils.MemoryLimit{Bytes: 2 * gib, Known: true}
+	hostMemoryLimit = func() sysmem.MemoryLimit {
+		return sysmem.MemoryLimit{Bytes: 2 * gib, Known: true}
 	}
 	t.Cleanup(func() { hostMemoryLimit = prevLimit })
 
@@ -1938,9 +1939,9 @@ func TestConstrainedMemoryLimitCapsConcurrentProgramsAtTwo(t *testing.T) {
 func TestSingleThreadedPipelineSkipsMemoryLimitProbe(t *testing.T) {
 	prevLimit := hostMemoryLimit
 	var probes atomic.Int32
-	hostMemoryLimit = func() utils.MemoryLimit {
+	hostMemoryLimit = func() sysmem.MemoryLimit {
 		probes.Add(1)
-		return utils.MemoryLimit{Bytes: 8 * gib, Known: true}
+		return sysmem.MemoryLimit{Bytes: 8 * gib, Known: true}
 	}
 	t.Cleanup(func() { hostMemoryLimit = prevLimit })
 

@@ -7,7 +7,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 // CommonJS calls and aliases checked against eslint-plugin-n v18.3.0,
@@ -224,7 +224,7 @@ func TestNoExtraneousRequireExtras(t *testing.T) {
 
 func TestNoExtraneousRequireWithoutPackage(t *testing.T) {
 	base := fixtures.GetRootDir()
-	root := rule_tester.Root{Dir: base.Dir, FS: utils.NewOverlayVFS(base.FS, map[string]string{
+	root := rule_tester.Root{Dir: base.Dir, FS: hostfs.NewOverlayVFS(base.FS, map[string]string{
 		tspath.ResolvePath(base.Dir, "node_modules/runtime/index.js"): "module.exports = {};",
 	})}
 	rule_tester.RunRuleTester(root, "tsconfig.allowJs.json", t, &NoExtraneousRequireRule,

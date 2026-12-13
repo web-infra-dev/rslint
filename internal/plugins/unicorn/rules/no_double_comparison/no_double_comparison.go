@@ -6,6 +6,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/unicornutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
 var NoDoubleComparisonRule = rule.Rule{
@@ -13,7 +14,7 @@ var NoDoubleComparisonRule = rule.Rule{
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
 		const wrappers = ast.OEKParentheses | ast.OEKAssertions | ast.OEKExpressionsWithTypeArguments
-		var evaluator *utils.StaticStringEvaluator
+		var evaluator *staticeval.StaticStringEvaluator
 		return rule.RuleListeners{ast.KindBinaryExpression: func(node *ast.Node) {
 			logical := node.AsBinaryExpression()
 			join := logical.OperatorToken.Kind
@@ -38,7 +39,7 @@ var NoDoubleComparisonRule = rule.Rule{
 				return
 			}
 			if evaluator == nil {
-				evaluator = utils.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
+				evaluator = staticeval.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
 				evaluator.GlobalAccess = ctx.Globals.Access
 			}
 			leftRegExp, _ := evaluator.EvalControlFlowRegExpValue(first.Left)

@@ -14,7 +14,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestPreferIteratorZipExtras(t *testing.T) {
@@ -141,9 +141,9 @@ func TestPreferIteratorZipEditDemand(t *testing.T) {
 	const code = loopHeader + loopBody + "\n" + commentedHeader + loopBody
 	root := fixtures.GetRootDir()
 	fileName := tspath.ResolvePath(root.Dir, "edit-demand.js")
-	fs := utils.NewOverlayVFS(root.FS, map[string]string{fileName: code})
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{fileName: code})
 	sourceProgram, err := program.NewFromRoots(program.RootOptions{
-		RootFileNames: []string{fileName}, Host: utils.CreateCompilerHost(root.Dir, fs),
+		RootFileNames: []string{fileName}, Host: hostfs.CreateCompilerHost(root.Dir, fs),
 		CompilerOptions: program.SourceOnlyCompilerOptions(), SingleThreaded: true,
 	})
 	if err != nil {

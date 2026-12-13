@@ -4,7 +4,7 @@ import (
 	"slices"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
 // The possible results of a successfully evaluated expression. A join
@@ -70,11 +70,11 @@ func (b *Builder[E]) staticResult(node *ast.Node, check func(any) bool) bool {
 }
 
 func (b *Builder[E]) primitiveResult(node *ast.Node) bool {
-	return b.lastValue.safePrimitive() || b.staticResult(node, utils.IsPrimitiveStaticValue)
+	return b.lastValue.safePrimitive() || b.staticResult(node, staticeval.IsPrimitiveStaticValue)
 }
 
 func (b *Builder[E]) safeToAwait(node *ast.Node) bool {
-	return b.lastValue.safePrimitive() || b.staticResult(node, utils.IsNonThenableStaticValue)
+	return b.lastValue.safePrimitive() || b.staticResult(node, staticeval.IsNonThenableStaticValue)
 }
 
 func (b *Builder[E]) expr(node *ast.Node) {
@@ -227,7 +227,7 @@ func (b *Builder[E]) expr(node *ast.Node) {
 		for _, span := range node.AsTemplateExpression().TemplateSpans.Nodes {
 			b.expr(span.AsTemplateSpan().Expression)
 			// Coercion can throw before the next substitution even runs.
-			if !isTagged && !b.lastValue.safePrimitive() && !b.staticResult(span.AsTemplateSpan().Expression, utils.IsStringCoerciblePrimitive) {
+			if !isTagged && !b.lastValue.safePrimitive() && !b.staticResult(span.AsTemplateSpan().Expression, staticeval.IsStringCoerciblePrimitive) {
 				b.possibleExpressionThrow(span)
 			}
 		}
@@ -547,12 +547,12 @@ func (b *Builder[E]) coercionThrow(node *ast.Node, operands ...*ast.Node) {
 			return
 		}
 	}
-	if b.staticResult(node, utils.IsPrimitiveStaticValue) {
+	if b.staticResult(node, staticeval.IsPrimitiveStaticValue) {
 		return
 	}
 	// The scope-free evaluator cannot resolve even built-in identifiers.
 	if !hasIdentifier {
-		if _, known := utils.NewStaticStringEvaluatorWithoutScope().EvalControlFlowValue(node); known {
+		if _, known := staticeval.NewStaticStringEvaluatorWithoutScope().EvalControlFlowValue(node); known {
 			return
 		}
 	}

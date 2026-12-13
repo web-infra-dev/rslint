@@ -12,6 +12,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	utils "github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 	"github.com/web-infra-dev/rslint/internal/utils/modules"
 )
 
@@ -321,9 +322,9 @@ func programForRequire(t *testing.T, files map[string]string, fileName string, o
 func programForRequireRoots(t *testing.T, files map[string]string, rootFiles []string, fileName string, options *core.CompilerOptions) (*lintprogram.Program, *ast.SourceFile, *ast.Node) {
 	t.Helper()
 
-	fs := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), files)
-	host := utils.CreateCompilerHost("/", fs)
-	raw, err := utils.CreateProgramFromOptions(true, options, rootFiles, host)
+	fs := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), files)
+	host := hostfs.CreateCompilerHost("/", fs)
+	raw, err := hostfs.CreateProgramFromOptions(true, options, rootFiles, host)
 	if err != nil {
 		t.Fatalf("CreateProgramFromOptions: %v", err)
 	}
@@ -367,9 +368,9 @@ func programForImport(t *testing.T, files map[string]string, fileName string) (*
 	}
 	slices.Sort(rootFiles)
 
-	fs := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), files)
-	host := utils.CreateCompilerHost("/", fs)
-	raw, err := utils.CreateProgramFromOptions(true, &core.CompilerOptions{}, rootFiles, host)
+	fs := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), files)
+	host := hostfs.CreateCompilerHost("/", fs)
+	raw, err := hostfs.CreateProgramFromOptions(true, &core.CompilerOptions{}, rootFiles, host)
 	if err != nil {
 		t.Fatalf("CreateProgramFromOptions: %v", err)
 	}

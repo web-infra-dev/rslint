@@ -13,7 +13,7 @@ import (
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 // Expectations were checked against typescript-eslint v8.71.0 with TypeScript
@@ -583,8 +583,8 @@ func runAwaitThenableWithDemand(t *testing.T, code string, demand rule.EditDeman
 	t.Helper()
 	root := fixtures.GetRootDir()
 	fileName := tspath.ResolvePath(root.Dir, "edit-demand.ts")
-	fs := utils.NewOverlayVFS(root.FS, map[string]string{fileName: code})
-	program, err := utils.CreateProgram(true, fs, root.Dir, "tsconfig.json", utils.CreateCompilerHost(root.Dir, fs))
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{fileName: code})
+	program, err := hostfs.CreateProgram(true, fs, root.Dir, "tsconfig.json", hostfs.CreateCompilerHost(root.Dir, fs))
 	if err != nil {
 		t.Fatal(err)
 	}

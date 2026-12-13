@@ -5,7 +5,7 @@ import (
 	"strings"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/regexputil"
 )
 
 func (c *syntaxChecker) regexpCall(node *ast.Node) {
@@ -49,8 +49,8 @@ func (c *syntaxChecker) regexp(node *ast.Node, pattern, flags string) {
 	}
 
 	// es-x 7.8.0 validates patterns with only its Unicode (u) switch, even for v.
-	parsedFlags := utils.RegexFlags{Unicode: strings.Contains(flags, "u")}
-	if !utils.IsValidRegexPattern(pattern, parsedFlags) {
+	parsedFlags := regexputil.RegexFlags{Unicode: strings.Contains(flags, "u")}
+	if !regexputil.IsValidRegexPattern(pattern, parsedFlags) {
 		report()
 		return
 	}
@@ -70,7 +70,7 @@ func (c *syntaxChecker) regexp(node *ast.Node, pattern, flags string) {
 					}
 				}
 			}
-			step, ok := utils.SkipPatternEscape(pattern, i, parsedFlags)
+			step, ok := regexputil.SkipPatternEscape(pattern, i, parsedFlags)
 			if !ok {
 				return
 			}

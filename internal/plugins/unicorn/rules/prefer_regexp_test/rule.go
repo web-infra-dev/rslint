@@ -9,6 +9,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/unicornutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
 var messages = map[string]string{
@@ -28,7 +29,7 @@ var PreferRegexpTestRule = rule.Rule{
 	Name:   "unicorn/prefer-regexp-test",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		evaluator := utils.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
+		evaluator := staticeval.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
 		evaluator.GlobalAccess = ctx.Globals.Access
 		autofix := regexpAutofix{evaluator: evaluator, refs: ctx.Refs}
 		var types *expressionTypes
@@ -205,7 +206,7 @@ func canRemoveSearchTail(ctx rule.RuleContext, node, search *ast.Node) bool {
 }
 
 type regexpAutofix struct {
-	evaluator *utils.StaticStringEvaluator
+	evaluator *staticeval.StaticStringEvaluator
 	refs      *rule.RefStore
 	compiled  map[*ast.Symbol]bool
 }

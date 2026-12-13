@@ -10,14 +10,14 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/promise/rules/no_native"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 const noNativeMessage = `"Promise" is not defined.`
 
 func noNativeTestRoot() rule_tester.Root {
 	root := fixtures.GetRootDir()
-	root.FS = utils.NewOverlayVFS(root.FS, map[string]string{
+	root.FS = hostfs.NewOverlayVFS(root.FS, map[string]string{
 		tspath.ResolvePath(root.Dir, "tsconfig.allowJs.json"): `{
 			"extends": "./tsconfig.json",
 			"compilerOptions": { "allowJs": true }

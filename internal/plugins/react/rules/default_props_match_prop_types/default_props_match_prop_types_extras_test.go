@@ -11,7 +11,7 @@ import (
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 // TestDefaultPropsMatchPropTypesExtras checks branch boundaries and syntax
@@ -185,10 +185,10 @@ func TestDefaultPropsMatchPropTypesSourceOnlyAmbientReact(t *testing.T) {
 	root := fixtures.GetRootDir()
 	fileName := tspath.ResolvePath(root.Dir, "ambient-react-source-only.tsx")
 	code := "type Props={a:string};const C:React.FC<Props>=(props)=><div/>;C.defaultProps={a:1};"
-	fs := utils.NewOverlayVFS(root.FS, map[string]string{fileName: code})
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{fileName: code})
 	program, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
 		RootFileNames: []string{fileName},
-		Host:          utils.CreateCompilerHost(root.Dir, fs),
+		Host:          hostfs.CreateCompilerHost(root.Dir, fs),
 		CompilerOptions: &core.CompilerOptions{
 			Jsx:    core.JsxEmitPreserve,
 			Module: core.ModuleKindESNext,

@@ -6,6 +6,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/typeutil"
 )
 
 var domNodeTypeNames = utils.NewSetFromItems(
@@ -89,7 +90,7 @@ func (c *domNodeTypeClassifier) checkedType(node *ast.Node) TypeClass {
 	return ClassifyType(c.ctx, c.ctx.TypeChecker.GetTypeAtLocation(node), TypeClassifierOptions{
 		IsTargetType: func(t *checker.Type) bool {
 			symbol := checker.Type_symbol(t)
-			return symbol != nil && domNodeTypeNames.Has(symbol.Name()) && utils.IsSymbolFromDefaultLibrary(c.ctx.Program(), symbol)
+			return symbol != nil && domNodeTypeNames.Has(symbol.Name()) && typeutil.IsSymbolFromDefaultLibrary(c.ctx.Program(), symbol)
 		},
 		HeritageSymbolFlags: ast.SymbolFlagsClass | ast.SymbolFlagsInterface,
 	})

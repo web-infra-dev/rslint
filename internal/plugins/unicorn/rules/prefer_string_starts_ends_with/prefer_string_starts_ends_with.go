@@ -12,6 +12,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
 var messages = map[string]string{
@@ -32,7 +33,7 @@ var PreferStringStartsEndsWithRule = rule.Rule{
 	Name:   "unicorn/prefer-string-starts-ends-with",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		evaluator := utils.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
+		evaluator := staticeval.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
 		one, two := 1, 2
 		match := func(node *ast.Node, method string, minimum, maximum *int) (unicornutil.DotMethodCall, bool) {
 			return unicornutil.MatchDotMethodCall(utils.ESTreeRuntimeExpression(node), unicornutil.DotMethodCallOptions{
@@ -240,7 +241,7 @@ func regexProblem(literal string) (string, string) {
 	return "", ""
 }
 
-func hasReceiverSideEffect(node *ast.Node, evaluator *utils.StaticStringEvaluator) bool {
+func hasReceiverSideEffect(node *ast.Node, evaluator *staticeval.StaticStringEvaluator) bool {
 	if evaluator.HasSideEffect(node, true) {
 		return true
 	}
@@ -300,7 +301,7 @@ func matchingLength(node, search *ast.Node) bool {
 // The second result is the expression evaluated only by a removed length
 // bound. Checking the receiver, rather than its intrinsic string length, keeps
 // plain identifier bounds fixable without dropping getter evaluations.
-func sliceMethod(args []*ast.Node, search *ast.Node, evaluator *utils.StaticStringEvaluator) (string, *ast.Node) {
+func sliceMethod(args []*ast.Node, search *ast.Node, evaluator *staticeval.StaticStringEvaluator) (string, *ast.Node) {
 	value, known := evaluator.EvalValueIfNoSideEffects(search)
 	text, stringValue := value.(string)
 	length := jsnum.Number(ecmascript.StringCodeUnitCount(text))

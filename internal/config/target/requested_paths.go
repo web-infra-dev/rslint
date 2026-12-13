@@ -5,7 +5,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	rslintconfig "github.com/web-infra-dev/rslint/internal/config"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func normalizeStopWalkDirs(configDir string, stopDirs []string, useCaseSensitive bool) []string {
@@ -13,7 +13,7 @@ func normalizeStopWalkDirs(configDir string, stopDirs []string, useCaseSensitive
 		return nil
 	}
 
-	cs := utils.CaseSensitivityFromBool(useCaseSensitive)
+	cs := hostfs.CaseSensitivityFromBool(useCaseSensitive)
 	seen := make(map[string]struct{}, len(stopDirs))
 	normalized := make([]string, 0, len(stopDirs))
 	for _, rawDir := range stopDirs {
@@ -76,7 +76,7 @@ func isStoppedWalkPath(walkPath string, stopWalkDirs []string, useCaseSensitive 
 	if walkPath == "" || walkPath == "." {
 		return false
 	}
-	cs := utils.CaseSensitivityFromBool(useCaseSensitive)
+	cs := hostfs.CaseSensitivityFromBool(useCaseSensitive)
 	for _, stopDir := range stopWalkDirs {
 		if pathsEqual(walkPath, stopDir, useCaseSensitive) ||
 			tspath.StartsWithDirectory(walkPath, stopDir, cs) {

@@ -6,7 +6,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	rslintconfig "github.com/web-infra-dev/rslint/internal/config"
 	"github.com/web-infra-dev/rslint/internal/config/target"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 // discoverServiceProjects adds only directly selected configs to the existing
@@ -21,7 +21,7 @@ func (s *Session) discoverServiceProjects(
 	if len(policies) == 0 {
 		return nil
 	}
-	var discovery *utils.TypeScriptProjectDiscovery
+	var discovery *hostfs.TypeScriptProjectDiscovery
 	var projects map[string][]int
 	for _, file := range targets.Files {
 		root := policies[file].ServiceRootDirectory
@@ -29,7 +29,7 @@ func (s *Session) discoverServiceProjects(
 			continue
 		}
 		if discovery == nil {
-			discovery = utils.NewTypeScriptProjectDiscovery(fsys, func(path string) (*tsoptions.ParsedCommandLine, error) {
+			discovery = hostfs.NewTypeScriptProjectDiscovery(fsys, func(path string) (*tsoptions.ParsedCommandLine, error) {
 				return s.context.parsePlanConfig(tspath.GetDirectoryPath(path), path, plan.configDeps)
 			})
 			projects = make(map[string][]int)
@@ -51,7 +51,7 @@ func (s *Session) discoverServiceProjects(
 			indexes = []int{len(plan.specs)}
 			projects[path] = indexes
 			if s.reuseASTsEnabled() {
-				parsed = utils.ProjectServiceConfig(parsed)
+				parsed = hostfs.ProjectServiceConfig(parsed)
 			}
 			plan.specs = append(plan.specs, projectSpec{
 				tsconfigPath: path, programCwd: tspath.GetDirectoryPath(path),

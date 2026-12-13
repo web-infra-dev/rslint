@@ -7,7 +7,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	. "github.com/web-infra-dev/rslint/internal/plugins/import/rules/no_extraneous_dependencies"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func missing(name string, line, column, endLine, endColumn int) []rule_tester.InvalidTestCaseError {
@@ -29,7 +29,7 @@ func TestExtras(t *testing.T) {
 	} {
 		files[tspath.ResolvePath(root.Dir, name)] = text
 	}
-	root.FS = utils.NewOverlayVFS(root.FS, files)
+	root.FS = hostfs.NewOverlayVFS(root.FS, files)
 	rule_tester.RunRuleTester(root, "tsconfig.json", t, &NoExtraneousDependenciesRule, []rule_tester.ValidTestCase{
 		{Code: `import("fs"); require(6); require.resolve("not-a-dependency"); require(` + "`not-a-dependency`" + `);`},
 		{Code: `import "missing";`, Options: map[string]any{"includeInternal": true}},
@@ -60,7 +60,7 @@ func TestDependencyCategoryOptions(t *testing.T) {
 		t.Run(field, func(t *testing.T) {
 			root := dependencyRoot(t)
 			manifest := fmt.Sprintf(`{"%s":{"react":"*"}}`, field)
-			root.FS = utils.NewOverlayVFS(root.FS, map[string]string{tspath.ResolvePath(root.Dir, "category/package.json"): manifest})
+			root.FS = hostfs.NewOverlayVFS(root.FS, map[string]string{tspath.ResolvePath(root.Dir, "category/package.json"): manifest})
 			code := `import "react";`
 			options := func(value any) map[string]any { return map[string]any{"packageDir": "category", field: value} }
 			message := "'react' should be listed in the project's dependencies. Run 'npm i -S react' to add it"
@@ -90,7 +90,7 @@ func TestResolvedExternalClassification(t *testing.T) {
 	} {
 		files[tspath.ResolvePath(root.Dir, name)] = text
 	}
-	root.FS = utils.NewOverlayVFS(root.FS, files)
+	root.FS = hostfs.NewOverlayVFS(root.FS, files)
 	internalSettings := map[string]any{"import/internal-regex": "^-pkg"}
 	options := map[string]any{"includeInternal": true}
 	invalid := []rule_tester.InvalidTestCase{}
@@ -132,7 +132,7 @@ func TestBundledPackageDirUnion(t *testing.T) {
 			} {
 				files[tspath.ResolvePath(root.Dir, name)] = text
 			}
-			root.FS = utils.NewOverlayVFS(root.FS, files)
+			root.FS = hostfs.NewOverlayVFS(root.FS, files)
 			code := "import \"first\";\nimport \"second\";"
 			errors := append(missing("first", 1, 1, 1, 16), missing("second", 2, 1, 2, 17)...)
 			valid := []rule_tester.ValidTestCase{{Code: `import "first";`, Options: map[string]any{"packageDir": "priority"}}}

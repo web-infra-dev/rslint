@@ -13,7 +13,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/testutil"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestSortPropTypesExtras(t *testing.T) {
@@ -139,12 +139,12 @@ func TestSortPropTypesDoesNotResolveObjectsAcrossFiles(t *testing.T) {
 	root := fixtures.GetRootDir()
 	declarationFile := tspath.ResolvePath(root.Dir, "file.ts")
 	usageFile := tspath.ResolvePath(root.Dir, "react.tsx")
-	fs := utils.NewOverlayVFS(root.FS, map[string]string{
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{
 		declarationFile: `const sharedProps = { z: PropTypes.string, a: PropTypes.string };`,
 		usageFile:       `C.propTypes = sharedProps;`,
 	})
-	host := utils.CreateCompilerHost(root.Dir, fs)
-	program, err := utils.CreateProgram(true, fs, root.Dir, "tsconfig.json", host)
+	host := hostfs.CreateCompilerHost(root.Dir, fs)
+	program, err := hostfs.CreateProgram(true, fs, root.Dir, "tsconfig.json", host)
 	if err != nil {
 		t.Fatalf("create fixture program: %v", err)
 	}

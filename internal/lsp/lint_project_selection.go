@@ -15,7 +15,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/config"
 	"github.com/web-infra-dev/rslint/internal/config/target"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 type lintProgramLoader func(
@@ -149,7 +149,7 @@ func selectConfiguredLintProject(
 ) (selectedLintProject, bool, error) {
 	if serviceRootDirectory != "" {
 		metadataByConfig := make(map[string]*lintProjectMetadata)
-		discovery := utils.NewTypeScriptProjectDiscovery(fs, func(configPath string) (*tsoptions.ParsedCommandLine, error) {
+		discovery := hostfs.NewTypeScriptProjectDiscovery(fs, func(configPath string) (*tsoptions.ParsedCommandLine, error) {
 			metadata, available, err := loaders.metadata(configPath)
 			if err != nil {
 				return nil, err
@@ -274,10 +274,10 @@ func (request *standaloneLintProjectRequest) metadata(
 func (request *standaloneLintProjectRequest) program(
 	metadata *lintProjectMetadata,
 ) (*compiler.Program, *ast.SourceFile, error) {
-	program, err := utils.CreateProgramFromParsedConfigLenientWithProjectReferences(
+	program, err := hostfs.CreateProgramFromParsedConfigLenientWithProjectReferences(
 		false, singleCheckerLintCommandLine(metadata.commandLine),
 		newLintProjectReferenceHost(
-			utils.CreateCompilerHost(tspath.GetDirectoryPath(metadata.configPath), request.filesystem()),
+			hostfs.CreateCompilerHost(tspath.GetDirectoryPath(metadata.configPath), request.filesystem()),
 			request.projects,
 		),
 	)
@@ -333,7 +333,7 @@ func newLintProjectReferenceHost(host compiler.CompilerHost, projects map[string
 }
 
 func (host *lintProjectReferenceHost) GetCurrentDirectory() tspath.RootedDirectoryPath {
-	return utils.HostCurrentDirectory(host.CompilerHost)
+	return hostfs.HostCurrentDirectory(host.CompilerHost)
 }
 
 func (host *lintProjectReferenceHost) GetResolvedProjectReference(fileName tspath.RootedFilePath, path tspath.PathKey) *tsoptions.ParsedCommandLine {
@@ -366,7 +366,7 @@ func lintProjectSnapshotsEqual(selected, built *tsoptions.ParsedCommandLine, fs 
 }
 
 func sourceFileForPath(program *compiler.Program, filename string, fs vfs.FS) *ast.SourceFile {
-	return utils.NewProgramSourceLookup(program, fs).SourceFileForPath(filename, nil)
+	return hostfs.NewProgramSourceLookup(program, fs).SourceFileForPath(filename, nil)
 }
 
 func sourceFileForTarget(
@@ -374,7 +374,7 @@ func sourceFileForTarget(
 	target target.File,
 	fs vfs.FS,
 ) *ast.SourceFile {
-	return utils.NewProgramSourceLookup(program, fs).
+	return hostfs.NewProgramSourceLookup(program, fs).
 		SourceFileForTarget(target.Path, target.CanonicalPath)
 }
 
@@ -382,8 +382,8 @@ func sourceFileForTarget(
 // configured project owns it. Both editor adapters supply the same overlay
 // used for project selection and mark this generation as lacking type info.
 func createStandaloneFallbackProgram(target target.File, fs vfs.FS) (*compiler.Program, *ast.SourceFile, error) {
-	host := utils.CreateCompilerHost(target.ConfigDirectory, fs)
-	program, err := utils.CreateProgramFromOptionsLenient(true, lintprogram.SourceOnlyCompilerOptions(), []string{target.Path}, host)
+	host := hostfs.CreateCompilerHost(target.ConfigDirectory, fs)
+	program, err := hostfs.CreateProgramFromOptionsLenient(true, lintprogram.SourceOnlyCompilerOptions(), []string{target.Path}, host)
 	if err != nil {
 		return nil, nil, fmt.Errorf("create fallback lint program: %w", err)
 	}

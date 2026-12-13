@@ -16,7 +16,7 @@ import (
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestNoHooksExtras(t *testing.T) {
@@ -390,8 +390,8 @@ vitestBeforeEach(() => {});
 import { beforeEach as setup } from '@rstest/core';
 setup(() => {});
 `
-	fs := utils.NewOverlayVFS(root.FS, map[string]string{fileName: code})
-	host := utils.CreateCompilerHost(root.Dir, fs)
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{fileName: code})
+	host := hostfs.CreateCompilerHost(root.Dir, fs)
 	program, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
 		RootFileNames:   []string{fileName},
 		Host:            host,

@@ -5,11 +5,12 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/unicornutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
 // Folding describes the original properties. Before relying on them, check
 // that the objects used to build the options have no potentially escaping use.
-func optionsStayLocal(ctx *rule.RuleContext, evaluator *utils.StaticStringEvaluator, node *ast.Node) bool {
+func optionsStayLocal(ctx *rule.RuleContext, evaluator *staticeval.StaticStringEvaluator, node *ast.Node) bool {
 	refs := optionReferences{ctx: ctx, evaluator: evaluator}
 	if !refs.collectInputs(node) {
 		return false
@@ -24,7 +25,7 @@ func optionsStayLocal(ctx *rule.RuleContext, evaluator *utils.StaticStringEvalua
 
 type optionReferences struct {
 	ctx       *rule.RuleContext
-	evaluator *utils.StaticStringEvaluator
+	evaluator *staticeval.StaticStringEvaluator
 	inputs    map[*ast.Node]bool
 	bindings  map[*ast.Symbol]bool
 }
@@ -44,7 +45,7 @@ func (refs *optionReferences) collectInputs(node *ast.Node) bool {
 	if !ok {
 		return true
 	}
-	if value, known := refs.evaluator.EvalValue(node); known && utils.IsPrimitiveStaticValue(value) {
+	if value, known := refs.evaluator.EvalValue(node); known && staticeval.IsPrimitiveStaticValue(value) {
 		return true
 	}
 	symbol := refs.ctx.Refs.ResolveInFile(node)

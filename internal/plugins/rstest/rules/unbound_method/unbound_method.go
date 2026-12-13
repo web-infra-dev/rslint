@@ -7,6 +7,8 @@ import (
 	unboundMethod "github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/unbound_method"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
+	"github.com/web-infra-dev/rslint/internal/utils/typeutil"
 )
 
 var UnboundMethodRule = rule.Rule{
@@ -112,7 +114,7 @@ var UnboundMethodRule = rule.Rule{
 type asymmetricMatcherAnalysis struct {
 	ctx                rule.RuleContext
 	expect             *rstestUtils.RstestCallAnalysis
-	stableInitializers *utils.StaticStringEvaluator
+	stableInitializers *staticeval.StaticStringEvaluator
 	callResults        map[*ast.Node]bool
 	visitingValues     map[*ast.Node]bool
 	visitingTypes      map[*checker.Type]bool
@@ -129,7 +131,7 @@ func newAsymmetricMatcherAnalysis(ctx rule.RuleContext, expect *rstestUtils.Rste
 	return &asymmetricMatcherAnalysis{
 		ctx:                ctx,
 		expect:             expect,
-		stableInitializers: utils.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs),
+		stableInitializers: staticeval.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs),
 		callResults:        map[*ast.Node]bool{},
 		visitingValues:     map[*ast.Node]bool{},
 		visitingTypes:      map[*checker.Type]bool{},
@@ -235,7 +237,7 @@ func (analysis *asymmetricMatcherAnalysis) collectionMayContainInvokingMatcher(n
 		}
 		return false
 	case ast.KindNewExpression:
-		if utils.IsBuiltinSymbolLike(analysis.ctx.Program(), analysis.ctx.TypeChecker, analysis.ctx.TypeChecker.GetTypeAtLocation(node), "Set") {
+		if typeutil.IsBuiltinSymbolLike(analysis.ctx.Program(), analysis.ctx.TypeChecker, analysis.ctx.TypeChecker.GetTypeAtLocation(node), "Set") {
 			arguments := node.Arguments()
 			return len(arguments) != 0 && analysis.collectionMayContainInvokingMatcher(arguments[0])
 		}
@@ -318,7 +320,7 @@ func (analysis *asymmetricMatcherAnalysis) collectionTypeMayContainInvokingMatch
 				return true
 			}
 		}
-		if !utils.IsBuiltinSymbolLike(analysis.ctx.Program(), analysis.ctx.TypeChecker, part, "Set") {
+		if !typeutil.IsBuiltinSymbolLike(analysis.ctx.Program(), analysis.ctx.TypeChecker, part, "Set") {
 			continue
 		}
 		for _, elementType := range checker.Checker_getTypeArguments(analysis.ctx.TypeChecker, part) {

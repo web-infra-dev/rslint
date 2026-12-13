@@ -12,7 +12,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/testutil/txtarfs"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func syntaxRoot(t *testing.T) rule_tester.Root {
@@ -32,7 +32,7 @@ func syntaxRoot(t *testing.T) rule_tester.Root {
 		}
 		files[tspath.ResolvePath(directory, name)] = string(data)
 	}
-	return rule_tester.Root{Dir: directory, FS: utils.NewOverlayVFS(base.FS, files)}
+	return rule_tester.Root{Dir: directory, FS: hostfs.NewOverlayVFS(base.FS, files)}
 }
 func runSyntaxTests(t *testing.T, valid []rule_tester.ValidTestCase, invalid []rule_tester.InvalidTestCase) {
 	t.Helper()

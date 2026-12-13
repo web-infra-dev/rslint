@@ -9,7 +9,7 @@ import (
 	"github.com/bmatcuk/doublestar/v4"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func resolveDeclaredProjectPaths(fsys vfs.FS, rslintConfig RslintConfig, configDirectory string, rootOverride string) ([]string, error) {
@@ -70,7 +70,7 @@ func resolveProjectPatterns(fsys vfs.FS, patterns ProjectPaths, base string) ([]
 
 		tsconfigPath := tspath.ResolvePath(base, config)
 
-		if !utils.VFSFileExists(fsys, tsconfigPath) {
+		if !hostfs.VFSFileExists(fsys, tsconfigPath) {
 			return nil, fmt.Errorf("tsconfig file %q doesn't exist", tsconfigPath)
 		}
 
@@ -109,7 +109,7 @@ func ResolveTsConfigPathsWithPolicy(rslintConfig RslintConfig, cwd string, fs vf
 			return nil, nil
 		}
 		defaultTsConfig := tspath.ResolvePath(cwd, "tsconfig.json")
-		if utils.VFSFileExists(fs, defaultTsConfig) {
+		if hostfs.VFSFileExists(fs, defaultTsConfig) {
 			return []string{defaultTsConfig}, nil
 		}
 		return nil, nil
@@ -144,7 +144,7 @@ func expandProjectGlob(fsys vfs.FS, configDirectory string, pattern string) ([]s
 	searchRoot := normalizeGlobPath(tspath.ResolvePath(configDirectory, authoredSearchRoot))
 	resolvedPattern := normalizeGlobPath(tspath.ResolvePath(configDirectory, normalizedPattern))
 
-	if !utils.VFSDirectoryExists(fsys, searchRoot) {
+	if !hostfs.VFSDirectoryExists(fsys, searchRoot) {
 		return nil, nil
 	}
 

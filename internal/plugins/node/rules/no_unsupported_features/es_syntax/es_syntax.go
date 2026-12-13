@@ -12,6 +12,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/node/nodeutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
 //go:embed es_syntax.schema.json
@@ -120,7 +121,7 @@ type syntaxChecker struct {
 	enabled         map[string]featureCheck
 	prototypes      map[string][]int
 	diagnostics     []syntaxDiagnostic
-	evaluator       *utils.StaticStringEvaluator
+	evaluator       *staticeval.StaticStringEvaluator
 	expressionTypes map[*ast.Node]string
 }
 
@@ -165,9 +166,9 @@ func (c *syntaxChecker) reportRange(name string, node *ast.Node, loc core.TextRa
 	c.diagnostics = append(c.diagnostics, syntaxDiagnostic{loc, rule.RuleMessage{Id: id, Description: message + " The configured version range is '" + c.version + "'."}})
 }
 
-func (c *syntaxChecker) static() *utils.StaticStringEvaluator {
+func (c *syntaxChecker) static() *staticeval.StaticStringEvaluator {
 	if c.evaluator == nil {
-		c.evaluator = utils.NewStaticStringEvaluatorWithReferenceResolver(nil, c.ctx.SourceFile, c.ctx.Refs)
+		c.evaluator = staticeval.NewStaticStringEvaluatorWithReferenceResolver(nil, c.ctx.SourceFile, c.ctx.Refs)
 		c.evaluator.GlobalAccess = c.ctx.Globals.Access
 	}
 	return c.evaluator

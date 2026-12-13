@@ -9,7 +9,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestNoEmptyObjectTypeCrossFileDeclarationMergeSuggestions(t *testing.T) {
@@ -28,12 +28,12 @@ func TestNoEmptyObjectTypeCrossFileDeclarationMergeSuggestions(t *testing.T) {
 			root := fixtures.GetRootDir()
 			interfacePath := tspath.ResolvePath(root.Dir, "merge-interface.ts")
 			otherPath := tspath.ResolvePath(root.Dir, "merge-other.ts")
-			fs := utils.NewOverlayVFS(root.FS, map[string]string{
+			fs := hostfs.NewOverlayVFS(root.FS, map[string]string{
 				interfacePath: `interface Shared {}`,
 				otherPath:     test.declaration,
 			})
-			host := utils.CreateCompilerHost(root.Dir, fs)
-			program, err := utils.CreateProgram(true, fs, root.Dir, "tsconfig.json", host)
+			host := hostfs.CreateCompilerHost(root.Dir, fs)
+			program, err := hostfs.CreateProgram(true, fs, root.Dir, "tsconfig.json", host)
 			if err != nil {
 				t.Fatalf("failed to create program: %v", err)
 			}

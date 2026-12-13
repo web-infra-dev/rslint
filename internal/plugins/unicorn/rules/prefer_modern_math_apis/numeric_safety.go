@@ -9,6 +9,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
 const numberWrappers = ast.OEKParentheses | ast.OEKAssertions | ast.OEKExpressionsWithTypeArguments
@@ -51,7 +52,7 @@ func staticNumber(ctx rule.RuleContext, node *ast.Node) (float64, bool) {
 		member := argument.AsPropertyAccessExpression()
 		object := utils.ESTreeRuntimeExpression(member.Expression)
 		if ast.IsIdentifier(object) && ast.IsIdentifier(member.Name()) {
-			if value, ok := utils.BuiltinNumberConstant(object.Text(), member.Name().Text()); ok {
+			if value, ok := staticeval.BuiltinNumberConstant(object.Text(), member.Name().Text()); ok {
 				if !ctx.Globals.Access(object.Text()).IsDeclared() || !unicornutil.IsGlobalReference(ctx, object) {
 					return 0, false
 				}

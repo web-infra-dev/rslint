@@ -33,6 +33,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/testutil/txtarfs"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 	"github.com/web-infra-dev/rslint/internal/utils/modules"
 )
 
@@ -231,21 +232,21 @@ func TestSessionReleaseBuildCachePreservesPublishedProgramRealpath(t *testing.T)
 		verifyProgramGenerationPaths(t, bundled.WrapFS(osvfs.FS()), false)
 	})
 	t.Run("cached disk", func(t *testing.T) {
-		verifyProgramGenerationPaths(t, utils.NewCachedDiskFS(), false)
+		verifyProgramGenerationPaths(t, hostfs.NewCachedDiskFS(), false)
 	})
 	t.Run("serial cached disk", func(t *testing.T) {
-		verifyProgramGenerationPaths(t, utils.NewCachedDiskFS(), true)
+		verifyProgramGenerationPaths(t, hostfs.NewCachedDiskFS(), true)
 	})
 	t.Run("cached disk without compiler metadata", func(t *testing.T) {
 		t.Setenv("RSLINT_DISABLE_PROGRAM_METADATA_CACHE", "1")
-		verifyProgramGenerationPaths(t, utils.NewCachedDiskFS(), true)
+		verifyProgramGenerationPaths(t, hostfs.NewCachedDiskFS(), true)
 	})
 	t.Run("overlay and frozen IO", func(t *testing.T) {
-		frozen, err := WithFrozenIO(utils.NewCachedDiskFS(), nil, nil)
+		frozen, err := WithFrozenIO(hostfs.NewCachedDiskFS(), nil, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		verifyProgramGenerationPaths(t, utils.NewOverlayVFS(frozen, nil), false)
+		verifyProgramGenerationPaths(t, hostfs.NewOverlayVFS(frozen, nil), false)
 	})
 }
 
@@ -363,7 +364,7 @@ func TestSessionWithOverlayReusesServiceConfiguration(t *testing.T) {
 	session := NewSession(fs)
 	session.EnableASTReuse()
 	first := load(session)
-	overlay := utils.NewTypedOverlayVFS(fs, map[string]string{a.Path: "export const selected = 2;"})
+	overlay := hostfs.NewTypedOverlayVFS(fs, map[string]string{a.Path: "export const selected = 2;"})
 	second := load(session.WithOverlay(overlay))
 	if first.ProjectKey() == (lintprogram.ProjectKey{}) || first.ProjectKey() != second.ProjectKey() ||
 		first.GetSourceFile(b.Path) != second.GetSourceFile(b.Path) {
@@ -385,11 +386,11 @@ func TestSessionWithOverlayReusesRejectedServiceSelection(t *testing.T) {
 	if set, err := s.BuildProjects(req); err != nil || set.Len() != 0 {
 		t.Fatalf("initial projects %d, err=%v", set.Len(), err)
 	}
-	edit := utils.NewTypedOverlayVFS(fs, map[string]string{file.Path: "export {};"})
+	edit := hostfs.NewTypedOverlayVFS(fs, map[string]string{file.Path: "export {};"})
 	if s.WithOverlay(edit).takePlannedFallback(req) == nil {
 		t.Fatal("unchanged service exclusion should be reusable")
 	}
-	cfg := utils.NewTypedOverlayVFS(fs, map[string]string{tspath.ResolvePath(root, "tsconfig.json"): `{"files":["outside/file.ts"]}`})
+	cfg := hostfs.NewTypedOverlayVFS(fs, map[string]string{tspath.ResolvePath(root, "tsconfig.json"): `{"files":["outside/file.ts"]}`})
 	if set, err := s.WithOverlay(cfg).BuildProjects(req); err != nil || set.Len() != 1 {
 		t.Fatalf("updated service selection %d, err=%v", set.Len(), err)
 	}
@@ -3585,8 +3586,8 @@ func TestLoadProgramsRejectsCaseFoldedSourceWithDifferentCanonicalIdentity(t *te
 			lower: "export const lower = 2;\n",
 		},
 	}
-	host := utils.CreateCompilerHost(configDir, fsys)
-	program, err := utils.CreateProgramFromOptionsLenient(true, &core.CompilerOptions{
+	host := hostfs.CreateCompilerHost(configDir, fsys)
+	program, err := hostfs.CreateProgramFromOptionsLenient(true, &core.CompilerOptions{
 		NoLib:     core.TSTrue,
 		NoResolve: core.TSTrue,
 	}, []string{upper}, host)
@@ -3800,7 +3801,7 @@ func TestProgramInputsKeepFrozenDirectoryAcrossGenerations(t *testing.T) {
 			}
 			assertGeneration(frozen, firstSource)
 			for _, text := range []string{utils.BOM + "export const round = 1;\n", "export const round = 2;\n"} {
-				overlay := utils.NewOverlayVFS(frozen, map[string]string{input.Path: text, input.CanonicalPath: text})
+				overlay := hostfs.NewOverlayVFS(frozen, map[string]string{input.Path: text, input.CanonicalPath: text})
 				assertGeneration(overlay, strings.TrimPrefix(text, utils.BOM))
 				for _, path := range []string{input.Path, input.CanonicalPath} {
 					if utils.SourceHasBOM(overlay, path) != strings.HasPrefix(text, utils.BOM) {
@@ -3902,7 +3903,7 @@ func TestProgramInputsKeepFrozenLeafAndAuthoredLanguage(t *testing.T) {
 			for _, fixed := range []string{utils.BOM + "export const value: number = 2;\n", "export const value: number = 3;\n"} {
 				// The physical project root uses the third, Git-coordinate spelling.
 				// Its overlay lookup must follow the frozen realpath to these keys.
-				assertGeneration(utils.NewOverlayVFS(frozen, map[string]string{input.Path: fixed, input.CanonicalPath: fixed}), fixed)
+				assertGeneration(hostfs.NewOverlayVFS(frozen, map[string]string{input.Path: fixed, input.CanonicalPath: fixed}), fixed)
 			}
 		})
 	}
@@ -4245,7 +4246,7 @@ func TestProgramInputsKeepSelfFileIdentityForFixOverlay(t *testing.T) {
 		t.Fatal("self file identity was re-observed after the namespace changed")
 	}
 	const fixed = "export const fixed = 1;\n"
-	overlay := utils.NewOverlayVFS(frozen, map[string]string{source: utils.BOM + fixed})
+	overlay := hostfs.NewOverlayVFS(frozen, map[string]string{source: utils.BOM + fixed})
 	if text, ok := overlay.ReadFile(alternate); !ok || text != fixed || !utils.SourceHasBOM(overlay, alternate) {
 		t.Fatalf("case alias lost the frozen fix overlay: text=%q readable=%v", text, ok)
 	}
@@ -4963,8 +4964,8 @@ func TestProgramInputsReviewRegressions(t *testing.T) {
 		if content, ok := frozen.ReadFile(tspath.RootedFilePathFromAbsolute(modelLower)); !ok || content != base.files[modelUpper] {
 			t.Fatalf("ReadFile(%q) = (%q, %v), want frozen Model.ts content", modelLower, content, ok)
 		}
-		host := utils.CreateCompilerHost(root, frozen)
-		prog, err := utils.CreateProgram(true, frozen, root, "tsconfig.json", host)
+		host := hostfs.CreateCompilerHost(root, frozen)
+		prog, err := hostfs.CreateProgram(true, frozen, root, "tsconfig.json", host)
 		if err != nil {
 			t.Fatalf("CreateProgram: %v", err)
 		}
@@ -5138,8 +5139,8 @@ func TestProgramInputsReviewRegressions(t *testing.T) {
 		if content, ok := frozen.ReadFile(tspath.RootedFilePathFromAbsolute(lowerDep)); !ok || content != base.files[upperDep] {
 			t.Fatalf("ReadFile(%q) = (%q, %v), want frozen /repo/Src/dep.ts content", lowerDep, content, ok)
 		}
-		host := utils.CreateCompilerHost(root, frozen)
-		prog, err := utils.CreateProgram(true, frozen, root, "tsconfig.json", host)
+		host := hostfs.CreateCompilerHost(root, frozen)
+		prog, err := hostfs.CreateProgram(true, frozen, root, "tsconfig.json", host)
 		if err != nil {
 			t.Fatalf("CreateProgram: %v", err)
 		}
@@ -5878,7 +5879,7 @@ func TestPureSourceOnlyStreamedBatchesReclaimSourceTextPerBatch(t *testing.T) {
 			name = "after-unrelated-project-build"
 		}
 		t.Run(name, func(t *testing.T) {
-			rawFS := utils.NewCachedDiskFS()
+			rawFS := hostfs.NewCachedDiskFS()
 			targets := make([]target.File, 0, totalFiles)
 			policies := make(map[target.File]rslintconfig.ProjectPolicy, totalFiles)
 			for i := range totalFiles {
@@ -6149,7 +6150,7 @@ func TestPlanLoadsCompletionPreservesSessionSnapshotsForReuse(t *testing.T) {
 
 	t.Run("overlay preflight freezes disk sources", func(t *testing.T) {
 		const overlayB = "export const b: number = 20;\n"
-		overlay := utils.NewTypedOverlayVFS(fsys, map[string]string{pathB: overlayB})
+		overlay := hostfs.NewTypedOverlayVFS(fsys, map[string]string{pathB: overlayB})
 		session := NewOverlaySession(overlay)
 		loads, err := session.PlanLoads(request, dir, false)
 		if err != nil || len(loads) != 2 {

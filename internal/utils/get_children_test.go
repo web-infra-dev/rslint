@@ -1,4 +1,4 @@
-package utils
+package utils_test
 
 import (
 	"testing"
@@ -7,6 +7,8 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 // parseJSFile parses JavaScript code with allowJs enabled to trigger JSDoc reparse.
@@ -14,9 +16,9 @@ func parseJSFile(t *testing.T, code string) *ast.SourceFile {
 	t.Helper()
 	rootDir := fixtures.GetRootDir()
 	filePath := tspath.ResolvePath(rootDir.Dir, "test.js")
-	fs := NewOverlayVFS(rootDir.FS, map[string]string{filePath: code})
-	host := CreateCompilerHost(rootDir.Dir, fs)
-	program, err := CreateProgramFromOptions(true, &core.CompilerOptions{
+	fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{filePath: code})
+	host := hostfs.CreateCompilerHost(rootDir.Dir, fs)
+	program, err := hostfs.CreateProgramFromOptions(true, &core.CompilerOptions{
 		AllowJs: core.TSTrue,
 		CheckJs: core.TSTrue,
 		Strict:  core.TSTrue,
@@ -42,7 +44,7 @@ func assertForEachCommentNoPanic(t *testing.T, sourceFile *ast.SourceFile) {
 		}
 	}()
 	var comments []*ast.CommentRange
-	ForEachComment(&sourceFile.Node, func(comment *ast.CommentRange) {
+	utils.ForEachComment(&sourceFile.Node, func(comment *ast.CommentRange) {
 		comments = append(comments, comment)
 	}, sourceFile)
 }

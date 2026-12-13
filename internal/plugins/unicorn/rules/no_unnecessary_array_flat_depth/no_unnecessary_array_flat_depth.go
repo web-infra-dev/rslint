@@ -6,6 +6,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/unicornutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
 const messageID = "no-unnecessary-array-flat-depth"
@@ -26,9 +27,9 @@ func removeDepthArgumentFix(sourceFile *ast.SourceFile, argument *ast.Node) []ru
 
 type staticPassThroughEvaluatorCacheKey struct{}
 
-func staticPassThroughEvaluator(ctx rule.RuleContext) *utils.StaticStringEvaluator {
-	return rule.CachedByFile(ctx, staticPassThroughEvaluatorCacheKey{}, func() *utils.StaticStringEvaluator {
-		return utils.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
+func staticPassThroughEvaluator(ctx rule.RuleContext) *staticeval.StaticStringEvaluator {
+	return rule.CachedByFile(ctx, staticPassThroughEvaluatorCacheKey{}, func() *staticeval.StaticStringEvaluator {
+		return staticeval.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
 	})
 }
 

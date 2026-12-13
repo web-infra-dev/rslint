@@ -3,6 +3,7 @@ package constructor_super
 import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
 func (a *analyzer) expression(n *ast.Node, s paths) paths {
@@ -404,7 +405,7 @@ func (a *analyzer) truthy(n *ast.Node) (bool, bool) {
 		return false, true
 	}
 	if a.truth == nil {
-		a.truth = utils.NewStaticStringEvaluatorWithoutScope()
+		a.truth = staticeval.NewStaticStringEvaluatorWithoutScope()
 	}
 	return a.truth.EvalControlFlowTruthiness(n)
 }
@@ -423,7 +424,7 @@ func (a *analyzer) nullish(n *ast.Node) (bool, bool) {
 		return false, false
 	}
 	if a.truth == nil {
-		a.truth = utils.NewStaticStringEvaluatorWithoutScope()
+		a.truth = staticeval.NewStaticStringEvaluatorWithoutScope()
 	}
 	return a.truth.EvalControlFlowNullish(n)
 }

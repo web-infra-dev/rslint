@@ -12,7 +12,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestNoUselessUndefinedExtras(t *testing.T) {
@@ -438,10 +438,10 @@ func undefinedTestProgram(t *testing.T, name, code string) (*program.Program, st
 	t.Helper()
 	root := fixtures.GetRootDir()
 	file := tspath.ResolvePath(root.Dir, name)
-	fs := utils.NewOverlayVFS(root.FS, map[string]string{file: code})
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{file: code})
 	prog, err := program.NewFromRoots(program.RootOptions{
 		RootFileNames:   []string{file},
-		Host:            utils.CreateCompilerHost(root.Dir, fs),
+		Host:            hostfs.CreateCompilerHost(root.Dir, fs),
 		CompilerOptions: program.SourceOnlyCompilerOptions(),
 	})
 	if err != nil {

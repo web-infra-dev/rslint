@@ -14,7 +14,7 @@ import (
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestNoAsyncPromiseFinallyExtras(t *testing.T) {
@@ -132,8 +132,8 @@ func lintNoAsyncPromiseFinally(t *testing.T, code string, typeAware bool) []rule
 	if typeAware {
 		root := fixtures.GetRootDir()
 		fileName = tspath.ResolvePath(root.Dir, "case.js")
-		fs := utils.NewOverlayVFS(root.FS, map[string]string{fileName: code})
-		compiled, err := utils.CreateProgram(true, fs, root.Dir, "tsconfig.json", utils.CreateCompilerHost(root.Dir, fs))
+		fs := hostfs.NewOverlayVFS(root.FS, map[string]string{fileName: code})
+		compiled, err := hostfs.CreateProgram(true, fs, root.Dir, "tsconfig.json", hostfs.CreateCompilerHost(root.Dir, fs))
 		if err != nil {
 			t.Fatalf("create type-aware program: %v", err)
 		}
@@ -141,11 +141,11 @@ func lintNoAsyncPromiseFinally(t *testing.T, code string, typeAware bool) []rule
 	} else {
 		dir := tspath.NormalizePath(t.TempDir())
 		fileName = tspath.ResolvePath(dir, "case.js")
-		fs := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{fileName: code})
+		fs := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{fileName: code})
 		var err error
 		program, err = lintprogram.NewFromRoots(lintprogram.RootOptions{
 			RootFileNames:   []string{fileName},
-			Host:            utils.CreateCompilerHost(dir, fs),
+			Host:            hostfs.CreateCompilerHost(dir, fs),
 			CompilerOptions: &core.CompilerOptions{Target: core.ScriptTargetESNext},
 			SingleThreaded:  true,
 		})

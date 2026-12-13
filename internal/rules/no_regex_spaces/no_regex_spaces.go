@@ -9,6 +9,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/regexputil"
 )
 
 var (
@@ -23,7 +24,7 @@ var NoRegexSpacesRule = rule.Rule{
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		sf := ctx.SourceFile
 
-		reportAndMaybeFix := func(reportNode *ast.Node, pattern, rawPattern string, rawPatternStart int, flags utils.RegexFlags) {
+		reportAndMaybeFix := func(reportNode *ast.Node, pattern, rawPattern string, rawPatternStart int, flags regexputil.RegexFlags) {
 			// Fast path: skip if raw source has no consecutive spaces. This mirrors
 			// ESLint's early-out — avoids false positives like RegExp(' \ ') where
 			// the parsed pattern has two adjacent spaces but the source doesn't.
@@ -33,7 +34,7 @@ var NoRegexSpacesRule = rule.Rule{
 
 			// Match ESLint's `try { regExpParser.parsePattern(...) } catch { return }`:
 			// skip any pattern that fails to parse under its flags.
-			if !utils.IsValidRegexPattern(pattern, flags) {
+			if !regexputil.IsValidRegexPattern(pattern, flags) {
 				return
 			}
 
@@ -102,7 +103,7 @@ var NoRegexSpacesRule = rule.Rule{
 				flagsStr = flagsNode.AsStringLiteral().Text
 			}
 
-			reportAndMaybeFix(reportNode, pattern, rawPattern, rawPatternStart, utils.ParseRegexFlags(flagsStr))
+			reportAndMaybeFix(reportNode, pattern, rawPattern, rawPatternStart, regexputil.ParseRegexFlags(flagsStr))
 		}
 
 		return rule.RuleListeners{
@@ -114,7 +115,7 @@ var NoRegexSpacesRule = rule.Rule{
 				}
 				nodeRange := utils.TrimNodeTextRange(sf, node)
 				rawPatternStart := nodeRange.Pos() + 1
-				reportAndMaybeFix(node, pattern, pattern, rawPatternStart, utils.ParseRegexFlags(flagsStr))
+				reportAndMaybeFix(node, pattern, pattern, rawPatternStart, regexputil.ParseRegexFlags(flagsStr))
 			},
 			ast.KindCallExpression: func(node *ast.Node) {
 				call := node.AsCallExpression()
@@ -131,9 +132,9 @@ var NoRegexSpacesRule = rule.Rule{
 // collectClassRanges returns byte ranges [start, end) for every character class
 // in the pattern (including v-flag nested classes). Ranges are sorted by start
 // and may overlap (outer wraps inner).
-func collectClassRanges(pattern string, flags utils.RegexFlags) []classRange {
+func collectClassRanges(pattern string, flags regexputil.RegexFlags) []classRange {
 	var ranges []classRange
-	utils.IterateRegexCharacterClasses(pattern, flags, func(start, end int) {
+	regexputil.IterateRegexCharacterClasses(pattern, flags, func(start, end int) {
 		ranges = append(ranges, classRange{start: start, end: end})
 	})
 	// IterateRegexCharacterClasses under v-flag visits nested classes first,

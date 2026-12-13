@@ -7,13 +7,13 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/jest/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/jest/rules/valid_expect_in_promise"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestValidExpectInPromiseRule(t *testing.T) {
 	root := fixtures.GetRootDir()
 	const assignFields = "tsconfig.assign.json"
-	root.FS = utils.NewOverlayVFS(root.FS, map[string]string{
+	root.FS = hostfs.NewOverlayVFS(root.FS, map[string]string{
 		tspath.ResolvePath(root.Dir, assignFields): `{"extends":"./tsconfig.json","compilerOptions":{"useDefineForClassFields":false}}`,
 	})
 	rule_tester.RunRuleTester(

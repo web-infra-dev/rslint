@@ -872,7 +872,7 @@ func TestVFSAndTsgoPathsNormalized(t *testing.T) {
 				case *ast.SelectorExpr:
 					fnName = fun.Sel.Name
 				case *ast.Ident:
-					// Match package-local calls like NewOverlayVFS inside package utils.
+					// Match package-local calls like NewOverlayVFS inside package hostfs.
 					fnName = fun.Name
 				default:
 					return true

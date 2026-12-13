@@ -8,6 +8,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/scope"
 	"github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
 // A declaration directly in a function body can share its name with a
@@ -66,7 +67,7 @@ func analyzeFunctionBindings(ctx rule.RuleContext) *functionBindings {
 		}
 	}
 
-	var propertyNames *utils.StaticStringEvaluator
+	var propertyNames *staticeval.StaticStringEvaluator
 	for _, reference := range manager.References {
 		if !reference.IsValueReference() {
 			continue
@@ -88,7 +89,7 @@ func analyzeFunctionBindings(ctx rule.RuleContext) *functionBindings {
 			continue
 		}
 		if propertyNames == nil {
-			propertyNames = utils.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
+			propertyNames = staticeval.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
 			propertyNames.GlobalAccess = ctx.Globals.Access
 		}
 		if name, ok := propertyNames.EvalAccessExpressionName(access); ok {

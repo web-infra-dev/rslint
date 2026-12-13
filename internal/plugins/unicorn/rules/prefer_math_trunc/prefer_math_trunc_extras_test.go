@@ -14,7 +14,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestPreferMathTruncExtras(t *testing.T) {
@@ -106,9 +106,9 @@ items[index++] |= 0;
 ~~(flag ? 1n : 1.5);`
 	root := fixtures.GetRootDir()
 	fileName := tspath.ResolvePath(root.Dir, "edit-demand.js")
-	fs := utils.NewOverlayVFS(root.FS, map[string]string{fileName: source})
-	host := utils.CreateCompilerHost(root.Dir, fs)
-	compilerProgram, err := utils.CreateProgram(true, fs, root.Dir, "tsconfig.json", host)
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{fileName: source})
+	host := hostfs.CreateCompilerHost(root.Dir, fs)
+	compilerProgram, err := hostfs.CreateProgram(true, fs, root.Dir, "tsconfig.json", host)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -278,11 +278,11 @@ func lintMathTruncBigInt(t *testing.T, code string, typed bool) []rule.RuleDiagn
 	t.Helper()
 	root := fixtures.GetRootDir()
 	fileName := tspath.ResolvePath(root.Dir, "bigint.ts")
-	fs := utils.NewOverlayVFS(root.FS, map[string]string{fileName: code})
-	host := utils.CreateCompilerHost(root.Dir, fs)
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{fileName: code})
+	host := hostfs.CreateCompilerHost(root.Dir, fs)
 	var lintProgram *program.Program
 	if typed {
-		compilerProgram, err := utils.CreateProgram(true, fs, root.Dir, "tsconfig.json", host)
+		compilerProgram, err := hostfs.CreateProgram(true, fs, root.Dir, "tsconfig.json", host)
 		if err != nil {
 			t.Fatal(err)
 		}

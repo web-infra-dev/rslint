@@ -6,7 +6,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	rslintconfig "github.com/web-infra-dev/rslint/internal/config"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func discoverLintTargetsMultiConfigWithPreparedFiles(
@@ -55,7 +55,7 @@ func discoverLintTargetsMultiConfigWithPreparedFiles(
 			continue
 		}
 		for _, filePath := range scope.ExplicitFiles {
-			key := utils.PathKey(tspath.NormalizePath(filePath), "", tspath.CaseSensitive)
+			key := hostfs.PathKey(tspath.NormalizePath(filePath), "", tspath.CaseSensitive)
 			if _, exists := assignedExplicitOwners[key]; !exists {
 				assignedExplicitOwners[key] = configDir
 			}
@@ -66,7 +66,7 @@ func discoverLintTargetsMultiConfigWithPreparedFiles(
 	}
 	filesByConfig := make(map[string][]*explicitLintTarget)
 	for _, explicitFile := range explicitSet.targetsForIdentities(allowFiles) {
-		pathID := utils.PathKey(explicitFile.target.Path, "", tspath.CaseSensitive)
+		pathID := hostfs.PathKey(explicitFile.target.Path, "", tspath.CaseSensitive)
 		if _, assigned := assignedExplicitOwners[pathID]; assigned {
 			continue
 		}
@@ -134,7 +134,7 @@ func discoverLintTargetsMultiConfigWithPreparedFiles(
 			gitPolicy,
 		)
 		for _, target := range targets {
-			pathID := utils.PathKey(tspath.NormalizePath(target.Path), "", tspath.CaseSensitive)
+			pathID := hostfs.PathKey(tspath.NormalizePath(target.Path), "", tspath.CaseSensitive)
 			if _, exists := seen[pathID]; !exists {
 				seen[pathID] = struct{}{}
 				allTargets = append(allTargets, target)
@@ -187,7 +187,7 @@ func discoverLintTargetsForConfigInMap(
 
 	ownedTargets := make([]File, 0, len(targets))
 	for _, target := range targets {
-		targetID := utils.PathKey(tspath.NormalizePath(target.Path), "", tspath.CaseSensitive)
+		targetID := hostfs.PathKey(tspath.NormalizePath(target.Path), "", tspath.CaseSensitive)
 		if assignedOwner, assigned := assignedExplicitOwners[targetID]; assigned {
 			if assignedOwner == configDir {
 				target.ConfigDirectory = configDir

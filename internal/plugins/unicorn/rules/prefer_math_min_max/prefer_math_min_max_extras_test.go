@@ -14,7 +14,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/testutil"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestPreferMathMinMaxExtras(t *testing.T) {
@@ -352,9 +352,9 @@ func sourceOnlyMinMaxProgram(t *testing.T, name, code string) (*program.Program,
 	t.Helper()
 	root := fixtures.GetRootDir()
 	fileName := tspath.ResolvePath(root.Dir, name)
-	fs := utils.NewOverlayVFS(root.FS, map[string]string{fileName: code})
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{fileName: code})
 	sourceProgram, err := program.NewFromRoots(program.RootOptions{
-		RootFileNames: []string{fileName}, Host: utils.CreateCompilerHost(root.Dir, fs),
+		RootFileNames: []string{fileName}, Host: hostfs.CreateCompilerHost(root.Dir, fs),
 		CompilerOptions: program.SourceOnlyCompilerOptions(), SingleThreaded: true,
 	})
 	if err != nil {

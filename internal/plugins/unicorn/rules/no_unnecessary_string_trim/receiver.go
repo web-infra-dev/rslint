@@ -4,11 +4,11 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/unicornutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
 // hasNonStringReceiver follows values that need the rule's Zod or JSDoc checks.
-func hasNonStringReceiver(ctx rule.RuleContext, evaluator *utils.StaticStringEvaluator, receiver *ast.Node) bool {
+func hasNonStringReceiver(ctx rule.RuleContext, evaluator *staticeval.StaticStringEvaluator, receiver *ast.Node) bool {
 	// Bound the work even for cyclic aliases or repeatedly shared branches.
 	remaining := 256
 	var visit func(*ast.Node) bool

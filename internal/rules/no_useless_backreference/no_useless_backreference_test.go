@@ -12,7 +12,9 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/testutil"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
+	"github.com/web-infra-dev/rslint/internal/utils/regexputil"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
 func TestNoUselessBackreferenceRule(t *testing.T) {
@@ -655,12 +657,12 @@ func TestImportedRegExpConstructorAlias(t *testing.T) {
 	rootDir := fixtures.GetRootDir()
 	filePath := tspath.ResolvePath(rootDir.Dir, "file.ts")
 	helperPath := tspath.ResolvePath(rootDir.Dir, "foo.ts")
-	fs := utils.NewOverlayVFS(rootDir.FS, map[string]string{
+	fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{
 		filePath:   `import { regexpFactory } from "./foo"; regexpFactory("\\1(a)");`,
 		helperPath: `export const regexpFactory = RegExp;`,
 	})
-	host := utils.CreateCompilerHost(rootDir.Dir, fs)
-	program, err := utils.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", host)
+	host := hostfs.CreateCompilerHost(rootDir.Dir, fs)
+	program, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", host)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -694,7 +696,7 @@ func TestImportedRegExpConstructorAlias(t *testing.T) {
 func TestRegExpResolutionWithoutTypeInfo(t *testing.T) {
 	rootDir := fixtures.GetRootDir()
 	filePath := tspath.ResolvePath(rootDir.Dir, "file.ts")
-	fs := utils.NewOverlayVFS(rootDir.FS, map[string]string{
+	fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{
 		filePath: `
 RegExp("\\1(a)");
 const R = globalThis.RegExp;
@@ -713,8 +715,8 @@ first("\\1(a)");
 	RegExp("\\1(a)");
 }`,
 	})
-	host := utils.CreateCompilerHost(rootDir.Dir, fs)
-	program, err := utils.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", host)
+	host := hostfs.CreateCompilerHost(rootDir.Dir, fs)
+	program, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", host)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -837,11 +839,11 @@ enum Pattern {
 		fmt.Fprintf(&code, "const rejected_%d = %s;\n", index, expression)
 	}
 
-	fs := utils.NewOverlayVFS(rootDir.FS, map[string]string{
+	fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{
 		filePath: code.String(),
 	})
-	host := utils.CreateCompilerHost(rootDir.Dir, fs)
-	program, err := utils.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", host)
+	host := hostfs.CreateCompilerHost(rootDir.Dir, fs)
+	program, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", host)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -851,7 +853,7 @@ enum Pattern {
 	}
 	typeChecker, done := program.GetTypeChecker(t.Context())
 	defer done()
-	evaluator := utils.NewStaticStringEvaluatorWithSourceFile(typeChecker, sourceFile)
+	evaluator := staticeval.NewStaticStringEvaluatorWithSourceFile(typeChecker, sourceFile)
 
 	seenCandidates := 0
 	seenRejected := 0
@@ -962,7 +964,7 @@ func TestMayContainBackreferenceDoesNotMissParsedBackrefs(t *testing.T) {
 		for _, second := range parts {
 			for _, third := range parts {
 				pattern := first + second + third
-				_, backrefs, ok := parsePattern(pattern, utils.RegexFlags{})
+				_, backrefs, ok := parsePattern(pattern, regexputil.RegexFlags{})
 				if !ok || len(backrefs) == 0 {
 					continue
 				}
@@ -1017,7 +1019,7 @@ func TestAnalyzeBackrefMatchesLegacyDecision(t *testing.T) {
 
 	compared := 0
 	for _, pattern := range patterns {
-		_, backrefs, ok := parsePattern(pattern, utils.RegexFlags{})
+		_, backrefs, ok := parsePattern(pattern, regexputil.RegexFlags{})
 		if !ok {
 			continue
 		}

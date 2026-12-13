@@ -7,7 +7,6 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
-	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
 func TestRuleContextReportWithoutReporterPanics(t *testing.T) {
@@ -440,70 +439,22 @@ func TestRuleContextPerFileHelperSharingAndIsolation(t *testing.T) {
 	if ruleA.ShadowCache() != ruleB.ShadowCache() {
 		t.Fatal("rules on the same file did not share ShadowCache")
 	}
-	if ruleA.StaticStringEvaluator() != ruleB.StaticStringEvaluator() {
-		t.Fatal("rules on the same file did not share StaticStringEvaluator")
-	}
-	if ruleA.StaticStringEvaluatorWithCallEscapes() != ruleB.StaticStringEvaluatorWithCallEscapes() {
-		t.Fatal("rules on the same file did not share StaticStringEvaluatorWithCallEscapes")
-	}
-	if ruleA.StaticStringEvaluator() == ruleA.StaticStringEvaluatorWithCallEscapes() {
-		t.Fatal("ordinary and call-escape StaticStringEvaluators must not share one cache slot")
-	}
-
-	readKeyExpr := sf1.Statements.Nodes[2].AsVariableStatement().DeclarationList.AsVariableDeclarationList().Declarations.Nodes[0].AsVariableDeclaration().Initializer
-	if got, ok := ruleA.StaticStringEvaluator().Eval(readKeyExpr); !ok || got != "alpha" {
-		t.Fatalf("StaticStringEvaluator().Eval(box.key) = %q, %v; want \"alpha\", true", got, ok)
-	}
-	if got, ok := ruleA.StaticStringEvaluatorWithCallEscapes().Eval(readKeyExpr); ok {
-		t.Fatalf("StaticStringEvaluatorWithCallEscapes().Eval(box.key) = %q, true; want unknown after escapeCall", got)
-	}
 
 	ctx2 := RuleContext{
 		SourceFile: sf2,
 		Refs:       refs2,
 	}.WithFileCache(NewFileCache())
-	if ctx2.ShadowCache() == ruleA.ShadowCache() ||
-		ctx2.StaticStringEvaluator() == ruleA.StaticStringEvaluator() ||
-		ctx2.StaticStringEvaluatorWithCallEscapes() == ruleA.StaticStringEvaluatorWithCallEscapes() {
+	if ctx2.ShadowCache() == ruleA.ShadowCache() {
 		t.Fatal("distinct FileCache instances must isolate per-file helpers")
 	}
 	if ruleA.ShadowCache().DeclaresName("Promise") || !ctx2.ShadowCache().DeclaresName("Promise") {
 		t.Fatal("ShadowCache state leaked or bound wrong SourceFile")
 	}
 
-	// Direct unit-test contexts with nil fileCache and nil Refs must still build
-	// working helpers without typed-nil RefStore issues, and honor Globals.Access.
-	builtinExpr := sf1.Statements.Nodes[3].AsVariableStatement().DeclarationList.AsVariableDeclarationList().Declarations.Nodes[0].AsVariableDeclaration().Initializer
+	// Direct unit-test contexts with nil fileCache must not retain ShadowCache.
 	uncached := RuleContext{SourceFile: sf1}
 	firstShadow, secondShadow := uncached.ShadowCache(), uncached.ShadowCache()
 	if firstShadow == secondShadow {
 		t.Fatal("nil FileCache unexpectedly retained ShadowCache")
-	}
-	firstEvaluator, secondEvaluator := uncached.StaticStringEvaluator(), uncached.StaticStringEvaluator()
-	if firstEvaluator == secondEvaluator {
-		t.Fatal("nil FileCache unexpectedly retained StaticStringEvaluator")
-	}
-	if got, ok := uncached.StaticStringEvaluator().Eval(builtinExpr); !ok || got != "42" {
-		t.Fatalf("uncached StaticStringEvaluator().Eval(String(42)) = %q, %v; want \"42\", true", got, ok)
-	}
-	if got, ok := uncached.StaticStringEvaluatorWithCallEscapes().Eval(builtinExpr); !ok || got != "42" {
-		t.Fatalf("uncached StaticStringEvaluatorWithCallEscapes().Eval(String(42)) = %q, %v; want \"42\", true", got, ok)
-	}
-
-	disabledStringCtx := RuleContext{
-		SourceFile: sf1,
-		Globals: NewGlobals(
-			LanguageOptions{},
-			GlobalsInit{},
-			map[string]utils.GlobalAccess{"String": utils.GlobalAccessOff},
-			nil,
-			nil,
-		),
-	}
-	if got, ok := disabledStringCtx.StaticStringEvaluator().Eval(builtinExpr); ok {
-		t.Fatalf("StaticStringEvaluator() ignored Globals.Access(String=off): got %q", got)
-	}
-	if got, ok := disabledStringCtx.StaticStringEvaluatorWithCallEscapes().Eval(builtinExpr); ok {
-		t.Fatalf("StaticStringEvaluatorWithCallEscapes() ignored Globals.Access(String=off): got %q", got)
 	}
 }

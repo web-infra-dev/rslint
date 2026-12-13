@@ -21,7 +21,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rules/id_match"
 	"github.com/web-infra-dev/rslint/internal/testutil"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestIdMatchExtrasNoProject(t *testing.T) {
@@ -208,10 +208,10 @@ func lintWithoutProject(t *testing.T, code string, options []any) []string {
 
 	const root = "/id-match-no-project"
 	fileName := tspath.ResolvePath(root, "file.ts")
-	fs := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{fileName: code})
+	fs := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{fileName: code})
 	sourceProgram, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
 		RootFileNames:   []string{fileName},
-		Host:            utils.CreateCompilerHost(root, fs),
+		Host:            hostfs.CreateCompilerHost(root, fs),
 		CompilerOptions: &core.CompilerOptions{},
 		SingleThreaded:  true,
 	})

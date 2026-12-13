@@ -8,7 +8,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/import/rules/no_deprecated"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/testutil/txtarfs"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func deprecatedRoot(t *testing.T, archiveName string) rule_tester.Root {
@@ -31,7 +31,7 @@ func deprecatedRoot(t *testing.T, archiveName string) rule_tester.Root {
 		}
 		files[tspath.ResolvePath(root.Dir, name)] = string(data)
 	}
-	root.FS = utils.NewOverlayVFS(root.FS, files)
+	root.FS = hostfs.NewOverlayVFS(root.FS, files)
 	return root
 }
 

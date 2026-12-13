@@ -12,7 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 const DefaultFilename = "rslint-suppressions.json"
@@ -133,7 +133,7 @@ func decodeEntries(content []byte, path string) (entries, error) {
 
 func normalizeDriveKeys(data entries) error {
 	for file, rules := range data {
-		key := utils.NormalizeAbsoluteDrive(file)
+		key := hostfs.NormalizeAbsoluteDrive(file)
 		if key == file {
 			continue
 		}

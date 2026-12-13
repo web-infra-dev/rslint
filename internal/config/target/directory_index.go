@@ -6,7 +6,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	rslintconfig "github.com/web-infra-dev/rslint/internal/config"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 type configDirectoryIndex struct {
@@ -48,7 +48,7 @@ func newConfigDirectoryIndexWithPathSpaces(
 		if _, exists := index.configKeyByPath[pathID]; !exists {
 			index.configKeyByPath[pathID] = configKey
 		}
-		foldedPathID := utils.PathKey(normalized, "", tspath.CaseInsensitive)
+		foldedPathID := hostfs.PathKey(normalized, "", tspath.CaseInsensitive)
 		index.caseFoldedConfigKeys[foldedPathID] = append(index.caseFoldedConfigKeys[foldedPathID], configKey)
 
 		canonical, frozen := pathSpaces.PhysicalDirectory(normalized)
@@ -140,7 +140,7 @@ func (index *configDirectoryIndex) nearestConfigForIdentity(
 			return configKey, true
 		}
 		if canonicalParent != "" {
-			candidates := index.caseFoldedConfigKeys[utils.PathKey(lexicalDirectory, "", tspath.CaseInsensitive)]
+			candidates := index.caseFoldedConfigKeys[hostfs.PathKey(lexicalDirectory, "", tspath.CaseInsensitive)]
 			for _, configKey := range candidates {
 				if rslintconfig.ExactPathID(canonicalParent) ==
 					rslintconfig.ExactPathID(index.canonicalByKey[configKey]) {
@@ -188,11 +188,11 @@ func (index *configDirectoryIndex) configKeyForLexicalDirectory(
 	if fsys == nil {
 		return "", false
 	}
-	candidates := index.caseFoldedConfigKeys[utils.PathKey(directory, "", tspath.CaseInsensitive)]
+	candidates := index.caseFoldedConfigKeys[hostfs.PathKey(directory, "", tspath.CaseInsensitive)]
 	if len(candidates) == 0 {
 		return "", false
 	}
-	canonicalDirectory := utils.VFSRealpath(fsys, directory)
+	canonicalDirectory := hostfs.VFSRealpath(fsys, directory)
 	if canonicalDirectory == "" {
 		return "", false
 	}

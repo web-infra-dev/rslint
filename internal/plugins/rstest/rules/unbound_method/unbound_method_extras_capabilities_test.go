@@ -16,13 +16,15 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/testutil/txtarfs"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
+	"github.com/web-infra-dev/rslint/internal/utils/typeutil"
 )
 
 func TestUnboundMethodProgramCapabilities(t *testing.T) {
 	root := txtarfs.MustParseFile(t, "testdata/capabilities.txtar").Materialize(t, "")
 	root = tspath.NormalizePath(root)
 	fs := bundled.WrapFS(osvfs.FS())
-	raw, err := utils.CreateProgram(true, fs, root, "tsconfig.json", utils.CreateCompilerHost(root, fs))
+	raw, err := hostfs.CreateProgram(true, fs, root, "tsconfig.json", hostfs.CreateCompilerHost(root, fs))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -138,7 +140,7 @@ func probeCapabilities(t *testing.T, ctx rule.RuleContext) {
 			case "promise", "thenable":
 				typ := ctx.TypeChecker.GetTypeAtLocation(node.Name())
 				wantPromise := node.Name().Text() == "promise"
-				if utils.IsPromiseLike(ctx.Program(), ctx.TypeChecker, typ) != wantPromise || !utils.IsThenableType(ctx.TypeChecker, node.Name(), typ) {
+				if typeutil.IsPromiseLike(ctx.Program(), ctx.TypeChecker, typ) != wantPromise || !utils.IsThenableType(ctx.TypeChecker, node.Name(), typ) {
 					t.Error("Promise/thenable type capability mismatch")
 				}
 				seen[node.Name().Text()] = true

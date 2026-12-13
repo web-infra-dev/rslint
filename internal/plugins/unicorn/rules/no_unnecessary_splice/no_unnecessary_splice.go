@@ -9,6 +9,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
 var messages = map[string]string{
@@ -24,7 +25,7 @@ var NoUnnecessarySpliceRule = rule.Rule{
 	Name:   "unicorn/no-unnecessary-splice",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		var effects *utils.StaticStringEvaluator
+		var effects *staticeval.StaticStringEvaluator
 		return rule.RuleListeners{ast.KindCallExpression: func(node *ast.Node) {
 			call, ok := unicornutil.MatchDotMethodCall(node, unicornutil.DotMethodCallOptions{Method: "splice"})
 			if !ok || unicornutil.HasOptionalChainElementThroughInstantiation(call.Object) || hasOptionalComputedKey(call.Object) {
@@ -43,7 +44,7 @@ var NoUnnecessarySpliceRule = rule.Rule{
 					return nil
 				}
 				if effects == nil {
-					effects = utils.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
+					effects = staticeval.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
 					effects.GlobalAccess = ctx.Globals.Access
 				}
 				return spliceFixes(ctx, call, replacement, effects)

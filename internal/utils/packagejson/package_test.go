@@ -11,7 +11,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/iovfs"
 	"github.com/web-infra-dev/rslint/internal/program"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 type readCountingFS struct {
@@ -26,9 +26,9 @@ func (f *readCountingFS) ReadFile(p tspath.RootedFilePath) (string, bool) {
 
 func metadataProgram(t testing.TB, files map[string]string) *program.Program {
 	t.Helper()
-	fs := utils.NewOverlayVFS(iovfs.From(fstest.MapFS{}, tspath.CaseSensitive), files)
+	fs := hostfs.NewOverlayVFS(iovfs.From(fstest.MapFS{}, tspath.CaseSensitive), files)
 	p, err := program.NewFromRoots(program.RootOptions{
-		Host: utils.CreateCompilerHost("/package-metadata", fs), CompilerOptions: &core.CompilerOptions{NoLib: core.TSTrue},
+		Host: hostfs.CreateCompilerHost("/package-metadata", fs), CompilerOptions: &core.CompilerOptions{NoLib: core.TSTrue},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -112,14 +112,14 @@ func TestNearestPackagePolicies(t *testing.T) {
 }
 
 func TestReadTextSharesCacheWithRead(t *testing.T) {
-	base := utils.NewOverlayVFS(iovfs.From(fstest.MapFS{}, tspath.CaseSensitive), map[string]string{
+	base := hostfs.NewOverlayVFS(iovfs.From(fstest.MapFS{}, tspath.CaseSensitive), map[string]string{
 		"/package-metadata/package.json":            `{"name":"demo","scripts":{"build":"tsc"}}`,
 		"/package-metadata/invalid/package.json":    "{",
 		"/package-metadata/concurrent/package.json": `{"name":"conc","exports":"./index.js"}`,
 	})
 	counting := &readCountingFS{FS: base}
 	p, err := program.NewFromRoots(program.RootOptions{
-		Host: utils.CreateCompilerHost("/package-metadata", counting), CompilerOptions: &core.CompilerOptions{NoLib: core.TSTrue},
+		Host: hostfs.CreateCompilerHost("/package-metadata", counting), CompilerOptions: &core.CompilerOptions{NoLib: core.TSTrue},
 	})
 	if err != nil {
 		t.Fatal(err)

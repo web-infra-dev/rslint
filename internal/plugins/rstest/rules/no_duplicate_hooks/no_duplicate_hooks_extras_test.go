@@ -15,7 +15,7 @@ import (
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestNoDuplicateHooksExtras(t *testing.T) {
@@ -147,10 +147,10 @@ func TestNoDuplicateHooksSourceOnly(t *testing.T) {
 setup(() => {});
 setup(() => {});
 describe('suite', () => { afterAll(() => {}); afterAll(() => {}); });`
-	fs := utils.NewOverlayVFS(root.FS, map[string]string{fileName: code})
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{fileName: code})
 	program, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
 		RootFileNames:   []string{fileName},
-		Host:            utils.CreateCompilerHost(root.Dir, fs),
+		Host:            hostfs.CreateCompilerHost(root.Dir, fs),
 		CompilerOptions: &core.CompilerOptions{Module: core.ModuleKindESNext},
 		SingleThreaded:  true,
 	})

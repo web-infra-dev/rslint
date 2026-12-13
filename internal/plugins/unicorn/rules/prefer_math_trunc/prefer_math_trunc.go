@@ -10,6 +10,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/unicornutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
 // https://github.com/sindresorhus/eslint-plugin-unicorn/blob/v79.0.0/rules/prefer-math-trunc.js
@@ -58,7 +59,7 @@ func checkBitwise(ctx *rule.RuleContext, node *ast.Node) {
 
 func assignmentTargetHasSideEffect(target *ast.Node) bool {
 	target = utils.SkipAssertionsAndParens(target)
-	evaluator := utils.NewStaticStringEvaluatorWithoutScope()
+	evaluator := staticeval.NewStaticStringEvaluatorWithoutScope()
 	if receiver, key := utils.MemberExpressionParts(target); receiver != nil {
 		// The rewrite evaluates the receiver and computed key twice, while
 		// reading the final property value once.

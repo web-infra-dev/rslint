@@ -12,7 +12,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	rslintconfig "github.com/web-infra-dev/rslint/internal/config"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 type configCandidate struct {
@@ -103,11 +103,11 @@ func (coordinator *moduleLoadCoordinator) loadCandidates(rawCandidates []configC
 		candidate.directory = tspath.NormalizePath(candidate.directory)
 		if candidate.physicalDirectory == "" {
 			candidate.physicalDirectory = candidate.directory
-			if physical := utils.VFSRealpath(coordinator.fs, candidate.directory); physical != "" {
+			if physical := hostfs.VFSRealpath(coordinator.fs, candidate.directory); physical != "" {
 				candidate.physicalDirectory = tspath.NormalizePath(physical)
 			}
 		}
-		identity := utils.PathKey(candidate.path, "", utils.VFSCaseSensitivity(coordinator.fs))
+		identity := hostfs.PathKey(candidate.path, "", hostfs.VFSCaseSensitivity(coordinator.fs))
 		if state := coordinator.stateByIdentity[identity]; state != nil {
 			if err := coordinator.validateNativeCaseAlias(state.candidate, candidate); err != nil {
 				return err
@@ -163,7 +163,7 @@ func (coordinator *moduleLoadCoordinator) loadCandidates(rawCandidates []configC
 		// owner spelling. Distinct lexical aliases may fail independently;
 		// the catalog validates only the final effective owners for ambiguity.
 		ownerID := configOwnerIdentity{
-			lexicalDirectory:  utils.PathKey(candidate.directory, "", utils.VFSCaseSensitivity(coordinator.fs)),
+			lexicalDirectory:  hostfs.PathKey(candidate.directory, "", hostfs.VFSCaseSensitivity(coordinator.fs)),
 			physicalDirectory: rslintconfig.ExactPathID(candidate.physicalDirectory),
 		}
 		if owner, exists := coordinator.ownerByIdentity[ownerID]; exists {
@@ -225,7 +225,7 @@ func (coordinator *moduleLoadCoordinator) loadCandidates(rawCandidates []configC
 			loadedStates = append(loadedStates, state)
 			coordinator.configsLoaded++
 		}
-		identity := utils.PathKey(candidate.path, "", utils.VFSCaseSensitivity(coordinator.fs))
+		identity := hostfs.PathKey(candidate.path, "", hostfs.VFSCaseSensitivity(coordinator.fs))
 		coordinator.stateByIdentity[identity] = state
 		for aliasPath := range group.aliases {
 			coordinator.statesByPath[aliasPath] = state
@@ -259,23 +259,23 @@ func (coordinator *moduleLoadCoordinator) validateNativeCaseAlias(left configCan
 		}
 		return nil
 	}
-	if utils.VFSCaseSensitive(coordinator.fs) || !strings.EqualFold(left.path, right.path) {
+	if hostfs.VFSCaseSensitive(coordinator.fs) || !strings.EqualFold(left.path, right.path) {
 		return fmt.Errorf("config candidate identity collision between %q and %q", left.path, right.path)
 	}
 	physicalPath := func(path string) string {
-		if realPath := utils.VFSRealpath(coordinator.fs, path); realPath != "" {
+		if realPath := hostfs.VFSRealpath(coordinator.fs, path); realPath != "" {
 			return tspath.NormalizePath(realPath)
 		}
 		return tspath.NormalizePath(path)
 	}
 	samePhysicalPath := func(leftPath string, rightPath string) bool {
-		if utils.PathKey(leftPath, "", tspath.CaseSensitive) == utils.PathKey(rightPath, "", tspath.CaseSensitive) {
+		if hostfs.PathKey(leftPath, "", tspath.CaseSensitive) == hostfs.PathKey(rightPath, "", tspath.CaseSensitive) {
 			return true
 		}
 		// Realpath may preserve native case aliases (notably EvalSymlinks on
 		// macOS). Verify both directory and file identities without assuming
 		// that distinct spellings mean distinct filesystem objects.
-		leftInfo, rightInfo := utils.VFSStat(coordinator.fs, leftPath), utils.VFSStat(coordinator.fs, rightPath)
+		leftInfo, rightInfo := hostfs.VFSStat(coordinator.fs, leftPath), hostfs.VFSStat(coordinator.fs, rightPath)
 		return leftInfo != nil && rightInfo != nil && os.SameFile(leftInfo, rightInfo)
 	}
 	leftPhysicalDirectory := left.physicalDirectory

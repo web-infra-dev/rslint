@@ -4,6 +4,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
 // PlainParameterIdentifier returns the identifier declared by a parameter
@@ -100,7 +101,7 @@ func referencePropertyName(node *ast.Node, comparison bool, evaluateKey func(*as
 	if evaluateKey != nil {
 		return evaluateKey(key)
 	}
-	return utils.NewStaticStringEvaluatorWithoutScope().EvalToString(key)
+	return staticeval.NewStaticStringEvaluatorWithoutScope().EvalToString(key)
 }
 
 // IsGlobalReference reports whether an identifier refers to an environment

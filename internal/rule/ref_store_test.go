@@ -14,6 +14,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	"github.com/web-infra-dev/rslint/internal/testutil/txtarfs"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 // newBoundRefStore parses source as fileName, binds it (populating symbols
@@ -58,9 +59,9 @@ func newCheckedRefStoreWithFile(t *testing.T, fileName string, source string, ts
 		tsconfigName = "tsconfig.ref-store-test.json"
 		overlay[tspath.ResolvePath(rootDir.Dir, tsconfigName)] = tsconfig
 	}
-	fs := utils.NewOverlayVFS(rootDir.FS, overlay)
+	fs := hostfs.NewOverlayVFS(rootDir.FS, overlay)
 
-	program, err := utils.CreateProgram(true, fs, rootDir.Dir, tsconfigName, utils.CreateCompilerHost(rootDir.Dir, fs))
+	program, err := hostfs.CreateProgram(true, fs, rootDir.Dir, tsconfigName, hostfs.CreateCompilerHost(rootDir.Dir, fs))
 	if err != nil {
 		t.Fatalf("CreateProgram: %v", err)
 	}
@@ -78,7 +79,7 @@ func newCheckedRefStoreFromFixture(t *testing.T, archive *txtarfs.Archive, prefi
 	dir := tspath.NormalizePath(archive.Materialize(t, prefix))
 	fs := bundled.WrapFS(osvfs.FS())
 
-	program, err := utils.CreateProgram(true, fs, dir, "tsconfig.json", utils.CreateCompilerHost(dir, fs))
+	program, err := hostfs.CreateProgram(true, fs, dir, "tsconfig.json", hostfs.CreateCompilerHost(dir, fs))
 	if err != nil {
 		t.Fatalf("CreateProgram: %v", err)
 	}

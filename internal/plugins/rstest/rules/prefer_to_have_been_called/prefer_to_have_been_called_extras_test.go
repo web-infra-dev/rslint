@@ -13,7 +13,7 @@ import (
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestPreferToHaveBeenCalledExtras(t *testing.T) {
@@ -227,9 +227,9 @@ expect(null).toHaveBeenCalledTimes(0);
 await check.poll(function () { this.toBeNull(); return fn; }).toHaveBeenCalledTimes(0);`
 	root := fixtures.GetRootDir()
 	fileName := tspath.ResolvePath(root.Dir, "called-source-only.ts")
-	fs := utils.NewOverlayVFS(root.FS, map[string]string{fileName: code})
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{fileName: code})
 	program, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
-		RootFileNames: []string{fileName}, Host: utils.CreateCompilerHost(root.Dir, fs),
+		RootFileNames: []string{fileName}, Host: hostfs.CreateCompilerHost(root.Dir, fs),
 		CompilerOptions: &core.CompilerOptions{Module: core.ModuleKindESNext}, SingleThreaded: true,
 	})
 	if err != nil {

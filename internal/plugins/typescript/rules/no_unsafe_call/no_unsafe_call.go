@@ -5,6 +5,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/typeutil"
 )
 
 type callMessageSet struct {
@@ -122,7 +123,7 @@ var NoUnsafeCallRule = rule.CreateRule(rule.Rule{
 				return
 			}
 
-			if utils.IsBuiltinSymbolLike(program, ctx.TypeChecker, t, functionSymbolNames...) {
+			if typeutil.IsBuiltinSymbolLike(program, ctx.TypeChecker, t, functionSymbolNames...) {
 				// this also matches subtypes of `Function`, like `interface Foo extends Function {}`.
 				//
 				// For weird TS reasons that I don't understand, these are

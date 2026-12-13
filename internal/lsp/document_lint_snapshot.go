@@ -13,7 +13,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/config/target"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rules"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 // documentLintSnapshot freezes every config-sensitive fact for one editor
@@ -348,7 +348,7 @@ func (s *Server) documentWorkspaceDirectory(file target.File, pathSpaces *config
 	if fs != nil {
 		fs = cachedvfs.From(fs)
 	}
-	directory := utils.DirectoryIdentity{LexicalPath: tspath.GetDirectoryPath(file.Path), CanonicalPath: file.CanonicalParentPath}
+	directory := hostfs.DirectoryIdentity{LexicalPath: tspath.GetDirectoryPath(file.Path), CanonicalPath: file.CanonicalParentPath}
 	selected, depth := "", 0
 	for _, root := range roots {
 		root = tspath.NormalizePath(root)
@@ -356,7 +356,7 @@ func (s *Server) documentWorkspaceDirectory(file target.File, pathSpaces *config
 			continue
 		}
 		physical, _ := pathSpaces.PhysicalDirectory(root)
-		boundary, contains := utils.DirectorySearchBoundary(directory, utils.DirectoryIdentity{LexicalPath: root, CanonicalPath: physical}, fs)
+		boundary, contains := hostfs.DirectorySearchBoundary(directory, hostfs.DirectoryIdentity{LexicalPath: root, CanonicalPath: physical}, fs)
 		if !contains {
 			continue
 		}

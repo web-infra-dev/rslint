@@ -9,6 +9,9 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/regexputil"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
+	"github.com/web-infra-dev/rslint/internal/utils/typeutil"
 )
 
 // https://eslint.org/docs/latest/rules/no-useless-backreference
@@ -37,7 +40,7 @@ var NoUselessBackreferenceRule = rule.Rule{
 				if mayUseRegExp && isRegexLiteralHandledByConstructor(ctx, node, calleeCache) {
 					return
 				}
-				rxFlags := utils.ParseRegexFlags(flags)
+				rxFlags := regexputil.ParseRegexFlags(flags)
 				checkRegex(ctx, node, pattern, rxFlags)
 			},
 		}
@@ -46,10 +49,10 @@ var NoUselessBackreferenceRule = rule.Rule{
 		}
 		calleeCache = &regExpCalleeCache{}
 
-		var eval *utils.StaticStringEvaluator
-		getEval := func() *utils.StaticStringEvaluator {
+		var eval *staticeval.StaticStringEvaluator
+		getEval := func() *staticeval.StaticStringEvaluator {
 			if eval == nil {
-				eval = utils.NewStaticStringEvaluatorWithSourceFile(ctx.TypeChecker, ctx.SourceFile)
+				eval = staticeval.NewStaticStringEvaluatorWithSourceFile(ctx.TypeChecker, ctx.SourceFile)
 			}
 			return eval
 		}
@@ -99,7 +102,7 @@ func handleRegExpConstructor(
 	callNode *ast.Node,
 	callee *ast.Node,
 	args *ast.NodeList,
-	getEval func() *utils.StaticStringEvaluator,
+	getEval func() *staticeval.StaticStringEvaluator,
 	calleeCache *regExpCalleeCache,
 ) {
 	if args == nil || len(args.Nodes) == 0 {
@@ -159,7 +162,7 @@ func handleRegExpConstructor(
 		}
 	}
 
-	rxFlags := utils.ParseRegexFlags(flags)
+	rxFlags := regexputil.ParseRegexFlags(flags)
 	checkRegex(ctx, callNode, pattern, rxFlags)
 }
 
@@ -383,7 +386,7 @@ func classifyBuiltinRegExpConstructorType(
 	if result, ok := cache.types[t]; ok {
 		return result, true
 	}
-	result := utils.IsBuiltinSymbolLike(ctx.Program(), ctx.TypeChecker, t, "RegExpConstructor")
+	result := typeutil.IsBuiltinSymbolLike(ctx.Program(), ctx.TypeChecker, t, "RegExpConstructor")
 	if cache.types == nil {
 		cache.types = make(map[*checker.Type]bool)
 	}
@@ -733,7 +736,7 @@ func isRegExpGlobalReference(ctx rule.RuleContext, identifier *ast.Node) bool {
 
 // checkRegex parses the pattern and reports useless backreferences. `node` is
 // the AST node receiving the diagnostic (the regex literal or RegExp call).
-func checkRegex(ctx rule.RuleContext, node *ast.Node, pattern string, flags utils.RegexFlags) {
+func checkRegex(ctx rule.RuleContext, node *ast.Node, pattern string, flags regexputil.RegexFlags) {
 	if !mayContainBackreference(pattern) {
 		return
 	}

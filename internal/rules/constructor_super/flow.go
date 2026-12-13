@@ -3,7 +3,7 @@ package constructor_super
 import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/rule"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
 // Each bit represents paths with an actual successful super() call, or without
@@ -71,7 +71,7 @@ type analyzer struct {
 	possible, instanceElements bool
 	reports                    map[*ast.Node]rule.RuleMessage
 	statementsCache            map[statementKey]statementResult
-	truth                      *utils.StaticStringEvaluator
+	truth                      *staticeval.StaticStringEvaluator
 	exceptions                 *paths
 }
 

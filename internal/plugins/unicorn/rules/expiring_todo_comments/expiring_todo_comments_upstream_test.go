@@ -11,7 +11,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/testutil/txtarfs"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func upstreamRoot(t *testing.T) rule_tester.Root {
@@ -30,7 +30,7 @@ func upstreamRoot(t *testing.T) rule_tester.Root {
 		}
 		files[tspath.ResolvePath(root.Dir, name)] = string(data)
 	}
-	return rule_tester.Root{Dir: root.Dir, FS: utils.NewOverlayVFS(root.FS, files)}
+	return rule_tester.Root{Dir: root.Dir, FS: hostfs.NewOverlayVFS(root.FS, files)}
 }
 
 // The Go tester registers the rule as "test"; JS keeps the public rule ID.

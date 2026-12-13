@@ -4,12 +4,13 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
 // IsString proves that an expression produces a string primitive. Unlike
 // !IsKnownNonString, unknown values are rejected. Static folding shares the
 // caller's evaluator so mutation and side-effect checks retain their policy.
-func IsString(ctx rule.RuleContext, node *ast.Node, evaluator *utils.StaticStringEvaluator) bool {
+func IsString(ctx rule.RuleContext, node *ast.Node, evaluator *staticeval.StaticStringEvaluator) bool {
 	// This predicate proves source-level behavior, including authored TS types;
 	// ambient inference must not turn mutable values into string proofs.
 	ctx.TypeChecker = nil
@@ -20,7 +21,7 @@ func IsString(ctx rule.RuleContext, node *ast.Node, evaluator *utils.StaticStrin
 
 // IsStringWithTypeInformation extends source proofs with project types,
 // preserving local runtime bindings and the checker's flow narrowing.
-func IsStringWithTypeInformation(ctx rule.RuleContext, node *ast.Node, evaluator *utils.StaticStringEvaluator) bool {
+func IsStringWithTypeInformation(ctx rule.RuleContext, node *ast.Node, evaluator *staticeval.StaticStringEvaluator) bool {
 	node = utils.ESTreeRuntimeExpression(node)
 	if IsString(ctx, node, evaluator) {
 		return true
@@ -34,7 +35,7 @@ func IsStringWithTypeInformation(ctx rule.RuleContext, node *ast.Node, evaluator
 		})
 }
 
-func hasConflictingStringBinding(ctx rule.RuleContext, node *ast.Node, evaluator *utils.StaticStringEvaluator, state *stringReceiverWalkState) (conflicting bool) {
+func hasConflictingStringBinding(ctx rule.RuleContext, node *ast.Node, evaluator *staticeval.StaticStringEvaluator, state *stringReceiverWalkState) (conflicting bool) {
 	node = utils.ESTreeRuntimeExpression(node)
 	if node == nil {
 		return false
@@ -123,7 +124,7 @@ func hasConflictingStringBinding(ctx rule.RuleContext, node *ast.Node, evaluator
 
 // Unicorn allows an unmodified let/var initializer as direct string evidence,
 // while its recursive type proof uses the stricter control-flow evaluator.
-func isString(ctx rule.RuleContext, node *ast.Node, evaluator *utils.StaticStringEvaluator, state *stringReceiverWalkState) bool {
+func isString(ctx rule.RuleContext, node *ast.Node, evaluator *staticeval.StaticStringEvaluator, state *stringReceiverWalkState) bool {
 	node = utils.ESTreeRuntimeExpression(node)
 	if node == nil {
 		return false
@@ -154,7 +155,7 @@ func isString(ctx rule.RuleContext, node *ast.Node, evaluator *utils.StaticStrin
 	return known && stringValue && !HasJSDocTypeReference(ctx, node, make(map[*ast.Symbol]bool))
 }
 
-func isStringValue(ctx rule.RuleContext, node *ast.Node, evaluator *utils.StaticStringEvaluator, state *stringReceiverWalkState) (stringResult bool) {
+func isStringValue(ctx rule.RuleContext, node *ast.Node, evaluator *staticeval.StaticStringEvaluator, state *stringReceiverWalkState) (stringResult bool) {
 	if node == nil || state.depth >= maxStringReceiverDepth || state.steps >= maxStringReceiverSteps {
 		return false
 	}

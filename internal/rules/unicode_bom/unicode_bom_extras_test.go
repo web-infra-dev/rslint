@@ -10,7 +10,7 @@ import (
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 	"gotest.tools/v3/assert"
 )
 
@@ -353,10 +353,10 @@ func runUnicodeBom(t *testing.T, code string, demand rule.EditDemand) []rule.Rul
 	root := fixtures.GetRootDir()
 	fileName := "file.ts"
 	filePath := tspath.ResolvePath(root.Dir, fileName)
-	fs := utils.NewOverlayVFS(root.FS, map[string]string{filePath: code})
-	host := utils.CreateCompilerHost(root.Dir, fs)
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{filePath: code})
+	host := hostfs.CreateCompilerHost(root.Dir, fs)
 
-	program, err := utils.CreateProgram(true, fs, root.Dir, "tsconfig.json", host)
+	program, err := hostfs.CreateProgram(true, fs, root.Dir, "tsconfig.json", host)
 	assert.NilError(t, err)
 
 	var diagnostics []rule.RuleDiagnostic

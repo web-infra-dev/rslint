@@ -10,7 +10,7 @@ import (
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestNoImportAssignRule(t *testing.T) {
@@ -757,9 +757,9 @@ func lintNoImportAssignForComparison(
 	rootDir := fixtures.GetRootDir()
 	fileName := "file.ts"
 	filePath := tspath.ResolvePath(rootDir.Dir, fileName)
-	fs := utils.NewOverlayVFS(rootDir.FS, map[string]string{filePath: code})
-	host := utils.CreateCompilerHost(rootDir.Dir, fs)
-	program, err := utils.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", host)
+	fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{filePath: code})
+	host := hostfs.CreateCompilerHost(rootDir.Dir, fs)
+	program, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", host)
 	if err != nil {
 		t.Fatal(err)
 	}

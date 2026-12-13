@@ -14,7 +14,7 @@ import (
 	rslintconfig "github.com/web-infra-dev/rslint/internal/config"
 	"github.com/web-infra-dev/rslint/internal/config/target"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 // unboundRootBatchSize bounds each streamed source-only Program when no target
@@ -87,7 +87,7 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 	if request.Scope == AllDeclared {
 		projectCount = len(plan.specs)
 	}
-	cs := utils.VFSCaseSensitivity(s.FS())
+	cs := hostfs.VFSCaseSensitivity(s.FS())
 	var unboundBatches [][]target.File
 	var knownUnboundPaths map[tspath.PathKey]string
 	if !compilerRoots && !request.SkipLintBinding {
@@ -259,8 +259,8 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 					for _, file := range files {
 						storeSourceTargetMapping(binding.LintTargetBySourcePath, file.Path, file.CanonicalPath, file)
 					}
-					if !compilerRoots && allRootsSupportedByParser(files, utils.VFSCaseSensitivity(s.FS())) {
-						err = s.appendRootPrograms(&binding, groupUnboundTargets(files, cwd, utils.VFSCaseSensitivity(s.FS())), cwd, request.SingleThreaded)
+					if !compilerRoots && allRootsSupportedByParser(files, hostfs.VFSCaseSensitivity(s.FS())) {
+						err = s.appendRootPrograms(&binding, groupUnboundTargets(files, cwd, hostfs.VFSCaseSensitivity(s.FS())), cwd, request.SingleThreaded)
 					} else {
 						err = s.appendCompatibilityPrograms(&binding, files, cwd, request.SingleThreaded)
 					}
@@ -289,7 +289,7 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 			if specIndexByConfigPath == nil {
 				specIndexByConfigPath = make(map[tspath.PathKey]int, len(plan.specs))
 				for idx, candidate := range plan.specs {
-					specIndexByConfigPath[utils.PathKey(candidate.tsconfigPath, "", cs)] = idx
+					specIndexByConfigPath[hostfs.PathKey(candidate.tsconfigPath, "", cs)] = idx
 				}
 			}
 			rootFileCount = estimatedConfiguredRootCount(owner, parsed, execution.slots, specIndexByConfigPath, cs)
@@ -678,7 +678,7 @@ func partitionUnboundRootBatches(
 		} else {
 			normalized = tspath.ResolvePath(cwd, file.Path)
 		}
-		knownPaths[utils.PathKey(normalized, cwd, cs)] = normalized
+		knownPaths[hostfs.PathKey(normalized, cwd, cs)] = normalized
 	}
 	batchCount := (len(sorted) + unboundRootBatchSize - 1) / unboundRootBatchSize
 	batches := make([][]target.File, 0, batchCount)
@@ -752,7 +752,7 @@ func (s *Session) hasIndependentRoots(parsed *tsoptions.ParsedCommandLine, files
 	}
 	options := parsed.CompilerOptions()
 	supported := tsoptions.GetSupportedExtensionsWithJsonIfResolveJsonModule(options, tsoptions.GetSupportedExtensions(options, nil))
-	cs := utils.VFSCaseSensitivity(s.FS())
+	cs := hostfs.VFSCaseSensitivity(s.FS())
 	roots := make(map[string]struct{}, len(parsed.FileNames()))
 	identities := make(map[tspath.PathKey]string, len(parsed.FileNames()))
 	for _, name := range parsed.FileNames() {
@@ -792,10 +792,10 @@ func (s *Session) hasIndependentRoots(parsed *tsoptions.ParsedCommandLine, files
 // reference mode. Unknown metadata retains the complete binding path and its
 // authoritative validation/error order.
 func (s *Session) referencesLeaveRootsUnchanged(parsed *tsoptions.ParsedCommandLine, files []target.File) bool {
-	cs := utils.VFSCaseSensitivity(s.FS())
+	cs := hostfs.VFSCaseSensitivity(s.FS())
 	selected := make(map[tspath.PathKey]struct{}, len(files))
 	for _, file := range files {
-		selected[utils.PathKey(file.Path, "", cs)] = struct{}{}
+		selected[hostfs.PathKey(file.Path, "", cs)] = struct{}{}
 	}
 	root := cs.PathKey(parsed.ConfigName().AsPath())
 	seen := make(map[tspath.PathKey]struct{})

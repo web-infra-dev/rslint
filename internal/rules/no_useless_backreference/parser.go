@@ -16,7 +16,7 @@ import (
 	"strconv"
 	"unicode/utf8"
 
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/regexputil"
 )
 
 // rxNodeKind is a regex AST node kind.
@@ -56,7 +56,7 @@ func isNegativeLookaround(n *rxNode) bool { return n != nil && n.kind == nkLooka
 
 // parsePattern parses a regex pattern and returns the root Pattern node and a
 // flat list of backreference nodes. Returns ok=false on syntax errors.
-func parsePattern(pattern string, flags utils.RegexFlags) (root *rxNode, backrefs []*rxNode, ok bool) {
+func parsePattern(pattern string, flags regexputil.RegexFlags) (root *rxNode, backrefs []*rxNode, ok bool) {
 	totalGroups, hasNamedGroups, nodeCapacity, backrefCapacity, scanOk := scanGroups(pattern, flags)
 	if !scanOk {
 		return nil, nil, false
@@ -99,7 +99,7 @@ func parsePattern(pattern string, flags utils.RegexFlags) (root *rxNode, backref
 
 type rxParser struct {
 	pattern        string
-	flags          utils.RegexFlags
+	flags          regexputil.RegexFlags
 	pos            int
 	totalGroups    int
 	hasNamedGroups bool
@@ -158,7 +158,7 @@ func (p *rxParser) parseTerm(parent *rxNode) bool {
 			return false
 		}
 	case '[':
-		end, ok := utils.ClassEnd(p.pattern, p.pos, p.flags)
+		end, ok := regexputil.ClassEnd(p.pattern, p.pos, p.flags)
 		if !ok {
 			return false
 		}
@@ -373,7 +373,7 @@ func (p *rxParser) parseEscape(parent *rxNode) bool {
 		// All other escapes (\x, \u, \c, \p, \P, \d, identity escapes, etc.)
 		// — defer to the shared utility, which knows the precise byte width
 		// for each form under each flag mode.
-		step, ok := utils.SkipPatternEscape(p.pattern, p.pos, p.flags)
+		step, ok := regexputil.SkipPatternEscape(p.pattern, p.pos, p.flags)
 		if !ok {
 			return false
 		}
@@ -384,7 +384,7 @@ func (p *rxParser) parseEscape(parent *rxNode) bool {
 
 // scanGroups walks the pattern to count capturing groups and detect whether
 // any are named. Skips over character classes and escapes correctly.
-func scanGroups(pattern string, flags utils.RegexFlags) (
+func scanGroups(pattern string, flags regexputil.RegexFlags) (
 	totalGroups int,
 	hasNamedGroups bool,
 	nodeCapacity int,
@@ -413,7 +413,7 @@ func scanGroups(pattern string, flags utils.RegexFlags) (
 			}
 			i += step
 		case '[':
-			end, classOk := utils.ClassEnd(pattern, i, flags)
+			end, classOk := regexputil.ClassEnd(pattern, i, flags)
 			if !classOk {
 				return 0, false, 0, 0, false
 			}
@@ -473,7 +473,7 @@ func scanGroups(pattern string, flags utils.RegexFlags) (
 // skipBackrefAwareEscape wraps utils.SkipPatternEscape with extra handling
 // for `\k<name>` so that a `>` inside the name can't be misread as part of
 // surrounding syntax during the group-scan pass.
-func skipBackrefAwareEscape(pattern string, i int, flags utils.RegexFlags) (int, bool) {
+func skipBackrefAwareEscape(pattern string, i int, flags regexputil.RegexFlags) (int, bool) {
 	if i+2 < len(pattern) && pattern[i+1] == 'k' && pattern[i+2] == '<' {
 		nameEnd := i + 3
 		for nameEnd < len(pattern) && pattern[nameEnd] != '>' {
@@ -483,7 +483,7 @@ func skipBackrefAwareEscape(pattern string, i int, flags utils.RegexFlags) (int,
 			return nameEnd + 1 - i, true
 		}
 	}
-	return utils.SkipPatternEscape(pattern, i, flags)
+	return regexputil.SkipPatternEscape(pattern, i, flags)
 }
 
 func isDigit(c byte) bool { return c >= '0' && c <= '9' }

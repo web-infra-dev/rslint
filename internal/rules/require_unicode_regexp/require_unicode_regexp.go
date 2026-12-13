@@ -8,6 +8,8 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/regexputil"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
 //go:embed require_unicode_regexp.schema.json
@@ -60,12 +62,12 @@ func isValidWithUnicodeFlag(ecmaVersion int, pattern string, requireFlag string)
 		if ecmaVersion <= 2023 {
 			return false
 		}
-		return utils.IsValidRegexPatternForECMAVersion(pattern, utils.RegexFlags{UnicodeSets: true}, ecmaVersion)
+		return regexputil.IsValidRegexPatternForECMAVersion(pattern, regexputil.RegexFlags{UnicodeSets: true}, ecmaVersion)
 	}
 	if ecmaVersion <= 5 {
 		return false
 	}
-	return utils.IsValidRegexPatternForECMAVersion(pattern, utils.RegexFlags{Unicode: true}, ecmaVersion)
+	return regexputil.IsValidRegexPatternForECMAVersion(pattern, regexputil.RegexFlags{Unicode: true}, ecmaVersion)
 }
 
 // buildLiteralFix mirrors upstream's Literal[regex] fixer: it either swaps an
@@ -199,10 +201,10 @@ var RequireUnicodeRegexpRule = rule.Rule{
 		}
 
 		callTracker := newRegexpCallTracker(ctx)
-		var evaluator *utils.StaticStringEvaluator
-		getEvaluator := func() *utils.StaticStringEvaluator {
+		var evaluator *staticeval.StaticStringEvaluator
+		getEvaluator := func() *staticeval.StaticStringEvaluator {
 			if evaluator == nil {
-				evaluator = utils.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
+				evaluator = staticeval.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
 			}
 			return evaluator
 		}

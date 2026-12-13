@@ -12,7 +12,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/compiler"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 type sessionReuseState struct {
@@ -56,7 +56,7 @@ func NewOverlaySession(fs vfs.FS) *Session {
 	if isNilFS(fs) {
 		return &Session{}
 	}
-	overlay, _ := utils.SourceSnapshotIdentity(fs).(*utils.OverlayVFS)
+	overlay, _ := hostfs.SourceSnapshotIdentity(fs).(*hostfs.OverlayVFS)
 	return &Session{context: newOverlayBuildContext(fs, overlay, nil)}
 }
 
@@ -72,16 +72,16 @@ func (s *Session) EnableASTReuse() {
 // WithOverlay derives the base and the source reader from the same overlay.
 // A nested overlay is itself a new base. Only explicitly transparent wrappers
 // can share snapshots across views.
-func (s *Session) WithOverlay(overlay *utils.OverlayVFS) *Session {
+func (s *Session) WithOverlay(overlay *hostfs.OverlayVFS) *Session {
 	if overlay == nil || s == nil || s.context == nil {
 		return NewOverlaySession(overlay)
 	}
 	c := s.context
 	c.request.mu.Lock()
 	current := s.refreshSnapshotsLocked()
-	base := utils.SourceSnapshotIdentity(overlay.BaseFS())
+	base := hostfs.SourceSnapshotIdentity(overlay.BaseFS())
 	state := s.reuseState
-	if base == nil || base != utils.SourceSnapshotIdentity(current.baseFS()) {
+	if base == nil || base != hostfs.SourceSnapshotIdentity(current.baseFS()) {
 		c.request.mu.Unlock()
 		child := NewOverlaySession(overlay)
 		if state != nil {

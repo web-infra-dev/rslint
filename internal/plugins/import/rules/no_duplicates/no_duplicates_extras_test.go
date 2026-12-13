@@ -22,7 +22,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/testutil/embedfs"
 	"github.com/web-infra-dev/rslint/internal/testutil/txtarfs"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestNoDuplicatesRuntimePaths(t *testing.T) {
@@ -255,7 +255,7 @@ func TestNoDuplicatesPathAliasFallback(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			caseRoot := root
-			caseRoot.FS = utils.NewOverlayVFS(root.FS, map[string]string{
+			caseRoot.FS = hostfs.NewOverlayVFS(root.FS, map[string]string{
 				tspath.ResolvePath(root.Dir, "tsconfig.json"): `{"compilerOptions": {"module": "esnext", "moduleResolution": "bundler", "paths": ` + test.paths + `}, "files": ["entry.ts"]}`,
 			})
 			output := code
@@ -269,7 +269,7 @@ func TestNoDuplicatesPathAliasFallback(t *testing.T) {
 
 func TestNoDuplicatesCommonJSRuntimePaths(t *testing.T) {
 	root := noDuplicatesRuntimeRoot(t)
-	root.FS = utils.NewOverlayVFS(root.FS, map[string]string{
+	root.FS = hostfs.NewOverlayVFS(root.FS, map[string]string{
 		tspath.ResolvePath(root.Dir, "tsconfig.json"): `{"compilerOptions": {"module": "node16", "moduleResolution": "node16"}, "files": ["entry.cts"]}`,
 	})
 	const code = "import { x } from './commonjs/text';\nimport { y } from './commonjs/text.js';\n"
@@ -290,7 +290,7 @@ func TestNoDuplicatesRuntimeConditions(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			caseRoot := root
-			caseRoot.FS = utils.NewOverlayVFS(root.FS, map[string]string{
+			caseRoot.FS = hostfs.NewOverlayVFS(root.FS, map[string]string{
 				tspath.ResolvePath(root.Dir, "tsconfig.json"): `{"compilerOptions": ` + test.compilerOptions + `, "files": ["entry.ts"]}`,
 			})
 			output := code
@@ -412,7 +412,7 @@ declare module 'scoped' {
 
 func noDuplicatesSymlinkOptions(t *testing.T, root embedfs.Root, preserve bool) embedfs.Root {
 	t.Helper()
-	root.FS = utils.NewOverlayVFS(root.FS, map[string]string{
+	root.FS = hostfs.NewOverlayVFS(root.FS, map[string]string{
 		tspath.ResolvePath(root.Dir, "tsconfig.json"): fmt.Sprintf(`{"compilerOptions": {"module": "esnext", "moduleResolution": "bundler", "allowJs": true, "preserveSymlinks": %v}, "files": ["entry.ts"]}`, preserve),
 	})
 	return root
@@ -435,7 +435,7 @@ func noDuplicatesRuntimeRoot(t *testing.T) embedfs.Root {
 		}
 		files[tspath.ResolvePath(root.Dir, name)] = string(content)
 	}
-	root.FS = utils.NewOverlayVFS(root.FS, files)
+	root.FS = hostfs.NewOverlayVFS(root.FS, files)
 	return root
 }
 
@@ -447,8 +447,8 @@ func assertNoDuplicatesRuntimeResult(t *testing.T, root embedfs.Root, code strin
 func assertNoDuplicatesRuntimeFileResult(t *testing.T, root embedfs.Root, name, code string, options []any, wantDiagnostics int, wantOutput string) {
 	t.Helper()
 	filePath := tspath.ResolvePath(root.Dir, name)
-	fs := utils.NewOverlayVFS(root.FS, map[string]string{filePath: code})
-	program, err := utils.CreateProgram(true, fs, root.Dir, "tsconfig.json", utils.CreateCompilerHost(root.Dir, fs))
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{filePath: code})
+	program, err := hostfs.CreateProgram(true, fs, root.Dir, "tsconfig.json", hostfs.CreateCompilerHost(root.Dir, fs))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -616,7 +616,7 @@ func TestNoDuplicatesResolutionModeOverrides(t *testing.T) {
 	rootDir := fixtures.GetRootDir()
 	const fileName = "resolution-mode.ts"
 	filePath := tspath.ResolvePath(rootDir.Dir, fileName)
-	fs := utils.NewOverlayVFS(rootDir.FS, map[string]string{
+	fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{
 		filePath: `import type { ImportType } from "conditional-package" with { "resolution-mode": "import" };
 import type { RequireType } from "conditional-package" with { "resolution-mode": "require" };`,
 		tspath.ResolvePath(rootDir.Dir, "tsconfig.resolution-mode.json"): `{
@@ -630,12 +630,12 @@ import type { RequireType } from "conditional-package" with { "resolution-mode":
 		tspath.ResolvePath(rootDir.Dir, "node_modules/conditional-package/import.d.ts"):  `export interface ImportType { kind: "import" }`,
 		tspath.ResolvePath(rootDir.Dir, "node_modules/conditional-package/require.d.ts"): `export interface RequireType { kind: "require" }`,
 	})
-	program, err := utils.CreateProgram(
+	program, err := hostfs.CreateProgram(
 		true,
 		fs,
 		rootDir.Dir,
 		"tsconfig.resolution-mode.json",
-		utils.CreateCompilerHost(rootDir.Dir, fs),
+		hostfs.CreateCompilerHost(rootDir.Dir, fs),
 	)
 	if err != nil {
 		t.Fatalf("failed to create program: %v", err)
@@ -701,9 +701,9 @@ func createNoDuplicatesProgram(t testing.TB, fileName string, code string) (*com
 
 	rootDir := fixtures.GetRootDir()
 	filePath := tspath.ResolvePath(rootDir.Dir, fileName)
-	fs := utils.NewOverlayVFS(rootDir.FS, map[string]string{filePath: code})
-	host := utils.CreateCompilerHost(rootDir.Dir, fs)
-	program, err := utils.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", host)
+	fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{filePath: code})
+	host := hostfs.CreateCompilerHost(rootDir.Dir, fs)
+	program, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", host)
 	if err != nil {
 		t.Fatalf("failed to create program: %v", err)
 	}
@@ -929,7 +929,7 @@ export { value, ns, type DefaultType, type First };
 			b.Fatal(err)
 		}
 		fs := bundled.WrapFS(osvfs.FS())
-		rawProg, err := utils.CreateProgram(true, fs, dirPath, "tsconfig.json", utils.CreateCompilerHost(dirPath, fs))
+		rawProg, err := hostfs.CreateProgram(true, fs, dirPath, "tsconfig.json", hostfs.CreateCompilerHost(dirPath, fs))
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -975,7 +975,7 @@ export { value, ns, type DefaultType, type First };
 		}
 
 		fs := bundled.WrapFS(osvfs.FS())
-		rawProg, err := utils.CreateProgram(true, fs, dirPath, "tsconfig.json", utils.CreateCompilerHost(dirPath, fs))
+		rawProg, err := hostfs.CreateProgram(true, fs, dirPath, "tsconfig.json", hostfs.CreateCompilerHost(dirPath, fs))
 		if err != nil {
 			b.Fatal(err)
 		}

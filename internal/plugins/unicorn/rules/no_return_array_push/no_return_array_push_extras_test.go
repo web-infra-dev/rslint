@@ -12,7 +12,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestNoReturnArrayPushExtras(t *testing.T) {
@@ -147,8 +147,8 @@ func TestNoReturnArrayPushEditDemand(t *testing.T) {
 	const source = "function f() { return (items.push(value)); }\nconst add = value => items.unshift(value);"
 	root := fixtures.GetRootDir()
 	file := tspath.ResolvePath(root.Dir, "case.js")
-	fs := utils.NewOverlayVFS(root.FS, map[string]string{file: source})
-	compiler, err := utils.CreateProgramLenient(true, fs, root.Dir, "tsconfig.json", utils.CreateCompilerHost(root.Dir, fs))
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{file: source})
+	compiler, err := hostfs.CreateProgramLenient(true, fs, root.Dir, "tsconfig.json", hostfs.CreateCompilerHost(root.Dir, fs))
 	if err != nil {
 		t.Fatal(err)
 	}

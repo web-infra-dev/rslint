@@ -10,6 +10,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
 //go:embed prefer_at.schema.json
@@ -50,10 +51,10 @@ var PreferAtRule = rule.Rule{
 		}
 		lastFunctions = append(lastFunctions, "_.last", "lodash.last", "underscore.last")
 
-		var evaluator *utils.StaticStringEvaluator
-		staticEvaluator := func() *utils.StaticStringEvaluator {
+		var evaluator *staticeval.StaticStringEvaluator
+		staticEvaluator := func() *staticeval.StaticStringEvaluator {
 			if evaluator == nil {
-				evaluator = utils.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
+				evaluator = staticeval.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
 				evaluator.GlobalAccess = ctx.Globals.Access
 			}
 			return evaluator
@@ -121,7 +122,7 @@ var PreferAtRule = rule.Rule{
 	},
 }
 
-func isStaticallyNegative(evaluator *utils.StaticStringEvaluator, index *ast.Node) bool {
+func isStaticallyNegative(evaluator *staticeval.StaticStringEvaluator, index *ast.Node) bool {
 	value, known := evaluator.EvalValueIfNoSideEffects(index)
 	if !known {
 		return false

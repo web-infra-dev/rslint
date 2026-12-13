@@ -6,6 +6,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
 type unnecessaryLengthReferenceIndexKey struct{}
@@ -107,8 +108,8 @@ func isPristineGlobalReference(ctx rule.RuleContext, node *ast.Node, name string
 func hasEarlierGlobalObjectPropertyWrite(ctx rule.RuleContext, name string, before int) bool {
 	firstWrites := rule.CachedByFile(ctx, unnecessaryLengthGlobalObjectWritesKey{}, func() map[string]int {
 		writes := map[string]int{}
-		evaluator := rule.CachedByFile(ctx, unnecessaryLengthStaticEvaluatorKey{}, func() *utils.StaticStringEvaluator {
-			return utils.NewStaticStringEvaluatorWithReferenceResolver(
+		evaluator := rule.CachedByFile(ctx, unnecessaryLengthStaticEvaluatorKey{}, func() *staticeval.StaticStringEvaluator {
+			return staticeval.NewStaticStringEvaluatorWithReferenceResolver(
 				ctx.TypeChecker, ctx.SourceFile, ctx.Refs,
 			)
 		})
@@ -157,8 +158,8 @@ func sameStaticReference(ctx rule.RuleContext, left, right *ast.Node) bool {
 		return left == right
 	}
 	if ast.IsAccessExpression(left) && ast.IsAccessExpression(right) {
-		evaluator := rule.CachedByFile(ctx, unnecessaryLengthStaticEvaluatorKey{}, func() *utils.StaticStringEvaluator {
-			return utils.NewStaticStringEvaluatorWithReferenceResolver(
+		evaluator := rule.CachedByFile(ctx, unnecessaryLengthStaticEvaluatorKey{}, func() *staticeval.StaticStringEvaluator {
+			return staticeval.NewStaticStringEvaluatorWithReferenceResolver(
 				ctx.TypeChecker, ctx.SourceFile, ctx.Refs,
 			)
 		})

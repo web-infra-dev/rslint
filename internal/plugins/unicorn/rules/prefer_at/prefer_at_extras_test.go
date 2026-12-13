@@ -14,7 +14,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/testutil/txtarfs"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestPreferAtExtras(t *testing.T) {
@@ -262,7 +262,7 @@ func TestPreferAtResolvedIntersections(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	root.FS = utils.NewOverlayVFS(root.FS, map[string]string{tspath.ResolvePath(root.Dir, "types.ts"): string(types)})
+	root.FS = hostfs.NewOverlayVFS(root.FS, map[string]string{tspath.ResolvePath(root.Dir, "types.ts"): string(types)})
 	rule_tester.RunRuleTester(root, "tsconfig.json", t, &PreferAtRule,
 		[]rule_tester.ValidTestCase{
 			{Code: "import type { Unconstrained } from './types'; function f(a: NodeList & Unconstrained) { return a[a.length - 1]; }", FileName: "file.ts"},

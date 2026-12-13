@@ -1,4 +1,4 @@
-package utils
+package utils_test
 
 import (
 	"testing"
@@ -8,6 +8,8 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 	"gotest.tools/v3/assert"
 )
 
@@ -18,8 +20,8 @@ func parseBinaryOperands(t *testing.T, code string) (*ast.SourceFile, *ast.Node,
 	t.Helper()
 	rootDir := fixtures.GetRootDir()
 	filePath := tspath.ResolvePath(rootDir.Dir, "file.ts")
-	fs := NewOverlayVFS(rootDir.FS, map[string]string{filePath: code})
-	program, err := CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", CreateCompilerHost(rootDir.Dir, fs))
+	fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{filePath: code})
+	program, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", hostfs.CreateCompilerHost(rootDir.Dir, fs))
 	assert.NilError(t, err, "couldn't create program for code: "+code)
 	sourceFile := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath))
 	return findBinaryOperands(t, sourceFile, code)
@@ -189,7 +191,7 @@ func TestHasSameTokens(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			sf, left, right := parseBinaryOperands(t, tt.code)
-			got := HasSameTokens(sf, left, right)
+			got := utils.HasSameTokens(sf, left, right)
 			if got != tt.want {
 				t.Errorf("HasSameTokens(%q) = %v, want %v", tt.code, got, tt.want)
 			}
@@ -221,7 +223,7 @@ func TestHasSameTokensParserDialect(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			sourceFile, left, right := parseBinaryOperandsForKind(t, tt.code, tt.scriptKind)
-			if got := HasSameTokens(sourceFile, left, right); got != tt.want {
+			if got := utils.HasSameTokens(sourceFile, left, right); got != tt.want {
 				t.Errorf("HasSameTokens(%q) = %v, want %v", tt.code, got, tt.want)
 			}
 		})
@@ -232,7 +234,7 @@ func TestHasSameTokensWithDecodedIdentifiers(t *testing.T) {
 	t.Parallel()
 
 	sourceFile, left, right := parseBinaryOperandsForKind(t, `Foo === \u0046oo`, core.ScriptKindTS)
-	if !HasSameTokensWithDecodedIdentifiers(sourceFile, left, right) {
+	if !utils.HasSameTokensWithDecodedIdentifiers(sourceFile, left, right) {
 		t.Fatal("decoded-identifier comparison treated equivalent TypeScript identifier escapes as different")
 	}
 }
@@ -260,7 +262,7 @@ func TestHasSameTokensJSXTextParserDialect(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			sourceFile, left, right := parseBinaryOperandsForKind(t, tt.code, tt.scriptKind)
-			if got := HasSameTokens(sourceFile, left, right); got != tt.want {
+			if got := utils.HasSameTokens(sourceFile, left, right); got != tt.want {
 				t.Errorf("HasSameTokens(%q) = %v, want %v", tt.code, got, tt.want)
 			}
 		})
@@ -342,7 +344,7 @@ func TestHasSameTokensFullAudit(t *testing.T) {
 		t.Run(tt.why, func(t *testing.T) {
 			t.Parallel()
 			sf, l, r := parseBinaryOperands(t, tt.code)
-			if got := HasSameTokens(sf, l, r); got != tt.want {
+			if got := utils.HasSameTokens(sf, l, r); got != tt.want {
 				t.Errorf("%q: got %v want %v", tt.code, got, tt.want)
 			}
 		})
@@ -354,13 +356,13 @@ func TestHasSameTokensNilHandling(t *testing.T) {
 
 	sf, left, _ := parseBinaryOperands(t, `x === x`)
 
-	if !HasSameTokens(sf, nil, nil) {
+	if !utils.HasSameTokens(sf, nil, nil) {
 		t.Error("HasSameTokens(nil, nil) = false, want true")
 	}
-	if HasSameTokens(sf, nil, left) {
+	if utils.HasSameTokens(sf, nil, left) {
 		t.Error("HasSameTokens(nil, left) = true, want false")
 	}
-	if HasSameTokens(sf, left, nil) {
+	if utils.HasSameTokens(sf, left, nil) {
 		t.Error("HasSameTokens(left, nil) = true, want false")
 	}
 }
@@ -415,7 +417,7 @@ func TestAreNodesStructurallyEqual(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			_, left, right := parseBinaryOperands(t, tt.code)
-			got := AreNodesStructurallyEqual(left, right)
+			got := utils.AreNodesStructurallyEqual(left, right)
 			if got != tt.want {
 				t.Errorf("AreNodesStructurallyEqual(%q) = %v, want %v", tt.code, got, tt.want)
 			}
@@ -428,13 +430,13 @@ func TestAreNodesStructurallyEqualNilHandling(t *testing.T) {
 
 	_, left, _ := parseBinaryOperands(t, `x === x`)
 
-	if !AreNodesStructurallyEqual(nil, nil) {
+	if !utils.AreNodesStructurallyEqual(nil, nil) {
 		t.Error("AreNodesStructurallyEqual(nil, nil) = false, want true")
 	}
-	if AreNodesStructurallyEqual(nil, left) {
+	if utils.AreNodesStructurallyEqual(nil, left) {
 		t.Error("AreNodesStructurallyEqual(nil, left) = true, want false")
 	}
-	if AreNodesStructurallyEqual(left, nil) {
+	if utils.AreNodesStructurallyEqual(left, nil) {
 		t.Error("AreNodesStructurallyEqual(left, nil) = true, want false")
 	}
 }

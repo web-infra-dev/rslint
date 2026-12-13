@@ -7,7 +7,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/cachedvfs"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 // parallelProgramFS coalesces cold same-path Realpath queries. It adds
@@ -42,7 +42,7 @@ func (f *programMetadataFS) enableParallel() *parallelProgramFS {
 // stores the result for the projected path. Overlays, in contrast, can change
 // existence and directory entries themselves.
 func (f *parallelProgramFS) resetMetadata() {
-	if !utils.HasCachedMetadata(f.FS) {
+	if !hostfs.HasCachedMetadata(f.FS) {
 		// Cache the observed result. The first lookup must still record any
 		// missing file or directory that can affect diagnostic replay.
 		f.metadata.Store(cachedvfs.From(f.programMetadataFS))

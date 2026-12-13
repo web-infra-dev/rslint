@@ -13,7 +13,7 @@ import (
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 // Rslint regressions beyond the exact upstream suite.
@@ -764,7 +764,7 @@ func TestConsistentGenericConstructorsAdjacentDelimiters(t *testing.T) {
 // the shared TypeScript fixture configuration.
 func consistentGenericConstructorsRoot() rule_tester.Root {
 	root := fixtures.GetRootDir()
-	root.FS = utils.NewOverlayVFS(root.FS, map[string]string{
+	root.FS = hostfs.NewOverlayVFS(root.FS, map[string]string{
 		tspath.ResolvePath(root.Dir, "tsconfig.inherited-isolated.json"):    `{"extends":"./tsconfig.isolated-declarations.json"}`,
 		tspath.ResolvePath(root.Dir, "tsconfig.overridden-isolated.json"):   `{"extends":"./tsconfig.isolated-declarations.json","compilerOptions":{"isolatedDeclarations":false}}`,
 		tspath.ResolvePath(root.Dir, "tsconfig.not-isolated.json"):          `{"extends":"./tsconfig.json","compilerOptions":{"isolatedDeclarations":false}}`,
@@ -800,8 +800,8 @@ func TestConsistentGenericConstructorsProgramOptions(t *testing.T) {
 			if raw.Options().IsolatedDeclarations.IsTrue() != config.isolated {
 				t.Fatal("fixture compiler option was not loaded")
 			}
-			fs := utils.NewOverlayVFS(root.FS, map[string]string{file.FileName().AsString(): code})
-			host := utils.CreateCompilerHost(root.Dir, fs)
+			fs := hostfs.NewOverlayVFS(root.FS, map[string]string{file.FileName().AsString(): code})
+			host := hostfs.CreateCompilerHost(root.Dir, fs)
 			sourceOnly, err := lintprogram.NewFromRoots(lintprogram.RootOptions{RootFileNames: []string{file.FileName().AsString()}, Host: host, CompilerOptions: raw.Options().Clone(), SingleThreaded: true})
 			if err != nil {
 				t.Fatal(err)

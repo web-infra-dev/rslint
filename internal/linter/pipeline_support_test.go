@@ -14,15 +14,15 @@ import (
 
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func pipelineTestProgram(t testing.TB, root string, fileName string, text string) *program.Program {
 	t.Helper()
-	fs := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{fileName: text})
+	fs := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{fileName: text})
 	result, err := program.NewFromRoots(program.RootOptions{
 		RootFileNames:   []string{fileName},
-		Host:            utils.CreateCompilerHost(root, fs),
+		Host:            hostfs.CreateCompilerHost(root, fs),
 		CompilerOptions: &core.CompilerOptions{},
 		SingleThreaded:  true,
 	})

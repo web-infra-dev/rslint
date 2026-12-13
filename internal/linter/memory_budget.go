@@ -1,6 +1,6 @@
 package linter
 
-import "github.com/web-infra-dev/rslint/internal/utils"
+import "github.com/web-infra-dev/rslint/internal/linter/sysmem"
 
 const (
 	gib = uint64(1) << 30
@@ -11,7 +11,7 @@ const (
 	maxProgramMemoryBudget         = 3600
 )
 
-var hostMemoryLimit = utils.EffectiveMemoryLimit
+var hostMemoryLimit = sysmem.EffectiveMemoryLimit
 
 func effectiveSchedulingLimits(gomaxprocs int) (memBudget int, maxPrograms int) {
 	return computeProgramSchedulingLimits(hostMemoryLimit(), gomaxprocs)
@@ -19,7 +19,7 @@ func effectiveSchedulingLimits(gomaxprocs int) (memBudget int, maxPrograms int) 
 
 // computeProgramSchedulingLimits scales the resident Program memory budget and
 // active Program cap from effective physical/container memory and CPU count.
-func computeProgramSchedulingLimits(limit utils.MemoryLimit, gomaxprocs int) (memBudget int, maxPrograms int) {
+func computeProgramSchedulingLimits(limit sysmem.MemoryLimit, gomaxprocs int) (memBudget int, maxPrograms int) {
 	cpuCap := max(1, gomaxprocs)
 	maxProgs := min(cpuCap, maxAdmittedPrograms)
 	switch {

@@ -7,7 +7,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/compiler"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 // TestHelpers provides utility functions for rule testing
@@ -136,10 +136,10 @@ func NewProgramHelper(root Root) *ProgramHelper {
 
 // CreateTestProgram creates a TypeScript program from source code
 func (h *ProgramHelper) CreateTestProgram(code string, fileName string, tsconfigPath string) (*compiler.Program, *ast.SourceFile, error) {
-	fs := utils.NewOverlayVFS(h.Root.FS, map[string]string{tspath.ResolvePath(h.Root.Dir, fileName): code})
-	host := utils.CreateCompilerHost(h.Root.Dir, fs)
+	fs := hostfs.NewOverlayVFS(h.Root.FS, map[string]string{tspath.ResolvePath(h.Root.Dir, fileName): code})
+	host := hostfs.CreateCompilerHost(h.Root.Dir, fs)
 
-	program, err := utils.CreateProgram(true, fs, h.Root.Dir, tsconfigPath, host)
+	program, err := hostfs.CreateProgram(true, fs, h.Root.Dir, tsconfigPath, host)
 	if err != nil {
 		return nil, nil, err
 	}

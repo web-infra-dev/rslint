@@ -14,7 +14,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestRunLinterInProgram_AllowFilesNil(t *testing.T) {
@@ -331,8 +331,8 @@ func createImportedNonRootProgram(t *testing.T) (*compiler.Program, map[string]s
 	}
 
 	fs := bundled.WrapFS(cachedvfs.From(osvfs.FS()))
-	host := utils.CreateCompilerHost(dir, fs)
-	program, err := utils.CreateProgram(true, fs, dir, "tsconfig.json", host)
+	host := hostfs.CreateCompilerHost(dir, fs)
+	program, err := hostfs.CreateProgram(true, fs, dir, "tsconfig.json", host)
 	if err != nil {
 		t.Fatalf("CreateProgram: %v", err)
 	}

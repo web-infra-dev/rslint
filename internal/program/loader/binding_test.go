@@ -15,7 +15,7 @@ import (
 	importNamedRule "github.com/web-infra-dev/rslint/internal/plugins/import/rules/named"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	noDebuggerRule "github.com/web-infra-dev/rslint/internal/rules/no_debugger"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func testRuleCatalog() *rule.Catalog {
@@ -104,14 +104,14 @@ func createBindingIndexTestProgram(t *testing.T, fsys vfs.FS, rootFiles ...strin
 	if len(rootFiles) > 0 {
 		currentDirectory = tspath.GetDirectoryPath(rootFiles[0])
 	}
-	program, err := utils.CreateProgramFromOptionsLenient(
+	program, err := hostfs.CreateProgramFromOptionsLenient(
 		true,
 		&core.CompilerOptions{
 			NoLib:     core.TSTrue,
 			NoResolve: core.TSTrue,
 		},
 		rootFiles,
-		utils.CreateCompilerHost(currentDirectory, fsys),
+		hostfs.CreateCompilerHost(currentDirectory, fsys),
 	)
 	if err != nil {
 		t.Fatalf("CreateProgramFromOptionsLenient: %v", err)

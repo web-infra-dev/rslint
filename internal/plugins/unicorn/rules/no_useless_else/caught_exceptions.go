@@ -3,7 +3,7 @@ package no_useless_else
 import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
 // Add a possible throw for operations the graph misses. Analyze the resulting
@@ -192,5 +192,5 @@ func (a *exitAnalysis) safeTemplateSubstitution(expression *ast.Node) bool {
 		return false
 	}
 	value, known := a.evaluator().EvalControlFlowValue(expression)
-	return known && utils.IsPrimitiveStaticValue(value)
+	return known && staticeval.IsPrimitiveStaticValue(value)
 }

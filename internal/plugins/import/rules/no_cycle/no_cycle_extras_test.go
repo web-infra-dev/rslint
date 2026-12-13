@@ -17,7 +17,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 // TestNoCycleExtras locks in branches, real-user shapes, and tsgo AST edge
@@ -563,7 +563,7 @@ func TestNoCycleDepthOneExcludedTargetsAreNotCollected(t *testing.T) {
 				"a.ts":          "import './external/b';",
 				"external/b.ts": "import '../a'; define(['no-cycle-demand-probe'], () => {});",
 			})
-			root.FS = utils.NewOverlayVFS(root.FS, map[string]string{
+			root.FS = hostfs.NewOverlayVFS(root.FS, map[string]string{
 				tspath.ResolvePath(root.Dir, "node_modules/no-cycle-demand-probe/package.json"): `{"name":"no-cycle-demand-probe","types":"index.d.ts"}`,
 				tspath.ResolvePath(root.Dir, "node_modules/no-cycle-demand-probe/index.d.ts"):   "export {};",
 			})
@@ -618,7 +618,7 @@ func noCycleDepthOneRoot(t *testing.T, files map[string]string) (rule_tester.Roo
 		roots = append(roots, path)
 	}
 	slices.Sort(roots)
-	root.FS = utils.NewOverlayVFS(root.FS, normalized)
+	root.FS = hostfs.NewOverlayVFS(root.FS, normalized)
 	return root, roots
 }
 
@@ -626,7 +626,7 @@ func noCycleDepthOneProgram(t *testing.T, root rule_tester.Root, roots []string)
 	t.Helper()
 	p, err := program.NewFromRoots(program.RootOptions{
 		RootFileNames: roots,
-		Host:          utils.CreateCompilerHost(root.Dir, root.FS),
+		Host:          hostfs.CreateCompilerHost(root.Dir, root.FS),
 		CompilerOptions: &core.CompilerOptions{
 			NoLib:            core.TSTrue,
 			Module:           core.ModuleKindESNext,
@@ -685,7 +685,7 @@ func TestNoCycleDemandDrivenSkipsUnreachableAndTypeOnlyFiles(t *testing.T) {
 		"unrelated.ts":     "define(['no-cycle-demand-probe'], () => {});",
 		"external/skip.ts": "import '../a'; define(['no-cycle-demand-probe'], () => {});",
 	})
-	root.FS = utils.NewOverlayVFS(root.FS, map[string]string{
+	root.FS = hostfs.NewOverlayVFS(root.FS, map[string]string{
 		tspath.ResolvePath(root.Dir, "node_modules/no-cycle-demand-probe/package.json"): `{"name":"no-cycle-demand-probe","types":"index.d.ts"}`,
 		tspath.ResolvePath(root.Dir, "node_modules/no-cycle-demand-probe/index.d.ts"):   "export {};",
 	})

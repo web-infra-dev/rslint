@@ -10,6 +10,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
 var (
@@ -23,7 +24,7 @@ var PreferStringSliceRule = rule.Rule{
 	Name:   "unicorn/prefer-string-slice",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		var evaluator *utils.StaticStringEvaluator
+		var evaluator *staticeval.StaticStringEvaluator
 		return rule.RuleListeners{ast.KindCallExpression: func(node *ast.Node) {
 			call, ok := unicornutil.MatchDotMethodCall(node, unicornutil.DotMethodCallOptions{
 				Methods: []string{"substr", "substring"}, AllowOptionalCall: true, AllowOptionalMember: true,
@@ -54,7 +55,7 @@ var PreferStringSliceRule = rule.Rule{
 					}
 				}
 				if evaluator == nil {
-					evaluator = utils.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
+					evaluator = staticeval.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
 					evaluator.GlobalAccess = ctx.Globals.Access
 				}
 
@@ -98,7 +99,7 @@ var PreferStringSliceRule = rule.Rule{
 	},
 }
 
-func fixSubstrArguments(ctx rule.RuleContext, call unicornutil.DotMethodCall, evaluator *utils.StaticStringEvaluator, replace func(*ast.Node, string), fixes *[]rule.RuleFix) bool {
+func fixSubstrArguments(ctx rule.RuleContext, call unicornutil.DotMethodCall, evaluator *staticeval.StaticStringEvaluator, replace func(*ast.Node, string), fixes *[]rule.RuleFix) bool {
 	args := call.Call.Arguments()
 	if len(args) == 1 {
 		return true
@@ -134,7 +135,7 @@ func fixSubstrArguments(ctx rule.RuleContext, call unicornutil.DotMethodCall, ev
 	return true
 }
 
-func fixSubstringArguments(ctx rule.RuleContext, call unicornutil.DotMethodCall, evaluator *utils.StaticStringEvaluator, replace func(*ast.Node, string), fixes *[]rule.RuleFix) bool {
+func fixSubstringArguments(ctx rule.RuleContext, call unicornutil.DotMethodCall, evaluator *staticeval.StaticStringEvaluator, replace func(*ast.Node, string), fixes *[]rule.RuleFix) bool {
 	args := call.Call.Arguments()
 	first := utils.ESTreeRuntimeExpression(args[0])
 	start, knownStart := numericValue(first)
@@ -189,7 +190,7 @@ func fixSubstringArguments(ctx rule.RuleContext, call unicornutil.DotMethodCall,
 	return false
 }
 
-func coalescedEndText(ctx rule.RuleContext, arg *ast.Node, evaluator *utils.StaticStringEvaluator) (string, bool) {
+func coalescedEndText(ctx rule.RuleContext, arg *ast.Node, evaluator *staticeval.StaticStringEvaluator) (string, bool) {
 	if !availableGlobals(ctx, arg.Parent, "Math", "undefined", "Infinity") ||
 		evaluator.HasSideEffect(arg, true) || containsSpreadOrTag(arg) || !repeatableEnd(arg, evaluator) {
 		return "", false
@@ -217,7 +218,7 @@ func availableGlobals(ctx rule.RuleContext, location *ast.Node, names ...string)
 // The conditional reads its operand again only on the non-undefined branch.
 // Avoid getters and coercions such as +value that could execute user code on
 // both reads. Plain values are coerced only once, by the outer Math.max call.
-func repeatableEnd(node *ast.Node, evaluator *utils.StaticStringEvaluator) bool {
+func repeatableEnd(node *ast.Node, evaluator *staticeval.StaticStringEvaluator) bool {
 	node = ast.SkipOuterExpressions(node, ast.OEKParentheses|ast.OEKAssertions|ast.OEKExpressionsWithTypeArguments)
 	switch node.Kind {
 	case ast.KindIdentifier, ast.KindThisKeyword, ast.KindFunctionExpression, ast.KindArrowFunction:

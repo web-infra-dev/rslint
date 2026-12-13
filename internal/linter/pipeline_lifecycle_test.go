@@ -28,7 +28,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/typeservice"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestPipelineReclaimsCompletedProgramWhileOtherConsumersRun(t *testing.T) {
@@ -1422,7 +1422,7 @@ func TestPipelineSyntaxOnlyPluginDowngradesAndReclaimsProgramBeforePluginComplet
 func createInMemoryCompilerProgramAt(
 	root string,
 	sourceFiles map[string]string,
-	parseCache *utils.ParseCache,
+	parseCache *hostfs.ParseCache,
 ) (*compiler.Program, map[string]string, error) {
 	overlay := make(map[string]string, len(sourceFiles))
 	paths := make(map[string]string, len(sourceFiles))
@@ -1434,12 +1434,12 @@ func createInMemoryCompilerProgramAt(
 		roots = append(roots, full)
 	}
 	slices.Sort(roots)
-	fs := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), overlay)
-	host := utils.CreateCompilerHost(root, fs)
+	fs := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), overlay)
+	host := hostfs.CreateCompilerHost(root, fs)
 	if parseCache != nil {
-		host = utils.WithParseCache(host, parseCache)
+		host = hostfs.WithParseCache(host, parseCache)
 	}
-	cp, err := utils.CreateProgramFromOptionsLenient(
+	cp, err := hostfs.CreateProgramFromOptionsLenient(
 		false,
 		&core.CompilerOptions{NoLib: core.TSTrue},
 		roots,
@@ -1662,10 +1662,10 @@ func TestPipelineStreamedSmallCheckerFreeBatchesPipelineConcurrently(t *testing.
 						overlay[full] = text
 						targets = append(targets, full)
 					}
-					fs := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), overlay)
+					fs := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), overlay)
 					prog, err := program.NewFromRoots(program.RootOptions{
 						RootFileNames:   targets,
-						Host:            utils.CreateCompilerHost(batchRoot, fs),
+						Host:            hostfs.CreateCompilerHost(batchRoot, fs),
 						CompilerOptions: &core.CompilerOptions{},
 						SingleThreaded:  true,
 					})
@@ -1755,10 +1755,10 @@ func TestPipelineStreamedSmallCheckerFreeBatchesPipelineConcurrently(t *testing.
 				overlay[full] = "export const v = 1;\n"
 				targets = append(targets, full)
 			}
-			fs := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), overlay)
+			fs := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), overlay)
 			prog, err := program.NewFromRoots(program.RootOptions{
 				RootFileNames:   targets,
-				Host:            utils.CreateCompilerHost(root, fs),
+				Host:            hostfs.CreateCompilerHost(root, fs),
 				CompilerOptions: &core.CompilerOptions{},
 				SingleThreaded:  true,
 			})
@@ -2212,7 +2212,7 @@ func TestPipelineLiveSharedASTReferenceCounting(t *testing.T) {
 
 		root := tspath.NormalizePath(t.TempDir())
 		probeRoot := tspath.NormalizePath(t.TempDir())
-		parseCache := utils.NewWeakParseCache()
+		parseCache := hostfs.NewWeakParseCache()
 		sharedFiles := make(map[string]string, 960)
 		for i := range 960 {
 			sharedFiles[fmt.Sprintf("shared_%03d.ts", i)] = "export const s = 1;"
@@ -2353,10 +2353,10 @@ func TestPipelineLiveSharedASTReferenceCounting(t *testing.T) {
 				Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
 					<-bNative
 					pPath := tspath.ResolvePath(probeRoot, "probe.ts")
-					fs := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{pPath: "export const d = 1;"})
+					fs := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{pPath: "export const d = 1;"})
 					prog, err := program.NewFromRoots(program.RootOptions{
 						RootFileNames:   []string{pPath},
-						Host:            utils.CreateCompilerHost(probeRoot, fs),
+						Host:            hostfs.CreateCompilerHost(probeRoot, fs),
 						CompilerOptions: &core.CompilerOptions{},
 						SingleThreaded:  true,
 					})
@@ -2752,7 +2752,7 @@ func TestPipelineRetainedResultASTsPreserveFullUntypedWeightDuringSyntaxPlugin(t
 
 		sharedRoot := tspath.NormalizePath(t.TempDir())
 		thirdRoot := tspath.NormalizePath(t.TempDir())
-		parseCache := utils.NewWeakParseCache()
+		parseCache := hostfs.NewWeakParseCache()
 		sharedFiles := make(map[string]string, 1000)
 		for i := range 1000 {
 			sharedFiles[fmt.Sprintf("shared_%04d.ts", i)] = "export const s = 1;"
@@ -2943,7 +2943,7 @@ func TestPipelineRetainedResultASTsPreserveFullUntypedWeightDuringSyntaxPlugin(t
 
 		sharedRoot := tspath.NormalizePath(t.TempDir())
 		thirdRoot := tspath.NormalizePath(t.TempDir())
-		parseCache := utils.NewWeakParseCache()
+		parseCache := hostfs.NewWeakParseCache()
 		sharedFiles := make(map[string]string, 1000)
 		for i := range 1000 {
 			sharedFiles[fmt.Sprintf("shared_%04d.ts", i)] = "export const s = 1;"
@@ -4527,11 +4527,11 @@ func TestActiveSyntaxPluginRetainsRequestAndSyntaxSessionWeight(t *testing.T) {
 										for name, content := range mixedFiles {
 											overlay[mixedPaths[name]] = content
 										}
-										fsys := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), overlay)
-										host := utils.CreateCompilerHost(mixedDir, fsys)
+										fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), overlay)
+										host := hostfs.CreateCompilerHost(mixedDir, fsys)
 										cfg := testLinterParsedCommandLine(&core.CompilerOptions{NoLib: core.TSTrue}, mixedTargets, host)
 										var poolErr error
-										activeMixed, poolErr = utils.CreateProgramFromParsedConfigLenientWithCheckerPool(
+										activeMixed, poolErr = hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
 											false,
 											cfg,
 											host,
@@ -4761,10 +4761,10 @@ func TestPipelineReclaimablePoolShrinksTypedPluginCheckersAndUnblocksBudget(t *t
 			RootFileCount: 800,
 			CheckerCount:  4,
 			Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
-				fsys := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), firstOverlay)
-				host := utils.CreateCompilerHost(firstRoot, fsys)
+				fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), firstOverlay)
+				host := hostfs.CreateCompilerHost(firstRoot, fsys)
 				cfg := testLinterParsedCommandLine(&core.CompilerOptions{NoLib: core.TSTrue}, firstNames, host)
-				cp, err := utils.CreateProgramFromParsedConfigLenientWithCheckerPool(
+				cp, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
 					false,
 					cfg,
 					host,
@@ -4973,10 +4973,10 @@ func TestPipelineSingleLoadReclaimablePoolShrinksCheckersBeforeTypedPlugin(t *te
 		RootFileCount: len(names),
 		CheckerCount:  4,
 		Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
-			fsys := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), overlay)
-			host := utils.CreateCompilerHost(root, fsys)
+			fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), overlay)
+			host := hostfs.CreateCompilerHost(root, fsys)
 			cfg := testLinterParsedCommandLine(&core.CompilerOptions{NoLib: core.TSTrue}, names, host)
-			cp, err := utils.CreateProgramFromParsedConfigLenientWithCheckerPool(
+			cp, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
 				false,
 				cfg,
 				host,
@@ -5111,11 +5111,11 @@ func TestPipelineReclaimablePoolSharedASTsPreserveExactTypedPluginReservation(t 
 		roots = append(roots, full)
 	}
 
-	buildSharedOneChecker := func(parseCache *utils.ParseCache) (*program.Program, error) {
-		fsys := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), overlay)
-		host := utils.WithParseCache(utils.CreateCompilerHost(sharedRoot, fsys), parseCache)
+	buildSharedOneChecker := func(parseCache *hostfs.ParseCache) (*program.Program, error) {
+		fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), overlay)
+		host := hostfs.WithParseCache(hostfs.CreateCompilerHost(sharedRoot, fsys), parseCache)
 		cfg := testLinterParsedCommandLine(&core.CompilerOptions{NoLib: core.TSTrue}, roots, host)
-		cp, poolErr := utils.CreateProgramFromParsedConfigLenientWithCheckerPool(
+		cp, poolErr := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
 			false,
 			cfg,
 			host,
@@ -5137,7 +5137,7 @@ func TestPipelineReclaimablePoolSharedASTsPreserveExactTypedPluginReservation(t 
 	// - waitingRoots=526 (weight 676: 975 + 676 = 1,651 > 1,650) blocks until P0 closes!
 	t.Run("admits 675-unit waiting project at exact 975-unit shared charge", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			parseCache := utils.NewWeakParseCache()
+			parseCache := hostfs.NewWeakParseCache()
 			p0Native := make(chan struct{})
 			markP0Native := sync.OnceFunc(func() { close(p0Native) })
 			p1Native := make(chan struct{})
@@ -5332,7 +5332,7 @@ func TestPipelineReclaimablePoolSharedASTsPreserveExactTypedPluginReservation(t 
 
 	t.Run("blocks 676-unit waiting project until one shared typed plugin closes", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			parseCache := utils.NewWeakParseCache()
+			parseCache := hostfs.NewWeakParseCache()
 			p0Plugin := make(chan struct{})
 			p1Plugin := make(chan struct{})
 			releaseP0Plugin := make(chan struct{})
@@ -5476,7 +5476,7 @@ func TestPipelineReclaimablePoolSharedASTsPreserveExactTypedPluginReservation(t 
 }
 
 func testLinterParsedCommandLine(options *core.CompilerOptions, fileNames []string, host compiler.CompilerHost) *tsoptions.ParsedCommandLine {
-	cwd := utils.HostCurrentDirectory(host)
+	cwd := hostfs.HostCurrentDirectory(host)
 	rooted := make([]tspath.RootedFilePath, len(fileNames))
 	for i, name := range fileNames {
 		rooted[i] = tspath.ToRootedFilePath(name, cwd)

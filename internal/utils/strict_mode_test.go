@@ -1,4 +1,4 @@
-package utils
+package utils_test
 
 import (
 	"testing"
@@ -6,6 +6,8 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 	"gotest.tools/v3/assert"
 )
 
@@ -22,8 +24,8 @@ func parseFileAndFindNode(t *testing.T, code string, kind ast.Kind, fileName str
 	t.Helper()
 	rootDir := fixtures.GetRootDir()
 	filePath := tspath.ResolvePath(rootDir.Dir, fileName)
-	fs := NewOverlayVFS(rootDir.FS, map[string]string{filePath: code})
-	program, err := CreateProgram(true, fs, rootDir.Dir, tsconfigPath, CreateCompilerHost(rootDir.Dir, fs))
+	fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{filePath: code})
+	program, err := hostfs.CreateProgram(true, fs, rootDir.Dir, tsconfigPath, hostfs.CreateCompilerHost(rootDir.Dir, fs))
 	assert.NilError(t, err, "couldn't create program for code: "+code)
 	sourceFile := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath))
 
@@ -207,7 +209,7 @@ func TestIsInStrictMode(t *testing.T) {
 			if sourceType == "" {
 				sourceType = "script"
 			}
-			result := IsInStrictModeWithSourceType(node, sourceFile, sourceType)
+			result := utils.IsInStrictModeWithSourceType(node, sourceFile, sourceType)
 			assert.Equal(t, result, tt.expected, "IsInStrictMode mismatch for: %s", tt.code)
 		})
 	}
@@ -284,7 +286,7 @@ func TestIsInStrictModeByFileExtension(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			node, sourceFile := parseFileAndFindNode(t, tt.code, ast.KindFunctionDeclaration, tt.fileName, tt.tsconfig)
-			result := IsInStrictModeWithSourceType(node, sourceFile, tt.sourceType)
+			result := utils.IsInStrictModeWithSourceType(node, sourceFile, tt.sourceType)
 			assert.Equal(t, result, tt.expected, "IsInStrictMode mismatch for: %s", tt.fileName)
 		})
 	}
@@ -392,11 +394,11 @@ func TestHasUseStrictDirective(t *testing.T) {
 			t.Parallel()
 			rootDir := fixtures.GetRootDir()
 			filePath := tspath.ResolvePath(rootDir.Dir, "file.ts")
-			fs := NewOverlayVFS(rootDir.FS, map[string]string{filePath: tt.code})
-			program, err := CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", CreateCompilerHost(rootDir.Dir, fs))
+			fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{filePath: tt.code})
+			program, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", hostfs.CreateCompilerHost(rootDir.Dir, fs))
 			assert.NilError(t, err)
 			sourceFile := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath))
-			result := HasUseStrictDirective(sourceFile.AsNode())
+			result := utils.HasUseStrictDirective(sourceFile.AsNode())
 			assert.Equal(t, result, tt.expected, "HasUseStrictDirective mismatch for: %s", tt.code)
 		})
 	}
@@ -426,7 +428,7 @@ func TestHasUseStrictDirectiveInFunctionBody(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			body, _ := parseAndFindNode(t, tt.code, ast.KindBlock)
-			assert.Equal(t, HasUseStrictDirective(body), tt.expected)
+			assert.Equal(t, utils.HasUseStrictDirective(body), tt.expected)
 		})
 	}
 }
@@ -434,13 +436,13 @@ func TestHasUseStrictDirectiveInFunctionBody(t *testing.T) {
 func TestHasUseStrictDirectiveWithoutSourceFile(t *testing.T) {
 	t.Parallel()
 
-	if HasUseStrictDirective(nil) {
+	if utils.HasUseStrictDirective(nil) {
 		t.Fatal("HasUseStrictDirective(nil) = true, want false")
 	}
 
 	body, _ := parseAndFindNode(t, `function f() { "use strict"; }`, ast.KindBlock)
 	body.Parent = nil
-	if HasUseStrictDirective(body) {
+	if utils.HasUseStrictDirective(body) {
 		t.Fatal("HasUseStrictDirective(detached block) = true, want false")
 	}
 }

@@ -8,7 +8,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/typescriptutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/typeutil"
 )
 
 //go:embed prefer_readonly_parameter_types.schema.json
@@ -18,7 +18,7 @@ type PreferReadonlyParameterTypesOptions struct {
 	CheckParameterProperties bool `json:"checkParameterProperties"`
 	IgnoreInferredTypes      bool `json:"ignoreInferredTypes"`
 	TreatMethodsAsReadonly   bool
-	Allow                    []utils.TypeOrValueSpecifier
+	Allow                    []typeutil.TypeOrValueSpecifier
 }
 
 func buildShouldBeReadonlyMessage() rule.RuleMessage {
@@ -48,7 +48,7 @@ func parseOptions(options []any) PreferReadonlyParameterTypesOptions {
 		opts.TreatMethodsAsReadonly = v
 	}
 	if v, ok := optsMap["allow"]; ok {
-		opts.Allow = utils.ParseTypeOrValueSpecifiers(v)
+		opts.Allow = typeutil.ParseTypeOrValueSpecifiers(v)
 	}
 	return opts
 }

@@ -25,6 +25,8 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	esregexp "github.com/web-infra-dev/rslint/internal/utils/ecmascript/regexp"
+	"github.com/web-infra-dev/rslint/internal/utils/regexputil"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
 //go:embed no_misleading_character_class.schema.json
@@ -48,7 +50,7 @@ var NoMisleadingCharacterClassRule = rule.Rule{
 		if callTracker == nil {
 			return listeners
 		}
-		eval := utils.NewStaticStringEvaluatorWithSourceFile(ctx.TypeChecker, ctx.SourceFile)
+		eval := staticeval.NewStaticStringEvaluatorWithSourceFile(ctx.TypeChecker, ctx.SourceFile)
 		listeners[ast.KindCallExpression] = func(node *ast.Node) {
 			call := node.AsCallExpression()
 			if !callTracker.isRegExpCall(node, call.Expression) {
@@ -142,7 +144,7 @@ func handleRegexLiteral(ctx rule.RuleContext, node *ast.Node, opts ruleOptions, 
 	if pattern == "" && flags == "" {
 		return
 	}
-	rxFlags := utils.ParseRegexFlags(flags)
+	rxFlags := regexputil.ParseRegexFlags(flags)
 
 	trimmed := utils.TrimNodeTextRange(ctx.SourceFile, node)
 	patternStart := trimmed.Pos() + 1 // skip leading "/"
@@ -159,7 +161,7 @@ func handleRegexLiteral(ctx rule.RuleContext, node *ast.Node, opts ruleOptions, 
 	}
 }
 
-func handleRegExpConstructor(ctx rule.RuleContext, callNode *ast.Node, args *ast.NodeList, opts ruleOptions, eval *utils.StaticStringEvaluator) {
+func handleRegExpConstructor(ctx rule.RuleContext, callNode *ast.Node, args *ast.NodeList, opts ruleOptions, eval *staticeval.StaticStringEvaluator) {
 	if args == nil || len(args.Nodes) == 0 {
 		return
 	}
@@ -194,7 +196,7 @@ func handleRegExpConstructor(ctx rule.RuleContext, callNode *ast.Node, args *ast
 		return
 	}
 
-	rxFlags := utils.ParseRegexFlags(flags)
+	rxFlags := regexputil.ParseRegexFlags(flags)
 
 	var matches []foundMatch
 	var patternForUFlagCheck string
@@ -237,7 +239,7 @@ func handleRegExpConstructor(ctx rule.RuleContext, callNode *ast.Node, args *ast
 // literal). Matches are collapsed to at most one diagnostic per kind at the
 // full `reportNode` range, matching ESLint's whole-node fallback for the
 // identifier / substituted-template paths.
-func scanStringValueForMatches(ctx rule.RuleContext, reportNode *ast.Node, value string, flags utils.RegexFlags, opts ruleOptions) []foundMatch {
+func scanStringValueForMatches(ctx rule.RuleContext, reportNode *ast.Node, value string, flags regexputil.RegexFlags, opts ruleOptions) []foundMatch {
 	inner := scanPatternForMatches(value, flags, opts, 0)
 	if len(inner) == 0 {
 		return nil
@@ -311,7 +313,7 @@ func isRegexLiteralHandledByConstructor(node *ast.Node, callTracker *regexpCallT
 // Returns nil if no such binding exists. Requires ctx.TypeChecker != nil.
 // For let/var resolution, also requires `eval` so we can consult its
 // write-reference cache.
-func resolveBindingInitializer(ident *ast.Node, eval *utils.StaticStringEvaluator) *ast.Node {
+func resolveBindingInitializer(ident *ast.Node, eval *staticeval.StaticStringEvaluator) *ast.Node {
 	if eval == nil {
 		return nil
 	}
@@ -376,7 +378,7 @@ type regexpCallTracker struct {
 	indexedNames      map[string]bool
 	allNamesIndexed   bool
 
-	propertyEvaluator            *utils.StaticStringEvaluator
+	propertyEvaluator            *staticeval.StaticStringEvaluator
 	potentiallyShadowed          map[string]bool
 	potentiallyNamespaceShadowed map[string]bool
 	disabledRoots                map[string]bool
@@ -705,7 +707,7 @@ func (tracker *regexpCallTracker) accessExpressionStaticName(node *ast.Node) (st
 		if tracker.propertyEvaluator == nil {
 			// ReferenceTracker evaluates property syntax without a scope:
 			// literals can fold, but identifier bindings cannot.
-			tracker.propertyEvaluator = utils.NewStaticStringEvaluatorWithSourceFile(nil, tracker.ctx.SourceFile)
+			tracker.propertyEvaluator = staticeval.NewStaticStringEvaluatorWithSourceFile(nil, tracker.ctx.SourceFile)
 		}
 		return tracker.propertyEvaluator.Eval(access.ArgumentExpression)
 	}
@@ -722,7 +724,7 @@ func (tracker *regexpCallTracker) staticPropertyName(node *ast.Node) (string, bo
 			return "", false
 		}
 		if tracker.propertyEvaluator == nil {
-			tracker.propertyEvaluator = utils.NewStaticStringEvaluatorWithSourceFile(nil, tracker.ctx.SourceFile)
+			tracker.propertyEvaluator = staticeval.NewStaticStringEvaluatorWithSourceFile(nil, tracker.ctx.SourceFile)
 		}
 		return tracker.propertyEvaluator.Eval(computed.Expression)
 	}
@@ -950,7 +952,7 @@ func (tracker *regexpCallTracker) identifiersForName(name string) []*ast.Node {
 	return tracker.identifiersByName[name]
 }
 
-func readFlagsArg(args *ast.NodeList, eval *utils.StaticStringEvaluator) (flags string, hasFlags bool, known bool) {
+func readFlagsArg(args *ast.NodeList, eval *staticeval.StaticStringEvaluator) (flags string, hasFlags bool, known bool) {
 	if len(args.Nodes) < 2 {
 		return "", false, true
 	}
@@ -982,10 +984,10 @@ const (
 // of a regex literal between the `/` delimiters), finds each character class,
 // parses its elements, and runs the detectors. `srcOffset` is added to each
 // element's byte position to translate into absolute source positions.
-func scanPatternForMatches(pattern string, flags utils.RegexFlags, opts ruleOptions, srcOffset int) []foundMatch {
+func scanPatternForMatches(pattern string, flags regexputil.RegexFlags, opts ruleOptions, srcOffset int) []foundMatch {
 	var matches []foundMatch
-	utils.IterateRegexCharacterClasses(pattern, flags, func(start, end int) {
-		els, _, ok := utils.ParseRegexCharacterClassWithEnd(pattern, start, end, flags)
+	regexputil.IterateRegexCharacterClasses(pattern, flags, func(start, end int) {
+		els, _, ok := regexputil.ParseRegexCharacterClassWithEnd(pattern, start, end, flags)
 		if !ok {
 			return
 		}
@@ -997,7 +999,7 @@ func scanPatternForMatches(pattern string, flags utils.RegexFlags, opts ruleOpti
 // scanStringLiteralForMatches handles `RegExp(stringLiteral, ...)`. The
 // string's resolved value is the regex pattern; positions are mapped through
 // the per-code-unit table so reports point to the source.
-func scanStringLiteralForMatches(ctx rule.RuleContext, node *ast.Node, flags utils.RegexFlags, opts ruleOptions) []foundMatch {
+func scanStringLiteralForMatches(ctx rule.RuleContext, node *ast.Node, flags regexputil.RegexFlags, opts ruleOptions) []foundMatch {
 	nodeText := nodeRawText(ctx.SourceFile, node)
 	units := utils.ParseJSStringLiteralSource(nodeText)
 	if units == nil {
@@ -1006,7 +1008,7 @@ func scanStringLiteralForMatches(ctx rule.RuleContext, node *ast.Node, flags uti
 	return scanLiteralUnitsForMatches(units, nodeText, flags, opts, utils.TrimNodeTextRange(ctx.SourceFile, node).Pos())
 }
 
-func scanTemplateLiteralForMatches(ctx rule.RuleContext, node *ast.Node, flags utils.RegexFlags, opts ruleOptions) []foundMatch {
+func scanTemplateLiteralForMatches(ctx rule.RuleContext, node *ast.Node, flags regexputil.RegexFlags, opts ruleOptions) []foundMatch {
 	nodeText := nodeRawText(ctx.SourceFile, node)
 	units := utils.ParseJSTemplateLiteralSource(nodeText)
 	if units == nil {
@@ -1025,7 +1027,7 @@ func scanTemplateLiteralForMatches(ctx rule.RuleContext, node *ast.Node, flags u
 // surrogate values, which simplifies byte handling without losing structural
 // information since the regex parser only needs `[`, `]`, `\`, etc. to
 // recognize structure).
-func scanLiteralUnitsForMatches(units []utils.StringCodeUnit, nodeText string, flags utils.RegexFlags, opts ruleOptions, nodeStart int) []foundMatch {
+func scanLiteralUnitsForMatches(units []utils.StringCodeUnit, nodeText string, flags regexputil.RegexFlags, opts ruleOptions, nodeStart int) []foundMatch {
 	// Build resolved-bytes buffer + byte→unit index map.
 	var sb strings.Builder
 	byteToUnit := make([]int, 0, len(units)*2)
@@ -1054,8 +1056,8 @@ func scanLiteralUnitsForMatches(units []utils.StringCodeUnit, nodeText string, f
 	resolved := sb.String()
 
 	var matches []foundMatch
-	utils.IterateRegexCharacterClasses(resolved, flags, func(start, end int) {
-		els, _, ok := utils.ParseRegexCharacterClassWithEnd(resolved, start, end, flags)
+	regexputil.IterateRegexCharacterClasses(resolved, flags, func(start, end int) {
+		els, _, ok := regexputil.ParseRegexCharacterClassWithEnd(resolved, start, end, flags)
 		if !ok {
 			return
 		}
@@ -1075,10 +1077,10 @@ func scanLiteralUnitsForMatches(units []utils.StringCodeUnit, nodeText string, f
 // Under non-u/v mode, raw astral characters in the pattern are split into
 // surrogate-pair regexChars (one element → two units) so the detectors see
 // what the JS regex engine sees.
-func runDetectorsOnElements(els []utils.RegexCharElement, flags utils.RegexFlags, opts ruleOptions, srcOffset int, pattern string) []foundMatch {
+func runDetectorsOnElements(els []regexputil.RegexCharElement, flags regexputil.RegexFlags, opts ruleOptions, srcOffset int, pattern string) []foundMatch {
 	transformed := make([]regexChar, 0, transformedElementCapacity(els, !flags.UV()))
 	for _, e := range els {
-		if e.Kind == utils.RegexCharBreaker {
+		if e.Kind == regexputil.RegexCharBreaker {
 			transformed = append(transformed, regexChar{
 				value: sentinelBreaker, srcStart: srcOffset + e.Start, srcEnd: srcOffset + e.End,
 			})
@@ -1088,7 +1090,7 @@ func runDetectorsOnElements(els []utils.RegexCharElement, flags utils.RegexFlags
 		if e.Start >= 0 && e.End <= len(pattern) {
 			raw = pattern[e.Start:e.End]
 		}
-		if e.Kind == utils.RegexCharRange {
+		if e.Kind == regexputil.RegexCharRange {
 			transformed = append(transformed,
 				makeRegexChar(e.Value, e.IsUBrace, srcOffset+e.Start, srcOffset+e.End, raw),
 				rangeBoundaryMarker(),
@@ -1133,10 +1135,10 @@ func splitSurrogatePair(cp uint32) (hi, lo uint32) {
 // surrogates were encoded as U+FFFD; we recover the original surrogate
 // values via the units table. We also recover the raw source text for each
 // element (so allowEscape can compare it to the cooked value).
-func runDetectorsOnLiteralElements(els []utils.RegexCharElement, units []utils.StringCodeUnit, byteToUnit []int, nodeText string, flags utils.RegexFlags, opts ruleOptions, nodeStart int) []foundMatch {
+func runDetectorsOnLiteralElements(els []regexputil.RegexCharElement, units []utils.StringCodeUnit, byteToUnit []int, nodeText string, flags regexputil.RegexFlags, opts ruleOptions, nodeStart int) []foundMatch {
 	transformed := make([]regexChar, 0, transformedElementCapacity(els, false))
 	for _, e := range els {
-		if e.Kind == utils.RegexCharBreaker {
+		if e.Kind == regexputil.RegexCharBreaker {
 			s, en := litElementSourceSpan(e, units, byteToUnit, nodeStart)
 			transformed = append(transformed, regexChar{value: sentinelBreaker, srcStart: s, srcEnd: en})
 			continue
@@ -1148,7 +1150,7 @@ func runDetectorsOnLiteralElements(els []utils.RegexCharElement, units []utils.S
 		// happen if the user double-escaped), use e.Value.
 		startUnitIdx, endUnitIdx := elementUnitRange(e, byteToUnit)
 		minVal, maxVal := e.Value, e.Max
-		if e.Kind == utils.RegexCharSingle && startUnitIdx >= 0 && endUnitIdx >= 0 {
+		if e.Kind == regexputil.RegexCharSingle && startUnitIdx >= 0 && endUnitIdx >= 0 {
 			switch {
 			case startUnitIdx == endUnitIdx:
 				// Single resolved code unit — its value is the source of truth.
@@ -1166,7 +1168,7 @@ func runDetectorsOnLiteralElements(els []utils.RegexCharElement, units []utils.S
 		if startUnitIdx >= 0 && endUnitIdx >= 0 && startUnitIdx < len(units) && endUnitIdx < len(units) {
 			raw = nodeText[units[startUnitIdx].Start:units[endUnitIdx].End]
 		}
-		if e.Kind == utils.RegexCharRange {
+		if e.Kind == regexputil.RegexCharRange {
 			transformed = append(transformed,
 				regexChar{value: minVal, srcStart: s, srcEnd: en, isUBrace: e.IsUBrace, raw: raw},
 				rangeBoundaryMarker(),
@@ -1184,12 +1186,12 @@ func runDetectorsOnLiteralElements(els []utils.RegexCharElement, units []utils.S
 	return runDetectorsOnChars(transformed, flags, opts)
 }
 
-func transformedElementCapacity(els []utils.RegexCharElement, splitAstral bool) int {
+func transformedElementCapacity(els []regexputil.RegexCharElement, splitAstral bool) int {
 	capacity := len(els)
 	for _, element := range els {
-		if element.Kind == utils.RegexCharRange {
+		if element.Kind == regexputil.RegexCharRange {
 			capacity += 2 // min, boundary, max replace one input element
-		} else if splitAstral && element.Kind == utils.RegexCharSingle && element.Value > 0xFFFF {
+		} else if splitAstral && element.Kind == regexputil.RegexCharSingle && element.Value > 0xFFFF {
 			capacity++ // one astral input expands to a surrogate pair
 		}
 	}
@@ -1222,7 +1224,7 @@ func collapseSurrogatePairs(chars []regexChar) []regexChar {
 	return out
 }
 
-func litElementSourceSpan(e utils.RegexCharElement, units []utils.StringCodeUnit, byteToUnit []int, nodeStart int) (int, int) {
+func litElementSourceSpan(e regexputil.RegexCharElement, units []utils.StringCodeUnit, byteToUnit []int, nodeStart int) (int, int) {
 	if e.Start >= len(byteToUnit) || e.End-1 >= len(byteToUnit) || e.End-1 < 0 {
 		return nodeStart, nodeStart
 	}
@@ -1231,7 +1233,7 @@ func litElementSourceSpan(e utils.RegexCharElement, units []utils.StringCodeUnit
 
 // elementUnitRange returns the [startUnit, endUnit] inclusive index pair the
 // element spans within the codeUnits table. Returns (-1, -1) on out-of-range.
-func elementUnitRange(e utils.RegexCharElement, byteToUnit []int) (int, int) {
+func elementUnitRange(e regexputil.RegexCharElement, byteToUnit []int) (int, int) {
 	if e.Start < 0 || e.End <= 0 || e.End-1 >= len(byteToUnit) {
 		return -1, -1
 	}
@@ -1247,7 +1249,7 @@ func rangeBoundaryMarker() regexChar {
 // runDetectorsOnChars splits a flat character stream at breaker and
 // range-boundary sentinels without materializing per-sequence slices or one
 // heap pointer per character.
-func runDetectorsOnChars(chars []regexChar, flags utils.RegexFlags, opts ruleOptions) []foundMatch {
+func runDetectorsOnChars(chars []regexChar, flags regexputil.RegexFlags, opts ruleOptions) []foundMatch {
 	var matches []foundMatch
 	sequenceStart := 0
 	for i := 0; i <= len(chars); i++ {
@@ -1271,7 +1273,7 @@ func runDetectorsOnChars(chars []regexChar, flags utils.RegexFlags, opts ruleOpt
 // Detectors
 // ---------------------------------------------------------------------------
 
-func appendDetectorMatches(matches []foundMatch, chars []regexChar, flags utils.RegexFlags, allowEscape bool) []foundMatch {
+func appendDetectorMatches(matches []foundMatch, chars []regexChar, flags regexputil.RegexFlags, allowEscape bool) []foundMatch {
 	uvMode := flags.UV()
 
 	// 1. surrogatePairWithoutUFlag (non-uv only)

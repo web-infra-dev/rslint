@@ -12,13 +12,14 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
 var NoUselessLengthCheckRule = rule.Rule{
 	Name:   "unicorn/no-useless-length-check",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		var evaluator *utils.StaticStringEvaluator
+		var evaluator *staticeval.StaticStringEvaluator
 		return rule.RuleListeners{
 			ast.KindBinaryExpression: func(node *ast.Node) {
 				if !unicornutil.IsLogicalExpression(node) {
@@ -65,7 +66,7 @@ var NoUselessLengthCheckRule = rule.Rule{
 						}
 						checked = true
 						if evaluator == nil {
-							evaluator = utils.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
+							evaluator = staticeval.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
 							evaluator.GlobalAccess = ctx.Globals.Access
 						}
 						if leading {
@@ -208,7 +209,7 @@ func removeLengthCheck(ctx rule.RuleContext, check *ast.Node) []rule.RuleFix {
 	return []rule.RuleFix{rule.RuleFixReplaceRange(removed, replacement)}
 }
 
-func isSideEffectFreeFunction(evaluator *utils.StaticStringEvaluator, node *ast.Node) bool {
+func isSideEffectFreeFunction(evaluator *staticeval.StaticStringEvaluator, node *ast.Node) bool {
 	node = utils.ESTreeRuntimeExpression(node)
 	if node == nil || (node.Kind != ast.KindArrowFunction && node.Kind != ast.KindFunctionExpression) {
 		return false
@@ -221,7 +222,7 @@ func isSideEffectFreeFunction(evaluator *utils.StaticStringEvaluator, node *ast.
 	return !evaluator.HasSideEffect(node.Body(), true) && !containsImplicitCallbackEffect(evaluator, node.Body())
 }
 
-func hasEvaluatedSpreadOrCoercion(evaluator *utils.StaticStringEvaluator, node *ast.Node) bool {
+func hasEvaluatedSpreadOrCoercion(evaluator *staticeval.StaticStringEvaluator, node *ast.Node) bool {
 	found := false
 	utils.VisitDescendants(node, func(child *ast.Node) bool {
 		if found {
@@ -248,7 +249,7 @@ func hasEvaluatedSpreadOrCoercion(evaluator *utils.StaticStringEvaluator, node *
 	return found
 }
 
-func containsImplicitCallbackEffect(evaluator *utils.StaticStringEvaluator, node *ast.Node) bool {
+func containsImplicitCallbackEffect(evaluator *staticeval.StaticStringEvaluator, node *ast.Node) bool {
 	// A runtime instantiation shares its kind with type-only heritage nodes.
 	if node != nil && node.Kind == ast.KindExpressionWithTypeArguments && !ast.IsPartOfTypeNode(node) {
 		return containsImplicitCallbackEffect(evaluator, node.Expression())

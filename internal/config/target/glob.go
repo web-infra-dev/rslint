@@ -9,7 +9,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	rslintconfig "github.com/web-infra-dev/rslint/internal/config"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 	"github.com/web-infra-dev/rslint/internal/utils/minimatch3"
 )
 
@@ -88,7 +88,7 @@ func expandGlobs(ctx context.Context, fsys vfs.FS, cwd string, patterns []string
 			return nil, err
 		}
 		expansions[index].Root = root
-		if !utils.VFSDirectoryExists(fsys, root) {
+		if !hostfs.VFSDirectoryExists(fsys, root) {
 			continue
 		}
 		// Normalize both sides in authored syntax, so escapes in a returning
@@ -158,7 +158,7 @@ func expandGlobs(ctx context.Context, fsys vfs.FS, cwd string, patterns []string
 				path = tspath.CombinePaths(group.root, relative)
 			}
 			if entry.IsDir() {
-				if rslintconfig.IsDefaultExcludedPath(path, group.root, utils.VFSCaseSensitive(fsys)) {
+				if rslintconfig.IsDefaultExcludedPath(path, group.root, hostfs.VFSCaseSensitive(fsys)) {
 					return vfs.SkipDir
 				}
 				if path == group.root {
@@ -177,7 +177,7 @@ func expandGlobs(ctx context.Context, fsys vfs.FS, cwd string, patterns []string
 					continue
 				}
 				if !exists {
-					if !utils.VFSFileExists(fsys, path) {
+					if !hostfs.VFSFileExists(fsys, path) {
 						return nil
 					}
 					exists = true

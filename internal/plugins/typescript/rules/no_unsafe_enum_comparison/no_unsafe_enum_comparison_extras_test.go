@@ -13,7 +13,7 @@ import (
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestNoUnsafeEnumComparisonExtras(t *testing.T) {
@@ -260,8 +260,8 @@ func lintNoUnsafeEnumComparisonFiles(t testing.TB, files map[string]string, targ
 	for name, code := range files {
 		overlay[tspath.ResolvePath(root.Dir, name)] = code
 	}
-	fs := utils.NewOverlayVFS(root.FS, overlay)
-	compilerProgram, err := utils.CreateProgram(true, fs, root.Dir, "tsconfig.json", utils.CreateCompilerHost(root.Dir, fs))
+	fs := hostfs.NewOverlayVFS(root.FS, overlay)
+	compilerProgram, err := hostfs.CreateProgram(true, fs, root.Dir, "tsconfig.json", hostfs.CreateCompilerHost(root.Dir, fs))
 	if err != nil {
 		t.Fatalf("create program: %v", err)
 	}

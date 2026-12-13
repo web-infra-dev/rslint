@@ -20,7 +20,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/languages/js/estree"
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/typeservice"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 	"github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
 )
 
@@ -79,8 +79,8 @@ func main() {
 				}
 				cwd = tspath.NormalizePath(cwd)
 				fs := bundled.WrapFS(osvfs.FS())
-				host := utils.CreateCompilerHost(cwd, fs)
-				raw, buildErr := utils.CreateProgram(false, fs, cwd, req.Config, host)
+				host := hostfs.CreateCompilerHost(cwd, fs)
+				raw, buildErr := hostfs.CreateProgram(false, fs, cwd, req.Config, host)
 				if buildErr != nil {
 					err = buildErr
 					return

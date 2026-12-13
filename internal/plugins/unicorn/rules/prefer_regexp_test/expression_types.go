@@ -6,6 +6,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/unicornutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
 // Mixed unions matter here: a string-or-RegExp pattern is excluded upstream,
@@ -23,7 +24,7 @@ const (
 
 type expressionTypes struct {
 	ctx       rule.RuleContext
-	evaluator *utils.StaticStringEvaluator
+	evaluator *staticeval.StaticStringEvaluator
 	visiting  map[*ast.Symbol]bool
 }
 
@@ -75,7 +76,7 @@ func (types *expressionTypes) expression(node *ast.Node) expressionType {
 		if _, text := value.(string); text {
 			return typeString
 		}
-		if utils.IsPrimitiveStaticValue(value) {
+		if staticeval.IsPrimitiveStaticValue(value) {
 			text, convertible := types.evaluator.EvalToString(node)
 			if !convertible || text != "undefined" || node.Kind == ast.KindVoidExpression || (ast.IsIdentifier(node) && node.Text() == "undefined") {
 				return typeOther

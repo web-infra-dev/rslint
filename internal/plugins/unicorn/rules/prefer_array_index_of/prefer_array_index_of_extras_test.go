@@ -12,7 +12,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestPreferArrayIndexOfExtras(t *testing.T) {
@@ -95,9 +95,9 @@ func TestPreferArrayIndexOfEditDemand(t *testing.T) {
 		"values.findIndex(x => x === /* keep */ next());"
 	root := fixtures.GetRootDir()
 	file := tspath.ResolvePath(root.Dir, "edit-demand.js")
-	fs := utils.NewOverlayVFS(root.FS, map[string]string{file: code})
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{file: code})
 	prog, err := program.NewFromRoots(program.RootOptions{
-		Host:            utils.CreateCompilerHost(root.Dir, fs),
+		Host:            hostfs.CreateCompilerHost(root.Dir, fs),
 		RootFileNames:   []string{file},
 		CompilerOptions: program.SourceOnlyCompilerOptions(),
 		SingleThreaded:  true,

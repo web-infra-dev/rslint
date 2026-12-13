@@ -9,6 +9,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/unicornutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
 type arrayDensity uint8
@@ -22,7 +23,7 @@ const (
 // findIndex/findLastIndex visit holes as undefined, but indexOf/lastIndexOf
 // skip them. An array reached through a binding can have holes even when its
 // initializer was dense, for example after delete or a length assignment.
-func receiverDensity(ctx rule.RuleContext, receiver *ast.Node, getEvaluator func() *utils.StaticStringEvaluator) arrayDensity {
+func receiverDensity(ctx rule.RuleContext, receiver *ast.Node, getEvaluator func() *staticeval.StaticStringEvaluator) arrayDensity {
 	seen := make(map[*ast.Node]bool)
 	receiver = utils.SkipAssertionsAndParens(receiver)
 	for receiver != nil && ast.IsIdentifier(receiver) {
@@ -46,7 +47,7 @@ func receiverDensity(ctx rule.RuleContext, receiver *ast.Node, getEvaluator func
 	return density
 }
 
-func arrayCreationDensity(ctx rule.RuleContext, receiver *ast.Node, getEvaluator func() *utils.StaticStringEvaluator) arrayDensity {
+func arrayCreationDensity(ctx rule.RuleContext, receiver *ast.Node, getEvaluator func() *staticeval.StaticStringEvaluator) arrayDensity {
 	switch receiver.Kind {
 	case ast.KindArrayLiteralExpression:
 		if slices.ContainsFunc(receiver.Elements(), ast.IsOmittedExpression) {
@@ -76,7 +77,7 @@ func arrayCreationDensity(ctx rule.RuleContext, receiver *ast.Node, getEvaluator
 	}
 }
 
-func mayBeUndefined(ctx rule.RuleContext, evaluator *utils.StaticStringEvaluator, value *ast.Node) bool {
+func mayBeUndefined(ctx rule.RuleContext, evaluator *staticeval.StaticStringEvaluator, value *ast.Node) bool {
 	value = utils.SkipAssertionsAndParens(value)
 	if ast.IsLiteralExpression(value) || value.Kind == ast.KindNullKeyword {
 		return false
@@ -98,7 +99,7 @@ func mayBeUndefined(ctx rule.RuleContext, evaluator *utils.StaticStringEvaluator
 	return tc.IsTypeAssignableTo(tc.GetUndefinedType(), defined) || !tc.IsTypeAssignableTo(valueType, defined)
 }
 
-func requiresSuggestion(evaluator *utils.StaticStringEvaluator, value *ast.Node) bool {
+func requiresSuggestion(evaluator *staticeval.StaticStringEvaluator, value *ast.Node) bool {
 	if !evaluator.HasSideEffect(value, true) {
 		return false
 	}

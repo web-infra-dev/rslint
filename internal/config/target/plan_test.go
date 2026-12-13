@@ -17,7 +17,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	rslintconfig "github.com/web-infra-dev/rslint/internal/config"
 	"github.com/web-infra-dev/rslint/internal/rule"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func testRuleCatalog() *rule.Catalog {
@@ -264,7 +264,7 @@ func TestTargetPlanPreservesVirtualAndLexicalFallback(t *testing.T) {
 		if key == "" {
 			key = path
 		}
-		fsys := utils.NewOverlayVFS(osvfs.FS(), map[string]string{key: "export {};\n"})
+		fsys := hostfs.NewOverlayVFS(osvfs.FS(), map[string]string{key: "export {};\n"})
 		plan, err := Resolve(withTestGitPolicy(Request{
 			ConfigDirectory: root,
 			Files:           []rslintconfig.PathIdentity{identity},

@@ -10,7 +10,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestNoRelativePackagesExtras(t *testing.T) {
@@ -71,8 +71,8 @@ func TestNoRelativePackagesUnverifiedEditDemand(t *testing.T) {
 	root := packageRoot(t)
 	file := tspath.ResolvePath(root.Dir, "tests/files/package/index.js")
 	code := `import '../package-named';`
-	fs := utils.NewOverlayVFS(root.FS, map[string]string{file: code})
-	p, err := program.NewFromRoots(program.RootOptions{Host: utils.CreateCompilerHost(root.Dir, fs), CompilerOptions: program.SourceOnlyCompilerOptions(), RootFileNames: []string{file}, SingleThreaded: true})
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{file: code})
+	p, err := program.NewFromRoots(program.RootOptions{Host: hostfs.CreateCompilerHost(root.Dir, fs), CompilerOptions: program.SourceOnlyCompilerOptions(), RootFileNames: []string{file}, SingleThreaded: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -119,14 +119,14 @@ func TestNoRelativePackagesPackageMetadata(t *testing.T) {
 			root := packageRoot(t)
 			// Override the outer package and importer independently. The embedded
 			// filesystem has no package.json above this isolated fixture root.
-			root.FS = utils.NewOverlayVFS(root.FS, map[string]string{
+			root.FS = hostfs.NewOverlayVFS(root.FS, map[string]string{
 				tspath.ResolvePath(root.Dir, "package.json"):                           tc.contextJSON,
 				tspath.ResolvePath(root.Dir, "tests/files/package/package.json"):       `{}`,
 				tspath.ResolvePath(root.Dir, "tests/files/package-named/package.json"): tc.importJSON,
 			})
 			code := `import '../package-named/index.js';`
 			if tc.name == "no named import ancestor" {
-				root.FS = utils.NewOverlayVFS(root.FS, map[string]string{
+				root.FS = hostfs.NewOverlayVFS(root.FS, map[string]string{
 					tspath.ResolvePath(root.Dir, "package.json"):                     `{}`,
 					tspath.ResolvePath(root.Dir, "tests/files/package/package.json"): tc.contextJSON,
 				})

@@ -3,8 +3,8 @@ package no_invalid_fetch_options
 import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/rule"
-	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
 const messageID = "no-invalid-fetch-options"
@@ -120,7 +120,7 @@ func secondArgumentOfDirectCall(node *ast.Node, calleeName string, rejectOptiona
 	return arguments[1]
 }
 
-func checkFetchOptions(ctx rule.RuleContext, staticStrings *utils.StaticStringEvaluator, node *ast.Node) {
+func checkFetchOptions(ctx rule.RuleContext, staticStrings *staticeval.StaticStringEvaluator, node *ast.Node) {
 	node = ast.SkipParentheses(node)
 	if node == nil || node.Kind != ast.KindObjectLiteralExpression {
 		return
@@ -150,7 +150,7 @@ func checkFetchOptions(ctx rule.RuleContext, staticStrings *utils.StaticStringEv
 	}
 
 	method, valueKind := staticStrings.EvalStringValue(propertyValue(methodProperty))
-	if valueKind != utils.StaticEvalString {
+	if valueKind != staticeval.StaticEvalString {
 		return
 	}
 
@@ -167,7 +167,7 @@ var NoInvalidFetchOptionsRule = rule.Rule{
 	Name:   "unicorn/no-invalid-fetch-options",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		staticStrings := utils.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
+		staticStrings := staticeval.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
 
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {

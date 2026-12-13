@@ -7,7 +7,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/plugins/import/rules/extensions"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 // cspell:ignore barjson barhbs exceljs barjs barnone rootverse
@@ -149,7 +149,7 @@ func TestExtensionsDocumentation(t *testing.T) {
 		}
 	}
 	root := extensionsRoot(t)
-	root.FS = utils.NewOverlayVFS(root.FS, map[string]string{
+	root.FS = hostfs.NewOverlayVFS(root.FS, map[string]string{
 		tspath.ResolvePath(root.Dir, "docs/foo/bar.js"):   "export default 1;",
 		tspath.ResolvePath(root.Dir, "docs/foo/bar.json"): "{}",
 	})

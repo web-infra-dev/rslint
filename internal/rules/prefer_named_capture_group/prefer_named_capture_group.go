@@ -9,6 +9,8 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/regexputil"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
 // https://eslint.org/docs/latest/rules/prefer-named-capture-group
@@ -42,17 +44,17 @@ var PreferNamedCaptureGroupRule = rule.Rule{
 			}
 			return modifiedGlobals
 		}
-		var eval *utils.StaticStringEvaluator
-		getEval := func() *utils.StaticStringEvaluator {
+		var eval *staticeval.StaticStringEvaluator
+		getEval := func() *staticeval.StaticStringEvaluator {
 			if eval == nil {
-				eval = utils.NewStaticStringEvaluatorWithoutScope()
+				eval = staticeval.NewStaticStringEvaluatorWithoutScope()
 			}
 			return eval
 		}
-		var aliasEval *utils.StaticStringEvaluator
-		getAliasEval := func() *utils.StaticStringEvaluator {
+		var aliasEval *staticeval.StaticStringEvaluator
+		getAliasEval := func() *staticeval.StaticStringEvaluator {
 			if aliasEval == nil {
-				aliasEval = utils.NewStaticStringEvaluatorWithReferenceResolver(
+				aliasEval = staticeval.NewStaticStringEvaluatorWithReferenceResolver(
 					ctx.TypeChecker,
 					ctx.SourceFile,
 					ctx.Refs,
@@ -117,7 +119,7 @@ var PreferNamedCaptureGroupRule = rule.Rule{
 // `String(value)` would: a regex literal becomes its own source text —
 // delimiting slashes and flags included, so `new RegExp(/(a)/)` is read as the
 // pattern `/(a)/` — and everything else goes through the static evaluator.
-func staticStringValue(eval *utils.StaticStringEvaluator, node *ast.Node) (string, bool) {
+func staticStringValue(eval *staticeval.StaticStringEvaluator, node *ast.Node) (string, bool) {
 	if node != nil && node.Kind == ast.KindRegularExpressionLiteral {
 		return node.Text(), true
 	}
@@ -150,8 +152,8 @@ func checkRegex(ctx rule.RuleContext, reportNode *ast.Node, patternSourceNode *a
 	if !strings.Contains(pattern, "(") {
 		return
 	}
-	rxFlags := utils.ParseRegexFlags(flags)
-	groups, ok := utils.RegexCapturingGroups(pattern, rxFlags)
+	rxFlags := regexputil.ParseRegexFlags(flags)
+	groups, ok := regexputil.RegexCapturingGroups(pattern, rxFlags)
 	if !ok {
 		return
 	}
@@ -196,8 +198,8 @@ func buildRegexSuggestionPlan(
 	ctx rule.RuleContext,
 	patternSourceNode *ast.Node,
 	pattern string,
-	flags utils.RegexFlags,
-	groups []utils.RegexCapturingGroup,
+	flags regexputil.RegexFlags,
+	groups []regexputil.RegexCapturingGroup,
 	patternSourceOffset int,
 ) *regexSuggestionPlan {
 	nodeStart, ok := regexPatternSourceStart(ctx, patternSourceNode, pattern, patternSourceOffset)
@@ -243,11 +245,11 @@ func isValidRegexSuggestion(
 	pattern string,
 	groupStart int,
 	prefix string,
-	flags utils.RegexFlags,
+	flags regexputil.RegexFlags,
 	validateLiteralSource bool,
 ) bool {
 	modified := insertRegexGroupPrefix(pattern, groupStart, prefix)
-	if !utils.IsValidRegexPattern(modified, flags) {
+	if !regexputil.IsValidRegexPattern(modified, flags) {
 		return false
 	}
 	if !validateLiteralSource {
@@ -258,7 +260,7 @@ func isValidRegexSuggestion(
 	// pattern, while the parser still has to accept the edited literal itself.
 	// A suggestion must be valid in both contexts.
 	literalPattern, literalFlags := utils.ExtractRegexPatternAndFlags(modified)
-	return utils.IsValidRegexPattern(literalPattern, utils.ParseRegexFlags(literalFlags))
+	return regexputil.IsValidRegexPattern(literalPattern, regexputil.ParseRegexFlags(literalFlags))
 }
 
 func regexPatternSourceStart(
@@ -298,7 +300,7 @@ func regexPatternSourceStart(
 	return utils.TrimNodeTextRange(ctx.SourceFile, patternSourceNode).Pos(), true
 }
 
-func nextTempName(pattern string, groups []utils.RegexCapturingGroup) string {
+func nextTempName(pattern string, groups []regexputil.RegexCapturingGroup) string {
 	nextTemp := 1
 	for start := 0; start < len(pattern); {
 		rel := strings.Index(pattern[start:], "temp")
@@ -320,7 +322,7 @@ func nextTempName(pattern string, groups []utils.RegexCapturingGroup) string {
 		if group.Name == "" {
 			continue
 		}
-		name, ok := utils.NormalizeRegexCaptureName(group.Name)
+		name, ok := regexputil.NormalizeRegexCaptureName(group.Name)
 		if !ok {
 			continue
 		}
@@ -416,8 +418,8 @@ const maxRegExpReferenceCount = 128
 func globalRegExpCalleeReferences(
 	ctx rule.RuleContext,
 	callee *ast.Node,
-	eval *utils.StaticStringEvaluator,
-	getAliasEval func() *utils.StaticStringEvaluator,
+	eval *staticeval.StaticStringEvaluator,
+	getAliasEval func() *staticeval.StaticStringEvaluator,
 	getModifiedGlobals func() map[string]bool,
 ) int {
 	return globalRegExpCalleeReferencesInner(
@@ -433,8 +435,8 @@ func globalRegExpCalleeReferences(
 func globalRegExpCalleeReferencesInner(
 	ctx rule.RuleContext,
 	callee *ast.Node,
-	eval *utils.StaticStringEvaluator,
-	getAliasEval func() *utils.StaticStringEvaluator,
+	eval *staticeval.StaticStringEvaluator,
+	getAliasEval func() *staticeval.StaticStringEvaluator,
 	getModifiedGlobals func() map[string]bool,
 	activeAliases map[*ast.Node]bool,
 ) int {
@@ -523,7 +525,7 @@ func globalRegExpCalleeReferencesInner(
 func knownGlobalObjectReferences(
 	ctx rule.RuleContext,
 	node *ast.Node,
-	getAliasEval func() *utils.StaticStringEvaluator,
+	getAliasEval func() *staticeval.StaticStringEvaluator,
 	getModifiedGlobals func() map[string]bool,
 	activeAliases map[*ast.Node]bool,
 ) int {

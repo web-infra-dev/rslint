@@ -9,7 +9,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	rslintconfig "github.com/web-infra-dev/rslint/internal/config"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func discoverLintTargetsWithPreparedFiles(
@@ -45,7 +45,7 @@ func discoverLintTargetsWithPreparedFiles(
 		return targets
 	}
 
-	useCaseSensitive := utils.VFSCaseSensitive(fsys)
+	useCaseSensitive := hostfs.VFSCaseSensitive(fsys)
 	targetMatcher := mustTargetMatcher(config, configDir, fsys, pathSpaces, gitPolicy)
 	for _, root := range allowDirs {
 		if rslintconfig.IsDefaultExcludedPath(root.LexicalPath, scanRoot, useCaseSensitive) ||
@@ -94,9 +94,9 @@ func discoverLintTargetsWithinRoot(
 	pathSpaces *rslintconfig.PathSpaceSnapshot,
 	gitPolicy *rslintconfig.GitPolicy,
 ) []File {
-	useCaseSensitive := utils.VFSCaseSensitive(fsys)
+	useCaseSensitive := hostfs.VFSCaseSensitive(fsys)
 	comparisonKey := func(filePath string) string {
-		return utils.PathKey(tspath.NormalizePath(filePath), "", tspath.CaseSensitive).AsString()
+		return hostfs.PathKey(tspath.NormalizePath(filePath), "", tspath.CaseSensitive).AsString()
 	}
 	configDir = tspath.NormalizePath(configDir)
 	scanRoot = tspath.NormalizePath(scanRoot)
@@ -256,7 +256,7 @@ func discoverLintTargetsWithinRoot(
 		}
 		canonicalPath := physicalPath
 		if needsRealpath && fsys != nil {
-			if resolved := utils.VFSRealpath(fsys, physicalPath); resolved != "" {
+			if resolved := hostfs.VFSRealpath(fsys, physicalPath); resolved != "" {
 				canonicalPath = resolved
 			}
 		}

@@ -4,7 +4,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	rslintconfig "github.com/web-infra-dev/rslint/internal/config"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 // ExplicitFileOutcome records the target-selection facts needed by a caller
@@ -73,7 +73,7 @@ func newExplicitLintTargetSet(
 	for _, identity := range files {
 		filePath := tspath.NormalizePath(identity.Path)
 		set.requestedPaths = append(set.requestedPaths, filePath)
-		pathID := utils.PathKey(filePath, "", tspath.CaseSensitive)
+		pathID := hostfs.PathKey(filePath, "", tspath.CaseSensitive)
 		if _, exists := set.byPath[pathID]; exists {
 			continue
 		}
@@ -83,7 +83,7 @@ func newExplicitLintTargetSet(
 			if physicalPath == "" {
 				physicalPath = filePath
 			}
-			exists = utils.VFSFileExists(fsys, tspath.NormalizePath(physicalPath))
+			exists = hostfs.VFSFileExists(fsys, tspath.NormalizePath(physicalPath))
 		}
 		set.byPath[pathID] = &explicitLintTarget{
 			target:    File{PathIdentity: identity},
@@ -112,7 +112,7 @@ func (set *explicitLintTargetSet) targetsForPaths(filePaths []string) []*explici
 	targets := make([]*explicitLintTarget, 0, len(filePaths))
 	seen := make(map[tspath.PathKey]struct{}, len(filePaths))
 	for _, filePath := range filePaths {
-		pathID := utils.PathKey(tspath.NormalizePath(filePath), "", tspath.CaseSensitive)
+		pathID := hostfs.PathKey(tspath.NormalizePath(filePath), "", tspath.CaseSensitive)
 		if _, exists := seen[pathID]; exists {
 			continue
 		}
@@ -130,7 +130,7 @@ func (set *explicitLintTargetSet) outcomes(scanRoot string, useCaseSensitive boo
 	}
 	outcomes := make([]ExplicitFileOutcome, 0, len(set.requestedPaths))
 	for _, filePath := range set.requestedPaths {
-		target := set.byPath[utils.PathKey(filePath, "", tspath.CaseSensitive)]
+		target := set.byPath[hostfs.PathKey(filePath, "", tspath.CaseSensitive)]
 		if target == nil || target.scanned {
 			continue
 		}

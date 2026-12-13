@@ -12,7 +12,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/iovfs"
 	"github.com/web-infra-dev/rslint/internal/program"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 type emptyResolutionBase struct{ vfs.FS }
@@ -46,7 +46,7 @@ func newCountingOverlayFS(initial map[string]string) *countingOverlayFS {
 		FS:      base,
 		base:    base,
 		files:   cloned,
-		overlay: utils.NewOverlayVFS(base, cloned),
+		overlay: hostfs.NewOverlayVFS(base, cloned),
 		reads:   make(map[string]int),
 	}
 }
@@ -55,7 +55,7 @@ func (f *countingOverlayFS) setFile(path, content string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.files[tspath.NormalizePath(path)] = content
-	f.overlay = utils.NewOverlayVFS(f.base, f.files)
+	f.overlay = hostfs.NewOverlayVFS(f.base, f.files)
 }
 
 func (f *countingOverlayFS) deleteFiles(paths ...string) {
@@ -64,7 +64,7 @@ func (f *countingOverlayFS) deleteFiles(paths ...string) {
 	for _, p := range paths {
 		delete(f.files, tspath.NormalizePath(p))
 	}
-	f.overlay = utils.NewOverlayVFS(f.base, f.files)
+	f.overlay = hostfs.NewOverlayVFS(f.base, f.files)
 }
 
 func (f *countingOverlayFS) setFailRead(path string, fail bool) {
@@ -137,8 +137,8 @@ func (f *countingOverlayFS) ReadFile(path tspath.RootedFilePath) (string, bool) 
 
 func programForCountingFS(tb testing.TB, fsys vfs.FS, root, entry string) *program.Program {
 	tb.Helper()
-	host := utils.CreateCompilerHost(root, fsys)
-	raw, err := utils.CreateProgramFromOptions(true, &core.CompilerOptions{NoLib: core.TSTrue}, []string{entry}, host)
+	host := hostfs.CreateCompilerHost(root, fsys)
+	raw, err := hostfs.CreateProgramFromOptions(true, &core.CompilerOptions{NoLib: core.TSTrue}, []string{entry}, host)
 	if err != nil {
 		tb.Fatalf("CreateProgramFromOptions: %v", err)
 	}

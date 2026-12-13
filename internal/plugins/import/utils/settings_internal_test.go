@@ -19,7 +19,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
-	rslintUtils "github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 	"github.com/web-infra-dev/rslint/internal/utils/modules"
 	"github.com/web-infra-dev/rslint/internal/utils/packagejson"
 )
@@ -148,7 +148,7 @@ func TestFileExtensions(t *testing.T) {
 }
 
 func TestImportResolverPreparedConfiguration(t *testing.T) {
-	fs := rslintUtils.NewOverlayVFS(osvfs.FS(), map[string]string{
+	fs := hostfs.NewOverlayVFS(osvfs.FS(), map[string]string{
 		"/import-prepare/input.ts": "export {};", "/import-prepare/other/input.ts": "export {};",
 		"/import-prepare/target.js": "export {};", "/import-prepare/target.custom": "export {};",
 		"/import-prepare/only-typed.ts":   "export {};",
@@ -156,7 +156,7 @@ func TestImportResolverPreparedConfiguration(t *testing.T) {
 		"/import-prepare/a/pkg/index.js":  "export {};", "/import-prepare/b/pkg/index.js": "export {};",
 	})
 	p, err := program.NewFromRoots(program.RootOptions{
-		Host: rslintUtils.CreateCompilerHost("/import-prepare", fs), CompilerOptions: &core.CompilerOptions{},
+		Host: hostfs.CreateCompilerHost("/import-prepare", fs), CompilerOptions: &core.CompilerOptions{},
 		RootFileNames: []string{"/import-prepare/input.ts", "/import-prepare/other/input.ts"}, SingleThreaded: true,
 	})
 	if err != nil {
@@ -249,7 +249,7 @@ func TestImportResolverPreparedConfiguration(t *testing.T) {
 				}
 				t.Run(tc.name+"/"+order, func(t *testing.T) {
 					p, err := program.NewFromRoots(program.RootOptions{
-						Host: rslintUtils.CreateCompilerHost("/import-prepare", fs), CompilerOptions: &core.CompilerOptions{},
+						Host: hostfs.CreateCompilerHost("/import-prepare", fs), CompilerOptions: &core.CompilerOptions{},
 						RootFileNames: []string{"/import-prepare/input.ts", "/import-prepare/other/input.ts"}, SingleThreaded: true,
 					})
 					if err != nil {
@@ -362,8 +362,8 @@ func TestImportResolverPreparedConfiguration(t *testing.T) {
 func loadTSProgram(t *testing.T, dir, configName string) *program.Program {
 	t.Helper()
 	normDir := tspath.NormalizePath(dir)
-	host := rslintUtils.CreateCompilerHost(normDir, osvfs.FS())
-	cp, err := rslintUtils.CreateProgram(true, osvfs.FS(), normDir, configName, host)
+	host := hostfs.CreateCompilerHost(normDir, osvfs.FS())
+	cp, err := hostfs.CreateProgram(true, osvfs.FS(), normDir, configName, host)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -416,13 +416,13 @@ func TestResolveTypeScript(t *testing.T) {
 		if got, ok := ResolveTypeScript(rule.RuleContext{}, "./only-typed", emptySource); ok || got != "" {
 			t.Fatalf("ResolveTypeScript on empty context = (%q, %v), want (\"\", false)", got, ok)
 		}
-		wildFS := rslintUtils.NewOverlayVFS(osvfs.FS(), map[string]string{
+		wildFS := hostfs.NewOverlayVFS(osvfs.FS(), map[string]string{
 			"/wild/tsconfig.json": `{"compilerOptions":{"module":"ESNext","moduleResolution":"Bundler","paths":{"*":["./src/*"]}},"include":["src"]}`,
 			"/wild/src/index.ts":  "export const index = 1;",
 			"/wild/src/main.ts":   "import 'index'; import ''; import '?raw'; import '#frag';",
 		})
-		wildHost := rslintUtils.CreateCompilerHost("/wild", wildFS)
-		wildCompilerProgram, err := rslintUtils.CreateProgram(true, wildFS, "/wild", "tsconfig.json", wildHost)
+		wildHost := hostfs.CreateCompilerHost("/wild", wildFS)
+		wildCompilerProgram, err := hostfs.CreateProgram(true, wildFS, "/wild", "tsconfig.json", wildHost)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1708,8 +1708,8 @@ func TestResolveTypeScript(t *testing.T) {
 			}
 			cfs := &countingFS{FS: osvfs.FS()}
 			normDir := tspath.NormalizePath(cacheDir)
-			host := rslintUtils.CreateCompilerHost(normDir, cfs)
-			comp, err := rslintUtils.CreateProgram(true, cfs, normDir, "tsconfig.json", host)
+			host := hostfs.CreateCompilerHost(normDir, cfs)
+			comp, err := hostfs.CreateProgram(true, cfs, normDir, "tsconfig.json", host)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1779,8 +1779,8 @@ func TestResolveTypeScript(t *testing.T) {
 			tsExportsEntry := writeTSExport("src/index.ts", importLines.String())
 			tsCFS := &countingFS{FS: osvfs.FS()}
 			tsNormDir := tspath.NormalizePath(tsOnlyExportsDir)
-			tsHost := rslintUtils.CreateCompilerHost(tsNormDir, tsCFS)
-			tsComp, err := rslintUtils.CreateProgram(true, tsCFS, tsNormDir, "tsconfig.json", tsHost)
+			tsHost := hostfs.CreateCompilerHost(tsNormDir, tsCFS)
+			tsComp, err := hostfs.CreateProgram(true, tsCFS, tsNormDir, "tsconfig.json", tsHost)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1834,8 +1834,8 @@ func TestResolveTypeScript(t *testing.T) {
 			hoistReadsEntry := writeHoistRead("app/src/index.ts", hoistImportLines.String())
 			hoistCFS := &countingFS{FS: osvfs.FS()}
 			hoistAppNorm := tspath.NormalizePath(filepath.Join(hoistReadsDir, "app"))
-			hoistHost := rslintUtils.CreateCompilerHost(hoistAppNorm, hoistCFS)
-			hoistComp, err := rslintUtils.CreateProgram(true, hoistCFS, hoistAppNorm, "tsconfig.json", hoistHost)
+			hoistHost := hostfs.CreateCompilerHost(hoistAppNorm, hoistCFS)
+			hoistComp, err := hostfs.CreateProgram(true, hoistCFS, hoistAppNorm, "tsconfig.json", hoistHost)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1905,8 +1905,8 @@ func TestResolveTypeScript(t *testing.T) {
 			aliasAfterNameEntry := writeAliasAfterName("src/index.ts", aliasAfterNameLines.String())
 			aliasAfterNameCFS := &countingFS{FS: osvfs.FS()}
 			aliasAfterNameNorm := tspath.NormalizePath(aliasAfterNameDir)
-			aliasAfterNameHost := rslintUtils.CreateCompilerHost(aliasAfterNameNorm, aliasAfterNameCFS)
-			aliasAfterNameComp, err := rslintUtils.CreateProgram(true, aliasAfterNameCFS, aliasAfterNameNorm, "tsconfig.json", aliasAfterNameHost)
+			aliasAfterNameHost := hostfs.CreateCompilerHost(aliasAfterNameNorm, aliasAfterNameCFS)
+			aliasAfterNameComp, err := hostfs.CreateProgram(true, aliasAfterNameCFS, aliasAfterNameNorm, "tsconfig.json", aliasAfterNameHost)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -2060,8 +2060,8 @@ func TestResolveTypeScript(t *testing.T) {
 				tracedEntry := writeTraced("src/index.ts", tracedLines.String())
 				tracedCFS := &countingFS{FS: osvfs.FS()}
 				tracedNorm := tspath.NormalizePath(tracedDir)
-				tracedHost := rslintUtils.CreateCompilerHost(tracedNorm, tracedCFS)
-				tracedComp, err := rslintUtils.CreateProgram(true, tracedCFS, tracedNorm, "tsconfig.json", tracedHost)
+				tracedHost := hostfs.CreateCompilerHost(tracedNorm, tracedCFS)
+				tracedComp, err := hostfs.CreateProgram(true, tracedCFS, tracedNorm, "tsconfig.json", tracedHost)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -2145,8 +2145,8 @@ func TestResolveTypeScript(t *testing.T) {
 		t.Run("noPathsResolver does not pin compiler.Program", func(t *testing.T) {
 			normDir := tspath.NormalizePath(tmpDir)
 			weakRef := func() weak.Pointer[compiler.Program] {
-				gcHost := rslintUtils.CreateCompilerHost(normDir, osvfs.FS())
-				gcCompiler, err := rslintUtils.CreateProgram(true, osvfs.FS(), normDir, "tsconfig.json", gcHost)
+				gcHost := hostfs.CreateCompilerHost(normDir, osvfs.FS())
+				gcCompiler, err := hostfs.CreateProgram(true, osvfs.FS(), normDir, "tsconfig.json", gcHost)
 				if err != nil {
 					t.Fatal(err)
 				}

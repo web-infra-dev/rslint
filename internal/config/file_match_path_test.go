@@ -22,14 +22,14 @@ func preReusePositiveFilePatternMatched(filePath string, pattern string, cwd str
 		normalizedPath = normalizePath(filePath, cwd)
 	}
 	normalizedPattern := normalizePattern(pattern)
-	if utils.MatchGlob(normalizedPattern, normalizedPath) {
+	if MatchGlob(normalizedPattern, normalizedPath) {
 		return true
 	}
-	if normalizedPath != filePath && utils.MatchGlob(normalizedPattern, filePath) {
+	if normalizedPath != filePath && MatchGlob(normalizedPattern, filePath) {
 		return true
 	}
 	unixPath := strings.ReplaceAll(normalizedPath, "\\", "/")
-	return unixPath != normalizedPath && utils.MatchGlob(normalizedPattern, unixPath)
+	return unixPath != normalizedPath && MatchGlob(normalizedPattern, unixPath)
 }
 
 func preReuseSingleFilePatternMatched(filePath string, pattern string, cwd string) bool {
@@ -1277,7 +1277,7 @@ func TestBraceWildcardBoundaryParityAcrossResolvers(t *testing.T) {
 
 	basePath := "packages/core"
 	for _, tc := range cases {
-		if doublestarWant := utils.MatchGlob(tc.pattern, tc.relPath); doublestarWant != tc.want {
+		if doublestarWant := MatchGlob(tc.pattern, tc.relPath); doublestarWant != tc.want {
 			t.Fatalf("MatchGlob(%q, %q) = %v, expected %v", tc.pattern, tc.relPath, doublestarWant, tc.want)
 		}
 		cfg := RslintConfig{{

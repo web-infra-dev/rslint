@@ -8,13 +8,13 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/iovfs"
 	"github.com/web-infra-dev/rslint/internal/program"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func configProgram(t testing.TB, files map[string]string, fileName string) *program.Program {
 	t.Helper()
-	fs := utils.NewOverlayVFS(iovfs.From(fstest.MapFS{}, tspath.CaseSensitive), files)
-	p, err := program.NewFromRoots(program.RootOptions{Host: utils.CreateCompilerHost(tspath.GetDirectoryPath(fileName), fs), CompilerOptions: &core.CompilerOptions{NoLib: core.TSTrue}})
+	fs := hostfs.NewOverlayVFS(iovfs.From(fstest.MapFS{}, tspath.CaseSensitive), files)
+	p, err := program.NewFromRoots(program.RootOptions{Host: hostfs.CreateCompilerHost(tspath.GetDirectoryPath(fileName), fs), CompilerOptions: &core.CompilerOptions{NoLib: core.TSTrue}})
 	if err != nil {
 		t.Fatal(err)
 	}

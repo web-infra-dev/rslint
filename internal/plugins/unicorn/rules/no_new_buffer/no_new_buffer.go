@@ -7,6 +7,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/unicornutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
 const (
@@ -19,7 +20,7 @@ var NoNewBufferRule = rule.Rule{
 	Name:   "unicorn/no-new-buffer",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		staticEvaluator := utils.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
+		staticEvaluator := staticeval.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
 		return rule.RuleListeners{
 			ast.KindNewExpression: func(node *ast.Node) {
 				newExpression := node.AsNewExpression()
@@ -48,7 +49,7 @@ var NoNewBufferRule = rule.Rule{
 	},
 }
 
-func inferMethod(arguments *ast.NodeList, staticEvaluator *utils.StaticStringEvaluator, ctx rule.RuleContext) string {
+func inferMethod(arguments *ast.NodeList, staticEvaluator *staticeval.StaticStringEvaluator, ctx rule.RuleContext) string {
 	if arguments == nil || len(arguments.Nodes) != 1 {
 		return "from"
 	}
@@ -90,7 +91,7 @@ func inferMethod(arguments *ast.NodeList, staticEvaluator *utils.StaticStringEva
 // determines Buffer's safe numeric constructor arguments. Keep this separate
 // from static value classification: a known non-number must remain a
 // suggestion, not silently become Buffer.from().
-func isNumber(node *ast.Node, staticEvaluator *utils.StaticStringEvaluator, ctx rule.RuleContext) bool {
+func isNumber(node *ast.Node, staticEvaluator *staticeval.StaticStringEvaluator, ctx rule.RuleContext) bool {
 	node = skipParentheses(node)
 	if node == nil {
 		return false
@@ -219,7 +220,7 @@ func isNumberProperty(node *ast.Node) bool {
 	return false
 }
 
-func isNumberCall(node *ast.Node, staticEvaluator *utils.StaticStringEvaluator, ctx rule.RuleContext) bool {
+func isNumberCall(node *ast.Node, staticEvaluator *staticeval.StaticStringEvaluator, ctx rule.RuleContext) bool {
 	call := node.AsCallExpression()
 	if call == nil || call.QuestionDotToken != nil || ast.IsOptionalChainRoot(node) {
 		return false
@@ -311,7 +312,7 @@ func hasTypeAnnotation(ctx rule.RuleContext, node *ast.Node, predicate func(*ast
 	return false
 }
 
-func isString(node *ast.Node, staticEvaluator *utils.StaticStringEvaluator, ctx rule.RuleContext) bool {
+func isString(node *ast.Node, staticEvaluator *staticeval.StaticStringEvaluator, ctx rule.RuleContext) bool {
 	node = skipParentheses(node)
 	if node == nil {
 		return false

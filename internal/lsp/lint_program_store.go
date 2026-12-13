@@ -15,7 +15,7 @@ import (
 
 	"github.com/web-infra-dev/rslint/internal/config"
 	"github.com/web-infra-dev/rslint/internal/config/target"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 // lintProgramStore owns the configured Programs selected by open documents.
@@ -24,7 +24,7 @@ type lintProgramStore struct {
 	server              *Server
 	generation          uint64
 	documentPrograms    map[lsproto.DocumentUri]lintProgramKey
-	parseCache          *utils.ParseCache
+	parseCache          *hostfs.ParseCache
 	coverage            *lintProgramCoverage
 	programs            map[lintProgramKey]*lintProgramState
 	projectMetadata     map[string]*lintProjectMetadata
@@ -36,7 +36,7 @@ type lintProgramKey = tspath.PathKey
 type lintProgramState struct {
 	program    *compiler.Program
 	tracker    *lintTrackingFS
-	sources    *utils.ProgramSourceLookup
+	sources    *hostfs.ProgramSourceLookup
 	overlayFS  *frozenLintTargetOverlayFS
 	dirtyFiles map[tspath.PathKey]struct{}
 	// A detached typed request keeps the compiler host's filesystem immutable
@@ -72,7 +72,7 @@ func newLintProgramStore(server *Server) *lintProgramStore {
 	return &lintProgramStore{
 		server:              server,
 		documentPrograms:    make(map[lsproto.DocumentUri]lintProgramKey),
-		parseCache:          utils.NewParseCache(),
+		parseCache:          hostfs.NewParseCache(),
 		coverage:            newLintProgramCoverage(server),
 		programs:            make(map[lintProgramKey]*lintProgramState),
 		projectMetadata:     make(map[string]*lintProjectMetadata),
@@ -123,8 +123,8 @@ func (r *lintProgramRequest) key(configPath string) lintProgramKey {
 
 func (r *lintProgramRequest) createProgram(metadata *lintProjectMetadata, fsys vfs.FS) (*compiler.Program, error) {
 	commandLine := singleCheckerLintCommandLine(metadata.commandLine)
-	host := utils.WithASTCache(utils.CreateCompilerHost(tspath.GetDirectoryPath(metadata.configPath), fsys), r.store.parseCache)
-	return utils.CreateProgramFromParsedConfigLenientWithProjectReferences(false, commandLine,
+	host := hostfs.WithASTCache(hostfs.CreateCompilerHost(tspath.GetDirectoryPath(metadata.configPath), fsys), r.store.parseCache)
+	return hostfs.CreateProgramFromParsedConfigLenientWithProjectReferences(false, commandLine,
 		newLintProjectReferenceHost(host, r.projectMetadata))
 }
 
@@ -316,7 +316,7 @@ func (r *lintProgramRequest) load(
 	if allGraphsReused {
 		state.sources.UpdateProgramForReusedGraph(program, r.overlayFS)
 	} else {
-		state.sources = utils.NewProgramSourceLookup(program, r.overlayFS)
+		state.sources = hostfs.NewProgramSourceLookup(program, r.overlayFS)
 	}
 	clear(state.dirtyFiles)
 	added, safe := r.cover(state)
@@ -404,7 +404,7 @@ func (r *lintProgramRequest) rebuild(
 		state := &lintProgramState{
 			program:                  program,
 			tracker:                  tracker,
-			sources:                  utils.NewProgramSourceLookup(program, r.overlayFS),
+			sources:                  hostfs.NewProgramSourceLookup(program, r.overlayFS),
 			overlayFS:                r.overlayFS,
 			dirtyFiles:               make(map[tspath.PathKey]struct{}),
 			failedLookups:            make(map[tspath.PathKey]struct{}),
@@ -698,7 +698,7 @@ func commandLinePossiblyMatchesFileName(
 	if rooted, ok := lspTryRootedFilePath(fileName); ok && commandLine.PossiblyMatchesFileName(rooted) {
 		return true
 	}
-	if normalized := utils.NormalizeAbsoluteDrive(fileName); normalized != fileName {
+	if normalized := hostfs.NormalizeAbsoluteDrive(fileName); normalized != fileName {
 		if rooted, ok := lspTryRootedFilePath(normalized); ok && commandLine.PossiblyMatchesFileName(rooted) {
 			return true
 		}
@@ -832,11 +832,11 @@ func (s *lintProgramState) recordFailedLookups(
 	lookups lintProgramLookups,
 	fs vfs.FS,
 ) {
-	cs := utils.VFSCaseSensitivity(fs)
+	cs := hostfs.VFSCaseSensitivity(fs)
 	currentDirectory := s.program.GetCurrentDirectory().AsString()
 	for _, fileName := range lookups.failedLookups {
 		if fileName != "" {
-			s.failedLookups[utils.PathKey(
+			s.failedLookups[hostfs.PathKey(
 				fileName,
 				currentDirectory,
 				cs,
@@ -846,9 +846,9 @@ func (s *lintProgramState) recordFailedLookups(
 }
 
 func (s *lintProgramState) failedLookupMatches(fileName string, fs vfs.FS) bool {
-	cs := utils.VFSCaseSensitivity(fs)
+	cs := hostfs.VFSCaseSensitivity(fs)
 	currentDirectory := s.program.GetCurrentDirectory().AsString()
-	if s.failedLookupPathMatches(utils.PathKey(
+	if s.failedLookupPathMatches(hostfs.PathKey(
 		fileName,
 		currentDirectory,
 		cs,
@@ -866,7 +866,7 @@ func (s *lintProgramState) failedLookupMatches(fileName string, fs vfs.FS) bool 
 	if realPath == "" {
 		return false
 	}
-	return s.failedLookupPathMatches(utils.PathKey(
+	return s.failedLookupPathMatches(hostfs.PathKey(
 		realPath.AsString(),
 		currentDirectory,
 		cs,
@@ -899,11 +899,11 @@ func (s *lintProgramState) rememberSelectedTarget(
 		canonicalPath = target.Path
 	}
 	s.selectedSourceIdentities[lintProgramLexicalPathID(target.Path, fs)] =
-		utils.PathKey(canonicalPath, "", utils.VFSCaseSensitivity(fs))
+		hostfs.PathKey(canonicalPath, "", hostfs.VFSCaseSensitivity(fs))
 }
 
 func lintProgramLexicalPathID(fileName string, fs vfs.FS) tspath.PathKey {
-	return utils.PathKey(fileName, "", utils.VFSCaseSensitivity(fs))
+	return hostfs.PathKey(fileName, "", hostfs.VFSCaseSensitivity(fs))
 }
 
 func sortedLintProgramPaths(values map[tspath.PathKey]struct{}) []tspath.PathKey {

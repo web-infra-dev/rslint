@@ -8,8 +8,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-
-	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
 const defaultTSConfig = `import { defineConfig, js, ts } from '@rslint/core';
@@ -291,7 +289,7 @@ func migrateJSONConfig(directory, jsonFileName string) error {
 
 func parseLegacyConfigEntries(data []byte) ([]ConfigEntry, error) {
 	var rawEntries []json.RawMessage
-	if err := utils.ParseJSONC(data, &rawEntries); err != nil {
+	if err := ParseJSONC(data, &rawEntries); err != nil {
 		return nil, err
 	}
 	entries := make([]ConfigEntry, 0, len(rawEntries))

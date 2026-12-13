@@ -10,7 +10,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/react/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestJsxFragmentsSourceOnlyBindings(t *testing.T) {
@@ -93,10 +93,10 @@ func TestJsxFragmentsSourceOnlyBindings(t *testing.T) {
 		t.Run(testCase.name, func(t *testing.T) {
 			root := fixtures.GetRootDir()
 			fileName := tspath.ResolvePath(root.Dir, "jsx-fragments-source-only.jsx")
-			fs := utils.NewOverlayVFS(root.FS, map[string]string{fileName: testCase.code})
+			fs := hostfs.NewOverlayVFS(root.FS, map[string]string{fileName: testCase.code})
 			program, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
 				RootFileNames: []string{fileName},
-				Host:          utils.CreateCompilerHost(root.Dir, fs),
+				Host:          hostfs.CreateCompilerHost(root.Dir, fs),
 				CompilerOptions: &core.CompilerOptions{
 					Jsx:    core.JsxEmitPreserve,
 					Module: core.ModuleKindESNext,

@@ -6,6 +6,8 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
+	"github.com/web-infra-dev/rslint/internal/utils/typeutil"
 )
 
 func buildAwaitMessage() rule.RuleMessage {
@@ -55,7 +57,7 @@ var AwaitThenableRule = rule.CreateRule(rule.Rule{
 	Schema:           rule.EmptyArraySchema,
 	RequiresTypeInfo: true,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		var evaluator *utils.StaticStringEvaluator
+		var evaluator *staticeval.StaticStringEvaluator
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
 				call := node.AsCallExpression()
@@ -66,7 +68,7 @@ var AwaitThenableRule = rule.CreateRule(rule.Rule{
 				method, known := utils.AccessExpressionStaticName(callee)
 				if !known {
 					if evaluator == nil {
-						evaluator = utils.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
+						evaluator = staticeval.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
 						evaluator.GlobalAccess = ctx.Globals.Access
 					}
 					method, _ = evaluator.EvalAccessExpressionName(callee)
@@ -79,7 +81,7 @@ var AwaitThenableRule = rule.CreateRule(rule.Rule{
 				calleeType := utils.GetConstrainedTypeAtLocation(ctx.TypeChecker, callee.Expression())
 				// Upstream recognizes PromiseConstructor and its derived interfaces,
 				// not the broader Promise class constructors accepted by our helper.
-				if !utils.IsBuiltinSymbolLike(ctx.Program(), ctx.TypeChecker, calleeType, "PromiseConstructor") {
+				if !typeutil.IsBuiltinSymbolLike(ctx.Program(), ctx.TypeChecker, calleeType, "PromiseConstructor") {
 					return
 				}
 

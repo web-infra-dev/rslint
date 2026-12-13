@@ -17,7 +17,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/program/loader"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rules"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 // Program capability is the framework gate for RequiresTypeInfo rules. Config
@@ -28,7 +28,7 @@ func TestGate_LinterFiltersTypeAwareRuleOnSourceOnlyProgram(t *testing.T) {
 	targetFile := tspath.NormalizePath(filepath.Join(tmpDir, "source-only.ts"))
 
 	fs := bundled.WrapFS(cachedvfs.From(osvfs.FS()))
-	fs = utils.NewOverlayVFS(fs, map[string]string{targetFile: "let a: any = 10;\na.b = 20;\n"})
+	fs = hostfs.NewOverlayVFS(fs, map[string]string{targetFile: "let a: any = 10;\na.b = 20;\n"})
 
 	programSession := loader.NewSession(fs)
 	loaded, err := programSession.LoadCLI(
@@ -100,12 +100,12 @@ func createTestProgram(t *testing.T, files map[string]string) *compiler.Program 
 		t.Fatalf("write tsconfig: %v", err)
 	}
 	fsys := bundled.WrapFS(cachedvfs.From(osvfs.FS()))
-	program, err := utils.CreateProgram(
+	program, err := hostfs.CreateProgram(
 		true,
 		fsys,
 		directory,
 		"tsconfig.json",
-		utils.CreateCompilerHost(directory, fsys),
+		hostfs.CreateCompilerHost(directory, fsys),
 	)
 	if err != nil {
 		t.Fatalf("create Program: %v", err)

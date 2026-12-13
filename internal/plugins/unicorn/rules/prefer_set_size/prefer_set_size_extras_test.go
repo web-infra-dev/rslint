@@ -17,7 +17,7 @@ import (
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestPreferSetSizeExtras(t *testing.T) {
@@ -204,10 +204,10 @@ func lintPreferSetSizeProjectFalse(t *testing.T, code string) []rule.RuleDiagnos
 	t.Helper()
 	dir := tspath.NormalizePath(t.TempDir())
 	fileName := tspath.NormalizePath(filepath.Join(dir, "file.ts"))
-	fs := utils.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{fileName: code})
+	fs := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{fileName: code})
 	program, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
 		RootFileNames:   []string{fileName},
-		Host:            utils.CreateCompilerHost(dir, fs),
+		Host:            hostfs.CreateCompilerHost(dir, fs),
 		CompilerOptions: &core.CompilerOptions{Target: core.ScriptTargetESNext},
 		SingleThreaded:  true,
 	})

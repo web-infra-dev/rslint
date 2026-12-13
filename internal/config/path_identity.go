@@ -5,7 +5,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 // PathIdentity keeps the caller-visible path together with the physical file
@@ -21,7 +21,7 @@ type PathIdentity struct {
 // DirectoryIdentity is the lexical and physical identity of one directory.
 // It is a low-level path value shared by lint-target and Git-ignore scope
 // planning; neither consumer owns the other's policy.
-type DirectoryIdentity = utils.DirectoryIdentity
+type DirectoryIdentity = hostfs.DirectoryIdentity
 
 // ResolveFileIdentities freezes requested file spellings without changing
 // their order or the distinction between omitted and empty input lists.
@@ -46,7 +46,7 @@ func ResolveDirectoryIdentities(directories []string, fsys vfs.FS) []DirectoryId
 	for _, directory := range directories {
 		lexicalPath := tspath.NormalizePath(directory)
 		canonicalPath := lexicalPath
-		if realPath := utils.VFSRealpath(fsys, lexicalPath); realPath != "" {
+		if realPath := hostfs.VFSRealpath(fsys, lexicalPath); realPath != "" {
 			canonicalPath = tspath.NormalizePath(realPath)
 		}
 		resolved = append(resolved, DirectoryIdentity{
@@ -79,7 +79,7 @@ func canonicalDirectoryPathOrSelf(directory string, fsys vfs.FS) string {
 	}
 	canonical := canonicalPathOrSelf(directory, fsys)
 	// Overlay directories can satisfy DirectoryExists without a disk entry.
-	if canonical != directory || utils.VFSStat(fsys, directory) != nil {
+	if canonical != directory || hostfs.VFSStat(fsys, directory) != nil {
 		return canonical
 	}
 	rootLength := tspath.GetRootLength(directory)
@@ -93,7 +93,7 @@ func canonicalDirectoryPathOrSelf(directory string, fsys vfs.FS) string {
 	}
 	for ancestor := tspath.GetDirectoryPath(directory); ancestor != "" && ancestor != directory && len(ancestor) >= rootLength; ancestor = tspath.GetDirectoryPath(ancestor) {
 		canonical = canonicalPathOrSelf(ancestor, fsys)
-		if canonical != ancestor || utils.VFSStat(fsys, ancestor) != nil {
+		if canonical != ancestor || hostfs.VFSStat(fsys, ancestor) != nil {
 			return tspath.CombinePaths(canonical, strings.TrimPrefix(directory[len(ancestor):], "/"))
 		}
 		if len(ancestor) <= rootLength {
@@ -104,7 +104,7 @@ func canonicalDirectoryPathOrSelf(directory string, fsys vfs.FS) string {
 }
 
 func canonicalPathOrSelf(path string, fsys vfs.FS) string {
-	if canonical := utils.VFSRealpath(fsys, path); canonical != "" {
+	if canonical := hostfs.VFSRealpath(fsys, path); canonical != "" {
 		return tspath.NormalizePath(canonical)
 	}
 	return tspath.NormalizePath(path)

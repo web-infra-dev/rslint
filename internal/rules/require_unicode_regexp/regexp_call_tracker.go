@@ -4,6 +4,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
 // regexpCallTracker follows the built-in RegExp value through the same
@@ -13,7 +14,7 @@ import (
 type regexpCallTracker struct {
 	ctx               rule.RuleContext
 	identifiersByName map[string][]*ast.Node
-	propertyEvaluator *utils.StaticStringEvaluator
+	propertyEvaluator *staticeval.StaticStringEvaluator
 	tracedVariables   map[regexpTraceVariable]bool
 	tracedGlobals     map[regexpTraceGlobal]bool
 	calls             map[*ast.Node]bool
@@ -311,7 +312,7 @@ func (tracker *regexpCallTracker) accessExpressionStaticName(node *ast.Node) (st
 	if node.Kind == ast.KindElementAccessExpression {
 		argument := node.AsElementAccessExpression().ArgumentExpression
 		if tracker.propertyEvaluator == nil {
-			tracker.propertyEvaluator = utils.NewStaticStringEvaluatorWithoutScope()
+			tracker.propertyEvaluator = staticeval.NewStaticStringEvaluatorWithoutScope()
 		}
 		return tracker.propertyEvaluator.Eval(argument)
 	}
@@ -321,7 +322,7 @@ func (tracker *regexpCallTracker) accessExpressionStaticName(node *ast.Node) (st
 func (tracker *regexpCallTracker) staticPropertyName(node *ast.Node) (string, bool) {
 	if node != nil && node.Kind == ast.KindComputedPropertyName {
 		if tracker.propertyEvaluator == nil {
-			tracker.propertyEvaluator = utils.NewStaticStringEvaluatorWithoutScope()
+			tracker.propertyEvaluator = staticeval.NewStaticStringEvaluatorWithoutScope()
 		}
 		return tracker.propertyEvaluator.Eval(node.AsComputedPropertyName().Expression)
 	}

@@ -13,7 +13,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestNoUselessPathSegmentsExtras(t *testing.T) {
@@ -173,8 +173,8 @@ func TestNoUselessPathSegmentsEditDemand(t *testing.T) {
 		{`import './bar/index.js';`, `import "./bar/";`},
 		{`import '../files/malformed';`, `import "./malformed";`},
 	} {
-		fs := utils.NewOverlayVFS(root.FS, map[string]string{file: tc.code})
-		p, err := program.NewFromRoots(program.RootOptions{Host: utils.CreateCompilerHost(root.Dir, fs), CompilerOptions: program.SourceOnlyCompilerOptions(), RootFileNames: []string{file}, SingleThreaded: true})
+		fs := hostfs.NewOverlayVFS(root.FS, map[string]string{file: tc.code})
+		p, err := program.NewFromRoots(program.RootOptions{Host: hostfs.CreateCompilerHost(root.Dir, fs), CompilerOptions: program.SourceOnlyCompilerOptions(), RootFileNames: []string{file}, SingleThreaded: true})
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -11,7 +11,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/testutil"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestNoMismatchedMapKeyExtras(t *testing.T) {
@@ -150,10 +150,10 @@ const map = new Map<string, number>();
 if (map.has("first")) map.get("second");`
 	root := fixtures.GetRootDir()
 	name := tspath.ResolvePath(root.Dir, "generic-alias.ts")
-	fs := utils.NewOverlayVFS(root.FS, map[string]string{name: code})
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{name: code})
 	source, err := program.NewFromRoots(program.RootOptions{
 		RootFileNames:   []string{name},
-		Host:            utils.CreateCompilerHost(root.Dir, fs),
+		Host:            hostfs.CreateCompilerHost(root.Dir, fs),
 		CompilerOptions: program.SourceOnlyCompilerOptions(),
 		SingleThreaded:  true,
 	})

@@ -9,6 +9,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
 //go:embed consistent_json_file_read.schema.json
@@ -36,10 +37,10 @@ var ConsistentJSONFileReadRule = rule.Rule{
 		preferBuffer := len(options) != 0 && options[0] == "buffer"
 		one := 1
 		parseOptions := unicornutil.DotMethodCallOptions{Method: "parse", ArgumentsLength: &one, RejectSpreadElement: true}
-		var evaluator *utils.StaticStringEvaluator
-		getEvaluator := func() *utils.StaticStringEvaluator {
+		var evaluator *staticeval.StaticStringEvaluator
+		getEvaluator := func() *staticeval.StaticStringEvaluator {
 			if evaluator == nil {
-				evaluator = utils.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
+				evaluator = staticeval.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
 				evaluator.GlobalAccess = ctx.Globals.Access
 			}
 			return evaluator
@@ -136,7 +137,7 @@ func readExpression(ctx *rule.RuleContext, node *ast.Node) *ast.Node {
 	return nil
 }
 
-func isReadFileCallee(ctx *rule.RuleContext, callee *ast.Node, getEvaluator func() *utils.StaticStringEvaluator) bool {
+func isReadFileCallee(ctx *rule.RuleContext, callee *ast.Node, getEvaluator func() *staticeval.StaticStringEvaluator) bool {
 	var method string
 	switch callee.Kind {
 	case ast.KindPropertyAccessExpression:
@@ -149,7 +150,7 @@ func isReadFileCallee(ctx *rule.RuleContext, callee *ast.Node, getEvaluator func
 	return method == "readFile" || method == "readFileSync"
 }
 
-func usesOppositeEncoding(ctx *rule.RuleContext, node *ast.Node, preferBuffer bool, getEvaluator func() *utils.StaticStringEvaluator) bool {
+func usesOppositeEncoding(ctx *rule.RuleContext, node *ast.Node, preferBuffer bool, getEvaluator func() *staticeval.StaticStringEvaluator) bool {
 	node = utils.SkipAssertionsAndParens(node)
 	if text, ok := utils.GetStaticStringLiteralValue(node); ok {
 		return preferBuffer && isUTF8Encoding(text)
@@ -159,11 +160,11 @@ func usesOppositeEncoding(ctx *rule.RuleContext, node *ast.Node, preferBuffer bo
 	if !known {
 		return false
 	}
-	property, isOptionsObject := utils.StaticPlainObjectOnlyProperty(value, "encoding")
+	property, isOptionsObject := staticeval.StaticPlainObjectOnlyProperty(value, "encoding")
 	if isOptionsObject {
 		value = property
 	}
-	matches := utils.IsNullishStaticValue(value)
+	matches := staticeval.IsNullishStaticValue(value)
 	if preferBuffer {
 		text, ok := value.(string)
 		matches = ok && isUTF8Encoding(text)

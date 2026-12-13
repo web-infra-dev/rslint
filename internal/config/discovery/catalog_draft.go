@@ -8,7 +8,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	rslintconfig "github.com/web-infra-dev/rslint/internal/config"
 	"github.com/web-infra-dev/rslint/internal/config/target"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 type selectedConfigSource struct {
@@ -151,7 +151,7 @@ func (draft *catalogDraft) validateDirectoryIdentities(physicalDirectory func(st
 	lexicalByPhysical := make(map[tspath.PathKey]string, len(directories))
 	for _, directory := range directories {
 		physicalPath := physicalDirectory(directory)
-		physicalID := utils.PathKey(physicalPath, "", tspath.CaseSensitive)
+		physicalID := hostfs.PathKey(physicalPath, "", tspath.CaseSensitive)
 		existing, collision := lexicalByPhysical[physicalID]
 		if !collision {
 			lexicalByPhysical[physicalID] = directory

@@ -11,7 +11,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/promise/rules/no_native"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 // N/A: no fixes, suggestions or options; literal values are never compared.
@@ -480,12 +480,12 @@ func TestNoNativeCheckerInvariant(t *testing.T) {
 	filePath := tspath.ResolvePath(root.Dir, "no-native-checker.ts")
 	crossFilePath := tspath.ResolvePath(root.Dir, "no-native-cross-file.ts")
 	ambientPath := tspath.ResolvePath(root.Dir, "no-native-ambient.d.ts")
-	fs := utils.NewOverlayVFS(root.FS, map[string]string{
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{
 		filePath:      "Promise.resolve();\nlet value: Promise<void>;",
 		crossFilePath: "var Promise = implementation;",
 		ambientPath:   "interface Promise<T> {}",
 	})
-	program, err := utils.CreateProgram(true, fs, root.Dir, "tsconfig.allowJs.json", utils.CreateCompilerHost(root.Dir, fs))
+	program, err := hostfs.CreateProgram(true, fs, root.Dir, "tsconfig.allowJs.json", hostfs.CreateCompilerHost(root.Dir, fs))
 	if err != nil {
 		t.Fatal(err)
 	}

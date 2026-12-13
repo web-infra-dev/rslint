@@ -17,6 +17,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/testutil/txtarfs"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 //go:embed testdata/types.txtar
@@ -41,7 +42,7 @@ func typeRoot(t *testing.T) rule_tester.Root {
 		}
 		files[tspath.ResolvePath(root.Dir, name)] = string(data)
 	}
-	root.FS = utils.NewOverlayVFS(root.FS, files)
+	root.FS = hostfs.NewOverlayVFS(root.FS, files)
 	return root
 }
 
@@ -262,8 +263,8 @@ func TestNoUnnecessaryAssertionIsFilteredFromSourceOnlyPrograms(t *testing.T) {
 	}
 	root := fixtures.GetRootDir()
 	fileName := tspath.ResolvePath(root.Dir, "source-only.ts")
-	fs := utils.NewOverlayVFS(root.FS, map[string]string{fileName: "expect('ready').toBeNull();"})
-	host := utils.CreateCompilerHost(root.Dir, fs)
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{fileName: "expect('ready').toBeNull();"})
+	host := hostfs.CreateCompilerHost(root.Dir, fs)
 	program, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
 		RootFileNames:   []string{fileName},
 		Host:            host,
@@ -314,8 +315,8 @@ func TestNoUnnecessaryAssertionIsFilteredFromSourceOnlyPrograms(t *testing.T) {
 
 func TestTypeCapabilities(t *testing.T) {
 	root := typeRoot(t)
-	host := utils.CreateCompilerHost(root.Dir, root.FS)
-	program, err := utils.CreateProgram(true, root.FS, root.Dir, "tsconfig.json", host)
+	host := hostfs.CreateCompilerHost(root.Dir, root.FS)
+	program, err := hostfs.CreateProgram(true, root.FS, root.Dir, "tsconfig.json", host)
 	if err != nil {
 		t.Fatal(err)
 	}

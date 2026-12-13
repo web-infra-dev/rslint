@@ -8,6 +8,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/unicornutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
 // https://github.com/sindresorhus/eslint-plugin-unicorn/blob/v79.0.0/rules/prefer-math-abs.js
@@ -15,10 +16,10 @@ var PreferMathAbsRule = rule.Rule{
 	Name:   "unicorn/prefer-math-abs",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		var evaluator *utils.StaticStringEvaluator
+		var evaluator *staticeval.StaticStringEvaluator
 		isBigInt := func(node *ast.Node) bool {
 			if evaluator == nil {
-				evaluator = utils.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
+				evaluator = staticeval.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
 				evaluator.GlobalAccess = ctx.Globals.Access
 			}
 			return canBeBigInt(&ctx, evaluator, node)
@@ -150,7 +151,7 @@ func isNumber(node *ast.Node, value string) bool {
 	return node != nil && ast.IsNumericLiteral(node) && node.Text() == value
 }
 
-func canBeBigInt(ctx *rule.RuleContext, evaluator *utils.StaticStringEvaluator, node *ast.Node) bool {
+func canBeBigInt(ctx *rule.RuleContext, evaluator *staticeval.StaticStringEvaluator, node *ast.Node) bool {
 	if isBigIntExpression(ctx, evaluator, node) {
 		return true
 	}
@@ -169,7 +170,7 @@ func canBeBigInt(ctx *rule.RuleContext, evaluator *utils.StaticStringEvaluator, 
 	return false
 }
 
-func isBigIntExpression(ctx *rule.RuleContext, evaluator *utils.StaticStringEvaluator, node *ast.Node) bool {
+func isBigIntExpression(ctx *rule.RuleContext, evaluator *staticeval.StaticStringEvaluator, node *ast.Node) bool {
 	if node == nil {
 		return false
 	}
