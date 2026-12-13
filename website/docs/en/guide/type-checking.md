@@ -196,7 +196,7 @@ rslint --type-check-only .
 | `--type-check`      |     ✓      |        ✓         |                     no                     |
 | `--type-check-only` |     ✗      |        ✓         |                    yes                     |
 
-<sup>\*</sup> The CLI writes [file skip notices](/guide/cli#file-and-directory-arguments) to stderr for explicitly requested files that are ignored, missing, or unsupported. `--type-check-only` suppresses these notices. Ignored files can still receive TypeScript checks if they belong to a checked project; see [What gets type-checked](#what-gets-type-checked).
+<sup>\*</sup> The CLI writes [file skip notices](/guide/cli#file-and-directory-arguments) to stderr for explicitly requested files that are ignored, missing, or unsupported. Both `--quiet` and `--type-check-only` hide these notices. Ignored files can still receive TypeScript checks if they belong to a checked project. See [What gets type-checked](#what-gets-type-checked).
 
 ## Flag matrix
 
@@ -204,7 +204,7 @@ rslint --type-check-only .
 | ---------------- | ----------------------------------------------------------------------------------- | ---------------------------------------------------------- |
 | `--fix`          | Applies lint fixes. Type errors have no auto-fix.                                   | **Rejected** (exit code 2).                                |
 | `--rule`         | Overrides lint rules normally.                                                      | **Rejected** (exit code 2).                                |
-| `--quiet`        | Hides lint warnings. Type errors and file skip notices remain visible.              | No-op — the lint phase produces nothing.                   |
+| `--quiet`        | Hides lint warnings and file skip notices. Type errors remain visible.              | No-op — the lint phase produces nothing.                   |
 | `--format`       | Type errors rendered in the chosen format.                                          | Same.                                                      |
 | `--max-warnings` | Counts lint warnings only.                                                          | Always zero warnings (lint phase skipped).                 |
 | File/dir args    | Select files to lint and find projects with `projectService`; check whole projects. | Find projects with `projectService`; check whole projects. |

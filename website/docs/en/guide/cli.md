@@ -20,7 +20,7 @@ rslint [options] [files/directories...]
 | `--type-check`                    | Enable TypeScript semantic type checking ([details](/guide/type-checking))                     |
 | `--type-check-only`               | Run TypeScript semantic type checking without lint rules ([details](/guide/type-checking))     |
 | `--format <format>`               | Output format: `default`, `jsonline`, `github`, or `gitlab` ([details](/guide/output-formats)) |
-| `--quiet`                         | Hide lint warnings and keep file skip notices on stderr                                        |
+| `--quiet`                         | Hide lint warnings and file skip notices                                                       |
 | `--timing [all\|n]`               | Print a per-rule timing table after the run (see [details](#rule-timing))                      |
 | `--max-warnings <n>`              | Exit with an error if lint warnings exceed this number                                         |
 | `--rule <rule>`                   | Override a rule's severity or options (repeatable, see [details](#rule-overrides))             |
@@ -66,7 +66,7 @@ When you pass several inputs, each file is checked once, even when several input
 
 For an explicit file path, Rslint reports the first applicable reason for skipping it on stderr. It checks ignore rules first, then whether the file exists, then whether its [extension is supported](/config/files#lint-target-selection). Directory scans and quoted globs skip unsupported files silently.
 
-These notices remain visible with `--quiet` and do not count toward `--max-warnings`. The `--type-check-only` flag suppresses them.
+Both `--quiet` and `--type-check-only` hide these notices. Only lint warnings count toward `--max-warnings`, even when `--quiet` hides them.
 
 The JavaScript API's `lintFiles()` follows the same matching rules and skips unsupported files silently.
 

@@ -121,7 +121,7 @@ Options:
   --type-check-only     Run only TypeScript type checking (skip all lint rules)
   --no-color            Disable colored output
   --force-color         Force colored output
-  --quiet               Hide lint warnings, keep file skip notices
+  --quiet               Hide lint warnings and file skip notices
   --timing [all|N]      Print a per-rule timing table (all rules, or top N)
   --max-warnings Int    Maximum number of lint warnings before failing
   --rule RULE           Rule override, e.g. 'no-console: error' (repeatable)
@@ -195,7 +195,7 @@ func parseLintFlags(argv []string) (args lintArgs, help bool, fatalExitCode int)
 	fs.BoolVar(&help, "h", false, "show help")
 	fs.BoolVar(&args.NoColor, "no-color", false, "disable colored output")
 	fs.BoolVar(&args.ForceColor, "force-color", false, "force colored output")
-	fs.BoolVar(&args.Quiet, "quiet", false, "hide lint warnings, keep file skip notices")
+	fs.BoolVar(&args.Quiet, "quiet", false, "hide lint warnings and file skip notices")
 	fs.StringVar(&timingValue, "timing", "", "print a per-rule timing table: 'all' or a top rule count")
 	fs.IntVar(&args.MaxWarnings, "max-warnings", -1, "Maximum number of lint warnings before failing")
 

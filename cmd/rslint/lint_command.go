@@ -659,12 +659,8 @@ func handleLintCommand(args lintArgs, ctx context.Context, dispatch linter.Eslin
 			lintedfileCount := initialObservation.Native.Lint.LintedFileCount
 			lintResult.ExecutedRules = pipelineResult.ExecutedRules()
 
-			// Emit per-file warnings for CLI-specified files that won't be linted.
-			// Distinguishes "ignored by pattern", "not found on disk", and
-			// "unsupported file type". Skipped in --type-check-only mode: these are
-			// lint-phase concepts and would mislead users about Phase 2 (which runs
-			// program-wide regardless of CLI scope and rslint ignores).
-			if !typeCheckOnly {
+			// File skip notices describe lint selection and don't count toward --max-warnings.
+			if !typeCheckOnly && !quiet {
 				warnings := collectAllowFileWarnings(targetPlan.ExplicitFileOutcomes)
 				for _, w := range warnings {
 					fmt.Fprintln(os.Stderr, formatAllowFileWarning(w, cwdDir, tspath.CaseSensitive))

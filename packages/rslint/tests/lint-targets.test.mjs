@@ -1177,7 +1177,7 @@ describe('CLI lint target contracts', () => {
     }
   });
 
-  test('quiet keeps skip notices for files with and without a config owner', async () => {
+  test('quiet hides skip notices and still counts only lint warnings', async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), 'rslint-cli-quiet-'));
     try {
       await writeFixture(root, {
@@ -1190,8 +1190,7 @@ describe('CLI lint target contracts', () => {
         'pkg/README.md': '# Package\n',
       });
 
-      const result = await runCLI(root, [
-        '--quiet',
+      const args = [
         '--type-check',
         'pkg/index.ts',
         'pkg/README.md',
@@ -1199,16 +1198,41 @@ describe('CLI lint target contracts', () => {
         'NOTES.md',
         'generated.ts',
         'generated-missing.ts',
-      ]);
+        'missing.ts',
+      ];
+      const result = await runCLI(root, ['--max-warnings', '1', ...args]);
       expect(result.code).toBe(0);
-      expect(result.stdout).toBe('');
+      expect(parseDiagnostics(result.stdout).map((d) => d.ruleName)).toEqual([
+        'no-debugger',
+      ]);
       expect(result.stderr.trim().split(/\r?\n/).sort()).toEqual([
         'warning: NOTES.md is an unsupported file type, skipping',
         'warning: README.md is ignored because of a matching ignore pattern',
         'warning: generated-missing.ts is ignored because of a matching ignore pattern',
         'warning: generated.ts is ignored because of a matching ignore pattern',
+        'warning: missing.ts was not found, skipping',
         'warning: pkg/README.md is ignored because of a matching ignore pattern',
       ]);
+
+      const quiet = await runCLI(root, [
+        '--quiet',
+        '--max-warnings',
+        '1',
+        ...args,
+      ]);
+      expect(quiet).toEqual({ code: 0, stdout: '', stderr: '' });
+
+      const overLimit = await runCLI(root, [
+        '--quiet',
+        '--max-warnings',
+        '0',
+        ...args,
+      ]);
+      expect(overLimit.code).toBe(1);
+      expect(overLimit.stdout).toBe('');
+      expect(overLimit.stderr.trim()).toBe(
+        'Rslint found too many warnings (maximum: 0).',
+      );
     } finally {
       await cleanupTempDir(root);
     }
