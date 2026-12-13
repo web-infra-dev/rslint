@@ -164,11 +164,11 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 		}
 		readable := make([]bool, workers)
 		reads := core.NewWorkGroup(core.WorkGroupConcurrency(request.SingleThreaded))
-		fsys := s.context.compilerFS()
+		readSource := s.SnapshotReader()
 		for worker := range workers {
 			reads.Queue(func() {
 				for i := worker; i < len(roots); i += workers {
-					if _, ok := s.context.parseCache.ReadSourceText(fsys, roots[i]); !ok {
+					if _, ok := readSource(roots[i]); !ok {
 						return
 					}
 				}

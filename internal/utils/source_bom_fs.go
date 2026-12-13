@@ -7,6 +7,8 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 	"unicode/utf16"
 	"unsafe"
 
@@ -31,12 +33,42 @@ func NewDiskFSWithBOM() vfs.FS {
 	return newBOMTrackingDiskFS(osvfs.FS(), nil)
 }
 
-// CachedFS wraps base with [cachedvfs.From] while preserving [BOMSource].
-func CachedFS(base vfs.FS) vfs.FS {
-	return &cachedBOMSourceFS{
-		FS:   cachedvfs.From(base),
-		base: base,
+// SourceView owns request-local observations or projects a view that does.
+// Advancing a view preserves earlier readers. Writes also notify the active
+// view when it differs from the one used by the writer.
+type SourceView interface {
+	vfs.FS
+	NextSourceFS() vfs.FS
+	InvalidateSourceFS(timestampsOnly bool)
+}
+
+// NextSourceFS preserves the lifetime and semantics of custom filesystems.
+func NextSourceFS(fsys vfs.FS) vfs.FS {
+	if view, ok := fsys.(SourceView); ok {
+		return view.NextSourceFS()
 	}
+	return fsys
+}
+
+// InvalidateSourceFS marks a write made through a different view.
+func InvalidateSourceFS(fsys vfs.FS, timestampsOnly bool) {
+	if view, ok := fsys.(SourceView); ok {
+		view.InvalidateSourceFS(timestampsOnly)
+	}
+}
+
+// HasCachedMetadata reports whether file and directory metadata are already
+// cached for this view. A content overlay supplies its own observations.
+func HasCachedMetadata(fsys vfs.FS) bool {
+	view, ok := fsys.(interface{ HasCachedMetadata() bool })
+	return ok && view.HasCachedMetadata()
+}
+
+// CachedFS caches a request's filesystem observations while preserving BOMs.
+func CachedFS(base vfs.FS) vfs.FS {
+	f := &cachedBOMSourceFS{FS: base}
+	f.reset(false)
+	return f
 }
 
 // BundledFS wraps base with [bundled.WrapFS] while preserving [BOMSource].
@@ -117,6 +149,16 @@ func (f *bomTrackingDiskFS) ReadFile(path tspath.RootedFilePath) (string, bool) 
 	contents, hasBOM := decodeSourceBytes(b)
 	f.storeBOM(startEpoch, key, hasBOM)
 	return contents, true
+}
+
+func (f *bomTrackingDiskFS) NextSourceFS() vfs.FS {
+	return newBOMTrackingDiskFS(f.FS, f.readRaw)
+}
+
+func (f *bomTrackingDiskFS) InvalidateSourceFS(timestampsOnly bool) {
+	if !timestampsOnly {
+		f.invalidate()
+	}
 }
 
 func (f *bomTrackingDiskFS) ReadSourceBOM(path string) (bool, error) {
@@ -268,18 +310,77 @@ func decodeUTF16(b []byte, order binary.ByteOrder) string {
 	return string(utf16.Decode(ints))
 }
 
+// Keep path and metadata entries separate. Chtimes can then release the old
+// metadata without changing the real paths used to resolve overlay buffers.
+// An in-flight lookup can only populate its original cache.
 type cachedBOMSourceFS struct {
 	vfs.FS
-	base vfs.FS
+	metadata atomic.Pointer[cachedvfs.FS]
+	paths    atomic.Pointer[cachedvfs.FS]
 }
 
-var (
-	_ vfs.FS    = (*cachedBOMSourceFS)(nil)
-	_ BOMSource = (*cachedBOMSourceFS)(nil)
-)
+var _ BOMSource = (*cachedBOMSourceFS)(nil)
+
+func (f *cachedBOMSourceFS) NextSourceFS() vfs.FS {
+	return CachedFS(NextSourceFS(f.FS))
+}
+
+func (f *cachedBOMSourceFS) InvalidateSourceFS(timestampsOnly bool) {
+	InvalidateSourceFS(f.FS, timestampsOnly)
+	f.reset(timestampsOnly)
+}
+
+func (f *cachedBOMSourceFS) HasCachedMetadata() bool { return true }
+
+func (f *cachedBOMSourceFS) reset(timestampsOnly bool) {
+	if !timestampsOnly {
+		f.paths.Store(cachedvfs.From(f.FS))
+	}
+	f.metadata.Store(cachedvfs.From(f.FS))
+}
 
 func (f *cachedBOMSourceFS) ReadSourceBOM(path string) (bool, error) {
-	return ReadSourceBOM(f.base, path)
+	return ReadSourceBOM(f.FS, path)
+}
+
+func (f *cachedBOMSourceFS) Realpath(path tspath.RootedPath) tspath.RootedPath {
+	return f.paths.Load().Realpath(path)
+}
+
+func (f *cachedBOMSourceFS) Stat(path tspath.RootedPath) vfs.FileInfo {
+	return f.metadata.Load().Stat(path)
+}
+
+func (f *cachedBOMSourceFS) FileExists(path tspath.RootedFilePath) bool {
+	return f.metadata.Load().FileExists(path)
+}
+
+func (f *cachedBOMSourceFS) DirectoryExists(path tspath.RootedDirectoryPath) bool {
+	return f.metadata.Load().DirectoryExists(path)
+}
+
+func (f *cachedBOMSourceFS) GetAccessibleEntries(path tspath.RootedDirectoryPath) vfs.Entries {
+	return f.metadata.Load().GetAccessibleEntries(path)
+}
+
+func (f *cachedBOMSourceFS) WriteFile(path tspath.RootedFilePath, data string) error {
+	defer f.reset(false)
+	return f.FS.WriteFile(path, data)
+}
+
+func (f *cachedBOMSourceFS) AppendFile(path tspath.RootedFilePath, data string) error {
+	defer f.reset(false)
+	return f.FS.AppendFile(path, data)
+}
+
+func (f *cachedBOMSourceFS) Remove(path tspath.RootedPath) error {
+	defer f.reset(false)
+	return f.FS.Remove(path)
+}
+
+func (f *cachedBOMSourceFS) Chtimes(path tspath.RootedPath, atime, mtime time.Time) error {
+	defer f.reset(true)
+	return f.FS.Chtimes(path, atime, mtime)
 }
 
 type bundledBOMSourceFS struct {
@@ -291,6 +392,18 @@ var (
 	_ vfs.FS    = (*bundledBOMSourceFS)(nil)
 	_ BOMSource = (*bundledBOMSourceFS)(nil)
 )
+
+func (f *bundledBOMSourceFS) NextSourceFS() vfs.FS {
+	return BundledFS(NextSourceFS(f.base))
+}
+
+func (f *bundledBOMSourceFS) InvalidateSourceFS(timestampsOnly bool) {
+	InvalidateSourceFS(f.base, timestampsOnly)
+}
+
+func (f *bundledBOMSourceFS) HasCachedMetadata() bool {
+	return HasCachedMetadata(f.base)
+}
 
 func (f *bundledBOMSourceFS) ReadSourceBOM(path string) (bool, error) {
 	if bundled.IsBundled(path) {

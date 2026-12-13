@@ -19,6 +19,14 @@ type OverlayVFS struct {
 
 var _ vfs.FS = (*OverlayVFS)(nil)
 
+func (f *OverlayVFS) NextSourceFS() vfs.FS {
+	return NewOverlayVFS(NextSourceFS(f.fs), f.VirtualFiles)
+}
+
+func (f *OverlayVFS) InvalidateSourceFS(timestampsOnly bool) {
+	InvalidateSourceFS(f.fs, timestampsOnly)
+}
+
 func (vfs *OverlayVFS) Chtimes(path tspath.RootedPath, atime time.Time, mtime time.Time) error {
 	return vfs.fs.Chtimes(path, atime, mtime)
 }
