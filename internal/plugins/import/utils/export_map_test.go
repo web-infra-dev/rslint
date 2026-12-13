@@ -205,7 +205,9 @@ func TestExportMapsGlobalNamespace(t *testing.T) {
 			ctx := lintprogram.BindContext(rule.RuleContext{SourceFile: source}, lintprogram.NewFromCompiler(raw))
 			specifier := source.Statements.Nodes[0].AsImportDeclaration().ModuleSpecifier
 			exports, ok := import_utils.GetExportMap(ctx, modules.SourceFromSpecifier(specifier))
-			if !ok || exports.Get("Lib") != nil || (exports.Get("foo") != nil) != interop {
+			_, hasLib := exports.Get("Lib")
+			_, hasFoo := exports.Get("foo")
+			if !ok || hasLib || hasFoo != interop {
 				t.Fatalf("global alias must not be exported; its members require interop: %+v", exports)
 			}
 			names := import_utils.GetLocalExportNames(ctx, modules.SourceFromSpecifier(specifier))
@@ -407,7 +409,8 @@ func TestExportQueriesSupportSourceOnlyProgram(t *testing.T) {
 			if ok != includeDependency {
 				t.Fatalf("export map available = %v, dependency selected = %v", ok, includeDependency)
 			}
-			if includeDependency && (!exports.HasDefault() || exports.Get("foo") == nil) {
+			_, hasFoo := exports.Get("foo")
+			if includeDependency && (!exports.HasDefault() || !hasFoo) {
 				t.Fatal("selected dependency must expose its default and named exports")
 			}
 		}
@@ -512,8 +515,8 @@ func TestGetExportMap(t *testing.T) {
 				t.Fatalf("expected export %q to exist", name)
 			}
 		}
-		deep := exportMap.Get("deep")
-		if deep == nil {
+		deep, hasDeep := exportMap.Get("deep")
+		if !hasDeep {
 			t.Fatal("expected export-all namespace alias to expose deep")
 		}
 		if deep.Namespace != nil {
@@ -545,8 +548,8 @@ func TestGetExportMap(t *testing.T) {
 		if !ok {
 			t.Fatal("GetExportMap returned no map")
 		}
-		b := exportMap.Get("b")
-		if b == nil {
+		b, hasB := exportMap.Get("b")
+		if !hasB {
 			t.Fatal("expected b namespace export alias")
 		}
 		if b.Namespace != nil {
@@ -565,7 +568,7 @@ func TestGetExportMap(t *testing.T) {
 		if !exportMap.Has("anything") {
 			t.Fatal("expected unresolved star export to make unknown names valid")
 		}
-		if exportMap.Get("anything") != nil {
+		if _, hasAnything := exportMap.Get("anything"); hasAnything {
 			t.Fatal("expected unknown export to have no namespace metadata")
 		}
 	})
@@ -578,8 +581,8 @@ func TestGetExportMap(t *testing.T) {
 		if !ok {
 			t.Fatal("GetExportMap returned no map")
 		}
-		ambient := exportMap.Get("ambient")
-		if ambient == nil {
+		ambient, hasAmbient := exportMap.Get("ambient")
+		if !hasAmbient {
 			t.Fatal("expected ambient namespace export")
 		}
 		if ambient.Namespace != nil {
@@ -608,8 +611,8 @@ func TestGetExportMap(t *testing.T) {
 		if !ok {
 			t.Fatal("GetExportMap returned no map")
 		}
-		def := exportMap.Get("default")
-		if def == nil {
+		def, hasDef := exportMap.Get("default")
+		if !hasDef {
 			t.Fatal("expected string-literal namespace default to be visible")
 		}
 		if def.Namespace != nil {
@@ -625,8 +628,8 @@ func TestGetExportMap(t *testing.T) {
 		if !ok {
 			t.Fatal("GetExportMap returned no map")
 		}
-		def := exportMap.Get("default")
-		if def == nil || def.Namespace == nil || !def.Namespace.Has("a") {
+		def, hasDef := exportMap.Get("default")
+		if !hasDef || def.Namespace == nil || !def.Namespace.Has("a") {
 			t.Fatal("expected default export of namespace import to expose a")
 		}
 	})
@@ -639,8 +642,8 @@ func TestGetExportMap(t *testing.T) {
 		if !ok {
 			t.Fatal("GetExportMap returned no map")
 		}
-		def := exportMap.Get("default")
-		if def == nil || def.Namespace == nil || !def.Namespace.Has("a") {
+		def, hasDef := exportMap.Get("default")
+		if !hasDef || def.Namespace == nil || !def.Namespace.Has("a") {
 			t.Fatal("expected declaration default export of namespace import to expose a")
 		}
 	})
@@ -653,8 +656,8 @@ func TestGetExportMap(t *testing.T) {
 		if !ok {
 			t.Fatal("GetExportMap returned no map")
 		}
-		def := exportMap.Get("default")
-		if def == nil {
+		def, hasDef := exportMap.Get("default")
+		if !hasDef {
 			t.Fatal("expected default export to be visible")
 		}
 		if def.Namespace != nil {
@@ -670,8 +673,8 @@ func TestGetExportMap(t *testing.T) {
 		if !ok {
 			t.Fatal("GetExportMap returned no map")
 		}
-		def := exportMap.Get("default")
-		if def == nil {
+		def, hasDef := exportMap.Get("default")
+		if !hasDef {
 			t.Fatal("expected default export to be visible")
 			return
 		}
@@ -688,8 +691,8 @@ func TestGetExportMap(t *testing.T) {
 		if !ok {
 			t.Fatal("GetExportMap returned no map")
 		}
-		forwarded := exportMap.Get("forwarded")
-		if forwarded == nil || forwarded.Namespace == nil || !forwarded.Namespace.Has("a") {
+		forwarded, hasForwarded := exportMap.Get("forwarded")
+		if !hasForwarded || forwarded.Namespace == nil || !forwarded.Namespace.Has("a") {
 			t.Fatal("expected local namespace import re-export to expose a")
 		}
 	})
@@ -702,8 +705,8 @@ func TestGetExportMap(t *testing.T) {
 		if !ok {
 			t.Fatal("GetExportMap returned no map")
 		}
-		forwarded := exportMap.Get("forwardedAgain")
-		if forwarded == nil || forwarded.Namespace == nil || !forwarded.Namespace.Has("a") {
+		forwarded, hasForwarded := exportMap.Get("forwardedAgain")
+		if !hasForwarded || forwarded.Namespace == nil || !forwarded.Namespace.Has("a") {
 			t.Fatal("expected source re-export to preserve namespace metadata")
 		}
 	})
@@ -716,8 +719,8 @@ func TestGetExportMap(t *testing.T) {
 		if !ok {
 			t.Fatal("GetExportMap returned no map")
 		}
-		forwarded := exportMap.Get("forwardedLocal")
-		if forwarded == nil {
+		forwarded, hasForwarded := exportMap.Get("forwardedLocal")
+		if !hasForwarded {
 			t.Fatal("expected local re-export to be visible")
 		}
 		if forwarded.Namespace != nil {

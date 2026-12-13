@@ -6,6 +6,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	rslint_utils "github.com/web-infra-dev/rslint/internal/utils"
@@ -52,8 +53,8 @@ func (m *ExportMap) Deprecation(ctx rule.RuleContext) *Deprecation {
 
 // Deprecation reads export documentation using this consumer's import/docstyle.
 // The index separates settings and caches both successful and absent results.
-func (m *ExportMeta) Deprecation(ctx rule.RuleContext) *Deprecation {
-	if m == nil || m.doc == nil || len(m.doc.nodes) == 0 || !exportDocumentationAvailable(ctx, m.doc.file) {
+func (m ExportMeta) Deprecation(ctx rule.RuleContext) *Deprecation {
+	if m.doc == nil || len(m.doc.nodes) == 0 || !exportDocumentationAvailable(ctx, m.doc.file) {
 		return nil
 	}
 	docs := IndexFor(ctx).documentationOf(m.doc.file)
@@ -75,10 +76,31 @@ func (m *ExportMap) DefaultDeprecation(ctx rule.RuleContext) *Deprecation {
 	if m == nil {
 		return nil
 	}
-	if meta := m.Get(defaultExportName); meta != nil {
+	if meta, ok := m.Get(defaultExportName); ok {
 		return meta.Deprecation(ctx)
 	}
-	return (&ExportMeta{doc: m.defaultDoc}).Deprecation(ctx)
+	return (ExportMeta{doc: m.defaultDoc}).Deprecation(ctx)
+}
+
+var stopAtComments = scanner.SkipTriviaOptions{StopAtComments: true}
+
+func hasLeadingComment(text string, node *ast.Node) bool {
+	if node == nil {
+		return false
+	}
+	pos := scanner.SkipTriviaEx(text, node.Pos(), &stopAtComments)
+	return pos+1 < len(text) && text[pos] == '/' && (text[pos+1] == '/' || text[pos+1] == '*')
+}
+
+func setStepDoc(step *exportStep, name string, doc *exportDocSource) {
+	if doc == nil {
+		delete(step.Docs, name)
+		return
+	}
+	if step.Docs == nil {
+		step.Docs = make(map[string]*exportDocSource)
+	}
+	step.Docs[name] = doc
 }
 
 func (local *localExports) captureTypeScriptExportDocs(file *ast.SourceFile, export *ast.Node, first int) {
@@ -86,6 +108,7 @@ func (local *localExports) captureTypeScriptExportDocs(file *ast.SourceFile, exp
 	if export.Kind == ast.KindExportAssignment {
 		expression = export.AsExportAssignment().Expression
 	}
+	text := file.Text()
 	name := referencedIdentifierText(expression)
 	found := false
 	for _, decl := range file.Statements.Nodes {
@@ -111,7 +134,11 @@ func (local *localExports) captureTypeScriptExportDocs(file *ast.SourceFile, exp
 		}
 		found = true
 		if decl.Kind != ast.KindModuleDeclaration {
-			local.DefaultDoc = &exportDocSource{file: file, nodes: []*ast.Node{decl}}
+			if hasLeadingComment(text, decl) {
+				local.DefaultDoc = &exportDocSource{file: file, nodes: []*ast.Node{decl}}
+			} else {
+				local.DefaultDoc = nil
+			}
 			continue
 		}
 		body := decl.AsModuleDeclaration().Body
@@ -119,7 +146,15 @@ func (local *localExports) captureTypeScriptExportDocs(file *ast.SourceFile, exp
 			continue
 		}
 		for _, member := range body.AsModuleBlock().Statements.Nodes {
-			nodes := []*ast.Node{member}
+			names := exportedDeclarationNames(member)
+			// Keep docs for the import aliases appendNamespaceAssignment exposes.
+			if member.Kind == ast.KindImportEqualsDeclaration {
+				names = []string{member.Name().Text()}
+			}
+			if len(names) == 0 {
+				continue
+			}
+			var doc *exportDocSource
 			if member.Kind == ast.KindVariableStatement {
 				// Upstream checks the namespace, the VariableDeclaration, then the
 				// export statement. The declaration starts at `declare` when present.
@@ -132,25 +167,20 @@ func (local *localExports) captureTypeScriptExportDocs(file *ast.SourceFile, exp
 						}
 					}
 				}
-				nodes = []*ast.Node{decl, declaration, member}
-			}
-			doc := &exportDocSource{file: file, nodes: nodes}
-			names := exportedDeclarationNames(member)
-			// Keep docs for the import aliases appendNamespaceAssignment exposes.
-			if member.Kind == ast.KindImportEqualsDeclaration {
-				names = []string{member.Name().Text()}
+				if hasLeadingComment(text, decl) || hasLeadingComment(text, declaration) || hasLeadingComment(text, member) {
+					doc = &exportDocSource{file: file, nodes: []*ast.Node{decl, declaration, member}}
+				}
+			} else if hasLeadingComment(text, member) {
+				doc = &exportDocSource{file: file, nodes: []*ast.Node{member}}
 			}
 			for _, name := range names {
 				for i := first; i < len(local.Steps); i++ {
-					if local.Steps[i].Docs == nil {
-						local.Steps[i].Docs = make(map[string]*exportDocSource)
-					}
-					local.Steps[i].Docs[name] = doc
+					setStepDoc(&local.Steps[i], name, doc)
 				}
 			}
 		}
 	}
-	if !found {
+	if !found && hasLeadingComment(text, export) {
 		local.DefaultDoc = &exportDocSource{file: file, nodes: []*ast.Node{export}}
 	}
 }
@@ -266,21 +296,29 @@ func captureExportDocSources(file *ast.SourceFile, step *exportStep, stmt *ast.N
 	if step.Kind != exportStepLocalDefault && (step.Kind != exportStepNames || !isExportedDeclaration(stmt)) {
 		return
 	}
-	step.Docs = make(map[string]*exportDocSource)
-	doc := func(nodes ...*ast.Node) *exportDocSource { return &exportDocSource{file: file, nodes: nodes} }
+	text := file.Text()
 	if step.Kind == exportStepLocalDefault {
-		step.Docs[defaultExportName] = doc(stmt)
-		return
-	}
-	if stmt.Kind == ast.KindVariableStatement && !ast.HasSyntacticModifier(stmt, ast.ModifierFlagsDefault) {
-		for _, decl := range stmt.AsVariableStatement().DeclarationList.AsVariableDeclarationList().Declarations.Nodes {
-			dep := doc(decl, stmt)
-			rslint_utils.CollectBindingNames(decl.Name(), func(_ *ast.Node, name string) { step.Docs[name] = dep })
+		if hasLeadingComment(text, stmt) {
+			setStepDoc(step, defaultExportName, &exportDocSource{file: file, nodes: []*ast.Node{stmt}})
 		}
 		return
 	}
-	for _, name := range step.Names {
-		step.Docs[name] = doc(stmt)
+	if stmt.Kind == ast.KindVariableStatement && !ast.HasSyntacticModifier(stmt, ast.ModifierFlagsDefault) {
+		stmtHasComment := hasLeadingComment(text, stmt)
+		for _, decl := range stmt.AsVariableStatement().DeclarationList.AsVariableDeclarationList().Declarations.Nodes {
+			if !stmtHasComment && !hasLeadingComment(text, decl) {
+				continue
+			}
+			dep := &exportDocSource{file: file, nodes: []*ast.Node{decl, stmt}}
+			rslint_utils.CollectBindingNames(decl.Name(), func(_ *ast.Node, name string) { setStepDoc(step, name, dep) })
+		}
+		return
+	}
+	if hasLeadingComment(text, stmt) {
+		dep := &exportDocSource{file: file, nodes: []*ast.Node{stmt}}
+		for _, name := range step.Names {
+			setStepDoc(step, name, dep)
+		}
 	}
 }
 

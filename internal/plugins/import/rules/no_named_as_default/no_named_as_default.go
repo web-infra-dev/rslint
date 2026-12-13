@@ -32,7 +32,10 @@ var NoNamedAsDefaultRule = rule.Rule{
 			// The shared map supplies module resolution and export metadata.
 			// Parser errors in dependencies are not reproduced as rule reports.
 			exports, ok := import_utils.GetExportMap(ctx, source)
-			if !ok || !exports.HasDefault() || exports.Get(name.Text()) == nil {
+			if !ok || !exports.HasDefault() {
+				return
+			}
+			if _, hasNamed := exports.Get(name.Text()); !hasNamed {
 				return
 			}
 			// v2.32.0 compares the immediate re-export modules, even when the

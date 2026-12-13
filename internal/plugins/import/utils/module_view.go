@@ -62,6 +62,6 @@ func HasDefaultOnlyModuleView(source modules.Source) bool {
 
 func defaultOnlyExportMap() *ExportMap {
 	exports := newExportMap()
-	exports.set(defaultExportName, nil)
+	exports.set(defaultExportName, ExportMeta{})
 	return exports
 }

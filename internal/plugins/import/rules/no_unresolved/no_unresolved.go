@@ -98,36 +98,78 @@ type exactCaseKey struct {
 	strict    bool
 }
 
+type exactEntriesKey struct {
+	directory string
+}
+
+type directoryExactEntries struct {
+	set   map[string]struct{}
+	files []string
+	dirs  []string
+}
+
+func (e directoryExactEntries) contains(name string) bool {
+	if e.set != nil {
+		_, ok := e.set[name]
+		return ok
+	}
+	return slices.Contains(e.files, name) || slices.Contains(e.dirs, name)
+}
+
+func exactEntriesForDirectory(ctx rule.RuleContext, rootedDir tspath.RootedDirectoryPath) directoryExactEntries {
+	return program.CachedByProgram(ctx, exactEntriesKey{rootedDir.AsString()}, func() directoryExactEntries {
+		entries := program.FromContext(&ctx).FS().GetAccessibleEntries(rootedDir)
+		total := len(entries.Files) + len(entries.Directories)
+		if total > 32 {
+			set := make(map[string]struct{}, total)
+			for _, f := range entries.Files {
+				set[f] = struct{}{}
+			}
+			for _, d := range entries.Directories {
+				set[d] = struct{}{}
+			}
+			return directoryExactEntries{set: set}
+		}
+		return directoryExactEntries{files: entries.Files, dirs: entries.Directories}
+	})
+}
+
 // Check the resolved spelling through the Program's filesystem, including
 // overlays. Only strict mode checks the working directory and its ancestors.
 func pathHasExactCase(ctx rule.RuleContext, path string, strict bool) bool {
 	if path == "" {
 		return true
 	}
-	cwd := ctx.ProcessCurrentDirectory()
-	if cwd == "" {
-		cwd = program.FromContext(&ctx).CurrentDirectory()
-	}
-	return program.CachedByProgram(ctx, exactCaseKey{path, cwd, strict}, func() bool {
-		for path != "" {
-			if !strict && ecmascript.EqualsWhenLowercased(path, cwd) {
-				return true
-			}
-			directory := tspath.GetDirectoryPath(path)
-			if directory == path || directory == "" {
-				return true
-			}
-			rootedDir, ok := tspath.TryRootedPathFromAbsolute(directory)
-			if !ok {
-				return false
-			}
-			entries := program.FromContext(&ctx).FS().GetAccessibleEntries(tspath.RootedDirectoryPathFromPath(rootedDir))
-			name := tspath.GetBaseFileName(path)
-			if !slices.Contains(entries.Files, name) && !slices.Contains(entries.Directories, name) {
-				return false
-			}
-			path = directory
+	var cwd string
+	if !strict {
+		cwd = ctx.ProcessCurrentDirectory()
+		if cwd == "" {
+			cwd = program.FromContext(&ctx).CurrentDirectory()
 		}
+	}
+	return hasExactCaseAt(ctx, path, cwd, strict)
+}
+
+func hasExactCaseAt(ctx rule.RuleContext, curPath, cwd string, strict bool) bool {
+	if curPath == "" {
 		return true
+	}
+	if !strict && ecmascript.EqualsWhenLowercased(curPath, cwd) {
+		return true
+	}
+	directory := tspath.GetDirectoryPath(curPath)
+	if directory == curPath || directory == "" {
+		return true
+	}
+	return program.CachedByProgram(ctx, exactCaseKey{curPath, cwd, strict}, func() bool {
+		rootedDir, ok := tspath.TryRootedPathFromAbsolute(directory)
+		if !ok {
+			return false
+		}
+		name := tspath.GetBaseFileName(curPath)
+		if !exactEntriesForDirectory(ctx, tspath.RootedDirectoryPathFromPath(rootedDir)).contains(name) {
+			return false
+		}
+		return hasExactCaseAt(ctx, directory, cwd, strict)
 	})
 }

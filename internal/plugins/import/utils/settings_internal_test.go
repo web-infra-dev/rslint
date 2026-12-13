@@ -2171,14 +2171,14 @@ func TestExportMapMergeFromPreservesPreallocation(t *testing.T) {
 
 	const localCount = 1000
 	dst := &ExportMap{
-		exports: make(map[string]*ExportMeta, localCount),
+		exports: make(map[string]ExportMeta, localCount),
 		names:   make([]string, 0, localCount),
 	}
 	initialMapPtr := reflect.ValueOf(dst.exports).Pointer()
 	initialNamesCap := cap(dst.names)
 
 	starDep := newExportMap()
-	starDep.set("fromStar", &ExportMeta{})
+	starDep.set("fromStar", ExportMeta{})
 
 	dst.mergeFrom(starDep, false)
 	if gotPtr := reflect.ValueOf(dst.exports).Pointer(); gotPtr != initialMapPtr {
@@ -2189,7 +2189,7 @@ func TestExportMapMergeFromPreservesPreallocation(t *testing.T) {
 	}
 
 	for i := range localCount - 1 {
-		dst.set(fmt.Sprintf("local_%04d", i), &ExportMeta{})
+		dst.set(fmt.Sprintf("local_%04d", i), ExportMeta{})
 	}
 	if gotLen := len(dst.exports); gotLen != localCount {
 		t.Fatalf("exports len = %d, want %d", gotLen, localCount)
@@ -2205,7 +2205,7 @@ func TestExportMapMergeFromPreservesPreallocation(t *testing.T) {
 	// populated 1,000-entry map instead of copying all 1,000 entries, while
 	// allowing the names slice to grow independently.
 	trailingStar := newExportMap()
-	trailingStar.set("trailingStar", &ExportMeta{})
+	trailingStar.set("trailingStar", ExportMeta{})
 	dst.mergeFrom(trailingStar, false)
 	if gotLen := len(dst.exports); gotLen != localCount+1 {
 		t.Fatalf("exports len after trailing star = %d, want %d", gotLen, localCount+1)

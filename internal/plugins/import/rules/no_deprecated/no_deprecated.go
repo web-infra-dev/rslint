@@ -43,15 +43,15 @@ var NoDeprecatedRule = rule.Rule{
 			}
 			clause := decl.ImportClause.AsImportClause()
 			capture := func(imported string, local, specifier *ast.Node) {
-				meta := exports.Get(imported)
-				if meta == nil && imported == "default" {
+				meta, ok := exports.Get(imported)
+				if !ok && imported == "default" {
 					if dep := exports.DefaultDeprecation(ctx); dep != nil {
 						deprecated[local.Text()] = dep
 						imports[stmt] = append(imports[stmt], report{specifier, dep})
 					}
 					return
 				}
-				if meta == nil {
+				if !ok {
 					return
 				}
 				if meta.Namespace != nil {
@@ -146,8 +146,8 @@ var NoDeprecatedRule = rule.Rule{
 				if property.Kind != ast.KindIdentifier && property.Kind != ast.KindPrivateIdentifier {
 					return
 				}
-				meta := namespace.Get(strings.TrimPrefix(property.Text(), "#"))
-				if meta == nil {
+				meta, ok := namespace.Get(strings.TrimPrefix(property.Text(), "#"))
+				if !ok {
 					return
 				}
 				if dep := meta.Deprecation(ctx); dep != nil {

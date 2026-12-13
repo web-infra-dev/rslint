@@ -31,7 +31,7 @@ type ExportMeta struct {
 // nothing here that writes is exported — only the builder in this package, which
 // owns a map until it publishes it, may fill one in.
 type ExportMap struct {
-	exports         map[string]*ExportMeta
+	exports         map[string]ExportMeta
 	names           []string
 	hasUnknown      bool
 	reexports       map[string]string
@@ -65,11 +65,12 @@ func (m *ExportMap) Has(name string) bool {
 	return m.hasUnknown
 }
 
-func (m *ExportMap) Get(name string) *ExportMeta {
+func (m *ExportMap) Get(name string) (ExportMeta, bool) {
 	if m == nil {
-		return nil
+		return ExportMeta{}, false
 	}
-	return m.exports[name]
+	meta, ok := m.exports[name]
+	return meta, ok
 }
 
 // HasDefault checks that the default export resolves to a value, including
@@ -79,8 +80,8 @@ func (m *ExportMap) HasDefault() bool {
 	if m == nil {
 		return false
 	}
-	meta := m.Get(defaultExportName)
-	return m.implicitDefault || (meta != nil && !meta.unresolved)
+	meta, ok := m.Get(defaultExportName)
+	return m.implicitDefault || (ok && !meta.unresolved)
 }
 
 // ReexportSource returns the resolved file of an explicit `export { … } from`.
@@ -102,15 +103,12 @@ func (m *ExportMap) Names() iter.Seq[string] {
 	return slices.Values(m.names)
 }
 
-func (m *ExportMap) set(name string, meta *ExportMeta) {
+func (m *ExportMap) set(name string, meta ExportMeta) {
 	if m == nil {
 		return
 	}
-	if meta == nil {
-		meta = &ExportMeta{}
-	}
 	if m.exports == nil {
-		m.exports = make(map[string]*ExportMeta)
+		m.exports = make(map[string]ExportMeta)
 	}
 	if _, exists := m.exports[name]; !exists {
 		m.names = append(m.names, name)
@@ -140,9 +138,9 @@ func (m *ExportMap) mergeFrom(other *ExportMap, includeDefault bool) {
 		}
 		if added > 0 {
 			if m.exports == nil {
-				m.exports = make(map[string]*ExportMeta, added)
+				m.exports = make(map[string]ExportMeta, added)
 			} else if added > max(len(m.exports), cap(m.names)-len(m.exports)) {
-				grown := make(map[string]*ExportMeta, len(m.exports)+added)
+				grown := make(map[string]ExportMeta, len(m.exports)+added)
 				maps.Copy(grown, m.exports)
 				m.exports = grown
 			}
@@ -291,7 +289,7 @@ func (builder *exportBuilder) exportMapOf(sourceFile *ast.SourceFile) *ExportMap
 		localHint += len(step.Names) + len(step.Specs)
 	}
 	if localHint > 8 {
-		exports.exports = make(map[string]*ExportMeta, localHint)
+		exports.exports = make(map[string]ExportMeta, localHint)
 		exports.names = make([]string, 0, localHint)
 	}
 	for _, step := range local.Steps {
@@ -312,16 +310,15 @@ func (builder *exportBuilder) applyStep(exports *ExportMap, local *localExports,
 	switch step.Kind {
 	case exportStepNames:
 		for _, name := range step.Names {
-			exports.set(name, &ExportMeta{doc: step.Docs[name]})
+			exports.set(name, ExportMeta{doc: step.Docs[name]})
 		}
 
 	case exportStepLocalDefault:
 		if meta, ok := builder.namespaceImportMeta(local, step.Local); ok {
-			defaultMeta := *meta
-			defaultMeta.doc = step.Docs[defaultExportName]
-			exports.set(defaultExportName, &defaultMeta)
+			meta.doc = step.Docs[defaultExportName]
+			exports.set(defaultExportName, meta)
 		} else {
-			exports.set(defaultExportName, &ExportMeta{doc: step.Docs[defaultExportName]})
+			exports.set(defaultExportName, ExportMeta{doc: step.Docs[defaultExportName]})
 		}
 
 	case exportStepStar:
@@ -338,18 +335,15 @@ func (builder *exportBuilder) applyStep(exports *ExportMap, local *localExports,
 		}
 		for _, spec := range step.Specs {
 			if !step.FromModule {
-				if meta, ok := builder.namespaceImportMeta(local, spec.LocalIdent); ok {
-					exports.set(spec.Exported, meta)
-				} else {
-					exports.set(spec.Exported, nil)
-				}
+				meta, _ := builder.namespaceImportMeta(local, spec.LocalIdent)
+				exports.set(spec.Exported, meta)
 				continue
 			}
 			if !spec.LocalOK {
 				continue
 			}
 			if dependency == nil {
-				exports.set(spec.Exported, &ExportMeta{unresolved: true})
+				exports.set(spec.Exported, ExportMeta{unresolved: true})
 				continue
 			}
 			if exports.reexports == nil {
@@ -358,12 +352,12 @@ func (builder *exportBuilder) applyStep(exports *ExportMap, local *localExports,
 			exports.reexports[spec.Exported] = step.Link.Path
 			// An explicit re-export declares its public name even when its
 			// target is missing. Resolving the target only supplies metadata.
-			meta := dependency.Get(spec.Local)
-			if spec.Local == defaultExportName && (dependency.implicitDefault || step.Link.NodeDefault) && (meta == nil || meta.unresolved) {
-				meta = &ExportMeta{doc: dependency.defaultDoc}
+			meta, ok := dependency.Get(spec.Local)
+			if spec.Local == defaultExportName && (dependency.implicitDefault || step.Link.NodeDefault) && (!ok || meta.unresolved) {
+				meta, ok = ExportMeta{doc: dependency.defaultDoc}, true
 			}
-			if meta == nil {
-				meta = &ExportMeta{unresolved: true}
+			if !ok {
+				meta = ExportMeta{unresolved: true}
 				if spec.Local == defaultExportName {
 					meta.doc = dependency.defaultDoc
 				}
@@ -378,9 +372,9 @@ func (builder *exportBuilder) applyStep(exports *ExportMap, local *localExports,
 // its export map built along the way, so by the time a match is returned the
 // maps of all earlier imports exist and stay visible to the rest of this
 // query.
-func (builder *exportBuilder) namespaceImportMeta(local *localExports, localName string) (*ExportMeta, bool) {
+func (builder *exportBuilder) namespaceImportMeta(local *localExports, localName string) (ExportMeta, bool) {
 	if localName == "" {
-		return nil, false
+		return ExportMeta{}, false
 	}
 	for _, binding := range local.resolvedImportsFor(builder.program(), builder.index.settings) {
 		if !binding.Link.Resolved {
@@ -388,10 +382,10 @@ func (builder *exportBuilder) namespaceImportMeta(local *localExports, localName
 		}
 		imports := builder.exportMapForLink(binding.Link)
 		if binding.NamespaceName == localName {
-			return &ExportMeta{Namespace: imports}, true
+			return ExportMeta{Namespace: imports}, true
 		}
 	}
-	return nil, false
+	return ExportMeta{}, false
 }
 
 func (builder *exportBuilder) exportMapForLink(link exportLink) *ExportMap {

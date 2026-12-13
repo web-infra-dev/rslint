@@ -20,6 +20,18 @@ func CollectLocalExportsForTest(sourceProgram *program.Program, sourceFile *ast.
 	return len(collectLocalExports(sourceProgram, sourceFile, settings).Imports)
 }
 
+// LocalExportDocsMapCountForTest counts export steps on sourceFile that
+// allocated a non-nil Docs map, verifying uncommented declarations allocate none.
+func LocalExportDocsMapCountForTest(sourceProgram *program.Program, sourceFile *ast.SourceFile, settings *ModuleSettings) int {
+	count := 0
+	for _, step := range collectLocalExports(sourceProgram, sourceFile, settings).Steps {
+		if step.Docs != nil {
+			count++
+		}
+	}
+	return count
+}
+
 // ExportLookupRootLocalForTest returns lookup's cached root *localExports (or
 // untyped nil when rootLocal has not been loaded yet).
 func ExportLookupRootLocalForTest(lookup ExportLookup) any {

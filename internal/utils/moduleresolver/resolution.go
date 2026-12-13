@@ -69,7 +69,9 @@ type Options struct {
 // DefaultExtensions returns the runtime lookup defaults in search order.
 func DefaultExtensions() []string { return []string{".js", ".json", ".node", ".mjs", ".cjs"} }
 
-type resolutionKey struct{ name, file, options string }
+type resolutionKey struct{ name, dir, options string }
+
+type exactFileResolutionKey struct{ name, file, options string }
 
 // Result separates the filesystem path from resource suffixes and failures.
 // Empty Path and Error can represent a builtin or an explicitly ignored alias.
@@ -112,19 +114,20 @@ func Resolve(p *program.Program, name, containingFile string, options Options) R
 }
 
 func resolveWithOptions(p *program.Program, name, containingFile string, options Options, optionsKey string) Result {
-	cacheFile := containingFile
-	// Recursive aliases and package entry fields can expose the original file
-	// in cycle diagnostics. Only the non-recursive path is directory-invariant.
-	if len(options.Aliases) == 0 && len(options.Fallbacks) == 0 &&
-		len(options.AliasFields) == 0 && len(options.MainFields) == 0 {
-		cacheFile = tspath.GetDirectoryPath(containingFile)
+	// Package entry resolution (`resolveAt`) uses `<dir>/__import__.js` as its
+	// active-request key. Every other importer basename never collides with that
+	// sentinel and only ever observes `tspath.GetDirectoryPath(containingFile)`.
+	if tspath.GetBaseFileName(containingFile) == "__import__.js" {
+		return program.Cached(p, exactFileResolutionKey{name: name, file: containingFile, options: optionsKey}, func() Result {
+			resolver := nodeResolver{program: p, fileName: containingFile, options: defaultOptions(options)}
+			return resolver.resolve(name)
+		})
 	}
-	result := program.Cached(p, resolutionKey{name, cacheFile, optionsKey}, func() Result {
-		options = defaultOptions(options)
-		resolver := nodeResolver{program: p, fileName: containingFile, options: options}
+	importerDir := tspath.GetDirectoryPath(containingFile)
+	return program.Cached(p, resolutionKey{name: name, dir: importerDir, options: optionsKey}, func() Result {
+		resolver := nodeResolver{program: p, fileName: containingFile, options: defaultOptions(options)}
 		return resolver.resolve(name)
 	})
-	return result
 }
 
 // resolveRequest keeps package traversal and file probes in tsgo.

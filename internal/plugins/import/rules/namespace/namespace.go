@@ -95,7 +95,7 @@ func processImportDeclaration(ctx rule.RuleContext, namespaces map[string]*impor
 	}
 
 	if defaultImport := importClause.Name(); defaultImport != nil {
-		if meta := imports.Get(defaultExportName); meta != nil && meta.Namespace != nil {
+		if meta, ok := imports.Get(defaultExportName); ok && meta.Namespace != nil {
 			namespaces[defaultImport.Text()] = meta.Namespace
 		}
 	}
@@ -128,7 +128,7 @@ func processImportDeclaration(ctx rule.RuleContext, namespaces map[string]*impor
 			if !ok {
 				continue
 			}
-			if meta := imports.Get(importedName); meta != nil && meta.Namespace != nil {
+			if meta, ok := imports.Get(importedName); ok && meta.Namespace != nil {
 				namespaces[specifier.Name().Text()] = meta.Namespace
 			}
 		}
@@ -249,8 +249,8 @@ func testBindingPattern(ctx rule.RuleContext, pattern *ast.Node, namespace *impo
 			continue
 		}
 
-		exported := namespace.Get(keyName)
-		if exported == nil {
+		exported, ok := namespace.Get(keyName)
+		if !ok {
 			continue
 		}
 		testBindingPattern(ctx, element.Name(), exported.Namespace, append(namePath, keyName))
@@ -321,8 +321,8 @@ func validateNamespaceAccess(ctx rule.RuleContext, opts ruleOptions, access *ast
 			return
 		}
 
-		exported := namespace.Get(propertyName)
-		if exported == nil {
+		exported, ok := namespace.Get(propertyName)
+		if !ok {
 			return
 		}
 

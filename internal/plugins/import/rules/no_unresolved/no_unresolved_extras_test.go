@@ -5,6 +5,7 @@ import (
 	"os"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/core"
@@ -421,5 +422,128 @@ func TestNoUnresolvedSymlinkImporter(t *testing.T) {
 		} else if len(diagnostics) != 0 {
 			t.Fatalf("real importer directory must find dependency: %#v", diagnostics)
 		}
+	}
+}
+
+type caseCountingFS struct {
+	vfs.FS
+	mu             sync.Mutex
+	entriesCounts  map[string]int
+	realpathCounts map[string]int
+}
+
+func (f *caseCountingFS) GetAccessibleEntries(path tspath.RootedDirectoryPath) vfs.Entries {
+	f.mu.Lock()
+	f.entriesCounts[path.AsString()]++
+	f.mu.Unlock()
+	return f.FS.GetAccessibleEntries(path)
+}
+
+func (f *caseCountingFS) Realpath(path tspath.RootedPath) tspath.RootedPath {
+	f.mu.Lock()
+	f.realpathCounts[path.AsString()]++
+	f.mu.Unlock()
+	return f.FS.Realpath(path)
+}
+
+func TestNoUnresolvedAncestorCaseCacheAndImporterRealpathMemoization(t *testing.T) {
+	t.Parallel()
+
+	root := unresolvedRoot(t, false)
+	files := map[string]string{}
+	var imports strings.Builder
+	const pkgCount = 40
+	for i := range pkgCount {
+		pkgFile := tspath.ResolvePath(root.Dir, fmt.Sprintf("node_modules/pkg-%02d/index.js", i))
+		files[pkgFile] = "export default 1;"
+		fmt.Fprintf(&imports, "import 'pkg-%02d';\n", i)
+	}
+	for _, leaf := range []string{"a.js", "b.js", "c.js"} {
+		files[tspath.ResolvePath(root.Dir, "shared/sub/"+leaf)] = "export default 1;"
+		fmt.Fprintf(&imports, "import './shared/sub/%s';\n", leaf)
+	}
+
+	validImporter := tspath.ResolvePath(root.Dir, "valid-importer.js")
+	mismatchImporter := tspath.ResolvePath(root.Dir, "mismatch-importer.js")
+	files[validImporter] = imports.String()
+	files[mismatchImporter] = "import './SHARED/sub/a.js';\nimport './SHARED/sub/b.js';\nimport './shared/sub/c.js';\n"
+
+	overlay := hostfs.NewOverlayVFS(root.FS, files)
+	paths := map[string]string{}
+	for file := range files {
+		for file != "" && file != "/" {
+			paths[strings.ToLower(file)] = file
+			file = tspath.GetDirectoryPath(file)
+		}
+	}
+	counting := &caseCountingFS{
+		FS:             caseInsensitiveFS{FS: overlay, paths: paths},
+		entriesCounts:  map[string]int{},
+		realpathCounts: map[string]int{},
+	}
+
+	p, err := program.NewFromRoots(program.RootOptions{
+		Host:            hostfs.CreateCompilerHost(root.Dir, counting),
+		CompilerOptions: program.SourceOnlyCompilerOptions(),
+		RootFileNames:   []string{validImporter, mismatchImporter},
+		SingleThreaded:  true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	counting.mu.Lock()
+	clear(counting.entriesCounts)
+	clear(counting.realpathCounts)
+	counting.mu.Unlock()
+
+	settings := map[string]any{
+		"import/resolver": map[string]any{
+			"node": map[string]any{"preserveSymlinks": false},
+		},
+	}
+
+	var validDiags []rule.RuleDiagnostic
+	validCtx := program.BindContext(rule.RuleContext{
+		SourceFile: p.GetSourceFile(validImporter),
+		Settings:   settings,
+	}, p).WithReporter(no_unresolved.NoUnresolvedRule.Name, rule.SeverityError, func(d rule.RuleDiagnostic) {
+		validDiags = append(validDiags, d)
+	})
+	no_unresolved.NoUnresolvedRule.Run(validCtx, nil)
+	if len(validDiags) != 0 {
+		t.Fatalf("unexpected diagnostics on valid importer: %#v", validDiags)
+	}
+
+	counting.mu.Lock()
+	importerRealpathCalls := counting.realpathCounts[root.Dir]
+	nodeModulesReads := counting.entriesCounts[tspath.ResolvePath(root.Dir, "node_modules")]
+	sharedSubReads := counting.entriesCounts[tspath.ResolvePath(root.Dir, "shared/sub")]
+	counting.mu.Unlock()
+
+	// ImportResolver memoizes the importer directory's Realpath across all 43 imports in the file.
+	if importerRealpathCalls != 1 {
+		t.Fatalf("importer directory Realpath count = %d, want 1", importerRealpathCalls)
+	}
+	// Large (>32 entry) node_modules and shared ancestor directories are read once per Program.
+	if nodeModulesReads != 1 {
+		t.Fatalf("node_modules GetAccessibleEntries count = %d, want 1", nodeModulesReads)
+	}
+	if sharedSubReads != 1 {
+		t.Fatalf("shared/sub GetAccessibleEntries count = %d, want 1", sharedSubReads)
+	}
+
+	// Default resolver settings (preserveSymlinks: true on node) retain authored
+	// intermediate directory casing so pathHasExactCase catches ./SHARED/sub/*.
+	var mismatchDiags []rule.RuleDiagnostic
+	mismatchCtx := program.BindContext(rule.RuleContext{
+		SourceFile: p.GetSourceFile(mismatchImporter),
+	}, p).WithReporter(no_unresolved.NoUnresolvedRule.Name, rule.SeverityError, func(d rule.RuleDiagnostic) {
+		mismatchDiags = append(mismatchDiags, d)
+	})
+	no_unresolved.NoUnresolvedRule.Run(mismatchCtx, nil)
+	if len(mismatchDiags) != 2 ||
+		mismatchDiags[0].Message.Description != "Casing of ./SHARED/sub/a.js does not match the underlying filesystem." ||
+		mismatchDiags[1].Message.Description != "Casing of ./SHARED/sub/b.js does not match the underlying filesystem." {
+		t.Fatalf("unexpected intermediate directory casing diagnostics: %#v", mismatchDiags)
 	}
 }

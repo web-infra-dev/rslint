@@ -342,7 +342,7 @@ func (r *ImportResolver) resolveName(fsys vfs.FS, name string, source modules.So
 			if !resolver.options.PreserveSymlinks() {
 				// Node resolves from the real importer directory as well as
 				// returning the real target when symlink preservation is off.
-				fileName = realContainingFileWithFS(resolveFS(program.FromContext(&r.ctx), fsys), fileName)
+				fileName = r.realSourceFileName(fsys, fileName)
 			}
 			var result moduleresolver.Result
 			if fsys == nil {
@@ -598,8 +598,26 @@ func resolveSymlinkPreservingCaseWithFS(p *program.Program, fsys vfs.FS, filePat
 	return tspath.NormalizePath(realPath)
 }
 
-func realContainingFile(p *program.Program, fileName string) string {
-	return realContainingFileWithFS(p.FS(), fileName)
+type realDirKey struct{ dir string }
+
+func (r *ImportResolver) realSourceFileName(fsys vfs.FS, rawFileName string) string {
+	p := program.FromContext(&r.ctx)
+	if fsys != nil {
+		return realContainingFileWithFS(resolveFS(p, fsys), rawFileName)
+	}
+	dir := tspath.GetDirectoryPath(rawFileName)
+	realDir := program.Cached(p, realDirKey{dir}, func() string {
+		if rootedDir, ok := tspath.TryRootedPathFromAbsolute(dir); ok {
+			if resolved := resolveFS(p, nil).Realpath(rootedDir).AsString(); resolved != "" {
+				return resolved
+			}
+		}
+		return dir
+	})
+	if realDir == dir && tspath.NormalizePath(rawFileName) == rawFileName {
+		return rawFileName
+	}
+	return tspath.ResolvePath(realDir, tspath.GetBaseFileName(rawFileName))
 }
 
 func realContainingFileWithFS(fsys vfs.FS, fileName string) string {
@@ -1131,7 +1149,7 @@ func (r *ImportResolver) EquivalentNodeCandidate(source modules.Source, candidat
 	}
 	// Default Node resolves relative to the real importer directory and
 	// canonicalizes symlinks. Do not compare two merely equal lexical spellings.
-	fileName := realContainingFile(program.FromContext(&r.ctx), sourceFileName)
+	fileName := r.realSourceFileName(nil, sourceFileName)
 	original := moduleresolver.Resolve(program.FromContext(&r.ctx), imported, fileName, options)
 	if original.Error != "" || original.Path == "" || original.ResourceSuffix != "" {
 		return false

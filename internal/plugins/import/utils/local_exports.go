@@ -40,8 +40,10 @@ func HasCommonJSNamespaceDefault(ctx rule.RuleContext, source modules.Source) bo
 	}
 	if link.Target.IsDeclarationFile {
 		exports, available := GetExportMap(ctx, source)
-		if available && exports.Get(defaultExportName) != nil {
-			return false
+		if available {
+			if _, hasDefault := exports.Get(defaultExportName); hasDefault {
+				return false
+			}
 		}
 	}
 	meta := program.FromContext(&ctx).SourceFileMetadata(link.Target)

@@ -32,6 +32,7 @@ type countingOverlayFS struct {
 	overlay      vfs.FS
 	failRead     map[string]bool
 	reads        map[string]int
+	existsProbes map[string]int
 	onFileExists func(path string)
 	onReadFile   func(path string)
 }
@@ -43,11 +44,12 @@ func newCountingOverlayFS(initial map[string]string) *countingOverlayFS {
 		cloned[tspath.NormalizePath(k)] = v
 	}
 	return &countingOverlayFS{
-		FS:      base,
-		base:    base,
-		files:   cloned,
-		overlay: hostfs.NewOverlayVFS(base, cloned),
-		reads:   make(map[string]int),
+		FS:           base,
+		base:         base,
+		files:        cloned,
+		overlay:      hostfs.NewOverlayVFS(base, cloned),
+		reads:        make(map[string]int),
+		existsProbes: make(map[string]int),
 	}
 }
 
@@ -82,6 +84,12 @@ func (f *countingOverlayFS) readCount(path string) int {
 	return f.reads[tspath.NormalizePath(path)]
 }
 
+func (f *countingOverlayFS) existsCount(path string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.existsProbes[tspath.NormalizePath(path)]
+}
+
 func (f *countingOverlayFS) currentOverlay() vfs.FS {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -89,13 +97,15 @@ func (f *countingOverlayFS) currentOverlay() vfs.FS {
 }
 
 func (f *countingOverlayFS) FileExists(path tspath.RootedFilePath) bool {
+	norm := tspath.NormalizePath(path.AsString())
 	f.mu.Lock()
+	f.existsProbes[norm]++
 	hook := f.onFileExists
 	overlay := f.overlay
 	f.mu.Unlock()
 	exists := overlay.FileExists(path)
 	if hook != nil {
-		hook(tspath.NormalizePath(path.AsString()))
+		hook(norm)
 	}
 	return exists
 }
@@ -399,6 +409,113 @@ func BenchmarkPackageJSONPositiveCacheCrossDirectory(b *testing.B) {
 			if got := opts.Resolve(p, "#dep", importer); got.Error != "" {
 				b.Fatal(got.Error)
 			}
+		}
+	}
+}
+
+func TestResolveSameDirectoryCacheSharingAndExternalTracking(t *testing.T) {
+	t.Parallel()
+
+	const root = "/same-dir-cache"
+	depTarget := root + "/node_modules/dep/module.js"
+	browserTarget := root + "/src/browser-target.js"
+	fallbackTarget := root + "/src/fallback-target.js"
+
+	initial := map[string]string{
+		root + "/entry.js":                      "export {};",
+		root + "/package.json":                  `{"name":"app","browser":{"mapped-pkg":"./src/browser-target.js"}}`,
+		root + "/node_modules/dep/package.json": `{"name":"dep","module":"./module.js","main":"./main.js"}`,
+		depTarget:                               "export {};",
+		root + "/node_modules/dep/main.js":      "export {};",
+		browserTarget:                           "export {};",
+		fallbackTarget:                          "export {};",
+		root + "/cycle/package.json":            `{"browser":{"x":"y","y":"x"}}`,
+		root + "/cycle/a.js":                    "export {};",
+		root + "/cycle/b.js":                    "export {};",
+		root + "/cycle/__import__.js":           "export {};",
+		root + "/cycle/__import__.js/nested.js": "export {};",
+	}
+	const siblings = 16
+	importers := make([]string, siblings)
+	for i := range importers {
+		importers[i] = fmt.Sprintf("%s/src/file%d.js", root, i)
+		initial[importers[i]] = "export {};"
+	}
+
+	fsys := newCountingOverlayFS(initial)
+	p := programForCountingFS(t, fsys, root, root+"/entry.js")
+	fsys.mu.Lock()
+	clear(fsys.reads)
+	clear(fsys.existsProbes)
+	fsys.mu.Unlock()
+
+	opts := PrepareOptions(Options{
+		MainFields: []MainField{
+			{Name: []string{"module"}, ForceRelative: true},
+			{Name: []string{"main"}, ForceRelative: true},
+		},
+		Aliases:     []Alias{{Name: "@alias/dep", Targets: []string{"dep"}}},
+		AliasFields: [][]string{{"browser"}},
+		Fallbacks:   []Alias{{Name: "missing-pkg", Targets: []string{"./fallback-target.js"}}},
+	})
+
+	for i, importer := range importers {
+		var tracker program.ExternalReadTracker
+		tracked := p.WithExternalReadTracker(&tracker)
+
+		for _, tc := range []struct {
+			request, want string
+		}{
+			{"dep", depTarget},
+			{"@alias/dep", depTarget},
+			{"mapped-pkg", browserTarget},
+			{"missing-pkg", fallbackTarget},
+		} {
+			got := opts.Resolve(tracked, tc.request, importer)
+			if got.Error != "" || got.Path != tc.want {
+				t.Fatalf("importer %d (%s) Resolve(%q) = %+v, want %q", i, importer, tc.request, got, tc.want)
+			}
+		}
+		if !tracker.ObservedExternalFS() {
+			t.Fatalf("importer %d (%s): expected ExternalReadTracker to observe external FS on cache hit/miss", i, importer)
+		}
+	}
+
+	// Same-directory siblings with MainFields/Aliases/AliasFields/Fallbacks must
+	// share cached resolutions rather than probing targets once per file.
+	if probes := fsys.existsCount(browserTarget); probes != 1 {
+		t.Fatalf("browserTarget FileExists probes across %d same-dir files = %d, want 1", siblings, probes)
+	}
+	if probes := fsys.existsCount(fallbackTarget); probes != 1 {
+		t.Fatalf("fallbackTarget FileExists probes across %d same-dir files = %d, want 1", siblings, probes)
+	}
+
+	// An untracked cold resolution in a new directory must still mark a subsequent
+	// tracked same-directory cache hit as having observed external FS.
+	untrackedResult := opts.Resolve(p, "dep", root+"/other-dir/cold.js")
+	if untrackedResult.Error != "" || untrackedResult.Path != depTarget {
+		t.Fatalf("untracked cold Resolve = %+v, want %q", untrackedResult, depTarget)
+	}
+	var warmHitTracker program.ExternalReadTracker
+	warmHitResult := opts.Resolve(p.WithExternalReadTracker(&warmHitTracker), "dep", root+"/other-dir/warm-sibling.js")
+	if warmHitResult != untrackedResult || !warmHitTracker.ObservedExternalFS() {
+		t.Fatalf("warm sibling hit = %+v, observedExternal=%v", warmHitResult, warmHitTracker.ObservedExternalFS())
+	}
+
+	// Cycle sentinel `__import__.js` retains its distinct recursive error message
+	// without colliding with ordinary siblings or a directory named `__import__.js`.
+	cycleOpts := PrepareOptions(Options{AliasFields: [][]string{{"browser"}}})
+	for _, tc := range []struct {
+		file, wantErr string
+	}{
+		{root + "/cycle/a.js", "Recursive alias while resolving 'y'"},
+		{root + "/cycle/b.js", "Recursive alias while resolving 'y'"},
+		{root + "/cycle/__import__.js", "Recursive alias while resolving 'x'"},
+		{root + "/cycle/__import__.js/nested.js", "Recursive alias while resolving 'y'"},
+	} {
+		got := cycleOpts.Resolve(p, "x", tc.file)
+		if got.Path != "" || got.Error != tc.wantErr {
+			t.Fatalf("cycle Resolve(x from %s) = %+v, want error %q", tc.file, got, tc.wantErr)
 		}
 	}
 }

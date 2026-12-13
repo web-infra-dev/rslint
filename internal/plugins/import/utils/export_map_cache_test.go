@@ -48,11 +48,11 @@ export { missing as broken } from './query-missing';
 			t.Fatalf("missing export map for %s", ctx.SourceFile.FileName())
 		}
 		for _, name := range names {
-			meta := exports.Get(name)
-			if meta != nil && !import_utils.MayHaveExport(ctx, request, name) {
+			meta, hasMeta := exports.Get(name)
+			if hasMeta && !import_utils.MayHaveExport(ctx, request, name) {
 				t.Errorf("%s: filtered declared export %q", ctx.SourceFile.FileName(), name)
 			}
-			if meta != nil && meta.Namespace != nil && !import_utils.MayHaveNamespaceExport(ctx, request, name) {
+			if hasMeta && meta.Namespace != nil && !import_utils.MayHaveNamespaceExport(ctx, request, name) {
 				t.Errorf("%s: filtered namespace metadata for %q", ctx.SourceFile.FileName(), name)
 			}
 		}
@@ -125,7 +125,7 @@ func TestExportQueriesLeaveBarrelsToExportMap(t *testing.T) {
 	}
 	for i := range 16 {
 		name := fmt.Sprintf("object%d", i)
-		if meta := exports.Get(name); meta == nil || meta.Namespace != nil {
+		if meta, ok := exports.Get(name); !ok || meta.Namespace != nil {
 			t.Fatalf("ordinary object %q has unexpected namespace metadata", name)
 		}
 	}
@@ -514,10 +514,10 @@ export const afterReexport = 2;
 				t.Error("GetExportMap returned false")
 				return
 			}
-			if forwarded := exports.Get("forwarded"); forwarded == nil || forwarded.Namespace == nil || !forwarded.Namespace.Has("member") {
+			if forwarded, ok := exports.Get("forwarded"); !ok || forwarded.Namespace == nil || !forwarded.Namespace.Has("member") {
 				t.Error("forwarded export lost namespace metadata")
 			}
-			if def := exports.Get("default"); def == nil || def.Namespace == nil || !def.Namespace.Has("member") {
+			if def, ok := exports.Get("default"); !ok || def.Namespace == nil || !def.Namespace.Has("member") {
 				t.Error("default export lost namespace metadata")
 			}
 		})
@@ -620,10 +620,10 @@ func TestLocalExportsManyNamespaceReexports(t *testing.T) {
 	if !ok {
 		t.Fatal("GetExportMap returned false")
 	}
-	if meta := exports.Get("ns0255"); meta == nil || meta.Namespace == nil || !meta.Namespace.Has("value255") {
+	if meta, ok := exports.Get("ns0255"); !ok || meta.Namespace == nil || !meta.Namespace.Has("value255") {
 		t.Fatal("ns0255 lost namespace metadata")
 	}
-	if def := exports.Get("default"); def == nil || def.Namespace == nil || !def.Namespace.Has("value0") {
+	if def, ok := exports.Get("default"); !ok || def.Namespace == nil || !def.Namespace.Has("value0") {
 		t.Fatal("default export lost namespace metadata")
 	}
 }
@@ -803,7 +803,7 @@ func TestMixedNamespaceReexportResolvesEachImportOnce(t *testing.T) {
 				t.Fatal("GetExportMap returned false")
 			}
 			wantMember := fmt.Sprintf("value%d", tc.namespaceCount-1)
-			if meta := exports.Get(lastNS); meta == nil || meta.Namespace == nil || !meta.Namespace.Has(wantMember) {
+			if meta, ok := exports.Get(lastNS); !ok || meta.Namespace == nil || !meta.Namespace.Has(wantMember) {
 				t.Fatalf("%s lost namespace member %q", lastNS, wantMember)
 			}
 			if !exports.Has("stamp") {
@@ -960,5 +960,110 @@ func BenchmarkCollectLocalExportsPrivateNamespace(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+func TestFlattenedExportMapSemanticsAndZeroEmptyDocs(t *testing.T) {
+	t.Parallel()
+
+	// 1. Uncommented declarations must not allocate empty Docs maps.
+	var uncommented strings.Builder
+	for i := range 64 {
+		fmt.Fprintf(&uncommented, "export const v%d = %d;\n", i, i)
+	}
+	uncommented.WriteString("export function fn() {}\nexport default fn;\n")
+	contexts, raw := contextsForFilesWithCompiler(t, map[string]string{
+		"flat-entry.ts":       `import * as mod from "./flat-uncommented";`,
+		"flat-uncommented.ts": uncommented.String(),
+	}, "flat-entry.ts")
+	rootDir := fixtures.GetRootDir()
+	uncommentedFile := raw.GetSourceFile(tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(rootDir.Dir, "flat-uncommented.ts")))
+	if got := import_utils.LocalExportDocsMapCountForTest(lintprogram.FromContext(&contexts[0]), uncommentedFile, import_utils.SettingsFor(contexts[0])); got != 0 {
+		t.Fatalf("uncommented declarations allocated %d Docs maps, want 0", got)
+	}
+
+	// 2. Value-stored ExportMeta preserves re-export, broken default, and merged-namespace doc semantics.
+	docContexts := contextsForFiles(t, map[string]string{
+		"doc-entry.ts": `
+import * as barrel from "./doc-barrel";
+import * as merged from "./doc-merged";
+import * as broken from "./doc-broken-default";
+`,
+		"doc-leaf.ts": "/** @deprecated leaf reason */\nexport const oldLeaf = 1;\nexport const plainLeaf = 2;\n",
+		"doc-barrel.ts": `
+import * as ns from "./doc-leaf";
+export { ns as leafNS, oldLeaf as reexportedOld } from "./doc-leaf";
+/** @deprecated default reason */
+export default ns;
+`,
+		"doc-merged.ts": `
+declare namespace Merged {
+	/** @deprecated overridden by later overload */
+	export function overloaded(): void;
+	/** @deprecated kept reason */
+	export const kept: number;
+}
+declare namespace Merged {
+	export function overloaded(x: number): void;
+}
+export = Merged;
+`,
+		"doc-broken-default.ts": `export { missing as default } from "./doc-leaf";`,
+	}, "doc-entry.ts")
+	ctx := docContexts[0]
+	var specs []*ast.Node
+	for _, stmt := range ctx.SourceFile.Statements.Nodes {
+		if stmt != nil && stmt.Kind == ast.KindImportDeclaration {
+			specs = append(specs, stmt.AsImportDeclaration().ModuleSpecifier)
+		}
+	}
+	if len(specs) != 3 {
+		t.Fatalf("expected 3 imports, got %d", len(specs))
+	}
+
+	barrelMap, ok := import_utils.GetExportMap(ctx, modules.SourceFromSpecifier(specs[0]))
+	if !ok || !barrelMap.HasDefault() {
+		t.Fatal("expected barrel export map with valid default")
+	}
+	defMeta, hasDef := barrelMap.Get("default")
+	if !hasDef || defMeta.Namespace == nil || !defMeta.Namespace.Has("oldLeaf") {
+		t.Fatal("default export of namespace import lost Namespace metadata")
+	}
+	if dep := defMeta.Deprecation(ctx); dep == nil || dep.Description != "default reason" {
+		t.Fatalf("default deprecation = %#v, want 'default reason'", dep)
+	}
+	reexportedMeta, hasReexported := barrelMap.Get("reexportedOld")
+	if !hasReexported {
+		t.Fatal("missing reexportedOld")
+	}
+	if dep := reexportedMeta.Deprecation(ctx); dep == nil || dep.Description != "leaf reason" {
+		t.Fatalf("reexported deprecation = %#v, want 'leaf reason'", dep)
+	}
+
+	mergedMap, ok := import_utils.GetExportMap(ctx, modules.SourceFromSpecifier(specs[1]))
+	if !ok {
+		t.Fatal("expected merged namespace export map")
+	}
+	keptMeta, hasKept := mergedMap.Get("kept")
+	if !hasKept {
+		t.Fatal("missing kept in merged namespace")
+	}
+	if dep := keptMeta.Deprecation(ctx); dep == nil || dep.Description != "kept reason" {
+		t.Fatalf("kept deprecation = %#v, want 'kept reason'", dep)
+	}
+	overloadedMeta, hasOverloaded := mergedMap.Get("overloaded")
+	if !hasOverloaded {
+		t.Fatal("missing overloaded in merged namespace")
+	}
+	if dep := overloadedMeta.Deprecation(ctx); dep != nil {
+		t.Fatalf("uncommented later merged declaration failed to clear earlier doc: %#v", dep)
+	}
+
+	brokenMap, ok := import_utils.GetExportMap(ctx, modules.SourceFromSpecifier(specs[2]))
+	if !ok {
+		t.Fatal("expected broken-default export map")
+	}
+	if !brokenMap.Has("default") || brokenMap.HasDefault() {
+		t.Fatalf("broken explicit default re-export: Has(default)=%v HasDefault()=%v, want (true, false)", brokenMap.Has("default"), brokenMap.HasDefault())
 	}
 }
