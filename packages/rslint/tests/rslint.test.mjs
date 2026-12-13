@@ -346,6 +346,7 @@ describe('Rslint class', () => {
         'src/[ab].ts',
         'src/deep/c.ts',
         'other/d.ts',
+        'src/README.md',
       ]) {
         await mkdir(path.dirname(path.join(tmp, file)), { recursive: true });
         await writeFile(path.join(tmp, file), 'debugger;\n');
@@ -383,6 +384,8 @@ describe('Rslint class', () => {
             ['src/?.ts', ['src/a.ts', 'src/b.ts']],
             ['src/{a,b}.ts', ['src/a.ts', 'src/b.ts']],
             ['src/[ab].ts', ['src/[ab].ts']],
+            ['src/README.md', []],
+            [['src/README.md', 'src/a.ts'], ['src/a.ts']],
             [path.join(tmp, 'src', '[ab].ts'), ['src/[ab].ts']],
             [['src/**/*.ts', 'src/./*.ts', 'src/a.ts'], all.slice(1)],
             [['src/*.ts', 'other'], all.slice(0, 4)],

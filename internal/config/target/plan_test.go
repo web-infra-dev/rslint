@@ -253,7 +253,7 @@ func TestTargetPlanExplicitFileExistenceUsesFrozenIdentity(t *testing.T) {
 	}
 }
 
-func TestExplicitLintTargetSetPreservesVirtualAndLexicalFallback(t *testing.T) {
+func TestTargetPlanPreservesVirtualAndLexicalFallback(t *testing.T) {
 	root := tspath.NormalizePath(t.TempDir())
 	path, canonical := tspath.ResolvePath(root, "source.ts"), tspath.ResolvePath(root, "physical/source.txt")
 	for _, identity := range []rslintconfig.PathIdentity{
@@ -265,10 +265,16 @@ func TestExplicitLintTargetSetPreservesVirtualAndLexicalFallback(t *testing.T) {
 			key = path
 		}
 		fsys := utils.NewOverlayVFS(osvfs.FS(), map[string]string{key: "export {};\n"})
-		set := newExplicitLintTargetSet([]rslintconfig.PathIdentity{identity}, fsys)
-		selected := set.targetsForIdentities([]rslintconfig.PathIdentity{identity})
-		if len(selected) != 1 || !selected[0].selectedBy(root, root, true, nil) {
-			t.Fatalf("virtual explicit target was lost: identity=%+v outcomes=%+v", identity, set.outcomes())
+		plan, err := Resolve(withTestGitPolicy(Request{
+			ConfigDirectory: root,
+			Files:           []rslintconfig.PathIdentity{identity},
+			FS:              fsys,
+		}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(plan.Files) != 1 || plan.Files[0].Path != path {
+			t.Fatalf("virtual explicit target was lost: identity=%+v outcomes=%+v", identity, plan.ExplicitFileOutcomes)
 		}
 	}
 }
@@ -297,50 +303,44 @@ func TestTargetPlanPreservesIgnoredBeforeMissingWarningPriority(t *testing.T) {
 }
 
 func TestTargetPlanExplicitFileOutcomesTrackSupported(t *testing.T) {
-	rawRoot := t.TempDir()
-	root := tspath.NormalizePath(rawRoot)
-	for _, relative := range []string{"supported.ts", "README.md", "Makefile", "ignored.md"} {
-		filePath := filepath.Join(rawRoot, filepath.FromSlash(relative))
-		if err := os.WriteFile(filePath, []byte("content\n"), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	supportedPath := tspath.ResolvePath(root, "supported.ts")
-	markdownPath := tspath.ResolvePath(root, "README.md")
-	extensionlessPath := tspath.ResolvePath(root, "Makefile")
-	ignoredMarkdownPath := tspath.ResolvePath(root, "ignored.md")
-	missingMarkdownPath := tspath.ResolvePath(root, "missing.md")
-
-	plan, err := Resolve(withTestGitPolicy(Request{
-		Config: rslintconfig.RslintConfig{
-			{Ignores: []string{"ignored.md"}},
-			{Files: []string{"**/*.md"}},
+	root, paths := setupDiscoveryTxtarFixture(t, "explicit-files")
+	pkg := tspath.ResolvePath(root, "pkg")
+	missing := tspath.ResolvePath(pkg, "missing.md")
+	fsys := osvfs.FS()
+	// Only the package has a config. Its negation must not reopen the root README.
+	request := withTestGitPolicy(Request{
+		ConfigMap: map[string]rslintconfig.RslintConfig{
+			pkg: {
+				{Ignores: []string{"ignored.md", "!README.md"}},
+				{Files: []string{"**/*.md"}},
+			},
 		},
 		ConfigDirectory: root,
-		ScanRoot:        root,
-		FS:              osvfs.FS(),
+		FS:              fsys,
 		Files: freezeFilePathsForTest([]string{
-			supportedPath,
-			markdownPath,
-			extensionlessPath,
-			ignoredMarkdownPath,
-			missingMarkdownPath,
-		}, osvfs.FS()),
+			paths["pkg/APP.TS"], paths["pkg/README.md"], paths["pkg/ignored.md"],
+			paths["README.md"], paths["Makefile"], paths["node_modules/dep/notes.md"], missing,
+		}, fsys),
 		SingleThreaded: true,
-	}))
+	})
+	if err := os.Remove(paths[".gitignore"]); err != nil {
+		t.Fatal(err)
+	}
+	plan, err := Resolve(request)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(plan.Files) != 1 || plan.Files[0].Path != supportedPath {
-		t.Fatalf("plan.Files = %+v, want only %s", plan.Files, supportedPath)
+	if len(plan.Files) != 1 || plan.Files[0].Path != paths["pkg/APP.TS"] {
+		t.Fatalf("plan.Files = %+v, want only the supported script", plan.Files)
 	}
 	want := []ExplicitFileOutcome{
-		{Path: supportedPath, Ignored: false, Exists: true, Supported: true},
-		{Path: markdownPath, Ignored: false, Exists: true, Supported: false},
-		{Path: extensionlessPath, Ignored: false, Exists: true, Supported: false},
-		{Path: ignoredMarkdownPath, Ignored: true, Exists: true, Supported: false},
-		{Path: missingMarkdownPath, Ignored: false, Exists: false, Supported: false},
+		{Path: paths["pkg/APP.TS"], Exists: true, Supported: true},
+		{Path: paths["pkg/README.md"], Exists: true},
+		{Path: paths["pkg/ignored.md"], Exists: true, Ignored: true},
+		{Path: paths["README.md"], Exists: true, Ignored: true},
+		{Path: paths["Makefile"], Exists: true},
+		{Path: paths["node_modules/dep/notes.md"], Exists: true, Ignored: true},
+		{Path: missing},
 	}
 	if !slices.Equal(plan.ExplicitFileOutcomes, want) {
 		t.Fatalf("ExplicitFileOutcomes = %+v, want %+v", plan.ExplicitFileOutcomes, want)

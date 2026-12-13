@@ -145,7 +145,7 @@ func TestFreezeFileIdentityAnchorsLeafInPhysicalParent(t *testing.T) {
 						t.Fatalf("mixed directory generations after alias moved: %+v", identity)
 					}
 					policy := CollectGitPolicy(nil, root, fsys, []PathIdentity{identity}, nil)
-					if !policy.ignored(GitPath(identity)) {
+					if !policy.IgnoresFile(identity) {
 						t.Fatal("frozen target lost its containing repository's Git policy")
 					}
 				})

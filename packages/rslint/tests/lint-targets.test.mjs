@@ -1177,6 +1177,43 @@ describe('CLI lint target contracts', () => {
     }
   });
 
+  test('quiet keeps skip notices for files with and without a config owner', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'rslint-cli-quiet-'));
+    try {
+      await writeFixture(root, {
+        '.gitignore': 'README.md\ngenerated*.ts\n',
+        'README.md': '# Root\n',
+        'NOTES.md': '# Notes\n',
+        'generated.ts': 'debugger;\n',
+        'pkg/rslint.config.mjs': `export default [{ rules: { 'no-debugger': 'warn' } }];\n`,
+        'pkg/index.ts': 'debugger;\n',
+        'pkg/README.md': '# Package\n',
+      });
+
+      const result = await runCLI(root, [
+        '--quiet',
+        '--type-check',
+        'pkg/index.ts',
+        'pkg/README.md',
+        'README.md',
+        'NOTES.md',
+        'generated.ts',
+        'generated-missing.ts',
+      ]);
+      expect(result.code).toBe(0);
+      expect(result.stdout).toBe('');
+      expect(result.stderr.trim().split(/\r?\n/).sort()).toEqual([
+        'warning: NOTES.md is an unsupported file type, skipping',
+        'warning: README.md is ignored because of a matching ignore pattern',
+        'warning: generated-missing.ts is ignored because of a matching ignore pattern',
+        'warning: generated.ts is ignored because of a matching ignore pattern',
+        'warning: pkg/README.md is ignored because of a matching ignore pattern',
+      ]);
+    } finally {
+      await cleanupTempDir(root);
+    }
+  });
+
   test('explicit file outcomes distinguish syntax, ignored, missing, and unsupported files', async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), 'rslint-cli-files-'));
     try {

@@ -1,4 +1,4 @@
-Filesystem layouts for directory-pruning tests. Each top-level directory is
+Filesystem layouts for target discovery tests. Each top-level directory is
 materialized independently so cases cannot leak state into one another.
 
 -- prunes-gitignore/src/index.ts --
@@ -125,3 +125,18 @@ build/
 // target/keep/k.ts
 -- single-threaded/sub/path/target/y.ts --
 // sub/path/target/y.ts
+
+-- explicit-files/.gitignore --
+README.md
+-- explicit-files/README.md --
+# Root
+-- explicit-files/pkg/APP.TS --
+export const ok = 1;
+-- explicit-files/pkg/README.md --
+# Package
+-- explicit-files/pkg/ignored.md --
+# Ignored
+-- explicit-files/Makefile --
+all:
+-- explicit-files/node_modules/dep/notes.md --
+# Dependency

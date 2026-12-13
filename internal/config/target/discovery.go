@@ -162,7 +162,7 @@ func discoverLintTargetsWithinRoot(
 				configDir,
 				scanRoot,
 				useCaseSensitive,
-				&targetMatcher,
+				targetMatcher,
 			) {
 				addTarget(explicitFile.target)
 			}

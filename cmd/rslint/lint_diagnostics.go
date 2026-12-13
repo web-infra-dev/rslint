@@ -2,6 +2,8 @@ package main
 
 import (
 	"fmt"
+	"strconv"
+	"strings"
 
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
@@ -125,6 +127,10 @@ type allowFileWarning struct {
 // unknown kinds so callers can safely ignore the empty case.
 func formatAllowFileWarning(w allowFileWarning, currentDirectory tspath.RootedDirectoryPath, cs tspath.CaseSensitivity) string {
 	rel := tspath.ConvertToRelativePath(w.Path, currentDirectory, cs)
+	// Keep each notice on one line even if the path contains terminal controls.
+	if strings.IndexFunc(rel, func(r rune) bool { return !strconv.IsPrint(r) }) >= 0 {
+		rel = strconv.Quote(rel)
+	}
 	switch w.Kind {
 	case allowFileNotFound:
 		return fmt.Sprintf("warning: %s was not found, skipping", rel)
@@ -157,18 +163,18 @@ func collectAllowFileWarnings(
 
 	var out []allowFileWarning
 	for _, outcome := range outcomes {
-		if outcome.Ignored {
-			out = append(out, allowFileWarning{Path: outcome.Path, Kind: allowFileIgnored})
+		var kind allowFileWarningKind
+		switch {
+		case outcome.Ignored:
+			kind = allowFileIgnored
+		case !outcome.Exists:
+			kind = allowFileNotFound
+		case !outcome.Supported:
+			kind = allowFileUnsupported
+		default:
 			continue
 		}
-		if !outcome.Exists {
-			out = append(out, allowFileWarning{Path: outcome.Path, Kind: allowFileNotFound})
-			continue
-		}
-		if !outcome.Supported {
-			out = append(out, allowFileWarning{Path: outcome.Path, Kind: allowFileUnsupported})
-			continue
-		}
+		out = append(out, allowFileWarning{Path: outcome.Path, Kind: kind})
 	}
 	return out
 }

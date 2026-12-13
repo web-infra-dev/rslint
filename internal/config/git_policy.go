@@ -308,6 +308,12 @@ func (policy *GitPolicy) initDirectoryPlan(directory string) *gitDirectoryPlan {
 	return actual.(*gitDirectoryPlan) //nolint:forcetypeassert
 }
 
+// IgnoresFile applies the frozen Git rules to a file's directory entry.
+// Files with a config owner use TargetMatcher so authored negations also apply.
+func (policy *GitPolicy) IgnoresFile(file PathIdentity) bool {
+	return policy.ignored(GitPath(file))
+}
+
 func (policy *GitPolicy) ignored(physicalPath string) bool {
 	if policy == nil {
 		return false

@@ -1734,21 +1734,23 @@ func TestFormatAllowFileWarning_Ignored(t *testing.T) {
 
 func TestFormatAllowFileWarning_Unsupported(t *testing.T) {
 	msg := formatAllowFileWarning(
-		allowFileWarning{Path: "/work/docs/README.md", Kind: allowFileUnsupported},
+		allowFileWarning{Path: "/work/docs/Project Notes.md", Kind: allowFileUnsupported},
 		tspath.RootedDirectoryPathFromAbsolute("/work"),
 		tspath.CaseSensitive,
 	)
-	if !strings.Contains(msg, "docs/README.md") {
-		t.Errorf("message should contain relative path, got %q", msg)
+	if want := "warning: docs/Project Notes.md is an unsupported file type, skipping"; msg != want {
+		t.Fatalf("got %q, want %q", msg, want)
 	}
-	if !strings.Contains(msg, "unsupported file type") {
-		t.Errorf("message should explain unsupported file type, got %q", msg)
-	}
-	if !strings.Contains(msg, "skipping") {
-		t.Errorf("message should say 'skipping', got %q", msg)
-	}
-	if strings.HasSuffix(msg, "\n") {
-		t.Errorf("message should NOT include trailing newline (caller adds it via Fprintln), got %q", msg)
+}
+
+func TestFormatAllowFileWarning_EscapesControlCharacters(t *testing.T) {
+	msg := formatAllowFileWarning(
+		allowFileWarning{Path: "/work/docs/line\n\x1b[31m.md", Kind: allowFileUnsupported},
+		tspath.RootedDirectoryPathFromAbsolute("/work"),
+		tspath.CaseSensitive,
+	)
+	if want := `warning: "docs/line\n\x1b[31m.md" is an unsupported file type, skipping`; msg != want {
+		t.Fatalf("got %q, want %q", msg, want)
 	}
 }
 
@@ -2004,81 +2006,21 @@ func TestCollectAllowFileWarnings_KeepsLexicalConfigOwnersSeparate(t *testing.T)
 	}
 }
 
-func TestCollectAllowFileWarnings_UnsupportedFileWarns(t *testing.T) {
-	dir := t.TempDir()
-	normalizedDir := tspath.NormalizePath(dir)
-	for _, name := range []string{"README.md", "Makefile", "APP.TS"} {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte("content\n"), 0o644); err != nil {
-			t.Fatalf("write %s: %v", name, err)
-		}
-	}
-	readmePath := tspath.ResolvePath(normalizedDir, "README.md")
-	makefilePath := tspath.ResolvePath(normalizedDir, "Makefile")
-	upperTSPath := tspath.ResolvePath(normalizedDir, "APP.TS")
-
-	warnings := explicitFileWarningsForTest(t, target.Request{
-		Files: rslintconfig.ResolveFileIdentities([]string{readmePath, makefilePath, upperTSPath}, osvfs.FS()),
-		Config: rslintconfig.RslintConfig{
-			{Files: []string{"**/*.md"}, Rules: rslintconfig.Rules{"no-console": "error"}},
-		},
-		ConfigDirectory: normalizedDir,
-		ScanRoot:        normalizedDir,
-		FS:              osvfs.FS(),
-	})
-	want := []allowFileWarning{
-		{Path: readmePath, Kind: allowFileUnsupported},
-		{Path: makefilePath, Kind: allowFileUnsupported},
-	}
-	if !slices.Equal(warnings, want) {
-		t.Fatalf("warnings = %+v, want %+v", warnings, want)
-	}
-}
-
 func TestCollectAllowFileWarnings_UnsupportedPriority(t *testing.T) {
-	dir := t.TempDir()
-	normalizedDir := tspath.NormalizePath(dir)
-	for _, relative := range []string{
-		"ignored.md",
-		"gitignored.md",
-		"node_modules/pkg/README.md",
-	} {
-		fullPath := filepath.Join(dir, filepath.FromSlash(relative))
-		if err := os.MkdirAll(filepath.Dir(fullPath), 0o755); err != nil {
-			t.Fatalf("mkdir %s: %v", fullPath, err)
-		}
-		if err := os.WriteFile(fullPath, []byte("# doc\n"), 0o644); err != nil {
-			t.Fatalf("write %s: %v", fullPath, err)
-		}
-	}
-	if err := os.WriteFile(filepath.Join(dir, ".gitignore"), []byte("gitignored.md\n"), 0o644); err != nil {
-		t.Fatalf("write .gitignore: %v", err)
-	}
-
-	ignoredPath := tspath.ResolvePath(normalizedDir, "ignored.md")
-	gitignoredPath := tspath.ResolvePath(normalizedDir, "gitignored.md")
-	nodeModulesPath := tspath.ResolvePath(normalizedDir, "node_modules/pkg/README.md")
-	missingPath := tspath.ResolvePath(normalizedDir, "missing.md")
-
-	warnings := explicitFileWarningsForTest(t, target.Request{
-		Files: rslintconfig.ResolveFileIdentities([]string{
-			ignoredPath,
-			gitignoredPath,
-			nodeModulesPath,
-			missingPath,
-		}, osvfs.FS()),
-		Config: rslintconfig.RslintConfig{
-			{Ignores: []string{"ignored.md"}},
-			{Rules: rslintconfig.Rules{"no-console": "error"}},
-		},
-		ConfigDirectory: normalizedDir,
-		ScanRoot:        normalizedDir,
-		FS:              osvfs.FS(),
+	warnings := collectAllowFileWarnings([]target.ExplicitFileOutcome{
+		{Path: "/ignored.md", Ignored: true, Exists: true},
+		{Path: "/ignored-missing.md", Ignored: true},
+		{Path: "/missing.md"},
+		{Path: "/README.md", Exists: true},
+		{Path: "/Makefile", Exists: true},
+		{Path: "/APP.TS", Exists: true, Supported: true},
 	})
 	want := []allowFileWarning{
-		{Path: ignoredPath, Kind: allowFileIgnored},
-		{Path: gitignoredPath, Kind: allowFileIgnored},
-		{Path: nodeModulesPath, Kind: allowFileIgnored},
-		{Path: missingPath, Kind: allowFileNotFound},
+		{Path: "/ignored.md", Kind: allowFileIgnored},
+		{Path: "/ignored-missing.md", Kind: allowFileIgnored},
+		{Path: "/missing.md", Kind: allowFileNotFound},
+		{Path: "/README.md", Kind: allowFileUnsupported},
+		{Path: "/Makefile", Kind: allowFileUnsupported},
 	}
 	if !slices.Equal(warnings, want) {
 		t.Fatalf("warnings = %+v, want %+v", warnings, want)
