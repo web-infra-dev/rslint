@@ -1134,5 +1134,13 @@
       "commit": "1f70213d4922b434345f639b441681e470c7cfc1",
       "releaseVersion": null
     }
+  },
+  {
+    "version": "0.11.1",
+    "rules": [],
+    "typescript": {
+      "commit": "75280642094620aaa7fa01077be1f456d0178655",
+      "releaseVersion": "7.1-rc"
+    }
   }
 ]
