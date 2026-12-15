@@ -78,7 +78,7 @@ func TestStaticSymbolKeysRequireScope(t *testing.T) {
 	if evaluator.HasStaticAccessExpressionKey(identifier) {
 		t.Fatal("non-member node must not be treated as a property key")
 	}
-	if evaluator.isBuiltinValue(nil, "String", map[*ast.Symbol]bool{}) {
+	if evaluator.isBuiltinValue(nil, "String") {
 		t.Fatal("missing built-in value must remain unresolved")
 	}
 }

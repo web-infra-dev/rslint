@@ -63,6 +63,7 @@ func TestStaticEvaluatorScratchStateReuseAndDeferredWrites(t *testing.T) {
 	code := `
 		declare function getVal(): string;
 		declare function getList(): string[];
+		declare const index: number;
 		const obj = { a: "ok" };
 		const arr = ["a", "b"];
 		const plain = "hello";
@@ -87,6 +88,7 @@ func TestStaticEvaluatorScratchStateReuseAndDeferredWrites(t *testing.T) {
 		const rLetCounter = letCounter;
 		const rLetFlag = letFlag;
 		const rLetIndex = letList[letCounter];
+		const rDynamicIndex = arr[index + 1];
 		const rLetMethod = letList.slice(0);
 		const rConstArrSlice = arr.slice(0);
 		const rConstObjToString = obj.toString();
@@ -98,6 +100,8 @@ func TestStaticEvaluatorScratchStateReuseAndDeferredWrites(t *testing.T) {
 		const rParseInt = String(aliasParseInt("42"));
 		const rMath = String(aliasMathAbs(-7));
 		const rSymKey = Symbol.keyFor(aliasSymbolFor("k"));
+		var method: any = Math[method?.() ?? "abs"];
+		const rRecursiveKey = String(method(-7));
 		const rMathConst = String(Math.PI);
 		const rNonGlobalCall = getVal();
 		const rBitwiseChain = (letCounter | 1 | 2 | 4);
@@ -121,6 +125,7 @@ func TestStaticEvaluatorScratchStateReuseAndDeferredWrites(t *testing.T) {
 		"rLetCounter",
 		"rLetFlag",
 		"rLetIndex",
+		"rDynamicIndex",
 		"rLetMethod",
 		"rConstArrSlice",
 		"rConstObjToString",
@@ -156,7 +161,7 @@ func TestStaticEvaluatorScratchStateReuseAndDeferredWrites(t *testing.T) {
 			t.Fatalf("%s: Eval() = (%q, %v), want (%q, true)", name, got, ok, want)
 		}
 	}
-	for _, name := range []string{"rWrittenLet", "rCycle", "rOpt"} {
+	for _, name := range []string{"rWrittenLet", "rCycle", "rOpt", "rRecursiveKey"} {
 		if got, ok := evaluator.Eval(findVariableInitializer(t, source, name)); ok {
 			t.Fatalf("%s: Eval() = (%q, true), want (_, false)", name, got)
 		}

@@ -1,16 +1,18 @@
 package no_useless_backreference
 
 import (
-	"strings"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/bundled"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/testutil"
+	"github.com/web-infra-dev/rslint/internal/testutil/txtarfs"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
@@ -30,6 +32,11 @@ RegExp(pattern);`},
 		{Code: `let pattern = "\\1" + "(a)";
 pattern = "(a)\\1";
 RegExp(pattern);`},
+		// A computed key may call its own alias before the assignment.
+		{Code: `const methods: Record<string, () => string> = { default: () => "a" };
+var pick: (() => string) | undefined = methods[pick?.() ?? "default"];
+pick = () => "(a)\\1";
+RegExp(pick());`},
 		// Ordinary calls with non-literal, non-backreference arguments must stay silent.
 		{Code: `declare function fn(x: unknown): void;
 declare function getVal(): string;
@@ -104,55 +111,57 @@ factory(pattern);`,
 	})
 }
 
-func TestImportedRegExpConstructorAliasWithEvaluatedPattern(t *testing.T) {
-	rootDir := fixtures.GetRootDir()
-	filePath := tspath.ResolvePath(rootDir.Dir, "file.ts")
-	helperPath := tspath.ResolvePath(rootDir.Dir, "foo.ts")
-	fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{
-		filePath: `import { regexpFactory, ordinaryFn } from "./foo";
-const bad = "\\1" + "(a)";
-const ok = "(a)\\1";
-declare function dynamicValue(): string;
-ordinaryFn(dynamicValue());
-ordinaryFn(bad);
-regexpFactory(ok);
-regexpFactory(dynamicValue());
-regexpFactory(bad);`,
-		helperPath: `export const regexpFactory = RegExp;
-export function ordinaryFn(x: string): string { return x; }`,
-	})
-	host := hostfs.CreateCompilerHost(rootDir.Dir, fs)
-	program, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", host)
+func TestRegExpConstructorPatternResolution(t *testing.T) {
+	archive := txtarfs.MustParseFile(t, "testdata/constructor_patterns.txtar")
+	root := tspath.NormalizePath(archive.Materialize(t, ""))
+	fs := bundled.WrapFS(osvfs.FS())
+	program, err := hostfs.CreateProgram(true, fs, root, "tsconfig.json", hostfs.CreateCompilerHost(root, fs))
 	if err != nil {
 		t.Fatal(err)
 	}
-	sourceFile := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath))
-	if sourceFile == nil {
-		t.Fatal("file.ts was not loaded")
+	typed := lintprogram.NewFromCompiler(program)
+	sourceOnly, err := lintprogram.NewFromBoundSources(program, program.SourceFiles())
+	if err != nil {
+		t.Fatal(err)
 	}
 
-	var diagnostics []rule.RuleDiagnostic
-	testutil.LintProgram(t, testutil.LintProgramOptions{
-		Program: lintprogram.NewFromCompiler(program),
-		Files:   []string{sourceFile.FileName().AsString()},
-		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
-			return []rule.ConfiguredRule{{
-				Name:     NoUselessBackreferenceRule.Name,
-				Severity: rule.SeverityError,
-				Run: func(ctx rule.RuleContext) rule.RuleListeners {
-					return NoUselessBackreferenceRule.Run(ctx, nil)
+	for _, test := range []struct {
+		name    string
+		file    string
+		program *lintprogram.Program
+		want    string
+	}{
+		{"imported constructor", "imported.ts", typed, "regexpFactory(bad)"},
+		{"merged namespace and global", "merged.ts", typed, "RegExp(invalid)"},
+		{"typed mutation", "local.ts", typed, "RegExp(stable[0])"},
+		{"source-only mutation", "local.ts", sourceOnly, "RegExp(stable[0])"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			file := tspath.ResolvePath(root, test.file)
+			var diagnostics []rule.RuleDiagnostic
+			testutil.LintProgram(t, testutil.LintProgramOptions{
+				Program: test.program,
+				Files:   []string{file},
+				GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+					return []rule.ConfiguredRule{{
+						Name:     NoUselessBackreferenceRule.Name,
+						Severity: rule.SeverityError,
+						Run: func(ctx rule.RuleContext) rule.RuleListeners {
+							return NoUselessBackreferenceRule.Run(ctx, nil)
+						},
+					}}
 				},
-			}}
-		},
-		OnDiagnostic: func(diagnostic rule.RuleDiagnostic) {
-			diagnostics = append(diagnostics, diagnostic)
-		},
-	})
-	if len(diagnostics) != 1 || diagnostics[0].Message.Id != "forward" {
-		t.Fatalf("diagnostics = %#v; want one forward report on regexpFactory(bad)", diagnostics)
-	}
-	line := strings.Count(sourceFile.Text()[:diagnostics[0].Range.Pos()], "\n") + 1
-	if line != 9 {
-		t.Fatalf("diagnostic reported on line %d, want line 9 (regexpFactory(bad))", line)
+				OnDiagnostic: func(diagnostic rule.RuleDiagnostic) {
+					diagnostics = append(diagnostics, diagnostic)
+				},
+			})
+			if len(diagnostics) != 1 || diagnostics[0].Message.Id != "forward" {
+				t.Fatalf("diagnostics = %#v; want one forward report on %s", diagnostics, test.want)
+			}
+			r := diagnostics[0].Range
+			if got := test.program.GetSourceFile(file).Text()[r.Pos():r.End()]; got != test.want {
+				t.Fatalf("reported %q, want %q", got, test.want)
+			}
+		})
 	}
 }

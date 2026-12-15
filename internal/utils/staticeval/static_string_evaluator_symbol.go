@@ -33,7 +33,7 @@ func (staticEvaluator *StaticStringEvaluator) evalWellKnownSymbolMember(node *as
 		}
 	}
 	object := utils.SkipAssertionsAndParens(utils.AccessExpressionObject(node))
-	if !staticEvaluator.isBuiltinSymbolValue(object, nil) {
+	if !staticEvaluator.isBuiltinValue(object, "Symbol") {
 		return staticEvalResult{}
 	}
 	name, ok := staticEvaluator.evalAccessExpressionKey(node)
@@ -59,7 +59,7 @@ func (staticEvaluator *StaticStringEvaluator) evalSymbolCall(node *ast.Node) sta
 			return staticEvalResult{}
 		}
 	}
-	method, ok := staticEvaluator.builtinMethodName(callee, "Symbol", nil)
+	method, ok := staticEvaluator.builtinMethodName(callee, "Symbol")
 	if !ok {
 		return staticEvalResult{}
 	}
@@ -96,76 +96,42 @@ func (staticEvaluator *StaticStringEvaluator) evalSymbolCall(node *ast.Node) sta
 	}
 	return staticEvalResult{}
 }
-func (staticEvaluator *StaticStringEvaluator) isBuiltinSymbolValue(
-	node *ast.Node,
-	resolvingAliases map[*ast.Symbol]bool,
-) bool {
-	return staticEvaluator.isBuiltinValue(node, "Symbol", resolvingAliases)
-}
 
-func (staticEvaluator *StaticStringEvaluator) builtinMethodName(
-	node *ast.Node,
-	objectName string,
-	resolvingAliases map[*ast.Symbol]bool,
-) (string, bool) {
+func (staticEvaluator *StaticStringEvaluator) builtinMethodName(node *ast.Node, objectName string) (string, bool) {
 	node = utils.SkipAssertionsAndParens(node)
 	if node == nil {
 		return "", false
 	}
 	if ast.IsAccessExpression(node) {
-		name, ok := staticEvaluator.evalAccessExpressionKey(node)
-		if !ok || !staticEvaluator.isBuiltinValue(
-			utils.AccessExpressionObject(node),
-			objectName,
-			resolvingAliases,
-		) {
+		if !staticEvaluator.isBuiltinValue(utils.AccessExpressionObject(node), objectName) {
 			return "", false
 		}
-		return name, true
+		return staticEvaluator.evalAccessExpressionKey(node)
 	}
+
 	initializer, symbol, isConst, ok := staticEvaluator.resolveIdentifierInitializerUnchecked(node)
-	if !ok || resolvingAliases[symbol] {
+	if !ok || staticEvaluator.resolving[symbol] {
 		return "", false
 	}
-	unwrappedInit := utils.SkipAssertionsAndParens(initializer)
-	if unwrappedInit == nil || (unwrappedInit.Kind != ast.KindIdentifier && !ast.IsAccessExpression(unwrappedInit)) {
-		return "", false
-	}
-	if resolvingAliases == nil {
-		resolvingAliases = make(map[*ast.Symbol]bool)
-	}
-	resolvingAliases[symbol] = true
-	defer delete(resolvingAliases, symbol)
-	name, ok := staticEvaluator.builtinMethodName(
-		unwrappedInit,
-		objectName,
-		resolvingAliases,
-	)
+	// A computed method key can call the very alias we're resolving. Keep
+	// the symbol on the same stack as ordinary identifier evaluation.
+	staticEvaluator.resolving[symbol] = true
+	defer delete(staticEvaluator.resolving, symbol)
+	name, ok := staticEvaluator.builtinMethodName(initializer, objectName)
 	if !ok || (!isConst && staticEvaluator.hasWrites(symbol)) {
 		return "", false
 	}
 	return name, true
 }
 
-func (staticEvaluator *StaticStringEvaluator) isBuiltinMethodValue(
-	node *ast.Node,
-	objectName string,
-	methodName string,
-	resolvingAliases map[*ast.Symbol]bool,
-) bool {
-	unwrapped := utils.SkipAssertionsAndParens(node)
-	if unwrapped == nil {
+func (staticEvaluator *StaticStringEvaluator) isBuiltinMethodValue(node *ast.Node, objectName, methodName string) bool {
+	node = utils.SkipAssertionsAndParens(node)
+	if node == nil {
 		return false
 	}
-	if ast.IsAccessExpression(unwrapped) {
-		if name, ok := utils.AccessExpressionStaticName(unwrapped); ok && name != methodName {
-			return false
-		}
+	if name, ok := utils.AccessExpressionStaticName(node); ok && name != methodName {
+		return false
 	}
-	name, ok := staticEvaluator.builtinMethodName(
-		node,
-		objectName,
-		resolvingAliases,
-	)
+	name, ok := staticEvaluator.builtinMethodName(node, objectName)
 	return ok && name == methodName
 }

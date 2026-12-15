@@ -799,21 +799,22 @@ func (staticEvaluator *StaticStringEvaluator) evalCallExpression(node *ast.Node)
 			return staticEvalResult{}
 		}
 		name := callee.AsIdentifier().Text
-		if name == "String" {
+		switch name {
+		case "String":
 			if result := staticEvaluator.evalStringCall(node); result.ok {
 				return result
 			}
 			if staticEvaluator.isBuiltinIdentifier(callee, "String") {
 				return staticEvalResult{}
 			}
-		} else if name == "parseInt" {
+		case "parseInt":
 			if result := staticEvaluator.evalNumericBuiltinCall(node); result.ok {
 				return result
 			}
 			if staticEvaluator.isBuiltinIdentifier(callee, "parseInt") {
 				return staticEvalResult{}
 			}
-		} else {
+		default:
 			init, _, _, ok := staticEvaluator.resolveIdentifierInitializerUnchecked(callee)
 			if !ok {
 				return staticEvalResult{}
@@ -1527,71 +1528,40 @@ func (staticEvaluator *StaticStringEvaluator) evalPropertyKey(name *ast.Node) (s
 }
 
 func (staticEvaluator *StaticStringEvaluator) evalMemberAccess(node *ast.Node) staticEvalResult {
-	objectNode := utils.AccessExpressionObject(node)
+	objectNode := utils.SkipAssertionsAndParens(utils.AccessExpressionObject(node))
 	if objectNode == nil {
 		return staticEvalResult{}
 	}
-	if key, staticKey := utils.AccessExpressionStaticName(node); staticKey {
-		if staticEvaluator.resolveIdentifiers {
-			if number, ok := staticEvaluator.evalGlobalNumber(objectNode, key); ok {
-				return staticEvalResult{value: staticNumberValue(number), ok: true}
-			}
-		}
-		if literal := utils.SkipAssertionsAndParens(objectNode); literal != nil && literal.Kind == ast.KindObjectLiteralExpression {
-			return staticEvaluator.evalObjectLiteralMember(literal, key)
-		}
-		object := staticEvaluator.evalValue(objectNode)
-		if !object.ok {
-			if staticEvaluator.trackCallEscapes {
-				return staticEvaluator.capturedOwnMember(objectNode, key)
-			}
+
+	// A mutable index can require a whole-file write scan. If the receiver
+	// comes from a call, reject an unknown result before asking for the index.
+	if node.Kind == ast.KindElementAccessExpression && !staticEvaluator.referenceFlagsComputed {
+		if init, _, _, ok := staticEvaluator.resolveIdentifierInitializerUnchecked(objectNode); ok &&
+			ast.IsCallExpression(utils.SkipAssertionsAndParens(init)) && !staticEvaluator.evalValue(objectNode).ok {
 			return staticEvalResult{}
 		}
-		if key == "length" {
-			if text, ok := staticValueAsString(object.value); ok {
-				return staticEvalResult{value: staticNumberValue(ecmascript.StringCodeUnitCount(text)), ok: true}
-			}
-		}
-		return staticMemberValue(object.value, key)
 	}
 
-	if node == nil || node.Kind != ast.KindElementAccessExpression {
+	// An unknown index needs no receiver value. In particular, avoid
+	// materializing a whole array literal on every table[i] access.
+	key, ok := staticEvaluator.evalAccessExpressionKey(node)
+	if !ok {
 		return staticEvalResult{}
 	}
-	unwrappedObject := utils.SkipAssertionsAndParens(objectNode)
-	if unwrappedObject == nil {
-		return staticEvalResult{}
-	}
-	if unwrappedObject.Kind == ast.KindObjectLiteralExpression {
-		key, ok := staticEvaluator.evalAccessExpressionKey(node)
-		if !ok {
-			return staticEvalResult{}
+	if staticEvaluator.resolveIdentifiers && ast.IsIdentifier(objectNode) {
+		name := objectNode.AsIdentifier().Text
+		if number, ok := BuiltinNumberConstant(name, key); ok && staticEvaluator.isBuiltinIdentifier(objectNode, name) {
+			return staticEvalResult{value: staticNumberValue(number), ok: true}
 		}
-		return staticEvaluator.evalObjectLiteralMember(unwrappedObject, key)
 	}
-	if staticEvaluator.resolveIdentifiers && unwrappedObject.Kind == ast.KindIdentifier {
-		objName := unwrappedObject.AsIdentifier().Text
-		if (objName == "Math" || objName == "Number") && staticEvaluator.isBuiltinIdentifier(unwrappedObject, objName) {
-			key, ok := staticEvaluator.evalAccessExpressionKey(node)
-			if !ok {
-				return staticEvalResult{}
-			}
-			if number, ok := BuiltinNumberConstant(objName, key); ok {
-				return staticEvalResult{value: staticNumberValue(number), ok: true}
-			}
-		}
+	if objectNode.Kind == ast.KindObjectLiteralExpression {
+		return staticEvaluator.evalObjectLiteralMember(objectNode, key)
 	}
 	object := staticEvaluator.evalValue(objectNode)
 	if !object.ok {
 		if staticEvaluator.trackCallEscapes {
-			if key, ok := staticEvaluator.evalAccessExpressionKey(node); ok {
-				return staticEvaluator.capturedOwnMember(objectNode, key)
-			}
+			return staticEvaluator.capturedOwnMember(objectNode, key)
 		}
-		return staticEvalResult{}
-	}
-	key, ok := staticEvaluator.evalAccessExpressionKey(node)
-	if !ok {
 		return staticEvalResult{}
 	}
 	if key == "length" {
@@ -1600,19 +1570,6 @@ func (staticEvaluator *StaticStringEvaluator) evalMemberAccess(node *ast.Node) s
 		}
 	}
 	return staticMemberValue(object.value, key)
-}
-
-func (staticEvaluator *StaticStringEvaluator) evalGlobalNumber(objectNode *ast.Node, key string) (float64, bool) {
-	object := utils.SkipAssertionsAndParens(objectNode)
-	if object == nil || object.Kind != ast.KindIdentifier {
-		return 0, false
-	}
-	name := object.AsIdentifier().Text
-	number, ok := BuiltinNumberConstant(name, key)
-	if !ok || !staticEvaluator.isBuiltinIdentifier(object, name) {
-		return 0, false
-	}
-	return number, true
 }
 
 func (staticEvaluator *StaticStringEvaluator) evalAccessExpressionKey(node *ast.Node) (string, bool) {
@@ -1929,7 +1886,7 @@ func (staticEvaluator *StaticStringEvaluator) evalStringCall(node *ast.Node) sta
 	}
 
 	callee := ast.SkipOuterExpressions(call.Expression, ast.OEKParentheses|ast.OEKAssertions)
-	if !staticEvaluator.isBuiltinStringValue(callee, nil) {
+	if !staticEvaluator.isBuiltinValue(callee, "String") {
 		return staticEvalResult{}
 	}
 
@@ -1977,7 +1934,7 @@ func (staticEvaluator *StaticStringEvaluator) evalBuiltinStaticCall(node *ast.No
 	receiverNode := utils.AccessExpressionObject(callee)
 	switch method {
 	case "fromCharCode":
-		if !staticEvaluator.isBuiltinStringValue(receiverNode, nil) {
+		if !staticEvaluator.isBuiltinValue(receiverNode, "String") {
 			return staticEvalResult{}
 		}
 		arguments, ok := staticEvaluator.evalCallArguments(node)
@@ -1986,7 +1943,7 @@ func (staticEvaluator *StaticStringEvaluator) evalBuiltinStaticCall(node *ast.No
 		}
 		return staticStringFromCharCode(arguments)
 	case "of":
-		if !staticEvaluator.isBuiltinArrayValue(receiverNode, nil) {
+		if !staticEvaluator.isBuiltinValue(receiverNode, "Array") {
 			return staticEvalResult{}
 		}
 		arguments, ok := staticEvaluator.evalCallArguments(node)
@@ -2393,49 +2350,27 @@ func (staticEvaluator *StaticStringEvaluator) isStringRawTag(tag *ast.Node) bool
 	if !ok || propertyName != "raw" {
 		return false
 	}
-	return staticEvaluator.isBuiltinStringValue(utils.AccessExpressionObject(tag), nil)
+	return staticEvaluator.isBuiltinValue(utils.AccessExpressionObject(tag), "String")
 }
 
-func (staticEvaluator *StaticStringEvaluator) isBuiltinValue(
-	node *ast.Node,
-	name string,
-	resolvingAliases map[*ast.Symbol]bool,
-) bool {
+func (staticEvaluator *StaticStringEvaluator) isBuiltinValue(node *ast.Node, name string) bool {
 	if !staticEvaluator.resolveIdentifiers {
 		return false
 	}
 	node = utils.SkipAssertionsAndParens(node)
-	if node == nil {
+	if node == nil || !ast.IsIdentifier(node) {
 		return false
 	}
 	if staticEvaluator.isBuiltinIdentifier(node, name) {
 		return true
 	}
 	initializer, symbol, isConst, ok := staticEvaluator.resolveIdentifierInitializerUnchecked(node)
-	if !ok || resolvingAliases[symbol] {
+	if !ok || staticEvaluator.resolving[symbol] {
 		return false
 	}
-	unwrappedInit := utils.SkipAssertionsAndParens(initializer)
-	if unwrappedInit == nil || unwrappedInit.Kind != ast.KindIdentifier {
-		return false
-	}
-	if resolvingAliases == nil {
-		resolvingAliases = make(map[*ast.Symbol]bool)
-	}
-	resolvingAliases[symbol] = true
-	defer delete(resolvingAliases, symbol)
-	if !staticEvaluator.isBuiltinValue(unwrappedInit, name, resolvingAliases) {
-		return false
-	}
-	return isConst || !staticEvaluator.hasWrites(symbol)
-}
-
-func (staticEvaluator *StaticStringEvaluator) isBuiltinStringValue(node *ast.Node, resolvingAliases map[*ast.Symbol]bool) bool {
-	return staticEvaluator.isBuiltinValue(node, "String", resolvingAliases)
-}
-
-func (staticEvaluator *StaticStringEvaluator) isBuiltinArrayValue(node *ast.Node, resolvingAliases map[*ast.Symbol]bool) bool {
-	return staticEvaluator.isBuiltinValue(node, "Array", resolvingAliases)
+	staticEvaluator.resolving[symbol] = true
+	defer delete(staticEvaluator.resolving, symbol)
+	return staticEvaluator.isBuiltinValue(initializer, name) && (isConst || !staticEvaluator.hasWrites(symbol))
 }
 
 func (staticEvaluator *StaticStringEvaluator) isBuiltinIdentifier(node *ast.Node, name string) bool {
@@ -2891,13 +2826,13 @@ func (staticEvaluator *StaticStringEvaluator) markReference(node *ast.Node, flag
 		}
 	case ast.KindCallExpression:
 		if flag&staticReferenceCallEscape != 0 &&
-			!staticEvaluator.isBuiltinMethodValue(node.Expression(), "Array", "of", nil) &&
+			!staticEvaluator.isBuiltinMethodValue(node.Expression(), "Array", "of") &&
 			!staticEvaluator.isKnownObjectOperation(node, node.Expression()) {
 			staticEvaluator.markCallReceiver(node.Expression(), flag|staticReferenceCallReceiver)
 		}
 		if argument, ok := staticEvaluator.objectPassThroughArgument(node); ok {
 			staticEvaluator.markReference(argument, flag)
-		} else if staticEvaluator.isBuiltinMethodValue(node.Expression(), "Object", "assign", nil) {
+		} else if staticEvaluator.isBuiltinMethodValue(node.Expression(), "Object", "assign") {
 			for _, argument := range node.Arguments() {
 				spread := ast.IsSpreadElement(argument)
 				argumentFlag := flag
@@ -2921,7 +2856,7 @@ func (staticEvaluator *StaticStringEvaluator) markReference(node *ast.Node, flag
 		} else if flag&staticReferenceNestedMutation != 0 {
 			callee := utils.SkipAssertionsAndParens(node.Expression())
 			if name, ok := staticEvaluator.evalAccessExpressionKey(callee); ok && name == "of" &&
-				staticEvaluator.isBuiltinArrayValue(utils.AccessExpressionObject(callee), nil) {
+				staticEvaluator.isBuiltinValue(utils.AccessExpressionObject(callee), "Array") {
 				for _, argument := range node.Arguments() {
 					if ast.IsSpreadElement(argument) {
 						staticEvaluator.markCopiedReferences(argument.Expression(), flag)

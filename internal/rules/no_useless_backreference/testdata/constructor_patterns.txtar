@@ -1,0 +1,41 @@
+-- tsconfig.json --
+{
+  "compilerOptions": { "module": "CommonJS", "target": "ESNext", "strict": true, "types": [] }
+}
+-- factory.ts --
+export const regexpFactory = RegExp;
+export function ordinaryFn(x: string): string { return x; }
+-- imported.ts --
+import { regexpFactory, ordinaryFn } from "./factory";
+const bad = "\\1" + "(a)";
+const ok = "(a)\\1";
+declare function dynamicValue(): string;
+ordinaryFn(dynamicValue());
+ordinaryFn(bad);
+regexpFactory(ok);
+regexpFactory(dynamicValue());
+regexpFactory(bad);
+-- patterns.ts --
+namespace Patterns {
+  export const valid = "(a)\\1";
+  export const invalid = "\\1(a)";
+}
+var shared = "(a)\\1";
+-- merged.ts --
+const valid = "\\1(a)";
+const invalid = "(a)\\1";
+var shared = "\\1(a)";
+namespace Patterns {
+  export function inspect() {
+    RegExp(valid);
+    RegExp(invalid);
+    RegExp(shared);
+  }
+}
+-- local.ts --
+function update(list: string[]) { list[0] = "(a)\\1"; }
+const patterns = ["\\1(a)"];
+update(patterns);
+RegExp(patterns[0]);
+const stable = ["\\1(a)"];
+RegExp(stable[0]);

@@ -15,7 +15,7 @@ func (staticEvaluator *StaticStringEvaluator) evalNumericBuiltinCall(node *ast.N
 	if ast.IsAccessExpression(unwrapped) {
 		if name, ok := utils.AccessExpressionStaticName(unwrapped); ok {
 			if name == "parseInt" {
-				if staticEvaluator.isBuiltinMethodValue(unwrapped, "Number", "parseInt", nil) {
+				if staticEvaluator.isBuiltinMethodValue(unwrapped, "Number", "parseInt") {
 					arguments, ok := staticEvaluator.evalCallArguments(node)
 					if !ok {
 						return staticEvalResult{}
@@ -28,21 +28,21 @@ func (staticEvaluator *StaticStringEvaluator) evalNumericBuiltinCall(node *ast.N
 			if !ok {
 				return staticEvalResult{}
 			}
-			if !staticEvaluator.isBuiltinValue(utils.AccessExpressionObject(unwrapped), "Math", nil) {
+			if !staticEvaluator.isBuiltinValue(utils.AccessExpressionObject(unwrapped), "Math") {
 				return staticEvalResult{}
 			}
 			return staticEvaluator.evalMathBuiltinArguments(node, builtin)
 		}
 	}
-	if staticEvaluator.isBuiltinValue(unwrapped, "parseInt", nil) ||
-		staticEvaluator.isBuiltinMethodValue(unwrapped, "Number", "parseInt", nil) {
+	if staticEvaluator.isBuiltinValue(unwrapped, "parseInt") ||
+		staticEvaluator.isBuiltinMethodValue(unwrapped, "Number", "parseInt") {
 		arguments, ok := staticEvaluator.evalCallArguments(node)
 		if !ok {
 			return staticEvalResult{}
 		}
 		return staticParseInt(arguments)
 	}
-	method, ok := staticEvaluator.builtinMethodName(unwrapped, "Math", nil)
+	method, ok := staticEvaluator.builtinMethodName(unwrapped, "Math")
 	if !ok {
 		return staticEvalResult{}
 	}
