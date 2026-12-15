@@ -34,8 +34,13 @@ const text = String("value");
 Rslint reports possible aliases but only offers edits for definite builtin
 references. For example, in `function make(factory = Array) { return factory(1); }`,
 the caller can supply an arrow function. Adding `new` would make that call throw.
-Rslint also leaves `(count++, Date)()` unchanged because replacing the whole
-call would remove the increment.
+Rslint also skips edits when a conditional `var` initializer may never run or
+when the file overwrites a builtin through an alias such as `const g = globalThis`
+followed by `g.Array = fn`.
+
+Replacing a `Date()` call can discard side effects. Rslint leaves
+`(count++, Date)()` and `globalThis[(obj.key, "Date")]()` unchanged to
+preserve the increment and any getter on `obj.key`.
 
 ## Original Documentation
 

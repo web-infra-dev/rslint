@@ -35,14 +35,14 @@ var NewForBuiltinsRule = rule.Rule{
 			return nil
 		}
 
-		matches := collectBuiltinCalls(ctx)
+		matches, writes := collectBuiltinCalls(ctx)
 		if len(matches) == 0 {
 			return nil
 		}
 
 		return rule.RuleListeners{
 			rule.ListenerOnExit(ast.KindEndOfFile): func(*ast.Node) {
-				reporter := builtinReporter{ctx: ctx}
+				reporter := builtinReporter{ctx: ctx, writes: writes}
 				for _, match := range matches {
 					reporter.report(match)
 				}
@@ -270,18 +270,21 @@ func sourceMayUseBuiltin(sourceFile *ast.SourceFile) bool {
 	return visit(sourceFile.AsNode())
 }
 
-func collectBuiltinCalls(ctx rule.RuleContext) []builtinCallMatch {
+func collectBuiltinCalls(ctx rule.RuleContext) ([]builtinCallMatch, map[string]bool) {
+	// A possible alias can overwrite a builtin even when that alias is
+	// not definite enough to qualify for an edit itself.
+	writes := make(map[string]bool)
 	var matches []builtinCallMatch
-	walkBuiltinCalls(referencetracker.New(ctx), func(match builtinCallMatch) {
+	walkBuiltinCalls(referencetracker.New(ctx), writes, func(match builtinCallMatch) {
 		matches = append(matches, match)
 	})
 	if !slices.IsSortedFunc(matches, compareBuiltinCallMatch) {
 		slices.SortStableFunc(matches, compareBuiltinCallMatch)
 	}
-	return matches
+	return matches, writes
 }
 
-func walkBuiltinCalls(tracker *referencetracker.Tracker, visit func(builtinCallMatch)) {
+func walkBuiltinCalls(tracker *referencetracker.Tracker, writes map[string]bool, visit func(builtinCallMatch)) {
 	tracker.PreloadGlobals(preloadBuiltinNames...)
 
 	var activeGlobalObjects [len(referencetracker.GlobalObjectNames)]bool
@@ -313,6 +316,15 @@ func walkBuiltinCalls(tracker *referencetracker.Tracker, visit func(builtinCallM
 		}
 	}
 
+	// The same trace represents a builtin reached directly, through a
+	// global object, or through an alias of that object.
+	newTrace := func(name string) *referencetracker.Trace {
+		trace := &referencetracker.Trace{}
+		if writes != nil {
+			trace.Write = func(*ast.Node) { writes[name] = true }
+		}
+		return trace
+	}
 	var traces map[string]*referencetracker.Trace
 	addRoot := func(root string) {
 		if traces == nil {
@@ -321,7 +333,7 @@ func walkBuiltinCalls(tracker *referencetracker.Tracker, visit func(builtinCallM
 		for _, spec := range builtinSpecsByRoot[root] {
 			current := traces[root]
 			if current == nil {
-				current = &referencetracker.Trace{}
+				current = newTrace(root)
 				traces[root] = current
 			}
 			for _, segment := range spec.parts[1:] {
@@ -330,7 +342,7 @@ func walkBuiltinCalls(tracker *referencetracker.Tracker, visit func(builtinCallM
 				}
 				next := current.Properties[segment]
 				if next == nil {
-					next = &referencetracker.Trace{}
+					next = newTrace(spec.name)
 					current.Properties[segment] = next
 				}
 				current = next
@@ -372,6 +384,7 @@ func walkBuiltinCalls(tracker *referencetracker.Tracker, visit func(builtinCallM
 type builtinReporter struct {
 	ctx    rule.RuleContext
 	stable map[*ast.Node]string
+	writes map[string]bool
 }
 
 // Diagnostics follow possible aliases. Only look for definite callees when
@@ -379,11 +392,12 @@ type builtinReporter struct {
 func (r *builtinReporter) canReplace(node *ast.Node, name string) bool {
 	if r.stable == nil {
 		r.stable = make(map[*ast.Node]string)
-		walkBuiltinCalls(referencetracker.NewForReplacement(r.ctx), func(match builtinCallMatch) {
+		walkBuiltinCalls(referencetracker.NewForReplacement(r.ctx), nil, func(match builtinCallMatch) {
 			r.stable[match.node] = match.name
 		})
 	}
-	if r.stable[node] != name {
+	root, _, _ := strings.Cut(name, ".")
+	if r.stable[node] != name || r.writes[root] || r.writes[name] {
 		return false
 	}
 	if name != "Date" {
@@ -391,10 +405,16 @@ func (r *builtinReporter) canReplace(node *ast.Node, name string) bool {
 	}
 	// The Date edit replaces the whole callee with String(new Date()).
 	// A computed key can evaluate to "Date" and still have side effects.
+	callee := ast.SkipOuterExpressions(node.Expression(), ast.OEKParentheses|ast.OEKAssertions|ast.OEKExpressionsWithTypeArguments)
+	if ast.IsElementAccessExpression(callee) {
+		key := callee.AsElementAccessExpression().ArgumentExpression
+		if staticeval.NewStaticStringEvaluatorWithoutScope().HasSideEffect(key, true) {
+			return false
+		}
+	}
 	const value = ast.SymbolFlagsValue | ast.SymbolFlagsAlias
-	return r.ctx.Refs.IsGlobalNameReference(node, "Date", value) &&
-		r.ctx.Refs.IsGlobalNameReference(node, "String", value) &&
-		!staticeval.NewStaticStringEvaluatorWithoutScope().HasSideEffect(node.Expression(), false)
+	return !r.writes["String"] && r.ctx.Refs.IsGlobalNameReference(node, "Date", value) &&
+		r.ctx.Refs.IsGlobalNameReference(node, "String", value)
 }
 
 func (r *builtinReporter) report(match builtinCallMatch) {

@@ -188,6 +188,22 @@ func TestNewForBuiltinsExtras(t *testing.T) {
 			disallowNoFixInvalid("function f(C = Symbol) { new C(); }", "new C()", "Symbol"),
 			dateWithoutFix(`let count = 0; (count++, Date)();`),
 			dateWithoutFix(`let count = 0; globalThis[(count++, "Date")]();`),
+			dateWithoutFix(`let reads = 0; const obj = { get key() { reads++; } }; globalThis[(obj.key, "Date")]();`),
+			dateFixInvalid(`globalThis["Da" + "te"]();`, `globalThis["Da" + "te"]()`, "String(new Date());"),
+			enforceWithoutFix("const scope = globalThis; scope.Array = x => x; scope.Array(42);", "scope.Array(42)", "Array"),
+			enforceWithoutFix("const scope = globalThis; let alias; alias = scope; alias.Array = x => x; scope.Array(42);", "scope.Array(42)", "Array"),
+			enforceWithoutFix("const intl = globalThis.Intl; intl.DateTimeFormat = fn; Intl.DateTimeFormat();", "Intl.DateTimeFormat()", "Intl.DateTimeFormat"),
+			enforceWithoutFix("const scope = globalThis; scope.Array = x => x; const {Array: make} = scope; make(42);", "make(42)", "Array"),
+			enforceWithoutFix("const scope = globalThis; Array = fn; scope.Array();", "scope.Array()", "Array"),
+			enforceWithoutFix("const scope = globalThis; scope.Array = fn; Array();", "Array()", "Array"),
+			dateWithoutFix("const scope = globalThis; scope.String = fn; scope.Date();"),
+			dateWithoutFix("if (ok) { var now = Date; } now();"),
+			enforceInvalid("const scope = globalThis; scope.other = fn; scope.Array();", "scope.Array()", "Array"),
+			enforceInvalid("const scope = globalThis; { const scope = {}; scope.Array = fn; } scope.Array();", "scope.Array()", "Array"),
+			tsEnforceInvalid("export {}; const make = Array; interface make {} make();", "make()", "Array"),
+			tsEnforceInvalid("export {}; const make = Array; type make = string; make();", "make()", "Array"),
+			tsEnforceInvalid(`export {}; const make = RegExp; namespace make { export type Pattern = string; } make("x");`, `make("x")`, "RegExp"),
+			tsEnforceInvalid("export {}; let make = Array; { namespace make {} make = other; } make();", "make()", "Array"),
 			dateWithoutFix(`function format(now = Date) { return now(); } format(() => "fixed");`),
 			dateWithoutFix(`function format(String) { return Date(); }`),
 			dateWithoutFix(`function format(Date) { return globalThis.Date(); }`),
@@ -406,8 +422,8 @@ func TestNewForBuiltinsExtras(t *testing.T) {
 				"\tA();",
 				"}",
 			), "A()", "Array"),
-			// ---- Dimension 4: var aliases declared inside a block are hoisted to the outer scope ----
-			enforceInvalid(lines(
+			// The binding is hoisted, but its initializer may never execute.
+			enforceWithoutFix(lines(
 				"if (condition) {",
 				"\tvar A = Array;",
 				"}",

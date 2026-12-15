@@ -81,11 +81,15 @@ func TestGlobalReferences(t *testing.T) {
 		{"sibling type-only namespace leaves the outer alias visible", `const target = api; namespace N { export namespace target {} } namespace N { target.fn(); }`, []string{"read: target.fn", "call: target.fn()"}},
 		{"implicit arguments belong to the enclosing function", `function f() { arguments = api; (() => arguments.fn(1))(); function nested() { arguments.fn(2); } } function g() { arguments.fn(3); }`, []string{"read: arguments.fn", "call: arguments.fn(1)"}},
 		{"explicit arguments parameter has its own symbol", `function f(arguments = api) { function g() { arguments.fn(); } arguments.fn(); }`, []string{"read: arguments.fn", "call: arguments.fn()"}},
+		{"enum initializers inherit arguments", `function f() { arguments = api; enum E { A = arguments.fn() } }`, []string{"read: arguments.fn", "call: arguments.fn()"}},
+		{"computed method names use outer arguments", `function f() { arguments = api; const o = { [arguments.fn(1)]() { arguments.fn(2); } }; }`, []string{"read: arguments.fn", "call: arguments.fn(1)"}},
 		{"shorthand destructuring assignment does not duplicate", `let fn: any; ({fn} = api); fn();`, []string{"read: fn", "call: fn()"}},
 		{"converging paths retain duplicates", `const target = flag ? api : globalThis.api; target.fn();`, []string{"read: target.fn", "call: target.fn()", "read: target.fn", "call: target.fn()"}},
 		{"converging aliases retain duplicates", `const a = api; const b = flag ? a : a; b.fn();`, []string{"read: b.fn", "call: b.fn()", "read: b.fn", "call: b.fn()"}},
 		{"a cycle can reach a call from another entry", `let a = api, b = a; a = b; b = api; a.fn();`, []string{"read: a.fn", "call: a.fn()", "read: a.fn", "call: a.fn()"}},
 		{"cycle guard follows variable identity", `let target = api; let run = target.fn; target = run; target();`, []string{"read: target.fn"}},
+		{"type parameter hides the outer assignment target", `let r = api; function reset<r>(x: r) { r = api; } r.fn();`, []string{"read: r.fn", "call: r.fn()"}},
+		{"inner value wins over the type parameter", `function f<r>() { let r; r = api; r.fn(); }`, []string{"read: r.fn", "call: r.fn()"}},
 		{"aliases are flow insensitive", `let run = api.fn; run = other; run();`, []string{"read: api.fn", "call: run()"}},
 		{"transparent receiver", `const target = api as object; target!.fn();`, []string{"read: target!.fn", "call: target!.fn()"}},
 		{"optional member", `api?.fn();`, []string{"read: api?.fn", "call: api?.fn()"}},
@@ -141,6 +145,49 @@ func TestConvergingAliasesWithoutEvents(t *testing.T) {
 	}
 }
 
+func TestGlobalCallCounts(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		code    string
+		want    map[string]int
+		lookups int
+	}{
+		{"shared suffix", `const a = api; const b = flag ? a : a; const c = flag ? b : b; const d = flag ? c : c; d(); new d();`,
+			map[string]int{"d()": 8, "new d()": 8}, 4},
+		{"diamond", `const a = api; const b = a, c = a; const d = flag ? b : c; a(); b(); new d();`,
+			map[string]int{"a()": 1, "b()": 1, "new d()": 2}, 4},
+		{"cycle without calls", `let a = api; const b = flag ? a : a; const c = flag ? b : b; const d = flag ? c : c; a = d;`,
+			map[string]int{}, 4},
+		{"diamond with a back edge", `let a = api; const b = a, c = a; const d = flag ? b : c; a = d; d();`,
+			map[string]int{"d()": 2}, 4},
+		{"shared suffix with a local cycle", `const a = api; const b = flag ? a : a; let c = flag ? b : b; const d = c; c = d; d();`,
+			map[string]int{"d()": 4}, 4},
+		{"two cycle entries", `let a = api, b = a; a = b; b = api; a(); new b();`,
+			map[string]int{"a()": 2, "new b()": 2}, 4},
+		{"cycle through a global property", `let a = api, b = a; b = globalThis; a = b.api; new b();`,
+			map[string]int{"new b()": 1}, 4},
+		{"type parameter", `let r = api; function reset<r>(x: r) { r = api; } new r("x");`,
+			map[string]int{`new r("x")`: 1}, 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := trackerContext(test.code)
+			refs := &countingRefs{RefStore: ctx.Refs}
+			ctx.Refs = rule.WrapRefStore(refs)
+			got := make(map[string]int)
+			for node, count := range GlobalCallCounts(ctx, "api") {
+				got[utils.TrimmedNodeText(ctx.SourceFile, node)] = count
+			}
+			if !reflect.DeepEqual(got, test.want) {
+				t.Fatalf("calls = %v, want %v", got, test.want)
+			}
+			GlobalCallCounts(ctx, "api")
+			if refs.lookups > test.lookups {
+				t.Errorf("got %d lookups, want at most %d", refs.lookups, test.lookups)
+			}
+		})
+	}
+}
+
 func TestSharedIndexKeepsRuleAndFileStateSeparate(t *testing.T) {
 	ctx := trackerContext(`const target = api; target.fn();`)
 	first, second := New(ctx), New(ctx)
@@ -156,11 +203,19 @@ func TestSharedIndexKeepsRuleAndFileStateSeparate(t *testing.T) {
 			t.Fatalf("events = %q, want %q; traversal state leaked", got, want)
 		}
 	}
+	direct := trackerContext("api();")
+	if len(GlobalCallCounts(direct, "api")) != 1 {
+		t.Fatal("missing direct api call")
+	}
 	ctx.Globals = rule.NewGlobals(ctx.LanguageOptions, rule.GlobalsInit{}, map[string]utils.GlobalAccess{
 		"api": utils.GlobalAccessOff,
 	}, nil, nil)
 	if got := collectEvents(ctx, New(ctx)); len(got) != 0 {
 		t.Fatalf("shared index retained another rule's globals: %q", got)
+	}
+	direct.Globals = ctx.Globals
+	if len(GlobalCallCounts(direct, "api")) != 0 {
+		t.Fatal("call counts retained another rule's globals")
 	}
 }
 
@@ -296,6 +351,15 @@ func TestSelectiveGlobalIndexAndPreload(t *testing.T) {
 	})
 }
 
+func TestReplacementIgnoresDetachedIdentifier(t *testing.T) {
+	ctx := trackerContext("target; target();")
+	id := ctx.SourceFile.Statements.Nodes[0].Expression()
+	id.Parent = nil
+	NewForReplacement(ctx).TrackBinding(id, &Trace{Call: func(*ast.Node) {
+		t.Error("a detached identifier does not declare a replacement binding")
+	}})
+}
+
 func TestReplacementReferences(t *testing.T) {
 	for _, test := range []struct {
 		code string
@@ -315,6 +379,14 @@ func TestReplacementReferences(t *testing.T) {
 		{"const {api: target = other} = globalThis; target.fn();", nil},
 		{"(sideEffect(), api).fn();", nil},
 		{"(target = api).fn();", nil},
+		{"const target = api; type target = string; target.fn();", []string{"read: target.fn", "call: target.fn()"}},
+		{"const target = api; namespace target { export type T = 1; } target.fn();", []string{"read: target.fn", "call: target.fn()"}},
+		{"let target = api; { namespace target {} target = other; } target.fn();", []string{"read: target.fn", "call: target.fn()"}},
+		{"let target = api; interface target {} target = other; target.fn();", nil},
+		{"if (ok) var target = api; target.fn();", nil},
+		{"{ var target = api; } target.fn();", []string{"read: target.fn", "call: target.fn()"}},
+		{"if (ok) { var target = api; target.fn(1); } target.fn(2);", []string{"read: target.fn", "call: target.fn(1)"}},
+		{"if (ok) { var {api: target} = globalThis; } target.fn();", nil},
 	} {
 		t.Run(test.code, func(t *testing.T) {
 			ctx := trackerContext(test.code)

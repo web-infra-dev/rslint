@@ -8,6 +8,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/referencetracker"
 	"github.com/web-infra-dev/rslint/internal/utils/regexputil"
 	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
@@ -196,11 +197,11 @@ var RequireUnicodeRegexpRule = rule.Rule{
 				})
 			},
 		}
-		if !sourceMayUseRegexpConstructor(ctx) {
+		if !referencetracker.SourceMayUseGlobal(ctx, "RegExp") {
 			return listeners
 		}
 
-		regExpCalls := collectRegExpCalls(ctx)
+		regExpCalls := referencetracker.GlobalCallCounts(ctx, "RegExp")
 		if len(regExpCalls) == 0 {
 			return listeners
 		}
@@ -212,16 +213,13 @@ var RequireUnicodeRegexpRule = rule.Rule{
 			return evaluator
 		}
 
-		checkCall := func(node *ast.Node, argsList *ast.NodeList) {
+		checkCall := func(node *ast.Node) {
 			count := regExpCalls[node]
 			if count == 0 {
 				return
 			}
 
-			var args []*ast.Node
-			if argsList != nil {
-				args = argsList.Nodes
-			}
+			args := node.Arguments()
 
 			var patternNode, flagsNode *ast.Node
 			if len(args) > 0 {
@@ -268,14 +266,8 @@ var RequireUnicodeRegexpRule = rule.Rule{
 			}
 		}
 
-		listeners[ast.KindCallExpression] = func(node *ast.Node) {
-			call := node.AsCallExpression()
-			checkCall(node, call.Arguments)
-		}
-		listeners[ast.KindNewExpression] = func(node *ast.Node) {
-			newExpr := node.AsNewExpression()
-			checkCall(node, newExpr.Arguments)
-		}
+		listeners[ast.KindCallExpression] = checkCall
+		listeners[ast.KindNewExpression] = checkCall
 		return listeners
 	},
 }

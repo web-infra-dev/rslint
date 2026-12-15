@@ -2277,6 +2277,36 @@ function h() { { namespace arguments {} } return arguments; }`)
 		}
 	})
 
+	t.Run("a dotted namespace merged with an interface creates no local value", func(t *testing.T) {
+		sf, refs := newBoundRefStore(t, "/dotted-block.ts", core.ScriptKindTS,
+			`export {}; interface Math {} { namespace Math.N {} Math(); } Math();`)
+		ids := identifiers(sf.AsNode(), "Math")
+		if len(ids) != 4 || !refs.IsGlobalReference(ids[2]) || !refs.IsGlobalReference(ids[3]) {
+			t.Error("both calls should resolve to the global Math")
+		}
+	})
+
+	t.Run("skipping a merged export resumes outside the referencing namespace", func(t *testing.T) {
+		sf, refs := newBoundRefStore(t, "/merged-block.ts", core.ScriptKindTS, `
+export {};
+namespace N { export namespace Math { export type T = 1; } }
+{
+  const Math = () => {};
+  namespace N { Math(); }
+}
+Math();`)
+		ids := identifiers(sf.AsNode(), "Math")
+		if len(ids) != 4 {
+			t.Fatalf("expected 4 Math identifiers, got %d", len(ids))
+		}
+		if refs.IsGlobalReference(ids[2]) || refs.ResolveInFile(ids[2]) != ids[1].Parent.Symbol() {
+			t.Error("the call inside the block should resolve to the block-local Math")
+		}
+		if !refs.IsGlobalReference(ids[3]) {
+			t.Error("the last call should resolve to the global Math")
+		}
+	})
+
 	t.Run("type-only namespace exports shadow values only in their own declaration", func(t *testing.T) {
 		sf, refs := newBoundRefStore(t, "/sibling-ns.ts", core.ScriptKindTS, `
 export namespace N { export namespace Array { export type Item = string; } Array(); }

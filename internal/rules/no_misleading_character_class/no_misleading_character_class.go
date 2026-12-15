@@ -41,7 +41,7 @@ var NoMisleadingCharacterClassRule = rule.Rule{
 		opts := parseOptions(options)
 		var regExpCalls map[*ast.Node]int
 		if sourceMayUseDeclaredRegExp(ctx) {
-			regExpCalls = collectRegExpCalls(ctx)
+			regExpCalls = referencetracker.GlobalCallCounts(ctx, "RegExp")
 		}
 		listeners := rule.RuleListeners{
 			ast.KindRegularExpressionLiteral: func(node *ast.Node) {
@@ -52,46 +52,19 @@ var NoMisleadingCharacterClassRule = rule.Rule{
 			return listeners
 		}
 		eval := staticeval.NewStaticStringEvaluatorWithSourceFile(ctx.TypeChecker, ctx.SourceFile)
-		listeners[ast.KindCallExpression] = func(node *ast.Node) {
-			count := regExpCalls[node]
-			if count == 0 {
-				return
-			}
-			args := node.AsCallExpression().Arguments
-			for range count {
-				handleRegExpConstructor(ctx, node, args, opts, eval)
+		check := func(node *ast.Node) {
+			if count := regExpCalls[node]; count > 0 {
+				handleRegExpConstructor(ctx, node, count, opts, eval)
 			}
 		}
-		listeners[ast.KindNewExpression] = func(node *ast.Node) {
-			count := regExpCalls[node]
-			if count == 0 {
-				return
-			}
-			args := node.AsNewExpression().Arguments
-			for range count {
-				handleRegExpConstructor(ctx, node, args, opts, eval)
-			}
-		}
+		listeners[ast.KindCallExpression] = check
+		listeners[ast.KindNewExpression] = check
 		return listeners
 	},
 }
 
 func sourceMayUseDeclaredRegExp(ctx rule.RuleContext) bool {
 	return referencetracker.SourceMayUseGlobal(ctx, "RegExp")
-}
-
-func collectRegExpCalls(ctx rule.RuleContext) map[*ast.Node]int {
-	var calls map[*ast.Node]int
-	record := func(node *ast.Node) {
-		if calls == nil {
-			calls = make(map[*ast.Node]int)
-		}
-		calls[node]++
-	}
-	referencetracker.New(ctx).TrackGlobals(map[string]*referencetracker.Trace{
-		"RegExp": {Call: record, Construct: record},
-	})
-	return calls
 }
 
 type ruleOptions struct {
@@ -164,7 +137,8 @@ func handleRegexLiteral(ctx rule.RuleContext, node *ast.Node, opts ruleOptions, 
 	}
 }
 
-func handleRegExpConstructor(ctx rule.RuleContext, callNode *ast.Node, args *ast.NodeList, opts ruleOptions, eval *staticeval.StaticStringEvaluator) {
+func handleRegExpConstructor(ctx rule.RuleContext, callNode *ast.Node, count int, opts ruleOptions, eval *staticeval.StaticStringEvaluator) {
+	args := callNode.ArgumentList()
 	if args == nil || len(args.Nodes) == 0 {
 		return
 	}
@@ -230,10 +204,15 @@ func handleRegExpConstructor(ctx rule.RuleContext, callNode *ast.Node, args *ast
 		matches = scanStringValueForMatches(ctx, patternNode, value, rxFlags, opts)
 	}
 
-	for _, m := range matches {
-		emitMatch(ctx, m, patternForUFlagCheck, func() []rule.RuleFix {
-			return buildAddUFlagFixesForCall(ctx.SourceFile, callNode, args, hasFlags)
-		})
+	if len(matches) == 0 {
+		return
+	}
+	for range count {
+		for _, m := range matches {
+			emitMatch(ctx, m, patternForUFlagCheck, func() []rule.RuleFix {
+				return buildAddUFlagFixesForCall(ctx.SourceFile, callNode, args, hasFlags)
+			})
+		}
 	}
 }
 
@@ -282,15 +261,7 @@ func isRegexLiteralHandledByConstructor(node *ast.Node, regExpCalls map[*ast.Nod
 	if regExpCalls[parent] == 0 {
 		return false
 	}
-	var args *ast.NodeList
-	switch parent.Kind {
-	case ast.KindCallExpression:
-		args = parent.AsCallExpression().Arguments
-	case ast.KindNewExpression:
-		args = parent.AsNewExpression().Arguments
-	default:
-		return false
-	}
+	args := parent.ArgumentList()
 	if args == nil || len(args.Nodes) < 2 {
 		return false
 	}

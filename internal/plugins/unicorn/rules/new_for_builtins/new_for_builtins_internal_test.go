@@ -459,7 +459,7 @@ func TestSourcePotentialReferenceGate(t *testing.T) {
 				Globals:         rule.NewGlobals(language, globalsInit, tc.globals, nil, nil),
 				Refs:            ruleruntime.NewRefStore(sf, &core.CompilerOptions{}, nil, refsInit),
 			}
-			matches := collectBuiltinCalls(ctx)
+			matches, _ := collectBuiltinCalls(ctx)
 			got := make([]string, len(matches))
 			for i, m := range matches {
 				got[i] = m.name
@@ -535,7 +535,7 @@ func resolveCallReferences(t *testing.T, source string, withRefs bool) []string 
 		ctx.Refs = ruleruntime.NewRefStore(sourceFile, &options, nil, refsInit)
 	}
 
-	matches := collectBuiltinCalls(ctx)
+	matches, _ := collectBuiltinCalls(ctx)
 	if len(matches) == 0 {
 		return nil
 	}
