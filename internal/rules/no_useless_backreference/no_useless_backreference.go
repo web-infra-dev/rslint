@@ -117,23 +117,28 @@ func handleRegExpConstructor(
 		pattern, flags = utils.ExtractRegexPatternAndFlags(patternNode.Text())
 		literal = true
 	}
-	if literal {
-		if !mayContainBackreference(pattern) {
+	deferred := false
+	if !literal {
+		if !mayEvaluateToRegexPattern(patternNode) {
 			return
 		}
-	} else if !cache.mayMatchPattern(ctx, patternNode) {
+		var ok bool
+		pattern, ok, deferred = cache.evaluator(ctx).TryEvalAtRead(patternNode)
+		if !ok && !deferred {
+			return
+		}
+	}
+	// Resolve the callee only for possible backreferences. Defer a file-wide
+	// mutation scan until we know the call constructs a regular expression.
+	if !deferred && !mayContainBackreference(pattern) {
 		return
 	}
-
 	if !isBuiltinRegExpCallee(ctx, callee, cache) {
 		return
 	}
-
-	// Only confirmed constructors need to account for calls that may have
-	// modified an array or object used by the pattern or flags.
-	if !literal {
+	if deferred {
 		var ok bool
-		pattern, ok = cache.evalArgument(ctx, patternNode)
+		pattern, ok = cache.evaluator(ctx).EvalAtRead(patternNode)
 		if !ok || !mayContainBackreference(pattern) {
 			return
 		}
@@ -144,7 +149,7 @@ func handleRegExpConstructor(
 		if flagsNode != nil {
 			if v, ok := literalStringValue(flagsNode); ok {
 				flags = v
-			} else if v, ok := cache.evalArgument(ctx, flagsNode); ok {
+			} else if v, ok := cache.evaluator(ctx).EvalAtRead(flagsNode); ok {
 				flags = v
 			} else {
 				flags = ""
@@ -242,40 +247,21 @@ type regExpConstructorCache struct {
 	resolving   map[regExpAliasKey]bool
 	globalRoots map[string]bool
 
-	patternFilter *staticeval.StaticStringEvaluator
-	arguments     *staticeval.StaticStringEvaluator
+	arguments *staticeval.StaticStringEvaluator
 }
 
-// Reject ordinary calls before requesting the callee's flow-sensitive type.
-// Without a checker there is no type query to avoid. Defer folding until we
-// know the callee, so the call-escape scan only runs for RegExp arguments.
-func (cache *regExpConstructorCache) mayMatchPattern(ctx rule.RuleContext, node *ast.Node) bool {
-	if !mayEvaluateToRegexPattern(node) {
-		return false
-	}
-	if ctx.TypeChecker == nil {
-		return true
-	}
-	if cache.patternFilter == nil {
-		cache.patternFilter = staticeval.NewStaticStringEvaluatorWithSourceFile(ctx.TypeChecker, ctx.SourceFile)
-		cache.patternFilter.GlobalAccess = ctx.Globals.Access
-	}
-	pattern, ok := cache.patternFilter.Eval(node)
-	return ok && mayContainBackreference(pattern)
-}
-
-func (cache *regExpConstructorCache) evalArgument(ctx rule.RuleContext, node *ast.Node) (string, bool) {
+func (cache *regExpConstructorCache) evaluator(ctx rule.RuleContext) *staticeval.StaticStringEvaluator {
 	if cache.arguments == nil {
 		if ctx.TypeChecker == nil {
 			cache.arguments = rulectx.ForWithCallEscapes(ctx)
 		} else {
-			// Use the checker for both passes. Per-file lookup can pick an
-			// outer binding over a namespace member merged across scripts.
+			// Per-file lookup can pick an outer binding over a namespace
+			// member merged across scripts. Prefer the checker when available.
 			cache.arguments = staticeval.NewStaticStringEvaluatorWithCallEscapes(ctx.TypeChecker, ctx.SourceFile, nil)
 			cache.arguments.GlobalAccess = ctx.Globals.Access
 		}
 	}
-	return cache.arguments.Eval(node)
+	return cache.arguments
 }
 
 type regExpAliasKind uint8

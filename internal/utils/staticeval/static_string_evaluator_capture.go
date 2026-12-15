@@ -37,26 +37,57 @@ func executionRoot(node *ast.Node) *ast.Node {
 	return nil
 }
 
+// TryEvalAtRead avoids starting a file-wide reference scan. If deferred is
+// true the caller can retry with EvalAtRead once it needs the result.
+func (e *StaticStringEvaluator) TryEvalAtRead(node *ast.Node) (value string, ok, deferred bool) {
+	if e.referenceFlagsComputed {
+		value, ok = e.EvalAtRead(node)
+		return value, ok, false
+	}
+	e.probing = true
+	value, ok = e.Eval(node)
+	e.probing = false
+	if e.needsReferenceScan {
+		e.needsReferenceScan = false
+		return "", false, true
+	}
+	return value, ok, false
+}
+
+// EvalAtRead evaluates a string at the point its expression is read. With
+// call-escape tracking, a later invocation cannot change an already read value.
+func (e *StaticStringEvaluator) EvalAtRead(node *ast.Node) (string, bool) {
+	if !canCaptureAt(node) {
+		return e.Eval(node)
+	}
+	previous := e.capturePoint
+	e.capturePoint = node
+	defer func() { e.capturePoint = previous }()
+	return e.Eval(node)
+}
+
+func canCaptureAt(node *ast.Node) bool {
+	root := executionRoot(node)
+	for parent := node; parent != root; parent = parent.Parent {
+		// A later call can precede the next iteration or instance.
+		if ast.IsIterationStatement(parent, false) || ast.IsPropertyDeclaration(parent) && !ast.IsStatic(parent) {
+			return false
+		}
+	}
+	return true
+}
+
 // Capture immutable values at initialization, including primitive elements
 // copied into a fresh literal container. Containers retaining object references
 // use ordinary evaluation. Capture views share facts without another file scan.
 func (e *StaticStringEvaluator) capturedInitializer(initializer *ast.Node, symbol *ast.Symbol) staticEvalResult {
-	if !e.trackCallEscapes || e.capturePoint != nil && initializer.End() > e.capturePoint.Pos() {
+	if e.escapeFacts == nil || e.escapeFacts.collecting || e.capturePoint != nil && initializer.End() > e.capturePoint.Pos() {
 		return staticEvalResult{}
-	}
-	e.ensureReferenceFlags()
-	if e.escapeFacts == nil || e.escapeFacts.collecting || e.HasSideEffect(initializer, false) {
-		return staticEvalResult{}
-	}
-	for parent := initializer.Parent; parent != nil && parent != executionRoot(initializer); parent = parent.Parent {
-		if ast.IsIterationStatement(parent, false) {
-			return staticEvalResult{}
-		}
 	}
 	if result, found := e.escapeFacts.captures[symbol]; found {
 		return result
 	}
-	if e.escapeFacts.capturing[symbol] {
+	if e.escapeFacts.capturing[symbol] || !canCaptureAt(initializer) || e.HasSideEffect(initializer, false) {
 		return staticEvalResult{}
 	}
 	e.escapeFacts.capturing[symbol] = true

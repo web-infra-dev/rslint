@@ -37,6 +37,8 @@ type StaticStringEvaluator struct {
 	evaluation             *staticEvaluationState
 	scratchEvaluation      staticEvaluationState
 	referenceFlagsComputed bool
+	probing                bool
+	needsReferenceScan     bool
 	referenceFlags         map[*ast.Symbol]staticReferenceFlags
 	storedReferences       map[*ast.Symbol][]staticReferenceTransfer
 	markedReferences       map[*ast.Node]staticReferenceFlags
@@ -878,11 +880,6 @@ func (staticEvaluator *StaticStringEvaluator) evalIdentifier(node *ast.Node) sta
 	if !ok || staticEvaluator.resolving[symbol] {
 		return staticEvalResult{}
 	}
-	aggregateInit := isAggregateLiteral(initializer)
-	if !isConst && (staticEvaluator.trackCallEscapes || aggregateInit) && staticEvaluator.hasWrites(symbol) {
-		return staticEvalResult{}
-	}
-
 	staticEvaluator.resolving[symbol] = true
 	defer delete(staticEvaluator.resolving, symbol)
 	if staticEvaluator.primitiveConstantsOnly {
@@ -892,18 +889,31 @@ func (staticEvaluator *StaticStringEvaluator) evalIdentifier(node *ast.Node) sta
 		}
 		return staticEvalResult{}
 	}
-	if aggregateInit && staticEvaluator.hasPropertyMutation(symbol) {
-		return staticEvalResult{}
-	}
-	if result := staticEvaluator.capturedInitializer(initializer, symbol); result.ok {
-		return result
+	aggregateInit := isAggregateLiteral(initializer)
+	if aggregateInit {
+		if !isConst && staticEvaluator.hasWrites(symbol) || staticEvaluator.hasPropertyMutation(symbol) {
+			return staticEvalResult{}
+		}
+		if result := staticEvaluator.capturedInitializer(initializer, symbol); result.ok {
+			return result
+		}
 	}
 	result := staticEvaluator.evalValue(initializer)
+	// A primitive read can predate a call that invalidated its source.
+	// Only retry at initialization if folding actually needed escape facts.
+	if !result.ok && !aggregateInit && staticEvaluator.escapeFacts != nil {
+		result = staticEvaluator.capturedInitializer(initializer, symbol)
+	}
 	if !result.ok {
 		return staticEvalResult{}
 	}
-	if !isConst && !staticEvaluator.trackCallEscapes && !aggregateInit && staticEvaluator.hasWrites(symbol) {
-		return staticEvalResult{}
+	if !isConst && !aggregateInit {
+		if !staticEvaluator.referenceFlagsComputed && staticEvaluator.evaluation != nil {
+			state := staticEvaluator.evaluation
+			state.pendingWrites = append(state.pendingWrites, symbol)
+		} else if staticEvaluator.hasWrites(symbol) {
+			return staticEvalResult{}
+		}
 	}
 	if staticValueIsAggregate(result.value) &&
 		!aggregateInit && staticEvaluator.hasPropertyMutation(symbol) {
@@ -960,6 +970,14 @@ func (staticEvaluator *StaticStringEvaluator) resolveIdentifierInitializerUnchec
 	declarationNode := symbol.Declarations()[0]
 	if declarationNode == nil || declarationNode.Kind != ast.KindVariableDeclaration {
 		return nil, nil, false, false
+	}
+	if staticEvaluator.typeChecker == nil && staticEvaluator.sourceFile != nil && ast.IsGlobalSourceFile(staticEvaluator.sourceFile.AsNode()) {
+		// The file binder cannot see namespace members contributed by other
+		// scripts. A member can shadow an otherwise visible outer variable.
+		ns := ast.FindAncestorKind(expr, ast.KindModuleDeclaration)
+		if ns != nil && symbol.Parent() != ns.Symbol() && !ast.IsNodeDescendantOf(declarationNode, ns) {
+			return nil, nil, false, false
+		}
 	}
 
 	declaration := declarationNode.AsVariableDeclaration()
@@ -1533,15 +1551,6 @@ func (staticEvaluator *StaticStringEvaluator) evalMemberAccess(node *ast.Node) s
 		return staticEvalResult{}
 	}
 
-	// A mutable index can require a whole-file write scan. If the receiver
-	// comes from a call, reject an unknown result before asking for the index.
-	if node.Kind == ast.KindElementAccessExpression && !staticEvaluator.referenceFlagsComputed {
-		if init, _, _, ok := staticEvaluator.resolveIdentifierInitializerUnchecked(objectNode); ok &&
-			ast.IsCallExpression(utils.SkipAssertionsAndParens(init)) && !staticEvaluator.evalValue(objectNode).ok {
-			return staticEvalResult{}
-		}
-	}
-
 	// An unknown index needs no receiver value. In particular, avoid
 	// materializing a whole array literal on every table[i] access.
 	key, ok := staticEvaluator.evalAccessExpressionKey(node)
@@ -1559,7 +1568,7 @@ func (staticEvaluator *StaticStringEvaluator) evalMemberAccess(node *ast.Node) s
 	}
 	object := staticEvaluator.evalValue(objectNode)
 	if !object.ok {
-		if staticEvaluator.trackCallEscapes {
+		if staticEvaluator.escapeFacts != nil {
 			return staticEvaluator.capturedOwnMember(objectNode, key)
 		}
 		return staticEvalResult{}
@@ -2429,22 +2438,31 @@ func (staticEvaluator *StaticStringEvaluator) hasPropertyMutation(symbol *ast.Sy
 		(staticEvaluator.typeChecker == nil && staticEvaluator.referenceResolver == nil) {
 		return true
 	}
-	flags := staticEvaluator.referenceFlagsFor(symbol)
-	if staticEvaluator.capturePoint != nil && staticEvaluator.escapeFacts != nil {
-		if staticEvaluator.escapeFacts.explicit[symbol] {
-			return flags&staticReferencePropertyMutation != 0
-		}
-		for site := range staticEvaluator.escapeFacts.sites[symbol] {
-			if executionRoot(site) != executionRoot(staticEvaluator.capturePoint) || site.End() <= staticEvaluator.capturePoint.Pos() {
-				return true
-			}
-		}
+	if staticEvaluator.referenceFlagsFor(symbol)&staticReferencePropertyMutation == 0 {
 		return false
 	}
-	return flags&staticReferencePropertyMutation != 0
+	point, facts := staticEvaluator.capturePoint, staticEvaluator.escapeFacts
+	if point == nil || facts == nil || facts.explicit[symbol] {
+		return true
+	}
+	// A captured outer binding can outlive a single function invocation.
+	root := executionRoot(point)
+	if executionRoot(symbol.Declarations()[0]) != root {
+		return true
+	}
+	for site := range facts.sites[symbol] {
+		if executionRoot(site) != root || site.End() <= point.End() {
+			return true
+		}
+	}
+	return false
 }
 
 func (staticEvaluator *StaticStringEvaluator) referenceFlagsFor(symbol *ast.Symbol) staticReferenceFlags {
+	if staticEvaluator.probing {
+		staticEvaluator.needsReferenceScan = true
+		return staticReferenceWrite | staticReferencePropertyMutation
+	}
 	staticEvaluator.ensureReferenceFlags()
 	return staticEvaluator.referenceFlags[symbol]
 }

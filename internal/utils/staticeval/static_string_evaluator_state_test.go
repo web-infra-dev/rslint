@@ -84,11 +84,25 @@ func TestStaticEvaluatorScratchStateReuseAndDeferredWrites(t *testing.T) {
 		const rObj = obj;
 		const rObjProp = obj.a;
 		const rPlain = plain;
+		const rConcat = plain + "!";
+		const rFixedIndex = arr[0];
+		letCounter++;
+		const rWrittenIndex = arr[letCounter];
 		const rDynLet = dynamicLet;
 		const rLetCounter = letCounter;
 		const rLetFlag = letFlag;
 		const rLetIndex = letList[letCounter];
 		const rDynamicIndex = arr[index + 1];
+		function walk(items: string[], obj: { items: string[] }) {
+			for (let i = 0; i < items.length; i++) {
+				const rParam = items[i];
+				const rCall = getList()[i];
+				const rNested = obj.items[i + 1];
+			}
+		}
+		let str = String("a");
+		str = "b";
+		const rDynamicString = str[index];
 		const rLetMethod = letList.slice(0);
 		const rConstArrSlice = arr.slice(0);
 		const rConstObjToString = obj.toString();
@@ -126,6 +140,10 @@ func TestStaticEvaluatorScratchStateReuseAndDeferredWrites(t *testing.T) {
 		"rLetFlag",
 		"rLetIndex",
 		"rDynamicIndex",
+		"rParam",
+		"rCall",
+		"rNested",
+		"rDynamicString",
 		"rLetMethod",
 		"rConstArrSlice",
 		"rConstObjToString",
@@ -142,6 +160,29 @@ func TestStaticEvaluatorScratchStateReuseAndDeferredWrites(t *testing.T) {
 	}
 	if evaluator.evaluation != nil {
 		t.Fatal("scratch evaluation must be cleared after Eval returns")
+	}
+
+	// A cheap probe must distinguish an unknown expression from an expression
+	// that needs a mutation scan. Its provisional values must not leak.
+	arguments := NewStaticStringEvaluatorWithCallEscapes(typeChecker, source, nil)
+	fixed := findVariableInitializer(t, source, "rFixedIndex")
+	if _, ok, deferred := arguments.TryEvalAtRead(fixed); ok || !deferred {
+		t.Fatal("a fixed table lookup needs reference facts")
+	}
+	if _, ok, deferred := arguments.TryEvalAtRead(findVariableInitializer(t, source, "rParam")); ok || deferred {
+		t.Fatal("an unknown receiver needs no reference facts")
+	}
+	if value, ok, deferred := arguments.TryEvalAtRead(findVariableInitializer(t, source, "rConcat")); !ok || deferred || value != "hello!" {
+		t.Fatal("a constant concatenation should fold immediately")
+	}
+	if arguments.referenceFlagsComputed {
+		t.Fatal("probing arguments must not scan the file")
+	}
+	if got, ok := arguments.EvalAtRead(fixed); !ok || got != "a" {
+		t.Fatalf("fixed index = (%q, %v), want a", got, ok)
+	}
+	if _, ok := arguments.EvalAtRead(findVariableInitializer(t, source, "rWrittenIndex")); ok {
+		t.Fatal("a reassigned index must not fold to its initializer")
 	}
 
 	// Verify positive and negative results across repeated calls sharing scratchEvaluation.
