@@ -2,20 +2,47 @@ package staticeval
 
 import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
 )
 
 func (staticEvaluator *StaticStringEvaluator) evalNumericBuiltinCall(node *ast.Node) staticEvalResult {
 	callee := node.AsCallExpression().Expression
-	if staticEvaluator.isBuiltinValue(callee, "parseInt", map[*ast.Symbol]bool{}) ||
-		staticEvaluator.isBuiltinMethodValue(callee, "Number", "parseInt", map[*ast.Symbol]bool{}) {
+	unwrapped := utils.SkipAssertionsAndParens(callee)
+	if unwrapped == nil {
+		return staticEvalResult{}
+	}
+	if ast.IsAccessExpression(unwrapped) {
+		if name, ok := utils.AccessExpressionStaticName(unwrapped); ok {
+			if name == "parseInt" {
+				if staticEvaluator.isBuiltinMethodValue(unwrapped, "Number", "parseInt", nil) {
+					arguments, ok := staticEvaluator.evalCallArguments(node)
+					if !ok {
+						return staticEvalResult{}
+					}
+					return staticParseInt(arguments)
+				}
+				return staticEvalResult{}
+			}
+			builtin, ok := ecmascript.LookupMathBuiltin(name)
+			if !ok {
+				return staticEvalResult{}
+			}
+			if !staticEvaluator.isBuiltinValue(utils.AccessExpressionObject(unwrapped), "Math", nil) {
+				return staticEvalResult{}
+			}
+			return staticEvaluator.evalMathBuiltinArguments(node, builtin)
+		}
+	}
+	if staticEvaluator.isBuiltinValue(unwrapped, "parseInt", nil) ||
+		staticEvaluator.isBuiltinMethodValue(unwrapped, "Number", "parseInt", nil) {
 		arguments, ok := staticEvaluator.evalCallArguments(node)
 		if !ok {
 			return staticEvalResult{}
 		}
 		return staticParseInt(arguments)
 	}
-	method, ok := staticEvaluator.builtinMethodName(callee, "Math", map[*ast.Symbol]bool{})
+	method, ok := staticEvaluator.builtinMethodName(unwrapped, "Math", nil)
 	if !ok {
 		return staticEvalResult{}
 	}
@@ -23,6 +50,10 @@ func (staticEvaluator *StaticStringEvaluator) evalNumericBuiltinCall(node *ast.N
 	if !ok {
 		return staticEvalResult{}
 	}
+	return staticEvaluator.evalMathBuiltinArguments(node, builtin)
+}
+
+func (staticEvaluator *StaticStringEvaluator) evalMathBuiltinArguments(node *ast.Node, builtin ecmascript.MathBuiltin) staticEvalResult {
 	arguments, ok := staticEvaluator.evalCallArguments(node)
 	if !ok {
 		return staticEvalResult{}

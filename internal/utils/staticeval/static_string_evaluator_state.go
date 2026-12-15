@@ -16,11 +16,26 @@ func (staticEvaluator *StaticStringEvaluator) evalValue(node *ast.Node) staticEv
 		return staticEvalResult{}
 	}
 	if staticEvaluator.evaluation == nil {
-		staticEvaluator.evaluation = &staticEvaluationState{
-			values:                map[*ast.Node]staticEvalResult{},
-			optionalShortCircuits: map[*ast.Node]bool{},
+		state := &staticEvaluator.scratchEvaluation
+		if state.values == nil {
+			state.values = make(map[*ast.Node]staticEvalResult)
 		}
-		defer func() { staticEvaluator.evaluation = nil }()
+		staticEvaluator.evaluation = state
+		defer func() {
+			if len(state.values) > 64 {
+				state.values = nil
+			} else {
+				clear(state.values)
+			}
+			if state.optionalShortCircuits != nil {
+				if len(state.optionalShortCircuits) > 64 {
+					state.optionalShortCircuits = nil
+				} else {
+					clear(state.optionalShortCircuits)
+				}
+			}
+			staticEvaluator.evaluation = nil
+		}()
 	}
 	if result, found := staticEvaluator.evaluation.values[node]; found {
 		return result

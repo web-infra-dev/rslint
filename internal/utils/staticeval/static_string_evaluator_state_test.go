@@ -56,3 +56,141 @@ func TestStaticReferenceScanCacheIsolation(t *testing.T) {
 		t.Fatal("mutation-scan values must not escape into ordinary evaluation")
 	}
 }
+
+func TestStaticEvaluatorScratchStateReuseAndDeferredWrites(t *testing.T) {
+	rootDir := fixtures.GetRootDir()
+	filePath := tspath.ResolvePath(rootDir.Dir, "file.ts")
+	code := `
+		declare function getVal(): string;
+		declare function getList(): string[];
+		const obj = { a: "ok" };
+		const arr = ["a", "b"];
+		const plain = "hello";
+		const aliasString = String;
+		const aliasParseInt = parseInt;
+		const aliasMathAbs = Math.abs;
+		const aliasSymbolFor = Symbol.for;
+		const maybeNull = null;
+		let dynamicLet = getVal();
+		let letCounter = 0;
+		let letFlag = false;
+		let letList = getList();
+		let writtenLet = "initial";
+		writtenLet = "changed";
+		let unwrittenLet = "stable";
+		let cycle: any = cycle + "x";
+
+		const rObj = obj;
+		const rObjProp = obj.a;
+		const rPlain = plain;
+		const rDynLet = dynamicLet;
+		const rLetCounter = letCounter;
+		const rLetFlag = letFlag;
+		const rLetIndex = letList[letCounter];
+		const rLetMethod = letList.slice(0);
+		const rConstArrSlice = arr.slice(0);
+		const rConstObjToString = obj.toString();
+		const rWrittenLet = writtenLet;
+		const rUnwrittenLet = unwrittenLet;
+		const rCycle = cycle;
+		const rOpt = maybeNull?.prop;
+		const rStrAlias = aliasString(123);
+		const rParseInt = String(aliasParseInt("42"));
+		const rMath = String(aliasMathAbs(-7));
+		const rSymKey = Symbol.keyFor(aliasSymbolFor("k"));
+		const rMathConst = String(Math.PI);
+		const rNonGlobalCall = getVal();
+		const rBitwiseChain = (letCounter | 1 | 2 | 4);
+		const rShortCircuitPlus = dynamicLet + writtenLet;
+	`
+	fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{filePath: code})
+	program, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", hostfs.CreateCompilerHost(rootDir.Dir, fs))
+	assert.NilError(t, err, "couldn't create program")
+	source := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath))
+	assert.Assert(t, source != nil)
+	typeChecker, done := program.GetTypeChecker(t.Context())
+	defer done()
+	evaluator := NewStaticStringEvaluatorWithSourceFile(typeChecker, source)
+
+	// Evaluating non-string / dynamic identifiers, let counters, dynamic element
+	// accesses, unrelated method calls, and short-circuiting binary ops must not
+	// trigger a full-file reference scan.
+	for _, name := range []string{
+		"rObj",
+		"rDynLet",
+		"rLetCounter",
+		"rLetFlag",
+		"rLetIndex",
+		"rLetMethod",
+		"rConstArrSlice",
+		"rConstObjToString",
+		"rNonGlobalCall",
+		"rBitwiseChain",
+		"rShortCircuitPlus",
+	} {
+		if _, ok := evaluator.Eval(findVariableInitializer(t, source, name)); ok {
+			t.Fatalf("%s should not evaluate to a string", name)
+		}
+	}
+	if evaluator.referenceFlagsComputed {
+		t.Fatal("non-foldable object/let/call/index/binary evaluations should not trigger computeReferenceFlags")
+	}
+	if evaluator.evaluation != nil {
+		t.Fatal("scratch evaluation must be cleared after Eval returns")
+	}
+
+	// Verify positive and negative results across repeated calls sharing scratchEvaluation.
+	wantStrings := map[string]string{
+		"rObjProp":      "ok",
+		"rPlain":        "hello",
+		"rUnwrittenLet": "stable",
+		"rStrAlias":     "123",
+		"rParseInt":     "42",
+		"rMath":         "7",
+		"rSymKey":       "k",
+		"rMathConst":    "3.141592653589793",
+	}
+	for name, want := range wantStrings {
+		got, ok := evaluator.Eval(findVariableInitializer(t, source, name))
+		if !ok || got != want {
+			t.Fatalf("%s: Eval() = (%q, %v), want (%q, true)", name, got, ok, want)
+		}
+	}
+	for _, name := range []string{"rWrittenLet", "rCycle", "rOpt"} {
+		if got, ok := evaluator.Eval(findVariableInitializer(t, source, name)); ok {
+			t.Fatalf("%s: Eval() = (%q, true), want (_, false)", name, got)
+		}
+	}
+	if evaluator.evaluation != nil {
+		t.Fatal("scratch evaluation must remain nil after repeated Eval calls")
+	}
+
+	// A typed-nil StaticReferenceResolver pointer must still allow TypeChecker
+	// fallback, matching callers that forward a nil *rule.RefStore directly.
+	var typedNilResolver *countingStaticReferenceResolver
+	typedNilEvaluator := NewStaticStringEvaluatorWithReferenceResolver(typeChecker, source, typedNilResolver)
+	if got, ok := typedNilEvaluator.Eval(findVariableInitializer(t, source, "rPlain")); !ok || got != "hello" {
+		t.Fatalf("typed-nil resolver Eval(rPlain) = (%q, %v), want (\"hello\", true)", got, ok)
+	}
+}
+
+func TestStaticEvaluatorCrossFileScriptConstWithRefStore(t *testing.T) {
+	rootDir := fixtures.GetRootDir()
+	fileA := tspath.ResolvePath(rootDir.Dir, "a.ts")
+	fileB := tspath.ResolvePath(rootDir.Dir, "b.ts")
+	fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{
+		fileA: `const SHARED_CONST = "from-a";`,
+		fileB: `const copied = SHARED_CONST;`,
+	})
+	program, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", hostfs.CreateCompilerHost(rootDir.Dir, fs))
+	assert.NilError(t, err, "couldn't create program")
+	sourceB := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(fileB))
+	assert.Assert(t, sourceB != nil)
+	typeChecker, done := program.GetTypeChecker(t.Context())
+	defer done()
+
+	evaluator := NewStaticStringEvaluatorWithReferenceResolver(typeChecker, sourceB, &countingStaticReferenceResolver{})
+	if got, ok := evaluator.Eval(findVariableInitializer(t, sourceB, "copied")); !ok || got != "from-a" {
+		t.Fatalf("cross-file script const Eval(copied) = (%q, %v), want (\"from-a\", true)", got, ok)
+	}
+}

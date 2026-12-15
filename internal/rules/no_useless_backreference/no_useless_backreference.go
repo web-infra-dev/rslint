@@ -12,6 +12,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/regexputil"
 	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval/rulectx"
 	"github.com/web-infra-dev/rslint/internal/utils/typeutil"
 )
 
@@ -53,7 +54,7 @@ var NoUselessBackreferenceRule = rule.Rule{
 		var eval *staticeval.StaticStringEvaluator
 		getEval := func() *staticeval.StaticStringEvaluator {
 			if eval == nil {
-				eval = staticeval.NewStaticStringEvaluatorWithSourceFile(ctx.TypeChecker, ctx.SourceFile)
+				eval = rulectx.For(ctx)
 			}
 			return eval
 		}
@@ -106,7 +107,11 @@ func handleRegExpConstructor(
 	getEval func() *staticeval.StaticStringEvaluator,
 	calleeCache *regExpCalleeCache,
 ) {
-	if args == nil || len(args.Nodes) == 0 {
+	if args == nil || len(args.Nodes) == 0 || callee == nil {
+		return
+	}
+	callee = ast.SkipParentheses(callee)
+	if !mayBeBuiltinRegExpCallee(callee) {
 		return
 	}
 	patternNode := ast.SkipParentheses(args.Nodes[0])
@@ -116,7 +121,6 @@ func handleRegExpConstructor(
 
 	flags := ""
 	var pattern string
-	patternReady := true
 	switch patternNode.Kind {
 	case ast.KindRegularExpressionLiteral:
 		pattern, flags = utils.ExtractRegexPatternAndFlags(patternNode.Text())
@@ -128,26 +132,21 @@ func handleRegExpConstructor(
 		if !mayEvaluateToRegexPattern(patternNode) {
 			return
 		}
-		patternReady = false
-	}
-
-	// Most calls with literal arguments are unrelated to RegExp. Reject them
-	// before asking the checker for the callee's flow-sensitive type.
-	if patternReady && !mayContainBackreference(pattern) {
-		return
-	}
-
-	callee = ast.SkipParentheses(callee)
-	if !isBuiltinRegExpCallee(ctx, callee, calleeCache) {
-		return
-	}
-
-	if !patternReady {
 		var patternOk bool
 		pattern, patternOk = getEval().Eval(patternNode)
 		if !patternOk {
 			return
 		}
+	}
+
+	// Reject patterns that cannot contain a backreference before resolving
+	// callee aliases or asking the checker for a flow-sensitive callee type.
+	if !mayContainBackreference(pattern) {
+		return
+	}
+
+	if !isBuiltinRegExpCallee(ctx, callee, calleeCache) {
+		return
 	}
 
 	if len(args.Nodes) >= 2 {
@@ -167,35 +166,36 @@ func handleRegExpConstructor(
 	checkRegex(ctx, callNode, pattern, rxFlags)
 }
 
+// mayBeBuiltinRegExpCallee reports whether callee has one of the syntactic
+// shapes accepted by isBuiltinRegExpCallee (an identifier, or a static
+// `.RegExp` / `["RegExp"]` access on an identifier). Keep this aligned with
+// isBuiltinRegExpCallee's outer syntactic checks so unrelated member calls
+// stay off the static evaluation path without rejecting valid RegExp forms.
+func mayBeBuiltinRegExpCallee(callee *ast.Node) bool {
+	if callee == nil {
+		return false
+	}
+	if callee.Kind == ast.KindIdentifier {
+		return true
+	}
+	if ast.IsAccessExpression(callee) {
+		property, ok := utils.AccessExpressionStaticName(callee)
+		if !ok || property != "RegExp" {
+			return false
+		}
+		object := utils.SkipAssertionsAndParens(utils.AccessExpressionObject(callee))
+		return object != nil && object.Kind == ast.KindIdentifier
+	}
+	return false
+}
+
 // mayEvaluateToRegexPattern is a conservative negative syntactic filter for
 // StaticStringEvaluator.Eval. Only expression forms whose values are
 // intrinsically non-string are rejected. Unknown and future syntax stays on the
 // normal checker/evaluator path so extending StaticStringEvaluator cannot turn
 // this optimization into a false negative.
 func mayEvaluateToRegexPattern(node *ast.Node) bool {
-	node = utils.SkipAssertionsAndParens(node)
-	if node == nil {
-		return false
-	}
-	switch node.Kind {
-	case ast.KindNumericLiteral,
-		ast.KindBigIntLiteral,
-		ast.KindTrueKeyword,
-		ast.KindFalseKeyword,
-		ast.KindNullKeyword,
-		ast.KindObjectLiteralExpression,
-		ast.KindArrayLiteralExpression,
-		ast.KindArrowFunction,
-		ast.KindFunctionExpression,
-		ast.KindClassExpression,
-		ast.KindPrefixUnaryExpression,
-		ast.KindPostfixUnaryExpression,
-		ast.KindDeleteExpression,
-		ast.KindVoidExpression:
-		return false
-	default:
-		return true
-	}
+	return staticeval.MayEvaluateToString(node)
 }
 
 func literalStringValue(node *ast.Node) (string, bool) {
