@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"fmt"
 	"slices"
-	"sort"
 	"strings"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -14,6 +13,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/referencetracker"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
 const (
@@ -42,8 +42,9 @@ var NewForBuiltinsRule = rule.Rule{
 
 		return rule.RuleListeners{
 			rule.ListenerOnExit(ast.KindEndOfFile): func(*ast.Node) {
+				reporter := builtinReporter{ctx: ctx}
 				for _, match := range matches {
-					reportBuiltinCall(ctx, match)
+					reporter.report(match)
 				}
 			},
 		}
@@ -186,7 +187,7 @@ var (
 			// Upstream ReferenceTracker iterates direct roots in Object.keys
 			// order and each root's references in source order, so members
 			// sharing a root (Intl.*, Temporal.*, WebAssembly.*) share one
-			// rootOrder and keep source arrival order via sort.SliceStable.
+			// rootOrder and keep source arrival order during the stable sort.
 			firstRootOrder := make(map[string]uint16, len(names))
 			for i, name := range names {
 				parts := strings.Split(name, ".")
@@ -270,7 +271,17 @@ func sourceMayUseBuiltin(sourceFile *ast.SourceFile) bool {
 }
 
 func collectBuiltinCalls(ctx rule.RuleContext) []builtinCallMatch {
-	tracker := referencetracker.New(ctx)
+	var matches []builtinCallMatch
+	walkBuiltinCalls(referencetracker.New(ctx), func(match builtinCallMatch) {
+		matches = append(matches, match)
+	})
+	if !slices.IsSortedFunc(matches, compareBuiltinCallMatch) {
+		slices.SortStableFunc(matches, compareBuiltinCallMatch)
+	}
+	return matches
+}
+
+func walkBuiltinCalls(tracker *referencetracker.Tracker, visit func(builtinCallMatch)) {
 	tracker.PreloadGlobals(preloadBuiltinNames...)
 
 	var activeGlobalObjects [len(referencetracker.GlobalObjectNames)]bool
@@ -282,8 +293,6 @@ func collectBuiltinCalls(ctx rule.RuleContext) []builtinCallMatch {
 		}
 	}
 
-	var matches []builtinCallMatch
-	matchesNeedSort := false
 	var currentSourceRank uint8
 	recordMatch := func(spec builtinSpec) func(*ast.Node) {
 		return func(node *ast.Node) {
@@ -293,18 +302,14 @@ func collectBuiltinCalls(ctx rule.RuleContext) []builtinCallMatch {
 				// global object, matching upstream GlobalReferenceTracker.
 				order = 0
 			}
-			next := builtinCallMatch{
+			visit(builtinCallMatch{
 				node:       node,
 				name:       spec.name,
 				kind:       spec.kind,
 				groupRank:  spec.groupRank,
 				sourceRank: currentSourceRank,
 				specOrder:  order,
-			}
-			if len(matches) > 0 && compareBuiltinCallMatch(matches[len(matches)-1], next) > 0 {
-				matchesNeedSort = true
-			}
-			matches = append(matches, next)
+			})
 		}
 	}
 
@@ -350,10 +355,6 @@ func collectBuiltinCalls(ctx rule.RuleContext) []builtinCallMatch {
 			addRoot(root)
 		}
 	}
-	if len(traces) == 0 {
-		return nil
-	}
-
 	for _, root := range activeDirectRoots {
 		tracker.TrackGlobal(root, traces[root])
 	}
@@ -366,27 +367,48 @@ func collectBuiltinCalls(ctx rule.RuleContext) []builtinCallMatch {
 			}
 		}
 	}
+}
 
-	if matchesNeedSort {
-		sort.SliceStable(matches, func(i, j int) bool {
-			return compareBuiltinCallMatch(matches[i], matches[j]) < 0
+type builtinReporter struct {
+	ctx    rule.RuleContext
+	stable map[*ast.Node]string
+}
+
+// Diagnostics follow possible aliases. Only look for definite callees when
+// the consumer requests an edit, sharing one replacement walk per file.
+func (r *builtinReporter) canReplace(node *ast.Node, name string) bool {
+	if r.stable == nil {
+		r.stable = make(map[*ast.Node]string)
+		walkBuiltinCalls(referencetracker.NewForReplacement(r.ctx), func(match builtinCallMatch) {
+			r.stable[match.node] = match.name
 		})
 	}
-	return matches
+	if r.stable[node] != name {
+		return false
+	}
+	if name != "Date" {
+		return true
+	}
+	// The Date edit replaces the whole callee with String(new Date()).
+	// A computed key can evaluate to "Date" and still have side effects.
+	const value = ast.SymbolFlagsValue | ast.SymbolFlagsAlias
+	return r.ctx.Refs.IsGlobalNameReference(node, "Date", value) &&
+		r.ctx.Refs.IsGlobalNameReference(node, "String", value) &&
+		!staticeval.NewStaticStringEvaluatorWithoutScope().HasSideEffect(node.Expression(), false)
 }
 
-func reportBuiltinCall(ctx rule.RuleContext, match builtinCallMatch) {
+func (r *builtinReporter) report(match builtinCallMatch) {
 	switch match.kind {
 	case builtinCallEnforceNew:
-		reportEnforceNew(ctx, match.node, match.name)
+		r.reportEnforceNew(match.node, match.name)
 	case builtinCallDisallowNew:
-		reportDisallowNew(ctx, match.node, match.name)
+		r.reportDisallowNew(match.node, match.name)
 	case builtinCallDisallowCallOrNew:
-		ctx.ReportRange(trimmedNodeRange(ctx.SourceFile, match.node), messageDisallowCallOrNew(match.name))
+		r.ctx.ReportRange(trimmedNodeRange(r.ctx.SourceFile, match.node), messageDisallowCallOrNew(match.name))
 	}
 }
 
-func reportEnforceNew(ctx rule.RuleContext, node *ast.Node, name string) {
+func (r *builtinReporter) reportEnforceNew(node *ast.Node, name string) {
 	call := node.AsCallExpression()
 	if call == nil {
 		return
@@ -403,32 +425,38 @@ func reportEnforceNew(ctx rule.RuleContext, node *ast.Node, name string) {
 	}
 
 	if name == "Date" {
-		reportDateCall(ctx, node, call)
+		r.reportDateCall(node, call)
 		return
 	}
 
-	nodeRange := trimmedNodeRange(ctx.SourceFile, node)
-	ctx.ReportRangeWithDeferredFixes(nodeRange, messageEnforce(name), func() []rule.RuleFix {
-		return []rule.RuleFix{enforceNewFix(ctx.SourceFile, nodeRange)}
+	nodeRange := trimmedNodeRange(r.ctx.SourceFile, node)
+	r.ctx.ReportRangeWithDeferredFixes(nodeRange, messageEnforce(name), func() []rule.RuleFix {
+		if !r.canReplace(node, name) {
+			return nil
+		}
+		return []rule.RuleFix{enforceNewFix(r.ctx.SourceFile, nodeRange)}
 	})
 }
 
-func reportDisallowNew(ctx rule.RuleContext, node *ast.Node, name string) {
+func (r *builtinReporter) reportDisallowNew(node *ast.Node, name string) {
 	newExpression := node.AsNewExpression()
 	if newExpression == nil {
 		return
 	}
 
 	message := messageDisallow(name)
-	nodeRange := trimmedNodeRange(ctx.SourceFile, node)
+	nodeRange := trimmedNodeRange(r.ctx.SourceFile, node)
 	if name == "String" || name == "Boolean" || name == "Number" {
-		ctx.ReportRange(nodeRange, message)
+		r.ctx.ReportRange(nodeRange, message)
 		return
 	}
 
-	ctx.ReportRangeWithDeferredFixes(nodeRange, message, func() []rule.RuleFix {
+	r.ctx.ReportRangeWithDeferredFixes(nodeRange, message, func() []rule.RuleFix {
+		if !r.canReplace(node, name) {
+			return nil
+		}
 		return unicornutil.NewExpressionToCallFixes(
-			ctx.SourceFile,
+			r.ctx.SourceFile,
 			node,
 			nodeRange,
 			newExpression,
@@ -438,22 +466,28 @@ func reportDisallowNew(ctx rule.RuleContext, node *ast.Node, name string) {
 	})
 }
 
-func reportDateCall(ctx rule.RuleContext, node *ast.Node, call *ast.CallExpression) {
+func (r *builtinReporter) reportDateCall(node *ast.Node, call *ast.CallExpression) {
 	message := rule.RuleMessage{Id: messageIDErrorDate, Description: messageDateDescription}
-	nodeRange := trimmedNodeRange(ctx.SourceFile, node)
+	nodeRange := trimmedNodeRange(r.ctx.SourceFile, node)
 
 	hasArguments := call.Arguments != nil && len(call.Arguments.Nodes) > 0
-	if !hasArguments && !utils.HasCommentInsideNode(ctx.SourceFile, node) {
-		ctx.ReportRangeWithDeferredFixes(nodeRange, message, func() []rule.RuleFix {
-			return []rule.RuleFix{dateFix(ctx.SourceFile, nodeRange)}
+	if !hasArguments && !utils.HasCommentInsideNode(r.ctx.SourceFile, node) {
+		r.ctx.ReportRangeWithDeferredFixes(nodeRange, message, func() []rule.RuleFix {
+			if !r.canReplace(node, "Date") {
+				return nil
+			}
+			return []rule.RuleFix{dateFix(r.ctx.SourceFile, nodeRange)}
 		})
 		return
 	}
 
-	ctx.ReportRangeWithDeferredSuggestions(nodeRange, message, func() []rule.RuleSuggestion {
+	r.ctx.ReportRangeWithDeferredSuggestions(nodeRange, message, func() []rule.RuleSuggestion {
+		if !r.canReplace(node, "Date") {
+			return nil
+		}
 		return []rule.RuleSuggestion{{
 			Message:  rule.RuleMessage{Id: messageIDSuggestionDate, Description: messageDateSuggestion},
-			FixesArr: []rule.RuleFix{dateFix(ctx.SourceFile, nodeRange)},
+			FixesArr: []rule.RuleFix{dateFix(r.ctx.SourceFile, nodeRange)},
 		}}
 	})
 }

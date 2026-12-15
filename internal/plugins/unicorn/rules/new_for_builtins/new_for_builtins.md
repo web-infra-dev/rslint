@@ -29,6 +29,14 @@ const now = String(new Date());
 const text = String("value");
 ```
 
+## Differences from upstream
+
+Rslint reports possible aliases but only offers edits for definite builtin
+references. For example, in `function make(factory = Array) { return factory(1); }`,
+the caller can supply an arrow function. Adding `new` would make that call throw.
+Rslint also leaves `(count++, Date)()` unchanged because replacing the whole
+call would remove the increment.
+
 ## Original Documentation
 
 - [eslint-plugin-unicorn: new-for-builtins](https://github.com/sindresorhus/eslint-plugin-unicorn/blob/v70.0.0/docs/rules/new-for-builtins.md)

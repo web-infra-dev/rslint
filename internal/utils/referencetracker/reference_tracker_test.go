@@ -77,8 +77,14 @@ func TestGlobalReferences(t *testing.T) {
 		{"block-nested instantiated namespace inside outer block let tracks inner only", `{ let foo: any; { namespace foo { export const x = 1; } foo = api; foo.fn(); } foo.fn(); }`, []string{"read: foo.fn", "call: foo.fn()"}},
 		{"block-nested namespace does not shadow outer global", `{ namespace api {} api.fn(); } api.fn();`, []string{"read: api.fn", "call: api.fn()"}},
 		{"namespace exported alias", `namespace ns { export const target = api; target.fn(); }`, []string{"read: target.fn", "call: target.fn()"}},
+		{"exported alias merged with a type-only namespace", `export const target = api; namespace target { export type T = string; } target.fn();`, []string{"read: target.fn", "call: target.fn()"}},
+		{"sibling type-only namespace leaves the outer alias visible", `const target = api; namespace N { export namespace target {} } namespace N { target.fn(); }`, []string{"read: target.fn", "call: target.fn()"}},
+		{"implicit arguments belong to the enclosing function", `function f() { arguments = api; (() => arguments.fn(1))(); function nested() { arguments.fn(2); } } function g() { arguments.fn(3); }`, []string{"read: arguments.fn", "call: arguments.fn(1)"}},
+		{"explicit arguments parameter has its own symbol", `function f(arguments = api) { function g() { arguments.fn(); } arguments.fn(); }`, []string{"read: arguments.fn", "call: arguments.fn()"}},
 		{"shorthand destructuring assignment does not duplicate", `let fn: any; ({fn} = api); fn();`, []string{"read: fn", "call: fn()"}},
 		{"converging paths retain duplicates", `const target = flag ? api : globalThis.api; target.fn();`, []string{"read: target.fn", "call: target.fn()", "read: target.fn", "call: target.fn()"}},
+		{"converging aliases retain duplicates", `const a = api; const b = flag ? a : a; b.fn();`, []string{"read: b.fn", "call: b.fn()", "read: b.fn", "call: b.fn()"}},
+		{"a cycle can reach a call from another entry", `let a = api, b = a; a = b; b = api; a.fn();`, []string{"read: a.fn", "call: a.fn()", "read: a.fn", "call: a.fn()"}},
 		{"cycle guard follows variable identity", `let target = api; let run = target.fn; target = run; target();`, []string{"read: target.fn"}},
 		{"aliases are flow insensitive", `let run = api.fn; run = other; run();`, []string{"read: api.fn", "call: run()"}},
 		{"transparent receiver", `const target = api as object; target!.fn();`, []string{"read: target!.fn", "call: target!.fn()"}},
@@ -101,6 +107,37 @@ func TestGlobalReferences(t *testing.T) {
 				t.Fatalf("events = %q, want %q", got, test.want)
 			}
 		})
+	}
+}
+
+type countingRefs struct {
+	*rule.RefStore
+	lookups int
+}
+
+func (r *countingRefs) References(symbol *ast.Symbol) []*ast.Node {
+	r.lookups++
+	return r.RefStore.References(symbol)
+}
+
+func TestConvergingAliasesWithoutEvents(t *testing.T) {
+	ctx := trackerContext(`const a = api; const b = flag ? a : a; const c = flag ? b : b; const d = flag ? c : c; d.other();`)
+	refs := &countingRefs{RefStore: ctx.Refs}
+	ctx.Refs = rule.WrapRefStore(refs)
+	tracker := New(ctx)
+	if got := collectEvents(ctx, tracker); len(got) != 0 {
+		t.Fatalf("unexpected events: %q", got)
+	}
+	if refs.lookups > 4 {
+		t.Errorf("looked up four aliases %d times", refs.lookups)
+	}
+	// The same binding can lead to a match with a different trace.
+	calls := 0
+	tracker.TrackGlobal("api", &Trace{Properties: map[string]*Trace{
+		"other": {Call: func(*ast.Node) { calls++ }},
+	}})
+	if calls != 8 {
+		t.Errorf("calls = %d, want 8", calls)
 	}
 }
 

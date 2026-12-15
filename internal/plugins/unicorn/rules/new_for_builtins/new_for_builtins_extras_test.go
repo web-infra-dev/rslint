@@ -181,29 +181,41 @@ func TestNewForBuiltinsExtras(t *testing.T) {
 				"\t\tSymbol('x'));",
 				"}",
 			)),
-			// ---- Parameter properties and defaults track builtin aliases ----
-			tsEnforceInvalid(
+			// Defaults and assignments can provide a different runtime callee.
+			enforceWithoutFix("function make(factory = Array) { return factory(1); } make(x => [x]);", "factory(1)", "Array"),
+			enforceWithoutFix("const make = flag ? Array : () => []; make();", "make()", "Array"),
+			enforceWithoutFix("let make = Array; make = other; make();", "make()", "Array"),
+			disallowNoFixInvalid("function f(C = Symbol) { new C(); }", "new C()", "Symbol"),
+			dateWithoutFix(`let count = 0; (count++, Date)();`),
+			dateWithoutFix(`let count = 0; globalThis[(count++, "Date")]();`),
+			dateWithoutFix(`function format(now = Date) { return now(); } format(() => "fixed");`),
+			dateWithoutFix(`function format(String) { return Date(); }`),
+			dateWithoutFix(`function format(Date) { return globalThis.Date(); }`),
+			dateFixInvalid("const now = Date; now();", "now()", "const now = Date; String(new Date());"),
+			tsEnforceInvalid(`export namespace N { export namespace Array { export type Item = string; } } export namespace N { export const xs = Array(3); }`, "Array(3)", "Array"),
+			tsEnforceInvalid(`export const make = RegExp; namespace make { export type Pattern = string; } make("x");`, `make("x")`, "RegExp"),
+			enforceWithoutFix(
 				"export class C { constructor(private a = Array) { a(); } }",
 				"a()",
 				"Array",
 			),
-			tsEnforceInvalid(
+			enforceWithoutFix(
 				"export class C { constructor(private readonly scope: typeof globalThis = globalThis) { scope.Array(); } }",
 				"scope.Array()",
 				"Array",
 			),
-			tsEnforceInvalid(
+			enforceWithoutFix(
 				"export function f(a = Array) { a(); }",
 				"a()",
 				"Array",
 			),
-			tsEnforceInvalid(
+			enforceWithoutFix(
 				"export {}; let a: any; a = Array; a();",
 				"a()",
 				"Array",
 			),
 			// ---- Non-instantiated namespace assignment tracks builtin aliases ----
-			tsEnforceInvalid(
+			enforceWithoutFix(
 				"/* global foo */ export {}; namespace foo {} foo = Array; foo();",
 				"foo()",
 				"Array",
@@ -235,7 +247,6 @@ func TestNewForBuiltinsExtras(t *testing.T) {
 			},
 			{
 				Code:     "export {}; let foo: any; { namespace foo { export const x = 1; } foo = Array; foo(1); } foo(2);",
-				Output:   []string{"export {}; let foo: any; { namespace foo { export const x = 1; } foo = Array; new foo(1); } foo(2);"},
 				FileName: "file.ts",
 				Errors: []rule_tester.InvalidTestCaseError{{
 					MessageId: "enforce",
@@ -302,7 +313,7 @@ func TestNewForBuiltinsExtras(t *testing.T) {
 				"A();",
 			), "A()", "Array"),
 			// ---- Dimension 4: destructuring aliases remain tracked with default values ----
-			enforceInvalid(lines(
+			enforceWithoutFix(lines(
 				"const {Array: A = function() {}} = globalThis;",
 				"A();",
 			), "A()", "Array"),
@@ -338,7 +349,7 @@ func TestNewForBuiltinsExtras(t *testing.T) {
 			aliasWithInnerShadowInvalid(),
 			disjointAliasPathsInvalid(),
 			// ---- Dimension 4: alias declarations after a use still match upstream scope tracing ----
-			enforceInvalid(lines(
+			enforceWithoutFix(lines(
 				"A();",
 				"const {Array: A} = globalThis;",
 			), "A()", "Array"),
@@ -551,6 +562,19 @@ func TestNewForBuiltinsGlobalAvailability(t *testing.T) {
 func invalidWithLanguageOptions(testCase rule_tester.InvalidTestCase, languageOptions rule.LanguageOptions) rule_tester.InvalidTestCase {
 	testCase.LanguageOptions = languageOptions
 	return testCase
+}
+
+func enforceWithoutFix(code, target, name string) rule_tester.InvalidTestCase {
+	testCase := tsEnforceInvalid(code, target, name)
+	testCase.Output = nil
+	return testCase
+}
+
+func dateWithoutFix(code string) rule_tester.InvalidTestCase {
+	return rule_tester.InvalidTestCase{
+		Code:   code,
+		Errors: []rule_tester.InvalidTestCaseError{{MessageId: "error-date"}},
+	}
 }
 
 func tsEnforceInvalid(code string, target string, name string) rule_tester.InvalidTestCase {

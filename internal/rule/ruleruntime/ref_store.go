@@ -416,7 +416,7 @@ func (s *RefStore) stepPastBarrier(
 				return nil, scope.Parent, true
 			}
 		}
-		if hiddenDecl := blockNestedNamespaceOutsideLocation(location, result, meaning, s.sourceFile); hiddenDecl != nil {
+		if hiddenDecl := hiddenNamespaceDeclaration(location, result, meaning, s.sourceFile); hiddenDecl != nil {
 			if scope := bindingScopeForDecl(hiddenDecl, result, name); scope != nil {
 				if fallback := s.scopeFallbackBinding(scope, location, name, meaning, result, allowCheckerExports); fallback != nil {
 					return fallback, nil, true
@@ -487,18 +487,9 @@ func isQualifiedNamespaceNameOnly(symbol *ast.Symbol) bool {
 	return true
 }
 
-// blockNestedNamespaceOutsideLocation reports whether symbol's match for
-// meaning at location comes solely from block-nested `namespace`/`module`
-// declarations or dotted namespace segments in sf that are not visible at
-// location (alongside any declarations that are invisible in this scope or do
-// not contribute to meaning, such as type-only `interface`/`type`/type
-// parameters or export-value local proxies). TypeScript's binder attaches
-// ModuleDeclaration symbols to the enclosing container (SourceFile, function,
-// or outer module) instead of the block, while ESLint's scope manager keeps a
-// block-nested namespace scoped to its lexical block and creates no variable
-// for dotted namespace segments. Returns one of the hidden namespace
-// declarations in sf when the symbol must be stepped over, or nil otherwise.
-func blockNestedNamespaceOutsideLocation(location *ast.Node, symbol *ast.Symbol, meaning ast.SymbolFlags, sf *ast.SourceFile) *ast.Node {
+// hiddenNamespaceDeclaration returns a declaration to step past when only
+// lexically hidden namespaces contribute to the requested meaning.
+func hiddenNamespaceDeclaration(location *ast.Node, symbol *ast.Symbol, meaning ast.SymbolFlags, sf *ast.SourceFile) *ast.Node {
 	if symbol == nil || symbol.Flags()&ast.SymbolFlagsModule == 0 || sf == nil {
 		return nil
 	}
@@ -531,10 +522,16 @@ func blockNestedNamespaceOutsideLocation(location *ast.Node, symbol *ast.Symbol,
 			}
 			continue
 		}
-		// An exported declaration's local proxy in container.Locals only carries
-		// SymbolFlagsExportValue for that declaration; its real value/type
-		// meaning lives on symbol.ExportSymbol() in module.Exports().
 		declMeaning := declarationMeaning(decl)
+		// Merged namespaces share type exports. An erased namespace creates
+		// a lexical shadow for calls only in the block that declares it.
+		if declMeaning == ast.SymbolFlagsNamespaceModule && meaning&ast.SymbolFlagsValue == ast.SymbolFlagsValue &&
+			decl.Parent.Kind == ast.KindModuleBlock && ast.GetSourceFileOfNode(decl) == sf && !nodeEnclosedBy(location, decl.Parent) {
+			hiddenDecl = decl
+			continue
+		}
+		// The actual value/type meaning of an exported declaration lives on
+		// the export symbol. Its local proxy carries only ExportValue.
 		if exportSym != nil && decl.LocalSymbol() == symbol {
 			declMeaning = ast.SymbolFlagsExportValue
 		}
@@ -716,7 +713,7 @@ func (s *RefStore) moduleScopeExportFallback(
 		if isQualifiedNamespaceNameOnly(exported) && symbolDeclaredOnlyInFile(exported, s.sourceFile) {
 			return nil
 		}
-		if blockNestedNamespaceOutsideLocation(location, exported, meaning, s.sourceFile) != nil {
+		if hiddenNamespaceDeclaration(location, exported, meaning, s.sourceFile) != nil {
 			return nil
 		}
 	}

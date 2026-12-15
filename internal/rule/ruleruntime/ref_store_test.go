@@ -2277,6 +2277,22 @@ function h() { { namespace arguments {} } return arguments; }`)
 		}
 	})
 
+	t.Run("type-only namespace exports shadow values only in their own declaration", func(t *testing.T) {
+		sf, refs := newBoundRefStore(t, "/sibling-ns.ts", core.ScriptKindTS, `
+export namespace N { export namespace Array { export type Item = string; } Array(); }
+export namespace N { Array(3); type T = Array.Item; }`)
+		ids := identifiers(sf.AsNode(), "Array")
+		if len(ids) != 4 {
+			t.Fatalf("expected 4 Array identifiers, got %d", len(ids))
+		}
+		if refs.IsGlobalReference(ids[1]) || !refs.IsGlobalReference(ids[2]) {
+			t.Error("only the sibling call should resolve to the global Array")
+		}
+		if refs.ResolveInFile(ids[3]) != ids[0].Parent.Symbol() {
+			t.Error("Array.Item should still resolve to the merged namespace export")
+		}
+	})
+
 	t.Run("same-file merged namespace export and export default survive block-nested namespace skip", func(t *testing.T) {
 		sourceFile, refs := newBoundRefStore(t, "/merged-ns-export.ts", core.ScriptKindTS, `namespace Options { export const Math = () => {}; }
 namespace Options { { namespace Math {} } Math(); }`)

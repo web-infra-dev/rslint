@@ -18,12 +18,6 @@ type Trace struct {
 	Read, Call, Construct func(*ast.Node)
 }
 
-func (trace *Trace) read(node *ast.Node) {
-	if trace.Read != nil {
-		trace.Read(node)
-	}
-}
-
 const maxSelectiveNameScans = 8
 
 // globalNameIndex selectively collects reference-position identifiers for only
@@ -210,29 +204,37 @@ func (idx *globalNameIndex) refsForName(name string) []*ast.Node {
 
 const bindingResolutionMeaning = ast.SymbolFlagsValue | ast.SymbolFlagsAlias | ast.SymbolFlagsNamespace
 
-// variableKey identifies a lexical variable binding. Ordinary bindings are
-// keyed by their binder symbol; block-nested namespaces (which TypeScript's
-// binder hoists or detaches on conflict) are keyed by (ownerBlock, name).
+// Most bindings have a unique symbol. Use the lexical owner for globals,
+// block namespaces and implicit arguments.
 type variableKey struct {
-	symbol     *ast.Symbol
-	ownerBlock *ast.Node
-	name       string
+	symbol *ast.Symbol
+	owner  *ast.Node
+	name   string
 }
 
-func (k variableKey) isValid() bool {
-	return k.symbol != nil || k.ownerBlock != nil
+type aliasTrace struct {
+	variableKey
+	trace *Trace
 }
 
 // Tracker follows flow-insensitive aliases and static properties. Active
-// variable stacks prevent cycles without suppressing reports from independent
-// paths. Only its read-only name index is shared with other rules in the file.
+// bindings prevent cycles without suppressing reports from independent paths.
+// Only the name index is shared with other rules in the file.
 type Tracker struct {
 	ctx               rule.RuleContext
 	names             *globalNameIndex
 	propertyEvaluator *staticeval.StaticStringEvaluator
 	variableStack     map[variableKey]bool
-	globalStack       map[string]bool
+	empty             map[aliasTrace]bool
+	events            int
 	stableOnly        bool
+}
+
+func (tracker *Tracker) emit(callback func(*ast.Node), node *ast.Node) {
+	if callback != nil {
+		tracker.events++
+		callback(node)
+	}
 }
 
 type referenceNamesKey struct{}
@@ -400,10 +402,10 @@ func (tracker *Tracker) TrackGlobal(name string, value *Trace) {
 	if first == nil {
 		return
 	}
-	value.read(first)
+	tracker.emit(value.Read, first)
 	tracker.TrackExpression(first, value)
 	for _, reference := range rest {
-		value.read(reference)
+		tracker.emit(value.Read, reference)
 		tracker.TrackExpression(reference, value)
 	}
 }
@@ -482,7 +484,7 @@ func (tracker *Tracker) TrackExpression(node *ast.Node, value *Trace) {
 			name, ok = utils.GetStaticPropertyName(property)
 		}
 		if next := value.Properties[name]; ok && next != nil {
-			next.read(parent)
+			tracker.emit(next.Read, parent)
 			tracker.TrackExpression(parent, next)
 		}
 		return
@@ -490,12 +492,12 @@ func (tracker *Tracker) TrackExpression(node *ast.Node, value *Trace) {
 
 	switch parent.Kind {
 	case ast.KindCallExpression:
-		if parent.AsCallExpression().Expression == node && value.Call != nil {
-			value.Call(parent)
+		if parent.AsCallExpression().Expression == node {
+			tracker.emit(value.Call, parent)
 		}
 	case ast.KindNewExpression:
-		if parent.AsNewExpression().Expression == node && value.Construct != nil {
-			value.Construct(parent)
+		if parent.AsNewExpression().Expression == node {
+			tracker.emit(value.Construct, parent)
 		}
 	case ast.KindBinaryExpression:
 		if tracker.stableOnly {
@@ -545,9 +547,10 @@ func (tracker *Tracker) TrackBinding(node *ast.Node, value *Trace) {
 			if propertyName == nil {
 				continue
 			}
-			if name, ok := tracker.staticPropertyName(propertyName); ok && value.Properties[name] != nil {
-				value.Properties[name].read(element)
-				tracker.TrackBinding(ast.GetTargetOfBindingOrAssignmentElement(element), value.Properties[name])
+			name, ok := tracker.staticPropertyName(propertyName)
+			if next := value.Properties[name]; ok && next != nil {
+				tracker.emit(next.Read, element)
+				tracker.TrackBinding(ast.GetTargetOfBindingOrAssignmentElement(element), next)
 			}
 		}
 	case ast.KindBinaryExpression:
@@ -560,24 +563,14 @@ func (tracker *Tracker) TrackBinding(node *ast.Node, value *Trace) {
 
 func (tracker *Tracker) trackIdentifier(identifier *ast.Node, value *Trace) {
 	key := tracker.resolveVariableKey(identifier, utils.IsDeclarationIdentifier(identifier))
-	if key.isValid() {
-		if tracker.stableOnly {
-			if key.ownerBlock != nil ||
-				key.symbol.Flags()&ast.SymbolFlagsValue == 0 ||
-				!tracker.isStableBinding(identifier, key.symbol) {
-				return
-			}
-		}
-		tracker.trackVariable(key, identifier.AsIdentifier().Text, value)
+	if key == (variableKey{}) {
 		return
 	}
-	if tracker.stableOnly {
+	if tracker.stableOnly && (key.symbol == nil || key.symbol.Flags()&ast.SymbolFlagsValue == 0 ||
+		!tracker.isStableBinding(identifier, key.symbol)) {
 		return
 	}
-	name := identifier.AsIdentifier().Text
-	if tracker.ctx.Globals.Access(name).IsDeclared() && tracker.isGlobalReference(identifier) {
-		tracker.trackGlobalVariable(name, value)
-	}
+	tracker.trackVariable(key, identifier.AsIdentifier().Text, value)
 }
 
 func (tracker *Tracker) resolveVariableKey(identifier *ast.Node, isDecl bool) variableKey {
@@ -597,30 +590,41 @@ func (tracker *Tracker) resolveVariableKey(identifier *ast.Node, isDecl bool) va
 	// neither fall through to outer value bindings nor get skipped on assignment.
 	symbol := tracker.ctx.Refs.ResolveInFileWithMeaning(identifier, bindingResolutionMeaning)
 	name := identifier.AsIdentifier().Text
+	// A type-only namespace can merge with the local proxy for an
+	// exported variable. Its reads are indexed under the exported value.
+	if symbol != nil && symbol.Flags()&ast.SymbolFlagsValue == 0 {
+		if exported := symbol.ExportSymbol(); exported != nil && exported.Flags()&ast.SymbolFlagsValue != 0 {
+			symbol = exported
+		}
+	}
+	if name == "arguments" && symbol != nil && len(symbol.Declarations()) == 0 {
+		return variableKey{owner: ast.GetThisContainer(identifier, false, false), name: name}
+	}
 	if tracker.names != nil {
 		tracker.names.ensureModuleDecls()
 		if blocks := tracker.names.blockNamespaces[name]; len(blocks) > 0 {
 			if nsBlock := innermostEnclosingBlock(blocks, identifier); nsBlock != nil {
 				bindingScope := symbolBindingScope(symbol, name)
 				if symbol == nil || bindingScope == nil || nodeStrictlyInside(nsBlock, bindingScope) {
-					return variableKey{ownerBlock: nsBlock, name: name}
+					return variableKey{owner: nsBlock, name: name}
 				}
 			}
 		}
 	}
-	if symbol == nil {
-		return variableKey{}
+	if symbol == nil && tracker.ctx.Globals.Access(name).IsDeclared() && tracker.isGlobalReference(identifier) {
+		return variableKey{owner: tracker.ctx.SourceFile.AsNode(), name: name}
 	}
 	return variableKey{symbol: symbol}
 }
 
 func (tracker *Tracker) isStableBinding(identifier *ast.Node, symbol *ast.Symbol) bool {
-	if len(symbol.Declarations()) != 1 {
-		return false
-	}
-	declaration := symbol.Declarations()[0]
-	if declaration.Name() != identifier {
-		return false
+	declaration := identifier.Parent
+	for _, other := range symbol.Declarations() {
+		// The binder can merge a nested namespace with the outer variable,
+		// even though the two bindings live in separate lexical scopes.
+		if other != declaration && utils.LexicalBlockOfNamespace(other) == nil {
+			return false
+		}
 	}
 	for declaration.Kind == ast.KindBindingElement {
 		if declaration.Initializer() != nil || declaration.Parent == nil || declaration.Parent.Parent == nil {
@@ -640,20 +644,28 @@ func (tracker *Tracker) isStableBinding(identifier *ast.Node, symbol *ast.Symbol
 }
 
 func (tracker *Tracker) trackVariable(key variableKey, name string, value *Trace) {
-	if !key.isValid() || (tracker.variableStack != nil && tracker.variableStack[key]) {
+	if tracker.variableStack[key] {
+		// A cycle cuts this path short. Its result depends on the active
+		// stack, so it cannot establish that a binding is unproductive.
+		tracker.events++
+		return
+	}
+	pair := aliasTrace{key, value}
+	if tracker.empty[pair] {
 		return
 	}
 	if tracker.variableStack == nil {
 		tracker.variableStack = make(map[variableKey]bool)
+		tracker.empty = make(map[aliasTrace]bool)
 	}
+	before := tracker.events
 	tracker.variableStack[key] = true
-	defer delete(tracker.variableStack, key)
 
 	// Non-instantiated namespaces lack SymbolFlagsValue (so RefStore.References
 	// does not index expression reads for them), and block-nested namespaces
 	// hoisted or detached by tsgo's binder are not cleanly indexed under one
 	// RefStore symbol. Fall back to the selective name index in both cases.
-	useRefStore := key.ownerBlock == nil &&
+	useRefStore := key.owner == nil &&
 		key.symbol.Flags()&(ast.SymbolFlagsValue|ast.SymbolFlagsAlias) != 0
 	var references []*ast.Node
 	if useRefStore {
@@ -677,6 +689,12 @@ func (tracker *Tracker) trackVariable(key variableKey, name string, value *Trace
 			continue
 		}
 		tracker.TrackExpression(reference, value)
+	}
+	delete(tracker.variableStack, key)
+	// Both arms of a conditional can lead to the same alias. Reuse only
+	// empty walks so each productive path still delivers its own callbacks.
+	if tracker.events == before {
+		tracker.empty[pair] = true
 	}
 }
 
@@ -729,22 +747,6 @@ func nodeStrictlyInside(inner *ast.Node, outer *ast.Node) bool {
 		return false
 	}
 	return nodeEnclosedBy(inner.Parent, outer)
-}
-
-func (tracker *Tracker) trackGlobalVariable(name string, value *Trace) {
-	if tracker.globalStack != nil && tracker.globalStack[name] {
-		return
-	}
-	if tracker.globalStack == nil {
-		tracker.globalStack = make(map[string]bool)
-	}
-	tracker.globalStack[name] = true
-	defer delete(tracker.globalStack, name)
-	for _, reference := range tracker.names.refsForName(name) {
-		if !ast.IsWriteOnlyAccess(reference) && tracker.isGlobalReference(reference) {
-			tracker.TrackExpression(reference, value)
-		}
-	}
 }
 
 func (tracker *Tracker) staticPropertyName(node *ast.Node) (string, bool) {
