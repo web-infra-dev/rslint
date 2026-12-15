@@ -19,7 +19,94 @@ const patterns = ["[👍]", "a"];
 RegExp(method[0]);
 patterns[method[0]]();
 RegExp(patterns[0]);`},
-	}, nil)
+		// Parameter property shadows the global RegExp binding inside the constructor.
+		{Code: `export class C { constructor(private RegExp: any) { new RegExp("[👍]"); } }`},
+		{Code: `export class C { constructor(private globalThis: any) { new globalThis.RegExp("[👍]"); } }`},
+	}, []rule_tester.InvalidTestCase{
+		// Non-instantiated namespace declarations create lexical variables in
+		// @typescript-eslint/scope-manager, so aliases assigned to them are tracked.
+		{
+			Code: `/* global foo */ export {}; namespace foo {} foo = RegExp; new foo("[👍]");`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "surrogatePairWithoutUFlag",
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: "suggestUnicodeFlag",
+					Output:    `/* global foo */ export {}; namespace foo {} foo = RegExp; new foo("[👍]", "u");`,
+				}},
+			}},
+		},
+		// Converging/multi-write aliases preserve upstream ReferenceTracker multiplicity.
+		{
+			Code: `let r = RegExp; r = RegExp; new r("[👍]");`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "surrogatePairWithoutUFlag",
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+						MessageId: "suggestUnicodeFlag",
+						Output:    `let r = RegExp; r = RegExp; new r("[👍]", "u");`,
+					}},
+				},
+				{
+					MessageId: "surrogatePairWithoutUFlag",
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+						MessageId: "suggestUnicodeFlag",
+						Output:    `let r = RegExp; r = RegExp; new r("[👍]", "u");`,
+					}},
+				},
+			},
+		},
+		{
+			Code: `let r = RegExp; r = RegExp; new r(/[👍]/, "");`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "surrogatePairWithoutUFlag",
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+						MessageId: "suggestUnicodeFlag",
+						Output:    `let r = RegExp; r = RegExp; new r(/[👍]/, "u");`,
+					}},
+				},
+				{
+					MessageId: "surrogatePairWithoutUFlag",
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+						MessageId: "suggestUnicodeFlag",
+						Output:    `let r = RegExp; r = RegExp; new r(/[👍]/, "u");`,
+					}},
+				},
+			},
+		},
+		// Single-argument regex literal delegates to the literal listener (1 report).
+		{
+			Code: `let r = RegExp; r = RegExp; new r(/[👍]/);`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "surrogatePairWithoutUFlag",
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: "suggestUnicodeFlag",
+					Output:    `let r = RegExp; r = RegExp; new r(/[👍]/u);`,
+				}},
+			}},
+		},
+		// Parameter property defaults resolve to the constructor's local parameter symbol.
+		{
+			Code: `export class C { constructor(private r = RegExp) { new r("[👍]"); } }`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "surrogatePairWithoutUFlag",
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: "suggestUnicodeFlag",
+					Output:    `export class C { constructor(private r = RegExp) { new r("[👍]", "u"); } }`,
+				}},
+			}},
+		},
+		{
+			Code: `export class C { constructor(private readonly scope: typeof globalThis = globalThis) { new scope.RegExp("[👍]"); } }`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "surrogatePairWithoutUFlag",
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: "suggestUnicodeFlag",
+					Output:    `export class C { constructor(private readonly scope: typeof globalThis = globalThis) { new scope.RegExp("[👍]", "u"); } }`,
+				}},
+			}},
+		},
+	})
 }
 
 func TestSourceMayUseDeclaredRegExp(t *testing.T) {

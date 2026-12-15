@@ -58,6 +58,26 @@ func TestGlobalReferences(t *testing.T) {
 		{"assignment default", `let run; ({fn: run = fallback} = api); run();`, []string{"read: fn: run = fallback", "call: run()"}},
 		{"parameter default", `function f(target = api) { target.fn(); }`, []string{"read: target.fn", "call: target.fn()"}},
 		{"parameter property default", `class C { constructor(private target = api) { target.fn(); this.target.fn(); } }`, []string{"read: target.fn", "call: target.fn()"}},
+		{"chained parameter property defaults", `class C { constructor(public a = api, private b = a) { b.fn(); } }`, []string{"read: b.fn", "call: b.fn()"}},
+		{"parameter property shadows global", `class C { constructor(private api: any) { api.fn(); } }`, nil},
+		{"non-instantiated namespace assignment tracks aliases", `namespace foo {} foo = api; foo.fn();`, []string{"read: foo.fn", "call: foo.fn()"}},
+		{"non-instantiated namespace cycle terminates", `namespace foo {} foo = api; foo = foo; foo.fn();`, []string{"read: foo.fn", "call: foo.fn()"}},
+		{"non-instantiated namespace respects inner shadow", `namespace foo {} foo = api; function f() { const foo = { fn() {} }; foo.fn(); } foo.fn();`, []string{"read: foo.fn", "call: foo.fn()"}},
+		{"block-nested non-instantiated namespace stays scoped to block", `{ namespace foo {} foo = api; foo.fn(); } foo.fn();`, []string{"read: foo.fn", "call: foo.fn()"}},
+		{"inner non-instantiated namespace assignment does not leak to outer let", `let foo: any; function f() { namespace foo {} foo = api; } foo.fn();`, nil},
+		{"outer value alias does not leak past inner non-instantiated namespace", `const foo = api; function f() { namespace foo {} foo.fn(); }`, nil},
+		{"sibling block-nested namespaces stay isolated", `{ namespace foo {} foo = api; } { namespace foo {} foo.fn(); }`, nil},
+		{"sibling block-nested instantiated namespaces stay isolated", `{ namespace foo { export const x = 1; } foo = api; } { namespace foo { export const y = 1; } foo.fn(); }`, nil},
+		{"nested block-nested namespace shadows outer block namespace", `{ namespace foo {} foo = api; { namespace foo {} foo.fn(); } foo.fn(); }`, []string{"read: foo.fn", "call: foo.fn()"}},
+		{"container let merged with block-nested namespace stays isolated", `let foo = api; { namespace foo {} foo.fn(); } foo.fn();`, []string{"read: foo.fn", "call: foo.fn()"}},
+		{"container let with detached instantiated block-nested namespace stays isolated", `let foo = api; { namespace foo { export const x = 1; } foo.fn(); } foo.fn();`, []string{"read: foo.fn", "call: foo.fn()"}},
+		{"detached instantiated block-nested namespace assignment stays inside block", `let foo: any; { namespace foo { export const x = 1; } foo = api; foo.fn(); } foo.fn();`, []string{"read: foo.fn", "call: foo.fn()"}},
+		{"distinct block-nested namespaces in the same block do not collide", `{ namespace foo {} namespace bar {} foo = api; bar.fn(); foo.fn(); }`, []string{"read: foo.fn", "call: foo.fn()"}},
+		{"block-nested namespace shadows outer block const", `{ const foo = api; { namespace foo {} foo.fn(); } foo.fn(); }`, []string{"read: foo.fn", "call: foo.fn()"}},
+		{"block-nested instantiated namespace inside outer block let tracks inner only", `{ let foo: any; { namespace foo { export const x = 1; } foo = api; foo.fn(); } foo.fn(); }`, []string{"read: foo.fn", "call: foo.fn()"}},
+		{"block-nested namespace does not shadow outer global", `{ namespace api {} api.fn(); } api.fn();`, []string{"read: api.fn", "call: api.fn()"}},
+		{"namespace exported alias", `namespace ns { export const target = api; target.fn(); }`, []string{"read: target.fn", "call: target.fn()"}},
+		{"shorthand destructuring assignment does not duplicate", `let fn: any; ({fn} = api); fn();`, []string{"read: fn", "call: fn()"}},
 		{"converging paths retain duplicates", `const target = flag ? api : globalThis.api; target.fn();`, []string{"read: target.fn", "call: target.fn()", "read: target.fn", "call: target.fn()"}},
 		{"cycle guard follows variable identity", `let target = api; let run = target.fn; target = run; target();`, []string{"read: target.fn"}},
 		{"aliases are flow insensitive", `let run = api.fn; run = other; run();`, []string{"read: api.fn", "call: run()"}},
@@ -123,6 +143,120 @@ func TestContextWithoutReferences(t *testing.T) {
 	if got := collectEvents(ctx, New(ctx)); !reflect.DeepEqual(got, want) {
 		t.Fatalf("events = %q, want %q", got, want)
 	}
+}
+
+func TestSourceMayUseGlobal(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		code string
+		want bool
+	}{
+		{"absent root", `const x = other();`, false},
+		{"direct root", `api.fn();`, true},
+		{"escaped root", `\u0061pi.fn();`, true},
+		{"global object root", `globalThis["api"].fn();`, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if got := SourceMayUseGlobal(trackerContext(test.code), "api"); got != test.want {
+				t.Fatalf("SourceMayUseGlobal() = %v, want %v", got, test.want)
+			}
+		})
+	}
+}
+
+func TestGlobalThisDirectAndGlobalObject(t *testing.T) {
+	ctx := trackerContext(`globalThis(); globalThis.globalThis(); globalThis.globalThis.fn();`)
+	var calls []string
+	record := func(label string) func(*ast.Node) {
+		return func(node *ast.Node) {
+			calls = append(calls, label+": "+utils.TrimmedNodeText(ctx.SourceFile, node))
+		}
+	}
+	New(ctx).TrackGlobals(map[string]*Trace{
+		"globalThis": {Call: record("globalThis")},
+		"fn":         {Call: record("fn")},
+	})
+	want := []string{
+		"globalThis: globalThis()",
+		"globalThis: globalThis.globalThis()",
+	}
+	if !reflect.DeepEqual(calls, want) {
+		t.Fatalf("calls = %q, want %q", calls, want)
+	}
+}
+
+func TestSelectiveGlobalIndexAndPreload(t *testing.T) {
+	t.Run("selective scan indexes only queried names and caches misses", func(t *testing.T) {
+		ctx := trackerContext(`const a = 1; const b = "api"; const c = other.api; window.location;`)
+		ctx.Globals = rule.NewGlobals(ctx.LanguageOptions, rule.GlobalsInit{}, map[string]utils.GlobalAccess{
+			"api":    utils.GlobalAccessReadonly,
+			"window": utils.GlobalAccessReadonly,
+		}, nil, nil)
+		tracker := New(ctx)
+		tracker.PreloadGlobals("api", "window")
+		if tracker.names.scans != 1 {
+			t.Fatalf("PreloadGlobals scans = %d, want 1", tracker.names.scans)
+		}
+		if tracker.HasGlobalReferenceCandidates("api") {
+			t.Fatal("string literal and property access must not yield reference candidates for api")
+		}
+		if tracker.names.scans != 1 {
+			t.Fatalf("cached miss triggered extra scan: scans = %d", tracker.names.scans)
+		}
+		if !tracker.HasGlobalReferenceCandidates("window") {
+			t.Fatal("window.location should have a reference candidate for window")
+		}
+		if tracker.HasGlobalObjectCandidate("window", map[string]bool{"api": true}) {
+			t.Fatal("window.location should not count as a global-object candidate for watched property api")
+		}
+		if !tracker.HasGlobalObjectCandidate("window", map[string]bool{"location": true}) {
+			t.Fatal("window.location should count as a global-object candidate when location is watched")
+		}
+	})
+
+	t.Run("exceeding selective scan threshold falls back to one full index pass", func(t *testing.T) {
+		ctx := trackerContext(`g0(); g1(); g2(); g3(); g4(); g5(); g6(); g7(); g8(); g9();`)
+		globals := map[string]utils.GlobalAccess{}
+		for i := range 10 {
+			globals["g"+string(rune('0'+i))] = utils.GlobalAccessReadonly
+		}
+		ctx.Globals = rule.NewGlobals(ctx.LanguageOptions, rule.GlobalsInit{}, globals, nil, nil)
+		tracker := New(ctx)
+		var calls []string
+		for i := range 10 {
+			name := "g" + string(rune('0'+i))
+			tracker.TrackGlobal(name, &Trace{
+				Call: func(node *ast.Node) {
+					calls = append(calls, utils.TrimmedNodeText(ctx.SourceFile, node))
+				},
+			})
+		}
+		if !tracker.names.allIndexed {
+			t.Fatal("expected fallback to full index after exceeding selective scan limit")
+		}
+		if tracker.names.scans != maxSelectiveNameScans {
+			t.Fatalf("selective scans = %d, want %d", tracker.names.scans, maxSelectiveNameScans)
+		}
+		want := []string{"g0()", "g1()", "g2()", "g3()", "g4()", "g5()", "g6()", "g7()", "g8()", "g9()"}
+		if !reflect.DeepEqual(calls, want) {
+			t.Fatalf("calls = %q, want %q", calls, want)
+		}
+	})
+
+	t.Run("heritage qualified name is not ignored when parent has no Read callback", func(t *testing.T) {
+		ctx := trackerContext(`interface I extends api.fn {}`)
+		var reads []string
+		New(ctx).TrackGlobal("api", &Trace{
+			Properties: map[string]*Trace{
+				"fn": {Read: func(node *ast.Node) {
+					reads = append(reads, utils.TrimmedNodeText(ctx.SourceFile, node))
+				}},
+			},
+		})
+		if !reflect.DeepEqual(reads, []string{"api.fn"}) {
+			t.Fatalf("reads = %q, want [api.fn]", reads)
+		}
+	})
 }
 
 func TestReplacementReferences(t *testing.T) {

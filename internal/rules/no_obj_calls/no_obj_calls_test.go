@@ -52,8 +52,23 @@ func TestNoObjCallsRule(t *testing.T) {
 			{Code: `globalThis[name]();`},
 			{Code: `let value; [value] = [JSON]; value();`},
 			{Code: `const { ...value } = globalThis; value();`},
-			{Code: `const root = globalThis; root();`},
 			{Code: `let value = (JSON, fallback); value();`},
+			{Code: `var g = globalThis; g.foo();`},
+			{Code: `globalThis.globalThis.Math();`},
+			{Code: `function f(globalThis: any) { globalThis(); }`},
+			{Code: `globalThis();`, Globals: map[string]any{"globalThis": "off"}},
+			// Parameter properties initialized to watched globals / global objects
+			// must resolve to the constructor parameter symbol without crashing, and
+			// parameter properties named after watched globals shadow them locally.
+			{Code: `export class Observer { constructor(private readonly scope: typeof globalThis = globalThis) {} }`},
+			{Code: `export class Observer { constructor(private readonly scope: typeof globalThis = globalThis) { this.scope(); this.scope.Math(); } }`},
+			{Code: `export class Observer { constructor(public m = Math) {} }`},
+			{Code: `export class Observer { constructor(private Math: () => void) { Math(); } }`},
+			{Code: `export class Observer { constructor(private globalThis: any) { globalThis(); globalThis.Math(); } }`},
+			// Script-mode top-level type-only declarations shadow global bindings,
+			// matching ESLint's global Program scope behavior.
+			{Code: `interface Math {} Math();`, LanguageOptions: rule.LanguageOptions{SourceType: "script"}},
+			{Code: `type JSON = {}; JSON();`, LanguageOptions: rule.LanguageOptions{SourceType: "script"}},
 			// Cycles which have no tracked source must terminate silently.
 			{Code: `let a = b; let b = a; a();`},
 			// A closer lexical binding must not inherit an outer alias.
@@ -70,6 +85,10 @@ func TestNoObjCallsRule(t *testing.T) {
 			// ReferenceTracker.
 			{Code: `const obj = { foo: JSON }; obj.foo();`},
 			{Code: `namespace ns { export const foo = JSON; } ns.foo();`},
+			// Inner non-instantiated/block-nested namespaces must not leak aliases across scopes.
+			{Code: `export {}; let foo: any; function f() { namespace foo {} foo = Math; } foo();`},
+			{Code: `export {}; const foo = Math; function f() { namespace foo {} foo(); }`},
+			{Code: `export {}; { namespace foo {} foo = Math; } { namespace foo {} foo(); }`},
 		},
 		// Invalid cases
 		[]rule_tester.InvalidTestCase{
@@ -552,11 +571,125 @@ func TestNoObjCallsRule(t *testing.T) {
 					{MessageId: "unexpectedCall"},
 				},
 			},
-			// Global-object aliases retain the global object's trace-map shape.
+			// Global-object aliases retain the global object's trace-map shape,
+			// and globalThis itself is non-callable (ESLint >= v10.13.0).
 			{
 				Code: `const root = globalThis; root.Math();`,
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "unexpectedCall"},
+				},
+			},
+			{
+				Code: `globalThis();`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedCall", Message: "'globalThis' is not a function.", Line: 1, Column: 1},
+				},
+			},
+			{
+				Code: `new globalThis();`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedCall", Message: "'globalThis' is not a function.", Line: 1, Column: 1},
+				},
+			},
+			{
+				Code: `new globalThis;`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedCall", Message: "'globalThis' is not a function.", Line: 1, Column: 1},
+				},
+			},
+			{
+				Code: `globalThis?.();`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedCall", Message: "'globalThis' is not a function.", Line: 1, Column: 1},
+				},
+			},
+			{
+				Code: `const root = globalThis; root();`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedRefCall", Message: "'root' is reference to 'globalThis', which is not a function.", Line: 1, Column: 26},
+				},
+			},
+			{
+				Code: `const root = globalThis; new root();`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedRefCall", Message: "'root' is reference to 'globalThis', which is not a function.", Line: 1, Column: 26},
+				},
+			},
+			{
+				Code: `globalThis.globalThis();`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedCall", Message: "'globalThis' is not a function.", Line: 1, Column: 1},
+				},
+			},
+			{
+				Code: `globalThis["globalThis"]();`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedCall", Message: "'globalThis' is not a function.", Line: 1, Column: 1},
+				},
+			},
+			{
+				Code:    `window.globalThis();`,
+				Globals: map[string]any{"window": "readonly", "globalThis": "off"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedCall", Message: "'globalThis' is not a function.", Line: 1, Column: 1},
+				},
+			},
+			{
+				Code: `const { globalThis: g } = globalThis; g();`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedRefCall", Message: "'g' is reference to 'globalThis', which is not a function."},
+				},
+			},
+			{
+				Code: `Math = globalThis; Math();`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedRefCall", Message: "'Math' is reference to 'globalThis', which is not a function."},
+				},
+			},
+			// Parameter properties default-initialized to watched globals track
+			// references to the constructor parameter inside the constructor body.
+			{
+				Code: `export class Observer { constructor(private readonly scope: typeof globalThis = globalThis) { scope.Math(); } }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedCall", Message: "'Math' is not a function."},
+				},
+			},
+			{
+				Code: `export class Observer { constructor(private readonly scope: typeof globalThis = globalThis) { scope(); } }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedRefCall", Message: "'scope' is reference to 'globalThis', which is not a function."},
+				},
+			},
+			{
+				Code: `export class Observer { constructor(private m = Math) { m(); } }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedRefCall", Message: "'m' is reference to 'Math', which is not a function."},
+				},
+			},
+			{
+				Code: `export class Observer { constructor(readonly m = globalThis.Math) { m(); } }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedRefCall", Message: "'m' is reference to 'Math', which is not a function."},
+				},
+			},
+			{
+				Code: `export class Observer { constructor(public a = Math, private b = a) { b(); } }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedRefCall", Message: "'b' is reference to 'Math', which is not a function."},
+				},
+			},
+			// Block-nested namespaces stay scoped to their block.
+			{
+				Code: `{ namespace Math {} Math(); } Math();`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedCall", Line: 1, Column: 31},
+				},
+			},
+			// Exported variable inside a namespace still tracks local calls.
+			{
+				Code: `namespace ns { export const alias = Math; alias(); }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedRefCall", Message: "'alias' is reference to 'Math', which is not a function."},
 				},
 			},
 			{
@@ -569,6 +702,107 @@ func TestNoObjCallsRule(t *testing.T) {
 				Code: `Math.member = replacement; Math();`,
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "unexpectedCall"},
+				},
+			},
+			// Non-instantiated namespace declarations create lexical variables in
+			// @typescript-eslint/scope-manager, so aliases assigned to them are tracked.
+			{
+				Code: `export {}; namespace foo {} foo = Math; foo();`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedRefCall", Message: "'foo' is reference to 'Math', which is not a function.", Line: 1, Column: 41},
+				},
+			},
+			{
+				Code: `export {}; namespace foo { export type T = 1; } foo = globalThis; foo.Math();`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedCall", Message: "'Math' is not a function.", Line: 1, Column: 67},
+				},
+			},
+			{
+				Code: `export {}; declare namespace foo {} foo = Math; foo();`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedRefCall", Message: "'foo' is reference to 'Math', which is not a function.", Line: 1, Column: 49},
+				},
+			},
+			{
+				Code: `export {}; namespace foo {} ({ Math: foo } = globalThis); foo();`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedRefCall", Message: "'foo' is reference to 'Math', which is not a function.", Line: 1, Column: 59},
+				},
+			},
+			{
+				Code: `/* global foo */ export {}; namespace foo {} foo = Math; foo();`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedRefCall", Message: "'foo' is reference to 'Math', which is not a function.", Line: 1, Column: 58},
+				},
+			},
+			{
+				Code: `export {}; { namespace foo {} foo = Math; foo(); } foo();`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedRefCall", Message: "'foo' is reference to 'Math', which is not a function.", Line: 1, Column: 43},
+				},
+			},
+			// Block-nested namespaces keep sibling/nested/container aliases isolated.
+			{
+				Code: `export {}; { namespace foo {} foo = Math; foo(); } { namespace foo {} foo(); }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedRefCall", Line: 1, Column: 43},
+				},
+			},
+			{
+				Code: `export {}; let foo = Math; { namespace foo {} foo(); } foo();`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedRefCall", Line: 1, Column: 56},
+				},
+			},
+			{
+				Code: `export {}; let foo = Math; { namespace foo { export const x = 1; } foo(); } foo();`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedRefCall", Line: 1, Column: 77},
+				},
+			},
+			{
+				Code: `export {}; let foo: any; { namespace foo { export const x = 1; } foo = Math; foo(); } foo();`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedRefCall", Line: 1, Column: 78},
+				},
+			},
+			{
+				Code: `export {}; function f(foo = Math) { { namespace foo { export const x = 1; } foo(); } foo(); }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedRefCall", Line: 1, Column: 86},
+				},
+			},
+			{
+				Code: `export {}; { const foo = Math; { namespace foo {} foo(); } foo(); }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedRefCall", Line: 1, Column: 60},
+				},
+			},
+			{
+				Code: `export class C { constructor(private foo = Math) { { namespace foo {} foo(); } foo(); } }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedRefCall", Line: 1, Column: 80},
+				},
+			},
+			// Exported declarations merged with block-nested instantiated namespaces still track.
+			{
+				Code: `export const foo = Math; { namespace foo { export const x = 1; } } foo();`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedRefCall", Line: 1, Column: 68},
+				},
+			},
+			{
+				Code: `namespace ns { export const foo = Math; { namespace foo { export const x = 1; } } foo(); }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedRefCall", Line: 1, Column: 83},
+				},
+			},
+			// Dotted namespace merged with type-only declaration does not shadow global Math.
+			{
+				Code: `export {}; interface Math {} namespace Math.Sub {} Math();`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedCall", Line: 1, Column: 52},
 				},
 			},
 		},
@@ -590,6 +824,10 @@ func TestNoObjCallsECMAVersion(t *testing.T) {
 				Code:            `globalThis.Math();`,
 				LanguageOptions: rule.LanguageOptions{ECMAVersion: 2019},
 			},
+			{
+				Code:            `globalThis();`,
+				LanguageOptions: rule.LanguageOptions{ECMAVersion: 2019},
+			},
 		},
 		[]rule_tester.InvalidTestCase{
 			{
@@ -604,6 +842,21 @@ func TestNoObjCallsECMAVersion(t *testing.T) {
 				LanguageOptions: rule.LanguageOptions{ECMAVersion: 2020},
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "unexpectedCall", Line: 1, Column: 1},
+				},
+			},
+			{
+				Code:            `globalThis();`,
+				LanguageOptions: rule.LanguageOptions{ECMAVersion: 2020},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedCall", Message: "'globalThis' is not a function.", Line: 1, Column: 1},
+				},
+			},
+			{
+				Code:            `globalThis();`,
+				LanguageOptions: rule.LanguageOptions{ECMAVersion: 2019},
+				Globals:         map[string]any{"globalThis": "readonly"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedCall", Message: "'globalThis' is not a function.", Line: 1, Column: 1},
 				},
 			},
 		},

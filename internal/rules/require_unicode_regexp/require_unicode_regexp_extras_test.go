@@ -74,8 +74,97 @@ RegExp("a", flags[0]);`},
 			// ReferenceTracker drops a global root after any write to that
 			// binding, so a reassigned RegExp must not be treated as the builtin.
 			{Code: "RegExp = custom; RegExp('foo')"},
+			// Parameter properties shadow globals inside the constructor body.
+			{Code: "export class C { constructor(private RegExp: any) { new RegExp('foo'); } }"},
+			{Code: "export class C { constructor(private globalThis: any) { new globalThis.RegExp('foo'); } }"},
 		},
 		[]rule_tester.InvalidTestCase{
+			// Non-instantiated namespace declarations create lexical variables in
+			// @typescript-eslint/scope-manager, so aliases assigned to them are tracked.
+			{
+				Code: "/* global foo */ export {}; namespace foo {} foo = RegExp; new foo('foo');",
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId:   "requireUFlag",
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{MessageId: "addUFlag", Output: `/* global foo */ export {}; namespace foo {} foo = RegExp; new foo('foo', "u");`}},
+				}},
+			},
+			// Converging and multi-write aliases preserve upstream ReferenceTracker multiplicity.
+			{
+				Code: `let r = RegExp; r = RegExp; new r("a");`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId:   "requireUFlag",
+						Line:        1,
+						Column:      29,
+						Suggestions: []rule_tester.InvalidTestCaseSuggestion{{MessageId: "addUFlag", Output: `let r = RegExp; r = RegExp; new r("a", "u");`}},
+					},
+					{
+						MessageId:   "requireUFlag",
+						Line:        1,
+						Column:      29,
+						Suggestions: []rule_tester.InvalidTestCaseSuggestion{{MessageId: "addUFlag", Output: `let r = RegExp; r = RegExp; new r("a", "u");`}},
+					},
+				},
+			},
+			{
+				Code: `const r = flag ? RegExp : RegExp; new r("a");`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId:   "requireUFlag",
+						Line:        1,
+						Column:      35,
+						Suggestions: []rule_tester.InvalidTestCaseSuggestion{{MessageId: "addUFlag", Output: `const r = flag ? RegExp : RegExp; new r("a", "u");`}},
+					},
+					{
+						MessageId:   "requireUFlag",
+						Line:        1,
+						Column:      35,
+						Suggestions: []rule_tester.InvalidTestCaseSuggestion{{MessageId: "addUFlag", Output: `const r = flag ? RegExp : RegExp; new r("a", "u");`}},
+					},
+				},
+			},
+			{
+				Code: `const r = RegExp || globalThis.RegExp; new r("a");`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId:   "requireUFlag",
+						Line:        1,
+						Column:      40,
+						Suggestions: []rule_tester.InvalidTestCaseSuggestion{{MessageId: "addUFlag", Output: `const r = RegExp || globalThis.RegExp; new r("a", "u");`}},
+					},
+					{
+						MessageId:   "requireUFlag",
+						Line:        1,
+						Column:      40,
+						Suggestions: []rule_tester.InvalidTestCaseSuggestion{{MessageId: "addUFlag", Output: `const r = RegExp || globalThis.RegExp; new r("a", "u");`}},
+					},
+				},
+			},
+			// Parameter property defaults resolve to the constructor's local parameter symbol.
+			{
+				Code: "export class C { constructor(private r = RegExp) { new r('foo'); } }",
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId:   "requireUFlag",
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{MessageId: "addUFlag", Output: `export class C { constructor(private r = RegExp) { new r('foo', "u"); } }`}},
+				}},
+			},
+			{
+				Code: "export class C { constructor(private readonly scope: typeof globalThis = globalThis) { new scope.RegExp('foo'); } }",
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId:   "requireUFlag",
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{MessageId: "addUFlag", Output: `export class C { constructor(private readonly scope: typeof globalThis = globalThis) { new scope.RegExp('foo', "u"); } }`}},
+				}},
+			},
+			// Block-nested namespaces stay scoped to their block.
+			{
+				Code: "{ namespace RegExp {} RegExp('a'); } RegExp('b');",
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId:   "requireUFlag",
+					Line:        1,
+					Column:      38,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{MessageId: "addUFlag", Output: `{ namespace RegExp {} RegExp('a'); } RegExp('b', "u");`}},
+				}},
+			},
 			// A top-level type declaration in a module does not replace the
 			// runtime global, while the same declaration in script mode does.
 			{

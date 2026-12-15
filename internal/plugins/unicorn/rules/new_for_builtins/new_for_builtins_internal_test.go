@@ -115,7 +115,7 @@ func TestDeferredCollectionPreservesBindingTiming(t *testing.T) {
 	}
 }
 
-func TestReferenceResolutionWithAndWithoutRefStore(t *testing.T) {
+func TestReferenceResolution(t *testing.T) {
 	tests := []struct {
 		name   string
 		source string
@@ -134,12 +134,10 @@ func TestReferenceResolutionWithAndWithoutRefStore(t *testing.T) {
 		{
 			name:   "local variable",
 			source: "const Array = function() {}; Array();",
-			want:   []string{""},
 		},
 		{
 			name:   "exported local variable",
 			source: "export const Array = function() {}; Array();",
-			want:   []string{""},
 		},
 		{
 			name:   "exported alias",
@@ -149,7 +147,6 @@ func TestReferenceResolutionWithAndWithoutRefStore(t *testing.T) {
 		{
 			name:   "hoisted variable",
 			source: "function run() { Array(); var Array = function() {}; }",
-			want:   []string{""},
 		},
 		{
 			name:   "body var does not shadow parameter initializer",
@@ -159,22 +156,27 @@ func TestReferenceResolutionWithAndWithoutRefStore(t *testing.T) {
 		{
 			name:   "destructured parameter",
 			source: "function run({Array}) { Array(); }",
-			want:   []string{""},
+		},
+		{
+			name:   "parameter property shadows builtin",
+			source: "class C { constructor(private Array: any) { Array(); } }",
+		},
+		{
+			name:   "parameter property default alias",
+			source: "class C { constructor(private a = Array) { a(); } }",
+			want:   []string{"Array"},
 		},
 		{
 			name:   "destructured catch binding",
 			source: "try {} catch ({Array}) { Array(); }",
-			want:   []string{""},
 		},
 		{
 			name:   "switch clauses share lexical scope",
 			source: "switch (value) { case 0: Array(); break; case 1: const Array = function() {}; }",
-			want:   []string{""},
 		},
 		{
 			name:   "local global object",
 			source: "const globalThis = {Array() {}}; globalThis.Array();",
-			want:   []string{""},
 		},
 		{
 			name:   "destructured alias",
@@ -189,14 +191,13 @@ func TestReferenceResolutionWithAndWithoutRefStore(t *testing.T) {
 		{
 			name:   "later local global object blocks alias source",
 			source: "function run() { const {Array: A} = globalThis; const globalThis = {}; A(); }",
-			want:   []string{""},
 		},
 		{
 			name: "inner shadow of alias",
 			source: `const {Array: A} = globalThis;
 				{ const A = function() {}; A(); }
 				A();`,
-			want: []string{"", "Array"},
+			want: []string{"Array"},
 		},
 		{
 			name:   "type-only declaration",
@@ -206,32 +207,26 @@ func TestReferenceResolutionWithAndWithoutRefStore(t *testing.T) {
 		{
 			name:   "runtime namespace declaration",
 			source: "namespace Intl { export const local = 1; } Intl.DateTimeFormat();",
-			want:   []string{""},
 		},
 		{
 			name:   "type-only namespace declaration",
 			source: "namespace Intl { export interface Local {} } Intl.DateTimeFormat();",
-			want:   []string{""},
 		},
 		{
 			name:   "runtime enum declaration",
 			source: "enum Map {} Map();",
-			want:   []string{""},
 		},
 		{
 			name:   "default exported class self binding",
 			source: "export default class Array { static run() { Array(); } }",
-			want:   []string{""},
 		},
 		{
 			name:   "default exported function self binding",
 			source: "export default function Set() { Set(); }",
-			want:   []string{""},
 		},
 		{
 			name:   "named class expression self binding",
 			source: "const Holder = class WeakMap { static run() { WeakMap(); } };",
-			want:   []string{""},
 		},
 		{
 			name:   "alias named like global object",
@@ -247,24 +242,90 @@ func TestReferenceResolutionWithAndWithoutRefStore(t *testing.T) {
 		{
 			name:   "later local global object",
 			source: "function run() { globalThis.Array(); const globalThis = {}; }",
-			want:   []string{""},
+		},
+		{
+			name:   "converging enforceNew tie-break follows upstream builtin order (Object before Array)",
+			source: "let a = Object; a = Array; a();",
+			want:   []string{"Object", "Array"},
+		},
+		{
+			name:   "converging enforceNew tie-break follows upstream builtin order (Object before Date)",
+			source: "let a = Date; a = Object; a();",
+			want:   []string{"Object", "Date"},
+		},
+		{
+			name:   "converging category tie-break orders enforceNew before disallowCallOrNew",
+			source: "let a = Temporal.Now; a = Uint8Array; a();",
+			want:   []string{"Uint8Array", "Temporal.Now"},
+		},
+		{
+			name:   "converging globalThis properties follow category tie-break order",
+			source: "let a = globalThis.Temporal.Now; a = globalThis.Array; a();",
+			want:   []string{"Array", "Temporal.Now"},
+		},
+		{
+			name:   "converging error builtins follow upstream builtin-errors.js order",
+			source: "let a = AggregateError; a = EvalError; a();",
+			want:   []string{"EvalError", "AggregateError"},
+		},
+		{
+			name:   "converging SuppressedError follows TypeError",
+			source: "let a = SuppressedError; a = TypeError; a();",
+			want:   []string{"TypeError", "SuppressedError"},
+		},
+		{
+			name:   "converging Intl precedes typed arrays",
+			source: "let a = Float16Array; a = Intl.Collator; a();",
+			want:   []string{"Intl.Collator", "Float16Array"},
+		},
+		{
+			name:   "converging typed arrays follow upstream typed-array.js order",
+			source: "let a = Float16Array; a = Int8Array; a();",
+			want:   []string{"Int8Array", "Float16Array"},
+		},
+		{
+			name:   "converging globalThis properties keep source arrival order",
+			source: "let a = globalThis.Array; a = globalThis.Object; a();",
+			want:   []string{"Array", "Object"},
+		},
+		{
+			name:   "converging direct builtin precedes globalThis property",
+			source: "let a = globalThis.Object; a = Array; a();",
+			want:   []string{"Array", "Object"},
+		},
+		{
+			name:   "converging direct disallowNew precedes globalThis disallowNew",
+			source: "let a = globalThis.BigInt; a = Symbol; new a();",
+			want:   []string{"Symbol", "BigInt"},
+		},
+		{
+			name:   "same-root Intl members keep source arrival order",
+			source: "let a = Intl.Segmenter; a = Intl.Collator; a();",
+			want:   []string{"Intl.Segmenter", "Intl.Collator"},
+		},
+		{
+			name:   "same-root Temporal members keep source arrival order",
+			source: "let a = Temporal.ZonedDateTime; a = Temporal.Duration; a();",
+			want:   []string{"Temporal.ZonedDateTime", "Temporal.Duration"},
 		},
 	}
 
 	for _, testCase := range tests {
-		for _, withRefs := range []bool{false, true} {
-			mode := "fallback"
-			if withRefs {
-				mode = "refs"
+		t.Run(testCase.name, func(t *testing.T) {
+			got := resolveCallReferences(t, testCase.source, true)
+			if !slices.Equal(got, testCase.want) {
+				t.Fatalf("resolved references = %q, want %q", got, testCase.want)
 			}
-			t.Run(testCase.name+"/"+mode, func(t *testing.T) {
-				got := resolveCallReferences(t, testCase.source, withRefs)
-				if !slices.Equal(got, testCase.want) {
-					t.Fatalf("resolved references = %q, want %q", got, testCase.want)
-				}
-			})
-		}
+		})
 	}
+
+	t.Run("without ref store handles direct globals safely", func(t *testing.T) {
+		got := resolveCallReferences(t, "Array(); function run(Array) { Array(); } globalThis.Map();", false)
+		want := []string{"Array", "Map"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("resolved references = %q, want %q", got, want)
+		}
+	})
 }
 
 func TestSourcePotentialReferenceGate(t *testing.T) {
@@ -309,8 +370,8 @@ func TestSourcePotentialReferenceGate(t *testing.T) {
 				FileName: "/new-for-builtins-gate-test.ts",
 				PathKey:  tspath.PathKey("/new-for-builtins-gate-test.ts"),
 			}, testCase.source, core.ScriptKindTS)
-			if got := sourceHasPotentialReference(sourceFile); got != testCase.want {
-				t.Fatalf("sourceHasPotentialReference() = %t, want %t", got, testCase.want)
+			if got := sourceMayUseBuiltin(sourceFile); got != testCase.want {
+				t.Fatalf("sourceMayUseBuiltin() = %t, want %t", got, testCase.want)
 			}
 		})
 	}
@@ -319,8 +380,94 @@ func TestSourcePotentialReferenceGate(t *testing.T) {
 		FileName: "/new-for-builtins-gate-fallback-test.ts",
 		PathKey:  tspath.PathKey("/new-for-builtins-gate-fallback-test.ts"),
 	}, `\u0041rray();`, core.ScriptKindTS) // cspell:disable-line
-	if !sourceHasPotentialReference(sourceFile) {
-		t.Fatal("sourceHasPotentialReference() must collect normalized names for an uncached source file")
+	if !sourceMayUseBuiltin(sourceFile) {
+		t.Fatal("sourceMayUseBuiltin() must match escaped identifier spellings")
+	}
+
+	if diags := runRuleForTest(t, `const value = "Array"; // Promise`, rule.EditDemandNone); len(diags) != 0 {
+		t.Fatalf("string and comment only file produced %d diagnostics, want 0", len(diags))
+	}
+
+	// Converging WebAssembly member calls order enforceNew before disallowCallOrNew
+	// and preserve source arrival order among members sharing a root and group.
+	for _, tc := range []struct {
+		source string
+		want   []string
+	}{
+		{
+			source: `let a = WebAssembly.JSTag; a = WebAssembly.Memory; a();`,
+			want:   []string{"WebAssembly.Memory", "WebAssembly.JSTag"},
+		},
+		{
+			source: `let a = WebAssembly.RuntimeError; a = WebAssembly.Module; a();`,
+			want:   []string{"WebAssembly.RuntimeError", "WebAssembly.Module"},
+		},
+		{
+			source: `let a = WebAssembly.JSTag; a = WebAssembly; a();`,
+			want:   []string{"WebAssembly.JSTag", "WebAssembly"},
+		},
+		{
+			source: `let a = WebAssembly.JSTag; a = WebAssembly; new a();`,
+			want:   []string{"WebAssembly.JSTag", "WebAssembly"},
+		},
+	} {
+		waDiags := runRuleForTest(t, tc.source, rule.EditDemandNone)
+		got := make([]string, len(waDiags))
+		for i, d := range waDiags {
+			got[i] = d.Message.Data["name"]
+		}
+		if !slices.Equal(got, tc.want) {
+			t.Fatalf("%s: diagnostic order = %q, want %q", tc.source, got, tc.want)
+		}
+	}
+
+	// Converging global objects follow upstream GlobalObjectNames order (global < globalThis < self < window).
+	for _, tc := range []struct {
+		name    string
+		source  string
+		globals map[string]utils.GlobalAccess
+		want    []string
+	}{
+		{
+			name:   "globalThis before window",
+			source: `let a = window.Object; a = globalThis.Array; a();`,
+			globals: map[string]utils.GlobalAccess{
+				"window": utils.GlobalAccessReadonly,
+			},
+			want: []string{"Array", "Object"},
+		},
+		{
+			name:   "global before self",
+			source: `let a = self.Object; a = global.Array; a();`,
+			globals: map[string]utils.GlobalAccess{
+				"global": utils.GlobalAccessReadonly,
+				"self":   utils.GlobalAccessReadonly,
+			},
+			want: []string{"Array", "Object"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+				FileName: "/new-for-builtins-global-order.ts",
+				PathKey:  tspath.PathKey("/new-for-builtins-global-order.ts"),
+			}, tc.source, core.ScriptKindTS)
+			binder.BindSourceFile(sf)
+			globalsInit, refsInit, language := ruleruntime.ResolveLanguageDefaults(sf.FileName().AsString(), rule.LanguageOptions{})
+			ctx := rule.RuleContext{
+				SourceFile:      sf,
+				LanguageOptions: language,
+				Globals:         rule.NewGlobals(language, globalsInit, tc.globals, nil, nil),
+				Refs:            ruleruntime.NewRefStore(sf, &core.CompilerOptions{}, nil, refsInit),
+			}
+			matches := collectBuiltinCalls(ctx)
+			got := make([]string, len(matches))
+			for i, m := range matches {
+				got[i] = m.name
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("order = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 
@@ -377,39 +524,24 @@ func resolveCallReferences(t *testing.T, source string, withRefs bool) []string 
 	}, source, core.ScriptKindTS)
 	binder.BindSourceFile(sourceFile)
 
-	ctx := rule.RuleContext{SourceFile: sourceFile}
+	globalsInit, refsInit, language := ruleruntime.ResolveLanguageDefaults(sourceFile.FileName().AsString(), rule.LanguageOptions{})
+	ctx := rule.RuleContext{
+		SourceFile:      sourceFile,
+		LanguageOptions: language,
+		Globals:         rule.NewGlobals(language, globalsInit, nil, nil, nil),
+	}
 	if withRefs {
 		options := core.CompilerOptions{}
-		ctx.Refs = ruleruntime.NewRefStore(sourceFile, &options, nil, ruleruntime.RefStoreInit{})
+		ctx.Refs = ruleruntime.NewRefStore(sourceFile, &options, nil, refsInit)
 	}
-	state := newRuleState(ctx)
 
-	callExpressions := make([]*ast.Node, 0)
-	var visit ast.Visitor
-	visit = func(node *ast.Node) bool {
-		switch node.Kind {
-		case ast.KindVariableDeclaration:
-			state.collectAliasDeclaration(node)
-		case ast.KindCallExpression:
-			callExpressions = append(callExpressions, node)
-		case ast.KindClassDeclaration, ast.KindClassExpression,
-			ast.KindFunctionDeclaration, ast.KindFunctionExpression,
-			ast.KindEnumDeclaration, ast.KindModuleDeclaration:
-			state.collectNamedLocalRoot(node)
-		}
-		return node.ForEachChild(visit)
+	matches := collectBuiltinCalls(ctx)
+	if len(matches) == 0 {
+		return nil
 	}
-	sourceFile.AsNode().ForEachChild(visit)
-	state.finishAliasCollection()
-
-	references := make([]string, 0, len(callExpressions))
-	for _, node := range callExpressions {
-		call := node.AsCallExpression()
-		if ref, ok := state.referenceFromExpression(call.Expression); ok {
-			references = append(references, ref.name)
-		} else {
-			references = append(references, "")
-		}
+	references := make([]string, 0, len(matches))
+	for _, match := range matches {
+		references = append(references, match.name)
 	}
 	return references
 }

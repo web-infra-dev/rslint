@@ -887,3 +887,81 @@ exports[`no-obj-calls > invalid 33`] = `
   "ruleCount": 1,
 }
 `;
+
+exports[`no-obj-calls > invalid 34`] = `
+{
+  "code": "globalThis();",
+  "diagnostics": [
+    {
+      "message": "'globalThis' is not a function.",
+      "messageId": "unexpectedCall",
+      "range": {
+        "end": {
+          "column": 13,
+          "line": 1,
+        },
+        "start": {
+          "column": 1,
+          "line": 1,
+        },
+      },
+      "ruleName": "no-obj-calls",
+    },
+  ],
+  "errorCount": 1,
+  "fileCount": 1,
+  "ruleCount": 1,
+}
+`;
+
+exports[`no-obj-calls > invalid 35`] = `
+{
+  "code": "new globalThis();",
+  "diagnostics": [
+    {
+      "message": "'globalThis' is not a function.",
+      "messageId": "unexpectedCall",
+      "range": {
+        "end": {
+          "column": 17,
+          "line": 1,
+        },
+        "start": {
+          "column": 1,
+          "line": 1,
+        },
+      },
+      "ruleName": "no-obj-calls",
+    },
+  ],
+  "errorCount": 1,
+  "fileCount": 1,
+  "ruleCount": 1,
+}
+`;
+
+exports[`no-obj-calls > invalid 36`] = `
+{
+  "code": "const x = globalThis; x();",
+  "diagnostics": [
+    {
+      "message": "'x' is reference to 'globalThis', which is not a function.",
+      "messageId": "unexpectedRefCall",
+      "range": {
+        "end": {
+          "column": 26,
+          "line": 1,
+        },
+        "start": {
+          "column": 23,
+          "line": 1,
+        },
+      },
+      "ruleName": "no-obj-calls",
+    },
+  ],
+  "errorCount": 1,
+  "fileCount": 1,
+  "ruleCount": 1,
+}
+`;

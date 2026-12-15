@@ -24,28 +24,248 @@ func (trace *Trace) read(node *ast.Node) {
 	}
 }
 
+const maxSelectiveNameScans = 8
+
+// globalNameIndex selectively collects reference-position identifiers for only
+// the identifier names rules ask about, instead of indexing every identifier
+// in a file. After maxSelectiveNameScans distinct passes it finishes indexing
+// the remaining names in one sweep so long chains of distinct names stay linear.
+type globalNameIndex struct {
+	sourceFile      *ast.SourceFile
+	refsByName      map[string][]*ast.Node
+	blockNamespaces map[string][]*ast.Node
+	allIndexed      bool
+	hasModuleDecl   bool
+	scannedDecls    bool
+	scans           int
+}
+
+func newGlobalNameIndex(sourceFile *ast.SourceFile) *globalNameIndex {
+	return &globalNameIndex{sourceFile: sourceFile}
+}
+
+func (idx *globalNameIndex) recordModuleDecl(n *ast.Node) {
+	idx.hasModuleDecl = true
+	if idx.scannedDecls || utils.IsQualifiedNamespaceSegment(n) {
+		return
+	}
+	nameNode := n.Name()
+	if nameNode == nil || nameNode.Kind != ast.KindIdentifier {
+		return
+	}
+	block := utils.LexicalBlockOfNamespace(n)
+	if block == nil {
+		return
+	}
+	if idx.blockNamespaces == nil {
+		idx.blockNamespaces = make(map[string][]*ast.Node)
+	}
+	name := nameNode.Text()
+	if existing := idx.blockNamespaces[name]; len(existing) == 0 || existing[len(existing)-1] != block {
+		idx.blockNamespaces[name] = append(existing, block)
+	}
+}
+
+func (idx *globalNameIndex) ensureModuleDecls() {
+	if idx == nil || idx.scannedDecls || idx.sourceFile == nil {
+		return
+	}
+	var walk ast.Visitor
+	walk = func(n *ast.Node) bool {
+		if n.Kind == ast.KindModuleDeclaration {
+			idx.recordModuleDecl(n)
+		}
+		n.ForEachChild(walk)
+		return false
+	}
+	walk(idx.sourceFile.AsNode())
+	idx.scannedDecls = true
+}
+
+func (idx *globalNameIndex) ensureNames(names []string) {
+	if idx == nil || idx.sourceFile == nil || idx.allIndexed || len(names) == 0 {
+		return
+	}
+	var firstMissing string
+	var missingSet map[string]struct{}
+	for _, name := range names {
+		if name == "" {
+			continue
+		}
+		if idx.refsByName != nil {
+			if _, ok := idx.refsByName[name]; ok {
+				continue
+			}
+		}
+		if firstMissing == "" {
+			firstMissing = name
+		} else if name != firstMissing {
+			if missingSet == nil {
+				missingSet = map[string]struct{}{firstMissing: {}}
+			}
+			missingSet[name] = struct{}{}
+		}
+	}
+	if firstMissing == "" {
+		return
+	}
+	if idx.scans >= maxSelectiveNameScans {
+		idx.indexAllRemaining()
+		return
+	}
+	idx.scans++
+	if idx.refsByName == nil {
+		capHint := 1
+		if missingSet != nil {
+			capHint = len(missingSet)
+		}
+		idx.refsByName = make(map[string][]*ast.Node, capHint)
+	}
+	if missingSet == nil {
+		var found []*ast.Node
+		var walk ast.Visitor
+		walk = func(n *ast.Node) bool {
+			switch n.Kind {
+			case ast.KindIdentifier:
+				if n.Text() == firstMissing && !utils.IsNonReferenceIdentifier(n) {
+					found = append(found, n)
+				}
+			case ast.KindModuleDeclaration:
+				idx.recordModuleDecl(n)
+			}
+			n.ForEachChild(walk)
+			return false
+		}
+		walk(idx.sourceFile.AsNode())
+		idx.scannedDecls = true
+		idx.refsByName[firstMissing] = found
+		return
+	}
+
+	for name := range missingSet {
+		idx.refsByName[name] = nil
+	}
+	var walk ast.Visitor
+	walk = func(n *ast.Node) bool {
+		switch n.Kind {
+		case ast.KindIdentifier:
+			text := n.Text()
+			if _, want := missingSet[text]; want && !utils.IsNonReferenceIdentifier(n) {
+				idx.refsByName[text] = append(idx.refsByName[text], n)
+			}
+		case ast.KindModuleDeclaration:
+			idx.recordModuleDecl(n)
+		}
+		n.ForEachChild(walk)
+		return false
+	}
+	walk(idx.sourceFile.AsNode())
+	idx.scannedDecls = true
+}
+
+func (idx *globalNameIndex) indexAllRemaining() {
+	if idx.allIndexed || idx.sourceFile == nil {
+		return
+	}
+	alreadyScanned := idx.refsByName
+	all := make(map[string][]*ast.Node, len(alreadyScanned)+64)
+	for k, v := range alreadyScanned {
+		all[k] = v
+	}
+	var walk ast.Visitor
+	walk = func(n *ast.Node) bool {
+		switch n.Kind {
+		case ast.KindIdentifier:
+			text := n.Text()
+			if _, done := alreadyScanned[text]; !done && !utils.IsNonReferenceIdentifier(n) {
+				all[text] = append(all[text], n)
+			}
+		case ast.KindModuleDeclaration:
+			idx.recordModuleDecl(n)
+		}
+		n.ForEachChild(walk)
+		return false
+	}
+	walk(idx.sourceFile.AsNode())
+	idx.scannedDecls = true
+	idx.refsByName = all
+	idx.allIndexed = true
+}
+
+func (idx *globalNameIndex) refsForName(name string) []*ast.Node {
+	if idx == nil || name == "" {
+		return nil
+	}
+	if idx.refsByName != nil {
+		if refs, ok := idx.refsByName[name]; ok {
+			return refs
+		}
+	}
+	if idx.allIndexed || !utils.SourceFileMayHaveIdentifier(idx.sourceFile, name) {
+		return nil
+	}
+	idx.ensureNames([]string{name})
+	return idx.refsByName[name]
+}
+
+const bindingResolutionMeaning = ast.SymbolFlagsValue | ast.SymbolFlagsAlias | ast.SymbolFlagsNamespace
+
+// variableKey identifies a lexical variable binding. Ordinary bindings are
+// keyed by their binder symbol; block-nested namespaces (which TypeScript's
+// binder hoists or detaches on conflict) are keyed by (ownerBlock, name).
+type variableKey struct {
+	symbol     *ast.Symbol
+	ownerBlock *ast.Node
+	name       string
+}
+
+func (k variableKey) isValid() bool {
+	return k.symbol != nil || k.ownerBlock != nil
+}
+
 // Tracker follows flow-insensitive aliases and static properties. Active
 // variable stacks prevent cycles without suppressing reports from independent
 // paths. Only its read-only name index is shared with other rules in the file.
 type Tracker struct {
 	ctx               rule.RuleContext
-	names             *utils.ReferenceIndex
+	names             *globalNameIndex
 	propertyEvaluator *staticeval.StaticStringEvaluator
-	variableStack     map[*ast.Symbol]bool
+	variableStack     map[variableKey]bool
 	globalStack       map[string]bool
 	stableOnly        bool
 }
 
 type referenceNamesKey struct{}
 
+// GlobalObjectNames are the conventional global-object identifiers followed by
+// ESLint's ReferenceTracker in upstream order.
+var GlobalObjectNames = [...]string{"global", "globalThis", "self", "window"}
+
+// SourceMayUseGlobal checks the declared roots that can reach name, including
+// global objects with computed properties that do not spell the name directly.
+func SourceMayUseGlobal(ctx rule.RuleContext, name string) bool {
+	var names [len(GlobalObjectNames) + 1]string
+	n := 0
+	if ctx.Globals.Access(name).IsDeclared() {
+		names[n] = name
+		n++
+	}
+	for _, root := range GlobalObjectNames {
+		if ctx.Globals.Access(root).IsDeclared() {
+			names[n] = root
+			n++
+		}
+	}
+	return utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, names[:n]...)
+}
+
 // New follows API aliases using existing name and symbol indexes.
-// The linter supplies ctx.Refs; the name index is shared across consumers per file.
+// The linter supplies ctx.Refs; the selective name index is shared across consumers per file.
 func New(ctx rule.RuleContext) *Tracker {
-	names := rule.CachedByFile(ctx, referenceNamesKey{}, func() *utils.ReferenceIndex {
-		return utils.NewReferenceIndex(ctx.SourceFile, nil)
+	names := rule.CachedByFile(ctx, referenceNamesKey{}, func() *globalNameIndex {
+		return newGlobalNameIndex(ctx.SourceFile)
 	})
-	return &Tracker{ctx: ctx, names: names,
-		variableStack: make(map[*ast.Symbol]bool), globalStack: make(map[string]bool)}
+	return &Tracker{ctx: ctx, names: names}
 }
 
 // NewForReplacement follows declaration-initialized, unwritten aliases only.
@@ -57,43 +277,178 @@ func NewForReplacement(ctx rule.RuleContext) *Tracker {
 	return tracker
 }
 
+// PreloadGlobals indexes declared names in a single AST pass. Large batches
+// such as builtins should not scan the source text once per name.
+func (tracker *Tracker) PreloadGlobals(names ...string) {
+	if tracker == nil || tracker.names == nil || tracker.names.allIndexed || len(names) == 0 {
+		return
+	}
+	var active []string
+	for _, name := range names {
+		if name == "" || !tracker.ctx.Globals.Access(name).IsDeclared() {
+			continue
+		}
+		if tracker.names.refsByName != nil {
+			if _, ok := tracker.names.refsByName[name]; ok {
+				continue
+			}
+		}
+		active = append(active, name)
+	}
+	if len(active) > 0 {
+		tracker.names.ensureNames(active)
+	}
+}
+
+// HasGlobalReferenceCandidates reports whether the file contains any
+// reference-position identifier for declared global name.
+func (tracker *Tracker) HasGlobalReferenceCandidates(name string) bool {
+	if tracker == nil || !tracker.ctx.Globals.Access(name).IsDeclared() {
+		return false
+	}
+	return len(tracker.names.refsForName(name)) > 0
+}
+
+// HasGlobalObjectCandidate reports whether any reference-position identifier
+// for declared global-object name could potentially reach one of the property
+// names in watchedProperties (either via a matching static property access or
+// via aliasing, destructuring, element access, etc.). Returns false when every
+// occurrence is an unwatched static property access or type-only reference.
+func (tracker *Tracker) HasGlobalObjectCandidate(name string, watchedProperties map[string]bool) bool {
+	if tracker == nil || !tracker.ctx.Globals.Access(name).IsDeclared() {
+		return false
+	}
+	for _, ref := range tracker.names.refsForName(name) {
+		if !isUnwatchedStaticPropertyRead(ref, watchedProperties) {
+			return true
+		}
+	}
+	return false
+}
+
+func isUnwatchedStaticPropertyRead(ref *ast.Node, watchedProperties map[string]bool) bool {
+	parent := ref.Parent
+	if parent == nil {
+		return false
+	}
+	switch parent.Kind {
+	case ast.KindPropertyAccessExpression:
+		pae := parent.AsPropertyAccessExpression()
+		if pae != nil && pae.Expression == ref {
+			name := pae.Name()
+			return name == nil || name.Kind != ast.KindIdentifier || !watchedProperties[name.Text()]
+		}
+	case ast.KindTypeReference, ast.KindTypeQuery:
+		return true
+	case ast.KindQualifiedName:
+		if !utils.IsHeritageQualifiedName(parent) {
+			return true
+		}
+		qn := parent.AsQualifiedName()
+		return qn != nil && qn.Left == ref && (qn.Right == nil || !watchedProperties[qn.Right.Text()])
+	}
+	return false
+}
+
 // TrackGlobals follows unmodified configured globals and their global-object properties.
 func (tracker *Tracker) TrackGlobals(globals map[string]*Trace) {
-	for _, name := range slices.Sorted(maps.Keys(globals)) {
+	if len(globals) == 0 {
+		return
+	}
+	sortedNames := slices.Sorted(maps.Keys(globals))
+	preload := make([]string, 0, len(sortedNames)+len(GlobalObjectNames))
+	preload = append(preload, sortedNames...)
+	preload = append(preload, GlobalObjectNames[:]...)
+	tracker.PreloadGlobals(preload...)
+
+	for _, name := range sortedNames {
 		tracker.TrackGlobal(name, globals[name])
 	}
-	for _, name := range []string{"global", "globalThis", "self", "window"} {
-		tracker.TrackGlobal(name, &Trace{Properties: globals})
+	globalObject := &Trace{Properties: globals}
+	for _, name := range GlobalObjectNames {
+		tracker.TrackGlobal(name, globalObject)
 	}
 }
 
 // TrackGlobal follows one unmodified configured global. Callers may select
 // their own global-object roots and traversal order.
 func (tracker *Tracker) TrackGlobal(name string, value *Trace) {
-	if !tracker.ctx.Globals.Access(name).IsDeclared() {
+	if value == nil || !tracker.ctx.Globals.Access(name).IsDeclared() {
 		return
 	}
-	references := tracker.globalReferences(name)
-	for _, reference := range references {
+	var first *ast.Node
+	var rest []*ast.Node
+	for _, reference := range tracker.names.refsForName(name) {
 		if utils.IsWriteReference(reference) {
-			return
+			if tracker.isGlobalReference(reference) {
+				return
+			}
+			continue
+		}
+		if traceCanIgnoreReference(reference, value) {
+			continue
+		}
+		if !tracker.isGlobalReference(reference) {
+			continue
+		}
+		if first == nil {
+			first = reference
+		} else {
+			rest = append(rest, reference)
 		}
 	}
-	for _, reference := range references {
+	if first == nil {
+		return
+	}
+	value.read(first)
+	tracker.TrackExpression(first, value)
+	for _, reference := range rest {
 		value.read(reference)
 		tracker.TrackExpression(reference, value)
 	}
 }
 
-func (tracker *Tracker) globalReferences(name string) []*ast.Node {
-	var references []*ast.Node
-	tracker.names.ForEachReferenceByName(name, nil, func(identifier *ast.Node) bool {
-		if tracker.isGlobalReference(identifier) {
-			references = append(references, identifier)
-		}
+// traceCanIgnoreReference reports whether a non-write reference cannot produce
+// any callback or alias flow under value, allowing TrackGlobal to skip scope
+// resolution for common non-matching shapes such as `Math.max(...)`,
+// `window.setTimeout(...)`, `new Error(...)`, `String(x)`, or `x: Array<T>`.
+func traceCanIgnoreReference(ref *ast.Node, value *Trace) bool {
+	if value.Read != nil {
 		return false
-	})
-	return references
+	}
+	parent := ref.Parent
+	if parent == nil {
+		return true
+	}
+	switch parent.Kind {
+	case ast.KindPropertyAccessExpression:
+		pae := parent.AsPropertyAccessExpression()
+		if pae != nil && pae.Expression == ref {
+			if len(value.Properties) == 0 {
+				return true
+			}
+			name := pae.Name()
+			return name == nil || name.Kind != ast.KindIdentifier || value.Properties[name.Text()] == nil
+		}
+	case ast.KindElementAccessExpression:
+		eae := parent.AsElementAccessExpression()
+		if eae != nil && eae.Expression == ref && len(value.Properties) == 0 {
+			return true
+		}
+	case ast.KindCallExpression:
+		if parent.AsCallExpression().Expression == ref && value.Call == nil {
+			return true
+		}
+	case ast.KindNewExpression:
+		if parent.AsNewExpression().Expression == ref && value.Construct == nil {
+			return true
+		}
+	case ast.KindTypeReference, ast.KindTypeQuery:
+		return true
+	case ast.KindQualifiedName:
+		return len(value.Properties) == 0 || !utils.IsHeritageQualifiedName(parent)
+	}
+	return false
 }
 
 // TrackExpression follows a known value from an expression. It does not emit
@@ -101,7 +456,7 @@ func (tracker *Tracker) globalReferences(name string) []*ast.Node {
 func (tracker *Tracker) TrackExpression(node *ast.Node, value *Trace) {
 	// Read belongs to the entry point. Without child properties or invocation
 	// events, following this value and its aliases cannot produce more reports.
-	if node == nil || len(value.Properties) == 0 && value.Call == nil && value.Construct == nil {
+	if node == nil || value == nil || (len(value.Properties) == 0 && value.Call == nil && value.Construct == nil) {
 		return
 	}
 	for node.Parent != nil && referenceValuePassesThrough(node, node.Parent) {
@@ -175,7 +530,7 @@ func (tracker *Tracker) TrackExpression(node *ast.Node, value *Trace) {
 // Import adapters may seed a declaration name through this same entry point.
 func (tracker *Tracker) TrackBinding(node *ast.Node, value *Trace) {
 	node = ast.SkipParentheses(node)
-	if node == nil || len(value.Properties) == 0 && value.Call == nil && value.Construct == nil {
+	if node == nil || value == nil || (len(value.Properties) == 0 && value.Call == nil && value.Construct == nil) {
 		return
 	}
 	switch node.Kind {
@@ -204,17 +559,16 @@ func (tracker *Tracker) TrackBinding(node *ast.Node, value *Trace) {
 }
 
 func (tracker *Tracker) trackIdentifier(identifier *ast.Node, value *Trace) {
-	symbol := tracker.ctx.Refs.ResolveInFile(identifier)
-	if symbol == nil && utils.IsDeclarationIdentifier(identifier) {
-		// Binding names have binder symbols, but shorthand assignment properties
-		// do not declare variables. Their property symbol must not hide a global.
-		symbol = utils.BindingNameSymbol(identifier)
-	}
-	if symbol != nil {
-		if tracker.stableOnly && !tracker.isStableBinding(identifier, symbol) {
-			return
+	key := tracker.resolveVariableKey(identifier, utils.IsDeclarationIdentifier(identifier))
+	if key.isValid() {
+		if tracker.stableOnly {
+			if key.ownerBlock != nil ||
+				key.symbol.Flags()&ast.SymbolFlagsValue == 0 ||
+				!tracker.isStableBinding(identifier, key.symbol) {
+				return
+			}
 		}
-		tracker.trackVariable(symbol, value)
+		tracker.trackVariable(key, identifier.AsIdentifier().Text, value)
 		return
 	}
 	if tracker.stableOnly {
@@ -224,6 +578,40 @@ func (tracker *Tracker) trackIdentifier(identifier *ast.Node, value *Trace) {
 	if tracker.ctx.Globals.Access(name).IsDeclared() && tracker.isGlobalReference(identifier) {
 		tracker.trackGlobalVariable(name, value)
 	}
+}
+
+func (tracker *Tracker) resolveVariableKey(identifier *ast.Node, isDecl bool) variableKey {
+	if identifier == nil || identifier.Kind != ast.KindIdentifier {
+		return variableKey{}
+	}
+	if isDecl {
+		// Binding names have binder symbols, but shorthand assignment properties
+		// do not declare variables. Their property symbol must not hide a global.
+		if symbol := utils.BindingNameSymbol(identifier); symbol != nil {
+			return variableKey{symbol: symbol}
+		}
+		return variableKey{}
+	}
+	// Resolve with SymbolFlagsNamespace included so non-instantiated namespaces
+	// (which @typescript-eslint/scope-manager models as lexical variables)
+	// neither fall through to outer value bindings nor get skipped on assignment.
+	symbol := tracker.ctx.Refs.ResolveInFileWithMeaning(identifier, bindingResolutionMeaning)
+	name := identifier.AsIdentifier().Text
+	if tracker.names != nil {
+		tracker.names.ensureModuleDecls()
+		if blocks := tracker.names.blockNamespaces[name]; len(blocks) > 0 {
+			if nsBlock := innermostEnclosingBlock(blocks, identifier); nsBlock != nil {
+				bindingScope := symbolBindingScope(symbol, name)
+				if symbol == nil || bindingScope == nil || nodeStrictlyInside(nsBlock, bindingScope) {
+					return variableKey{ownerBlock: nsBlock, name: name}
+				}
+			}
+		}
+	}
+	if symbol == nil {
+		return variableKey{}
+	}
+	return variableKey{symbol: symbol}
 }
 
 func (tracker *Tracker) isStableBinding(identifier *ast.Node, symbol *ast.Symbol) bool {
@@ -251,31 +639,112 @@ func (tracker *Tracker) isStableBinding(identifier *ast.Node, symbol *ast.Symbol
 	return true
 }
 
-func (tracker *Tracker) trackVariable(symbol *ast.Symbol, value *Trace) {
-	if symbol == nil || tracker.variableStack[symbol] {
+func (tracker *Tracker) trackVariable(key variableKey, name string, value *Trace) {
+	if !key.isValid() || (tracker.variableStack != nil && tracker.variableStack[key]) {
 		return
 	}
-	tracker.variableStack[symbol] = true
-	defer delete(tracker.variableStack, symbol)
-	for _, reference := range tracker.ctx.Refs.References(symbol) {
-		if !ast.IsWriteOnlyAccess(reference) {
-			tracker.TrackExpression(reference, value)
+	if tracker.variableStack == nil {
+		tracker.variableStack = make(map[variableKey]bool)
+	}
+	tracker.variableStack[key] = true
+	defer delete(tracker.variableStack, key)
+
+	// Non-instantiated namespaces lack SymbolFlagsValue (so RefStore.References
+	// does not index expression reads for them), and block-nested namespaces
+	// hoisted or detached by tsgo's binder are not cleanly indexed under one
+	// RefStore symbol. Fall back to the selective name index in both cases.
+	useRefStore := key.ownerBlock == nil &&
+		key.symbol.Flags()&(ast.SymbolFlagsValue|ast.SymbolFlagsAlias) != 0
+	var references []*ast.Node
+	if useRefStore {
+		references = tracker.ctx.Refs.References(key.symbol)
+	} else {
+		references = tracker.names.refsForName(name)
+	}
+	if tracker.names != nil {
+		tracker.names.ensureModuleDecls()
+	}
+	checkKey := !useRefStore ||
+		key.symbol.Flags()&ast.SymbolFlagsModule != 0 ||
+		tracker.names == nil ||
+		tracker.names.hasModuleDecl
+
+	for _, reference := range references {
+		if ast.IsWriteOnlyAccess(reference) {
+			continue
 		}
+		if checkKey && tracker.resolveVariableKey(reference, false) != key {
+			continue
+		}
+		tracker.TrackExpression(reference, value)
 	}
 }
 
+func innermostEnclosingBlock(blocks []*ast.Node, location *ast.Node) *ast.Node {
+	var best *ast.Node
+	for _, block := range blocks {
+		if !nodeEnclosedBy(location, block) {
+			continue
+		}
+		if best == nil || block.Pos() > best.Pos() || (block.Pos() == best.Pos() && block.End() < best.End()) {
+			best = block
+		}
+	}
+	return best
+}
+
+func symbolBindingScope(symbol *ast.Symbol, name string) *ast.Node {
+	if symbol == nil || len(symbol.Declarations()) == 0 {
+		return nil
+	}
+	decl := symbol.Declarations()[0]
+	if (decl.Kind == ast.KindFunctionExpression || decl.Kind == ast.KindClassExpression) &&
+		decl.Symbol() == symbol {
+		return decl
+	}
+	for cur := decl.Parent; cur != nil; cur = cur.Parent {
+		if locals := cur.Locals(); locals != nil && locals.Get(name) == symbol {
+			return cur
+		}
+		if owner := cur.Symbol(); owner != nil && owner.Exports() != nil {
+			if owner.Exports().Get(name) == symbol || owner.Exports().Get(ast.InternalSymbolNameDefault) == symbol {
+				return cur
+			}
+		}
+	}
+	return nil
+}
+
+func nodeEnclosedBy(node *ast.Node, container *ast.Node) bool {
+	for cur := node; cur != nil; cur = cur.Parent {
+		if cur == container {
+			return true
+		}
+	}
+	return false
+}
+
+func nodeStrictlyInside(inner *ast.Node, outer *ast.Node) bool {
+	if inner == nil || outer == nil || inner == outer {
+		return false
+	}
+	return nodeEnclosedBy(inner.Parent, outer)
+}
+
 func (tracker *Tracker) trackGlobalVariable(name string, value *Trace) {
-	if tracker.globalStack[name] {
+	if tracker.globalStack != nil && tracker.globalStack[name] {
 		return
+	}
+	if tracker.globalStack == nil {
+		tracker.globalStack = make(map[string]bool)
 	}
 	tracker.globalStack[name] = true
 	defer delete(tracker.globalStack, name)
-	tracker.names.ForEachReferenceByName(name, nil, func(reference *ast.Node) bool {
+	for _, reference := range tracker.names.refsForName(name) {
 		if !ast.IsWriteOnlyAccess(reference) && tracker.isGlobalReference(reference) {
 			tracker.TrackExpression(reference, value)
 		}
-		return false
-	})
+	}
 }
 
 func (tracker *Tracker) staticPropertyName(node *ast.Node) (string, bool) {

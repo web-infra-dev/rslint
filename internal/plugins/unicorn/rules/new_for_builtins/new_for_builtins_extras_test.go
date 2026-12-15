@@ -124,18 +124,31 @@ func TestNewForBuiltinsExtras(t *testing.T) {
 				"namespace Intl { export interface Local {} }",
 				"Intl.DateTimeFormat();",
 			)),
-			// ---- Dimension 4: bare WebAssembly namespace aliases are not tracked by upstream ----
-			jsValid(lines(
-				"const WA = WebAssembly;",
-				"WA.Module(buffer);",
-				"WA.JSTag();",
-				"new WA();",
-			)),
-			// ---- Dimension 4: bare WebAssembly member aliases are not tracked by upstream ----
-			jsValid(lines(
-				"const Module = WebAssembly.Module;",
-				"Module(buffer);",
-			)),
+			// ---- Dimension 4: bare WebAssembly namespace aliases require WebAssembly global ----
+			{
+				Code: lines(
+					"const WA = WebAssembly;",
+					"WA.Module(buffer);",
+					"WA.JSTag();",
+					"new WA();",
+				),
+				FileName: "file.js",
+			},
+			// ---- Dimension 4: bare WebAssembly member aliases require WebAssembly global ----
+			{
+				Code: lines(
+					"const Module = WebAssembly.Module;",
+					"Module(buffer);",
+				),
+				FileName: "file.js",
+			},
+			// ---- Parameter properties shadow builtins inside the constructor ----
+			tsValid("export class C { constructor(private Array: any) { Array(); } }"),
+			tsValid("export class C { constructor(private globalThis: any) { globalThis.Array(); } }"),
+			// ---- Sibling block-nested namespaces stay isolated ----
+			tsValid("export {}; { namespace foo {} foo = Array; } { namespace foo {} foo(); }"),
+			// ---- Modified global root disables tracking ----
+			jsValid("Array = custom; Array();"),
 			// N/A: private identifiers are not valid property names on global builtin references.
 			// N/A: declaration/container forms do not apply; this rule targets CallExpression and NewExpression.
 			// N/A: overload, abstract, and declare body-absent forms do not apply to call/new expressions.
@@ -168,6 +181,79 @@ func TestNewForBuiltinsExtras(t *testing.T) {
 				"\t\tSymbol('x'));",
 				"}",
 			)),
+			// ---- Parameter properties and defaults track builtin aliases ----
+			tsEnforceInvalid(
+				"export class C { constructor(private a = Array) { a(); } }",
+				"a()",
+				"Array",
+			),
+			tsEnforceInvalid(
+				"export class C { constructor(private readonly scope: typeof globalThis = globalThis) { scope.Array(); } }",
+				"scope.Array()",
+				"Array",
+			),
+			tsEnforceInvalid(
+				"export function f(a = Array) { a(); }",
+				"a()",
+				"Array",
+			),
+			tsEnforceInvalid(
+				"export {}; let a: any; a = Array; a();",
+				"a()",
+				"Array",
+			),
+			// ---- Non-instantiated namespace assignment tracks builtin aliases ----
+			tsEnforceInvalid(
+				"/* global foo */ export {}; namespace foo {} foo = Array; foo();",
+				"foo()",
+				"Array",
+			),
+			// ---- Block-nested namespace isolates shadowed inner call from outer let ----
+			{
+				Code:     "export {}; let foo = Array; { namespace foo {} foo(1); } foo(2);",
+				Output:   []string{"export {}; let foo = Array; { namespace foo {} foo(1); } new foo(2);"},
+				FileName: "file.ts",
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "enforce",
+					Line:      1,
+					Column:    58,
+					EndLine:   1,
+					EndColumn: 64,
+				}},
+			},
+			{
+				Code:     "export {}; let foo = Array; { namespace foo { export const x = 1; } foo(1); } foo(2);",
+				Output:   []string{"export {}; let foo = Array; { namespace foo { export const x = 1; } foo(1); } new foo(2);"},
+				FileName: "file.ts",
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "enforce",
+					Line:      1,
+					Column:    79,
+					EndLine:   1,
+					EndColumn: 85,
+				}},
+			},
+			{
+				Code:     "export {}; let foo: any; { namespace foo { export const x = 1; } foo = Array; foo(1); } foo(2);",
+				Output:   []string{"export {}; let foo: any; { namespace foo { export const x = 1; } foo = Array; new foo(1); } foo(2);"},
+				FileName: "file.ts",
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "enforce",
+					Line:      1,
+					Column:    79,
+					EndLine:   1,
+					EndColumn: 85,
+				}},
+			},
+			// ---- Declared WebAssembly global aliases match upstream ReferenceTracker ----
+			enforceInvalid(lines(
+				"const WA = WebAssembly;",
+				"WA.Module(buffer);",
+			), "WA.Module(buffer)", "WebAssembly.Module"),
+			enforceInvalid(lines(
+				"const Module = WebAssembly.Module;",
+				"Module(buffer);",
+			), "Module(buffer)", "WebAssembly.Module"),
 			// ---- Dimension 4: parenthesized receiver and callee wrappers are transparent ----
 			enforceInvalid("const value = (globalThis).Array();", "(globalThis).Array()", "Array"),
 			// ---- Dimension 4: multi-level parenthesized receivers are transparent ----
