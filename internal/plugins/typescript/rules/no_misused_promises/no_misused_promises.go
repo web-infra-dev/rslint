@@ -638,25 +638,15 @@ func (c *noMisusedPromisesChecker) returnsThenable(node *ast.Node) bool {
 	return c.classifyFunctionType(node, checker.Checker_getApparentType(tc, tc.GetTypeAtLocation(node)))&typeClassThenable != 0
 }
 
-// isContextualVoidWithThenableExpr reports whether `contextNode` has a
-// void-returning contextual function type and `expr` returns a thenable.
-// Non-callable expressions return false without querying the checker; cheap
-// non-context-sensitive expressions check `returnsThenable` first to avoid
-// expensive contextual lookups on complex enclosing calls or JSX components.
-func (c *noMisusedPromisesChecker) isContextualVoidWithThenableExpr(contextNode *ast.Node, expr *ast.Node) bool {
-	if c.isGuaranteedNonCallable(expr) {
-		return false
-	}
-	tc := c.ctx.TypeChecker
-	if isCheapNonContextSensitiveExpr(expr, 0) || isIntrinsicLiteralExpression(expr) {
-		if !c.returnsThenable(expr) {
-			return false
-		}
-		contextualType := checker.Checker_getContextualType(tc, contextNode, checker.ContextFlagsNone)
-		return contextualType != nil && c.isVoidReturningFunctionType(contextNode, contextualType)
-	}
-	contextualType := checker.Checker_getContextualType(tc, contextNode, checker.ContextFlagsNone)
-	return contextualType != nil && c.isVoidReturningFunctionType(contextNode, contextualType) && c.returnsThenable(expr)
+func (c *noMisusedPromisesChecker) expectsVoidCallback(node *ast.Node) bool {
+	target := c.ctx.TypeChecker.GetContextualType(node, checker.ContextFlagsNone)
+	return target != nil && c.isVoidReturningFunctionType(node, target)
+}
+
+// Inferred properties and return values often have no contextual type.
+// Check the target before walking the overloads of the supplied function.
+func (c *noMisusedPromisesChecker) isThenableInVoidContext(expr *ast.Node) bool {
+	return !c.isGuaranteedNonCallable(expr) && c.expectsVoidCallback(expr) && c.returnsThenable(expr)
 }
 
 func (c *noMisusedPromisesChecker) checkArrayPredicates(node *ast.Node) {
@@ -822,10 +812,18 @@ func (c *noMisusedPromisesChecker) checkJSXAttribute(node *ast.Node) {
 		return
 	}
 	expression := attr.Initializer.AsJsxExpression().Expression
-	if expression == nil {
+	if expression == nil || c.isGuaranteedNonCallable(expression) {
 		return
 	}
-	if c.isContextualVoidWithThenableExpr(attr.Initializer, expression) {
+	// Resolving a JSX attribute's context can instantiate the entire component.
+	// Keep the value-first check local to JSX for expressions independent of it.
+	var misused bool
+	if isCheapNonContextSensitiveExpr(expression, 0) || isIntrinsicLiteralExpression(expression) {
+		misused = c.returnsThenable(expression) && c.expectsVoidCallback(attr.Initializer)
+	} else {
+		misused = c.expectsVoidCallback(attr.Initializer) && c.returnsThenable(expression)
+	}
+	if misused {
 		c.ctx.ReportNode(attr.Initializer, buildVoidReturnAttributeMessage())
 	}
 }
@@ -1190,73 +1188,48 @@ func (c *noMisusedPromisesChecker) checkClassLikeOrInterfaceNode(node *ast.Node)
 }
 
 func (c *noMisusedPromisesChecker) checkProperty(node *ast.Node) {
-	tc := c.ctx.TypeChecker
+	value := node.Name()
 	if ast.IsPropertyAssignment(node) {
-		property := node.AsPropertyAssignment()
-		if c.isContextualVoidWithThenableExpr(property.Initializer, property.Initializer) {
-			if ast.IsFunctionLike(property.Initializer) {
-				if returnType := property.Initializer.Type(); returnType != nil {
-					c.ctx.ReportNode(returnType, buildVoidReturnPropertyMessage())
-				} else {
-					c.ctx.ReportRange(
-						utils.GetFunctionHeadLoc(c.ctx.SourceFile, property.Initializer),
-						buildVoidReturnPropertyMessage(),
-					)
-				}
-			} else {
-				c.ctx.ReportNode(property.Initializer, buildVoidReturnPropertyMessage())
-			}
-		}
-	} else if ast.IsShorthandPropertyAssignment(node) {
-		name := node.Name()
-		if !c.returnsThenable(name) {
-			return
-		}
-		contextualType := checker.Checker_getContextualType(tc, name, checker.ContextFlagsNone)
-		if contextualType != nil && c.isVoidReturningFunctionType(name, contextualType) {
-			c.ctx.ReportNode(name, buildVoidReturnPropertyMessage())
-		}
-	} else if ast.IsMethodDeclaration(node) {
-		if ast.IsComputedPropertyName(node.Name()) {
-			return
-		}
-		obj := node.Parent
-		if !ast.IsObjectLiteralExpression(obj) || !c.returnsThenable(node) {
-			return
-		}
-		objType := checker.Checker_getContextualType(tc, obj, checker.ContextFlagsNone)
-		if objType == nil {
-			return
-		}
-		// Mirror upstream's `unionConstituents(objType).map(...).find(p => p)`:
-		// for object literals assigned to `T | undefined` (or any union),
-		// the member must be looked up on each constituent individually
-		// because TS's getPropertyOfType on the union returns nothing when
-		// the property is missing from any branch.
-		memberName := node.Name().Text()
-		var objBuf [1]*checker.Type
-		var propertySymbol *ast.Symbol
-		for _, part := range unionParts(objType, &objBuf) {
-			if sym := checker.Checker_getPropertyOfType(tc, part, memberName); sym != nil {
-				propertySymbol = sym
-				break
-			}
-		}
-		if propertySymbol == nil {
-			return
-		}
+		value = node.Initializer()
+	}
+	if c.isThenableInVoidContext(value) {
+		c.reportVoidReturnProperty(value)
+	}
+}
 
-		contextualType := tc.GetTypeOfSymbolAtLocation(propertySymbol, node.Name())
-		if c.isVoidReturningFunctionType(node.Name(), contextualType) {
-			if node.Type() != nil {
-				c.ctx.ReportNode(node.Type(), buildVoidReturnPropertyMessage())
-			} else {
-				c.ctx.ReportRange(
-					utils.GetFunctionHeadLoc(c.ctx.SourceFile, node),
-					buildVoidReturnPropertyMessage(),
-				)
-			}
+func (c *noMisusedPromisesChecker) checkObjectLiteralMethod(node *ast.Node) {
+	if !ast.IsObjectLiteralExpression(node.Parent) || ast.IsComputedPropertyName(node.Name()) {
+		return
+	}
+	tc := c.ctx.TypeChecker
+	objType := tc.GetContextualType(node.Parent, checker.ContextFlagsNone)
+	if objType == nil {
+		return
+	}
+	// Match upstream's first constituent with this member. Looking up the
+	// whole union would miss methods on optional objects such as T | undefined.
+	name := node.Name()
+	for _, part := range utils.UnionTypeParts(objType) {
+		member := tc.GetPropertyOfType(part, name.Text())
+		if member == nil {
+			continue
 		}
+		target := tc.GetTypeOfSymbolAtLocation(member, name)
+		if c.isVoidReturningFunctionType(name, target) && c.returnsThenable(node) {
+			c.reportVoidReturnProperty(node)
+		}
+		return
+	}
+}
+
+func (c *noMisusedPromisesChecker) reportVoidReturnProperty(value *ast.Node) {
+	message := buildVoidReturnPropertyMessage()
+	if !ast.IsFunctionLike(value) {
+		c.ctx.ReportNode(value, message)
+	} else if returnType := value.Type(); returnType != nil {
+		c.ctx.ReportNode(returnType, message)
+	} else {
+		c.ctx.ReportRange(utils.GetFunctionHeadLoc(c.ctx.SourceFile, value), message)
 	}
 }
 
@@ -1281,7 +1254,7 @@ func (c *noMisusedPromisesChecker) checkReturnStatement(node *ast.Node) {
 	if unannotatedFunctionHasNoContextualReturn(functionNode) {
 		return
 	}
-	if c.isContextualVoidWithThenableExpr(ret.Expression, ret.Expression) {
+	if c.isThenableInVoidContext(ret.Expression) {
 		c.ctx.ReportNode(ret.Expression, buildVoidReturnReturnValueMessage())
 	}
 }
@@ -1386,7 +1359,7 @@ var NoMisusedPromisesRule = rule.CreateRule(rule.Rule{
 			}
 			if opts.ChecksVoidReturnOpts.Properties {
 				listeners[ast.KindPropertyAssignment] = c.checkProperty
-				listeners[ast.KindMethodDeclaration] = c.checkProperty
+				listeners[ast.KindMethodDeclaration] = c.checkObjectLiteralMethod
 				listeners[ast.KindShorthandPropertyAssignment] = c.checkProperty
 			}
 			if opts.ChecksVoidReturnOpts.Returns {

@@ -665,6 +665,29 @@ const handlers: Handlers = {
 					{MessageId: "voidReturnProperty", Line: 19},
 				},
 			},
+			// The same handlers need checking when the target expects void callbacks.
+			{
+				Code: `
+declare function load(id: number): void;
+declare function load(id: string): Promise<void>;
+type Hooks = {
+  load(id: string): void;
+  onLoad(id: string): void;
+  save(): void;
+};
+const inferred = { load, onLoad: load, async save() {} };
+const checked: Hooks | undefined = {
+  load,
+  onLoad: load,
+  async save() {},
+};
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "voidReturnProperty", Line: 11},
+					{MessageId: "voidReturnProperty", Line: 12},
+					{MessageId: "voidReturnProperty", Line: 13},
+				},
+			},
 			// Heritage clauses with mixed non-callable fields and async method/property overrides.
 			{
 				Code: `
@@ -868,6 +891,19 @@ func buildObjectLiteralReturnsFixture(count int) string {
 	for i := range count {
 		fmt.Fprintf(&sb, "export function defaults%d() { return { a: 1, b: 2, c: 3, d: 4 }; }\n", i)
 	}
+	return sb.String()
+}
+
+func buildInferredPropertiesFixture(overloads int, property string) string {
+	var sb strings.Builder
+	for i := range overloads {
+		fmt.Fprintf(&sb, "declare function format(key: %d): string;\n", i)
+	}
+	sb.WriteString("export const columns = [\n")
+	for i := range 200 {
+		fmt.Fprintf(&sb, "  { id: %d, %s },\n", i, property)
+	}
+	sb.WriteString("];\n")
 	return sb.String()
 }
 
@@ -1086,6 +1122,17 @@ func measureLintPassCost(t *testing.T, fileName string, code string) (allocs flo
 }
 
 func TestNoMisusedPromisesObjectLiteralAllocsAndVariadicScaling(t *testing.T) {
+	for _, property := range []string{"format", "render: format", "getFormatter() { return format; }"} {
+		t.Run("inferred properties skip overloads/"+property, func(t *testing.T) {
+			// With no target callback type, adding overloads should cost nothing per property.
+			single := measureLintPassAllocs(t, "columns.ts", buildInferredPropertiesFixture(1, property))
+			overloaded := measureLintPassAllocs(t, "columns.ts", buildInferredPropertiesFixture(32, property))
+			if extra := overloaded - single; extra > 20 {
+				t.Fatalf("32 overloads added %.1f allocs/pass over one signature (%.1f vs %.1f), want <= 20", extra, overloaded, single)
+			}
+		})
+	}
+
 	t.Run("unannotated object literal returns avoid eager object type construction", func(t *testing.T) {
 		// Compare against 60 boolean-return functions in the same build so shared
 		// internal/linter per-pass overhead cancels out under -gcflags/-race.
@@ -1318,6 +1365,10 @@ func runNoMisusedPromisesBenchmark(b *testing.B, fileName string, code string) {
 }
 
 func BenchmarkNoMisusedPromises(b *testing.B) {
+	b.Run("InferredProperties", func(b *testing.B) {
+		runNoMisusedPromisesBenchmark(b, "columns.ts", buildInferredPropertiesFixture(32, "format"))
+	})
+
 	b.Run("JSXLiteralPropsAndReturns", func(b *testing.B) {
 		var sb strings.Builder
 		sb.WriteString(`
