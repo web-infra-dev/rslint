@@ -104,7 +104,11 @@ func (staticEvaluator *StaticStringEvaluator) isKnownObjectOperation(call, calle
 			return false
 		}
 		staticEvaluator.markMutationArgument(call.Arguments(), 0)
-		staticEvaluator.recordBuiltinTransfers(call, builtin, name)
+		if staticEvaluator.trackCallEscapes {
+			VisitBuiltinTransfers(name, call.Arguments(), func(target, value *ast.Node, copied bool) {
+				staticEvaluator.recordStoredReferences(target, value, call, copied)
+			})
+		}
 		if builtin == "Reflect" && name == "set" {
 			staticEvaluator.markMutationArgument(call.Arguments(), 3)
 		}
@@ -273,6 +277,20 @@ func (staticEvaluator *StaticStringEvaluator) markReturnedReferences(node *ast.N
 // Index references stored after an object's initializer, including writes made
 // through aliases. The index is built once with the other reference facts.
 func (staticEvaluator *StaticStringEvaluator) recordStoredReferences(target, value, site *ast.Node, copied bool) {
+	store := staticReferenceTransfer{value: value, site: site, copied: copied}
+	staticEvaluator.walkReferenceOrigins(target, false, &store, nil)
+}
+
+// VisitContainerReferences follows all possible origins of a container,
+// including saved aliases. With contents it also visits the values stored in it.
+func (e *StaticStringEvaluator) VisitContainerReferences(node *ast.Node, contents bool, visit func(*ast.Node)) {
+	e.ensureReferenceFlags()
+	e.walkReferenceOrigins(node, contents, nil, visit)
+}
+
+// A store follows aliases of its destination at the write site. A query
+// follows all possible contents, including earlier values kept by aliases.
+func (staticEvaluator *StaticStringEvaluator) walkReferenceOrigins(target *ast.Node, contents bool, store *staticReferenceTransfer, yield func(*ast.Node)) {
 	visited := make(map[*ast.Symbol]bool)
 	var visit func(*ast.Node, bool)
 	visit = func(node *ast.Node, nested bool) {
@@ -280,21 +298,33 @@ func (staticEvaluator *StaticStringEvaluator) recordStoredReferences(target, val
 		if node == nil {
 			return
 		}
+		if yield != nil {
+			yield(node)
+		}
 		if ast.IsIdentifier(node) {
 			symbol := staticEvaluator.referenceSymbol(node)
 			if symbol == nil || visited[symbol] {
 				return
 			}
 			visited[symbol] = true
-			if staticEvaluator.storedReferences == nil {
-				staticEvaluator.storedReferences = make(map[*ast.Symbol][]staticReferenceTransfer)
-			}
-			staticEvaluator.storedReferences[symbol] = append(staticEvaluator.storedReferences[symbol], staticReferenceTransfer{value: value, site: site, copied: copied})
-			latest := staticEvaluator.latestBindingAt(symbol, site)
-			for _, transfer := range staticEvaluator.storedReferences[symbol] {
-				if transfer.binding && transferAvailableAt(transfer, site) && (latest == nil || transfer.site.End() >= latest.End()) {
-					visit(transfer.value, nested)
+			var latest *ast.Node
+			if store != nil {
+				if staticEvaluator.storedReferences == nil {
+					staticEvaluator.storedReferences = make(map[*ast.Symbol][]staticReferenceTransfer)
 				}
+				staticEvaluator.storedReferences[symbol] = append(staticEvaluator.storedReferences[symbol], *store)
+				latest = staticEvaluator.latestBindingAt(symbol, store.site)
+			} else if declaration := symbol.ValueDeclaration(); declaration != nil {
+				yield(declaration)
+			}
+			for _, transfer := range staticEvaluator.storedReferences[symbol] {
+				if !transfer.binding && !contents {
+					continue
+				}
+				if store != nil && (!transferAvailableAt(transfer, store.site) || latest != nil && transfer.site.End() < latest.End()) {
+					continue
+				}
+				visit(transfer.value, nested)
 			}
 			if latest != nil {
 				return
@@ -343,16 +373,23 @@ func (staticEvaluator *StaticStringEvaluator) recordStoredReferences(target, val
 						visit(property.AsPropertyAssignment().Initializer, true)
 					case ast.KindShorthandPropertyAssignment:
 						visit(property.Name(), true)
+					case ast.KindSpreadAssignment:
+						if contents {
+							visit(property.Expression(), true)
+						}
 					}
 				}
 			}
 		case ast.KindArrayLiteralExpression:
 			if nested {
 				for _, element := range node.AsArrayLiteralExpression().Elements.Nodes {
+					if contents && ast.IsSpreadElement(element) {
+						element = element.Expression()
+					}
 					visit(element, true)
 				}
 			}
 		}
 	}
-	visit(target, false)
+	visit(target, contents)
 }

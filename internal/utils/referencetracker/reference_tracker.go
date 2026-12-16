@@ -616,7 +616,7 @@ func (tracker *Tracker) TrackExpression(node *ast.Node, value *Trace) {
 		} else if tracker.writes != nil {
 			tracker.trackArgument(node, value)
 		}
-	case ast.KindArrayLiteralExpression:
+	case ast.KindArrayLiteralExpression, ast.KindPropertyAssignment:
 		if tracker.writes != nil {
 			tracker.trackArgument(node, value)
 		}
@@ -643,7 +643,9 @@ func (tracker *Tracker) TrackExpression(node *ast.Node, value *Trace) {
 			return
 		}
 		property := parent.AsShorthandPropertyAssignment()
-		if property != nil && property.ObjectAssignmentInitializer == node {
+		if tracker.writes != nil && property.Name() == node {
+			tracker.trackArgument(node, value)
+		} else if property.ObjectAssignmentInitializer == node {
 			tracker.TrackBinding(property.Name(), value)
 		}
 	}

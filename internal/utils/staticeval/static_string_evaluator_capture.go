@@ -239,35 +239,34 @@ func transferAvailableAt(transfer staticReferenceTransfer, point *ast.Node) bool
 	return !ast.IsNodeDescendantOf(transfer.site, point) && evaluatedBy(transfer.site, point)
 }
 
-func (e *StaticStringEvaluator) recordBuiltinTransfers(call *ast.Node, builtin, name string) {
-	if !e.trackCallEscapes {
-		return
-	}
-	args := call.Arguments()
+// VisitBuiltinTransfers reports references stored by an Object or Reflect
+// mutator. Callers that resolve indirect calls pass the effective arguments.
+func VisitBuiltinTransfers(name string, args []*ast.Node, store func(target, value *ast.Node, copied bool)) {
 	if len(args) < 2 || ast.IsSpreadElement(args[0]) {
 		return
 	}
-	if builtin == "Object" && name == "assign" {
+	switch name {
+	case "assign":
 		for _, source := range args[1:] {
 			if ast.IsSpreadElement(source) {
 				source = source.Expression()
 			}
-			e.recordStoredReferences(args[0], source, call, true)
+			store(args[0], source, true)
 		}
-	}
-	if (builtin == "Object" || builtin == "Reflect") && name == "setPrototypeOf" {
-		e.recordStoredReferences(args[0], args[1], call, false)
-	}
-	if (builtin == "Object" || builtin == "Reflect") && name == "defineProperty" && len(args) >= 3 {
-		e.recordStoredReferences(args[0], args[2], call, true)
-	}
-	if builtin == "Object" && name == "defineProperties" {
-		e.recordStoredReferences(args[0], args[1], call, true)
-	}
-	if builtin == "Reflect" && name == "set" && len(args) >= 3 {
-		e.recordStoredReferences(args[0], args[2], call, false)
-		if len(args) >= 4 {
-			e.recordStoredReferences(args[3], args[2], call, false)
+	case "setPrototypeOf":
+		store(args[0], args[1], false)
+	case "defineProperty":
+		if len(args) >= 3 {
+			store(args[0], args[2], true)
+		}
+	case "defineProperties":
+		store(args[0], args[1], true)
+	case "set":
+		if len(args) >= 3 {
+			store(args[0], args[2], false)
+			if len(args) >= 4 {
+				store(args[3], args[2], false)
+			}
 		}
 	}
 }

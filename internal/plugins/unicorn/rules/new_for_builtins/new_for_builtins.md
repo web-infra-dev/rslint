@@ -47,9 +47,11 @@ target, `const patch = Object.assign(globalThis, {}); patch.Array = fn;` also
 prevents a fix for `Array()`.
 
 The same checks apply to `new Object(globalThis)` and aliases of `Reflect.apply`.
-When an argument array may have changed or a variable can hold functions
-with different bound arguments, Rslint may skip a fix because it cannot
-determine which properties were written.
+For example, `Reflect.apply.bind(null, Object.assign, null, args)` reads the
+elements of `args` when the bound function runs.
+`Object.assign.bind(null, ...args)` reads them during binding. Rslint skips
+edits when changes to the argument list or different bound arguments make
+the affected builtin uncertain.
 
 Replacing a `Date()` call can discard side effects. Rslint leaves
 `(count++, Date)()`, `globalThis[(obj.key, "Date")]()` and

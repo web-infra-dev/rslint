@@ -929,14 +929,31 @@ func isAggregateLiteral(node *ast.Node) bool {
 		node.Kind == ast.KindRegularExpressionLiteral)
 }
 
-// ResolveContainerInitializer follows stable aliases to their initializer and
-// reports whether its contents can still be read at this use. The current call may
-// itself let the container escape after its arguments have been evaluated.
+// ResolveContainerInitializer follows stable aliases and checks whether the
+// contents of the initializer are still available at this read.
 func (e *StaticStringEvaluator) ResolveContainerInitializer(node *ast.Node) (*ast.Node, bool) {
-	view := StaticStringEvaluator{
-		typeChecker: e.typeChecker, sourceFile: e.sourceFile,
-		referenceResolver: e.referenceResolver, capturePoint: node,
+	return e.resolveContainerInitializer(node, node, nil)
+}
+
+// ResolveArgumentList checks a list just before the consumer unpacks it.
+// A bound argument is retained by its original call without being unpacked
+// or mutated there. All intervening calls still count as possible mutations.
+func (e *StaticStringEvaluator) ResolveArgumentList(node, call *ast.Node) (*ast.Node, bool) {
+	point := call.Expression()
+	if args := call.Arguments(); len(args) != 0 {
+		point = args[len(args)-1]
 	}
+	return e.resolveContainerInitializer(node, point, node.Parent)
+}
+
+func (e *StaticStringEvaluator) resolveContainerInitializer(node, point, capture *ast.Node) (*ast.Node, bool) {
+	if e == nil || node == nil {
+		return nil, false
+	}
+	if !canCaptureAt(point) {
+		point = nil
+	}
+	node = utils.SkipAssertionsAndParens(node)
 	unchanged := true
 	seen := make(map[*ast.Symbol]bool)
 	for ast.IsIdentifier(node) {
@@ -944,12 +961,8 @@ func (e *StaticStringEvaluator) ResolveContainerInitializer(node *ast.Node) (*as
 		if !ok || seen[symbol] {
 			return nil, false
 		}
-		if !view.referenceFlagsComputed {
-			e.ensureReferenceFlags()
-			view.useReferenceFacts(e)
-		}
 		seen[symbol] = true
-		unchanged = unchanged && !view.hasPropertyMutation(symbol)
+		unchanged = unchanged && !e.hasPropertyMutationAt(symbol, point, capture)
 		node = utils.SkipAssertionsAndParens(init)
 	}
 	return node, unchanged
@@ -2520,6 +2533,10 @@ func (staticEvaluator *StaticStringEvaluator) hasWrites(symbol *ast.Symbol) bool
 }
 
 func (staticEvaluator *StaticStringEvaluator) hasPropertyMutation(symbol *ast.Symbol) bool {
+	return staticEvaluator.hasPropertyMutationAt(symbol, staticEvaluator.capturePoint, nil)
+}
+
+func (staticEvaluator *StaticStringEvaluator) hasPropertyMutationAt(symbol *ast.Symbol, point, capture *ast.Node) bool {
 	if staticEvaluator.sourceFile == nil ||
 		(staticEvaluator.typeChecker == nil && staticEvaluator.referenceResolver == nil) {
 		return true
@@ -2527,7 +2544,7 @@ func (staticEvaluator *StaticStringEvaluator) hasPropertyMutation(symbol *ast.Sy
 	if staticEvaluator.referenceFlagsFor(symbol)&staticReferencePropertyMutation == 0 {
 		return false
 	}
-	point, facts := staticEvaluator.capturePoint, staticEvaluator.escapeFacts
+	facts := staticEvaluator.escapeFacts
 	if point == nil || facts == nil || facts.explicit[symbol] {
 		return true
 	}
@@ -2537,6 +2554,9 @@ func (staticEvaluator *StaticStringEvaluator) hasPropertyMutation(symbol *ast.Sy
 		return true
 	}
 	for site := range facts.sites[symbol] {
+		if site == capture {
+			continue
+		}
 		if executionRoot(site) != root || evaluatedBy(site, point) {
 			return true
 		}
