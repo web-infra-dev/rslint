@@ -130,10 +130,18 @@ func unsupportedBinderFlow(node *ast.Node) bool {
 		if node.Label() != nil {
 			return true
 		}
+	case ast.KindWhileStatement:
+		if isAlwaysTruthyTest(node.AsWhileStatement().Expression) {
+			return true
+		}
+	case ast.KindDoStatement:
+		if isAlwaysTruthyTest(node.AsDoStatement().Expression) {
+			return true
+		}
 	case ast.KindBlock, ast.KindEmptyStatement, ast.KindDebuggerStatement,
 		ast.KindVariableStatement, ast.KindVariableDeclarationList, ast.KindVariableDeclaration,
 		ast.KindExpressionStatement, ast.KindReturnStatement, ast.KindThrowStatement,
-		ast.KindIfStatement, ast.KindWhileStatement, ast.KindDoStatement,
+		ast.KindIfStatement,
 		ast.KindParenthesizedExpression, ast.KindConditionalExpression,
 		ast.KindPrefixUnaryExpression, ast.KindPostfixUnaryExpression,
 		ast.KindCallExpression, ast.KindNewExpression,

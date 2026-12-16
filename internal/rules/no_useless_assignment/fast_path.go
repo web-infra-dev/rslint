@@ -100,10 +100,15 @@ type fastLivenessWalker struct {
 	activeOrder  []int
 	activeCount  int
 
-	// Direct lexical scope tracking: when currentScope equals directScope[idx]
-	// (a non-nil ast.KindBlock whose Locals() directly binds symbols[idx].sym), a
-	// reference identifier with matching name in currentScope is guaranteed to
-	// resolve to symbols[idx].sym without invoking binder.NameResolver.Resolve.
+	// Direct lexical scope tracking: TypeScript's binder allocates a Locals()
+	// table only on ContainerFlagsHasLocals scope containers (function/static-
+	// block roots, Blocks with lexical declarations, For*/CaseBlock/CatchClause).
+	// Blocks with Locals() == nil are no-ops in binder.NameResolver.Resolve.
+	// When currentScope equals directScope[idx] (a non-SourceFile container
+	// whose Locals() directly binds symbols[idx].sym) and no intervening scope
+	// container with Locals() != nil or ClassLike was entered, any value
+	// reference identifier matching name is guaranteed to resolve directly to
+	// symbols[idx].sym without calling binder.NameResolver.Resolve.
 	currentScope *ast.Node
 	directScope  []*ast.Node
 
@@ -285,11 +290,15 @@ func (w *fastLivenessWalker) promoteActiveToMap() {
 	w.activeSlots = w.activeSlots[:0]
 }
 
-// computeDirectScope returns w.currentScope when it is a non-SourceFile local
-// scope container (function/static-block root, Block, ForStatement, CaseBlock,
-// or CatchClause) whose Locals() table directly binds name to sym. Inside that
-// scope with no intervening scope container, binder.NameResolver.Resolve is
-// guaranteed to resolve any value reference of name directly to sym.
+// computeDirectScope returns w.currentScope when it is a non-SourceFile
+// ContainerFlagsHasLocals scope container (function/static-block root, Block,
+// ForStatement, ForInStatement, ForOfStatement, CaseBlock, or CatchClause)
+// whose Locals() table directly binds name to sym. Because we never enter type
+// nodes, decorators, `with` bodies, or nested functions during synchronous
+// walks, and ClassLike clears currentScope, binder.NameResolver.Resolve is
+// guaranteed to resolve any value reference of name in w.currentScope directly
+// to sym (for a function root, every walked node sits under root.Body(), so
+// NameResolver's parameter-list restriction never triggers).
 func (w *fastLivenessWalker) computeDirectScope(name string, sym *ast.Symbol) *ast.Node {
 	s := w.currentScope
 	if s == nil || s.Kind == ast.KindSourceFile {
@@ -301,18 +310,9 @@ func (w *fastLivenessWalker) computeDirectScope(name string, sym *ast.Symbol) *a
 	return nil
 }
 
-func (w *fastLivenessWalker) activate(idx int, recordDirectScope bool) {
-	if w.symbols[idx].resolved || w.activeFlag[idx] {
-		return
-	}
-	name := w.symbols[idx].firstWrite.Text()
-	if recordDirectScope {
-		w.directScope[idx] = w.computeDirectScope(name, w.symbols[idx].sym)
-	}
+func (w *fastLivenessWalker) insertActive(name string, idx int) {
 	w.activeFlag[idx] = true
-	w.activeOrder = append(w.activeOrder, idx)
 	w.activeCount++
-
 	if !w.useActiveMap {
 		if len(w.activeSlots) < smallLookupLimit {
 			w.activeSlots = append(w.activeSlots, activeSlot{name: name, idx: idx})
@@ -328,27 +328,23 @@ func (w *fastLivenessWalker) activate(idx int, recordDirectScope bool) {
 	w.activeHead[name] = idx
 }
 
-func (w *fastLivenessWalker) reactivateInPlace(idx int) {
+func (w *fastLivenessWalker) activate(idx int, recordDirectScope bool) {
 	if w.symbols[idx].resolved || w.activeFlag[idx] {
 		return
 	}
 	name := w.symbols[idx].firstWrite.Text()
-	w.activeFlag[idx] = true
-	w.activeCount++
+	if recordDirectScope {
+		w.directScope[idx] = w.computeDirectScope(name, w.symbols[idx].sym)
+	}
+	w.activeOrder = append(w.activeOrder, idx)
+	w.insertActive(name, idx)
+}
 
-	if !w.useActiveMap {
-		if len(w.activeSlots) < smallLookupLimit {
-			w.activeSlots = append(w.activeSlots, activeSlot{name: name, idx: idx})
-			return
-		}
-		w.promoteActiveToMap()
+func (w *fastLivenessWalker) reactivateInPlace(idx int) {
+	if w.symbols[idx].resolved || w.activeFlag[idx] {
+		return
 	}
-	if head, ok := w.activeHead[name]; ok {
-		w.activeNext[idx] = head
-	} else {
-		w.activeNext[idx] = -1
-	}
-	w.activeHead[name] = idx
+	w.insertActive(w.symbols[idx].firstWrite.Text(), idx)
 }
 
 // walkIsolated walks a block (such as catch or finally when try did not fall
@@ -468,6 +464,12 @@ func (w *fastLivenessWalker) walkStatementList(list *ast.NodeList) bool {
 		if w.unresolvedSingle == 0 {
 			return true
 		}
+		// Early-skip invariant: when activeCount == 0, no prior write can be
+		// affected by stmt returning/throwing/breaking. If stmt contains no
+		// pending single-write either, skipping it preserves soundness even if
+		// stmt terminates abruptly, because any subsequent write in this list
+		// would also be unreachable in cfg.DeadWrites (which never reports
+		// unreachable writes).
 		if w.activeCount == 0 && !w.hasPendingWriteIn(stmt) {
 			continue
 		}
@@ -720,10 +722,15 @@ func (w *fastLivenessWalker) walkStmt(node *ast.Node) bool {
 					w.activate(idx, false)
 				}
 				catchMark := len(w.activeOrder)
+				catchHeaderOk := true
 				if decl := catchClause.AsCatchClause().VariableDeclaration; decl != nil {
-					w.walkBindingPatternReads(decl.Name())
+					catchHeaderOk = w.walkBindingPatternReads(decl.Name())
 				}
-				catchFalls = w.walkStmt(catchBlock)
+				if catchHeaderOk {
+					catchFalls = w.walkStmt(catchBlock)
+				} else if w.hasPendingWriteIn(catchBlock) {
+					w.walkIsolated(catchBlock)
+				}
 				w.popSince(catchMark)
 				w.popSince(mark)
 			} else if w.hasPendingWriteIn(catchBlock) {
@@ -891,6 +898,11 @@ func (w *fastLivenessWalker) walkBindingPatternReads(node *ast.Node) bool {
 }
 
 func (w *fastLivenessWalker) walkExpr(node *ast.Node) bool {
+	// Early-skip invariant: walkExpr never activates writes (only statement-
+	// level VariableDeclaration and plain Assignment statements do). When
+	// activeCount == 0, no active variable can read from node or depend on
+	// whether node falls through; if node aborts via a static block, any later
+	// write is unreachable in cfg.DeadWrites and is never reported anyway.
 	if node == nil || w.activeCount == 0 {
 		return true
 	}
@@ -908,8 +920,13 @@ func (w *fastLivenessWalker) walkExpr(node *ast.Node) bool {
 		return true
 
 	case ast.KindTypeAliasDeclaration, ast.KindInterfaceDeclaration,
-		ast.KindTypeParameter, ast.KindDecorator:
+		ast.KindTypeParameter:
 		return true
+
+	case ast.KindDecorator:
+		// Decorators can execute arbitrary expressions (including aborting
+		// class static blocks) in reordered phases; bail out conservatively.
+		return false
 
 	case ast.KindParenthesizedExpression:
 		return w.walkExpr(node.AsParenthesizedExpression().Expression)
@@ -1064,6 +1081,11 @@ func (w *fastLivenessWalker) walkExpr(node *ast.Node) bool {
 
 	case ast.KindFunctionExpression, ast.KindArrowFunction, ast.KindFunctionDeclaration,
 		ast.KindMethodDeclaration, ast.KindConstructor, ast.KindGetAccessor, ast.KindSetAccessor:
+		// Parameter or member decorators evaluate synchronously in the
+		// enclosing code path and may abort; bail out conservatively to CFG.
+		if hasAnyDecorator(node) {
+			return false
+		}
 		if name := node.Name(); name != nil && name.Kind == ast.KindComputedPropertyName {
 			if !w.walkExpr(name) {
 				return false
@@ -1093,31 +1115,46 @@ func (w *fastLivenessWalker) walkExpr(node *ast.Node) bool {
 	return ok
 }
 
+func hasAnyDecorator(node *ast.Node) bool {
+	if ast.HasDecorators(node) {
+		return true
+	}
+	if ast.IsFunctionLikeDeclaration(node) {
+		for _, param := range node.Parameters() {
+			if ast.HasDecorators(param) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (w *fastLivenessWalker) walkJsx(opening *ast.Node, children *ast.NodeList) bool {
 	if !w.walkExpr(opening.TagName()) {
 		return false
 	}
 	var deferredKey *ast.Node
-	skipKey := false
 	var props []*ast.Node
 	if attrs := opening.Attributes(); attrs != nil {
 		props = attrs.Properties()
 	}
 	if w.automaticJSX && len(props) > 0 {
 		hasSpread := false
+		keyCount := 0
 		for _, prop := range props {
 			if ast.IsJsxSpreadAttribute(prop) {
 				hasSpread = true
 			} else if name := prop.Name(); name != nil && ast.IsIdentifier(name) && name.Text() == "key" {
-				if hasSpread {
-					// Spread + key may either reorder or keep source order depending on
-					// spread flattening; skip key conservatively in Phase 1.
-					skipKey = true
-					deferredKey = prop
-				} else if deferredKey == nil {
-					deferredKey = prop
-				}
+				keyCount++
+				deferredKey = prop
 			}
+		}
+		// Automatic JSX reorders a unique `key` after props/children unless a
+		// spread or duplicate `key` changes emit lowering. Bail out
+		// conservatively to CFG whenever spreads and `key` coexist or multiple
+		// `key` attributes appear.
+		if keyCount > 1 || (hasSpread && keyCount > 0) {
+			return false
 		}
 	}
 	for _, prop := range props {
@@ -1135,7 +1172,7 @@ func (w *fastLivenessWalker) walkJsx(opening *ast.Node, children *ast.NodeList) 
 			}
 		}
 	}
-	if deferredKey != nil && !skipKey {
+	if deferredKey != nil {
 		if !w.walkExpr(deferredKey) {
 			return false
 		}
@@ -1155,7 +1192,7 @@ func (w *fastLivenessWalker) walkClass(node *ast.Node) bool {
 	if class.Members != nil {
 		members = class.Members.Nodes
 		for _, member := range members {
-			if member.Kind == ast.KindClassStaticBlockDeclaration || ast.HasDecorators(member) {
+			if member.Kind == ast.KindClassStaticBlockDeclaration || hasAnyDecorator(member) {
 				return false
 			}
 		}
@@ -1214,57 +1251,53 @@ func (w *fastLivenessWalker) checkSyncRead(id *ast.Node) {
 		return
 	}
 	name := id.Text()
+	// Locate matching active candidate(s); uniqueIdx >= 0 iff exactly one
+	// active symbol currently has this name.
+	uniqueIdx := -1
+	head := -1
 	if !w.useActiveMap {
-		matchIdx := -1
 		matchCount := 0
 		for _, slot := range w.activeSlots {
 			if slot.name == name {
-				matchIdx = slot.idx
+				uniqueIdx = slot.idx
 				matchCount++
 			}
 		}
 		if matchCount == 0 {
 			return
 		}
-		if !scope.IsReferenceIdentifier(id) {
+		if matchCount > 1 {
+			uniqueIdx = -1
+		}
+	} else {
+		var ok bool
+		head, ok = w.activeHead[name]
+		if !ok {
 			return
 		}
-		if utils.IsWriteReference(id) && !isReadWriteReference(id) {
-			return
+		if w.activeNext[head] < 0 {
+			uniqueIdx = head
 		}
-		if matchCount == 1 && w.currentScope != nil && w.directScope[matchIdx] == w.currentScope {
-			w.markResolved(matchIdx)
-			return
-		}
-		resolved := w.ctx.Refs.ResolveInFile(id)
-		if resolved == nil {
-			return
-		}
+	}
+
+	if !scope.IsReferenceIdentifier(id) || (utils.IsWriteReference(id) && !isReadWriteReference(id)) {
+		return
+	}
+	if uniqueIdx >= 0 && w.currentScope != nil && w.directScope[uniqueIdx] == w.currentScope {
+		w.markResolved(uniqueIdx)
+		return
+	}
+	resolved := w.ctx.Refs.ResolveInFile(id)
+	if resolved == nil {
+		return
+	}
+	if !w.useActiveMap {
 		for _, slot := range w.activeSlots {
 			if slot.name == name && w.symbols[slot.idx].sym == resolved {
 				w.markResolved(slot.idx)
 				return
 			}
 		}
-		return
-	}
-
-	head, ok := w.activeHead[name]
-	if !ok {
-		return
-	}
-	if !scope.IsReferenceIdentifier(id) {
-		return
-	}
-	if utils.IsWriteReference(id) && !isReadWriteReference(id) {
-		return
-	}
-	if w.activeNext[head] < 0 && w.currentScope != nil && w.directScope[head] == w.currentScope {
-		w.markResolved(head)
-		return
-	}
-	resolved := w.ctx.Refs.ResolveInFile(id)
-	if resolved == nil {
 		return
 	}
 	for idx := head; idx >= 0; idx = w.activeNext[idx] {
@@ -1285,52 +1318,57 @@ func (w *fastLivenessWalker) peekClosure(node *ast.Node) {
 			return true
 		}
 		w.closureBudget--
-		if n.Kind == ast.KindIdentifier {
-			name := n.Text()
-			if !w.usePendMap {
-				matched := false
-				for _, slot := range w.pendingSlots {
-					if !w.symbols[slot.idx].resolved && slot.name == name {
-						matched = true
-						break
-					}
+		if n.Kind != ast.KindIdentifier {
+			return n.ForEachChild(visit)
+		}
+		name := n.Text()
+		head := -1
+		if !w.usePendMap {
+			matched := false
+			for _, slot := range w.pendingSlots {
+				if !w.symbols[slot.idx].resolved && slot.name == name {
+					matched = true
+					break
 				}
-				if !matched {
-					return false
-				}
-				if scope.IsReferenceIdentifier(n) && (!utils.IsWriteReference(n) || isReadWriteReference(n)) {
-					if resolved := w.ctx.Refs.ResolveInFile(n); resolved != nil {
-						for _, slot := range w.pendingSlots {
-							if !w.symbols[slot.idx].resolved && w.symbols[slot.idx].sym == resolved {
-								if !cfg.RunsSynchronouslyIn(n, w.root) {
-									w.symbols[slot.idx].captured = true
-									w.markResolved(slot.idx)
-								}
-								break
-							}
-						}
-					}
-				}
+			}
+			if !matched {
 				return false
 			}
-			if head, ok := w.pendingHead[name]; ok {
-				if scope.IsReferenceIdentifier(n) && (!utils.IsWriteReference(n) || isReadWriteReference(n)) {
-					if resolved := w.ctx.Refs.ResolveInFile(n); resolved != nil {
-						for idx := head; idx >= 0; idx = w.pendingNext[idx] {
-							if !w.symbols[idx].resolved && w.symbols[idx].sym == resolved {
-								if !cfg.RunsSynchronouslyIn(n, w.root) {
-									w.symbols[idx].captured = true
-									w.markResolved(idx)
-								}
-								break
-							}
-						}
-					}
-				}
+		} else {
+			var ok bool
+			head, ok = w.pendingHead[name]
+			if !ok {
+				return false
 			}
+		}
+		if !scope.IsReferenceIdentifier(n) || (utils.IsWriteReference(n) && !isReadWriteReference(n)) {
 			return false
 		}
-		return n.ForEachChild(visit)
+		resolved := w.ctx.Refs.ResolveInFile(n)
+		if resolved == nil {
+			return false
+		}
+		matchIdx := -1
+		if !w.usePendMap {
+			for _, slot := range w.pendingSlots {
+				if !w.symbols[slot.idx].resolved && slot.name == name && w.symbols[slot.idx].sym == resolved {
+					matchIdx = slot.idx
+					break
+				}
+			}
+		} else {
+			for idx := head; idx >= 0; idx = w.pendingNext[idx] {
+				if !w.symbols[idx].resolved && w.symbols[idx].sym == resolved {
+					matchIdx = idx
+					break
+				}
+			}
+		}
+		if matchIdx >= 0 && !cfg.RunsSynchronouslyIn(n, w.root) {
+			w.symbols[matchIdx].captured = true
+			w.markResolved(matchIdx)
+		}
+		return false
 	}
 	node.ForEachChild(visit)
 }
@@ -1464,88 +1502,28 @@ type namedEntry struct {
 
 func scanSubtreeReads(ctx *rule.RuleContext, outer *ast.Node, entries []*rootSymbolState) {
 	active := len(entries)
+	useMap := len(entries) > smallLookupLimit
 
-	// Small-entry fast path avoids allocating a map[string][]*rootSymbolState.
-	if len(entries) <= smallLookupLimit {
-		var namedBuf [smallLookupLimit]namedEntry
-		named := namedBuf[:0]
-		addSmall := func(name string, entry *rootSymbolState) {
-			for _, item := range named {
-				if item.name == name && item.entry == entry {
-					return
-				}
-			}
-			named = append(named, namedEntry{name: name, entry: entry})
-		}
-		for _, entry := range entries {
-			addSmall(entry.sym.Name(), entry)
-			addSmall(entry.firstWrite.Text(), entry)
-			for _, decl := range entry.sym.Declarations() {
-				if name := decl.Name(); name != nil && name.Kind == ast.KindIdentifier {
-					addSmall(name.Text(), entry)
-				}
-			}
-		}
-
-		var visit func(*ast.Node) bool
-		visit = func(n *ast.Node) bool {
-			if active == 0 {
-				return true
-			}
-			if n.Kind == ast.KindIdentifier {
-				text := n.Text()
-				matched := false
-				for _, item := range named {
-					if !item.entry.resolved && item.name == text {
-						matched = true
-						break
-					}
-				}
-				if !matched {
-					return false
-				}
-				if !scope.IsReferenceIdentifier(n) {
-					return false
-				}
-				if utils.IsWriteReference(n) && !isReadWriteReference(n) {
-					return false
-				}
-				resolved := ctx.Refs.ResolveInFile(n)
-				if resolved == nil {
-					return false
-				}
-				for _, item := range named {
-					if item.name != text {
-						continue
-					}
-					entry := item.entry
-					if entry.resolved || entry.sym != resolved {
-						continue
-					}
-					if !cfg.RunsSynchronouslyIn(n, entry.root) {
-						entry.captured = true
-						entry.resolved = true
-						entry.reads = nil
-						active--
-					} else {
-						entry.reads = append(entry.reads, n)
-					}
-					break
-				}
-				return active == 0
-			}
-			return n.ForEachChild(visit)
-		}
-		outer.ForEachChild(visit)
-		return
+	var namedBuf [smallLookupLimit]namedEntry
+	named := namedBuf[:0]
+	var byName map[string][]*rootSymbolState
+	if useMap {
+		byName = make(map[string][]*rootSymbolState, len(entries))
 	}
-
-	byName := make(map[string][]*rootSymbolState, len(entries))
 	addName := func(name string, entry *rootSymbolState) {
-		list := byName[name]
-		if !slices.Contains(list, entry) {
-			byName[name] = append(list, entry)
+		if useMap {
+			list := byName[name]
+			if !slices.Contains(list, entry) {
+				byName[name] = append(list, entry)
+			}
+			return
 		}
+		for _, item := range named {
+			if item.name == name && item.entry == entry {
+				return
+			}
+		}
+		named = append(named, namedEntry{name: name, entry: entry})
 	}
 	for _, entry := range entries {
 		addName(entry.sym.Name(), entry)
@@ -1562,38 +1540,62 @@ func scanSubtreeReads(ctx *rule.RuleContext, outer *ast.Node, entries []*rootSym
 		if active == 0 {
 			return true
 		}
-		if n.Kind == ast.KindIdentifier {
-			candidates := byName[n.Text()]
+		if n.Kind != ast.KindIdentifier {
+			return n.ForEachChild(visit)
+		}
+		text := n.Text()
+		var candidates []*rootSymbolState
+		if useMap {
+			candidates = byName[text]
 			if len(candidates) == 0 {
 				return false
 			}
-			if !scope.IsReferenceIdentifier(n) {
-				return false
-			}
-			if utils.IsWriteReference(n) && !isReadWriteReference(n) {
-				return false
-			}
-			resolved := ctx.Refs.ResolveInFile(n)
-			if resolved == nil {
-				return false
-			}
-			for _, entry := range candidates {
-				if entry.resolved || entry.sym != resolved {
-					continue
+		} else {
+			matched := false
+			for _, item := range named {
+				if !item.entry.resolved && item.name == text {
+					matched = true
+					break
 				}
-				if !cfg.RunsSynchronouslyIn(n, entry.root) {
-					entry.captured = true
-					entry.resolved = true
-					entry.reads = nil
-					active--
-				} else {
-					entry.reads = append(entry.reads, n)
-				}
-				break
 			}
-			return active == 0
+			if !matched {
+				return false
+			}
 		}
-		return n.ForEachChild(visit)
+		if !scope.IsReferenceIdentifier(n) || (utils.IsWriteReference(n) && !isReadWriteReference(n)) {
+			return false
+		}
+		resolved := ctx.Refs.ResolveInFile(n)
+		if resolved == nil {
+			return false
+		}
+		var target *rootSymbolState
+		if useMap {
+			for _, entry := range candidates {
+				if !entry.resolved && entry.sym == resolved {
+					target = entry
+					break
+				}
+			}
+		} else {
+			for _, item := range named {
+				if item.name == text && !item.entry.resolved && item.entry.sym == resolved {
+					target = item.entry
+					break
+				}
+			}
+		}
+		if target != nil {
+			if !cfg.RunsSynchronouslyIn(n, target.root) {
+				target.captured = true
+				target.resolved = true
+				target.reads = nil
+				active--
+			} else {
+				target.reads = append(target.reads, n)
+			}
+		}
+		return active == 0
 	}
 	outer.ForEachChild(visit)
 }

@@ -4166,6 +4166,16 @@ function f(mk: () => any) {
 		{Code: `function f(x: number) { x = 1; return x; }`},
 		// Export default reads local single-write binding.
 		{Code: `const value = 42; export default value;`},
+		// Always-truthy literal loop with `break` keeps earlier write live.
+		{Code: `function f() { const live = 1; console.log(live); let x = 1; while (1) { break; } console.log(x); }`},
+		// Automatic JSX spread + `key` falls back cleanly to CFG when no prop aborts.
+		{
+			Code:     `function App(p: Record<string, unknown>) { const x = 1; return <div {...p} key={1} after={x} />; }`,
+			Tsx:      true,
+			TSConfig: "tsconfig.react-jsx.json",
+		},
+		// Unreachable catch-body local after aborting catch destructuring key is not reported.
+		{Code: `function f() { try {} catch ({ [class { static { throw new Error(); } } as any]: e }: any) { const y = 2; void e; console.log(y); } }`},
 	}
 
 	invalid := []rule_tester.InvalidTestCase{
@@ -4393,6 +4403,98 @@ function f(mk: () => any) {
   console.log(v0);
 }`,
 			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 2, Column: 9}},
+		},
+		// Binder-flow parity when Phase 1 reduces variableCount to 1 before always-truthy literal loops.
+		{
+			Code:   `function f() { const live = 1; console.log(live); let x = 1; while (1) {} console.log(x); }`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 1, Column: 55}},
+		},
+		{
+			Code:   `function f() { const live = 1; console.log(live); let x = 1; while ("x") {} console.log(x); }`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 1, Column: 55}},
+		},
+		{
+			Code:   `function f() { const live = 1; console.log(live); let x = 1; while (/a/) {} console.log(x); }`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 1, Column: 55}},
+		},
+		{
+			Code:   `function f() { const live = 1; console.log(live); let x = 1; while (1n) {} console.log(x); }`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 1, Column: 55}},
+		},
+		{
+			Code:   `function f() { const live = 1; console.log(live); let x = 1; do {} while (1); console.log(x); }`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 1, Column: 55}},
+		},
+		{
+			Code: `function f() { const live = 1; console.log(live); let x = 0; x = 1; while (1) {} console.log(x); }`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unnecessaryAssignment", Line: 1, Column: 55},
+				{MessageId: "unnecessaryAssignment", Line: 1, Column: 62},
+			},
+		},
+		{
+			Code: `function f() { const live = 1; console.log(live); let x = 0; x = 1; do {} while (1); console.log(x); }`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unnecessaryAssignment", Line: 1, Column: 55},
+				{MessageId: "unnecessaryAssignment", Line: 1, Column: 62},
+			},
+		},
+		// Automatic JSX `key` + spread / duplicate `key` bail-outs.
+		{
+			Code:     `function App(p: Record<string, unknown>) { const x = 1; return <div {...p} key={class { static { throw new Error(); } }} after={x} />; }`,
+			Tsx:      true,
+			TSConfig: "tsconfig.react-jsx.json",
+			Errors:   []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 1, Column: 50}},
+		},
+		{
+			Code:     `function App() { const x = 1; return <div {...{}} key={x} prop={class { static { throw new Error(); } }} key={2} />; }`,
+			Tsx:      true,
+			TSConfig: "tsconfig.react-jsx.json",
+			Errors:   []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 1, Column: 24}},
+		},
+		{
+			Code:     `function App() { const x = 1; return <div key={x} prop={class { static { throw new Error(); } }} key={2} />; }`,
+			Tsx:      true,
+			TSConfig: "tsconfig.react-jsx.json",
+			Errors:   []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 1, Column: 24}},
+		},
+		{
+			Code:     `function App() { const x = 1; return <div {...{}} key={x} prop={class { static { throw new Error(); } }} />; }`,
+			Tsx:      true,
+			TSConfig: "tsconfig.react-jsx.json",
+			Errors:   []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 1, Column: 24}},
+		},
+		// Catch destructuring computed key that aborts prevents catch body from marking outer writes live.
+		{
+			Code:   `function f() { const x = 1; try {} catch ({ [class { static { throw new Error(); } } as any]: e }: any) { void e; console.log(x); } }`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 1, Column: 22}},
+		},
+		// Class method/constructor/setter parameter decorators aborting before subsequent read.
+		{
+			Code:   `function f(dec: any) { const x = 1; class C { m(@dec(class { static { throw new Error(); } }) p: any) { void p; } } void C; console.log(x); }`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 1, Column: 30}},
+		},
+		{
+			Code:   `function f(dec: any) { const x = 1; class C { constructor(@dec(class { static { throw new Error(); } }) p: any) { void p; } } void C; console.log(x); }`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 1, Column: 30}},
+		},
+		{
+			Code:   `function f(dec: any) { const x = 1; class C { @dec set s(@dec(class { static { throw new Error(); } }) p: any) { void p; } } void C; console.log(x); }`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 1, Column: 30}},
+		},
+		{
+			TSConfig: "tsconfig.strict-null-checks-only.json",
+			Code:     `function f(dec: any) { const x = 1; class C { set s(@dec(class { static { throw new Error(); } }) p: any) { void p; } } void C; console.log(x); }`,
+			Errors:   []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 1, Column: 30}},
+		},
+		// Object-literal method/setter parameter decorators aborting before subsequent property read.
+		{
+			Code:   `function f(dec: any) { const x = 1; const o = { m(@dec(class { static { throw new Error(); } }) p: any) { void p; }, y: x }; return o; }`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 1, Column: 30}},
+		},
+		{
+			Code:   `function f(dec: any) { const x = 1; const o = { set s(@dec(class { static { throw new Error(); } }) p: any) { void p; }, y: x }; return o; }`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 1, Column: 30}},
 		},
 	}
 
