@@ -1,0 +1,89 @@
+-- tsconfig.json --
+{
+  "compilerOptions": { "module": "CommonJS", "target": "ESNext", "strict": true, "types": [] }
+}
+-- factory.ts --
+export const regexpFactory = RegExp;
+export function ordinaryFn(x: string): string { return x; }
+-- imported.ts --
+import { regexpFactory, ordinaryFn } from "./factory";
+const bad = "\\1" + "(a)";
+const ok = "(a)\\1";
+declare function dynamicValue(): string;
+ordinaryFn(dynamicValue());
+ordinaryFn(bad);
+regexpFactory(ok);
+regexpFactory(dynamicValue());
+regexpFactory(bad);
+-- patterns.ts --
+namespace Patterns {
+  export const valid = "(a)\\1";
+  export const invalid = "\\1(a)";
+}
+var shared = "(a)\\1";
+-- merged.ts --
+const valid = "\\1(a)";
+const invalid = "(a)\\1";
+var shared = "\\1(a)";
+namespace Patterns {
+  export function inspect() {
+    const local = "\\1(a)";
+    RegExp(valid);
+    RegExp(invalid);
+    RegExp(shared);
+    RegExp(local);
+  }
+}
+-- local.ts --
+function update(list: string[]) { list[0] = "(a)\\1"; }
+const patterns = ["\\1(a)"];
+RegExp(patterns[0]);
+update(patterns);
+new RegExp(patterns[0]);
+const stable = ["\\1(a)"];
+RegExp(stable[0]);
+-- snapshots.ts --
+const arr = ["\\1(a)"];
+const first = arr[0];
+arr.push("x");
+RegExp(first);
+const obj = { p: "\\1(a)" };
+const saved = obj.p;
+Object.assign(obj, { p: "ok" });
+RegExp(saved);
+RegExp(obj.p);
+-- numeric-keys.ts --
+export {};
+const byKey = { "0": "safe", [-0]: "\\1(a)" };
+RegExp(byKey["0"]);
+const separate = { "0": "\\1(a)", "-0": "safe" };
+RegExp(separate["-0"]);
+-- destructuring.ts --
+export {};
+function update(list: string[]): any { list[0] = "(a)\\1"; return []; }
+
+const declared = ["\\1(a)"];
+const [, a = RegExp(declared[0])] = update(declared);
+const named = ["\\1(a)"];
+const { b = RegExp(named[0]) } = update(named);
+
+let r: RegExp;
+const array = ["\\1(a)"];
+[r = RegExp(array[0])] = update(array);
+const object = ["\\1(a)"];
+({ a: r = RegExp(object[0]) } = update(object));
+const shorthand = ["\\1(a)"];
+({ r = RegExp(shorthand[0]) } = update(shorthand));
+
+const nested = ["\\1(a)"];
+const { d: [e = RegExp(nested[0])] = update(nested) } = {};
+const computed = ["\\1(a)"];
+const { [RegExp(computed[0]).source]: key } = update(computed);
+
+const later = ["\\1(a)"];
+const { x = RegExp(later[0]), y = update(later) } = {};
+const after = ["\\1(a)"];
+const [z = RegExp(after[0])] = [];
+update(after);
+const rhs = ["\\1(a)"];
+const { first = update(rhs), second } = { second: RegExp(rhs[0]) };

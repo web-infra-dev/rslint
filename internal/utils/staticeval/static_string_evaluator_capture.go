@@ -37,26 +37,85 @@ func executionRoot(node *ast.Node) *ast.Node {
 	return nil
 }
 
+// TryEvalAtRead avoids starting a file-wide reference scan. A string returned
+// with deferred=true is a candidate only. It can rule out a match, but must
+// be checked with EvalAtRead before reporting one.
+func (e *StaticStringEvaluator) TryEvalAtRead(node *ast.Node) (value string, ok, deferred bool) {
+	if e.referenceFlagsComputed {
+		value, ok = e.EvalAtRead(node)
+		return value, ok, false
+	}
+	e.probing = true
+	value, ok = e.Eval(node)
+	e.probing = false
+	deferred = e.needsReferenceScan
+	e.needsReferenceScan = false
+	return value, ok, deferred
+}
+
+// EvalAtRead evaluates a string at the point its expression is read. With
+// call-escape tracking, a later invocation cannot change an already read value.
+func (e *StaticStringEvaluator) EvalAtRead(node *ast.Node) (string, bool) {
+	if !canCaptureAt(node) {
+		return e.Eval(node)
+	}
+	previous := e.capturePoint
+	e.capturePoint = node
+	defer func() { e.capturePoint = previous }()
+	return e.Eval(node)
+}
+
+func canCaptureAt(node *ast.Node) bool {
+	root := executionRoot(node)
+	for parent := node; parent != root; parent = parent.Parent {
+		// A later call can precede the next iteration or instance.
+		if ast.IsIterationStatement(parent, false) || ast.IsPropertyDeclaration(parent) && !ast.IsStatic(parent) {
+			return false
+		}
+	}
+	return true
+}
+
+// Destructuring evaluates its source before the pattern, including computed
+// keys and default values. Siblings within a pattern still run left to right.
+func destructuringParts(node *ast.Node) (pattern, source *ast.Node) {
+	// An omitted array element, as in [, x], has no binding name.
+	if ast.IsDeclarationBindingElement(node) && node.Name() != nil && ast.IsBindingPattern(node.Name()) {
+		return node.Name(), node.Initializer()
+	}
+	if ast.IsDestructuringAssignment(node) {
+		assignment := node.AsBinaryExpression()
+		return assignment.Left, assignment.Right
+	}
+	return nil, nil
+}
+
+func evaluatedBy(site, point *ast.Node) bool {
+	before := site.End() <= point.End()
+	left, right := site, point
+	if !before {
+		left, right = point, site
+	}
+	for part := left; part.Parent != nil && part.End() < right.End(); part = part.Parent {
+		pattern, source := destructuringParts(part.Parent)
+		if part == pattern && source != nil && ast.IsNodeDescendantOf(right, source) {
+			return !before
+		}
+	}
+	return before
+}
+
 // Capture immutable values at initialization, including primitive elements
 // copied into a fresh literal container. Containers retaining object references
 // use ordinary evaluation. Capture views share facts without another file scan.
 func (e *StaticStringEvaluator) capturedInitializer(initializer *ast.Node, symbol *ast.Symbol) staticEvalResult {
-	if !e.trackCallEscapes || e.capturePoint != nil && initializer.End() > e.capturePoint.Pos() {
+	if e.escapeFacts == nil || e.escapeFacts.collecting || e.capturePoint != nil && initializer.End() > e.capturePoint.Pos() {
 		return staticEvalResult{}
-	}
-	e.ensureReferenceFlags()
-	if e.escapeFacts == nil || e.escapeFacts.collecting || e.HasSideEffect(initializer, false) {
-		return staticEvalResult{}
-	}
-	for parent := initializer.Parent; parent != nil && parent != executionRoot(initializer); parent = parent.Parent {
-		if ast.IsIterationStatement(parent, false) {
-			return staticEvalResult{}
-		}
 	}
 	if result, found := e.escapeFacts.captures[symbol]; found {
 		return result
 	}
-	if e.escapeFacts.capturing[symbol] {
+	if e.escapeFacts.capturing[symbol] || !canCaptureAt(initializer) || e.HasSideEffect(initializer, false) {
 		return staticEvalResult{}
 	}
 	e.escapeFacts.capturing[symbol] = true
@@ -171,14 +230,13 @@ func transferAvailableAt(transfer staticReferenceTransfer, point *ast.Node) bool
 	if point == nil || executionRoot(point) != executionRoot(transfer.site) {
 		return true
 	}
-	end := point.Pos()
 	switch point.Kind {
 	case ast.KindCallExpression, ast.KindNewExpression, ast.KindTaggedTemplateExpression:
 		// Callee and argument evaluation finish before the invocation itself.
 		// Do not include the invocation's own stores as earlier transfers.
-		end = point.End()
+		return transfer.site != point && evaluatedBy(transfer.site, point)
 	}
-	return transfer.site != point && transfer.site.End() <= end
+	return !ast.IsNodeDescendantOf(transfer.site, point) && evaluatedBy(transfer.site, point)
 }
 
 func (e *StaticStringEvaluator) recordBuiltinTransfers(call *ast.Node, builtin, name string) {

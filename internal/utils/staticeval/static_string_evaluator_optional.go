@@ -13,6 +13,9 @@ func (state *staticEvaluationState) optionalChainShortCircuits(node *ast.Node, s
 		return result
 	}
 	result := state.computeOptionalChainShortCircuit(node, staticEvaluator)
+	if state.optionalShortCircuits == nil {
+		state.optionalShortCircuits = make(map[*ast.Node]bool)
+	}
 	state.optionalShortCircuits[node] = result
 	return result
 }

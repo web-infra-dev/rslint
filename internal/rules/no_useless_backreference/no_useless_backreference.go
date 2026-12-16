@@ -12,6 +12,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/regexputil"
 	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval/rulectx"
 	"github.com/web-infra-dev/rslint/internal/utils/typeutil"
 )
 
@@ -28,7 +29,7 @@ var NoUselessBackreferenceRule = rule.Rule{
 		}
 
 		mayUseRegExp := sourceMayUseRegExp(ctx)
-		var calleeCache *regExpCalleeCache
+		var cache *regExpConstructorCache
 		listeners := rule.RuleListeners{
 			ast.KindRegularExpressionLiteral: func(node *ast.Node) {
 				pattern, flags := utils.ExtractRegexPatternAndFlags(node.Text())
@@ -38,7 +39,7 @@ var NoUselessBackreferenceRule = rule.Rule{
 				if !mayContainBackreference(pattern) {
 					return
 				}
-				if mayUseRegExp && isRegexLiteralHandledByConstructor(ctx, node, calleeCache) {
+				if mayUseRegExp && isRegexLiteralHandledByConstructor(ctx, node, cache) {
 					return
 				}
 				rxFlags := regexputil.ParseRegexFlags(flags)
@@ -48,22 +49,15 @@ var NoUselessBackreferenceRule = rule.Rule{
 		if !mayUseRegExp {
 			return listeners
 		}
-		calleeCache = &regExpCalleeCache{}
+		cache = &regExpConstructorCache{}
 
-		var eval *staticeval.StaticStringEvaluator
-		getEval := func() *staticeval.StaticStringEvaluator {
-			if eval == nil {
-				eval = staticeval.NewStaticStringEvaluatorWithSourceFile(ctx.TypeChecker, ctx.SourceFile)
-			}
-			return eval
-		}
 		listeners[ast.KindCallExpression] = func(node *ast.Node) {
 			call := node.AsCallExpression()
-			handleRegExpConstructor(ctx, node, call.Expression, call.Arguments, getEval, calleeCache)
+			handleRegExpConstructor(ctx, node, call.Expression, call.Arguments, cache)
 		}
 		listeners[ast.KindNewExpression] = func(node *ast.Node) {
 			newExpr := node.AsNewExpression()
-			handleRegExpConstructor(ctx, node, newExpr.Expression, newExpr.Arguments, getEval, calleeCache)
+			handleRegExpConstructor(ctx, node, newExpr.Expression, newExpr.Arguments, cache)
 		}
 		return listeners
 	},
@@ -103,10 +97,13 @@ func handleRegExpConstructor(
 	callNode *ast.Node,
 	callee *ast.Node,
 	args *ast.NodeList,
-	getEval func() *staticeval.StaticStringEvaluator,
-	calleeCache *regExpCalleeCache,
+	cache *regExpConstructorCache,
 ) {
-	if args == nil || len(args.Nodes) == 0 {
+	if args == nil || len(args.Nodes) == 0 || callee == nil {
+		return
+	}
+	callee = ast.SkipParentheses(callee)
+	if !mayBeBuiltinRegExpCallee(callee) {
 		return
 	}
 	patternNode := ast.SkipParentheses(args.Nodes[0])
@@ -115,37 +112,33 @@ func handleRegExpConstructor(
 	}
 
 	flags := ""
-	var pattern string
-	patternReady := true
-	switch patternNode.Kind {
-	case ast.KindRegularExpressionLiteral:
+	pattern, known := literalStringValue(patternNode)
+	if patternNode.Kind == ast.KindRegularExpressionLiteral {
 		pattern, flags = utils.ExtractRegexPatternAndFlags(patternNode.Text())
-	case ast.KindStringLiteral:
-		pattern = patternNode.AsStringLiteral().Text
-	case ast.KindNoSubstitutionTemplateLiteral:
-		pattern = patternNode.AsNoSubstitutionTemplateLiteral().Text
-	default:
+		known = true
+	}
+	deferred := false
+	if !known {
 		if !mayEvaluateToRegexPattern(patternNode) {
 			return
 		}
-		patternReady = false
+		pattern, known, deferred = cache.evaluator(ctx).TryEvalAtRead(patternNode)
+		if !known && !deferred {
+			return
+		}
 	}
-
-	// Most calls with literal arguments are unrelated to RegExp. Reject them
-	// before asking the checker for the callee's flow-sensitive type.
-	if patternReady && !mayContainBackreference(pattern) {
+	// Resolve the callee only for possible backreferences. Defer a file-wide
+	// mutation scan until we know the call constructs a regular expression.
+	if known && !mayContainBackreference(pattern) {
 		return
 	}
-
-	callee = ast.SkipParentheses(callee)
-	if !isBuiltinRegExpCallee(ctx, callee, calleeCache) {
+	if !isBuiltinRegExpCallee(ctx, callee, cache) {
 		return
 	}
-
-	if !patternReady {
-		var patternOk bool
-		pattern, patternOk = getEval().Eval(patternNode)
-		if !patternOk {
+	if deferred {
+		var ok bool
+		pattern, ok = cache.evaluator(ctx).EvalAtRead(patternNode)
+		if !ok || !mayContainBackreference(pattern) {
 			return
 		}
 	}
@@ -155,7 +148,7 @@ func handleRegExpConstructor(
 		if flagsNode != nil {
 			if v, ok := literalStringValue(flagsNode); ok {
 				flags = v
-			} else if v, ok := getEval().Eval(flagsNode); ok {
+			} else if v, ok := cache.evaluator(ctx).EvalAtRead(flagsNode); ok {
 				flags = v
 			} else {
 				flags = ""
@@ -167,35 +160,36 @@ func handleRegExpConstructor(
 	checkRegex(ctx, callNode, pattern, rxFlags)
 }
 
+// mayBeBuiltinRegExpCallee reports whether callee has one of the syntactic
+// shapes accepted by isBuiltinRegExpCallee (an identifier, or a static
+// `.RegExp` / `["RegExp"]` access on an identifier). Keep this aligned with
+// isBuiltinRegExpCallee's outer syntactic checks so unrelated member calls
+// stay off the static evaluation path without rejecting valid RegExp forms.
+func mayBeBuiltinRegExpCallee(callee *ast.Node) bool {
+	if callee == nil {
+		return false
+	}
+	if callee.Kind == ast.KindIdentifier {
+		return true
+	}
+	if ast.IsAccessExpression(callee) {
+		property, ok := utils.AccessExpressionStaticName(callee)
+		if !ok || property != "RegExp" {
+			return false
+		}
+		object := utils.SkipAssertionsAndParens(utils.AccessExpressionObject(callee))
+		return object != nil && object.Kind == ast.KindIdentifier
+	}
+	return false
+}
+
 // mayEvaluateToRegexPattern is a conservative negative syntactic filter for
 // StaticStringEvaluator.Eval. Only expression forms whose values are
 // intrinsically non-string are rejected. Unknown and future syntax stays on the
 // normal checker/evaluator path so extending StaticStringEvaluator cannot turn
 // this optimization into a false negative.
 func mayEvaluateToRegexPattern(node *ast.Node) bool {
-	node = utils.SkipAssertionsAndParens(node)
-	if node == nil {
-		return false
-	}
-	switch node.Kind {
-	case ast.KindNumericLiteral,
-		ast.KindBigIntLiteral,
-		ast.KindTrueKeyword,
-		ast.KindFalseKeyword,
-		ast.KindNullKeyword,
-		ast.KindObjectLiteralExpression,
-		ast.KindArrayLiteralExpression,
-		ast.KindArrowFunction,
-		ast.KindFunctionExpression,
-		ast.KindClassExpression,
-		ast.KindPrefixUnaryExpression,
-		ast.KindPostfixUnaryExpression,
-		ast.KindDeleteExpression,
-		ast.KindVoidExpression:
-		return false
-	default:
-		return true
-	}
+	return staticeval.MayEvaluateToString(node)
 }
 
 func literalStringValue(node *ast.Node) (string, bool) {
@@ -212,7 +206,7 @@ func literalStringValue(node *ast.Node) (string, bool) {
 // isRegexLiteralHandledByConstructor returns true when this regex literal is
 // the first arg of a `RegExp(literal, flags)` call — in that case the
 // constructor listener owns it (using the override flags).
-func isRegexLiteralHandledByConstructor(ctx rule.RuleContext, node *ast.Node, calleeCache *regExpCalleeCache) bool {
+func isRegexLiteralHandledByConstructor(ctx rule.RuleContext, node *ast.Node, cache *regExpConstructorCache) bool {
 	parent := node.Parent
 	for parent != nil && parent.Kind == ast.KindParenthesizedExpression {
 		parent = parent.Parent
@@ -240,10 +234,10 @@ func isRegexLiteralHandledByConstructor(ctx rule.RuleContext, node *ast.Node, ca
 	if first := ast.SkipParentheses(args.Nodes[0]); first != node {
 		return false
 	}
-	return isBuiltinRegExpCallee(ctx, ast.SkipParentheses(callee), calleeCache)
+	return isBuiltinRegExpCallee(ctx, ast.SkipParentheses(callee), cache)
 }
 
-type regExpCalleeCache struct {
+type regExpConstructorCache struct {
 	// Cache the pure builtin-type predicate, not identifier symbols: the
 	// checker may give one const/import/global symbol different flow-narrowed
 	// types at different call sites.
@@ -251,6 +245,22 @@ type regExpCalleeCache struct {
 	aliases     map[regExpAliasKey]regExpAliasDependency
 	resolving   map[regExpAliasKey]bool
 	globalRoots map[string]bool
+
+	arguments *staticeval.StaticStringEvaluator
+}
+
+func (cache *regExpConstructorCache) evaluator(ctx rule.RuleContext) *staticeval.StaticStringEvaluator {
+	if cache.arguments == nil {
+		if ctx.TypeChecker == nil {
+			cache.arguments = rulectx.ForWithCallEscapes(ctx)
+		} else {
+			// Per-file lookup can pick an outer binding over a namespace
+			// member merged across scripts. Prefer the checker when available.
+			cache.arguments = staticeval.NewStaticStringEvaluatorWithCallEscapes(ctx.TypeChecker, ctx.SourceFile, nil)
+			cache.arguments.GlobalAccess = ctx.Globals.Access
+		}
+	}
+	return cache.arguments
 }
 
 type regExpAliasKind uint8
@@ -277,7 +287,7 @@ type regExpAliasDependency struct {
 	incomplete     bool
 }
 
-func isBuiltinRegExpCallee(ctx rule.RuleContext, callee *ast.Node, calleeCache *regExpCalleeCache) bool {
+func isBuiltinRegExpCallee(ctx rule.RuleContext, callee *ast.Node, cache *regExpConstructorCache) bool {
 	if callee == nil {
 		return false
 	}
@@ -291,7 +301,7 @@ func isBuiltinRegExpCallee(ctx rule.RuleContext, callee *ast.Node, calleeCache *
 			if ctx.Refs != nil {
 				if ctx.Refs.ResolveInFile(callee) == nil {
 					return isRegExpGlobalReference(ctx, callee) &&
-						isAvailableRegExpGlobalRoot(ctx, callee, "RegExp", calleeCache)
+						isAvailableRegExpGlobalRoot(ctx, callee, "RegExp", cache)
 				}
 				// A same-named local can itself be an alias, for example
 				// `const { RegExp } = globalThis`. Let the type/provenance path
@@ -300,13 +310,13 @@ func isBuiltinRegExpCallee(ctx rule.RuleContext, callee *ast.Node, calleeCache *
 				// NameResolver does not surface every TypeScript value declaration
 				// here (notably an identifier-named namespace), so retain the
 				// syntactic check as the binder-only fallback.
-				return isAvailableRegExpGlobalRoot(ctx, callee, "RegExp", calleeCache)
+				return isAvailableRegExpGlobalRoot(ctx, callee, "RegExp", cache)
 			}
 		}
 		// Effective-global provenance is authoritative for aliases rooted at
 		// RegExp or a global object. This path deliberately does not require
 		// TypeScript to know a configured host object such as `window`.
-		dependency := classifyRegExpAliasIdentifier(ctx, callee, regExpAliasConstructor, calleeCache)
+		dependency := classifyRegExpAliasIdentifier(ctx, callee, regExpAliasConstructor, cache)
 		if dependency.rootAvailable {
 			if !dependency.hasIndependent {
 				return true
@@ -315,7 +325,7 @@ func isBuiltinRegExpCallee(ctx rule.RuleContext, callee *ast.Node, calleeCache *
 			// alias also receives unrelated values. If type information is
 			// missing or indeterminate, effective-global reachability remains
 			// authoritative, matching ReferenceTracker's behavior.
-			isConstructor, conclusive := classifyBuiltinRegExpConstructorType(ctx, callee, calleeCache)
+			isConstructor, conclusive := classifyBuiltinRegExpConstructorType(ctx, callee, cache)
 			if conclusive {
 				return isConstructor
 			}
@@ -335,7 +345,7 @@ func isBuiltinRegExpCallee(ctx rule.RuleContext, callee *ast.Node, calleeCache *
 		// A local/imported/ambient alias whose value is independent of the
 		// effective globals is an rslint TypeScript extension. Only the type
 		// check can recognize it; without type info, do not guess from its name.
-		isConstructor, _ := classifyBuiltinRegExpConstructorType(ctx, callee, calleeCache)
+		isConstructor, _ := classifyBuiltinRegExpConstructorType(ctx, callee, cache)
 		return isConstructor
 	}
 
@@ -356,11 +366,11 @@ func isBuiltinRegExpCallee(ctx rule.RuleContext, callee *ast.Node, calleeCache *
 		switch name {
 		case "globalThis", "window", "self", "global":
 			if isRegExpGlobalReference(ctx, object) &&
-				isAvailableRegExpGlobalRoot(ctx, object, name, calleeCache) {
+				isAvailableRegExpGlobalRoot(ctx, object, name, cache) {
 				return true
 			}
 		}
-		dependency := classifyRegExpAliasIdentifier(ctx, object, regExpAliasGlobalObject, calleeCache)
+		dependency := classifyRegExpAliasIdentifier(ctx, object, regExpAliasGlobalObject, cache)
 		return dependency.rootAvailable
 	}
 	return false
@@ -369,7 +379,7 @@ func isBuiltinRegExpCallee(ctx rule.RuleContext, callee *ast.Node, calleeCache *
 func classifyBuiltinRegExpConstructorType(
 	ctx rule.RuleContext,
 	callee *ast.Node,
-	cache *regExpCalleeCache,
+	cache *regExpConstructorCache,
 ) (isConstructor bool, conclusive bool) {
 	if ctx.TypeChecker == nil || program.FromContext(&ctx) == nil || callee == nil {
 		return false, false
@@ -399,7 +409,7 @@ func classifyRegExpAliasIdentifier(
 	ctx rule.RuleContext,
 	identifier *ast.Node,
 	kind regExpAliasKind,
-	cache *regExpCalleeCache,
+	cache *regExpConstructorCache,
 ) regExpAliasDependency {
 	if ctx.Refs == nil || identifier == nil || identifier.Kind != ast.KindIdentifier {
 		return regExpAliasDependency{}
@@ -415,7 +425,7 @@ func classifyRegExpAliasSymbol(
 	ctx rule.RuleContext,
 	symbol *ast.Symbol,
 	kind regExpAliasKind,
-	cache *regExpCalleeCache,
+	cache *regExpConstructorCache,
 ) regExpAliasDependency {
 	if symbol == nil {
 		return regExpAliasDependency{}
@@ -470,7 +480,7 @@ func appendAliasDeclarationDependencies(
 	ctx rule.RuleContext,
 	declaration *ast.Node,
 	kind regExpAliasKind,
-	cache *regExpCalleeCache,
+	cache *regExpConstructorCache,
 ) []regExpAliasDependency {
 	if declaration == nil {
 		return dependencies
@@ -538,7 +548,7 @@ func classifyRegExpWriteDependency(
 	ctx rule.RuleContext,
 	reference *ast.Node,
 	kind regExpAliasKind,
-	cache *regExpCalleeCache,
+	cache *regExpConstructorCache,
 ) (regExpAliasDependency, bool) {
 	if !utils.IsWriteReference(reference) {
 		return regExpAliasDependency{}, false
@@ -605,7 +615,7 @@ func classifyRegExpAliasExpression(
 	ctx rule.RuleContext,
 	expression *ast.Node,
 	kind regExpAliasKind,
-	cache *regExpCalleeCache,
+	cache *regExpConstructorCache,
 ) regExpAliasDependency {
 	expression = utils.SkipAssertionsAndParens(expression)
 	if expression == nil {
@@ -681,7 +691,7 @@ func isAvailableRegExpGlobalRoot(
 	ctx rule.RuleContext,
 	identifier *ast.Node,
 	name string,
-	cache *regExpCalleeCache,
+	cache *regExpConstructorCache,
 ) bool {
 	if !ctx.Globals.Access(name).IsDeclared() || identifier == nil ||
 		identifier.Kind != ast.KindIdentifier {

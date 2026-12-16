@@ -867,6 +867,8 @@ func TestStaticStringEvaluatorCallEscapes(t *testing.T) {
 		{"transfer in following argument after earlier call", "const holder = {}; function noop(...args: any[]) {} noop(unknown(holder), (Object.assign(holder, {methods}), 0));", "methods.current", true},
 		{"transfer after invocation in same expression", "const holder = {}; (unknown(holder), Object.assign(holder, {methods}));", "methods.current", true},
 		{"transfer before invocation in same expression", "const holder = {}; (Object.assign(holder, {methods}), unknown(holder));", "methods.current", false},
+		{"transfer before destructuring default", "const holder = {}; const {value = unknown(holder)} = (Object.assign(holder, {methods}), {});", "methods.current", false},
+		{"transfer inside later default", "const holder = {}; const {value = Object.assign(holder, {methods})} = (unknown(holder), {});", "methods.current", true},
 		{"set prototype transfer", `const holder = {}; Object.setPrototypeOf(holder, {methods}); unknown(holder);`, `methods.current`, false},
 		{"reflect prototype transfer", `const holder = {}; Reflect.setPrototypeOf(holder, {methods}); unknown(holder);`, `methods.current`, false},
 		{"prototype transfer in argument", `const holder = {}; unknown(holder, (Object.setPrototypeOf(holder, {methods}), 0));`, `methods.current`, false},

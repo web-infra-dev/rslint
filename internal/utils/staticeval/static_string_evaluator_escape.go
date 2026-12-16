@@ -83,7 +83,7 @@ func (staticEvaluator *StaticStringEvaluator) isStaticArraySlice(call, callee *a
 // Aliases must resolve to the actual built-in, not just a matching method name.
 func (staticEvaluator *StaticStringEvaluator) isKnownObjectOperation(call, callee *ast.Node) bool {
 	for _, builtin := range []string{"Object", "Reflect"} {
-		name, known := staticEvaluator.builtinMethodName(callee, builtin, make(map[*ast.Symbol]bool))
+		name, known := staticEvaluator.builtinMethodName(callee, builtin)
 		if !known {
 			continue
 		}

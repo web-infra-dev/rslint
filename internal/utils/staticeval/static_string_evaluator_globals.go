@@ -32,8 +32,12 @@ func BuiltinNumberConstant(object, property string) (float64, bool) {
 
 func staticGlobalNumber(object *ast.Node, key string) (float64, bool) {
 	object = utils.SkipAssertionsAndParens(object)
-	if object == nil || !ast.IsIdentifier(object) || utils.IsShadowed(object, object.Text()) {
+	if object == nil || !ast.IsIdentifier(object) {
 		return 0, false
 	}
-	return BuiltinNumberConstant(object.Text(), key)
+	number, ok := BuiltinNumberConstant(object.Text(), key)
+	if !ok || utils.IsShadowed(object, object.Text()) {
+		return 0, false
+	}
+	return number, true
 }
