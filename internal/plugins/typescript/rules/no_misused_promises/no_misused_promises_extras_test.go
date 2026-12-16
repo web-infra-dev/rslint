@@ -169,6 +169,562 @@ runMixed(
 		})
 }
 
+func TestNoMisusedPromisesBinaryAndCommaExpressions(t *testing.T) {
+	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &NoMisusedPromisesRule,
+		[]rule_tester.ValidTestCase{
+			// Non-conditional comma expression returning a Promise must not false-positive.
+			{Code: `
+declare function sideEffect(): void;
+(sideEffect(), Promise.resolve(1));
+const result = (sideEffect(), Promise.resolve(1));
+`},
+			// Non-logical binary expressions in non-conditional and conditional contexts.
+			{Code: `
+declare const a: number;
+declare const b: number;
+declare const obj: Record<string, unknown>;
+declare class Foo {}
+const sum = a + b;
+const diff = a - b;
+const eq = a === b;
+const lt = a < b;
+if (a === b) {}
+if (a !== b) {}
+if (a < b) {}
+if (a <= b) {}
+if (a > b) {}
+if (a >= b) {}
+if ('k' in obj) {}
+if (obj instanceof Foo) {}
+if (!(a === b)) {}
+for (let i = 0; i < 10; i++) {}
+`},
+			// Conditional comma expression whose RHS is non-Promise is valid.
+			{Code: `
+if ((Promise.resolve(1), true)) {}
+`},
+		},
+		[]rule_tester.InvalidTestCase{
+			// Comma expressions returning a Promise in conditional contexts must still report.
+			{
+				Code: `
+declare function sideEffect(): void;
+if ((sideEffect(), Promise.resolve(1))) {}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "conditional", Line: 3}},
+			},
+			{
+				Code: `
+declare function sideEffect(): void;
+const x = (sideEffect(), Promise.resolve(1)) ? 1 : 2;
+`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "conditional", Line: 3}},
+			},
+			{
+				Code: `
+declare function sideEffect(): void;
+while ((sideEffect(), Promise.resolve(1))) {}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "conditional", Line: 3}},
+			},
+			{
+				Code: `
+declare function sideEffect(): void;
+do {} while ((sideEffect(), Promise.resolve(1)));
+`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "conditional", Line: 3}},
+			},
+			{
+				Code: `
+declare function sideEffect(): void;
+for (; (sideEffect(), Promise.resolve(1)); ) {}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "conditional", Line: 3}},
+			},
+			{
+				Code: `
+declare function sideEffect(): void;
+const negated = !(sideEffect(), Promise.resolve(1));
+`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "conditional", Line: 3}},
+			},
+			{
+				Code: `
+declare function sideEffect(): void;
+const orExpr = (sideEffect(), Promise.resolve(1)) || false;
+`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "conditional", Line: 3}},
+			},
+			{
+				Code: `
+declare function sideEffect(): void;
+const andExpr = (sideEffect(), Promise.resolve(1)) && false;
+`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "conditional", Line: 3}},
+			},
+			// Global Boolean thenable augmentation must still be caught in comparison conditionals.
+			{
+				Code: `
+export {};
+declare global { interface Boolean { then(cb: () => void): void; } }
+declare const a: number;
+declare const b: number;
+if (a === b) {}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "conditional", Line: 6}},
+			},
+			// Global Number thenable augmentation must still be caught in arithmetic conditionals.
+			{
+				Code: `
+export {};
+declare global { interface Number { then(cb: () => void): void; } }
+declare const a: number;
+declare const b: number;
+if (a + b) {}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "conditional", Line: 6}},
+			},
+		},
+	)
+}
+
+func TestNoMisusedPromisesOptimizationsAndEdgeCases(t *testing.T) {
+	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &NoMisusedPromisesRule,
+		[]rule_tester.ValidTestCase{
+			// JSX attributes with diverse non-callable expressions, identifiers, member accesses, and elements.
+			{
+				Code: `
+interface Props {
+  onAction?: () => void;
+  tabIndex?: number;
+  big?: bigint;
+  className?: string;
+  style?: { color: string; gap: number };
+  items?: number[];
+  pattern?: RegExp;
+  disabled?: boolean;
+  label?: string;
+  icon?: any;
+  frag?: any;
+  extra?: unknown;
+}
+declare function Comp(props: Props): any;
+declare function Icon(): any;
+declare const a: number;
+declare const b: number;
+declare const ready: boolean;
+declare const user: { name: string };
+declare const list: string[];
+const el = (
+  <Comp
+    tabIndex={0}
+    big={1n}
+    className={` + "`cls-${a}`" + `}
+    style={{ color: "red", gap: 8 }}
+    items={[1, 2, 3]}
+    pattern={/abc/}
+    disabled={a === b || !ready}
+    label={ready ? "on" : "off"}
+    icon={<Icon />}
+    frag={<><Icon /></>}
+    extra={user.name}
+    onAction={() => {}}
+  />
+);
+const el2 = <Comp extra={list[0]} label={user.name as string} tabIndex={a + b} disabled={-a > 0} />;
+`,
+				Tsx: true,
+			},
+			// Object literals produce anonymous types independent of global Object augmentation.
+			{
+				Code: `
+export {};
+declare global { interface Object { (): Promise<void>; } }
+declare function invoke(cb: () => void): void;
+invoke({ a: 1 });
+`,
+			},
+			// Mixed literal + non-callable variable + overload/generic calls (including repeated calls).
+			{
+				Code: `
+interface Overloaded {
+  (tag: string, count: number, opts: { flag: boolean }, items: number[]): void;
+  (tag: string, count: number, opts: { flag: boolean }, cb: () => void): void;
+}
+declare const call: Overloaded;
+declare function fixedNonFn(a: string, b: number, c: boolean): void;
+declare function apply<T>(fn: T): void;
+declare const tag: string;
+declare const count: number;
+declare const syncCb: () => void;
+declare const asyncCb: () => Promise<void>;
+call(tag, 1, { flag: true }, [1, 2]);
+call("a", count, { flag: false }, syncCb);
+fixedNonFn(tag, count, true);
+fixedNonFn(tag, count, false);
+apply<() => Promise<void>>(asyncCb);
+apply<() => void>(syncCb);
+`,
+			},
+			// Unannotated declarations, class methods, properties, and assignments with non-callable values.
+			{
+				Code: `
+export function plainFn(x: number) {
+  return async () => x;
+}
+class Service {
+  value = 0;
+  label = "ok";
+  meta = { count: 1 };
+  run() {
+    return async () => {};
+  }
+}
+interface Config {
+  id: string;
+  count: number;
+  flag: boolean;
+  nested: { a: number };
+  items: number[];
+  onDone?: () => void;
+}
+declare const id: string;
+declare const syncHandler: () => void;
+const cfg: Config = {
+  id,
+  count: 1 + 2,
+  flag: id === "x",
+  nested: { a: 1 },
+  items: [1, 2],
+  onDone: syncHandler,
+};
+let handler: () => void = () => {};
+handler = syncHandler;
+`,
+			},
+			// Heritage clauses with non-callable / sync / static async members skip heritage resolution cleanly.
+			{
+				Code: `
+interface Base {
+  run(): void;
+  label: string;
+}
+interface Sub extends Base {
+  count: number;
+  active: boolean;
+  run(): void;
+}
+class BaseClass {
+  run(): void {}
+}
+class SubClass extends BaseClass {
+  count = 0;
+  label = "ok";
+  static async run(): Promise<void> {}
+  run(): void {}
+}
+`,
+			},
+		},
+		[]rule_tester.InvalidTestCase{
+			// JSX attributes with async callbacks, identifiers, member accesses, and ternaries.
+			{
+				Code: `
+interface Props {
+  onClick?: () => void;
+}
+declare function Btn(props: Props): any;
+declare const asyncHandler: () => Promise<void>;
+declare const obj: { handler: () => Promise<void> };
+declare const cond: boolean;
+const a = <Btn onClick={asyncHandler} />;
+const b = <Btn onClick={obj.handler} />;
+const c = <Btn onClick={cond ? undefined : asyncHandler} />;
+const d = <Btn onClick={async () => {}} />;
+`,
+				Tsx: true,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "voidReturnAttribute", Line: 9},
+					{MessageId: "voidReturnAttribute", Line: 10},
+					{MessageId: "voidReturnAttribute", Line: 11},
+					{MessageId: "voidReturnAttribute", Line: 12},
+				},
+			},
+			// JSX spread object literal where spread source is generic callable returning Promise.
+			{
+				Code: `
+interface Props {
+  onClick: () => void;
+}
+declare function Btn(props: Props): any;
+function render<T extends () => Promise<void>>(fn: T) {
+  return <Btn onClick={{ ...fn }} />;
+}
+`,
+				Tsx:    true,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "voidReturnAttribute", Line: 7}},
+			},
+			// Global Array, generic Array<T>, ReadonlyArray, RegExp, BigInt, Number, Boolean, String augmentations.
+			{
+				Code: `
+export {};
+declare global { interface Array<T> { (): Promise<void>; } }
+interface Props { onAction: () => void; }
+declare function Comp(props: Props): any;
+const el = <Comp onAction={[1, 2]} />;
+`,
+				Tsx:    true,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "voidReturnAttribute", Line: 6}},
+			},
+			{
+				Code: `
+export {};
+declare global { interface Array<T> { (): T; } }
+declare function invoke(cb: () => void): void;
+invoke([Promise.resolve()]);
+`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "voidReturnArgument", Line: 5}},
+			},
+			{
+				Code: `
+export {};
+declare global { interface ReadonlyArray<T> { (): Promise<void>; } }
+declare function invoke<const T>(cb: () => void, val?: T): void;
+invoke([1, 2] as const);
+`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "voidReturnArgument", Line: 5}},
+			},
+			{
+				Code: `
+export {};
+declare global { interface RegExp { (): Promise<void>; } }
+interface Props { onAction: () => void; }
+declare function Comp(props: Props): any;
+const el = <Comp onAction={/re/} />;
+`,
+				Tsx:    true,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "voidReturnAttribute", Line: 6}},
+			},
+			{
+				Code: `
+export {};
+declare global { interface BigInt { (): Promise<void>; } }
+interface Props { onAction: () => void; }
+declare function Comp(props: Props): any;
+const el = <Comp onAction={1n} />;
+`,
+				Tsx:    true,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "voidReturnAttribute", Line: 6}},
+			},
+			{
+				Code: `
+export {};
+declare global { interface Number { (): Promise<void>; } }
+interface Props { onAction: () => void; }
+declare function Comp(props: Props): any;
+declare const a: number;
+declare const b: number;
+const el1 = <Comp onAction={a + b} />;
+const el2 = <Comp onAction={-1} />;
+`,
+				Tsx: true,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "voidReturnAttribute", Line: 8},
+					{MessageId: "voidReturnAttribute", Line: 9},
+				},
+			},
+			{
+				Code: `
+export {};
+declare global { interface Boolean { (): Promise<void>; } }
+interface Props { onAction: () => void; }
+declare function Comp(props: Props): any;
+declare const a: number;
+declare const b: number;
+declare const flag: boolean;
+const el1 = <Comp onAction={a === b} />;
+const el2 = <Comp onAction={!flag} />;
+`,
+				Tsx: true,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "voidReturnAttribute", Line: 9},
+					{MessageId: "voidReturnAttribute", Line: 10},
+				},
+			},
+			{
+				Code: `
+export {};
+declare global { interface String { (): Promise<void>; } }
+interface Props { onAction: () => void; }
+declare function Comp(props: Props): any;
+declare const x: number;
+const el1 = <Comp onAction={` + "`t-${x}`" + `} />;
+const el2 = <Comp onAction={typeof x} />;
+`,
+				Tsx: true,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "voidReturnAttribute", Line: 7},
+					{MessageId: "voidReturnAttribute", Line: 8},
+				},
+			},
+			{
+				Code: `
+export {};
+declare global {
+  namespace JSX {
+    interface Element {
+      (): Promise<void>;
+    }
+  }
+}
+interface Props { onAction: () => void; }
+declare function Comp(props: Props): any;
+declare function Icon(): JSX.Element;
+const el = <Comp onAction={<Icon />} />;
+`,
+				Tsx:    true,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "voidReturnAttribute", Line: 13}},
+			},
+			// Overloaded function mixing literals, non-callable vars, and an async callback.
+			{
+				Code: `
+interface Mixed {
+  (a: string, b: number, c: { k: string }, cb: () => void): void;
+  (a: string, b: boolean, c: { k: string }, cb: () => void): void;
+}
+declare const run: Mixed;
+declare const tag: string;
+run(tag, 42, { k: "v" }, async () => {});
+`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "voidReturnArgument", Line: 8}},
+			},
+			// Generic function with contextually typed callback parameter (must preserve contextual typing).
+			{
+				Code: `
+declare function run<T>(init: T, cb: (x: T) => void): void;
+run(Promise.resolve(1), x => x);
+`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "voidReturnArgument", Line: 3}},
+			},
+			// Generic function instantiated to () => void with async arrow and async identifier.
+			{
+				Code: `
+declare function apply<T>(fn: T): void;
+declare const asyncCb: () => Promise<void>;
+apply<() => void>(async () => {});
+apply<() => void>(asyncCb);
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "voidReturnArgument", Line: 4},
+					{MessageId: "voidReturnArgument", Line: 5},
+				},
+			},
+			// Rest array and rest tuple mixing literals and async callbacks.
+			{
+				Code: `
+declare function runRest(tag: string, ...cbs: Array<() => void>): void;
+declare function runTuple(...args: [string, () => void, number, () => void]): void;
+declare const asyncCb: () => Promise<void>;
+runRest("a", () => {}, asyncCb, () => {});
+runTuple("a", asyncCb, 1, async () => {});
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "voidReturnArgument", Line: 5},
+					{MessageId: "voidReturnArgument", Line: 6},
+					{MessageId: "voidReturnArgument", Line: 6},
+				},
+			},
+			// Contextually typed return statements (including getter with typed setter) and properties.
+			{
+				Code: `
+declare const asyncCb: () => Promise<void>;
+declare const obj: { asyncCb: () => Promise<void> };
+const f1: () => () => void = () => {
+  return asyncCb;
+};
+const f2: () => () => void = () => {
+  return obj.asyncCb;
+};
+class Box {
+  get cb() {
+    return async () => {};
+  }
+  set cb(_v: () => void) {}
+}
+type Handlers = { a: () => void; asyncCb: () => void };
+const handlers: Handlers = {
+  a: obj.asyncCb,
+  asyncCb,
+};
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "voidReturnReturnValue", Line: 5},
+					{MessageId: "voidReturnReturnValue", Line: 8},
+					{MessageId: "voidReturnReturnValue", Line: 12},
+					{MessageId: "voidReturnProperty", Line: 18},
+					{MessageId: "voidReturnProperty", Line: 19},
+				},
+			},
+			// Heritage clauses with mixed non-callable fields and async method/property overrides.
+			{
+				Code: `
+interface Base {
+  run(): void;
+  handler: () => void;
+}
+class Impl implements Base {
+  count = 0;
+  label = "ok";
+  async run(): Promise<void> {}
+  handler = async () => {};
+}
+interface Sub extends Base {
+  extra: string;
+  run(): Promise<void>;
+}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "voidReturnInheritedMethod", Line: 9},
+					{MessageId: "voidReturnInheritedMethod", Line: 10},
+					{MessageId: "voidReturnInheritedMethod", Line: 14},
+				},
+			},
+			// Class heritage with globally augmented primitive field initializer.
+			{
+				Code: `
+export {};
+declare global { interface Number { (): Promise<void>; } }
+interface Base {
+  run: () => void;
+}
+class Impl implements Base {
+  run = 42;
+}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "voidReturnInheritedMethod", Line: 8}},
+			},
+			// Local custom thenable remains sound across non-identifier and identifier locations.
+			{
+				Code: `
+interface CustomThenable {
+  then(onfulfilled: () => void): void;
+}
+declare function takeVoid(cb: () => void): void;
+declare const makeCustom: () => CustomThenable;
+const obj: { a: () => void } = {
+  a: () => ({ then(cb: () => void) { cb(); } }),
+};
+takeVoid(makeCustom);
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "voidReturnProperty", Line: 8},
+					{MessageId: "voidReturnArgument", Line: 10},
+				},
+			},
+		},
+	)
+}
+
 func prepareNoMisusedPromisesLintPlan(tb testing.TB, fileName string, code string) *linter.LintPlan {
 	tb.Helper()
 	root := fixtures.GetRootDir()
