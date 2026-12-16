@@ -111,37 +111,17 @@ func skipParensAndConstAssertions(node *ast.Node) *ast.Node {
 
 // isPureSafeSender reports whether evaluating node via Checker.GetTypeAtLocation
 // is syntactically guaranteed to:
-//  1. yield a type that is neither `any` (TypeFlagsAny, including errorType) nor
-//     a TypeReference (ObjectFlagsReference), even with strictNullChecks disabled;
-//  2. perform no checker side effects observable by subsequent GetTypeAtLocation
-//     queries (e.g. contextual parameter/binding-element typing, call/signature
-//     resolution, or checking child expressions).
+//  1. yield a type that is neither `any` (TypeFlagsAny, including errorType),
+//     `any[]`, nor a generic TypeReference with type arguments, even with
+//     strictNullChecks disabled;
+//  2. perform no contextual-typing side effects observable by subsequent
+//     GetTypeAtLocation queries on inner nodes.
 //
 // Only use this in non-destructuring sender positions, where checkAssignment
-// (and array spread checking) can report only on `any` or `TypeReference`
-// sender types.
+// (and array spread checking) can report only on `any`, `any[]`, or
+// generic `TypeReference` sender types.
 func isPureSafeSender(node *ast.Node) bool {
-	for {
-		node = skipParensAndConstAssertions(node)
-		if node == nil {
-			return false
-		}
-		if utils.IsGuaranteedSafeLiteral(node) {
-			return true
-		}
-		switch node.Kind {
-		case ast.KindVoidExpression:
-			return ast.IsInExpressionContext(node)
-		case ast.KindPrefixUnaryExpression:
-			prefix := node.AsPrefixUnaryExpression()
-			switch prefix.Operator {
-			case ast.KindPlusToken, ast.KindMinusToken, ast.KindTildeToken, ast.KindExclamationToken:
-				node = prefix.Operand
-				continue
-			}
-		}
-		return false
-	}
+	return utils.IsGuaranteedSafeNonGenericExpression(node)
 }
 
 func hasSpreadAssignment(obj *ast.Node) bool {
@@ -1024,10 +1004,13 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 			if isSafeNonDestructuringSender(init) {
 				return true
 			}
-			return decl.Type() == nil &&
+			if decl.Type() == nil &&
 				!ast.IsInJSFile(init) &&
-				(decl.Kind != ast.KindPropertyDeclaration || !ast.IsStatic(decl)) &&
-				isSideEffectFreeFunction(init)
+				(decl.Kind != ast.KindPropertyDeclaration || !ast.IsStatic(decl)) {
+				return utils.IsGuaranteedSafePlainTemplate(init) ||
+					isSideEffectFreeFunction(init)
+			}
+			return false
 		}
 
 		return rule.RuleListeners{

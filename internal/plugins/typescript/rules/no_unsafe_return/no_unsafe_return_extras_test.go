@@ -435,3 +435,379 @@ const mustBeNumber: number = "bad";
 		})
 	}
 }
+
+func TestNoUnsafeReturnSafeExprAndUnannotatedReturnFastPaths(t *testing.T) {
+	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &NoUnsafeReturnRule, []rule_tester.ValidTestCase{
+		{
+			// Safe primitive expressions, RegExp (sync), and plain templates
+			// in sync and async functions — even on `any`/`unknown` operands.
+			Code: `
+declare const anyVal: any;
+declare const unkVal: unknown;
+declare const objVal: { a?: number; [k: string]: any };
+declare let counter: any;
+type Digit = '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9';
+declare const d: Digit;
+
+function syncSafeExprs() {
+  if (Math.random() > 0.5) return typeof anyVal;
+  if (Math.random() > 0.5) return delete objVal.a;
+  if (Math.random() > 0.5) return void anyVal;
+  if (Math.random() > 0.5) return !anyVal;
+  if (Math.random() > 0.5) return +anyVal;
+  if (Math.random() > 0.5) return -anyVal;
+  if (Math.random() > 0.5) return ~anyVal;
+  if (Math.random() > 0.5) return ++counter;
+  if (Math.random() > 0.5) return counter--;
+  if (Math.random() > 0.5) return anyVal === unkVal;
+  if (Math.random() > 0.5) return anyVal !== unkVal;
+  if (Math.random() > 0.5) return anyVal == unkVal;
+  if (Math.random() > 0.5) return anyVal != unkVal;
+  if (Math.random() > 0.5) return anyVal < 1;
+  if (Math.random() > 0.5) return anyVal <= 1;
+  if (Math.random() > 0.5) return anyVal > 1;
+  if (Math.random() > 0.5) return anyVal >= 1;
+  if (Math.random() > 0.5) return anyVal instanceof Error;
+  if (Math.random() > 0.5) return anyVal in objVal;
+  if (Math.random() > 0.5) return /foo/gi;
+  return ` + "`${d}${d}${d}${d}${d}_${anyVal}`" + `;
+}
+
+const arrowSafeTemplate = () => ` + "`${d}${d}${d}${d}${d}_`" + `;
+
+async function asyncSafeExprs() {
+  if (Math.random() > 0.5) return typeof anyVal;
+  if (Math.random() > 0.5) return delete objVal.a;
+  if (Math.random() > 0.5) return void anyVal;
+  if (Math.random() > 0.5) return !anyVal;
+  if (Math.random() > 0.5) return -anyVal;
+  if (Math.random() > 0.5) return anyVal === unkVal;
+  if (Math.random() > 0.5) return /foo/g;
+  return ` + "`hello ${anyVal}`" + `;
+}
+`,
+		},
+		{
+			// Unannotated single- and multi-return functions returning safe TypeReferences
+			// (no `any` in type arguments), deferred aliases, and async safe TypeReferences.
+			Code: `
+type AliasedList = string[];
+declare const aliased: AliasedList;
+
+function singleReturnAnyGeneric() {
+  return new Set<any>();
+}
+const arrowSingleAnyGeneric = () => new Set<any>();
+
+function multiReturnSafeGenerics(cond: boolean) {
+  if (cond) return new Set<string>();
+  return new Map<string, number>();
+}
+
+function multiReturnSetStringAndAny(cond: boolean) {
+  if (cond) return new Set<string>();
+  return new Set<any>();
+}
+
+function singleReturnDeferredAlias() {
+  return aliased;
+}
+
+async function asyncSafeTypeRef(cond: boolean) {
+  if (cond) return Promise.resolve(new Set<string>());
+  return new Set<string>();
+}
+
+class Base {
+  m(): Set<string> {
+    return new Set();
+  }
+}
+class Sub extends Base {
+  m() {
+    return new Set<any>();
+  }
+}
+
+class AccessorPair {
+  set x(v: Set<string>) {}
+  get x() {
+    return new Set<any>();
+  }
+}
+`,
+		},
+		{
+			// Contextual typing inside comparison/unary operands containing functions or
+			// object literal methods must not be suppressed by the safe-expression fast path.
+			Code: `
+declare function run(o: { f(props: { ad: { id: string } }): string }): number;
+function hasIds(items: Array<{ ad: { id: string } }>) {
+  return items.map(({ ad = {} }) => ad.id).length > 0;
+}
+function checkMethod() {
+  return run({
+    f({ ad = {} }) {
+      return ad.id;
+    },
+  }) === 1;
+}
+`,
+		},
+	}, []rule_tester.InvalidTestCase{
+		{
+			// Multi-return unannotated function with a contravariant generic collapses
+			// `Sink<string> | Sink<any>` to `Sink<string>` via UnionReductionSubtype,
+			// so returning `Sink<any>` must still report unsafeReturnAssignment.
+			Code: `
+interface Sink<in T> {
+  accept(value: T): void;
+}
+function pickSink(cond: boolean) {
+  if (cond) return {} as Sink<string>;
+  return {} as Sink<any>;
+}
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unsafeReturnAssignment", Line: 7, Column: 3},
+			},
+		},
+		{
+			// Function overloads (named, export default, class method, and computed-key
+			// class method) must never skip checking against the overload return type.
+			Code: `
+function overloaded(x: number): Set<string>;
+function overloaded(x: any) {
+  return new Set<any>();
+}
+
+export default function (x: number): Set<string>;
+export default function (x: any) {
+  return new Set<any>();
+}
+
+const sym = Symbol();
+class OverloadedClass {
+  m(x: number): Set<string>;
+  m(x: any) {
+    return new Set<any>();
+  }
+  [sym](x: number): Set<string>;
+  [sym](x: any) {
+    return new Set<any>();
+  }
+}
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unsafeReturnAssignment", Line: 4, Column: 3},
+				{MessageId: "unsafeReturnAssignment", Line: 9, Column: 3},
+				{MessageId: "unsafeReturnAssignment", Line: 16, Column: 5},
+				{MessageId: "unsafeReturnAssignment", Line: 20, Column: 5},
+			},
+		},
+		{
+			// Contextual arrow/function expression return types across variable,
+			// assignment, parameter default, and call sites must still report.
+			Code: `
+type Fn = () => Set<string>;
+let assigned: Fn;
+assigned = () => new Set<any>();
+function withDefault(fn: Fn = () => new Set<any>()) {
+  return fn;
+}
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unsafeReturnAssignment", Line: 4, Column: 18},
+				{MessageId: "unsafeReturnAssignment", Line: 5, Column: 37},
+			},
+		},
+		{
+			// TS2590 template-literal cross-product overflow returns errorType in
+			// contextual or const-asserted return positions and must still report.
+			Code: `
+type Digit = '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9';
+declare const d: Digit;
+function annotated(): ` + "`${string}_`" + ` {
+  return ` + "`${d}${d}${d}${d}${d}_`" + `;
+}
+function constAsserted() {
+  return ` + "`${d}${d}${d}${d}${d}_`" + ` as const;
+}
+const obj: { f: () => ` + "`${string}_`" + ` } = {
+  f: () => ` + "`${d}${d}${d}${d}${d}_`" + `,
+};
+const iife: ` + "`${string}_`" + ` = (() => ` + "`${d}${d}${d}${d}${d}_`" + `)();
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unsafeReturn", Line: 5, Column: 3},
+				{MessageId: "unsafeReturn", Line: 8, Column: 3},
+				{MessageId: "unsafeReturn", Line: 11, Column: 12},
+				{MessageId: "unsafeReturn", Line: 13, Column: 35},
+			},
+		},
+		{
+			// Arithmetic binary ops that can yield `any` or errorType must never be skipped.
+			Code: `
+declare const anyVal: any;
+function addAny() {
+  return anyVal + anyVal;
+}
+function subMixedBigInt() {
+  return 1n - 1;
+}
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unsafeReturn", Line: 4, Column: 3},
+				{MessageId: "unsafeReturn", Line: 7, Column: 3},
+			},
+		},
+		{
+			// Contextually typed parameter default widening inside a comparison must
+			// preserve checker side effects and still report unsafeReturn.
+			Code: `
+declare const m: { 1: string };
+declare function run(f: (x: 1) => string): number;
+function outer() {
+  return run((x = 2) => m[x]) === 1;
+}
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unsafeReturn", Line: 5, Column: 25},
+			},
+		},
+		{
+			// Safe-looking expressions inside a `with` statement are typed as errorType
+			// and must never be skipped.
+			TSConfig: "tsconfig.unstrict.json",
+			Code: `
+function withSafeExprs(obj: any, a: number, b: number) {
+  with (obj) {
+    if (a) return typeof a;
+    if (b) return a === b;
+    if (a + b) return !a;
+    if (a - b) return /foo/;
+    return ` + "`x${a}`" + `;
+  }
+}
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unsafeReturn", Line: 4, Column: 12},
+				{MessageId: "unsafeReturn", Line: 5, Column: 12},
+				{MessageId: "unsafeReturn", Line: 6, Column: 16},
+				{MessageId: "unsafeReturn", Line: 7, Column: 16},
+				{MessageId: "unsafeReturn", Line: 8, Column: 5},
+			},
+		},
+		{
+			// JSDoc @type {any} casts (including on expression-bodied arrows, comparisons,
+			// typeof, regexp, and JSDoc @returns {Set<string>}) must never be skipped.
+			FileName: "jsdoc-return.mjs",
+			TSConfig: "tsconfig.allowJs.json",
+			Code: `
+const arrowCast = () => /** @type {any} */ (1);
+function cmpCast(a, b) {
+  return /** @type {any} */ (a === b);
+}
+function typeofCast(a) {
+  return /** @type {any} */ (typeof a);
+}
+function regexpCast() {
+  return /** @type {any} */ (/foo/);
+}
+/** @returns {Set<string>} */
+function jsdocReturnType() {
+  return /** @type {Set<any>} */ (new Set());
+}
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unsafeReturn", Line: 2, Column: 45},
+				{MessageId: "unsafeReturn", Line: 4, Column: 3},
+				{MessageId: "unsafeReturn", Line: 7, Column: 3},
+				{MessageId: "unsafeReturn", Line: 10, Column: 3},
+				{MessageId: "unsafeReturnAssignment", Line: 14, Column: 3},
+			},
+		},
+		{
+			// Async function returning a RegExp when global RegExp is augmented as a
+			// thenable yielding `any` must still report unsafeReturn.
+			Code: `
+declare global {
+  interface RegExp {
+    then(resolve: (value: any) => void): void;
+  }
+}
+export async function asyncRegExpThenable() {
+  return /abc/;
+}
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unsafeReturn", Line: 8, Column: 3},
+			},
+		},
+	})
+}
+
+func TestNoUnsafeReturnCrossFileGlobalOverload(t *testing.T) {
+	t.Parallel()
+
+	root := fixtures.GetRootDir()
+	declPath := tspath.ResolvePath(root.Dir, "global_overload_decl.d.ts")
+	implPath := tspath.ResolvePath(root.Dir, "global_overload_impl.ts")
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{
+		declPath: `declare function crossFileGlobal(): Set<string>;`,
+		implPath: `function crossFileGlobal() { return new Set<any>(); }`,
+	})
+	host := hostfs.CreateCompilerHost(root.Dir, fs)
+	prog, err := hostfs.CreateProgramFromOptionsLenient(
+		false,
+		&core.CompilerOptions{
+			Target: core.ScriptTargetES2020,
+			Strict: core.TSTrue,
+		},
+		[]string{declPath, implPath},
+		host,
+	)
+	if err != nil {
+		t.Fatalf("create program: %v", err)
+	}
+	sf := prog.GetSourceFile(tspath.RootedFilePathFromAbsolute(implPath))
+	if sf == nil {
+		t.Fatalf("program did not contain %s", implPath)
+	}
+	lintProg := lintprogram.NewFromCompiler(prog)
+	plan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
+		Programs:         []*lintprogram.Program{lintProg},
+		TargetsByProgram: [][]string{{sf.FileName().AsString()}},
+		SingleThreaded:   true,
+		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+			return []rule.ConfiguredRule{{
+				Name:             NoUnsafeReturnRule.Name,
+				Severity:         rule.SeverityError,
+				RequiresTypeInfo: true,
+				Run: func(ctx rule.RuleContext) rule.RuleListeners {
+					return NoUnsafeReturnRule.Run(ctx, nil)
+				},
+			}}
+		},
+	})
+	if err != nil {
+		t.Fatalf("PrepareLintPlan: %v", err)
+	}
+	var reported []rule.RuleDiagnostic
+	_, err = linter.RunLinter(linter.RunLinterOptions{
+		SingleThreaded: true,
+		LintPlan:       plan,
+		Consumer: rule.DiagnosticConsumer{
+			Demand: rule.EditDemandNone,
+			Report: func(d rule.RuleDiagnostic) {
+				reported = append(reported, d)
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("RunLinter: %v", err)
+	}
+	if len(reported) != 1 || reported[0].Message.Id != "unsafeReturnAssignment" {
+		t.Fatalf("expected 1 unsafeReturnAssignment diagnostic for cross-file global overload, got %#v", reported)
+	}
+}

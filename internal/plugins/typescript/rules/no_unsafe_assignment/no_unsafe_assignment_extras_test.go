@@ -859,3 +859,193 @@ export function badDefault(input: { item: { id: string } }) {
 
 	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &NoUnsafeAssignmentRule, validCases, invalidCases)
 }
+
+func TestNoUnsafeAssignmentSafeExpressionExtras(t *testing.T) {
+	validShared := `
+declare const anyVal: any;
+declare const unkVal: unknown;
+declare const objVal: { a?: number; [k: string]: any };
+declare let counter: any;
+type Digit = '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9';
+declare const d: Digit;
+
+const t1 = typeof anyVal;
+const t2 = delete objVal.a;
+const t3 = !anyVal;
+const t4 = +anyVal;
+const t5 = -anyVal;
+const t6 = ~anyVal;
+const t7 = ++counter;
+const t8 = counter--;
+const t9 = anyVal === unkVal;
+const t10 = anyVal !== unkVal;
+const t11 = anyVal == unkVal;
+const t12 = anyVal != unkVal;
+const t13 = anyVal < 1;
+const t14 = anyVal <= 1;
+const t15 = anyVal > 1;
+const t16 = anyVal >= 1;
+const t17 = anyVal instanceof Error;
+const t18 = anyVal in objVal;
+const t19 = /foo/gi;
+const t20 = ` + "`${d}${d}${d}${d}${d}_${anyVal}`" + `;
+
+let assigned: unknown;
+assigned = typeof anyVal;
+assigned = !anyVal;
+assigned = anyVal === unkVal;
+assigned = /bar/g;
+
+const obj = {
+  a: typeof anyVal,
+  b: delete objVal.a,
+  c: !anyVal,
+  d: -anyVal,
+  e: anyVal === unkVal,
+  f: anyVal instanceof Error,
+  g: anyVal in objVal,
+  h: /baz/g,
+};
+
+const spreadSafe = [...typeof anyVal];
+
+class Holder {
+  a = typeof anyVal;
+  b = !anyVal;
+  c = anyVal === unkVal;
+  d = /qux/g;
+  e = ` + "`${d}${d}${d}${d}${d}_`" + `;
+}
+
+function withDefaults(
+  a = typeof anyVal,
+  b = !anyVal,
+  c = anyVal === unkVal,
+  e = /def/g,
+) {
+  return [a, b, c, e];
+}
+`
+
+	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &NoUnsafeAssignmentRule, []rule_tester.ValidTestCase{
+		{Code: validShared, TSConfig: "tsconfig.json"},
+		{Code: validShared, TSConfig: "tsconfig.unstrict.json"},
+		{
+			// JSX attributes with comparison, unary, typeof, and RegExp expressions.
+			Code: `
+declare const anyVal: any;
+type Props = {
+  disabled: boolean;
+  hidden: boolean;
+  kind: string;
+  pattern: RegExp;
+};
+declare function Comp(props: Props): never;
+<Comp disabled={!anyVal} hidden={anyVal === 0} kind={typeof anyVal} pattern={/ok/g} />;
+`,
+			Tsx: true,
+		},
+	}, []rule_tester.InvalidTestCase{
+		{
+			// TS2590 template-literal cross-product overflow in const-asserted,
+			// annotated class field, or static contextually typed property must report.
+			Code: `
+type Digit = '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9';
+declare const d: Digit;
+const a = ` + "`${d}${d}${d}${d}${d}_`" + ` as const;
+class Box {
+  b: ` + "`${string}_`" + ` = ` + "`${d}${d}${d}${d}${d}_`" + `;
+}
+const StaticBox: { new (): object; s: ` + "`${string}_`" + ` } = class {
+  static s = ` + "`${d}${d}${d}${d}${d}_`" + `;
+};
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "anyAssignment", Line: 4},
+				{MessageId: "anyAssignment", Line: 6},
+				{MessageId: "anyAssignment", Line: 9},
+			},
+		},
+		{
+			// Arithmetic and logical binary ops that can yield `any` or errorType must report.
+			Code: `
+declare const anyVal: any;
+const a = anyVal + anyVal;
+const b = 1n - 1;
+const c = anyVal && 1;
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "anyAssignment", Line: 3},
+				{MessageId: "anyAssignment", Line: 4},
+				{MessageId: "anyAssignment", Line: 5},
+			},
+		},
+		{
+			// Contextual typing of `unknown` destructuring inside comparison/typeof/unary
+			// must preserve checker side effects and report `any` (not error typed).
+			Code: `
+declare function run(f: (p: unknown) => void): number;
+export const a = run(({ x }) => {
+  const v = x;
+  return v;
+}) === 1;
+export const b = typeof run(({ x }) => {
+  const v = x;
+  return v;
+});
+export const c = !run(({ x }) => {
+  const v = x;
+  return v;
+});
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "anyAssignment", Message: "Unsafe assignment of an `any` value.", Line: 4},
+				{MessageId: "anyAssignment", Message: "Unsafe assignment of an `any` value.", Line: 8},
+				{MessageId: "anyAssignment", Message: "Unsafe assignment of an `any` value.", Line: 12},
+			},
+		},
+		{
+			// Safe-looking expressions inside `with` statements evaluate to errorType.
+			Code: `
+with ({}) {
+  const a = typeof x;
+  const b = !x;
+  const c = x === y;
+  const d = /foo/;
+  const e = ` + "`a${x}`" + `;
+}
+`,
+			FileName: "with-safe-exprs.js",
+			TSConfig: "tsconfig.allowJs.json",
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "anyAssignment", Line: 3},
+				{MessageId: "anyAssignment", Line: 4},
+				{MessageId: "anyAssignment", Line: 5},
+				{MessageId: "anyAssignment", Line: 6},
+				{MessageId: "anyAssignment", Line: 7},
+			},
+		},
+		{
+			// JSDoc @type {any} / @satisfies {MissingType} casts on safe-looking expressions.
+			Code: `
+const a = /** @type {any} */ (typeof x);
+const b = /** @type {any} */ (!x);
+const c = /** @type {any} */ (x === y);
+const d = /** @type {any} */ (/foo/);
+const e = /** @type {any} */ (` + "`a${x}`" + `);
+/** @satisfies {MissingType} */
+const f = x === y;
+`,
+			FileName: "jsdoc-safe-exprs.js",
+			TSConfig: "tsconfig.allowJs.json",
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "anyAssignment", Line: 2},
+				{MessageId: "anyAssignment", Line: 3},
+				{MessageId: "anyAssignment", Line: 4},
+				{MessageId: "anyAssignment", Line: 5},
+				{MessageId: "anyAssignment", Line: 6},
+				{MessageId: "anyAssignment", Line: 8},
+			},
+		},
+	})
+}

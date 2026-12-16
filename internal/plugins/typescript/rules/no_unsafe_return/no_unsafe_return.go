@@ -55,6 +55,194 @@ func buildUnsafeReturnThisMessage(t string) rule.RuleMessage {
 	}
 }
 
+// typeReferenceMayContainAny reports whether a TypeReference may contain `any`
+// anywhere along its nested TypeReference type-argument chain — the only
+// positions utils.IsUnsafeAssignment inspects.
+//
+// Deferred TypeReferences (!checker.IsNonDeferredTypeReference) conservatively
+// return true without calling Checker_getTypeArguments so recursive conditional
+// or expansive type aliases (e.g. `Box<Link>`, `Inf<string>`) are never eagerly
+// expanded here.
+func typeReferenceMayContainAny(t *checker.Type, typeChecker *checker.Checker) bool {
+	if !checker.IsNonDeferredTypeReference(t) {
+		return true
+	}
+	typeArguments := checker.Checker_getTypeArguments(typeChecker, t)
+	var visited map[*checker.Type]struct{}
+	for _, arg := range typeArguments {
+		if utils.IsTypeAnyType(arg) {
+			return true
+		}
+		if utils.IsTypeReference(arg) {
+			if visited == nil {
+				visited = map[*checker.Type]struct{}{t: {}}
+			}
+			if typeReferenceMayContainAnyWorker(arg, typeChecker, visited) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func typeReferenceMayContainAnyWorker(
+	t *checker.Type,
+	typeChecker *checker.Checker,
+	visited map[*checker.Type]struct{},
+) bool {
+	if !checker.IsNonDeferredTypeReference(t) {
+		return true
+	}
+	if _, seen := visited[t]; seen {
+		return false
+	}
+	visited[t] = struct{}{}
+	for _, arg := range checker.Checker_getTypeArguments(typeChecker, t) {
+		if utils.IsTypeAnyType(arg) {
+			return true
+		}
+		if utils.IsTypeReference(arg) && typeReferenceMayContainAnyWorker(arg, typeChecker, visited) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasSingleDeclarationSymbol(fn *ast.Node, typeChecker *checker.Checker) bool {
+	var sym *ast.Symbol
+	if name := fn.Name(); name != nil {
+		if ast.IsComputedPropertyName(name) {
+			return false
+		}
+		sym = typeChecker.GetSymbolAtLocation(name)
+	} else {
+		sym = fn.Symbol()
+	}
+	return sym != nil && len(sym.Declarations()) == 1
+}
+
+// hasNoContextualOrExplicitReturnType reports whether fn is syntactically
+// guaranteed to have no explicit return type annotation, no overload signature,
+// no JSDoc signature, and no contextual return type (including IIFE or
+// object-literal contextual typing).
+func hasNoContextualOrExplicitReturnType(fn *ast.Node, typeChecker *checker.Checker) bool {
+	if fn == nil || fn.Type() != nil || ast.IsInJSFile(fn) {
+		return false
+	}
+	switch fn.Kind {
+	case ast.KindFunctionDeclaration:
+		return hasSingleDeclarationSymbol(fn, typeChecker)
+	case ast.KindMethodDeclaration:
+		if fn.Parent == nil || ast.IsObjectLiteralExpression(fn.Parent) {
+			return false
+		}
+		return hasSingleDeclarationSymbol(fn, typeChecker)
+	case ast.KindArrowFunction, ast.KindFunctionExpression:
+		parent := fn.Parent
+		if parent == nil {
+			return false
+		}
+		switch parent.Kind {
+		case ast.KindVariableDeclaration:
+			return parent.Type() == nil && !ast.IsBindingPattern(parent.Name())
+		case ast.KindPropertyDeclaration:
+			return parent.Type() == nil && !ast.IsStatic(parent)
+		}
+	}
+	return false
+}
+
+// mayHaveUtilsContextualType mirrors utils.GetContextualType's parent check so
+// we can tell syntactically when loadFunctionType will skip contextual typing
+// for an ArrowFunction or FunctionExpression.
+func mayHaveUtilsContextualType(fn *ast.Node) bool {
+	parent := fn.Parent
+	if parent == nil {
+		return true
+	}
+	switch parent.Kind {
+	case ast.KindCallExpression, ast.KindNewExpression:
+		return fn != parent.Expression()
+	case ast.KindVariableDeclaration, ast.KindPropertyDeclaration, ast.KindParameter:
+		return parent.Type() != nil
+	case ast.KindJsxExpression, ast.KindTemplateSpan:
+		return true
+	case ast.KindBinaryExpression:
+		bin := parent.AsBinaryExpression()
+		return bin.OperatorToken != nil &&
+			bin.OperatorToken.Kind == ast.KindEqualsToken &&
+			bin.Right == fn
+	default:
+		return false
+	}
+}
+
+// canSkipUnannotatedFunctionReturnType reports whether loadFunctionType +
+// Checker_getReturnTypeOfSignature is guaranteed to infer a return type that
+// cannot trigger IsUnsafeAssignment on returnNodeType (returnNodeType itself,
+// a union with undefined, or never/void).
+//
+// This avoids triggering checker.checkAndAggregateReturnExpressionTypes
+// (ast.ForEachReturnStatement) on unannotated single-return functions returning
+// deferred TypeReferences or TypeReferences containing `any`. Multi-return
+// unannotated functions are not skipped here because UnionReductionSubtype can
+// collapse contravariant generics (e.g. `Sink<string> | Sink<any>` -> `Sink<string>`).
+func canSkipUnannotatedFunctionReturnType(
+	fn *ast.Node,
+	reportingNode *ast.Node,
+	typeChecker *checker.Checker,
+	singleValueReturnCache *map[*ast.Node]bool,
+) bool {
+	if fn == nil || fn.Type() != nil || ast.IsInJSFile(fn) {
+		return false
+	}
+	if ast.GetFunctionFlags(fn)&(ast.FunctionFlagsAsync|ast.FunctionFlagsGenerator) != 0 {
+		return false
+	}
+	switch fn.Kind {
+	case ast.KindArrowFunction, ast.KindFunctionExpression:
+		if mayHaveUtilsContextualType(fn) {
+			return false
+		}
+	case ast.KindFunctionDeclaration, ast.KindMethodDeclaration:
+		if !hasSingleDeclarationSymbol(fn, typeChecker) {
+			return false
+		}
+	default:
+		return false
+	}
+
+	body := fn.Body()
+	if body == nil {
+		return false
+	}
+	if !ast.IsBlock(body) {
+		return true
+	}
+	if stmts := body.AsBlock().Statements; stmts != nil && len(stmts.Nodes) == 1 && stmts.Nodes[0] == reportingNode {
+		return true
+	}
+	if *singleValueReturnCache != nil {
+		if cached, ok := (*singleValueReturnCache)[fn]; ok {
+			return cached
+		}
+	}
+	valueReturns := 0
+	ast.ForEachReturnStatement(body, func(stmt *ast.Node) bool {
+		if stmt.Expression() != nil {
+			valueReturns++
+			return valueReturns > 1
+		}
+		return false
+	})
+	isSingle := valueReturns <= 1
+	if *singleValueReturnCache == nil {
+		*singleValueReturnCache = make(map[*ast.Node]bool)
+	}
+	(*singleValueReturnCache)[fn] = isSingle
+	return isSingle
+}
+
 var NoUnsafeReturnRule = rule.CreateRule(rule.Rule{
 	Name:             "no-unsafe-return",
 	Schema:           rule.EmptyArraySchema,
@@ -66,11 +254,13 @@ var NoUnsafeReturnRule = rule.CreateRule(rule.Rule{
 		// handle the case where noImplicitThis is inherited from strict mode.
 		shouldCheckImplicitAnyThis := !utils.IsStrictCompilerOptionEnabled(compilerOptions, compilerOptions.NoImplicitThis)
 
+		var singleValueReturnCache map[*ast.Node]bool
+
 		checkReturn := func(
 			returnNode *ast.Node,
 			reportingNode *ast.Node,
 		) {
-			if utils.IsGuaranteedSafeLiteral(ast.SkipParentheses(returnNode)) {
+			if utils.IsGuaranteedSafePrimitiveExpression(returnNode) {
 				return
 			}
 
@@ -79,8 +269,16 @@ var NoUnsafeReturnRule = rule.CreateRule(rule.Rule{
 				return
 			}
 
-			returnNodeType := ctx.TypeChecker.GetTypeAtLocation(returnNode)
 			isAsync := ast.HasSyntacticModifier(functionNode, ast.ModifierFlagsAsync)
+			if !isAsync && utils.IsGuaranteedSafeRegExpLiteral(returnNode) {
+				return
+			}
+			if utils.IsGuaranteedSafePlainTemplate(returnNode) &&
+				hasNoContextualOrExplicitReturnType(functionNode, ctx.TypeChecker) {
+				return
+			}
+
+			returnNodeType := ctx.TypeChecker.GetTypeAtLocation(returnNode)
 
 			var anyType utils.DiscriminatedAnyType
 			needAsyncDiscriminate := false
@@ -91,7 +289,8 @@ var NoUnsafeReturnRule = rule.CreateRule(rule.Rule{
 			} else if utils.IsTypeAnyArrayType(returnNodeType, ctx.TypeChecker) {
 				anyType = utils.DiscriminatedAnyTypeAnyArray
 			} else if !isAsync {
-				if !utils.IsTypeReference(returnNodeType) {
+				if !utils.IsTypeReference(returnNodeType) ||
+					!typeReferenceMayContainAny(returnNodeType, ctx.TypeChecker) {
 					return
 				}
 				// Defer DiscriminateAnyType until the function return type is confirmed to be a
@@ -154,7 +353,8 @@ var NoUnsafeReturnRule = rule.CreateRule(rule.Rule{
 
 			if needAsyncDiscriminate {
 				anyType = utils.DiscriminateAnyType(returnNodeType, ctx.TypeChecker, returnNode)
-				if anyType == utils.DiscriminatedAnyTypeSafe && !utils.IsTypeReference(returnNodeType) {
+				if anyType == utils.DiscriminatedAnyTypeSafe &&
+					(!utils.IsTypeReference(returnNodeType) || !typeReferenceMayContainAny(returnNodeType, ctx.TypeChecker)) {
 					return
 				}
 			}
@@ -210,6 +410,11 @@ var NoUnsafeReturnRule = rule.CreateRule(rule.Rule{
 				return
 			}
 
+			if !isAsync &&
+				canSkipUnannotatedFunctionReturnType(functionNode, reportingNode, ctx.TypeChecker, &singleValueReturnCache) {
+				return
+			}
+
 			ft := loadFunctionType()
 			if !callSignaturesLoaded || utils.IsUnionType(ft) || utils.IsIntersectionType(ft) {
 				callSignatures = utils.GetCallSignatures(ctx.TypeChecker, ft)
@@ -253,8 +458,12 @@ var NoUnsafeReturnRule = rule.CreateRule(rule.Rule{
 			ast.KindArrowFunction: func(node *ast.Node) {
 				body := node.Body()
 				if !ast.IsBlock(body) {
-					body = ast.SkipParentheses(body)
-					checkReturn(body, body)
+					reportingNode := ast.SkipParentheses(body)
+					returnNode := reportingNode
+					if body.Flags&ast.NodeFlagsJSDoc != 0 {
+						returnNode = body
+					}
+					checkReturn(returnNode, reportingNode)
 				}
 			},
 			ast.KindReturnStatement: func(node *ast.Node) {
