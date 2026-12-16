@@ -25,6 +25,8 @@ func TestNewForBuiltinsExtras(t *testing.T) {
 			tsValid("const value = (globalThis?.Array as any)();"),
 			// ---- Dimension 4: dynamic element access is not a static builtin reference ----
 			jsValid("const key = 'Array'; globalThis[key]();"),
+			jsValid("const key = 'Intl'; globalThis[key].DateTimeFormat();"),
+			jsValid("Object.assign(globalThis, {}).Array();"),
 			// ---- Dimension 4: numeric element keys do not match builtin names ----
 			jsValid("globalThis[0]();"),
 			// ---- Dimension 4: computed destructuring with a dynamic key does not create an alias ----
@@ -211,6 +213,38 @@ func TestNewForBuiltinsExtras(t *testing.T) {
 			enforceWithoutFix(`Object.defineProperty(globalThis, "Array", {value: fn}); Array();`, "Array()", "Array"),
 			enforceWithoutFix(`Reflect.set({}, "Array", fn, globalThis); Array();`, "Array()", "Array"),
 			enforceWithoutFix(`const intl = Intl; Object.defineProperties(intl, {DateTimeFormat: desc}); Intl.DateTimeFormat();`, "Intl.DateTimeFormat()", "Intl.DateTimeFormat"),
+			// Computed receivers participate in write checks, including aliases
+			// and destructuring. Reads still use upstream computed-key semantics.
+			enforceWithoutFix(`const g = globalThis; const k = "Intl"; g[k].DateTimeFormat = fn; g.Intl.DateTimeFormat();`, "g.Intl.DateTimeFormat()", "Intl.DateTimeFormat"),
+			enforceWithoutFix(`const k = "Intl"; const i = globalThis[k]; i.DateTimeFormat = fn; Intl.DateTimeFormat();`, "Intl.DateTimeFormat()", "Intl.DateTimeFormat"),
+			enforceWithoutFix(`const k = "Intl"; const {[k]: i} = globalThis; delete i.DateTimeFormat; Intl.DateTimeFormat();`, "Intl.DateTimeFormat()", "Intl.DateTimeFormat"),
+			enforceWithoutFix(`globalThis[key].DateTimeFormat = fn; Intl.DateTimeFormat();`, "Intl.DateTimeFormat()", "Intl.DateTimeFormat"),
+			enforceWithoutFix(`let g = globalThis; g = g.Intl; g.DateTimeFormat = fn; Intl.DateTimeFormat();`, "Intl.DateTimeFormat()", "Intl.DateTimeFormat"),
+			enforceInvalid(`globalThis[key].DateTimeFormat = fn; Array();`, "Array()", "Array"),
+			enforceInvalid(`const k = "Intl"; globalThis[k].Collator = fn; Intl.DateTimeFormat();`, "Intl.DateTimeFormat()", "Intl.DateTimeFormat"),
+			// Object methods can return the target. Reflect mutation methods return booleans.
+			enforceWithoutFix(`const g = globalThis; const patch = Object.assign(g, {mode: "test"}); patch.Array = fn; g.Array(1);`, "g.Array(1)", "Array"),
+			enforceWithoutFix(`Object.assign(globalThis).Array = fn; Array();`, "Array()", "Array"),
+			enforceWithoutFix(`Object.defineProperty(globalThis, "other", desc).Array = fn; Array();`, "Array()", "Array"),
+			enforceWithoutFix(`Object.assign(Object.assign(globalThis, {}), {Array: fn}); Array();`, "Array()", "Array"),
+			enforceInvalid(`const result = Reflect.set(globalThis, "other", 1); result.Array = fn; Array();`, "Array()", "Array"),
+			// The effective arguments include those already captured by bind.
+			enforceWithoutFix(`const g = globalThis; const patch = Object.assign.bind(null, g); patch({Array: fn}); g.Array(1);`, "g.Array(1)", "Array"),
+			enforceWithoutFix(`const patch = Object.assign.bind(null); patch(globalThis, {Array: fn}); Array();`, "Array()", "Array"),
+			enforceWithoutFix(`Object.assign.call(null, globalThis, {Array: fn}); Array();`, "Array()", "Array"),
+			enforceWithoutFix(`Object.assign.apply(null, [globalThis, {Array: fn}]); Array();`, "Array()", "Array"),
+			enforceWithoutFix(`const args = [globalThis, {Array: fn}]; Object.assign.apply(null, args); Array();`, "Array()", "Array"),
+			enforceWithoutFix(`const args = [globalThis, {Array: fn}]; Object.assign(...args); Array();`, "Array()", "Array"),
+			enforceWithoutFix(`Reflect.apply(Object.assign, null, [globalThis, {Array: fn}]); Array();`, "Array()", "Array"),
+			enforceWithoutFix(`let patch = Object.assign; patch = patch.bind(null, globalThis); patch({Array: fn}); Array();`, "Array()", "Array"),
+			enforceWithoutFix(`const patch = Object.assign.bind(null, globalThis); patch.apply(null, args); Array();`, "Array()", "Array"),
+			enforceWithoutFix(`const set = Reflect.set.bind(null, globalThis, "Array"); set(fn); Array();`, "Array()", "Array"),
+			enforceWithoutFix(`const patch = Object.assign.bind(null, globalThis); patch({}).Array = fn; Array();`, "Array()", "Array"),
+			enforceInvalid(`const patch = Object.assign.bind(null, globalThis); patch({other: fn}); Array();`, "Array()", "Array"),
+			enforceInvalid(`const patch = Object.assign.bind(null, globalThis); Array();`, "Array()", "Array"),
+			enforceInvalid(`Object.assign.call(globalThis, {}, {Array: fn}); Array();`, "Array()", "Array"),
+			enforceInvalid(`Object.assign.apply(null, [{}, globalThis]); Array();`, "Array()", "Array"),
+			enforceInvalid(`function f(Reflect) { Reflect.apply(Object.assign, null, [globalThis, {Array: fn}]); Array(); }`, "Array()", "Array"),
 			dateWithoutFix("const g = globalThis; delete g.String; g.Date();"),
 			dateWithoutFix("delete (globalThis['String']); Date(1);"),
 			dateWithoutFix(`Reflect.deleteProperty(globalThis, "String"); Date();`),

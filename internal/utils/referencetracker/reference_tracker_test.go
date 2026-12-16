@@ -199,6 +199,44 @@ func TestGlobalCallCountsBoundRepeatedReports(t *testing.T) {
 	}
 }
 
+func TestConsecutiveAliasCycles(t *testing.T) {
+	var code strings.Builder
+	code.WriteString("let a0 = api, b0 = fallback;")
+	for i := 1; i <= 10; i++ {
+		fmt.Fprintf(&code, "let a%[1]d = a%[2]d, b%[1]d = b%[2]d; if (flag) a%[1]d = b%[1]d; else b%[1]d = a%[1]d;", i, i-1)
+	}
+	for _, suffix := range []string{"", "a3(); b3(); a10();"} {
+		ctx := trackerContext(code.String() + suffix)
+		refs := &countingRefs{RefStore: ctx.Refs}
+		ctx.Refs = rule.WrapRefStore(refs)
+		got := make(map[string]int)
+		for call, count := range GlobalCallCounts(ctx, "api") {
+			got[utils.TrimmedNodeText(ctx.SourceFile, call)] = count
+		}
+		want := map[string]int{}
+		if suffix != "" {
+			want = map[string]int{"a3()": 4, "b3()": 4, "a10()": 64}
+		}
+		if !reflect.DeepEqual(got, want) || refs.lookups > 21 {
+			t.Errorf("calls = %v, want %v, lookups = %d for 21 reachable bindings", got, want, refs.lookups)
+		}
+	}
+
+	// Caching the reference list alone can hide repeated visits to a
+	// suffix that cannot produce any events.
+	visits := 0
+	NewForReports(trackerContext(code.String()+"a10();")).TrackGlobal("api", &Trace{
+		Call: func(*ast.Node) { t.Fatal("reported an ignored call") },
+		IgnoreCall: func(*ast.Node) bool {
+			visits++
+			return true
+		},
+	})
+	if visits != 1 {
+		t.Errorf("visited the ignored call %d times, want once", visits)
+	}
+}
+
 func TestGlobalCallCounts(t *testing.T) {
 	const crossed = `const a = api, b = api;
 		const c = flag ? a : b, d = flag ? a : b;
@@ -237,6 +275,9 @@ func TestGlobalCallCounts(t *testing.T) {
 			map[string]int{"a()": 2, "new b()": 2}, 4},
 		{"cycle through a global property", `let a = api, b = a; b = globalThis; a = b.api; new b();`,
 			map[string]int{"new b()": 1}, 4},
+		{"overlapping receiver and direct cycles", `let a, b, c; b = globalThis; c = globalThis; a = c; a = b;
+			c = a.api; b = a.api; c = api; c = b; a(); b(); c();`,
+			map[string]int{"a()": 1, "b()": 1, "c()": 2}, 6},
 		{"type parameter", `let r = api; function reset<r>(x: r) { r = api; } new r("x");`,
 			map[string]int{`new r("x")`: 1}, 1},
 	} {

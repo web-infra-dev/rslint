@@ -1,6 +1,8 @@
 package referencetracker
 
 import (
+	"slices"
+
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
@@ -8,17 +10,24 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils/staticeval/rulectx"
 )
 
-func (tracker *Tracker) trackMemberWrite(member *ast.Node, value *Trace, name string, known bool) {
+type writeTracker struct {
+	seen    map[aliasTrace]bool
+	active  map[*ast.Node]bool
+	targets map[*ast.Node][]mutation
+}
+
+// NewForWrites resolves computed keys along the entire path to a write.
+// Diagnostic walks retain eslint-utils' scope-free property lookup.
+func NewForWrites(ctx rule.RuleContext) *Tracker {
+	tracker := New(ctx)
+	tracker.propertyEvaluator = rulectx.ForWithCallEscapes(ctx)
+	tracker.writes = &writeTracker{seen: make(map[aliasTrace]bool), active: make(map[*ast.Node]bool)}
+	return tracker
+}
+
+func isMemberWrite(member *ast.Node) bool {
 	outer := utils.OutermostTransparentExpression(member)
-	if !utils.IsWriteReference(outer) && (outer.Parent == nil || outer.Parent.Kind != ast.KindDeleteExpression) {
-		return
-	}
-	// Only write safety uses scope. Reads follow eslint-utils, which
-	// does not resolve identifiers in computed property names.
-	if !known {
-		name, known = rulectx.ForWithCallEscapes(tracker.ctx).EvalAccessExpressionName(member)
-	}
-	value.writeProperty(name, known)
+	return utils.IsWriteReference(outer) || outer.Parent != nil && outer.Parent.Kind == ast.KindDeleteExpression
 }
 
 func (value *Trace) writeProperty(name string, known bool) {
@@ -30,55 +39,152 @@ func (value *Trace) writeProperty(name string, known bool) {
 	}
 }
 
-// Resolve mutators with the same alias and shadowing rules as their targets.
-// Only build the index when a tracked receiver is passed to a call.
-func mutationCalls(ctx rule.RuleContext) map[*ast.Node][]string {
-	calls := make(map[*ast.Node][]string)
-	methods := func(names ...string) *Trace {
-		properties := make(map[string]*Trace, len(names))
-		for _, name := range names {
-			properties[name] = &Trace{Call: func(call *ast.Node) {
-				calls[call] = append(calls[call], name)
-			}}
-		}
-		return &Trace{Properties: properties}
-	}
-	tracker := New(ctx)
-	tracker.callLimit = 1
-	tracker.propertyEvaluator = rulectx.ForWithCallEscapes(ctx)
-	tracker.TrackGlobals(map[string]*Trace{
-		"Object":  methods("assign", "defineProperties", "defineProperty", "setPrototypeOf"),
-		"Reflect": methods("deleteProperty", "set", "defineProperty", "setPrototypeOf"),
-	})
-	return calls
+// Index each invocation by its effective target expression. For bind, the
+// target can be captured at a different site from the eventual write.
+type mutation struct {
+	method string
+	args   []*ast.Node
+	result *ast.Node // Object methods return their target, Reflect methods do not.
 }
 
-func (tracker *Tracker) trackMutation(call, argument *ast.Node, value *Trace) {
-	args := call.Arguments()
-	// Object and Reflect mutators take the target first. Reflect.set
-	// can also write through its optional fourth argument.
-	if len(args) < 2 || args[0] != argument && (len(args) < 4 || args[3] != argument) {
+func mutationTargets(ctx rule.RuleContext) map[*ast.Node][]mutation {
+	tracker := NewForWrites(ctx)
+	tracker.callLimit = 1
+	tracker.writes.targets = make(map[*ast.Node][]mutation)
+	methods := func(root *Trace, returnsTarget bool, names ...string) *Trace {
+		for _, name := range names {
+			root.Properties[name] = tracker.mutatorTrace(name, returnsTarget, nil)
+		}
+		return root
+	}
+	// Object and new Object return their argument when it is already an object.
+	object := tracker.mutatorTrace("Object", true, nil)
+	object.Construct = object.Call
+	tracker.TrackGlobals(map[string]*Trace{
+		"Object":  methods(object, true, "assign", "defineProperties", "defineProperty", "setPrototypeOf", "freeze", "seal", "preventExtensions"),
+		"Reflect": methods(&Trace{Properties: make(map[string]*Trace)}, false, "deleteProperty", "set", "defineProperty", "setPrototypeOf"),
+	})
+	return tracker.writes.targets
+}
+
+// Follow an expression that returns another tracked value. An alias can
+// point back to the very call that creates it, as in f = f.bind(null, g).
+func (tracker *Tracker) trackResult(call *ast.Node, value *Trace) {
+	if tracker.writes.active[call] {
 		return
 	}
-	if tracker.mutators == nil {
-		tracker.mutators = mutationCalls(tracker.ctx)
+	tracker.writes.active[call] = true
+	tracker.TrackExpression(call, value)
+	delete(tracker.writes.active, call)
+}
+
+func (tracker *Tracker) arrayElements(node *ast.Node) ([]*ast.Node, bool) {
+	node = utils.SkipAssertionsAndParens(node)
+	if init, ok := tracker.propertyNames().ResolveIdentifierInitializer(node); ok {
+		node = utils.SkipAssertionsAndParens(init)
 	}
-	for _, method := range tracker.mutators[call] {
-		if args[0] == argument || method == "set" {
-			value.writeArguments(method, args, rulectx.ForWithCallEscapes(tracker.ctx))
+	if ast.IsArrayLiteralExpression(node) {
+		return node.AsArrayLiteralExpression().Elements.Nodes, true
+	}
+	return nil, false
+}
+
+func (tracker *Tracker) mutatorTrace(method string, returnsTarget bool, bound []*ast.Node) *Trace {
+	record := func(call *ast.Node, args []*ast.Node) {
+		if len(bound) != 0 {
+			args = slices.Concat(bound, args)
+		}
+		if len(args) == 0 {
+			return
+		}
+		if ast.IsSpreadElement(args[0]) {
+			if elements, ok := tracker.arrayElements(args[0].Expression()); ok {
+				args = slices.Concat(elements, args[1:])
+				if len(args) == 0 {
+					return
+				}
+			}
+		}
+		m := mutation{method: method, args: args}
+		if returnsTarget {
+			m.result = call
+		}
+		tracker.writes.targets[args[0]] = append(tracker.writes.targets[args[0]], m)
+		if method == "set" && len(args) >= 4 {
+			// Reflect.set can write through its optional receiver.
+			tracker.writes.targets[args[3]] = append(tracker.writes.targets[args[3]], m)
+		}
+	}
+	return &Trace{
+		Call: func(call *ast.Node) { record(call, call.Arguments()) },
+		Properties: map[string]*Trace{
+			"call": {Call: func(call *ast.Node) {
+				record(call, withoutThisArg(call.Arguments()))
+			}},
+			"apply": {Call: func(call *ast.Node) {
+				args := call.Arguments()
+				if utils.IsSpecificMemberAccess(ast.SkipParentheses(call.Expression()), "Reflect", "apply") {
+					args = withoutThisArg(args)
+				}
+				if len(args) < 2 {
+					record(call, nil)
+				} else if elements, ok := tracker.arrayElements(args[1]); ok {
+					record(call, elements)
+				} else if len(bound) != 0 {
+					// A bound target receives an unknown argument list.
+					record(call, []*ast.Node{nil})
+				}
+			}},
+			"bind": {Call: func(call *ast.Node) {
+				args := slices.Concat(bound, withoutThisArg(call.Arguments()))
+				tracker.trackResult(call, tracker.mutatorTrace(method, returnsTarget, args))
+			}},
+		},
+	}
+}
+
+func withoutThisArg(args []*ast.Node) []*ast.Node {
+	return args[min(1, len(args)):]
+}
+
+func (tracker *Tracker) trackArgument(call, node *ast.Node, value *Trace) {
+	if value.Write != nil {
+		tracker.trackMutations(node, value)
+		return
+	}
+	// Reflect.apply(fn, receiver, args) invokes fn.apply(receiver, args).
+	callee := ast.SkipParentheses(call.Expression())
+	if apply := value.Properties["apply"]; apply != nil && len(call.Arguments()) > 0 && call.Arguments()[0] == node &&
+		utils.IsSpecificMemberAccess(callee, "Reflect", "apply") && tracker.isGlobalReference(ast.SkipParentheses(utils.AccessExpressionObject(callee))) {
+		tracker.invoke(call, apply)
+	}
+}
+
+func (tracker *Tracker) trackMutations(target *ast.Node, value *Trace) {
+	if tracker.writes.targets == nil {
+		tracker.writes.targets = mutationTargets(tracker.ctx)
+	}
+	for _, m := range tracker.writes.targets[target] {
+		if len(m.args) >= 2 {
+			value.writeArguments(m.method, m.args, tracker.propertyNames())
+		}
+		if m.result != nil {
+			tracker.trackResult(m.result, value)
 		}
 	}
 }
 
 func (value *Trace) writeArguments(method string, args []*ast.Node, evaluator *staticeval.StaticStringEvaluator) {
 	switch method {
+	case "Object", "freeze", "seal", "preventExtensions":
+		return
 	case "assign", "defineProperties":
 		if method == "defineProperties" {
 			args = args[:2]
 		}
 		for _, source := range args[1:] {
 			source = utils.SkipAssertionsAndParens(source)
-			if !ast.IsObjectLiteralExpression(source) {
+			if source == nil || !ast.IsObjectLiteralExpression(source) {
 				value.Write()
 				return
 			}

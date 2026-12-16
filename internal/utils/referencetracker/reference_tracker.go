@@ -219,51 +219,43 @@ type variableKey struct {
 
 type aliasTrace struct {
 	variableKey
-	trace    *Trace
-	receiver *aliasWalk
+	trace *Trace
 }
 
+// An alias stays blocked after a walk with no remaining events. A path cut
+// short by a cycle can become productive again when its successor unblocks.
 type aliasWalk struct {
-	parent   *aliasWalk
-	trace    *Trace
-	receiver *aliasWalk
-
-	// The innermost back edge limits reuse. The outermost edge tells
-	// us how much of the active path these cycles already cover.
-	depth                int
-	innermost, outermost *aliasWalk
-	complete             bool
-
-	// Only the counted walk needs these edges and call sites.
-	next  []*aliasWalk
-	calls []*ast.Node
-	paths int
+	trace         *Trace
+	references    []*ast.Node
+	blocked       bool
+	waiting       []*aliasWalk
+	receiverCycle bool
 }
 
-func (walk *aliasWalk) dependOn(ancestor *aliasWalk) {
-	for walk.innermost != nil {
-		if ancestor == walk.innermost || ancestor == walk.outermost {
-			return
-		}
-		// The inner cycle guards this walk. Forward the other edge to
-		// the first caller outside that cycle.
-		if ancestor.depth > walk.innermost.depth {
-			walk.innermost, ancestor = ancestor, walk.innermost
-		}
-		boundary := walk.innermost
-		if ancestor.depth < walk.outermost.depth {
-			// This edge encloses all known cycles, so skip the entire range.
-			boundary, walk.outermost = walk.outermost, ancestor
-		}
-		walk = boundary.parent
+// Reopen callers that could not finish while this binding was active.
+// A productive path releases all its dependents. If only the receiver
+// changed, keep its own result and the dependencies on other active cycles.
+func (walk *aliasWalk) releaseCallers() {
+	var seen map[*aliasWalk]bool
+	if walk.blocked {
+		seen = map[*aliasWalk]bool{walk: true}
 	}
-	walk.innermost, walk.outermost = ancestor, ancestor
-}
-
-func (walk *aliasWalk) reusableFrom(parent *aliasWalk) bool {
-	// Parallel edges have the same active bindings, even if a cycle
-	// entirely inside this walk has already closed.
-	return walk.parent == parent || walk.innermost == nil || !walk.innermost.complete
+	pending := walk.waiting
+	walk.waiting = walk.waiting[:0]
+	for len(pending) > 0 {
+		caller := pending[len(pending)-1]
+		pending = pending[:len(pending)-1]
+		if seen[caller] {
+			continue
+		}
+		caller.blocked = false
+		pending = append(pending, caller.waiting...)
+		if seen != nil {
+			seen[caller] = true
+		} else {
+			caller.waiting = caller.waiting[:0]
+		}
+	}
 }
 
 // Tracker follows flow-insensitive aliases and static properties. Active
@@ -276,11 +268,9 @@ type Tracker struct {
 	variableStack     map[variableKey]*aliasWalk
 	memo              map[aliasTrace]*aliasWalk
 	current           *aliasWalk
-	postOrder         []*aliasWalk
 	callLimit         int
 	reports           map[callSite]int
-	mutators          map[*ast.Node][]string
-	events            int
+	writes            *writeTracker
 	stableOnly        bool
 }
 
@@ -319,7 +309,9 @@ func (tracker *Tracker) invoke(node *ast.Node, value *Trace) {
 
 func (tracker *Tracker) emit(callback func(*ast.Node), node *ast.Node) {
 	if callback != nil {
-		tracker.events++
+		if tracker.current != nil {
+			tracker.current.blocked = false
+		}
 		callback(node)
 	}
 }
@@ -354,7 +346,7 @@ func New(ctx rule.RuleContext) *Tracker {
 	names := rule.CachedByFile(ctx, referenceNamesKey{}, func() *globalNameIndex {
 		return newGlobalNameIndex(ctx.SourceFile)
 	})
-	return &Tracker{ctx: ctx, names: names, current: &aliasWalk{}}
+	return &Tracker{ctx: ctx, names: names}
 }
 
 // NewForReports follows ordered calls and constructors with bounded duplicates.
@@ -455,30 +447,14 @@ func GlobalCallCounts(ctx rule.RuleContext, name string) map[*ast.Node]int {
 		globals rule.Globals
 	}
 	return rule.CachedByFile(ctx, callsKey{name, ctx.Globals}, func() map[*ast.Node]int {
-		tracker := New(ctx)
-		record := func(node *ast.Node) {
-			walk := tracker.current
-			walk.calls = append(walk.calls, node)
-		}
-		tracker.postOrder = []*aliasWalk{}
-		tracker.TrackGlobals(map[string]*Trace{name: {Call: record, Construct: record}})
-
-		// Visit parents before their children so each alias propagates its
-		// total incoming path count just once, including parallel edges.
-		root := tracker.current
-		root.paths = 1
 		var calls map[*ast.Node]int
-		for _, walk := range slices.Backward(append(tracker.postOrder, root)) {
-			for _, child := range walk.next {
-				child.paths = min(maxCallPaths, child.paths+walk.paths)
+		record := func(node *ast.Node) {
+			if calls == nil {
+				calls = make(map[*ast.Node]int)
 			}
-			for _, call := range walk.calls {
-				if calls == nil {
-					calls = make(map[*ast.Node]int)
-				}
-				calls[call] = min(maxCallPaths, calls[call]+walk.paths)
-			}
+			calls[node]++
 		}
+		NewForReports(ctx).TrackGlobals(map[string]*Trace{name: {Call: record, Construct: record}})
 		return calls
 	})
 }
@@ -617,8 +593,14 @@ func (tracker *Tracker) TrackExpression(node *ast.Node, value *Trace) {
 		} else if property != nil {
 			name, ok = utils.GetStaticPropertyName(property)
 		}
-		if value.Write != nil && len(value.Properties) != 0 {
-			tracker.trackMemberWrite(parent, value, name, ok)
+		if value.Write != nil {
+			if isMemberWrite(parent) {
+				value.writeProperty(name, ok)
+			} else if !ok {
+				for _, child := range value.Properties {
+					tracker.TrackExpression(parent, child)
+				}
+			}
 		}
 		if next := value.Properties[name]; ok && next != nil {
 			tracker.emit(next.Read, parent)
@@ -631,8 +613,12 @@ func (tracker *Tracker) TrackExpression(node *ast.Node, value *Trace) {
 	case ast.KindCallExpression, ast.KindNewExpression:
 		if parent.Expression() == node {
 			tracker.invoke(parent, value)
-		} else if value.Write != nil && len(value.Properties) != 0 && ast.IsCallExpression(parent) {
-			tracker.trackMutation(parent, node, value)
+		} else if tracker.writes != nil && ast.IsCallExpression(parent) {
+			tracker.trackArgument(parent, node, value)
+		}
+	case ast.KindArrayLiteralExpression:
+		if tracker.writes != nil && value.Write != nil {
+			tracker.trackMutations(node, value)
 		}
 	case ast.KindBinaryExpression:
 		if tracker.stableOnly {
@@ -683,6 +669,11 @@ func (tracker *Tracker) TrackBinding(node *ast.Node, value *Trace) {
 				continue
 			}
 			name, ok := tracker.staticPropertyName(propertyName)
+			if !ok && value.Write != nil {
+				for _, child := range value.Properties {
+					tracker.TrackBinding(ast.GetTargetOfBindingOrAssignmentElement(element), child)
+				}
+			}
 			if next := value.Properties[name]; ok && next != nil {
 				tracker.emit(next.Read, element)
 				tracker.TrackBinding(ast.GetTargetOfBindingOrAssignmentElement(element), next)
@@ -709,6 +700,18 @@ func (tracker *Tracker) trackIdentifier(identifier *ast.Node, value *Trace) {
 		key = tracker.resolveVariableKey(identifier, bindingResolutionMeaning|ast.SymbolFlagsType)
 	}
 	if key == (variableKey{}) {
+		return
+	}
+	if tracker.writes != nil {
+		// Writes need reachability, not one callback per alias path. A
+		// reassignment can revisit a binding with a different value.
+		pair := aliasTrace{key, value}
+		if !tracker.writes.seen[pair] {
+			tracker.writes.seen[pair] = true
+			for _, ref := range tracker.references(key, identifier.Text(), nil) {
+				tracker.TrackExpression(ref, value)
+			}
+		}
 		return
 	}
 	var scope *ast.Node
@@ -804,7 +807,12 @@ func (tracker *Tracker) trackVariable(key variableKey, name string, value *Trace
 	parent := tracker.current
 	if active := tracker.variableStack[key]; active != nil {
 		if active != parent {
-			parent.dependOn(active)
+			active.waiting = append(active.waiting, parent)
+			// A property can lead back to its receiver (e.g. g.RegExp).
+			// This blocks the other trace only until the receiver returns.
+			if active.trace != value {
+				active.receiverCycle = true
+			}
 		}
 		return
 	}
@@ -812,44 +820,36 @@ func (tracker *Tracker) trackVariable(key variableKey, name string, value *Trace
 		tracker.variableStack = make(map[variableKey]*aliasWalk)
 		tracker.memo = make(map[aliasTrace]*aliasWalk)
 	}
-
-	// A property can lead back to its receiver. Keep that binding on the
-	// cycle guard when reusing results for the property (e.g. g.RegExp).
-	receiver := parent.receiver
-	if parent.trace != nil && parent.trace != value {
-		receiver = parent
-	}
-	pair := aliasTrace{key, value, receiver}
+	pair := aliasTrace{key, value}
 	walk := tracker.memo[pair]
-	if walk == nil || !walk.reusableFrom(parent) {
-		walk = &aliasWalk{parent: parent, trace: value, receiver: receiver, depth: parent.depth + 1}
-		before := tracker.events
+	if walk == nil {
+		walk = &aliasWalk{trace: value, references: tracker.references(key, name, scope)}
+		tracker.memo[pair] = walk
+	}
+	if !walk.blocked {
+		walk.blocked = true
 		tracker.variableStack[key] = walk
 		tracker.current = walk
-		tracker.trackReferences(key, name, value, scope)
+		for _, reference := range walk.references {
+			tracker.TrackExpression(reference, value)
+		}
 		tracker.current = parent
 		delete(tracker.variableStack, key)
-		walk.complete = true
-
-		// Ordinary callbacks must run in order for each path. Counted
-		// calls can share the walk because their order is immaterial.
-		if tracker.postOrder == nil && tracker.events != before {
-			return
-		}
-		tracker.memo[pair] = walk
-		if tracker.postOrder != nil {
-			tracker.postOrder = append(tracker.postOrder, walk)
+		if !walk.blocked || walk.receiverCycle {
+			walk.releaseCallers()
+			walk.receiverCycle = false
 		}
 	}
-	if target := walk.innermost; target != nil && !target.complete {
-		parent.dependOn(target)
-	}
-	if tracker.postOrder != nil {
-		parent.next = append(parent.next, walk)
+	if parent != nil && parent.blocked {
+		if walk.blocked {
+			walk.waiting = append(walk.waiting, parent)
+		} else {
+			parent.blocked = false
+		}
 	}
 }
 
-func (tracker *Tracker) trackReferences(key variableKey, name string, value *Trace, scope *ast.Node) {
+func (tracker *Tracker) references(key variableKey, name string, scope *ast.Node) []*ast.Node {
 	// Non-instantiated namespaces lack SymbolFlagsValue (so RefStore.References
 	// does not index expression reads for them), and block-nested namespaces
 	// hoisted or detached by tsgo's binder are not cleanly indexed under one
@@ -870,6 +870,7 @@ func (tracker *Tracker) trackReferences(key variableKey, name string, value *Tra
 		tracker.names == nil ||
 		tracker.names.hasModuleDecl
 
+	var reads []*ast.Node
 	for _, reference := range references {
 		if ast.IsWriteOnlyAccess(reference) || (scope != nil && !ast.IsNodeDescendantOf(reference, scope)) {
 			continue
@@ -877,8 +878,9 @@ func (tracker *Tracker) trackReferences(key variableKey, name string, value *Tra
 		if checkKey && tracker.resolveVariableKey(reference, bindingResolutionMeaning) != key {
 			continue
 		}
-		tracker.TrackExpression(reference, value)
+		reads = append(reads, reference)
 	}
+	return reads
 }
 
 func innermostEnclosingBlock(blocks []*ast.Node, location *ast.Node) *ast.Node {

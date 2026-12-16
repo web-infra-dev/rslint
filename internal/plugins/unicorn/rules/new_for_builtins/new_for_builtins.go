@@ -272,23 +272,23 @@ func sourceMayUseBuiltin(sourceFile *ast.SourceFile) bool {
 }
 
 func collectBuiltinCalls(ctx rule.RuleContext) ([]builtinCallMatch, map[string]bool) {
-	// A possible alias can overwrite a builtin even when that alias is
-	// not definite enough to qualify for an edit itself.
-	var writes map[string]bool
-	if ctx.WantsEdits() {
-		writes = make(map[string]bool)
-	}
 	var matches []builtinCallMatch
-	walkBuiltinCalls(referencetracker.NewForReports(ctx), writes, func(match builtinCallMatch) {
+	walkBuiltinReferences(referencetracker.NewForReports(ctx), nil, func(match builtinCallMatch) {
 		matches = append(matches, match)
 	})
 	if !slices.IsSortedFunc(matches, compareBuiltinCallMatch) {
 		slices.SortStableFunc(matches, compareBuiltinCallMatch)
 	}
+	// Follow more possible aliases for writes without expanding diagnostics.
+	var writes map[string]bool
+	if len(matches) != 0 && ctx.WantsEdits() {
+		writes = make(map[string]bool)
+		walkBuiltinReferences(referencetracker.NewForWrites(ctx), writes, nil)
+	}
 	return matches, writes
 }
 
-func walkBuiltinCalls(tracker *referencetracker.Tracker, writes map[string]bool, visit func(builtinCallMatch)) {
+func walkBuiltinReferences(tracker *referencetracker.Tracker, writes map[string]bool, visit func(builtinCallMatch)) {
 	tracker.PreloadGlobals(preloadBuiltinNames...)
 
 	var activeGlobalObjects [len(referencetracker.GlobalObjectNames)]bool
@@ -351,6 +351,9 @@ func walkBuiltinCalls(tracker *referencetracker.Tracker, writes map[string]bool,
 				}
 				current = next
 			}
+			if visit == nil {
+				continue
+			}
 			record := recordMatch(spec)
 			if spec.call {
 				current.Call = record
@@ -409,7 +412,7 @@ func (r *builtinReporter) canReplace(node *ast.Node, name string) bool {
 	}
 	if r.stable == nil {
 		r.stable = make(map[*ast.Node]string)
-		walkBuiltinCalls(referencetracker.NewForReplacement(r.ctx), nil, func(match builtinCallMatch) {
+		walkBuiltinReferences(referencetracker.NewForReplacement(r.ctx), nil, func(match builtinCallMatch) {
 			r.stable[match.node] = match.name
 		})
 	}

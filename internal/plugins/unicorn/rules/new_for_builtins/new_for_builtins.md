@@ -41,6 +41,11 @@ can replace a builtin. Rslint still reports `Array()` in this example and leaves
 the call unchanged. For a write such as `globalThis[key] = fn`, Rslint resolves
 constant keys. If the key is unknown, it skips edits that depend on that object.
 
+Write checks also follow computed receivers such as `globalThis[key].DateTimeFormat`
+and calls through `bind`, `call` or `apply`. Since `Object.assign` returns its
+target, `const patch = Object.assign(globalThis, {}); patch.Array = fn;` also
+prevents a fix for `Array()`.
+
 Replacing a `Date()` call can discard side effects. Rslint leaves
 `(count++, Date)()`, `globalThis[(obj.key, "Date")]()` and
 `globalThis[(+obj, "Date")]()` unchanged to preserve the increment,
