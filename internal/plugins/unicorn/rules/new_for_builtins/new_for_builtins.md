@@ -53,6 +53,11 @@ elements of `args` when the bound function runs.
 edits when changes to the argument list or different bound arguments make
 the affected builtin uncertain.
 
+Freezing an argument list leaves the objects inside it writable. For example,
+`Object.assign(...Object.freeze([globalThis, {Array: fn}]))` still replaces
+`Array`. Rslint follows references through destructuring, default parameters,
+`for...of` loops and values added to the list before the call.
+
 Replacing a `Date()` call can discard side effects. Rslint leaves
 `(count++, Date)()`, `globalThis[(obj.key, "Date")]()` and
 `globalThis[(+obj, "Date")]()` unchanged to preserve the increment,

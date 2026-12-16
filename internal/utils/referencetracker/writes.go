@@ -13,15 +13,14 @@ import (
 type writeTracker struct {
 	seen      map[aliasTrace]bool
 	callees   map[*ast.Node][]*functionUse
-	pending   []indirectCall
-	queued    map[[2]*ast.Node]bool
+	opaque    []possibleArgument
 	functions map[*Trace]*functionUse
 	mutations mutationIndex
 }
 
 type mutationIndex struct {
 	targets map[*ast.Node][]mutation
-	unknown map[*ast.Node]bool
+	unknown map[*ast.Node]argumentRole
 }
 
 // NewForWrites resolves computed keys along the entire path to a write.
@@ -52,6 +51,7 @@ func (value *Trace) writeProperty(name string, known bool) {
 // only. Neither their positions nor the set of written keys is reliable.
 type invocation struct {
 	call      *ast.Node
+	receiver  *ast.Node
 	args      []*ast.Node
 	uncertain bool
 	expanded  map[*ast.Node]bool
@@ -102,33 +102,25 @@ func (tracker *Tracker) appendArray(inv *invocation, list, array *ast.Node, unch
 	tracker.appendArguments(inv, array.AsArrayLiteralExpression().Elements.Nodes)
 }
 
-func (tracker *Tracker) apply(inv invocation, index int) invocation {
-	if inv.uncertain {
-		return inv
+func (inv invocation) argument(index int) *ast.Node {
+	if index >= len(inv.args) {
+		return nil
 	}
-	actual := invocation{call: inv.call}
-	if len(inv.args) > index {
-		list := inv.args[index]
-		array, unchanged := tracker.propertyNames().ResolveArgumentList(list, inv.call)
+	return inv.args[index]
+}
+
+func (tracker *Tracker) unpack(call, receiver, list *ast.Node) invocation {
+	actual := invocation{call: call, receiver: receiver}
+	if list != nil {
+		array, unchanged := tracker.propertyNames().ResolveArgumentList(list, call)
 		tracker.appendArray(&actual, list, array, unchanged)
 	}
 	return actual
 }
 
+// The same call can unpack different lists through apply and construct.
 type indirectCall struct {
-	callee *ast.Node
-	inv    invocation
-}
-
-// An adapter can be passed to itself. Queue each indirect call once, even
-// when many bindings reach the same possible function.
-func (writes *writeTracker) enqueue(callee *ast.Node, inv invocation) {
-	key := [2]*ast.Node{callee, inv.call}
-	if writes.queued[key] {
-		return
-	}
-	writes.queued[key] = true
-	writes.pending = append(writes.pending, indirectCall{callee, inv})
+	callee, call, receiver, list *ast.Node
 }
 
 // Collect function values before dispatching indirect calls. An adapter can
@@ -138,15 +130,23 @@ func mutationTargets(ctx rule.RuleContext) mutationIndex {
 	tracker.callLimit = 1
 	writes := tracker.writes
 	writes.mutations.targets = make(map[*ast.Node][]mutation)
-	writes.queued = make(map[[2]*ast.Node]bool)
+	var pending []indirectCall
+	queued := make(map[indirectCall]bool)
 	writes.callees = make(map[*ast.Node][]*functionUse)
 	writes.functions = make(map[*Trace]*functionUse)
 	adapter := func(index int) *Trace {
 		return tracker.callable("Reflect", func(inv invocation) {
 			if inv.uncertain {
-				tracker.unknownTargets(inv.args, true)
+				writes.addPossible(inv.args, possibleCallee)
 			} else if len(inv.args) != 0 {
-				writes.enqueue(inv.args[0], tracker.apply(inv, index))
+				next := indirectCall{callee: inv.args[0], call: inv.call, list: inv.argument(index)}
+				if index == 2 {
+					next.receiver = inv.argument(1)
+				}
+				if !queued[next] {
+					queued[next] = true
+					pending = append(pending, next)
+				}
 			}
 		})
 	}
@@ -160,66 +160,154 @@ func mutationTargets(ctx rule.RuleContext) mutationIndex {
 	for _, name := range []string{"deleteProperty", "set", "defineProperty", "setPrototypeOf"} {
 		reflect.Properties[name] = tracker.mutatorTrace(name, false)
 	}
-	tracker.TrackGlobals(map[string]*Trace{"Object": object, "Reflect": reflect})
-	for len(writes.pending) != 0 {
-		next := writes.pending[0]
-		writes.pending = writes.pending[1:]
+	stores := make(map[*ast.Node][]*ast.Node)
+	tracker.TrackGlobals(map[string]*Trace{
+		"Object": object, "Reflect": reflect,
+		"Array": tracker.arrayStores(stores),
+	})
+	for len(pending) != 0 {
+		next := pending[0]
+		pending = pending[1:]
+		actual := tracker.unpack(next.call, next.receiver, next.list)
 		for _, fn := range writes.callees[next.callee] {
-			fn.invoke(next.inv)
+			fn.invoke(actual)
 		}
 	}
-	if len(writes.mutations.unknown) != 0 {
-		writes.mutations.propagateStores(tracker.propertyNames())
+	if len(writes.opaque) != 0 {
+		writes.resolvePossibleArguments(tracker.propertyNames(), stores)
 	}
 	return writes.mutations
 }
 
-func (tracker *Tracker) unknownTargets(args []*ast.Node, adapter bool) {
-	writes := tracker.writes
-	if writes.mutations.unknown == nil {
-		writes.mutations.unknown = make(map[*ast.Node]bool)
-	}
-	for _, arg := range args {
-		tracker.propertyNames().VisitContainerReferences(arg, true, func(target *ast.Node) {
-			target = utils.OutermostTransparentExpression(target)
-			writes.mutations.unknown[target] = true
-			if adapter {
-				writes.enqueue(target, invocation{uncertain: true})
+// Borrowed array methods store values in their explicit receiver. When a
+// spread or merged binding hides the receiver, any opaque list can receive
+// those values. A plain unbound call has no destination.
+func (tracker *Tracker) arrayStores(stores map[*ast.Node][]*ast.Node) *Trace {
+	prototype := &Trace{Properties: make(map[string]*Trace)}
+	for _, name := range []string{"push", "unshift", "splice", "fill"} {
+		prototype.Properties[name] = tracker.callable("Array", func(inv invocation) {
+			values := inv.args
+			if !inv.uncertain {
+				if inv.receiver == nil {
+					return
+				}
+				values = staticeval.ArrayStoredValues(name, values)
 			}
+			stores[inv.receiver] = append(stores[inv.receiver], values...)
 		})
+	}
+	return &Trace{Properties: map[string]*Trace{"prototype": prototype}}
+}
+
+// A list passed to an adapter can contain a function as well as a target.
+// An ordinary mutator only needs to know possible targets.
+type argumentRole uint8
+
+const (
+	possibleTarget argumentRole = iota + 1
+	possibleCallee
+)
+
+type possibleArgument struct {
+	node *ast.Node
+	role argumentRole
+}
+
+func (writes *writeTracker) addPossible(args []*ast.Node, role argumentRole) {
+	for _, arg := range args {
+		if ast.IsSpreadElement(arg) {
+			arg = arg.Expression()
+		}
+		writes.opaque = append(writes.opaque, possibleArgument{arg, role})
 	}
 }
 
-// Mutators can also populate an argument list through call, apply, bind or
-// spread. Link their effective destinations to stored values before tracing
-// unknown lists back to possible receivers.
-func (index mutationIndex) propagateStores(e *staticeval.StaticStringEvaluator) {
-	stores := make(map[*ast.Node][]*ast.Node)
-	for target, mutations := range index.targets {
+// Resolve the inputs of opaque lists after dispatching positional calls.
+// A function found in such a list can itself store values in another list.
+func (writes *writeTracker) resolvePossibleArguments(e *staticeval.StaticStringEvaluator, stores map[*ast.Node][]*ast.Node) {
+	e.VisitContainerStores(func(dest *ast.Node, values []*ast.Node) {
+		stores[dest] = append(stores[dest], values...)
+	})
+	returns := make(map[*ast.Node][]*ast.Node)
+	for target, mutations := range writes.mutations.targets {
 		for _, m := range mutations {
 			if m.args[0] != target {
 				continue
 			}
+			if m.result != nil {
+				// The result and target share stores in both directions.
+				result := utils.OutermostTransparentExpression(m.result)
+				returns[result] = append(returns[result], target)
+				stores[target] = append(stores[target], result)
+			}
 			staticeval.VisitBuiltinTransfers(m.method, m.args, func(dest, source *ast.Node, _ bool) {
-				e.VisitContainerReferences(dest, false, func(origin *ast.Node) {
-					origin = utils.OutermostTransparentExpression(origin)
-					stores[origin] = append(stores[origin], source)
-				})
+				stores[dest] = append(stores[dest], source)
 			})
 		}
 	}
-	var follow func(*ast.Node)
-	follow = func(node *ast.Node) {
-		node = utils.OutermostTransparentExpression(node)
-		index.unknown[node] = true
-		values := stores[node]
-		delete(stores, node)
-		for _, source := range values {
-			e.VisitContainerReferences(source, true, follow)
+	sources := make(map[*ast.Node][]*ast.Node)
+	seen := make(map[*ast.Node]argumentRole)
+	writes.mutations.unknown = seen
+	// Only an adapter can use a stored value as a callee.
+	listRole := possibleTarget
+	for _, arg := range writes.opaque {
+		listRole = max(listRole, arg.role)
+	}
+	for {
+		// Newly discovered stores can affect a list we have already seen.
+		for dest, values := range stores {
+			delete(stores, dest)
+			if dest == nil {
+				writes.addPossible(values, listRole)
+				continue
+			}
+			e.VisitContainerReferences(dest, false, func(origin *ast.Node) {
+				origin = utils.OutermostTransparentExpression(origin)
+				sources[origin] = append(sources[origin], values...)
+				if role := seen[origin]; role != 0 {
+					writes.addPossible(values, role)
+				}
+			})
+		}
+		if len(writes.opaque) == 0 {
+			return
+		}
+		last := len(writes.opaque) - 1
+		next := writes.opaque[last]
+		writes.opaque = writes.opaque[:last]
+		if seen[next.node] >= next.role {
+			continue
+		}
+		e.VisitContainerReferences(next.node, true, func(node *ast.Node) {
+			node = utils.OutermostTransparentExpression(node)
+			if seen[node] >= next.role {
+				return
+			}
+			seen[node] = next.role
+			writes.addPossible(sources[node], next.role)
+			writes.followCall(node, next.role, returns[node])
+		})
+	}
+}
+
+// A bound function exposes its prefix only when invoked. Other call results
+// can carry references from their inputs or receiver.
+func (writes *writeTracker) followCall(node *ast.Node, role argumentRole, returned []*ast.Node) {
+	if role == possibleCallee {
+		for _, fn := range writes.callees[node] {
+			fn.invoke(invocation{uncertain: true})
 		}
 	}
-	for target := range index.unknown {
-		follow(target)
+	if len(returned) != 0 || len(writes.callees[node]) != 0 {
+		writes.addPossible(returned, role)
+		return
+	}
+	call := utils.SkipAssertionsAndParens(node)
+	if ast.IsCallExpression(call) || ast.IsNewExpression(call) {
+		writes.addPossible(call.Arguments(), role)
+		if callee := utils.SkipAssertionsAndParens(call.Expression()); ast.IsAccessExpression(callee) {
+			writes.opaque = append(writes.opaque, possibleArgument{utils.AccessExpressionObject(callee), role})
+		}
 	}
 }
 
@@ -231,7 +319,7 @@ func (tracker *Tracker) mutatorTrace(method string, returnsTarget bool) *Trace {
 		}
 		targets := tracker.writes.mutations.targets
 		if inv.uncertain {
-			tracker.unknownTargets(inv.args, false)
+			tracker.writes.addPossible(inv.args, possibleTarget)
 		} else if len(inv.args) != 0 {
 			targets[inv.args[0]] = append(targets[inv.args[0]], m)
 			if method == "set" && len(inv.args) >= 4 {
@@ -301,6 +389,9 @@ func (use *functionUse) atBinding(tracker *Tracker, key variableKey) *Trace {
 }
 
 func (use *functionUse) combine(inv invocation) invocation {
+	if use.prefix.receiver != nil {
+		inv.receiver = use.prefix.receiver
+	}
 	if len(use.prefix.args) != 0 {
 		inv.args = slices.Concat(use.prefix.args, inv.args)
 	}
@@ -322,17 +413,21 @@ func (tracker *Tracker) functionTrace(fn *trackedFunction, prefix invocation) *T
 	}
 	trace.Properties = map[string]*Trace{
 		"call": {Call: func(call *ast.Node) {
-			use.invoke(tracker.arguments(call).withoutReceiver())
+			use.invoke(tracker.arguments(call).splitReceiver())
 		}},
 		"apply": {Call: func(call *ast.Node) {
-			use.invoke(tracker.apply(tracker.arguments(call), 1))
+			inv := tracker.arguments(call)
+			if !inv.uncertain {
+				inv = tracker.unpack(call, inv.argument(0), inv.argument(1))
+			}
+			use.invoke(inv)
 		}},
 		"bind": {Call: func(call *ast.Node) {
-			inv := tracker.arguments(call).withoutReceiver()
+			inv := tracker.arguments(call).splitReceiver()
 			bound := trace
 			if trace == fn.merged {
 				fn.record(invocation{args: inv.args, uncertain: true})
-			} else if len(inv.args) != 0 || inv.uncertain {
+			} else if len(inv.args) != 0 || inv.uncertain || fn.method == "Array" && inv.receiver != nil {
 				bound = tracker.functionTrace(fn, use.combine(inv))
 			}
 			tracker.TrackExpression(call, bound)
@@ -341,18 +436,15 @@ func (tracker *Tracker) functionTrace(fn *trackedFunction, prefix invocation) *T
 	return trace
 }
 
-func (inv invocation) withoutReceiver() invocation {
+func (inv invocation) splitReceiver() invocation {
 	if !inv.uncertain && len(inv.args) != 0 {
-		inv.args = inv.args[1:]
+		inv.receiver, inv.args = inv.args[0], inv.args[1:]
 	}
 	return inv
 }
 
 func (tracker *Tracker) trackArgument(node *ast.Node, value *Trace) {
 	if value.Write == nil {
-		if fn := tracker.writes.functions[value]; fn != nil {
-			tracker.writes.callees[node] = append(tracker.writes.callees[node], fn)
-		}
 		return
 	}
 	if tracker.writes.mutations.targets == nil {
@@ -363,7 +455,7 @@ func (tracker *Tracker) trackArgument(node *ast.Node, value *Trace) {
 			tracker.trackStore(utils.AccessExpressionObject(callee), value)
 		}
 	}
-	if tracker.writes.mutations.unknown[node] {
+	if tracker.writes.mutations.unknown[node] != 0 {
 		value.Write()
 	}
 	for _, m := range tracker.writes.mutations.targets[node] {
@@ -385,7 +477,7 @@ func (tracker *Tracker) trackStore(container *ast.Node, value *Trace) {
 	}
 	if unknown := tracker.writes.mutations.unknown; len(unknown) != 0 {
 		tracker.propertyNames().VisitContainerReferences(container, false, func(origin *ast.Node) {
-			if unknown[utils.OutermostTransparentExpression(origin)] {
+			if unknown[utils.OutermostTransparentExpression(origin)] != 0 {
 				value.Write()
 			}
 		})

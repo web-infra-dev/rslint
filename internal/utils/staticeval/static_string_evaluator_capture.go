@@ -13,6 +13,7 @@ type staticReferenceTransfer struct {
 
 type staticEscapeFacts struct {
 	call        *ast.Node
+	stores      map[*ast.Node][]*ast.Node
 	collecting  bool
 	explicit    map[*ast.Symbol]bool
 	sites       map[*ast.Symbol]map[*ast.Node]struct{}
@@ -180,7 +181,32 @@ func (e *StaticStringEvaluator) useReferenceFacts(source *StaticStringEvaluator)
 }
 
 func (e *StaticStringEvaluator) recordBindingTransfer(target, value, site *ast.Node) {
-	symbol := e.referenceSymbol(utils.SkipAssertionsAndParens(target))
+	target = utils.SkipAssertionsAndParens(target)
+	if target == nil {
+		return
+	}
+	// A destructured binding can retain a reference from the source even
+	// when its precise property or index is unknown.
+	if ast.IsAssignmentPattern(target) {
+		for _, element := range ast.GetElementsOfBindingOrAssignmentPattern(target) {
+			binding := ast.GetTargetOfBindingOrAssignmentElement(element)
+			e.recordBindingTransfer(binding, value, site)
+			if ast.IsShorthandPropertyAssignment(element) {
+				if fallback := element.AsShorthandPropertyAssignment().ObjectAssignmentInitializer; fallback != nil {
+					e.recordBindingTransfer(binding, fallback, site)
+				}
+			}
+		}
+		return
+	}
+	if ast.IsAccessExpression(target) {
+		e.recordStoredReferences(utils.AccessExpressionObject(target), value, site, false)
+		return
+	}
+	if !ast.IsIdentifier(target) {
+		return
+	}
+	symbol := e.referenceSymbol(target)
 	if symbol == nil {
 		return
 	}
@@ -188,6 +214,29 @@ func (e *StaticStringEvaluator) recordBindingTransfer(target, value, site *ast.N
 		e.storedReferences = make(map[*ast.Symbol][]staticReferenceTransfer)
 	}
 	e.storedReferences[symbol] = append(e.storedReferences[symbol], staticReferenceTransfer{value: value, site: site, binding: true})
+}
+
+// ArrayStoredValues returns the arguments that can become array elements.
+// A spread can shift all later arguments into different positions.
+func ArrayStoredValues(name string, args []*ast.Node) []*ast.Node {
+	switch name {
+	case "push", "unshift":
+		return args
+	case "splice":
+		for range 2 {
+			if len(args) == 0 || ast.IsSpreadElement(args[0]) {
+				break
+			}
+			args = args[1:]
+		}
+		return args
+	case "fill":
+		if len(args) > 0 && !ast.IsSpreadElement(args[0]) {
+			return args[:1]
+		}
+		return args
+	}
+	return nil
 }
 
 func statementContainer(node *ast.Node) *ast.Node {

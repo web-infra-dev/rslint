@@ -609,6 +609,14 @@ func (tracker *Tracker) TrackExpression(node *ast.Node, value *Trace) {
 		return
 	}
 
+	// A function can reach an adapter through a stored value, including
+	// the right-hand side of a property assignment.
+	if writes := tracker.writes; writes != nil {
+		if fn := writes.functions[value]; fn != nil {
+			writes.callees[node] = append(writes.callees[node], fn)
+		}
+	}
+
 	switch parent.Kind {
 	case ast.KindCallExpression, ast.KindNewExpression:
 		if parent.Expression() == node {

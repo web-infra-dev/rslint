@@ -281,6 +281,27 @@ func (staticEvaluator *StaticStringEvaluator) recordStoredReferences(target, val
 	staticEvaluator.walkReferenceOrigins(target, false, &store, nil)
 }
 
+func (facts *staticEscapeFacts) store(target *ast.Node, values ...*ast.Node) {
+	if len(values) == 0 {
+		return
+	}
+	if facts.stores == nil {
+		facts.stores = make(map[*ast.Node][]*ast.Node)
+	}
+	facts.stores[target] = append(facts.stores[target], values...)
+}
+
+// VisitContainerStores supplies array method writes and stores through
+// call results to callers that can resolve indirect calls and their targets.
+func (e *StaticStringEvaluator) VisitContainerStores(visit func(target *ast.Node, values []*ast.Node)) {
+	e.ensureReferenceFlags()
+	if e.escapeFacts != nil {
+		for target, values := range e.escapeFacts.stores {
+			visit(target, values)
+		}
+	}
+}
+
 // VisitContainerReferences follows all possible origins of a container,
 // including saved aliases. With contents it also visits the values stored in it.
 func (e *StaticStringEvaluator) VisitContainerReferences(node *ast.Node, contents bool, visit func(*ast.Node)) {
@@ -329,28 +350,34 @@ func (staticEvaluator *StaticStringEvaluator) walkReferenceOrigins(target *ast.N
 			if latest != nil {
 				return
 			}
-			if len(symbol.Declarations()) == 1 {
-				declaration := symbol.Declarations()[0]
-				switch declaration.Kind {
-				case ast.KindVariableDeclaration:
-					visit(declaration.AsVariableDeclaration().Initializer, nested)
-				case ast.KindBindingElement:
-					for binding := declaration; binding.Kind == ast.KindBindingElement; binding = binding.Parent.Parent {
-						element := binding.AsBindingElement()
-						if element.DotDotDotToken != nil && !nested {
-							return
-						}
-						visit(element.Initializer, nested)
-						nested = true
-					}
-					if root := utils.EnclosingVariableDeclarationOfBindingElement(declaration); root != nil {
-						visit(root.AsVariableDeclaration().Initializer, true)
-					}
+			if len(symbol.Declarations()) != 1 {
+				return
+			}
+			declaration := symbol.Declarations()[0]
+			for ast.IsBindingElement(declaration) {
+				element := declaration.AsBindingElement()
+				if element.DotDotDotToken != nil && !nested {
+					return
+				}
+				visit(element.Initializer, nested)
+				nested = true
+				declaration = declaration.Parent.Parent
+			}
+			if ast.IsVariableDeclaration(declaration) || declaration.Kind == ast.KindParameter {
+				visit(declaration.Initializer(), nested)
+				if utils.IsVarDeclInForInOrOf(declaration) && ast.IsForOfStatement(declaration.Parent.Parent) {
+					visit(declaration.Parent.Parent.Expression(), true)
 				}
 			}
 			return
 		}
 		switch node.Kind {
+		case ast.KindCallExpression, ast.KindNewExpression:
+			// A caller resolving the returned object can reach stores made
+			// through any local alias of this call's result.
+			if store != nil {
+				staticEvaluator.escapeFacts.store(node, store.value)
+			}
 		case ast.KindPropertyAccessExpression, ast.KindElementAccessExpression:
 			visit(utils.AccessExpressionObject(node), true)
 		case ast.KindConditionalExpression:
