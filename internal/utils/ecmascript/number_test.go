@@ -17,6 +17,8 @@ func TestNumberToString(t *testing.T) {
 		{name: "negative zero", value: math.Copysign(0, -1), want: "0"},
 		{name: "one", value: 1, want: "1"},
 		{name: "minus one", value: -1, want: "-1"},
+		{name: "max safe integer", value: 1<<53 - 1, want: "9007199254740991"},
+		{name: "min safe integer", value: -(1<<53 - 1), want: "-9007199254740991"},
 		{name: "fraction", value: 1.25, want: "1.25"},
 		{name: "last small fixed", value: 1e-6, want: "0.000001"},
 		{name: "first small exponential", value: 1e-7, want: "1e-7"},

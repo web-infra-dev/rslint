@@ -6,6 +6,8 @@ import (
 	"math/big"
 	"strconv"
 	"strings"
+
+	"github.com/microsoft/TypeScript/tsc/shim/jsnum"
 )
 
 // NumberToUint32 applies ECMAScript's modulo-2^32 integer conversion.
@@ -20,60 +22,9 @@ func NumberToUint32(number float64) uint32 {
 	return uint32(remainder)
 }
 
-// NumberToString writes a number the way JavaScript writes one, which is what
-// `String(n)` and string concatenation produce: the shortest run of digits that
-// reads back as the same value, no sign on a zero, and exponential notation
-// outside the [1e-6, 1e21) range.
-//
-// Go's strconv agrees on the significant digits — both pick the shortest
-// representation that round-trips — but not on when to leave fixed notation,
-// how to pad exponents, or how to spell the infinities.
-//
-// https://tc39.es/ecma262/2024/multipage/ecmascript-data-types-and-values.html#sec-numeric-types-number-tostring
+// NumberToString uses the same ECMAScript conversion as tsgo's scanner.
 func NumberToString(value float64) string {
-	switch {
-	case value == 0:
-		return "0"
-	case math.IsNaN(value):
-		return "NaN"
-	case math.IsInf(value, 1):
-		return "Infinity"
-	case math.IsInf(value, -1):
-		return "-Infinity"
-	}
-
-	sign := ""
-	if value < 0 {
-		sign = "-"
-		value = -value
-	}
-
-	scientific := strconv.FormatFloat(value, 'e', -1, 64)
-	exponentMarker := strings.LastIndexByte(scientific, 'e')
-	mantissa := scientific[:exponentMarker]
-	exponent, _ := strconv.Atoi(scientific[exponentMarker+1:])
-	digits := strings.Replace(mantissa, ".", "", 1)
-
-	if exponent >= -6 && exponent < 21 {
-		decimalPosition := exponent + 1
-		switch {
-		case decimalPosition <= 0:
-			return sign + "0." + strings.Repeat("0", -decimalPosition) + digits
-		case decimalPosition >= len(digits):
-			return sign + digits + strings.Repeat("0", decimalPosition-len(digits))
-		default:
-			return sign + digits[:decimalPosition] + "." + digits[decimalPosition:]
-		}
-	}
-
-	exponentText := strconv.Itoa(exponent)
-	if exponent >= 0 {
-		exponentText = "+" + exponentText
-	}
-	if len(digits) == 1 {
-		return sign + digits + "e" + exponentText
-	}
-	return sign + digits[:1] + "." + digits[1:] + "e" + exponentText
+	return jsnum.Number(value).String()
 }
 
 // StringToNumber applies JavaScript's StringToNumber operation. The boolean is
