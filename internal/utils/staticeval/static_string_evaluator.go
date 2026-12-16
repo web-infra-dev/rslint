@@ -1609,13 +1609,24 @@ func (e *StaticStringEvaluator) probeLiteralMember(receiver *ast.Node, key strin
 		if object == nil || object.Members().Len() != len(literal.Properties()) {
 			return staticEvalResult{}
 		}
-		member := object.Members().Get(key)
+		members := object.Members()
+		member := members.Get(key)
 		if member == nil {
 			return staticEvalResult{}
 		}
 		property := member.ValueDeclaration()
 		if property == nil || !ast.IsPropertyAssignment(property) || isObjectLiteralPrototypeSetter(property) {
 			return staticEvalResult{}
+		}
+		// The binder keeps the sign in [+n] and [-0], but JavaScript writes
+		// to "n" and "0". Either spelling can hide a later assignment.
+		if members.Get("+"+key) != nil || key == "0" && members.Get("-0") != nil {
+			return staticEvalResult{}
+		}
+		if name := property.Name(); ast.IsComputedPropertyName(name) {
+			if actual, ok := e.evalPropertyKey(name); !ok || actual != key {
+				return staticEvalResult{}
+			}
 		}
 		value = property.Initializer()
 	default:

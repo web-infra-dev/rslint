@@ -91,6 +91,12 @@ func TestStaticEvaluatorScratchStateReuseAndDeferredWrites(t *testing.T) {
 		const rArraySpread = shifted[1];
 		const duplicate = {a: "first", a: "last"};
 		const rDuplicate = duplicate.a;
+		const signed = {"0": "first", [-0.0]: "last"};
+		const rZero = signed["0"];
+		const rMinusZero = signed["-0"] ?? "missing";
+		const positive = {"2.5": "first", [+2.5]: "last"};
+		const rPositive = positive["2.5"];
+		const rPlus = positive["+2.5"] ?? "missing";
 		const merged = {a: "first", ...{a: "last"}};
 		const rObjectSpread = merged.a;
 		const key = "a";
@@ -193,6 +199,10 @@ func TestStaticEvaluatorScratchStateReuseAndDeferredWrites(t *testing.T) {
 		"rSpread":       "hello",
 		"rArraySpread":  "k",
 		"rDuplicate":    "last",
+		"rZero":         "last",
+		"rMinusZero":    "missing",
+		"rPositive":     "last",
+		"rPlus":         "missing",
 		"rObjectSpread": "last",
 		"rComputed":     "last",
 	}

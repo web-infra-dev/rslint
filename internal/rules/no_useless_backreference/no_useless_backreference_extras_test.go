@@ -155,6 +155,8 @@ func TestRegExpConstructorPatternResolution(t *testing.T) {
 		{"source-only destructuring", "destructuring.ts", sourceOnly, ordered},
 		{"typed snapshots", "snapshots.ts", typed, []string{"RegExp(first)", "RegExp(saved)"}},
 		{"source-only snapshots", "snapshots.ts", sourceOnly, []string{"RegExp(first)", "RegExp(saved)"}},
+		{"typed numeric keys", "numeric-keys.ts", typed, []string{"RegExp(byKey[\"0\"])"}},
+		{"source-only numeric keys", "numeric-keys.ts", sourceOnly, []string{"RegExp(byKey[\"0\"])"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			file := tspath.ResolvePath(root, test.file)

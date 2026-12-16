@@ -52,6 +52,12 @@ const saved = obj.p;
 Object.assign(obj, { p: "ok" });
 RegExp(saved);
 RegExp(obj.p);
+-- numeric-keys.ts --
+export {};
+const byKey = { "0": "safe", [-0]: "\\1(a)" };
+RegExp(byKey["0"]);
+const separate = { "0": "\\1(a)", "-0": "safe" };
+RegExp(separate["-0"]);
 -- destructuring.ts --
 export {};
 function update(list: string[]): any { list[0] = "(a)\\1"; return []; }
