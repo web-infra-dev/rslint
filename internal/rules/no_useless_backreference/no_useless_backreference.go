@@ -112,25 +112,24 @@ func handleRegExpConstructor(
 	}
 
 	flags := ""
-	pattern, literal := literalStringValue(patternNode)
+	pattern, known := literalStringValue(patternNode)
 	if patternNode.Kind == ast.KindRegularExpressionLiteral {
 		pattern, flags = utils.ExtractRegexPatternAndFlags(patternNode.Text())
-		literal = true
+		known = true
 	}
 	deferred := false
-	if !literal {
+	if !known {
 		if !mayEvaluateToRegexPattern(patternNode) {
 			return
 		}
-		var ok bool
-		pattern, ok, deferred = cache.evaluator(ctx).TryEvalAtRead(patternNode)
-		if !ok && !deferred {
+		pattern, known, deferred = cache.evaluator(ctx).TryEvalAtRead(patternNode)
+		if !known && !deferred {
 			return
 		}
 	}
 	// Resolve the callee only for possible backreferences. Defer a file-wide
 	// mutation scan until we know the call constructs a regular expression.
-	if !deferred && !mayContainBackreference(pattern) {
+	if known && !mayContainBackreference(pattern) {
 		return
 	}
 	if !isBuiltinRegExpCallee(ctx, callee, cache) {

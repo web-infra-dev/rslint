@@ -1,7 +1,6 @@
 package staticeval
 
 import (
-	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 	"strconv"
 	"strings"
 	"testing"
@@ -11,6 +10,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 	"gotest.tools/v3/assert"
 )
 
@@ -86,6 +86,17 @@ func TestStaticEvaluatorScratchStateReuseAndDeferredWrites(t *testing.T) {
 		const rPlain = plain;
 		const rConcat = plain + "!";
 		const rFixedIndex = arr[0];
+		const rSpread = [..."hello"].join("");
+		const shifted = [..."ok", "tail"];
+		const rArraySpread = shifted[1];
+		const duplicate = {a: "first", a: "last"};
+		const rDuplicate = duplicate.a;
+		const merged = {a: "first", ...{a: "last"}};
+		const rObjectSpread = merged.a;
+		const key = "a";
+		const computed = {a: "first", [key]: "last"};
+		const rComputed = computed.a;
+		const rLetConcat = unwrittenLet + "!";
 		letCounter++;
 		const rWrittenIndex = arr[letCounter];
 		const rDynLet = dynamicLet;
@@ -166,8 +177,29 @@ func TestStaticEvaluatorScratchStateReuseAndDeferredWrites(t *testing.T) {
 	// that needs a mutation scan. Its provisional values must not leak.
 	arguments := NewStaticStringEvaluatorWithCallEscapes(typeChecker, source, nil)
 	fixed := findVariableInitializer(t, source, "rFixedIndex")
-	if _, ok, deferred := arguments.TryEvalAtRead(fixed); ok || !deferred {
-		t.Fatal("a fixed table lookup needs reference facts")
+	for name, want := range map[string]string{
+		"rUnwrittenLet": "stable",
+		"rWrittenLet":   "initial",
+		"rLetConcat":    "stable!",
+		"rFixedIndex":   "a",
+		"rObjProp":      "ok",
+	} {
+		value, ok, deferred := arguments.TryEvalAtRead(findVariableInitializer(t, source, name))
+		if !ok || !deferred || value != want {
+			t.Fatalf("%s: probe = (%q, %v, %v), want (%q, true, true)", name, value, ok, deferred, want)
+		}
+	}
+	needsScan := map[string]string{
+		"rSpread":       "hello",
+		"rArraySpread":  "k",
+		"rDuplicate":    "last",
+		"rObjectSpread": "last",
+		"rComputed":     "last",
+	}
+	for name := range needsScan {
+		if _, ok, deferred := arguments.TryEvalAtRead(findVariableInitializer(t, source, name)); ok || !deferred {
+			t.Fatalf("%s needs full evaluation", name)
+		}
 	}
 	if _, ok, deferred := arguments.TryEvalAtRead(findVariableInitializer(t, source, "rParam")); ok || deferred {
 		t.Fatal("an unknown receiver needs no reference facts")
@@ -183,6 +215,14 @@ func TestStaticEvaluatorScratchStateReuseAndDeferredWrites(t *testing.T) {
 	}
 	if _, ok := arguments.EvalAtRead(findVariableInitializer(t, source, "rWrittenIndex")); ok {
 		t.Fatal("a reassigned index must not fold to its initializer")
+	}
+	if _, ok := arguments.EvalAtRead(findVariableInitializer(t, source, "rWrittenLet")); ok {
+		t.Fatal("a provisional string must not survive reassignment")
+	}
+	for name, want := range needsScan {
+		if value, ok := arguments.EvalAtRead(findVariableInitializer(t, source, name)); !ok || value != want {
+			t.Fatalf("%s after checking references = (%q, %v), want %q", name, value, ok, want)
+		}
 	}
 
 	// Verify positive and negative results across repeated calls sharing scratchEvaluation.

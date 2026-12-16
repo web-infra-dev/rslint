@@ -37,8 +37,9 @@ func executionRoot(node *ast.Node) *ast.Node {
 	return nil
 }
 
-// TryEvalAtRead avoids starting a file-wide reference scan. If deferred is
-// true the caller can retry with EvalAtRead once it needs the result.
+// TryEvalAtRead avoids starting a file-wide reference scan. A string returned
+// with deferred=true is a candidate only. It can rule out a match, but must
+// be checked with EvalAtRead before reporting one.
 func (e *StaticStringEvaluator) TryEvalAtRead(node *ast.Node) (value string, ok, deferred bool) {
 	if e.referenceFlagsComputed {
 		value, ok = e.EvalAtRead(node)
@@ -47,11 +48,9 @@ func (e *StaticStringEvaluator) TryEvalAtRead(node *ast.Node) (value string, ok,
 	e.probing = true
 	value, ok = e.Eval(node)
 	e.probing = false
-	if e.needsReferenceScan {
-		e.needsReferenceScan = false
-		return "", false, true
-	}
-	return value, ok, false
+	deferred = e.needsReferenceScan
+	e.needsReferenceScan = false
+	return value, ok, deferred
 }
 
 // EvalAtRead evaluates a string at the point its expression is read. With
@@ -75,6 +74,34 @@ func canCaptureAt(node *ast.Node) bool {
 		}
 	}
 	return true
+}
+
+// Destructuring evaluates its source before the pattern, including computed
+// keys and default values. Siblings within a pattern still run left to right.
+func destructuringParts(node *ast.Node) (pattern, source *ast.Node) {
+	if ast.IsDeclarationBindingElement(node) && ast.IsBindingPattern(node.Name()) {
+		return node.Name(), node.Initializer()
+	}
+	if ast.IsDestructuringAssignment(node) {
+		assignment := node.AsBinaryExpression()
+		return assignment.Left, assignment.Right
+	}
+	return nil, nil
+}
+
+func evaluatedBy(site, point *ast.Node) bool {
+	before := site.End() <= point.End()
+	left, right := site, point
+	if !before {
+		left, right = point, site
+	}
+	for part := left; part.Parent != nil && part.End() < right.End(); part = part.Parent {
+		pattern, source := destructuringParts(part.Parent)
+		if part == pattern && source != nil && ast.IsNodeDescendantOf(right, source) {
+			return !before
+		}
+	}
+	return before
 }
 
 // Capture immutable values at initialization, including primitive elements
@@ -202,14 +229,13 @@ func transferAvailableAt(transfer staticReferenceTransfer, point *ast.Node) bool
 	if point == nil || executionRoot(point) != executionRoot(transfer.site) {
 		return true
 	}
-	end := point.Pos()
 	switch point.Kind {
 	case ast.KindCallExpression, ast.KindNewExpression, ast.KindTaggedTemplateExpression:
 		// Callee and argument evaluation finish before the invocation itself.
 		// Do not include the invocation's own stores as earlier transfers.
-		end = point.End()
+		return transfer.site != point && evaluatedBy(transfer.site, point)
 	}
-	return transfer.site != point && transfer.site.End() <= end
+	return !ast.IsNodeDescendantOf(transfer.site, point) && evaluatedBy(transfer.site, point)
 }
 
 func (e *StaticStringEvaluator) recordBuiltinTransfers(call *ast.Node, builtin, name string) {

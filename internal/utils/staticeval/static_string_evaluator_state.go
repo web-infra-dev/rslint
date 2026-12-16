@@ -27,8 +27,12 @@ func (staticEvaluator *StaticStringEvaluator) evalValue(node *ast.Node) (result 
 		defer func() {
 			// Only a successful fold depends on the stability of its mutable
 			// inputs. For example, items[i] needs no write scan if items is unknown.
-			if result.ok && slices.ContainsFunc(state.pendingWrites, staticEvaluator.hasWrites) {
-				result = staticEvalResult{}
+			if result.ok && len(state.pendingWrites) != 0 {
+				if staticEvaluator.probing {
+					staticEvaluator.needsReferenceScan = true
+				} else if slices.ContainsFunc(state.pendingWrites, staticEvaluator.hasWrites) {
+					result = staticEvalResult{}
+				}
 			}
 			state.pendingWrites = state.pendingWrites[:0]
 			if len(state.values) > 64 {

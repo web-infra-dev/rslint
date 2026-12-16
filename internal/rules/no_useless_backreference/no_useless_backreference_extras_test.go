@@ -1,9 +1,7 @@
 package no_useless_backreference
 
 import (
-	"fmt"
 	"slices"
-	"strings"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -141,6 +139,7 @@ func TestRegExpConstructorPatternResolution(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	ordered := []string{"RegExp(later[0])", "RegExp(after[0])", "RegExp(rhs[0])"}
 	for _, test := range []struct {
 		name    string
 		file    string
@@ -152,6 +151,8 @@ func TestRegExpConstructorPatternResolution(t *testing.T) {
 		{"source-only namespace", "merged.ts", sourceOnly, []string{"RegExp(local)"}},
 		{"typed mutation", "local.ts", typed, []string{"RegExp(patterns[0])", "RegExp(stable[0])"}},
 		{"source-only mutation", "local.ts", sourceOnly, []string{"RegExp(patterns[0])", "RegExp(stable[0])"}},
+		{"typed destructuring", "destructuring.ts", typed, ordered},
+		{"source-only destructuring", "destructuring.ts", sourceOnly, ordered},
 		{"typed snapshots", "snapshots.ts", typed, []string{"RegExp(first)", "RegExp(saved)"}},
 		{"source-only snapshots", "snapshots.ts", sourceOnly, []string{"RegExp(first)", "RegExp(saved)"}},
 	} {
@@ -189,44 +190,4 @@ func lintConstructorPatterns(t testing.TB, program *lintprogram.Program, file st
 		},
 	})
 	return got
-}
-
-func BenchmarkNoUselessBackreference(b *testing.B) {
-	helper := rule_tester.NewProgramHelper(fixtures.GetRootDir())
-	run := func(b *testing.B, code string) {
-		program, file, err := helper.CreateTestProgram(code, "calls.ts", "tsconfig.json")
-		if err != nil {
-			b.Fatal(err)
-		}
-		typed := lintprogram.NewFromCompiler(program)
-		name := file.FileName().AsString()
-		if got := lintConstructorPatterns(b, typed, name); len(got) != 0 {
-			b.Fatalf("unexpected reports on %q", got)
-		}
-		b.ReportAllocs()
-		for b.Loop() {
-			lintConstructorPatterns(b, typed, name)
-		}
-	}
-	b.Run("Ordinary", func(b *testing.B) {
-		run(b, "declare function emit(s: string): void; const sep = '\\n'; declare const value: string;\n"+
-			strings.Repeat("emit(value);\n", 256))
-	})
-	b.Run("RegExp", func(b *testing.B) {
-		run(b, `const group = "(a)"; new RegExp(group + "\\1");`)
-	})
-	for _, size := range []int{128, 256, 512} {
-		b.Run(fmt.Sprintf("Index%d", size), func(b *testing.B) {
-			var code strings.Builder
-			code.WriteString("declare function emit(s: string): void; const labels = [")
-			for i := range size {
-				fmt.Fprintf(&code, "'label%d\\n',", i)
-			}
-			code.WriteString("];\n")
-			for i := range size {
-				fmt.Fprintf(&code, "emit(labels[%d]);\n", i)
-			}
-			run(b, code.String())
-		})
-	}
 }

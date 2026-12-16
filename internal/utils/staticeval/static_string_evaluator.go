@@ -1562,6 +1562,11 @@ func (staticEvaluator *StaticStringEvaluator) evalMemberAccess(node *ast.Node) s
 		if number, ok := BuiltinNumberConstant(name, key); ok && staticEvaluator.isBuiltinIdentifier(objectNode, name) {
 			return staticEvalResult{value: staticNumberValue(number), ok: true}
 		}
+		if staticEvaluator.probing {
+			if result := staticEvaluator.probeLiteralMember(objectNode, key); result.ok {
+				return result
+			}
+		}
 	}
 	if objectNode.Kind == ast.KindObjectLiteralExpression {
 		return staticEvaluator.evalObjectLiteralMember(objectNode, key)
@@ -1579,6 +1584,50 @@ func (staticEvaluator *StaticStringEvaluator) evalMemberAccess(node *ast.Node) s
 		}
 	}
 	return staticMemberValue(object.value, key)
+}
+
+// Read one candidate without folding the rest of a lookup table. The full
+// evaluation still checks writes, aliases and calls before using its value.
+func (e *StaticStringEvaluator) probeLiteralMember(receiver *ast.Node, key string) staticEvalResult {
+	init, symbol, _, ok := e.resolveIdentifierInitializerUnchecked(receiver)
+	if !ok || e.resolving[symbol] {
+		return staticEvalResult{}
+	}
+	literal := utils.SkipAssertionsAndParens(init)
+	var value *ast.Node
+	switch literal.Kind {
+	case ast.KindArrayLiteralExpression:
+		index, ok := staticArrayIndex(key)
+		if !ok || index >= len(literal.Elements()) || literal.SubtreeFacts()&ast.SubtreeContainsRestOrSpread != 0 {
+			return staticEvalResult{}
+		}
+		value = literal.Elements()[index]
+	case ast.KindObjectLiteralExpression:
+		// The binder indexes static keys. A spread, dynamic name or duplicate
+		// key prevents a one-to-one mapping from properties to members.
+		object := literal.Symbol()
+		if object == nil || object.Members().Len() != len(literal.Properties()) {
+			return staticEvalResult{}
+		}
+		member := object.Members().Get(key)
+		if member == nil {
+			return staticEvalResult{}
+		}
+		property := member.ValueDeclaration()
+		if property == nil || !ast.IsPropertyAssignment(property) || isObjectLiteralPrototypeSetter(property) {
+			return staticEvalResult{}
+		}
+		value = property.Initializer()
+	default:
+		return staticEvalResult{}
+	}
+	if isAggregateLiteral(value) {
+		return staticEvalResult{}
+	}
+	e.needsReferenceScan = true
+	e.resolving[symbol] = true
+	defer delete(e.resolving, symbol)
+	return e.evalValue(value)
 }
 
 func (staticEvaluator *StaticStringEvaluator) evalAccessExpressionKey(node *ast.Node) (string, bool) {
@@ -2451,7 +2500,7 @@ func (staticEvaluator *StaticStringEvaluator) hasPropertyMutation(symbol *ast.Sy
 		return true
 	}
 	for site := range facts.sites[symbol] {
-		if executionRoot(site) != root || site.End() <= point.End() {
+		if executionRoot(site) != root || evaluatedBy(site, point) {
 			return true
 		}
 	}
@@ -2459,15 +2508,19 @@ func (staticEvaluator *StaticStringEvaluator) hasPropertyMutation(symbol *ast.Sy
 }
 
 func (staticEvaluator *StaticStringEvaluator) referenceFlagsFor(symbol *ast.Symbol) staticReferenceFlags {
-	if staticEvaluator.probing {
-		staticEvaluator.needsReferenceScan = true
+	if !staticEvaluator.ensureReferenceFlags() {
 		return staticReferenceWrite | staticReferencePropertyMutation
 	}
-	staticEvaluator.ensureReferenceFlags()
 	return staticEvaluator.referenceFlags[symbol]
 }
 
-func (staticEvaluator *StaticStringEvaluator) ensureReferenceFlags() {
+// All requests for mutation facts, including iterator checks, go through
+// this gate. A probe leaves the scan to the caller that needs a final value.
+func (staticEvaluator *StaticStringEvaluator) ensureReferenceFlags() bool {
+	if staticEvaluator.probing {
+		staticEvaluator.needsReferenceScan = true
+		return false
+	}
 	if !staticEvaluator.referenceFlagsComputed && staticEvaluator.sourceFile != nil {
 		// A computed mutator name may depend on a symbol the caller is already
 		// resolving. Analyze it with an independent recursion stack, then publish
@@ -2481,12 +2534,15 @@ func (staticEvaluator *StaticStringEvaluator) ensureReferenceFlags() {
 		analysis.computeReferenceFlags()
 		staticEvaluator.useReferenceFacts(analysis)
 	}
+	return true
 }
 
 // ModifiedBuiltinIterators reports the two possible iterator sources
 // independently so a change to one cannot invalidate the other.
 func (e *StaticStringEvaluator) ModifiedBuiltinIterators() (array, str bool) {
-	e.ensureReferenceFlags()
+	if !e.ensureReferenceFlags() {
+		return true, true
+	}
 	// Array iteration reads holes through the prototype chain.
 	return e.arrayPrototypeMutated || e.primitiveConstantsOnly && e.objectPrototypeMutated, e.stringPrototypeMutated
 }
@@ -2578,8 +2634,15 @@ func (staticEvaluator *StaticStringEvaluator) computeReferenceFlags() {
 				}
 			}
 		}
+		// Collect stores on the right before calls in the pattern can use them.
+		pattern, source := destructuringParts(node)
 		node.ForEachChild(func(child *ast.Node) bool {
-			visit(child)
+			if child == pattern && source != nil {
+				visit(source)
+			}
+			if child != source {
+				visit(child)
+			}
 			return false
 		})
 		// Process calls after their callee and arguments so nested built-in
