@@ -1,4 +1,4 @@
-import { useHead } from '@rspress/core/runtime';
+import { useHead, useI18n, useLang } from '@rspress/core/runtime';
 import React, { useEffect, useState } from 'react';
 
 type PlaygroundComponent = React.ComponentType;
@@ -11,11 +11,21 @@ The Rslint Playground is an interactive browser-only tool for trying rules, edit
 Open this page in a browser to use the editor and result panels.
 `;
 
+const PLAYGROUND_SSG_MARKDOWN_ZH = `
+# Playground
+
+Rslint Playground 是运行在浏览器中的交互式在线演练场，可用于试用规则、编辑配置、查看诊断结果以及检查 AST 输出。
+
+请在浏览器中打开此页面以使用代码编辑器和结果面板。
+`;
+
 const Playground: React.FC = () => {
-  useHead({ title: 'Playground - Rslint' });
+  const t = useI18n<typeof import('i18n')>();
+  const lang = useLang();
+  useHead({ title: t('playgroundTitle') });
 
   if (import.meta.env.SSG_MD) {
-    return PLAYGROUND_SSG_MARKDOWN;
+    return lang === 'zh' ? PLAYGROUND_SSG_MARKDOWN_ZH : PLAYGROUND_SSG_MARKDOWN;
   }
 
   const [Component, setComponent] = useState<PlaygroundComponent | null>(null);
@@ -45,7 +55,7 @@ const Playground: React.FC = () => {
     return (
       <div className="playground-container">
         <div className="playground-loading">
-          Failed to load playground: {error}
+          {t('playgroundLoadError')} {error}
         </div>
       </div>
     );

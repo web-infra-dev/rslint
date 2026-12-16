@@ -1,0 +1,146 @@
+---
+description: '在 Rslint 中使用第三方 ESLint 插件，包括基于 parserServices 的类型感知规则（需 TypeScript 6+）、JavaScript API 用法及不支持的 ESLint API。'
+---
+
+# ESLint 插件 \{#eslint-plugin-compatibility}
+
+Rslint 可以同时运行第三方 [ESLint 插件](https://eslint.org/docs/latest/use/configure/plugins)和内置规则。无论通过 CLI、[JavaScript API](/guide/js-api) 还是 [Rstack VS Code 扩展](/guide/vscode-extension)，两者的诊断结果都会合并输出，`--fix` 与编辑器快速修复也会一并生效。
+
+## 用法 \{#usage}
+
+在 JS 或 TS 配置文件中导入插件，以自定义前缀注册到 `plugins` 中，再通过 `'<prefix>/<rule>'` 启用对应规则：
+
+```ts
+// rslint.config.ts
+import { defineConfig } from '@rslint/core';
+import examplePlugin from 'eslint-plugin-example';
+
+export default defineConfig([
+  {
+    files: ['**/*.ts'],
+    plugins: { example: examplePlugin },
+    rules: {
+      'example/some-rule': 'error',
+    },
+  },
+]);
+```
+
+需要注意以下几点：
+
+- **内置与第三方插件写法不同**：内置插件用数组（`plugins: ['@typescript-eslint']`），第三方插件用对象（`plugins: { example: examplePlugin }`）。两者需拆到不同的配置项中，Rslint 会自动合并命中同一文件的配置。详见 [`plugins`](/config/plugins#third-party-eslint-plugins)。
+- **必须使用 JS/TS 配置文件**：第三方插件只能在 `.js`、`.mjs`、`.ts` 或 `.mts` 配置文件中声明，JSON 配置文件无法导入插件。
+- **避免前缀冲突**：自定义前缀不能与[内置插件前缀](/config/plugins#built-in-plugins)重名，冲突时 Rslint 会明确报错。
+- **支持自动修复与修复建议（suggestions）**：插件规则的自动修复会通过 `rslint --fix` 和编辑器的 `source.fixAll` 生效。
+
+## 类型感知规则 \{#type-aware-rules}
+
+开启 [`languageOptions.parserOptions.projectService`](/config/language-options#languageoptionsparseroptionsprojectservice)，或通过 [`project`](/config/language-options#languageoptionsparseroptionsproject) 指定项目配置路径后，第三方和自定义 ESLint 插件即可基于 Rslint 的 Go 版 TypeScript 引擎运行类型感知规则：
+
+```ts
+// rslint.config.ts
+import { defineConfig } from '@rslint/core';
+import pluginQuery from '@tanstack/eslint-plugin-query';
+
+export default defineConfig([
+  {
+    languageOptions: {
+      parserOptions: { projectService: true },
+    },
+    plugins: {
+      '@tanstack/query': pluginQuery,
+    },
+    rules: {
+      // 类型感知规则：检查 queryFn 的返回值类型
+      '@tanstack/query/no-void-query-fn': 'error',
+    },
+  },
+]);
+```
+
+- **标准 `parserServices` API**
+
+  规则可直接读取 [`sourceCode.parserServices`](https://typescript-eslint.io/developers/custom-rules/#typed-rules)（包括 `program`、`program.getTypeChecker()`、`esTreeNodeToTSNodeMap` 和 `tsNodeToESTreeNodeMap`），与 [typescript-eslint 的类型感知 API](https://typescript-eslint.io/getting-started/typed-linting/) 保持一致。
+
+- **类型感知第三方插件需要 TypeScript 6+**
+
+  如果第三方 JS 插件会通过 `parserServices` 比较编译器标志位（如 `ts.TypeFlags`、`ts.ObjectFlags`），项目中必须安装 `typescript >= 6`。
+
+  这是因为 Rslint 的类型服务返回 TypeScript 6/7（`tsgo`）的枚举值，而 TypeScript 6.0 调整了部分标志的位定义（例如 TS 6 的 `TypeFlags.Object` 与 TS 5.x 的 `TypeFlags.Union` 数值冲突，混用会导致误判）。
+
+  以下场景**无需**升级项目中的 `typescript`：
+
+  - 内置 Go 规则（含内置 `@typescript-eslint/*` 类型感知规则）与 `--type-check` / `--type-check-only`，它们直接使用 Rslint 自带的 Go 编译器。
+  - 仅做语法检查的第三方 JS 插件，不会读取 `parserServices` 的编译器枚举值。
+
+- **项目自动发现与 Monorepo**
+
+  开启 `projectService: true` 会自动查找 `tsconfig.json` / `jsconfig.json`，也可用 `project` 显式指定路径（如 `project: ['./tsconfig.json']` 或 `project: ['./jsconfig.json']`）。
+
+  文件如何匹配到项目及[项目外文件](/guide/type-checking#gap-files)的处理方式，详见[类型检查](/guide/type-checking)。
+
+- **项目内的 JavaScript 文件**
+
+  凡是包含在已配置 `tsconfig.json` 或 `jsconfig.json` 中的 JavaScript / JSX 文件，都会按 TypeScript 模式检查，与 typescript-eslint 行为一致。
+
+  对于按作用域检查变量的规则（如 `no-undef`），项目的 TypeScript `lib`（或 `target` 对应的默认库）会自动引入 `URL` 等全局名称；而 `window`、`document` 等运行环境全局变量仍需通过 [`languageOptions.globals`](/config/language-options#languageoptionsglobals) 声明。
+
+  你也可以在 `languageOptions.globals` 中覆盖或禁用上述 `lib` 全局名称——这只影响这类作用域规则的判断，不会改变 TypeScript 的类型信息。
+
+  不在项目范围内的文件仍按纯 JavaScript 检查。若希望特定脚本或配置文件也沿用这一模式，可通过以下两种方式排除：
+
+  - 用 `files` 限制 `project` 或 `projectService` 的生效范围。
+  - 在后续配置项中同时设置 `project: false` 和 `projectService: false`。
+
+- **项目外文件**
+
+  如果文件未匹配到任何 `tsconfig.json` 或 `jsconfig.json`，或未开启 `project` 和 `projectService`，`esTreeNodeToTSNodeMap` 和 `tsNodeToESTreeNodeMap` 依然可用，但 `parserServices.program` 为 `null`。
+
+  编写自定义规则时，查询类型前应先检查 `parserServices?.program` 是否存在。
+
+## 配合 JavaScript API 使用 \{#using-with-the-javascript-api}
+
+只要在 JS 或 TS 配置文件中声明了第三方插件，用 [`Rslint`](/api/rslint) 类运行检查时，这些插件（包括类型感知规则）同样会生效：
+
+```ts
+import { Rslint } from '@rslint/core';
+
+const rslint = new Rslint({
+  // 默认从当前工作目录自动查找 rslint.config.ts，也可显式指定配置文件：
+  overrideConfigFile: './rslint.config.ts',
+});
+
+const results = await rslint.lintFiles(['src/**/*.ts']);
+```
+
+`lintText` 同样会按解析到的配置文件运行其中的第三方插件。
+
+:::note 说明
+第三方插件必须写在 JS 或 TS 配置文件中，不能通过 [`overrideConfig`](/api/rslint#constructor) 传入，因为 Rslint 会在 Worker 线程中直接加载配置文件来运行 JS 插件。
+:::
+
+## 支持的 API 与限制 \{#supported-apis-and-limitations}
+
+第三方插件规则支持标准的 [ESLint v10 自定义规则 API](https://eslint.org/docs/latest/extend/custom-rules)（包括 `context`、`sourceCode`、作用域分析、自动修复和修复建议），以及只读的 [typescript-eslint `parserServices` API](https://typescript-eslint.io/developers/custom-rules/#typed-rules)。
+
+使用第三方插件时，**不支持**以下配置与 API：
+
+| 配置 / API                                                  | 说明                                                                                                                                                  |
+| ----------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `languageOptions.parser`                                    | 不支持自定义解析器                                                                                                                                    |
+| `processor`                                                 | 不支持文件处理器（processor）                                                                                                                         |
+| `onCodePath*`（`onCodePathStart`、`onCodePathEnd` 等）      | 未实现 ESLint 代码路径（控制流）分析                                                                                                                  |
+| `Program.emit()` / `SourceFile.update()`                    | `Program` 为只读，调用 `emit` 等输出或修改方法会抛出异常                                                                                              |
+| `parserOptions.project: true`                               | 请改用 [`projectService: true`](/config/language-options#languageoptionsparseroptionsprojectservice) 自动发现项目                                     |
+| `sourceCode.markVariableAsUsed()`（跨第三方插件与内置规则） | 仅在同一文件的第三方 JS 插件规则之间生效，不会同步给内置 Go 规则（如 `no-unused-vars`、`@typescript-eslint/no-unused-vars`、`no-useless-assignment`） |
+
+:::note 说明
+如果第三方 JS 插件会通过 `parserServices` 读取 TypeScript 编译器枚举值，项目中必须安装 `typescript >= 6`（详见[类型感知规则](#type-aware-rules)）。
+:::
+
+### 解析器 AST 差异 \{#parser-ast-differences}
+
+Rslint 基于 TypeScript-Go 的 AST 构建 ESTree 节点。如果在 TypeScript 文件里直接使用 Closure/JSDoc 风格的前缀类型运算符，解析优先级会与 `@typescript-eslint/parser` 略有不同：
+
+- `type T = ?number | string`：Rslint 会把 `TSJSDocNullableType` 放在 `TSUnionType` 内部，只包裹 `?number`；`@typescript-eslint/parser` 则用 `TSJSDocNullableType` 包裹整个 `?number | string` 联合类型。
+- `type T = !number[]`：Rslint 会用 `TSJSDocNonNullableType` 包裹整个 `!number[]`；`@typescript-eslint/parser` 则把 `TSJSDocNonNullableType` 放在 `TSArrayType` 内部，只包裹 `!number`。

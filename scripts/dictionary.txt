@@ -248,6 +248,7 @@ gimy
 gimyu
 github
 gitlink
+globalignores
 glossref
 gnored
 GOARCH
@@ -423,6 +424,7 @@ nodebuilder
 nodesep
 nodeutil
 noembed
+noemit
 noglobstar
 nolint
 nomatch

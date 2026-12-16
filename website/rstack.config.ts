@@ -11,6 +11,7 @@ const siteUrl = 'https://rslint.rs';
 const logo = 'https://assets.rspack.rs/rslint/rslint-logo.svg';
 const ogImage = 'https://assets.rspack.rs/rslint/rslint-og-image.png';
 const description = 'The high-performance TypeScript linter';
+const zhDescription = '高性能、原生支持类型检查的 TypeScript 代码检查工具';
 
 define.doc({
   siteOrigin: siteUrl,
@@ -25,7 +26,15 @@ define.doc({
       label: 'English',
       description,
     },
+    {
+      lang: 'zh',
+      label: '简体中文',
+      description: zhDescription,
+    },
   ],
+  languageParity: {
+    enabled: true,
+  },
   route: {
     // exclude document fragments from routes
     exclude: ['**/zh/shared/**', '**/en/shared/**', './theme'],

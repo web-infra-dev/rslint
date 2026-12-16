@@ -13,8 +13,31 @@ const MANIFEST_PATH = path.resolve(
   'generated/rule-manifest.json',
 );
 const SCRIPT_PATH = path.resolve(REPO_ROOT, 'scripts/gen-rule-manifest.js');
-const RULES_DOCS_DIR = path.resolve(import.meta.dirname, 'docs/en/rules');
+const DOCS_DIR = path.resolve(import.meta.dirname, 'docs');
+const RULES_DOCS_DIR = path.resolve(DOCS_DIR, 'en/rules');
 const RULE_VERSION_BY_ID = ruleVersionById;
+
+type RuleDocLocale = 'en' | 'zh';
+
+const RULE_SIDEBAR_I18N: Record<
+  RuleDocLocale,
+  {
+    sectionRuleStatus: string;
+    labelOverview: string;
+    sectionPlugins: string;
+  }
+> = {
+  en: {
+    sectionRuleStatus: 'Rule Status',
+    labelOverview: 'Overview',
+    sectionPlugins: 'Plugins',
+  },
+  zh: {
+    sectionRuleStatus: '规则状态',
+    labelOverview: '概览',
+    sectionPlugins: '插件',
+  },
+};
 
 /** Shape of each rule entry in rule-manifest.json. */
 interface RuleEntry {
@@ -178,8 +201,8 @@ function buildRuleDocContent(rule: RuleEntry): string {
   ].join('\n');
   const introducedIn = RULE_VERSION_BY_ID.get(`${rule.group}:${rule.name}`);
   const versionBadge = introducedIn
-    ? `<RuleVersionBadge introducedIn="${introducedIn}" />`
-    : `<RuleVersionBadge />`;
+    ? `<RuleVersionBadge introducedIn="${introducedIn}" lang="en" />`
+    : `<RuleVersionBadge lang="en" />`;
 
   // Build preset table if the rule is in any preset
   let presetTable = '';
@@ -240,7 +263,10 @@ function buildRuleDocContent(rule: RuleEntry): string {
 export function writeRuleDocsToDir(
   rules: RuleEntry[],
   docsDir = RULES_DOCS_DIR,
+  locale: RuleDocLocale = 'en',
 ): void {
+  const strings = RULE_SIDEBAR_I18N[locale];
+  fs.mkdirSync(docsDir, { recursive: true });
   // Clean all generated files, keeping only the source-controlled index.mdx
   for (const name of fs.readdirSync(docsDir)) {
     if (name !== 'index.mdx') {
@@ -274,9 +300,9 @@ export function writeRuleDocsToDir(
 
   // Write top-level _meta.json: grouped overview + one dir per plugin
   const topMeta: unknown[] = [
-    { type: 'section-header', label: 'Rule Status' },
-    { type: 'file', name: 'index', label: 'Overview' },
-    { type: 'section-header', label: 'Plugins' },
+    { type: 'section-header', label: strings.sectionRuleStatus },
+    { type: 'file', name: 'index', label: strings.labelOverview },
+    { type: 'section-header', label: strings.sectionPlugins },
     ...sortedGroups.map(([slug]) => ({
       type: 'dir',
       name: slug,
@@ -342,7 +368,16 @@ export function pluginRuleManifest(): RspressPlugin {
     name: 'rule-manifest',
 
     config(config) {
-      writeRuleDocsToDir(getRules());
+      const allRules = getRules();
+      const configuredLangs = config.locales?.map((l) => l.lang) ?? ['en'];
+      for (const lang of configuredLangs) {
+        const locale: RuleDocLocale = lang === 'zh' ? 'zh' : 'en';
+        writeRuleDocsToDir(
+          allRules,
+          path.resolve(DOCS_DIR, lang, 'rules'),
+          locale,
+        );
+      }
       return config;
     },
   };

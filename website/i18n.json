@@ -9,10 +9,178 @@
   },
   "subtitle": {
     "en": "The Linter for TypeScript",
-    "zh": "The Linter for TypeScript"
+    "zh": "高性能 TypeScript 代码检查工具"
   },
   "slogan": {
     "en": "Faster Linting. Type-Aware by Design",
-    "zh": "更快的 Lint，类型驱动"
+    "zh": "更快的 Lint 体验，原生支持类型检查，兼容 ESLint 生态"
+  },
+  "copyrightLicense": {
+    "en": "Rslint is free and open source software released under the MIT license.",
+    "zh": "Rslint 是基于 MIT 协议发布的免费开源软件。"
+  },
+  "configGroupMatching": {
+    "en": "matching",
+    "zh": "文件匹配"
+  },
+  "configGroupLinting": {
+    "en": "linting",
+    "zh": "代码检查"
+  },
+  "pluginTablePlugin": {
+    "en": "Plugin",
+    "zh": "插件"
+  },
+  "pluginTableRulesPrefix": {
+    "en": "Rules Prefix",
+    "zh": "规则前缀"
+  },
+  "presetTablePreset": {
+    "en": "Preset",
+    "zh": "预设"
+  },
+  "presetTableDescription": {
+    "en": "Description",
+    "zh": "说明"
+  },
+  "presetTableViewRules": {
+    "en": "View rules",
+    "zh": "规则列表"
+  },
+  "presetTableViewRulesLink": {
+    "en": "View rules →",
+    "zh": "查看规则 →"
+  },
+  "ruleVersionUnreleased": {
+    "en": "Unreleased",
+    "zh": "未发布"
+  },
+  "ruleVersionUnreleasedTitle": {
+    "en": "This rule has not been assigned to an rslint release yet",
+    "zh": "这条规则尚未随 Rslint 正式版本发布"
+  },
+  "ruleVersionAddedIn": {
+    "en": "Added in v",
+    "zh": "新增于 v"
+  },
+  "ruleVersionReleaseTitlePrefix": {
+    "en": "View the rslint v",
+    "zh": "查看 Rslint v"
+  },
+  "ruleVersionReleaseTitleSuffix": {
+    "en": " release",
+    "zh": " 发布说明"
+  },
+  "tsVersionsRslint": {
+    "en": "Rslint",
+    "zh": "Rslint"
+  },
+  "tsVersionsRelease": {
+    "en": "TypeScript release",
+    "zh": "TypeScript 版本"
+  },
+  "tsVersionsCommit": {
+    "en": "TypeScript commit",
+    "zh": "TypeScript 提交"
+  },
+  "tsVersionsNoReleaseTag": {
+    "en": "No release tag",
+    "zh": "无对应发布标签"
+  },
+  "rulesOverviewHeading": {
+    "en": "Implementation Overview",
+    "zh": "实现概览"
+  },
+  "rulesAllHeading": {
+    "en": "All Rules",
+    "zh": "全部规则"
+  },
+  "rulesStatusFull": {
+    "en": "Full",
+    "zh": "完整实现"
+  },
+  "rulesStatusFullyImplemented": {
+    "en": "Fully Implemented",
+    "zh": "完整实现"
+  },
+  "rulesStatusPartialImpl": {
+    "en": "Partial Implemented",
+    "zh": "部分实现"
+  },
+  "rulesStatusPartialTest": {
+    "en": "Partial Tested",
+    "zh": "部分测试"
+  },
+  "rulesStatusTotal": {
+    "en": "Total Rules",
+    "zh": "规则总数"
+  },
+  "rulesColName": {
+    "en": "Rule Name",
+    "zh": "规则名称"
+  },
+  "rulesColGroup": {
+    "en": "Group",
+    "zh": "所属插件"
+  },
+  "rulesColPreset": {
+    "en": "Preset",
+    "zh": "所属预设"
+  },
+  "rulesColSince": {
+    "en": "Since",
+    "zh": "引入版本"
+  },
+  "rulesColStatus": {
+    "en": "Status",
+    "zh": "状态"
+  },
+  "rulesColFailingCases": {
+    "en": "Failing Cases",
+    "zh": "未通过用例"
+  },
+  "rulesNoFailingCases": {
+    "en": "No failing cases",
+    "zh": "无"
+  },
+  "rulesSearchPlaceholder": {
+    "en": "Search rules...",
+    "zh": "搜索规则..."
+  },
+  "rulesSelectGroup": {
+    "en": "Select a Group",
+    "zh": "选择插件"
+  },
+  "rulesLabelGroups": {
+    "en": "Groups",
+    "zh": "插件"
+  },
+  "rulesSelectStatus": {
+    "en": "Select a Status",
+    "zh": "选择状态"
+  },
+  "rulesLabelStatus": {
+    "en": "Status",
+    "zh": "状态"
+  },
+  "rulesLabelPreset": {
+    "en": "Preset",
+    "zh": "预设"
+  },
+  "rulesSelectCancel": {
+    "en": "Cancel",
+    "zh": "清除选择"
+  },
+  "rulesResetFilters": {
+    "en": "Reset all filters",
+    "zh": "重置所有筛选"
+  },
+  "playgroundTitle": {
+    "en": "Playground - Rslint",
+    "zh": "Playground - Rslint"
+  },
+  "playgroundLoadError": {
+    "en": "Failed to load playground:",
+    "zh": "加载 Playground 失败："
   }
 }

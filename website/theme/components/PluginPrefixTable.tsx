@@ -1,4 +1,5 @@
 import React from 'react';
+import { useI18n } from '@rspress/core/runtime';
 import { PLUGIN_REGISTRY } from '../plugin-registry';
 
 const PREFIXED_PLUGINS = PLUGIN_REGISTRY.filter((p) => p.prefix !== '');
@@ -8,27 +9,31 @@ const PREFIXED_PLUGINS = PLUGIN_REGISTRY.filter((p) => p.prefix !== '');
  * `plugins` configuration field. Core ESLint rules (no prefix) are
  * intentionally excluded.
  */
-export const PluginPrefixTable: React.FC = () => (
-  <table>
-    <thead>
-      <tr>
-        <th>Plugin</th>
-        <th>Rules Prefix</th>
-      </tr>
-    </thead>
-    <tbody>
-      {PREFIXED_PLUGINS.map((p) => (
-        <tr key={p.prefix}>
-          <td>
-            <code>{p.prefix}</code>
-          </td>
-          <td>
-            <code>{p.prefix}/*</code>
-          </td>
+export const PluginPrefixTable: React.FC = () => {
+  const t = useI18n<typeof import('i18n')>();
+
+  return (
+    <table>
+      <thead>
+        <tr>
+          <th>{t('pluginTablePlugin')}</th>
+          <th>{t('pluginTableRulesPrefix')}</th>
         </tr>
-      ))}
-    </tbody>
-  </table>
-);
+      </thead>
+      <tbody>
+        {PREFIXED_PLUGINS.map((p) => (
+          <tr key={p.prefix}>
+            <td>
+              <code>{p.prefix}</code>
+            </td>
+            <td>
+              <code>{p.prefix}/*</code>
+            </td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  );
+};
 
 export default PluginPrefixTable;

@@ -199,5 +199,21 @@ Loaded maps are shared and cached, so compose and override them with object spre
 Flat config continues to merge individual global names in matching-entry order. Scope environment maps with `files`, and use a later explicit `{ process: 'off' }` when one inherited global must be removed.
 
 :::tip
-TypeScript's compiler and type-aware rules resolve declarations from `lib.dom.d.ts`, `@types/node`, and project `.d.ts` files. Built-in global rules such as `no-undef` and `no-global-assign` intentionally use your flat config's `globals` instead of TypeScript ambient declarations on both TypeScript and JavaScript files (the TypeScript presets disable `no-undef` on TypeScript files; configure runtime environments whenever you enable these global rules). For third-party ESLint plugins, scope-based rules on files in a TypeScript or JavaScript project also see `lib` globals such as `URL` (from `lib` or the `target` default), while runtime names like `window` and `document` still need `globals.browser` or explicit `languageOptions.globals`. Changing or disabling globals with `languageOptions.globals` only affects ESLint scope — type-aware plugin rules still see the project's TypeScript declarations.
+Different checks resolve globals from different sources:
+
+- **TypeScript type checking and type-aware rules**
+
+  Read types from `lib.dom.d.ts`, `@types/node`, and your project's `.d.ts` files — they ignore `languageOptions.globals`.
+
+- **Built-in global rules (such as `no-undef` and `no-global-assign`)**
+
+  Only read `languageOptions.globals` on both TypeScript and JavaScript files, not `.d.ts` files.
+
+  The TypeScript presets disable `no-undef` on TypeScript files; if you enable these rules, configure the matching runtime environment (such as `globals.browser` or `globals.node`).
+
+- **Third-party ESLint plugins**
+
+  On files included in a `tsconfig.json` or `jsconfig.json` project, rules that check variable declarations also recognize standard `lib` globals (such as `URL`, from `lib` or the `target` default), while runtime globals like `window` and `document` still require `globals.browser` or explicit `languageOptions.globals`.
+
+In short, `languageOptions.globals` only controls whether lint rules treat a global as defined or writable — changing or disabling a name here (for example, `URL: 'off'`) does not remove or change its TypeScript type for type checking or type-aware rules (including third-party typed plugin rules).
 :::

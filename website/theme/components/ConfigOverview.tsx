@@ -1,4 +1,5 @@
 // cspell:ignore languageoptionsecmaversion languageoptionssourcetype languageoptionsglobals languageoptionsparseroptionsproject languageoptionsparseroptionsprojectservice
+import { useI18n } from '@rspress/core/runtime';
 import { Link } from '@rspress/core/theme';
 import type { RslintConfigEntry } from '@rslint/core';
 import {
@@ -9,6 +10,7 @@ import {
   type LucideIcon,
 } from 'lucide-react';
 import { Card, CardContent, CardHeader, CardTitle } from '@components/ui/card';
+import { useI18nUrl } from './utils';
 
 type LanguageOptions = NonNullable<RslintConfigEntry['languageOptions']>;
 type ParserOptions = NonNullable<LanguageOptions['parserOptions']>;
@@ -33,6 +35,7 @@ interface GroupItem {
 
 interface Group {
   name: string;
+  labelKey?: 'configGroupMatching' | 'configGroupLinting';
   link?: string;
   icon: LucideIcon;
   wide?: boolean;
@@ -66,11 +69,13 @@ function option(text: ConfigOption): GroupItem {
 const OVERVIEW_GROUPS: Group[] = [
   {
     name: 'matching',
+    labelKey: 'configGroupMatching',
     icon: FilesIcon,
     items: [option('basePath'), option('files'), option('ignores')],
   },
   {
     name: 'linting',
+    labelKey: 'configGroupLinting',
     icon: SlidersHorizontalIcon,
     items: [option('rules'), option('plugins'), option('settings')],
   },
@@ -90,10 +95,14 @@ const OVERVIEW_GROUPS: Group[] = [
 ];
 
 export default function ConfigOverview() {
+  const t = useI18n<typeof import('i18n')>();
+  const tUrl = useI18nUrl();
+
   return (
     <div className="mt-8 grid gap-4 md:grid-cols-2">
       {OVERVIEW_GROUPS.map((group) => {
         const Icon = group.icon;
+        const label = group.labelKey ? t(group.labelKey) : group.name;
 
         return (
           <Card
@@ -109,13 +118,13 @@ export default function ConfigOverview() {
                 {group.link ? (
                   <Link
                     className="text-foreground no-underline transition-colors hover:text-primary"
-                    href={group.link}
+                    href={tUrl(group.link)}
                     style={{ borderBottom: 'none' }}
                   >
-                    {group.name}
+                    {label}
                   </Link>
                 ) : (
-                  group.name
+                  label
                 )}
               </CardTitle>
             </CardHeader>
@@ -124,7 +133,7 @@ export default function ConfigOverview() {
                 <Link
                   key={item.text}
                   className="group flex min-w-0 items-center justify-between gap-3 rounded-md px-3 py-2.5 text-sm font-medium text-foreground no-underline transition-colors hover:bg-muted"
-                  href={item.link}
+                  href={tUrl(item.link)}
                   style={{
                     borderBottom: 'none',
                     color: 'inherit',

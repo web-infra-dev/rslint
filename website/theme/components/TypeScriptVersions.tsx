@@ -1,4 +1,5 @@
 import React from 'react';
+import { useI18n } from '@rspress/core/runtime';
 import { GitCommitHorizontalIcon } from 'lucide-react';
 import releases from '@/releases';
 import { Badge } from '@components/ui/badge';
@@ -12,14 +13,16 @@ import {
 } from '@components/ui/table';
 
 export default function TypeScriptVersions() {
+  const t = useI18n<typeof import('i18n')>();
+
   return (
     <div className="overflow-hidden rounded-lg border border-gray-200 dark:border-gray-800">
       <Table className="!my-0 !rounded-none !border-0">
         <TableHeader className="bg-gray-50 dark:bg-gray-900">
           <TableRow>
-            <TableHead>Rslint</TableHead>
-            <TableHead>TypeScript release</TableHead>
-            <TableHead>TypeScript commit</TableHead>
+            <TableHead>{t('tsVersionsRslint')}</TableHead>
+            <TableHead>{t('tsVersionsRelease')}</TableHead>
+            <TableHead>{t('tsVersionsCommit')}</TableHead>
           </TableRow>
         </TableHeader>
         <TableBody>
@@ -47,7 +50,7 @@ export default function TypeScriptVersions() {
                     </a>
                   ) : (
                     <span className="text-gray-500 dark:text-gray-400">
-                      No release tag
+                      {t('tsVersionsNoReleaseTag')}
                     </span>
                   )}
                 </TableCell>

@@ -40,6 +40,7 @@ module.exports = {
     'internal/utils/ecmascript/testdata/locale_collation_golden.json',
     'internal/utils/ecmascript/testdata/locale_collation_resolution.json',
     'website/docs/en/rules/*/',
+    'website/docs/zh/rules/*/',
   ],
   dictionaries: ['dictionary'],
   dictionaryDefinitions: [

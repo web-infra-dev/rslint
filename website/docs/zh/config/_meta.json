@@ -1,0 +1,60 @@
+[
+  {
+    "type": "section-header",
+    "label": "基础"
+  },
+  {
+    "type": "file",
+    "name": "index",
+    "label": "概览"
+  },
+  {
+    "type": "file",
+    "name": "configuration-file",
+    "label": "配置文件"
+  },
+  {
+    "type": "file",
+    "name": "rules-and-presets",
+    "label": "规则与预设"
+  },
+  {
+    "type": "section-header",
+    "label": "配置项"
+  },
+  {
+    "type": "file",
+    "name": "base-path",
+    "label": "basePath"
+  },
+  {
+    "type": "file",
+    "name": "files",
+    "label": "files"
+  },
+  {
+    "type": "file",
+    "name": "ignoring-files",
+    "label": "ignores"
+  },
+  {
+    "type": "file",
+    "name": "rules",
+    "label": "rules"
+  },
+  {
+    "type": "file",
+    "name": "plugins",
+    "label": "plugins"
+  },
+  {
+    "type": "file",
+    "name": "language-options",
+    "label": "languageOptions"
+  },
+  {
+    "type": "file",
+    "name": "settings",
+    "label": "settings"
+  }
+]
