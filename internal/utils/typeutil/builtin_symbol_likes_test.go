@@ -191,3 +191,224 @@ function genericFn<T extends Function, U>(a: T, b: U) {
 		}
 	}
 }
+
+func TestSymbolMayHaveBaseTypes(t *testing.T) {
+	rootDir := fixtures.GetRootDir()
+	code := `
+interface Plain { a: number; }
+interface Extending extends Plain { b: string; }
+interface Merged { x: number; }
+interface Merged extends Plain { y: string; }
+class Bare {}
+class Sub extends Bare {}
+declare const plain: Plain;
+declare const extending: Extending;
+declare const merged: Merged;
+declare const bare: Bare;
+declare const sub: Sub;
+`
+	filePath := tspath.ResolvePath(rootDir.Dir, "file.ts")
+	fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{filePath: code})
+	program, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", hostfs.CreateCompilerHost(rootDir.Dir, fs))
+	assert.NilError(t, err, "couldn't create program")
+	sourceFile := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath))
+	c, done := program.GetTypeChecker(t.Context())
+	defer done()
+
+	if SymbolMayHaveBaseTypes(nil) {
+		t.Fatal("expected nil symbol to return false")
+	}
+
+	symbolsByName := map[string]*ast.Symbol{}
+	var walk func(node *ast.Node)
+	walk = func(node *ast.Node) {
+		if ast.IsVariableDeclaration(node) && node.Name() != nil && ast.IsIdentifier(node.Name()) {
+			symbolsByName[node.Name().Text()] = checker.Type_symbol(c.GetTypeAtLocation(node.Name()))
+		}
+		node.ForEachChild(func(child *ast.Node) bool {
+			walk(child)
+			return false
+		})
+	}
+	walk(sourceFile.AsNode())
+
+	cases := []struct {
+		name     string
+		expected bool
+	}{
+		{name: "plain", expected: false},
+		{name: "extending", expected: true},
+		{name: "merged", expected: true},
+		{name: "bare", expected: true},
+		{name: "sub", expected: true},
+	}
+
+	for _, tc := range cases {
+		sym, ok := symbolsByName[tc.name]
+		if !ok || sym == nil {
+			t.Fatalf("missing test symbol %q", tc.name)
+		}
+		if got := SymbolMayHaveBaseTypes(sym); got != tc.expected {
+			t.Errorf("SymbolMayHaveBaseTypes(%q) = %v, want %v", tc.name, got, tc.expected)
+		}
+	}
+}
+
+func TestIsPromiseLikeAndMultiNameBuiltin(t *testing.T) {
+	rootDir := fixtures.GetRootDir()
+	code := `
+interface Derived<T> extends Promise<T> {}
+class Child extends Promise<string> {}
+class GrandChild extends Child {}
+interface Effect<A, E, R> { a: A; e: E; r: R; }
+class SubError extends Error {}
+
+declare const nativePromise: Promise<number>;
+declare const derivedPromise: Derived<number>;
+declare const childPromise: Child;
+declare const grandChildPromise: GrandChild;
+declare const promiseCtor: typeof Promise;
+declare const childCtor: typeof Child;
+declare const grandChildCtor: typeof GrandChild;
+declare const interPromise: Promise<number> & { tag: string };
+declare const interDerived: Derived<number> & number;
+declare const unionAllPromise: Promise<number> | Derived<string>;
+declare const unionNullablePromise: Promise<number> | undefined;
+declare const effectVal: Effect<number, string, never>;
+declare const numVal: number;
+declare const anyVal: any;
+declare const unknownVal: unknown;
+declare const mapVal: Map<string, number>;
+declare const mapOrWeakMap: Map<string, number> | WeakMap<object, number>;
+declare const subErr: SubError;
+
+function genericCheck<T extends Promise<number>, U>(constrained: T, unconstrained: U) {
+  return [constrained, unconstrained];
+}
+{
+  interface Promise<T> { value: T; }
+  const shadowedPromise: Promise<number> = { value: 1 };
+  void shadowedPromise;
+}
+`
+	filePath := tspath.ResolvePath(rootDir.Dir, "file.ts")
+	fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{filePath: code})
+	program, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", hostfs.CreateCompilerHost(rootDir.Dir, fs))
+	assert.NilError(t, err, "couldn't create program")
+	sourceFile := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath))
+	c, done := program.GetTypeChecker(t.Context())
+	defer done()
+	lp := lintprogram.NewFromCompiler(program)
+
+	if IsPromiseLike(lp, c, nil) {
+		t.Fatal("expected nil type not to match IsPromiseLike")
+	}
+
+	typesByName := map[string]*checker.Type{}
+	var walk func(node *ast.Node)
+	walk = func(node *ast.Node) {
+		if ast.IsVariableDeclaration(node) && node.Name() != nil && ast.IsIdentifier(node.Name()) {
+			typesByName[node.Name().Text()] = c.GetTypeAtLocation(node.Name())
+		}
+		if ast.IsParameterDeclaration(node) && node.Name() != nil && ast.IsIdentifier(node.Name()) {
+			typesByName[node.Name().Text()] = c.GetTypeAtLocation(node.Name())
+		}
+		node.ForEachChild(func(child *ast.Node) bool {
+			walk(child)
+			return false
+		})
+	}
+	walk(sourceFile.AsNode())
+
+	promiseCases := []struct {
+		name     string
+		expected bool
+	}{
+		{name: "nativePromise", expected: true},
+		{name: "derivedPromise", expected: true},
+		{name: "childPromise", expected: true},
+		{name: "grandChildPromise", expected: true},
+		{name: "promiseCtor", expected: false},
+		{name: "childCtor", expected: false},
+		{name: "grandChildCtor", expected: false},
+		{name: "interPromise", expected: true},
+		{name: "interDerived", expected: true},
+		{name: "unionAllPromise", expected: true},
+		{name: "unionNullablePromise", expected: false},
+		{name: "constrained", expected: true},
+		{name: "unconstrained", expected: false},
+		{name: "shadowedPromise", expected: false},
+		{name: "effectVal", expected: false},
+		{name: "numVal", expected: false},
+		{name: "anyVal", expected: false},
+		{name: "unknownVal", expected: false},
+	}
+
+	for _, tc := range promiseCases {
+		typ, ok := typesByName[tc.name]
+		if !ok {
+			t.Fatalf("missing test binding %q", tc.name)
+		}
+		if got := IsPromiseLike(lp, c, typ); got != tc.expected {
+			t.Errorf("IsPromiseLike(%q) = %v, want %v", tc.name, got, tc.expected)
+		}
+	}
+
+	if !IsBuiltinSymbolLike(lp, c, typesByName["mapVal"], "Map", "WeakMap") {
+		t.Error("expected Map to match IsBuiltinSymbolLike(Map, WeakMap)")
+	}
+	if !IsBuiltinSymbolLike(lp, c, typesByName["mapOrWeakMap"], "Map", "WeakMap") {
+		t.Error("expected Map | WeakMap to match IsBuiltinSymbolLike(Map, WeakMap)")
+	}
+	if IsBuiltinSymbolLike(lp, c, typesByName["mapOrWeakMap"], "Map") {
+		t.Error("expected Map | WeakMap not to match single-name IsBuiltinSymbolLike(Map)")
+	}
+	if !IsErrorLike(lp, c, typesByName["subErr"]) {
+		t.Error("expected SubError to match IsErrorLike")
+	}
+	if IsErrorLike(lp, c, typesByName["effectVal"]) {
+		t.Error("expected Effect not to match IsErrorLike")
+	}
+}
+
+func BenchmarkIsPromiseLike(b *testing.B) {
+	rootDir := fixtures.GetRootDir()
+	code := `
+interface Effect<A, E, R> { a: A; e: E; r: R; }
+interface Derived<T> extends Promise<T> {}
+declare const effectVal: Effect<number, string, never>;
+declare const promiseVal: Promise<number>;
+declare const derivedVal: Derived<number>;
+`
+	filePath := tspath.ResolvePath(rootDir.Dir, "file.ts")
+	fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{filePath: code})
+	program, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", hostfs.CreateCompilerHost(rootDir.Dir, fs))
+	assert.NilError(b, err, "couldn't create program")
+	sourceFile := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath))
+	c, done := program.GetTypeChecker(b.Context())
+	defer done()
+	lp := lintprogram.NewFromCompiler(program)
+
+	typesByName := map[string]*checker.Type{}
+	var walk func(node *ast.Node)
+	walk = func(node *ast.Node) {
+		if ast.IsVariableDeclaration(node) && node.Name() != nil && ast.IsIdentifier(node.Name()) {
+			typesByName[node.Name().Text()] = c.GetTypeAtLocation(node.Name())
+		}
+		node.ForEachChild(func(child *ast.Node) bool {
+			walk(child)
+			return false
+		})
+	}
+	walk(sourceFile.AsNode())
+
+	for _, name := range []string{"effectVal", "promiseVal", "derivedVal"} {
+		typ := typesByName[name]
+		b.Run(name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = IsPromiseLike(lp, c, typ)
+			}
+		})
+	}
+}
