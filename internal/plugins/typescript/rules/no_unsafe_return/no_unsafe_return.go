@@ -68,35 +68,88 @@ func typeReferenceMayContainAny(t *checker.Type, typeChecker *checker.Checker) b
 		return true
 	}
 	typeArguments := checker.Checker_getTypeArguments(typeChecker, t)
-	var visited map[*checker.Type]struct{}
+	if len(typeArguments) == 0 {
+		return false
+	}
+	// Fast path: check direct type arguments first with zero allocations for the
+	// dominant depth-1 generic case (e.g. `string[]`, `Set<string>`, `Effect<A, E, R>`).
+	hasNestedRef := false
 	for _, arg := range typeArguments {
 		if utils.IsTypeAnyType(arg) {
 			return true
 		}
 		if utils.IsTypeReference(arg) {
-			if visited == nil {
-				visited = map[*checker.Type]struct{}{t: {}}
-			}
-			if typeReferenceMayContainAnyWorker(arg, typeChecker, visited) {
-				return true
-			}
+			hasNestedRef = true
+		}
+	}
+	if !hasNestedRef {
+		return false
+	}
+	return typeReferenceHasNestedAny(t, typeArguments, typeChecker)
+}
+
+func typeReferenceHasNestedAny(
+	t *checker.Type,
+	typeArguments []*checker.Type,
+	typeChecker *checker.Checker,
+) bool {
+	// Track visited TypeReferences in a small stack-allocated buffer (zero heap
+	// allocations for common depth-2/depth-3 generics such as `Promise<Array<T>>`
+	// or `Effect<Option<T>, E, R>`), spilling to a map only for larger graphs.
+	var visited typeRefVisited
+	visited.stack[0] = t
+	visited.count = 1
+	for _, arg := range typeArguments {
+		if utils.IsTypeReference(arg) && typeReferenceMayContainAnyWorker(arg, typeChecker, &visited) {
+			return true
 		}
 	}
 	return false
 }
 
+type typeRefVisited struct {
+	stack [8]*checker.Type
+	count int
+	large map[*checker.Type]struct{}
+}
+
+func (v *typeRefVisited) addIfNew(t *checker.Type) bool {
+	if v.large != nil {
+		if _, seen := v.large[t]; seen {
+			return false
+		}
+		v.large[t] = struct{}{}
+		return true
+	}
+	for i := range v.count {
+		if v.stack[i] == t {
+			return false
+		}
+	}
+	if v.count < len(v.stack) {
+		v.stack[v.count] = t
+		v.count++
+		return true
+	}
+	v.large = make(map[*checker.Type]struct{}, len(v.stack)+4)
+	for _, existing := range v.stack {
+		v.large[existing] = struct{}{}
+	}
+	v.large[t] = struct{}{}
+	return true
+}
+
 func typeReferenceMayContainAnyWorker(
 	t *checker.Type,
 	typeChecker *checker.Checker,
-	visited map[*checker.Type]struct{},
+	visited *typeRefVisited,
 ) bool {
 	if !checker.IsNonDeferredTypeReference(t) {
 		return true
 	}
-	if _, seen := visited[t]; seen {
+	if !visited.addIfNew(t) {
 		return false
 	}
-	visited[t] = struct{}{}
 	for _, arg := range checker.Checker_getTypeArguments(typeChecker, t) {
 		if utils.IsTypeAnyType(arg) {
 			return true
@@ -122,41 +175,9 @@ func isContextSensitiveFuncExpr(fn *ast.Node) bool {
 		ast.HasContextSensitiveParameters(fn)
 }
 
-// hasNoContextualOrExplicitReturnType reports whether fn is syntactically
-// guaranteed to have no explicit return type annotation, no overload signature,
-// no JSDoc signature, and no contextual return type (including IIFE or
-// object-literal contextual typing).
-func hasNoContextualOrExplicitReturnType(fn *ast.Node, typeChecker *checker.Checker) bool {
-	if fn == nil || fn.Type() != nil || ast.IsInJSFile(fn) {
-		return false
-	}
-	switch fn.Kind {
-	case ast.KindFunctionDeclaration:
-		return hasSingleDeclarationSymbol(fn, typeChecker)
-	case ast.KindMethodDeclaration:
-		if fn.Parent == nil || ast.IsObjectLiteralExpression(fn.Parent) {
-			return false
-		}
-		return hasSingleDeclarationSymbol(fn, typeChecker)
-	case ast.KindArrowFunction, ast.KindFunctionExpression:
-		parent := fn.Parent
-		if parent == nil {
-			return false
-		}
-		switch parent.Kind {
-		case ast.KindVariableDeclaration:
-			return parent.Type() == nil && !ast.IsBindingPattern(parent.Name())
-		case ast.KindPropertyDeclaration:
-			return parent.Type() == nil && !ast.IsStatic(parent)
-		}
-	}
-	return false
-}
-
 // mayHaveUtilsContextualType mirrors utils.GetContextualType's parent check
-// (plus static PropertyDeclaration conservatism matching
-// hasNoContextualOrExplicitReturnType) so we can tell syntactically when
-// loadFunctionType will skip contextual typing for an ArrowFunction or
+// (plus static PropertyDeclaration conservatism) so we can tell syntactically
+// when loadFunctionType will skip contextual typing for an ArrowFunction or
 // FunctionExpression.
 func mayHaveUtilsContextualType(fn *ast.Node) bool {
 	parent := fn.Parent
@@ -216,11 +237,16 @@ func canSkipUnannotatedFunctionReturnType(
 	if body == nil {
 		return false
 	}
-	if fn.Kind == ast.KindArrowFunction && !ast.IsBlock(body) {
-		return !mayHaveUtilsContextualType(fn)
+	if !ast.IsBlock(body) {
+		return fn.Kind == ast.KindArrowFunction && !mayHaveUtilsContextualType(fn)
+	}
+	// Single-statement `{ return x; }` blocks can only be visited once, so avoid
+	// allocating the per-file cache map for them.
+	if stmts := body.AsBlock().Statements; stmts != nil && len(stmts.Nodes) == 1 && stmts.Nodes[0] == reportingNode {
+		return canSkipUnannotatedFunctionHeader(fn, typeChecker)
 	}
 
-	result := computeCanSkipUnannotatedBlockReturnType(fn, body, reportingNode, typeChecker)
+	result := computeCanSkipUnannotatedBlockReturnType(fn, body, typeChecker)
 	if *cache == nil {
 		*cache = make(map[*ast.Node]bool)
 	}
@@ -228,31 +254,26 @@ func canSkipUnannotatedFunctionReturnType(
 	return result
 }
 
-func computeCanSkipUnannotatedBlockReturnType(
-	fn *ast.Node,
-	body *ast.Node,
-	reportingNode *ast.Node,
-	typeChecker *checker.Checker,
-) bool {
+func canSkipUnannotatedFunctionHeader(fn *ast.Node, typeChecker *checker.Checker) bool {
 	switch fn.Kind {
 	case ast.KindArrowFunction, ast.KindFunctionExpression:
-		if mayHaveUtilsContextualType(fn) {
-			return false
-		}
+		return !mayHaveUtilsContextualType(fn)
 	case ast.KindFunctionDeclaration:
-		if !hasSingleDeclarationSymbol(fn, typeChecker) {
-			return false
-		}
+		return hasSingleDeclarationSymbol(fn, typeChecker)
 	case ast.KindMethodDeclaration:
-		if fn.Parent == nil || ast.IsObjectLiteralExpression(fn.Parent) || !hasSingleDeclarationSymbol(fn, typeChecker) {
-			return false
-		}
+		return fn.Parent != nil && !ast.IsObjectLiteralExpression(fn.Parent) && hasSingleDeclarationSymbol(fn, typeChecker)
 	default:
 		return false
 	}
+}
 
-	if stmts := body.AsBlock().Statements; stmts != nil && len(stmts.Nodes) == 1 && stmts.Nodes[0] == reportingNode {
-		return true
+func computeCanSkipUnannotatedBlockReturnType(
+	fn *ast.Node,
+	body *ast.Node,
+	typeChecker *checker.Checker,
+) bool {
+	if !canSkipUnannotatedFunctionHeader(fn, typeChecker) {
+		return false
 	}
 	valueReturns := 0
 	ast.ForEachReturnStatement(body, func(stmt *ast.Node) bool {
@@ -290,6 +311,22 @@ var NoUnsafeReturnRule = rule.CreateRule(rule.Rule{
 			if !isContextSensitiveFuncExpr(fn) {
 				return
 			}
+			// Expression-bodied arrows and single-return `{ return x; }` blocks can
+			// only hit this path once, so avoid allocating the per-file primed set.
+			if body := fn.Body(); body != nil {
+				if !ast.IsBlock(body) {
+					if utils.GetContextualType(ctx.TypeChecker, fn) == nil {
+						ctx.TypeChecker.GetTypeAtLocation(fn)
+					}
+					return
+				}
+				if stmts := body.AsBlock().Statements; stmts != nil && len(stmts.Nodes) == 1 && stmts.Nodes[0].Kind == ast.KindReturnStatement {
+					if utils.GetContextualType(ctx.TypeChecker, fn) == nil {
+						ctx.TypeChecker.GetTypeAtLocation(fn)
+					}
+					return
+				}
+			}
 			if primedContextSensitiveFns != nil {
 				if _, ok := primedContextSensitiveFns[fn]; ok {
 					return
@@ -307,9 +344,34 @@ var NoUnsafeReturnRule = rule.CreateRule(rule.Rule{
 			returnNode *ast.Node,
 			reportingNode *ast.Node,
 		) {
-			unwrapped := utils.SkipSafeParensAndConstAssertions(returnNode)
-			if unwrapped != nil && utils.IsGuaranteedSafeLiteral(unwrapped) {
-				return
+			switch returnNode.Kind {
+			case ast.KindNumericLiteral,
+				ast.KindStringLiteral,
+				ast.KindBigIntLiteral,
+				ast.KindTrueKeyword,
+				ast.KindFalseKeyword,
+				ast.KindNullKeyword,
+				ast.KindVoidExpression:
+				if returnNode.Parent != nil &&
+					returnNode.Flags&(ast.NodeFlagsInWithStatement|ast.NodeFlagsJSDoc) == 0 &&
+					ast.IsInExpressionContext(returnNode) {
+					return
+				}
+			case ast.KindNoSubstitutionTemplateLiteral:
+				if returnNode.Parent != nil &&
+					returnNode.Flags&(ast.NodeFlagsInWithStatement|ast.NodeFlagsJSDoc) == 0 &&
+					(returnNode.Parent.Kind != ast.KindTaggedTemplateExpression ||
+						returnNode.Parent.AsTaggedTemplateExpression().Template != returnNode) &&
+					ast.IsInExpressionContext(returnNode) {
+					return
+				}
+			case ast.KindPrefixUnaryExpression,
+				ast.KindParenthesizedExpression,
+				ast.KindAsExpression,
+				ast.KindTypeAssertionExpression:
+				if utils.IsGuaranteedSafePrimitiveExpression(returnNode) {
+					return
+				}
 			}
 
 			functionNode := utils.GetParentFunctionNode(returnNode)
@@ -318,28 +380,15 @@ var NoUnsafeReturnRule = rule.CreateRule(rule.Rule{
 			}
 
 			isAsync := ast.HasSyntacticModifier(functionNode, ast.ModifierFlagsAsync)
-			if unwrapped != nil {
-				if !isAsync && utils.IsGuaranteedSafeNonGenericExpression(unwrapped) {
-					// RegularExpressionLiteral has ObjectFlagsReference in tsgo
-					// (zero type args), so the full path would have called
-					// loadFunctionType().
-					if unwrapped.Kind == ast.KindRegularExpressionLiteral {
-						primeContextSensitiveFunction(functionNode)
-					}
-					return
-				}
-				if isAsync && utils.IsGuaranteedSafePrimitiveExpression(unwrapped) {
-					// `typeof` yields a union type (not TypeFlagsPrimitive), so an
-					// async function with an explicit return type would have called
-					// loadFunctionType() before discarding the return.
-					if functionNode.Type() != nil && unwrapped.Kind == ast.KindTypeOfExpression {
-						primeContextSensitiveFunction(functionNode)
-					}
-					return
-				}
-			}
-			if utils.IsGuaranteedSafePlainTemplate(returnNode) &&
-				hasNoContextualOrExplicitReturnType(functionNode, ctx.TypeChecker) {
+			if !isAsync &&
+				returnNode.Kind == ast.KindRegularExpressionLiteral &&
+				returnNode.Parent != nil &&
+				returnNode.Flags&(ast.NodeFlagsInWithStatement|ast.NodeFlagsJSDoc) == 0 &&
+				ast.IsInExpressionContext(returnNode) {
+				// RegularExpressionLiteral has ObjectFlagsReference in tsgo
+				// (zero type args), so the full path would have called
+				// loadFunctionType().
+				primeContextSensitiveFunction(functionNode)
 				return
 			}
 

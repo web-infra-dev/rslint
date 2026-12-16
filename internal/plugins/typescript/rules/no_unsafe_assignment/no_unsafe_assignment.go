@@ -108,22 +108,57 @@ func hasSpreadAssignment(obj *ast.Node) bool {
 	return false
 }
 
-// isSafeNonDestructuringSender reports whether node can be skipped in a
-// non-destructuring sender position. Pure constant/literal expressions, RegExp
-// literals, `void` expressions, and non-spread object literals (including
-// `as const` wrappers) can never evaluate to `any`, `any[]`, or a generic
-// TypeReference with type arguments, and perform no observable checker side
-// effects; inner object properties and context-sensitive methods are checked by
-// the ObjectLiteralExpression listener.
-func isSafeNonDestructuringSender(node *ast.Node) bool {
+func isSafeWrappedNonDestructuringSender(node *ast.Node) bool {
 	unwrapped := utils.SkipSafeParensAndConstAssertions(node)
-	if unwrapped == nil {
+	if unwrapped == nil || unwrapped == node {
 		return false
 	}
-	if utils.IsGuaranteedSafeNonGenericExpression(unwrapped) {
-		return true
+	if unwrapped.Kind == ast.KindObjectLiteralExpression {
+		return !hasSpreadAssignment(unwrapped)
 	}
-	return unwrapped.Kind == ast.KindObjectLiteralExpression && !hasSpreadAssignment(unwrapped)
+	return utils.IsGuaranteedSafeNonGenericExpression(unwrapped)
+}
+
+// isSafeNonDestructuringSender reports whether node can be skipped in a
+// non-destructuring sender position. Safe literals, RegExp literals, `void`
+// expressions, safe prefix unary literal chains, and non-spread object literals
+// (including parentheses / `as const` wrappers) can never evaluate to `any`,
+// `any[]`, or a generic TypeReference with type arguments, and perform no
+// observable checker side effects; inner object properties and context-sensitive
+// methods are checked by the ObjectLiteralExpression listener.
+func isSafeNonDestructuringSender(node *ast.Node) bool {
+	if node == nil {
+		return false
+	}
+	switch node.Kind {
+	case ast.KindNumericLiteral,
+		ast.KindStringLiteral,
+		ast.KindBigIntLiteral,
+		ast.KindTrueKeyword,
+		ast.KindFalseKeyword,
+		ast.KindNullKeyword,
+		ast.KindRegularExpressionLiteral,
+		ast.KindVoidExpression:
+		return node.Parent != nil &&
+			node.Flags&(ast.NodeFlagsInWithStatement|ast.NodeFlagsJSDoc) == 0 &&
+			ast.IsInExpressionContext(node)
+	case ast.KindNoSubstitutionTemplateLiteral:
+		return node.Parent != nil &&
+			node.Flags&(ast.NodeFlagsInWithStatement|ast.NodeFlagsJSDoc) == 0 &&
+			(node.Parent.Kind != ast.KindTaggedTemplateExpression ||
+				node.Parent.AsTaggedTemplateExpression().Template != node) &&
+			ast.IsInExpressionContext(node)
+	case ast.KindObjectLiteralExpression:
+		return node.Parent != nil &&
+			node.Flags&(ast.NodeFlagsInWithStatement|ast.NodeFlagsJSDoc) == 0 &&
+			!hasSpreadAssignment(node)
+	case ast.KindPrefixUnaryExpression:
+		return utils.IsGuaranteedSafeNonGenericExpression(node)
+	case ast.KindParenthesizedExpression, ast.KindAsExpression, ast.KindTypeAssertionExpression:
+		return isSafeWrappedNonDestructuringSender(node)
+	default:
+		return false
+	}
 }
 
 // isSideEffectFreeFunction reports whether node is a (possibly parenthesized)
@@ -980,13 +1015,15 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 			if isSafeNonDestructuringSender(init) {
 				return true
 			}
-			if decl.Type() == nil &&
-				!ast.IsInJSFile(init) &&
-				(decl.Kind != ast.KindPropertyDeclaration || !ast.IsStatic(decl)) {
-				return utils.IsGuaranteedSafePlainTemplate(init) ||
+			switch init.Kind {
+			case ast.KindArrowFunction, ast.KindFunctionExpression, ast.KindParenthesizedExpression:
+				return decl.Type() == nil &&
+					!ast.IsInJSFile(init) &&
+					(decl.Kind != ast.KindPropertyDeclaration || !ast.IsStatic(decl)) &&
 					isSideEffectFreeFunction(init)
+			default:
+				return false
 			}
-			return false
 		}
 
 		return rule.RuleListeners{

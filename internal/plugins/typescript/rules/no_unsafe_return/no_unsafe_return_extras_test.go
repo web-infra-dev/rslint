@@ -555,7 +555,58 @@ function checkMethod() {
 }
 `,
 		},
+		{
+			// Deeply nested and wide TypeReference graphs (>8 distinct TypeReferences)
+			// exercise typeRefVisited's stack-to-map spill and dedup on safe types.
+			Code: `
+interface Box<T> {
+  v: T;
+}
+interface Pair<A, B> {
+  a: A;
+  b: B;
+}
+type Leaf = Box<string>;
+type DeepSafe = Box<Box<Box<Box<Box<Box<Box<Box<Box<Box<string>>>>>>>>>>;
+type WideDup = Pair<
+  Box<Leaf>,
+  Pair<
+    Box<Box<Leaf>>,
+    Pair<
+      Box<Box<Box<Leaf>>>,
+      Pair<
+        Box<Box<Box<Box<Leaf>>>>,
+        Pair<Box<Box<Box<Box<Box<Leaf>>>>>, Box<Leaf>>
+      >
+    >
+  >
+>;
+function returnDeepSafe(x: DeepSafe) {
+  return x;
+}
+function returnWideDup(x: WideDup) {
+  return x;
+}
+`,
+		},
 	}, []rule_tester.InvalidTestCase{
+		{
+			// Deeply nested TypeReference (>8 distinct TypeReferences) containing `any`
+			// past the stack-buffer threshold must spill to the visited map and still report.
+			Code: `
+interface Box<T> {
+  v: T;
+}
+type DeepSafe = Box<Box<Box<Box<Box<Box<Box<Box<Box<Box<string>>>>>>>>>>;
+type DeepUnsafe = Box<Box<Box<Box<Box<Box<Box<Box<Box<Box<any>>>>>>>>>>;
+function returnDeepUnsafe(x: DeepUnsafe): DeepSafe {
+  return x;
+}
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unsafeReturnAssignment", Line: 8, Column: 3},
+			},
+		},
 		{
 			// Multi-return unannotated function with a contravariant generic collapses
 			// `Sink<string> | Sink<any>` to `Sink<string>` via UnionReductionSubtype,
