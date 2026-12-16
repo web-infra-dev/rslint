@@ -62,7 +62,7 @@ type trackedCall struct {
 }
 
 func collectCalls(ctx rule.RuleContext) []trackedCall {
-	tracker := referencetracker.New(ctx)
+	tracker := referencetracker.NewForReports(ctx)
 	tracker.PreloadGlobals(nonCallableCandidateNames[:]...)
 
 	var activeGlobalObjects [len(referencetracker.GlobalObjectNames)]bool

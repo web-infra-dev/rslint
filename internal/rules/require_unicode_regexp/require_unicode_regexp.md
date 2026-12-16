@@ -88,6 +88,8 @@ const fooRegexp = new RegExp("foo", "v");
 
 ## Differences from ESLint
 
+- When many aliases reach the same `RegExp` call, rslint reports at most 64
+  copies of each diagnostic at that call. Other calls have their own limit.
 - When flags come from a newly constructed RegExp object's property, such as
   `RegExp("g", "u").source`, rslint may skip a call that ESLint reports.
 - With computed `['__proto__']` properties in constant objects, rslint follows

@@ -34,13 +34,21 @@ const text = String("value");
 Rslint reports possible aliases but only offers edits for definite builtin
 references. For example, in `function make(factory = Array) { return factory(1); }`,
 the caller can supply an arrow function. Adding `new` would make that call throw.
-Rslint also skips edits when a conditional `var` initializer may never run or
-when the file overwrites a builtin through an alias such as `const g = globalThis`
-followed by `g.Array = fn`.
+Rslint also skips edits when a conditional `var` initializer may never run.
+
+Assignments, deletions and calls such as `Object.assign(globalThis, {Array: fn})`
+can replace a builtin. Rslint still reports `Array()` in this example and leaves
+the call unchanged. For a write such as `globalThis[key] = fn`, Rslint resolves
+constant keys. If the key is unknown, it skips edits that depend on that object.
 
 Replacing a `Date()` call can discard side effects. Rslint leaves
-`(count++, Date)()` and `globalThis[(obj.key, "Date")]()` unchanged to
-preserve the increment and any getter on `obj.key`.
+`(count++, Date)()`, `globalThis[(obj.key, "Date")]()` and
+`globalThis[(+obj, "Date")]()` unchanged to preserve the increment,
+the getter and any implicit conversion. String literals and concatenations
+such as `globalThis["Da" + "te"]()` still qualify for a fix.
+
+When many alias paths reach the same call, Rslint reports at most 64 matches
+per builtin at that location. Other calls have their own limit.
 
 ## Original Documentation
 

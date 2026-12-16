@@ -55,6 +55,8 @@ new RegExp("[\\uD83D\\uDC4D]");  // surrogate pair in string literal
 
 ## Differences from ESLint
 
+- When many aliases reach the same `RegExp` call, rslint reports at most 64
+  copies of each diagnostic at that call. Other calls have their own limit.
 - The scope of recognition for the `RegExp(...)` constructor is limited to
   calls where the callee is a recognized global `RegExp` constructor and the
   pattern or flags are statically known strings. Spread arguments and

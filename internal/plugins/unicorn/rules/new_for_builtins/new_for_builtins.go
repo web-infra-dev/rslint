@@ -13,10 +13,11 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/referencetracker"
-	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
 const (
+	// An unresolved property write on a global object may affect any builtin.
+	allBuiltins                  = "*"
 	messageIDEnforce             = "enforce"
 	messageIDDisallow            = "disallow"
 	messageIDDisallowCallOrNew   = "disallowCallOrNew"
@@ -278,7 +279,7 @@ func collectBuiltinCalls(ctx rule.RuleContext) ([]builtinCallMatch, map[string]b
 		writes = make(map[string]bool)
 	}
 	var matches []builtinCallMatch
-	walkBuiltinCalls(referencetracker.New(ctx), writes, func(match builtinCallMatch) {
+	walkBuiltinCalls(referencetracker.NewForReports(ctx), writes, func(match builtinCallMatch) {
 		matches = append(matches, match)
 	})
 	if !slices.IsSortedFunc(matches, compareBuiltinCallMatch) {
@@ -324,7 +325,7 @@ func walkBuiltinCalls(tracker *referencetracker.Tracker, writes map[string]bool,
 	newTrace := func(name string) *referencetracker.Trace {
 		trace := &referencetracker.Trace{}
 		if writes != nil {
-			trace.Write = func(*ast.Node) { writes[name] = true }
+			trace.Write = func() { writes[name] = true }
 		}
 		return trace
 	}
@@ -353,6 +354,14 @@ func walkBuiltinCalls(tracker *referencetracker.Tracker, writes map[string]bool,
 			record := recordMatch(spec)
 			if spec.call {
 				current.Call = record
+				if spec.kind == builtinCallEnforceNew {
+					current.IgnoreCall = ignoreEnforceNewCall
+					if spec.name == "Object" {
+						current.IgnoreCall = func(node *ast.Node) bool {
+							return ignoreEnforceNewCall(node) || isStrictObjectComparison(node)
+						}
+					}
+				}
 			}
 			if spec.construct {
 				current.Construct = record
@@ -374,7 +383,8 @@ func walkBuiltinCalls(tracker *referencetracker.Tracker, writes map[string]bool,
 		tracker.TrackGlobal(root, traces[root])
 	}
 	if hasGlobalObject {
-		globalObject := &referencetracker.Trace{Properties: traces}
+		globalObject := newTrace(allBuiltins)
+		globalObject.Properties = traces
 		for i, name := range referencetracker.GlobalObjectNames {
 			if activeGlobalObjects[i] {
 				currentSourceRank = uint8(i + 1)
@@ -393,14 +403,17 @@ type builtinReporter struct {
 // Diagnostics follow possible aliases. Only look for definite callees when
 // the consumer requests an edit, sharing one replacement walk per file.
 func (r *builtinReporter) canReplace(node *ast.Node, name string) bool {
+	root, _, _ := strings.Cut(name, ".")
+	if r.writes[allBuiltins] || r.writes[root] || r.writes[name] {
+		return false
+	}
 	if r.stable == nil {
 		r.stable = make(map[*ast.Node]string)
 		walkBuiltinCalls(referencetracker.NewForReplacement(r.ctx), nil, func(match builtinCallMatch) {
 			r.stable[match.node] = match.name
 		})
 	}
-	root, _, _ := strings.Cut(name, ".")
-	if r.stable[node] != name || r.writes[root] || r.writes[name] {
+	if r.stable[node] != name {
 		return false
 	}
 	if name != "Date" {
@@ -409,15 +422,24 @@ func (r *builtinReporter) canReplace(node *ast.Node, name string) bool {
 	// The Date edit replaces the whole callee with String(new Date()).
 	// A computed key can evaluate to "Date" and still have side effects.
 	callee := ast.SkipOuterExpressions(node.Expression(), ast.OEKParentheses|ast.OEKAssertions|ast.OEKExpressionsWithTypeArguments)
-	if ast.IsElementAccessExpression(callee) {
-		key := callee.AsElementAccessExpression().ArgumentExpression
-		if staticeval.NewStaticStringEvaluatorWithoutScope().HasSideEffect(key, true) {
-			return false
-		}
+	if ast.IsElementAccessExpression(callee) && !isLiteralStringKey(callee.AsElementAccessExpression().ArgumentExpression) {
+		return false
 	}
 	const value = ast.SymbolFlagsValue | ast.SymbolFlagsAlias
 	return !r.writes["String"] && r.ctx.Refs.IsGlobalNameReference(node, "Date", value) &&
 		r.ctx.Refs.IsGlobalNameReference(node, "String", value)
+}
+
+// A folded value alone does not prove that evaluating a key is harmless.
+// Even unary + or template interpolation may invoke user-defined conversions.
+func isLiteralStringKey(key *ast.Node) bool {
+	key = utils.SkipAssertionsAndParens(key)
+	if ast.IsBinaryExpression(key) {
+		binary := key.AsBinaryExpression()
+		return binary.OperatorToken.Kind == ast.KindPlusToken &&
+			isLiteralStringKey(binary.Left) && isLiteralStringKey(binary.Right)
+	}
+	return ast.IsStringLiteralLike(key)
 }
 
 func (r *builtinReporter) report(match builtinCallMatch) {
@@ -431,24 +453,16 @@ func (r *builtinReporter) report(match builtinCallMatch) {
 	}
 }
 
-func (r *builtinReporter) reportEnforceNew(node *ast.Node, name string) {
+// A new expression cannot be optional. Exclude these calls before collecting
+// matches so aliases leading only to ignored calls can share a walk.
+func ignoreEnforceNewCall(node *ast.Node) bool {
 	call := node.AsCallExpression()
-	if call == nil {
-		return
-	}
+	return call.QuestionDotToken != nil || unicornutil.HasOptionalChainElement(call.Expression)
+}
 
-	// An optional chain (`Array?.()` or `Intl?.DateTimeFormat()`) can't be
-	// rewritten to a `new` expression, which cannot itself be optional.
-	if call.QuestionDotToken != nil || unicornutil.HasOptionalChainElement(call.Expression) {
-		return
-	}
-
-	if name == "Object" && isStrictObjectComparison(node) {
-		return
-	}
-
+func (r *builtinReporter) reportEnforceNew(node *ast.Node, name string) {
 	if name == "Date" {
-		r.reportDateCall(node, call)
+		r.reportDateCall(node, node.AsCallExpression())
 		return
 	}
 

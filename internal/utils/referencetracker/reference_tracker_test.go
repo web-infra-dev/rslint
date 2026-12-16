@@ -1,7 +1,9 @@
 package referencetracker
 
 import (
+	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -142,6 +144,58 @@ func TestConvergingAliasesWithoutEvents(t *testing.T) {
 	}})
 	if calls != 8 {
 		t.Errorf("calls = %d, want 8", calls)
+	}
+}
+
+func TestConvergingAliasesWithWritesAndIgnoredCalls(t *testing.T) {
+	ctx := trackerContext(`const a = api, b = flag ? a : a, c = flag ? b : b;
+		c.fn = other; c.fn?.();`)
+	refs := &countingRefs{RefStore: ctx.Refs}
+	ctx.Refs = rule.WrapRefStore(refs)
+	written := false
+	NewForReports(ctx).TrackGlobal("api", &Trace{
+		Write: func() { t.Error("unexpected write to api") },
+		Properties: map[string]*Trace{"fn": {
+			Write:      func() { written = true },
+			IgnoreCall: func(call *ast.Node) bool { return call.AsCallExpression().QuestionDotToken != nil },
+			Call:       func(*ast.Node) { t.Error("optional call was not ignored") },
+		}},
+	})
+	if !written || refs.lookups != 3 {
+		t.Fatalf("written = %v, lookups = %d, want true and 3", written, refs.lookups)
+	}
+}
+
+func TestGlobalCallCountsBoundRepeatedReports(t *testing.T) {
+	var code strings.Builder
+	code.WriteString("const a0 = api;")
+	var ordered string
+	for i := 1; i <= 64; i++ {
+		fmt.Fprintf(&code, "const a%d = flag ? a%d : a%d;", i, i-1, i-1)
+		if i == 7 {
+			ordered = code.String() + "a7(); new a7(); a0();"
+		}
+	}
+	code.WriteString("a64(); new (flag ? a64 : a64)(); a0();")
+	ctx := trackerContext(code.String())
+	got := make(map[string]int)
+	for node, count := range GlobalCallCounts(ctx, "api") {
+		got[utils.TrimmedNodeText(ctx.SourceFile, node)] = count
+	}
+	want := map[string]int{"a64()": 64, "new (flag ? a64 : a64)()": 64, "a0()": 1}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("calls = %v, want %v", got, want)
+	}
+
+	// Seven layers exceed the report limit without requiring the ordered
+	// walker to enumerate 2^64 paths if the limit regresses.
+	ctx = trackerContext(ordered)
+	got = make(map[string]int)
+	want = map[string]int{"a7()": 64, "new a7()": 64, "a0()": 1}
+	record := func(node *ast.Node) { got[utils.TrimmedNodeText(ctx.SourceFile, node)]++ }
+	NewForReports(ctx).TrackGlobal("api", &Trace{Call: record, Construct: record})
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("ordered calls = %v, want %v", got, want)
 	}
 }
 

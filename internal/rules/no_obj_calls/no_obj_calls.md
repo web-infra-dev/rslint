@@ -25,6 +25,11 @@ var a = new Intl.Segmenter();
 var b = Math.PI;
 ```
 
+## Differences from ESLint
+
+When many alias paths reach the same call, Rslint reports at most 64 matches
+per global at that location. Other calls have their own limit.
+
 ## Original Documentation
 
 - [ESLint: no-obj-calls](https://eslint.org/docs/latest/rules/no-obj-calls)

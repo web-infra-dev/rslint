@@ -16,8 +16,11 @@ import (
 type Trace struct {
 	Properties            map[string]*Trace
 	Read, Call, Construct func(*ast.Node)
-	// Write reports a modified global or a write to a tracked member.
-	Write func(*ast.Node)
+	// IgnoreCall excludes calls before they become ordered events.
+	IgnoreCall func(*ast.Node) bool
+	// Write marks a possibly modified global or member. Unlike a diagnostic,
+	// this is idempotent and does not need replay on converging paths.
+	Write func()
 }
 
 const maxSelectiveNameScans = 8
@@ -274,8 +277,44 @@ type Tracker struct {
 	memo              map[aliasTrace]*aliasWalk
 	current           *aliasWalk
 	postOrder         []*aliasWalk
+	callLimit         int
+	reports           map[callSite]int
+	mutators          map[*ast.Node][]string
 	events            int
 	stableOnly        bool
+}
+
+// Preserve ordinary upstream duplicates without expanding exponentially many
+// alias paths into identical diagnostics at a single call site.
+const maxCallPaths = 64
+
+type callSite struct {
+	node  *ast.Node
+	trace *Trace
+}
+
+func (tracker *Tracker) invoke(node *ast.Node, value *Trace) {
+	callback := value.Construct
+	if ast.IsCallExpression(node) {
+		callback = value.Call
+		if value.IgnoreCall != nil && value.IgnoreCall(node) {
+			return
+		}
+	}
+	if callback == nil {
+		return
+	}
+	if tracker.callLimit != 0 {
+		if tracker.reports == nil {
+			tracker.reports = make(map[callSite]int)
+		}
+		site := callSite{node, value}
+		if tracker.reports[site] == tracker.callLimit {
+			return
+		}
+		tracker.reports[site]++
+	}
+	tracker.emit(callback, node)
 }
 
 func (tracker *Tracker) emit(callback func(*ast.Node), node *ast.Node) {
@@ -316,6 +355,14 @@ func New(ctx rule.RuleContext) *Tracker {
 		return newGlobalNameIndex(ctx.SourceFile)
 	})
 	return &Tracker{ctx: ctx, names: names, current: &aliasWalk{}}
+}
+
+// NewForReports follows ordered calls and constructors with bounded duplicates.
+// General-purpose trackers can have callbacks that continue the traversal.
+func NewForReports(ctx rule.RuleContext) *Tracker {
+	tracker := New(ctx)
+	tracker.callLimit = maxCallPaths
+	return tracker
 }
 
 // NewForReplacement follows declaration-initialized, unwritten aliases only.
@@ -400,7 +447,7 @@ func isUnwatchedStaticPropertyRead(ref *ast.Node, watchedProperties map[string]b
 	return false
 }
 
-// GlobalCallCounts counts paths to each invocation. Both RegExp rules use
+// GlobalCallCounts counts up to maxCallPaths per invocation. Both RegExp rules use
 // the same read-only result and inspect each call once before reporting.
 func GlobalCallCounts(ctx rule.RuleContext, name string) map[*ast.Node]int {
 	type callsKey struct {
@@ -423,13 +470,13 @@ func GlobalCallCounts(ctx rule.RuleContext, name string) map[*ast.Node]int {
 		var calls map[*ast.Node]int
 		for _, walk := range slices.Backward(append(tracker.postOrder, root)) {
 			for _, child := range walk.next {
-				child.paths += walk.paths
+				child.paths = min(maxCallPaths, child.paths+walk.paths)
 			}
 			for _, call := range walk.calls {
 				if calls == nil {
 					calls = make(map[*ast.Node]int)
 				}
-				calls[call] += walk.paths
+				calls[call] = min(maxCallPaths, calls[call]+walk.paths)
 			}
 		}
 		return calls
@@ -467,7 +514,9 @@ func (tracker *Tracker) TrackGlobal(name string, value *Trace) {
 	for _, reference := range tracker.names.refsForName(name) {
 		if utils.IsWriteReference(reference) {
 			if tracker.isGlobalReference(reference) {
-				tracker.emit(value.Write, reference)
+				if value.Write != nil {
+					value.Write()
+				}
 				return
 			}
 			continue
@@ -568,10 +617,10 @@ func (tracker *Tracker) TrackExpression(node *ast.Node, value *Trace) {
 		} else if property != nil {
 			name, ok = utils.GetStaticPropertyName(property)
 		}
+		if value.Write != nil && len(value.Properties) != 0 {
+			tracker.trackMemberWrite(parent, value, name, ok)
+		}
 		if next := value.Properties[name]; ok && next != nil {
-			if next.Write != nil && utils.IsWriteReference(parent) {
-				tracker.emit(next.Write, parent)
-			}
 			tracker.emit(next.Read, parent)
 			tracker.TrackExpression(parent, next)
 		}
@@ -580,13 +629,10 @@ func (tracker *Tracker) TrackExpression(node *ast.Node, value *Trace) {
 
 	switch parent.Kind {
 	case ast.KindCallExpression, ast.KindNewExpression:
-		if parent.Expression() != node {
-			return
-		}
-		if parent.Kind == ast.KindCallExpression {
-			tracker.emit(value.Call, parent)
-		} else {
-			tracker.emit(value.Construct, parent)
+		if parent.Expression() == node {
+			tracker.invoke(parent, value)
+		} else if value.Write != nil && len(value.Properties) != 0 && ast.IsCallExpression(parent) {
+			tracker.trackMutation(parent, node, value)
 		}
 	case ast.KindBinaryExpression:
 		if tracker.stableOnly {
