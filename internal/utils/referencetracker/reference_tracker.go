@@ -613,12 +613,12 @@ func (tracker *Tracker) TrackExpression(node *ast.Node, value *Trace) {
 	case ast.KindCallExpression, ast.KindNewExpression:
 		if parent.Expression() == node {
 			tracker.invoke(parent, value)
-		} else if tracker.writes != nil && ast.IsCallExpression(parent) {
-			tracker.trackArgument(parent, node, value)
+		} else if tracker.writes != nil {
+			tracker.trackArgument(node, value)
 		}
 	case ast.KindArrayLiteralExpression:
-		if tracker.writes != nil && value.Write != nil {
-			tracker.trackMutations(node, value)
+		if tracker.writes != nil {
+			tracker.trackArgument(node, value)
 		}
 	case ast.KindBinaryExpression:
 		if tracker.stableOnly {
@@ -659,6 +659,10 @@ func (tracker *Tracker) TrackBinding(node *ast.Node, value *Trace) {
 	switch node.Kind {
 	case ast.KindIdentifier:
 		tracker.trackIdentifier(node, value)
+	case ast.KindPropertyAccessExpression, ast.KindElementAccessExpression:
+		if tracker.writes != nil && value.Write != nil {
+			tracker.trackStore(utils.AccessExpressionObject(node), value)
+		}
 	case ast.KindObjectBindingPattern, ast.KindObjectLiteralExpression:
 		for _, element := range ast.GetElementsOfBindingOrAssignmentPattern(node) {
 			if ast.GetRestIndicatorOfBindingOrAssignmentElement(element) != nil {
@@ -705,6 +709,9 @@ func (tracker *Tracker) trackIdentifier(identifier *ast.Node, value *Trace) {
 	if tracker.writes != nil {
 		// Writes need reachability, not one callback per alias path. A
 		// reassignment can revisit a binding with a different value.
+		if fn := tracker.writes.functions[value]; fn != nil {
+			value = fn.atBinding(tracker, key)
+		}
 		pair := aliasTrace{key, value}
 		if !tracker.writes.seen[pair] {
 			tracker.writes.seen[pair] = true

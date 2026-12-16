@@ -929,6 +929,32 @@ func isAggregateLiteral(node *ast.Node) bool {
 		node.Kind == ast.KindRegularExpressionLiteral)
 }
 
+// ResolveContainerInitializer follows stable aliases to their initializer and
+// reports whether its contents can still be read at this use. The current call may
+// itself let the container escape after its arguments have been evaluated.
+func (e *StaticStringEvaluator) ResolveContainerInitializer(node *ast.Node) (*ast.Node, bool) {
+	view := StaticStringEvaluator{
+		typeChecker: e.typeChecker, sourceFile: e.sourceFile,
+		referenceResolver: e.referenceResolver, capturePoint: node,
+	}
+	unchanged := true
+	seen := make(map[*ast.Symbol]bool)
+	for ast.IsIdentifier(node) {
+		init, symbol, ok := e.resolveIdentifierInitializer(node)
+		if !ok || seen[symbol] {
+			return nil, false
+		}
+		if !view.referenceFlagsComputed {
+			e.ensureReferenceFlags()
+			view.useReferenceFacts(e)
+		}
+		seen[symbol] = true
+		unchanged = unchanged && !view.hasPropertyMutation(symbol)
+		node = utils.SkipAssertionsAndParens(init)
+	}
+	return node, unchanged
+}
+
 // ResolveIdentifierInitializer resolves an identifier to a stable variable
 // initializer: const bindings, or let/var bindings with no write references in
 // the current source file. It returns false for destructuring, using bindings,

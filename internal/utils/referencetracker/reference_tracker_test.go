@@ -166,6 +166,54 @@ func TestConvergingAliasesWithWritesAndIgnoredCalls(t *testing.T) {
 	}
 }
 
+func TestRepeatedMutatorBinding(t *testing.T) {
+	var code strings.Builder
+	code.WriteString("const g = globalThis; let patch = Object.assign.bind(null, g);")
+	for i := range 6 {
+		fmt.Fprintf(&code, "if (flags[%d]) patch = patch.bind(null, {opt%d: true});", i, i)
+	}
+	code.WriteString("patch({active: true});")
+	ctx := trackerContext(code.String())
+	refs := &countingRefs{RefStore: ctx.Refs}
+	ctx.Refs = rule.WrapRefStore(refs)
+	written := false
+	NewForWrites(ctx).TrackGlobal("globalThis", &Trace{
+		Write: func() { t.Error("unexpected unknown write") },
+		Properties: map[string]*Trace{
+			"active": {Write: func() { written = true }},
+			"Array":  {Write: func() { t.Error("unexpected write to Array") }},
+		},
+	})
+	if !written || refs.lookups > 4 {
+		t.Errorf("active written = %v, reference lookups for g and patch = %d", written, refs.lookups)
+	}
+
+	// The variable can also hold the original, unbound method. Binding it
+	// back to itself must not create a new traversal per argument prefix.
+	for _, captured := range []bool{true, false} {
+		code.Reset()
+		code.WriteString("let f = Object.assign; console.log(globalThis);")
+		if captured {
+			code.WriteString("f = f.bind(null, globalThis);")
+		}
+		for i := range 6 {
+			fmt.Fprintf(&code, "f = f.bind(null, a%d);", i)
+		}
+		code.WriteString("f({Array: fn});")
+		ctx := trackerContext(code.String())
+		refs := &countingRefs{RefStore: ctx.Refs}
+		ctx.Refs = rule.WrapRefStore(refs)
+		written := false
+		write := func() { written = true }
+		NewForWrites(ctx).TrackGlobal("globalThis", &Trace{
+			Write: write, Properties: map[string]*Trace{"Array": {Write: write}},
+		})
+		if written != captured || refs.lookups > 2 {
+			t.Errorf("captured = %v, Array written = %v, lookups = %d, want at most two states for f", captured, written, refs.lookups)
+		}
+	}
+}
+
 func TestGlobalCallCountsBoundRepeatedReports(t *testing.T) {
 	var code strings.Builder
 	code.WriteString("const a0 = api;")
