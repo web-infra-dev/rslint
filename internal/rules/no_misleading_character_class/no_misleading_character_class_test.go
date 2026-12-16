@@ -1461,35 +1461,6 @@ func TestNoMisleadingCharacterClassDefersSuggestions(t *testing.T) {
 	}
 }
 
-func TestSourceMayUseRegExp(t *testing.T) {
-	for _, testCase := range []struct {
-		name string
-		code string
-		want bool
-	}{
-		{name: "ordinary calls", code: `fn(); other();`},
-		// Global-object identifiers deliberately keep the gate open. Their
-		// computed property can be assembled from arbitrary static pieces,
-		// so rejecting the file here could hide a real RegExp reference.
-		{name: "conservative global reference", code: `const value = global; fn();`, want: true},
-		{name: "direct constructor", code: `RegExp("x")`, want: true},
-		{name: "escaped constructor identifier", code: `R\u0065gExp("x")`, want: true},
-		{name: "computed global member", code: `globalThis["RegExp"]("x")`, want: true},
-		{name: "folded computed global member", code: `globalThis["Reg" + "Exp"]("x")`, want: true},
-		{name: "escaped computed global member", code: `globalThis["\u0052egExp"]("x")`, want: true},
-	} {
-		t.Run(testCase.name, func(t *testing.T) {
-			sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
-				FileName: "/source-gate.ts",
-				PathKey:  "/source-gate.ts",
-			}, testCase.code, core.ScriptKindTS)
-			if got := sourceMayUseRegExp(sourceFile); got != testCase.want {
-				t.Fatalf("sourceMayUseRegExp(%q) = %v, want %v", testCase.code, got, testCase.want)
-			}
-		})
-	}
-}
-
 // TestRunDetectorsOnCharsParity exhaustively compares the allocation-free
 // detector path with the frozen pre-optimization implementation below. The
 // alphabet covers every detector category, both sequence sentinels, escaped

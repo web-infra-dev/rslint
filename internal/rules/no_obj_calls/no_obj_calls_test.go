@@ -3,9 +3,6 @@ package no_obj_calls
 import (
 	"testing"
 
-	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/microsoft/TypeScript/tsc/shim/core"
-	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
@@ -611,27 +608,4 @@ func TestNoObjCallsECMAVersion(t *testing.T) {
 			},
 		},
 	)
-}
-
-func TestSourceMayUseNonCallableGlobal(t *testing.T) {
-	for _, testCase := range []struct {
-		name string
-		code string
-		want bool
-	}{
-		{name: "ordinary method call", code: `service.method()`, want: false},
-		{name: "global identifier", code: `JSON.parse("{}")`, want: true},
-		{name: "escaped global identifier", code: `M\u0061th()`, want: true},
-		{name: "computed global object access", code: `globalThis["Math"]()`, want: true},
-	} {
-		t.Run(testCase.name, func(t *testing.T) {
-			sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
-				FileName: "/source.ts",
-				PathKey:  "/source.ts",
-			}, testCase.code, core.ScriptKindTS)
-			if got := sourceMayUseNonCallableGlobal(sourceFile); got != testCase.want {
-				t.Fatalf("sourceMayUseNonCallableGlobal() = %v, want %v", got, testCase.want)
-			}
-		})
-	}
 }

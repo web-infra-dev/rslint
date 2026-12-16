@@ -1,12 +1,11 @@
 package no_array_constructor
 
 import (
-	"strings"
-
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
 func useLiteralMessage() rule.RuleMessage {
@@ -17,20 +16,7 @@ func useLiteralMessage() rule.RuleMessage {
 }
 
 func sourceMayUseArrayConstructor(sourceFile *ast.SourceFile) bool {
-	// Stay conservative for direct callers without a parsed source file.
-	if sourceFile == nil || sourceFile.AsNode().Kind != ast.KindSourceFile {
-		return true
-	}
-	text := sourceFile.Text()
-	// Leave Unicode decoding to the compiler's normalized-name cache. Check
-	// escapes first so repeated escaped names do not cause a failed substring
-	// search for the literal spelling on every run.
-	if strings.Contains(text, `\u`) {
-		return sourceFile.HasIdentifier("Array")
-	}
-	// Plain spellings need no AST-wide name index. Comments, strings and longer
-	// names can keep the listeners, which still check the actual callee.
-	return strings.Contains(text, "Array")
+	return utils.SourceFileMayHaveIdentifier(sourceFile, "Array")
 }
 
 func buildArrayConstructorFixes(

@@ -38,7 +38,7 @@ type options struct {
 	globalObjects     map[string]sourceBindingState
 }
 
-func parseOptions(optionsList []any, sourceFile *ast.SourceFile) (options, bool) {
+func parseOptions(optionsList []any) options {
 	isGlobalsObject := false
 	var globalsObjectMap map[string]interface{}
 	if len(optionsList) > 0 {
@@ -72,18 +72,15 @@ func parseOptions(optionsList []any, sourceFile *ast.SourceFile) (options, bool)
 	}
 
 	restrictedGlobals := make(map[string]globalEntry, len(rawGlobals))
-	mayUseRestrictedGlobal := sourceFile == nil || sourceFile.AsNode().Kind != ast.KindSourceFile
 	for _, item := range rawGlobals {
-		var name string
 		switch v := item.(type) {
 		case string:
 			if v == "" {
 				continue
 			}
-			name = v
-			restrictedGlobals[name] = globalEntry{}
+			restrictedGlobals[v] = globalEntry{}
 		case map[string]interface{}:
-			name, _ = v["name"].(string)
+			name, _ := v["name"].(string)
 			if name == "" {
 				continue
 			}
@@ -92,9 +89,6 @@ func parseOptions(optionsList []any, sourceFile *ast.SourceFile) (options, bool)
 			} else {
 				restrictedGlobals[name] = globalEntry{}
 			}
-		}
-		if !mayUseRestrictedGlobal && name != "" {
-			mayUseRestrictedGlobal = sourceFile.HasIdentifier(name)
 		}
 	}
 
@@ -113,14 +107,62 @@ func parseOptions(optionsList []any, sourceFile *ast.SourceFile) (options, bool)
 		restrictedGlobals: restrictedGlobals,
 		checkGlobalObject: checkGlobalObject,
 		globalObjects:     globalObjects,
-	}, mayUseRestrictedGlobal
+	}
+}
+
+// sourceMayUseRestrictedGlobal cheaply skips files that cannot reference any
+// configured restricted global or declared global object. Small candidate sets
+// use a single batched SourceFileMayHaveAnyIdentifier call (zero allocs);
+// large sets (e.g. confusing-browser-globals) do a single early-exiting AST
+// identifier walk instead of O(K * |text|) substring passes.
+func sourceMayUseRestrictedGlobal(sourceFile *ast.SourceFile, opts options) bool {
+	if sourceFile == nil || sourceFile.AsNode().Kind != ast.KindSourceFile {
+		return true
+	}
+	const maxTextScanNames = 8
+	total := len(opts.restrictedGlobals)
+	if opts.checkGlobalObject {
+		total += len(opts.globalObjects)
+	}
+	if total <= maxTextScanNames {
+		var buf [maxTextScanNames]string
+		n := 0
+		for name := range opts.restrictedGlobals {
+			buf[n] = name
+			n++
+		}
+		if opts.checkGlobalObject {
+			for name := range opts.globalObjects {
+				buf[n] = name
+				n++
+			}
+		}
+		return utils.SourceFileMayHaveAnyIdentifier(sourceFile, buf[:n]...)
+	}
+
+	var visit func(*ast.Node) bool
+	visit = func(node *ast.Node) bool {
+		if node.Kind == ast.KindIdentifier {
+			name := node.AsIdentifier().Text
+			if _, ok := opts.restrictedGlobals[name]; ok {
+				return true
+			}
+			if opts.checkGlobalObject {
+				if _, ok := opts.globalObjects[name]; ok {
+					return true
+				}
+			}
+		}
+		return node.ForEachChild(visit)
+	}
+	return visit(sourceFile.AsNode())
 }
 
 var NoRestrictedGlobalsRule = rule.Rule{
 	Name:   "no-restricted-globals",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		opts, mayUseRestrictedGlobal := parseOptions(options, ctx.SourceFile)
+		opts := parseOptions(options)
 
 		// If no globals are restricted, there's nothing to check.
 		if len(opts.restrictedGlobals) == 0 {
@@ -130,12 +172,10 @@ var NoRestrictedGlobalsRule = rule.Rule{
 			for name := range opts.globalObjects {
 				if !ctx.Globals.Access(name).IsDeclared() {
 					delete(opts.globalObjects, name)
-				} else if !mayUseRestrictedGlobal {
-					mayUseRestrictedGlobal = ctx.SourceFile.HasIdentifier(name)
 				}
 			}
 		}
-		if !mayUseRestrictedGlobal {
+		if !sourceMayUseRestrictedGlobal(ctx.SourceFile, opts) {
 			return nil
 		}
 

@@ -58,16 +58,12 @@ func parseOptions(rawOptions []any) options {
 	return opts
 }
 
-// sourceMayUsePromise reports whether the file spells `Promise` anywhere. The
-// rule only fires inside a `new Promise(...)` executor, so a file whose parsed
-// identifier table lacks that name can skip every listener. Stay conservative
+// sourceMayUsePromise reports whether the file may spell `Promise` anywhere.
+// The rule only fires inside a `new Promise(...)` executor, so files without
+// `Promise` can skip every listener without walking the AST. Stay conservative
 // for direct callers that do not provide parser metadata.
 func sourceMayUsePromise(sourceFile *ast.SourceFile) bool {
-	if sourceFile == nil || sourceFile.AsNode().Kind != ast.KindSourceFile {
-		return true
-	}
-	ok := sourceFile.HasIdentifier(promiseName)
-	return ok
+	return utils.SourceFileMayHaveIdentifier(sourceFile, promiseName)
 }
 
 // isVoidExpression mirrors upstream expressionIsVoid. tsgo gives `void x` its

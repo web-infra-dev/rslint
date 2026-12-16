@@ -160,11 +160,12 @@ func sourceMayUseNaN(sourceFile *ast.SourceFile) bool {
 	if sourceFile == nil || sourceFile.AsNode().Kind != ast.KindSourceFile {
 		return true
 	}
-	if !sourceFile.HasIdentifier("NaN") && !sourceFile.HasIdentifier("Number") {
+	if !utils.SourceFileMayHaveAnyIdentifier(sourceFile, "NaN", "Number") {
 		return false
 	}
-	// HasIdentifier also matches ordinary strings; keep those files out of the
-	// comparison listeners unless a matching identifier is actually present.
+	// The pre-filter may also match comments or ordinary strings; keep those
+	// files out of the comparison listeners unless a matching identifier is
+	// actually present.
 	var visit func(*ast.Node) bool
 	visit = func(node *ast.Node) bool {
 		if node.Kind == ast.KindIdentifier && (node.Text() == "NaN" || node.Text() == "Number") {

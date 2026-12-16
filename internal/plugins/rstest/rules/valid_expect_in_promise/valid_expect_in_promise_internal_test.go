@@ -16,6 +16,9 @@ func TestSourceMayContainPromiseChain(t *testing.T) {
 		{source: `test("case", () => expect(value).toBe(1))`, want: false},
 		{source: `promise.then(value => expect(value).toBe(1))`, want: true},
 		{source: `promise.catch(error => expect(error).toBeDefined())`, want: true},
+		{source: "promise. // returns { ok: boolean }\n  catch(error => expect(error).toBeDefined())", want: true},
+		{source: "promise. // }\n  finally(() => expect(cleanup).toHaveBeenCalled())", want: true},
+		{source: "promise?. // }\n  catch(error => expect(error).toBeDefined())", want: true},
 		{source: `promise.finally(() => expect(cleanup).toHaveBeenCalled())`, want: true},
 		{source: `promise["then"](value => expect(value).toBe(1))`, want: true},
 		{source: "promise[`finally`](() => expect(cleanup).toHaveBeenCalled())", want: true},
@@ -76,35 +79,39 @@ func TestSourceMayContainPromiseChainKeepsUnknownSourceFile(t *testing.T) {
 	}
 }
 
-func TestBracketOpensOnParenthesis(t *testing.T) {
-	testCases := []struct {
-		text string
-		want bool
-	}{
-		{text: `promise[("then")](fn)`, want: true},
-		{text: "promise[\n  (\"then\")\n](fn)", want: true},
-		{text: `promise[/* key */ ("then")](fn)`, want: true},
-		{text: "promise[// key\n(\"then\")](fn)", want: true},
-		{text: "promise[\uFEFF(\"then\")](fn)", want: true},
-		{text: "promise[// key\u2028(\"then\")](fn)", want: true},
-		{text: "promise[// key\u2029(\"then\")](fn)", want: true},
-		{text: `promise["then"](fn)`, want: false},
-		{text: `rows[index](fn)`, want: false},
-		{text: `rows[index] && other[(index)]`, want: true},
-		{text: `no brackets at all`, want: false},
-		{text: `trailing bracket [`, want: false},
-		{text: `unterminated block comment [/*`, want: false},
-		{text: `unterminated line comment [//`, want: false},
+func TestSourceMayContainPromiseChain_TryCatchDoesNotAllocateOrWalk(t *testing.T) {
+	code := `test("case", () => { try { run("hello\nworld"); expect(text).toMatch(/\d+/); } catch (error) { fail(error); } finally { cleanup(); } })`
+	cold := [2]*ast.SourceFile{
+		parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/cold0.test.ts", PathKey: "/cold0.test.ts"}, code, core.ScriptKindTS),
+		parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/cold1.test.ts", PathKey: "/cold1.test.ts"}, code, core.ScriptKindTS),
 	}
-
-	for _, testCase := range testCases {
-		if got := bracketOpensOnParenthesis(testCase.text); got != testCase.want {
-			t.Errorf(
-				"bracketOpensOnParenthesis(%q) = %t, want %t",
-				testCase.text,
-				got,
-				testCase.want,
-			)
+	idx := 0
+	var got bool
+	allocs := testing.AllocsPerRun(1, func() {
+		got = sourceMayContainPromiseChain(cold[idx])
+		idx++
+	})
+	if got {
+		t.Fatal("try/catch/finally keywords must not be treated as a promise chain")
+	}
+	if allocs != 0 {
+		t.Fatalf("sourceMayContainPromiseChain allocated %.0f times on try/catch/finally file", allocs)
+	}
+	if hasPromiseMemberVerbatim(code, "catch", true) || hasPromiseMemberVerbatim(code, "finally", true) {
+		t.Fatal("try/catch/finally keywords must not open the AST walk")
+	}
+	allman := "try {\n  run();\n}\ncatch (error) {\n  fail(error);\n}\nfinally {\n  cleanup();\n}\n"
+	if hasPromiseMemberVerbatim(allman, "catch", true) || hasPromiseMemberVerbatim(allman, "finally", true) {
+		t.Fatal("Allman-style try/catch/finally keywords must not open the AST walk")
+	}
+	for _, commentBrace := range []string{
+		"promise. // returns { ok: boolean }\n  catch(fn)",
+		"promise. <!-- }\n  catch(fn)",
+		"promise.\n--> }\n  catch(fn)",
+		"#!/usr/bin/env node }\ncatch(fn)",
+	} {
+		if !hasPromiseMemberVerbatim(commentBrace, "catch", true) {
+			t.Fatalf("comment ending in '}' must not hide promise member in %q", commentBrace)
 		}
 	}
 }

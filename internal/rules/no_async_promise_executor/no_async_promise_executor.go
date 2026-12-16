@@ -18,15 +18,16 @@ var asyncMessage = rule.RuleMessage{
 }
 
 func sourceMayUsePromise(sourceFile *ast.SourceFile) bool {
-	// Parsed identifier names are normalized, including Unicode escapes. Every
-	// async executor also spells the contextual keyword contiguously; matches in
-	// comments and strings are harmless false positives. Stay conservative for
-	// direct callers that do not provide parser metadata.
+	// Every async executor spells the contextual `async` keyword contiguously;
+	// check it first so non-async files exit before checking `Promise`.
+	// Stay conservative for direct callers that do not provide parser metadata.
 	if sourceFile == nil || sourceFile.AsNode().Kind != ast.KindSourceFile {
 		return true
 	}
-	ok := sourceFile.HasIdentifier("Promise")
-	return ok && strings.Contains(sourceFile.Text(), "async")
+	if !strings.Contains(sourceFile.Text(), "async") {
+		return false
+	}
+	return utils.SourceFileMayHaveIdentifier(sourceFile, "Promise")
 }
 
 func enclosingPromiseScope(node *ast.Node) *ast.Node {

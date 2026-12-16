@@ -5,9 +5,9 @@ import (
 	"strings"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	rstestUtils "github.com/web-infra-dev/rslint/internal/plugins/rstest/utils"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils"
 	testFramework "github.com/web-infra-dev/rslint/internal/utils/test_framework"
 	shared "github.com/web-infra-dev/rslint/internal/utils/test_framework/rules/valid_expect_in_promise"
 )
@@ -15,67 +15,97 @@ import (
 // sourceMayContainPromiseChain reports whether the file contains a call accepted
 // by testFramework.IsPromiseChainCall, which recognizes `then`, `catch` and
 // `finally` reached either as a property access or as a bracket access keyed by
-// a string or no-substitution template literal.
+// a string or no-substitution template literal (including parenthesized keys
+// and escaped spellings).
 //
-// The source file's identifier table answers nearly every form exactly and in
-// O(1). A property access spells the member as an identifier, and a keyword-named
-// property is interned like any other; the parser also interns the cooked text of
-// a string, no-substitution template or numeric element-access key, so
-// promise["then"](), promise[`finally`]() and the escaped promise["\x74hen"]()
-// put the member name in the same table. The table excludes the `catch` of a
-// `try`/`catch`, which stays a keyword token and never reaches it; gating on the
-// raw source text instead let every file with a `try`/`catch`, and every file
-// with a backslash, through to the AST walk this function exists to avoid.
-//
-// The one form the table cannot answer is a key behind parentheses, as in
-// promise[("then")](): the parser interns a key that is a literal itself, while
-// IsPromiseChainCall reaches through parentheses with ast.SkipParentheses. Such
-// a call opens its bracket on a parenthesis, and its raw text spells the member
-// name unless the key is escaped, so requiring both keeps the fallback sound
-// without paying for the brackets a test file spells everywhere else.
+// Verbatim occurrences of `catch` and `finally` immediately following `}` (past
+// whitespace) are `try`/`catch`/`finally` keywords rather than member accesses
+// and do not open the AST walk. Backslash escapes that cannot decode to any
+// promise-chain member name (such as `\n`, `\t`, `/\d+/`) are likewise skipped
+// without allocating SourceFile's identifier table or walking the AST.
 func sourceMayContainPromiseChain(sourceFile *ast.SourceFile) bool {
 	if sourceFile == nil || sourceFile.AsNode().Kind != ast.KindSourceFile {
 		return true
 	}
-	// The compiler initializes its name cache on demand; a file with no names
-	// has no promise chain either way.
-	for _, name := range promiseChainMemberNames {
-		if sourceFile.HasIdentifier(name) {
-			return nodeContainsPromiseChain(sourceFile.AsNode())
-		}
+	if len(sourceFile.Diagnostics()) != 0 || len(sourceFile.JSDocDiagnostics()) != 0 {
+		return nodeContainsPromiseChain(sourceFile.AsNode())
 	}
-
-	// The bracket scan runs first: it answers almost every file with a single
-	// IndexByte pass, while the four substring searches below cost a pass each.
 	text := sourceFile.Text()
-	if !bracketOpensOnParenthesis(text) {
-		return false
-	}
-	if !strings.Contains(text, "then") &&
-		!strings.Contains(text, "catch") &&
-		!strings.Contains(text, "finally") &&
-		!strings.Contains(text, `\`) {
-		return false
-	}
-	return nodeContainsPromiseChain(sourceFile.AsNode())
-}
-
-// bracketOpensOnParenthesis reports whether any `[` in the text is followed,
-// past whitespace and comments, by `(`. It reads the raw text rather than the
-// AST, so a bracket inside a string or a regular expression counts too; that
-// only costs a walk the caller would otherwise skip, and never hides one.
-func bracketOpensOnParenthesis(text string) bool {
-	for index := strings.IndexByte(text, '['); index >= 0; {
-		if next := scanner.SkipTrivia(text, index+1); next < len(text) && text[next] == '(' {
-			return true
-		}
-		offset := strings.IndexByte(text[index+1:], '[')
-		if offset < 0 {
-			return false
-		}
-		index += offset + 1
+	if hasPromiseMemberVerbatim(text, "then", false) ||
+		hasPromiseMemberVerbatim(text, "catch", true) ||
+		hasPromiseMemberVerbatim(text, "finally", true) ||
+		utils.SourceTextMayContainEscapedIdentifier(text, promiseChainMemberNames[:]...) {
+		return nodeContainsPromiseChain(sourceFile.AsNode())
 	}
 	return false
+}
+
+func hasPromiseMemberVerbatim(text string, name string, skipTryBlockKeyword bool) bool {
+	offset := 0
+	for {
+		rel := strings.Index(text[offset:], name)
+		if rel < 0 {
+			return false
+		}
+		idx := offset + rel
+		end := idx + len(name)
+		if (end == len(text) || !isASCIIIdentPart(text[end])) &&
+			(idx == 0 || !isASCIIIdentPart(text[idx-1])) {
+			if !skipTryBlockKeyword || !precededByCloseBrace(text, idx) {
+				return true
+			}
+		}
+		offset = idx + 1
+	}
+}
+
+func isASCIIIdentPart(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '$'
+}
+
+func precededByCloseBrace(text string, idx int) bool {
+	crossedNewline := false
+	for p := idx - 1; p >= 0; p-- {
+		switch text[p] {
+		case ' ', '\t':
+		case '\n', '\r':
+			crossedNewline = true
+		case '}':
+			if !crossedNewline {
+				return true
+			}
+			return !lineHasSingleLineCommentBefore(text, p)
+		default:
+			return false
+		}
+	}
+	return false
+}
+
+// lineHasSingleLineCommentBefore reports whether the line containing bracePos
+// has any single-line comment opener (`//`, Annex-B `<!--` / `-->`, or a
+// file-start `#!` shebang) before bracePos. When true, the `}` may belong to
+// a comment rather than a `try`/`catch` block (e.g. `promise. // }\ncatch(fn)`).
+func lineHasSingleLineCommentBefore(text string, bracePos int) bool {
+	lineStart := bracePos
+	for lineStart > 0 {
+		b := text[lineStart-1]
+		if b == '\n' || b == '\r' {
+			break
+		}
+		// UTF-8 Line Separator (U+2028 = E2 80 A8) and Paragraph Separator (U+2029 = E2 80 A9).
+		if (b == 0xA8 || b == 0xA9) && lineStart >= 3 && text[lineStart-2] == 0x80 && text[lineStart-3] == 0xE2 {
+			break
+		}
+		lineStart--
+	}
+	line := text[lineStart:bracePos]
+	if lineStart == 0 && strings.HasPrefix(line, "#!") {
+		return true
+	}
+	return strings.Contains(line, "//") ||
+		strings.Contains(line, "<!--") ||
+		strings.Contains(line, "-->")
 }
 
 var promiseChainMemberNames = [...]string{"then", "catch", "finally"}

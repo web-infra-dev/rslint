@@ -33,11 +33,21 @@ var combinedMatchers = map[string]string{
 	"calledWith":           "calledOnceWith",
 }
 
+var combinedMatcherNames = [...]string{
+	"toHaveBeenCalledWith",
+	"calledWith",
+}
+
 // onceMatchers lists the "called exactly one time" matchers, whose assertion
 // the merge folds into the argument-side call and then deletes.
 var onceMatchers = map[string]bool{
 	"toHaveBeenCalledOnce": true,
 	"calledOnce":           true,
+}
+
+var onceMatcherNames = [...]string{
+	"toHaveBeenCalledOnce",
+	"calledOnce",
 }
 
 type mergeMatcherRoles uint8
@@ -49,31 +59,37 @@ const (
 )
 
 // sourceMayContainMergePair cheaply rejects files that cannot contain both
-// halves of a merge. The compiler's lazy cache includes normalized identifiers
-// and literal keys. Conservatively check parenthesized accesses if the cache
-// cannot establish both matcher roles.
+// halves of a merge. The zero-alloc pre-filter covers verbatim and escaped
+// spellings of identifiers and literal keys; short-circuit after the first
+// miss when no parenthesized bracket access is present.
 func sourceMayContainMergePair(sourceFile *ast.SourceFile) bool {
 	if sourceFile == nil || sourceFile.AsNode().Kind != ast.KindSourceFile {
 		return true
 	}
 
 	roles := mergeMatcherRoles(0)
-	for name := range onceMatchers {
-		if sourceFile.HasIdentifier(name) {
-			roles |= mergeMatcherRoleOnce
-			break
+	if internalUtils.SourceFileMayHaveAnyIdentifier(sourceFile, onceMatcherNames[:]...) {
+		roles |= mergeMatcherRoleOnce
+	}
+	hasParenthesizedBracket := false
+	bracketChecked := false
+	if roles == 0 {
+		hasParenthesizedBracket = bracketOpensOnParenthesis(sourceFile.Text())
+		bracketChecked = true
+		if !hasParenthesizedBracket {
+			return false
 		}
 	}
-	for name := range combinedMatchers {
-		if sourceFile.HasIdentifier(name) {
-			roles |= mergeMatcherRoleWith
-			break
-		}
+	if internalUtils.SourceFileMayHaveAnyIdentifier(sourceFile, combinedMatcherNames[:]...) {
+		roles |= mergeMatcherRoleWith
 	}
 	if roles == mergeMatcherRolePair {
 		return true
 	}
-	if !bracketOpensOnParenthesis(sourceFile.Text()) {
+	if !bracketChecked {
+		hasParenthesizedBracket = bracketOpensOnParenthesis(sourceFile.Text())
+	}
+	if !hasParenthesizedBracket {
 		return false
 	}
 	return roles|parenthesizedElementAccessRoles(sourceFile.AsNode()) == mergeMatcherRolePair

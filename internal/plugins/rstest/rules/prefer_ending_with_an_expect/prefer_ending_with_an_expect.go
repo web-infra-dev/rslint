@@ -56,10 +56,7 @@ func functionLiteralArgument(argument *ast.Node) *ast.Node {
 // for a file that asserts only through `assert`, which left every resolved
 // `assert` binding unrecognized however well the analysis could resolve it.
 func sourceMayContainRstestAssertion(sourceFile *ast.SourceFile) bool {
-	if sourceFile == nil || sourceFile.AsNode().Kind != ast.KindSourceFile {
-		return true
-	}
-	return sourceFile.HasIdentifier("expect") || sourceFile.HasIdentifier("assert")
+	return internalUtils.SourceFileMayHaveAnyIdentifier(sourceFile, "expect", "assert")
 }
 
 // rstestPropertyAssertion reports whether node is a Chai assertion that asserts

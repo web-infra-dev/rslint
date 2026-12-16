@@ -33,11 +33,11 @@ import (
 // hand-written thenable is not caught by `instanceof Promise` either; it breaks
 // differently and is out of scope.
 
-var mockAPIs = map[string]bool{
-	"mock":          true,
-	"doMock":        true,
-	"mockRequire":   true,
-	"doMockRequire": true,
+var mockAPINames = [...]string{
+	"mock",
+	"doMock",
+	"mockRequire",
+	"doMockRequire",
 }
 
 // asyncModuleLoaders are the plugin-managed members that load a module
@@ -136,36 +136,24 @@ var NoAsyncMockFactoryRule = rule.Rule{
 	},
 }
 
-// sourceMayContainMockFactory rejects, from the source file's shared identifier
-// index, every file that cannot hold a call this rule reports.
+// sourceMayContainMockFactory cheaply rejects every file that cannot hold a
+// call this rule reports.
 //
 // ParseModuleMockFactory matches only `rs.<member>(…)` and `rstest.<member>(…)`
 // with member one of the four mock APIs, all written out: none of those four
 // carries PluginManagedAPI.ReadsComputedMember, and the receiver has to be an
 // identifier spelled `rs` or `rstest` because that is how the build matches it.
-// So both names appear verbatim in any file with a reportable call, and the
-// index — which the compiler builds once per file and shares with every rule —
-// settles it without an AST walk of this rule's own.
+// So both names appear in any file with a reportable call, and the zero-alloc
+// pre-filter settles it without an AST walk.
 func sourceMayContainMockFactory(sourceFile *ast.SourceFile) bool {
 	if sourceFile == nil || sourceFile.AsNode().Kind != ast.KindSourceFile {
 		return true
 	}
-	hasNamespace := false
-	for _, namespace := range rstestUtils.UtilityNamespaceNames {
-		if sourceFile.HasIdentifier(namespace) {
-			hasNamespace = true
-			break
-		}
-	}
-	if !hasNamespace {
+	// Check the rarer mock API names before the short utility namespace names.
+	if !utils.SourceFileMayHaveAnyIdentifier(sourceFile, mockAPINames[:]...) {
 		return false
 	}
-	for member := range mockAPIs {
-		if sourceFile.HasIdentifier(member) {
-			return true
-		}
-	}
-	return false
+	return utils.SourceFileMayHaveAnyIdentifier(sourceFile, rstestUtils.UtilityNamespaceNames[:]...)
 }
 
 // fileScan carries the per-file memoization the three classification layers

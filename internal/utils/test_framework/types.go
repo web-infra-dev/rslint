@@ -4,6 +4,7 @@ import (
 	"slices"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
 // FnKind classifies a parsed test-framework call without encoding one
@@ -72,17 +73,10 @@ func SourceFileMentionsHook(sourceFile *ast.SourceFile, aliases ...string) bool 
 	if sourceFile == nil {
 		return false
 	}
-	for _, name := range HooksOrder {
-		if sourceFile.HasIdentifier(name) {
-			return true
-		}
+	if utils.SourceFileMayHaveAnyIdentifier(sourceFile, HooksOrder...) {
+		return true
 	}
-	for _, name := range aliases {
-		if sourceFile.HasIdentifier(name) {
-			return true
-		}
-	}
-	return false
+	return utils.SourceFileMayHaveAnyIdentifier(sourceFile, aliases...)
 }
 
 // HookOrderIndex returns the expected declaration order index for a hook name,

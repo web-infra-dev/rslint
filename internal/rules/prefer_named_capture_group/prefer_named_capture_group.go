@@ -24,17 +24,16 @@ var PreferNamedCaptureGroupRule = rule.Rule{
 				checkRegex(ctx, node, node, pattern, flags, 1)
 			},
 		}
-		if sourceFile := ctx.SourceFile; sourceFile != nil && sourceFile.AsNode().Kind == ast.KindSourceFile {
-			mayUseConstructor := false
-			for _, name := range [...]string{"RegExp", "globalThis", "window", "self", "global"} {
-				if sourceFile.HasIdentifier(name) {
-					mayUseConstructor = true
-					break
-				}
+		var regexpRootNames [5]string
+		rootCount := 0
+		for _, name := range [...]string{"RegExp", "globalThis", "window", "self", "global"} {
+			if ctx.Globals.Access(name).IsDeclared() {
+				regexpRootNames[rootCount] = name
+				rootCount++
 			}
-			if !mayUseConstructor {
-				return listeners
-			}
+		}
+		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, regexpRootNames[:rootCount]...) {
+			return listeners
 		}
 
 		var modifiedGlobals map[string]bool

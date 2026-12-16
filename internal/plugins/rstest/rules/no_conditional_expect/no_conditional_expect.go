@@ -4,15 +4,12 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	rstestUtils "github.com/web-infra-dev/rslint/internal/plugins/rstest/utils"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils"
 	shared "github.com/web-infra-dev/rslint/internal/utils/test_framework/rules/no_conditional_expect"
 )
 
 func sourceMayContainConditionalRstestExpect(sourceFile *ast.SourceFile) bool {
-	if sourceFile == nil || sourceFile.AsNode().Kind != ast.KindSourceFile {
-		return true
-	}
-	ok := sourceFile.HasIdentifier("expect")
-	return ok
+	return utils.SourceFileMayHaveIdentifier(sourceFile, "expect")
 }
 
 var NoConditionalExpectRule = shared.NewRule(shared.Config{
