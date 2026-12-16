@@ -277,41 +277,6 @@ func (staticEvaluator *StaticStringEvaluator) markReturnedReferences(node *ast.N
 // Index references stored after an object's initializer, including writes made
 // through aliases. The index is built once with the other reference facts.
 func (staticEvaluator *StaticStringEvaluator) recordStoredReferences(target, value, site *ast.Node, copied bool) {
-	store := staticReferenceTransfer{value: value, site: site, copied: copied}
-	staticEvaluator.walkReferenceOrigins(target, false, &store, nil)
-}
-
-func (facts *staticEscapeFacts) store(target *ast.Node, values ...*ast.Node) {
-	if len(values) == 0 {
-		return
-	}
-	if facts.stores == nil {
-		facts.stores = make(map[*ast.Node][]*ast.Node)
-	}
-	facts.stores[target] = append(facts.stores[target], values...)
-}
-
-// VisitContainerStores supplies array method writes and stores through
-// call results to callers that can resolve indirect calls and their targets.
-func (e *StaticStringEvaluator) VisitContainerStores(visit func(target *ast.Node, values []*ast.Node)) {
-	e.ensureReferenceFlags()
-	if e.escapeFacts != nil {
-		for target, values := range e.escapeFacts.stores {
-			visit(target, values)
-		}
-	}
-}
-
-// VisitContainerReferences follows all possible origins of a container,
-// including saved aliases. With contents it also visits the values stored in it.
-func (e *StaticStringEvaluator) VisitContainerReferences(node *ast.Node, contents bool, visit func(*ast.Node)) {
-	e.ensureReferenceFlags()
-	e.walkReferenceOrigins(node, contents, nil, visit)
-}
-
-// A store follows aliases of its destination at the write site. A query
-// follows all possible contents, including earlier values kept by aliases.
-func (staticEvaluator *StaticStringEvaluator) walkReferenceOrigins(target *ast.Node, contents bool, store *staticReferenceTransfer, yield func(*ast.Node)) {
 	visited := make(map[*ast.Symbol]bool)
 	var visit func(*ast.Node, bool)
 	visit = func(node *ast.Node, nested bool) {
@@ -319,65 +284,47 @@ func (staticEvaluator *StaticStringEvaluator) walkReferenceOrigins(target *ast.N
 		if node == nil {
 			return
 		}
-		if yield != nil {
-			yield(node)
-		}
 		if ast.IsIdentifier(node) {
 			symbol := staticEvaluator.referenceSymbol(node)
 			if symbol == nil || visited[symbol] {
 				return
 			}
 			visited[symbol] = true
-			var latest *ast.Node
-			if store != nil {
-				if staticEvaluator.storedReferences == nil {
-					staticEvaluator.storedReferences = make(map[*ast.Symbol][]staticReferenceTransfer)
-				}
-				staticEvaluator.storedReferences[symbol] = append(staticEvaluator.storedReferences[symbol], *store)
-				latest = staticEvaluator.latestBindingAt(symbol, store.site)
-			} else if declaration := symbol.ValueDeclaration(); declaration != nil {
-				yield(declaration)
+			if staticEvaluator.storedReferences == nil {
+				staticEvaluator.storedReferences = make(map[*ast.Symbol][]staticReferenceTransfer)
 			}
+			staticEvaluator.storedReferences[symbol] = append(staticEvaluator.storedReferences[symbol], staticReferenceTransfer{value: value, site: site, copied: copied})
+			latest := staticEvaluator.latestBindingAt(symbol, site)
 			for _, transfer := range staticEvaluator.storedReferences[symbol] {
-				if !transfer.binding && !contents {
-					continue
+				if transfer.binding && transferAvailableAt(transfer, site) && (latest == nil || transfer.site.End() >= latest.End()) {
+					visit(transfer.value, nested)
 				}
-				if store != nil && (!transferAvailableAt(transfer, store.site) || latest != nil && transfer.site.End() < latest.End()) {
-					continue
-				}
-				visit(transfer.value, nested)
 			}
 			if latest != nil {
 				return
 			}
-			if len(symbol.Declarations()) != 1 {
-				return
-			}
-			declaration := symbol.Declarations()[0]
-			for ast.IsBindingElement(declaration) {
-				element := declaration.AsBindingElement()
-				if element.DotDotDotToken != nil && !nested {
-					return
-				}
-				visit(element.Initializer, nested)
-				nested = true
-				declaration = declaration.Parent.Parent
-			}
-			if ast.IsVariableDeclaration(declaration) || declaration.Kind == ast.KindParameter {
-				visit(declaration.Initializer(), nested)
-				if utils.IsVarDeclInForInOrOf(declaration) && ast.IsForOfStatement(declaration.Parent.Parent) {
-					visit(declaration.Parent.Parent.Expression(), true)
+			if len(symbol.Declarations()) == 1 {
+				declaration := symbol.Declarations()[0]
+				switch declaration.Kind {
+				case ast.KindVariableDeclaration:
+					visit(declaration.AsVariableDeclaration().Initializer, nested)
+				case ast.KindBindingElement:
+					for binding := declaration; binding.Kind == ast.KindBindingElement; binding = binding.Parent.Parent {
+						element := binding.AsBindingElement()
+						if element.DotDotDotToken != nil && !nested {
+							return
+						}
+						visit(element.Initializer, nested)
+						nested = true
+					}
+					if root := utils.EnclosingVariableDeclarationOfBindingElement(declaration); root != nil {
+						visit(root.AsVariableDeclaration().Initializer, true)
+					}
 				}
 			}
 			return
 		}
 		switch node.Kind {
-		case ast.KindCallExpression, ast.KindNewExpression:
-			// A caller resolving the returned object can reach stores made
-			// through any local alias of this call's result.
-			if store != nil {
-				staticEvaluator.escapeFacts.store(node, store.value)
-			}
 		case ast.KindPropertyAccessExpression, ast.KindElementAccessExpression:
 			visit(utils.AccessExpressionObject(node), true)
 		case ast.KindConditionalExpression:
@@ -400,23 +347,16 @@ func (staticEvaluator *StaticStringEvaluator) walkReferenceOrigins(target *ast.N
 						visit(property.AsPropertyAssignment().Initializer, true)
 					case ast.KindShorthandPropertyAssignment:
 						visit(property.Name(), true)
-					case ast.KindSpreadAssignment:
-						if contents {
-							visit(property.Expression(), true)
-						}
 					}
 				}
 			}
 		case ast.KindArrayLiteralExpression:
 			if nested {
 				for _, element := range node.AsArrayLiteralExpression().Elements.Nodes {
-					if contents && ast.IsSpreadElement(element) {
-						element = element.Expression()
-					}
 					visit(element, true)
 				}
 			}
 		}
 	}
-	visit(target, contents)
+	visit(target, false)
 }

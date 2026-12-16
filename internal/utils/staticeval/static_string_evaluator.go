@@ -2605,6 +2605,12 @@ func (staticEvaluator *StaticStringEvaluator) ensureReferenceFlags() bool {
 	return true
 }
 
+// HasModifiedArrayPrototype reports whether a file may replace methods
+// inherited by array literals.
+func (e *StaticStringEvaluator) HasModifiedArrayPrototype() bool {
+	return !e.ensureReferenceFlags() || e.arrayPrototypeMutated
+}
+
 // ModifiedBuiltinIterators reports the two possible iterator sources
 // independently so a change to one cannot invalidate the other.
 func (e *StaticStringEvaluator) ModifiedBuiltinIterators() (array, str bool) {
@@ -2675,17 +2681,10 @@ func (staticEvaluator *StaticStringEvaluator) computeReferenceFlags() {
 				mutationCandidates = append(mutationCandidates, staticMutationCandidate{call: node, access: callee})
 			}
 		}
-		if staticEvaluator.trackCallEscapes {
-			switch node.Kind {
-			case ast.KindBinaryExpression:
-				assignment := node.AsBinaryExpression()
-				if assignment.OperatorToken.Kind == ast.KindEqualsToken || ast.IsLogicalOrCoalescingAssignmentOperator(assignment.OperatorToken.Kind) {
-					staticEvaluator.recordBindingTransfer(assignment.Left, assignment.Right, node)
-				}
-			case ast.KindForOfStatement:
-				if !ast.IsVariableDeclarationList(node.Initializer()) {
-					staticEvaluator.recordBindingTransfer(node.Initializer(), node.Expression(), node)
-				}
+		if staticEvaluator.trackCallEscapes && node.Kind == ast.KindBinaryExpression {
+			assignment := node.AsBinaryExpression()
+			if ast.IsIdentifier(utils.SkipAssertionsAndParens(assignment.Left)) && ast.IsAssignmentOperator(assignment.OperatorToken.Kind) {
+				staticEvaluator.recordBindingTransfer(assignment.Left, assignment.Right, node)
 			}
 		}
 		if node.Kind == ast.KindIdentifier && !utils.IsNonReferenceIdentifier(node) {
@@ -2700,6 +2699,13 @@ func (staticEvaluator *StaticStringEvaluator) computeReferenceFlags() {
 			}
 			if outer.Parent != nil && (ast.IsAssignmentTarget(outer) || outer.Parent.Kind == ast.KindDeleteExpression) {
 				staticEvaluator.markReference(utils.AccessExpressionObject(node), staticReferencePropertyMutation)
+				if staticEvaluator.trackCallEscapes && outer.Parent.Kind == ast.KindBinaryExpression {
+					assignment := outer.Parent.AsBinaryExpression()
+					switch assignment.OperatorToken.Kind {
+					case ast.KindEqualsToken, ast.KindAmpersandAmpersandEqualsToken, ast.KindBarBarEqualsToken, ast.KindQuestionQuestionEqualsToken:
+						staticEvaluator.recordStoredReferences(utils.AccessExpressionObject(node), assignment.Right, outer.Parent, false)
+					}
+				}
 			}
 		}
 		// Collect stores on the right before calls in the pattern can use them.
@@ -2753,11 +2759,6 @@ func (staticEvaluator *StaticStringEvaluator) markCallMutation(call, callee *ast
 	object := utils.SkipAssertionsAndParens(utils.AccessExpressionObject(callee))
 	if isMutatingArrayMethod(name) {
 		staticEvaluator.markReference(object, staticReferencePropertyMutation)
-		if staticEvaluator.trackCallEscapes {
-			// The call already exposes its arguments. Index the elements for
-			// list queries without replaying prior pushes on every call.
-			staticEvaluator.escapeFacts.store(object, ArrayStoredValues(name, call.Arguments())...)
-		}
 	}
 	var objectMutation, reflectMutation bool
 	switch name {

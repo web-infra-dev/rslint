@@ -593,6 +593,10 @@ func (tracker *Tracker) TrackExpression(node *ast.Node, value *Trace) {
 		} else if property != nil {
 			name, ok = utils.GetStaticPropertyName(property)
 		}
+		if tracker.stableOnly && tracker.writes != nil && (!ok || value.Properties[name] != nil) && isMemberWrite(parent) {
+			tracker.writes.replaced = true
+			return
+		}
 		if value.Write != nil {
 			if isMemberWrite(parent) {
 				value.writeProperty(name, ok)
@@ -609,8 +613,7 @@ func (tracker *Tracker) TrackExpression(node *ast.Node, value *Trace) {
 		return
 	}
 
-	// A function can reach an adapter through a stored value, including
-	// the right-hand side of a property assignment.
+	// Collect function values before dispatching indirect calls.
 	if writes := tracker.writes; writes != nil {
 		if fn := writes.functions[value]; fn != nil {
 			writes.callees[node] = append(writes.callees[node], fn)
@@ -624,7 +627,7 @@ func (tracker *Tracker) TrackExpression(node *ast.Node, value *Trace) {
 		} else if tracker.writes != nil {
 			tracker.trackArgument(node, value)
 		}
-	case ast.KindArrayLiteralExpression, ast.KindPropertyAssignment:
+	case ast.KindArrayLiteralExpression, ast.KindPropertyAssignment, ast.KindSpreadElement:
 		if tracker.writes != nil {
 			tracker.trackArgument(node, value)
 		}
@@ -655,6 +658,10 @@ func (tracker *Tracker) TrackExpression(node *ast.Node, value *Trace) {
 			tracker.trackArgument(node, value)
 		} else if property.ObjectAssignmentInitializer == node {
 			tracker.TrackBinding(property.Name(), value)
+		}
+	default:
+		if tracker.writes != nil && value.Write != nil && escapesReceiver(parent) {
+			value.Write()
 		}
 	}
 }
@@ -716,29 +723,11 @@ func (tracker *Tracker) trackIdentifier(identifier *ast.Node, value *Trace) {
 	if key == (variableKey{}) {
 		return
 	}
-	if tracker.writes != nil {
-		// Writes need reachability, not one callback per alias path. A
-		// reassignment can revisit a binding with a different value.
-		if fn := tracker.writes.functions[value]; fn != nil {
-			value = fn.atBinding(tracker, key)
-		}
-		pair := aliasTrace{key, value}
-		if !tracker.writes.seen[pair] {
-			tracker.writes.seen[pair] = true
-			for _, ref := range tracker.references(key, identifier.Text(), nil) {
-				tracker.TrackExpression(ref, value)
-			}
-		}
+	if tracker.writes != nil && !tracker.stableOnly {
+		tracker.followBinding(key, identifier, value, receiverUse)
 		return
 	}
-	var scope *ast.Node
-	if tracker.stableOnly {
-		scope = tracker.replacementScope(identifier, key)
-		if scope == nil {
-			return
-		}
-	}
-	tracker.trackVariable(key, identifier.Text(), value, scope)
+	tracker.trackVariable(key, identifier, value)
 }
 
 func (tracker *Tracker) resolveVariableKey(identifier *ast.Node, meaning ast.SymbolFlags) variableKey {
@@ -781,7 +770,7 @@ func (tracker *Tracker) resolveVariableKey(identifier *ast.Node, meaning ast.Sym
 
 // replacementScope returns the region where the alias initializer is definite.
 // The caller has already verified that identifier is a declaration name.
-func (tracker *Tracker) replacementScope(identifier *ast.Node, key variableKey) *ast.Node {
+func (tracker *Tracker) replacementScope(identifier *ast.Node, key variableKey, value *Trace, refs []*ast.Node) *ast.Node {
 	declaration := identifier.Parent
 	for _, other := range key.symbol.Declarations() {
 		if other != declaration && utils.LexicalBlockOfNamespace(other) == nil &&
@@ -798,9 +787,14 @@ func (tracker *Tracker) replacementScope(identifier *ast.Node, key variableKey) 
 	if declaration.Kind != ast.KindVariableDeclaration || declaration.Initializer() == nil {
 		return nil
 	}
-	for _, ref := range tracker.ctx.Refs.References(key.symbol) {
-		if (utils.IsWriteReference(ref) || ref.Pos() < declaration.End()) &&
-			tracker.resolveVariableKey(ref, bindingResolutionMeaning) == key {
+	for _, ref := range refs {
+		if ref.Pos() >= declaration.End() && !utils.IsWriteReference(ref) {
+			continue
+		}
+		if tracker.resolveVariableKey(ref, bindingResolutionMeaning) != key {
+			continue
+		}
+		if ref.Pos() < declaration.End() || !tracker.trackBoundSources(ref, value) {
 			return nil
 		}
 	}
@@ -820,7 +814,7 @@ func (tracker *Tracker) replacementScope(identifier *ast.Node, key variableKey) 
 	return stmt
 }
 
-func (tracker *Tracker) trackVariable(key variableKey, name string, value *Trace, scope *ast.Node) {
+func (tracker *Tracker) trackVariable(key variableKey, identifier *ast.Node, value *Trace) {
 	parent := tracker.current
 	if active := tracker.variableStack[key]; active != nil {
 		if active != parent {
@@ -840,7 +834,7 @@ func (tracker *Tracker) trackVariable(key variableKey, name string, value *Trace
 	pair := aliasTrace{key, value}
 	walk := tracker.memo[pair]
 	if walk == nil {
-		walk = &aliasWalk{trace: value, references: tracker.references(key, name, scope)}
+		walk = &aliasWalk{trace: value, references: tracker.references(key, identifier, value)}
 		tracker.memo[pair] = walk
 	}
 	if !walk.blocked {
@@ -866,7 +860,7 @@ func (tracker *Tracker) trackVariable(key variableKey, name string, value *Trace
 	}
 }
 
-func (tracker *Tracker) references(key variableKey, name string, scope *ast.Node) []*ast.Node {
+func (tracker *Tracker) references(key variableKey, identifier *ast.Node, value *Trace) []*ast.Node {
 	// Non-instantiated namespaces lack SymbolFlagsValue (so RefStore.References
 	// does not index expression reads for them), and block-nested namespaces
 	// hoisted or detached by tsgo's binder are not cleanly indexed under one
@@ -877,7 +871,15 @@ func (tracker *Tracker) references(key variableKey, name string, scope *ast.Node
 	if useRefStore {
 		references = tracker.ctx.Refs.References(key.symbol)
 	} else {
-		references = tracker.names.refsForName(name)
+		references = tracker.names.refsForName(identifier.Text())
+	}
+	// Check the original references before filtering out writes for traversal.
+	var scope *ast.Node
+	if tracker.stableOnly {
+		scope = tracker.replacementScope(identifier, key, value, references)
+		if scope == nil {
+			return nil
+		}
 	}
 	if tracker.names != nil {
 		tracker.names.ensureModuleDecls()

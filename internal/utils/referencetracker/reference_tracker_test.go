@@ -192,7 +192,8 @@ func TestRepeatedMutatorBinding(t *testing.T) {
 	// back to itself must not create a new traversal per argument prefix.
 	for _, captured := range []bool{true, false} {
 		code.Reset()
-		code.WriteString("let f = Object.assign; console.log(globalThis);")
+		// Use the global as a source so only a captured target can be written.
+		code.WriteString("let f = Object.assign; Object.assign({}, globalThis);")
 		if captured {
 			code.WriteString("f = f.bind(null, globalThis);")
 		}
