@@ -57,7 +57,7 @@ export {};
 function update(list: string[]): any { list[0] = "(a)\\1"; return []; }
 
 const declared = ["\\1(a)"];
-const [a = RegExp(declared[0])] = update(declared);
+const [, a = RegExp(declared[0])] = update(declared);
 const named = ["\\1(a)"];
 const { b = RegExp(named[0]) } = update(named);
 

@@ -79,7 +79,8 @@ func canCaptureAt(node *ast.Node) bool {
 // Destructuring evaluates its source before the pattern, including computed
 // keys and default values. Siblings within a pattern still run left to right.
 func destructuringParts(node *ast.Node) (pattern, source *ast.Node) {
-	if ast.IsDeclarationBindingElement(node) && ast.IsBindingPattern(node.Name()) {
+	// An omitted array element, as in [, x], has no binding name.
+	if ast.IsDeclarationBindingElement(node) && node.Name() != nil && ast.IsBindingPattern(node.Name()) {
 		return node.Name(), node.Initializer()
 	}
 	if ast.IsDestructuringAssignment(node) {
