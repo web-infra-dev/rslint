@@ -124,8 +124,8 @@ func isSafeWrappedNonDestructuringSender(node *ast.Node) bool {
 // expressions, safe prefix unary literal chains, and non-spread object literals
 // (including parentheses / `as const` wrappers) can never evaluate to `any`,
 // `any[]`, or a generic TypeReference with type arguments, and perform no
-// observable checker side effects; inner object properties and context-sensitive
-// methods are checked by the ObjectLiteralExpression listener.
+// observable checker side effects. The property and method listeners check
+// the contents of object literals separately.
 func isSafeNonDestructuringSender(node *ast.Node) bool {
 	if node == nil {
 		return false
@@ -193,27 +193,6 @@ func isSideEffectFreeFunction(node *ast.Node) bool {
 		}
 	}
 	return true
-}
-
-// enclosingContextSensitiveFunction returns the enclosing function expression
-// or arrow function when node is an unannotated parameter or binding element.
-// Querying that function runs contextuallyCheckFunctionExpressionOrObjectLiteralMethod
-// so parameter and binding-element types are assigned via assignBindingElementTypes
-// instead of being lazily widened by direct GetTypeAtLocation on a binding identifier.
-// (Object literal methods are handled once per container in KindObjectLiteralExpression.)
-func enclosingContextSensitiveFunction(node *ast.Node) *ast.Node {
-	decl := node
-	if ast.IsBindingElement(decl) {
-		decl = ast.WalkUpBindingElementsAndPatterns(decl)
-	}
-	if decl == nil || !ast.IsParameterDeclaration(decl) || decl.Type() != nil {
-		return nil
-	}
-	fn := decl.Parent
-	if fn != nil && ast.IsFunctionExpressionOrArrowFunction(fn) {
-		return fn
-	}
-	return nil
 }
 
 func isDestructuringPattern(node *ast.Node) bool {
@@ -997,18 +976,11 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 		}
 
 		checkDefaultAssignment := func(node *ast.Node) {
-			id := node.Name()
-			init := node.Initializer()
-			if id == nil || init == nil {
-				return
-			}
-			// Querying the enclosing context-sensitive function expression or
-			// arrow function triggers assignParameterType / assignBindingElementTypes
-			// so fresh default literals are not prematurely widened before the body runs.
-			if fn := enclosingContextSensitiveFunction(node); fn != nil {
-				ctx.TypeChecker.GetTypeAtLocation(fn)
-			}
-			checkAssignmentFull(id, init, node)
+			checkAssignmentFull(node.Name(), node.Initializer(), node)
+		}
+
+		checkParameterBindings := func(node *ast.Node) {
+			utils.CheckContextualParameterBindings(&ctx, node)
 		}
 
 		canSkipDeclarationInitializer := func(init *ast.Node, decl *ast.Node) bool {
@@ -1055,14 +1027,12 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 				checkAssignmentFull(expr.Left, expr.Right, node)
 			},
 
+			ast.KindMethodDeclaration:  checkParameterBindings,
+			ast.KindArrowFunction:      checkParameterBindings,
+			ast.KindFunctionExpression: checkParameterBindings,
 			// ESTree AssignmentPattern
-			ast.KindBindingElement: func(node *ast.Node) {
-				checkDefaultAssignment(node)
-			},
-			// ESTree AssignmentPattern
-			ast.KindParameter: func(node *ast.Node) {
-				checkDefaultAssignment(node)
-			},
+			ast.KindBindingElement: checkDefaultAssignment,
+			ast.KindParameter:      checkDefaultAssignment,
 			// ESTree AssignmentPattern
 			ast.KindShorthandPropertyAssignment: func(node *ast.Node) {
 				assignment := node.AsShorthandPropertyAssignment()
@@ -1104,7 +1074,6 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 						return
 					}
 				}
-				checkedContextForMethods := false
 				for _, prop := range node.AsObjectLiteralExpression().Properties.Nodes {
 					var init *ast.Node
 					if ast.IsPropertyAssignment(prop) {
@@ -1117,17 +1086,6 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 						}
 						init = assignment.Name()
 					} else if prop.Kind == ast.KindGetAccessor || prop.Kind == ast.KindSetAccessor || prop.Kind == ast.KindMethodDeclaration {
-						// GetTypeAtLocation on a MethodDeclaration bypasses
-						// checkObjectLiteralMethod. When a method has context-sensitive
-						// parameters inside a contextually typed object literal, check
-						// the containing object once so contextual parameter types are
-						// assigned before visiting the method body.
-						if prop.Kind == ast.KindMethodDeclaration && !checkedContextForMethods && ast.HasContextSensitiveParameters(prop) {
-							checkedContextForMethods = true
-							if checker.Checker_getContextualType(ctx.TypeChecker, node, checker.ContextFlagsNone) != nil {
-								typeResolver.typeAtLocation(node)
-							}
-						}
 						// ESTree represents object accessors and methods as Property nodes
 						// whose value is the function expression itself.
 						init = prop

@@ -931,6 +931,23 @@ function withDefaults(
 		{Code: validShared, TSConfig: "tsconfig.json"},
 		{Code: validShared, TSConfig: "tsconfig.unstrict.json"},
 		{
+			// Object methods and callbacks preserve the contextual unique symbol.
+			Code: `
+declare const key: unique symbol;
+declare const lookup: { [key]: string; [s: symbol]: any };
+const obj: { read(k: typeof key): string } = {
+  read(k) { const value = lookup[k]; return value; },
+};
+declare function configure(cb: (k: typeof key) => void): { pattern: RegExp };
+configure(k => { const value = lookup[k]; }).pattern = /ok/;
+declare function run(fn: (k: typeof key) => Generator<(x: number) => number>): void;
+run(function* <T>(k = key) {
+  const value = lookup[k];
+  yield x => x;
+});
+`,
+		},
+		{
 			// JSX attributes with comparison, unary, typeof, and RegExp expressions.
 			Code: `
 declare const anyVal: any;
@@ -1005,7 +1022,34 @@ export const c = !run(({ x }) => {
 			},
 		},
 		{
-			// Bug 2: Forward-referenced function calls and identifiers inside
+			// A context-sensitive yield can make TypeScript assign contextual
+			// parameter types even in a generic generator.
+			Code: `
+declare const key: unique symbol;
+declare const lookup: { [key]: any; [s: symbol]: string };
+declare function run(fn: (k: typeof key) => Generator<(x: number) => number>): void;
+run(function* <T>(k = key) {
+  const value = lookup[k];
+  yield x => x;
+});
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "anyAssignment", Message: "Unsafe assignment of an `any` value.", Line: 6},
+			},
+		},
+		{
+			// The RegExp sender does not require a receiver query. The callback
+			// on the left still needs its contextual binding type.
+			Code: `
+declare function configure(cb: (p: unknown) => void): { pattern: RegExp };
+configure(({ x }) => { const value = x; }).pattern = /ok/;
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "anyAssignment", Message: "Unsafe assignment of an `any` value.", Line: 3},
+			},
+		},
+		{
+			// Forward-referenced function calls and identifiers inside
 			// comparisons, unary ops, typeof, and templates must NOT skip
 			// GetTypeAtLocation, preserving lazy contextual parameter typing
 			// so `const v = x` reports `` `any` `` (not `error typed`).

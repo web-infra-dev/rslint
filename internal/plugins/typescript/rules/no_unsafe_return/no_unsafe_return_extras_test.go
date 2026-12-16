@@ -260,11 +260,25 @@ func TestNoUnsafeReturnDeferredRecursiveTypeDoesNotPoisonTypeCheck(t *testing.T)
 	t.Parallel()
 
 	cases := []struct {
-		name                  string
-		fn                    string
-		allowSemanticTS2589   bool
-		requireSemanticTS2589 bool
+		name       string
+		fn         string
+		lintFirst  bool
+		wantTS2589 bool
 	}{
+		{
+			// Resolving a contextual parameter can trigger TS2589. Running lint
+			// first must preserve its source location and unrelated diagnostics.
+			name:       "contextual arrow before type check",
+			fn:         "type F<T> = (arg: Value<T>) => number; const f: F<Link> = x => 1;",
+			lintFirst:  true,
+			wantTS2589: true,
+		},
+		{
+			name:       "contextual method before type check",
+			fn:         "type F<T> = (arg: Value<T>) => number; const obj: { read: F<Link> } = { read(x) { return 1; } };",
+			lintFirst:  true,
+			wantTS2589: true,
+		},
 		{
 			name: "sync packet to unknown",
 			fn:   "function getPacket(): unknown { return packet; }",
@@ -281,19 +295,17 @@ func TestNoUnsafeReturnDeferredRecursiveTypeDoesNotPoisonTypeCheck(t *testing.T)
 			// TypeScript itself checks Awaited<Box<Link>> on `return box` inside an
 			// async function and emits a file-attached semantic TS2589. The rule must
 			// still avoid recording a file-less global TS2589 that would silence TS2322.
-			name:                  "async box to Promise<unknown>",
-			fn:                    "async function getBoxAsync(): Promise<unknown> { return box; }",
-			allowSemanticTS2589:   true,
-			requireSemanticTS2589: true,
+			name:       "async box to Promise<unknown>",
+			fn:         "async function getBoxAsync(): Promise<unknown> { return box; }",
+			wantTS2589: true,
 		},
 		{
 			// Sync return of a Promise<any>-extending generic carrying a deferred
 			// recursive type argument must hit the !isAsync PromiseAny exemption
 			// before comparing generic type arguments in IsUnsafeAssignment.
-			name:                  "sync Job<any, Box<Link>> to Job<unknown, [unknown]>",
-			fn:                    "interface Job<R, M> extends Promise<R> { readonly metadata: M }\ndeclare const job: Job<any, Box<Link>>;\nfunction getJob(): Job<unknown, [unknown]> { return job; }",
-			allowSemanticTS2589:   true,
-			requireSemanticTS2589: true,
+			name:       "sync Job<any, Box<Link>> to Job<unknown, [unknown]>",
+			fn:         "interface Job<R, M> extends Promise<R> { readonly metadata: M }\ndeclare const job: Job<any, Box<Link>>;\nfunction getJob(): Job<unknown, [unknown]> { return job; }",
+			wantTS2589: true,
 		},
 	}
 
@@ -363,7 +375,7 @@ const mustBeNumber: number = "bad";
 			var reported []rule.RuleDiagnostic
 			_, err = linter.RunLinter(linter.RunLinterOptions{
 				SingleThreaded: true,
-				TypeCheck:      true,
+				TypeCheck:      !tc.lintFirst,
 				LintPlan:       lintPlan,
 				Consumer: rule.DiagnosticConsumer{
 					Demand: rule.EditDemandNone,
@@ -392,7 +404,7 @@ const mustBeNumber: number = "bad";
 					t.Errorf("unexpected %s diagnostic: %#v", NoUnsafeReturnRule.Name, d)
 				}
 				if d.RuleName == "TypeScript(TS2589)" {
-					if !tc.allowSemanticTS2589 || d.SourceFile == nil {
+					if !tc.wantTS2589 || d.SourceFile == nil {
 						t.Errorf("unexpected TS2589 diagnostic from linter: %#v", d)
 					} else {
 						hasSemanticTS2589 = true
@@ -402,17 +414,21 @@ const mustBeNumber: number = "bad";
 					hasTS2322 = true
 				}
 			}
-			if !hasTS2322 {
+			if !tc.lintFirst && !hasTS2322 {
 				t.Fatalf("expected TypeScript(TS2322) to be reported under --type-check, got %#v", reported)
 			}
-			if tc.requireSemanticTS2589 && !hasSemanticTS2589 {
+			if !tc.lintFirst && tc.wantTS2589 && !hasSemanticTS2589 {
 				t.Fatalf("expected file-attached TypeScript(TS2589) under --type-check, got %#v", reported)
 			}
 
 			noEmitHasTS2322 := false
+			noEmitHasTS2589 := false
 			for _, d := range lintProg.NoEmitDiagnostics(ctx) {
-				if d.Code() == 2589 && (!tc.allowSemanticTS2589 || d.File() == nil) {
-					t.Errorf("unexpected TS2589 in NoEmitDiagnostics: %s", d.String())
+				if d.Code() == 2589 {
+					noEmitHasTS2589 = true
+					if !tc.wantTS2589 || d.File() == nil {
+						t.Errorf("unexpected TS2589 in NoEmitDiagnostics: %s", d.String())
+					}
 				}
 				if d.Code() == 2322 {
 					noEmitHasTS2322 = true
@@ -421,9 +437,12 @@ const mustBeNumber: number = "bad";
 			if !noEmitHasTS2322 {
 				t.Fatalf("expected TS2322 in NoEmitDiagnostics")
 			}
+			if tc.wantTS2589 && !noEmitHasTS2589 {
+				t.Fatalf("expected TS2589 in NoEmitDiagnostics")
+			}
 			semanticHasTS2322 := false
 			for _, d := range program.GetSemanticDiagnostics(ctx, sourceFile) {
-				if d.Code() == 2589 && (!tc.allowSemanticTS2589 || d.File() == nil) {
+				if d.Code() == 2589 && (!tc.wantTS2589 || d.File() == nil) {
 					t.Errorf("unexpected TS2589 in GetSemanticDiagnostics: %s", d.String())
 				}
 				if d.Code() == 2322 {
@@ -556,8 +575,7 @@ function checkMethod() {
 `,
 		},
 		{
-			// Deeply nested and wide TypeReference graphs (>8 distinct TypeReferences)
-			// exercise typeRefVisited's stack-to-map spill and dedup on safe types.
+			// Safe type arguments can be deeply nested or shared across a type graph.
 			Code: `
 interface Box<T> {
   v: T;
@@ -591,8 +609,7 @@ function returnWideDup(x: WideDup) {
 		},
 	}, []rule_tester.InvalidTestCase{
 		{
-			// Deeply nested TypeReference (>8 distinct TypeReferences) containing `any`
-			// past the stack-buffer threshold must spill to the visited map and still report.
+			// A deeply nested any still requires comparing the return types.
 			Code: `
 interface Box<T> {
   v: T;
@@ -867,11 +884,51 @@ func TestNoUnsafeReturnCrossFileGlobalOverload(t *testing.T) {
 func TestNoUnsafeReturnContextSensitiveAndForwardRefRegressions(t *testing.T) {
 	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &NoUnsafeReturnRule, []rule_tester.ValidTestCase{
 		{
-			// Bug 1: Context-sensitive functions inside containers not handled by
-			// utils.GetContextualType (array literal, object property, parens,
-			// conditional, satisfies, nullish coalescing, static class-expr field)
-			// must still prime contextual parameter typing across sync/async
-			// TypeReference, RegExp, and async typeof fast paths.
+			// A direct parameter lookup widens the unique symbol to symbol,
+			// selecting the any index signature instead of the string property.
+			Code: `
+declare const key: unique symbol;
+declare const lookup: { [key]: string; [s: symbol]: any };
+declare function collect(cb: (k: typeof key) => string): Set<any>;
+function read() {
+  return collect(k => lookup[k]);
+}
+const obj: { read(k: typeof key): string } = {
+  read(k) { return lookup[k]; },
+};
+declare function run(fn: (k: typeof key) => Generator<(x: number) => number, string>): void;
+declare const stopEarly: boolean;
+run(function* <T>(k = key) {
+  if (stopEarly) return lookup[k];
+  yield x => x;
+  return "";
+});
+`,
+		},
+		{
+			// Callback bindings must not depend on whether an earlier return
+			// caused the checker to infer the entire function's return type.
+			Code: `
+type Item = { ad?: { id: string } };
+function ids(items: Item[]) {
+  if (!items.length) return [];
+  const result = items.map(({ ad = {} }) => ad.id);
+  return result;
+}
+function idsOrPattern(items: Item[]) {
+  if (!items.length) return /empty/;
+  const result = items.map(function ({ ad = {} }) { return ad.id; });
+  return result;
+}
+declare function collect(cb: (p: Item) => string | undefined): string[];
+async function collectIds() {
+  return collect(({ ad = {} }) => ad.id);
+}
+`,
+		},
+		{
+			// Contextual parameters can be inherited through containers even
+			// when utils.GetContextualType does not supply a return signature.
 			Code: `
 declare const cond: boolean;
 declare function toSetStr(f: () => string): Set<string>;
@@ -932,7 +989,7 @@ export const StaticClassExpr: {
 `,
 		},
 		{
-			// Bug 2: Forward-referenced identifiers / calls inside comparisons,
+			// Forward-referenced identifiers / calls inside comparisons,
 			// unary ops, typeof, or templates must NOT skip GetTypeAtLocation,
 			// so hoisted/later declarations containing context-sensitive callbacks
 			// keep identical lazy checker ordering and produce no spurious FP.
@@ -959,7 +1016,26 @@ const firstId = items.map(({ ad = {} }) => ad.id)[0];
 		},
 	}, []rule_tester.InvalidTestCase{
 		{
-			// Bug 1 FN check: context-sensitive parameter default widening inside
+			// A non-generic call can yield its return type without checking its
+			// arguments. The default still widens x from 1 to number.
+			Code: `
+declare const values: { 1: string; [n: number]: any };
+declare function collect(cb: (x: 1) => string): Set<any>;
+function read() {
+  return collect((x = 2) => values[x]);
+}
+declare function mapWith(opts: { read(x: 1): string }): string[];
+function readWithMethod() {
+  return mapWith({ read(x = 2) { return values[x]; } });
+}
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unsafeReturn", Message: "Unsafe return of a value of type `any`.", Line: 5, Column: 29},
+				{MessageId: "unsafeReturn", Message: "Unsafe return of a value of type `any`.", Line: 9, Column: 34},
+			},
+		},
+		{
+			// Context-sensitive parameter default widening inside
 			// contextual containers must still report unsafeReturn on `m[x]`.
 			Code: `
 declare const m: { 1: string };
@@ -986,12 +1062,22 @@ export const inArrayAsync: Array<(x: 1) => Promise<Set<string>>> = [
 func TestNoUnsafeReturnAndAssignmentCombinedContextSensitiveParity(t *testing.T) {
 	t.Parallel()
 
-	// Bug 1 cross-rule parity: when both no-unsafe-return and no-unsafe-assignment
-	// run together, an early `return new Set<string>()` / `return /abc/` /
-	// `return new Set<any>()` inside a context-sensitive arrow in an array literal
-	// with `satisfies` must still prime parameter contextual typing so `const v = x`
-	// reports `` `any` `` (not `error typed`).
+	// Each rule must see contextually typed parameters even when the other
+	// rule can skip checking the assignment receiver or the return type.
 	const code = `
+declare const values: { 1: string; [n: number]: any };
+declare function configure(cb: (x: 1) => string): { pattern: RegExp };
+configure((x = 2) => values[x]).pattern = /ok/;
+
+declare const key: unique symbol;
+declare const lookup: { [key]: any; [s: symbol]: string };
+const obj: { read(k: typeof key): string } = {
+  read(k) {
+    const value = lookup[k];
+    return lookup[k];
+  },
+};
+
 declare const cond: boolean;
 export default [
   ({ x }) => {
@@ -1061,15 +1147,18 @@ export default [
 	if err != nil {
 		t.Fatalf("PrepareLintPlan: %v", err)
 	}
-	var assignDiags []rule.RuleDiagnostic
+	var assignDiags, returnDiags []rule.RuleDiagnostic
 	_, err = linter.RunLinter(linter.RunLinterOptions{
 		SingleThreaded: true,
 		LintPlan:       plan,
 		Consumer: rule.DiagnosticConsumer{
 			Demand: rule.EditDemandNone,
 			Report: func(d rule.RuleDiagnostic) {
-				if d.RuleName == no_unsafe_assignment.NoUnsafeAssignmentRule.Name {
+				switch d.RuleName {
+				case no_unsafe_assignment.NoUnsafeAssignmentRule.Name:
 					assignDiags = append(assignDiags, d)
+				case NoUnsafeReturnRule.Name:
+					returnDiags = append(returnDiags, d)
 				}
 			},
 		},
@@ -1077,8 +1166,17 @@ export default [
 	if err != nil {
 		t.Fatalf("RunLinter: %v", err)
 	}
-	if len(assignDiags) != 3 {
-		t.Fatalf("expected 3 no-unsafe-assignment diagnostics, got %d: %#v", len(assignDiags), assignDiags)
+	if len(returnDiags) != 2 {
+		t.Fatalf("expected 2 no-unsafe-return diagnostics, got %d: %#v", len(returnDiags), returnDiags)
+	}
+	for i, want := range []string{"values[x]", "return lookup[k];"} {
+		d := returnDiags[i]
+		if d.Message.Id != "unsafeReturn" || code[d.Range.Pos():d.Range.End()] != want {
+			t.Errorf("expected unsafe return on %q, got %#v", want, d)
+		}
+	}
+	if len(assignDiags) != 4 {
+		t.Fatalf("expected 4 no-unsafe-assignment diagnostics, got %d: %#v", len(assignDiags), assignDiags)
 	}
 	for i, d := range assignDiags {
 		if d.Message.Description != "Unsafe assignment of an `any` value." {
