@@ -2,6 +2,7 @@ package no_useless_assignment
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -4060,9 +4061,8 @@ export function run(work: any, recover: any, release: any, record: any, first: a
 	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &NoUselessAssignmentRule, valid, invalid)
 }
 
-// TestNoUselessAssignmentFastPathSoundness locks in correctness across all
-// edge cases exercised by the single-write liveness fast path, direct lexical
-// scope shortcut, and targeted in-root reference collection.
+// Check straight-line liveness and reference collection across control-flow
+// and lexical scope boundaries.
 func TestNoUselessAssignmentFastPathSoundness(t *testing.T) {
 	valid := []rule_tester.ValidTestCase{
 		// Unreachable single-write declarations are never reported.
@@ -4075,7 +4075,7 @@ func TestNoUselessAssignmentFastPathSoundness(t *testing.T) {
 		// `eval(...)` behavior matches ESLint.
 		{Code: `function f() { const x = 1; eval("console.log(x)"); }`},
 		{Code: `function f() { const expr = "1 + 1"; return eval(expr); }`},
-		// `try`/`catch`/`finally` valid shapes and `walkIsolated` mark preservation.
+		// `try`/`catch`/`finally` valid shapes and restoration of the enclosing path.
 		{Code: `function f(work: () => void) { const x = 1; try { work(); return 0; } catch { console.log(x); } }`},
 		{Code: `function f() { const x = 1; try { return; } finally { console.log(x); } }`},
 		{Code: `function f() { try { const x = 1; return; console.log(x); } catch {} }`},
@@ -4115,6 +4115,8 @@ func TestNoUselessAssignmentFastPathSoundness(t *testing.T) {
 		{Code: `function f(xs: number[][], use: (v: number) => void) { const x = 1; for (const [a = x] of xs) { use(a); } }`},
 		{Code: `function f(obj: Record<string, string>, use: (v: string) => void) { const x = "a"; for (const [a = x] in obj) { use(a); } }`},
 		{Code: `function f(xs: number[], use: (v: number) => void) { let x = 1; for (x of xs) { use(x); } }`},
+		// A write in a case test can belong to an empty clause.
+		{Code: `function f(k: number) { let x: number; switch (k) { case (x = 1): case 2: return x; } }`},
 		// `switch` fallthrough and `break`.
 		{Code: `function f(k: number) { switch (k) { case 1: var x = 1; case 2: console.log(x); break; } }`},
 		{Code: `function f(k: number) { const x = 1; switch (k) { case 1: break; default: return; } console.log(x); }`},
@@ -4142,9 +4144,11 @@ function f(mk: () => any) {
   const fn = () => <div />;
   return fn;
 }`, Tsx: true},
+		// Each compound assignment reads its target before writing it.
+		{Code: `function f(n: number) { let y = 1; y += n; y *= y; return y; }`},
 		// Single-write assignment statement.
 		{Code: `function f() { let x: number; x = 1; return x; }`},
-		// More than 8 simultaneously active variables (triggers activeMap promotion + shadowing).
+		// Shadow one of several simultaneously active bindings.
 		{Code: `function f() {
   const v0 = 0;
   const v1 = 1;
@@ -4162,7 +4166,7 @@ function f(mk: () => any) {
   }
   return v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7 + v8 + v9;
 }`},
-		// Parameter reassigned once and read in body (directScope on function root).
+		// Parameter reassigned once and read in the function body.
 		{Code: `function f(x: number) { x = 1; return x; }`},
 		// Export default reads local single-write binding.
 		{Code: `const value = 42; export default value;`},
@@ -4179,6 +4183,88 @@ function f(mk: () => any) {
 	}
 
 	invalid := []rule_tester.InvalidTestCase{
+		// Multiple reads of one value do not prove the next write live.
+		{
+			Code: `function f() {
+  let x = 1;
+  console.log(x, x);
+  x = 2;
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 4, Column: 3}},
+		},
+		// Keep the entire binding for CFG if the compound write is overwritten.
+		{
+			Code: `function f(n: number) {
+  let x = 1;
+  x += n;
+  x = 2;
+  return x;
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 3, Column: 3}},
+		},
+		// An assignment inside an expression must not be skipped when
+		// pairing a later read with its reaching write.
+		{
+			Code: `function f() {
+  let x = 1;
+  console.log(x = 2, x);
+  x = 3;
+  return x;
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 2, Column: 7}},
+		},
+		// The module scan must keep each y separate, including a captured y.
+		{
+			Code: `let result = 0;
+result++;
+console.log(result);
+export function first() {
+  let y = 1;
+  y = 2;
+  return y;
+}
+export function captured() {
+  let y = 1;
+  y = 2;
+  return () => y;
+}
+export function last() {
+  let y = 1;
+  console.log(y);
+  y = 2;
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unnecessaryAssignment", Line: 5, Column: 7},
+				{MessageId: "unnecessaryAssignment", Line: 17, Column: 3},
+			},
+		},
+		// A nested unreachable handler cannot consume an outer write. After
+		// it, the rest of the enclosing handler can still read its locals.
+		{
+			Code: `function f(flag: boolean) {
+  try { throw 1; } catch {
+    const dead = 1;
+    const live = 2;
+    if (flag) {
+      try { return; } catch {
+        const local = 3;
+        console.log(dead, local);
+      }
+    }
+    console.log(live);
+  }
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 3, Column: 11}},
+		},
+		// Destructuring evaluates the RHS before a computed key, even
+		// though the AST visits the key first.
+		{
+			Code: `function f(obj, dest) {
+  const key = "x";
+  ({ [key]: dest } = (class { static { throw 1; } }, obj));
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 2, Column: 9}},
+		},
 		// Unreachable read after `return` / exhaustive `if` / static-block throw.
 		{
 			Code:   `function f() { const x = 1; return; console.log(x); }`,
@@ -4208,7 +4294,7 @@ function f(mk: () => any) {
 			Code:   `function f() { const x = 1; return; eval("x"); console.log(x); }`,
 			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 1, Column: 22}},
 		},
-		// `try`/`catch`/`finally` dead cases and `walkIsolated` on `finally`.
+		// `try`/`catch`/`finally` dead writes and isolated handlers.
 		{
 			Code:   `function f() { const x = 1; try { return 0; } catch { console.log(x); } }`,
 			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 1, Column: 22}},
@@ -4404,7 +4490,7 @@ function f(mk: () => any) {
 }`,
 			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 2, Column: 9}},
 		},
-		// Binder-flow parity when Phase 1 reduces variableCount to 1 before always-truthy literal loops.
+		// Binder-flow parity when only one variable needs CFG analysis before always-truthy literal loops.
 		{
 			Code:   `function f() { const live = 1; console.log(live); let x = 1; while (1) {} console.log(x); }`,
 			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 1, Column: 55}},
@@ -4645,4 +4731,47 @@ func BenchmarkNoUselessAssignmentTypicalTSXCold(b *testing.B) {
 
 func BenchmarkNoUselessAssignmentMixedMutableCold(b *testing.B) {
 	runNoUselessAssignmentBenchmark(b, "/mixed.ts", buildMixedMutableModule(25), core.ScriptKindTS, false)
+}
+
+func BenchmarkNoUselessAssignmentSharedLocals(b *testing.B) {
+	for _, tt := range []struct{ name, statement string }{
+		{"StraightLine", "y += x;"},
+		{"Branch", "if (x) y += x;"},
+	} {
+		for _, count := range []int{1000, 4000, 8000} {
+			b.Run(tt.name+"/"+strconv.Itoa(count), func(b *testing.B) {
+				var source strings.Builder
+				// A mutable top-level binding keeps the whole module in the read scan.
+				// The conditional update also keeps each local in that scan.
+				source.WriteString("let result = 0;\n")
+				for i := range count {
+					fmt.Fprintf(&source, "export function f%d(x: number) { let y = 1; %s return y; }\n", i, tt.statement)
+				}
+				source.WriteString("result++; console.log(result);")
+				runNoUselessAssignmentBenchmark(b, "/locals.ts", source.String(), core.ScriptKindTS, false)
+			})
+		}
+	}
+}
+
+func BenchmarkNoUselessAssignmentIsolatedHandlers(b *testing.B) {
+	for _, count := range []int{200, 400, 800} {
+		b.Run(strconv.Itoa(count), func(b *testing.B) {
+			var source strings.Builder
+			source.WriteString("export function run(users, stop) {\n")
+			for i := range count {
+				fmt.Fprintf(&source, `{
+  const { secret: ignored, ...payload } = users[%d];
+  emit(payload);
+  if (stop[%d]) {
+    try { return close(); }
+    catch { const e = lastError(); log(e); }
+  }
+}
+`, i, i)
+			}
+			source.WriteString("}")
+			runNoUselessAssignmentBenchmark(b, "/handlers.ts", source.String(), core.ScriptKindTS, false)
+		})
+	}
 }
