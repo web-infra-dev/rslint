@@ -2,6 +2,7 @@ package no_useless_assignment
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -9,6 +10,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/binder"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
@@ -4057,4 +4059,748 @@ export function run(work: any, recover: any, release: any, record: any, first: a
 	}
 
 	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &NoUselessAssignmentRule, valid, invalid)
+}
+
+// Check straight-line liveness and reference collection across control-flow
+// and lexical scope boundaries.
+func TestNoUselessAssignmentFastPathSoundness(t *testing.T) {
+	valid := []rule_tester.ValidTestCase{
+		// Unreachable single-write declarations are never reported.
+		{Code: `function f() { return; const x = 1; console.log(x); }`},
+		{Code: `function f() { return; const x = 1; return; console.log(x); }`},
+		{Code: `function f(c: boolean) { const x = 1; if (c) { return; } console.log(x); }`},
+		// `with (obj)` falls back conservatively to CFG.
+		{Code: `function f(obj: any) { const x = 1; with (obj) { console.log(x); } }`},
+		{Code: `function f(obj: any) { const x = obj; with (x) { console.log(1); } }`},
+		// `eval(...)` behavior matches ESLint.
+		{Code: `function f() { const x = 1; eval("console.log(x)"); }`},
+		{Code: `function f() { const expr = "1 + 1"; return eval(expr); }`},
+		// `try`/`catch`/`finally` valid shapes and restoration of the enclosing path.
+		{Code: `function f(work: () => void) { const x = 1; try { work(); return 0; } catch { console.log(x); } }`},
+		{Code: `function f() { const x = 1; try { return; } finally { console.log(x); } }`},
+		{Code: `function f() { try { const x = 1; return; console.log(x); } catch {} }`},
+		{Code: `function f(cond: boolean, use: (v: number) => void) {
+  const a = 1;
+  const c = 2;
+  if (cond) {
+    try {
+      use(a);
+      return;
+    } catch {
+      const b = 2;
+      use(b);
+    }
+  }
+  use(c);
+}`},
+		{Code: `function f(cond: boolean, use: (v: number) => void) {
+  const a = 1;
+  const c = 2;
+  if (cond) {
+    try {
+      use(a);
+      return;
+    } finally {
+      const b = 2;
+      use(b);
+    }
+  }
+  use(c);
+}`},
+		// Loops with `break`/`continue` and destructuring defaults.
+		{Code: `function f(c: boolean, use: (v: number) => void) { for (const x = 1; ; use(x)) { if (c) continue; return; } }`},
+		{Code: `function f() { for (var x = 1; true; ) { break; } console.log(x); }`},
+		{Code: `function f(c: boolean) { while (true) { if (c) { var x = 1; break; } } console.log(x); }`},
+		{Code: `function f(c: boolean, check: (v: number) => boolean) { let x = 1; do { if (c) continue; return; } while (check(x)); }`},
+		{Code: `function f(xs: number[][], use: (v: number) => void) { const x = 1; for (const [a = x] of xs) { use(a); } }`},
+		{Code: `function f(obj: Record<string, string>, use: (v: string) => void) { const x = "a"; for (const [a = x] in obj) { use(a); } }`},
+		{Code: `function f(xs: number[], use: (v: number) => void) { let x = 1; for (x of xs) { use(x); } }`},
+		// A write in a case test can belong to an empty clause.
+		{Code: `function f(k: number) { let x: number; switch (k) { case (x = 1): case 2: return x; } }`},
+		// `switch` fallthrough and `break`.
+		{Code: `function f(k: number) { switch (k) { case 1: var x = 1; case 2: console.log(x); break; } }`},
+		{Code: `function f(k: number) { const x = 1; switch (k) { case 1: break; default: return; } console.log(x); }`},
+		{Code: `function f(k: number) { const x = 1; switch (k) { case x: { const x = 2; console.log(x); break; } } }`},
+		// Multi-declarator and destructuring order.
+		{Code: `function f() { const a = 1, b = a; return b; }`},
+		{Code: `function f(o: { a: number; b?: number }) { const { a, b = a } = o; return b; }`},
+		{Code: `function f(o: number[]) { const [a, b = a] = o; return b; }`},
+		{Code: `function f(items) { const [, { id: key, ...data }] = items; return [key, data]; }`},
+		// A default can be skipped, leaving a path to the return.
+		{Code: `function f(obj) { const { a, b = class { static { throw 1; } } } = obj; return a; }`},
+		// Closures, nested functions, async, generators, class static blocks.
+		{Code: `const HELPER = 42; export function run() { return HELPER; }`},
+		{Code: `function f() { const a = 1; const fn = () => a; return fn; }`},
+		{Code: `function f() { let a = 1; const fn = () => a; a = 2; return fn; }`},
+		{Code: `async function f(get: () => Promise<number>) { const a = await get(); const b = a + 1; return b; }`},
+		{Code: `function* g() { const a = yield 1; yield a; }`},
+		{Code: `class C { static { const a = 1; console.log(a); } }`},
+		// Classic JSX factory single-write and closure-captured reads.
+		{Code: `/** @jsx h */
+function f(mk: () => any) {
+  const h = mk();
+  return <div />;
+}`, Tsx: true},
+		{Code: `/** @jsx h */
+function f(mk: () => any) {
+  const h = mk();
+  const fn = () => <div />;
+  return fn;
+}`, Tsx: true},
+		// Each compound assignment reads its target before writing it.
+		{Code: `function f(n: number) { let y = 1; y += n; y *= y; return y; }`},
+		// Single-write assignment statement.
+		{Code: `function f() { let x: number; x = 1; return x; }`},
+		// Shadow one of several simultaneously active bindings.
+		{Code: `function f() {
+  const v0 = 0;
+  const v1 = 1;
+  const v2 = 2;
+  const v3 = 3;
+  const v4 = 4;
+  const v5 = 5;
+  const v6 = 6;
+  const v7 = 7;
+  const v8 = 8;
+  const v9 = 9;
+  {
+    const v0 = 100;
+    console.log(v0);
+  }
+  return v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7 + v8 + v9;
+}`},
+		// Parameter reassigned once and read in the function body.
+		{Code: `function f(x: number) { x = 1; return x; }`},
+		// Export default reads local single-write binding.
+		{Code: `const value = 42; export default value;`},
+		// Always-truthy literal loop with `break` keeps earlier write live.
+		{Code: `function f() { const live = 1; console.log(live); let x = 1; while (1) { break; } console.log(x); }`},
+		// Automatic JSX spread + `key` falls back cleanly to CFG when no prop aborts.
+		{
+			Code:     `function App(p: Record<string, unknown>) { const x = 1; return <div {...p} key={1} after={x} />; }`,
+			Tsx:      true,
+			TSConfig: "tsconfig.react-jsx.json",
+		},
+		// Unreachable catch-body local after aborting catch destructuring key is not reported.
+		{Code: `function f() { try {} catch ({ [class { static { throw new Error(); } } as any]: e }: any) { const y = 2; void e; console.log(y); } }`},
+	}
+
+	invalid := []rule_tester.InvalidTestCase{
+		// Multiple reads of one value do not prove the next write live.
+		{
+			Code: `function f() {
+  let x = 1;
+  console.log(x, x);
+  x = 2;
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 4, Column: 3}},
+		},
+		// Keep the entire binding for CFG if the compound write is overwritten.
+		{
+			Code: `function f(n: number) {
+  let x = 1;
+  x += n;
+  x = 2;
+  return x;
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 3, Column: 3}},
+		},
+		// An assignment inside an expression must not be skipped when
+		// pairing a later read with its reaching write.
+		{
+			Code: `function f() {
+  let x = 1;
+  console.log(x = 2, x);
+  x = 3;
+  return x;
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 2, Column: 7}},
+		},
+		// The module scan must keep each y separate, including a captured y.
+		{
+			Code: `let result = 0;
+result++;
+console.log(result);
+export function first() {
+  let y = 1;
+  y = 2;
+  return y;
+}
+export function captured() {
+  let y = 1;
+  y = 2;
+  return () => y;
+}
+export function last() {
+  let y = 1;
+  console.log(y);
+  y = 2;
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unnecessaryAssignment", Line: 5, Column: 7},
+				{MessageId: "unnecessaryAssignment", Line: 17, Column: 3},
+			},
+		},
+		// A nested unreachable handler cannot consume an outer write. After
+		// it, the rest of the enclosing handler can still read its locals.
+		{
+			Code: `function f(flag: boolean) {
+  try { throw 1; } catch {
+    const dead = 1;
+    const live = 2;
+    if (flag) {
+      try { return; } catch {
+        const local = 3;
+        console.log(dead, local);
+      }
+    }
+    console.log(live);
+  }
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 3, Column: 11}},
+		},
+		// Destructuring evaluates the RHS before a computed key, even
+		// though the AST visits the key first.
+		{
+			Code: `function f(obj, dest) {
+  const key = "x";
+  ({ [key]: dest } = (class { static { throw 1; } }, obj));
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 2, Column: 9}},
+		},
+		// The first binding is written before the next key throws, even
+		// when the declaration is the first statement in its block.
+		{
+			Code: `function f(obj) {
+  const { a, [class { static { throw 1; } }.name]: b } = obj;
+  return a;
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 2, Column: 11}},
+		},
+		// The first key reads a, the second throws after b and before c.
+		{
+			Code: `function f(obj) {
+  const { a, [a]: b, [class { static { throw 1; } }.name]: c } = obj;
+  return a + b + c;
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 2, Column: 19}},
+		},
+		// The RHS consumes the preceding write before the nested key runs.
+		{
+			Code: `function f(obj) {
+  const source = obj;
+  const [a, , { [class { static { throw 1; } }.name]: b }] = source;
+  return a + b;
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 3, Column: 10}},
+		},
+		// Unreachable read after `return` / exhaustive `if` / static-block throw.
+		{
+			Code:   `function f() { const x = 1; return; console.log(x); }`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 1, Column: 22}},
+		},
+		{
+			Code:   `function f(c: boolean) { const x = 1; if (c) { return; } else { return; } console.log(x); }`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 1, Column: 32}},
+		},
+		{
+			Code:   `function f() { const x = 1; const C = class { static { throw new Error(); } }; void C; console.log(x); }`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 1, Column: 22}},
+		},
+		{
+			Code: `function f(obj: any) { const x = 1; const { a, [(class { static { throw new Error(); } }, "k")]: b } = obj; void a; void b; console.log(x); }`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unnecessaryAssignment", Line: 1, Column: 30},
+				{MessageId: "unnecessaryAssignment", Line: 1, Column: 45},
+			},
+		},
+		// `with (obj)` and `eval(...)` with dead single-write before `return`.
+		{
+			Code:   `function f(obj: any) { const x = 1; return; with (obj) { console.log(x); } }`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 1, Column: 30}},
+		},
+		{
+			Code:   `function f() { const x = 1; return; eval("x"); console.log(x); }`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 1, Column: 22}},
+		},
+		// `try`/`catch`/`finally` dead writes and isolated handlers.
+		{
+			Code:   `function f() { const x = 1; try { return 0; } catch { console.log(x); } }`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 1, Column: 22}},
+		},
+		{
+			Code:   `function f(work: () => void) { const x = 1; try { work(); } catch { return; } finally { return; } console.log(x); }`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 1, Column: 38}},
+		},
+		{
+			Code: `function f(cond: boolean, use: (v: number) => void) {
+  const a = 1;
+  const c = 2;
+  if (cond) {
+    try {
+      use(a);
+      return;
+    } finally {
+      const b = 2;
+      use(b);
+    }
+  }
+  return;
+  use(c);
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 3, Column: 9}},
+		},
+		// Loops with unreachable incrementor / infinite loop / `break`.
+		{
+			Code:   `function f(use: (v: number) => void) { for (const x = 1; ; use(x)) { return; } }`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 1, Column: 51}},
+		},
+		{
+			Code:   `function f() { for (var x = 1; true; ) { return; } console.log(x); }`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 1, Column: 25}},
+		},
+		{
+			Code:   `function f(c: boolean) { let x: number; for (let i = 0; i < 10; i++) { if (c) { x = 1; break; } console.log(x); } }`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 1, Column: 81}},
+		},
+		{
+			Code:   `function f() { let x = 1; do { return; } while (false); console.log(x); }`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 1, Column: 20}},
+		},
+		{
+			Code:   `function f() { let x = 1; while (true) {} console.log(x); }`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 1, Column: 20}},
+		},
+		// `switch` without fallthrough, exhaustive `default`, and `CaseBlock` shadowing.
+		{
+			Code:   `function f(k: number) { switch (k) { case 1: var x = 1; break; case 2: console.log(x); break; } }`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 1, Column: 50}},
+		},
+		{
+			Code:   `function f(k: number) { const x = 1; switch (k) { case 1: return; default: return; } console.log(x); }`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 1, Column: 31}},
+		},
+		{
+			Code: `function f(k: number) {
+  const x = 1;
+  switch (k) {
+    case x:
+      const x = 2;
+      console.log(x);
+      break;
+  }
+  return;
+  console.log(x);
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 2, Column: 9}},
+		},
+		// Destructuring / multi-declarator reads before writes.
+		{
+			Code:   `function f() { let a = b, b = 1; return a; }`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 1, Column: 27}},
+		},
+		{
+			Code:   `function f(o: any) { const { a = b, b } = o; return a; }`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 1, Column: 37}},
+		},
+		{
+			Code:   `function f(o: any) { const { a = a } = o; }`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 1, Column: 30}},
+		},
+		{
+			Code:   `function f(o: any) { const [a = b, b] = o; return a; }`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 1, Column: 36}},
+		},
+		// Write-only closure does NOT untrack; async / generator / static block dead writes.
+		{
+			Code:   `function f(use: (v: number) => void) { let a = 1; const fn = () => { a = 2; }; use(a); a = 3; return fn; }`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 1, Column: 88}},
+		},
+		{
+			Code:   `async function f(get: () => Promise<number>) { const a = await get(); return; return a; }`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 1, Column: 54}},
+		},
+		{
+			Code:   `function* g() { const a = yield 1; return; yield a; }`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 1, Column: 23}},
+		},
+		{
+			Code:   `class C { static { const a = 1; throw new Error(); console.log(a); } }`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 1, Column: 26}},
+		},
+		// Classic JSX dead write and automatic JSX `key` reordering after throwing prop.
+		{
+			Code: `/** @jsx h */
+function f(mk: () => any) {
+  const h = mk();
+  return null;
+  return <div />;
+}`,
+			Tsx:    true,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 3, Column: 9}},
+		},
+		{
+			Code: `function App() {
+  const x = 1;
+  return <div key={x} prop={class { static { throw new Error(); } }} />;
+}`,
+			Tsx:      true,
+			TSConfig: "tsconfig.react-jsx.json",
+			Errors:   []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 2, Column: 9}},
+		},
+		// `var` hoisting, disjoint `if`/`else`, shadowing, TDZ, and self-reading initializers.
+		{
+			Code:   `function f(c: boolean) { if (c) { var x = 1; } else { console.log(x); } }`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 1, Column: 39}},
+		},
+		{
+			Code:   `function f(c: boolean) { if (c) { var x = 1; return; } console.log(x); }`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 1, Column: 39}},
+		},
+		{
+			Code:   `function f() { console.log(x); var x = 1; }`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 1, Column: 36}},
+		},
+		{
+			Code:   `function f() { const x = 1; { const x = 2; console.log(x); } return; console.log(x); }`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 1, Column: 22}},
+		},
+		{
+			Code:   `function f() { const x = 1; { console.log(x); const x = 2; } return; console.log(x); }`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 1, Column: 22}, {MessageId: "unnecessaryAssignment", Line: 1, Column: 53}},
+		},
+		{
+			Code:   `function f() { var x = 1; { let x = 2; console.log(x); } return; console.log(x); }`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 1, Column: 20}},
+		},
+		{
+			Code:   `function f(g: (v: any) => any) { let x = g(x); }`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 1, Column: 38}},
+		},
+		{
+			Code:   `function f(a = x) { const x = 1; return; console.log(x); }`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 1, Column: 27}},
+		},
+		{
+			Code:   `function f() { let x: number; console.log(x); x = 1; }`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 1, Column: 47}},
+		},
+		{
+			Code:   `function f() { let x: number; x = x + 1; }`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 1, Column: 31}},
+		},
+		// Shadowing in `for-of` RHS and `catch` binding default must not mark outer `x` live.
+		{
+			Code:   `function f() { const x = [1]; for (const x of x) { console.log(x); } return; console.log(x); }`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 1, Column: 22}},
+		},
+		{
+			Code:   `function f() { const x = 1; try {} catch ({ a = x, x }) { console.log(a, x); } return; console.log(x); }`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 1, Column: 22}},
+		},
+		// More than 8 simultaneously active variables where one is shadowed and outer is dead.
+		{
+			Code: `function f() {
+  const v0 = 0;
+  const v1 = 1;
+  const v2 = 2;
+  const v3 = 3;
+  const v4 = 4;
+  const v5 = 5;
+  const v6 = 6;
+  const v7 = 7;
+  const v8 = 8;
+  {
+    const v0 = 100;
+    console.log(v0);
+  }
+  return v1 + v2 + v3 + v4 + v5 + v6 + v7 + v8;
+  console.log(v0);
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 2, Column: 9}},
+		},
+		// Binder-flow parity when only one variable needs CFG analysis before always-truthy literal loops.
+		{
+			Code:   `function f() { const live = 1; console.log(live); let x = 1; while (1) {} console.log(x); }`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 1, Column: 55}},
+		},
+		{
+			Code:   `function f() { const live = 1; console.log(live); let x = 1; while ("x") {} console.log(x); }`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 1, Column: 55}},
+		},
+		{
+			Code:   `function f() { const live = 1; console.log(live); let x = 1; while (/a/) {} console.log(x); }`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 1, Column: 55}},
+		},
+		{
+			Code:   `function f() { const live = 1; console.log(live); let x = 1; while (1n) {} console.log(x); }`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 1, Column: 55}},
+		},
+		{
+			Code:   `function f() { const live = 1; console.log(live); let x = 1; do {} while (1); console.log(x); }`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 1, Column: 55}},
+		},
+		{
+			Code: `function f() { const live = 1; console.log(live); let x = 0; x = 1; while (1) {} console.log(x); }`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unnecessaryAssignment", Line: 1, Column: 55},
+				{MessageId: "unnecessaryAssignment", Line: 1, Column: 62},
+			},
+		},
+		{
+			Code: `function f() { const live = 1; console.log(live); let x = 0; x = 1; do {} while (1); console.log(x); }`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unnecessaryAssignment", Line: 1, Column: 55},
+				{MessageId: "unnecessaryAssignment", Line: 1, Column: 62},
+			},
+		},
+		// Automatic JSX `key` + spread / duplicate `key` bail-outs.
+		{
+			Code:     `function App(p: Record<string, unknown>) { const x = 1; return <div {...p} key={class { static { throw new Error(); } }} after={x} />; }`,
+			Tsx:      true,
+			TSConfig: "tsconfig.react-jsx.json",
+			Errors:   []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 1, Column: 50}},
+		},
+		{
+			Code:     `function App() { const x = 1; return <div {...{}} key={x} prop={class { static { throw new Error(); } }} key={2} />; }`,
+			Tsx:      true,
+			TSConfig: "tsconfig.react-jsx.json",
+			Errors:   []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 1, Column: 24}},
+		},
+		{
+			Code:     `function App() { const x = 1; return <div key={x} prop={class { static { throw new Error(); } }} key={2} />; }`,
+			Tsx:      true,
+			TSConfig: "tsconfig.react-jsx.json",
+			Errors:   []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 1, Column: 24}},
+		},
+		{
+			Code:     `function App() { const x = 1; return <div {...{}} key={x} prop={class { static { throw new Error(); } }} />; }`,
+			Tsx:      true,
+			TSConfig: "tsconfig.react-jsx.json",
+			Errors:   []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 1, Column: 24}},
+		},
+		// Catch destructuring computed key that aborts prevents catch body from marking outer writes live.
+		{
+			Code:   `function f() { const x = 1; try {} catch ({ [class { static { throw new Error(); } } as any]: e }: any) { void e; console.log(x); } }`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 1, Column: 22}},
+		},
+		// Class method/constructor/setter parameter decorators aborting before subsequent read.
+		{
+			Code:   `function f(dec: any) { const x = 1; class C { m(@dec(class { static { throw new Error(); } }) p: any) { void p; } } void C; console.log(x); }`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 1, Column: 30}},
+		},
+		{
+			Code:   `function f(dec: any) { const x = 1; class C { constructor(@dec(class { static { throw new Error(); } }) p: any) { void p; } } void C; console.log(x); }`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 1, Column: 30}},
+		},
+		{
+			Code:   `function f(dec: any) { const x = 1; class C { @dec set s(@dec(class { static { throw new Error(); } }) p: any) { void p; } } void C; console.log(x); }`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 1, Column: 30}},
+		},
+		{
+			TSConfig: "tsconfig.strict-null-checks-only.json",
+			Code:     `function f(dec: any) { const x = 1; class C { set s(@dec(class { static { throw new Error(); } }) p: any) { void p; } } void C; console.log(x); }`,
+			Errors:   []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 1, Column: 30}},
+		},
+		// Object-literal method/setter parameter decorators aborting before subsequent property read.
+		{
+			Code:   `function f(dec: any) { const x = 1; const o = { m(@dec(class { static { throw new Error(); } }) p: any) { void p; }, y: x }; return o; }`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 1, Column: 30}},
+		},
+		{
+			Code:   `function f(dec: any) { const x = 1; const o = { set s(@dec(class { static { throw new Error(); } }) p: any) { void p; }, y: x }; return o; }`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 1, Column: 30}},
+		},
+	}
+
+	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &NoUselessAssignmentRule, valid, invalid)
+}
+
+func runNoUselessAssignmentBenchmark(b *testing.B, fileName, source string, scriptKind core.ScriptKind, warmRefs bool) {
+	b.Helper()
+	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: tspath.RootedFilePath(fileName), PathKey: tspath.PathKey(fileName)}, source, scriptKind)
+	binder.BindSourceFile(sf)
+	_, init, _ := ruleruntime.ResolveLanguageDefaults(fileName, rule.LanguageOptions{})
+	comments := ruleruntime.NewCommentStore(sf)
+	disableMgr := ruleruntime.NewDisableManager(sf, comments)
+	compilerOpts := &core.CompilerOptions{Jsx: core.JsxEmitReactJSX}
+
+	var walk func(rule.RuleListeners, *ast.Node)
+	walk = func(listeners rule.RuleListeners, node *ast.Node) {
+		if listener := listeners[node.Kind]; listener != nil {
+			listener(node)
+		}
+		node.ForEachChild(func(child *ast.Node) bool {
+			walk(listeners, child)
+			return false
+		})
+		if listener := listeners[rule.ListenerOnExit(node.Kind)]; listener != nil {
+			listener(node)
+		}
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		refs := ruleruntime.NewRefStore(sf, compilerOpts, nil, init)
+		if warmRefs {
+			// Simulate another rule having already triggered RefStore candidate collection.
+			for _, stmt := range sf.Statements.Nodes {
+				if stmt.Kind == ast.KindFunctionDeclaration && stmt.Symbol() != nil {
+					_ = refs.References(stmt.Symbol())
+					break
+				}
+			}
+		}
+		ctx := rule.RuleContext{
+			SourceFile:     sf,
+			Refs:           refs,
+			DisableManager: disableMgr,
+		}
+		ctx = ctx.WithDiagnosticConsumer(NoUselessAssignmentRule.Name, rule.SeverityWarning, rule.DiagnosticConsumer{
+			Demand: rule.EditDemandNone,
+			Report: func(rule.RuleDiagnostic) {},
+		})
+		listeners := NoUselessAssignmentRule.Run(ctx, nil)
+		walk(listeners, sf.AsNode())
+	}
+}
+
+func buildTypicalTSModule(fnCount int) string {
+	var sb strings.Builder
+	sb.WriteString("const DEFAULT_LIMIT = 100;\n")
+	sb.WriteString("const DEFAULT_PREFIX = 'item:';\n")
+	for i := range fnCount {
+		fmt.Fprintf(&sb, `export function processItem%d(input: { id: string; values: number[]; flag?: boolean }) {
+  const { id, values, flag = false } = input;
+  const label = DEFAULT_PREFIX + id;
+  const count = values.length;
+  if (count === 0) {
+    const empty = label + ':empty';
+    return { label: empty, total: 0, capped: false };
+  }
+  const scaled = values.map((v) => v * 2);
+  const capped = count > DEFAULT_LIMIT;
+  const first = scaled[0];
+  const summary = flag ? label + ':' + first : label;
+  return { label: summary, total: count, capped };
+}
+`, i)
+	}
+	return sb.String()
+}
+
+func buildTypicalTSXComponents(compCount int) string {
+	var sb strings.Builder
+	sb.WriteString("declare function useState<T>(init: T): [T, (v: T) => void];\n")
+	sb.WriteString("declare function useMemo<T>(fn: () => T, deps: unknown[]): T;\n")
+	sb.WriteString("const BASE_CLASS = 'card';\n")
+	for i := range compCount {
+		fmt.Fprintf(&sb, `export function Card%d(props: { title: string; items: string[]; disabled?: boolean }) {
+  const { title, items, disabled = false } = props;
+  const [selected, setSelected] = useState(0);
+  const count = items.length;
+  const heading = title.trim();
+  const visible = useMemo(() => items.slice(0, 10), [items]);
+  const onSelect = (index: number) => {
+    setSelected(index);
+  };
+  if (disabled) {
+    return <div className={BASE_CLASS}>{heading}</div>;
+  }
+  return (
+    <section className={BASE_CLASS} data-count={count}>
+      <h2>{heading}</h2>
+      <button onClick={() => onSelect(selected + 1)}>{visible.length}</button>
+    </section>
+  );
+}
+`, i)
+	}
+	return sb.String()
+}
+
+func buildMixedMutableModule(fnCount int) string {
+	var sb strings.Builder
+	for i := range fnCount {
+		fmt.Fprintf(&sb, `export function compute%d(items: number[], mode: number) {
+  const count = items.length;
+  const half = count >> 1;
+  let total = 0;
+  for (let idx = 0; idx < count; idx++) {
+    const value = items[idx];
+    if (value > 0) {
+      total += value;
+    }
+  }
+  let status = 'ok';
+  if (mode === 1) {
+    status = 'fast';
+  } else if (mode === 2) {
+    status = 'slow';
+  }
+  return { total, half, status };
+}
+`, i)
+	}
+	return sb.String()
+}
+
+func BenchmarkNoUselessAssignmentTypicalTSCold(b *testing.B) {
+	runNoUselessAssignmentBenchmark(b, "/typical.ts", buildTypicalTSModule(30), core.ScriptKindTS, false)
+}
+
+func BenchmarkNoUselessAssignmentTypicalTSWarm(b *testing.B) {
+	runNoUselessAssignmentBenchmark(b, "/typical.ts", buildTypicalTSModule(30), core.ScriptKindTS, true)
+}
+
+func BenchmarkNoUselessAssignmentTypicalTSXCold(b *testing.B) {
+	runNoUselessAssignmentBenchmark(b, "/typical.tsx", buildTypicalTSXComponents(25), core.ScriptKindTSX, false)
+}
+
+func BenchmarkNoUselessAssignmentMixedMutableCold(b *testing.B) {
+	runNoUselessAssignmentBenchmark(b, "/mixed.ts", buildMixedMutableModule(25), core.ScriptKindTS, false)
+}
+
+func BenchmarkNoUselessAssignmentSharedLocals(b *testing.B) {
+	for _, tt := range []struct{ name, statement string }{
+		{"StraightLine", "y += x;"},
+		{"Branch", "if (x) y += x;"},
+	} {
+		for _, count := range []int{1000, 4000, 8000} {
+			b.Run(tt.name+"/"+strconv.Itoa(count), func(b *testing.B) {
+				var source strings.Builder
+				// A mutable top-level binding keeps the whole module in the read scan.
+				// The conditional update also keeps each local in that scan.
+				source.WriteString("let result = 0;\n")
+				for i := range count {
+					fmt.Fprintf(&source, "export function f%d(x: number) { let y = 1; %s return y; }\n", i, tt.statement)
+				}
+				source.WriteString("result++; console.log(result);")
+				runNoUselessAssignmentBenchmark(b, "/locals.ts", source.String(), core.ScriptKindTS, false)
+			})
+		}
+	}
+}
+
+func BenchmarkNoUselessAssignmentIsolatedHandlers(b *testing.B) {
+	for _, count := range []int{200, 400, 800} {
+		b.Run(strconv.Itoa(count), func(b *testing.B) {
+			var source strings.Builder
+			source.WriteString("export function run(users, stop) {\n")
+			for i := range count {
+				fmt.Fprintf(&source, `{
+  const { secret: ignored, ...payload } = users[%d];
+  emit(payload);
+  if (stop[%d]) {
+    try { return close(); }
+    catch { const e = lastError(); log(e); }
+  }
+}
+`, i, i)
+			}
+			source.WriteString("}")
+			runNoUselessAssignmentBenchmark(b, "/handlers.ts", source.String(), core.ScriptKindTS, false)
+		})
+	}
 }

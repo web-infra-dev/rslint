@@ -1356,3 +1356,70 @@ func TestDeadWritesSafeReadAndStaticInitializers(t *testing.T) {
 		}
 	})
 }
+
+func TestDeadWritesBinderAlwaysTruthyLoopParity(t *testing.T) {
+	cases := []struct {
+		name string
+		code string
+	}{
+		{
+			name: "while numeric truthy literal",
+			code: `function f() { let x = 1; while (1) {} console.log(x); }`,
+		},
+		{
+			name: "while string truthy literal",
+			code: `function f() { let x = 1; while ("x") {} console.log(x); }`,
+		},
+		{
+			name: "while regex truthy literal",
+			code: `function f() { let x = 1; while (/a/) {} console.log(x); }`,
+		},
+		{
+			name: "while bigint truthy literal",
+			code: `function f() { let x = 1; while (1n) {} console.log(x); }`,
+		},
+		{
+			name: "do-while numeric truthy literal",
+			code: `function f() { let x = 1; do {} while (1); console.log(x); }`,
+		},
+		{
+			name: "multi-write before while numeric truthy literal",
+			code: `function f() { let x = 0; x = 1; while (1) {} console.log(x); }`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sf := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/truthy_loop.ts", PathKey: "/truthy_loop.ts"}, tc.code, core.ScriptKindTS)
+			binder.BindSourceFile(sf)
+
+			var fnRoot *ast.Node
+			reads := make(map[*ast.Node]int)
+			var writes []VariableWrite
+			var walk func(*ast.Node)
+			walk = func(n *ast.Node) {
+				switch n.Kind {
+				case ast.KindFunctionDeclaration:
+					fnRoot = n
+				case ast.KindIdentifier:
+					if n.Text() == "x" {
+						switch n.Parent.Kind {
+						case ast.KindVariableDeclaration, ast.KindBinaryExpression:
+							writes = append(writes, VariableWrite{Node: n, Variable: 0})
+						default:
+							reads[n] = 0
+						}
+					}
+				}
+				n.ForEachChild(func(c *ast.Node) bool { walk(c); return false })
+			}
+			walk(sf.AsNode())
+
+			dead := DeadWrites(fnRoot, reads, writes, 1, nil)
+			cfgDead := deadWritesFromCFG(fnRoot, reads, writes, 1, false, nil)
+			if len(dead) != len(writes) || len(dead) != len(cfgDead) {
+				t.Fatalf("DeadWrites count = %d, CFG count = %d, want %d", len(dead), len(cfgDead), len(writes))
+			}
+		})
+	}
+}

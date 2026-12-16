@@ -4,6 +4,8 @@ import (
 	"slices"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/collections"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
 
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
@@ -28,18 +30,9 @@ var NoUselessAssignmentRule = rule.Rule{
 			return rule.RuleListeners{}
 		}
 
-		var byRoot map[*ast.Node][]rawAssignment
-		var rootOrder []*ast.Node
+		var collector assignments
 		collect := func(node *ast.Node) {
-			collectAssignmentNode(&ctx, node, func(raw rawAssignment) {
-				if byRoot == nil {
-					byRoot = make(map[*ast.Node][]rawAssignment)
-				}
-				if _, seen := byRoot[raw.root]; !seen {
-					rootOrder = append(rootOrder, raw.root)
-				}
-				byRoot[raw.root] = append(byRoot[raw.root], raw)
-			})
+			collectAssignmentNode(&ctx, node, &collector)
 		}
 
 		listeners := rule.RuleListeners{
@@ -55,41 +48,74 @@ var NoUselessAssignmentRule = rule.Rule{
 		lastTopLevelNode := statements.Nodes[len(statements.Nodes)-1]
 		listeners[rule.ListenerOnExit(lastTopLevelNode.Kind)] = func(node *ast.Node) {
 			if node == lastTopLevelNode {
-				reportAssignments(&ctx, byRoot, rootOrder)
+				reportAssignments(&ctx, &collector)
 			}
 		}
 		return listeners
 	},
 }
 
-// rawAssignment is one syntactic write found in the file before it is known
-// whether the variable it targets can be tracked.
-type rawAssignment struct {
-	identifier *ast.Node
-	root       *ast.Node
-	sym        *ast.Symbol
+// A symbol belongs to its declaration root, including when a static class
+// initializer writes to a binding in an enclosing function.
+type assignments struct {
+	states   core.Arena[assignedSymbol]
+	bySymbol map[*ast.Symbol]*assignedSymbol
+	topLevel bool
+	byRoot   collections.OrderedMap[*ast.Node, []*assignedSymbol]
+	blocks   collections.OrderedSet[*ast.Node]
 }
 
-func reportAssignments(
-	ctx *rule.RuleContext,
-	byRoot map[*ast.Node][]rawAssignment,
-	rootOrder []*ast.Node,
-) {
-	if len(rootOrder) == 0 {
+func (c *assignments) add(identifier, root *ast.Node, sym *ast.Symbol) {
+	if s := c.bySymbol[sym]; s != nil {
+		s.extraWrites = append(s.extraWrites, identifier)
+		return
+	}
+	if c.bySymbol == nil {
+		c.bySymbol = make(map[*ast.Symbol]*assignedSymbol)
+	}
+	s := c.states.New()
+	s.sym, s.root, s.firstWrite = sym, root, identifier
+	c.bySymbol[sym] = s
+	c.topLevel = c.topLevel || ast.IsSourceFile(root)
+	if block := ast.FindAncestor(identifier, (*ast.Node).CanHaveStatements); block != nil {
+		c.blocks.Add(block)
+	}
+}
+
+func reportAssignments(ctx *rule.RuleContext, collector *assignments) {
+	if len(collector.bySymbol) == 0 {
 		return
 	}
 	sourceFile := ctx.SourceFile
 	isModule := ast.IsExternalModule(sourceFile)
 	var exportedSymbols map[*ast.Symbol]bool
-	if isModule {
+	if isModule && collector.topLevel {
 		exportedSymbols = collectLocallyExportedSymbols(ctx)
 	}
+	walker := fastLivenessWalker{bySymbol: collector.bySymbol}
+	for block := range collector.blocks.Values() {
+		walker.run(block)
+	}
+	for sym, s := range collector.bySymbol {
+		if s.allWritesInTryBlock() || isExportedBinding(ctx, sym, s.root, isModule, exportedSymbols) {
+			delete(collector.bySymbol, sym)
+		}
+	}
+	if len(collector.bySymbol) == 0 {
+		return
+	}
+
 	jsx := scopeanalysis.ClassicJSXRuntimeWithReactSettings(*ctx)
-	jsxReads := collectClassicJSXFactoryReads(ctx, byRoot, isModule, exportedSymbols, jsx)
+	collector.collectClassicJSXFactoryReads(ctx, jsx)
+	collector.collectRemainingReads(ctx)
 
 	var reports []*ast.Node
-	for _, root := range rootOrder {
-		reports = append(reports, analyzeRoot(ctx, root, byRoot[root], isModule, exportedSymbols, jsxReads, jsx)...)
+	for root, symbols := range collector.byRoot.Entries() {
+		// A later closure capture can disqualify a previously recorded read.
+		remaining := slices.DeleteFunc(symbols, func(s *assignedSymbol) bool { return s.captured })
+		if len(remaining) != 0 {
+			reports = append(reports, analyzeRoot(ctx, root, remaining, jsx)...)
+		}
 	}
 
 	// ESLint verifies one code path at a time and its reports are ordered by
@@ -103,106 +129,80 @@ func reportAssignments(
 // collectAssignmentNode reports every variable write represented by node. The
 // shared linter traversal supplies each candidate node, including assignments
 // inside computed property names of assignment patterns.
-func collectAssignmentNode(ctx *rule.RuleContext, node *ast.Node, emit func(rawAssignment)) {
-	add := func(target *ast.Node) {
-		forEachTargetIdentifier(target, func(identifier *ast.Node) {
-			sym := symbolOfTarget(ctx, identifier)
-			if sym == nil {
-				return
-			}
-			root := syncDeclarationRoot(sym, identifier)
-			if root == nil {
-				return
-			}
-			emit(rawAssignment{identifier: identifier, root: root, sym: sym})
-		})
-	}
-
+func collectAssignmentNode(ctx *rule.RuleContext, node *ast.Node, collector *assignments) {
 	switch node.Kind {
 	case ast.KindVariableDeclaration:
-		if decl := node.AsVariableDeclaration(); decl.Initializer != nil {
-			add(decl.Name())
+		decl := node.AsVariableDeclaration()
+		if decl.Initializer == nil {
+			return
 		}
+		root := cfg.RootOf(node)
+		if root == nil {
+			return
+		}
+		// Every name in a destructuring declaration has the same root.
+		walkTargetIdentifiers(decl.Name(), nil, func(id *ast.Node) {
+			if sym := symbolOfTarget(ctx, id); sym != nil && len(sym.Declarations()) != 0 {
+				collector.add(id, root, sym)
+			}
+		})
+
 	case ast.KindBinaryExpression:
 		binary := node.AsBinaryExpression()
 		if ast.IsAssignmentOperator(binary.OperatorToken.Kind) {
-			add(binary.Left)
+			collectExpressionAssignment(ctx, binary.Left, collector)
 		}
 	case ast.KindPrefixUnaryExpression:
 		unary := node.AsPrefixUnaryExpression()
 		if unary.Operator == ast.KindPlusPlusToken || unary.Operator == ast.KindMinusMinusToken {
-			add(unary.Operand)
+			collectExpressionAssignment(ctx, unary.Operand, collector)
 		}
 	case ast.KindPostfixUnaryExpression:
-		add(node.AsPostfixUnaryExpression().Operand)
+		collectExpressionAssignment(ctx, node.AsPostfixUnaryExpression().Operand, collector)
 	}
 }
 
-// syncDeclarationRoot returns the declaration root of sym when node executes
-// synchronously within it (including inside static class initializers of
-// classes evaluated in that root). Keeping each variable anchored to its own
-// declaration root ensures static-block locals do not inherit an enclosing
-// loop or `try` block, while writes to outer variables inside static blocks
-// still analyze in the outer variable's root.
-func syncDeclarationRoot(sym *ast.Symbol, node *ast.Node) *ast.Node {
-	for _, decl := range sym.Declarations() {
-		name := decl.Name()
-		if name == nil {
-			continue
+func collectExpressionAssignment(ctx *rule.RuleContext, target *ast.Node, collector *assignments) {
+	walkTargetIdentifiers(target, nil, func(identifier *ast.Node) {
+		sym := symbolOfTarget(ctx, identifier)
+		if sym == nil {
+			return
 		}
-		declRoot := cfg.RootOf(name)
-		if declRoot != nil && cfg.RunsSynchronouslyIn(node, declRoot) {
-			return declRoot
-		}
-	}
-	return nil
-}
-
-// forEachTargetIdentifier yields every identifier an assignment target writes
-// to, mirroring ESLint's `extractIdentifiersFromPattern`. A target wrapped in
-// a TS assertion — `x as T`, `x!`, `x satisfies T`, `<T>x` — yields nothing:
-// upstream does not treat those wrappers as patterns, so such a write is
-// invisible to the rule.
-func forEachTargetIdentifier(node *ast.Node, cb func(*ast.Node)) {
-	node = ast.SkipParentheses(node)
-	if node == nil {
-		return
-	}
-	switch node.Kind {
-	case ast.KindIdentifier:
-		cb(node)
-
-	case ast.KindObjectBindingPattern, ast.KindArrayBindingPattern:
-		utils.CollectBindingNames(node, func(identifier *ast.Node, _ string) {
-			cb(identifier)
-		})
-
-	case ast.KindObjectLiteralExpression:
-		for _, property := range node.AsObjectLiteralExpression().Properties.Nodes {
-			switch property.Kind {
-			case ast.KindPropertyAssignment:
-				forEachTargetIdentifier(property.AsPropertyAssignment().Initializer, cb)
-			case ast.KindShorthandPropertyAssignment:
-				forEachTargetIdentifier(property.AsShorthandPropertyAssignment().Name(), cb)
-			case ast.KindSpreadAssignment:
-				forEachTargetIdentifier(property.AsSpreadAssignment().Expression, cb)
+		for _, decl := range sym.Declarations() {
+			if name := decl.Name(); name != nil {
+				root := cfg.RootOf(name)
+				if cfg.RunsSynchronouslyIn(identifier, root) {
+					collector.add(identifier, root, sym)
+					return
+				}
 			}
 		}
+	})
+}
 
-	case ast.KindArrayLiteralExpression:
-		for _, element := range node.AsArrayLiteralExpression().Elements.Nodes {
-			forEachTargetIdentifier(element, cb)
+// walkTargetIdentifiers uses the compiler's targets for both declarations and
+// assignments. Only parentheses are transparent here. As in ESLint, a target
+// wrapped in a TypeScript assertion is not a pattern.
+// If accept is supplied, stop before entering an unsupported element.
+func walkTargetIdentifiers(node *ast.Node, accept func(*ast.Node) bool, visit func(*ast.Node)) bool {
+	if node == nil {
+		return true // An omitted array binding has no target.
+	}
+	node = ast.SkipParentheses(node)
+	if ast.IsIdentifier(node) {
+		visit(node)
+		return true
+	}
+	for _, element := range ast.GetElementsOfBindingOrAssignmentPattern(node) {
+		if accept != nil && !accept(element) {
+			return false
 		}
-
-	case ast.KindSpreadElement:
-		forEachTargetIdentifier(node.AsSpreadElement().Expression, cb)
-
-	case ast.KindBinaryExpression:
-		binary := node.AsBinaryExpression()
-		if binary.OperatorToken.Kind == ast.KindEqualsToken {
-			forEachTargetIdentifier(binary.Left, cb)
+		target := ast.GetTargetOfBindingOrAssignmentElement(element)
+		if !walkTargetIdentifiers(target, accept, visit) {
+			return false
 		}
 	}
+	return true
 }
 
 // symbolOfTarget resolves the variable an assignment target names. Declaration
@@ -222,67 +222,23 @@ func symbolOfTarget(ctx *rule.RuleContext, identifier *ast.Node) *ast.Symbol {
 func analyzeRoot(
 	ctx *rule.RuleContext,
 	root *ast.Node,
-	raws []rawAssignment,
-	isModule bool,
-	exportedSymbols map[*ast.Symbol]bool,
-	jsxReads map[*ast.Symbol][]*ast.Node,
+	symbols []*assignedSymbol,
 	jsx scopeanalysis.JSXRuntime,
 ) []*ast.Node {
-	readNodes := make(map[*ast.Node]int)
-	// Nonnegative indices identify tracked variables in the liveness bit sets;
-	// -1 records a symbol that cannot be tracked in this root.
-	trackedState := make(map[*ast.Symbol]int)
-	variableCount := 0
-	var writes []cfg.VariableWrite
-	var readsScratch []*ast.Node
-
-	for _, raw := range raws {
-		variable, known := trackedState[raw.sym]
-		if !known {
-			variable = -1
-			tracked := isTrackable(ctx, raw.sym, root, isModule, exportedSymbols)
-			if tracked {
-				// The variable is only usable when every read of it happens in
-				// this same code path: a read from a nested function may run at
-				// any time, so no assignment to the variable can be proven
-				// unused.
-				readsScratch = appendReadReferences(readsScratch[:0], ctx, raw.sym)
-				if extra := jsxReads[raw.sym]; len(extra) > 0 {
-					readsScratch = append(readsScratch, extra...)
-				}
-				reads := readsScratch
-				if len(reads) == 0 {
-					// An entirely unread variable is `no-unused-vars`' business.
-					tracked = false
-				} else {
-					for _, read := range reads {
-						if !cfg.RunsSynchronouslyIn(read, root) {
-							tracked = false
-							break
-						}
-					}
-				}
-				if tracked {
-					variable = variableCount
-					variableCount++
-					for _, read := range reads {
-						readNodes[read] = variable
-					}
-				}
-			}
-			trackedState[raw.sym] = variable
+	readNodes := make(map[*ast.Node]int, len(symbols))
+	writes := make([]cfg.VariableWrite, 0, len(symbols))
+	for variable, s := range symbols {
+		for _, read := range s.reads {
+			readNodes[read] = variable
 		}
-		if variable < 0 {
-			continue
+		writes = append(writes, cfg.VariableWrite{Node: s.firstWrite, Variable: variable})
+		for _, w := range s.extraWrites {
+			writes = append(writes, cfg.VariableWrite{Node: w, Variable: variable})
 		}
-		if writes == nil {
-			writes = make([]cfg.VariableWrite, 0, len(raws))
-		}
-		writes = append(writes, cfg.VariableWrite{Node: raw.identifier, Variable: variable})
 	}
 
 	checker := scopeanalysis.NewIdentifierSafety(ctx, root)
-	reports := cfg.DeadWrites(root, readNodes, writes, variableCount, &cfg.DeadWriteOptions{
+	reports := cfg.DeadWrites(root, readNodes, writes, len(symbols), &cfg.DeadWriteOptions{
 		Emit:  checker.EmitOptions(jsx),
 		Read:  checker.SafeRead,
 		Write: checker.SafeWrite,
@@ -293,45 +249,25 @@ func analyzeRoot(
 	return reports
 }
 
-// isTrackable reports whether assignments to sym can be proven unused: the
-// variable must be declared in this very code path and must not be reachable
-// from outside the file through an export — either ES module syntax or an
-// `/* exported */` comment naming a global.
-func isTrackable(
+// isExportedBinding reports whether sym is reachable from outside the file
+// through an export — either ES module syntax or an `/* exported */` comment
+// naming a global. Callers already verified sym is declared in root during
+// collection.
+func isExportedBinding(
 	ctx *rule.RuleContext,
 	sym *ast.Symbol,
 	root *ast.Node,
 	isModule bool,
 	exportedSymbols map[*ast.Symbol]bool,
 ) bool {
-	if len(sym.Declarations()) == 0 {
-		return false
-	}
 	if ctx.Exported.Has(sym.Name()) {
 		for _, decl := range sym.Declarations() {
 			if ctx.IsExportedGlobalBinding(decl.Symbol(), sym.Name()) {
-				return false
+				return true
 			}
 		}
 	}
-	declaredHere := false
-	for _, decl := range sym.Declarations() {
-		name := decl.Name()
-		if name == nil {
-			continue
-		}
-		if cfg.RootOf(name) == root {
-			declaredHere = true
-			break
-		}
-	}
-	if !declaredHere {
-		return false
-	}
-	if isModule && root.Kind == ast.KindSourceFile && isExported(sym, exportedSymbols, root) {
-		return false
-	}
-	return true
+	return isModule && ast.IsSourceFile(root) && isExported(sym, exportedSymbols, root)
 }
 
 // isExported reports whether a module-level binding leaves the file, in which
@@ -403,19 +339,6 @@ func collectLocallyExportedSymbols(ctx *rule.RuleContext) map[*ast.Symbol]bool {
 	return symbols
 }
 
-// appendReadReferences appends the identifiers that read sym to reads. A
-// compound assignment or an update expression reads its target before writing
-// it, so those count as reads too. The caller reuses reads across symbols in
-// one root to avoid allocating a short-lived slice for every binding.
-func appendReadReferences(reads []*ast.Node, ctx *rule.RuleContext, sym *ast.Symbol) []*ast.Node {
-	for _, ref := range ctx.Refs.References(sym) {
-		if !utils.IsWriteReference(ref) || isReadWriteReference(ref) {
-			reads = append(reads, ref)
-		}
-	}
-	return reads
-}
-
 // collectClassicJSXFactoryReads resolves implicit classic JSX factory and
 // fragment-factory reads for trackable assigned symbols whose name matches the
 // active classic runtime. Each read is attached to a distinct AST node visited
@@ -423,55 +346,36 @@ func appendReadReferences(reads []*ast.Node, ctx *rule.RuleContext, sym *ast.Sym
 // `JsxSelfClosingElement`, `JsxFragment`, and `JsxOpeningFragment` for an
 // explicit fragment factory), so CFG liveness reflects classic JSX evaluation
 // order and closure capture.
-func collectClassicJSXFactoryReads(
-	ctx *rule.RuleContext,
-	byRoot map[*ast.Node][]rawAssignment,
-	isModule bool,
-	exportedSymbols map[*ast.Symbol]bool,
-	jsx scopeanalysis.JSXRuntime,
-) map[*ast.Symbol][]*ast.Node {
+func (c *assignments) collectClassicJSXFactoryReads(ctx *rule.RuleContext, jsx scopeanalysis.JSXRuntime) {
 	sourceFile := ctx.SourceFile
 	factory, fragment := jsx.Factory, jsx.Fragment
 	if fragment == factory {
 		fragment = ""
 	}
-	if factory == "" && fragment == "" {
-		return nil
+	if sourceFile.SubtreeFacts()&ast.SubtreeContainsJsx == 0 || (factory == "" && fragment == "") {
+		return
 	}
 
-	var declToSym map[*ast.Node]*ast.Symbol
-	var seenSymbols map[*ast.Symbol]struct{}
-	for root, raws := range byRoot {
-		for _, raw := range raws {
-			name := raw.sym.Name()
-			if name != factory && name != fragment {
-				continue
-			}
-			if _, seen := seenSymbols[raw.sym]; seen {
-				continue
-			}
-			if !isTrackable(ctx, raw.sym, root, isModule, exportedSymbols) {
-				continue
-			}
-			if seenSymbols == nil {
-				seenSymbols = make(map[*ast.Symbol]struct{})
-				declToSym = make(map[*ast.Node]*ast.Symbol)
-			}
-			seenSymbols[raw.sym] = struct{}{}
-			for _, decl := range raw.sym.Declarations() {
-				declToSym[decl] = raw.sym
-				if declName := decl.Name(); declName != nil {
-					declToSym[declName] = raw.sym
-				}
+	var byDeclaration map[*ast.Node]*assignedSymbol
+	for sym, s := range c.bySymbol {
+		if sym.Name() != factory && sym.Name() != fragment {
+			continue
+		}
+		if byDeclaration == nil {
+			byDeclaration = make(map[*ast.Node]*assignedSymbol)
+		}
+		for _, decl := range sym.Declarations() {
+			byDeclaration[decl] = s
+			if declName := decl.Name(); declName != nil {
+				byDeclaration[declName] = s
 			}
 		}
 	}
-	if len(declToSym) == 0 || sourceFile.SubtreeFacts()&ast.SubtreeContainsJsx == 0 {
-		return nil
+	if len(byDeclaration) == 0 {
+		return
 	}
 
 	manager := scopeanalysis.Declarations(*ctx)
-	var readsBySym map[*ast.Symbol][]*ast.Node
 	record := func(readNode *ast.Node, resolveNode *ast.Node, name string) {
 		var emitted, ambient []*scope.Variable
 		resolved := scopeanalysis.WalkJSXFactoryBindings(manager, resolveNode, name, jsx.PreserveConstEnums, func(decls []*scope.Variable, isEmitted bool) {
@@ -489,18 +393,14 @@ func collectClassicJSXFactoryReads(
 			targetDecls = ambient
 		}
 		for _, decl := range targetDecls {
-			sym := declToSym[decl.ID]
-			if sym == nil {
-				sym = declToSym[decl.DefNode]
+			s := byDeclaration[decl.ID]
+			if s == nil {
+				s = byDeclaration[decl.DefNode]
 			}
-			if sym == nil {
-				continue
+			if s != nil {
+				c.addRead(s, readNode)
+				return
 			}
-			if readsBySym == nil {
-				readsBySym = make(map[*ast.Symbol][]*ast.Node)
-			}
-			readsBySym[sym] = append(readsBySym[sym], readNode)
-			return
 		}
 	}
 
@@ -530,7 +430,6 @@ func collectClassicJSXFactoryReads(
 		return false
 	}
 	sourceFile.AsNode().ForEachChild(visit)
-	return readsBySym
 }
 
 func isReadWriteReference(node *ast.Node) bool {
