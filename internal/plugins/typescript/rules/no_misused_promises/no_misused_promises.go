@@ -15,30 +15,6 @@ import (
 //go:embed no_misused_promises.schema.json
 var schemaJSON []byte
 
-func skipParensNoJSDoc(expr *ast.Node) *ast.Node {
-	if expr == nil || expr.Kind != ast.KindParenthesizedExpression {
-		return expr
-	}
-	return ast.SkipOuterExpressions(expr, ast.OEKParentheses|ast.OEKExcludeJSDocTypeAssertion)
-}
-
-// Keyword and string literal expressions resolve in tsgo without numeric text
-// parsing, sub-expression evaluation, anonymous object/template construction,
-// or contextual type queries.
-func isIntrinsicLiteralExpression(expr *ast.Node) bool {
-	if expr == nil {
-		return false
-	}
-	expr = skipParensNoJSDoc(expr)
-	switch expr.Kind {
-	case ast.KindStringLiteral, ast.KindNoSubstitutionTemplateLiteral,
-		ast.KindTrueKeyword, ast.KindFalseKeyword, ast.KindNullKeyword:
-		return true
-	default:
-		return false
-	}
-}
-
 const (
 	globalKindString uint8 = 1 << iota
 	globalKindNumber
@@ -63,34 +39,186 @@ const (
 	argConfirmedThenable
 )
 
-func isSetterDeclName(node *ast.Node) bool {
-	return node != nil && ast.IsDeclarationName(node) && node.Parent != nil && ast.IsSetAccessorDeclaration(node.Parent)
+func unionParts(t *checker.Type, buf *[1]*checker.Type) []*checker.Type {
+	if utils.IsUnionType(t) {
+		return t.Types()
+	}
+	buf[0] = t
+	return buf[:]
 }
 
-// GetTypeOfSymbolAtLocation in tsgo only inspects `location` when it is an
-// identifier, private identifier, or set-accessor declaration name; for every
-// other node kind the lookup reduces to the symbol's declared type.
-func isSymbolTypeLocationSensitive(node *ast.Node) bool {
+func classToArgMask(class uint8) uint8 {
+	if class&typeClassThenable != 0 {
+		return argThenable
+	}
+	if class&typeClassVoid != 0 {
+		return argVoid
+	}
+	return 0
+}
+
+func skipParensNoJSDoc(expr *ast.Node) *ast.Node {
+	if expr == nil || expr.Kind != ast.KindParenthesizedExpression {
+		return expr
+	}
+	return ast.SkipOuterExpressions(expr, ast.OEKParentheses|ast.OEKExcludeJSDocTypeAssertion)
+}
+
+// Keyword and string literal expressions resolve in tsgo without numeric text
+// parsing, sub-expression evaluation, anonymous object/template construction,
+// or contextual type queries.
+func isIntrinsicLiteralExpression(expr *ast.Node) bool {
+	if expr == nil {
+		return false
+	}
+	expr = skipParensNoJSDoc(expr)
+	switch expr.Kind {
+	case ast.KindStringLiteral, ast.KindNoSubstitutionTemplateLiteral,
+		ast.KindTrueKeyword, ast.KindFalseKeyword, ast.KindNullKeyword:
+		return true
+	default:
+		return false
+	}
+}
+
+// isLocationSensitiveNode mirrors the AST shapes for which tsgo's
+// GetTypeOfSymbolAtLocation inspects `location` instead of returning the
+// symbol's declared type: identifiers, private identifiers, set-accessor
+// declaration names, and write-target element access arguments.
+func isLocationSensitiveNode(node *ast.Node) bool {
 	if node == nil {
 		return false
 	}
 	if ast.IsIdentifier(node) || ast.IsPrivateIdentifier(node) {
 		return true
 	}
-	return isSetterDeclName(node)
+	if node.Parent != nil {
+		if ast.IsDeclarationName(node) && ast.IsSetAccessorDeclaration(node.Parent) {
+			return true
+		}
+		if ast.IsElementAccessExpression(node.Parent) &&
+			node.Parent.AsElementAccessExpression().ArgumentExpression == node &&
+			ast.IsWriteAccess(node.Parent) {
+			return true
+		}
+	}
+	return false
 }
 
-// isCheapNonContextSensitiveExpr identifies expression forms whose type
+// syntacticGlobalKinds classifies expressions whose resulting type can only be
+// primitive, null/undefined, or (when includeAggregates is true) a non-spread
+// object literal, array literal, RegExp literal, or logical/conditional/comma
+// combination thereof. It returns the bitmask of global builtin interfaces whose
+// augmentation could affect call signatures / `then` lookup, or ok=false otherwise.
+func syntacticGlobalKinds(expr *ast.Node, depth int, includeAggregates bool) (uint8, bool) {
+	if expr == nil || depth > 8 {
+		return 0, false
+	}
+	expr = skipParensNoJSDoc(expr)
+	switch expr.Kind {
+	case ast.KindNullKeyword, ast.KindVoidExpression:
+		return 0, true
+	case ast.KindStringLiteral, ast.KindNoSubstitutionTemplateLiteral,
+		ast.KindTemplateExpression, ast.KindTypeOfExpression:
+		return globalKindString, true
+	case ast.KindNumericLiteral:
+		return globalKindNumber, true
+	case ast.KindBigIntLiteral:
+		return globalKindBigInt, true
+	case ast.KindTrueKeyword, ast.KindFalseKeyword, ast.KindDeleteExpression:
+		return globalKindBoolean, true
+	case ast.KindRegularExpressionLiteral:
+		return globalKindRegExp, includeAggregates
+	case ast.KindArrayLiteralExpression:
+		return globalKindArray, includeAggregates
+	case ast.KindObjectLiteralExpression:
+		if !includeAggregates {
+			return 0, false
+		}
+		// Non-spread object literals always produce an anonymous type with
+		// empty call signatures (independent of global Object).
+		for _, prop := range expr.Properties() {
+			if prop.Kind == ast.KindSpreadAssignment {
+				return 0, false
+			}
+		}
+		return 0, true
+	case ast.KindPrefixUnaryExpression:
+		switch expr.AsPrefixUnaryExpression().Operator {
+		case ast.KindExclamationToken:
+			return globalKindBoolean, true
+		case ast.KindPlusToken:
+			return globalKindNumber, true
+		case ast.KindMinusToken, ast.KindTildeToken, ast.KindPlusPlusToken, ast.KindMinusMinusToken:
+			return globalKindNumber | globalKindBigInt, true
+		}
+		return 0, false
+	case ast.KindPostfixUnaryExpression:
+		return globalKindNumber | globalKindBigInt, true
+	case ast.KindBinaryExpression:
+		bin := expr.AsBinaryExpression()
+		switch bin.OperatorToken.Kind {
+		case ast.KindEqualsEqualsToken, ast.KindExclamationEqualsToken,
+			ast.KindEqualsEqualsEqualsToken, ast.KindExclamationEqualsEqualsToken,
+			ast.KindLessThanToken, ast.KindLessThanEqualsToken,
+			ast.KindGreaterThanToken, ast.KindGreaterThanEqualsToken,
+			ast.KindInstanceOfKeyword, ast.KindInKeyword:
+			return globalKindBoolean, true
+		case ast.KindMinusToken, ast.KindAsteriskToken, ast.KindAsteriskAsteriskToken,
+			ast.KindSlashToken, ast.KindPercentToken,
+			ast.KindLessThanLessThanToken, ast.KindGreaterThanGreaterThanToken,
+			ast.KindGreaterThanGreaterThanGreaterThanToken,
+			ast.KindAmpersandToken, ast.KindBarToken, ast.KindCaretToken,
+			ast.KindMinusEqualsToken, ast.KindAsteriskEqualsToken, ast.KindAsteriskAsteriskEqualsToken,
+			ast.KindSlashEqualsToken, ast.KindPercentEqualsToken,
+			ast.KindLessThanLessThanEqualsToken, ast.KindGreaterThanGreaterThanEqualsToken,
+			ast.KindGreaterThanGreaterThanGreaterThanEqualsToken,
+			ast.KindAmpersandEqualsToken, ast.KindBarEqualsToken, ast.KindCaretEqualsToken:
+			return globalKindNumber | globalKindBigInt, true
+		case ast.KindPlusToken, ast.KindPlusEqualsToken:
+			return globalKindNumber | globalKindBigInt | globalKindString, true
+		case ast.KindAmpersandAmpersandToken, ast.KindBarBarToken, ast.KindQuestionQuestionToken:
+			if !includeAggregates {
+				return 0, false
+			}
+			lk, lok := syntacticGlobalKinds(bin.Left, depth+1, true)
+			if !lok {
+				return 0, false
+			}
+			rk, rok := syntacticGlobalKinds(bin.Right, depth+1, true)
+			return lk | rk, rok
+		case ast.KindCommaToken:
+			if !includeAggregates {
+				return 0, false
+			}
+			return syntacticGlobalKinds(bin.Right, depth+1, true)
+		}
+		return 0, false
+	case ast.KindConditionalExpression:
+		if !includeAggregates {
+			return 0, false
+		}
+		cond := expr.AsConditionalExpression()
+		tk, tok := syntacticGlobalKinds(cond.WhenTrue, depth+1, true)
+		if !tok {
+			return 0, false
+		}
+		fk, fok := syntacticGlobalKinds(cond.WhenFalse, depth+1, true)
+		return tk | fk, fok
+	}
+	return 0, false
+}
+
+// isCheapNonContextSensitiveExpr identifies simple expression forms whose type
 // resolution does not depend on an enclosing contextual type and does not
-// eagerly construct fresh anonymous object/array/numeric-literal types.
+// eagerly evaluate subtrees or construct anonymous object/array/literal types.
 func isCheapNonContextSensitiveExpr(expr *ast.Node, depth int) bool {
 	if expr == nil || depth > 8 {
 		return false
 	}
 	expr = skipParensNoJSDoc(expr)
 	switch expr.Kind {
-	case ast.KindIdentifier, ast.KindThisKeyword,
-		ast.KindJsxElement, ast.KindJsxSelfClosingElement:
+	case ast.KindIdentifier, ast.KindThisKeyword:
 		return true
 	case ast.KindAsExpression, ast.KindTypeAssertionExpression:
 		return !ast.IsConstAssertion(expr) &&
@@ -104,10 +232,6 @@ func isCheapNonContextSensitiveExpr(expr *ast.Node, depth int) bool {
 			(arg != nil && arg.Kind == ast.KindNumericLiteral || isIntrinsicLiteralExpression(arg) || isCheapNonContextSensitiveExpr(arg, depth+1))
 	case ast.KindNonNullExpression:
 		return isCheapNonContextSensitiveExpr(expr.Expression(), depth+1)
-	case ast.KindConditionalExpression:
-		cond := expr.AsConditionalExpression()
-		return (isIntrinsicLiteralExpression(cond.WhenTrue) || isCheapNonContextSensitiveExpr(cond.WhenTrue, depth+1)) &&
-			(isIntrinsicLiteralExpression(cond.WhenFalse) || isCheapNonContextSensitiveExpr(cond.WhenFalse, depth+1))
 	case ast.KindBinaryExpression:
 		bin := expr.AsBinaryExpression()
 		switch bin.OperatorToken.Kind {
@@ -131,9 +255,18 @@ func unannotatedFunctionHasNoContextualReturn(fn *ast.Node) bool {
 	case ast.KindFunctionDeclaration, ast.KindSetAccessor:
 		return true
 	case ast.KindMethodDeclaration:
-		return !ast.IsObjectLiteralExpression(fn.Parent)
+		return fn.Parent != nil && !ast.IsObjectLiteralExpression(fn.Parent)
 	}
 	return false
+}
+
+func isArrayPredicateName(name string) bool {
+	switch name {
+	case "every", "filter", "find", "findIndex", "findLast", "findLastIndex", "some":
+		return true
+	default:
+		return false
+	}
 }
 
 // A syntactic check to see if an annotated type is maybe a function type.
@@ -200,34 +333,19 @@ func isPossiblyFunctionType(node *ast.Node) bool {
 }
 
 func buildConditionalMessage() rule.RuleMessage {
-	return rule.RuleMessage{
-		Id:          "conditional",
-		Description: "Expected non-Promise value in a boolean conditional.",
-	}
+	return rule.RuleMessage{Id: "conditional", Description: "Expected non-Promise value in a boolean conditional."}
 }
 func buildPredicateMessage() rule.RuleMessage {
-	return rule.RuleMessage{
-		Id:          "predicate",
-		Description: "Expected a non-Promise value to be returned.",
-	}
+	return rule.RuleMessage{Id: "predicate", Description: "Expected a non-Promise value to be returned."}
 }
 func buildSpreadMessage() rule.RuleMessage {
-	return rule.RuleMessage{
-		Id:          "spread",
-		Description: "Expected a non-Promise value to be spread in an object.",
-	}
+	return rule.RuleMessage{Id: "spread", Description: "Expected a non-Promise value to be spread in an object."}
 }
 func buildVoidReturnArgumentMessage() rule.RuleMessage {
-	return rule.RuleMessage{
-		Id:          "voidReturnArgument",
-		Description: "Promise returned in function argument where a void return was expected.",
-	}
+	return rule.RuleMessage{Id: "voidReturnArgument", Description: "Promise returned in function argument where a void return was expected."}
 }
 func buildVoidReturnAttributeMessage() rule.RuleMessage {
-	return rule.RuleMessage{
-		Id:          "voidReturnAttribute",
-		Description: "Promise-returning function provided to attribute where a void return was expected.",
-	}
+	return rule.RuleMessage{Id: "voidReturnAttribute", Description: "Promise-returning function provided to attribute where a void return was expected."}
 }
 func buildVoidReturnInheritedMethodMessage(heritageTypeName string) rule.RuleMessage {
 	return rule.RuleMessage{
@@ -236,22 +354,13 @@ func buildVoidReturnInheritedMethodMessage(heritageTypeName string) rule.RuleMes
 	}
 }
 func buildVoidReturnPropertyMessage() rule.RuleMessage {
-	return rule.RuleMessage{
-		Id:          "voidReturnProperty",
-		Description: "Promise-returning function provided to property where a void return was expected.",
-	}
+	return rule.RuleMessage{Id: "voidReturnProperty", Description: "Promise-returning function provided to property where a void return was expected."}
 }
 func buildVoidReturnReturnValueMessage() rule.RuleMessage {
-	return rule.RuleMessage{
-		Id:          "voidReturnReturnValue",
-		Description: "Promise-returning function provided to return value where a void return was expected.",
-	}
+	return rule.RuleMessage{Id: "voidReturnReturnValue", Description: "Promise-returning function provided to return value where a void return was expected."}
 }
 func buildVoidReturnVariableMessage() rule.RuleMessage {
-	return rule.RuleMessage{
-		Id:          "voidReturnVariable",
-		Description: "Promise-returning function provided to variable where a void return was expected.",
-	}
+	return rule.RuleMessage{Id: "voidReturnVariable", Description: "Promise-returning function provided to variable where a void return was expected."}
 }
 
 type NoMisusedPromisesChecksVoidReturnOptions struct {
@@ -335,14 +444,31 @@ type noMisusedPromisesChecker struct {
 
 	checkedNodes map[*ast.Node]struct{}
 	// Per-file memoization of function-type classification (void vs thenable
-	// return). An entry without typeClassLocationSensitive is provably
-	// independent of `node` (for non-RHS, non-setter locations) because either
-	// no return type had a `then` property or every `then`/parameter symbol
-	// comes from a non-local member declaration outside ctx.SourceFile.
+	// return). Entries that invoked utils.IsThenableType carry
+	// typeClassLocationSensitive and are only reused for non-location-sensitive
+	// AST nodes; types with zero call signatures or only void/undefined/null/
+	// never/any returns never consult `node` and are reused for all nodes.
 	typeClassCache map[*checker.Type]uint8
 	// Non-generic, non-rest signatures whose every parameter has neither void
-	// nor thenable call signatures (and no location-sensitive `then` checks).
+	// nor thenable call signatures (and did not consult location-sensitive `node`).
 	sigAllNonFn map[*checker.Signature]struct{}
+}
+
+func (c *noMisusedPromisesChecker) globalApparentType(kind uint8) *checker.Type {
+	tc := c.ctx.TypeChecker
+	switch kind {
+	case globalKindString:
+		return tc.GetApparentType(tc.GetStringType())
+	case globalKindNumber:
+		return tc.GetApparentType(tc.GetNumberType())
+	case globalKindBoolean:
+		return tc.GetApparentType(tc.GetBooleanType())
+	case globalKindBigInt:
+		return tc.GetApparentType(tc.GetBigIntType())
+	case globalKindRegExp:
+		return checker.Checker_globalRegExpType(tc)
+	}
+	return nil
 }
 
 func (c *noMisusedPromisesChecker) isGlobalCallable(kind uint8) bool {
@@ -352,23 +478,7 @@ func (c *noMisusedPromisesChecker) isGlobalCallable(kind uint8) bool {
 	c.callableProbed |= kind
 	tc := c.ctx.TypeChecker
 	var callable bool
-	switch kind {
-	case globalKindString:
-		t := tc.GetApparentType(tc.GetStringType())
-		callable = t != nil && len(utils.GetCallSignatures(tc, t)) != 0
-	case globalKindNumber:
-		t := tc.GetApparentType(tc.GetNumberType())
-		callable = t != nil && len(utils.GetCallSignatures(tc, t)) != 0
-	case globalKindBoolean:
-		t := tc.GetApparentType(tc.GetBooleanType())
-		callable = t != nil && len(utils.GetCallSignatures(tc, t)) != 0
-	case globalKindBigInt:
-		t := tc.GetApparentType(tc.GetBigIntType())
-		callable = t != nil && len(utils.GetCallSignatures(tc, t)) != 0
-	case globalKindRegExp:
-		t := checker.Checker_globalRegExpType(tc)
-		callable = t != nil && len(utils.GetCallSignatures(tc, t)) != 0
-	case globalKindArray:
+	if kind == globalKindArray {
 		for _, name := range [2]string{"Array", "ReadonlyArray"} {
 			sym := tc.GetGlobalSymbol(name, ast.SymbolFlagsType, nil)
 			if sym != nil && sym.Flags()&(ast.SymbolFlagsClass|ast.SymbolFlagsInterface) != 0 {
@@ -379,6 +489,8 @@ func (c *noMisusedPromisesChecker) isGlobalCallable(kind uint8) bool {
 				}
 			}
 		}
+	} else if t := c.globalApparentType(kind); t != nil {
+		callable = len(utils.GetCallSignatures(tc, t)) != 0
 	}
 	if callable {
 		c.callableResult |= kind
@@ -391,283 +503,77 @@ func (c *noMisusedPromisesChecker) isGlobalHasThen(kind uint8) bool {
 		return c.thenableResult&kind != 0
 	}
 	c.thenableProbed |= kind
-	tc := c.ctx.TypeChecker
-	var t *checker.Type
-	switch kind {
-	case globalKindString:
-		t = tc.GetApparentType(tc.GetStringType())
-	case globalKindNumber:
-		t = tc.GetApparentType(tc.GetNumberType())
-	case globalKindBoolean:
-		t = tc.GetApparentType(tc.GetBooleanType())
-	case globalKindBigInt:
-		t = tc.GetApparentType(tc.GetBigIntType())
-	}
-	if t != nil && checker.Checker_getPropertyOfType(tc, t, "then") != nil {
+	if t := c.globalApparentType(kind); t != nil && checker.Checker_getPropertyOfType(c.ctx.TypeChecker, t, "then") != nil {
 		c.thenableResult |= kind
 		return true
 	}
 	return false
 }
 
-// isGuaranteedNonCallable reports whether `expr` is syntactically guaranteed to
-// produce a type with zero call signatures (accounting for any global interface
-// augmentations in the active program).
-func (c *noMisusedPromisesChecker) isGuaranteedNonCallable(expr *ast.Node, depth int) bool {
-	if expr == nil || depth > 8 {
+func (c *noMisusedPromisesChecker) isGuaranteedNonCallable(expr *ast.Node) bool {
+	kinds, ok := syntacticGlobalKinds(expr, 0, true)
+	if !ok {
 		return false
 	}
-	expr = skipParensNoJSDoc(expr)
-	switch expr.Kind {
-	case ast.KindNullKeyword, ast.KindVoidExpression:
+	if kinds == 0 {
 		return true
-	case ast.KindStringLiteral, ast.KindNoSubstitutionTemplateLiteral,
-		ast.KindTemplateExpression, ast.KindTypeOfExpression:
-		return !c.isGlobalCallable(globalKindString)
-	case ast.KindNumericLiteral:
-		return !c.isGlobalCallable(globalKindNumber)
-	case ast.KindBigIntLiteral:
-		return !c.isGlobalCallable(globalKindBigInt)
-	case ast.KindTrueKeyword, ast.KindFalseKeyword, ast.KindDeleteExpression:
-		return !c.isGlobalCallable(globalKindBoolean)
-	case ast.KindRegularExpressionLiteral:
-		return !c.isGlobalCallable(globalKindRegExp)
-	case ast.KindArrayLiteralExpression:
-		return !c.isGlobalCallable(globalKindArray)
-	case ast.KindObjectLiteralExpression:
-		// Object literals without spread properties always produce an anonymous
-		// type with empty call signatures (independent of global Object).
-		for _, prop := range expr.Properties() {
-			if prop.Kind == ast.KindSpreadAssignment {
+	}
+	if c.callableProbed&kinds == kinds {
+		return c.callableResult&kinds == 0
+	}
+	for bit := uint8(1); kinds != 0; bit <<= 1 {
+		if kinds&bit != 0 {
+			kinds &^= bit
+			if c.isGlobalCallable(bit) {
 				return false
 			}
 		}
-		return true
-	case ast.KindPrefixUnaryExpression:
-		switch expr.AsPrefixUnaryExpression().Operator {
-		case ast.KindExclamationToken:
-			return !c.isGlobalCallable(globalKindBoolean)
-		case ast.KindPlusToken:
-			return !c.isGlobalCallable(globalKindNumber)
-		case ast.KindMinusToken, ast.KindTildeToken, ast.KindPlusPlusToken, ast.KindMinusMinusToken:
-			return !c.isGlobalCallable(globalKindNumber) && !c.isGlobalCallable(globalKindBigInt)
-		}
-		return false
-	case ast.KindPostfixUnaryExpression:
-		return !c.isGlobalCallable(globalKindNumber) && !c.isGlobalCallable(globalKindBigInt)
-	case ast.KindBinaryExpression:
-		bin := expr.AsBinaryExpression()
-		switch bin.OperatorToken.Kind {
-		case ast.KindEqualsEqualsToken, ast.KindExclamationEqualsToken,
-			ast.KindEqualsEqualsEqualsToken, ast.KindExclamationEqualsEqualsToken,
-			ast.KindLessThanToken, ast.KindLessThanEqualsToken,
-			ast.KindGreaterThanToken, ast.KindGreaterThanEqualsToken,
-			ast.KindInstanceOfKeyword, ast.KindInKeyword:
-			return !c.isGlobalCallable(globalKindBoolean)
-		case ast.KindMinusToken, ast.KindAsteriskToken, ast.KindAsteriskAsteriskToken,
-			ast.KindSlashToken, ast.KindPercentToken,
-			ast.KindLessThanLessThanToken, ast.KindGreaterThanGreaterThanToken,
-			ast.KindGreaterThanGreaterThanGreaterThanToken,
-			ast.KindAmpersandToken, ast.KindBarToken, ast.KindCaretToken,
-			ast.KindMinusEqualsToken, ast.KindAsteriskEqualsToken, ast.KindAsteriskAsteriskEqualsToken,
-			ast.KindSlashEqualsToken, ast.KindPercentEqualsToken,
-			ast.KindLessThanLessThanEqualsToken, ast.KindGreaterThanGreaterThanEqualsToken,
-			ast.KindGreaterThanGreaterThanGreaterThanEqualsToken,
-			ast.KindAmpersandEqualsToken, ast.KindBarEqualsToken, ast.KindCaretEqualsToken:
-			return !c.isGlobalCallable(globalKindNumber) && !c.isGlobalCallable(globalKindBigInt)
-		case ast.KindPlusToken, ast.KindPlusEqualsToken:
-			return !c.isGlobalCallable(globalKindNumber) && !c.isGlobalCallable(globalKindBigInt) && !c.isGlobalCallable(globalKindString)
-		case ast.KindAmpersandAmpersandToken, ast.KindBarBarToken, ast.KindQuestionQuestionToken:
-			return c.isGuaranteedNonCallable(bin.Left, depth+1) && c.isGuaranteedNonCallable(bin.Right, depth+1)
-		case ast.KindCommaToken:
-			return c.isGuaranteedNonCallable(bin.Right, depth+1)
-		}
-		return false
-	case ast.KindConditionalExpression:
-		cond := expr.AsConditionalExpression()
-		return c.isGuaranteedNonCallable(cond.WhenTrue, depth+1) && c.isGuaranteedNonCallable(cond.WhenFalse, depth+1)
 	}
-	return false
+	return true
 }
 
-// isGuaranteedNotAlwaysThenable reports whether `expr` can never have a `then`
-// property across all union constituents (accounting for any global primitive
-// augmentations in the active program).
 func (c *noMisusedPromisesChecker) isGuaranteedNotAlwaysThenable(expr *ast.Node) bool {
-	if expr == nil {
-		return true
-	}
-	expr = skipParensNoJSDoc(expr)
-	switch expr.Kind {
-	case ast.KindNullKeyword, ast.KindVoidExpression:
-		return true
-	case ast.KindTrueKeyword, ast.KindFalseKeyword, ast.KindDeleteExpression:
-		return !c.isGlobalHasThen(globalKindBoolean)
-	case ast.KindStringLiteral, ast.KindNoSubstitutionTemplateLiteral,
-		ast.KindTemplateExpression, ast.KindTypeOfExpression:
-		return !c.isGlobalHasThen(globalKindString)
-	case ast.KindNumericLiteral:
-		return !c.isGlobalHasThen(globalKindNumber)
-	case ast.KindBigIntLiteral:
-		return !c.isGlobalHasThen(globalKindBigInt)
-	case ast.KindPrefixUnaryExpression:
-		switch expr.AsPrefixUnaryExpression().Operator {
-		case ast.KindExclamationToken:
-			return !c.isGlobalHasThen(globalKindBoolean)
-		case ast.KindPlusToken:
-			return !c.isGlobalHasThen(globalKindNumber)
-		case ast.KindMinusToken, ast.KindTildeToken, ast.KindPlusPlusToken, ast.KindMinusMinusToken:
-			return !c.isGlobalHasThen(globalKindNumber) && !c.isGlobalHasThen(globalKindBigInt)
-		}
-	case ast.KindPostfixUnaryExpression:
-		return !c.isGlobalHasThen(globalKindNumber) && !c.isGlobalHasThen(globalKindBigInt)
-	case ast.KindBinaryExpression:
-		switch expr.AsBinaryExpression().OperatorToken.Kind {
-		case ast.KindEqualsEqualsToken, ast.KindExclamationEqualsToken,
-			ast.KindEqualsEqualsEqualsToken, ast.KindExclamationEqualsEqualsToken,
-			ast.KindLessThanToken, ast.KindLessThanEqualsToken,
-			ast.KindGreaterThanToken, ast.KindGreaterThanEqualsToken,
-			ast.KindInstanceOfKeyword, ast.KindInKeyword:
-			return !c.isGlobalHasThen(globalKindBoolean)
-		case ast.KindMinusToken, ast.KindAsteriskToken, ast.KindAsteriskAsteriskToken,
-			ast.KindSlashToken, ast.KindPercentToken,
-			ast.KindLessThanLessThanToken, ast.KindGreaterThanGreaterThanToken,
-			ast.KindGreaterThanGreaterThanGreaterThanToken,
-			ast.KindAmpersandToken, ast.KindBarToken, ast.KindCaretToken,
-			ast.KindMinusEqualsToken, ast.KindAsteriskEqualsToken, ast.KindAsteriskAsteriskEqualsToken,
-			ast.KindSlashEqualsToken, ast.KindPercentEqualsToken,
-			ast.KindLessThanLessThanEqualsToken, ast.KindGreaterThanGreaterThanEqualsToken,
-			ast.KindGreaterThanGreaterThanGreaterThanEqualsToken,
-			ast.KindAmpersandEqualsToken, ast.KindBarEqualsToken, ast.KindCaretEqualsToken:
-			return !c.isGlobalHasThen(globalKindNumber) && !c.isGlobalHasThen(globalKindBigInt)
-		case ast.KindPlusToken, ast.KindPlusEqualsToken:
-			return !c.isGlobalHasThen(globalKindNumber) && !c.isGlobalHasThen(globalKindBigInt) && !c.isGlobalHasThen(globalKindString)
-		}
-	}
-	return false
-}
-
-func (c *noMisusedPromisesChecker) symbolMayMatchIdentifierInFile(sym *ast.Symbol, isProperty bool) bool {
-	if isProperty {
-		parent := c.ctx.TypeChecker.GetParentOfSymbol(sym)
-		if parent == nil ||
-			sym.Flags()&(ast.SymbolFlagsProperty|ast.SymbolFlagsMethod|ast.SymbolFlagsAccessor) == 0 ||
-			parent.Flags()&(ast.SymbolFlagsInterface|ast.SymbolFlagsClass|ast.SymbolFlagsTypeLiteral|ast.SymbolFlagsObjectLiteral) == 0 {
-			return true
-		}
-	}
-	decls := sym.Declarations()
-	if len(decls) == 0 {
-		return true
-	}
-	for _, d := range decls {
-		if ast.GetSourceFileOfNode(d) == c.ctx.SourceFile {
-			return true
-		}
-	}
-	return false
-}
-
-func (c *noMisusedPromisesChecker) isCallbackTrackSensitivity(param *ast.Symbol, node *ast.Node, nodeRHSOrSetter bool, locationSensitive *bool) bool {
-	tc := c.ctx.TypeChecker
-	mayMatch := nodeRHSOrSetter || c.symbolMayMatchIdentifierInFile(param, false)
-	if mayMatch {
-		*locationSensitive = true
-	}
-	loc := node
-	if !mayMatch {
-		loc = nil
-	}
-	t := checker.Checker_getApparentType(tc, tc.GetTypeOfSymbolAtLocation(param, loc))
-	if t == nil {
+	kinds, ok := syntacticGlobalKinds(expr, 0, false)
+	if !ok {
 		return false
 	}
-	if valueDecl := param.ValueDeclaration(); valueDecl != nil && ast.IsParameterDeclaration(valueDecl) && valueDecl.AsParameterDeclaration().DotDotDotToken != nil {
-		t = checker.Checker_getIndexTypeOfType(tc, t, checker.Checker_numberType(tc))
-		if t == nil {
-			return false
-		}
+	if kinds == 0 {
+		return true
 	}
-	var one [1]*checker.Type
-	var parts []*checker.Type
-	if utils.IsUnionType(t) {
-		parts = t.Types()
-	} else {
-		one[0] = t
-		parts = one[:]
+	if c.thenableProbed&kinds == kinds {
+		return c.thenableResult&kinds == 0
 	}
-	for _, subType := range parts {
-		if len(utils.GetCallSignatures(tc, subType)) != 0 {
-			return true
-		}
-	}
-	return false
-}
-
-func (c *noMisusedPromisesChecker) isThenableReturnType(node *ast.Node, nodeRHSOrSetter bool, returnType *checker.Type, locationSensitive *bool) bool {
-	if returnType == nil {
-		return false
-	}
-	flags := checker.Type_flags(returnType)
-	if flags&checker.TypeFlagsUnion == 0 &&
-		flags&(checker.TypeFlagsVoid|checker.TypeFlagsUndefined|checker.TypeFlagsNull|checker.TypeFlagsNever|checker.TypeFlagsAny|checker.TypeFlagsUnknown) != 0 {
-		return false
-	}
-	tc := c.ctx.TypeChecker
-	apparent := checker.Checker_getApparentType(tc, returnType)
-	var one [1]*checker.Type
-	var parts []*checker.Type
-	if utils.IsUnionType(apparent) {
-		parts = apparent.Types()
-	} else {
-		one[0] = apparent
-		parts = one[:]
-	}
-	for _, typePart := range parts {
-		thenProp := checker.Checker_getPropertyOfType(tc, typePart, "then")
-		if thenProp == nil {
-			continue
-		}
-		mayMatch := nodeRHSOrSetter || c.symbolMayMatchIdentifierInFile(thenProp, true)
-		if mayMatch {
-			*locationSensitive = true
-		}
-		loc := node
-		if !mayMatch {
-			loc = nil
-		}
-		thenType := tc.GetTypeOfSymbolAtLocation(thenProp, loc)
-		var thenOne [1]*checker.Type
-		var thenParts []*checker.Type
-		if utils.IsUnionType(thenType) {
-			thenParts = thenType.Types()
-		} else {
-			thenOne[0] = thenType
-			thenParts = thenOne[:]
-		}
-		for _, subTypePart := range thenParts {
-			for _, signature := range utils.GetCallSignatures(tc, subTypePart) {
-				params := checker.Signature_parameters(signature)
-				if len(params) != 0 && c.isCallbackTrackSensitivity(params[0], node, nodeRHSOrSetter, locationSensitive) {
-					return true
-				}
+	for bit := uint8(1); kinds != 0; bit <<= 1 {
+		if kinds&bit != 0 {
+			kinds &^= bit
+			if c.isGlobalHasThen(bit) {
+				return false
 			}
 		}
 	}
-	return false
+	return true
 }
 
-// classifyFunctionType returns typeClassThenable if any call signature of any
+func (c *noMisusedPromisesChecker) lastCallableArgIndex(args []*ast.Node, start, end int) int {
+	for i := end - 1; i >= start; i-- {
+		if !c.isGuaranteedNonCallable(args[i]) {
+			return i
+		}
+	}
+	return -1
+}
+
+// classifyFunctionTypeEx returns typeClassThenable if any call signature of any
 // union constituent returns a thenable, typeClassVoid if none return a thenable
-// and at least one returns void, or 0 otherwise. Also reports whether any
-// inspected `then` or callback parameter symbol was location-sensitive.
+// and at least one returns void, or 0 otherwise. Also reports whether
+// utils.IsThenableType was invoked (making the result potentially sensitive to
+// location-dependent symbol narrowing).
 func (c *noMisusedPromisesChecker) classifyFunctionTypeEx(node *ast.Node, t *checker.Type) (class uint8, locationSensitive bool) {
 	if t == nil {
 		return 0, false
 	}
-	nodeSensitive := isSymbolTypeLocationSensitive(node)
-	nodeRHSOrSetter := nodeSensitive && (ast.IsRightSideOfQualifiedNameOrPropertyAccess(node) || isSetterDeclName(node))
-	if !nodeRHSOrSetter && c.typeClassCache != nil {
+	nodeSensitive := isLocationSensitiveNode(node)
+	if c.typeClassCache != nil {
 		if cached, ok := c.typeClassCache[t]; ok {
 			if cached&typeClassLocationSensitive == 0 || !nodeSensitive {
 				return cached & (typeClassVoid | typeClassThenable), cached&typeClassLocationSensitive != 0
@@ -676,19 +582,25 @@ func (c *noMisusedPromisesChecker) classifyFunctionTypeEx(node *ast.Node, t *che
 	}
 
 	tc := c.ctx.TypeChecker
-	var one [1]*checker.Type
-	var parts []*checker.Type
-	if utils.IsUnionType(t) {
-		parts = t.Types()
-	} else {
-		one[0] = t
-		parts = one[:]
-	}
-
-	for _, part := range parts {
+	var buf [1]*checker.Type
+	for _, part := range unionParts(t, &buf) {
 		for _, sig := range utils.GetCallSignatures(tc, part) {
 			returnType := checker.Checker_getReturnTypeOfSignature(tc, sig)
-			if c.isThenableReturnType(node, nodeRHSOrSetter, returnType, &locationSensitive) {
+			// Non-union void/undefined/null/never/any never map to an apparent
+			// object type (unlike `unknown` under strictNullChecks: false) and
+			// therefore can never have a `then` property.
+			if returnType != nil {
+				flags := checker.Type_flags(returnType)
+				if flags&checker.TypeFlagsUnion == 0 &&
+					flags&(checker.TypeFlagsVoid|checker.TypeFlagsUndefined|checker.TypeFlagsNull|checker.TypeFlagsNever|checker.TypeFlagsAny) != 0 {
+					if flags&checker.TypeFlagsVoid != 0 {
+						class |= typeClassVoid
+					}
+					continue
+				}
+			}
+			locationSensitive = true
+			if utils.IsThenableType(tc, node, returnType) {
 				class = typeClassThenable
 				goto done
 			}
@@ -699,7 +611,7 @@ func (c *noMisusedPromisesChecker) classifyFunctionTypeEx(node *ast.Node, t *che
 	}
 
 done:
-	if !nodeRHSOrSetter && (!nodeSensitive || !locationSensitive) {
+	if !nodeSensitive || !locationSensitive {
 		if c.typeClassCache == nil {
 			c.typeClassCache = make(map[*checker.Type]uint8, 16)
 		}
@@ -726,9 +638,29 @@ func (c *noMisusedPromisesChecker) returnsThenable(node *ast.Node) bool {
 	return c.classifyFunctionType(node, checker.Checker_getApparentType(tc, tc.GetTypeAtLocation(node)))&typeClassThenable != 0
 }
 
+// isContextualVoidWithThenableExpr reports whether `contextNode` has a
+// void-returning contextual function type and `expr` returns a thenable.
+// Non-callable expressions return false without querying the checker; cheap
+// non-context-sensitive expressions check `returnsThenable` first to avoid
+// expensive contextual lookups on complex enclosing calls or JSX components.
+func (c *noMisusedPromisesChecker) isContextualVoidWithThenableExpr(contextNode *ast.Node, expr *ast.Node) bool {
+	if c.isGuaranteedNonCallable(expr) {
+		return false
+	}
+	tc := c.ctx.TypeChecker
+	if isCheapNonContextSensitiveExpr(expr, 0) || isIntrinsicLiteralExpression(expr) {
+		if !c.returnsThenable(expr) {
+			return false
+		}
+		contextualType := checker.Checker_getContextualType(tc, contextNode, checker.ContextFlagsNone)
+		return contextualType != nil && c.isVoidReturningFunctionType(contextNode, contextualType)
+	}
+	contextualType := checker.Checker_getContextualType(tc, contextNode, checker.ContextFlagsNone)
+	return contextualType != nil && c.isVoidReturningFunctionType(contextNode, contextualType) && c.returnsThenable(expr)
+}
+
 func (c *noMisusedPromisesChecker) checkArrayPredicates(node *ast.Node) {
 	parent := node.Parent
-
 	if !ast.IsCallExpression(parent) {
 		return
 	}
@@ -747,8 +679,13 @@ func (c *noMisusedPromisesChecker) checkArrayPredicates(node *ast.Node) {
 		return
 	}
 
+	propertyName, ok := checker.Checker_getAccessedPropertyName(c.ctx.TypeChecker, node)
+	if !ok || !isArrayPredicateName(propertyName) {
+		return
+	}
+
 	callback := arguments[0]
-	if c.isGuaranteedNonCallable(callback, 0) {
+	if c.isGuaranteedNonCallable(callback) {
 		return
 	}
 
@@ -763,15 +700,8 @@ func (c *noMisusedPromisesChecker) isFunctionParam(param *ast.Symbol, node *ast.
 	if t == nil {
 		return false
 	}
-	var one [1]*checker.Type
-	var parts []*checker.Type
-	if utils.IsUnionType(t) {
-		parts = t.Types()
-	} else {
-		one[0] = t
-		parts = one[:]
-	}
-	for _, part := range parts {
+	var buf [1]*checker.Type
+	for _, part := range unionParts(t, &buf) {
 		if len(utils.GetCallSignatures(tc, part)) != 0 {
 			return true
 		}
@@ -785,40 +715,17 @@ func (c *noMisusedPromisesChecker) isFunctionParam(param *ast.Symbol, node *ast.
 // branches is thenable.
 func (c *noMisusedPromisesChecker) isAlwaysThenable(node *ast.Node) bool {
 	tc := c.ctx.TypeChecker
-	t := tc.GetTypeAtLocation(node)
-	apparent := checker.Checker_getApparentType(tc, t)
-	var one [1]*checker.Type
-	var parts []*checker.Type
-	if utils.IsUnionType(apparent) {
-		parts = apparent.Types()
-	} else {
-		one[0] = apparent
-		parts = one[:]
-	}
-
-	for _, subType := range parts {
+	apparent := checker.Checker_getApparentType(tc, tc.GetTypeAtLocation(node))
+	var buf [1]*checker.Type
+	for _, subType := range unionParts(apparent, &buf) {
 		thenProp := checker.Checker_getPropertyOfType(tc, subType, "then")
-
-		// If one of the alternates has no then property, it is not thenable in all
-		// cases.
 		if thenProp == nil {
 			return false
 		}
-
-		// We walk through each variation of the then property. Since we know it
-		// exists at this point, we just need at least one of the alternates to
-		// be of the right form to consider it thenable.
 		thenType := tc.GetTypeOfSymbolAtLocation(thenProp, node)
-		var thenOne [1]*checker.Type
-		var thenParts []*checker.Type
-		if utils.IsUnionType(thenType) {
-			thenParts = thenType.Types()
-		} else {
-			thenOne[0] = thenType
-			thenParts = thenOne[:]
-		}
+		var thenBuf [1]*checker.Type
 		hasThenableSignature := false
-		for _, thenSubType := range thenParts {
+		for _, thenSubType := range unionParts(thenType, &thenBuf) {
 			for _, signature := range utils.GetCallSignatures(tc, thenSubType) {
 				params := checker.Signature_parameters(signature)
 				if len(params) != 0 && c.isFunctionParam(params[0], node) {
@@ -826,23 +733,26 @@ func (c *noMisusedPromisesChecker) isAlwaysThenable(node *ast.Node) bool {
 					break
 				}
 			}
-
-			// We only need to find one variant of the then property that has a
-			// function signature for it to be thenable.
 			if hasThenableSignature {
 				break
 			}
 		}
-
-		// If no flavors of the then property are thenable, we don't consider the
-		// overall type to be thenable
 		if !hasThenableSignature {
 			return false
 		}
 	}
+	return true
+}
 
-	// If all variants are considered thenable (i.e. haven't returned false), we
-	// consider the overall type thenable
+func (c *noMisusedPromisesChecker) markChecked(node *ast.Node) bool {
+	if c.checkedNodes != nil {
+		if _, ok := c.checkedNodes[node]; ok {
+			return false
+		}
+	} else {
+		c.checkedNodes = make(map[*ast.Node]struct{}, 8)
+	}
+	c.checkedNodes[node] = struct{}{}
 	return true
 }
 
@@ -854,16 +764,9 @@ func (c *noMisusedPromisesChecker) checkConditional(node *ast.Expression, isTest
 	unwrapped := ast.SkipParentheses(node)
 
 	if ast.IsBinaryExpression(unwrapped) && ast.IsLogicalExpression(unwrapped) {
-		// prevent checking the same logical expression multiple times
-		if c.checkedNodes != nil {
-			if _, ok := c.checkedNodes[origNode]; ok {
-				return
-			}
-		} else {
-			c.checkedNodes = make(map[*ast.Node]struct{}, 8)
+		if !c.markChecked(origNode) {
+			return
 		}
-		c.checkedNodes[origNode] = struct{}{}
-
 		expr := unwrapped.AsBinaryExpression()
 		// ignore the left operand for nullish coalescing expressions not in a context of a test expression
 		if expr.OperatorToken.Kind != ast.KindQuestionQuestionToken || isTestExpr {
@@ -876,19 +779,9 @@ func (c *noMisusedPromisesChecker) checkConditional(node *ast.Expression, isTest
 		return
 	}
 
-	if c.isGuaranteedNotAlwaysThenable(origNode) {
+	if c.isGuaranteedNotAlwaysThenable(origNode) || !c.markChecked(origNode) {
 		return
 	}
-
-	// prevent checking the same node multiple times
-	if c.checkedNodes != nil {
-		if _, ok := c.checkedNodes[origNode]; ok {
-			return
-		}
-	} else {
-		c.checkedNodes = make(map[*ast.Node]struct{}, 8)
-	}
-	c.checkedNodes[origNode] = struct{}{}
 
 	if c.isAlwaysThenable(unwrapped) {
 		c.ctx.ReportNode(unwrapped, buildConditionalMessage())
@@ -899,13 +792,11 @@ func (c *noMisusedPromisesChecker) getMemberIfExists(t *checker.Type, memberName
 	// tsgo's SymbolTable uses raw member names (internal symbols are
 	// distinguished by an invalid-UTF8 prefix), so unlike upstream
 	// typescript-eslint we don't need an escapeLeadingUnderscores step.
-	symbol := checker.Type_symbol(t)
-	if symbol != nil {
+	if symbol := checker.Type_symbol(t); symbol != nil {
 		if member, ok := symbol.Members().Lookup(memberName); ok {
 			return member
 		}
 	}
-
 	return checker.Checker_getPropertyOfType(c.ctx.TypeChecker, t, memberName)
 }
 
@@ -918,10 +809,7 @@ func (c *noMisusedPromisesChecker) checkHeritageTypeForMemberReturningVoid(
 	if heritageMember == nil {
 		return
 	}
-	memberType := c.ctx.TypeChecker.GetTypeOfSymbolAtLocation(
-		heritageMember,
-		nodeMember,
-	)
+	memberType := c.ctx.TypeChecker.GetTypeOfSymbolAtLocation(heritageMember, nodeMember)
 	if !c.isVoidReturningFunctionType(nodeMember, memberType) {
 		return
 	}
@@ -937,22 +825,7 @@ func (c *noMisusedPromisesChecker) checkJSXAttribute(node *ast.Node) {
 	if expression == nil {
 		return
 	}
-	if c.isGuaranteedNonCallable(expression, 0) {
-		return
-	}
-	unwrapped := skipParensNoJSDoc(expression)
-	if isCheapNonContextSensitiveExpr(unwrapped, 0) || unwrapped.Kind == ast.KindJsxFragment || isIntrinsicLiteralExpression(unwrapped) {
-		if !c.returnsThenable(expression) {
-			return
-		}
-		contextualType := checker.Checker_getContextualType(c.ctx.TypeChecker, attr.Initializer, checker.ContextFlagsNone)
-		if contextualType != nil && c.isVoidReturningFunctionType(attr.Initializer, contextualType) {
-			c.ctx.ReportNode(attr.Initializer, buildVoidReturnAttributeMessage())
-		}
-		return
-	}
-	contextualType := checker.Checker_getContextualType(c.ctx.TypeChecker, attr.Initializer, checker.ContextFlagsNone)
-	if contextualType != nil && c.isVoidReturningFunctionType(attr.Initializer, contextualType) && c.returnsThenable(expression) {
+	if c.isContextualVoidWithThenableExpr(attr.Initializer, expression) {
 		c.ctx.ReportNode(attr.Initializer, buildVoidReturnAttributeMessage())
 	}
 }
@@ -989,15 +862,12 @@ func (c *noMisusedPromisesChecker) checkArguments(node *ast.Expression) {
 	}
 	allNonCallable := true
 	for _, argument := range args {
-		if !c.isGuaranteedNonCallable(argument, 0) {
+		if !c.isGuaranteedNonCallable(argument) {
 			allNonCallable = false
 			break
 		}
 	}
-	if allNonCallable {
-		return
-	}
-	if c.isPromiseFinallyMethod(node) {
+	if allNonCallable || c.isPromiseFinallyMethod(node) {
 		return
 	}
 
@@ -1009,13 +879,7 @@ func (c *noMisusedPromisesChecker) checkArguments(node *ast.Expression) {
 	// See https://github.com/microsoft/TypeScript/issues/48077
 
 	var unionPartsStack [1]*checker.Type
-	var subTypes []*checker.Type
-	if utils.IsUnionType(t) {
-		subTypes = t.Types()
-	} else {
-		unionPartsStack[0] = t
-		subTypes = unionPartsStack[:]
-	}
+	subTypes := unionParts(t, &unionPartsStack)
 
 	isCall := ast.IsCallExpression(node)
 	// When a call targets a single non-instantiable, non-super, non-import
@@ -1027,26 +891,6 @@ func (c *noMisusedPromisesChecker) checkArguments(node *ast.Expression) {
 	canSkipContextual := callee.Kind != ast.KindSuperKeyword && !ast.IsImportCall(node)
 	nonNullishSubTypeCount := 0
 	minRestIndex := len(args)
-
-	// Avoid repeated getTypeOfExpression(callee) inside GetTypeOfSymbolAtLocation
-	// when callee is an identifier: parameter symbols almost never equal callee's
-	// own resolved symbol.
-	var calleeSym *ast.Symbol
-	calleeSymResolved := false
-	calleeIsIdent := ast.IsIdentifier(callee) || ast.IsPrivateIdentifier(callee)
-	getParamType := func(parameter *ast.Symbol) (*checker.Type, bool) {
-		if !calleeIsIdent {
-			return tc.GetTypeOfSymbolAtLocation(parameter, nil), false
-		}
-		if !calleeSymResolved {
-			calleeSymResolved = true
-			calleeSym = tc.GetSymbolAtLocation(callee)
-		}
-		if parameter != calleeSym {
-			return tc.GetTypeOfSymbolAtLocation(parameter, nil), false
-		}
-		return tc.GetTypeOfSymbolAtLocation(parameter, callee), true
-	}
 
 	var statesStack [8]uint8
 	var seenTypeStack [8]*checker.Type
@@ -1071,6 +915,28 @@ func (c *noMisusedPromisesChecker) checkArguments(node *ast.Expression) {
 		seenType = nextSeen
 	}
 
+	recordParamType := func(paramType *checker.Type, idx int) (isNonFnClean bool) {
+		ensureIndex(idx)
+		state := states[idx] | argTouched
+		if paramType == nil || paramType == seenType[idx] || state&(argThenable|argSkip) != 0 {
+			states[idx] = state
+			if paramType == nil || state&(argVoid|argThenable) != 0 {
+				return false
+			}
+			class, locSens := c.classifyFunctionTypeEx(callee, paramType)
+			return class == 0 && !locSens
+		}
+		seenType[idx] = paramType
+		class, locSens := c.classifyFunctionTypeEx(callee, paramType)
+		if mask := classToArgMask(class); mask == argThenable || (mask == argVoid && state&argVoid == 0) {
+			state |= mask
+		}
+		states[idx] = state
+		return class == 0 && !locSens
+	}
+
+	calleeSensitive := isLocationSensitiveNode(callee)
+
 	for _, subType := range subTypes {
 		if utils.IsTypeFlagSet(subType, checker.TypeFlagsNull|checker.TypeFlagsUndefined) {
 			continue
@@ -1080,7 +946,6 @@ func (c *noMisusedPromisesChecker) checkArguments(node *ast.Expression) {
 			canSkipContextual = false
 		}
 
-		// Standard function calls and `new` have two different types of signatures
 		var signatures []*checker.Signature
 		if isCall {
 			signatures = utils.GetCallSignatures(tc, subType)
@@ -1122,14 +987,11 @@ func (c *noMisusedPromisesChecker) checkArguments(node *ast.Expression) {
 					}
 				}
 			}
-			fixedInspected := min(len(args), maxFixed)
-			for fixedInspected > 0 && c.isGuaranteedNonCallable(args[fixedInspected-1], 0) {
-				fixedInspected--
-			}
-			if fixedInspected > 0 {
-				ensureIndex(fixedInspected - 1)
+			if lastFixed := c.lastCallableArgIndex(args, 0, min(len(args), maxFixed)); lastFixed >= 0 {
+				ensureIndex(lastFixed)
 			}
 		}
+
 		overloaded := len(signatures) > 1
 		for _, signature := range signatures {
 			hasTypeParams := len(signature.TypeParameters()) != 0
@@ -1143,118 +1005,50 @@ func (c *noMisusedPromisesChecker) checkArguments(node *ast.Expression) {
 					minRestIndex = restIdx
 				}
 			}
-			// Track whether every parameter of this non-generic, non-rest
-			// signature was classified as 0 (neither void nor thenable, and not
-			// location-sensitive) so repeated calls to the same signature can
-			// bypass parameter scanning entirely.
 			canCacheSigNonFn := !hasTypeParams && !sigHasRest && len(params) <= len(args)
 			for index, parameter := range params {
 				if index >= len(args) {
 					break
 				}
 				decl := parameter.ValueDeclaration()
-				isRest := decl != nil && utils.IsRestParameterDeclaration(decl)
-
-				// If this is a 'rest' parameter, check all of the argument indices
-				// from the current argument to the end.
-				if isRest {
+				if decl != nil && utils.IsRestParameterDeclaration(decl) {
 					canCacheSigNonFn = false
 					if index < minRestIndex {
 						minRestIndex = index
 					}
-					paramType, _ := getParamType(parameter)
+					paramType := tc.GetTypeOfSymbolAtLocation(parameter, callee)
 					if checker.Checker_isArrayType(tc, paramType) {
-						// Unwrap 'Array<MaybeVoidFunction>' to 'MaybeVoidFunction',
-						// so that we'll handle it in the same way as a non-rest
-						// 'param: MaybeVoidFunction'. Classify elemType once for the
-						// entire variadic tail instead of once per passed argument.
-						lastCandidate := -1
-						for i := len(args) - 1; i >= index; i-- {
-							if !c.isGuaranteedNonCallable(args[i], 0) {
-								lastCandidate = i
-								break
-							}
-						}
+						lastCandidate := c.lastCallableArgIndex(args, index, len(args))
 						if lastCandidate < 0 {
 							continue
 						}
 						ensureIndex(lastCandidate)
 						elemType := checker.Checker_getTypeArguments(tc, paramType)[0]
-						mask := argTouched
-						if elemType != nil {
-							needsCheck := false
-							needVoidCheck := false
+						mask := argTouched | classToArgMask(c.classifyFunctionType(callee, elemType))
+						if mask&argThenable != 0 {
 							for i := index; i <= lastCandidate; i++ {
-								if states[i]&(argThenable|argSkip) == 0 && seenType[i] != elemType && !c.isGuaranteedNonCallable(args[i], 0) {
-									needsCheck = true
-									if states[i]&argVoid == 0 {
-										needVoidCheck = true
-										break
-									}
-								}
-							}
-							if needsCheck {
-								class := c.classifyFunctionType(callee, elemType)
-								if class&typeClassThenable != 0 {
-									mask |= argThenable
-								} else if needVoidCheck && class&typeClassVoid != 0 {
-									mask |= argVoid
-								}
-							}
-							if mask&argThenable != 0 {
-								for i := index; i <= lastCandidate; i++ {
-									states[i] |= mask
-								}
-							} else {
-								for i := index; i <= lastCandidate; i++ {
-									if c.isGuaranteedNonCallable(args[i], 0) {
-										continue
-									}
-									if states[i]&(argThenable|argSkip) == 0 {
-										seenType[i] = elemType
-									}
-									states[i] |= mask
-								}
+								states[i] |= mask
 							}
 						} else {
 							for i := index; i <= lastCandidate; i++ {
-								if !c.isGuaranteedNonCallable(args[i], 0) {
-									states[i] |= argTouched
+								if c.isGuaranteedNonCallable(args[i]) {
+									continue
 								}
+								if elemType != nil && states[i]&(argThenable|argSkip) == 0 {
+									seenType[i] = elemType
+								}
+								states[i] |= mask
 							}
 						}
 					} else if checker.IsTupleType(paramType) {
-						// Check each type in the tuple - for example, [boolean, () => void] would
-						// add the index of the second tuple parameter to 'voidReturnIndices'
 						typeArgs := checker.Checker_getTypeArguments(tc, paramType)
 						end := min(len(args), index+len(typeArgs))
-						lastCandidate := -1
-						for i := end - 1; i >= index; i-- {
-							if !c.isGuaranteedNonCallable(args[i], 0) {
-								lastCandidate = i
-								break
-							}
-						}
-						if lastCandidate >= index {
+						if lastCandidate := c.lastCallableArgIndex(args, index, end); lastCandidate >= index {
 							ensureIndex(lastCandidate)
 							for i := index; i <= lastCandidate; i++ {
-								if c.isGuaranteedNonCallable(args[i], 0) {
-									continue
+								if !c.isGuaranteedNonCallable(args[i]) {
+									recordParamType(typeArgs[i-index], i)
 								}
-								paramT := typeArgs[i-index]
-								state := states[i] | argTouched
-								if paramT == nil || paramT == seenType[i] || state&(argThenable|argSkip) != 0 {
-									states[i] = state
-									continue
-								}
-								seenType[i] = paramT
-								class := c.classifyFunctionType(callee, paramT)
-								if class&typeClassThenable != 0 {
-									state |= argThenable
-								} else if state&argVoid == 0 && class&typeClassVoid != 0 {
-									state |= argVoid
-								}
-								states[i] = state
 							}
 						}
 					}
@@ -1266,7 +1060,7 @@ func (c *noMisusedPromisesChecker) checkArguments(node *ast.Expression) {
 					continue
 				}
 				arg := args[index]
-				if c.isGuaranteedNonCallable(arg, 0) {
+				if c.isGuaranteedNonCallable(arg) {
 					canCacheSigNonFn = false
 					continue
 				}
@@ -1279,36 +1073,14 @@ func (c *noMisusedPromisesChecker) checkArguments(node *ast.Expression) {
 					}
 					states[index] |= argCheckedThenable | argConfirmedThenable
 				}
-				paramType, paramNarrowed := getParamType(parameter)
-				if paramNarrowed {
+				paramType := tc.GetTypeOfSymbolAtLocation(parameter, callee)
+				if calleeSensitive && tc.GetTypeOfSymbolAtLocation(parameter, nil) != paramType {
 					canCacheSigNonFn = false
 					canSkipContextual = false
 				}
-				ensureIndex(index)
-				state := states[index] | argTouched
-				if paramType == nil || paramType == seenType[index] || state&(argThenable|argSkip) != 0 {
-					states[index] = state
-					if paramType == nil || state&(argVoid|argThenable) != 0 {
-						canCacheSigNonFn = false
-					} else if canCacheSigNonFn {
-						class, locSens := c.classifyFunctionTypeEx(callee, paramType)
-						if class != 0 || locSens {
-							canCacheSigNonFn = false
-						}
-					}
-					continue
-				}
-				seenType[index] = paramType
-				class, locSens := c.classifyFunctionTypeEx(callee, paramType)
-				if class != 0 || locSens {
+				if !recordParamType(paramType, index) {
 					canCacheSigNonFn = false
 				}
-				if class&typeClassThenable != 0 {
-					state |= argThenable
-				} else if state&argVoid == 0 && class&typeClassVoid != 0 {
-					state |= argVoid
-				}
-				states[index] = state
 			}
 			if canCacheSigNonFn {
 				if c.sigAllNonFn == nil {
@@ -1356,14 +1128,7 @@ func (c *noMisusedPromisesChecker) checkArguments(node *ast.Expression) {
 		}
 		if contextualType != lastContextualType {
 			lastContextualType = contextualType
-			class := c.classifyFunctionType(callee, contextualType)
-			if class&typeClassThenable != 0 {
-				lastContextualMask = argThenable
-			} else if class&typeClassVoid != 0 {
-				lastContextualMask = argVoid
-			} else {
-				lastContextualMask = 0
-			}
+			lastContextualMask = classToArgMask(c.classifyFunctionType(callee, contextualType))
 		}
 		states[i] = state | lastContextualMask
 	}
@@ -1391,10 +1156,6 @@ func (c *noMisusedPromisesChecker) checkClassLikeOrInterfaceNode(node *ast.Node)
 	for _, nodeMember := range node.Members() {
 		name := nodeMember.Name()
 		if name == nil {
-			// Call/construct/index signatures don't have names. TS allows call signatures to mismatch,
-			// and construct signatures can't be async.
-			// TODO - Once we're able to use `checker.isTypeAssignableTo` (v8), we can check an index
-			// signature here against its compatible index signatures in `heritageTypes`
 			continue
 		}
 		if !ast.IsIdentifier(name) && !ast.IsPrivateIdentifier(name) && !ast.IsStringLiteral(name) && !ast.IsNumericLiteral(name) && !ast.IsBigIntLiteral(name) {
@@ -1404,8 +1165,10 @@ func (c *noMisusedPromisesChecker) checkClassLikeOrInterfaceNode(node *ast.Node)
 			continue
 		}
 		if nodeMember.Kind == ast.KindPropertyDeclaration && nodeMember.Type() == nil && !ast.IsInJSFile(nodeMember) {
-			if init := nodeMember.Initializer(); init != nil && c.isGuaranteedNonCallable(init, 0) {
-				continue
+			if sym := c.ctx.TypeChecker.GetMergedSymbol(nodeMember.Symbol()); sym != nil && len(sym.Declarations()) == 1 {
+				if init := nodeMember.Initializer(); init != nil && c.isGuaranteedNonCallable(init) {
+					continue
+				}
 			}
 		}
 		if !c.returnsThenable(nodeMember) {
@@ -1421,11 +1184,7 @@ func (c *noMisusedPromisesChecker) checkClassLikeOrInterfaceNode(node *ast.Node)
 		}
 		memberName := name.Text()
 		for _, heritageType := range heritageTypes {
-			c.checkHeritageTypeForMemberReturningVoid(
-				nodeMember,
-				heritageType,
-				memberName,
-			)
+			c.checkHeritageTypeForMemberReturningVoid(nodeMember, heritageType, memberName)
 		}
 	}
 }
@@ -1434,28 +1193,9 @@ func (c *noMisusedPromisesChecker) checkProperty(node *ast.Node) {
 	tc := c.ctx.TypeChecker
 	if ast.IsPropertyAssignment(node) {
 		property := node.AsPropertyAssignment()
-		if c.isGuaranteedNonCallable(property.Initializer, 0) {
-			return
-		}
-		if isCheapNonContextSensitiveExpr(property.Initializer, 0) {
-			if !c.returnsThenable(property.Initializer) {
-				return
-			}
-			contextualType := checker.Checker_getContextualType(tc, property.Initializer, checker.ContextFlagsNone)
-			if contextualType != nil && c.isVoidReturningFunctionType(property.Initializer, contextualType) {
-				c.ctx.ReportNode(property.Initializer, buildVoidReturnPropertyMessage())
-			}
-			return
-		}
-		contextualType := checker.Checker_getContextualType(tc, property.Initializer, checker.ContextFlagsNone)
-
-		if contextualType != nil && c.isVoidReturningFunctionType(
-			property.Initializer,
-			contextualType,
-		) && c.returnsThenable(property.Initializer) {
+		if c.isContextualVoidWithThenableExpr(property.Initializer, property.Initializer) {
 			if ast.IsFunctionLike(property.Initializer) {
-				returnType := property.Initializer.Type()
-				if returnType != nil {
+				if returnType := property.Initializer.Type(); returnType != nil {
 					c.ctx.ReportNode(returnType, buildVoidReturnPropertyMessage())
 				} else {
 					c.ctx.ReportRange(
@@ -1481,18 +1221,7 @@ func (c *noMisusedPromisesChecker) checkProperty(node *ast.Node) {
 			return
 		}
 		obj := node.Parent
-
-		// Below condition isn't satisfied unless something goes wrong,
-		// but is needed for type checking.
-		// 'node' does not include class method declaration so 'obj' is
-		// always an object literal expression, but after converting 'node'
-		// to TypeScript AST, its type includes MethodDeclaration which
-		// does include the case of class method declaration.
-		if !ast.IsObjectLiteralExpression(obj) {
-			return
-		}
-
-		if !c.returnsThenable(node) {
+		if !ast.IsObjectLiteralExpression(obj) || !c.returnsThenable(node) {
 			return
 		}
 		objType := checker.Checker_getContextualType(tc, obj, checker.ContextFlagsNone)
@@ -1505,16 +1234,9 @@ func (c *noMisusedPromisesChecker) checkProperty(node *ast.Node) {
 		// because TS's getPropertyOfType on the union returns nothing when
 		// the property is missing from any branch.
 		memberName := node.Name().Text()
-		var objOne [1]*checker.Type
-		var objParts []*checker.Type
-		if utils.IsUnionType(objType) {
-			objParts = objType.Types()
-		} else {
-			objOne[0] = objType
-			objParts = objOne[:]
-		}
+		var objBuf [1]*checker.Type
 		var propertySymbol *ast.Symbol
-		for _, part := range objParts {
+		for _, part := range unionParts(objType, &objBuf) {
 			if sym := checker.Checker_getPropertyOfType(tc, part, memberName); sym != nil {
 				propertySymbol = sym
 				break
@@ -1524,11 +1246,7 @@ func (c *noMisusedPromisesChecker) checkProperty(node *ast.Node) {
 			return
 		}
 
-		contextualType := tc.GetTypeOfSymbolAtLocation(
-			propertySymbol,
-			node.Name(),
-		)
-
+		contextualType := tc.GetTypeOfSymbolAtLocation(propertySymbol, node.Name())
 		if c.isVoidReturningFunctionType(node.Name(), contextualType) {
 			if node.Type() != nil {
 				c.ctx.ReportNode(node.Type(), buildVoidReturnPropertyMessage())
@@ -1560,46 +1278,22 @@ func (c *noMisusedPromisesChecker) checkReturnStatement(node *ast.Node) {
 	if functionNode.Type() != nil && !isPossiblyFunctionType(functionNode.Type()) {
 		return
 	}
-
 	if unannotatedFunctionHasNoContextualReturn(functionNode) {
 		return
 	}
-
-	if c.isGuaranteedNonCallable(ret.Expression, 0) {
-		return
-	}
-
-	tc := c.ctx.TypeChecker
-	if isCheapNonContextSensitiveExpr(ret.Expression, 0) {
-		if !c.returnsThenable(ret.Expression) {
-			return
-		}
-		contextualType := checker.Checker_getContextualType(tc, ret.Expression, checker.ContextFlagsNone)
-		if contextualType != nil && c.isVoidReturningFunctionType(ret.Expression, contextualType) {
-			c.ctx.ReportNode(ret.Expression, buildVoidReturnReturnValueMessage())
-		}
-		return
-	}
-
-	contextualType := checker.Checker_getContextualType(tc, ret.Expression, checker.ContextFlagsNone)
-	if contextualType != nil &&
-		c.isVoidReturningFunctionType(
-			ret.Expression,
-			contextualType,
-		) && c.returnsThenable(ret.Expression) {
+	if c.isContextualVoidWithThenableExpr(ret.Expression, ret.Expression) {
 		c.ctx.ReportNode(ret.Expression, buildVoidReturnReturnValueMessage())
 	}
 }
 
 func (c *noMisusedPromisesChecker) checkAssignment(node *ast.BinaryExpression) {
-	if c.isGuaranteedNonCallable(node.Right, 0) {
+	if c.isGuaranteedNonCallable(node.Right) {
 		return
 	}
 	varType := c.ctx.TypeChecker.GetTypeAtLocation(node.Left)
 	if !c.isVoidReturningFunctionType(node.Left, varType) {
 		return
 	}
-
 	if c.returnsThenable(node.Right) {
 		c.ctx.ReportNode(node.Right, buildVoidReturnVariableMessage())
 	}
@@ -1612,11 +1306,7 @@ func (c *noMisusedPromisesChecker) checkVariableDeclaration(node *ast.Node) {
 	}
 
 	// syntactically ignore some known-good cases to avoid touching type info
-	if !isPossiblyFunctionType(decl.Type) {
-		return
-	}
-
-	if c.isGuaranteedNonCallable(decl.Initializer, 0) {
+	if !isPossiblyFunctionType(decl.Type) || c.isGuaranteedNonCallable(decl.Initializer) {
 		return
 	}
 
@@ -1624,7 +1314,6 @@ func (c *noMisusedPromisesChecker) checkVariableDeclaration(node *ast.Node) {
 	if !c.isVoidReturningFunctionType(decl.Initializer, varType) {
 		return
 	}
-
 	if c.returnsThenable(decl.Initializer) {
 		c.ctx.ReportNode(decl.Initializer, buildVoidReturnVariableMessage())
 	}
@@ -1635,7 +1324,6 @@ func (c *noMisusedPromisesChecker) checkBinaryExpression(node *ast.Node) {
 		c.checkConditional(node, false)
 		return
 	}
-
 	if c.opts.ChecksVoidReturn && c.opts.ChecksVoidReturnOpts.Variables && ast.IsAssignmentExpression(node, false) {
 		c.checkAssignment(node.AsBinaryExpression())
 	}
@@ -1666,10 +1354,7 @@ var NoMisusedPromisesRule = rule.CreateRule(rule.Rule{
 	RequiresTypeInfo: true,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		opts := parseOptions(options)
-		c := &noMisusedPromisesChecker{
-			ctx:  ctx,
-			opts: opts,
-		}
+		c := &noMisusedPromisesChecker{ctx: ctx, opts: opts}
 
 		listeners := rule.RuleListeners{}
 		if opts.ChecksConditionals || (opts.ChecksVoidReturn && opts.ChecksVoidReturnOpts.Variables) {
