@@ -35,17 +35,7 @@ const (
 	argVoid
 	argThenable
 	argSkip
-	argCheckedThenable
-	argConfirmedThenable
 )
-
-func unionParts(t *checker.Type, buf *[1]*checker.Type) []*checker.Type {
-	if utils.IsUnionType(t) {
-		return t.Types()
-	}
-	buf[0] = t
-	return buf[:]
-}
 
 func classToArgMask(class uint8) uint8 {
 	if class&typeClassThenable != 0 {
@@ -62,23 +52,6 @@ func skipParensNoJSDoc(expr *ast.Node) *ast.Node {
 		return expr
 	}
 	return ast.SkipOuterExpressions(expr, ast.OEKParentheses|ast.OEKExcludeJSDocTypeAssertion)
-}
-
-// Keyword and string literal expressions resolve in tsgo without numeric text
-// parsing, sub-expression evaluation, anonymous object/template construction,
-// or contextual type queries.
-func isIntrinsicLiteralExpression(expr *ast.Node) bool {
-	if expr == nil {
-		return false
-	}
-	expr = skipParensNoJSDoc(expr)
-	switch expr.Kind {
-	case ast.KindStringLiteral, ast.KindNoSubstitutionTemplateLiteral,
-		ast.KindTrueKeyword, ast.KindFalseKeyword, ast.KindNullKeyword:
-		return true
-	default:
-		return false
-	}
 }
 
 // isLocationSensitiveNode mirrors the AST shapes for which tsgo's
@@ -207,40 +180,6 @@ func syntacticGlobalKinds(expr *ast.Node, depth int, includeAggregates bool) (ui
 		return tk | fk, fok
 	}
 	return 0, false
-}
-
-// isCheapNonContextSensitiveExpr identifies simple expression forms whose type
-// resolution does not depend on an enclosing contextual type and does not
-// eagerly evaluate subtrees or construct anonymous object/array/literal types.
-func isCheapNonContextSensitiveExpr(expr *ast.Node, depth int) bool {
-	if expr == nil || depth > 8 {
-		return false
-	}
-	expr = skipParensNoJSDoc(expr)
-	switch expr.Kind {
-	case ast.KindIdentifier, ast.KindThisKeyword:
-		return true
-	case ast.KindAsExpression, ast.KindTypeAssertionExpression:
-		return !ast.IsConstAssertion(expr) &&
-			(isIntrinsicLiteralExpression(expr.Expression()) || isCheapNonContextSensitiveExpr(expr.Expression(), depth+1))
-	case ast.KindPropertyAccessExpression:
-		return isCheapNonContextSensitiveExpr(expr.Expression(), depth+1)
-	case ast.KindElementAccessExpression:
-		el := expr.AsElementAccessExpression()
-		arg := skipParensNoJSDoc(el.ArgumentExpression)
-		return isCheapNonContextSensitiveExpr(el.Expression, depth+1) &&
-			(arg != nil && arg.Kind == ast.KindNumericLiteral || isIntrinsicLiteralExpression(arg) || isCheapNonContextSensitiveExpr(arg, depth+1))
-	case ast.KindNonNullExpression:
-		return isCheapNonContextSensitiveExpr(expr.Expression(), depth+1)
-	case ast.KindBinaryExpression:
-		bin := expr.AsBinaryExpression()
-		switch bin.OperatorToken.Kind {
-		case ast.KindAmpersandAmpersandToken, ast.KindBarBarToken, ast.KindQuestionQuestionToken:
-			return (isIntrinsicLiteralExpression(bin.Left) || isCheapNonContextSensitiveExpr(bin.Left, depth+1)) &&
-				(isIntrinsicLiteralExpression(bin.Right) || isCheapNonContextSensitiveExpr(bin.Right, depth+1))
-		}
-	}
-	return false
 }
 
 // In TypeScript files, unannotated function declarations, class methods, and
@@ -444,10 +383,8 @@ type noMisusedPromisesChecker struct {
 
 	checkedNodes map[*ast.Node]struct{}
 	// Per-file memoization of function-type classification (void vs thenable
-	// return). Entries that invoked utils.IsThenableType carry
-	// typeClassLocationSensitive and are only reused for non-location-sensitive
-	// AST nodes; types with zero call signatures or only void/undefined/null/
-	// never/any returns never consult `node` and are reused for all nodes.
+	// return). A lookup of a `then` symbol at a particular location can
+	// observe narrowing. Results without such a lookup are valid everywhere.
 	typeClassCache map[*checker.Type]uint8
 	// Non-generic, non-rest signatures whose every parameter has neither void
 	// nor thenable call signatures (and did not consult location-sensitive `node`).
@@ -565,42 +502,24 @@ func (c *noMisusedPromisesChecker) lastCallableArgIndex(args []*ast.Node, start,
 
 // classifyFunctionTypeEx returns typeClassThenable if any call signature of any
 // union constituent returns a thenable, typeClassVoid if none return a thenable
-// and at least one returns void, or 0 otherwise. Also reports whether
-// utils.IsThenableType was invoked (making the result potentially sensitive to
-// location-dependent symbol narrowing).
+// and at least one returns void, or 0 otherwise. Also reports whether the
+// result could depend on narrowing at node.
 func (c *noMisusedPromisesChecker) classifyFunctionTypeEx(node *ast.Node, t *checker.Type) (class uint8, locationSensitive bool) {
 	if t == nil {
 		return 0, false
 	}
 	nodeSensitive := isLocationSensitiveNode(node)
-	if c.typeClassCache != nil {
-		if cached, ok := c.typeClassCache[t]; ok {
-			if cached&typeClassLocationSensitive == 0 || !nodeSensitive {
-				return cached & (typeClassVoid | typeClassThenable), cached&typeClassLocationSensitive != 0
-			}
-		}
+	if cached, ok := c.typeClassCache[t]; ok && (cached&typeClassLocationSensitive == 0 || !nodeSensitive) {
+		return cached & (typeClassVoid | typeClassThenable), cached&typeClassLocationSensitive != 0
 	}
 
 	tc := c.ctx.TypeChecker
-	var buf [1]*checker.Type
-	for _, part := range unionParts(t, &buf) {
+	for _, part := range utils.UnionTypeParts(t) {
 		for _, sig := range utils.GetCallSignatures(tc, part) {
 			returnType := checker.Checker_getReturnTypeOfSignature(tc, sig)
-			// Non-union void/undefined/null/never/any never map to an apparent
-			// object type (unlike `unknown` under strictNullChecks: false) and
-			// therefore can never have a `then` property.
-			if returnType != nil {
-				flags := checker.Type_flags(returnType)
-				if flags&checker.TypeFlagsUnion == 0 &&
-					flags&(checker.TypeFlagsVoid|checker.TypeFlagsUndefined|checker.TypeFlagsNull|checker.TypeFlagsNever|checker.TypeFlagsAny) != 0 {
-					if flags&checker.TypeFlagsVoid != 0 {
-						class |= typeClassVoid
-					}
-					continue
-				}
-			}
-			locationSensitive = true
-			if utils.IsThenableType(tc, node, returnType) {
+			thenable, usedLocation := utils.CheckThenableType(tc, node, returnType)
+			locationSensitive = locationSensitive || usedLocation
+			if thenable {
 				class = typeClassThenable
 				goto done
 			}
@@ -684,19 +603,22 @@ func (c *noMisusedPromisesChecker) checkArrayPredicates(node *ast.Node) {
 	}
 }
 
-func (c *noMisusedPromisesChecker) isFunctionParam(param *ast.Symbol, node *ast.Node) bool {
-	tc := c.ctx.TypeChecker
-	t := checker.Checker_getApparentType(tc, tc.GetTypeOfSymbolAtLocation(param, node))
-	if t == nil {
+// Named values can rule out a callback without resolving the enclosing call
+// or JSX component. Leave return types untouched until we find a void target.
+func (c *noMisusedPromisesChecker) canSkipCallbackReference(node *ast.Node) bool {
+	if !ast.IsDottedName(node) {
 		return false
 	}
-	var buf [1]*checker.Type
-	for _, part := range unionParts(t, &buf) {
-		if len(utils.GetCallSignatures(tc, part)) != 0 {
-			return true
-		}
+	tc := c.ctx.TypeChecker
+	// A function declaration is already known to be callable.
+	if ast.IsIdentifier(node) && utils.IsSymbolFlagSet(tc.GetResolvedSymbol(node), ast.SymbolFlagsFunction) {
+		return false
 	}
-	return false
+	t := tc.GetApparentType(tc.GetTypeAtLocation(node))
+	if class, ok := c.typeClassCache[t]; ok && class&typeClassLocationSensitive == 0 {
+		return class&typeClassThenable == 0
+	}
+	return !utils.HasCallableConstituent(tc, t)
 }
 
 // Variation on the thenable check which requires all forms of the type (read:
@@ -706,19 +628,21 @@ func (c *noMisusedPromisesChecker) isFunctionParam(param *ast.Symbol, node *ast.
 func (c *noMisusedPromisesChecker) isAlwaysThenable(node *ast.Node) bool {
 	tc := c.ctx.TypeChecker
 	apparent := checker.Checker_getApparentType(tc, tc.GetTypeAtLocation(node))
-	var buf [1]*checker.Type
-	for _, subType := range unionParts(apparent, &buf) {
+	for _, subType := range utils.UnionTypeParts(apparent) {
 		thenProp := checker.Checker_getPropertyOfType(tc, subType, "then")
 		if thenProp == nil {
 			return false
 		}
 		thenType := tc.GetTypeOfSymbolAtLocation(thenProp, node)
-		var thenBuf [1]*checker.Type
 		hasThenableSignature := false
-		for _, thenSubType := range unionParts(thenType, &thenBuf) {
+		for _, thenSubType := range utils.UnionTypeParts(thenType) {
 			for _, signature := range utils.GetCallSignatures(tc, thenSubType) {
 				params := checker.Signature_parameters(signature)
-				if len(params) != 0 && c.isFunctionParam(params[0], node) {
+				if len(params) == 0 {
+					continue
+				}
+				paramType := tc.GetTypeOfSymbolAtLocation(params[0], node)
+				if utils.HasCallableConstituent(tc, tc.GetApparentType(paramType)) {
 					hasThenableSignature = true
 					break
 				}
@@ -812,18 +736,10 @@ func (c *noMisusedPromisesChecker) checkJSXAttribute(node *ast.Node) {
 		return
 	}
 	expression := attr.Initializer.AsJsxExpression().Expression
-	if expression == nil || c.isGuaranteedNonCallable(expression) {
+	if expression == nil || c.isGuaranteedNonCallable(expression) || c.canSkipCallbackReference(expression) {
 		return
 	}
-	// Resolving a JSX attribute's context can instantiate the entire component.
-	// Keep the value-first check local to JSX for expressions independent of it.
-	var misused bool
-	if isCheapNonContextSensitiveExpr(expression, 0) || isIntrinsicLiteralExpression(expression) {
-		misused = c.returnsThenable(expression) && c.expectsVoidCallback(attr.Initializer)
-	} else {
-		misused = c.expectsVoidCallback(attr.Initializer) && c.returnsThenable(expression)
-	}
-	if misused {
+	if c.expectsVoidCallback(attr.Initializer) && c.returnsThenable(expression) {
 		c.ctx.ReportNode(attr.Initializer, buildVoidReturnAttributeMessage())
 	}
 }
@@ -876,8 +792,7 @@ func (c *noMisusedPromisesChecker) checkArguments(node *ast.Expression) {
 	// We can't use checker.getResolvedSignature alone because it prefers an early '() => void' over a later '() => Promise<void>'
 	// See https://github.com/microsoft/TypeScript/issues/48077
 
-	var unionPartsStack [1]*checker.Type
-	subTypes := unionParts(t, &unionPartsStack)
+	subTypes := utils.UnionTypeParts(t)
 
 	isCall := ast.IsCallExpression(node)
 	// When a call targets a single non-instantiable, non-super, non-import
@@ -926,10 +841,7 @@ func (c *noMisusedPromisesChecker) checkArguments(node *ast.Expression) {
 		}
 		seenType[idx] = paramType
 		class, locSens := c.classifyFunctionTypeEx(callee, paramType)
-		if mask := classToArgMask(class); mask == argThenable || (mask == argVoid && state&argVoid == 0) {
-			state |= mask
-		}
-		states[idx] = state
+		states[idx] = state | classToArgMask(class)
 		return class == 0 && !locSens
 	}
 
@@ -1062,14 +974,11 @@ func (c *noMisusedPromisesChecker) checkArguments(node *ast.Expression) {
 					canCacheSigNonFn = false
 					continue
 				}
-				if overloaded && (index >= len(states) || states[index]&argCheckedThenable == 0) && isCheapNonContextSensitiveExpr(arg, 0) {
+				if overloaded && (index >= len(states) || states[index]&argTouched == 0) && c.canSkipCallbackReference(arg) {
 					ensureIndex(index)
-					if !c.returnsThenable(arg) {
-						states[index] |= argSkip
-						canCacheSigNonFn = false
-						continue
-					}
-					states[index] |= argCheckedThenable | argConfirmedThenable
+					states[index] |= argSkip
+					canCacheSigNonFn = false
+					continue
 				}
 				paramType := tc.GetTypeOfSymbolAtLocation(parameter, callee)
 				if calleeSensitive && tc.GetTypeOfSymbolAtLocation(parameter, nil) != paramType {
@@ -1108,35 +1017,21 @@ func (c *noMisusedPromisesChecker) checkArguments(node *ast.Expression) {
 		if state&(argTouched|argThenable|argSkip) != argTouched {
 			continue
 		}
-		if canSkipContextual && i < minRestIndex {
-			continue
-		}
 		arg := args[i]
-		if state&argCheckedThenable == 0 && isCheapNonContextSensitiveExpr(arg, 0) {
-			if !c.returnsThenable(arg) {
-				states[i] = state | argSkip
+		if !canSkipContextual || i >= minRestIndex {
+			if c.canSkipCallbackReference(arg) {
 				continue
 			}
-			state |= argCheckedThenable | argConfirmedThenable
-			states[i] = state
+			contextualType := checker.Checker_getContextualTypeForArgumentAtIndex(tc, node, i)
+			if contextualType != nil && contextualType != seenType[i] {
+				if contextualType != lastContextualType {
+					lastContextualType = contextualType
+					lastContextualMask = classToArgMask(c.classifyFunctionType(callee, contextualType))
+				}
+				state |= lastContextualMask
+			}
 		}
-		contextualType := checker.Checker_getContextualTypeForArgumentAtIndex(tc, node, i)
-		if contextualType == nil || contextualType == seenType[i] {
-			continue
-		}
-		if contextualType != lastContextualType {
-			lastContextualType = contextualType
-			lastContextualMask = classToArgMask(c.classifyFunctionType(callee, contextualType))
-		}
-		states[i] = state | lastContextualMask
-	}
-
-	for i, state := range states {
-		if state&(argVoid|argThenable|argSkip) != argVoid {
-			continue
-		}
-		arg := args[i]
-		if state&argConfirmedThenable != 0 || c.returnsThenable(arg) {
+		if state&(argVoid|argThenable) == argVoid && c.returnsThenable(arg) {
 			c.ctx.ReportNode(arg, buildVoidReturnArgumentMessage())
 		}
 	}

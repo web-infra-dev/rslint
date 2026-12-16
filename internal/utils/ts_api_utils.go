@@ -12,7 +12,9 @@ import (
 
 func UnionTypeParts(t *checker.Type) []*checker.Type {
 	if IsUnionType(t) {
-		return t.Types()
+		// Use the union accessor so Go can inline this helper and avoid
+		// allocating the single-element slice for non-union types.
+		return t.AsUnionType().Types()
 	}
 	return []*checker.Type{t}
 }
@@ -185,6 +187,12 @@ func IsCallback(
 		}
 	}
 
+	return HasCallableConstituent(typeChecker, t)
+}
+
+// HasCallableConstituent checks each member separately. An optional callback,
+// for example, has no call signatures on the union itself.
+func HasCallableConstituent(typeChecker *checker.Checker, t *checker.Type) bool {
 	for _, subType := range UnionTypeParts(t) {
 		if len(GetCallSignatures(typeChecker, subType)) != 0 {
 			return true
@@ -200,7 +208,19 @@ func IsThenableType(
 	node *ast.Node,
 	t *checker.Type,
 ) bool {
+	thenable, _ := CheckThenableType(typeChecker, node, t)
+	return thenable
+}
+
+// CheckThenableType also reports whether the check used node for a type
+// lookup. Without such a lookup the result depends only on t.
+func CheckThenableType(
+	typeChecker *checker.Checker,
+	node *ast.Node,
+	t *checker.Type,
+) (thenable, usedLocation bool) {
 	if t == nil {
+		usedLocation = true
 		t = typeChecker.GetTypeAtLocation(node)
 	}
 	for _, typePart := range UnionTypeParts(checker.Checker_getApparentType(typeChecker, t)) {
@@ -209,17 +229,18 @@ func IsThenableType(
 			continue
 		}
 
+		usedLocation = true
 		thenType := typeChecker.GetTypeOfSymbolAtLocation(then, node)
 
 		for _, subTypePart := range UnionTypeParts(thenType) {
 			for _, signature := range checker.Checker_getSignaturesOfType(typeChecker, subTypePart, checker.SignatureKindCall) {
 				if len(checker.Signature_parameters(signature)) != 0 && IsCallback(typeChecker, checker.Signature_parameters(signature)[0], node) {
-					return true
+					return true, usedLocation
 				}
 			}
 		}
 	}
-	return false
+	return false, usedLocation
 }
 
 func GetWellKnownSymbolPropertyOfType(t *checker.Type, name string, typeChecker *checker.Checker) *ast.Symbol {

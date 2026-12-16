@@ -427,6 +427,28 @@ class SubClass extends BaseClass {
 			},
 		},
 		[]rule_tester.InvalidTestCase{
+			// A later overload can return a promise, even through an optional callback.
+			{
+				Code: `
+declare function format(key: 0): string;
+declare function format(key: 1): Promise<string>;
+declare const handler: typeof format | undefined;
+type Handler = ((key: 1) => void) | undefined;
+declare function put(value: Handler): void;
+declare function put(key: string, value: Handler): void;
+declare function recordValues(...values: Handler[]): void;
+declare function Widget(props: { format: Handler }): any;
+put(handler);
+recordValues(handler);
+const el = <Widget format={handler} />;
+`,
+				Tsx: true,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "voidReturnArgument", Line: 10},
+					{MessageId: "voidReturnArgument", Line: 11},
+					{MessageId: "voidReturnAttribute", Line: 12},
+				},
+			},
 			// JSX attributes with async callbacks, identifiers, member accesses, and ternaries.
 			{
 				Code: `
@@ -894,17 +916,45 @@ func buildObjectLiteralReturnsFixture(count int) string {
 	return sb.String()
 }
 
-func buildInferredPropertiesFixture(overloads int, property string) string {
+func buildFormatOverloads(overloads int) string {
 	var sb strings.Builder
 	for i := range overloads {
 		fmt.Fprintf(&sb, "declare function format(key: %d): string;\n", i)
 	}
+	return sb.String()
+}
+
+func buildInferredPropertiesFixture(overloads int, property string) string {
+	var sb strings.Builder
+	sb.WriteString(buildFormatOverloads(overloads))
 	sb.WriteString("export const columns = [\n")
 	for i := range 200 {
 		fmt.Fprintf(&sb, "  { id: %d, %s },\n", i, property)
 	}
 	sb.WriteString("];\n")
 	return sb.String()
+}
+
+var nonVoidTargets = []struct{ name, declaration, use string }{
+	{
+		"OverloadedCall",
+		"declare function put(value: unknown): void;\ndeclare function put(key: string, value: unknown): void;",
+		"put(format);",
+	},
+	{
+		"RestArgument",
+		"declare function recordValues(...values: unknown[]): void;",
+		"recordValues(format);",
+	},
+	{
+		"JSXAttribute",
+		"declare function Widget(props: { format: (key: 0) => string }): any;",
+		"<Widget format={format} />;",
+	},
+}
+
+func buildNonVoidTargetFixture(overloads int, declaration, use string) string {
+	return "export {};\n" + buildFormatOverloads(overloads) + declaration + "\n" + strings.Repeat(use+"\n", 200)
 }
 
 func buildJSXObjectLiteralStyleFixture(count int) string {
@@ -1122,14 +1172,26 @@ func measureLintPassCost(t *testing.T, fileName string, code string) (allocs flo
 }
 
 func TestNoMisusedPromisesObjectLiteralAllocsAndVariadicScaling(t *testing.T) {
+	// Adding overloads to a callback should not add allocations at each use.
+	checkOverloads := func(t *testing.T, fileName, singleCode, overloadedCode string) {
+		t.Helper()
+		single := measureLintPassAllocs(t, fileName, singleCode)
+		overloaded := measureLintPassAllocs(t, fileName, overloadedCode)
+		if extra := overloaded - single; extra > 20 {
+			t.Fatalf("32 overloads added %.1f allocs/pass over one signature (%.1f vs %.1f), want <= 20", extra, overloaded, single)
+		}
+	}
+	for _, target := range nonVoidTargets {
+		t.Run("non-void targets skip overloads/"+target.name, func(t *testing.T) {
+			checkOverloads(t, "target.tsx",
+				buildNonVoidTargetFixture(1, target.declaration, target.use),
+				buildNonVoidTargetFixture(32, target.declaration, target.use))
+		})
+	}
+
 	for _, property := range []string{"format", "render: format", "getFormatter() { return format; }"} {
 		t.Run("inferred properties skip overloads/"+property, func(t *testing.T) {
-			// With no target callback type, adding overloads should cost nothing per property.
-			single := measureLintPassAllocs(t, "columns.ts", buildInferredPropertiesFixture(1, property))
-			overloaded := measureLintPassAllocs(t, "columns.ts", buildInferredPropertiesFixture(32, property))
-			if extra := overloaded - single; extra > 20 {
-				t.Fatalf("32 overloads added %.1f allocs/pass over one signature (%.1f vs %.1f), want <= 20", extra, overloaded, single)
-			}
+			checkOverloads(t, "columns.ts", buildInferredPropertiesFixture(1, property), buildInferredPropertiesFixture(32, property))
 		})
 	}
 
@@ -1365,6 +1427,12 @@ func runNoMisusedPromisesBenchmark(b *testing.B, fileName string, code string) {
 }
 
 func BenchmarkNoMisusedPromises(b *testing.B) {
+	for _, target := range nonVoidTargets {
+		b.Run("NonVoid"+target.name, func(b *testing.B) {
+			runNoMisusedPromisesBenchmark(b, "target.tsx", buildNonVoidTargetFixture(32, target.declaration, target.use))
+		})
+	}
+
 	b.Run("InferredProperties", func(b *testing.B) {
 		runNoMisusedPromisesBenchmark(b, "columns.ts", buildInferredPropertiesFixture(32, "format"))
 	})
