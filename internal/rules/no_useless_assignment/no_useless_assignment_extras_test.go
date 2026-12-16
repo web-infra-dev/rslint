@@ -4125,6 +4125,9 @@ func TestNoUselessAssignmentFastPathSoundness(t *testing.T) {
 		{Code: `function f() { const a = 1, b = a; return b; }`},
 		{Code: `function f(o: { a: number; b?: number }) { const { a, b = a } = o; return b; }`},
 		{Code: `function f(o: number[]) { const [a, b = a] = o; return b; }`},
+		{Code: `function f(items) { const [, { id: key, ...data }] = items; return [key, data]; }`},
+		// A default can be skipped, leaving a path to the return.
+		{Code: `function f(obj) { const { a, b = class { static { throw 1; } } } = obj; return a; }`},
 		// Closures, nested functions, async, generators, class static blocks.
 		{Code: `const HELPER = 42; export function run() { return HELPER; }`},
 		{Code: `function f() { const a = 1; const fn = () => a; return fn; }`},
@@ -4264,6 +4267,32 @@ export function last() {
   ({ [key]: dest } = (class { static { throw 1; } }, obj));
 }`,
 			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 2, Column: 9}},
+		},
+		// The first binding is written before the next key throws, even
+		// when the declaration is the first statement in its block.
+		{
+			Code: `function f(obj) {
+  const { a, [class { static { throw 1; } }.name]: b } = obj;
+  return a;
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 2, Column: 11}},
+		},
+		// The first key reads a, the second throws after b and before c.
+		{
+			Code: `function f(obj) {
+  const { a, [a]: b, [class { static { throw 1; } }.name]: c } = obj;
+  return a + b + c;
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 2, Column: 19}},
+		},
+		// The RHS consumes the preceding write before the nested key runs.
+		{
+			Code: `function f(obj) {
+  const source = obj;
+  const [a, , { [class { static { throw 1; } }.name]: b }] = source;
+  return a + b;
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 3, Column: 10}},
 		},
 		// Unreachable read after `return` / exhaustive `if` / static-block throw.
 		{

@@ -88,7 +88,16 @@ func (w *fastLivenessWalker) activate(id *ast.Node) {
 func (w *fastLivenessWalker) walkStmt(stmt *ast.Node) bool {
 	switch stmt.Kind {
 	case ast.KindVariableStatement:
-		return w.walkVariableDeclarationList(stmt.AsVariableStatement().DeclarationList)
+		list := stmt.AsVariableStatement().DeclarationList.AsVariableDeclarationList()
+		for _, decl := range list.Declarations.Nodes {
+			if decl.Initializer() == nil {
+				continue
+			}
+			if !w.walkExpr(decl.Initializer()) || !walkTargetIdentifiers(decl.Name(), plainBinding, w.activate) {
+				return false
+			}
+		}
+		return true
 	case ast.KindExpressionStatement:
 		expr := ast.SkipParentheses(stmt.Expression())
 		// A compound assignment reads its target before it writes it.
@@ -119,27 +128,11 @@ func (w *fastLivenessWalker) walkStmt(stmt *ast.Node) bool {
 	}
 }
 
-func (w *fastLivenessWalker) walkVariableDeclarationList(list *ast.Node) bool {
-	for _, decl := range list.AsVariableDeclarationList().Declarations.Nodes {
-		if decl.Initializer() == nil {
-			continue
-		}
-		if !w.walkExpr(decl.Initializer()) {
-			return false
-		}
-		name := decl.Name()
-		if ast.IsIdentifier(name) {
-			w.activate(name)
-			continue
-		}
-		// Only earlier declarations are active while we inspect keys and
-		// defaults. Reads between elements of one pattern need CFG ordering.
-		if !w.walkExpr(name) {
-			return false
-		}
-		utils.CollectBindingNames(name, func(id *ast.Node, _ string) { w.activate(id) })
-	}
-	return true
+// A computed key or default can execute between writes even in the first
+// declaration of a block. Leave that ordering to cfg.DeadWrites.
+func plainBinding(element *ast.Node) bool {
+	binding := element.AsBindingElement()
+	return binding.Initializer == nil && (binding.PropertyName == nil || !ast.IsComputedPropertyName(binding.PropertyName))
 }
 
 // Expressions never activate writes. Each operand of a short-circuit or
@@ -180,6 +173,11 @@ func (w *fastLivenessWalker) visitExpr(node *ast.Node) bool {
 		return false
 	case ast.KindFunctionExpression, ast.KindArrowFunction, ast.KindJsxClosingElement, ast.KindJsxClosingFragment:
 		return false
+	case ast.KindBinaryExpression:
+		// The RHS runs before any reads or writes in the target pattern.
+		if ast.IsDestructuringAssignment(node) {
+			return true
+		}
 	case ast.KindClassExpression, ast.KindDecorator, ast.KindMethodDeclaration, ast.KindGetAccessor, ast.KindSetAccessor:
 		// Computed names, decorators and static initializers run in the
 		// enclosing path. Let the shared CFG handle their evaluation order.

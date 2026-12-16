@@ -141,7 +141,7 @@ func collectAssignmentNode(ctx *rule.RuleContext, node *ast.Node, collector *ass
 			return
 		}
 		// Every name in a destructuring declaration has the same root.
-		forEachTargetIdentifier(decl.Name(), func(id *ast.Node) {
+		walkTargetIdentifiers(decl.Name(), nil, func(id *ast.Node) {
 			if sym := symbolOfTarget(ctx, id); sym != nil && len(sym.Declarations()) != 0 {
 				collector.add(id, root, sym)
 			}
@@ -163,7 +163,7 @@ func collectAssignmentNode(ctx *rule.RuleContext, node *ast.Node, collector *ass
 }
 
 func collectExpressionAssignment(ctx *rule.RuleContext, target *ast.Node, collector *assignments) {
-	forEachTargetIdentifier(target, func(identifier *ast.Node) {
+	walkTargetIdentifiers(target, nil, func(identifier *ast.Node) {
 		sym := symbolOfTarget(ctx, identifier)
 		if sym == nil {
 			return
@@ -180,51 +180,29 @@ func collectExpressionAssignment(ctx *rule.RuleContext, target *ast.Node, collec
 	})
 }
 
-// forEachTargetIdentifier yields every identifier an assignment target writes
-// to, mirroring ESLint's `extractIdentifiersFromPattern`. A target wrapped in
-// a TS assertion — `x as T`, `x!`, `x satisfies T`, `<T>x` — yields nothing:
-// upstream does not treat those wrappers as patterns, so such a write is
-// invisible to the rule.
-func forEachTargetIdentifier(node *ast.Node, cb func(*ast.Node)) {
-	node = ast.SkipParentheses(node)
+// walkTargetIdentifiers uses the compiler's targets for both declarations and
+// assignments. Only parentheses are transparent here. As in ESLint, a target
+// wrapped in a TypeScript assertion is not a pattern.
+// If accept is supplied, stop before entering an unsupported element.
+func walkTargetIdentifiers(node *ast.Node, accept func(*ast.Node) bool, visit func(*ast.Node)) bool {
 	if node == nil {
-		return
+		return true // An omitted array binding has no target.
 	}
-	switch node.Kind {
-	case ast.KindIdentifier:
-		cb(node)
-
-	case ast.KindObjectBindingPattern, ast.KindArrayBindingPattern:
-		utils.CollectBindingNames(node, func(identifier *ast.Node, _ string) {
-			cb(identifier)
-		})
-
-	case ast.KindObjectLiteralExpression:
-		for _, property := range node.AsObjectLiteralExpression().Properties.Nodes {
-			switch property.Kind {
-			case ast.KindPropertyAssignment:
-				forEachTargetIdentifier(property.AsPropertyAssignment().Initializer, cb)
-			case ast.KindShorthandPropertyAssignment:
-				forEachTargetIdentifier(property.AsShorthandPropertyAssignment().Name(), cb)
-			case ast.KindSpreadAssignment:
-				forEachTargetIdentifier(property.AsSpreadAssignment().Expression, cb)
-			}
+	node = ast.SkipParentheses(node)
+	if ast.IsIdentifier(node) {
+		visit(node)
+		return true
+	}
+	for _, element := range ast.GetElementsOfBindingOrAssignmentPattern(node) {
+		if accept != nil && !accept(element) {
+			return false
 		}
-
-	case ast.KindArrayLiteralExpression:
-		for _, element := range node.AsArrayLiteralExpression().Elements.Nodes {
-			forEachTargetIdentifier(element, cb)
-		}
-
-	case ast.KindSpreadElement:
-		forEachTargetIdentifier(node.AsSpreadElement().Expression, cb)
-
-	case ast.KindBinaryExpression:
-		binary := node.AsBinaryExpression()
-		if binary.OperatorToken.Kind == ast.KindEqualsToken {
-			forEachTargetIdentifier(binary.Left, cb)
+		target := ast.GetTargetOfBindingOrAssignmentElement(element)
+		if !walkTargetIdentifiers(target, accept, visit) {
+			return false
 		}
 	}
+	return true
 }
 
 // symbolOfTarget resolves the variable an assignment target names. Declaration
