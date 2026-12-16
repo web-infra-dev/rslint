@@ -57,12 +57,7 @@ var nonCallableCandidateNames = [...]string{
 	"Temporal",
 }
 
-func sourceMayUseNonCallableGlobal(sourceFile *ast.SourceFile) bool {
-	// Keep references through configured global objects as well, including
-	// computed access whose property name is not a literal.
-	return utils.SourceFileMayHaveAnyIdentifier(sourceFile, nonCallableCandidateNames[:]...)
-}
-
+// Include declared global objects because a computed property can hide the built-in name.
 func sourceMayUseDeclaredNonCallableGlobal(ctx rule.RuleContext) bool {
 	var names [len(nonCallableCandidateNames)]string
 	n := 0

@@ -76,10 +76,6 @@ var regexpGlobalObjectNames = [...]string{
 	"window",
 }
 
-func sourceMayUseRegExp(sourceFile *ast.SourceFile) bool {
-	return utils.SourceFileMayHaveAnyIdentifier(sourceFile, "RegExp", "global", "globalThis", "self", "window")
-}
-
 func sourceMayUseDeclaredRegExp(ctx rule.RuleContext) bool {
 	var names [len(regexpGlobalObjectNames) + 1]string
 	n := 0
