@@ -205,6 +205,30 @@ func TestNewForBuiltinsExtras(t *testing.T) {
 			enforceWithoutFix(`const g = globalThis; const key = "Array"; g[key] = () => []; g.Array(1);`, "g.Array(1)", "Array"),
 			enforceWithoutFix(`const g = globalThis; g[key] = fn; Array();`, "Array()", "Array"),
 			enforceWithoutFix(`const g = globalThis; Object.assign(g, {Array: () => []}); g.Array(1);`, "g.Array(1)", "Array"),
+			// A computed key can change through an assigned destructuring alias.
+			enforceWithoutFix(`const config = {name: "mode"}; globalThis[config.name] = fn; Array();`, "Array()", "Array"),
+			enforceInvalid(`const part = "mo"; globalThis[part + "de"] = fn; Array();`, "Array()", "Array"),
+			enforceWithoutFix(`const g = globalThis; const config = {option: {name: "mode"}}; let option; ({option} = config); update(option); g[config.option.name] = fn; g.Array(1);`, "g.Array(1)", "Array"),
+			enforceWithoutFix(`const config = [{name: "mode"}]; let option; [option] = config; update(option); Reflect.set(globalThis, config[0].name, fn); Array();`, "Array()", "Array"),
+			enforceWithoutFix(`const list = [{name: "mode"}]; update(...list); globalThis[list[0].name] = fn; Array();`, "Array()", "Array"),
+			enforceWithoutFix(`const list = [{}]; update(...list); Object.assign(globalThis, ...list); Array();`, "Array()", "Array"),
+			// The implementation of a mutation helper must itself be unchanged.
+			enforceWithoutFix(`Reflect.set(Object, "assign", install); Object.assign(globalThis, {mode: 1}); Array();`, "Array()", "Array"),
+			enforceWithoutFix(`Object.defineProperty(Reflect, "set", {value: install}); Reflect.set(globalThis, "mode", 1); Array();`, "Array()", "Array"),
+			enforceWithoutFix(`const obj = Object; const set = Reflect.set; set(obj, "assign", install); obj.assign(globalThis, {}); Array();`, "Array()", "Array"),
+			enforceWithoutFix(`Reflect.set(globalThis, "Object", fake); Object.assign(globalThis, {mode: 1}); Array();`, "Array()", "Array"),
+			enforceWithoutFix(`Reflect.set(Object.assign, "call", install); Object.assign.call(null, globalThis, {}); Array();`, "Array()", "Array"),
+			enforceInvalid(`Reflect.set(Object, "extra", fn); Object.assign(globalThis, {mode: 1}); Array();`, "Array()", "Array"),
+			enforceWithoutFix(`const queue = []; Object.assign(queue, {push: install}); queue.push(globalThis); Array();`, "Array()", "Array"),
+			enforceWithoutFix(`const queue = []; Object.defineProperty(queue, "unshift", {value: install}); queue.unshift(globalThis); Array();`, "Array()", "Array"),
+			enforceWithoutFix(`const queue = []; update(...queue, queue); queue.push(globalThis); Array();`, "Array()", "Array"),
+			enforceWithoutFix(`const queue = []; update(queue, ...queue); queue.push(globalThis); Array();`, "Array()", "Array"),
+			// A method receives its base as this, including through an alias.
+			enforceWithoutFix(`const g = globalThis; g.install = function () {this.Array = fn}; g.install(); g.Array(1);`, "g.Array(1)", "Array"),
+			enforceWithoutFix(`globalThis.install = install; globalThis.install(); Array();`, "Array()", "Array"),
+			enforceWithoutFix(`const g = globalThis; Object.assign(g, {install}); globalThis.install?.(); Array();`, "Array()", "Array"),
+			enforceWithoutFix(`const g = globalThis; Reflect.set(g, "install", install); (g.install)(); Array();`, "Array()", "Array"),
+			enforceInvalid(`const g = globalThis; g.mode = 1; g.log(); g.Array();`, "g.Array()", "Array"),
 			// A stable binding does not freeze the object stored in it. Losing
 			// the receiver through a container affects every spelling of the call.
 			enforceWithoutFix(`const g = globalThis; const list = [g]; list[0].Array = fn; g.Array(1);`, "g.Array(1)", "Array"),

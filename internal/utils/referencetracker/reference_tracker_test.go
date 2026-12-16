@@ -177,7 +177,7 @@ func TestRepeatedMutatorBinding(t *testing.T) {
 	refs := &countingRefs{RefStore: ctx.Refs}
 	ctx.Refs = rule.WrapRefStore(refs)
 	written := false
-	NewForWrites(ctx).TrackGlobal("globalThis", &Trace{
+	New(ctx).TrackGlobalWrites(&Trace{
 		Write: func() { t.Error("unexpected unknown write") },
 		Properties: map[string]*Trace{
 			"active": {Write: func() { written = true }},
@@ -206,7 +206,7 @@ func TestRepeatedMutatorBinding(t *testing.T) {
 		ctx.Refs = rule.WrapRefStore(refs)
 		written := false
 		write := func() { written = true }
-		NewForWrites(ctx).TrackGlobal("globalThis", &Trace{
+		New(ctx).TrackGlobalWrites(&Trace{
 			Write: write, Properties: map[string]*Trace{"Array": {Write: write}},
 		})
 		if written != captured || refs.lookups > 2 {

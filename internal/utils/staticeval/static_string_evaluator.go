@@ -932,7 +932,7 @@ func isAggregateLiteral(node *ast.Node) bool {
 // ResolveContainerInitializer follows stable aliases and checks whether the
 // contents of the initializer are still available at this read.
 func (e *StaticStringEvaluator) ResolveContainerInitializer(node *ast.Node) (*ast.Node, bool) {
-	return e.resolveContainerInitializer(node, node, nil)
+	return e.resolveContainerInitializer(node, node, nil, false)
 }
 
 // ResolveArgumentList checks a list just before the consumer unpacks it.
@@ -943,10 +943,20 @@ func (e *StaticStringEvaluator) ResolveArgumentList(node, call *ast.Node) (*ast.
 	if args := call.Arguments(); len(args) != 0 {
 		point = args[len(args)-1]
 	}
-	return e.resolveContainerInitializer(node, point, node.Parent)
+	return e.resolveContainerInitializer(node, point, node.Parent, false)
 }
 
-func (e *StaticStringEvaluator) resolveContainerInitializer(node, point, capture *ast.Node) (*ast.Node, bool) {
+// HasBuiltinArrayMethods checks both the prototype and the instance at the
+// method read. Changes to objects in the list cannot replace its methods.
+func (e *StaticStringEvaluator) HasBuiltinArrayMethods(node *ast.Node) bool {
+	if !e.ensureReferenceFlags() || e.arrayPrototypeMutated {
+		return false
+	}
+	init, unchanged := e.resolveContainerInitializer(node, node, nil, true)
+	return unchanged && ast.IsArrayLiteralExpression(init)
+}
+
+func (e *StaticStringEvaluator) resolveContainerInitializer(node, point, capture *ast.Node, shallow bool) (*ast.Node, bool) {
 	if e == nil || node == nil {
 		return nil, false
 	}
@@ -973,7 +983,7 @@ func (e *StaticStringEvaluator) resolveContainerInitializer(node, point, capture
 			return nil, false
 		}
 		seen[symbol] = true
-		unchanged = unchanged && !e.hasPropertyMutationAt(symbol, point, capture)
+		unchanged = unchanged && !e.hasPropertyMutationAt(symbol, point, capture, shallow)
 		node = utils.SkipAssertionsAndParens(init)
 	}
 	return node, unchanged
@@ -2544,10 +2554,10 @@ func (staticEvaluator *StaticStringEvaluator) hasWrites(symbol *ast.Symbol) bool
 }
 
 func (staticEvaluator *StaticStringEvaluator) hasPropertyMutation(symbol *ast.Symbol) bool {
-	return staticEvaluator.hasPropertyMutationAt(symbol, staticEvaluator.capturePoint, nil)
+	return staticEvaluator.hasPropertyMutationAt(symbol, staticEvaluator.capturePoint, nil, false)
 }
 
-func (staticEvaluator *StaticStringEvaluator) hasPropertyMutationAt(symbol *ast.Symbol, point, capture *ast.Node) bool {
+func (staticEvaluator *StaticStringEvaluator) hasPropertyMutationAt(symbol *ast.Symbol, point, capture *ast.Node, shallow bool) bool {
 	if staticEvaluator.sourceFile == nil ||
 		(staticEvaluator.typeChecker == nil && staticEvaluator.referenceResolver == nil) {
 		return true
@@ -2564,8 +2574,8 @@ func (staticEvaluator *StaticStringEvaluator) hasPropertyMutationAt(symbol *ast.
 	if executionRoot(symbol.Declarations()[0]) != root {
 		return true
 	}
-	for site := range facts.sites[symbol] {
-		if site == capture {
+	for site, direct := range facts.sites[symbol] {
+		if site == capture || shallow && !direct {
 			continue
 		}
 		if executionRoot(site) != root || evaluatedBy(site, point) {
@@ -2603,12 +2613,6 @@ func (staticEvaluator *StaticStringEvaluator) ensureReferenceFlags() bool {
 		staticEvaluator.useReferenceFacts(analysis)
 	}
 	return true
-}
-
-// HasModifiedArrayPrototype reports whether a file may replace methods
-// inherited by array literals.
-func (e *StaticStringEvaluator) HasModifiedArrayPrototype() bool {
-	return !e.ensureReferenceFlags() || e.arrayPrototypeMutated
 }
 
 // ModifiedBuiltinIterators reports the two possible iterator sources
@@ -2683,7 +2687,11 @@ func (staticEvaluator *StaticStringEvaluator) computeReferenceFlags() {
 		}
 		if staticEvaluator.trackCallEscapes && node.Kind == ast.KindBinaryExpression {
 			assignment := node.AsBinaryExpression()
-			if ast.IsIdentifier(utils.SkipAssertionsAndParens(assignment.Left)) && ast.IsAssignmentOperator(assignment.OperatorToken.Kind) {
+			if ast.IsDestructuringAssignment(node) {
+				utils.VisitDestructuringIdentifiers(assignment.Left, func(target *ast.Node) {
+					staticEvaluator.recordBindingTransfer(target, assignment.Right, node)
+				})
+			} else if ast.IsIdentifier(utils.SkipAssertionsAndParens(assignment.Left)) && ast.IsAssignmentOperator(assignment.OperatorToken.Kind) {
 				staticEvaluator.recordBindingTransfer(assignment.Left, assignment.Right, node)
 			}
 		}
@@ -2852,9 +2860,11 @@ func (staticEvaluator *StaticStringEvaluator) markReference(node *ast.Node, flag
 				facts.explicit[symbol] = true
 			} else {
 				if facts.sites[symbol] == nil {
-					facts.sites[symbol] = make(map[*ast.Node]struct{})
+					facts.sites[symbol] = make(map[*ast.Node]bool)
 				}
-				facts.sites[symbol][facts.call] = struct{}{}
+				parent := utils.OutermostTransparentExpression(node).Parent
+				direct := !ast.IsSpreadElement(parent) || parent.Parent != facts.call
+				facts.sites[symbol][facts.call] = direct || facts.sites[symbol][facts.call]
 			}
 			if facts.call != nil && flag&staticReferenceCallEscape != 0 {
 				if facts.visited[symbol]&flag == flag {
@@ -2875,15 +2885,24 @@ func (staticEvaluator *StaticStringEvaluator) markReference(node *ast.Node, flag
 			staticEvaluator.invalidateMutationValues()
 		}
 		latestBinding := staticEvaluator.latestBindingTransfer(symbol)
-		if flag&staticReferenceCallEscape != 0 {
+		if flag&staticReferencePropertyMutation != 0 && staticEvaluator.escapeFacts != nil {
 			for _, transfer := range staticEvaluator.storedReferences[symbol] {
+				// A direct property write follows aliases of the receiver.
+				// Only an escaping call can also mutate its stored values.
+				if !transfer.binding && flag&staticReferenceCallEscape == 0 {
+					continue
+				}
 				if !staticEvaluator.transferAvailable(transfer) || transfer.binding && latestBinding != nil && transfer.site.End() < latestBinding.End() {
 					continue
 				}
+				flags := flag &^ staticReferenceCallReceiver
+				if transfer.binding && ast.IsDestructuringAssignment(transfer.site) {
+					flags |= staticReferenceNestedMutation
+				}
 				if transfer.copied {
-					staticEvaluator.markCopiedReferences(transfer.value, flag&^staticReferenceCallReceiver)
+					staticEvaluator.markCopiedReferences(transfer.value, flags)
 				} else {
-					staticEvaluator.markReference(transfer.value, flag&^staticReferenceCallReceiver)
+					staticEvaluator.markReference(transfer.value, flags)
 				}
 			}
 		}

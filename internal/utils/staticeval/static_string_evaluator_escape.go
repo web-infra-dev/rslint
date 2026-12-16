@@ -297,7 +297,7 @@ func (staticEvaluator *StaticStringEvaluator) recordStoredReferences(target, val
 			latest := staticEvaluator.latestBindingAt(symbol, site)
 			for _, transfer := range staticEvaluator.storedReferences[symbol] {
 				if transfer.binding && transferAvailableAt(transfer, site) && (latest == nil || transfer.site.End() >= latest.End()) {
-					visit(transfer.value, nested)
+					visit(transfer.value, nested || ast.IsDestructuringAssignment(transfer.site))
 				}
 			}
 			if latest != nil {

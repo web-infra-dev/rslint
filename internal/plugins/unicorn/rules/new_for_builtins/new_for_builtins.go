@@ -283,7 +283,7 @@ func collectBuiltinCalls(ctx rule.RuleContext) ([]builtinCallMatch, map[string]b
 	var writes map[string]bool
 	if len(matches) != 0 && ctx.WantsEdits() {
 		writes = make(map[string]bool)
-		walkBuiltinReferences(referencetracker.NewForWrites(ctx), writes, nil)
+		walkBuiltinReferences(referencetracker.New(ctx), writes, nil)
 	}
 	return matches, writes
 }
@@ -381,6 +381,12 @@ func walkBuiltinReferences(tracker *referencetracker.Tracker, writes map[string]
 		if hasGlobalObject || hasDirect {
 			addRoot(root)
 		}
+	}
+	if writes != nil {
+		globalObject := newTrace(allBuiltins)
+		globalObject.Properties = traces
+		tracker.TrackGlobalWrites(globalObject)
+		return
 	}
 	for _, root := range activeDirectRoots {
 		tracker.TrackGlobal(root, traces[root])

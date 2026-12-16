@@ -39,7 +39,8 @@ Rslint also skips edits when a conditional `var` initializer may never run.
 Assignments, deletions and calls such as `Object.assign(globalThis, {Array: fn})`
 can replace a builtin. Rslint still reports `Array()` in this example and leaves
 the call unchanged. For a write such as `globalThis[key] = fn`, Rslint resolves
-constant keys. If the key is unknown, it skips edits that depend on that object.
+primitive constants such as `const key = "mode"`. A property like `config.name`
+can change through an alias, so Rslint skips edits that depend on its value.
 
 Write checks also follow computed receivers such as `globalThis[key].DateTimeFormat`
 and calls through `bind`, `call` or `apply`. Since `Object.assign` returns its
@@ -61,6 +62,12 @@ uses a reference to the global object. This includes passing the object to
 an unknown function, even if that function happens to only read it.
 Known writes to unrelated keys, such as `Object.assign(globalThis, {mode: 1})`,
 still allow a fix for `Array()`.
+
+A method installed on the global object can change other properties through
+`this`. For example, after `globalThis.install = fn; globalThis.install();`,
+Rslint leaves `Array()` unchanged. It also checks for replacements of helpers
+such as `Object.assign` and for overrides of array methods such as `push`
+before relying on their usual behavior.
 
 Replacing a `Date()` call can discard side effects. Rslint leaves
 `(count++, Date)()`, `globalThis[(obj.key, "Date")]()` and

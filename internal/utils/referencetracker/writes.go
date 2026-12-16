@@ -1,6 +1,7 @@
 package referencetracker
 
 import (
+	"maps"
 	"slices"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -11,11 +12,12 @@ import (
 )
 
 type writeTracker struct {
-	replaced  bool
-	seen      map[writeBinding]bool
-	callees   map[*ast.Node][]*functionUse
-	functions map[*Trace]*functionUse
-	mutations mutationIndex
+	containers *staticeval.StaticStringEvaluator
+	members    map[member]memberUse
+	seen       map[writeBinding]bool
+	callees    map[*ast.Node][]*functionUse
+	functions  map[*Trace]*functionUse
+	mutations  mutationIndex
 }
 
 // Only a call with known argument positions can justify an edit. Bind
@@ -39,13 +41,51 @@ func (index *mutationIndex) record(call *ast.Node, use callUse) {
 	index.calls[call] = max(index.calls[call], use)
 }
 
-// NewForWrites resolves computed keys along the entire path to a write.
-// Diagnostic walks retain eslint-utils' scope-free property lookup.
-func NewForWrites(ctx rule.RuleContext) *Tracker {
-	tracker := New(ctx)
-	tracker.propertyEvaluator = rulectx.ForWithCallEscapes(ctx)
-	tracker.writes = &writeTracker{seen: make(map[writeBinding]bool)}
-	return tracker
+// Only trust primitive constants as computed keys. A mutable
+// property can change through an alias even when its binding is constant.
+// Argument lists need the separate evaluator that tracks container identity.
+func (tracker *Tracker) initWrites() {
+	ctx := tracker.ctx
+	tracker.propertyEvaluator = staticeval.NewStaticStringEvaluatorWithPrimitiveConstants(ctx.SourceFile, ctx.Refs)
+	tracker.propertyEvaluator.GlobalAccess = ctx.Globals.Access
+	tracker.writes = &writeTracker{
+		containers: rulectx.ForWithCallEscapes(ctx),
+		seen:       make(map[writeBinding]bool),
+	}
+}
+
+var objectMutators = []string{"assign", "defineProperties", "defineProperty", "setPrototypeOf", "freeze", "seal", "preventExtensions"}
+var reflectMutators = []string{"deleteProperty", "set", "defineProperty", "setPrototypeOf"}
+
+// TrackGlobalWrites checks the assumptions behind modeled calls during the
+// same walk that checks their targets. The target can be Object or Reflect
+// itself, including through aliases or another modeled call.
+func (tracker *Tracker) TrackGlobalWrites(globalObject *Trace) {
+	tracker.initWrites()
+	globals := maps.Clone(globalObject.Properties)
+	replaced := false
+	changed := func() { replaced = true }
+	adapter := &Trace{Write: changed}
+	methods := map[string]*Trace{"bind": adapter, "apply": adapter, "call": adapter}
+	method := &Trace{Write: changed, Properties: methods}
+	protect := func(name string, properties map[string]*Trace, names []string) {
+		for _, key := range names {
+			properties[key] = method
+		}
+		root := globals[name]
+		globals[name] = &Trace{Properties: properties, Write: func() {
+			replaced = true
+			if root != nil && root.Write != nil {
+				root.Write()
+			}
+		}}
+	}
+	protect("Object", maps.Clone(methods), objectMutators)
+	protect("Reflect", map[string]*Trace{"apply": method, "construct": method}, reflectMutators)
+	tracker.trackGlobals(&Trace{Properties: globals, Write: globalObject.Write})
+	if replaced && len(tracker.writes.mutations.calls) != 0 {
+		globalObject.Write()
+	}
 }
 
 func isMemberWrite(member *ast.Node) bool {
@@ -67,12 +107,46 @@ func escapesReceiver(parent *ast.Node) bool {
 	return false
 }
 
-func (value *Trace) writeProperty(name string, known bool) {
+func isMethodCall(node *ast.Node) bool {
+	member := utils.OutermostTransparentExpression(node)
+	parent := member.Parent
+	return ast.IsCallExpression(parent) && parent.Expression() == member ||
+		ast.IsTaggedTemplateExpression(parent) && parent.AsTaggedTemplateExpression().Tag == member
+}
+
+type member struct {
+	receiver *Trace
+	name     string
+}
+
+type memberUse uint8
+
+const (
+	memberCalled memberUse = 1 << iota
+	memberWritten
+)
+
+// A method installed on a receiver can modify any of its properties through
+// this. Calls and writes can be reached in either order through different aliases.
+func (tracker *Tracker) recordMember(value *Trace, name string, known bool, use memberUse) {
 	if !known {
-		// An unknown key can overwrite any member of this receiver.
 		value.Write()
-	} else if child := value.Properties[name]; child != nil && child.Write != nil {
-		child.Write()
+		return
+	}
+	if use == memberWritten {
+		if child := value.Properties[name]; child != nil && child.Write != nil {
+			child.Write()
+		}
+	}
+	if writes := tracker.writes; writes != nil {
+		if writes.members == nil {
+			writes.members = make(map[member]memberUse)
+		}
+		key := member{value, name}
+		writes.members[key] |= use
+		if writes.members[key] == memberCalled|memberWritten {
+			value.Write()
+		}
 	}
 }
 
@@ -103,7 +177,7 @@ func (tracker *Tracker) arguments(call *ast.Node) invocation {
 func (tracker *Tracker) appendArguments(inv *invocation, args []*ast.Node) {
 	for _, arg := range args {
 		if ast.IsSpreadElement(arg) {
-			array, unchanged := tracker.propertyNames().ResolveContainerInitializer(arg.Expression())
+			array, unchanged := tracker.writes.containers.ResolveContainerInitializer(arg.Expression())
 			tracker.appendArray(inv, arg.Expression(), array, unchanged)
 		} else {
 			inv.args = append(inv.args, arg)
@@ -141,7 +215,7 @@ func (inv invocation) argument(index int) *ast.Node {
 func (tracker *Tracker) unpack(call, list *ast.Node) invocation {
 	actual := invocation{call: call}
 	if list != nil {
-		array, unchanged := tracker.propertyNames().ResolveArgumentList(list, call)
+		array, unchanged := tracker.writes.containers.ResolveArgumentList(list, call)
 		tracker.appendArray(&actual, list, array, unchanged)
 	}
 	return actual
@@ -155,7 +229,8 @@ type indirectCall struct {
 // Collect function values before dispatching indirect calls. An adapter can
 // itself invoke another adapter, regardless of alias declaration order.
 func mutationTargets(ctx rule.RuleContext) mutationIndex {
-	tracker := NewForWrites(ctx)
+	tracker := New(ctx)
+	tracker.initWrites()
 	// A possible alias is enough to invalidate an edit. A call is trusted
 	// only if its callee satisfies the replacement walk's stability checks.
 	tracker.stableOnly = true
@@ -185,20 +260,16 @@ func mutationTargets(ctx rule.RuleContext) mutationIndex {
 		})
 	}
 	object := tracker.mutatorTrace("Object", true)
-	for _, name := range []string{"assign", "defineProperties", "defineProperty", "setPrototypeOf", "freeze", "seal", "preventExtensions"} {
+	for _, name := range objectMutators {
 		object.Properties[name] = tracker.mutatorTrace(name, true)
 	}
 	reflect := &Trace{Properties: map[string]*Trace{
 		"apply": adapter(2), "construct": adapter(1),
 	}}
-	for _, name := range []string{"deleteProperty", "set", "defineProperty", "setPrototypeOf"} {
+	for _, name := range reflectMutators {
 		reflect.Properties[name] = tracker.mutatorTrace(name, false)
 	}
 	tracker.TrackGlobals(map[string]*Trace{"Object": object, "Reflect": reflect})
-	if writes.replaced {
-		// The implementation of a tracked helper can no longer be assumed.
-		return mutationIndex{targets: make(map[*ast.Node][]mutation)}
-	}
 	for len(pending) != 0 {
 		next := pending[0]
 		pending = pending[1:]
@@ -351,7 +422,7 @@ func (tracker *Tracker) trackArgument(node *ast.Node, value *Trace) {
 			return
 		}
 		if len(m.args) >= 2 {
-			value.writeArguments(m.method, m.args, tracker.propertyNames())
+			tracker.writeArguments(value, m.method, m.args)
 		}
 		if m.result != nil {
 			tracker.TrackExpression(m.result, value)
@@ -497,11 +568,8 @@ func (tracker *Tracker) arrayDestination(call *ast.Node) *ast.Node {
 	name, _ := tracker.propertyNames().EvalAccessExpressionName(callee)
 	switch name {
 	case "push", "unshift":
-		if tracker.propertyNames().HasModifiedArrayPrototype() {
-			return nil
-		}
 		dest := utils.AccessExpressionObject(callee)
-		if init, _ := tracker.propertyNames().ResolveContainerInitializer(dest); init != nil && ast.IsArrayLiteralExpression(init) {
+		if tracker.writes.containers.HasBuiltinArrayMethods(dest) {
 			return dest
 		}
 	}
@@ -509,7 +577,7 @@ func (tracker *Tracker) arrayDestination(call *ast.Node) *ast.Node {
 }
 
 func (tracker *Tracker) trackStore(container *ast.Node, value *Trace) {
-	init, _ := tracker.propertyNames().ResolveContainerInitializer(container)
+	init, _ := tracker.writes.containers.ResolveContainerInitializer(container)
 	if init == nil || !ast.IsArrayLiteralExpression(init) && !ast.IsObjectLiteralExpression(init) {
 		value.Write()
 		return
@@ -517,7 +585,9 @@ func (tracker *Tracker) trackStore(container *ast.Node, value *Trace) {
 	tracker.checkUse(init, value, containerUse)
 }
 
-func (value *Trace) writeArguments(method string, args []*ast.Node, evaluator *staticeval.StaticStringEvaluator) {
+func (tracker *Tracker) writeArguments(value *Trace, method string, args []*ast.Node) {
+	evaluator := tracker.propertyNames()
+	write := func(name string, known bool) { tracker.recordMember(value, name, known, memberWritten) }
 	switch method {
 	case "Object", "freeze", "seal", "preventExtensions":
 		return
@@ -532,12 +602,12 @@ func (value *Trace) writeArguments(method string, args []*ast.Node, evaluator *s
 				return
 			}
 			for _, property := range source.AsObjectLiteralExpression().Properties.Nodes {
-				value.writeProperty(evaluator.EvalPropertyName(property.Name()))
+				write(evaluator.EvalPropertyName(property.Name()))
 			}
 		}
 	case "setPrototypeOf":
 		value.Write()
 	default:
-		value.writeProperty(evaluator.EvalToString(args[1]))
+		write(evaluator.EvalToString(args[1]))
 	}
 }

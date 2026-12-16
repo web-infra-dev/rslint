@@ -461,6 +461,11 @@ func GlobalCallCounts(ctx rule.RuleContext, name string) map[*ast.Node]int {
 
 // TrackGlobals follows unmodified configured globals and their global-object properties.
 func (tracker *Tracker) TrackGlobals(globals map[string]*Trace) {
+	tracker.trackGlobals(&Trace{Properties: globals})
+}
+
+func (tracker *Tracker) trackGlobals(globalObject *Trace) {
+	globals := globalObject.Properties
 	if len(globals) == 0 {
 		return
 	}
@@ -473,7 +478,6 @@ func (tracker *Tracker) TrackGlobals(globals map[string]*Trace) {
 	for _, name := range sortedNames {
 		tracker.TrackGlobal(name, globals[name])
 	}
-	globalObject := &Trace{Properties: globals}
 	for _, name := range GlobalObjectNames {
 		tracker.TrackGlobal(name, globalObject)
 	}
@@ -525,7 +529,8 @@ func (tracker *Tracker) TrackGlobal(name string, value *Trace) {
 // resolution for common non-matching shapes such as `Math.max(...)`,
 // `window.setTimeout(...)`, `new Error(...)`, `String(x)`, or `x: Array<T>`.
 func traceCanIgnoreReference(ref *ast.Node, value *Trace) bool {
-	if value.Read != nil {
+	// An unlisted property can hold a method installed on this receiver.
+	if value.Read != nil || value.Write != nil && len(value.Properties) != 0 {
 		return false
 	}
 	parent := ref.Parent
@@ -593,14 +598,13 @@ func (tracker *Tracker) TrackExpression(node *ast.Node, value *Trace) {
 		} else if property != nil {
 			name, ok = utils.GetStaticPropertyName(property)
 		}
-		if tracker.stableOnly && tracker.writes != nil && (!ok || value.Properties[name] != nil) && isMemberWrite(parent) {
-			tracker.writes.replaced = true
-			return
-		}
 		if value.Write != nil {
-			if isMemberWrite(parent) {
-				value.writeProperty(name, ok)
-			} else if !ok {
+			switch {
+			case isMemberWrite(parent):
+				tracker.recordMember(value, name, ok, memberWritten)
+			case tracker.writes != nil && isMethodCall(parent):
+				tracker.recordMember(value, name, ok, memberCalled)
+			case !ok:
 				for _, child := range value.Properties {
 					tracker.TrackExpression(parent, child)
 				}
