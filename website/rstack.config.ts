@@ -34,6 +34,7 @@ define.doc({
   ],
   languageParity: {
     enabled: true,
+    exclude: ['playground'],
   },
   route: {
     // exclude document fragments from routes

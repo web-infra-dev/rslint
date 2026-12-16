@@ -174,13 +174,5 @@
   "rulesResetFilters": {
     "en": "Reset all filters",
     "zh": "重置所有筛选"
-  },
-  "playgroundTitle": {
-    "en": "Playground - Rslint",
-    "zh": "Playground - Rslint"
-  },
-  "playgroundLoadError": {
-    "en": "Failed to load playground:",
-    "zh": "加载 Playground 失败："
   }
 }
