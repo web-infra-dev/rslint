@@ -150,6 +150,9 @@ func TestGlobalCallCounts(t *testing.T) {
 		const c = flag ? a : b, d = flag ? a : b;
 		const e = flag ? c : d, f = flag ? c : d;
 		let x = flag ? e : f; const y = x; x = y;`
+	const nested = `let g = api; const a = g, b = g;
+		const c = flag ? a : b, d = flag ? a : b;
+		let x = flag ? c : d; const y = x;`
 	for _, test := range []struct {
 		name    string
 		code    string
@@ -170,8 +173,12 @@ func TestGlobalCallCounts(t *testing.T) {
 		// bindings above it should each need a single reference lookup.
 		{"crossed branches ending in a cycle", crossed, map[string]int{}, 10},
 		{"crossed branches reaching a call in a cycle", crossed + " y();", map[string]int{"y()": 8}, 10},
+		{"inner then outer back edge", nested + " x = y; g = y; y();", map[string]int{"y()": 4}, 9},
+		{"outer then inner back edge", nested + " g = y; x = y;", map[string]int{}, 9},
 		{"overlapping cycles with two entries", `let a = api, b = a, c = b; b = c; a = c; c = api; a(); b(); c();`,
 			map[string]int{"a()": 2, "b()": 3, "c()": 2}, 7},
+		{"middle back edge visited last", `let a = api, b = a, c = b, d = c; a = d; c = d; b = d; d = api; a(); b(); c(); d();`,
+			map[string]int{"a()": 2, "b()": 3, "c()": 4, "d()": 2}, 8},
 		{"two cycle entries", `let a = api, b = a; a = b; b = api; a(); new b();`,
 			map[string]int{"a()": 2, "new b()": 2}, 4},
 		{"cycle through a global property", `let a = api, b = a; b = globalThis; a = b.api; new b();`,

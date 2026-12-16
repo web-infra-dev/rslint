@@ -225,11 +225,11 @@ type aliasWalk struct {
 	trace    *Trace
 	receiver *aliasWalk
 
-	// The shallowest back edge tells us whether a cycle reaches outside
-	// this walk. The deepest one must still be active to reuse the result.
-	depth, minDepth int
-	blockedBy       *aliasWalk
-	complete        bool
+	// The innermost back edge limits reuse. The outermost edge tells
+	// us how much of the active path these cycles already cover.
+	depth                int
+	innermost, outermost *aliasWalk
+	complete             bool
 
 	// Only the counted walk needs these edges and call sites.
 	next  []*aliasWalk
@@ -237,17 +237,30 @@ type aliasWalk struct {
 	paths int
 }
 
-func (walk *aliasWalk) dependOn(ancestor *aliasWalk, minDepth int) {
-	walk.minDepth = min(walk.minDepth, minDepth)
-	if walk.blockedBy == nil || ancestor.depth > walk.blockedBy.depth {
-		walk.blockedBy = ancestor
+func (walk *aliasWalk) dependOn(ancestor *aliasWalk) {
+	for walk.innermost != nil {
+		if ancestor == walk.innermost || ancestor == walk.outermost {
+			return
+		}
+		// The inner cycle guards this walk. Forward the other edge to
+		// the first caller outside that cycle.
+		if ancestor.depth > walk.innermost.depth {
+			walk.innermost, ancestor = ancestor, walk.innermost
+		}
+		boundary := walk.innermost
+		if ancestor.depth < walk.outermost.depth {
+			// This edge encloses all known cycles, so skip the entire range.
+			boundary, walk.outermost = walk.outermost, ancestor
+		}
+		walk = boundary.parent
 	}
+	walk.innermost, walk.outermost = ancestor, ancestor
 }
 
 func (walk *aliasWalk) reusableFrom(parent *aliasWalk) bool {
 	// Parallel edges have the same active bindings, even if a cycle
 	// entirely inside this walk has already closed.
-	return walk.parent == parent || walk.blockedBy == nil || !walk.blockedBy.complete
+	return walk.parent == parent || walk.innermost == nil || !walk.innermost.complete
 }
 
 // Tracker follows flow-insensitive aliases and static properties. Active
@@ -745,7 +758,7 @@ func (tracker *Tracker) trackVariable(key variableKey, name string, value *Trace
 	parent := tracker.current
 	if active := tracker.variableStack[key]; active != nil {
 		if active != parent {
-			parent.dependOn(active, active.depth)
+			parent.dependOn(active)
 		}
 		return
 	}
@@ -763,8 +776,7 @@ func (tracker *Tracker) trackVariable(key variableKey, name string, value *Trace
 	pair := aliasTrace{key, value, receiver}
 	walk := tracker.memo[pair]
 	if walk == nil || !walk.reusableFrom(parent) {
-		depth := parent.depth + 1
-		walk = &aliasWalk{parent: parent, trace: value, receiver: receiver, depth: depth, minDepth: depth}
+		walk = &aliasWalk{parent: parent, trace: value, receiver: receiver, depth: parent.depth + 1}
 		before := tracker.events
 		tracker.variableStack[key] = walk
 		tracker.current = walk
@@ -783,9 +795,8 @@ func (tracker *Tracker) trackVariable(key variableKey, name string, value *Trace
 			tracker.postOrder = append(tracker.postOrder, walk)
 		}
 	}
-	// A cycle contained in this walk cannot change how its caller is entered.
-	if walk.minDepth < walk.depth {
-		parent.dependOn(walk.blockedBy, walk.minDepth)
+	if target := walk.innermost; target != nil && !target.complete {
+		parent.dependOn(target)
 	}
 	if tracker.postOrder != nil {
 		parent.next = append(parent.next, walk)
