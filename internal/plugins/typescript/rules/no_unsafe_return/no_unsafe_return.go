@@ -109,16 +109,17 @@ func typeReferenceMayContainAnyWorker(
 }
 
 func hasSingleDeclarationSymbol(fn *ast.Node, typeChecker *checker.Checker) bool {
-	var sym *ast.Symbol
-	if name := fn.Name(); name != nil {
-		if ast.IsComputedPropertyName(name) {
-			return false
-		}
-		sym = typeChecker.GetSymbolAtLocation(name)
-	} else {
-		sym = fn.Symbol()
+	name := fn.Name()
+	if name == nil || ast.IsComputedPropertyName(name) {
+		return false
 	}
+	sym := typeChecker.GetSymbolAtLocation(name)
 	return sym != nil && len(sym.Declarations()) == 1
+}
+
+func isContextSensitiveFuncExpr(fn *ast.Node) bool {
+	return (ast.IsArrowFunction(fn) || ast.IsFunctionExpression(fn)) &&
+		ast.HasContextSensitiveParameters(fn)
 }
 
 // hasNoContextualOrExplicitReturnType reports whether fn is syntactically
@@ -152,9 +153,11 @@ func hasNoContextualOrExplicitReturnType(fn *ast.Node, typeChecker *checker.Chec
 	return false
 }
 
-// mayHaveUtilsContextualType mirrors utils.GetContextualType's parent check so
-// we can tell syntactically when loadFunctionType will skip contextual typing
-// for an ArrowFunction or FunctionExpression.
+// mayHaveUtilsContextualType mirrors utils.GetContextualType's parent check
+// (plus static PropertyDeclaration conservatism matching
+// hasNoContextualOrExplicitReturnType) so we can tell syntactically when
+// loadFunctionType will skip contextual typing for an ArrowFunction or
+// FunctionExpression.
 func mayHaveUtilsContextualType(fn *ast.Node) bool {
 	parent := fn.Parent
 	if parent == nil {
@@ -163,8 +166,10 @@ func mayHaveUtilsContextualType(fn *ast.Node) bool {
 	switch parent.Kind {
 	case ast.KindCallExpression, ast.KindNewExpression:
 		return fn != parent.Expression()
-	case ast.KindVariableDeclaration, ast.KindPropertyDeclaration, ast.KindParameter:
+	case ast.KindVariableDeclaration, ast.KindParameter:
 		return parent.Type() != nil
+	case ast.KindPropertyDeclaration:
+		return parent.Type() != nil || ast.IsStatic(parent)
 	case ast.KindJsxExpression, ast.KindTemplateSpan:
 		return true
 	case ast.KindBinaryExpression:
@@ -187,11 +192,13 @@ func mayHaveUtilsContextualType(fn *ast.Node) bool {
 // deferred TypeReferences or TypeReferences containing `any`. Multi-return
 // unannotated functions are not skipped here because UnionReductionSubtype can
 // collapse contravariant generics (e.g. `Sink<string> | Sink<any>` -> `Sink<string>`).
+// Results are cached per functionNode so multi-return functions do not repeat
+// symbol or return-statement walks.
 func canSkipUnannotatedFunctionReturnType(
 	fn *ast.Node,
 	reportingNode *ast.Node,
 	typeChecker *checker.Checker,
-	singleValueReturnCache *map[*ast.Node]bool,
+	cache *map[*ast.Node]bool,
 ) bool {
 	if fn == nil || fn.Type() != nil || ast.IsInJSFile(fn) {
 		return false
@@ -199,33 +206,53 @@ func canSkipUnannotatedFunctionReturnType(
 	if ast.GetFunctionFlags(fn)&(ast.FunctionFlagsAsync|ast.FunctionFlagsGenerator) != 0 {
 		return false
 	}
-	switch fn.Kind {
-	case ast.KindArrowFunction, ast.KindFunctionExpression:
-		if mayHaveUtilsContextualType(fn) {
-			return false
+	if *cache != nil {
+		if cached, ok := (*cache)[fn]; ok {
+			return cached
 		}
-	case ast.KindFunctionDeclaration, ast.KindMethodDeclaration:
-		if !hasSingleDeclarationSymbol(fn, typeChecker) {
-			return false
-		}
-	default:
-		return false
 	}
 
 	body := fn.Body()
 	if body == nil {
 		return false
 	}
-	if !ast.IsBlock(body) {
-		return true
+	if fn.Kind == ast.KindArrowFunction && !ast.IsBlock(body) {
+		return !mayHaveUtilsContextualType(fn)
 	}
+
+	result := computeCanSkipUnannotatedBlockReturnType(fn, body, reportingNode, typeChecker)
+	if *cache == nil {
+		*cache = make(map[*ast.Node]bool)
+	}
+	(*cache)[fn] = result
+	return result
+}
+
+func computeCanSkipUnannotatedBlockReturnType(
+	fn *ast.Node,
+	body *ast.Node,
+	reportingNode *ast.Node,
+	typeChecker *checker.Checker,
+) bool {
+	switch fn.Kind {
+	case ast.KindArrowFunction, ast.KindFunctionExpression:
+		if mayHaveUtilsContextualType(fn) {
+			return false
+		}
+	case ast.KindFunctionDeclaration:
+		if !hasSingleDeclarationSymbol(fn, typeChecker) {
+			return false
+		}
+	case ast.KindMethodDeclaration:
+		if fn.Parent == nil || ast.IsObjectLiteralExpression(fn.Parent) || !hasSingleDeclarationSymbol(fn, typeChecker) {
+			return false
+		}
+	default:
+		return false
+	}
+
 	if stmts := body.AsBlock().Statements; stmts != nil && len(stmts.Nodes) == 1 && stmts.Nodes[0] == reportingNode {
 		return true
-	}
-	if *singleValueReturnCache != nil {
-		if cached, ok := (*singleValueReturnCache)[fn]; ok {
-			return cached
-		}
 	}
 	valueReturns := 0
 	ast.ForEachReturnStatement(body, func(stmt *ast.Node) bool {
@@ -235,12 +262,7 @@ func canSkipUnannotatedFunctionReturnType(
 		}
 		return false
 	})
-	isSingle := valueReturns <= 1
-	if *singleValueReturnCache == nil {
-		*singleValueReturnCache = make(map[*ast.Node]bool)
-	}
-	(*singleValueReturnCache)[fn] = isSingle
-	return isSingle
+	return valueReturns <= 1
 }
 
 var NoUnsafeReturnRule = rule.CreateRule(rule.Rule{
@@ -254,13 +276,39 @@ var NoUnsafeReturnRule = rule.CreateRule(rule.Rule{
 		// handle the case where noImplicitThis is inherited from strict mode.
 		shouldCheckImplicitAnyThis := !utils.IsStrictCompilerOptionEnabled(compilerOptions, compilerOptions.NoImplicitThis)
 
-		var singleValueReturnCache map[*ast.Node]bool
+		var unannotatedReturnSkipCache map[*ast.Node]bool
+		var primedContextSensitiveFns map[*ast.Node]struct{}
+
+		// primeContextSensitiveFunction mirrors loadFunctionType()'s lazy
+		// contextual-parameter checking side effect on context-sensitive arrow /
+		// function expressions (running checkFunctionExpressionOrObjectLiteralMethod
+		// when utils.GetContextualType returns nil, e.g. inside array literals,
+		// object property assignments, parens, conditionals, `satisfies`, `??`,
+		// or static class-expression fields) without resolving return types via
+		// Checker_getReturnTypeOfSignature / ast.ForEachReturnStatement.
+		primeContextSensitiveFunction := func(fn *ast.Node) {
+			if !isContextSensitiveFuncExpr(fn) {
+				return
+			}
+			if primedContextSensitiveFns != nil {
+				if _, ok := primedContextSensitiveFns[fn]; ok {
+					return
+				}
+			} else {
+				primedContextSensitiveFns = make(map[*ast.Node]struct{})
+			}
+			primedContextSensitiveFns[fn] = struct{}{}
+			if utils.GetContextualType(ctx.TypeChecker, fn) == nil {
+				ctx.TypeChecker.GetTypeAtLocation(fn)
+			}
+		}
 
 		checkReturn := func(
 			returnNode *ast.Node,
 			reportingNode *ast.Node,
 		) {
-			if utils.IsGuaranteedSafePrimitiveExpression(returnNode) {
+			unwrapped := utils.SkipSafeParensAndConstAssertions(returnNode)
+			if unwrapped != nil && utils.IsGuaranteedSafeLiteral(unwrapped) {
 				return
 			}
 
@@ -270,8 +318,25 @@ var NoUnsafeReturnRule = rule.CreateRule(rule.Rule{
 			}
 
 			isAsync := ast.HasSyntacticModifier(functionNode, ast.ModifierFlagsAsync)
-			if !isAsync && utils.IsGuaranteedSafeRegExpLiteral(returnNode) {
-				return
+			if unwrapped != nil {
+				if !isAsync && utils.IsGuaranteedSafeNonGenericExpression(unwrapped) {
+					// RegularExpressionLiteral has ObjectFlagsReference in tsgo
+					// (zero type args), so the full path would have called
+					// loadFunctionType().
+					if unwrapped.Kind == ast.KindRegularExpressionLiteral {
+						primeContextSensitiveFunction(functionNode)
+					}
+					return
+				}
+				if isAsync && utils.IsGuaranteedSafePrimitiveExpression(unwrapped) {
+					// `typeof` yields a union type (not TypeFlagsPrimitive), so an
+					// async function with an explicit return type would have called
+					// loadFunctionType() before discarding the return.
+					if functionNode.Type() != nil && unwrapped.Kind == ast.KindTypeOfExpression {
+						primeContextSensitiveFunction(functionNode)
+					}
+					return
+				}
 			}
 			if utils.IsGuaranteedSafePlainTemplate(returnNode) &&
 				hasNoContextualOrExplicitReturnType(functionNode, ctx.TypeChecker) {
@@ -289,8 +354,11 @@ var NoUnsafeReturnRule = rule.CreateRule(rule.Rule{
 			} else if utils.IsTypeAnyArrayType(returnNodeType, ctx.TypeChecker) {
 				anyType = utils.DiscriminatedAnyTypeAnyArray
 			} else if !isAsync {
-				if !utils.IsTypeReference(returnNodeType) ||
-					!typeReferenceMayContainAny(returnNodeType, ctx.TypeChecker) {
+				if !utils.IsTypeReference(returnNodeType) {
+					return
+				}
+				if !typeReferenceMayContainAny(returnNodeType, ctx.TypeChecker) {
+					primeContextSensitiveFunction(functionNode)
 					return
 				}
 				// Defer DiscriminateAnyType until the function return type is confirmed to be a
@@ -353,9 +421,14 @@ var NoUnsafeReturnRule = rule.CreateRule(rule.Rule{
 
 			if needAsyncDiscriminate {
 				anyType = utils.DiscriminateAnyType(returnNodeType, ctx.TypeChecker, returnNode)
-				if anyType == utils.DiscriminatedAnyTypeSafe &&
-					(!utils.IsTypeReference(returnNodeType) || !typeReferenceMayContainAny(returnNodeType, ctx.TypeChecker)) {
-					return
+				if anyType == utils.DiscriminatedAnyTypeSafe {
+					if !utils.IsTypeReference(returnNodeType) {
+						return
+					}
+					if !typeReferenceMayContainAny(returnNodeType, ctx.TypeChecker) {
+						primeContextSensitiveFunction(functionNode)
+						return
+					}
 				}
 			}
 
@@ -411,7 +484,8 @@ var NoUnsafeReturnRule = rule.CreateRule(rule.Rule{
 			}
 
 			if !isAsync &&
-				canSkipUnannotatedFunctionReturnType(functionNode, reportingNode, ctx.TypeChecker, &singleValueReturnCache) {
+				canSkipUnannotatedFunctionReturnType(functionNode, reportingNode, ctx.TypeChecker, &unannotatedReturnSkipCache) {
+				primeContextSensitiveFunction(functionNode)
 				return
 			}
 
@@ -458,12 +532,8 @@ var NoUnsafeReturnRule = rule.CreateRule(rule.Rule{
 			ast.KindArrowFunction: func(node *ast.Node) {
 				body := node.Body()
 				if !ast.IsBlock(body) {
-					reportingNode := ast.SkipParentheses(body)
-					returnNode := reportingNode
-					if body.Flags&ast.NodeFlagsJSDoc != 0 {
-						returnNode = body
-					}
-					checkReturn(returnNode, reportingNode)
+					body = ast.SkipParentheses(body)
+					checkReturn(body, body)
 				}
 			},
 			ast.KindReturnStatement: func(node *ast.Node) {

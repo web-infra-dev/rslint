@@ -1005,14 +1005,65 @@ export const c = !run(({ x }) => {
 			},
 		},
 		{
-			// Safe-looking expressions inside `with` statements evaluate to errorType.
+			// Bug 2: Forward-referenced function calls and identifiers inside
+			// comparisons, unary ops, typeof, and templates must NOT skip
+			// GetTypeAtLocation, preserving lazy contextual parameter typing
+			// so `const v = x` reports `` `any` `` (not `error typed`).
+			Code: `
+declare function run(f: (p: unknown) => void): number;
+export const a = helperA() === 1;
+function helperA() {
+  return run(({ x }) => {
+    const v = x;
+    return 1;
+  });
+}
+export const b = !helperB();
+function helperB() {
+  return run(({ x }) => {
+    const v = x;
+    return 1;
+  });
+}
+export const c = typeof helperC();
+function helperC() {
+  return run(({ x }) => {
+    const v = x;
+    return 1;
+  });
+}
+export const d = ` + "`x${helperD()}`" + `;
+function helperD() {
+  return run(({ x }) => {
+    const v = x;
+    return 1;
+  });
+}
+export const e = +helperE();
+function helperE() {
+  return run(({ x }) => {
+    const v = x;
+    return 1;
+  });
+}
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "anyAssignment", Message: "Unsafe assignment of an `any` value.", Line: 6},
+				{MessageId: "anyAssignment", Message: "Unsafe assignment of an `any` value.", Line: 13},
+				{MessageId: "anyAssignment", Message: "Unsafe assignment of an `any` value.", Line: 20},
+				{MessageId: "anyAssignment", Message: "Unsafe assignment of an `any` value.", Line: 27},
+				{MessageId: "anyAssignment", Message: "Unsafe assignment of an `any` value.", Line: 34},
+			},
+		},
+		{
+			// Safe-looking pure constant expressions inside `with` statements evaluate to errorType.
 			Code: `
 with ({}) {
-  const a = typeof x;
-  const b = !x;
-  const c = x === y;
+  const a = typeof 1;
+  const b = !0;
+  const c = 1 === 2;
   const d = /foo/;
-  const e = ` + "`a${x}`" + `;
+  const e = ` + "`a${1}`" + `;
 }
 `,
 			FileName: "with-safe-exprs.js",
@@ -1028,13 +1079,13 @@ with ({}) {
 		{
 			// JSDoc @type {any} / @satisfies {MissingType} casts on safe-looking expressions.
 			Code: `
-const a = /** @type {any} */ (typeof x);
-const b = /** @type {any} */ (!x);
-const c = /** @type {any} */ (x === y);
+const a = /** @type {any} */ (typeof 1);
+const b = /** @type {any} */ (!0);
+const c = /** @type {any} */ (1 === 2);
 const d = /** @type {any} */ (/foo/);
-const e = /** @type {any} */ (` + "`a${x}`" + `);
+const e = /** @type {any} */ (` + "`a${1}`" + `);
 /** @satisfies {MissingType} */
-const f = x === y;
+const f = 1 === 2;
 `,
 			FileName: "jsdoc-safe-exprs.js",
 			TSConfig: "tsconfig.allowJs.json",

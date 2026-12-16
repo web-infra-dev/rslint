@@ -95,35 +95,6 @@ func destructureReportRange(sourceFile *ast.SourceFile, receiverNode *ast.Node, 
 	return core.NewTextRange(receiverRange.Pos(), utils.TrimNodeTextRange(sourceFile, defaultValue).End())
 }
 
-func skipParensAndConstAssertions(node *ast.Node) *ast.Node {
-	for node != nil {
-		if node.Flags&(ast.NodeFlagsInWithStatement|ast.NodeFlagsJSDoc) != 0 {
-			return nil
-		}
-		if node.Kind == ast.KindParenthesizedExpression || ast.IsConstAssertion(node) {
-			node = node.Expression()
-			continue
-		}
-		return node
-	}
-	return nil
-}
-
-// isPureSafeSender reports whether evaluating node via Checker.GetTypeAtLocation
-// is syntactically guaranteed to:
-//  1. yield a type that is neither `any` (TypeFlagsAny, including errorType),
-//     `any[]`, nor a generic TypeReference with type arguments, even with
-//     strictNullChecks disabled;
-//  2. perform no contextual-typing side effects observable by subsequent
-//     GetTypeAtLocation queries on inner nodes.
-//
-// Only use this in non-destructuring sender positions, where checkAssignment
-// (and array spread checking) can report only on `any`, `any[]`, or
-// generic `TypeReference` sender types.
-func isPureSafeSender(node *ast.Node) bool {
-	return utils.IsGuaranteedSafeNonGenericExpression(node)
-}
-
 func hasSpreadAssignment(obj *ast.Node) bool {
 	props := obj.AsObjectLiteralExpression().Properties
 	if props == nil {
@@ -138,16 +109,21 @@ func hasSpreadAssignment(obj *ast.Node) bool {
 }
 
 // isSafeNonDestructuringSender reports whether node can be skipped in a
-// non-destructuring sender position. Pure scalar senders and non-spread object
-// literals (including `as const` wrappers) can never evaluate to `any` or a
-// TypeReference; inner properties and context-sensitive methods are checked by
+// non-destructuring sender position. Pure constant/literal expressions, RegExp
+// literals, `void` expressions, and non-spread object literals (including
+// `as const` wrappers) can never evaluate to `any`, `any[]`, or a generic
+// TypeReference with type arguments, and perform no observable checker side
+// effects; inner object properties and context-sensitive methods are checked by
 // the ObjectLiteralExpression listener.
 func isSafeNonDestructuringSender(node *ast.Node) bool {
-	if isPureSafeSender(node) {
+	unwrapped := utils.SkipSafeParensAndConstAssertions(node)
+	if unwrapped == nil {
+		return false
+	}
+	if utils.IsGuaranteedSafeNonGenericExpression(unwrapped) {
 		return true
 	}
-	obj := skipParensAndConstAssertions(node)
-	return obj != nil && obj.Kind == ast.KindObjectLiteralExpression && !hasSpreadAssignment(obj)
+	return unwrapped.Kind == ast.KindObjectLiteralExpression && !hasSpreadAssignment(unwrapped)
 }
 
 // isSideEffectFreeFunction reports whether node is a (possibly parenthesized)

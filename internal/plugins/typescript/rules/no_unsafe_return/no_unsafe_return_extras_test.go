@@ -9,6 +9,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/no_unsafe_assignment"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
@@ -676,17 +677,17 @@ function outer() {
 			},
 		},
 		{
-			// Safe-looking expressions inside a `with` statement are typed as errorType
-			// and must never be skipped.
+			// Safe-looking pure constant expressions inside a `with` statement are typed
+			// as errorType and must never be skipped.
 			TSConfig: "tsconfig.unstrict.json",
 			Code: `
 function withSafeExprs(obj: any, a: number, b: number) {
   with (obj) {
-    if (a) return typeof a;
-    if (b) return a === b;
-    if (a + b) return !a;
+    if (a) return typeof 1;
+    if (b) return 1 === 2;
+    if (a + b) return !0;
     if (a - b) return /foo/;
-    return ` + "`x${a}`" + `;
+    return ` + "`x${1}`" + `;
   }
 }
 `,
@@ -705,11 +706,11 @@ function withSafeExprs(obj: any, a: number, b: number) {
 			TSConfig: "tsconfig.allowJs.json",
 			Code: `
 const arrowCast = () => /** @type {any} */ (1);
-function cmpCast(a, b) {
-  return /** @type {any} */ (a === b);
+function cmpCast() {
+  return /** @type {any} */ (1 === 2);
 }
-function typeofCast(a) {
-  return /** @type {any} */ (typeof a);
+function typeofCast() {
+  return /** @type {any} */ (typeof 1);
 }
 function regexpCast() {
   return /** @type {any} */ (/foo/);
@@ -809,5 +810,228 @@ func TestNoUnsafeReturnCrossFileGlobalOverload(t *testing.T) {
 	}
 	if len(reported) != 1 || reported[0].Message.Id != "unsafeReturnAssignment" {
 		t.Fatalf("expected 1 unsafeReturnAssignment diagnostic for cross-file global overload, got %#v", reported)
+	}
+}
+
+func TestNoUnsafeReturnContextSensitiveAndForwardRefRegressions(t *testing.T) {
+	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &NoUnsafeReturnRule, []rule_tester.ValidTestCase{
+		{
+			// Bug 1: Context-sensitive functions inside containers not handled by
+			// utils.GetContextualType (array literal, object property, parens,
+			// conditional, satisfies, nullish coalescing, static class-expr field)
+			// must still prime contextual parameter typing across sync/async
+			// TypeReference, RegExp, and async typeof fast paths.
+			Code: `
+declare const cond: boolean;
+declare function toSetStr(f: () => string): Set<string>;
+declare function toSetAny(f: () => string): Set<any>;
+declare const maybeFn: ((p: { ad: { id: string } }) => Set<string>) | undefined;
+
+export const inObjArray: Array<{ f: (p: { ad: { id: string } }) => Set<string> }> = [
+  { f: ({ ad = {} }) => toSetStr(() => ad.id) },
+];
+
+export const inArraySync: Array<(p: { ad: { id: string } }) => Set<string>> = [
+  ({ ad = {} }) => toSetStr(() => ad.id),
+];
+
+export const inArrayAny: Array<(p: { ad: { id: string } }) => Set<any>> = [
+  ({ ad = {} }) => toSetAny(() => ad.id),
+];
+
+export const inArrayAsync: Array<(p: { ad: { id: string } }) => Promise<Set<string>>> = [
+  async ({ ad = {} }) => toSetStr(() => ad.id),
+];
+
+export const inArrayRegExp: Array<(p: { ad: { id: string } }) => RegExp | string> = [
+  ({ ad = {} }) => {
+    if (cond) return /abc/;
+    return ad.id;
+  },
+];
+
+export const inArrayAsyncTypeof: Array<(p: { ad: { id: string } }) => Promise<string>> = [
+  async ({ ad = {} }): Promise<string> => {
+    if (cond) return typeof 1;
+    return ad.id;
+  },
+];
+
+export const inParens: (p: { ad: { id: string } }) => Set<string> = (
+  ({ ad = {} }) => toSetStr(() => ad.id)
+);
+
+export const inConditional: (p: { ad: { id: string } }) => Set<string> = cond
+  ? ({ ad = {} }) => toSetStr(() => ad.id)
+  : ({ ad = {} }) => toSetStr(() => ad.id);
+
+export const inNullish: (p: { ad: { id: string } }) => Set<string> =
+  maybeFn ?? (({ ad = {} }) => toSetStr(() => ad.id));
+
+export const inSatisfies = (({ ad = {} }) => toSetStr(() => ad.id)) satisfies (
+  p: { ad: { id: string } },
+) => Set<string>;
+
+export const StaticClassExpr: {
+  new (): object;
+  fn: (p: { ad: { id: string } }) => Set<string>;
+} = class {
+  static fn = ({ ad = {} }) => toSetStr(() => ad.id);
+};
+`,
+		},
+		{
+			// Bug 2: Forward-referenced identifiers / calls inside comparisons,
+			// unary ops, typeof, or templates must NOT skip GetTypeAtLocation,
+			// so hoisted/later declarations containing context-sensitive callbacks
+			// keep identical lazy checker ordering and produce no spurious FP.
+			Code: `
+declare const items: Array<{ ad: { id: string } }>;
+function hasIds() {
+  return ids.length > 0;
+}
+function checkNot() {
+  return !ids;
+}
+function checkEq() {
+  return firstId === 'a';
+}
+function checkTypeof() {
+  return typeof firstId;
+}
+function checkTpl() {
+  return ` + "`x${firstId}`" + `;
+}
+const ids = items.map(({ ad = {} }) => ad.id);
+const firstId = items.map(({ ad = {} }) => ad.id)[0];
+`,
+		},
+	}, []rule_tester.InvalidTestCase{
+		{
+			// Bug 1 FN check: context-sensitive parameter default widening inside
+			// contextual containers must still report unsafeReturn on `m[x]`.
+			Code: `
+declare const m: { 1: string };
+declare function toSetStr(f: () => string): Set<string>;
+export const inArray: Array<(x: 1) => Set<string>> = [
+  (x = 2) => toSetStr(() => m[x]),
+];
+export const inObj: { f: (x: 1) => Set<string> } = {
+  f: (x = 2) => toSetStr(() => m[x]),
+};
+export const inArrayAsync: Array<(x: 1) => Promise<Set<string>>> = [
+  async (x = 2) => toSetStr(() => m[x]),
+];
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unsafeReturn", Line: 5, Column: 29},
+				{MessageId: "unsafeReturn", Line: 8, Column: 32},
+				{MessageId: "unsafeReturn", Line: 11, Column: 35},
+			},
+		},
+	})
+}
+
+func TestNoUnsafeReturnAndAssignmentCombinedContextSensitiveParity(t *testing.T) {
+	t.Parallel()
+
+	// Bug 1 cross-rule parity: when both no-unsafe-return and no-unsafe-assignment
+	// run together, an early `return new Set<string>()` / `return /abc/` /
+	// `return new Set<any>()` inside a context-sensitive arrow in an array literal
+	// with `satisfies` must still prime parameter contextual typing so `const v = x`
+	// reports `` `any` `` (not `error typed`).
+	const code = `
+declare const cond: boolean;
+export default [
+  ({ x }) => {
+    if (cond) return new Set<string>();
+    const v = x;
+    return new Set<string>();
+  },
+  ({ x }) => {
+    if (cond) return /abc/;
+    const v = x;
+    return new Set<string>();
+  },
+  ({ x }) => {
+    if (cond) return new Set<any>();
+    const v = x;
+    return new Set<any>();
+  },
+] satisfies Array<(p: unknown) => Set<any> | RegExp>;
+`
+
+	root := fixtures.GetRootDir()
+	entryPath := tspath.ResolvePath(root.Dir, "combined_context_sensitive.ts")
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{entryPath: code})
+	host := hostfs.CreateCompilerHost(root.Dir, fs)
+	prog, err := hostfs.CreateProgramFromOptionsLenient(
+		false,
+		&core.CompilerOptions{
+			Target: core.ScriptTargetES2020,
+			Strict: core.TSTrue,
+		},
+		[]string{entryPath},
+		host,
+	)
+	if err != nil {
+		t.Fatalf("create program: %v", err)
+	}
+	sf := prog.GetSourceFile(tspath.RootedFilePathFromAbsolute(entryPath))
+	if sf == nil {
+		t.Fatalf("program did not contain %s", entryPath)
+	}
+	lintProg := lintprogram.NewFromCompiler(prog)
+	plan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
+		Programs:         []*lintprogram.Program{lintProg},
+		TargetsByProgram: [][]string{{sf.FileName().AsString()}},
+		SingleThreaded:   true,
+		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+			return []rule.ConfiguredRule{
+				{
+					Name:             NoUnsafeReturnRule.Name,
+					Severity:         rule.SeverityError,
+					RequiresTypeInfo: true,
+					Run: func(ctx rule.RuleContext) rule.RuleListeners {
+						return NoUnsafeReturnRule.Run(ctx, nil)
+					},
+				},
+				{
+					Name:             no_unsafe_assignment.NoUnsafeAssignmentRule.Name,
+					Severity:         rule.SeverityError,
+					RequiresTypeInfo: true,
+					Run: func(ctx rule.RuleContext) rule.RuleListeners {
+						return no_unsafe_assignment.NoUnsafeAssignmentRule.Run(ctx, nil)
+					},
+				},
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("PrepareLintPlan: %v", err)
+	}
+	var assignDiags []rule.RuleDiagnostic
+	_, err = linter.RunLinter(linter.RunLinterOptions{
+		SingleThreaded: true,
+		LintPlan:       plan,
+		Consumer: rule.DiagnosticConsumer{
+			Demand: rule.EditDemandNone,
+			Report: func(d rule.RuleDiagnostic) {
+				if d.RuleName == no_unsafe_assignment.NoUnsafeAssignmentRule.Name {
+					assignDiags = append(assignDiags, d)
+				}
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("RunLinter: %v", err)
+	}
+	if len(assignDiags) != 3 {
+		t.Fatalf("expected 3 no-unsafe-assignment diagnostics, got %d: %#v", len(assignDiags), assignDiags)
+	}
+	for i, d := range assignDiags {
+		if d.Message.Description != "Unsafe assignment of an `any` value." {
+			t.Errorf("diag[%d]: got %q, want %q", i, d.Message.Description, "Unsafe assignment of an `any` value.")
+		}
 	}
 }
