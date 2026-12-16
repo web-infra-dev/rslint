@@ -339,10 +339,25 @@ func (s *floatingPromisesState) isSafeNonPromiseFlags(flags checker.TypeFlags) b
 	return false
 }
 
+func isPromiseHandlerPropertyAccess(callee *ast.Expression) bool {
+	if !ast.IsPropertyAccessExpression(callee) {
+		return false
+	}
+	name := callee.Name()
+	if name == nil {
+		return false
+	}
+	switch name.Text() {
+	case "then", "catch", "finally":
+		return true
+	}
+	return false
+}
+
 // isSignatureReturnGuaranteedSafe reports whether a raw call or construct
 // signature return type t can never instantiate to a Promise, thenable (when
 // CheckThenables is true), or array/tuple of Promises.
-func (s *floatingPromisesState) isSignatureReturnGuaranteedSafe(t *checker.Type) bool {
+func (s *floatingPromisesState) isSignatureReturnGuaranteedSafe(t *checker.Type, depth int) bool {
 	if t == nil {
 		return false
 	}
@@ -356,14 +371,46 @@ func (s *floatingPromisesState) isSignatureReturnGuaranteedSafe(t *checker.Type)
 		if objFlags&(checker.ObjectFlagsMapped|checker.ObjectFlagsReverseMapped|checker.ObjectFlagsTuple|checker.ObjectFlagsEvolvingArray) != 0 {
 			return false
 		}
-		if objFlags&checker.ObjectFlagsReference != 0 &&
-			(checker.Checker_isArrayType(s.ctx.TypeChecker, t) || checker.IsTupleType(t)) {
+		isArray := false
+		isTuple := false
+		if objFlags&checker.ObjectFlagsReference != 0 {
+			isArray = checker.Checker_isArrayType(s.ctx.TypeChecker, t)
+			if !isArray {
+				isTuple = checker.IsTupleType(t)
+			}
+		}
+		if isArray || isTuple {
+			if depth >= 2 {
+				return false
+			}
+			if isTuple && checker.TupleType_combinedFlags(t.TargetTupleType())&checker.ElementFlagsVariadic != 0 {
+				return false
+			}
+			typeArgs := checker.Checker_getTypeArguments(s.ctx.TypeChecker, t)
+			if isArray && len(typeArgs) == 0 {
+				return false
+			}
+			for _, elem := range typeArgs {
+				if !s.isSignatureReturnGuaranteedSafe(elem, depth+1) {
+					return false
+				}
+			}
+		}
+		symbol := checker.Type_symbol(t)
+		mayHaveBaseTypes := symbol != nil &&
+			symbol.Flags()&(ast.SymbolFlagsClass|ast.SymbolFlagsInterface) != 0 &&
+			typeutil.SymbolMayHaveBaseTypes(symbol)
+		// Any class or extending interface (or non-tuple nameless object) that
+		// references type variables could instantiate its base to Promise, an
+		// array/tuple of Promises, or a thenable — e.g. `class Sub extends Base`
+		// or `interface Wrap<T extends object> extends Id<T>`. Non-extending
+		// generic interfaces (e.g. `Effect<A, E, R>`) have mayHaveBaseTypes == false
+		// and stay on the fast path.
+		if (!isTuple && symbol == nil || mayHaveBaseTypes) && checker.Checker_couldContainTypeVariables(s.ctx.TypeChecker)(t) {
 			return false
 		}
-		if symbol := checker.Type_symbol(t); symbol != nil &&
-			(objFlags&checker.ObjectFlagsAnonymous == 0 || symbol.Flags()&ast.SymbolFlagsClass == 0) {
-			if symbol.Name() == "Promise" ||
-				(symbol.Flags()&(ast.SymbolFlagsClass|ast.SymbolFlagsInterface) != 0 && typeutil.SymbolMayHaveBaseTypes(symbol)) {
+		if symbol != nil && (objFlags&checker.ObjectFlagsAnonymous == 0 || symbol.Flags()&ast.SymbolFlagsClass == 0) {
+			if symbol.Name() == "Promise" || mayHaveBaseTypes {
 				if typeutil.IsPromiseLike(s.getProgram(), s.ctx.TypeChecker, t) {
 					return false
 				}
@@ -385,7 +432,7 @@ func (s *floatingPromisesState) isSignatureReturnGuaranteedSafe(t *checker.Type)
 			return false
 		}
 		for _, part := range parts {
-			if !s.isSignatureReturnGuaranteedSafe(part) {
+			if !s.isSignatureReturnGuaranteedSafe(part, depth) {
 				return false
 			}
 		}
@@ -406,29 +453,69 @@ func (s *floatingPromisesState) objectSignaturesGuaranteedSafe(
 		return false
 	}
 	for _, sig := range sigs {
-		if !s.isSignatureReturnGuaranteedSafe(checker.Checker_getReturnTypeOfSignature(s.ctx.TypeChecker, sig)) {
+		if !s.isSignatureReturnGuaranteedSafe(checker.Checker_getReturnTypeOfSignature(s.ctx.TypeChecker, sig), 0) {
 			return false
 		}
 	}
 	return true
 }
 
-// calleeSignaturesGuaranteedSafe checks whether every call/construct signature
-// on callee's type has a raw return type that can never become a Promise,
-// thenable, or Promise array. When true, we can skip calling GetTypeAtLocation
-// on the CallExpression / NewExpression itself — avoiding overload resolution,
-// generic inference, and argument checking in tsgo.
-func (s *floatingPromisesState) calleeSignaturesGuaranteedSafe(
+// calleeSignaturesFastPath checks whether every call/construct signature on
+// callee's type has a raw return type that can never become a Promise,
+// thenable, or Promise array. When safe is true, we skip GetTypeAtLocation on
+// the CallExpression / NewExpression itself — avoiding overload resolution,
+// generic inference, and argument checking in tsgo. When safe is false on a
+// non-optional single non-generic call/construct signature matching tsgo's
+// getQuickTypeOfExpression, exactType is returned so the caller avoids a
+// redundant GetTypeAtLocation(node).
+func (s *floatingPromisesState) calleeSignaturesFastPath(
+	node *ast.Node,
 	callee *ast.Expression,
 	sigKind checker.SignatureKind,
-) bool {
-	calleeType := s.ctx.TypeChecker.GetTypeAtLocation(callee)
+	knownCalleeType *checker.Type,
+) (bool, *checker.Type) {
+	calleeType := knownCalleeType
 	if calleeType == nil {
-		return false
+		calleeType = s.ctx.TypeChecker.GetTypeAtLocation(callee)
+	}
+	if calleeType == nil {
+		return false, nil
 	}
 	flags := checker.Type_flags(calleeType)
 	if flags&checker.TypeFlagsObject != 0 {
-		return s.objectSignaturesGuaranteedSafe(calleeType, sigKind)
+		if checker.Type_objectFlags(calleeType)&checker.ObjectFlagsMapped != 0 {
+			return false, nil
+		}
+		sigs := checker.Checker_getSignaturesOfType(s.ctx.TypeChecker, calleeType, sigKind)
+		if len(sigs) == 0 {
+			return false, nil
+		}
+		if len(sigs) == 1 {
+			sig := sigs[0]
+			retType := checker.Checker_getReturnTypeOfSignature(s.ctx.TypeChecker, sig)
+			if s.isSignatureReturnGuaranteedSafe(retType, 0) {
+				return true, nil
+			}
+			if len(sig.TypeParameters()) == 0 &&
+				!ast.IsOptionalChain(node) &&
+				(sigKind != checker.SignatureKindCall || !ast.IsRequireCall(node, false)) &&
+				(retType == nil || checker.Type_flags(retType)&checker.TypeFlagsESSymbolLike == 0) {
+				otherKind := checker.SignatureKindConstruct
+				if sigKind == checker.SignatureKindConstruct {
+					otherKind = checker.SignatureKindCall
+				}
+				if len(checker.Checker_getSignaturesOfType(s.ctx.TypeChecker, calleeType, otherKind)) == 0 {
+					return false, retType
+				}
+			}
+			return false, nil
+		}
+		for _, sig := range sigs {
+			if !s.isSignatureReturnGuaranteedSafe(checker.Checker_getReturnTypeOfSignature(s.ctx.TypeChecker, sig), 0) {
+				return false, nil
+			}
+		}
+		return true, nil
 	}
 	if flags == checker.TypeFlagsUnion {
 		foundCallable := false
@@ -438,13 +525,13 @@ func (s *floatingPromisesState) calleeSignaturesGuaranteedSafe(
 				continue
 			}
 			if partFlags&checker.TypeFlagsObject == 0 || !s.objectSignaturesGuaranteedSafe(part, sigKind) {
-				return false
+				return false, nil
 			}
 			foundCallable = true
 		}
-		return foundCallable
+		return foundCallable, nil
 	}
-	return false
+	return false, nil
 }
 
 func (s *floatingPromisesState) canSkipBinary(op ast.Kind) bool {
@@ -661,14 +748,7 @@ func (s *floatingPromisesState) isPromiseArray(node *ast.Node, t *checker.Type) 
 	return false
 }
 
-func (s *floatingPromisesState) isKnownSafePromiseReturn(node *ast.Node) bool {
-	if len(s.opts.AllowForKnownSafeCalls) == 0 || !ast.IsCallExpression(node) {
-		return false
-	}
-
-	callExpr := node.AsCallExpression()
-	t := s.ctx.TypeChecker.GetTypeAtLocation(callExpr.Expression)
-
+func (s *floatingPromisesState) isKnownSafePromiseReturnWithType(callExpr *ast.CallExpression, calleeType *checker.Type) bool {
 	// Get callee names for matching export aliases
 	// e.g., `export { test as it }` where type's symbol is "test" but callee is "it"
 	var calleeNames []string
@@ -680,7 +760,7 @@ func (s *floatingPromisesState) isKnownSafePromiseReturn(node *ast.Node) bool {
 	}
 
 	return typeutil.TypeMatchesSomeSpecifierWithCalleeNames(
-		t,
+		calleeType,
 		s.opts.AllowForKnownSafeCalls,
 		nil,
 		s.getProgram(),
@@ -694,11 +774,13 @@ func (s *floatingPromisesState) isValidRejectionHandler(rejectionHandler *ast.No
 
 func (s *floatingPromisesState) isUnhandledPromise(
 	node *ast.Node,
+	knownCalleeType *checker.Type,
 ) (
 	bool, // isUnhandled
 	bool, // nonFunctionHandler
 	bool, // promiseArray
 ) {
+	var exactType *checker.Type
 	switch node.Kind {
 	case ast.KindCallExpression:
 		callExpr := node.AsCallExpression()
@@ -708,14 +790,25 @@ func (s *floatingPromisesState) isUnhandledPromise(
 		if callee.Kind == ast.KindSuperKeyword {
 			return false, false, false
 		}
-		if !ast.IsImportCall(node) && (!ast.IsInJSFile(node) || !ast.IsRequireCall(node, false)) {
-			if s.calleeSignaturesGuaranteedSafe(callee, checker.SignatureKindCall) {
+		hasArgs := callExpr.Arguments != nil && len(callExpr.Arguments.Nodes) > 0
+		if (hasArgs || knownCalleeType != nil) &&
+			!isPromiseHandlerPropertyAccess(callee) &&
+			!ast.IsImportCall(node) &&
+			(!ast.IsInJSFile(node) || !ast.IsRequireCall(node, false)) {
+			var safe bool
+			safe, exactType = s.calleeSignaturesFastPath(node, callee, checker.SignatureKindCall, knownCalleeType)
+			if safe {
 				return false, false, false
 			}
 		}
 	case ast.KindNewExpression:
-		if s.calleeSignaturesGuaranteedSafe(node.AsNewExpression().Expression, checker.SignatureKindConstruct) {
-			return false, false, false
+		newExpr := node.AsNewExpression()
+		if newExpr.Arguments != nil && len(newExpr.Arguments.Nodes) > 0 {
+			var safe bool
+			safe, exactType = s.calleeSignaturesFastPath(node, newExpr.Expression, checker.SignatureKindConstruct, nil)
+			if safe {
+				return false, false, false
+			}
 		}
 	case ast.KindBinaryExpression:
 		expr := node.AsBinaryExpression()
@@ -727,11 +820,11 @@ func (s *floatingPromisesState) isUnhandledPromise(
 		// promise, so we check them all regardless of whether the final returned
 		// value is promise-like.
 		if op == ast.KindCommaToken {
-			isUnhandled, nonFunctionHandler, promiseArray := s.isUnhandledPromise(expr.Left)
+			isUnhandled, nonFunctionHandler, promiseArray := s.isUnhandledPromise(expr.Left, nil)
 			if isUnhandled {
 				return isUnhandled, nonFunctionHandler, promiseArray
 			}
-			return s.isUnhandledPromise(expr.Right)
+			return s.isUnhandledPromise(expr.Right, nil)
 		}
 		if s.canSkipBinary(op) {
 			return false, false, false
@@ -742,7 +835,7 @@ func (s *floatingPromisesState) isUnhandledPromise(
 		}
 		// Similarly, a `void` expression always returns undefined, so we need to
 		// see what's inside it without checking the type of the overall expression.
-		return s.isUnhandledPromise(node.Expression())
+		return s.isUnhandledPromise(node.Expression(), nil)
 	case ast.KindNullKeyword:
 		return false, false, false
 	case ast.KindIdentifier, ast.KindPropertyAccessExpression,
@@ -757,7 +850,10 @@ func (s *floatingPromisesState) isUnhandledPromise(
 
 	// Check the type. At this point it can't be unhandled if it isn't a promise
 	// or array thereof.
-	nodeType := s.ctx.TypeChecker.GetTypeAtLocation(node)
+	nodeType := exactType
+	if nodeType == nil {
+		nodeType = s.ctx.TypeChecker.GetTypeAtLocation(node)
+	}
 	if nodeType == nil {
 		return false, false, false
 	}
@@ -825,7 +921,7 @@ func (s *floatingPromisesState) isUnhandledPromise(
 			// `x.finally()` is transparent to resolution of the promise, so check `x`.
 			// ("object" in this context is the `x` in `x.finally()`)
 			if methodName == "finally" {
-				return s.isUnhandledPromise(callee.Expression())
+				return s.isUnhandledPromise(callee.Expression(), nil)
 			}
 		}
 
@@ -837,20 +933,20 @@ func (s *floatingPromisesState) isUnhandledPromise(
 		expr := node.AsConditionalExpression()
 		// We must be getting the promise-like value from one of the branches of the
 		// ternary. Check them directly.
-		isUnhandled, nonFunctionHandler, promiseArray := s.isUnhandledPromise(expr.WhenFalse)
+		isUnhandled, nonFunctionHandler, promiseArray := s.isUnhandledPromise(expr.WhenFalse, nil)
 		if isUnhandled {
 			return isUnhandled, nonFunctionHandler, promiseArray
 		}
-		return s.isUnhandledPromise(expr.WhenTrue)
+		return s.isUnhandledPromise(expr.WhenTrue, nil)
 	}
 
 	if ast.IsLogicalOrCoalescingBinaryExpression(node) {
 		expr := node.AsBinaryExpression()
-		isUnhandled, nonFunctionHandler, promiseArray := s.isUnhandledPromise(expr.Left)
+		isUnhandled, nonFunctionHandler, promiseArray := s.isUnhandledPromise(expr.Left, nil)
 		if isUnhandled {
 			return isUnhandled, nonFunctionHandler, promiseArray
 		}
-		return s.isUnhandledPromise(expr.Right)
+		return s.isUnhandledPromise(expr.Right, nil)
 	}
 
 	// Anything else is unhandled.
@@ -866,11 +962,16 @@ func (s *floatingPromisesState) checkExpressionStatement(node *ast.Node) {
 
 	expression := ast.SkipParentheses(exprStatement.Expression)
 
-	if s.isKnownSafePromiseReturn(expression) {
-		return
+	var knownCalleeType *checker.Type
+	if len(s.opts.AllowForKnownSafeCalls) > 0 && ast.IsCallExpression(expression) {
+		callExpr := expression.AsCallExpression()
+		knownCalleeType = s.ctx.TypeChecker.GetTypeAtLocation(callExpr.Expression)
+		if s.isKnownSafePromiseReturnWithType(callExpr, knownCalleeType) {
+			return
+		}
 	}
 
-	isUnhandled, nonFunctionHandler, promiseArray := s.isUnhandledPromise(expression)
+	isUnhandled, nonFunctionHandler, promiseArray := s.isUnhandledPromise(expression, knownCalleeType)
 
 	if !isUnhandled {
 		return

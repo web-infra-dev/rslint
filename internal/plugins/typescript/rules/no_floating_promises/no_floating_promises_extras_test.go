@@ -259,6 +259,48 @@ makeSafeOrSync(1);
 `,
 				Options: safePromiseOpts,
 			},
+			// Safe concrete Array / ReadonlyArray / Tuple returns (including 2-level nested entries).
+			{
+				Code: `
+interface Effect<A, E, R> { readonly _A: A; readonly _E: E; readonly _R: R; }
+declare function split(s: string, sep: string): string[];
+declare function getReadonly(n: number): readonly number[];
+declare function makePair(a: string, b: number): [string, number];
+declare function getEntries(o: object): [string, number][];
+declare function getEffects<A>(x: A): Effect<A, never, never>[];
+declare function getEffectTuple<A>(x: A): [Effect<A, never, never>, string];
+declare function getEmptyTuple(x: number): [];
+split('a,b', ',');
+getReadonly(1);
+makePair('a', 1);
+getEntries({});
+getEffects(1);
+getEffectTuple(1);
+getEmptyTuple(1);
+`,
+				Options: map[string]interface{}{"checkThenables": true},
+			},
+			// Under checkThenables: false, generic classes/interfaces extending T extends object
+			// (where declared base constraint is object, not Promise/Array) match upstream parity (no error).
+			{
+				Code: `
+function wrapCtor<T extends object>(Base: new () => T) {
+  class Sub extends Base {}
+  return new Sub();
+}
+type Id<T> = T;
+interface Wrap<T extends object> extends Id<T> {}
+declare function makeWrap<T extends object>(x: T): Wrap<T>;
+declare const PCtor: new () => Promise<number>;
+declare const TCtor: new () => { then(a: () => void, b: () => void): void };
+declare const ArrCtor: new () => Promise<number>[];
+declare const p: Promise<number>;
+wrapCtor(PCtor);
+wrapCtor(TCtor);
+wrapCtor(ArrCtor);
+makeWrap(p);
+`,
+			},
 		},
 		[]rule_tester.InvalidTestCase{
 			// allowForKnownSafeCalls still reports unsafe floating calls and chained calls on safe functions.
@@ -712,6 +754,100 @@ function f<A extends Promise<number>[], B extends [Promise<number>]>(
 					},
 				},
 			},
+			// Generic class/interface extending a type parameter (wrapCtor / Wrap<T> / new WrapCtor) under checkThenables: false and true.
+			{
+				Code:    "function wrapCtor<T extends object>(Base: new () => T) {\n  class Sub extends Base {}\n  return new Sub();\n}\ndeclare const PCtor: new () => Promise<number>;\nwrapCtor(PCtor);",
+				Options: map[string]interface{}{"checkThenables": true},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					Line: 6, MessageId: "floatingVoid",
+					Suggestions: voidAwait("function wrapCtor<T extends object>(Base: new () => T) {\n  class Sub extends Base {}\n  return new Sub();\n}\ndeclare const PCtor: new () => Promise<number>;\nvoid wrapCtor(PCtor);", "function wrapCtor<T extends object>(Base: new () => T) {\n  class Sub extends Base {}\n  return new Sub();\n}\ndeclare const PCtor: new () => Promise<number>;\nawait wrapCtor(PCtor);"),
+				}},
+			},
+			{
+				Code:    "function wrapCtor<T extends object>(Base: new () => T) {\n  class Sub extends Base {}\n  return new Sub();\n}\ndeclare const TCtor: new () => { then(a: () => void, b: () => void): void };\nwrapCtor(TCtor);",
+				Options: map[string]interface{}{"checkThenables": true},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					Line: 6, MessageId: "floatingVoid",
+					Suggestions: voidAwait("function wrapCtor<T extends object>(Base: new () => T) {\n  class Sub extends Base {}\n  return new Sub();\n}\ndeclare const TCtor: new () => { then(a: () => void, b: () => void): void };\nvoid wrapCtor(TCtor);", "function wrapCtor<T extends object>(Base: new () => T) {\n  class Sub extends Base {}\n  return new Sub();\n}\ndeclare const TCtor: new () => { then(a: () => void, b: () => void): void };\nawait wrapCtor(TCtor);"),
+				}},
+			},
+			{
+				Code: "function wrapPromiseCtor<T extends Promise<number>>(Base: new () => T) {\n  class Sub extends Base {}\n  return new Sub();\n}\ndeclare const PCtor: new () => Promise<number>;\nwrapPromiseCtor(PCtor);",
+				Errors: []rule_tester.InvalidTestCaseError{{
+					Line: 6, MessageId: "floatingVoid",
+					Suggestions: voidAwait("function wrapPromiseCtor<T extends Promise<number>>(Base: new () => T) {\n  class Sub extends Base {}\n  return new Sub();\n}\ndeclare const PCtor: new () => Promise<number>;\nvoid wrapPromiseCtor(PCtor);", "function wrapPromiseCtor<T extends Promise<number>>(Base: new () => T) {\n  class Sub extends Base {}\n  return new Sub();\n}\ndeclare const PCtor: new () => Promise<number>;\nawait wrapPromiseCtor(PCtor);"),
+				}},
+			},
+			{
+				Code:    "type Id<T> = T;\ninterface Wrap<T extends object> extends Id<T> {}\ndeclare function makeWrap<T extends object>(x: T): Wrap<T>;\ndeclare const p: Promise<number>;\nmakeWrap(p);",
+				Options: map[string]interface{}{"checkThenables": true},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					Line: 5, MessageId: "floatingVoid",
+					Suggestions: voidAwait("type Id<T> = T;\ninterface Wrap<T extends object> extends Id<T> {}\ndeclare function makeWrap<T extends object>(x: T): Wrap<T>;\ndeclare const p: Promise<number>;\nvoid makeWrap(p);", "type Id<T> = T;\ninterface Wrap<T extends object> extends Id<T> {}\ndeclare function makeWrap<T extends object>(x: T): Wrap<T>;\ndeclare const p: Promise<number>;\nawait makeWrap(p);"),
+				}},
+			},
+			{
+				Code:    "type Id<T> = T;\ninterface Wrap<T extends object> extends Id<T> {}\ndeclare function makeWrap<T extends object>(x: T): Wrap<T>;\ndeclare const th: { then(a: () => void, b: () => void): void };\nmakeWrap(th);",
+				Options: map[string]interface{}{"checkThenables": true},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					Line: 5, MessageId: "floatingVoid",
+					Suggestions: voidAwait("type Id<T> = T;\ninterface Wrap<T extends object> extends Id<T> {}\ndeclare function makeWrap<T extends object>(x: T): Wrap<T>;\ndeclare const th: { then(a: () => void, b: () => void): void };\nvoid makeWrap(th);", "type Id<T> = T;\ninterface Wrap<T extends object> extends Id<T> {}\ndeclare function makeWrap<T extends object>(x: T): Wrap<T>;\ndeclare const th: { then(a: () => void, b: () => void): void };\nawait makeWrap(th);"),
+				}},
+			},
+			{
+				Code:    "type Id<T> = T;\ninterface Wrap<T extends object> extends Id<T> {}\ninterface WrapCtor { new <T extends object>(x: T): Wrap<T>; }\ndeclare const WrapCtor: WrapCtor;\nnew WrapCtor(Promise.resolve(1));",
+				Options: map[string]interface{}{"checkThenables": true},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					Line: 5, MessageId: "floatingVoid",
+					Suggestions: voidAwait("type Id<T> = T;\ninterface Wrap<T extends object> extends Id<T> {}\ninterface WrapCtor { new <T extends object>(x: T): Wrap<T>; }\ndeclare const WrapCtor: WrapCtor;\nvoid new WrapCtor(Promise.resolve(1));", "type Id<T> = T;\ninterface Wrap<T extends object> extends Id<T> {}\ninterface WrapCtor { new <T extends object>(x: T): Wrap<T>; }\ndeclare const WrapCtor: WrapCtor;\nawait new WrapCtor(Promise.resolve(1));"),
+				}},
+			},
+			{
+				Code:    "type Id<T> = T;\ninterface Wrap<T extends object> extends Id<T> {}\ninterface WrapCtor { new <T extends object>(x: T): Wrap<T>; }\ndeclare const WrapCtor: WrapCtor;\ndeclare const th: { then(a: () => void, b: () => void): void };\nnew WrapCtor(th);",
+				Options: map[string]interface{}{"checkThenables": true},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					Line: 6, MessageId: "floatingVoid",
+					Suggestions: voidAwait("type Id<T> = T;\ninterface Wrap<T extends object> extends Id<T> {}\ninterface WrapCtor { new <T extends object>(x: T): Wrap<T>; }\ndeclare const WrapCtor: WrapCtor;\ndeclare const th: { then(a: () => void, b: () => void): void };\nvoid new WrapCtor(th);", "type Id<T> = T;\ninterface Wrap<T extends object> extends Id<T> {}\ninterface WrapCtor { new <T extends object>(x: T): Wrap<T>; }\ndeclare const WrapCtor: WrapCtor;\ndeclare const th: { then(a: () => void, b: () => void): void };\nawait new WrapCtor(th);"),
+				}},
+			},
+			// Variadic tuple return and augmented Array<T> are not skipped.
+			{
+				Code:   "declare function variadic<T extends unknown[]>(...args: T): [string, ...T];\nvariadic(Promise.resolve(1));",
+				Errors: []rule_tester.InvalidTestCaseError{{Line: 2, MessageId: "floatingPromiseArrayVoid"}},
+			},
+			{
+				Code:    "interface Array<T> { then(a: () => void, b: () => void): void }\ndeclare function getStrings(n: number): string[];\ngetStrings(1);",
+				Options: map[string]interface{}{"checkThenables": true},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					Line: 3, MessageId: "floatingVoid",
+					Suggestions: voidAwait("interface Array<T> { then(a: () => void, b: () => void): void }\ndeclare function getStrings(n: number): string[];\nvoid getStrings(1);", "interface Array<T> { then(a: () => void, b: () => void): void }\ndeclare function getStrings(n: number): string[];\nawait getStrings(1);"),
+				}},
+			},
+			{
+				Code: "interface Array<T> extends Promise<any> {}\ndeclare function getStrings(n: number): string[];\ngetStrings(1);",
+				Errors: []rule_tester.InvalidTestCaseError{{
+					Line: 3, MessageId: "floatingVoid",
+					Suggestions: voidAwait("interface Array<T> extends Promise<any> {}\ndeclare function getStrings(n: number): string[];\nvoid getStrings(1);", "interface Array<T> extends Promise<any> {}\ndeclare function getStrings(n: number): string[];\nawait getStrings(1);"),
+				}},
+			},
+			// Single non-generic unsafe call with arguments (exactType reuse path) and promise chains (.then/.catch/.finally).
+			{
+				Code: "declare function runAsync(x: number): Promise<void>;\nrunAsync(1);\nrunAsync(1).then(() => {});\nrunAsync(1).finally(() => {});",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						Line: 2, MessageId: "floatingVoid",
+						Suggestions: voidAwait("declare function runAsync(x: number): Promise<void>;\nvoid runAsync(1);\nrunAsync(1).then(() => {});\nrunAsync(1).finally(() => {});", "declare function runAsync(x: number): Promise<void>;\nawait runAsync(1);\nrunAsync(1).then(() => {});\nrunAsync(1).finally(() => {});"),
+					},
+					{
+						Line: 3, MessageId: "floatingVoid",
+						Suggestions: voidAwait("declare function runAsync(x: number): Promise<void>;\nrunAsync(1);\nvoid runAsync(1).then(() => {});\nrunAsync(1).finally(() => {});", "declare function runAsync(x: number): Promise<void>;\nrunAsync(1);\nawait runAsync(1).then(() => {});\nrunAsync(1).finally(() => {});"),
+					},
+					{
+						Line: 4, MessageId: "floatingVoid",
+						Suggestions: voidAwait("declare function runAsync(x: number): Promise<void>;\nrunAsync(1);\nrunAsync(1).then(() => {});\nvoid runAsync(1).finally(() => {});", "declare function runAsync(x: number): Promise<void>;\nrunAsync(1);\nrunAsync(1).then(() => {});\nawait runAsync(1).finally(() => {});"),
+					},
+				},
+			},
 		},
 	)
 }
@@ -740,6 +876,43 @@ func TestNoFloatingPromisesCommonJSRequire(t *testing.T) {
 					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
 						{MessageId: "floatingFixVoid", Output: "void require('./promise-mod');"},
 						{MessageId: "floatingFixAwait", Output: "await require('./promise-mod');"},
+					},
+				}},
+			},
+			// JS JSDoc @template {object} T with class Sub extends Base under checkThenables: true.
+			{
+				Code:     "/**\n * @template {object} T\n * @param {new () => T} Base\n */\nfunction wrapCtor(Base) {\n  class Sub extends Base {}\n  return new Sub();\n}\n/** @type {new () => Promise<number>} */\nlet PCtor;\nwrapCtor(PCtor);",
+				FileName: "legacy.js",
+				Options:  map[string]interface{}{"checkThenables": true},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					Line: 11, MessageId: "floatingVoid",
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{MessageId: "floatingFixVoid", Output: "/**\n * @template {object} T\n * @param {new () => T} Base\n */\nfunction wrapCtor(Base) {\n  class Sub extends Base {}\n  return new Sub();\n}\n/** @type {new () => Promise<number>} */\nlet PCtor;\nvoid wrapCtor(PCtor);"},
+						{MessageId: "floatingFixAwait", Output: "/**\n * @template {object} T\n * @param {new () => T} Base\n */\nfunction wrapCtor(Base) {\n  class Sub extends Base {}\n  return new Sub();\n}\n/** @type {new () => Promise<number>} */\nlet PCtor;\nawait wrapCtor(PCtor);"},
+					},
+				}},
+			},
+			// JS JSDoc @template {Promise<number>} T with class Sub extends Base under default checkThenables: false.
+			{
+				Code:     "/**\n * @template {Promise<number>} T\n * @param {new () => T} Base\n */\nfunction wrapPromiseCtor(Base) {\n  class Sub extends Base {}\n  return new Sub();\n}\n/** @type {new () => Promise<number>} */\nlet PCtor;\nwrapPromiseCtor(PCtor);",
+				FileName: "legacy.js",
+				Errors: []rule_tester.InvalidTestCaseError{{
+					Line: 11, MessageId: "floatingVoid",
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{MessageId: "floatingFixVoid", Output: "/**\n * @template {Promise<number>} T\n * @param {new () => T} Base\n */\nfunction wrapPromiseCtor(Base) {\n  class Sub extends Base {}\n  return new Sub();\n}\n/** @type {new () => Promise<number>} */\nlet PCtor;\nvoid wrapPromiseCtor(PCtor);"},
+						{MessageId: "floatingFixAwait", Output: "/**\n * @template {Promise<number>} T\n * @param {new () => T} Base\n */\nfunction wrapPromiseCtor(Base) {\n  class Sub extends Base {}\n  return new Sub();\n}\n/** @type {new () => Promise<number>} */\nlet PCtor;\nawait wrapPromiseCtor(PCtor);"},
+					},
+				}},
+			},
+			{
+				Code:     "/**\n * @template {object} T\n * @param {new () => T} Base\n */\nfunction wrapCtor(Base) {\n  class Sub extends Base {}\n  return new Sub();\n}\n/** @type {new () => { then(a: () => void, b: () => void): void }} */\nlet TCtor;\nwrapCtor(TCtor);",
+				FileName: "legacy.js",
+				Options:  map[string]interface{}{"checkThenables": true},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					Line: 11, MessageId: "floatingVoid",
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{MessageId: "floatingFixVoid", Output: "/**\n * @template {object} T\n * @param {new () => T} Base\n */\nfunction wrapCtor(Base) {\n  class Sub extends Base {}\n  return new Sub();\n}\n/** @type {new () => { then(a: () => void, b: () => void): void }} */\nlet TCtor;\nvoid wrapCtor(TCtor);"},
+						{MessageId: "floatingFixAwait", Output: "/**\n * @template {object} T\n * @param {new () => T} Base\n */\nfunction wrapCtor(Base) {\n  class Sub extends Base {}\n  return new Sub();\n}\n/** @type {new () => { then(a: () => void, b: () => void): void }} */\nlet TCtor;\nawait wrapCtor(TCtor);"},
 					},
 				}},
 			},
