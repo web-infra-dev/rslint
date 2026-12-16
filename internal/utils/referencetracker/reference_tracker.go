@@ -225,11 +225,11 @@ type aliasWalk struct {
 	trace    *Trace
 	receiver *aliasWalk
 
-	// A back edge makes the result depend on a binding already on the
-	// stack. While the deepest such binding is active, so are all others.
-	depth     int
-	blockedBy *aliasWalk
-	complete  bool
+	// The shallowest back edge tells us whether a cycle reaches outside
+	// this walk. The deepest one must still be active to reuse the result.
+	depth, minDepth int
+	blockedBy       *aliasWalk
+	complete        bool
 
 	// Only the counted walk needs these edges and call sites.
 	next  []*aliasWalk
@@ -237,8 +237,9 @@ type aliasWalk struct {
 	paths int
 }
 
-func (walk *aliasWalk) dependOn(ancestor *aliasWalk) {
-	if ancestor != nil && (walk.blockedBy == nil || ancestor.depth > walk.blockedBy.depth) {
+func (walk *aliasWalk) dependOn(ancestor *aliasWalk, minDepth int) {
+	walk.minDepth = min(walk.minDepth, minDepth)
+	if walk.blockedBy == nil || ancestor.depth > walk.blockedBy.depth {
 		walk.blockedBy = ancestor
 	}
 }
@@ -744,7 +745,7 @@ func (tracker *Tracker) trackVariable(key variableKey, name string, value *Trace
 	parent := tracker.current
 	if active := tracker.variableStack[key]; active != nil {
 		if active != parent {
-			parent.dependOn(active)
+			parent.dependOn(active, active.depth)
 		}
 		return
 	}
@@ -762,7 +763,8 @@ func (tracker *Tracker) trackVariable(key variableKey, name string, value *Trace
 	pair := aliasTrace{key, value, receiver}
 	walk := tracker.memo[pair]
 	if walk == nil || !walk.reusableFrom(parent) {
-		walk = &aliasWalk{parent: parent, trace: value, receiver: receiver, depth: parent.depth + 1}
+		depth := parent.depth + 1
+		walk = &aliasWalk{parent: parent, trace: value, receiver: receiver, depth: depth, minDepth: depth}
 		before := tracker.events
 		tracker.variableStack[key] = walk
 		tracker.current = walk
@@ -781,7 +783,10 @@ func (tracker *Tracker) trackVariable(key variableKey, name string, value *Trace
 			tracker.postOrder = append(tracker.postOrder, walk)
 		}
 	}
-	parent.dependOn(walk.blockedBy)
+	// A cycle contained in this walk cannot change how its caller is entered.
+	if walk.minDepth < walk.depth {
+		parent.dependOn(walk.blockedBy, walk.minDepth)
+	}
 	if tracker.postOrder != nil {
 		parent.next = append(parent.next, walk)
 	}

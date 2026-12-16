@@ -146,6 +146,10 @@ func TestConvergingAliasesWithoutEvents(t *testing.T) {
 }
 
 func TestGlobalCallCounts(t *testing.T) {
+	const crossed = `const a = api, b = api;
+		const c = flag ? a : b, d = flag ? a : b;
+		const e = flag ? c : d, f = flag ? c : d;
+		let x = flag ? e : f; const y = x; x = y;`
 	for _, test := range []struct {
 		name    string
 		code    string
@@ -162,6 +166,12 @@ func TestGlobalCallCounts(t *testing.T) {
 			map[string]int{"d()": 2}, 4},
 		{"shared suffix with a local cycle", `const a = api; const b = flag ? a : a; let c = flag ? b : b; const d = c; c = d; d();`,
 			map[string]int{"d()": 4}, 4},
+		// The two incoming edges can each visit the local cycle. The six
+		// bindings above it should each need a single reference lookup.
+		{"crossed branches ending in a cycle", crossed, map[string]int{}, 10},
+		{"crossed branches reaching a call in a cycle", crossed + " y();", map[string]int{"y()": 8}, 10},
+		{"overlapping cycles with two entries", `let a = api, b = a, c = b; b = c; a = c; c = api; a(); b(); c();`,
+			map[string]int{"a()": 2, "b()": 3, "c()": 2}, 7},
 		{"two cycle entries", `let a = api, b = a; a = b; b = api; a(); new b();`,
 			map[string]int{"a()": 2, "new b()": 2}, 4},
 		{"cycle through a global property", `let a = api, b = a; b = globalThis; a = b.api; new b();`,

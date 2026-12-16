@@ -273,7 +273,10 @@ func sourceMayUseBuiltin(sourceFile *ast.SourceFile) bool {
 func collectBuiltinCalls(ctx rule.RuleContext) ([]builtinCallMatch, map[string]bool) {
 	// A possible alias can overwrite a builtin even when that alias is
 	// not definite enough to qualify for an edit itself.
-	writes := make(map[string]bool)
+	var writes map[string]bool
+	if ctx.WantsEdits() {
+		writes = make(map[string]bool)
+	}
 	var matches []builtinCallMatch
 	walkBuiltinCalls(referencetracker.New(ctx), writes, func(match builtinCallMatch) {
 		matches = append(matches, match)

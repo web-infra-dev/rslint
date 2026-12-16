@@ -157,6 +157,13 @@ func (ctx *RuleContext) Severity() DiagnosticSeverity {
 	return ctx.reporter.severity
 }
 
+// WantsEdits reports whether the consumer requests fixes or suggestions.
+// Use it only to skip preparation shared by deferred edit builders.
+// Diagnostic detection and reporting must be independent of this value.
+func (ctx *RuleContext) WantsEdits() bool {
+	return ctx.reporter.consumer.Demand != EditDemandNone
+}
+
 // ruleContextReporter is immutable after Rule.Run starts. Keeping only the
 // rule-specific metadata here avoids allocating a family of bound reporting
 // closures for every rule context.

@@ -237,6 +237,9 @@ func TestDeferredFixesAndSuggestionsDemand(t *testing.T) {
 					got = append(got, diagnostic)
 				},
 			})
+			if ctx.WantsEdits() != (testCase.wantFixes || testCase.wantSuggestions) {
+				t.Fatalf("unexpected edit demand for %s", testCase.name)
+			}
 
 			ctx.ReportRangeWithDeferredFixesAndSuggestions(
 				textRange,
