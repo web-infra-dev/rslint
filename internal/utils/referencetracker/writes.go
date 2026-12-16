@@ -12,6 +12,7 @@ import (
 )
 
 type writeTracker struct {
+	global     *Trace
 	containers *staticeval.StaticStringEvaluator
 	members    map[member]memberUse
 	seen       map[writeBinding]bool
@@ -82,10 +83,24 @@ func (tracker *Tracker) TrackGlobalWrites(globalObject *Trace) {
 	}
 	protect("Object", maps.Clone(methods), objectMutators)
 	protect("Reflect", map[string]*Trace{"apply": method, "construct": method}, reflectMutators)
-	tracker.trackGlobals(&Trace{Properties: globals, Write: globalObject.Write})
+	tracker.writes.global = &Trace{Properties: globals, Write: globalObject.Write}
+	tracker.trackGlobals(tracker.writes.global)
 	if replaced && len(tracker.writes.mutations.calls) != 0 {
 		globalObject.Write()
 	}
+}
+
+// Only the write pass treats host aliases as possible references back to
+// the global object. Keep them out of Properties so an unknown key follows
+// this receiver once, regardless of how many names can refer to it.
+func (tracker *Tracker) memberTrace(value *Trace, name string, known bool) *Trace {
+	if writes := tracker.writes; writes != nil && value == writes.global && (!known || slices.Contains(GlobalObjectNames[:], name)) {
+		return value
+	}
+	if !known {
+		return nil
+	}
+	return value.Properties[name]
 }
 
 func isMemberWrite(member *ast.Node) bool {
@@ -134,7 +149,7 @@ func (tracker *Tracker) recordMember(value *Trace, name string, known bool, use 
 		return
 	}
 	if use == memberWritten {
-		if child := value.Properties[name]; child != nil && child.Write != nil {
+		if child := tracker.memberTrace(value, name, known); child != nil && child.Write != nil {
 			child.Write()
 		}
 	}
@@ -585,6 +600,22 @@ func (tracker *Tracker) trackStore(container *ast.Node, value *Trace) {
 	tracker.checkUse(init, value, containerUse)
 }
 
+// A successful definition with a value or writable field must be a data
+// property. Otherwise even a later read or assignment could run arbitrary
+// code with the target as its receiver.
+func (tracker *Tracker) isDataDescriptor(node *ast.Node) bool {
+	node = utils.SkipAssertionsAndParens(node)
+	if !ast.IsObjectLiteralExpression(node) {
+		return false
+	}
+	for _, property := range node.AsObjectLiteralExpression().Properties.Nodes {
+		if name, ok := tracker.propertyNames().EvalPropertyName(property.Name()); ok && (name == "value" || name == "writable") {
+			return true
+		}
+	}
+	return false
+}
+
 func (tracker *Tracker) writeArguments(value *Trace, method string, args []*ast.Node) {
 	evaluator := tracker.propertyNames()
 	write := func(name string, known bool) { tracker.recordMember(value, name, known, memberWritten) }
@@ -602,12 +633,20 @@ func (tracker *Tracker) writeArguments(value *Trace, method string, args []*ast.
 				return
 			}
 			for _, property := range source.AsObjectLiteralExpression().Properties.Nodes {
+				if method == "defineProperties" && (!ast.IsPropertyAssignment(property) || !tracker.isDataDescriptor(property.AsPropertyAssignment().Initializer)) {
+					value.Write()
+					return
+				}
 				write(evaluator.EvalPropertyName(property.Name()))
 			}
 		}
 	case "setPrototypeOf":
 		value.Write()
 	default:
+		if method == "defineProperty" && (len(args) < 3 || !tracker.isDataDescriptor(args[2])) {
+			value.Write()
+			return
+		}
 		write(evaluator.EvalToString(args[1]))
 	}
 }

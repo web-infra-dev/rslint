@@ -264,6 +264,26 @@ func TestNewForBuiltinsExtras(t *testing.T) {
 			enforceWithoutFix(`const method = "assign"; Object[method](globalThis, {Array: fn}); Array();`, "Array()", "Array"),
 			enforceWithoutFix(`Object.assign(globalThis, {...source}); Array();`, "Array()", "Array"),
 			enforceWithoutFix(`Object.defineProperty(globalThis, "Array", {value: fn}); Array();`, "Array()", "Array"),
+			// An accessor can run on a plain read or write, without a method call.
+			enforceWithoutFix(`const g = globalThis; Object.defineProperty(g, "install", {set(fn) {this.Array = fn}}); g.install = () => []; g.Array(1);`, "g.Array(1)", "Array"),
+			enforceWithoutFix(`const g = globalThis; Reflect.defineProperty(g, "ready", {get() {this.Array = fn}}); void g.ready; g.Array(1);`, "g.Array(1)", "Array"),
+			enforceWithoutFix(`Object.defineProperties(globalThis, {mode: {value: 1}, ready: {get: install}}); void globalThis.ready; Array();`, "Array()", "Array"),
+			enforceWithoutFix(`const define = Object.defineProperty; define(globalThis, "mode", desc); globalThis.mode = 1; Array();`, "Array()", "Array"),
+			enforceWithoutFix(`Reflect.apply(Object.defineProperties, null, [globalThis, {ready: {...desc}}]); void globalThis.ready; Array();`, "Array()", "Array"),
+			enforceInvalid(`Object.defineProperty(globalThis, "mode", {value: 1}); void globalThis.mode; Array();`, "Array()", "Array"),
+			enforceInvalid(`Object.defineProperties(globalThis, {mode: {writable: true}, flag: {value: 1}}); Array();`, "Array()", "Array"),
+			// Global properties can lead back to the same receiver, even if a
+			// local binding shadows the host's global name.
+			enforceWithoutFix(`const g = globalThis; const target = g.globalThis; Object.assign(target, {Array: fn}); g.Array(1);`, "g.Array(1)", "Array"),
+			enforceWithoutFix(`const g = globalThis; const {global: target} = g; target.Array = fn; g.Array(1);`, "g.Array(1)", "Array"),
+			enforceWithoutFix(`const global = {}; const {global: target} = globalThis.globalThis; target.Array = fn; Array();`, "Array()", "Array"),
+			enforceWithoutFix(`const k = "self"; globalThis[k].window.Array = fn; Array();`, "Array()", "Array"),
+			enforceWithoutFix(`const {[key]: target} = globalThis; target.Array = fn; Array();`, "Array()", "Array"),
+			enforceWithoutFix(`globalThis[key].Array = fn; Array();`, "Array()", "Array"),
+			dateWithoutFix(`globalThis.globalThis.String = fn; Date(1);`),
+			dateWithoutFix(`globalThis.globalThis.String = fn; Date();`),
+			enforceInvalid(`const g = globalThis; const target = g.globalThis; target.mode = 1; g.Array(1);`, "g.Array(1)", "Array"),
+			enforceInvalid(`const box = {globalThis: {}}; box.globalThis.Array = fn; Array();`, "Array()", "Array"),
 			enforceWithoutFix(`Reflect.set({}, "Array", fn, globalThis); Array();`, "Array()", "Array"),
 			enforceWithoutFix(`const intl = Intl; Object.defineProperties(intl, {DateTimeFormat: desc}); Intl.DateTimeFormat();`, "Intl.DateTimeFormat()", "Intl.DateTimeFormat"),
 			// Computed receivers participate in write checks, including aliases

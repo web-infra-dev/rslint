@@ -610,7 +610,7 @@ func (tracker *Tracker) TrackExpression(node *ast.Node, value *Trace) {
 				}
 			}
 		}
-		if next := value.Properties[name]; ok && next != nil {
+		if next := tracker.memberTrace(value, name, ok); next != nil {
 			tracker.emit(next.Read, parent)
 			tracker.TrackExpression(parent, next)
 		}
@@ -699,7 +699,7 @@ func (tracker *Tracker) TrackBinding(node *ast.Node, value *Trace) {
 					tracker.TrackBinding(ast.GetTargetOfBindingOrAssignmentElement(element), child)
 				}
 			}
-			if next := value.Properties[name]; ok && next != nil {
+			if next := tracker.memberTrace(value, name, ok); next != nil {
 				tracker.emit(next.Read, element)
 				tracker.TrackBinding(ast.GetTargetOfBindingOrAssignmentElement(element), next)
 			}

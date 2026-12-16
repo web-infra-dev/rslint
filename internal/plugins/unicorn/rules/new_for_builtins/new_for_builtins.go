@@ -273,22 +273,62 @@ func sourceMayUseBuiltin(sourceFile *ast.SourceFile) bool {
 
 func collectBuiltinCalls(ctx rule.RuleContext) ([]builtinCallMatch, map[string]bool) {
 	var matches []builtinCallMatch
-	walkBuiltinReferences(referencetracker.NewForReports(ctx), nil, func(match builtinCallMatch) {
+	walkBuiltinReferences(referencetracker.NewForReports(ctx), func(match builtinCallMatch) {
 		matches = append(matches, match)
 	})
 	if !slices.IsSortedFunc(matches, compareBuiltinCallMatch) {
 		slices.SortStableFunc(matches, compareBuiltinCallMatch)
 	}
-	// Follow more possible aliases for writes without expanding diagnostics.
-	var writes map[string]bool
-	if len(matches) != 0 && ctx.WantsEdits() {
-		writes = make(map[string]bool)
-		walkBuiltinReferences(referencetracker.New(ctx), writes, nil)
+	if len(matches) == 0 || !ctx.WantsEdits() {
+		return matches, nil
 	}
-	return matches, writes
+	return matches, collectBuiltinWrites(ctx, matches)
 }
 
-func walkBuiltinReferences(tracker *referencetracker.Tracker, writes map[string]bool, visit func(builtinCallMatch)) {
+// Edits depend on the builtins they use, even when a name never appears as
+// a direct reference in the source. The Date replacement also calls String.
+func collectBuiltinWrites(ctx rule.RuleContext, matches []builtinCallMatch) map[string]bool {
+	writes := make(map[string]bool)
+	global := &referencetracker.Trace{Write: func() { writes[allBuiltins] = true }}
+	watch := func(root string) {
+		if global.Properties[root] == nil {
+			for _, spec := range builtinSpecsByRoot[root] {
+				spec.trace(global, writes)
+			}
+		}
+	}
+	for _, match := range matches {
+		root, _, _ := strings.Cut(match.name, ".")
+		watch(root)
+		if root == "Date" {
+			watch("String")
+		}
+	}
+	referencetracker.New(ctx).TrackGlobalWrites(global)
+	return writes
+}
+
+// Direct references, global properties and aliases share one trace per path.
+func (spec builtinSpec) trace(current *referencetracker.Trace, writes map[string]bool) *referencetracker.Trace {
+	for i, part := range spec.parts {
+		if current.Properties == nil {
+			current.Properties = make(map[string]*referencetracker.Trace)
+		}
+		next := current.Properties[part]
+		if next == nil {
+			next = &referencetracker.Trace{}
+			current.Properties[part] = next
+			if writes != nil {
+				name := strings.Join(spec.parts[:i+1], ".")
+				next.Write = func() { writes[name] = true }
+			}
+		}
+		current = next
+	}
+	return current
+}
+
+func walkBuiltinReferences(tracker *referencetracker.Tracker, visit func(builtinCallMatch)) {
 	tracker.PreloadGlobals(preloadBuiltinNames...)
 
 	var activeGlobalObjects [len(referencetracker.GlobalObjectNames)]bool
@@ -320,40 +360,10 @@ func walkBuiltinReferences(tracker *referencetracker.Tracker, writes map[string]
 		}
 	}
 
-	// The same trace represents a builtin reached directly, through a
-	// global object, or through an alias of that object.
-	newTrace := func(name string) *referencetracker.Trace {
-		trace := &referencetracker.Trace{}
-		if writes != nil {
-			trace.Write = func() { writes[name] = true }
-		}
-		return trace
-	}
-	var traces map[string]*referencetracker.Trace
+	globalObject := &referencetracker.Trace{}
 	addRoot := func(root string) {
-		if traces == nil {
-			traces = make(map[string]*referencetracker.Trace)
-		}
 		for _, spec := range builtinSpecsByRoot[root] {
-			current := traces[root]
-			if current == nil {
-				current = newTrace(root)
-				traces[root] = current
-			}
-			for _, segment := range spec.parts[1:] {
-				if current.Properties == nil {
-					current.Properties = make(map[string]*referencetracker.Trace)
-				}
-				next := current.Properties[segment]
-				if next == nil {
-					next = newTrace(spec.name)
-					current.Properties[segment] = next
-				}
-				current = next
-			}
-			if visit == nil {
-				continue
-			}
+			current := spec.trace(globalObject, nil)
 			record := recordMatch(spec)
 			if spec.call {
 				current.Call = record
@@ -382,18 +392,10 @@ func walkBuiltinReferences(tracker *referencetracker.Tracker, writes map[string]
 			addRoot(root)
 		}
 	}
-	if writes != nil {
-		globalObject := newTrace(allBuiltins)
-		globalObject.Properties = traces
-		tracker.TrackGlobalWrites(globalObject)
-		return
-	}
 	for _, root := range activeDirectRoots {
-		tracker.TrackGlobal(root, traces[root])
+		tracker.TrackGlobal(root, globalObject.Properties[root])
 	}
 	if hasGlobalObject {
-		globalObject := newTrace(allBuiltins)
-		globalObject.Properties = traces
 		for i, name := range referencetracker.GlobalObjectNames {
 			if activeGlobalObjects[i] {
 				currentSourceRank = uint8(i + 1)
@@ -418,7 +420,7 @@ func (r *builtinReporter) canReplace(node *ast.Node, name string) bool {
 	}
 	if r.stable == nil {
 		r.stable = make(map[*ast.Node]string)
-		walkBuiltinReferences(referencetracker.NewForReplacement(r.ctx), nil, func(match builtinCallMatch) {
+		walkBuiltinReferences(referencetracker.NewForReplacement(r.ctx), func(match builtinCallMatch) {
 			r.stable[match.node] = match.name
 		})
 	}

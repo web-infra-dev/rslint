@@ -63,11 +63,22 @@ an unknown function, even if that function happens to only read it.
 Known writes to unrelated keys, such as `Object.assign(globalThis, {mode: 1})`,
 still allow a fix for `Array()`.
 
+The global object can refer back to itself. For example, in Node.js,
+`const {global: target} = globalThis; target.Array = fn;` replaces the same
+`Array` as `globalThis.Array = fn`. Write checks include the names a fix
+would introduce, such as `String` in the replacement for `Date()`.
+
 A method installed on the global object can change other properties through
 `this`. For example, after `globalThis.install = fn; globalThis.install();`,
 Rslint leaves `Array()` unchanged. It also checks for replacements of helpers
 such as `Object.assign` and for overrides of array methods such as `push`
 before relying on their usual behavior.
+
+Getters and setters can also change the receiver on a plain read or write.
+After `Object.defineProperty(globalThis, "mode", descriptor)`, Rslint skips
+edits that depend on the global object unless it can identify a data
+descriptor such as `{value: 1}`. This can suppress an edit even when the
+program never accesses the property.
 
 Replacing a `Date()` call can discard side effects. Rslint leaves
 `(count++, Date)()`, `globalThis[(obj.key, "Date")]()` and

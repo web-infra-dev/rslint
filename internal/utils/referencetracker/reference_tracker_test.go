@@ -166,6 +166,22 @@ func TestConvergingAliasesWithWritesAndIgnoredCalls(t *testing.T) {
 	}
 }
 
+func TestGlobalReceiverIdentity(t *testing.T) {
+	// Each unknown key can refer to the global object by several names.
+	// Follow that receiver once per step, even through a cyclic alias.
+	ctx := trackerContext("let g = globalThis; g = g.globalThis; g" + strings.Repeat("[key]", 5) + ".api = replacement;")
+	writes := 0
+	New(ctx).TrackGlobalWrites(&Trace{
+		Write: func() { t.Error("unexpected write to the entire global object") },
+		Properties: map[string]*Trace{
+			"api": {Write: func() { writes++ }},
+		},
+	})
+	if writes != 1 {
+		t.Fatalf("got %d writes to api, want one", writes)
+	}
+}
+
 func TestRepeatedMutatorBinding(t *testing.T) {
 	var code strings.Builder
 	code.WriteString("const g = globalThis; let patch = Object.assign.bind(null, g);")
