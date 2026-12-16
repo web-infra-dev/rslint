@@ -2,7 +2,6 @@ package no_eval
 
 import (
 	_ "embed"
-	"strings"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -18,19 +17,10 @@ var noEvalMessage = rule.RuleMessage{
 }
 
 func sourceMayUseEval(sourceFile *ast.SourceFile) bool {
-	// Parsed identifier names are normalized, including Unicode escapes. The
-	// text checks retain computed string accesses such as window['eval']; an
-	// escaped computed name necessarily contains both '[' and a backslash.
 	// Stay conservative for direct callers that do not provide parser metadata.
-	if sourceFile == nil || sourceFile.AsNode().Kind != ast.KindSourceFile {
-		return true
-	}
-	if sourceFile.HasIdentifier("eval") {
-		return true
-	}
-	text := sourceFile.Text()
-	return strings.Contains(text, "eval") ||
-		(strings.Contains(text, "[") && strings.Contains(text, "\\"))
+	// SourceFileMayHaveIdentifier covers normalized identifiers, string literals,
+	// and no-substitution template literals (including escaped spellings).
+	return utils.SourceFileMayHaveIdentifier(sourceFile, "eval")
 }
 
 // parseOptions returns the `allowIndirect` option.

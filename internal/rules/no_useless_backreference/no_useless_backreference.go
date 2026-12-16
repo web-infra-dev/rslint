@@ -72,24 +72,17 @@ func sourceMayUseRegExp(ctx rule.RuleContext) bool {
 	}
 
 	// Without type information only the syntactically recognized global
-	// constructor forms can match, so files lacking all of their names can
+	// constructor forms can match, so files lacking all declared roots can
 	// safely avoid broad call/new listeners.
-	sourceFile := ctx.SourceFile
-	if sourceFile == nil || sourceFile.AsNode().Kind != ast.KindSourceFile {
-		return true
-	}
-	for _, name := range [...]string{
-		"RegExp",
-		"globalThis",
-		"window",
-		"self",
-		"global",
-	} {
-		if sourceFile.HasIdentifier(name) {
-			return true
+	var names [5]string
+	n := 0
+	for _, name := range [...]string{"RegExp", "globalThis", "window", "self", "global"} {
+		if ctx.Globals.Access(name).IsDeclared() {
+			names[n] = name
+			n++
 		}
 	}
-	return false
+	return utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, names[:n]...)
 }
 
 func handleRegExpConstructor(

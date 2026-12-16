@@ -196,7 +196,7 @@ var RequireUnicodeRegexpRule = rule.Rule{
 				})
 			},
 		}
-		if !sourceMayUseRegexpConstructor(ctx.SourceFile) {
+		if !sourceMayUseRegexpConstructor(ctx) {
 			return listeners
 		}
 

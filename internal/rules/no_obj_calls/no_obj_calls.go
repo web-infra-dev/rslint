@@ -42,23 +42,37 @@ var globalObjects = func() map[string]bool {
 	return result
 }()
 
+// nonCallableCandidateNames orders the most frequent built-in and global
+// object roots first so matching files short-circuit in the fewest scans.
+var nonCallableCandidateNames = [...]string{
+	"Math",
+	"JSON",
+	"window",
+	"globalThis",
+	"self",
+	"global",
+	"Reflect",
+	"Intl",
+	"Atomics",
+	"Temporal",
+}
+
 func sourceMayUseNonCallableGlobal(sourceFile *ast.SourceFile) bool {
-	if sourceFile == nil || sourceFile.AsNode().Kind != ast.KindSourceFile {
-		return true
-	}
-	for _, name := range nonCallableGlobalNames {
-		if sourceFile.HasIdentifier(name) {
-			return true
-		}
-	}
 	// Keep references through configured global objects as well, including
 	// computed access whose property name is not a literal.
-	for _, name := range globalObjectNames {
-		if sourceFile.HasIdentifier(name) {
-			return true
+	return utils.SourceFileMayHaveAnyIdentifier(sourceFile, nonCallableCandidateNames[:]...)
+}
+
+func sourceMayUseDeclaredNonCallableGlobal(ctx rule.RuleContext) bool {
+	var names [len(nonCallableCandidateNames)]string
+	n := 0
+	for _, name := range nonCallableCandidateNames {
+		if ctx.Globals.Access(name).IsDeclared() {
+			names[n] = name
+			n++
 		}
 	}
-	return false
+	return utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, names[:n]...)
 }
 
 type traceKind uint8
@@ -112,10 +126,12 @@ var lexicalShadowSentinel = &ast.Symbol{}
 
 func newRuleState(ctx rule.RuleContext) *ruleState {
 	state := &ruleState{
-		ctx:               ctx,
-		identifiersByName: make(map[string][]*ast.Node),
+		ctx: ctx,
 	}
 	state.collectFileIndex()
+	if len(state.identifiersByName) == 0 {
+		return state
+	}
 	state.collectCalls()
 	if state.callsNeedSort {
 		sort.SliceStable(state.calls, func(i, j int) bool {
@@ -139,6 +155,9 @@ func (state *ruleState) collectFileIndex() {
 						state.addLocalRootSymbol(name, symbol)
 					}
 				} else {
+					if state.identifiersByName == nil {
+						state.identifiersByName = make(map[string][]*ast.Node)
+					}
 					state.identifiersByName[name] = append(state.identifiersByName[name], node)
 				}
 			}
@@ -595,6 +614,9 @@ func (state *ruleState) identifiersForName(name string) []*ast.Node {
 			identifierName := node.AsIdentifier().Text
 			if !nonCallableGlobals[identifierName] && !globalObjects[identifierName] &&
 				!utils.IsNonReferenceIdentifier(node) {
+				if state.identifiersByName == nil {
+					state.identifiersByName = make(map[string][]*ast.Node)
+				}
 				state.identifiersByName[identifierName] = append(state.identifiersByName[identifierName], node)
 			}
 		}
@@ -676,7 +698,7 @@ var NoObjCallsRule = rule.Rule{
 	Name:   "no-obj-calls",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !sourceMayUseNonCallableGlobal(ctx.SourceFile) {
+		if !sourceMayUseDeclaredNonCallableGlobal(ctx) {
 			return rule.RuleListeners{}
 		}
 

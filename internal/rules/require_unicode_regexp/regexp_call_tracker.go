@@ -40,22 +40,23 @@ type regexpTraceGlobal struct {
 var regexpGlobalObjectNames = [...]string{"globalThis", "window", "self", "global"}
 
 // sourceMayUseRegexpConstructor reports whether the file spells one of the
-// syntactic roots from which this tracker can reach the built-in constructor.
-// SourceFile.HasIdentifier collects normalized names, so escaped identifiers
-// such as R\u0065gExp remain observable. Unknown source files are kept.
-func sourceMayUseRegexpConstructor(sourceFile *ast.SourceFile) bool {
-	if sourceFile == nil || sourceFile.AsNode().Kind != ast.KindSourceFile {
-		return true
-	}
-	if sourceFile.HasIdentifier("RegExp") {
-		return true
+// declared syntactic roots from which this tracker can reach the built-in
+// constructor. Escaped identifiers such as R\u0065gExp remain observable.
+// Unknown source files are kept.
+func sourceMayUseRegexpConstructor(ctx rule.RuleContext) bool {
+	var names [len(regexpGlobalObjectNames) + 1]string
+	n := 0
+	if ctx.Globals.Access("RegExp").IsDeclared() {
+		names[n] = "RegExp"
+		n++
 	}
 	for _, name := range regexpGlobalObjectNames {
-		if sourceFile.HasIdentifier(name) {
-			return true
+		if ctx.Globals.Access(name).IsDeclared() {
+			names[n] = name
+			n++
 		}
 	}
-	return false
+	return utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, names[:n]...)
 }
 
 func newRegexpCallTracker(ctx rule.RuleContext) *regexpCallTracker {

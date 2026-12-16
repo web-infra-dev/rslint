@@ -3,6 +3,7 @@ package no_document_cookie
 import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/referencetracker"
 )
 
@@ -17,7 +18,7 @@ var NoDocumentCookieRule = rule.Rule{
 	Name:   "unicorn/no-document-cookie",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !sourceMayReferenceDocument(ctx.SourceFile) {
+		if !sourceMayReferenceDocument(ctx) {
 			return nil
 		}
 
@@ -44,19 +45,20 @@ var NoDocumentCookieRule = rule.Rule{
 	},
 }
 
-func sourceMayReferenceDocument(sourceFile *ast.SourceFile) bool {
-	if sourceFile == nil || sourceFile.AsNode().Kind != ast.KindSourceFile {
-		return true
-	}
-	if sourceFile.HasIdentifier("document") {
-		return true
+func sourceMayReferenceDocument(ctx rule.RuleContext) bool {
+	var names [len(globalObjectNames) + 1]string
+	n := 0
+	if ctx.Globals.Access("document").IsDeclared() {
+		names[n] = "document"
+		n++
 	}
 	for _, name := range globalObjectNames {
-		if sourceFile.HasIdentifier(name) {
-			return true
+		if ctx.Globals.Access(name).IsDeclared() {
+			names[n] = name
+			n++
 		}
 	}
-	return false
+	return utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, names[:n]...)
 }
 
 func isDirectAssignmentTarget(node *ast.Node) bool {

@@ -4,6 +4,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	rstestUtils "github.com/web-infra-dev/rslint/internal/plugins/rstest/utils"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils"
 	shared "github.com/web-infra-dev/rslint/internal/utils/test_framework/rules/expect_expect"
 )
 
@@ -18,10 +19,7 @@ import (
 // for a file that asserts only through `assert`, which left every resolved
 // `assert` binding unrecognized however well the analysis could resolve it.
 func sourceMayContainRstestAssertion(sourceFile *ast.SourceFile) bool {
-	if sourceFile == nil || sourceFile.AsNode().Kind != ast.KindSourceFile {
-		return true
-	}
-	return sourceFile.HasIdentifier("expect") || sourceFile.HasIdentifier("assert")
+	return utils.SourceFileMayHaveAnyIdentifier(sourceFile, "expect", "assert")
 }
 
 var ExpectExpectRule = shared.NewRule(shared.Config{

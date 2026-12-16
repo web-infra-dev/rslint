@@ -270,11 +270,7 @@ func mayBeHookCallee(node *ast.Node) bool {
 }
 
 func sourceMayUseEffectEvent(sourceFile *ast.SourceFile) bool {
-	if sourceFile == nil || sourceFile.AsNode().Kind != ast.KindSourceFile {
-		return true
-	}
-	ok := sourceFile.HasIdentifier("useEffectEvent")
-	return ok
+	return utils.SourceFileMayHaveIdentifier(sourceFile, "useEffectEvent")
 }
 
 // eeRegistry tracks `const X = useEffectEvent(...)` declarations per enclosing

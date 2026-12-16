@@ -1179,18 +1179,9 @@ func sourceHasPotentialReference(sourceFile *ast.SourceFile) bool {
 	if sourceFile == nil || sourceFile.AsNode().Kind != ast.KindSourceFile {
 		return true
 	}
-	mayHaveReference := false
-	for root := range potentialReferenceRoots {
-		if sourceFile.HasIdentifier(root) {
-			mayHaveReference = true
-			break
-		}
-	}
-	if !mayHaveReference {
-		return false
-	}
-	// The compiler's identifier cache also includes ordinary string literals.
 	// Only an identifier can be the root of a reference followed by this rule.
+	// Walk the AST directly with early exit instead of scanning 50+ builtin
+	// names against the raw source text or building SourceFile's identifier set.
 	var visit func(*ast.Node) bool
 	visit = func(node *ast.Node) bool {
 		if node.Kind == ast.KindIdentifier && potentialReferenceRoots[node.Text()] {

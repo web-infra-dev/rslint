@@ -11,15 +11,10 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
-// MayHaveRequire uses the parser's decoded identifiers to skip files that cannot
+// MayHaveRequire uses a zero-alloc identifier pre-filter to skip files that cannot
 // reference require, including through a computed property on a global object.
 func MayHaveRequire(file *ast.SourceFile) bool {
-	for _, name := range []string{"require", "global", "globalThis", "self", "window"} {
-		if file.HasIdentifier(name) {
-			return true
-		}
-	}
-	return false
+	return utils.SourceFileMayHaveAnyIdentifier(file, "require", "global", "globalThis", "self", "window")
 }
 
 // CollectRequireCalls returns require() and require.resolve() calls, following

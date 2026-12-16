@@ -39,7 +39,7 @@ var NoMisleadingCharacterClassRule = rule.Rule{
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		opts := parseOptions(options)
 		var callTracker *regexpCallTracker
-		if sourceMayUseRegExp(ctx.SourceFile) {
+		if sourceMayUseDeclaredRegExp(ctx) {
 			callTracker = newRegExpCallTracker(ctx)
 		}
 		listeners := rule.RuleListeners{
@@ -77,16 +77,29 @@ var regexpGlobalObjectNames = [...]string{
 }
 
 func sourceMayUseRegExp(sourceFile *ast.SourceFile) bool {
-	if sourceFile == nil || sourceFile.AsNode().Kind != ast.KindSourceFile {
-		return true
-	}
-	if sourceFile.HasIdentifier("RegExp") {
-		return true
+	return utils.SourceFileMayHaveAnyIdentifier(sourceFile, "RegExp", "global", "globalThis", "self", "window")
+}
+
+func sourceMayUseDeclaredRegExp(ctx rule.RuleContext) bool {
+	var names [len(regexpGlobalObjectNames) + 1]string
+	n := 0
+	if ctx.Globals.Access("RegExp").IsDeclared() {
+		names[n] = "RegExp"
+		n++
 	}
 	for _, name := range regexpGlobalObjectNames {
-		if sourceFile.HasIdentifier(name) {
-			return true
+		if ctx.Globals.Access(name).IsDeclared() {
+			names[n] = name
+			n++
 		}
+	}
+	return utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, names[:n]...)
+}
+
+func isRegExpRootName(name string) bool {
+	switch name {
+	case "RegExp", "global", "globalThis", "self", "window":
+		return true
 	}
 	return false
 }
@@ -375,8 +388,8 @@ type regexpCallTracker struct {
 	// Root names are indexed eagerly. Other names are collected only when a
 	// configured global is used as an assignment alias.
 	identifiersByName map[string][]*ast.Node
-	indexedNames      map[string]bool
 	allNamesIndexed   bool
+	hasDirectRootCall bool
 
 	propertyEvaluator            *staticeval.StaticStringEvaluator
 	potentiallyShadowed          map[string]bool
@@ -389,14 +402,15 @@ type regexpCallTracker struct {
 
 func newRegExpCallTracker(ctx rule.RuleContext) *regexpCallTracker {
 	tracker := &regexpCallTracker{
-		ctx:               ctx,
-		identifiersByName: make(map[string][]*ast.Node, len(regexpGlobalObjectNames)+1),
-		indexedNames:      make(map[string]bool, len(regexpGlobalObjectNames)+1),
+		ctx: ctx,
 	}
 	tracker.collectRootIdentifiers()
 	tracker.trackGlobalRoot("RegExp", regexpTraceConstructor)
 	for _, name := range regexpGlobalObjectNames {
 		tracker.trackGlobalRoot(name, regexpTraceGlobalObject)
+	}
+	if !tracker.hasDirectRootCall && len(tracker.calls) == 0 {
+		return nil
 	}
 	return tracker
 }
@@ -405,16 +419,12 @@ func (tracker *regexpCallTracker) collectRootIdentifiers() {
 	if tracker.ctx.SourceFile == nil {
 		return
 	}
-	tracker.indexedNames["RegExp"] = true
-	for _, name := range regexpGlobalObjectNames {
-		tracker.indexedNames[name] = true
-	}
 
 	var visit func(*ast.Node) bool
 	visit = func(node *ast.Node) bool {
 		if node.Kind == ast.KindIdentifier {
 			name := node.AsIdentifier().Text
-			if !tracker.indexedNames[name] {
+			if !isRegExpRootName(name) {
 				node.ForEachChild(visit)
 				return false
 			}
@@ -440,7 +450,12 @@ func (tracker *regexpCallTracker) collectRootIdentifiers() {
 				value = regexpTraceConstructor
 			}
 			if isWrite || !tracker.isDirectRootCall(node, value) {
+				if tracker.identifiersByName == nil {
+					tracker.identifiersByName = make(map[string][]*ast.Node, 2)
+				}
 				tracker.identifiersByName[name] = append(tracker.identifiersByName[name], node)
+			} else if tracker.ctx.Globals.Access(name).IsDeclared() {
+				tracker.hasDirectRootCall = true
 			}
 		}
 		node.ForEachChild(visit)
@@ -924,7 +939,7 @@ func (tracker *regexpCallTracker) trackConfiguredGlobal(name string, value regex
 }
 
 func (tracker *regexpCallTracker) identifiersForName(name string) []*ast.Node {
-	if tracker.indexedNames[name] || tracker.allNamesIndexed || tracker.ctx.SourceFile == nil {
+	if isRegExpRootName(name) || tracker.allNamesIndexed || tracker.ctx.SourceFile == nil {
 		return tracker.identifiersByName[name]
 	}
 
@@ -940,7 +955,10 @@ func (tracker *regexpCallTracker) identifiersForName(name string) []*ast.Node {
 					tracker.potentiallyShadowed[identifierName] = true
 				}
 				tracker.recordNamespaceBinding(node, identifierName)
-			} else if !tracker.indexedNames[identifierName] {
+			} else if !isRegExpRootName(identifierName) {
+				if tracker.identifiersByName == nil {
+					tracker.identifiersByName = make(map[string][]*ast.Node)
+				}
 				tracker.identifiersByName[identifierName] = append(tracker.identifiersByName[identifierName], node)
 			}
 		}
