@@ -1529,6 +1529,52 @@ const obj: { read(k: typeof key): void } = {
 	}
 }
 
+func TestNoUnsafeReturnBindsCapturedParametersBeforeAsyncFix(t *testing.T) {
+	t.Parallel()
+
+	// Each nested function is the first to read its callback's key. Widening
+	// it to symbol would suggest async for numbers and miss the real promise.
+	const code = `
+declare const key: unique symbol;
+declare const values: { [key]: number; [s: symbol]: number | Promise<number> };
+declare const promises: { [key]: Promise<number>; [s: symbol]: unknown };
+declare function register(cb: (k: typeof key) => Promise<void>): void;
+register(async k => {
+  const obj = { get: () => { return values[k]; } };
+  const n: number = obj.get();
+});
+register(async k => {
+  const obj = { get: function () { return values[k]; } };
+});
+register(async k => {
+  function get() { return values[k]; }
+});
+register(async k => {
+  const obj = { get() { return values[k]; } };
+});
+register(async k => {
+  class Reader { get() { return values[k]; } }
+});
+register(async k => {
+  const obj = { get: () => { return promises[k]; } };
+});
+`
+	asyncRule := promise_function_async.PromiseFunctionAsyncRule
+	wantPos := strings.Index(code, "() => { return promises[k]")
+	for _, rules := range [][]rule.Rule{{asyncRule, NoUnsafeReturnRule}, {NoUnsafeReturnRule, asyncRule}} {
+		diags, _ := runUnsafeRulesWithDemand(t, code, rule.EditDemandAutofix, rules...)
+		got := diags[asyncRule.Name]
+		if len(diags) != 1 || len(got) != 1 || got[0].Message.Id != "missingAsync" {
+			t.Errorf("with %s first, expected only one missingAsync, got %v", rules[0].Name, diags)
+			continue
+		}
+		fixes := got[0].Fixes()
+		if len(fixes) != 1 || fixes[0].Text != "async " || fixes[0].Range.Pos() != wantPos || fixes[0].Range.Len() != 0 {
+			t.Errorf("with %s first, expected async only on the promise-returning arrow, got %v", rules[0].Name, fixes)
+		}
+	}
+}
+
 func TestNoUnsafeReturnBindsCallbacksBeforeArrayMethodChecks(t *testing.T) {
 	t.Parallel()
 

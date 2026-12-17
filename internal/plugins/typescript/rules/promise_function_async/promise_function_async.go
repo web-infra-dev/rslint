@@ -121,9 +121,8 @@ var PromiseFunctionAsyncRule = rule.CreateRule(rule.Rule{
 				return
 			}
 
-			if ast.IsObjectLiteralMethod(node) {
-				utils.ResolveContextualParameters(&ctx, node)
-			}
+			// Inferring the return type can read a parameter captured from an outer callback.
+			utils.ResolveContextualParameters(&ctx, node)
 			t := ctx.TypeChecker.GetTypeAtLocation(node)
 			signatures := utils.GetCallSignatures(ctx.TypeChecker, t)
 			if len(signatures) == 0 {

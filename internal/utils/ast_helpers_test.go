@@ -8,6 +8,32 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
 )
 
+func TestResolveEnclosingParametersReusesSharedAncestors(t *testing.T) {
+	const tree = "const tree = { value: first, child: { value: second } };"
+	for _, code := range []string{tree, "function build() { " + tree + " }"} {
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/test.ts", PathKey: "/test.ts",
+		}, code, core.ScriptKindTS)
+		first := findNodeWithText(t, sf, "first")
+		second := findNodeWithText(t, sf, "second")
+		shared := first.Parent.Parent
+		want := GetParentFunctionNode(first)
+		enclosing := make(map[*ast.Node]*ast.Node)
+		resolveEnclosingParameters(nil, first.Parent, enclosing)
+		if fn, ok := enclosing[shared]; !ok || fn != want {
+			t.Fatalf("%s: missing or incorrect cached function for the outer object", code)
+		}
+		// A second lookup must stop at the object, even when it cached nil.
+		delete(enclosing, shared.Parent)
+		if resolveEnclosingParameters(nil, second.Parent, enclosing) != want {
+			t.Fatalf("%s: wrong function for the nested property", code)
+		}
+		if _, revisited := enclosing[shared.Parent]; revisited {
+			t.Fatalf("%s: walked the path above the outer object twice", code)
+		}
+	}
+}
+
 func TestOutermostParenthesizedExpression(t *testing.T) {
 	sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
 		FileName: "/test.ts",

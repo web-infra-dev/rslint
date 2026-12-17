@@ -3,7 +3,6 @@ package utils
 import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
-	"github.com/microsoft/TypeScript/tsc/shim/collections"
 	"github.com/web-infra-dev/rslint/internal/rule"
 )
 
@@ -23,30 +22,37 @@ type contextualParametersKey struct{}
 // can widen them. A method symbol lookup skips contextual typing, so include
 // the method itself. Return the function for callers that need its signature.
 func ResolveContextualParameters(ctx *rule.RuleContext, node *ast.Node) *ast.Node {
-	fn := node
-	if !ast.IsObjectLiteralMethod(node) {
-		fn = GetParentFunctionNode(node)
-	}
-	if fn == nil {
+	if node == nil || node.Parent == nil || ast.IsSourceFile(node.Parent) {
 		return nil
 	}
-	// Rules on a file share the checker. Walk each enclosing chain only
-	// once, including the body scan needed for a generic generator.
-	resolved := rule.CachedByFile(*ctx, contextualParametersKey{}, func() *collections.Set[*ast.Node] {
-		return new(collections.Set[*ast.Node])
+	if !ast.IsObjectLiteralMethod(node) {
+		node = node.Parent
+	}
+	enclosing := rule.CachedByFile(*ctx, contextualParametersKey{}, func() map[*ast.Node]*ast.Node {
+		return make(map[*ast.Node]*ast.Node)
 	})
-	resolveEnclosingParameters(ctx.TypeChecker, fn, resolved)
-	return fn
+	return resolveEnclosingParameters(ctx.TypeChecker, node, enclosing)
 }
 
-func resolveEnclosingParameters(tc *checker.Checker, fn *ast.Node, resolved *collections.Set[*ast.Node]) {
-	if fn == nil || !resolved.AddIfAbsent(fn) {
-		return
+// Cache the nearest function for every ancestor on the path, including nil
+// at top level. Sibling queries can stop at their first shared ancestor.
+func resolveEnclosingParameters(tc *checker.Checker, node *ast.Node, enclosing map[*ast.Node]*ast.Node) *ast.Node {
+	if node.Parent == nil {
+		return nil
 	}
-	resolveEnclosingParameters(tc, GetParentFunctionNode(fn), resolved)
-	if ast.IsFunctionExpressionOrArrowFunction(fn) || ast.IsObjectLiteralMethod(fn) {
-		checkContextualParameters(tc, ast.GetReparsedNodeForNode(fn))
+	if fn, ok := enclosing[node]; ok {
+		return fn
 	}
+	// Bind captured parameters before checking an inner function.
+	fn := resolveEnclosingParameters(tc, node.Parent, enclosing)
+	if ast.IsFunctionLikeDeclaration(node) {
+		fn = node
+		if ast.IsFunctionExpressionOrArrowFunction(node) || ast.IsObjectLiteralMethod(node) {
+			checkContextualParameters(tc, ast.GetReparsedNodeForNode(node))
+		}
+	}
+	enclosing[node] = fn
+	return fn
 }
 
 // A direct parameter lookup can widen a unique symbol or miss a binding
