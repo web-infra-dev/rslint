@@ -196,6 +196,10 @@ func TestNoUselessRecursionBindingExtras(t *testing.T) {
   return walk();
 }`, FileName: "case.js", LanguageOptions: script},
 			{Code: blockFunction, FileName: "case.js", LanguageOptions: script},
+			// A copy in the function body cannot intercept a default parameter's write.
+			{Code: `function walk() { return walk(); }
+const init = function named(x = (walk = () => 1)) { { function walk() {} } };
+init();`, FileName: "case.js", LanguageOptions: script},
 			{Code: `function walk(n) {
   if (n) return walk(n - 1);
   return 0;

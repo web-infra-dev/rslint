@@ -26,7 +26,9 @@ import (
 type StaticStringEvaluator struct {
 	// GlobalAccess optionally supplies the rule context's configured globals.
 	// When nil, unshadowed standard globals are assumed to be available.
-	GlobalAccess           func(string) utils.GlobalAccess
+	GlobalAccess func(string) utils.GlobalAccess
+	// HasBlockFunctionCopy accounts for implicit bindings missing from the binder.
+	HasBlockFunctionCopy   func(*ast.Node, string) bool
 	typeChecker            *checker.Checker
 	sourceFile             *ast.SourceFile
 	referenceResolver      StaticReferenceResolver
@@ -84,6 +86,15 @@ func NewStaticStringEvaluatorWithReferenceResolver(
 	}
 	staticEvaluator.evaluator = evaluator.NewEvaluator(staticEvaluator.evaluateEntity, ast.OEKAssertions)
 	return staticEvaluator
+}
+
+// Isolate evaluation state while preserving the same name lookup rules.
+func (e *StaticStringEvaluator) fresh() *StaticStringEvaluator {
+	view := NewStaticStringEvaluatorWithReferenceResolver(e.typeChecker, e.sourceFile, e.referenceResolver)
+	view.GlobalAccess = e.GlobalAccess
+	view.HasBlockFunctionCopy = e.HasBlockFunctionCopy
+	view.resolveIdentifiers = e.resolveIdentifiers
+	return view
 }
 
 // NewStaticStringEvaluatorWithPrimitiveConstants allows local constants
@@ -2526,6 +2537,7 @@ func (staticEvaluator *StaticStringEvaluator) isBuiltinValue(node *ast.Node, nam
 
 func (staticEvaluator *StaticStringEvaluator) isBuiltinIdentifier(node *ast.Node, name string) bool {
 	if !isIdentifierWithText(node, name) || node.Flags&ast.NodeFlagsInWithStatement != 0 ||
+		staticEvaluator.HasBlockFunctionCopy != nil && staticEvaluator.HasBlockFunctionCopy(node, name) ||
 		staticEvaluator.GlobalAccess != nil && !staticEvaluator.GlobalAccess(name).IsDeclared() {
 		return false
 	}
@@ -2626,11 +2638,7 @@ func (staticEvaluator *StaticStringEvaluator) ensureReferenceFlags() bool {
 		// A computed mutator name may depend on a symbol the caller is already
 		// resolving. Analyze it with an independent recursion stack, then publish
 		// the completed facts without disturbing the caller's evaluation.
-		analysis := NewStaticStringEvaluatorWithReferenceResolver(
-			staticEvaluator.typeChecker, staticEvaluator.sourceFile, staticEvaluator.referenceResolver,
-		)
-		analysis.GlobalAccess = staticEvaluator.GlobalAccess
-		analysis.resolveIdentifiers = staticEvaluator.resolveIdentifiers
+		analysis := staticEvaluator.fresh()
 		analysis.trackCallEscapes = staticEvaluator.trackCallEscapes
 		analysis.computeReferenceFlags()
 		staticEvaluator.useReferenceFacts(analysis)
@@ -3077,6 +3085,9 @@ func (staticEvaluator *StaticStringEvaluator) markReference(node *ast.Node, flag
 // A lexical binding is still a possible write target inside with, but
 // reading the name can produce a property of the with object instead.
 func (staticEvaluator *StaticStringEvaluator) readSymbol(node *ast.Node) *ast.Symbol {
+	if staticEvaluator.HasBlockFunctionCopy != nil && staticEvaluator.HasBlockFunctionCopy(node, node.Text()) {
+		return nil
+	}
 	symbol := staticEvaluator.referenceSymbol(node)
 	if utils.CrossesWithScope(node, symbol) {
 		return nil

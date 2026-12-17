@@ -174,6 +174,29 @@ func TestPreferGlobalNumberConstantsStableReferences(t *testing.T) {
 	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &prefer_global_number_constants.PreferGlobalNumberConstantsRule, valid, invalid)
 }
 
+func TestPreferGlobalNumberConstantsScriptBindings(t *testing.T) {
+	var invalid []rule_tester.InvalidTestCase
+	for _, test := range []struct{ code, output string }{
+		{`{ function read() { "use strict"; return g.Number?.NaN; } const g = globalThis; delete Number; read(); }`, ""},
+		{`delete Number; Number.NaN;`, ""},
+		{`var Number; delete ((Number)); globalThis.Number?.NaN;`, ""},
+		{`function read() { var N = Number; { function N() {} N.NaN = 42; } return N.NaN; }`, ""},
+		{`function read() { { function NaN() {} } return Number.NaN; }`, ""},
+		{`function f(Number) { delete Number; } Number.NaN;`, `function f(Number) { delete Number; } NaN;`},
+		{`delete (0, Number); globalThis.Number?.NaN;`, `delete (0, Number); NaN;`},
+	} {
+		tc := rule_tester.InvalidTestCase{
+			Code: test.code, FileName: "case.js", LanguageOptions: rule.LanguageOptions{SourceType: "script"},
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "prefer-global-number-constants"}},
+		}
+		if test.output != "" {
+			tc.Output = []string{test.output}
+		}
+		invalid = append(invalid, tc)
+	}
+	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &prefer_global_number_constants.PreferGlobalNumberConstantsRule, nil, invalid)
+}
+
 func TestPreferGlobalNumberConstantsArtifactsFollowDemand(t *testing.T) {
 	for _, testCase := range []struct{ source, output string }{
 		{source: "const foo = Number.NaN;", output: "const foo = NaN;"},

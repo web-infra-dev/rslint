@@ -40,8 +40,8 @@ func replaceableReads(ctx rule.RuleContext) map[*ast.Node]bool {
 		return reads
 	}
 	tracker := referencetracker.NewForReplacement(ctx)
-	walkNumberConstants(tracker, func(node *ast.Node, _ numberConstant) {
-		if ast.IsAccessExpression(node) && tracker.CanRemoveRead(node) {
+	walkNumberConstants(tracker, func(node *ast.Node, constant numberConstant) {
+		if ast.IsAccessExpression(node) && tracker.CanReplaceRead(node, constant.global) {
 			reads[node] = true
 		}
 	})

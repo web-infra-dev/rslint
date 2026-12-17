@@ -2,12 +2,14 @@ package rulectx
 
 import (
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
 	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
 type (
 	evaluatorFileKey            struct{}
 	evaluatorCallEscapesFileKey struct{}
+	primitiveConstantsFileKey   struct{}
 )
 
 func referenceResolver(ctx rule.RuleContext) staticeval.StaticReferenceResolver {
@@ -32,6 +34,17 @@ func For(ctx rule.RuleContext) *staticeval.StaticStringEvaluator {
 	})
 }
 
+// ForPrimitiveConstants resolves only primitive constants for edits that
+// depend on a computed property key or a constructor argument.
+func ForPrimitiveConstants(ctx rule.RuleContext) *staticeval.StaticStringEvaluator {
+	return rule.CachedByFile(ctx, primitiveConstantsFileKey{}, func() *staticeval.StaticStringEvaluator {
+		evaluator := staticeval.NewStaticStringEvaluatorWithPrimitiveConstants(ctx.SourceFile, referenceResolver(ctx))
+		evaluator.GlobalAccess = ctx.Globals.Access
+		evaluator.HasBlockFunctionCopy = scopeanalysis.BlockFunctions(ctx).Affects
+		return evaluator
+	})
+}
+
 // ForWithCallEscapes returns the per-file static expression evaluator with
 // conservative call-escape tracking enabled, wired with TypeChecker,
 // SourceFile, Refs, and Globals.Access. Contexts without a FileCache construct
@@ -44,6 +57,7 @@ func ForWithCallEscapes(ctx rule.RuleContext) *staticeval.StaticStringEvaluator 
 			referenceResolver(ctx),
 		)
 		evaluator.GlobalAccess = ctx.Globals.Access
+		evaluator.HasBlockFunctionCopy = scopeanalysis.BlockFunctions(ctx).Affects
 		return evaluator
 	})
 }

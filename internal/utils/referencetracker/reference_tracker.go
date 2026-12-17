@@ -8,6 +8,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/cfg"
+	"github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
 	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
@@ -286,6 +287,7 @@ type Tracker struct {
 	reports           map[callSite]int
 	writes            *writeTracker
 	aliases           aliasPolicy
+	blockCopies       scopeanalysis.BlockFunctionCopies
 	firstCalls        map[*ast.Node]*ast.Node
 }
 
@@ -385,6 +387,7 @@ func NewForStableReads(ctx rule.RuleContext) *Tracker {
 func NewForReplacement(ctx rule.RuleContext) *Tracker {
 	tracker := New(ctx)
 	tracker.aliases = replacementAliases
+	tracker.blockCopies = scopeanalysis.BlockFunctions(ctx)
 	return tracker
 }
 
@@ -514,7 +517,9 @@ func (tracker *Tracker) TrackGlobal(name string, value *Trace) {
 	var first *ast.Node
 	var rest []*ast.Node
 	for _, reference := range tracker.names.refsForName(name) {
-		if utils.IsWriteReference(reference) {
+		// Deleting a global name can remove the corresponding property.
+		// Keep the reference visible to diagnostic-only walks.
+		if utils.IsWriteReference(reference) || value.Write != nil && isDeleteTarget(reference) {
 			if tracker.isGlobalReference(reference) {
 				if value.Write != nil {
 					value.Write()
@@ -523,8 +528,9 @@ func (tracker *Tracker) TrackGlobal(name string, value *Trace) {
 			}
 			continue
 		}
-		// A with object can supply the name instead of the global binding.
-		if tracker.aliases == replacementAliases && reference.Flags&ast.NodeFlagsInWithStatement != 0 {
+		// A with object or a legacy block function can supply a different value.
+		if tracker.aliases == replacementAliases &&
+			(reference.Flags&ast.NodeFlagsInWithStatement != 0 || tracker.blockCopies.Affects(reference, name)) {
 			continue
 		}
 		if traceCanIgnoreReference(reference, value) {
@@ -634,7 +640,7 @@ func (tracker *Tracker) TrackExpression(node *ast.Node, value *Trace) {
 		}
 		if value.Write != nil {
 			switch {
-			case isMemberWrite(parent):
+			case utils.IsWriteReference(parent) || isDeleteTarget(parent):
 				tracker.recordMember(value, name, ok, memberWritten)
 			case tracker.writes != nil && isMethodCall(parent):
 				tracker.recordMethodCall(value, name, ok, parent)
@@ -872,9 +878,15 @@ func (tracker *Tracker) replacementScope(identifier *ast.Node, key variableKey, 
 	return stmt
 }
 
-// CanRemoveRead checks the keys and binding read that an edit would erase.
-// A key may have a known value and still run code, as in (count++, "NaN").
-func (tracker *Tracker) CanRemoveRead(expr *ast.Node) bool {
+// CanReplaceRead checks the global names introduced by an edit and the keys
+// and binding it removes. A known key can still run code, as in (i++, "NaN").
+func (tracker *Tracker) CanReplaceRead(expr *ast.Node, globals ...string) bool {
+	for _, name := range globals {
+		if tracker.blockCopies.Affects(expr, name) ||
+			!tracker.ctx.Refs.IsGlobalNameReference(expr, name, ast.SymbolFlagsValue|ast.SymbolFlagsAlias) {
+			return false
+		}
+	}
 	const wrappers = ast.OEKParentheses | ast.OEKAssertions | ast.OEKExpressionsWithTypeArguments
 	ref := ast.SkipOuterExpressions(expr, wrappers)
 	for ast.IsAccessExpression(ref) {
@@ -1032,7 +1044,7 @@ func (tracker *Tracker) references(key variableKey, identifier *ast.Node, value 
 			}
 		case replacementAliases:
 			// An early var read can silently pass undefined to another alias.
-			if utils.CrossesWithScope(reference, key.symbol) ||
+			if utils.CrossesWithScope(reference, key.symbol) || tracker.blockCopies.Affects(reference, reference.Text()) ||
 				(decl.Parent.Flags&ast.NodeFlagsBlockScoped == 0 || reference.Pos() < decl.End()) && !tracker.initializedAt(decl, reference) {
 				continue
 			}

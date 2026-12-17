@@ -122,9 +122,7 @@ func (e *StaticStringEvaluator) capturedInitializer(initializer *ast.Node, symbo
 	}
 	e.escapeFacts.capturing[symbol] = true
 	defer delete(e.escapeFacts.capturing, symbol)
-	view := NewStaticStringEvaluatorWithReferenceResolver(e.typeChecker, e.sourceFile, e.referenceResolver)
-	view.GlobalAccess = e.GlobalAccess
-	view.resolveIdentifiers = e.resolveIdentifiers
+	view := e.fresh()
 	view.trackCallEscapes = true
 	view.useReferenceFacts(e)
 	view.capturePoint = initializer

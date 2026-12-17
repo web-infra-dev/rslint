@@ -57,6 +57,11 @@ when `g` refers to the global object and withholds the edit. A script-level
 assigning to `g.make` changes what `make()` calls. A top-level `let` binding,
 a function-local variable or a declaration in an ES module stays separate.
 
+In a non-strict function, a block declaration can also overwrite a local
+`var`. For example, after `var make = Array; { function make() {} }`,
+`make(1)` calls the block function. Rslint reports the call and skips the
+edit. In strict mode the function stays in the block, so the fix is safe.
+
 An assignment to an undeclared name can also expose the global object. In a
 non-strict script, `leaked = globalThis` lets `leaked.Array = fn` replace
 `Array`. A non-strict function with a simple parameter list can also expose

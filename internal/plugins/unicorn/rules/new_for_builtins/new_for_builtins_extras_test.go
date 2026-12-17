@@ -1013,12 +1013,15 @@ func TestNewForBuiltinsGlobalAvailability(t *testing.T) {
 }
 
 func TestNewForBuiltinsScriptGlobals(t *testing.T) {
-	script := func(setup string, fix bool) rule_tester.InvalidTestCase {
-		test := enforceInvalid("const g = globalThis; "+setup+" g.Array(1);", "g.Array(1)", "Array")
+	scriptCall := func(code, target string, fix bool) rule_tester.InvalidTestCase {
+		test := enforceInvalid(code, target, "Array")
 		if !fix {
 			test.Output = nil
 		}
 		return invalidWithLanguageOptions(test, rule.LanguageOptions{SourceType: "script"})
+	}
+	script := func(setup string, fix bool) rule_tester.InvalidTestCase {
+		return scriptCall("const g = globalThis; "+setup+" g.Array(1);", "g.Array(1)", fix)
 	}
 	rule_tester.RunRuleTester(
 		fixtures.GetRootDir(), "tsconfig.json", t, &new_for_builtins.NewForBuiltinsRule, nil,
@@ -1045,6 +1048,26 @@ func TestNewForBuiltinsScriptGlobals(t *testing.T) {
 			enforceInvalid(`const g = globalThis; var make = g.Error; g.make = fn; make();`, "make()", "Error"),
 			script(`function Array() { return !!new.target; }`, false),
 			script(`if (ok) { function Array() { return !!new.target; } }`, false),
+			script(`{ let Array; { function Array() {} } }`, true),
+			script(`label: function Array() { return 5; }`, false),
+			scriptCall(`function run() { var g = globalThis; { function g() {} g.Array = () => []; } g.Array(1, 2); } run();`, "g.Array(1, 2)", false),
+			scriptCall(`function run() { "use strict"; var g = globalThis; { function g() {} } g.Array(1); } run();`, "g.Array(1)", true),
+			scriptCall(`function run() { var g = globalThis; { let g; { function g() {} } } g.Array(1); } run();`, "g.Array(1)", true),
+			scriptCall(`function run() { var make = Array; switch (x) { case 1: function make() {} } make(1); }`, "make(1)", false),
+			scriptCall(`function run() { var make = Array; { if (ok) function make() {} else function make() {} } make(1); }`, "make(1)", false),
+			scriptCall(`const make = Array; function run() { { function make() {} } make(1); }`, "make(1)", false),
+			scriptCall(`function run() { { function Array() { return !!new.target; } } Array(1); }`, "Array(1)", false),
+			scriptCall(`function run() { { function Array() {} } } Array(1);`, "Array(1)", true),
+			scriptCall(`function run(x = Array(1)) { { function Array() {} } }`, "Array(1)", true),
+			scriptCall(`const key = "mode"; function run() { { function key() {} key.toString = () => "Array"; } globalThis[key] = fn; Array(1); }`, "Array(1)", false),
+			scriptCall(`const key = "mode"; function run() { "use strict"; { function key() {} } globalThis[key] = fn; Array(1); }`, "Array(1)", true),
+			scriptCall(`function run() { var set = Object.assign; { function set(g) { g.Array = fn; } } set(globalThis, {mode: 1}); Array(1); }`, "Array(1)", false),
+			invalidWithLanguageOptions(enforceWithoutFix(`const flags = "g"; function run() { if (false) { function flags() {} } RegExp(/a/, flags); }`, "RegExp(/a/, flags)", "RegExp"), rule.LanguageOptions{SourceType: "script"}),
+			invalidWithLanguageOptions(enforceWithoutFix(`var make = Array; { function make() {} } make(1);`, "make(1)", "Array"), rule.LanguageOptions{SourceType: "commonjs"}),
+			invalidWithLanguageOptions(dateWithoutFix(`function run() { { function String() {} } Date(); }`), rule.LanguageOptions{SourceType: "script"}),
+			invalidWithLanguageOptions(dateWithoutFix(`delete String; Date();`), rule.LanguageOptions{SourceType: "script"}),
+			script(`var Array; delete ((Array));`, false),
+			script(`delete (0, Array);`, true),
 			script(`var root = g; g.root.Array = fn;`, false),
 			script(`leaked = g; leaked.Array = () => [];`, false),
 			script(`let local; local = g; local.mode = 1;`, true),

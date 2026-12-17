@@ -8,6 +8,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/collections"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
 	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 	"github.com/web-infra-dev/rslint/internal/utils/staticeval/rulectx"
 )
@@ -78,8 +79,7 @@ func (index *mutationIndex) record(call *ast.Node, use callUse) {
 // Argument lists need the separate evaluator that tracks container identity.
 func (tracker *Tracker) initWrites() {
 	ctx := tracker.ctx
-	tracker.propertyEvaluator = staticeval.NewStaticStringEvaluatorWithPrimitiveConstants(ctx.SourceFile, ctx.Refs)
-	tracker.propertyEvaluator.GlobalAccess = ctx.Globals.Access
+	tracker.propertyEvaluator = rulectx.ForPrimitiveConstants(ctx)
 	tracker.writes = &writeTracker{
 		containers: rulectx.ForWithCallEscapes(ctx),
 		seen:       make(map[writeBinding]bool),
@@ -204,18 +204,18 @@ func (tracker *Tracker) trackGlobalReceivers(iteratorPrototype *Trace) {
 	tracker.trackGlobals(global)
 	sourceType := tracker.ctx.LanguageOptions.EffectiveSourceType()
 	script := sourceType == "script"
+	var copies scopeanalysis.BlockFunctionCopies
 	if script {
+		copies = scopeanalysis.BlockFunctions(tracker.ctx)
 		tracker.trackScriptVars(global)
 	}
 
 	utils.VisitDescendants(tracker.ctx.SourceFile.AsNode(), func(node *ast.Node) bool {
 		switch node.Kind {
 		case ast.KindFunctionDeclaration:
-			// Annex B also gives block functions in a non-strict script a
-			// var binding in the surrounding variable environment.
 			if script && node.Name() != nil && node.Body() != nil &&
-				(ast.IsSourceFile(node.Parent) || ast.GetContainingFunction(node) == nil &&
-					!utils.IsInStrictModeWithSourceType(node, tracker.ctx.SourceFile, sourceType)) {
+				(ast.GetEnclosingBlockScopeContainer(node) == tracker.ctx.SourceFile.AsNode() ||
+					copies.Has(tracker.ctx.SourceFile.AsNode(), node.Name().Text())) {
 				tracker.recordMember(global, node.Name().Text(), true, memberWritten)
 			}
 		case ast.KindThisKeyword:
@@ -276,7 +276,7 @@ func (tracker *Tracker) trackScriptVars(global *Trace) {
 		// assignments resolve to the binding and bypass TrackGlobal.
 		if value := tracker.memberTrace(global, name, true); value != nil {
 			for _, ref := range tracker.ctx.Refs.References(symbol) {
-				if utils.IsWriteReference(ref) {
+				if utils.IsWriteReference(ref) || isDeleteTarget(ref) {
 					tracker.recordMember(global, name, true, memberWritten)
 				} else {
 					tracker.TrackExpression(ref, value)
@@ -485,9 +485,9 @@ func (tracker *Tracker) memberTrace(value *Trace, name string, known bool) *Trac
 	return value.Properties[name]
 }
 
-func isMemberWrite(member *ast.Node) bool {
-	outer := utils.OutermostTransparentExpression(member)
-	return utils.IsWriteReference(outer) || outer.Parent != nil && outer.Parent.Kind == ast.KindDeleteExpression
+func isDeleteTarget(node *ast.Node) bool {
+	parent := utils.OutermostTransparentExpression(node).Parent
+	return parent != nil && ast.IsDeleteExpression(parent)
 }
 
 // OrdinaryToPrimitive can try both hooks, in hint-dependent order.

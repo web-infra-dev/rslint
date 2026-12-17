@@ -14,6 +14,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/referencetracker"
 	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval/rulectx"
 )
 
 const (
@@ -432,7 +433,7 @@ func (r *builtinReporter) canReplace(node *ast.Node, name string) bool {
 		r.stable = make(map[*ast.Node]string)
 		tracker := referencetracker.NewForReplacement(r.ctx)
 		walkBuiltinReferences(tracker, func(match builtinCallMatch) {
-			if match.name == "Date" && !tracker.CanRemoveRead(match.node.Expression()) {
+			if match.name == "Date" && !tracker.CanReplaceRead(match.node.Expression(), "Date", "String") {
 				return
 			}
 			r.stable[match.node] = match.name
@@ -444,12 +445,7 @@ func (r *builtinReporter) canReplace(node *ast.Node, name string) bool {
 	if name == "RegExp" {
 		return r.canConstructRegExp(node.Arguments())
 	}
-	if name != "Date" {
-		return true
-	}
-	const value = ast.SymbolFlagsValue | ast.SymbolFlagsAlias
-	return !r.writes["String"] && r.ctx.Refs.IsGlobalNameReference(node, "Date", value) &&
-		r.ctx.Refs.IsGlobalNameReference(node, "String", value)
+	return name != "Date" || !r.writes["String"]
 }
 
 // RegExp(pattern, undefined) can return pattern itself, preserving lastIndex.
@@ -471,8 +467,7 @@ func (r *builtinReporter) canConstructRegExp(args []*ast.Node) bool {
 		return true
 	}
 	if r.regExpValues == nil {
-		r.regExpValues = staticeval.NewStaticStringEvaluatorWithPrimitiveConstants(r.ctx.SourceFile, r.ctx.Refs)
-		r.regExpValues.GlobalAccess = r.ctx.Globals.Access
+		r.regExpValues = rulectx.ForPrimitiveConstants(r.ctx)
 	}
 	if len(args) > 1 && !ast.IsSpreadElement(args[1]) {
 		if flags, known := r.regExpValues.EvalValue(args[1]); known && flags != staticeval.StaticUndefinedValue() {

@@ -82,9 +82,7 @@ func (staticEvaluator *StaticStringEvaluator) HasNonUndefinedValueIgnoringProper
 		return false
 	}
 	staticEvaluator.ensureReferenceFlags()
-	fallback := NewStaticStringEvaluatorWithReferenceResolver(staticEvaluator.typeChecker, staticEvaluator.sourceFile, staticEvaluator.referenceResolver)
-	fallback.GlobalAccess = staticEvaluator.GlobalAccess
-	fallback.resolveIdentifiers = staticEvaluator.resolveIdentifiers
+	fallback := staticEvaluator.fresh()
 	fallback.referenceFlagsComputed = true
 	fallback.referenceFlags = make(map[*ast.Symbol]staticReferenceFlags, len(staticEvaluator.referenceFlags))
 	for symbol, flags := range staticEvaluator.referenceFlags {

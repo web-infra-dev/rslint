@@ -50,7 +50,13 @@ It skips the fix when it cannot establish when the callback runs or when a
 
 Rslint also checks whether the file can replace `globalThis.Number`, including
 through an alias or a call such as `Object.assign(globalThis, {Number: other})`.
-If so, the rule keeps the diagnostic and skips the fix.
+In a non-strict script, `delete Number` can also remove the property. For
+example, `globalThis.Number?.NaN` then returns `undefined`. The rule keeps
+the diagnostic and skips the fix in these cases.
+
+A block function in non-strict code can overwrite a local `var` or hide an
+outer name. Rslint checks both the original access and the name it would
+introduce, such as `Infinity` in place of `Number.POSITIVE_INFINITY`.
 
 For computed keys, Rslint can remove string literals and their concatenations,
 such as `Number["Na" + "N"]`. It leaves `Number[(count++, "NaN")]` unchanged

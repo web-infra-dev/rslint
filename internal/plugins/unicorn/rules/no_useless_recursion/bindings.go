@@ -25,44 +25,31 @@ func reusesEnclosingParameter(function *ast.Node, symbol *ast.Symbol) bool {
 		})
 }
 
-type scopeBinding struct {
-	scope *scope.Scope
-	name  string
-}
-
 type functionBindings struct {
-	scopes      *scope.Manager
 	reassigned  map[*ast.Node]struct{}
-	blockCopies map[scopeBinding]struct{}
+	blockCopies scopeanalysis.BlockFunctionCopies
 }
 
 func (bindings *functionBindings) mayBeReplaced(function *ast.Node) bool {
 	if _, ok := bindings.reassigned[function]; ok {
 		return true
 	}
-	if len(bindings.blockCopies) == 0 {
-		return false
-	}
-	_, ok := bindings.blockCopies[scopeBinding{bindings.scopes.Acquire(function), function.Name().Text()}]
-	return ok
+	return bindings.blockCopies.Has(function, function.Name().Text())
 }
 
 func analyzeFunctionBindings(ctx rule.RuleContext) *functionBindings {
 	manager := scopeanalysis.References(ctx, nil)
-	bindings := &functionBindings{scopes: manager, reassigned: make(map[*ast.Node]struct{})}
+	bindings := &functionBindings{blockCopies: scopeanalysis.BlockFunctions(ctx), reassigned: make(map[*ast.Node]struct{})}
 	sourceType := ctx.LanguageOptions.EffectiveSourceType()
 	for _, lexicalScope := range manager.Scopes {
 		for _, binding := range lexicalScope.Vars {
 			if binding.Kind != scope.DefFunctionName {
 				continue
 			}
-			if slices.ContainsFunc(lexicalScope.Declarations(binding.Name), func(declaration *scope.Variable) bool {
+			if bindings.blockCopies.Has(lexicalScope.Block, binding.Name) || slices.ContainsFunc(lexicalScope.Declarations(binding.Name), func(declaration *scope.Variable) bool {
 				return declaration.Kind == scope.DefVariable && utils.IsVariableWriteReference(declaration.ID)
 			}) {
 				bindings.reassigned[binding.DefNode] = struct{}{}
-			}
-			if sourceType != "module" {
-				bindings.collectBlockCopy(ctx, sourceType, binding)
 			}
 		}
 	}
@@ -76,7 +63,7 @@ func analyzeFunctionBindings(ctx rule.RuleContext) *functionBindings {
 		if utils.IsWriteReference(id) {
 			for _, binding := range reference.Declarations {
 				if binding.Kind == scope.DefFunctionName && !isBeforeFunctionBody(id, binding.Scope) &&
-					!bindings.crossesBlockCopy(reference, binding.Scope) {
+					!bindings.blockCopies.Shadows(reference, binding.Scope) {
 					bindings.reassigned[binding.DefNode] = struct{}{}
 				}
 			}
@@ -85,7 +72,7 @@ func analyzeFunctionBindings(ctx rule.RuleContext) *functionBindings {
 			continue
 		}
 		access := writtenProperty(id)
-		if access == nil || !ctx.Refs.IsGlobalReference(id) || bindings.crossesBlockCopy(reference, manager.Global) {
+		if access == nil || !ctx.Refs.IsGlobalReference(id) || bindings.blockCopies.Shadows(reference, manager.Global) {
 			continue
 		}
 		if propertyNames == nil {
@@ -126,65 +113,4 @@ func isBeforeFunctionBody(id *ast.Node, lexicalScope *scope.Scope) bool {
 	}
 	body := lexicalScope.Block.Body()
 	return body != nil && id.Pos() < body.Pos()
-}
-
-func (bindings *functionBindings) crossesBlockCopy(ref *scope.Reference, stop *scope.Scope) bool {
-	if len(bindings.blockCopies) == 0 {
-		return false
-	}
-	for current := ref.From; current != nil && current != stop; current = current.Parent {
-		if _, ok := bindings.blockCopies[scopeBinding{current, ref.Identifier.Text()}]; ok &&
-			!isBeforeFunctionBody(ref.Identifier, current) {
-			return true
-		}
-	}
-	return false
-}
-
-// Annex B can copy a block function into the surrounding variable scope.
-// The declaration inside the block still has a separate lexical binding.
-func (bindings *functionBindings) collectBlockCopy(ctx rule.RuleContext, sourceType string, binding *scope.Variable) {
-	function := binding.DefNode
-	if binding.Scope.Kind != scope.KindBlock || function.Body() == nil ||
-		ast.GetFunctionFlags(function)&(ast.FunctionFlagsAsync|ast.FunctionFlagsGenerator) != 0 ||
-		utils.IsInStrictModeWithSourceType(function, ctx.SourceFile, sourceType) {
-		return
-	}
-	target := binding.Scope.VariableScope()
-	if target == nil || (target.Kind != scope.KindGlobal && target.Kind != scope.KindFunction) {
-		return
-	}
-	for current := binding.Scope.Parent; current != nil; current = current.Parent {
-		if slices.ContainsFunc(current.Declarations(binding.Name), func(decl *scope.Variable) bool {
-			return blocksAnnexBCopy(decl, current == target)
-		}) {
-			return
-		}
-		if current == target {
-			if bindings.blockCopies == nil {
-				bindings.blockCopies = make(map[scopeBinding]struct{})
-			}
-			bindings.blockCopies[scopeBinding{target, binding.Name}] = struct{}{}
-			bindings.markReassigned(target.Declarations(binding.Name))
-			return
-		}
-	}
-}
-
-func blocksAnnexBCopy(decl *scope.Variable, isTargetScope bool) bool {
-	if !decl.IsValueBinding || decl.DeclareModifier {
-		return false
-	}
-	switch decl.Kind {
-	case scope.DefFunctionName:
-		return !isTargetScope
-	case scope.DefVariable:
-		return !utils.IsVarKeyword(utils.GetDeclListForSymbolDecl(decl.DefNode))
-	case scope.DefCatch:
-		// A simple catch parameter permits a same-name var declaration.
-		catch := decl.Scope.Block.AsCatchClause()
-		return !ast.IsIdentifier(catch.VariableDeclaration.Name())
-	default:
-		return true
-	}
 }
