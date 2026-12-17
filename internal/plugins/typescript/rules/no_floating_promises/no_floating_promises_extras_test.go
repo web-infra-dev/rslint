@@ -905,6 +905,11 @@ interface Repo<T> { get(): Value<T> }
 declare const repo: Repo<Link>;
 repo.get()("event");
 `
+	const api = `
+interface Api<T> { safeCall(event: string): Value<T> }
+declare const api: Api<Link>;
+`
+	safeCallOpts := []any{map[string]any{"allowForKnownSafeCalls": []any{"safeCall"}}}
 	for _, tc := range []struct {
 		name    string
 		calls   string
@@ -942,7 +947,30 @@ read(1);
 		{
 			name:    "nested call with a safe call list",
 			calls:   nestedCall,
-			options: []any{map[string]any{"allowForKnownSafeCalls": []any{"safeCall"}}},
+			options: safeCallOpts,
+			want:    []int32{2589, 2322},
+		},
+		{
+			name:    "safe call via property access",
+			calls:   api + `api.safeCall("event");`,
+			options: safeCallOpts,
+			want:    []int32{2589, 2322},
+		},
+		{
+			name:    "safe call via element access",
+			calls:   api + `api["safeCall"]("event");`,
+			options: safeCallOpts,
+			want:    []int32{2589, 2322},
+		},
+		{
+			name: "nested safe call defers parameter instantiation",
+			calls: `
+interface Api<T> { safeCall(event: Value<T>): void }
+declare const api: Api<Link>;
+declare function get(): typeof api.safeCall;
+get()("event");
+`,
+			options: safeCallOpts,
 			want:    []int32{2589, 2322},
 		},
 		{
@@ -955,7 +983,8 @@ declare const fn: unknown;
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			code := types + tc.calls + `const mustBeNumber: number = "bad";`
+			code := types + tc.calls + `
+const mustBeNumber: number = "bad";`
 			root := fixtures.GetRootDir()
 			file := tspath.ResolvePath(root.Dir, "file.ts")
 			fs := hostfs.NewOverlayVFS(root.FS, map[string]string{file: code})

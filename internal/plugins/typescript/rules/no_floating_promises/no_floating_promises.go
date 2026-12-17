@@ -621,7 +621,6 @@ func (s *floatingPromisesState) isUnhandledPromise(
 	bool, // nonFunctionHandler
 	bool, // promiseArray
 ) {
-	var nodeType *checker.Type
 	switch node.Kind {
 	case ast.KindCallExpression:
 		callee := node.Expression()
@@ -630,20 +629,21 @@ func (s *floatingPromisesState) isUnhandledPromise(
 		if callee.Kind == ast.KindSuperKeyword {
 			return false, false, false
 		}
-		direct := ast.IsDottedName(callee)
-		checkGeneric := direct && len(node.Arguments()) != 0 &&
-			(!ast.IsInJSFile(node) || !ast.IsRequireCall(node, false))
-		if checkGeneric || checkSafeCalls {
-			// A standalone query on a nested call or assertion can instantiate
-			// its type without a source location. Resolve the enclosing call first.
-			if !direct {
-				nodeType = s.ctx.TypeChecker.GetTypeAtLocation(node)
-			}
-			calleeType := s.ctx.TypeChecker.GetTypeAtLocation(callee)
-			if checkSafeCalls && s.isKnownSafePromiseReturnWithType(node.AsCallExpression(), calleeType) {
+		var calleeType *checker.Type
+		if checkSafeCalls {
+			// Check only the callee in its source context. A quick type query can
+			// lose that context, and resolving the call forces its parameter types.
+			calleeType = checker.Checker_checkExpressionEx(s.ctx.TypeChecker, callee, checker.CheckModeTypeOnly)
+			if s.isKnownSafePromiseReturnWithType(node.AsCallExpression(), calleeType) {
 				return false, false, false
 			}
-			if checkGeneric && s.canSkipGenericCall(calleeType) {
+		}
+		if len(node.Arguments()) != 0 && ast.IsDottedName(callee) &&
+			(!ast.IsInJSFile(node) || !ast.IsRequireCall(node, false)) {
+			if calleeType == nil {
+				calleeType = s.ctx.TypeChecker.GetTypeAtLocation(callee)
+			}
+			if s.canSkipGenericCall(calleeType) {
 				return false, false, false
 			}
 		}
@@ -687,9 +687,7 @@ func (s *floatingPromisesState) isUnhandledPromise(
 
 	// Check the type. At this point it can't be unhandled if it isn't a promise
 	// or array thereof.
-	if nodeType == nil {
-		nodeType = s.ctx.TypeChecker.GetTypeAtLocation(node)
-	}
+	nodeType := s.ctx.TypeChecker.GetTypeAtLocation(node)
 	if nodeType == nil {
 		return false, false, false
 	}
