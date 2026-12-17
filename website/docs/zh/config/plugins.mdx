@@ -1,0 +1,53 @@
+---
+description: '通过 plugins 选项启用 Rslint 内置插件或第三方 ESLint 插件，支持数组和对象两种写法。'
+---
+
+import PluginPrefixTable from '@/theme/components/PluginPrefixTable.tsx';
+
+# plugins
+
+- **类型**：`string[] | Record<string, ESLintPlugin>`
+
+为当前配置启用插件。可用数组列出内置插件名，或用对象接入第三方 ESLint 插件。
+
+## 内置插件 \{#built-in-plugins}
+
+内置插件由 Rslint 原生实现，传入插件名数组即可启用，之后可在 [`rules`](/config/rules) 中通过 `<plugin>/<rule>` 配置对应规则。
+
+<PluginPrefixTable />
+
+```ts
+{
+  files: ['**/*.ts'],
+  plugins: ['@typescript-eslint'],
+  rules: {
+    '@typescript-eslint/no-explicit-any': 'error',
+  },
+}
+```
+
+ESLint 核心规则（如 `no-unused-vars`、`prefer-const`）不属于任何插件，无需在 `plugins` 中声明，直接在 `rules` 中启用即可。
+
+`ts.configs.recommended` 等预设已自带 `plugins`，只有在预设之外单独配置插件规则时才需要手动声明。
+
+## 第三方 ESLint 插件 \{#third-party-eslint-plugins}
+
+接入第三方 ESLint 插件时，`plugins` 需写成对象，键为自定义前缀，值为导入的插件。这类插件的规则在扁平配置中的匹配方式与内置规则一致。由于 JSON 配置无法导入插件，第三方插件只能在 JS 或 TS 配置文件中使用。
+
+```ts
+import examplePlugin from 'eslint-plugin-example';
+
+export default defineConfig([
+  {
+    files: ['**/*.ts'],
+    plugins: { example: examplePlugin },
+    rules: {
+      'example/some-rule': 'error',
+    },
+  },
+]);
+```
+
+单条配置中的 `plugins` 只能是数组或对象，不能混用内置插件和第三方插件。如需同时使用，拆成多条配置即可，Rslint 会自动合并命中同一文件的配置。另外，第三方插件的自定义前缀不能与内置插件重名。
+
+更多细节请查看 [ESLint 插件](/guide/eslint-plugins)，包括[类型感知规则](/guide/eslint-plugins#type-aware-rules)、JavaScript API 用法及不支持的 ESLint API；其中，需要类型信息的第三方插件要求 `typescript >= 6`。

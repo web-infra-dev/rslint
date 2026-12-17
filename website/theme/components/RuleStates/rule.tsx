@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { useI18n } from '@rspress/core/runtime';
 import { Card, CardHeader, CardContent as CardBody } from '@components/ui/card';
 import {
   Table,
@@ -15,6 +16,7 @@ import manifest from '@/generated/rule-manifest.json';
 import { ruleVersionById } from '@/releases';
 import { groupToRouteSlug } from '@/theme/plugin-registry';
 import RuleVersionBadge from '@/theme/components/RuleVersionBadge';
+import { useI18nUrl } from '../utils';
 
 // Type definitions
 type FailingCase = {
@@ -115,6 +117,8 @@ function hooksFilter(setValue: (value: string) => void) {
 
 // Main component
 const RuleImplementationStatus: React.FC = () => {
+  const t = useI18n<typeof import('i18n')>();
+  const tUrl = useI18nUrl();
   const [searchValue, setSearchValue] = useState(() =>
     getInitialParam('search'),
   );
@@ -155,9 +159,9 @@ const RuleImplementationStatus: React.FC = () => {
   // Get available groups and statuses
   const availableGroups = [...new Set(rulesData.map((rule) => rule.group))];
   const availableStatuses = [
-    { value: 'full', label: 'Full' },
-    { value: 'partial-impl', label: 'Partial Implemented' },
-    { value: 'partial-test', label: 'Partial Tested' },
+    { value: 'full', label: t('rulesStatusFull') },
+    { value: 'partial-impl', label: t('rulesStatusPartialImpl') },
+    { value: 'partial-test', label: t('rulesStatusPartialTest') },
   ];
 
   // Build preset filter options from levels that have at least one rule
@@ -170,26 +174,26 @@ const RuleImplementationStatus: React.FC = () => {
   // Calculate status statistics
   const statusCount: RuleStateDescribe[] = [
     {
-      name: 'Fully Implemented',
+      name: t('rulesStatusTotal'),
+      count: filteredRules.length,
+      style: 'total',
+    },
+    {
+      name: t('rulesStatusFullyImplemented'),
       count: filteredRules.filter((item) => item.status === 'full').length,
       style: 'full',
     },
     {
-      name: 'Partial Implemented',
+      name: t('rulesStatusPartialImpl'),
       count: filteredRules.filter((item) => item.status === 'partial-impl')
         .length,
       style: 'partial-impl',
     },
     {
-      name: 'Partial Tested',
+      name: t('rulesStatusPartialTest'),
       count: filteredRules.filter((item) => item.status === 'partial-test')
         .length,
       style: 'partial-test',
-    },
-    {
-      name: 'Total Rules',
-      count: filteredRules.length,
-      style: 'total',
     },
   ];
 
@@ -198,7 +202,7 @@ const RuleImplementationStatus: React.FC = () => {
       {/* Statistics cards */}
       <Card>
         <CardHeader>
-          <Heading>Implementation Overview</Heading>
+          <Heading>{t('rulesOverviewHeading')}</Heading>
         </CardHeader>
         <CardBody>
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
@@ -212,7 +216,7 @@ const RuleImplementationStatus: React.FC = () => {
       {/* Rules table */}
       <Card>
         <CardHeader>
-          <Heading>All Rules</Heading>
+          <Heading>{t('rulesAllHeading')}</Heading>
           {!import.meta.env.SSG_MD && (
             <TableSelector
               searchValue={searchValue}
@@ -234,12 +238,16 @@ const RuleImplementationStatus: React.FC = () => {
             <Table className="w-full">
               <TableHeader>
                 <TableRow>
-                  <TableHead className="w-2/6">Rule Name</TableHead>
-                  <TableHead className="w-1/6">Group</TableHead>
-                  <TableHead className="w-1/6">Preset</TableHead>
-                  <TableHead className="w-1/12">Since</TableHead>
-                  <TableHead className="w-1/12">Status</TableHead>
-                  <TableHead className="w-1/6">Failing Cases</TableHead>
+                  <TableHead className="w-2/6">{t('rulesColName')}</TableHead>
+                  <TableHead className="w-1/6">{t('rulesColGroup')}</TableHead>
+                  <TableHead className="w-1/6">{t('rulesColPreset')}</TableHead>
+                  <TableHead className="w-1/12">{t('rulesColSince')}</TableHead>
+                  <TableHead className="w-1/12">
+                    {t('rulesColStatus')}
+                  </TableHead>
+                  <TableHead className="w-1/6">
+                    {t('rulesColFailingCases')}
+                  </TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -254,7 +262,7 @@ const RuleImplementationStatus: React.FC = () => {
                         onClick={() => {
                           const { url, isInternal } = getRuleUrl(rule);
                           if (isInternal) {
-                            window.location.href = url;
+                            window.location.href = tUrl(url);
                           } else {
                             window.open(url, '_blank');
                           }
@@ -309,7 +317,7 @@ const RuleImplementationStatus: React.FC = () => {
                         </div>
                       ) : (
                         <Text className="text-gray-500 dark:text-gray-400">
-                          No failing cases
+                          {t('rulesNoFailingCases')}
                         </Text>
                       )}
                     </TableCell>

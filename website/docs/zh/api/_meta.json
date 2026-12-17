@@ -1,0 +1,28 @@
+[
+  {
+    "type": "file",
+    "name": "index",
+    "label": "概览"
+  },
+  {
+    "type": "dir",
+    "name": "configuration",
+    "label": "配置 API",
+    "collapsed": false
+  },
+  {
+    "type": "dir",
+    "name": "presets",
+    "label": "插件 API",
+    "collapsed": false
+  },
+  {
+    "type": "section-header",
+    "label": "JavaScript API"
+  },
+  {
+    "type": "file",
+    "name": "rslint",
+    "label": "Rslint"
+  }
+]

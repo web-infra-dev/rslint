@@ -1,0 +1,15 @@
+---
+description: 'Rslint 扁平配置项概览，包括文件匹配、语言设置、插件和规则。'
+---
+
+import ConfigOverview from '@/theme/components/ConfigOverview.tsx';
+
+# 配置概览 \{#configuration-overview}
+
+本页列出 Rslint 支持的配置项。Rslint 采用 ESLint 风格的扁平配置（flat config）：配置文件导出一个数组，同一文件匹配到多条配置时按顺序合并，后面的覆盖前面的。
+
+配置的创建方式、查找机制与合并规则，详见[配置文件](/config/configuration-file)。
+
+## 配置项 \{#configuration-options}
+
+<ConfigOverview />

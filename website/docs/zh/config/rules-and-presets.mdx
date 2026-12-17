@@ -1,0 +1,51 @@
+---
+description: '在 Rslint 扁平配置中启用规则预设、挑选合适的 TypeScript 预设，并按需覆盖单条规则。'
+---
+
+import PresetTable, {
+  PresetImportSnippet,
+} from '@/theme/components/PresetTable.tsx';
+
+# 规则与预设 \{#rules--presets}
+
+预设是开箱即用的规则组合，直接加入扁平配置数组就能启用；如需按项目调整，在后面追加配置对象并用 [`rules`](/config/rules) 覆盖即可。
+
+## 内置预设 \{#available-presets}
+
+<PresetTable />
+
+从 `@rslint/core` 导入预设：
+
+<PresetImportSnippet />
+
+## 选择 TypeScript 预设 \{#choosing-a-typescript-preset}
+
+`ts.configs.*` 沿用了 typescript-eslint 的分层设计。使用时先选一个基础预设：
+
+| 基础预设                 | 说明                                                                                |
+| ------------------------ | ----------------------------------------------------------------------------------- |
+| `recommended`            | 仅靠语法分析检查潜在 Bug                                                            |
+| `recommendedTypeChecked` | 在 `recommended` 基础上增加需要类型信息的规则                                       |
+| `strict`                 | 在 `recommended` 基础上增加更严格、偏主观的规则，能发现更多潜在 Bug，但报错也会更多 |
+| `strictTypeChecked`      | 在 `strict` 基础上增加需要类型信息的规则                                            |
+
+`stylistic` 和 `stylisticTypeChecked` 用于统一代码风格（后者还包含需要类型信息的规则），可按需选一个追加在基础预设后面：
+
+```ts
+export default defineConfig([
+  js.configs.recommended,
+  ts.configs.strictTypeChecked,
+  ts.configs.stylisticTypeChecked,
+]);
+```
+
+所有 `ts.configs.*` 预设都自带 `@typescript-eslint` 插件，无需额外配置 `plugins`。
+
+和 typescript-eslint 一样，预设不会自动关联 TypeScript 项目。启用类型感知规则（如 `*TypeChecked` 预设）时，需在 `languageOptions.parserOptions` 中显式配置项目发现选项：
+
+- `projectService: true`：开启自动发现。
+- `project`：手动指定 TypeScript 项目。
+
+类型感知规则只对已关联 TypeScript 项目的文件生效；[项目外文件（gap files）](/guide/type-checking#gap-files)仍会照常运行不依赖类型信息的规则。
+
+手动配置单条规则见 [`rules`](/config/rules)，不用预设直接启用插件规则见 [`plugins`](/config/plugins)。各规则的具体选项请查阅[规则参考](/rules/)。

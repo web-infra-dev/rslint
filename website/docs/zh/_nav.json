@@ -1,0 +1,27 @@
+[
+  {
+    "text": "指南",
+    "link": "/guide/",
+    "activeMatch": "/guide/"
+  },
+  {
+    "text": "配置",
+    "link": "/config/",
+    "activeMatch": "/config/"
+  },
+  {
+    "text": "规则",
+    "link": "/rules/",
+    "activeMatch": "/rules/"
+  },
+  {
+    "text": "API",
+    "link": "/api/",
+    "activeMatch": "/api/"
+  },
+  {
+    "text": "Playground",
+    "link": "/playground/",
+    "activeMatch": "/playground/"
+  }
+]

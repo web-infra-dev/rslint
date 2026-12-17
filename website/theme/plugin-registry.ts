@@ -10,6 +10,8 @@ export interface PluginPresetMeta {
   name: string;
   /** Human-readable preset description, shown in the docs preset table. */
   description: string;
+  /** Simplified Chinese preset description, shown in the zh docs preset table. */
+  descriptionZh: string;
 }
 
 export interface PluginMeta {
@@ -50,6 +52,7 @@ export const PLUGIN_REGISTRY: PluginMeta[] = [
       {
         name: 'js.configs.recommended',
         description: 'JavaScript recommended rules',
+        descriptionZh: 'JavaScript 推荐规则',
       },
     ],
   },
@@ -61,26 +64,32 @@ export const PLUGIN_REGISTRY: PluginMeta[] = [
       {
         name: 'ts.configs.recommended',
         description: 'TypeScript recommended rules',
+        descriptionZh: 'TypeScript 推荐规则',
       },
       {
         name: 'ts.configs.recommendedTypeChecked',
         description: 'TypeScript recommended rules, including typed ones',
+        descriptionZh: 'TypeScript 推荐规则（含类型感知规则）',
       },
       {
         name: 'ts.configs.strict',
         description: 'TypeScript recommended rules plus opinionated extras',
+        descriptionZh: 'TypeScript 推荐规则及更严格的额外规则',
       },
       {
         name: 'ts.configs.strictTypeChecked',
         description: 'TypeScript strict rules, including typed ones',
+        descriptionZh: 'TypeScript 严格规则（含类型感知规则）',
       },
       {
         name: 'ts.configs.stylistic',
         description: 'TypeScript consistency rules',
+        descriptionZh: 'TypeScript 代码风格一致性规则',
       },
       {
         name: 'ts.configs.stylisticTypeChecked',
         description: 'TypeScript consistency rules, including typed ones',
+        descriptionZh: 'TypeScript 代码风格一致性规则（含类型感知规则）',
       },
     ],
   },
@@ -92,6 +101,7 @@ export const PLUGIN_REGISTRY: PluginMeta[] = [
       {
         name: 'reactPlugin.configs.recommended',
         description: 'React rules',
+        descriptionZh: 'React 推荐规则',
       },
     ],
   },
@@ -103,6 +113,7 @@ export const PLUGIN_REGISTRY: PluginMeta[] = [
       {
         name: 'reactHooksPlugin.configs.recommended',
         description: 'React Hooks rules',
+        descriptionZh: 'React Hooks 推荐规则',
       },
     ],
   },
@@ -114,6 +125,7 @@ export const PLUGIN_REGISTRY: PluginMeta[] = [
       {
         name: 'importPlugin.configs.recommended',
         description: 'Import/export rules',
+        descriptionZh: '导入与导出相关规则',
       },
     ],
   },
@@ -125,14 +137,17 @@ export const PLUGIN_REGISTRY: PluginMeta[] = [
       {
         name: 'nodePlugin.configs.recommended',
         description: 'Node.js rules for mixed CommonJS and ES modules',
+        descriptionZh: '适用于 CommonJS 与 ES 模块混用的 Node.js 规则',
       },
       {
         name: 'nodePlugin.configs.recommendedModule',
         description: 'Node.js rules for ES modules',
+        descriptionZh: '适用于 ES 模块的 Node.js 规则',
       },
       {
         name: 'nodePlugin.configs.recommendedScript',
         description: 'Node.js rules for CommonJS',
+        descriptionZh: '适用于 CommonJS 的 Node.js 规则',
       },
     ],
   },
@@ -144,6 +159,7 @@ export const PLUGIN_REGISTRY: PluginMeta[] = [
       {
         name: 'promisePlugin.configs.recommended',
         description: 'Promise rules',
+        descriptionZh: 'Promise 推荐规则',
       },
     ],
   },
@@ -155,14 +171,17 @@ export const PLUGIN_REGISTRY: PluginMeta[] = [
       {
         name: 'jestPlugin.configs.all',
         description: 'All supported Jest rules',
+        descriptionZh: '全部已支持的 Jest 规则',
       },
       {
         name: 'jestPlugin.configs.recommended',
         description: 'Jest rules',
+        descriptionZh: 'Jest 推荐规则',
       },
       {
         name: 'jestPlugin.configs.style',
         description: 'Jest style rules',
+        descriptionZh: 'Jest 代码风格规则',
       },
     ],
   },
@@ -174,18 +193,22 @@ export const PLUGIN_REGISTRY: PluginMeta[] = [
       {
         name: 'rstestPlugin.configs.all',
         description: 'All supported Rstest rules',
+        descriptionZh: '全部已支持的 Rstest 规则',
       },
       {
         name: 'rstestPlugin.configs.env',
         description: 'Rstest globals',
+        descriptionZh: 'Rstest 全局变量预设',
       },
       {
         name: 'rstestPlugin.configs.recommended',
         description: 'Rstest rules',
+        descriptionZh: 'Rstest 推荐规则',
       },
       {
         name: 'rstestPlugin.configs.style',
         description: 'Rstest style rules',
+        descriptionZh: 'Rstest 代码风格规则',
       },
     ],
   },
@@ -197,6 +220,7 @@ export const PLUGIN_REGISTRY: PluginMeta[] = [
       {
         name: 'unicornPlugin.configs.recommended',
         description: 'Unicorn rules',
+        descriptionZh: 'Unicorn 推荐规则',
       },
     ],
   },
@@ -208,6 +232,7 @@ export const PLUGIN_REGISTRY: PluginMeta[] = [
       {
         name: 'jsxA11yPlugin.configs.recommended',
         description: 'JSX a11y rules',
+        descriptionZh: 'JSX 无障碍（a11y）推荐规则',
       },
     ],
   },

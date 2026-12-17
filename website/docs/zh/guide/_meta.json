@@ -1,0 +1,74 @@
+[
+  {
+    "type": "section-header",
+    "label": "开始"
+  },
+  {
+    "type": "file",
+    "name": "index",
+    "label": "快速上手"
+  },
+  {
+    "type": "file",
+    "name": "vscode-extension",
+    "label": "VS Code 扩展"
+  },
+  {
+    "type": "section-header",
+    "label": "功能"
+  },
+  {
+    "type": "file",
+    "name": "type-checking",
+    "label": "类型检查"
+  },
+  {
+    "type": "file",
+    "name": "eslint-plugins",
+    "label": "ESLint 插件"
+  },
+  {
+    "type": "file",
+    "name": "inline-directives",
+    "label": "行内注释"
+  },
+  {
+    "type": "file",
+    "name": "bulk-suppressions",
+    "label": "批量抑制"
+  },
+  {
+    "type": "section-header",
+    "label": "参考"
+  },
+  {
+    "type": "file",
+    "name": "cli",
+    "label": "命令行工具"
+  },
+  {
+    "type": "file",
+    "name": "js-api",
+    "label": "JavaScript API"
+  },
+  {
+    "type": "file",
+    "name": "output-formats",
+    "label": "输出格式"
+  },
+  {
+    "type": "file",
+    "name": "ci-integration",
+    "label": "CI 集成"
+  },
+  {
+    "type": "file",
+    "name": "environment-variables",
+    "label": "环境变量"
+  },
+  {
+    "type": "file",
+    "name": "typescript-versions",
+    "label": "内置 TypeScript 版本"
+  }
+]

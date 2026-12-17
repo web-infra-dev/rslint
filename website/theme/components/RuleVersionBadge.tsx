@@ -1,20 +1,31 @@
 import React from 'react';
+import { useI18n } from '@rspress/core/runtime';
 import { Badge } from '@components/ui/badge';
 
 export interface RuleVersionBadgeProps {
   introducedIn?: string | null;
+  /** Force English labels (used on untranslated rule detail pages). */
+  lang?: 'en';
 }
 
 export const RuleVersionBadge: React.FC<RuleVersionBadgeProps> = ({
   introducedIn,
+  lang,
 }) => {
+  const t = useI18n<typeof import('i18n')>();
+  const forceEn = lang === 'en';
+
   if (!introducedIn) {
     return (
       <Badge
         variant="unreleased"
-        title="This rule has not been assigned to an rslint release yet"
+        title={
+          forceEn
+            ? 'This rule has not been assigned to an rslint release yet'
+            : t('ruleVersionUnreleasedTitle')
+        }
       >
-        Unreleased
+        {forceEn ? 'Unreleased' : t('ruleVersionUnreleased')}
       </Badge>
     );
   }
@@ -25,13 +36,18 @@ export const RuleVersionBadge: React.FC<RuleVersionBadgeProps> = ({
       target="_blank"
       rel="noreferrer"
       className="group"
-      title={`View the rslint v${introducedIn} release`}
+      title={
+        forceEn
+          ? `View the rslint v${introducedIn} release`
+          : `${t('ruleVersionReleaseTitlePrefix')}${introducedIn}${t('ruleVersionReleaseTitleSuffix')}`
+      }
     >
       <Badge
         variant="version"
         className="underline-offset-2 group-hover:underline"
       >
-        Added in v{introducedIn}
+        {forceEn ? 'Added in v' : t('ruleVersionAddedIn')}
+        {introducedIn}
       </Badge>
     </a>
   );

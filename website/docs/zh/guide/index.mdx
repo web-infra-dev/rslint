@@ -1,0 +1,64 @@
+---
+description: '安装 Rslint，初始化扁平配置，检查 JavaScript 和 TypeScript 代码，并开启编辑器集成。'
+---
+
+import { PackageManagerTabs } from '@rspress/core/theme';
+
+# 快速上手 \{#getting-started}
+
+Rslint 是一款高性能的 JavaScript 和 TypeScript 代码检查工具，兼容 ESLint。
+
+它基于 [TypeScript 原生编译器](https://devblogs.microsoft.com/typescript/announcing-typescript-7-0/)构建，运行更快，可平滑替代 ESLint。除了支持类型感知规则，还能按需在一次运行中同时完成代码检查和类型检查。
+
+## 安装 \{#installation}
+
+<PackageManagerTabs command="install @rslint/core -D" />
+
+## 开始使用 \{#quick-start}
+
+### 初始化配置 \{#initialize-configuration}
+
+运行以下命令生成默认配置文件：
+
+```bash
+npx rslint --init
+```
+
+Rslint 会根据项目环境创建 `rslint.config.ts`（或 `.js` / `.mjs`），并开启推荐规则。
+
+### 运行代码检查 \{#run-the-linter}
+
+```bash
+# 检查所有文件
+npx rslint .
+
+# 检查并自动修复
+npx rslint --fix .
+
+# 同时运行 TypeScript 类型检查（可替代 tsc --noEmit）
+npx rslint --type-check .
+```
+
+### 配置预览 \{#configuration-preview}
+
+生成的配置文件采用类似 ESLint v10 的扁平配置（flat config）格式，导出一个数组：
+
+```ts
+import { defineConfig, js, ts } from '@rslint/core';
+
+export default defineConfig([
+  js.configs.recommended,
+  ts.configs.recommended,
+  {
+    rules: {
+      '@typescript-eslint/no-unused-vars': 'error',
+    },
+  },
+]);
+```
+
+全部选项请查看[配置概览](/config/)。
+
+## 编辑器集成 \{#editor-integration}
+
+安装 [Rstack 扩展](/guide/vscode-extension)后，编辑器即可实时显示 Rslint 诊断信息，并提供快速修复（Code Actions）和保存时自动修复。该扩展同时支持 Rstest 和 `rs fmt`。

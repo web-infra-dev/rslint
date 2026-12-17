@@ -1,4 +1,5 @@
 import React from 'react';
+import { useI18n } from '@rspress/core/runtime';
 import { Input } from '@components/ui/input';
 import {
   Select,
@@ -33,6 +34,7 @@ function SelectWithCancel(props: {
   onValueChange: (value: string) => void;
   placeholder: string;
   label: string;
+  cancelLabel: string;
   items: Array<{ value: string; label: string }>;
 }) {
   return (
@@ -54,7 +56,7 @@ function SelectWithCancel(props: {
           ))}
           <SelectSeparator />
           <SelectItem className="cursor-pointer" value={CancelSymbol}>
-            Cancel
+            {props.cancelLabel}
           </SelectItem>
         </SelectGroup>
       </SelectContent>
@@ -80,6 +82,8 @@ export const TableSelector: React.FC<TableSelectorProps> = ({
   ],
   presetOptions = [],
 }) => {
+  const t = useI18n<typeof import('i18n')>();
+
   // Clear all selectors
   const handleClearAll = () => {
     onSearchChange('');
@@ -92,7 +96,7 @@ export const TableSelector: React.FC<TableSelectorProps> = ({
     <div className="flex flex-row gap-2 items-end justify-between flex-wrap">
       <Input
         type="text"
-        placeholder="Search rules..."
+        placeholder={t('rulesSearchPlaceholder')}
         className="w-full max-w-sm"
         value={searchValue}
         onChange={(e) => onSearchChange(e.target.value)}
@@ -101,16 +105,18 @@ export const TableSelector: React.FC<TableSelectorProps> = ({
       <SelectWithCancel
         value={groupValue}
         onValueChange={onGroupChange}
-        placeholder="Select a Group"
-        label="Groups"
+        placeholder={t('rulesSelectGroup')}
+        label={t('rulesLabelGroups')}
+        cancelLabel={t('rulesSelectCancel')}
         items={groups.map((g) => ({ value: g, label: g }))}
       />
 
       <SelectWithCancel
         value={statusValue}
         onValueChange={onStatusChange}
-        placeholder="Select a Status"
-        label="Status"
+        placeholder={t('rulesSelectStatus')}
+        label={t('rulesLabelStatus')}
+        cancelLabel={t('rulesSelectCancel')}
         items={statuses}
       />
 
@@ -118,8 +124,9 @@ export const TableSelector: React.FC<TableSelectorProps> = ({
         <SelectWithCancel
           value={presetValue}
           onValueChange={onPresetChange}
-          placeholder="Preset"
-          label="Preset"
+          placeholder={t('rulesLabelPreset')}
+          label={t('rulesLabelPreset')}
+          cancelLabel={t('rulesSelectCancel')}
           items={presetOptions}
         />
       )}
@@ -128,7 +135,7 @@ export const TableSelector: React.FC<TableSelectorProps> = ({
       <div
         onClick={handleClearAll}
         className="h-10 w-10 flex items-center justify-center cursor-pointer hover:bg-gray-100 rounded-md transition-colors"
-        title="Reset all filters"
+        title={t('rulesResetFilters')}
       >
         <RotateCcw className="h-4 w-4 text-gray-500 hover:text-gray-700" />
       </div>
