@@ -15,6 +15,26 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
+func TestPreferStringRepeatInlineSnapshots(t *testing.T) {
+	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &prefer_string_repeat.PreferStringRepeatRule,
+		[]rule_tester.ValidTestCase{
+			{Code: `expect(value).toMatchInlineSnapshot("   ", "message");`, FileName: "file.js"},
+			{Code: `expect(value, "message").toMatchInlineSnapshot("   ");`, FileName: "file.js"},
+			{Code: `expect(value).toMatchInlineSnapshot({id: expect.any(Number)}, "   ");`, FileName: "file.js"},
+			{Code: `expect(fn).toThrowErrorMatchingInlineSnapshot("   ");`, FileName: "file.js"},
+			{Code: "expect(promise).resolves.toMatchInlineSnapshot(`   `);", FileName: "file.js"},
+			{Code: `expect(promise).rejects.toThrowErrorMatchingInlineSnapshot(("   "), "message");`, FileName: "file.js"},
+		},
+		[]rule_tester.InvalidTestCase{
+			{
+				Code:     `expect(value).toMatchInlineSnapshot("ok", "   ");`,
+				FileName: "file.js",
+				Output:   []string{`expect(value).toMatchInlineSnapshot("ok", ' '.repeat(3));`},
+				Errors:   []rule_tester.InvalidTestCaseError{expectedError(1, 43, 1, 48)},
+			},
+		})
+}
+
 func TestPreferStringRepeatEditDemand(t *testing.T) {
 	r := prefer_string_repeat.PreferStringRepeatRule
 	for _, fileName := range []string{"edit-demand.js", "edit-demand.ts"} {

@@ -26,20 +26,39 @@ func RequiresStringLiteral(node, parent *ast.Node) bool {
 	}
 }
 
-// IsInlineSnapshot matches the argument of expect(value).toMatchInlineSnapshot(...).
+// IsInlineSnapshot identifies literals rewritten in place by snapshot updaters.
 func IsInlineSnapshot(node, parent *ast.Node) bool {
-	one := 1
+	one, three := 1, 3
 	match, ok := MatchDotMethodCall(parent, DotMethodCallOptions{
-		Method: "toMatchInlineSnapshot", ArgumentsLength: &one, RejectSpreadElement: true,
+		Methods:          []string{"toMatchInlineSnapshot", "toThrowErrorMatchingInlineSnapshot"},
+		MinimumArguments: &one, MaximumArguments: &three, RejectSpreadElement: true,
 	})
-	if !ok || utils.ESTreeRuntimeExpression(parent.Arguments()[0]) != node {
+	if !ok {
+		return false
+	}
+	// Only toMatchInlineSnapshot accepts property matchers before the snapshot.
+	// A trailing message is an ordinary string.
+	args := parent.Arguments()
+	snapshot := utils.SkipAssertionsAndParens(args[0])
+	if match.Property.Text() == "toMatchInlineSnapshot" && len(args) > 1 &&
+		!ast.IsStringLiteralLike(snapshot) && !ast.IsTemplateExpression(snapshot) {
+		snapshot = utils.SkipAssertionsAndParens(args[1])
+	}
+	if snapshot != node {
 		return false
 	}
 	expectCall := utils.ESTreeRuntimeExpression(match.Object)
+	if ast.IsPropertyAccessExpression(expectCall) && !ast.IsOptionalChain(expectCall) {
+		switch expectCall.Name().Text() {
+		case "resolves", "rejects":
+			expectCall = utils.ESTreeRuntimeExpression(expectCall.Expression())
+		}
+	}
 	if !ast.IsCallExpression(expectCall) || ast.IsOptionalChain(expectCall) {
 		return false
 	}
 	callee := utils.ESTreeCallCallee(expectCall.Expression())
-	args := expectCall.Arguments()
-	return ast.IsIdentifier(callee) && callee.Text() == "expect" && len(args) == 1 && args[0].Kind != ast.KindSpreadElement
+	expectArgs := expectCall.Arguments()
+	return ast.IsIdentifier(callee) && callee.Text() == "expect" &&
+		len(expectArgs) >= 1 && len(expectArgs) <= 2 && expectArgs[0].Kind != ast.KindSpreadElement
 }

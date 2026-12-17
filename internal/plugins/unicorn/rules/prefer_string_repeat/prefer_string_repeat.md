@@ -32,6 +32,10 @@ In TypeScript and JavaScript with type annotations or type checking, the rule of
 }
 ```
 
+## Differences from upstream
+
+Unlike eslint-plugin-unicorn v81.0.2, this rule also preserves inline snapshots with property matchers, messages, `.resolves`, `.rejects`, or `toThrowErrorMatchingInlineSnapshot`. A snapshot update can replace just the literal and leave `.repeat()` applied to the new snapshot.
+
 ## References
 
 - [unicorn/prefer-string-repeat](https://github.com/sindresorhus/eslint-plugin-unicorn/blob/v81.0.2/docs/rules/prefer-string-repeat.md)
