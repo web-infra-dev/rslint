@@ -21,6 +21,7 @@
       "isArrayType",
       "getTypeArguments",
       "getContextualType",
+      "contextuallyCheckFunctionExpressionOrObjectLiteralMethod",
       "getApparentTypeOfContextualType",
       "getAwaitedType",
       "getTypeOfSymbol",
@@ -73,10 +74,8 @@
     ],
     "TupleType": ["combinedFlags", "minLength"],
     "LiteralType": ["freshType", "regularType"],
-    "NodeLinks": ["flags"],
     "Signature": ["parameters", "declaration"],
     "Checker": [
-      "nodeLinks",
       "numberType",
       "booleanType",
       "globalRegExpType",

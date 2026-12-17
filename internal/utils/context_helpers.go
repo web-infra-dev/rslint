@@ -16,12 +16,36 @@ func ShadowCacheFor(ctx rule.RuleContext) *ShadowCache {
 	})
 }
 
-// CheckContextualParameterBindings lets TypeScript assign parameter types
-// before a rule queries the function body. A direct parameter lookup can
-// widen a unique symbol or miss a binding default. Use GetTypeAtLocation
-// so errors during type instantiation retain their source location.
-func CheckContextualParameterBindings(tc *checker.Checker, fn *ast.Node) {
-	fn = ast.GetReparsedNodeForNode(fn)
+// ContextualParameters tracks functions whose parameters a rule may need.
+// A type query can read a captured parameter as well as a local one, so bind
+// pending functions from the outside in. A function with no queries costs
+// only an entry and exit, with no contextual signature or body inference.
+type ContextualParameters struct {
+	pending []*ast.Node
+}
+
+func (p *ContextualParameters) Enter(fn *ast.Node) {
+	if fn.Kind != ast.KindMethodDeclaration || ast.IsObjectLiteralMethod(fn) {
+		p.pending = append(p.pending, fn)
+	}
+}
+
+func (p *ContextualParameters) Exit(fn *ast.Node) {
+	if n := len(p.pending); n != 0 && p.pending[n-1] == fn {
+		p.pending = p.pending[:n-1]
+	}
+}
+
+func (p *ContextualParameters) Resolve(tc *checker.Checker) {
+	for _, fn := range p.pending {
+		checkContextualParameters(tc, ast.GetReparsedNodeForNode(fn))
+	}
+	p.pending = p.pending[:0]
+}
+
+// A direct parameter lookup can widen a unique symbol or miss a binding
+// default, even for a destructured parameter without a contextual signature.
+func checkContextualParameters(tc *checker.Checker, fn *ast.Node) {
 	// HasContextSensitiveParameters excludes generic functions. The checker
 	// can still assign their parameter types through a context-sensitive yield.
 	// For non-generic functions the parameter check avoids walking the body.
@@ -32,15 +56,8 @@ func CheckContextualParameterBindings(tc *checker.Checker, fn *ast.Node) {
 	} else if !ast.HasContextSensitiveParameters(fn) {
 		return
 	}
-	// Checking an object can bind methods on nested initializers too. Use
-	// the checker's own per-function flag, including work done by other rules.
-	links := checker.Checker_nodeLinks(tc)
-	if link := links.TryGet(fn); link != nil && checker.NodeLinks_flags(link)&checker.NodeCheckFlagsContextChecked != 0 {
-		return
-	}
 	if ast.IsObjectLiteralMethod(fn) {
-		// Querying a method declaration only returns its symbol type.
-		tc.GetTypeAtLocation(fn.Parent)
+		checker.Checker_checkObjectLiteralMethodParameters(tc, fn)
 	} else {
 		tc.GetTypeAtLocation(fn)
 	}

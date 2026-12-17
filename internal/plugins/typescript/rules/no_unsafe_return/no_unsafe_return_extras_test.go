@@ -270,13 +270,19 @@ func TestNoUnsafeReturnDeferredRecursiveTypeDoesNotPoisonTypeCheck(t *testing.T)
 			// Resolving a contextual parameter can trigger TS2589. Running lint
 			// first must preserve its source location and unrelated diagnostics.
 			name:       "contextual arrow before type check",
-			fn:         "type F<T> = (arg: Value<T>) => number; const f: F<Link> = x => 1;",
+			fn:         "type F<T> = (arg: Value<T>) => number; const f: F<Link> = x => +x;",
 			lintFirst:  true,
 			wantTS2589: true,
 		},
 		{
 			name:       "contextual method before type check",
-			fn:         "type F<T> = (arg: Value<T>) => number; const obj: { read: F<Link> } = { read(x) { return 1; } };",
+			fn:         "type F<T> = (arg: Value<T>) => number; const obj: { read: F<Link> } = { read(x) { return +x; } };",
+			lintFirst:  true,
+			wantTS2589: true,
+		},
+		{
+			name:       "recursive object annotation before type check",
+			fn:         "const obj: Value<Link> = { read(x) { return +x; } };",
 			lintFirst:  true,
 			wantTS2589: true,
 		},
@@ -459,6 +465,19 @@ const mustBeNumber: number = "bad";
 
 func TestNoUnsafeReturnSafeExprAndUnannotatedReturnFastPaths(t *testing.T) {
 	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &NoUnsafeReturnRule, []rule_tester.ValidTestCase{
+		{
+			// A malformed static block in a parameter can contain a return
+			// even when the surrounding declaration has no implementation.
+			Code: `
+declare const anySet: Set<any>;
+declare function f(x = class { static { return anySet; } });
+function overload(x = class { static { return anySet; } });
+function overload(x?: any) {}
+abstract class C {
+  abstract read(x = class { static { return anySet; } });
+}
+`,
+		},
 		{
 			// Safe primitive expressions, RegExp (sync), and plain templates
 			// in sync and async functions — even on `any`/`unknown` operands.
@@ -897,6 +916,8 @@ function read() {
 const obj: { read(k: typeof key): string } = {
   read(k) { return lookup[k]; },
 };
+declare const bag: { k: typeof key };
+const inferred = { read({ k } = bag) { return lookup[k]; } };
 declare function run(fn: (k: typeof key) => Generator<(x: number) => number, string>): void;
 declare const stopEarly: boolean;
 run(function* <T>(k = key) {
@@ -1078,6 +1099,13 @@ const obj: { read(k: typeof key): string } = {
     return lookup[k];
   },
 };
+declare const bag: { k: typeof key };
+const inferred = {
+  read({ k } = bag) {
+    const value = lookup[k];
+    return lookup[k];
+  },
+};
 
 declare const cond: boolean;
 export default [
@@ -1099,18 +1127,18 @@ export default [
 ] satisfies Array<(p: unknown) => Set<any> | RegExp>;
 `
 
-	returnDiags, assignDiags, _ := runCombinedUnsafeRules(t, code)
-	if len(returnDiags) != 2 {
-		t.Fatalf("expected 2 no-unsafe-return diagnostics, got %d: %#v", len(returnDiags), returnDiags)
+	returnDiags, assignDiags, _ := runUnsafeRules(t, code, NoUnsafeReturnRule, no_unsafe_assignment.NoUnsafeAssignmentRule)
+	if len(returnDiags) != 3 {
+		t.Fatalf("expected 3 no-unsafe-return diagnostics, got %d: %#v", len(returnDiags), returnDiags)
 	}
-	for i, want := range []string{"values[x]", "return lookup[k];"} {
+	for i, want := range []string{"values[x]", "return lookup[k];", "return lookup[k];"} {
 		d := returnDiags[i]
 		if d.Message.Id != "unsafeReturn" || code[d.Range.Pos():d.Range.End()] != want {
 			t.Errorf("expected unsafe return on %q, got %#v", want, d)
 		}
 	}
-	if len(assignDiags) != 4 {
-		t.Fatalf("expected 4 no-unsafe-assignment diagnostics, got %d: %#v", len(assignDiags), assignDiags)
+	if len(assignDiags) != 5 {
+		t.Fatalf("expected 5 no-unsafe-assignment diagnostics, got %d: %#v", len(assignDiags), assignDiags)
 	}
 	for i, d := range assignDiags {
 		if d.Message.Description != "Unsafe assignment of an `any` value." {
@@ -1132,7 +1160,7 @@ func TestNoUnsafeRulesNestedMethodChecks(t *testing.T) {
 			typesAtDepth := func(depth int) int {
 				t.Helper()
 				code := "const o = " + strings.Repeat(order.prefix, depth) + "0" + strings.Repeat(order.suffix, depth) + ";"
-				returns, assignments, count := runCombinedUnsafeRules(t, code)
+				returns, assignments, count := runUnsafeRules(t, code, NoUnsafeReturnRule, no_unsafe_assignment.NoUnsafeAssignmentRule)
 				if len(returns)+len(assignments) != 0 {
 					t.Fatalf("unexpected diagnostics at depth %d: %v %v", depth, returns, assignments)
 				}
@@ -1148,7 +1176,55 @@ func TestNoUnsafeRulesNestedMethodChecks(t *testing.T) {
 	}
 }
 
-func runCombinedUnsafeRules(t *testing.T, code string) (returnDiags, assignDiags []rule.RuleDiagnostic, typeCount int) {
+func TestNoUnsafeRulesSkipUnusedCallbackParameters(t *testing.T) {
+	t.Parallel()
+
+	const declarations = `
+declare function consume(cb: (x: number) => void): void;
+declare function map(cb: (x: number) => number): void;
+`
+	const calls = `
+consume(x => {});
+consume(function (x) { console.log(x); });
+map(x => 1);
+map(function (x) { return 1; });
+`
+	for _, r := range []rule.Rule{NoUnsafeReturnRule, no_unsafe_assignment.NoUnsafeAssignmentRule} {
+		t.Run(r.Name, func(t *testing.T) {
+			t.Parallel()
+			_, _, base := runUnsafeRules(t, declarations, r)
+			returns, assignments, count := runUnsafeRules(t, declarations+calls, r)
+			if len(returns)+len(assignments) != 0 || count != base {
+				t.Errorf("unused callbacks created %d extra types, diagnostics: %v %v", count-base, returns, assignments)
+			}
+		})
+	}
+}
+
+func TestNoUnsafeAssignmentDoesNotRecheckConditionalBeforeMethod(t *testing.T) {
+	t.Parallel()
+
+	// A method with a binding query must not make the checker revisit
+	// the preceding conditional and its nested object initializers.
+	const child = "child: cond ? { nested: { value: 1 } } : null,"
+	const method = "read(n = 0) { const copy = n; return copy; }"
+	types := func(properties string) int {
+		t.Helper()
+		code := "declare const cond: boolean; const o = { " + properties + " };"
+		_, assignments, count := runUnsafeRules(t, code, no_unsafe_assignment.NoUnsafeAssignmentRule)
+		if len(assignments) != 0 {
+			t.Fatalf("unexpected assignments: %v", assignments)
+		}
+		return count
+	}
+	withMethod := types(child+method) - types(method)
+	withoutMethod := types(child) - types("")
+	if withMethod > withoutMethod {
+		t.Errorf("conditional created %d types with a trailing method, %d without", withMethod, withoutMethod)
+	}
+}
+
+func runUnsafeRules(t *testing.T, code string, rules ...rule.Rule) (returnDiags, assignDiags []rule.RuleDiagnostic, typeCount int) {
 	t.Helper()
 	root := fixtures.GetRootDir()
 	entryPath := tspath.ResolvePath(root.Dir, "combined_context_sensitive.ts")
@@ -1176,24 +1252,18 @@ func runCombinedUnsafeRules(t *testing.T, code string) (returnDiags, assignDiags
 		TargetsByProgram: [][]string{{sf.FileName().AsString()}},
 		SingleThreaded:   true,
 		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
-			return []rule.ConfiguredRule{
-				{
-					Name:             NoUnsafeReturnRule.Name,
+			configured := make([]rule.ConfiguredRule, len(rules))
+			for i, r := range rules {
+				configured[i] = rule.ConfiguredRule{
+					Name:             r.Name,
 					Severity:         rule.SeverityError,
-					RequiresTypeInfo: true,
+					RequiresTypeInfo: r.RequiresTypeInfo,
 					Run: func(ctx rule.RuleContext) rule.RuleListeners {
-						return NoUnsafeReturnRule.Run(ctx, nil)
+						return r.Run(ctx, nil)
 					},
-				},
-				{
-					Name:             no_unsafe_assignment.NoUnsafeAssignmentRule.Name,
-					Severity:         rule.SeverityError,
-					RequiresTypeInfo: true,
-					Run: func(ctx rule.RuleContext) rule.RuleListeners {
-						return no_unsafe_assignment.NoUnsafeAssignmentRule.Run(ctx, nil)
-					},
-				},
+				}
 			}
+			return configured
 		},
 	})
 	if err != nil {

@@ -56,19 +56,30 @@ func buildUnsafeReturnThisMessage(t string) rule.RuleMessage {
 	}
 }
 
-// IsUnsafeAssignment can only report through an any or a nested reference.
-// Leave nested and deferred arguments to that comparison, which already
-// handles cycles and only descends when the generic targets match.
+// IsUnsafeAssignment only follows type reference arguments. Inspect already
+// resolved arguments before asking for the receiving signature. Defer tuples
+// (one argument per element) and lazy references to the target comparison.
 func mayHaveUnsafeTypeArguments(t *checker.Type, typeChecker *checker.Checker) bool {
-	if !checker.IsNonDeferredTypeReference(t) {
-		return true
-	}
-	for _, arg := range typeChecker.GetTypeArguments(t) {
-		if utils.IsTypeAnyType(arg) || utils.IsTypeReference(arg) {
+	seen := make(map[*checker.Type]bool)
+	var visit func(*checker.Type) bool
+	visit = func(ref *checker.Type) bool {
+		if !checker.IsNonDeferredTypeReference(ref) || checker.IsTupleType(ref) {
 			return true
 		}
+		for _, arg := range typeChecker.GetTypeArguments(ref) {
+			if utils.IsTypeAnyType(arg) {
+				return true
+			}
+			if utils.IsTypeReference(arg) && !seen[arg] {
+				seen[arg] = true
+				if visit(arg) {
+					return true
+				}
+			}
+		}
+		return false
 	}
-	return false
+	return visit(t)
 }
 
 // Only the implementation's own signature infers its return type from this
@@ -81,7 +92,8 @@ func canSkipInferredReturnType(
 	signature *checker.Signature,
 	multipleReturns *collections.Set[*ast.Node],
 ) bool {
-	if fn.Type() != nil || ast.IsInJSFile(fn) || ast.GetFunctionFlags(fn)&(ast.FunctionFlagsAsync|ast.FunctionFlagsGenerator) != 0 {
+	// GetFunctionFlags includes FunctionFlagsInvalid for bodyless declarations.
+	if fn.Type() != nil || ast.IsInJSFile(fn) || ast.GetFunctionFlags(fn) != ast.FunctionFlagsNormal {
 		return false
 	}
 	switch fn.Kind {
@@ -95,6 +107,9 @@ func canSkipInferredReturnType(
 	}
 	body := fn.Body()
 	if !ast.IsBlock(body) {
+		return true
+	}
+	if statements := body.Statements(); len(statements) == 1 && statements[0] == reportingNode {
 		return true
 	}
 	if multipleReturns.Has(fn) {
@@ -120,6 +135,7 @@ var NoUnsafeReturnRule = rule.CreateRule(rule.Rule{
 		// handle the case where noImplicitThis is inherited from strict mode.
 		shouldCheckImplicitAnyThis := !utils.IsStrictCompilerOptionEnabled(compilerOptions, compilerOptions.NoImplicitThis)
 
+		var parameters utils.ContextualParameters
 		var multipleReturns collections.Set[*ast.Node]
 		checkReturn := func(
 			returnNode *ast.Node,
@@ -169,6 +185,7 @@ var NoUnsafeReturnRule = rule.CreateRule(rule.Rule{
 				return
 			}
 
+			parameters.Resolve(ctx.TypeChecker)
 			returnNodeType := ctx.TypeChecker.GetTypeAtLocation(returnNode)
 
 			var anyType utils.DiscriminatedAnyType
@@ -180,7 +197,7 @@ var NoUnsafeReturnRule = rule.CreateRule(rule.Rule{
 			} else if utils.IsTypeAnyArrayType(returnNodeType, ctx.TypeChecker) {
 				anyType = utils.DiscriminatedAnyTypeAnyArray
 			} else if !isAsync {
-				if !utils.IsTypeReference(returnNodeType) {
+				if !utils.IsTypeReference(returnNodeType) || !mayHaveUnsafeTypeArguments(returnNodeType, ctx.TypeChecker) {
 					return
 				}
 				// Defer DiscriminateAnyType until the function return type is confirmed to be a
@@ -243,7 +260,8 @@ var NoUnsafeReturnRule = rule.CreateRule(rule.Rule{
 
 			if needAsyncDiscriminate {
 				anyType = utils.DiscriminateAnyType(returnNodeType, ctx.TypeChecker, returnNode)
-				if anyType == utils.DiscriminatedAnyTypeSafe && !utils.IsTypeReference(returnNodeType) {
+				if anyType == utils.DiscriminatedAnyTypeSafe && (!utils.IsTypeReference(returnNodeType) ||
+					!callSignaturesLoaded && !mayHaveUnsafeTypeArguments(returnNodeType, ctx.TypeChecker)) {
 					return
 				}
 			}
@@ -299,11 +317,6 @@ var NoUnsafeReturnRule = rule.CreateRule(rule.Rule{
 				return
 			}
 
-			// An explicit annotation has already loaded the signature and
-			// checked for an identical return type above.
-			if !callSignaturesLoaded && !mayHaveUnsafeTypeArguments(returnNodeType, ctx.TypeChecker) {
-				return
-			}
 			ft := loadFunctionType()
 			if !callSignaturesLoaded || utils.IsUnionType(ft) || utils.IsIntersectionType(ft) {
 				callSignatures = utils.GetCallSignatures(ctx.TypeChecker, ft)
@@ -346,23 +359,14 @@ var NoUnsafeReturnRule = rule.CreateRule(rule.Rule{
 			ctx.ReportNode(reportingNode, buildUnsafeReturnAssignmentMessage(ctx.TypeChecker.TypeToString(sender), ctx.TypeChecker.TypeToString(receiver)))
 		}
 
-		checkParameterBindings := func(node *ast.Node) {
-			utils.CheckContextualParameterBindings(ctx.TypeChecker, node)
-		}
-
 		return rule.RuleListeners{
-			// Check the outer object before descending into its properties,
-			// even when its methods follow nested object initializers.
-			ast.KindObjectLiteralExpression: func(node *ast.Node) {
-				for _, prop := range node.Properties() {
-					if ast.IsMethodDeclaration(prop) {
-						checkParameterBindings(prop)
-					}
-				}
-			},
-			ast.KindFunctionExpression: checkParameterBindings,
+			ast.KindFunctionExpression:                      parameters.Enter,
+			ast.KindMethodDeclaration:                       parameters.Enter,
+			rule.ListenerOnExit(ast.KindFunctionExpression): parameters.Exit,
+			rule.ListenerOnExit(ast.KindMethodDeclaration):  parameters.Exit,
+			rule.ListenerOnExit(ast.KindArrowFunction):      parameters.Exit,
 			ast.KindArrowFunction: func(node *ast.Node) {
-				checkParameterBindings(node)
+				parameters.Enter(node)
 				body := node.Body()
 				if !ast.IsBlock(body) {
 					body = ast.SkipParentheses(body)

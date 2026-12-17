@@ -949,6 +949,12 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 		// expression listeners avoid walking parent chains for every literal.
 		var assignmentPatternLiterals map[*ast.Node]struct{}
 
+		var parameters utils.ContextualParameters
+		typeAtLocation := func(node *ast.Node) *checker.Type {
+			parameters.Resolve(ctx.TypeChecker)
+			return typeResolver.typeAtLocation(node)
+		}
+
 		checkAssignmentFull := func(id *ast.Node, init *ast.Node, node *ast.Node) {
 			if id == nil || init == nil {
 				return
@@ -957,7 +963,7 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 			if !isDestructuring && isSafeNonDestructuringSender(init) {
 				return
 			}
-			senderType := typeResolver.typeAtLocation(init)
+			senderType := typeAtLocation(init)
 			didReport := checkAssignment(
 				id,
 				init,
@@ -977,10 +983,6 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 
 		checkDefaultAssignment := func(node *ast.Node) {
 			checkAssignmentFull(node.Name(), node.Initializer(), node)
-		}
-
-		checkParameterBindings := func(node *ast.Node) {
-			utils.CheckContextualParameterBindings(ctx.TypeChecker, node)
 		}
 
 		canSkipDeclarationInitializer := func(init *ast.Node, decl *ast.Node) bool {
@@ -1010,7 +1012,7 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 					initializer,
 					node,
 					getComparisonType(node),
-					typeResolver.typeAtLocation(initializer),
+					typeAtLocation(initializer),
 				)
 			},
 
@@ -1027,8 +1029,12 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 				checkAssignmentFull(expr.Left, expr.Right, node)
 			},
 
-			ast.KindArrowFunction:      checkParameterBindings,
-			ast.KindFunctionExpression: checkParameterBindings,
+			ast.KindFunctionExpression:                      parameters.Enter,
+			ast.KindMethodDeclaration:                       parameters.Enter,
+			rule.ListenerOnExit(ast.KindFunctionExpression): parameters.Exit,
+			rule.ListenerOnExit(ast.KindMethodDeclaration):  parameters.Exit,
+			rule.ListenerOnExit(ast.KindArrowFunction):      parameters.Exit,
+			ast.KindArrowFunction:                           parameters.Enter,
 			// ESTree AssignmentPattern
 			ast.KindBindingElement: checkDefaultAssignment,
 			ast.KindParameter:      checkDefaultAssignment,
@@ -1049,7 +1055,7 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 				if !isDestructuring && canSkipDeclarationInitializer(init, node) {
 					return
 				}
-				senderType := typeResolver.typeAtLocation(init)
+				senderType := typeAtLocation(init)
 				didReport := checkAssignment(
 					id,
 					init,
@@ -1085,9 +1091,6 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 						}
 						init = assignment.Name()
 					} else if prop.Kind == ast.KindGetAccessor || prop.Kind == ast.KindSetAccessor || prop.Kind == ast.KindMethodDeclaration {
-						if ast.IsMethodDeclaration(prop) {
-							checkParameterBindings(prop)
-						}
 						// ESTree represents object accessors and methods as Property nodes
 						// whose value is the function expression itself.
 						init = prop
@@ -1105,7 +1108,7 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 						init,
 						prop,
 						comparisonTypeContextual,
-						typeResolver.typeAtLocation(init),
+						typeAtLocation(init),
 					)
 				}
 			},
@@ -1125,7 +1128,7 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 					if isSafeNonDestructuringSender(expr) {
 						continue
 					}
-					restType := typeResolver.typeAtLocation(expr)
+					restType := typeAtLocation(expr)
 					if utils.IsTypeAnyType(restType) || utils.IsTypeAnyArrayType(restType, ctx.TypeChecker) {
 						ctx.ReportNode(node, buildUnsafeArraySpreadMessage(restType))
 					}
@@ -1148,7 +1151,7 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 					expr,
 					expr,
 					comparisonTypeContextual,
-					typeResolver.typeAtLocation(expr),
+					typeAtLocation(expr),
 				)
 			},
 		}

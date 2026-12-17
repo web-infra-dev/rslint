@@ -104,6 +104,8 @@ func Checker_checkExpressionEx(recv *checker.Checker, node *ast.Node, checkMode 
 func Checker_getResolvedSignature(recv *checker.Checker, node *ast.Node, candidatesOutArray *[]*checker.Signature, checkMode checker.CheckMode) *checker.Signature
 //go:linkname Checker_reorderCandidates github.com/microsoft/TypeScript/tsc/internal/checker.(*Checker).reorderCandidates
 func Checker_reorderCandidates(recv *checker.Checker, signatures []*checker.Signature, callChainFlags checker.SignatureFlags) []*checker.Signature
+//go:linkname Checker_contextuallyCheckFunctionExpressionOrObjectLiteralMethod github.com/microsoft/TypeScript/tsc/internal/checker.(*Checker).contextuallyCheckFunctionExpressionOrObjectLiteralMethod
+func Checker_contextuallyCheckFunctionExpressionOrObjectLiteralMethod(recv *checker.Checker, node *ast.Node, checkMode checker.CheckMode)
 //go:linkname Checker_isConstContext github.com/microsoft/TypeScript/tsc/internal/checker.(*Checker).isConstContext
 func Checker_isConstContext(recv *checker.Checker, node *ast.Node) bool
 //go:linkname Checker_getSymbolOfDeclaration github.com/microsoft/TypeScript/tsc/internal/checker.(*Checker).getSymbolOfDeclaration
@@ -552,9 +554,6 @@ type extra_Checker struct {
   mu sync.Mutex
   tracer *checker.Tracer
 }
-func Checker_nodeLinks(v *checker.Checker) core.LinkStore[*ast.Node, checker.NodeLinks] {
-  return ((*extra_Checker)(unsafe.Pointer(v))).nodeLinks
-}
 func Checker_numberType(v *checker.Checker) *checker.Type {
   return ((*extra_Checker)(unsafe.Pointer(v))).numberType
 }
@@ -983,14 +982,6 @@ const NodeCheckFlagsInitializerIsUndefinedComputed = checker.NodeCheckFlagsIniti
 const NodeCheckFlagsNone = checker.NodeCheckFlagsNone
 const NodeCheckFlagsTypeChecked = checker.NodeCheckFlagsTypeChecked
 type NodeLinks = checker.NodeLinks
-type extra_NodeLinks struct {
-  flags checker.NodeCheckFlags
-  declarationRequiresScopeChange core.Tristate
-  hasReportedStatementInAmbientContext bool
-}
-func NodeLinks_flags(v *checker.NodeLinks) checker.NodeCheckFlags {
-  return ((*extra_NodeLinks)(unsafe.Pointer(v))).flags
-}
 type NonExistentPropertyKey = checker.NonExistentPropertyKey
 type ObjectFlags = checker.ObjectFlags
 const ObjectFlagsAnonymous = checker.ObjectFlagsAnonymous

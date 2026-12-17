@@ -938,6 +938,8 @@ declare const lookup: { [key]: string; [s: symbol]: any };
 const obj: { read(k: typeof key): string } = {
   read(k) { const value = lookup[k]; return value; },
 };
+declare const bag: { k: typeof key };
+const inferred = { read({ k } = bag) { const value = lookup[k]; } };
 declare function configure(cb: (k: typeof key) => void): { pattern: RegExp };
 configure(k => { const value = lookup[k]; }).pattern = /ok/;
 declare function run(fn: (k: typeof key) => Generator<(x: number) => number>): void;
