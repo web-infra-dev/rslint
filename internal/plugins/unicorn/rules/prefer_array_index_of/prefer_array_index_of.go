@@ -244,7 +244,7 @@ func incompatibleSearchValue(ctx rule.RuleContext, call unicornutil.DotMethodCal
 	if checker == nil {
 		return false
 	}
-	receiver := checker.GetNonNullableType(utils.ContextualParametersFor(ctx).TypeAtLocation(call.Object))
+	receiver := checker.GetNonNullableType(checker.GetTypeAtLocation(call.Object))
 	method := checker.GetPropertyOfType(receiver, replacement)
 	if method == nil {
 		return false

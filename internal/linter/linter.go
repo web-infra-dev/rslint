@@ -90,13 +90,7 @@ const (
 
 type listenerPage [listenerPageSize][]func(node *ast.Node)
 
-type ruleListenerSet struct {
-	listeners rule.RuleListeners
-	onDemand  bool
-}
-
 type listenerRegistry struct {
-	sets           []ruleListenerSet
 	mask           [listenerMaskWords]uint64
 	pages          [listenerPageCount]*listenerPage
 	overflow       map[ast.Kind][]func(node *ast.Node)
@@ -318,10 +312,6 @@ func runLintRulesInProgramWithAutofix(
 			TypeServicesEnabled: environment.TypeServicesEnabled && filePlan.hasTypeChecker,
 		}, fileProgram).WithFileCache(fileCache)
 
-		var parameters *utils.ContextualParameters
-		if fileChecker != nil {
-			parameters = utils.ContextualParametersFor(baseContext)
-		}
 		for ruleIndex, r := range rules {
 			ctx := baseContext
 			ctx = ctx.WithDiagnosticConsumer(
@@ -339,14 +329,7 @@ func runLintRulesInProgramWithAutofix(
 				ruleDurations[ruleIndex] += time.Since(runStart)
 			}
 
-			registeredListeners.sets = append(registeredListeners.sets, ruleListenerSet{ruleListeners, parameters.FinishRuleSetup()})
-		}
-
-		// A later rule can request bindings for earlier listeners. Register
-		// the shared stack first, outside individual rules' timing wrappers.
-		parameters.RegisterListeners(registeredListeners.add)
-		for ruleIndex, set := range registeredListeners.sets {
-			addListener := func(kind ast.Kind, listener func(*ast.Node)) {
+			for kind, listener := range ruleListeners {
 				if ruleDurations != nil {
 					inner := listener
 					listener = func(node *ast.Node) {
@@ -357,16 +340,7 @@ func runLintRulesInProgramWithAutofix(
 				}
 				registeredListeners.add(kind, listener)
 			}
-			if rules[ruleIndex].RequiresTypeInfo && !set.onDemand {
-				parameters.GuardListeners(set.listeners, addListener)
-			}
-			for kind, listener := range set.listeners {
-				addListener(kind, listener)
-			}
 		}
-
-		clear(registeredListeners.sets)
-		registeredListeners.sets = registeredListeners.sets[:0]
 
 		/* convert.ts -> allowPattern:
 		catch name

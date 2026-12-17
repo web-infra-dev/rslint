@@ -427,7 +427,7 @@ func (a *operandAnalyzer) classifyNumberFromChecker(node *ast.Node, options unic
 	if a.ctx.TypeChecker == nil || node == nil {
 		return unicornutil.TypeUnknown
 	}
-	t := utils.ContextualParametersFor(*a.ctx).TypeAtLocation(node)
+	t := a.ctx.TypeChecker.GetTypeAtLocation(node)
 	if options.AllowNullishInMixedUnion && isNullishOnlyType(t) {
 		return unicornutil.TypeNullish
 	}
@@ -680,7 +680,7 @@ func (a *operandAnalyzer) isNamedBuiltin(
 		}
 	}
 	return a.ctx.TypeChecker != nil &&
-		unicornutil.ClassifyType(*a.ctx, utils.ContextualParametersFor(*a.ctx).TypeAtLocation(node), unicornutil.TypeClassifierOptions{
+		unicornutil.ClassifyType(*a.ctx, a.ctx.TypeChecker.GetTypeAtLocation(node), unicornutil.TypeClassifierOptions{
 			IsTargetType: func(t *checker.Type) bool {
 				symbol := checker.Type_symbol(t)
 				if symbol == nil || !options.TargetTypeNames.Has(symbol.Name()) {

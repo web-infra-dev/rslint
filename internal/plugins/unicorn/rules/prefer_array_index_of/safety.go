@@ -93,7 +93,7 @@ func mayBeUndefined(ctx rule.RuleContext, evaluator *staticeval.StaticStringEval
 	if tc == nil {
 		return true
 	}
-	valueType := utils.ContextualParametersFor(ctx).ConstrainedTypeAtLocation(value)
+	valueType := utils.GetConstrainedTypeAtLocation(tc, value)
 	// Keep null in the target type because only undefined can match a hole.
 	defined := tc.GetUnionType([]*checker.Type{tc.GetNonNullableType(valueType), tc.GetNullType()})
 	return tc.IsTypeAssignableTo(tc.GetUndefinedType(), defined) || !tc.IsTypeAssignableTo(valueType, defined)

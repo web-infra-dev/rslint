@@ -56,11 +56,10 @@ var NoUnsafeTypeAssertionRule = rule.CreateRule(rule.Rule{
 	Schema:           rule.EmptyArraySchema,
 	RequiresTypeInfo: true,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		parameters := utils.DeferContextualParameters(ctx)
 		checkExpression := func(node *ast.Node) {
 			expression := node.Expression()
 			typeAnnotation := node.Type()
-			expressionType := parameters.TypeAtLocation(expression)
+			expressionType := ctx.TypeChecker.GetTypeAtLocation(expression)
 			assertedType := ctx.TypeChecker.GetTypeAtLocation(typeAnnotation)
 
 			if expressionType == assertedType {

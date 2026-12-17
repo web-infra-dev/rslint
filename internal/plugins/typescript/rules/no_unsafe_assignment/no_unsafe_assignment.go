@@ -108,57 +108,21 @@ func hasSpreadAssignment(obj *ast.Node) bool {
 	return false
 }
 
-func isSafeWrappedNonDestructuringSender(node *ast.Node) bool {
-	unwrapped := utils.SkipSafeParensAndConstAssertions(node)
-	if unwrapped == nil || unwrapped == node {
-		return false
-	}
-	if unwrapped.Kind == ast.KindObjectLiteralExpression {
-		return !hasSpreadAssignment(unwrapped)
-	}
-	return utils.IsGuaranteedSafeNonGenericExpression(unwrapped)
-}
-
-// isSafeNonDestructuringSender reports whether node can be skipped in a
-// non-destructuring sender position. Safe literals, RegExp literals, `void`
-// expressions, safe prefix unary literal chains, and non-spread object literals
-// (including parentheses / `as const` wrappers) can never evaluate to `any`,
-// `any[]`, or a generic TypeReference with type arguments, and perform no
-// observable checker side effects. The property and method listeners check
-// the contents of object literals separately.
-func isSafeNonDestructuringSender(node *ast.Node) bool {
+// RegExp is a type reference. Even though the literal is safe, comparing
+// it can type a receiver such as configure(cb).pattern or a computed key.
+// Only omit that lookup where the assignment has no receiver comparison.
+func isSafeNonDestructuringSender(node *ast.Node, comparison comparisonType) bool {
+	node = utils.SkipSafeParensAndConstAssertions(node)
 	if node == nil {
 		return false
 	}
-	switch node.Kind {
-	case ast.KindNumericLiteral,
-		ast.KindStringLiteral,
-		ast.KindBigIntLiteral,
-		ast.KindTrueKeyword,
-		ast.KindFalseKeyword,
-		ast.KindNullKeyword,
-		ast.KindRegularExpressionLiteral,
-		ast.KindVoidExpression:
-		return node.Parent != nil &&
-			node.Flags&(ast.NodeFlagsInWithStatement|ast.NodeFlagsJSDoc) == 0 &&
-			ast.IsInExpressionContext(node)
-	case ast.KindNoSubstitutionTemplateLiteral:
-		return node.Parent != nil &&
-			node.Flags&(ast.NodeFlagsInWithStatement|ast.NodeFlagsJSDoc) == 0 &&
-			(node.Parent.Kind != ast.KindTaggedTemplateExpression ||
-				node.Parent.AsTaggedTemplateExpression().Template != node) &&
-			ast.IsInExpressionContext(node)
-	case ast.KindObjectLiteralExpression:
-		return node.Parent != nil &&
-			node.Flags&(ast.NodeFlagsInWithStatement|ast.NodeFlagsJSDoc) == 0 &&
-			!hasSpreadAssignment(node)
-	case ast.KindPrefixUnaryExpression:
-		return utils.IsGuaranteedSafeNonGenericExpression(node)
-	case ast.KindParenthesizedExpression, ast.KindAsExpression, ast.KindTypeAssertionExpression:
-		return isSafeWrappedNonDestructuringSender(node)
-	default:
-		return false
+	if ast.IsObjectLiteralExpression(node) {
+		return !hasSpreadAssignment(node)
 	}
+	if comparison == comparisonTypeNone {
+		return utils.IsGuaranteedSafeNonGenericExpression(node)
+	}
+	return utils.IsGuaranteedSafePrimitiveExpression(node)
 }
 
 // isSideEffectFreeFunction reports whether node is a (possibly parenthesized)
@@ -949,9 +913,9 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 		// expression listeners avoid walking parent chains for every literal.
 		var assignmentPatternLiterals map[*ast.Node]struct{}
 
-		parameters := utils.DeferContextualParameters(ctx)
+		var parameters utils.ContextualParameters
 		typeAtLocation := func(node *ast.Node) *checker.Type {
-			parameters.Resolve()
+			parameters.Resolve(ctx.TypeChecker)
 			return typeResolver.typeAtLocation(node)
 		}
 
@@ -960,7 +924,7 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 				return
 			}
 			isDestructuring := isDestructuringPattern(id)
-			if !isDestructuring && isSafeNonDestructuringSender(init) {
+			if !isDestructuring && isSafeNonDestructuringSender(init, comparisonTypeBasic) {
 				return
 			}
 			senderType := typeAtLocation(init)
@@ -993,13 +957,18 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 				decl = ast.WalkUpBindingElementsAndPatterns(node)
 			}
 			if decl != nil && ast.IsParameterDeclaration(decl) && decl.Type() == nil && ast.IsFunctionExpressionOrArrowFunction(decl.Parent) {
-				parameters.Resolve()
+				parameters.Resolve(ctx.TypeChecker)
+				// Generic callbacks need not be context-sensitive, but checking
+				// their defaults can still bind other arguments of the same call.
+				if fn := decl.Parent; fn.TypeParameters() != nil {
+					ctx.TypeChecker.GetTypeAtLocation(fn)
+				}
 			}
 			checkAssignmentFull(node.Name(), init, node)
 		}
 
 		canSkipDeclarationInitializer := func(init *ast.Node, decl *ast.Node) bool {
-			if isSafeNonDestructuringSender(init) {
+			if isSafeNonDestructuringSender(init, getComparisonType(decl)) {
 				return true
 			}
 			switch init.Kind {
@@ -1041,6 +1010,13 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 				}
 				checkAssignmentFull(expr.Left, expr.Right, node)
 			},
+
+			ast.KindArrowFunction:                           parameters.Enter,
+			ast.KindFunctionExpression:                      parameters.Enter,
+			ast.KindMethodDeclaration:                       parameters.Enter,
+			rule.ListenerOnExit(ast.KindArrowFunction):      parameters.Exit,
+			rule.ListenerOnExit(ast.KindFunctionExpression): parameters.Exit,
+			rule.ListenerOnExit(ast.KindMethodDeclaration):  parameters.Exit,
 
 			// ESTree AssignmentPattern
 			ast.KindBindingElement: checkDefaultAssignment,
@@ -1086,6 +1062,7 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 						return
 					}
 				}
+				checkedContextForMethods := false
 				for _, prop := range node.AsObjectLiteralExpression().Properties.Nodes {
 					var init *ast.Node
 					if ast.IsPropertyAssignment(prop) {
@@ -1098,6 +1075,15 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 						}
 						init = assignment.Name()
 					} else if prop.Kind == ast.KindGetAccessor || prop.Kind == ast.KindSetAccessor || prop.Kind == ast.KindMethodDeclaration {
+						// A method lookup alone does not bind its parameters or
+						// callbacks in sibling initializers and computed names.
+						if prop.Kind == ast.KindMethodDeclaration && !checkedContextForMethods && ast.HasContextSensitiveParameters(prop) {
+							checkedContextForMethods = true
+							parameters.Resolve(ctx.TypeChecker)
+							if checker.Checker_getContextualType(ctx.TypeChecker, node, checker.ContextFlagsNone) != nil {
+								ctx.TypeChecker.GetTypeAtLocation(node)
+							}
+						}
 						// ESTree represents object accessors and methods as Property nodes
 						// whose value is the function expression itself.
 						init = prop
@@ -1105,7 +1091,7 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 						continue
 					}
 
-					if init == nil || isSafeNonDestructuringSender(init) {
+					if init == nil || isSafeNonDestructuringSender(init, comparisonTypeContextual) {
 						continue
 					}
 					init = ast.SkipParentheses(init)
@@ -1132,7 +1118,7 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 					}
 
 					expr := node.Expression()
-					if isSafeNonDestructuringSender(expr) {
+					if isSafeNonDestructuringSender(expr, comparisonTypeNone) {
 						continue
 					}
 					restType := typeAtLocation(expr)
@@ -1149,7 +1135,7 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 				}
 
 				expr := init.AsJsxExpression().Expression
-				if expr == nil || isSafeNonDestructuringSender(expr) {
+				if expr == nil || isSafeNonDestructuringSender(expr, comparisonTypeContextual) {
 					return
 				}
 

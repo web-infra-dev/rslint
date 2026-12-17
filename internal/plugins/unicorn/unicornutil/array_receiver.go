@@ -341,7 +341,7 @@ func classifyArrayReceiverInner(
 	}
 
 	if state.useTypeInformation && ctx.TypeChecker != nil {
-		t := utils.ContextualParametersFor(ctx).ConstrainedTypeAtLocation(node)
+		t := utils.GetConstrainedTypeAtLocation(ctx.TypeChecker, node)
 		if class := classifyArrayType(ctx, t, targetNames, state.options); class != arrayClassUnknown {
 			return class
 		}

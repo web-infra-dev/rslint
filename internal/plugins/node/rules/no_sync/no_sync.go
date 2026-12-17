@@ -52,7 +52,7 @@ var NoSyncRule = rule.Rule{
 						continue
 					}
 					if typ == nil {
-						typ = utils.ContextualParametersFor(ctx).ConstrainedTypeAtLocation(node)
+						typ = utils.GetConstrainedTypeAtLocation(ctx.TypeChecker, node)
 						if fullName := fullTypeName(typ); fullName != "" {
 							name = fullName
 						}

@@ -206,7 +206,7 @@ func isSetWithChecker(ctx rule.RuleContext, node *ast.Node) bool {
 	if node == nil || ctx.TypeChecker == nil || ast.IsInJSFile(node) {
 		return false
 	}
-	return unicornutil.ClassifyType(ctx, utils.ContextualParametersFor(ctx).TypeAtLocation(node), unicornutil.TypeClassifierOptions{
+	return unicornutil.ClassifyType(ctx, ctx.TypeChecker.GetTypeAtLocation(node), unicornutil.TypeClassifierOptions{
 		TargetTypeNames:     setTypeNames,
 		HeritageSymbolFlags: ast.SymbolFlagsClass | ast.SymbolFlagsInterface,
 	}) == unicornutil.TypeTarget

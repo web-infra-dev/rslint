@@ -97,7 +97,7 @@ func (types *expressionTypes) expression(node *ast.Node) expressionType {
 	// JavaScript parser services do not supply project types upstream. Authored
 	// TS annotations were handled above; only TS files use the optional checker.
 	if types.ctx.TypeChecker != nil && !ast.IsSourceFileJS(types.ctx.SourceFile) {
-		return checkerType(types.ctx, utils.ContextualParametersFor(types.ctx).TypeAtLocation(node))
+		return checkerType(types.ctx, types.ctx.TypeChecker.GetTypeAtLocation(node))
 	}
 	return typeUnknown
 }

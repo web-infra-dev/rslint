@@ -130,6 +130,8 @@ var StrictVoidReturnRule = rule.CreateRule(rule.Rule{
 			}
 		}
 
+		var parameters utils.ContextualParameters
+
 		// reportIfNonVoidFunction reports the appropriate diagnostic on funcNode
 		// when its actual return type isn't void/never/undefined (or any, when
 		// allowReturnAny is on). Mirrors upstream's switch but extends "function
@@ -138,6 +140,9 @@ var StrictVoidReturnRule = rule.CreateRule(rule.Rule{
 		// via MethodDefinition.value, while tsgo represents the method as the
 		// function-like itself.
 		reportIfNonVoidFunction := func(funcNode *ast.Node) {
+			// A returned function can be the first use of a callback parameter,
+			// in either a concise body or a return statement.
+			parameters.Resolve(ctx.TypeChecker)
 			// tsgo preserves ParenthesizedExpression nodes that ESTree flattens.
 			// Strip parens so the IsArrowFunction / IsFunctionExpression branch
 			// detection (and downstream report-on-body / -head logic) sees the
@@ -346,9 +351,6 @@ var StrictVoidReturnRule = rule.CreateRule(rule.Rule{
 				}
 				propExpectedType := ctx.TypeChecker.GetTypeOfSymbolAtLocation(propSymbol, propNode)
 				if isVoidReturningFunctionType(propExpectedType) {
-					// This runs on the object, before the method listener can
-					// establish its contextual parameters.
-					checker.Checker_checkObjectLiteralMethodParameters(ctx.TypeChecker, propNode)
 					reportIfNonVoidFunction(propNode)
 				}
 			}
@@ -443,7 +445,12 @@ var StrictVoidReturnRule = rule.CreateRule(rule.Rule{
 			checkExpressionNode(prop.Initializer)
 		}
 
+		checkClassMethod := classMemberListener(checkClassMember)
 		return rule.RuleListeners{
+			ast.KindFunctionExpression:                      parameters.Enter,
+			rule.ListenerOnExit(ast.KindFunctionExpression): parameters.Exit,
+			rule.ListenerOnExit(ast.KindArrowFunction):      parameters.Exit,
+			rule.ListenerOnExit(ast.KindMethodDeclaration):  parameters.Exit,
 			ast.KindArrayLiteralExpression: func(node *ast.Node) {
 				for _, el := range node.AsArrayLiteralExpression().Elements.Nodes {
 					if el == nil || el.Kind == ast.KindOmittedExpression || el.Kind == ast.KindSpreadElement {
@@ -453,6 +460,7 @@ var StrictVoidReturnRule = rule.CreateRule(rule.Rule{
 				}
 			},
 			ast.KindArrowFunction: func(node *ast.Node) {
+				parameters.Enter(node)
 				body := node.Body()
 				if body != nil && body.Kind != ast.KindBlock {
 					checkExpressionNode(body)
@@ -496,10 +504,13 @@ var StrictVoidReturnRule = rule.CreateRule(rule.Rule{
 			// it's always a no-op because a base type's constructor is not
 			// exposed via getPropertyOfType, but we register it for matrix
 			// parity so future heritage-walk changes can't silently drift.
-			ast.KindMethodDeclaration: classMemberListener(checkClassMember),
-			ast.KindGetAccessor:       classMemberListener(checkClassMember),
-			ast.KindSetAccessor:       classMemberListener(checkClassMember),
-			ast.KindConstructor:       classMemberListener(checkClassMember),
+			ast.KindMethodDeclaration: func(node *ast.Node) {
+				parameters.Enter(node)
+				checkClassMethod(node)
+			},
+			ast.KindGetAccessor: classMemberListener(checkClassMember),
+			ast.KindSetAccessor: classMemberListener(checkClassMember),
+			ast.KindConstructor: classMemberListener(checkClassMember),
 			ast.KindObjectLiteralExpression: func(node *ast.Node) {
 				for _, prop := range node.AsObjectLiteralExpression().Properties.Nodes {
 					if prop.Kind == ast.KindSpreadAssignment {

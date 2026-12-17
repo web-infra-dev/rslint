@@ -32,7 +32,7 @@ func isStringSnapshotArgument(ctx rule.RuleContext, node *ast.Node) bool {
 		return false
 	}
 
-	t := internalUtils.ContextualParametersFor(ctx).ConstrainedTypeAtLocation(node)
+	t := internalUtils.GetConstrainedTypeAtLocation(ctx.TypeChecker, node)
 	return internalUtils.Every(internalUtils.UnionTypeParts(t), func(part *checker.Type) bool {
 		return internalUtils.IsTypeFlagSet(part, checker.TypeFlagsStringLike)
 	})

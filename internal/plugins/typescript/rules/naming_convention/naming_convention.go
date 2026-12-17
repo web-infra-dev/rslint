@@ -2412,7 +2412,6 @@ func validateIdentifier(
 
 		// Check type match
 		if sel.types != 0 {
-			utils.ContextualParametersFor(ctx).Resolve()
 			if !isCorrectType(ctx.TypeChecker, id.node, sel.types) {
 				continue
 			}

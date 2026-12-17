@@ -310,5 +310,5 @@ func variableInitializerDominatesCall(variable, call *ast.Node) bool {
 }
 
 func isCallable(ctx rule.RuleContext, node *ast.Node) bool {
-	return ctx.TypeChecker != nil && len(utils.GetCallSignatures(ctx.TypeChecker, utils.ContextualParametersFor(ctx).TypeAtLocation(node))) > 0
+	return ctx.TypeChecker != nil && len(utils.GetCallSignatures(ctx.TypeChecker, ctx.TypeChecker.GetTypeAtLocation(node))) > 0
 }

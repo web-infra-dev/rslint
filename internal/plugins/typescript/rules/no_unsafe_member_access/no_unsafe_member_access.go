@@ -86,7 +86,6 @@ var NoUnsafeMemberAccessRule = rule.CreateRule(rule.Rule{
 	Schema:           rule.NewSchema(schemaJSON),
 	RequiresTypeInfo: true,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		parameters := utils.DeferContextualParameters(ctx)
 		opts := parseOptions(options)
 		compilerOptions := program.FromContext(&ctx).Options()
 		isNoImplicitThis := compilerOptions.GetStrictOptionValue(compilerOptions.NoImplicitThis)
@@ -150,7 +149,7 @@ var NoUnsafeMemberAccessRule = rule.CreateRule(rule.Rule{
 				}
 			}
 
-			t := parameters.TypeAtLocation(expression)
+			t := ctx.TypeChecker.GetTypeAtLocation(expression)
 			currentState := stateSafe
 			if utils.IsTypeAnyType(t) {
 				currentState = stateUnsafe
@@ -228,7 +227,7 @@ var NoUnsafeMemberAccessRule = rule.CreateRule(rule.Rule{
 					return
 				}
 
-				t := parameters.TypeAtLocation(arg)
+				t := ctx.TypeChecker.GetTypeAtLocation(arg)
 				if utils.IsTypeAnyType(t) {
 					loc := utils.TrimNodeTextRange(ctx.SourceFile, arg)
 					propertyName := "[" + ctx.SourceFile.Text()[loc.Pos():loc.End()] + "]"

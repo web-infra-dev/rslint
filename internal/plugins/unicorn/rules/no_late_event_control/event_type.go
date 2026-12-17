@@ -165,7 +165,7 @@ func isEventParameter(ctx rule.RuleContext, parameter, binding *ast.Node) bool {
 	if ctx.TypeChecker != nil {
 		switch {
 		case class == unicornutil.TypeUnknown:
-			class = classifyEventType(ctx, utils.ContextualParametersFor(ctx).TypeAtLocation(binding))
+			class = classifyEventType(ctx, ctx.TypeChecker.GetTypeAtLocation(binding))
 		case class == unicornutil.TypeTarget && !utils.IsJSDocSyntaxNode(annotation):
 			// An alias can hide an any type that only TypeScript can resolve.
 			resolved := ctx.TypeChecker.GetTypeAtLocation(annotation)

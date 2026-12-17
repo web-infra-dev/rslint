@@ -147,11 +147,10 @@ func comparatorSuggestion(ctx rule.RuleContext, booleans *unicornutil.BooleanAna
 // Subtracting strings changes their ordering. BigInt subtraction returns a
 // BigInt, which sort cannot convert to a Number.
 func hasStringOrBigIntOperand(ctx rule.RuleContext, booleans *unicornutil.BooleanAnalyzer, left, right, receiver *ast.Node) bool {
-	if ctx.TypeChecker != nil {
+	if types := ctx.TypeChecker; types != nil {
 		const nonNumeric = checker.TypeFlagsStringLike | checker.TypeFlagsBigIntLike
-		parameters := utils.ContextualParametersFor(ctx)
-		if utils.IsTypeFlagSetWithUnion(parameters.ConstrainedTypeAtLocation(left), nonNumeric) ||
-			utils.IsTypeFlagSetWithUnion(parameters.ConstrainedTypeAtLocation(right), nonNumeric) {
+		if utils.IsTypeFlagSetWithUnion(utils.GetConstrainedTypeAtLocation(types, left), nonNumeric) ||
+			utils.IsTypeFlagSetWithUnion(utils.GetConstrainedTypeAtLocation(types, right), nonNumeric) {
 			return true
 		}
 	}

@@ -20,7 +20,6 @@ func (c *syntaxChecker) matchesPrototype(member, object *ast.Node, inferred, cla
 		return inferred == class || inferred == "" && aggressive
 	}
 	matches := func(t *checker.Type) bool { return c.typeMatches(t, class, aggressive, map[*checker.Type]bool{}) }
-	utils.ContextualParametersFor(c.ctx).Resolve()
 	if symbol := c.ctx.TypeChecker.GetSymbolAtLocation(propertyKey(member)); symbol != nil {
 		for _, declaration := range symbol.Declarations() {
 			if declaration.Parent != nil && matches(c.ctx.TypeChecker.GetTypeAtLocation(declaration.Parent)) {

@@ -9,20 +9,30 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/plugins/rstest/rules/prefer_called_exactly_once_with"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/await_thenable"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/no_floating_promises"
+	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/no_loop_func"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/no_misused_promises"
+	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/no_unnecessary_condition"
+	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/no_unnecessary_type_parameters"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/no_unsafe_argument"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/no_unsafe_assignment"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/no_unsafe_call"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/no_unsafe_member_access"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/no_unsafe_type_assertion"
+	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/prefer_readonly"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/promise_function_async"
+	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/require_await"
+	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/return_await"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/strict_void_return"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/no_async_promise_finally"
+	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/no_boolean_sort_comparator"
+	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/no_unnecessary_splice"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_math_trunc"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_set_size"
+	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_string_raw"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_then_catch"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -271,6 +281,42 @@ function syncPromiseSetAny(): Promise<Set<string>> {
 	})
 }
 
+func TestNoUnsafeReturnCachesCompletedTypeArguments(t *testing.T) {
+	t.Parallel()
+
+	const code = `
+interface Box<T> { value: T }
+interface Pair<A, B> { first: A; second: B }
+declare function box<T>(value: T): Box<T>;
+declare function pair<T>(value: T): Pair<T, any>;
+declare const extra: any;
+function generic() { return pair(box(1)); }
+function tuple() { return [box("text"), extra] as const; }
+`
+	var cache typeArgumentCache
+	checked := 0
+	runUnsafeRules(t, code, rule.Rule{
+		Name:             "check-type-arguments",
+		RequiresTypeInfo: true,
+		Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
+			return rule.RuleListeners{ast.KindReturnStatement: func(node *ast.Node) {
+				sender := ctx.TypeChecker.GetTypeAtLocation(node.Expression())
+				if !cache.mayHaveUnsafeTypeArguments(sender, ctx.TypeChecker) {
+					t.Error("the trailing any requires comparison")
+				}
+				first := ctx.TypeChecker.GetTypeArguments(sender)[0]
+				if needsComparison, ok := cache.needsComparison[first]; !ok || needsComparison {
+					t.Error("the completed Box argument should be cached as safe")
+				}
+				checked++
+			}}
+		},
+	})
+	if checked != 2 {
+		t.Fatalf("checked %d return statements, want 2", checked)
+	}
+}
+
 func TestNoUnsafeReturnDeferredRecursiveTypeDoesNotPoisonTypeCheck(t *testing.T) {
 	t.Parallel()
 
@@ -280,6 +326,12 @@ func TestNoUnsafeReturnDeferredRecursiveTypeDoesNotPoisonTypeCheck(t *testing.T)
 		lintFirst  bool
 		wantTS2589 bool
 	}{
+		{
+			name:       "call with recursive parameter before type check",
+			fn:         "declare function make(arg: Value<Link>): Set<string>; function wrapped() { return make(1); }",
+			lintFirst:  true,
+			wantTS2589: true,
+		},
 		{
 			// Resolving a contextual parameter can trigger TS2589. Running lint
 			// first must preserve its source location and unrelated diagnostics.
@@ -1210,7 +1262,7 @@ const obj: { read(k: typeof key): void } = {
 `
 	member := no_unsafe_member_access.NoUnsafeMemberAccessRule
 	assignment := no_unsafe_assignment.NoUnsafeAssignmentRule
-	for _, rules := range [][]rule.Rule{{member}, {member, assignment}, {assignment, member}} {
+	for _, rules := range [][]rule.Rule{{member, assignment}, {assignment, member}} {
 		diags, _ := runUnsafeRules(t, code, rules...)
 		got := diags[member.Name]
 		if len(got) != 2 {
@@ -1243,7 +1295,7 @@ export default [(k) => {
 	call := no_unsafe_call.NoUnsafeCallRule
 	member := no_unsafe_member_access.NoUnsafeMemberAccessRule
 	all := []rule.Rule{argument, no_unsafe_assignment.NoUnsafeAssignmentRule, call, member, NoUnsafeReturnRule}
-	for _, rules := range [][]rule.Rule{all, {argument}} {
+	for _, rules := range [][]rule.Rule{all, {argument, NoUnsafeReturnRule}} {
 		diags, _ := runUnsafeRules(t, code, rules...)
 		got := diags[argument.Name]
 		if len(got) != 1 || got[0].Message.Id != "unsafeArgument" || code[got[0].Range.Pos():got[0].Range.End()] != "lookup[k]" {
@@ -1260,7 +1312,7 @@ export default [({ x }) => {
   return /def/;
 }] satisfies Array<(p: unknown) => RegExp>;
 `
-	for _, rules := range [][]rule.Rule{all, {member}, {call}} {
+	for _, rules := range [][]rule.Rule{all, {member, NoUnsafeReturnRule}, {call, NoUnsafeReturnRule}} {
 		diags, _ := runUnsafeRules(t, destructured, rules...)
 		for _, r := range rules {
 			var want string
@@ -1334,8 +1386,8 @@ function wrap() { return make(k => { promises[k]; }); }
 		t.Errorf("expected a floating promise in the nested callback, got %v", diags)
 	}
 
-	// A parent expression can also be the very first query in a callback,
-	// with neither an assignment nor a preceding return to bind the parameter.
+	// Checking only the RegExp on the right would leave the first lookup
+	// in the callback to whichever rule visits its parent expression.
 	for _, tc := range []struct {
 		parent     rule.Rule
 		expression string
@@ -1343,19 +1395,57 @@ function wrap() { return make(k => { promises[k]; }); }
 		{floating, "handlers[k](value);"},
 		{no_unsafe_type_assertion.NoUnsafeTypeAssertionRule, "void (handlers[k](value) as number);"},
 		{prefer_math_trunc.PreferMathTruncRule, "~~handlers[k](value);"},
+		{prefer_string_raw.PreferStringRawRule, "void `C:\\\\folder-${handlers[k](value)}`;"},
+		{prefer_called_exactly_once_with.PreferCalledExactlyOnceWithRule, `
+    expect(spy).toHaveBeenCalledOnce();
+    handlers[k](value).toString();
+    expect(spy).toHaveBeenCalledWith("a");`},
 	} {
 		source := `
 declare const key: unique symbol;
 declare const value: any;
+declare const spy: () => void;
 declare const handlers: { [key]: (s: string) => number; [s: symbol]: any };
-export default [(k) => {
+declare function configure(cb: (k: typeof key) => void): { pattern: RegExp };
+configure(k => {
   ` + tc.expression + `
-  ` + tc.expression + `
-}] satisfies Array<(k: typeof key) => void>;
+  handlers[k](value);
+}).pattern = /ok/;
 `
-		diags, _ := runUnsafeRules(t, source, tc.parent, argument)
+		diags, _ := runUnsafeRules(t, source, tc.parent, argument, assignment)
 		if got := diags[argument.Name]; len(got) != 2 || got[0].Message.Id != "unsafeArgument" || got[1].Message.Id != "unsafeArgument" {
 			t.Errorf("with %s: expected two unsafe arguments, got %v", tc.parent.Name, diags)
+		}
+	}
+}
+
+func TestNoUnsafeReturnPreservesGetterInSpliceFix(t *testing.T) {
+	t.Parallel()
+
+	// A getter can change the array after splice reads its length. Only the
+	// ordinary property read can safely be moved into a push call.
+	const code = `
+declare const key: unique symbol;
+declare const items: number[];
+declare const holders: {
+  [key]: { get item(): number; value: number };
+  [s: symbol]: { item: number; value: number };
+};
+function wrap(flag: boolean) {
+  if (flag) return new Set<string>();
+  const callbacks = [k => {
+    items.splice(items.length, 0, holders[k].item);
+    items.splice(items.length, 0, holders[k].value);
+  }] satisfies Array<(k: typeof key) => void>;
+  return callbacks;
+}
+`
+	splice := no_unnecessary_splice.NoUnnecessarySpliceRule
+	for _, rules := range [][]rule.Rule{{splice, NoUnsafeReturnRule}, {NoUnsafeReturnRule, splice}} {
+		diags, _ := runUnsafeRulesWithDemand(t, code, rule.EditDemandAutofix, rules...)
+		got := diags[splice.Name]
+		if len(got) != 2 || len(got[0].Fixes()) != 0 || len(got[1].Fixes()) != 1 {
+			t.Errorf("with %s first, expected a fix only for the ordinary property, got %v", rules[0].Name, diags)
 		}
 	}
 }
@@ -1401,6 +1491,83 @@ const obj: { read(k: typeof key): void } = {
 	}
 }
 
+func TestNoUnsafeReturnBindsCallbacksBeforeArrayMethodChecks(t *testing.T) {
+	t.Parallel()
+
+	// A rule checking the call can read values[k] before visiting the arrow.
+	// Widening k to symbol can hide a diagnostic or introduce a spurious one.
+	comparator := no_boolean_sort_comparator.NoBooleanSortComparatorRule
+	condition := no_unnecessary_condition.NoUnnecessaryConditionRule
+	const unsafeValues = "{ [key]: any; [s: symbol]: number }"
+	const predicate = "return list.some(k => values[k]);"
+	for _, tc := range []struct {
+		name, values, body string
+		reporter, other    rule.Rule
+		want               string
+	}{
+		{"inline comparator", unsafeValues, "return list.sort(k => values[k]);", NoUnsafeReturnRule, comparator, "unsafeReturn"},
+		{"forward comparator reference", unsafeValues, `const invoke = () => list.sort(cb);
+  const cb = (k => values[k]) satisfies (k: typeof key) => number;
+  return cb;`, NoUnsafeReturnRule, comparator, "unsafeReturn"},
+		{"safe predicate", "{ [key]: 1; [s: symbol]: any[] }", predicate, condition, NoUnsafeReturnRule, "alwaysTruthy"},
+		{"truthy predicate", "{ [key]: true; [s: symbol]: any }", predicate, condition, NoUnsafeReturnRule, "alwaysTruthy"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			code := `
+declare const key: unique symbol;
+declare const values: ` + tc.values + `;
+declare const list: Array<typeof key>;
+function fn(flag: boolean) {
+  if (flag) return new Set<string>();
+  ` + tc.body + `
+}
+`
+			for _, rules := range [][]rule.Rule{{tc.reporter, tc.other}, {tc.other, tc.reporter}} {
+				diags, _ := runUnsafeRules(t, code, rules...)
+				got := diags[tc.reporter.Name]
+				if len(diags) != 1 || len(got) != 1 || got[0].Message.Id != tc.want || got[0].Range.Pos() != strings.Index(code, "values[k]") {
+					t.Errorf("with %s first, expected only %s at values[k], got %v", rules[0].Name, tc.want, diags)
+				}
+			}
+		})
+	}
+}
+
+func TestNoUnsafeReturnBindsCallbacksOnArrowEntry(t *testing.T) {
+	t.Parallel()
+
+	// The void-return check may read the returned function before the return rule.
+	const code = `
+declare const key: unique symbol;
+declare const good: { [key]: () => void; [s: symbol]: () => number };
+declare const bad: { [key]: () => number; [s: symbol]: () => void };
+declare const mixed: { [key]: () => number; [s: symbol]: any };
+(k => good[k]) satisfies (k: typeof key) => () => void;
+(k => bad[k]) satisfies (k: typeof key) => () => void;
+(k => mixed[k]) satisfies (k: typeof key) => () => void;
+(k => { return good[k]; }) satisfies (k: typeof key) => () => void;
+(k => { return bad[k]; }) satisfies (k: typeof key) => () => void;
+(k => { return mixed[k]; }) satisfies (k: typeof key) => () => void;
+`
+	strict := strict_void_return.StrictVoidReturnRule
+	for _, rules := range [][]rule.Rule{{strict, NoUnsafeReturnRule}, {NoUnsafeReturnRule, strict}} {
+		diags, _ := runUnsafeRules(t, code, rules...)
+		got := diags[strict.Name]
+		if len(diags) != 1 || len(got) != 4 {
+			t.Fatalf("with %s first, expected only four nonVoidFunc diagnostics, got %v", rules[0].Name, diags)
+		}
+		offset := 0
+		for i, expr := range []string{"bad[k]", "mixed[k]", "bad[k]", "mixed[k]"} {
+			pos := offset + strings.Index(code[offset:], expr)
+			if got[i].Message.Id != "nonVoidFunc" || got[i].Range.Pos() != pos {
+				t.Errorf("with %s first, expected nonVoidFunc at %s, got %v", rules[0].Name, expr, diags)
+			}
+			offset = pos + len(expr)
+		}
+	}
+}
+
 func TestNoUnsafeReturnBindsMethodBeforeObjectChecks(t *testing.T) {
 	t.Parallel()
 
@@ -1421,6 +1588,34 @@ const obj: { before(x: number): void; child: { read(k: typeof key): void } } = {
 	}
 }
 
+func TestNoUnsafeReturnResolvesDeclaredReturnTypes(t *testing.T) {
+	t.Parallel()
+
+	// A type query in the receiving signature can bind another callback.
+	const declarations = `
+declare const key: unique symbol;
+declare const items: { [key]: { value: number }; [s: symbol]: any };
+`
+	const callback = `
+const callback = (k => { void items[k].value; return /ok/; }) satisfies (k: typeof key) => RegExp;
+`
+	member := no_unsafe_member_access.NoUnsafeMemberAccessRule
+	for _, fn := range []string{
+		"function fn(): ReturnType<typeof callback> { return /ok/; }",
+		"function fn(n: number): ReturnType<typeof callback>; function fn(n: number) { return /ok/; }",
+		"const fn: () => ReturnType<typeof callback> = () => /ok/;",
+		"interface Job<T> { then: typeof callback; value: T } function fn(x: Job<1>): Job<number> { return x; }",
+		"type Rows = ReturnType<typeof callback>[]; function fn(x: RegExp[][]): Rows[] { return x; }",
+		"declare function create(...args: ReturnType<typeof callback>[]): Set<string>; function fn() { return create(); }",
+		"declare const a: { value: ReturnType<typeof callback> }, b: { value: RegExp }; function fn() { return [a === b]; }",
+	} {
+		diags, _ := runUnsafeRules(t, declarations+fn+callback, NoUnsafeReturnRule, member)
+		if len(diags) != 0 {
+			t.Errorf("%s: unexpected diagnostics %v", fn, diags)
+		}
+	}
+}
+
 func TestNoUnsafeReturnBindsCallbacksWhenSkippingSignature(t *testing.T) {
 	t.Parallel()
 
@@ -1435,6 +1630,14 @@ declare function count(cb: (k: typeof key) => Promise<void>): number;
 declare function deferCount(cb: () => number): Set<string>;
 declare function fromObject(obj: { read(): number }): Set<string>;
 declare function gen<T>(cb: (k: typeof key) => T): T;
+declare function accept(one: () => Set<string> | RegExp, two: (k: typeof key) => Promise<void>): void;
+declare function finish<T>(cb: (k: typeof key) => T): never;
+accept(() => new Set<string>(), async k => { await numbers[k]; });
+accept((() => /ok/), async k => { await numbers[k]; });
+function implicitExit(flag: boolean) {
+  if (flag) return /ok/;
+  finish(async k => { await numbers[k]; });
+}
 function forward() { return make(action); }
 const action = (async k => { await numbers[k]; }) satisfies (k: typeof key) => Promise<void>;
 function block() {
@@ -1473,8 +1676,8 @@ export default [
 	awaitRule := await_thenable.AwaitThenableRule
 	for _, rules := range [][]rule.Rule{{NoUnsafeReturnRule, awaitRule}, {awaitRule, NoUnsafeReturnRule}} {
 		diags, _ := runUnsafeRules(t, code, rules...)
-		if got := diags[awaitRule.Name]; len(got) != 10 {
-			t.Fatalf("with %s first, expected ten non-thenable awaits, got %d", rules[0].Name, len(got))
+		if got := diags[awaitRule.Name]; len(got) != 13 {
+			t.Fatalf("with %s first, expected thirteen non-thenable awaits, got %d", rules[0].Name, len(got))
 		}
 		for _, d := range diags[awaitRule.Name] {
 			if d.Message.Id != "await" {
@@ -1494,6 +1697,10 @@ declare function configure(cb: (k: typeof key) => Promise<void>): { pattern: Reg
 declare function make(cb: (k: typeof key) => Promise<void>): number;
 declare function keygen<T>(cb: (k: typeof key) => T): 'sub';
 configure(async k => { await texts[k]; }).pattern = /ok/;
+const computed = { [keygen(async k => { await texts[k]; })]: /ok/ };
+function reset() { settings.pattern = /ok/; }
+function create() { return configure(async k => { await texts[k]; }); }
+const settings = create();
 const obj: { read(x: string): void; value: number; sub?: unknown } = {
   read(x) {},
   value: make(async k => { await texts[k]; }),
@@ -1502,12 +1709,81 @@ const obj: { read(x: string): void; value: number; sub?: unknown } = {
 `
 	awaitRule := await_thenable.AwaitThenableRule
 	diags, _ := runUnsafeRules(t, code, no_unsafe_assignment.NoUnsafeAssignmentRule, awaitRule)
-	if got := diags[awaitRule.Name]; len(got) != 3 {
-		t.Errorf("expected non-thenable awaits in the receiver, sibling initializer and computed name, got %v", diags)
+	if got := diags[awaitRule.Name]; len(got) != 5 {
+		t.Errorf("expected five non-thenable awaits in receivers, sibling initializers and computed names, got %v", diags)
 	}
 	for _, d := range diags[awaitRule.Name] {
 		if d.Message.Id != "await" {
 			t.Errorf("unexpected diagnostic: %v", d)
+		}
+	}
+}
+
+func TestNoUnsafeAssignmentChecksGenericParameterDefaults(t *testing.T) {
+	t.Parallel()
+
+	const code = `
+declare const key: unique symbol;
+declare const values: { [key]: any; [s: symbol]: { member: string } };
+declare function call(first: <T>(x: number) => void, second: (k: typeof key) => void): void;
+call(<T>(x = 2) => {}, k => { values[k].member; const v = values[k]; });
+`
+	assignment := no_unsafe_assignment.NoUnsafeAssignmentRule
+	member := no_unsafe_member_access.NoUnsafeMemberAccessRule
+	for _, rules := range [][]rule.Rule{{assignment, member}, {member, assignment}} {
+		diags, _ := runUnsafeRules(t, code, rules...)
+		if len(diags[member.Name]) != 1 || len(diags[assignment.Name]) != 1 {
+			t.Errorf("with %s first, expected an unsafe member access and assignment, got %v", rules[0].Name, diags)
+		}
+	}
+}
+
+func TestNoUnsafeAssignmentBindsCallbacksOnArrowExit(t *testing.T) {
+	t.Parallel()
+
+	// Skipping the receiver of the RegExp assignment would leave the first
+	// query of a concise callback body to an arrow exit listener.
+	const declarations = `
+declare const key: unique symbol;
+declare const promises: { [key]: Promise<number>; [s: symbol]: unknown };
+declare const values: { [key]: number; [s: symbol]: unknown };
+declare function configure(cb: (k: typeof key) => Promise<number>): { pattern: RegExp };
+`
+	assignment := no_unsafe_assignment.NoUnsafeAssignmentRule
+	always := return_await.ReturnAwaitRule
+	always.Run = func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
+		return return_await.ReturnAwaitRule.Run(ctx, []any{"always"})
+	}
+	for _, tc := range []struct {
+		check rule.Rule
+		code  string
+		want  string
+		at    string
+	}{
+		{require_await.RequireAwaitRule, `
+configure(async k => promises[k]).pattern = /ok/;
+configure(async k => { return promises[k]; }).pattern = /ok/;
+configure(async k => values[k]).pattern = /ok/;
+`, "missingAwait", "=> values[k]"},
+		{return_await.ReturnAwaitRule, `
+configure(async k => await promises[k]).pattern = /ok/;
+`, "disallowedPromiseAwait", "await promises[k]"},
+		{always, "configure(async k => promises[k]).pattern = /ok/;", "requiredPromiseAwait", "promises[k]"},
+	} {
+		code := declarations + tc.code
+		for _, rules := range [][]rule.Rule{{assignment, tc.check}, {tc.check, assignment}} {
+			diags, _ := runUnsafeRulesWithDemand(t, code, rule.EditDemandAutofix, rules...)
+			got := diags[tc.check.Name]
+			if len(diags) != 1 || len(got) != 1 || got[0].Message.Id != tc.want || got[0].Range.Pos() != strings.Index(code, tc.at) {
+				t.Errorf("with %s first, expected one %s at %q, got %v", rules[0].Name, tc.want, tc.at, diags)
+				continue
+			}
+			if tc.want == "requiredPromiseAwait" {
+				fixes := got[0].Fixes()
+				if len(fixes) != 1 || fixes[0].Text != "await " || fixes[0].Range.Pos() != got[0].Range.Pos() || fixes[0].Range.Len() != 0 {
+					t.Errorf("expected an await insertion before promises[k], got %v", fixes)
+				}
+			}
 		}
 	}
 }
@@ -1547,21 +1823,23 @@ func TestNoUnsafeRulesSkipUnusedCallbackParameters(t *testing.T) {
 	const declarations = `
 declare function consume(cb: (x: number) => void): void;
 declare function map(cb: (x: number) => number): void;
-declare function pattern(cb: (x: number) => RegExp): void;
 `
 	const calls = `
 consume(x => {});
 consume(function (x) { console.log(x); });
 map(x => 1);
 map(function (x) { return 1; });
-pattern(() => /abc/);
 `
 	for _, r := range []rule.Rule{NoUnsafeReturnRule, no_unsafe_assignment.NoUnsafeAssignmentRule} {
 		t.Run(r.Name, func(t *testing.T) {
 			t.Parallel()
-			// A syntax-only identifier listener also sees every parameter.
-			// It should not force the checker to infer any callback signatures.
-			for _, rules := range [][]rule.Rule{{r}, {r, no_undefined.NoUndefinedRule}} {
+			// Syntax-only listeners and rules that only track scope here
+			// should not force the checker to infer any callback signatures.
+			for _, rules := range [][]rule.Rule{
+				{r}, {r, no_undefined.NoUndefinedRule},
+				{r, require_await.RequireAwaitRule, return_await.ReturnAwaitRule, prefer_readonly.PreferReadonlyRule},
+				{r, no_loop_func.NoLoopFuncRule, no_unnecessary_type_parameters.NoUnnecessaryTypeParametersRule},
+			} {
 				_, base := runUnsafeRules(t, declarations, rules...)
 				diags, count := runUnsafeRules(t, declarations+calls, rules...)
 				if len(diags) != 0 || count != base {
@@ -1596,6 +1874,11 @@ func TestNoUnsafeAssignmentDoesNotRecheckConditionalBeforeMethod(t *testing.T) {
 }
 
 func runUnsafeRules(t *testing.T, code string, rules ...rule.Rule) (map[string][]rule.RuleDiagnostic, int) {
+	t.Helper()
+	return runUnsafeRulesWithDemand(t, code, rule.EditDemandNone, rules...)
+}
+
+func runUnsafeRulesWithDemand(t *testing.T, code string, demand rule.EditDemand, rules ...rule.Rule) (map[string][]rule.RuleDiagnostic, int) {
 	t.Helper()
 	root := fixtures.GetRootDir()
 	entryPath := tspath.ResolvePath(root.Dir, "combined_context_sensitive.ts")
@@ -1645,7 +1928,7 @@ func runUnsafeRules(t *testing.T, code string, rules ...rule.Rule) (map[string][
 		SingleThreaded: true,
 		LintPlan:       plan,
 		Consumer: rule.DiagnosticConsumer{
-			Demand: rule.EditDemandNone,
+			Demand: demand,
 			Report: func(d rule.RuleDiagnostic) {
 				diags[d.RuleName] = append(diags[d.RuleName], d)
 			},

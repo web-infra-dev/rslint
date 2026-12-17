@@ -163,7 +163,6 @@ var NoUnsafeArgumentRule = rule.CreateRule(rule.Rule{
 	Schema:           rule.EmptyArraySchema,
 	RequiresTypeInfo: true,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		parameters := utils.DeferContextualParameters(ctx)
 		describeType := func(t *checker.Type) string {
 			if utils.IsIntrinsicErrorType(t) {
 				return "error typed"
@@ -209,7 +208,7 @@ var NoUnsafeArgumentRule = rule.CreateRule(rule.Rule{
 			}
 
 			// ignore any-typed calls as these are caught by no-unsafe-call
-			calleeType := parameters.TypeAtLocation(callee)
+			calleeType := ctx.TypeChecker.GetTypeAtLocation(callee)
 			if utils.IsTypeAnyType(calleeType) {
 				return
 			}

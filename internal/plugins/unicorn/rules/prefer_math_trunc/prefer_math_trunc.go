@@ -100,7 +100,7 @@ func classifyBigInt(ctx *rule.RuleContext, operand *ast.Node) bigIntKind {
 	if syntax == bigIntKnown || syntax == bigIntExcluded || ctx.TypeChecker == nil {
 		return syntax
 	}
-	t := utils.ContextualParametersFor(*ctx).ConstrainedTypeAtLocation(operand)
+	t := utils.GetConstrainedTypeAtLocation(ctx.TypeChecker, operand)
 	parts := utils.UnionTypeParts(t)
 	allBigInt, hasBigInt := len(parts) > 0, false
 	for _, part := range parts {

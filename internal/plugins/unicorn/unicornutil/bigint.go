@@ -21,7 +21,7 @@ func IsBigInt(ctx *rule.RuleContext, evaluator *staticeval.StaticStringEvaluator
 	if utils.IsESTreeLiteralKind(node.Kind) || node.Kind == ast.KindNoSubstitutionTemplateLiteral {
 		return ast.IsBigIntLiteral(node)
 	}
-	if ctx.TypeChecker != nil && typeIncludesBigInt(utils.ContextualParametersFor(*ctx).ConstrainedTypeAtLocation(node)) {
+	if ctx.TypeChecker != nil && typeIncludesBigInt(utils.GetConstrainedTypeAtLocation(ctx.TypeChecker, node)) {
 		return true
 	}
 	if bigIntFromSyntax(ctx, node, make(map[*ast.Node]bigIntAnnotationClass)) {

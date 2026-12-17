@@ -474,7 +474,7 @@ func isSyntacticStringCall(node *ast.Node) bool {
 }
 
 func classifyStringType(ctx rule.RuleContext, node *ast.Node) TypeClass {
-	t := utils.ContextualParametersFor(ctx).TypeAtLocation(node)
+	t := ctx.TypeChecker.GetTypeAtLocation(node)
 	return classifyStringCheckerType(ctx, t)
 }
 
@@ -554,7 +554,7 @@ func stringTypeHasTargetBase(ctx rule.RuleContext, t *checker.Type) bool {
 }
 
 func classifyRequiredStringType(ctx rule.RuleContext, node *ast.Node) TypeClass {
-	return classifyRequiredStringCheckerType(ctx, utils.ContextualParametersFor(ctx).TypeAtLocation(node))
+	return classifyRequiredStringCheckerType(ctx, ctx.TypeChecker.GetTypeAtLocation(node))
 }
 
 func classifyRequiredStringCheckerType(ctx rule.RuleContext, t *checker.Type) TypeClass {

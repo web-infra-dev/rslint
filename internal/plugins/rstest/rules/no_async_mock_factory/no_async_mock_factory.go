@@ -339,7 +339,7 @@ func (scan *fileScan) classifyByType(factory *ast.Node) verdict {
 	if ctx.TypeChecker == nil {
 		return verdictUnknown
 	}
-	if alwaysReturnsPromise(lintprogram.FromContext(&ctx), ctx.TypeChecker, utils.ContextualParametersFor(ctx).TypeAtLocation(factory)) {
+	if alwaysReturnsPromise(lintprogram.FromContext(&ctx), ctx.TypeChecker, ctx.TypeChecker.GetTypeAtLocation(factory)) {
 		return verdictPromise
 	}
 	return verdictUnknown

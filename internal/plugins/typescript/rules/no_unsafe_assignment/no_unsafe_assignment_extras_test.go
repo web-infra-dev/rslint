@@ -1040,8 +1040,8 @@ run(function* <T>(k = key) {
 			},
 		},
 		{
-			// The RegExp sender does not require a receiver query. The callback
-			// on the left still needs its contextual binding type.
+			// The receiver query for a RegExp assignment binds the callback
+			// before the body uses its destructured parameter.
 			Code: `
 declare function configure(cb: (p: unknown) => void): { pattern: RegExp };
 configure(({ x }) => { const value = x; }).pattern = /ok/;

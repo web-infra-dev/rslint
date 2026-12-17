@@ -78,7 +78,6 @@ var NoUnsafeCallRule = rule.CreateRule(rule.Rule{
 	Schema:           rule.EmptyArraySchema,
 	RequiresTypeInfo: true,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		parameters := utils.DeferContextualParameters(ctx)
 		program := lintprogram.FromContext(&ctx)
 		compilerOptions := program.Options()
 		isNoImplicitThis := utils.IsStrictCompilerOptionEnabled(
@@ -95,7 +94,7 @@ var NoUnsafeCallRule = rule.CreateRule(rule.Rule{
 				return
 			}
 
-			t := parameters.ConstrainedTypeAtLocation(node)
+			t := utils.GetConstrainedTypeAtLocation(ctx.TypeChecker, node)
 			if t == nil {
 				return
 			}
