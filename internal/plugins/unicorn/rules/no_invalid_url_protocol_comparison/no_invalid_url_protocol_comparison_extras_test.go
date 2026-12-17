@@ -23,6 +23,35 @@ new Set(["https"]).has(new URL("https://example.com").protocol)`, FileName: "fil
 		}, nil)
 }
 
+func TestNoInvalidURLProtocolComparisonWrappedConstructors(t *testing.T) {
+	r := no_invalid_url_protocol_comparison.NoInvalidURLProtocolComparisonRule
+	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &r,
+		[]rule_tester.ValidTestCase{
+			{Code: `class URL { protocol = "https" } new (URL as typeof URL)().protocol === "https"`, FileName: "file.ts"},
+			{Code: `function check(Set, url: URL) { return new (Set!)(["https"]).has(url.protocol) }`, FileName: "file.ts"},
+		},
+		[]rule_tester.InvalidTestCase{
+			{
+				Code:     `new (/* keep */ URL as typeof URL)(value).protocol === "HTTPS"`,
+				FileName: "file.ts",
+				Output:   []string{`new (/* keep */ URL as typeof URL)(value).protocol === "https:"`},
+				Errors:   []rule_tester.InvalidTestCaseError{expectedError(1, 56, 1, 63, "https:")},
+			},
+			{
+				Code:     `new (URL!)(value).protocol === "https"`,
+				FileName: "file.ts",
+				Output:   []string{`new (URL!)(value).protocol === "https:"`},
+				Errors:   []rule_tester.InvalidTestCaseError{expectedError(1, 32, 1, 39, "https:")},
+			},
+			{
+				Code:     `new (Set satisfies typeof Set)(["HTTPS"]).has(new URL(value).protocol)`,
+				FileName: "file.ts",
+				Output:   []string{`new (Set satisfies typeof Set)(["https:"]).has(new URL(value).protocol)`},
+				Errors:   []rule_tester.InvalidTestCaseError{expectedError(1, 33, 1, 40, "https:")},
+			},
+		})
+}
+
 func TestNoInvalidURLProtocolComparisonEditDemand(t *testing.T) {
 	r := no_invalid_url_protocol_comparison.NoInvalidURLProtocolComparisonRule
 	program, file, err := rule_tester.NewProgramHelper(fixtures.GetRootDir()).CreateTestProgram("const url = new URL('https://example.com'); url.protocol === 'https'", "edit-demand.js", "tsconfig.json")

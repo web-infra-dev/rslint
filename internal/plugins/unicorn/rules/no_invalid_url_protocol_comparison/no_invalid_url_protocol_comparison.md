@@ -34,6 +34,8 @@ This rule has no options.
 
 Unlike eslint-plugin-unicorn v81.0.2, this rule skips `new Set([...]).has(...)` when a local declaration, parameter, or import shadows `Set`. A custom collection can compare schemes without a trailing colon.
 
+The rule also recognizes `URL` and `Set` constructors wrapped in TypeScript assertions, such as `new (URL as typeof URL)(input)`, without requiring type information.
+
 ## References
 
 - [unicorn/no-invalid-url-protocol-comparison](https://github.com/sindresorhus/eslint-plugin-unicorn/blob/v81.0.2/docs/rules/no-invalid-url-protocol-comparison.md)

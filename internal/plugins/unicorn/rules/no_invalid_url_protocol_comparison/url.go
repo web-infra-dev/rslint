@@ -43,7 +43,7 @@ func declaration(ctx rule.RuleContext, id *ast.Node) *ast.Node {
 }
 
 func urlConstructor(ctx rule.RuleContext, expr *ast.Node) bool {
-	id := utils.ESTreeRuntimeExpression(expr)
+	id := utils.SkipAssertionsAndParens(expr)
 	if !ast.IsIdentifier(id) {
 		return false
 	}
