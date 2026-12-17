@@ -552,6 +552,9 @@ type extra_Checker struct {
   mu sync.Mutex
   tracer *checker.Tracer
 }
+func Checker_nodeLinks(v *checker.Checker) core.LinkStore[*ast.Node, checker.NodeLinks] {
+  return ((*extra_Checker)(unsafe.Pointer(v))).nodeLinks
+}
 func Checker_numberType(v *checker.Checker) *checker.Type {
   return ((*extra_Checker)(unsafe.Pointer(v))).numberType
 }
@@ -980,6 +983,14 @@ const NodeCheckFlagsInitializerIsUndefinedComputed = checker.NodeCheckFlagsIniti
 const NodeCheckFlagsNone = checker.NodeCheckFlagsNone
 const NodeCheckFlagsTypeChecked = checker.NodeCheckFlagsTypeChecked
 type NodeLinks = checker.NodeLinks
+type extra_NodeLinks struct {
+  flags checker.NodeCheckFlags
+  declarationRequiresScopeChange core.Tristate
+  hasReportedStatementInAmbientContext bool
+}
+func NodeLinks_flags(v *checker.NodeLinks) checker.NodeCheckFlags {
+  return ((*extra_NodeLinks)(unsafe.Pointer(v))).flags
+}
 type NonExistentPropertyKey = checker.NonExistentPropertyKey
 type ObjectFlags = checker.ObjectFlags
 const ObjectFlagsAnonymous = checker.ObjectFlagsAnonymous

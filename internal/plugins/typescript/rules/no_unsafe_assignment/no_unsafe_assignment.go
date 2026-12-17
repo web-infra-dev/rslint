@@ -980,7 +980,7 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 		}
 
 		checkParameterBindings := func(node *ast.Node) {
-			utils.CheckContextualParameterBindings(&ctx, node)
+			utils.CheckContextualParameterBindings(ctx.TypeChecker, node)
 		}
 
 		canSkipDeclarationInitializer := func(init *ast.Node, decl *ast.Node) bool {
@@ -1027,7 +1027,6 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 				checkAssignmentFull(expr.Left, expr.Right, node)
 			},
 
-			ast.KindMethodDeclaration:  checkParameterBindings,
 			ast.KindArrowFunction:      checkParameterBindings,
 			ast.KindFunctionExpression: checkParameterBindings,
 			// ESTree AssignmentPattern
@@ -1086,6 +1085,9 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 						}
 						init = assignment.Name()
 					} else if prop.Kind == ast.KindGetAccessor || prop.Kind == ast.KindSetAccessor || prop.Kind == ast.KindMethodDeclaration {
+						if ast.IsMethodDeclaration(prop) {
+							checkParameterBindings(prop)
+						}
 						// ESTree represents object accessors and methods as Property nodes
 						// whose value is the function expression itself.
 						init = prop

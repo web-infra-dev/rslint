@@ -347,11 +347,19 @@ var NoUnsafeReturnRule = rule.CreateRule(rule.Rule{
 		}
 
 		checkParameterBindings := func(node *ast.Node) {
-			utils.CheckContextualParameterBindings(&ctx, node)
+			utils.CheckContextualParameterBindings(ctx.TypeChecker, node)
 		}
 
 		return rule.RuleListeners{
-			ast.KindMethodDeclaration:  checkParameterBindings,
+			// Check the outer object before descending into its properties,
+			// even when its methods follow nested object initializers.
+			ast.KindObjectLiteralExpression: func(node *ast.Node) {
+				for _, prop := range node.Properties() {
+					if ast.IsMethodDeclaration(prop) {
+						checkParameterBindings(prop)
+					}
+				}
+			},
 			ast.KindFunctionExpression: checkParameterBindings,
 			ast.KindArrowFunction: func(node *ast.Node) {
 				checkParameterBindings(node)

@@ -73,8 +73,10 @@
     ],
     "TupleType": ["combinedFlags", "minLength"],
     "LiteralType": ["freshType", "regularType"],
+    "NodeLinks": ["flags"],
     "Signature": ["parameters", "declaration"],
     "Checker": [
+      "nodeLinks",
       "numberType",
       "booleanType",
       "globalRegExpType",

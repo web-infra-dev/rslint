@@ -2,6 +2,7 @@ package no_unsafe_return
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -1098,6 +1099,57 @@ export default [
 ] satisfies Array<(p: unknown) => Set<any> | RegExp>;
 `
 
+	returnDiags, assignDiags, _ := runCombinedUnsafeRules(t, code)
+	if len(returnDiags) != 2 {
+		t.Fatalf("expected 2 no-unsafe-return diagnostics, got %d: %#v", len(returnDiags), returnDiags)
+	}
+	for i, want := range []string{"values[x]", "return lookup[k];"} {
+		d := returnDiags[i]
+		if d.Message.Id != "unsafeReturn" || code[d.Range.Pos():d.Range.End()] != want {
+			t.Errorf("expected unsafe return on %q, got %#v", want, d)
+		}
+	}
+	if len(assignDiags) != 4 {
+		t.Fatalf("expected 4 no-unsafe-assignment diagnostics, got %d: %#v", len(assignDiags), assignDiags)
+	}
+	for i, d := range assignDiags {
+		if d.Message.Description != "Unsafe assignment of an `any` value." {
+			t.Errorf("diag[%d]: got %q, want %q", i, d.Message.Description, "Unsafe assignment of an `any` value.")
+		}
+	}
+}
+
+func TestNoUnsafeRulesNestedMethodChecks(t *testing.T) {
+	t.Parallel()
+
+	for _, order := range []struct{ name, prefix, suffix string }{
+		{"method first", "{ read(n = 0) { return 1; }, child: ", "}"},
+		{"method last", "{ child: ", ", read(n = 0) { return 1; } }"},
+	} {
+		t.Run(order.name, func(t *testing.T) {
+			t.Parallel()
+
+			typesAtDepth := func(depth int) int {
+				t.Helper()
+				code := "const o = " + strings.Repeat(order.prefix, depth) + "0" + strings.Repeat(order.suffix, depth) + ";"
+				returns, assignments, count := runCombinedUnsafeRules(t, code)
+				if len(returns)+len(assignments) != 0 {
+					t.Fatalf("unexpected diagnostics at depth %d: %v %v", depth, returns, assignments)
+				}
+				return count
+			}
+			// Each object check creates a fresh anonymous type. Compare increments
+			// to exclude the fixed cost of initializing the checker.
+			n8, n16, n32 := typesAtDepth(8), typesAtDepth(16), typesAtDepth(32)
+			if n32-n16 > 2*(n16-n8) {
+				t.Errorf("type creation grew faster than nesting depth: 8=%d, 16=%d, 32=%d", n8, n16, n32)
+			}
+		})
+	}
+}
+
+func runCombinedUnsafeRules(t *testing.T, code string) (returnDiags, assignDiags []rule.RuleDiagnostic, typeCount int) {
+	t.Helper()
 	root := fixtures.GetRootDir()
 	entryPath := tspath.ResolvePath(root.Dir, "combined_context_sensitive.ts")
 	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{entryPath: code})
@@ -1147,7 +1199,6 @@ export default [
 	if err != nil {
 		t.Fatalf("PrepareLintPlan: %v", err)
 	}
-	var assignDiags, returnDiags []rule.RuleDiagnostic
 	_, err = linter.RunLinter(linter.RunLinterOptions{
 		SingleThreaded: true,
 		LintPlan:       plan,
@@ -1166,21 +1217,5 @@ export default [
 	if err != nil {
 		t.Fatalf("RunLinter: %v", err)
 	}
-	if len(returnDiags) != 2 {
-		t.Fatalf("expected 2 no-unsafe-return diagnostics, got %d: %#v", len(returnDiags), returnDiags)
-	}
-	for i, want := range []string{"values[x]", "return lookup[k];"} {
-		d := returnDiags[i]
-		if d.Message.Id != "unsafeReturn" || code[d.Range.Pos():d.Range.End()] != want {
-			t.Errorf("expected unsafe return on %q, got %#v", want, d)
-		}
-	}
-	if len(assignDiags) != 4 {
-		t.Fatalf("expected 4 no-unsafe-assignment diagnostics, got %d: %#v", len(assignDiags), assignDiags)
-	}
-	for i, d := range assignDiags {
-		if d.Message.Description != "Unsafe assignment of an `any` value." {
-			t.Errorf("diag[%d]: got %q, want %q", i, d.Message.Description, "Unsafe assignment of an `any` value.")
-		}
-	}
+	return returnDiags, assignDiags, prog.TypeCount()
 }
