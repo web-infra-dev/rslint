@@ -107,7 +107,7 @@ var NoInvalidURLProtocolComparisonRule = rule.Rule{
 						return
 					}
 					ctor := utils.ESTreeRuntimeExpression(array.Expression())
-					if !ast.IsIdentifier(ctor) || ctor.Text() != "Set" {
+					if !ast.IsIdentifier(ctor) || ctor.Text() != "Set" || !unicornutil.IsGlobalReference(ctx, ctor) {
 						return
 					}
 					array = utils.SkipAssertionsAndParens(array.Arguments()[0])

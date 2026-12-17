@@ -30,6 +30,10 @@ The rule also checks switch labels, `indexOf`, `lastIndexOf`, and `new Set([...]
 
 This rule has no options.
 
+## Differences from upstream
+
+Unlike eslint-plugin-unicorn v81.0.2, this rule skips `new Set([...]).has(...)` when a local declaration, parameter, or import shadows `Set`. A custom collection can compare schemes without a trailing colon.
+
 ## References
 
 - [unicorn/no-invalid-url-protocol-comparison](https://github.com/sindresorhus/eslint-plugin-unicorn/blob/v81.0.2/docs/rules/no-invalid-url-protocol-comparison.md)

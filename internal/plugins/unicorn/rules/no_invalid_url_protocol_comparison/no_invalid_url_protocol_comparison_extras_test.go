@@ -12,6 +12,17 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
+func TestNoInvalidURLProtocolComparisonShadowedSet(t *testing.T) {
+	r := no_invalid_url_protocol_comparison.NoInvalidURLProtocolComparisonRule
+	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &r,
+		[]rule_tester.ValidTestCase{
+			{Code: `class Set { constructor(values) { this.values = values } has(p) { return this.values.includes(p.slice(0, -1)) } }
+new Set(["https"]).has(new URL("https://example.com").protocol)`, FileName: "file.js"},
+			{Code: `function check(Set, url: URL) { return new (Set)(["https"]).has(url.protocol) }`, FileName: "file.ts"},
+			{Code: `import Set from "./set"; new Set(["https"]).has(new URL(value).protocol)`, FileName: "file.js"},
+		}, nil)
+}
+
 func TestNoInvalidURLProtocolComparisonEditDemand(t *testing.T) {
 	r := no_invalid_url_protocol_comparison.NoInvalidURLProtocolComparisonRule
 	program, file, err := rule_tester.NewProgramHelper(fixtures.GetRootDir()).CreateTestProgram("const url = new URL('https://example.com'); url.protocol === 'https'", "edit-demand.js", "tsconfig.json")
