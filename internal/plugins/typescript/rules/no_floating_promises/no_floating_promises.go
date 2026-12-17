@@ -243,9 +243,7 @@ func (s *floatingPromisesState) probePrimitive(kind primitiveKind) bool {
 	// heritage clause; in normal programs this avoids getBaseTypes (and avoids
 	// clearing ObjectFlagsMembersResolved or resolving unused BigInt/Symbol libs).
 	var apparent *checker.Type
-	if sym := tc.GetGlobalSymbol(name, ast.SymbolFlagsType, nil); sym != nil &&
-		sym.Flags()&(ast.SymbolFlagsClass|ast.SymbolFlagsInterface) != 0 &&
-		typeutil.SymbolMayHaveBaseTypes(sym) {
+	if typeutil.SymbolMayHaveBaseTypes(tc.GetGlobalSymbol(name, ast.SymbolFlagsType, nil)) {
 		apparent = checker.Checker_getApparentType(tc, primType)
 		if apparent != nil && typeutil.IsPromiseLike(s.getProgram(), tc, apparent) {
 			return true
@@ -396,25 +394,14 @@ func (s *floatingPromisesState) isSignatureReturnGuaranteedSafe(t *checker.Type,
 				}
 			}
 		}
+		// Leave inheritance checks to the resolved return type. Walking bases
+		// here would also inspect overloads that the call never selects.
 		symbol := checker.Type_symbol(t)
-		mayHaveBaseTypes := symbol != nil &&
-			symbol.Flags()&(ast.SymbolFlagsClass|ast.SymbolFlagsInterface) != 0 &&
-			typeutil.SymbolMayHaveBaseTypes(symbol)
-		// Any class or extending interface (or non-tuple nameless object) that
-		// references type variables could instantiate its base to Promise, an
-		// array/tuple of Promises, or a thenable — e.g. `class Sub extends Base`
-		// or `interface Wrap<T extends object> extends Id<T>`. Non-extending
-		// generic interfaces (e.g. `Effect<A, E, R>`) have mayHaveBaseTypes == false
-		// and stay on the fast path.
-		if (!isTuple && symbol == nil || mayHaveBaseTypes) && checker.Checker_couldContainTypeVariables(s.ctx.TypeChecker)(t) {
+		if symbol != nil && (symbol.Name() == "Promise" || typeutil.SymbolMayHaveBaseTypes(symbol)) {
 			return false
 		}
-		if symbol != nil && (objFlags&checker.ObjectFlagsAnonymous == 0 || symbol.Flags()&ast.SymbolFlagsClass == 0) {
-			if symbol.Name() == "Promise" || mayHaveBaseTypes {
-				if typeutil.IsPromiseLike(s.getProgram(), s.ctx.TypeChecker, t) {
-					return false
-				}
-			}
+		if symbol == nil && !isTuple && checker.Checker_couldContainTypeVariables(s.ctx.TypeChecker)(t) {
+			return false
 		}
 		if s.opts.CheckThenables {
 			if objFlags&checker.ObjectFlagsAnonymous != 0 && checker.Checker_couldContainTypeVariables(s.ctx.TypeChecker)(t) {

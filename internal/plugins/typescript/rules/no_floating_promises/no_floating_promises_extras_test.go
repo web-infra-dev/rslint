@@ -11,6 +11,14 @@ import (
 )
 
 func TestNoFloatingPromisesExtras(t *testing.T) {
+	const overloads = `interface Shared {}
+interface Left extends Shared {}
+interface Right extends Shared {}
+interface Result extends Left, Right, Promise<void> {}
+declare function choose(x: number): void;
+declare function choose(x: string): Result;
+choose(1);
+`
 	safeCallOpts := map[string]interface{}{
 		"allowForKnownSafeCalls": []interface{}{
 			map[string]interface{}{"from": "file", "name": []interface{}{"safeCall", "safeArrayCall"}, "path": "file.ts"},
@@ -420,6 +428,14 @@ async function test<A extends Promise<number>[]>(
 				Errors: []rule_tester.InvalidTestCaseError{{
 					Line: 3, MessageId: "floatingVoid",
 					Suggestions: voidAwait("declare function dual(x: string): void;\ndeclare function dual(x: number): Promise<void>;\nvoid dual(1);", "declare function dual(x: string): void;\ndeclare function dual(x: number): Promise<void>;\nawait dual(1);"),
+				}},
+			},
+			// Only the string overload returns a Promise through its bases.
+			{
+				Code: overloads + "choose('task');",
+				Errors: []rule_tester.InvalidTestCaseError{{
+					Line: 8, MessageId: "floatingVoid",
+					Suggestions: voidAwait(overloads+"void choose('task');", overloads+"await choose('task');"),
 				}},
 			},
 			// super.asyncMethod() is not skipped like super().

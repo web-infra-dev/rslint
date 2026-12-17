@@ -192,6 +192,32 @@ function genericFn<T extends Function, U>(a: T, b: U) {
 	}
 }
 
+func TestBuiltinSymbolLikeSharedBases(t *testing.T) {
+	root, resolve, baseFS := fixtureRoot()
+	file := resolve("file.ts")
+	fs := hostfs.NewOverlayVFS(baseFS, map[string]string{file: `
+interface Shared {}
+interface Left extends Shared {}
+interface Right extends Shared {}
+interface Diamond extends Left, Right {}
+type Test = Diamond;
+`})
+	p, err := hostfs.CreateProgram(true, fs, root, "tsconfig.json", hostfs.CreateCompilerHost(root, fs))
+	assert.NilError(t, err)
+	c, done := p.GetTypeChecker(t.Context())
+	defer done()
+	typ := typeOfTestAlias(t, p, c, file)
+
+	// A miss explores both sides of the diamond, but only visits Shared once.
+	visits := 0
+	matched := matchesBuiltinType(c, typ, func(*checker.Type) builtinPredicateMatches {
+		visits++
+		return builtinPredicateMatches_Unknown
+	})
+	assert.Assert(t, !matched)
+	assert.Equal(t, visits, 4)
+}
+
 func TestSymbolMayHaveBaseTypes(t *testing.T) {
 	rootDir := fixtures.GetRootDir()
 	code := `
