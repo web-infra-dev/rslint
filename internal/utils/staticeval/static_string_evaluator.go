@@ -935,10 +935,10 @@ func (e *StaticStringEvaluator) ResolveContainerInitializer(node *ast.Node) (*as
 	return e.resolveContainerInitializer(node, node, nil, false)
 }
 
-// ResolveArgumentList checks a list just before the consumer unpacks it.
-// A bound argument is retained by its original call without being unpacked
-// or mutated there. All intervening calls still count as possible mutations.
-func (e *StaticStringEvaluator) ResolveArgumentList(node, call *ast.Node) (*ast.Node, bool) {
+// ResolveCallArgument checks a container when the callee uses it, after all
+// arguments have been evaluated. Binding captures the reference, so changes
+// between binding and invocation still count.
+func (e *StaticStringEvaluator) ResolveCallArgument(node, call *ast.Node) (*ast.Node, bool) {
 	point := call.Expression()
 	if args := call.Arguments(); len(args) != 0 {
 		point = args[len(args)-1]

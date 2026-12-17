@@ -74,17 +74,24 @@ Rslint leaves `Array()` unchanged. It also checks for replacements of helpers
 such as `Object.assign` and for overrides of array methods such as `push`
 before relying on their usual behavior.
 
-Getters and setters can also change the receiver on a plain read or write.
-After `Object.defineProperty(globalThis, "mode", descriptor)`, Rslint skips
-edits that depend on the global object unless it can identify a data
-descriptor such as `{value: 1}`. This can suppress an edit even when the
-program never accesses the property.
+Getters and setters can change other properties through `this`, even when
+inherited from `Object.prototype` or installed with `__defineGetter__` or
+`__defineSetter__`. In `Reflect.set(target, "install", fn, globalThis)`,
+a setter on `target` can replace `globalThis.Array`. Rslint withholds the
+fix for `Array()` unless it can rule out that dispatch. An unchanged plain
+object such as `{}` still allows the fix. Unknown property descriptors can
+suppress a fix even if the program never accesses the property.
 
 Replacing a `Date()` call can discard side effects. Rslint leaves
 `(count++, Date)()`, `globalThis[(obj.key, "Date")]()` and
 `globalThis[(+obj, "Date")]()` unchanged to preserve the increment,
 the getter and any implicit conversion. String literals and concatenations
 such as `globalThis["Da" + "te"]()` still qualify for a fix.
+
+The replacement `String(new Date())` also invokes instance conversion
+methods. Changing `Date.prototype.toString` or
+`Date.prototype[Symbol.toPrimitive]` can change the resulting string.
+Rslint keeps the diagnostic and skips both fixes and suggestions in that case.
 
 When many alias paths reach the same call, Rslint reports at most 64 matches
 per builtin at that location. Other calls have their own limit.

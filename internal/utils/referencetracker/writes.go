@@ -13,6 +13,7 @@ import (
 
 type writeTracker struct {
 	global     *Trace
+	prototype  *Trace
 	containers *staticeval.StaticStringEvaluator
 	members    map[member]memberUse
 	seen       map[writeBinding]bool
@@ -81,10 +82,27 @@ func (tracker *Tracker) TrackGlobalWrites(globalObject *Trace) {
 			}
 		}}
 	}
-	protect("Object", maps.Clone(methods), objectMutators)
+	// An inherited accessor runs with the object being read or written
+	// as its receiver. Installing one can affect any watched global.
+	prototype := &Trace{Write: globalObject.Write, Properties: map[string]*Trace{}}
+	tracker.writes.prototype = prototype
+	object := maps.Clone(methods)
+	object["prototype"] = prototype
+	protect("Object", object, objectMutators)
 	protect("Reflect", map[string]*Trace{"apply": method, "construct": method}, reflectMutators)
 	tracker.writes.global = &Trace{Properties: globals, Write: globalObject.Write}
 	tracker.trackGlobals(tracker.writes.global)
+	// A method installed on the receiver or its prototype can write
+	// through this. Calls and installations can arrive in either order.
+	for key, use := range tracker.writes.members {
+		if use&memberCalled == 0 {
+			continue
+		}
+		inherited := tracker.writes.members[member{prototype, key.name}]
+		if (use|inherited)&memberWritten != 0 {
+			key.receiver.Write()
+		}
+	}
 	if replaced && len(tracker.writes.mutations.calls) != 0 {
 		globalObject.Write()
 	}
@@ -99,6 +117,9 @@ func (tracker *Tracker) memberTrace(value *Trace, name string, known bool) *Trac
 	}
 	if !known {
 		return nil
+	}
+	if tracker.writes != nil && name == "__proto__" {
+		return tracker.writes.prototype
 	}
 	return value.Properties[name]
 }
@@ -141,10 +162,9 @@ const (
 	memberWritten
 )
 
-// A method installed on a receiver can modify any of its properties through
-// this. Calls and writes can be reached in either order through different aliases.
 func (tracker *Tracker) recordMember(value *Trace, name string, known bool, use memberUse) {
-	if !known {
+	// Object.prototype's legacy installers define accessors on this.
+	if !known || use == memberCalled && (name == "__defineGetter__" || name == "__defineSetter__") {
 		value.Write()
 		return
 	}
@@ -157,11 +177,7 @@ func (tracker *Tracker) recordMember(value *Trace, name string, known bool, use 
 		if writes.members == nil {
 			writes.members = make(map[member]memberUse)
 		}
-		key := member{value, name}
-		writes.members[key] |= use
-		if writes.members[key] == memberCalled|memberWritten {
-			value.Write()
-		}
+		writes.members[member{value, name}] |= use
 	}
 }
 
@@ -230,7 +246,7 @@ func (inv invocation) argument(index int) *ast.Node {
 func (tracker *Tracker) unpack(call, list *ast.Node) invocation {
 	actual := invocation{call: call}
 	if list != nil {
-		array, unchanged := tracker.writes.containers.ResolveArgumentList(list, call)
+		array, unchanged := tracker.writes.containers.ResolveCallArgument(list, call)
 		tracker.appendArray(&actual, list, array, unchanged)
 	}
 	return actual
@@ -318,7 +334,12 @@ func (tracker *Tracker) mutatorTrace(method string, returnsTarget bool) *Trace {
 		if len(inv.args) != 0 {
 			index.targets[inv.args[0]] = append(index.targets[inv.args[0]], m)
 			if method == "set" && len(inv.args) >= 4 {
-				index.targets[inv.args[3]] = append(index.targets[inv.args[3]], m)
+				// Reflect.set looks up the setter on the target but calls it
+				// with the receiver as this. Only a plain data target limits
+				// the effect on that receiver to the supplied key.
+				receiver := m
+				receiver.uncertain = !tracker.hasPlainSetTarget(inv)
+				index.targets[inv.args[3]] = append(index.targets[inv.args[3]], receiver)
 			}
 			staticeval.VisitBuiltinTransfers(method, inv.args, func(dest, value *ast.Node, copied bool) {
 				if !copied {
@@ -327,6 +348,19 @@ func (tracker *Tracker) mutatorTrace(method string, returnsTarget bool) *Trace {
 			})
 		}
 	})
+}
+
+func (tracker *Tracker) hasPlainSetTarget(inv invocation) bool {
+	target, unchanged := tracker.writes.containers.ResolveCallArgument(inv.args[0], inv.call)
+	if !unchanged || !ast.IsObjectLiteralExpression(target) {
+		return false
+	}
+	for _, property := range target.AsObjectLiteralExpression().Properties.Nodes {
+		if property.Kind == ast.KindSetAccessor || ast.IsPropertyAssignment(property) && ast.IsProtoSetter(property.Name()) {
+			return false
+		}
+	}
+	return true
 }
 
 type functionUse struct {

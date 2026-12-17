@@ -285,8 +285,7 @@ func collectBuiltinCalls(ctx rule.RuleContext) ([]builtinCallMatch, map[string]b
 	return matches, collectBuiltinWrites(ctx, matches)
 }
 
-// Edits depend on the builtins they use, even when a name never appears as
-// a direct reference in the source. The Date replacement also calls String.
+// Edits depend on the builtins they use, including implicit conversions.
 func collectBuiltinWrites(ctx rule.RuleContext, matches []builtinCallMatch) map[string]bool {
 	writes := make(map[string]bool)
 	global := &referencetracker.Trace{Write: func() { writes[allBuiltins] = true }}
@@ -300,8 +299,17 @@ func collectBuiltinWrites(ctx rule.RuleContext, matches []builtinCallMatch) map[
 	for _, match := range matches {
 		root, _, _ := strings.Cut(match.name, ".")
 		watch(root)
-		if root == "Date" {
-			watch("String")
+	}
+	if date := global.Properties["Date"]; date != nil {
+		// String(new Date()) invokes Date.prototype[Symbol.toPrimitive]
+		// and its ordinary string conversion. Symbol keys, like other
+		// unknown keys, invalidate the whole prototype.
+		watch("String")
+		method := &referencetracker.Trace{Write: date.Write}
+		date.Properties = map[string]*referencetracker.Trace{
+			"prototype": {Write: date.Write, Properties: map[string]*referencetracker.Trace{
+				"toString": method, "valueOf": method,
+			}},
 		}
 	}
 	referencetracker.New(ctx).TrackGlobalWrites(global)

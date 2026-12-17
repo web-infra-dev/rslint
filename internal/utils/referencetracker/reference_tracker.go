@@ -14,6 +14,8 @@ import (
 // Read mirrors eslint-utils' READ event, including member assignment targets
 // and destructuring elements. Callbacks own filtering and diagnostics.
 type Trace struct {
+	// For write tracking a non-nil map denotes a receiver. An empty map
+	// watches effects on the receiver without selecting individual keys.
 	Properties            map[string]*Trace
 	Read, Call, Construct func(*ast.Node)
 	// IgnoreCall excludes calls before they become ordered events.
@@ -21,6 +23,12 @@ type Trace struct {
 	// Write marks a possibly modified global or member. Unlike a diagnostic,
 	// this is idempotent and does not need replay on converging paths.
 	Write func()
+}
+
+// A read or a write to the binding itself is handled at the entry point.
+func (value *Trace) followsValue() bool {
+	return value != nil && (value.Call != nil || value.Construct != nil ||
+		len(value.Properties) != 0 || value.Write != nil && value.Properties != nil)
 }
 
 const maxSelectiveNameScans = 8
@@ -530,7 +538,7 @@ func (tracker *Tracker) TrackGlobal(name string, value *Trace) {
 // `window.setTimeout(...)`, `new Error(...)`, `String(x)`, or `x: Array<T>`.
 func traceCanIgnoreReference(ref *ast.Node, value *Trace) bool {
 	// An unlisted property can hold a method installed on this receiver.
-	if value.Read != nil || value.Write != nil && len(value.Properties) != 0 {
+	if value.Read != nil || value.Write != nil && value.Properties != nil {
 		return false
 	}
 	parent := ref.Parent
@@ -571,9 +579,7 @@ func traceCanIgnoreReference(ref *ast.Node, value *Trace) bool {
 // TrackExpression follows a known value from an expression. It does not emit
 // a Read for the seed itself; module adapters own those import/load events.
 func (tracker *Tracker) TrackExpression(node *ast.Node, value *Trace) {
-	// Read belongs to the entry point. Without child properties or invocation
-	// events, following this value and its aliases cannot produce more reports.
-	if node == nil || value == nil || (len(value.Properties) == 0 && value.Call == nil && value.Construct == nil) {
+	if node == nil || !value.followsValue() {
 		return
 	}
 	for node.Parent != nil && referenceValuePassesThrough(node, node.Parent) {
@@ -674,7 +680,7 @@ func (tracker *Tracker) TrackExpression(node *ast.Node, value *Trace) {
 // Import adapters may seed a declaration name through this same entry point.
 func (tracker *Tracker) TrackBinding(node *ast.Node, value *Trace) {
 	node = ast.SkipParentheses(node)
-	if node == nil || value == nil || (len(value.Properties) == 0 && value.Call == nil && value.Construct == nil) {
+	if node == nil || !value.followsValue() {
 		return
 	}
 	switch node.Kind {
