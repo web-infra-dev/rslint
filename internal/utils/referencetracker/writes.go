@@ -5,6 +5,7 @@ import (
 	"slices"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/collections"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
@@ -33,10 +34,12 @@ const (
 )
 
 type mutationIndex struct {
-	targets map[*ast.Node][]mutation
-	calls   map[*ast.Node]callUse
-	lists   map[*ast.Node]bool
-	stores  map[*ast.Node][]*ast.Node
+	targets        map[*ast.Node][]mutation
+	calls          map[*ast.Node]callUse
+	lists          collections.Set[*ast.Node]
+	stores         map[*ast.Node][]*ast.Node
+	prototypeCalls collections.Set[*ast.Node]
+	propertyKeys   collections.Set[*ast.Node]
 }
 
 func (index *mutationIndex) record(call *ast.Node, use callUse) {
@@ -84,14 +87,46 @@ func (tracker *Tracker) TrackGlobalWrites(globalObject *Trace) {
 	}
 	// An inherited accessor runs with the object being read or written
 	// as its receiver. Installing one can affect any watched global.
-	prototype := &Trace{Write: globalObject.Write, Properties: map[string]*Trace{}}
+	prototype := &Trace{Write: globalObject.Write}
 	tracker.writes.prototype = prototype
 	object := maps.Clone(methods)
 	object["prototype"] = prototype
 	protect("Object", object, objectMutators)
 	protect("Reflect", map[string]*Trace{"apply": method, "construct": method}, reflectMutators)
+
+	prototypes := tracker.linkPrototypes(globals)
+	// A lookup can return a watched prototype even without a tracked
+	// argument. Follow the result, so an unrelated property stays harmless.
+	trackPrototype := func(call *ast.Node) {
+		for _, proto := range prototypes {
+			tracker.TrackExpression(call, proto)
+		}
+	}
+	// The invocation index trusts only stable callees. Even a possible
+	// alias can return the prototype, regardless of the argument list.
+	getPrototypeOf := &Trace{
+		Write: changed,
+		Call: func(call *ast.Node) {
+			if !tracker.mutationIndex().prototypeCalls.Has(call) {
+				trackPrototype(call)
+			}
+		},
+	}
+	// Binding changes the arguments but preserves the return value.
+	invoke := &Trace{Write: changed, Call: getPrototypeOf.Call}
+	getPrototypeOf.Properties = map[string]*Trace{
+		"apply": invoke, "call": invoke,
+		"bind": {Write: changed, Call: func(call *ast.Node) {
+			tracker.TrackExpression(call, getPrototypeOf)
+		}},
+	}
+	globals["Object"].Properties["getPrototypeOf"] = getPrototypeOf
+	globals["Reflect"].Properties["getPrototypeOf"] = getPrototypeOf
 	tracker.writes.global = &Trace{Properties: globals, Write: globalObject.Write}
 	tracker.trackGlobals(tracker.writes.global)
+	for call := range tracker.writes.mutations.prototypeCalls.Keys() {
+		trackPrototype(call)
+	}
 	// A method installed on the receiver or its prototype can write
 	// through this. Calls and installations can arrive in either order.
 	for key, use := range tracker.writes.members {
@@ -108,6 +143,33 @@ func (tracker *Tracker) TrackGlobalWrites(globalObject *Trace) {
 	}
 }
 
+// Reuse the same traces around each constructor/prototype cycle, including
+// aliases obtained from instances. Keep the links local to the write pass.
+func (tracker *Tracker) linkPrototypes(globals map[string]*Trace) []*Trace {
+	var prototypes []*Trace
+	for name, root := range globals {
+		proto := root.Properties["prototype"]
+		if proto == nil {
+			continue
+		}
+		// Object is created by this pass. Other roots belong to the caller.
+		if proto != tracker.writes.prototype {
+			root = &Trace{Write: root.Write, Properties: maps.Clone(root.Properties)}
+			globals[name] = root
+			proto = &Trace{Write: proto.Write, Properties: maps.Clone(proto.Properties)}
+			root.Properties["prototype"] = proto
+		}
+		if proto.Properties == nil {
+			proto.Properties = make(map[string]*Trace)
+		}
+		proto.Properties["constructor"] = root
+		instance := &Trace{Properties: map[string]*Trace{"constructor": root, "__proto__": proto}}
+		root.Construct = func(call *ast.Node) { tracker.TrackExpression(call, instance) }
+		prototypes = append(prototypes, proto)
+	}
+	return prototypes
+}
+
 // Only the write pass treats host aliases as possible references back to
 // the global object. Keep them out of Properties so an unknown key follows
 // this receiver once, regardless of how many names can refer to it.
@@ -118,7 +180,7 @@ func (tracker *Tracker) memberTrace(value *Trace, name string, known bool) *Trac
 	if !known {
 		return nil
 	}
-	if tracker.writes != nil && name == "__proto__" {
+	if tracker.writes != nil && name == "__proto__" && value.Properties[name] == nil {
 		return tracker.writes.prototype
 	}
 	return value.Properties[name]
@@ -127,6 +189,46 @@ func (tracker *Tracker) memberTrace(value *Trace, name string, known bool) *Trac
 func isMemberWrite(member *ast.Node) bool {
 	outer := utils.OutermostTransparentExpression(member)
 	return utils.IsWriteReference(outer) || outer.Parent != nil && outer.Parent.Kind == ast.KindDeleteExpression
+}
+
+// OrdinaryToPrimitive can try both hooks, in hint-dependent order.
+func (tracker *Tracker) recordConversion(value *Trace) {
+	tracker.recordMember(value, "valueOf", true, memberCalled)
+	tracker.recordMember(value, "toString", true, memberCalled)
+}
+
+// ToPropertyKey and arithmetic can invoke user code without an explicit
+// method call. Boolean tests and strict comparisons do not coerce objects.
+func coercesReceiver(node, parent *ast.Node) bool {
+	switch parent.Kind {
+	case ast.KindComputedPropertyName, ast.KindPostfixUnaryExpression:
+		return true
+	case ast.KindElementAccessExpression:
+		return parent.AsElementAccessExpression().ArgumentExpression == node
+	case ast.KindTemplateSpan:
+		return parent.Parent.Parent.Kind != ast.KindTaggedTemplateExpression
+	case ast.KindPrefixUnaryExpression:
+		return parent.AsPrefixUnaryExpression().Operator != ast.KindExclamationToken
+	case ast.KindBinaryExpression:
+		binary := parent.AsBinaryExpression()
+		op := binary.OperatorToken.Kind
+		switch op {
+		case ast.KindEqualsEqualsEqualsToken, ast.KindExclamationEqualsEqualsToken, ast.KindInstanceOfKeyword:
+			return false
+		case ast.KindInKeyword:
+			return binary.Left == node
+		case ast.KindEqualsEqualsToken, ast.KindExclamationEqualsToken:
+			other := binary.Left
+			if other == node {
+				other = binary.Right
+			}
+			other = utils.SkipAssertionsAndParens(other)
+			return other.Kind != ast.KindNullKeyword && !ast.IsVoidExpression(other)
+		}
+		return ast.IsBitwiseOperatorOrHigher(op) ||
+			ast.IsCompoundAssignmentOperator(op) && !ast.IsLogicalOrCoalescingAssignmentOperator(op)
+	}
+	return false
 }
 
 // These expressions can hand the object to a consumer outside the local
@@ -186,7 +288,7 @@ type invocation struct {
 	call      *ast.Node
 	args      []*ast.Node
 	uncertain bool
-	expanded  map[*ast.Node]bool
+	expanded  collections.Set[*ast.Node]
 }
 
 type mutation struct {
@@ -224,15 +326,11 @@ func (tracker *Tracker) appendArray(inv *invocation, list, array *ast.Node, unch
 	}
 	// Repeated spreads can represent exponentially many positions. Their
 	// elements are already among the possible targets of this invocation.
-	if inv.expanded[array] {
+	if !inv.expanded.AddIfAbsent(array) {
 		inv.uncertain = true
 		return
 	}
-	if inv.expanded == nil {
-		inv.expanded = make(map[*ast.Node]bool)
-	}
-	inv.expanded[array] = true
-	tracker.writes.mutations.lists[list] = true
+	tracker.writes.mutations.lists.Add(list)
 	tracker.appendArguments(inv, array.AsArrayLiteralExpression().Elements.Nodes)
 }
 
@@ -270,11 +368,10 @@ func mutationTargets(ctx rule.RuleContext) mutationIndex {
 	writes.mutations = mutationIndex{
 		targets: make(map[*ast.Node][]mutation),
 		calls:   make(map[*ast.Node]callUse),
-		lists:   make(map[*ast.Node]bool),
 		stores:  make(map[*ast.Node][]*ast.Node),
 	}
 	var pending []indirectCall
-	queued := make(map[indirectCall]bool)
+	var queued collections.Set[indirectCall]
 	writes.callees = make(map[*ast.Node][]*functionUse)
 	writes.functions = make(map[*Trace]*functionUse)
 	adapter := func(index int) *Trace {
@@ -283,8 +380,7 @@ func mutationTargets(ctx rule.RuleContext) mutationIndex {
 				writes.mutations.record(inv.call, unknownCall)
 			} else if len(inv.args) != 0 {
 				next := indirectCall{callee: inv.args[0], call: inv.call, list: inv.argument(index)}
-				if !queued[next] {
-					queued[next] = true
+				if queued.AddIfAbsent(next) {
 					pending = append(pending, next)
 				}
 			}
@@ -300,6 +396,12 @@ func mutationTargets(ctx rule.RuleContext) mutationIndex {
 	for _, name := range reflectMutators {
 		reflect.Properties[name] = tracker.mutatorTrace(name, false)
 	}
+	getPrototypeOf := tracker.callable("getPrototypeOf", func(inv invocation) {
+		writes.mutations.prototypeCalls.Add(inv.call)
+		writes.mutations.record(inv.call, resolvedCall)
+	})
+	object.Properties["getPrototypeOf"] = getPrototypeOf
+	reflect.Properties["getPrototypeOf"] = getPrototypeOf
 	tracker.TrackGlobals(map[string]*Trace{"Object": object, "Reflect": reflect})
 	for len(pending) != 0 {
 		next := pending[0]
@@ -331,6 +433,14 @@ func (tracker *Tracker) mutatorTrace(method string, returnsTarget bool) *Trace {
 			return
 		}
 		index.record(inv.call, resolvedCall)
+		// These builtins apply ToPropertyKey to their second argument,
+		// even if the target is unrelated to any watched receiver.
+		switch method {
+		case "set", "deleteProperty", "defineProperty":
+			if key := inv.argument(1); key != nil {
+				index.propertyKeys.Add(key)
+			}
+		}
 		if len(inv.args) != 0 {
 			index.targets[inv.args[0]] = append(index.targets[inv.args[0]], m)
 			if method == "set" && len(inv.args) >= 4 {
@@ -465,6 +575,9 @@ func (tracker *Tracker) trackArgument(node *ast.Node, value *Trace) {
 		return
 	}
 	index := tracker.mutationIndex()
+	if index.propertyKeys.Has(node) {
+		tracker.recordConversion(value)
+	}
 	for _, m := range index.targets[node] {
 		if m.uncertain {
 			value.Write()
@@ -549,12 +662,12 @@ func (tracker *Tracker) checkUse(node *ast.Node, value *Trace, kind valueUse) {
 			return
 		}
 	case ast.KindArrayLiteralExpression:
-		if kind != containerUse || index.lists[node] {
+		if kind != containerUse || index.lists.Has(node) {
 			tracker.checkUse(parent, value, containerUse)
 			return
 		}
 	case ast.KindSpreadElement:
-		if index.lists[node] {
+		if index.lists.Has(node) {
 			tracker.checkUse(parent, value, receiverUse)
 			return
 		}
@@ -578,7 +691,7 @@ func (tracker *Tracker) checkUse(node *ast.Node, value *Trace, kind valueUse) {
 	case ast.KindCallExpression, ast.KindNewExpression:
 		switch index.calls[parent] {
 		case resolvedCall:
-			if kind == receiverUse || index.lists[node] {
+			if kind == receiverUse || index.lists.Has(node) {
 				return
 			}
 			// A list used as an ordinary source can expose its contents.
@@ -595,7 +708,7 @@ func (tracker *Tracker) checkUse(node *ast.Node, value *Trace, kind valueUse) {
 				return
 			}
 		case boundCall:
-			if kind != containerUse || index.lists[node] {
+			if kind != containerUse || index.lists.Has(node) {
 				tracker.checkUse(parent, value, boundUse)
 				return
 			}

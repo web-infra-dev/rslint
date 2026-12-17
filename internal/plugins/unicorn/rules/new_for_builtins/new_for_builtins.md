@@ -82,6 +82,11 @@ fix for `Array()` unless it can rule out that dispatch. An unchanged plain
 object such as `{}` still allows the fix. Unknown property descriptors can
 suppress a fix even if the program never accesses the property.
 
+Implicit conversions can also call a method with the global object as
+`this`. For example, `+globalThis` can invoke a replacement for
+`Object.prototype.valueOf`. Template substitutions and computed keys can
+invoke `toString` in the same way.
+
 Replacing a `Date()` call can discard side effects. Rslint leaves
 `(count++, Date)()`, `globalThis[(obj.key, "Date")]()` and
 `globalThis[(+obj, "Date")]()` unchanged to preserve the increment,
@@ -92,6 +97,12 @@ The replacement `String(new Date())` also invokes instance conversion
 methods. Changing `Date.prototype.toString` or
 `Date.prototype[Symbol.toPrimitive]` can change the resulting string.
 Rslint keeps the diagnostic and skips both fixes and suggestions in that case.
+
+Rslint follows prototype aliases such as `Date.prototype.constructor.prototype`
+and the results of `Object.getPrototypeOf` and `Reflect.getPrototypeOf`.
+When a lookup could return several prototypes, changing `toString` on the
+result can prevent a `Date()` fix even if the actual prototype is unrelated.
+Writing an unrelated property such as `extra` still allows the fix.
 
 When many alias paths reach the same call, Rslint reports at most 64 matches
 per builtin at that location. Other calls have their own limit.

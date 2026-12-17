@@ -14,8 +14,6 @@ import (
 // Read mirrors eslint-utils' READ event, including member assignment targets
 // and destructuring elements. Callbacks own filtering and diagnostics.
 type Trace struct {
-	// For write tracking a non-nil map denotes a receiver. An empty map
-	// watches effects on the receiver without selecting individual keys.
 	Properties            map[string]*Trace
 	Read, Call, Construct func(*ast.Node)
 	// IgnoreCall excludes calls before they become ordered events.
@@ -27,8 +25,7 @@ type Trace struct {
 
 // A read or a write to the binding itself is handled at the entry point.
 func (value *Trace) followsValue() bool {
-	return value != nil && (value.Call != nil || value.Construct != nil ||
-		len(value.Properties) != 0 || value.Write != nil && value.Properties != nil)
+	return value != nil && (value.Call != nil || value.Construct != nil || len(value.Properties) != 0)
 }
 
 const maxSelectiveNameScans = 8
@@ -538,7 +535,7 @@ func (tracker *Tracker) TrackGlobal(name string, value *Trace) {
 // `window.setTimeout(...)`, `new Error(...)`, `String(x)`, or `x: Array<T>`.
 func traceCanIgnoreReference(ref *ast.Node, value *Trace) bool {
 	// An unlisted property can hold a method installed on this receiver.
-	if value.Read != nil || value.Write != nil && value.Properties != nil {
+	if value.Read != nil || value.Write != nil && len(value.Properties) != 0 {
 		return false
 	}
 	parent := ref.Parent
@@ -591,6 +588,10 @@ func (tracker *Tracker) TrackExpression(node *ast.Node, value *Trace) {
 	parent := node.Parent
 	if parent == nil {
 		return
+	}
+
+	if tracker.writes != nil && value.Write != nil && coercesReceiver(node, parent) {
+		tracker.recordConversion(value)
 	}
 
 	if object, property := utils.MemberExpressionParts(parent); object == node {
