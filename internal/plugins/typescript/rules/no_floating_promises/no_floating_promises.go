@@ -347,12 +347,14 @@ func (s *floatingPromisesState) canSkipCallbackCall(calleeType *checker.Type) bo
 	tc := s.ctx.TypeChecker
 	sigs := tc.GetSignaturesOfType(calleeType, checker.SignatureKindCall)
 	for _, sig := range sigs {
+		// TypeScript can give a synthetic signature a placeholder `any`
+		// annotation unrelated to its actual return type.
 		decl := sig.Declaration()
-		if decl == nil {
+		if decl == nil || ast.NodeIsSynthesized(decl) {
 			return false
 		}
 		result := ast.GetTypeAnnotationNode(decl)
-		if result == nil {
+		if result == nil || ast.NodeIsSynthesized(result) {
 			return false
 		}
 		if ast.IsKeywordTypeNode(result) {

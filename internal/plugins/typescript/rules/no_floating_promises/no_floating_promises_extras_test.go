@@ -2,6 +2,7 @@ package no_floating_promises
 
 import (
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -17,6 +18,19 @@ import (
 )
 
 func TestNoFloatingPromisesExtras(t *testing.T) {
+	const decoratedField = `declare function wrap<T>(fn: (init: T) => T): (target: undefined, ctx: ClassFieldDecoratorContext) => T;
+
+class C {
+  @wrap((init) => {
+    if (init) {
+      const c = Object.assign(new C(), { run: init });
+      c.run(() => {});
+    }
+    return init;
+  })
+  x!: Promise<void> | (() => void);
+}
+`
 	const callbackOverloads = `declare function on(event: "sync", cb: () => void): void;
 declare function on(event: "async", cb: () => void): Promise<void>;
 `
@@ -439,6 +453,18 @@ async function test<A extends Promise<number>[]>(
 				Errors: []rule_tester.InvalidTestCaseError{{
 					Line: 2, MessageId: "floatingVoid",
 					Suggestions: voidAwait("declare function id<T>(x: T): T;\nvoid id(Promise.resolve(1));", "declare function id<T>(x: T): T;\nawait id(Promise.resolve(1));"),
+				}},
+			},
+			// The standard field decorator's initializer has a synthetic signature.
+			{
+				Code:     decoratedField,
+				TSConfig: "tsconfig.strict-null-checks-only.json",
+				Errors: []rule_tester.InvalidTestCaseError{{
+					Line: 7, MessageId: "floatingVoid",
+					Suggestions: voidAwait(
+						strings.Replace(decoratedField, "c.run", "void c.run", 1),
+						strings.Replace(decoratedField, "c.run", "await c.run", 1),
+					),
 				}},
 			},
 			// Overloaded call selecting a Promise-returning overload.
