@@ -183,8 +183,8 @@ func TestGlobalReceiverIdentity(t *testing.T) {
 }
 
 func TestPrototypeThroughCyclicContainer(t *testing.T) {
-	// Each computed access could read either a nested container or
-	// the instance. The aliases leading to its prototype converge.
+	// Repeated computed accesses can reach the same prototype through
+	// many paths. Only the final write and invocation matter.
 	ctx := trackerContext("let box = [{}]; box = [box]; box" + strings.Repeat("[key]", 32) +
 		".constructor.prototype.install = fn; globalThis.install();")
 	writes := 0

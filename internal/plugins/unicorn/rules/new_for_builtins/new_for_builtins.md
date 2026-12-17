@@ -98,16 +98,18 @@ methods. Changing `Date.prototype.toString` or
 `Date.prototype[Symbol.toPrimitive]` can change the resulting string.
 Rslint keeps the diagnostic and skips both fixes and suggestions in that case.
 
-Rslint follows prototype aliases through `constructor.prototype`, `__proto__`,
-`Object.getPrototypeOf` and `Reflect.getPrototypeOf`. This includes object
-literals, instances of bound constructors and instances read from containers.
-For example, after `const [d] = [new Date(0)]`, assigning to
-`d.constructor.prototype.toString` prevents a fix for `Date()`.
+Rslint checks where code reads a constructor or prototype and follows writes
+through that reference. For example, assigning to
+`list.at(0).constructor.prototype.toString` can change how a new Date converts
+to a string. The same check applies to values from loops, callbacks and nested
+containers. It covers destructuring, `__proto__`, `Object.getPrototypeOf`,
+`Reflect.getPrototypeOf` and `Reflect.get`.
 
-A computed key can select any of these links. A container can also hold
-several kinds of objects. When the prototype is uncertain, changing
-`toString` can prevent a `Date()` fix even if the actual prototype is
-unrelated. Writing an unrelated property such as `extra` still allows the fix.
+When the receiver is unknown, the rule can skip a `Date()` fix even if the
+prototype belongs to another class. Using a lookup function as a callback,
+as in `items.map(Object.getPrototypeOf)`, can also prevent edits when
+Rslint cannot track the returned prototypes. Reading `rows[i]` or writing
+an unrelated property such as `extra` still allows a fix.
 
 When many alias paths reach the same call, Rslint reports at most 64 matches
 per builtin at that location. Other calls have their own limit.
