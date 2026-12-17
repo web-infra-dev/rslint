@@ -134,6 +134,9 @@ func TestPreferGlobalNumberConstantsStableReferences(t *testing.T) {
 		{"var N = Number; N.NaN;", "var N = Number; NaN;"},
 		{"var N = Number; function read() { return N.NaN; } read();", "var N = Number; function read() { return NaN; } read();"},
 		{"function read() { return N.NaN; } var N = Number; read();", "function read() { return NaN; } var N = Number; read();"},
+		{`function read() { return(N)["NaN"]in obj; } const N = Number; read();`, `function read() { return NaN in obj; } const N = Number; read();`},
+		{`let i = 0; const N = globalThis[(i++, "Number")]; N.NaN;`, `let i = 0; const N = globalThis[(i++, "Number")]; NaN;`},
+		{`const g = globalThis; g.mode = 1; g.Number.NaN;`, `const g = globalThis; g.mode = 1; NaN;`},
 		{"const N = Number; const M = N; M.NaN;", "const N = Number; const M = N; NaN;"},
 		{"const {Number: N} = globalThis; N.NaN;", "const {Number: N} = globalThis; NaN;"},
 		{"const g = globalThis; const {Number: N} = g; N.NaN;", "const g = globalThis; const {Number: N} = g; NaN;"},
@@ -151,6 +154,13 @@ func TestPreferGlobalNumberConstantsStableReferences(t *testing.T) {
 		"function read() { return N.NaN; } var N = Number; [0].map(read);",
 		"const read = () => N.NaN; var N = Number; [0].map(read);",
 		"const N = Number; function read() { return N.NaN; } [0].map(read);",
+		`let count = 0; function read() { return N[(count++, "NaN")]; } const N = Number; read();`,
+		`let count = 0; globalThis[(count++, "Number")].NaN;`,
+		`let key; Number["Na" + (key = "N")];`,
+		`Number[(missing, "NaN")];`,
+		`function read() { return g.Number.NaN; } const g = globalThis; g.Number = {NaN: 42}; read();`,
+		`Object.assign(globalThis, {Number: {NaN: 42}}); Number.NaN;`,
+		`const g = globalThis; patch(g); g.Number.NaN;`,
 	} {
 		invalid = append(invalid, rule_tester.InvalidTestCase{
 			Code: code, FileName: "case.js", Output: []string{},
@@ -165,8 +175,12 @@ func TestPreferGlobalNumberConstantsStableReferences(t *testing.T) {
 }
 
 func TestPreferGlobalNumberConstantsArtifactsFollowDemand(t *testing.T) {
-	for _, testCase := range []struct{ source, output string }{{source: "const foo = Number.NaN;", output: "const foo = NaN;"},
-		{source: "const foo = Number.NEGATIVE_INFINITY;", output: "const foo = Number.NEGATIVE_INFINITY;"}} {
+	for _, testCase := range []struct{ source, output string }{
+		{source: "const foo = Number.NaN;", output: "const foo = NaN;"},
+		{source: "function read() { return(N).POSITIVE_INFINITY; } const N = Number; read();", output: "function read() { return Infinity; } const N = Number; read();"},
+		{source: "globalThis.Number = obj; Number.NaN;", output: "globalThis.Number = obj; Number.NaN;"},
+		{source: "const foo = Number.NEGATIVE_INFINITY;", output: "const foo = Number.NEGATIVE_INFINITY;"},
+	} {
 		t.Run(testCase.source, func(t *testing.T) {
 			program, sourceFile, err := rule_tester.NewProgramHelper(fixtures.GetRootDir()).CreateTestProgram(testCase.source, "edit-demand.js", "tsconfig.json")
 			if err != nil {

@@ -97,34 +97,6 @@ func getUseStrictDirectives(statements []*ast.Node) []*ast.Node {
 	return directives
 }
 
-// isSimpleParameter is true when the parameter is a plain identifier with no
-// default value, no rest, no destructuring, and no type annotation-only
-// binding patterns. Matches ESLint's `node.type === "Identifier"` check on
-// ESTree parameters.
-func isSimpleParameter(param *ast.Node) bool {
-	if param == nil || param.Kind != ast.KindParameter {
-		return false
-	}
-	p := param.AsParameterDeclaration()
-	if p == nil {
-		return false
-	}
-	if p.DotDotDotToken != nil || p.Initializer != nil {
-		return false
-	}
-	name := p.Name()
-	return name != nil && name.Kind == ast.KindIdentifier
-}
-
-func isSimpleParameterList(params []*ast.Node) bool {
-	for _, p := range params {
-		if !isSimpleParameter(p) {
-			return false
-		}
-	}
-	return true
-}
-
 // getFunctionBodyStatements returns the statements of a function's block
 // body, or nil for arrow functions with expression bodies (no directive
 // prologue is possible).
@@ -194,7 +166,7 @@ func buildSimpleListeners(ctx rule.RuleContext, m strictMode) rule.RuleListeners
 		if len(directives) == 0 {
 			return
 		}
-		if isSimpleParameterList(node.Parameters()) {
+		if utils.IsSimpleParameterList(node.Parameters()) {
 			msgId := m.messageId()
 			reportDirectives(ctx, directives, msgId, shouldFix(msgId))
 			return
@@ -277,7 +249,7 @@ func buildFunctionModeListeners(ctx rule.RuleContext) rule.RuleListeners {
 		isParentGlobal := len(scopes) == 0 && !isInClass
 		isParentStrict := len(scopes) > 0 && scopes[len(scopes)-1]
 		isStrict := len(directives) > 0
-		simpleParams := isSimpleParameterList(node.Parameters())
+		simpleParams := utils.IsSimpleParameterList(node.Parameters())
 
 		if isStrict {
 			first := directives[0]

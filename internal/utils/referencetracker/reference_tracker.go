@@ -706,7 +706,11 @@ func (tracker *Tracker) TrackExpression(node *ast.Node, value *Trace) {
 // TrackBinding follows a known value assigned to an identifier or pattern.
 // Import adapters may seed a declaration name through this same entry point.
 func (tracker *Tracker) TrackBinding(node *ast.Node, value *Trace) {
-	node = ast.SkipParentheses(node)
+	if tracker.writes != nil {
+		node = utils.SkipAssertionsAndParens(node)
+	} else {
+		node = ast.SkipParentheses(node)
+	}
 	if node == nil || !value.followsValue() {
 		return
 	}
@@ -765,7 +769,14 @@ func (tracker *Tracker) trackIdentifier(identifier *ast.Node, value *Trace) {
 }
 
 func (tracker *Tracker) resolveVariableKey(identifier *ast.Node, meaning ast.SymbolFlags) variableKey {
-	symbol := tracker.ctx.Refs.ResolveInFileWithMeaning(identifier, meaning)
+	// Writes affect the runtime binding. Type parameters and erased
+	// namespaces can shadow an ESLint variable without intercepting a write.
+	var symbol *ast.Symbol
+	if tracker.writes != nil {
+		symbol = tracker.ctx.Refs.ResolveInFile(identifier)
+	} else {
+		symbol = tracker.ctx.Refs.ResolveInFileWithMeaning(identifier, meaning)
+	}
 	name := identifier.AsIdentifier().Text
 	// A type-only namespace can merge with the local proxy for an
 	// exported variable. Its reads are indexed under the exported value.
@@ -784,6 +795,10 @@ func (tracker *Tracker) resolveVariableKey(identifier *ast.Node, meaning ast.Sym
 				return variableKey{owner: fn, name: name}
 			}
 		}
+	}
+	// A write without a local binding can escape through a global property.
+	if tracker.writes != nil {
+		return variableKey{symbol: symbol}
 	}
 	if tracker.names != nil {
 		tracker.names.ensureModuleDecls()
@@ -857,12 +872,15 @@ func (tracker *Tracker) replacementScope(identifier *ast.Node, key variableKey, 
 	return stmt
 }
 
-// CanRemoveRead checks whether dropping a tracked alias read can suppress
-// a temporal dead zone error. Edits that retain the read need no such check.
+// CanRemoveRead checks the keys and binding read that an edit would erase.
+// A key may have a known value and still run code, as in (count++, "NaN").
 func (tracker *Tracker) CanRemoveRead(expr *ast.Node) bool {
 	const wrappers = ast.OEKParentheses | ast.OEKAssertions | ast.OEKExpressionsWithTypeArguments
 	ref := ast.SkipOuterExpressions(expr, wrappers)
 	for ast.IsAccessExpression(ref) {
+		if ast.IsElementAccessExpression(ref) && !isLiteralStringKey(ref.AsElementAccessExpression().ArgumentExpression) {
+			return false
+		}
 		ref = ast.SkipOuterExpressions(ref.Expression(), wrappers)
 	}
 	if !ast.IsIdentifier(ref) {
@@ -871,6 +889,16 @@ func (tracker *Tracker) CanRemoveRead(expr *ast.Node) bool {
 	symbol := tracker.resolveVariableKey(ref, bindingResolutionMeaning).symbol
 	return symbol == nil || symbol.ValueDeclaration() != nil &&
 		tracker.initializedAt(ast.GetRootDeclaration(symbol.ValueDeclaration()), ref)
+}
+
+// Even unary + or template interpolation can invoke user-defined conversions.
+func isLiteralStringKey(key *ast.Node) bool {
+	key = utils.SkipAssertionsAndParens(key)
+	if utils.IsPlusBinaryExpression(key) {
+		binary := key.AsBinaryExpression()
+		return isLiteralStringKey(binary.Left) && isLiteralStringKey(binary.Right)
+	}
+	return ast.IsStringLiteralLike(key)
 }
 
 // A function declaration can precede its first call or follow it. Only

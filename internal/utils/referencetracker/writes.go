@@ -292,6 +292,22 @@ func (tracker *Tracker) isScriptProperty(symbol *ast.Symbol) bool {
 		tracker.ctx.IsGlobalScopeBinding(symbol, symbol.Name())
 }
 
+// In a non-strict function with simple parameters, assigning to a parameter
+// can also expose the value through arguments[index].
+func (tracker *Tracker) isMappedParameter(symbol *ast.Symbol) bool {
+	if symbol == nil {
+		return false
+	}
+	decl := symbol.ValueDeclaration()
+	if decl == nil || !ast.IsParameterDeclaration(decl) {
+		return false
+	}
+	fn := decl.Parent
+	return !ast.IsArrowFunction(fn) &&
+		!utils.IsInStrictModeWithSourceType(decl, tracker.ctx.SourceFile, tracker.ctx.LanguageOptions.EffectiveSourceType()) &&
+		utils.IsSimpleParameterList(fn.Parameters())
+}
+
 // Top-level this in a script is global even under "use strict". Arrows
 // inherit their surrounding receiver. An unbound call to a non-strict
 // function also supplies the global object, even for a detached method.
@@ -965,13 +981,12 @@ type writeBinding struct {
 // Follow each binding once per use. A local may hold both the object itself
 // and a container or function that carries a reference to it.
 func (tracker *Tracker) followBinding(key variableKey, identifier *ast.Node, value *Trace, kind valueUse) {
-	// A with setter can receive the value, its container or a bound
-	// function. This depends on the assignment site, even for a seen binding.
-	if value.Write != nil && utils.CrossesWithScope(identifier, key.symbol) {
-		value.Write()
-		return
-	}
-	if key == (variableKey{}) {
+	// An unresolved assignment can create or update a global property.
+	// A with setter can receive the value even for a previously seen binding.
+	if key == (variableKey{}) || utils.CrossesWithScope(identifier, key.symbol) {
+		if value.Write != nil {
+			value.Write()
+		}
 		return
 	}
 	binding := writeBinding{key, value, kind}
@@ -979,9 +994,9 @@ func (tracker *Tracker) followBinding(key variableKey, identifier *ast.Node, val
 		return
 	}
 	tracker.writes.seen[binding] = true
-	// Storing a tracked value in a global property exposes it through
-	// property reads that are absent from the binding's reference list.
-	if value.Write != nil && tracker.isScriptProperty(key.symbol) {
+	// Property reads through the global object or arguments are absent
+	// from the binding's reference list.
+	if value.Write != nil && (tracker.isScriptProperty(key.symbol) || tracker.isMappedParameter(key.symbol)) {
 		value.Write()
 		return
 	}

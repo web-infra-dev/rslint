@@ -447,12 +447,6 @@ func (r *builtinReporter) canReplace(node *ast.Node, name string) bool {
 	if name != "Date" {
 		return true
 	}
-	// The Date edit replaces the whole callee with String(new Date()).
-	// A computed key can evaluate to "Date" and still have side effects.
-	callee := ast.SkipOuterExpressions(node.Expression(), ast.OEKParentheses|ast.OEKAssertions|ast.OEKExpressionsWithTypeArguments)
-	if ast.IsElementAccessExpression(callee) && !isLiteralStringKey(callee.AsElementAccessExpression().ArgumentExpression) {
-		return false
-	}
 	const value = ast.SymbolFlagsValue | ast.SymbolFlagsAlias
 	return !r.writes["String"] && r.ctx.Refs.IsGlobalNameReference(node, "Date", value) &&
 		r.ctx.Refs.IsGlobalNameReference(node, "String", value)
@@ -487,18 +481,6 @@ func (r *builtinReporter) canConstructRegExp(args []*ast.Node) bool {
 	}
 	pattern, known := r.regExpValues.EvalValue(args[0])
 	return known && staticeval.IsPrimitiveStaticValue(pattern)
-}
-
-// A folded value alone does not prove that evaluating a key is harmless.
-// Even unary + or template interpolation may invoke user-defined conversions.
-func isLiteralStringKey(key *ast.Node) bool {
-	key = utils.SkipAssertionsAndParens(key)
-	if ast.IsBinaryExpression(key) {
-		binary := key.AsBinaryExpression()
-		return binary.OperatorToken.Kind == ast.KindPlusToken &&
-			isLiteralStringKey(binary.Left) && isLiteralStringKey(binary.Right)
-	}
-	return ast.IsStringLiteralLike(key)
 }
 
 func (r *builtinReporter) report(match builtinCallMatch) {

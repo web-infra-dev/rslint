@@ -48,6 +48,14 @@ such as `var N = Number; function read() { return N.NaN; } items.map(read);`.
 It skips the fix when it cannot establish when the callback runs or when a
 `with` object could supply a different value.
 
+Rslint also checks whether the file can replace `globalThis.Number`, including
+through an alias or a call such as `Object.assign(globalThis, {Number: other})`.
+If so, the rule keeps the diagnostic and skips the fix.
+
+For computed keys, Rslint can remove string literals and their concatenations,
+such as `Number["Na" + "N"]`. It leaves `Number[(count++, "NaN")]` unchanged
+because replacing the access would also remove the increment.
+
 ## Original Documentation
 
 - [eslint-plugin-unicorn: prefer-global-number-constants](https://github.com/sindresorhus/eslint-plugin-unicorn/blob/v75.0.0/docs/rules/prefer-global-number-constants.md)

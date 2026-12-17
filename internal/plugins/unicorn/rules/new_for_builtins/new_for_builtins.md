@@ -57,6 +57,12 @@ when `g` refers to the global object and withholds the edit. A script-level
 assigning to `g.make` changes what `make()` calls. A top-level `let` binding,
 a function-local variable or a declaration in an ES module stays separate.
 
+An assignment to an undeclared name can also expose the global object. In a
+non-strict script, `leaked = globalThis` lets `leaked.Array = fn` replace
+`Array`. A non-strict function with a simple parameter list can also expose
+an assignment to its first parameter through `arguments[0]`. Rslint skips
+edits that depend on these references.
+
 In a `with` statement, a property can shadow a global name or its alias.
 For example, in `with (obj) { g.Array(1); }`, `g` could refer to `obj.g`.
 Rslint keeps the diagnostic and skips edits that depend on this lookup.

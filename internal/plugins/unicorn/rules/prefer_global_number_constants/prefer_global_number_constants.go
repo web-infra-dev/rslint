@@ -26,11 +26,20 @@ func walkNumberConstants(tracker *referencetracker.Tracker, visit func(*ast.Node
 	tracker.TrackGlobals(map[string]*referencetracker.Trace{"Number": {Properties: properties}})
 }
 
-// Only a fix removes the receiver. Check the entire alias path, since even
-// an initialized local can have captured an earlier var binding as undefined.
+// An initialized alias can still read a replacement for globalThis.Number.
+// Only edits need the write check and the full initialization path.
 func replaceableReads(ctx rule.RuleContext) map[*ast.Node]bool {
-	tracker := referencetracker.NewForReplacement(ctx)
 	reads := make(map[*ast.Node]bool)
+	written := false
+	invalidate := func() { written = true }
+	referencetracker.New(ctx).TrackGlobalWrites(&referencetracker.Trace{
+		Write:      invalidate,
+		Properties: map[string]*referencetracker.Trace{"Number": {Write: invalidate}},
+	})
+	if written {
+		return reads
+	}
+	tracker := referencetracker.NewForReplacement(ctx)
 	walkNumberConstants(tracker, func(node *ast.Node, _ numberConstant) {
 		if ast.IsAccessExpression(node) && tracker.CanRemoveRead(node) {
 			reads[node] = true
@@ -69,7 +78,8 @@ var PreferGlobalNumberConstantsRule = rule.Rule{
 					if !replaceable[node] {
 						return nil
 					}
-					return []rule.RuleFix{rule.RuleFixReplace(ctx.SourceFile, node, constant.replacement)}
+					replacement := utils.SafeReplacementText(ctx.SourceFile, node, constant.replacement)
+					return []rule.RuleFix{rule.RuleFixReplace(ctx.SourceFile, node, replacement)}
 				})
 			})
 		}}
