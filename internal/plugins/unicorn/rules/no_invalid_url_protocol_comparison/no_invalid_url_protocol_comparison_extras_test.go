@@ -1,0 +1,38 @@
+package no_invalid_url_protocol_comparison_test
+
+import (
+	"testing"
+
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
+	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/no_invalid_url_protocol_comparison"
+	lintprogram "github.com/web-infra-dev/rslint/internal/program"
+	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule_tester"
+)
+
+func TestNoInvalidURLProtocolComparisonEditDemand(t *testing.T) {
+	r := no_invalid_url_protocol_comparison.NoInvalidURLProtocolComparisonRule
+	program, file, err := rule_tester.NewProgramHelper(fixtures.GetRootDir()).CreateTestProgram("const url = new URL('https://example.com'); url.protocol === 'https'", "edit-demand.js", "tsconfig.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, demand := range []rule.EditDemand{rule.EditDemandNone, rule.EditDemandAutofix, rule.EditDemandSuggestion, rule.EditDemandAll} {
+		var diagnostics []rule.RuleDiagnostic
+		linter.LintSingleFile(linter.LintSingleFileOptions{
+			Program: lintprogram.NewFromCompiler(program), File: file.FileName().AsString(),
+			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+				return []rule.ConfiguredRule{{Name: r.Name, Severity: rule.SeverityError, Run: func(ctx rule.RuleContext) rule.RuleListeners { return r.Run(ctx, nil) }}}
+			},
+			Consumer: rule.DiagnosticConsumer{Demand: demand, Report: func(d rule.RuleDiagnostic) { diagnostics = append(diagnostics, d) }},
+		})
+		if len(diagnostics) != 1 {
+			t.Fatalf("demand %d: got %d diagnostics, want one", demand, len(diagnostics))
+		}
+		wantFix := demand == rule.EditDemandAutofix || demand == rule.EditDemandAll
+		if (len(diagnostics[0].Fixes()) > 0) != wantFix || diagnostics[0].Suggestions != nil {
+			t.Errorf("unexpected edits for demand %d: %+v", demand, diagnostics[0])
+		}
+	}
+}
