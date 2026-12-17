@@ -72,20 +72,15 @@ var StrictVoidReturnRule = rule.CreateRule(rule.Rule{
 		}
 
 		isVoidReturningFunctionType := func(t *checker.Type) bool {
-			var returnTypes []*checker.Type
+			hasReturn, allVoid := false, true
 			for _, sig := range utils.CollectAllCallSignatures(ctx.TypeChecker, t) {
-				ret := checker.Checker_getReturnTypeOfSignature(ctx.TypeChecker, sig)
-				returnTypes = append(returnTypes, utils.UnionTypeParts(ret)...)
-			}
-			if len(returnTypes) == 0 {
-				return false
-			}
-			for _, rt := range returnTypes {
-				if !isVoid(rt) {
-					return false
+				ret := ctx.TypeChecker.GetReturnTypeOfSignature(sig)
+				for _, part := range utils.UnionTypeParts(ret) {
+					hasReturn = true
+					allVoid = allVoid && isVoid(part)
 				}
 			}
-			return true
+			return hasReturn && allVoid
 		}
 
 		// walkStatements yields every non-block, non-control-flow statement in a
@@ -130,8 +125,6 @@ var StrictVoidReturnRule = rule.CreateRule(rule.Rule{
 			}
 		}
 
-		var parameters utils.ContextualParameters
-
 		// reportIfNonVoidFunction reports the appropriate diagnostic on funcNode
 		// when its actual return type isn't void/never/undefined (or any, when
 		// allowReturnAny is on). Mirrors upstream's switch but extends "function
@@ -140,15 +133,13 @@ var StrictVoidReturnRule = rule.CreateRule(rule.Rule{
 		// via MethodDefinition.value, while tsgo represents the method as the
 		// function-like itself.
 		reportIfNonVoidFunction := func(funcNode *ast.Node) {
-			// A returned function can be the first use of a callback parameter,
-			// in either a concise body or a return statement.
-			parameters.Resolve(ctx.TypeChecker)
 			// tsgo preserves ParenthesizedExpression nodes that ESTree flattens.
 			// Strip parens so the IsArrowFunction / IsFunctionExpression branch
 			// detection (and downstream report-on-body / -head logic) sees the
 			// real function-like node — e.g. `((() => 1))` must report at `1`,
 			// not at the outer `(`.
 			funcNode = ast.SkipParentheses(funcNode)
+			utils.ResolveContextualParameters(&ctx, funcNode)
 			actualType := checker.Checker_getApparentType(ctx.TypeChecker, ctx.TypeChecker.GetTypeAtLocation(funcNode))
 
 			sigs := utils.CollectAllCallSignatures(ctx.TypeChecker, actualType)
@@ -242,22 +233,23 @@ var StrictVoidReturnRule = rule.CreateRule(rule.Rule{
 		}
 
 		// checkFunctionCallNode mirrors upstream's overload-aware argument check.
-		// We iterate every call/construct signature on the callee, build the union
-		// of expected return types per argument index, then decide per-argument
-		// whether the slot is void-only (after collapsing nullish/any/type-params
-		// down to void).
+		// Inspect every signature in order, retaining only the facts needed
+		// to decide if each argument is expected to return void.
 		checkFunctionCallNode := func(callNode *ast.Node) {
 			calleeExpr := callNode.Expression()
 			funcType := ctx.TypeChecker.GetTypeAtLocation(calleeExpr)
 
-			isCall := ast.IsCallExpression(callNode)
+			getSignatures := utils.GetCallSignatures
+			if ast.IsNewExpression(callNode) {
+				getSignatures = utils.GetConstructSignatures
+			}
 			var allSignatures []*checker.Signature
-			for _, t := range utils.UnionTypeParts(funcType) {
-				if isCall {
-					allSignatures = append(allSignatures, utils.GetCallSignatures(ctx.TypeChecker, t)...)
-				} else {
-					allSignatures = append(allSignatures, utils.GetConstructSignatures(ctx.TypeChecker, t)...)
+			if utils.IsUnionType(funcType) {
+				for _, t := range utils.UnionTypeParts(funcType) {
+					allSignatures = append(allSignatures, getSignatures(ctx.TypeChecker, t)...)
 				}
+			} else {
+				allSignatures = getSignatures(ctx.TypeChecker, funcType)
 			}
 
 			args := callNode.Arguments()
@@ -268,12 +260,9 @@ var StrictVoidReturnRule = rule.CreateRule(rule.Rule{
 					continue
 				}
 
-				// Collect every signature's argIdx-th param call-signature return
-				// type so we can detect `(() => void) | (() => any)`-style overloads
-				// where contextual type alone would mislead us. Upstream notes that
-				// `checker.getResolvedSignature` can't be used here because it
-				// prefers an early `() => void` over a later `() => Promise<void>`.
-				var argExpectedReturnTypes []*checker.Type
+				// A resolved signature can prefer an early () => void overload
+				// over a later () => Promise<void>. Check every alternative.
+				hasVoid, allRestNullishOrAny, allSignaturesReturnVoid := false, true, true
 				for _, sig := range allSignatures {
 					params := checker.Signature_parameters(sig)
 					if argIdx >= len(params) {
@@ -281,17 +270,16 @@ var StrictVoidReturnRule = rule.CreateRule(rule.Rule{
 					}
 					paramType := ctx.TypeChecker.GetTypeOfSymbolAtLocation(params[argIdx], calleeExpr)
 					for _, ps := range utils.CollectAllCallSignatures(ctx.TypeChecker, paramType) {
-						argExpectedReturnTypes = append(argExpectedReturnTypes, checker.Checker_getReturnTypeOfSignature(ctx.TypeChecker, ps))
+						ret := ctx.TypeChecker.GetReturnTypeOfSignature(ps)
+						if isVoid(ret) {
+							hasVoid = true
+						} else if !isNullishOrAny(ret) {
+							allRestNullishOrAny = false
+							if !utils.IsTypeFlagSet(ret, checker.TypeFlagsTypeParameter) {
+								allSignaturesReturnVoid = false
+							}
+						}
 					}
-				}
-
-				allSignaturesReturnVoid := true
-				for _, t := range argExpectedReturnTypes {
-					if isVoid(t) || isNullishOrAny(t) || utils.IsTypeFlagSet(t, checker.TypeFlagsTypeParameter) {
-						continue
-					}
-					allSignaturesReturnVoid = false
-					break
 				}
 
 				// Only trust contextual type when there is one signature, or every
@@ -305,16 +293,6 @@ var StrictVoidReturnRule = rule.CreateRule(rule.Rule{
 
 				// Fallback: treat the slot as void if at least one signature
 				// returns void and every other signature returns nullish/any.
-				hasVoid := false
-				allRestNullishOrAny := true
-				for _, t := range argExpectedReturnTypes {
-					if isVoid(t) {
-						hasVoid = true
-					}
-					if !isNullishOrAny(t) {
-						allRestNullishOrAny = false
-					}
-				}
 				if hasVoid && allRestNullishOrAny {
 					reportIfNonVoidFunction(argNode)
 				}
@@ -445,12 +423,7 @@ var StrictVoidReturnRule = rule.CreateRule(rule.Rule{
 			checkExpressionNode(prop.Initializer)
 		}
 
-		checkClassMethod := classMemberListener(checkClassMember)
 		return rule.RuleListeners{
-			ast.KindFunctionExpression:                      parameters.Enter,
-			rule.ListenerOnExit(ast.KindFunctionExpression): parameters.Exit,
-			rule.ListenerOnExit(ast.KindArrowFunction):      parameters.Exit,
-			rule.ListenerOnExit(ast.KindMethodDeclaration):  parameters.Exit,
 			ast.KindArrayLiteralExpression: func(node *ast.Node) {
 				for _, el := range node.AsArrayLiteralExpression().Elements.Nodes {
 					if el == nil || el.Kind == ast.KindOmittedExpression || el.Kind == ast.KindSpreadElement {
@@ -460,7 +433,6 @@ var StrictVoidReturnRule = rule.CreateRule(rule.Rule{
 				}
 			},
 			ast.KindArrowFunction: func(node *ast.Node) {
-				parameters.Enter(node)
 				body := node.Body()
 				if body != nil && body.Kind != ast.KindBlock {
 					checkExpressionNode(body)
@@ -475,6 +447,8 @@ var StrictVoidReturnRule = rule.CreateRule(rule.Rule{
 				// expected-type lookup to TypeChecker.getContextualType on the
 				// RHS. For `+=` / `-=` etc. the contextual type is numeric (not
 				// a function), so isVoidReturningFunctionType naturally bails.
+				// The contextual type of the right side depends on the left.
+				utils.ResolveContextualParameters(&ctx, bin.Left)
 				checkExpressionNode(bin.Right)
 			},
 			ast.KindCallExpression: checkFunctionCallNode,
@@ -504,13 +478,10 @@ var StrictVoidReturnRule = rule.CreateRule(rule.Rule{
 			// it's always a no-op because a base type's constructor is not
 			// exposed via getPropertyOfType, but we register it for matrix
 			// parity so future heritage-walk changes can't silently drift.
-			ast.KindMethodDeclaration: func(node *ast.Node) {
-				parameters.Enter(node)
-				checkClassMethod(node)
-			},
-			ast.KindGetAccessor: classMemberListener(checkClassMember),
-			ast.KindSetAccessor: classMemberListener(checkClassMember),
-			ast.KindConstructor: classMemberListener(checkClassMember),
+			ast.KindMethodDeclaration: classMemberListener(checkClassMember),
+			ast.KindGetAccessor:       classMemberListener(checkClassMember),
+			ast.KindSetAccessor:       classMemberListener(checkClassMember),
+			ast.KindConstructor:       classMemberListener(checkClassMember),
 			ast.KindObjectLiteralExpression: func(node *ast.Node) {
 				for _, prop := range node.AsObjectLiteralExpression().Properties.Nodes {
 					if prop.Kind == ast.KindSpreadAssignment {

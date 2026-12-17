@@ -553,6 +553,7 @@ func (c *noMisusedPromisesChecker) isVoidReturningFunctionType(node *ast.Node, t
 }
 
 func (c *noMisusedPromisesChecker) returnsThenable(node *ast.Node) bool {
+	utils.ResolveContextualParameters(&c.ctx, node)
 	tc := c.ctx.TypeChecker
 	return c.classifyFunctionType(node, checker.Checker_getApparentType(tc, tc.GetTypeAtLocation(node)))&typeClassThenable != 0
 }
@@ -1158,6 +1159,7 @@ func (c *noMisusedPromisesChecker) checkAssignment(node *ast.BinaryExpression) {
 	if c.isGuaranteedNonCallable(node.Right) {
 		return
 	}
+	utils.ResolveContextualParameters(&c.ctx, node.Left)
 	varType := c.ctx.TypeChecker.GetTypeAtLocation(node.Left)
 	if !c.isVoidReturningFunctionType(node.Left, varType) {
 		return

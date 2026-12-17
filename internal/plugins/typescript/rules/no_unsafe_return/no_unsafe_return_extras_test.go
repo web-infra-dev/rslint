@@ -22,6 +22,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/no_unsafe_call"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/no_unsafe_member_access"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/no_unsafe_type_assertion"
+	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/prefer_destructuring"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/prefer_readonly"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/promise_function_async"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/require_await"
@@ -281,7 +282,7 @@ function syncPromiseSetAny(): Promise<Set<string>> {
 	})
 }
 
-func TestNoUnsafeReturnCachesCompletedTypeArguments(t *testing.T) {
+func TestNoUnsafeReturnComparesMatchingTypeArguments(t *testing.T) {
 	t.Parallel()
 
 	const code = `
@@ -290,30 +291,24 @@ interface Pair<A, B> { first: A; second: B }
 declare function box<T>(value: T): Box<T>;
 declare function pair<T>(value: T): Pair<T, any>;
 declare const extra: any;
-function generic() { return pair(box(1)); }
-function tuple() { return [box("text"), extra] as const; }
+const first = box(1);
+const second = box(first);
+function generic(): Pair<typeof second, string> { return pair(second); }
+function tuple(): readonly [typeof second, string] { return [second, extra] as const; }
+function safe(): Pair<typeof second, unknown> { return pair(second); }
+declare const shared: Pair<Box<any>, Box<any>>;
+function distinctReceivers(): Pair<Box<unknown>, Box<string>> { return shared; }
 `
-	var cache typeArgumentCache
-	checked := 0
-	runUnsafeRules(t, code, rule.Rule{
-		Name:             "check-type-arguments",
-		RequiresTypeInfo: true,
-		Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-			return rule.RuleListeners{ast.KindReturnStatement: func(node *ast.Node) {
-				sender := ctx.TypeChecker.GetTypeAtLocation(node.Expression())
-				if !cache.mayHaveUnsafeTypeArguments(sender, ctx.TypeChecker) {
-					t.Error("the trailing any requires comparison")
-				}
-				first := ctx.TypeChecker.GetTypeArguments(sender)[0]
-				if needsComparison, ok := cache.needsComparison[first]; !ok || needsComparison {
-					t.Error("the completed Box argument should be cached as safe")
-				}
-				checked++
-			}}
-		},
-	})
-	if checked != 2 {
-		t.Fatalf("checked %d return statements, want 2", checked)
+	diags, _ := runUnsafeRules(t, code, NoUnsafeReturnRule)
+	got := diags[NoUnsafeReturnRule.Name]
+	want := []string{"return pair(second);", "return [second, extra] as const;", "return shared;"}
+	if len(got) != len(want) {
+		t.Fatalf("expected %d unsafe returns, got %v", len(want), got)
+	}
+	for i, expr := range want {
+		if got[i].Message.Id != "unsafeReturnAssignment" || got[i].Range.Pos() != strings.Index(code, expr) {
+			t.Errorf("expected an unsafe return at %s, got %v", expr, got[i])
+		}
 	}
 }
 
@@ -1277,6 +1272,47 @@ const obj: { read(k: typeof key): void } = {
 	}
 }
 
+func TestNoUnsafeAssignmentContextAtFirstRead(t *testing.T) {
+	t.Parallel()
+
+	const declarations = `
+declare const key: unique symbol;
+declare const values: { [key]: any; [s: symbol]: () => void };
+declare const jobs: { [key]: () => Promise<void>; [s: symbol]: () => void };
+declare const setters: { [key]: { cb: () => void }; [s: symbol]: { cb: () => Promise<void> } };
+declare const groups: { [key]: string[]; [s: symbol]: { 0: string } };
+declare function Widget(props: { run: () => void }): any;
+declare let fn: () => void;
+declare const job: () => Promise<void>;
+`
+	assignment := no_unsafe_assignment.NoUnsafeAssignmentRule
+	misused := no_misused_promises.NoMisusedPromisesRule
+	for _, tc := range []struct {
+		other      rule.Rule
+		body, want string
+	}{
+		{misused, "const cb: () => void = values[k];", "anyAssignment"},
+		{misused, "fn = values[k];", "anyAssignment"},
+		{misused, "<Widget run={values[k]} />;", "anyAssignment"},
+		{misused, "const cb: () => void = jobs[k];", "voidReturnVariable"},
+		{misused, "setters[k].cb = job;", "voidReturnVariable"},
+		{strict_void_return.StrictVoidReturnRule, "setters[k].cb = job;", "nonVoidFunc"},
+		{prefer_destructuring.PreferDestructuringRule, "const first = groups[k][0];", "preferDestructuring"},
+	} {
+		code := declarations + "(k => { " + tc.body + " }) satisfies (k: typeof key) => void;"
+		for _, rules := range [][]rule.Rule{{assignment, tc.other}, {tc.other, assignment}} {
+			diags, _ := runUnsafeRulesInFile(t, "first_read.tsx", code, rule.EditDemandNone, rules...)
+			name := tc.other.Name
+			if tc.want == "anyAssignment" {
+				name = assignment.Name
+			}
+			if got := diags[name]; len(diags) != 1 || len(got) != 1 || got[0].Message.Id != tc.want {
+				t.Errorf("with %s first, expected only %s for %s, got %v", rules[0].Name, tc.want, tc.body, diags)
+			}
+		}
+	}
+}
+
 func TestNoUnsafeRulesContextAfterRegExpReturn(t *testing.T) {
 	t.Parallel()
 
@@ -1478,6 +1514,8 @@ const obj: { read(k: typeof key): void } = {
 	}{
 		{assignment, misused, "voidReturnProperty"},
 		{assignment, promise_function_async.PromiseFunctionAsyncRule, "missingAsync"},
+		{misused, promise_function_async.PromiseFunctionAsyncRule, "missingAsync"},
+		{promise_function_async.PromiseFunctionAsyncRule, misused, "voidReturnProperty"},
 		{NoUnsafeReturnRule, finally, "no-async-promise-finally"},
 		{NoUnsafeReturnRule, prefer_then_catch.PreferThenCatchRule, "prefer-then-catch"},
 		{NoUnsafeReturnRule, prefer_set_size.PreferSetSizeRule, "prefer-set-size"},
@@ -1534,6 +1572,46 @@ function fn(flag: boolean) {
 	}
 }
 
+func TestNoUnsafeReturnBindsParametersBeforePromiseChecks(t *testing.T) {
+	t.Parallel()
+
+	const declarations = `
+declare const key: unique symbol;
+declare const promises: { [key]: Promise<number>; [s: symbol]: unknown };
+declare const jobs: { [key]: () => Promise<void>; [s: symbol]: () => void };
+declare const values: { [key]: any; [s: symbol]: string };
+`
+	always := return_await.ReturnAwaitRule
+	always.Run = func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
+		return return_await.ReturnAwaitRule.Run(ctx, []any{"always"})
+	}
+	for _, tc := range []struct {
+		check rule.Rule
+		body  string
+		want  string
+	}{
+		{always, "(async k => { return promises[k]; }) satisfies (k: typeof key) => Promise<number>;", "requiredPromiseAwait"},
+		{return_await.ReturnAwaitRule, "(async k => { return await promises[k]; }) satisfies (k: typeof key) => Promise<number>;", "disallowedPromiseAwait"},
+		{no_misused_promises.NoMisusedPromisesRule, "(k => { return jobs[k]; }) satisfies (k: typeof key) => () => void;", "voidReturnReturnValue"},
+		{no_misused_promises.NoMisusedPromisesRule, "const obj: { read(k: typeof key): void } = { read(k) { return promises[k]; } };", "voidReturnProperty"},
+		{always, "(async k => { return values[k]; }) satisfies (k: typeof key) => Promise<string>;", "unsafeReturn"},
+	} {
+		for _, rules := range [][]rule.Rule{{tc.check, NoUnsafeReturnRule}, {NoUnsafeReturnRule, tc.check}} {
+			diags, _ := runUnsafeRulesWithDemand(t, declarations+tc.body, rule.EditDemandAutofix, rules...)
+			name := tc.check.Name
+			if tc.want == "unsafeReturn" {
+				name = NoUnsafeReturnRule.Name
+			}
+			got := diags[name]
+			if len(diags) != 1 || len(got) != 1 || got[0].Message.Id != tc.want {
+				t.Errorf("with %s first, expected only %s for %s, got %v", rules[0].Name, tc.want, tc.body, diags)
+			} else if name == always.Name && len(got[0].Fixes()) == 0 {
+				t.Errorf("with %s first, expected an await fix for %s", rules[0].Name, tc.body)
+			}
+		}
+	}
+}
+
 func TestNoUnsafeReturnBindsCallbacksOnArrowEntry(t *testing.T) {
 	t.Parallel()
 
@@ -1574,16 +1652,25 @@ func TestNoUnsafeReturnBindsMethodBeforeObjectChecks(t *testing.T) {
 	const code = `
 declare const key: unique symbol;
 declare const values: { [key]: any; [s: symbol]: string };
+const direct: { read(k: typeof key): void } = {
+  read(k) { return values[k]; },
+};
 const obj: { before(x: number): void; child: { read(k: typeof key): void } } = {
   before(x) {},
   child: { read(k) { return values[k]; } },
 };
 `
 	strict := strict_void_return.StrictVoidReturnRule
-	diags, _ := runUnsafeRules(t, code, no_unsafe_assignment.NoUnsafeAssignmentRule, NoUnsafeReturnRule, strict)
-	for name, id := range map[string]string{NoUnsafeReturnRule.Name: "unsafeReturn", strict.Name: "nonVoidReturn"} {
-		if got := diags[name]; len(got) != 1 || got[0].Message.Id != id {
-			t.Errorf("expected %s on the nested method, got %v", id, diags)
+	for _, rules := range [][]rule.Rule{
+		{strict, NoUnsafeReturnRule},
+		{NoUnsafeReturnRule, strict},
+		{no_unsafe_assignment.NoUnsafeAssignmentRule, NoUnsafeReturnRule, strict},
+	} {
+		diags, _ := runUnsafeRules(t, code, rules...)
+		for name, id := range map[string]string{NoUnsafeReturnRule.Name: "unsafeReturn", strict.Name: "nonVoidReturn"} {
+			if got := diags[name]; len(got) != 2 || got[0].Message.Id != id || got[1].Message.Id != id {
+				t.Errorf("with %s first, expected %s on both methods, got %v", rules[0].Name, id, diags)
+			}
 		}
 	}
 }
@@ -1880,8 +1967,13 @@ func runUnsafeRules(t *testing.T, code string, rules ...rule.Rule) (map[string][
 
 func runUnsafeRulesWithDemand(t *testing.T, code string, demand rule.EditDemand, rules ...rule.Rule) (map[string][]rule.RuleDiagnostic, int) {
 	t.Helper()
+	return runUnsafeRulesInFile(t, "combined_context_sensitive.ts", code, demand, rules...)
+}
+
+func runUnsafeRulesInFile(t *testing.T, filename, code string, demand rule.EditDemand, rules ...rule.Rule) (map[string][]rule.RuleDiagnostic, int) {
+	t.Helper()
 	root := fixtures.GetRootDir()
-	entryPath := tspath.ResolvePath(root.Dir, "combined_context_sensitive.ts")
+	entryPath := tspath.ResolvePath(root.Dir, filename)
 	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{entryPath: code})
 	host := hostfs.CreateCompilerHost(root.Dir, fs)
 	prog, err := hostfs.CreateProgramFromOptionsLenient(

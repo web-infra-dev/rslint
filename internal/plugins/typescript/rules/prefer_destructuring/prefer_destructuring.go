@@ -214,6 +214,7 @@ func performCheck(ctx rule.RuleContext, opts options, leftNode *ast.Node, rightN
 	if utils.IsIntegerElementAccess(right) {
 		// typescript-eslint uses type info to determine if this is truly iterable
 		if ctx.TypeChecker != nil && objectNode != nil {
+			utils.ResolveContextualParameters(&ctx, objectNode)
 			objType := ctx.TypeChecker.GetTypeAtLocation(objectNode)
 			if !isTypeAnyOrIterableType(objType, ctx.TypeChecker) {
 				// Non-iterable: report as object if enforceForRenamedProperties + object enabled

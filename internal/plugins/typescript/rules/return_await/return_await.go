@@ -298,6 +298,7 @@ var ReturnAwaitRule = rule.CreateRule(rule.Rule{
 			if isAwait {
 				child = node.Expression()
 			}
+			utils.ResolveContextualParameters(&ctx, child)
 			t := ctx.TypeChecker.GetTypeAtLocation(child)
 			certainty := utils.NeedsToBeAwaited(ctx.TypeChecker, node, t)
 

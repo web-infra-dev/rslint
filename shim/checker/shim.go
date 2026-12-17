@@ -98,8 +98,6 @@ type Checker = checker.Checker
 func Checker_getIterationTypeOfIterable(recv *checker.Checker, use checker.IterationUse, typeKind checker.IterationTypeKind, inputType *checker.Type, errorNode *ast.Node) *checker.Type
 //go:linkname Checker_getTypeOfExpression github.com/microsoft/TypeScript/tsc/internal/checker.(*Checker).getTypeOfExpression
 func Checker_getTypeOfExpression(recv *checker.Checker, node *ast.Node) *checker.Type
-//go:linkname Checker_checkExpressionCached github.com/microsoft/TypeScript/tsc/internal/checker.(*Checker).checkExpressionCached
-func Checker_checkExpressionCached(recv *checker.Checker, node *ast.Node) *checker.Type
 //go:linkname Checker_checkExpressionEx github.com/microsoft/TypeScript/tsc/internal/checker.(*Checker).checkExpressionEx
 func Checker_checkExpressionEx(recv *checker.Checker, node *ast.Node, checkMode checker.CheckMode) *checker.Type
 //go:linkname Checker_getResolvedSignature github.com/microsoft/TypeScript/tsc/internal/checker.(*Checker).getResolvedSignature

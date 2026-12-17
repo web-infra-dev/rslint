@@ -3,6 +3,7 @@ package utils
 import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
+	"github.com/microsoft/TypeScript/tsc/shim/collections"
 	"github.com/web-infra-dev/rslint/internal/rule"
 )
 
@@ -16,34 +17,36 @@ func ShadowCacheFor(ctx rule.RuleContext) *ShadowCache {
 	})
 }
 
-// ContextualParameters tracks functions whose parameters a rule may need.
-// A type query can read a captured parameter as well as a local one, so bind
-// pending functions from the outside in. A function with no queries costs
-// only an entry and exit, with no contextual signature or body inference.
-type ContextualParameters struct {
-	pending []*ast.Node
-}
+type contextualParametersKey struct{}
 
-func (p *ContextualParameters) Enter(fn *ast.Node) {
-	if fn.Kind != ast.KindMethodDeclaration || ast.IsObjectLiteralMethod(fn) {
-		p.pending = append(p.pending, fn)
+// ResolveContextualParameters binds captured parameters before a type query
+// can widen them. A method symbol lookup skips contextual typing, so include
+// the method itself. Return the function for callers that need its signature.
+func ResolveContextualParameters(ctx *rule.RuleContext, node *ast.Node) *ast.Node {
+	fn := node
+	if !ast.IsObjectLiteralMethod(node) {
+		fn = GetParentFunctionNode(node)
 	}
-}
-
-func (p *ContextualParameters) Exit(fn *ast.Node) {
-	if n := len(p.pending); n != 0 && p.pending[n-1] == fn {
-		p.pending = p.pending[:n-1]
+	if fn == nil {
+		return nil
 	}
+	// Rules on a file share the checker. Walk each enclosing chain only
+	// once, including the body scan needed for a generic generator.
+	resolved := rule.CachedByFile(*ctx, contextualParametersKey{}, func() *collections.Set[*ast.Node] {
+		return new(collections.Set[*ast.Node])
+	})
+	resolveEnclosingParameters(ctx.TypeChecker, fn, resolved)
+	return fn
 }
 
-func (p *ContextualParameters) Resolve(tc *checker.Checker) {
-	if len(p.pending) == 0 {
+func resolveEnclosingParameters(tc *checker.Checker, fn *ast.Node, resolved *collections.Set[*ast.Node]) {
+	if fn == nil || !resolved.AddIfAbsent(fn) {
 		return
 	}
-	for _, fn := range p.pending {
+	resolveEnclosingParameters(tc, GetParentFunctionNode(fn), resolved)
+	if ast.IsFunctionExpressionOrArrowFunction(fn) || ast.IsObjectLiteralMethod(fn) {
 		checkContextualParameters(tc, ast.GetReparsedNodeForNode(fn))
 	}
-	p.pending = p.pending[:0]
 }
 
 // A direct parameter lookup can widen a unique symbol or miss a binding

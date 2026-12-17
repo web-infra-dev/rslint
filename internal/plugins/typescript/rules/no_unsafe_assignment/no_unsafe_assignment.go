@@ -913,9 +913,8 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 		// expression listeners avoid walking parent chains for every literal.
 		var assignmentPatternLiterals map[*ast.Node]struct{}
 
-		var parameters utils.ContextualParameters
 		typeAtLocation := func(node *ast.Node) *checker.Type {
-			parameters.Resolve(ctx.TypeChecker)
+			utils.ResolveContextualParameters(&ctx, node)
 			return typeResolver.typeAtLocation(node)
 		}
 
@@ -957,7 +956,7 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 				decl = ast.WalkUpBindingElementsAndPatterns(node)
 			}
 			if decl != nil && ast.IsParameterDeclaration(decl) && decl.Type() == nil && ast.IsFunctionExpressionOrArrowFunction(decl.Parent) {
-				parameters.Resolve(ctx.TypeChecker)
+				utils.ResolveContextualParameters(&ctx, node)
 				// Generic callbacks need not be context-sensitive, but checking
 				// their defaults can still bind other arguments of the same call.
 				if fn := decl.Parent; fn.TypeParameters() != nil {
@@ -1010,13 +1009,6 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 				}
 				checkAssignmentFull(expr.Left, expr.Right, node)
 			},
-
-			ast.KindArrowFunction:                           parameters.Enter,
-			ast.KindFunctionExpression:                      parameters.Enter,
-			ast.KindMethodDeclaration:                       parameters.Enter,
-			rule.ListenerOnExit(ast.KindArrowFunction):      parameters.Exit,
-			rule.ListenerOnExit(ast.KindFunctionExpression): parameters.Exit,
-			rule.ListenerOnExit(ast.KindMethodDeclaration):  parameters.Exit,
 
 			// ESTree AssignmentPattern
 			ast.KindBindingElement: checkDefaultAssignment,
@@ -1079,7 +1071,7 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 						// callbacks in sibling initializers and computed names.
 						if prop.Kind == ast.KindMethodDeclaration && !checkedContextForMethods && ast.HasContextSensitiveParameters(prop) {
 							checkedContextForMethods = true
-							parameters.Resolve(ctx.TypeChecker)
+							utils.ResolveContextualParameters(&ctx, node)
 							if checker.Checker_getContextualType(ctx.TypeChecker, node, checker.ContextFlagsNone) != nil {
 								ctx.TypeChecker.GetTypeAtLocation(node)
 							}

@@ -1126,16 +1126,10 @@ func IsUnsafeAssignment(
 	typeChecker *checker.Checker,
 	senderNode *ast.Node,
 ) (receiver *checker.Type, sender *checker.Type, unsafe bool) {
-	if t == receiverT {
-		return nil, nil, false
+	if isUnsafeAssignmentWorker(t, receiverT, typeChecker, senderNode, make(map[[2]*checker.Type]bool)) {
+		return receiverT, t, true
 	}
-	return isUnsafeAssignmentWorker(
-		t,
-		receiverT,
-		typeChecker,
-		senderNode,
-		map[*checker.Type]*Set[*checker.Type]{},
-	)
+	return nil, nil, false
 }
 
 func isUnsafeAssignmentWorker(
@@ -1143,82 +1137,45 @@ func isUnsafeAssignmentWorker(
 	receiver *checker.Type,
 	typeChecker *checker.Checker,
 	senderNode *ast.Node,
-	visited map[*checker.Type]*Set[*checker.Type],
-) (*checker.Type, *checker.Type, bool) {
+	visited map[[2]*checker.Type]bool,
+) bool {
 	if t == receiver {
-		return nil, nil, false
+		return false
 	}
 	if IsTypeAnyType(t) {
-		// Allow assignment of any ==> unknown.
-		if IsTypeUnknownType(receiver) {
-			return nil, nil, false
-		}
-
-		if !IsTypeAnyType(receiver) {
-			return receiver, t, true
-		}
+		return !IsTypeUnknownType(receiver) && !IsTypeAnyType(receiver)
 	}
 
-	typeAlreadyVisited, ok := visited[t]
-
-	if ok {
-		if typeAlreadyVisited.Has(receiver) {
-			return nil, nil, false
-		}
-		typeAlreadyVisited.Add(receiver)
-	} else {
-		visited[t] = NewSetFromItems(receiver)
+	// Only matching generic targets have comparable type argument positions.
+	if !IsTypeReference(t) || !IsTypeReference(receiver) || t.Target() != receiver.Target() {
+		return false
+	}
+	// An empty new Map() defaults to Map<any, any>.
+	if senderNode != nil && ast.IsNewExpression(senderNode) && ast.IsIdentifier(senderNode.Expression()) && senderNode.Expression().Text() == "Map" && len(senderNode.Arguments()) == 0 && senderNode.TypeArguments() == nil {
+		return false
 	}
 
-	if IsTypeReference(t) && IsTypeReference(receiver) {
-		// TODO - figure out how to handle cases like this,
-		// where the types are assignable, but not the same type
-		/*
-		   function foo(): ReadonlySet<number> { return new Set<any>(); }
-
-		   // and
-
-		   type Test<T> = { prop: T }
-		   type Test2 = { prop: string }
-		   declare const a: Test<any>;
-		   const b: Test2 = a;
-		*/
-
-		if t.Target() != receiver.Target() {
-			// if the type references are different, assume safe, as we won't know how to compare the two types
-			// the generic positions might not be equivalent for both types
-			return nil, nil, false
-		}
-
-		if senderNode != nil && ast.IsNewExpression(senderNode) && ast.IsIdentifier(senderNode.Expression()) && senderNode.Expression().Text() == "Map" && len(senderNode.Arguments()) == 0 && senderNode.TypeArguments() == nil {
-			// special case to handle `new Map()`
-			// unfortunately Map's default empty constructor is typed to return `Map<any, any>` :(
-			// https://github.com/typescript-eslint/typescript-eslint/issues/2109#issuecomment-634144396
-			return nil, nil, false
-		}
-
-		typeArguments := checker.Checker_getTypeArguments(typeChecker, t)
-		if typeArguments == nil {
-			return nil, nil, false
-		}
-		receiverTypeArguments := checker.Checker_getTypeArguments(typeChecker, receiver)
-		if receiverTypeArguments == nil {
-			return nil, nil, false
-		}
-
-		for i, arg := range typeArguments {
-			receiverArg := receiverTypeArguments[i]
-
-			_, _, unsafe := isUnsafeAssignmentWorker(arg, receiverArg, typeChecker, senderNode, visited)
-			if unsafe {
-				return receiver, t, true
-			}
-		}
-
-		return nil, nil, false
+	// Follow each pair once. Cycles can revisit the same sender with a
+	// different receiver, and identical subtrees need no traversal at all.
+	pair := [2]*checker.Type{t, receiver}
+	if visited[pair] {
+		return false
 	}
-
-	return nil, nil, false
+	visited[pair] = true
+	args := typeChecker.GetTypeArguments(t)
+	if len(args) == 0 {
+		return false
+	}
+	receiverArgs := typeChecker.GetTypeArguments(receiver)
+	if len(receiverArgs) == 0 {
+		return false
+	}
+	for i, arg := range args {
+		if isUnsafeAssignmentWorker(arg, receiverArgs[i], typeChecker, senderNode, visited) {
+			return true
+		}
+	}
+	return false
 }
 
 // IsGuaranteedSafeLiteral reports whether node is a primitive literal expression
@@ -1381,20 +1338,6 @@ func DiscriminateAnyType(
 	typeChecker *checker.Checker,
 	node *ast.Node,
 ) DiscriminatedAnyType {
-	return discriminateAnyTypeWorker(t, typeChecker, node, NewSetFromItems[*checker.Type]())
-}
-
-func discriminateAnyTypeWorker(
-	t *checker.Type,
-	typeChecker *checker.Checker,
-	node *ast.Node,
-	// TODO(port): do we really need visited here?
-	visited *Set[*checker.Type],
-) DiscriminatedAnyType {
-	if visited.Has(t) {
-		return DiscriminatedAnyTypeSafe
-	}
-	visited.Add(t)
 	if IsTypeAnyType(t) {
 		return DiscriminatedAnyTypeAny
 	}
@@ -1406,12 +1349,10 @@ func discriminateAnyTypeWorker(
 		if !IsThenableType(typeChecker, node, t) {
 			return false
 		}
+		// The checker already unwraps nested thenables. Only an awaited
+		// `any` qualifies here, never `any[]` or another promise.
 		awaitedType := checker.Checker_getAwaitedType(typeChecker, t)
-		if awaitedType == nil {
-			return false
-		}
-		awaitedAnyType := discriminateAnyTypeWorker(awaitedType, typeChecker, node, visited)
-		return awaitedAnyType == DiscriminatedAnyTypeAny
+		return awaitedType != nil && IsTypeAnyType(awaitedType)
 	})
 
 	if foundPromiseAny {
