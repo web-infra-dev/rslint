@@ -545,6 +545,16 @@ func TestNewForBuiltinsExtras(t *testing.T) {
 			dateWithoutFix(`const read = function visit(x, k) { if (!k) return visit(x, "constructor"); return x[k]; }; read(new Date(), 0).prototype.toString = custom; Date();`),
 			invalidWithLanguageOptions(dateWithoutFix(`"use strict"; function read(x, k) { return x[k]; } read([1], 0); globalThis.read(new Date(), "__proto__").toString = custom; Date();`), rule.LanguageOptions{SourceType: "script"}),
 			invalidWithLanguageOptions(dateWithoutFix(`function run() { function read(x, k) { arguments[1] = "__proto__"; return x[k]; } read(new Date(), 0).toString = custom; } run(); Date();`), rule.LanguageOptions{SourceType: "script"}),
+			// Spreads iterate their input, whereas apply reads indexed properties.
+			dateWithoutFix(`function read(item, key) { return item[key]; } Array.prototype[Symbol.iterator] = function* () { yield "__proto__"; }; read(new Date(), ...[0]).toString = custom; Date();`),
+			dateWithoutFix(`const p = Array.prototype; p[Symbol.iterator] = custom; Reflect.get(new Date(), ...[0]).toString = custom; Date();`),
+			dateWithoutFix(`const g = globalThis; g.Array.prototype[Symbol.iterator] = custom; function read(item, key) { return item[key]; } read(new Date(), ...[0]).toString = custom; g.Date();`),
+			dateWithoutFix(`const g = globalThis; const {Array: A} = g; A.prototype[Symbol.iterator] = custom; Reflect.get(new Date(), ...[0]).toString = custom; g.Date();`),
+			dateWithoutFix(`function getProto() { return Array.prototype; } getProto()[Symbol.iterator] = custom; Reflect.get(new Date(), ...[0]).toString = custom; Date();`),
+			dateFixInvalid("function read(item, key) { return item[key]; } read([{}], ...[0]).toString = custom; Date();", "Date()", "function read(item, key) { return item[key]; } read([{}], ...[0]).toString = custom; String(new Date());"),
+			enforceWithoutFix(`Array.prototype[Symbol.iterator] = custom; Object.assign(globalThis, ...[{}]); Array();`, "Array()", "Array"),
+			enforceInvalid(`Array.prototype[Symbol.iterator] = custom; Object.assign.apply(null, [globalThis, {}]); Array();`, "Array()", "Array"),
+			enforceInvalid(`globalThis.Array = fn; Object.assign(globalThis, {mode: 1}); Map();`, "Map()", "Map"),
 			dateWithoutFix(`function patch(p) { p.toString = custom; } patch(new Date(0)[getKey()]); Date();`),
 			dateWithoutFix(`log(rows[i]); Date();`),
 			dateFixInvalid("function id(x) { return x; } function logAt(i) { id(rows[i]); } logAt(0); Date();", "Date()", "function id(x) { return x; } function logAt(i) { id(rows[i]); } logAt(0); String(new Date());"),
@@ -948,6 +958,43 @@ func TestNewForBuiltinsGlobalAvailability(t *testing.T) {
 				enforceInvalid(`WebAssembly.Module(buffer)`, `WebAssembly.Module(buffer)`, "WebAssembly.Module"),
 				map[string]any{"WebAssembly": "readonly"},
 			),
+		},
+	)
+}
+
+func TestNewForBuiltinsScriptGlobals(t *testing.T) {
+	script := func(setup string, fix bool) rule_tester.InvalidTestCase {
+		test := enforceInvalid("const g = globalThis; "+setup+" g.Array(1);", "g.Array(1)", "Array")
+		if !fix {
+			test.Output = nil
+		}
+		return invalidWithLanguageOptions(test, rule.LanguageOptions{SourceType: "script"})
+	}
+	rule_tester.RunRuleTester(
+		fixtures.GetRootDir(), "tsconfig.json", t, &new_for_builtins.NewForBuiltinsRule, nil,
+		[]rule_tester.InvalidTestCase{
+			script(`var Array = () => [];`, false),
+			script(`function Array() { return !!new.target; }`, false),
+			script(`if (ok) { function Array() { return !!new.target; } }`, false),
+			script(`var root = g; g.root.Array = fn;`, false),
+			script(`if (ok) { var {Array} = replacements; }`, false),
+			script(`for (var Array of replacements) {}`, false),
+			script(`var Array; Array = fn;`, false),
+			script(`var Array;`, true),
+			script(`let Array = fn;`, true),
+			script(`function run() { var Array = fn; } run();`, true),
+			script(`this.Array = fn;`, false),
+			script(`(() => { const root = this; root.Array = fn; })();`, false),
+			script(`g.install = function (fn) { this.Array = fn; }; install(fn);`, false),
+			script(`function install() { this.Array = fn; } install();`, false),
+			script(`function install() { "use strict"; if (this) this.Array = fn; } install();`, true),
+			script(`const box = { install(fn) { this.Array = fn; } }; box.install(fn);`, true),
+			script(`const box = { install(fn) { this.Array = fn; } }; const f = box.install; f(fn);`, false),
+			invalidWithLanguageOptions(enforceWithoutFix(`"use strict"; const g = globalThis; this.Array = fn; g.Array(1);`, "g.Array(1)", "Array"), rule.LanguageOptions{SourceType: "script"}),
+			invalidWithLanguageOptions(enforceInvalid(`"use strict"; const g = globalThis; { function Array() {} } g.Array(1);`, "g.Array(1)", "Array"), rule.LanguageOptions{SourceType: "script"}),
+			invalidWithLanguageOptions(enforceInvalid(`const g = globalThis; var Array = fn; this.Array = fn; g.Array(1);`, "g.Array(1)", "Array"), rule.LanguageOptions{SourceType: "commonjs"}),
+			enforceInvalid(`const g = globalThis; var Array = fn; g.Array(1);`, "g.Array(1)", "Array"),
+			enforceInvalid(`const g = globalThis; function Array() {} g.Array(1);`, "g.Array(1)", "Array"),
 		},
 	)
 }

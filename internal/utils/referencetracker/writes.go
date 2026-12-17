@@ -60,6 +60,7 @@ func linksForKey(value any, known bool) prototypeLinks {
 }
 
 type mutationIndex struct {
+	usesSpread   bool
 	targets      map[*ast.Node][]mutation
 	calls        map[*ast.Node]callUse
 	lists        collections.Set[*ast.Node]
@@ -89,8 +90,8 @@ var objectMutators = []string{"assign", "defineProperties", "defineProperty", "s
 var reflectMutators = []string{"deleteProperty", "set", "defineProperty", "setPrototypeOf"}
 
 // TrackGlobalWrites checks the assumptions behind modeled calls during the
-// same walk that checks their targets. The target can be Object or Reflect
-// itself, including through aliases or another modeled call.
+// same walk that checks their targets, including the methods on Object and
+// Reflect and the iterator used by array spreads.
 func (tracker *Tracker) TrackGlobalWrites(globalObject *Trace) {
 	tracker.initWrites()
 	globals := maps.Clone(globalObject.Properties)
@@ -105,9 +106,11 @@ func (tracker *Tracker) TrackGlobalWrites(globalObject *Trace) {
 		}
 		root := globals[name]
 		globals[name] = &Trace{Properties: properties, Write: func() {
-			replaced = true
-			// A consumer of Object can install arbitrary inherited accessors
-			// through its prototype, even for unqualified global reads.
+			// Replacing a constructor can also replace its methods. An
+			// escaped constructor exposes its prototype independently.
+			if len(names) != 0 {
+				replaced = true
+			}
 			if proto := properties["prototype"]; proto != nil {
 				proto.Write()
 			}
@@ -125,6 +128,12 @@ func (tracker *Tracker) TrackGlobalWrites(globalObject *Trace) {
 	protect("Object", object, objectMutators)
 	protect("Reflect", map[string]*Trace{"apply": method, "construct": method}, reflectMutators)
 
+	// Even a literal spread depends on Array.prototype. Follow the same
+	// aliases and escapes as other prototypes, including a returned prototype.
+	iteratorChanged := false
+	arrayPrototype := &Trace{Write: func() { iteratorChanged = true }}
+	protect("Array", map[string]*Trace{"prototype": arrayPrototype}, nil)
+	arrayPrototype.Properties = map[string]*Trace{"constructor": globals["Array"]}
 	prototype.Properties = map[string]*Trace{"constructor": globals["Object"]}
 	tracker.writes.global = &Trace{Properties: globals, Write: globalObject.Write}
 	tracker.trackGlobalReceivers()
@@ -139,7 +148,8 @@ func (tracker *Tracker) TrackGlobalWrites(globalObject *Trace) {
 			key.receiver.Write()
 		}
 	}
-	if replaced && len(tracker.writes.mutations.calls) != 0 {
+	index := &tracker.writes.mutations
+	if replaced && len(index.calls) != 0 || iteratorChanged && index.usesSpread {
 		globalObject.Write()
 	}
 }
@@ -187,9 +197,26 @@ func (tracker *Tracker) trackGlobalReceivers() {
 	globals["Reflect"].Properties["getPrototypeOf"] = getPrototypeOf
 	globals["Reflect"].Properties["get"] = lookup(bothLinks)
 	tracker.trackGlobals(global)
+	sourceType := tracker.ctx.LanguageOptions.EffectiveSourceType()
+	script := sourceType == "script"
+	if script {
+		tracker.trackScriptVars(global)
+	}
 
 	utils.VisitDescendants(tracker.ctx.SourceFile.AsNode(), func(node *ast.Node) bool {
 		switch node.Kind {
+		case ast.KindFunctionDeclaration:
+			// Annex B also gives block functions in a non-strict script a
+			// var binding in the surrounding variable environment.
+			if script && node.Name() != nil && node.Body() != nil &&
+				(ast.IsSourceFile(node.Parent) || ast.GetContainingFunction(node) == nil &&
+					!utils.IsInStrictModeWithSourceType(node, tracker.ctx.SourceFile, sourceType)) {
+				tracker.recordMember(global, node.Name().Text(), true, memberWritten)
+			}
+		case ast.KindThisKeyword:
+			if sourceType != "module" && tracker.mayBeGlobalThis(node, sourceType) {
+				tracker.TrackExpression(node, global)
+			}
 		case ast.KindPropertyAccessExpression:
 			if name, ok := utils.AccessExpressionStaticName(node); ok {
 				read(node, linksForKey(name, true))
@@ -225,6 +252,81 @@ func (tracker *Tracker) trackGlobalReceivers() {
 	for call, key := range tracker.writes.mutations.lookups {
 		read(call, key)
 	}
+}
+
+// File locals include hoisted var bindings and exclude function locals.
+func (tracker *Tracker) trackScriptVars(global *Trace) {
+	for name, symbol := range tracker.ctx.SourceFile.Locals.All() {
+		if symbol.Flags()&ast.SymbolFlagsFunctionScopedVariable == 0 {
+			continue
+		}
+		for _, declaration := range symbol.Declarations() {
+			decl := ast.GetRootDeclaration(declaration)
+			if ast.IsVariableDeclaration(decl) && (decl.Initializer() != nil || ast.IsForInOrOfStatement(decl.Parent.Parent)) {
+				tracker.recordMember(global, name, true, memberWritten)
+				break
+			}
+		}
+		// A bare var declaration preserves the existing value. Its reads and
+		// assignments resolve to the binding and bypass TrackGlobal.
+		if value := tracker.memberTrace(global, name, true); value != nil {
+			for _, ref := range tracker.ctx.Refs.References(symbol) {
+				if utils.IsWriteReference(ref) {
+					tracker.recordMember(global, name, true, memberWritten)
+				} else {
+					tracker.TrackExpression(ref, value)
+				}
+			}
+		}
+	}
+}
+
+func (tracker *Tracker) isScriptProperty(symbol *ast.Symbol) bool {
+	return tracker.ctx.LanguageOptions.EffectiveSourceType() == "script" && symbol != nil &&
+		symbol.Flags()&(ast.SymbolFlagsFunctionScopedVariable|ast.SymbolFlagsFunction) != 0 &&
+		tracker.ctx.IsGlobalScopeBinding(symbol, symbol.Name())
+}
+
+// Top-level this in a script is global even under "use strict". Arrows
+// inherit their surrounding receiver. An unbound call to a non-strict
+// function also supplies the global object, even for a detached method.
+func (tracker *Tracker) mayBeGlobalThis(node *ast.Node, sourceType string) bool {
+	fn := ast.GetThisContainer(node, false, false)
+	if ast.IsSourceFile(fn) {
+		return sourceType == "script"
+	}
+	if !ast.IsFunctionLikeDeclaration(fn) || fn.Body() == nil ||
+		utils.IsInStrictModeWithSourceType(fn.Body(), tracker.ctx.SourceFile, sourceType) {
+		return false
+	}
+	object := utils.OutermostTransparentExpression(fn).Parent
+	if ast.IsPropertyAssignment(object) {
+		object = object.Parent
+	}
+	return !ast.IsObjectLiteralExpression(object) || !tracker.onlyUsedAsReceiver(object)
+}
+
+// A method called directly on its object keeps that receiver. Extracting a
+// method or passing the object elsewhere loses this guarantee.
+func (tracker *Tracker) onlyUsedAsReceiver(object *ast.Node) bool {
+	direct := func(node *ast.Node) bool {
+		node = utils.OutermostTransparentExpression(node)
+		base, _ := utils.MemberExpressionParts(node.Parent)
+		return base == node && isMethodCall(node.Parent)
+	}
+	decl := utils.OutermostTransparentExpression(object).Parent
+	if !ast.IsVariableDeclaration(decl) || !ast.IsIdentifier(decl.Name()) {
+		return direct(object)
+	}
+	if tracker.isScriptProperty(decl.Symbol()) {
+		return false
+	}
+	for _, ref := range tracker.ctx.Refs.References(decl.Symbol()) {
+		if !direct(ref) {
+			return false
+		}
+	}
+	return true
 }
 
 func (tracker *Tracker) prototypeKey(expr *ast.Node) prototypeLinks {
@@ -500,7 +602,8 @@ func (tracker *Tracker) appendArguments(inv *invocation, args []*ast.Node) {
 	for _, arg := range args {
 		if ast.IsSpreadElement(arg) {
 			array, unchanged := tracker.writes.containers.ResolveContainerInitializer(arg.Expression())
-			tracker.appendArray(inv, arg.Expression(), array, unchanged)
+			modified, _ := tracker.writes.containers.ModifiedBuiltinIterators()
+			tracker.appendArray(inv, arg.Expression(), array, unchanged && !modified)
 		} else {
 			inv.args = append(inv.args, arg)
 		}
@@ -519,7 +622,13 @@ func (tracker *Tracker) appendArray(inv *invocation, list, array *ast.Node, unch
 		inv.uncertain = true
 		return
 	}
-	tracker.writes.mutations.lists.Add(list)
+	// Only spread syntax consults the iterator. apply and construct
+	// read the list by index.
+	index := tracker.mutationIndex()
+	index.lists.Add(list)
+	if ast.IsSpreadElement(list.Parent) {
+		index.usesSpread = true
+	}
 	tracker.appendArguments(inv, array.AsArrayLiteralExpression().Elements.Nodes)
 }
 
@@ -825,6 +934,12 @@ func (tracker *Tracker) followBinding(key variableKey, identifier *ast.Node, val
 		return
 	}
 	tracker.writes.seen[binding] = true
+	// Storing a tracked value in a global property exposes it through
+	// property reads that are absent from the binding's reference list.
+	if value.Write != nil && tracker.isScriptProperty(key.symbol) {
+		value.Write()
+		return
+	}
 	for _, ref := range tracker.references(key, identifier, value) {
 		if kind == receiverUse {
 			tracker.TrackExpression(ref, value)

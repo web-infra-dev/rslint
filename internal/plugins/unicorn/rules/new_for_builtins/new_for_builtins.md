@@ -42,6 +42,18 @@ the call unchanged. For a write such as `globalThis[key] = fn`, Rslint resolves
 primitive constants such as `const key = "mode"`. A property like `config.name`
 can change through an alias, so Rslint skips edits that depend on its value.
 
+In a classic script, `var Array = () => []` and `function Array() {}` can
+replace `globalThis.Array`. Rslint keeps the diagnostic for `g.Array(1)`
+when `g` refers to the global object and withholds the edit. Storing the
+global object itself in a script-level `var` also exposes it through a
+global property. A top-level `let` binding, a function-local variable or
+a declaration in an ES module leaves the global property alone.
+
+Top-level `this` also refers to the global object in a script, even with
+`"use strict"`. A non-strict function can receive the global object as
+`this` when called without a receiver. Rslint checks writes through that
+reference, including when a method is detached from its object.
+
 Write checks also follow computed receivers such as `globalThis[key].DateTimeFormat`
 and calls through `bind`, `call` or `apply`. Since `Object.assign` returns its
 target, `const patch = Object.assign(globalThis, {}); patch.Array = fn;` also
@@ -53,6 +65,11 @@ elements of `args` when the bound function runs.
 `Object.assign.bind(null, ...args)` reads them during binding. Rslint skips
 edits when changes to the argument list or different bound arguments make
 the affected builtin uncertain.
+
+Spread syntax uses the array iterator. If code replaces
+`Array.prototype[Symbol.iterator]`, even `...[0]` can supply a key such as
+`"__proto__"`. Rslint skips edits that rely on those argument positions.
+Passing the same array directly to `apply` still reads its indexed elements.
 
 An alias can keep pointing to the same object while its properties change.
 For example, `const list = [globalThis]; list[0].Array = fn;` replaces
