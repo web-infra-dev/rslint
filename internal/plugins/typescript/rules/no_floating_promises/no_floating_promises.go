@@ -337,188 +337,45 @@ func (s *floatingPromisesState) isSafeNonPromiseFlags(flags checker.TypeFlags) b
 	return false
 }
 
-func isPromiseHandlerPropertyAccess(callee *ast.Expression) bool {
-	if !ast.IsPropertyAccessExpression(callee) {
-		return false
-	}
-	name := callee.Name()
-	if name == nil {
-		return false
-	}
-	switch name.Text() {
-	case "then", "catch", "finally":
-		return true
-	}
-	return false
-}
-
-// isSignatureReturnGuaranteedSafe reports whether a raw call or construct
-// signature return type t can never instantiate to a Promise, thenable (when
-// CheckThenables is true), or array/tuple of Promises.
-func (s *floatingPromisesState) isSignatureReturnGuaranteedSafe(t *checker.Type, depth int) bool {
-	if t == nil {
-		return false
-	}
-	flags := checker.Type_flags(t)
-	// Exclude TypeFlagsTemplateLiteral so `${Mapping<T>}` normalization stays conservative.
-	if flags&checker.TypeFlagsTemplateLiteral == 0 && s.isSafeNonPromiseFlags(flags) {
-		return true
-	}
-	if flags&checker.TypeFlagsObject != 0 {
-		objFlags := checker.Type_objectFlags(t)
-		if objFlags&(checker.ObjectFlagsMapped|checker.ObjectFlagsReverseMapped|checker.ObjectFlagsTuple|checker.ObjectFlagsEvolvingArray) != 0 {
-			return false
-		}
-		isArray := false
-		isTuple := false
-		if objFlags&checker.ObjectFlagsReference != 0 {
-			isArray = checker.Checker_isArrayType(s.ctx.TypeChecker, t)
-			if !isArray {
-				isTuple = checker.IsTupleType(t)
-			}
-		}
-		if isArray || isTuple {
-			if depth >= 2 {
-				return false
-			}
-			if isTuple && checker.TupleType_combinedFlags(t.TargetTupleType())&checker.ElementFlagsVariadic != 0 {
-				return false
-			}
-			typeArgs := checker.Checker_getTypeArguments(s.ctx.TypeChecker, t)
-			if isArray && len(typeArgs) == 0 {
-				return false
-			}
-			for _, elem := range typeArgs {
-				if !s.isSignatureReturnGuaranteedSafe(elem, depth+1) {
-					return false
-				}
-			}
-		}
-		// Leave inheritance checks to the resolved return type. Walking bases
-		// here would also inspect overloads that the call never selects.
-		symbol := checker.Type_symbol(t)
-		if symbol != nil && (symbol.Name() == "Promise" || typeutil.SymbolMayHaveBaseTypes(symbol)) {
-			return false
-		}
-		if symbol == nil && !isTuple && checker.Checker_couldContainTypeVariables(s.ctx.TypeChecker)(t) {
-			return false
-		}
-		if s.opts.CheckThenables {
-			if objFlags&checker.ObjectFlagsAnonymous != 0 && checker.Checker_couldContainTypeVariables(s.ctx.TypeChecker)(t) {
-				return false
-			}
-			if checker.Checker_getPropertyOfType(s.ctx.TypeChecker, t, "then") != nil {
-				return false
-			}
-		}
-		return true
-	}
-	if flags == checker.TypeFlagsUnion {
-		parts := t.Types()
-		if len(parts) == 0 {
-			return false
-		}
-		for _, part := range parts {
-			if !s.isSignatureReturnGuaranteedSafe(part, depth) {
-				return false
-			}
-		}
-		return true
-	}
-	return false
-}
-
-func (s *floatingPromisesState) objectSignaturesGuaranteedSafe(
-	t *checker.Type,
-	sigKind checker.SignatureKind,
-) bool {
-	if checker.Type_objectFlags(t)&checker.ObjectFlagsMapped != 0 {
-		return false
-	}
-	sigs := checker.Checker_getSignaturesOfType(s.ctx.TypeChecker, t, sigKind)
-	if len(sigs) == 0 {
-		return false
-	}
-	for _, sig := range sigs {
-		if !s.isSignatureReturnGuaranteedSafe(checker.Checker_getReturnTypeOfSignature(s.ctx.TypeChecker, sig), 0) {
-			return false
-		}
-	}
-	return true
-}
-
-// calleeSignaturesFastPath checks whether every call/construct signature on
-// callee's type has a raw return type that can never become a Promise,
-// thenable, or Promise array. When safe is true, we skip GetTypeAtLocation on
-// the CallExpression / NewExpression itself — avoiding overload resolution,
-// generic inference, and argument checking in tsgo. When safe is false on a
-// non-optional single non-generic call/construct signature matching tsgo's
-// getQuickTypeOfExpression, exactType is returned so the caller avoids a
-// redundant GetTypeAtLocation(node).
-func (s *floatingPromisesState) calleeSignaturesFastPath(
-	node *ast.Node,
-	callee *ast.Expression,
-	sigKind checker.SignatureKind,
-	knownCalleeType *checker.Type,
-) (bool, *checker.Type) {
-	calleeType := knownCalleeType
+// canSkipGenericCall avoids checking callback arguments only when a single
+// declaration fixes the result independently of its type arguments. Resolving
+// return types here can instantiate unused overloads outside the call site.
+func (s *floatingPromisesState) canSkipGenericCall(callee *ast.Expression, calleeType *checker.Type) bool {
+	tc := s.ctx.TypeChecker
 	if calleeType == nil {
-		calleeType = s.ctx.TypeChecker.GetTypeAtLocation(callee)
+		calleeType = tc.GetTypeAtLocation(callee)
 	}
-	if calleeType == nil {
-		return false, nil
+	// TypeScript can synthesize a different signature for a union of array methods.
+	if !utils.IsObjectType(calleeType) || calleeType.ObjectFlags()&checker.ObjectFlagsMapped != 0 {
+		return false
 	}
-	flags := checker.Type_flags(calleeType)
-	if flags&checker.TypeFlagsObject != 0 {
-		if checker.Type_objectFlags(calleeType)&checker.ObjectFlagsMapped != 0 {
-			return false, nil
-		}
-		sigs := checker.Checker_getSignaturesOfType(s.ctx.TypeChecker, calleeType, sigKind)
-		if len(sigs) == 0 {
-			return false, nil
-		}
-		if len(sigs) == 1 {
-			sig := sigs[0]
-			retType := checker.Checker_getReturnTypeOfSignature(s.ctx.TypeChecker, sig)
-			if s.isSignatureReturnGuaranteedSafe(retType, 0) {
-				return true, nil
-			}
-			if len(sig.TypeParameters()) == 0 &&
-				!ast.IsOptionalChain(node) &&
-				(sigKind != checker.SignatureKindCall || !ast.IsRequireCall(node, false)) &&
-				(retType == nil || checker.Type_flags(retType)&checker.TypeFlagsESSymbolLike == 0) {
-				otherKind := checker.SignatureKindConstruct
-				if sigKind == checker.SignatureKindConstruct {
-					otherKind = checker.SignatureKindCall
-				}
-				if len(checker.Checker_getSignaturesOfType(s.ctx.TypeChecker, calleeType, otherKind)) == 0 {
-					return false, retType
-				}
-			}
-			return false, nil
-		}
-		for _, sig := range sigs {
-			if !s.isSignatureReturnGuaranteedSafe(checker.Checker_getReturnTypeOfSignature(s.ctx.TypeChecker, sig), 0) {
-				return false, nil
-			}
-		}
-		return true, nil
+	sigs := tc.GetSignaturesOfType(calleeType, checker.SignatureKindCall)
+	if len(sigs) != 1 || len(sigs[0].TypeParameters()) == 0 || sigs[0].Target() != nil {
+		return false
 	}
-	if flags == checker.TypeFlagsUnion {
-		foundCallable := false
-		for _, part := range calleeType.Types() {
-			partFlags := checker.Type_flags(part)
-			if partFlags&checker.TypeFlagsNullable != 0 {
-				continue
-			}
-			if partFlags&checker.TypeFlagsObject == 0 || !s.objectSignaturesGuaranteedSafe(part, sigKind) {
-				return false, nil
-			}
-			foundCallable = true
-		}
-		return foundCallable, nil
+	decl := sigs[0].Declaration()
+	if decl == nil {
+		return false
 	}
-	return false, nil
+	result := ast.GetTypeAnnotationNode(decl)
+	if result == nil {
+		return false
+	}
+	if result.Kind == ast.KindVoidKeyword {
+		return true
+	}
+	if s.opts.CheckThenables || !ast.IsTypeReferenceNode(result) {
+		return false
+	}
+
+	// A direct interface reference keeps its identity after substitution.
+	// Resolve just that symbol, leaving type arguments and aliases to TypeScript.
+	symbol := tc.GetSymbolAtLocation(result.AsTypeReferenceNode().TypeName)
+	if symbol == nil || symbol.Flags()&ast.SymbolFlagsInterface == 0 || typeutil.SymbolMayHaveBaseTypes(symbol) {
+		return false
+	}
+	declared := tc.GetDeclaredTypeOfSymbol(symbol)
+	return !tc.IsArrayType(declared) && !typeutil.IsPromiseLike(s.getProgram(), tc, declared)
 }
 
 func (s *floatingPromisesState) canSkipBinary(op ast.Kind) bool {
@@ -767,35 +624,18 @@ func (s *floatingPromisesState) isUnhandledPromise(
 	bool, // nonFunctionHandler
 	bool, // promiseArray
 ) {
-	var exactType *checker.Type
 	switch node.Kind {
 	case ast.KindCallExpression:
-		callExpr := node.AsCallExpression()
-		callee := callExpr.Expression
+		callee := node.Expression()
 		// In tsgo's checkCallExpression, `super(...)` unconditionally evaluates
 		// to `void` after resolving constructor signatures and arguments.
 		if callee.Kind == ast.KindSuperKeyword {
 			return false, false, false
 		}
-		hasArgs := callExpr.Arguments != nil && len(callExpr.Arguments.Nodes) > 0
-		if (hasArgs || knownCalleeType != nil) &&
-			!isPromiseHandlerPropertyAccess(callee) &&
-			!ast.IsImportCall(node) &&
-			(!ast.IsInJSFile(node) || !ast.IsRequireCall(node, false)) {
-			var safe bool
-			safe, exactType = s.calleeSignaturesFastPath(node, callee, checker.SignatureKindCall, knownCalleeType)
-			if safe {
-				return false, false, false
-			}
-		}
-	case ast.KindNewExpression:
-		newExpr := node.AsNewExpression()
-		if newExpr.Arguments != nil && len(newExpr.Arguments.Nodes) > 0 {
-			var safe bool
-			safe, exactType = s.calleeSignaturesFastPath(node, newExpr.Expression, checker.SignatureKindConstruct, nil)
-			if safe {
-				return false, false, false
-			}
+		if len(node.Arguments()) != 0 && !ast.IsImportCall(node) &&
+			(!ast.IsInJSFile(node) || !ast.IsRequireCall(node, false)) &&
+			s.canSkipGenericCall(callee, knownCalleeType) {
+			return false, false, false
 		}
 	case ast.KindBinaryExpression:
 		expr := node.AsBinaryExpression()
@@ -837,10 +677,7 @@ func (s *floatingPromisesState) isUnhandledPromise(
 
 	// Check the type. At this point it can't be unhandled if it isn't a promise
 	// or array thereof.
-	nodeType := exactType
-	if nodeType == nil {
-		nodeType = s.ctx.TypeChecker.GetTypeAtLocation(node)
-	}
+	nodeType := s.ctx.TypeChecker.GetTypeAtLocation(node)
 	if nodeType == nil {
 		return false, false, false
 	}

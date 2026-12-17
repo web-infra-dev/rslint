@@ -1,11 +1,17 @@
 package no_floating_promises
 
 import (
+	"slices"
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	"github.com/web-infra-dev/rslint/internal/program"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
+	"github.com/web-infra-dev/rslint/internal/testutil"
 	"github.com/web-infra-dev/rslint/internal/testutil/embedfs"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
@@ -18,6 +24,11 @@ interface Result extends Left, Right, Promise<void> {}
 declare function choose(x: number): void;
 declare function choose(x: string): Result;
 choose(1);
+`
+	const arrayUnion = `interface Array<T> {
+  run<U extends T>(x: U): (string | number) extends T ? Promise<void> : void;
+}
+declare const items: string[] | number[];
 `
 	safeCallOpts := map[string]interface{}{
 		"allowForKnownSafeCalls": []interface{}{
@@ -506,12 +517,18 @@ makeArr(Promise.resolve(1));
 makeReadonlyArr(Promise.resolve(1));
 makeTuple(Promise.resolve(1));
 makeMapped([Promise.resolve(1)]);
+declare function array<T>(x: T): Array<T>;
+declare function readonlyArray<T>(x: T): ReadonlyArray<T>;
+array(Promise.resolve(1));
+readonlyArray(Promise.resolve(1));
 `,
 				Errors: []rule_tester.InvalidTestCaseError{
 					{Line: 6, MessageId: "floatingPromiseArrayVoid"},
 					{Line: 7, MessageId: "floatingPromiseArrayVoid"},
 					{Line: 8, MessageId: "floatingPromiseArrayVoid"},
 					{Line: 9, MessageId: "floatingPromiseArrayVoid"},
+					{Line: 12, MessageId: "floatingPromiseArrayVoid"},
+					{Line: 13, MessageId: "floatingPromiseArrayVoid"},
 				},
 			},
 			// checkThenables: generic call returning anonymous thenable, generic Box<T> with then: T, static then class, and object literal.
@@ -678,6 +695,14 @@ makeMapped([Promise.resolve(1)]);
 						Suggestions: voidAwait("interface Number extends Promise<any> {}\ndeclare function getNum(): number;\n123;\n1 + 2;\nvoid getNum();", "interface Number extends Promise<any> {}\ndeclare function getNum(): number;\n123;\n1 + 2;\nawait getNum();"),
 					},
 				},
+			},
+			// TypeScript combines the incompatible array methods on (string | number)[].
+			{
+				Code: arrayUnion + "items.run(1);",
+				Errors: []rule_tester.InvalidTestCaseError{{
+					Line: 5, MessageId: "floatingVoid",
+					Suggestions: voidAwait(arrayUnion+"void items.run(1);", arrayUnion+"await items.run(1);"),
+				}},
 			},
 			// Optional chaining, union of callables, and dynamic import().
 			{
@@ -846,7 +871,7 @@ function f<A extends Promise<number>[], B extends [Promise<number>]>(
 					Suggestions: voidAwait("interface Array<T> extends Promise<any> {}\ndeclare function getStrings(n: number): string[];\nvoid getStrings(1);", "interface Array<T> extends Promise<any> {}\ndeclare function getStrings(n: number): string[];\nawait getStrings(1);"),
 				}},
 			},
-			// Single non-generic unsafe call with arguments (exactType reuse path) and promise chains (.then/.catch/.finally).
+			// Non-generic calls with arguments and promise chains.
 			{
 				Code: "declare function runAsync(x: number): Promise<void>;\nrunAsync(1);\nrunAsync(1).then(() => {});\nrunAsync(1).finally(() => {});",
 				Errors: []rule_tester.InvalidTestCaseError{
@@ -866,6 +891,86 @@ function f<A extends Promise<number>[], B extends [Promise<number>]>(
 			},
 		},
 	)
+}
+
+func TestNoFloatingPromisesDeferredReturnDiagnostics(t *testing.T) {
+	const types = `
+interface Link { value: Link }
+type Value<T> = T extends { value: infer V } ? Value<V> : T;
+`
+	for _, tc := range []struct {
+		name  string
+		calls string
+		want  []int32
+	}{
+		{
+			name: "unused call and construct overloads",
+			calls: `
+interface Repo<T> {
+  get(x: string): void;
+  get(x: number): Value<T>;
+  new (x: string): {};
+  new (x: number): Value<T>;
+}
+declare const repo: Repo<Link>;
+repo.get("ok");
+new repo("ok");
+`,
+			want: []int32{2322},
+		},
+		{
+			name: "selected generic return keeps its source location",
+			calls: `
+declare function read<U>(x: U): Value<Link>;
+read(1);
+`,
+			want: []int32{2589, 2322},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			code := types + tc.calls + `const mustBeNumber: number = "bad";`
+			root := fixtures.GetRootDir()
+			file := tspath.ResolvePath(root.Dir, "file.ts")
+			fs := hostfs.NewOverlayVFS(root.FS, map[string]string{file: code})
+			raw, err := hostfs.CreateProgramFromOptionsLenient(true,
+				&core.CompilerOptions{Target: core.ScriptTargetES2020, Strict: core.TSTrue},
+				[]string{file}, hostfs.CreateCompilerHost(root.Dir, fs))
+			if err != nil {
+				t.Fatal(err)
+			}
+			p := program.NewFromCompiler(raw)
+			// Lint before the first no-emit query so a cached result cannot hide
+			// a global diagnostic from premature instantiation.
+			testutil.LintProgram(t, testutil.LintProgramOptions{
+				Program: p,
+				Files:   []string{file},
+				GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+					return []rule.ConfiguredRule{{
+						Name:             NoFloatingPromisesRule.Name,
+						Severity:         rule.SeverityError,
+						RequiresTypeInfo: true,
+						Run: func(ctx rule.RuleContext) rule.RuleListeners {
+							return NoFloatingPromisesRule.Run(ctx, nil)
+						},
+					}}
+				},
+				OnDiagnostic: func(d rule.RuleDiagnostic) { t.Errorf("unexpected lint diagnostic: %v", d.Message) },
+			})
+			if globals := raw.GetGlobalDiagnostics(t.Context()); len(globals) != 0 {
+				t.Errorf("unexpected global diagnostics after linting: %v", globals)
+			}
+			var got []int32
+			for _, d := range p.NoEmitDiagnostics(t.Context()) {
+				if d.File() == nil {
+					t.Errorf("unexpected fileless diagnostic: %v", d)
+				}
+				got = append(got, d.Code())
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("no-emit diagnostics after linting = %v, want %v", got, tc.want)
+			}
+		})
+	}
 }
 
 func TestNoFloatingPromisesCommonJSRequire(t *testing.T) {
