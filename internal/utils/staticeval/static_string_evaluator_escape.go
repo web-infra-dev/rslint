@@ -118,42 +118,61 @@ func (staticEvaluator *StaticStringEvaluator) isStaticArraySlice(call, callee *a
 	return true
 }
 
+// Resolve aliases to the actual built-in before recording a store or
+// restricting a call's mutations to its target.
+func (staticEvaluator *StaticStringEvaluator) objectMethod(callee *ast.Node) (builtin, name string) {
+	for _, builtin := range []string{"Object", "Reflect"} {
+		if name, ok := staticEvaluator.builtinMethodName(callee, builtin); ok {
+			return builtin, name
+		}
+	}
+	return "", ""
+}
+
+func isBuiltinTransferOperation(builtin, name string) bool {
+	switch name {
+	case "defineProperty", "setPrototypeOf":
+		return builtin == "Object" || builtin == "Reflect"
+	case "defineProperties", "assign":
+		return builtin == "Object"
+	case "set":
+		return builtin == "Reflect"
+	}
+	return false
+}
+
+func (staticEvaluator *StaticStringEvaluator) recordBuiltinTransfers(call *ast.Node) {
+	args := call.Arguments()
+	if len(args) < 2 || ast.IsSpreadElement(args[0]) {
+		return
+	}
+	builtin, name := staticEvaluator.objectMethod(call.Expression())
+	if !isBuiltinTransferOperation(builtin, name) {
+		return
+	}
+	VisitBuiltinTransfers(name, args, func(target, value *ast.Node, copied bool) {
+		staticEvaluator.recordStoredReferences(target, value, call, copied)
+	})
+}
+
 // Retain the existing target-only mutation policy for these known operations.
 // Aliases must resolve to the actual built-in, not just a matching method name.
 func (staticEvaluator *StaticStringEvaluator) isKnownObjectOperation(call, callee *ast.Node) bool {
-	for _, builtin := range []string{"Object", "Reflect"} {
-		name, known := staticEvaluator.builtinMethodName(callee, builtin)
-		if !known {
-			continue
-		}
-		if builtin == "Object" && objectPassThroughMethods[name] {
-			return true
-		}
-		switch name {
-		case "defineProperty", "setPrototypeOf":
-		case "defineProperties", "assign":
-			if builtin != "Object" {
-				return false
-			}
-		case "deleteProperty", "set":
-			if builtin != "Reflect" {
-				return false
-			}
-		default:
-			return false
-		}
-		staticEvaluator.markMutationArgument(call.Arguments(), 0)
-		if staticEvaluator.trackCallEscapes {
-			VisitBuiltinTransfers(name, call.Arguments(), func(target, value *ast.Node, copied bool) {
-				staticEvaluator.recordStoredReferences(target, value, call, copied)
-			})
-		}
-		if builtin == "Reflect" && name == "set" {
-			staticEvaluator.markMutationArgument(call.Arguments(), 3)
-		}
+	builtin, name := staticEvaluator.objectMethod(callee)
+	if builtin == "" {
+		return false
+	}
+	if builtin == "Object" && objectPassThroughMethods[name] {
 		return true
 	}
-	return false
+	if !isBuiltinTransferOperation(builtin, name) && (builtin != "Reflect" || name != "deleteProperty") {
+		return false
+	}
+	staticEvaluator.markMutationArgument(call.Arguments(), 0)
+	if builtin == "Reflect" && name == "set" {
+		staticEvaluator.markMutationArgument(call.Arguments(), 3)
+	}
+	return true
 }
 
 // Preserve the existing empty-function case without assuming a method is pure
