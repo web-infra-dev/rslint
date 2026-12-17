@@ -4183,6 +4183,34 @@ function f(mk: () => any) {
 		},
 		// Unreachable catch-body local after aborting catch destructuring key is not reported.
 		{Code: `function f() { try {} catch ({ [class { static { throw new Error(); } } as any]: e }: any) { const y = 2; void e; console.log(y); } }`},
+		// Non-aborting FunctionExpression and ArrowFunction parameter decorators keep later reads live.
+		{Code: `function f(dec: any) { const x = 1; const fn = function(@dec p: any) { void p; }; void fn; return x; }`},
+		{Code: `function f(dec: any) { const x = 1; const fn = <T>(@dec p: T) => p; void fn; return x; }`},
+		// Parenthesized destructuring LHS with non-aborting RHS.
+		{Code: `function f(obj: any, dest: any) { const key = "x"; ({ [key]: dest }) = obj; return dest; }`},
+		{Code: `function f(arr: any, o: any) { const idx = 0; ([o[idx]]) = arr; }`},
+		// Loop and switch header expressions evaluate unconditionally in the enclosing path.
+		{Code: `function f(get: () => number[]) { const items = get(); for (const x of items) { console.log(x); } }`},
+		{Code: `async function f(get: () => AsyncIterable<number>) { const items = get(); for await (const x of items) { console.log(x); } }`},
+		{Code: `function f(get: () => Record<string, number>) { const obj = get(); for (const k in obj) { console.log(k); } }`},
+		{Code: `function f(get: () => boolean) { const ok = get(); while (ok) { break; } }`},
+		{Code: `function f(get: () => number) { const kind = get(); switch (kind) { case 1: { const kind = 2; console.log(kind); break; } } }`},
+		{Code: `function f(items: number[]) { const len = items.length; for (let i = 0; i < len; i++) { console.log(i); } }`},
+		{Code: `function f(n: number) { const start = n + 1; for (let i = start; i < 10; i++) { console.log(i); } }`},
+		// Plain object-literal methods/accessors do not abort outer expression evaluation.
+		{Code: `function f(a: number, b: number) { const x = a + 1; const y = b + 1; return { x, render() { return 1; }, get v() { return 2; }, set v(n: number) { void n; }, y }; }`},
+		{Code: `function f() { let x = 1; const o = { m() { return x; } }; x = 2; return o; }`},
+		// Pure literal defaults in destructuring declarations.
+		{Code: "function f(props: any) { const { a = true, b = false, c = null, d = 0, e = \"\", f: g = 1n, h = `ok` } = props; return [a, b, c, d, e, g, h]; }"},
+		{Code: `function f(arr: any[]) { const [, a = 0, b = "x"] = arr; return [a, b]; }`},
+		{Code: `function f(props: any) { const { id, flag = false } = props, label = flag ? id : "none"; return label; }`},
+		// Non-literal defaults (including shadowed `undefined` and tagged templates) still resolve reads.
+		{Code: `function f(props: any) { const undefined = 1; const { a = undefined } = props; return a; }`},
+		{Code: "function f(props: any) { const tag = (s: TemplateStringsArray) => s[0]; const { a = tag`hi` } = props; return a; }"},
+		{Code: `function f(props: any) { const x = 1; const { a = false, b = class { static { throw 1; } } } = props; void b; return [a, x]; }`},
+		// Deferred local export collection still preserves `export { ... }` and `export let`.
+		{Code: `let x = 1; export { x };`},
+		{Code: `export let x = 1;`},
 	}
 
 	invalid := []rule_tester.InvalidTestCase{
@@ -4610,6 +4638,316 @@ function f(mk: () => any) {
 		{
 			Code:   `function f(dec: any) { const x = 1; const o = { set s(@dec(class { static { throw new Error(); } }) p: any) { void p; }, y: x }; return o; }`,
 			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 1, Column: 30}},
+		},
+		// FunctionExpression parameter decorators aborting before subsequent read (statement, return, automatic JSX key).
+		{
+			Code: `function f(dec: any) {
+  const x = 1;
+  const fn = function(@dec(class { static { throw new Error(); } }) p: any) { void p; };
+  void fn;
+  return x;
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 2, Column: 9}},
+		},
+		{
+			Code: `function f(dec: any) {
+  const x = 1;
+  return [function(@dec(class { static { throw new Error(); } }) p: any) { void p; }, x];
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 2, Column: 9}},
+		},
+		{
+			Code: `function App(dec: any) {
+  const x = 1;
+  return <div key={x} onClick={function(@dec(class { static { throw new Error(); } }) p: any) { void p; }} />;
+}`,
+			Tsx:      true,
+			TSConfig: "tsconfig.react-jsx.json",
+			Errors:   []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 2, Column: 9}},
+		},
+		// ArrowFunction parameter decorators aborting (generic, second parameter, automatic JSX key).
+		{
+			Code: `function f(dec: any) {
+  const x = 1;
+  const fn = <T>(@dec(class { static { throw new Error(); } }) p: T) => p;
+  void fn;
+  return x;
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 2, Column: 9}},
+		},
+		{
+			Code: `function f(dec: any) {
+  const x = 1;
+  const fn = (a: any, @dec(class { static { throw new Error(); } }) p: any) => [a, p];
+  void fn;
+  return x;
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 2, Column: 9}},
+		},
+		{
+			Code: `function App(dec: any) {
+  const x = 1;
+  return <div key={x} onClick={(a: any, @dec(class { static { throw new Error(); } }) p: any) => [a, p]} />;
+}`,
+			Tsx:      true,
+			TSConfig: "tsconfig.react-jsx.json",
+			Errors:   []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 2, Column: 9}},
+		},
+		// Parenthesized destructuring LHS runs RHS before LHS, matching CFG's isDestructuringTarget.
+		{
+			Code: `function f(obj: any, dest: any) {
+  const k = "x";
+  ({ [k]: dest }) = (class { static { throw 1; } }, obj);
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 2, Column: 9}},
+		},
+		{
+			Code: `function f(arr: any, a: any) {
+  const d = 1;
+  ([a = d]) = (class { static { throw 1; } }, arr);
+  void a;
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 2, Column: 9}},
+		},
+		{
+			Code: `function f(arr: any, o: any) {
+  const idx = 0;
+  ([o[idx]]) = (class { static { throw 1; } }, arr);
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 2, Column: 9}},
+		},
+		{
+			Code: `function f(dec: any, obj: any, dest: any) {
+  const key = "x";
+  (({ [key]: dest })) = (function(@dec(class { static { throw 1; } }) p: any) { void p; }, obj);
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 2, Column: 9}},
+		},
+		{
+			Code: `function f(obj: any, dest: any) {
+  let k = "a";
+  ({ [k]: dest }) = (k = "b", obj);
+  return dest;
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 2, Column: 7}},
+		},
+		// Computed or decorated object-literal methods/accessors abort before subsequent reads.
+		{
+			Code: `function f() {
+  const x = 1;
+  return { [class { static { throw 1; } }.name]() {}, y: x };
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 2, Column: 9}},
+		},
+		{
+			Code: `function f() {
+  const x = 1;
+  return { get [class { static { throw 1; } }.name]() { return 1; }, y: x };
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 2, Column: 9}},
+		},
+		{
+			Code: `function f() {
+  const x = 1;
+  return { set [class { static { throw 1; } }.name](v: any) { void v; }, y: x };
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 2, Column: 9}},
+		},
+		{
+			Code: `function f(dec: any) {
+  const x = 1;
+  return { m(a: any, @dec(class { static { throw 1; } }) p: any) { void [a, p]; }, y: x };
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 2, Column: 9}},
+		},
+		{
+			Code: `function f(dec: any) {
+  const x = 1;
+  return { get v() { return 1; }, set v(@dec(class { static { throw 1; } }) p: any) { void p; }, y: x };
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 2, Column: 9}},
+		},
+		{
+			Code: `function f() {
+  const x = 1;
+  const o = { m() { return 1; } };
+  return o;
+  console.log(x);
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 2, Column: 9}},
+		},
+		// Throwing loop/switch header expressions do not mark later reads live.
+		{
+			Code: `function f() {
+  const x = [1];
+  for (const item of (class { static { throw 1; } }, x)) {
+    console.log(item);
+  }
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 2, Column: 9}},
+		},
+		{
+			Code: `async function f() {
+  const x = [1];
+  for await (const item of (class { static { throw 1; } }, x)) {
+    console.log(item);
+  }
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 2, Column: 9}},
+		},
+		{
+			Code: `function f() {
+  const x = { a: 1 };
+  for (const k in (class { static { throw 1; } }, x)) {
+    console.log(k);
+  }
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 2, Column: 9}},
+		},
+		{
+			Code: `function f() {
+  const x = 1;
+  while ((class { static { throw 1; } }, x)) {}
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 2, Column: 9}},
+		},
+		{
+			Code: `function f() {
+  const x = 1;
+  switch ((class { static { throw 1; } }, x)) {
+    case 1:
+      break;
+  }
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 2, Column: 9}},
+		},
+		{
+			Code: `function f() {
+  const x = 1;
+  for (let i = (class { static { throw 1; } }, 0); i < x; i++) {}
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 2, Column: 9}},
+		},
+		{
+			Code: `function f() {
+  const x = 1;
+  for (class { static { throw 1; } }; x > 0; ) {}
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 2, Column: 9}},
+		},
+		{
+			Code: `function f(obj: any) {
+  const x = 1;
+  for (const { [class { static { throw 1; } }.name]: a } = obj; x > 0; ) {
+    void a;
+  }
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 2, Column: 9}},
+		},
+		// Shadowed and mutated variables in loop/switch headers must not prove outer writes live.
+		{
+			Code: `function f() {
+  const x = { a: 1 };
+  for (const x in x) {
+    console.log(x);
+  }
+  return;
+  console.log(x);
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 2, Column: 9}},
+		},
+		{
+			Code: `function f() {
+  const x = [{ a: 1 }];
+  for (const { a: x } of x) {
+    console.log(x);
+  }
+  return;
+  console.log(x);
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 2, Column: 9}},
+		},
+		{
+			Code: `function f() {
+  const x = 1;
+  for (let x = 0; x < 10; x++) {}
+  return;
+  console.log(x);
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 2, Column: 9}},
+		},
+		{
+			Code: `function f() {
+  const x = 1;
+  for (let x = x; x < 10; x++) {}
+  return;
+  console.log(x);
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 2, Column: 9}},
+		},
+		{
+			Code: `function f() {
+  let x = 1;
+  for (x = 2; x < 10; x++) {}
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 2, Column: 7}},
+		},
+		{
+			Code: `function f() {
+  let x = 1;
+  switch ((x = 2, x)) {
+    case 1:
+      break;
+  }
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 2, Column: 7}},
+		},
+		// Destructuring defaults edge cases: pure literal vs throwing/non-literal/shadowed `undefined`.
+		{
+			Code: `function f(props: any) {
+  const x = 1;
+  const { a = false, [class { static { throw 1; } }.name]: b } = props;
+  void b;
+  return [a, x];
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unnecessaryAssignment", Line: 2, Column: 9},
+				{MessageId: "unnecessaryAssignment", Line: 3, Column: 11},
+			},
+		},
+		{
+			Code: `function f(props: any) {
+  const { id, flag = false } = props;
+  return id;
+  return flag;
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 2, Column: 15}},
+		},
+		{
+			Code: `function f(props: any) {
+  const undefined = 1;
+  const { a = false } = props;
+  return a;
+  console.log(undefined);
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 2, Column: 9}},
+		},
+		{
+			Code: `function f(props: any) {
+  const x = 1;
+  const { a = (class { static { throw 1; } }, x) } = props;
+  return a;
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 2, Column: 9}},
+		},
+		// Deferred local export collection still reports non-exported dead top-level reassignments.
+		{
+			Code: `let kept = 1;
+let dead = 2;
+export { kept };
+console.log(dead);
+dead = 3;`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 5, Column: 1}},
 		},
 	}
 
