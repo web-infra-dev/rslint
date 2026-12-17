@@ -24,8 +24,8 @@ type Trace struct {
 }
 
 // A read or a write to the binding itself is handled at the entry point.
-func (value *Trace) followsValue() bool {
-	return value != nil && (value.Call != nil || value.Construct != nil || len(value.Properties) != 0)
+func (tracker *Tracker) followsValue(value *Trace) bool {
+	return value != nil && (value.Call != nil || value.Construct != nil || len(value.Properties) != 0 || tracker.containedInstance(value) != nil)
 }
 
 const maxSelectiveNameScans = 8
@@ -576,7 +576,7 @@ func traceCanIgnoreReference(ref *ast.Node, value *Trace) bool {
 // TrackExpression follows a known value from an expression. It does not emit
 // a Read for the seed itself; module adapters own those import/load events.
 func (tracker *Tracker) TrackExpression(node *ast.Node, value *Trace) {
-	if node == nil || !value.followsValue() {
+	if node == nil || !tracker.followsValue(value) {
 		return
 	}
 	for node.Parent != nil && referenceValuePassesThrough(node, node.Parent) {
@@ -598,6 +598,11 @@ func (tracker *Tracker) TrackExpression(node *ast.Node, value *Trace) {
 		if utils.IsInJsxTagName(parent) {
 			return
 		}
+		if element := tracker.containedInstance(value); element != nil {
+			tracker.trackProjection(parent, element)
+			tracker.trackProjection(parent, value)
+			return
+		}
 		var name string
 		var ok bool
 		if parent.Kind == ast.KindElementAccessExpression {
@@ -611,10 +616,13 @@ func (tracker *Tracker) TrackExpression(node *ast.Node, value *Trace) {
 				tracker.recordMember(value, name, ok, memberWritten)
 			case tracker.writes != nil && isMethodCall(parent):
 				tracker.recordMember(value, name, ok, memberCalled)
-			case !ok:
-				for _, child := range value.Properties {
-					tracker.TrackExpression(parent, child)
-				}
+			}
+		}
+		// Recording a possible call on the receiver does not account for
+		// its result. An unknown key can also read any tracked member.
+		if !ok && tracker.followsUnknownKeys(value) {
+			for _, child := range value.Properties {
+				tracker.trackProjection(parent, child)
 			}
 		}
 		if next := tracker.memberTrace(value, name, ok); next != nil {
@@ -638,7 +646,7 @@ func (tracker *Tracker) TrackExpression(node *ast.Node, value *Trace) {
 		} else if tracker.writes != nil {
 			tracker.trackArgument(node, value)
 		}
-	case ast.KindArrayLiteralExpression, ast.KindPropertyAssignment, ast.KindSpreadElement:
+	case ast.KindArrayLiteralExpression, ast.KindPropertyAssignment, ast.KindSpreadElement, ast.KindSpreadAssignment:
 		if tracker.writes != nil {
 			tracker.trackArgument(node, value)
 		}
@@ -681,18 +689,30 @@ func (tracker *Tracker) TrackExpression(node *ast.Node, value *Trace) {
 // Import adapters may seed a declaration name through this same entry point.
 func (tracker *Tracker) TrackBinding(node *ast.Node, value *Trace) {
 	node = ast.SkipParentheses(node)
-	if node == nil || !value.followsValue() {
+	if node == nil || !tracker.followsValue(value) {
 		return
 	}
 	switch node.Kind {
 	case ast.KindIdentifier:
 		tracker.trackIdentifier(node, value)
 	case ast.KindPropertyAccessExpression, ast.KindElementAccessExpression:
-		if tracker.writes != nil && value.Write != nil {
+		if tracker.writes != nil && (value.Write != nil || tracker.writes.instances[value] != nil) {
 			tracker.trackStore(utils.AccessExpressionObject(node), value)
 		}
-	case ast.KindObjectBindingPattern, ast.KindObjectLiteralExpression:
+	case ast.KindObjectBindingPattern, ast.KindObjectLiteralExpression, ast.KindArrayBindingPattern, ast.KindArrayLiteralExpression:
+		item := tracker.containedInstance(value)
+		if item == nil && (ast.IsArrayBindingPattern(node) || ast.IsArrayLiteralExpression(node)) {
+			return
+		}
 		for _, element := range ast.GetElementsOfBindingOrAssignmentPattern(node) {
+			if item != nil {
+				if !ast.IsOmittedExpression(element) {
+					target := ast.GetTargetOfBindingOrAssignmentElement(element)
+					tracker.TrackBinding(target, item)
+					tracker.TrackBinding(target, value)
+				}
+				continue
+			}
 			if ast.GetRestIndicatorOfBindingOrAssignmentElement(element) != nil {
 				continue
 			}
@@ -701,7 +721,7 @@ func (tracker *Tracker) TrackBinding(node *ast.Node, value *Trace) {
 				continue
 			}
 			name, ok := tracker.staticPropertyName(propertyName)
-			if !ok && value.Write != nil {
+			if !ok && tracker.followsUnknownKeys(value) {
 				for _, child := range value.Properties {
 					tracker.TrackBinding(ast.GetTargetOfBindingOrAssignmentElement(element), child)
 				}

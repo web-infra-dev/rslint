@@ -182,6 +182,21 @@ func TestGlobalReceiverIdentity(t *testing.T) {
 	}
 }
 
+func TestPrototypeThroughCyclicContainer(t *testing.T) {
+	// Each computed access could read either a nested container or
+	// the instance. The aliases leading to its prototype converge.
+	ctx := trackerContext("let box = [{}]; box = [box]; box" + strings.Repeat("[key]", 32) +
+		".constructor.prototype.install = fn; globalThis.install();")
+	writes := 0
+	New(ctx).TrackGlobalWrites(&Trace{
+		Write:      func() { writes++ },
+		Properties: map[string]*Trace{"api": {}},
+	})
+	if writes != 1 {
+		t.Fatalf("got %d writes through the inherited method, want one", writes)
+	}
+}
+
 func TestRepeatedMutatorBinding(t *testing.T) {
 	var code strings.Builder
 	code.WriteString("const g = globalThis; let patch = Object.assign.bind(null, g);")

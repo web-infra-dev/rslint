@@ -12,7 +12,15 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils/staticeval/rulectx"
 )
 
+// A projection from a container can yield the instance or a nested
+// container. Reusing both traces bounds cycles such as box = [box].
+type instanceFlow struct {
+	value, container Trace
+}
+
 type writeTracker struct {
+	instances  map[*Trace]*instanceFlow
+	projected  collections.Set[callSite]
 	global     *Trace
 	prototype  *Trace
 	containers *staticeval.StaticStringEvaluator
@@ -33,11 +41,16 @@ const (
 	unknownCall
 )
 
+type store struct {
+	target *ast.Node
+	copied bool
+}
+
 type mutationIndex struct {
 	targets        map[*ast.Node][]mutation
 	calls          map[*ast.Node]callUse
 	lists          collections.Set[*ast.Node]
-	stores         map[*ast.Node][]*ast.Node
+	stores         map[*ast.Node][]store
 	prototypeCalls collections.Set[*ast.Node]
 	propertyKeys   collections.Set[*ast.Node]
 }
@@ -94,7 +107,7 @@ func (tracker *Tracker) TrackGlobalWrites(globalObject *Trace) {
 	protect("Object", object, objectMutators)
 	protect("Reflect", map[string]*Trace{"apply": method, "construct": method}, reflectMutators)
 
-	prototypes := tracker.linkPrototypes(globals)
+	prototypes, plain := tracker.linkPrototypes(globals)
 	// A lookup can return a watched prototype even without a tracked
 	// argument. Follow the result, so an unrelated property stays harmless.
 	trackPrototype := func(call *ast.Node) {
@@ -124,6 +137,14 @@ func (tracker *Tracker) TrackGlobalWrites(globalObject *Trace) {
 	globals["Reflect"].Properties["getPrototypeOf"] = getPrototypeOf
 	tracker.writes.global = &Trace{Properties: globals, Write: globalObject.Write}
 	tracker.trackGlobals(tracker.writes.global)
+	// An object literal inherits from the intrinsic Object.prototype,
+	// including in scopes that shadow the name Object.
+	utils.VisitDescendants(tracker.ctx.SourceFile.AsNode(), func(node *ast.Node) bool {
+		if ast.IsObjectLiteralExpression(node) {
+			tracker.TrackExpression(node, plain)
+		}
+		return true
+	})
 	for call := range tracker.writes.mutations.prototypeCalls.Keys() {
 		trackPrototype(call)
 	}
@@ -145,8 +166,8 @@ func (tracker *Tracker) TrackGlobalWrites(globalObject *Trace) {
 
 // Reuse the same traces around each constructor/prototype cycle, including
 // aliases obtained from instances. Keep the links local to the write pass.
-func (tracker *Tracker) linkPrototypes(globals map[string]*Trace) []*Trace {
-	var prototypes []*Trace
+func (tracker *Tracker) linkPrototypes(globals map[string]*Trace) (prototypes []*Trace, plain *Trace) {
+	tracker.writes.instances = make(map[*Trace]*instanceFlow)
 	for name, root := range globals {
 		proto := root.Properties["prototype"]
 		if proto == nil {
@@ -163,11 +184,45 @@ func (tracker *Tracker) linkPrototypes(globals map[string]*Trace) []*Trace {
 			proto.Properties = make(map[string]*Trace)
 		}
 		proto.Properties["constructor"] = root
-		instance := &Trace{Properties: map[string]*Trace{"constructor": root, "__proto__": proto}}
-		root.Construct = func(call *ast.Node) { tracker.TrackExpression(call, instance) }
+		flow := &instanceFlow{}
+		flow.value.Properties = map[string]*Trace{"constructor": root, "__proto__": proto}
+		tracker.writes.instances[&flow.value] = flow
+		tracker.writes.instances[&flow.container] = flow
+		root.Construct = func(call *ast.Node) { tracker.TrackExpression(call, &flow.value) }
+		if proto == tracker.writes.prototype {
+			plain = &flow.value
+			root.Call = root.Construct
+		}
+		// A bound constructor creates instances with the same prototype.
+		root.Properties["bind"] = &Trace{Write: root.Write, Call: func(call *ast.Node) {
+			tracker.TrackExpression(call, root)
+		}}
 		prototypes = append(prototypes, proto)
 	}
-	return prototypes
+	return prototypes, plain
+}
+
+func (tracker *Tracker) containedInstance(value *Trace) *Trace {
+	if tracker.writes != nil {
+		if flow := tracker.writes.instances[value]; flow != nil && value == &flow.container {
+			return &flow.value
+		}
+	}
+	return nil
+}
+
+// Possible aliases matter to write checks, including links on an instance
+// that has no write callback. A trusted callee still requires a known key.
+func (tracker *Tracker) followsUnknownKeys(value *Trace) bool {
+	return value.Write != nil || tracker.writes != nil && !tracker.stableOnly
+}
+
+// Multiple possible keys or stores can reach the same expression. Writes
+// are idempotent, so only expand a particular result once.
+func (tracker *Tracker) trackProjection(node *ast.Node, value *Trace) {
+	if tracker.writes == nil || tracker.writes.projected.AddIfAbsent(callSite{node, value}) {
+		tracker.TrackExpression(node, value)
+	}
 }
 
 // Only the write pass treats host aliases as possible references back to
@@ -368,7 +423,7 @@ func mutationTargets(ctx rule.RuleContext) mutationIndex {
 	writes.mutations = mutationIndex{
 		targets: make(map[*ast.Node][]mutation),
 		calls:   make(map[*ast.Node]callUse),
-		stores:  make(map[*ast.Node][]*ast.Node),
+		stores:  make(map[*ast.Node][]store),
 	}
 	var pending []indirectCall
 	var queued collections.Set[indirectCall]
@@ -452,9 +507,7 @@ func (tracker *Tracker) mutatorTrace(method string, returnsTarget bool) *Trace {
 				index.targets[inv.args[3]] = append(index.targets[inv.args[3]], receiver)
 			}
 			staticeval.VisitBuiltinTransfers(method, inv.args, func(dest, value *ast.Node, copied bool) {
-				if !copied {
-					index.stores[value] = append(index.stores[value], dest)
-				}
+				index.stores[value] = append(index.stores[value], store{dest, copied})
 			})
 		}
 	})
@@ -571,6 +624,35 @@ func (tracker *Tracker) mutationIndex() *mutationIndex {
 }
 
 func (tracker *Tracker) trackArgument(node *ast.Node, value *Trace) {
+	if flow := tracker.writes.instances[value]; flow != nil {
+		parent := node.Parent
+		switch parent.Kind {
+		case ast.KindPropertyAssignment, ast.KindShorthandPropertyAssignment, ast.KindSpreadAssignment:
+			tracker.trackProjection(parent.Parent, &flow.container)
+		case ast.KindArrayLiteralExpression:
+			tracker.trackProjection(parent, &flow.container)
+		case ast.KindSpreadElement:
+			if ast.IsArrayLiteralExpression(parent.Parent) {
+				tracker.trackProjection(parent.Parent, &flow.container)
+			}
+		case ast.KindCallExpression, ast.KindNewExpression:
+			index := tracker.mutationIndex()
+			for _, transfer := range index.stores[node] {
+				if !transfer.copied || value == &flow.container {
+					tracker.trackStore(transfer.target, value)
+				}
+			}
+			for _, target := range index.targets[node] {
+				if target.result != nil {
+					tracker.trackProjection(target.result, value)
+				}
+			}
+			if dest := tracker.possibleArrayDestination(parent); dest != nil {
+				tracker.trackStore(dest, value)
+			}
+		}
+		return
+	}
 	if value.Write == nil {
 		return
 	}
@@ -634,8 +716,10 @@ func (tracker *Tracker) checkUse(node *ast.Node, value *Trace, kind valueUse) {
 	if parent == nil || ast.IsExpressionStatement(parent) {
 		return
 	}
-	for _, dest := range index.stores[node] {
-		tracker.trackStore(dest, value)
+	for _, transfer := range index.stores[node] {
+		if !transfer.copied {
+			tracker.trackStore(transfer.target, value)
+		}
 	}
 	switch parent.Kind {
 	case ast.KindVariableDeclaration:
@@ -723,6 +807,15 @@ func (tracker *Tracker) checkUse(node *ast.Node, value *Trace, kind valueUse) {
 }
 
 func (tracker *Tracker) arrayDestination(call *ast.Node) *ast.Node {
+	if dest := tracker.possibleArrayDestination(call); dest != nil && tracker.writes.containers.HasBuiltinArrayMethods(dest) {
+		return dest
+	}
+	return nil
+}
+
+// A possible store is enough to follow a prototype link. Only a known
+// builtin method can establish that the argument did not otherwise escape.
+func (tracker *Tracker) possibleArrayDestination(call *ast.Node) *ast.Node {
 	callee := utils.SkipAssertionsAndParens(call.Expression())
 	if !ast.IsAccessExpression(callee) {
 		return nil
@@ -730,10 +823,7 @@ func (tracker *Tracker) arrayDestination(call *ast.Node) *ast.Node {
 	name, _ := tracker.propertyNames().EvalAccessExpressionName(callee)
 	switch name {
 	case "push", "unshift":
-		dest := utils.AccessExpressionObject(callee)
-		if tracker.writes.containers.HasBuiltinArrayMethods(dest) {
-			return dest
-		}
+		return utils.AccessExpressionObject(callee)
 	}
 	return nil
 }
@@ -741,7 +831,13 @@ func (tracker *Tracker) arrayDestination(call *ast.Node) *ast.Node {
 func (tracker *Tracker) trackStore(container *ast.Node, value *Trace) {
 	init, _ := tracker.writes.containers.ResolveContainerInitializer(container)
 	if init == nil || !ast.IsArrayLiteralExpression(init) && !ast.IsObjectLiteralExpression(init) {
-		value.Write()
+		if value.Write != nil {
+			value.Write()
+		}
+		return
+	}
+	if flow := tracker.writes.instances[value]; flow != nil {
+		tracker.trackProjection(init, &flow.container)
 		return
 	}
 	tracker.checkUse(init, value, containerUse)
