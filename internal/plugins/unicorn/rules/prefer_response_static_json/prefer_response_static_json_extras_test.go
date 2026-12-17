@@ -12,6 +12,66 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
+func TestPreferResponseStaticJSONExtras(t *testing.T) {
+	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &prefer_response_static_json.PreferResponseStaticJSONRule,
+		nil,
+		[]rule_tester.InvalidTestCase{
+			{
+				Code:     "new Response((JSON).stringify({ v: 1 }));",
+				FileName: "file.js",
+				Output:   []string{"Response.json({ v: 1 });"},
+				Errors:   []rule_tester.InvalidTestCaseError{expectedError(1, 14, 1, 30)},
+			},
+			{
+				Code:     "new Response((/* keep */ JSON).stringify(data));",
+				FileName: "file.js",
+				Errors:   []rule_tester.InvalidTestCaseError{expectedError(1, 14, 1, 41)},
+			},
+			{
+				Code:     "{ class Response {}\nnew Response(JSON.stringify({ v: 1 })); }",
+				FileName: "file.js",
+				Errors:   []rule_tester.InvalidTestCaseError{expectedError(2, 14, 2, 28)},
+			},
+			{
+				Code:     "{ const JSON = { stringify: () => \"redacted\" };\nnew Response(JSON.stringify({ v: 1 })); }",
+				FileName: "file.js",
+				Errors:   []rule_tester.InvalidTestCaseError{expectedError(2, 14, 2, 28)},
+			},
+			{
+				Code:     "function send(JSON) {\nnew Response((JSON).stringify(data));\n}",
+				FileName: "file.js",
+				Errors:   []rule_tester.InvalidTestCaseError{expectedError(2, 14, 2, 30)},
+			},
+			{
+				Code:     `new Response(JSON.stringify(Symbol("x")));`,
+				FileName: "file.js",
+				Errors:   []rule_tester.InvalidTestCaseError{expectedError(1, 14, 1, 28)},
+			},
+			{
+				Code:     "new Response(JSON.stringify((globalThis.Symbol() as unknown)!));",
+				FileName: "file.ts",
+				Errors:   []rule_tester.InvalidTestCaseError{expectedError(1, 14, 1, 28)},
+			},
+			{
+				Code:     "function f(Symbol) {\nreturn new Response(JSON.stringify(Symbol()));\n}",
+				FileName: "file.js",
+				Output:   []string{"function f(Symbol) {\nreturn Response.json(Symbol());\n}"},
+				Errors:   []rule_tester.InvalidTestCaseError{expectedError(2, 21, 2, 35)},
+			},
+			{
+				Code:     "const data = { v: 1 };\nconst opts = { get status() { data.v++; return 200; } };\nnew Response(JSON.stringify(data), { status: opts.status });",
+				FileName: "file.js",
+				Errors:   []rule_tester.InvalidTestCaseError{expectedError(3, 14, 3, 28)},
+			},
+			{
+				Code:     `new Response(JSON.stringify(data), { status: opts["status"] });`,
+				FileName: "file.js",
+				Errors:   []rule_tester.InvalidTestCaseError{expectedError(1, 14, 1, 28)},
+			},
+		},
+	)
+}
+
 func TestPreferResponseStaticJSONEditDemand(t *testing.T) {
 	r := prefer_response_static_json.PreferResponseStaticJSONRule
 	program, file, err := rule_tester.NewProgramHelper(fixtures.GetRootDir()).CreateTestProgram("new Response(JSON.stringify(data))", "edit-demand.js", "tsconfig.json")

@@ -29,13 +29,20 @@ var PreferResponseStaticJSONRule = rule.Rule{
 				call, ok := unicornutil.MatchDotMethodCall(utils.ESTreeRuntimeExpression(args[0]), unicornutil.DotMethodCallOptions{
 					Method: "stringify", ArgumentsLength: &one, RejectSpreadElement: true,
 				})
-				if !ok || !ast.IsIdentifier(call.Object) || call.Object.Text() != "JSON" {
+				if !ok {
+					return
+				}
+				receiver := utils.ESTreeRuntimeExpression(call.Object)
+				if !ast.IsIdentifier(receiver) || receiver.Text() != "JSON" {
 					return
 				}
 				ctx.ReportNodeWithDeferredFixes(call.Callee, rule.RuleMessage{
 					Id:          "prefer-response-static-json",
 					Description: "Prefer using `Response.json(…)` over `JSON.stringify()`.",
 				}, func() []rule.RuleFix {
+					if !unicornutil.IsGlobalReference(ctx, ctor) || !unicornutil.IsGlobalReference(ctx, receiver) {
+						return nil
+					}
 					return responseFixes(ctx, node, ctor, args[0], call.Call.Arguments()[0])
 				})
 			},
@@ -47,6 +54,11 @@ func responseFixes(ctx rule.RuleContext, node, ctor, call, data *ast.Node) []rul
 	// JSON.stringify can return undefined here, while Response.json throws.
 	value := utils.SkipAssertionsAndParens(data)
 	if utils.IsUndefinedIdentifier(value) || value.Kind == ast.KindVoidExpression || ast.IsArrowFunction(value) || ast.IsFunctionExpression(value) || ast.IsClassExpression(value) {
+		return nil
+	}
+	if ast.IsCallExpression(value) && utils.IsBuiltinGlobalCallee(value.Expression(), "Symbol", func(name string) bool {
+		return ctx.Globals.Access(name).IsDeclared()
+	}) {
 		return nil
 	}
 	// Response.json evaluates the remaining arguments before serialization.
@@ -105,7 +117,8 @@ func startsMultilineOperand(sf *ast.SourceFile, node *ast.Node, start, callee in
 
 func mayHaveSideEffects(node *ast.Node) bool {
 	var evaluator *staticeval.StaticStringEvaluator
-	if evaluator.HasSideEffect(node, false) {
+	// Reading an option through a getter can mutate the data being serialized.
+	if evaluator.HasSideEffect(node, true) {
 		return true
 	}
 	// Spreads can invoke getters or an iterator even when the operand is a literal.
