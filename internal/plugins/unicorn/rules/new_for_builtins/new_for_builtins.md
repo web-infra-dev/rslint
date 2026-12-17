@@ -57,6 +57,11 @@ when `g` refers to the global object and withholds the edit. A script-level
 assigning to `g.make` changes what `make()` calls. A top-level `let` binding,
 a function-local variable or a declaration in an ES module stays separate.
 
+In a `with` statement, a property can shadow a global name or its alias.
+For example, in `with (obj) { g.Array(1); }`, `g` could refer to `obj.g`.
+Rslint keeps the diagnostic and skips edits that depend on this lookup.
+A setter on `obj` can also receive a value assigned by name in the block.
+
 Top-level `this` also refers to the global object in a script, even with
 `"use strict"`. A non-strict function can receive the global object as
 `this` when called without a receiver. Rslint checks writes through that
@@ -86,6 +91,9 @@ For example, `const list = [globalThis]; list[0].Array = fn;` replaces
 Rslint skips edits when it cannot account for how a function or container
 uses a reference to the global object. This includes passing the object to
 an unknown function, even if that function happens to only read it.
+This includes implicit calls. In `globalThis instanceof Matcher`, a custom
+`Matcher[Symbol.hasInstance]` can receive the global object and replace
+`Array`. The same hook can change the contents of a later spread argument.
 Known writes to unrelated keys, such as `Object.assign(globalThis, {mode: 1})`,
 still allow a fix for `Array()`.
 

@@ -232,9 +232,8 @@ func transferAvailableAt(transfer staticReferenceTransfer, point *ast.Node) bool
 	if point == nil || executionRoot(point) != executionRoot(transfer.site) {
 		return true
 	}
-	switch point.Kind {
-	case ast.KindCallExpression, ast.KindNewExpression, ast.KindTaggedTemplateExpression:
-		// Callee and argument evaluation finish before the invocation itself.
+	if isEscapeSite(point) {
+		// Operands finish evaluating before a call or setter runs.
 		// Do not include the invocation's own stores as earlier transfers.
 		return transfer.site != point && evaluatedBy(transfer.site, point)
 	}

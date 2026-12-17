@@ -264,6 +264,14 @@ func (walk *aliasWalk) releaseCallers() {
 	}
 }
 
+type aliasPolicy uint8
+
+const (
+	possibleAliases aliasPolicy = iota
+	declaredAliases
+	replacementAliases
+)
+
 // Tracker follows flow-insensitive aliases and static properties. Active
 // bindings prevent cycles without suppressing reports from independent paths.
 // Mutable traversal state is private to a single tracker.
@@ -277,7 +285,7 @@ type Tracker struct {
 	callLimit         int
 	reports           map[callSite]int
 	writes            *writeTracker
-	stableOnly        bool
+	aliases           aliasPolicy
 	firstCalls        map[*ast.Node]*ast.Node
 }
 
@@ -364,12 +372,19 @@ func NewForReports(ctx rule.RuleContext) *Tracker {
 	return tracker
 }
 
-// NewForReplacement follows declaration-initialized, unwritten aliases only.
-// Replacing a whole receiver requires a definite value, so conditional/default
-// values and side-effecting pass-through expressions stop tracking.
+// NewForStableReads follows unwritten aliases with a direct initializer.
+// A read can merit a diagnostic even when its execution order is unknown.
+func NewForStableReads(ctx rule.RuleContext) *Tracker {
+	tracker := New(ctx)
+	tracker.aliases = declaredAliases
+	return tracker
+}
+
+// NewForReplacement additionally requires that lookup and initialization
+// cannot supply a different value, including along intermediate aliases.
 func NewForReplacement(ctx rule.RuleContext) *Tracker {
 	tracker := New(ctx)
-	tracker.stableOnly = true
+	tracker.aliases = replacementAliases
 	return tracker
 }
 
@@ -508,6 +523,10 @@ func (tracker *Tracker) TrackGlobal(name string, value *Trace) {
 			}
 			continue
 		}
+		// A with object can supply the name instead of the global binding.
+		if tracker.aliases == replacementAliases && reference.Flags&ast.NodeFlagsInWithStatement != 0 {
+			continue
+		}
 		if traceCanIgnoreReference(reference, value) {
 			continue
 		}
@@ -582,7 +601,7 @@ func (tracker *Tracker) TrackExpression(node *ast.Node, value *Trace) {
 		return
 	}
 	for node.Parent != nil && referenceValuePassesThrough(node, node.Parent) {
-		if tracker.stableOnly && !ast.IsOuterExpression(node.Parent, ast.OEKParentheses|ast.OEKAssertions|ast.OEKExpressionsWithTypeArguments) {
+		if tracker.aliases != possibleAliases && !ast.IsOuterExpression(node.Parent, ast.OEKParentheses|ast.OEKAssertions|ast.OEKExpressionsWithTypeArguments) {
 			return
 		}
 		node = node.Parent
@@ -592,8 +611,14 @@ func (tracker *Tracker) TrackExpression(node *ast.Node, value *Trace) {
 		return
 	}
 
-	if tracker.writes != nil && value.Write != nil && coercesReceiver(node, parent) {
-		tracker.recordConversion(value)
+	if tracker.writes != nil && value.Write != nil {
+		if tracker.escapesReceiver(node, value) {
+			value.Write()
+			return
+		}
+		if coercesReceiver(node, parent) {
+			tracker.recordConversion(value)
+		}
 	}
 
 	if object, property := utils.MemberExpressionParts(parent); object == node {
@@ -648,7 +673,7 @@ func (tracker *Tracker) TrackExpression(node *ast.Node, value *Trace) {
 			tracker.trackArgument(node, value)
 		}
 	case ast.KindBinaryExpression:
-		if tracker.stableOnly {
+		if tracker.aliases != possibleAliases {
 			return
 		}
 		binary := parent.AsBinaryExpression()
@@ -659,14 +684,14 @@ func (tracker *Tracker) TrackExpression(node *ast.Node, value *Trace) {
 			}
 		}
 	case ast.KindVariableDeclaration, ast.KindParameter, ast.KindBindingElement:
-		if tracker.stableOnly && parent.Kind != ast.KindVariableDeclaration {
+		if tracker.aliases != possibleAliases && parent.Kind != ast.KindVariableDeclaration {
 			return
 		}
 		if parent.Initializer() == node {
 			tracker.TrackBinding(parent.Name(), value)
 		}
 	case ast.KindShorthandPropertyAssignment:
-		if tracker.stableOnly {
+		if tracker.aliases != possibleAliases {
 			return
 		}
 		property := parent.AsShorthandPropertyAssignment()
@@ -674,10 +699,6 @@ func (tracker *Tracker) TrackExpression(node *ast.Node, value *Trace) {
 			tracker.trackArgument(node, value)
 		} else if property.ObjectAssignmentInitializer == node {
 			tracker.TrackBinding(property.Name(), value)
-		}
-	default:
-		if tracker.writes != nil && value.Write != nil && tracker.escapesReceiver(node, value) {
-			value.Write()
 		}
 	}
 }
@@ -729,21 +750,18 @@ func (tracker *Tracker) trackIdentifier(identifier *ast.Node, value *Trace) {
 	if utils.IsDeclarationIdentifier(identifier) {
 		key.symbol = utils.BindingNameSymbol(identifier)
 	} else {
-		if tracker.stableOnly {
+		if tracker.aliases != possibleAliases {
 			return
 		}
 		// Upstream looks up the nearest lexical variable for an assignment
 		// target, including a type parameter. Reads use value resolution.
 		key = tracker.resolveVariableKey(identifier, bindingResolutionMeaning|ast.SymbolFlagsType)
 	}
-	if key == (variableKey{}) {
-		return
-	}
-	if tracker.writes != nil && !tracker.stableOnly {
+	if tracker.writes != nil && tracker.aliases == possibleAliases {
 		tracker.followBinding(key, identifier, value, receiverUse)
-		return
+	} else if key != (variableKey{}) {
+		tracker.trackVariable(key, identifier, value)
 	}
-	tracker.trackVariable(key, identifier, value)
 }
 
 func (tracker *Tracker) resolveVariableKey(identifier *ast.Node, meaning ast.SymbolFlags) variableKey {
@@ -809,7 +827,7 @@ func (tracker *Tracker) replacementScope(identifier *ast.Node, key variableKey, 
 		return nil
 	}
 	for _, ref := range refs {
-		if ref.Pos() >= declaration.End() && !utils.IsWriteReference(ref) {
+		if !utils.IsWriteReference(ref) {
 			continue
 		}
 		if tracker.resolveVariableKey(ref, bindingResolutionMeaning) != key {
@@ -855,8 +873,8 @@ func (tracker *Tracker) CanRemoveRead(expr *ast.Node) bool {
 		tracker.initializedAt(ast.GetRootDeclaration(symbol.ValueDeclaration()), ref)
 }
 
-// A function declaration can run from the start of its enclosing block,
-// even if the reference in its body follows the alias in source order.
+// A function declaration can precede its first call or follow it. Only
+// the call sites establish when its body reads a captured binding.
 func (tracker *Tracker) initializedAt(decl, ref *ast.Node) bool {
 	root := cfg.RootOf(decl)
 	for fn := cfg.RootOf(ref); fn != nil && fn != root; fn = cfg.RootOf(fn) {
@@ -865,7 +883,7 @@ func (tracker *Tracker) initializedAt(decl, ref *ast.Node) bool {
 			return first != nil && first.Pos() >= decl.End()
 		}
 	}
-	return true
+	return ref.Pos() >= decl.End()
 }
 
 // Scan the calls once even when a function reads many captured aliases.
@@ -953,17 +971,13 @@ func (tracker *Tracker) references(key variableKey, identifier *ast.Node, value 
 		references = tracker.names.refsForName(identifier.Text())
 	}
 	// Check the original references before filtering out writes for traversal.
-	var scope, varDecl *ast.Node
-	if tracker.stableOnly {
+	var scope, decl *ast.Node
+	if tracker.aliases != possibleAliases {
 		scope = tracker.replacementScope(identifier, key, value, references)
 		if scope == nil {
 			return nil
 		}
-		// An early var read can propagate undefined into another binding
-		// without throwing. Check it before following any further aliases.
-		if key.symbol.Flags()&ast.SymbolFlagsFunctionScopedVariable != 0 {
-			varDecl = ast.GetRootDeclaration(identifier.Parent)
-		}
+		decl = ast.GetRootDeclaration(identifier.Parent)
 	}
 	if tracker.names != nil {
 		tracker.names.ensureModuleDecls()
@@ -975,12 +989,25 @@ func (tracker *Tracker) references(key variableKey, identifier *ast.Node, value 
 
 	var reads []*ast.Node
 	for _, reference := range references {
-		if ast.IsWriteOnlyAccess(reference) || scope != nil && !ast.IsNodeDescendantOf(reference, scope) ||
-			varDecl != nil && !tracker.initializedAt(varDecl, reference) {
+		if ast.IsWriteOnlyAccess(reference) || scope != nil && !ast.IsNodeDescendantOf(reference, scope) {
 			continue
 		}
 		if checkKey && tracker.resolveVariableKey(reference, bindingResolutionMeaning) != key {
 			continue
+		}
+		switch tracker.aliases {
+		case declaredAliases:
+			// An earlier callback body may run later. A synchronous read
+			// before the initializer cannot see this value.
+			if reference.Pos() < decl.End() && cfg.RunsSynchronouslyIn(reference, cfg.RootOf(decl)) {
+				continue
+			}
+		case replacementAliases:
+			// An early var read can silently pass undefined to another alias.
+			if utils.CrossesWithScope(reference, key.symbol) ||
+				(decl.Parent.Flags&ast.NodeFlagsBlockScoped == 0 || reference.Pos() < decl.End()) && !tracker.initializedAt(decl, reference) {
+				continue
+			}
 		}
 		reads = append(reads, reference)
 	}
@@ -1031,7 +1058,7 @@ func (tracker *Tracker) staticPropertyName(node *ast.Node) (string, bool) {
 
 func (tracker *Tracker) propertyNames() *staticeval.StaticStringEvaluator {
 	if tracker.propertyEvaluator == nil {
-		if tracker.stableOnly {
+		if tracker.aliases != possibleAliases {
 			tracker.propertyEvaluator = staticeval.NewStaticStringEvaluatorForLiteralKeys()
 		} else {
 			tracker.propertyEvaluator = staticeval.NewStaticStringEvaluatorWithoutScope()

@@ -41,9 +41,12 @@ expressions are skipped. For example, after `let N = Number; N = {NaN: 42};`,
 expressions such as `(sideEffect(), Number).NaN`. Stable aliases such as
 `const N = Number; N.NaN` still receive fixes.
 
-Replacing `N.NaN` also removes the read of `N`. For example, in
+Replacing `N.NaN` removes the read of `N`. In
 `read(); const N = Number; function read() { return N.NaN; }`, that read
-throws before initialization. Rslint reports the access and skips the fix.
+throws before initialization. Rslint also reports the access in callbacks
+such as `var N = Number; function read() { return N.NaN; } items.map(read);`.
+It skips the fix when it cannot establish when the callback runs or when a
+`with` object could supply a different value.
 
 ## Original Documentation
 

@@ -1030,7 +1030,7 @@ func (staticEvaluator *StaticStringEvaluator) resolveIdentifierInitializerUnchec
 		return nil, nil, false, false
 	}
 
-	symbol := staticEvaluator.referenceSymbol(expr)
+	symbol := staticEvaluator.readSymbol(expr)
 	if symbol == nil || len(symbol.Declarations()) != 1 {
 		return nil, nil, false, false
 	}
@@ -2525,7 +2525,8 @@ func (staticEvaluator *StaticStringEvaluator) isBuiltinValue(node *ast.Node, nam
 }
 
 func (staticEvaluator *StaticStringEvaluator) isBuiltinIdentifier(node *ast.Node, name string) bool {
-	if !isIdentifierWithText(node, name) || staticEvaluator.GlobalAccess != nil && !staticEvaluator.GlobalAccess(name).IsDeclared() {
+	if !isIdentifierWithText(node, name) || node.Flags&ast.NodeFlagsInWithStatement != 0 ||
+		staticEvaluator.GlobalAccess != nil && !staticEvaluator.GlobalAccess(name).IsDeclared() {
 		return false
 	}
 	if refs, ok := staticEvaluator.referenceResolver.(interface {
@@ -2751,7 +2752,7 @@ func (staticEvaluator *StaticStringEvaluator) computeReferenceFlags() {
 		})
 		// Process calls after their callee and arguments so nested built-in
 		// stores are available when propagating the outer invocation's escapes.
-		if staticEvaluator.trackCallEscapes && (node.Kind == ast.KindCallExpression || node.Kind == ast.KindNewExpression || node.Kind == ast.KindTaggedTemplateExpression) {
+		if staticEvaluator.trackCallEscapes && isEscapeSite(node) {
 			calls = append(calls, node)
 		}
 	}
@@ -3073,11 +3074,26 @@ func (staticEvaluator *StaticStringEvaluator) markReference(node *ast.Node, flag
 	}
 }
 
+// A lexical binding is still a possible write target inside with, but
+// reading the name can produce a property of the with object instead.
+func (staticEvaluator *StaticStringEvaluator) readSymbol(node *ast.Node) *ast.Symbol {
+	symbol := staticEvaluator.referenceSymbol(node)
+	if utils.CrossesWithScope(node, symbol) {
+		return nil
+	}
+	return symbol
+}
+
 func (staticEvaluator *StaticStringEvaluator) referenceSymbol(node *ast.Node) *ast.Symbol {
 	if staticEvaluator.referenceResolver != nil {
 		if symbol := staticEvaluator.referenceResolver.Resolve(node); symbol != nil {
 			return symbol
 		}
+	}
+	// GetSymbolAtLocation gives no answer in a with body. ResolveName
+	// still supplies the lexical candidate needed to track possible writes.
+	if node.Flags&ast.NodeFlagsInWithStatement != 0 && staticEvaluator.typeChecker != nil {
+		return staticEvaluator.typeChecker.ResolveName(node.Text(), node, ast.SymbolFlagsValue|ast.SymbolFlagsAlias, false)
 	}
 	return utils.GetReferenceSymbol(node, staticEvaluator.typeChecker)
 }

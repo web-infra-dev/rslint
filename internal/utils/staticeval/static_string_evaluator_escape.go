@@ -17,10 +17,49 @@ func (staticEvaluator *StaticStringEvaluator) invalidateMutationValues() {
 	}
 }
 
+func isEscapeSite(node *ast.Node) bool {
+	return ast.IsCallOrNewExpression(node) || ast.IsTaggedTemplateExpression(node) ||
+		ast.IsInstanceOfExpression(node) || ast.IsWithStatement(node) ||
+		node.Flags&ast.NodeFlagsInWithStatement != 0 && (ast.IsAssignmentExpression(node, false) ||
+			ast.IsVariableDeclaration(node) && node.Initializer() != nil && node.Parent.Flags&ast.NodeFlagsBlockScoped == 0)
+}
+
 // Unknown calls may retain and mutate the receiver and every reference passed
 // to them. No function-body execution is needed: invalidate reachable values
 // while retaining primitive bindings and operations already proven static.
 func (staticEvaluator *StaticStringEvaluator) markCallEscapes(node *ast.Node) {
+	switch node.Kind {
+	case ast.KindWithStatement:
+		staticEvaluator.markReference(node.AsWithStatement().Expression, staticCallEscapeFlags)
+		return
+	case ast.KindVariableDeclaration:
+		// A var initializer assigns by name and can invoke a with setter.
+		utils.CollectBindingNames(node.Name(), func(id *ast.Node, _ string) {
+			if utils.CrossesWithScope(id, utils.BindingNameSymbol(id)) {
+				staticEvaluator.markReference(node.Initializer(), staticCallEscapeFlags)
+			}
+		})
+		return
+	case ast.KindBinaryExpression:
+		binary := node.AsBinaryExpression()
+		if ast.IsInstanceOfExpression(node) {
+			// right[Symbol.hasInstance](left) can modify either operand.
+			staticEvaluator.markReference(binary.Left, staticCallEscapeFlags)
+			staticEvaluator.markReference(binary.Right, staticCallEscapeFlags|staticReferenceCallReceiver)
+			return
+		}
+		checkSetter := func(id *ast.Node) {
+			if utils.CrossesWithScope(id, staticEvaluator.referenceSymbol(id)) {
+				staticEvaluator.markReference(binary.Right, staticCallEscapeFlags)
+			}
+		}
+		if ast.IsDestructuringAssignment(node) {
+			utils.VisitDestructuringIdentifiers(binary.Left, checkSetter)
+		} else if id := utils.SkipAssertionsAndParens(binary.Left); ast.IsIdentifier(id) {
+			checkSetter(id)
+		}
+		return
+	}
 	if staticEvaluator.evalValue(node).ok {
 		return
 	}
@@ -125,7 +164,7 @@ func (staticEvaluator *StaticStringEvaluator) isEmptyFunctionCall(node *ast.Node
 		return false
 	}
 	if ast.IsIdentifier(node) {
-		symbol := staticEvaluator.referenceSymbol(node)
+		symbol := staticEvaluator.readSymbol(node)
 		if symbol == nil || visiting[symbol] || len(symbol.Declarations()) != 1 || staticEvaluator.hasWrites(symbol) {
 			return false
 		}

@@ -5,6 +5,25 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
 )
 
+// CrossesWithScope reports whether a with object can intercept the lookup
+// of an identifier before it reaches its lexical binding. The object expression
+// runs outside that with environment, and inner lexical bindings take priority.
+func CrossesWithScope(identifier *ast.Node, binding *ast.Symbol) bool {
+	if identifier.Flags&ast.NodeFlagsInWithStatement == 0 {
+		return false
+	}
+	for child := identifier; child.Parent != nil; child = child.Parent {
+		scope := child.Parent
+		if ast.IsWithStatement(scope) && scope.AsWithStatement().Statement == child {
+			return true
+		}
+		if binding != nil && scope.Locals() != nil && scope.Locals().Get(identifier.Text()) == binding {
+			return false
+		}
+	}
+	return false
+}
+
 // IsNameShadowedBetween walks from `node` up to (but not including) `boundary`,
 // returning true if any intermediate scope introduces a binding for `name`.
 //

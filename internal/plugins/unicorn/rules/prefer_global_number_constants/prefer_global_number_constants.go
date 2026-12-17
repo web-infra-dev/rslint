@@ -8,32 +8,70 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils/referencetracker"
 )
 
+type numberConstant struct {
+	property, replacement, global string
+}
+
+func walkNumberConstants(tracker *referencetracker.Tracker, visit func(*ast.Node, numberConstant)) {
+	properties := make(map[string]*referencetracker.Trace, 3)
+	for _, constant := range []numberConstant{
+		{"NaN", "NaN", "NaN"},
+		{"POSITIVE_INFINITY", "Infinity", "Infinity"},
+		{"NEGATIVE_INFINITY", "-Infinity", "Infinity"},
+	} {
+		properties[constant.property] = &referencetracker.Trace{Read: func(node *ast.Node) {
+			visit(node, constant)
+		}}
+	}
+	tracker.TrackGlobals(map[string]*referencetracker.Trace{"Number": {Properties: properties}})
+}
+
+// Only a fix removes the receiver. Check the entire alias path, since even
+// an initialized local can have captured an earlier var binding as undefined.
+func replaceableReads(ctx rule.RuleContext) map[*ast.Node]bool {
+	tracker := referencetracker.NewForReplacement(ctx)
+	reads := make(map[*ast.Node]bool)
+	walkNumberConstants(tracker, func(node *ast.Node, _ numberConstant) {
+		if ast.IsAccessExpression(node) && tracker.CanRemoveRead(node) {
+			reads[node] = true
+		}
+	})
+	return reads
+}
+
 var PreferGlobalNumberConstantsRule = rule.Rule{
 	Name: "unicorn/prefer-global-number-constants", Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		return rule.RuleListeners{rule.ListenerOnExit(ast.KindEndOfFile): func(*ast.Node) {
 			reported := make(map[*ast.Node]bool)
-			tracker := referencetracker.NewForReplacement(ctx)
-			properties := make(map[string]*referencetracker.Trace, 3)
-			for _, constant := range []struct{ property, replacement, global string }{{"NaN", "NaN", "NaN"}, {"POSITIVE_INFINITY", "Infinity", "Infinity"}, {"NEGATIVE_INFINITY", "-Infinity", "Infinity"}} {
-				properties[constant.property] = &referencetracker.Trace{Read: func(node *ast.Node) {
-					if reported[node] {
-						return
+			var replaceable map[*ast.Node]bool
+			walkNumberConstants(referencetracker.NewForStableReads(ctx), func(node *ast.Node, constant numberConstant) {
+				if reported[node] {
+					return
+				}
+				reported[node] = true
+				parent := utils.ESTreeParent(node)
+				if (parent != nil && parent.Kind == ast.KindDeleteExpression) || utils.IsWriteReference(node) ||
+					!ctx.Refs.IsGlobalNameReference(node, constant.global, ast.SymbolFlagsValue|ast.SymbolFlagsType|ast.SymbolFlagsNamespace|ast.SymbolFlagsAlias) {
+					return
+				}
+				ctx.ReportNodeWithDeferredFixes(node, rule.RuleMessage{
+					Id:          "prefer-global-number-constants",
+					Description: "Prefer `" + constant.replacement + "` over `Number." + constant.property + "`.",
+					Data:        map[string]string{"replacement": constant.replacement, "property": constant.property},
+				}, func() []rule.RuleFix {
+					if !ast.IsAccessExpression(node) || constant.property == "NEGATIVE_INFINITY" || utils.HasCommentInsideNode(ctx.SourceFile, node) {
+						return nil
 					}
-					reported[node] = true
-					parent := utils.ESTreeParent(node)
-					if (parent != nil && parent.Kind == ast.KindDeleteExpression) || utils.IsWriteReference(node) || !ctx.Refs.IsGlobalNameReference(node, constant.global, ast.SymbolFlagsValue|ast.SymbolFlagsType|ast.SymbolFlagsNamespace|ast.SymbolFlagsAlias) {
-						return
+					if replaceable == nil {
+						replaceable = replaceableReads(ctx)
 					}
-					ctx.ReportNodeWithDeferredFixes(node, rule.RuleMessage{Id: "prefer-global-number-constants", Description: "Prefer `" + constant.replacement + "` over `Number." + constant.property + "`.", Data: map[string]string{"replacement": constant.replacement, "property": constant.property}}, func() []rule.RuleFix {
-						if !ast.IsAccessExpression(node) || constant.property == "NEGATIVE_INFINITY" || utils.HasCommentInsideNode(ctx.SourceFile, node) || !tracker.CanRemoveRead(node) {
-							return nil
-						}
-						return []rule.RuleFix{rule.RuleFixReplace(ctx.SourceFile, node, constant.replacement)}
-					})
-				}}
-			}
-			tracker.TrackGlobals(map[string]*referencetracker.Trace{"Number": {Properties: properties}})
+					if !replaceable[node] {
+						return nil
+					}
+					return []rule.RuleFix{rule.RuleFixReplace(ctx.SourceFile, node, constant.replacement)}
+				})
+			})
 		}}
 	},
 }

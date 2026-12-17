@@ -346,7 +346,7 @@ func (tracker *Tracker) prototypeKey(expr *ast.Node) prototypeLinks {
 		return bothLinks
 	}
 	symbol := tracker.ctx.Refs.ResolveInFile(expr)
-	if symbol == nil || len(symbol.Declarations()) != 1 {
+	if symbol == nil || len(symbol.Declarations()) != 1 || utils.CrossesWithScope(expr, symbol) {
 		return bothLinks
 	}
 	decl := symbol.Declarations()[0]
@@ -519,6 +519,12 @@ func coercesReceiver(node, parent *ast.Node) bool {
 func (tracker *Tracker) escapesReceiver(node *ast.Node, value *Trace) bool {
 	parent := node.Parent
 	switch parent.Kind {
+	case ast.KindBinaryExpression:
+		// The right operand's Symbol.hasInstance receives the left operand.
+		return ast.IsInstanceOfExpression(parent) && parent.AsBinaryExpression().Left == node
+	case ast.KindWithStatement:
+		// Bare identifiers in the body can read and write this object's properties.
+		return parent.AsWithStatement().Expression == node
 	case ast.KindTemplateSpan:
 		return parent.Parent.Parent.Kind == ast.KindTaggedTemplateExpression
 	case ast.KindReturnStatement, ast.KindArrowFunction:
@@ -670,11 +676,10 @@ type indirectCall struct {
 // Collect function values before dispatching indirect calls. An adapter can
 // itself invoke another adapter, regardless of alias declaration order.
 func mutationTargets(ctx rule.RuleContext) mutationIndex {
-	tracker := New(ctx)
-	tracker.initWrites()
 	// A possible alias is enough to invalidate an edit. A call is trusted
 	// only if its callee satisfies the replacement walk's stability checks.
-	tracker.stableOnly = true
+	tracker := NewForReplacement(ctx)
+	tracker.initWrites()
 	tracker.callLimit = 1
 	writes := tracker.writes
 	writes.mutations = mutationIndex{
@@ -960,6 +965,15 @@ type writeBinding struct {
 // Follow each binding once per use. A local may hold both the object itself
 // and a container or function that carries a reference to it.
 func (tracker *Tracker) followBinding(key variableKey, identifier *ast.Node, value *Trace, kind valueUse) {
+	// A with setter can receive the value, its container or a bound
+	// function. This depends on the assignment site, even for a seen binding.
+	if value.Write != nil && utils.CrossesWithScope(identifier, key.symbol) {
+		value.Write()
+		return
+	}
+	if key == (variableKey{}) {
+		return
+	}
 	binding := writeBinding{key, value, kind}
 	if tracker.writes.seen[binding] {
 		return
