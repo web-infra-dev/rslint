@@ -136,7 +136,12 @@ func (tracker *Tracker) TrackGlobalWrites(globalObject *Trace) {
 	arrayPrototype.Properties = map[string]*Trace{"constructor": globals["Array"]}
 	prototype.Properties = map[string]*Trace{"constructor": globals["Object"]}
 	tracker.writes.global = &Trace{Properties: globals, Write: globalObject.Write}
-	tracker.trackGlobalReceivers()
+	// A spread also calls %ArrayIteratorPrototype%.next. Unlike
+	// Array.prototype, that prototype has no global constructor binding.
+	iteratorPrototype := &Trace{Write: arrayPrototype.Write, Properties: map[string]*Trace{
+		"next": {Write: arrayPrototype.Write},
+	}}
+	tracker.trackGlobalReceivers(iteratorPrototype)
 	// A method installed on the receiver or its prototype can write
 	// through this. Calls and installations can arrive in either order.
 	for key, use := range tracker.writes.members {
@@ -157,10 +162,10 @@ func (tracker *Tracker) TrackGlobalWrites(globalObject *Trace) {
 // The receiver of a prototype read can come from any expression, including
 // a call, an iterator or a nested container. Start at the read so only the
 // uses of the exposed constructor or prototype need to be followed.
-func (tracker *Tracker) trackGlobalReceivers() {
+func (tracker *Tracker) trackGlobalReceivers(iteratorPrototype *Trace) {
 	global := tracker.writes.global
 	globals := global.Properties
-	links := make(map[prototypeLinks][]*Trace)
+	links := map[prototypeLinks][]*Trace{protoLink: {iteratorPrototype}}
 	for _, root := range globals {
 		if proto := root.Properties["prototype"]; proto != nil {
 			links[constructorLink] = append(links[constructorLink], root)
@@ -543,6 +548,15 @@ func isMethodCall(node *ast.Node) bool {
 		ast.IsTaggedTemplateExpression(parent) && parent.AsTaggedTemplateExpression().Tag == member
 }
 
+func (tracker *Tracker) recordMethodCall(value *Trace, name string, known bool, member *ast.Node) {
+	tracker.recordMember(value, name, known, memberCalled)
+	// Object.prototype.valueOf returns its receiver. Only a direct method
+	// call keeps that receiver when the function is read through a member.
+	if known && name == "valueOf" {
+		tracker.trackProjection(utils.OutermostTransparentExpression(member).Parent, value)
+	}
+}
+
 type member struct {
 	receiver *Trace
 	name     string
@@ -762,13 +776,16 @@ func (tracker *Tracker) mutatorTrace(method string, returnsTarget bool) *Trace {
 		}
 		if len(inv.args) != 0 {
 			index.targets[inv.args[0]] = append(index.targets[inv.args[0]], m)
-			if method == "set" && len(inv.args) >= 4 {
-				// Reflect.set looks up the setter on the target but calls it
-				// with the receiver as this. Only a plain data target limits
-				// the effect on that receiver to the supplied key.
-				receiver := m
-				receiver.uncertain = !tracker.hasPlainSetTarget(inv)
-				index.targets[inv.args[3]] = append(index.targets[inv.args[3]], receiver)
+			if method == "set" && len(inv.args) >= 3 {
+				// A setter on the target receives the value as its argument
+				// and the optional receiver as this. It can mutate either.
+				m.uncertain = !tracker.hasPlainSetTarget(inv)
+				if m.uncertain {
+					index.targets[inv.args[2]] = append(index.targets[inv.args[2]], m)
+				}
+				if receiver := inv.argument(3); receiver != nil {
+					index.targets[receiver] = append(index.targets[receiver], m)
+				}
 			}
 			staticeval.VisitBuiltinTransfers(method, inv.args, func(dest, value *ast.Node, copied bool) {
 				if !copied {
@@ -781,7 +798,21 @@ func (tracker *Tracker) mutatorTrace(method string, returnsTarget bool) *Trace {
 
 func (tracker *Tracker) hasPlainSetTarget(inv invocation) bool {
 	target, unchanged := tracker.writes.containers.ResolveCallArgument(inv.args[0], inv.call)
-	if !unchanged || !ast.IsObjectLiteralExpression(target) {
+	if !unchanged {
+		return false
+	}
+	// ArraySetLength coerces the value, even when the array is supplied
+	// separately as the receiver of a write to an ordinary object.
+	if ast.IsArrayLiteralExpression(target) || len(inv.args) >= 4 {
+		key, known := tracker.propertyNames().EvalToString(inv.args[1])
+		if !known || key == "length" {
+			return false
+		}
+		if ast.IsArrayLiteralExpression(target) {
+			return staticeval.HasOwnArrayProperty(target, key)
+		}
+	}
+	if !ast.IsObjectLiteralExpression(target) {
 		return false
 	}
 	for _, property := range target.AsObjectLiteralExpression().Properties.Nodes {
@@ -1023,6 +1054,10 @@ func (tracker *Tracker) checkUse(node *ast.Node, value *Trace, kind valueUse) {
 			// Target-returning operations preserve the container identity.
 			if targets := index.targets[node]; len(targets) != 0 {
 				for _, target := range targets {
+					if target.uncertain {
+						value.Write()
+						return
+					}
 					if target.result != nil {
 						tracker.checkUse(target.result, value, kind)
 					}

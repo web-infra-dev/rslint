@@ -116,6 +116,14 @@ func NewStaticStringEvaluatorWithoutScope() *StaticStringEvaluator {
 	return staticEvaluator
 }
 
+// NewStaticStringEvaluatorForLiteralKeys folds primitive expressions without
+// assuming property reads, method calls or object coercions use builtins.
+func NewStaticStringEvaluatorForLiteralKeys() *StaticStringEvaluator {
+	e := NewStaticStringEvaluatorWithoutScope()
+	e.primitiveConstantsOnly = true
+	return e
+}
+
 type staticNullValue struct{}
 type staticUndefinedValue struct{}
 
@@ -1867,6 +1875,20 @@ func staticNumberShapedKey(key string) bool {
 	default:
 		return key[0] >= '0' && key[0] <= '9'
 	}
+}
+
+// HasOwnArrayProperty reports whether a literal defines a data property for
+// key. A hole can expose an inherited accessor, and a spread shifts indices.
+func HasOwnArrayProperty(array *ast.Node, key string) bool {
+	elements := array.AsArrayLiteralExpression().Elements.Nodes
+	if slices.ContainsFunc(elements, ast.IsSpreadElement) {
+		return false
+	}
+	if key == "length" {
+		return true
+	}
+	index, ok := staticArrayIndex(key)
+	return ok && index < len(elements) && elements[index].Kind != ast.KindOmittedExpression
 }
 
 // staticArrayIndex parses key as a canonical array index string: decimal

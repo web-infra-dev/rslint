@@ -142,6 +142,10 @@ func TestPreferGlobalNumberConstantsStableReferences(t *testing.T) {
 			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "prefer-global-number-constants", Message: "Prefer `NaN` over `Number.NaN`."}},
 		})
 	}
+	invalid = append(invalid, rule_tester.InvalidTestCase{
+		Code: "read(); const N = Number; function read() { return N.NaN; }", FileName: "case.js", Output: []string{},
+		Errors: []rule_tester.InvalidTestCaseError{{MessageId: "prefer-global-number-constants", Message: "Prefer `NaN` over `Number.NaN`."}},
+	})
 	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &prefer_global_number_constants.PreferGlobalNumberConstantsRule, valid, invalid)
 }
 

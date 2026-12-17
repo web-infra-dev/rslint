@@ -7,6 +7,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/cfg"
 	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
@@ -277,6 +278,7 @@ type Tracker struct {
 	reports           map[callSite]int
 	writes            *writeTracker
 	stableOnly        bool
+	firstCalls        map[*ast.Node]*ast.Node
 }
 
 // Preserve ordinary upstream duplicates without expanding exponentially many
@@ -610,7 +612,7 @@ func (tracker *Tracker) TrackExpression(node *ast.Node, value *Trace) {
 			case isMemberWrite(parent):
 				tracker.recordMember(value, name, ok, memberWritten)
 			case tracker.writes != nil && isMethodCall(parent):
-				tracker.recordMember(value, name, ok, memberCalled)
+				tracker.recordMethodCall(value, name, ok, parent)
 			}
 		}
 		// Recording a possible call on the receiver does not account for
@@ -785,6 +787,11 @@ func (tracker *Tracker) resolveVariableKey(identifier *ast.Node, meaning ast.Sym
 // replacementScope returns the region where the alias initializer is definite.
 // The caller has already verified that identifier is a declaration name.
 func (tracker *Tracker) replacementScope(identifier *ast.Node, key variableKey, value *Trace, refs []*ast.Node) *ast.Node {
+	// A script var can be reassigned through a property of the global
+	// object without a single write reference to its identifier.
+	if tracker.isScriptProperty(key.symbol) {
+		return nil
+	}
 	declaration := identifier.Parent
 	for _, other := range key.symbol.Declarations() {
 		if other != declaration && utils.LexicalBlockOfNamespace(other) == nil &&
@@ -812,12 +819,16 @@ func (tracker *Tracker) replacementScope(identifier *ast.Node, key variableKey, 
 			return nil
 		}
 	}
+	stmt := declaration.Parent.Parent
 	if declaration.Parent.Flags&ast.NodeFlagsBlockScoped != 0 {
-		return tracker.ctx.SourceFile.AsNode()
+		// A switch can enter another clause without running this initializer.
+		if ast.IsVariableStatement(stmt) {
+			return stmt.Parent
+		}
+		return stmt
 	}
 	// A plain block runs unconditionally within its enclosing list. A var
 	// initializer inside a branch, loop body or switch clause may be skipped.
-	stmt := declaration.Parent.Parent
 	for ast.IsBlock(stmt.Parent) {
 		stmt = stmt.Parent
 	}
@@ -826,6 +837,60 @@ func (tracker *Tracker) replacementScope(identifier *ast.Node, key variableKey, 
 		return stmt.Parent
 	}
 	return stmt
+}
+
+// CanRemoveRead checks whether dropping a tracked alias read can suppress
+// a temporal dead zone error. Edits that retain the read need no such check.
+func (tracker *Tracker) CanRemoveRead(expr *ast.Node) bool {
+	const wrappers = ast.OEKParentheses | ast.OEKAssertions | ast.OEKExpressionsWithTypeArguments
+	ref := ast.SkipOuterExpressions(expr, wrappers)
+	for ast.IsAccessExpression(ref) {
+		ref = ast.SkipOuterExpressions(ref.Expression(), wrappers)
+	}
+	if !ast.IsIdentifier(ref) {
+		return false
+	}
+	symbol := tracker.resolveVariableKey(ref, bindingResolutionMeaning).symbol
+	return symbol == nil || symbol.ValueDeclaration() != nil &&
+		tracker.initializedAt(ast.GetRootDeclaration(symbol.ValueDeclaration()), ref)
+}
+
+// A function declaration can run from the start of its enclosing block,
+// even if the reference in its body follows the alias in source order.
+func (tracker *Tracker) initializedAt(decl, ref *ast.Node) bool {
+	root := cfg.RootOf(decl)
+	for fn := cfg.RootOf(ref); fn != nil && fn != root; fn = cfg.RootOf(fn) {
+		if ast.IsFunctionDeclaration(fn) && ast.IsNodeDescendantOf(decl, fn.Parent) {
+			first := tracker.firstLocalCall(fn)
+			return first != nil && first.Pos() >= decl.End()
+		}
+	}
+	return true
+}
+
+// Scan the calls once even when a function reads many captured aliases.
+func (tracker *Tracker) firstLocalCall(fn *ast.Node) *ast.Node {
+	if first, ok := tracker.firstCalls[fn]; ok {
+		return first
+	}
+	root := cfg.RootOf(fn)
+	var first *ast.Node
+	if !tracker.everyLocalCall(fn, func(call *ast.Node) bool {
+		if !ast.IsNodeDescendantOf(call, fn.Parent) || !cfg.RunsSynchronouslyIn(call, root) {
+			return false
+		}
+		if first == nil || call.Pos() < first.Pos() {
+			first = call
+		}
+		return true
+	}) {
+		first = nil
+	}
+	if tracker.firstCalls == nil {
+		tracker.firstCalls = make(map[*ast.Node]*ast.Node)
+	}
+	tracker.firstCalls[fn] = first
+	return first
 }
 
 func (tracker *Tracker) trackVariable(key variableKey, identifier *ast.Node, value *Trace) {
@@ -888,11 +953,16 @@ func (tracker *Tracker) references(key variableKey, identifier *ast.Node, value 
 		references = tracker.names.refsForName(identifier.Text())
 	}
 	// Check the original references before filtering out writes for traversal.
-	var scope *ast.Node
+	var scope, varDecl *ast.Node
 	if tracker.stableOnly {
 		scope = tracker.replacementScope(identifier, key, value, references)
 		if scope == nil {
 			return nil
+		}
+		// An early var read can propagate undefined into another binding
+		// without throwing. Check it before following any further aliases.
+		if key.symbol.Flags()&ast.SymbolFlagsFunctionScopedVariable != 0 {
+			varDecl = ast.GetRootDeclaration(identifier.Parent)
 		}
 	}
 	if tracker.names != nil {
@@ -905,7 +975,8 @@ func (tracker *Tracker) references(key variableKey, identifier *ast.Node, value 
 
 	var reads []*ast.Node
 	for _, reference := range references {
-		if ast.IsWriteOnlyAccess(reference) || (scope != nil && !ast.IsNodeDescendantOf(reference, scope)) {
+		if ast.IsWriteOnlyAccess(reference) || scope != nil && !ast.IsNodeDescendantOf(reference, scope) ||
+			varDecl != nil && !tracker.initializedAt(varDecl, reference) {
 			continue
 		}
 		if checkKey && tracker.resolveVariableKey(reference, bindingResolutionMeaning) != key {
@@ -960,7 +1031,11 @@ func (tracker *Tracker) staticPropertyName(node *ast.Node) (string, bool) {
 
 func (tracker *Tracker) propertyNames() *staticeval.StaticStringEvaluator {
 	if tracker.propertyEvaluator == nil {
-		tracker.propertyEvaluator = staticeval.NewStaticStringEvaluatorWithoutScope()
+		if tracker.stableOnly {
+			tracker.propertyEvaluator = staticeval.NewStaticStringEvaluatorForLiteralKeys()
+		} else {
+			tracker.propertyEvaluator = staticeval.NewStaticStringEvaluatorWithoutScope()
+		}
 	}
 	return tracker.propertyEvaluator
 }

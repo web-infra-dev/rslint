@@ -591,6 +591,12 @@ func TestReplacementReferences(t *testing.T) {
 		{"let target = api; interface target {} target = other; target.fn();", nil},
 		{"if (ok) var target = api; target.fn();", nil},
 		{"{ var target = api; } target.fn();", []string{"read: target.fn", "call: target.fn()"}},
+		{"early(); var target = api; function early() { target.fn(1); } target.fn(2);", []string{"read: target.fn", "call: target.fn(2)"}},
+		{"var target = api; function late() { target.fn(); } late();", []string{"read: target.fn", "call: target.fn()"}},
+		{"early(); var target = api; function early() { (() => target.fn())(); }", nil},
+		{"const target = api; const f = () => target.fn();", []string{"read: target.fn", "call: target.fn()"}},
+		{`api["fn".slice(0)]();`, nil},
+		{`api["f" + "n"]();`, []string{`read: api["f" + "n"]`, `call: api["f" + "n"]()`}},
 		{"if (ok) { var target = api; target.fn(1); } target.fn(2);", []string{"read: target.fn", "call: target.fn(1)"}},
 		{"if (ok) { var {api: target} = globalThis; } target.fn();", nil},
 	} {

@@ -261,17 +261,7 @@ func (safety *staticControlFlowSafety) safeMember(node *ast.Node) bool {
 		}
 		return found
 	case ast.KindArrayLiteralExpression:
-		elements := object.AsArrayLiteralExpression().Elements.Nodes
-		for _, element := range elements {
-			if element.Kind == ast.KindSpreadElement {
-				return false
-			}
-		}
-		if key == "length" {
-			return true
-		}
-		index, ok := staticArrayIndex(key)
-		return ok && index < len(elements) && elements[index].Kind != ast.KindOmittedExpression
+		return HasOwnArrayProperty(object, key)
 	case ast.KindIdentifier:
 		initializer, symbol, ok := safety.evaluator.resolveIdentifierInitializer(object)
 		if !ok || !ast.IsVarConst(symbol.Declarations()[0].Parent) {

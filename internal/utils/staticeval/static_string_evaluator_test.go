@@ -20,6 +20,19 @@ import (
 	"gotest.tools/v3/assert"
 )
 
+func TestLiteralKeyEvaluation(t *testing.T) {
+	source := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/keys.js", PathKey: "/keys.js",
+	}, `obj["f" + "n"]; obj["fn".slice(0)]; obj[["fn"]]; obj[NaN];`, core.ScriptKindJS)
+	e := NewStaticStringEvaluatorForLiteralKeys()
+	for i, statement := range source.Statements.Nodes {
+		name, known := e.EvalAccessExpressionName(statement.Expression())
+		if known != (i == 0) || known && name != "fn" {
+			t.Errorf("key %d = (%q, %v)", i, name, known)
+		}
+	}
+}
+
 func TestStaticStringEvaluatorPropertyNames(t *testing.T) {
 	for _, test := range []struct {
 		key   string

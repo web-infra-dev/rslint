@@ -41,6 +41,10 @@ expressions are skipped. For example, after `let N = Number; N = {NaN: 42};`,
 expressions such as `(sideEffect(), Number).NaN`. Stable aliases such as
 `const N = Number; N.NaN` still receive fixes.
 
+Replacing `N.NaN` also removes the read of `N`. For example, in
+`read(); const N = Number; function read() { return N.NaN; }`, that read
+throws before initialization. Rslint reports the access and skips the fix.
+
 ## Original Documentation
 
 - [eslint-plugin-unicorn: prefer-global-number-constants](https://github.com/sindresorhus/eslint-plugin-unicorn/blob/v75.0.0/docs/rules/prefer-global-number-constants.md)

@@ -13,6 +13,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/referencetracker"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
 const (
@@ -414,9 +415,10 @@ func walkBuiltinReferences(tracker *referencetracker.Tracker, visit func(builtin
 }
 
 type builtinReporter struct {
-	ctx    rule.RuleContext
-	stable map[*ast.Node]string
-	writes map[string]bool
+	ctx          rule.RuleContext
+	stable       map[*ast.Node]string
+	writes       map[string]bool
+	regExpValues *staticeval.StaticStringEvaluator
 }
 
 // Diagnostics follow possible aliases. Only look for definite callees when
@@ -428,12 +430,19 @@ func (r *builtinReporter) canReplace(node *ast.Node, name string) bool {
 	}
 	if r.stable == nil {
 		r.stable = make(map[*ast.Node]string)
-		walkBuiltinReferences(referencetracker.NewForReplacement(r.ctx), func(match builtinCallMatch) {
+		tracker := referencetracker.NewForReplacement(r.ctx)
+		walkBuiltinReferences(tracker, func(match builtinCallMatch) {
+			if match.name == "Date" && !tracker.CanRemoveRead(match.node.Expression()) {
+				return
+			}
 			r.stable[match.node] = match.name
 		})
 	}
 	if r.stable[node] != name {
 		return false
+	}
+	if name == "RegExp" {
+		return r.canConstructRegExp(node.Arguments())
 	}
 	if name != "Date" {
 		return true
@@ -447,6 +456,37 @@ func (r *builtinReporter) canReplace(node *ast.Node, name string) bool {
 	const value = ast.SymbolFlagsValue | ast.SymbolFlagsAlias
 	return !r.writes["String"] && r.ctx.Refs.IsGlobalNameReference(node, "Date", value) &&
 		r.ctx.Refs.IsGlobalNameReference(node, "String", value)
+}
+
+// RegExp(pattern, undefined) can return pattern itself, preserving lastIndex.
+// Construction always creates a new object. A primitive pattern or defined
+// flags rule out the identity-preserving path.
+func (r *builtinReporter) canConstructRegExp(args []*ast.Node) bool {
+	if len(args) == 0 {
+		return true
+	}
+	if ast.IsSpreadElement(args[0]) {
+		return false
+	}
+	// These expressions produce defined primitives even with dynamic inputs.
+	definedPrimitive := func(arg *ast.Node) bool {
+		arg = utils.SkipAssertionsAndParens(arg)
+		return utils.IsStringLiteralOrTemplate(arg) || utils.IsPlusBinaryExpression(arg) || arg.Kind == ast.KindTypeOfExpression
+	}
+	if definedPrimitive(args[0]) || len(args) > 1 && definedPrimitive(args[1]) {
+		return true
+	}
+	if r.regExpValues == nil {
+		r.regExpValues = staticeval.NewStaticStringEvaluatorWithPrimitiveConstants(r.ctx.SourceFile, r.ctx.Refs)
+		r.regExpValues.GlobalAccess = r.ctx.Globals.Access
+	}
+	if len(args) > 1 && !ast.IsSpreadElement(args[1]) {
+		if flags, known := r.regExpValues.EvalValue(args[1]); known && flags != staticeval.StaticUndefinedValue() {
+			return true
+		}
+	}
+	pattern, known := r.regExpValues.EvalValue(args[0])
+	return known && staticeval.IsPrimitiveStaticValue(pattern)
 }
 
 // A folded value alone does not prove that evaluating a key is harmless.
