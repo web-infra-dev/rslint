@@ -174,6 +174,11 @@ const RuleImplementationStatus: React.FC = () => {
   // Calculate status statistics
   const statusCount: RuleStateDescribe[] = [
     {
+      name: t('rulesStatusTotal'),
+      count: filteredRules.length,
+      style: 'total',
+    },
+    {
       name: t('rulesStatusFullyImplemented'),
       count: filteredRules.filter((item) => item.status === 'full').length,
       style: 'full',
@@ -189,11 +194,6 @@ const RuleImplementationStatus: React.FC = () => {
       count: filteredRules.filter((item) => item.status === 'partial-test')
         .length,
       style: 'partial-test',
-    },
-    {
-      name: t('rulesStatusTotal'),
-      count: filteredRules.length,
-      style: 'total',
     },
   ];
 
