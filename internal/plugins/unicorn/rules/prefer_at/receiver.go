@@ -25,7 +25,7 @@ func isDOMCollection(ctx rule.RuleContext, node *ast.Node) bool {
 		return class == unicornutil.TypeTarget
 	}
 	return ctx.TypeChecker != nil &&
-		unicornutil.ClassifyType(ctx, ctx.TypeChecker.GetTypeAtLocation(node), domCollectionTypes) == unicornutil.TypeTarget
+		unicornutil.ClassifyType(ctx, utils.ContextualParametersFor(ctx).TypeAtLocation(node), domCollectionTypes) == unicornutil.TypeTarget
 }
 
 func classifyDOMAnnotation(ctx rule.RuleContext, annotation *ast.Node) unicornutil.TypeClass {

@@ -377,7 +377,7 @@ func classifyBuiltinRegExpConstructorType(
 	if ctx.TypeChecker == nil || program.FromContext(&ctx) == nil || callee == nil {
 		return false, false
 	}
-	t := ctx.TypeChecker.GetTypeAtLocation(callee)
+	t := utils.ContextualParametersFor(ctx).TypeAtLocation(callee)
 	if t == nil {
 		return false, false
 	}

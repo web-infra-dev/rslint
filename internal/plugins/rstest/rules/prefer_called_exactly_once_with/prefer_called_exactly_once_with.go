@@ -565,7 +565,7 @@ func (scanner *betweenScanner) isCallable(node *ast.Node) bool {
 	if scanner.ctx.TypeChecker == nil {
 		return true
 	}
-	argumentType := scanner.ctx.TypeChecker.GetTypeAtLocation(ast.SkipParentheses(node))
+	argumentType := internalUtils.ContextualParametersFor(scanner.ctx).TypeAtLocation(ast.SkipParentheses(node))
 	if argumentType == nil {
 		return true
 	}

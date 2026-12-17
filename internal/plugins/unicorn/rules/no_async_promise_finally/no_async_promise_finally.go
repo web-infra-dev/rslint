@@ -119,7 +119,7 @@ func isDefinitelyNonPromiseReceiver(ctx rule.RuleContext, node *ast.Node) bool {
 		return false
 	}
 
-	typ := ctx.TypeChecker.GetNonNullableType(ctx.TypeChecker.GetTypeAtLocation(node))
+	typ := ctx.TypeChecker.GetNonNullableType(utils.ContextualParametersFor(ctx).TypeAtLocation(node))
 
 	sawPromise := false
 	sawNonPromise := false

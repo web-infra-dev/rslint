@@ -137,7 +137,7 @@ var mapTypeOptions = unicornutil.TypeClassifierOptions{
 func (a *analyzer) isKnownNonMap(node *ast.Node) bool {
 	class := a.sourceReceiverType(node, map[*ast.Symbol]unicornutil.TypeClass{})
 	if class == unicornutil.TypeUnknown && a.ctx.TypeChecker != nil && !ast.IsSourceFileJS(a.ctx.SourceFile) {
-		class = unicornutil.ClassifyType(a.ctx, a.ctx.TypeChecker.GetTypeAtLocation(node), mapTypeOptions)
+		class = unicornutil.ClassifyType(a.ctx, utils.ContextualParametersFor(a.ctx).TypeAtLocation(node), mapTypeOptions)
 	}
 	return class == unicornutil.TypeNonTarget
 }

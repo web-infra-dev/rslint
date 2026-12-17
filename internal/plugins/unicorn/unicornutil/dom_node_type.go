@@ -88,7 +88,7 @@ func (c *domNodeTypeClassifier) checkedType(node *ast.Node) TypeClass {
 	if c.ctx.TypeChecker == nil {
 		return TypeUnknown
 	}
-	return ClassifyType(c.ctx, c.ctx.TypeChecker.GetTypeAtLocation(node), TypeClassifierOptions{
+	return ClassifyType(c.ctx, utils.ContextualParametersFor(c.ctx).TypeAtLocation(node), TypeClassifierOptions{
 		IsTargetType: func(t *checker.Type) bool {
 			symbol := checker.Type_symbol(t)
 			return symbol != nil && domNodeTypeNames.Has(symbol.Name()) && typeutil.IsSymbolFromDefaultLibrary(program.FromContext(&c.ctx), symbol)

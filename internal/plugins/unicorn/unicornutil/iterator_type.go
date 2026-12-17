@@ -35,7 +35,7 @@ func isKnownIteratorType(ctx *rule.RuleContext, expression *ast.Node) bool {
 	if ctx.TypeChecker == nil || ast.IsInJSFile(expression) {
 		return false
 	}
-	t := ctx.TypeChecker.GetTypeAtLocation(expression)
+	t := utils.ContextualParametersFor(*ctx).TypeAtLocation(expression)
 	if ClassifyType(*ctx, t, iteratorTypes) != TypeTarget {
 		return false
 	}

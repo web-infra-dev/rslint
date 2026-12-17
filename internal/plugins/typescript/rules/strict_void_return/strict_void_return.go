@@ -346,6 +346,9 @@ var StrictVoidReturnRule = rule.CreateRule(rule.Rule{
 				}
 				propExpectedType := ctx.TypeChecker.GetTypeOfSymbolAtLocation(propSymbol, propNode)
 				if isVoidReturningFunctionType(propExpectedType) {
+					// This runs on the object, before the method listener can
+					// establish its contextual parameters.
+					checker.Checker_checkObjectLiteralMethodParameters(ctx.TypeChecker, propNode)
 					reportIfNonVoidFunction(propNode)
 				}
 			}

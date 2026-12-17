@@ -132,7 +132,7 @@ func canThenResultCatch(call unicornutil.DotMethodCall, node *ast.Node, ctx rule
 	}()
 
 	tc := ctx.TypeChecker
-	receiverType := tc.GetNonNullableType(tc.GetTypeAtLocation(call.Object))
+	receiverType := tc.GetNonNullableType(utils.ContextualParametersFor(ctx).TypeAtLocation(call.Object))
 	if utils.IsTypeAnyType(receiverType) || utils.IsTypeUnknownType(receiverType) {
 		return true
 	}

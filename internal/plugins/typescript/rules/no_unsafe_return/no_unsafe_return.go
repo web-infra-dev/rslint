@@ -56,30 +56,57 @@ func buildUnsafeReturnThisMessage(t string) rule.RuleMessage {
 	}
 }
 
+// Cache only whether the sender needs comparison. The receiving signature
+// and the result of IsUnsafeAssignment can differ between returns.
+type typeArgumentCache struct {
+	needsComparison map[*checker.Type]bool
+}
+
 // IsUnsafeAssignment only follows type reference arguments. Inspect already
-// resolved arguments before asking for the receiving signature. Defer tuples
-// (one argument per element) and lazy references to the target comparison.
-func mayHaveUnsafeTypeArguments(t *checker.Type, typeChecker *checker.Checker) bool {
-	seen := make(map[*checker.Type]bool)
+// resolved arguments (including tuple elements) before asking for the receiving
+// signature. Leave deferred references to the target comparison.
+func (c *typeArgumentCache) mayHaveUnsafeTypeArguments(t *checker.Type, typeChecker *checker.Checker) bool {
+	if result, ok := c.needsComparison[t]; ok {
+		return result
+	}
+	if !checker.IsNonDeferredTypeReference(t) {
+		return true
+	}
+	if c.needsComparison == nil {
+		c.needsComparison = make(map[*checker.Type]bool)
+	}
+	seen := map[*checker.Type]bool{t: true}
 	var visit func(*checker.Type) bool
 	visit = func(ref *checker.Type) bool {
-		if !checker.IsNonDeferredTypeReference(ref) || checker.IsTupleType(ref) {
-			return true
-		}
 		for _, arg := range typeChecker.GetTypeArguments(ref) {
 			if utils.IsTypeAnyType(arg) {
 				return true
 			}
-			if utils.IsTypeReference(arg) && !seen[arg] {
+			if !utils.IsTypeReference(arg) || seen[arg] {
+				continue
+			}
+			needsComparison, known := c.needsComparison[arg]
+			if !known {
 				seen[arg] = true
-				if visit(arg) {
-					return true
-				}
+				needsComparison = !checker.IsNonDeferredTypeReference(arg) || visit(arg)
+			}
+			if needsComparison {
+				c.needsComparison[arg] = true
+				return true
 			}
 		}
 		return false
 	}
-	return visit(t)
+	if visit(t) {
+		c.needsComparison[t] = true
+		return true
+	}
+	// A cycle may lead back to a reference with an unchecked argument.
+	// Only reuse the visited references after the whole walk succeeds.
+	for ref := range seen {
+		c.needsComparison[ref] = false
+	}
+	return false
 }
 
 // Only the implementation's own signature infers its return type from this
@@ -135,8 +162,9 @@ var NoUnsafeReturnRule = rule.CreateRule(rule.Rule{
 		// handle the case where noImplicitThis is inherited from strict mode.
 		shouldCheckImplicitAnyThis := !utils.IsStrictCompilerOptionEnabled(compilerOptions, compilerOptions.NoImplicitThis)
 
-		var parameters utils.ContextualParameters
+		parameters := utils.DeferContextualParameters(ctx)
 		var multipleReturns collections.Set[*ast.Node]
+		var typeArguments typeArgumentCache
 		checkReturn := func(
 			returnNode *ast.Node,
 			reportingNode *ast.Node,
@@ -182,11 +210,13 @@ var NoUnsafeReturnRule = rule.CreateRule(rule.Rule{
 				returnNode.Parent != nil &&
 				returnNode.Flags&(ast.NodeFlagsInWithStatement|ast.NodeFlagsJSDoc) == 0 &&
 				ast.IsInExpressionContext(returnNode) {
+				// A concise arrow is checked before its parameter defaults.
+				// They can read a contextual parameter even if the body cannot.
+				parameters.Resolve()
 				return
 			}
 
-			parameters.Resolve(ctx.TypeChecker)
-			returnNodeType := ctx.TypeChecker.GetTypeAtLocation(returnNode)
+			returnNodeType := parameters.TypeAtLocation(returnNode)
 
 			var anyType utils.DiscriminatedAnyType
 			needAsyncDiscriminate := false
@@ -197,7 +227,10 @@ var NoUnsafeReturnRule = rule.CreateRule(rule.Rule{
 			} else if utils.IsTypeAnyArrayType(returnNodeType, ctx.TypeChecker) {
 				anyType = utils.DiscriminatedAnyTypeAnyArray
 			} else if !isAsync {
-				if !utils.IsTypeReference(returnNodeType) || !mayHaveUnsafeTypeArguments(returnNodeType, ctx.TypeChecker) {
+				if !utils.IsTypeReference(returnNodeType) {
+					return
+				}
+				if !typeArguments.mayHaveUnsafeTypeArguments(returnNodeType, ctx.TypeChecker) {
 					return
 				}
 				// Defer DiscriminateAnyType until the function return type is confirmed to be a
@@ -260,9 +293,13 @@ var NoUnsafeReturnRule = rule.CreateRule(rule.Rule{
 
 			if needAsyncDiscriminate {
 				anyType = utils.DiscriminateAnyType(returnNodeType, ctx.TypeChecker, returnNode)
-				if anyType == utils.DiscriminatedAnyTypeSafe && (!utils.IsTypeReference(returnNodeType) ||
-					!callSignaturesLoaded && !mayHaveUnsafeTypeArguments(returnNodeType, ctx.TypeChecker)) {
-					return
+				if anyType == utils.DiscriminatedAnyTypeSafe {
+					if !utils.IsTypeReference(returnNodeType) {
+						return
+					}
+					if !callSignaturesLoaded && !typeArguments.mayHaveUnsafeTypeArguments(returnNodeType, ctx.TypeChecker) {
+						return
+					}
 				}
 			}
 
@@ -360,13 +397,7 @@ var NoUnsafeReturnRule = rule.CreateRule(rule.Rule{
 		}
 
 		return rule.RuleListeners{
-			ast.KindFunctionExpression:                      parameters.Enter,
-			ast.KindMethodDeclaration:                       parameters.Enter,
-			rule.ListenerOnExit(ast.KindFunctionExpression): parameters.Exit,
-			rule.ListenerOnExit(ast.KindMethodDeclaration):  parameters.Exit,
-			rule.ListenerOnExit(ast.KindArrowFunction):      parameters.Exit,
 			ast.KindArrowFunction: func(node *ast.Node) {
-				parameters.Enter(node)
 				body := node.Body()
 				if !ast.IsBlock(body) {
 					body = ast.SkipParentheses(body)

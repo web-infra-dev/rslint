@@ -85,7 +85,7 @@ func (a *BooleanAnalyzer) isBoolean(node *ast.Node, visiting map[*ast.Node]bool)
 					return true
 				}
 				// Simplifying an annotation cannot establish the value at this use.
-				return ctx.TypeChecker != nil && isBooleanType(ctx, ctx.TypeChecker.GetTypeAtLocation(node)) && typedBoolean()
+				return ctx.TypeChecker != nil && isBooleanType(ctx, utils.ContextualParametersFor(ctx).TypeAtLocation(node)) && typedBoolean()
 			}
 			if !optional && booleanAnnotation(ctx, annotation, visiting) {
 				return true
@@ -192,7 +192,7 @@ func (a *BooleanAnalyzer) expressionType(node *ast.Node, visiting map[*ast.Node]
 	}
 	visiting[node] = true
 	defer delete(visiting, node)
-	actual := ctx.TypeChecker.GetTypeAtLocation(node)
+	actual := utils.ContextualParametersFor(ctx).TypeAtLocation(node)
 	known := actual != nil && !utils.IsTypeAnyType(actual) && !utils.IsTypeUnknownType(actual) && !utils.IsIntrinsicErrorType(actual)
 	switch node.Kind {
 	case ast.KindIdentifier:

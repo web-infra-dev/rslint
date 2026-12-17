@@ -949,9 +949,9 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 		// expression listeners avoid walking parent chains for every literal.
 		var assignmentPatternLiterals map[*ast.Node]struct{}
 
-		var parameters utils.ContextualParameters
+		parameters := utils.DeferContextualParameters(ctx)
 		typeAtLocation := func(node *ast.Node) *checker.Type {
-			parameters.Resolve(ctx.TypeChecker)
+			parameters.Resolve()
 			return typeResolver.typeAtLocation(node)
 		}
 
@@ -982,7 +982,20 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 		}
 
 		checkDefaultAssignment := func(node *ast.Node) {
-			checkAssignmentFull(node.Name(), node.Initializer(), node)
+			init := node.Initializer()
+			if init == nil {
+				return
+			}
+			// Even a literal default can change how the checker binds an
+			// unannotated parameter or its destructured elements.
+			decl := node
+			if ast.IsBindingElement(node) {
+				decl = ast.WalkUpBindingElementsAndPatterns(node)
+			}
+			if decl != nil && ast.IsParameterDeclaration(decl) && decl.Type() == nil && ast.IsFunctionExpressionOrArrowFunction(decl.Parent) {
+				parameters.Resolve()
+			}
+			checkAssignmentFull(node.Name(), init, node)
 		}
 
 		canSkipDeclarationInitializer := func(init *ast.Node, decl *ast.Node) bool {
@@ -1029,12 +1042,6 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 				checkAssignmentFull(expr.Left, expr.Right, node)
 			},
 
-			ast.KindFunctionExpression:                      parameters.Enter,
-			ast.KindMethodDeclaration:                       parameters.Enter,
-			rule.ListenerOnExit(ast.KindFunctionExpression): parameters.Exit,
-			rule.ListenerOnExit(ast.KindMethodDeclaration):  parameters.Exit,
-			rule.ListenerOnExit(ast.KindArrowFunction):      parameters.Exit,
-			ast.KindArrowFunction:                           parameters.Enter,
 			// ESTree AssignmentPattern
 			ast.KindBindingElement: checkDefaultAssignment,
 			ast.KindParameter:      checkDefaultAssignment,
