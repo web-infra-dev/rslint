@@ -340,15 +340,12 @@ func (s *floatingPromisesState) isSafeNonPromiseFlags(flags checker.TypeFlags) b
 // canSkipGenericCall avoids checking callback arguments only when a single
 // declaration fixes the result independently of its type arguments. Resolving
 // return types here can instantiate unused overloads outside the call site.
-func (s *floatingPromisesState) canSkipGenericCall(callee *ast.Expression, calleeType *checker.Type) bool {
-	tc := s.ctx.TypeChecker
-	if calleeType == nil {
-		calleeType = tc.GetTypeAtLocation(callee)
-	}
+func (s *floatingPromisesState) canSkipGenericCall(calleeType *checker.Type) bool {
 	// TypeScript can synthesize a different signature for a union of array methods.
 	if !utils.IsObjectType(calleeType) || calleeType.ObjectFlags()&checker.ObjectFlagsMapped != 0 {
 		return false
 	}
+	tc := s.ctx.TypeChecker
 	sigs := tc.GetSignaturesOfType(calleeType, checker.SignatureKindCall)
 	if len(sigs) != 1 || len(sigs[0].TypeParameters()) == 0 || sigs[0].Target() != nil {
 		return false
@@ -618,12 +615,13 @@ func (s *floatingPromisesState) isValidRejectionHandler(rejectionHandler *ast.No
 
 func (s *floatingPromisesState) isUnhandledPromise(
 	node *ast.Node,
-	knownCalleeType *checker.Type,
+	checkSafeCalls bool,
 ) (
 	bool, // isUnhandled
 	bool, // nonFunctionHandler
 	bool, // promiseArray
 ) {
+	var nodeType *checker.Type
 	switch node.Kind {
 	case ast.KindCallExpression:
 		callee := node.Expression()
@@ -632,10 +630,22 @@ func (s *floatingPromisesState) isUnhandledPromise(
 		if callee.Kind == ast.KindSuperKeyword {
 			return false, false, false
 		}
-		if len(node.Arguments()) != 0 && !ast.IsImportCall(node) &&
-			(!ast.IsInJSFile(node) || !ast.IsRequireCall(node, false)) &&
-			s.canSkipGenericCall(callee, knownCalleeType) {
-			return false, false, false
+		direct := ast.IsDottedName(callee)
+		checkGeneric := direct && len(node.Arguments()) != 0 &&
+			(!ast.IsInJSFile(node) || !ast.IsRequireCall(node, false))
+		if checkGeneric || checkSafeCalls {
+			// A standalone query on a nested call or assertion can instantiate
+			// its type without a source location. Resolve the enclosing call first.
+			if !direct {
+				nodeType = s.ctx.TypeChecker.GetTypeAtLocation(node)
+			}
+			calleeType := s.ctx.TypeChecker.GetTypeAtLocation(callee)
+			if checkSafeCalls && s.isKnownSafePromiseReturnWithType(node.AsCallExpression(), calleeType) {
+				return false, false, false
+			}
+			if checkGeneric && s.canSkipGenericCall(calleeType) {
+				return false, false, false
+			}
 		}
 	case ast.KindBinaryExpression:
 		expr := node.AsBinaryExpression()
@@ -647,11 +657,11 @@ func (s *floatingPromisesState) isUnhandledPromise(
 		// promise, so we check them all regardless of whether the final returned
 		// value is promise-like.
 		if op == ast.KindCommaToken {
-			isUnhandled, nonFunctionHandler, promiseArray := s.isUnhandledPromise(expr.Left, nil)
+			isUnhandled, nonFunctionHandler, promiseArray := s.isUnhandledPromise(expr.Left, false)
 			if isUnhandled {
 				return isUnhandled, nonFunctionHandler, promiseArray
 			}
-			return s.isUnhandledPromise(expr.Right, nil)
+			return s.isUnhandledPromise(expr.Right, false)
 		}
 		if s.canSkipBinary(op) {
 			return false, false, false
@@ -662,7 +672,7 @@ func (s *floatingPromisesState) isUnhandledPromise(
 		}
 		// Similarly, a `void` expression always returns undefined, so we need to
 		// see what's inside it without checking the type of the overall expression.
-		return s.isUnhandledPromise(node.Expression(), nil)
+		return s.isUnhandledPromise(node.Expression(), false)
 	case ast.KindNullKeyword:
 		return false, false, false
 	case ast.KindIdentifier, ast.KindPropertyAccessExpression,
@@ -677,7 +687,9 @@ func (s *floatingPromisesState) isUnhandledPromise(
 
 	// Check the type. At this point it can't be unhandled if it isn't a promise
 	// or array thereof.
-	nodeType := s.ctx.TypeChecker.GetTypeAtLocation(node)
+	if nodeType == nil {
+		nodeType = s.ctx.TypeChecker.GetTypeAtLocation(node)
+	}
 	if nodeType == nil {
 		return false, false, false
 	}
@@ -745,7 +757,7 @@ func (s *floatingPromisesState) isUnhandledPromise(
 			// `x.finally()` is transparent to resolution of the promise, so check `x`.
 			// ("object" in this context is the `x` in `x.finally()`)
 			if methodName == "finally" {
-				return s.isUnhandledPromise(callee.Expression(), nil)
+				return s.isUnhandledPromise(callee.Expression(), false)
 			}
 		}
 
@@ -757,20 +769,20 @@ func (s *floatingPromisesState) isUnhandledPromise(
 		expr := node.AsConditionalExpression()
 		// We must be getting the promise-like value from one of the branches of the
 		// ternary. Check them directly.
-		isUnhandled, nonFunctionHandler, promiseArray := s.isUnhandledPromise(expr.WhenFalse, nil)
+		isUnhandled, nonFunctionHandler, promiseArray := s.isUnhandledPromise(expr.WhenFalse, false)
 		if isUnhandled {
 			return isUnhandled, nonFunctionHandler, promiseArray
 		}
-		return s.isUnhandledPromise(expr.WhenTrue, nil)
+		return s.isUnhandledPromise(expr.WhenTrue, false)
 	}
 
 	if ast.IsLogicalOrCoalescingBinaryExpression(node) {
 		expr := node.AsBinaryExpression()
-		isUnhandled, nonFunctionHandler, promiseArray := s.isUnhandledPromise(expr.Left, nil)
+		isUnhandled, nonFunctionHandler, promiseArray := s.isUnhandledPromise(expr.Left, false)
 		if isUnhandled {
 			return isUnhandled, nonFunctionHandler, promiseArray
 		}
-		return s.isUnhandledPromise(expr.Right, nil)
+		return s.isUnhandledPromise(expr.Right, false)
 	}
 
 	// Anything else is unhandled.
@@ -786,16 +798,7 @@ func (s *floatingPromisesState) checkExpressionStatement(node *ast.Node) {
 
 	expression := ast.SkipParentheses(exprStatement.Expression)
 
-	var knownCalleeType *checker.Type
-	if len(s.opts.AllowForKnownSafeCalls) > 0 && ast.IsCallExpression(expression) {
-		callExpr := expression.AsCallExpression()
-		knownCalleeType = s.ctx.TypeChecker.GetTypeAtLocation(callExpr.Expression)
-		if s.isKnownSafePromiseReturnWithType(callExpr, knownCalleeType) {
-			return
-		}
-	}
-
-	isUnhandled, nonFunctionHandler, promiseArray := s.isUnhandledPromise(expression, knownCalleeType)
+	isUnhandled, nonFunctionHandler, promiseArray := s.isUnhandledPromise(expression, len(s.opts.AllowForKnownSafeCalls) > 0)
 
 	if !isUnhandled {
 		return

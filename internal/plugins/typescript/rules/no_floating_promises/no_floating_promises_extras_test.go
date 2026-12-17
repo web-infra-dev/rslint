@@ -58,11 +58,13 @@ declare const items: string[] | number[];
 			{
 				Code: `
 declare function safeCall(): Promise<void>;
+declare function getSafeCall(): typeof safeCall;
 declare function safeArrayCall(): Promise<void>[];
 declare function syncCall(): void;
 declare function unsafeCall(): Promise<void>;
 safeCall();
 (safeCall());
+getSafeCall()();
 safeArrayCall();
 syncCall();
 unsafeCall().catch(() => {});
@@ -898,10 +900,16 @@ func TestNoFloatingPromisesDeferredReturnDiagnostics(t *testing.T) {
 interface Link { value: Link }
 type Value<T> = T extends { value: infer V } ? Value<V> : T;
 `
+	const nestedCall = `
+interface Repo<T> { get(): Value<T> }
+declare const repo: Repo<Link>;
+repo.get()("event");
+`
 	for _, tc := range []struct {
-		name  string
-		calls string
-		want  []int32
+		name    string
+		calls   string
+		options []any
+		want    []int32
 	}{
 		{
 			name: "unused call and construct overloads",
@@ -923,6 +931,25 @@ new repo("ok");
 			calls: `
 declare function read<U>(x: U): Value<Link>;
 read(1);
+`,
+			want: []int32{2589, 2322},
+		},
+		{
+			name:  "nested call keeps its source location",
+			calls: nestedCall,
+			want:  []int32{2589, 2322},
+		},
+		{
+			name:    "nested call with a safe call list",
+			calls:   nestedCall,
+			options: []any{map[string]any{"allowForKnownSafeCalls": []any{"safeCall"}}},
+			want:    []int32{2589, 2322},
+		},
+		{
+			name: "asserted callee keeps its source location",
+			calls: `
+declare const fn: unknown;
+(fn as Value<Link>)("event");
 `,
 			want: []int32{2589, 2322},
 		},
@@ -950,7 +977,7 @@ read(1);
 						Severity:         rule.SeverityError,
 						RequiresTypeInfo: true,
 						Run: func(ctx rule.RuleContext) rule.RuleListeners {
-							return NoFloatingPromisesRule.Run(ctx, nil)
+							return NoFloatingPromisesRule.Run(ctx, tc.options)
 						},
 					}}
 				},
