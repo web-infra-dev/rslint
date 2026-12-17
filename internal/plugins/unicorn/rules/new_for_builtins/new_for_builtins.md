@@ -105,22 +105,37 @@ to a string. The same check applies to values from loops, callbacks and nested
 containers. It covers destructuring, `__proto__`, `Object.getPrototypeOf`,
 `Reflect.getPrototypeOf` and `Reflect.get`.
 
-If `read(item, key)` returns `item[key]`, assigning to
-`read(new Date(0), "__proto__").toString` prevents a fix for `Date()`.
-Rslint checks the keys supplied by callers before the result leaves the
-function. Direct calls that pass only numeric indices still allow a fix.
-If the function is passed around or its keys are unknown, Rslint may
-skip a safe edit.
+When a computed key is unknown, Rslint follows both `constructor` and
+`__proto__` as possible results, including when the value is returned
+or passed to another function. For example, the default below applies
+both when the caller omits the key and when it passes `undefined`.
+
+```js
+function read(item, key = "__proto__") {
+  return item[key];
+}
+read(new Date(0), undefined).toString = () => "custom";
+Date(); // Reported without a fix or suggestion.
+```
+
+Rslint checks direct calls to local functions, including recursive calls
+through a named function expression. Calls that only pass numeric indices
+can still allow a fix. An unused read such as `void rows[i]` also allows a
+fix. Passing `rows[i]` to another function can prevent a fix when Rslint
+cannot determine the key or how the function uses the result.
 
 Passing `({}).constructor` to another function can also expose
 `Object.prototype`. An inherited method such as `globalThis.install()` may
-then replace a builtin on the global object.
+then replace a builtin on the global object. Even a bare name such as
+`ready` can invoke a getter installed on the prototype. A local synchronous
+function that returns the constructor still allows a fix if every call
+discards the result.
 
 When the receiver is unknown, the rule can skip a `Date()` fix even if the
 prototype belongs to another class. Using a lookup function as a callback,
 as in `items.map(Object.getPrototypeOf)`, can also prevent edits when
-Rslint cannot track the returned prototypes. Reading `rows[i]` or writing
-an unrelated property such as `extra` still allows a fix.
+Rslint cannot track the returned prototypes. Writing an unrelated property
+such as `Date.prototype.extra` still allows a fix.
 
 When many alias paths reach the same call, Rslint reports at most 64 matches
 per builtin at that location. Other calls have their own limit.

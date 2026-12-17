@@ -605,12 +605,12 @@ func (tracker *Tracker) TrackExpression(node *ast.Node, value *Trace) {
 		} else if property != nil {
 			name, ok = utils.GetStaticPropertyName(property)
 		}
-		if receiver := tracker.memberReceiver(value); receiver.Write != nil {
+		if value.Write != nil {
 			switch {
 			case isMemberWrite(parent):
-				tracker.recordMember(receiver, name, ok, memberWritten)
+				tracker.recordMember(value, name, ok, memberWritten)
 			case tracker.writes != nil && isMethodCall(parent):
-				tracker.recordMember(receiver, name, ok, memberCalled)
+				tracker.recordMember(value, name, ok, memberCalled)
 			}
 		}
 		// Recording a possible call on the receiver does not account for
@@ -674,7 +674,7 @@ func (tracker *Tracker) TrackExpression(node *ast.Node, value *Trace) {
 			tracker.TrackBinding(property.Name(), value)
 		}
 	default:
-		if tracker.writes != nil && value.Write != nil && escapesReceiver(parent) {
+		if tracker.writes != nil && value.Write != nil && tracker.escapesReceiver(node, value) {
 			value.Write()
 		}
 	}

@@ -13,18 +13,16 @@ import (
 )
 
 type writeTracker struct {
-	computedLinks map[*Trace]*Trace
-	projected     collections.Set[callSite]
-	global        *Trace
-	prototype     *Trace
-	containers    *staticeval.StaticStringEvaluator
-	members       map[member]memberUse
-	inherited     collections.Set[*Trace]
-	keyInputs     map[keyInput]bool
-	seen          map[writeBinding]bool
-	callees       map[*ast.Node][]*functionUse
-	functions     map[*Trace]*functionUse
-	mutations     mutationIndex
+	projected  collections.Set[callSite]
+	global     *Trace
+	prototype  *Trace
+	containers *staticeval.StaticStringEvaluator
+	members    map[member]memberUse
+	keyLinks   map[*ast.Node]prototypeLinks
+	seen       map[writeBinding]bool
+	callees    map[*ast.Node][]*functionUse
+	functions  map[*Trace]*functionUse
+	mutations  mutationIndex
 }
 
 // Only a call with known argument positions can justify an edit. Bind
@@ -37,15 +35,28 @@ const (
 	unknownCall
 )
 
-type keyInput struct {
-	decl    *ast.Node
-	derived bool
-}
+// An unresolved property can expose either link. Only a known unrelated
+// key rules out both, including when the result leaves the current scope.
+type prototypeLinks uint8
 
-type propertyKey struct {
-	name          string
-	known         bool
-	fromParameter bool
+const (
+	constructorLink prototypeLinks = 1 << iota
+	protoLink
+	bothLinks = constructorLink | protoLink
+)
+
+func linksForKey(value any, known bool) prototypeLinks {
+	// Objects can supply arbitrary property names during ToPropertyKey.
+	if !known || !staticeval.IsPrimitiveStaticValue(value) {
+		return bothLinks
+	}
+	switch value {
+	case "constructor":
+		return constructorLink
+	case "__proto__":
+		return protoLink
+	}
+	return 0
 }
 
 type mutationIndex struct {
@@ -53,7 +64,7 @@ type mutationIndex struct {
 	calls        map[*ast.Node]callUse
 	lists        collections.Set[*ast.Node]
 	stores       map[*ast.Node][]*ast.Node
-	lookups      map[*ast.Node]propertyKey
+	lookups      map[*ast.Node]prototypeLinks
 	propertyKeys collections.Set[*ast.Node]
 }
 
@@ -83,7 +94,7 @@ var reflectMutators = []string{"deleteProperty", "set", "defineProperty", "setPr
 func (tracker *Tracker) TrackGlobalWrites(globalObject *Trace) {
 	tracker.initWrites()
 	globals := maps.Clone(globalObject.Properties)
-	var replaced, prototypeExposed bool
+	replaced := false
 	changed := func() { replaced = true }
 	adapter := &Trace{Write: changed}
 	methods := map[string]*Trace{"bind": adapter, "apply": adapter, "call": adapter}
@@ -95,8 +106,10 @@ func (tracker *Tracker) TrackGlobalWrites(globalObject *Trace) {
 		root := globals[name]
 		globals[name] = &Trace{Properties: properties, Write: func() {
 			replaced = true
-			if properties["prototype"] != nil {
-				prototypeExposed = true
+			// A consumer of Object can install arbitrary inherited accessors
+			// through its prototype, even for unqualified global reads.
+			if proto := properties["prototype"]; proto != nil {
+				proto.Write()
 			}
 			if root != nil && root.Write != nil {
 				root.Write()
@@ -126,13 +139,6 @@ func (tracker *Tracker) TrackGlobalWrites(globalObject *Trace) {
 			key.receiver.Write()
 		}
 	}
-	// Escaping Object also exposes its prototype. An inherited accessor
-	// can run on a receiver even when no modeled helper was called.
-	if prototypeExposed {
-		for receiver := range tracker.writes.inherited.Keys() {
-			receiver.Write()
-		}
-	}
 	if replaced && len(tracker.writes.mutations.calls) != 0 {
 		globalObject.Write()
 	}
@@ -144,38 +150,16 @@ func (tracker *Tracker) TrackGlobalWrites(globalObject *Trace) {
 func (tracker *Tracker) trackGlobalReceivers() {
 	global := tracker.writes.global
 	globals := global.Properties
-	links := make(map[string][]*Trace)
+	links := make(map[prototypeLinks][]*Trace)
 	for _, root := range globals {
 		if proto := root.Properties["prototype"]; proto != nil {
-			links["constructor"] = append(links["constructor"], root)
-			links["__proto__"] = append(links["__proto__"], proto)
+			links[constructorLink] = append(links[constructorLink], root)
+			links[protoLink] = append(links[protoLink], proto)
 		}
 	}
-	var computed []*Trace
-	selectLinks := func(key propertyKey) []*Trace {
-		if key.known {
-			return links[key.name]
-		}
-		// Either a caller or a mutable property can supply a prototype
-		// key. Keep the write checks when the result escapes.
-		if key.fromParameter || len(links[key.name]) != 0 {
-			return slices.Concat(links["constructor"], links["__proto__"])
-		}
-		// An unknown key can select either link. Follow member uses and
-		// mutation targets without treating log(rows[i]) as an escape
-		// of every builtin prototype.
-		if computed == nil {
-			tracker.writes.computedLinks = make(map[*Trace]*Trace)
-			for _, target := range slices.Concat(links["constructor"], links["__proto__"]) {
-				candidate := &Trace{Properties: target.Properties}
-				tracker.writes.computedLinks[candidate] = target
-				computed = append(computed, candidate)
-			}
-		}
-		return computed
-	}
-	read := func(node *ast.Node, key propertyKey) {
-		for _, link := range selectLinks(key) {
+	links[bothLinks] = slices.Concat(links[constructorLink], links[protoLink])
+	read := func(node *ast.Node, key prototypeLinks) {
+		for _, link := range links[key] {
 			tracker.trackProjection(node, link)
 		}
 	}
@@ -183,7 +167,7 @@ func (tracker *Tracker) trackGlobalReceivers() {
 	// A lookup function can expose any watched prototype if it escapes,
 	// for example when used as a callback. The invocation index supplies
 	// the effective key for stable aliases, including bound and applied calls.
-	lookup := func(fallback propertyKey) *Trace {
+	lookup := func(fallback prototypeLinks) *Trace {
 		fn := &Trace{Write: global.Write, Call: func(call *ast.Node) {
 			if _, indexed := tracker.mutationIndex().lookups[call]; !indexed {
 				read(call, fallback)
@@ -198,17 +182,17 @@ func (tracker *Tracker) trackGlobalReceivers() {
 		}
 		return fn
 	}
-	getPrototypeOf := lookup(propertyKey{name: "__proto__", known: true})
+	getPrototypeOf := lookup(protoLink)
 	globals["Object"].Properties["getPrototypeOf"] = getPrototypeOf
 	globals["Reflect"].Properties["getPrototypeOf"] = getPrototypeOf
-	globals["Reflect"].Properties["get"] = lookup(propertyKey{})
+	globals["Reflect"].Properties["get"] = lookup(bothLinks)
 	tracker.trackGlobals(global)
 
 	utils.VisitDescendants(tracker.ctx.SourceFile.AsNode(), func(node *ast.Node) bool {
 		switch node.Kind {
 		case ast.KindPropertyAccessExpression:
 			if name, ok := utils.AccessExpressionStaticName(node); ok {
-				read(node, propertyKey{name: name, known: true})
+				read(node, linksForKey(name, true))
 			}
 		case ast.KindElementAccessExpression:
 			key := tracker.prototypeKey(node.AsElementAccessExpression().ArgumentExpression)
@@ -225,13 +209,13 @@ func (tracker *Tracker) trackGlobalReceivers() {
 				if key == nil {
 					continue
 				}
-				var prop propertyKey
+				var prop prototypeLinks
 				if ast.IsComputedPropertyName(key) {
 					prop = tracker.prototypeKey(key.Expression())
 				} else {
-					prop.name, prop.known = tracker.staticPropertyName(key)
+					prop = linksForKey(tracker.staticPropertyName(key))
 				}
-				for _, link := range selectLinks(prop) {
+				for _, link := range links[prop] {
 					tracker.TrackBinding(ast.GetTargetOfBindingOrAssignmentElement(element), link)
 				}
 			}
@@ -243,100 +227,115 @@ func (tracker *Tracker) trackGlobalReceivers() {
 	}
 }
 
-func (tracker *Tracker) prototypeKey(expr *ast.Node) propertyKey {
-	if name, known := tracker.propertyNames().EvalToString(expr); known {
-		return propertyKey{name: name, known: true}
+func (tracker *Tracker) prototypeKey(expr *ast.Node) prototypeLinks {
+	if value, known := tracker.propertyNames().EvalValue(expr); known {
+		return linksForKey(value, true)
 	}
-	name, _ := tracker.writes.containers.EvalAtRead(expr)
-	return propertyKey{name: name, fromParameter: tracker.mayReceivePrototypeKey(expr, false)}
-}
 
-// Check the input of a computed read before the result can escape into
-// a container, callback or return value. Only ordinary constant arguments
-// at every use of the function can exclude the two prototype links.
-func (tracker *Tracker) mayReceivePrototypeKey(expr *ast.Node, derived bool) bool {
+	// A parameter or its stable alias can still be a known index at every
+	// call. Unresolved bindings retain both links, even across escapes.
 	expr = utils.SkipAssertionsAndParens(expr)
 	if !ast.IsIdentifier(expr) {
-		// A partial key can become a prototype name through concatenation.
-		return expr.ForEachChild(func(child *ast.Node) bool {
-			return tracker.mayReceivePrototypeKey(child, true)
-		})
-	}
-	if utils.IsNonReferenceIdentifier(expr) {
-		return false
+		return bothLinks
 	}
 	symbol := tracker.ctx.Refs.ResolveInFile(expr)
 	if symbol == nil || len(symbol.Declarations()) != 1 {
-		return false
+		return bothLinks
 	}
 	decl := symbol.Declarations()[0]
-	input := keyInput{decl, derived}
-	keys := tracker.writes.keyInputs
-	if result, ok := keys[input]; ok {
+	keys := tracker.writes.keyLinks
+	if result, ok := keys[decl]; ok {
 		return result
 	}
 	if keys == nil {
-		keys = make(map[keyInput]bool)
-		tracker.writes.keyInputs = keys
+		keys = make(map[*ast.Node]prototypeLinks)
+		tracker.writes.keyLinks = keys
 	}
-	keys[input] = true // A cycle cannot establish a safe key.
-	if param := ast.GetRootDeclaration(decl); ast.IsParameterDeclaration(param) {
-		keys[input] = derived || param != decl || !tracker.hasOrdinaryKeys(param)
-	} else {
-		init, ok := tracker.writes.containers.ResolveIdentifierInitializer(expr)
-		keys[input] = ok && tracker.mayReceivePrototypeKey(init, derived)
+	keys[decl] = bothLinks // A cycle cannot prove a key safe.
+	if ast.IsParameterDeclaration(decl) {
+		keys[decl] = tracker.parameterLinks(decl)
+	} else if init, ok := tracker.writes.containers.ResolveIdentifierInitializer(expr); ok {
+		keys[decl] = tracker.prototypeKey(init)
 	}
-	return keys[input]
+	return keys[decl]
 }
 
-func (tracker *Tracker) hasOrdinaryKeys(param *ast.Node) bool {
-	fn := param.Parent
-	var symbol *ast.Symbol
-	switch fn.Kind {
-	case ast.KindFunctionDeclaration:
-		symbol = fn.Symbol()
-	case ast.KindFunctionExpression, ast.KindArrowFunction:
-		outer := utils.OutermostTransparentExpression(fn)
-		if ast.IsVariableDeclaration(outer.Parent) {
-			symbol = outer.Parent.Symbol()
+// Only reason about arguments and discarded results when every reference
+// to the function is a direct call. Global and exported bindings can also
+// be reached as properties, and non-strict functions can use arguments
+// to change a parameter or call themselves.
+func (tracker *Tracker) everyLocalCall(fn *ast.Node, check func(*ast.Node) bool) bool {
+	decl := fn
+	if ast.IsFunctionExpression(fn) || ast.IsArrowFunction(fn) {
+		decl = utils.OutermostTransparentExpression(fn).Parent
+		if !ast.IsVariableDeclaration(decl) || !ast.IsIdentifier(decl.Name()) {
+			return false
 		}
-	}
-	if symbol == nil || slices.ContainsFunc(tracker.ctx.Refs.References(param.Symbol()), utils.IsWriteReference) {
+	} else if !ast.IsFunctionDeclaration(fn) {
 		return false
 	}
-	params := fn.Parameters()
-	if ast.IsThisParameter(params[0]) {
-		params = params[1:]
-	}
-	index := slices.Index(params, param)
-	if index < 0 {
+	ctx := tracker.ctx
+	if decl.Name() == nil || ast.GetCombinedModifierFlags(decl)&ast.ModifierFlagsExport != 0 ||
+		!ctx.Refs.HasNonGlobalProgramScope() && ctx.SourceFile.Locals.Get(decl.Name().Text()) == decl.Symbol() {
 		return false
 	}
-	refs := tracker.ctx.Refs.References(symbol)
+	if fn.Body() == nil || !ast.IsArrowFunction(fn) && !utils.IsInStrictModeWithSourceType(fn.Body(), ctx.SourceFile, ctx.LanguageOptions.EffectiveSourceType()) {
+		return false
+	}
+	refs := ctx.Refs.References(decl.Symbol())
+	// A named expression can call itself through a separate inner binding.
+	if ast.IsFunctionExpression(fn) && fn.Name() != nil {
+		refs = slices.Concat(refs, ctx.Refs.References(fn.Symbol()))
+	}
 	for _, ref := range refs {
-		if !utils.IsCallee(ref) {
-			return false
-		}
-		inv := tracker.arguments(utils.OutermostTransparentExpression(ref).Parent)
-		arg := inv.argument(index)
-		if inv.uncertain || arg == nil {
-			return false
-		}
-		name, known := tracker.propertyNames().EvalToString(arg)
-		if !known || name == "constructor" || name == "__proto__" {
+		if !utils.IsCallee(ref) || !check(utils.OutermostTransparentExpression(ref).Parent) {
 			return false
 		}
 	}
 	return len(refs) != 0
 }
 
-func (tracker *Tracker) memberReceiver(value *Trace) *Trace {
-	if tracker.writes != nil {
-		if target := tracker.writes.computedLinks[value]; target != nil {
-			return target
+func (tracker *Tracker) parameterLinks(param *ast.Node) prototypeLinks {
+	if utils.IsRestParameterDeclaration(param) || slices.ContainsFunc(tracker.ctx.Refs.References(param.Symbol()), utils.IsWriteReference) {
+		return bothLinks
+	}
+	params := param.Parent.Parameters()
+	if ast.IsThisParameter(params[0]) {
+		params = params[1:]
+	}
+	index := slices.Index(params, param)
+	if index < 0 {
+		return bothLinks
+	}
+	var links prototypeLinks
+	if !tracker.everyLocalCall(param.Parent, func(call *ast.Node) bool {
+		inv := tracker.arguments(call)
+		if inv.uncertain {
+			return false
+		}
+		links |= tracker.argumentLinks(inv.argument(index), param.Initializer())
+		return links != bothLinks
+	}) {
+		return bothLinks
+	}
+	return links
+}
+
+// Defaults apply to missing arguments and to the value undefined, before
+// JavaScript converts a key to a string. The string "undefined" is distinct.
+func (tracker *Tracker) argumentLinks(arg, fallback *ast.Node) prototypeLinks {
+	value := staticeval.StaticUndefinedValue()
+	if arg != nil {
+		var ok bool
+		value, ok = tracker.propertyNames().EvalValue(arg)
+		if !ok {
+			return bothLinks
 		}
 	}
-	return value
+	if value == staticeval.StaticUndefinedValue() && fallback != nil {
+		return linksForKey(tracker.propertyNames().EvalValue(fallback))
+	}
+	return linksForKey(value, true)
 }
 
 // Multiple possible keys can reach the same expression. Writes
@@ -351,9 +350,6 @@ func (tracker *Tracker) trackProjection(node *ast.Node, value *Trace) {
 // the global object. Keep them out of Properties so an unknown key follows
 // this receiver once, regardless of how many names can refer to it.
 func (tracker *Tracker) memberTrace(value *Trace, name string, known bool) *Trace {
-	if tracker.writes != nil && value.Write != nil && (!known || value.Properties[name] == nil) {
-		tracker.writes.inherited.Add(value)
-	}
 	if writes := tracker.writes; writes != nil && value == writes.global && (!known || slices.Contains(GlobalObjectNames[:], name)) {
 		return value
 	}
@@ -373,7 +369,6 @@ func isMemberWrite(member *ast.Node) bool {
 
 // OrdinaryToPrimitive can try both hooks, in hint-dependent order.
 func (tracker *Tracker) recordConversion(value *Trace) {
-	tracker.writes.inherited.Add(value)
 	tracker.recordMember(value, "valueOf", true, memberCalled)
 	tracker.recordMember(value, "toString", true, memberCalled)
 }
@@ -414,11 +409,24 @@ func coercesReceiver(node, parent *ast.Node) bool {
 
 // These expressions can hand the object to a consumer outside the local
 // binding walk. Ordinary string interpolation only passes a string.
-func escapesReceiver(parent *ast.Node) bool {
+func (tracker *Tracker) escapesReceiver(node *ast.Node, value *Trace) bool {
+	parent := node.Parent
 	switch parent.Kind {
 	case ast.KindTemplateSpan:
 		return parent.Parent.Parent.Kind == ast.KindTaggedTemplateExpression
-	case ast.KindReturnStatement, ast.KindArrowFunction, ast.KindThrowStatement,
+	case ast.KindReturnStatement, ast.KindArrowFunction:
+		fn := utils.GetParentFunctionNode(node)
+		if fn == nil || ast.GetFunctionFlags(fn)&(ast.FunctionFlagsAsync|ast.FunctionFlagsGenerator) != 0 {
+			return true
+		}
+		// All returns of this value have the same set of consumers.
+		if !tracker.writes.projected.AddIfAbsent(callSite{fn, value}) {
+			return false
+		}
+		return !tracker.everyLocalCall(fn, func(call *ast.Node) bool {
+			return ast.IsExpressionStatement(utils.OutermostTransparentExpression(call).Parent)
+		})
+	case ast.KindThrowStatement,
 		ast.KindYieldExpression, ast.KindAwaitExpression, ast.KindPropertyDeclaration,
 		ast.KindExportAssignment, ast.KindJsxExpression:
 		return true
@@ -550,7 +558,7 @@ func mutationTargets(ctx rule.RuleContext) mutationIndex {
 		targets: make(map[*ast.Node][]mutation),
 		calls:   make(map[*ast.Node]callUse),
 		stores:  make(map[*ast.Node][]*ast.Node),
-		lookups: make(map[*ast.Node]propertyKey),
+		lookups: make(map[*ast.Node]prototypeLinks),
 	}
 	var pending []indirectCall
 	var queued collections.Set[indirectCall]
@@ -579,7 +587,7 @@ func mutationTargets(ctx rule.RuleContext) mutationIndex {
 		reflect.Properties[name] = tracker.mutatorTrace(name, false)
 	}
 	getPrototypeOf := tracker.callable("getPrototypeOf", func(inv invocation) {
-		writes.mutations.lookups[inv.call] = propertyKey{name: "__proto__", known: true}
+		writes.mutations.lookups[inv.call] |= protoLink
 		writes.mutations.record(inv.call, resolvedCall)
 	})
 	object.Properties["getPrototypeOf"] = getPrototypeOf
@@ -587,13 +595,13 @@ func mutationTargets(ctx rule.RuleContext) mutationIndex {
 	reflect.Properties["get"] = tracker.callable("get", func(inv invocation) {
 		index := &writes.mutations
 		if inv.uncertain {
-			index.lookups[inv.call] = propertyKey{}
+			index.lookups[inv.call] = bothLinks
 			index.record(inv.call, unknownCall)
 			return
 		}
 		index.record(inv.call, resolvedCall)
 		if key := inv.argument(1); key != nil {
-			index.lookups[inv.call] = tracker.prototypeKey(key)
+			index.lookups[inv.call] |= tracker.prototypeKey(key)
 			index.propertyKeys.Add(key)
 		}
 		// A read can expose a member of the target or run a getter
@@ -774,11 +782,7 @@ func (tracker *Tracker) mutationIndex() *mutationIndex {
 
 func (tracker *Tracker) trackArgument(node *ast.Node, value *Trace) {
 	if value.Write == nil {
-		target := tracker.writes.computedLinks[value]
-		if target == nil || len(tracker.mutationIndex().targets[node]) == 0 {
-			return
-		}
-		value = target
+		return
 	}
 	index := tracker.mutationIndex()
 	if index.propertyKeys.Has(node) {
