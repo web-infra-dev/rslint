@@ -17,6 +17,12 @@ import (
 )
 
 func TestNoFloatingPromisesExtras(t *testing.T) {
+	const callbackOverloads = `declare function on(event: "sync", cb: () => void): void;
+declare function on(event: "async", cb: () => void): Promise<void>;
+`
+	const thenableNumber = `interface Number { then(resolve: () => void, reject: () => void): void }
+declare function register(cb: () => void): number;
+`
 	const overloads = `interface Shared {}
 interface Left extends Shared {}
 interface Right extends Shared {}
@@ -437,6 +443,13 @@ async function test<A extends Promise<number>[]>(
 			},
 			// Overloaded call selecting a Promise-returning overload.
 			{
+				Code: callbackOverloads + `on("async", () => {});`,
+				Errors: []rule_tester.InvalidTestCaseError{{
+					Line: 3, MessageId: "floatingVoid",
+					Suggestions: voidAwait(callbackOverloads+`void on("async", () => {});`, callbackOverloads+`await on("async", () => {});`),
+				}},
+			},
+			{
 				Code: "declare function dual(x: string): void;\ndeclare function dual(x: number): Promise<void>;\ndual(1);",
 				Errors: []rule_tester.InvalidTestCaseError{{
 					Line: 3, MessageId: "floatingVoid",
@@ -567,6 +580,14 @@ readonlyArray(Promise.resolve(1));
 				}},
 			},
 			// Global primitive/Object/Function thenable augmentations under checkThenables: true.
+			{
+				Code:    thenableNumber + "register(() => {});",
+				Options: map[string]any{"checkThenables": true},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					Line: 3, MessageId: "floatingVoid",
+					Suggestions: voidAwait(thenableNumber+"void register(() => {});", thenableNumber+"await register(() => {});"),
+				}},
+			},
 			{
 				Code:    "interface Number { then(a: () => void, b: () => void): void }\ndeclare let n: number;\ndeclare function getNum(): number;\n123;\nn++;\ngetNum();",
 				Options: map[string]interface{}{"checkThenables": true},
@@ -732,6 +753,22 @@ readonlyArray(Promise.resolve(1));
 				Errors: []rule_tester.InvalidTestCaseError{{
 					Line: 1, MessageId: "floatingVoid",
 					Suggestions: voidAwait("void import('./foo');", "await import('./foo');"),
+				}},
+			},
+			{
+				Code:    "import.defer('./foo');",
+				Options: safeCallOpts,
+				Errors: []rule_tester.InvalidTestCaseError{{
+					Line: 1, MessageId: "floatingVoid",
+					Suggestions: voidAwait("void import.defer('./foo');", "await import.defer('./foo');"),
+				}},
+			},
+			{
+				Code:    "import.source('./foo');",
+				Options: safeCallOpts,
+				Errors: []rule_tester.InvalidTestCaseError{{
+					Line: 1, MessageId: "floatingVoid",
+					Suggestions: voidAwait("void import.source('./foo');", "await import.source('./foo');"),
 				}},
 			},
 			// Union containing intersection promise arrays (NonNullable<T>, Promise[] & object) reports floatingPromiseArrayVoid.
@@ -920,13 +957,13 @@ declare const api: Api<Link>;
 			name: "unused call and construct overloads",
 			calls: `
 interface Repo<T> {
-  get(x: string): void;
-  get(x: number): Value<T>;
+  get(x: string, cb: () => void): void;
+  get(x: number, cb: () => void): Value<T>;
   new (x: string): {};
   new (x: number): Value<T>;
 }
 declare const repo: Repo<Link>;
-repo.get("ok");
+repo.get("ok", () => {});
 new repo("ok");
 `,
 			want: []int32{2322},
@@ -949,6 +986,19 @@ read(1);
 			calls:   nestedCall,
 			options: safeCallOpts,
 			want:    []int32{2589, 2322},
+		},
+		{
+			name: "with calls neither resolve names nor mark parameters as used",
+			calls: `
+function run(unused: () => void, obj: any) {
+  with (obj) {
+    missing();
+    unused();
+  }
+}
+`,
+			options: safeCallOpts,
+			want:    []int32{6133, 1101, 2410, 2322},
 		},
 		{
 			name:    "safe call via property access",
@@ -989,7 +1039,7 @@ const mustBeNumber: number = "bad";`
 			file := tspath.ResolvePath(root.Dir, "file.ts")
 			fs := hostfs.NewOverlayVFS(root.FS, map[string]string{file: code})
 			raw, err := hostfs.CreateProgramFromOptionsLenient(true,
-				&core.CompilerOptions{Target: core.ScriptTargetES2020, Strict: core.TSTrue},
+				&core.CompilerOptions{Target: core.ScriptTargetES2020, Strict: core.TSTrue, NoUnusedParameters: core.TSTrue},
 				[]string{file}, hostfs.CreateCompilerHost(root.Dir, fs))
 			if err != nil {
 				t.Fatal(err)

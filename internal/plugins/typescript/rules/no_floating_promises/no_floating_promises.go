@@ -337,36 +337,46 @@ func (s *floatingPromisesState) isSafeNonPromiseFlags(flags checker.TypeFlags) b
 	return false
 }
 
-// canSkipGenericCall avoids checking callback arguments only when a single
-// declaration fixes the result independently of its type arguments. Resolving
-// return types here can instantiate unused overloads outside the call site.
-func (s *floatingPromisesState) canSkipGenericCall(calleeType *checker.Type) bool {
+// Skip callback inference only when every overload has a safe result.
+// Resolving signature return types here can instantiate unused overloads.
+func (s *floatingPromisesState) canSkipCallbackCall(calleeType *checker.Type) bool {
 	// TypeScript can synthesize a different signature for a union of array methods.
 	if !utils.IsObjectType(calleeType) || calleeType.ObjectFlags()&checker.ObjectFlagsMapped != 0 {
 		return false
 	}
 	tc := s.ctx.TypeChecker
 	sigs := tc.GetSignaturesOfType(calleeType, checker.SignatureKindCall)
-	if len(sigs) != 1 || len(sigs[0].TypeParameters()) == 0 || sigs[0].Target() != nil {
-		return false
+	for _, sig := range sigs {
+		decl := sig.Declaration()
+		if decl == nil {
+			return false
+		}
+		result := ast.GetTypeAnnotationNode(decl)
+		if result == nil {
+			return false
+		}
+		if ast.IsKeywordTypeNode(result) {
+			// A keyword needs no substitution, but its global interface may
+			// have been augmented to be promise-like.
+			if !s.isSafeNonPromiseFlags(checker.Type_flags(tc.GetTypeFromTypeNode(result))) {
+				return false
+			}
+			continue
+		}
+		return len(sigs) == 1 && len(sig.TypeParameters()) != 0 && sig.Target() == nil &&
+			s.isNonPromiseInterface(result)
 	}
-	decl := sigs[0].Declaration()
-	if decl == nil {
-		return false
-	}
-	result := ast.GetTypeAnnotationNode(decl)
-	if result == nil {
-		return false
-	}
-	if result.Kind == ast.KindVoidKeyword {
-		return true
-	}
+	return len(sigs) != 0
+}
+
+func (s *floatingPromisesState) isNonPromiseInterface(result *ast.TypeNode) bool {
 	if s.opts.CheckThenables || !ast.IsTypeReferenceNode(result) {
 		return false
 	}
 
 	// A direct interface reference keeps its identity after substitution.
 	// Resolve just that symbol, leaving type arguments and aliases to TypeScript.
+	tc := s.ctx.TypeChecker
 	symbol := tc.GetSymbolAtLocation(result.AsTypeReferenceNode().TypeName)
 	if symbol == nil || symbol.Flags()&ast.SymbolFlagsInterface == 0 || typeutil.SymbolMayHaveBaseTypes(symbol) {
 		return false
@@ -629,6 +639,11 @@ func (s *floatingPromisesState) isUnhandledPromise(
 		if callee.Kind == ast.KindSuperKeyword {
 			return false, false, false
 		}
+		// Preserve getTypeOfNode's guards before checking a callee directly.
+		// In particular, import.defer and import.source are not expressions.
+		if node.Flags&ast.NodeFlagsInWithStatement != 0 || !ast.IsExpressionNode(callee) {
+			break
+		}
 		var calleeType *checker.Type
 		if checkSafeCalls {
 			// Check only the callee in its source context. A quick type query can
@@ -638,12 +653,14 @@ func (s *floatingPromisesState) isUnhandledPromise(
 				return false, false, false
 			}
 		}
-		if len(node.Arguments()) != 0 && ast.IsDottedName(callee) &&
+		// Ordinary calls already have a quick path in TypeScript. Only inspect
+		// the callee early when we can avoid checking an inline callback body.
+		if utils.Some(node.Arguments(), ast.IsFunctionExpressionOrArrowFunction) && ast.IsDottedName(callee) &&
 			(!ast.IsInJSFile(node) || !ast.IsRequireCall(node, false)) {
 			if calleeType == nil {
 				calleeType = s.ctx.TypeChecker.GetTypeAtLocation(callee)
 			}
-			if s.canSkipGenericCall(calleeType) {
+			if s.canSkipCallbackCall(calleeType) {
 				return false, false, false
 			}
 		}
