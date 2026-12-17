@@ -14,6 +14,7 @@
       "getPropertyNameForKnownSymbolName",
       "getTypeFromTypeNode",
       "getTypeOfExpression",
+      "checkExpressionEx",
       "isConstContext",
       "getAccessedPropertyName",
       "isArrayOrTupleType",

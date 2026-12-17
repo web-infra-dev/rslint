@@ -6,7 +6,6 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
 	"github.com/web-infra-dev/rslint/internal/program"
-	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
 func IsSymbolFromDefaultLibrary(
@@ -61,12 +60,36 @@ func addDefaultLibraryGlobalNames(dst map[string]bool, program *program.Program,
 	}
 }
 
+// SymbolMayHaveBaseTypes reports whether a class or interface symbol could
+// produce a non-empty Checker_getBaseTypes(declaredType) slice. In tsgo's
+// Checker.getBaseTypes, a non-class interface symbol resolves base types
+// exclusively from extends heritage clauses on its InterfaceDeclaration nodes.
+// Checking this avoids calling Checker_getBaseTypes (which also resets
+// ObjectFlagsMembersResolved on first resolution) for non-extending interfaces.
+func SymbolMayHaveBaseTypes(sym *ast.Symbol) bool {
+	if sym == nil {
+		return false
+	}
+	if sym.Flags()&ast.SymbolFlagsClass != 0 {
+		return true
+	}
+	if sym.Flags()&ast.SymbolFlagsInterface == 0 {
+		return false
+	}
+	for _, decl := range sym.Declarations() {
+		if ast.IsInterfaceDeclaration(decl) && decl.AsInterfaceDeclaration().HeritageClauses != nil {
+			return true
+		}
+	}
+	return false
+}
+
 // IsPromiseLike recognizes Promise instances, not their constructors.
 func IsPromiseLike(
 	program *program.Program,
 	typeChecker *checker.Checker,
 	t *checker.Type) bool {
-	return IsBuiltinSymbolLikeRecurser(program, typeChecker, t, func(part *checker.Type) builtinPredicateMatches {
+	return matchesBuiltinType(typeChecker, t, func(part *checker.Type) builtinPredicateMatches {
 		if !isClassConstructorType(part) && IsBuiltinSymbolLike(program, typeChecker, part, "Promise") {
 			return builtinPredicateMatches_True
 		}
@@ -87,7 +110,7 @@ func IsPromiseConstructorLike(
 	typeChecker *checker.Checker,
 	t *checker.Type,
 ) bool {
-	return IsBuiltinSymbolLikeRecurser(program, typeChecker, t, func(part *checker.Type) builtinPredicateMatches {
+	return matchesBuiltinType(typeChecker, t, func(part *checker.Type) builtinPredicateMatches {
 		if IsBuiltinSymbolLike(program, typeChecker, part, "PromiseConstructor") ||
 			(isClassConstructorType(part) && IsBuiltinSymbolLike(program, typeChecker, part, "Promise")) {
 			return builtinPredicateMatches_True
@@ -98,8 +121,9 @@ func IsPromiseConstructorLike(
 
 func isClassConstructorType(t *checker.Type) bool {
 	symbol := checker.Type_symbol(t)
-	return utils.IsObjectType(t) && checker.Type_objectFlags(t)&checker.ObjectFlagsAnonymous != 0 &&
-		symbol != nil && symbol.Flags()&ast.SymbolFlagsClass != 0
+	return symbol != nil && checker.Type_flags(t)&checker.TypeFlagsObject != 0 &&
+		checker.Type_objectFlags(t)&checker.ObjectFlagsAnonymous != 0 &&
+		symbol.Flags()&ast.SymbolFlagsClass != 0
 }
 
 /**
@@ -169,7 +193,7 @@ func IsBuiltinTypeAliasLike(
 	t *checker.Type,
 	predicate func(subType *checker.Type) bool,
 ) bool {
-	return IsBuiltinSymbolLikeRecurser(program, typeChecker, t, func(subtype *checker.Type) builtinPredicateMatches {
+	return matchesBuiltinType(typeChecker, t, func(subtype *checker.Type) builtinPredicateMatches {
 		aliasSymbol := checker.Type_alias(subtype)
 		if aliasSymbol == nil || len(aliasSymbol.TypeArguments()) == 0 {
 			return builtinPredicateMatches_False
@@ -189,7 +213,7 @@ func IsBuiltinSymbolLike(
 	t *checker.Type,
 	symbolNames ...string,
 ) bool {
-	return IsBuiltinSymbolLikeRecurser(program, typeChecker, t, func(subType *checker.Type) builtinPredicateMatches {
+	return matchesBuiltinType(typeChecker, t, func(subType *checker.Type) builtinPredicateMatches {
 		symbol := checker.Type_symbol(subType)
 		if symbol == nil {
 			return builtinPredicateMatches_False
@@ -208,7 +232,7 @@ func IsAnyBuiltinSymbolLike(
 	typeChecker *checker.Checker,
 	t *checker.Type,
 ) bool {
-	return IsBuiltinSymbolLikeRecurser(program, typeChecker, t, func(subType *checker.Type) builtinPredicateMatches {
+	return matchesBuiltinType(typeChecker, t, func(subType *checker.Type) builtinPredicateMatches {
 		symbol := checker.Type_symbol(subType)
 		if symbol == nil {
 			return builtinPredicateMatches_False
@@ -222,59 +246,68 @@ func IsAnyBuiltinSymbolLike(
 	})
 }
 
-func IsBuiltinSymbolLikeRecurser(
-	program *program.Program,
+func matchesBuiltinType(
 	typeChecker *checker.Checker,
 	t *checker.Type,
 	predicate func(subType *checker.Type) builtinPredicateMatches,
 ) bool {
-	if t == nil {
-		return false
-	}
-
-	flags := checker.Type_flags(t)
-	if flags&(checker.TypeFlagsIntersection|checker.TypeFlagsUnion|checker.TypeFlagsTypeParameter) != 0 {
-		if flags&checker.TypeFlagsIntersection != 0 {
-			for _, part := range t.Types() {
-				if IsBuiltinSymbolLikeRecurser(program, typeChecker, part, predicate) {
-					return true
-				}
-			}
+	var visit func(*checker.Type, map[*checker.Type]bool) bool
+	visit = func(t *checker.Type, memo map[*checker.Type]bool) bool {
+		if t == nil {
 			return false
 		}
-		if flags&checker.TypeFlagsUnion != 0 {
+
+		var candidates []*checker.Type
+		flags := checker.Type_flags(t)
+		switch {
+		case flags&checker.TypeFlagsUnion != 0:
 			for _, part := range t.Types() {
-				if !IsBuiltinSymbolLikeRecurser(program, typeChecker, part, predicate) {
+				if !visit(part, memo) {
 					return false
 				}
 			}
 			return true
-		}
-		if flags&checker.TypeFlagsTypeParameter != 0 {
-			constraint := checker.Checker_getBaseConstraintOfType(typeChecker, t)
-			if constraint != nil {
-				return IsBuiltinSymbolLikeRecurser(program, typeChecker, constraint, predicate)
+		case flags&checker.TypeFlagsIntersection != 0:
+			candidates = t.Types()
+		case flags&checker.TypeFlagsTypeParameter != 0:
+			return visit(checker.Checker_getBaseConstraintOfType(typeChecker, t), memo)
+		default:
+			switch predicate(t) {
+			case builtinPredicateMatches_True:
+				return true
+			case builtinPredicateMatches_False:
+				return false
 			}
+			symbol := checker.Type_symbol(t)
+			if !SymbolMayHaveBaseTypes(symbol) {
+				return false
+			}
+			declared := checker.Checker_getDeclaredTypeOfSymbol(typeChecker, symbol)
+			candidates = checker.Checker_getBaseTypes(typeChecker, declared)
+		}
+
+		if len(candidates) == 0 {
 			return false
 		}
-	}
-
-	predicateResult := predicate(t)
-	switch predicateResult {
-	case builtinPredicateMatches_True:
-		return true
-	case builtinPredicateMatches_False:
-		return false
-	}
-
-	symbol := checker.Type_symbol(t)
-	if symbol != nil && symbol.Flags()&(ast.SymbolFlagsClass|ast.SymbolFlagsInterface) != 0 {
-		declaredType := checker.Checker_getDeclaredTypeOfSymbol(typeChecker, symbol)
-		for _, baseType := range checker.Checker_getBaseTypes(typeChecker, declaredType) {
-			if IsBuiltinSymbolLikeRecurser(program, typeChecker, baseType, predicate) {
+		// Single inheritance needs no map. Once paths branch, reuse each
+		// result so shared bases are visited once even in nested diamonds.
+		if memo == nil {
+			if len(candidates) == 1 {
+				return visit(candidates[0], nil)
+			}
+			memo = make(map[*checker.Type]bool)
+		}
+		for _, part := range candidates {
+			matched, ok := memo[part]
+			if !ok {
+				matched = visit(part, memo)
+				memo[part] = matched
+			}
+			if matched {
 				return true
 			}
 		}
+		return false
 	}
-	return false
+	return visit(t, nil)
 }
