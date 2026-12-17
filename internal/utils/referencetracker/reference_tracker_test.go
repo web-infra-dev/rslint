@@ -197,6 +197,20 @@ func TestPrototypeThroughCyclicContainer(t *testing.T) {
 	}
 }
 
+func TestRepeatedParameterKey(t *testing.T) {
+	ctx := trackerContext("function show(this: void, rows: any[], i: number) {" +
+		strings.Repeat("log(rows[i]);", 32) + "} show([1], 0);")
+	refs := &countingRefs{RefStore: ctx.Refs}
+	ctx.Refs = rule.WrapRefStore(refs)
+	New(ctx).TrackGlobalWrites(&Trace{
+		Write:      func() { t.Error("unexpected write through numeric key") },
+		Properties: map[string]*Trace{"api": {}},
+	})
+	if refs.lookups > 4 {
+		t.Fatalf("repeated key caused %d reference lookups", refs.lookups)
+	}
+}
+
 func TestRepeatedMutatorBinding(t *testing.T) {
 	var code strings.Builder
 	code.WriteString("const g = globalThis; let patch = Object.assign.bind(null, g);")

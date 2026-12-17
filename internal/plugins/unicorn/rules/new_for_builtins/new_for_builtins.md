@@ -105,6 +105,17 @@ to a string. The same check applies to values from loops, callbacks and nested
 containers. It covers destructuring, `__proto__`, `Object.getPrototypeOf`,
 `Reflect.getPrototypeOf` and `Reflect.get`.
 
+If `read(item, key)` returns `item[key]`, assigning to
+`read(new Date(0), "__proto__").toString` prevents a fix for `Date()`.
+Rslint checks the keys supplied by callers before the result leaves the
+function. Direct calls that pass only numeric indices still allow a fix.
+If the function is passed around or its keys are unknown, Rslint may
+skip a safe edit.
+
+Passing `({}).constructor` to another function can also expose
+`Object.prototype`. An inherited method such as `globalThis.install()` may
+then replace a builtin on the global object.
+
 When the receiver is unknown, the rule can skip a `Date()` fix even if the
 prototype belongs to another class. Using a lookup function as a callback,
 as in `items.map(Object.getPrototypeOf)`, can also prevent edits when
