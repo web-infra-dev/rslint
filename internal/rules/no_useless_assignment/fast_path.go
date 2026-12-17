@@ -50,6 +50,7 @@ func (s *assignedSymbol) allWritesInTryBlock() bool {
 type fastLivenessWalker struct {
 	bySymbol  map[*ast.Symbol]*assignedSymbol
 	locals    ast.SymbolTable
+	shadowed  ast.SymbolTable
 	segment   *ast.Node
 	active    int
 	exprReads []*assignedSymbol
@@ -62,6 +63,9 @@ func (w *fastLivenessWalker) run(block *ast.Node) {
 		return
 	}
 	w.locals = ast.GetEnclosingBlockScopeContainer(statements[0]).Locals()
+	if w.locals == nil {
+		return
+	}
 	w.active = 0
 	for _, stmt := range statements {
 		if !w.walkStmt(stmt) {
@@ -91,6 +95,9 @@ func (w *fastLivenessWalker) walkStmt(stmt *ast.Node) bool {
 		list := stmt.AsVariableStatement().DeclarationList.AsVariableDeclarationList()
 		for _, decl := range list.Declarations.Nodes {
 			if decl.Initializer() == nil {
+				if decl.Name() == nil || !ast.IsIdentifier(decl.Name()) {
+					return false
+				}
 				continue
 			}
 			if !w.walkExpr(decl.Initializer()) || !walkTargetIdentifiers(decl.Name(), plainBinding, w.activate) {
@@ -117,6 +124,48 @@ func (w *fastLivenessWalker) walkStmt(stmt *ast.Node) bool {
 		// The false edge reaches the next statement without entering the body.
 		branch := stmt.AsIfStatement()
 		return w.walkExpr(branch.Expression) && branch.ElseStatement == nil
+	case ast.KindWhileStatement:
+		w.walkExpr(stmt.AsWhileStatement().Expression)
+		return false
+	case ast.KindSwitchStatement:
+		w.walkExpr(stmt.AsSwitchStatement().Expression)
+		return false
+	case ast.KindForInStatement, ast.KindForOfStatement:
+		if w.active != 0 {
+			w.shadowed = stmt.Locals()
+			w.walkExpr(stmt.AsForInOrOfStatement().Expression)
+			w.shadowed = nil
+		}
+		return false
+	case ast.KindForStatement:
+		if w.active != 0 {
+			forStmt := stmt.AsForStatement()
+			w.shadowed = stmt.Locals()
+			ok := true
+			if init := forStmt.Initializer; init != nil {
+				if init.Kind == ast.KindVariableDeclarationList {
+					if list := init.AsVariableDeclarationList(); list != nil && list.Declarations != nil {
+						for _, decl := range list.Declarations.Nodes {
+							if decl.Initializer() != nil && !w.walkExpr(decl.Initializer()) {
+								ok = false
+								break
+							}
+							if !walkTargetIdentifiers(decl.Name(), plainBinding, nil) {
+								ok = false
+								break
+							}
+						}
+					}
+				} else {
+					ok = w.walkExpr(init)
+				}
+			}
+			if ok {
+				w.walkExpr(forStmt.Condition)
+			}
+			w.shadowed = nil
+		}
+		return false
 	case ast.KindExportAssignment:
 		return w.walkExpr(stmt.Expression())
 	case ast.KindFunctionDeclaration, ast.KindEmptyStatement, ast.KindDebuggerStatement,
@@ -128,11 +177,25 @@ func (w *fastLivenessWalker) walkStmt(stmt *ast.Node) bool {
 	}
 }
 
-// A computed key or default can execute between writes even in the first
-// declaration of a block. Leave that ordering to cfg.DeadWrites.
+// A computed key or non-literal default can execute code between writes even in
+// the first declaration of a block. Leave that ordering to cfg.DeadWrites.
 func plainBinding(element *ast.Node) bool {
+	if element == nil || element.Kind != ast.KindBindingElement {
+		return false
+	}
 	binding := element.AsBindingElement()
-	return binding.Initializer == nil && (binding.PropertyName == nil || !ast.IsComputedPropertyName(binding.PropertyName))
+	return (binding.Initializer == nil || isPureLiteral(binding.Initializer)) &&
+		(binding.PropertyName == nil || !ast.IsComputedPropertyName(binding.PropertyName))
+}
+
+func isPureLiteral(node *ast.Node) bool {
+	switch node.Kind {
+	case ast.KindTrueKeyword, ast.KindFalseKeyword, ast.KindNullKeyword,
+		ast.KindNumericLiteral, ast.KindStringLiteral, ast.KindBigIntLiteral,
+		ast.KindNoSubstitutionTemplateLiteral:
+		return true
+	}
+	return false
 }
 
 // Expressions never activate writes. Each operand of a short-circuit or
@@ -166,19 +229,36 @@ func (w *fastLivenessWalker) visitExpr(node *ast.Node) bool {
 	case ast.KindIdentifier:
 		// Only prove a use when the nearest block's own locals bind the
 		// identifier. Leave all outer-scope lookup to reference collection.
-		s := w.bySymbol[w.locals.Get(node.Text())]
+		name := node.Text()
+		if w.shadowed != nil && w.shadowed.Get(name) != nil {
+			return false
+		}
+		s := w.bySymbol[w.locals.Get(name)]
 		if s != nil && s.segment == w.segment && scope.IsReferenceIdentifier(node) && isRead(node) {
 			w.exprReads = append(w.exprReads, s)
 		}
 		return false
-	case ast.KindFunctionExpression, ast.KindArrowFunction, ast.KindJsxClosingElement, ast.KindJsxClosingFragment:
+	case ast.KindFunctionExpression, ast.KindArrowFunction:
+		// Own and parameter decorators evaluate synchronously in the enclosing path.
+		return hasOwnOrParamDecorators(node)
+	case ast.KindMethodDeclaration, ast.KindGetAccessor, ast.KindSetAccessor:
+		// Plain object-literal methods/accessors evaluate nothing in the enclosing
+		// path; computed names and own/parameter decorators evaluate synchronously.
+		name := node.Name()
+		return (name != nil && ast.IsComputedPropertyName(name)) || hasOwnOrParamDecorators(node)
+	case ast.KindJsxClosingElement, ast.KindJsxClosingFragment:
 		return false
 	case ast.KindBinaryExpression:
-		// The RHS runs before any reads or writes in the target pattern.
-		if ast.IsDestructuringAssignment(node) {
-			return true
+		// The RHS runs before any reads or writes in the target pattern,
+		// matching cfg's isDestructuringTarget (which unwraps parentheses).
+		binary := node.AsBinaryExpression()
+		if binary.OperatorToken != nil && binary.OperatorToken.Kind == ast.KindEqualsToken && binary.Left != nil {
+			if left := ast.SkipParentheses(binary.Left); left != nil &&
+				(left.Kind == ast.KindObjectLiteralExpression || left.Kind == ast.KindArrayLiteralExpression) {
+				return true
+			}
 		}
-	case ast.KindClassExpression, ast.KindDecorator, ast.KindMethodDeclaration, ast.KindGetAccessor, ast.KindSetAccessor:
+	case ast.KindClassExpression, ast.KindDecorator:
 		// Computed names, decorators and static initializers run in the
 		// enclosing path. Let the shared CFG handle their evaluation order.
 		return true
@@ -189,6 +269,20 @@ func (w *fastLivenessWalker) visitExpr(node *ast.Node) bool {
 		return false
 	}
 	return node.ForEachChild(w.visitExpr)
+}
+
+func hasOwnOrParamDecorators(node *ast.Node) bool {
+	if ast.HasDecorators(node) {
+		return true
+	}
+	if params := node.ParameterList(); params != nil {
+		for _, param := range params.Nodes {
+			if ast.HasDecorators(param) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func isRead(id *ast.Node) bool {

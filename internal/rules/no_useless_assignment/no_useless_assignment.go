@@ -60,12 +60,11 @@ var NoUselessAssignmentRule = rule.Rule{
 type assignments struct {
 	states   core.Arena[assignedSymbol]
 	bySymbol map[*ast.Symbol]*assignedSymbol
-	topLevel bool
 	byRoot   collections.OrderedMap[*ast.Node, []*assignedSymbol]
 	blocks   collections.OrderedSet[*ast.Node]
 }
 
-func (c *assignments) add(identifier, root *ast.Node, sym *ast.Symbol) {
+func (c *assignments) add(identifier, root, block *ast.Node, sym *ast.Symbol) {
 	if s := c.bySymbol[sym]; s != nil {
 		s.extraWrites = append(s.extraWrites, identifier)
 		return
@@ -76,29 +75,51 @@ func (c *assignments) add(identifier, root *ast.Node, sym *ast.Symbol) {
 	s := c.states.New()
 	s.sym, s.root, s.firstWrite = sym, root, identifier
 	c.bySymbol[sym] = s
-	c.topLevel = c.topLevel || ast.IsSourceFile(root)
-	if block := ast.FindAncestor(identifier, (*ast.Node).CanHaveStatements); block != nil {
+	if block == nil {
+		block = enclosingStatementBlock(identifier)
+	}
+	if block != nil {
 		c.blocks.Add(block)
 	}
+}
+
+func enclosingStatementBlock(node *ast.Node) *ast.Node {
+	for cur := node; cur != nil; cur = cur.Parent {
+		if cur.CanHaveStatements() {
+			return cur
+		}
+	}
+	return nil
 }
 
 func reportAssignments(ctx *rule.RuleContext, collector *assignments) {
 	if len(collector.bySymbol) == 0 {
 		return
 	}
-	sourceFile := ctx.SourceFile
-	isModule := ast.IsExternalModule(sourceFile)
-	var exportedSymbols map[*ast.Symbol]bool
-	if isModule && collector.topLevel {
-		exportedSymbols = collectLocallyExportedSymbols(ctx)
-	}
 	walker := fastLivenessWalker{bySymbol: collector.bySymbol}
 	for block := range collector.blocks.Values() {
 		walker.run(block)
 	}
+	isModule := ast.IsExternalModule(ctx.SourceFile)
+	var exportedSymbols map[*ast.Symbol]bool
+	exportedCollected := false
 	for sym, s := range collector.bySymbol {
-		if s.allWritesInTryBlock() || isExportedBinding(ctx, sym, s.root, isModule, exportedSymbols) {
+		if s.allWritesInTryBlock() || isExportedGlobalBinding(ctx, sym) {
 			delete(collector.bySymbol, sym)
+			continue
+		}
+		if isModule && ast.IsSourceFile(s.root) {
+			if hasExportModifier(sym, s.root) {
+				delete(collector.bySymbol, sym)
+				continue
+			}
+			if !exportedCollected {
+				exportedSymbols = collectLocallyExportedSymbols(ctx)
+				exportedCollected = true
+			}
+			if exportedSymbols[sym] {
+				delete(collector.bySymbol, sym)
+			}
 		}
 	}
 	if len(collector.bySymbol) == 0 {
@@ -140,10 +161,11 @@ func collectAssignmentNode(ctx *rule.RuleContext, node *ast.Node, collector *ass
 		if root == nil {
 			return
 		}
-		// Every name in a destructuring declaration has the same root.
+		// Every name in a destructuring declaration shares the same root and block.
+		block := enclosingStatementBlock(node)
 		walkTargetIdentifiers(decl.Name(), nil, func(id *ast.Node) {
 			if sym := symbolOfTarget(ctx, id); sym != nil && len(sym.Declarations()) != 0 {
-				collector.add(id, root, sym)
+				collector.add(id, root, block, sym)
 			}
 		})
 
@@ -172,7 +194,7 @@ func collectExpressionAssignment(ctx *rule.RuleContext, target *ast.Node, collec
 			if name := decl.Name(); name != nil {
 				root := cfg.RootOf(name)
 				if cfg.RunsSynchronouslyIn(identifier, root) {
-					collector.add(identifier, root, sym)
+					collector.add(identifier, root, nil, sym)
 					return
 				}
 			}
@@ -190,7 +212,9 @@ func walkTargetIdentifiers(node *ast.Node, accept func(*ast.Node) bool, visit fu
 	}
 	node = ast.SkipParentheses(node)
 	if ast.IsIdentifier(node) {
-		visit(node)
+		if visit != nil {
+			visit(node)
+		}
 		return true
 	}
 	for _, element := range ast.GetElementsOfBindingOrAssignmentPattern(node) {
@@ -249,35 +273,23 @@ func analyzeRoot(
 	return reports
 }
 
-// isExportedBinding reports whether sym is reachable from outside the file
-// through an export — either ES module syntax or an `/* exported */` comment
-// naming a global. Callers already verified sym is declared in root during
-// collection.
-func isExportedBinding(
-	ctx *rule.RuleContext,
-	sym *ast.Symbol,
-	root *ast.Node,
-	isModule bool,
-	exportedSymbols map[*ast.Symbol]bool,
-) bool {
-	if ctx.Exported.Has(sym.Name()) {
-		for _, decl := range sym.Declarations() {
-			if ctx.IsExportedGlobalBinding(decl.Symbol(), sym.Name()) {
-				return true
-			}
+// isExportedGlobalBinding reports whether sym is marked exported through an
+// `/* exported */` comment naming a global.
+func isExportedGlobalBinding(ctx *rule.RuleContext, sym *ast.Symbol) bool {
+	if !ctx.Exported.Has(sym.Name()) {
+		return false
+	}
+	for _, decl := range sym.Declarations() {
+		if ctx.IsExportedGlobalBinding(decl.Symbol(), sym.Name()) {
+			return true
 		}
 	}
-	return isModule && ast.IsSourceFile(root) && isExported(sym, exportedSymbols, root)
+	return false
 }
 
-// isExported reports whether a module-level binding leaves the file, in which
-// case a later assignment to it can still be observed elsewhere. Both an
-// `export` modifier and an `export { ... }` re-export apply to one concrete
-// binding; a block-scoped variable that merely shares its name stays local.
-func isExported(sym *ast.Symbol, exportedSymbols map[*ast.Symbol]bool, root *ast.Node) bool {
-	if exportedSymbols[sym] {
-		return true
-	}
+// hasExportModifier reports whether a module-level binding carries a direct
+// `export` modifier (as in `export let x = 1` or `export let { x } = obj`).
+func hasExportModifier(sym *ast.Symbol, root *ast.Node) bool {
 	for _, decl := range sym.Declarations() {
 		// `export let x = 1` and `export let { x } = obj` carry the modifier
 		// on the variable statement; climb to it from the declarator or the
