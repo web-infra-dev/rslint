@@ -978,6 +978,7 @@ const ecosystemTests = {
     './tests/eslint-plugin-unicorn/rules/prefer-query-selector.test.ts',
     './tests/eslint-plugin-unicorn/rules/prefer-reflect-apply.test.ts',
     './tests/eslint-plugin-unicorn/rules/prefer-regexp-test.test.ts',
+    './tests/eslint-plugin-unicorn/rules/prefer-response-static-json.test.ts',
     './tests/eslint-plugin-unicorn/rules/prefer-set-has.test.ts',
     './tests/eslint-plugin-unicorn/rules/prefer-set-size.test.ts',
     './tests/eslint-plugin-unicorn/rules/prefer-single-call.test.ts',
