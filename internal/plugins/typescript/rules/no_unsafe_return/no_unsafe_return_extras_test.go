@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/checker"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/linter"
@@ -338,6 +339,18 @@ func TestNoUnsafeReturnDeferredRecursiveTypeDoesNotPoisonTypeCheck(t *testing.T)
 		{
 			name:       "contextual method before type check",
 			fn:         "type F<T> = (arg: Value<T>) => number; const obj: { read: F<Link> } = { read(x) { return +x; } };",
+			lintFirst:  true,
+			wantTS2589: true,
+		},
+		{
+			name:       "method with a recursive default before type check",
+			fn:         "declare const seed: Value<Link>; const obj = { read(n = seed) { return +n; } };",
+			lintFirst:  true,
+			wantTS2589: true,
+		},
+		{
+			name:       "method with a recursive parameter annotation before type check",
+			fn:         "const obj = { read(n, x: Value<Link>) { return +n; } };",
 			lintFirst:  true,
 			wantTS2589: true,
 		},
@@ -1726,6 +1739,39 @@ const obj: { before(x: number): void; child: { read(k: typeof key): void } } = {
 	}
 }
 
+func TestNoUnsafeReturnBindsMethodParametersInOrder(t *testing.T) {
+	t.Parallel()
+
+	// Reading k before its binding has been assigned widens the unique
+	// symbol and selects the symbol index signature in both defaults.
+	const code = `
+declare const key: unique symbol;
+declare const seed: { k: typeof key; a?: undefined; b?: undefined };
+declare const safe: { [key]: number; [s: symbol]: any };
+declare const unsafe: { [key]: any; [s: symbol]: number };
+const obj = {
+  first({ k } = seed, x = safe[k]) { return x; },
+  second({ k } = seed, y = unsafe[k]) { return y; },
+  third({ k, a = safe[k] } = seed) { return a; },
+  fourth({ k, b = unsafe[k] } = seed) { return b; },
+};`
+	assignment := no_unsafe_assignment.NoUnsafeAssignmentRule
+	for _, rules := range [][]rule.Rule{
+		{NoUnsafeReturnRule}, {NoUnsafeReturnRule, assignment}, {assignment, NoUnsafeReturnRule},
+	} {
+		diags, _ := runUnsafeRules(t, code, rules...)
+		got := diags[NoUnsafeReturnRule.Name]
+		if len(got) != 2 {
+			t.Fatalf("with %s first, expected unsafe returns of y and b, got %v", rules[0].Name, got)
+		}
+		for i, expr := range []string{"return y", "return b"} {
+			if got[i].Message.Id != "unsafeReturn" || got[i].Range.Pos() != strings.Index(code, expr) {
+				t.Errorf("with %s first, expected unsafeReturn at %s, got %v", rules[0].Name, expr, got)
+			}
+		}
+	}
+}
+
 func TestNoUnsafeReturnResolvesDeclaredReturnTypes(t *testing.T) {
 	t.Parallel()
 
@@ -1970,6 +2016,8 @@ func TestNoUnsafeRulesNestedMethodChecks(t *testing.T) {
 		{"method first", "{ read(n = 0) { return 1; }, child: ", "}"},
 		{"method last", "{ child: ", ", read(n = 0) { return 1; } }"},
 		{"method returning a parameter", "{ read(n = 0) { return n; }, child: ", "}"},
+		{"method with a referenced default first", "{ read(n = seed) { return n; }, child: ", "}"},
+		{"method with a referenced default last", "{ child: ", ", read(n = seed) { return n; } }"},
 		{"arrow returning a parameter", "{ child: ", ", read: (n = 0) => n }"},
 		{"typed arrow in parentheses", "({ read: (n: number) => n, child: ", " })"},
 		{"typed arrow in a const assertion", "{ read: (n: number) => n, child: ", " } as const"},
@@ -1994,6 +2042,52 @@ func TestNoUnsafeRulesNestedMethodChecks(t *testing.T) {
 				t.Errorf("type creation grew faster than nesting depth: 8=%d, 16=%d, 32=%d", n8, n16, n32)
 			}
 		})
+	}
+}
+
+func TestNoUnsafeAssignmentScopesWrappedPropertyChecks(t *testing.T) {
+	t.Parallel()
+
+	// Make a walk past the nested literal observable. With a string context
+	// on the outer object, looking up its length property would yield number.
+	// The assignment listener should stop that lookup only while it runs.
+	const code = `
+declare const unsafe: any;
+const a = { length: ({ value: unsafe }) };
+const b = { length: { value: unsafe } as const };
+`
+	assignment := no_unsafe_assignment.NoUnsafeAssignmentRule
+	reports := 0
+	assignment.Run = func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		tc := ctx.TypeChecker
+		var outer, inner *ast.Node
+		ctx = ctx.WithReporter(assignment.Name, rule.SeverityError, func(rule.RuleDiagnostic) {
+			reports++
+			if tc.GetContextualType(inner, checker.ContextFlagsSignature) != nil {
+				t.Error("property check reached the outer object")
+			}
+		})
+		listeners := no_unsafe_assignment.NoUnsafeAssignmentRule.Run(ctx, options)
+		key := rule.ListenerOnNotAllowPattern(ast.KindObjectLiteralExpression)
+		check := listeners[key]
+		listeners[key] = func(node *ast.Node) {
+			if ast.IsVariableDeclaration(node.Parent) {
+				outer = node
+				return
+			}
+			inner = node
+			checker.Checker_pushContextualType(tc, outer, tc.GetStringType(), false)
+			defer checker.Checker_popContextualType(tc)
+			check(node)
+			if tc.GetContextualType(node, checker.ContextFlagsSignature) != tc.GetNumberType() {
+				t.Error("property check did not restore the outer context")
+			}
+		}
+		return listeners
+	}
+	runUnsafeRules(t, code, assignment)
+	if reports != 2 {
+		t.Fatalf("expected two unsafe properties, got %d", reports)
 	}
 }
 
@@ -2036,20 +2130,24 @@ func TestNoUnsafeAssignmentDoesNotRecheckConditionalBeforeMethod(t *testing.T) {
 	// A method with a binding query must not make the checker revisit
 	// the preceding conditional and its nested object initializers.
 	const child = "child: cond ? { nested: { value: 1 } } : null,"
-	const method = "read(n = 0) { const copy = n; return copy; }"
 	types := func(properties string) int {
 		t.Helper()
-		code := "declare const cond: boolean; const o = { " + properties + " };"
+		code := "declare const cond: boolean, seed: number, opts: { seed: number }; const o = { " + properties + " };"
 		assignments, count := runUnsafeRules(t, code, no_unsafe_assignment.NoUnsafeAssignmentRule)
 		if len(assignments) != 0 {
 			t.Fatalf("unexpected assignments: %v", assignments)
 		}
 		return count
 	}
-	withMethod := types(child+method) - types(method)
 	withoutMethod := types(child) - types("")
-	if withMethod > withoutMethod {
-		t.Errorf("conditional created %d types with a trailing method, %d without", withMethod, withoutMethod)
+	for _, method := range []string{
+		"read(n = 0) { const copy = n; return copy; }",
+		"read(n = seed) { const copy = n; return copy; }",
+		"read(n = opts.seed): number { const copy = n; return copy; }",
+	} {
+		if withMethod := types(child+method) - types(method); withMethod > withoutMethod {
+			t.Errorf("conditional created %d types with %q, %d without", withMethod, method, withoutMethod)
+		}
 	}
 }
 

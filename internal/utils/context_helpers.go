@@ -27,8 +27,10 @@ type contextualParameters struct {
 }
 
 type parameterScope struct {
-	function       *ast.Node
-	untypedLiteral *ast.Node
+	function *ast.Node
+	// Checking the root also checks methods in its nested property values.
+	root, literal    *ast.Node
+	untyped, checked bool
 }
 
 func contextualParametersFor(ctx *rule.RuleContext) *contextualParameters {
@@ -58,10 +60,7 @@ func ResolveContextualParameters(ctx *rule.RuleContext, node *ast.Node) *ast.Nod
 func ResolveObjectLiteralContext(ctx *rule.RuleContext, literal *ast.Node) (untyped, pushContext bool) {
 	p := contextualParametersFor(ctx)
 	p.moveTo(ctx.TypeChecker, literal)
-	if literal != p.scope.untypedLiteral {
-		return false, false
-	}
-	return true, p.scope.parentLiteral() != nil
+	return p.scope.untyped, p.scope.untyped && literal != p.scope.root
 }
 
 // These wrappers pass the contextual type through to their operand.
@@ -71,15 +70,6 @@ func contextualParent(node *ast.Node) *ast.Node {
 		parent = parent.Parent
 	}
 	return parent
-}
-
-func (s parameterScope) parentLiteral() *ast.Node {
-	if s.untypedLiteral != nil {
-		if parent := contextualParent(s.untypedLiteral); ast.IsPropertyAssignment(parent) {
-			return parent.Parent
-		}
-	}
-	return nil
 }
 
 // The checker obtains context from an annotation on these declarations.
@@ -97,7 +87,7 @@ func (s parameterScope) untypedInitializer(parent *ast.Node) bool {
 	case ast.KindExportAssignment:
 		return parent.Type() == nil
 	case ast.KindPropertyAssignment:
-		return parent.Parent == s.untypedLiteral && parent.Type() == nil
+		return s.untyped && parent.Parent == s.literal && parent.Type() == nil
 	}
 	return false
 }
@@ -114,12 +104,15 @@ func (p *contextualParameters) moveTo(tc *checker.Checker, node *ast.Node) {
 		switch p.last {
 		case p.scope.function:
 			p.popScope()
-		case p.scope.untypedLiteral:
-			p.scope.untypedLiteral = p.scope.parentLiteral()
+		case p.scope.root:
 			// A saved frame in this function belongs to a separate initializer.
-			if n := len(p.parents); p.scope.untypedLiteral == nil && n > 0 && p.parents[n-1].function == p.scope.function {
+			if n := len(p.parents); n > 0 && p.parents[n-1].function == p.scope.function {
 				p.popScope()
+			} else {
+				p.scope = parameterScope{function: p.scope.function}
 			}
+		case p.scope.literal:
+			p.scope.literal = contextualParent(p.last).Parent
 		}
 		p.last = p.last.Parent
 	}
@@ -140,23 +133,26 @@ func (p *contextualParameters) moveTo(tc *checker.Checker, node *ast.Node) {
 		}
 		p.parents = append(p.parents, p.scope)
 		p.scope = parameterScope{function: node}
-	} else if ast.IsObjectLiteralExpression(node) && !ast.IsInJSFile(node) {
+	} else if ast.IsObjectLiteralExpression(node) {
 		parent := contextualParent(node)
-		if p.scope.untypedInitializer(parent) {
-			// A class field, for example, can start a new chain of literals
-			// inside an object without entering a new function.
-			if p.scope.untypedLiteral != nil && !ast.IsPropertyAssignment(parent) {
+		if parent == nil || !ast.IsPropertyAssignment(parent) || parent.Parent != p.scope.literal || parent.Type() != nil {
+			if p.scope.literal != nil {
 				p.parents = append(p.parents, p.scope)
 			}
-			p.scope.untypedLiteral = node
+			p.scope = parameterScope{
+				function: p.scope.function,
+				root:     node,
+				untyped:  !ast.IsInJSFile(node) && p.scope.untypedInitializer(parent),
+			}
 		}
+		p.scope.literal = node
 	}
 	p.last = node
 }
 
 func (s parameterScope) hasUntypedReceiver(fn *ast.Node) bool {
 	if ast.IsObjectLiteralMethod(fn) {
-		return fn.Parent == s.untypedLiteral
+		return s.untyped && fn.Parent == s.literal
 	}
 	return s.untypedInitializer(contextualParent(fn))
 }
@@ -177,9 +173,30 @@ func HasSimpleUntypedSignature(fn *ast.Node) bool {
 	return true
 }
 
+// A default or computed key inside a binding pattern can depend on an
+// earlier element. TypeScript must bind and evaluate the pattern in order.
+func bindingHasExpression(node *ast.Node) bool {
+	return ast.IsComputedPropertyName(node) ||
+		ast.IsBindingElement(node) && node.Initializer() != nil ||
+		node.ForEachChild(bindingHasExpression)
+}
+
+func canBindMethodParametersSeparately(fn *ast.Node) bool {
+	for _, param := range fn.Parameters() {
+		if ast.IsBindingPattern(param.Name()) && bindingHasExpression(param.Name()) {
+			return false
+		}
+	}
+	return true
+}
+
 // A direct parameter lookup can widen a unique symbol or miss a binding
 // default, even for a destructured parameter without a contextual signature.
-func (s parameterScope) checkContextualParameters(tc *checker.Checker, fn *ast.Node) {
+func (s *parameterScope) checkContextualParameters(tc *checker.Checker, fn *ast.Node) {
+	method := ast.IsObjectLiteralMethod(fn)
+	if fn.Flags&ast.NodeFlagsInWithStatement != 0 || method && s.checked {
+		return
+	}
 	// HasContextSensitiveParameters excludes generic functions. The checker
 	// can still assign their parameter types through a context-sensitive yield.
 	// For non-generic functions the parameter check avoids walking the body.
@@ -193,18 +210,32 @@ func (s parameterScope) checkContextualParameters(tc *checker.Checker, fn *ast.N
 	// A signature lookup bypasses the checker's ordinary contextual type
 	// cache. Supply the known absence of a type for this query only, so
 	// each nested method need not walk all the way back to the declaration.
-	if s.parentLiteral() != nil {
-		checker.Checker_pushContextualType(tc, s.untypedLiteral, nil, false)
+	if s.untyped && s.literal != s.root {
+		checker.Checker_pushContextualType(tc, s.literal, nil, false)
 		defer checker.Checker_popContextualType(tc)
 	}
-	if s.hasUntypedReceiver(fn) && HasSimpleUntypedSignature(fn) {
-		if len(fn.Parameters()) != 0 {
-			checker.Checker_assignNonContextualParameterTypes(tc, tc.GetSignatureFromDeclaration(fn))
+	if s.hasUntypedReceiver(fn) {
+		simple := HasSimpleUntypedSignature(fn)
+		if simple || method && canBindMethodParametersSeparately(fn) {
+			// Check complex declarations at their own source locations. Bind
+			// each parameter before the next default can read its bindings.
+			for _, param := range fn.Parameters() {
+				if !simple {
+					checker.Checker_checkSourceElement(tc, param)
+				}
+				checker.Checker_assignParameterType(tc, param.Symbol(), nil)
+			}
+			if fn.Type() != nil {
+				checker.Checker_checkSourceElement(tc, fn.Type())
+			}
+			return
 		}
-		return
 	}
-	if ast.IsObjectLiteralMethod(fn) {
-		checker.Checker_checkObjectLiteralMethodParameters(tc, fn)
+	if method {
+		// TypeScript binds method parameters while checking the object
+		// expression. This also gives recursive types a diagnostic location.
+		tc.GetTypeAtLocation(s.root)
+		s.checked = true
 	} else {
 		tc.GetTypeAtLocation(fn)
 	}

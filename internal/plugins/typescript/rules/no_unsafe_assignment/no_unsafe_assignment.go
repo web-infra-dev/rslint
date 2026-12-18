@@ -926,6 +926,15 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 			if !isDestructuring && isSafeNonDestructuringSender(init, comparisonTypeBasic) {
 				return
 			}
+			// Checking a default can ask for the method signature again,
+			// after the enclosing object's listener has already returned.
+			if ast.IsParameterDeclaration(node) && node.Type() == nil && ast.IsObjectLiteralMethod(node.Parent) {
+				literal := node.Parent.Parent
+				if _, push := utils.ResolveObjectLiteralContext(&ctx, literal); push {
+					checker.Checker_pushContextualType(ctx.TypeChecker, literal, nil, false)
+					defer checker.Checker_popContextualType(ctx.TypeChecker)
+				}
+			}
 			senderType := typeAtLocation(init)
 			didReport := checkAssignment(
 				id,
@@ -1054,7 +1063,7 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 						return
 					}
 				}
-				var checkedEnclosing, untyped, checkedContextForMethods bool
+				var checkedEnclosing, untyped bool
 				for _, prop := range node.AsObjectLiteralExpression().Properties.Nodes {
 					var init *ast.Node
 					if ast.IsPropertyAssignment(prop) {
@@ -1093,15 +1102,7 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 					if untyped && ast.IsFunctionExpressionOrArrowFunction(init) && prop.Type() == nil && utils.HasSimpleUntypedSignature(init) {
 						continue
 					}
-					// A method lookup alone does not bind its parameters or
-					// callbacks in sibling initializers and computed names.
 					if ast.IsMethodDeclaration(prop) {
-						if !untyped && !checkedContextForMethods && ast.HasContextSensitiveParameters(prop) {
-							checkedContextForMethods = true
-							if checker.Checker_getContextualType(ctx.TypeChecker, node, checker.ContextFlagsNone) != nil {
-								ctx.TypeChecker.GetTypeAtLocation(node)
-							}
-						}
 						utils.ResolveContextualParameters(&ctx, prop)
 					}
 					checkAssignment(

@@ -94,6 +94,8 @@ const CheckModeSkipContextSensitive = checker.CheckModeSkipContextSensitive
 const CheckModeSkipGenericFunctions = checker.CheckModeSkipGenericFunctions
 const CheckModeTypeOnly = checker.CheckModeTypeOnly
 type Checker = checker.Checker
+//go:linkname Checker_checkSourceElement github.com/microsoft/TypeScript/tsc/internal/checker.(*Checker).checkSourceElement
+func Checker_checkSourceElement(recv *checker.Checker, node *ast.Node) bool
 //go:linkname Checker_getIterationTypeOfIterable github.com/microsoft/TypeScript/tsc/internal/checker.(*Checker).getIterationTypeOfIterable
 func Checker_getIterationTypeOfIterable(recv *checker.Checker, use checker.IterationUse, typeKind checker.IterationTypeKind, inputType *checker.Type, errorNode *ast.Node) *checker.Type
 //go:linkname Checker_getTypeOfExpression github.com/microsoft/TypeScript/tsc/internal/checker.(*Checker).getTypeOfExpression
@@ -104,10 +106,8 @@ func Checker_checkExpressionEx(recv *checker.Checker, node *ast.Node, checkMode 
 func Checker_getResolvedSignature(recv *checker.Checker, node *ast.Node, candidatesOutArray *[]*checker.Signature, checkMode checker.CheckMode) *checker.Signature
 //go:linkname Checker_reorderCandidates github.com/microsoft/TypeScript/tsc/internal/checker.(*Checker).reorderCandidates
 func Checker_reorderCandidates(recv *checker.Checker, signatures []*checker.Signature, callChainFlags checker.SignatureFlags) []*checker.Signature
-//go:linkname Checker_contextuallyCheckFunctionExpressionOrObjectLiteralMethod github.com/microsoft/TypeScript/tsc/internal/checker.(*Checker).contextuallyCheckFunctionExpressionOrObjectLiteralMethod
-func Checker_contextuallyCheckFunctionExpressionOrObjectLiteralMethod(recv *checker.Checker, node *ast.Node, checkMode checker.CheckMode)
-//go:linkname Checker_assignNonContextualParameterTypes github.com/microsoft/TypeScript/tsc/internal/checker.(*Checker).assignNonContextualParameterTypes
-func Checker_assignNonContextualParameterTypes(recv *checker.Checker, signature *checker.Signature)
+//go:linkname Checker_assignParameterType github.com/microsoft/TypeScript/tsc/internal/checker.(*Checker).assignParameterType
+func Checker_assignParameterType(recv *checker.Checker, parameter *ast.Symbol, contextualType *checker.Type)
 //go:linkname Checker_isConstContext github.com/microsoft/TypeScript/tsc/internal/checker.(*Checker).isConstContext
 func Checker_isConstContext(recv *checker.Checker, node *ast.Node) bool
 //go:linkname Checker_getSymbolOfDeclaration github.com/microsoft/TypeScript/tsc/internal/checker.(*Checker).getSymbolOfDeclaration
