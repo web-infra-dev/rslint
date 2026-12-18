@@ -48,11 +48,12 @@ type StaticStringEvaluator struct {
 	trackCallEscapes       bool
 	escapeFacts            *staticEscapeFacts
 	capturePoint           *ast.Node
-	arrayPrototypeMutated       bool
-	stringPrototypeMutated      bool
-	objectPrototypeMutated      bool
-	sawAmbiguousDateParse       bool
-	assumeAmbiguousDateParseNaN bool
+	arrayPrototypeMutated    bool
+	stringPrototypeMutated   bool
+	objectPrototypeMutated   bool
+	checkingStaticNaN        bool
+	sawUnfoldedDateParse     bool
+	abstractDateParseNumbers bool
 }
 
 func NewStaticStringEvaluator(typeChecker *checker.Checker) *StaticStringEvaluator {
@@ -864,6 +865,12 @@ func (staticEvaluator *StaticStringEvaluator) evalCallExpression(node *ast.Node)
 			if staticEvaluator.isBuiltinIdentifier(callee, name) {
 				return staticEvalResult{}
 			}
+		case "isNaN", "isFinite":
+			if staticEvaluator.checkingStaticNaN {
+				if result := staticEvaluator.evalNumericBuiltinCall(node); result.ok {
+					return result
+				}
+			}
 		default:
 			init, _, _, ok := staticEvaluator.resolveIdentifierInitializerUnchecked(callee)
 			if !ok {
@@ -1211,6 +1218,14 @@ func (staticEvaluator *StaticStringEvaluator) evalBinaryExpression(node *ast.Nod
 		}
 		truthy, ok := staticValueTruthy(left.value)
 		if !ok {
+			if isStaticUnknownConditionValue(left.value) {
+				right := staticEvaluator.evalValue(binary.Right)
+				if _, isNum := left.value.(staticUnknownNumber); isNum {
+					// A truthy number is always finite and non-zero, never NaN.
+					return joinUnknownBranchValues(staticEvalResult{value: staticUnknownFiniteNumber, ok: true}, right)
+				}
+				return joinUnknownBranchValues(staticEvalResult{value: true, ok: true}, right)
+			}
 			return staticEvalResult{}
 		}
 		if truthy {
@@ -1227,6 +1242,13 @@ func (staticEvaluator *StaticStringEvaluator) evalBinaryExpression(node *ast.Nod
 		}
 		truthy, ok := staticValueTruthy(left.value)
 		if !ok {
+			if isStaticUnknownConditionValue(left.value) {
+				right := staticEvaluator.evalValue(binary.Right)
+				if _, isNum := left.value.(staticUnknownNumber); isNum {
+					return joinUnknownBranchValues(left, right)
+				}
+				return joinUnknownBranchValues(staticEvalResult{value: false, ok: true}, right)
+			}
 			return staticEvalResult{}
 		}
 		if !truthy {
@@ -1256,6 +1278,9 @@ func (staticEvaluator *StaticStringEvaluator) evalBinaryExpression(node *ast.Nod
 		right := staticEvaluator.evalValue(binary.Right)
 		if !right.ok {
 			return staticEvalResult{}
+		}
+		if isStaticUnknownConditionValue(left.value) || isStaticUnknownConditionValue(right.value) {
+			return staticEvalResult{value: staticUnknownBool{}, ok: true}
 		}
 		equal, ok := staticValuesStrictEqual(left.value, right.value)
 		if !ok {
@@ -1318,6 +1343,9 @@ func (staticEvaluator *StaticStringEvaluator) evalPrefixUnaryExpression(node *as
 		if !operand.ok {
 			return staticEvalResult{}
 		}
+		if isStaticUnknownConditionValue(operand.value) {
+			return staticEvalResult{value: staticUnknownBool{}, ok: true}
+		}
 		truthy, ok := staticValueTruthy(operand.value)
 		if !ok {
 			return staticEvalResult{}
@@ -1349,6 +1377,15 @@ func (staticEvaluator *StaticStringEvaluator) evalNumericPrefix(prefix *ast.Pref
 			return staticEvalResult{}
 		}
 	}
+	if unknown, ok := operand.value.(staticUnknownNumber); ok {
+		switch prefix.Operator {
+		case ast.KindPlusToken, ast.KindMinusToken:
+			return staticEvalResult{value: unknown, ok: true}
+		case ast.KindTildeToken:
+			return staticEvalResult{value: staticUnknownFiniteNumber, ok: true}
+		}
+		return staticEvalResult{}
+	}
 	number, ok := staticValueToNumber(operand.value)
 	if !ok {
 		return staticEvalResult{}
@@ -1377,6 +1414,12 @@ func (staticEvaluator *StaticStringEvaluator) evalConditionalExpression(node *as
 	}
 	truthy, ok := staticValueTruthy(condition.value)
 	if !ok {
+		if isStaticUnknownConditionValue(condition.value) {
+			return joinUnknownBranchValues(
+				staticEvaluator.evalValue(conditional.WhenTrue),
+				staticEvaluator.evalValue(conditional.WhenFalse),
+			)
+		}
 		return staticEvalResult{}
 	}
 	if truthy {

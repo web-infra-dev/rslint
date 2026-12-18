@@ -131,6 +131,18 @@ const dateParsePowZero = Math.pow(Date.parse("2024-13-01 00:00:00"), 0);
 const dateParseUTCString = Date.parse("Thu, 01 Jan 1970 00:00:00 GMT");
 const dateParseLocal = Date.parse("2020-01-01T00:00:00");
 const dateParseLocalDiv = Date.parse("2020-01-01T00:00:00") / 1000;
+const dateParseLocalStart = Date.parse("2024-01-01T00:00:00");
+const dateParseLocalEndValid = Date.parse("2024-01-02T00:00:00");
+const dateParseInvalidISO = Date.parse("2024-13-01T00:00:00");
+const dateParseElapsedNaN = dateParseInvalidISO - dateParseLocalStart;
+const dateParseElapsedFinite = dateParseLocalEndValid - dateParseLocalStart;
+const dateParseSpaceStart = Date.parse("2024-01-01 00:00:00");
+const dateParseSpaceEnd = Date.parse("2024-13-01 00:00:00");
+const dateParseCondNaN = dateParseSpaceStart ? dateParseSpaceEnd - dateParseSpaceStart : 0;
+const dateParseCondCmpNaN = dateParseSpaceStart > 0 ? dateParseSpaceEnd - dateParseSpaceStart : 0;
+const dateParseCondNegNaN = !dateParseSpaceStart ? 0 : dateParseSpaceEnd - dateParseSpaceStart;
+const dateParseCondIsNaN = Number.isNaN(dateParseSpaceStart) ? 0 : dateParseSpaceEnd - dateParseSpaceStart;
+const dateParseCondFinite = dateParseLocalStart ? dateParseLocalEndValid - dateParseLocalStart : 0;
 let dateParseReassigned = Date.parse("2024-13-01 00:00:00") / 1000;
 dateParseReassigned = 1;
 const dateParseReassignedRead = dateParseReassigned;
@@ -263,6 +275,13 @@ const strTrimStartNaN = Number("  bad ".trimStart());
 		{"dateParseHour24ZeroFrac", false},
 		{"dateParseLocal", false},
 		{"dateParseLocalDiv", false},
+		{"dateParseElapsedNaN", true},
+		{"dateParseElapsedFinite", false},
+		{"dateParseCondNaN", true},
+		{"dateParseCondCmpNaN", true},
+		{"dateParseCondNegNaN", true},
+		{"dateParseCondIsNaN", true},
+		{"dateParseCondFinite", false},
 		{"dateParseReassignedRead", false},
 		{"dateParseDynamic", false},
 		{"shadowedDateParse", false},
