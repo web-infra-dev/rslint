@@ -194,3 +194,86 @@ func staticDateParse(arguments []any) staticEvalResult {
 	}
 	return staticEvalResult{value: staticNumberValue(number), ok: true}
 }
+
+// MayBeStaticNaN reports whether node statically evaluates to NaN, or evaluates
+// a constant Date.parse(...) call whose date string cannot be proven non-NaN.
+func (staticEvaluator *StaticStringEvaluator) MayBeStaticNaN(node *ast.Node) bool {
+	if staticEvaluator == nil || node == nil {
+		return false
+	}
+	if value, ok := staticEvaluator.EvalValue(node); ok {
+		number, isNum := value.(staticNumberValue)
+		return isNum && number.IsNaN()
+	}
+	return staticEvaluator.isAmbiguousConstantDateParse(node, nil)
+}
+
+func (staticEvaluator *StaticStringEvaluator) isAmbiguousConstantDateParse(node *ast.Node, seen map[*ast.Symbol]bool) bool {
+	expr := utils.SkipAssertionsAndParens(node)
+	if expr == nil {
+		return false
+	}
+	switch expr.Kind {
+	case ast.KindIdentifier:
+		if !staticEvaluator.resolveIdentifiers {
+			return false
+		}
+		initializer, symbol, isConst, ok := staticEvaluator.resolveIdentifierInitializerUnchecked(expr)
+		if !ok || seen[symbol] {
+			return false
+		}
+		if seen == nil {
+			seen = make(map[*ast.Symbol]bool, 4)
+		}
+		seen[symbol] = true
+		if !staticEvaluator.isAmbiguousConstantDateParse(initializer, seen) {
+			return false
+		}
+		return isConst || !staticEvaluator.hasWrites(symbol)
+	case ast.KindPrefixUnaryExpression:
+		unary := expr.AsPrefixUnaryExpression()
+		if unary != nil && (unary.Operator == ast.KindPlusToken || unary.Operator == ast.KindMinusToken) {
+			return staticEvaluator.isAmbiguousConstantDateParse(unary.Operand, seen)
+		}
+	case ast.KindBinaryExpression:
+		binary := expr.AsBinaryExpression()
+		if binary != nil && binary.OperatorToken != nil && binary.OperatorToken.Kind == ast.KindCommaToken {
+			return staticEvaluator.isAmbiguousConstantDateParse(binary.Right, seen)
+		}
+	case ast.KindCallExpression:
+		callee := utils.SkipAssertionsAndParens(expr.AsCallExpression().Expression)
+		if callee == nil {
+			return false
+		}
+		if staticEvaluator.isBuiltinValue(callee, "Number") {
+			args := expr.Arguments()
+			return len(args) == 1 && staticEvaluator.isAmbiguousConstantDateParse(args[0], seen)
+		}
+		if !staticEvaluator.isDateParseCallee(callee) {
+			return false
+		}
+		arguments, ok := staticEvaluator.evalCallArguments(expr)
+		if !ok {
+			return false
+		}
+		text := "undefined"
+		if len(arguments) > 0 {
+			text, ok = staticValueToString(arguments[0])
+			if !ok || len(text) > maxStaticStringLength {
+				return false
+			}
+		}
+		return ecmascript.DateParseMayBeNaN(text)
+	}
+	return false
+}
+
+func (staticEvaluator *StaticStringEvaluator) isDateParseCallee(callee *ast.Node) bool {
+	if ast.IsAccessExpression(callee) {
+		if name, ok := utils.AccessExpressionStaticName(callee); ok {
+			return name == "parse" && staticEvaluator.isBuiltinValue(utils.AccessExpressionObject(callee), "Date")
+		}
+	}
+	method, ok := staticEvaluator.builtinMethodName(callee, "Date")
+	return ok && method == "parse"
+}

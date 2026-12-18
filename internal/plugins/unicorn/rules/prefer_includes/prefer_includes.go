@@ -7,7 +7,6 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
-	"github.com/microsoft/TypeScript/tsc/shim/jsnum"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/unicornutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
@@ -404,12 +403,7 @@ func isNaNValue(ctx rule.RuleContext, node *ast.Node) bool {
 	if isDefinitelyDefinedLiteral(node) {
 		return false
 	}
-	value, ok := rulectx.For(ctx).EvalValue(node)
-	if !ok {
-		return false
-	}
-	number, ok := value.(jsnum.Number)
-	return ok && number.IsNaN()
+	return rulectx.For(ctx).MayBeStaticNaN(node)
 }
 
 func isKnownNonStringReceiver(ctx rule.RuleContext, node *ast.Node) bool {

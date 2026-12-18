@@ -119,7 +119,12 @@ const dateParseNoArg = Date.parse();
 const dateParseAliasEmpty = dateParseAlias("");
 const dateParseObjAlias = dateAlias.parse("bad");
 const dateParseISO = Date.parse("2020-01-01");
+const dateParseHour24ZeroFrac = Date.parse("2024-01-01T24:00:00.0000Z");
+const dateParseHour24NonZeroFrac = Date.parse("2024-01-01T24:00:00.0001Z");
+const dateParseAmbiguous = Date.parse("0000-00-00 00:00:00");
+const dateParseAmbiguousAlias = dateParseAmbiguous;
 const dateParseLocal = Date.parse("2020-01-01T00:00:00");
+const dateParseDynamic = Date.parse(dynamicStr);
 const dateParseSymbol = Date.parse(Symbol.iterator as any);
 const emptyArr: number[] = [];
 const arrAtEmpty = Number([].at(0));
@@ -129,6 +134,10 @@ const arrAtOutOfBounds = Number([1, 2].at(-3));
 const arrToStringNaN = Number([1, 2].toString());
 const arrSliceNaN = Number([1, 2].slice(0));
 const arrSliceOne = Number([1, 2].slice(1));
+const arrSliceThreeFirst = [1, 2, 3].slice()[0];
+const arrSliceThreeThird = [1, 2, 3].slice().at(2);
+const arrSliceSparseHole = Number([1, , 3, 4].slice().at(1));
+const arrSliceSparseFourth = [1, , 3, 4].slice()[3];
 const strAtEmpty = Number("".at(0));
 const strAtNeg = "abc".at(-1);
 const strCodePointEmpty = Number("".codePointAt(0));
@@ -191,6 +200,8 @@ const strTrimStartNaN = Number("  bad ".trimStart());
 		{"dateParseAliasEmpty", "NaN", true},
 		{"dateParseObjAlias", "NaN", true},
 		{"dateParseISO", "1577836800000", true},
+		{"dateParseHour24ZeroFrac", "1704153600000", true},
+		{"dateParseHour24NonZeroFrac", "NaN", true},
 		{"dateParseLocal", "", false},
 		{"dateParseSymbol", "", false},
 		{"arrAtEmpty", "NaN", true},
@@ -200,6 +211,10 @@ const strTrimStartNaN = Number("  bad ".trimStart());
 		{"arrToStringNaN", "NaN", true},
 		{"arrSliceNaN", "NaN", true},
 		{"arrSliceOne", "2", true},
+		{"arrSliceThreeFirst", "1", true},
+		{"arrSliceThreeThird", "3", true},
+		{"arrSliceSparseHole", "NaN", true},
+		{"arrSliceSparseFourth", "4", true},
 		{"strAtEmpty", "NaN", true},
 		{"strAtNeg", "c", true},
 		{"strCodePointEmpty", "NaN", true},
@@ -214,6 +229,29 @@ const strTrimStartNaN = Number("  bad ".trimStart());
 			got, known := evaluator.EvalToString(findVariableInitializer(t, source, tc.name))
 			if known != tc.wantKnown || (tc.wantKnown && got != tc.want) {
 				t.Fatalf("%s = (%q, %v), want (%q, %v)", tc.name, got, known, tc.want, tc.wantKnown)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name string
+		want bool
+	}{
+		{"numBad", true},
+		{"dateParseEmpty", true},
+		{"dateParseHour24NonZeroFrac", true},
+		{"dateParseAmbiguous", true},
+		{"dateParseAmbiguousAlias", true},
+		{"dateParseISO", false},
+		{"dateParseHour24ZeroFrac", false},
+		{"dateParseLocal", false},
+		{"dateParseDynamic", false},
+		{"shadowedDateParse", false},
+		{"numOne", false},
+	} {
+		t.Run("MayBeStaticNaN/"+tc.name, func(t *testing.T) {
+			if got := evaluator.MayBeStaticNaN(findVariableInitializer(t, source, tc.name)); got != tc.want {
+				t.Fatalf("MayBeStaticNaN(%s) = %v, want %v", tc.name, got, tc.want)
 			}
 		})
 	}

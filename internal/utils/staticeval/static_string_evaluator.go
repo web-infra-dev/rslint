@@ -2353,11 +2353,16 @@ func appendStaticStringElements(values []any, text string) ([]any, bool) {
 	return values, true
 }
 
-func staticArrayFromValues(values []any) *staticArrayValue {
-	array := &staticArrayValue{length: len(values)}
-	if array.length > len(array.inline) {
-		array.overflow = make([]any, array.length-len(array.inline))
+func newStaticArrayValue(length int) *staticArrayValue {
+	array := &staticArrayValue{length: length}
+	if length > len(array.inline) {
+		array.overflow = make([]any, length-len(array.inline))
 	}
+	return array
+}
+
+func staticArrayFromValues(values []any) *staticArrayValue {
+	array := newStaticArrayValue(len(values))
 	for index, value := range values {
 		array.set(index, value)
 	}
@@ -2599,7 +2604,7 @@ func staticArraySlice(array *staticArrayValue, arguments []any) staticEvalResult
 	if to <= from {
 		return staticEvalResult{value: &staticArrayValue{}, ok: true}
 	}
-	result := &staticArrayValue{length: to - from}
+	result := newStaticArrayValue(to - from)
 	for i := from; i < to; i++ {
 		if elem, own := array.ownElement(i); own {
 			result.set(i-from, elem)

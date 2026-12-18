@@ -33,6 +33,9 @@ func TestDateParse(t *testing.T) {
 		{text: "2020-01-01T02:00:00+02:00", want: 1577836800000, wantOK: true},
 		{text: "2020-01-01T00:00:00-05:30", want: 1577856600000, wantOK: true},
 		{text: "2020-01-01T24:00:00Z", want: 1577923200000, wantOK: true},
+		{text: "2024-01-01T24:00:00.0000Z", want: 1704153600000, wantOK: true},
+		{text: "2024-01-01T24:00:00.0000+02:00", want: 1704146400000, wantOK: true},
+		{text: "+275760-09-13T00:00:00.0001Z", want: 8640000000000000, wantOK: true},
 		{text: "0000-01-01", want: -62167219200000, wantOK: true},
 		{text: "-000001-01-01", want: -62198755200000, wantOK: true},
 		{text: "+275760-09-13T00:00:00.000Z", want: 8640000000000000, wantOK: true},
@@ -44,6 +47,10 @@ func TestDateParse(t *testing.T) {
 		{text: "2020-01-32", wantOK: true, wantNaN: true},
 		{text: "2020-01-01T25:00:00Z", wantOK: true, wantNaN: true},
 		{text: "2020-01-01T24:01:00Z", wantOK: true, wantNaN: true},
+		{text: "2024-01-01T24:00:00.0001Z", wantOK: true, wantNaN: true},
+		{text: "2024-01-01T24:00:00.0000000001Z", wantOK: true, wantNaN: true},
+		{text: "2024-01-01T24:00:00.0001+02:00", wantOK: true, wantNaN: true},
+		{text: "2024-01-01T24:00:00.0001", wantOK: true, wantNaN: true},
 		{text: "2020-01-01T00:60:00Z", wantOK: true, wantNaN: true},
 		{text: "2020-01-01T00:00:60Z", wantOK: true, wantNaN: true},
 		{text: "2020-01-01T00:00:00+24:00", wantOK: true, wantNaN: true},
@@ -57,6 +64,7 @@ func TestDateParse(t *testing.T) {
 		{text: "2019-02-29", wantOK: false},
 		{text: "-000000-01-01", wantOK: false},
 		{text: "Jan 1, 2020", wantOK: false},
+		{text: "0000-00-00 00:00:00", wantOK: false},
 		{text: "1", wantOK: false},
 	}
 
@@ -75,6 +83,29 @@ func TestDateParse(t *testing.T) {
 			}
 		} else if math.Float64bits(got) != math.Float64bits(test.want) {
 			t.Errorf("DateParse(%q) = %v, want %v", test.text, got, test.want)
+		}
+	}
+}
+
+func TestDateParseMayBeNaN(t *testing.T) {
+	for _, tc := range []struct {
+		text string
+		want bool
+	}{
+		{"", true},
+		{"bad", true},
+		{"0000-00-00 00:00:00", true},
+		{"2024-01-01T24:00:00.0001Z", true},
+		{"2024-01-01T24:00:00.0001", true},
+		{"+275760-09-13T00:00:00.001Z", true},
+		{"+275760-09-13T00:00:00", true},
+		{"2024-01-01", false},
+		{"2024-01-01T00:00:00Z", false},
+		{"2024-01-01T00:00:00", false},
+		{"2024-01-01T24:00:00.0000Z", false},
+	} {
+		if got := DateParseMayBeNaN(tc.text); got != tc.want {
+			t.Errorf("DateParseMayBeNaN(%q) = %v, want %v", tc.text, got, tc.want)
 		}
 	}
 }
