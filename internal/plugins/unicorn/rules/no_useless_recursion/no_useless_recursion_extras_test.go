@@ -179,6 +179,18 @@ func TestNoUselessRecursionBindingExtras(t *testing.T) {
   if (n) return walk(n - 1);
   return 0;
 }`
+	const branchFunction = `
+  function walk(n) {
+    if (n > 0) return walk(n - 1);
+    return 0;
+  }`
+	const braced = "if (true) {" + branchFunction + "\n}"
+	const unbraced = "if (true)" + branchFunction
+	branchRecursion := func(code, sourceType string) rule_tester.InvalidTestCase {
+		test := recursiveReturn(code, "case.js", 3, 23, 27)
+		test.LanguageOptions.SourceType = sourceType
+		return test
+	}
 
 	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &no_useless_recursion.NoUselessRecursionRule,
 		[]rule_tester.ValidTestCase{
@@ -196,6 +208,11 @@ func TestNoUselessRecursionBindingExtras(t *testing.T) {
   return walk();
 }`, FileName: "case.js", LanguageOptions: script},
 			{Code: blockFunction, FileName: "case.js", LanguageOptions: script},
+			{Code: `function walk() { return walk(); }
+const saved = walk;
+if (true) function walk() { return 1; }
+saved();`, FileName: "case.js", LanguageOptions: script},
+			{Code: `if (true) function walk() { walk = () => 1; return walk(); }`, FileName: "case.js", LanguageOptions: script},
 			// A copy in the function body cannot intercept a default parameter's write.
 			{Code: `function walk() { return walk(); }
 const init = function named(x = (walk = () => 1)) { { function walk() {} } };
@@ -230,6 +247,10 @@ saved(1);`, FileName: "case.js", LanguageOptions: script},
   }
 }`, "case.ts", 3, 12, 16),
 			recursiveReturn(globalWrite, "case.js", 3, 10, 14),
+			branchRecursion(braced, "script"),
+			branchRecursion(unbraced, "script"),
+			branchRecursion(braced, "commonjs"),
+			branchRecursion(unbraced, "commonjs"),
 			scriptRecursion(`function walk(globalThis) {
   globalThis.walk = () => 1;
   return walk();

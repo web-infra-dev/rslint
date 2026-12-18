@@ -46,7 +46,10 @@ func analyzeFunctionBindings(ctx rule.RuleContext) *functionBindings {
 			if binding.Kind != scope.DefFunctionName {
 				continue
 			}
-			if bindings.blockCopies.Has(lexicalScope.Block, binding.Name) || slices.ContainsFunc(lexicalScope.Declarations(binding.Name), func(declaration *scope.Variable) bool {
+			// An unbraced if branch has an implicit block. Its outer copy
+			// cannot replace the declaration inside that block.
+			replacedByCopy := !ast.IsIfStatement(binding.DefNode.Parent) && bindings.blockCopies.Has(lexicalScope.Block, binding.Name)
+			if replacedByCopy || slices.ContainsFunc(lexicalScope.Declarations(binding.Name), func(declaration *scope.Variable) bool {
 				return declaration.Kind == scope.DefVariable && utils.IsVariableWriteReference(declaration.ID)
 			}) {
 				bindings.reassigned[binding.DefNode] = struct{}{}

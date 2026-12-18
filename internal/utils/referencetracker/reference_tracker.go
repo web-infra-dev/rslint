@@ -288,7 +288,7 @@ type Tracker struct {
 	writes            *writeTracker
 	aliases           aliasPolicy
 	blockCopies       scopeanalysis.BlockFunctionCopies
-	firstCalls        map[*ast.Node]*ast.Node
+	firstUses         map[*ast.Node]*ast.Node
 }
 
 // Preserve ordinary upstream duplicates without expanding exponentially many
@@ -712,6 +712,10 @@ func (tracker *Tracker) TrackExpression(node *ast.Node, value *Trace) {
 // TrackBinding follows a known value assigned to an identifier or pattern.
 // Import adapters may seed a declaration name through this same entry point.
 func (tracker *Tracker) TrackBinding(node *ast.Node, value *Trace) {
+	tracker.trackBinding(node, value, receiverUse)
+}
+
+func (tracker *Tracker) trackBinding(node *ast.Node, value *Trace, kind valueUse) {
 	if tracker.writes != nil {
 		node = utils.SkipAssertionsAndParens(node)
 	} else {
@@ -722,14 +726,18 @@ func (tracker *Tracker) TrackBinding(node *ast.Node, value *Trace) {
 	}
 	switch node.Kind {
 	case ast.KindIdentifier:
-		tracker.trackIdentifier(node, value)
+		tracker.trackIdentifier(node, value, kind)
 	case ast.KindPropertyAccessExpression, ast.KindElementAccessExpression:
 		if tracker.writes != nil && value.Write != nil {
-			tracker.trackStore(utils.AccessExpressionObject(node), value)
+			tracker.trackStore(utils.AccessExpressionObject(node), value, containerUse)
 		}
 	case ast.KindObjectBindingPattern, ast.KindObjectLiteralExpression:
 		for _, element := range ast.GetElementsOfBindingOrAssignmentPattern(node) {
+			target := ast.GetTargetOfBindingOrAssignmentElement(element)
 			if ast.GetRestIndicatorOfBindingOrAssignmentElement(element) != nil {
+				if tracker.writes != nil && value.Write != nil {
+					tracker.trackBinding(target, value, copiedUse)
+				}
 				continue
 			}
 			propertyName := ast.TryGetPropertyNameOfBindingOrAssignmentElement(element)
@@ -739,23 +747,23 @@ func (tracker *Tracker) TrackBinding(node *ast.Node, value *Trace) {
 			name, ok := tracker.staticPropertyName(propertyName)
 			if !ok && value.Write != nil {
 				for _, child := range value.Properties {
-					tracker.TrackBinding(ast.GetTargetOfBindingOrAssignmentElement(element), child)
+					tracker.TrackBinding(target, child)
 				}
 			}
 			if next := tracker.memberTrace(value, name, ok); next != nil {
 				tracker.emit(next.Read, element)
-				tracker.TrackBinding(ast.GetTargetOfBindingOrAssignmentElement(element), next)
+				tracker.TrackBinding(target, next)
 			}
 		}
 	case ast.KindBinaryExpression:
 		binary := node.AsBinaryExpression()
 		if binary != nil && binary.OperatorToken != nil && binary.OperatorToken.Kind == ast.KindEqualsToken {
-			tracker.TrackBinding(binary.Left, value)
+			tracker.trackBinding(binary.Left, value, kind)
 		}
 	}
 }
 
-func (tracker *Tracker) trackIdentifier(identifier *ast.Node, value *Trace) {
+func (tracker *Tracker) trackIdentifier(identifier *ast.Node, value *Trace, kind valueUse) {
 	var key variableKey
 	if utils.IsDeclarationIdentifier(identifier) {
 		key.symbol = utils.BindingNameSymbol(identifier)
@@ -768,7 +776,7 @@ func (tracker *Tracker) trackIdentifier(identifier *ast.Node, value *Trace) {
 		key = tracker.resolveVariableKey(identifier, bindingResolutionMeaning|ast.SymbolFlagsType)
 	}
 	if tracker.writes != nil && tracker.aliases == possibleAliases {
-		tracker.followBinding(key, identifier, value, receiverUse)
+		tracker.followBinding(key, identifier, value, kind)
 	} else if key != (variableKey{}) {
 		tracker.trackVariable(key, identifier, value)
 	}
@@ -913,42 +921,69 @@ func isLiteralStringKey(key *ast.Node) bool {
 	return ast.IsStringLiteralLike(key)
 }
 
-// A function declaration can precede its first call or follow it. Only
-// the call sites establish when its body reads a captured binding.
+// A local function cannot run before it is first referenced. Passing it
+// to a callback after initialization is enough, even if it runs immediately.
 func (tracker *Tracker) initializedAt(decl, ref *ast.Node) bool {
 	root := cfg.RootOf(decl)
 	for fn := cfg.RootOf(ref); fn != nil && fn != root; fn = cfg.RootOf(fn) {
-		if ast.IsFunctionDeclaration(fn) && ast.IsNodeDescendantOf(decl, fn.Parent) {
-			first := tracker.firstLocalCall(fn)
+		hoisted := ast.IsFunctionDeclaration(fn) && ast.IsNodeDescendantOf(decl, fn.Parent)
+		if hoisted || fn.End() <= decl.Pos() && cfg.RootOf(fn) == root {
+			first := tracker.firstLocalUse(fn)
 			return first != nil && first.Pos() >= decl.End()
 		}
 	}
 	return ref.Pos() >= decl.End()
 }
 
-// Scan the calls once even when a function reads many captured aliases.
-func (tracker *Tracker) firstLocalCall(fn *ast.Node) *ast.Node {
-	if first, ok := tracker.firstCalls[fn]; ok {
+// Scan references once even when a function reads many captured aliases.
+func (tracker *Tracker) firstLocalUse(fn *ast.Node) *ast.Node {
+	if first, ok := tracker.firstUses[fn]; ok {
 		return first
 	}
 	root := cfg.RootOf(fn)
 	var first *ast.Node
-	if !tracker.everyLocalCall(fn, func(call *ast.Node) bool {
-		if !ast.IsNodeDescendantOf(call, fn.Parent) || !cfg.RunsSynchronouslyIn(call, root) {
-			return false
+	for _, ref := range tracker.localFunctionReferences(fn) {
+		if ast.IsExportSpecifier(ref.Parent) || !cfg.RunsSynchronouslyIn(ref, root) {
+			first = nil
+			break
 		}
-		if first == nil || call.Pos() < first.Pos() {
-			first = call
+		if first == nil || ref.Pos() < first.Pos() {
+			first = ref
 		}
-		return true
-	}) {
-		first = nil
 	}
-	if tracker.firstCalls == nil {
-		tracker.firstCalls = make(map[*ast.Node]*ast.Node)
+	if tracker.firstUses == nil {
+		tracker.firstUses = make(map[*ast.Node]*ast.Node)
 	}
-	tracker.firstCalls[fn] = first
+	tracker.firstUses[fn] = first
 	return first
+}
+
+// Global and exported bindings can also be reached as properties. A
+// non-strict function can use arguments to call itself or change parameters.
+func (tracker *Tracker) localFunctionReferences(fn *ast.Node) []*ast.Node {
+	decl := fn
+	if ast.IsFunctionExpression(fn) || ast.IsArrowFunction(fn) {
+		decl = utils.OutermostTransparentExpression(fn).Parent
+		if !ast.IsVariableDeclaration(decl) || !ast.IsIdentifier(decl.Name()) {
+			return nil
+		}
+	} else if !ast.IsFunctionDeclaration(fn) {
+		return nil
+	}
+	ctx := tracker.ctx
+	if decl.Name() == nil || ast.GetCombinedModifierFlags(decl)&ast.ModifierFlagsExport != 0 ||
+		!ctx.Refs.HasNonGlobalProgramScope() && ctx.SourceFile.Locals.Get(decl.Name().Text()) == decl.Symbol() {
+		return nil
+	}
+	if fn.Body() == nil || !ast.IsArrowFunction(fn) && !utils.IsInStrictModeWithSourceType(fn.Body(), ctx.SourceFile, ctx.LanguageOptions.EffectiveSourceType()) {
+		return nil
+	}
+	refs := ctx.Refs.References(decl.Symbol())
+	// A named expression can call itself through a separate inner binding.
+	if ast.IsFunctionExpression(fn) && fn.Name() != nil {
+		refs = slices.Concat(refs, ctx.Refs.References(fn.Symbol()))
+	}
+	return refs
 }
 
 func (tracker *Tracker) trackVariable(key variableKey, identifier *ast.Node, value *Trace) {

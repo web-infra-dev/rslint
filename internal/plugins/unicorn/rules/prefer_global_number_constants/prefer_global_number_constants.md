@@ -4,7 +4,15 @@
 
 Prefer the global `NaN`, `Infinity`, and `-Infinity` constants over the corresponding properties of `Number`.
 
-References to shadowed globals and assignment targets are excluded. Positive constants are automatically fixed only when no internal comment would be lost. `Number.NEGATIVE_INFINITY` is reported without an automatic fix to preserve expression precedence. This rule is the opposite of the `checkNaN` and `checkInfinity` options of `prefer-number-properties`.
+References to shadowed globals and assignment targets are excluded. A TypeScript
+type alias or interface named `NaN` or `Infinity` leaves the global value
+available. An import with the same local name can prevent using the global
+value, even when the import is type-only.
+
+The rule fixes `Number.NaN` and `Number.POSITIVE_INFINITY` only when the edit
+preserves comments. It reports `Number.NEGATIVE_INFINITY` without a fix to
+preserve expression precedence. This rule is the opposite of the `checkNaN`
+and `checkInfinity` options of `prefer-number-properties`.
 
 Examples of **incorrect** code:
 
@@ -43,16 +51,18 @@ expressions such as `(sideEffect(), Number).NaN`. Stable aliases such as
 
 Replacing `N.NaN` removes the read of `N`. In
 `read(); const N = Number; function read() { return N.NaN; }`, that read
-throws before initialization. Rslint also reports the access in callbacks
-such as `var N = Number; function read() { return N.NaN; } items.map(read);`.
-It skips the fix when it cannot establish when the callback runs or when a
-`with` object could supply a different value.
+throws before initialization. In
+`var N = Number; function read() { return N.NaN; } items.map(read);`,
+the first use of the local function follows the initializer, so the rule
+can fix the callback. It skips the fix if the callback could run earlier
+or a `with` object could supply a different value.
 
 Rslint also checks whether the file can replace `globalThis.Number`, including
 through an alias or a call such as `Object.assign(globalThis, {Number: other})`.
 In a non-strict script, `delete Number` can also remove the property. For
 example, `globalThis.Number?.NaN` then returns `undefined`. The rule keeps
-the diagnostic and skips the fix in these cases.
+the diagnostic and skips the fix in these cases. This includes writes through
+a setter or a shared reference in a shallow copy.
 
 A block function in non-strict code can overwrite a local `var` or hide an
 outer name. Rslint checks both the original access and the name it would

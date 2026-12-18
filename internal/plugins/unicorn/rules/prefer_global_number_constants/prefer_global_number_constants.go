@@ -60,8 +60,10 @@ var PreferGlobalNumberConstantsRule = rule.Rule{
 				}
 				reported[node] = true
 				parent := utils.ESTreeParent(node)
+				// A type or interface leaves the runtime name available. Even
+				// a type-only import can prevent using that name as a value.
 				if (parent != nil && parent.Kind == ast.KindDeleteExpression) || utils.IsWriteReference(node) ||
-					!ctx.Refs.IsGlobalNameReference(node, constant.global, ast.SymbolFlagsValue|ast.SymbolFlagsType|ast.SymbolFlagsNamespace|ast.SymbolFlagsAlias) {
+					!ctx.Refs.IsGlobalNameReference(node, constant.global, ast.SymbolFlagsValue|ast.SymbolFlagsNamespace|ast.SymbolFlagsAlias) {
 					return
 				}
 				ctx.ReportNodeWithDeferredFixes(node, rule.RuleMessage{
