@@ -48,9 +48,11 @@ type StaticStringEvaluator struct {
 	trackCallEscapes       bool
 	escapeFacts            *staticEscapeFacts
 	capturePoint           *ast.Node
-	arrayPrototypeMutated  bool
-	stringPrototypeMutated bool
-	objectPrototypeMutated bool
+	arrayPrototypeMutated       bool
+	stringPrototypeMutated      bool
+	objectPrototypeMutated      bool
+	sawAmbiguousDateParse       bool
+	assumeAmbiguousDateParseNaN bool
 }
 
 func NewStaticStringEvaluator(typeChecker *checker.Checker) *StaticStringEvaluator {

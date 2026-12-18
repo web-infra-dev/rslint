@@ -123,7 +123,17 @@ const dateParseHour24ZeroFrac = Date.parse("2024-01-01T24:00:00.0000Z");
 const dateParseHour24NonZeroFrac = Date.parse("2024-01-01T24:00:00.0001Z");
 const dateParseAmbiguous = Date.parse("0000-00-00 00:00:00");
 const dateParseAmbiguousAlias = dateParseAmbiguous;
+const dateParseDiv = Date.parse("2024-13-01 00:00:00") / 1000;
+const dateParseFloor = Math.floor(Date.parse("2024-13-01 00:00:00") / 1000);
+const dateParseFallbackZero = Date.parse("2024-13-01 00:00:00") || 0;
+const dateParseBitOrZero = Date.parse("2024-13-01 00:00:00") | 0;
+const dateParsePowZero = Math.pow(Date.parse("2024-13-01 00:00:00"), 0);
+const dateParseUTCString = Date.parse("Thu, 01 Jan 1970 00:00:00 GMT");
 const dateParseLocal = Date.parse("2020-01-01T00:00:00");
+const dateParseLocalDiv = Date.parse("2020-01-01T00:00:00") / 1000;
+let dateParseReassigned = Date.parse("2024-13-01 00:00:00") / 1000;
+dateParseReassigned = 1;
+const dateParseReassignedRead = dateParseReassigned;
 const dateParseDynamic = Date.parse(dynamicStr);
 const dateParseSymbol = Date.parse(Symbol.iterator as any);
 const emptyArr: number[] = [];
@@ -200,6 +210,7 @@ const strTrimStartNaN = Number("  bad ".trimStart());
 		{"dateParseAliasEmpty", "NaN", true},
 		{"dateParseObjAlias", "NaN", true},
 		{"dateParseISO", "1577836800000", true},
+		{"dateParseUTCString", "0", true},
 		{"dateParseHour24ZeroFrac", "1704153600000", true},
 		{"dateParseHour24NonZeroFrac", "NaN", true},
 		{"dateParseLocal", "", false},
@@ -242,9 +253,17 @@ const strTrimStartNaN = Number("  bad ".trimStart());
 		{"dateParseHour24NonZeroFrac", true},
 		{"dateParseAmbiguous", true},
 		{"dateParseAmbiguousAlias", true},
+		{"dateParseDiv", true},
+		{"dateParseFloor", true},
+		{"dateParseFallbackZero", false},
+		{"dateParseBitOrZero", false},
+		{"dateParsePowZero", false},
+		{"dateParseUTCString", false},
 		{"dateParseISO", false},
 		{"dateParseHour24ZeroFrac", false},
 		{"dateParseLocal", false},
+		{"dateParseLocalDiv", false},
+		{"dateParseReassignedRead", false},
 		{"dateParseDynamic", false},
 		{"shadowedDateParse", false},
 		{"numOne", false},

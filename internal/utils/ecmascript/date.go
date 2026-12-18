@@ -10,9 +10,10 @@ const (
 // DateParse evaluates the platform- and timezone-independent subset of
 // ECMAScript Date.parse (§21.4.3.2):
 //   - Strings with no ASCII digits always produce NaN.
-//   - Valid UTC ISO-8601 Date Time Strings (§21.4.1.15) return their exact
-//     epoch millisecond timestamp (or NaN when out of TimeClip range or when
-//     ISO-8601 fields are strictly out of range).
+//   - Valid UTC ISO-8601 Date Time Strings (§21.4.1.15) and ECMAScript
+//     Date.prototype.toUTCString() strings return their exact epoch millisecond
+//     timestamp (or NaN when out of TimeClip range or when ISO-8601 fields are
+//     strictly out of range).
 //   - Non-ISO strings with digits, local-timezone ISO date-times, and invalid
 //     calendar dates whose rollover is engine-dependent return (0, false).
 func DateParse(text string) (float64, bool) {
@@ -40,6 +41,10 @@ func parseDateText(text string) (value float64, known bool, definiteFinite bool)
 	}
 	if !hasDigit {
 		return math.NaN(), true, false
+	}
+
+	if value, ok := parseUTCDateString(text); ok {
+		return value, true, !math.IsNaN(value)
 	}
 
 	pos := 0
@@ -220,6 +225,88 @@ func parseASCIIDigits(text string) (int64, bool) {
 		value = value*10 + int64(ch-'0')
 	}
 	return value, true
+}
+
+// parseUTCDateString parses ECMAScript Date.prototype.toUTCString() output
+// (`DayName, DD MonthName YYYY HH:mm:ss GMT` or `UTC`) for unambiguous years
+// 100..275760 with valid calendar dates.
+func parseUTCDateString(text string) (float64, bool) {
+	// Minimum length: "Thu, 01 Jan 0100 00:00:00 GMT" (29 bytes).
+	if len(text) < 29 || text[3] != ',' || text[4] != ' ' || text[7] != ' ' || text[11] != ' ' {
+		return 0, false
+	}
+	switch text[0:3] {
+	case "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat":
+	default:
+		return 0, false
+	}
+	day, ok := parseASCIIDigits(text[5:7])
+	if !ok {
+		return 0, false
+	}
+	var month int64
+	switch text[8:11] {
+	case "Jan":
+		month = 1
+	case "Feb":
+		month = 2
+	case "Mar":
+		month = 3
+	case "Apr":
+		month = 4
+	case "May":
+		month = 5
+	case "Jun":
+		month = 6
+	case "Jul":
+		month = 7
+	case "Aug":
+		month = 8
+	case "Sep":
+		month = 9
+	case "Oct":
+		month = 10
+	case "Nov":
+		month = 11
+	case "Dec":
+		month = 12
+	default:
+		return 0, false
+	}
+	// Remainder must end with " HH:mm:ss GMT" or " HH:mm:ss UTC" (13 bytes).
+	yearEnd := len(text) - 13
+	yearLen := yearEnd - 12
+	if yearLen < 4 || yearLen > 6 || text[yearEnd] != ' ' {
+		return 0, false
+	}
+	year, ok := parseASCIIDigits(text[12:yearEnd])
+	// Years 0000..0099 undergo century adjustment in V8's non-ISO parser.
+	if !ok || year < 100 {
+		return 0, false
+	}
+	timePart := text[yearEnd+1:]
+	if len(timePart) != 12 || timePart[2] != ':' || timePart[5] != ':' || timePart[8] != ' ' {
+		return 0, false
+	}
+	tz := timePart[9:]
+	if tz != "GMT" && tz != "UTC" {
+		return 0, false
+	}
+	hour, okH := parseASCIIDigits(timePart[0:2])
+	minute, okM := parseASCIIDigits(timePart[3:5])
+	second, okS := parseASCIIDigits(timePart[6:8])
+	if !okH || !okM || !okS || hour > 23 || minute > 59 || second > 59 {
+		return 0, false
+	}
+	if day < 1 || day > daysInMonth(year, month) {
+		return 0, false
+	}
+	days := daysFromCivil(year, month, day)
+	totalMs := days*msPerDay + hour*3_600_000 + minute*60_000 + second*1000
+	if totalMs < -maxTimeClip || totalMs > maxTimeClip {
+		return math.NaN(), true
+	}
+	return float64(totalMs), true
 }
 
 func daysInMonth(year, month int64) int64 {
