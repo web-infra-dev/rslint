@@ -248,7 +248,7 @@ func (s *RefStore) ResolveTypeOrNamespace(node *ast.Node) *ast.Symbol {
 		if s.tc == nil {
 			return nil
 		}
-		flags = s.tc.GetSymbolFlags(symbol)
+		flags = s.tc.GetSymbolFlags(symbol, false /*excludeTypeOnlyMeanings*/)
 	}
 	if flags&capability == 0 {
 		return nil

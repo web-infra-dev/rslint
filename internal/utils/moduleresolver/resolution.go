@@ -359,7 +359,9 @@ func (f *nodeResolutionFS) newResolver(cwd string) *module.DefaultResolver {
 			// file via Realpath; tsgo must not remap an already physical path.
 			PreserveSymlinks: core.TSTrue,
 		},
-		ExtraExtensions: append(slices.Clone(f.options.Extensions), f.explicitExtension),
+		ContentMappers: &module.ContentMapperResolution{
+			Extensions: append(slices.Clone(f.options.Extensions), f.explicitExtension),
+		},
 	})
 }
 

@@ -1,4 +1,4 @@
-github.com/microsoft/TypeScript/tsc v0.0.0-20261203234819-752806420946 h1:6FqLFB+3YJkY6nt+jNVvyvdAwI37586FFypwAmYqQfY=
-github.com/microsoft/TypeScript/tsc v0.0.0-20261203234819-752806420946/go.mod h1:hW3RlGP1ivsxVZQmpU6AIw8Mt3vT2nveCgRI2pGznMk=
+github.com/microsoft/TypeScript/tsc v0.0.0-20261217180605-715a8bf8d11b h1:JGjlWvVYa5UpBw82VU3QoTZ0jUZoODPbN/6xOrlmH1M=
+github.com/microsoft/TypeScript/tsc v0.0.0-20261217180605-715a8bf8d11b/go.mod h1:hW3RlGP1ivsxVZQmpU6AIw8Mt3vT2nveCgRI2pGznMk=
 golang.org/x/text v0.44.0 h1:YItdp/mQNGnsmrgpcdA5yQ3bnRxCfo/Tj/iByGW9GGo=
 golang.org/x/text v0.44.0/go.mod h1:S4FR1waQ9LbjQTls97SyRjDaUUVkaM+cXwwuG/G+MwY=

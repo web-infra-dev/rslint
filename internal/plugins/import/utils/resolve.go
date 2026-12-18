@@ -489,6 +489,15 @@ func tsResolutionFS(p *program.Program, fsys vfs.FS) vfs.FS {
 	return fsys
 }
 
+func contentMapperResolution(extraExtensions []string) *module.ContentMapperResolution {
+	if len(extraExtensions) == 0 {
+		return nil
+	}
+	return &module.ContentMapperResolution{
+		Extensions: extraExtensions,
+	}
+}
+
 func newNoPathsResolver(fsys vfs.FS, currentDirectory string, options *core.CompilerOptions, extraExtensions []string) *module.DefaultResolver {
 	var cloned *core.CompilerOptions
 	if options != nil {
@@ -503,7 +512,7 @@ func newNoPathsResolver(fsys vfs.FS, currentDirectory string, options *core.Comp
 	return module.NewResolver(module.ResolverOptions{
 		Host:            resolutionHost{fs: fsys, currentDirectory: rootedDirectoryPath(currentDirectory)},
 		CompilerOptions: cloned,
-		ExtraExtensions: extraExtensions,
+		ContentMappers:  contentMapperResolution(extraExtensions),
 	})
 }
 
@@ -537,7 +546,7 @@ func tsModuleResolverWithFS(p *program.Program, fsys vfs.FS) *module.DefaultReso
 		return module.NewResolver(module.ResolverOptions{
 			Host:            resolutionHost{fs: tsResolutionFS(p, fsys), currentDirectory: rootedDirectoryPath(p.CurrentDirectory())},
 			CompilerOptions: cloned,
-			ExtraExtensions: p.ContentMapperExtensions(),
+			ContentMappers:  contentMapperResolution(p.ContentMapperExtensions()),
 		})
 	}
 	if cf, ok := fsys.(cacheableFS); ok {
