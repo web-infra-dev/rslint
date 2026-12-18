@@ -33,18 +33,21 @@ type observationUnitExecution struct {
 // validation and execution. Only actual fix planning retains a source reader;
 // the executor retains neither the producer Generation nor its LintPlan.
 type preparedObservation struct {
-	native                *nativeObservationWork
-	plugin                pluginTask
-	lease                 *releaseLease
-	reservation           *programReservation
-	readFixText           sourceTextReader
-	targetSyntaxBlocked   bool
-	hasLoadedPrograms     bool
-	loadedWeightFiles     int
-	actualCheckerCount    int
-	perExtraCheckerWeight int
-	loadedASTs            []*ast.SourceFile
-	programRootIdentities []string
+	native                  *nativeObservationWork
+	plugin                  pluginTask
+	lease                   *releaseLease
+	reservation             *programReservation
+	readFixText             sourceTextReader
+	targetSyntaxBlocked     bool
+	hasLoadedPrograms       bool
+	loadedWeightFiles       int
+	loadedCheckerGraphFiles int
+	actualCheckerCount      int
+	perExtraCheckerWeight   int
+	allReclaimableElastic   bool
+	reclaimableProgramCount int
+	loadedASTs              []*ast.SourceFile
+	programRootIdentities   []string
 }
 
 func prepareObservation(
@@ -153,6 +156,7 @@ func prepareObservation(
 		}
 	}
 	loadedWeightFiles := 0
+	loadedCheckerGraphFiles := 0
 	hasLoadedPrograms := false
 	var loadedASTs []*ast.SourceFile
 	if collectWeight {
@@ -165,10 +169,11 @@ func prepareObservation(
 				continue
 			}
 			hasLoadedPrograms = true
+			loadedCheckerGraphFiles += loadedProgramWeightFiles(prog)
 			files := prog.FirstPartySourceFiles()
 			if seenASTs == nil {
 				loadedASTs = files
-				break
+				continue
 			}
 			for _, sf := range files {
 				if _, dup := seenASTs[sf]; !dup {
@@ -181,32 +186,46 @@ func prepareObservation(
 	}
 	actualCheckerCount := 0
 	allReclaimable := false
+	allReclaimableElastic := false
+	reclaimableProgramCount := 0
 	for _, prog := range generation.Native.Programs {
 		if prog == nil {
 			continue
 		}
 		if !prog.HasReclaimableCheckerPool() {
 			allReclaimable = false
+			allReclaimableElastic = false
 			actualCheckerCount = 0
+			reclaimableProgramCount = 0
 			break
 		}
-		allReclaimable = true
+		if !allReclaimable {
+			allReclaimable = true
+			allReclaimableElastic = true
+		}
+		if !prog.CanRunElasticNativeLint() {
+			allReclaimableElastic = false
+		}
+		reclaimableProgramCount++
 		actualCheckerCount += prog.ConfiguredCheckerCount()
 	}
 	if !allReclaimable {
 		actualCheckerCount = 0
 	}
 	prepared := preparedObservation{
-		native:                nativeWork,
-		plugin:                pluginWork,
-		lease:                 lease,
-		reservation:           reservation,
-		targetSyntaxBlocked:   targetSyntaxBlocked,
-		hasLoadedPrograms:     hasLoadedPrograms,
-		loadedWeightFiles:     loadedWeightFiles,
-		actualCheckerCount:    actualCheckerCount,
-		loadedASTs:            loadedASTs,
-		programRootIdentities: generation.ProgramRootIdentities,
+		native:                  nativeWork,
+		plugin:                  pluginWork,
+		lease:                   lease,
+		reservation:             reservation,
+		targetSyntaxBlocked:     targetSyntaxBlocked,
+		hasLoadedPrograms:       hasLoadedPrograms,
+		loadedWeightFiles:       loadedWeightFiles,
+		loadedCheckerGraphFiles: loadedCheckerGraphFiles,
+		actualCheckerCount:      actualCheckerCount,
+		allReclaimableElastic:   allReclaimableElastic,
+		reclaimableProgramCount: reclaimableProgramCount,
+		loadedASTs:              loadedASTs,
+		programRootIdentities:   generation.ProgramRootIdentities,
 	}
 	if planChanges {
 		prepared.readFixText = generation.Target.ReadText

@@ -3578,3 +3578,1644 @@ func TestProgramUnversionedCompilerHasNoProjectKeyAcrossSubpathRemap(t *testing.
 		}
 	}
 }
+
+func makeElasticTestProgram(t *testing.T, root string, fileCount int, options *core.CompilerOptions) (*lintprogram.Program, []*ast.SourceFile) {
+	t.Helper()
+	if options == nil {
+		options = &core.CompilerOptions{NoLib: core.TSTrue, Strict: core.TSTrue, NoEmit: core.TSTrue}
+	}
+	overlay := make(map[string]string, fileCount)
+	roots := make([]tspath.RootedFilePath, 0, fileCount)
+	names := make([]string, 0, fileCount)
+	// Non-trivial body so each file exceeds syntax-weight spawn thresholds cleanly.
+	var body strings.Builder
+	for line := range 20 {
+		fmt.Fprintf(&body, "export function fn_%d(a: number, b: number): number { return a + b + %d; }\n", line, line)
+	}
+	fileText := body.String()
+	for i := range fileCount {
+		name := tspath.ResolvePath(root, fmt.Sprintf("f_%03d.ts", i))
+		overlay[name] = fileText
+		roots = append(roots, tspath.RootedFilePathFromAbsolute(name))
+		names = append(names, name)
+	}
+	fs := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), overlay)
+	host := hostfs.CreateCompilerHost(root, fs)
+	cfg := tsoptions.NewParsedCommandLine(
+		options,
+		roots,
+		nil,
+		hostfs.HostCurrentDirectory(host),
+		host.FS().CaseSensitivity(),
+	)
+	raw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+		false,
+		cfg,
+		host,
+		false,
+		lintprogram.NewReclaimableCheckerPoolFactory(len(names), names),
+	)
+	if err != nil {
+		t.Fatalf("CreateProgramFromParsedConfigLenientWithCheckerPool: %v", err)
+	}
+	prog := lintprogram.NewFromCompiler(raw)
+	files := make([]*ast.SourceFile, 0, len(names))
+	for _, name := range names {
+		sf := prog.GetSourceFile(name)
+		if sf == nil {
+			t.Fatalf("missing source file %q", name)
+		}
+		files = append(files, sf)
+	}
+	return prog, files
+}
+
+func TestReclaimableCheckerPoolElasticNativeLint(t *testing.T) {
+	t.Run("scales-on-demand-and-drops-helpers", func(t *testing.T) {
+		prog, files := makeElasticTestProgram(t, "/elastic-scale-on-demand", 64, nil)
+
+		var (
+			startedCount     atomic.Int32
+			rampUpCount      atomic.Int32
+			primaryDoneCount atomic.Int32
+			progressCalls    atomic.Int32
+			lastProgress     atomic.Int64
+			wantedCalls      atomic.Int32
+			lastWanted       atomic.Int32
+			orderMu          sync.Mutex
+			events           []string
+			claimsGranted    atomic.Int32
+			claimsReleased   atomic.Int32
+			allowHelpers     atomic.Bool
+			lintedCounts     = make([]atomic.Int32, len(files))
+			checkerMu        sync.Mutex
+			seenCheckers     = make(map[*checker.Checker]struct{})
+			weakCheckers     []weak.Pointer[checker.Checker]
+		)
+		recordEvent := func(name string) {
+			orderMu.Lock()
+			events = append(events, name)
+			orderMu.Unlock()
+		}
+
+		handled := prog.RunElasticNativeLint(
+			t.Context(),
+			files,
+			lintprogram.ElasticNativeLintOptions{
+				MaxCheckers: 4,
+				TryClaim: func(bool) (lintprogram.ElasticHelperClaim, bool) {
+					if !allowHelpers.Load() {
+						return lintprogram.ElasticHelperClaim{}, false
+					}
+					if claimsGranted.Add(1) > 3 {
+						claimsGranted.Add(-1)
+						return lintprogram.ElasticHelperClaim{}, false
+					}
+					return lintprogram.ElasticHelperClaim{
+						Release: func() {
+							claimsReleased.Add(1)
+						},
+					}, true
+				},
+				OnStarted: func() {
+					startedCount.Add(1)
+					recordEvent("started")
+				},
+				OnRampUpDone: func() {
+					rampUpCount.Add(1)
+					recordEvent("ramp-up")
+				},
+				OnPrimaryDone: func() {
+					primaryDoneCount.Add(1)
+					recordEvent("primary-done")
+				},
+				OnWorkProgress: func(rem int64) {
+					progressCalls.Add(1)
+					lastProgress.Store(rem)
+				},
+				OnWantedShards: func(wanted int) {
+					wantedCalls.Add(1)
+					lastWanted.Store(int32(wanted))
+				},
+			},
+			func() func(int, *checker.Checker) {
+				return func(idx int, chk *checker.Checker) {
+					if chk == nil {
+						t.Errorf("file %d received nil checker", idx)
+						return
+					}
+					lintedCounts[idx].Add(1)
+					// Unlock helper expansion after the primary finishes file 0 so
+					// mid-run dynamic scale-up is exercised.
+					if allowHelpers.CompareAndSwap(false, true) {
+						time.Sleep(2 * time.Millisecond)
+					}
+					checkerMu.Lock()
+					if _, dup := seenCheckers[chk]; !dup {
+						seenCheckers[chk] = struct{}{}
+						weakCheckers = append(weakCheckers, weak.Make(chk))
+					}
+					checkerMu.Unlock()
+				}
+			},
+		)
+		if !handled {
+			t.Fatal("RunElasticNativeLint returned handled=false, want true")
+		}
+		if startedCount.Load() != 1 || rampUpCount.Load() != 1 || primaryDoneCount.Load() != 1 {
+			t.Fatalf("lifecycle callbacks = (%d, %d, %d), want (1, 1, 1)",
+				startedCount.Load(), rampUpCount.Load(), primaryDoneCount.Load())
+		}
+		if !slices.Equal(events, []string{"started", "ramp-up", "primary-done"}) {
+			t.Fatalf("callback order = %v, want [started ramp-up primary-done]", events)
+		}
+		if progressCalls.Load() < 2 || lastProgress.Load() != 0 {
+			t.Fatalf("OnWorkProgress calls=%d last=%d, want >=2 and final 0", progressCalls.Load(), lastProgress.Load())
+		}
+		if wantedCalls.Load() == 0 || lastWanted.Load() > 1 {
+			t.Fatalf("OnWantedShards calls=%d last=%d, want >=1 and drained <=1", wantedCalls.Load(), lastWanted.Load())
+		}
+		if claimsGranted.Load() == 0 {
+			t.Fatal("expected mid-run dynamic scale-up to claim at least one helper checker")
+		}
+		if claimsGranted.Load() != claimsReleased.Load() {
+			t.Fatalf("claimsGranted=%d != claimsReleased=%d", claimsGranted.Load(), claimsReleased.Load())
+		}
+		for i := range lintedCounts {
+			if got := lintedCounts[i].Load(); got != 1 {
+				t.Fatalf("file %d linted %d times, want 1", i, got)
+			}
+		}
+		if got := prog.ConfiguredCheckerCount(); got != 1 {
+			t.Fatalf("ConfiguredCheckerCount after elastic run = %d, want 1", got)
+		}
+		seenCheckers = nil
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			live := 0
+			for _, wp := range weakCheckers {
+				if wp.Value() != nil {
+					live++
+				}
+			}
+			if live == 1 {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("expected 1 live primary checker after elastic run, got %d of %d", live, len(weakCheckers))
+			}
+			runtime.GC()
+			runtime.Gosched()
+		}
+		runtime.KeepAlive(prog)
+	})
+
+	t.Run("warm-stealing-balances-tail-without-extra-checkers", func(t *testing.T) {
+		prog, files := makeElasticTestProgram(t, "/elastic-warm-steal", 48, nil)
+
+		workerBlocked := make(chan struct{})
+		releaseBlocked := make(chan struct{})
+		var (
+			claims         atomic.Int32
+			released       atomic.Int32
+			otherFiles     atomic.Int32
+			claimedBlocker atomic.Bool
+			linted         = make([]atomic.Int32, len(files))
+		)
+
+		handled := prog.RunElasticNativeLint(
+			t.Context(),
+			files,
+			lintprogram.ElasticNativeLintOptions{
+				MaxCheckers: 2,
+				TryClaim: func(bool) (lintprogram.ElasticHelperClaim, bool) {
+					if claims.Add(1) > 1 {
+						claims.Add(-1)
+						return lintprogram.ElasticHelperClaim{}, false
+					}
+					return lintprogram.ElasticHelperClaim{
+						Release: func() { released.Add(1) },
+					}, true
+				},
+			},
+			func() func(int, *checker.Checker) {
+				isBlocker := false
+				first := true
+				return func(idx int, chk *checker.Checker) {
+					if chk == nil {
+						t.Errorf("nil checker on file %d", idx)
+					}
+					linted[idx].Add(1)
+					if first {
+						first = false
+						if claimedBlocker.CompareAndSwap(false, true) {
+							isBlocker = true
+							close(workerBlocked)
+							<-releaseBlocked
+							return
+						}
+					}
+					if !isBlocker && otherFiles.Add(1) == int32(len(files)-1) {
+						close(releaseBlocked)
+					}
+				}
+			},
+		)
+		if !handled {
+			t.Fatal("RunElasticNativeLint returned handled=false")
+		}
+		<-workerBlocked
+		if got := otherFiles.Load(); got != int32(len(files)-1) {
+			t.Fatalf("peer linted %d files, want %d (stealing down to the last unstarted file)", got, len(files)-1)
+		}
+		if claims.Load() != 1 || released.Load() != 1 {
+			t.Fatalf("claims=%d released=%d, want 1 and 1", claims.Load(), released.Load())
+		}
+		for i := range linted {
+			if got := linted[i].Load(); got != 1 {
+				t.Fatalf("file %d linted %d times, want 1", i, got)
+			}
+		}
+	})
+
+	t.Run("skips-when-view-initialized-by-type-check", func(t *testing.T) {
+		prog, files := makeElasticTestProgram(t, "/elastic-after-typecheck", 64, nil)
+		_ = prog.NoEmitDiagnostics(t.Context())
+		if got := prog.ConfiguredCheckerCount(); got != 4 {
+			t.Fatalf("ConfiguredCheckerCount after NoEmitDiagnostics = %d, want 4", got)
+		}
+
+		called := false
+		handled := prog.RunElasticNativeLint(
+			t.Context(),
+			files,
+			lintprogram.ElasticNativeLintOptions{
+				TryClaim: func(bool) (lintprogram.ElasticHelperClaim, bool) {
+					called = true
+					return lintprogram.ElasticHelperClaim{}, true
+				},
+				OnStarted:     func() { called = true },
+				OnRampUpDone:  func() { called = true },
+				OnPrimaryDone: func() { called = true },
+			},
+			func() func(int, *checker.Checker) {
+				called = true
+				return func(int, *checker.Checker) {}
+			},
+		)
+		if handled || called {
+			t.Fatalf("handled=%v called=%v after NoEmitDiagnostics, want false/false", handled, called)
+		}
+	})
+
+	t.Run("skips-when-explicit-checkers-option-set", func(t *testing.T) {
+		explicit := 3
+		prog, files := makeElasticTestProgram(t, "/elastic-explicit-checkers", 64, &core.CompilerOptions{
+			NoLib:    core.TSTrue,
+			Checkers: &explicit,
+		})
+		handled := prog.RunElasticNativeLint(
+			t.Context(),
+			files,
+			lintprogram.ElasticNativeLintOptions{
+				TryClaim: func(bool) (lintprogram.ElasticHelperClaim, bool) {
+					return lintprogram.ElasticHelperClaim{Release: func() {}}, true
+				},
+			},
+			func() func(int, *checker.Checker) { return func(int, *checker.Checker) {} },
+		)
+		if handled {
+			t.Fatal("expected handled=false when compilerOptions.Checkers is explicitly set")
+		}
+	})
+
+	t.Run("concurrent-get-checker-during-elastic-lint-no-deadlock", func(t *testing.T) {
+		prog, files := makeElasticTestProgram(t, "/elastic-concurrent-get", 48, nil)
+		primaryReady := make(chan struct{})
+		helperHold := make(chan struct{})
+		releaseHelper := make(chan struct{})
+		var (
+			primaryChk atomic.Pointer[checker.Checker]
+			helperOnce sync.Once
+			gotChecker = make(chan *checker.Checker, 1)
+		)
+
+		var doneWG sync.WaitGroup
+		doneWG.Add(1)
+		go func() {
+			defer doneWG.Done()
+			<-helperHold
+			// Must succeed once primary unlocks primarySlot BEFORE wg.Wait(),
+			// even while the helper goroutine is still blocked on releaseHelper.
+			chk, release := prog.TypeCheckerForFileExclusive(t.Context(), files[0])
+			gotChecker <- chk
+			release()
+			close(releaseHelper)
+		}()
+
+		handled := prog.RunElasticNativeLint(
+			t.Context(),
+			files,
+			lintprogram.ElasticNativeLintOptions{
+				MaxCheckers: 2,
+				TryClaim: func(bool) (lintprogram.ElasticHelperClaim, bool) {
+					return lintprogram.ElasticHelperClaim{Release: func() {}}, true
+				},
+			},
+			func() func(int, *checker.Checker) {
+				return func(idx int, chk *checker.Checker) {
+					if idx == 0 {
+						primaryChk.Store(chk)
+						close(primaryReady)
+						<-helperHold
+						return
+					}
+					if idx >= len(files)/2 {
+						<-primaryReady
+						if chk != primaryChk.Load() {
+							helperOnce.Do(func() {
+								close(helperHold)
+								<-releaseHelper
+							})
+						}
+					}
+				}
+			},
+		)
+		doneWG.Wait()
+		if !handled {
+			t.Fatal("RunElasticNativeLint returned handled=false")
+		}
+		if chk := <-gotChecker; chk == nil {
+			t.Fatal("concurrent TypeCheckerForFileExclusive returned nil checker")
+		}
+	})
+
+	t.Run("panic-joins-helpers-and-releases-claims", func(t *testing.T) {
+		prog, files := makeElasticTestProgram(t, "/elastic-panic-unwind", 64, nil)
+		var (
+			claims        atomic.Int32
+			released      atomic.Int32
+			activeWorkers atomic.Int32
+			primaryDone   atomic.Int32
+			panickedOnce  atomic.Bool
+		)
+
+		var caught any
+		func() {
+			defer func() { caught = recover() }()
+			prog.RunElasticNativeLint(
+				t.Context(),
+				files,
+				lintprogram.ElasticNativeLintOptions{
+					MaxCheckers: 4,
+					TryClaim: func(bool) (lintprogram.ElasticHelperClaim, bool) {
+						claims.Add(1)
+						return lintprogram.ElasticHelperClaim{Release: func() { released.Add(1) }}, true
+					},
+					OnPrimaryDone: func() { primaryDone.Add(1) },
+				},
+				func() func(int, *checker.Checker) {
+					activeWorkers.Add(1)
+					return func(idx int, _ *checker.Checker) {
+						defer activeWorkers.Add(-1)
+						activeWorkers.Add(1)
+						if panickedOnce.CompareAndSwap(false, true) {
+							panic("boom-elastic-worker")
+						}
+					}
+				},
+			)
+		}()
+		if caught != "boom-elastic-worker" {
+			t.Fatalf("caught panic = %v, want boom-elastic-worker", caught)
+		}
+		if primaryDone.Load() != 1 {
+			t.Fatalf("OnPrimaryDone = %d, want 1", primaryDone.Load())
+		}
+		if claims.Load() != released.Load() {
+			t.Fatalf("claims=%d != released=%d after worker panic", claims.Load(), released.Load())
+		}
+		// Pool must remain usable with a live non-nil checker after panic unwind.
+		chk, release := prog.TypeCheckerForFileExclusive(t.Context(), files[0])
+		defer release()
+		if chk == nil {
+			t.Fatal("TypeCheckerForFileExclusive returned nil checker after elastic panic")
+		}
+	})
+
+	t.Run("try-claim-panic-leaves-pool-valid", func(t *testing.T) {
+		prog, files := makeElasticTestProgram(t, "/elastic-try-claim-panic", 64, nil)
+		var (
+			calls    atomic.Int32
+			released atomic.Int32
+		)
+		var caught any
+		func() {
+			defer func() { caught = recover() }()
+			prog.RunElasticNativeLint(
+				t.Context(),
+				files,
+				lintprogram.ElasticNativeLintOptions{
+					MaxCheckers: 4,
+					TryClaim: func(bool) (lintprogram.ElasticHelperClaim, bool) {
+						if calls.Add(1) == 2 {
+							panic("boom-try-claim")
+						}
+						return lintprogram.ElasticHelperClaim{Release: func() { released.Add(1) }}, true
+					},
+				},
+				func() func(int, *checker.Checker) { return func(int, *checker.Checker) {} },
+			)
+		}()
+		if caught != "boom-try-claim" {
+			t.Fatalf("caught panic = %v, want boom-try-claim", caught)
+		}
+		if released.Load() != 1 {
+			t.Fatalf("released = %d, want 1 for helper claimed before TryClaim panic", released.Load())
+		}
+		// Primary slot was lazily initialized by slot.unlock on panic unwind.
+		chk, release := prog.TypeCheckerForFileExclusive(t.Context(), files[0])
+		defer release()
+		if chk == nil {
+			t.Fatal("TypeCheckerForFileExclusive returned nil checker after TryClaim panic")
+		}
+	})
+
+	t.Run("release-panic-still-joins-and-propagates", func(t *testing.T) {
+		prog, files := makeElasticTestProgram(t, "/elastic-release-panic", 48, nil)
+		var claims atomic.Int32
+		var caught any
+		func() {
+			defer func() { caught = recover() }()
+			prog.RunElasticNativeLint(
+				t.Context(),
+				files,
+				lintprogram.ElasticNativeLintOptions{
+					MaxCheckers: 2,
+					TryClaim: func(bool) (lintprogram.ElasticHelperClaim, bool) {
+						if claims.Add(1) > 1 {
+							claims.Add(-1)
+							return lintprogram.ElasticHelperClaim{}, false
+						}
+						return lintprogram.ElasticHelperClaim{
+							Release: func() { panic("boom-helper-release") },
+						}, true
+					},
+				},
+				func() func(int, *checker.Checker) { return func(int, *checker.Checker) {} },
+			)
+		}()
+		if caught != "boom-helper-release" {
+			t.Fatalf("caught panic = %v, want boom-helper-release", caught)
+		}
+	})
+
+	t.Run("on-primary-done-panic-still-joins-helpers", func(t *testing.T) {
+		prog, files := makeElasticTestProgram(t, "/elastic-primary-done-panic", 48, nil)
+		primaryReady := make(chan struct{})
+		helperEntered := make(chan struct{})
+		releaseHelper := make(chan struct{})
+		var (
+			primaryChk     atomic.Pointer[checker.Checker]
+			helperOnce     sync.Once
+			helperFinished atomic.Bool
+		)
+		var caught any
+		func() {
+			defer func() { caught = recover() }()
+			prog.RunElasticNativeLint(
+				t.Context(),
+				files,
+				lintprogram.ElasticNativeLintOptions{
+					MaxCheckers: 2,
+					TryClaim: func(bool) (lintprogram.ElasticHelperClaim, bool) {
+						return lintprogram.ElasticHelperClaim{
+							Release: func() { helperFinished.Store(true) },
+						}, true
+					},
+					OnPrimaryDone: func() {
+						// Unblock helper asynchronously after panicking so this test
+						// proves wg.Wait() still ran despite OnPrimaryDone panicking.
+						go func() {
+							time.Sleep(10 * time.Millisecond)
+							close(releaseHelper)
+						}()
+						panic("boom-on-primary-done")
+					},
+				},
+				func() func(int, *checker.Checker) {
+					return func(idx int, chk *checker.Checker) {
+						if idx == 0 {
+							primaryChk.Store(chk)
+							close(primaryReady)
+							<-helperEntered
+							return
+						}
+						if idx >= len(files)/2 {
+							<-primaryReady
+							if chk != primaryChk.Load() {
+								helperOnce.Do(func() {
+									close(helperEntered)
+									<-releaseHelper
+								})
+							}
+						}
+					}
+				},
+			)
+		}()
+		if caught != "boom-on-primary-done" {
+			t.Fatalf("caught panic = %v, want boom-on-primary-done", caught)
+		}
+		if !helperFinished.Load() {
+			t.Fatal("RunElasticNativeLint unwound before helper finished after OnPrimaryDone panic")
+		}
+	})
+
+	t.Run("nil-file-entry-safe", func(t *testing.T) {
+		prog, files := makeElasticTestProgram(t, "/elastic-nil-entry", 24, nil)
+		withNil := append([]*ast.SourceFile{nil}, files...)
+		var visited atomic.Int32
+		handled := prog.RunElasticNativeLint(
+			t.Context(),
+			withNil,
+			lintprogram.ElasticNativeLintOptions{
+				MaxCheckers: 2,
+				TryClaim: func(bool) (lintprogram.ElasticHelperClaim, bool) {
+					return lintprogram.ElasticHelperClaim{Release: func() {}}, true
+				},
+			},
+			func() func(int, *checker.Checker) {
+				return func(int, *checker.Checker) { visited.Add(1) }
+			},
+		)
+		if !handled {
+			t.Fatal("expected handled=true")
+		}
+		if got := int(visited.Load()); got != len(withNil) {
+			t.Fatalf("visited = %d, want %d", got, len(withNil))
+		}
+	})
+
+	t.Run("cooperative-yield-adopts-orphaned-range-zero-drops", func(t *testing.T) {
+		prog, files := makeElasticTestProgram(t, "/elastic-cooperative-yield", 96, nil)
+
+		var (
+			granted      atomic.Int32
+			released     atomic.Int32
+			yielded      atomic.Int32
+			blockRescale atomic.Bool
+			linted       = make([]atomic.Int32, len(files))
+			checkerMu    sync.Mutex
+			seen         = make(map[*checker.Checker]struct{})
+			weakCheckers []weak.Pointer[checker.Checker]
+		)
+
+		handled := prog.RunElasticNativeLint(
+			t.Context(),
+			files,
+			lintprogram.ElasticNativeLintOptions{
+				MaxCheckers: 4,
+				TryClaim: func(bool) (lintprogram.ElasticHelperClaim, bool) {
+					if blockRescale.Load() {
+						return lintprogram.ElasticHelperClaim{}, false
+					}
+					if granted.Add(1) > 3 {
+						granted.Add(-1)
+						return lintprogram.ElasticHelperClaim{}, false
+					}
+					var retired atomic.Bool
+					var helperFileCount atomic.Int32
+					release := func() {
+						if retired.CompareAndSwap(false, true) {
+							released.Add(1)
+						}
+					}
+					tryYield := func() bool {
+						if helperFileCount.Add(1) >= 2 && retired.CompareAndSwap(false, true) {
+							blockRescale.Store(true)
+							yielded.Add(1)
+							released.Add(1)
+							return true
+						}
+						return false
+					}
+					return lintprogram.ElasticHelperClaim{
+						Release:  release,
+						TryYield: tryYield,
+					}, true
+				},
+			},
+			func() func(int, *checker.Checker) {
+				return func(idx int, chk *checker.Checker) {
+					linted[idx].Add(1)
+					checkerMu.Lock()
+					if _, dup := seen[chk]; !dup {
+						seen[chk] = struct{}{}
+						weakCheckers = append(weakCheckers, weak.Make(chk))
+					}
+					checkerMu.Unlock()
+					time.Sleep(200 * time.Microsecond)
+				}
+			},
+		)
+		if !handled {
+			t.Fatal("RunElasticNativeLint returned handled=false")
+		}
+		if granted.Load() == 0 || yielded.Load() == 0 {
+			t.Fatalf("expected cooperative helper yield, got granted=%d yielded=%d", granted.Load(), yielded.Load())
+		}
+		if granted.Load() != released.Load() {
+			t.Fatalf("granted=%d != released=%d", granted.Load(), released.Load())
+		}
+		for i := range linted {
+			if got := linted[i].Load(); got != 1 {
+				t.Fatalf("file %d linted %d times after cooperative yield, want 1", i, got)
+			}
+		}
+		seen = nil
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			live := 0
+			for _, wp := range weakCheckers {
+				if wp.Value() != nil {
+					live++
+				}
+			}
+			if live == 1 {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("expected 1 live primary checker after cooperative yield, got %d of %d", live, len(weakCheckers))
+			}
+			runtime.GC()
+			runtime.Gosched()
+		}
+		runtime.KeepAlive(prog)
+	})
+
+	t.Run("pre-new-checker-yield-skips-construction-and-preserves-files", func(t *testing.T) {
+		prog, files := makeElasticTestProgram(t, "/elastic-pre-new-checker-yield", 64, nil)
+		allYielded := make(chan struct{})
+		markAllYielded := sync.OnceFunc(func() { close(allYielded) })
+		var (
+			granted   atomic.Int32
+			released  atomic.Int32
+			yielded   atomic.Int32
+			linted    = make([]atomic.Int32, len(files))
+			checkerMu sync.Mutex
+			seen      = make(map[*checker.Checker]struct{})
+		)
+		handled := prog.RunElasticNativeLint(
+			t.Context(),
+			files,
+			lintprogram.ElasticNativeLintOptions{
+				MaxCheckers: 4,
+				TryClaim: func(bool) (lintprogram.ElasticHelperClaim, bool) {
+					if granted.Add(1) > 2 {
+						granted.Add(-1)
+						return lintprogram.ElasticHelperClaim{}, false
+					}
+					var retired atomic.Bool
+					release := func() {
+						if retired.CompareAndSwap(false, true) {
+							released.Add(1)
+						}
+					}
+					tryYield := func() bool {
+						if retired.CompareAndSwap(false, true) {
+							if yielded.Add(1) == 2 {
+								markAllYielded()
+							}
+							released.Add(1)
+							return true
+						}
+						return false
+					}
+					return lintprogram.ElasticHelperClaim{
+						Release:  release,
+						TryYield: tryYield,
+					}, true
+				},
+			},
+			func() func(int, *checker.Checker) {
+				return func(idx int, chk *checker.Checker) {
+					if idx == 0 {
+						// Wait for the 2 t=0 helpers to hit pre-NewChecker TryYield
+						// so primary cannot finish all 64 empty files and set
+						// primaryDone before the helper goroutines are scheduled.
+						<-allYielded
+					}
+					linted[idx].Add(1)
+					checkerMu.Lock()
+					seen[chk] = struct{}{}
+					checkerMu.Unlock()
+				}
+			},
+		)
+		if !handled {
+			t.Fatal("RunElasticNativeLint returned handled=false")
+		}
+		if granted.Load() == 0 || yielded.Load() != granted.Load() || released.Load() != granted.Load() {
+			t.Fatalf("expected all helpers to yield before constructing checkers: granted=%d yielded=%d released=%d",
+				granted.Load(), yielded.Load(), released.Load())
+		}
+		if len(seen) != 1 {
+			t.Fatalf("expected only primary checker to lint after pre-NewChecker yields, saw %d checkers", len(seen))
+		}
+		for i := range linted {
+			if got := linted[i].Load(); got != 1 {
+				t.Fatalf("file %d linted %d times after pre-NewChecker yield, want 1", i, got)
+			}
+		}
+	})
+
+	t.Run("adaptive-burst-scales-when-payoff-high-and-caps-when-cold-expensive", func(t *testing.T) {
+		baseTime := time.Unix(1_700_000_000, 0)
+
+		// High-payoff virtual clock: cold startup = 1ms, each steady file = 10ms
+		// (so remaining half >> 4x cold startup cost once 4 steady files complete).
+		var highClockCalls atomic.Int64
+		lintprogram.SetElasticClockForTest(t, func() time.Time {
+			call := highClockCalls.Add(1)
+			if call == 1 {
+				return baseTime
+			}
+			if call == 2 {
+				return baseTime.Add(1 * time.Millisecond)
+			}
+			return baseTime.Add(1*time.Millisecond + time.Duration(call-2)*10*time.Millisecond)
+		})
+
+		progHigh, filesHigh := makeElasticTestProgram(t, "/elastic-burst-high-payoff", 1200, nil)
+		burstGate := make(chan struct{})
+		openBurstGate := sync.OnceFunc(func() { close(burstGate) })
+		var (
+			burstClaimsHigh atomic.Int32
+			totalClaimsHigh atomic.Int32
+			releasedHigh    atomic.Int32
+			lintedHigh      = make([]atomic.Int32, len(filesHigh))
+		)
+		handled := progHigh.RunElasticNativeLint(
+			t.Context(),
+			filesHigh,
+			lintprogram.ElasticNativeLintOptions{
+				MaxCheckers:      4,
+				AdaptiveBurstCap: 8,
+				TryClaim: func(burst bool) (lintprogram.ElasticHelperClaim, bool) {
+					if totalClaimsHigh.Add(1) > 7 {
+						totalClaimsHigh.Add(-1)
+						return lintprogram.ElasticHelperClaim{}, false
+					}
+					if burst {
+						burstClaimsHigh.Add(1)
+						openBurstGate()
+					}
+					return lintprogram.ElasticHelperClaim{
+						Release: func() { releasedHigh.Add(1) },
+					}, true
+				},
+			},
+			func() func(int, *checker.Checker) {
+				return func(idx int, _ *checker.Checker) {
+					// Hold initial helper slices until primary completes its 4 steady
+					// calibration files and triggers burst (or reaches the end of its
+					// 300-file slice as a deadlock-free fallback).
+					if idx >= 300 {
+						<-burstGate
+					}
+					lintedHigh[idx].Add(1)
+					if idx == 299 {
+						openBurstGate()
+					}
+				}
+			},
+		)
+		if !handled {
+			t.Fatal("high-payoff RunElasticNativeLint returned handled=false")
+		}
+		if burstClaimsHigh.Load() == 0 {
+			t.Fatalf("expected adaptive burst claims > 0 on high-payoff 1200-file light-dep Program, got 0 (total=%d)", totalClaimsHigh.Load())
+		}
+		if totalClaimsHigh.Load() != releasedHigh.Load() {
+			t.Fatalf("totalClaims=%d != released=%d", totalClaimsHigh.Load(), releasedHigh.Load())
+		}
+		for i := range lintedHigh {
+			if got := lintedHigh[i].Load(); got != 1 {
+				t.Fatalf("high-payoff file %d linted %d times, want 1", i, got)
+			}
+		}
+
+		// Expensive-cold virtual clock: cold startup = 10s, steady file = 1us
+		// (remaining half << 4x cold startup cost => zero burst claims even while
+		// full 290+ file ranges remain queued).
+		var coldClockCalls atomic.Int64
+		lintprogram.SetElasticClockForTest(t, func() time.Time {
+			call := coldClockCalls.Add(1)
+			if call == 1 {
+				return baseTime
+			}
+			if call == 2 {
+				return baseTime.Add(10 * time.Second)
+			}
+			return baseTime.Add(10*time.Second + time.Duration(call-2)*time.Microsecond)
+		})
+
+		progCold, filesCold := makeElasticTestProgram(t, "/elastic-burst-expensive-cold", 1200, nil)
+		coldGate := make(chan struct{})
+		openColdGate := sync.OnceFunc(func() { close(coldGate) })
+		var (
+			burstClaimsCold atomic.Int32
+			lintedCold      = make([]atomic.Int32, len(filesCold))
+		)
+		handled = progCold.RunElasticNativeLint(
+			t.Context(),
+			filesCold,
+			lintprogram.ElasticNativeLintOptions{
+				MaxCheckers:      4,
+				AdaptiveBurstCap: 8,
+				TryClaim: func(burst bool) (lintprogram.ElasticHelperClaim, bool) {
+					if burst {
+						burstClaimsCold.Add(1)
+					}
+					return lintprogram.ElasticHelperClaim{Release: func() {}}, true
+				},
+			},
+			func() func(int, *checker.Checker) {
+				return func(idx int, _ *checker.Checker) {
+					if idx >= 300 {
+						<-coldGate
+					}
+					lintedCold[idx].Add(1)
+					if idx == 10 || idx == 299 {
+						openColdGate()
+					}
+				}
+			},
+		)
+		if !handled {
+			t.Fatal("expensive-cold RunElasticNativeLint returned handled=false")
+		}
+		if got := burstClaimsCold.Load(); got != 0 {
+			t.Fatalf("expected 0 burst claims when cold startup dominates, got %d", got)
+		}
+		for i := range lintedCold {
+			if got := lintedCold[i].Load(); got != 1 {
+				t.Fatalf("expensive-cold file %d linted %d times, want 1", i, got)
+			}
+		}
+	})
+
+	t.Run("post-yield-cooldown-prevents-immediate-helper-respawn-thrash", func(t *testing.T) {
+		baseTime := time.Unix(1_700_000_000, 0)
+		var clockNs atomic.Int64
+		lintprogram.SetElasticClockForTest(t, func() time.Time {
+			return baseTime.Add(time.Duration(clockNs.Load()))
+		})
+
+		prog, files := makeElasticTestProgram(t, "/elastic-post-yield-cooldown", 120, nil)
+		helperYielded := make(chan struct{})
+		markYielded := sync.OnceFunc(func() { close(helperYielded) })
+		var (
+			claims   atomic.Int32
+			released atomic.Int32
+			yielded  atomic.Int32
+			linted   = make([]atomic.Int32, len(files))
+		)
+		handled := prog.RunElasticNativeLint(
+			t.Context(),
+			files,
+			lintprogram.ElasticNativeLintOptions{
+				MaxCheckers: 2,
+				TryClaim: func(bool) (lintprogram.ElasticHelperClaim, bool) {
+					claims.Add(1)
+					var retired atomic.Bool
+					release := func() {
+						if retired.CompareAndSwap(false, true) {
+							released.Add(1)
+						}
+					}
+					tryYield := func() bool {
+						if retired.CompareAndSwap(false, true) {
+							yielded.Add(1)
+							released.Add(1)
+							markYielded()
+							return true
+						}
+						return false
+					}
+					return lintprogram.ElasticHelperClaim{
+						Release:  release,
+						TryYield: tryYield,
+					}, true
+				},
+			},
+			func() func(int, *checker.Checker) {
+				return func(idx int, _ *checker.Checker) {
+					if idx == 0 {
+						<-helperYielded
+					}
+					linted[idx].Add(1)
+					// Advance virtual clock by only 1ms per file (< 150ms post-yield cooldown):
+					// after the initial helper yields, no second cold helper should
+					// respawn during the remaining 120ms virtual duration.
+					clockNs.Add(int64(time.Millisecond))
+				}
+			},
+		)
+		if !handled {
+			t.Fatal("RunElasticNativeLint returned handled=false")
+		}
+		if claims.Load() != 1 || yielded.Load() != 1 || released.Load() != 1 {
+			t.Fatalf("expected 1 claim / 1 yield / 1 release with post-yield cooldown, got claims=%d yielded=%d released=%d",
+				claims.Load(), yielded.Load(), released.Load())
+		}
+		// Also verify fast-path reports OnWantedShards(1) and OnWorkProgress -> 0.
+		progFast, filesFast := makeElasticTestProgram(t, "/elastic-fast-path-wanted", 8, nil)
+		var fastWanted atomic.Int32
+		var fastLastWork atomic.Int64
+		fastLastWork.Store(-1)
+		if !progFast.RunElasticNativeLint(
+			t.Context(),
+			filesFast,
+			lintprogram.ElasticNativeLintOptions{
+				MaxCheckers: 4,
+				TryClaim:    func(bool) (lintprogram.ElasticHelperClaim, bool) { return lintprogram.ElasticHelperClaim{}, false },
+				OnWantedShards: func(w int) {
+					fastWanted.Store(int32(w))
+				},
+				OnWorkProgress: func(rem int64) {
+					fastLastWork.Store(rem)
+				},
+			},
+			func() func(int, *checker.Checker) { return func(int, *checker.Checker) {} },
+		) {
+			t.Fatal("fast-path RunElasticNativeLint returned handled=false")
+		}
+		if fastWanted.Load() != 1 || fastLastWork.Load() != 0 {
+			t.Fatalf("fast-path wanted=%d lastWork=%d, want 1 and 0", fastWanted.Load(), fastLastWork.Load())
+		}
+
+		// Verify exact burst payoff boundary (no off-by-one activeHelpers thrash):
+		// with savedTimeNs = 4.5x coldStartNs (strictly in [4x, 5x)), the 5th checker
+		// must commit on the VERY FIRST burst TryClaim without futile claim/release churn.
+		var boundaryCalls atomic.Int64
+		lintprogram.SetElasticClockForTest(t, func() time.Time {
+			call := boundaryCalls.Add(1)
+			if call == 1 {
+				return baseTime
+			}
+			if call == 2 {
+				return baseTime.Add(10 * time.Millisecond) // coldStart = 10ms
+			}
+			// Each file's lint delta = 300us => remaining half (~145 files) = 43.5ms = 4.35x coldStart!
+			// Passes 4.0x (5th checker) and strictly fails 5.0x (6th checker).
+			return baseTime.Add(10*time.Millisecond + time.Duration(call-2)*300*time.Microsecond)
+		})
+		progBound, filesBound := makeElasticTestProgram(t, "/elastic-burst-boundary-exact", 1200, nil)
+		boundGate := make(chan struct{})
+		openBoundGate := sync.OnceFunc(func() { close(boundGate) })
+		var (
+			boundBurstTryClaims atomic.Int32
+			boundTotalClaims    atomic.Int32
+			boundLinted         = make([]atomic.Int32, len(filesBound))
+		)
+		if !progBound.RunElasticNativeLint(
+			t.Context(),
+			filesBound,
+			lintprogram.ElasticNativeLintOptions{
+				MaxCheckers:      4,
+				AdaptiveBurstCap: 5,
+				TryClaim: func(burst bool) (lintprogram.ElasticHelperClaim, bool) {
+					boundTotalClaims.Add(1)
+					if burst {
+						boundBurstTryClaims.Add(1)
+						openBoundGate()
+					}
+					return lintprogram.ElasticHelperClaim{Release: func() {}}, true
+				},
+			},
+			func() func(int, *checker.Checker) {
+				return func(idx int, _ *checker.Checker) {
+					if idx >= 300 {
+						<-boundGate
+					}
+					boundLinted[idx].Add(1)
+					if idx == 299 {
+						openBoundGate()
+					}
+				}
+			},
+		) {
+			t.Fatal("boundary RunElasticNativeLint returned handled=false")
+		}
+		if got := boundBurstTryClaims.Load(); got != 1 {
+			t.Fatalf("burst TryClaim calls in [4x, 5x) payoff window = %d, want exactly 1 (no off-by-one thrash)", got)
+		}
+		for i := range boundLinted {
+			if got := boundLinted[i].Load(); got != 1 {
+				t.Fatalf("boundary file %d linted %d times, want 1", i, got)
+			}
+		}
+	})
+
+	t.Run("callback-panic-still-joins-helpers-no-deadlock", func(t *testing.T) {
+		for _, tc := range []struct {
+			name         string
+			panicWork    bool
+			panicWanted  bool
+			expectedBoom string
+		}{
+			{name: "OnWorkProgress", panicWork: true, expectedBoom: "boom-progress"},
+			{name: "OnWantedShards", panicWanted: true, expectedBoom: "boom-wanted"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				prog, files := makeElasticTestProgram(t, "/elastic-callback-panic-"+tc.name, 128, nil)
+				helperActive := make(chan struct{})
+				markHelperActive := sync.OnceFunc(func() { close(helperActive) })
+				var (
+					claims   atomic.Int32
+					released atomic.Int32
+					workCnt  atomic.Int32
+					wantCnt  atomic.Int32
+				)
+				var recovered any
+				func() {
+					defer func() {
+						recovered = recover()
+					}()
+					prog.RunElasticNativeLint(
+						t.Context(),
+						files,
+						lintprogram.ElasticNativeLintOptions{
+							MaxCheckers: 3,
+							TryClaim: func(bool) (lintprogram.ElasticHelperClaim, bool) {
+								claims.Add(1)
+								return lintprogram.ElasticHelperClaim{
+									Release: func() { released.Add(1) },
+								}, true
+							},
+							OnWorkProgress: func(int64) {
+								// Panic after the initial totalWeight report while helpers are
+								// active (never block inside the callback while holding progressMu).
+								if tc.panicWork && workCnt.Add(1) == 2 {
+									panic(tc.expectedBoom)
+								}
+							},
+							OnWantedShards: func(int) {
+								if tc.panicWanted && wantCnt.Add(1) == 2 {
+									panic(tc.expectedBoom)
+								}
+							},
+						},
+						func() func(int, *checker.Checker) {
+							return func(idx int, _ *checker.Checker) {
+								if idx == 0 {
+									// Wait outside progressMu until a helper is running so the
+									// subsequent callback panic unwinds concurrently with helpers.
+									<-helperActive
+								} else if idx >= 32 {
+									markHelperActive()
+								}
+								time.Sleep(100 * time.Microsecond)
+							}
+						},
+					)
+				}()
+				if recovered != tc.expectedBoom {
+					t.Fatalf("recovered panic = %v, want %q", recovered, tc.expectedBoom)
+				}
+				if claims.Load() == 0 {
+					t.Fatal("expected at least one helper claim before callback panic")
+				}
+				if claims.Load() != released.Load() {
+					t.Fatalf("claims=%d != released=%d after callback panic", claims.Load(), released.Load())
+				}
+			})
+		}
+	})
+
+	t.Run("burst-scales-smoothly-with-partitioned-vs-shared-graph-weight", func(t *testing.T) {
+		baseTime := time.Unix(1_700_000_000, 0)
+		var clockCalls atomic.Int64
+		lintprogram.SetElasticClockForTest(t, func() time.Time {
+			call := clockCalls.Add(1)
+			if call == 1 {
+				return baseTime
+			}
+			if call == 2 {
+				return baseTime.Add(1 * time.Millisecond)
+			}
+			return baseTime.Add(1*time.Millisecond + time.Duration(call-2)*10*time.Millisecond)
+		})
+
+		// Build a 1200-target Program paired with heavy non-target declaration files
+		// whose sharedWeight exceeds targetWeight/4: even under a high-payoff clock,
+		// partitioned-work vs duplicated-graph bound must keep burstMax at baseMax (0 burst claims).
+		const root = "/elastic-shared-heavy-burst-cap"
+		const targetCount = 1200
+		overlay := make(map[string]string, targetCount+40)
+		roots := make([]tspath.RootedFilePath, 0, targetCount+40)
+		targetNames := make([]string, 0, targetCount)
+		var body strings.Builder
+		for line := range 20 {
+			fmt.Fprintf(&body, "export function fn_%d(a: number, b: number): number { return a + b + %d; }\n", line, line)
+		}
+		targetBody := body.String()
+		for i := range targetCount {
+			name := tspath.ResolvePath(root, fmt.Sprintf("f_%04d.ts", i))
+			overlay[name] = targetBody
+			roots = append(roots, tspath.RootedFilePathFromAbsolute(name))
+			targetNames = append(targetNames, name)
+		}
+		// Add 40 heavy non-target .d.ts files so sharedWeight >> targetWeight/4.
+		var declBody strings.Builder
+		for line := range 400 {
+			fmt.Fprintf(&declBody, "export declare function ext_%d(a: number, b: string): Promise<number>;\n", line)
+		}
+		declText := declBody.String()
+		for i := range 40 {
+			name := tspath.ResolvePath(root, fmt.Sprintf("dep_%02d.d.ts", i))
+			overlay[name] = declText
+			roots = append(roots, tspath.RootedFilePathFromAbsolute(name))
+		}
+		fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), overlay)
+		host := hostfs.CreateCompilerHost(root, fsys)
+		cfg := tsoptions.NewParsedCommandLine(
+			&core.CompilerOptions{NoLib: core.TSTrue, Strict: core.TSTrue, NoEmit: core.TSTrue},
+			roots,
+			nil,
+			hostfs.HostCurrentDirectory(host),
+			host.FS().CaseSensitivity(),
+		)
+		raw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+			false,
+			cfg,
+			host,
+			false,
+			lintprogram.NewReclaimableCheckerPoolFactory(targetCount, targetNames),
+		)
+		if err != nil {
+			t.Fatalf("CreateProgramFromParsedConfigLenientWithCheckerPool: %v", err)
+		}
+		prog := lintprogram.NewFromCompiler(raw)
+		files := make([]*ast.SourceFile, 0, targetCount)
+		for _, name := range targetNames {
+			sf := prog.GetSourceFile(name)
+			if sf == nil {
+				t.Fatalf("missing source file %s", name)
+			}
+			files = append(files, sf)
+		}
+		var (
+			burstClaims atomic.Int32
+			linted      = make([]atomic.Int32, len(files))
+		)
+		handled := prog.RunElasticNativeLint(
+			t.Context(),
+			files,
+			lintprogram.ElasticNativeLintOptions{
+				MaxCheckers:      4,
+				AdaptiveBurstCap: 8,
+				TryClaim: func(burst bool) (lintprogram.ElasticHelperClaim, bool) {
+					if burst {
+						burstClaims.Add(1)
+					}
+					return lintprogram.ElasticHelperClaim{Release: func() {}}, true
+				},
+			},
+			func() func(int, *checker.Checker) {
+				return func(idx int, _ *checker.Checker) {
+					linted[idx].Add(1)
+				}
+			},
+		)
+		if !handled {
+			t.Fatal("shared-heavy RunElasticNativeLint returned handled=false")
+		}
+		if got := burstClaims.Load(); got != 0 {
+			t.Fatalf("expected 0 burst claims when non-target sharedWeight dominates targetWeight/4, got %d", got)
+		}
+		for i := range linted {
+			if got := linted[i].Load(); got != 1 {
+				t.Fatalf("shared-heavy file %d linted %d times, want 1", i, got)
+			}
+		}
+	})
+
+	t.Run("time-aware-progress-calibrates-upward-and-tiny-shared-heavy-pkg-stays-single-checker", func(t *testing.T) {
+		// 1) Time-aware OnWorkProgress calibration: steady files costing 50ms each
+		//    (far slower than the 10us/weight prior) must calibrate remaining work
+		//    UPWARD after 4 steady files and still terminate at 0.
+		baseTime := time.Unix(1_700_000_000, 0)
+		var clockCalls atomic.Int64
+		lintprogram.SetElasticClockForTest(t, func() time.Time {
+			call := clockCalls.Add(1)
+			if call <= 2 {
+				return baseTime.Add(time.Duration(call) * time.Millisecond)
+			}
+			// Each steady file takes 50ms (~180us/weight = 18x heavier than 10us/weight prior).
+			return baseTime.Add(2*time.Millisecond + time.Duration(call-2)*50*time.Millisecond)
+		})
+		progCal, filesCal := makeElasticTestProgram(t, "/elastic-time-aware-cal", 32, nil)
+		var (
+			mu      sync.Mutex
+			reports []int64
+		)
+		handled := progCal.RunElasticNativeLint(
+			t.Context(),
+			filesCal,
+			lintprogram.ElasticNativeLintOptions{
+				MaxCheckers: 2,
+				TryClaim: func(bool) (lintprogram.ElasticHelperClaim, bool) {
+					return lintprogram.ElasticHelperClaim{}, false
+				},
+				OnWorkProgress: func(remUs int64) {
+					mu.Lock()
+					reports = append(reports, remUs)
+					mu.Unlock()
+				},
+			},
+			func() func(int, *checker.Checker) {
+				return func(int, *checker.Checker) {}
+			},
+		)
+		if !handled {
+			t.Fatal("calibration RunElasticNativeLint returned handled=false")
+		}
+		if len(reports) < 3 || reports[len(reports)-1] != 0 {
+			t.Fatalf("unexpected progress reports: %v", reports)
+		}
+		initial := reports[0]
+		sawUpward := false
+		for _, v := range reports[1 : len(reports)-1] {
+			if v > initial {
+				sawUpward = true
+				break
+			}
+		}
+		if !sawUpward {
+			t.Fatalf("expected time-aware calibration to revise remainingWorkUs upward above prior %d, got %v", initial, reports)
+		}
+
+		// 2) Tiny fast package (26 files, totalWeight ~5400 > 2*minHalfWeight=2000)
+		//    paired with heavy non-target .d.ts declarations must NOT spawn a cold
+		//    2nd checker at t=0 (initialMinHalfWeight) nor post-calibration (payoff).
+		//    Meanwhile, an identically sized but genuinely SLOW package (50ms/file)
+		//    must still scale up once 4 steady files calibrate its real cost.
+		const root = "/elastic-tiny-shared-heavy-pkg"
+		const targetCount = 26
+		overlay := make(map[string]string, targetCount+30)
+		roots := make([]tspath.RootedFilePath, 0, targetCount+30)
+		targetNames := make([]string, 0, targetCount)
+		var smallBody strings.Builder
+		for line := range 20 {
+			fmt.Fprintf(&smallBody, "export const field_%d: number = %d;\n", line, line)
+		}
+		targetText := smallBody.String() // ~210 syntax weight/file => ~5460 total
+		for i := range targetCount {
+			name := tspath.ResolvePath(root, fmt.Sprintf("t_%02d.ts", i))
+			overlay[name] = targetText
+			roots = append(roots, tspath.RootedFilePathFromAbsolute(name))
+			targetNames = append(targetNames, name)
+		}
+		var decl strings.Builder
+		for line := range 400 {
+			fmt.Fprintf(&decl, "export declare function lib_%d(x: number, y: string): Promise<boolean>;\n", line)
+		}
+		declText := decl.String()
+		for i := range 30 {
+			name := tspath.ResolvePath(root, fmt.Sprintf("dep_%02d.d.ts", i))
+			overlay[name] = declText
+			roots = append(roots, tspath.RootedFilePathFromAbsolute(name))
+		}
+		fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), overlay)
+		host := hostfs.CreateCompilerHost(root, fsys)
+		cfg := tsoptions.NewParsedCommandLine(
+			&core.CompilerOptions{NoLib: core.TSTrue, Strict: core.TSTrue, NoEmit: core.TSTrue},
+			roots,
+			nil,
+			hostfs.HostCurrentDirectory(host),
+			host.FS().CaseSensitivity(),
+		)
+		buildTinyProg := func() (*lintprogram.Program, []*ast.SourceFile) {
+			raw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+				false,
+				cfg,
+				host,
+				false,
+				lintprogram.NewReclaimableCheckerPoolFactory(targetCount, targetNames),
+			)
+			if err != nil {
+				t.Fatalf("CreateProgramFromParsedConfigLenientWithCheckerPool: %v", err)
+			}
+			p := lintprogram.NewFromCompiler(raw)
+			fs := make([]*ast.SourceFile, 0, targetCount)
+			for _, name := range targetNames {
+				fs = append(fs, p.GetSourceFile(name))
+			}
+			return p, fs
+		}
+
+		// 2a) Fast tiny package: cold NewChecker = 50ms, steady file = 200us -> 0 claims.
+		var fastTinyCalls atomic.Int64
+		lintprogram.SetElasticClockForTest(t, func() time.Time {
+			call := fastTinyCalls.Add(1)
+			if call == 1 {
+				return baseTime
+			}
+			if call == 2 {
+				return baseTime.Add(50 * time.Millisecond)
+			}
+			return baseTime.Add(50*time.Millisecond + time.Duration(call-2)*200*time.Microsecond)
+		})
+		progTinyFast, tinyFastFiles := buildTinyProg()
+		var tinyFastClaims atomic.Int32
+		if !progTinyFast.RunElasticNativeLint(
+			t.Context(),
+			tinyFastFiles,
+			lintprogram.ElasticNativeLintOptions{
+				MaxCheckers: 4,
+				TryClaim: func(bool) (lintprogram.ElasticHelperClaim, bool) {
+					tinyFastClaims.Add(1)
+					return lintprogram.ElasticHelperClaim{Release: func() {}}, true
+				},
+			},
+			func() func(int, *checker.Checker) { return func(int, *checker.Checker) {} },
+		) {
+			t.Fatal("tiny fast shared-heavy RunElasticNativeLint returned handled=false")
+		}
+		if got := tinyFastClaims.Load(); got != 0 {
+			t.Fatalf("expected 0 helper claims on fast tiny 26-file package with heavy .d.ts graph, got %d", got)
+		}
+
+		// 2b) Slow small package: cold NewChecker = 10ms, steady file = 50ms ->
+		//     suppressed at t=0, then scales up once 4 steady files prove payoff.
+		var slowTinyCalls atomic.Int64
+		lintprogram.SetElasticClockForTest(t, func() time.Time {
+			call := slowTinyCalls.Add(1)
+			if call == 1 {
+				return baseTime
+			}
+			if call == 2 {
+				return baseTime.Add(10 * time.Millisecond)
+			}
+			return baseTime.Add(10*time.Millisecond + time.Duration(call-2)*50*time.Millisecond)
+		})
+		progTinySlow, tinySlowFiles := buildTinyProg()
+		var tinySlowClaims atomic.Int32
+		if !progTinySlow.RunElasticNativeLint(
+			t.Context(),
+			tinySlowFiles,
+			lintprogram.ElasticNativeLintOptions{
+				MaxCheckers: 4,
+				TryClaim: func(bool) (lintprogram.ElasticHelperClaim, bool) {
+					tinySlowClaims.Add(1)
+					return lintprogram.ElasticHelperClaim{Release: func() {}}, true
+				},
+			},
+			func() func(int, *checker.Checker) { return func(int, *checker.Checker) {} },
+		) {
+			t.Fatal("tiny slow shared-heavy RunElasticNativeLint returned handled=false")
+		}
+		if got := tinySlowClaims.Load(); got == 0 {
+			t.Fatal("expected slow small package to scale up after 4-file calibration, got 0 claims")
+		}
+	})
+
+	t.Run("standard-helper-cannot-bypass-burst-probe-gate", func(t *testing.T) {
+		// Regression: delayed standard helpers starting after primary's first
+		// file MUST NOT pollute helperWarmSamples or unlock burst claims beyond
+		// the single burst probe before that burst probe completes its own
+		// four-file warm-up sample.
+		var fakeNowNs atomic.Int64
+		fakeNowNs.Store(time.Unix(1_700_000_000, 0).UnixNano())
+		lintprogram.SetElasticClockForTest(t, func() time.Time {
+			return time.Unix(0, fakeNowNs.Load())
+		})
+
+		prog, files := makeElasticTestProgram(t, "/elastic-burst-probe-std-bypass", 1200, nil)
+		allStdWarmDone := make(chan struct{})
+		markAllStdWarmDone := sync.OnceFunc(func() { close(allStdWarmDone) })
+		burstProbeStarted := make(chan struct{})
+		markBurstProbeStarted := sync.OnceFunc(func() { close(burstProbeStarted) })
+		releaseBurstProbe := make(chan struct{})
+		openBurstProbe := sync.OnceFunc(func() { close(releaseBurstProbe) })
+		burstUnlocked := make(chan struct{})
+		markBurstUnlocked := sync.OnceFunc(func() { close(burstUnlocked) })
+
+		var (
+			primaryFiles           atomic.Int32
+			stdWarmHelpers         atomic.Int32
+			workerSeq              atomic.Int32
+			burstClaims            atomic.Int32
+			claimsWhileProbePaused atomic.Int32
+			timedOutStd            atomic.Bool
+			timedOutProbe          atomic.Bool
+			linted                 = make([]atomic.Int32, len(files))
+		)
+		handled := prog.RunElasticNativeLint(
+			t.Context(),
+			files,
+			lintprogram.ElasticNativeLintOptions{
+				MaxCheckers:      4,
+				AdaptiveBurstCap: 8,
+				TryClaim: func(burst bool) (lintprogram.ElasticHelperClaim, bool) {
+					if !burst && primaryFiles.Load() < 6 {
+						return lintprogram.ElasticHelperClaim{}, false
+					}
+					if burst {
+						if burstClaims.Add(1) >= 2 {
+							markBurstUnlocked()
+						}
+					}
+					return lintprogram.ElasticHelperClaim{Release: func() {}}, true
+				},
+			},
+			func() func(int, *checker.Checker) {
+				id := workerSeq.Add(1)
+				// Worker 1 is primary, workers 2..4 are all 3 delayed standard
+				// helpers (synchronized before primary advances past file 7),
+				// so worker 5 is deterministically the first burst probe helper.
+				if id == 5 {
+					markBurstProbeStarted()
+					<-releaseBurstProbe
+				}
+				var localFiles int
+				return func(idx int, _ *checker.Checker) {
+					linted[idx].Add(1)
+					localFiles++
+					fakeNowNs.Add(int64(10 * time.Millisecond))
+					switch {
+					case id == 1:
+						n := primaryFiles.Add(1)
+						// Wait for ALL 3 delayed standard helpers to enter file 5,
+						// guaranteeing workerSeq == 4 and all standard helpers
+						// completed their 4-file warm-up before burst probe #1 spawns.
+						if n == 7 {
+							select {
+							case <-allStdWarmDone:
+							case <-time.After(5 * time.Second):
+								timedOutStd.Store(true)
+							}
+						}
+						// Wait for burst probe #1 to launch and pause before
+						// finishing its 4-file sample, then run 12 more primary
+						// files (each calling maybeScaleUp) to prove no 2nd burst
+						// claim is granted early, then release the probe and wait
+						// for burst #2 so fakeNowNs cannot drift while probe #1
+						// finishes its 4-file warm-up.
+						if n == 10 {
+							select {
+							case <-burstProbeStarted:
+							case <-time.After(5 * time.Second):
+								timedOutProbe.Store(true)
+							}
+						}
+						if n == 22 {
+							claimsWhileProbePaused.Store(burstClaims.Load())
+							openBurstProbe()
+						}
+						if n == 23 {
+							select {
+							case <-burstUnlocked:
+							case <-time.After(5 * time.Second):
+							}
+						}
+					case id >= 2 && id <= 4:
+						// Entering file 5 proves all 3 standard helpers passed
+						// their 4-file warm-up window. Park them until burst #2
+						// unlocks so they cannot drain the queue or advance
+						// fakeNowNs before burst probe #1 finishes its sample.
+						if localFiles == 5 {
+							if stdWarmHelpers.Add(1) == 3 {
+								markAllStdWarmDone()
+							}
+							select {
+							case <-burstUnlocked:
+							case <-time.After(5 * time.Second):
+							}
+						}
+					}
+				}
+			},
+		)
+		openBurstProbe()
+		markBurstUnlocked()
+		if !handled {
+			t.Fatal("RunElasticNativeLint returned handled=false")
+		}
+		if timedOutStd.Load() {
+			t.Fatal("timed out waiting for all 3 delayed standard helpers to finish 4 warm-up files")
+		}
+		if timedOutProbe.Load() {
+			t.Fatal("timed out waiting for burst probe #1 to start")
+		}
+		if got := claimsWhileProbePaused.Load(); got != 1 {
+			t.Fatalf("burst claims while first burst probe was paused = %d, want exactly 1 (standard helper bypassed burst probe gate)", got)
+		}
+		if got := burstClaims.Load(); got < 2 {
+			t.Fatalf("expected burst claims >= 2 after burst probe completed warm-up, got %d", got)
+		}
+		for i := range linted {
+			if got := linted[i].Load(); got != 1 {
+				t.Fatalf("file %d linted %d times, want 1", i, got)
+			}
+		}
+	})
+
+	t.Run("can-run-elastic-tracks-pool-initialization", func(t *testing.T) {
+		prog, files := makeElasticTestProgram(t, "/elastic-eligibility-init", 32, nil)
+		if !prog.HasReclaimableCheckerPool() {
+			t.Fatal("expected reclaimable checker pool")
+		}
+		if !prog.CanRunElasticNativeLint() {
+			t.Fatal("fresh uninitialized reclaimable pool should report CanRunElasticNativeLint=true")
+		}
+		// Initializing via NoEmitDiagnostics disables elastic mode while keeping
+		// HasReclaimableCheckerPool true for post-native shrinking and hints.
+		_ = prog.NoEmitDiagnostics(t.Context())
+		if !prog.HasReclaimableCheckerPool() {
+			t.Fatal("initialized reclaimable pool must still report HasReclaimableCheckerPool=true")
+		}
+		if prog.CanRunElasticNativeLint() {
+			t.Fatal("initialized reclaimable pool must report CanRunElasticNativeLint=false")
+		}
+
+		// Explicit compilerOptions.checkers disables elastic mode even before init.
+		explicitCheckers := 2
+		progExplicit, _ := makeElasticTestProgram(t, "/elastic-eligibility-explicit", 32, &core.CompilerOptions{
+			Checkers: &explicitCheckers,
+		})
+		if progExplicit.CanRunElasticNativeLint() {
+			t.Fatal("explicit Checkers option must report CanRunElasticNativeLint=false")
+		}
+
+		// Running RunElasticNativeLint initializes the pool so subsequent queries report false.
+		progRun, runFiles := makeElasticTestProgram(t, "/elastic-eligibility-after-run", len(files), nil)
+		if !progRun.CanRunElasticNativeLint() {
+			t.Fatal("expected CanRunElasticNativeLint=true before RunElasticNativeLint")
+		}
+		if !progRun.RunElasticNativeLint(t.Context(), runFiles, lintprogram.ElasticNativeLintOptions{}, func() func(int, *checker.Checker) {
+			return func(int, *checker.Checker) {}
+		}) {
+			t.Fatal("RunElasticNativeLint returned handled=false")
+		}
+		if progRun.CanRunElasticNativeLint() {
+			t.Fatal("pool initialized by RunElasticNativeLint must report CanRunElasticNativeLint=false")
+		}
+	})
+
+	t.Run("try-yield-does-not-double-invoke-release", func(t *testing.T) {
+		// Regression: when TryYield returns true, the claim is already
+		// atomically released and RunElasticNativeLint must NOT also invoke
+		// Release() on helper exit.
+		prog, files := makeElasticTestProgram(t, "/elastic-yield-no-double-release", 64, nil)
+		var (
+			tryYieldTrue atomic.Int32
+			releaseCalls atomic.Int32
+			allYielded   = make(chan struct{})
+			markYielded  = sync.OnceFunc(func() { close(allYielded) })
+		)
+		handled := prog.RunElasticNativeLint(
+			t.Context(),
+			files,
+			lintprogram.ElasticNativeLintOptions{
+				MaxCheckers: 2,
+				TryClaim: func(burst bool) (lintprogram.ElasticHelperClaim, bool) {
+					if burst || tryYieldTrue.Load() > 0 {
+						return lintprogram.ElasticHelperClaim{}, false
+					}
+					return lintprogram.ElasticHelperClaim{
+						Release: func() { releaseCalls.Add(1) },
+						TryYield: func() bool {
+							tryYieldTrue.Add(1)
+							markYielded()
+							return true
+						},
+					}, true
+				},
+			},
+			func() func(int, *checker.Checker) {
+				return func(idx int, _ *checker.Checker) {
+					if idx == 0 {
+						select {
+						case <-allYielded:
+						case <-time.After(5 * time.Second):
+						}
+					}
+				}
+			},
+		)
+		if !handled {
+			t.Fatal("RunElasticNativeLint returned handled=false")
+		}
+		if got := tryYieldTrue.Load(); got != 1 {
+			t.Fatalf("tryYieldTrue = %d, want 1", got)
+		}
+		if got := releaseCalls.Load(); got != 0 {
+			t.Fatalf("Release() invoked %d times after TryYield() returned true, want 0", got)
+		}
+	})
+}
