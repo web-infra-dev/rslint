@@ -1971,13 +1971,16 @@ func TestNoUnsafeRulesNestedMethodChecks(t *testing.T) {
 		{"method last", "{ child: ", ", read(n = 0) { return 1; } }"},
 		{"method returning a parameter", "{ read(n = 0) { return n; }, child: ", "}"},
 		{"arrow returning a parameter", "{ child: ", ", read: (n = 0) => n }"},
+		{"typed arrow in parentheses", "({ read: (n: number) => n, child: ", " })"},
+		{"typed arrow in a const assertion", "{ read: (n: number) => n, child: ", " } as const"},
+		{"arrow with a referenced default", "({ read: (n = seed) => n, child: ", " } as const)"},
 	} {
 		t.Run(order.name, func(t *testing.T) {
 			t.Parallel()
 
 			typesAtDepth := func(depth int) int {
 				t.Helper()
-				code := "const o = " + strings.Repeat(order.prefix, depth) + "0" + strings.Repeat(order.suffix, depth) + ";"
+				code := "declare const seed: number; const o = " + strings.Repeat(order.prefix, depth) + "0" + strings.Repeat(order.suffix, depth) + ";"
 				diags, count := runUnsafeRules(t, code, NoUnsafeReturnRule, no_unsafe_assignment.NoUnsafeAssignmentRule)
 				if len(diags) != 0 {
 					t.Fatalf("unexpected diagnostics at depth %d: %v", depth, diags)

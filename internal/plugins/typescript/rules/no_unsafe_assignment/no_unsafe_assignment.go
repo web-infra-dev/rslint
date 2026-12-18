@@ -1081,9 +1081,9 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 
 					if !checkedEnclosing {
 						checkedEnclosing = true
-						untyped = utils.ResolveObjectLiteralContext(&ctx, node)
-						// Stop signature queries in nested initializers at this object.
-						if untyped && ast.IsPropertyAssignment(node.Parent) {
+						var pushContext bool
+						untyped, pushContext = utils.ResolveObjectLiteralContext(&ctx, node)
+						if pushContext {
 							checker.Checker_pushContextualType(ctx.TypeChecker, node, nil, false)
 							defer checker.Checker_popContextualType(ctx.TypeChecker)
 						}

@@ -18,8 +18,8 @@ func ShadowCacheFor(ctx rule.RuleContext) *ShadowCache {
 
 type contextualParametersKey struct{}
 
-// Parent links on the last query already describe the path to the root.
-// Keep one frame per enclosing function, even for deeply nested literals.
+// Parent links connect nested property values. Save a frame only across
+// function boundaries or when a separate initializer hides an outer literal.
 type contextualParameters struct {
 	last    *ast.Node
 	scope   parameterScope
@@ -52,12 +52,16 @@ func ResolveContextualParameters(ctx *rule.RuleContext, node *ast.Node) *ast.Nod
 	return p.scope.function
 }
 
-// ResolveObjectLiteralContext binds enclosing parameters for all properties
-// and reports whether the literal is known to have no contextual type.
-func ResolveObjectLiteralContext(ctx *rule.RuleContext, literal *ast.Node) bool {
+// ResolveObjectLiteralContext binds enclosing parameters for all properties.
+// An untyped literal has no contextual type. For a nested one, push that
+// known nil type while checking its properties to stop repeated parent walks.
+func ResolveObjectLiteralContext(ctx *rule.RuleContext, literal *ast.Node) (untyped, pushContext bool) {
 	p := contextualParametersFor(ctx)
 	p.moveTo(ctx.TypeChecker, literal)
-	return literal == p.scope.untypedLiteral
+	if literal != p.scope.untypedLiteral {
+		return false, false
+	}
+	return true, p.scope.parentLiteral() != nil
 }
 
 // These wrappers pass the contextual type through to their operand.
@@ -67,6 +71,15 @@ func contextualParent(node *ast.Node) *ast.Node {
 		parent = parent.Parent
 	}
 	return parent
+}
+
+func (s parameterScope) parentLiteral() *ast.Node {
+	if s.untypedLiteral != nil {
+		if parent := contextualParent(s.untypedLiteral); ast.IsPropertyAssignment(parent) {
+			return parent.Parent
+		}
+	}
+	return nil
 }
 
 // The checker obtains context from an annotation on these declarations.
@@ -89,18 +102,23 @@ func (s parameterScope) untypedInitializer(parent *ast.Node) bool {
 	return false
 }
 
+func (p *contextualParameters) popScope() {
+	n := len(p.parents) - 1
+	p.scope, p.parents = p.parents[n], p.parents[:n]
+}
+
 func (p *contextualParameters) moveTo(tc *checker.Checker, node *ast.Node) {
 	// Discard branches outside this node's range. Only a matching node
 	// pointer proves shared ancestry, including for equal or reparsed spans.
 	for p.last != nil && !node.Loc.ContainedBy(p.last.Loc) {
 		switch p.last {
 		case p.scope.function:
-			n := len(p.parents) - 1
-			p.scope, p.parents = p.parents[n], p.parents[:n]
+			p.popScope()
 		case p.scope.untypedLiteral:
-			p.scope.untypedLiteral = nil
-			if parent := contextualParent(p.last); ast.IsPropertyAssignment(parent) {
-				p.scope.untypedLiteral = parent.Parent
+			p.scope.untypedLiteral = p.scope.parentLiteral()
+			// A saved frame in this function belongs to a separate initializer.
+			if n := len(p.parents); p.scope.untypedLiteral == nil && n > 0 && p.parents[n-1].function == p.scope.function {
+				p.popScope()
 			}
 		}
 		p.last = p.last.Parent
@@ -122,8 +140,16 @@ func (p *contextualParameters) moveTo(tc *checker.Checker, node *ast.Node) {
 		}
 		p.parents = append(p.parents, p.scope)
 		p.scope = parameterScope{function: node}
-	} else if ast.IsObjectLiteralExpression(node) && !ast.IsInJSFile(node) && p.scope.untypedInitializer(contextualParent(node)) {
-		p.scope.untypedLiteral = node
+	} else if ast.IsObjectLiteralExpression(node) && !ast.IsInJSFile(node) {
+		parent := contextualParent(node)
+		if p.scope.untypedInitializer(parent) {
+			// A class field, for example, can start a new chain of literals
+			// inside an object without entering a new function.
+			if p.scope.untypedLiteral != nil && !ast.IsPropertyAssignment(parent) {
+				p.parents = append(p.parents, p.scope)
+			}
+			p.scope.untypedLiteral = node
+		}
 	}
 	p.last = node
 }
@@ -167,8 +193,8 @@ func (s parameterScope) checkContextualParameters(tc *checker.Checker, fn *ast.N
 	// A signature lookup bypasses the checker's ordinary contextual type
 	// cache. Supply the known absence of a type for this query only, so
 	// each nested method need not walk all the way back to the declaration.
-	if obj := s.untypedLiteral; obj != nil && ast.IsPropertyAssignment(contextualParent(obj)) {
-		checker.Checker_pushContextualType(tc, obj, nil, false)
+	if s.parentLiteral() != nil {
+		checker.Checker_pushContextualType(tc, s.untypedLiteral, nil, false)
 		defer checker.Checker_popContextualType(tc)
 	}
 	if s.hasUntypedReceiver(fn) && HasSimpleUntypedSignature(fn) {

@@ -51,6 +51,11 @@ func TestResolveObjectLiteralContext(t *testing.T) {
 	const code = `const plain = {
 		child: { value: first },
 		typed: { value: second } satisfies Box,
+		paren: ({ value: parenthesized }),
+		frozen: { value: asserted } as const,
+		wrapped: (({ value: inner } as const)!),
+		holder: class { field = { value: fieldValue }; },
+		after: ({ value: afterField } as const),
 		factory: () => { const nested = { value: third }; },
 		last: { value: fourth }
 	};
@@ -67,20 +72,25 @@ func TestResolveObjectLiteralContext(t *testing.T) {
 		FileName: "/test.ts", PathKey: "/test.ts",
 	}, code, core.ScriptKindTS)
 	ctx := rule.RuleContext{}.WithFileCache(rule.NewFileCache())
-	// A direct property can inherit the absence of context. A type,
-	// binding pattern or satisfies expression introduces a new source.
+	// Only nested property values need an explicit nil context. Wrappers
+	// can preserve it, whereas a satisfies expression supplies its own.
 	for _, tc := range []struct {
-		name    string
-		untyped bool
+		name                 string
+		untyped, pushContext bool
 	}{
-		{"first", true}, {"second", false}, {"third", true},
-		{"fourth", true}, {"fifth", false}, {"sixth", false},
-		{"seventh", true}, {"eighth", false}, {"ninth", true},
-		{"tenth", false}, {"exported", true}, {"first", true},
+		{"first", true, true}, {"second", false, false},
+		{"parenthesized", true, true}, {"asserted", true, true}, {"inner", true, true},
+		{"fieldValue", true, false}, {"afterField", true, true},
+		{"third", true, false}, {"fourth", true, true},
+		{"fifth", false, false}, {"sixth", false, false},
+		{"seventh", true, true}, {"eighth", false, false},
+		{"ninth", true, true}, {"tenth", false, false},
+		{"exported", true, true}, {"first", true, true},
 	} {
 		literal := findNodeWithText(t, sf, tc.name).Parent.Parent
-		if got := ResolveObjectLiteralContext(&ctx, literal); got != tc.untyped {
-			t.Errorf("%s: untyped = %t, want %t", tc.name, got, tc.untyped)
+		untyped, pushContext := ResolveObjectLiteralContext(&ctx, literal)
+		if untyped != tc.untyped || pushContext != tc.pushContext {
+			t.Errorf("%s: got untyped=%t, pushContext=%t, want %t, %t", tc.name, untyped, pushContext, tc.untyped, tc.pushContext)
 		}
 	}
 }
