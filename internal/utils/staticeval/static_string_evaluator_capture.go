@@ -12,10 +12,12 @@ type staticReferenceTransfer struct {
 }
 
 type staticEscapeFacts struct {
-	call        *ast.Node
-	collecting  bool
-	explicit    map[*ast.Symbol]bool
-	sites       map[*ast.Symbol]map[*ast.Node]struct{}
+	call       *ast.Node
+	collecting bool
+	explicit   map[*ast.Symbol]bool
+	// A false entry only exposes elements through a spread. The elements
+	// may change, but the call does not receive the array itself.
+	sites       map[*ast.Symbol]map[*ast.Node]bool
 	visited     map[*ast.Symbol]staticReferenceFlags
 	captures    map[*ast.Symbol]staticEvalResult
 	capturing   map[*ast.Symbol]bool
@@ -23,7 +25,7 @@ type staticEscapeFacts struct {
 }
 
 func newStaticEscapeFacts() *staticEscapeFacts {
-	return &staticEscapeFacts{explicit: make(map[*ast.Symbol]bool), sites: make(map[*ast.Symbol]map[*ast.Node]struct{}), visited: make(map[*ast.Symbol]staticReferenceFlags), captures: make(map[*ast.Symbol]staticEvalResult), capturing: make(map[*ast.Symbol]bool)}
+	return &staticEscapeFacts{explicit: make(map[*ast.Symbol]bool), sites: make(map[*ast.Symbol]map[*ast.Node]bool), visited: make(map[*ast.Symbol]staticReferenceFlags), captures: make(map[*ast.Symbol]staticEvalResult), capturing: make(map[*ast.Symbol]bool)}
 }
 
 func executionRoot(node *ast.Node) *ast.Node {
@@ -120,9 +122,7 @@ func (e *StaticStringEvaluator) capturedInitializer(initializer *ast.Node, symbo
 	}
 	e.escapeFacts.capturing[symbol] = true
 	defer delete(e.escapeFacts.capturing, symbol)
-	view := NewStaticStringEvaluatorWithReferenceResolver(e.typeChecker, e.sourceFile, e.referenceResolver)
-	view.GlobalAccess = e.GlobalAccess
-	view.resolveIdentifiers = e.resolveIdentifiers
+	view := e.fresh()
 	view.trackCallEscapes = true
 	view.useReferenceFacts(e)
 	view.capturePoint = initializer
@@ -230,44 +230,42 @@ func transferAvailableAt(transfer staticReferenceTransfer, point *ast.Node) bool
 	if point == nil || executionRoot(point) != executionRoot(transfer.site) {
 		return true
 	}
-	switch point.Kind {
-	case ast.KindCallExpression, ast.KindNewExpression, ast.KindTaggedTemplateExpression:
-		// Callee and argument evaluation finish before the invocation itself.
+	if isEscapeSite(point) {
+		// Operands finish evaluating before a call or setter runs.
 		// Do not include the invocation's own stores as earlier transfers.
 		return transfer.site != point && evaluatedBy(transfer.site, point)
 	}
 	return !ast.IsNodeDescendantOf(transfer.site, point) && evaluatedBy(transfer.site, point)
 }
 
-func (e *StaticStringEvaluator) recordBuiltinTransfers(call *ast.Node, builtin, name string) {
-	if !e.trackCallEscapes {
-		return
-	}
-	args := call.Arguments()
+// VisitBuiltinTransfers reports references stored by an Object or Reflect
+// mutator. Callers that resolve indirect calls pass the effective arguments.
+func VisitBuiltinTransfers(name string, args []*ast.Node, store func(target, value *ast.Node, copied bool)) {
 	if len(args) < 2 || ast.IsSpreadElement(args[0]) {
 		return
 	}
-	if builtin == "Object" && name == "assign" {
+	switch name {
+	case "assign":
 		for _, source := range args[1:] {
 			if ast.IsSpreadElement(source) {
 				source = source.Expression()
 			}
-			e.recordStoredReferences(args[0], source, call, true)
+			store(args[0], source, true)
 		}
-	}
-	if (builtin == "Object" || builtin == "Reflect") && name == "setPrototypeOf" {
-		e.recordStoredReferences(args[0], args[1], call, false)
-	}
-	if (builtin == "Object" || builtin == "Reflect") && name == "defineProperty" && len(args) >= 3 {
-		e.recordStoredReferences(args[0], args[2], call, true)
-	}
-	if builtin == "Object" && name == "defineProperties" {
-		e.recordStoredReferences(args[0], args[1], call, true)
-	}
-	if builtin == "Reflect" && name == "set" && len(args) >= 3 {
-		e.recordStoredReferences(args[0], args[2], call, false)
-		if len(args) >= 4 {
-			e.recordStoredReferences(args[3], args[2], call, false)
+	case "setPrototypeOf":
+		store(args[0], args[1], false)
+	case "defineProperty":
+		if len(args) >= 3 {
+			store(args[0], args[2], true)
+		}
+	case "defineProperties":
+		store(args[0], args[1], true)
+	case "set":
+		if len(args) >= 3 {
+			store(args[0], args[2], false)
+			if len(args) >= 4 {
+				store(args[3], args[2], false)
+			}
 		}
 	}
 }

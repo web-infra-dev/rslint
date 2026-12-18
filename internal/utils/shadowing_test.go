@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/binder"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
@@ -12,6 +13,31 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
+
+func TestCrossesWithScope(t *testing.T) {
+	file := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/with.js", PathKey: "/with.js"}, `
+		with (source()) {
+			const local = fn;
+			var hoisted = fn;
+			local();
+			hoisted();
+			const captured = () => outer();
+			with (nested()) { local(1); }
+		}
+	`, core.ScriptKindJS)
+	binder.BindSourceFile(file)
+	resolver := binder.NameResolver{Globals: file.Locals}
+	for call, want := range map[string]bool{
+		"source()": false, "local()": false, "hoisted()": true,
+		"outer()": true, "nested()": true, "local(1)": true,
+	} {
+		id := findNodeWithText(t, file, call).Expression()
+		symbol := resolver.Resolve(id, id.Text(), ast.SymbolFlagsValue, nil, true, false)
+		if got := utils.CrossesWithScope(id, symbol); got != want {
+			t.Errorf("%s crosses with scope = %v, want %v", call, got, want)
+		}
+	}
+}
 
 func TestIsNameShadowedBetweenEnumDeclaration(t *testing.T) {
 	source := `enum value {

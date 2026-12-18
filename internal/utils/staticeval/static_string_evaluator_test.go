@@ -20,6 +20,19 @@ import (
 	"gotest.tools/v3/assert"
 )
 
+func TestLiteralKeyEvaluation(t *testing.T) {
+	source := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/keys.js", PathKey: "/keys.js",
+	}, `obj["f" + "n"]; obj["fn".slice(0)]; obj[["fn"]]; obj[NaN];`, core.ScriptKindJS)
+	e := NewStaticStringEvaluatorForLiteralKeys()
+	for i, statement := range source.Statements.Nodes {
+		name, known := e.EvalAccessExpressionName(statement.Expression())
+		if known != (i == 0) || known && name != "fn" {
+			t.Errorf("key %d = (%q, %v)", i, name, known)
+		}
+	}
+}
+
 func TestStaticStringEvaluatorPropertyNames(t *testing.T) {
 	for _, test := range []struct {
 		key   string
@@ -859,6 +872,17 @@ func TestStaticStringEvaluatorCallEscapes(t *testing.T) {
 		{"builtin alias transfer in argument", "const holder = {}; const assign = Object.assign; unknown(holder, (assign(holder, {methods}), 0));", "methods.current", false},
 		{"computed builtin transfer in argument", "const holder = {}; const key = \"assign\"; unknown(holder, (Object[key](holder, {methods}), 0));", "methods.current", false},
 		{"transfer in constructor argument", "const holder = {}; new callable(holder, (Object.assign(holder, {methods}), 0));", "methods.current", false},
+		{"instanceof argument", "methods instanceof callable;", "methods.current", false},
+		{"instanceof receiver", "const matcher = {methods}; 0 instanceof matcher;", "methods.current", false},
+		{"transfer before instanceof hook", "const holder = {}; holder instanceof (holder.methods = methods, callable);", "methods.current", false},
+		{"capture before instanceof", "const key = methods.current; methods instanceof callable;", "key", true},
+		{"with object", "with (methods) { current = 'then'; }", "methods.current", false},
+		{"with setter", "let x; with (obj) x = methods;", "methods.current", false},
+		{"with var initializer", "with (obj) var x = methods;", "methods.current", false},
+		{"with destructuring assignment", "with (obj) [x] = [methods];", "methods.current", false},
+		{"with local assignment", "with (obj) { let x; x = methods; }", "methods.current", true},
+		{"capture before with setter", "const key = methods.current; with (obj) x = methods;", "key", true},
+		{"shadowed empty function", "function f() {} with (obj) f(methods);", "methods.current", false},
 		{"transfer in template substitution", "const holder = {}; callable`${holder}${(Object.assign(holder, {methods}), 0)}`;", "methods.current", false},
 		{"transfer in callee expression", "const holder = {}; (Object.assign(holder, {methods}), unknown)(holder);", "methods.current", false},
 		{"transfer in optional call argument", "const holder = {}; callable?.(holder, (Object.assign(holder, {methods}), 0));", "methods.current", false},
@@ -900,6 +924,11 @@ func TestStaticStringEvaluatorCallEscapes(t *testing.T) {
 		{"array wrapper", `unknown([methods]);`, `methods.current`, false},
 		{"nested wrapper", `unknown({nested: [methods]});`, `methods.current`, false},
 		{"destructured alias", `const {item: alias} = {item: methods}; unknown(alias);`, `methods.current`, false},
+		{"assigned object alias", `let item; ({item} = {item: methods}); unknown(item);`, `methods.current`, false},
+		{"assigned array alias", `let item; [item] = [methods]; unknown(item);`, `methods.current`, false},
+		{"assigned nested alias", `let alias; ({items: [, alias]} = {items: [null, methods]}); alias.current = "then";`, `methods.current`, false},
+		{"assigned alias receiver", `let item; [item] = [methods]; Reflect.set(item, "current", "then");`, `methods.current`, false},
+		{"reassigned extracted alias", `let item; [item] = [methods]; item = {}; unknown(item);`, `methods.current`, true},
 		{"conditional argument", `unknown(condition ? methods : {});`, `methods.current`, false},
 		{"logical argument", `unknown(methods || {});`, `methods.current`, false},
 		{"sequence argument", `unknown((0, methods));`, `methods.current`, false},
@@ -910,6 +939,8 @@ func TestStaticStringEvaluatorCallEscapes(t *testing.T) {
 		{"bound argument", `callable.bind(null, methods);`, `methods.current`, false},
 		{"constructor", `new callable(methods);`, `methods.current`, false},
 		{"spread arguments", `unknown(...[methods]);`, `methods.current`, false},
+		{"spread list elements", `const list = [methods]; unknown(...list);`, `methods.current`, false},
+		{"spread inline object", `const list = [{current: "catch"}]; unknown(...list);`, `list[0].current`, false},
 		{"optional call", `callable?.(methods);`, `methods.current`, false},
 		{"tagged template", "callable`key ${methods}`;", `methods.current`, false},
 		{"array argument", `unknown(names);`, `names[0]`, false},

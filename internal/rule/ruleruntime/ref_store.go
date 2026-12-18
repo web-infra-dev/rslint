@@ -61,6 +61,8 @@ type RefStore struct {
 	// merged maps a raw binder symbol onto the checker-merged symbol that
 	// refs is keyed by for it; see mergedSymbol.
 	merged map[*ast.Symbol]*ast.Symbol
+	// Only needed when a merged symbol has both module flags.
+	moduleFlags map[*ast.Node]ast.SymbolFlags
 }
 
 // NewRefStore creates the reference index for one source file. options must
@@ -161,6 +163,13 @@ func (s *RefStore) resolvePending(name string) {
 // enclosing scopes.
 func (s *RefStore) mergedSymbol(sym *ast.Symbol, meaning ast.SymbolFlags) *ast.Symbol {
 	if s.tc == nil || s.resolver.Globals == nil || s.resolver.Globals.Get(sym.Name()) != sym {
+		return sym
+	}
+	// A symbol whose declarations in this file are all non-program-level
+	// (e.g. a block-nested namespace that the binder hoisted into
+	// SourceFile.Locals) must not coalesce onto the TypeChecker's global
+	// symbol, or its local references would mix with outer global uses.
+	if !hasAuthoredProgramDeclaration(sym, s.sourceFile) {
 		return sym
 	}
 	if merged, ok := s.merged[sym]; ok {
@@ -365,7 +374,7 @@ func (s *RefStore) resolveName(location *ast.Node, name string, meaning ast.Symb
 		if result == nil {
 			return nil, skippedBarrier
 		}
-		if replacement, next, skipped := s.stepPastBarrier(location, name, meaning, result); skipped {
+		if replacement, next, skipped := s.stepPastBarrier(location, name, meaning, result, false /*allowCheckerExports*/); skipped {
 			if replacement != nil {
 				return replacement, true
 			}
@@ -381,17 +390,35 @@ func (s *RefStore) resolveName(location *ast.Node, name string, meaning ast.Symb
 // stepPastBarrier reports whether result is a binding the binder/checker scope
 // walk surfaces but JavaScript or ESLint scoping does not expose at location.
 // When skipped is true, callers either return replacement directly (e.g. a
-// named function expression's own name surviving a body-only parameter barrier)
-// or resume lookup at next (nil when the skipped binding sat at file scope).
-func (s *RefStore) stepPastBarrier(location *ast.Node, name string, meaning ast.SymbolFlags, result *ast.Symbol) (replacement *ast.Symbol, next *ast.Node, skipped bool) {
+// named function expression's own name, a function's `arguments`, or a merged
+// module export that lives on the same container node) or resume lookup at
+// next (nil when the skipped binding sat at file scope).
+func (s *RefStore) stepPastBarrier(
+	location *ast.Node,
+	name string,
+	meaning ast.SymbolFlags,
+	result *ast.Symbol,
+	allowCheckerExports bool,
+) (replacement *ast.Symbol, next *ast.Node, skipped bool) {
 	if scope := jsdocOnlyScope(result, name, s.sourceFile); scope != nil && !s.hasAuthoredImportBinding(name) {
+		if fallback := s.scopeFallbackBinding(scope, location, name, meaning, result, allowCheckerExports); fallback != nil {
+			return fallback, nil, true
+		}
 		return nil, scope.Parent, true
 	}
-	if isExportAliasOnly(result) && symbolDeclaredOnlyInFile(result, s.sourceFile) {
+	if result.Flags()&ast.SymbolFlagsAlias != 0 && isExportAliasOnly(result) && symbolDeclaredOnlyInFile(result, s.sourceFile) {
 		return nil, outerExportScopeLocation(result.Declarations()[0]), true
 	}
-	if isQualifiedNamespaceNameOnly(result) && symbolDeclaredOnlyInFile(result, s.sourceFile) {
-		if scope := bindingScope(result, name); scope != nil {
+	if s.isHiddenNamespace(location, result, meaning) {
+		// The checker can return the same script binding again when the
+		// lookup has already reached the global symbol table.
+		if location == nil {
+			return nil, nil, true
+		}
+		if scope := bindingScope(location, result, name); scope != nil {
+			if fallback := s.scopeFallbackBinding(scope, location, name, meaning, result, allowCheckerExports); fallback != nil {
+				return fallback, nil, true
+			}
 			return nil, scope.Parent, true
 		}
 	}
@@ -399,10 +426,10 @@ func (s *RefStore) stepPastBarrier(location *ast.Node, name string, meaning ast.
 		return nil, class.Parent, true
 	}
 	if fn := bodyOnlyParameterBarrier(location, result); fn != nil {
-		// A named function expression binds its own name outside the body, so
-		// that binding survives the barrier; everything else resolves from the
-		// scope holding the function.
-		if own := functionExpressionSelfBinding(fn, name, meaning); own != nil {
+		// A named function expression's own name and a function's implicit
+		// `arguments` live outside the body, so they survive the barrier;
+		// everything else resolves from the scope holding the function.
+		if own := s.scopeFallbackBinding(fn, location, name, meaning, result, allowCheckerExports); own != nil {
 			return own, nil, true
 		}
 		return nil, fn.Parent, true
@@ -440,32 +467,106 @@ func isExportAliasOnly(symbol *ast.Symbol) bool {
 	return true
 }
 
-// isQualifiedNamespaceNameOnly reports whether every declaration of symbol is a
-// segment of a dotted namespace name. `namespace N.M {}` opens one scope for
-// the whole declaration and declares neither segment in it — ESLint's scope
-// manager only creates a variable for a namespace named by a plain identifier
-// — so the scope walk has to step over the binding and resume outside.
-func isQualifiedNamespaceNameOnly(symbol *ast.Symbol) bool {
-	if len(symbol.Declarations()) == 0 {
+// isHiddenNamespace reports whether only lexically hidden namespaces
+// contribute to the requested meaning.
+func (s *RefStore) isHiddenNamespace(location *ast.Node, symbol *ast.Symbol, meaning ast.SymbolFlags) bool {
+	if symbol.Flags()&ast.SymbolFlagsModule == 0 {
 		return false
 	}
-	for _, declaration := range symbol.Declarations() {
-		if !utils.IsQualifiedNamespaceSegment(declaration) {
+	sf := s.sourceFile
+	hidden := false
+	exportSym := symbol.ExportSymbol()
+	for _, decl := range symbol.Declarations() {
+		if decl.Kind == ast.KindModuleDeclaration && ast.GetSourceFileOfNode(decl) == sf {
+			// A dotted segment never declares a lexical binding, even in a block.
+			if utils.IsQualifiedNamespaceSegment(decl) {
+				hidden = true
+				continue
+			}
+			if block := utils.LexicalBlockOfNamespace(decl); block != nil {
+				if ast.IsNodeDescendantOf(location, block) {
+					if s.declarationMeaning(decl)&meaning != 0 {
+						return false
+					}
+					continue
+				}
+				hidden = true
+				continue
+			}
+		}
+		if !isAuthoredDeclarationNode(decl) {
+			continue
+		}
+		if decl.Kind == ast.KindExportSpecifier || decl.Kind == ast.KindNamespaceExport {
+			continue
+		}
+		declMeaning := s.declarationMeaning(decl)
+		// Merged namespaces share type exports. An erased namespace creates
+		// a lexical shadow for calls only in the block that declares it.
+		if declMeaning == ast.SymbolFlagsNamespaceModule && meaning&ast.SymbolFlagsValue == ast.SymbolFlagsValue &&
+			decl.Parent.Kind == ast.KindModuleBlock && ast.GetSourceFileOfNode(decl) == sf && !ast.IsNodeDescendantOf(location, decl.Parent) {
+			hidden = true
+			continue
+		}
+		// The actual value/type meaning of an exported declaration lives on
+		// the export symbol. Its local proxy carries only ExportValue.
+		if exportSym != nil && decl.LocalSymbol() == symbol {
+			declMeaning = ast.SymbolFlagsExportValue
+		}
+		if declMeaning&meaning != 0 {
 			return false
 		}
 	}
-	return true
+	return hidden
 }
 
-// bindingScope returns the node whose symbol table binds name to symbol —
-// either as a local or, for a namespace member, as an export. It returns nil
-// when no enclosing table claims it, leaving the caller to keep the symbol
-// rather than guess where the walk should resume.
-func bindingScope(symbol *ast.Symbol, name string) *ast.Node {
-	if len(symbol.Declarations()) == 0 {
-		return nil
+func (s *RefStore) declarationMeaning(decl *ast.Node) ast.SymbolFlags {
+	switch decl.Kind {
+	case ast.KindInterfaceDeclaration:
+		return ast.SymbolFlagsInterface
+	case ast.KindTypeAliasDeclaration, ast.KindJSTypeAliasDeclaration:
+		return ast.SymbolFlagsTypeAlias
+	case ast.KindTypeParameter:
+		return ast.SymbolFlagsTypeParameter
+	case ast.KindModuleDeclaration:
+		// The binder already computed the instance state. Only a symbol
+		// merging both kinds of namespace needs a per-declaration answer.
+		if flags := decl.Symbol().Flags() & ast.SymbolFlagsModule; flags != ast.SymbolFlagsModule {
+			return flags
+		}
+		if flags, ok := s.moduleFlags[decl]; ok {
+			return flags
+		}
+		flags := ast.SymbolFlagsNamespaceModule
+		if ast.IsInstantiatedModule(decl, true) {
+			flags = ast.SymbolFlagsValueModule
+		}
+		if s.moduleFlags == nil {
+			s.moduleFlags = make(map[*ast.Node]ast.SymbolFlags)
+		}
+		s.moduleFlags[decl] = flags
+		return flags
+	case ast.KindVariableDeclaration, ast.KindBindingElement, ast.KindParameter:
+		return ast.SymbolFlagsVariable
+	case ast.KindFunctionDeclaration, ast.KindFunctionExpression:
+		return ast.SymbolFlagsFunction
+	case ast.KindClassDeclaration, ast.KindClassExpression:
+		return ast.SymbolFlagsClass
+	case ast.KindEnumDeclaration:
+		return ast.SymbolFlagsEnum
+	case ast.KindImportClause, ast.KindImportSpecifier, ast.KindNamespaceImport,
+		ast.KindImportEqualsDeclaration, ast.KindExportSpecifier, ast.KindNamespaceExport:
+		return ast.SymbolFlagsAlias
+	default:
+		return ast.SymbolFlagsAll
 	}
-	for node := symbol.Declarations()[0].Parent; node != nil; node = node.Parent {
+}
+
+// Merged namespaces share exports, but each declaration has its own enclosing
+// scopes. Resume the lookup on the reference's path, even when a sibling
+// declaration contributed the hidden export.
+func bindingScope(location *ast.Node, symbol *ast.Symbol, name string) *ast.Node {
+	for node := location; node != nil; node = node.Parent {
 		if locals := node.Locals(); locals != nil && (locals.Get(name) == symbol || sharesDeclaration(locals.Get(name), symbol)) {
 			return node
 		}
@@ -474,6 +575,130 @@ func bindingScope(symbol *ast.Symbol, name string) *ast.Node {
 		}
 	}
 	return nil
+}
+
+// scopeFallbackBinding checks the bindings that NameResolver inspects on scope
+// AFTER scope.Locals() (module exports, export-default local names, a
+// function's implicit `arguments`, and a named FunctionExpression's self name),
+// so stepping over a rejected local binding does not skip past them.
+func (s *RefStore) scopeFallbackBinding(
+	scope *ast.Node,
+	location *ast.Node,
+	name string,
+	meaning ast.SymbolFlags,
+	skipped *ast.Symbol,
+	allowCheckerExports bool,
+) *ast.Symbol {
+	switch scope.Kind {
+	case ast.KindSourceFile:
+		if !ast.IsExternalOrCommonJSModule(scope.AsSourceFile()) {
+			return nil
+		}
+		return s.moduleScopeExportFallback(scope, location, name, meaning, skipped, allowCheckerExports)
+	case ast.KindModuleDeclaration:
+		return s.moduleScopeExportFallback(scope, location, name, meaning, skipped, allowCheckerExports)
+	case ast.KindMethodDeclaration, ast.KindConstructor, ast.KindGetAccessor, ast.KindSetAccessor, ast.KindFunctionDeclaration:
+		if meaning&ast.SymbolFlagsVariable != 0 && name == "arguments" {
+			return s.argumentsSymbol(allowCheckerExports)
+		}
+	case ast.KindFunctionExpression:
+		if meaning&ast.SymbolFlagsVariable != 0 && name == "arguments" {
+			return s.argumentsSymbol(allowCheckerExports)
+		}
+		return functionExpressionSelfBinding(scope, name, meaning)
+	}
+	return nil
+}
+
+func (s *RefStore) argumentsSymbol(allowCheckerExports bool) *ast.Symbol {
+	if allowCheckerExports && s.tc != nil {
+		return s.tc.GetArgumentsSymbol()
+	}
+	if s.resolver.ArgumentsSymbol == nil {
+		sym := ast.NewSymbol()
+		sym.SetName("arguments")
+		sym.SetFlags(ast.SymbolFlagsProperty | ast.SymbolFlagsTransient)
+		s.resolver.ArgumentsSymbol = sym
+	}
+	return s.resolver.ArgumentsSymbol
+}
+
+func (s *RefStore) moduleScopeExportFallback(
+	scope *ast.Node,
+	location *ast.Node,
+	name string,
+	meaning ast.SymbolFlags,
+	skipped *ast.Symbol,
+	allowCheckerExports bool,
+) *ast.Symbol {
+	moduleSymbol := scope.Symbol()
+	if moduleSymbol == nil {
+		return nil
+	}
+	if allowCheckerExports && s.tc != nil {
+		if merged := s.tc.GetMergedSymbol(moduleSymbol); merged != nil {
+			moduleSymbol = merged
+		}
+	}
+	moduleExports := moduleSymbol.Exports()
+	if moduleExports == nil {
+		return nil
+	}
+	isExternalOrAmbientModule := ast.IsSourceFile(scope) ||
+		(ast.IsModuleDeclaration(scope) && scope.Flags&ast.NodeFlagsAmbient != 0 && !ast.IsGlobalScopeAugmentation(scope))
+	if isExternalOrAmbientModule {
+		if defSym := moduleExports.Get(ast.InternalSymbolNameDefault); defSym != nil {
+			if localSymbol := binder.GetLocalSymbolForExportDefault(defSym); localSymbol != nil && defSym.Flags()&meaning != 0 && localSymbol.Name() == name {
+				if !isSameOrNonProxyOverlap(defSym, skipped) {
+					return defSym
+				}
+			}
+		}
+		if moduleExport := moduleExports.Get(name); moduleExport != nil &&
+			moduleExport.Flags() == ast.SymbolFlagsAlias &&
+			(ast.GetDeclarationOfKind(moduleExport, ast.KindExportSpecifier) != nil ||
+				ast.GetDeclarationOfKind(moduleExport, ast.KindNamespaceExport) != nil) {
+			return nil
+		}
+	}
+	if name == ast.InternalSymbolNameDefault {
+		return nil
+	}
+	exported := moduleExports.Get(name)
+	if exported == nil || exported.Flags()&(meaning&ast.SymbolFlagsModuleMember) == 0 {
+		return nil
+	}
+	if ast.IsSourceFile(scope) && scope.AsSourceFile().CommonJSModuleIndicator != nil && exported.Flags()&ast.SymbolFlagsType == 0 {
+		return nil
+	}
+	if isSameOrNonProxyOverlap(exported, skipped) {
+		return nil
+	}
+	if !hasAuthoredDeclaration(exported) && symbolDeclaredOnlyInFile(exported, s.sourceFile) {
+		return nil
+	}
+	if exported.Flags()&ast.SymbolFlagsAlias != 0 && isExportAliasOnly(exported) && symbolDeclaredOnlyInFile(exported, s.sourceFile) {
+		return nil
+	}
+	if s.isHiddenNamespace(location, exported, meaning) {
+		return nil
+	}
+	return exported
+}
+
+// isSameOrNonProxyOverlap reports whether candidate is the skipped symbol
+// itself or shares a declaration with it for a reason other than skipped being
+// candidate's own ExportValue local proxy in container.Locals.
+func isSameOrNonProxyOverlap(candidate, skipped *ast.Symbol) bool {
+	if candidate == skipped {
+		return true
+	}
+	if skipped != nil {
+		if exportSym := skipped.ExportSymbol(); exportSym != nil && (exportSym == candidate || sharesDeclaration(exportSym, candidate)) {
+			return false
+		}
+	}
+	return sharesDeclaration(candidate, skipped)
 }
 
 // classExpressionNameInOwnDecorator returns the class expression that binds
@@ -648,7 +873,7 @@ func (s *RefStore) IsGlobalNameReference(location *ast.Node, name string, meanin
 	if location.Kind == ast.KindIdentifier && location.Text() == name && isLocalExportTarget(location) {
 		resolved, _ = s.binderReferenceSymbol(location, meaning)
 	}
-	if hasAuthoredDeclaration(resolved) {
+	if hasAuthoredDeclaration(resolved) || (resolved != nil && resolved == s.resolver.ArgumentsSymbol) {
 		return false
 	}
 	return meaning&ast.SymbolFlagsValue == 0 || !s.HasImplicitWrapperBinding(name)
@@ -667,14 +892,37 @@ func isLocalExportTarget(location *ast.Node) bool {
 
 // hasAuthoredProgramDefinition reports whether the file spells a definition
 // that typescript-eslint places in its global Program scope. Dotted namespace
-// segments are present in ts-go's file locals for namespace resolution, but
-// typescript-eslint creates no variable definition for them.
+// segments and block-nested namespaces are present in ts-go's file locals, but
+// typescript-eslint creates no program-scope variable definition for them.
 func (s *RefStore) hasAuthoredProgramDefinition(name string) bool {
 	if s.sourceFile == nil {
 		return false
 	}
-	symbol := s.sourceFile.Locals.Get(name)
-	return hasAuthoredDeclaration(symbol) && !isQualifiedNamespaceNameOnly(symbol)
+	return hasAuthoredProgramDeclaration(s.sourceFile.Locals.Get(name), s.sourceFile)
+}
+
+func hasAuthoredProgramDeclaration(symbol *ast.Symbol, sf *ast.SourceFile) bool {
+	if symbol == nil {
+		return false
+	}
+	for _, decl := range symbol.Declarations() {
+		if !isAuthoredDeclarationNode(decl) {
+			continue
+		}
+		if decl.Kind == ast.KindExportSpecifier || decl.Kind == ast.KindNamespaceExport {
+			continue
+		}
+		if decl.Kind == ast.KindModuleDeclaration {
+			if utils.IsQualifiedNamespaceSegment(decl) {
+				continue
+			}
+			if utils.LexicalBlockOfNamespace(decl) != nil && (sf == nil || ast.GetSourceFileOfNode(decl) == sf) {
+				continue
+			}
+		}
+		return true
+	}
+	return false
 }
 
 // IsGlobalReference is IsGlobalNameReference using the declaration-space
@@ -705,11 +953,15 @@ func hasAuthoredDeclaration(symbol *ast.Symbol) bool {
 		return false
 	}
 	for _, decl := range symbol.Declarations() {
-		if decl.Kind != ast.KindSourceFile && !isJSDocSynthesized(decl) {
+		if isAuthoredDeclarationNode(decl) {
 			return true
 		}
 	}
 	return false
+}
+
+func isAuthoredDeclarationNode(decl *ast.Node) bool {
+	return decl != nil && decl.Kind != ast.KindSourceFile && !isJSDocSynthesized(decl)
 }
 
 // isJSDocSynthesized reports whether the parser produced node from a JSDoc
@@ -804,7 +1056,7 @@ func (s *RefStore) resolveCheckerName(location *ast.Node, name string, meaning a
 		if result == nil {
 			return nil
 		}
-		replacement, next, skipped := s.stepPastBarrier(location, name, meaning, result)
+		replacement, next, skipped := s.stepPastBarrier(location, name, meaning, result, true /*allowCheckerExports*/)
 		if !skipped {
 			return result
 		}

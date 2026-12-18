@@ -6,6 +6,18 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 )
 
+// IsSimpleParameterList reports whether every parameter is a plain identifier
+// with no default, rest or destructuring. Type annotations are erased.
+func IsSimpleParameterList(params []*ast.Node) bool {
+	for _, param := range params {
+		p := param.AsParameterDeclaration()
+		if p.DotDotDotToken != nil || p.Initializer != nil || !ast.IsIdentifier(p.Name()) {
+			return false
+		}
+	}
+	return true
+}
+
 // IsInStrictMode checks whether a node is in strict mode code.
 // Strict mode is active when:
 //   - The file is an ES module

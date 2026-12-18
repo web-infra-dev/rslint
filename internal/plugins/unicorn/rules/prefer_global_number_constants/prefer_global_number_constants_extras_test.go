@@ -27,7 +27,6 @@ func TestPreferGlobalNumberConstantsExtras(t *testing.T) {
 		{Code: "Number.POSITIVE_INFINITY = value;", FileName: "case.js", LanguageOptions: rule.LanguageOptions{SourceType: "module"}, Globals: map[string]any{"window": "readonly", "global": "readonly", "self": "readonly"}},
 		{Code: "({value: Number.NaN} = object);", FileName: "case.js", LanguageOptions: rule.LanguageOptions{SourceType: "module"}, Globals: map[string]any{"window": "readonly", "global": "readonly", "self": "readonly"}},
 		{Code: "const x = Number.NaN;", FileName: "case.js", LanguageOptions: rule.LanguageOptions{SourceType: "module"}, Globals: map[string]any{"window": "readonly", "global": "readonly", "self": "readonly", "Number": "off"}},
-		{Code: "interface NaN {} const x = Number.NaN;", FileName: "case.ts", LanguageOptions: rule.LanguageOptions{SourceType: "module"}, Globals: map[string]any{"window": "readonly", "global": "readonly", "self": "readonly"}},
 		{Code: "delete Number.NaN;", FileName: "case.js", LanguageOptions: rule.LanguageOptions{SourceType: "module"}, Globals: map[string]any{"window": "readonly", "global": "readonly", "self": "readonly"}},
 		{Code: "delete (Number.NaN);", FileName: "case.js", LanguageOptions: rule.LanguageOptions{SourceType: "module"}, Globals: map[string]any{"window": "readonly", "global": "readonly", "self": "readonly"}},
 		{Code: "for (Number.NaN of values) {}", FileName: "case.js", LanguageOptions: rule.LanguageOptions{SourceType: "module"}, Globals: map[string]any{"window": "readonly", "global": "readonly", "self": "readonly"}},
@@ -80,6 +79,7 @@ func TestPreferGlobalNumberConstantsExtras(t *testing.T) {
 		{Code: "interface Number {} const x = Number.NaN;", FileName: "case.ts", LanguageOptions: rule.LanguageOptions{SourceType: "module"}, Globals: map[string]any{"window": "readonly", "global": "readonly", "self": "readonly"}, Output: []string{"interface Number {} const x = NaN;"}, Errors: []rule_tester.InvalidTestCaseError{
 			{MessageId: "prefer-global-number-constants", Message: "Prefer `NaN` over `Number.NaN`.", Line: 1, Column: 31, EndLine: 1, EndColumn: 41, Suggestions: []rule_tester.InvalidTestCaseSuggestion{}},
 		}},
+		{Code: "interface NaN {} const x = Number.NaN;", FileName: "case.ts", Output: []string{"interface NaN {} const x = NaN;"}, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "prefer-global-number-constants"}}},
 		{Code: "const x = (Number as NumberConstructor).NaN;", FileName: "case.ts", LanguageOptions: rule.LanguageOptions{SourceType: "module"}, Globals: map[string]any{"window": "readonly", "global": "readonly", "self": "readonly"}, Output: []string{"const x = NaN;"}, Errors: []rule_tester.InvalidTestCaseError{
 			{MessageId: "prefer-global-number-constants", Message: "Prefer `NaN` over `Number.NaN`.", Line: 1, Column: 11, EndLine: 1, EndColumn: 44, Suggestions: []rule_tester.InvalidTestCaseSuggestion{}},
 		}},
@@ -132,6 +132,17 @@ func TestPreferGlobalNumberConstantsStableReferences(t *testing.T) {
 		{"const N = Number; N.NaN;", "const N = Number; NaN;"},
 		{"let N = Number; N.NaN;", "let N = Number; NaN;"},
 		{"var N = Number; N.NaN;", "var N = Number; NaN;"},
+		{"var N = Number; function read() { return N.NaN; } read();", "var N = Number; function read() { return NaN; } read();"},
+		{"function read() { return N.NaN; } var N = Number; read();", "function read() { return NaN; } var N = Number; read();"},
+		{"var N = Number; function read() { return N.NaN; } [0].map(read);", "var N = Number; function read() { return NaN; } [0].map(read);"},
+		{"function read() { return N.NaN; } var N = Number; [0].map(read);", "function read() { return NaN; } var N = Number; [0].map(read);"},
+		{"const read = () => N.NaN; var N = Number; [0].map(read);", "const read = () => NaN; var N = Number; [0].map(read);"},
+		{"const N = Number; function read() { return N.NaN; } [0].map(read);", "const N = Number; function read() { return NaN; } [0].map(read);"},
+		{"switch (x) { case 0: function read() { return N.NaN; } const N = Number; read(); }", "switch (x) { case 0: function read() { return NaN; } const N = Number; read(); }"},
+		{`function read() { return(N)["NaN"]in obj; } const N = Number; read();`, `function read() { return NaN in obj; } const N = Number; read();`},
+		{`let i = 0; const N = globalThis[(i++, "Number")]; N.NaN;`, `let i = 0; const N = globalThis[(i++, "Number")]; NaN;`},
+		{`const g = globalThis; g.mode = 1; g.Number.NaN;`, `const g = globalThis; g.mode = 1; NaN;`},
+		{`const {...copy} = globalThis; copy.Number = other; Number.NaN;`, `const {...copy} = globalThis; copy.Number = other; NaN;`},
 		{"const N = Number; const M = N; M.NaN;", "const N = Number; const M = N; NaN;"},
 		{"const {Number: N} = globalThis; N.NaN;", "const {Number: N} = globalThis; NaN;"},
 		{"const g = globalThis; const {Number: N} = g; N.NaN;", "const g = globalThis; const {Number: N} = g; NaN;"},
@@ -142,12 +153,73 @@ func TestPreferGlobalNumberConstantsStableReferences(t *testing.T) {
 			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "prefer-global-number-constants", Message: "Prefer `NaN` over `Number.NaN`."}},
 		})
 	}
+	for _, code := range []string{
+		"read(); const N = Number; function read() { return N.NaN; }",
+		"read(); var N = Number; function read() { const M = N; return M.NaN; }",
+		"function read() { return N.NaN; } [0].map(read); var N = Number;",
+		"const read = () => N.NaN; [0].map(read); var N = Number;",
+		"[0].map(read); const N = Number; function read() { return N.NaN; } [0].map(read);",
+		"var N = Number; function read() { return N.NaN; } [0].map(read); export {read};",
+		"switch (x) { case 0: const N = Number; function read() { return N.NaN; } read(); break; default: read(); }",
+		`let count = 0; function read() { return N[(count++, "NaN")]; } const N = Number; read();`,
+		`let count = 0; globalThis[(count++, "Number")].NaN;`,
+		`let key; Number["Na" + (key = "N")];`,
+		`Number[(missing, "NaN")];`,
+		`function read() { return g.Number.NaN; } const g = globalThis; g.Number = {NaN: 42}; read();`,
+		`Object.assign(globalThis, {Number: {NaN: 42}}); Number.NaN;`,
+		`const {...copy} = globalThis; copy.global.Number = {NaN: 42}; Number.NaN;`,
+		`const {...copy} = globalThis; copy[key] = {get n() {this.global.Number = {NaN: 42}}}; void copy.n; Number.NaN;`,
+		`const copy = Object.assign({}, globalThis); Object.defineProperties.bind(null, copy)({n: {set(v) {this.global.Number = v}}}); copy.n = {NaN: 42}; Number.NaN;`,
+		`const box = {g: globalThis}; Object.setPrototypeOf(box, {set n(v) {this.g.Number = v}}); Object.assign(box, {n: {NaN: 42}}); Number.NaN;`,
+		`const g = globalThis; patch(g); g.Number.NaN;`,
+	} {
+		invalid = append(invalid, rule_tester.InvalidTestCase{
+			Code: code, FileName: "case.js", Output: []string{},
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "prefer-global-number-constants", Message: "Prefer `NaN` over `Number.NaN`."}},
+		})
+	}
+	invalid = append(invalid, rule_tester.InvalidTestCase{
+		Code: "const N = Number; with (obj) { N.NaN; }", FileName: "case.js", LanguageOptions: rule.LanguageOptions{SourceType: "script"}, Output: []string{},
+		Errors: []rule_tester.InvalidTestCaseError{{MessageId: "prefer-global-number-constants", Message: "Prefer `NaN` over `Number.NaN`."}},
+	})
 	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &prefer_global_number_constants.PreferGlobalNumberConstantsRule, valid, invalid)
 }
 
+func TestPreferGlobalNumberConstantsScriptBindings(t *testing.T) {
+	var invalid []rule_tester.InvalidTestCase
+	for _, test := range []struct{ code, output string }{
+		{`{ function read() { "use strict"; return g.Number?.NaN; } const g = globalThis; delete Number; read(); }`, ""},
+		{`delete Number; Number.NaN;`, ""},
+		{`var N = Number; N.NaN;`, ""},
+		{`var N = Number; globalThis.N = {NaN: 42}; N.NaN;`, ""},
+		{`let N = Number; N.NaN;`, `let N = Number; NaN;`},
+		{`let n = 0; const box = {run: function run() {if (n++) this.Number = {NaN: 42}; else run()}}; box.run(); Number.NaN;`, ""},
+		{`const box = {run() {this.Number = {NaN: 42}}, start() {const f = this.run; f()}}; box.start(); Number.NaN;`, ""},
+		{`var Number; delete ((Number)); globalThis.Number?.NaN;`, ""},
+		{`function read() { var N = Number; { function N() {} N.NaN = 42; } return N.NaN; }`, ""},
+		{`function read() { { function NaN() {} } return Number.NaN; }`, ""},
+		{`function f(Number) { delete Number; } Number.NaN;`, `function f(Number) { delete Number; } NaN;`},
+		{`delete (0, Number); globalThis.Number?.NaN;`, `delete (0, Number); NaN;`},
+	} {
+		tc := rule_tester.InvalidTestCase{
+			Code: test.code, FileName: "case.js", LanguageOptions: rule.LanguageOptions{SourceType: "script"},
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "prefer-global-number-constants"}},
+		}
+		if test.output != "" {
+			tc.Output = []string{test.output}
+		}
+		invalid = append(invalid, tc)
+	}
+	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &prefer_global_number_constants.PreferGlobalNumberConstantsRule, nil, invalid)
+}
+
 func TestPreferGlobalNumberConstantsArtifactsFollowDemand(t *testing.T) {
-	for _, testCase := range []struct{ source, output string }{{source: "const foo = Number.NaN;", output: "const foo = NaN;"},
-		{source: "const foo = Number.NEGATIVE_INFINITY;", output: "const foo = Number.NEGATIVE_INFINITY;"}} {
+	for _, testCase := range []struct{ source, output string }{
+		{source: "const foo = Number.NaN;", output: "const foo = NaN;"},
+		{source: "function read() { return(N).POSITIVE_INFINITY; } const N = Number; read();", output: "function read() { return Infinity; } const N = Number; read();"},
+		{source: "globalThis.Number = obj; Number.NaN;", output: "globalThis.Number = obj; Number.NaN;"},
+		{source: "const foo = Number.NEGATIVE_INFINITY;", output: "const foo = Number.NEGATIVE_INFINITY;"},
+	} {
 		t.Run(testCase.source, func(t *testing.T) {
 			program, sourceFile, err := rule_tester.NewProgramHelper(fixtures.GetRootDir()).CreateTestProgram(testCase.source, "edit-demand.js", "tsconfig.json")
 			if err != nil {

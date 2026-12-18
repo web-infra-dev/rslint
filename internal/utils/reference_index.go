@@ -81,24 +81,14 @@ func (i *ReferenceIndex) buildNameIndex() {
 		return
 	}
 
-	var walk func(*ast.Node)
-	walk = func(n *ast.Node) {
-		if n == nil {
-			return
-		}
+	var walk ast.Visitor
+	walk = func(n *ast.Node) bool {
 		if n.Kind == ast.KindIdentifier && !IsNonReferenceIdentifier(n) {
-			i.refsByName[n.Text()] = append(i.refsByName[n.Text()], n)
-		} else if n.Kind == ast.KindShorthandPropertyAssignment && IsInDestructuringAssignment(n) {
-			// Keep destructuring shorthand writes indexed even if a future tsgo
-			// traversal skips the child identifier for shorthand nodes.
-			if name := n.AsShorthandPropertyAssignment().Name(); name != nil {
-				i.refsByName[name.Text()] = append(i.refsByName[name.Text()], name)
-			}
+			text := n.Text()
+			i.refsByName[text] = append(i.refsByName[text], n)
 		}
-		n.ForEachChild(func(child *ast.Node) bool {
-			walk(child)
-			return false
-		})
+		n.ForEachChild(walk)
+		return false
 	}
 	walk(i.sourceFile.AsNode())
 }

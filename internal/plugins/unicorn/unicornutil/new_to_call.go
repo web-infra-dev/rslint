@@ -3,15 +3,13 @@ package unicornutil
 import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
-	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
 )
 
-// NewExpressionToCallFixes removes new while preserving comments and the
-// parentheses required when a multiline new expression is returned, thrown, or
-// yielded.
+// NewExpressionToCallFixes removes new while preserving comments, statement
+// boundaries, and the grouping of the surrounding expression.
 // suffix is inserted after the unparenthesized callee before the expression is
 // called, for example ".from".
 func NewExpressionToCallFixes(
@@ -27,8 +25,7 @@ func NewExpressionToCallFixes(
 	}
 
 	expressionRange := utils.TrimNodeTextRange(sourceFile, newExpression.Expression)
-	calleeRange := utils.TrimNodeTextRange(sourceFile, callee)
-	if nodeRange.Pos() >= expressionRange.Pos() || calleeRange.End() > expressionRange.End() {
+	if nodeRange.Pos() >= expressionRange.Pos() || callee.End() > expressionRange.End() {
 		return nil
 	}
 
@@ -36,45 +33,36 @@ func NewExpressionToCallFixes(
 	removeEnd := nodeRange.Pos() + len("new")
 	removeEnd = ecmascript.SkipLeadingWhitespace(source, removeEnd, expressionRange.Pos())
 
-	insertAfterExpression := ""
+	prefix, afterCall := "", ""
 	if newExpression.Arguments == nil {
-		insertAfterExpression = "()"
-	}
-	callEnd := expressionRange.End()
-	if typeArguments := newExpression.TypeArguments; typeArguments != nil && len(typeArguments.Nodes) > 0 {
-		closeAngle := scanner.GetRangeOfTokenAtPosition(sourceFile, typeArguments.End())
-		if closeAngle.Pos() < len(source) && source[closeAngle.Pos()] == '>' {
-			callEnd = closeAngle.End()
-		} else {
-			return nil
-		}
-	}
-	if calleeRange.End() == expressionRange.End() && callEnd == expressionRange.End() {
-		suffix += insertAfterExpression
-		insertAfterExpression = ""
+		// The new expression ends after any type arguments.
+		afterCall = "()"
 	}
 
-	fixes := []rule.RuleFix{
-		rule.RuleFixRemoveRange(core.NewTextRange(nodeRange.Pos(), removeEnd)),
-	}
-	if opening, closing, ok := operandParenthesesRanges(sourceFile, node, nodeRange.Pos(), expressionRange.Pos()); ok {
+	var fixes []rule.RuleFix
+	if IsInUnparenthesizedConstructorCallee(node) {
+		// Keep the call's arguments from binding to the outer new.
+		prefix = "("
+		afterCall += ")"
+	} else if opening, closing, ok := operandParenthesesRanges(sourceFile, node, nodeRange.Pos(), expressionRange.Pos()); ok {
 		fixes = append(fixes, rule.RuleFixReplaceRange(core.NewTextRange(opening, opening), " ("))
-		if closing == callEnd {
-			if calleeRange.End() == expressionRange.End() && callEnd == expressionRange.End() {
-				suffix += ")"
-			} else {
-				insertAfterExpression += ")"
-			}
+		if closing == node.End() {
+			afterCall += ")"
 		} else {
 			fixes = append(fixes, rule.RuleFixReplaceRange(core.NewTextRange(closing, closing), ")"))
 		}
+	} else if NeedsSemicolonBefore(sourceFile, node, source[expressionRange.Pos():expressionRange.End()]) {
+		prefix = ";"
 	}
+	fixes = append(fixes, rule.RuleFixReplaceRange(core.NewTextRange(nodeRange.Pos(), removeEnd), prefix))
 
-	if suffix != "" {
-		fixes = append(fixes, rule.RuleFixReplaceRange(core.NewTextRange(calleeRange.End(), calleeRange.End()), suffix))
+	if callee.End() == node.End() {
+		afterCall = suffix + afterCall
+	} else if suffix != "" {
+		fixes = append(fixes, rule.RuleFixInsertAfter(callee, suffix))
 	}
-	if insertAfterExpression != "" {
-		fixes = append(fixes, rule.RuleFixReplaceRange(core.NewTextRange(callEnd, callEnd), insertAfterExpression))
+	if afterCall != "" {
+		fixes = append(fixes, rule.RuleFixInsertAfter(node, afterCall))
 	}
 	return fixes
 }

@@ -8,6 +8,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/referencetracker"
 	"github.com/web-infra-dev/rslint/internal/utils/regexputil"
 	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
@@ -196,11 +197,14 @@ var RequireUnicodeRegexpRule = rule.Rule{
 				})
 			},
 		}
-		if !sourceMayUseRegexpConstructor(ctx) {
+		if !referencetracker.SourceMayUseGlobal(ctx, "RegExp") {
 			return listeners
 		}
 
-		callTracker := newRegexpCallTracker(ctx)
+		regExpCalls := referencetracker.GlobalCallCounts(ctx, "RegExp")
+		if len(regExpCalls) == 0 {
+			return listeners
+		}
 		var evaluator *staticeval.StaticStringEvaluator
 		getEvaluator := func() *staticeval.StaticStringEvaluator {
 			if evaluator == nil {
@@ -209,15 +213,13 @@ var RequireUnicodeRegexpRule = rule.Rule{
 			return evaluator
 		}
 
-		checkCall := func(node *ast.Node, argsList *ast.NodeList) {
-			if !callTracker.isCall(node) {
+		checkCall := func(node *ast.Node) {
+			count := regExpCalls[node]
+			if count == 0 {
 				return
 			}
 
-			var args []*ast.Node
-			if argsList != nil {
-				args = argsList.Nodes
-			}
+			args := node.Arguments()
 
 			var patternNode, flagsNode *ast.Node
 			if len(args) > 0 {
@@ -246,30 +248,26 @@ var RequireUnicodeRegexpRule = rule.Rule{
 				return
 			}
 
-			ctx.ReportNodeWithDeferredSuggestions(node, requireMessage(requireFlag), func() []rule.RuleSuggestion {
-				patternValue, patternOk := getEvaluator().EvalToString(patternNode)
-				if !patternOk {
-					return nil
-				}
-				if !isValidWithUnicodeFlag(ctx.LanguageOptions.EffectiveECMAVersion(), patternValue, requireFlag) {
-					return nil
-				}
-				fix, ok := buildCallFix(ctx, node, flagsNode, flagsValue, requireFlag)
-				if !ok {
-					return nil
-				}
-				return []rule.RuleSuggestion{{Message: addMessage(requireFlag), FixesArr: []rule.RuleFix{fix}}}
-			})
+			for range count {
+				ctx.ReportNodeWithDeferredSuggestions(node, requireMessage(requireFlag), func() []rule.RuleSuggestion {
+					patternValue, patternOk := getEvaluator().EvalToString(patternNode)
+					if !patternOk {
+						return nil
+					}
+					if !isValidWithUnicodeFlag(ctx.LanguageOptions.EffectiveECMAVersion(), patternValue, requireFlag) {
+						return nil
+					}
+					fix, ok := buildCallFix(ctx, node, flagsNode, flagsValue, requireFlag)
+					if !ok {
+						return nil
+					}
+					return []rule.RuleSuggestion{{Message: addMessage(requireFlag), FixesArr: []rule.RuleFix{fix}}}
+				})
+			}
 		}
 
-		listeners[ast.KindCallExpression] = func(node *ast.Node) {
-			call := node.AsCallExpression()
-			checkCall(node, call.Arguments)
-		}
-		listeners[ast.KindNewExpression] = func(node *ast.Node) {
-			newExpr := node.AsNewExpression()
-			checkCall(node, newExpr.Arguments)
-		}
+		listeners[ast.KindCallExpression] = checkCall
+		listeners[ast.KindNewExpression] = checkCall
 		return listeners
 	},
 }

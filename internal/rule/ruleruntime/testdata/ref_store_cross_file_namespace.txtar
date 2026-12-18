@@ -41,3 +41,22 @@ namespace Options {
     return x;
   }
 }
+-- block-nested-namespace/tsconfig.json --
+{
+  "compilerOptions": {
+    "target": "esnext",
+    "moduleDetection": "legacy",
+    "lib": ["esnext"],
+    "types": []
+  },
+  "files": ["other.d.ts", "input.ts"]
+}
+-- block-nested-namespace/other.d.ts --
+declare namespace Options {
+  const Flag: boolean;
+}
+-- block-nested-namespace/input.ts --
+namespace Options {
+  { namespace Flag { export const x = 1; } }
+  while (Flag) {}
+}

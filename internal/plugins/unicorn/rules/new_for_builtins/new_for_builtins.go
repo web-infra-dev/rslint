@@ -1,6 +1,7 @@
 package new_for_builtins
 
 import (
+	"cmp"
 	"fmt"
 	"slices"
 	"strings"
@@ -11,9 +12,14 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/unicornutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/referencetracker"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval/rulectx"
 )
 
 const (
+	// An unresolved property write on a global object may affect any builtin.
+	allBuiltins                  = "*"
 	messageIDEnforce             = "enforce"
 	messageIDDisallow            = "disallow"
 	messageIDDisallowCallOrNew   = "disallowCallOrNew"
@@ -28,158 +34,217 @@ var NewForBuiltinsRule = rule.Rule{
 	Name:   "unicorn/new-for-builtins",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !sourceHasPotentialReference(ctx.SourceFile) {
+		if !sourceMayUseBuiltin(ctx.SourceFile) {
 			return nil
 		}
 
-		state := newRuleState(ctx)
-		collectNamedLocalRoot := state.collectNamedLocalRoot
+		matches, writes := collectBuiltinCalls(ctx)
+		if len(matches) == 0 {
+			return nil
+		}
 
 		return rule.RuleListeners{
-			ast.KindCallExpression:                 state.collectCallExpression,
-			ast.KindNewExpression:                  state.collectNewExpression,
-			ast.KindVariableDeclaration:            state.collectAliasDeclaration,
-			ast.KindClassExpression:                collectNamedLocalRoot,
-			ast.KindClassDeclaration:               collectNamedLocalRoot,
-			ast.KindFunctionExpression:             collectNamedLocalRoot,
-			ast.KindFunctionDeclaration:            collectNamedLocalRoot,
-			ast.KindEnumDeclaration:                collectNamedLocalRoot,
-			ast.KindModuleDeclaration:              collectNamedLocalRoot,
-			rule.ListenerOnExit(ast.KindEndOfFile): state.finish,
+			rule.ListenerOnExit(ast.KindEndOfFile): func(*ast.Node) {
+				reporter := builtinReporter{ctx: ctx, writes: writes}
+				for _, match := range matches {
+					reporter.report(match)
+				}
+			},
 		}
 	},
 }
 
-var enforceNewBuiltins = map[string]bool{
-	"Object":                   true,
-	"Array":                    true,
-	"ArrayBuffer":              true,
-	"DataView":                 true,
-	"Date":                     true,
-	"Function":                 true,
-	"Map":                      true,
-	"WeakMap":                  true,
-	"Set":                      true,
-	"WeakSet":                  true,
-	"Promise":                  true,
-	"RegExp":                   true,
-	"SharedArrayBuffer":        true,
-	"Proxy":                    true,
-	"WeakRef":                  true,
-	"FinalizationRegistry":     true,
-	"DisposableStack":          true,
-	"AsyncDisposableStack":     true,
-	"Error":                    true,
-	"AggregateError":           true,
-	"EvalError":                true,
-	"RangeError":               true,
-	"ReferenceError":           true,
-	"SuppressedError":          true,
-	"SyntaxError":              true,
-	"TypeError":                true,
-	"URIError":                 true,
-	"Float16Array":             true,
-	"Float32Array":             true,
-	"Float64Array":             true,
-	"Int8Array":                true,
-	"Int16Array":               true,
-	"Int32Array":               true,
-	"BigInt64Array":            true,
-	"BigUint64Array":           true,
-	"Uint8Array":               true,
-	"Uint16Array":              true,
-	"Uint32Array":              true,
-	"Uint8ClampedArray":        true,
-	"Intl.Collator":            true,
-	"Intl.DateTimeFormat":      true,
-	"Intl.DisplayNames":        true,
-	"Intl.DurationFormat":      true,
-	"Intl.ListFormat":          true,
-	"Intl.Locale":              true,
-	"Intl.NumberFormat":        true,
-	"Intl.PluralRules":         true,
-	"Intl.RelativeTimeFormat":  true,
-	"Intl.Segmenter":           true,
-	"Temporal.Duration":        true,
-	"Temporal.Instant":         true,
-	"Temporal.PlainDate":       true,
-	"Temporal.PlainDateTime":   true,
-	"Temporal.PlainMonthDay":   true,
-	"Temporal.PlainTime":       true,
-	"Temporal.PlainYearMonth":  true,
-	"Temporal.ZonedDateTime":   true,
-	"WebAssembly.Module":       true,
-	"WebAssembly.Instance":     true,
-	"WebAssembly.Memory":       true,
-	"WebAssembly.Table":        true,
-	"WebAssembly.Global":       true,
-	"WebAssembly.Tag":          true,
-	"WebAssembly.Exception":    true,
-	"WebAssembly.CompileError": true,
-	"WebAssembly.LinkError":    true,
-	"WebAssembly.RuntimeError": true,
+var enforceNewBuiltins = []string{
+	"Object",
+	"Array",
+	"ArrayBuffer",
+	"DataView",
+	"Date",
+	"Function",
+	"Map",
+	"WeakMap",
+	"Set",
+	"WeakSet",
+	"Promise",
+	"RegExp",
+	"SharedArrayBuffer",
+	"Proxy",
+	"WeakRef",
+	"FinalizationRegistry",
+	"DisposableStack",
+	"AsyncDisposableStack",
+	// builtin-errors.js order
+	"Error",
+	"EvalError",
+	"RangeError",
+	"ReferenceError",
+	"SyntaxError",
+	"TypeError",
+	"URIError",
+	"AggregateError",
+	"SuppressedError",
+	// Intl.*
+	"Intl.Collator",
+	"Intl.DateTimeFormat",
+	"Intl.DisplayNames",
+	"Intl.DurationFormat",
+	"Intl.ListFormat",
+	"Intl.Locale",
+	"Intl.NumberFormat",
+	"Intl.PluralRules",
+	"Intl.RelativeTimeFormat",
+	"Intl.Segmenter",
+	// Temporal.*
+	"Temporal.Duration",
+	"Temporal.Instant",
+	"Temporal.PlainDate",
+	"Temporal.PlainDateTime",
+	"Temporal.PlainMonthDay",
+	"Temporal.PlainTime",
+	"Temporal.PlainYearMonth",
+	"Temporal.ZonedDateTime",
+	// WebAssembly.*
+	"WebAssembly.Module",
+	"WebAssembly.Instance",
+	"WebAssembly.Memory",
+	"WebAssembly.Table",
+	"WebAssembly.Global",
+	"WebAssembly.Tag",
+	"WebAssembly.Exception",
+	"WebAssembly.CompileError",
+	"WebAssembly.LinkError",
+	"WebAssembly.RuntimeError",
+	// typed-array.js order
+	"Int8Array",
+	"Uint8Array",
+	"Uint8ClampedArray",
+	"Int16Array",
+	"Uint16Array",
+	"Int32Array",
+	"Uint32Array",
+	"Float16Array",
+	"Float32Array",
+	"Float64Array",
+	"BigInt64Array",
+	"BigUint64Array",
 }
 
-var disallowNewBuiltins = map[string]bool{
-	"BigInt":  true,
-	"Boolean": true,
-	"Number":  true,
-	"String":  true,
-	"Symbol":  true,
+var disallowNewBuiltins = []string{
+	"BigInt",
+	"Boolean",
+	"Number",
+	"String",
+	"Symbol",
 }
 
-var disallowCallOrNewBuiltins = map[string]bool{
-	"Temporal.Now":      true,
-	"WebAssembly":       true,
-	"WebAssembly.JSTag": true,
+var disallowCallOrNewBuiltins = []string{
+	"Temporal.Now",
+	"WebAssembly",
+	"WebAssembly.JSTag",
 }
 
-var globalObjectNames = map[string]bool{
-	"globalThis": true,
-	"global":     true,
-	"self":       true,
-	"window":     true,
+type builtinSpec struct {
+	name      string
+	parts     []string
+	call      bool
+	construct bool
+	kind      builtinCallKind
+	groupRank uint8
+	specOrder uint16
 }
 
-// potentialReferenceRoots is the cheap listener-side gate. Only these global
-// roots, plus names registered in aliasesByID, can ever produce a watched
-// builtin path.
-var potentialReferenceRoots = func() map[string]bool {
-	roots := make(map[string]bool)
-	add := func(names map[string]bool) {
-		for name := range names {
-			root, _, _ := strings.Cut(name, ".")
-			roots[root] = true
-		}
+type builtinCallKind uint8
+
+const (
+	builtinCallEnforceNew builtinCallKind = iota
+	builtinCallDisallowNew
+	builtinCallDisallowCallOrNew
+)
+
+type builtinCallMatch struct {
+	node       *ast.Node
+	name       string
+	kind       builtinCallKind
+	groupRank  uint8
+	sourceRank uint8
+	specOrder  uint16
+}
+
+func compareBuiltinCallMatch(a, b builtinCallMatch) int {
+	if c := cmp.Compare(a.node.Pos(), b.node.Pos()); c != 0 {
+		return c
 	}
-	add(enforceNewBuiltins)
-	add(disallowNewBuiltins)
-	add(disallowCallOrNewBuiltins)
-	add(globalObjectNames)
-	return roots
-}()
+	if c := cmp.Compare(a.groupRank, b.groupRank); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(a.sourceRank, b.sourceRank); c != 0 {
+		return c
+	}
+	return cmp.Compare(a.specOrder, b.specOrder)
+}
 
-// watchedNamespaces lets member calls reject non-constructor paths before
-// joining them into a lookup key.
-var watchedNamespaces = func() map[string]bool {
-	namespaces := make(map[string]bool)
-	add := func(names map[string]bool) {
-		for name := range names {
-			for index := strings.LastIndexByte(name, '.'); index >= 0; index = strings.LastIndexByte(name[:index], '.') {
-				namespaces[name[:index]] = true
+var (
+	builtinSpecsByRoot = func() map[string][]builtinSpec {
+		byRoot := make(map[string][]builtinSpec)
+		add := func(names []string, call bool, construct bool, kind builtinCallKind, groupRank uint8) {
+			// Upstream ReferenceTracker iterates direct roots in Object.keys
+			// order and each root's references in source order, so members
+			// sharing a root (Intl.*, Temporal.*, WebAssembly.*) share one
+			// rootOrder and keep source arrival order during the stable sort.
+			firstRootOrder := make(map[string]uint16, len(names))
+			for i, name := range names {
+				parts := strings.Split(name, ".")
+				rootOrder, ok := firstRootOrder[parts[0]]
+				if !ok {
+					rootOrder = uint16(i)
+					firstRootOrder[parts[0]] = rootOrder
+				}
+				byRoot[parts[0]] = append(byRoot[parts[0]], builtinSpec{
+					name:      name,
+					parts:     parts,
+					call:      call,
+					construct: construct,
+					kind:      kind,
+					groupRank: groupRank,
+					specOrder: rootOrder,
+				})
 			}
 		}
-	}
-	add(enforceNewBuiltins)
-	add(disallowNewBuiltins)
-	add(disallowCallOrNewBuiltins)
-	return namespaces
-}()
+		// Match upstream eslint-plugin-unicorn's four GlobalReferenceTracker passes:
+		// 0: disallowNew (construct), 1: enforceNew (call), 2: disallowCallOrNew (call/construct).
+		add(disallowNewBuiltins, false, true, builtinCallDisallowNew, 0)
+		add(enforceNewBuiltins, true, false, builtinCallEnforceNew, 1)
+		add(disallowCallOrNewBuiltins, true, true, builtinCallDisallowCallOrNew, 2)
+		return byRoot
+	}()
 
-// Descriptions are immutable and depend only on the builtin name. Keep the
-// per-diagnostic Data map independent, but avoid repeating fmt work for every
-// matching call in large/generated files.
-var (
+	sortedBuiltinRoots = func() []string {
+		roots := make([]string, 0, len(builtinSpecsByRoot))
+		for root := range builtinSpecsByRoot {
+			roots = append(roots, root)
+		}
+		slices.Sort(roots)
+		return roots
+	}()
+
+	builtinRootSet = func() map[string]bool {
+		roots := make(map[string]bool, len(preloadBuiltinNames))
+		for _, root := range preloadBuiltinNames {
+			roots[root] = true
+		}
+		return roots
+	}()
+
+	preloadBuiltinNames = func() []string {
+		names := make([]string, 0, len(sortedBuiltinRoots)+len(referencetracker.GlobalObjectNames))
+		names = append(names, sortedBuiltinRoots...)
+		names = append(names, referencetracker.GlobalObjectNames[:]...)
+		return names
+	}()
+
+	// Descriptions are immutable and depend only on the builtin name. Keep the
+	// per-diagnostic Data map independent, but avoid repeating fmt work for every
+	// matching call in large/generated files.
 	enforceMessageDescriptions = buildMessageDescriptions(enforceNewBuiltins, func(name string) string {
 		return fmt.Sprintf("Use `new %s()` instead of `%s()`.", name, name)
 	})
@@ -191,917 +256,329 @@ var (
 	})
 )
 
-type ruleState struct {
-	ctx               rule.RuleContext
-	aliases           map[*ast.Node]aliasInfo
-	aliasesByID       map[string][]aliasInfo
-	aliasesBySymbol   map[*ast.Symbol]aliasInfo
-	collectingAliases bool
-
-	// Alias declarations and possibly aliased calls are collected by the
-	// linter's existing traversal, then resolved in source order at EOF.
-	aliasDeclarations         []*ast.Node
-	pendingExpressions        []*ast.Node
-	deferRemainingExpressions bool
-	deferredAliasNames        map[string]bool
-
-	// localRootNames is a cheap file-wide "may be shadowed" gate. Exact
-	// binding identity still comes from ctx.Refs at the call site.
-	localRootNames map[string]bool
-	localSymbols   map[*ast.Symbol]bool
-}
-
-type aliasInfo struct {
-	binding *ast.Node
-	scope   *ast.Node
-	path    []string
-	name    string
-}
-
-type reference struct {
-	name string
-}
-
-type referenceSource uint8
-
-const (
-	referenceSourceBareGlobal referenceSource = iota
-	referenceSourceGlobalObject
-	referenceSourceAlias
-)
-
-type globalReference struct {
-	path   []string
-	source referenceSource
-}
-
-func newRuleState(ctx rule.RuleContext) *ruleState {
-	state := &ruleState{
-		ctx:               ctx,
-		collectingAliases: true,
+func sourceMayUseBuiltin(sourceFile *ast.SourceFile) bool {
+	if sourceFile == nil || sourceFile.AsNode().Kind != ast.KindSourceFile {
+		return true
 	}
-	state.collectLocalRootNames()
-	return state
+	// Only an identifier can be the root of a reference followed by this rule.
+	// Walk the AST directly with early exit instead of scanning 50+ builtin
+	// names against the raw source text or building SourceFile's identifier set.
+	var visit func(*ast.Node) bool
+	visit = func(node *ast.Node) bool {
+		if node.Kind == ast.KindIdentifier && builtinRootSet[node.Text()] {
+			return true
+		}
+		return node.ForEachChild(visit)
+	}
+	return visit(sourceFile.AsNode())
 }
 
-func (state *ruleState) collectLocalRootNames() {
-	if state.ctx.SourceFile == nil {
-		return
+func collectBuiltinCalls(ctx rule.RuleContext) ([]builtinCallMatch, map[string]bool) {
+	var matches []builtinCallMatch
+	walkBuiltinReferences(referencetracker.NewForReports(ctx), func(match builtinCallMatch) {
+		matches = append(matches, match)
+	})
+	if !slices.IsSortedFunc(matches, compareBuiltinCallMatch) {
+		slices.SortStableFunc(matches, compareBuiltinCallMatch)
 	}
-	// The binder links lexical containers in declaration order. Walking their
-	// symbol-table names is much cheaper than walking every AST node.
-	collect := func(symbols ast.SymbolTable) {
-		for name := range symbols.Keys() {
-			if potentialReferenceRoots[name] {
-				if state.localRootNames == nil {
-					state.localRootNames = map[string]bool{}
+	if len(matches) == 0 || !ctx.WantsEdits() {
+		return matches, nil
+	}
+	return matches, collectBuiltinWrites(ctx, matches)
+}
+
+// Edits depend on the builtins they use, including implicit conversions.
+func collectBuiltinWrites(ctx rule.RuleContext, matches []builtinCallMatch) map[string]bool {
+	writes := make(map[string]bool)
+	global := &referencetracker.Trace{Write: func() { writes[allBuiltins] = true }}
+	watch := func(root string) {
+		if global.Properties[root] == nil {
+			for _, spec := range builtinSpecsByRoot[root] {
+				spec.trace(global, writes)
+			}
+		}
+	}
+	for _, match := range matches {
+		root, _, _ := strings.Cut(match.name, ".")
+		watch(root)
+	}
+	if date := global.Properties["Date"]; date != nil {
+		// String(new Date()) invokes Date.prototype[Symbol.toPrimitive]
+		// and its ordinary string conversion. Symbol keys, like other
+		// unknown keys, invalidate the whole prototype.
+		watch("String")
+		method := &referencetracker.Trace{Write: date.Write}
+		date.Properties = map[string]*referencetracker.Trace{
+			"prototype": {Write: date.Write, Properties: map[string]*referencetracker.Trace{
+				"toString": method, "valueOf": method,
+			}},
+		}
+	}
+	referencetracker.New(ctx).TrackGlobalWrites(global)
+	return writes
+}
+
+// Direct references, global properties and aliases share one trace per path.
+func (spec builtinSpec) trace(current *referencetracker.Trace, writes map[string]bool) *referencetracker.Trace {
+	for i, part := range spec.parts {
+		if current.Properties == nil {
+			current.Properties = make(map[string]*referencetracker.Trace)
+		}
+		next := current.Properties[part]
+		if next == nil {
+			next = &referencetracker.Trace{}
+			current.Properties[part] = next
+			if writes != nil {
+				name := strings.Join(spec.parts[:i+1], ".")
+				next.Write = func() { writes[name] = true }
+			}
+		}
+		current = next
+	}
+	return current
+}
+
+func walkBuiltinReferences(tracker *referencetracker.Tracker, visit func(builtinCallMatch)) {
+	tracker.PreloadGlobals(preloadBuiltinNames...)
+
+	var activeGlobalObjects [len(referencetracker.GlobalObjectNames)]bool
+	hasGlobalObject := false
+	for i, name := range referencetracker.GlobalObjectNames {
+		if tracker.HasGlobalObjectCandidate(name, builtinRootSet) {
+			activeGlobalObjects[i] = true
+			hasGlobalObject = true
+		}
+	}
+
+	var currentSourceRank uint8
+	recordMatch := func(spec builtinSpec) func(*ast.Node) {
+		return func(node *ast.Node) {
+			order := spec.specOrder
+			if currentSourceRank > 0 {
+				// Global-object references keep source arrival order within each
+				// global object, matching upstream GlobalReferenceTracker.
+				order = 0
+			}
+			visit(builtinCallMatch{
+				node:       node,
+				name:       spec.name,
+				kind:       spec.kind,
+				groupRank:  spec.groupRank,
+				sourceRank: currentSourceRank,
+				specOrder:  order,
+			})
+		}
+	}
+
+	globalObject := &referencetracker.Trace{}
+	addRoot := func(root string) {
+		for _, spec := range builtinSpecsByRoot[root] {
+			current := spec.trace(globalObject, nil)
+			record := recordMatch(spec)
+			if spec.call {
+				current.Call = record
+				if spec.kind == builtinCallEnforceNew {
+					current.IgnoreCall = ignoreEnforceNewCall
+					if spec.name == "Object" {
+						current.IgnoreCall = func(node *ast.Node) bool {
+							return ignoreEnforceNewCall(node) || isStrictObjectComparison(node)
+						}
+					}
 				}
-				state.localRootNames[name] = true
+			}
+			if spec.construct {
+				current.Construct = record
 			}
 		}
 	}
-	for container := state.ctx.SourceFile.AsNode(); container != nil; {
-		collect(container.Locals())
-		if symbol := container.Symbol(); symbol != nil {
-			collect(symbol.Exports())
+
+	var activeDirectRoots []string
+	for _, root := range sortedBuiltinRoots {
+		hasDirect := tracker.HasGlobalReferenceCandidates(root)
+		if hasDirect {
+			activeDirectRoots = append(activeDirectRoots, root)
 		}
-		if name := container.Name(); name != nil && name.Kind == ast.KindIdentifier &&
-			potentialReferenceRoots[name.Text()] {
-			if state.localRootNames == nil {
-				state.localRootNames = map[string]bool{}
+		if hasGlobalObject || hasDirect {
+			addRoot(root)
+		}
+	}
+	for _, root := range activeDirectRoots {
+		tracker.TrackGlobal(root, globalObject.Properties[root])
+	}
+	if hasGlobalObject {
+		for i, name := range referencetracker.GlobalObjectNames {
+			if activeGlobalObjects[i] {
+				currentSourceRank = uint8(i + 1)
+				tracker.TrackGlobal(name, globalObject)
 			}
-			state.localRootNames[name.Text()] = true
 		}
-		data := container.LocalsContainerData()
-		if data == nil {
-			break
-		}
-		container = data.NextContainer
 	}
 }
 
-func (state *ruleState) collectCallExpression(node *ast.Node) {
-	call := node.AsCallExpression()
-	if call == nil {
-		return
-	}
-	if state.deferRemainingExpressions {
-		if state.shouldQueueExpression(call.Expression) {
-			state.pendingExpressions = append(state.pendingExpressions, node)
-		}
-		return
-	}
-	if state.shouldDeferExpression(call.Expression) {
-		state.deferRemainingExpressions = true
-		state.pendingExpressions = append(state.pendingExpressions, node)
-		return
-	}
-	state.checkCallExpression(node)
+type builtinReporter struct {
+	ctx          rule.RuleContext
+	stable       map[*ast.Node]string
+	writes       map[string]bool
+	regExpValues *staticeval.StaticStringEvaluator
 }
 
-func (state *ruleState) collectNewExpression(node *ast.Node) {
-	newExpression := node.AsNewExpression()
-	if newExpression == nil {
-		return
-	}
-	if state.deferRemainingExpressions {
-		if state.shouldQueueExpression(newExpression.Expression) {
-			state.pendingExpressions = append(state.pendingExpressions, node)
-		}
-		return
-	}
-	if state.shouldDeferExpression(newExpression.Expression) {
-		state.deferRemainingExpressions = true
-		state.pendingExpressions = append(state.pendingExpressions, node)
-		return
-	}
-	state.checkNewExpression(node)
-}
-
-func (state *ruleState) shouldDeferExpression(node *ast.Node) bool {
-	root := expressionRootIdentifier(node)
-	if root == nil {
+// Diagnostics follow possible aliases. Only look for definite callees when
+// the consumer requests an edit, sharing one replacement walk per file.
+func (r *builtinReporter) canReplace(node *ast.Node, name string) bool {
+	root, _, _ := strings.Cut(name, ".")
+	if r.writes[allBuiltins] || r.writes[root] || r.writes[name] {
 		return false
 	}
-	name := root.AsIdentifier().Text
-	// A known global root with no local declaration cannot become an alias or
-	// shadow, so keep its original immediate reporting order. Everything else
-	// waits until alias collection is complete.
-	if potentialReferenceRoots[name] {
-		return state.ctx.Refs == nil || state.localRootNames[name]
+	if r.stable == nil {
+		r.stable = make(map[*ast.Node]string)
+		tracker := referencetracker.NewForReplacement(r.ctx)
+		walkBuiltinReferences(tracker, func(match builtinCallMatch) {
+			if match.name == "Date" && !tracker.CanReplaceRead(match.node.Expression(), "Date", "String") {
+				return
+			}
+			r.stable[match.node] = match.name
+		})
 	}
-	if state.ctx.Refs == nil {
+	if r.stable[node] != name {
+		return false
+	}
+	if name == "RegExp" {
+		return r.canConstructRegExp(node.Arguments())
+	}
+	return name != "Date" || !r.writes["String"]
+}
+
+// RegExp(pattern, undefined) can return pattern itself, preserving lastIndex.
+// Construction always creates a new object. A primitive pattern or defined
+// flags rule out the identity-preserving path.
+func (r *builtinReporter) canConstructRegExp(args []*ast.Node) bool {
+	if len(args) == 0 {
 		return true
 	}
-	if !symbolMayDeclareAlias(state.ctx.Refs.Resolve(root)) {
+	if ast.IsSpreadElement(args[0]) {
 		return false
 	}
-	state.markDeferredAliasName(name)
-	return true
-}
-
-func (state *ruleState) markDeferredAliasName(name string) {
-	if state.deferredAliasNames == nil {
-		state.deferredAliasNames = map[string]bool{}
+	// These expressions produce defined primitives even with dynamic inputs.
+	definedPrimitive := func(arg *ast.Node) bool {
+		arg = utils.SkipAssertionsAndParens(arg)
+		return utils.IsStringLiteralOrTemplate(arg) || utils.IsPlusBinaryExpression(arg) || arg.Kind == ast.KindTypeOfExpression
 	}
-	state.deferredAliasNames[name] = true
-}
-
-// Once one expression must wait for alias collection, later diagnostics must
-// wait as well to preserve source order. Calls that cannot be a watched direct
-// path or a reference to an alias can still be discarded immediately.
-func (state *ruleState) shouldQueueExpression(node *ast.Node) bool {
-	root := expressionRootIdentifier(node)
-	if root == nil {
-		return false
-	}
-	name := root.AsIdentifier().Text
-	if !potentialReferenceRoots[name] {
-		if state.deferredAliasNames[name] {
-			return true
-		}
-		if state.ctx.Refs == nil {
-			return true
-		}
-		return symbolMayDeclareAlias(state.ctx.Refs.Resolve(root))
-	}
-	if state.localRootNames[name] {
+	if definedPrimitive(args[0]) || len(args) > 1 && definedPrimitive(args[1]) {
 		return true
 	}
-
-	node = utils.SkipAssertionsAndParens(node)
-	if node == nil {
-		return false
+	if r.regExpValues == nil {
+		r.regExpValues = rulectx.ForPrimitiveConstants(r.ctx)
 	}
-	if node.Kind == ast.KindIdentifier {
-		return isWatchedBuiltin(name)
-	}
-	return globalObjectNames[name] || watchedNamespaces[name]
-}
-
-func symbolMayDeclareAlias(symbol *ast.Symbol) bool {
-	if symbol == nil {
-		return false
-	}
-	for _, declaration := range symbol.Declarations() {
-		variableDeclaration := declaration
-		if variableDeclaration.Kind != ast.KindVariableDeclaration {
-			variableDeclaration = ast.FindAncestorKind(variableDeclaration, ast.KindVariableDeclaration)
-		}
-		if variableDeclaration == nil {
-			continue
-		}
-		variable := variableDeclaration.AsVariableDeclaration()
-		if variable == nil || variable.Name() == nil || variable.Initializer == nil {
-			continue
-		}
-		name := variable.Name()
-		if (name.Kind == ast.KindIdentifier || name.Kind == ast.KindObjectBindingPattern) &&
-			expressionRootIdentifier(variable.Initializer) != nil {
+	if len(args) > 1 && !ast.IsSpreadElement(args[1]) {
+		if flags, known := r.regExpValues.EvalValue(args[1]); known && flags != staticeval.StaticUndefinedValue() {
 			return true
 		}
 	}
-	return false
+	pattern, known := r.regExpValues.EvalValue(args[0])
+	return known && staticeval.IsPrimitiveStaticValue(pattern)
 }
 
-func (state *ruleState) checkCallExpression(node *ast.Node) {
+func (r *builtinReporter) report(match builtinCallMatch) {
+	switch match.kind {
+	case builtinCallEnforceNew:
+		r.reportEnforceNew(match.node, match.name)
+	case builtinCallDisallowNew:
+		r.reportDisallowNew(match.node, match.name)
+	case builtinCallDisallowCallOrNew:
+		r.ctx.ReportRange(trimmedNodeRange(r.ctx.SourceFile, match.node), messageDisallowCallOrNew(match.name))
+	}
+}
+
+// A new expression cannot be optional. Exclude these calls before collecting
+// matches so aliases leading only to ignored calls can share a walk.
+func ignoreEnforceNewCall(node *ast.Node) bool {
 	call := node.AsCallExpression()
-	if call == nil {
+	return call.QuestionDotToken != nil || unicornutil.HasOptionalChainElement(call.Expression)
+}
+
+func (r *builtinReporter) reportEnforceNew(node *ast.Node, name string) {
+	if name == "Date" {
+		r.reportDateCall(node, node.AsCallExpression())
 		return
 	}
 
-	ref, ok := state.referenceFromExpression(call.Expression)
-	if !ok {
-		return
-	}
-
-	if disallowCallOrNewBuiltins[ref.name] {
-		state.ctx.ReportRange(trimmedNodeRange(state.ctx.SourceFile, node), messageDisallowCallOrNew(ref.name))
-		return
-	}
-
-	if !enforceNewBuiltins[ref.name] {
-		return
-	}
-
-	// An optional chain (`Array?.()` or `Intl?.DateTimeFormat()`) can't be
-	// rewritten to a `new` expression, which cannot itself be optional.
-	if call.QuestionDotToken != nil || unicornutil.HasOptionalChainElement(call.Expression) {
-		return
-	}
-
-	if ref.name == "Object" && isStrictObjectComparison(node) {
-		return
-	}
-
-	if ref.name == "Date" {
-		state.reportDateCall(node, call)
-		return
-	}
-
-	nodeRange := trimmedNodeRange(state.ctx.SourceFile, node)
-	state.ctx.ReportRangeWithDeferredFixes(nodeRange, messageEnforce(ref.name), func() []rule.RuleFix {
-		return []rule.RuleFix{state.enforceNewFix(nodeRange)}
+	nodeRange := trimmedNodeRange(r.ctx.SourceFile, node)
+	r.ctx.ReportRangeWithDeferredFixes(nodeRange, messageEnforce(name), func() []rule.RuleFix {
+		if !r.canReplace(node, name) {
+			return nil
+		}
+		return []rule.RuleFix{enforceNewFix(r.ctx.SourceFile, nodeRange)}
 	})
 }
 
-func (state *ruleState) checkNewExpression(node *ast.Node) {
+func (r *builtinReporter) reportDisallowNew(node *ast.Node, name string) {
 	newExpression := node.AsNewExpression()
 	if newExpression == nil {
 		return
 	}
 
-	ref, ok := state.referenceFromExpression(newExpression.Expression)
-	if !ok {
+	message := messageDisallow(name)
+	nodeRange := trimmedNodeRange(r.ctx.SourceFile, node)
+	if name == "String" || name == "Boolean" || name == "Number" {
+		r.ctx.ReportRange(nodeRange, message)
 		return
 	}
 
-	if disallowCallOrNewBuiltins[ref.name] {
-		state.ctx.ReportRange(trimmedNodeRange(state.ctx.SourceFile, node), messageDisallowCallOrNew(ref.name))
-		return
-	}
-
-	if !disallowNewBuiltins[ref.name] {
-		return
-	}
-
-	message := messageDisallow(ref.name)
-	nodeRange := trimmedNodeRange(state.ctx.SourceFile, node)
-	if ref.name == "String" || ref.name == "Boolean" || ref.name == "Number" {
-		state.ctx.ReportRange(nodeRange, message)
-		return
-	}
-
-	state.ctx.ReportRangeWithDeferredFixes(nodeRange, message, func() []rule.RuleFix {
-		return state.newToCallFixes(node, nodeRange, newExpression)
+	r.ctx.ReportRangeWithDeferredFixes(nodeRange, message, func() []rule.RuleFix {
+		if !r.canReplace(node, name) {
+			return nil
+		}
+		return unicornutil.NewExpressionToCallFixes(
+			r.ctx.SourceFile,
+			node,
+			nodeRange,
+			newExpression,
+			newExpression.Expression,
+			"",
+		)
 	})
 }
 
-func (state *ruleState) reportDateCall(node *ast.Node, call *ast.CallExpression) {
+func (r *builtinReporter) reportDateCall(node *ast.Node, call *ast.CallExpression) {
 	message := rule.RuleMessage{Id: messageIDErrorDate, Description: messageDateDescription}
-	nodeRange := trimmedNodeRange(state.ctx.SourceFile, node)
+	nodeRange := trimmedNodeRange(r.ctx.SourceFile, node)
 
 	hasArguments := call.Arguments != nil && len(call.Arguments.Nodes) > 0
-	if !hasArguments && !utils.HasCommentInsideNode(state.ctx.SourceFile, node) {
-		state.ctx.ReportRangeWithDeferredFixes(nodeRange, message, func() []rule.RuleFix {
-			return []rule.RuleFix{state.dateFix(nodeRange)}
+	if !hasArguments && !utils.HasCommentInsideNode(r.ctx.SourceFile, node) {
+		r.ctx.ReportRangeWithDeferredFixes(nodeRange, message, func() []rule.RuleFix {
+			if !r.canReplace(node, "Date") {
+				return nil
+			}
+			return []rule.RuleFix{dateFix(r.ctx.SourceFile, nodeRange)}
 		})
 		return
 	}
 
-	state.ctx.ReportRangeWithDeferredSuggestions(nodeRange, message, func() []rule.RuleSuggestion {
+	r.ctx.ReportRangeWithDeferredSuggestions(nodeRange, message, func() []rule.RuleSuggestion {
+		if !r.canReplace(node, "Date") {
+			return nil
+		}
 		return []rule.RuleSuggestion{{
 			Message:  rule.RuleMessage{Id: messageIDSuggestionDate, Description: messageDateSuggestion},
-			FixesArr: []rule.RuleFix{state.dateFix(nodeRange)},
+			FixesArr: []rule.RuleFix{dateFix(r.ctx.SourceFile, nodeRange)},
 		}}
 	})
 }
 
-func (state *ruleState) dateFix(nodeRange core.TextRange) rule.RuleFix {
-	return rule.RuleFixReplaceRange(
-		nodeRange,
-		state.dateReplacement(nodeRange),
-	)
+func dateFix(sourceFile *ast.SourceFile, nodeRange core.TextRange) rule.RuleFix {
+	replacement := replacementStringNewDateCall
+	if utils.NeedsLeadingSpaceForReplacement(sourceFile.Text(), nodeRange.Pos(), replacement) {
+		replacement = " " + replacement
+	}
+	return rule.RuleFixReplaceRange(nodeRange, replacement)
 }
 
-func (state *ruleState) newToCallFixes(node *ast.Node, nodeRange core.TextRange, newExpression *ast.NewExpression) []rule.RuleFix {
-	return unicornutil.NewExpressionToCallFixes(
-		state.ctx.SourceFile,
-		node,
-		nodeRange,
-		newExpression,
-		newExpression.Expression,
-		"",
-	)
-}
-
-func (state *ruleState) enforceNewFix(nodeRange core.TextRange) rule.RuleFix {
+func enforceNewFix(sourceFile *ast.SourceFile, nodeRange core.TextRange) rule.RuleFix {
 	text := "new "
-	source := state.ctx.SourceFile.Text()
-	if utils.NeedsLeadingSpaceForReplacement(source, nodeRange.Pos(), text) {
+	if utils.NeedsLeadingSpaceForReplacement(sourceFile.Text(), nodeRange.Pos(), text) {
 		text = " " + text
 	}
 	return rule.RuleFixReplaceRange(core.NewTextRange(nodeRange.Pos(), nodeRange.Pos()), text)
-}
-
-func (state *ruleState) dateReplacement(nodeRange core.TextRange) string {
-	if utils.NeedsLeadingSpaceForReplacement(state.ctx.SourceFile.Text(), nodeRange.Pos(), replacementStringNewDateCall) {
-		return " " + replacementStringNewDateCall
-	}
-	return replacementStringNewDateCall
-}
-
-func (state *ruleState) referenceFromExpression(node *ast.Node) (reference, bool) {
-	node = utils.SkipAssertionsAndParens(node)
-	if node == nil {
-		return reference{}, false
-	}
-	if node.Kind == ast.KindIdentifier {
-		return state.referenceFromIdentifier(node)
-	}
-
-	root := expressionRootIdentifier(node)
-	if root == nil {
-		return reference{}, false
-	}
-	rootName := root.AsIdentifier().Text
-	hasAliases := len(state.aliasesByID[rootName]) > 0
-	if !potentialReferenceRoots[rootName] && !hasAliases {
-		return reference{}, false
-	}
-	// Every watched member path begins at a namespace, a conventional global
-	// object, or a local alias. Reject roots such as Promise in
-	// Promise.resolve() before allocating a path slice.
-	if !hasAliases && !globalObjectNames[rootName] && !watchedNamespaces[rootName] {
-		return reference{}, false
-	}
-
-	path, root, ok := state.expressionPath(node)
-	if !ok || len(path) == 0 {
-		return reference{}, false
-	}
-
-	// Without a same-named alias, the syntactic path is already enough to
-	// reject member calls such as Promise.resolve() before any scope lookup.
-	if !hasAliases {
-		directPath := path
-		if globalObjectNames[rootName] {
-			directPath = path[1:]
-		}
-		if _, ok := watchedBuiltinName(directPath); !ok {
-			return reference{}, false
-		}
-	}
-
-	global, ok := state.globalReferenceInfoFromPath(path, root)
-	if !ok {
-		return reference{}, false
-	}
-	name, ok := watchedBuiltinName(global.path)
-	if !ok {
-		return reference{}, false
-	}
-	return reference{name: name}, true
-}
-
-func (state *ruleState) referenceFromIdentifier(node *ast.Node) (reference, bool) {
-	name := node.AsIdentifier().Text
-	if len(state.aliasesByID[name]) > 0 {
-		if info, ok := state.aliasInfoForIdentifier(node); ok {
-			if isWatchedBuiltin(info.name) {
-				return reference{name: info.name}, true
-			}
-			return reference{}, false
-		}
-	}
-	if !isWatchedBuiltin(name) ||
-		!state.isAvailableBareGlobal(name) ||
-		state.isLocalNonAliasIdentifier(node) {
-		return reference{}, false
-	}
-	return reference{name: name}, true
-}
-
-func expressionRootIdentifier(node *ast.Node) *ast.Node {
-	node = utils.SkipAssertionsAndParens(node)
-	for node != nil && ast.IsAccessExpression(node) {
-		node = utils.SkipAssertionsAndParens(utils.AccessExpressionObject(node))
-	}
-	if node == nil || node.Kind != ast.KindIdentifier {
-		return nil
-	}
-	return node
-}
-
-func (state *ruleState) collectAliasDeclaration(node *ast.Node) {
-	declaration := node.AsVariableDeclaration()
-	if declaration == nil || declaration.Name() == nil || declaration.Initializer == nil {
-		return
-	}
-	name := declaration.Name()
-	if name.Kind != ast.KindIdentifier && name.Kind != ast.KindObjectBindingPattern {
-		return
-	}
-	if expressionRootIdentifier(declaration.Initializer) == nil {
-		return
-	}
-	state.aliasDeclarations = append(state.aliasDeclarations, node)
-}
-
-func (state *ruleState) collectNamedLocalRoot(node *ast.Node) {
-	name := node.Name()
-	if name == nil || name.Kind != ast.KindIdentifier || !potentialReferenceRoots[name.Text()] {
-		return
-	}
-	if state.localRootNames == nil {
-		state.localRootNames = map[string]bool{}
-	}
-	state.localRootNames[name.Text()] = true
-}
-
-func (state *ruleState) finishAliasCollection() {
-	if !state.collectingAliases {
-		return
-	}
-	for _, declaration := range state.aliasDeclarations {
-		state.collectVariableAlias(declaration)
-	}
-	state.aliasDeclarations = nil
-	state.collectingAliases = false
-}
-
-func (state *ruleState) finish(node *ast.Node) {
-	_ = node
-	state.finishAliasCollection()
-	pendingExpressions := state.pendingExpressions
-	state.pendingExpressions = nil
-	for _, node := range pendingExpressions {
-		switch node.Kind {
-		case ast.KindCallExpression:
-			state.checkCallExpression(node)
-		case ast.KindNewExpression:
-			state.checkNewExpression(node)
-		}
-	}
-}
-
-func (state *ruleState) collectVariableAlias(node *ast.Node) {
-	declaration := node.AsVariableDeclaration()
-	if declaration == nil || declaration.Name() == nil || declaration.Initializer == nil {
-		return
-	}
-
-	baseReference, ok := state.globalReferenceInfo(declaration.Initializer)
-	if !ok {
-		return
-	}
-
-	name := declaration.Name()
-	switch name.Kind {
-	case ast.KindIdentifier:
-		if state.shouldRegisterAlias(baseReference) {
-			state.registerAlias(name, baseReference.path, node)
-		}
-	case ast.KindObjectBindingPattern:
-		state.collectBindingPatternAliases(name, baseReference)
-	}
-}
-
-func (state *ruleState) collectBindingPatternAliases(pattern *ast.Node, baseReference globalReference) {
-	bindingPattern := pattern.AsBindingPattern()
-	if bindingPattern == nil || bindingPattern.Elements == nil {
-		return
-	}
-	for _, elementNode := range bindingPattern.Elements.Nodes {
-		element := elementNode.AsBindingElement()
-		if element == nil || element.DotDotDotToken != nil || element.Name() == nil {
-			continue
-		}
-
-		propertyName := element.PropertyName
-		if propertyName == nil {
-			propertyName = element.Name()
-		}
-		staticName, ok := utils.GetStaticPropertyName(propertyName)
-		if !ok {
-			continue
-		}
-		reference := globalReference{
-			path:   appendPath(baseReference.path, staticName),
-			source: baseReference.source,
-		}
-
-		switch element.Name().Kind {
-		case ast.KindIdentifier:
-			if state.shouldRegisterAlias(reference) {
-				state.registerAlias(element.Name(), reference.path, elementNode)
-			}
-		case ast.KindObjectBindingPattern:
-			state.collectBindingPatternAliases(element.Name(), reference)
-		}
-	}
-}
-
-func (state *ruleState) shouldRegisterAlias(reference globalReference) bool {
-	if len(reference.path) == 0 {
-		return false
-	}
-
-	// ESLint's ReferenceTracker does not follow aliases that originate from a
-	// bare `WebAssembly` read, but it does follow `globalThis.WebAssembly` and
-	// destructured aliases from a global object.
-	if reference.source == referenceSourceBareGlobal && reference.path[0] == "WebAssembly" {
-		return false
-	}
-
-	name := pathKey(reference.path)
-	return isWatchedBuiltin(name) || isWatchedNamespace(name)
-}
-
-func (state *ruleState) registerAlias(binding *ast.Node, path []string, declarations ...*ast.Node) {
-	if binding == nil || binding.Kind != ast.KindIdentifier {
-		return
-	}
-	if state.aliases == nil {
-		state.aliases = map[*ast.Node]aliasInfo{}
-		state.aliasesByID = map[string][]aliasInfo{}
-		state.aliasesBySymbol = map[*ast.Symbol]aliasInfo{}
-	}
-
-	info := aliasInfo{
-		binding: binding,
-		scope:   state.aliasScopeForBinding(binding),
-		path:    slices.Clone(path),
-		name:    pathKey(path),
-	}
-
-	state.aliases[binding] = info
-	for _, declaration := range declarations {
-		if declaration != nil {
-			state.aliases[declaration] = info
-		}
-	}
-	if symbol := aliasBindingSymbol(binding); symbol != nil {
-		if _, exists := state.aliasesBySymbol[symbol]; !exists {
-			state.aliasesBySymbol[symbol] = info
-		}
-	}
-	state.aliasesByID[binding.AsIdentifier().Text] = append(state.aliasesByID[binding.AsIdentifier().Text], info)
-}
-
-func (state *ruleState) globalReferenceInfo(node *ast.Node) (globalReference, bool) {
-	path, root, ok := state.expressionPath(node)
-	if !ok || len(path) == 0 {
-		return globalReference{}, false
-	}
-	return state.globalReferenceInfoFromPath(path, root)
-}
-
-func (state *ruleState) globalReferenceInfoFromPath(path []string, root *ast.Node) (globalReference, bool) {
-	// A tracked local alias wins even if it reuses one of the conventional
-	// global-object names (for example, `{Array: window}`). ReferenceTracker
-	// follows the binding identity, not its spelling.
-	if aliasPath, ok := state.aliasPathForIdentifier(root); ok {
-		return globalReference{path: appendPath(aliasPath, path[1:]...), source: referenceSourceAlias}, true
-	}
-
-	if globalObjectNames[path[0]] {
-		if !state.isAvailableGlobalObject(path[0]) || state.isLocalNonAliasIdentifier(root) {
-			return globalReference{}, false
-		}
-		return globalReference{path: slices.Clone(path[1:]), source: referenceSourceGlobalObject}, true
-	}
-
-	// A non-global, non-alias root cannot become a watched builtin. This also
-	// keeps alias collection from doing shadow work for ordinary initializers.
-	if !potentialReferenceRoots[path[0]] {
-		return globalReference{}, false
-	}
-
-	if !state.isAvailableBareGlobal(path[0]) || state.isLocalNonAliasIdentifier(root) {
-		return globalReference{}, false
-	}
-
-	return globalReference{path: slices.Clone(path), source: referenceSourceBareGlobal}, true
-}
-
-func (state *ruleState) isAvailableGlobalObject(name string) bool {
-	return state.ctx.Globals.Access(name).IsDeclared()
-}
-
-func (state *ruleState) isAvailableBareGlobal(name string) bool {
-	return state.ctx.Globals.Access(name).IsDeclared()
-}
-
-func (state *ruleState) expressionPath(node *ast.Node) ([]string, *ast.Node, bool) {
-	node = utils.SkipAssertionsAndParens(node)
-	if node == nil {
-		return nil, nil, false
-	}
-
-	if node.Kind == ast.KindIdentifier {
-		return []string{node.AsIdentifier().Text}, node, true
-	}
-
-	if ast.IsAccessExpression(node) {
-		name, ok := accessExpressionStaticName(node)
-		if !ok {
-			return nil, nil, false
-		}
-		path, root, ok := state.expressionPath(utils.AccessExpressionObject(node))
-		if !ok {
-			return nil, nil, false
-		}
-		return append(path, name), root, true
-	}
-
-	return nil, nil, false
-}
-
-func accessExpressionStaticName(node *ast.Node) (string, bool) {
-	if node.Kind == ast.KindElementAccessExpression {
-		access := node.AsElementAccessExpression()
-		if access == nil || access.ArgumentExpression == nil {
-			return "", false
-		}
-		// Element keys can be wrapped in TS assertions; keep those wrappers
-		// transparent while still requiring a compile-time static key.
-		return utils.GetStaticExpressionValue(utils.SkipAssertionsAndParens(access.ArgumentExpression))
-	}
-	return utils.AccessExpressionStaticName(node)
-}
-
-func (state *ruleState) aliasPathForIdentifier(node *ast.Node) ([]string, bool) {
-	info, ok := state.aliasInfoForIdentifier(node)
-	if !ok {
-		return nil, false
-	}
-	return info.path, true
-}
-
-func (state *ruleState) aliasInfoForIdentifier(node *ast.Node) (aliasInfo, bool) {
-	node = utils.SkipAssertionsAndParens(node)
-	if node == nil || node.Kind != ast.KindIdentifier {
-		return aliasInfo{}, false
-	}
-	name := node.AsIdentifier().Text
-	infos := state.aliasesByID[name]
-	if len(infos) == 0 {
-		return aliasInfo{}, false
-	}
-
-	if !state.collectingAliases && state.ctx.Refs != nil {
-		if symbol := state.ctx.Refs.Resolve(node); symbol != nil {
-			info, ok := state.aliasInfoForBinderSymbol(symbol)
-			if !ok {
-				return aliasInfo{}, false
-			}
-			return info, true
-		}
-	}
-
-	if state.ctx.TypeChecker != nil {
-		symbol := utils.GetReferenceSymbol(node, state.ctx.TypeChecker)
-		if symbol != nil {
-			for _, declaration := range symbol.Declarations() {
-				if info, ok := state.aliases[declaration]; ok && state.aliasInfoApplies(node, info) {
-					return info, true
-				}
-			}
-		}
-	}
-	for i := len(infos) - 1; i >= 0; i-- {
-		if state.aliasInfoApplies(node, infos[i]) {
-			return infos[i], true
-		}
-	}
-	return aliasInfo{}, false
-}
-
-func aliasBindingSymbol(binding *ast.Node) *ast.Symbol {
-	if binding == nil || binding.Kind != ast.KindIdentifier {
-		return nil
-	}
-	declaration := binding.Parent
-	if declaration == nil || declaration.Name() != binding {
-		return nil
-	}
-	return declaration.Symbol()
-}
-
-func (state *ruleState) aliasInfoForBinderSymbol(symbol *ast.Symbol) (aliasInfo, bool) {
-	if symbol == nil {
-		return aliasInfo{}, false
-	}
-	if info, ok := state.aliasesBySymbol[symbol]; ok {
-		return info, true
-	}
-	for _, declaration := range symbol.Declarations() {
-		if info, ok := state.aliases[declaration]; ok {
-			return info, true
-		}
-	}
-	for _, info := range state.aliasesByID[symbol.Name()] {
-		if aliasBindingSymbol(info.binding) == symbol {
-			return info, true
-		}
-	}
-	return aliasInfo{}, false
-}
-
-func (state *ruleState) aliasInfoApplies(node *ast.Node, info aliasInfo) bool {
-	if node == nil || node.Kind != ast.KindIdentifier || info.binding == nil || len(info.path) == 0 {
-		return false
-	}
-	scope := info.scope
-	if scope == nil && state.ctx.SourceFile != nil {
-		scope = state.ctx.SourceFile.AsNode()
-	}
-	if scope != nil {
-		if !nodeWithin(node, scope) {
-			return false
-		}
-		if aliasHasCloserShadow(node, scope, node.AsIdentifier().Text, info.binding) {
-			return false
-		}
-	}
-	return true
-}
-
-func (state *ruleState) aliasScopeForBinding(binding *ast.Node) *ast.Node {
-	variableDeclaration := ast.FindAncestorKind(binding, ast.KindVariableDeclaration)
-	if variableDeclaration == nil {
-		if state.ctx.SourceFile != nil {
-			return state.ctx.SourceFile.AsNode()
-		}
-		return nil
-	}
-
-	declarationList := ast.FindAncestorKind(variableDeclaration, ast.KindVariableDeclarationList)
-	if declarationList != nil && utils.IsVarKeyword(declarationList) {
-		return varAliasScope(variableDeclaration)
-	}
-
-	if declarationList != nil && declarationList.Parent != nil {
-		switch declarationList.Parent.Kind {
-		case ast.KindForStatement, ast.KindForInStatement, ast.KindForOfStatement:
-			return declarationList.Parent
-		}
-	}
-
-	scope := ast.FindAncestor(variableDeclaration, func(node *ast.Node) bool {
-		switch node.Kind {
-		case ast.KindBlock, ast.KindCaseBlock, ast.KindModuleBlock, ast.KindSourceFile:
-			return true
-		default:
-			return false
-		}
-	})
-	if scope != nil {
-		return scope
-	}
-	if state.ctx.SourceFile != nil {
-		return state.ctx.SourceFile.AsNode()
-	}
-	return nil
-}
-
-func varAliasScope(node *ast.Node) *ast.Node {
-	for current := node; current != nil; current = current.Parent {
-		if current.Kind == ast.KindSourceFile || current.Kind == ast.KindModuleBlock {
-			return current
-		}
-		if ast.IsFunctionLikeDeclaration(current) {
-			if body := current.Body(); body != nil {
-				return body
-			}
-			return current
-		}
-	}
-	return nil
-}
-
-func nodeWithin(node *ast.Node, container *ast.Node) bool {
-	return node != nil && container != nil &&
-		node.Pos() >= container.Pos() && node.End() <= container.End()
-}
-
-// aliasHasCloserShadow mirrors utils.IsNameShadowedBetween, but ignores
-// ancestor scopes that contain the alias binding itself. This keeps `var`
-// aliases inside blocks from looking like shadows of their own references.
-func aliasHasCloserShadow(node *ast.Node, boundary *ast.Node, name string, binding *ast.Node) bool {
-	for current := node.Parent; current != nil && current != boundary; current = current.Parent {
-		if nodeWithin(binding, current) {
-			continue
-		}
-		if ast.IsFunctionLikeDeclaration(current) && utils.HasShadowingParameter(current, name) {
-			return true
-		}
-		switch current.Kind {
-		case ast.KindBlock:
-			if utils.HasShadowingDeclaration(current, name) {
-				return true
-			}
-		case ast.KindCatchClause:
-			catchClause := current.AsCatchClause()
-			if catchClause != nil && catchClause.VariableDeclaration != nil {
-				variableDeclaration := catchClause.VariableDeclaration.AsVariableDeclaration()
-				if variableDeclaration != nil && variableDeclaration.Name() != nil &&
-					utils.HasNameInBindingPattern(variableDeclaration.Name(), name) {
-					return true
-				}
-			}
-		case ast.KindForStatement:
-			forStatement := current.AsForStatement()
-			if forStatement != nil && forStatement.Initializer != nil &&
-				forStatement.Initializer.Kind == ast.KindVariableDeclarationList &&
-				utils.HasVarDeclListWithName(forStatement.Initializer, name) {
-				return true
-			}
-		case ast.KindForInStatement, ast.KindForOfStatement:
-			statement := current.AsForInOrOfStatement()
-			if statement != nil && statement.Initializer != nil &&
-				statement.Initializer.Kind == ast.KindVariableDeclarationList &&
-				utils.HasVarDeclListWithName(statement.Initializer, name) {
-				return true
-			}
-		case ast.KindClassDeclaration, ast.KindClassExpression:
-			if n := current.Name(); n != nil && n.Kind == ast.KindIdentifier && n.Text() == name {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func (state *ruleState) isLocalNonAliasIdentifier(node *ast.Node) bool {
-	node = utils.SkipAssertionsAndParens(node)
-	if node == nil || node.Kind != ast.KindIdentifier {
-		return false
-	}
-	if _, ok := state.aliasPathForIdentifier(node); ok {
-		return false
-	}
-
-	name := node.AsIdentifier().Text
-	if state.ctx.Refs != nil {
-		if !state.localRootNames[name] {
-			return false
-		}
-		// Callee roots are reference-position identifiers. Resolve can
-		// return a symbol declared outside this file (globals, cross-file,
-		// .d.ts), so a non-nil result alone doesn't imply local — it must
-		// additionally be declared in this file.
-		symbol := state.ctx.Refs.Resolve(node)
-		if symbol != nil {
-			if local, ok := state.localSymbols[symbol]; ok {
-				return local
-			}
-			// A resolved type-only symbol is authoritative. Falling through
-			// would scan the containing scope again for every reference.
-			local := utils.IsValueSymbolDeclaredInFile(symbol, state.ctx.SourceFile)
-			if state.localSymbols == nil {
-				state.localSymbols = map[*ast.Symbol]bool{}
-			}
-			state.localSymbols[symbol] = local
-			return local
-		}
-		// A namespace holding no value of its own is outside the binder's
-		// value lookup, and without a TypeChecker to fall back to Resolve
-		// can't see it at all — so keep the syntactic check, which counts
-		// every identifier-named namespace. The localRootNames gate above
-		// keeps it off the common path.
-		return utils.IsShadowed(node, name)
-	}
-
-	if state.ctx.TypeChecker != nil && state.ctx.SourceFile != nil {
-		symbol := utils.GetReferenceSymbol(node, state.ctx.TypeChecker)
-		if utils.IsValueSymbolDeclaredInFile(symbol, state.ctx.SourceFile) {
-			return true
-		}
-	}
-
-	return utils.IsShadowed(node, name)
 }
 
 func isStrictObjectComparison(node *ast.Node) bool {
@@ -1148,56 +625,12 @@ func messageDisallowCallOrNew(name string) rule.RuleMessage {
 	}
 }
 
-func buildMessageDescriptions(names map[string]bool, build func(string) string) map[string]string {
+func buildMessageDescriptions(names []string, build func(string) string) map[string]string {
 	descriptions := make(map[string]string, len(names))
-	for name := range names {
+	for _, name := range names {
 		descriptions[name] = build(name)
 	}
 	return descriptions
-}
-
-func isWatchedBuiltin(name string) bool {
-	return enforceNewBuiltins[name] || disallowNewBuiltins[name] || disallowCallOrNewBuiltins[name]
-}
-
-func isWatchedNamespace(name string) bool {
-	return watchedNamespaces[name]
-}
-
-func watchedBuiltinName(path []string) (string, bool) {
-	if len(path) == 0 {
-		return "", false
-	}
-	if len(path) > 1 && !watchedNamespaces[path[0]] {
-		return "", false
-	}
-	name := pathKey(path)
-	return name, isWatchedBuiltin(name)
-}
-
-func sourceHasPotentialReference(sourceFile *ast.SourceFile) bool {
-	if sourceFile == nil || sourceFile.AsNode().Kind != ast.KindSourceFile {
-		return true
-	}
-	// Only an identifier can be the root of a reference followed by this rule.
-	// Walk the AST directly with early exit instead of scanning 50+ builtin
-	// names against the raw source text or building SourceFile's identifier set.
-	var visit func(*ast.Node) bool
-	visit = func(node *ast.Node) bool {
-		if node.Kind == ast.KindIdentifier && potentialReferenceRoots[node.Text()] {
-			return true
-		}
-		return node.ForEachChild(visit)
-	}
-	return visit(sourceFile.AsNode())
-}
-
-func pathKey(path []string) string {
-	return strings.Join(path, ".")
-}
-
-func appendPath(path []string, parts ...string) []string {
-	return append(slices.Clone(path), parts...)
 }
 
 func trimmedNodeRange(sourceFile *ast.SourceFile, node *ast.Node) core.TextRange {

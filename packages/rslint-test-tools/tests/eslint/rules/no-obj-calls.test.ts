@@ -21,6 +21,8 @@ ruleTester.run('no-obj-calls', {
     'function f() { var Math = 1; Math(); }',
     'function f(JSON: any) { JSON(); }',
     'function f() { var globalThis = { Math: () => {} }; globalThis.Math(); }',
+    'function f(globalThis: any) { globalThis(); }',
+    'var g = globalThis; g.foo();',
   ],
   invalid: [
     {
@@ -168,6 +170,19 @@ ruleTester.run('no-obj-calls', {
     // direct call with TS assertion as callee
     {
       code: '(JSON as any)();',
+      errors: [{ messageId: 'unexpectedRefCall' }],
+    },
+    // globalThis itself is non-callable (ESLint >= v10.13.0)
+    {
+      code: 'globalThis();',
+      errors: [{ messageId: 'unexpectedCall' }],
+    },
+    {
+      code: 'new globalThis();',
+      errors: [{ messageId: 'unexpectedCall' }],
+    },
+    {
+      code: 'const x = globalThis; x();',
       errors: [{ messageId: 'unexpectedRefCall' }],
     },
   ],

@@ -5,6 +5,25 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
 )
 
+// CrossesWithScope reports whether a with object can intercept the lookup
+// of an identifier before it reaches its lexical binding. The object expression
+// runs outside that with environment, and inner lexical bindings take priority.
+func CrossesWithScope(identifier *ast.Node, binding *ast.Symbol) bool {
+	if identifier.Flags&ast.NodeFlagsInWithStatement == 0 {
+		return false
+	}
+	for child := identifier; child.Parent != nil; child = child.Parent {
+		scope := child.Parent
+		if ast.IsWithStatement(scope) && scope.AsWithStatement().Statement == child {
+			return true
+		}
+		if binding != nil && scope.Locals() != nil && scope.Locals().Get(identifier.Text()) == binding {
+			return false
+		}
+	}
+	return false
+}
+
 // IsNameShadowedBetween walks from `node` up to (but not including) `boundary`,
 // returning true if any intermediate scope introduces a binding for `name`.
 //
@@ -748,6 +767,54 @@ func IsQualifiedNamespaceSegment(declaration *ast.Node) bool {
 	}
 	body := declaration.AsModuleDeclaration().Body
 	return body != nil && body.Kind == ast.KindModuleDeclaration
+}
+
+// LexicalBlockOfNamespace returns the innermost lexical scope node confining a
+// block-nested ModuleDeclaration, or nil if the namespace binds directly in its
+// enclosing binder container (SourceFile, function, class static block, or
+// outer namespace). TypeScript's binder attaches all ModuleDeclarations to the
+// enclosing container's Locals table, whereas ESLint's scope manager keeps a
+// block-nested namespace confined to its lexical block.
+func LexicalBlockOfNamespace(decl *ast.Node) *ast.Node {
+	if decl == nil || decl.Kind != ast.KindModuleDeclaration {
+		return nil
+	}
+	for current := decl.Parent; current != nil; current = current.Parent {
+		switch current.Kind {
+		case ast.KindSourceFile, ast.KindModuleDeclaration, ast.KindModuleBlock:
+			return nil
+		case ast.KindBlock:
+			if isFunctionOrStaticBlockBody(current) {
+				return nil
+			}
+			return current
+		case ast.KindCaseBlock:
+			return current
+		case ast.KindWithStatement:
+			return current.AsWithStatement().Statement
+		case ast.KindForStatement, ast.KindForInStatement, ast.KindForOfStatement:
+			init := current.Initializer()
+			if init != nil && init.Kind == ast.KindVariableDeclarationList && init.Flags&ast.NodeFlagsBlockScoped != 0 {
+				return current
+			}
+		default:
+			if ast.IsFunctionLikeOrClassStaticBlockDeclaration(current) {
+				return nil
+			}
+		}
+	}
+	return nil
+}
+
+func isFunctionOrStaticBlockBody(block *ast.Node) bool {
+	if block == nil || block.Kind != ast.KindBlock || block.Parent == nil {
+		return false
+	}
+	parent := block.Parent
+	if parent.Kind == ast.KindClassStaticBlockDeclaration {
+		return parent.AsClassStaticBlockDeclaration().Body == block
+	}
+	return ast.IsFunctionLike(parent) && parent.Body() == block
 }
 
 // HasShadowingParameter checks if a function-like node has a parameter

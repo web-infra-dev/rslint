@@ -10,6 +10,22 @@ import (
 	"testing"
 )
 
+// https://github.com/sindresorhus/eslint-plugin-unicorn/blob/v81.0.2/test/prefer-global-number-constants.js
+func TestPreferGlobalNumberConstantsUpstreamTypeScript(t *testing.T) {
+	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &prefer_global_number_constants.PreferGlobalNumberConstantsRule, []rule_tester.ValidTestCase{
+		{Code: "const NaN = 0; const result = Number.NaN;", FileName: "case.ts"},
+		{Code: `import type {value as NaN} from "./types.js"; const result = Number.NaN;`, FileName: "case.ts"},
+		{Code: `import {type value as Infinity} from "./types.js"; const result = Number.POSITIVE_INFINITY;`, FileName: "case.ts"},
+		{Code: "const NaN = 7; function run() { type NaN = number; return Number.NaN; }", FileName: "case.ts"},
+		{Code: "const Infinity = 7; function run() { interface Infinity {} return Number.POSITIVE_INFINITY; }", FileName: "case.ts"},
+	}, []rule_tester.InvalidTestCase{
+		{Code: "type NaN = number; const result: NaN = Number.NaN;", FileName: "case.ts",
+			Output: []string{"type NaN = number; const result: NaN = NaN;"}, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "prefer-global-number-constants"}}},
+		{Code: "interface Infinity {} const result = Number.POSITIVE_INFINITY;", FileName: "case.ts",
+			Output: []string{"interface Infinity {} const result = Infinity;"}, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "prefer-global-number-constants"}}},
+	})
+}
+
 func TestPreferGlobalNumberConstantsUpstream(t *testing.T) {
 	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &prefer_global_number_constants.PreferGlobalNumberConstantsRule, []rule_tester.ValidTestCase{
 		{Code: "const foo = NaN;", FileName: "case.js", LanguageOptions: rule.LanguageOptions{SourceType: "module"}, Globals: map[string]any{"window": "readonly", "global": "readonly", "self": "readonly"}},

@@ -120,3 +120,45 @@ func TestIsInDestructuringAssignmentWithJSDocCasts(t *testing.T) {
 		})
 	}
 }
+
+func TestReferenceIndexShorthandDestructuringNoDuplicates(t *testing.T) {
+	sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/case.js",
+		PathKey:  "/case.js",
+	}, `({ target } = obj); ({ target = fallback } = obj); target();`, core.ScriptKindJS)
+
+	index := NewReferenceIndex(sourceFile, nil)
+	var seen []*ast.Node
+	index.ForEachReferenceByName("target", nil, func(node *ast.Node) bool {
+		seen = append(seen, node)
+		return false
+	})
+	if len(seen) != 3 {
+		t.Fatalf("ForEachReferenceByName(\"target\") yielded %d nodes, want 3 (no duplicates)", len(seen))
+	}
+	if seen[0] == seen[1] || seen[1] == seen[2] || seen[0] == seen[2] {
+		t.Fatalf("ForEachReferenceByName(\"target\") returned duplicate AST nodes: %v", seen)
+	}
+	if seen[0].Pos() >= seen[1].Pos() || seen[1].Pos() >= seen[2].Pos() {
+		t.Fatalf("ForEachReferenceByName(\"target\") yielded out-of-order nodes")
+	}
+
+	// Decorated/modified shorthand property in destructuring assignment must
+	// still visit modifier references before the property name without duplicating.
+	decoratedFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/decorated.ts",
+		PathKey:  "/decorated.ts",
+	}, `({ export @target target } = obj);`, core.ScriptKindTS)
+	decIndex := NewReferenceIndex(decoratedFile, nil)
+	var decSeen []*ast.Node
+	decIndex.ForEachReferenceByName("target", nil, func(node *ast.Node) bool {
+		decSeen = append(decSeen, node)
+		return false
+	})
+	if len(decSeen) != 2 {
+		t.Fatalf("ForEachReferenceByName(\"target\") on decorated shorthand yielded %d nodes, want 2", len(decSeen))
+	}
+	if decSeen[0] == decSeen[1] || decSeen[0].Pos() >= decSeen[1].Pos() {
+		t.Fatalf("ForEachReferenceByName(\"target\") on decorated shorthand was duplicated or out of order: %v", decSeen)
+	}
+}

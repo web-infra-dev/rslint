@@ -2037,4 +2037,395 @@ func TestRefStoreCheckerFallbackFindsNearerCrossFileNamespaceMember(t *testing.T
 			t.Fatalf("References(Options.Flag) = %v, want [%v]", got, paramRef)
 		}
 	})
+
+	t.Run("block-nested namespace barrier still finds merged enclosing namespace member", func(t *testing.T) {
+		sourceFile, refs, done := newCheckedRefStoreFromFixture(t, archive, "block-nested-namespace", "input.ts")
+		defer done()
+
+		occurrences := identifiers(sourceFile.AsNode(), "Flag")
+		if len(occurrences) != 2 {
+			t.Fatalf("expected 2 occurrences of Flag, got %d", len(occurrences))
+		}
+		blockDecl, flagUse := occurrences[0], occurrences[1]
+		blockSym := blockDecl.Parent.Symbol()
+		target := refs.Resolve(flagUse)
+		if target == nil || target == blockSym || utils.IsValueSymbolDeclaredInFile(target, sourceFile) {
+			t.Fatalf("Resolve(Flag) = %v, want cross-file Options.Flag rather than block-nested %v", target, blockSym)
+		}
+		if got := refs.References(blockSym); len(got) != 0 {
+			t.Fatalf("References(block-nested Flag) = %v, want none", got)
+		}
+		if got := refs.References(target); !slices.Equal(got, []*ast.Node{flagUse}) {
+			t.Fatalf("References(Options.Flag) = %v, want [%v]", got, flagUse)
+		}
+	})
+}
+
+func TestRefStoreBlockNestedNamespaceDoesNotLeakOutsideBlock(t *testing.T) {
+	for _, sourceType := range []string{"module", "script"} {
+		t.Run(sourceType, func(t *testing.T) {
+			sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
+				FileName: "/block-ns.ts",
+				PathKey:  "/block-ns.ts",
+			}, `{ namespace Math {} Math(); } Math();
+function f() { { namespace JSON {} JSON(); } JSON(); }
+switch (x) { case 0: namespace Reflect {} Reflect(); } Reflect();`, core.ScriptKindTS)
+			binder.BindSourceFile(sourceFile)
+			_, refsInit, _ := ResolveLanguageDefaults(sourceFile.FileName().AsString(), rule.LanguageOptions{SourceType: sourceType})
+			refs := NewRefStore(sourceFile, &core.CompilerOptions{}, nil, refsInit)
+
+			for _, name := range []string{"Math", "JSON", "Reflect"} {
+				ids := identifiers(sourceFile.AsNode(), name)
+				if len(ids) != 3 {
+					t.Fatalf("%s: expected 3 identifiers (decl, inner, outer), got %d", name, len(ids))
+				}
+				innerRef, outerRef := ids[1], ids[2]
+				if refs.IsGlobalReference(innerRef) {
+					t.Errorf("%s inner reference inside block should be shadowed by block-nested namespace", name)
+				}
+				if !refs.IsGlobalReference(outerRef) {
+					t.Errorf("%s outer reference outside block should remain a global reference", name)
+				}
+			}
+		})
+	}
+
+	t.Run("block-nested namespace inside function still resolves outer lexical binding", func(t *testing.T) {
+		sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/block-ns-outer.ts",
+			PathKey:  "/block-ns-outer.ts",
+		}, `const Math = () => {}; function f() { { namespace Math {} } Math(); }`, core.ScriptKindTS)
+		binder.BindSourceFile(sourceFile)
+		_, refsInit, _ := ResolveLanguageDefaults(sourceFile.FileName().AsString(), rule.LanguageOptions{SourceType: "module"})
+		refs := NewRefStore(sourceFile, &core.CompilerOptions{}, nil, refsInit)
+
+		ids := identifiers(sourceFile.AsNode(), "Math")
+		if len(ids) != 3 {
+			t.Fatalf("expected 3 Math identifiers, got %d", len(ids))
+		}
+		outerDecl, callRef := ids[0], ids[2]
+		if got, want := refs.ResolveInFile(callRef), outerDecl.Parent.Symbol(); got != want {
+			t.Fatalf("ResolveInFile(callRef) = %v, want outer const Math %v", got, want)
+		}
+		if refs.IsGlobalReference(callRef) {
+			t.Fatal("outer const Math must still shadow the global")
+		}
+	})
+
+	t.Run("script-mode TC block-nested namespace does not merge into global References", func(t *testing.T) {
+		sourceFile, refs, done := newCheckedRefStore(t, `{ namespace parseInt { export const x = 1; } parseInt = Math; parseInt(); } parseInt("1");`)
+		defer done()
+
+		ids := identifiers(sourceFile.AsNode(), "parseInt")
+		if len(ids) != 4 {
+			t.Fatalf("expected 4 parseInt identifiers, got %d", len(ids))
+		}
+		declId, writeId, innerCallId, outerCallId := ids[0], ids[1], ids[2], ids[3]
+		nsSym := declId.Parent.Symbol()
+		if nsSym == nil {
+			t.Fatal("block-nested namespace symbol is nil")
+		}
+		if got := refs.References(nsSym); !slices.Equal(got, []*ast.Node{writeId, innerCallId}) {
+			t.Fatalf("References(block-nested parseInt) = %v, want [%v %v] (must not include outer parseInt)", got, writeId, innerCallId)
+		}
+		if refs.IsGlobalReference(innerCallId) {
+			t.Fatal("inner parseInt() should be shadowed by block-nested namespace")
+		}
+		if !refs.IsGlobalReference(outerCallId) {
+			t.Fatal("outer parseInt(\"1\") should remain a global reference")
+		}
+	})
+
+	t.Run("function expression self-binding and arguments survive block-nested namespace skip", func(t *testing.T) {
+		sourceFile, refs := newBoundRefStore(t, "/block-ns-fn-self.ts", core.ScriptKindTS, `export {};
+const f = function Math() { { namespace Math {} } Math(); };
+const g = function JSON(x = JSON()) { { namespace JSON {} } };
+function h() { { namespace arguments {} } return arguments; }`)
+
+		mathIds := identifiers(sourceFile.AsNode(), "Math")
+		if len(mathIds) != 3 {
+			t.Fatalf("expected 3 Math identifiers, got %d", len(mathIds))
+		}
+		fnMathSym := mathIds[0].Parent.Symbol()
+		if got := refs.ResolveInFile(mathIds[2]); got != fnMathSym {
+			t.Fatalf("ResolveInFile(Math() in function Math) = %v, want %v", got, fnMathSym)
+		}
+		if refs.IsGlobalReference(mathIds[2]) {
+			t.Fatal("Math() inside named function expression Math must not be global")
+		}
+
+		jsonIds := identifiers(sourceFile.AsNode(), "JSON")
+		if len(jsonIds) != 3 {
+			t.Fatalf("expected 3 JSON identifiers, got %d", len(jsonIds))
+		}
+		fnJSONSym := jsonIds[0].Parent.Symbol()
+		if got := refs.ResolveInFile(jsonIds[1]); got != fnJSONSym {
+			t.Fatalf("ResolveInFile(JSON() in param default of function JSON) = %v, want %v", got, fnJSONSym)
+		}
+		if refs.IsGlobalReference(jsonIds[1]) {
+			t.Fatal("JSON() in param default of named function expression JSON must not be global")
+		}
+
+		argIds := identifiers(sourceFile.AsNode(), "arguments")
+		if len(argIds) != 2 {
+			t.Fatalf("expected 2 arguments identifiers, got %d", len(argIds))
+		}
+		if got := refs.ResolveInFile(argIds[1]); got == nil {
+			t.Fatal("ResolveInFile(arguments) = nil, want implicit arguments symbol")
+		}
+		if !refs.IsDefinedInFile(argIds[1]) {
+			t.Fatal("IsDefinedInFile(arguments) = false, want true")
+		}
+		if refs.IsGlobalReference(argIds[1]) {
+			t.Fatal("IsGlobalReference(arguments) inside function = true, want false")
+		}
+	})
+
+	t.Run("merged with type-only or dotted namespace still steps past block-nested namespace", func(t *testing.T) {
+		tests := []struct {
+			name       string
+			source     string
+			sourceType string
+			callIndex  int
+		}{
+			{
+				name:       "module interface merged with block-nested namespace",
+				source:     `export {}; interface Math {} { namespace Math {} } Math(); type T = Math;`,
+				sourceType: "module",
+				callIndex:  2,
+			},
+			{
+				name:       "module type alias merged with block-nested namespace",
+				source:     `export {}; type Math = number; { namespace Math {} } Math();`,
+				sourceType: "module",
+				callIndex:  2,
+			},
+			{
+				name:       "function type parameter merged with block-nested namespace",
+				source:     `export {}; function f<Math>() { { namespace Math {} } Math(); }`,
+				sourceType: "module",
+				callIndex:  2,
+			},
+			{
+				name:       "module dotted namespace merged with block-nested namespace",
+				source:     `export {}; namespace Math.Sub {} { namespace Math {} } Math();`,
+				sourceType: "module",
+				callIndex:  2,
+			},
+			{
+				name:       "script dotted namespace merged with block-nested namespace",
+				source:     `namespace Math.Sub {} { namespace Math {} } Math();`,
+				sourceType: "script",
+				callIndex:  2,
+			},
+		}
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				sourceFile, refs := newBoundRefStoreWithLanguageOptions(t, "/merged-block-ns.ts", core.ScriptKindTS, tc.source, rule.LanguageOptions{SourceType: tc.sourceType})
+				ids := identifiers(sourceFile.AsNode(), "Math")
+				if len(ids) <= tc.callIndex {
+					t.Fatalf("expected > %d Math identifiers, got %d", tc.callIndex, len(ids))
+				}
+				if !refs.IsGlobalReference(ids[tc.callIndex]) {
+					t.Errorf("Math() call should remain a global reference")
+				}
+				if len(ids) > tc.callIndex+1 {
+					// Type reference `type T = Math` must still resolve to `interface Math`.
+					if got := refs.ResolveInFile(ids[tc.callIndex+1]); got == nil {
+						t.Errorf("type reference to interface Math should still resolve")
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("nested statement and loop scopes confine block-nested namespaces", func(t *testing.T) {
+		tests := []struct {
+			name       string
+			source     string
+			sourceType string
+			wantGlobal bool
+		}{
+			{"labeled inside block", `{ label: namespace Math {} } Math();`, "module", true},
+			{"labeled inside switch case", `switch (1) { case 0: label: namespace Math {} } Math();`, "module", true},
+			{"if inside block", `{ if (1) namespace Math {} } Math();`, "module", true},
+			{"for-let loop body", `for (let i = 0; i < 1; i++) namespace Math {} Math();`, "module", true},
+			{"for-const-in loop body", `for (const k in {}) namespace Math {} Math();`, "module", true},
+			{"for-const-of loop body", `for (const k of []) namespace Math {} Math();`, "module", true},
+			{"with statement body", `with ({}) namespace Math {} Math();`, "script", true},
+			{"with statement object expression", `with (Math()) namespace Math {}`, "script", true},
+			{"class static block inner block", `class C { static { { namespace Math {} } Math(); } }`, "module", true},
+			{"top-level bare if binds in container", `if (1) namespace Math {} Math();`, "module", false},
+			{"top-level for-var binds in container", `for (var i = 0; i < 1; i++) namespace Math {} Math();`, "module", false},
+			{"class static block direct body binds in static block", `class C { static { namespace Math {} Math(); } }`, "module", false},
+		}
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				sourceFile, refs := newBoundRefStoreWithLanguageOptions(t, "/nested-stmt-ns.ts", core.ScriptKindTS, tc.source, rule.LanguageOptions{SourceType: tc.sourceType})
+				ids := identifiers(sourceFile.AsNode(), "Math")
+				if len(ids) != 2 {
+					t.Fatalf("expected 2 Math identifiers, got %d", len(ids))
+				}
+				callRef := ids[1]
+				if tc.name == "with statement object expression" {
+					callRef = ids[0]
+				}
+				if got := refs.IsGlobalReference(callRef); got != tc.wantGlobal {
+					t.Errorf("IsGlobalReference(Math) = %v, want %v", got, tc.wantGlobal)
+				}
+			})
+		}
+	})
+
+	t.Run("a dotted namespace merged with an interface creates no local value", func(t *testing.T) {
+		sf, refs := newBoundRefStore(t, "/dotted-block.ts", core.ScriptKindTS,
+			`export {}; interface Math {} { namespace Math.N {} Math(); } Math();`)
+		ids := identifiers(sf.AsNode(), "Math")
+		if len(ids) != 4 || !refs.IsGlobalReference(ids[2]) || !refs.IsGlobalReference(ids[3]) {
+			t.Error("both calls should resolve to the global Math")
+		}
+	})
+
+	t.Run("skipping a merged export resumes outside the referencing namespace", func(t *testing.T) {
+		sf, refs := newBoundRefStore(t, "/merged-block.ts", core.ScriptKindTS, `
+export {};
+namespace N { export namespace Math { export type T = 1; } }
+{
+  const Math = () => {};
+  namespace N { Math(); }
+}
+Math();`)
+		ids := identifiers(sf.AsNode(), "Math")
+		if len(ids) != 4 {
+			t.Fatalf("expected 4 Math identifiers, got %d", len(ids))
+		}
+		if refs.IsGlobalReference(ids[2]) || refs.ResolveInFile(ids[2]) != ids[1].Parent.Symbol() {
+			t.Error("the call inside the block should resolve to the block-local Math")
+		}
+		if !refs.IsGlobalReference(ids[3]) {
+			t.Error("the last call should resolve to the global Math")
+		}
+	})
+
+	t.Run("type-only namespace exports shadow values only in their own declaration", func(t *testing.T) {
+		sf, refs := newBoundRefStore(t, "/sibling-ns.ts", core.ScriptKindTS, `
+export namespace N { export namespace Array { export type Item = string; } Array(); }
+export namespace N { Array(3); type T = Array.Item; }`)
+		ids := identifiers(sf.AsNode(), "Array")
+		if len(ids) != 4 {
+			t.Fatalf("expected 4 Array identifiers, got %d", len(ids))
+		}
+		if refs.IsGlobalReference(ids[1]) || !refs.IsGlobalReference(ids[2]) {
+			t.Error("only the sibling call should resolve to the global Array")
+		}
+		if refs.ResolveInFile(ids[3]) != ids[0].Parent.Symbol() {
+			t.Error("Array.Item should still resolve to the merged namespace export")
+		}
+	})
+
+	t.Run("same-file merged namespace export and export default survive block-nested namespace skip", func(t *testing.T) {
+		sourceFile, refs := newBoundRefStore(t, "/merged-ns-export.ts", core.ScriptKindTS, `namespace Options { export const Math = () => {}; }
+namespace Options { { namespace Math {} } Math(); }`)
+		ids := identifiers(sourceFile.AsNode(), "Math")
+		if len(ids) != 3 {
+			t.Fatalf("expected 3 Math identifiers, got %d", len(ids))
+		}
+		exportSym := ids[0].Parent.Symbol()
+		if got := refs.ResolveInFile(ids[2]); got != exportSym {
+			t.Fatalf("ResolveInFile(Math()) = %v, want exported Options.Math %v", got, exportSym)
+		}
+		if refs.IsGlobalReference(ids[2]) {
+			t.Fatal("Math() should resolve to merged Options.Math, not global")
+		}
+
+		defFile, defRefs := newBoundRefStore(t, "/default-export-ns.ts", core.ScriptKindTS, `export default function Math() {}
+{ namespace Math {} }
+Math();`)
+		defIds := identifiers(defFile.AsNode(), "Math")
+		if len(defIds) != 3 {
+			t.Fatalf("expected 3 Math identifiers, got %d", len(defIds))
+		}
+		if defRefs.ResolveInFile(defIds[2]) == nil {
+			t.Fatal("ResolveInFile(Math()) = nil, want export default function Math")
+		}
+		if defRefs.IsGlobalReference(defIds[2]) {
+			t.Fatal("Math() should resolve to export default function Math, not global")
+		}
+	})
+
+	t.Run("exported declarations merged with block-nested instantiated namespace still resolve to export", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			source string
+		}{
+			{
+				name:   "export const with block-nested instantiated namespace",
+				source: `export const foo = Math; { namespace foo { export const x = 1; } } foo();`,
+			},
+			{
+				name:   "namespace export const with block-nested instantiated namespace",
+				source: `namespace ns { export const foo = Math; { namespace foo { export const x = 1; } } foo(); }`,
+			},
+			{
+				name:   "export default function with block-nested instantiated namespace",
+				source: `export default function foo() {} { namespace foo { export const x = 1; } } foo();`,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				sf, refs := newBoundRefStore(t, "/export-proxy-block-ns.ts", core.ScriptKindTS, tc.source)
+				ids := identifiers(sf.AsNode(), "foo")
+				if len(ids) != 3 {
+					t.Fatalf("expected 3 foo identifiers, got %d", len(ids))
+				}
+				exportSym := ids[0].Parent.Symbol()
+				if exportSym == nil {
+					t.Fatal("exported declaration symbol is nil")
+				}
+				if got := refs.ResolveInFile(ids[2]); got != exportSym {
+					t.Fatalf("ResolveInFile(foo()) = %v, want export symbol %v", got, exportSym)
+				}
+				if got := refs.References(exportSym); !slices.Equal(got, []*ast.Node{ids[2]}) {
+					t.Fatalf("References(exportSym) = %v, want [%v]", got, ids[2])
+				}
+			})
+		}
+	})
+
+	t.Run("dotted namespace merged with type-only declaration is stepped over", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			source string
+		}{
+			{
+				name:   "module scope",
+				source: `export {}; interface Math {} namespace Math.Sub {} Math();`,
+			},
+			{
+				name:   "function scope",
+				source: `export {}; function f() { interface Math {} namespace Math.Sub {} Math(); }`,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				sf, refs := newBoundRefStore(t, "/dotted-merged-type.ts", core.ScriptKindTS, tc.source)
+				ids := identifiers(sf.AsNode(), "Math")
+				if len(ids) != 3 {
+					t.Fatalf("expected 3 Math identifiers, got %d", len(ids))
+				}
+				if !refs.IsGlobalReference(ids[2]) {
+					t.Fatal("Math() should remain a global reference")
+				}
+			})
+		}
+	})
+
+	t.Run("value-only function does not keep block-nested namespace visible for namespace lookup", func(t *testing.T) {
+		sf, refs := newBoundRefStore(t, "/fn-merged-block-ns.ts", core.ScriptKindTS, `export {}; function Foo() {} { namespace Foo { export type T = number; } } type X = Foo.T;`)
+		ids := identifiers(sf.AsNode(), "Foo")
+		if len(ids) != 3 {
+			t.Fatalf("expected 3 Foo identifiers, got %d", len(ids))
+		}
+		if got := refs.ResolveInFile(ids[2]); got != nil {
+			t.Fatalf("ResolveInFile(Foo in type X = Foo.T) = %v, want nil", got)
+		}
+	})
 }
