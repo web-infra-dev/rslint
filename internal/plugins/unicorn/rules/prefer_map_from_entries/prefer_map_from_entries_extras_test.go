@@ -31,8 +31,14 @@ func TestPreferMapFromEntriesExtras(t *testing.T) {
 		// Unused binding or merged interface declaration
 		{Code: `const object = Object.fromEntries(Object.entries(source));`, FileName: "file.js"},
 		{Code: `const object = Object.fromEntries([["foo", 1]]); interface object {} object.foo;`, FileName: "file.ts"},
-		// JSX member expressions parse as PropertyAccessExpression in tsgo
+		// JSX member expressions and classic JSX implicit factory / fragment bindings
 		{Code: `const object = Object.fromEntries([["Foo", Comp]]); <object.Foo />;`, FileName: "file.tsx"},
+		{Code: "/** @jsxRuntime classic */\nconst React = Object.fromEntries([[\"createElement\", () => 42]]);\nconst Widget = () => 0;\nconsole.log(typeof React.createElement, <Widget />);", FileName: "file.jsx"},
+		{Code: "/** @jsxRuntime classic */\nconst React = Object.fromEntries([[\"createElement\", () => 42]]);\nconst Widget = () => 0;\nconsole.log(typeof React.createElement, <Widget />);", FileName: "file.tsx"},
+		{Code: `const React = Object.fromEntries([["createElement", () => 42]]); React.createElement; <div />;`, FileName: "file.jsx"},
+		{Code: "/** @jsx h.create */\nconst h = Object.fromEntries([[\"create\", () => 42]]);\nh.create;\n<div />;", FileName: "file.jsx"},
+		{Code: "/** @jsx h.create */\n/** @jsxFrag Frag.Fragment */\nconst Frag = Object.fromEntries([[\"Fragment\", Symbol()]]);\nFrag.Fragment;\n<>hi</>;", FileName: "file.jsx"},
+		{Code: "/** @jsx h */\nconst React = Object.fromEntries([[\"Fragment\", Symbol()]]);\nReact.Fragment;\n<>hi</>;", FileName: "file.jsx"},
 		// Type queries and exports must prevent conversion
 		{Code: `const object = Object.fromEntries(Object.entries(source)); type T = typeof object; object.foo;`, FileName: "file.ts"},
 		{Code: `const object = Object.fromEntries(Object.entries(source)); export type {object}; object.foo;`, FileName: "file.ts"},
@@ -47,7 +53,7 @@ func TestPreferMapFromEntriesExtras(t *testing.T) {
 		{Code: `with (env) { const object = Object.fromEntries([["foo", 1]]); object.foo; }`, FileName: "file.js"},
 		{Code: `const object = Object.fromEntries([["foo", 1]]); with (env) { object.foo; }`, FileName: "file.js"},
 		{Code: `const object = Object.fromEntries([["foo", 1]]); with (env) { Object.keys(object); }`, FileName: "file.js"},
-		// Computed key side effects: getters, object spread, String.raw, JSX, class extends / static blocks
+		// Computed key side effects or throwing operands (including discarded comma/void operands)
 		{Code: `const object = Object.fromEntries([["foo", 1]]); object[({...items}, "foo")];`, FileName: "file.js"},
 		{Code: "const object = Object.fromEntries([[\"foo\", 1]]); object[(String.raw`x`, \"foo\")];", FileName: "file.js"},
 		{Code: `const object = Object.fromEntries([["foo", 1]]); object[(obj.getter, "foo")];`, FileName: "file.js"},
@@ -55,6 +61,14 @@ func TestPreferMapFromEntriesExtras(t *testing.T) {
 		{Code: `const object = Object.fromEntries([["foo", 1]]); object[(<Comp />, "foo")];`, FileName: "file.tsx"},
 		{Code: `const object = Object.fromEntries([["foo", 1]]); object[(class { static { throw 1; } }, "foo")];`, FileName: "file.js"},
 		{Code: `const object = Object.fromEntries([["foo", 1]]); object[(class extends Base {}, "foo")];`, FileName: "file.js"},
+		{Code: `let calls = 0; const key = { valueOf() { calls++; return 1; } }; const lookup = Object.fromEntries([["a", 42]]); console.log(lookup[(+key, "a")], calls);`, FileName: "file.js"},
+		{Code: `const object = Object.fromEntries([["foo", 1]]); object[(undeclared, "foo")];`, FileName: "file.js"},
+		{Code: `const object = Object.fromEntries([["foo", 1]]); object[(+1n, "foo")];`, FileName: "file.js"},
+		{Code: `const object = Object.fromEntries([["foo", 1]]); object[(1n / 0n, "foo")];`, FileName: "file.js"},
+		{Code: `const object = Object.fromEntries([["foo", 1]]); object[void (+key)];`, FileName: "file.js"},
+		{Code: `const object = Object.fromEntries([["foo", 1]]); object[({ [key]: 1 }, "foo")];`, FileName: "file.js"},
+		{Code: `const object = Object.fromEntries([["foo", 1]]); object[([..."abc"], "foo")];`, FileName: "file.js"},
+		{Code: `const object = Object.fromEntries([["foo", 1]]); object[({ valueOf() { sideEffect(); return 1; } } + 1, "foo")];`, FileName: "file.js"},
 		// new callees containing tagged templates cannot contain CallExpression
 		{Code: "const object = Object.fromEntries(Object.entries(source)); new object.foo.bar`tag`;", FileName: "file.js"},
 		{Code: "const object = Object.fromEntries(Object.entries(source)); new object.foo.bar`tag`();", FileName: "file.js"},
@@ -199,12 +213,30 @@ func TestPreferMapFromEntriesExtras(t *testing.T) {
 			Output:   []string{`const object = new Map(Object.entries(source)); object.has('toString'); object.has('0'); [...(object).keys()];`},
 			Errors:   []rule_tester.InvalidTestCaseError{expectedError(1, 16, 1, 58)},
 		},
-		// JSX expression container (not a JSX tag name)
+		// JSX expression container, automatic JSX runtime, shadowed classic factory, and unused fragment factory
 		{
 			Code:     `const object = Object.fromEntries([["foo", "bar"]]); <div title={object.foo} />;`,
 			FileName: "file.jsx",
 			Output:   []string{`const object = new Map([["foo", "bar"]]); <div title={object.get('foo')} />;`},
 			Errors:   []rule_tester.InvalidTestCaseError{expectedError(1, 16, 1, 52)},
+		},
+		{
+			Code:     "/** @jsxRuntime automatic */\nconst React = Object.fromEntries([[\"createElement\", () => 42]]);\nconst Widget = () => 0;\nconsole.log(typeof React.createElement, <Widget />);",
+			FileName: "file.jsx",
+			Output:   []string{"/** @jsxRuntime automatic */\nconst React = new Map([[\"createElement\", () => 42]]);\nconst Widget = () => 0;\nconsole.log(typeof React.get('createElement'), <Widget />);"},
+			Errors:   []rule_tester.InvalidTestCaseError{expectedError(2, 15, 2, 64)},
+		},
+		{
+			Code:     "/** @jsxRuntime classic */\nconst React = Object.fromEntries([[\"foo\", 1]]);\nReact.foo;\nfunction render() { const React = realReact; return <div />; }",
+			FileName: "file.jsx",
+			Output:   []string{"/** @jsxRuntime classic */\nconst React = new Map([[\"foo\", 1]]);\nReact.get('foo');\nfunction render() { const React = realReact; return <div />; }"},
+			Errors:   []rule_tester.InvalidTestCaseError{expectedError(2, 15, 2, 47)},
+		},
+		{
+			Code:     "/** @jsx h.create */\n/** @jsxFrag Frag.Fragment */\nconst Frag = Object.fromEntries([[\"Fragment\", 1]]);\nFrag.Fragment;\n<div />;",
+			FileName: "file.jsx",
+			Output:   []string{"/** @jsx h.create */\n/** @jsxFrag Frag.Fragment */\nconst Frag = new Map([[\"Fragment\", 1]]);\nFrag.get('Fragment');\n<div />;"},
+			Errors:   []rule_tester.InvalidTestCaseError{expectedError(3, 14, 3, 51)},
 		},
 		// Class extends expression (not a TS instantiation expression)
 		{
@@ -214,11 +246,11 @@ func TestPreferMapFromEntriesExtras(t *testing.T) {
 				expectedError(1, 16, 1, 58, expectedSuggestion(`const object = new Map(Object.entries(source)); class Sub extends object.get('Base') {}`)),
 			},
 		},
-		// Side-effect-free comma in computed key and call outside terminated optional chain
+		// Side-effect-free comma/void in computed key and call outside terminated optional chain
 		{
-			Code:     `const object = Object.fromEntries([["foo", 1]]); (a?.b).c(object[(1, "foo")]);`,
+			Code:     `const object = Object.fromEntries([["foo", 1]]); (a?.b).c(object[(1, "foo")]); object[(void 0, "foo")]; object[void 0];`,
 			FileName: "file.js",
-			Output:   []string{`const object = new Map([["foo", 1]]); (a?.b).c(object.get('foo'));`},
+			Output:   []string{`const object = new Map([["foo", 1]]); (a?.b).c(object.get('foo')); object.get('foo'); object.get('undefined');`},
 			Errors:   []rule_tester.InvalidTestCaseError{expectedError(1, 16, 1, 48)},
 		},
 		// Indirect eval does not suppress conversion
@@ -289,6 +321,31 @@ func TestPreferMapFromEntriesExtras(t *testing.T) {
 			FileName: "file.js",
 			Output:   []string{`const object = new Map(Object.entries(source)); object.set('foo', value); object.set('bar', (a, b));`},
 			Errors:   []rule_tester.InvalidTestCaseError{expectedError(1, 16, 1, 58)},
+		},
+		// Trailing ASI preservation when rewriting semicolon-less assignments to .set()
+		{
+			Code:     "const values = [1, 2]\nconst ids = Object.fromEntries([[\"first\", 0]])\nlet next = 1\nids.second = next++\n[...values].forEach(v => console.log(v))",
+			FileName: "file.js",
+			Output:   []string{"const values = [1, 2]\nconst ids = new Map([[\"first\", 0]])\nlet next = 1\nids.set('second', next++);\n[...values].forEach(v => console.log(v))"},
+			Errors:   []rule_tester.InvalidTestCaseError{expectedError(2, 13, 2, 47)},
+		},
+		{
+			Code:     "const ids = Object.fromEntries([[\"first\", 0]])\nids.fn = () => {}\n(console.log)(1)\nids.re = () => {}\n/foo/.test('foo')\nids.sum = () => {}\n+x\nids.tag = () => {}\n`tpl`",
+			FileName: "file.js",
+			Output:   []string{"const ids = new Map([[\"first\", 0]])\nids.set('fn', () => {});\n(console.log)(1)\nids.set('re', () => {});\n/foo/.test('foo')\nids.set('sum', () => {});\n+x\nids.set('tag', () => {});\n`tpl`"},
+			Errors:   []rule_tester.InvalidTestCaseError{expectedError(1, 13, 1, 47)},
+		},
+		{
+			Code:     "function* g() {\nconst ids = Object.fromEntries([[\"first\", 0]])\nids.v = yield\n[...values].forEach(fn)\n}",
+			FileName: "file.js",
+			Output:   []string{"function* g() {\nconst ids = new Map([[\"first\", 0]])\nids.set('v', yield);\n[...values].forEach(fn)\n}"},
+			Errors:   []rule_tester.InvalidTestCaseError{expectedError(2, 13, 2, 47)},
+		},
+		{
+			Code:     "const ids = Object.fromEntries([[\"first\", 0]])\nlet next = 1\nif (cond) {} else(ids.second) = next++ // keep\n[...values].forEach(fn)\nids.third = 1\n++next\nconsole.log(ids.third)",
+			FileName: "file.js",
+			Output:   []string{"const ids = new Map([[\"first\", 0]])\nlet next = 1\nif (cond) {} else ids.set('second', next++); // keep\n[...values].forEach(fn)\nids.set('third', 1)\n++next\nconsole.log(ids.get('third'))"},
+			Errors:   []rule_tester.InvalidTestCaseError{expectedError(1, 13, 1, 47)},
 		},
 	}
 

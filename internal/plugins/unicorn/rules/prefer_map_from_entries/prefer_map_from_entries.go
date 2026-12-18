@@ -14,6 +14,8 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
+	"github.com/web-infra-dev/rslint/internal/utils/scope"
+	"github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
 	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
@@ -88,7 +90,7 @@ func (s *ruleState) hasDirectEval(scopeBlock *ast.Node) bool {
 
 func (s *ruleState) evalComputedKey(expr *ast.Node) (string, bool) {
 	if s.keyEvaluator == nil {
-		s.keyEvaluator = staticeval.NewStaticStringEvaluatorWithoutScope()
+		s.keyEvaluator = staticeval.NewStaticStringEvaluatorForPureLiteralKeys()
 	}
 	return s.keyEvaluator.EvalToString(expr)
 }
@@ -159,7 +161,7 @@ func (s *ruleState) checkVariableDeclaration(node *ast.Node) {
 	}
 
 	scopeBlock := ast.GetEnclosingBlockScopeContainer(node)
-	if s.hasDirectEval(scopeBlock) {
+	if s.hasDirectEval(scopeBlock) || isImplicitJSXFactoryBinding(ctx, scopeBlock, nameNode) {
 		return
 	}
 
@@ -254,7 +256,10 @@ func (op mapOperation) replacement(sf *ast.SourceFile, fixRange core.TextRange) 
 	case opMemberSet:
 		text := nodeText(sf, op.receiver) + ".set(" + unicornutil.QuoteString(op.key, '\'') + ", " + callArgumentText(sf, op.valueNode) + ")"
 		if utils.NeedsLeadingSpaceForReplacement(sf.Text(), fixRange.Pos(), text) {
-			return " " + text
+			text = " " + text
+		}
+		if unicornutil.NeedsSemicolonAfterReplacement(sf, op.node) {
+			text += ";"
 		}
 		return text
 	case opMemberDelete:
@@ -508,6 +513,58 @@ func hasDirectEvalInSubtree(node *ast.Node) bool {
 	return node.ForEachChild(hasDirectEvalInSubtree)
 }
 
+func isImplicitJSXFactoryBinding(ctx rule.RuleContext, scopeBlock, nameNode *ast.Node) bool {
+	if ctx.SourceFile == nil ||
+		ctx.SourceFile.LanguageVariant != core.LanguageVariantJSX ||
+		scopeBlock == nil ||
+		scopeBlock.SubtreeFacts()&ast.SubtreeContainsJsx == 0 {
+		return false
+	}
+	jsx := scopeanalysis.JSXRuntimeFor(ctx)
+	if jsx.Automatic {
+		return false
+	}
+	name := nameNode.Text()
+	matchFactory := jsx.Factory != "" && name == jsx.Factory
+	matchFragment := jsx.Fragment != "" && name == jsx.Fragment
+	if !matchFactory && !matchFragment {
+		return false
+	}
+
+	manager := scopeanalysis.Declarations(ctx)
+	var visit func(*ast.Node) bool
+	visit = func(n *ast.Node) bool {
+		if utils.IsJSDocSyntaxNode(n) {
+			return false
+		}
+		switch n.Kind {
+		case ast.KindJsxOpeningElement, ast.KindJsxSelfClosingElement:
+			if matchFactory && resolvesJSXBindingTo(manager, n, name, jsx.PreserveConstEnums, nameNode) {
+				return true
+			}
+		case ast.KindJsxOpeningFragment:
+			if resolvesJSXBindingTo(manager, n, name, jsx.PreserveConstEnums, nameNode) {
+				return true
+			}
+		}
+		if n.SubtreeFacts()&ast.SubtreeContainsJsx != 0 {
+			return n.ForEachChild(visit)
+		}
+		return false
+	}
+	return scopeBlock.ForEachChild(visit)
+}
+
+func resolvesJSXBindingTo(manager *scope.Manager, site *ast.Node, name string, preserveConstEnums bool, targetID *ast.Node) bool {
+	decls, _ := scopeanalysis.ResolveJSXFactoryBinding(manager, site, name, preserveConstEnums)
+	for _, binding := range decls {
+		if binding.ID == targetID {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *ruleState) collectReferenceOperations(sym *ast.Symbol) []mapOperation {
 	ctx := s.ctx
 	refs := ctx.Refs.References(sym)
@@ -691,42 +748,7 @@ func (s *ruleState) staticMemberPropertyName(node *ast.Node) (string, bool) {
 	if text, ok := utils.GetStaticStringLiteralValue(utils.SkipAssertionsAndParens(key)); ok {
 		return text, true
 	}
-	if hasPossibleSideEffect(key) {
-		return "", false
-	}
 	return s.evalComputedKey(key)
-}
-
-func hasPossibleSideEffect(node *ast.Node) bool {
-	var evaluator *staticeval.StaticStringEvaluator
-	if evaluator.HasSideEffect(node, true) {
-		return true
-	}
-	return containsImplicitSideEffect(node)
-}
-
-func containsImplicitSideEffect(node *ast.Node) bool {
-	if node == nil || utils.IsJSDocSyntaxNode(node) {
-		return false
-	}
-	if node.Kind == ast.KindExpressionWithTypeArguments {
-		return !ast.IsPartOfTypeNode(node) && containsImplicitSideEffect(node.Expression())
-	}
-	if ast.IsTypeNode(node) {
-		return false
-	}
-	switch node.Kind {
-	case ast.KindSpreadElement,
-		ast.KindSpreadAssignment,
-		ast.KindTaggedTemplateExpression,
-		ast.KindJsxElement,
-		ast.KindJsxSelfClosingElement,
-		ast.KindJsxFragment,
-		ast.KindClassStaticBlockDeclaration,
-		ast.KindHeritageClause:
-		return true
-	}
-	return node.ForEachChild(containsImplicitSideEffect)
 }
 
 func isTypeScriptExpressionWrapper(node *ast.Node) bool {
