@@ -29,11 +29,34 @@ func newStaticEscapeFacts() *staticEscapeFacts {
 }
 
 func executionRoot(node *ast.Node) *ast.Node {
+	var prev *ast.Node
 	for node != nil {
 		switch node.Kind {
-		case ast.KindSourceFile, ast.KindFunctionDeclaration, ast.KindFunctionExpression, ast.KindArrowFunction, ast.KindMethodDeclaration, ast.KindConstructor, ast.KindGetAccessor, ast.KindSetAccessor:
+		case ast.KindSourceFile,
+			ast.KindFunctionDeclaration,
+			ast.KindFunctionExpression,
+			ast.KindArrowFunction,
+			ast.KindConstructor,
+			ast.KindDecorator:
 			return node
+		case ast.KindMethodDeclaration,
+			ast.KindGetAccessor,
+			ast.KindSetAccessor:
+			// Computed property names evaluate synchronously when the
+			// enclosing object or class is defined, not when invoked.
+			if prev == nil || prev != node.Name() {
+				return node
+			}
+		case ast.KindPropertyDeclaration:
+			// Static field initializers and static blocks run in source order
+			// within the enclosing execution root (after computed member names).
+			// Only instance field and auto-accessor initializers wait for
+			// construction and can run per instance.
+			if !ast.IsStatic(node) && prev != nil && prev == node.Initializer() {
+				return node
+			}
 		}
+		prev = node
 		node = node.Parent
 	}
 	return nil
@@ -48,11 +71,13 @@ func (e *StaticStringEvaluator) TryEvalAtRead(node *ast.Node) (value string, ok,
 		return value, ok, false
 	}
 	e.probing = true
-	value, ok = e.Eval(node)
-	e.probing = false
-	deferred = e.needsReferenceScan
 	e.needsReferenceScan = false
-	return value, ok, deferred
+	defer func() {
+		e.probing = false
+		e.needsReferenceScan = false
+	}()
+	value, ok = e.Eval(node)
+	return value, ok, e.needsReferenceScan
 }
 
 // EvalAtRead evaluates a string at the point its expression is read. With
@@ -69,9 +94,12 @@ func (e *StaticStringEvaluator) EvalAtRead(node *ast.Node) (string, bool) {
 
 func canCaptureAt(node *ast.Node) bool {
 	root := executionRoot(node)
+	if root != nil && ast.IsPropertyDeclaration(root) {
+		return false
+	}
 	for parent := node; parent != root; parent = parent.Parent {
 		// A later call can precede the next iteration or instance.
-		if ast.IsIterationStatement(parent, false) || ast.IsPropertyDeclaration(parent) && !ast.IsStatic(parent) {
+		if ast.IsIterationStatement(parent, false) {
 			return false
 		}
 	}
@@ -99,9 +127,21 @@ func evaluatedBy(site, point *ast.Node) bool {
 		left, right = point, site
 	}
 	for part := left; part.Parent != nil && part.End() < right.End(); part = part.Parent {
-		pattern, source := destructuringParts(part.Parent)
+		parent := part.Parent
+		pattern, source := destructuringParts(parent)
 		if part == pattern && source != nil && ast.IsNodeDescendantOf(right, source) {
 			return !before
+		}
+		// All computed member names of a class evaluate before its static
+		// field initializers and static blocks.
+		if ast.IsClassStaticBlockDeclaration(parent) ||
+			ast.IsPropertyDeclaration(parent) && ast.IsStatic(parent) && part == parent.Initializer() {
+			class := parent.Parent
+			for n := right; n != nil && n.End() < class.End(); n = n.Parent {
+				if ast.IsComputedPropertyName(n) && n.Parent.Parent == class {
+					return !before
+				}
+			}
 		}
 	}
 	return before
@@ -129,7 +169,7 @@ func (e *StaticStringEvaluator) capturedInitializer(initializer *ast.Node, symbo
 	view.resolving[symbol] = true
 	result := view.evalValue(initializer)
 	literal := utils.SkipAssertionsAndParens(initializer)
-	freshContainer := literal.Kind == ast.KindObjectLiteralExpression || literal.Kind == ast.KindArrayLiteralExpression
+	freshContainer := literal != nil && (literal.Kind == ast.KindObjectLiteralExpression || literal.Kind == ast.KindArrayLiteralExpression)
 	if !result.ok || !IsPrimitiveStaticValue(result.value) && (!freshContainer || !view.hasOnlyPrimitiveChildren(initializer)) {
 		result = staticEvalResult{}
 	} else if object, ok := result.value.(*staticObjectValue); ok && object.prototypeSet && object.prototype != nil {
@@ -210,12 +250,14 @@ func (e *StaticStringEvaluator) latestBindingTransfer(symbol *ast.Symbol) *ast.N
 }
 
 func (e *StaticStringEvaluator) latestBindingAt(symbol *ast.Symbol, point *ast.Node) *ast.Node {
+	root := executionRoot(point)
+	container := statementContainer(point)
 	var latest *ast.Node
 	for _, transfer := range e.storedReferences[symbol] {
 		node := transfer.site
-		if transfer.binding && transferAvailableAt(transfer, point) && node.Kind == ast.KindBinaryExpression &&
+		if transfer.binding && executionRoot(node) == root && transferAvailableAt(transfer, point) && node.Kind == ast.KindBinaryExpression &&
 			node.AsBinaryExpression().OperatorToken.Kind == ast.KindEqualsToken && node.Parent.Kind == ast.KindExpressionStatement &&
-			node.Parent.Parent == statementContainer(point) && (latest == nil || latest.End() < node.End()) {
+			node.Parent.Parent == container && (latest == nil || latest.End() < node.End()) {
 			latest = node
 		}
 	}

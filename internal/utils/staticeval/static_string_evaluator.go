@@ -1722,6 +1722,9 @@ func (e *StaticStringEvaluator) probeLiteralMember(receiver *ast.Node, key strin
 		return staticEvalResult{}
 	}
 	literal := utils.SkipAssertionsAndParens(init)
+	if literal == nil {
+		return staticEvalResult{}
+	}
 	var value *ast.Node
 	switch literal.Kind {
 	case ast.KindArrayLiteralExpression:
@@ -1734,7 +1737,7 @@ func (e *StaticStringEvaluator) probeLiteralMember(receiver *ast.Node, key strin
 		// The binder indexes static keys. A spread, dynamic name or duplicate
 		// key prevents a one-to-one mapping from properties to members.
 		object := literal.Symbol()
-		if object == nil || object.Members().Len() != len(literal.Properties()) {
+		if object == nil || object.Members().Len() != len(literal.Properties()) || hasSurrogateOrAstralByte(key) {
 			return staticEvalResult{}
 		}
 		members := object.Members()
@@ -1767,6 +1770,22 @@ func (e *StaticStringEvaluator) probeLiteralMember(receiver *ast.Node, key strin
 	e.resolving[symbol] = true
 	defer delete(e.resolving, symbol)
 	return e.evalValue(value)
+}
+
+// hasSurrogateOrAstralByte reports whether s contains a WTF-8 surrogate
+// sequence (0xED 0xA0..0xBF) or a 4-byte UTF-8 astral lead byte (0xF0..0xF4).
+// The scanner keeps a surrogate pair split by a line continuation as 6-byte
+// WTF-8 alongside the 4-byte UTF-8 spelling, so binder member maps can store
+// both as distinct keys even though JavaScript treats them as the same
+// property name. Regular BMP characters starting with 0xED stay on the binder
+// fast path.
+func hasSurrogateOrAstralByte(s string) bool {
+	for i := range len(s) {
+		if s[i] >= 0xF0 || s[i] == 0xED && i+1 < len(s) && s[i+1] >= 0xA0 && s[i+1] <= 0xBF {
+			return true
+		}
+	}
+	return false
 }
 
 func (staticEvaluator *StaticStringEvaluator) evalAccessExpressionKey(node *ast.Node) (string, bool) {
@@ -2944,8 +2963,77 @@ func (staticEvaluator *StaticStringEvaluator) computeReferenceFlags() {
 	var calls []*ast.Node
 
 	var visit func(node *ast.Node)
+	visitChildren := func(node *ast.Node, skip func(*ast.Node) bool) {
+		// Collect stores on the right before calls in the pattern can use them.
+		pattern, source := destructuringParts(node)
+		node.ForEachChild(func(child *ast.Node) bool {
+			if skip != nil && skip(child) {
+				return false
+			}
+			if child == pattern && source != nil {
+				visit(source)
+			}
+			if child != source {
+				visit(child)
+			}
+			return false
+		})
+	}
+	visitClassMemberHeader := func(member *ast.Node) {
+		name := member.Name()
+		member.ForEachChild(func(child *ast.Node) bool {
+			if ast.IsDecorator(child) || child == name {
+				visit(child)
+				return false
+			}
+			if child.Kind == ast.KindParameter {
+				child.ForEachChild(func(paramChild *ast.Node) bool {
+					if ast.IsDecorator(paramChild) {
+						visit(paramChild)
+					}
+					return false
+				})
+			}
+			return false
+		})
+	}
+	visitClassMemberBody := func(member *ast.Node) {
+		name := member.Name()
+		member.ForEachChild(func(child *ast.Node) bool {
+			if ast.IsDecorator(child) || child == name {
+				return false
+			}
+			if child.Kind == ast.KindParameter {
+				visitChildren(child, ast.IsDecorator)
+				return false
+			}
+			visit(child)
+			return false
+		})
+	}
 	visit = func(node *ast.Node) {
 		if node == nil {
+			return
+		}
+		if ast.IsClassLike(node) {
+			// Class decorators, heritage clauses, member/parameter decorators,
+			// and computed member names evaluate before any static field
+			// initializer, static block, or member body runs.
+			var members []*ast.Node
+			node.ForEachChild(func(child *ast.Node) bool {
+				if ast.IsClassElement(child) {
+					members = append(members, child)
+					return false
+				}
+				visit(child)
+				return false
+			})
+			for _, member := range members {
+				visitClassMemberHeader(member)
+			}
+			for _, member := range members {
+				visitClassMemberBody(member)
+			}
 			return
 		}
 		if node.Kind == ast.KindCallExpression {
@@ -2993,17 +3081,7 @@ func (staticEvaluator *StaticStringEvaluator) computeReferenceFlags() {
 				}
 			}
 		}
-		// Collect stores on the right before calls in the pattern can use them.
-		pattern, source := destructuringParts(node)
-		node.ForEachChild(func(child *ast.Node) bool {
-			if child == pattern && source != nil {
-				visit(source)
-			}
-			if child != source {
-				visit(child)
-			}
-			return false
-		})
+		visitChildren(node, nil)
 		// Process calls after their callee and arguments so nested built-in
 		// stores are available when propagating the outer invocation's escapes.
 		if staticEvaluator.trackCallEscapes && isEscapeSite(node) {
@@ -3028,6 +3106,14 @@ func (staticEvaluator *StaticStringEvaluator) computeReferenceFlags() {
 	staticEvaluator.evaluation = &staticEvaluationState{
 		values:                make(map[*ast.Node]staticEvalResult),
 		optionalShortCircuits: make(map[*ast.Node]bool),
+	}
+	// Collect built-in property transfers before propagating call escapes so
+	// out-of-order execution roots (such as instance field initializers run
+	// via `new C()` in a static field) expose their stored references.
+	for _, call := range calls {
+		if call.Kind == ast.KindCallExpression {
+			staticEvaluator.recordBuiltinTransfers(call)
+		}
 	}
 	for _, call := range calls {
 		staticEvaluator.escapeFacts.call = call

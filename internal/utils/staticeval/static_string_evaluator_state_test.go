@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/binder"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
@@ -383,5 +384,590 @@ func TestStaticEvaluatorNoSideEffectsHelpers(t *testing.T) {
 		t.Fatal("EvalValueIfNoSideEffects(constKeyMember) failed")
 	} else if n, isNum := StaticNumberValue(val); !isNum || n != 1 {
 		t.Fatalf("StaticNumberValue(constKeyMember) = (%v, %v), want (1, true)", n, isNum)
+	}
+}
+
+func TestStaticEvaluatorSurrogateKeyProbeAndEvalAtRead(t *testing.T) {
+	rootDir := fixtures.GetRootDir()
+	filePath := tspath.ResolvePath(rootDir.Dir, "surrogate-keys.ts")
+	code := "const objAstralFirst = { \"😀\": \"safe\", \"\\uD83D\\\n\\uDE00\": \"\\\\1(a)\" };\n" +
+		"const objSplitFirst = { \"\\uD83D\\\n\\uDE00\": \"safe\", \"😀\": \"\\\\1(a)\" };\n" +
+		"const objTemplateKey = { \"😀\": \"safe\", [`\\uD83D\\\n\\uDE00`]: \"\\\\1(a)\" };\n" +
+		"const objOverwrittenSafe = { \"😀\": \"\\\\1(a)\", \"\\uD83D\\\n\\uDE00\": \"safe\" };\n" +
+		"const objBmp = { a: \"ok\", \"é\": \"bmp\", \"\\uD000\": \"hangul\" };\n" +
+		"const rAstralFirst = objAstralFirst[\"😀\"];\n" +
+		"const rAstralFirstSplitRead = objAstralFirst[\"\\uD83D\\\n\\uDE00\"];\n" +
+		"const rSplitFirst = objSplitFirst[\"\\uD83D\\\n\\uDE00\"];\n" +
+		"const rSplitFirstAstralRead = objSplitFirst[\"😀\"];\n" +
+		"const rTemplateKey = objTemplateKey[\"😀\"];\n" +
+		"const rOverwrittenSafe = objOverwrittenSafe[\"😀\"];\n" +
+		"const rAscii = objBmp.a;\n" +
+		"const rBmp = objBmp[\"é\"];\n" +
+		"const rEdBmp = objBmp[\"\\uD000\"];\n"
+
+	fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{filePath: code})
+	program, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", hostfs.CreateCompilerHost(rootDir.Dir, fs))
+	assert.NilError(t, err, "couldn't create program")
+	source := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath))
+	assert.Assert(t, source != nil)
+	typeChecker, done := program.GetTypeChecker(t.Context())
+	defer done()
+
+	arguments := NewStaticStringEvaluatorWithCallEscapes(typeChecker, source, nil)
+
+	// ASCII and non-surrogate BMP keys (including 0xED 0x80..0x9F) still fast-probe without a file scan.
+	for name, want := range map[string]string{
+		"rAscii": "ok",
+		"rBmp":   "bmp",
+		"rEdBmp": "hangul",
+	} {
+		value, ok, deferred := arguments.TryEvalAtRead(findVariableInitializer(t, source, name))
+		if !ok || !deferred || value != want {
+			t.Fatalf("%s: TryEvalAtRead = (%q, %v, %v), want (%q, true, true)", name, value, ok, deferred, want)
+		}
+		if arguments.probing || arguments.needsReferenceScan {
+			t.Fatalf("%s: probe flags not reset after TryEvalAtRead", name)
+		}
+	}
+
+	// Surrogate/astral keys must bail out of binder probing (never returning
+	// a stale overwritten value) and defer to full UTF-16 key evaluation.
+	surrogateCases := map[string]string{
+		"rAstralFirst":          `\1(a)`,
+		"rAstralFirstSplitRead": `\1(a)`,
+		"rSplitFirst":           `\1(a)`,
+		"rSplitFirstAstralRead": `\1(a)`,
+		"rTemplateKey":          `\1(a)`,
+		"rOverwrittenSafe":      "safe",
+	}
+	for name := range surrogateCases {
+		if value, ok, deferred := arguments.TryEvalAtRead(findVariableInitializer(t, source, name)); ok || !deferred {
+			t.Fatalf("%s: TryEvalAtRead = (%q, %v, %v), want (\"\", false, true)", name, value, ok, deferred)
+		}
+		if arguments.probing || arguments.needsReferenceScan {
+			t.Fatalf("%s: probe flags not reset after TryEvalAtRead", name)
+		}
+	}
+	if arguments.referenceFlagsComputed {
+		t.Fatal("TryEvalAtRead must not trigger a full-file reference scan")
+	}
+
+	for name, want := range surrogateCases {
+		if value, ok := arguments.EvalAtRead(findVariableInitializer(t, source, name)); !ok || value != want {
+			t.Fatalf("%s: EvalAtRead = (%q, %v), want (%q, true)", name, value, ok, want)
+		}
+	}
+}
+
+func TestStaticEvaluatorClassEvaluationOrder(t *testing.T) {
+	findReadArg := func(t *testing.T, source *ast.SourceFile) *ast.Node {
+		t.Helper()
+		var target *ast.Node
+		var visit func(*ast.Node)
+		visit = func(node *ast.Node) {
+			if node == nil || target != nil {
+				return
+			}
+			if node.Kind == ast.KindCallExpression && ast.IsIdentifier(node.Expression()) && node.Expression().AsIdentifier().Text == "read" {
+				args := node.Arguments()
+				if len(args) == 1 {
+					target = args[0]
+					return
+				}
+			}
+			node.ForEachChild(func(child *ast.Node) bool { visit(child); return false })
+		}
+		visit(source.AsNode())
+		if target == nil {
+			t.Fatal("read(...) call not found")
+		}
+		return target
+	}
+
+	for _, tc := range []struct {
+		name string
+		code string
+		want bool
+	}{
+		{
+			name: "static field before later computed field mutation",
+			code: `
+				declare function update(list: string[]): string;
+				declare function read(s: string): unknown;
+				const p = ["\\1(a)"];
+				class C {
+					static re = read(p[0]);
+					[update(p)] = 1;
+				}
+			`,
+			want: false,
+		},
+		{
+			name: "static field before later static computed field mutation",
+			code: `
+				declare function update(list: string[]): string;
+				declare function read(s: string): unknown;
+				const p = ["\\1(a)"];
+				class C {
+					static re = read(p[0]);
+					static [update(p)] = 1;
+				}
+			`,
+			want: false,
+		},
+		{
+			name: "static field before later computed method mutation",
+			code: `
+				declare function update(list: string[]): string;
+				declare function read(s: string): unknown;
+				const p = ["\\1(a)"];
+				class C {
+					static re = read(p[0]);
+					[update(p)]() {}
+				}
+			`,
+			want: false,
+		},
+		{
+			name: "static accessor before later computed field mutation",
+			code: `
+				declare function update(list: string[]): string;
+				declare function read(s: string): unknown;
+				const p = ["\\1(a)"];
+				class C {
+					static accessor re = read(p[0]);
+					[update(p)] = 1;
+				}
+			`,
+			want: false,
+		},
+		{
+			name: "class expression static field before later computed key mutation",
+			code: `
+				declare function update(list: string[]): string;
+				declare function read(s: string): unknown;
+				const p = ["\\1(a)"];
+				const C = class {
+					static re = read(p[0]);
+					[update(p)] = 1;
+				};
+			`,
+			want: false,
+		},
+		{
+			name: "static block before later computed field mutation",
+			code: `
+				declare function update(list: string[]): string;
+				declare function read(s: string): unknown;
+				const p = ["\\1(a)"];
+				class C {
+					static {
+						read(p[0]);
+					}
+					[update(p)] = 1;
+				}
+			`,
+			want: false,
+		},
+		{
+			name: "static block snapshot before later computed field mutation",
+			code: `
+				declare function update(list: string[]): string;
+				declare function read(s: string): unknown;
+				const p = ["\\1(a)"];
+				class C {
+					static {
+						const snap = p[0];
+						read(snap);
+					}
+					[update(p)] = 1;
+				}
+			`,
+			want: false,
+		},
+		{
+			name: "static field constructing class before later instance field mutation",
+			code: `
+				declare function update(list: string[]): unknown;
+				declare function read(s: string): unknown;
+				const p = ["\\1(a)"];
+				class C {
+					static first = new C();
+					static second = read(p[0]);
+					y = update(p);
+				}
+			`,
+			want: false,
+		},
+		{
+			name: "static accessor constructing class before later instance accessor mutation",
+			code: `
+				declare function update(list: string[]): unknown;
+				declare function read(s: string): unknown;
+				const p = ["\\1(a)"];
+				class C {
+					static first = new C();
+					static accessor second = read(p[0]);
+					accessor y = update(p);
+				}
+			`,
+			want: false,
+		},
+		{
+			name: "escape transfer assignment in later computed field before static call",
+			code: `
+				declare function unknown(x: unknown): unknown;
+				declare function read(s: string): unknown;
+				const p = ["\\1(a)"];
+				const methods = { p };
+				const holder: any = {};
+				class C {
+					static x = unknown(holder);
+					[(holder.methods = methods, "m")] = 1;
+				}
+				read(p[0]);
+			`,
+			want: false,
+		},
+		{
+			name: "escape transfer Object.assign in later computed field before static call",
+			code: `
+				declare function unknown(x: unknown): unknown;
+				declare function read(s: string): unknown;
+				const p = ["\\1(a)"];
+				const methods = { p };
+				const holder: any = {};
+				class C {
+					static x = unknown(holder);
+					[(Object.assign(holder, { methods }), "m")] = 1;
+				}
+				read(p[0]);
+			`,
+			want: false,
+		},
+		{
+			name: "escape transfer Object.assign in later computed method before static block call",
+			code: `
+				declare function unknown(x: unknown): unknown;
+				declare function read(s: string): unknown;
+				const p = ["\\1(a)"];
+				const methods = { p };
+				const holder: any = {};
+				class C {
+					static {
+						unknown(holder);
+					}
+					[(Object.assign(holder, { methods }), "m")]() {}
+				}
+				read(p[0]);
+			`,
+			want: false,
+		},
+		{
+			name: "escape transfer Object.assign in later member decorator before static call",
+			code: `
+				declare function unknown(x: unknown): unknown;
+				declare function dec(x: unknown): any;
+				declare function read(s: string): unknown;
+				const p = ["\\1(a)"];
+				const methods = { p };
+				const holder: any = {};
+				class C {
+					static x = unknown(holder);
+					@dec(Object.assign(holder, { methods }))
+					m() {}
+				}
+				read(p[0]);
+			`,
+			want: false,
+		},
+		{
+			name: "escape transfer Object.assign in later parameter decorator before static call",
+			code: `
+				declare function unknown(x: unknown): unknown;
+				declare function dec(x: unknown): any;
+				declare function read(s: string): unknown;
+				const p = ["\\1(a)"];
+				const methods = { p };
+				const holder: any = {};
+				class C {
+					static x = unknown(holder);
+					m(@dec(Object.assign(holder, { methods })) a: any) {}
+				}
+				read(p[0]);
+			`,
+			want: false,
+		},
+		{
+			name: "reassignment after class does not hide escape inside static field",
+			code: `
+				declare function unknown(x: unknown): unknown;
+				declare function read(s: string): unknown;
+				const p = ["\\1(a)"];
+				let x: any = p;
+				class C {
+					static a = unknown(x);
+				}
+				x = {};
+				read(p[0]);
+			`,
+			want: false,
+		},
+		{
+			name: "loop inside static block prevents capturing later mutation",
+			code: `
+				declare function update(list: string[]): unknown;
+				declare function read(s: string): unknown;
+				class C {
+					static {
+						const p = ["\\1(a)"];
+						for (let i = 0; i < 2; i++) {
+							read(p[0]);
+							update(p);
+						}
+					}
+				}
+			`,
+			want: false,
+		},
+		{
+			name: "non-mutated outer array in static field still evaluates",
+			code: `
+				declare function read(s: string): unknown;
+				const p = ["\\1(a)"];
+				class C {
+					static re = read(p[0]);
+				}
+			`,
+			want: true,
+		},
+		{
+			name: "non-mutated outer array in static block still evaluates",
+			code: `
+				declare function read(s: string): unknown;
+				const p = ["\\1(a)"];
+				class C {
+					static {
+						const snap = p[0];
+						read(snap);
+					}
+				}
+			`,
+			want: true,
+		},
+		{
+			name: "non-mutated outer array in class method still evaluates",
+			code: `
+				declare function read(s: string): unknown;
+				const p = ["\\1(a)"];
+				class C {
+					m() {
+						read(p[0]);
+					}
+				}
+			`,
+			want: true,
+		},
+		{
+			name: "non-mutated outer array in computed key still evaluates",
+			code: `
+				declare function read(s: string): string;
+				const p = ["\\1(a)"];
+				class C {
+					[read(p[0])]() {}
+				}
+			`,
+			want: true,
+		},
+		{
+			name: "local array inside static block read before later mutation still evaluates",
+			code: `
+				declare function update(list: string[]): unknown;
+				declare function read(s: string): unknown;
+				class C {
+					static {
+						const local = ["\\1(a)"];
+						read(local[0]);
+						update(local);
+					}
+				}
+			`,
+			want: true,
+		},
+		{
+			name: "outer snapshot captured before class whose computed key mutates source",
+			code: `
+				declare function update(list: string[]): string;
+				declare function read(s: string): unknown;
+				const p = ["\\1(a)"];
+				const snap = p[0];
+				class C {
+					[update(p)] = 1;
+				}
+				read(snap);
+			`,
+			want: true,
+		},
+		{
+			name: "computed key read before later computed key mutation still evaluates",
+			code: `
+				declare function update(list: string[]): string;
+				declare function read(s: string): string;
+				const p = ["\\1(a)"];
+				class C {
+					[read(p[0])] = 1;
+					[update(p)] = 2;
+				}
+			`,
+			want: true,
+		},
+		{
+			name: "static initializer constructs class running later Object.assign instance field",
+			code: `
+				declare function unknown(x: unknown): unknown;
+				declare function read(s: string): unknown;
+				const p = ["\\1(a)"];
+				const methods = { p };
+				const holder: any = {};
+				class C {
+					static first = new C();
+					static second = unknown(holder);
+					y = Object.assign(holder, { methods });
+				}
+				read(p[0]);
+			`,
+			want: false,
+		},
+		{
+			name: "static initializer constructs class running later instance accessor mutation",
+			code: `
+				declare function update(list: string[]): unknown;
+				declare function read(s: string): unknown;
+				const p = ["\\1(a)"];
+				class C {
+					static first = new C();
+					static second = read(p[0]);
+					accessor y = update(p);
+				}
+			`,
+			want: false,
+		},
+		{
+			name: "call before later Object.assign in same execution root does not taint",
+			code: `
+				declare function unknown(x: unknown): unknown;
+				declare function read(s: string): unknown;
+				const p = ["\\1(a)"];
+				const holder: any = {};
+				unknown(holder);
+				Object.assign(holder, { p });
+				read(p[0]);
+			`,
+			want: true,
+		},
+		{
+			name: "static field read before later static block Object.assign still evaluates",
+			code: `
+				declare function read(s: string): unknown;
+				const p = ["\\1(a)"];
+				class C {
+					static re = read(p[0]);
+					static {
+						Object.assign(p, { 0: "safe" });
+					}
+				}
+			`,
+			want: true,
+		},
+		{
+			name: "static block Object.assign before later static field blocks read",
+			code: `
+				declare function read(s: string): unknown;
+				const p = ["\\1(a)"];
+				class C {
+					static {
+						Object.assign(p, { 0: "safe" });
+					}
+					static re = read(p[0]);
+				}
+			`,
+			want: false,
+		},
+		{
+			name: "nested class computed key does not precede outer earlier static field",
+			code: `
+				declare function update(list: string[]): string;
+				declare function read(s: string): unknown;
+				const p = ["\\1(a)"];
+				class Outer {
+					static a = read(p[0]);
+					static b = class Inner {
+						[update(p)] = 1;
+					};
+				}
+			`,
+			want: true,
+		},
+		{
+			name: "outer class computed key precedes nested class static field",
+			code: `
+				declare function update(list: string[]): string;
+				declare function read(s: string): unknown;
+				const p = ["\\1(a)"];
+				class Outer {
+					static a = class Inner {
+						static re = read(p[0]);
+					};
+					[update(p)] = 1;
+				}
+			`,
+			want: false,
+		},
+		{
+			name: "loop around class with static field and static block mutation blocks read",
+			code: `
+				declare function update(list: string[]): unknown;
+				declare function read(s: string): unknown;
+				const p = ["\\1(a)"];
+				for (let i = 0; i < 2; i++) {
+					class C {
+						static re = read(p[0]);
+						static {
+							update(p);
+						}
+					}
+				}
+			`,
+			want: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rootDir := fixtures.GetRootDir()
+			filePath := tspath.ResolvePath(rootDir.Dir, "class-order.ts")
+			fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{filePath: tc.code})
+			program, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", hostfs.CreateCompilerHost(rootDir.Dir, fs))
+			assert.NilError(t, err, "couldn't create program")
+			source := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath))
+			assert.Assert(t, source != nil)
+			typeChecker, done := program.GetTypeChecker(t.Context())
+			defer done()
+			arg := findReadArg(t, source)
+
+			for _, mode := range []string{"checker", "references"} {
+				t.Run(mode, func(t *testing.T) {
+					var evaluator *StaticStringEvaluator
+					if mode == "checker" {
+						evaluator = NewStaticStringEvaluatorWithCallEscapes(typeChecker, source, nil)
+					} else {
+						resolver := &staticEvaluatorTestResolver{resolver: binder.NameResolver{Globals: source.Locals}}
+						evaluator = NewStaticStringEvaluatorWithCallEscapes(nil, source, resolver)
+					}
+					got, ok := evaluator.EvalAtRead(arg)
+					if ok != tc.want || (ok && got != `\1(a)`) {
+						t.Fatalf("EvalAtRead = (%q, %v), want ok = %v", got, ok, tc.want)
+					}
+				})
+			}
+		})
 	}
 }
