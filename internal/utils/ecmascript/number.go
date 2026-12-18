@@ -150,6 +150,57 @@ func NumberParseInt(text string, radix int32) float64 {
 	return math.Copysign(number, sign)
 }
 
+// NumberParseFloat parses the longest StrDecimalLiteral prefix using
+// JavaScript's parseFloat / Number.parseFloat whitespace, sign, Infinity,
+// decimal, and exponent rules.
+func NumberParseFloat(text string) float64 {
+	text = strings.TrimLeftFunc(text, IsWhiteSpaceOrLineTerminator)
+	sign := 1.0
+	if len(text) > 0 && (text[0] == '+' || text[0] == '-') {
+		if text[0] == '-' {
+			sign = -1
+		}
+		text = text[1:]
+	}
+	if strings.HasPrefix(text, "Infinity") {
+		return math.Copysign(math.Inf(1), sign)
+	}
+	end := 0
+	for end < len(text) && text[end] >= '0' && text[end] <= '9' {
+		end++
+	}
+	hasDigits := end > 0
+	if end < len(text) && text[end] == '.' {
+		fracStart := end + 1
+		end = fracStart
+		for end < len(text) && text[end] >= '0' && text[end] <= '9' {
+			end++
+		}
+		hasDigits = hasDigits || end > fracStart
+	}
+	if !hasDigits {
+		return math.NaN()
+	}
+	if end < len(text) && (text[end] == 'e' || text[end] == 'E') {
+		expPos := end + 1
+		if expPos < len(text) && (text[expPos] == '+' || text[expPos] == '-') {
+			expPos++
+		}
+		expDigitsStart := expPos
+		for expPos < len(text) && text[expPos] >= '0' && text[expPos] <= '9' {
+			expPos++
+		}
+		if expPos > expDigitsStart {
+			end = expPos
+		}
+	}
+	number, err := strconv.ParseFloat(text[:end], 64)
+	if math.IsNaN(number) || (err != nil && !errors.Is(err, strconv.ErrRange)) {
+		return math.NaN()
+	}
+	return math.Copysign(number, sign)
+}
+
 // StringToBigInt applies JavaScript's StringToBigInt operation. Decimal
 // strings, including those with leading zeroes, are decimal; only unsigned
 // 0x, 0o, and 0b prefixes select another radix. The boolean is false exactly

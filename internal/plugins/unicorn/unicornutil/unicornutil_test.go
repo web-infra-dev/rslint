@@ -477,6 +477,27 @@ func TestSpaceAroundKeywordFixesUsesESTreeTokenClasses(t *testing.T) {
 			code:   "function clock(){return(consume(value)!);}",
 			target: "consume(value)",
 		},
+		{
+			name:       "start and end of file boundaries",
+			code:       `target()`,
+			target:     `target()`,
+			wantFixes:  0,
+			wantOutput: `target()`,
+		},
+		{
+			name:       "adjacent non-ASCII UTF-8 bytes and punctuation",
+			code:       `const x = "🧪"+target()+1;`,
+			target:     `target()`,
+			wantFixes:  0,
+			wantOutput: `const x = "🧪"+target()+1;`,
+		},
+		{
+			name:       "adjacent uppercase identifier is not a keyword",
+			code:       `FOO(target())`,
+			target:     `target()`,
+			wantFixes:  0,
+			wantOutput: `FOO(target())`,
+		},
 	}
 
 	for _, test := range tests {

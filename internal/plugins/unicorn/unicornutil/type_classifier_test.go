@@ -214,6 +214,101 @@ function run(formatter, opts, limit) {
 	assert.Equal(t, ClassifyTypeAnnotation(ctx, limitAnnotation, options), TypeTarget)
 }
 
+func TestIsIndexedCollectionWithOptionsAndMayContainIteratorType(t *testing.T) {
+	root := fixtures.GetRootDir()
+	tsPath := tspath.ResolvePath(root.Dir, "indexed-and-iterator.ts")
+	tsCode := `
+declare const nullableTypedArray: Uint8Array | undefined;
+declare const nullableStringArray: string[] | null;
+declare const nullableSet: Set<number> | undefined;
+declare const mixedSet: Uint8Array | Set<number>;
+declare const arrayOrIterator: string[] | IteratorObject<string>;
+declare const plainArray: string[];
+declare const target: { get prop(): number; plain: number } | undefined;
+class Box { accessor acc = 1; }
+declare const box: Box;
+void nullableTypedArray;
+void nullableStringArray;
+void nullableSet;
+void mixedSet;
+void arrayOrIterator;
+void plainArray;
+void target?.["prop"];
+void target?.["plain"];
+void box["acc"];
+function shadowed() {
+	interface IteratorObject<T> { some(cb: (x: T) => boolean): boolean; }
+	declare const localIter: string[] | IteratorObject<string>;
+	void localIter;
+}
+`
+	jsPath := tspath.ResolvePath(root.Dir, "jsdoc-variadic-and-iter.js")
+	jsCode := `
+/** @param {...RegExp} restOk */
+function f1(...restOk) { void restOk; }
+/** @param {...RegExp} restMutated */
+function f2(...restMutated) { restMutated = source; void restMutated; }
+/** @param {...RegExp} nonRest */
+function f3(nonRest) { void nonRest; }
+/** @param {any} anyRest */
+function f4(...anyRest) { void anyRest; }
+/** @type {string[] | IteratorObject<string>} */
+const jsIterUnion = getValues();
+void jsIterUnion;
+`
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{tsPath: tsCode, jsPath: jsCode})
+	program, err := hostfs.CreateProgram(true, fs, root.Dir, "tsconfig.json", hostfs.CreateCompilerHost(root.Dir, fs))
+	assert.NilError(t, err)
+	chk, release := program.GetTypeCheckerForFile(t.Context(), program.GetSourceFile(tspath.RootedFilePathFromAbsolute(tsPath)))
+	defer release()
+
+	tsSF := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(tsPath))
+	tsCtx := rule.RuleContext{
+		SourceFile:  tsSF,
+		TypeChecker: chk,
+		Refs:        ruleruntime.NewRefStore(tsSF, program.Options(), chk, ruleruntime.RefStoreInit{}),
+	}
+
+	allowNullish := ArrayReceiverOptions{AllowNullishInMixedUnion: true, ReadJSDoc: true}
+	assert.Assert(t, IsIndexedCollectionWithOptions(tsCtx, findReferenceIdentifier(t, tsSF, "nullableTypedArray"), allowNullish))
+	assert.Assert(t, IsIndexedCollectionWithOptions(tsCtx, findReferenceIdentifier(t, tsSF, "nullableStringArray"), allowNullish))
+	assert.Assert(t, !IsIndexedCollectionWithOptions(tsCtx, findReferenceIdentifier(t, tsSF, "nullableSet"), allowNullish))
+	assert.Assert(t, !IsIndexedCollectionWithOptions(tsCtx, findReferenceIdentifier(t, tsSF, "mixedSet"), allowNullish))
+
+	assert.Assert(t, !MayContainIteratorType(nil, findReferenceIdentifier(t, tsSF, "arrayOrIterator")))
+	assert.Assert(t, MayContainIteratorType(&tsCtx, findReferenceIdentifier(t, tsSF, "arrayOrIterator")))
+	assert.Assert(t, !MayContainIteratorType(&tsCtx, findReferenceIdentifier(t, tsSF, "plainArray")))
+	assert.Assert(t, !MayContainIteratorType(&tsCtx, findReferenceIdentifier(t, tsSF, "localIter")))
+
+	// AccessHasGetter on ElementAccessExpression (optional getter, plain prop, TS auto-accessor).
+	var elemAccesses []*ast.Node
+	var collectElem func(*ast.Node) bool
+	collectElem = func(node *ast.Node) bool {
+		if node != nil && node.Kind == ast.KindElementAccessExpression {
+			elemAccesses = append(elemAccesses, node)
+		}
+		return node.ForEachChild(collectElem)
+	}
+	collectElem(tsSF.AsNode())
+	assert.Equal(t, len(elemAccesses), 3)
+	assert.Assert(t, AccessHasGetter(chk, elemAccesses[0]))
+	assert.Assert(t, !AccessHasGetter(chk, elemAccesses[1]))
+	assert.Assert(t, AccessHasGetter(chk, elemAccesses[2]))
+
+	jsSF := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(jsPath))
+	jsCtx := rule.RuleContext{
+		SourceFile:  jsSF,
+		TypeChecker: chk,
+		Refs:        ruleruntime.NewRefStore(jsSF, program.Options(), chk, ruleruntime.RefStoreInit{}),
+	}
+	restOpts := ArrayReceiverOptions{CheckArrayProducers: true, ReadJSDoc: true}
+	assert.Assert(t, IsArrayWithOptions(jsCtx, findReferenceIdentifier(t, jsSF, "restOk"), restOpts))
+	assert.Assert(t, !IsArrayWithOptions(jsCtx, findReferenceIdentifier(t, jsSF, "restMutated"), restOpts))
+	assert.Assert(t, !IsArrayWithOptions(jsCtx, findReferenceIdentifier(t, jsSF, "nonRest"), restOpts))
+	assert.Assert(t, !IsArrayWithOptions(jsCtx, findReferenceIdentifier(t, jsSF, "anyRest"), restOpts))
+	assert.Assert(t, MayContainIteratorType(&jsCtx, findReferenceIdentifier(t, jsSF, "jsIterUnion")))
+}
+
 func findReferenceIdentifier(t *testing.T, sourceFile *ast.SourceFile, name string) *ast.Node {
 	t.Helper()
 	var found *ast.Node

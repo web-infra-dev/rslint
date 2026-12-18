@@ -508,7 +508,7 @@ func classifyStringCheckerType(ctx rule.RuleContext, t *checker.Type) TypeClass 
 		}
 		return combineStringIntersection(classes)
 	}
-	if utils.IsTypeFlagSet(t, checker.TypeFlagsStringLiteral) ||
+	if utils.IsTypeFlagSet(t, checker.TypeFlagsStringLike) ||
 		(utils.IsIntrinsicType(t) && t.AsIntrinsicType().IntrinsicName() == "string") {
 		return TypeTarget
 	}
