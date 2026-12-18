@@ -1,24 +1,36 @@
 package prefer_map_from_entries_test
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/bundled"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	"github.com/microsoft/TypeScript/tsc/shim/vfs/cachedvfs"
+	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_map_from_entries"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestPreferMapFromEntriesExtras(t *testing.T) {
 	r := prefer_map_from_entries.PreferMapFromEntriesRule
 
 	valid := []rule_tester.ValidTestCase{
-		// Resource management declarations are not plain const bindings
+		// Resource management declarations and var are not plain const bindings
 		{Code: `using object = Object.fromEntries([["foo", 1]]); object.foo;`, FileName: "file.ts"},
 		{Code: `async function f() { await using object = Object.fromEntries([["foo", 1]]); object.foo; }`, FileName: "file.ts"},
+		{Code: `var object = Object.fromEntries([["foo", 1]]); object.foo;`, FileName: "file.js"},
+		// Unused binding or merged interface declaration
+		{Code: `const object = Object.fromEntries(Object.entries(source));`, FileName: "file.js"},
+		{Code: `const object = Object.fromEntries([["foo", 1]]); interface object {} object.foo;`, FileName: "file.ts"},
 		// JSX member expressions parse as PropertyAccessExpression in tsgo
 		{Code: `const object = Object.fromEntries([["Foo", Comp]]); <object.Foo />;`, FileName: "file.tsx"},
 		// Type queries and exports must prevent conversion
@@ -26,13 +38,43 @@ func TestPreferMapFromEntriesExtras(t *testing.T) {
 		{Code: `const object = Object.fromEntries(Object.entries(source)); export type {object}; object.foo;`, FileName: "file.ts"},
 		{Code: `const object = Object.fromEntries(Object.entries(source)); export {type object as Foo}; object.foo;`, FileName: "file.ts"},
 		{Code: `const object = Object.fromEntries(Object.entries(source)); export default object; object.foo;`, FileName: "file.js"},
-		// Self-shadowing global names and inner-scope Object shadowing
+		// Self-shadowing global names, runtime namespace shadowing, and inner-scope Object shadowing
 		{Code: `const Object = Object.fromEntries([["foo", 1]]); Object.foo;`, FileName: "file.js"},
 		{Code: `const Map = Object.fromEntries([["foo", 1]]); Map.foo;`, FileName: "file.js"},
+		{Code: `namespace Map { export const x = 1; } const object = Object.fromEntries([["foo", 1]]); object.foo;`, FileName: "file.ts"},
 		{Code: `const object = Object.fromEntries([["foo", 1]]); function f(Object) { return Object.keys(object); }`, FileName: "file.js"},
-		// Computed key side effects: object spread and String.raw tagged template
+		// with statements can intercept Object, Map, or the binding itself
+		{Code: `with (env) { const object = Object.fromEntries([["foo", 1]]); object.foo; }`, FileName: "file.js"},
+		{Code: `const object = Object.fromEntries([["foo", 1]]); with (env) { object.foo; }`, FileName: "file.js"},
+		{Code: `const object = Object.fromEntries([["foo", 1]]); with (env) { Object.keys(object); }`, FileName: "file.js"},
+		// Computed key side effects: getters, object spread, String.raw, JSX, class extends / static blocks
 		{Code: `const object = Object.fromEntries([["foo", 1]]); object[({...items}, "foo")];`, FileName: "file.js"},
 		{Code: "const object = Object.fromEntries([[\"foo\", 1]]); object[(String.raw`x`, \"foo\")];", FileName: "file.js"},
+		{Code: `const object = Object.fromEntries([["foo", 1]]); object[(obj.getter, "foo")];`, FileName: "file.js"},
+		{Code: `const object = Object.fromEntries([["foo", 1]]); object[({ get a() { sideEffect(); } }.a, "foo")];`, FileName: "file.js"},
+		{Code: `const object = Object.fromEntries([["foo", 1]]); object[(<Comp />, "foo")];`, FileName: "file.tsx"},
+		{Code: `const object = Object.fromEntries([["foo", 1]]); object[(class { static { throw 1; } }, "foo")];`, FileName: "file.js"},
+		{Code: `const object = Object.fromEntries([["foo", 1]]); object[(class extends Base {}, "foo")];`, FileName: "file.js"},
+		// new callees containing tagged templates cannot contain CallExpression
+		{Code: "const object = Object.fromEntries(Object.entries(source)); new object.foo.bar`tag`;", FileName: "file.js"},
+		{Code: "const object = Object.fromEntries(Object.entries(source)); new object.foo.bar`tag`();", FileName: "file.js"},
+		{Code: "const object = Object.fromEntries(Object.entries(source)); new object.foo.bar`tag`.baz();", FileName: "file.js"},
+		// Unparenthesized chained decorators cannot contain CallExpression before further access/call
+		{Code: `const object = Object.fromEntries(Object.entries(source)); @object.dec.sub class C {}`, FileName: "file.ts"},
+		{Code: `const object = Object.fromEntries(Object.entries(source)); @object.dec.sub() class C {}`, FileName: "file.ts"},
+		// Explicit TS type arguments on Object.values / Object.entries must not be dropped
+		{Code: `const object = Object.fromEntries(Object.entries(source)); Object.values<number>(object);`, FileName: "file.ts"},
+		{Code: `const object = Object.fromEntries(Object.entries(source)); Object.entries<number>(object);`, FileName: "file.ts"},
+		// Object.entries and Object.hasOwn invalid shapes
+		{Code: `const object = Object.fromEntries(Object.entries(...source)); object.foo;`, FileName: "file.js"},
+		{Code: `const object = Object.fromEntries(Object.entries()); object.foo;`, FileName: "file.js"},
+		{Code: `const object = Object.fromEntries(Object.entries(source, extra)); object.foo;`, FileName: "file.js"},
+		{Code: `const object = Object.fromEntries(Object.entries?.(source)); object.foo;`, FileName: "file.js"},
+		{Code: `const object = Object.fromEntries(Object?.entries(source)); object.foo;`, FileName: "file.js"},
+		{Code: `const object = Object.fromEntries(Object.entries(source)); Object.hasOwn(object, "foo", extra);`, FileName: "file.js"},
+		{Code: `const object = Object.fromEntries(Object.entries(source)); Object.hasOwn(object, "f" + "oo");`, FileName: "file.js"},
+		{Code: `const object = Object.fromEntries(Object.entries(source)); Object.hasOwn(object, 1);`, FileName: "file.js"},
+		{Code: `const object = Object.fromEntries(Object.entries(source)); Object.hasOwn?.(object, "foo");`, FileName: "file.js"},
 		// Optional chaining inside key or enclosing chain expression
 		{Code: `const object = Object.fromEntries([["foo", 1]]); object[null?.foo];`, FileName: "file.js"},
 		{Code: `const object = Object.fromEntries([["foo", 1]]); a?.b(object.foo);`, FileName: "file.js"},
@@ -47,6 +89,7 @@ func TestPreferMapFromEntriesExtras(t *testing.T) {
 		{Code: `const object = Object.fromEntries(Object.entries(source)); for (object.foo of source) {}`, FileName: "file.js"},
 		{Code: `const object = Object.fromEntries(Object.entries(source)); const x = (object.foo = 1);`, FileName: "file.js"},
 		{Code: `const object = Object.fromEntries(Object.entries(source)); object.foo = Object.keys(object);`, FileName: "file.js"},
+		{Code: `const object = Object.fromEntries([["foo", 1]]); object[(object.bar, "foo")];`, FileName: "file.js"},
 		// Direct eval in another case of the same switch CaseBlock
 		{Code: `switch (x) { case 1: const object = Object.fromEntries([["a", 1]]); object.a; break; case 2: eval("object.a"); }`, FileName: "file.js"},
 		// Empty or incomplete entry arrays and array-index keys
@@ -85,12 +128,48 @@ func TestPreferMapFromEntriesExtras(t *testing.T) {
 				expectedError(1, 72, 1, 104, expectedSuggestion(`namespace Map { export type Entry = [string, number]; } const object = new Map([["foo", 1]]); object.get('foo');`)),
 			},
 		},
+		// Re-export from another module does not export the local binding
+		{
+			Code:     `export type {object} from "./other"; const object = Object.fromEntries([["foo", 1]]); object.foo;`,
+			FileName: "file.ts",
+			Errors: []rule_tester.InvalidTestCaseError{
+				expectedError(1, 53, 1, 85, expectedSuggestion(`export type {object} from "./other"; const object = new Map([["foo", 1]]); object.get('foo');`)),
+			},
+		},
 		// Direct eval in switch discriminant cannot access const bindings inside case clauses
 		{
 			Code:     `switch (eval("x")) { case 1: const object = Object.fromEntries([["foo", 1]]); object.foo; }`,
 			FileName: "file.js",
 			Output:   []string{`switch (eval("x")) { case 1: const object = new Map([["foo", 1]]); object.get('foo'); }`},
 			Errors:   []rule_tester.InvalidTestCaseError{expectedError(1, 45, 1, 77)},
+		},
+		// try/catch/finally isolate direct eval across sibling blocks, and class static blocks work
+		{
+			Code:     `try { const object = Object.fromEntries([["foo", 1]]); object.foo; } catch { eval("x"); } finally { eval("y"); }`,
+			FileName: "file.js",
+			Output:   []string{`try { const object = new Map([["foo", 1]]); object.get('foo'); } catch { eval("x"); } finally { eval("y"); }`},
+			Errors:   []rule_tester.InvalidTestCaseError{expectedError(1, 22, 1, 54)},
+		},
+		{
+			Code:     `class C { static { const object = Object.fromEntries([["foo", 1]]); object.foo; } }`,
+			FileName: "file.js",
+			Output:   []string{`class C { static { const object = new Map([["foo", 1]]); object.get('foo'); } }`},
+			Errors:   []rule_tester.InvalidTestCaseError{expectedError(1, 35, 1, 67)},
+		},
+		// Direct decorator, parenthesized chained decorator, and decorator call argument remain valid
+		{
+			Code:     `const object = Object.fromEntries(Object.entries(source)); @object.dec @(object.dec.sub) @make(object.arg) class C {}`,
+			FileName: "file.ts",
+			Errors: []rule_tester.InvalidTestCaseError{
+				expectedError(1, 16, 1, 58, expectedSuggestion(`const object = new Map(Object.entries(source)); @object.get('dec') @(object.get('dec').sub) @make(object.get('arg')) class C {}`)),
+			},
+		},
+		// with statement expression itself (outside with body) is unaffected
+		{
+			Code:     `const object = Object.fromEntries([["foo", 1]]); with (object.foo) {}`,
+			FileName: "file.js",
+			Output:   []string{`const object = new Map([["foo", 1]]); with (object.get('foo')) {}`},
+			Errors:   []rule_tester.InvalidTestCaseError{expectedError(1, 16, 1, 48)},
 		},
 		// Global script binding whose name collides with a DOM lib global
 		{
@@ -99,19 +178,26 @@ func TestPreferMapFromEntriesExtras(t *testing.T) {
 			Output:   []string{`const status = new Map([["foo", 1]]); status.get('foo');`},
 			Errors:   []rule_tester.InvalidTestCaseError{expectedError(1, 16, 1, 48)},
 		},
-		// Non-canonical numeric strings and negative numbers are valid map keys
+		// Non-canonical numeric strings, template literal entry keys, empty string key, and negative numbers
 		{
-			Code:     `const object = Object.fromEntries([["01", 1], ["-0", 2]]); object["01"]; object[-1];`,
+			Code:     "const object = Object.fromEntries([[`01`, 1], [\"-0\", 2], [\"\", 3]]); object[\"01\"]; object[-1]; object[\"\"];",
 			FileName: "file.js",
-			Output:   []string{`const object = new Map([["01", 1], ["-0", 2]]); object.get('01'); object.get('-1');`},
-			Errors:   []rule_tester.InvalidTestCaseError{expectedError(1, 16, 1, 58)},
+			Output:   []string{"const object = new Map([[`01`, 1], [\"-0\", 2], [\"\", 3]]); object.get('01'); object.get('-1'); object.get('');"},
+			Errors:   []rule_tester.InvalidTestCaseError{expectedError(1, 16, 1, 67)},
 		},
-		// String escaping in keys
+		// String escaping and Unicode escape in fromEntries identifier
 		{
-			Code:     "const object = Object.fromEntries([[\"a'b\\\\c\\nd\", 1]]); object[\"a'b\\\\c\\nd\"];",
+			Code:     "const object = Object.\\u0066romEntries([[\"a'b\\\\c\\nd\\u2028\", 1]]); object[\"a'b\\\\c\\nd\\u2028\"];",
 			FileName: "file.js",
-			Output:   []string{"const object = new Map([[\"a'b\\\\c\\nd\", 1]]); object.get('a\\'b\\\\c\\nd');"},
-			Errors:   []rule_tester.InvalidTestCaseError{expectedError(1, 16, 1, 54)},
+			Output:   []string{"const object = new Map([[\"a'b\\\\c\\nd\\u2028\", 1]]); object.get('a\\'b\\\\c\\nd\\u{2028}');"},
+			Errors:   []rule_tester.InvalidTestCaseError{expectedError(1, 16, 1, 65)},
+		},
+		// Object.hasOwn with prototype/index string keys and parenthesized Object.keys receiver
+		{
+			Code:     `const object = Object.fromEntries(Object.entries(source)); Object.hasOwn(object, "toString"); Object.hasOwn(object, "0"); Object.keys((object));`,
+			FileName: "file.js",
+			Output:   []string{`const object = new Map(Object.entries(source)); object.has('toString'); object.has('0'); [...(object).keys()];`},
+			Errors:   []rule_tester.InvalidTestCaseError{expectedError(1, 16, 1, 58)},
 		},
 		// JSX expression container (not a JSX tag name)
 		{
@@ -156,12 +242,25 @@ func TestPreferMapFromEntriesExtras(t *testing.T) {
 			Output:   []string{"const object = new Map(Object.entries(source));\nif (cond) [...object.keys()];\nif (cond) (object).delete('foo');"},
 			Errors:   []rule_tester.InvalidTestCaseError{expectedError(1, 16, 1, 58)},
 		},
-		// Keyword adjacency when Object.hasOwn callee was parenthesized
+		// Keyword adjacency when Object.hasOwn callee or assignment LHS was parenthesized
 		{
-			Code:     `function f() { const object = Object.fromEntries(Object.entries(source)); return(Object.hasOwn)(object, "foo"); }`,
+			Code:     `function f() { const object = Object.fromEntries(Object.entries(source)); if (cond) {} else(object.foo) = 1; do(object.bar) = 2; while (false); return(Object.hasOwn)(object, "foo"); }`,
 			FileName: "file.js",
-			Output:   []string{`function f() { const object = new Map(Object.entries(source)); return object.has('foo'); }`},
+			Output:   []string{`function f() { const object = new Map(Object.entries(source)); if (cond) {} else object.set('foo', 1); do object.set('bar', 2); while (false); return object.has('foo'); }`},
 			Errors:   []rule_tester.InvalidTestCaseError{expectedError(1, 31, 1, 73)},
+		},
+		// Multiple declarations in one file (reusing per-file state; interleaved spans fix across two passes)
+		{
+			Code:     "const a = Object.fromEntries([[\"x\", 1]]);\nconst b = Object.fromEntries(Object.entries(src));\na.x;\nb.y;",
+			FileName: "file.js",
+			Output: []string{
+				"const a = new Map([[\"x\", 1]]);\nconst b = Object.fromEntries(Object.entries(src));\na.get('x');\nb.y;",
+				"const a = new Map([[\"x\", 1]]);\nconst b = new Map(Object.entries(src));\na.get('x');\nb.get('y');",
+			},
+			Errors: []rule_tester.InvalidTestCaseError{
+				expectedError(1, 11, 1, 41),
+				expectedError(2, 11, 2, 50),
+			},
 		},
 		// Ordinary block comment containing @type does not trigger JS type review, while /** @returns */ and /* @TS-CHECK */ do
 		{
@@ -196,6 +295,60 @@ func TestPreferMapFromEntriesExtras(t *testing.T) {
 	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &r, valid, invalid)
 }
 
+func TestPreferMapFromEntriesMalformedSyntax(t *testing.T) {
+	r := prefer_map_from_entries.PreferMapFromEntriesRule
+	cases := []struct {
+		name string
+		code string
+	}{
+		{name: "incomplete-property-read", code: `const object = Object.fromEntries([["foo", 1]]); object.;`},
+		{name: "incomplete-property-delete", code: `const object = Object.fromEntries([["foo", 1]]); delete object.;`},
+		{name: "incomplete-property-assign", code: `const object = Object.fromEntries([["foo", 1]]); object. = 1;`},
+		{name: "incomplete-assign-rhs", code: `const object = Object.fromEntries([["foo", 1]]); object.foo = ;`},
+		{name: "incomplete-assign-empty-parens", code: `const object = Object.fromEntries([["foo", 1]]); object.foo = ();`},
+		{name: "missing-binding-name", code: `const = Object.fromEntries([["foo", 1]]); Object.hasOwn(, "foo");`},
+	}
+
+	tmpDir := t.TempDir()
+	fs := bundled.WrapFS(cachedvfs.From(osvfs.FS()))
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			filePath := tspath.NormalizePath(filepath.Join(tmpDir, tc.name+".js"))
+			if err := os.WriteFile(filePath, []byte(tc.code), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			host := hostfs.CreateCompilerHost(tmpDir, fs)
+			compilerProgram, err := hostfs.CreateProgramFromOptionsLenient(true, &core.CompilerOptions{
+				AllowJs: core.TSTrue,
+				NoEmit:  core.TSTrue,
+				NoLib:   core.TSTrue,
+			}, []string{filePath}, host)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var diagnostics []rule.RuleDiagnostic
+			linter.LintSingleFile(linter.LintSingleFileOptions{
+				Program: lintprogram.NewFromCompiler(compilerProgram),
+				File:    filePath,
+				GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+					return []rule.ConfiguredRule{{
+						Name:     r.Name,
+						Severity: rule.SeverityError,
+						Run:      func(ctx rule.RuleContext) rule.RuleListeners { return r.Run(ctx, nil) },
+					}}
+				},
+				Consumer: rule.DiagnosticConsumer{
+					Demand: rule.EditDemandAll,
+					Report: func(d rule.RuleDiagnostic) { diagnostics = append(diagnostics, d) },
+				},
+			})
+			if len(diagnostics) != 0 {
+				t.Fatalf("expected 0 diagnostics for malformed input %q, got %+v", tc.code, diagnostics)
+			}
+		})
+	}
+}
+
 func TestPreferMapFromEntriesEditDemand(t *testing.T) {
 	r := prefer_map_from_entries.PreferMapFromEntriesRule
 	cases := []struct {
@@ -212,14 +365,25 @@ func TestPreferMapFromEntriesEditDemand(t *testing.T) {
 			expectAutofix: true,
 		},
 		{
+			name:          "jsdoc-js-suggestion",
+			fileName:      "edit-demand-jsdoc.js",
+			code:          "/** @type {number} */\nconst object = Object.fromEntries([[\"foo\", 1]]); object.foo;",
+			expectSuggest: true,
+		},
+		{
 			name:          "typescript-suggestion",
 			fileName:      "edit-demand.ts",
 			code:          `const object = Object.fromEntries([["foo", 1]]); object.foo;`,
 			expectSuggest: true,
 		},
 		{
-			name:     "comment-suppressed",
+			name:     "comment-suppressed-js",
 			fileName: "edit-demand-comment.js",
+			code:     `const object = Object.fromEntries([["foo", 1]]); object /* keep */ .foo;`,
+		},
+		{
+			name:     "comment-suppressed-ts",
+			fileName: "edit-demand-comment.ts",
 			code:     `const object = Object.fromEntries([["foo", 1]]); object /* keep */ .foo;`,
 		},
 	}

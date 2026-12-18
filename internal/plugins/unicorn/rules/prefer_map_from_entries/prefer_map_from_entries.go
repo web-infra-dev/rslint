@@ -57,11 +57,22 @@ type ruleState struct {
 	keyEvaluator    *staticeval.StaticStringEvaluator
 	typeOnlyExports map[string]struct{}
 	exportsScanned  bool
+	evalMayExist    uint8 // 0 = unknown, 1 = false, 2 = true
 	typeReviewState uint8 // 0 = unknown, 1 = false, 2 = true
 }
 
 func (s *ruleState) hasDirectEval(scopeBlock *ast.Node) bool {
 	if scopeBlock == nil {
+		return false
+	}
+	if s.evalMayExist == 0 {
+		if utils.SourceFileMayHaveIdentifier(s.ctx.SourceFile, "eval") {
+			s.evalMayExist = 2
+		} else {
+			s.evalMayExist = 1
+		}
+	}
+	if s.evalMayExist == 1 {
 		return false
 	}
 	if found, ok := s.directEvalCache[scopeBlock]; ok {
@@ -124,6 +135,7 @@ func (s *ruleState) checkVariableDeclaration(node *ast.Node) {
 
 	nameNode := decl.Name()
 	if nameNode == nil || !ast.IsIdentifier(nameNode) ||
+		ast.NodeIsMissing(nameNode) ||
 		utils.ESTreeType(node) != nil ||
 		utils.GetVarDeclListKind(node.Parent) != "const" ||
 		utils.IsInAmbientContext(node) ||
@@ -132,17 +144,17 @@ func (s *ruleState) checkVariableDeclaration(node *ast.Node) {
 	}
 
 	ctx := s.ctx
+	sym := node.Symbol()
+	if sym == nil || ctx.Refs == nil || authoredDeclarationCount(sym) != 1 {
+		return
+	}
+
 	fromEntriesCall, ok := matchObjectFromEntriesCall(ctx, init)
 	if !ok {
 		return
 	}
 
 	if isTopLevelVariableDeclaration(node, ctx.SourceFile) && s.isTypeOnlyExported(nameNode.Text()) {
-		return
-	}
-
-	sym := node.Symbol()
-	if sym == nil || authoredDeclarationCount(sym) != 1 || ctx.Refs == nil {
 		return
 	}
 
@@ -185,6 +197,9 @@ var PreferMapFromEntriesRule = rule.Rule{
 	Name:   "unicorn/prefer-map-from-entries",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "fromEntries") {
+			return nil
+		}
 		state := ruleState{ctx: ctx}
 		return rule.RuleListeners{
 			ast.KindVariableDeclaration: state.checkVariableDeclaration,
@@ -237,7 +252,11 @@ func (op mapOperation) replacement(sf *ast.SourceFile, fixRange core.TextRange) 
 	case opMemberGet:
 		return nodeText(sf, op.receiver) + ".get(" + unicornutil.QuoteString(op.key, '\'') + ")"
 	case opMemberSet:
-		return nodeText(sf, op.receiver) + ".set(" + unicornutil.QuoteString(op.key, '\'') + ", " + callArgumentText(sf, op.valueNode) + ")"
+		text := nodeText(sf, op.receiver) + ".set(" + unicornutil.QuoteString(op.key, '\'') + ", " + callArgumentText(sf, op.valueNode) + ")"
+		if utils.NeedsLeadingSpaceForReplacement(sf.Text(), fixRange.Pos(), text) {
+			return " " + text
+		}
+		return text
 	case opMemberDelete:
 		text := nodeText(sf, op.receiver) + ".delete(" + unicornutil.QuoteString(op.key, '\'') + ")"
 		if unicornutil.NeedsSemicolonBefore(sf, op.node, text) {
@@ -253,17 +272,22 @@ func buildConversionFixes(ctx rule.RuleContext, rawCallee *ast.Node, operations 
 	sf := ctx.SourceFile
 	calleeRange := nodeTextRange(sf, rawCallee)
 	comments := ctx.Comments.All()
-	if utils.HasCommentInSpan(comments, calleeRange.Pos(), calleeRange.End()) {
-		return nil
+	if len(comments) > 0 {
+		if utils.HasCommentInSpan(comments, calleeRange.Pos(), calleeRange.End()) {
+			return nil
+		}
+		for _, op := range operations {
+			r := nodeTextRange(sf, op.node)
+			if utils.HasCommentInSpan(comments, r.Pos(), r.End()) {
+				return nil
+			}
+		}
 	}
 
 	fixes := make([]rule.RuleFix, 0, 1+len(operations))
 	fixes = append(fixes, rule.RuleFixReplaceRange(calleeRange, "new Map"))
 	for _, op := range operations {
 		fixRange := nodeTextRange(sf, op.node)
-		if utils.HasCommentInSpan(comments, fixRange.Pos(), fixRange.End()) {
-			return nil
-		}
 		fixes = append(fixes, rule.RuleFixReplaceRange(fixRange, op.replacement(sf, fixRange)))
 	}
 	return fixes
@@ -288,7 +312,8 @@ func isExportedVariableDeclaration(decl *ast.Node) bool {
 }
 
 func isTopLevelVariableDeclaration(decl *ast.Node, sf *ast.SourceFile) bool {
-	return decl.Parent != nil &&
+	return sf != nil &&
+		decl.Parent != nil &&
 		decl.Parent.Parent != nil &&
 		decl.Parent.Parent.Kind == ast.KindVariableStatement &&
 		decl.Parent.Parent.Parent == sf.AsNode()
@@ -343,8 +368,8 @@ func authoredDeclarationCount(sym *ast.Symbol) int {
 }
 
 func isGlobalNameAvailable(ctx rule.RuleContext, location *ast.Node, name string) bool {
-	if ctx.Refs == nil {
-		return !utils.IsShadowed(location, name)
+	if location.Flags&ast.NodeFlagsInWithStatement != 0 {
+		return false
 	}
 	if ctx.Refs.HasImplicitWrapperBinding(name) {
 		return false
@@ -402,11 +427,11 @@ func isStringKeyEntriesArray(node *ast.Node) bool {
 	if node.Kind != ast.KindArrayLiteralExpression {
 		return false
 	}
-	elements := node.AsArrayLiteralExpression().Elements.Nodes
-	if len(elements) == 0 {
+	list := node.AsArrayLiteralExpression().Elements
+	if list == nil || len(list.Nodes) == 0 {
 		return false
 	}
-	for _, element := range elements {
+	for _, element := range list.Nodes {
 		if element.Kind == ast.KindSpreadElement || !isStringKeyEntry(element) {
 			return false
 		}
@@ -419,11 +444,11 @@ func isStringKeyEntry(node *ast.Node) bool {
 	if node == nil || node.Kind != ast.KindArrayLiteralExpression {
 		return false
 	}
-	elements := node.AsArrayLiteralExpression().Elements.Nodes
-	if len(elements) < 2 || elements[0].Kind == ast.KindSpreadElement {
+	list := node.AsArrayLiteralExpression().Elements
+	if list == nil || len(list.Nodes) < 2 || list.Nodes[0].Kind == ast.KindSpreadElement {
 		return false
 	}
-	key, ok := utils.GetStaticStringLiteralValue(utils.ESTreeRuntimeExpression(elements[0]))
+	key, ok := utils.GetStaticStringLiteralValue(utils.ESTreeRuntimeExpression(list.Nodes[0]))
 	return ok && !isArrayIndexPropertyName(key)
 }
 
@@ -494,6 +519,9 @@ func (s *ruleState) collectReferenceOperations(sym *ast.Symbol) []mapOperation {
 	sorted := true
 	prevPos := -1
 	for _, ref := range refs {
+		if utils.CrossesWithScope(ref, sym) {
+			return nil
+		}
 		op, ok := getObjectMethodCallOperation(ctx, ref)
 		if !ok {
 			op, ok = s.getMemberExpressionOperation(ref)
@@ -533,7 +561,7 @@ func (s *ruleState) collectReferenceOperations(sym *ast.Symbol) []mapOperation {
 
 func getObjectMethodCallOperation(ctx rule.RuleContext, identifier *ast.Node) (mapOperation, bool) {
 	parent := utils.ESTreeParent(identifier)
-	if parent == nil || parent.Kind != ast.KindCallExpression {
+	if parent == nil || parent.Kind != ast.KindCallExpression || parent.AsCallExpression().TypeArguments != nil {
 		return mapOperation{}, false
 	}
 
@@ -577,11 +605,10 @@ func getObjectMethodCallOperation(ctx rule.RuleContext, identifier *ast.Node) (m
 		return mapOperation{}, false
 	}
 	return mapOperation{
-		kind:       opObjectIterable,
-		node:       parent,
-		identifier: identifier,
-		receiver:   args[0],
-		method:     method,
+		kind:     opObjectIterable,
+		node:     parent,
+		receiver: args[0],
+		method:   method,
 	}, true
 }
 
@@ -597,7 +624,8 @@ func (s *ruleState) getMemberExpressionOperation(identifier *ast.Node) (mapOpera
 	if isTypeScriptExpressionWrapper(memberParent) ||
 		isInDestructuringPattern(parent) ||
 		isWithinNewExpressionCallee(parent) ||
-		memberContainsOptionalChain(parent) ||
+		isInUnparenthesizedChainedDecorator(parent) ||
+		unicornutil.ContainsOptionalChain(parent) ||
 		isWithinChainExpression(parent) {
 		return mapOperation{}, false
 	}
@@ -611,16 +639,17 @@ func (s *ruleState) getMemberExpressionOperation(identifier *ast.Node) (mapOpera
 
 	if isAssignmentTarget(parent, memberParent) {
 		bin := memberParent.AsBinaryExpression()
-		if bin.OperatorToken.Kind != ast.KindEqualsToken || !isStandaloneExpression(memberParent) {
+		if bin.OperatorToken.Kind != ast.KindEqualsToken ||
+			ast.NodeIsMissing(utils.ESTreeRuntimeExpression(bin.Right)) ||
+			!isStandaloneExpression(memberParent) {
 			return mapOperation{}, false
 		}
 		return mapOperation{
-			kind:       opMemberSet,
-			node:       memberParent,
-			identifier: identifier,
-			receiver:   receiver,
-			key:        propertyName,
-			valueNode:  bin.Right,
+			kind:      opMemberSet,
+			node:      memberParent,
+			receiver:  receiver,
+			key:       propertyName,
+			valueNode: bin.Right,
 		}, true
 	}
 
@@ -629,31 +658,30 @@ func (s *ruleState) getMemberExpressionOperation(identifier *ast.Node) (mapOpera
 			return mapOperation{}, false
 		}
 		return mapOperation{
-			kind:       opMemberDelete,
-			node:       memberParent,
-			identifier: identifier,
-			receiver:   receiver,
-			key:        propertyName,
+			kind:     opMemberDelete,
+			node:     memberParent,
+			receiver: receiver,
+			key:      propertyName,
 		}, true
 	}
 
-	if isUpdateTarget(parent, memberParent) ||
-		isCallLikeTarget(parent, memberParent) ||
-		isForInOrOfTarget(parent, memberParent) {
+	if unicornutil.IsReferenceContext(parent) {
 		return mapOperation{}, false
 	}
 
 	return mapOperation{
-		kind:       opMemberGet,
-		node:       parent,
-		identifier: identifier,
-		receiver:   receiver,
-		key:        propertyName,
+		kind:     opMemberGet,
+		node:     parent,
+		receiver: receiver,
+		key:      propertyName,
 	}, true
 }
 
 func (s *ruleState) staticMemberPropertyName(node *ast.Node) (string, bool) {
 	if node.Kind == ast.KindPropertyAccessExpression {
+		if ast.NodeIsMissing(node.AsPropertyAccessExpression().Name()) {
+			return "", false
+		}
 		return utils.AccessExpressionStaticName(node)
 	}
 	key := node.AsElementAccessExpression().ArgumentExpression
@@ -671,31 +699,38 @@ func (s *ruleState) staticMemberPropertyName(node *ast.Node) (string, bool) {
 
 func hasPossibleSideEffect(node *ast.Node) bool {
 	var evaluator *staticeval.StaticStringEvaluator
-	if evaluator.HasSideEffect(node, false) {
+	if evaluator.HasSideEffect(node, true) {
 		return true
 	}
-	return containsSpreadOrTag(node)
+	return containsImplicitSideEffect(node)
 }
 
-func containsSpreadOrTag(node *ast.Node) bool {
+func containsImplicitSideEffect(node *ast.Node) bool {
 	if node == nil || utils.IsJSDocSyntaxNode(node) {
 		return false
 	}
 	if node.Kind == ast.KindExpressionWithTypeArguments {
-		return !ast.IsPartOfTypeNode(node) && containsSpreadOrTag(node.Expression())
+		return !ast.IsPartOfTypeNode(node) && containsImplicitSideEffect(node.Expression())
 	}
 	if ast.IsTypeNode(node) {
 		return false
 	}
 	switch node.Kind {
-	case ast.KindSpreadElement, ast.KindSpreadAssignment, ast.KindTaggedTemplateExpression:
+	case ast.KindSpreadElement,
+		ast.KindSpreadAssignment,
+		ast.KindTaggedTemplateExpression,
+		ast.KindJsxElement,
+		ast.KindJsxSelfClosingElement,
+		ast.KindJsxFragment,
+		ast.KindClassStaticBlockDeclaration,
+		ast.KindHeritageClause:
 		return true
 	}
-	return node.ForEachChild(containsSpreadOrTag)
+	return node.ForEachChild(containsImplicitSideEffect)
 }
 
 func isTypeScriptExpressionWrapper(node *ast.Node) bool {
-	if node == nil || utils.IsJSDocTypeCastWrapper(node) {
+	if node == nil {
 		return false
 	}
 	switch node.Kind {
@@ -739,34 +774,33 @@ func isWithinNewExpressionCallee(node *ast.Node) bool {
 			node = parent
 			continue
 		}
+		if parent.Kind == ast.KindTaggedTemplateExpression && utils.ESTreeRuntimeExpression(parent.AsTaggedTemplateExpression().Tag) == node {
+			node = parent
+			continue
+		}
 		return ast.IsNewExpression(parent) && utils.ESTreeRuntimeExpression(parent.Expression()) == node
 	}
 }
 
-func memberContainsOptionalChain(member *ast.Node) bool {
-	if ast.IsOptionalChain(member) {
-		return true
-	}
-	if member.Kind == ast.KindElementAccessExpression {
-		return containsOptionalChain(member.AsElementAccessExpression().ArgumentExpression)
+func isInUnparenthesizedChainedDecorator(node *ast.Node) bool {
+	for cur := node; cur != nil && cur.Parent != nil; cur = cur.Parent {
+		parent := cur.Parent
+		switch parent.Kind {
+		case ast.KindDecorator:
+			return cur != node && parent.Expression() == cur
+		case ast.KindPropertyAccessExpression, ast.KindElementAccessExpression, ast.KindCallExpression:
+			if parent.Expression() != cur {
+				return false
+			}
+		case ast.KindTaggedTemplateExpression:
+			if parent.AsTaggedTemplateExpression().Tag != cur {
+				return false
+			}
+		default:
+			return false
+		}
 	}
 	return false
-}
-
-func containsOptionalChain(node *ast.Node) bool {
-	if node == nil || utils.IsJSDocSyntaxNode(node) {
-		return false
-	}
-	if node.Kind == ast.KindExpressionWithTypeArguments {
-		return !ast.IsPartOfTypeNode(node) && containsOptionalChain(node.Expression())
-	}
-	if ast.IsTypeNode(node) {
-		return false
-	}
-	if ast.IsOptionalChain(node) {
-		return true
-	}
-	return node.ForEachChild(containsOptionalChain)
 }
 
 func isWithinChainExpression(node *ast.Node) bool {
@@ -799,45 +833,6 @@ func isDeleteTarget(node, parent *ast.Node) bool {
 		utils.ESTreeRuntimeExpression(parent.Expression()) == node
 }
 
-func isUpdateTarget(node, parent *ast.Node) bool {
-	if parent == nil {
-		return false
-	}
-	switch parent.Kind {
-	case ast.KindPostfixUnaryExpression:
-		op := parent.AsPostfixUnaryExpression()
-		return (op.Operator == ast.KindPlusPlusToken || op.Operator == ast.KindMinusMinusToken) &&
-			utils.ESTreeRuntimeExpression(op.Operand) == node
-	case ast.KindPrefixUnaryExpression:
-		op := parent.AsPrefixUnaryExpression()
-		return (op.Operator == ast.KindPlusPlusToken || op.Operator == ast.KindMinusMinusToken) &&
-			utils.ESTreeRuntimeExpression(op.Operand) == node
-	default:
-		return false
-	}
-}
-
-func isCallLikeTarget(node, parent *ast.Node) bool {
-	if parent == nil {
-		return false
-	}
-	switch parent.Kind {
-	case ast.KindCallExpression, ast.KindNewExpression:
-		return utils.ESTreeRuntimeExpression(parent.Expression()) == node
-	case ast.KindTaggedTemplateExpression:
-		return utils.ESTreeRuntimeExpression(parent.AsTaggedTemplateExpression().Tag) == node
-	default:
-		return false
-	}
-}
-
-func isForInOrOfTarget(node, parent *ast.Node) bool {
-	if parent == nil || (parent.Kind != ast.KindForInStatement && parent.Kind != ast.KindForOfStatement) {
-		return false
-	}
-	return utils.ESTreeRuntimeExpression(parent.AsForInOrOfStatement().Initializer) == node
-}
-
 func hasJavaScriptTypeChecking(ctx rule.RuleContext) bool {
 	if prog := lintprogram.FromContext(&ctx); prog != nil {
 		if opts := prog.Options(); opts != nil && opts.CheckJs.IsTrue() {
@@ -865,7 +860,7 @@ func hasTSCheckComment(value string) bool {
 		s = strings.TrimLeftFunc(s[1:], ecmascript.IsWhiteSpaceOrLineTerminator)
 	}
 	const directive = "@ts-check"
-	if !hasPrefixFoldASCII(s, directive) {
+	if len(s) < len(directive) || !ecmascript.EqualsWhenLowercased(s[:len(directive)], directive) {
 		return false
 	}
 	return len(s) == len(directive) || !isASCIIWordByte(s[len(directive)])
@@ -895,22 +890,6 @@ func matchesJSDocTypeTagName(rest string) bool {
 		}
 	}
 	return false
-}
-
-func hasPrefixFoldASCII(s, prefix string) bool {
-	if len(s) < len(prefix) {
-		return false
-	}
-	for i := range len(prefix) {
-		c := s[i]
-		if c >= 'A' && c <= 'Z' {
-			c += 'a' - 'A'
-		}
-		if c != prefix[i] {
-			return false
-		}
-	}
-	return true
 }
 
 func isASCIIWordByte(b byte) bool {

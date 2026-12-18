@@ -23,20 +23,20 @@ if (object.has('foo')) {
   console.log(object.get('foo'));
 }
 
-const exported = Object.fromEntries(entries);
-foo(exported);
+const lookup = Object.fromEntries(Object.entries(source));
+foo(lookup);
 ```
 
-This rule only reports `const` variables initialized from `Object.entries()` or non-empty arrays of non-array-index string-keyed entry pairs when the initializer and every reference can be converted together. Unsupported references, unknown entry shapes, array-index keys, inherited `Object.prototype` properties, and scopes containing direct `eval` are ignored.
+This rule only reports `const` variables initialized from `Object.entries()` or non-empty arrays of non-array-index string-keyed entry pairs when the initializer and every reference can be converted together. Supported operations are static property reads, standalone assignments and `delete` statements, `Object.hasOwn()`, and `Object.keys()` / `Object.values()` / `Object.entries()`. Unsupported references, unknown entry shapes, array-index keys, inherited `Object.prototype` properties, and scopes containing direct `eval` are ignored.
 
-TypeScript files and JavaScript files with type annotations, `@ts-check`, or `checkJs` receive an editor suggestion instead of an automatic fix because `Map#get()` can add `undefined` to the inferred value type. Automatic fixes and suggestions are withheld when replacing the affected expressions would remove comments.
+TypeScript files and JavaScript files with JSDoc type tags (such as `@type` or `@returns`), `@ts-check`, or `checkJs` receive an editor suggestion instead of an automatic fix because `Map#get()` can add `undefined` to the inferred value type. Automatic fixes and suggestions are withheld when replacing the affected expressions would remove comments.
 
 ## Differences from upstream
 
-- Bindings re-exported with a type-only export (for example, `const lookup = Object.fromEntries(Object.entries(source)); export type { lookup };`) are ignored, because converting the value to a `Map` would change the exported type.
-- Replacing a parenthesized `Object.hasOwn` call directly after a keyword inserts a separating space when needed so the rewritten code stays valid (for example, `return(Object.hasOwn)(lookup, 'foo')` becomes `return lookup.has('foo')`).
-- A direct `eval()` in a `switch` discriminant (`switch (eval('x')) { case 1: const lookup = ...; }`) does not suppress a `const` declared inside the `case` clauses, because the discriminant runs before entering the `switch` block scope.
-- A type-only TypeScript `namespace` with no runtime values (such as `namespace Map { export type Entry = [string, number]; }`) does not count as shadowing the global `Map` constructor.
+- Bindings re-exported with a type-only export (such as `const lookup = Object.fromEntries(Object.entries(source)); export type { lookup };`) and `Object.values<T>(lookup)` / `Object.entries<T>(lookup)` calls with explicit TypeScript type arguments are ignored so exported or explicitly typed shapes are not changed.
+- Additional syntax and runtime safety guards skip unsafe conversions that upstream rewrites: bindings or references inside `with` statements, `new` callees containing tagged templates (such as `new lookup.foo.bar`tag``), unparenthesized chained decorators (such as `@lookup.dec.sub class C {}`), and computed keys containing property reads, JSX elements, or class expressions with `extends` or static blocks (such as `lookup[(obj.getter, 'foo')]`).
+- Replacing a parenthesized `Object.hasOwn` call or parenthesized assignment target directly after a keyword inserts a separating space so the rewritten code stays valid (for example, `return(Object.hasOwn)(lookup, 'foo')` becomes `return lookup.has('foo')`, and `else(lookup.foo) = 1;` becomes `else lookup.set('foo', 1);`).
+- A direct `eval()` in a `switch` discriminant (`switch (eval('x')) { case 1: const lookup = ...; }`) does not suppress a `const` declared inside the `case` clauses, and a type-only TypeScript `namespace` with no runtime values (such as `namespace Map { export type Entry = [string, number]; }`) does not count as shadowing the global `Map` constructor.
 
 ## Options
 
