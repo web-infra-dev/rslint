@@ -112,11 +112,35 @@ const numPfNegZeroCheck = 1 / numPfVal;
 const numPfSymbol = Number.parseFloat(Symbol.iterator);
 const charCodeMissing = "".charCodeAt(0);
 const charCodeA = "a".charCodeAt(0);
+const dateAlias = Date;
+const dateParseAlias = Date.parse;
+const dateParseEmpty = Date.parse("");
+const dateParseNoArg = Date.parse();
+const dateParseAliasEmpty = dateParseAlias("");
+const dateParseObjAlias = dateAlias.parse("bad");
+const dateParseISO = Date.parse("2020-01-01");
+const dateParseLocal = Date.parse("2020-01-01T00:00:00");
+const dateParseSymbol = Date.parse(Symbol.iterator as any);
+const emptyArr: number[] = [];
+const arrAtEmpty = Number([].at(0));
+const arrAtAliasEmpty = Number(emptyArr.at(0));
+const arrAtNeg = [1, 2].at(-1);
+const arrAtOutOfBounds = Number([1, 2].at(-3));
+const arrToStringNaN = Number([1, 2].toString());
+const arrSliceNaN = Number([1, 2].slice(0));
+const arrSliceOne = Number([1, 2].slice(1));
+const strAtEmpty = Number("".at(0));
+const strAtNeg = "abc".at(-1);
+const strCodePointEmpty = Number("".codePointAt(0));
+const strCodePointEmoji = "😀".codePointAt(0);
+const strTrimStartNaN = Number("  bad ".trimStart());
 {
   const Number = (v: string) => v;
   const parseFloat = (v: string) => v;
+  const Date = { parse: (_v: string) => 1 };
   const shadowedNum = Number("bad");
   const shadowedPf = parseFloat("bad");
+  const shadowedDateParse = Date.parse("");
 }
 {
   const Number = String;
@@ -162,8 +186,28 @@ const charCodeA = "a".charCodeAt(0);
 		{"numPfSymbol", "", false},
 		{"charCodeMissing", "NaN", true},
 		{"charCodeA", "97", true},
+		{"dateParseEmpty", "NaN", true},
+		{"dateParseNoArg", "NaN", true},
+		{"dateParseAliasEmpty", "NaN", true},
+		{"dateParseObjAlias", "NaN", true},
+		{"dateParseISO", "1577836800000", true},
+		{"dateParseLocal", "", false},
+		{"dateParseSymbol", "", false},
+		{"arrAtEmpty", "NaN", true},
+		{"arrAtAliasEmpty", "NaN", true},
+		{"arrAtNeg", "2", true},
+		{"arrAtOutOfBounds", "NaN", true},
+		{"arrToStringNaN", "NaN", true},
+		{"arrSliceNaN", "NaN", true},
+		{"arrSliceOne", "2", true},
+		{"strAtEmpty", "NaN", true},
+		{"strAtNeg", "c", true},
+		{"strCodePointEmpty", "NaN", true},
+		{"strCodePointEmoji", "128512", true},
+		{"strTrimStartNaN", "NaN", true},
 		{"shadowedNum", "", false},
 		{"shadowedPf", "", false},
+		{"shadowedDateParse", "", false},
 		{"reboundNumber", "123", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

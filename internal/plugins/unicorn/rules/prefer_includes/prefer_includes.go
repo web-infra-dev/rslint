@@ -433,15 +433,19 @@ func isKnownNonStringReceiver(ctx rule.RuleContext, node *ast.Node) bool {
 const maxRegExpWalkSteps = 4096
 
 type regExpWalkState struct {
-	visiting map[*ast.Symbol]bool
-	memo     map[*ast.Symbol]unicornutil.TypeClass
-	steps    int
-	hitCycle bool
+	visiting  map[*ast.Symbol]bool
+	memo      map[*ast.Symbol]unicornutil.TypeClass
+	steps     int
+	hitCycle  bool
+	exhausted bool
 }
 
+// isRegExpValue reports whether node is known to evaluate to a RegExp, or
+// whether the walk exhausted its step limit before ruling one out (fail-closed
+// for string or unknown receivers).
 func isRegExpValue(ctx rule.RuleContext, node *ast.Node) bool {
 	var state regExpWalkState
-	return classifyRegExpValue(ctx, node, &state) == unicornutil.TypeTarget
+	return classifyRegExpValue(ctx, node, &state) == unicornutil.TypeTarget || state.exhausted
 }
 
 func combineRegExpBranch(left, right unicornutil.TypeClass) unicornutil.TypeClass {
@@ -456,7 +460,7 @@ func combineRegExpBranch(left, right unicornutil.TypeClass) unicornutil.TypeClas
 
 func classifyRegExpValue(ctx rule.RuleContext, node *ast.Node, state *regExpWalkState) unicornutil.TypeClass {
 	if state.steps >= maxRegExpWalkSteps {
-		state.hitCycle = true
+		state.exhausted = true
 		return unicornutil.TypeUnknown
 	}
 	state.steps++
@@ -502,8 +506,8 @@ func classifyRegExpValue(ctx rule.RuleContext, node *ast.Node, state *regExpWalk
 				return classifyRegExpValue(ctx, binary.Right, state)
 			case ast.KindBarBarToken, ast.KindQuestionQuestionToken:
 				left := classifyRegExpValue(ctx, binary.Left, state)
-				if left == unicornutil.TypeTarget {
-					return unicornutil.TypeTarget
+				if left == unicornutil.TypeTarget || state.exhausted {
+					return left
 				}
 				return combineRegExpBranch(left, classifyRegExpValue(ctx, binary.Right, state))
 			}
@@ -511,8 +515,8 @@ func classifyRegExpValue(ctx rule.RuleContext, node *ast.Node, state *regExpWalk
 	case ast.KindConditionalExpression:
 		conditional := node.AsConditionalExpression()
 		whenTrue := classifyRegExpValue(ctx, conditional.WhenTrue, state)
-		if whenTrue == unicornutil.TypeTarget {
-			return unicornutil.TypeTarget
+		if whenTrue == unicornutil.TypeTarget || state.exhausted {
+			return whenTrue
 		}
 		return combineRegExpBranch(whenTrue, classifyRegExpValue(ctx, conditional.WhenFalse, state))
 	case ast.KindIdentifier:
@@ -551,13 +555,13 @@ func classifyRegExpValue(ctx rule.RuleContext, node *ast.Node, state *regExpWalk
 					delete(state.visiting, symbol)
 					cycled := state.hitCycle
 					state.hitCycle = prevCycle || cycled
-					if !cycled || class == unicornutil.TypeTarget {
+					if (!cycled && !state.exhausted) || class == unicornutil.TypeTarget {
 						if state.memo == nil {
 							state.memo = make(map[*ast.Symbol]unicornutil.TypeClass, 4)
 						}
 						state.memo[symbol] = class
 					}
-					if class != unicornutil.TypeUnknown {
+					if class != unicornutil.TypeUnknown || state.exhausted {
 						return class
 					}
 				}

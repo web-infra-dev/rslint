@@ -29,6 +29,15 @@ func (staticEvaluator *StaticStringEvaluator) evalNumericBuiltinCall(node *ast.N
 					return staticParseFloat(arguments)
 				}
 				return staticEvalResult{}
+			case "parse":
+				if staticEvaluator.isBuiltinValue(utils.AccessExpressionObject(unwrapped), "Date") {
+					arguments, ok := staticEvaluator.evalCallArguments(node)
+					if !ok {
+						return staticEvalResult{}
+					}
+					return staticDateParse(arguments)
+				}
+				return staticEvalResult{}
 			}
 			builtin, ok := ecmascript.LookupMathBuiltin(name)
 			if !ok {
@@ -75,6 +84,16 @@ func (staticEvaluator *StaticStringEvaluator) evalNumericBuiltinCall(node *ast.N
 				return staticEvalResult{}
 			}
 			return staticParseFloat(arguments)
+		}
+		return staticEvalResult{}
+	}
+	if method, ok := staticEvaluator.builtinMethodName(unwrapped, "Date"); ok {
+		if method == "parse" {
+			arguments, ok := staticEvaluator.evalCallArguments(node)
+			if !ok {
+				return staticEvalResult{}
+			}
+			return staticDateParse(arguments)
 		}
 		return staticEvalResult{}
 	}
@@ -158,4 +177,20 @@ func staticParseFloat(arguments []any) staticEvalResult {
 		}
 	}
 	return staticEvalResult{value: staticNumberValue(ecmascript.NumberParseFloat(text)), ok: true}
+}
+
+func staticDateParse(arguments []any) staticEvalResult {
+	text := "undefined"
+	if len(arguments) > 0 {
+		var ok bool
+		text, ok = staticValueToString(arguments[0])
+		if !ok || len(text) > maxStaticStringLength {
+			return staticEvalResult{}
+		}
+	}
+	number, ok := ecmascript.DateParse(text)
+	if !ok {
+		return staticEvalResult{}
+	}
+	return staticEvalResult{value: staticNumberValue(number), ok: true}
 }

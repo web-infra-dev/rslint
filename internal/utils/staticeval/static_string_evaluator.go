@@ -282,6 +282,14 @@ func (staticEvaluator *StaticStringEvaluator) Eval(node *ast.Node) (string, bool
 		if isIntrinsicallyNonStringNode(expr) {
 			return "", false
 		}
+		if expr.Kind == ast.KindCallExpression {
+			if callee := utils.SkipAssertionsAndParens(expr.AsCallExpression().Expression); callee != nil && ast.IsAccessExpression(callee) {
+				if name, ok := utils.AccessExpressionStaticName(callee); ok && name == "slice" &&
+					!staticEvaluator.mayEvaluateToStringReceiver(utils.AccessExpressionObject(callee)) {
+					return "", false
+				}
+			}
+		}
 	}
 	result := staticEvaluator.evalValue(expr)
 	if !result.ok {
@@ -2154,7 +2162,37 @@ func (staticEvaluator *StaticStringEvaluator) evalBuiltinStaticCall(node *ast.No
 			return staticEvalResult{}
 		}
 		return staticEvalResult{value: staticArrayFromValues(arguments), ok: true}
-	case "toString", "indexOf", "toUpperCase", "toLowerCase", "trim", "slice", "substring", "substr", "charAt", "charCodeAt", "concat":
+	case "at", "slice", "toString":
+		if text, ok := staticEvaluator.Eval(receiverNode); ok {
+			arguments, ok := staticEvaluator.evalCallArguments(node)
+			if !ok {
+				return staticEvalResult{}
+			}
+			switch method {
+			case "at":
+				return staticStringAt(text, arguments)
+			case "slice":
+				return staticStringSlice(text, arguments)
+			case "toString":
+				return staticEvalResult{value: text, ok: true}
+			}
+		}
+		if array, ok := staticEvaluator.evalStaticArrayReceiver(receiverNode); ok {
+			arguments, ok := staticEvaluator.evalCallArguments(node)
+			if !ok {
+				return staticEvalResult{}
+			}
+			switch method {
+			case "at":
+				return staticArrayAt(array, arguments)
+			case "slice":
+				return staticArraySlice(array, arguments)
+			case "toString":
+				text, ok := staticArrayToString(array)
+				return staticEvalResult{value: text, ok: ok}
+			}
+		}
+	case "indexOf", "toUpperCase", "toLowerCase", "trim", "trimStart", "trimLeft", "trimEnd", "trimRight", "substring", "substr", "charAt", "charCodeAt", "codePointAt", "concat":
 		text, ok := staticEvaluator.Eval(receiverNode)
 		if !ok {
 			return staticEvalResult{}
@@ -2164,8 +2202,6 @@ func (staticEvaluator *StaticStringEvaluator) evalBuiltinStaticCall(node *ast.No
 			return staticEvalResult{}
 		}
 		switch method {
-		case "toString":
-			return staticEvalResult{value: text, ok: true}
 		case "indexOf":
 			return staticStringIndexOf(text, arguments)
 		case "toUpperCase":
@@ -2174,8 +2210,10 @@ func (staticEvaluator *StaticStringEvaluator) evalBuiltinStaticCall(node *ast.No
 			return staticEvalResult{value: ecmascript.StringToLowerCase(text), ok: true}
 		case "trim":
 			return staticEvalResult{value: ecmascript.StringTrim(text), ok: true}
-		case "slice":
-			return staticStringSlice(text, arguments)
+		case "trimStart", "trimLeft":
+			return staticEvalResult{value: strings.TrimLeftFunc(text, ecmascript.IsWhiteSpaceOrLineTerminator), ok: true}
+		case "trimEnd", "trimRight":
+			return staticEvalResult{value: strings.TrimRightFunc(text, ecmascript.IsWhiteSpaceOrLineTerminator), ok: true}
 		case "substring":
 			return staticStringSubstring(text, arguments)
 		case "substr":
@@ -2184,6 +2222,8 @@ func (staticEvaluator *StaticStringEvaluator) evalBuiltinStaticCall(node *ast.No
 			return staticStringCharAt(text, arguments)
 		case "charCodeAt":
 			return staticStringCharCodeAt(text, arguments)
+		case "codePointAt":
+			return staticStringCodePointAt(text, arguments)
 		case "concat":
 			return staticStringConcat(text, arguments)
 		}
@@ -2420,6 +2460,152 @@ func staticStringCharCodeAt(text string, arguments []any) staticEvalResult {
 		return staticEvalResult{value: staticNumberValue(math.NaN()), ok: true}
 	}
 	return staticEvalResult{value: staticNumberValue(units[index]), ok: true}
+}
+
+func staticStringCodePointAt(text string, arguments []any) staticEvalResult {
+	index, ok := staticArgumentInteger(arguments, 0, 0)
+	if !ok {
+		return staticEvalResult{}
+	}
+	units := ecmascript.StringCodeUnits(text)
+	if index < 0 || index >= len(units) {
+		return staticEvalResult{value: staticUndefinedValue{}, ok: true}
+	}
+	first := units[index]
+	if first >= 0xD800 && first <= 0xDBFF && index+1 < len(units) {
+		second := units[index+1]
+		if second >= 0xDC00 && second <= 0xDFFF {
+			codePoint := 0x10000 + (int(first-0xD800) << 10) + int(second-0xDC00)
+			return staticEvalResult{value: staticNumberValue(codePoint), ok: true}
+		}
+	}
+	return staticEvalResult{value: staticNumberValue(first), ok: true}
+}
+
+func staticStringAt(text string, arguments []any) staticEvalResult {
+	index, ok := staticArgumentInteger(arguments, 0, 0)
+	if !ok {
+		return staticEvalResult{}
+	}
+	units := ecmascript.StringCodeUnits(text)
+	if index < 0 {
+		index += len(units)
+	}
+	if index < 0 || index >= len(units) {
+		return staticEvalResult{value: staticUndefinedValue{}, ok: true}
+	}
+	return staticEvalResult{value: ecmascript.StringFromCodeUnits(units[index : index+1]), ok: true}
+}
+
+func (staticEvaluator *StaticStringEvaluator) mayEvaluateToStringReceiver(node *ast.Node) bool {
+	expr := utils.SkipAssertionsAndParens(node)
+	if expr == nil || isIntrinsicallyNonStringNode(expr) {
+		return false
+	}
+	if expr.Kind == ast.KindIdentifier {
+		if !staticEvaluator.resolveIdentifiers {
+			return false
+		}
+		name := expr.AsIdentifier().Text
+		if (name == "undefined" || name == "Infinity" || name == "NaN") && staticEvaluator.isBuiltinIdentifier(expr, name) {
+			return false
+		}
+		init, symbol, _, ok := staticEvaluator.resolveIdentifierInitializerUnchecked(expr)
+		if !ok || staticEvaluator.resolving[symbol] {
+			return false
+		}
+		unwrapped := utils.SkipAssertionsAndParens(init)
+		return unwrapped != nil && !isIntrinsicallyNonStringNode(unwrapped)
+	}
+	return true
+}
+
+func (staticEvaluator *StaticStringEvaluator) evalStaticArrayReceiver(node *ast.Node) (*staticArrayValue, bool) {
+	expr := utils.SkipAssertionsAndParens(node)
+	if expr == nil || isIntrinsicallyNonArrayNode(expr) {
+		return nil, false
+	}
+	if expr.Kind == ast.KindIdentifier {
+		if !staticEvaluator.resolveIdentifiers {
+			return nil, false
+		}
+		init, symbol, _, ok := staticEvaluator.resolveIdentifierInitializerUnchecked(expr)
+		if !ok || staticEvaluator.resolving[symbol] {
+			return nil, false
+		}
+		unwrapped := utils.SkipAssertionsAndParens(init)
+		if unwrapped == nil || isIntrinsicallyNonArrayNode(unwrapped) {
+			return nil, false
+		}
+	}
+	receiver := staticEvaluator.evalValue(expr)
+	if !receiver.ok {
+		return nil, false
+	}
+	array, ok := receiver.value.(*staticArrayValue)
+	return array, ok
+}
+
+func isIntrinsicallyNonArrayNode(node *ast.Node) bool {
+	switch node.Kind {
+	case ast.KindStringLiteral,
+		ast.KindNoSubstitutionTemplateLiteral,
+		ast.KindTemplateExpression,
+		ast.KindNumericLiteral,
+		ast.KindBigIntLiteral,
+		ast.KindTrueKeyword,
+		ast.KindFalseKeyword,
+		ast.KindNullKeyword,
+		ast.KindObjectLiteralExpression,
+		ast.KindRegularExpressionLiteral,
+		ast.KindArrowFunction,
+		ast.KindFunctionExpression,
+		ast.KindClassExpression,
+		ast.KindPrefixUnaryExpression,
+		ast.KindPostfixUnaryExpression,
+		ast.KindDeleteExpression,
+		ast.KindVoidExpression,
+		ast.KindTypeOfExpression:
+		return true
+	}
+	return false
+}
+
+func staticArrayAt(array *staticArrayValue, arguments []any) staticEvalResult {
+	index, ok := staticArgumentInteger(arguments, 0, 0)
+	if !ok {
+		return staticEvalResult{}
+	}
+	if index < 0 {
+		index += array.length
+	}
+	if index < 0 || index >= array.length {
+		return staticEvalResult{value: staticUndefinedValue{}, ok: true}
+	}
+	return staticEvalResult{value: array.element(index), ok: true}
+}
+
+func staticArraySlice(array *staticArrayValue, arguments []any) staticEvalResult {
+	start, ok := staticArgumentInteger(arguments, 0, 0)
+	if !ok {
+		return staticEvalResult{}
+	}
+	end, ok := staticArgumentInteger(arguments, 1, array.length)
+	if !ok {
+		return staticEvalResult{}
+	}
+	from := normalizeSliceIndex(start, array.length)
+	to := normalizeSliceIndex(end, array.length)
+	if to <= from {
+		return staticEvalResult{value: &staticArrayValue{}, ok: true}
+	}
+	result := &staticArrayValue{length: to - from}
+	for i := from; i < to; i++ {
+		if elem, own := array.ownElement(i); own {
+			result.set(i-from, elem)
+		}
+	}
+	return staticEvalResult{value: result, ok: true}
 }
 
 func staticStringConcat(text string, arguments []any) staticEvalResult {

@@ -18,6 +18,11 @@ import (
 )
 
 func TestPreferIncludesExtras(t *testing.T) {
+	deepOr := `""`
+	for range 11 {
+		deepOr = "(" + deepOr + " || " + deepOr + ")"
+	}
+
 	valid := []rule_tester.ValidTestCase{
 		// Optional chains on indexOf/lastIndexOf can short-circuit to undefined.
 		{Code: `foo?.indexOf('a') !== -1;`, FileName: "case.js"},
@@ -98,16 +103,26 @@ func TestPreferIncludesExtras(t *testing.T) {
 		{Code: `const set = new Set(["a", "b"]); function getIter() { return set.values(); } getIter().some(value => value === "a");`, FileName: "case.js"},
 		// Inline JSDoc cast widening the search value in `.some()`.
 		{Code: "/** @type {readonly (\"small\" | \"large\")[]} */\nconst values = [\"small\", \"large\"];\n/** @param {\"small\"} input */\nfunction check(input) { return values.some(value => value === /** @type {string} */ (input)); }", FileName: "case.js"},
-		// Computed NaN via Number / parseFloat / Number.parseFloat / charCodeAt (direct and aliased).
+		// Computed NaN via Number / parseFloat / Number.parseFloat / Date.parse / charCodeAt / Array#at / String#at (direct and aliased).
 		{Code: `[NaN].indexOf(Number("bad")) !== -1;`, FileName: "case.js"},
 		{Code: `[NaN].lastIndexOf(Number.parseFloat("bad")) !== -1;`, FileName: "case.js"},
 		{Code: `const needle = Number.parseFloat("bad"); [NaN].some(x => x === needle);`, FileName: "case.js"},
 		{Code: `const toNum = Number; [NaN].indexOf(toNum("bad")) !== -1;`, FileName: "case.js"},
 		{Code: `[NaN].indexOf(parseFloat("bad")) !== -1;`, FileName: "case.js"},
 		{Code: `[NaN].indexOf("".charCodeAt(0)) !== -1;`, FileName: "case.js"},
+		{Code: `[NaN].indexOf(Date.parse("")) !== -1;`, FileName: "case.js"},
+		{Code: `const missing = Date.parse(""); [NaN].some(x => x === missing);`, FileName: "case.js"},
+		{Code: `const dp = Date.parse; [NaN].indexOf(dp("")) !== -1;`, FileName: "case.js"},
+		{Code: `[NaN].indexOf(Number([].at(0))) !== -1;`, FileName: "case.js"},
+		{Code: `const empty = []; [NaN].indexOf(Number(empty.at(0))) !== -1;`, FileName: "case.js"},
+		{Code: `[NaN].indexOf(Number("".at(0))) !== -1;`, FileName: "case.js"},
+		{Code: `[NaN].indexOf(Number("".codePointAt(0))) !== -1;`, FileName: "case.js"},
+		{Code: `[NaN].indexOf(Number([1, 2].slice(0))) !== -1;`, FileName: "case.js"},
 		// Function initializer RegExp return annotations (typed mode).
 		{Code: `const getPattern = /** @returns {RegExp} */ () => /a/; "/a/".indexOf(getPattern()) !== -1;`, FileName: "case.js"},
 		{Code: `const getPattern = (): RegExp => /a/; declare const value: any; value.indexOf(getPattern()) !== -1;`, FileName: "case.ts"},
+		// RegExp walk exhaustion fails closed on string receiver in typed mode.
+		{Code: `"/a/".indexOf(` + deepOr + ` || /a/) !== -1;`, FileName: "case.js"},
 	}
 
 	invalid := []rule_tester.InvalidTestCase{
@@ -134,10 +149,13 @@ func TestPreferIncludesExtras(t *testing.T) {
 		indexInvalid("case.js", `function f(RegExp) { return value.indexOf(RegExp("a")) !== -1; }`, "indexOf", `function f(RegExp) { return value.includes(RegExp("a")); }`),
 		indexInvalid("case.js", `"/a/".indexOf(/a/ && "b") !== -1;`, "indexOf", `"/a/".includes(/a/ && "b");`),
 		indexInvalid("case.js", `/** @param {number} values */ function f(values) { return values.indexOf(/a/) !== -1; }`, "indexOf", `/** @param {number} values */ function f(values) { return values.includes(/a/); }`),
-		// Non-NaN numeric conversions and shadowed Number still report.
+		// Non-NaN numeric conversions and shadowed builtins still report.
 		indexInvalid("case.js", `[NaN].indexOf(Number("1")) !== -1;`, "indexOf", `[NaN].includes(Number("1"));`),
 		indexInvalid("case.js", `[NaN].indexOf(Number.parseFloat("1.5")) !== -1;`, "indexOf", `[NaN].includes(Number.parseFloat("1.5"));`),
+		indexInvalid("case.js", `[NaN].indexOf(Date.parse("2020-01-01")) !== -1;`, "indexOf", `[NaN].includes(Date.parse("2020-01-01"));`),
+		indexInvalid("case.js", `[NaN].indexOf(Number([1].at(0))) !== -1;`, "indexOf", `[NaN].includes(Number([1].at(0)));`),
 		indexInvalid("case.js", `function f(Number) { return [NaN].indexOf(Number("bad")) !== -1; }`, "indexOf", `function f(Number) { return [NaN].includes(Number("bad")); }`),
+		indexInvalid("case.js", `function f(Date) { return [NaN].indexOf(Date.parse("")) !== -1; }`, "indexOf", `function f(Date) { return [NaN].includes(Date.parse("")); }`),
 		// Sparse array searching for non-undefined (literal, folded null, typed number, typed null), dense Array(0), single string arg, shadowed Array.
 		indexInvalid("case.js", `[, 1].indexOf(1) !== -1;`, "indexOf", `[, 1].includes(1);`),
 		someInvalid("case.js", `[, 1].some(x => x === 1);`, `[, 1].includes(1);`, ""),
@@ -228,6 +246,14 @@ func TestPreferIncludesExtras(t *testing.T) {
 }
 
 func TestPreferIncludesSourceOnlyExtras(t *testing.T) {
+	buildDeepOrExpr := func(depth int) string {
+		expr := `""`
+		for range depth {
+			expr = "(" + expr + " || " + expr + ")"
+		}
+		return expr
+	}
+
 	buildLetDAG := func(leaf0, leaf1, receiver string, count int) string {
 		var sb strings.Builder
 		sb.WriteString("function match(flags) {\n")
@@ -324,6 +350,36 @@ func TestPreferIncludesSourceOnlyExtras(t *testing.T) {
 			file:      "case.js",
 			code:      `const needle = Number.parseFloat("bad"); [NaN].some(x => x === needle);`,
 			wantCount: 0,
+		},
+		{
+			name:      "computed NaN via Date.parse in source-only mode",
+			file:      "case.js",
+			code:      `[NaN].indexOf(Date.parse("")) !== -1;`,
+			wantCount: 0,
+		},
+		{
+			name:      "computed NaN via Date.parse alias in some source-only mode",
+			file:      "case.js",
+			code:      `const missing = Date.parse(""); [NaN].some(x => x === missing);`,
+			wantCount: 0,
+		},
+		{
+			name:      "computed NaN via Array#at in source-only mode",
+			file:      "case.js",
+			code:      `[NaN].indexOf(Number([].at(0))) !== -1;`,
+			wantCount: 0,
+		},
+		{
+			name:      "RegExp walk exhaustion fails closed on string receiver",
+			file:      "case.js",
+			code:      `"/a/".indexOf(` + buildDeepOrExpr(11) + ` || /a/) !== -1;`,
+			wantCount: 0,
+		},
+		{
+			name:      "RegExp walk exhaustion still reports on known array receiver",
+			file:      "case.js",
+			code:      `["/a/"].indexOf(` + buildDeepOrExpr(11) + ` || /a/) !== -1;`,
+			wantCount: 1,
 		},
 		{
 			name:      "35-binding unmodified let DAG with string leaves stays linear",
