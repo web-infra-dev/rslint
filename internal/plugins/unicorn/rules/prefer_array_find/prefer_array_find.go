@@ -32,6 +32,36 @@ var (
 	filterMaxArgs        = 2
 	zeroArgs             = 0
 	oneArg               = 1
+
+	filterCallOptions = unicornutil.DotMethodCallOptions{
+		Method:              "filter",
+		MinimumArguments:    &filterMinArgs,
+		MaximumArguments:    &filterMaxArgs,
+		RejectSpreadElement: true,
+		AllowOptionalMember: true,
+	}
+	shiftCallOptions = unicornutil.DotMethodCallOptions{
+		Method:          "shift",
+		ArgumentsLength: &zeroArgs,
+	}
+	popCallOptions = unicornutil.DotMethodCallOptions{
+		Method:          "pop",
+		ArgumentsLength: &zeroArgs,
+	}
+	atCallOptions = unicornutil.DotMethodCallOptions{
+		Method:              "at",
+		ArgumentsLength:     &oneArg,
+		RejectSpreadElement: true,
+	}
+	sliceCallOptions = unicornutil.DotMethodCallOptions{
+		Method:              "slice",
+		ArgumentsLength:     &oneArg,
+		RejectSpreadElement: true,
+	}
+	sliceTailCallOptions = unicornutil.DotMethodCallOptions{
+		Methods:         []string{"pop", "shift"},
+		ArgumentsLength: &zeroArgs,
+	}
 )
 
 func ruleMessage(id string) rule.RuleMessage {
@@ -75,6 +105,9 @@ var PreferArrayFindRule = rule.Rule{
 	Name:   "unicorn/prefer-array-find",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "filter") {
+			return nil
+		}
 		checkFromLast := parseCheckFromLast(options)
 
 		// Listening on exit of PropertyAccessExpression rejects every non-`.filter`
@@ -98,13 +131,7 @@ func checkFilterAccess(ctx rule.RuleContext, propAccess *ast.Node, checkFromLast
 	if callNode == nil || callNode.Kind != ast.KindCallExpression {
 		return
 	}
-	filterCall, ok := unicornutil.MatchDotMethodCall(callNode, unicornutil.DotMethodCallOptions{
-		Method:              "filter",
-		MinimumArguments:    &filterMinArgs,
-		MaximumArguments:    &filterMaxArgs,
-		RejectSpreadElement: true,
-		AllowOptionalMember: true,
-	})
+	filterCall, ok := unicornutil.MatchDotMethodCall(callNode, filterCallOptions)
 	if !ok || filterCall.Callee != propAccess {
 		return
 	}
@@ -145,17 +172,13 @@ func checkFilterZeroIndex(ctx rule.RuleContext, accessNode *ast.Node, filterCall
 	if !isIndexedCollectionFilterReceiver(ctx, filterCall) {
 		return
 	}
-	if unicornutil.IsReferenceContext(accessNode) {
-		ctx.ReportNode(filterCall.Property, ruleMessage(messageIDZeroIndex))
-		return
-	}
 	reportWithFilterEdits(ctx, filterCall, messageIDZeroIndex, "find", func() []rule.RuleFix {
-		if hasCommentAfterFilterCall(ctx, filterCall.Call, accessNode) {
+		if unicornutil.IsReferenceContext(accessNode) || hasCommentAfterFilterCall(ctx, filterCall.Call, accessNode) {
 			return nil
 		}
 		return []rule.RuleFix{
 			rule.RuleFixReplace(ctx.SourceFile, filterCall.Property, "find"),
-			removeMemberExpressionPropertyFix(ctx.SourceFile, accessNode),
+			removeMemberExpressionPropertyFix(accessNode),
 		}
 	})
 }
@@ -189,31 +212,21 @@ func checkFilterTrailingMember(ctx rule.RuleContext, memberNode *ast.Node, filte
 
 	switch method {
 	case "shift":
-		outer, ok := unicornutil.MatchDotMethodCall(outerCallNode, unicornutil.DotMethodCallOptions{
-			Method:          "shift",
-			ArgumentsLength: &zeroArgs,
-		})
+		outer, ok := unicornutil.MatchDotMethodCall(outerCallNode, shiftCallOptions)
 		if !ok || outer.Callee != memberNode || !isIndexedCollectionFilterReceiver(ctx, filterCall) {
 			return
 		}
 		reportTrailingCall(ctx, outerCallNode, outer, filterCall, messageIDShift, "find")
 
 	case "pop":
-		outer, ok := unicornutil.MatchDotMethodCall(outerCallNode, unicornutil.DotMethodCallOptions{
-			Method:          "pop",
-			ArgumentsLength: &zeroArgs,
-		})
+		outer, ok := unicornutil.MatchDotMethodCall(outerCallNode, popCallOptions)
 		if !ok || outer.Callee != memberNode || !isIndexedCollectionFilterReceiver(ctx, filterCall) {
 			return
 		}
 		reportTrailingCall(ctx, outerCallNode, outer, filterCall, messageIDPop, "findLast")
 
 	case "at":
-		outer, ok := unicornutil.MatchDotMethodCall(outerCallNode, unicornutil.DotMethodCallOptions{
-			Method:              "at",
-			ArgumentsLength:     &oneArg,
-			RejectSpreadElement: true,
-		})
+		outer, ok := unicornutil.MatchDotMethodCall(outerCallNode, atCallOptions)
 		if !ok || outer.Callee != memberNode {
 			return
 		}
@@ -231,11 +244,7 @@ func checkFilterTrailingMember(ctx rule.RuleContext, memberNode *ast.Node, filte
 		}
 
 	case "slice":
-		sliceCall, ok := unicornutil.MatchDotMethodCall(outerCallNode, unicornutil.DotMethodCallOptions{
-			Method:              "slice",
-			ArgumentsLength:     &oneArg,
-			RejectSpreadElement: true,
-		})
+		sliceCall, ok := unicornutil.MatchDotMethodCall(outerCallNode, sliceCallOptions)
 		if !ok || sliceCall.Callee != memberNode || !isNegativeOneLiteral(ctx.SourceFile, outerCallNode.Arguments()[0]) {
 			return
 		}
@@ -264,18 +273,14 @@ func checkFilterSliceLastTail(ctx rule.RuleContext, sliceCall, filterCall unicor
 		if !isIndexedCollectionFilterReceiver(ctx, filterCall) {
 			return
 		}
-		if unicornutil.IsReferenceContext(tailParent) {
-			ctx.ReportNode(filterCall.Property, ruleMessage(messageIDSliceMinusOne))
-			return
-		}
 		reportWithFilterEdits(ctx, filterCall, messageIDSliceMinusOne, "findLast", func() []rule.RuleFix {
-			if hasCommentAfterFilterCall(ctx, filterCall.Call, tailParent) {
+			if unicornutil.IsReferenceContext(tailParent) || hasCommentAfterFilterCall(ctx, filterCall.Call, tailParent) {
 				return nil
 			}
 			fixes := make([]rule.RuleFix, 0, 4)
 			fixes = append(fixes, rule.RuleFixReplace(ctx.SourceFile, filterCall.Property, "findLast"))
 			fixes = append(fixes, unicornutil.RemoveMethodCallFixes(sliceCall)...)
-			fixes = append(fixes, removeMemberExpressionPropertyFix(ctx.SourceFile, tailParent))
+			fixes = append(fixes, removeMemberExpressionPropertyFix(tailParent))
 			return fixes
 		})
 
@@ -288,10 +293,7 @@ func checkFilterSliceLastTail(ctx rule.RuleContext, sliceCall, filterCall unicor
 		if tailCallNode == nil || tailCallNode.Kind != ast.KindCallExpression {
 			return
 		}
-		tailCall, ok := unicornutil.MatchDotMethodCall(tailCallNode, unicornutil.DotMethodCallOptions{
-			Methods:         []string{"pop", "shift"},
-			ArgumentsLength: &zeroArgs,
-		})
+		tailCall, ok := unicornutil.MatchDotMethodCall(tailCallNode, sliceTailCallOptions)
 		if !ok || tailCall.Callee != tailParent || !isIndexedCollectionFilterReceiver(ctx, filterCall) {
 			return
 		}
@@ -314,6 +316,12 @@ func checkFilterVariableDeclaration(ctx rule.RuleContext, varDeclNode *ast.Node,
 	if declList == nil || declList.Kind != ast.KindVariableDeclarationList {
 		return
 	}
+	// Exclude Annex B `for (var items = array.filter(…) in obj)` and malformed for-of initializers,
+	// where the loop reassigns the variable on every iteration.
+	if stmt := declList.Parent; stmt != nil &&
+		(stmt.Kind == ast.KindForInStatement || stmt.Kind == ast.KindForOfStatement) {
+		return
+	}
 	name := varDecl.Name()
 	if name == nil {
 		return
@@ -325,12 +333,8 @@ func checkFilterVariableDeclaration(ctx rule.RuleContext, varDeclNode *ast.Node,
 		if !ok || !isIndexedCollectionFilterReceiver(ctx, filterCall) {
 			return
 		}
-		if bindingElem.AsBindingElement().Initializer != nil || utils.ESTreeType(varDeclNode) != nil {
-			ctx.ReportNode(filterCall.Property, ruleMessage(messageIDDestructuringDeclaration))
-			return
-		}
 		reportWithFilterEdits(ctx, filterCall, messageIDDestructuringDeclaration, "find", func() []rule.RuleFix {
-			destructuringFixes, ok := buildVarDeclDestructuringFixes(ctx, varDeclNode, name, bindingElem)
+			destructuringFixes, ok := buildVarDeclDestructuringFixes(ctx, varDeclNode, name, bindingElem, true)
 			if !ok {
 				return nil
 			}
@@ -353,6 +357,11 @@ func checkFilterVariableDeclaration(ctx rule.RuleContext, varDeclNode *ast.Node,
 			ast.HasSyntacticModifier(stmt, ast.ModifierFlagsExport) {
 			return
 		}
+		// Exclude Annex B `catch (items) { var items = ... }` where the initializer
+		// writes to the catch binding rather than the hoisted outer `var`.
+		if declList.Flags&ast.NodeFlagsBlockScoped == 0 && isVarShadowedByEnclosingCatch(varDeclNode, name.AsIdentifier().Text) {
+			return
+		}
 		checkFilterResultVariable(ctx, varDeclNode, filterCall)
 	}
 }
@@ -365,23 +374,27 @@ func checkFilterResultVariable(ctx rule.RuleContext, varDecl *ast.Node, filterCa
 	if sym == nil {
 		return
 	}
-	// Redeclarations or merged symbols (e.g. `var foo = ...; var foo = ...;`) cannot be safely rewritten.
+	// Redeclarations or merged symbols (same-file `var foo; var foo;` or cross-file
+	// global script declarations) cannot be safely rewritten.
 	if decls := sym.Declarations(); len(decls) != 1 || decls[0] != varDecl {
 		return
+	}
+	if ctx.TypeChecker != nil {
+		if merged := ctx.TypeChecker.GetMergedSymbol(sym); merged != nil && len(merged.Declarations()) != 1 {
+			return
+		}
 	}
 	refs := ctx.Refs.References(sym)
 	if len(refs) == 0 {
 		return
 	}
 
-	var zeroIndexNodes []*ast.Node
-	var destructuringNodes []*ast.Node
+	declContainer := variableScopeContainer(varDecl)
 	for _, ref := range refs {
-		if access := accessingZeroIndexParent(ctx.SourceFile, ref); access != nil {
-			zeroIndexNodes = append(zeroIndexNodes, access)
-		} else if destructuring := destructuringFirstElementParent(ref); destructuring != nil {
-			destructuringNodes = append(destructuringNodes, destructuring)
-		} else {
+		if hasWithBetween(ref, declContainer) {
+			return
+		}
+		if accessingZeroIndexParent(ctx.SourceFile, ref) == nil && destructuringFirstElementParent(ref) == nil {
 			return
 		}
 	}
@@ -391,16 +404,8 @@ func checkFilterResultVariable(ctx rule.RuleContext, varDecl *ast.Node, filterCa
 		return
 	}
 
-	// If any destructuring usage has a default value or type annotation, report without edit.
-	for _, destructuring := range destructuringNodes {
-		if destructuringHasDefaultOrTypeAnnotation(destructuring) {
-			ctx.ReportNode(filterCall.Property, ruleMessage(messageIDVariable))
-			return
-		}
-	}
-
 	reportWithFilterEdits(ctx, filterCall, messageIDVariable, "find", func() []rule.RuleFix {
-		return buildVariableFixes(ctx, varDecl, filterCall, refs, zeroIndexNodes, destructuringNodes)
+		return buildVariableFixes(ctx, varDecl, filterCall, refs)
 	})
 }
 
@@ -423,12 +428,8 @@ func checkFilterDestructuringAssignment(ctx rule.RuleContext, assignNode *ast.No
 	if !isIndexedCollectionFilterReceiver(ctx, filterCall) {
 		return
 	}
-	if isAssignmentDefault(elem) {
-		ctx.ReportNode(filterCall.Property, ruleMessage(messageIDDestructuringAssignment))
-		return
-	}
 	reportWithFilterEdits(ctx, filterCall, messageIDDestructuringAssignment, "find", func() []rule.RuleFix {
-		destructuringFixes, ok := buildAssignmentDestructuringFixes(ctx, assignNode, bin.Left, elem)
+		destructuringFixes, ok := buildAssignmentDestructuringFixes(ctx, assignNode, bin.Left, elem, true)
 		if !ok {
 			return nil
 		}
@@ -538,6 +539,11 @@ func accessingZeroIndexParent(sf *ast.SourceFile, id *ast.Node) *ast.Node {
 		return nil
 	}
 	access := parent.AsElementAccessExpression()
+	// Removing `?.[0]` on a variable can destroy optional-chain short-circuiting
+	// (for example on a conditionally assigned `var` followed by `.prop`).
+	if access.QuestionDotToken != nil {
+		return nil
+	}
 	if utils.ESTreeRuntimeExpression(access.Expression) != id {
 		return nil
 	}
@@ -582,17 +588,49 @@ func destructuringFirstElementParent(id *ast.Node) *ast.Node {
 	return nil
 }
 
-func destructuringHasDefaultOrTypeAnnotation(node *ast.Node) bool {
-	switch node.Kind {
-	case ast.KindVariableDeclaration:
-		if utils.ESTreeType(node) != nil {
+func isVarShadowedByEnclosingCatch(varDecl *ast.Node, name string) bool {
+	for current := varDecl.Parent; current != nil; current = current.Parent {
+		if current.Kind == ast.KindCatchClause {
+			catchDecl := current.AsCatchClause().VariableDeclaration
+			if catchDecl != nil && catchDecl.Name() != nil &&
+				catchDecl.Name().Kind == ast.KindIdentifier &&
+				catchDecl.Name().AsIdentifier().Text == name {
+				return true
+			}
+			continue
+		}
+		if ast.IsFunctionLike(current) || current.Kind == ast.KindClassStaticBlockDeclaration ||
+			current.Kind == ast.KindModuleBlock || current.Kind == ast.KindSourceFile {
+			return false
+		}
+	}
+	return false
+}
+
+func variableScopeContainer(varDecl *ast.Node) *ast.Node {
+	declList := varDecl.Parent
+	isBlockScoped := declList != nil && declList.Flags&ast.NodeFlagsBlockScoped != 0
+	for current := declList.Parent; current != nil; current = current.Parent {
+		if isBlockScoped {
+			switch current.Kind {
+			case ast.KindBlock, ast.KindForStatement, ast.KindCaseBlock, ast.KindModuleBlock, ast.KindSourceFile:
+				return current
+			}
+		} else {
+			if ast.IsFunctionLike(current) || current.Kind == ast.KindClassStaticBlockDeclaration ||
+				current.Kind == ast.KindModuleBlock || current.Kind == ast.KindSourceFile {
+				return current
+			}
+		}
+	}
+	return nil
+}
+
+func hasWithBetween(ref, stopAt *ast.Node) bool {
+	for current := ref.Parent; current != nil && current != stopAt; current = current.Parent {
+		if current.Kind == ast.KindWithStatement {
 			return true
 		}
-		elem, ok := singleArrayBindingElement(node.AsVariableDeclaration().Name())
-		return ok && elem.AsBindingElement().Initializer != nil
-	case ast.KindBinaryExpression:
-		elem, ok := singleArrayLiteralTarget(node.AsBinaryExpression().Left)
-		return ok && isAssignmentDefault(elem)
 	}
 	return false
 }

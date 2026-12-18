@@ -4,12 +4,16 @@ package prefer_array_find
 // cspell:words jinzhu
 
 import (
+	"strings"
+
 	"github.com/jinzhu/inflection"
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/checker"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/unicornutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/typeglobals"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/scope"
 	"github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
@@ -74,36 +78,32 @@ func reportWithFilterEdits(
 	replacementMethod string,
 	build func() []rule.RuleFix,
 ) {
-	var (
-		checked bool
-		autofix bool
-		fixes   []rule.RuleFix
-	)
-	compute := func() {
-		if checked {
-			return
+	var checked, autofix bool
+	isAutofix := func() bool {
+		if !checked {
+			checked = true
+			callback := filterCall.Call.Arguments()[0]
+			autofix = isSideEffectFreeCallback(ctx, callback) &&
+				!isTypedArrayNonBooleanCallback(ctx, filterCall.Object, callback)
 		}
-		checked = true
-		fixes = build()
-		if len(fixes) == 0 {
-			return
-		}
-		autofix = isSideEffectFreeCallback(ctx, filterCall.Call.Arguments()[0])
+		return autofix
 	}
 
 	ctx.ReportNodeWithDeferredFixesAndSuggestions(
 		filterCall.Property,
 		ruleMessage(messageID),
 		func() []rule.RuleFix {
-			compute()
-			if !autofix {
+			if !isAutofix() {
 				return nil
 			}
-			return fixes
+			return build()
 		},
 		func() []rule.RuleSuggestion {
-			compute()
-			if autofix || len(fixes) == 0 {
+			if isAutofix() {
+				return nil
+			}
+			fixes := build()
+			if len(fixes) == 0 {
 				return nil
 			}
 			return []rule.RuleSuggestion{{
@@ -144,7 +144,8 @@ func hasCallbackSideEffect(ctx rule.RuleContext, evaluator *staticeval.StaticStr
 // containsExtraCallbackEffect complements StaticStringEvaluator.HasSideEffect
 // with effects that change observable behavior when `.filter()` becomes
 // short-circuiting `.find()` / `.findLast()`: all tagged templates, spreads,
-// `throw`, `for await`, `using`/`await using`, and proven TypeScript getters.
+// `throw`, `for…of`, array destructuring and rest bindings, JSX expressions,
+// `with`, `debugger`, `using`/`await using`, and proven TypeScript getters.
 func containsExtraCallbackEffect(ctx rule.RuleContext, root *ast.Node) bool {
 	var visit func(*ast.Node) bool
 	visit = func(node *ast.Node) bool {
@@ -161,24 +162,19 @@ func containsExtraCallbackEffect(ctx rule.RuleContext, root *ast.Node) bool {
 		case ast.KindFunctionExpression, ast.KindArrowFunction:
 			return false
 		case ast.KindMethodDeclaration, ast.KindGetAccessor, ast.KindSetAccessor, ast.KindConstructor:
-			for _, decorator := range node.Decorators() {
-				if visit(decorator) {
-					return true
-				}
-			}
-			for _, param := range node.Parameters() {
-				for _, decorator := range param.Decorators() {
-					if visit(decorator) {
-						return true
-					}
-				}
-			}
+			// Decorators are already caught by evaluator.HasSideEffect above.
 			return visit(node.Name())
 		case ast.KindTaggedTemplateExpression, ast.KindSpreadElement, ast.KindSpreadAssignment,
-			ast.KindJsxSpreadAttribute, ast.KindThrowStatement:
+			ast.KindJsxSpreadAttribute, ast.KindJsxElement, ast.KindJsxSelfClosingElement,
+			ast.KindJsxFragment, ast.KindThrowStatement, ast.KindForOfStatement,
+			ast.KindArrayBindingPattern, ast.KindWithStatement, ast.KindDebuggerStatement:
 			return true
-		case ast.KindForOfStatement:
-			if node.AsForInOrOfStatement().AwaitModifier != nil {
+		case ast.KindBindingElement:
+			be := node.AsBindingElement()
+			if be != nil && be.DotDotDotToken != nil {
+				return true
+			}
+			if ctx.TypeChecker != nil && bindingElementHasGetter(ctx.TypeChecker, node) {
 				return true
 			}
 		case ast.KindVariableDeclarationList:
@@ -193,6 +189,90 @@ func containsExtraCallbackEffect(ctx rule.RuleContext, root *ast.Node) bool {
 		return node.ForEachChild(visit)
 	}
 	return visit(root)
+}
+
+func bindingElementHasGetter(chk *checker.Checker, elem *ast.Node) bool {
+	pattern := elem.Parent
+	if pattern == nil || pattern.Kind != ast.KindObjectBindingPattern {
+		return false
+	}
+	be := elem.AsBindingElement()
+	if be == nil {
+		return false
+	}
+	var propName string
+	var ok bool
+	if be.PropertyName != nil {
+		propName, ok = utils.GetStaticPropertyName(be.PropertyName)
+	} else if name := be.Name(); name != nil && name.Kind == ast.KindIdentifier {
+		propName, ok = name.AsIdentifier().Text, true
+	}
+	if !ok {
+		return false
+	}
+	objType := chk.GetTypeAtLocation(pattern)
+	if objType == nil {
+		return false
+	}
+	sym := chk.GetPropertyOfType(chk.GetNonNullableType(objType), propName)
+	if sym == nil {
+		return false
+	}
+	for _, decl := range sym.Declarations() {
+		if decl.Kind == ast.KindGetAccessor || ast.HasSyntacticModifier(decl, ast.ModifierFlagsAccessor) {
+			return true
+		}
+	}
+	return false
+}
+
+// isTypedArrayNonBooleanCallback reports whether replacing TypedArray#filter
+// (whose TS lib signature accepts `=> any`) with TypedArray#find / #findLast
+// (whose TS lib signature requires `=> boolean`) would reject the callback's return type.
+func isTypedArrayNonBooleanCallback(ctx rule.RuleContext, receiver, callback *ast.Node) bool {
+	if ctx.TypeChecker == nil || ast.IsInJSFile(receiver) {
+		return false
+	}
+	objType := utils.GetConstrainedTypeAtLocation(ctx.TypeChecker, receiver)
+	if !containsTypedArrayType(ctx.TypeChecker, objType) {
+		return false
+	}
+	cbType := ctx.TypeChecker.GetTypeAtLocation(callback)
+	if cbType == nil {
+		return false
+	}
+	sigs := ctx.TypeChecker.GetSignaturesOfType(cbType, checker.SignatureKindCall)
+	if len(sigs) == 0 {
+		return false
+	}
+	boolType := ctx.TypeChecker.GetBooleanType()
+	for _, sig := range sigs {
+		ret := ctx.TypeChecker.GetReturnTypeOfSignature(sig)
+		if ret != nil && !ctx.TypeChecker.IsTypeAssignableTo(ret, boolType) {
+			return true
+		}
+	}
+	return false
+}
+
+func containsTypedArrayType(chk *checker.Checker, t *checker.Type) bool {
+	if t == nil {
+		return false
+	}
+	t = chk.GetNonNullableType(t)
+	if t == nil {
+		return false
+	}
+	if t.Flags()&checker.TypeFlagsUnion != 0 {
+		for _, part := range t.Types() {
+			if containsTypedArrayType(chk, part) {
+				return true
+			}
+		}
+		return false
+	}
+	name, ok := unicornutil.TypeSymbolName(t)
+	return ok && unicornutil.IsTypedArrayName(name)
 }
 
 func outermostParenthesizedOrJSDoc(node *ast.Node) *ast.Node {
@@ -214,18 +294,24 @@ func hasCommentAfterFilterCall(ctx rule.RuleContext, filterCall, outerNode *ast.
 	return utils.HasCommentInSpan(comments, filterEnd, outerNode.End())
 }
 
-func removeMemberExpressionPropertyFix(sf *ast.SourceFile, accessNode *ast.Node) rule.RuleFix {
-	objEnd := outermostParenthesizedOrJSDoc(accessNode.Expression()).End()
-	return rule.RuleFixRemoveRange(core.NewTextRange(objEnd, accessNode.End()))
+func removeMemberExpressionPropertyFix(accessNode *ast.Node) rule.RuleFix {
+	return rule.RuleFixRemoveRange(core.NewTextRange(accessNode.Expression().End(), accessNode.End()))
 }
 
-func buildVarDeclDestructuringFixes(ctx rule.RuleContext, varDecl, pattern, bindingElem *ast.Node) ([]rule.RuleFix, bool) {
-	if utils.ESTreeType(varDecl) != nil {
+func buildVarDeclDestructuringFixes(
+	ctx rule.RuleContext,
+	varDecl, pattern, bindingElem *ast.Node,
+	checkComments bool,
+) ([]rule.RuleFix, bool) {
+	if bindingElem.AsBindingElement().Initializer != nil || utils.ESTreeType(varDecl) != nil {
 		return nil, false
 	}
 	patternRange := utils.TrimNodeTextRange(ctx.SourceFile, pattern)
-	if utils.HasCommentInSpan(ctx.Comments.All(), patternRange.Pos(), patternRange.End()) {
-		return nil, false
+	if checkComments {
+		if comments := ctx.Comments.All(); len(comments) > 0 &&
+			utils.HasCommentInSpan(comments, patternRange.Pos(), patternRange.End()) {
+			return nil, false
+		}
 	}
 	elemName := bindingElem.AsBindingElement().Name()
 	elemRange := utils.TrimNodeTextRange(ctx.SourceFile, elemName)
@@ -243,21 +329,35 @@ func buildVarDeclDestructuringFixes(ctx rule.RuleContext, varDecl, pattern, bind
 	return fixes, true
 }
 
-func buildAssignmentDestructuringFixes(ctx rule.RuleContext, assignNode, leftPattern, elem *ast.Node) ([]rule.RuleFix, bool) {
-	patternRange := utils.TrimNodeTextRange(ctx.SourceFile, leftPattern)
-	if utils.HasCommentInSpan(ctx.Comments.All(), patternRange.Pos(), patternRange.End()) {
+func buildAssignmentDestructuringFixes(
+	ctx rule.RuleContext,
+	assignNode, leftPattern, elem *ast.Node,
+	checkComments bool,
+) ([]rule.RuleFix, bool) {
+	if isAssignmentDefault(elem) {
 		return nil, false
+	}
+	patternRange := utils.TrimNodeTextRange(ctx.SourceFile, leftPattern)
+	if checkComments {
+		if comments := ctx.Comments.All(); len(comments) > 0 &&
+			utils.HasCommentInSpan(comments, patternRange.Pos(), patternRange.End()) {
+			return nil, false
+		}
 	}
 	elemRange := utils.TrimNodeTextRange(ctx.SourceFile, elem)
 
 	fixes := make([]rule.RuleFix, 0, 4)
 	needsParens := (elem.Kind == ast.KindObjectLiteralExpression || unicornutil.StartsWithDeclarationLikeToken(ctx.SourceFile, elem)) &&
-		(assignNode.Parent == nil || assignNode.Parent.Kind != ast.KindParenthesizedExpression)
+		outermostParenthesizedOrJSDoc(assignNode) == assignNode
 	if needsParens {
 		fixes = append(fixes,
 			rule.RuleFixInsertBefore(ctx.SourceFile, assignNode, "("),
 			rule.RuleFixInsertAfter(assignNode, ")"),
 		)
+	} else if source := ctx.SourceFile.Text(); elemRange.Pos() < len(source) &&
+		source[elemRange.Pos()] != '[' && source[elemRange.Pos()] != '(' {
+		// Prevent `else[foo] = ...` / `do[this.x] = ...` from merging into the preceding keyword.
+		fixes = append(fixes, unicornutil.SpaceAroundKeywordFixes(ctx.SourceFile, leftPattern)...)
 	}
 	fixes = append(fixes,
 		rule.RuleFixRemoveRange(core.NewTextRange(patternRange.Pos(), elemRange.Pos())),
@@ -266,14 +366,47 @@ func buildAssignmentDestructuringFixes(ctx rule.RuleContext, assignNode, leftPat
 	return fixes, true
 }
 
+type destructuringUse struct {
+	node    *ast.Node
+	pattern *ast.Node
+	elem    *ast.Node
+}
+
 func buildVariableFixes(
 	ctx rule.RuleContext,
 	varDecl *ast.Node,
 	filterCall unicornutil.DotMethodCall,
 	refs []*ast.Node,
-	zeroIndexNodes []*ast.Node,
-	destructuringNodes []*ast.Node,
 ) []rule.RuleFix {
+	zeroIndexNodes := make([]*ast.Node, 0, len(refs))
+	var destructuringUses []destructuringUse
+	for _, ref := range refs {
+		if access := accessingZeroIndexParent(ctx.SourceFile, ref); access != nil {
+			zeroIndexNodes = append(zeroIndexNodes, access)
+			continue
+		}
+		destructuring := destructuringFirstElementParent(ref)
+		if destructuring == nil {
+			return nil
+		}
+		switch destructuring.Kind {
+		case ast.KindVariableDeclaration:
+			pattern := destructuring.AsVariableDeclaration().Name()
+			elem, ok := singleArrayBindingElement(pattern)
+			if !ok || elem.AsBindingElement().Initializer != nil || utils.ESTreeType(destructuring) != nil {
+				return nil
+			}
+			destructuringUses = append(destructuringUses, destructuringUse{node: destructuring, pattern: pattern, elem: elem})
+		case ast.KindBinaryExpression:
+			left := destructuring.AsBinaryExpression().Left
+			elem, ok := singleArrayLiteralTarget(left)
+			if !ok || isAssignmentDefault(elem) {
+				return nil
+			}
+			destructuringUses = append(destructuringUses, destructuringUse{node: destructuring, pattern: left, elem: elem})
+		}
+	}
+
 	if comments := ctx.Comments.All(); len(comments) > 0 {
 		for _, access := range zeroIndexNodes {
 			r := utils.TrimNodeTextRange(ctx.SourceFile, access)
@@ -281,15 +414,15 @@ func buildVariableFixes(
 				return nil
 			}
 		}
-		for _, destructuring := range destructuringNodes {
-			r := utils.TrimNodeTextRange(ctx.SourceFile, destructuring)
+		for _, use := range destructuringUses {
+			r := utils.TrimNodeTextRange(ctx.SourceFile, use.node)
 			if utils.HasCommentInSpan(comments, r.Pos(), r.End()) {
 				return nil
 			}
 		}
 	}
 
-	fixes := make([]rule.RuleFix, 0, 1+len(refs)+len(zeroIndexNodes)+len(destructuringNodes)*3+3)
+	fixes := make([]rule.RuleFix, 0, 1+len(refs)+len(zeroIndexNodes)+len(destructuringUses)*3+3)
 	fixes = append(fixes, rule.RuleFixReplace(ctx.SourceFile, filterCall.Property, "find"))
 
 	idNode := varDecl.AsVariableDeclaration().Name()
@@ -310,27 +443,27 @@ func buildVariableFixes(
 	}
 
 	for _, access := range zeroIndexNodes {
-		fixes = append(fixes, removeMemberExpressionPropertyFix(ctx.SourceFile, access))
-	}
-	for _, destructuring := range destructuringNodes {
-		switch destructuring.Kind {
-		case ast.KindVariableDeclaration:
-			pattern := destructuring.AsVariableDeclaration().Name()
-			elem, _ := singleArrayBindingElement(pattern)
-			destructuringFixes, ok := buildVarDeclDestructuringFixes(ctx, destructuring, pattern, elem)
-			if !ok {
-				return nil
-			}
-			fixes = append(fixes, destructuringFixes...)
-		case ast.KindBinaryExpression:
-			left := destructuring.AsBinaryExpression().Left
-			elem, _ := singleArrayLiteralTarget(left)
-			destructuringFixes, ok := buildAssignmentDestructuringFixes(ctx, destructuring, left, elem)
-			if !ok {
-				return nil
-			}
-			fixes = append(fixes, destructuringFixes...)
+		fixes = append(fixes, removeMemberExpressionPropertyFix(access))
+		// Removing `[0]` exposes a bare identifier directly before `in`/`instanceof`/`as`/`satisfies`.
+		if access.Expression().Kind == ast.KindIdentifier {
+			fixes = append(fixes, unicornutil.SpaceAroundKeywordFixes(ctx.SourceFile, access)...)
 		}
+	}
+	for _, use := range destructuringUses {
+		var (
+			destructuringFixes []rule.RuleFix
+			ok                 bool
+		)
+		switch use.node.Kind {
+		case ast.KindVariableDeclaration:
+			destructuringFixes, ok = buildVarDeclDestructuringFixes(ctx, use.node, use.pattern, use.elem, false)
+		case ast.KindBinaryExpression:
+			destructuringFixes, ok = buildAssignmentDestructuringFixes(ctx, use.node, use.pattern, use.elem, false)
+		}
+		if !ok {
+			return nil
+		}
+		fixes = append(fixes, destructuringFixes...)
 	}
 
 	return fixes
@@ -354,6 +487,14 @@ func availableVariableName(ctx rule.RuleContext, varDecl *ast.Node, candidate st
 		}
 	}
 
+	isScript := !ast.IsExternalModule(ctx.SourceFile)
+	// Fast path: when candidate is neither a global/ambient/TS-type/JSX binding
+	// nor present anywhere in the file, skip building the full scope graph.
+	if !isGlobalOrAmbientCollision(ctx, varDecl, isScript, candidate) &&
+		!utils.SourceFileMayHaveIdentifier(ctx.SourceFile, candidate) {
+		return candidate
+	}
+
 	manager := scopeanalysis.References(ctx, nil)
 	declScope := findVariableDeclScope(manager, varDecl)
 	if declScope == nil {
@@ -369,14 +510,57 @@ func availableVariableName(ctx rule.RuleContext, varDecl *ast.Node, candidate st
 		return byParent
 	})
 
+	isGlobalScriptScope := isScript && declScope.Kind == scope.KindGlobal
+	base := candidate
+	var collidingSubtree map[string]bool
+
 	for {
-		if !isNameUsedInSubtree(declScope, children, candidate) &&
-			!hasEnclosingDeclaration(declScope.Parent, candidate) &&
-			!ctx.Globals.Access(candidate).IsDeclared() {
-			return candidate
+		if !isGlobalOrAmbientCollision(ctx, varDecl, isGlobalScriptScope, candidate) &&
+			!hasEnclosingDeclaration(declScope.Parent, candidate) {
+			if collidingSubtree != nil {
+				if !collidingSubtree[candidate] {
+					return candidate
+				}
+			} else if !isNameUsedInSubtree(declScope, children, candidate) {
+				return candidate
+			} else {
+				// On first subtree collision, collect all `base + "_*"` names in one pass.
+				collidingSubtree = collectPrefixNamesInSubtree(declScope, children, base)
+			}
 		}
 		candidate += "_"
 	}
+}
+
+func isGlobalOrAmbientCollision(ctx rule.RuleContext, varDecl *ast.Node, isGlobalScriptScope bool, candidate string) bool {
+	if ctx.Globals.Access(candidate).IsDeclared() {
+		return true
+	}
+	if !ast.IsInJSFile(varDecl) && typeglobals.IsDefaultTypeScriptTypeGlobal(candidate) {
+		return true
+	}
+	if isImplicitJSXName(ctx, candidate) {
+		return true
+	}
+	if isGlobalScriptScope && ctx.TypeChecker != nil &&
+		ctx.TypeChecker.ResolveName(candidate, nil, ast.SymbolFlagsValue|ast.SymbolFlagsType|ast.SymbolFlagsNamespace, false) != nil {
+		return true
+	}
+	return false
+}
+
+func isImplicitJSXName(ctx rule.RuleContext, candidate string) bool {
+	if ctx.SourceFile == nil ||
+		ctx.SourceFile.LanguageVariant != core.LanguageVariantJSX ||
+		ctx.SourceFile.AsNode().SubtreeFacts()&ast.SubtreeContainsJsx == 0 {
+		return false
+	}
+	jsx := scopeanalysis.JSXRuntimeFor(ctx)
+	if jsx.Automatic {
+		return false
+	}
+	return (jsx.Factory != "" && candidate == jsx.Factory) ||
+		(jsx.Fragment != "" && candidate == jsx.Fragment)
 }
 
 func findVariableDeclScope(manager *scope.Manager, varDecl *ast.Node) *scope.Scope {
@@ -408,6 +592,42 @@ func isNameUsedInSubtree(root *scope.Scope, children map[*scope.Scope][]*scope.S
 	return false
 }
 
+func collectPrefixNamesInSubtree(root *scope.Scope, children map[*scope.Scope][]*scope.Scope, base string) map[string]bool {
+	used := make(map[string]bool)
+	var walk func(*scope.Scope)
+	walk = func(current *scope.Scope) {
+		for name := range current.ByName {
+			if isSuffixedVariant(name, base) {
+				used[name] = true
+			}
+		}
+		for _, ref := range current.References {
+			if ref.Resolved() == nil && !ref.IsImplicitBinding() {
+				if name := ref.Identifier.Text(); isSuffixedVariant(name, base) {
+					used[name] = true
+				}
+			}
+		}
+		for _, child := range children[current] {
+			walk(child)
+		}
+	}
+	walk(root)
+	return used
+}
+
+func isSuffixedVariant(name, base string) bool {
+	if !strings.HasPrefix(name, base) {
+		return false
+	}
+	for i := len(base); i < len(name); i++ {
+		if name[i] != '_' {
+			return false
+		}
+	}
+	return true
+}
+
 func hasEnclosingDeclaration(enclosing *scope.Scope, name string) bool {
 	for current := enclosing; current != nil; current = current.Parent {
 		if len(current.Declarations(name)) > 0 {
@@ -425,10 +645,10 @@ func isValidVariableName(name string) bool {
 	if token >= ast.KindFirstKeyword && token <= ast.KindLastFutureReservedWord {
 		return false
 	}
-	// Unicorn reserves strict-mode bindings and TypeScript contextual keywords
-	// when generating renamed variable names.
+	// Unicorn reserves strict-mode bindings, global properties, and these
+	// TypeScript contextual keywords when generating variable names.
 	switch name {
-	case "await", "yield", "arguments", "eval",
+	case "await", "arguments", "eval", "globalThis", "Infinity", "NaN", "undefined",
 		"as", "any", "boolean", "constructor", "declare", "get", "module",
 		"require", "number", "set", "string", "symbol", "type", "from", "of":
 		return false

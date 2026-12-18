@@ -8,7 +8,7 @@ This rule checks `.filter(…)[0]`, `.filter(…).shift()`, `.filter(…).at(0)`
 
 Receivers known to be non-indexed collections (such as `Map`, `Set`, `ReadonlySet`, or strings, including via TypeScript annotations or JSDoc) are skipped; arrays and typed arrays are checked.
 
-When the `.filter(…)` callback is an inline function without side effects, the rule offers an automatic fix. When the callback is a function reference or may have side effects, it offers an editor suggestion instead, because `.filter()` invokes the callback for every element in ascending order whereas `.find()` and `.findLast()` stop at the first match.
+When the `.filter(…)` callback is an inline function without side effects, the rule offers an automatic fix. When the callback is not an inline function expression or may have side effects, it offers an editor suggestion instead, because `.filter()` invokes the callback for every element in ascending order whereas `.find()` and `.findLast()` stop as soon as a match is found (with `.findLast()` iterating in reverse).
 
 The rule reports without offering an edit when a destructuring pattern has a default value (such as `const [foo = bar] = array.filter(baz)`), when a destructuring declaration carries a type annotation for the whole array, when removing `[0]` would change the `this` receiver of a direct call or tagged template (`array.filter(fn)[0]()`), or when the edit would discard a comment.
 
@@ -60,6 +60,8 @@ Type: `boolean` — Default: `true`.
 
 Set `checkFromLast: false` to disable checks for patterns that can be replaced with `.findLast(…)` (`.pop()`, `.at(-1)`, and `.slice(-1)` variants).
 
+Examples of **correct** code with `{ "checkFromLast": false }`:
+
 ```js
 /* eslint unicorn/prefer-array-find: ["error", { "checkFromLast": false }] */
 
@@ -69,8 +71,8 @@ const last = array.filter(x => isUnicorn(x)).at(-1);
 
 ## Differences from upstream
 
-- **Singularized variable names**: When renaming a plural `.filter(…)` variable to its singular form, Rslint uses different English singularization rules for some words (for example, `cookies` becomes `cookie` instead of `cooky`) and appends `_` when the singularized name would be `await`, `eval`, or `arguments`.
-- **Additional callback side effects**: Inline `.filter(…)` callbacks containing `throw`, `for await…of`, `using` / `await using`, or property reads proven by TypeScript type information to invoke a getter or auto-accessor receive an editor suggestion instead of an automatic fix:
+- **Singularized variable names**: When renaming a plural `.filter(…)` variable to its singular form, Rslint uses different English singularization rules for some words (for example, `cookies` becomes `cookie` instead of `cooky`). For hoisted `var` declarations, Rslint checks the enclosing function or script scope (including sibling blocks) and avoids colliding with ambient TypeScript script globals, built-in TypeScript utility type names, or classic JSX factories.
+- **Additional callback side effects and uncalled nested functions**: Inline `.filter(…)` callbacks containing `throw`, `for…of`, array destructuring or rest bindings (`[a]`, `[...rest]`, `{...rest}`), JSX elements/fragments/spreads, `with`, `debugger`, decorators, `using` / `await using`, or property reads (including object destructuring) proven by TypeScript type information to invoke a getter or auto-accessor receive an editor suggestion instead of an automatic fix:
 
   ```ts
   class Item {
@@ -79,12 +81,14 @@ const last = array.filter(x => isUnicorn(x)).at(-1);
     }
   }
   declare const items: Item[];
-  items.filter(x => x.id > 0)[0];
+  items.filter(({ id }) => id > 0)[0];
   ```
 
-- **Parenthesizing `let[` assignment targets**: When simplifying an unparenthesized destructuring assignment whose target starts with `let[` (such as `[let[0]] = array.filter(x => x > 0);`), Rslint wraps the rewritten assignment in parentheses (`(let[0] = array.find(x => x > 0));`) to keep the statement valid JavaScript.
-- **`using` / `await using` declarations and `typeof` queries**: Rslint skips `.filter(…)` variables declared with `using` or `await using` or referenced in a TypeScript `typeof` type query (such as `const items = array.filter(fn); type T = typeof items; items[0];`).
-- **Self-referencing destructuring targets**: When a filtered variable is both indexed inside a destructuring target and destructured itself (such as `const items = array.filter(x => x > 0); [obj[items[0]]] = items;`), Rslint rewrites both occurrences cleanly to `const item = array.find(x => x > 0); obj[item] = item;`.
+  Conversely, spreads and tagged templates inside uncalled nested functions or methods (such as `values.filter(x => { const f = () => [...x]; return x > 0; })[0]`) do not block automatic fixes.
+
+- **TypedArray non-boolean predicates in TypeScript**: Because TypeScript's typed-array `.find()` / `.findLast()` signatures require a `boolean` return while `.filter()` accepts any truthy value, Rslint offers an editor suggestion instead of an automatic fix when a typed-array `.filter(…)` callback returns a non-boolean type (such as `bytes.filter(x => x & 0x80)[0]`).
+- **Destructuring assignments and spacing**: Rslint also checks unused destructuring assignments inside comma expressions in `for` initializers and updates (such as `for (prep(), [a] = array.filter(x => x > 0); a; ) {}`), parenthesizes unparenthesized targets that start with declaration-like syntax (such as `[let[0]] = array.filter(x => x > 0);`), inserts spaces when removing `[` after `else` / `do` or removing `[0]` directly before `in`, `instanceof`, `as`, or `satisfies`, and rewrites self-referencing targets cleanly (`const items = array.filter(x => x > 0); [obj[items[0]]] = items;` → `const item = array.find(x => x > 0); obj[item] = item;`).
+- **Additional variable declaration guards**: Rslint skips `.filter(…)` variables declared with `using` / `await using`, initialized in a `for (var items = … in obj)` header, shadowed by an enclosing `catch` parameter of the same name, referenced through `with` or optional `items?.[0]`, or merged with a cross-file global declaration.
 
 ## References
 

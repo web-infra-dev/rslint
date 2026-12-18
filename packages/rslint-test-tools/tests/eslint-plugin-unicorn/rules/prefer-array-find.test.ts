@@ -465,6 +465,94 @@ tester.run('prefer-array-find', null as never, {
         errShift,
       ],
     },
+    {
+      ...js(
+        'const quz = array.find(fn);\nconst [foo] = array.filter(quz);\n({bar: baz} = foo[\n\tarray.filter(fn)[0]\n].find(\n\tarray.filter(fn).shift()\n));',
+      ),
+      errors: [errDestructuringDeclaration, errZeroIndex, errShift],
+    },
+
+    // Side-effect callbacks and inline callbacks
+    {
+      ...js('const item = values.filter(value => log(value))[0];'),
+      errors: [errZeroIndex],
+    },
+    {
+      ...js(
+        'const item = values.filter(function (value) { seen.add(value); return value > 0; }).pop();',
+      ),
+      errors: [errPop],
+    },
+    {
+      ...js(
+        'const [item] = values.filter((value = getDefault()) => value > 0);',
+      ),
+      errors: [errDestructuringDeclaration],
+    },
+    {
+      ...js(
+        'const item = values.filter(async value => await check(value)).at(0);',
+      ),
+      errors: [errAtZero],
+    },
+    {
+      ...js(
+        'const item = values.filter(value => value.id === id, context)[0];',
+      ),
+      errors: [errZeroIndex],
+    },
+    {
+      ...js(
+        'const item = values.filter(function (value) { return value.id === id; }).slice(-1).pop();',
+      ),
+      errors: [errSliceMinusOne],
+    },
+
+    // Comments in replaced range withhold edits (still reported)
+    {
+      ...js('const [/* keep */ a] = b.filter(c);'),
+      errors: [errDestructuringDeclaration],
+    },
+    {
+      ...js('[/* keep */ a] = b.filter(c);'),
+      errors: [errDestructuringAssignment],
+    },
+    { ...js('const a = b.filter(c)[/* keep */ 0];'), errors: [errZeroIndex] },
+    { ...js('const a = b.filter(c) /* keep */.shift();'), errors: [errShift] },
+    { ...js('const a = b.filter(c) /* keep */.at(0);'), errors: [errAtZero] },
+    { ...js('const a = b.filter(c) /* keep */.pop();'), errors: [errPop] },
+    {
+      ...js('const a = b.filter(c) /* keep */.at(-1);'),
+      errors: [errAtMinusOne],
+    },
+
+    // Comments inside `.filter(…)` are preserved
+    {
+      ...js('const a = b.filter(x => /* keep */ x)[0];'),
+      errors: [errZeroIndex],
+    },
+    {
+      ...js('const a = b.filter(x => /* keep */ x).shift();'),
+      errors: [errShift],
+    },
+    {
+      ...js('const a = b.filter(x => /* keep */ x).at(0);'),
+      errors: [errAtZero],
+    },
+    { ...js('const a = b.filter(x => /* keep */ x).pop();'), errors: [errPop] },
+    {
+      ...js('const a = b.filter(x => /* keep */ x).at(-1);'),
+      errors: [errAtMinusOne],
+    },
+    { ...js('const a = b./* keep */filter(c)[0];'), errors: [errZeroIndex] },
+    { ...js('const a = (b.filter(c) /* keep */)[0];'), errors: [errZeroIndex] },
+
+    // `checkFromLast: false` still checks forward patterns
+    {
+      ...js('array.filter(foo).at(0)'),
+      options: [{ checkFromLast: false }],
+      errors: [errAtZero],
+    },
 
     // Pattern type annotations and unannotated variables in TS
     {
