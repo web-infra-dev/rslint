@@ -69,6 +69,16 @@ func TestPreferMapFromEntriesExtras(t *testing.T) {
 		{Code: `const object = Object.fromEntries([["foo", 1]]); object[({ [key]: 1 }, "foo")];`, FileName: "file.js"},
 		{Code: `const object = Object.fromEntries([["foo", 1]]); object[([..."abc"], "foo")];`, FileName: "file.js"},
 		{Code: `const object = Object.fromEntries([["foo", 1]]); object[({ valueOf() { sideEffect(); return 1; } } + 1, "foo")];`, FileName: "file.js"},
+		// Implementation-approximated Number exponentiation cannot be hardcoded across JS engines
+		{Code: `const lookup = Object.fromEntries(Object.entries({[10 ** -4]: 42})); console.log(lookup[10 ** -4]);`, FileName: "file.js"},
+		{Code: `const lookup = Object.fromEntries(Object.entries({[-(10 ** -4)]: 42})); console.log(lookup[-(10 ** -4)]);`, FileName: "file.js"},
+		{Code: `const lookup = Object.fromEntries([["a", 1], ["b", 2]]); lookup[10 ** -4 === 0.0001 ? "a" : "b"];`, FileName: "file.js"},
+		// Unselected conditional / short-circuited branches with await or impure expressions must not be dropped
+		{Code: "const lookup = Object.fromEntries([[\"a\", 1]]);\nexport const value = lookup[true ? \"a\" : await 0];\nqueueMicrotask(() => console.log(\"microtask\"));", FileName: "file.mjs"},
+		{Code: `const lookup = Object.fromEntries([["a", 1]]); export const value = lookup["a" || await 0];`, FileName: "file.mjs"},
+		{Code: `const lookup = Object.fromEntries([["a", 1]]); export const value = lookup["a" ?? await 0];`, FileName: "file.mjs"},
+		{Code: `const lookup = Object.fromEntries([["a", 1]]); export const value = lookup[false && await 0 ? "b" : "a"];`, FileName: "file.mjs"},
+		{Code: `const lookup = Object.fromEntries([["a", 1]]); lookup[true ? "a" : foo()];`, FileName: "file.js"},
 		// new callees containing tagged templates cannot contain CallExpression
 		{Code: "const object = Object.fromEntries(Object.entries(source)); new object.foo.bar`tag`;", FileName: "file.js"},
 		{Code: "const object = Object.fromEntries(Object.entries(source)); new object.foo.bar`tag`();", FileName: "file.js"},
@@ -246,11 +256,11 @@ func TestPreferMapFromEntriesExtras(t *testing.T) {
 				expectedError(1, 16, 1, 58, expectedSuggestion(`const object = new Map(Object.entries(source)); class Sub extends object.get('Base') {}`)),
 			},
 		},
-		// Side-effect-free comma/void in computed key and call outside terminated optional chain
+		// Side-effect-free comma/void/conditional/logical/BigInt-pow computed keys and call outside terminated optional chain
 		{
-			Code:     `const object = Object.fromEntries([["foo", 1]]); (a?.b).c(object[(1, "foo")]); object[(void 0, "foo")]; object[void 0];`,
+			Code:     `const object = Object.fromEntries([["foo", 1]]); (a?.b).c(object[(1, "foo")]); object[(void 0, "foo")]; object[void 0]; object[true ? "foo" : "bar"]; object["" || "foo"]; object[null ?? "foo"]; object[-(10n ** 4n)];`,
 			FileName: "file.js",
-			Output:   []string{`const object = new Map([["foo", 1]]); (a?.b).c(object.get('foo')); object.get('foo'); object.get('undefined');`},
+			Output:   []string{`const object = new Map([["foo", 1]]); (a?.b).c(object.get('foo')); object.get('foo'); object.get('undefined'); object.get('foo'); object.get('foo'); object.get('foo'); object.get('-10000');`},
 			Errors:   []rule_tester.InvalidTestCaseError{expectedError(1, 16, 1, 48)},
 		},
 		// Indirect eval does not suppress conversion

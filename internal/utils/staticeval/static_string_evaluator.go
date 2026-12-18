@@ -139,10 +139,12 @@ func NewStaticStringEvaluatorForLiteralKeys() *StaticStringEvaluator {
 }
 
 // NewStaticStringEvaluatorForPureLiteralKeys folds literal key expressions only
-// when every evaluated sub-expression is itself a pure, non-throwing literal
-// computation (including discarded operands of comma and void expressions, and
-// rejecting assignments and array spreads). Use this when a fix replaces the
-// key expression with its folded literal instead of merely inspecting its name.
+// when the entire expression—including discarded comma/void operands and
+// unselected conditional/logical branches—is a pure, non-throwing,
+// engine-deterministic literal computation (rejecting assignments, array
+// spreads, and implementation-approximated Number exponentiation). Use this
+// when a fix replaces the key expression with its folded literal instead of
+// merely inspecting its name.
 func NewStaticStringEvaluatorForPureLiteralKeys() *StaticStringEvaluator {
 	e := NewStaticStringEvaluatorForLiteralKeys()
 	e.requirePureEvaluation = true
@@ -1202,6 +1204,9 @@ func (staticEvaluator *StaticStringEvaluator) evalBinaryExpression(node *ast.Nod
 			return staticEvalResult{}
 		}
 		if truthy {
+			if staticEvaluator.requirePureEvaluation && !staticEvaluator.evalValue(binary.Right).ok {
+				return staticEvalResult{}
+			}
 			return left
 		}
 		return staticEvaluator.evalValue(binary.Right)
@@ -1215,6 +1220,9 @@ func (staticEvaluator *StaticStringEvaluator) evalBinaryExpression(node *ast.Nod
 			return staticEvalResult{}
 		}
 		if !truthy {
+			if staticEvaluator.requirePureEvaluation && !staticEvaluator.evalValue(binary.Right).ok {
+				return staticEvalResult{}
+			}
 			return left
 		}
 		return staticEvaluator.evalValue(binary.Right)
@@ -1225,6 +1233,9 @@ func (staticEvaluator *StaticStringEvaluator) evalBinaryExpression(node *ast.Nod
 		}
 		if staticValueNullish(left.value) {
 			return staticEvaluator.evalValue(binary.Right)
+		}
+		if staticEvaluator.requirePureEvaluation && !staticEvaluator.evalValue(binary.Right).ok {
+			return staticEvalResult{}
 		}
 		return left
 	case ast.KindEqualsEqualsEqualsToken, ast.KindExclamationEqualsEqualsToken:
@@ -1303,9 +1314,7 @@ func (staticEvaluator *StaticStringEvaluator) evalPrefixUnaryExpression(node *as
 		}
 		return staticEvalResult{value: !truthy, ok: true}
 	case ast.KindPlusToken, ast.KindMinusToken, ast.KindTildeToken:
-		if result := staticEvaluator.evalNumericPrefix(prefix); result.ok {
-			return result
-		}
+		return staticEvaluator.evalNumericPrefix(prefix)
 	}
 
 	return staticEvaluator.evalWithTsgo(node)
@@ -1361,7 +1370,13 @@ func (staticEvaluator *StaticStringEvaluator) evalConditionalExpression(node *as
 		return staticEvalResult{}
 	}
 	if truthy {
+		if staticEvaluator.requirePureEvaluation && !staticEvaluator.evalValue(conditional.WhenFalse).ok {
+			return staticEvalResult{}
+		}
 		return staticEvaluator.evalValue(conditional.WhenTrue)
+	}
+	if staticEvaluator.requirePureEvaluation && !staticEvaluator.evalValue(conditional.WhenTrue).ok {
+		return staticEvalResult{}
 	}
 	return staticEvaluator.evalValue(conditional.WhenFalse)
 }

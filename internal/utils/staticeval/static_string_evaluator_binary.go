@@ -77,6 +77,12 @@ func (staticEvaluator *StaticStringEvaluator) evalBinaryValues(operator ast.Kind
 	case ast.KindPercentToken:
 		value = l.Remainder(r)
 	case ast.KindAsteriskAsteriskToken:
+		if staticEvaluator.requirePureEvaluation {
+			// ECMAScript allows Number::exponentiate to be
+			// implementation-approximated (e.g. 10 ** -4 differs across
+			// engines), so replacement-safe folding cannot hardcode it.
+			return staticEvalResult{}
+		}
 		value = l.Exponentiate(r)
 	case ast.KindBarToken:
 		value = l.BitwiseOR(r)
