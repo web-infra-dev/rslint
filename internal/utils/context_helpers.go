@@ -18,7 +18,7 @@ func ShadowCacheFor(ctx rule.RuleContext) *ShadowCache {
 
 type contextualParametersKey struct{}
 
-// Parent links connect nested property values, array elements and branches.
+// Parent links connect values checked as part of the same expression.
 // Save a frame only for a function or an independent initializer.
 type contextualParameters struct {
 	last    *ast.Node
@@ -71,24 +71,32 @@ func ResolveObjectLiteralContext(ctx *rule.RuleContext, node *ast.Node) (untyped
 	return s.untyped, s.untyped && s.container != s.root
 }
 
-// Assertions are checked along with their operands, but only a const
-// assertion passes the surrounding contextual type through unchanged.
+// Return the declaration or container that checks this value. A wrapper can
+// supply a contextual type even when the container itself is untyped.
 func contextualParent(node *ast.Node) (parent *ast.Node, typed bool) {
 	parent = node.Parent
 	for parent != nil && ast.IsOuterExpression(parent, ast.OEKParentheses|ast.OEKAssertions) {
 		if ast.IsSatisfiesExpression(parent) || ast.IsAssertionExpression(parent) && !ast.IsConstAssertion(parent) {
 			typed = true
 		}
-		parent = parent.Parent
+		node, parent = parent, parent.Parent
+	}
+	if parent == nil {
+		return nil, typed
+	}
+	switch parent.Kind {
+	case ast.KindPropertyAssignment:
+		return parent.Parent, typed || parent.Type() != nil
+	case ast.KindSpreadAssignment, ast.KindSpreadElement:
+		return parent.Parent, typed
+	case ast.KindBinaryExpression:
+		// With no surrounding context, TypeScript uses the left operand's
+		// type for the right operand of || and ??. Keep that lookup intact.
+		binary := parent.AsBinaryExpression()
+		fromLeft := node == binary.Right && ast.NodeKindIs(binary.OperatorToken, ast.KindBarBarToken, ast.KindQuestionQuestionToken)
+		return parent, typed || binary.Type != nil || fromLeft
 	}
 	return parent, typed
-}
-
-func enclosingContainer(parent *ast.Node) *ast.Node {
-	if parent != nil && ast.IsPropertyAssignment(parent) {
-		return parent.Parent
-	}
-	return parent
 }
 
 // The checker obtains context from an annotation on these declarations.
@@ -105,12 +113,8 @@ func (s parameterScope) untypedInitializer(parent *ast.Node) bool {
 		return parent.Type() == nil && !ast.IsStatic(parent)
 	case ast.KindExportAssignment:
 		return parent.Type() == nil
-	case ast.KindPropertyAssignment:
-		return s.untyped && parent.Parent == s.container && parent.Type() == nil
-	case ast.KindArrayLiteralExpression, ast.KindConditionalExpression:
-		return s.untyped && parent == s.container
 	}
-	return false
+	return s.untyped && parent == s.container
 }
 
 func (p *contextualParameters) popScope() {
@@ -136,8 +140,7 @@ func (p *contextualParameters) moveTo(tc *checker.Checker, node *ast.Node) {
 			if p.last == p.scope.methodRoot {
 				p.scope.methodRoot, p.scope.checked = nil, false
 			}
-			parent, _ := contextualParent(p.last)
-			p.scope.container = enclosingContainer(parent)
+			p.scope.container, _ = contextualParent(p.last)
 		}
 		p.last = p.last.Parent
 	}
@@ -158,10 +161,11 @@ func (p *contextualParameters) moveTo(tc *checker.Checker, node *ast.Node) {
 		}
 		p.parents = append(p.parents, p.scope)
 		p.scope = parameterScope{function: node}
-	} else if ast.IsObjectLiteralExpression(node) || ast.IsArrayLiteralExpression(node) || ast.IsConditionalExpression(node) {
+	} else if ast.IsObjectLiteralExpression(node) || ast.IsArrayLiteralExpression(node) ||
+		ast.IsConditionalExpression(node) || ast.IsLogicalOrCoalescingBinaryExpression(node) {
 		parent, typed := contextualParent(node)
 		untyped := !typed && !ast.IsInJSFile(node) && p.scope.untypedInitializer(parent)
-		nested := p.scope.container != nil && enclosingContainer(parent) == p.scope.container
+		nested := p.scope.container != nil && parent == p.scope.container
 		if !nested || untyped != p.scope.untyped {
 			if p.scope.container != nil {
 				p.parents = append(p.parents, p.scope)

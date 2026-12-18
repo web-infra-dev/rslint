@@ -2094,14 +2094,43 @@ const tree: unknown = { item: { read(n = 0) { return n; } } as Item, other: [`
 		}
 	})
 
+	t.Run("contextual keys through logical operators and spreads", func(t *testing.T) {
+		t.Parallel()
+
+		// Losing the unique symbol selects the other index signature and
+		// reverses which member accesses are unsafe.
+		const code = `
+declare const key: unique symbol, flag: boolean;
+declare const safe: { [key]: { value: number }; [s: symbol]: any };
+declare const unsafe: { [key]: any; [s: symbol]: { value: number } };
+type Item = { read(k: typeof key): number };
+declare const prior: Item | undefined;
+const spread: Item = { ...{ read(k) { return safe[k].value; } } };
+const branch: Item | false = flag && { read(k) { return safe[k].value; } };
+const tree = {
+  first: prior || ({ read(k) { return safe[k].value; } }),
+  second: prior ?? ({ read(k) { return unsafe[k].value; } }),
+};`
+		member := no_unsafe_member_access.NoUnsafeMemberAccessRule
+		diags, _ := runUnsafeRules(t, code, member)
+		if got := diags[member.Name]; len(got) != 1 || got[0].Message.Id != "unsafeMemberExpression" ||
+			got[0].Range.Pos() != strings.LastIndex(code, "value") {
+			t.Fatalf("expected a diagnostic only at unsafe[k].value, got %v", got)
+		}
+	})
+
 	checkGrowth := func(name, prefix, suffix string, rules ...rule.Rule) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
 			typesAtDepth := func(depth int) int {
 				t.Helper()
-				const prelude = "declare const seed: number, cond: boolean; type Tree = { read(n: number): number; child: Tree | number }; const o = "
-				code := prelude + strings.Repeat(prefix, depth) + "0" + strings.Repeat(suffix, depth) + ";"
+				const prelude = `
+type Tree = { read(n: number): number; child: Tree | number };
+declare const seed: number, cond: boolean, leaf: Tree;
+declare const item: { value: number }, prior: object | undefined;
+const o = `
+				code := prelude + strings.Repeat(prefix, depth) + "leaf" + strings.Repeat(suffix, depth) + ";"
 				diags, count := runUnsafeRules(t, code, rules...)
 				if len(diags) != 0 {
 					t.Fatalf("unexpected diagnostics at depth %d: %v", depth, diags)
@@ -2140,6 +2169,14 @@ const tree: unknown = { item: { read(n = 0) { return n; } } as Item, other: [`
 	checkGrowth("false branch first", "{ child: cond ? null : ", ", "+method+" }", NoUnsafeReturnRule)
 	checkGrowth("satisfies", "{ "+method+", child: ", " } satisfies Tree", NoUnsafeReturnRule)
 	checkGrowth("type assertion first", "{ child: ", ", "+method+" } as Tree", NoUnsafeReturnRule)
+
+	const read = "read(n = item) { return n.value; }"
+	member := no_unsafe_member_access.NoUnsafeMemberAccessRule
+	checkGrowth("logical and", "{ "+read+", child: cond && ", " }", member)
+	checkGrowth("logical or", "{ "+read+", child: cond || ", " }", member)
+	checkGrowth("nullish first", "{ child: prior ?? ", ", "+read+" }", member)
+	checkGrowth("object spread", "{ "+read+", child: { ...", " } }", member)
+	checkGrowth("array spread first", "{ child: [...[", "]], "+read+" }", member)
 }
 
 func TestNoUnsafeAssignmentScopesWrappedPropertyChecks(t *testing.T) {
