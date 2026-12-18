@@ -1,6 +1,7 @@
 package prefer_string_match_all
 
 import (
+	"slices"
 	"sort"
 	"strings"
 
@@ -45,15 +46,20 @@ var PreferStringMatchAllRule = rule.Rule{
 					return
 				}
 
-				// Reject cheap non-const string candidates before allocating
-				// static-evaluation state or scanning file-wide references.
-				stringSym, stringDecl := resolveSingleConstVariable(ctx, stringNode)
+				// Perform cheap local binder checks before static evaluation,
+				// regex analysis, or file-wide reference collection.
+				stringDecl := resolveSingleConstVariable(ctx, stringNode)
 				if stringDecl == nil {
 					return
 				}
 
-				regexpDecl, regexpInit := resolveLocalRegExpDeclaration(ctx, regexpNode, node.Parent, previousLetStmt.Pos())
-				if regexpDecl == nil {
+				regexpSym, regexpInit := resolveLocalRegExpDeclaration(ctx, regexpNode, node.Parent, previousLetStmt.Pos())
+				if regexpSym == nil {
+					return
+				}
+
+				matchSym := ctx.Refs.ResolveInFile(matchIdentifier)
+				if !isSingleValueDeclaration(matchSym, matchDecl) {
 					return
 				}
 
@@ -61,17 +67,11 @@ var PreferStringMatchAllRule = rule.Rule{
 					return
 				}
 
-				if !isStaticStringValue(ctx, stringNode, stringSym, stringDecl) {
+				if !isStaticStringValue(ctx, stringNode, stringDecl) {
 					return
 				}
 
-				regexpSym := regexpDecl.Symbol()
-				if regexpSym == nil || !isRegExpOnlyUsedInCondition(ctx, regexpSym, whileStmt.Expression) {
-					return
-				}
-
-				matchSym := ctx.Refs.ResolveInFile(matchIdentifier)
-				if matchSym == nil || matchSym != matchDecl.Symbol() || len(matchSym.Declarations()) != 1 {
+				if !isRegExpOnlyUsedInCondition(ctx, regexpSym, whileStmt.Expression) {
 					return
 				}
 
@@ -153,12 +153,8 @@ func statementListOfParent(parent *ast.Node) []*ast.Node {
 		return nil
 	}
 	switch parent.Kind {
-	case ast.KindSourceFile:
-		return parent.AsSourceFile().Statements.Nodes
-	case ast.KindBlock:
-		return parent.AsBlock().Statements.Nodes
-	case ast.KindModuleBlock:
-		return parent.AsModuleBlock().Statements.Nodes
+	case ast.KindSourceFile, ast.KindBlock, ast.KindModuleBlock:
+		return parent.Statements()
 	default:
 		return nil
 	}
@@ -207,31 +203,35 @@ func findPreviousLetDeclaration(whileNode *ast.Node, matchName string) (stmt *as
 	return prev, decls[0]
 }
 
-func resolveSingleConstVariable(ctx rule.RuleContext, id *ast.Node) (*ast.Symbol, *ast.Node) {
+func resolveSingleConstVariable(ctx rule.RuleContext, id *ast.Node) *ast.Node {
 	sym := ctx.Refs.ResolveInFile(id)
+	if sym == nil || len(sym.Declarations()) != 1 {
+		return nil
+	}
+	decl := sym.Declarations()[0]
+	if decl == nil || decl.Kind != ast.KindVariableDeclaration || decl.Parent == nil {
+		return nil
+	}
+	vd := decl.AsVariableDeclaration()
+	if vd == nil || vd.Initializer == nil || vd.Name() == nil || !ast.IsIdentifier(vd.Name()) {
+		return nil
+	}
+	if utils.GetVarDeclListKind(decl.Parent) != "const" {
+		return nil
+	}
+	if decl.Parent.Parent != nil && decl.Parent.Parent.Kind == ast.KindVariableStatement &&
+		decl.Parent.Parent.ModifierFlags()&ast.ModifierFlagsAmbient != 0 {
+		return nil
+	}
+	return decl
+}
+
+func resolveLocalRegExpDeclaration(ctx rule.RuleContext, regexpNode, loopParent *ast.Node, beforePos int) (sym *ast.Symbol, init *ast.Node) {
+	sym = ctx.Refs.ResolveInFile(regexpNode)
 	if sym == nil || len(sym.Declarations()) != 1 {
 		return nil, nil
 	}
 	decl := sym.Declarations()[0]
-	if decl == nil || decl.Kind != ast.KindVariableDeclaration || decl.Parent == nil {
-		return nil, nil
-	}
-	vd := decl.AsVariableDeclaration()
-	if vd == nil || vd.Initializer == nil || vd.Name() == nil || !ast.IsIdentifier(vd.Name()) {
-		return nil, nil
-	}
-	if utils.GetVarDeclListKind(decl.Parent) != "const" {
-		return nil, nil
-	}
-	return sym, decl
-}
-
-func resolveLocalRegExpDeclaration(ctx rule.RuleContext, regexpNode, loopParent *ast.Node, beforePos int) (decl *ast.Node, init *ast.Node) {
-	sym := ctx.Refs.ResolveInFile(regexpNode)
-	if sym == nil || len(sym.Declarations()) != 1 {
-		return nil, nil
-	}
-	decl = sym.Declarations()[0]
 	if decl == nil || decl.Kind != ast.KindVariableDeclaration || decl.Parent == nil || decl.Parent.Parent == nil {
 		return nil, nil
 	}
@@ -257,7 +257,22 @@ func resolveLocalRegExpDeclaration(ctx rule.RuleContext, regexpNode, loopParent 
 	if init.Kind != ast.KindRegularExpressionLiteral && !isNewRegExpExpression(init) {
 		return nil, nil
 	}
-	return decl, init
+	return sym, init
+}
+
+func isSingleValueDeclaration(sym *ast.Symbol, target *ast.Node) bool {
+	if sym == nil || sym != target.Symbol() {
+		return false
+	}
+	for _, decl := range sym.Declarations() {
+		if decl == target {
+			continue
+		}
+		if decl.Kind != ast.KindTypeAliasDeclaration && decl.Kind != ast.KindInterfaceDeclaration {
+			return false
+		}
+	}
+	return true
 }
 
 func isNewRegExpExpression(node *ast.Node) bool {
@@ -272,81 +287,46 @@ func isGlobalNonEmptyRegExp(ctx rule.RuleContext, init *ast.Node) bool {
 	var pattern, flags string
 	if init.Kind == ast.KindRegularExpressionLiteral {
 		pattern, flags = utils.ExtractRegexPatternAndFlags(init.Text())
-		if !isValidRegExpFlags(flags) {
+		if !strings.ContainsRune(flags, 'g') || !regexputil.IsValidRegexFlags(flags) {
 			return false
 		}
 	} else {
-		evaluator := rulectx.For(ctx)
-		for _, arg := range init.Arguments() {
-			if arg.Kind == ast.KindSpreadElement {
+		args := init.Arguments()
+		if len(args) == 0 {
+			return false
+		}
+		if len(args) == 1 {
+			if first := utils.ESTreeRuntimeExpression(args[0]); first != nil && ast.IsStringLiteralLike(first) {
 				return false
 			}
-			raw := utils.ESTreeRuntimeExpression(arg)
-			if raw != nil && (ast.IsStringLiteralLike(raw) || raw.Kind == ast.KindRegularExpressionLiteral) {
-				continue
-			}
-			if _, safe := evaluator.EvalControlFlowValue(arg); !safe {
+		} else if second := utils.ESTreeRuntimeExpression(args[1]); second != nil && ast.IsStringLiteralLike(second) {
+			if !strings.ContainsRune(second.Text(), 'g') {
 				return false
 			}
 		}
 		var known bool
-		pattern, flags, known = evaluator.EvalRegExp(init)
-		if !known {
+		pattern, flags, known = rulectx.ForWithCallEscapes(ctx).EvalControlFlowRegExp(init)
+		if !known || !strings.ContainsRune(flags, 'g') {
 			return false
 		}
 	}
 
-	if !strings.ContainsRune(flags, 'g') {
-		return false
-	}
 	return !regexputil.CanMatchEmpty(pattern, regexputil.ParseRegexFlags(flags))
 }
 
-func isValidRegExpFlags(flags string) bool {
-	var seen uint8
-	for i := range len(flags) {
-		var bit uint8
-		switch flags[i] {
-		case 'd':
-			bit = 1 << 0
-		case 'g':
-			bit = 1 << 1
-		case 'i':
-			bit = 1 << 2
-		case 'm':
-			bit = 1 << 3
-		case 's':
-			bit = 1 << 4
-		case 'u':
-			bit = 1 << 5
-		case 'v':
-			bit = 1 << 6
-		case 'y':
-			bit = 1 << 7
-		default:
-			return false
+func isStaticStringValue(ctx rule.RuleContext, stringNode, stringDecl *ast.Node) bool {
+	// In a global script file, a cross-file merged namespace member can shadow
+	// an outer top-level `const` that the file-local binder still resolves to.
+	if ctx.TypeChecker != nil && ast.IsGlobalSourceFile(ctx.SourceFile.AsNode()) {
+		if ns := ast.FindAncestorKind(stringNode, ast.KindModuleDeclaration); ns != nil && !ast.IsNodeDescendantOf(stringDecl, ns) {
+			tcSym := ctx.TypeChecker.GetSymbolAtLocation(stringNode)
+			if tcSym == nil || !slices.Contains(tcSym.Declarations(), stringDecl) {
+				return false
+			}
 		}
-		if seen&bit != 0 {
-			return false
-		}
-		seen |= bit
-	}
-	const uv = (1 << 5) | (1 << 6)
-	return seen&uv != uv
-}
-
-func isStaticStringValue(ctx rule.RuleContext, stringNode *ast.Node, stringSym *ast.Symbol, stringDecl *ast.Node) bool {
-	// Fast path for `const s = 'literal'` avoids instantiating staticeval and
-	// scanning file-wide mutations when the initializer is already a string literal.
-	init := utils.ESTreeRuntimeExpression(stringDecl.AsVariableDeclaration().Initializer)
-	if init != nil && ast.IsStringLiteralLike(init) &&
-		stringDecl.End() <= stringNode.Pos() &&
-		!utils.CrossesWithScope(stringNode, stringSym) &&
-		(ctx.TypeChecker != nil || !ast.IsGlobalSourceFile(ctx.SourceFile.AsNode()) || ast.FindAncestorKind(stringNode, ast.KindModuleDeclaration) == nil) {
-		return true
 	}
 
-	value, ok := rulectx.For(ctx).EvalControlFlowValue(stringNode)
+	value, ok := rulectx.ForWithCallEscapes(ctx).EvalControlFlowValue(stringNode)
 	if !ok {
 		return false
 	}

@@ -2,8 +2,8 @@ package regexputil
 
 import (
 	"strings"
-	"unicode/utf8"
 
+	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
 	esregexp "github.com/web-infra-dev/rslint/internal/utils/ecmascript/regexp"
 )
 
@@ -36,6 +36,7 @@ func CanMatchEmpty(pattern string, flags RegexFlags) bool {
 	if !IsValidRegexPattern(pattern, flags) {
 		return true
 	}
+	pattern = ecmascript.CombineSurrogatePairs(pattern)
 
 	var stackBuf [8]emptyFrame
 	stack := append(stackBuf[:0], emptyFrame{altEmpty: true})
@@ -105,6 +106,7 @@ func CanMatchEmpty(pattern string, flags RegexFlags) bool {
 			}
 
 			var atomEmpty bool
+			escapedAstralLegacy := false
 			switch {
 			case nextChar == 'k' && i+2 < len(pattern) && pattern[i+2] == '<':
 				if !flags.UV() {
@@ -154,19 +156,26 @@ func CanMatchEmpty(pattern string, flags RegexFlags) bool {
 				if !ok {
 					return true
 				}
+				if !flags.UV() && nextChar != 'x' && nextChar != 'u' && nextChar != 'p' && nextChar != 'P' && nextChar != 'q' {
+					if r, _ := ecmascript.DecodeStringRune(pattern[i+1:]); r > 0xFFFF {
+						// In legacy mode, `\` escapes only the high surrogate; any
+						// trailing quantifier applies only to the low surrogate.
+						escapedAstralLegacy = true
+					}
+				}
 				i += step
 			}
 
 			var minZero bool
 			i, minZero = consumeQuantifier(pattern, i)
-			if minZero {
+			if minZero && !escapedAstralLegacy {
 				atomEmpty = true
 			}
 			top := &stack[len(stack)-1]
 			top.altEmpty = top.altEmpty && atomEmpty
 
 		default:
-			r, w := utf8.DecodeRuneInString(pattern[i:])
+			r, w := ecmascript.DecodeStringRune(pattern[i:])
 			if w == 0 {
 				w = 1
 			}
@@ -306,6 +315,9 @@ func consumeQuantifier(pattern string, i int) (next int, minZero bool) {
 }
 
 func classContainsQString(body string, flags RegexFlags) bool {
+	if !strings.Contains(body, `\q{`) {
+		return false
+	}
 	for i := 0; i < len(body); {
 		if body[i] == '\\' {
 			if strings.HasPrefix(body[i:], `\q{`) {
@@ -318,7 +330,7 @@ func classContainsQString(body string, flags RegexFlags) bool {
 			i += step
 			continue
 		}
-		_, w := utf8.DecodeRuneInString(body[i:])
+		_, w := ecmascript.DecodeStringRune(body[i:])
 		if w == 0 {
 			w = 1
 		}

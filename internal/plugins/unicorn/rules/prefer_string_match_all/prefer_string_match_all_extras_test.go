@@ -5,12 +5,15 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_string_match_all"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestPreferStringMatchAllExtras(t *testing.T) {
@@ -49,9 +52,17 @@ func TestPreferStringMatchAllExtras(t *testing.T) {
 				Code:     "namespace Foo {\n\tconst regexp = /foo/g;\n\tconst string = 'foo foo';\n\texport let match;\n\twhile ((match = regexp.exec(string)) !== null) {}\n}",
 				FileName: "file.ts",
 			},
-			// TypeScript type query outside the loop would break if `let match;` is removed.
+			// TypeScript type queries outside the loop / condition.
 			{
 				Code:     "const regexp = /foo/g;\nconst string = 'foo foo';\nlet match;\nwhile ((match = regexp.exec(string)) !== null) {}\ntype M = typeof match;",
+				FileName: "file.ts",
+			},
+			{
+				Code:     "const regexp = /foo/g;\nconst string = 'foo foo';\nlet match;\nwhile ((match = regexp.exec(string)) !== null) {}\ntype R = typeof regexp;",
+				FileName: "file.ts",
+			},
+			{
+				Code:     "type match = number;\nconst regexp = /foo/g;\nconst string = 'foo foo';\nlet match;\nwhile ((match = regexp.exec(string)) !== null) {}\nconst x: match = 1;",
 				FileName: "file.ts",
 			},
 			// Switch cases are not block statement lists.
@@ -59,7 +70,7 @@ func TestPreferStringMatchAllExtras(t *testing.T) {
 				Code:     "switch (x) {\n\tcase 1:\n\t\tconst regexp = /foo/g;\n\t\tconst string = 'foo foo';\n\t\tlet match;\n\t\twhile ((match = regexp.exec(string)) !== null) {}\n}",
 				FileName: "file.js",
 			},
-			// Delayed scopes in tsgo (object methods/accessors, parameter defaults, class elements).
+			// Delayed scopes in tsgo (object methods/accessors, parameter defaults, class elements, static blocks).
 			{
 				Code:     "const regexp = /foo/g;\nconst string = 'foo foo';\nlet match;\nwhile ((match = regexp.exec(string)) !== null) {\n\tobjects.push({ method() { return match; } });\n}",
 				FileName: "file.js",
@@ -81,6 +92,10 @@ func TestPreferStringMatchAllExtras(t *testing.T) {
 				FileName: "file.js",
 			},
 			{
+				Code:     "const regexp = /foo/g;\nconst string = 'foo foo';\nlet match;\nwhile ((match = regexp.exec(string)) !== null) {\n\tcallbacks.push(class { static { console.log(match); } });\n}",
+				FileName: "file.js",
+			},
+			{
 				Code:     "const regexp = /foo/g;\nconst string = 'foo foo';\nlet match;\nwhile ((match = regexp.exec(string)) !== null) {\n\tfunction read() { return match; }\n}",
 				FileName: "file.js",
 			},
@@ -98,6 +113,10 @@ func TestPreferStringMatchAllExtras(t *testing.T) {
 				FileName: "file.js",
 			},
 			{
+				Code:     "const regexp = /foo/g;\nconst string = 'foo foo';\nlet match;\nwhile ((match = regexp.exec(string)) !== null) {\n\tfor (match in other) {}\n}",
+				FileName: "file.js",
+			},
+			{
 				Code:     "const regexp = /foo/g;\nconst string = 'foo foo';\nlet match;\nwhile ((match = regexp.exec(string)) !== null) {\n\tmatch++;\n}",
 				FileName: "file.js",
 			},
@@ -108,6 +127,10 @@ func TestPreferStringMatchAllExtras(t *testing.T) {
 			},
 			{
 				Code:     "function run() {\n\tconst regexp = /foo/g;\n\tlet match;\n\twhile ((match = regexp.exec(string)) !== null) {}\n}\nconst string = 'foo foo';",
+				FileName: "file.js",
+			},
+			{
+				Code:     "function run() {\n\tconst string = raw;\n\tconst regexp = /foo/g;\n\tlet match;\n\twhile ((match = regexp.exec(string)) !== null) {}\n}\nconst raw = 'foo foo';",
 				FileName: "file.js",
 			},
 			{
@@ -126,7 +149,37 @@ func TestPreferStringMatchAllExtras(t *testing.T) {
 				Code:     "let flags = 'g';\nconst regexp = new RegExp('foo', flags);\nconst string = 'foo foo';\nlet match;\nwhile ((match = regexp.exec(string)) !== null) {}",
 				FileName: "file.js",
 			},
-			// Shadowed RegExp, non-`new` RegExp, TS assertions, and invalid patterns.
+			// Annex B sloppy-mode block functions can shadow outer `string`, `flags`, or `RegExp`.
+			{
+				Code:            "const string = 'foo foo';\nfunction run() {\n\tif (false) {\n\t\tfunction string() {}\n\t}\n\tconst regexp = /foo/g;\n\tlet match;\n\twhile ((match = regexp.exec(string)) !== null) {}\n}",
+				FileName:        "file.js",
+				LanguageOptions: rule.LanguageOptions{SourceType: "script"},
+			},
+			{
+				Code:            "const flags = 'g';\nfunction run() {\n\tif (false) {\n\t\tfunction flags() {}\n\t}\n\tconst regexp = new RegExp('bar', flags);\n\tconst string = 'foo foo';\n\tlet match;\n\twhile ((match = regexp.exec(string)) !== null) {}\n}",
+				FileName:        "file.js",
+				LanguageOptions: rule.LanguageOptions{SourceType: "script"},
+			},
+			{
+				Code:            "function run() {\n\t{\n\t\tfunction RegExp() { return { exec() { return null; } }; }\n\t}\n\tconst regexp = new RegExp('foo', 'g');\n\tconst string = 'foo foo';\n\tlet match;\n\twhile ((match = regexp.exec(string)) !== null) {}\n}",
+				FileName:        "file.js",
+				LanguageOptions: rule.LanguageOptions{SourceType: "script"},
+			},
+			// Mutated RegExp alias passed to `new RegExp(inner)` must still be skipped.
+			{
+				Code:     "const inner = /foo/g;\ninner.compile('bar', '');\nconst regexp = new RegExp(inner);\nconst string = 'foo foo';\nlet match;\nwhile ((match = regexp.exec(string)) !== null) {}",
+				FileName: "file.js",
+			},
+			// Call-escaped mutable arrays/objects feeding `new RegExp` or `string`.
+			{
+				Code:     "function mutate(x) { x.length = 0; }\nconst arr = ['g'];\nmutate(arr);\nconst regexp = new RegExp('bar', `${arr}`);\nconst string = 'foo foo';\nlet match;\nwhile ((match = regexp.exec(string)) !== null) {}",
+				FileName: "file.js",
+			},
+			{
+				Code:     "function mutate(x) { x[Symbol.toPrimitive] = () => 1; }\nconst a = ['foo'];\nconst b = ['bar'];\nmutate(a);\nmutate(b);\nconst string = a + b;\nconst regexp = /foo/g;\nlet match;\nwhile ((match = regexp.exec(string)) !== null) {}",
+				FileName: "file.js",
+			},
+			// Shadowed RegExp, non-`new` RegExp, TS assertions, and constructor edge cases.
 			{
 				Code:     "const RegExp = CustomRegExp;\nconst regexp = new RegExp('foo', 'g');\nconst string = 'foo foo';\nlet match;\nwhile ((match = regexp.exec(string)) !== null) {}",
 				FileName: "file.js",
@@ -137,6 +190,42 @@ func TestPreferStringMatchAllExtras(t *testing.T) {
 			},
 			{
 				Code:     "const regexp = new globalThis.RegExp('foo', 'g');\nconst string = 'foo foo';\nlet match;\nwhile ((match = regexp.exec(string)) !== null) {}",
+				FileName: "file.js",
+			},
+			{
+				Code:     "const regexp = new RegExp();\nconst string = 'foo foo';\nlet match;\nwhile ((match = regexp.exec(string)) !== null) {}",
+				FileName: "file.js",
+			},
+			{
+				Code:     "const regexp = new RegExp('foo');\nconst string = 'foo foo';\nlet match;\nwhile ((match = regexp.exec(string)) !== null) {}",
+				FileName: "file.js",
+			},
+			{
+				Code:     "const regexp = new RegExp(/foo/g, 'i');\nconst string = 'foo foo';\nlet match;\nwhile ((match = regexp.exec(string)) !== null) {}",
+				FileName: "file.js",
+			},
+			{
+				Code:     "const regexp = new RegExp(...['foo', 'g']);\nconst string = 'foo foo';\nlet match;\nwhile ((match = regexp.exec(string)) !== null) {}",
+				FileName: "file.js",
+			},
+			{
+				Code:     "const regexp = new RegExp('foo', 'g', ...extra);\nconst string = 'foo foo';\nlet match;\nwhile ((match = regexp.exec(string)) !== null) {}",
+				FileName: "file.js",
+			},
+			{
+				Code:     "const regexp = new RegExp('foo', 'g', sideEffect());\nconst string = 'foo foo';\nlet match;\nwhile ((match = regexp.exec(string)) !== null) {}",
+				FileName: "file.js",
+			},
+			{
+				Code:     "const regexp = new RegExp(['foo'], 'g');\nconst string = 'foo foo';\nlet match;\nwhile ((match = regexp.exec(string)) !== null) {}",
+				FileName: "file.js",
+			},
+			{
+				Code:     "const regexp = new RegExp({toString() { return 'foo'; }}, 'g');\nconst string = 'foo foo';\nlet match;\nwhile ((match = regexp.exec(string)) !== null) {}",
+				FileName: "file.js",
+			},
+			{
+				Code:     "const inner = new RegExp('foo', 'g');\nconst regexp = new RegExp(inner);\nconst string = 'foo foo';\nlet match;\nwhile ((match = regexp.exec(string)) !== null) {}",
 				FileName: "file.js",
 			},
 			{
@@ -160,7 +249,28 @@ func TestPreferStringMatchAllExtras(t *testing.T) {
 				FileName: "file.js",
 			},
 			{
+				Code:     "const regexp = new RegExp('foo', 'guv');\nconst string = 'foo foo';\nlet match;\nwhile ((match = regexp.exec(string)) !== null) {}",
+				FileName: "file.js",
+			},
+			{
 				Code:     "const regexp = new RegExp(undefined, 'g');\nconst string = 'foo foo';\nlet match;\nwhile ((match = regexp.exec(string)) !== null) {}",
+				FileName: "file.js",
+			},
+			// Lone surrogates in `new RegExp` match empty when optional.
+			{
+				Code:     "const regexp = new RegExp('\\uD83D?', 'g');\nconst string = 'foo foo';\nlet match;\nwhile ((match = regexp.exec(string)) !== null) {}",
+				FileName: "file.js",
+			},
+			{
+				Code:     "const regexp = new RegExp('\\uD83D?', 'gu');\nconst string = 'foo foo';\nlet match;\nwhile ((match = regexp.exec(string)) !== null) {}",
+				FileName: "file.js",
+			},
+			{
+				Code:     "const regexp = new RegExp('\\uD83D?', 'gv');\nconst string = 'foo foo';\nlet match;\nwhile ((match = regexp.exec(string)) !== null) {}",
+				FileName: "file.js",
+			},
+			{
+				Code:     "const regexp = new RegExp('\\\\\\uD83D?', 'g');\nconst string = 'foo foo';\nlet match;\nwhile ((match = regexp.exec(string)) !== null) {}",
 				FileName: "file.js",
 			},
 			// ES2025 empty inline modifier groups must still be skipped.
@@ -187,7 +297,23 @@ func TestPreferStringMatchAllExtras(t *testing.T) {
 				Code:     "const regexp = /foo/g;\nconst string = 'foo foo';\nusing match = null;\nwhile ((match = regexp.exec(string)) !== null) {}",
 				FileName: "file.ts",
 			},
-			// Parenthesized optional chain callee breaks direct member call.
+			{
+				Code:     "using regexp = /foo/g;\nconst string = 'foo foo';\nlet match;\nwhile ((match = regexp.exec(string)) !== null) {}",
+				FileName: "file.ts",
+			},
+			{
+				Code:     "const regexp = /foo/g;\nusing string = 'foo foo';\nlet match;\nwhile ((match = regexp.exec(string)) !== null) {}",
+				FileName: "file.ts",
+			},
+			// Optional call, static bracket access, and parenthesized optional chain callee.
+			{
+				Code:     "const regexp = /foo/g;\nconst string = 'foo foo';\nlet match;\nwhile ((match = regexp.exec?.(string)) !== null) {}",
+				FileName: "file.js",
+			},
+			{
+				Code:     "const regexp = /foo/g;\nconst string = 'foo foo';\nlet match;\nwhile ((match = regexp['exec'](string)) !== null) {}",
+				FileName: "file.js",
+			},
 			{
 				Code:     "const regexp = /foo/g;\nconst string = 'foo foo';\nlet match;\nwhile ((match = (regexp?.exec)(string)) !== null) {}",
 				FileName: "file.js",
@@ -211,6 +337,13 @@ func TestPreferStringMatchAllExtras(t *testing.T) {
 				Output:   []string{"let regexp = /foo/g;\nconst string = 'foo foo';\nfor (const match of string.matchAll(regexp)) {\n\tconsole.log(match);\n}"},
 				Errors:   []rule_tester.InvalidTestCaseError{expectedError(4, 1, 6, 2)},
 			},
+			// Exported `const string` is immutable at ES module top level.
+			{
+				Code:     "export const string = 'foo foo';\nconst regexp = /foo/g;\nlet match;\nwhile ((match = regexp.exec(string)) !== null) {}",
+				FileName: "file.js",
+				Output:   []string{"export const string = 'foo foo';\nconst regexp = /foo/g;\nfor (const match of string.matchAll(regexp)) {}"},
+				Errors:   []rule_tester.InvalidTestCaseError{expectedError(4, 1, 4, 50)},
+			},
 			// Multi-declarator `const` containing `regexp` and `string`.
 			{
 				Code:     "const regexp = /foo/g, string = 'foo foo';\nlet match;\nwhile ((match = regexp.exec(string)) !== null) {\n\tconsole.log(match);\n}",
@@ -224,6 +357,19 @@ func TestPreferStringMatchAllExtras(t *testing.T) {
 				FileName: "file.js",
 				Output:   []string{"const pattern = 'foo';\nconst flags = 'g';\nconst regexp = new RegExp(pattern, flags);\nconst string = 'foo' + 'foo';\nfor (const match of string.matchAll(regexp)) {\n\tconsole.log(match);\n}"},
 				Errors:   []rule_tester.InvalidTestCaseError{expectedError(6, 1, 8, 2)},
+			},
+			// `new RegExp` copying regex literal, `undefined` flags, const alias, and parenthesized callee.
+			{
+				Code:     "const regexp = new RegExp(/foo/g);\nconst string = 'foo foo';\nlet match;\nwhile ((match = regexp.exec(string)) !== null) {}",
+				FileName: "file.js",
+				Output:   []string{"const regexp = new RegExp(/foo/g);\nconst string = 'foo foo';\nfor (const match of string.matchAll(regexp)) {}"},
+				Errors:   []rule_tester.InvalidTestCaseError{expectedError(4, 1, 4, 50)},
+			},
+			{
+				Code:     "const inner = /foo/g;\nconst regexp = new (RegExp)(inner, undefined);\nconst string = 'foo foo';\nlet match;\nwhile ((match = regexp.exec(string)) !== null) {}",
+				FileName: "file.js",
+				Output:   []string{"const inner = /foo/g;\nconst regexp = new (RegExp)(inner, undefined);\nconst string = 'foo foo';\nfor (const match of string.matchAll(regexp)) {}"},
+				Errors:   []rule_tester.InvalidTestCaseError{expectedError(5, 1, 5, 50)},
 			},
 			// `new RegExp(/foo/i, 'g')` and static template literal.
 			{
@@ -266,6 +412,13 @@ func TestPreferStringMatchAllExtras(t *testing.T) {
 				Output:   []string{"namespace Foo {\n\tconst regexp = /foo/g;\n\tconst string = 'foo foo';\n\tfor (const match of string.matchAll(regexp)) {\n\t\tconsole.log(match);\n\t}\n}"},
 				Errors:   []rule_tester.InvalidTestCaseError{expectedError(5, 2, 7, 3)},
 			},
+			// Unused merged type alias sharing name with `let match;` does not block rewrite.
+			{
+				Code:     "type match = number;\nconst regexp = /foo/g;\nconst string = 'foo foo';\nlet match;\nwhile ((match = regexp.exec(string)) !== null) {\n\tconsole.log(match);\n}",
+				FileName: "file.ts",
+				Output:   []string{"type match = number;\nconst regexp = /foo/g;\nconst string = 'foo foo';\nfor (const match of string.matchAll(regexp)) {\n\tconsole.log(match);\n}"},
+				Errors:   []rule_tester.InvalidTestCaseError{expectedError(5, 1, 7, 2)},
+			},
 			// Synchronously evaluated object method computed key and class extends clause.
 			{
 				Code:     "const regexp = /foo/g;\nconst string = 'foo foo';\nlet match;\nwhile ((match = regexp.exec(string)) !== null) {\n\tobjects.push({ [match[0]]() {} });\n}",
@@ -286,31 +439,85 @@ func TestPreferStringMatchAllExtras(t *testing.T) {
 				Output:   []string{"const regexp = /foo/g;\nconst string = 'foo foo';\nfor (const match of string.matchAll(regexp)) {\n\tcallbacks.push((match) => match);\n}"},
 				Errors:   []rule_tester.InvalidTestCaseError{expectedError(4, 1, 6, 2)},
 			},
-			// Parenthesized operands, single-statement body, and ASI.
+			// Parenthesized callee/operands, single-statement body, and ASI.
 			{
-				Code:     "const regexp = (/foo/g)\nconst string = 'foo foo'\nlet match\nwhile (((match) = (regexp).exec((string))) !== (null)) console.log(match)",
+				Code:     "const regexp = (/foo/g)\nconst string = 'foo foo'\nlet match\nwhile (((match) = ((regexp).exec)((string))) !== (null)) console.log(match)",
 				FileName: "file.js",
 				Output:   []string{"const regexp = (/foo/g)\nconst string = 'foo foo'\nfor (const match of string.matchAll(regexp)) console.log(match)"},
-				Errors:   []rule_tester.InvalidTestCaseError{expectedError(4, 1, 4, 74)},
+				Errors:   []rule_tester.InvalidTestCaseError{expectedError(4, 1, 4, 76)},
 			},
-			// Leading comment before `let match;` is preserved while comment inside type annotation withholds autofix.
+			// JSDoc casts in JS files.
 			{
-				Code:     "const regexp = /foo/g;\nconst string = 'foo foo';\n// before\nlet match;\nwhile ((match = regexp.exec(string)) !== null) {}",
+				Code:     "const regexp = /** @type {RegExp} */ (/foo/g);\nconst string = /** @type {string} */ ('foo foo');\nlet match;\nwhile ((match = regexp.exec(string)) !== null) {}",
 				FileName: "file.js",
-				Output:   []string{"const regexp = /foo/g;\nconst string = 'foo foo';\n// before\nfor (const match of string.matchAll(regexp)) {}"},
+				Output:   []string{"const regexp = /** @type {RegExp} */ (/foo/g);\nconst string = /** @type {string} */ ('foo foo');\nfor (const match of string.matchAll(regexp)) {}"},
+				Errors:   []rule_tester.InvalidTestCaseError{expectedError(4, 1, 4, 50)},
+			},
+			{
+				Code:     "const regexp = /foo/g;\nconst string = 'foo foo';\nlet match;\nwhile ((match = (/** @type {RegExp} */ (regexp)).exec(string)) !== null) {}",
+				FileName: "file.js",
+				Errors:   []rule_tester.InvalidTestCaseError{expectedError(4, 1, 4, 76)},
+			},
+			// Comment boundaries: leading comment and post-header comment preserved; inner comments withhold autofix.
+			{
+				Code:     "const regexp = /foo/g;\nconst string = 'foo foo';\n// before\nlet match;\nwhile ((match = regexp.exec(string)) !== null) /* after */ {}",
+				FileName: "file.js",
+				Output:   []string{"const regexp = /foo/g;\nconst string = 'foo foo';\n// before\nfor (const match of string.matchAll(regexp)) /* after */ {}"},
+				Errors:   []rule_tester.InvalidTestCaseError{expectedError(5, 1, 5, 62)},
+			},
+			{
+				Code:     "const regexp = /foo/g;\nconst string = 'foo foo';\nlet /* keep */ match;\nwhile ((match = regexp.exec(string)) !== null) {}",
+				FileName: "file.js",
+				Errors:   []rule_tester.InvalidTestCaseError{expectedError(4, 1, 4, 50)},
+			},
+			{
+				Code:     "const regexp = /foo/g;\nconst string = 'foo foo';\nlet match;\n/* keep */\nwhile ((match = regexp.exec(string)) !== null) {}",
+				FileName: "file.js",
 				Errors:   []rule_tester.InvalidTestCaseError{expectedError(5, 1, 5, 50)},
+			},
+			{
+				Code:     "const regexp = /foo/g;\nconst string = 'foo foo';\nlet match;\nwhile ((match = (/* keep */ regexp).exec(string)) !== null) {}",
+				FileName: "file.js",
+				Errors:   []rule_tester.InvalidTestCaseError{expectedError(4, 1, 4, 63)},
+			},
+			{
+				Code:     "const regexp = /foo/g;\nconst string = 'foo foo';\nlet match;\nwhile ((match = regexp.exec(/* keep */ string)) !== null) {}",
+				FileName: "file.js",
+				Errors:   []rule_tester.InvalidTestCaseError{expectedError(4, 1, 4, 61)},
+			},
+			{
+				Code:     "const regexp = /foo/g;\nconst string = 'foo foo';\nlet match;\nwhile ((match = regexp.exec(string)) !== null /* keep */) {}",
+				FileName: "file.js",
+				Errors:   []rule_tester.InvalidTestCaseError{expectedError(4, 1, 4, 61)},
 			},
 			{
 				Code:     "const regexp = /foo/g;\nconst string = 'foo foo';\nlet match: /* keep */ RegExpExecArray | null;\nwhile ((match = regexp.exec(string)) !== null) {}",
 				FileName: "file.ts",
 				Errors:   []rule_tester.InvalidTestCaseError{expectedError(4, 1, 4, 50)},
 			},
-			// Definite assignment assertion on `let match!: ...;`.
+			// Definite assignment assertion and `as const` initializer.
 			{
-				Code:     "const regexp = /foo/g;\nconst string = 'foo foo';\nlet match!: RegExpExecArray | null;\nwhile ((match = regexp.exec(string)) !== null) {}",
+				Code:     "const regexp = /foo/g;\nconst string = 'foo foo' as const;\nlet match!: RegExpExecArray | null;\nwhile ((match = regexp.exec(string)) !== null) {}",
 				FileName: "file.ts",
-				Output:   []string{"const regexp = /foo/g;\nconst string = 'foo foo';\nfor (const match of string.matchAll(regexp)) {}"},
+				Output:   []string{"const regexp = /foo/g;\nconst string = 'foo foo' as const;\nfor (const match of string.matchAll(regexp)) {}"},
 				Errors:   []rule_tester.InvalidTestCaseError{expectedError(4, 1, 4, 50)},
+			},
+			// Multiple sequential loops sharing `const string`.
+			{
+				Code:     "const string = 'foo bar';\nconst re1 = /foo/g;\nlet m1;\nwhile ((m1 = re1.exec(string)) !== null) {}\nconst re2 = /bar/g;\nlet m2;\nwhile ((m2 = re2.exec(string)) !== null) {}",
+				FileName: "file.js",
+				Output:   []string{"const string = 'foo bar';\nconst re1 = /foo/g;\nfor (const m1 of string.matchAll(re1)) {}\nconst re2 = /bar/g;\nfor (const m2 of string.matchAll(re2)) {}"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					expectedError(4, 1, 4, 44),
+					expectedError(7, 1, 7, 44),
+				},
+			},
+			// Astral character on the `while` line checks UTF-16 EndColumn accuracy.
+			{
+				Code:     "const regexp = /foo/g;\nconst string = 'foo foo';\nlet match;\nwhile ((match = regexp.exec(string)) !== null) { /* 😀 */ }",
+				FileName: "file.js",
+				Output:   []string{"const regexp = /foo/g;\nconst string = 'foo foo';\nfor (const match of string.matchAll(regexp)) { /* 😀 */ }"},
+				Errors:   []rule_tester.InvalidTestCaseError{expectedError(4, 1, 4, 60)},
 			},
 			// Global lib name collisions in script files (`status`, `name`).
 			{
@@ -327,6 +534,48 @@ func TestPreferStringMatchAllExtras(t *testing.T) {
 			},
 		},
 	)
+}
+
+func TestPreferStringMatchAllCrossFileMergedNamespaceShadow(t *testing.T) {
+	root := fixtures.GetRootDir()
+	fileA := tspath.ResolvePath(root.Dir, "ns_shadow_a.ts")
+	fileB := tspath.ResolvePath(root.Dir, "ns_shadow_b.ts")
+	files := map[string]string{
+		fileA: "namespace Foo {\n\texport const string: any = 123;\n}\n",
+		fileB: "const string = 'foo foo';\nnamespace Foo {\n\tconst regexp = /foo/g;\n\tlet match;\n\twhile ((match = regexp.exec(string)) !== null) {\n\t\tconsole.log(match);\n\t}\n}\n",
+	}
+
+	fs := hostfs.NewOverlayVFS(root.FS, files)
+	prog, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
+		Host:            hostfs.CreateCompilerHost(root.Dir, fs),
+		RootFileNames:   []string{fileA, fileB},
+		CompilerOptions: &core.CompilerOptions{Target: core.ScriptTargetES2022},
+		SingleThreaded:  true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	r := prefer_string_match_all.PreferStringMatchAllRule
+	var got []rule.RuleDiagnostic
+	linter.LintSingleFile(linter.LintSingleFileOptions{
+		Program: prog,
+		File:    fileB,
+		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+			return []rule.ConfiguredRule{{
+				Name:     r.Name,
+				Severity: rule.SeverityError,
+				Run:      func(ctx rule.RuleContext) rule.RuleListeners { return r.Run(ctx, nil) },
+			}}
+		},
+		Consumer: rule.DiagnosticConsumer{
+			Demand: rule.EditDemandAll,
+			Report: func(d rule.RuleDiagnostic) { got = append(got, d) },
+		},
+	})
+	if len(got) != 0 {
+		t.Fatalf("expected 0 diagnostics when cross-file merged namespace shadows outer const string, got %d: %+v", len(got), got)
+	}
 }
 
 func TestPreferStringMatchAllEditDemand(t *testing.T) {

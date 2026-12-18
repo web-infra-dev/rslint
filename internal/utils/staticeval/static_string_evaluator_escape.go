@@ -78,6 +78,9 @@ func (staticEvaluator *StaticStringEvaluator) markCallEscapes(node *ast.Node) {
 		staticEvaluator.isEmptyFunctionCall(callee, make(map[*ast.Symbol]bool))) {
 		return
 	}
+	if node.Kind == ast.KindNewExpression && staticEvaluator.isSafeRegExpConstructorCall(node) {
+		return
+	}
 	staticEvaluator.markCallReceiver(callee, staticCallEscapeFlags|staticReferenceCallReceiver)
 	for _, argument := range node.Arguments() {
 		if ast.IsSpreadElement(argument) {
@@ -95,6 +98,23 @@ func (staticEvaluator *StaticStringEvaluator) markCallReceiver(callee *ast.Node,
 	} else {
 		staticEvaluator.markReference(callee, flag)
 	}
+}
+
+func (staticEvaluator *StaticStringEvaluator) isSafeRegExpConstructorCall(node *ast.Node) bool {
+	if !staticEvaluator.isBuiltinIdentifier(utils.ESTreeCallCallee(node.Expression()), "RegExp") {
+		return false
+	}
+	for _, argument := range node.Arguments() {
+		if ast.IsSpreadElement(argument) {
+			return false
+		}
+		value := staticEvaluator.evalValue(argument)
+		_, isRegExp := value.value.(*staticRegExpNode)
+		if !value.ok || (!IsPrimitiveStaticValue(value.value) && !isRegExp) {
+			return false
+		}
+	}
+	return true
 }
 
 func (staticEvaluator *StaticStringEvaluator) isStaticArraySlice(call, callee *ast.Node) bool {
