@@ -44,6 +44,32 @@ func isKnownIteratorType(ctx *rule.RuleContext, expression *ast.Node) bool {
 		ClassifyType(*ctx, t, options) == TypeTarget) && !isArrayForIterator(ctx, expression)
 }
 
+var iteratorUnionTypes = func() TypeClassifierOptions {
+	options := iteratorTypes
+	options.TreatMixedUnionAsTarget = true
+	return options
+}()
+
+// MayContainIteratorType reports whether the resolved TypeScript type is or
+// contains a built-in iterator type (for example `string[] | IteratorObject<string>`).
+// Even when newer lib declarations expose `IteratorObject#includes`, iterators
+// may not support `.includes()` at runtime.
+func MayContainIteratorType(ctx *rule.RuleContext, expression *ast.Node) bool {
+	if ctx.TypeChecker == nil || expression == nil || ast.IsInJSFile(expression) {
+		return false
+	}
+	t := ctx.TypeChecker.GetTypeAtLocation(expression)
+	if ClassifyType(*ctx, t, iteratorUnionTypes) != TypeTarget {
+		return false
+	}
+	options := iteratorTypesAt(ctx, expression)
+	if options.TargetTypeNames == iteratorTypes.TargetTypeNames {
+		return true
+	}
+	options.TreatMixedUnionAsTarget = true
+	return ClassifyType(*ctx, t, options) == TypeTarget
+}
+
 func isArrayForIterator(ctx *rule.RuleContext, expression *ast.Node) bool {
 	return IsArrayWithOptions(*ctx, expression, ArrayReceiverOptions{
 		CheckArrayProducers: true,

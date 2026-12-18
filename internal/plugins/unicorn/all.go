@@ -114,6 +114,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_global_number_constants"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_global_this"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_identifier_import_export_specifiers"
+	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_includes"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_iterator_zip"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_map_from_entries"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_math_abs"
@@ -267,6 +268,7 @@ func GetAllRules() []rule.Rule {
 		prefer_global_number_constants.PreferGlobalNumberConstantsRule,
 		prefer_global_this.PreferGlobalThisRule,
 		prefer_identifier_import_export_specifiers.PreferIdentifierImportExportSpecifiersRule,
+		prefer_includes.PreferIncludesRule,
 		prefer_iterator_zip.PreferIteratorZipRule,
 		prefer_map_from_entries.PreferMapFromEntriesRule,
 		prefer_math_abs.PreferMathAbsRule,
