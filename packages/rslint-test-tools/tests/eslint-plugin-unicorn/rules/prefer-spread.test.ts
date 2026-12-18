@@ -33,7 +33,7 @@ const js = (code: string) => ({
   code,
   filename: 'file.js',
   languageOptions: {
-    parserOptions: { project: false, projectService: false },
+    parserOptions: { project: false as const, projectService: false },
   },
 });
 const typedJs = (code: string) => ({ code, filename: 'file.js' });
