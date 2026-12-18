@@ -20,6 +20,18 @@ func TestNewExpressionToCallFixesOperandGrouping(t *testing.T) {
 		output string
 	}{
 		{
+			name:   "statement separator before comment and parenthesized callee",
+			code:   "use()\nnew /* keep */ (Buffer)(1)",
+			suffix: ".alloc",
+			output: "use()\n;/* keep */ (Buffer.alloc)(1)",
+		},
+		{
+			name:   "nested constructor without arguments",
+			code:   "new new Buffer",
+			suffix: ".from",
+			output: "new (Buffer.from())",
+		},
+		{
 			name:   "return member",
 			code:   "function f() { return new // value\nBuffer([1]).length; }",
 			suffix: ".from",
@@ -71,7 +83,7 @@ func TestNewExpressionToCallFixesOperandGrouping(t *testing.T) {
 			var constructor *ast.Node
 			var visit ast.Visitor
 			visit = func(node *ast.Node) bool {
-				if node.Kind == ast.KindNewExpression && constructor == nil {
+				if ast.IsNewExpression(node) {
 					constructor = node
 				}
 				return node.ForEachChild(func(child *ast.Node) bool {
@@ -85,7 +97,7 @@ func TestNewExpressionToCallFixesOperandGrouping(t *testing.T) {
 			}
 			newExpression := constructor.AsNewExpression()
 			fixes := unicornutil.NewExpressionToCallFixes(sourceFile, constructor,
-				utils.TrimNodeTextRange(sourceFile, constructor), newExpression, newExpression.Expression, test.suffix)
+				utils.TrimNodeTextRange(sourceFile, constructor), newExpression, ast.SkipParentheses(newExpression.Expression), test.suffix)
 			if len(fixes) == 0 {
 				t.Fatal("expected constructor-to-call fixes")
 			}

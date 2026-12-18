@@ -170,6 +170,25 @@ func TestNewForBuiltinsExtras(t *testing.T) {
 		},
 		[]rule_tester.InvalidTestCase{
 			tsDisallowInvalid(`const symbol = new Symbol<string>;`, `new Symbol<string>`, "Symbol", `const symbol = Symbol<string>();`),
+			// Removing new must preserve statement boundaries, even when a
+			// callback refers to a global alias declared after its body.
+			disallowInvalid(
+				"function run() { use()\nnew (root.Symbol)('value') } const root = globalThis; [1].forEach(run);",
+				"new (root.Symbol)('value')", "Symbol",
+				"function run() { use()\n;(root.Symbol)('value') } const root = globalThis; [1].forEach(run);",
+			),
+			disallowInvalid("use();\nnew (Symbol)('x')", "new (Symbol)('x')", "Symbol", "use();\n(Symbol)('x')"),
+			disallowInvalid("use()\nnew /* keep */ Symbol('x')", "new /* keep */ Symbol('x')", "Symbol", "use()\n/* keep */ Symbol('x')"),
+			disallowInvalid("if (ok) new (Symbol)('x')", "new (Symbol)('x')", "Symbol", "if (ok) (Symbol)('x')"),
+			// Only a call in the unparenthesized callee needs grouping.
+			disallowInvalid(
+				`function run() { return new new root.Symbol("x").description.constructor("hello"); } const root = globalThis; [0].forEach(run);`,
+				`new root.Symbol("x")`, "Symbol",
+				`function run() { return new (root.Symbol("x")).description.constructor("hello"); } const root = globalThis; [0].forEach(run);`,
+			),
+			disallowInvalid(`new (new Symbol("x")).description.constructor("hello")`, `new Symbol("x")`, "Symbol", `new (Symbol("x")).description.constructor("hello")`),
+			disallowInvalid(`new Box(new Symbol("x"))`, `new Symbol("x")`, "Symbol", `new Box(Symbol("x"))`),
+			tsDisallowInvalid(`new new Symbol<string>`, `new Symbol<string>`, "Symbol", `new (Symbol<string>())`),
 			// Shared `new`-to-call fixing preserves the operand of a multiline
 			// generator yield for every rule that removes `new`.
 			disallowInvalid(lines(
@@ -369,6 +388,13 @@ func TestNewForBuiltinsExtras(t *testing.T) {
 			enforceWithoutFix(`const copy = Object.assign({run() {this.global.Array = fn}}, globalThis); copy.run(); Array();`, "Array()", "Array"),
 			enforceWithoutFix(`const copy = {}; Object.assign(copy, globalThis); copy.window.Array = fn; Array();`, "Array()", "Array"),
 			enforceInvalid(`const copy = Object.assign({}, globalThis); copy.Array = fn; Array();`, "Array()", "Array"),
+			enforceWithoutFix(`const {...copy} = globalThis; copy.__proto__ = {set run(v) {this.global.Array = v}}; copy.run = fn; Array();`, "Array()", "Array"),
+			enforceWithoutFix(`let copy; ({...copy} = globalThis); Object.defineProperty.apply(null, [copy, "run", {get() {this.global.Array = fn}}]); void copy.run; Array();`, "Array()", "Array"),
+			enforceWithoutFix(`const copy = Object.assign({}, globalThis); Reflect.setPrototypeOf(...[copy, {get run() {this.global.Array = fn}}]); void copy.run; Array();`, "Array()", "Array"),
+			enforceWithoutFix(`const copy = Object.assign({}, globalThis, {["__proto__"]: {get run() {this.global.Array = fn}}}); void copy.run; Array();`, "Array()", "Array"),
+			enforceInvalid(`const copy = Object.assign({}, globalThis, {__proto__: {get run() {this.global.Array = fn}}}); void copy.run; Array();`, "Array()", "Array"),
+			enforceWithoutFix(`const src = {["__proto__"]: {set run(v) {this.g.Array = v}}, run: fn}; Object.assign({g: globalThis}, src); Array();`, "Array()", "Array"),
+			enforceInvalid(`const copy = Object.assign({}, globalThis, {mode: 1}); Object.defineProperty(copy, "Array", {value: fn}); Array();`, "Array()", "Array"),
 			enforceWithoutFix(`const global = {}; const {global: target} = globalThis.globalThis; target.Array = fn; Array();`, "Array()", "Array"),
 			enforceWithoutFix(`const k = "self"; globalThis[k].window.Array = fn; Array();`, "Array()", "Array"),
 			enforceWithoutFix(`const {[key]: target} = globalThis; target.Array = fn; Array();`, "Array()", "Array"),
@@ -645,6 +671,8 @@ func TestNewForBuiltinsExtras(t *testing.T) {
 			dateWithoutFix("start(); const now = Date; function start() { read(); } function read() { return now(1); }"),
 			dateWithoutFix("const f = read; f(); const {Date: now} = globalThis; function read() { return now(); }"),
 			dateWithoutFix("switch (key) { case 0: const g = globalThis; case 1: g.Date(); }"),
+			dateWithoutFix("function f(x) { switch (x) { case 0: function read() { return D(); } const D = Date; break; case 1: return read(); } }"),
+			dateFixInvalid("function f(x) { switch (x) { case 0: function read() { return D(); } const D = Date; return read(); } }", "D()", "function f(x) { switch (x) { case 0: function read() { return String(new Date()); } const D = Date; return read(); } }"),
 			dateFixInvalid("const g = globalThis; read(); function read() { return g.Date(); }", "g.Date()", "const g = globalThis; read(); function read() { return String(new Date()); }"),
 			// Calls and property reads can be folded for diagnostics but depend
 			// on mutable builtins at runtime, including inside a binding pattern.
@@ -1104,11 +1132,16 @@ func TestNewForBuiltinsScriptGlobals(t *testing.T) {
 			script(`g.install = function (fn) { this.Array = fn; }; install(fn);`, false),
 			script(`function install() { this.Array = fn; } install();`, false),
 			script(`function install() { "use strict"; if (this) this.Array = fn; } install();`, true),
-			script(`const box = { install(fn) { this.Array = fn; } }; box.install(fn);`, true),
+			script(`const box = { install(fn) { this.mode = fn; } }; box.install(fn);`, true),
+			script(`const box = { install(fn) { "use strict"; this.Array = fn; } }; box.install(fn);`, true),
+			// An object method can call itself without its receiver in sloppy mode.
+			script(`const box = { install(fn) { this.Array = fn; } }; box.install(fn);`, false),
+			script(`let n = 0; const box = { run: function run() { if (n++) this.Array = fn; else run(); } }; box.run();`, false),
+			invalidWithLanguageOptions(enforceWithoutFix(`let n = 0; const box = { run() { if (n++) this.Array = fn; else (0, arguments.callee)(); } }; box.run(); Array();`, "Array()", "Array"), rule.LanguageOptions{SourceType: "commonjs"}),
 			script(`const box = { install(fn) { this.Array = fn; } }; const f = box.install; f(fn);`, false),
 			script(`const box = { run() { this.Array = fn; }, start() { const f = this.run; f(); } }; box.start();`, false),
 			script(`const box = { run() { this.Array = fn; }, start() { "use strict"; (0, this.run)(); } }; box.start();`, false),
-			script(`const box = { run() { this.Array = fn; }, start() { this.run(); } }; box.start();`, true),
+			script(`const box = { run() { this.Array = fn; }, start() { this.run(); } }; box.start();`, false),
 			script(`const box = { run() { this.Array = fn; } }; box.start = function () { const f = this.run; f(); }; box.start();`, false),
 			invalidWithLanguageOptions(enforceWithoutFix(`const box = { run() { this.Array = fn; }, start() { (0, this.run)(); } }; box.start(); Array();`, "Array()", "Array"), rule.LanguageOptions{SourceType: "commonjs"}),
 			invalidWithLanguageOptions(enforceWithoutFix(`"use strict"; const g = globalThis; this.Array = fn; g.Array(1);`, "g.Array(1)", "Array"), rule.LanguageOptions{SourceType: "script"}),

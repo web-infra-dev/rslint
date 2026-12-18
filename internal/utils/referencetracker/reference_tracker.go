@@ -5,6 +5,7 @@ import (
 	"slices"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/cfg"
@@ -288,7 +289,7 @@ type Tracker struct {
 	writes            *writeTracker
 	aliases           aliasPolicy
 	blockCopies       scopeanalysis.BlockFunctionCopies
-	firstUses         map[*ast.Node]*ast.Node
+	localUseRanges    map[*ast.Node]core.TextRange
 }
 
 // Preserve ordinary upstream duplicates without expanding exponentially many
@@ -672,11 +673,11 @@ func (tracker *Tracker) TrackExpression(node *ast.Node, value *Trace) {
 		if parent.Expression() == node {
 			tracker.invoke(parent, value)
 		} else if tracker.writes != nil {
-			tracker.trackArgument(node, value)
+			tracker.checkUse(node, value, receiverUse)
 		}
 	case ast.KindArrayLiteralExpression, ast.KindPropertyAssignment, ast.KindSpreadElement, ast.KindSpreadAssignment:
 		if tracker.writes != nil {
-			tracker.trackArgument(node, value)
+			tracker.checkUse(node, value, receiverUse)
 		}
 	case ast.KindBinaryExpression:
 		if tracker.aliases != possibleAliases {
@@ -702,7 +703,7 @@ func (tracker *Tracker) TrackExpression(node *ast.Node, value *Trace) {
 		}
 		property := parent.AsShorthandPropertyAssignment()
 		if tracker.writes != nil && property.Name() == node {
-			tracker.trackArgument(node, value)
+			tracker.checkUse(node, value, receiverUse)
 		} else if property.ObjectAssignmentInitializer == node {
 			tracker.TrackBinding(property.Name(), value)
 		}
@@ -836,7 +837,7 @@ func (tracker *Tracker) resolveVariableKey(identifier *ast.Node, meaning ast.Sym
 func (tracker *Tracker) replacementScope(identifier *ast.Node, key variableKey, value *Trace, refs []*ast.Node) *ast.Node {
 	// A script var can be reassigned through a property of the global
 	// object without a single write reference to its identifier.
-	if tracker.isScriptProperty(key.symbol) {
+	if tracker.aliases == replacementAliases && tracker.isScriptProperty(key.symbol) {
 		return nil
 	}
 	declaration := identifier.Parent
@@ -866,6 +867,10 @@ func (tracker *Tracker) replacementScope(identifier *ast.Node, key variableKey, 
 			return nil
 		}
 	}
+	return initializerScope(declaration)
+}
+
+func initializerScope(declaration *ast.Node) *ast.Node {
 	stmt := declaration.Parent.Parent
 	if declaration.Parent.Flags&ast.NodeFlagsBlockScoped != 0 {
 		// A switch can enter another clause without running this initializer.
@@ -921,41 +926,43 @@ func isLiteralStringKey(key *ast.Node) bool {
 	return ast.IsStringLiteralLike(key)
 }
 
-// A local function cannot run before it is first referenced. Passing it
-// to a callback after initialization is enough, even if it runs immediately.
+// Passing a local function as a callback is safe if every use follows
+// initialization. A later switch clause can skip the initializer entirely.
 func (tracker *Tracker) initializedAt(decl, ref *ast.Node) bool {
 	root := cfg.RootOf(decl)
 	for fn := cfg.RootOf(ref); fn != nil && fn != root; fn = cfg.RootOf(fn) {
 		hoisted := ast.IsFunctionDeclaration(fn) && ast.IsNodeDescendantOf(decl, fn.Parent)
 		if hoisted || fn.End() <= decl.Pos() && cfg.RootOf(fn) == root {
-			first := tracker.firstLocalUse(fn)
-			return first != nil && first.Pos() >= decl.End()
+			afterInit := initializerScope(decl).Loc.WithPos(decl.End())
+			return tracker.localUseRange(fn).ContainedBy(afterInit)
 		}
 	}
 	return ref.Pos() >= decl.End()
 }
 
 // Scan references once even when a function reads many captured aliases.
-func (tracker *Tracker) firstLocalUse(fn *ast.Node) *ast.Node {
-	if first, ok := tracker.firstUses[fn]; ok {
-		return first
+func (tracker *Tracker) localUseRange(fn *ast.Node) core.TextRange {
+	if uses, ok := tracker.localUseRanges[fn]; ok {
+		return uses
 	}
 	root := cfg.RootOf(fn)
-	var first *ast.Node
+	uses := core.UndefinedTextRange()
 	for _, ref := range tracker.localFunctionReferences(fn) {
 		if ast.IsExportSpecifier(ref.Parent) || !cfg.RunsSynchronouslyIn(ref, root) {
-			first = nil
+			uses = core.UndefinedTextRange()
 			break
 		}
-		if first == nil || ref.Pos() < first.Pos() {
-			first = ref
+		if !uses.IsValid() {
+			uses = ref.Loc
+		} else {
+			uses = core.NewTextRange(min(uses.Pos(), ref.Pos()), max(uses.End(), ref.End()))
 		}
 	}
-	if tracker.firstUses == nil {
-		tracker.firstUses = make(map[*ast.Node]*ast.Node)
+	if tracker.localUseRanges == nil {
+		tracker.localUseRanges = make(map[*ast.Node]core.TextRange)
 	}
-	tracker.firstUses[fn] = first
-	return first
+	tracker.localUseRanges[fn] = uses
+	return uses
 }
 
 // Global and exported bindings can also be reached as properties. A

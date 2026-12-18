@@ -182,9 +182,6 @@ func (tracker *Tracker) trackGlobalReceivers(iteratorPrototype *Trace) {
 		tracker.trackScriptVars(global)
 	}
 
-	// Any method can extract another method from the same object, even
-	// when every reference to the object outside its methods is a call.
-	receivers := make(map[*ast.Node][]*ast.Node)
 	utils.VisitDescendants(tracker.ctx.SourceFile.AsNode(), func(node *ast.Node) bool {
 		switch node.Kind {
 		case ast.KindFunctionDeclaration:
@@ -198,18 +195,11 @@ func (tracker *Tracker) trackGlobalReceivers(iteratorPrototype *Trace) {
 				break
 			}
 			fn := ast.GetThisContainer(node, false, false)
-			if ast.IsSourceFile(fn) && script {
+			// A bare call supplies the global object to a non-strict function.
+			// A method can call itself this way without reading its receiver.
+			if ast.IsSourceFile(fn) && script || ast.IsFunctionLikeDeclaration(fn) && fn.Body() != nil &&
+				!utils.IsInStrictModeWithSourceType(fn.Body(), tracker.ctx.SourceFile, sourceType) {
 				tracker.TrackExpression(node, global)
-			} else if ast.IsFunctionLikeDeclaration(fn) && fn.Body() != nil {
-				object := utils.OutermostTransparentExpression(fn).Parent
-				if ast.IsPropertyAssignment(object) {
-					object = object.Parent
-				}
-				if ast.IsObjectLiteralExpression(object) {
-					receivers[object] = append(receivers[object], node)
-				} else if !utils.IsInStrictModeWithSourceType(fn.Body(), tracker.ctx.SourceFile, sourceType) {
-					tracker.TrackExpression(node, global)
-				}
 			}
 		case ast.KindPropertyAccessExpression:
 			if name, ok := utils.AccessExpressionStaticName(node); ok {
@@ -243,17 +233,6 @@ func (tracker *Tracker) trackGlobalReceivers(iteratorPrototype *Trace) {
 		}
 		return true
 	})
-	for object, uses := range receivers {
-		if tracker.onlyUsedAsReceiver(object, uses) {
-			continue
-		}
-		for _, node := range uses {
-			fn := ast.GetThisContainer(node, false, false)
-			if !utils.IsInStrictModeWithSourceType(fn.Body(), tracker.ctx.SourceFile, sourceType) {
-				tracker.TrackExpression(node, global)
-			}
-		}
-	}
 	for call, key := range tracker.writes.mutations.lookups {
 		read(call, key)
 	}
@@ -306,44 +285,6 @@ func (tracker *Tracker) isMappedParameter(symbol *ast.Symbol) bool {
 	return !ast.IsArrowFunction(fn) &&
 		!utils.IsInStrictModeWithSourceType(decl, tracker.ctx.SourceFile, tracker.ctx.LanguageOptions.EffectiveSourceType()) &&
 		utils.IsSimpleParameterList(fn.Parameters())
-}
-
-// A detached non-strict method can receive the global object as this.
-// Check both the binding and this in sibling methods. A used call result
-// can also expose the receiver, as in obj.valueOf().run.
-func (tracker *Tracker) onlyUsedAsReceiver(object *ast.Node, uses []*ast.Node) bool {
-	direct := func(node *ast.Node) bool {
-		internal := node.Kind == ast.KindThisKeyword
-		node = utils.OutermostTransparentExpression(node)
-		member := node.Parent
-		base, _ := utils.MemberExpressionParts(member)
-		if base != node {
-			return false
-		}
-		member = utils.OutermostTransparentExpression(member)
-		if internal && ast.IsWriteOnlyAccess(member) {
-			return true
-		}
-		return isMethodCall(member) && ast.IsExpressionStatement(utils.OutermostTransparentExpression(member.Parent).Parent)
-	}
-	for _, use := range uses {
-		if !direct(use) {
-			return false
-		}
-	}
-	decl := utils.OutermostTransparentExpression(object).Parent
-	if !ast.IsVariableDeclaration(decl) || !ast.IsIdentifier(decl.Name()) {
-		return direct(object)
-	}
-	if tracker.isScriptProperty(decl.Symbol()) {
-		return false
-	}
-	for _, ref := range tracker.ctx.Refs.References(decl.Symbol()) {
-		if !direct(ref) {
-			return false
-		}
-	}
-	return true
 }
 
 func (tracker *Tracker) prototypeKey(expr *ast.Node) prototypeLinks {
@@ -582,25 +523,6 @@ func (tracker *Tracker) recordMember(value *Trace, name string, known bool, use 
 	}
 }
 
-func (tracker *Tracker) trackArgument(node *ast.Node, value *Trace) {
-	if value.Write == nil {
-		return
-	}
-	index := tracker.mutationIndex()
-	if index.propertyKeys.Has(node) {
-		tracker.recordConversion(value)
-	}
-	for _, m := range index.targets[node] {
-		if len(m.args) >= 2 {
-			tracker.writeArguments(value, m.method, m.args)
-		}
-		if m.result != nil {
-			tracker.TrackExpression(m.result, value)
-		}
-	}
-	tracker.checkUse(node, value, receiverUse)
-}
-
 type valueUse uint8
 
 const (
@@ -639,11 +561,15 @@ func (tracker *Tracker) followBinding(key variableKey, identifier *ast.Node, val
 		return
 	}
 	for _, ref := range tracker.references(key, identifier, value) {
-		if kind == receiverUse {
-			tracker.TrackExpression(ref, value)
-		} else {
-			tracker.checkUse(ref, value, kind)
-		}
+		tracker.followUse(ref, value, kind)
+	}
+}
+
+func (tracker *Tracker) followUse(node *ast.Node, value *Trace, kind valueUse) {
+	if kind == receiverUse {
+		tracker.TrackExpression(node, value)
+	} else {
+		tracker.checkUse(node, value, kind)
 	}
 }
 
@@ -651,15 +577,35 @@ func (tracker *Tracker) followBinding(key variableKey, identifier *ast.Node, val
 // reference enters a container or bound function, check every use of that
 // value. An unaccounted use can expose the object to arbitrary writes.
 func (tracker *Tracker) checkUse(node *ast.Node, value *Trace, kind valueUse) {
-	index := tracker.mutationIndex()
+	if value.Write == nil {
+		return
+	}
 	node = utils.OutermostTransparentExpression(node)
 	parent := node.Parent
 	if parent == nil || ast.IsExpressionStatement(parent) {
 		return
 	}
+	index := tracker.mutationIndex()
 	if index.exposed.Has(node) {
 		value.Write()
 		return
+	}
+	if index.propertyKeys.Has(node) {
+		tracker.recordConversion(value)
+	}
+	// Use effective argument positions here. The target of apply or bind
+	// need not be a direct child of the call that performs the write.
+	for _, target := range index.targets[node] {
+		if kind != receiverUse && target.setter {
+			value.Write()
+			return
+		}
+		if len(target.args) >= 2 {
+			tracker.writeArguments(value, target.method, target.args, kind)
+		}
+		if target.result != nil {
+			tracker.followUse(target.result, value, kind)
+		}
 	}
 	for _, transfer := range index.stores[node] {
 		if transfer.copied && (kind == receiverUse || kind == copiedUse) {
@@ -709,11 +655,15 @@ func (tracker *Tracker) checkUse(node *ast.Node, value *Trace, kind valueUse) {
 			}
 		}
 	case ast.KindPropertyAccessExpression, ast.KindElementAccessExpression:
-		// A shallow copy preserves references in its members. Assigning
-		// to the copy itself leaves the original object's properties alone.
-		// A method call exposes the whole copy as this.
+		// Members can still refer to the original object. A method call
+		// exposes the whole copy as this.
 		if kind == copiedUse && utils.AccessExpressionObject(parent) == node && !isMethodCall(parent) {
-			if !ast.IsWriteOnlyAccess(parent) && !isDeleteTarget(parent) {
+			if ast.IsWriteOnlyAccess(parent) {
+				name, known := tracker.propertyNames().EvalAccessExpressionName(parent)
+				if !known || name == "__proto__" {
+					value.Write()
+				}
+			} else if !isDeleteTarget(parent) {
 				tracker.TrackExpression(node, value)
 			}
 			return
@@ -731,24 +681,7 @@ func (tracker *Tracker) checkUse(node *ast.Node, value *Trace, kind valueUse) {
 	case ast.KindCallExpression, ast.KindNewExpression:
 		switch index.calls[parent] {
 		case resolvedCall:
-			if kind == receiverUse || index.lists.Has(node) {
-				return
-			}
-			// A list used as an ordinary source can expose its contents.
-			// Target-returning operations preserve the container identity.
-			if targets := index.targets[node]; len(targets) != 0 {
-				for _, target := range targets {
-					if target.setter {
-						value.Write()
-						return
-					}
-					if target.result != nil {
-						tracker.checkUse(target.result, value, kind)
-					}
-				}
-				return
-			}
-			if kind == boundUse {
+			if kind == receiverUse || kind == boundUse || index.lists.Has(node) || len(index.targets[node]) != 0 {
 				return
 			}
 		case boundCall:
@@ -807,13 +740,26 @@ func (tracker *Tracker) isDataDescriptor(node *ast.Node) bool {
 	return false
 }
 
-func (tracker *Tracker) writeArguments(value *Trace, method string, args []*ast.Node) {
+// A data property on a copy belongs to the copy. Replacing its prototype
+// or installing an accessor can expose every reference it holds through this.
+func (tracker *Tracker) writeArguments(value *Trace, method string, args []*ast.Node, kind valueUse) {
 	evaluator := tracker.propertyNames()
-	write := func(name string, known bool) { tracker.recordMember(value, name, known, memberWritten) }
+	write := func(name string, known bool) {
+		if kind == receiverUse {
+			tracker.recordMember(value, name, known, memberWritten)
+		} else if method == "set" && (!known || name == "__proto__") {
+			value.Write()
+		}
+	}
 	switch method {
 	case "Object", "freeze", "seal", "preventExtensions":
 		return
 	case "assign", "defineProperties":
+		if method == "assign" && kind == copiedUse {
+			// The source is the tracked object. hasPlainSetTarget checked
+			// the other sources before following the copy.
+			return
+		}
 		if method == "defineProperties" {
 			args = args[:2]
 		}

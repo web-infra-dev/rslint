@@ -36,7 +36,7 @@ rules from undoing each other's numeric-constant fixes.
 
 ## Differences from upstream
 
-Unicorn v75.0.0 offers a fix for `const {NaN: value} = Number` that removes the
+Unicorn v81.0.2 offers a fix for `const {NaN: value} = Number` that removes the
 `value` binding. This rule reports the destructuring use without a fix instead.
 Loop assignment targets, such as `for (Number.NaN of values) {}`, are left
 unchanged, consistently with other assignment targets.
@@ -51,18 +51,25 @@ expressions such as `(sideEffect(), Number).NaN`. Stable aliases such as
 
 Replacing `N.NaN` removes the read of `N`. In
 `read(); const N = Number; function read() { return N.NaN; }`, that read
-throws before initialization. In
+throws before initialization. In a module containing
 `var N = Number; function read() { return N.NaN; } items.map(read);`,
-the first use of the local function follows the initializer, so the rule
-can fix the callback. It skips the fix if the callback could run earlier
-or a `with` object could supply a different value.
+every use of the local function follows the initializer, so the rule can
+fix the callback. Another `switch` clause can call a hoisted function without
+running the initializer. Rslint skips the edit in that case and when a
+`with` object could supply a different value.
+
+In a classic script, Rslint reports `var N = Number; N.NaN;` without a fix.
+The top-level `var` binding can change through `globalThis.N`. A top-level
+`let` in the same script or a `var` in a module still allows the fix.
 
 Rslint also checks whether the file can replace `globalThis.Number`, including
 through an alias or a call such as `Object.assign(globalThis, {Number: other})`.
 In a non-strict script, `delete Number` can also remove the property. For
 example, `globalThis.Number?.NaN` then returns `undefined`. The rule keeps
-the diagnostic and skips the fix in these cases. This includes writes through
-a setter or a shared reference in a shallow copy.
+the diagnostic and skips the fix in these cases. A getter or setter on a
+shallow copy can reach the original object through a shared reference.
+Rslint also treats `this.Number = other` in a non-strict method as a
+possible global write, even if all visible calls use a receiver.
 
 A block function in non-strict code can overwrite a local `var` or hide an
 outer name. Rslint checks both the original access and the name it would
@@ -74,5 +81,5 @@ because replacing the access would also remove the increment.
 
 ## Original Documentation
 
-- [eslint-plugin-unicorn: prefer-global-number-constants](https://github.com/sindresorhus/eslint-plugin-unicorn/blob/v75.0.0/docs/rules/prefer-global-number-constants.md)
-- [Source code](https://github.com/sindresorhus/eslint-plugin-unicorn/blob/v75.0.0/rules/prefer-global-number-constants.js)
+- [eslint-plugin-unicorn: prefer-global-number-constants](https://github.com/sindresorhus/eslint-plugin-unicorn/blob/v81.0.2/docs/rules/prefer-global-number-constants.md)
+- [Source code](https://github.com/sindresorhus/eslint-plugin-unicorn/blob/v81.0.2/rules/prefer-global-number-constants.js)

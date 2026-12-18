@@ -132,6 +132,7 @@ func TestNewForBuiltinsUpstream(t *testing.T) {
 		enforceInvalid("const object = (Object)();", "(Object)()", "Object"),
 		enforceInvalid("const isObject = v => Object(v) == v;", "Object(v)", "Object"),
 		disallowInvalid(`const symbol = new (Symbol)("");`, `new (Symbol)("")`, "Symbol", `const symbol = (Symbol)("");`),
+		disallowInvalid("use()\nnew (Symbol)(\"value\")", `new (Symbol)("value")`, "Symbol", "use()\n;(Symbol)(\"value\")"),
 		disallowInvalid(`const symbol = new /* comment */ Symbol("");`, `new /* comment */ Symbol("")`, "Symbol", `const symbol = /* comment */ Symbol("");`),
 		disallowInvalid("const symbol = new Symbol;", "new Symbol", "Symbol", "const symbol = Symbol();"),
 		tsDisallowInvalid("const s = new Symbol()!;", "new Symbol()", "Symbol", "const s = Symbol()!;"),

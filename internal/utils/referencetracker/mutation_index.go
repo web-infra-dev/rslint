@@ -285,6 +285,32 @@ func (tracker *Tracker) hasPlainSetTarget(method string, inv invocation) bool {
 			return false
 		}
 	}
+	if method == "assign" {
+		// Assign uses [[Set]] in source order. A computed __proto__ key
+		// can install a setter before a later source is copied. Apart from
+		// the object we are following, require known, ordinary keys.
+		unknownSource := false
+		for _, arg := range inv.args[1:] {
+			source := utils.SkipAssertionsAndParens(arg)
+			if !ast.IsObjectLiteralExpression(source) {
+				if unknownSource {
+					return false
+				}
+				unknownSource = true
+				continue
+			}
+			for _, property := range source.AsObjectLiteralExpression().Properties.Nodes {
+				// A literal __proto__: value sets the source's prototype.
+				// Only own enumerable properties are copied.
+				if ast.IsPropertyAssignment(property) && ast.IsProtoSetter(property.Name()) {
+					continue
+				}
+				if name, ok := tracker.propertyNames().EvalPropertyName(property.Name()); !ok || name == "__proto__" {
+					return false
+				}
+			}
+		}
+	}
 	return true
 }
 
