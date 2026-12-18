@@ -16,6 +16,7 @@ import (
 
 // typeCheckRequest bundles the inputs for runTypeCheckAcrossPrograms.
 type typeCheckRequest struct {
+	Context        context.Context
 	Programs       []*program.Program
 	SingleThreaded bool
 	ProjectSources bool
@@ -77,7 +78,7 @@ func runTypeCheckAcrossPrograms(req typeCheckRequest) [][]collectedTypeCheckDiag
 					progIndex := indices[slot]
 					prog := req.Programs[progIndex]
 					req.Programs[progIndex] = nil
-					collected[progIndex] = runTypeCheckForProgram(prog, req.ProjectSources)
+					collected[progIndex] = runTypeCheckForProgram(req.Context, prog, req.ProjectSources)
 				},
 			)
 			return collected
@@ -89,7 +90,7 @@ func runTypeCheckAcrossPrograms(req typeCheckRequest) [][]collectedTypeCheckDiag
 		program := req.Programs[programIndex]
 		req.Programs[programIndex] = nil
 		wg.Queue(func() {
-			collected[programIndex] = runTypeCheckForProgram(program, req.ProjectSources)
+			collected[programIndex] = runTypeCheckForProgram(req.Context, program, req.ProjectSources)
 		})
 	}
 	wg.RunAndWait()
@@ -117,8 +118,13 @@ type collectedTypeCheckDiagnostic struct {
 	ruleDiagnostic rule.RuleDiagnostic
 }
 
-func runTypeCheckForProgram(prog *program.Program, projectSources bool) []collectedTypeCheckDiagnostic {
-	ctx := context.Background()
+func runTypeCheckForProgram(ctx context.Context, prog *program.Program, projectSources bool) []collectedTypeCheckDiagnostic {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return nil
+	}
 	diags := prog.NoEmitDiagnostics(ctx)
 	collected := make([]collectedTypeCheckDiagnostic, 0, len(diags))
 

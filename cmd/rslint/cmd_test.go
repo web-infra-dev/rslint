@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -4046,4 +4047,312 @@ func TestCLIScopedContentMapperNoUnresolved(t *testing.T) {
 			}
 		}
 	})
+}
+
+// Regression test: crossing the elastic checker-pool target threshold (19 -> 20
+// files) or enabling elastic helpers must preserve the original target query
+// order so order-sensitive TypeScript circular parameter default inference
+// produces the same diagnostics and exit code as single-threaded execution.
+func TestElasticTargetQueryOrderPreservedAcrossHelperThreshold(t *testing.T) {
+	prev := runtime.GOMAXPROCS(4)
+	t.Cleanup(func() { runtime.GOMAXPROCS(prev) })
+	const (
+		tsconfigText = `{"compilerOptions":{"strict":true,"noImplicitAny":false,"skipLibCheck":true,"target":"ES2022"},"include":["*.ts"]}`
+		fileAText    = "import { f } from './b';\nf();\n"
+		fileBText    = "/* eslint-disable @typescript-eslint/no-unsafe-assignment */\n" +
+			"// eslint-disable-next-line @typescript-eslint/no-unsafe-call\n" +
+			"export const f = (x = g()) => x;\n" +
+			"const g = (x = f()) => x;\n" +
+			"f();\n"
+	)
+
+	want := []string{
+		"@typescript-eslint/no-unsafe-call a.ts:2",
+		"@typescript-eslint/no-unsafe-call b.ts:4",
+		"@typescript-eslint/no-unsafe-call b.ts:5",
+	}
+
+	var heavyFiller strings.Builder
+	for i := range 40 {
+		fmt.Fprintf(&heavyFiller, "export const v%02d = %d;\n", i, i)
+	}
+	heavyFillerText := heavyFiller.String()
+
+	cases := []struct {
+		name           string
+		extraFiles     int
+		fillerText     string
+		singleThreaded bool
+	}{
+		{name: "19-files-default", extraFiles: 17, fillerText: "export const zero = 0;\n", singleThreaded: false},
+		{name: "20-files-default", extraFiles: 18, fillerText: "export const zero = 0;\n", singleThreaded: false},
+		{name: "20-files-single-threaded", extraFiles: 18, fillerText: "export const zero = 0;\n", singleThreaded: true},
+		{name: "64-files-with-helpers", extraFiles: 62, fillerText: heavyFillerText, singleThreaded: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := tspath.NormalizePath(osvfs.FS().Realpath(tspath.RootedPathFromAbsolute(t.TempDir())).AsString())
+			write := func(name, content string) {
+				t.Helper()
+				if err := os.WriteFile(tspath.ResolvePath(root, name), []byte(content), 0o644); err != nil {
+					t.Fatalf("write %s: %v", name, err)
+				}
+			}
+			write("tsconfig.json", tsconfigText)
+			write("a.ts", fileAText)
+			write("b.ts", fileBText)
+			for i := range tc.extraFiles {
+				write(fmt.Sprintf("f%02d.ts", i), tc.fillerText)
+			}
+
+			code, stdout, stderr := runLintCommandForTest(t, root, lintArgs{
+				ConfigCatalog: explicitConfigCatalogForTest(root, rslintconfig.RslintConfig{{
+					Files: []string{"*.ts"},
+					LanguageOptions: &rslintconfig.LanguageOptions{ParserOptions: &rslintconfig.ParserOptions{
+						Project: rslintconfig.ProjectPaths{"./tsconfig.json"},
+					}},
+					Plugins: []string{"@typescript-eslint"},
+					Rules: rslintconfig.Rules{
+						"@typescript-eslint/no-unsafe-assignment": "error",
+						"@typescript-eslint/no-unsafe-call":       "error",
+					},
+				}}),
+				Format:         "jsonline",
+				NoColor:        true,
+				SingleThreaded: tc.singleThreaded,
+			})
+			if code != 1 {
+				t.Fatalf("expected exit code 1, got %d (stdout=%q stderr=%q)", code, stdout, stderr)
+			}
+
+			var got []string
+			for line := range strings.SplitSeq(strings.TrimSpace(stdout), "\n") {
+				if strings.TrimSpace(line) == "" {
+					continue
+				}
+				var row struct {
+					RuleName string `json:"ruleName"`
+					FilePath string `json:"filePath"`
+					Range    struct {
+						Start struct {
+							Line int `json:"line"`
+						} `json:"start"`
+					} `json:"range"`
+				}
+				if err := json.Unmarshal([]byte(line), &row); err != nil {
+					t.Fatalf("unmarshal jsonline %q: %v", line, err)
+				}
+				got = append(got, fmt.Sprintf("%s %s:%d", row.RuleName, filepath.Base(row.FilePath), row.Range.Start.Line))
+			}
+			slices.Sort(got)
+			if !slices.Equal(got, want) {
+				t.Fatalf("diagnostics = %v, want %v (stdout=%q stderr=%q)", got, want, stdout, stderr)
+			}
+		})
+	}
+}
+
+// Regression test: repeated identical CLI runs with importer a.ts (#19) and
+// circular-default dependency b.ts (#20) in the same helper partition must
+// never alternate between exit 0 and exit 1 due to active tail stealing.
+func TestElasticRepeatedRunsDeterministicAcrossHelperPartition(t *testing.T) {
+	prev := runtime.GOMAXPROCS(4)
+	t.Cleanup(func() { runtime.GOMAXPROCS(prev) })
+
+	const (
+		tsconfigText = `{"compilerOptions":{"strict":true,"noImplicitAny":false,"skipLibCheck":true,"target":"ES2022"},"include":["*.ts"]}`
+		fileBText    = "/* eslint-disable @typescript-eslint/no-unsafe-assignment */\n" +
+			"// eslint-disable-next-line @typescript-eslint/no-unsafe-call\n" +
+			"export const f = (x = g()) => x;\n" +
+			"const g = (x = f()) => x;\n" +
+			"f();\n"
+	)
+	genExports := func(n int) string {
+		var sb strings.Builder
+		for i := range n {
+			fmt.Fprintf(&sb, "export const v%02d = %d;\n", i, i)
+		}
+		return sb.String()
+	}
+
+	root := tspath.NormalizePath(osvfs.FS().Realpath(tspath.RootedPathFromAbsolute(t.TempDir())).AsString())
+	write := func(name, content string) {
+		t.Helper()
+		if err := os.WriteFile(tspath.ResolvePath(root, name), []byte(content), 0o644); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+	write("tsconfig.json", tsconfigText)
+	filler40 := genExports(40)
+	for i := range 18 {
+		write(fmt.Sprintf("%02d.ts", i), filler40)
+	}
+	write("a.ts", "import { f } from './b';\n// eslint-disable-next-line @typescript-eslint/no-unsafe-call\nf();\n"+genExports(100))
+	write("b.ts", fileBText)
+
+	want := []string{
+		"@typescript-eslint/no-unsafe-call b.ts:4",
+		"@typescript-eslint/no-unsafe-call b.ts:5",
+	}
+	runCheck := func(label string, singleThreaded bool) {
+		t.Helper()
+		code, stdout, stderr := runLintCommandForTest(t, root, lintArgs{
+			ConfigCatalog: explicitConfigCatalogForTest(root, rslintconfig.RslintConfig{{
+				Files: []string{"*.ts"},
+				LanguageOptions: &rslintconfig.LanguageOptions{ParserOptions: &rslintconfig.ParserOptions{
+					Project: rslintconfig.ProjectPaths{"./tsconfig.json"},
+				}},
+				Plugins: []string{"@typescript-eslint"},
+				Rules: rslintconfig.Rules{
+					"@typescript-eslint/no-unsafe-assignment": "error",
+					"@typescript-eslint/no-unsafe-call":       "error",
+				},
+			}}),
+			Format:         "jsonline",
+			NoColor:        true,
+			SingleThreaded: singleThreaded,
+		})
+		if code != 1 {
+			t.Fatalf("%s: expected exit code 1, got %d (stdout=%q stderr=%q)", label, code, stdout, stderr)
+		}
+		var got []string
+		for line := range strings.SplitSeq(strings.TrimSpace(stdout), "\n") {
+			if strings.TrimSpace(line) == "" {
+				continue
+			}
+			var row struct {
+				RuleName string `json:"ruleName"`
+				FilePath string `json:"filePath"`
+				Range    struct {
+					Start struct {
+						Line int `json:"line"`
+					} `json:"start"`
+				} `json:"range"`
+			}
+			if err := json.Unmarshal([]byte(line), &row); err != nil {
+				t.Fatalf("%s: unmarshal jsonline %q: %v", label, line, err)
+			}
+			got = append(got, fmt.Sprintf("%s %s:%d", row.RuleName, filepath.Base(row.FilePath), row.Range.Start.Line))
+		}
+		slices.Sort(got)
+		if !slices.Equal(got, want) {
+			t.Fatalf("%s: diagnostics = %v, want %v (stdout=%q stderr=%q)", label, got, want, stdout, stderr)
+		}
+	}
+
+	runCheck("single-threaded", true)
+	for iter := range 10 {
+		runCheck(fmt.Sprintf("default-run-%d", iter+1), false)
+	}
+}
+
+// Regression test: cliGenerationProvider's single-load fallback (used by all
+// single-tsconfig CLI runs when PlanLoads returns nil) must propagate
+// ElasticCheckers=true and execute RunElasticNativeLint rather than silently
+// falling back to static 4-checker sharding.
+func TestElasticCLISingleLoadFallbackRunsElasticMode(t *testing.T) {
+	prev := runtime.GOMAXPROCS(4)
+	t.Cleanup(func() { runtime.GOMAXPROCS(prev) })
+
+	root := tspath.NormalizePath(osvfs.FS().Realpath(tspath.RootedPathFromAbsolute(t.TempDir())).AsString())
+	if err := os.WriteFile(tspath.ResolvePath(root, "tsconfig.json"), []byte(`{"compilerOptions":{"noLib":true},"include":["*.ts"]}`), 0o644); err != nil {
+		t.Fatalf("write tsconfig.json: %v", err)
+	}
+	for i := range 24 {
+		p := tspath.ResolvePath(root, fmt.Sprintf("f_%02d.ts", i))
+		if err := os.WriteFile(p, []byte(fmt.Sprintf("export const v_%d: number = %d;\n", i, i)), 0o644); err != nil {
+			t.Fatalf("write %s: %v", p, err)
+		}
+	}
+	fsys := bundled.WrapFS(cachedvfs.From(osvfs.FS()))
+	declaration := &rslintconfig.ProjectDeclaration{
+		Patterns:      rslintconfig.ProjectPaths{"./tsconfig.json"},
+		BaseDirectory: root,
+	}
+	config := rslintconfig.RslintConfig{{
+		Files: []string{"*.ts"},
+		LanguageOptions: &rslintconfig.LanguageOptions{ParserOptions: &rslintconfig.ParserOptions{
+			Project: declaration.Patterns,
+		}},
+	}}
+	targetPlan, err := target.Resolve(withGitPolicyForTest(target.Request{
+		Config:          config,
+		ConfigDirectory: root,
+		ScanRoot:        root,
+		FS:              fsys,
+		Directories:     rslintconfig.ResolveDirectoryIdentities([]string{root}, fsys),
+	}))
+	if err != nil {
+		t.Fatalf("target.Resolve: %v", err)
+	}
+	policies := make(map[target.File]rslintconfig.ProjectPolicy, len(targetPlan.Files))
+	for _, f := range targetPlan.Files {
+		policies[f] = rslintconfig.ProjectPolicy{ExplicitProject: declaration}
+	}
+	req := loader.ProjectBuildRequest{
+		Configs:  map[string]rslintconfig.RslintConfig{root: config},
+		Targets:  targetPlan,
+		Policies: policies,
+		Scope:    loader.Targeted,
+		OneShot:  true,
+	}
+	session := loader.NewSession(fsys)
+	// Single-tsconfig repo: PlanLoads returns nil so cliGenerationProvider uses
+	// its single-load fallback path.
+	plannedLoads, err := session.PlanLoads(req, root, false)
+	if err != nil {
+		t.Fatalf("PlanLoads: %v", err)
+	}
+	if len(plannedLoads) != 0 {
+		t.Fatalf("expected PlanLoads to return empty for single-tsconfig repo, got %d", len(plannedLoads))
+	}
+	programSet, err := session.BuildProjects(req)
+	if err != nil {
+		t.Fatalf("BuildProjects: %v", err)
+	}
+	binding, err := session.LoadCLI(programSet, targetPlan, root, false)
+	if err != nil {
+		t.Fatalf("LoadCLI: %v", err)
+	}
+	if len(binding.Programs) != 1 || !binding.Programs[0].HasReclaimableCheckerPool() {
+		t.Fatalf("expected 1 reclaimable Program, got %d", len(binding.Programs))
+	}
+	prog := binding.Programs[0]
+	provider := &cliGenerationProvider{
+		elasticCheckers: true,
+		initial: func(context.Context) (loader.LoadResult, vfs.FS, error) {
+			return binding, fsys, nil
+		},
+		loads: func(context.Context) ([]loader.ProgramLoad, vfs.FS, error) {
+			return nil, nil, nil
+		},
+		generation: func(b loader.LoadResult, _ vfs.FS) linter.Generation {
+			return linter.Generation{
+				Native: linter.NativeGeneration{
+					Programs:         b.Programs,
+					TargetsByProgram: b.TargetsByProgram,
+					Cwd:              root,
+					RulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+						return []rule.ConfiguredRule{{
+							Name:             "test/noop-typed",
+							RequiresTypeInfo: true,
+							Run:              func(rule.RuleContext) rule.RuleListeners { return nil },
+						}}
+					},
+				},
+			}
+		},
+	}
+	if _, err := linter.RunPipeline(context.Background(), linter.NewLintRequest(
+		provider,
+		linter.ObservationPolicy{ProgramExecution: linter.ProgramPhases, Plugin: linter.PluginAfterNativeJoined},
+		nil,
+	)); err != nil {
+		t.Fatalf("RunPipeline: %v", err)
+	}
+	if !prog.CanRunElasticNativeLint() || prog.ConfiguredCheckerCount() != 1 {
+		t.Fatalf("CLI single-load fallback bypassed RunElasticNativeLint: canElastic=%v configured=%d",
+			prog.CanRunElasticNativeLint(), prog.ConfiguredCheckerCount())
+	}
 }

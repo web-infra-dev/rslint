@@ -27,12 +27,13 @@ const unboundRootBatchSize = 192
 // caller decides when to load. Load must be called once, and different loads
 // may run concurrently. Returned Programs belong solely to the caller.
 type ProgramLoad struct {
-	TargetCount   int
-	RootFileCount int
-	CheckerCount  int
-	ThinRoot      bool
-	Options       *core.CompilerOptions
-	Load          func() (LoadResult, error)
+	TargetCount     int
+	RootFileCount   int
+	CheckerCount    int
+	ElasticCheckers bool
+	ThinRoot        bool
+	Options         *core.CompilerOptions
+	Load            func() (LoadResult, error)
 }
 
 // PlanLoads separates target ownership from source construction. A nil plan
@@ -295,6 +296,7 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 			rootFileCount = estimatedConfiguredRootCount(owner, parsed, execution.slots, specIndexByConfigPath, cs)
 		}
 		var plannedCheckers int
+		var elasticCheckers bool
 		var poolFactory func(*compiler.Program) compiler.CheckerPool
 		if request.OneShot && request.Scope != AllDeclared {
 			plannedCheckers = lintprogram.PlannedCheckerCount(
@@ -303,15 +305,19 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 				rootFileCount,
 				parsed.CompilerOptions(),
 			)
+			elasticCheckers = !request.SingleThreaded &&
+				!request.SkipLintBinding &&
+				(parsed.CompilerOptions() == nil || parsed.CompilerOptions().Checkers == nil)
 			poolFactory = lintprogram.NewReclaimableCheckerPoolFactory(len(files), reclaimableTargetPaths(files))
 		}
 		var released atomic.Bool
 		loads = append(loads, ProgramLoad{
-			TargetCount:   len(files),
-			RootFileCount: rootFileCount,
-			CheckerCount:  plannedCheckers,
-			ThinRoot:      thinRoot,
-			Options:       parsed.CompilerOptions(),
+			TargetCount:     len(files),
+			RootFileCount:   rootFileCount,
+			CheckerCount:    plannedCheckers,
+			ElasticCheckers: elasticCheckers,
+			ThinRoot:        thinRoot,
+			Options:         parsed.CompilerOptions(),
 			Load: func() (LoadResult, error) {
 				defer func() {
 					if !released.Swap(true) {

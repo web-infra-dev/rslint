@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 )
 
@@ -29,22 +30,46 @@ type observationUnitExecution struct {
 	programRootIdentities []string
 }
 
+// preparedProgramInfo captures immutable per-Program scheduling metadata
+// without retaining *program.Program pointers past preparation.
+type preparedProgramInfo struct {
+	poolID             int
+	progIndex          int
+	execIndex          int
+	graphFiles         int
+	hasTypedNative     bool
+	canRunElastic      bool
+	classifiedElastic  bool
+	reclaimable        bool
+	typed              bool
+	checkerCount       int
+	populatedCheckers  int
+	hasRetainedChecker bool
+	usesTypedPlugin    bool
+	sharedAcrossLoads  bool
+}
+
 // preparedObservation is the ownership handoff between whole-generation
 // validation and execution. Only actual fix planning retains a source reader;
 // the executor retains neither the producer Generation nor its LintPlan.
 type preparedObservation struct {
-	native                *nativeObservationWork
-	plugin                pluginTask
-	lease                 *releaseLease
-	reservation           *programReservation
-	readFixText           sourceTextReader
-	targetSyntaxBlocked   bool
-	hasLoadedPrograms     bool
-	loadedWeightFiles     int
-	actualCheckerCount    int
-	perExtraCheckerWeight int
-	loadedASTs            []*ast.SourceFile
-	programRootIdentities []string
+	native                  *nativeObservationWork
+	plugin                  pluginTask
+	lease                   *releaseLease
+	reservation             *programReservation
+	readFixText             sourceTextReader
+	loadMeta                GenerationLoad
+	targetSyntaxBlocked     bool
+	hasLoadedPrograms       bool
+	loadedWeightFiles       int
+	loadedCheckerGraphFiles int
+	perExtraCheckerWeight   int
+	distinctPoolCount       int
+	nonShrinkablePools      []bool
+	zeroExecPoolExtraWeight []int
+	programInfo             []preparedProgramInfo
+	loadedASTs              []*ast.SourceFile
+	programRootIdentities   []string
 }
 
 func prepareObservation(
@@ -56,16 +81,17 @@ func prepareObservation(
 	planChanges bool,
 	stopOnTargetSyntaxErrors bool,
 	collectWeight bool,
+	collectProgs bool,
 	reservation *programReservation,
 	sourceReads pluginSourceReadSlots,
 	autofixCache *autofixNativeCache,
-) (preparedObservation, error) {
+) (preparedObservation, []*program.Program, error) {
 	if err := ctx.Err(); err != nil {
-		return preparedObservation{}, err
+		return preparedObservation{}, nil, err
 	}
 	generation, release, err := acquire(ctx)
 	if err != nil {
-		return preparedObservation{}, &GenerationLoadError{Err: err}
+		return preparedObservation{}, nil, &GenerationLoadError{Err: err}
 	}
 	lease := &releaseLease{release: release, hasOwner: release != nil}
 	if generation.Plugin != nil && policy.Plugin == pluginProgressiveAfterNative {
@@ -80,7 +106,7 @@ func prepareObservation(
 		}
 	}()
 	if err := ctx.Err(); err != nil {
-		return preparedObservation{}, err
+		return preparedObservation{}, nil, err
 	}
 
 	var plan *LintPlan
@@ -93,7 +119,7 @@ func prepareObservation(
 			collectSkippedErrorRules: policy.Demand.IncompleteRuleResults,
 		})
 		if err != nil {
-			return preparedObservation{}, fmt.Errorf("linter pipeline: prepare lint plan: %w", err)
+			return preparedObservation{}, nil, fmt.Errorf("linter pipeline: prepare lint plan: %w", err)
 		}
 	}
 	lintedFiles, err := projectGenerationTargets(
@@ -104,14 +130,14 @@ func prepareObservation(
 		policy.Demand,
 	)
 	if err != nil {
-		return preparedObservation{}, err
+		return preparedObservation{}, nil, err
 	}
 	detachedPlugin := policy.Plugin != PluginConcurrentJoined
 	targetSyntaxBlocked := stopOnTargetSyntaxErrors && plan != nil && plan.HasSyntacticDiagnostics()
 	if !targetSyntaxBlocked {
 		pluginWork, err = materializePluginTask(ctx, plan, generation, snapshot, policy, detachedPlugin, planChanges, sourceReads)
 		if err != nil {
-			return preparedObservation{}, err
+			return preparedObservation{}, nil, err
 		}
 	}
 	if detachedPlugin {
@@ -123,7 +149,7 @@ func prepareObservation(
 		}
 	}
 	if len(pluginWork.inputs) > 0 && policy.Plugin != pluginProgressiveAfterNative && dispatcher == nil {
-		return preparedObservation{}, errors.New("linter pipeline: joined plugin work requires a dispatcher")
+		return preparedObservation{}, nil, errors.New("linter pipeline: joined plugin work requires a dispatcher")
 	}
 	// Typed plugins query the checker after the native pass. Replaying
 	// diagnostics would leave the new checker in a different state for them.
@@ -140,7 +166,7 @@ func prepareObservation(
 		autofixCache,
 	)
 	if err != nil {
-		return preparedObservation{}, err
+		return preparedObservation{}, nil, err
 	}
 	nativeWork.execution.options.reservation = reservation
 	for index := range pluginWork.inputs {
@@ -153,22 +179,45 @@ func prepareObservation(
 		}
 	}
 	loadedWeightFiles := 0
+	loadedCheckerGraphFiles := 0
 	hasLoadedPrograms := false
 	var loadedASTs []*ast.SourceFile
 	if collectWeight {
 		var seenASTs map[*ast.SourceFile]struct{}
+		var graphFilesByPool map[program.CheckerPoolID]int
+		var seenProgs map[*program.Program]struct{}
 		if len(generation.Native.Programs) > 1 {
 			seenASTs = make(map[*ast.SourceFile]struct{})
+			graphFilesByPool = make(map[program.CheckerPoolID]int, len(generation.Native.Programs))
+			seenProgs = make(map[*program.Program]struct{}, len(generation.Native.Programs))
 		}
 		for _, prog := range generation.Native.Programs {
 			if prog == nil {
 				continue
 			}
 			hasLoadedPrograms = true
+			if prog.HasReclaimableCheckerPool() || prog.CanProvideProgramDiagnostics() {
+				w := loadedProgramWeightFiles(prog)
+				if graphFilesByPool == nil {
+					loadedCheckerGraphFiles += w
+				} else {
+					poolKey := prog.CheckerPoolIdentity()
+					if prev := graphFilesByPool[poolKey]; w > prev {
+						loadedCheckerGraphFiles += w - prev
+						graphFilesByPool[poolKey] = w
+					}
+				}
+			}
+			if seenProgs != nil {
+				if _, dup := seenProgs[prog]; dup {
+					continue
+				}
+				seenProgs[prog] = struct{}{}
+			}
 			files := prog.FirstPartySourceFiles()
 			if seenASTs == nil {
 				loadedASTs = files
-				break
+				continue
 			}
 			for _, sf := range files {
 				if _, dup := seenASTs[sf]; !dup {
@@ -179,40 +228,124 @@ func prepareObservation(
 		}
 		loadedWeightFiles = len(loadedASTs)
 	}
-	actualCheckerCount := 0
-	allReclaimable := false
-	for _, prog := range generation.Native.Programs {
+	var typedPluginPools map[program.CheckerPoolID]struct{}
+	if pluginWork.usesTypeCheckers() && plan != nil && len(pluginWork.inputs) > 0 {
+		cursor := 0
+		for _, p := range plan.programs {
+			for _, file := range p.files {
+				if file.rules == nil || len(file.rules.plugins) == 0 {
+					continue
+				}
+				if cursor >= len(pluginWork.inputs) {
+					break
+				}
+				input := &pluginWork.inputs[cursor]
+				cursor++
+				if input.TypeServices != nil && !input.TypeServices.SyntaxOnly {
+					if typedPluginPools == nil {
+						typedPluginPools = make(map[program.CheckerPoolID]struct{}, 1)
+					}
+					typedPluginPools[p.program.CheckerPoolIdentity()] = struct{}{}
+				}
+			}
+		}
+	}
+	var execIndexByPlan []int
+	if nativeWork != nil && nativeWork.execution != nil {
+		execIndexByPlan = nativeWork.execution.execIndexByPlan
+		nativeWork.execution.execIndexByPlan = nil
+	}
+	var programInfo []preparedProgramInfo
+	var loadedProgs []*program.Program
+	if len(generation.Native.Programs) > 0 {
+		programInfo = make([]preparedProgramInfo, 0, len(generation.Native.Programs))
+		if collectProgs {
+			loadedProgs = make([]*program.Program, 0, len(generation.Native.Programs))
+		}
+	}
+	var poolIDByKey map[program.CheckerPoolID]int
+	if len(generation.Native.Programs) > 1 {
+		poolIDByKey = make(map[program.CheckerPoolID]int, len(generation.Native.Programs))
+	}
+	nextPoolID := 0
+	for progIdx, prog := range generation.Native.Programs {
 		if prog == nil {
 			continue
 		}
-		if !prog.HasReclaimableCheckerPool() {
-			allReclaimable = false
-			actualCheckerCount = 0
-			break
+		poolKey := prog.CheckerPoolIdentity()
+		poolID := nextPoolID
+		if poolIDByKey != nil {
+			if existing, ok := poolIDByKey[poolKey]; ok {
+				poolID = existing
+			} else {
+				poolIDByKey[poolKey] = poolID
+				nextPoolID++
+			}
+		} else {
+			nextPoolID++
 		}
-		allReclaimable = true
-		actualCheckerCount += prog.ConfiguredCheckerCount()
-	}
-	if !allReclaimable {
-		actualCheckerCount = 0
+		execIdx := -1
+		if progIdx < len(execIndexByPlan) {
+			execIdx = execIndexByPlan[progIdx]
+		}
+		hasTypedNative := false
+		if plan != nil && progIdx < len(plan.programs) {
+			for _, f := range plan.programs[progIdx].files {
+				if f.hasTypeChecker && f.rules != nil && len(f.rules.native) > 0 {
+					hasTypedNative = true
+					break
+				}
+			}
+		}
+		reclaimable := prog.HasReclaimableCheckerPool()
+		typed := reclaimable || prog.CanProvideProgramDiagnostics()
+		checkerCount := 0
+		graphFiles := 0
+		if typed {
+			checkerCount = max(1, prog.ConfiguredCheckerCount())
+			if len(generation.Native.Programs) > 1 {
+				graphFiles = loadedProgramWeightFiles(prog)
+			}
+		} else if len(generation.Native.Programs) > 1 {
+			graphFiles = len(prog.FirstPartySourceFiles())
+		}
+		_, usesTypedPlugin := typedPluginPools[poolKey]
+		programInfo = append(programInfo, preparedProgramInfo{
+			poolID:             poolID,
+			progIndex:          progIdx,
+			execIndex:          execIdx,
+			graphFiles:         graphFiles,
+			hasTypedNative:     hasTypedNative,
+			canRunElastic:      prog.CanRunElasticNativeLint(),
+			reclaimable:        reclaimable,
+			typed:              typed,
+			checkerCount:       checkerCount,
+			populatedCheckers:  prog.PopulatedCheckerCount(),
+			hasRetainedChecker: prog.HasRetainedPrimaryChecker(),
+			usesTypedPlugin:    usesTypedPlugin,
+		})
+		if collectProgs {
+			loadedProgs = append(loadedProgs, prog)
+		}
 	}
 	prepared := preparedObservation{
-		native:                nativeWork,
-		plugin:                pluginWork,
-		lease:                 lease,
-		reservation:           reservation,
-		targetSyntaxBlocked:   targetSyntaxBlocked,
-		hasLoadedPrograms:     hasLoadedPrograms,
-		loadedWeightFiles:     loadedWeightFiles,
-		actualCheckerCount:    actualCheckerCount,
-		loadedASTs:            loadedASTs,
-		programRootIdentities: generation.ProgramRootIdentities,
+		native:                  nativeWork,
+		plugin:                  pluginWork,
+		lease:                   lease,
+		reservation:             reservation,
+		targetSyntaxBlocked:     targetSyntaxBlocked,
+		hasLoadedPrograms:       hasLoadedPrograms,
+		loadedWeightFiles:       loadedWeightFiles,
+		loadedCheckerGraphFiles: loadedCheckerGraphFiles,
+		programInfo:             programInfo,
+		loadedASTs:              loadedASTs,
+		programRootIdentities:   generation.ProgramRootIdentities,
 	}
 	if planChanges {
 		prepared.readFixText = generation.Target.ReadText
 	}
 	transferred = true
-	return prepared, nil
+	return prepared, loadedProgs, nil
 }
 
 func executePreparedObservation(
@@ -241,6 +374,52 @@ func executePreparedObservation(
 	execution := observationUnitExecution{
 		programRootIdentities: prepared.programRootIdentities,
 	}
+	if !targetSyntaxBlocked && ctx.Err() == nil && len(pluginWork.types) > 0 {
+		if staticExtra, extraByPool := pluginWork.ensureElasticPools(prepared.distinctPoolCount); staticExtra > 0 {
+			if prepared.reservation != nil && prepared.perExtraCheckerWeight > 0 {
+				extraMem := staticExtra * prepared.perExtraCheckerWeight
+				shrinkable := 0
+				if (policy.Plugin == PluginConcurrentJoined && !planChanges && !lease.hasOwnerRelease()) ||
+					(policy.Plugin == pluginProgressiveAfterNative && !lease.hasOwnerRelease()) {
+					if len(prepared.nonShrinkablePools) == 0 {
+						shrinkable = extraMem
+					} else {
+						for poolID, extra := range extraByPool {
+							if extra > 0 && (poolID >= len(prepared.nonShrinkablePools) || !prepared.nonShrinkablePools[poolID]) {
+								shrinkable += extra * prepared.perExtraCheckerWeight
+							}
+						}
+					}
+				}
+				restoreShards, fallbackErr := prepared.reservation.acquireGroupedStaticFallback(ctx, extraMem, shrinkable, 1)
+				if fallbackErr != nil {
+					return execution, fallbackErr
+				}
+				defer restoreShards()
+				if nativeWork != nil && nativeWork.execution != nil && len(extraByPool) > 0 {
+					preChargedPools := make([]bool, len(extraByPool))
+					for poolID, extra := range extraByPool {
+						preChargedPools[poolID] = extra > 0
+					}
+					nativeWork.execution.preChargedFallbackPools = preChargedPools
+				}
+			} else if prepared.reservation == nil && nativeWork != nil && nativeWork.execution != nil {
+				for poolID, extra := range extraByPool {
+					if extra > 0 && poolID < len(prepared.zeroExecPoolExtraWeight) && prepared.zeroExecPoolExtraWeight[poolID] > 0 {
+						nativeWork.execution.pinnedResidentMem += extra * prepared.zeroExecPoolExtraWeight[poolID]
+					}
+				}
+			}
+		}
+	}
+	pinResponseASTsIfRetained := func(files []LintedFile) {
+		if !policy.Demand.SourceFiles || prepared.reservation == nil || len(files) == 0 {
+			return
+		}
+		if responseASTs := collectUniqueLintedSourceFiles(files); len(responseASTs) > 0 {
+			prepared.reservation.pinResponseASTsOnClose(responseASTs)
+		}
+	}
 	switch policy.Plugin {
 	case PluginConcurrentJoined:
 		canDowngradeAfterNative := !planChanges && !lease.hasOwnerRelease()
@@ -267,6 +446,9 @@ func executePreparedObservation(
 		execution.detachDiagnosticSources()
 		pluginWork.closeTypes()
 		lease.close()
+		if runErr == nil && ctx.Err() == nil {
+			pinResponseASTsIfRetained(execution.native.files)
+		}
 		return execution, joinContextError(runErr, ctx)
 	case PluginAfterNativeJoined:
 		native, nativeErr := runNativeObservation(ctx, nativeWork)
@@ -283,6 +465,9 @@ func executePreparedObservation(
 			pluginWork.closeTypes()
 			lease.close()
 			execution.pluginKind = pluginObservationNone
+			if ctx.Err() == nil {
+				pinResponseASTsIfRetained(execution.native.files)
+			}
 			return execution, ctx.Err()
 		}
 		if planChanges {
@@ -318,6 +503,7 @@ func executePreparedObservation(
 		}
 		if len(pluginWork.inputs) == 0 {
 			execution.pluginKind = pluginObservationNone
+			pinResponseASTsIfRetained(execution.native.files)
 			return execution, nil
 		}
 		outcome := pluginWork.runRaw(ctx, dispatcher)
@@ -336,6 +522,7 @@ func executePreparedObservation(
 				return execution, err
 			}
 		}
+		pinResponseASTsIfRetained(execution.native.files)
 		return execution, nil
 	case pluginProgressiveAfterNative:
 		native, nativeErr := runNativeObservation(ctx, nativeWork)
@@ -355,15 +542,27 @@ func executePreparedObservation(
 			pluginWork.closeTypes()
 			lease.close()
 			execution.pluginKind = pluginObservationNone
+			pinResponseASTsIfRetained(execution.native.files)
 			return execution, nil
 		}
 		if len(pluginWork.inputs) == 0 {
 			pluginWork.closeTypes()
 			lease.close()
 			execution.pluginKind = pluginObservationNone
+			pinResponseASTsIfRetained(execution.native.files)
 			return execution, nil
 		}
+		if pluginWork.usesTypeCheckers() {
+			reclaimedCheckers := 0
+			if !lease.hasOwnerRelease() {
+				reclaimedCheckers = pluginWork.shrinkCheckersAfterNative()
+			}
+			if prepared.reservation != nil {
+				prepared.reservation.pinDeferredTypedOnClose(reclaimedCheckers * prepared.perExtraCheckerWeight)
+			}
+		}
 		lease.close()
+		pinResponseASTsIfRetained(execution.native.files)
 		execution.pluginKind = pluginObservationProgressive
 		typesTransferred = true
 		execution.deferredTask = &pluginWork
@@ -440,22 +639,7 @@ func executeConcurrentObservation(
 		if nativeErr == nil && reservation != nil && canDowngradeAfterNative {
 			var responseASTs []*ast.SourceFile
 			if retainResultASTs && len(execution.native.files) > 0 {
-				if len(execution.native.files) == 1 {
-					if sf := execution.native.files[0].SourceFile; sf != nil {
-						responseASTs = []*ast.SourceFile{sf}
-					}
-				} else {
-					seen := make(map[*ast.SourceFile]struct{}, len(execution.native.files))
-					responseASTs = make([]*ast.SourceFile, 0, len(execution.native.files))
-					for i := range execution.native.files {
-						if sf := execution.native.files[i].SourceFile; sf != nil {
-							if _, dup := seen[sf]; !dup {
-								seen[sf] = struct{}{}
-								responseASTs = append(responseASTs, sf)
-							}
-						}
-					}
-				}
+				responseASTs = collectUniqueLintedSourceFiles(execution.native.files)
 			}
 			// Keep the active plugin floor for outstanding IPC requests and the live
 			// syntax session until plugin dispatch finishes, independently of how
@@ -492,6 +676,29 @@ func executeConcurrentObservation(
 	}
 	pluginPanic.rethrow()
 	return execution, joinContextError(nativeErr, ctx)
+}
+
+func collectUniqueLintedSourceFiles(files []LintedFile) []*ast.SourceFile {
+	if len(files) == 0 {
+		return nil
+	}
+	if len(files) == 1 {
+		if sf := files[0].SourceFile; sf != nil {
+			return []*ast.SourceFile{sf}
+		}
+		return nil
+	}
+	seen := make(map[*ast.SourceFile]struct{}, len(files))
+	out := make([]*ast.SourceFile, 0, len(files))
+	for i := range files {
+		if sf := files[i].SourceFile; sf != nil {
+			if _, dup := seen[sf]; !dup {
+				seen[sf] = struct{}{}
+				out = append(out, sf)
+			}
+		}
+	}
+	return out
 }
 
 func joinContextError(err error, ctx context.Context) error {

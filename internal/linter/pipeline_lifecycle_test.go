@@ -4944,145 +4944,165 @@ func TestPipelineReclaimablePoolShrinksTypedPluginCheckersAndUnblocksBudget(t *t
 }
 
 func TestPipelineSingleLoadReclaimablePoolShrinksCheckersBeforeTypedPlugin(t *testing.T) {
-	previous := runtime.GOMAXPROCS(8)
-	t.Cleanup(func() { runtime.GOMAXPROCS(previous) })
+	runCase := func(t *testing.T, typeCheck bool) {
+		t.Helper()
+		previous := runtime.GOMAXPROCS(8)
+		t.Cleanup(func() { runtime.GOMAXPROCS(previous) })
 
-	pluginEntered := make(chan struct{})
-	releasePlugin := make(chan struct{})
-	unblockPlugin := sync.OnceFunc(func() { close(releasePlugin) })
-	finished := make(chan struct{})
-	t.Cleanup(func() {
-		unblockPlugin()
-		joinProgramAdmissionTestWorker(t, finished)
-	})
+		pluginEntered := make(chan struct{})
+		releasePlugin := make(chan struct{})
+		unblockPlugin := sync.OnceFunc(func() { close(releasePlugin) })
+		finished := make(chan struct{})
+		t.Cleanup(func() {
+			unblockPlugin()
+			joinProgramAdmissionTestWorker(t, finished)
+		})
 
-	var checkerMu sync.Mutex
-	var weakCheckers []weak.Pointer[checker.Checker]
+		var checkerMu sync.Mutex
+		var weakCheckers []weak.Pointer[checker.Checker]
 
-	root := "/single-load-reclaimable-test"
-	overlay := make(map[string]string, 64)
-	names := make([]string, 0, 64)
-	for i := range 64 {
-		name := tspath.ResolvePath(root, fmt.Sprintf("f_%02d.ts", i))
-		names = append(names, name)
-		overlay[name] = fmt.Sprintf("export const x%d: number = %d;\n", i, i)
-	}
+		root := fmt.Sprintf("/single-load-reclaimable-test-%v", typeCheck)
+		overlay := make(map[string]string, 64)
+		names := make([]string, 0, 64)
+		var body strings.Builder
+		for line := range 20 {
+			fmt.Fprintf(&body, "export function fn_%d(a: number, b: number): number { return a + b + %d; }\n", line, line)
+		}
+		fileBody := body.String()
+		for i := range 64 {
+			name := tspath.ResolvePath(root, fmt.Sprintf("f_%02d.ts", i))
+			names = append(names, name)
+			overlay[name] = fmt.Sprintf("export const x%d: number = %d;\n%s", i, i, fileBody)
+		}
 
-	loads := []GenerationLoad{{
-		TargetCount:   len(names),
-		RootFileCount: len(names),
-		CheckerCount:  4,
-		Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
-			fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), overlay)
-			host := hostfs.CreateCompilerHost(root, fsys)
-			cfg := testLinterParsedCommandLine(&core.CompilerOptions{NoLib: core.TSTrue}, names, host)
-			cp, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
-				false,
-				cfg,
-				host,
-				false,
-				program.NewReclaimableCheckerPoolFactory(len(names), names),
-			)
-			if err != nil {
-				return Generation{}, nil, err
-			}
-			prog := program.NewOwnedFromCompilers([]*compiler.Program{cp})[0]
-			seen := make(map[*checker.Checker]struct{})
-			return Generation{
-				Native: NativeGeneration{
-					Programs:         []*program.Program{prog},
-					TargetsByProgram: [][]string{names},
-					RulesForFile: func(sf *ast.SourceFile) []rule.ConfiguredRule {
-						rules := []rule.ConfiguredRule{{
-							Name:             "native/typed",
-							RequiresTypeInfo: true,
-							Run: func(rc rule.RuleContext) rule.RuleListeners {
-								if rc.TypeChecker != nil {
-									checkerMu.Lock()
-									if _, dup := seen[rc.TypeChecker]; !dup {
-										seen[rc.TypeChecker] = struct{}{}
-										weakCheckers = append(weakCheckers, weak.Make(rc.TypeChecker))
+		loads := []GenerationLoad{{
+			TargetCount:     len(names),
+			RootFileCount:   len(names),
+			CheckerCount:    4,
+			ElasticCheckers: !typeCheck,
+			Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
+				fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), overlay)
+				host := hostfs.CreateCompilerHost(root, fsys)
+				cfg := testLinterParsedCommandLine(&core.CompilerOptions{NoLib: core.TSTrue}, names, host)
+				cp, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+					false,
+					cfg,
+					host,
+					false,
+					program.NewReclaimableCheckerPoolFactory(len(names), names),
+				)
+				if err != nil {
+					return Generation{}, nil, err
+				}
+				prog := program.NewOwnedFromCompilers([]*compiler.Program{cp})[0]
+				seen := make(map[*checker.Checker]struct{})
+				return Generation{
+					Native: NativeGeneration{
+						Programs:         []*program.Program{prog},
+						TargetsByProgram: [][]string{names},
+						TypeCheck:        typeCheck,
+						RulesForFile: func(sf *ast.SourceFile) []rule.ConfiguredRule {
+							rules := []rule.ConfiguredRule{{
+								Name:             "native/typed",
+								RequiresTypeInfo: true,
+								Run: func(rc rule.RuleContext) rule.RuleListeners {
+									if rc.TypeChecker != nil {
+										checkerMu.Lock()
+										if _, dup := seen[rc.TypeChecker]; !dup {
+											seen[rc.TypeChecker] = struct{}{}
+											weakCheckers = append(weakCheckers, weak.Make(rc.TypeChecker))
+										}
+										checkerMu.Unlock()
 									}
-									checkerMu.Unlock()
-								}
-								return nil
-							},
-						}}
-						if sf.FileName().AsString() == names[len(names)-1] {
-							rules = append(rules, rule.ConfiguredRule{
-								Name:               "plugin/typed",
-								IsEslintPluginRule: true,
-								Severity:           rule.SeverityError,
-							})
-						}
-						return rules
+									return nil
+								},
+							}}
+							if sf.FileName().AsString() == names[len(names)-1] {
+								rules = append(rules, rule.ConfiguredRule{
+									Name:               "plugin/typed",
+									IsEslintPluginRule: true,
+									Severity:           rule.SeverityError,
+								})
+							}
+							return rules
+						},
 					},
-				},
-				Plugin: &PluginGeneration{ConfigForFile: func(string) EslintPluginFileConfig {
-					return EslintPluginFileConfig{TypeServices: true}
-				}},
-				Target: TargetProjection{
-					ReadText: func(_ string, source ast.SourceFileLike) (string, error) { return source.Text(), nil },
-				},
-			}, nil, nil
-		},
-	}}
+					Plugin: &PluginGeneration{ConfigForFile: func(string) EslintPluginFileConfig {
+						return EslintPluginFileConfig{TypeServices: true}
+					}},
+					Target: TargetProjection{
+						ReadText: func(_ string, source ast.SourceFileLike) (string, error) { return source.Text(), nil },
+					},
+				}, nil, nil
+			},
+		}}
 
-	done := make(chan error, 1)
-	go func() {
-		defer close(finished)
-		_, err := RunPipeline(
-			context.Background(),
-			NewLintRequest(
-				pipelinePlanProvider{plan: GenerationPlan{Loads: loads}},
-				ObservationPolicy{ProgramExecution: ProgramComplete},
-				EslintPluginDispatchFunc(func(_ context.Context, request EslintPluginLintRequest) (*EslintPluginLintResult, error) {
-					if len(request.Files) == 0 {
-						return &EslintPluginLintResult{}, nil
-					}
-					close(pluginEntered)
-					<-releasePlugin
-					return &EslintPluginLintResult{Results: []EslintPluginFileResult{{FilePath: request.Files[0].Path}}}, nil
-				}),
-			),
-		)
-		done <- err
-	}()
+		done := make(chan error, 1)
+		go func() {
+			defer close(finished)
+			_, err := RunPipeline(
+				context.Background(),
+				NewLintRequest(
+					pipelinePlanProvider{plan: GenerationPlan{Loads: loads}},
+					ObservationPolicy{ProgramExecution: ProgramComplete},
+					EslintPluginDispatchFunc(func(_ context.Context, request EslintPluginLintRequest) (*EslintPluginLintResult, error) {
+						if len(request.Files) == 0 {
+							return &EslintPluginLintResult{}, nil
+						}
+						close(pluginEntered)
+						<-releasePlugin
+						return &EslintPluginLintResult{Results: []EslintPluginFileResult{{FilePath: request.Files[0].Path}}}, nil
+					}),
+				),
+			)
+			done <- err
+		}()
 
-	select {
-	case <-pluginEntered:
-	case <-time.After(5 * time.Second):
-		t.Fatal("single-load typed plugin did not enter dispatch")
-	}
+		select {
+		case <-pluginEntered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("single-load typed plugin did not enter dispatch")
+		}
 
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		checkerMu.Lock()
-		total := len(weakCheckers)
-		live := 0
-		for _, wp := range weakCheckers {
-			if wp.Value() != nil {
-				live++
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			checkerMu.Lock()
+			total := len(weakCheckers)
+			live := 0
+			for _, wp := range weakCheckers {
+				if wp.Value() != nil {
+					live++
+				}
 			}
+			checkerMu.Unlock()
+			if typeCheck && total != 4 {
+				t.Fatalf("expected 4 checkers during type-checked native lint, got %d", total)
+			}
+			if !typeCheck && total < 2 {
+				t.Fatalf("expected >= 2 checkers during elastic native lint, got %d", total)
+			}
+			wantLive := 0
+			if typeCheck {
+				wantLive = 1
+			}
+			if live == wantLive {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("single-load observation retained %d of %d checkers during typed plugin IPC, want %d", live, total, wantLive)
+			}
+			runtime.GC()
+			runtime.Gosched()
 		}
-		checkerMu.Unlock()
-		if total != 4 {
-			t.Fatalf("expected 4 checkers during native lint, got %d", total)
+
+		unblockPlugin()
+		if err := <-done; err != nil {
+			t.Fatalf("RunPipeline: %v", err)
 		}
-		if live == 1 {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("single-load observation retained %d of %d checkers during typed plugin IPC, want 1", live, total)
-		}
-		runtime.GC()
-		runtime.Gosched()
 	}
 
-	unblockPlugin()
-	if err := <-done; err != nil {
-		t.Fatalf("RunPipeline: %v", err)
-	}
+	t.Run("elastic-drops-helpers", func(t *testing.T) { runCase(t, false) })
+	t.Run("type-check-shrinks-static-pool", func(t *testing.T) { runCase(t, true) })
 }
 
 func TestPipelineReclaimablePoolSharedASTsPreserveExactTypedPluginReservation(t *testing.T) {

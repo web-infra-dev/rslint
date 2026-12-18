@@ -1267,6 +1267,22 @@ func (s *Session) indexInfo(info *checker.IndexInfo) IndexInfo {
 // ShrinkProgramCheckers releases non-anchor checkers on a one-shot reclaimable
 // Program pool after native linting has joined, returning the number of checker
 // instances actually released.
+// EnsureElasticProgramPool ensures an uninitialized reclaimable pool backing
+// this typed session is initialized as a single-slot elastic-only pool without
+// eagerly instantiating any checker. Returns extra static checker slots if the
+// pool was already statically initialized, or 0 otherwise.
+func (s *Session) EnsureElasticProgramPool() int {
+	if s == nil {
+		return 0
+	}
+	s.lifeMu.RLock()
+	defer s.lifeMu.RUnlock()
+	if s.closed || s.syntaxOnly || s.program == nil {
+		return 0
+	}
+	return s.program.EnsureElasticCheckerPool()
+}
+
 func (s *Session) ShrinkProgramCheckers() int {
 	if s == nil {
 		return 0

@@ -50,7 +50,7 @@ func (b *compilerBackend) Diagnostics(ctx context.Context, kind DiagnosticKind, 
 		}
 		return compiler.SortAndDeduplicateDiagnostics(ds)
 	case GlobalDiagnostics:
-		if len(b.raw.SourceFiles()) == 0 {
+		if len(b.raw.SourceFiles()) == 0 || (ctx != nil && ctx.Err() != nil) {
 			return nil
 		}
 		if unlock := b.isolatedDeclReadLock(); unlock != nil {
@@ -61,6 +61,7 @@ func (b *compilerBackend) Diagnostics(ctx context.Context, kind DiagnosticKind, 
 		if collector, ok := pool.(interface{ GetGlobalDiagnostics() []*ast.Diagnostic }); ok {
 			globals = collector.GetGlobalDiagnostics()
 		}
+		b.markCheckerQueried()
 		c, release := pool.GetChecker(core.WithCheckerLifetime(ctx, core.CheckerLifetimeAPI), nil)
 		defer release()
 		if c != nil && !c.WasCanceled() {
@@ -72,11 +73,14 @@ func (b *compilerBackend) Diagnostics(ctx context.Context, kind DiagnosticKind, 
 	case SyntacticDiagnostics:
 		return b.raw.GetSyntacticDiagnostics(ctx, file)
 	case SemanticDiagnostics:
-		if file != nil && !b.ownsSourceFile(file) {
+		if (ctx != nil && ctx.Err() != nil) || (file != nil && !b.ownsSourceFile(file)) {
 			return nil
 		}
 		if unlock := b.isolatedDeclReadLock(); unlock != nil {
 			defer unlock()
+		}
+		if file != nil || len(b.raw.SourceFiles()) > 0 {
+			b.markCheckerQueried()
 		}
 		if file == nil {
 			// Clear request affinity before tsgo fans out per-file checker borrows
@@ -101,8 +105,20 @@ func (b *compilerBackend) Diagnostics(ctx context.Context, kind DiagnosticKind, 
 		// p.locks[idx], so pre-locking self-deadlocks), while external pools such
 		// as project.CheckerPool acquire an exclusive checker inside
 		// GetDeclarationDiagnostics.
-		if file != nil && (file.IsDeclarationFile || !b.ownsSourceFile(file)) {
+		if (ctx != nil && ctx.Err() != nil) || (file != nil && (file.IsDeclarationFile || !b.ownsSourceFile(file))) {
 			return nil
+		}
+		hasDeclTarget := file != nil
+		if !hasDeclTarget {
+			for _, sf := range b.raw.SourceFiles() {
+				if !sf.IsDeclarationFile {
+					hasDeclTarget = true
+					break
+				}
+			}
+		}
+		if hasDeclTarget {
+			b.markCheckerQueried()
 		}
 		if unlock := b.isolatedDeclWriteLock(); unlock != nil {
 			defer unlock()

@@ -15,12 +15,13 @@ import (
 // a request-local overlay and rebuilds the exact Program and target generation.
 // It never owns fix rounds or mutates disk.
 type cliGenerationProvider struct {
-	initial        func(context.Context) (loader.LoadResult, vfs.FS, error)
-	loads          func(context.Context) ([]loader.ProgramLoad, vfs.FS, error)
-	singleThreaded bool
-	typeCheckPaths map[string]string
-	rebuild        func(context.Context, linter.SourceSnapshot) (loader.LoadResult, vfs.FS, error)
-	generation     func(loader.LoadResult, vfs.FS) linter.Generation
+	initial         func(context.Context) (loader.LoadResult, vfs.FS, error)
+	loads           func(context.Context) ([]loader.ProgramLoad, vfs.FS, error)
+	singleThreaded  bool
+	elasticCheckers bool
+	typeCheckPaths  map[string]string
+	rebuild         func(context.Context, linter.SourceSnapshot) (loader.LoadResult, vfs.FS, error)
+	generation      func(loader.LoadResult, vfs.FS) linter.Generation
 }
 
 func (p *cliGenerationProvider) AcquireGeneration(
@@ -79,9 +80,12 @@ func (p *cliGenerationProvider) PlanGeneration(ctx context.Context, snapshot lin
 		}
 	}
 	if len(plan.Loads) == 0 {
-		plan.Loads = []linter.GenerationLoad{{Acquire: func(ctx context.Context) (linter.Generation, linter.ReleaseFunc, error) {
-			return p.AcquireGeneration(ctx, snapshot)
-		}}}
+		plan.Loads = []linter.GenerationLoad{{
+			ElasticCheckers: p.elasticCheckers && !p.singleThreaded,
+			Acquire: func(ctx context.Context) (linter.Generation, linter.ReleaseFunc, error) {
+				return p.AcquireGeneration(ctx, snapshot)
+			},
+		}}
 	}
 	return plan, nil
 }

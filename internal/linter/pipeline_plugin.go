@@ -87,6 +87,33 @@ func (t pluginTask) closeTypes() {
 	}
 }
 
+func (t pluginTask) ensureElasticPools(poolCount int) (int, []int) {
+	hasElastic := false
+	for _, lease := range t.types {
+		if lease != nil && len(lease.elasticIDs) > 0 {
+			hasElastic = true
+			break
+		}
+	}
+	if !hasElastic {
+		return 0, nil
+	}
+	var checkedPools []bool
+	var extraByPool []int
+	if poolCount > 0 {
+		checkedPools = make([]bool, poolCount)
+		extraByPool = make([]int, poolCount)
+	}
+	staticExtra := 0
+	for _, lease := range t.types {
+		staticExtra += lease.ensureElasticPools(checkedPools, extraByPool)
+	}
+	if staticExtra == 0 {
+		return 0, nil
+	}
+	return staticExtra, extraByPool
+}
+
 func (t pluginTask) shrinkCheckersAfterNative() int {
 	reclaimed := 0
 	for _, lease := range t.types {

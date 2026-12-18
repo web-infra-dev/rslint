@@ -12,9 +12,10 @@ import (
 // the pipeline-owned memory snapshot. The API does not own fix rounds or
 // mutate its base request VFS.
 type apiGenerationProvider struct {
-	initial func(context.Context) (linter.Generation, error)
-	loads   func(context.Context) ([]linter.GenerationLoad, error)
-	rebuild func(context.Context, linter.SourceSnapshot) (linter.Generation, error)
+	initial         func(context.Context) (linter.Generation, error)
+	loads           func(context.Context) ([]linter.GenerationLoad, error)
+	elasticCheckers bool
+	rebuild         func(context.Context, linter.SourceSnapshot) (linter.Generation, error)
 }
 
 func (p *apiGenerationProvider) AcquireGeneration(
@@ -65,9 +66,12 @@ func (p *apiGenerationProvider) PlanGeneration(ctx context.Context, snapshot lin
 		}
 	}
 	if len(plan.Loads) == 0 {
-		plan.Loads = []linter.GenerationLoad{{Acquire: func(ctx context.Context) (linter.Generation, linter.ReleaseFunc, error) {
-			return p.AcquireGeneration(ctx, snapshot)
-		}}}
+		plan.Loads = []linter.GenerationLoad{{
+			ElasticCheckers: p.elasticCheckers,
+			Acquire: func(ctx context.Context) (linter.Generation, linter.ReleaseFunc, error) {
+				return p.AcquireGeneration(ctx, snapshot)
+			},
+		}}
 	}
 	return plan, nil
 }

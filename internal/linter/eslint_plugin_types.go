@@ -109,11 +109,16 @@ var pluginTypeSessions = struct {
 // pluginTypeLease contains opaque registry identities, never detached compiler
 // pointers. Closing it cancels pending reads before releasing the producer.
 type pluginTypeLease struct {
-	once           sync.Once
-	ids            []string
-	syntaxIDs      []string
-	release        ReleaseFunc
-	onSyntaxClosed func()
+	once               sync.Once
+	ids                []string
+	programIndices     []int
+	elasticIDs         []string
+	elasticPoolIDs     []int
+	shrinkableFiltered bool
+	shrinkableIDs      []string
+	syntaxIDs          []string
+	release            ReleaseFunc
+	onSyntaxClosed     func()
 }
 
 func (l *pluginTypeLease) setSyntaxSessionHooks(onParse func(), onClose func()) {
@@ -175,12 +180,85 @@ func (l *pluginTypeLease) close() {
 	})
 }
 
+func (l *pluginTypeLease) setProgramPoolMeta(elasticByProgIdx []bool, poolIDByProgIdx []int, shrinkableByProgIdx []bool) {
+	if l == nil || len(l.ids) == 0 {
+		return
+	}
+	var elasticIDs []string
+	var elasticPoolIDs []int
+	shrinkableFiltered := len(shrinkableByProgIdx) > 0
+	var shrinkableIDs []string
+	for i, id := range l.ids {
+		if i < len(l.programIndices) {
+			progIdx := l.programIndices[i]
+			if progIdx >= 0 && progIdx < len(elasticByProgIdx) && elasticByProgIdx[progIdx] {
+				poolID := -1
+				if progIdx < len(poolIDByProgIdx) {
+					poolID = poolIDByProgIdx[progIdx]
+				}
+				elasticIDs = append(elasticIDs, id)
+				elasticPoolIDs = append(elasticPoolIDs, poolID)
+			}
+			if shrinkableFiltered && progIdx >= 0 && progIdx < len(shrinkableByProgIdx) && shrinkableByProgIdx[progIdx] {
+				shrinkableIDs = append(shrinkableIDs, id)
+			}
+		}
+	}
+	l.elasticIDs = elasticIDs
+	l.elasticPoolIDs = elasticPoolIDs
+	l.shrinkableFiltered = shrinkableFiltered
+	l.shrinkableIDs = shrinkableIDs
+}
+
+func (l *pluginTypeLease) ensureElasticPools(checkedPools []bool, extraByPool []int) int {
+	if l == nil || len(l.elasticIDs) == 0 {
+		return 0
+	}
+	staticExtra := 0
+	for i, id := range l.elasticIDs {
+		poolID := -1
+		if i < len(l.elasticPoolIDs) {
+			poolID = l.elasticPoolIDs[i]
+		}
+		if poolID >= 0 && poolID < len(checkedPools) {
+			if checkedPools[poolID] {
+				continue
+			}
+			checkedPools[poolID] = true
+		}
+		pluginTypeSessions.RLock()
+		entry := pluginTypeSessions.byID[id]
+		if entry != nil {
+			entry.mu.RLock()
+		}
+		pluginTypeSessions.RUnlock()
+		if entry == nil {
+			continue
+		}
+		session := entry.session
+		entry.mu.RUnlock()
+		if session != nil {
+			if extra := session.EnsureElasticProgramPool(); extra > 0 {
+				staticExtra += extra
+				if poolID >= 0 && poolID < len(extraByPool) {
+					extraByPool[poolID] = extra
+				}
+			}
+		}
+	}
+	return staticExtra
+}
+
 func (l *pluginTypeLease) shrinkCheckersAfterNative() int {
 	if l == nil || len(l.ids) == 0 {
 		return 0
 	}
+	targetIDs := l.ids
+	if l.shrinkableFiltered {
+		targetIDs = l.shrinkableIDs
+	}
 	reclaimed := 0
-	for _, id := range l.ids {
+	for _, id := range targetIDs {
 		pluginTypeSessions.RLock()
 		entry := pluginTypeSessions.byID[id]
 		if entry != nil {
@@ -212,7 +290,7 @@ func bindPluginTypeServices(ctx context.Context, plan *LintPlan, inputs []Eslint
 		}
 	}()
 	cursor := 0
-	for _, p := range plan.programs {
+	for progIdx, p := range plan.programs {
 		type matchedInput struct {
 			file  *ast.SourceFile
 			input *EslintPluginFileInput
@@ -309,6 +387,7 @@ func bindPluginTypeServices(ctx context.Context, plan *LintPlan, inputs []Eslint
 				lease.syntaxIDs = append(lease.syntaxIDs, id)
 			} else {
 				lease.ids = append(lease.ids, id)
+				lease.programIndices = append(lease.programIndices, progIdx)
 			}
 			return nil
 		}

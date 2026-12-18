@@ -756,6 +756,7 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 		return binding, reconciledTargets, nil
 	}
 	provider := &apiGenerationProvider{
+		elasticCheckers: !req.Fix,
 		initial: func(context.Context) (linter.Generation, error) {
 			if !req.Fix {
 				defer programSession.InvalidateSourceSnapshots()

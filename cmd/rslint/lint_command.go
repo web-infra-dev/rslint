@@ -558,6 +558,7 @@ func handleLintCommand(args lintArgs, ctx context.Context, dispatch linter.Eslin
 		generation: generationForBinding,
 	}
 	provider.singleThreaded = singleThreaded
+	provider.elasticCheckers = !fix && !singleThreaded && !typeCheck && !typeCheckOnly
 	// Fix validation needs one coherent source-identity boundary. Ordinary
 	// lint admits disjoint bindings independently, regardless of rule backend.
 	if !fix {

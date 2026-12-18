@@ -36,10 +36,11 @@ type derivedCache struct {
 	// noEmitDiags caches the first complete (non-canceled) NoEmitDiagnostics
 	// result for this immutable generation. *ast.Diagnostic references only
 	// source files and message data, never Program or Checker.
-	noEmitMu     sync.Mutex
-	noEmitReady  atomic.Bool
-	noEmitActive chan struct{}
-	noEmitDiags  []*ast.Diagnostic
+	noEmitMu       sync.Mutex
+	noEmitReady    atomic.Bool
+	noEmitActive   chan struct{}
+	noEmitDiags    []*ast.Diagnostic
+	checkerQueried atomic.Bool
 
 	projectKey ProjectKey
 }
@@ -88,6 +89,18 @@ func cacheForCompiler(raw *compiler.Program) *derivedCache {
 		compilerCaches.Delete(dead)
 	}, key)
 	return cache
+}
+
+func isCompilerCheckerQueried(raw *compiler.Program) bool {
+	if raw == nil {
+		return false
+	}
+	if stored, ok := compilerCaches.Load(weak.Make(raw)); ok {
+		if cache, ok := stored.(*derivedCache); ok {
+			return cache.checkerQueried.Load()
+		}
+	}
+	return false
 }
 
 // Cached returns immutable data derived from p, building it once per key even

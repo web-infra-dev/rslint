@@ -140,7 +140,7 @@ func runNativeObservation(ctx context.Context, work *nativeObservationWork) (nat
 	var finishOnce sync.Once
 	finish := func() { finishOnce.Do(finishDiagnostics) }
 	defer finish()
-	lintResult, typeDiagnostics := work.execution.run(consumer)
+	lintResult, typeDiagnostics := work.execution.runContext(ctx, consumer)
 	finish()
 
 	for _, group := range [][]rule.RuleDiagnostic{syntacticDiagnostics, diagnostics} {

@@ -2,6 +2,7 @@ package program
 
 import (
 	"context"
+	"reflect"
 	"slices"
 	"sync"
 	"weak"
@@ -107,6 +108,14 @@ type sourceBackend interface {
 	sourceFilePackageNames() []PackageNameEntry
 }
 
+// CheckerPoolID is an opaque comparable identity for a Program's underlying
+// checker pool. Distinct facades wrapping the same compiler/checker pool return
+// equal IDs. Callers must not retain CheckerPoolID values past preparation, as
+// they reference the underlying pool or compiler.
+type CheckerPoolID struct {
+	key any
+}
+
 // typeBackend is an optional private capability adapter. Its absence is not a
 // backend kind exposed to callers: the public facade simply cannot provide a
 // checker or program-wide type diagnostics for that source generation.
@@ -115,10 +124,16 @@ type typeBackend interface {
 	typeCheckerForFile(ctx context.Context, file *ast.SourceFile) (*checker.Checker, func())
 	typeCheckerForFileExclusive(ctx context.Context, file *ast.SourceFile) (*checker.Checker, func())
 	noEmitDiagnostics(ctx context.Context) []*ast.Diagnostic
+	checkerPoolIdentity() CheckerPoolID
 	hasReclaimableCheckerPool() bool
+	canRunElasticNativeLint() bool
+	hasRetainedPrimaryChecker() bool
+	populatedCheckerCount() int
 	configuredCheckerCount() int
 	configureReclaimableTargets(targetCount int, targetPaths []string)
+	ensureElasticCheckerPool() int
 	shrinkCheckersAfterNative(anchor *ast.SourceFile)
+	runElasticNativeLint(ctx context.Context, files []*ast.SourceFile, opts ElasticNativeLintOptions, newWorker func() func(fileIndex int, chk *checker.Checker)) bool
 }
 
 type compilerBackend struct {
@@ -476,6 +491,45 @@ func (p *Program) HasReclaimableCheckerPool() bool {
 	return p.IsValid() && p.types != nil && p.types.hasReclaimableCheckerPool()
 }
 
+// CanRunElasticNativeLint reports whether p owns a reclaimable checker pool
+// eligible for RunElasticNativeLint (either uninitialized or previously
+// initialized exclusively by RunElasticNativeLint, and not pinned to explicit
+// compilerOptions.Checkers or SingleThreaded).
+func (p *Program) CanRunElasticNativeLint() bool {
+	return p.IsValid() && p.types != nil && p.types.canRunElasticNativeLint()
+}
+
+// CheckerPoolIdentity returns a comparable identity for p's underlying checker
+// pool. Distinct facades wrapping the same compiler/checker pool return equal
+// identities; source-only or invalid Programs return a facade-unique identity.
+// Callers must not retain the returned value past preparation.
+func (p *Program) CheckerPoolIdentity() CheckerPoolID {
+	if p.IsValid() && p.types != nil {
+		return p.types.checkerPoolIdentity()
+	}
+	return CheckerPoolID{key: p}
+}
+
+// HasRetainedPrimaryChecker reports whether p owns an elastic-only checker pool
+// whose primary slot already holds a populated checker instance that will
+// remain resident alongside fresh partition checkers during RunElasticNativeLint.
+func (p *Program) HasRetainedPrimaryChecker() bool {
+	return p.IsValid() && p.types != nil && p.types.hasRetainedPrimaryChecker()
+}
+
+// PopulatedCheckerCount returns the number of checker instances currently
+// populated in p's checker pool without eagerly initializing any new checkers.
+// For reclaimable checker pools this count is exact. For opaque non-reclaimable
+// pools whose internal slots are unexported, it returns the clamped configured
+// pool size once any checker-acquiring query has gone through Program and 0
+// before then.
+func (p *Program) PopulatedCheckerCount() int {
+	if !p.IsValid() || p.types == nil {
+		return 0
+	}
+	return p.types.populatedCheckerCount()
+}
+
 // ConfigureReclaimableTargets updates the planned checker count and target
 // partition paths of an uninitialized reclaimable checker pool once exact
 // project-to-target bindings have been resolved.
@@ -494,6 +548,17 @@ func (p *Program) ConfiguredCheckerCount() int {
 	return p.types.configuredCheckerCount()
 }
 
+// EnsureElasticCheckerPool initializes an uninitialized reclaimable checker
+// pool as a single-slot elastic-only pool without eagerly instantiating any
+// checker. Returns the number of extra static checker slots (len(slots)-1) if
+// the pool was already initialized statically, or 0 otherwise.
+func (p *Program) EnsureElasticCheckerPool() int {
+	if !p.IsValid() || p.types == nil {
+		return 0
+	}
+	return p.types.ensureElasticCheckerPool()
+}
+
 // ShrinkCheckersAfterNative retains only anchor's checker when p uses a
 // reclaimable one-shot checker pool, releasing extra checker instances for GC
 // before single-anchor plugin type-service sessions execute.
@@ -501,6 +566,27 @@ func (p *Program) ShrinkCheckersAfterNative(anchor *ast.SourceFile) {
 	if p.IsValid() && p.types != nil {
 		p.types.shrinkCheckersAfterNative(anchor)
 	}
+}
+
+// RunElasticNativeLint runs native lint over files using deterministic fixed
+// partitions, spawning ephemeral helper checkers on demand while CPU and memory
+// headroom permit. Pools initialized exclusively by RunElasticNativeLint remain
+// eligible across repeated observations on the same Program. Returns false
+// without invoking callbacks when p cannot use elastic mode (for example when
+// its checker pool was statically initialized by --type-check or GetChecker
+// before any elastic run) or when ctx is already canceled on entry (callers
+// passing a cancelable context should check ctx.Err() before falling back to
+// static sharding).
+func (p *Program) RunElasticNativeLint(
+	ctx context.Context,
+	files []*ast.SourceFile,
+	opts ElasticNativeLintOptions,
+	newWorker func() func(fileIndex int, chk *checker.Checker),
+) bool {
+	if !p.IsValid() || p.types == nil {
+		return false
+	}
+	return p.types.runElasticNativeLint(ctx, files, opts, newWorker)
 }
 
 // NoEmitDiagnostics returns program-wide type diagnostics when this source
@@ -953,22 +1039,74 @@ func (b *compilerBackend) withIsolatedDeclReadLock(
 	})
 }
 
+func (b *compilerBackend) markCheckerQueried() {
+	if _, ok := b.raw.GetCheckerPool().(*reclaimableCheckerPool); ok {
+		return
+	}
+	b.cache.checkerQueried.Store(true)
+	if shared := cacheForCompiler(b.raw); shared != b.cache {
+		shared.checkerQueried.Store(true)
+	}
+}
+
 func (b *compilerBackend) typeCheckerForFile(ctx context.Context, file *ast.SourceFile) (*checker.Checker, func()) {
+	if ctx == nil || ctx.Err() == nil {
+		b.markCheckerQueried()
+	}
 	return b.withIsolatedDeclReadLock(func() (*checker.Checker, func()) {
-		return b.raw.GetTypeCheckerForFile(ctx, file)
+		c, release := b.raw.GetTypeCheckerForFile(ctx, file)
+		if c != nil {
+			b.markCheckerQueried()
+		}
+		return c, release
 	})
 }
 func (b *compilerBackend) typeCheckerForFileExclusive(ctx context.Context, file *ast.SourceFile) (*checker.Checker, func()) {
+	if ctx == nil || ctx.Err() == nil {
+		b.markCheckerQueried()
+	}
 	return b.withIsolatedDeclReadLock(func() (*checker.Checker, func()) {
-		return b.raw.GetTypeCheckerForFileExclusive(ctx, file)
+		c, release := b.raw.GetTypeCheckerForFileExclusive(ctx, file)
+		if c != nil {
+			b.markCheckerQueried()
+		}
+		return c, release
 	})
 }
 func (b *compilerBackend) noEmitDiagnostics(ctx context.Context) []*ast.Diagnostic {
 	return collectNoEmitDiagnostics(ctx, b)
 }
+func (b *compilerBackend) checkerPoolIdentity() CheckerPoolID {
+	if pool := b.raw.GetCheckerPool(); pool != nil {
+		if rp, ok := pool.(*reclaimableCheckerPool); ok {
+			return CheckerPoolID{key: rp}
+		}
+		if t := reflect.TypeOf(pool); t != nil && t.Kind() == reflect.Pointer && t.Elem().Size() > 0 && !reflect.ValueOf(pool).IsNil() {
+			return CheckerPoolID{key: pool}
+		}
+	}
+	return CheckerPoolID{key: b.raw}
+}
 func (b *compilerBackend) hasReclaimableCheckerPool() bool {
 	_, ok := b.raw.GetCheckerPool().(*reclaimableCheckerPool)
 	return ok
+}
+func (b *compilerBackend) canRunElasticNativeLint() bool {
+	pool, ok := b.raw.GetCheckerPool().(*reclaimableCheckerPool)
+	return ok && pool.canRunElasticNativeLint()
+}
+func (b *compilerBackend) hasRetainedPrimaryChecker() bool {
+	pool, ok := b.raw.GetCheckerPool().(*reclaimableCheckerPool)
+	return ok && pool.hasRetainedPrimaryChecker()
+}
+func (b *compilerBackend) populatedCheckerCount() int {
+	if pool, ok := b.raw.GetCheckerPool().(*reclaimableCheckerPool); ok {
+		return pool.populatedCheckerCount()
+	}
+	if !b.cache.checkerQueried.Load() && !isCompilerCheckerQueried(b.raw) {
+		return 0
+	}
+	return b.configuredCheckerCount()
 }
 func (b *compilerBackend) configureReclaimableTargets(targetCount int, targetPaths []string) {
 	if pool, ok := b.raw.GetCheckerPool().(*reclaimableCheckerPool); ok {
@@ -979,18 +1117,36 @@ func (b *compilerBackend) configuredCheckerCount() int {
 	if pool, ok := b.raw.GetCheckerPool().(*reclaimableCheckerPool); ok {
 		return pool.CheckerCount()
 	}
+	checkerCount := defaultMaxCheckers
 	if b.raw.SingleThreaded() {
-		return 1
+		checkerCount = 1
+	} else if configured := b.raw.Options().Checkers; configured != nil {
+		checkerCount = *configured
 	}
-	if configured := b.raw.Options().Checkers; configured != nil {
-		return max(1, *configured)
+	return max(1, min(checkerCount, len(b.raw.SourceFiles()), maxExplicitCheckers))
+}
+func (b *compilerBackend) ensureElasticCheckerPool() int {
+	if pool, ok := b.raw.GetCheckerPool().(*reclaimableCheckerPool); ok {
+		return pool.EnsureElasticPool()
 	}
-	return defaultMaxCheckers
+	return 0
 }
 func (b *compilerBackend) shrinkCheckersAfterNative(anchor *ast.SourceFile) {
 	if pool, ok := b.raw.GetCheckerPool().(*reclaimableCheckerPool); ok {
 		pool.ShrinkToAnchor(anchor)
 	}
+}
+func (b *compilerBackend) runElasticNativeLint(
+	ctx context.Context,
+	files []*ast.SourceFile,
+	opts ElasticNativeLintOptions,
+	newWorker func() func(fileIndex int, chk *checker.Checker),
+) bool {
+	pool, ok := b.raw.GetCheckerPool().(*reclaimableCheckerPool)
+	if !ok {
+		return false
+	}
+	return pool.runElasticNativeLint(ctx, files, opts, b.isolatedDeclReadLock, newWorker)
 }
 
 func (s *parsedBackend) sourceFiles() []*ast.SourceFile { return s.files }
