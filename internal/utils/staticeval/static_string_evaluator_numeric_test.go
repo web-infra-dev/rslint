@@ -179,6 +179,11 @@ const closedArrayFindNaN = [NaN].find(Number.isNaN);
 const closedPlainObjMethod = { toFixed: Number }.toFixed("bad");
 const closedBuiltinRef = Math.sin;
 const closedProtoRef = Array.prototype.slice;
+const closedNumberNormNaN = Number["NaN".normalize()];
+const closedNumberAliasNaN = numAlias.NaN;
+const closedNumberAliasNormNaN = numAlias["NaN".normalize()];
+const closedNumberAliasMax = numAlias.MAX_VALUE;
+const dynamicNumberLookup = Number[dynamicStr];
 const closedPrefixConcat = "ts=" + dateParseSpaceEnd;
 const throwingUnaryBigInt = +1n;
 const throwingBinaryBigInt = 1n + 1;
@@ -360,6 +365,11 @@ const strTrimStartNaN = Number("  bad ".trimStart());
 		{"closedPlainObjMethod", true},
 		{"closedBuiltinRef", false},
 		{"closedProtoRef", false},
+		{"closedNumberNormNaN", true},
+		{"closedNumberAliasNaN", true},
+		{"closedNumberAliasNormNaN", true},
+		{"closedNumberAliasMax", false},
+		{"dynamicNumberLookup", false},
 		{"closedPrefixConcat", false},
 		{"throwingUnaryBigInt", false},
 		{"throwingBinaryBigInt", false},
@@ -379,6 +389,63 @@ const strTrimStartNaN = Number("  bad ".trimStart());
 		t.Run("MayBeStaticNaN/"+tc.name, func(t *testing.T) {
 			if got := evaluator.MayBeStaticNaN(findVariableInitializer(t, source, tc.name)); got != tc.want {
 				t.Fatalf("MayBeStaticNaN(%s) = %v, want %v", tc.name, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestMayBeStaticNaNSharedBranchDAG(t *testing.T) {
+	buildDAG := func(levels int, leafB string) string {
+		var sb strings.Builder
+		sb.WriteString("const flag = Array.isArray([]);\n")
+		fmt.Fprintf(&sb, "const a0 = 1, b0 = %s;\n", leafB)
+		for i := 1; i <= levels; i++ {
+			p := i - 1
+			fmt.Fprintf(&sb, "const a%d = flag ? a%d : b%d;\n", i, p, p)
+			if i < levels {
+				fmt.Fprintf(&sb, "const b%d = flag ? b%d : a%d;\n", i, p, p)
+			}
+		}
+		return sb.String()
+	}
+
+	rootDir := fixtures.GetRootDir()
+	for _, tc := range []struct {
+		name          string
+		levels        int
+		leafB         string
+		want          bool
+		wantExhausted bool
+		maxSteps      int
+	}{
+		{name: "14-level non-NaN DAG stays linear", levels: 14, leafB: "2", want: false, wantExhausted: false, maxSteps: 90},
+		{name: "20-level non-NaN DAG stays linear", levels: 20, leafB: "2", want: false, wantExhausted: false, maxSteps: 130},
+		{name: "20-level NaN DAG detects NaN", levels: 20, leafB: "NaN", want: true, wantExhausted: false, maxSteps: 130},
+		{name: "160-level DAG hits step budget and fails closed", levels: 160, leafB: "2", want: true, wantExhausted: true, maxSteps: maxStaticNaNWalkSteps},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			code := buildDAG(tc.levels, tc.leafB)
+			filePath := tspath.ResolvePath(rootDir.Dir, "dag.ts")
+			fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{filePath: code})
+			program, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", hostfs.CreateCompilerHost(rootDir.Dir, fs))
+			assert.NilError(t, err, "couldn't create program")
+			source := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath))
+			assert.Assert(t, source != nil)
+			typeChecker, done := program.GetTypeChecker(t.Context())
+			defer done()
+
+			evaluator := NewStaticStringEvaluatorWithSourceFile(typeChecker, source)
+			target := findVariableInitializer(t, source, fmt.Sprintf("a%d", tc.levels))
+			var state staticNaNWalkState
+			got := evaluator.mayBeStaticNaN(target, true, &state)
+			if got != tc.want {
+				t.Fatalf("mayBeStaticNaN(a%d) = %v, want %v", tc.levels, got, tc.want)
+			}
+			if state.nanExhausted != tc.wantExhausted {
+				t.Fatalf("nanExhausted = %v, want %v (nanSteps=%d)", state.nanExhausted, tc.wantExhausted, state.nanSteps)
+			}
+			if state.nanSteps > tc.maxSteps {
+				t.Fatalf("nanSteps = %d, exceeded max %d", state.nanSteps, tc.maxSteps)
 			}
 		})
 	}

@@ -8,95 +8,115 @@ import (
 
 const maxStaticNaNWalkSteps = 256
 
-// staticBuiltinNames matches the global built-ins recognized by static value
-// evaluation in ECMAScript linters.
-var staticBuiltinNames = map[string]bool{
-	"Array": true, "ArrayBuffer": true, "BigInt": true, "BigInt64Array": true,
-	"BigUint64Array": true, "Boolean": true, "DataView": true, "Date": true,
-	"decodeURI": true, "decodeURIComponent": true, "encodeURI": true,
-	"encodeURIComponent": true, "escape": true, "Float32Array": true,
-	"Float64Array": true, "Function": true, "Infinity": true, "Int16Array": true,
-	"Int32Array": true, "Int8Array": true, "isFinite": true, "isNaN": true,
-	"isPrototypeOf": true, "JSON": true, "Map": true, "Math": true, "NaN": true,
-	"Number": true, "Object": true, "parseFloat": true, "parseInt": true,
-	"Promise": true, "Proxy": true, "Reflect": true, "RegExp": true, "Set": true,
-	"String": true, "Symbol": true, "Uint16Array": true, "Uint32Array": true,
-	"Uint8Array": true, "Uint8ClampedArray": true, "undefined": true,
-	"unescape": true, "WeakMap": true, "WeakSet": true,
-}
+// Global built-ins and callable static/prototype members recognized by
+// ECMAScript static value evaluation.
+var (
+	staticBuiltinNames = map[string]bool{
+		"Array": true, "ArrayBuffer": true, "BigInt": true, "BigInt64Array": true,
+		"BigUint64Array": true, "Boolean": true, "DataView": true, "Date": true,
+		"decodeURI": true, "decodeURIComponent": true, "encodeURI": true,
+		"encodeURIComponent": true, "escape": true, "Float32Array": true,
+		"Float64Array": true, "Function": true, "Infinity": true, "Int16Array": true,
+		"Int32Array": true, "Int8Array": true, "isFinite": true, "isNaN": true,
+		"isPrototypeOf": true, "JSON": true, "Map": true, "Math": true, "NaN": true,
+		"Number": true, "Object": true, "parseFloat": true, "parseInt": true,
+		"Promise": true, "Proxy": true, "Reflect": true, "RegExp": true, "Set": true,
+		"String": true, "Symbol": true, "Uint16Array": true, "Uint32Array": true,
+		"Uint8Array": true, "Uint8ClampedArray": true, "undefined": true,
+		"unescape": true, "WeakMap": true, "WeakSet": true,
+	}
 
-var staticDirectCallNames = map[string]bool{
-	"BigInt": true, "Boolean": true, "Date": true, "decodeURI": true,
-	"decodeURIComponent": true, "encodeURI": true, "encodeURIComponent": true,
-	"escape": true, "isFinite": true, "isNaN": true, "isPrototypeOf": true,
-	"Map": true, "Number": true, "Object": true, "parseFloat": true,
-	"parseInt": true, "RegExp": true, "Set": true, "String": true, "unescape": true,
-}
+	staticDirectCallNames = map[string]bool{
+		"BigInt": true, "Boolean": true, "Date": true, "decodeURI": true,
+		"decodeURIComponent": true, "encodeURI": true, "encodeURIComponent": true,
+		"escape": true, "isFinite": true, "isNaN": true, "isPrototypeOf": true,
+		"Map": true, "Number": true, "Object": true, "parseFloat": true,
+		"parseInt": true, "RegExp": true, "Set": true, "String": true, "unescape": true,
+	}
 
-var staticNewAllowedNames = map[string]bool{
-	"Boolean": true, "Date": true, "Map": true, "Number": true,
-	"Object": true, "RegExp": true, "Set": true, "String": true,
-}
+	staticNewAllowedNames = map[string]bool{
+		"Boolean": true, "Date": true, "Map": true, "Number": true,
+		"Object": true, "RegExp": true, "Set": true, "String": true,
+	}
 
-var staticNonNaNDirectCallNames = map[string]bool{
-	"BigInt": true, "Boolean": true, "Date": true, "decodeURI": true,
-	"decodeURIComponent": true, "encodeURI": true, "encodeURIComponent": true,
-	"escape": true, "isFinite": true, "isNaN": true, "isPrototypeOf": true,
-	"Map": true, "Object": true, "RegExp": true, "Set": true, "String": true,
-	"Symbol": true, "unescape": true,
-}
+	staticAllowedStaticMethods = map[string]map[string]bool{
+		"Array":  {"isArray": true, "of": true},
+		"Date":   {"parse": true},
+		"Number": {"isFinite": true, "isNaN": true, "parseFloat": true, "parseInt": true},
+		"Object": {
+			"entries": true, "freeze": true, "is": true, "isExtensible": true,
+			"isFrozen": true, "isSealed": true, "keys": true,
+			"preventExtensions": true, "seal": true, "values": true,
+		},
+		"String": {"fromCharCode": true, "fromCodePoint": true, "raw": true},
+		"Symbol": {"for": true, "keyFor": true},
+	}
 
-var staticAllowedStaticMethods = map[string]map[string]bool{
-	"Array":  {"isArray": true, "of": true},
-	"Date":   {"parse": true},
-	"Number": {"isFinite": true, "isNaN": true, "parseFloat": true, "parseInt": true},
-	"Object": {
-		"entries": true, "freeze": true, "is": true, "isExtensible": true,
-		"isFrozen": true, "isSealed": true, "keys": true,
-		"preventExtensions": true, "seal": true, "values": true,
-	},
-	"String": {"fromCharCode": true, "fromCodePoint": true, "raw": true},
-	"Symbol": {"for": true, "keyFor": true},
-}
+	staticAllowedPrototypeMethods = map[string]bool{
+		// Array.prototype
+		"at": true, "concat": true, "entries": true, "every": true, "filter": true,
+		"find": true, "findIndex": true, "flat": true, "includes": true,
+		"indexOf": true, "join": true, "keys": true, "lastIndexOf": true,
+		"slice": true, "some": true, "toString": true, "values": true,
+		// Map.prototype & Set.prototype
+		"get": true, "has": true,
+		// Number.prototype
+		"toExponential": true, "toFixed": true, "toPrecision": true,
+		// Object.prototype
+		"isPrototypeOf": true,
+		// String.prototype
+		"charAt": true, "charCodeAt": true, "codePointAt": true, "endsWith": true,
+		"normalize": true, "padEnd": true, "padStart": true, "startsWith": true,
+		"substr": true, "substring": true, "toLowerCase": true, "toUpperCase": true,
+		"trim": true, "trimEnd": true, "trimLeft": true, "trimRight": true,
+		"trimStart": true,
+	}
 
-var staticAllowedPrototypeMethods = map[string]bool{
-	// Array.prototype
-	"at": true, "concat": true, "entries": true, "every": true, "filter": true,
-	"find": true, "findIndex": true, "flat": true, "includes": true,
-	"indexOf": true, "join": true, "keys": true, "lastIndexOf": true,
-	"slice": true, "some": true, "toString": true, "values": true,
-	// Map.prototype & Set.prototype
-	"get": true, "has": true,
-	// Number.prototype
-	"toExponential": true, "toFixed": true, "toPrecision": true,
-	// Object.prototype
-	"isPrototypeOf": true,
-	// String.prototype
-	"charAt": true, "charCodeAt": true, "codePointAt": true, "endsWith": true,
-	"normalize": true, "padEnd": true, "padStart": true, "startsWith": true,
-	"substr": true, "substring": true, "toLowerCase": true, "toUpperCase": true,
-	"trim": true, "trimEnd": true, "trimLeft": true, "trimRight": true,
-	"trimStart": true,
-}
-
-var staticNonNaNPrototypeMethods = map[string]bool{
-	"concat": true, "endsWith": true, "entries": true, "every": true,
-	"filter": true, "findIndex": true, "flat": true, "has": true,
-	"includes": true, "indexOf": true, "isPrototypeOf": true, "join": true,
-	"keys": true, "lastIndexOf": true, "normalize": true, "padEnd": true,
-	"padStart": true, "slice": true, "some": true, "startsWith": true,
-	"substr": true, "substring": true, "toExponential": true, "toFixed": true,
-	"toLowerCase": true, "toPrecision": true, "toString": true, "toUpperCase": true,
-	"trim": true, "trimEnd": true, "trimLeft": true, "trimRight": true,
-	"trimStart": true, "values": true, "charAt": true,
-}
+	// Prototype methods in staticAllowedPrototypeMethods that can return NaN.
+	staticMayReturnNaNPrototypeMethods = map[string]bool{
+		"at": true, "charCodeAt": true, "codePointAt": true, "find": true, "get": true,
+	}
+)
 
 type staticNaNWalkState struct {
-	seen       map[*ast.Symbol]bool
-	closedMemo map[*ast.Node]bool
-	steps      int
-	exhausted  bool
-	hitCycle   bool
+	seen            map[*ast.Symbol]bool
+	evalCache       map[*ast.Node]staticEvalResult
+	nanMemo         map[*ast.Node]bool
+	closedMemo      map[*ast.Node]bool
+	nanSteps        int
+	closedSteps     int
+	nanExhausted    bool
+	closedExhausted bool
+	nanHitCycle     bool
+	closedHitCycle  bool
+}
+
+func (state *staticNaNWalkState) evalCached(staticEvaluator *StaticStringEvaluator, node *ast.Node) staticEvalResult {
+	expr := utils.SkipAssertionsAndParens(node)
+	if expr == nil {
+		return staticEvalResult{}
+	}
+	if cached, ok := state.evalCache[expr]; ok {
+		return cached
+	}
+	value, ok := staticEvaluator.EvalValue(expr)
+	res := staticEvalResult{value: value, ok: ok}
+	if state.evalCache == nil {
+		state.evalCache = make(map[*ast.Node]staticEvalResult, 8)
+	}
+	state.evalCache[expr] = res
+	return res
+}
+
+func (state *staticNaNWalkState) enterSymbol(symbol *ast.Symbol) bool {
+	if state.seen[symbol] {
+		return false
+	}
+	if state.seen == nil {
+		state.seen = make(map[*ast.Symbol]bool, 4)
+	}
+	state.seen[symbol] = true
+	return true
 }
 
 // MayBeStaticNaN reports whether node statically evaluates to NaN, or is a
@@ -119,16 +139,36 @@ func isStaticNaNValue(value any) bool {
 	return isNum && number.IsNaN()
 }
 
-func (staticEvaluator *StaticStringEvaluator) mayBeStaticNaN(node *ast.Node, isRoot bool, state *staticNaNWalkState) bool {
+func (staticEvaluator *StaticStringEvaluator) mayBeStaticNaN(node *ast.Node, isRoot bool, state *staticNaNWalkState) (mayBeNaN bool) {
 	expr := utils.SkipAssertionsAndParens(node)
 	if expr == nil {
 		return false
 	}
+	if cached, ok := state.nanMemo[expr]; ok {
+		return cached
+	}
 	if !isRoot {
-		if value, ok := staticEvaluator.EvalValue(expr); ok {
-			return isStaticNaNValue(value)
+		if res := state.evalCached(staticEvaluator, expr); res.ok {
+			return isStaticNaNValue(res.value)
 		}
 	}
+	if state.nanSteps >= maxStaticNaNWalkSteps {
+		state.nanExhausted = true
+		return true
+	}
+	state.nanSteps++
+	prevCycle := state.nanHitCycle
+	state.nanHitCycle = false
+	defer func() {
+		if !state.nanHitCycle && !state.nanExhausted {
+			if state.nanMemo == nil {
+				state.nanMemo = make(map[*ast.Node]bool, 8)
+			}
+			state.nanMemo[expr] = mayBeNaN
+		}
+		state.nanHitCycle = state.nanHitCycle || prevCycle
+	}()
+
 	switch expr.Kind {
 	case ast.KindNumericLiteral, ast.KindStringLiteral, ast.KindNoSubstitutionTemplateLiteral,
 		ast.KindTemplateExpression, ast.KindBigIntLiteral, ast.KindTrueKeyword,
@@ -143,20 +183,13 @@ func (staticEvaluator *StaticStringEvaluator) mayBeStaticNaN(node *ast.Node, isR
 			return false
 		}
 		initializer, symbol, ok := staticEvaluator.resolveIdentifierInitializer(expr)
-		if !ok {
+		if !ok || (isAggregateLiteral(initializer) && staticEvaluator.hasPropertyMutation(symbol)) {
 			return false
 		}
-		if isAggregateLiteral(initializer) && staticEvaluator.hasPropertyMutation(symbol) {
+		if !state.enterSymbol(symbol) {
+			state.nanHitCycle = true
 			return false
 		}
-		if state.seen[symbol] {
-			state.hitCycle = true
-			return false
-		}
-		if state.seen == nil {
-			state.seen = make(map[*ast.Symbol]bool, 4)
-		}
-		state.seen[symbol] = true
 		defer delete(state.seen, symbol)
 		return staticEvaluator.mayBeStaticNaN(initializer, false, state)
 	case ast.KindPrefixUnaryExpression:
@@ -165,12 +198,9 @@ func (staticEvaluator *StaticStringEvaluator) mayBeStaticNaN(node *ast.Node, isR
 			return false
 		}
 		switch unary.Operator {
-		case ast.KindTildeToken, ast.KindExclamationToken:
-			return false
 		case ast.KindPlusToken, ast.KindMinusToken:
-			// If the operand folded concretely yet unary +/- failed, the operation
-			// throws in JavaScript (e.g. `+1n`, `+Symbol.iterator`) and never yields NaN.
-			if _, ok := staticEvaluator.EvalValue(unary.Operand); ok {
+			// Concrete operand + failed fold means JS throws (e.g. `+1n`, `+Symbol.iterator`).
+			if state.evalCached(staticEvaluator, unary.Operand).ok {
 				return false
 			}
 			return staticEvaluator.isClosedStaticExpr(unary.Operand, state)
@@ -187,8 +217,7 @@ func (staticEvaluator *StaticStringEvaluator) mayBeStaticNaN(node *ast.Node, isR
 		if ast.IsPropertyAccessExpression(expr) && expr.Name().Kind == ast.KindPrivateIdentifier {
 			return false
 		}
-		obj := utils.AccessExpressionObject(expr)
-		if staticEvaluator.isNonNaNPropertyBase(obj) {
+		if staticEvaluator.isNonNaNPropertyAccess(expr, state) {
 			return false
 		}
 		return staticEvaluator.isClosedStaticExpr(expr, state)
@@ -205,8 +234,8 @@ func (staticEvaluator *StaticStringEvaluator) mayBeStaticNaNBinary(binary *ast.B
 	case ast.KindCommaToken, ast.KindEqualsToken:
 		return staticEvaluator.mayBeStaticNaN(binary.Right, false, state)
 	case ast.KindBarBarToken:
-		if leftVal, ok := staticEvaluator.EvalValue(binary.Left); ok {
-			if truthy, ok := staticValueTruthy(leftVal); ok {
+		if left := state.evalCached(staticEvaluator, binary.Left); left.ok {
+			if truthy, ok := staticValueTruthy(left.value); ok {
 				if truthy {
 					return false
 				}
@@ -217,10 +246,10 @@ func (staticEvaluator *StaticStringEvaluator) mayBeStaticNaNBinary(binary *ast.B
 		return staticEvaluator.isClosedStaticExpr(binary.Left, state) &&
 			staticEvaluator.mayBeStaticNaN(binary.Right, false, state)
 	case ast.KindAmpersandAmpersandToken:
-		if leftVal, ok := staticEvaluator.EvalValue(binary.Left); ok {
-			if truthy, ok := staticValueTruthy(leftVal); ok {
+		if left := state.evalCached(staticEvaluator, binary.Left); left.ok {
+			if truthy, ok := staticValueTruthy(left.value); ok {
 				if !truthy {
-					return isStaticNaNValue(leftVal)
+					return isStaticNaNValue(left.value)
 				}
 				return staticEvaluator.mayBeStaticNaN(binary.Right, false, state)
 			}
@@ -231,46 +260,31 @@ func (staticEvaluator *StaticStringEvaluator) mayBeStaticNaNBinary(binary *ast.B
 		return staticEvaluator.mayBeStaticNaN(binary.Left, false, state) ||
 			staticEvaluator.mayBeStaticNaN(binary.Right, false, state)
 	case ast.KindQuestionQuestionToken:
-		if leftVal, ok := staticEvaluator.EvalValue(binary.Left); ok {
-			if staticValueNullish(leftVal) {
+		if left := state.evalCached(staticEvaluator, binary.Left); left.ok {
+			if staticValueNullish(left.value) {
 				return staticEvaluator.mayBeStaticNaN(binary.Right, false, state)
 			}
-			return isStaticNaNValue(leftVal)
+			return isStaticNaNValue(left.value)
 		}
 		if !staticEvaluator.isClosedStaticExpr(binary.Left, state) {
 			return false
 		}
 		return staticEvaluator.mayBeStaticNaN(binary.Left, false, state) ||
 			staticEvaluator.mayBeStaticNaN(binary.Right, false, state)
-	case ast.KindBarToken, ast.KindAmpersandToken, ast.KindCaretToken,
-		ast.KindLessThanLessThanToken, ast.KindGreaterThanGreaterThanToken,
-		ast.KindGreaterThanGreaterThanGreaterThanToken,
-		ast.KindEqualsEqualsToken, ast.KindExclamationEqualsToken,
-		ast.KindEqualsEqualsEqualsToken, ast.KindExclamationEqualsEqualsToken,
-		ast.KindLessThanToken, ast.KindLessThanEqualsToken,
-		ast.KindGreaterThanToken, ast.KindGreaterThanEqualsToken,
-		ast.KindInKeyword, ast.KindInstanceOfKeyword:
-		return false
 	case ast.KindPlusToken:
-		if staticEvaluator.isProvablyStringExpr(binary.Left) || staticEvaluator.isProvablyStringExpr(binary.Right) {
+		if staticEvaluator.isProvablyStringExpr(binary.Left, state) || staticEvaluator.isProvablyStringExpr(binary.Right, state) {
 			return false
 		}
-		if _, leftOK := staticEvaluator.EvalValue(binary.Left); leftOK {
-			if _, rightOK := staticEvaluator.EvalValue(binary.Right); rightOK {
-				return false
-			}
+		if state.evalCached(staticEvaluator, binary.Left).ok && state.evalCached(staticEvaluator, binary.Right).ok {
+			return false
 		}
 		return staticEvaluator.isClosedStaticExpr(binary.Left, state) &&
 			staticEvaluator.isClosedStaticExpr(binary.Right, state)
 	case ast.KindMinusToken, ast.KindAsteriskToken, ast.KindSlashToken,
 		ast.KindPercentToken, ast.KindAsteriskAsteriskToken:
-		// If both operands folded concretely yet binary arithmetic failed, the
-		// operation throws in JavaScript (e.g. `1n + 1`, `1n / 0n`, `Symbol + 1`)
-		// or overflows BigInt bounds, and never yields NaN.
-		if _, leftOK := staticEvaluator.EvalValue(binary.Left); leftOK {
-			if _, rightOK := staticEvaluator.EvalValue(binary.Right); rightOK {
-				return false
-			}
+		// Both operands concrete + failed fold means JS throws (e.g. `1n + 1`, `1n / 0n`).
+		if state.evalCached(staticEvaluator, binary.Left).ok && state.evalCached(staticEvaluator, binary.Right).ok {
+			return false
 		}
 		return staticEvaluator.isClosedStaticExpr(binary.Left, state) &&
 			staticEvaluator.isClosedStaticExpr(binary.Right, state)
@@ -283,8 +297,8 @@ func (staticEvaluator *StaticStringEvaluator) mayBeStaticNaNConditional(cond *as
 	if cond == nil {
 		return false
 	}
-	if condVal, ok := staticEvaluator.EvalValue(cond.Condition); ok {
-		if truthy, ok := staticValueTruthy(condVal); ok {
+	if condRes := state.evalCached(staticEvaluator, cond.Condition); condRes.ok {
+		if truthy, ok := staticValueTruthy(condRes.value); ok {
 			if truthy {
 				return staticEvaluator.mayBeStaticNaN(cond.WhenTrue, false, state)
 			}
@@ -340,9 +354,8 @@ func (staticEvaluator *StaticStringEvaluator) mayBeStaticNaNCall(node *ast.Node,
 	if staticEvaluator.isNonNaNBuiltinCall(callee, state) {
 		return false
 	}
-	// If a modeled numeric built-in failed despite all arguments folding concretely,
-	// the call throws in JavaScript (e.g. `Number(Symbol.iterator)`, `Math.floor(1n)`).
-	if staticEvaluator.isModeledNumericBuiltinCallee(callee) {
+	// Modeled numeric built-in + concrete arguments + failed fold means JS throws.
+	if staticEvaluator.isModeledNumericBuiltinCallee(callee, state) {
 		if _, ok := staticEvaluator.evalCallArguments(node); ok {
 			return false
 		}
@@ -350,15 +363,12 @@ func (staticEvaluator *StaticStringEvaluator) mayBeStaticNaNCall(node *ast.Node,
 	return staticEvaluator.isClosedStaticExpr(node, state)
 }
 
-func (staticEvaluator *StaticStringEvaluator) isModeledNumericBuiltinCallee(callee *ast.Node) bool {
-	if staticEvaluator.isBuiltinValue(callee, "Number") ||
-		staticEvaluator.isBuiltinValue(callee, "parseInt") ||
-		staticEvaluator.isBuiltinValue(callee, "parseFloat") {
-		return true
+func (staticEvaluator *StaticStringEvaluator) isModeledNumericBuiltinCallee(callee *ast.Node, state *staticNaNWalkState) bool {
+	if name, ok := staticEvaluator.resolveBuiltinIdentifierName(callee, state); ok {
+		return name == "Number" || name == "parseInt" || name == "parseFloat"
 	}
-	if method, ok := staticEvaluator.builtinMethodName(callee, "Number"); ok &&
-		(method == "parseInt" || method == "parseFloat") {
-		return true
+	if method, ok := staticEvaluator.builtinMethodName(callee, "Number"); ok {
+		return method == "parseInt" || method == "parseFloat"
 	}
 	if method, ok := staticEvaluator.builtinMethodName(callee, "Math"); ok {
 		_, isMath := ecmascript.LookupMathBuiltin(method)
@@ -368,6 +378,10 @@ func (staticEvaluator *StaticStringEvaluator) isModeledNumericBuiltinCallee(call
 }
 
 func (staticEvaluator *StaticStringEvaluator) isNonNaNBuiltinCall(callee *ast.Node, state *staticNaNWalkState) bool {
+	if name, ok := staticEvaluator.resolveBuiltinIdentifierName(callee, state); ok {
+		return (staticDirectCallNames[name] || name == "Symbol") &&
+			name != "Number" && name != "parseInt" && name != "parseFloat"
+	}
 	if method, ok := staticEvaluator.builtinMethodName(callee, "Number"); ok && (method == "isNaN" || method == "isFinite") {
 		return true
 	}
@@ -383,67 +397,61 @@ func (staticEvaluator *StaticStringEvaluator) isNonNaNBuiltinCall(callee *ast.No
 	if method, ok := staticEvaluator.builtinMethodName(callee, "Symbol"); ok && (method == "for" || method == "keyFor") {
 		return true
 	}
-	if staticEvaluator.resolvesToNonNaNDirectBuiltin(callee, state) {
-		return true
-	}
 	if ast.IsAccessExpression(callee) {
-		if name, ok := staticEvaluator.evalAccessExpressionKey(callee); ok && staticNonNaNPrototypeMethods[name] {
+		if name, ok := staticEvaluator.evalAccessExpressionKey(callee); ok &&
+			staticAllowedPrototypeMethods[name] && !staticMayReturnNaNPrototypeMethods[name] {
 			// Guard against plain objects like `{ toFixed: Number }` that shadow
 			// a prototype method name with a NaN-producing built-in.
-			if !staticEvaluator.mayBePlainObjectExpr(utils.AccessExpressionObject(callee), state) {
-				return true
-			}
+			return !staticEvaluator.mayBePlainObjectExpr(utils.AccessExpressionObject(callee), state)
 		}
 	}
 	return false
 }
 
-func (staticEvaluator *StaticStringEvaluator) resolvesToNonNaNDirectBuiltin(node *ast.Node, state *staticNaNWalkState) bool {
-	node = utils.SkipAssertionsAndParens(node)
-	if node == nil || !ast.IsIdentifier(node) || !staticEvaluator.resolveIdentifiers {
+func (staticEvaluator *StaticStringEvaluator) isNonNaNPropertyAccess(expr *ast.Node, state *staticNaNWalkState) bool {
+	base := utils.SkipAssertionsAndParens(utils.AccessExpressionObject(expr))
+	if base == nil {
 		return false
 	}
-	name := node.Text()
-	if staticNonNaNDirectCallNames[name] && staticEvaluator.isBuiltinIdentifier(node, name) {
+	if base.Kind == ast.KindRegularExpressionLiteral {
 		return true
 	}
-	initializer, symbol, ok := staticEvaluator.resolveIdentifierInitializer(node)
-	if !ok || state.seen[symbol] {
-		return false
+	if name, ok := staticEvaluator.resolveBuiltinIdentifierName(base, state); ok {
+		// Number is the only built-in namespace with a NaN property (`Number.NaN`).
+		// Keep computed or aliased lookups conservative unless the key is known not to be "NaN".
+		if name == "Number" {
+			key, ok := staticEvaluator.evalAccessExpressionKey(expr)
+			return ok && key != "NaN"
+		}
+		return true
 	}
-	if state.seen == nil {
-		state.seen = make(map[*ast.Symbol]bool, 4)
+	if ast.IsAccessExpression(base) {
+		if key, ok := utils.AccessExpressionStaticName(base); ok && key == "prototype" {
+			_, ok := staticEvaluator.resolveBuiltinIdentifierName(utils.AccessExpressionObject(base), state)
+			return ok
+		}
 	}
-	state.seen[symbol] = true
-	defer delete(state.seen, symbol)
-	return staticEvaluator.resolvesToNonNaNDirectBuiltin(initializer, state)
+	return false
 }
 
-func (staticEvaluator *StaticStringEvaluator) isNonNaNPropertyBase(node *ast.Node) bool {
+func (staticEvaluator *StaticStringEvaluator) resolveBuiltinIdentifierName(node *ast.Node, state *staticNaNWalkState) (string, bool) {
 	expr := utils.SkipAssertionsAndParens(node)
-	if expr == nil {
-		return false
+	if expr == nil || !ast.IsIdentifier(expr) || !staticEvaluator.resolveIdentifiers {
+		return "", false
 	}
-	if expr.Kind == ast.KindRegularExpressionLiteral {
-		return true
+	name := expr.Text()
+	if staticBuiltinNames[name] && staticEvaluator.isBuiltinIdentifier(expr, name) {
+		return name, true
 	}
-	if ast.IsIdentifier(expr) {
-		name := expr.Text()
-		return staticBuiltinNames[name] && staticEvaluator.isBuiltinIdentifier(expr, name)
+	initializer, symbol, ok := staticEvaluator.resolveIdentifierInitializer(expr)
+	if !ok || !state.enterSymbol(symbol) {
+		return "", false
 	}
-	if ast.IsAccessExpression(expr) {
-		if key, ok := utils.AccessExpressionStaticName(expr); ok && key == "prototype" {
-			base := utils.SkipAssertionsAndParens(utils.AccessExpressionObject(expr))
-			if base != nil && ast.IsIdentifier(base) {
-				name := base.Text()
-				return staticBuiltinNames[name] && staticEvaluator.isBuiltinIdentifier(base, name)
-			}
-		}
-	}
-	return false
+	defer delete(state.seen, symbol)
+	return staticEvaluator.resolveBuiltinIdentifierName(initializer, state)
 }
 
-func (staticEvaluator *StaticStringEvaluator) isProvablyStringExpr(node *ast.Node) bool {
+func (staticEvaluator *StaticStringEvaluator) isProvablyStringExpr(node *ast.Node, state *staticNaNWalkState) bool {
 	expr := utils.SkipAssertionsAndParens(node)
 	if expr == nil {
 		return false
@@ -452,8 +460,8 @@ func (staticEvaluator *StaticStringEvaluator) isProvablyStringExpr(node *ast.Nod
 	case ast.KindStringLiteral, ast.KindNoSubstitutionTemplateLiteral, ast.KindTemplateExpression:
 		return true
 	}
-	value, ok := staticEvaluator.EvalValue(expr)
-	return ok && staticValueIsString(value)
+	res := state.evalCached(staticEvaluator, expr)
+	return res.ok && staticValueIsString(res.value)
 }
 
 func (staticEvaluator *StaticStringEvaluator) mayBePlainObjectExpr(node *ast.Node, state *staticNaNWalkState) bool {
@@ -461,30 +469,29 @@ func (staticEvaluator *StaticStringEvaluator) mayBePlainObjectExpr(node *ast.Nod
 	if expr == nil {
 		return true
 	}
+	if res := state.evalCached(staticEvaluator, expr); res.ok {
+		_, isObj := res.value.(*staticObjectValue)
+		return isObj
+	}
 	switch expr.Kind {
+	case ast.KindObjectLiteralExpression:
+		return true
 	case ast.KindNumericLiteral, ast.KindStringLiteral, ast.KindNoSubstitutionTemplateLiteral,
 		ast.KindTemplateExpression, ast.KindBigIntLiteral, ast.KindTrueKeyword,
 		ast.KindFalseKeyword, ast.KindNullKeyword, ast.KindUndefinedKeyword,
 		ast.KindRegularExpressionLiteral, ast.KindArrayLiteralExpression,
 		ast.KindPrefixUnaryExpression, ast.KindTypeOfExpression, ast.KindVoidExpression:
 		return false
-	case ast.KindObjectLiteralExpression:
-		return true
 	case ast.KindBinaryExpression:
 		binary := expr.AsBinaryExpression()
 		if binary == nil || binary.OperatorToken == nil {
 			return true
 		}
 		switch binary.OperatorToken.Kind {
-		case ast.KindPlusToken, ast.KindMinusToken, ast.KindAsteriskToken, ast.KindSlashToken,
-			ast.KindPercentToken, ast.KindAsteriskAsteriskToken, ast.KindBarToken,
-			ast.KindAmpersandToken, ast.KindCaretToken, ast.KindLessThanLessThanToken,
-			ast.KindGreaterThanGreaterThanToken, ast.KindGreaterThanGreaterThanGreaterThanToken,
-			ast.KindEqualsEqualsToken, ast.KindExclamationEqualsToken,
-			ast.KindEqualsEqualsEqualsToken, ast.KindExclamationEqualsEqualsToken,
-			ast.KindLessThanToken, ast.KindLessThanEqualsToken,
-			ast.KindGreaterThanToken, ast.KindGreaterThanEqualsToken,
-			ast.KindInKeyword, ast.KindInstanceOfKeyword:
+		case ast.KindCommaToken, ast.KindEqualsToken, ast.KindBarBarToken,
+			ast.KindAmpersandAmpersandToken, ast.KindQuestionQuestionToken:
+			return true
+		default:
 			return false
 		}
 	case ast.KindCallExpression:
@@ -492,41 +499,26 @@ func (staticEvaluator *StaticStringEvaluator) mayBePlainObjectExpr(node *ast.Nod
 		if callee == nil {
 			return true
 		}
-		for _, name := range []string{"Number", "String", "Boolean", "BigInt", "parseInt", "parseFloat", "isNaN", "isFinite", "Date"} {
-			if staticEvaluator.isBuiltinValue(callee, name) {
-				return false
+		if name, ok := staticEvaluator.resolveBuiltinIdentifierName(callee, state); ok {
+			return name == "Object" || name == "Map" || name == "Set"
+		}
+		if ast.IsAccessExpression(callee) {
+			if name, ok := staticEvaluator.resolveBuiltinIdentifierName(utils.AccessExpressionObject(callee), state); ok {
+				return name == "Object"
 			}
 		}
-		if _, ok := staticEvaluator.builtinMethodName(callee, "Math"); ok {
-			return false
-		}
-		if _, ok := staticEvaluator.builtinMethodName(callee, "Date"); ok {
-			return false
-		}
-		if _, ok := staticEvaluator.builtinMethodName(callee, "Number"); ok {
-			return false
-		}
-		if _, ok := staticEvaluator.builtinMethodName(callee, "String"); ok {
-			return false
-		}
-		if _, ok := staticEvaluator.builtinMethodName(callee, "Array"); ok {
-			return false
-		}
+		return true
 	case ast.KindIdentifier:
 		if !staticEvaluator.resolveIdentifiers {
 			return true
 		}
-		if name := expr.Text(); staticBuiltinNames[name] && staticEvaluator.isBuiltinIdentifier(expr, name) {
+		if _, isBuiltin := staticEvaluator.resolveBuiltinIdentifierName(expr, state); isBuiltin {
 			return false
 		}
 		initializer, symbol, ok := staticEvaluator.resolveIdentifierInitializer(expr)
-		if !ok || state.seen[symbol] {
+		if !ok || !state.enterSymbol(symbol) {
 			return true
 		}
-		if state.seen == nil {
-			state.seen = make(map[*ast.Symbol]bool, 4)
-		}
-		state.seen[symbol] = true
 		defer delete(state.seen, symbol)
 		return staticEvaluator.mayBePlainObjectExpr(initializer, state)
 	}
@@ -541,20 +533,21 @@ func (staticEvaluator *StaticStringEvaluator) isClosedStaticExpr(node *ast.Node,
 	if cached, ok := state.closedMemo[expr]; ok {
 		return cached
 	}
-	if state.steps >= maxStaticNaNWalkSteps {
-		state.exhausted = true
+	if state.closedSteps >= maxStaticNaNWalkSteps {
+		state.closedExhausted = true
 		return true
 	}
-	state.steps++
-	prevCycle := state.hitCycle
+	state.closedSteps++
+	prevCycle := state.closedHitCycle
+	state.closedHitCycle = false
 	defer func() {
-		if !state.hitCycle && !state.exhausted {
+		if !state.closedHitCycle && !state.closedExhausted {
 			if state.closedMemo == nil {
 				state.closedMemo = make(map[*ast.Node]bool, 8)
 			}
 			state.closedMemo[expr] = closed
 		}
-		state.hitCycle = state.hitCycle || prevCycle
+		state.closedHitCycle = state.closedHitCycle || prevCycle
 	}()
 
 	switch expr.Kind {
@@ -619,25 +612,17 @@ func (staticEvaluator *StaticStringEvaluator) isClosedStaticExpr(node *ast.Node,
 		if !staticEvaluator.resolveIdentifiers {
 			return false
 		}
-		name := expr.Text()
-		if staticBuiltinNames[name] && staticEvaluator.isBuiltinIdentifier(expr, name) {
+		if name := expr.Text(); staticBuiltinNames[name] && staticEvaluator.isBuiltinIdentifier(expr, name) {
 			return true
 		}
 		initializer, symbol, ok := staticEvaluator.resolveIdentifierInitializer(expr)
-		if !ok {
+		if !ok || (isAggregateLiteral(initializer) && staticEvaluator.hasPropertyMutation(symbol)) {
 			return false
 		}
-		if isAggregateLiteral(initializer) && staticEvaluator.hasPropertyMutation(symbol) {
+		if !state.enterSymbol(symbol) {
+			state.closedHitCycle = true
 			return false
 		}
-		if state.seen[symbol] {
-			state.hitCycle = true
-			return false
-		}
-		if state.seen == nil {
-			state.seen = make(map[*ast.Symbol]bool, 4)
-		}
-		state.seen[symbol] = true
 		defer delete(state.seen, symbol)
 		return staticEvaluator.isClosedStaticExpr(initializer, state)
 	case ast.KindTypeOfExpression:
@@ -660,8 +645,8 @@ func (staticEvaluator *StaticStringEvaluator) isClosedStaticExpr(node *ast.Node,
 		if cond == nil {
 			return false
 		}
-		if condVal, ok := staticEvaluator.EvalValue(cond.Condition); ok {
-			if truthy, ok := staticValueTruthy(condVal); ok {
+		if condRes := state.evalCached(staticEvaluator, cond.Condition); condRes.ok {
+			if truthy, ok := staticValueTruthy(condRes.value); ok {
 				if truthy {
 					return staticEvaluator.isClosedStaticExpr(cond.WhenTrue, state)
 				}
@@ -729,8 +714,8 @@ func (staticEvaluator *StaticStringEvaluator) isClosedStaticBinary(binary *ast.B
 	case ast.KindCommaToken, ast.KindEqualsToken:
 		return staticEvaluator.isClosedStaticExpr(binary.Right, state)
 	case ast.KindBarBarToken:
-		if leftVal, ok := staticEvaluator.EvalValue(binary.Left); ok {
-			if truthy, ok := staticValueTruthy(leftVal); ok {
+		if left := state.evalCached(staticEvaluator, binary.Left); left.ok {
+			if truthy, ok := staticValueTruthy(left.value); ok {
 				if truthy {
 					return true
 				}
@@ -739,8 +724,8 @@ func (staticEvaluator *StaticStringEvaluator) isClosedStaticBinary(binary *ast.B
 		}
 		return staticEvaluator.isClosedStaticExpr(binary.Left, state)
 	case ast.KindAmpersandAmpersandToken:
-		if leftVal, ok := staticEvaluator.EvalValue(binary.Left); ok {
-			if truthy, ok := staticValueTruthy(leftVal); ok {
+		if left := state.evalCached(staticEvaluator, binary.Left); left.ok {
+			if truthy, ok := staticValueTruthy(left.value); ok {
 				if !truthy {
 					return true
 				}
@@ -749,8 +734,8 @@ func (staticEvaluator *StaticStringEvaluator) isClosedStaticBinary(binary *ast.B
 		}
 		return staticEvaluator.isClosedStaticExpr(binary.Left, state)
 	case ast.KindQuestionQuestionToken:
-		if leftVal, ok := staticEvaluator.EvalValue(binary.Left); ok {
-			if !staticValueNullish(leftVal) {
+		if left := state.evalCached(staticEvaluator, binary.Left); left.ok {
+			if !staticValueNullish(left.value) {
 				return true
 			}
 			return staticEvaluator.isClosedStaticExpr(binary.Right, state)
@@ -785,7 +770,8 @@ func (staticEvaluator *StaticStringEvaluator) isClosedStaticCallTarget(node *ast
 			return false
 		}
 		if name, ok := staticEvaluator.evalAccessExpressionKey(callee); ok {
-			if namespace, isBuiltin := staticEvaluator.resolveBuiltinNamespaceName(obj, state); isBuiltin {
+			if namespace, isBuiltin := staticEvaluator.resolveBuiltinIdentifierName(obj, state); isBuiltin &&
+				namespace != "NaN" && namespace != "Infinity" && namespace != "undefined" {
 				if namespace == "Math" {
 					_, isMath := ecmascript.LookupMathBuiltin(name)
 					return isMath
@@ -803,69 +789,38 @@ func (staticEvaluator *StaticStringEvaluator) isClosedStaticCallTarget(node *ast
 		return false
 	}
 	if ast.IsIdentifier(callee) {
+		if name, ok := staticEvaluator.resolveBuiltinIdentifierName(callee, state); ok {
+			return staticDirectCallNames[name]
+		}
 		if !staticEvaluator.resolveIdentifiers {
 			return false
 		}
-		name := callee.Text()
-		if staticDirectCallNames[name] && staticEvaluator.isBuiltinIdentifier(callee, name) {
-			return true
-		}
 		initializer, symbol, ok := staticEvaluator.resolveIdentifierInitializer(callee)
-		if !ok || state.seen[symbol] {
+		if !ok || !state.enterSymbol(symbol) {
 			return false
 		}
-		if state.seen == nil {
-			state.seen = make(map[*ast.Symbol]bool, 4)
-		}
-		state.seen[symbol] = true
 		defer delete(state.seen, symbol)
 		return staticEvaluator.isClosedStaticCallTarget(initializer, state)
 	}
 	return staticEvaluator.isClosedStaticExpr(callee, state)
 }
 
-func (staticEvaluator *StaticStringEvaluator) resolveBuiltinNamespaceName(node *ast.Node, state *staticNaNWalkState) (string, bool) {
-	expr := utils.SkipAssertionsAndParens(node)
-	if expr == nil || !ast.IsIdentifier(expr) || !staticEvaluator.resolveIdentifiers {
-		return "", false
-	}
-	name := expr.Text()
-	// NaN, Infinity, and undefined are primitive globals, not static namespaces
-	// (e.g. `(NaN).toFixed(2)` invokes Number.prototype.toFixed).
-	if name != "NaN" && name != "Infinity" && name != "undefined" &&
-		staticBuiltinNames[name] && staticEvaluator.isBuiltinIdentifier(expr, name) {
-		return name, true
-	}
-	initializer, symbol, ok := staticEvaluator.resolveIdentifierInitializer(expr)
-	if !ok || state.seen[symbol] {
-		return "", false
-	}
-	if state.seen == nil {
-		state.seen = make(map[*ast.Symbol]bool, 4)
-	}
-	state.seen[symbol] = true
-	defer delete(state.seen, symbol)
-	return staticEvaluator.resolveBuiltinNamespaceName(initializer, state)
-}
-
 func (staticEvaluator *StaticStringEvaluator) isClosedStaticNewTarget(node *ast.Node, state *staticNaNWalkState) bool {
 	callee := utils.SkipAssertionsAndParens(node)
-	if callee == nil || !staticEvaluator.resolveIdentifiers {
+	if callee == nil {
 		return false
 	}
+	if name, ok := staticEvaluator.resolveBuiltinIdentifierName(callee, state); ok {
+		return staticNewAllowedNames[name]
+	}
 	if ast.IsIdentifier(callee) {
-		name := callee.Text()
-		if staticNewAllowedNames[name] && staticEvaluator.isBuiltinIdentifier(callee, name) {
-			return true
-		}
-		initializer, symbol, ok := staticEvaluator.resolveIdentifierInitializer(callee)
-		if !ok || state.seen[symbol] {
+		if !staticEvaluator.resolveIdentifiers {
 			return false
 		}
-		if state.seen == nil {
-			state.seen = make(map[*ast.Symbol]bool, 4)
+		initializer, symbol, ok := staticEvaluator.resolveIdentifierInitializer(callee)
+		if !ok || !state.enterSymbol(symbol) {
+			return false
 		}
-		state.seen[symbol] = true
 		defer delete(state.seen, symbol)
 		return staticEvaluator.isClosedStaticNewTarget(initializer, state)
 	}
