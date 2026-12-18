@@ -13,6 +13,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/scope"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 	"github.com/web-infra-dev/rslint/internal/utils/staticeval/rulectx"
 )
 
@@ -39,16 +40,15 @@ var (
 )
 
 type singleReturnCallback struct {
-	callback     *ast.Node
-	parameter    *ast.Node
-	paramName    *ast.Node
-	returnExpr   *ast.Node
-	rawReturnExp *ast.Node
+	callback   *ast.Node
+	parameter  *ast.Node
+	paramName  *ast.Node
+	returnExpr *ast.Node
 }
 
 func checkSomeCall(ctx rule.RuleContext, node *ast.Node) {
 	call, ok := unicornutil.MatchDotMethodCall(node, someCallOptions)
-	if !ok {
+	if !ok || ast.NodeIsMissing(call.Object) {
 		return
 	}
 
@@ -93,28 +93,16 @@ func matchSingleReturnCallback(argument *ast.Node) (singleReturnCallback, bool) 
 		return singleReturnCallback{}, false
 	}
 
-	body := callback.Body()
-	if body == nil {
-		return singleReturnCallback{}, false
-	}
-	if body.Kind == ast.KindBlock {
-		statements := body.Statements()
-		if len(statements) != 1 || statements[0].Kind != ast.KindReturnStatement {
-			return singleReturnCallback{}, false
-		}
-		body = statements[0].AsReturnStatement().Expression
-	}
-	returnExpr := utils.ESTreeRuntimeExpression(body)
+	returnExpr := utils.ESTreeRuntimeExpression(unicornutil.SingleReturnExpression(callback))
 	if returnExpr == nil {
 		return singleReturnCallback{}, false
 	}
 
 	return singleReturnCallback{
-		callback:     callback,
-		parameter:    parameter,
-		paramName:    paramName,
-		returnExpr:   returnExpr,
-		rawReturnExp: body,
+		callback:   callback,
+		parameter:  parameter,
+		paramName:  paramName,
+		returnExpr: returnExpr,
 	}, true
 }
 
@@ -128,7 +116,7 @@ func checkSimpleCompareSome(
 		return false
 	}
 	binary := cb.returnExpr.AsBinaryExpression()
-	if binary.OperatorToken == nil || binary.OperatorToken.Kind != ast.KindEqualsEqualsEqualsToken {
+	if binary == nil || binary.OperatorToken == nil || binary.OperatorToken.Kind != ast.KindEqualsEqualsEqualsToken {
 		return false
 	}
 
@@ -139,7 +127,12 @@ func checkSimpleCompareSome(
 			return false
 		}
 	}
-	if rawValue == nil {
+	if rawValue == nil || ast.NodeIsMissing(rawValue) {
+		return false
+	}
+
+	value := utils.ESTreeRuntimeExpression(rawValue)
+	if value == nil || ast.NodeIsMissing(value) {
 		return false
 	}
 
@@ -150,12 +143,7 @@ func checkSimpleCompareSome(
 		return true
 	}
 
-	value := utils.ESTreeRuntimeExpression(rawValue)
-	if value == nil {
-		return true
-	}
-
-	if incompatibleSearchValue(ctx, call, "some", "includes", value) {
+	if incompatibleSearchValue(ctx, call, rawValue) {
 		return true
 	}
 
@@ -164,12 +152,12 @@ func checkSimpleCompareSome(
 		return true
 	}
 
-	if usesCallbackBindings(ctx, cb.callback, cb.parameter, compared, rawValue) {
+	if usesCallbackBindings(ctx, call.Call, cb.callback, cb.parameter, cb.paramName, rawValue) {
 		return true
 	}
 
 	// `Array#some` skips sparse holes while `Array#includes` visits them as undefined.
-	if mayBeUndefined(ctx, value) && isKnownSparseArray(ctx, call.Object) {
+	if !isDefinitelyDefinedLiteral(value) && isKnownSparseArray(ctx, call.Object) && mayBeUndefined(ctx, value) {
 		return true
 	}
 
@@ -180,7 +168,8 @@ func checkSimpleCompareSome(
 		if !classified {
 			classified = true
 			callbackRange = utils.TrimNodeTextRange(ctx.SourceFile, cb.callback)
-			if utils.HasCommentInSpan(ctx.Comments.All(), callbackRange.Pos(), callbackRange.End()) ||
+			if !isValidTextRange(callbackRange, len(ctx.SourceFile.Text())) ||
+				utils.HasCommentInSpan(ctx.Comments.All(), callbackRange.Pos(), callbackRange.End()) ||
 				hasJSDocCastBetween(cb.callback, call.Call) {
 				return nil
 			}
@@ -230,14 +219,17 @@ func checkBooleanPredicateSome(ctx rule.RuleContext, call unicornutil.DotMethodC
 	}
 
 	chk := ctx.TypeChecker
-	if !isBooleanLikeType(chk.GetTypeAtLocation(cb.parameter)) ||
-		!isArrayOrTupleType(chk, chk.GetTypeAtLocation(call.Object)) {
+	receiverType := chk.GetTypeAtLocation(call.Object)
+	if !isArrayOrTupleType(chk, receiverType) ||
+		!isBooleanLikeType(chk.GetTypeAtLocation(cb.parameter)) ||
+		!isBooleanLikeType(utils.GetNumberIndexType(chk, receiverType)) {
 		return
 	}
 
 	ctx.ReportNodeWithDeferredFixes(call.Property, someOverIncludesError, func() []rule.RuleFix {
 		callbackRange := utils.TrimNodeTextRange(ctx.SourceFile, cb.callback)
-		if utils.HasCommentInSpan(ctx.Comments.All(), callbackRange.Pos(), callbackRange.End()) ||
+		if !isValidTextRange(callbackRange, len(ctx.SourceFile.Text())) ||
+			utils.HasCommentInSpan(ctx.Comments.All(), callbackRange.Pos(), callbackRange.End()) ||
 			hasJSDocCastBetween(cb.callback, call.Call) {
 			return nil
 		}
@@ -257,85 +249,146 @@ func hasJSDocCastBetween(inner, outer *ast.Node) bool {
 	return false
 }
 
-func usesCallbackBindings(ctx rule.RuleContext, callback, parameter, compared, rawValue *ast.Node) bool {
+// usesCallbackBindings walks only rawValue (avoiding whole-file RefStore
+// indexing) to check whether moving rawValue out of callback would break
+// references to the callback parameter, callback function name, callback type
+// parameters, this/arguments/new.target, or await/yield identifiers.
+func usesCallbackBindings(ctx rule.RuleContext, callNode, callback, parameter, paramName, rawValue *ast.Node) bool {
 	if ctx.Refs == nil {
 		return true
 	}
-	if slices.ContainsFunc(ctx.Refs.References(parameter.Symbol()), func(ref *ast.Node) bool { return ref != compared }) {
-		return true
-	}
-	if callback.Kind == ast.KindFunctionExpression &&
-		((callback.Name() != nil && len(ctx.Refs.References(callback.Symbol())) > 0) ||
-			usesCallbackContext(ctx, callback, rawValue)) {
-		return true
-	}
-	for _, typeParam := range utils.ESTreeTypeParameters(callback) {
-		for _, ref := range ctx.Refs.References(typeParam.Symbol()) {
-			if ref.Loc.ContainedBy(rawValue.Loc) {
-				return true
-			}
-		}
-	}
-	return false
-}
 
-// Moving a value out of an ordinary function must not rebind its this,
-// arguments or new.target, including when a nested arrow captures them.
-func usesCallbackContext(ctx rule.RuleContext, callback, value *ast.Node) bool {
-	var visit ast.Visitor
-	visit = func(node *ast.Node) bool {
+	paramText := paramName.Text()
+	paramSym := parameter.Symbol()
+	isFunctionExpr := callback.Kind == ast.KindFunctionExpression
+	var fnNameText string
+	var fnSym *ast.Symbol
+	if isFunctionExpr && callback.Name() != nil {
+		fnNameText = callback.Name().Text()
+		fnSym = callback.Symbol()
+	}
+	typeParams := utils.ESTreeTypeParameters(callback)
+	disallowAwait, disallowYield := enclosingAwaitYieldContext(ctx, callNode)
+
+	var walk func(node *ast.Node, inAwait, inYield bool) bool
+	walk = func(node *ast.Node, inAwait, inYield bool) bool {
+		if node == nil {
+			return false
+		}
 		switch node.Kind {
 		case ast.KindThisKeyword:
-			return ast.GetThisContainer(node, false, false) == callback
+			if isFunctionExpr && ast.GetThisContainer(node, false, false) == callback {
+				return true
+			}
+			return false
 		case ast.KindMetaProperty:
-			return node.AsMetaProperty().KeywordToken == ast.KindNewKeyword &&
+			return isFunctionExpr &&
+				node.AsMetaProperty().KeywordToken == ast.KindNewKeyword &&
 				ast.GetNewTargetContainer(node) == callback
 		case ast.KindIdentifier:
-			if node.Text() == "arguments" &&
-				scope.IsReferenceIdentifier(node) &&
-				ast.GetThisContainer(node, false, false) == callback {
-				binding := ctx.Refs.ResolveInFileWithMeaning(node, ast.SymbolFlagsValue)
-				return binding == nil || len(binding.Declarations()) == 0
+			if !scope.IsReferenceIdentifier(node) {
+				return false
 			}
+			text := node.Text()
+			if text == paramText {
+				if paramSym == nil || ctx.Refs.ResolveInFile(node) == paramSym {
+					return true
+				}
+			}
+			if fnNameText != "" && text == fnNameText {
+				if fnSym == nil || ctx.Refs.ResolveInFile(node) == fnSym {
+					return true
+				}
+			}
+			if isFunctionExpr && text == "arguments" && ast.GetThisContainer(node, false, false) == callback {
+				binding := ctx.Refs.ResolveInFileWithMeaning(node, ast.SymbolFlagsValue)
+				if binding == nil || len(binding.Declarations()) == 0 {
+					return true
+				}
+			}
+			if (inAwait && text == "await") || (inYield && text == "yield") {
+				return true
+			}
+			for _, tp := range typeParams {
+				if tp.Name() != nil && tp.Name().Text() == text {
+					tpSym := tp.Symbol()
+					if tpSym == nil || ctx.Refs.ResolveInFileWithMeaning(node, ast.SymbolFlagsType|ast.SymbolFlagsAlias) == tpSym {
+						return true
+					}
+				}
+			}
+			return false
+		case ast.KindClassStaticBlockDeclaration:
+			return node.ForEachChild(func(child *ast.Node) bool {
+				return walk(child, true, false)
+			})
 		}
-		return node.ForEachChild(visit)
+
+		if ast.IsFunctionLike(node) {
+			// A nested function resets await/yield inside its parameters and body,
+			// while computed method names / decorators remain in the outer context.
+			childAwait := ast.IsAsyncFunction(node)
+			childYield := node.BodyData() != nil && node.BodyData().AsteriskToken != nil
+			nameNode := node.Name()
+			return node.ForEachChild(func(child *ast.Node) bool {
+				if child == nameNode || child.Kind == ast.KindDecorator {
+					return walk(child, inAwait, inYield)
+				}
+				return walk(child, childAwait, childYield)
+			})
+		}
+
+		return node.ForEachChild(func(child *ast.Node) bool {
+			return walk(child, inAwait, inYield)
+		})
 	}
-	return visit(value)
+
+	return walk(rawValue, disallowAwait, disallowYield)
 }
 
-func incompatibleSearchValue(
-	ctx rule.RuleContext,
-	call unicornutil.DotMethodCall,
-	method string,
-	replacement string,
-	value *ast.Node,
-) bool {
+func enclosingAwaitYieldContext(ctx rule.RuleContext, node *ast.Node) (disallowAwait, disallowYield bool) {
+	for cur := node.Parent; cur != nil; cur = cur.Parent {
+		if cur.Kind == ast.KindClassStaticBlockDeclaration {
+			return true, false
+		}
+		if ast.IsFunctionLike(cur) {
+			return ast.IsAsyncFunction(cur), cur.BodyData() != nil && cur.BodyData().AsteriskToken != nil
+		}
+	}
+	return ctx.LanguageOptions.EffectiveSourceType() == "module" || ast.IsExternalModule(ctx.SourceFile), false
+}
+
+func incompatibleSearchValue(ctx rule.RuleContext, call unicornutil.DotMethodCall, rawValue *ast.Node) bool {
 	chk := ctx.TypeChecker
 	if chk == nil {
 		return false
 	}
-	receiverType := chk.GetNonNullableType(chk.GetTypeAtLocation(call.Object))
+	objType := chk.GetTypeAtLocation(call.Object)
+	if objType == nil {
+		return false
+	}
+	receiverType := chk.GetNonNullableType(objType)
 	if receiverType == nil {
 		return false
 	}
 	var searchParam *ast.Symbol
-	if replacementProp := chk.GetPropertyOfType(receiverType, replacement); replacementProp != nil {
+	if replacementProp := chk.GetPropertyOfType(receiverType, "includes"); replacementProp != nil {
 		propType := chk.GetTypeOfSymbolAtLocation(replacementProp, call.Call)
 		if signatures := utils.GetCallSignatures(chk, propType); len(signatures) > 0 && len(signatures[0].Parameters()) > 0 {
 			searchParam = signatures[0].Parameters()[0]
 		}
 	}
 	if searchParam == nil {
-		return chk.GetPropertyOfType(receiverType, method) != nil
+		return chk.GetPropertyOfType(receiverType, "some") != nil
 	}
 	searchType := chk.GetTypeOfSymbolAtLocation(searchParam, call.Call)
-	return !chk.IsTypeAssignableTo(chk.GetTypeAtLocation(value), searchType)
+	// Query rawValue so inline JS JSDoc casts (`/** @type {string} */ (x)`) take effect.
+	return !chk.IsTypeAssignableTo(chk.GetTypeAtLocation(rawValue), searchType)
 }
 
 func hasSearchValueSideEffect(ctx rule.RuleContext, value *ast.Node) bool {
 	if unwrapped := utils.SkipAssertionsAndParens(value); unwrapped != nil &&
-		unwrapped.Kind != ast.KindTemplateExpression &&
-		isPrimitiveOrRegexLiteral(unwrapped.Kind) {
+		(utils.IsESTreeLiteralKind(unwrapped.Kind) || unwrapped.Kind == ast.KindNoSubstitutionTemplateLiteral) {
 		return false
 	}
 	if rulectx.For(ctx).HasSideEffect(value, false) {
@@ -344,22 +397,63 @@ func hasSearchValueSideEffect(ctx rule.RuleContext, value *ast.Node) bool {
 	if ctx.TypeChecker == nil {
 		return false
 	}
-	hasGetter := false
-	utils.VisitDescendants(value, func(child *ast.Node) bool {
-		if hasGetter || ast.IsTypeNode(child) ||
-			child.Kind == ast.KindFunctionExpression ||
-			child.Kind == ast.KindArrowFunction ||
-			child.Kind == ast.KindClassExpression {
+	return containsEvaluatedGetter(ctx.TypeChecker, value)
+}
+
+// containsEvaluatedGetter checks for property or element reads that invoke a
+// getter or auto-accessor during synchronous evaluation of node, mirroring
+// StaticStringEvaluator.HasSideEffect's evaluation boundaries for functions,
+// object methods, and class expressions.
+func containsEvaluatedGetter(chk *checker.Checker, root *ast.Node) bool {
+	var visit ast.Visitor
+	visit = func(node *ast.Node) bool {
+		if node == nil {
 			return false
 		}
-		if (child.Kind == ast.KindPropertyAccessExpression || child.Kind == ast.KindElementAccessExpression) &&
-			unicornutil.AccessHasGetter(ctx.TypeChecker, child) {
-			hasGetter = true
+		if node.Kind == ast.KindExpressionWithTypeArguments {
+			return !ast.IsPartOfTypeNode(node) && visit(node.Expression())
+		}
+		if ast.IsTypeNode(node) {
 			return false
 		}
-		return true
-	})
-	return hasGetter
+		switch node.Kind {
+		case ast.KindFunctionExpression, ast.KindArrowFunction:
+			return false
+		case ast.KindMethodDeclaration, ast.KindGetAccessor, ast.KindSetAccessor, ast.KindConstructor:
+			for _, decorator := range node.Decorators() {
+				if visit(decorator) {
+					return true
+				}
+			}
+			for _, param := range node.Parameters() {
+				for _, decorator := range param.Decorators() {
+					if visit(decorator) {
+						return true
+					}
+				}
+			}
+			return visit(node.Name())
+		case ast.KindPropertyDeclaration:
+			for _, decorator := range node.Decorators() {
+				if visit(decorator) {
+					return true
+				}
+			}
+			if visit(node.Name()) {
+				return true
+			}
+			if ast.HasSyntacticModifier(node, ast.ModifierFlagsStatic) {
+				return visit(node.Initializer())
+			}
+			return false
+		case ast.KindPropertyAccessExpression, ast.KindElementAccessExpression:
+			if unicornutil.AccessHasGetter(chk, node) {
+				return true
+			}
+		}
+		return node.ForEachChild(visit)
+	}
+	return visit(root)
 }
 
 func isBooleanLikeType(t *checker.Type) bool {
@@ -448,21 +542,23 @@ func mayBeUndefined(ctx rule.RuleContext, value *ast.Node) bool {
 	if value == nil || value.Kind == ast.KindSpreadElement {
 		return true
 	}
-	if ast.IsLiteralExpression(value) || value.Kind == ast.KindNullKeyword ||
-		value.Kind == ast.KindTrueKeyword || value.Kind == ast.KindFalseKeyword {
+	if isDefinitelyDefinedLiteral(value) {
 		return false
 	}
 	if value.Kind == ast.KindMetaProperty && value.AsMetaProperty().KeywordToken == ast.KindNewKeyword {
 		return true
 	}
-	if nullish, known := rulectx.For(ctx).EvalControlFlowNullish(value); known {
-		return nullish
+	if folded, known := rulectx.For(ctx).EvalControlFlowValue(value); known {
+		return folded == staticeval.StaticUndefinedValue()
 	}
 	chk := ctx.TypeChecker
 	if chk == nil {
 		return true
 	}
 	valueType := utils.GetConstrainedTypeAtLocation(chk, value)
+	if valueType == nil {
+		return true
+	}
 	defined := chk.GetUnionType([]*checker.Type{chk.GetNonNullableType(valueType), chk.GetNullType()})
 	return chk.IsTypeAssignableTo(chk.GetUndefinedType(), defined) || !chk.IsTypeAssignableTo(valueType, defined)
 }

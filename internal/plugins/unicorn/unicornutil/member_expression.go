@@ -16,16 +16,22 @@ func AccessHasGetter(chk *checker.Checker, node *ast.Node) bool {
 	if chk == nil || node == nil {
 		return false
 	}
-	var location *ast.Node
+	var symbol *ast.Symbol
 	switch node.Kind {
 	case ast.KindPropertyAccessExpression:
-		location = node.Name()
+		symbol = chk.GetSymbolAtLocation(node.Name())
 	case ast.KindElementAccessExpression:
-		location = node
+		if name, ok := utils.AccessExpressionStaticName(node); ok {
+			if objType := chk.GetTypeAtLocation(node.Expression()); objType != nil {
+				symbol = chk.GetPropertyOfType(chk.GetNonNullableType(objType), name)
+			}
+		}
+		if symbol == nil {
+			symbol = chk.GetSymbolAtLocation(node.AsElementAccessExpression().ArgumentExpression)
+		}
 	default:
 		return false
 	}
-	symbol := chk.GetSymbolAtLocation(location)
 	if symbol == nil {
 		return false
 	}
@@ -183,6 +189,22 @@ func StartsWithDeclarationLikeToken(source *ast.SourceFile, node *ast.Node) bool
 }
 
 func declarationLikePrefix(source *ast.SourceFile, node *ast.Node) ast.Kind {
+	if node == nil {
+		return ast.KindUnknown
+	}
+	switch node.Kind {
+	case ast.KindIdentifier:
+		text := node.Text()
+		if text != "let" && text != "async" {
+			return ast.KindUnknown
+		}
+	case ast.KindStringLiteral, ast.KindNumericLiteral, ast.KindBigIntLiteral,
+		ast.KindRegularExpressionLiteral, ast.KindNoSubstitutionTemplateLiteral,
+		ast.KindTemplateExpression, ast.KindArrayLiteralExpression,
+		ast.KindThisKeyword, ast.KindSuperKeyword, ast.KindTrueKeyword,
+		ast.KindFalseKeyword, ast.KindNullKeyword:
+		return ast.KindUnknown
+	}
 	first, _ := utils.TokenAtOrAfter(source, utils.TrimNodeTextRange(source, node).Pos())
 	switch first.Kind {
 	case ast.KindOpenBraceToken, ast.KindClassKeyword, ast.KindFunctionKeyword:

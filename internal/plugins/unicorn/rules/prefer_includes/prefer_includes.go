@@ -19,8 +19,14 @@ var (
 	indexCallOptions     = unicornutil.DotMethodCallOptions{Methods: []string{"indexOf", "lastIndexOf"}, MaximumArguments: &maxIndexArgs}
 	arrayRegExpOptions   = unicornutil.ArrayReceiverOptions{CheckArrayProducers: true, ReadJSDoc: true}
 	regexpTypeClassifier = unicornutil.TypeClassifierOptions{
-		TargetTypeNames:     utils.NewSetFromItems("RegExp"),
-		HeritageSymbolFlags: ast.SymbolFlagsClass | ast.SymbolFlagsInterface,
+		TargetTypeNames:         utils.NewSetFromItems("RegExp"),
+		HeritageSymbolFlags:     ast.SymbolFlagsClass | ast.SymbolFlagsInterface,
+		TreatMixedUnionAsTarget: true,
+	}
+	boxedStringClassifier = unicornutil.TypeClassifierOptions{
+		TargetTypeNames:         utils.NewSetFromItems("String"),
+		HeritageSymbolFlags:     ast.SymbolFlagsClass | ast.SymbolFlagsInterface,
+		TreatMixedUnionAsTarget: true,
 	}
 	indexOfMessage = rule.RuleMessage{
 		Id:          "prefer-includes",
@@ -98,7 +104,7 @@ func checkIndexComparison(ctx rule.RuleContext, node *ast.Node) {
 	}
 
 	call, ok := unicornutil.MatchDotMethodCall(left, indexCallOptions)
-	if !ok {
+	if !ok || ast.NodeIsMissing(call.Object) {
 		return
 	}
 
@@ -109,6 +115,11 @@ func checkIndexComparison(ctx rule.RuleContext, node *ast.Node) {
 
 	method := call.Property.Text()
 	args := left.Arguments()
+	for _, arg := range args {
+		if ast.NodeIsMissing(arg) || ast.NodeIsMissing(ast.SkipParentheses(arg)) {
+			return
+		}
+	}
 
 	// `lastIndexOf(value, fromIndex)` searches backward from `fromIndex`, while
 	// `.includes(value, fromIndex)` searches forward; a spread can hide `fromIndex`.
@@ -117,21 +128,37 @@ func checkIndexComparison(ctx rule.RuleContext, node *ast.Node) {
 	}
 
 	if len(args) > 0 {
-		// String#indexOf() coerces a RegExp to a string, while String#includes() throws.
-		if isRegExpValue(ctx, args[0]) &&
-			!unicornutil.IsArrayWithOptions(ctx, call.Object, arrayRegExpOptions) &&
-			!isKnownNonStringReceiver(ctx, call.Object) {
-			return
+		// Check args[0], and also args[1] when args[0] is a spread that may be empty.
+		checkArgs := args[:1]
+		if len(args) == 2 && args[0].Kind == ast.KindSpreadElement {
+			checkArgs = args
 		}
-		// indexOf()/lastIndexOf() use strict equality and never find NaN, whereas
-		// includes() uses SameValueZero.
-		if isNaNValue(ctx, args[0]) {
-			return
+		checkedReceiver := false
+		receiverIsNonString := false
+		for _, arg := range checkArgs {
+			// String#indexOf() coerces a RegExp to a string, while String#includes() throws.
+			if isRegExpValue(ctx, arg) {
+				if !checkedReceiver {
+					checkedReceiver = true
+					receiverIsNonString = unicornutil.IsArrayWithOptions(ctx, call.Object, arrayRegExpOptions) ||
+						isKnownNonStringReceiver(ctx, call.Object)
+				}
+				if !receiverIsNonString {
+					return
+				}
+			}
+			// indexOf()/lastIndexOf() use strict equality and never find NaN, whereas
+			// includes() uses SameValueZero.
+			if isNaNValue(ctx, arg) {
+				return
+			}
 		}
 	}
 
 	// indexOf()/lastIndexOf() skip sparse array holes while includes() visits them as undefined.
-	if (len(args) == 0 || mayBeUndefined(ctx, args[0])) && isKnownSparseArray(ctx, call.Object) {
+	if (len(args) == 0 || !isDefinitelyDefinedLiteral(args[0])) &&
+		isKnownSparseArray(ctx, call.Object) &&
+		(len(args) == 0 || mayBeUndefined(ctx, args[0])) {
 		return
 	}
 
@@ -151,8 +178,8 @@ func buildIndexComparisonFixes(
 	args []*ast.Node,
 	isNegative bool,
 ) []rule.RuleFix {
-	// Strip default `fromIndex` of 0.
-	if len(args) == 2 && isLiteralZero(args[1]) {
+	// Strip default `fromIndex` of 0, unless args[0] is a spread (which could be empty).
+	if len(args) == 2 && args[0].Kind != ast.KindSpreadElement && isLiteralZero(args[1]) {
 		args = args[:1]
 	}
 
@@ -160,10 +187,16 @@ func buildIndexComparisonFixes(
 	sourceText := sf.Text()
 	nodeRange := utils.TrimNodeTextRange(sf, node)
 	targetRange := utils.TrimNodeTextRange(sf, rawObject)
+	if !isValidTextRange(nodeRange, len(sourceText)) || !isValidTextRange(targetRange, len(sourceText)) {
+		return nil
+	}
 
 	var argRanges [2]core.TextRange
 	for i, arg := range args {
 		argRanges[i] = utils.TrimNodeTextRange(sf, arg)
+		if !isValidTextRange(argRanges[i], len(sourceText)) {
+			return nil
+		}
 	}
 
 	allComments := ctx.Comments.All()
@@ -176,15 +209,20 @@ func buildIndexComparisonFixes(
 	if isNegative {
 		replacementPos = rawObject
 	}
-	if needsMemberObjectParentheses(sf, rawObject, replacementPos) {
+	if !ast.IsParenthesizedExpression(rawObject) &&
+		unicornutil.ShouldAddParenthesesToMemberExpressionObjectAt(sf, rawObject, replacementPos) {
 		targetSource = "(" + targetSource + ")"
 	}
 
 	var formattedArgs [2]string
 	extraLen := len(targetSource) + len(".includes()") + 4
 	for i, arg := range args {
-		formattedArgs[i] = formatCallArgument(sf, allComments, arg, argRanges[i])
-		extraLen += len(formattedArgs[i])
+		formatted, ok := formatCallArgument(sf, allComments, arg, argRanges[i])
+		if !ok {
+			return nil
+		}
+		formattedArgs[i] = formatted
+		extraLen += len(formatted)
 	}
 
 	var sb strings.Builder
@@ -212,6 +250,10 @@ func buildIndexComparisonFixes(
 
 	fixes := []rule.RuleFix{rule.RuleFixReplaceRange(nodeRange, replacement)}
 	return append(fixes, unicornutil.SpaceAroundKeywordFixes(sf, node)...)
+}
+
+func isValidTextRange(r core.TextRange, textLen int) bool {
+	return r.Pos() >= 0 && r.End() >= r.Pos() && r.End() <= textLen
 }
 
 func wouldRemoveComments(
@@ -250,26 +292,29 @@ func formatCallArgument(
 	allComments []*ast.CommentRange,
 	arg *ast.Node,
 	outerRange core.TextRange,
-) string {
+) (string, bool) {
 	sourceText := sf.Text()
 	inner := ast.SkipParentheses(arg)
 	if inner != arg {
 		innerRange := utils.TrimNodeTextRange(sf, inner)
+		if !isValidTextRange(innerRange, len(sourceText)) {
+			return "", false
+		}
 		if utils.HasCommentInSpan(allComments, outerRange.Pos(), innerRange.Pos()) ||
 			utils.HasCommentInSpan(allComments, innerRange.End(), outerRange.End()) {
-			return sourceText[outerRange.Pos():outerRange.End()]
+			return sourceText[outerRange.Pos():outerRange.End()], true
 		}
 		text := sourceText[innerRange.Pos():innerRange.End()]
 		if utils.IsCommaOperator(inner) {
-			return "(" + text + ")"
+			return "(" + text + ")", true
 		}
-		return text
+		return text, true
 	}
 	text := sourceText[outerRange.Pos():outerRange.End()]
 	if utils.IsCommaOperator(inner) {
-		return "(" + text + ")"
+		return "(" + text + ")", true
 	}
-	return text
+	return text, true
 }
 
 func shouldAddParenthesesToUnaryExpressionReplacement(node *ast.Node) bool {
@@ -279,9 +324,12 @@ func shouldAddParenthesesToUnaryExpressionReplacement(node *ast.Node) bool {
 		return false
 	}
 
-	isExponentiationLeft := parent.Kind == ast.KindBinaryExpression &&
-		parent.AsBinaryExpression().OperatorToken.Kind == ast.KindAsteriskAsteriskToken &&
-		parent.AsBinaryExpression().Left == outer
+	isExponentiationLeft := false
+	if parent.Kind == ast.KindBinaryExpression {
+		if bin := parent.AsBinaryExpression(); bin != nil && bin.OperatorToken != nil {
+			isExponentiationLeft = bin.OperatorToken.Kind == ast.KindAsteriskAsteriskToken && bin.Left == outer
+		}
+	}
 
 	for current := node; current != outer; current = current.Parent {
 		if current.Parent.Kind == ast.KindParenthesizedExpression {
@@ -297,11 +345,11 @@ func shouldAddParenthesesToUnaryExpressionReplacement(node *ast.Node) bool {
 		(ast.IsAccessExpression(parent) && parent.Expression() == outer) ||
 		((parent.Kind == ast.KindCallExpression || parent.Kind == ast.KindNewExpression) && parent.Expression() == outer) ||
 		(parent.Kind == ast.KindTaggedTemplateExpression && parent.AsTaggedTemplateExpression().Tag == outer) ||
-		(parent.Kind == ast.KindExpressionWithTypeArguments && parent.Expression() == outer && utils.IsClassExtendsHeritageClause(parent.Parent))
+		(parent.Kind == ast.KindExpressionWithTypeArguments && parent.Expression() == outer && utils.IsClassExtendsHeritageClause(parent))
 }
 
 func isErasedTypeAssertion(node *ast.Node) bool {
-	if node == nil {
+	if node == nil || utils.IsJSDocTypeCastWrapper(node) {
 		return false
 	}
 	switch node.Kind {
@@ -334,44 +382,26 @@ func isNegativeOne(node *ast.Node) bool {
 		return false
 	}
 	operand := utils.ESTreeRuntimeExpression(unary.Operand)
-	if operand == nil || operand.Kind != ast.KindNumericLiteral {
-		return false
-	}
-	text := operand.AsNumericLiteral().Text
-	return text == "1" || utils.NormalizeNumericLiteral(text) == "1"
+	return operand != nil && operand.Kind == ast.KindNumericLiteral && operand.AsNumericLiteral().Text == "1"
 }
 
 func isLiteralZero(node *ast.Node) bool {
 	node = utils.ESTreeRuntimeExpression(node)
-	if node == nil || node.Kind != ast.KindNumericLiteral {
-		return false
-	}
-	text := node.AsNumericLiteral().Text
-	return text == "0" || utils.NormalizeNumericLiteral(text) == "0"
+	return node != nil && node.Kind == ast.KindNumericLiteral && node.AsNumericLiteral().Text == "0"
 }
 
-func needsMemberObjectParentheses(sf *ast.SourceFile, rawObject, replacementPos *ast.Node) bool {
-	if rawObject == nil || ast.IsParenthesizedExpression(rawObject) {
+func isDefinitelyDefinedLiteral(node *ast.Node) bool {
+	unwrapped := utils.SkipAssertionsAndParens(node)
+	if unwrapped == nil {
 		return false
 	}
-	switch rawObject.Kind {
-	case ast.KindIdentifier:
-		text := rawObject.Text()
-		if text != "let" && text != "async" {
-			return false
-		}
-	case ast.KindStringLiteral, ast.KindArrayLiteralExpression, ast.KindThisKeyword,
-		ast.KindSuperKeyword, ast.KindNoSubstitutionTemplateLiteral, ast.KindTemplateExpression,
-		ast.KindBigIntLiteral, ast.KindRegularExpressionLiteral,
-		ast.KindTrueKeyword, ast.KindFalseKeyword, ast.KindNullKeyword:
-		return false
-	}
-	return unicornutil.ShouldAddParenthesesToMemberExpressionObjectAt(sf, rawObject, replacementPos)
+	return utils.IsESTreeLiteralKind(unwrapped.Kind) ||
+		unwrapped.Kind == ast.KindNoSubstitutionTemplateLiteral ||
+		unwrapped.Kind == ast.KindTemplateExpression
 }
 
 func isNaNValue(ctx rule.RuleContext, node *ast.Node) bool {
-	unwrapped := utils.SkipAssertionsAndParens(node)
-	if unwrapped == nil || isPrimitiveOrRegexLiteral(unwrapped.Kind) {
+	if isDefinitelyDefinedLiteral(node) {
 		return false
 	}
 	value, ok := rulectx.For(ctx).EvalValue(node)
@@ -382,21 +412,20 @@ func isNaNValue(ctx rule.RuleContext, node *ast.Node) bool {
 	return ok && number.IsNaN()
 }
 
-func isPrimitiveOrRegexLiteral(kind ast.Kind) bool {
-	switch kind {
-	case ast.KindStringLiteral, ast.KindNumericLiteral, ast.KindBigIntLiteral,
-		ast.KindNoSubstitutionTemplateLiteral, ast.KindTemplateExpression,
-		ast.KindTrueKeyword, ast.KindFalseKeyword, ast.KindNullKeyword,
-		ast.KindRegularExpressionLiteral:
-		return true
-	default:
-		return false
-	}
-}
-
 func isKnownNonStringReceiver(ctx rule.RuleContext, node *ast.Node) bool {
 	if ast.IsInJSFile(node) {
-		return unicornutil.IsKnownNonStringSyntax(ctx, node)
+		// In JS files avoid allowJs TypeChecker inference over-classifying
+		// reassigned rest params or untyped constructors, while keeping JSDoc annotations.
+		jsCtx := ctx
+		jsCtx.TypeChecker = nil
+		return unicornutil.IsKnownNonStringWithAnnotations(jsCtx, node)
+	}
+	if ctx.TypeChecker != nil {
+		// Boxed `String` / `new String(...)` / subclasses also reject RegExp in `.includes()`.
+		if t := ctx.TypeChecker.GetTypeAtLocation(node); t != nil &&
+			unicornutil.ClassifyType(ctx, t, boxedStringClassifier) == unicornutil.TypeTarget {
+			return false
+		}
 	}
 	return unicornutil.IsKnownNonString(ctx, node)
 }
@@ -406,15 +435,17 @@ func isRegExpValue(ctx rule.RuleContext, node *ast.Node) bool {
 }
 
 func classifyRegExpValue(ctx rule.RuleContext, node *ast.Node, visiting map[*ast.Symbol]bool) unicornutil.TypeClass {
-	node = utils.ESTreeRuntimeExpression(node)
+	// Use SkipParentheses (not ESTreeRuntimeExpression) so inline JS JSDoc cast
+	// wrappers (`/** @type {RegExp} */ (x)`) stay visible for annotation and checker queries.
+	node = ast.SkipParentheses(node)
 	if node == nil {
 		return unicornutil.TypeUnknown
 	}
 
 	switch node.Kind {
-	case ast.KindStringLiteral, ast.KindNumericLiteral, ast.KindBigIntLiteral,
-		ast.KindNoSubstitutionTemplateLiteral, ast.KindTemplateExpression,
-		ast.KindTrueKeyword, ast.KindFalseKeyword, ast.KindNullKeyword:
+	case ast.KindRegularExpressionLiteral:
+		return unicornutil.TypeTarget
+	case ast.KindNoSubstitutionTemplateLiteral, ast.KindTemplateExpression:
 		return unicornutil.TypeNonTarget
 	case ast.KindSatisfiesExpression, ast.KindNonNullExpression:
 		return classifyRegExpValue(ctx, node.Expression(), visiting)
@@ -422,57 +453,66 @@ func classifyRegExpValue(ctx rule.RuleContext, node *ast.Node, visiting map[*ast
 		if class := unicornutil.ClassifyTypeAnnotation(ctx, node.Type(), regexpTypeClassifier); class != unicornutil.TypeUnknown {
 			return class
 		}
-		return classifyRegExpValue(ctx, node.Expression(), visiting)
-	case ast.KindRegularExpressionLiteral:
-		return unicornutil.TypeTarget
+		if t := ast.SkipTypeParentheses(node.Type()); t != nil &&
+			(t.Kind == ast.KindAnyKeyword || t.Kind == ast.KindUnknownKeyword || t.Kind == ast.KindJSDocAllType) {
+			return classifyRegExpValue(ctx, node.Expression(), visiting)
+		}
+		// Unresolved non-any/unknown assertion (e.g. `as typeof map["pattern"]`
+		// or an imported alias): let TypeChecker resolve the assertion node itself.
 	case ast.KindNewExpression, ast.KindCallExpression:
-		if node.Kind == ast.KindNewExpression || !ast.IsOptionalChain(node) {
-			callee := utils.ESTreeCallCallee(node.Expression())
-			if callee != nil && ast.IsIdentifier(callee) && callee.Text() == "RegExp" && unicornutil.IsGlobalReference(ctx, callee) {
-				return unicornutil.TypeTarget
+		if isGlobalRegExpCallee(ctx, node.Expression()) {
+			return unicornutil.TypeTarget
+		}
+		if ctx.TypeChecker == nil && node.Kind == ast.KindCallExpression {
+			if class := classifyLocalRegExpCallReturn(ctx, node.Expression()); class != unicornutil.TypeUnknown {
+				return class
 			}
 		}
 	case ast.KindBinaryExpression:
 		binary := node.AsBinaryExpression()
-		switch binary.OperatorToken.Kind {
-		case ast.KindCommaToken, ast.KindEqualsToken:
-			return classifyRegExpValue(ctx, binary.Right, visiting)
-		case ast.KindAmpersandAmpersandToken, ast.KindBarBarToken, ast.KindQuestionQuestionToken:
-			left := classifyRegExpValue(ctx, binary.Left, visiting)
-			right := classifyRegExpValue(ctx, binary.Right, visiting)
-			if left == unicornutil.TypeTarget && right == unicornutil.TypeTarget {
-				return unicornutil.TypeTarget
+		if binary != nil && binary.OperatorToken != nil {
+			switch binary.OperatorToken.Kind {
+			case ast.KindCommaToken, ast.KindEqualsToken, ast.KindAmpersandAmpersandToken:
+				return classifyRegExpValue(ctx, binary.Right, visiting)
+			case ast.KindBarBarToken, ast.KindQuestionQuestionToken:
+				if classifyRegExpValue(ctx, binary.Left, visiting) == unicornutil.TypeTarget {
+					return unicornutil.TypeTarget
+				}
+				return classifyRegExpValue(ctx, binary.Right, visiting)
 			}
 		}
 	case ast.KindConditionalExpression:
 		conditional := node.AsConditionalExpression()
-		if classifyRegExpValue(ctx, conditional.WhenTrue, visiting) == unicornutil.TypeTarget &&
-			classifyRegExpValue(ctx, conditional.WhenFalse, visiting) == unicornutil.TypeTarget {
+		if classifyRegExpValue(ctx, conditional.WhenTrue, visiting) == unicornutil.TypeTarget {
 			return unicornutil.TypeTarget
 		}
+		return classifyRegExpValue(ctx, conditional.WhenFalse, visiting)
 	case ast.KindIdentifier:
 		if ctx.Refs != nil {
 			if symbol := ctx.Refs.ResolveInFile(node); symbol != nil && len(symbol.Declarations()) == 1 && !visiting[symbol] {
 				decl := symbol.Declarations()[0]
-				if decl.Kind == ast.KindVariableDeclaration || decl.Kind == ast.KindParameter {
-					if annotation, optional := unicornutil.ValueTypeAnnotation(ctx, decl); annotation != nil && !optional {
+				if decl != nil && (decl.Kind == ast.KindVariableDeclaration || decl.Kind == ast.KindParameter) {
+					if annotation, _ := unicornutil.ValueTypeAnnotation(ctx, decl); annotation != nil {
 						if class := unicornutil.ClassifyTypeAnnotation(ctx, annotation, regexpTypeClassifier); class != unicornutil.TypeUnknown {
 							return class
 						}
 					}
 				}
-				if ast.IsVariableDeclaration(decl) && ast.IsVarConst(decl.Parent) &&
-					decl.Name() != nil && ast.IsIdentifier(decl.Name()) && decl.Initializer() != nil {
+				if initializer, ok := rulectx.For(ctx).ResolveIdentifierInitializer(node); ok {
 					if visiting == nil {
 						visiting = make(map[*ast.Symbol]bool, 4)
 					}
 					visiting[symbol] = true
 					defer delete(visiting, symbol)
-					if class := classifyRegExpValue(ctx, decl.Initializer(), visiting); class != unicornutil.TypeUnknown {
+					if class := classifyRegExpValue(ctx, initializer, visiting); class != unicornutil.TypeUnknown {
 						return class
 					}
 				}
 			}
+		}
+	default:
+		if utils.IsESTreeLiteralKind(node.Kind) {
+			return unicornutil.TypeNonTarget
 		}
 	}
 
@@ -485,6 +525,46 @@ func classifyRegExpValue(ctx rule.RuleContext, node *ast.Node, visiting map[*ast
 
 	if ctx.TypeChecker != nil {
 		return unicornutil.ClassifyType(ctx, ctx.TypeChecker.GetTypeAtLocation(node), regexpTypeClassifier)
+	}
+	return unicornutil.TypeUnknown
+}
+
+func isGlobalRegExpCallee(ctx rule.RuleContext, rawCallee *ast.Node) bool {
+	callee := utils.ESTreeCallCallee(rawCallee)
+	if callee == nil {
+		return false
+	}
+	if ast.IsIdentifier(callee) {
+		return callee.Text() == "RegExp" && unicornutil.IsGlobalReference(ctx, callee)
+	}
+	if ast.IsPropertyAccessExpression(callee) && !ast.IsOptionalChainRoot(callee) {
+		prop := callee.Name()
+		obj := utils.ESTreeRuntimeExpression(callee.Expression())
+		return prop != nil && ast.IsIdentifier(prop) && prop.Text() == "RegExp" &&
+			obj != nil && ast.IsIdentifier(obj) && obj.Text() == "globalThis" &&
+			unicornutil.IsGlobalReference(ctx, obj)
+	}
+	return false
+}
+
+func classifyLocalRegExpCallReturn(ctx rule.RuleContext, rawCallee *ast.Node) unicornutil.TypeClass {
+	if ctx.Refs == nil {
+		return unicornutil.TypeUnknown
+	}
+	callee := utils.ESTreeCallCallee(rawCallee)
+	if callee == nil || !ast.IsIdentifier(callee) {
+		return unicornutil.TypeUnknown
+	}
+	symbol := ctx.Refs.ResolveInFile(callee)
+	if symbol == nil || len(symbol.Declarations()) != 1 {
+		return unicornutil.TypeUnknown
+	}
+	decl := symbol.Declarations()[0]
+	if decl == nil {
+		return unicornutil.TypeUnknown
+	}
+	if annotation := unicornutil.CallableReturnTypeAnnotation(ctx, decl); annotation != nil {
+		return unicornutil.ClassifyTypeAnnotation(ctx, annotation, regexpTypeClassifier)
 	}
 	return unicornutil.TypeUnknown
 }

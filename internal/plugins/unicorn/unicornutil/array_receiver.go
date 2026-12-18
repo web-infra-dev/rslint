@@ -84,7 +84,8 @@ func IsIndexedCollection(ctx rule.RuleContext, node *ast.Node) bool {
 }
 
 // IsIndexedCollectionWithOptions applies rule-specific receiver policies to
-// indexed collections (Array, ReadonlyArray, tuples, and typed arrays).
+// indexed collections (Array, ReadonlyArray, tuples, and typed arrays),
+// always enabling type-checker fallback just like IsIndexedCollection.
 func IsIndexedCollectionWithOptions(ctx rule.RuleContext, node *ast.Node, options ArrayReceiverOptions) bool {
 	return classifyArrayReceiverInner(ctx, node, indexedCollectionTargets, knownNonIndexedCollectionNames, &arrayReceiverWalkState{
 		useTypeInformation: true,
@@ -630,7 +631,8 @@ func classifyArrayIdentifier(
 		// An explicit JSDoc annotation may deliberately leave the type unknown,
 		// except a variadic `@param {...T}` on a rest parameter, which still
 		// produces an array unless reassigned.
-		if class != arrayClassUnknown || (state.options.ReadJSDoc && utils.IsJSDocSyntaxNode(annotation) && annotation.Kind != ast.KindJSDocVariadicType) {
+		if class != arrayClassUnknown || (state.options.ReadJSDoc && utils.IsJSDocSyntaxNode(annotation) &&
+			(annotation.Kind != ast.KindJSDocVariadicType || !utils.IsRestParameterDeclaration(declaration))) {
 			return class
 		}
 	}

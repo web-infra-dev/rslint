@@ -15,6 +15,7 @@ const ruleName = 'unicorn/prefer-includes';
 interface ExpectedDiagnostic {
   messageId: string;
   message: string;
+  method: 'indexOf' | 'lastIndexOf' | 'some';
 }
 
 interface MirrorCase {
@@ -23,25 +24,28 @@ interface MirrorCase {
   errors?: ExpectedDiagnostic[];
   fixed?: string;
   suggested?: string;
-  runtime?: 'unchanged' | { before: string; suggested: string };
+  runtime?: 'unchanged' | 'no-fix' | { before: string; suggested: string };
 }
 
 const indexOfErr: ExpectedDiagnostic = {
   messageId: 'prefer-includes',
   message:
     'Use `.includes()`, rather than `.indexOf()`, when checking for existence.',
+  method: 'indexOf',
 };
 
 const lastIndexOfErr: ExpectedDiagnostic = {
   messageId: 'prefer-includes',
   message:
     'Use `.includes()`, rather than `.lastIndexOf()`, when checking for existence.',
+  method: 'lastIndexOf',
 };
 
 const someErr: ExpectedDiagnostic = {
   messageId: 'prefer-includes-over-some/error',
   message:
     'Use `.includes()` instead of `.some()` when checking value existence.',
+  method: 'some',
 };
 
 const someSuggestionMessage = 'Replace `.some()` with `.includes()`.';
@@ -976,6 +980,20 @@ function buildRuntimeCases(): MirrorCase[] {
     }
   }
 
+  // String RegExp searches retain results across constructors and comparison polarity (must not autofix).
+  for (const initializer of ['/a/', 'RegExp("a")', 'new RegExp("a", "i")']) {
+    for (const method of ['indexOf', 'lastIndexOf'] as const) {
+      for (const found of [false, true]) {
+        for (const comparison of ['!== -1', '>= 0', '=== -1', '< 0']) {
+          cases.push({
+            code: `const pattern = ${initializer};\nconst value = ${found ? 'String(pattern)' : '"missing"'};\nvalue.${method}(pattern) ${comparison};`,
+            runtime: 'no-fix',
+          });
+        }
+      }
+    }
+  }
+
   // Known arrays with RegExp identity searches preserve runtime results.
   for (const initializer of [
     '[pattern]',
@@ -1005,34 +1023,41 @@ function buildRuntimeCases(): MirrorCase[] {
   // Sequence search arguments & fromIndex arguments preserve evaluation order and results.
   for (const receiver of ['"abb"', '["a", "b", "b"]']) {
     for (const method of ['indexOf', 'lastIndexOf'] as const) {
-      for (const [comparison, negative] of [
-        ['!== -1', false],
-        ['!= -1', false],
-        ['> -1', false],
-        ['>= 0', false],
-        ['=== -1', true],
-        ['== -1', true],
-        ['<= -1', true],
-        ['< 0', true],
-      ] as const) {
-        const header = `const calls = [];\nfunction getReceiver() { calls.push("receiver"); return ${receiver}; }\n`;
-        const footer =
-          '\nconst result = search();\nJSON.stringify({calls, result});';
-        cases.push({
-          code: `${header}function search() {return(getReceiver(/* receiver */).${method}((calls.push("first"), calls.push(/* search */ "second"), "b"))) ${comparison};}${footer}`,
-          errors: [method === 'indexOf' ? indexOfErr : lastIndexOfErr],
-          fixed: `${header}function search() {return ${negative ? '!' : ''}getReceiver(/* receiver */).includes((calls.push("first"), calls.push(/* search */ "second"), "b"));}${footer}`,
-          runtime: 'unchanged',
-        });
+      for (const needle of ['b', 'z']) {
+        for (const [comparison, negative] of [
+          ['!== -1', false],
+          ['!= -1', false],
+          ['> -1', false],
+          ['>= 0', false],
+          ['=== -1', true],
+          ['== -1', true],
+          ['<= -1', true],
+          ['< 0', true],
+        ] as const) {
+          const header = `const calls = [];\nfunction getReceiver() { calls.push("receiver"); return ${receiver}; }\n`;
+          const footer =
+            '\nconst result = search();\nJSON.stringify({calls, result});';
+          cases.push({
+            code: `${header}function search() {return(getReceiver(/* receiver */).${method}((calls.push("first"), calls.push(/* search */ "second"), "${needle}"))) ${comparison};}${footer}`,
+            errors: [method === 'indexOf' ? indexOfErr : lastIndexOfErr],
+            fixed: `${header}function search() {return ${negative ? '!' : ''}getReceiver(/* receiver */).includes((calls.push("first"), calls.push(/* search */ "second"), "${needle}"));}${footer}`,
+            runtime: 'unchanged',
+          });
+        }
       }
     }
     for (const fromIndex of [0, 2, 3, -1]) {
-      cases.push({
-        code: `const calls = [];\nconst result = ${receiver}.indexOf((calls.push("search"), "b"), (calls.push(/* keep */ "from"), ${fromIndex})) !== -1;\nJSON.stringify({calls, result});`,
-        errors: [indexOfErr],
-        fixed: `const calls = [];\nconst result = ${receiver}.includes((calls.push("search"), "b"), (calls.push(/* keep */ "from"), ${fromIndex}));\nJSON.stringify({calls, result});`,
-        runtime: 'unchanged',
-      });
+      for (const sequenceSearch of [false, true]) {
+        const searchText = sequenceSearch
+          ? '(calls.push("search"), "b")'
+          : '"b"';
+        cases.push({
+          code: `const calls = [];\nconst result = ${receiver}.indexOf(${searchText}, (calls.push(/* keep */ "from"), ${fromIndex})) !== -1;\nJSON.stringify({calls, result});`,
+          errors: [indexOfErr],
+          fixed: `const calls = [];\nconst result = ${receiver}.includes(${searchText}, (calls.push(/* keep */ "from"), ${fromIndex}));\nJSON.stringify({calls, result});`,
+          runtime: 'unchanged',
+        });
+      }
     }
   }
 
@@ -1074,6 +1099,30 @@ function applyEdits(
         text.slice(0, edit.startPos) + edit.text + text.slice(edit.endPos),
       code,
     );
+}
+
+function expectedDiagnosticRanges(code: string, errors: ExpectedDiagnostic[]) {
+  const ranges: {
+    start: { line: number; column: number };
+    end: { line: number; column: number };
+  }[] = [];
+  let cursor = 0;
+  for (const err of errors) {
+    const pattern = new RegExp(`(?:\\.|\\*/)\\s*(${err.method})\\b`, 'g');
+    pattern.lastIndex = cursor;
+    const match = pattern.exec(code);
+    expect(match, `missing method ${err.method} in ${code}`).not.toBeNull();
+    const methodOffset = match!.index + match![0].length - err.method.length;
+    const before = code.slice(0, methodOffset);
+    const line = before.split('\n').length;
+    const column = before.length - before.lastIndexOf('\n');
+    ranges.push({
+      start: { line, column },
+      end: { line, column: column + err.method.length },
+    });
+    cursor = methodOffset + err.method.length;
+  }
+  return ranges;
 }
 
 async function verifyCases(cases: MirrorCase[], typed = false) {
@@ -1119,18 +1168,22 @@ async function verifyCases(cases: MirrorCase[], typed = false) {
     const diagnostics = result.diagnostics.filter(
       (d) => path.resolve(root, d.filePath) === file,
     );
+    const expectedErrors = item.errors ?? [];
+    const expectedRanges = expectedDiagnosticRanges(item.code, expectedErrors);
     expect(
       diagnostics.map((d) => ({
         ruleName: d.ruleName,
         messageId: d.messageId,
         message: d.message,
+        range: d.range,
       })),
       item.code,
     ).toEqual(
-      (item.errors ?? []).map((err) => ({
+      expectedErrors.map((err, idx) => ({
         ruleName,
         messageId: err.messageId,
         message: err.message,
+        range: expectedRanges[idx],
       })),
     );
 
@@ -1157,7 +1210,10 @@ async function verifyCases(cases: MirrorCase[], typed = false) {
         : [],
     );
 
-    if (item.runtime === 'unchanged') {
+    if (item.runtime === 'no-fix') {
+      expect(fixedFiles.has(file), item.code).toBe(false);
+      expect(() => runInNewContext(item.code), item.code).not.toThrow();
+    } else if (item.runtime === 'unchanged') {
       const output = fixedFiles.get(file);
       expect(output, item.code).toBe(item.fixed);
       expect(runInNewContext(output!), item.code).toBe(

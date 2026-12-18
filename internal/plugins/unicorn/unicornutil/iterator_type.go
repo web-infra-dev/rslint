@@ -55,7 +55,7 @@ var iteratorUnionTypes = func() TypeClassifierOptions {
 // Even when newer lib declarations expose `IteratorObject#includes`, iterators
 // may not support `.includes()` at runtime.
 func MayContainIteratorType(ctx *rule.RuleContext, expression *ast.Node) bool {
-	if ctx.TypeChecker == nil || expression == nil || ast.IsInJSFile(expression) {
+	if ctx == nil || ctx.TypeChecker == nil || expression == nil {
 		return false
 	}
 	t := ctx.TypeChecker.GetTypeAtLocation(expression)
@@ -79,6 +79,9 @@ func isArrayForIterator(ctx *rule.RuleContext, expression *ast.Node) bool {
 
 func iteratorTypesAt(ctx *rule.RuleContext, expression *ast.Node) TypeClassifierOptions {
 	options := iteratorTypes
+	if ctx.Refs == nil {
+		return options
+	}
 	for name := range iteratorTypes.TargetTypeNames.Keys() {
 		if !ctx.Refs.IsNameDefinedInFileWithMeaning(expression, name, ast.SymbolFlagsValue|ast.SymbolFlagsType|ast.SymbolFlagsNamespace|ast.SymbolFlagsAlias) {
 			continue

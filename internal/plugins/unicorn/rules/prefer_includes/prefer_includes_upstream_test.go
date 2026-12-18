@@ -20,13 +20,29 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
+func isIdentPart(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '$'
+}
+
 func indexInvalid(filename, code, method, output string) rule_tester.InvalidTestCase {
-	idx := strings.Index(code, "."+method)
+	idx := -1
+	for searchFrom := 0; searchFrom < len(code); {
+		rel := strings.Index(code[searchFrom:], method)
+		if rel < 0 {
+			break
+		}
+		pos := searchFrom + rel
+		end := pos + len(method)
+		prevOK := pos > 0 && !isIdentPart(code[pos-1]) && (code[pos-1] == '.' || code[pos-1] == '/' || code[pos-1] == ' ' || code[pos-1] == '\t' || code[pos-1] == '\n')
+		nextOK := end == len(code) || !isIdentPart(code[end])
+		if prevOK && nextOK {
+			idx = pos
+			break
+		}
+		searchFrom = end
+	}
 	if idx < 0 {
-		// Handle comment or whitespace between `.` and method name.
-		idx = strings.LastIndex(code, method)
-	} else {
-		idx++
+		panic("indexInvalid: could not locate method " + method + " in: " + code)
 	}
 	before := code[:idx]
 	line := strings.Count(before, "\n") + 1
@@ -57,15 +73,15 @@ func someInvalid(filename, code, output, suggestion string) rule_tester.InvalidT
 	if output != "" {
 		tc.Output = []string{output}
 	}
-	searchFrom := 0
-	for {
+	for searchFrom := 0; searchFrom < len(code); {
 		rel := strings.Index(code[searchFrom:], "some")
 		if rel < 0 {
 			break
 		}
 		pos := searchFrom + rel
-		// Match only `.some` or `*/some` method name occurrences.
-		if pos > 0 && (code[pos-1] == '.' || code[pos-1] == '/') {
+		end := pos + len("some")
+		// Match only `.some` or `*/some` property identifier occurrences with clean boundaries.
+		if pos > 0 && (code[pos-1] == '.' || code[pos-1] == '/') && (end == len(code) || !isIdentPart(code[end])) {
 			before := code[:pos]
 			line := strings.Count(before, "\n") + 1
 			column := ecmascript.StringCodeUnitCount(before[strings.LastIndexByte(before, '\n')+1:]) + 1
@@ -78,9 +94,12 @@ func someInvalid(filename, code, output, suggestion string) rule_tester.InvalidT
 				EndColumn: column + len("some"),
 			})
 		}
-		searchFrom = pos + len("some")
+		searchFrom = end
 	}
-	if suggestion != "" && len(tc.Errors) > 0 {
+	if len(tc.Errors) == 0 {
+		panic("someInvalid: could not locate .some in: " + code)
+	}
+	if suggestion != "" {
 		tc.Errors[0].Suggestions = []rule_tester.InvalidTestCaseSuggestion{{
 			MessageId: "prefer-includes-over-some/suggestion",
 			Output:    suggestion,

@@ -49,7 +49,7 @@ func SpaceAroundKeywordFixes(sourceFile *ast.SourceFile, node *ast.Node) []rule.
 
 	// Problematic keyword tokens are lowercase ASCII words; skip token scanning
 	// unless the adjacent byte can end/start one.
-	if textRange.Pos() > 0 && isASCIILower(sourceText[textRange.Pos()-1]) {
+	if textRange.Pos() > 0 && textRange.Pos() <= len(sourceText) && isASCIILower(sourceText[textRange.Pos()-1]) {
 		if before, ok := utils.TokenBeforePosition(sourceFile, textRange.Pos()); ok &&
 			before.End == textRange.Pos() && isProblematicKeywordToken(before) {
 			fixes = append(fixes, rule.RuleFixReplaceRange(
@@ -59,7 +59,7 @@ func SpaceAroundKeywordFixes(sourceFile *ast.SourceFile, node *ast.Node) []rule.
 		}
 	}
 
-	if textRange.End() < len(sourceText) && isASCIILower(sourceText[textRange.End()]) {
+	if textRange.End() >= 0 && textRange.End() < len(sourceText) && isASCIILower(sourceText[textRange.End()]) {
 		if after, ok := utils.TokenAtOrAfter(sourceFile, textRange.End()); ok &&
 			after.Start == textRange.End() && isProblematicKeywordToken(after) {
 			fixes = append(fixes, rule.RuleFixReplaceRange(
