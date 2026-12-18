@@ -630,24 +630,33 @@ func isReferencedByNestedFunction(ctx rule.RuleContext, declarator, loopNode *as
 	return false
 }
 
+func isVariableScopeBoundary(node, cur *ast.Node) bool {
+	if cur.Kind == ast.KindClassStaticBlockDeclaration {
+		return true
+	}
+	if cur.Kind == ast.KindPropertyDeclaration {
+		init := cur.Initializer()
+		return init != nil && isDescendantOf(node, init)
+	}
+	return unicornutil.IsRuntimeFunctionBoundary(node, cur)
+}
+
 func enclosingVariableScope(node *ast.Node) *ast.Node {
 	for cur := node.Parent; cur != nil; cur = cur.Parent {
-		if cur.Kind == ast.KindSourceFile ||
-			cur.Kind == ast.KindClassStaticBlockDeclaration ||
-			unicornutil.IsRuntimeFunctionBoundary(node, cur) {
+		if cur.Kind == ast.KindSourceFile || isVariableScopeBoundary(node, cur) {
 			return cur
 		}
 	}
 	return nil
 }
 
-// outermostNestedFunction returns the outermost runtime function container
+// outermostNestedFunction returns the outermost deferred variable scope
 // strictly inside targetScope that encloses ref, or nil if ref lives directly
 // in targetScope.
 func outermostNestedFunction(ref, targetScope *ast.Node) *ast.Node {
 	var outer *ast.Node
 	for cur := ref.Parent; cur != nil && cur != targetScope; cur = cur.Parent {
-		if cur.Kind == ast.KindClassStaticBlockDeclaration || unicornutil.IsRuntimeFunctionBoundary(ref, cur) {
+		if isVariableScopeBoundary(ref, cur) {
 			outer = cur
 		}
 	}

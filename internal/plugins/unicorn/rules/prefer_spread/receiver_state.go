@@ -42,7 +42,7 @@ var numberTypeOptions = unicornutil.TypeClassifierOptions{
 }
 
 func hasTypeInfo(ctx rule.RuleContext) bool {
-	return ctx.TypeChecker != nil && !ast.IsSourceFileJS(ctx.SourceFile)
+	return ctx.TypeChecker != nil
 }
 
 func unwrapChainAndTS(node *ast.Node) *ast.Node {
@@ -371,18 +371,6 @@ func isKnownNonNumber(ctx rule.RuleContext, node *ast.Node) bool {
 				return class == unicornutil.TypeNonTarget
 			}
 		}
-	}
-	unwrapped := unwrapChainAndTS(node)
-	if unwrapped == nil {
-		return false
-	}
-	switch unwrapped.Kind {
-	case ast.KindArrayLiteralExpression, ast.KindObjectLiteralExpression,
-		ast.KindFunctionExpression, ast.KindArrowFunction, ast.KindClassExpression,
-		ast.KindTemplateExpression, ast.KindNoSubstitutionTemplateLiteral,
-		ast.KindStringLiteral, ast.KindBigIntLiteral, ast.KindRegularExpressionLiteral,
-		ast.KindTrueKeyword, ast.KindFalseKeyword, ast.KindNullKeyword, ast.KindNewExpression:
-		return true
 	}
 	return false
 }
@@ -839,8 +827,9 @@ func isClassName(node *ast.Node) bool {
 	if node == nil {
 		return false
 	}
-	if node.Kind == ast.KindPropertyAccessExpression {
-		node = node.AsPropertyAccessExpression().Name()
+	if ast.IsAccessExpression(node) {
+		_, prop := utils.MemberExpressionParts(node)
+		node = utils.ESTreeRuntimeExpression(prop)
 	}
 	if node == nil || !ast.IsIdentifier(node) {
 		return false
@@ -850,10 +839,16 @@ func isClassName(node *ast.Node) bool {
 }
 
 func isMethodNamed(node *ast.Node, methodName string) bool {
-	_, ok := unicornutil.MatchDotMethodCall(node, unicornutil.DotMethodCallOptions{
-		Method: methodName,
-	})
-	return ok
+	if node == nil || !ast.IsCallExpression(node) {
+		return false
+	}
+	callee := utils.ESTreeRuntimeExpression(node.Expression())
+	if callee == nil || !ast.IsAccessExpression(callee) {
+		return false
+	}
+	_, prop := utils.MemberExpressionParts(callee)
+	prop = utils.ESTreeRuntimeExpression(prop)
+	return prop != nil && ast.IsIdentifier(prop) && prop.Text() == methodName
 }
 
 func isKnownNonArrayCall(ctx rule.RuleContext, node *ast.Node) bool {
@@ -1000,7 +995,7 @@ func getArrayIsArrayTestState(ctx rule.RuleContext, test, receiver *ast.Node) re
 
 func isArrayIsArrayCallWithArgument(ctx rule.RuleContext, node, receiver *ast.Node) bool {
 	one := 1
-	call, ok := unicornutil.MatchDotMethodCall(node, unicornutil.DotMethodCallOptions{
+	call, ok := unicornutil.MatchDotMethodCall(utils.ESTreeRuntimeExpression(node), unicornutil.DotMethodCallOptions{
 		Method:              "isArray",
 		ArgumentsLength:     &one,
 		RejectSpreadElement: true,
@@ -1008,40 +1003,7 @@ func isArrayIsArrayCallWithArgument(ctx rule.RuleContext, node, receiver *ast.No
 	if !ok || !isGlobalIdentifierNamed(ctx, call.Object, "Array") {
 		return false
 	}
-	return isSameReceiverReference(ctx, call.Call.Arguments()[0], receiver)
-}
-
-func isSameReceiverReference(ctx rule.RuleContext, left, right *ast.Node) bool {
-	left = unwrapChainAndTS(left)
-	right = unwrapChainAndTS(right)
-	if left == nil || right == nil || !unicornutil.IsSameReference(left, right) {
-		return false
-	}
-	if ast.IsIdentifier(left) && ast.IsIdentifier(right) {
-		return sameIdentifierBinding(ctx, left, right)
-	}
-	if ast.IsAccessExpression(left) && ast.IsAccessExpression(right) {
-		if !isSameReceiverReference(ctx, left.Expression(), right.Expression()) {
-			return false
-		}
-		if left.Kind == ast.KindElementAccessExpression && right.Kind == ast.KindElementAccessExpression {
-			return isSameReceiverReference(ctx, left.AsElementAccessExpression().ArgumentExpression, right.AsElementAccessExpression().ArgumentExpression)
-		}
-		return true
-	}
-	return true
-}
-
-func sameIdentifierBinding(ctx rule.RuleContext, left, right *ast.Node) bool {
-	if ctx.Refs == nil {
-		return left.Text() == right.Text()
-	}
-	leftSym := ctx.Refs.ResolveInFile(left)
-	rightSym := ctx.Refs.ResolveInFile(right)
-	if leftSym != nil || rightSym != nil {
-		return leftSym == rightSym
-	}
-	return left.Text() == right.Text()
+	return unicornutil.IsSameBoundReference(ctx, call.Call.Arguments()[0], receiver)
 }
 
 func isDescendantOf(node, ancestor *ast.Node) bool {

@@ -44,6 +44,19 @@ func TestPreferSpreadExtras(t *testing.T) {
 		tsValid(`(object?.a as string[])?.slice()`),
 		// `using` / `await using` const-like flags must not be resolved as plain `const`.
 		tsValid(`using x = String(v); x.slice();`),
+		// Checked/typed JS uses available TypeChecker information.
+		jsValid("// @ts-check\n/** @param {ArrayLike<string>} items */\nfunction copy(items) { return Array.from(items); }"),
+		jsValid("// @ts-check\n/** @param {Uint8Array} bytes */\nfunction copy(bytes) { return bytes.slice(); }"),
+		jsValid("/** @type {string} */ (foo).concat(1)"),
+		jsValid("const user = {name: 'Ada'};\nconst getName = () => user.name;\ngetName().concat(1);"),
+		// Negative `Array.isArray` checks with parenthesized operand or equivalent static computed keys.
+		jsValid("function copy(x) { if (!(Array.isArray(x))) return x.slice(); }"),
+		jsValid("function copy(o) { if (!Array.isArray(o[`name`])) return o['name'].slice(); }"),
+		jsValid("function copy(o) { if (!Array.isArray(o['a' + 'b'])) return o.ab.slice(); }"),
+		// String-returning `.join()` calls (optional/computed) and capitalized computed property names.
+		jsValid("const items = ['a', 'b']; (items?.join('')).slice();"),
+		jsValid("const join = 'join'; ['a', 'b'][join]('').slice();"),
+		jsValid("const Name = 'name'; const user = {name: 'Ada'}; user[Name].slice();"),
 	}
 
 	invalid := []rule_tester.InvalidTestCase{
@@ -84,13 +97,6 @@ func TestPreferSpreadExtras(t *testing.T) {
 			FileName: "file.js",
 			Output:   []string{`[...(a || b)]`},
 			Errors:   []rule_tester.InvalidTestCaseError{errOf("array-slice", msgArraySlice)},
-		},
-		// JS JSDoc cast comments must not be treated as TS annotations in JS files.
-		{
-			Code:     `/** @type {string} */ (foo).concat(1)`,
-			FileName: "file.js",
-			Output:   []string{`/** @type {string} */ [...(foo), 1]`},
-			Errors:   []rule_tester.InvalidTestCaseError{errOf("array-concat", msgArrayConcat)},
 		},
 		// Parenthesized optional chain inside non-null assertion still has parens.
 		{
@@ -190,9 +196,114 @@ func TestPreferSpreadExtras(t *testing.T) {
 			FileName: "file.js",
 			Errors:   []rule_tester.InvalidTestCaseError{errOf("array-concat", msgArrayConcat)},
 		},
+		// Class field initializer referencing the `for…of` destination can run during iteration.
+		{
+			Code:     "class Item { index = out.length; }\nconst out = [];\nfor (const x of [new Item().index]) out.push(x);",
+			FileName: "file.js",
+			Errors: []rule_tester.InvalidTestCaseError{
+				errOf("for-of", msgForOf, suggestSpread("class Item { index = out.length; }\nconst out = [...[new Item().index]];")),
+			},
+		},
+		{
+			Code:     "class Item { accessor index = out.length; }\nconst out = [];\nfor (const x of [new Item().index]) out.push(x);",
+			FileName: "file.ts",
+			Errors: []rule_tester.InvalidTestCaseError{
+				errOf("for-of", msgForOf, suggestSpread("class Item { accessor index = out.length; }\nconst out = [...[new Item().index]];")),
+			},
+		},
+		// Post-loop class declaration cannot run during iteration and autofixes.
+		{
+			Code:     "const out = [];\nfor (const x of xs) out.push(x);\nclass Item { index = out.length; }",
+			FileName: "file.js",
+			Output:   []string{"const out = [...xs];\nclass Item { index = out.length; }"},
+			Errors:   []rule_tester.InvalidTestCaseError{errOf("for-of", msgForOf)},
+		},
+		// Uncertain `.concat()` receivers with mutable member reads or unknown `Object.freeze` argument withhold edits.
+		{
+			Code:     `function append(xs) { return Object.freeze(xs).concat([1]); }`,
+			FileName: "file.js",
+			Errors:   []rule_tester.InvalidTestCaseError{errOf("array-concat", msgArrayConcat)},
+		},
+		{
+			Code:     "const getVal = () => externalObj.items;\ngetVal().concat(1);",
+			FileName: "file.js",
+			Errors:   []rule_tester.InvalidTestCaseError{errOf("array-concat", msgArrayConcat)},
+		},
+		// Statically known `Object.freeze` array literal receiver still autofixes.
+		{
+			Code:     `Object.freeze([1]).concat([2]);`,
+			FileName: "file.js",
+			Output:   []string{`[...Object.freeze([1]), 2];`},
+			Errors:   []rule_tester.InvalidTestCaseError{errOf("array-concat", msgArrayConcat)},
+		},
+		// Parenthesized `.entries()` and `.toArray()` match through outer parentheses.
+		{
+			Code:     `const out = []; for (const [i, n] of ([4, 5].entries())) out[i] = n;`,
+			FileName: "file.js",
+			Output:   []string{`const out = [...[4, 5]];`},
+			Errors:   []rule_tester.InvalidTestCaseError{errOf("for-of", msgForOf)},
+		},
+		{
+			Code:     `Array.from([...(it.toArray()), ...xs]);`,
+			FileName: "file.js",
+			Output:   []string{`[...(it.toArray()), ...xs];`},
+			Errors:   []rule_tester.InvalidTestCaseError{errOf("array-from", msgArrayFrom)},
+		},
+		// Typed TS knows `[x]` is not a number, so `Array([x]).keys()` is not a range.
+		{
+			Code:     `function range(x: unknown) { return Array.from(Array([x]).keys()); }`,
+			FileName: "file.ts",
+			Errors: []rule_tester.InvalidTestCaseError{
+				errOf("array-from", msgArrayFrom, suggestSpread(`function range(x: unknown) { return [...Array([x]).keys()]; }`)),
+			},
+		},
+		// Checked JS without JSDoc non-array type still autofixes ordinary calls.
+		{
+			Code:     "// @ts-check\nfunction copy(xs) { return xs.slice(); }",
+			FileName: "file.js",
+			Output:   []string{"// @ts-check\nfunction copy(xs) { return [...xs]; }"},
+			Errors:   []rule_tester.InvalidTestCaseError{errOf("array-slice", msgArraySlice)},
+		},
 	}
 
-	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &r, valid, invalid)
+	t.Run("default", func(t *testing.T) {
+		rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &r, valid, invalid)
+	})
+
+	// Syntax-only JS cases (no TypeChecker) verify untyped fallbacks.
+	t.Run("syntax-only", func(t *testing.T) {
+		syntaxOnly := prefer_spread.PreferSpreadRule
+		baseRun := syntaxOnly.Run
+		syntaxOnly.Run = func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+			ctx.TypeChecker = nil
+			return baseRun(ctx, options)
+		}
+		rule_tester.RunRuleTester(
+			fixtures.GetRootDir(),
+			"tsconfig.json",
+			t,
+			&syntaxOnly,
+			[]rule_tester.ValidTestCase{
+				// Unevaluated non-static array literal in untyped JS is skipped as a potential range.
+				jsValid(`function range(x) { return Array.from(Array([x]).keys()); }`),
+			},
+			[]rule_tester.InvalidTestCase{
+				// Without a TypeChecker, JS JSDoc cast comments are not treated as TS annotations.
+				{
+					Code:     `/** @type {string} */ (foo).concat(1)`,
+					FileName: "file.js",
+					Output:   []string{`/** @type {string} */ [...(foo), 1]`},
+					Errors:   []rule_tester.InvalidTestCaseError{errOf("array-concat", msgArrayConcat)},
+				},
+				// Without a TypeChecker, arrow-wrapped mutable member read reports without autofix.
+				{
+					Code:     "const user = {name: 'Ada'};\nconst getName = () => user.name;\ngetName().concat(1);",
+					FileName: "file.js",
+					Errors:   []rule_tester.InvalidTestCaseError{errOf("array-concat", msgArrayConcat)},
+				},
+			},
+		)
+	})
 }
 
 func TestPreferSpreadEditDemand(t *testing.T) {

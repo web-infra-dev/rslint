@@ -295,6 +295,7 @@ func TestStaticEvaluatorNoSideEffectsHelpers(t *testing.T) {
 	rootDir := fixtures.GetRootDir()
 	filePath := tspath.ResolvePath(rootDir.Dir, "file.ts")
 	code := `
+		declare const xs: unknown;
 		const arr = [1, 2];
 		const str = "hello";
 		const num = 2 + 3;
@@ -303,6 +304,12 @@ func TestStaticEvaluatorNoSideEffectsHelpers(t *testing.T) {
 		const nestedMutableMember = ({ a: obj.a }).a;
 		const mutableMember = obj.a;
 		const safeGlobal = Math.PI;
+		const frozenStatic = Object.freeze([1, 2]);
+		const frozenUnknown = Object.freeze(xs);
+		const frozenMutable = Object.freeze(obj.a);
+		const getObjProp = () => obj.a;
+		const arrowMutableCall = getObjProp();
+		const propKeyNotRef = ({ mutableMember: 1 });
 	`
 	fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{filePath: code})
 	program, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", hostfs.CreateCompilerHost(rootDir.Dir, fs))
@@ -335,5 +342,20 @@ func TestStaticEvaluatorNoSideEffectsHelpers(t *testing.T) {
 	}
 	if !evaluator.HasPotentiallyMutableMemberAccess(findVariableInitializer(t, source, "nestedMutableMember")) {
 		t.Fatal("HasPotentiallyMutableMemberAccess(nestedMutableMember) = false, want true")
+	}
+	if evaluator.HasPotentiallyMutableMemberAccess(findVariableInitializer(t, source, "frozenStatic")) {
+		t.Fatal("HasPotentiallyMutableMemberAccess(frozenStatic) = true, want false")
+	}
+	if !evaluator.HasPotentiallyMutableMemberAccess(findVariableInitializer(t, source, "frozenUnknown")) {
+		t.Fatal("HasPotentiallyMutableMemberAccess(frozenUnknown) = false, want true")
+	}
+	if !evaluator.HasPotentiallyMutableMemberAccess(findVariableInitializer(t, source, "frozenMutable")) {
+		t.Fatal("HasPotentiallyMutableMemberAccess(frozenMutable) = false, want true")
+	}
+	if !evaluator.HasPotentiallyMutableMemberAccess(findVariableInitializer(t, source, "arrowMutableCall")) {
+		t.Fatal("HasPotentiallyMutableMemberAccess(arrowMutableCall) = false, want true")
+	}
+	if evaluator.HasPotentiallyMutableMemberAccess(findVariableInitializer(t, source, "propKeyNotRef")) {
+		t.Fatal("HasPotentiallyMutableMemberAccess(propKeyNotRef) = true, want false")
 	}
 }

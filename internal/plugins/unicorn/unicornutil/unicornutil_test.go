@@ -720,6 +720,68 @@ func TestIsSameReference(t *testing.T) {
 	}
 }
 
+func TestIsSameBoundReference(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		code string
+		want bool
+	}{
+		{
+			name: "template and quoted computed key",
+			code: "function f(o) { const a = o[`name`]; const b = o['name']; }",
+			want: true,
+		},
+		{
+			name: "concatenated computed key and dot property",
+			code: "function f(o) { const a = o['a' + 'b']; const b = o.ab; }",
+			want: true,
+		},
+		{
+			name: "same dynamic key binding",
+			code: "function f(o, k) { const a = o[k]; const b = o[k]; }",
+			want: true,
+		},
+		{
+			name: "shadowed dynamic key binding",
+			code: "function f(o, k) { const a = o[k]; { const k = 1; const b = o[k]; } }",
+			want: false,
+		},
+		{
+			name: "shadowed receiver binding",
+			code: "function f(o) { const a = o.name; { const o = {}; const b = o.name; } }",
+			want: false,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			testRule := rule.Rule{
+				Name: "test/is-same-bound-reference",
+				Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
+					var inits []*ast.Node
+					return rule.RuleListeners{
+						ast.KindVariableDeclaration: func(n *ast.Node) {
+							if n.Name() != nil && (n.Name().Text() == "a" || n.Name().Text() == "b") {
+								inits = append(inits, n.AsVariableDeclaration().Initializer)
+							}
+						},
+						rule.ListenerOnExit(ast.KindSourceFile): func(n *ast.Node) {
+							if len(inits) != 2 {
+								ctx.ReportNode(n, rule.RuleMessage{Id: "count", Description: "expected 2 initializers"})
+								return
+							}
+							if got := IsSameBoundReference(ctx, inits[0], inits[1]); got != test.want {
+								ctx.ReportNode(n, rule.RuleMessage{Id: "mismatch", Description: "IsSameBoundReference mismatch"})
+							}
+						},
+					}
+				},
+			}
+			rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &testRule, []rule_tester.ValidTestCase{
+				{Code: test.code, FileName: "file.js"},
+			}, nil)
+		})
+	}
+}
+
 func TestIsSameComparisonOperand(t *testing.T) {
 	for _, test := range []struct {
 		left, right string

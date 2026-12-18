@@ -361,7 +361,7 @@ func isPreferIteratorConcatArrayLiteral(node *ast.Node) bool {
 		if elem.Kind != ast.KindSpreadElement {
 			return false
 		}
-		if _, isToArray := unicornutil.MatchDotMethodCall(elem.Expression(), unicornutil.DotMethodCallOptions{
+		if _, isToArray := unicornutil.MatchDotMethodCall(utils.ESTreeRuntimeExpression(elem.Expression()), unicornutil.DotMethodCallOptions{
 			Method:          "toArray",
 			ArgumentsLength: &zero,
 		}); isToArray {
@@ -503,7 +503,7 @@ func (s *ruleState) getForOfIterableNode(forOf *ast.ForInOrOfStatement, arrayNam
 	}
 
 	zero := 0
-	entriesCall, ok := unicornutil.MatchDotMethodCall(forOf.Expression, unicornutil.DotMethodCallOptions{
+	entriesCall, ok := unicornutil.MatchDotMethodCall(utils.ESTreeRuntimeExpression(forOf.Expression), unicornutil.DotMethodCallOptions{
 		Method:          "entries",
 		ArgumentsLength: &zero,
 	})

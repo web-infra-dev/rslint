@@ -77,13 +77,15 @@ func (safety *staticControlFlowSafety) hasMutableMember(node *ast.Node) bool {
 	if node == nil || ast.IsTypeNode(node) {
 		return false
 	}
-	if _, ok := safety.passThroughArgument(node); ok {
+	if argument, ok := safety.passThroughArgument(node); ok &&
+		safety.safeValue(argument, false) && safety.evaluator.evalValue(argument).ok {
 		return false
 	}
 	switch node.Kind {
-	case ast.KindFunctionExpression, ast.KindArrowFunction, ast.KindClassExpression:
-		return false
 	case ast.KindIdentifier:
+		if utils.IsNonReferenceIdentifier(node) {
+			return false
+		}
 		initializer, symbol, ok := safety.evaluator.resolveIdentifierInitializer(node)
 		if !ok || utils.GetVarDeclListKind(symbol.Declarations()[0].Parent) != "const" {
 			return false

@@ -66,7 +66,17 @@ func concatSuggestions(spreadable, notSpreadable, testArg, spreadAll string) []r
 }
 
 func TestPreferSpreadUpstream(t *testing.T) {
+	// The Go RuleTester always compiles with tsconfig.json (including file.js).
+	// Upstream runs its JS suite under syntax-only Espree and its TS suite with
+	// type information, so hide the checker only for the JS cases here.
+	baseRun := prefer_spread.PreferSpreadRule.Run
 	r := prefer_spread.PreferSpreadRule
+	r.Run = func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if ast.IsSourceFileJS(ctx.SourceFile) {
+			ctx.TypeChecker = nil
+		}
+		return baseRun(ctx, options)
+	}
 
 	valid := []rule_tester.ValidTestCase{
 		// `Array.from` non-iterable & ArrayLike
@@ -1102,12 +1112,7 @@ func TestPreferSpreadUpstream(t *testing.T) {
 			Errors:   []rule_tester.InvalidTestCaseError{errOf("array-concat", msgArrayConcat)},
 		},
 		{Code: `const foo = foo.concat(2)`, FileName: "file.js", Errors: []rule_tester.InvalidTestCaseError{errOf("array-concat", msgArrayConcat)}},
-		{
-			Code:     `const foo = () => foo.concat(2)`,
-			FileName: "file.js",
-			Output:   []string{`const foo = () => [...foo, 2]`},
-			Errors:   []rule_tester.InvalidTestCaseError{errOf("array-concat", msgArrayConcat)},
-		},
+		{Code: `const foo = () => foo.concat(2)`, FileName: "file.js", Errors: []rule_tester.InvalidTestCaseError{errOf("array-concat", msgArrayConcat)}},
 		{
 			Code:     "const five = 2 + 3;\nfoo.concat(five);",
 			FileName: "file.js",

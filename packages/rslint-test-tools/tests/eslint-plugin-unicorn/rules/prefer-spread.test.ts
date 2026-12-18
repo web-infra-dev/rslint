@@ -29,7 +29,14 @@ const forOf = {
   message: 'Prefer the spread operator over this `for…of` loop.',
 };
 
-const js = (code: string) => ({ code, filename: 'file.js' });
+const js = (code: string) => ({
+  code,
+  filename: 'file.js',
+  languageOptions: {
+    parserOptions: { project: false, projectService: false },
+  },
+});
+const typedJs = (code: string) => ({ code, filename: 'file.js' });
 const ts = (code: string) => ({ code, filename: 'file.ts' });
 
 tester.run('prefer-spread', null as never, {
@@ -78,6 +85,10 @@ tester.run('prefer-spread', null as never, {
       'interface Values extends ArrayLike<string> { [Symbol.iterator]?(): Iterator<string> } declare const source: Values; const copy = Array.from(source);',
       'Array.from((Array(length) as number[]).keys());',
     ].map(ts),
+    ...[
+      '// @ts-check\n/** @param {ArrayLike<string>} items */\nfunction copy(items) { return Array.from(items); }',
+      '// @ts-check\n/** @param {Uint8Array} bytes */\nfunction copy(bytes) { return bytes.slice(); }',
+    ].map(typedJs),
 
     // `for…of`
     ...[
