@@ -592,6 +592,53 @@ func TestNeedsSemicolonAfterStatement(t *testing.T) {
 	}
 }
 
+func TestNeedsSemicolonAfterReplacement(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		code string
+		want bool
+	}{
+		{"postfix update before array", "ids.a = next++\n[...values].forEach(fn)", true},
+		{"arrow before call", "ids.fn = () => {}\n(fn)()", true},
+		{"arrow before template", "ids.fn = () => {}\n`tag`", true},
+		{"arrow before regexp", "ids.fn = () => {}\n/re/.test(s)", true},
+		{"arrow before unary plus", "ids.fn = () => {}\n+x", true},
+		{"arrow before unary minus", "ids.fn = () => {}\n-x", true},
+		{"arrow before leading dot decimal", "ids.fn = () => {}\n.5", true},
+		{"arrow before less-than/jsx", "ids.fn = () => {}\n<Widget />", true},
+		{"trailing comment before array", "ids.a = next++ // keep\n[...values].forEach(fn)", true},
+		{"embedded if body before array", "if (cond) ids.a = next++\n[...values].forEach(fn)", true},
+		{"explicit semicolon", "ids.a = next++;\n[...values].forEach(fn)", false},
+		{"parenthesized assignment", "(ids.a = next++)\n[...values].forEach(fn)", false},
+		{"next line identifier", "ids.a = next++\nconsole.log(1)", false},
+		{"next line prefix increment", "ids.a = 1\n++next", false},
+		{"next line prefix decrement", "ids.a = 1\n--next", false},
+		{"end of block", "{ ids.a = next++ }", false},
+		{"end of file", "ids.a = next++", false},
+		{"do-while without semicolon", "do ids.a = next++ while (false)", false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			source := parseTestSource(test.code)
+			var target *ast.Node
+			var visit func(*ast.Node) bool
+			visit = func(node *ast.Node) bool {
+				if node.Kind == ast.KindBinaryExpression && node.AsBinaryExpression().OperatorToken.Kind == ast.KindEqualsToken {
+					target = node
+					return true
+				}
+				return node.ForEachChild(visit)
+			}
+			source.AsNode().ForEachChild(visit)
+			if target == nil {
+				t.Fatalf("missing assignment in %q", test.code)
+			}
+			if got := NeedsSemicolonAfterReplacement(source, target); got != test.want {
+				t.Errorf("NeedsSemicolonAfterReplacement(%q) = %t, want %t", test.code, got, test.want)
+			}
+		})
+	}
+}
+
 func TestNeedsSemicolonBeforeTypeScriptBoundary(t *testing.T) {
 	for _, test := range []struct {
 		previous string

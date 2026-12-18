@@ -33,6 +33,66 @@ func TestLiteralKeyEvaluation(t *testing.T) {
 	}
 }
 
+func TestPureLiteralKeyEvaluation(t *testing.T) {
+	for _, test := range []struct {
+		key   string
+		want  string
+		known bool
+	}{
+		{`"f" + "oo"`, "foo", true},
+		{"`f${1 + 2}`", "f3", true},
+		{`(1, "a")`, "a", true},
+		{`(1, 2, "a")`, "a", true},
+		{`void 0`, "undefined", true},
+		{`(void 0, "a")`, "a", true},
+		{`({ a: 1 }, "a")`, "a", true},
+		{`true ? "a" : "b"`, "a", true},
+		{`"" || "a"`, "a", true},
+		{`null ?? "a"`, "a", true},
+		{`-(10n ** 4n)`, "-10000", true},
+		{`10 ** -4`, "", false},
+		{`-(10 ** -4)`, "", false},
+		{`10 ** -4 === 0.0001 ? "a" : "b"`, "", false},
+		{`true ? "a" : await 0`, "", false},
+		{`false ? await 0 : "a"`, "", false},
+		{`"a" || await 0`, "", false},
+		{`"a" ?? await 0`, "", false},
+		{`(false && await 0, "a")`, "", false},
+		{`true ? "a" : foo()`, "", false},
+		{`(+key, "a")`, "", false},
+		{`(undeclared, "a")`, "", false},
+		{`(+1n, "a")`, "", false},
+		{`(1n / 0n, "a")`, "", false},
+		{`(1 in null, "a")`, "", false},
+		{`(x instanceof y, "a")`, "", false},
+		{`(obj.getter, "a")`, "", false},
+		{`({ get a() { sideEffect(); } }.a, "a")`, "", false},
+		{`({ [key]: 1 }, "a")`, "", false},
+		{`({ [{}]: 1 }, "a")`, "", false},
+		{`(+{}, "a")`, "", false},
+		{`([..."abc"], "a")`, "", false},
+		{`({...items}, "a")`, "", false},
+		{`void (+key)`, "", false},
+		{`void undeclared`, "", false},
+		{`x = "a"`, "", false},
+		{`(x = 1, "a")`, "", false},
+		{`((+key, "f") + "oo")`, "", false},
+		{`null?.foo`, "", false},
+		{`["a"]`, "", false},
+	} {
+		t.Run(test.key, func(t *testing.T) {
+			source := parser.ParseSourceFile(ast.SourceFileParseOptions{
+				FileName: "/keys.mjs", PathKey: "/keys.mjs",
+			}, "export {}; obj["+test.key+"];", core.ScriptKindJS)
+			e := NewStaticStringEvaluatorForPureLiteralKeys()
+			got, known := e.EvalAccessExpressionName(source.Statements.Nodes[1].Expression())
+			if known != test.known || got != test.want {
+				t.Errorf("EvalAccessExpressionName(%q) = (%q, %v), want (%q, %v)", test.key, got, known, test.want, test.known)
+			}
+		})
+	}
+}
+
 func TestStaticStringEvaluatorPropertyNames(t *testing.T) {
 	for _, test := range []struct {
 		key   string

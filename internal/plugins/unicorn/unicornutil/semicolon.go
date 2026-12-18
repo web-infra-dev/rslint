@@ -66,6 +66,28 @@ func NeedsSemicolonBefore(
 	return NeedsSemicolonAfter(sourceFile, previous, replacement, false)
 }
 
+// NeedsSemicolonAfterReplacement reports whether replacing an unparenthesized
+// expression that terminates a semicolon-less ExpressionStatement with a value
+// expression (such as a CallExpression) needs a trailing semicolon so the
+// following token does not continue the rewritten expression through ASI.
+func NeedsSemicolonAfterReplacement(sourceFile *ast.SourceFile, node *ast.Node) bool {
+	if sourceFile == nil || node == nil {
+		return false
+	}
+	statement := node.Parent
+	if statement == nil || statement.Kind != ast.KindExpressionStatement || statement.End() != node.End() {
+		return false
+	}
+	next, ok := utils.TokenAtOrAfter(sourceFile, node.End())
+	if !ok || next.Kind == ast.KindSemicolonToken || next.Kind == ast.KindCloseBraceToken {
+		return false
+	}
+	if next.Kind == ast.KindPlusPlusToken || next.Kind == ast.KindMinusMinusToken {
+		return utils.IsSameLine(sourceFile, node.End(), next.Start)
+	}
+	return startsWithSemicolonHazard(next.Text)
+}
+
 // NeedsSemicolonAfter reports whether a completed statement's last token can
 // absorb following source text. sameLine is true when no line terminator will
 // separate the statements after editing.
