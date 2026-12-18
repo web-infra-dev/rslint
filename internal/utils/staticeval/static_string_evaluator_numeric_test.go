@@ -135,6 +135,15 @@ const numIsFiniteInf = Number.isFinite(Infinity);
 const globalIsNaNStr = isNaN("bad");
 const globalIsFiniteStr = isFinite("1");
 const globalIsNaNSym = isNaN(Symbol.iterator);
+const boolEmpty = Boolean();
+const boolZero = Boolean(0);
+const boolOne = Boolean(1);
+const boolNaN = Boolean(NaN);
+const boolObj = Boolean({});
+const boolSym = Boolean(Symbol.iterator);
+const boolAlias = Boolean;
+const boolAliasZero = boolAlias(0);
+const boolCondNaN = Boolean(0) ? 1 : NaN;
 const dateParseUTCString = Date.parse("Thu, 01 Jan 1970 00:00:00 GMT");
 const dateParseLocal = Date.parse("2020-01-01T00:00:00");
 const dateParseLocalStart = Date.parse("2024-02-01T00:00:00");
@@ -149,6 +158,34 @@ const dateParseCondNaN = dateParseSpaceStart ? dateParseSpaceEnd - dateParseSpac
 const dateParseCondCmpNaN = dateParseSpaceStart > 0 ? dateParseSpaceEnd - dateParseSpaceStart : 0;
 const dateParseCondNegNaN = !dateParseSpaceStart ? 0 : dateParseSpaceEnd - dateParseSpaceStart;
 const dateParseCondIsNaN = Number.isNaN(dateParseSpaceStart) ? 0 : dateParseSpaceEnd - dateParseSpaceStart;
+const dateParseToFixedNum = Number((dateParseSpaceEnd / 1000).toFixed(2));
+const dateParseToFixedStr = (dateParseSpaceEnd / 1000).toFixed(2);
+const dateParseBoolCondNaN = Boolean(dateParseSpaceEnd) ? dateParseSpaceEnd : NaN;
+const dateParseBoolCondDynNaN = Boolean(dateParseSpaceEnd) ? dynamicNum : NaN;
+const dateParseBoolCondSafe = Boolean(dateParseSpaceEnd) ? 1 : 0;
+const dateParseFreeze = Object.freeze(dateParseSpaceEnd);
+const dateParseDynamicToFixed = Number((dynamicNum / 1000).toFixed(2));
+const dateParseCustomCall = customFn(dateParseSpaceEnd);
+const closedNaNToFixed = Number((NaN).toFixed(2));
+const closedInfToFixed = Number((Infinity).toFixed(2));
+const closedNewDateBad = +new Date("bad");
+const closedNewDateObj = new Date("bad");
+const closedDateCallNum = Number(Date());
+const closedObjectKeysNum = Number(Object.keys({ a: 1, b: 2 }).toString());
+const closedDecodeURINum = Number(decodeURIComponent("%20bad"));
+const closedObjectIsCond = Object.is(1, 1) ? NaN : 0;
+const closedArrayFlatNaN = [NaN].flat()[0];
+const closedArrayFindNaN = [NaN].find(Number.isNaN);
+const closedPlainObjMethod = { toFixed: Number }.toFixed("bad");
+const closedBuiltinRef = Math.sin;
+const closedProtoRef = Array.prototype.slice;
+const closedPrefixConcat = "ts=" + dateParseSpaceEnd;
+const throwingUnaryBigInt = +1n;
+const throwingBinaryBigInt = 1n + 1;
+const throwingMathBigInt = Math.floor(1n);
+const runtimeDateNow = Date.now();
+const runtimeMathRandom = Math.random();
+const runtimeJSONParse = JSON.parse("1");
 let dateParseReassigned = Date.parse("2024-13-01 00:00:00") / 1000;
 dateParseReassigned = 1;
 const dateParseReassignedRead = dateParseReassigned;
@@ -228,6 +265,14 @@ const strTrimStartNaN = Number("  bad ".trimStart());
 		{"globalIsNaNStr", "true", true},
 		{"globalIsFiniteStr", "true", true},
 		{"globalIsNaNSym", "", false},
+		{"boolEmpty", "false", true},
+		{"boolZero", "false", true},
+		{"boolOne", "true", true},
+		{"boolNaN", "false", true},
+		{"boolObj", "true", true},
+		{"boolSym", "true", true},
+		{"boolAliasZero", "false", true},
+		{"boolCondNaN", "NaN", true},
 		{"charCodeMissing", "NaN", true},
 		{"charCodeA", "97", true},
 		{"dateParseEmpty", "NaN", true},
@@ -294,6 +339,38 @@ const strTrimStartNaN = Number("  bad ".trimStart());
 		{"dateParseCondCmpNaN", true},
 		{"dateParseCondNegNaN", true},
 		{"dateParseCondIsNaN", true},
+		{"dateParseToFixedNum", true},
+		{"dateParseToFixedStr", false},
+		{"dateParseBoolCondNaN", true},
+		{"dateParseBoolCondDynNaN", true},
+		{"dateParseBoolCondSafe", false},
+		{"dateParseFreeze", true},
+		{"dateParseDynamicToFixed", false},
+		{"dateParseCustomCall", false},
+		{"closedNaNToFixed", true},
+		{"closedInfToFixed", true},
+		{"closedNewDateBad", true},
+		{"closedNewDateObj", false},
+		{"closedDateCallNum", true},
+		{"closedObjectKeysNum", true},
+		{"closedDecodeURINum", true},
+		{"closedObjectIsCond", true},
+		{"closedArrayFlatNaN", true},
+		{"closedArrayFindNaN", true},
+		{"closedPlainObjMethod", true},
+		{"closedBuiltinRef", false},
+		{"closedProtoRef", false},
+		{"closedPrefixConcat", false},
+		{"throwingUnaryBigInt", false},
+		{"throwingBinaryBigInt", false},
+		{"throwingMathBigInt", false},
+		{"runtimeDateNow", false},
+		{"runtimeMathRandom", false},
+		{"runtimeJSONParse", false},
+		{"numSymbol", false},
+		{"numNullProto", false},
+		{"dateParseSymbol", false},
+		{"boolCondNaN", true},
 		{"dateParseReassignedRead", false},
 		{"dateParseDynamic", false},
 		{"shadowedDateParse", false},

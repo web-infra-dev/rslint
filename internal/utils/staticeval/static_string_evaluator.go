@@ -51,7 +51,6 @@ type StaticStringEvaluator struct {
 	arrayPrototypeMutated  bool
 	stringPrototypeMutated bool
 	objectPrototypeMutated bool
-	sawUnfoldedDateParse   bool
 }
 
 func NewStaticStringEvaluator(typeChecker *checker.Checker) *StaticStringEvaluator {
@@ -856,7 +855,7 @@ func (staticEvaluator *StaticStringEvaluator) evalCallExpression(node *ast.Node)
 			if staticEvaluator.isBuiltinIdentifier(callee, "String") {
 				return staticEvalResult{}
 			}
-		case "Number", "parseInt", "parseFloat", "isNaN", "isFinite":
+		case "Boolean", "Number", "parseInt", "parseFloat", "isNaN", "isFinite":
 			if result := staticEvaluator.evalNumericBuiltinCall(node); result.ok {
 				return result
 			}
@@ -876,7 +875,7 @@ func (staticEvaluator *StaticStringEvaluator) evalCallExpression(node *ast.Node)
 		if result := staticEvaluator.evalSymbolCall(node); result.ok {
 			return result
 		}
-		if name != "Number" && name != "parseInt" && name != "parseFloat" && name != "isNaN" && name != "isFinite" {
+		if name != "Boolean" && name != "Number" && name != "parseInt" && name != "parseFloat" && name != "isNaN" && name != "isFinite" {
 			if result := staticEvaluator.evalNumericBuiltinCall(node); result.ok {
 				return result
 			}
@@ -945,7 +944,6 @@ func (staticEvaluator *StaticStringEvaluator) evalIdentifier(node *ast.Node) sta
 			return result
 		}
 	}
-	prevSawUnfolded := staticEvaluator.sawUnfoldedDateParse
 	result := staticEvaluator.evalValue(initializer)
 	// A primitive read can predate a call that invalidated its source.
 	// Only retry at initialization if folding actually needed escape facts.
@@ -953,9 +951,6 @@ func (staticEvaluator *StaticStringEvaluator) evalIdentifier(node *ast.Node) sta
 		result = staticEvaluator.capturedInitializer(initializer, symbol)
 	}
 	if !result.ok {
-		if !isConst && !prevSawUnfolded && staticEvaluator.sawUnfoldedDateParse && staticEvaluator.hasWrites(symbol) {
-			staticEvaluator.sawUnfoldedDateParse = false
-		}
 		return staticEvalResult{}
 	}
 	if !isConst && !aggregateInit {
