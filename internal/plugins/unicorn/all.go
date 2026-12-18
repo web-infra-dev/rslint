@@ -134,6 +134,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_set_has"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_set_size"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_single_call"
+	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_spread"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_string_raw"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_string_slice"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_string_starts_ends_with"
@@ -287,6 +288,7 @@ func GetAllRules() []rule.Rule {
 		prefer_set_has.PreferSetHasRule,
 		prefer_set_size.PreferSetSizeRule,
 		prefer_single_call.PreferSingleCallRule,
+		prefer_spread.PreferSpreadRule,
 		prefer_string_raw.PreferStringRawRule,
 		prefer_string_slice.PreferStringSliceRule,
 		prefer_string_starts_ends_with.PreferStringStartsEndsWithRule,

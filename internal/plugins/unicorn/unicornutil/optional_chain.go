@@ -8,20 +8,32 @@ import "github.com/microsoft/TypeScript/tsc/shim/ast"
 // (as, satisfies, non-null, and angle-bracket assertions).
 // Call arguments and element-access keys are deliberately outside the path.
 func HasOptionalChainElement(node *ast.Node) bool {
-	return hasOptionalChainElement(node, false)
+	return hasOptionalChainElement(node, true, false)
+}
+
+// HasUnparenthesizedOptionalChainElement reports whether node's callee/object
+// path contains an optional-chain link that is not isolated by parentheses.
+// TypeScript assertion wrappers without surrounding parentheses remain
+// transparent, matching Unicorn's hasUnparenthesizedOptionalChainElement helper.
+func HasUnparenthesizedOptionalChainElement(node *ast.Node) bool {
+	return hasOptionalChainElement(node, false, false)
 }
 
 // HasOptionalChainElementThroughInstantiation also follows TypeScript
 // instantiation expressions such as f<T>.
 func HasOptionalChainElementThroughInstantiation(node *ast.Node) bool {
-	return hasOptionalChainElement(node, true)
+	return hasOptionalChainElement(node, true, true)
 }
 
-func hasOptionalChainElement(node *ast.Node, throughInstantiation bool) bool {
+func hasOptionalChainElement(node *ast.Node, skipParentheses bool, throughInstantiation bool) bool {
 	for node != nil {
 		switch node.Kind {
-		case ast.KindParenthesizedExpression,
-			ast.KindAsExpression,
+		case ast.KindParenthesizedExpression:
+			if !skipParentheses {
+				return false
+			}
+			node = node.Expression()
+		case ast.KindAsExpression,
 			ast.KindSatisfiesExpression,
 			ast.KindNonNullExpression,
 			ast.KindTypeAssertionExpression:

@@ -42,22 +42,43 @@ func IsSameIdentifier(left *ast.Node, right *ast.Node) bool {
 // Unicorn additionally equates e.g. object["a" + "b"] with object.ab.
 // All non-member comparisons retain the shared helper's literal semantics.
 func IsSameReference(left, right *ast.Node) bool {
-	return isSameReference(left, right, false, nil)
+	return isSameReference(left, right, false, nil, nil)
+}
+
+// IsSameBoundReference extends IsSameReference by also checking that matching
+// identifier references resolve to the same binding in ctx.Refs.
+func IsSameBoundReference(ctx rule.RuleContext, left, right *ast.Node) bool {
+	return isSameReference(left, right, false, nil, func(l, r *ast.Node) bool {
+		if ctx.Refs == nil {
+			return l.Text() == r.Text()
+		}
+		leftSym := ctx.Refs.ResolveInFile(l)
+		rightSym := ctx.Refs.ResolveInFile(r)
+		if leftSym != nil || rightSym != nil {
+			return leftSym == rightSym
+		}
+		return l.Text() == r.Text()
+	})
 }
 
 // IsSameComparisonOperand additionally normalizes computed TypeScript keys and
 // static string literals, matching Unicorn's comparison.isSame operation.
 func IsSameComparisonOperand(left, right *ast.Node) bool {
-	return isSameReference(left, right, true, nil)
+	return isSameReference(left, right, true, nil, nil)
 }
 
 // IsSameComparisonOperandWithKeyEvaluator lets a rule supply its own static
 // evaluation for computed keys while retaining Unicorn's reference comparison.
 func IsSameComparisonOperandWithKeyEvaluator(left, right *ast.Node, evaluateKey func(*ast.Node) (string, bool)) bool {
-	return isSameReference(left, right, true, evaluateKey)
+	return isSameReference(left, right, true, evaluateKey, nil)
 }
 
-func isSameReference(left, right *ast.Node, comparison bool, evaluateKey func(*ast.Node) (string, bool)) bool {
+func isSameReference(
+	left, right *ast.Node,
+	comparison bool,
+	evaluateKey func(*ast.Node) (string, bool),
+	sameIdentifier func(*ast.Node, *ast.Node) bool,
+) bool {
 	left, right = utils.SkipAssertionsAndParens(left), utils.SkipAssertionsAndParens(right)
 	if left == nil || right == nil {
 		return false
@@ -71,9 +92,12 @@ func isSameReference(left, right *ast.Node, comparison bool, evaluateKey func(*a
 		}
 	}
 	if !ast.IsAccessExpression(left) || !ast.IsAccessExpression(right) {
+		if sameIdentifier != nil && ast.IsIdentifier(left) && ast.IsIdentifier(right) {
+			return sameIdentifier(left, right)
+		}
 		return utils.IsSameReference(left, right, true)
 	}
-	if !isSameReference(left.Expression(), right.Expression(), comparison, evaluateKey) {
+	if !isSameReference(left.Expression(), right.Expression(), comparison, evaluateKey, sameIdentifier) {
 		return false
 	}
 	if name, known := referencePropertyName(left, comparison, evaluateKey); known {
@@ -85,7 +109,7 @@ func isSameReference(left, right *ast.Node, comparison bool, evaluateKey func(*a
 	}
 	_, leftKey := utils.MemberExpressionParts(left)
 	_, rightKey := utils.MemberExpressionParts(right)
-	return isSameReference(leftKey, rightKey, comparison, evaluateKey)
+	return isSameReference(leftKey, rightKey, comparison, evaluateKey, sameIdentifier)
 }
 
 func referencePropertyName(node *ast.Node, comparison bool, evaluateKey func(*ast.Node) (string, bool)) (string, bool) {
