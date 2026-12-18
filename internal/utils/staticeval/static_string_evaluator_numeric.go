@@ -1,6 +1,8 @@
 package staticeval
 
 import (
+	"math/big"
+
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
@@ -14,13 +16,17 @@ func (staticEvaluator *StaticStringEvaluator) evalNumericBuiltinCall(node *ast.N
 	}
 	if ast.IsAccessExpression(unwrapped) {
 		if name, ok := utils.AccessExpressionStaticName(unwrapped); ok {
-			if name == "parseInt" {
-				if staticEvaluator.isBuiltinMethodValue(unwrapped, "Number", "parseInt") {
+			switch name {
+			case "parseInt", "parseFloat":
+				if staticEvaluator.isBuiltinValue(utils.AccessExpressionObject(unwrapped), "Number") {
 					arguments, ok := staticEvaluator.evalCallArguments(node)
 					if !ok {
 						return staticEvalResult{}
 					}
-					return staticParseInt(arguments)
+					if name == "parseInt" {
+						return staticParseInt(arguments)
+					}
+					return staticParseFloat(arguments)
 				}
 				return staticEvalResult{}
 			}
@@ -34,13 +40,43 @@ func (staticEvaluator *StaticStringEvaluator) evalNumericBuiltinCall(node *ast.N
 			return staticEvaluator.evalMathBuiltinArguments(node, builtin)
 		}
 	}
-	if staticEvaluator.isBuiltinValue(unwrapped, "parseInt") ||
-		staticEvaluator.isBuiltinMethodValue(unwrapped, "Number", "parseInt") {
+	if staticEvaluator.isBuiltinValue(unwrapped, "Number") {
+		arguments, ok := staticEvaluator.evalCallArguments(node)
+		if !ok {
+			return staticEvalResult{}
+		}
+		return staticNumberCall(arguments)
+	}
+	if staticEvaluator.isBuiltinValue(unwrapped, "parseInt") {
 		arguments, ok := staticEvaluator.evalCallArguments(node)
 		if !ok {
 			return staticEvalResult{}
 		}
 		return staticParseInt(arguments)
+	}
+	if staticEvaluator.isBuiltinValue(unwrapped, "parseFloat") {
+		arguments, ok := staticEvaluator.evalCallArguments(node)
+		if !ok {
+			return staticEvalResult{}
+		}
+		return staticParseFloat(arguments)
+	}
+	if method, ok := staticEvaluator.builtinMethodName(unwrapped, "Number"); ok {
+		switch method {
+		case "parseInt":
+			arguments, ok := staticEvaluator.evalCallArguments(node)
+			if !ok {
+				return staticEvalResult{}
+			}
+			return staticParseInt(arguments)
+		case "parseFloat":
+			arguments, ok := staticEvaluator.evalCallArguments(node)
+			if !ok {
+				return staticEvalResult{}
+			}
+			return staticParseFloat(arguments)
+		}
+		return staticEvalResult{}
 	}
 	method, ok := staticEvaluator.builtinMethodName(unwrapped, "Math")
 	if !ok {
@@ -95,4 +131,31 @@ func staticParseInt(arguments []any) staticEvalResult {
 		radix = toInt32(number)
 	}
 	return staticEvalResult{value: staticNumberValue(ecmascript.NumberParseInt(text, radix)), ok: true}
+}
+
+func staticNumberCall(arguments []any) staticEvalResult {
+	if len(arguments) == 0 {
+		return staticEvalResult{value: staticNumberValue(0), ok: true}
+	}
+	if bigInt, ok := arguments[0].(*big.Int); ok {
+		number, _ := new(big.Float).SetInt(bigInt).Float64()
+		return staticEvalResult{value: staticNumberValue(number), ok: true}
+	}
+	number, ok := staticValueToNumber(arguments[0])
+	if !ok {
+		return staticEvalResult{}
+	}
+	return staticEvalResult{value: staticNumberValue(number), ok: true}
+}
+
+func staticParseFloat(arguments []any) staticEvalResult {
+	text := "undefined"
+	if len(arguments) > 0 {
+		var ok bool
+		text, ok = staticValueToString(arguments[0])
+		if !ok || len(text) > maxStaticStringLength {
+			return staticEvalResult{}
+		}
+	}
+	return staticEvalResult{value: staticNumberValue(ecmascript.NumberParseFloat(text)), ok: true}
 }

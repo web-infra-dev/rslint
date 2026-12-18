@@ -80,3 +80,97 @@ func TestStaticMathBuiltinComposition(t *testing.T) {
 		})
 	}
 }
+
+func TestStaticNumberAndParseFloatBuiltins(t *testing.T) {
+	code := `
+const numAlias = Number;
+const pfAlias = parseFloat;
+const numPfAlias = Number.parseFloat;
+const key = "parseFloat";
+
+const numEmpty = Number();
+const numBad = Number("bad");
+const numAliasBad = numAlias("bad");
+const numOne = Number("1");
+const numBigInt = Number(123n);
+const numNegBigInt = Number(-42n);
+const numUndefined = Number(undefined);
+const numNull = Number(null);
+const numObj = Number({});
+const numNullProto = Number({ __proto__: null });
+const numSymbol = Number(Symbol.iterator);
+const numUnknown = Number("bad", unknownCall());
+const pfEmpty = parseFloat();
+const pfBad = parseFloat("bad");
+const pfAliasBad = pfAlias("bad");
+const pfNum = parseFloat(" 3.5px");
+const numPfBad = Number.parseFloat("bad");
+const numPfAliasBad = numPfAlias("bad");
+const numPfComputed = Number[key]("bad");
+const numPfVal = numAlias.parseFloat("-0x10");
+const numPfNegZeroCheck = 1 / numPfVal;
+const numPfSymbol = Number.parseFloat(Symbol.iterator);
+const charCodeMissing = "".charCodeAt(0);
+const charCodeA = "a".charCodeAt(0);
+{
+  const Number = (v: string) => v;
+  const parseFloat = (v: string) => v;
+  const shadowedNum = Number("bad");
+  const shadowedPf = parseFloat("bad");
+}
+{
+  const Number = String;
+  const reboundNumber = Number(123);
+}
+`
+	rootDir := fixtures.GetRootDir()
+	filePath := tspath.ResolvePath(rootDir.Dir, "file.ts")
+	fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{filePath: code})
+	program, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", hostfs.CreateCompilerHost(rootDir.Dir, fs))
+	assert.NilError(t, err, "couldn't create program")
+	source := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath))
+	assert.Assert(t, source != nil)
+	typeChecker, done := program.GetTypeChecker(t.Context())
+	defer done()
+	evaluator := NewStaticStringEvaluatorWithSourceFile(typeChecker, source)
+
+	for _, tc := range []struct {
+		name      string
+		want      string
+		wantKnown bool
+	}{
+		{"numEmpty", "0", true},
+		{"numBad", "NaN", true},
+		{"numAliasBad", "NaN", true},
+		{"numOne", "1", true},
+		{"numBigInt", "123", true},
+		{"numNegBigInt", "-42", true},
+		{"numUndefined", "NaN", true},
+		{"numNull", "0", true},
+		{"numObj", "NaN", true},
+		{"numNullProto", "", false},
+		{"numSymbol", "", false},
+		{"numUnknown", "", false},
+		{"pfEmpty", "NaN", true},
+		{"pfBad", "NaN", true},
+		{"pfAliasBad", "NaN", true},
+		{"pfNum", "3.5", true},
+		{"numPfBad", "NaN", true},
+		{"numPfAliasBad", "NaN", true},
+		{"numPfComputed", "NaN", true},
+		{"numPfNegZeroCheck", "-Infinity", true},
+		{"numPfSymbol", "", false},
+		{"charCodeMissing", "NaN", true},
+		{"charCodeA", "97", true},
+		{"shadowedNum", "", false},
+		{"shadowedPf", "", false},
+		{"reboundNumber", "123", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, known := evaluator.EvalToString(findVariableInitializer(t, source, tc.name))
+			if known != tc.wantKnown || (tc.wantKnown && got != tc.want) {
+				t.Fatalf("%s = (%q, %v), want (%q, %v)", tc.name, got, known, tc.want, tc.wantKnown)
+			}
+		})
+	}
+}

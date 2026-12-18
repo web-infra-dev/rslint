@@ -123,6 +123,52 @@ func TestNumberParseInt(t *testing.T) {
 	}
 }
 
+func TestNumberParseFloat(t *testing.T) {
+	for _, test := range []struct {
+		text string
+		want float64
+	}{
+		{"3.14", 3.14},
+		{"3.14px", 3.14},
+		{"\uFEFF \t\n-12.5e+2rest", -1250},
+		{".5", 0.5},
+		{"5.", 5},
+		{"+5.e-1", 0.5},
+		{"1e", 1},
+		{"1e+", 1},
+		{"1e+x", 1},
+		{"1_000", 1},
+		{"0x10", 0},
+		{"-0x10", math.Copysign(0, -1)},
+		{"-0", math.Copysign(0, -1)},
+		{"-0.0", math.Copysign(0, -1)},
+		{"-1e-500", math.Copysign(0, -1)},
+		{"1e500", math.Inf(1)},
+		{"-1e500", math.Inf(-1)},
+		{"Infinity", math.Inf(1)},
+		{"+Infinity!", math.Inf(1)},
+		{"-Infinity123", math.Inf(-1)},
+		{"infinity", math.NaN()},
+		{"Inf", math.NaN()},
+		{"NaN", math.NaN()},
+		{"bad", math.NaN()},
+		{"", math.NaN()},
+		{".", math.NaN()},
+		{"+.", math.NaN()},
+		{".e1", math.NaN()},
+		{"\u00851.5", math.NaN()},
+	} {
+		got := NumberParseFloat(test.text)
+		if math.IsNaN(test.want) {
+			if !math.IsNaN(got) {
+				t.Errorf("NumberParseFloat(%q) = %v, want NaN", test.text, got)
+			}
+		} else if math.Float64bits(got) != math.Float64bits(test.want) {
+			t.Errorf("NumberParseFloat(%q) = %v, want %v", test.text, got, test.want)
+		}
+	}
+}
+
 func TestStringToBigInt(t *testing.T) {
 	tests := []struct {
 		name  string

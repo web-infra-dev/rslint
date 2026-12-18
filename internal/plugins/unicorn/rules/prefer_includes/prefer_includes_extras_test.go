@@ -1,7 +1,9 @@
 package prefer_includes_test
 
 import (
+	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -96,6 +98,16 @@ func TestPreferIncludesExtras(t *testing.T) {
 		{Code: `const set = new Set(["a", "b"]); function getIter() { return set.values(); } getIter().some(value => value === "a");`, FileName: "case.js"},
 		// Inline JSDoc cast widening the search value in `.some()`.
 		{Code: "/** @type {readonly (\"small\" | \"large\")[]} */\nconst values = [\"small\", \"large\"];\n/** @param {\"small\"} input */\nfunction check(input) { return values.some(value => value === /** @type {string} */ (input)); }", FileName: "case.js"},
+		// Computed NaN via Number / parseFloat / Number.parseFloat / charCodeAt (direct and aliased).
+		{Code: `[NaN].indexOf(Number("bad")) !== -1;`, FileName: "case.js"},
+		{Code: `[NaN].lastIndexOf(Number.parseFloat("bad")) !== -1;`, FileName: "case.js"},
+		{Code: `const needle = Number.parseFloat("bad"); [NaN].some(x => x === needle);`, FileName: "case.js"},
+		{Code: `const toNum = Number; [NaN].indexOf(toNum("bad")) !== -1;`, FileName: "case.js"},
+		{Code: `[NaN].indexOf(parseFloat("bad")) !== -1;`, FileName: "case.js"},
+		{Code: `[NaN].indexOf("".charCodeAt(0)) !== -1;`, FileName: "case.js"},
+		// Function initializer RegExp return annotations (typed mode).
+		{Code: `const getPattern = /** @returns {RegExp} */ () => /a/; "/a/".indexOf(getPattern()) !== -1;`, FileName: "case.js"},
+		{Code: `const getPattern = (): RegExp => /a/; declare const value: any; value.indexOf(getPattern()) !== -1;`, FileName: "case.ts"},
 	}
 
 	invalid := []rule_tester.InvalidTestCase{
@@ -122,6 +134,10 @@ func TestPreferIncludesExtras(t *testing.T) {
 		indexInvalid("case.js", `function f(RegExp) { return value.indexOf(RegExp("a")) !== -1; }`, "indexOf", `function f(RegExp) { return value.includes(RegExp("a")); }`),
 		indexInvalid("case.js", `"/a/".indexOf(/a/ && "b") !== -1;`, "indexOf", `"/a/".includes(/a/ && "b");`),
 		indexInvalid("case.js", `/** @param {number} values */ function f(values) { return values.indexOf(/a/) !== -1; }`, "indexOf", `/** @param {number} values */ function f(values) { return values.includes(/a/); }`),
+		// Non-NaN numeric conversions and shadowed Number still report.
+		indexInvalid("case.js", `[NaN].indexOf(Number("1")) !== -1;`, "indexOf", `[NaN].includes(Number("1"));`),
+		indexInvalid("case.js", `[NaN].indexOf(Number.parseFloat("1.5")) !== -1;`, "indexOf", `[NaN].includes(Number.parseFloat("1.5"));`),
+		indexInvalid("case.js", `function f(Number) { return [NaN].indexOf(Number("bad")) !== -1; }`, "indexOf", `function f(Number) { return [NaN].includes(Number("bad")); }`),
 		// Sparse array searching for non-undefined (literal, folded null, typed number, typed null), dense Array(0), single string arg, shadowed Array.
 		indexInvalid("case.js", `[, 1].indexOf(1) !== -1;`, "indexOf", `[, 1].includes(1);`),
 		someInvalid("case.js", `[, 1].some(x => x === 1);`, `[, 1].includes(1);`, ""),
@@ -212,7 +228,19 @@ func TestPreferIncludesExtras(t *testing.T) {
 }
 
 func TestPreferIncludesSourceOnlyExtras(t *testing.T) {
-	// Source-only (no TypeChecker) regression tests for local return annotations and parser-recovered missing nodes.
+	buildLetDAG := func(leaf0, leaf1, receiver string, count int) string {
+		var sb strings.Builder
+		sb.WriteString("function match(flags) {\n")
+		fmt.Fprintf(&sb, "let v0 = %s, v1 = %s;\n", leaf0, leaf1)
+		for i := 2; i < count; i++ {
+			fmt.Fprintf(&sb, "let v%d = flags[%d] ? v%d : v%d;\n", i, i, i-1, i-2)
+		}
+		fmt.Fprintf(&sb, "return %s.indexOf(v%d) !== -1;\n}\n", receiver, count-1)
+		return sb.String()
+	}
+
+	// Source-only (no TypeChecker) regression tests for local return annotations,
+	// computed NaN, DAG memoization, and parser-recovered missing nodes.
 	cases := []struct {
 		name      string
 		file      string
@@ -229,6 +257,90 @@ func TestPreferIncludesSourceOnlyExtras(t *testing.T) {
 			name:      "local JSDoc RegExp return annotation",
 			file:      "case.js",
 			code:      "/** @returns {RegExp} */\nfunction getPattern() { return unknownCall(); }\nstr.indexOf(getPattern()) !== -1;",
+			wantCount: 0,
+		},
+		{
+			name:      "arrow initializer JSDoc RegExp return annotation",
+			file:      "case.js",
+			code:      "const getPattern = /** @returns {RegExp} */ () => /a/;\n\"/a/\".indexOf(getPattern()) !== -1;",
+			wantCount: 0,
+		},
+		{
+			name:      "arrow initializer TS RegExp return annotation with any receiver",
+			file:      "case.ts",
+			code:      "const getPattern = (): RegExp => /a/;\ndeclare const value: any;\nvalue.indexOf(getPattern()) !== -1;",
+			wantCount: 0,
+		},
+		{
+			name:      "function expression TS RegExp return annotation",
+			file:      "case.ts",
+			code:      "const getPattern = function(): RegExp { return unknownCall(); };\nvalue.indexOf(getPattern()) !== -1;",
+			wantCount: 0,
+		},
+		{
+			name:      "TS callable variable annotation returning RegExp",
+			file:      "case.ts",
+			code:      "const getPattern: () => RegExp = unknownFn;\nvalue.indexOf(getPattern()) !== -1;",
+			wantCount: 0,
+		},
+		{
+			name:      "JSDoc callable variable annotation returning RegExp",
+			file:      "case.js",
+			code:      "/** @type {() => RegExp} */\nconst getPattern = unknownFn;\n\"/a/\".indexOf(getPattern()) !== -1;",
+			wantCount: 0,
+		},
+		{
+			name:      "IIFE JSDoc RegExp return annotation",
+			file:      "case.js",
+			code:      "\"/a/\".indexOf((/** @returns {RegExp} */ () => unknownCall())()) !== -1;",
+			wantCount: 0,
+		},
+		{
+			name:      "reassigned let function binding does not suppress diagnostic",
+			file:      "case.ts",
+			code:      "let getPattern = (): RegExp => /a/;\ngetPattern = () => \"a\";\n\"/a/\".indexOf(getPattern()) !== -1;",
+			wantCount: 1,
+		},
+		{
+			name:      "async function with JSDoc RegExp return does not suppress diagnostic",
+			file:      "case.js",
+			code:      "/** @returns {RegExp} */\nasync function getPattern() {}\n\"/a/\".indexOf(getPattern()) !== -1;",
+			wantCount: 1,
+		},
+		{
+			name:      "binding JSDoc callable type overrides arrow @returns",
+			file:      "case.js",
+			code:      "/** @type {() => string} */\nconst getPattern = /** @returns {RegExp} */ () => /a/;\n\"/a/\".indexOf(getPattern()) !== -1;",
+			wantCount: 1,
+		},
+		{
+			name:      "computed NaN via Number in source-only mode",
+			file:      "case.js",
+			code:      `[NaN].indexOf(Number("bad")) !== -1;`,
+			wantCount: 0,
+		},
+		{
+			name:      "computed NaN via Number.parseFloat in source-only mode",
+			file:      "case.js",
+			code:      `const needle = Number.parseFloat("bad"); [NaN].some(x => x === needle);`,
+			wantCount: 0,
+		},
+		{
+			name:      "35-binding unmodified let DAG with string leaves stays linear",
+			file:      "case.js",
+			code:      buildLetDAG(`'a'`, `'b'`, `['a']`, 35),
+			wantCount: 1,
+		},
+		{
+			name:      "35-binding unmodified let DAG with unknown leaves stays linear",
+			file:      "case.js",
+			code:      buildLetDAG(`unknownA()`, `unknownB()`, `str`, 35),
+			wantCount: 1,
+		},
+		{
+			name:      "35-binding unmodified let DAG propagating RegExp leaf skips string receiver",
+			file:      "case.js",
+			code:      buildLetDAG(`/a/`, `'b'`, `"/a/"`, 35),
 			wantCount: 0,
 		},
 		{

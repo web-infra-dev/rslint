@@ -430,11 +430,37 @@ func isKnownNonStringReceiver(ctx rule.RuleContext, node *ast.Node) bool {
 	return unicornutil.IsKnownNonString(ctx, node)
 }
 
-func isRegExpValue(ctx rule.RuleContext, node *ast.Node) bool {
-	return classifyRegExpValue(ctx, node, nil) == unicornutil.TypeTarget
+const maxRegExpWalkSteps = 4096
+
+type regExpWalkState struct {
+	visiting map[*ast.Symbol]bool
+	memo     map[*ast.Symbol]unicornutil.TypeClass
+	steps    int
+	hitCycle bool
 }
 
-func classifyRegExpValue(ctx rule.RuleContext, node *ast.Node, visiting map[*ast.Symbol]bool) unicornutil.TypeClass {
+func isRegExpValue(ctx rule.RuleContext, node *ast.Node) bool {
+	var state regExpWalkState
+	return classifyRegExpValue(ctx, node, &state) == unicornutil.TypeTarget
+}
+
+func combineRegExpBranch(left, right unicornutil.TypeClass) unicornutil.TypeClass {
+	if left == unicornutil.TypeTarget || right == unicornutil.TypeTarget {
+		return unicornutil.TypeTarget
+	}
+	if left == unicornutil.TypeNonTarget && right == unicornutil.TypeNonTarget {
+		return unicornutil.TypeNonTarget
+	}
+	return unicornutil.TypeUnknown
+}
+
+func classifyRegExpValue(ctx rule.RuleContext, node *ast.Node, state *regExpWalkState) unicornutil.TypeClass {
+	if state.steps >= maxRegExpWalkSteps {
+		state.hitCycle = true
+		return unicornutil.TypeUnknown
+	}
+	state.steps++
+
 	// Use SkipParentheses (not ESTreeRuntimeExpression) so inline JS JSDoc cast
 	// wrappers (`/** @type {RegExp} */ (x)`) stay visible for annotation and checker queries.
 	node = ast.SkipParentheses(node)
@@ -448,14 +474,14 @@ func classifyRegExpValue(ctx rule.RuleContext, node *ast.Node, visiting map[*ast
 	case ast.KindNoSubstitutionTemplateLiteral, ast.KindTemplateExpression:
 		return unicornutil.TypeNonTarget
 	case ast.KindSatisfiesExpression, ast.KindNonNullExpression:
-		return classifyRegExpValue(ctx, node.Expression(), visiting)
+		return classifyRegExpValue(ctx, node.Expression(), state)
 	case ast.KindAsExpression, ast.KindTypeAssertionExpression:
 		if class := unicornutil.ClassifyTypeAnnotation(ctx, node.Type(), regexpTypeClassifier); class != unicornutil.TypeUnknown {
 			return class
 		}
 		if t := ast.SkipTypeParentheses(node.Type()); t != nil &&
 			(t.Kind == ast.KindAnyKeyword || t.Kind == ast.KindUnknownKeyword || t.Kind == ast.KindJSDocAllType) {
-			return classifyRegExpValue(ctx, node.Expression(), visiting)
+			return classifyRegExpValue(ctx, node.Expression(), state)
 		}
 		// Unresolved non-any/unknown assertion (e.g. `as typeof map["pattern"]`
 		// or an imported alias): let TypeChecker resolve the assertion node itself.
@@ -473,38 +499,65 @@ func classifyRegExpValue(ctx rule.RuleContext, node *ast.Node, visiting map[*ast
 		if binary != nil && binary.OperatorToken != nil {
 			switch binary.OperatorToken.Kind {
 			case ast.KindCommaToken, ast.KindEqualsToken, ast.KindAmpersandAmpersandToken:
-				return classifyRegExpValue(ctx, binary.Right, visiting)
+				return classifyRegExpValue(ctx, binary.Right, state)
 			case ast.KindBarBarToken, ast.KindQuestionQuestionToken:
-				if classifyRegExpValue(ctx, binary.Left, visiting) == unicornutil.TypeTarget {
+				left := classifyRegExpValue(ctx, binary.Left, state)
+				if left == unicornutil.TypeTarget {
 					return unicornutil.TypeTarget
 				}
-				return classifyRegExpValue(ctx, binary.Right, visiting)
+				return combineRegExpBranch(left, classifyRegExpValue(ctx, binary.Right, state))
 			}
 		}
 	case ast.KindConditionalExpression:
 		conditional := node.AsConditionalExpression()
-		if classifyRegExpValue(ctx, conditional.WhenTrue, visiting) == unicornutil.TypeTarget {
+		whenTrue := classifyRegExpValue(ctx, conditional.WhenTrue, state)
+		if whenTrue == unicornutil.TypeTarget {
 			return unicornutil.TypeTarget
 		}
-		return classifyRegExpValue(ctx, conditional.WhenFalse, visiting)
+		return combineRegExpBranch(whenTrue, classifyRegExpValue(ctx, conditional.WhenFalse, state))
 	case ast.KindIdentifier:
 		if ctx.Refs != nil {
-			if symbol := ctx.Refs.ResolveInFile(node); symbol != nil && len(symbol.Declarations()) == 1 && !visiting[symbol] {
+			if symbol := ctx.Refs.ResolveInFile(node); symbol != nil && len(symbol.Declarations()) == 1 {
+				if cached, ok := state.memo[symbol]; ok {
+					if cached != unicornutil.TypeUnknown {
+						return cached
+					}
+					break
+				}
+				if state.visiting[symbol] {
+					state.hitCycle = true
+					return unicornutil.TypeUnknown
+				}
 				decl := symbol.Declarations()[0]
 				if decl != nil && (decl.Kind == ast.KindVariableDeclaration || decl.Kind == ast.KindParameter) {
 					if annotation, _ := unicornutil.ValueTypeAnnotation(ctx, decl); annotation != nil {
 						if class := unicornutil.ClassifyTypeAnnotation(ctx, annotation, regexpTypeClassifier); class != unicornutil.TypeUnknown {
+							if state.memo == nil {
+								state.memo = make(map[*ast.Symbol]unicornutil.TypeClass, 4)
+							}
+							state.memo[symbol] = class
 							return class
 						}
 					}
 				}
 				if initializer, ok := rulectx.For(ctx).ResolveIdentifierInitializer(node); ok {
-					if visiting == nil {
-						visiting = make(map[*ast.Symbol]bool, 4)
+					if state.visiting == nil {
+						state.visiting = make(map[*ast.Symbol]bool, 4)
 					}
-					visiting[symbol] = true
-					defer delete(visiting, symbol)
-					if class := classifyRegExpValue(ctx, initializer, visiting); class != unicornutil.TypeUnknown {
+					prevCycle := state.hitCycle
+					state.hitCycle = false
+					state.visiting[symbol] = true
+					class := classifyRegExpValue(ctx, initializer, state)
+					delete(state.visiting, symbol)
+					cycled := state.hitCycle
+					state.hitCycle = prevCycle || cycled
+					if !cycled || class == unicornutil.TypeTarget {
+						if state.memo == nil {
+							state.memo = make(map[*ast.Symbol]unicornutil.TypeClass, 4)
+						}
+						state.memo[symbol] = class
+					}
+					if class != unicornutil.TypeUnknown {
 						return class
 					}
 				}
@@ -548,11 +601,23 @@ func isGlobalRegExpCallee(ctx rule.RuleContext, rawCallee *ast.Node) bool {
 }
 
 func classifyLocalRegExpCallReturn(ctx rule.RuleContext, rawCallee *ast.Node) unicornutil.TypeClass {
-	if ctx.Refs == nil {
+	callee := utils.ESTreeCallCallee(rawCallee)
+	if callee == nil {
 		return unicornutil.TypeUnknown
 	}
-	callee := utils.ESTreeCallCallee(rawCallee)
-	if callee == nil || !ast.IsIdentifier(callee) {
+	if ast.IsFunctionLike(callee) {
+		body := callee.BodyData()
+		if ast.HasSyntacticModifier(callee, ast.ModifierFlagsAsync) ||
+			(body != nil && body.AsteriskToken != nil) ||
+			len(callee.TypeParameters()) > 0 {
+			return unicornutil.TypeUnknown
+		}
+		if annotation := unicornutil.CallableReturnTypeAnnotation(ctx, callee); annotation != nil {
+			return unicornutil.ClassifyTypeAnnotation(ctx, annotation, regexpTypeClassifier)
+		}
+		return unicornutil.TypeUnknown
+	}
+	if ctx.Refs == nil || !ast.IsIdentifier(callee) {
 		return unicornutil.TypeUnknown
 	}
 	symbol := ctx.Refs.ResolveInFile(callee)
@@ -563,8 +628,26 @@ func classifyLocalRegExpCallReturn(ctx rule.RuleContext, rawCallee *ast.Node) un
 	if decl == nil {
 		return unicornutil.TypeUnknown
 	}
-	if annotation := unicornutil.CallableReturnTypeAnnotation(ctx, decl); annotation != nil {
-		return unicornutil.ClassifyTypeAnnotation(ctx, annotation, regexpTypeClassifier)
+	if function, ok := unicornutil.UnmodifiedFunctionValue(ctx, symbol); ok {
+		if function != nil && function.Type() != nil && !utils.IsJSDocSyntaxNode(function.Type()) {
+			if annotation := unicornutil.CallableReturnTypeAnnotation(ctx, function); annotation != nil {
+				return unicornutil.ClassifyTypeAnnotation(ctx, annotation, regexpTypeClassifier)
+			}
+		}
+		if annotation := unicornutil.CallableReturnTypeAnnotation(ctx, decl); annotation != nil {
+			return unicornutil.ClassifyTypeAnnotation(ctx, annotation, regexpTypeClassifier)
+		}
+		if function != nil && function != decl {
+			if annotation := unicornutil.CallableReturnTypeAnnotation(ctx, function); annotation != nil {
+				return unicornutil.ClassifyTypeAnnotation(ctx, annotation, regexpTypeClassifier)
+			}
+		}
+		return unicornutil.TypeUnknown
+	}
+	if decl.Kind != ast.KindFunctionDeclaration && decl.Type() != nil && !utils.IsJSDocSyntaxNode(decl.Type()) {
+		if annotation := unicornutil.CallableReturnTypeAnnotation(ctx, decl); annotation != nil {
+			return unicornutil.ClassifyTypeAnnotation(ctx, annotation, regexpTypeClassifier)
+		}
 	}
 	return unicornutil.TypeUnknown
 }

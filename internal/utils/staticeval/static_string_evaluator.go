@@ -847,11 +847,11 @@ func (staticEvaluator *StaticStringEvaluator) evalCallExpression(node *ast.Node)
 			if staticEvaluator.isBuiltinIdentifier(callee, "String") {
 				return staticEvalResult{}
 			}
-		case "parseInt":
+		case "Number", "parseInt", "parseFloat":
 			if result := staticEvaluator.evalNumericBuiltinCall(node); result.ok {
 				return result
 			}
-			if staticEvaluator.isBuiltinIdentifier(callee, "parseInt") {
+			if staticEvaluator.isBuiltinIdentifier(callee, name) {
 				return staticEvalResult{}
 			}
 		default:
@@ -867,7 +867,7 @@ func (staticEvaluator *StaticStringEvaluator) evalCallExpression(node *ast.Node)
 		if result := staticEvaluator.evalSymbolCall(node); result.ok {
 			return result
 		}
-		if name != "parseInt" {
+		if name != "Number" && name != "parseInt" && name != "parseFloat" {
 			if result := staticEvaluator.evalNumericBuiltinCall(node); result.ok {
 				return result
 			}
@@ -2154,7 +2154,7 @@ func (staticEvaluator *StaticStringEvaluator) evalBuiltinStaticCall(node *ast.No
 			return staticEvalResult{}
 		}
 		return staticEvalResult{value: staticArrayFromValues(arguments), ok: true}
-	case "toString", "indexOf", "toUpperCase", "toLowerCase", "trim", "slice", "substring", "substr", "charAt", "concat":
+	case "toString", "indexOf", "toUpperCase", "toLowerCase", "trim", "slice", "substring", "substr", "charAt", "charCodeAt", "concat":
 		text, ok := staticEvaluator.Eval(receiverNode)
 		if !ok {
 			return staticEvalResult{}
@@ -2182,6 +2182,8 @@ func (staticEvaluator *StaticStringEvaluator) evalBuiltinStaticCall(node *ast.No
 			return staticStringSubstr(text, arguments)
 		case "charAt":
 			return staticStringCharAt(text, arguments)
+		case "charCodeAt":
+			return staticStringCharCodeAt(text, arguments)
 		case "concat":
 			return staticStringConcat(text, arguments)
 		}
@@ -2406,6 +2408,18 @@ func staticStringCharAt(text string, arguments []any) staticEvalResult {
 		return staticEvalResult{value: "", ok: true}
 	}
 	return staticEvalResult{value: ecmascript.StringFromCodeUnits(units[index : index+1]), ok: true}
+}
+
+func staticStringCharCodeAt(text string, arguments []any) staticEvalResult {
+	index, ok := staticArgumentInteger(arguments, 0, 0)
+	if !ok {
+		return staticEvalResult{}
+	}
+	units := ecmascript.StringCodeUnits(text)
+	if index < 0 || index >= len(units) {
+		return staticEvalResult{value: staticNumberValue(math.NaN()), ok: true}
+	}
+	return staticEvalResult{value: staticNumberValue(units[index]), ok: true}
 }
 
 func staticStringConcat(text string, arguments []any) staticEvalResult {
