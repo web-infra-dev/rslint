@@ -290,3 +290,50 @@ func TestStaticEvaluatorCrossFileScriptConstWithRefStore(t *testing.T) {
 		t.Fatalf("cross-file script const Eval(copied) = (%q, %v), want (\"from-a\", true)", got, ok)
 	}
 }
+
+func TestStaticEvaluatorNoSideEffectsHelpers(t *testing.T) {
+	rootDir := fixtures.GetRootDir()
+	filePath := tspath.ResolvePath(rootDir.Dir, "file.ts")
+	code := `
+		const arr = [1, 2];
+		const str = "hello";
+		const num = 2 + 3;
+		const obj = { a: 1 };
+		const directLiteralMember = ({ a: 1 }).a;
+		const nestedMutableMember = ({ a: obj.a }).a;
+		const mutableMember = obj.a;
+		const safeGlobal = Math.PI;
+	`
+	fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{filePath: code})
+	program, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", hostfs.CreateCompilerHost(rootDir.Dir, fs))
+	assert.NilError(t, err, "couldn't create program")
+	source := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath))
+	assert.Assert(t, source != nil)
+	typeChecker, done := program.GetTypeChecker(t.Context())
+	defer done()
+	evaluator := NewStaticStringEvaluatorWithSourceFile(typeChecker, source)
+
+	if isArr, known := evaluator.EvalArrayValueIfNoSideEffects(findVariableInitializer(t, source, "arr")); !known || !isArr {
+		t.Fatalf("EvalArrayValueIfNoSideEffects(arr) = (%v, %v), want (true, true)", isArr, known)
+	}
+	if isArr, known := evaluator.EvalArrayValueIfNoSideEffects(findVariableInitializer(t, source, "str")); !known || isArr {
+		t.Fatalf("EvalArrayValueIfNoSideEffects(str) = (%v, %v), want (false, true)", isArr, known)
+	}
+	if val, ok := evaluator.EvalValueIfNoSideEffects(findVariableInitializer(t, source, "num")); !ok {
+		t.Fatal("EvalValueIfNoSideEffects(num) failed")
+	} else if n, isNum := StaticNumberValue(val); !isNum || n != 5 {
+		t.Fatalf("StaticNumberValue(num) = (%v, %v), want (5, true)", n, isNum)
+	}
+	if evaluator.HasPotentiallyMutableMemberAccess(findVariableInitializer(t, source, "directLiteralMember")) {
+		t.Fatal("HasPotentiallyMutableMemberAccess(directLiteralMember) = true, want false")
+	}
+	if evaluator.HasPotentiallyMutableMemberAccess(findVariableInitializer(t, source, "safeGlobal")) {
+		t.Fatal("HasPotentiallyMutableMemberAccess(safeGlobal) = true, want false")
+	}
+	if !evaluator.HasPotentiallyMutableMemberAccess(findVariableInitializer(t, source, "mutableMember")) {
+		t.Fatal("HasPotentiallyMutableMemberAccess(mutableMember) = false, want true")
+	}
+	if !evaluator.HasPotentiallyMutableMemberAccess(findVariableInitializer(t, source, "nestedMutableMember")) {
+		t.Fatal("HasPotentiallyMutableMemberAccess(nestedMutableMember) = false, want true")
+	}
+}

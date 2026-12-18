@@ -984,6 +984,7 @@ const ecosystemTests = {
     './tests/eslint-plugin-unicorn/rules/prefer-set-has.test.ts',
     './tests/eslint-plugin-unicorn/rules/prefer-set-size.test.ts',
     './tests/eslint-plugin-unicorn/rules/prefer-single-call.test.ts',
+    './tests/eslint-plugin-unicorn/rules/prefer-spread.test.ts',
     './tests/eslint-plugin-unicorn/rules/prefer-string-raw.test.ts',
     './tests/eslint-plugin-unicorn/rules/prefer-string-slice.test.ts',
     './tests/eslint-plugin-unicorn/rules/prefer-string-starts-ends-with.test.ts',

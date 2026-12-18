@@ -15,11 +15,42 @@ func (staticEvaluator *StaticStringEvaluator) EvalValueIfNoSideEffects(node *ast
 	if staticEvaluator == nil || node == nil {
 		return nil, false
 	}
-	safety := staticControlFlowSafety{evaluator: staticEvaluator, visiting: make(map[*ast.Symbol]bool)}
+	safety := staticControlFlowSafety{evaluator: staticEvaluator}
 	if !safety.safeValue(node, false) {
 		return nil, false
 	}
 	return staticEvaluator.EvalValue(node)
+}
+
+// EvalArrayValueIfNoSideEffects folds a side-effect-free static value and
+// classifies whether it is an array without exposing private aggregate types.
+func (staticEvaluator *StaticStringEvaluator) EvalArrayValueIfNoSideEffects(node *ast.Node) (isArray bool, known bool) {
+	value, ok := staticEvaluator.EvalValueIfNoSideEffects(node)
+	if !ok {
+		return false, false
+	}
+	_, isArray = value.(*staticArrayValue)
+	return isArray, true
+}
+
+// StaticNumberValue converts a folded value returned by EvalValue* to float64
+// when its JavaScript runtime type is a number.
+func StaticNumberValue(value any) (float64, bool) {
+	if staticValueKindOf(value) != staticKindNumber {
+		return 0, false
+	}
+	return staticValueToNumber(value)
+}
+
+// HasPotentiallyMutableMemberAccess reports whether evaluating node (following
+// const aliases) performs a member access whose value could be mutated or
+// backed by a getter.
+func (staticEvaluator *StaticStringEvaluator) HasPotentiallyMutableMemberAccess(node *ast.Node) bool {
+	if staticEvaluator == nil || node == nil {
+		return false
+	}
+	safety := staticControlFlowSafety{evaluator: staticEvaluator}
+	return safety.hasMutableMember(node)
 }
 
 // IsPrimitiveStaticValue distinguishes JavaScript primitives from the
@@ -54,17 +85,23 @@ func (safety *staticControlFlowSafety) hasMutableMember(node *ast.Node) bool {
 		return false
 	case ast.KindIdentifier:
 		initializer, symbol, ok := safety.evaluator.resolveIdentifierInitializer(node)
-		if !ok || !ast.IsVarConst(symbol.Declarations()[0].Parent) {
+		if !ok || utils.GetVarDeclListKind(symbol.Declarations()[0].Parent) != "const" {
 			return false
 		}
 		if safety.visiting[symbol] {
 			return true
 		}
+		if safety.visiting == nil {
+			safety.visiting = make(map[*ast.Symbol]bool)
+		}
 		safety.visiting[symbol] = true
 		defer delete(safety.visiting, symbol)
 		return safety.hasMutableMember(initializer)
-	case ast.KindPropertyAccessExpression, ast.KindElementAccessExpression:
-		return !safety.safeMember(node)
+	case ast.KindPropertyAccessExpression:
+		return !safety.safeMember(node) || safety.hasMutableMember(node.AsPropertyAccessExpression().Expression)
+	case ast.KindElementAccessExpression:
+		access := node.AsElementAccessExpression()
+		return !safety.safeMember(node) || safety.hasMutableMember(access.Expression) || safety.hasMutableMember(access.ArgumentExpression)
 	default:
 		return node.ForEachChild(safety.hasMutableMember)
 	}
@@ -77,7 +114,7 @@ func (staticEvaluator *StaticStringEvaluator) HasNonUndefinedValueIgnoringProper
 	if staticEvaluator == nil || node == nil {
 		return false
 	}
-	safety := staticControlFlowSafety{evaluator: staticEvaluator, visiting: make(map[*ast.Symbol]bool)}
+	safety := staticControlFlowSafety{evaluator: staticEvaluator}
 	if !safety.hasMutableMember(node) {
 		return false
 	}
@@ -101,7 +138,7 @@ func (staticEvaluator *StaticStringEvaluator) EvalControlFlowValue(node *ast.Nod
 	if staticEvaluator == nil || node == nil {
 		return nil, false
 	}
-	safety := staticControlFlowSafety{evaluator: staticEvaluator, visiting: make(map[*ast.Symbol]bool)}
+	safety := staticControlFlowSafety{evaluator: staticEvaluator}
 	if !safety.safeValue(node, false) || safety.hasMutableBinding(node) {
 		return nil, false
 	}
@@ -200,6 +237,9 @@ func (safety *staticControlFlowSafety) safeReferencesAndMembers(node *ast.Node) 
 		}
 		if safety.visiting[symbol] {
 			return false
+		}
+		if safety.visiting == nil {
+			safety.visiting = make(map[*ast.Symbol]bool)
 		}
 		safety.visiting[symbol] = true
 		defer delete(safety.visiting, symbol)
@@ -404,6 +444,9 @@ func (safety *staticControlFlowSafety) hasMutableBinding(node *ast.Node) bool {
 		}
 		if safety.visiting[symbol] {
 			return false
+		}
+		if safety.visiting == nil {
+			safety.visiting = make(map[*ast.Symbol]bool)
 		}
 		safety.visiting[symbol] = true
 		defer delete(safety.visiting, symbol)

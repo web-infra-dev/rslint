@@ -52,3 +52,36 @@ func TestHasOptionalChainElement(t *testing.T) {
 		})
 	}
 }
+
+func TestHasUnparenthesizedOptionalChainElement(t *testing.T) {
+	tests := []struct {
+		name       string
+		expression string
+		want       bool
+	}{
+		{name: "plain property", expression: "a.b"},
+		{name: "optional property", expression: "a?.b", want: true},
+		{name: "optional call then member", expression: "a?.get().b", want: true},
+		{name: "unparenthesized non-null", expression: "a?.b!", want: true},
+		{name: "unparenthesized as", expression: "a?.b as string[]", want: true},
+		{name: "parenthesized optional chain", expression: "(a?.b)"},
+		{name: "parenthesized as expression", expression: "(a?.b as string[])"},
+		{name: "parenthesized inside non-null", expression: "(a?.b)!"},
+		{name: "member after parenthesized optional", expression: "(a?.b).c"},
+	}
+
+	if HasUnparenthesizedOptionalChainElement(nil) {
+		t.Fatal("nil must not contain an unparenthesized optional-chain element")
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			code := "consume(" + test.expression + ")"
+			sourceFile := parseTestSource(code)
+			call := findTestCall(t, sourceFile, code).AsCallExpression()
+			if got := HasUnparenthesizedOptionalChainElement(call.Arguments.Nodes[0]); got != test.want {
+				t.Fatalf("HasUnparenthesizedOptionalChainElement(%q) = %v, want %v", test.expression, got, test.want)
+			}
+		})
+	}
+}
