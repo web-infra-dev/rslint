@@ -149,6 +149,9 @@ var NoUnsafeMemberAccessRule = rule.CreateRule(rule.Rule{
 				}
 			}
 
+			// Bind captured parameters before an indexed access can widen a
+			// unique symbol and select the wrong index signature.
+			utils.ResolveContextualParameters(&ctx, node)
 			t := ctx.TypeChecker.GetTypeAtLocation(expression)
 			currentState := stateSafe
 			if utils.IsTypeAnyType(t) {

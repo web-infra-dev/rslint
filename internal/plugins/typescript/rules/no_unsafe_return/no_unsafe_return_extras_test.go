@@ -317,10 +317,11 @@ func TestNoUnsafeReturnDeferredRecursiveTypeDoesNotPoisonTypeCheck(t *testing.T)
 	t.Parallel()
 
 	cases := []struct {
-		name       string
-		fn         string
-		lintFirst  bool
-		wantTS2589 bool
+		name             string
+		fn               string
+		lintFirst        bool
+		wantTS2589       bool
+		strictNullChecks core.Tristate
 	}{
 		{
 			name:       "call with recursive parameter before type check",
@@ -359,6 +360,36 @@ func TestNoUnsafeReturnDeferredRecursiveTypeDoesNotPoisonTypeCheck(t *testing.T)
 			fn:         "const obj: Value<Link> = { read(x) { return +x; } };",
 			lintFirst:  true,
 			wantTS2589: true,
+		},
+		{
+			// Checking a binding element before its parameter is bound can
+			// report missing properties or invalid iteration and rest types.
+			name:      "methods destructuring unknown before type check",
+			lintFirst: true,
+			fn: `
+declare const u: unknown, x: number;
+const obj = {
+  read({ a } = u) { return x; },
+  list([a] = u) { return x; },
+  restObj({ ...rest } = u) { return x; },
+  restArray([...rest] = u) { return x; },
+  typed({ a }: unknown, x = 1) { return x; },
+};
+declare const flag: boolean;
+const annotated = {
+  read({ a }: unknown) { if (flag) return +a; return (n = 0) => 1; },
+};`,
+		},
+		{
+			name:             "methods destructuring nullish defaults before type check",
+			lintFirst:        true,
+			strictNullChecks: core.TSFalse,
+			fn: `
+declare const x: number;
+const obj = {
+  read({ a } = undefined) { return x; },
+  other({ a } = null) { return x; },
+};`,
 		},
 		{
 			name: "sync packet to unknown",
@@ -419,8 +450,9 @@ const mustBeNumber: number = "bad";
 			program, err := hostfs.CreateProgramFromOptionsLenient(
 				false,
 				&core.CompilerOptions{
-					Target: core.ScriptTargetES2020,
-					Strict: core.TSTrue,
+					Target:           core.ScriptTargetES2020,
+					Strict:           core.TSTrue,
+					StrictNullChecks: tc.strictNullChecks,
 				},
 				[]string{entryPath},
 				host,
@@ -502,37 +534,33 @@ const mustBeNumber: number = "bad";
 				t.Fatalf("expected file-attached TypeScript(TS2589) under --type-check, got %#v", reported)
 			}
 
-			noEmitHasTS2322 := false
-			noEmitHasTS2589 := false
-			for _, d := range lintProg.NoEmitDiagnostics(ctx) {
-				if d.Code() == 2589 {
-					noEmitHasTS2589 = true
-					if !tc.wantTS2589 || d.File() == nil {
-						t.Errorf("unexpected TS2589 in NoEmitDiagnostics: %s", d.String())
+			checkDiagnostics := func(name string, diagnostics []*ast.Diagnostic) {
+				t.Helper()
+				var foundTS2322, foundTS2589 bool
+				for _, d := range diagnostics {
+					switch d.Code() {
+					case 2322:
+						if d.Pos() == strings.Index(code, "mustBeNumber") {
+							foundTS2322 = true
+						}
+					case 2589:
+						foundTS2589 = true
+						if !tc.wantTS2589 || d.File() == nil {
+							t.Errorf("unexpected TS2589 in %s: %s", name, d.String())
+						}
+					case 2339, 2488, 2700:
+						t.Errorf("unexpected binding diagnostic in %s: %s", name, d.String())
 					}
 				}
-				if d.Code() == 2322 {
-					noEmitHasTS2322 = true
+				if !foundTS2322 {
+					t.Errorf("expected TS2322 at mustBeNumber in %s", name)
+				}
+				if tc.wantTS2589 && !foundTS2589 {
+					t.Errorf("expected TS2589 in %s", name)
 				}
 			}
-			if !noEmitHasTS2322 {
-				t.Fatalf("expected TS2322 in NoEmitDiagnostics")
-			}
-			if tc.wantTS2589 && !noEmitHasTS2589 {
-				t.Fatalf("expected TS2589 in NoEmitDiagnostics")
-			}
-			semanticHasTS2322 := false
-			for _, d := range program.GetSemanticDiagnostics(ctx, sourceFile) {
-				if d.Code() == 2589 && (!tc.wantTS2589 || d.File() == nil) {
-					t.Errorf("unexpected TS2589 in GetSemanticDiagnostics: %s", d.String())
-				}
-				if d.Code() == 2322 {
-					semanticHasTS2322 = true
-				}
-			}
-			if !semanticHasTS2322 {
-				t.Fatalf("expected TS2322 in GetSemanticDiagnostics")
-			}
+			checkDiagnostics("NoEmitDiagnostics", lintProg.NoEmitDiagnostics(ctx))
+			checkDiagnostics("GetSemanticDiagnostics", program.GetSemanticDiagnostics(ctx, sourceFile))
 		})
 	}
 }
@@ -1739,6 +1767,45 @@ const obj: { before(x: number): void; child: { read(k: typeof key): void } } = {
 	}
 }
 
+func TestNoUnsafeReturnBindsNestedMethodParameters(t *testing.T) {
+	t.Parallel()
+
+	// A checked parent covers both branches, but the child's assertion
+	// can also introduce a signature inside an otherwise untyped object.
+	const code = `
+declare const key: unique symbol, cond: boolean;
+declare const safe: { [key]: number; [s: symbol]: any };
+declare const unsafe: { [key]: any; [s: symbol]: number };
+type Item = { read(k: typeof key): number };
+const tree: { items: Item[]; read(n: number): number } = {
+  items: [cond ? { read(k) { return safe[k]; } } : { read(k) { return unsafe[k]; } }],
+  read(n) { return n; },
+};
+const annotated = {
+  read({ k }: { k: typeof key }) { if (cond) return safe[k]; return (n = 0) => 1; },
+};
+const plain = {
+  items: [{ read(k) { return safe[k]; } }] satisfies Item[],
+  child: (cond ? { read(k) { return unsafe[k]; } } : null) as Item | null,
+  nested: [{
+    read(n = 0) { return n; },
+    cb: (k => { void safe[k].toFixed; void unsafe[k].toFixed; }) satisfies (k: typeof key) => void,
+  }],
+};`
+	member := no_unsafe_member_access.NoUnsafeMemberAccessRule
+	diags, _ := runUnsafeRules(t, code, NoUnsafeReturnRule, member)
+	got := diags[NoUnsafeReturnRule.Name]
+	if len(got) != 2 || got[0].Range.Pos() != strings.Index(code, "return unsafe") ||
+		got[1].Range.Pos() != strings.LastIndex(code, "return unsafe") {
+		t.Fatalf("expected unsafe returns only at the two unsafe lookups, got %v", got)
+	}
+	// The method check must also bind the sibling callback before a
+	// member access can widen its key to symbol and swap the diagnostics.
+	if got := diags[member.Name]; len(got) != 1 || got[0].Range.Pos() != strings.LastIndex(code, "toFixed") {
+		t.Errorf("expected a member diagnostic only on unsafe[k].toFixed, got %v", got)
+	}
+}
+
 func TestNoUnsafeReturnBindsMethodParametersInOrder(t *testing.T) {
 	t.Parallel()
 
@@ -2004,6 +2071,8 @@ func TestNoUnsafeRulesNestedMethodChecks(t *testing.T) {
 	t.Parallel()
 
 	t.Run("unused function properties", func(t *testing.T) {
+		t.Parallel()
+
 		assignment := no_unsafe_assignment.NoUnsafeAssignmentRule
 		_, base := runUnsafeRules(t, "const obj = { child: {} } as const;", assignment)
 		diags, count := runUnsafeRules(t, "const obj = { child: { read: n => n, copy: function (x) { return x; } } } as const;", assignment)
@@ -2012,24 +2081,28 @@ func TestNoUnsafeRulesNestedMethodChecks(t *testing.T) {
 		}
 	})
 
-	for _, order := range []struct{ name, prefix, suffix string }{
-		{"method first", "{ read(n = 0) { return 1; }, child: ", "}"},
-		{"method last", "{ child: ", ", read(n = 0) { return 1; } }"},
-		{"method returning a parameter", "{ read(n = 0) { return n; }, child: ", "}"},
-		{"method with a referenced default first", "{ read(n = seed) { return n; }, child: ", "}"},
-		{"method with a referenced default last", "{ child: ", ", read(n = seed) { return n; } }"},
-		{"arrow returning a parameter", "{ child: ", ", read: (n = 0) => n }"},
-		{"typed arrow in parentheses", "({ read: (n: number) => n, child: ", " })"},
-		{"typed arrow in a const assertion", "{ read: (n: number) => n, child: ", " } as const"},
-		{"arrow with a referenced default", "({ read: (n = seed) => n, child: ", " } as const)"},
-	} {
-		t.Run(order.name, func(t *testing.T) {
+	t.Run("unrelated properties of an ancestor", func(t *testing.T) {
+		t.Parallel()
+
+		const prefix = `type Item = { read(n: number): number };
+const tree: unknown = { item: { read(n = 0) { return n; } } as Item, other: [`
+		const suffix = "] };"
+		_, base := runUnsafeRules(t, prefix+suffix, NoUnsafeReturnRule)
+		diags, count := runUnsafeRules(t, prefix+strings.Repeat("{},", 32)+suffix, NoUnsafeReturnRule)
+		if len(diags) != 0 || count != base {
+			t.Errorf("unused properties created %d extra types, diagnostics: %v", count-base, diags)
+		}
+	})
+
+	checkGrowth := func(name, prefix, suffix string, rules ...rule.Rule) {
+		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
 			typesAtDepth := func(depth int) int {
 				t.Helper()
-				code := "declare const seed: number; const o = " + strings.Repeat(order.prefix, depth) + "0" + strings.Repeat(order.suffix, depth) + ";"
-				diags, count := runUnsafeRules(t, code, NoUnsafeReturnRule, no_unsafe_assignment.NoUnsafeAssignmentRule)
+				const prelude = "declare const seed: number, cond: boolean; type Tree = { read(n: number): number; child: Tree | number }; const o = "
+				code := prelude + strings.Repeat(prefix, depth) + "0" + strings.Repeat(suffix, depth) + ";"
+				diags, count := runUnsafeRules(t, code, rules...)
 				if len(diags) != 0 {
 					t.Fatalf("unexpected diagnostics at depth %d: %v", depth, diags)
 				}
@@ -2043,6 +2116,30 @@ func TestNoUnsafeRulesNestedMethodChecks(t *testing.T) {
 			}
 		})
 	}
+
+	for _, order := range []struct{ name, prefix, suffix string }{
+		{"method first", "{ read(n = 0) { return 1; }, child: ", "}"},
+		{"method last", "{ child: ", ", read(n = 0) { return 1; } }"},
+		{"method returning a parameter", "{ read(n = 0) { return n; }, child: ", "}"},
+		{"method with a referenced default first", "{ read(n = seed) { return n; }, child: ", "}"},
+		{"method with a referenced default last", "{ child: ", ", read(n = seed) { return n; } }"},
+		{"arrow returning a parameter", "{ child: ", ", read: (n = 0) => n }"},
+		{"typed arrow in parentheses", "({ read: (n: number) => n, child: ", " })"},
+		{"typed arrow in a const assertion", "{ read: (n: number) => n, child: ", " } as const"},
+		{"arrow with a referenced default", "({ read: (n = seed) => n, child: ", " } as const)"},
+	} {
+		checkGrowth(order.name, order.prefix, order.suffix, NoUnsafeReturnRule, no_unsafe_assignment.NoUnsafeAssignmentRule)
+	}
+
+	// Run the return rule alone so the assignment rule cannot check the
+	// initializer first. Either the outer or the inner method can run first.
+	const method = "read(n = seed) { return n; }"
+	checkGrowth("array", "{ "+method+", child: [", "] }", NoUnsafeReturnRule)
+	checkGrowth("array first", "{ child: [", "], "+method+" }", NoUnsafeReturnRule)
+	checkGrowth("true branch", "{ "+method+", child: cond ? ", " : null }", NoUnsafeReturnRule)
+	checkGrowth("false branch first", "{ child: cond ? null : ", ", "+method+" }", NoUnsafeReturnRule)
+	checkGrowth("satisfies", "{ "+method+", child: ", " } satisfies Tree", NoUnsafeReturnRule)
+	checkGrowth("type assertion first", "{ child: ", ", "+method+" } as Tree", NoUnsafeReturnRule)
 }
 
 func TestNoUnsafeAssignmentScopesWrappedPropertyChecks(t *testing.T) {

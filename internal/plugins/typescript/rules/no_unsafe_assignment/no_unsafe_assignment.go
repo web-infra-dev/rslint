@@ -929,9 +929,9 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 			// Checking a default can ask for the method signature again,
 			// after the enclosing object's listener has already returned.
 			if ast.IsParameterDeclaration(node) && node.Type() == nil && ast.IsObjectLiteralMethod(node.Parent) {
-				literal := node.Parent.Parent
-				if _, push := utils.ResolveObjectLiteralContext(&ctx, literal); push {
-					checker.Checker_pushContextualType(ctx.TypeChecker, literal, nil, false)
+				method := node.Parent
+				if _, push := utils.ResolveObjectLiteralContext(&ctx, method); push {
+					checker.Checker_pushContextualType(ctx.TypeChecker, method.Parent, nil, false)
 					defer checker.Checker_popContextualType(ctx.TypeChecker)
 				}
 			}

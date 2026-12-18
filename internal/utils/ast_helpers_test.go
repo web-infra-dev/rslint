@@ -54,6 +54,9 @@ func TestResolveObjectLiteralContext(t *testing.T) {
 		paren: ({ value: parenthesized }),
 		frozen: { value: asserted } as const,
 		wrapped: (({ value: inner } as const)!),
+		rows: [flag ? { value: leftRow } : { value: rightRow }],
+		items: [{ value: typedRow }] satisfies Box[],
+		methods: { read(a: number = seed, b: number = a) {} },
 		holder: class { field = { value: fieldValue }; },
 		after: ({ value: afterField } as const),
 		factory: () => { const nested = { value: third }; },
@@ -80,6 +83,7 @@ func TestResolveObjectLiteralContext(t *testing.T) {
 	}{
 		{"first", true, true}, {"second", false, false},
 		{"parenthesized", true, true}, {"asserted", true, true}, {"inner", true, true},
+		{"leftRow", true, true}, {"rightRow", true, true}, {"typedRow", false, false},
 		{"fieldValue", true, false}, {"afterField", true, true},
 		{"third", true, false}, {"fourth", true, true},
 		{"fifth", false, false}, {"sixth", false, false},
@@ -92,6 +96,15 @@ func TestResolveObjectLiteralContext(t *testing.T) {
 		if untyped != tc.untyped || pushContext != tc.pushContext {
 			t.Errorf("%s: got untyped=%t, pushContext=%t, want %t, %t", tc.name, untyped, pushContext, tc.untyped, tc.pushContext)
 		}
+	}
+
+	method := findNodeWithText(t, sf, "read").Parent
+	for _, param := range method.Parameters() {
+		untyped, push := ResolveObjectLiteralContext(&ctx, method)
+		if !untyped || !push || contextualParametersFor(&ctx).scope.function != method {
+			t.Fatal("a default must use its object's context without leaving the method")
+		}
+		ResolveContextualParameters(&ctx, param.Initializer())
 	}
 }
 
