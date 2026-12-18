@@ -184,7 +184,7 @@ var NoUnsafeReturnRule = rule.CreateRule(rule.Rule{
 
 				var typeString string
 				if anyType == utils.DiscriminatedAnyTypeAny &&
-					utils.IsIntrinsicErrorType(utils.GetConstrainedTypeAtLocation(ctx.TypeChecker, returnNode)) {
+					utils.IsIntrinsicErrorType(returnNodeType) {
 					typeString = "error"
 				} else if anyType == utils.DiscriminatedAnyTypeAny {
 					typeString = "`any`"

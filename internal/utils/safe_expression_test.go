@@ -118,7 +118,9 @@ func TestSafeExpressionHelpers(t *testing.T) {
 		{name: "logical not literal", code: `const x = !0;`, wantPrim: true, wantNonGen: true},
 		{name: "double not literal", code: `const x = !!false;`, wantPrim: true, wantNonGen: true},
 		{name: "not void with arrow", code: `const x = !void run(() => 1);`, wantPrim: true, wantNonGen: true},
-		{name: "not regexp literal", code: `const x = !/abc/;`, wantPrim: true, wantNonGen: true},
+		{name: "not regexp literal", code: `const x = !/abc/;`},
+		{name: "nested regexp truthiness", code: `const x = +(!/abc/);`},
+		{name: "numeric regexp coercion", code: `const x = !+/abc/;`, wantPrim: true, wantNonGen: true},
 		{name: "unary plus literal", code: `const x = +1;`, wantPrim: true, wantNonGen: true},
 		{name: "unary minus literal", code: `const x = -1;`, wantPrim: true, wantNonGen: true},
 		{name: "unary minus bigint", code: `const x = -1n;`, wantPrim: true, wantNonGen: true},
@@ -204,7 +206,7 @@ const prim_not_void = !void anyVal;
 const prim_plus_void = +void anyVal;
 const prim_minus_void = -void anyVal;
 const prim_tilde_void = ~void anyVal;
-const prim_not_re = !/abc/;
+const prim_not_plus_re = !+/abc/;
 const prim_plus_re = +/abc/;
 const prim_minus_re = -/abc/;
 const prim_tilde_re = ~/abc/;

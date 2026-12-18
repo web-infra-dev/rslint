@@ -499,9 +499,14 @@ var StrictVoidReturnRule = rule.CreateRule(rule.Rule{
 				}
 			},
 			ast.KindVariableDeclaration: func(node *ast.Node) {
-				if init := node.AsVariableDeclaration().Initializer; init != nil {
-					checkExpressionNode(init)
+				// Only a type annotation or binding pattern can contextually
+				// type the initializer. An annotation can use typeof on a parameter.
+				decl := node.AsVariableDeclaration()
+				if decl.Initializer == nil || (decl.Type == nil && !ast.IsBindingPattern(decl.Name())) {
+					return
 				}
+				utils.ResolveContextualParameters(&ctx, node)
+				checkExpressionNode(decl.Initializer)
 			},
 		}
 	},

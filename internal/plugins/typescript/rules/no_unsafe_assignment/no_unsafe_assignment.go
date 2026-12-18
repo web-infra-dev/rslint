@@ -1054,7 +1054,7 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 						return
 					}
 				}
-				checkedContextForMethods := false
+				var checkedEnclosing, untyped, checkedContextForMethods bool
 				for _, prop := range node.AsObjectLiteralExpression().Properties.Nodes {
 					var init *ast.Node
 					if ast.IsPropertyAssignment(prop) {
@@ -1067,15 +1067,6 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 						}
 						init = assignment.Name()
 					} else if prop.Kind == ast.KindGetAccessor || prop.Kind == ast.KindSetAccessor || prop.Kind == ast.KindMethodDeclaration {
-						// A method lookup alone does not bind its parameters or
-						// callbacks in sibling initializers and computed names.
-						if prop.Kind == ast.KindMethodDeclaration && !checkedContextForMethods && ast.HasContextSensitiveParameters(prop) {
-							checkedContextForMethods = true
-							utils.ResolveContextualParameters(&ctx, node)
-							if checker.Checker_getContextualType(ctx.TypeChecker, node, checker.ContextFlagsNone) != nil {
-								ctx.TypeChecker.GetTypeAtLocation(node)
-							}
-						}
 						// ESTree represents object accessors and methods as Property nodes
 						// whose value is the function expression itself.
 						init = prop
@@ -1088,12 +1079,37 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 					}
 					init = ast.SkipParentheses(init)
 
+					if !checkedEnclosing {
+						checkedEnclosing = true
+						untyped = utils.ResolveObjectLiteralContext(&ctx, node)
+						// Stop signature queries in nested initializers at this object.
+						if untyped && ast.IsPropertyAssignment(node.Parent) {
+							checker.Checker_pushContextualType(ctx.TypeChecker, node, nil, false)
+							defer checker.Checker_popContextualType(ctx.TypeChecker)
+						}
+					}
+					// A plain function value cannot be any or a type reference.
+					// Its parameters are bound on demand by queries inside it.
+					if untyped && ast.IsFunctionExpressionOrArrowFunction(init) && prop.Type() == nil && utils.HasSimpleUntypedSignature(init) {
+						continue
+					}
+					// A method lookup alone does not bind its parameters or
+					// callbacks in sibling initializers and computed names.
+					if ast.IsMethodDeclaration(prop) {
+						if !untyped && !checkedContextForMethods && ast.HasContextSensitiveParameters(prop) {
+							checkedContextForMethods = true
+							if checker.Checker_getContextualType(ctx.TypeChecker, node, checker.ContextFlagsNone) != nil {
+								ctx.TypeChecker.GetTypeAtLocation(node)
+							}
+						}
+						utils.ResolveContextualParameters(&ctx, prop)
+					}
 					checkAssignment(
 						prop.Name(),
 						init,
 						prop,
 						comparisonTypeContextual,
-						typeAtLocation(init),
+						typeResolver.typeAtLocation(init),
 					)
 				}
 			},

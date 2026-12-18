@@ -6,30 +6,81 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
+	"github.com/web-infra-dev/rslint/internal/rule"
 )
 
+func TestResolveContextualParametersTracksEnclosingFunctions(t *testing.T) {
+	const code = `const tree = { value: first, child: { value: second } };
+	function build() {
+		const nested = () => inner;
+		const other = () => sibling;
+		return outer;
+	}`
+	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/test.ts", PathKey: "/test.ts",
+	}, code, core.ScriptKindTS)
+	ctx := rule.RuleContext{}.WithFileCache(rule.NewFileCache())
+	// Sibling queries, repeated queries and exits can arrive in a different
+	// order from the source, including when multiple rules share the cache.
+	for _, name := range []string{"first", "second", "inner", "inner", "sibling", "outer", "inner", "second", "outer", "first"} {
+		node := findNodeWithText(t, sf, name)
+		if got, want := ResolveContextualParameters(&ctx, node), GetParentFunctionNode(node); got != want {
+			t.Fatalf("%s: got enclosing function %p, want %p", name, got, want)
+		}
+	}
+}
+
 func TestResolveEnclosingParametersReusesSharedAncestors(t *testing.T) {
-	const tree = "const tree = { value: first, child: { value: second } };"
-	for _, code := range []string{tree, "function build() { " + tree + " }"} {
-		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
-			FileName: "/test.ts", PathKey: "/test.ts",
-		}, code, core.ScriptKindTS)
-		first := findNodeWithText(t, sf, "first")
-		second := findNodeWithText(t, sf, "second")
-		shared := first.Parent.Parent
-		want := GetParentFunctionNode(first)
-		enclosing := make(map[*ast.Node]*ast.Node)
-		resolveEnclosingParameters(nil, first.Parent, enclosing)
-		if fn, ok := enclosing[shared]; !ok || fn != want {
-			t.Fatalf("%s: missing or incorrect cached function for the outer object", code)
-		}
-		// A second lookup must stop at the object, even when it cached nil.
-		delete(enclosing, shared.Parent)
-		if resolveEnclosingParameters(nil, second.Parent, enclosing) != want {
-			t.Fatalf("%s: wrong function for the nested property", code)
-		}
-		if _, revisited := enclosing[shared.Parent]; revisited {
-			t.Fatalf("%s: walked the path above the outer object twice", code)
+	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/test.ts", PathKey: "/test.ts",
+	}, "const tree = { value: first, child: { value: second } };", core.ScriptKindTS)
+	first := findNodeWithText(t, sf, "first")
+	second := findNodeWithText(t, sf, "second")
+	// The previous path is retained through parent links. Walking top-level
+	// properties needs no extra storage, regardless of object nesting.
+	if allocs := testing.AllocsPerRun(100, func() {
+		var p contextualParameters
+		p.moveTo(nil, first.Parent)
+		p.moveTo(nil, second.Parent)
+	}); allocs != 0 {
+		t.Fatalf("top-level lookups allocated %v times", allocs)
+	}
+}
+
+func TestResolveObjectLiteralContext(t *testing.T) {
+	const code = `const plain = {
+		child: { value: first },
+		typed: { value: second } satisfies Box,
+		factory: () => { const nested = { value: third }; },
+		last: { value: fourth }
+	};
+	const annotated: Tree = { child: { value: fifth } };
+	const { child } = { child: { value: sixth } };
+	const frozen = ({ child: { value: seventh } } as const);
+	const checked: Tree = ({ child: { value: eighth } } as const);
+	class Holder {
+		field = { child: { value: ninth } };
+		static field = { child: { value: tenth } };
+	}
+	export default { child: { value: exported } };`
+	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/test.ts", PathKey: "/test.ts",
+	}, code, core.ScriptKindTS)
+	ctx := rule.RuleContext{}.WithFileCache(rule.NewFileCache())
+	// A direct property can inherit the absence of context. A type,
+	// binding pattern or satisfies expression introduces a new source.
+	for _, tc := range []struct {
+		name    string
+		untyped bool
+	}{
+		{"first", true}, {"second", false}, {"third", true},
+		{"fourth", true}, {"fifth", false}, {"sixth", false},
+		{"seventh", true}, {"eighth", false}, {"ninth", true},
+		{"tenth", false}, {"exported", true}, {"first", true},
+	} {
+		literal := findNodeWithText(t, sf, tc.name).Parent.Parent
+		if got := ResolveObjectLiteralContext(&ctx, literal); got != tc.untyped {
+			t.Errorf("%s: untyped = %t, want %t", tc.name, got, tc.untyped)
 		}
 	}
 }

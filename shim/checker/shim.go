@@ -106,6 +106,8 @@ func Checker_getResolvedSignature(recv *checker.Checker, node *ast.Node, candida
 func Checker_reorderCandidates(recv *checker.Checker, signatures []*checker.Signature, callChainFlags checker.SignatureFlags) []*checker.Signature
 //go:linkname Checker_contextuallyCheckFunctionExpressionOrObjectLiteralMethod github.com/microsoft/TypeScript/tsc/internal/checker.(*Checker).contextuallyCheckFunctionExpressionOrObjectLiteralMethod
 func Checker_contextuallyCheckFunctionExpressionOrObjectLiteralMethod(recv *checker.Checker, node *ast.Node, checkMode checker.CheckMode)
+//go:linkname Checker_assignNonContextualParameterTypes github.com/microsoft/TypeScript/tsc/internal/checker.(*Checker).assignNonContextualParameterTypes
+func Checker_assignNonContextualParameterTypes(recv *checker.Checker, signature *checker.Signature)
 //go:linkname Checker_isConstContext github.com/microsoft/TypeScript/tsc/internal/checker.(*Checker).isConstContext
 func Checker_isConstContext(recv *checker.Checker, node *ast.Node) bool
 //go:linkname Checker_getSymbolOfDeclaration github.com/microsoft/TypeScript/tsc/internal/checker.(*Checker).getSymbolOfDeclaration
@@ -176,6 +178,10 @@ func Checker_getContextualType(recv *checker.Checker, node *ast.Node, contextFla
 func Checker_getContextualTypeForArgumentAtIndex(recv *checker.Checker, callTarget *ast.Node, argIndex int) *checker.Type
 //go:linkname Checker_getApparentTypeOfContextualType github.com/microsoft/TypeScript/tsc/internal/checker.(*Checker).getApparentTypeOfContextualType
 func Checker_getApparentTypeOfContextualType(recv *checker.Checker, node *ast.Node, contextFlags checker.ContextFlags) *checker.Type
+//go:linkname Checker_pushContextualType github.com/microsoft/TypeScript/tsc/internal/checker.(*Checker).pushContextualType
+func Checker_pushContextualType(recv *checker.Checker, node *ast.Node, t *checker.Type, isCache bool)
+//go:linkname Checker_popContextualType github.com/microsoft/TypeScript/tsc/internal/checker.(*Checker).popContextualType
+func Checker_popContextualType(recv *checker.Checker)
 //go:linkname Checker_getAwaitedType github.com/microsoft/TypeScript/tsc/internal/checker.(*Checker).getAwaitedType
 func Checker_getAwaitedType(recv *checker.Checker, t *checker.Type) *checker.Type
 //go:linkname Checker_getApplicableIndexSymbol github.com/microsoft/TypeScript/tsc/internal/checker.(*Checker).getApplicableIndexSymbol

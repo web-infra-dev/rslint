@@ -1281,6 +1281,7 @@ declare const values: { [key]: any; [s: symbol]: () => void };
 declare const jobs: { [key]: () => Promise<void>; [s: symbol]: () => void };
 declare const setters: { [key]: { cb: () => void }; [s: symbol]: { cb: () => Promise<void> } };
 declare const groups: { [key]: string[]; [s: symbol]: { 0: string } };
+declare const slots: { [key]: () => void; [s: symbol]: unknown };
 declare function Widget(props: { run: () => void }): any;
 declare let fn: () => void;
 declare const job: () => Promise<void>;
@@ -1292,6 +1293,10 @@ declare const job: () => Promise<void>;
 		body, want string
 	}{
 		{misused, "const cb: () => void = values[k];", "anyAssignment"},
+		{misused, "const cb: (typeof slots)[typeof k] = values[k];", "anyAssignment"},
+		{misused, "const cb: (typeof slots)[typeof k] = job;", "voidReturnVariable"},
+		{strict_void_return.StrictVoidReturnRule, "const cb: (typeof slots)[typeof k] = values[k];", "anyAssignment"},
+		{strict_void_return.StrictVoidReturnRule, "const cb: (typeof slots)[typeof k] = job;", "nonVoidFunc"},
 		{misused, "fn = values[k];", "anyAssignment"},
 		{misused, "<Widget run={values[k]} />;", "anyAssignment"},
 		{misused, "const cb: () => void = jobs[k];", "voidReturnVariable"},
@@ -1749,6 +1754,34 @@ const callback = (k => { void items[k].value; return /ok/; }) satisfies (k: type
 	}
 }
 
+func TestNoUnsafeRulesResolveRegExpTruthiness(t *testing.T) {
+	t.Parallel()
+
+	// Looking up the members of RegExp resolves the type query in Holder
+	// before the member-access rule reads the captured key.
+	const declarations = `export {};
+declare const key: unique symbol;
+declare const items: { [key]: { value: number }; [s: symbol]: any };
+interface Holder<T> { cb: T }
+declare global { interface RegExp extends Holder<typeof callback> {} }
+`
+	const callback = `
+const callback = (k => { void items[k].value; return true; }) satisfies (k: typeof key) => boolean;
+`
+	for _, tc := range []struct {
+		r          rule.Rule
+		expression string
+	}{
+		{NoUnsafeReturnRule, "function fn() { return !/ok/; }"},
+		{no_unsafe_assignment.NoUnsafeAssignmentRule, "const n = +(!/ok/);"},
+	} {
+		diags, _ := runUnsafeRules(t, declarations+tc.expression+callback, tc.r, no_unsafe_member_access.NoUnsafeMemberAccessRule)
+		if len(diags) != 0 {
+			t.Errorf("%s: unexpected diagnostics %v", tc.r.Name, diags)
+		}
+	}
+}
+
 func TestNoUnsafeReturnBindsCallbacksWhenSkippingSignature(t *testing.T) {
 	t.Parallel()
 
@@ -1924,9 +1957,20 @@ configure(async k => await promises[k]).pattern = /ok/;
 func TestNoUnsafeRulesNestedMethodChecks(t *testing.T) {
 	t.Parallel()
 
+	t.Run("unused function properties", func(t *testing.T) {
+		assignment := no_unsafe_assignment.NoUnsafeAssignmentRule
+		_, base := runUnsafeRules(t, "const obj = { child: {} } as const;", assignment)
+		diags, count := runUnsafeRules(t, "const obj = { child: { read: n => n, copy: function (x) { return x; } } } as const;", assignment)
+		if len(diags) != 0 || count != base {
+			t.Errorf("unused functions created %d extra types, diagnostics: %v", count-base, diags)
+		}
+	})
+
 	for _, order := range []struct{ name, prefix, suffix string }{
 		{"method first", "{ read(n = 0) { return 1; }, child: ", "}"},
 		{"method last", "{ child: ", ", read(n = 0) { return 1; } }"},
+		{"method returning a parameter", "{ read(n = 0) { return n; }, child: ", "}"},
+		{"arrow returning a parameter", "{ child: ", ", read: (n = 0) => n }"},
 	} {
 		t.Run(order.name, func(t *testing.T) {
 			t.Parallel()

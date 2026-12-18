@@ -41,9 +41,9 @@ func SkipSafeParensAndConstAssertions(node *ast.Node) *ast.Node {
 //
 // Accepts guaranteed-safe primitive literals, `void` expressions (whose operand
 // Checker.checkVoidExpression defers without checking), and `!`/`+`/`-`/`~`
-// prefix unary chains terminating in a safe literal, RegExp literal, or `void`
-// expression, all optionally wrapped in parentheses or `as const` / `<const>`
-// assertions.
+// prefix unary chains terminating in a safe literal or `void` expression.
+// A numeric unary operator also accepts RegExp literals. Parentheses and
+// `as const` / `<const>` assertions can wrap these expressions.
 func IsGuaranteedSafePrimitiveExpression(node *ast.Node) bool {
 	return isGuaranteedSafeExpression(node, false)
 }
@@ -67,7 +67,6 @@ func IsGuaranteedSafeNonGenericExpression(node *ast.Node) bool {
 
 func isGuaranteedSafeExpression(node *ast.Node, allowRegExp bool) bool {
 	outer := node
-	insideUnaryOp := false
 	for node != nil {
 		if node.Parent == nil || node.Flags&(ast.NodeFlagsInWithStatement|ast.NodeFlagsJSDoc) != 0 {
 			return false
@@ -85,7 +84,7 @@ func isGuaranteedSafeExpression(node *ast.Node, allowRegExp bool) bool {
 				node.Parent.AsTaggedTemplateExpression().Template != node) &&
 				ast.IsInExpressionContext(outer)
 		case ast.KindRegularExpressionLiteral:
-			return (allowRegExp || insideUnaryOp) && ast.IsInExpressionContext(outer)
+			return allowRegExp && ast.IsInExpressionContext(outer)
 		case ast.KindVoidExpression:
 			// checkVoidExpression defers checking its operand and returns
 			// undefinedWideningType without inspecting inner expressions.
@@ -102,17 +101,16 @@ func isGuaranteedSafeExpression(node *ast.Node, allowRegExp bool) bool {
 		case ast.KindPrefixUnaryExpression:
 			prefix := node.AsPrefixUnaryExpression()
 			switch prefix.Operator {
-			case ast.KindExclamationToken,
-				ast.KindPlusToken,
-				ast.KindMinusToken,
-				ast.KindTildeToken:
-				// `!` always yields boolean; `+`, `-`, `~` on literals/void/RegExp
-				// always yield number or bigint (never a union or `any`).
-				insideUnaryOp = true
-				node = prefix.Operand
-				continue
+			case ast.KindExclamationToken:
+				// Truthiness can resolve members of an augmented RegExp
+				// interface, including type queries in its base types.
+				allowRegExp = false
+			case ast.KindPlusToken, ast.KindMinusToken, ast.KindTildeToken:
+				allowRegExp = true
+			default:
+				return false
 			}
-			return false
+			node = prefix.Operand
 		default:
 			return false
 		}

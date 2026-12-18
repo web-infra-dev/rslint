@@ -1180,6 +1180,8 @@ func (c *noMisusedPromisesChecker) checkVariableDeclaration(node *ast.Node) {
 		return
 	}
 
+	// An annotation can refer to a captured parameter through typeof.
+	utils.ResolveContextualParameters(&c.ctx, node)
 	varType := c.ctx.TypeChecker.GetTypeAtLocation(node.Name())
 	if !c.isVoidReturningFunctionType(decl.Initializer, varType) {
 		return
