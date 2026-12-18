@@ -310,6 +310,12 @@ func TestStaticEvaluatorNoSideEffectsHelpers(t *testing.T) {
 		const getObjProp = () => obj.a;
 		const arrowMutableCall = getObjProp();
 		const propKeyNotRef = ({ mutableMember: 1 });
+		let letIndex = 0;
+		const letKeyMember = [1, 2][letIndex];
+		var varKey = "a";
+		const varKeyMember = ({ a: 1 })[varKey];
+		const constIndex = 0;
+		const constKeyMember = [1, 2][constIndex];
 	`
 	fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{filePath: code})
 	program, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", hostfs.CreateCompilerHost(rootDir.Dir, fs))
@@ -357,5 +363,25 @@ func TestStaticEvaluatorNoSideEffectsHelpers(t *testing.T) {
 	}
 	if evaluator.HasPotentiallyMutableMemberAccess(findVariableInitializer(t, source, "propKeyNotRef")) {
 		t.Fatal("HasPotentiallyMutableMemberAccess(propKeyNotRef) = true, want false")
+	}
+	if !evaluator.HasPotentiallyMutableMemberAccess(findVariableInitializer(t, source, "letKeyMember")) {
+		t.Fatal("HasPotentiallyMutableMemberAccess(letKeyMember) = false, want true")
+	}
+	if _, ok := evaluator.EvalValueIfNoSideEffects(findVariableInitializer(t, source, "letKeyMember")); ok {
+		t.Fatal("EvalValueIfNoSideEffects(letKeyMember) = ok, want false")
+	}
+	if !evaluator.HasPotentiallyMutableMemberAccess(findVariableInitializer(t, source, "varKeyMember")) {
+		t.Fatal("HasPotentiallyMutableMemberAccess(varKeyMember) = false, want true")
+	}
+	if _, ok := evaluator.EvalValueIfNoSideEffects(findVariableInitializer(t, source, "varKeyMember")); ok {
+		t.Fatal("EvalValueIfNoSideEffects(varKeyMember) = ok, want false")
+	}
+	if evaluator.HasPotentiallyMutableMemberAccess(findVariableInitializer(t, source, "constKeyMember")) {
+		t.Fatal("HasPotentiallyMutableMemberAccess(constKeyMember) = true, want false")
+	}
+	if val, ok := evaluator.EvalValueIfNoSideEffects(findVariableInitializer(t, source, "constKeyMember")); !ok {
+		t.Fatal("EvalValueIfNoSideEffects(constKeyMember) failed")
+	} else if n, isNum := StaticNumberValue(val); !isNum || n != 1 {
+		t.Fatalf("StaticNumberValue(constKeyMember) = (%v, %v), want (1, true)", n, isNum)
 	}
 }

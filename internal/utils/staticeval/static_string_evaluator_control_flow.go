@@ -260,7 +260,16 @@ func (safety *staticControlFlowSafety) propertyName(node *ast.Node) (string, boo
 	if node.Kind == ast.KindPropertyAccessExpression {
 		return utils.AccessExpressionStaticName(node)
 	}
-	argument := node.AsElementAccessExpression().ArgumentExpression
+	argument := utils.ESTreeRuntimeExpression(node.AsElementAccessExpression().ArgumentExpression)
+	if argument == nil {
+		return "", false
+	}
+	if ast.IsIdentifier(argument) {
+		_, symbol, ok := safety.evaluator.resolveIdentifierInitializer(argument)
+		if !ok || utils.GetVarDeclListKind(symbol.Declarations()[0].Parent) != "const" {
+			return "", false
+		}
+	}
 	value := safety.evaluator.evalValue(argument)
 	if !value.ok {
 		return "", false
@@ -304,7 +313,7 @@ func (safety *staticControlFlowSafety) safeMember(node *ast.Node) bool {
 		return HasOwnArrayProperty(object, key)
 	case ast.KindIdentifier:
 		initializer, symbol, ok := safety.evaluator.resolveIdentifierInitializer(object)
-		if !ok || !ast.IsVarConst(symbol.Declarations()[0].Parent) {
+		if !ok || utils.GetVarDeclListKind(symbol.Declarations()[0].Parent) != "const" {
 			return false
 		}
 		object = initializer

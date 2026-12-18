@@ -53,10 +53,16 @@ func TestPreferSpreadExtras(t *testing.T) {
 		jsValid("function copy(x) { if (!(Array.isArray(x))) return x.slice(); }"),
 		jsValid("function copy(o) { if (!Array.isArray(o[`name`])) return o['name'].slice(); }"),
 		jsValid("function copy(o) { if (!Array.isArray(o['a' + 'b'])) return o.ab.slice(); }"),
-		// String-returning `.join()` calls (optional/computed) and capitalized computed property names.
+		jsValid("function copy(o) { if (!Array.isArray(o[0])) return o['0'].slice(); }"),
+		// String-returning `.join()` calls (optional/computed/parenthesized callee) and capitalized computed property names.
 		jsValid("const items = ['a', 'b']; (items?.join('')).slice();"),
+		jsValid("const xs = ['a', 'b']; (xs?.join)('').slice();"),
 		jsValid("const join = 'join'; ['a', 'b'][join]('').slice();"),
 		jsValid("const Name = 'name'; const user = {name: 'Ada'}; user[Name].slice();"),
+		// Optional-chain continuations on `.entries()` and `.toArray()` are skipped.
+		jsValid("const obj = {items: [1, 2]}; const out = []; for (const [i, n] of (obj?.items.entries())) out[i] = n;"),
+		jsValid("const obj = {items: [1, 2]}; const out = []; for (const [i, n] of obj?.items.entries()) out[i] = n;"),
+		jsValid("const obj = {it: [1].values()}; Array.from([...(obj?.it.toArray()), ...[2]]);"),
 	}
 
 	invalid := []rule_tester.InvalidTestCase{
@@ -236,7 +242,8 @@ func TestPreferSpreadExtras(t *testing.T) {
 			Output:   []string{`[...Object.freeze([1]), 2];`},
 			Errors:   []rule_tester.InvalidTestCaseError{errOf("array-concat", msgArrayConcat)},
 		},
-		// Parenthesized `.entries()` and `.toArray()` match through outer parentheses.
+		// Parenthesized `.entries()` and `.toArray()` match through outer parentheses,
+		// including when the optional chain ends before the method call.
 		{
 			Code:     `const out = []; for (const [i, n] of ([4, 5].entries())) out[i] = n;`,
 			FileName: "file.js",
@@ -244,10 +251,63 @@ func TestPreferSpreadExtras(t *testing.T) {
 			Errors:   []rule_tester.InvalidTestCaseError{errOf("for-of", msgForOf)},
 		},
 		{
+			Code:     `const obj = {items: [1, 2]}; const out = []; for (const [i, n] of (obj?.items).entries()) out[i] = n;`,
+			FileName: "file.js",
+			Output:   []string{`const obj = {items: [1, 2]}; const out = [...(obj?.items)];`},
+			Errors:   []rule_tester.InvalidTestCaseError{errOf("for-of", msgForOf)},
+		},
+		{
 			Code:     `Array.from([...(it.toArray()), ...xs]);`,
 			FileName: "file.js",
 			Output:   []string{`[...(it.toArray()), ...xs];`},
 			Errors:   []rule_tester.InvalidTestCaseError{errOf("array-from", msgArrayFrom)},
+		},
+		{
+			Code:     `const obj = {it: [1].values()}; Array.from([...((obj?.it).toArray()), ...[2]]);`,
+			FileName: "file.js",
+			Output:   []string{`const obj = {it: [1].values()}; [...((obj?.it).toArray()), ...[2]];`},
+			Errors:   []rule_tester.InvalidTestCaseError{errOf("array-from", msgArrayFrom)},
+		},
+		// Non-`const` identifier computed keys withhold unsafe `concat()` edits on both receiver and arguments.
+		{
+			Code:     "function label(prefix) {\n\tlet i = 0;\n\treturn [prefix, 'id-'][i].concat(1);\n}",
+			FileName: "file.js",
+			Errors:   []rule_tester.InvalidTestCaseError{errOf("array-concat", msgArrayConcat)},
+		},
+		{
+			Code:     "function label(prefix) {\n\tvar i = 0;\n\treturn [prefix, 'id-'][i].concat(1);\n}",
+			FileName: "file.js",
+			Errors:   []rule_tester.InvalidTestCaseError{errOf("array-concat", msgArrayConcat)},
+		},
+		{
+			Code:     "let key = 'items';\nconst out = [1].concat({items: [,]}[key]);",
+			FileName: "file.js",
+			Errors: []rule_tester.InvalidTestCaseError{
+				errOf("array-concat", msgArrayConcat, concatSuggestions(
+					"let key = 'items';\nconst out = [1, ...{items: [,]}[key]];",
+					"let key = 'items';\nconst out = [1, {items: [,]}[key]];",
+					"let key = 'items';\nconst out = [1, ...(Array.isArray({items: [,]}[key]) ? {items: [,]}[key] : [{items: [,]}[key]])];",
+					"",
+				)...),
+			},
+		},
+		{
+			Code:     "var key = 'items';\nconst out = [1].concat({items: [,]}[key]);",
+			FileName: "file.js",
+			Errors: []rule_tester.InvalidTestCaseError{
+				errOf("array-concat", msgArrayConcat, concatSuggestions(
+					"var key = 'items';\nconst out = [1, ...{items: [,]}[key]];",
+					"var key = 'items';\nconst out = [1, {items: [,]}[key]];",
+					"var key = 'items';\nconst out = [1, ...(Array.isArray({items: [,]}[key]) ? {items: [,]}[key] : [{items: [,]}[key]])];",
+					"",
+				)...),
+			},
+		},
+		{
+			Code:     "const key = 'items';\nconst out = [1].concat({items: [2]}[key]);",
+			FileName: "file.js",
+			Output:   []string{"const key = 'items';\nconst out = [1, ...{items: [2]}[key]];"},
+			Errors:   []rule_tester.InvalidTestCaseError{errOf("array-concat", msgArrayConcat)},
 		},
 		// Typed TS knows `[x]` is not a number, so `Array([x]).keys()` is not a range.
 		{

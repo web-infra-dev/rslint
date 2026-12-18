@@ -324,6 +324,9 @@ func typeAnnotationHasArrayLike(typeNode *ast.Node) bool {
 
 func isArrayRange(ctx rule.RuleContext, node *ast.Node) bool {
 	expr := unwrapChainAndTS(node)
+	if expr == nil || ast.IsOptionalChain(expr) {
+		return false
+	}
 	zero := 0
 	keysCall, ok := unicornutil.MatchDotMethodCall(expr, unicornutil.DotMethodCallOptions{
 		Method:          "keys",
@@ -994,8 +997,12 @@ func getArrayIsArrayTestState(ctx rule.RuleContext, test, receiver *ast.Node) re
 }
 
 func isArrayIsArrayCallWithArgument(ctx rule.RuleContext, node, receiver *ast.Node) bool {
+	expr := utils.ESTreeRuntimeExpression(node)
+	if expr == nil || ast.IsOptionalChain(expr) {
+		return false
+	}
 	one := 1
-	call, ok := unicornutil.MatchDotMethodCall(utils.ESTreeRuntimeExpression(node), unicornutil.DotMethodCallOptions{
+	call, ok := unicornutil.MatchDotMethodCall(expr, unicornutil.DotMethodCallOptions{
 		Method:              "isArray",
 		ArgumentsLength:     &one,
 		RejectSpreadElement: true,

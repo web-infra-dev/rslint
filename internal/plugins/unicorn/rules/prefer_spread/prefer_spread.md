@@ -45,6 +45,7 @@ In TypeScript, replacing method calls with spread syntax can change inferred typ
 
 - In `for…of` loops, a reference to the accumulator inside a nested function inside a hoisted function declaration (such as `const result = []; for (const x of values()) { result.push(x); } function values() { return [(() => result.length)()]; }`) is treated as reachable during the loop and offered as a suggestion instead of an automatic fix, avoiding a runtime `ReferenceError`.
 - In `Array#concat()` calls, object spread syntax inside an argument (such as `values.concat([{...extras}])`) is also treated as a possible side effect and offered as a suggestion, while spreads or tagged templates inside uncalled function or method bodies (such as `values.concat([() => [...extras]])`) do not prevent autofixing.
+- Negative `Array.isArray()` checks treat equivalent numeric and string computed property keys as the same receiver (such as `if (!Array.isArray(o[0])) return o['0'].slice();`), and `.join()` calls whose optional-chain member is parenthesized (such as `(xs?.join)('').slice()`) are also recognized as string results, avoiding unsafe spreads of strings.
 
 ## Options
 

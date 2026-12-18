@@ -361,11 +361,14 @@ func isPreferIteratorConcatArrayLiteral(node *ast.Node) bool {
 		if elem.Kind != ast.KindSpreadElement {
 			return false
 		}
-		if _, isToArray := unicornutil.MatchDotMethodCall(utils.ESTreeRuntimeExpression(elem.Expression()), unicornutil.DotMethodCallOptions{
-			Method:          "toArray",
-			ArgumentsLength: &zero,
-		}); isToArray {
-			return false
+		arg := utils.ESTreeRuntimeExpression(elem.Expression())
+		if arg != nil && !ast.IsOptionalChain(arg) {
+			if _, isToArray := unicornutil.MatchDotMethodCall(arg, unicornutil.DotMethodCallOptions{
+				Method:          "toArray",
+				ArgumentsLength: &zero,
+			}); isToArray {
+				return false
+			}
 		}
 	}
 	return true
@@ -484,6 +487,9 @@ func (s *ruleState) getForOfIterableNode(forOf *ast.ForInOrOfStatement, arrayNam
 	}
 
 	if binding.index == nil {
+		if ast.IsOptionalChain(expr) {
+			return nil
+		}
 		one := 1
 		pushCall, ok := unicornutil.MatchDotMethodCall(expr, unicornutil.DotMethodCallOptions{
 			Method:              "push",
@@ -502,8 +508,12 @@ func (s *ruleState) getForOfIterableNode(forOf *ast.ForInOrOfStatement, arrayNam
 		return nil
 	}
 
+	rightExpr := utils.ESTreeRuntimeExpression(forOf.Expression)
+	if rightExpr == nil || ast.IsOptionalChain(rightExpr) {
+		return nil
+	}
 	zero := 0
-	entriesCall, ok := unicornutil.MatchDotMethodCall(utils.ESTreeRuntimeExpression(forOf.Expression), unicornutil.DotMethodCallOptions{
+	entriesCall, ok := unicornutil.MatchDotMethodCall(rightExpr, unicornutil.DotMethodCallOptions{
 		Method:          "entries",
 		ArgumentsLength: &zero,
 	})
