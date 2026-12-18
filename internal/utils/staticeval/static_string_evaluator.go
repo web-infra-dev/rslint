@@ -48,12 +48,10 @@ type StaticStringEvaluator struct {
 	trackCallEscapes       bool
 	escapeFacts            *staticEscapeFacts
 	capturePoint           *ast.Node
-	arrayPrototypeMutated    bool
-	stringPrototypeMutated   bool
-	objectPrototypeMutated   bool
-	checkingStaticNaN        bool
-	sawUnfoldedDateParse     bool
-	abstractDateParseNumbers bool
+	arrayPrototypeMutated  bool
+	stringPrototypeMutated bool
+	objectPrototypeMutated bool
+	sawUnfoldedDateParse   bool
 }
 
 func NewStaticStringEvaluator(typeChecker *checker.Checker) *StaticStringEvaluator {
@@ -858,18 +856,12 @@ func (staticEvaluator *StaticStringEvaluator) evalCallExpression(node *ast.Node)
 			if staticEvaluator.isBuiltinIdentifier(callee, "String") {
 				return staticEvalResult{}
 			}
-		case "Number", "parseInt", "parseFloat":
+		case "Number", "parseInt", "parseFloat", "isNaN", "isFinite":
 			if result := staticEvaluator.evalNumericBuiltinCall(node); result.ok {
 				return result
 			}
 			if staticEvaluator.isBuiltinIdentifier(callee, name) {
 				return staticEvalResult{}
-			}
-		case "isNaN", "isFinite":
-			if staticEvaluator.checkingStaticNaN {
-				if result := staticEvaluator.evalNumericBuiltinCall(node); result.ok {
-					return result
-				}
 			}
 		default:
 			init, _, _, ok := staticEvaluator.resolveIdentifierInitializerUnchecked(callee)
@@ -884,7 +876,7 @@ func (staticEvaluator *StaticStringEvaluator) evalCallExpression(node *ast.Node)
 		if result := staticEvaluator.evalSymbolCall(node); result.ok {
 			return result
 		}
-		if name != "Number" && name != "parseInt" && name != "parseFloat" {
+		if name != "Number" && name != "parseInt" && name != "parseFloat" && name != "isNaN" && name != "isFinite" {
 			if result := staticEvaluator.evalNumericBuiltinCall(node); result.ok {
 				return result
 			}
@@ -953,6 +945,7 @@ func (staticEvaluator *StaticStringEvaluator) evalIdentifier(node *ast.Node) sta
 			return result
 		}
 	}
+	prevSawUnfolded := staticEvaluator.sawUnfoldedDateParse
 	result := staticEvaluator.evalValue(initializer)
 	// A primitive read can predate a call that invalidated its source.
 	// Only retry at initialization if folding actually needed escape facts.
@@ -960,6 +953,9 @@ func (staticEvaluator *StaticStringEvaluator) evalIdentifier(node *ast.Node) sta
 		result = staticEvaluator.capturedInitializer(initializer, symbol)
 	}
 	if !result.ok {
+		if !isConst && !prevSawUnfolded && staticEvaluator.sawUnfoldedDateParse && staticEvaluator.hasWrites(symbol) {
+			staticEvaluator.sawUnfoldedDateParse = false
+		}
 		return staticEvalResult{}
 	}
 	if !isConst && !aggregateInit {
@@ -1218,14 +1214,6 @@ func (staticEvaluator *StaticStringEvaluator) evalBinaryExpression(node *ast.Nod
 		}
 		truthy, ok := staticValueTruthy(left.value)
 		if !ok {
-			if isStaticUnknownConditionValue(left.value) {
-				right := staticEvaluator.evalValue(binary.Right)
-				if _, isNum := left.value.(staticUnknownNumber); isNum {
-					// A truthy number is always finite and non-zero, never NaN.
-					return joinUnknownBranchValues(staticEvalResult{value: staticUnknownFiniteNumber, ok: true}, right)
-				}
-				return joinUnknownBranchValues(staticEvalResult{value: true, ok: true}, right)
-			}
 			return staticEvalResult{}
 		}
 		if truthy {
@@ -1242,13 +1230,6 @@ func (staticEvaluator *StaticStringEvaluator) evalBinaryExpression(node *ast.Nod
 		}
 		truthy, ok := staticValueTruthy(left.value)
 		if !ok {
-			if isStaticUnknownConditionValue(left.value) {
-				right := staticEvaluator.evalValue(binary.Right)
-				if _, isNum := left.value.(staticUnknownNumber); isNum {
-					return joinUnknownBranchValues(left, right)
-				}
-				return joinUnknownBranchValues(staticEvalResult{value: false, ok: true}, right)
-			}
 			return staticEvalResult{}
 		}
 		if !truthy {
@@ -1278,9 +1259,6 @@ func (staticEvaluator *StaticStringEvaluator) evalBinaryExpression(node *ast.Nod
 		right := staticEvaluator.evalValue(binary.Right)
 		if !right.ok {
 			return staticEvalResult{}
-		}
-		if isStaticUnknownConditionValue(left.value) || isStaticUnknownConditionValue(right.value) {
-			return staticEvalResult{value: staticUnknownBool{}, ok: true}
 		}
 		equal, ok := staticValuesStrictEqual(left.value, right.value)
 		if !ok {
@@ -1343,9 +1321,6 @@ func (staticEvaluator *StaticStringEvaluator) evalPrefixUnaryExpression(node *as
 		if !operand.ok {
 			return staticEvalResult{}
 		}
-		if isStaticUnknownConditionValue(operand.value) {
-			return staticEvalResult{value: staticUnknownBool{}, ok: true}
-		}
 		truthy, ok := staticValueTruthy(operand.value)
 		if !ok {
 			return staticEvalResult{}
@@ -1377,15 +1352,6 @@ func (staticEvaluator *StaticStringEvaluator) evalNumericPrefix(prefix *ast.Pref
 			return staticEvalResult{}
 		}
 	}
-	if unknown, ok := operand.value.(staticUnknownNumber); ok {
-		switch prefix.Operator {
-		case ast.KindPlusToken, ast.KindMinusToken:
-			return staticEvalResult{value: unknown, ok: true}
-		case ast.KindTildeToken:
-			return staticEvalResult{value: staticUnknownFiniteNumber, ok: true}
-		}
-		return staticEvalResult{}
-	}
 	number, ok := staticValueToNumber(operand.value)
 	if !ok {
 		return staticEvalResult{}
@@ -1414,12 +1380,6 @@ func (staticEvaluator *StaticStringEvaluator) evalConditionalExpression(node *as
 	}
 	truthy, ok := staticValueTruthy(condition.value)
 	if !ok {
-		if isStaticUnknownConditionValue(condition.value) {
-			return joinUnknownBranchValues(
-				staticEvaluator.evalValue(conditional.WhenTrue),
-				staticEvaluator.evalValue(conditional.WhenFalse),
-			)
-		}
 		return staticEvalResult{}
 	}
 	if truthy {

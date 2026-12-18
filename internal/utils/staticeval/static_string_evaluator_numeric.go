@@ -18,26 +18,22 @@ func (staticEvaluator *StaticStringEvaluator) evalNumericBuiltinCall(node *ast.N
 	if ast.IsAccessExpression(unwrapped) {
 		if name, ok := utils.AccessExpressionStaticName(unwrapped); ok {
 			switch name {
-			case "parseInt", "parseFloat":
+			case "parseInt", "parseFloat", "isNaN", "isFinite":
 				if staticEvaluator.isBuiltinValue(utils.AccessExpressionObject(unwrapped), "Number") {
 					arguments, ok := staticEvaluator.evalCallArguments(node)
 					if !ok {
 						return staticEvalResult{}
 					}
-					if name == "parseInt" {
+					switch name {
+					case "parseInt":
 						return staticParseInt(arguments)
+					case "parseFloat":
+						return staticParseFloat(arguments)
+					case "isNaN":
+						return staticNumberPredicate(true, true, arguments)
+					case "isFinite":
+						return staticNumberPredicate(false, true, arguments)
 					}
-					return staticParseFloat(arguments)
-				}
-				return staticEvalResult{}
-			case "isNaN", "isFinite":
-				if staticEvaluator.checkingStaticNaN &&
-					staticEvaluator.isBuiltinValue(utils.AccessExpressionObject(unwrapped), "Number") {
-					arguments, ok := staticEvaluator.evalCallArguments(node)
-					if !ok {
-						return staticEvalResult{}
-					}
-					return evalUnknownNumberPredicate(name, true, arguments)
 				}
 				return staticEvalResult{}
 			case "parse":
@@ -57,23 +53,7 @@ func (staticEvaluator *StaticStringEvaluator) evalNumericBuiltinCall(node *ast.N
 			if !staticEvaluator.isBuiltinValue(utils.AccessExpressionObject(unwrapped), "Math") {
 				return staticEvalResult{}
 			}
-			return staticEvaluator.evalMathBuiltinArguments(node, name, builtin)
-		}
-	}
-	if staticEvaluator.checkingStaticNaN {
-		if staticEvaluator.isBuiltinValue(unwrapped, "isNaN") {
-			arguments, ok := staticEvaluator.evalCallArguments(node)
-			if !ok {
-				return staticEvalResult{}
-			}
-			return evalUnknownNumberPredicate("isNaN", false, arguments)
-		}
-		if staticEvaluator.isBuiltinValue(unwrapped, "isFinite") {
-			arguments, ok := staticEvaluator.evalCallArguments(node)
-			if !ok {
-				return staticEvalResult{}
-			}
-			return evalUnknownNumberPredicate("isFinite", false, arguments)
+			return staticEvaluator.evalMathBuiltinArguments(node, builtin)
 		}
 	}
 	if staticEvaluator.isBuiltinValue(unwrapped, "Number") {
@@ -97,6 +77,20 @@ func (staticEvaluator *StaticStringEvaluator) evalNumericBuiltinCall(node *ast.N
 		}
 		return staticParseFloat(arguments)
 	}
+	if staticEvaluator.isBuiltinValue(unwrapped, "isNaN") {
+		arguments, ok := staticEvaluator.evalCallArguments(node)
+		if !ok {
+			return staticEvalResult{}
+		}
+		return staticNumberPredicate(true, false, arguments)
+	}
+	if staticEvaluator.isBuiltinValue(unwrapped, "isFinite") {
+		arguments, ok := staticEvaluator.evalCallArguments(node)
+		if !ok {
+			return staticEvalResult{}
+		}
+		return staticNumberPredicate(false, false, arguments)
+	}
 	if method, ok := staticEvaluator.builtinMethodName(unwrapped, "Number"); ok {
 		switch method {
 		case "parseInt":
@@ -111,6 +105,18 @@ func (staticEvaluator *StaticStringEvaluator) evalNumericBuiltinCall(node *ast.N
 				return staticEvalResult{}
 			}
 			return staticParseFloat(arguments)
+		case "isNaN":
+			arguments, ok := staticEvaluator.evalCallArguments(node)
+			if !ok {
+				return staticEvalResult{}
+			}
+			return staticNumberPredicate(true, true, arguments)
+		case "isFinite":
+			arguments, ok := staticEvaluator.evalCallArguments(node)
+			if !ok {
+				return staticEvalResult{}
+			}
+			return staticNumberPredicate(false, true, arguments)
 		}
 		return staticEvalResult{}
 	}
@@ -132,10 +138,10 @@ func (staticEvaluator *StaticStringEvaluator) evalNumericBuiltinCall(node *ast.N
 	if !ok {
 		return staticEvalResult{}
 	}
-	return staticEvaluator.evalMathBuiltinArguments(node, method, builtin)
+	return staticEvaluator.evalMathBuiltinArguments(node, builtin)
 }
 
-func (staticEvaluator *StaticStringEvaluator) evalMathBuiltinArguments(node *ast.Node, method string, builtin ecmascript.MathBuiltin) staticEvalResult {
+func (staticEvaluator *StaticStringEvaluator) evalMathBuiltinArguments(node *ast.Node, builtin ecmascript.MathBuiltin) staticEvalResult {
 	arguments, ok := staticEvaluator.evalCallArguments(node)
 	if !ok {
 		return staticEvalResult{}
@@ -143,18 +149,6 @@ func (staticEvaluator *StaticStringEvaluator) evalMathBuiltinArguments(node *ast
 	count := builtin.Arity
 	if count < 0 {
 		count = len(arguments)
-	}
-	hasUnknown := false
-	for index := range count {
-		if index < len(arguments) {
-			if _, isUnk := arguments[index].(staticUnknownNumber); isUnk {
-				hasUnknown = true
-				break
-			}
-		}
-	}
-	if hasUnknown {
-		return evalUnknownMathBuiltin(method, arguments, count)
 	}
 	numbers := make([]float64, count)
 	for index := range count {
@@ -172,24 +166,6 @@ func (staticEvaluator *StaticStringEvaluator) evalMathBuiltinArguments(node *ast
 }
 
 func staticParseInt(arguments []any) staticEvalResult {
-	if len(arguments) > 0 {
-		if unknown, ok := arguments[0].(staticUnknownNumber); ok {
-			if len(arguments) > 1 {
-				if _, isUnk := arguments[1].(staticUnknownNumber); isUnk {
-					return staticEvalResult{value: staticUnknownMaybeNaNNumber, ok: true}
-				}
-				number, ok := staticValueToNumber(arguments[1])
-				if !ok {
-					return staticEvalResult{}
-				}
-				radix := toInt32(number)
-				if radix != 0 && (radix < 2 || radix > 36) {
-					return staticEvalResult{value: staticNumberValue(math.NaN()), ok: true}
-				}
-			}
-			return staticEvalResult{value: unknown, ok: true}
-		}
-	}
 	text := "undefined"
 	if len(arguments) > 0 {
 		var ok bool
@@ -200,9 +176,6 @@ func staticParseInt(arguments []any) staticEvalResult {
 	}
 	var radix int32
 	if len(arguments) > 1 {
-		if _, isUnk := arguments[1].(staticUnknownNumber); isUnk {
-			return staticEvalResult{value: staticUnknownMaybeNaNNumber, ok: true}
-		}
 		number, ok := staticValueToNumber(arguments[1])
 		if !ok {
 			return staticEvalResult{}
@@ -216,12 +189,6 @@ func staticNumberCall(arguments []any) staticEvalResult {
 	if len(arguments) == 0 {
 		return staticEvalResult{value: staticNumberValue(0), ok: true}
 	}
-	if unknown, ok := arguments[0].(staticUnknownNumber); ok {
-		return staticEvalResult{value: unknown, ok: true}
-	}
-	if _, ok := arguments[0].(staticUnknownBool); ok {
-		return staticEvalResult{value: staticUnknownFiniteNumber, ok: true}
-	}
 	if bigInt, ok := arguments[0].(*big.Int); ok {
 		number, _ := new(big.Float).SetInt(bigInt).Float64()
 		return staticEvalResult{value: staticNumberValue(number), ok: true}
@@ -234,11 +201,6 @@ func staticNumberCall(arguments []any) staticEvalResult {
 }
 
 func staticParseFloat(arguments []any) staticEvalResult {
-	if len(arguments) > 0 {
-		if unknown, ok := arguments[0].(staticUnknownNumber); ok {
-			return staticEvalResult{value: unknown, ok: true}
-		}
-	}
 	text := "undefined"
 	if len(arguments) > 0 {
 		var ok bool
@@ -248,6 +210,33 @@ func staticParseFloat(arguments []any) staticEvalResult {
 		}
 	}
 	return staticEvalResult{value: staticNumberValue(ecmascript.NumberParseFloat(text)), ok: true}
+}
+
+func staticNumberPredicate(checkNaN, strictNumber bool, arguments []any) staticEvalResult {
+	if len(arguments) == 0 {
+		if strictNumber {
+			return staticEvalResult{value: false, ok: true}
+		}
+		return staticEvalResult{value: checkNaN, ok: true}
+	}
+	var number float64
+	if strictNumber {
+		value, ok := arguments[0].(staticNumberValue)
+		if !ok {
+			return staticEvalResult{value: false, ok: true}
+		}
+		number = float64(value)
+	} else {
+		var ok bool
+		number, ok = staticValueToNumber(arguments[0])
+		if !ok {
+			return staticEvalResult{}
+		}
+	}
+	if checkNaN {
+		return staticEvalResult{value: math.IsNaN(number), ok: true}
+	}
+	return staticEvalResult{value: !math.IsNaN(number) && !math.IsInf(number, 0), ok: true}
 }
 
 func (staticEvaluator *StaticStringEvaluator) evalDateParse(arguments []any) staticEvalResult {
@@ -261,238 +250,21 @@ func (staticEvaluator *StaticStringEvaluator) evalDateParse(arguments []any) sta
 	}
 	number, ok := ecmascript.DateParse(text)
 	if !ok {
-		if staticEvaluator.abstractDateParseNumbers {
-			if ecmascript.DateParseMayBeNaN(text) {
-				return staticEvalResult{value: staticUnknownMaybeNaNNumber, ok: true}
-			}
-			return staticEvalResult{value: staticUnknownFiniteNumber, ok: true}
-		}
 		staticEvaluator.sawUnfoldedDateParse = true
 		return staticEvalResult{}
 	}
 	return staticEvalResult{value: staticNumberValue(number), ok: true}
 }
 
-// staticUnknownNumber and staticUnknownBool are internal abstract values used
-// exclusively during MayBeStaticNaN's second pass to propagate unknown finite
-// or possibly-NaN Date.parse results through arithmetic, Math, and branches.
-type staticUnknownNumber uint8
-
-const (
-	staticUnknownFiniteNumber staticUnknownNumber = 1
-	staticUnknownMaybeNaNNumber staticUnknownNumber = 2
-)
-
-type staticUnknownBool struct{}
-
-func isStaticUnknownConditionValue(value any) bool {
-	switch value.(type) {
-	case staticUnknownNumber, staticUnknownBool:
-		return true
-	}
-	return false
-}
-
-func isStaticNaNOrMaybeNaN(value any) bool {
-	if number, ok := value.(staticNumberValue); ok {
-		return number.IsNaN()
-	}
-	unknown, ok := value.(staticUnknownNumber)
-	return ok && unknown == staticUnknownMaybeNaNNumber
-}
-
-func isStaticNumericValue(value any) bool {
-	switch value.(type) {
-	case staticNumberValue, staticUnknownNumber:
-		return true
-	}
-	return false
-}
-
-func joinUnknownBranchValues(a, b staticEvalResult) staticEvalResult {
-	if (a.ok && isStaticNaNOrMaybeNaN(a.value)) || (b.ok && isStaticNaNOrMaybeNaN(b.value)) {
-		return staticEvalResult{value: staticUnknownMaybeNaNNumber, ok: true}
-	}
-	if a.ok && b.ok && isStaticNumericValue(a.value) && isStaticNumericValue(b.value) {
-		return staticEvalResult{value: staticUnknownFiniteNumber, ok: true}
-	}
-	return staticEvalResult{}
-}
-
-func toUnknownNumberOperand(value any) (concrete float64, isConcrete bool, unknown staticUnknownNumber, ok bool) {
-	if u, isUnk := value.(staticUnknownNumber); isUnk {
-		return 0, false, u, true
-	}
-	if _, isBool := value.(staticUnknownBool); isBool {
-		return 0, false, staticUnknownFiniteNumber, true
-	}
-	number, valid := staticValueToNumber(value)
-	if !valid {
-		return 0, false, 0, false
-	}
-	return number, true, 0, true
-}
-
-func evalUnknownNumberBinary(operator ast.Kind, left, right any) staticEvalResult {
-	switch operator {
-	case ast.KindLessThanToken, ast.KindLessThanEqualsToken,
-		ast.KindGreaterThanToken, ast.KindGreaterThanEqualsToken:
-		return staticEvalResult{value: staticUnknownBool{}, ok: true}
-	}
-	lVal, lConcrete, lUnk, lOK := toUnknownNumberOperand(left)
-	rVal, rConcrete, rUnk, rOK := toUnknownNumberOperand(right)
-	if !lOK || !rOK {
-		return staticEvalResult{}
-	}
-	switch operator {
-	case ast.KindBarToken, ast.KindAmpersandToken, ast.KindCaretToken,
-		ast.KindLessThanLessThanToken, ast.KindGreaterThanGreaterThanToken,
-		ast.KindGreaterThanGreaterThanGreaterThanToken:
-		return staticEvalResult{value: staticUnknownFiniteNumber, ok: true}
-	case ast.KindAsteriskAsteriskToken:
-		if rConcrete && rVal == 0 {
-			return staticEvalResult{value: staticNumberValue(1), ok: true}
-		}
-		if (lConcrete && math.IsNaN(lVal)) || (rConcrete && math.IsNaN(rVal)) {
-			if rConcrete && rVal != 0 {
-				return staticEvalResult{value: staticNumberValue(math.NaN()), ok: true}
-			}
-			return staticEvalResult{value: staticUnknownMaybeNaNNumber, ok: true}
-		}
-		if (!lConcrete && lUnk == staticUnknownMaybeNaNNumber) || (!rConcrete && rUnk == staticUnknownMaybeNaNNumber) {
-			return staticEvalResult{value: staticUnknownMaybeNaNNumber, ok: true}
-		}
-		if rConcrete && math.Trunc(rVal) == rVal && !math.IsInf(rVal, 0) {
-			return staticEvalResult{value: staticUnknownFiniteNumber, ok: true}
-		}
-		return staticEvalResult{value: staticUnknownMaybeNaNNumber, ok: true}
-	case ast.KindPlusToken, ast.KindMinusToken, ast.KindAsteriskToken:
-		if (lConcrete && math.IsNaN(lVal)) || (rConcrete && math.IsNaN(rVal)) {
-			return staticEvalResult{value: staticNumberValue(math.NaN()), ok: true}
-		}
-		if (!lConcrete && lUnk == staticUnknownMaybeNaNNumber) || (!rConcrete && rUnk == staticUnknownMaybeNaNNumber) {
-			return staticEvalResult{value: staticUnknownMaybeNaNNumber, ok: true}
-		}
-		if (lConcrete && math.IsInf(lVal, 0)) || (rConcrete && math.IsInf(rVal, 0)) {
-			if operator == ast.KindAsteriskToken {
-				return staticEvalResult{value: staticUnknownMaybeNaNNumber, ok: true}
-			}
-		}
-		return staticEvalResult{value: staticUnknownFiniteNumber, ok: true}
-	case ast.KindSlashToken, ast.KindPercentToken:
-		if (lConcrete && math.IsNaN(lVal)) || (rConcrete && math.IsNaN(rVal)) {
-			return staticEvalResult{value: staticNumberValue(math.NaN()), ok: true}
-		}
-		if (!lConcrete && lUnk == staticUnknownMaybeNaNNumber) || (!rConcrete && rUnk == staticUnknownMaybeNaNNumber) {
-			return staticEvalResult{value: staticUnknownMaybeNaNNumber, ok: true}
-		}
-		if rConcrete && rVal != 0 && !math.IsInf(rVal, 0) && (!lConcrete || !math.IsInf(lVal, 0)) {
-			return staticEvalResult{value: staticUnknownFiniteNumber, ok: true}
-		}
-		return staticEvalResult{value: staticUnknownMaybeNaNNumber, ok: true}
-	}
-	return staticEvalResult{}
-}
-
-func evalUnknownMathBuiltin(method string, arguments []any, count int) staticEvalResult {
-	hasNaN := false
-	hasMaybeNaN := false
-	hasInf := false
-	for index := range count {
-		arg := any(staticUndefinedValue{})
-		if index < len(arguments) {
-			arg = arguments[index]
-		}
-		val, concrete, unk, ok := toUnknownNumberOperand(arg)
-		if !ok {
-			return staticEvalResult{}
-		}
-		if concrete {
-			if math.IsNaN(val) {
-				hasNaN = true
-			} else if math.IsInf(val, 0) {
-				hasInf = true
-			}
-		} else if unk == staticUnknownMaybeNaNNumber {
-			hasMaybeNaN = true
-		}
-	}
-	switch method {
-	case "clz32", "imul":
-		return staticEvalResult{value: staticUnknownFiniteNumber, ok: true}
-	case "hypot":
-		if hasInf {
-			return staticEvalResult{value: staticNumberValue(math.Inf(1)), ok: true}
-		}
-		if hasNaN {
-			return staticEvalResult{value: staticNumberValue(math.NaN()), ok: true}
-		}
-		if hasMaybeNaN {
-			return staticEvalResult{value: staticUnknownMaybeNaNNumber, ok: true}
-		}
-		return staticEvalResult{value: staticUnknownFiniteNumber, ok: true}
-	case "pow":
-		if count >= 2 && len(arguments) >= 2 {
-			if exp, ok := staticValueToNumber(arguments[1]); ok && exp == 0 {
-				return staticEvalResult{value: staticNumberValue(1), ok: true}
-			}
-		}
-		return staticEvalResult{value: staticUnknownMaybeNaNNumber, ok: true}
-	case "sqrt", "log", "log2", "log10", "log1p", "acos", "asin", "acosh", "atanh":
-		return staticEvalResult{value: staticUnknownMaybeNaNNumber, ok: true}
-	default:
-		if hasNaN {
-			return staticEvalResult{value: staticNumberValue(math.NaN()), ok: true}
-		}
-		if hasMaybeNaN {
-			return staticEvalResult{value: staticUnknownMaybeNaNNumber, ok: true}
-		}
-		return staticEvalResult{value: staticUnknownFiniteNumber, ok: true}
-	}
-}
-
-func evalUnknownNumberPredicate(method string, strictNumber bool, arguments []any) staticEvalResult {
-	if len(arguments) == 0 {
-		if strictNumber {
-			return staticEvalResult{value: false, ok: true}
-		}
-		return staticEvalResult{value: method == "isNaN", ok: true}
-	}
-	val, concrete, unk, ok := toUnknownNumberOperand(arguments[0])
-	if !ok {
-		return staticEvalResult{}
-	}
-	if strictNumber {
-		if !isStaticNumericValue(arguments[0]) {
-			return staticEvalResult{value: false, ok: true}
-		}
-	}
-	if !concrete {
-		if unk == staticUnknownFiniteNumber {
-			return staticEvalResult{value: method == "isFinite", ok: true}
-		}
-		return staticEvalResult{value: staticUnknownBool{}, ok: true}
-	}
-	if method == "isNaN" {
-		return staticEvalResult{value: math.IsNaN(val), ok: true}
-	}
-	return staticEvalResult{value: !math.IsNaN(val) && !math.IsInf(val, 0), ok: true}
-}
-
-// MayBeStaticNaN reports whether node statically evaluates to NaN, or could
-// evaluate to NaN when unknown constant Date.parse(...) timestamps flow
-// through arithmetic, Math calls, or branches.
+// MayBeStaticNaN reports whether node statically evaluates to NaN, or fails
+// closed when static folding stopped at a timezone-dependent or non-ISO
+// constant Date.parse(...) call unless the outer expression structurally
+// guarantees a non-NaN result.
 func (staticEvaluator *StaticStringEvaluator) MayBeStaticNaN(node *ast.Node) bool {
 	if staticEvaluator == nil || node == nil {
 		return false
 	}
-	staticEvaluator.checkingStaticNaN = true
 	staticEvaluator.sawUnfoldedDateParse = false
-	defer func() {
-		staticEvaluator.checkingStaticNaN = false
-		staticEvaluator.abstractDateParseNumbers = false
-		staticEvaluator.sawUnfoldedDateParse = false
-	}()
 	if value, ok := staticEvaluator.EvalValue(node); ok {
 		number, isNum := value.(staticNumberValue)
 		return isNum && number.IsNaN()
@@ -500,7 +272,87 @@ func (staticEvaluator *StaticStringEvaluator) MayBeStaticNaN(node *ast.Node) boo
 	if !staticEvaluator.sawUnfoldedDateParse {
 		return false
 	}
-	staticEvaluator.abstractDateParseNumbers = true
-	value, ok := staticEvaluator.EvalValue(node)
-	return ok && isStaticNaNOrMaybeNaN(value)
+	staticEvaluator.sawUnfoldedDateParse = false
+	return !staticEvaluator.isProvablyNonNaNExpr(node, true, nil)
+}
+
+func (staticEvaluator *StaticStringEvaluator) isProvablyNonNaNExpr(node *ast.Node, isRoot bool, seen map[*ast.Symbol]bool) bool {
+	expr := utils.SkipAssertionsAndParens(node)
+	if expr == nil {
+		return false
+	}
+	if !isRoot {
+		if value, ok := staticEvaluator.EvalValue(expr); ok {
+			number, isNum := value.(staticNumberValue)
+			return !isNum || !number.IsNaN()
+		}
+	}
+	switch expr.Kind {
+	case ast.KindIdentifier:
+		if !staticEvaluator.resolveIdentifiers {
+			return false
+		}
+		initializer, symbol, ok := staticEvaluator.resolveIdentifierInitializer(expr)
+		if !ok || seen[symbol] {
+			return false
+		}
+		if seen == nil {
+			seen = make(map[*ast.Symbol]bool, 4)
+		}
+		seen[symbol] = true
+		return staticEvaluator.isProvablyNonNaNExpr(initializer, false, seen)
+	case ast.KindTypeOfExpression, ast.KindVoidExpression:
+		return true
+	case ast.KindPrefixUnaryExpression:
+		unary := expr.AsPrefixUnaryExpression()
+		return unary != nil && (unary.Operator == ast.KindTildeToken || unary.Operator == ast.KindExclamationToken)
+	case ast.KindBinaryExpression:
+		binary := expr.AsBinaryExpression()
+		if binary == nil || binary.OperatorToken == nil {
+			return false
+		}
+		switch binary.OperatorToken.Kind {
+		case ast.KindCommaToken, ast.KindBarBarToken:
+			// Comma evaluates to Right; `||` can return NaN only if Right can (since NaN is falsy).
+			return staticEvaluator.isProvablyNonNaNExpr(binary.Right, false, seen)
+		case ast.KindBarToken, ast.KindAmpersandToken, ast.KindCaretToken,
+			ast.KindLessThanLessThanToken, ast.KindGreaterThanGreaterThanToken,
+			ast.KindGreaterThanGreaterThanGreaterThanToken,
+			ast.KindEqualsEqualsToken, ast.KindExclamationEqualsToken,
+			ast.KindEqualsEqualsEqualsToken, ast.KindExclamationEqualsEqualsToken,
+			ast.KindLessThanToken, ast.KindLessThanEqualsToken,
+			ast.KindGreaterThanToken, ast.KindGreaterThanEqualsToken,
+			ast.KindInKeyword, ast.KindInstanceOfKeyword:
+			return true
+		}
+	case ast.KindCallExpression:
+		callee := utils.SkipAssertionsAndParens(expr.AsCallExpression().Expression)
+		if callee == nil {
+			return false
+		}
+		if staticEvaluator.isBuiltinValue(callee, "isNaN") || staticEvaluator.isBuiltinValue(callee, "isFinite") {
+			return true
+		}
+		if method, ok := staticEvaluator.builtinMethodName(callee, "Number"); ok && (method == "isNaN" || method == "isFinite") {
+			return true
+		}
+		if method, ok := staticEvaluator.builtinMethodName(callee, "Math"); ok && (method == "clz32" || method == "imul") {
+			return true
+		}
+		if method, ok := staticEvaluator.builtinMethodName(callee, "Date"); ok && method == "parse" {
+			arguments, ok := staticEvaluator.evalCallArguments(expr)
+			if !ok {
+				return false
+			}
+			text := "undefined"
+			if len(arguments) > 0 {
+				text, ok = staticValueToString(arguments[0])
+				if !ok || len(text) > maxStaticStringLength {
+					return false
+				}
+			}
+			return !ecmascript.DateParseMayBeNaN(text)
+		}
+	}
+	return false
 }

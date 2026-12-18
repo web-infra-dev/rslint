@@ -12,9 +12,6 @@ import (
 func (staticEvaluator *StaticStringEvaluator) evalBinaryValues(operator ast.Kind, left, right any) staticEvalResult {
 	switch operator {
 	case ast.KindEqualsEqualsToken, ast.KindExclamationEqualsToken:
-		if isStaticUnknownConditionValue(left) || isStaticUnknownConditionValue(right) {
-			return staticEvalResult{value: staticUnknownBool{}, ok: true}
-		}
 		equal, known := staticValuesLooseEqual(left, right)
 		if operator == ast.KindExclamationEqualsToken {
 			equal = !equal
@@ -49,9 +46,6 @@ func (staticEvaluator *StaticStringEvaluator) evalBinaryValues(operator ast.Kind
 	}
 	if result, handled := evalStaticBigIntBinary(operator, left, right); handled {
 		return result
-	}
-	if isStaticUnknownConditionValue(left) || isStaticUnknownConditionValue(right) {
-		return evalUnknownNumberBinary(operator, left, right)
 	}
 
 	// Two string primitives compare UTF-16 code units instead of numeric values.
