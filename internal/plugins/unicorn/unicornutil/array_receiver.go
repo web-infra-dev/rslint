@@ -149,12 +149,13 @@ type sourceOnlyArrayReceiverCacheKey struct {
 }
 
 type arrayReceiverWalkState struct {
-	options            ArrayReceiverOptions
-	useTypeInformation bool
-	visiting           map[*ast.Symbol]bool
-	memo               map[*ast.Symbol]arrayClass
-	depth              int
-	steps              int
+	options             ArrayReceiverOptions
+	useTypeInformation  bool
+	strictNewExpression bool
+	visiting            map[*ast.Symbol]bool
+	memo                map[*ast.Symbol]arrayClass
+	depth               int
+	steps               int
 }
 
 const (
@@ -263,6 +264,18 @@ func classifyArrayReceiverInner(
 			return classifyArrayReceiverInner(ctx, binary.Right, targetNames, nonTargetNames, state)
 		}
 		if state.options.CheckArrayProducers && ast.IsLogicalOrCoalescingBinaryOperator(operator) {
+			if operator == ast.KindAmpersandAmpersandToken {
+				// In JS, `a && b` returns either a falsy value (never an Array or
+				// TypedArray) or `b`. Only short-circuit when `b` is a proven
+				// non-target (not an unresolved/imported `new Ctor()`).
+				prevStrict := state.strictNewExpression
+				state.strictNewExpression = true
+				strictRight := classifyArrayReceiverInner(ctx, binary.Right, targetNames, nonTargetNames, state)
+				state.strictNewExpression = prevStrict
+				if strictRight == arrayClassNonTarget || strictRight == arrayClassNullish {
+					return arrayClassNonTarget
+				}
+			}
 			class := combineSourceTypeUnion([]TypeClass{
 				classifyArrayReceiverInner(ctx, binary.Left, targetNames, nonTargetNames, state),
 				classifyArrayReceiverInner(ctx, binary.Right, targetNames, nonTargetNames, state),
@@ -315,7 +328,7 @@ func classifyArrayReceiverInner(
 			}
 		}
 	}
-	if state.options.CheckClassSyntax && ast.IsNewExpression(node) {
+	if (state.options.CheckClassSyntax || state.options.CheckArrayProducers) && ast.IsNewExpression(node) {
 		if class := classifyClassReference(ctx, node.Expression(), map[*ast.Symbol]bool{}, arrayTypeOptions(targetNames, nonTargetNames, state.options)); class != arrayClassUnknown {
 			return class
 		}
@@ -355,7 +368,7 @@ func classifyArrayReceiverInner(
 		}
 	}
 
-	if isSyntacticNonArrayNode(node) {
+	if isSyntacticNonArrayNode(node) && (!state.strictNewExpression || !ast.IsNewExpression(node)) {
 		return arrayClassNonTarget
 	}
 	return arrayClassUnknown
@@ -600,7 +613,7 @@ func classifyArrayIdentifier(
 	if declaration == nil {
 		return arrayClassUnknown
 	}
-	if !state.useTypeInformation && ast.IsVariableDeclaration(declaration) {
+	if !state.useTypeInformation && !state.strictNewExpression && ast.IsVariableDeclaration(declaration) {
 		// Const initializer proofs are independent of where the binding is read.
 		// Receiver policies and target types can produce different proofs.
 		if state.memo == nil {
@@ -654,7 +667,7 @@ func classifyArrayIdentifier(
 	}
 	class := classifyArrayReceiverInner(ctx, variable.Initializer, targetNames, nonTargetNames, state)
 	// A cycle or a walk limit can make this query inconclusive.
-	if state.memo != nil && class != arrayClassUnknown {
+	if state.memo != nil && !state.strictNewExpression && class != arrayClassUnknown {
 		state.memo[symbol] = class
 	}
 	return class

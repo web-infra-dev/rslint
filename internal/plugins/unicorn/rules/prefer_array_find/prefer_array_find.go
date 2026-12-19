@@ -675,13 +675,22 @@ func varDeclDominatesRef(varDecl, ref *ast.Node) bool {
 	var scopeNode *ast.Node
 	switch declList.Parent.Kind {
 	case ast.KindVariableStatement:
-		scopeNode = declList.Parent.Parent
+		parent := declList.Parent.Parent
+		if parent == nil {
+			return false
+		}
+		switch parent.Kind {
+		case ast.KindBlock, ast.KindSourceFile, ast.KindModuleBlock, ast.KindCaseClause, ast.KindDefaultClause:
+			scopeNode = parent
+		default:
+			return false
+		}
 	case ast.KindForStatement:
+		if declList.Parent.AsForStatement().Initializer != declList {
+			return false
+		}
 		scopeNode = declList.Parent
 	default:
-		return false
-	}
-	if scopeNode == nil {
 		return false
 	}
 	for current := ref.Parent; current != nil; current = current.Parent {

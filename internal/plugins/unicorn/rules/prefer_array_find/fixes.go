@@ -124,16 +124,19 @@ func isSideEffectFreeCallback(ctx rule.RuleContext, callback *ast.Node) bool {
 	if fn == nil || (fn.Kind != ast.KindArrowFunction && fn.Kind != ast.KindFunctionExpression) {
 		return false
 	}
-	evaluator := rulectx.For(ctx)
+	return !hasFunctionLikeSideEffect(ctx, rulectx.For(ctx), fn)
+}
+
+func hasFunctionLikeSideEffect(ctx rule.RuleContext, evaluator *staticeval.StaticStringEvaluator, fn *ast.Node) bool {
 	for _, param := range fn.Parameters() {
 		if utils.IsJSDocSyntaxNode(param) {
 			continue
 		}
 		if hasCallbackSideEffect(ctx, evaluator, param) {
-			return false
+			return true
 		}
 	}
-	return !hasCallbackSideEffect(ctx, evaluator, fn.Body())
+	return hasCallbackSideEffect(ctx, evaluator, fn.Body())
 }
 
 func hasCallbackSideEffect(ctx rule.RuleContext, evaluator *staticeval.StaticStringEvaluator, root *ast.Node) bool {
@@ -172,20 +175,15 @@ func containsExtraCallbackEffect(ctx rule.RuleContext, evaluator *staticeval.Sta
 			return visit(node.Name())
 		case ast.KindMethodDeclaration:
 			if isImplicitConversionHookName(evaluator, node.Name()) {
-				return visit(node.Name()) || hasCallbackSideEffect(ctx, evaluator, node.Body())
+				return visit(node.Name()) || hasFunctionLikeSideEffect(ctx, evaluator, node)
 			}
 			return visit(node.Name())
 		case ast.KindPropertyAssignment:
 			if isImplicitConversionHookName(evaluator, node.Name()) {
-				if fn := utils.ESTreeRuntimeExpression(node.Initializer()); fn != nil &&
+				if fn := utils.SkipAssertionsAndParens(node.Initializer()); fn != nil &&
 					(fn.Kind == ast.KindArrowFunction || fn.Kind == ast.KindFunctionExpression) {
-					if hasCallbackSideEffect(ctx, evaluator, fn.Body()) {
+					if hasFunctionLikeSideEffect(ctx, evaluator, fn) {
 						return true
-					}
-					for _, param := range fn.Parameters() {
-						if !utils.IsJSDocSyntaxNode(param) && hasCallbackSideEffect(ctx, evaluator, param) {
-							return true
-						}
 					}
 				}
 			}
@@ -481,16 +479,14 @@ func isCallbackCompatibleWithOverloads(
 	argCount int,
 	typeArgCount int,
 ) bool {
+	// Unlike `any`, `unknown` is NOT assignable to narrower parameter types
+	// (such as `ctx: number`), so keep `unknown` arguments checked.
 	checkSecondArg := argCount > 1 && secondArgType != nil &&
 		!utils.IsTypeAnyType(secondArgType) &&
-		!utils.IsTypeUnknownType(secondArgType) &&
 		!utils.IsIntrinsicErrorType(secondArgType)
 
 	for _, sig := range sigs {
-		if !sig.HasRestParameter() && len(sig.Parameters()) < argCount {
-			continue
-		}
-		if argCount < sig.MinArgumentCount() || len(sig.Parameters()) == 0 {
+		if !signatureAcceptsArgCount(chk, callNode, sig, argCount) || len(sig.Parameters()) == 0 {
 			continue
 		}
 		if typeArgCount > 0 && len(sig.TypeParameters()) < typeArgCount {
@@ -520,6 +516,28 @@ func isCallbackCompatibleWithOverloads(
 	return false
 }
 
+func signatureAcceptsArgCount(chk *checker.Checker, callNode *ast.Node, sig *checker.Signature, argCount int) bool {
+	if argCount < checker.Checker_getMinArgumentCount(chk, sig) {
+		return false
+	}
+	params := sig.Parameters()
+	if !sig.HasRestParameter() {
+		return argCount <= len(params)
+	}
+	if len(params) == 0 {
+		return false
+	}
+	last := len(params) - 1
+	restType := chk.GetTypeOfSymbolAtLocation(params[last], callNode)
+	if restType != nil && checker.IsTupleType(restType) {
+		tuple := restType.TargetTupleType()
+		if checker.TupleType_combinedFlags(tuple)&checker.ElementFlagsVariable == 0 {
+			return argCount <= last+len(tuple.ElementFlags())
+		}
+	}
+	return true
+}
+
 func signatureParamTypeAt(chk *checker.Checker, callNode *ast.Node, sig *checker.Signature, index int) *checker.Type {
 	params := sig.Parameters()
 	if len(params) == 0 {
@@ -531,12 +549,42 @@ func signatureParamTypeAt(chk *checker.Checker, callNode *ast.Node, sig *checker
 		if restType == nil || utils.IsTypeAnyType(restType) || utils.IsTypeUnknownType(restType) {
 			return restType
 		}
+		if checker.IsTupleType(restType) {
+			if slot := tupleSlotTypeAt(chk, restType, index-last); slot != nil {
+				return slot
+			}
+		}
 		return checker.Checker_getIndexTypeOfType(chk, restType, chk.GetNumberType())
 	}
 	if index >= len(params) {
 		return nil
 	}
 	return chk.GetTypeOfSymbolAtLocation(params[index], callNode)
+}
+
+func tupleSlotTypeAt(chk *checker.Checker, restType *checker.Type, offset int) *checker.Type {
+	tuple := restType.TargetTupleType()
+	flags := tuple.ElementFlags()
+	typeArgs := chk.GetTypeArguments(restType)
+	for i := 0; i < len(flags) && i < len(typeArgs); i++ {
+		if flags[i]&checker.ElementFlagsFixed != 0 {
+			if i == offset {
+				return typeArgs[i]
+			}
+			continue
+		}
+		if flags[i]&checker.ElementFlagsRest != 0 {
+			// A rest element (`...T[]`) covers every position at or after `i`
+			// unless followed by further fixed/variadic tail elements.
+			if i == len(flags)-1 {
+				return typeArgs[i]
+			}
+			return nil
+		}
+		// Variadic (`...T`) makes subsequent offsets indeterminate.
+		return nil
+	}
+	return nil
 }
 
 func isCallbackReturnCompatible(chk *checker.Checker, cbType, predParamType *checker.Type) bool {
