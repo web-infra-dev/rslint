@@ -315,9 +315,6 @@ func isArrayConstructorInvocation(ctx rule.RuleContext, evaluator *staticeval.St
 				if isTypeDefaultLibArrayConstructor(prog, chk, calleeType, sigKind, 0) {
 					return true
 				}
-				if !typeContainsAnyUnknownOrError(chk.GetNonNullableType(calleeType)) {
-					return false
-				}
 			}
 		}
 	}
@@ -359,18 +356,6 @@ func isTypeDefaultLibArrayConstructor(prog *program.Program, chk *checker.Checke
 			if isDefaultLibArrayConstructorSignature(prog, sig) {
 				return true
 			}
-		}
-	}
-	return false
-}
-
-func typeContainsAnyUnknownOrError(t *checker.Type) bool {
-	if t == nil {
-		return true
-	}
-	for _, part := range utils.UnionTypeParts(t) {
-		if part == nil || utils.IsTypeAnyType(part) || utils.IsTypeUnknownType(part) || utils.IsIntrinsicErrorType(part) {
-			return true
 		}
 	}
 	return false
