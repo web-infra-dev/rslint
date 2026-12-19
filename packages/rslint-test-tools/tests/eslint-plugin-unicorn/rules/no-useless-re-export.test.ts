@@ -175,9 +175,11 @@ tester.run('no-useless-re-export', null as never, {
     },
     {
       code: "export type * from './foo.js';\nexport {foo} from './foo.js';",
+      filename: 'src/virtual.ts',
     },
     {
       code: "import type {Foo} from './foo.js';\nexport * from './foo.js';\nexport {type Foo};",
+      filename: 'src/virtual.ts',
     },
   ],
   invalid: [
@@ -193,6 +195,7 @@ tester.run('no-useless-re-export', null as never, {
     },
     {
       code: "export * from './foo.js';\nexport type {Foo} from './foo.js';",
+      filename: 'src/virtual.ts',
       errors: [redundantExport],
     },
     {

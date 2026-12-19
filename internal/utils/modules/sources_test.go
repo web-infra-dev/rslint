@@ -336,3 +336,50 @@ func TestImportAttributesRejectAssertKeyword(t *testing.T) {
 		t.Errorf("with state = (%v, %q), want static and distinct from assert", got.State, got.Key())
 	}
 }
+
+func TestImportAttributesRejectMalformedAndTemplateValues(t *testing.T) {
+	cases := []struct {
+		name string
+		code string
+		want AttributeState
+	}{
+		{
+			name: "template literal value",
+			code: "import a from './data.json' with { type: `json` };",
+			want: AttributesInvalid,
+		},
+		{
+			name: "missing opening brace",
+			code: `import b from "./data.json" with;`,
+			want: AttributesInvalid,
+		},
+		{
+			name: "unclosed brace",
+			code: `import c from "./data.json" with {;`,
+			want: AttributesInvalid,
+		},
+		{
+			name: "missing colon",
+			code: `import d from "./data.json" with { type "json" };`,
+			want: AttributesInvalid,
+		},
+		{
+			name: "valid trailing comma",
+			code: `import e from "./data.json" with { type: "json", };`,
+			want: AttributesStatic,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			file := parseModuleSpecifierCacheFile(tc.code)
+			sources := Collect(file, ESModuleReferences)
+			if len(sources) != 1 {
+				t.Fatalf("collected %d sources, want 1", len(sources))
+			}
+			if got := sources[0].Attributes().State; got != tc.want {
+				t.Errorf("state = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

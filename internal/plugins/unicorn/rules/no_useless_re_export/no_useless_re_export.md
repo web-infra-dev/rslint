@@ -42,7 +42,7 @@ Aliased exports (including `export { foo as foo } from './foo.js'`), local `impo
 
 ## Differences from upstream
 
-- Ambient `declare module` blocks are checked independently: an `export *` inside one `declare module` block neither reports re-exports in another `declare module` block (for example, `declare module 'a' { export * from './foo.js'; }` alongside `declare module 'b' { export type { Foo } from './foo.js'; }`) nor suppresses checks in another block.
+- Ambient `declare module` declarations are scoped by module name rather than across the entire file: an `export *` in one `declare module` neither reports re-exports nor suppresses checks in another `declare module` or at the top level (for example, `declare module 'a' { export * from './foo.js'; }` alongside `declare module 'b' { export type { Foo } from './foo.js'; }` does not report `Foo`), while multiple `declare module` blocks with the same name share wildcard disambiguation.
 - Legacy `assert { … }` import assertions are not matched against `with { … }` or other `assert { … }` declarations. Switch to standard `with { … }` import attributes instead.
 
 ## Options

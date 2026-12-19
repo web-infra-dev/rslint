@@ -6,6 +6,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
+	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/no_useless_re_export"
@@ -51,6 +52,9 @@ func TestNoUselessReExportExtras(t *testing.T) {
 				{FileName: "test.js", Code: `import defer * as ns from "first"; export {value} from "first"; import "second"; export * from "first";`},
 				{FileName: "test.js", Code: `import source mod from "first"; export {value} from "first"; import "second"; export * from "first";`},
 
+				// Named re-export from another module triggers evaluation-phase ordering in JS.
+				{FileName: "test.js", Code: `export {value} from "first"; export {other} from "second"; export * from "first";`},
+
 				// Duplicate import attribute keys are invalid and never matched.
 				{FileName: "test.js", Code: `export * from './foo.js' with {mode: 'a', mode: 'b'}; export {foo} from './foo.js' with {mode: 'a', mode: 'b'};`},
 			},
@@ -81,6 +85,12 @@ func TestNoUselessReExportExtras(t *testing.T) {
 					FileName: "index.ts",
 					Code:     `export * from './foo.js'; console.log('x'); export type {Foo} from './foo.js';`,
 					Errors:   []rule_tester.InvalidTestCaseError{redundantError(1, 58, 1, 61)},
+				},
+				// Non-adjacent `export { type Foo }` is reported when only `export type *` exists.
+				{
+					FileName: "index.ts",
+					Code:     `export type * from './foo.js'; console.log('x'); export {type Foo} from './foo.js';`,
+					Errors:   []rule_tester.InvalidTestCaseError{redundantError(1, 58, 1, 66)},
 				},
 				// Both `export type *` and `export *` for the same module, with value export adjacent to `export *`.
 				{
@@ -124,11 +134,22 @@ func TestNoUselessReExportExtras(t *testing.T) {
 						redundantError(1, 41, 1, 44),
 					},
 				},
-				// Empty `with {}` matches omitted attributes; escaped module specifier matches decoded value.
+				// Empty `with {}` matches omitted attributes (in either direction); escaped module specifier matches decoded value.
 				{
 					FileName: "test.js",
 					Code:     `export * from './foo.js' with {}; export {foo} from './\u0066oo.js';`,
 					Errors:   []rule_tester.InvalidTestCaseError{redundantError(1, 43, 1, 46)},
+				},
+				{
+					FileName: "test.js",
+					Code:     `export * from './foo.js'; export {foo} from './foo.js' with {};`,
+					Errors:   []rule_tester.InvalidTestCaseError{redundantError(1, 35, 1, 38)},
+				},
+				// Second named re-export after an intervening dependency is still reported while the first stays protected.
+				{
+					FileName: "test.js",
+					Code:     `export {a} from "first"; import "second"; export {b} from "first"; export * from "first";`,
+					Errors:   []rule_tester.InvalidTestCaseError{redundantError(1, 51, 1, 52)},
 				},
 				// Empty string module specifier.
 				{
@@ -214,6 +235,47 @@ export type {Foo} from './foo.js';`,
   export {foo} from './foo.js';
 }`,
 				},
+				// Shorthand ambient module and distinct wildcards inside one `declare module`.
+				{
+					FileName: "types.d.ts",
+					Code: `declare module 'empty';
+declare module 'a' {
+  export * from './foo.js';
+  export * from './bar.js';
+  export {foo} from './foo.js';
+}`,
+				},
+				// Merged `declare module` blocks with the same name share wildcard disambiguation.
+				{
+					FileName: "types.d.ts",
+					Code: `declare module 'a' {
+  export * from './foo.js';
+  export {shared} from './foo.js';
+}
+declare module 'a' {
+  export * from './bar.js';
+}`,
+				},
+				{
+					FileName: "types.d.ts",
+					Code: `declare module 'a' {
+  export * from './bar.js';
+}
+declare module "\u0061" {
+  export * from './foo.js';
+  export {shared} from './foo.js';
+}`,
+				},
+				// Value re-export in a second merged `declare module` block is not adjacent to the first block's wildcard.
+				{
+					FileName: "types.d.ts",
+					Code: `declare module 'a' {
+  export * from './foo.js';
+}
+declare module 'a' {
+  export {foo} from './foo.js';
+}`,
+				},
 			},
 			[]rule_tester.InvalidTestCase{
 				// Redundant re-export inside a single `declare module`.
@@ -224,6 +286,17 @@ export type {Foo} from './foo.js';`,
   export {foo} from './foo.js';
 }`,
 					Errors: []rule_tester.InvalidTestCaseError{redundantError(3, 11, 3, 14)},
+				},
+				// Type-only re-export in a merged `declare module` block covered by the same module's sole wildcard.
+				{
+					FileName: "types.d.ts",
+					Code: `declare module 'a' {
+  export * from './foo.js';
+}
+declare module 'a' {
+  export type {Foo} from './foo.js';
+}`,
+					Errors: []rule_tester.InvalidTestCaseError{redundantError(5, 16, 5, 19)},
 				},
 				// Wildcard in an unrelated `declare module` does not suppress another module block.
 				{
@@ -270,47 +343,71 @@ declare module 'nested' {
 func TestNoUselessReExportRecoveredSyntax(t *testing.T) {
 	t.Parallel()
 
+	type wantDiagnostic struct {
+		line, col, endLine, endCol int
+	}
+
 	cases := []struct {
 		name       string
 		fileName   string
 		scriptKind core.ScriptKind
 		code       string
-		wantCount  int
+		want       []wantDiagnostic
 	}{
 		{
 			name:       "recovered import type skipped in JS evaluation order",
 			fileName:   "/test.js",
 			scriptKind: core.ScriptKindJS,
 			code:       `export {value} from "first"; import type {Options} from "types"; export * from "first";`,
-			wantCount:  1,
+			want:       []wantDiagnostic{{line: 1, col: 9, endLine: 1, endCol: 14}},
 		},
 		{
 			name:       "legacy assert not matched against assert",
 			fileName:   "/test.js",
 			scriptKind: core.ScriptKindJS,
 			code:       `export * from './foo.json' assert {type: 'json'}; export {foo} from './foo.json' assert {type: 'json'};`,
-			wantCount:  0,
 		},
 		{
 			name:       "legacy assert not matched against with",
 			fileName:   "/test.js",
 			scriptKind: core.ScriptKindJS,
 			code:       `export * from './foo.json' assert {type: 'json'}; export {foo} from './foo.json' with {type: 'json'};`,
-			wantCount:  0,
+		},
+		{
+			name:       "template literal import attribute value rejected",
+			fileName:   "/test.js",
+			scriptKind: core.ScriptKindJS,
+			code:       "export * from './foo.js' with {type: `json`}; export {foo} from './foo.js' with {type: 'json'};",
+		},
+		{
+			name:       "malformed with clause does not match omitted attributes",
+			fileName:   "/test.js",
+			scriptKind: core.ScriptKindJS,
+			code:       `export * from './foo.js' with; export {foo} from './foo.js';`,
 		},
 		{
 			name:       "non-string module specifier recovered safely",
 			fileName:   "/test.js",
 			scriptKind: core.ScriptKindJS,
 			code:       `export * from 123; export {foo} from 123;`,
-			wantCount:  0,
+		},
+		{
+			name:       "incomplete second wildcard suppresses reports",
+			fileName:   "/index.ts",
+			scriptKind: core.ScriptKindTS,
+			code:       `export * from './foo.js'; export * from ; export {foo} from './foo.js';`,
+		},
+		{
+			name:       "leading non-string wildcard suppresses reports",
+			fileName:   "/test.js",
+			scriptKind: core.ScriptKindJS,
+			code:       `export * from 123; export * from './foo.js'; export {foo} from './foo.js';`,
 		},
 		{
 			name:       "missing export specifier identifier ignored",
 			fileName:   "/test.js",
 			scriptKind: core.ScriptKindJS,
 			code:       `export * from './foo.js'; export {,} from './foo.js';`,
-			wantCount:  0,
 		},
 	}
 
@@ -326,21 +423,38 @@ func TestNoUselessReExportRecoveredSyntax(t *testing.T) {
 				PathKey:  tspath.PathKey(filePath),
 			}, tc.code, tc.scriptKind)
 
-			var got int
+			var got []rule.RuleDiagnostic
 			ctx := rule.RuleContext{
 				SourceFile: sf,
 			}.WithDiagnosticConsumer(
 				no_useless_re_export.NoUselessReExportRule.Name,
 				rule.SeverityError,
 				rule.DiagnosticConsumer{
-					Report: func(_ rule.RuleDiagnostic) {
-						got++
+					Report: func(d rule.RuleDiagnostic) {
+						got = append(got, d)
 					},
 				},
 			)
 			no_useless_re_export.NoUselessReExportRule.Run(ctx, nil)
-			if got != tc.wantCount {
-				t.Fatalf("got %d diagnostics, want %d", got, tc.wantCount)
+			if len(got) != len(tc.want) {
+				t.Fatalf("got %d diagnostics, want %d", len(got), len(tc.want))
+			}
+			for i, want := range tc.want {
+				d := got[i]
+				if d.Message.Id != "no-useless-re-export" {
+					t.Errorf("diagnostic %d messageId = %q, want %q", i, d.Message.Id, "no-useless-re-export")
+				}
+				const wantDesc = "This export is redundant because the same module is already exported with `export *`."
+				if d.Message.Description != wantDesc {
+					t.Errorf("diagnostic %d message = %q, want %q", i, d.Message.Description, wantDesc)
+				}
+				startLine, startChar := scanner.GetECMALineAndUTF16CharacterOfPosition(sf, d.Range.Pos())
+				endLine, endChar := scanner.GetECMALineAndUTF16CharacterOfPosition(sf, d.Range.End())
+				if startLine+1 != want.line || int(startChar)+1 != want.col || endLine+1 != want.endLine || int(endChar)+1 != want.endCol {
+					t.Errorf("diagnostic %d range = %d:%d-%d:%d, want %d:%d-%d:%d",
+						i, startLine+1, int(startChar)+1, endLine+1, int(endChar)+1,
+						want.line, want.col, want.endLine, want.endCol)
+				}
 			}
 		})
 	}

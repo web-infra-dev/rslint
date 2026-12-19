@@ -20,6 +20,56 @@ type moduleRequest struct {
 	attributes string
 }
 
+type wildcardState struct {
+	hasWildcard       bool
+	distinctWildcards bool
+	hasValueWildcard  bool
+	hasNamedReExport  bool
+	request           moduleRequest
+}
+
+func (s *wildcardState) canReport() bool {
+	return s.hasWildcard && !s.distinctWildcards && s.hasNamedReExport
+}
+
+func (s *wildcardState) visitExportDeclaration(decl *ast.ExportDeclaration) {
+	if decl.ExportClause == nil {
+		if s.distinctWildcards {
+			return
+		}
+		if decl.ModuleSpecifier == nil || !ast.IsStringLiteral(decl.ModuleSpecifier) {
+			s.distinctWildcards = true
+			return
+		}
+		if !s.hasWildcard {
+			s.hasWildcard = true
+			s.request = staticModuleRequest(decl.ModuleSpecifier, decl.Attributes)
+		} else if !matchesModuleRequest(decl.ModuleSpecifier, decl.Attributes, s.request) {
+			s.distinctWildcards = true
+			return
+		}
+		if !decl.IsTypeOnly {
+			s.hasValueWildcard = true
+		}
+		return
+	}
+	if !s.hasNamedReExport &&
+		decl.ModuleSpecifier != nil &&
+		ast.IsStringLiteral(decl.ModuleSpecifier) &&
+		decl.ExportClause.Kind == ast.KindNamedExports &&
+		len(decl.ExportClause.Elements()) > 0 {
+		s.hasNamedReExport = true
+	}
+}
+
+func (s *wildcardState) scan(statements []*ast.Node) {
+	for _, stmt := range statements {
+		if stmt != nil && stmt.Kind == ast.KindExportDeclaration {
+			s.visitExportDeclaration(stmt.AsExportDeclaration())
+		}
+	}
+}
+
 var NoUselessReExportRule = rule.Rule{
 	Name:   "unicorn/no-useless-re-export",
 	Schema: rule.EmptyArraySchema,
@@ -27,7 +77,77 @@ var NoUselessReExportRule = rule.Rule{
 		if ctx.SourceFile.Statements == nil {
 			return nil
 		}
-		checkStatements(ctx, ctx.SourceFile.Statements.Nodes, isTypeScriptSourceFile(ctx.SourceFile))
+		statements := ctx.SourceFile.Statements.Nodes
+		isTypeScript := isTypeScriptSourceFile(ctx.SourceFile)
+
+		var topLevel wildcardState
+		ambientCount := 0
+		for _, stmt := range statements {
+			if stmt == nil {
+				continue
+			}
+			switch stmt.Kind {
+			case ast.KindModuleDeclaration:
+				if _, _, ok := ambientModuleBlock(stmt); ok {
+					ambientCount++
+				}
+			case ast.KindExportDeclaration:
+				topLevel.visitExportDeclaration(stmt.AsExportDeclaration())
+			}
+		}
+
+		if !topLevel.canReport() && ambientCount == 0 {
+			return nil
+		}
+
+		// Merged `declare module 'name'` blocks share exports in TypeScript, so
+		// combine their wildcard state by module name before reporting.
+		var ambientStates map[string]*wildcardState
+		if ambientCount > 1 {
+			ambientStates = make(map[string]*wildcardState, ambientCount)
+			for _, stmt := range statements {
+				name, blockStmts, ok := ambientModuleBlock(stmt)
+				if !ok {
+					continue
+				}
+				state := ambientStates[name]
+				if state == nil {
+					state = &wildcardState{}
+					ambientStates[name] = state
+				}
+				state.scan(blockStmts)
+			}
+		}
+
+		if !topLevel.canReport() {
+			for _, stmt := range statements {
+				if name, blockStmts, ok := ambientModuleBlock(stmt); ok {
+					reportAmbientModule(ctx, blockStmts, ambientStates, name, isTypeScript)
+				}
+			}
+			return nil
+		}
+
+		// TypeScript may erase imports or expose exports before or after the wildcard in CommonJS.
+		needsAdjacentWildcard := topLevel.hasValueWildcard && isTypeScript
+		var orderSensitiveExport *ast.Node
+		if topLevel.hasValueWildcard && !needsAdjacentWildcard {
+			orderSensitiveExport = findOrderSensitiveExport(statements, topLevel.request)
+		}
+
+		for i, stmt := range statements {
+			if stmt == nil {
+				continue
+			}
+			switch stmt.Kind {
+			case ast.KindModuleDeclaration:
+				if name, blockStmts, ok := ambientModuleBlock(stmt); ok {
+					reportAmbientModule(ctx, blockStmts, ambientStates, name, isTypeScript)
+				}
+			case ast.KindExportDeclaration:
+				reportExportDeclaration(ctx, statements, i, stmt, topLevel, needsAdjacentWildcard, orderSensitiveExport)
+			}
+		}
 		return nil
 	},
 }
@@ -40,19 +160,18 @@ func isTypeScriptSourceFile(file *ast.SourceFile) bool {
 	return kind == core.ScriptKindTS || kind == core.ScriptKindTSX
 }
 
-func staticModuleRequest(moduleSpecifier, attributes *ast.Node) (moduleRequest, bool) {
-	if moduleSpecifier == nil || !ast.IsStringLiteral(moduleSpecifier) {
-		return moduleRequest{}, false
-	}
+// staticModuleRequest requires a non-nil StringLiteral moduleSpecifier.
+func staticModuleRequest(moduleSpecifier, attributes *ast.Node) moduleRequest {
 	request := moduleRequest{specifier: moduleSpecifier.Text()}
 	if attributes != nil {
 		request.attributes = modules.SourceFromSpecifier(moduleSpecifier).Attributes().Key()
 	}
-	return request, true
+	return request
 }
 
+// matchesModuleRequest requires a non-nil StringLiteral moduleSpecifier.
 func matchesModuleRequest(moduleSpecifier, attributes *ast.Node, target moduleRequest) bool {
-	if moduleSpecifier == nil || !ast.IsStringLiteral(moduleSpecifier) || moduleSpecifier.Text() != target.specifier {
+	if moduleSpecifier.Text() != target.specifier {
 		return false
 	}
 	if attributes == nil {
@@ -61,117 +180,84 @@ func matchesModuleRequest(moduleSpecifier, attributes *ast.Node, target moduleRe
 	return modules.SourceFromSpecifier(moduleSpecifier).Attributes().Key() == target.attributes
 }
 
-func checkModuleDeclaration(ctx rule.RuleContext, node *ast.Node, isTypeScript bool) {
-	body := node.AsModuleDeclaration().Body
-	for body != nil && body.Kind == ast.KindModuleDeclaration {
-		body = body.AsModuleDeclaration().Body
+func ambientModuleBlock(stmt *ast.Node) (string, []*ast.Node, bool) {
+	if stmt == nil || stmt.Kind != ast.KindModuleDeclaration {
+		return "", nil, false
 	}
-	if body != nil && body.Kind == ast.KindModuleBlock && body.AsModuleBlock().Statements != nil {
-		checkStatements(ctx, body.AsModuleBlock().Statements.Nodes, isTypeScript)
+	decl := stmt.AsModuleDeclaration()
+	name := decl.Name()
+	if name == nil || !ast.IsStringLiteral(name) || decl.Body == nil || decl.Body.Kind != ast.KindModuleBlock {
+		return "", nil, false
+	}
+	block := decl.Body.AsModuleBlock()
+	if block.Statements == nil {
+		return "", nil, false
+	}
+	return name.Text(), block.Statements.Nodes, true
+}
+
+func reportAmbientModule(ctx rule.RuleContext, blockStmts []*ast.Node, ambientStates map[string]*wildcardState, name string, isTypeScript bool) {
+	var state wildcardState
+	if ambientStates != nil {
+		state = *ambientStates[name]
+	} else {
+		state.scan(blockStmts)
+	}
+	if !state.canReport() {
+		return
+	}
+	needsAdjacentWildcard := state.hasValueWildcard && isTypeScript
+	var orderSensitiveExport *ast.Node
+	if state.hasValueWildcard && !needsAdjacentWildcard {
+		orderSensitiveExport = findOrderSensitiveExport(blockStmts, state.request)
+	}
+	for i, stmt := range blockStmts {
+		if stmt != nil && stmt.Kind == ast.KindExportDeclaration {
+			reportExportDeclaration(ctx, blockStmts, i, stmt, state, needsAdjacentWildcard, orderSensitiveExport)
+		}
 	}
 }
 
-func checkStatements(ctx rule.RuleContext, statements []*ast.Node, isTypeScript bool) {
-	var (
-		hasWildcard       bool
-		distinctWildcards bool
-		hasValueWildcard  bool
-		hasNamedReExport  bool
-		hasModuleDecl     bool
-		wildcardRequest   moduleRequest
-	)
-
-	for _, stmt := range statements {
-		if stmt == nil {
-			continue
-		}
-		switch stmt.Kind {
-		case ast.KindModuleDeclaration:
-			hasModuleDecl = true
-		case ast.KindExportDeclaration:
-			if distinctWildcards {
-				continue
-			}
-			decl := stmt.AsExportDeclaration()
-			if decl.ExportClause == nil {
-				if !hasWildcard {
-					req, ok := staticModuleRequest(decl.ModuleSpecifier, decl.Attributes)
-					if !ok {
-						continue
-					}
-					hasWildcard = true
-					wildcardRequest = req
-				} else if decl.ModuleSpecifier == nil || !ast.IsStringLiteral(decl.ModuleSpecifier) {
-					continue
-				} else if !matchesModuleRequest(decl.ModuleSpecifier, decl.Attributes, wildcardRequest) {
-					distinctWildcards = true
-					continue
-				}
-				if !decl.IsTypeOnly {
-					hasValueWildcard = true
-				}
-			} else if decl.ExportClause.Kind == ast.KindNamedExports &&
-				decl.ModuleSpecifier != nil &&
-				ast.IsStringLiteral(decl.ModuleSpecifier) &&
-				len(decl.ExportClause.Elements()) > 0 {
-				hasNamedReExport = true
-			}
-		}
-	}
-
-	canReport := hasWildcard && !distinctWildcards && hasNamedReExport
-	if !canReport && !hasModuleDecl {
+func reportExportDeclaration(
+	ctx rule.RuleContext,
+	statements []*ast.Node,
+	index int,
+	stmt *ast.Node,
+	state wildcardState,
+	needsAdjacentWildcard bool,
+	orderSensitiveExport *ast.Node,
+) {
+	if stmt == orderSensitiveExport {
 		return
 	}
-
-	// TypeScript may erase imports or expose exports before or after the wildcard in CommonJS.
-	needsAdjacentWildcard := canReport && hasValueWildcard && isTypeScript
-	var orderSensitiveExport *ast.Node
-	if canReport && hasValueWildcard && !needsAdjacentWildcard {
-		orderSensitiveExport = findOrderSensitiveExport(statements, wildcardRequest)
+	decl := stmt.AsExportDeclaration()
+	if decl.ModuleSpecifier == nil || !ast.IsStringLiteral(decl.ModuleSpecifier) {
+		return
 	}
-
-	for i, stmt := range statements {
-		if stmt == nil {
+	if decl.ExportClause == nil || decl.ExportClause.Kind != ast.KindNamedExports {
+		return
+	}
+	elements := decl.ExportClause.Elements()
+	if len(elements) == 0 || !matchesModuleRequest(decl.ModuleSpecifier, decl.Attributes, state.request) {
+		return
+	}
+	// Check adjacent value re-exports only when emit may change which declaration loads the dependency or exposes the binding.
+	if needsAdjacentWildcard && !decl.IsTypeOnly &&
+		!isValueWildcardAt(statements, index-1) &&
+		!isValueWildcardAt(statements, index+1) {
+		return
+	}
+	for _, specNode := range elements {
+		spec := specNode.AsExportSpecifier()
+		if spec.PropertyName != nil {
 			continue
 		}
-		switch stmt.Kind {
-		case ast.KindModuleDeclaration:
-			checkModuleDeclaration(ctx, stmt, isTypeScript)
-		case ast.KindExportDeclaration:
-			if !canReport || stmt == orderSensitiveExport {
-				continue
-			}
-			decl := stmt.AsExportDeclaration()
-			if decl.ExportClause == nil || decl.ExportClause.Kind != ast.KindNamedExports {
-				continue
-			}
-			elements := decl.ExportClause.Elements()
-			if len(elements) == 0 {
-				continue
-			}
-			if !matchesModuleRequest(decl.ModuleSpecifier, decl.Attributes, wildcardRequest) {
-				continue
-			}
-			// Check adjacent value re-exports only when emit may change which declaration loads the dependency or exposes the binding.
-			if needsAdjacentWildcard && !decl.IsTypeOnly &&
-				!isValueWildcardAt(statements, i-1) &&
-				!isValueWildcardAt(statements, i+1) {
-				continue
-			}
-			for _, specNode := range elements {
-				spec := specNode.AsExportSpecifier()
-				if spec.PropertyName != nil {
-					continue
-				}
-				name := spec.Name()
-				if name == nil || ast.NodeIsMissing(name) || name.Text() == "default" {
-					continue
-				}
-				if hasValueWildcard || decl.IsTypeOnly || spec.IsTypeOnly {
-					ctx.ReportNode(specNode, redundantExportMessage)
-				}
-			}
+		name := spec.Name()
+		if name == nil || ast.NodeIsMissing(name) || name.Text() == "default" {
+			continue
+		}
+		if state.hasValueWildcard || decl.IsTypeOnly || spec.IsTypeOnly {
+			ctx.ReportNode(specNode, redundantExportMessage)
 		}
 	}
 }

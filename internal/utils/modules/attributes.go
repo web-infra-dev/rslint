@@ -76,9 +76,9 @@ func staticImportAttributes(node *ast.Node) ImportAttributes {
 		return ImportAttributes{State: AttributesNone}
 	}
 	attributes := node.AsImportAttributes()
-	if attributes.Token != ast.KindWithKeyword {
-		// The parser recovers `assert` into this node, but it is not `with` and
-		// does not carry the same semantics.
+	if attributes.Token != ast.KindWithKeyword || node.Flags&ast.NodeFlagsThisNodeHasError != 0 {
+		// The parser recovers `assert` and malformed `with` clauses into this
+		// node, but neither carries valid `with` import attribute semantics.
 		return unknownImportAttributes(node, AttributesInvalid)
 	}
 	list := attributes.Attributes
@@ -87,12 +87,13 @@ func staticImportAttributes(node *ast.Node) ImportAttributes {
 	}
 	entries := make([]ImportAttribute, 0, len(list.Nodes))
 	for _, attributeNode := range list.Nodes {
-		if attributeNode == nil || attributeNode.Kind != ast.KindImportAttribute {
+		if attributeNode == nil || attributeNode.Kind != ast.KindImportAttribute || attributeNode.Flags&ast.NodeFlagsThisNodeHasError != 0 {
 			return unknownImportAttributes(node, AttributesInvalid)
 		}
 		attribute := attributeNode.AsImportAttribute()
 		name := attribute.Name()
-		if name == nil || attribute.Value == nil || !ast.IsStringLiteralLike(attribute.Value) {
+		if name == nil || attribute.Value == nil || !ast.IsStringLiteral(attribute.Value) ||
+			name.Flags&ast.NodeFlagsThisNodeHasError != 0 || attribute.Value.Flags&ast.NodeFlagsThisNodeHasError != 0 {
 			return unknownImportAttributes(node, AttributesInvalid)
 		}
 		entries = append(entries, ImportAttribute{Name: name.Text(), Value: attribute.Value.Text()})
