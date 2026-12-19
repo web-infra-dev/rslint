@@ -474,12 +474,27 @@ func TestExportIgnoresContentMapperFailureStubs(t *testing.T) {
 		Dir: dir,
 		FS: hostfs.NewOverlayVFS(osvfs.FS(), map[string]string{
 			tspath.ResolvePath(dir, "node_modules/mapper/package.json"): `{"name":"mapper","typescript":{"contentMapper":{"exec":["mapper"]}}}`,
-			tspath.ResolvePath(dir, "tsconfig.json"):                    `{"compilerOptions":{"noLib":true,"module":"nodenext","moduleResolution":"nodenext"},"contentMappers":[{"package":"mapper","extensions":[".toml"]}],"include":["index.ts"]}`,
+			tspath.ResolvePath(dir, "tsconfig.json"):                    `{"compilerOptions":{"noLib":true,"module":"nodenext","moduleResolution":"nodenext"},"contentMappers":[{"package":"mapper","extensions":[".toml"]}],"include":["*.ts"]}`,
 			tspath.ResolvePath(dir, "settings.toml"):                    "title = 'hello'\n",
+			tspath.ResolvePath(dir, "mid.ts"):                           "export * from './settings.toml';\n",
+			tspath.ResolvePath(dir, "barrel.ts"):                        "export * from './mid.js';\n",
+			tspath.ResolvePath(dir, "default-and-star.ts"):              "export default 1;\nexport * from './settings.toml';\n",
+			tspath.ResolvePath(dir, "cycle-a.ts"):                       "export * from './cycle-b.js';\nexport * from './settings.toml';\n",
+			tspath.ResolvePath(dir, "cycle-b.ts"):                       "export * from './cycle-a.js';\n",
+			tspath.ResolvePath(dir, "unresolved-barrel.ts"):             "export * from './does-not-exist.js';\n",
 			tspath.ResolvePath(dir, "index.ts"):                         "export {};\n",
 		}),
 	}
 	rule_tester.RunRuleTester(root, "tsconfig.json", t, &export.ExportRule, []rule_tester.ValidTestCase{
 		{FileName: "index.ts", Code: `export * from './settings.toml';`},
-	}, nil)
+		{FileName: "index.ts", Code: `export * from './barrel.js';`},
+		{FileName: "index.ts", Code: `export * from './default-and-star.js';`},
+		{FileName: "index.ts", Code: `export * from './cycle-b.js';`},
+	}, []rule_tester.InvalidTestCase{
+		{
+			FileName: "index.ts",
+			Code:     `export * from './unresolved-barrel.js';`,
+			Errors:   []rule_tester.InvalidTestCaseError{{MessageId: "noNamed"}},
+		},
+	})
 }

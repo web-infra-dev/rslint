@@ -204,7 +204,7 @@ func (c *collector) collectExport(node *ast.Node) {
 			c.add(node, node, name, false, starExport)
 		}
 	}
-	if !anyNamed {
+	if !anyNamed && !exports.HasUnavailableContentMapper() {
 		c.diagnostics = append(c.diagnostics, exportDiagnostic{declaration.ModuleSpecifier, rule.RuleMessage{
 			Id:          "noNamed",
 			Description: fmt.Sprintf("No named exports found in module '%s'.", declaration.ModuleSpecifier.Text()),

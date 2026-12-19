@@ -164,7 +164,10 @@ type exportLink struct {
 	Target   *ast.SourceFile
 	Path     string
 	Resolved bool
-	View     moduleViewKind
+	// UnavailableContentMapper is true when the module resolved to a content
+	// mapper failure stub (unable to run without --runExternalCode).
+	UnavailableContentMapper bool
+	View                     moduleViewKind
 	// NodeDefault belongs to this import edge: native ES imports of CommonJS
 	// receive module.exports as default, even without esModuleInterop.
 	NodeDefault bool
@@ -626,7 +629,10 @@ func resolveExportLink(sourceProgram *program.Program, sourceFile *ast.SourceFil
 		return exportLink{}
 	}
 	link := resolveExportLinkForLookup(sourceProgram, sourceFile, settings, source)
-	if !link.Resolved || link.View == moduleViewAuthored && (link.Target == nil || !ast.IsExternalModule(link.Target)) {
+	if !link.Resolved {
+		return link
+	}
+	if link.View == moduleViewAuthored && (link.Target == nil || !ast.IsExternalModule(link.Target)) {
 		return exportLink{}
 	}
 	return link

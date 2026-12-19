@@ -2,6 +2,7 @@ package consistent_type_exports
 
 import (
 	"reflect"
+	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
@@ -11,7 +12,6 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/testutil/embedfs"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
-	"testing"
 
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
@@ -935,18 +935,243 @@ func TestConsistentTypeExportsCyclicAliases(t *testing.T) {
 }
 
 func TestConsistentTypeExportsIgnoresContentMapperFailureStubs(t *testing.T) {
-	const dir = "/consistent-type-exports-content-mapper-stub"
-	root := embedfs.Root{
-		Dir: dir,
-		FS: hostfs.NewOverlayVFS(osvfs.FS(), map[string]string{
-			tspath.ResolvePath(dir, "node_modules/mapper/package.json"): `{"name":"mapper","typescript":{"contentMapper":{"exec":["mapper"]}}}`,
-			tspath.ResolvePath(dir, "tsconfig.json"):                    `{"compilerOptions":{"noLib":true,"module":"nodenext","moduleResolution":"nodenext"},"contentMappers":[{"package":"mapper","extensions":[".toml"]}],"include":["index.ts"]}`,
-			tspath.ResolvePath(dir, "settings.toml"):                    "title = 'hello'\n",
-			tspath.ResolvePath(dir, "index.ts"):                         "export {};\n",
-		}),
-	}
-	rule_tester.RunRuleTester(root, "tsconfig.json", t, &ConsistentTypeExportsRule, []rule_tester.ValidTestCase{
-		{FileName: "index.ts", Code: `export * from './settings.toml';`},
-		{FileName: "index.ts", Code: `export * as settings from './settings.toml';`},
-	}, nil)
+	t.Parallel()
+	t.Run("moduleDetection-force", func(t *testing.T) {
+		const dir = "/consistent-type-exports-content-mapper-stub"
+		root := embedfs.Root{
+			Dir: dir,
+			FS: hostfs.NewOverlayVFS(osvfs.FS(), map[string]string{
+				tspath.ResolvePath(dir, "node_modules/mapper/package.json"): `{"name":"mapper","typescript":{"contentMapper":{"exec":["mapper"]}}}`,
+				tspath.ResolvePath(dir, "tsconfig.json"):                    `{"compilerOptions":{"noLib":true,"module":"esnext","moduleResolution":"bundler","moduleDetection":"force"},"contentMappers":[{"package":"mapper","extensions":[".toml"]}],"include":["*.ts"]}`,
+				tspath.ResolvePath(dir, "settings.toml"):                    "title = 'hello'\n",
+				tspath.ResolvePath(dir, "global.d.ts"):                      "declare module '*.toml' { export const title: string; }\n",
+				tspath.ResolvePath(dir, "mid.ts"):                           "export * from './settings.toml';\n",
+				tspath.ResolvePath(dir, "barrel.ts"):                        "export * from './mid';\n",
+				tspath.ResolvePath(dir, "mixed-barrel.ts"):                  "export type Foo = string;\nexport type Bar = number;\nexport const realVal = 1;\nexport * from './settings.toml';\n",
+				tspath.ResolvePath(dir, "named-barrel.ts"):                  "export { title } from './mid';\n",
+				tspath.ResolvePath(dir, "named-mixed-barrel.ts"):            "export type Foo = string;\nexport { title } from './settings.toml';\n",
+				tspath.ResolvePath(dir, "local-reexport-barrel.ts"):         "import { title } from './settings.toml';\ntype Foo = string;\nexport { Foo, title };\n",
+				tspath.ResolvePath(dir, "local-type-only-barrel.ts"):        "import { Foo } from './mixed-barrel';\nexport { Foo };\n",
+				tspath.ResolvePath(dir, "default-stub-barrel.ts"):           "import { title } from './settings.toml';\nexport default title;\n",
+				tspath.ResolvePath(dir, "default-type-barrel.ts"):           "import { Foo } from './mixed-barrel';\nexport default Foo;\n",
+				tspath.ResolvePath(dir, "cjs-barrel.ts"):                    "import settings = require('./settings.toml');\nexport = settings;\n",
+				tspath.ResolvePath(dir, "cjs-mid-barrel.ts"):                "import * as mid from './mid';\nexport = mid;\n",
+				tspath.ResolvePath(dir, "cjs-inline-barrel.ts"):             "export = require('./settings.toml');\n",
+				tspath.ResolvePath(dir, "cjs-prop-barrel.ts"):               "import * as mid from './mid';\nexport = mid.title;\n",
+				tspath.ResolvePath(dir, "cjs-type-pick.ts"):                 "import { Foo } from './mixed-barrel';\nexport = Foo;\n",
+				tspath.ResolvePath(dir, "cjs-type-ns-source.ts"):            "export type * as ns from './settings.toml';\nexport * from './settings.toml';\n",
+				tspath.ResolvePath(dir, "cjs-type-ns.ts"):                   "import { ns } from './cjs-type-ns-source';\nexport = ns;\n",
+				tspath.ResolvePath(dir, "cyclic-import-eq.ts"):              "export import a = b.x;\nexport import b = a.y;\n",
+				tspath.ResolvePath(dir, "cycle-a.ts"):                       "export * from './cycle-b';\nexport * from './settings.toml';\n",
+				tspath.ResolvePath(dir, "cycle-b.ts"):                       "export * from './cycle-a';\n",
+				tspath.ResolvePath(dir, "type-only-barrel.ts"):              "export type Foo = string;\nexport type * from './settings.toml';\n",
+				tspath.ResolvePath(dir, "typed-pick-barrel.ts"):             "export { Foo } from './mixed-barrel';\n",
+				tspath.ResolvePath(dir, "index.ts"):                         "export {};\n",
+			}),
+		}
+		rule_tester.RunRuleTester(root, "tsconfig.json", t, &ConsistentTypeExportsRule, []rule_tester.ValidTestCase{
+			{FileName: "index.ts", Code: `export * from './settings.toml';`},
+			{FileName: "index.ts", Code: `export * as settings from './settings.toml';`},
+			{FileName: "index.ts", Code: `export * from './barrel';`},
+			{FileName: "index.ts", Code: `export * as ns from './barrel';`},
+			{FileName: "index.ts", Code: `export * from './mixed-barrel';`},
+			{FileName: "index.ts", Code: `export * from './named-barrel';`},
+			{FileName: "index.ts", Code: `export * from './local-reexport-barrel';`},
+			{FileName: "index.ts", Code: `export * as ns from './default-stub-barrel';`},
+			{FileName: "index.ts", Code: `export * from './default-stub-barrel';`},
+			{FileName: "index.ts", Code: `export * from './cjs-barrel';`},
+			{FileName: "index.ts", Code: `export * as cfg from './cjs-barrel';`},
+			{FileName: "index.ts", Code: `export * from './cjs-mid-barrel';`},
+			{FileName: "index.ts", Code: `export * from './cjs-inline-barrel';`},
+			{FileName: "index.ts", Code: `export * from './cjs-prop-barrel';`},
+			{FileName: "index.ts", Code: `export * from './cyclic-import-eq';`},
+			{FileName: "index.ts", Code: `export { a } from './cyclic-import-eq';`},
+			{FileName: "index.ts", Code: `export * from './cycle-b';`},
+			{FileName: "index.ts", Code: `export { title } from './mixed-barrel';`},
+			{FileName: "index.ts", Code: `import { title } from './barrel'; export { title };`},
+		}, []rule_tester.InvalidTestCase{
+			{
+				FileName: "index.ts",
+				Code:     `export * from './type-only-barrel';`,
+				Output:   []string{`export type * from './type-only-barrel';`},
+				Errors:   []rule_tester.InvalidTestCaseError{{MessageId: "typeOverValue"}},
+			},
+			{
+				FileName: "index.ts",
+				Code:     `export * from './typed-pick-barrel';`,
+				Output:   []string{`export type * from './typed-pick-barrel';`},
+				Errors:   []rule_tester.InvalidTestCaseError{{MessageId: "typeOverValue"}},
+			},
+			{
+				FileName: "index.ts",
+				Code:     `export * from './local-type-only-barrel';`,
+				Output:   []string{`export type * from './local-type-only-barrel';`},
+				Errors:   []rule_tester.InvalidTestCaseError{{MessageId: "typeOverValue"}},
+			},
+			{
+				FileName: "index.ts",
+				Code:     `export * from './default-type-barrel';`,
+				Output:   []string{`export type * from './default-type-barrel';`},
+				Errors:   []rule_tester.InvalidTestCaseError{{MessageId: "typeOverValue"}},
+			},
+			{
+				FileName: "index.ts",
+				Code:     `export * from './cjs-type-pick';`,
+				Output:   []string{`export type * from './cjs-type-pick';`},
+				Errors:   []rule_tester.InvalidTestCaseError{{MessageId: "typeOverValue"}},
+			},
+			{
+				FileName: "index.ts",
+				Code:     `export * from './cjs-type-ns';`,
+				Output:   []string{`export type * from './cjs-type-ns';`},
+				Errors:   []rule_tester.InvalidTestCaseError{{MessageId: "typeOverValue"}},
+			},
+			{
+				FileName: "index.ts",
+				Code:     `export { Foo, type Bar, title } from './mixed-barrel';`,
+				Output:   []string{"export type { Foo, Bar } from './mixed-barrel';\nexport { title } from './mixed-barrel';"},
+				Errors:   []rule_tester.InvalidTestCaseError{{MessageId: "singleExportIsType"}},
+			},
+			{
+				FileName: "index.ts",
+				Code:     `export { Foo, title } from './type-only-barrel';`,
+				Output:   []string{`export type { Foo, title } from './type-only-barrel';`},
+				Errors:   []rule_tester.InvalidTestCaseError{{MessageId: "typeOverValue"}},
+			},
+			{
+				FileName: "index.ts",
+				Code:     `export { Foo, title } from './mixed-barrel';`,
+				Output:   []string{"export type { Foo } from './mixed-barrel';\nexport { title } from './mixed-barrel';"},
+				Errors:   []rule_tester.InvalidTestCaseError{{MessageId: "singleExportIsType"}},
+			},
+			{
+				FileName: "index.ts",
+				Code:     `export { Foo, title } from './mixed-barrel';`,
+				Options:  []any{map[string]any{"fixMixedExportsWithInlineTypeSpecifier": true}},
+				Output:   []string{`export { type Foo, title } from './mixed-barrel';`},
+				Errors:   []rule_tester.InvalidTestCaseError{{MessageId: "singleExportIsType"}},
+			},
+			{
+				FileName: "index.ts",
+				Code:     `export { Foo, title, realVal } from './mixed-barrel';`,
+				Output:   []string{"export type { Foo } from './mixed-barrel';\nexport { title, realVal } from './mixed-barrel';"},
+				Errors:   []rule_tester.InvalidTestCaseError{{MessageId: "singleExportIsType"}},
+			},
+			{
+				FileName: "index.ts",
+				Code:     `export { Foo, title as t } from './mixed-barrel';`,
+				Output:   []string{"export type { Foo } from './mixed-barrel';\nexport { title as t } from './mixed-barrel';"},
+				Errors:   []rule_tester.InvalidTestCaseError{{MessageId: "singleExportIsType"}},
+			},
+			{
+				FileName: "index.ts",
+				Code:     `export { Foo, title } from './named-mixed-barrel';`,
+				Output:   []string{"export type { Foo } from './named-mixed-barrel';\nexport { title } from './named-mixed-barrel';"},
+				Errors:   []rule_tester.InvalidTestCaseError{{MessageId: "singleExportIsType"}},
+			},
+			{
+				FileName: "index.ts",
+				Code:     `export { Foo, title } from './local-reexport-barrel';`,
+				Output:   []string{"export type { Foo } from './local-reexport-barrel';\nexport { title } from './local-reexport-barrel';"},
+				Errors:   []rule_tester.InvalidTestCaseError{{MessageId: "singleExportIsType"}},
+			},
+			{
+				FileName: "index.ts",
+				Code:     "import { title } from './settings.toml';\ntype Foo = string;\nexport { Foo, title };",
+				Output:   []string{"import { title } from './settings.toml';\ntype Foo = string;\nexport type { Foo };\nexport { title };"},
+				Errors:   []rule_tester.InvalidTestCaseError{{MessageId: "singleExportIsType"}},
+			},
+			{
+				FileName: "index.ts",
+				Code:     "import { title } from './barrel';\ntype Foo = string;\nconst realVal = 1;\nexport { Foo, title, realVal };",
+				Output:   []string{"import { title } from './barrel';\ntype Foo = string;\nconst realVal = 1;\nexport type { Foo };\nexport { title, realVal };"},
+				Errors:   []rule_tester.InvalidTestCaseError{{MessageId: "singleExportIsType"}},
+			},
+			{
+				FileName: "index.ts",
+				Code:     "import cfg from './settings.toml';\ntype Foo = string;\nexport { Foo, cfg };",
+				Output:   []string{"import cfg from './settings.toml';\ntype Foo = string;\nexport type { Foo };\nexport { cfg };"},
+				Errors:   []rule_tester.InvalidTestCaseError{{MessageId: "singleExportIsType"}},
+			},
+			{
+				FileName: "index.ts",
+				Code:     "import type { title } from './barrel';\ntype Foo = string;\nexport { Foo, title };",
+				Output:   []string{"import type { title } from './barrel';\ntype Foo = string;\nexport type { Foo, title };"},
+				Errors:   []rule_tester.InvalidTestCaseError{{MessageId: "typeOverValue"}},
+			},
+		})
+	})
+
+	// Under default moduleDetection: "auto", failure stubs have no SourceFile.Symbol,
+	// so namespace/require exports from stubs must also be preserved as values.
+	t.Run("moduleDetection-auto", func(t *testing.T) {
+		const autoDir = "/consistent-type-exports-content-mapper-auto"
+		autoRoot := embedfs.Root{
+			Dir: autoDir,
+			FS: hostfs.NewOverlayVFS(osvfs.FS(), map[string]string{
+				tspath.ResolvePath(autoDir, "node_modules/mapper/package.json"): `{"name":"mapper","typescript":{"contentMapper":{"exec":["mapper"]}}}`,
+				tspath.ResolvePath(autoDir, "tsconfig.json"):                    `{"compilerOptions":{"noLib":true,"module":"esnext","moduleResolution":"bundler"},"contentMappers":[{"package":"mapper","extensions":[".toml"]}],"include":["*.ts"]}`,
+				tspath.ResolvePath(autoDir, "settings.toml"):                    "title = 'hello'\n",
+				tspath.ResolvePath(autoDir, "ns-barrel.ts"):                     "export type Foo = string;\nexport * as cfg from './settings.toml';\n",
+				tspath.ResolvePath(autoDir, "export-import-barrel.ts"):          "export type Foo = string;\nexport import cfg = require('./settings.toml');\n",
+				tspath.ResolvePath(autoDir, "cjs-barrel.ts"):                    "import settings = require('./settings.toml');\nexport = settings;\n",
+				tspath.ResolvePath(autoDir, "index.ts"):                         "export {};\n",
+			}),
+		}
+		rule_tester.RunRuleTester(autoRoot, "tsconfig.json", t, &ConsistentTypeExportsRule, []rule_tester.ValidTestCase{
+			{FileName: "index.ts", Code: `export * from './ns-barrel';`},
+			{FileName: "index.ts", Code: `export * from './export-import-barrel';`},
+			{FileName: "index.ts", Code: `export * from './cjs-barrel';`},
+			{FileName: "index.ts", Code: `export * as cfg from './cjs-barrel';`},
+		}, []rule_tester.InvalidTestCase{
+			{
+				FileName: "index.ts",
+				Code:     `export { Foo, cfg } from './ns-barrel';`,
+				Output:   []string{"export type { Foo } from './ns-barrel';\nexport { cfg } from './ns-barrel';"},
+				Errors:   []rule_tester.InvalidTestCaseError{{MessageId: "singleExportIsType"}},
+			},
+			{
+				FileName: "index.ts",
+				Code:     `export { Foo, cfg } from './export-import-barrel';`,
+				Output:   []string{"export type { Foo } from './export-import-barrel';\nexport { cfg } from './export-import-barrel';"},
+				Errors:   []rule_tester.InvalidTestCaseError{{MessageId: "singleExportIsType"}},
+			},
+			{
+				FileName: "index.ts",
+				Code:     "import * as cfg from './settings.toml';\ntype Foo = string;\nexport { Foo, cfg };",
+				Output:   []string{"import * as cfg from './settings.toml';\ntype Foo = string;\nexport type { Foo };\nexport { cfg };"},
+				Errors:   []rule_tester.InvalidTestCaseError{{MessageId: "singleExportIsType"}},
+			},
+			{
+				FileName: "index.ts",
+				Code:     "import cfg = require('./settings.toml');\ntype Foo = string;\nexport { Foo, cfg };",
+				Output:   []string{"import cfg = require('./settings.toml');\ntype Foo = string;\nexport type { Foo };\nexport { cfg };"},
+				Errors:   []rule_tester.InvalidTestCaseError{{MessageId: "singleExportIsType"}},
+			},
+		})
+	})
+
+	// Under nodenext dual packages, the ESM branch reaching a content-mapper failure
+	// stub must not be shadowed by a type-only CJS branch from ResolutionModeNone.
+	t.Run("nodenext-dual-package", func(t *testing.T) {
+		const nodeNextDir = "/consistent-type-exports-content-mapper-nodenext"
+		nodeNextRoot := embedfs.Root{
+			Dir: nodeNextDir,
+			FS: hostfs.NewOverlayVFS(osvfs.FS(), map[string]string{
+				tspath.ResolvePath(nodeNextDir, "node_modules/mapper/package.json"):    `{"name":"mapper","typescript":{"contentMapper":{"exec":["mapper"]}}}`,
+				tspath.ResolvePath(nodeNextDir, "node_modules/dual-pkg/package.json"):  `{"name":"dual-pkg","exports":{"import":"./esm.mts","require":"./cjs.d.cts"}}`,
+				tspath.ResolvePath(nodeNextDir, "node_modules/dual-pkg/settings.toml"): "title = 'hello'\n",
+				tspath.ResolvePath(nodeNextDir, "node_modules/dual-pkg/esm.mts"):       "export * from './settings.toml';\n",
+				tspath.ResolvePath(nodeNextDir, "node_modules/dual-pkg/cjs.d.cts"):     "export type OnlyType = string;\n",
+				tspath.ResolvePath(nodeNextDir, "tsconfig.json"):                       `{"compilerOptions":{"noLib":true,"module":"nodenext","moduleResolution":"nodenext"},"contentMappers":[{"package":"mapper","extensions":[".toml"]}],"include":["*.mts","*.cts"]}`,
+				tspath.ResolvePath(nodeNextDir, "anchor.cts"):                          "import 'dual-pkg';\nexport {};\n",
+				tspath.ResolvePath(nodeNextDir, "barrel.mts"):                          "export * from 'dual-pkg';\n",
+				tspath.ResolvePath(nodeNextDir, "index.mts"):                           "export {};\n",
+			}),
+		}
+		rule_tester.RunRuleTester(nodeNextRoot, "tsconfig.json", t, &ConsistentTypeExportsRule, []rule_tester.ValidTestCase{
+			{FileName: "index.mts", Code: `export * from './barrel.mjs';`},
+			{FileName: "index.mts", Code: `export * from 'dual-pkg';`},
+		}, nil)
+	})
 }

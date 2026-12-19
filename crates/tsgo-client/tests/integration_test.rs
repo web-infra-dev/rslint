@@ -1,4 +1,4 @@
-// cspell:ignore symbolflags symtab typetab primtypes
+// cspell:ignore symbolflags symtab typetab primtypes NewableFunction
 #[path = "common/helper.rs"]
 mod helper;
 
@@ -988,4 +988,232 @@ fn test_external_jsx_intrinsic_element_symbols() {
             );
         }
     }
+}
+
+#[test]
+fn test_diagnostics_absent_and_zero_module_locations() {
+    let tsgo_path = get_tsgo_path().expect("Could not find tsgo executable");
+    let temp_root = tempfile::tempdir().unwrap();
+    let base_dir = temp_root.path();
+
+    let write_files = |dir: &std::path::Path, files: &[(&str, &str)]| {
+        for (rel, content) in files {
+            let full = dir.join(rel);
+            if let Some(parent) = full.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(full, content).unwrap();
+        }
+    };
+
+    // 1. Inherited contentMappers emits fileless TS18068: API must decode file=None, loc=None
+    //    and CLI output must omit any bogus module_list[0] location.
+    let inherited_dir = base_dir.join("inherited");
+    write_files(
+        &inherited_dir,
+        &[
+            (
+                "node_modules/mapper/package.json",
+                r#"{"name":"mapper","typescript":{"contentMapper":{"exec":["mapper"]}}}"#,
+            ),
+            (
+                "base.json",
+                r#"{"contentMappers":[{"package":"mapper","extensions":[".toml"]}]}"#,
+            ),
+            (
+                "tsconfig.json",
+                r#"{"extends":"./base.json","compilerOptions":{"module":"ESNext","moduleResolution":"Bundler","skipLibCheck":true},"files":["index.ts"]}"#,
+            ),
+            ("settings.toml", "title = 'demo'\n"),
+            ("index.ts", "import './settings.toml';\n"),
+        ],
+    );
+    let inherited_config = inherited_dir.join("tsconfig.json");
+    let client = Client::builder(
+        OsStr::new(&tsgo_path),
+        Options {
+            cwd: Some(inherited_dir.clone()),
+            log_file: None,
+            config_file: inherited_config.to_string_lossy().to_string(),
+        },
+    )
+    .build()
+    .expect("Failed to build client");
+    let api = Api::with_uninitialized_client(client).expect("Failed to initialize API");
+    let mut buffer = Vec::new();
+    let project = api
+        .load_project(&mut buffer)
+        .expect("Failed to load inherited project");
+    let ts18068 = project
+        .diagnostics
+        .iter()
+        .find(|d| d.message.contains("--runExternalCode"))
+        .expect("Expected TS18068 diagnostic");
+    assert_eq!(
+        ts18068.file, None,
+        "fileless TS18068 must not map to module 0"
+    );
+    assert_eq!(ts18068.loc, None, "fileless TS18068 must have no loc");
+
+    let cli_out = std::process::Command::new(&tsgo_path)
+        .args(["project", "-config"])
+        .arg(inherited_config)
+        .current_dir(inherited_dir)
+        .output()
+        .expect("Failed to run tsgo project");
+    let cli_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&cli_out.stdout),
+        String::from_utf8_lossy(&cli_out.stderr)
+    );
+    assert!(!cli_out.status.success());
+    assert!(
+        cli_text.contains("--runExternalCode"),
+        "cli output: {cli_text}"
+    );
+    assert!(
+        !cli_text.contains('→'),
+        "CLI must omit location line for fileless diagnostic: {cli_text}"
+    );
+    assert!(
+        !cli_text.contains(project.module_list[0]),
+        "CLI must not attribute fileless diagnostic to module_list[0]: {cli_text}"
+    );
+
+    // 2. Direct contentMappers emits TS18068 on tsconfig.json (not in module_list):
+    //    API must decode file=None, loc=None instead of falsely attributing it to module 0,
+    //    while CLI output points at tsconfig.json rather than module_list[0].
+    let direct_dir = base_dir.join("direct");
+    write_files(
+        &direct_dir,
+        &[
+            (
+                "node_modules/mapper/package.json",
+                r#"{"name":"mapper","typescript":{"contentMapper":{"exec":["mapper"]}}}"#,
+            ),
+            (
+                "tsconfig.json",
+                r#"{"compilerOptions":{"module":"ESNext","moduleResolution":"Bundler","skipLibCheck":true},"contentMappers":[{"package":"mapper","extensions":[".toml"]}],"files":["index.ts"]}"#,
+            ),
+            ("settings.toml", "title = 'demo'\n"),
+            ("index.ts", "import './settings.toml';\n"),
+        ],
+    );
+    let direct_config = direct_dir.join("tsconfig.json");
+    let client = Client::builder(
+        OsStr::new(&tsgo_path),
+        Options {
+            cwd: Some(direct_dir.clone()),
+            log_file: None,
+            config_file: direct_config.to_string_lossy().to_string(),
+        },
+    )
+    .build()
+    .expect("Failed to build client");
+    let api = Api::with_uninitialized_client(client).expect("Failed to initialize API");
+    let mut buffer = Vec::new();
+    let project = api
+        .load_project(&mut buffer)
+        .expect("Failed to load direct project");
+    let ts18068 = project
+        .diagnostics
+        .iter()
+        .find(|d| d.message.contains("--runExternalCode"))
+        .expect("Expected TS18068 diagnostic");
+    assert_eq!(
+        ts18068.file, None,
+        "tsconfig diagnostic must not map to module 0"
+    );
+    assert_eq!(ts18068.loc, None, "tsconfig diagnostic must have no loc");
+
+    let direct_cli_out = std::process::Command::new(&tsgo_path)
+        .args(["project", "-config"])
+        .arg(direct_config)
+        .current_dir(direct_dir)
+        .output()
+        .expect("Failed to run tsgo project on direct fixture");
+    let direct_cli_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&direct_cli_out.stdout),
+        String::from_utf8_lossy(&direct_cli_out.stderr)
+    );
+    assert!(!direct_cli_out.status.success());
+    assert!(
+        direct_cli_text.contains("--runExternalCode"),
+        "direct cli output: {direct_cli_text}"
+    );
+    assert!(
+        direct_cli_text.contains("tsconfig.json:"),
+        "CLI must point direct config diagnostic to tsconfig.json: {direct_cli_text}"
+    );
+    assert!(
+        !direct_cli_text.contains(project.module_list[0]),
+        "CLI must not attribute tsconfig diagnostic to module_list[0]: {direct_cli_text}"
+    );
+
+    // 3. Real diagnostic on module_list[0] must preserve file=Some(0) and loc=Some(...).
+    let zero_dir = base_dir.join("zero-module");
+    write_files(
+        &zero_dir,
+        &[
+            (
+                "tsconfig.json",
+                r#"{"compilerOptions":{"noLib":true,"module":"ESNext","moduleResolution":"Bundler"},"files":["index.ts"]}"#,
+            ),
+            (
+                "index.ts",
+                concat!(
+                    "interface Array<T> {} interface Boolean {} interface CallableFunction {} ",
+                    "interface Function {} interface IArguments {} interface NewableFunction {} ",
+                    "interface Number {} interface Object {} interface RegExp {} interface String {}\n",
+                    "const bad: number = 'oops';\n",
+                ),
+            ),
+        ],
+    );
+    let zero_config = zero_dir.join("tsconfig.json");
+    let client = Client::builder(
+        OsStr::new(&tsgo_path),
+        Options {
+            cwd: Some(zero_dir.clone()),
+            log_file: None,
+            config_file: zero_config.to_string_lossy().to_string(),
+        },
+    )
+    .build()
+    .expect("Failed to build client");
+    let api = Api::with_uninitialized_client(client).expect("Failed to initialize API");
+    let mut buffer = Vec::new();
+    let project = api
+        .load_project(&mut buffer)
+        .expect("Failed to load zero-module project");
+    assert_eq!(project.module_list.len(), 1);
+    assert!(project.module_list[0].ends_with("/index.ts"));
+    let type_err = project
+        .diagnostics
+        .iter()
+        .find(|d| d.file == Some(0))
+        .expect("Expected diagnostic attributed to module_list[0]");
+    let loc = type_err
+        .loc
+        .as_ref()
+        .expect("Expected location for module_list[0] diagnostic");
+    assert!(loc.end > loc.start, "Expected non-empty range: {loc:?}");
+
+    let zero_cli_out = std::process::Command::new(tsgo_path)
+        .args(["project", "-config"])
+        .arg(zero_config)
+        .current_dir(zero_dir)
+        .output()
+        .expect("Failed to run tsgo project on zero-module fixture");
+    let zero_cli_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&zero_cli_out.stdout),
+        String::from_utf8_lossy(&zero_cli_out.stderr)
+    );
+    assert!(!zero_cli_out.status.success());
+    assert!(
+        zero_cli_text.contains(&format!("index.ts:{}-{}", loc.start, loc.end)),
+        "CLI must still print module_list[0] location: {zero_cli_text}"
+    );
 }
