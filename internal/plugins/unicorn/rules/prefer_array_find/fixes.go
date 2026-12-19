@@ -4,12 +4,14 @@ package prefer_array_find
 // cspell:words jinzhu
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/jinzhu/inflection"
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/jsnum"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/unicornutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -37,7 +39,7 @@ func reportTrailingCall(
 	messageID string,
 	replacementMethod string,
 ) {
-	reportWithFilterEdits(ctx, filterCall, messageID, replacementMethod, func() []rule.RuleFix {
+	reportWithFilterEdits(ctx, filterCall, messageID, replacementMethod, nil, func() []rule.RuleFix {
 		if hasCommentAfterFilterCall(ctx, filterCall.Call, outerNode) {
 			return nil
 		}
@@ -55,7 +57,7 @@ func reportTrailingSliceCall(
 	sliceCall unicornutil.DotMethodCall,
 	filterCall unicornutil.DotMethodCall,
 ) {
-	reportWithFilterEdits(ctx, filterCall, messageIDSliceMinusOne, "findLast", func() []rule.RuleFix {
+	reportWithFilterEdits(ctx, filterCall, messageIDSliceMinusOne, "findLast", nil, func() []rule.RuleFix {
 		if hasCommentAfterFilterCall(ctx, filterCall.Call, outerNode) {
 			return nil
 		}
@@ -76,6 +78,7 @@ func reportWithFilterEdits(
 	filterCall unicornutil.DotMethodCall,
 	messageID string,
 	replacementMethod string,
+	extraAllowAutofix func() bool,
 	build func() []rule.RuleFix,
 ) {
 	var checked, autofix bool
@@ -84,7 +87,9 @@ func reportWithFilterEdits(
 			checked = true
 			callback := filterCall.Call.Arguments()[0]
 			autofix = isSideEffectFreeCallback(ctx, callback) &&
-				!isTypedArrayNonBooleanCallback(ctx, filterCall.Object, callback)
+				!isSyntacticallySparseArray(ctx, filterCall.Object) &&
+				!isReplacementPredicateIncompatible(ctx, filterCall, replacementMethod) &&
+				(extraAllowAutofix == nil || extraAllowAutofix())
 		}
 		return autofix
 	}
@@ -138,15 +143,16 @@ func hasCallbackSideEffect(ctx rule.RuleContext, evaluator *staticeval.StaticStr
 	if evaluator.HasSideEffect(root, false) {
 		return true
 	}
-	return containsExtraCallbackEffect(ctx, root)
+	return containsExtraCallbackEffect(ctx, evaluator, root)
 }
 
 // containsExtraCallbackEffect complements StaticStringEvaluator.HasSideEffect
 // with effects that change observable behavior when `.filter()` becomes
 // short-circuiting `.find()` / `.findLast()`: all tagged templates, spreads,
-// `throw`, `for…of`, array destructuring and rest bindings, JSX expressions,
-// `with`, `debugger`, `using`/`await using`, and proven TypeScript getters.
-func containsExtraCallbackEffect(ctx rule.RuleContext, root *ast.Node) bool {
+// `throw`, `for…of`, expression-target `for…in`, array destructuring and rest
+// bindings, JSX expressions, `with`, `debugger`, `using`/`await using`,
+// inline getters with side effects, and proven property/destructuring getters.
+func containsExtraCallbackEffect(ctx rule.RuleContext, evaluator *staticeval.StaticStringEvaluator, root *ast.Node) bool {
 	var visit func(*ast.Node) bool
 	visit = func(node *ast.Node) bool {
 		if node == nil {
@@ -161,20 +167,28 @@ func containsExtraCallbackEffect(ctx rule.RuleContext, root *ast.Node) bool {
 		switch node.Kind {
 		case ast.KindFunctionExpression, ast.KindArrowFunction:
 			return false
-		case ast.KindMethodDeclaration, ast.KindGetAccessor, ast.KindSetAccessor, ast.KindConstructor:
+		case ast.KindMethodDeclaration, ast.KindSetAccessor, ast.KindConstructor:
 			// Decorators are already caught by evaluator.HasSideEffect above.
 			return visit(node.Name())
+		case ast.KindGetAccessor:
+			// A getter declared inside the callback can run on a plain property
+			// read or destructuring without any explicit call expression.
+			return visit(node.Name()) || hasCallbackSideEffect(ctx, evaluator, node.Body())
 		case ast.KindTaggedTemplateExpression, ast.KindSpreadElement, ast.KindSpreadAssignment,
 			ast.KindJsxSpreadAttribute, ast.KindJsxElement, ast.KindJsxSelfClosingElement,
 			ast.KindJsxFragment, ast.KindThrowStatement, ast.KindForOfStatement,
 			ast.KindArrayBindingPattern, ast.KindWithStatement, ast.KindDebuggerStatement:
 			return true
+		case ast.KindForInStatement:
+			if init := node.AsForInOrOfStatement().Initializer; init != nil && init.Kind != ast.KindVariableDeclarationList {
+				return true
+			}
 		case ast.KindBindingElement:
 			be := node.AsBindingElement()
 			if be != nil && be.DotDotDotToken != nil {
 				return true
 			}
-			if ctx.TypeChecker != nil && bindingElementHasGetter(ctx.TypeChecker, node) {
+			if bindingElementHasGetter(ctx, evaluator, node) {
 				return true
 			}
 		case ast.KindVariableDeclarationList:
@@ -182,7 +196,17 @@ func containsExtraCallbackEffect(ctx rule.RuleContext, root *ast.Node) bool {
 				return true
 			}
 		case ast.KindPropertyAccessExpression, ast.KindElementAccessExpression:
-			if ctx.TypeChecker != nil && unicornutil.AccessHasGetter(ctx.TypeChecker, node) {
+			if ctx.TypeChecker != nil {
+				if unicornutil.AccessHasGetter(ctx.TypeChecker, node) {
+					return true
+				}
+				if node.Kind == ast.KindElementAccessExpression && evaluator != nil {
+					if objType := ctx.TypeChecker.GetTypeAtLocation(node.Expression()); objType != nil &&
+						unicornutil.TypePropertyKeyHasGetter(ctx.TypeChecker, evaluator, objType, node.AsElementAccessExpression().ArgumentExpression) {
+						return true
+					}
+				}
+			} else if unicornutil.ObjectLiteralAccessHasGetter(evaluator, node) {
 				return true
 			}
 		}
@@ -191,7 +215,40 @@ func containsExtraCallbackEffect(ctx rule.RuleContext, root *ast.Node) bool {
 	return visit(root)
 }
 
-func bindingElementHasGetter(chk *checker.Checker, elem *ast.Node) bool {
+func hasDestructuringMemberTargetSideEffect(ctx rule.RuleContext, elem *ast.Node) bool {
+	target := ast.SkipParentheses(elem)
+	if target == nil || !ast.IsAccessExpression(target) {
+		return false
+	}
+	return hasCallbackSideEffect(ctx, rulectx.For(ctx), target)
+}
+
+func isSyntacticallySparseArray(ctx rule.RuleContext, receiver *ast.Node) bool {
+	node := utils.ESTreeRuntimeExpression(receiver)
+	if node == nil {
+		return false
+	}
+	switch node.Kind {
+	case ast.KindArrayLiteralExpression:
+		return slices.ContainsFunc(node.Elements(), ast.IsOmittedExpression)
+	case ast.KindCallExpression, ast.KindNewExpression:
+		callee := utils.ESTreeRuntimeExpression(node.Expression())
+		if callee == nil || !ast.IsIdentifier(callee) || callee.Text() != "Array" ||
+			!ctx.Globals.Access("Array").IsDeclared() || !unicornutil.IsGlobalReference(ctx, callee) {
+			return false
+		}
+		args := node.Arguments()
+		if len(args) != 1 || ast.IsSpreadElement(args[0]) {
+			return false
+		}
+		value, known := rulectx.For(ctx).EvalValueIfNoSideEffects(args[0])
+		length, numeric := value.(jsnum.Number)
+		return !known || (numeric && length > 0)
+	}
+	return false
+}
+
+func bindingElementHasGetter(ctx rule.RuleContext, evaluator *staticeval.StaticStringEvaluator, elem *ast.Node) bool {
 	pattern := elem.Parent
 	if pattern == nil || pattern.Kind != ast.KindObjectBindingPattern {
 		return false
@@ -200,79 +257,222 @@ func bindingElementHasGetter(chk *checker.Checker, elem *ast.Node) bool {
 	if be == nil {
 		return false
 	}
+	if ctx.TypeChecker != nil {
+		objType := ctx.TypeChecker.GetTypeAtLocation(pattern)
+		if objType == nil {
+			return false
+		}
+		if be.PropertyName != nil && be.PropertyName.Kind == ast.KindComputedPropertyName {
+			return unicornutil.TypePropertyKeyHasGetter(ctx.TypeChecker, evaluator, objType, be.PropertyName.Expression())
+		}
+		var propName string
+		var ok bool
+		if be.PropertyName != nil {
+			propName, ok = utils.GetStaticPropertyName(be.PropertyName)
+		} else if name := be.Name(); name != nil && name.Kind == ast.KindIdentifier {
+			propName, ok = name.AsIdentifier().Text, true
+		}
+		if !ok {
+			return false
+		}
+		sym := ctx.TypeChecker.GetPropertyOfType(ctx.TypeChecker.GetNonNullableType(objType), propName)
+		if sym == nil {
+			return false
+		}
+		for _, decl := range sym.Declarations() {
+			if decl.Kind == ast.KindGetAccessor || ast.HasSyntacticModifier(decl, ast.ModifierFlagsAccessor) {
+				return true
+			}
+		}
+		return false
+	}
 	var propName string
 	var ok bool
 	if be.PropertyName != nil {
-		propName, ok = utils.GetStaticPropertyName(be.PropertyName)
+		if evaluator != nil {
+			propName, ok = evaluator.EvalPropertyName(be.PropertyName)
+		} else {
+			propName, ok = utils.GetStaticPropertyName(be.PropertyName)
+		}
 	} else if name := be.Name(); name != nil && name.Kind == ast.KindIdentifier {
 		propName, ok = name.AsIdentifier().Text, true
 	}
 	if !ok {
 		return false
 	}
-	objType := chk.GetTypeAtLocation(pattern)
+	var source *ast.Node
+	if parent := pattern.Parent; parent != nil {
+		switch parent.Kind {
+		case ast.KindVariableDeclaration:
+			source = parent.AsVariableDeclaration().Initializer
+		case ast.KindParameter:
+			source = parent.AsParameterDeclaration().Initializer
+		case ast.KindBindingElement:
+			source = parent.AsBindingElement().Initializer
+		}
+	}
+	return unicornutil.ObjectLiteralPropertyHasGetter(evaluator, source, propName)
+}
+
+// isReplacementPredicateIncompatible reports whether calling replacementMethod
+// ("find" or "findLast") with filterCall's callback would be rejected by
+// TypeScript's type checker (for example, TypedArray#find requires a boolean
+// return including through intersections and interface inheritance, whereas
+// TypedArray#findLast accepts unknown, and missing/optional replacement methods
+// on custom unions or pre-ES2023 libs cannot be called).
+func isReplacementPredicateIncompatible(
+	ctx rule.RuleContext,
+	filterCall unicornutil.DotMethodCall,
+	replacementMethod string,
+) bool {
+	chk := ctx.TypeChecker
+	if chk == nil || ast.IsInJSFile(filterCall.Object) {
+		return false
+	}
+	args := filterCall.Call.Arguments()
+	if len(args) == 0 {
+		return false
+	}
+	cbType := chk.GetTypeAtLocation(args[0])
+	if cbType == nil || utils.IsTypeAnyType(cbType) || utils.IsTypeUnknownType(cbType) || utils.IsIntrinsicErrorType(cbType) {
+		return false
+	}
+	// Keep type parameters intact initially so `this`-typed callback
+	// parameters (such as `(x, i, arr: this)` on `<T extends Uint8Array>`) keep `T`.
+	objType := chk.GetTypeAtLocation(filterCall.Object)
 	if objType == nil {
 		return false
 	}
-	sym := chk.GetPropertyOfType(chk.GetNonNullableType(objType), propName)
-	if sym == nil {
+	receiverType := chk.GetNonNullableType(objType)
+	if receiverType == nil || utils.IsTypeAnyType(receiverType) || utils.IsTypeUnknownType(receiverType) || utils.IsIntrinsicErrorType(receiverType) {
 		return false
 	}
-	for _, decl := range sym.Declarations() {
-		if decl.Kind == ast.KindGetAccessor || ast.HasSyntacticModifier(decl, ast.ModifierFlagsAccessor) {
+
+	argCount := len(args)
+	typeArgCount := len(filterCall.Call.TypeArguments())
+	for _, part := range utils.UnionTypeParts(receiverType) {
+		if isReplacementPartIncompatible(chk, filterCall.Call, part, cbType, replacementMethod, argCount, typeArgCount) {
 			return true
 		}
 	}
 	return false
 }
 
-// isTypedArrayNonBooleanCallback reports whether replacing TypedArray#filter
-// (whose TS lib signature accepts `=> any`) with TypedArray#find / #findLast
-// (whose TS lib signature requires `=> boolean`) would reject the callback's return type.
-func isTypedArrayNonBooleanCallback(ctx rule.RuleContext, receiver, callback *ast.Node) bool {
-	if ctx.TypeChecker == nil || ast.IsInJSFile(receiver) {
+func isReplacementPartIncompatible(
+	chk *checker.Checker,
+	callNode *ast.Node,
+	part *checker.Type,
+	cbType *checker.Type,
+	replacementMethod string,
+	argCount int,
+	typeArgCount int,
+) bool {
+	if part == nil || utils.IsTypeFlagSet(part, checker.TypeFlagsNull|checker.TypeFlagsUndefined|checker.TypeFlagsNever) ||
+		utils.IsTypeAnyType(part) || utils.IsTypeUnknownType(part) || utils.IsIntrinsicErrorType(part) {
 		return false
 	}
-	objType := utils.GetConstrainedTypeAtLocation(ctx.TypeChecker, receiver)
-	if !containsTypedArrayType(ctx.TypeChecker, objType) {
-		return false
+	if utils.IsTypeParameter(part) {
+		constraint := checker.Checker_getBaseConstraintOfType(chk, part)
+		if constraint != nil && utils.IsUnionType(constraint) {
+			for _, sub := range utils.UnionTypeParts(constraint) {
+				if isReplacementPartIncompatible(chk, callNode, sub, cbType, replacementMethod, argCount, typeArgCount) {
+					return true
+				}
+			}
+			return false
+		}
 	}
-	cbType := ctx.TypeChecker.GetTypeAtLocation(callback)
-	if cbType == nil {
-		return false
+	prop := chk.GetPropertyOfType(part, replacementMethod)
+	if prop == nil {
+		// Only flag a missing replacement method if this part actually exposes a
+		// callable `filter` method (catches `Rows | number[]` and pre-ES2023 `lib`).
+		filterProp := chk.GetPropertyOfType(part, "filter")
+		if filterProp == nil {
+			return false
+		}
+		filterType := chk.GetTypeOfSymbolAtLocation(filterProp, callNode)
+		return len(utils.GetCallSignatures(chk, filterType)) > 0
 	}
-	sigs := ctx.TypeChecker.GetSignaturesOfType(cbType, checker.SignatureKindCall)
+	if prop.Flags()&ast.SymbolFlagsOptional != 0 {
+		return true
+	}
+	methodType := chk.GetTypeOfSymbolAtLocation(prop, callNode)
+	if methodType == nil {
+		return true
+	}
+	for _, member := range utils.UnionTypeParts(methodType) {
+		if member == nil || utils.IsTypeFlagSet(member, checker.TypeFlagsNull|checker.TypeFlagsUndefined) {
+			return true
+		}
+	}
+	sigs := utils.GetCallSignatures(chk, methodType)
 	if len(sigs) == 0 {
-		return false
+		return true
 	}
-	boolType := ctx.TypeChecker.GetBooleanType()
+	return !isCallbackCompatibleWithOverloads(chk, callNode, cbType, sigs, argCount, typeArgCount)
+}
+
+func isCallbackCompatibleWithOverloads(
+	chk *checker.Checker,
+	callNode *ast.Node,
+	cbType *checker.Type,
+	sigs []*checker.Signature,
+	argCount int,
+	typeArgCount int,
+) bool {
 	for _, sig := range sigs {
-		ret := ctx.TypeChecker.GetReturnTypeOfSignature(sig)
-		if ret != nil && !ctx.TypeChecker.IsTypeAssignableTo(ret, boolType) {
+		if !sig.HasRestParameter() && len(sig.Parameters()) < argCount {
+			continue
+		}
+		if argCount < sig.MinArgumentCount() || len(sig.Parameters()) == 0 {
+			continue
+		}
+		if typeArgCount > 0 && len(sig.TypeParameters()) < typeArgCount {
+			continue
+		}
+		predParamType := chk.GetTypeOfSymbolAtLocation(sig.Parameters()[0], callNode)
+		if predParamType == nil || utils.IsTypeAnyType(predParamType) || utils.IsTypeUnknownType(predParamType) {
+			return true
+		}
+		if chk.IsTypeAssignableTo(cbType, predParamType) {
+			return true
+		}
+		// An explicit type argument (`values.filter<S>(...)`) targets a generic
+		// overload such as `find<S extends T>(predicate: (v: T) => v is S)`.
+		// Because `S` is not instantiated here, check return-type and predicate kind compatibility.
+		if typeArgCount > 0 && len(sig.TypeParameters()) > 0 && isCallbackReturnCompatible(chk, cbType, predParamType) {
 			return true
 		}
 	}
 	return false
 }
 
-func containsTypedArrayType(chk *checker.Checker, t *checker.Type) bool {
-	if t == nil {
+func isCallbackReturnCompatible(chk *checker.Checker, cbType, predParamType *checker.Type) bool {
+	cbSigs := utils.GetCallSignatures(chk, cbType)
+	predSigs := utils.GetCallSignatures(chk, predParamType)
+	if len(cbSigs) == 0 || len(predSigs) == 0 {
 		return false
 	}
-	t = chk.GetNonNullableType(t)
-	if t == nil {
-		return false
-	}
-	if t.Flags()&checker.TypeFlagsUnion != 0 {
-		for _, part := range t.Types() {
-			if containsTypedArrayType(chk, part) {
-				return true
+	for _, predSig := range predSigs {
+		predRet := chk.GetReturnTypeOfSignature(predSig)
+		needsPredicate := chk.GetTypePredicateOfSignature(predSig) != nil
+		allMatch := true
+		for _, cbSig := range cbSigs {
+			if needsPredicate && chk.GetTypePredicateOfSignature(cbSig) == nil {
+				allMatch = false
+				break
+			}
+			cbRet := chk.GetReturnTypeOfSignature(cbSig)
+			if predRet != nil && cbRet != nil && !chk.IsTypeAssignableTo(cbRet, predRet) {
+				allMatch = false
+				break
 			}
 		}
-		return false
+		if allMatch {
+			return true
+		}
 	}
-	name, ok := unicornutil.TypeSymbolName(t)
-	return ok && unicornutil.IsTypedArrayName(name)
+	return false
 }
 
 func outermostParenthesizedOrJSDoc(node *ast.Node) *ast.Node {
@@ -445,7 +645,8 @@ func buildVariableFixes(
 	for _, access := range zeroIndexNodes {
 		fixes = append(fixes, removeMemberExpressionPropertyFix(access))
 		// Removing `[0]` exposes a bare identifier directly before `in`/`instanceof`/`as`/`satisfies`.
-		if access.Expression().Kind == ast.KindIdentifier {
+		// Skip when parenthesized so `return(items[0])` stays `return(item)`.
+		if access.Expression().Kind == ast.KindIdentifier && outermostParenthesizedOrJSDoc(access) == access {
 			fixes = append(fixes, unicornutil.SpaceAroundKeywordFixes(ctx.SourceFile, access)...)
 		}
 	}

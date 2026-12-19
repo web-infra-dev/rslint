@@ -12,6 +12,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 	"gotest.tools/v3/assert"
 )
 
@@ -307,6 +308,162 @@ void jsIterUnion;
 	assert.Assert(t, !IsArrayWithOptions(jsCtx, findReferenceIdentifier(t, jsSF, "nonRest"), restOpts))
 	assert.Assert(t, !IsArrayWithOptions(jsCtx, findReferenceIdentifier(t, jsSF, "anyRest"), restOpts))
 	assert.Assert(t, MayContainIteratorType(&jsCtx, findReferenceIdentifier(t, jsSF, "jsIterUnion")))
+}
+
+func TestCheckInterfaceHeritageAndObjectLiteralGetter(t *testing.T) {
+	root := fixtures.GetRootDir()
+	tsPath := tspath.ResolvePath(root.Dir, "interface-heritage.ts")
+	tsCode := `
+export {};
+interface Scores extends Array<number> {}
+interface Bytes extends Uint8Array {}
+interface MultiPart { tag: string }
+interface MultiPart extends Array<number> {}
+class SubArray extends Array<number> {}
+class MergedArray extends Array<number> {}
+interface MergedArray { tag: string }
+interface MergedFirst extends Array<number> {}
+class MergedFirst extends Array<number> {}
+interface BadHeritage extends (Array)<number> {}
+declare const state: {
+	scores: Scores;
+	bytes: Bytes;
+	multi: MultiPart;
+	sub: SubArray;
+	merged: MergedArray;
+	mergedFirst: MergedFirst;
+};
+declare const directMulti: MultiPart;
+declare const directMergedFirst: MergedFirst;
+declare const directBad: BadHeritage;
+void state.scores;
+void state.bytes;
+void state.multi;
+void state.sub;
+void state.merged;
+void state.mergedFirst;
+void directMulti;
+void directMergedFirst;
+void directBad;
+
+const KEY = "id";
+const sym = Symbol("s");
+class Box {
+	get id() { return 1; }
+	get [sym]() { return 2; }
+	plain = 3;
+}
+declare const box: Box;
+void box[KEY];
+void box[sym];
+void box["plain"];
+`
+	jsPath := tspath.ResolvePath(root.Dir, "obj-getter.js")
+	jsCode := `
+const key = "ok";
+const box = { get ok() { return true; }, plain: 1 };
+const alias = box;
+const overwrittenByGetter = { ok: false, get ok() { return true; } };
+const overwrittenByData = { get ok() { return true; }, ok: true };
+const setterThenData = { set ok(v) {}, ok: true };
+const getterThenSetter = { get ok() { return true; }, set ok(v) {} };
+const computedGetter = { get [key]() { return true; } };
+void ({ get ok() { return true; } }).ok;
+void box.ok;
+void box["ok"];
+void box.plain;
+void alias.ok;
+void overwrittenByGetter.ok;
+void overwrittenByData.ok;
+void setterThenData.ok;
+void getterThenSetter.ok;
+void computedGetter.ok;
+class Rows {}
+function logicalCheck(cond, rows) {
+	void (cond && new Rows());
+	void (rows &&= new Rows());
+}
+`
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{tsPath: tsCode, jsPath: jsCode})
+	program, err := hostfs.CreateProgram(true, fs, root.Dir, "tsconfig.json", hostfs.CreateCompilerHost(root.Dir, fs))
+	assert.NilError(t, err)
+	tsSF := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(tsPath))
+	chk, release := program.GetTypeCheckerForFile(t.Context(), tsSF)
+	defer release()
+
+	tsCtx := rule.RuleContext{
+		SourceFile:  tsSF,
+		TypeChecker: chk,
+		Refs:        ruleruntime.NewRefStore(tsSF, program.Options(), chk, ruleruntime.RefStoreInit{}),
+	}
+	var propAccesses []*ast.Node
+	var elemAccesses []*ast.Node
+	var collectTS func(*ast.Node) bool
+	collectTS = func(node *ast.Node) bool {
+		if node != nil {
+			switch node.Kind {
+			case ast.KindPropertyAccessExpression:
+				propAccesses = append(propAccesses, node)
+			case ast.KindElementAccessExpression:
+				elemAccesses = append(elemAccesses, node)
+			}
+		}
+		return node.ForEachChild(collectTS)
+	}
+	collectTS(tsSF.AsNode())
+	assert.Equal(t, len(propAccesses), 6)
+
+	ifaceOpts := ArrayReceiverOptions{CheckInterfaceHeritage: true, ReadJSDoc: true}
+	assert.Assert(t, !IsKnownNonIndexedCollectionWithOptions(tsCtx, propAccesses[0], ifaceOpts)) // state.scores
+	assert.Assert(t, !IsKnownNonIndexedCollectionWithOptions(tsCtx, propAccesses[1], ifaceOpts)) // state.bytes
+	assert.Assert(t, !IsKnownNonIndexedCollectionWithOptions(tsCtx, propAccesses[2], ifaceOpts)) // state.multi
+	assert.Assert(t, IsKnownNonIndexedCollectionWithOptions(tsCtx, propAccesses[3], ifaceOpts))  // state.sub
+	assert.Assert(t, IsKnownNonIndexedCollectionWithOptions(tsCtx, propAccesses[4], ifaceOpts))  // state.merged
+	assert.Assert(t, IsKnownNonIndexedCollectionWithOptions(tsCtx, propAccesses[5], ifaceOpts))  // state.mergedFirst
+	assert.Assert(t, !IsKnownNonIndexedCollectionWithOptions(tsCtx, findReferenceIdentifier(t, tsSF, "directMulti"), ifaceOpts))
+	assert.Assert(t, IsKnownNonIndexedCollectionWithOptions(tsCtx, findReferenceIdentifier(t, tsSF, "directMergedFirst"), ifaceOpts))
+	// Malformed heritage must not panic.
+	_ = IsKnownNonIndexedCollectionWithOptions(tsCtx, findReferenceIdentifier(t, tsSF, "directBad"), ifaceOpts)
+
+	assert.Equal(t, len(elemAccesses), 3)
+	assert.Assert(t, AccessHasGetter(chk, elemAccesses[0]))  // box[KEY]
+	assert.Assert(t, AccessHasGetter(chk, elemAccesses[1]))  // box[sym]
+	assert.Assert(t, !AccessHasGetter(chk, elemAccesses[2])) // box["plain"]
+
+	jsSF := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(jsPath))
+	refs := ruleruntime.NewRefStore(jsSF, program.Options(), nil, ruleruntime.RefStoreInit{})
+	evaluator := staticeval.NewStaticStringEvaluatorWithReferenceResolver(nil, jsSF, refs)
+	var accesses []*ast.Node
+	var binaries []*ast.Node
+	var collectJS func(*ast.Node) bool
+	collectJS = func(node *ast.Node) bool {
+		if node != nil {
+			if ast.IsAccessExpression(node) {
+				accesses = append(accesses, node)
+			} else if ast.IsBinaryExpression(node) {
+				binaries = append(binaries, node)
+			}
+		}
+		return node.ForEachChild(collectJS)
+	}
+	collectJS(jsSF.AsNode())
+	assert.Equal(t, len(accesses), 10)
+	assert.Assert(t, ObjectLiteralAccessHasGetter(evaluator, accesses[0]))  // inline getter
+	assert.Assert(t, ObjectLiteralAccessHasGetter(evaluator, accesses[1]))  // box.ok
+	assert.Assert(t, ObjectLiteralAccessHasGetter(evaluator, accesses[2]))  // box["ok"]
+	assert.Assert(t, !ObjectLiteralAccessHasGetter(evaluator, accesses[3])) // box.plain
+	assert.Assert(t, ObjectLiteralAccessHasGetter(evaluator, accesses[4]))  // alias.ok
+	assert.Assert(t, ObjectLiteralAccessHasGetter(evaluator, accesses[5]))  // overwrittenByGetter.ok
+	assert.Assert(t, !ObjectLiteralAccessHasGetter(evaluator, accesses[6])) // overwrittenByData.ok
+	assert.Assert(t, !ObjectLiteralAccessHasGetter(evaluator, accesses[7])) // setterThenData.ok
+	assert.Assert(t, ObjectLiteralAccessHasGetter(evaluator, accesses[8]))  // getterThenSetter.ok
+	assert.Assert(t, ObjectLiteralAccessHasGetter(evaluator, accesses[9]))  // computedGetter.ok
+
+	jsCtx := rule.RuleContext{SourceFile: jsSF, Refs: refs}
+	prodOpts := ArrayReceiverOptions{CheckArrayProducers: true, ReadJSDoc: true}
+	assert.Equal(t, len(binaries), 2)
+	assert.Assert(t, IsKnownNonIndexedCollectionWithOptions(jsCtx, binaries[0], prodOpts)) // cond && new Rows()
+	assert.Assert(t, IsKnownNonIndexedCollectionWithOptions(jsCtx, binaries[1], prodOpts)) // rows &&= new Rows()
 }
 
 func findReferenceIdentifier(t *testing.T, sourceFile *ast.SourceFile, name string) *ast.Node {

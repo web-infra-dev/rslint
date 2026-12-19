@@ -6,32 +6,12 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
 var decimalIntegerPattern = regexp.MustCompile(`^(?:0|0[0-7]*[89][0-9]*|[1-9](?:_?[0-9])*)$`)
 
-// AccessHasGetter reports whether a property read resolves to a getter or
-// TypeScript auto-accessor.
-func AccessHasGetter(chk *checker.Checker, node *ast.Node) bool {
-	if chk == nil || node == nil {
-		return false
-	}
-	var symbol *ast.Symbol
-	switch node.Kind {
-	case ast.KindPropertyAccessExpression:
-		symbol = chk.GetSymbolAtLocation(node.Name())
-	case ast.KindElementAccessExpression:
-		if name, ok := utils.AccessExpressionStaticName(node); ok {
-			if objType := chk.GetTypeAtLocation(node.Expression()); objType != nil {
-				symbol = chk.GetPropertyOfType(chk.GetNonNullableType(objType), name)
-			}
-		}
-		if symbol == nil {
-			symbol = chk.GetSymbolAtLocation(node.AsElementAccessExpression().ArgumentExpression)
-		}
-	default:
-		return false
-	}
+func symbolHasGetter(symbol *ast.Symbol) bool {
 	if symbol == nil {
 		return false
 	}
@@ -42,6 +22,147 @@ func AccessHasGetter(chk *checker.Checker, node *ast.Node) bool {
 		}
 	}
 	return false
+}
+
+// TypePropertyKeyHasGetter reports whether reading keyExpr on objType resolves
+// to a getter or TypeScript auto-accessor, supporting literal, constant,
+// union-key, and unique-symbol property keys.
+func TypePropertyKeyHasGetter(
+	chk *checker.Checker,
+	evaluator *staticeval.StaticStringEvaluator,
+	objType *checker.Type,
+	keyExpr *ast.Node,
+) bool {
+	if chk == nil || objType == nil || keyExpr == nil {
+		return false
+	}
+	nonNullable := chk.GetNonNullableType(objType)
+	if nonNullable == nil {
+		return false
+	}
+	if keyType := chk.GetTypeAtLocation(keyExpr); keyType != nil {
+		const propertyNameKeyFlags = checker.TypeFlagsStringLiteral | checker.TypeFlagsNumberLiteral | checker.TypeFlagsUniqueESSymbol
+		for _, part := range utils.UnionTypeParts(keyType) {
+			if part != nil && part.Flags()&propertyNameKeyFlags != 0 {
+				if symbolHasGetter(chk.GetPropertyOfType(nonNullable, checker.GetPropertyNameFromType(part))) {
+					return true
+				}
+			}
+		}
+	}
+	if evaluator != nil {
+		if name, ok := evaluator.EvalToString(keyExpr); ok {
+			return symbolHasGetter(chk.GetPropertyOfType(nonNullable, name))
+		}
+	}
+	return false
+}
+
+// AccessHasGetter reports whether a property read resolves to a getter or
+// TypeScript auto-accessor.
+func AccessHasGetter(chk *checker.Checker, node *ast.Node) bool {
+	if chk == nil || node == nil {
+		return false
+	}
+	switch node.Kind {
+	case ast.KindPropertyAccessExpression:
+		return symbolHasGetter(chk.GetSymbolAtLocation(node.Name()))
+	case ast.KindElementAccessExpression:
+		arg := node.AsElementAccessExpression().ArgumentExpression
+		if objType := chk.GetTypeAtLocation(node.Expression()); objType != nil {
+			if name, ok := utils.AccessExpressionStaticName(node); ok {
+				if symbolHasGetter(chk.GetPropertyOfType(chk.GetNonNullableType(objType), name)) {
+					return true
+				}
+			}
+			if TypePropertyKeyHasGetter(chk, nil, objType, arg) {
+				return true
+			}
+		}
+		return symbolHasGetter(chk.GetSymbolAtLocation(arg))
+	default:
+		return false
+	}
+}
+
+// ObjectLiteralPropertyHasGetter reports whether reading key on an inline or
+// locally const-bound object literal invokes a getter, walking properties in
+// reverse order so later definitions shadow earlier ones per JS semantics.
+func ObjectLiteralPropertyHasGetter(evaluator *staticeval.StaticStringEvaluator, expr *ast.Node, key string) bool {
+	if expr == nil {
+		return false
+	}
+	object := utils.SkipAssertionsAndParens(expr)
+	if evaluator != nil {
+		var visited map[*ast.Node]bool
+		for steps := 0; steps < 16 && object != nil && ast.IsIdentifier(object); steps++ {
+			init, ok := evaluator.ResolveIdentifierInitializer(object)
+			if !ok || init == nil {
+				break
+			}
+			if visited == nil {
+				visited = make(map[*ast.Node]bool, 4)
+			}
+			if visited[init] {
+				break
+			}
+			visited[init] = true
+			object = utils.SkipAssertionsAndParens(init)
+		}
+	}
+	if object == nil || !ast.IsObjectLiteralExpression(object) {
+		return false
+	}
+	props := object.Properties()
+	for i := len(props) - 1; i >= 0; i-- {
+		prop := props[i]
+		if prop == nil {
+			continue
+		}
+		switch prop.Kind {
+		case ast.KindGetAccessor:
+			if objectPropertyNameMatches(evaluator, prop.Name(), key) {
+				return true
+			}
+		case ast.KindPropertyAssignment, ast.KindShorthandPropertyAssignment, ast.KindMethodDeclaration:
+			if objectPropertyNameMatches(evaluator, prop.Name(), key) {
+				return false
+			}
+		}
+	}
+	return false
+}
+
+func objectPropertyNameMatches(evaluator *staticeval.StaticStringEvaluator, nameNode *ast.Node, key string) bool {
+	if nameNode == nil {
+		return false
+	}
+	if evaluator != nil {
+		name, ok := evaluator.EvalPropertyName(nameNode)
+		return ok && name == key
+	}
+	name, ok := utils.GetStaticPropertyName(nameNode)
+	return ok && name == key
+}
+
+// ObjectLiteralAccessHasGetter reports whether a property or element read
+// targets a getter defined on an inline or locally initialized object literal,
+// without requiring a TypeChecker.
+func ObjectLiteralAccessHasGetter(evaluator *staticeval.StaticStringEvaluator, access *ast.Node) bool {
+	if access == nil || !ast.IsAccessExpression(access) {
+		return false
+	}
+	var key string
+	var ok bool
+	if evaluator != nil {
+		key, ok = evaluator.EvalAccessExpressionName(access)
+	} else {
+		key, ok = utils.AccessExpressionStaticName(access)
+	}
+	if !ok {
+		return false
+	}
+	return ObjectLiteralPropertyHasGetter(evaluator, access.Expression(), key)
 }
 
 // IsReferenceTarget reports whether an expression is written, updated, or

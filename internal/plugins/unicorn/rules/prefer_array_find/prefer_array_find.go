@@ -27,11 +27,15 @@ const (
 )
 
 var (
-	arrayReceiverOptions = unicornutil.ArrayReceiverOptions{ReadJSDoc: true}
-	filterMinArgs        = 1
-	filterMaxArgs        = 2
-	zeroArgs             = 0
-	oneArg               = 1
+	arrayReceiverOptions = unicornutil.ArrayReceiverOptions{
+		CheckArrayProducers:    true,
+		CheckInterfaceHeritage: true,
+		ReadJSDoc:              true,
+	}
+	filterMinArgs = 1
+	filterMaxArgs = 2
+	zeroArgs      = 0
+	oneArg        = 1
 
 	filterCallOptions = unicornutil.DotMethodCallOptions{
 		Method:              "filter",
@@ -172,7 +176,7 @@ func checkFilterZeroIndex(ctx rule.RuleContext, accessNode *ast.Node, filterCall
 	if !isIndexedCollectionFilterReceiver(ctx, filterCall) {
 		return
 	}
-	reportWithFilterEdits(ctx, filterCall, messageIDZeroIndex, "find", func() []rule.RuleFix {
+	reportWithFilterEdits(ctx, filterCall, messageIDZeroIndex, "find", nil, func() []rule.RuleFix {
 		if unicornutil.IsReferenceContext(accessNode) || hasCommentAfterFilterCall(ctx, filterCall.Call, accessNode) {
 			return nil
 		}
@@ -273,7 +277,7 @@ func checkFilterSliceLastTail(ctx rule.RuleContext, sliceCall, filterCall unicor
 		if !isIndexedCollectionFilterReceiver(ctx, filterCall) {
 			return
 		}
-		reportWithFilterEdits(ctx, filterCall, messageIDSliceMinusOne, "findLast", func() []rule.RuleFix {
+		reportWithFilterEdits(ctx, filterCall, messageIDSliceMinusOne, "findLast", nil, func() []rule.RuleFix {
 			if unicornutil.IsReferenceContext(tailParent) || hasCommentAfterFilterCall(ctx, filterCall.Call, tailParent) {
 				return nil
 			}
@@ -333,7 +337,7 @@ func checkFilterVariableDeclaration(ctx rule.RuleContext, varDeclNode *ast.Node,
 		if !ok || !isIndexedCollectionFilterReceiver(ctx, filterCall) {
 			return
 		}
-		reportWithFilterEdits(ctx, filterCall, messageIDDestructuringDeclaration, "find", func() []rule.RuleFix {
+		reportWithFilterEdits(ctx, filterCall, messageIDDestructuringDeclaration, "find", nil, func() []rule.RuleFix {
 			destructuringFixes, ok := buildVarDeclDestructuringFixes(ctx, varDeclNode, name, bindingElem, true)
 			if !ok {
 				return nil
@@ -390,8 +394,18 @@ func checkFilterResultVariable(ctx rule.RuleContext, varDecl *ast.Node, filterCa
 	}
 
 	declContainer := variableScopeContainer(varDecl)
+	if hasWithBetween(varDecl, declContainer) {
+		return
+	}
+	if declContainer != nil && utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "eval") && hasDirectEval(declContainer) {
+		return
+	}
+	isHoistedVar := varDecl.Parent != nil && varDecl.Parent.Flags&ast.NodeFlagsBlockScoped == 0
 	for _, ref := range refs {
 		if hasWithBetween(ref, declContainer) {
+			return
+		}
+		if isHoistedVar && !varDeclDominatesRef(varDecl, ref) {
 			return
 		}
 		if accessingZeroIndexParent(ctx.SourceFile, ref) == nil && destructuringFirstElementParent(ref) == nil {
@@ -404,7 +418,7 @@ func checkFilterResultVariable(ctx rule.RuleContext, varDecl *ast.Node, filterCa
 		return
 	}
 
-	reportWithFilterEdits(ctx, filterCall, messageIDVariable, "find", func() []rule.RuleFix {
+	reportWithFilterEdits(ctx, filterCall, messageIDVariable, "find", nil, func() []rule.RuleFix {
 		return buildVariableFixes(ctx, varDecl, filterCall, refs)
 	})
 }
@@ -428,7 +442,10 @@ func checkFilterDestructuringAssignment(ctx rule.RuleContext, assignNode *ast.No
 	if !isIndexedCollectionFilterReceiver(ctx, filterCall) {
 		return
 	}
-	reportWithFilterEdits(ctx, filterCall, messageIDDestructuringAssignment, "find", func() []rule.RuleFix {
+	canAutofix := func() bool {
+		return !hasDestructuringMemberTargetSideEffect(ctx, elem)
+	}
+	reportWithFilterEdits(ctx, filterCall, messageIDDestructuringAssignment, "find", canAutofix, func() []rule.RuleFix {
 		destructuringFixes, ok := buildAssignmentDestructuringFixes(ctx, assignNode, bin.Left, elem, true)
 		if !ok {
 			return nil
@@ -626,9 +643,49 @@ func variableScopeContainer(varDecl *ast.Node) *ast.Node {
 	return nil
 }
 
-func hasWithBetween(ref, stopAt *ast.Node) bool {
-	for current := ref.Parent; current != nil && current != stopAt; current = current.Parent {
-		if current.Kind == ast.KindWithStatement {
+func hasWithBetween(node, stopAt *ast.Node) bool {
+	prev := node
+	for current := node.Parent; current != nil && current != stopAt; current = current.Parent {
+		if current.Kind == ast.KindWithStatement && current.AsWithStatement().Statement == prev {
+			return true
+		}
+		prev = current
+	}
+	return false
+}
+
+func hasDirectEval(node *ast.Node) bool {
+	if node == nil {
+		return false
+	}
+	return unicornutil.IsDirectEvalCall(node) || node.ForEachChild(hasDirectEval)
+}
+
+// varDeclDominatesRef reports whether a hoisted `var` declaration is guaranteed
+// to have executed its initializer before ref (same or enclosing statement list
+// / `for` header, and appearing earlier in source order).
+func varDeclDominatesRef(varDecl, ref *ast.Node) bool {
+	if ref.Pos() < varDecl.End() {
+		return false
+	}
+	declList := varDecl.Parent
+	if declList == nil || declList.Parent == nil {
+		return false
+	}
+	var scopeNode *ast.Node
+	switch declList.Parent.Kind {
+	case ast.KindVariableStatement:
+		scopeNode = declList.Parent.Parent
+	case ast.KindForStatement:
+		scopeNode = declList.Parent
+	default:
+		return false
+	}
+	if scopeNode == nil {
+		return false
+	}
+	for current := ref.Parent; current != nil; current = current.Parent {
+		if current == scopeNode {
 			return true
 		}
 	}

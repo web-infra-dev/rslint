@@ -181,6 +181,11 @@ func classifyHeritage(ctx rule.RuleContext, t *checker.Type, options TypeClassif
 	if symbol == nil || symbol.Flags()&options.HeritageSymbolFlags == 0 {
 		return TypeUnknown
 	}
+	// When class heritage is disabled, a symbol merged between a class and an
+	// interface still represents a class instance and must not widen via base types.
+	if options.HeritageSymbolFlags&ast.SymbolFlagsClass == 0 && symbol.Flags()&ast.SymbolFlagsClass != 0 {
+		return TypeUnknown
+	}
 	// Constructors have the class symbol too, but do not inherit its instance
 	// methods. Only resolve declared heritage for instances and type references.
 	if checker.Type_objectFlags(t)&(checker.ObjectFlagsClassOrInterface|checker.ObjectFlagsReference) == 0 {
