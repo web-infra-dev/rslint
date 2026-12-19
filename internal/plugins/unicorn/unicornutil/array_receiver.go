@@ -350,6 +350,16 @@ func classifyArrayReceiverInner(
 			if state.options.CheckArrayProducers && classifyArrays && NodeMatchesPath(call.Object, "Object") {
 				return arrayClassTarget
 			}
+		case "freeze", "seal", "preventExtensions":
+			if args := call.Call.Arguments(); len(args) == 1 && !ast.IsSpreadElement(args[0]) {
+				object := utils.ESTreeRuntimeExpression(call.Object)
+				if object != nil && ast.IsIdentifier(object) && object.AsIdentifier().Text == "Object" &&
+					isUnshadowedGlobal(ctx, object) {
+					if class := classifyArrayReceiverInner(ctx, args[0], targetNames, nonTargetNames, state); class != arrayClassUnknown {
+						return class
+					}
+				}
+			}
 		case "copyWithin", "fill", "reverse", "sort", "toReversed", "toSorted", "toSpliced", "with":
 			if state.options.CheckArrayProducers && targetNames == arrayTargets &&
 				classifyArrayReceiverInner(ctx, call.Object, targetNames, nonTargetNames, state) == arrayClassTarget {
