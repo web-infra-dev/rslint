@@ -333,32 +333,72 @@ func isRegExpOnlyUsedInCondition(ctx rule.RuleContext, regexpSym *ast.Symbol, co
 	return true
 }
 
-type directEvalScopeKey struct{ block *ast.Node }
+type directEvalScopeKey struct {
+	block               *ast.Node
+	includeNestedScopes bool
+}
 
 func hasDirectEvalInScope(ctx rule.RuleContext, loopParent *ast.Node) bool {
 	if loopParent == nil || !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "eval") {
 		return false
 	}
-	block := loopParent
-	if ast.IsCaseClause(block) || ast.IsDefaultClause(block) {
-		block = block.Parent
+	// Any direct eval inside the loop's own block (including nested closures)
+	// can read or mutate `match` or `regexp`.
+	if rule.CachedByFile(ctx, directEvalScopeKey{block: loopParent, includeNestedScopes: true}, func() bool {
+		return hasDirectEvalInSubtree(loopParent, true)
+	}) {
+		return true
 	}
-	return rule.CachedByFile(ctx, directEvalScopeKey{block}, func() bool {
-		return hasDirectEvalInSubtree(block)
-	})
+	// Direct eval in an enclosing variable-environment scope (including sibling
+	// blocks within that scope) can inject a `var` binding shadowing outer
+	// constants or globals in sloppy mode.
+	for current := loopParent; current != nil; current = current.Parent {
+		if !isVariableScopeContainer(current) {
+			continue
+		}
+		if rule.CachedByFile(ctx, directEvalScopeKey{block: current, includeNestedScopes: false}, func() bool {
+			return hasDirectEvalInSubtree(current, false)
+		}) {
+			return true
+		}
+	}
+	return false
 }
 
-func hasDirectEvalInSubtree(node *ast.Node) bool {
+func isVariableScopeContainer(node *ast.Node) bool {
 	if node == nil {
 		return false
 	}
-	if node.Kind == ast.KindExpressionWithTypeArguments {
-		return !ast.IsPartOfTypeNode(node) && hasDirectEvalInSubtree(node.Expression())
+	switch node.Kind {
+	case ast.KindSourceFile, ast.KindModuleBlock, ast.KindClassStaticBlockDeclaration:
+		return true
+	case ast.KindBlock:
+		return node.Parent != nil && ast.IsFunctionLike(node.Parent)
 	}
-	if ast.IsTypeNode(node) {
-		return false
+	return false
+}
+
+func hasDirectEvalInSubtree(root *ast.Node, includeNestedScopes bool) bool {
+	var visit func(*ast.Node) bool
+	visit = func(node *ast.Node) bool {
+		if node == nil {
+			return false
+		}
+		if node.Kind == ast.KindExpressionWithTypeArguments {
+			return !ast.IsPartOfTypeNode(node) && visit(node.Expression())
+		}
+		if ast.IsTypeNode(node) {
+			return false
+		}
+		if unicornutil.IsDirectEvalCall(node) {
+			return true
+		}
+		if !includeNestedScopes && node != root && (ast.IsFunctionLike(node) || node.Kind == ast.KindClassStaticBlockDeclaration || node.Kind == ast.KindModuleBlock) {
+			return false
+		}
+		return node.ForEachChild(visit)
 	}
-	return unicornutil.IsDirectEvalCall(node) || node.ForEachChild(hasDirectEvalInSubtree)
+	return visit(root)
 }
 
 func isMatchVariableSafe(ctx rule.RuleContext, matchSym *ast.Symbol, whileNode, body *ast.Node) bool {

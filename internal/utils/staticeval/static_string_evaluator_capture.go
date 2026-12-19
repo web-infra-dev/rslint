@@ -6,15 +6,15 @@ import (
 )
 
 type staticReferenceTransfer struct {
-	value, site *ast.Node
-	copied      bool
-	binding     bool
-	nested      bool
+	value, site, target *ast.Node
+	copied              bool
+	binding             bool
+	nested              bool
 }
 
 type staticVisitedKey struct {
-	symbol  *ast.Symbol
-	binding *ast.Node
+	symbol *ast.Symbol
+	point  *ast.Node
 }
 
 type staticEscapeFacts struct {
@@ -148,7 +148,19 @@ func forOfExpressionForDeclaration(decl *ast.Node) *ast.Node {
 	return forOf.Expression
 }
 
+func enclosingBindingRoot(binding *ast.Node) *ast.Node {
+	for node := binding; node != nil; node = node.Parent {
+		if node.Kind == ast.KindVariableDeclaration || node.Kind == ast.KindParameter {
+			return node
+		}
+	}
+	return nil
+}
+
 func evaluatedBy(site, point *ast.Node) bool {
+	if site == point || ast.IsNodeDescendantOf(point, site) {
+		return false
+	}
 	before := site.End() <= point.End()
 	left, right := site, point
 	if !before {
@@ -244,24 +256,28 @@ func (e *StaticStringEvaluator) useReferenceFacts(source *StaticStringEvaluator)
 	e.arrayPrototypeMutated = source.arrayPrototypeMutated
 	e.stringPrototypeMutated = source.stringPrototypeMutated
 	e.objectPrototypeMutated = source.objectPrototypeMutated
+	e.regExpPrototypeMutated = source.regExpPrototypeMutated
+	e.objectConstructorMutated = source.objectConstructorMutated
+	e.globalObjectMutated = source.globalObjectMutated
 	e.referenceFlagsComputed = true
 }
 
 func (e *StaticStringEvaluator) recordBindingTransfer(target, value, site *ast.Node, nested, copied bool) {
-	e.recordSymbolBindingTransfer(e.referenceSymbol(utils.SkipAssertionsAndParens(target)), value, site, nested, copied)
+	unwrapped := utils.SkipAssertionsAndParens(target)
+	e.recordSymbolBindingTransfer(e.referenceSymbol(unwrapped), unwrapped, value, site, nested, copied)
 }
 
-func (e *StaticStringEvaluator) recordSymbolBindingTransfer(symbol *ast.Symbol, value, site *ast.Node, nested, copied bool) {
+func (e *StaticStringEvaluator) recordSymbolBindingTransfer(symbol *ast.Symbol, target, value, site *ast.Node, nested, copied bool) {
 	if symbol == nil {
 		return
 	}
 	if e.storedReferences == nil {
 		e.storedReferences = make(map[*ast.Symbol][]staticReferenceTransfer)
 	}
-	e.storedReferences[symbol] = append(e.storedReferences[symbol], staticReferenceTransfer{value: value, site: site, binding: true, nested: nested, copied: copied})
+	e.storedReferences[symbol] = append(e.storedReferences[symbol], staticReferenceTransfer{value: value, site: site, target: target, binding: true, nested: nested, copied: copied})
 }
 
-func (e *StaticStringEvaluator) recordDestructuringTargets(target, source, site *ast.Node, nested, copied bool) {
+func (e *StaticStringEvaluator) recordDestructuringTargets(target, source, site *ast.Node, nested, copied bool, store func(target, value, site *ast.Node, copied bool)) {
 	target = utils.SkipAssertionsAndParens(target)
 	if target == nil {
 		return
@@ -270,11 +286,11 @@ func (e *StaticStringEvaluator) recordDestructuringTargets(target, source, site 
 	case ast.KindIdentifier:
 		e.recordBindingTransfer(target, source, site, nested, copied)
 	case ast.KindPropertyAccessExpression, ast.KindElementAccessExpression:
-		e.recordStoredReferences(utils.AccessExpressionObject(target), source, site, copied)
+		store(utils.AccessExpressionObject(target), source, site, copied)
 	case ast.KindBinaryExpression:
 		binary := target.AsBinaryExpression()
 		if binary != nil && binary.OperatorToken.Kind == ast.KindEqualsToken {
-			e.recordDestructuringTargets(binary.Left, source, site, nested, copied)
+			e.recordDestructuringTargets(binary.Left, source, site, nested, copied, store)
 		}
 	case ast.KindShorthandPropertyAssignment:
 		shorthand := target.AsShorthandPropertyAssignment()
@@ -286,35 +302,25 @@ func (e *StaticStringEvaluator) recordDestructuringTargets(target, source, site 
 		}
 	case ast.KindPropertyAssignment:
 		if pa := target.AsPropertyAssignment(); pa != nil {
-			e.recordDestructuringTargets(pa.Initializer, source, site, true, copied)
+			e.recordDestructuringTargets(pa.Initializer, source, site, true, copied, store)
 		}
 	case ast.KindArrayLiteralExpression:
 		for _, elem := range target.AsArrayLiteralExpression().Elements.Nodes {
 			if elem.Kind == ast.KindSpreadElement {
-				e.recordDestructuringTargets(elem.Expression(), source, site, true, true)
+				e.recordDestructuringTargets(elem.Expression(), source, site, true, true, store)
 			} else {
-				e.recordDestructuringTargets(elem, source, site, true, copied)
+				e.recordDestructuringTargets(elem, source, site, true, copied, store)
 			}
 		}
 	case ast.KindObjectLiteralExpression:
 		for _, prop := range target.AsObjectLiteralExpression().Properties.Nodes {
 			if prop.Kind == ast.KindSpreadAssignment {
-				e.recordDestructuringTargets(prop.Expression(), source, site, true, true)
+				e.recordDestructuringTargets(prop.Expression(), source, site, true, true, store)
 			} else {
-				e.recordDestructuringTargets(prop, source, site, true, copied)
+				e.recordDestructuringTargets(prop, source, site, true, copied, store)
 			}
 		}
 	}
-}
-
-func statementContainer(node *ast.Node) *ast.Node {
-	for node != nil && node.Parent != nil {
-		if node.Parent.Kind == ast.KindBlock || node.Parent.Kind == ast.KindSourceFile {
-			return node.Parent
-		}
-		node = node.Parent
-	}
-	return nil
 }
 
 // A straight-line reassignment replaces the old binding at later reads.
@@ -331,16 +337,24 @@ func (e *StaticStringEvaluator) latestBindingAt(symbol *ast.Symbol, point *ast.N
 		return nil
 	}
 	root := executionRoot(point)
-	container := statementContainer(point)
 	var latest *ast.Node
 	for _, transfer := range e.storedReferences[symbol] {
 		node := transfer.site
-		// Only a straight-line overwrite that definitely runs before point
-		// kills earlier bindings. Transfers reachable only from a previous
-		// loop iteration remain possible origins, never definite overwrites.
-		if transfer.binding && executionRoot(node) == root && node != point && !ast.IsNodeDescendantOf(node, point) && evaluatedBy(node, point) &&
-			node.Kind == ast.KindBinaryExpression && node.AsBinaryExpression().OperatorToken.Kind == ast.KindEqualsToken &&
-			node.Parent.Kind == ast.KindExpressionStatement && node.Parent.Parent == container &&
+		// Only a straight-line overwrite in an enclosing block that definitely
+		// runs before point kills earlier bindings. Transfers inside `with` or
+		// reachable only from a previous loop iteration remain possible origins.
+		if !transfer.binding || node == nil || node.Flags&ast.NodeFlagsInWithStatement != 0 ||
+			executionRoot(node) != root || node == point ||
+			ast.IsNodeDescendantOf(node, point) || ast.IsNodeDescendantOf(point, node) ||
+			!evaluatedBy(node, point) {
+			continue
+		}
+		if node.Kind != ast.KindBinaryExpression || node.AsBinaryExpression().OperatorToken.Kind != ast.KindEqualsToken ||
+			node.Parent == nil || node.Parent.Kind != ast.KindExpressionStatement || node.Parent.Parent == nil {
+			continue
+		}
+		block := node.Parent.Parent
+		if (block.Kind == ast.KindBlock || block.Kind == ast.KindSourceFile) && ast.IsNodeDescendantOf(point, block) &&
 			(latest == nil || latest.End() < node.End()) {
 			latest = node
 		}
@@ -348,12 +362,16 @@ func (e *StaticStringEvaluator) latestBindingAt(symbol *ast.Symbol, point *ast.N
 	return latest
 }
 
+func killedByBinding(transfer staticReferenceTransfer, latest *ast.Node) bool {
+	return latest != nil && executionRoot(transfer.site) == executionRoot(latest) && transfer.site.End() <= latest.Pos()
+}
+
 func (e *StaticStringEvaluator) transferAvailable(transfer staticReferenceTransfer) bool {
 	return transferAvailableAt(transfer, e.escapeFacts.call)
 }
 
 func bindingReadPoint(node, site *ast.Node) *ast.Node {
-	if site != nil && ast.IsNodeDescendantOf(node, site) {
+	if site != nil && isEscapeSite(site) && ast.IsNodeDescendantOf(node, site) {
 		return site
 	}
 	return node
@@ -384,6 +402,14 @@ func transferAvailableAt(transfer staticReferenceTransfer, point *ast.Node) bool
 	root := executionRoot(point)
 	if root != executionRoot(transfer.site) {
 		return true
+	}
+	// A destructuring target assigned earlier in the same LHS pattern is visible
+	// to later defaults and computed keys within that pattern.
+	if transfer.target != nil && transfer.site != nil && ast.IsDestructuringAssignment(transfer.site) && ast.IsNodeDescendantOf(point, transfer.site) {
+		pattern, _ := destructuringParts(transfer.site)
+		if pattern != nil && ast.IsNodeDescendantOf(point, pattern) && evaluatedBy(transfer.target, point) {
+			return true
+		}
 	}
 	if isEscapeSite(point) {
 		// Operands finish evaluating before a call or setter runs.

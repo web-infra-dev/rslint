@@ -59,6 +59,13 @@ func (staticEvaluator *StaticStringEvaluator) evalRegExp(node *ast.Node, visitin
 	if node.Kind != ast.KindNewExpression || !staticEvaluator.isBuiltinIdentifier(utils.ESTreeCallCallee(node.Expression()), "RegExp") {
 		return "", "", false
 	}
+	if controlFlow && staticEvaluator.typeChecker == nil && staticEvaluator.sourceFile != nil &&
+		ast.IsGlobalSourceFile(staticEvaluator.sourceFile.AsNode()) &&
+		ast.FindAncestorKind(node, ast.KindModuleDeclaration) != nil {
+		// Without a type checker, a cross-file merged global namespace may
+		// shadow `RegExp` or `undefined` inside this namespace block.
+		return "", "", false
+	}
 	args := node.Arguments()
 	values := make([]any, len(args))
 	for index, arg := range args {

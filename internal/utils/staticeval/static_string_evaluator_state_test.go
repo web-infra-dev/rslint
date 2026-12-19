@@ -1646,6 +1646,253 @@ func TestStaticEvaluatorForOfAndRegExpConstructorSideEffects(t *testing.T) {
 			wantKnown: true,
 		},
 		{
+			name: "rightmost-operand self-reassignment preserves incoming alias",
+			code: `
+				function clear(list: string[]) { list.length = 0; }
+				const flags = ["g"];
+				let current = flags;
+				current = current;
+				clear(current);
+				const re = new RegExp("a", ` + "`${flags}`" + `);
+			`,
+			wantKnown: false,
+		},
+		{
+			name: "conditional branch after earlier read of same symbol is not dropped by visited cache",
+			code: `
+				declare const cond: boolean;
+				function clear(_a: string[], b: string[]) { b.length = 0; }
+				const flags = ["g"];
+				let current: string[] = [];
+				const saved = current;
+				if (cond) { current = flags; }
+				clear(saved, current);
+				const re = new RegExp("a", ` + "`${flags}`" + `);
+			`,
+			wantKnown: false,
+		},
+		{
+			name: "cross-execution-root reassignment is not killed by straight-line overwrite",
+			code: `
+				function clear(list: string[]) { list.length = 0; }
+				const flags = ["g"];
+				let current: string[] = [];
+				function setFlags() { current = flags; }
+				current = [];
+				setFlags();
+				clear(current);
+				const re = new RegExp("a", ` + "`${flags}`" + `);
+			`,
+			wantKnown: false,
+		},
+		{
+			name: "destructuring target is visible to later element default in same pattern",
+			code: `
+				function clear(list: string[]) { list.length = 0; }
+				const flags = ["g"];
+				let current: string[] = [];
+				let a: any;
+				[current, a = clear(current)] = [flags, undefined];
+				const re = new RegExp("a", ` + "`${flags}`" + `);
+			`,
+			wantKnown: false,
+		},
+		{
+			name: "inline reassignment in property write target propagates stored reference",
+			code: `
+				function clear(box: any) { box.flags.length = 0; }
+				const flags = ["g"];
+				const box: any = {};
+				let current: any = {};
+				((current = box), current).flags = flags;
+				clear(box);
+				const re = new RegExp("a", ` + "`${flags}`" + `);
+			`,
+			wantKnown: false,
+		},
+		{
+			name: "with statement assignment does not kill lexical binding",
+			code: `
+				function clear(list: string[]) { list.length = 0; }
+				const flags = ["g"];
+				let current = flags;
+				const obj: any = { current: null };
+				with (obj) {
+					current = [];
+					delete obj.current;
+					clear(current);
+				}
+				const re = new RegExp("a", ` + "`${flags}`" + `);
+			`,
+			wantKnown: false,
+		},
+		{
+			name: "with statement destructuring default escapes to setter",
+			code: `
+				const flags = ["g"];
+				const obj: any = { set x(v: string[]) { v.length = 0; } };
+				with (obj) {
+					for ({ x = flags } of [{}]) {}
+				}
+				const re = new RegExp("a", ` + "`${flags}`" + `);
+			`,
+			wantKnown: false,
+		},
+		{
+			name: "second direct property write after reassignment still mutates new alias",
+			code: `
+				const flags = ["g"];
+				let item: string[] = [];
+				item[0] = "";
+				item = flags;
+				item[0] = "";
+				const re = new RegExp("a", ` + "`${flags}`" + `);
+			`,
+			wantKnown: false,
+		},
+		{
+			name: "Object.assign store followed by direct nested property write invalidates source",
+			code: `
+				const flags = ["g"];
+				const box: any = {};
+				Object.assign(box, { x: flags });
+				box.x.length = 0;
+				const re = new RegExp("a", ` + "`${flags}`" + `);
+			`,
+			wantKnown: false,
+		},
+		{
+			name: "loop back-edge direct property write and stored reference propagate to source",
+			code: `
+				function clear(box: any) { if (box.x) box.x.length = 0; }
+				const flags = ["g"];
+				const box: any = {};
+				let alias: any = {};
+				for (let i = 0; i < 2; i++) {
+					alias.x = flags;
+					alias = box;
+				}
+				clear(box);
+				const re = new RegExp("a", ` + "`${flags}`" + `);
+			`,
+			wantKnown: false,
+		},
+		{
+			name: "chained nested container store propagates to inner container",
+			code: `
+				function clear(box: any) { box.x.length = 0; }
+				const flags = ["g"];
+				const box: any = {};
+				const outer: any = {};
+				outer.box = box;
+				outer.box.x = flags;
+				clear(box);
+				const re = new RegExp("a", ` + "`${flags}`" + `);
+			`,
+			wantKnown: false,
+		},
+		{
+			name: "redeclared var alias still propagates property mutation",
+			code: `
+				const flags = ["g"];
+				var alias = flags;
+				var alias: string[];
+				alias.length = 0;
+				const re = new RegExp("a", ` + "`${flags}`" + `);
+			`,
+			wantKnown: false,
+		},
+		{
+			name: "parameter default initializer propagates mutation",
+			code: `
+				function clear(list: string[]) { list.length = 0; }
+				const flags = ["g"];
+				function run(current = flags) { clear(current); }
+				run();
+				const re = new RegExp("a", ` + "`${flags}`" + `);
+			`,
+			wantKnown: false,
+		},
+		{
+			name: "rest binding element preserves enclosing destructuring default",
+			code: `
+				function clear(obj: any) { obj.a.length = 0; }
+				const flags = ["g"];
+				const [{ ...rest } = { a: flags }] = [];
+				clear(rest);
+				const re = new RegExp("a", ` + "`${flags}`" + `);
+			`,
+			wantKnown: false,
+		},
+		{
+			name: "direct property write through getter propagates to returned array",
+			code: `
+				const flags = ["g"];
+				const box = { get x() { return flags; } };
+				box.x.length = 0;
+				const re = new RegExp("a", ` + "`${flags}`" + `);
+			`,
+			wantKnown: false,
+		},
+		{
+			name: "escaped setter and builtin transfer inside callback propagate mutation",
+			code: `
+				function run(fn: any) { const out: any = {}; fn(out); out.x.length = 0; }
+				const flags = ["g"];
+				run((out: any) => { Object.assign(out, { x: flags }); });
+				const re = new RegExp("a", ` + "`${flags}`" + `);
+			`,
+			wantKnown: false,
+		},
+		{
+			name: "RegExp.prototype mutation invalidates RegExp coercion and safe constructor skip",
+			code: `
+				RegExp.prototype.toString = () => "";
+				const re = new RegExp("a", (/g/ as any) == "/g/" ? "g" : "");
+			`,
+			wantKnown: false,
+		},
+		{
+			name: "mutated globalThis.noop invalidates empty function call skip",
+			code: `
+				function noop(x: string[]) {}
+				(globalThis as any).noop = (x: string[]) => { x.length = 0; };
+				const flags = ["g"];
+				noop(flags);
+				const re = new RegExp("a", ` + "`${flags}`" + `);
+			`,
+			wantKnown: false,
+		},
+		{
+			name: "loop back-edge hijacking empty object method invalidates skip via fixed point",
+			code: `
+				function hijack(o: any) { o.noop = (r: RegExp) => r.compile("a"); }
+				const base = /a/g;
+				const obj = { noop(_r: RegExp) {} };
+				for (let i = 0; i < 2; i++) {
+					obj.noop(base);
+					hijack(obj);
+				}
+				const re = new RegExp(base);
+			`,
+			wantKnown: false,
+		},
+		{
+			name: "outer block overwrite still shields alias read inside nested if block",
+			code: `
+				declare const cond: boolean;
+				function clear(box: any) { box.x.length = 0; }
+				const flags = ["g"];
+				const box: any = {};
+				let current = flags;
+				current = [];
+				if (cond) { box.x = current; }
+				clear(box);
+				const re = new RegExp("a", ` + "`${flags}`" + `);
+			`,
+			wantKnown: true,
+		},
+		{
 			name: "for-of without mutation or escape does not taint original RegExp",
 			code: `
 				const base = /a/g;

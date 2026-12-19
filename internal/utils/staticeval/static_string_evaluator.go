@@ -28,29 +28,32 @@ type StaticStringEvaluator struct {
 	// When nil, unshadowed standard globals are assumed to be available.
 	GlobalAccess func(string) utils.GlobalAccess
 	// HasBlockFunctionCopy accounts for implicit bindings missing from the binder.
-	HasBlockFunctionCopy   func(*ast.Node, string) bool
-	typeChecker            *checker.Checker
-	sourceFile             *ast.SourceFile
-	referenceResolver      StaticReferenceResolver
-	evaluator              evaluator.Evaluator
-	primitiveConstantsOnly bool
-	requirePureEvaluation  bool
-	resolveIdentifiers     bool
-	resolving              map[*ast.Symbol]bool
-	evaluation             *staticEvaluationState
-	scratchEvaluation      staticEvaluationState
-	referenceFlagsComputed bool
-	probing                bool
-	needsReferenceScan     bool
-	referenceFlags         map[*ast.Symbol]staticReferenceFlags
-	storedReferences       map[*ast.Symbol][]staticReferenceTransfer
-	markedReferences       map[*ast.Node]staticReferenceFlags
-	trackCallEscapes       bool
-	escapeFacts            *staticEscapeFacts
-	capturePoint           *ast.Node
-	arrayPrototypeMutated  bool
-	stringPrototypeMutated bool
-	objectPrototypeMutated bool
+	HasBlockFunctionCopy     func(*ast.Node, string) bool
+	typeChecker              *checker.Checker
+	sourceFile               *ast.SourceFile
+	referenceResolver        StaticReferenceResolver
+	evaluator                evaluator.Evaluator
+	primitiveConstantsOnly   bool
+	requirePureEvaluation    bool
+	resolveIdentifiers       bool
+	resolving                map[*ast.Symbol]bool
+	evaluation               *staticEvaluationState
+	scratchEvaluation        staticEvaluationState
+	referenceFlagsComputed   bool
+	probing                  bool
+	needsReferenceScan       bool
+	referenceFlags           map[*ast.Symbol]staticReferenceFlags
+	storedReferences         map[*ast.Symbol][]staticReferenceTransfer
+	markedReferences         map[*ast.Node]staticReferenceFlags
+	trackCallEscapes         bool
+	escapeFacts              *staticEscapeFacts
+	capturePoint             *ast.Node
+	arrayPrototypeMutated    bool
+	stringPrototypeMutated   bool
+	objectPrototypeMutated   bool
+	regExpPrototypeMutated   bool
+	objectConstructorMutated bool
+	globalObjectMutated      bool
 }
 
 func NewStaticStringEvaluator(typeChecker *checker.Checker) *StaticStringEvaluator {
@@ -1147,7 +1150,7 @@ func (staticEvaluator *StaticStringEvaluator) isShadowedByExternalNamespace(expr
 		return false
 	}
 	if staticEvaluator.typeChecker == nil {
-		return true
+		return decl != nil
 	}
 	if decl != nil && staticEvaluator.referenceResolver == nil {
 		// readSymbol already resolved expr via the type checker.
@@ -1169,20 +1172,23 @@ func (e *StaticStringEvaluator) evalCoercionOperand(node *ast.Node) staticEvalRe
 		if e.primitiveConstantsOnly {
 			return staticEvalResult{}
 		}
-		if e.ensureReferenceFlags() {
-			switch result.value.(type) {
-			case *staticArrayValue:
-				if e.arrayPrototypeMutated || e.objectPrototypeMutated {
-					return staticEvalResult{}
-				}
-			case *staticObjectValue:
-				if e.objectPrototypeMutated {
-					return staticEvalResult{}
-				}
-			}
+		if e.ensureReferenceFlags() && e.hasMutatedCoercionPrototype(result.value) {
+			return staticEvalResult{}
 		}
 	}
 	return result
+}
+
+func (e *StaticStringEvaluator) hasMutatedCoercionPrototype(value any) bool {
+	switch value.(type) {
+	case *staticArrayValue:
+		return e.arrayPrototypeMutated || e.objectPrototypeMutated || e.regExpPrototypeMutated
+	case *staticObjectValue:
+		return e.objectPrototypeMutated
+	case *staticRegExpNode:
+		return e.regExpPrototypeMutated || e.objectPrototypeMutated
+	}
+	return false
 }
 
 func (staticEvaluator *StaticStringEvaluator) evalTemplateExpression(node *ast.Node, raw bool) staticEvalResult {
@@ -2093,6 +2099,9 @@ func (staticEvaluator *StaticStringEvaluator) objectPassThroughArgument(node *as
 	if !staticEvaluator.isBuiltinIdentifier(object, "Object") {
 		return nil, false
 	}
+	if staticEvaluator.ensureReferenceFlags() && staticEvaluator.objectConstructorMutated {
+		return nil, false
+	}
 
 	args := node.Arguments()
 	if len(args) == 0 || ast.IsSpreadElement(args[0]) {
@@ -2145,6 +2154,9 @@ func (staticEvaluator *StaticStringEvaluator) evalArrayJoin(node *ast.Node) (val
 	}
 	array, arrayOK := receiver.value.(*staticArrayValue)
 	if !arrayOK {
+		return "", true, false
+	}
+	if staticEvaluator.ensureReferenceFlags() && staticEvaluator.hasMutatedCoercionPrototype(array) {
 		return "", true, false
 	}
 
@@ -2201,6 +2213,9 @@ func (staticEvaluator *StaticStringEvaluator) evalStringCall(node *ast.Node) sta
 			key = "Symbol." + key
 		}
 		return staticEvalResult{value: "Symbol(" + key + ")", ok: true}
+	}
+	if !IsPrimitiveStaticValue(arguments[0]) && staticEvaluator.ensureReferenceFlags() && staticEvaluator.hasMutatedCoercionPrototype(arguments[0]) {
+		return staticEvalResult{}
 	}
 	value, ok := staticValueToString(arguments[0])
 	if !ok {
@@ -3005,6 +3020,16 @@ type staticMutationCandidate struct {
 	call, access *ast.Node
 }
 
+type staticNamedCallMutation struct {
+	call, callee *ast.Node
+	name         string
+}
+
+type staticPropertyStore struct {
+	target, value, site *ast.Node
+	copied              bool
+}
+
 func (staticEvaluator *StaticStringEvaluator) computeReferenceFlags() {
 	parentEvaluation := staticEvaluator.evaluation
 	savedScratch := staticEvaluator.scratchEvaluation
@@ -3028,8 +3053,14 @@ func (staticEvaluator *StaticStringEvaluator) computeReferenceFlags() {
 		staticEvaluator.escapeFacts.collecting = true
 		defer func() { staticEvaluator.escapeFacts.collecting = false }()
 	}
+	var directMutations []*ast.Node
+	var callMutations []staticNamedCallMutation
 	var mutationCandidates []staticMutationCandidate
+	var propertyStores []staticPropertyStore
 	var calls []*ast.Node
+	enqueueStore := func(target, value, site *ast.Node, copied bool) {
+		propertyStores = append(propertyStores, staticPropertyStore{target: target, value: value, site: site, copied: copied})
+	}
 
 	var visit func(node *ast.Node)
 	visitChildren := func(node *ast.Node, skip func(*ast.Node) bool) {
@@ -3108,13 +3139,7 @@ func (staticEvaluator *StaticStringEvaluator) computeReferenceFlags() {
 		if node.Kind == ast.KindCallExpression {
 			callee := utils.SkipAssertionsAndParens(node.Expression())
 			if name, known := utils.AccessExpressionStaticName(callee); known {
-				if staticEvaluator.escapeFacts != nil {
-					staticEvaluator.escapeFacts.call = node
-				}
-				staticEvaluator.markCallMutation(node, callee, name)
-				if staticEvaluator.escapeFacts != nil {
-					staticEvaluator.escapeFacts.call = nil
-				}
+				callMutations = append(callMutations, staticNamedCallMutation{call: node, callee: callee, name: name})
 			} else if ast.IsAccessExpression(callee) {
 				mutationCandidates = append(mutationCandidates, staticMutationCandidate{call: node, access: callee})
 			}
@@ -3122,7 +3147,7 @@ func (staticEvaluator *StaticStringEvaluator) computeReferenceFlags() {
 		if staticEvaluator.trackCallEscapes && node.Kind == ast.KindBinaryExpression {
 			assignment := node.AsBinaryExpression()
 			if ast.IsDestructuringAssignment(node) {
-				staticEvaluator.recordDestructuringTargets(assignment.Left, assignment.Right, node, true, false)
+				staticEvaluator.recordDestructuringTargets(assignment.Left, assignment.Right, node, true, false, enqueueStore)
 			} else if ast.IsIdentifier(utils.SkipAssertionsAndParens(assignment.Left)) && ast.IsAssignmentOperator(assignment.OperatorToken.Kind) {
 				staticEvaluator.recordBindingTransfer(assignment.Left, assignment.Right, node, false, false)
 			}
@@ -3134,11 +3159,11 @@ func (staticEvaluator *StaticStringEvaluator) computeReferenceFlags() {
 					for _, decl := range forOf.Initializer.AsVariableDeclarationList().Declarations.Nodes {
 						utils.CollectBindingNames(decl.Name(), func(id *ast.Node, _ string) {
 							if sym := utils.BindingNameSymbol(id); sym != nil && len(sym.Declarations()) > 1 {
-								staticEvaluator.recordSymbolBindingTransfer(sym, forOf.Expression, forOf.Expression, true, true)
+								staticEvaluator.recordSymbolBindingTransfer(sym, id, forOf.Expression, forOf.Expression, true, true)
 								nested := false
 								for binding := id.Parent; binding != nil && binding.Kind == ast.KindBindingElement; binding = binding.Parent.Parent {
 									if init := binding.AsBindingElement().Initializer; init != nil {
-										staticEvaluator.recordSymbolBindingTransfer(sym, init, init, nested, false)
+										staticEvaluator.recordSymbolBindingTransfer(sym, id, init, init, nested, false)
 									}
 									nested = true
 								}
@@ -3146,7 +3171,7 @@ func (staticEvaluator *StaticStringEvaluator) computeReferenceFlags() {
 						})
 					}
 				} else {
-					staticEvaluator.recordDestructuringTargets(forOf.Initializer, forOf.Expression, forOf.Expression, true, true)
+					staticEvaluator.recordDestructuringTargets(forOf.Initializer, forOf.Expression, forOf.Expression, true, true, enqueueStore)
 				}
 			}
 		}
@@ -3161,12 +3186,12 @@ func (staticEvaluator *StaticStringEvaluator) computeReferenceFlags() {
 				outer = outer.Parent
 			}
 			if outer.Parent != nil && (ast.IsAssignmentTarget(outer) || outer.Parent.Kind == ast.KindDeleteExpression) {
-				staticEvaluator.markReference(utils.AccessExpressionObject(node), staticReferencePropertyMutation)
+				directMutations = append(directMutations, utils.AccessExpressionObject(node))
 				if staticEvaluator.trackCallEscapes && outer.Parent.Kind == ast.KindBinaryExpression {
 					assignment := outer.Parent.AsBinaryExpression()
 					switch assignment.OperatorToken.Kind {
 					case ast.KindEqualsToken, ast.KindAmpersandAmpersandEqualsToken, ast.KindBarBarEqualsToken, ast.KindQuestionQuestionEqualsToken:
-						staticEvaluator.recordStoredReferences(utils.AccessExpressionObject(node), assignment.Right, outer.Parent, false)
+						enqueueStore(utils.AccessExpressionObject(node), assignment.Right, outer.Parent, false)
 					}
 				}
 			}
@@ -3180,40 +3205,119 @@ func (staticEvaluator *StaticStringEvaluator) computeReferenceFlags() {
 	}
 	visit(&staticEvaluator.sourceFile.Node)
 
-	for _, candidate := range mutationCandidates {
-		if methodName, ok := staticEvaluator.evalAccessExpressionKey(candidate.access); ok {
-			if staticEvaluator.escapeFacts != nil {
-				staticEvaluator.escapeFacts.call = candidate.call
-			}
-			staticEvaluator.markCallMutation(candidate.call, candidate.access, methodName)
-			if staticEvaluator.escapeFacts != nil {
-				staticEvaluator.escapeFacts.call = nil
-			}
-		}
-	}
 	// First collect all explicit writes, so a call cannot be classified using
 	// a binding whose reassignment appears later in the file.
 	staticEvaluator.evaluation = &staticEvaluationState{
 		values:                make(map[*ast.Node]staticEvalResult),
 		optionalShortCircuits: make(map[*ast.Node]bool),
 	}
-	// Collect built-in property transfers before propagating call escapes so
-	// out-of-order execution roots (such as instance field initializers run
-	// via `new C()` in a static field) expose their stored references.
-	for _, call := range calls {
-		if call.Kind == ast.KindCallExpression {
-			staticEvaluator.recordBuiltinTransfers(call)
+	// Collect stored property references and built-in transfers to a fixed point
+	// after Pass 1 has recorded all binding transfers (including loop back-edges
+	// and out-of-order execution roots such as instance fields).
+	if staticEvaluator.trackCallEscapes && (len(propertyStores) > 0 || len(calls) > 0) {
+		for range 4 {
+			before := staticEvaluator.storedReferenceCount()
+			for _, store := range propertyStores {
+				staticEvaluator.recordStoredReferences(store.target, store.value, store.site, store.copied)
+			}
+			for _, call := range calls {
+				if call.Kind == ast.KindCallExpression {
+					staticEvaluator.recordBuiltinTransfers(call)
+				}
+			}
+			if staticEvaluator.storedReferenceCount() == before {
+				break
+			}
 		}
 	}
-	for _, call := range calls {
-		staticEvaluator.escapeFacts.call = call
-		staticEvaluator.escapeFacts.visited = make(map[staticVisitedKey]staticReferenceFlags)
+	resetSite := func(call *ast.Node) {
+		if staticEvaluator.escapeFacts != nil {
+			staticEvaluator.escapeFacts.call = call
+			staticEvaluator.escapeFacts.visited = make(map[staticVisitedKey]staticReferenceFlags)
+		}
 		staticEvaluator.markedReferences = nil
-		staticEvaluator.markCallEscapes(call)
+	}
+	// Propagate direct mutations, call mutations, and call escapes with per-site
+	// visited tracking. Re-run while mutations unlock newly non-empty calls or
+	// prototype-mutated coercions (e.g. loop back-edges).
+	maxPasses := 1
+	if staticEvaluator.trackCallEscapes && len(calls) > 0 {
+		maxPasses = 4
+	}
+	for range maxPasses {
+		before := staticEvaluator.mutationStateFingerprint()
+		for _, target := range directMutations {
+			resetSite(nil)
+			staticEvaluator.markReference(target, staticReferencePropertyMutation)
+		}
+		for _, mutation := range callMutations {
+			resetSite(mutation.call)
+			staticEvaluator.markCallMutation(mutation.call, mutation.callee, mutation.name)
+		}
+		for _, candidate := range mutationCandidates {
+			if methodName, ok := staticEvaluator.evalAccessExpressionKey(candidate.access); ok {
+				resetSite(candidate.call)
+				staticEvaluator.markCallMutation(candidate.call, candidate.access, methodName)
+			}
+		}
+		for _, call := range calls {
+			resetSite(call)
+			staticEvaluator.markCallEscapes(call)
+		}
+		if staticEvaluator.mutationStateFingerprint() == before {
+			break
+		}
 	}
 	if staticEvaluator.escapeFacts != nil {
 		staticEvaluator.escapeFacts.call = nil
 	}
+}
+
+func (staticEvaluator *StaticStringEvaluator) storedReferenceCount() int {
+	total := 0
+	for _, transfers := range staticEvaluator.storedReferences {
+		total += len(transfers)
+	}
+	return total
+}
+
+func (staticEvaluator *StaticStringEvaluator) mutationStateFingerprint() uint64 {
+	var state uint64
+	for _, flags := range staticEvaluator.referenceFlags {
+		state += uint64(flags) + 1
+	}
+	if facts := staticEvaluator.escapeFacts; facts != nil {
+		state += uint64(len(facts.explicit)) << 16
+		for _, sites := range facts.sites {
+			for _, direct := range sites {
+				if direct {
+					state += 2 << 24
+				} else {
+					state += 1 << 24
+				}
+			}
+		}
+	}
+	var proto uint64
+	if staticEvaluator.arrayPrototypeMutated {
+		proto |= 1
+	}
+	if staticEvaluator.stringPrototypeMutated {
+		proto |= 2
+	}
+	if staticEvaluator.objectPrototypeMutated {
+		proto |= 4
+	}
+	if staticEvaluator.regExpPrototypeMutated {
+		proto |= 8
+	}
+	if staticEvaluator.objectConstructorMutated {
+		proto |= 16
+	}
+	if staticEvaluator.globalObjectMutated {
+		proto |= 32
+	}
+	return state ^ (proto << 48)
 }
 
 func (staticEvaluator *StaticStringEvaluator) markCallMutation(call, callee *ast.Node, name string) {
@@ -3272,13 +3376,14 @@ func (e *StaticStringEvaluator) markPrototypeMutation(node *ast.Node) {
 			return e.GlobalAccess == nil || e.GlobalAccess(global).IsDeclared()
 		})
 	}
-	array, str, obj := matches("Array"), matches("String"), matches("Object")
-	if array && !e.arrayPrototypeMutated || str && !e.stringPrototypeMutated || obj && !e.objectPrototypeMutated {
+	array, str, obj, re := matches("Array"), matches("String"), matches("Object"), matches("RegExp")
+	if array && !e.arrayPrototypeMutated || str && !e.stringPrototypeMutated || obj && !e.objectPrototypeMutated || re && !e.regExpPrototypeMutated {
 		e.invalidateMutationValues()
 	}
 	e.arrayPrototypeMutated = e.arrayPrototypeMutated || array
 	e.stringPrototypeMutated = e.stringPrototypeMutated || str
 	e.objectPrototypeMutated = e.objectPrototypeMutated || obj
+	e.regExpPrototypeMutated = e.regExpPrototypeMutated || re
 }
 
 func (staticEvaluator *StaticStringEvaluator) markReference(node *ast.Node, flag staticReferenceFlags) {
@@ -3299,16 +3404,31 @@ func (staticEvaluator *StaticStringEvaluator) markReference(node *ast.Node, flag
 		staticEvaluator.markedReferences[node] |= flag
 	}
 	for node != nil && ast.IsIdentifier(node) {
-		if flag&staticReferenceNestedMutation != 0 && flag&staticReferenceCallReceiver == 0 {
-			// Destructuring a constructor can reach its prototype without a
-			// property-access node, e.g. const {prototype: proto} = Array.
-			staticEvaluator.markPrototypeMutation(node)
+		if flag&staticReferencePropertyMutation != 0 && flag&staticReferenceCallReceiver == 0 {
+			if flag&staticReferenceNestedMutation != 0 {
+				// Destructuring a constructor can reach its prototype without a
+				// property-access node, e.g. const {prototype: proto} = Array.
+				staticEvaluator.markPrototypeMutation(node)
+			} else {
+				if staticEvaluator.isBuiltinIdentifier(node, "Object") && !staticEvaluator.objectConstructorMutated {
+					staticEvaluator.objectConstructorMutated = true
+					staticEvaluator.invalidateMutationValues()
+				}
+				switch node.Text() {
+				case "globalThis", "window", "self", "global":
+					if staticEvaluator.isBuiltinIdentifier(node, node.Text()) && !staticEvaluator.globalObjectMutated {
+						staticEvaluator.globalObjectMutated = true
+						staticEvaluator.invalidateMutationValues()
+					}
+				}
+			}
 		}
 		symbol := staticEvaluator.referenceSymbol(node)
 		if symbol == nil {
 			return
 		}
 		latestBinding := staticEvaluator.latestBindingTransfer(symbol, node)
+		var readPoint *ast.Node
 		if facts := staticEvaluator.escapeFacts; facts != nil && flag&staticReferencePropertyMutation != 0 {
 			if facts.call == nil {
 				facts.explicit[symbol] = true
@@ -3320,15 +3440,12 @@ func (staticEvaluator *StaticStringEvaluator) markReference(node *ast.Node, flag
 				direct := !ast.IsSpreadElement(parent) || parent.Parent != facts.call
 				facts.sites[symbol][facts.call] = direct || facts.sites[symbol][facts.call]
 			}
-			if facts.call != nil && flag&staticReferenceCallEscape != 0 {
-				key := staticVisitedKey{symbol: symbol, binding: latestBinding}
-				if facts.visited[key]&flag == flag {
-					return
-				}
-				facts.visited[key] |= flag
-			} else if staticEvaluator.referenceFlags[symbol]&flag == flag {
+			readPoint = bindingReadPoint(node, facts.call)
+			key := staticVisitedKey{symbol: symbol, point: readPoint}
+			if facts.visited[key]&flag == flag {
 				return
 			}
+			facts.visited[key] |= flag
 		} else if staticEvaluator.referenceFlags[symbol]&flag == flag {
 			return
 		}
@@ -3340,7 +3457,6 @@ func (staticEvaluator *StaticStringEvaluator) markReference(node *ast.Node, flag
 			staticEvaluator.invalidateMutationValues()
 		}
 		if flag&staticReferencePropertyMutation != 0 && staticEvaluator.escapeFacts != nil {
-			readPoint := bindingReadPoint(node, staticEvaluator.escapeFacts.call)
 			for _, transfer := range staticEvaluator.storedReferences[symbol] {
 				// A direct property write follows aliases of the receiver.
 				// A nested mutation (e.g. box.x.length = 0) or escaping call
@@ -3352,18 +3468,14 @@ func (staticEvaluator *StaticStringEvaluator) markReference(node *ast.Node, flag
 				if transfer.binding {
 					available = transferAvailableAt(transfer, readPoint)
 				}
-				if !available || transfer.binding && latestBinding != nil && transfer.site.End() <= latestBinding.Pos() {
+				if !available || transfer.binding && killedByBinding(transfer, latestBinding) {
 					continue
 				}
 				flags := flag &^ staticReferenceCallReceiver
 				if transfer.binding && (transfer.nested || ast.IsDestructuringAssignment(transfer.site)) {
 					flags |= staticReferenceNestedMutation
 				}
-				useCopied := transfer.copied
-				if useCopied && transfer.binding && transfer.nested && (staticEvaluator.arrayPrototypeMutated || staticEvaluator.stringPrototypeMutated) {
-					useCopied = false
-				}
-				if useCopied {
+				if transfer.copied {
 					staticEvaluator.markCopiedReferences(transfer.value, flags)
 				} else {
 					staticEvaluator.markReference(transfer.value, flags)
@@ -3373,51 +3485,75 @@ func (staticEvaluator *StaticStringEvaluator) markReference(node *ast.Node, flag
 		if latestBinding != nil && flag&staticReferenceCallEscape != 0 {
 			return
 		}
-		if flag&staticReferencePropertyMutation == 0 || len(symbol.Declarations()) != 1 {
+		if flag&staticReferencePropertyMutation == 0 || len(symbol.Declarations()) == 0 {
 			return
 		}
-		declaration := symbol.Declarations()[0]
-		if declaration.Kind == ast.KindBindingElement {
-			root := utils.EnclosingVariableDeclarationOfBindingElement(declaration)
-			if root == nil {
-				return
-			}
-			for binding := declaration; binding.Kind == ast.KindBindingElement; binding = binding.Parent.Parent {
-				element := binding.AsBindingElement()
-				// Rest creates a fresh container. Only a nested mutation can
-				// reach the references copied into it.
-				if element.DotDotDotToken != nil && flag&staticReferenceNestedMutation == 0 {
+		if len(symbol.Declarations()) == 1 {
+			declaration := symbol.Declarations()[0]
+			if declaration.Kind == ast.KindVariableDeclaration {
+				if forOfExpr := forOfExpressionForDeclaration(declaration); forOfExpr != nil {
+					staticEvaluator.markCopiedReferences(forOfExpr, (flag&^staticReferenceCallReceiver)|staticReferenceNestedMutation)
 					return
 				}
-				if element.DotDotDotToken != nil && flag&staticReferenceCallEscape != 0 &&
-					staticEvaluator.hasOnlyPrimitiveChildren(root.AsVariableDeclaration().Initializer) {
-					return
+				// A local alias may still share its initializer's aggregate even when
+				// the binding has other writes. Propagate only property mutations;
+				// replacing the alias itself must not taint the original value. The
+				// already-marked check above also terminates circular alias chains.
+				node = utils.SkipAssertionsAndParens(declaration.AsVariableDeclaration().Initializer)
+				continue
+			}
+		}
+		for _, declaration := range symbol.Declarations() {
+			if declaration == nil {
+				continue
+			}
+			switch declaration.Kind {
+			case ast.KindVariableDeclaration:
+				if forOfExpr := forOfExpressionForDeclaration(declaration); forOfExpr != nil {
+					staticEvaluator.markCopiedReferences(forOfExpr, (flag&^staticReferenceCallReceiver)|staticReferenceNestedMutation)
+					continue
 				}
-				staticEvaluator.markReference(element.Initializer, flag)
-				flag |= staticReferenceNestedMutation
+				staticEvaluator.markReference(declaration.AsVariableDeclaration().Initializer, flag)
+			case ast.KindParameter:
+				staticEvaluator.markReference(declaration.AsParameterDeclaration().Initializer, flag)
+			case ast.KindBindingElement:
+				root := enclosingBindingRoot(declaration)
+				if root == nil {
+					continue
+				}
+				declFlag := flag
+				skipRoot := false
+				for binding := declaration; binding.Kind == ast.KindBindingElement; binding = binding.Parent.Parent {
+					element := binding.AsBindingElement()
+					// Rest creates a fresh container. Only a nested mutation can
+					// reach the references copied into it.
+					if element.DotDotDotToken != nil && declFlag&staticReferenceNestedMutation == 0 {
+						skipRoot = true
+						break
+					}
+					if element.DotDotDotToken != nil && binding.Parent.Parent == root && declFlag&staticReferenceCallEscape != 0 &&
+						!staticEvaluator.arrayPrototypeMutated && !staticEvaluator.stringPrototypeMutated &&
+						staticEvaluator.hasOnlyPrimitiveChildren(root.Initializer()) {
+						skipRoot = true
+					}
+					staticEvaluator.markReference(element.Initializer, declFlag)
+					declFlag |= staticReferenceNestedMutation
+				}
+				if skipRoot {
+					continue
+				}
+				if forOfExpr := forOfExpressionForDeclaration(root); forOfExpr != nil {
+					staticEvaluator.markCopiedReferences(forOfExpr, (declFlag&^staticReferenceCallReceiver)|staticReferenceNestedMutation)
+					continue
+				}
+				staticEvaluator.markReference(root.Initializer(), declFlag)
+			default:
+				if flag&staticReferenceCallEscape != 0 {
+					staticEvaluator.markReturnedReferences(declaration, flag)
+				}
 			}
-			declaration = root
 		}
-		if declaration.Kind != ast.KindVariableDeclaration {
-			if flag&staticReferenceCallEscape != 0 {
-				staticEvaluator.markReturnedReferences(declaration, flag)
-			}
-			return
-		}
-		if forOfExpr := forOfExpressionForDeclaration(declaration); forOfExpr != nil {
-			flag = (flag &^ staticReferenceCallReceiver) | staticReferenceNestedMutation
-			if !staticEvaluator.arrayPrototypeMutated && !staticEvaluator.stringPrototypeMutated {
-				staticEvaluator.markCopiedReferences(forOfExpr, flag)
-				return
-			}
-			node = utils.SkipAssertionsAndParens(forOfExpr)
-			continue
-		}
-		// A local alias may still share its initializer's aggregate even when
-		// the binding has other writes. Propagate only property mutations;
-		// replacing the alias itself must not taint the original value. The
-		// already-marked check above also terminates circular alias chains.
-		node = utils.SkipAssertionsAndParens(declaration.AsVariableDeclaration().Initializer)
+		return
 	}
 	if node == nil || flag&staticReferencePropertyMutation == 0 {
 		return
@@ -3454,7 +3590,11 @@ func (staticEvaluator *StaticStringEvaluator) markReference(node *ast.Node, flag
 					staticEvaluator.markReference(property.Name(), flag&^staticReferenceCallReceiver)
 				case ast.KindSpreadAssignment:
 					staticEvaluator.markCopiedReferences(property.Expression(), flag)
-				case ast.KindMethodDeclaration, ast.KindGetAccessor:
+				case ast.KindGetAccessor:
+					if flag&(staticReferenceCallEscape|staticReferenceNestedMutation) != 0 {
+						staticEvaluator.markReturnedReferences(property, flag)
+					}
+				case ast.KindMethodDeclaration, ast.KindSetAccessor:
 					if flag&staticReferenceCallEscape != 0 {
 						staticEvaluator.markReturnedReferences(property, flag)
 					}

@@ -379,8 +379,17 @@ func TestPreferStringMatchAllExtras(t *testing.T) {
 				Code:     "const regexp = /foo/g;\nconst string = 'foo foo';\nlet match;\nwhile ((match = regexp.exec(string)) !== null) {\n\tconsole.log(eval('regexp.lastIndex'));\n}",
 				FileName: "file.js",
 			},
+			// Direct `eval` in an enclosing function or sibling block can inject `var` bindings in sloppy mode.
 			{
-				Code:     "switch (x) {\n\tcase 1:\n\t\tconst regexp = /foo/g;\n\t\tconst string = 'foo foo';\n\t\tlet match;\n\t\twhile ((match = regexp.exec(string)) !== null) {}\n\t\tbreak;\n\tcase 2:\n\t\teval('match');\n}",
+				Code:     "const string = 'foo foo';\nfunction run() {\n\teval('var string = 123;');\n\t{\n\t\tconst regexp = /foo/g;\n\t\tlet match;\n\t\twhile ((match = regexp.exec(string)) !== null) { console.log(match); }\n\t}\n}",
+				FileName: "file.js",
+			},
+			{
+				Code:     "const string = 'foo foo';\nfunction run() {\n\t{ eval('var string = 123;'); }\n\t{\n\t\tconst regexp = /foo/g;\n\t\tlet match;\n\t\twhile ((match = regexp.exec(string)) !== null) { console.log(match); }\n\t}\n}",
+				FileName: "file.js",
+			},
+			{
+				Code:     "function run() {\n\teval('var RegExp = function() { return /foo/; };');\n\t{\n\t\tconst regexp = new RegExp('foo', 'g');\n\t\tconst string = 'foo foo';\n\t\tlet match;\n\t\twhile ((match = regexp.exec(string)) !== null) { console.log(match[0]); break; }\n\t}\n}",
 				FileName: "file.js",
 			},
 			// Mutated stored reference, thrown aggregate, destructured `for...of` target, and prototype coercion mutation.
@@ -420,6 +429,22 @@ func TestPreferStringMatchAllExtras(t *testing.T) {
 			},
 			{
 				Code:     "function clear(list) {\n\tlist.length = 0;\n}\nconst flags = ['g'];\nlet current = flags;\n[current = current] = [];\nclear(current);\nconst re = new RegExp('a', `${flags}`);\nconst text = 'a';\nlet match;\nwhile ((match = re.exec(text)) !== null) {\n\tconsole.log(match[0]);\n\tbreak;\n}",
+				FileName: "file.js",
+			},
+			{
+				Code:     "function clear(list) {\n\tlist.length = 0;\n}\nconst flags = ['g'];\nlet current = flags;\ncurrent = current;\nclear(current);\nconst re = new RegExp('a', `${flags}`);\nconst text = 'a';\nlet match;\nwhile ((match = re.exec(text)) !== null) {\n\tconsole.log(match[0]);\n\tbreak;\n}",
+				FileName: "file.js",
+			},
+			{
+				Code:     "function clear(_a, b) {\n\tb.length = 0;\n}\nconst flags = ['g'];\nlet current = [];\nconst saved = current;\nif (cond) { current = flags; }\nclear(saved, current);\nconst re = new RegExp('a', `${flags}`);\nconst text = 'a';\nlet match;\nwhile ((match = re.exec(text)) !== null) {\n\tconsole.log(match[0]);\n\tbreak;\n}",
+				FileName: "file.js",
+			},
+			{
+				Code:     "Object.prototype.valueOf = () => 1;\nconst string = /a/ + /b/;\nconst regexp = /a/g;\nlet match;\nwhile ((match = regexp.exec(string)) !== null) {\n\tconsole.log(match);\n}",
+				FileName: "file.js",
+			},
+			{
+				Code:     "Object.freeze = () => 123;\nconst string = Object.freeze('foo foo');\nconst regexp = /foo/g;\nlet match;\nwhile ((match = regexp.exec(string)) !== null) {\n\tconsole.log(match);\n}",
 				FileName: "file.js",
 			},
 		},
@@ -659,6 +684,13 @@ func TestPreferStringMatchAllExtras(t *testing.T) {
 				FileName: "file.js",
 				Output:   []string{"function clear(list) {\n\tlist.length = 0;\n}\nconst patterns = ['\\\\1(a)'];\nlet current = [];\nconst saved = current;\ncurrent = patterns;\nconst count = current.length;\ncurrent = saved;\nclear(current);\nconst re = new RegExp(`${patterns}`, 'g');\nconst text = 'a';\nfor (const match of text.matchAll(re)) {\n\tconsole.log(match[count]);\n}"},
 				Errors:   []rule_tester.InvalidTestCaseError{expectedError(14, 1, 16, 2)},
+			},
+			// Positive control: unrelated function containing direct `eval` does not suppress loop in another function.
+			{
+				Code:     "function unrelated() { eval('x'); }\nfunction run() {\n\tconst regexp = /foo/g;\n\tconst string = 'foo foo';\n\tlet match;\n\twhile ((match = regexp.exec(string)) !== null) {\n\t\tconsole.log(match);\n\t}\n}",
+				FileName: "file.js",
+				Output:   []string{"function unrelated() { eval('x'); }\nfunction run() {\n\tconst regexp = /foo/g;\n\tconst string = 'foo foo';\n\tfor (const match of string.matchAll(regexp)) {\n\t\tconsole.log(match);\n\t}\n}"},
+				Errors:   []rule_tester.InvalidTestCaseError{expectedError(6, 2, 8, 3)},
 			},
 		},
 	)
