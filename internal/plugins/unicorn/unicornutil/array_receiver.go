@@ -153,6 +153,7 @@ type arrayReceiverWalkState struct {
 	useTypeInformation bool
 	visiting           map[*ast.Symbol]bool
 	memo               map[*ast.Symbol]arrayClass
+	hitCycle           bool
 	depth              int
 	steps              int
 }
@@ -226,8 +227,17 @@ func classifyArrayReceiverInner(
 	}
 	if node.Kind == ast.KindAsExpression || node.Kind == ast.KindTypeAssertionExpression {
 		if state.useTypeInformation || state.options.ReadJSDoc && utils.IsJSDocTypeCastWrapper(node) {
-			if class := ClassifyTypeAnnotation(ctx, node.Type(), arrayTypeOptions(targetNames, nonTargetNames, state.options)); class != arrayClassUnknown {
+			typeNode := node.Type()
+			if class := ClassifyTypeAnnotation(ctx, typeNode, arrayTypeOptions(targetNames, nonTargetNames, state.options)); class != arrayClassUnknown {
 				return class
+			}
+			if !isAnyOrUnknownTypeAnnotation(typeNode) {
+				if state.useTypeInformation && ctx.TypeChecker != nil {
+					return classifyArrayType(ctx, utils.GetConstrainedTypeAtLocation(ctx.TypeChecker, node), targetNames, state.options)
+				}
+				if !isConstTypeAnnotation(typeNode) {
+					return arrayClassUnknown
+				}
 			}
 		}
 		return classifyArrayReceiverInner(ctx, node.Expression(), targetNames, nonTargetNames, state)
@@ -594,20 +604,25 @@ func classifyArrayIdentifier(
 		return arrayClassUnknown
 	}
 	if state.visiting[symbol] {
+		state.hitCycle = true
 		return arrayClassUnknown
 	}
 	declaration := symbol.Declarations()[0]
 	if declaration == nil {
 		return arrayClassUnknown
 	}
-	if !state.useTypeInformation && ast.IsVariableDeclaration(declaration) {
-		// Const initializer proofs are independent of where the binding is read.
-		// Receiver policies and target types can produce different proofs.
+	if ast.IsVariableDeclaration(declaration) {
 		if state.memo == nil {
-			key := sourceOnlyArrayReceiverCacheKey{targetNames, nonTargetNames, state.options}
-			state.memo = rule.CachedByFile(ctx, key, func() map[*ast.Symbol]arrayClass {
-				return map[*ast.Symbol]arrayClass{}
-			})
+			if !state.useTypeInformation {
+				// Const initializer proofs are independent of where the binding is read.
+				// Receiver policies and target types can produce different proofs.
+				key := sourceOnlyArrayReceiverCacheKey{targetNames, nonTargetNames, state.options}
+				state.memo = rule.CachedByFile(ctx, key, func() map[*ast.Symbol]arrayClass {
+					return map[*ast.Symbol]arrayClass{}
+				})
+			} else {
+				state.memo = map[*ast.Symbol]arrayClass{}
+			}
 		}
 		if class, ok := state.memo[symbol]; ok {
 			return class
@@ -652,9 +667,13 @@ func classifyArrayIdentifier(
 		!ast.IsIdentifier(variable.Name()) || variable.Initializer == nil {
 		return arrayClassUnknown
 	}
+	previousCycle := state.hitCycle
+	state.hitCycle = false
 	class := classifyArrayReceiverInner(ctx, variable.Initializer, targetNames, nonTargetNames, state)
+	cycled := state.hitCycle
+	state.hitCycle = previousCycle || cycled
 	// A cycle or a walk limit can make this query inconclusive.
-	if state.memo != nil && class != arrayClassUnknown {
+	if state.memo != nil && !cycled && (state.useTypeInformation || class != arrayClassUnknown) {
 		state.memo[symbol] = class
 	}
 	return class
@@ -679,10 +698,35 @@ func arrayBindingTypeAnnotation(declaration *ast.Node) *ast.Node {
 	}
 }
 
+const factoryCalleeWrappers = ast.OEKParentheses | ast.OEKNonNullAssertions | ast.OEKSatisfies
+
+func isAnyOrUnknownTypeAnnotation(node *ast.Node) bool {
+	if node == nil {
+		return false
+	}
+	node = ast.SkipTypeParentheses(node)
+	return node != nil && (node.Kind == ast.KindAnyKeyword || node.Kind == ast.KindUnknownKeyword || node.Kind == ast.KindJSDocAllType)
+}
+
+func isConstTypeAnnotation(node *ast.Node) bool {
+	if node == nil {
+		return false
+	}
+	node = ast.SkipTypeParentheses(node)
+	if node == nil || node.Kind != ast.KindTypeReference {
+		return false
+	}
+	typeName := node.AsTypeReferenceNode().TypeName
+	return typeName != nil && ast.IsIdentifier(typeName) && typeName.AsIdentifier().Text == "const"
+}
+
 // A local factory's explicit return annotation is useful even when source-only
 // linting has no checker. Resolve bindings through the existing per-file index.
 func classifyArrayFactoryReturn(ctx rule.RuleContext, callee *ast.Node, targetNames, nonTargetNames *utils.Set[string], state *arrayReceiverWalkState) arrayClass {
-	callee = utils.SkipAssertionsAndParens(callee)
+	if callee == nil {
+		return arrayClassUnknown
+	}
+	callee = ast.SkipOuterExpressions(callee, factoryCalleeWrappers)
 	if callee == nil {
 		return arrayClassUnknown
 	}
@@ -699,11 +743,17 @@ func classifyArrayFactoryReturn(ctx rule.RuleContext, callee *ast.Node, targetNa
 		declaration := symbol.Declarations()[0]
 		if ast.IsVariableDeclaration(declaration) {
 			initializer, ok := arrayReceiverStaticEvaluator(ctx).ResolveIdentifierInitializer(callee)
-			if !ok || state.options.ReadJSDoc && hasContextDependentFactoryReturn(utils.SkipAssertionsAndParens(initializer)) {
+			if ok && state.options.ReadJSDoc && hasContextDependentFactoryReturn(ast.SkipOuterExpressions(initializer, factoryCalleeWrappers)) {
+				return arrayClassUnknown
+			}
+			if !ok && (declaration.AsVariableDeclaration().Initializer != nil || slices.ContainsFunc(ctx.Refs.References(symbol), utils.IsWriteReference)) {
 				return arrayClassUnknown
 			}
 			if class := ClassifyTypeAnnotation(ctx, CallableReturnTypeAnnotation(ctx, declaration), arrayTypeOptions(targetNames, nonTargetNames, state.options)); class != arrayClassUnknown {
 				return class
+			}
+			if !ok {
+				return arrayClassUnknown
 			}
 			return classifyArrayFactoryReturn(ctx, initializer, targetNames, nonTargetNames, state)
 		}

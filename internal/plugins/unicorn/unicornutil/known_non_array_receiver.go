@@ -85,10 +85,9 @@ func isSourceOnlyFile(ctx rule.RuleContext) bool {
 // source-only `.mjs` input, the type checker would over-classify these as
 // known non-arrays and silence reports that upstream emits. The helper
 // therefore takes a source-only path that mirrors upstream's
-// `getTypeFromStaticValue` returning "unknown" for those shapes, and only
-// falls back to `IsKnownNonIndexedCollection` (and therefore the type
-// checker) for `.ts` inputs where type annotations make the classification
-// defensible.
+// `getTypeFromStaticValue` returning "unknown" for those shapes, and delegates
+// through `ShouldSkipKnownNonArrayReceiverWithOptions` /
+// `IsKnownNonIndexedCollectionWithOptions` so `.ts` inputs use the type checker.
 func ShouldSkipKnownNonArrayReceiver(ctx rule.RuleContext, node *ast.Node) bool {
 	return ShouldSkipKnownNonArrayReceiverWithOptions(ctx, node, ArrayReceiverOptions{})
 }
@@ -100,6 +99,9 @@ func ShouldSkipKnownNonArrayReceiverWithOptions(
 	node *ast.Node,
 	options ArrayReceiverOptions,
 ) bool {
+	if node == nil {
+		return false
+	}
 	directNode := node
 	if isSourceOnlyFile(ctx) {
 		// tsgo materializes a JSDoc cast in JavaScript as an assertion wrapper;
