@@ -3340,6 +3340,7 @@ func (staticEvaluator *StaticStringEvaluator) markReference(node *ast.Node, flag
 			staticEvaluator.invalidateMutationValues()
 		}
 		if flag&staticReferencePropertyMutation != 0 && staticEvaluator.escapeFacts != nil {
+			readPoint := bindingReadPoint(node, staticEvaluator.escapeFacts.call)
 			for _, transfer := range staticEvaluator.storedReferences[symbol] {
 				// A direct property write follows aliases of the receiver.
 				// A nested mutation (e.g. box.x.length = 0) or escaping call
@@ -3347,7 +3348,11 @@ func (staticEvaluator *StaticStringEvaluator) markReference(node *ast.Node, flag
 				if !transfer.binding && flag&(staticReferenceCallEscape|staticReferenceNestedMutation) == 0 {
 					continue
 				}
-				if !staticEvaluator.transferAvailable(transfer) || transfer.binding && latestBinding != nil && transfer.site.End() <= latestBinding.Pos() {
+				available := staticEvaluator.transferAvailable(transfer)
+				if transfer.binding {
+					available = transferAvailableAt(transfer, readPoint)
+				}
+				if !available || transfer.binding && latestBinding != nil && transfer.site.End() <= latestBinding.Pos() {
 					continue
 				}
 				flags := flag &^ staticReferenceCallReceiver

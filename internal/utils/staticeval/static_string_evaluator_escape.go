@@ -451,8 +451,9 @@ func (staticEvaluator *StaticStringEvaluator) recordStoredReferences(target, val
 				staticEvaluator.storedReferences = make(map[*ast.Symbol][]staticReferenceTransfer)
 			}
 			staticEvaluator.storedReferences[symbol] = append(staticEvaluator.storedReferences[symbol], staticReferenceTransfer{value: value, site: site, copied: copied})
+			readPoint := bindingReadPoint(node, site)
 			for _, transfer := range staticEvaluator.storedReferences[symbol] {
-				if transfer.binding && transferAvailableAt(transfer, site) && (latest == nil || transfer.site.End() > latest.Pos()) {
+				if transfer.binding && transferAvailableAt(transfer, readPoint) && (latest == nil || transfer.site.End() > latest.Pos()) {
 					visit(transfer.value, nested || transfer.nested || ast.IsDestructuringAssignment(transfer.site))
 				}
 			}

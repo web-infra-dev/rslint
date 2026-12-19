@@ -352,6 +352,13 @@ func (e *StaticStringEvaluator) transferAvailable(transfer staticReferenceTransf
 	return transferAvailableAt(transfer, e.escapeFacts.call)
 }
 
+func bindingReadPoint(node, site *ast.Node) *ast.Node {
+	if site != nil && ast.IsNodeDescendantOf(node, site) {
+		return site
+	}
+	return node
+}
+
 func sharesIteration(site, point, root *ast.Node) bool {
 	for parent := site.Parent; parent != nil && parent != root; parent = parent.Parent {
 		if !ast.IsIterationStatement(parent, false) || !ast.IsNodeDescendantOf(point, parent) {

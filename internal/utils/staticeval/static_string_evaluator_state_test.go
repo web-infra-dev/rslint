@@ -1588,6 +1588,64 @@ func TestStaticEvaluatorForOfAndRegExpConstructorSideEffects(t *testing.T) {
 			wantKnown: true,
 		},
 		{
+			name: "temporary reassignment after saving alias does not taint saved value",
+			code: `
+				function clear(list: string[]) { list.length = 0; }
+				const flags = ["g"];
+				let current: string[] = [];
+				const saved = current;
+				current = flags;
+				void current.length;
+				current = saved;
+				clear(current);
+				const re = new RegExp("a", ` + "`${flags}`" + `);
+			`,
+			wantKnown: true,
+		},
+		{
+			name: "reassignment after saving alias inside loop still reaches next iteration",
+			code: `
+				function clear(list: string[]) { list.length = 0; }
+				const flags = ["g"];
+				let current: string[] = [];
+				for (let i = 0; i < 2; i++) {
+					const saved = current;
+					clear(saved);
+					current = flags;
+				}
+				const re = new RegExp("a", ` + "`${flags}`" + `);
+			`,
+			wantKnown: false,
+		},
+		{
+			name: "property write after saving container alias still propagates up to call",
+			code: `
+				function clear(box: any) { box.flags.length = 0; }
+				const flags = ["g"];
+				const holder: any = {};
+				const saved = holder;
+				holder.flags = flags;
+				clear(saved);
+				const re = new RegExp("a", ` + "`${flags}`" + `);
+			`,
+			wantKnown: false,
+		},
+		{
+			name: "temporary container reassignment after saving alias does not taint Object.assign target",
+			code: `
+				function clear(box: any) { box.flags.length = 0; }
+				const flags = ["g"];
+				const box: any = {};
+				let current: any = {};
+				const saved = current;
+				current = box;
+				Object.assign(saved, { flags });
+				clear(box);
+				const re = new RegExp("a", ` + "`${flags}`" + `);
+			`,
+			wantKnown: true,
+		},
+		{
 			name: "for-of without mutation or escape does not taint original RegExp",
 			code: `
 				const base = /a/g;

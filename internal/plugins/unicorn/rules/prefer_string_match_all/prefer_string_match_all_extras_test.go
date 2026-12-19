@@ -653,6 +653,13 @@ func TestPreferStringMatchAllExtras(t *testing.T) {
 				Output:   []string{"function clear(list) {\n\tlist.length = 0;\n}\nconst patterns = ['\\\\1(a)'];\nlet current = patterns;\n[current] = [[]];\nclear(current);\nconst re = new RegExp(`${patterns}`, 'g');\nconst text = 'a';\nfor (const match of text.matchAll(re)) {\n\tconsole.log(match[0]);\n}"},
 				Errors:   []rule_tester.InvalidTestCaseError{expectedError(11, 1, 13, 2)},
 			},
+			// Positive control: temporary reassignment after saving alias does not taint the saved value.
+			{
+				Code:     "function clear(list) {\n\tlist.length = 0;\n}\nconst patterns = ['\\\\1(a)'];\nlet current = [];\nconst saved = current;\ncurrent = patterns;\nconst count = current.length;\ncurrent = saved;\nclear(current);\nconst re = new RegExp(`${patterns}`, 'g');\nconst text = 'a';\nlet match;\nwhile ((match = re.exec(text)) !== null) {\n\tconsole.log(match[count]);\n}",
+				FileName: "file.js",
+				Output:   []string{"function clear(list) {\n\tlist.length = 0;\n}\nconst patterns = ['\\\\1(a)'];\nlet current = [];\nconst saved = current;\ncurrent = patterns;\nconst count = current.length;\ncurrent = saved;\nclear(current);\nconst re = new RegExp(`${patterns}`, 'g');\nconst text = 'a';\nfor (const match of text.matchAll(re)) {\n\tconsole.log(match[count]);\n}"},
+				Errors:   []rule_tester.InvalidTestCaseError{expectedError(14, 1, 16, 2)},
+			},
 		},
 	)
 }
