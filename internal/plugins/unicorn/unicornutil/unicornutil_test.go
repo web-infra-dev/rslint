@@ -796,6 +796,8 @@ func TestIsSameComparisonOperand(t *testing.T) {
 		{"`ab`", `"cd"`, false},
 		{`a.#value`, `a["#value"]`, false},
 		{`a[key]`, `a[other]`, false},
+		{`a[0x2000000000000101]`, `a[+0x2000000000000101]`, true},
+		{`a[0x2000000000000101]`, `a[0x2000000000000000]`, false},
 		{`get()`, `get()`, false},
 	} {
 		t.Run(test.left+"/"+test.right, func(t *testing.T) {
@@ -809,5 +811,58 @@ func TestIsSameComparisonOperand(t *testing.T) {
 	}
 	if IsSameComparisonOperand(nil, nil) {
 		t.Fatal("nil operands must not match")
+	}
+}
+
+func TestShouldSkipKnownNonArrayReceiverWithOptions(t *testing.T) {
+	options := ArrayReceiverOptions{
+		CheckArrayProducers:    true,
+		CheckInterfaceHeritage: true,
+		ReadJSDoc:              true,
+	}
+	for _, test := range []struct {
+		name, code, file string
+		wantSkip         bool
+	}{
+		{"jsdoc-set", "/** @param {Set<number>} x */ function f(x) { check(x); }", "file.js", true},
+		{"jsdoc-array", "/** @param {number[]} x */ function f(x) { check(x); }", "file.js", false},
+		{"jsdoc-cast-literal", "check(/** @type {Set<number>} */ ('abc'));", "file.js", false},
+		{"object-freeze-const-object", "const obj = {}; check(Object.freeze(obj));", "file.js", true},
+		{"object-seal-const-set", "const s = new Set(); check(Object.seal(s));", "file.js", true},
+		{"object-prevent-extensions-const-array", "const arr = [1]; check(Object.preventExtensions(arr));", "file.js", false},
+		{"shadowed-object-freeze", "const Object = { freeze: x => [1] }; const obj = {}; check(Object.freeze(obj));", "file.js", false},
+		{"interface-array-heritage", "interface CustomArray extends Array<number> {} function f(x: CustomArray) { check(x); }", "file.ts", false},
+		{"interface-non-array", "interface Box { with(): void } function f(x: Box) { check(x); }", "file.ts", true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			testRule := rule.Rule{
+				Name: "test/skip-known-non-array-options",
+				Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
+					return rule.RuleListeners{
+						ast.KindCallExpression: func(node *ast.Node) {
+							if !ast.IsIdentifier(node.Expression()) || node.Expression().Text() != "check" || len(node.Arguments()) != 1 {
+								return
+							}
+							if got := ShouldSkipKnownNonArrayReceiverWithOptions(ctx, node.Arguments()[0], options); got != test.wantSkip {
+								ctx.ReportNode(node, rule.RuleMessage{Id: "mismatch", Description: "receiver skip mismatch"})
+							}
+						},
+					}
+				},
+			}
+			rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &testRule,
+				[]rule_tester.ValidTestCase{{Code: test.code, FileName: test.file}}, nil)
+		})
+	}
+
+	// Nil receiver and nil SourceFile must not panic.
+	if ShouldSkipKnownNonArrayReceiverWithOptions(rule.RuleContext{}, nil, options) {
+		t.Fatal("nil receiver should not be skipped")
+	}
+	source := parseTestJavaScript("((() => {})()).with(-1, 0);")
+	call := source.Statements.Nodes[0].AsExpressionStatement().Expression.AsCallExpression()
+	receiver := call.Expression.AsPropertyAccessExpression().Expression
+	if ShouldSkipKnownNonArrayReceiverWithOptions(rule.RuleContext{}, receiver, options) {
+		t.Fatal("IIFE receiver with nil SourceFile should not be skipped")
 	}
 }
