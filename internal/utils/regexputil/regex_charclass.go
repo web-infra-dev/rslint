@@ -4,6 +4,8 @@ package regexputil
 import (
 	"strings"
 	"unicode/utf8"
+
+	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
 )
 
 // ---------------------------------------------------------------------------
@@ -26,6 +28,41 @@ func ParseRegexFlags(flags string) RegexFlags {
 		Unicode:     strings.ContainsRune(flags, 'u'),
 		UnicodeSets: strings.ContainsRune(flags, 'v'),
 	}
+}
+
+// IsValidRegexFlags reports whether flags contains only valid ECMAScript RegExp
+// flag characters without duplicates or conflicting `u` and `v` flags.
+func IsValidRegexFlags(flags string) bool {
+	var seen uint8
+	for i := range len(flags) {
+		var bit uint8
+		switch flags[i] {
+		case 'd':
+			bit = 1 << 0
+		case 'g':
+			bit = 1 << 1
+		case 'i':
+			bit = 1 << 2
+		case 'm':
+			bit = 1 << 3
+		case 's':
+			bit = 1 << 4
+		case 'u':
+			bit = 1 << 5
+		case 'v':
+			bit = 1 << 6
+		case 'y':
+			bit = 1 << 7
+		default:
+			return false
+		}
+		if seen&bit != 0 {
+			return false
+		}
+		seen |= bit
+	}
+	const uv = (1 << 5) | (1 << 6)
+	return seen&uv != uv
 }
 
 // RegexCharElementKind classifies one element of a character class body.
@@ -276,8 +313,8 @@ func SkipPatternEscape(pattern string, i int, flags RegexFlags) (int, bool) {
 		return 2, true
 	}
 	// Generic two-byte escape (covers identity, \d, \w, ...).
-	// If the next is a multi-byte UTF-8 rune, consume its full width.
-	_, w := utf8.DecodeRuneInString(pattern[i+1:])
+	// Decode with DecodeStringRune so WTF-8 lone surrogates are consumed whole.
+	_, w := ecmascript.DecodeStringRune(pattern[i+1:])
 	if w == 0 {
 		return 2, true
 	}

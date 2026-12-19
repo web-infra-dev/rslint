@@ -330,7 +330,7 @@ func (a *analyzer) resolveFunctionConsumption(
 	}
 
 	if a.values == nil {
-		a.values = staticeval.NewStaticStringEvaluatorWithPrimitiveConstants(a.ctx.SourceFile, a.ctx.Refs)
+		a.values = staticeval.NewStaticStringEvaluatorWithPrimitiveConstants(a.ctx.TypeChecker, a.ctx.SourceFile, a.ctx.Refs)
 	}
 	safety := scopeanalysis.NewIdentifierSafety(&a.ctx, function.function)
 	graph := cfg.BuildDataflow(function.function, cfg.Hooks[flowEvent]{

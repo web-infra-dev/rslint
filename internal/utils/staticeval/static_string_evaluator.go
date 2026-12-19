@@ -103,10 +103,10 @@ func (e *StaticStringEvaluator) fresh() *StaticStringEvaluator {
 // NewStaticStringEvaluatorWithPrimitiveConstants allows local constants
 // without carrying object identity across reads. An alias can mutate an
 // object after initialization, including changing its then method.
-func NewStaticStringEvaluatorWithPrimitiveConstants(file *ast.SourceFile, refs StaticReferenceResolver) *StaticStringEvaluator {
+func NewStaticStringEvaluatorWithPrimitiveConstants(typeChecker *checker.Checker, file *ast.SourceFile, refs StaticReferenceResolver) *StaticStringEvaluator {
 	// A prototype passed to another function can acquire a getter
 	// even if the write is not made through a direct built-in call.
-	e := NewStaticStringEvaluatorWithCallEscapes(nil, file, refs)
+	e := NewStaticStringEvaluatorWithCallEscapes(typeChecker, file, refs)
 	e.primitiveConstantsOnly = true
 	return e
 }
@@ -1074,16 +1074,10 @@ func (staticEvaluator *StaticStringEvaluator) resolveIdentifierInitializerUnchec
 	}
 
 	declarationNode := symbol.Declarations()[0]
-	if declarationNode == nil || declarationNode.Kind != ast.KindVariableDeclaration {
+	if declarationNode == nil || declarationNode.Kind != ast.KindVariableDeclaration ||
+		declarationNode.Flags&ast.NodeFlagsAmbient != 0 ||
+		staticEvaluator.isShadowedByMergedContainer(expr, declarationNode, symbol) {
 		return nil, nil, false, false
-	}
-	if staticEvaluator.typeChecker == nil && staticEvaluator.sourceFile != nil && ast.IsGlobalSourceFile(staticEvaluator.sourceFile.AsNode()) {
-		// The file binder cannot see namespace members contributed by other
-		// scripts. A member can shadow an otherwise visible outer variable.
-		ns := ast.FindAncestorKind(expr, ast.KindModuleDeclaration)
-		if ns != nil && symbol.Parent() != ns.Symbol() && !ast.IsNodeDescendantOf(declarationNode, ns) {
-			return nil, nil, false, false
-		}
 	}
 
 	declaration := declarationNode.AsVariableDeclaration()
@@ -1097,6 +1091,8 @@ func (staticEvaluator *StaticStringEvaluator) resolveIdentifierInitializerUnchec
 	}
 	isConst := ast.IsVarConst(declarationList)
 	if staticEvaluator.primitiveConstantsOnly && (!isConst ||
+		isExportedNamespaceVar(declarationNode) ||
+		ast.GetSourceFileOfNode(declarationNode) != ast.GetSourceFileOfNode(expr) ||
 		declarationNode.End() > expr.Pos() || isAggregateLiteral(declaration.Initializer)) {
 		return nil, nil, false, false
 	}
@@ -1104,6 +1100,104 @@ func (staticEvaluator *StaticStringEvaluator) resolveIdentifierInitializerUnchec
 		return nil, nil, false, false
 	}
 	return declaration.Initializer, symbol, isConst, true
+}
+
+// isExportedNamespaceVar reports whether decl is an exported TypeScript
+// namespace variable, which compiles to a mutable property on the namespace
+// object even when declared with `const`.
+func isExportedNamespaceVar(decl *ast.Node) bool {
+	if decl == nil || decl.Kind != ast.KindVariableDeclaration || decl.Parent == nil {
+		return false
+	}
+	varStmt := decl.Parent.Parent
+	return varStmt != nil && varStmt.Kind == ast.KindVariableStatement &&
+		varStmt.Parent != nil && varStmt.Parent.Kind == ast.KindModuleBlock &&
+		varStmt.ModifierFlags()&ast.ModifierFlagsExport != 0
+}
+
+// isShadowedByMergedContainer reports whether expr inside a TypeScript
+// namespace or enum may be shadowed by a merged or augmented member that
+// single-file lookup cannot see. When decl == nil, expr is a global builtin
+// identifier checked against container members.
+func (staticEvaluator *StaticStringEvaluator) isShadowedByMergedContainer(expr, decl *ast.Node, symbol *ast.Symbol) bool {
+	container := findEnclosingMergedContainer(expr.Parent)
+	if container == nil {
+		return false
+	}
+	if decl != nil && (ast.IsNodeDescendantOf(decl, container) ||
+		symbol != nil && container.Symbol() != nil && symbol.Parent() == container.Symbol()) {
+		return false
+	}
+	if staticEvaluator.typeChecker != nil {
+		if decl != nil {
+			if staticEvaluator.referenceResolver == nil {
+				// readSymbol already resolved expr via the type checker.
+				return false
+			}
+			tcSym := utils.GetReferenceSymbol(expr, staticEvaluator.typeChecker)
+			return tcSym == nil || !slices.Contains(tcSym.Declarations(), decl)
+		}
+		tcSym := utils.GetReferenceSymbol(expr, staticEvaluator.typeChecker)
+		return tcSym != nil && tcSym.Parent() != nil && tcSym.Parent().Name() != ast.InternalSymbolNameGlobal
+	}
+	sf := staticEvaluator.sourceFile
+	if sf == nil {
+		sf = ast.GetSourceFileOfNode(expr)
+	}
+	name := expr.Text()
+	for cur := container; cur != nil; cur = findEnclosingMergedContainer(cur.Parent) {
+		if decl != nil && (ast.IsNodeDescendantOf(decl, cur) ||
+			symbol != nil && cur.Symbol() != nil && symbol.Parent() == cur.Symbol()) {
+			return false
+		}
+		if sym := cur.Symbol(); sym != nil && sym.Exports() != nil && sym.Exports().Get(name) != nil {
+			return true
+		}
+		if isExternallyMergeableContainer(cur, sf) {
+			return true
+		}
+	}
+	return false
+}
+
+func findEnclosingMergedContainer(node *ast.Node) *ast.Node {
+	for cur := node; cur != nil; cur = cur.Parent {
+		if cur.Kind == ast.KindModuleDeclaration || cur.Kind == ast.KindEnumDeclaration {
+			return cur
+		}
+	}
+	return nil
+}
+
+// isExternallyMergeableContainer reports whether a namespace, enum, or module
+// augmentation sits at file/namespace level where another file can merge or
+// augment members (e.g. global scripts, exported/re-exported/aliased
+// namespaces and enums, or `declare module "..."`). `declare global` itself
+// does not inject module-local shadowing over module-scope bindings.
+func isExternallyMergeableContainer(container *ast.Node, sourceFile *ast.SourceFile) bool {
+	if container == nil || sourceFile == nil || ast.IsGlobalScopeAugmentation(container) {
+		return false
+	}
+	sfNode := sourceFile.AsNode()
+	for cur := container; cur != nil; {
+		parent := cur.Parent
+		if parent == sfNode {
+			return true
+		}
+		if parent == nil {
+			return false
+		}
+		if parent.Kind == ast.KindModuleDeclaration && parent.Body() == cur {
+			cur = parent
+			continue
+		}
+		if parent.Kind == ast.KindModuleBlock && parent.Parent != nil && parent.Parent.Kind == ast.KindModuleDeclaration {
+			cur = parent.Parent
+			continue
+		}
+		return false
+	}
+	return false
 }
 
 // Coercing an object can invoke user code, including inherited methods.
@@ -2803,7 +2897,8 @@ func (staticEvaluator *StaticStringEvaluator) isBuiltinValue(node *ast.Node, nam
 func (staticEvaluator *StaticStringEvaluator) isBuiltinIdentifier(node *ast.Node, name string) bool {
 	if !isIdentifierWithText(node, name) || node.Flags&ast.NodeFlagsInWithStatement != 0 ||
 		staticEvaluator.HasBlockFunctionCopy != nil && staticEvaluator.HasBlockFunctionCopy(node, name) ||
-		staticEvaluator.GlobalAccess != nil && !staticEvaluator.GlobalAccess(name).IsDeclared() {
+		staticEvaluator.GlobalAccess != nil && !staticEvaluator.GlobalAccess(name).IsDeclared() ||
+		staticEvaluator.isShadowedByMergedContainer(node, nil, nil) {
 		return false
 	}
 	if refs, ok := staticEvaluator.referenceResolver.(interface {

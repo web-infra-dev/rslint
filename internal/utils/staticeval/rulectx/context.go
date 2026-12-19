@@ -38,7 +38,11 @@ func For(ctx rule.RuleContext) *staticeval.StaticStringEvaluator {
 // depend on a computed property key or a constructor argument.
 func ForPrimitiveConstants(ctx rule.RuleContext) *staticeval.StaticStringEvaluator {
 	return rule.CachedByFile(ctx, primitiveConstantsFileKey{}, func() *staticeval.StaticStringEvaluator {
-		evaluator := staticeval.NewStaticStringEvaluatorWithPrimitiveConstants(ctx.SourceFile, referenceResolver(ctx))
+		evaluator := staticeval.NewStaticStringEvaluatorWithPrimitiveConstants(
+			ctx.TypeChecker,
+			ctx.SourceFile,
+			referenceResolver(ctx),
+		)
 		evaluator.GlobalAccess = ctx.Globals.Access
 		evaluator.HasBlockFunctionCopy = scopeanalysis.BlockFunctions(ctx).Affects
 		return evaluator
