@@ -362,24 +362,51 @@ func (e *StaticStringEvaluator) latestBindingAt(symbol *ast.Symbol, point *ast.N
 	return latest
 }
 
-func killedByBinding(transfer staticReferenceTransfer, latest *ast.Node) bool {
-	return latest != nil && executionRoot(transfer.site) == executionRoot(latest) && transfer.site.End() <= latest.Pos()
+func killedByBinding(transfer staticReferenceTransfer, latest, readPoint *ast.Node) bool {
+	if latest == nil {
+		return false
+	}
+	root := executionRoot(latest)
+	if executionRoot(transfer.site) != root {
+		return false
+	}
+	if transfer.site.End() <= latest.Pos() {
+		return true
+	}
+	// A transfer after readPoint in the same execution root can only reach
+	// readPoint via a loop back-edge that does not re-execute `latest`.
+	if readPoint != nil && executionRoot(readPoint) == root && !evaluatedBy(transfer.site, readPoint) {
+		if transfer.target != nil && ast.IsDestructuringAssignment(transfer.site) && ast.IsNodeDescendantOf(readPoint, transfer.site) {
+			return false
+		}
+		return !sharesIterationWithout(transfer.site, readPoint, root, latest)
+	}
+	return false
 }
 
-// A straight-line overwrite kills declarations that ran before it, but not a
-// hoisted `var` declaration or `for (var ... of ...)` header that executes
-// after the overwrite and can still reach readPoint.
+// A straight-line overwrite `latest` before `readPoint` kills a declaration
+// initializer unless that declaration can execute between `latest` and
+// `readPoint` without `latest` running again (e.g. a hoisted `var` or
+// `for (var ... of ...)` header after `latest` in the same execution root).
 func declarationSkippedByBinding(declSite, latest, readPoint *ast.Node) bool {
 	if latest == nil {
 		return false
 	}
-	if declSite == nil {
+	if declSite == nil || readPoint == nil {
 		return true
 	}
-	if executionRoot(declSite) == executionRoot(latest) && declSite.End() <= latest.Pos() {
+	root := executionRoot(readPoint)
+	if executionRoot(declSite) != root {
+		// An enclosing scope's declaration cannot run between `latest` and
+		// `readPoint` in a synchronous function; only async/generator functions
+		// can suspend while the enclosing scope advances to a hoisted `var`.
+		return root == nil || !ast.IsFunctionLike(root) ||
+			ast.GetFunctionFlags(root)&(ast.FunctionFlagsAsync|ast.FunctionFlagsGenerator) == 0
+	}
+	if declSite.End() <= latest.Pos() {
 		return true
 	}
-	return !transferAvailableAt(staticReferenceTransfer{site: declSite}, readPoint)
+	return !evaluatedBy(declSite, readPoint) && !sharesIterationWithout(declSite, readPoint, root, latest)
 }
 
 func (e *StaticStringEvaluator) transferAvailable(transfer staticReferenceTransfer) bool {
@@ -394,8 +421,17 @@ func bindingReadPoint(node, site *ast.Node) *ast.Node {
 }
 
 func sharesIteration(site, point, root *ast.Node) bool {
+	return sharesIterationWithout(site, point, root, nil)
+}
+
+// sharesIterationWithout reports whether site and point share an enclosing
+// iteration statement within root that does not also contain barrier.
+func sharesIterationWithout(site, point, root, barrier *ast.Node) bool {
 	for parent := site.Parent; parent != nil && parent != root; parent = parent.Parent {
 		if !ast.IsIterationStatement(parent, false) || !ast.IsNodeDescendantOf(point, parent) {
+			continue
+		}
+		if barrier != nil && ast.IsNodeDescendantOf(barrier, parent) {
 			continue
 		}
 		if (parent.Kind == ast.KindForOfStatement || parent.Kind == ast.KindForInStatement) &&

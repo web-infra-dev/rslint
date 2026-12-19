@@ -523,7 +523,7 @@ func (staticEvaluator *StaticStringEvaluator) recordStoredReferences(target, val
 				if transfer.binding {
 					available = transferAvailableAt(transfer, readPoint)
 				}
-				if available && (!transfer.binding || !killedByBinding(transfer, latest)) {
+				if available && (!transfer.binding || !killedByBinding(transfer, latest, readPoint)) {
 					visit(transfer.value, nested || transfer.nested || ast.IsDestructuringAssignment(transfer.site))
 				}
 			}

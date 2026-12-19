@@ -3468,7 +3468,7 @@ func (staticEvaluator *StaticStringEvaluator) markReference(node *ast.Node, flag
 				if transfer.binding {
 					available = transferAvailableAt(transfer, readPoint)
 				}
-				if !available || transfer.binding && killedByBinding(transfer, latestBinding) {
+				if !available || transfer.binding && killedByBinding(transfer, latestBinding, readPoint) {
 					continue
 				}
 				flags := flag &^ staticReferenceCallReceiver

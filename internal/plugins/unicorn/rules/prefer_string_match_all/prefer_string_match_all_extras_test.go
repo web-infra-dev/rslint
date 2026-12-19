@@ -697,6 +697,19 @@ func TestPreferStringMatchAllExtras(t *testing.T) {
 				Output:   []string{"function unrelated() { eval('x'); }\nfunction run() {\n\tconst regexp = /foo/g;\n\tconst string = 'foo foo';\n\tfor (const match of string.matchAll(regexp)) {\n\t\tconsole.log(match);\n\t}\n}"},
 				Errors:   []rule_tester.InvalidTestCaseError{expectedError(6, 2, 8, 3)},
 			},
+			// Positive controls: unconditional reassignment inside a function or before every loop call shields earlier bindings.
+			{
+				Code:     "function clear(list) {\n\tlist.length = 0;\n}\nconst patterns = ['\\\\1(a)'];\nlet current = patterns;\nfunction reset() {\n\tcurrent = [];\n\tclear(current);\n}\nreset();\nconst re = new RegExp(`${patterns}`, 'g');\nconst text = 'a';\nlet match;\nwhile ((match = re.exec(text)) !== null) {\n\tconsole.log(match[0]);\n}",
+				FileName: "file.js",
+				Output:   []string{"function clear(list) {\n\tlist.length = 0;\n}\nconst patterns = ['\\\\1(a)'];\nlet current = patterns;\nfunction reset() {\n\tcurrent = [];\n\tclear(current);\n}\nreset();\nconst re = new RegExp(`${patterns}`, 'g');\nconst text = 'a';\nfor (const match of text.matchAll(re)) {\n\tconsole.log(match[0]);\n}"},
+				Errors:   []rule_tester.InvalidTestCaseError{expectedError(14, 1, 16, 2)},
+			},
+			{
+				Code:     "function clear(list) {\n\tlist.length = 0;\n}\nconst patterns = ['\\\\1(a)'];\nfor (let i = 0; i < 2; i++) {\n\tcurrent = [];\n\tclear(current);\n\tvar current = patterns;\n}\nconst re = new RegExp(`${patterns}`, 'g');\nconst text = 'a';\nlet match;\nwhile ((match = re.exec(text)) !== null) {\n\tconsole.log(match[0]);\n}",
+				FileName: "file.js",
+				Output:   []string{"function clear(list) {\n\tlist.length = 0;\n}\nconst patterns = ['\\\\1(a)'];\nfor (let i = 0; i < 2; i++) {\n\tcurrent = [];\n\tclear(current);\n\tvar current = patterns;\n}\nconst re = new RegExp(`${patterns}`, 'g');\nconst text = 'a';\nfor (const match of text.matchAll(re)) {\n\tconsole.log(match[0]);\n}"},
+				Errors:   []rule_tester.InvalidTestCaseError{expectedError(13, 1, 15, 2)},
+			},
 		},
 	)
 }

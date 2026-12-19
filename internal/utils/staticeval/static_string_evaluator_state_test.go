@@ -1970,6 +1970,81 @@ func TestStaticEvaluatorForOfAndRegExpConstructorSideEffects(t *testing.T) {
 			wantKnown: true,
 		},
 		{
+			name: "unconditional reassignment inside nested function shields outer declaration",
+			code: `
+				function clear(list: string[]) { list.length = 0; }
+				const flags = ["g"];
+				let current = flags;
+				function reset() {
+					current = [];
+					clear(current);
+				}
+				reset();
+				const re = new RegExp("a", ` + "`${flags}`" + `);
+			`,
+			wantKnown: true,
+		},
+		{
+			name: "unconditional reassignment before call inside loop shields later hoisted var in same loop",
+			code: `
+				function clear(list: string[]) { list.length = 0; }
+				const flags = ["g"];
+				for (let i = 0; i < 2; i++) {
+					current = [];
+					clear(current);
+					var current = flags;
+				}
+				const re = new RegExp("a", ` + "`${flags}`" + `);
+			`,
+			wantKnown: true,
+		},
+		{
+			name: "unconditional reassignment before call inside loop shields later assignment in same loop",
+			code: `
+				function clear(list: string[]) { list.length = 0; }
+				const flags = ["g"];
+				let current: string[] = [];
+				for (let i = 0; i < 2; i++) {
+					current = [];
+					clear(current);
+					current = flags;
+				}
+				const re = new RegExp("a", ` + "`${flags}`" + `);
+			`,
+			wantKnown: true,
+		},
+		{
+			name: "outer reassignment before loop does not shield inner loop back-edge hoisted var",
+			code: `
+				function clear(list: string[]) { list.length = 0; }
+				const flags = ["g"];
+				current = [];
+				for (let i = 0; i < 2; i++) {
+					clear(current);
+					var current = flags;
+				}
+				const re = new RegExp("a", ` + "`${flags}`" + `);
+			`,
+			wantKnown: false,
+		},
+		{
+			name: "async function suspension between overwrite and call still allows outer hoisted var",
+			code: `
+				declare const p: Promise<void>;
+				function clear(list: string[]) { list.length = 0; }
+				const flags = ["g"];
+				async function reset() {
+					current = [];
+					await p;
+					clear(current);
+				}
+				reset();
+				var current = flags;
+				const re = new RegExp("a", ` + "`${flags}`" + `);
+			`,
+			wantKnown: false,
+		},
+		{
 			name: "for-of without mutation or escape does not taint original RegExp",
 			code: `
 				const base = /a/g;
