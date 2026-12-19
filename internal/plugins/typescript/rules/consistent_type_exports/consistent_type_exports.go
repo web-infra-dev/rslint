@@ -95,7 +95,7 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 					return
 				}
 				source := program.FromContext(&ctx).GetSourceFileForResolvedModule(resolved.ResolvedFileName.AsString())
-				if source == nil {
+				if source == nil || source.IsContentMapperFailureStub() {
 					return
 				}
 				symbol := ctx.TypeChecker.GetSymbolAtLocation(source.AsNode())

@@ -4,9 +4,13 @@ import (
 	"reflect"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	"github.com/web-infra-dev/rslint/internal/linter"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/testutil/embedfs"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 	"testing"
 
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
@@ -927,5 +931,22 @@ func TestConsistentTypeExportsNodeNext(t *testing.T) {
 func TestConsistentTypeExportsCyclicAliases(t *testing.T) {
 	rule_tester.RunRuleTester(exportsFixtureRoot(t, "extras"), "tsconfig.json", t, &ConsistentTypeExportsRule, []rule_tester.ValidTestCase{
 		{Code: `export { Missing } from './cyclic-named-a';`},
+	}, nil)
+}
+
+func TestConsistentTypeExportsIgnoresContentMapperFailureStubs(t *testing.T) {
+	const dir = "/consistent-type-exports-content-mapper-stub"
+	root := embedfs.Root{
+		Dir: dir,
+		FS: hostfs.NewOverlayVFS(osvfs.FS(), map[string]string{
+			tspath.ResolvePath(dir, "node_modules/mapper/package.json"): `{"name":"mapper","typescript":{"contentMapper":{"exec":["mapper"]}}}`,
+			tspath.ResolvePath(dir, "tsconfig.json"):                    `{"compilerOptions":{"noLib":true,"module":"nodenext","moduleResolution":"nodenext"},"contentMappers":[{"package":"mapper","extensions":[".toml"]}],"include":["index.ts"]}`,
+			tspath.ResolvePath(dir, "settings.toml"):                    "title = 'hello'\n",
+			tspath.ResolvePath(dir, "index.ts"):                         "export {};\n",
+		}),
+	}
+	rule_tester.RunRuleTester(root, "tsconfig.json", t, &ConsistentTypeExportsRule, []rule_tester.ValidTestCase{
+		{FileName: "index.ts", Code: `export * from './settings.toml';`},
+		{FileName: "index.ts", Code: `export * as settings from './settings.toml';`},
 	}, nil)
 }

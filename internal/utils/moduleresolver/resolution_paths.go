@@ -47,33 +47,20 @@ func (f noSyntheticAliasFallbackFS) GetAccessibleEntries(path tspath.RootedDirec
 	return f.FS.GetAccessibleEntries(path)
 }
 
-// IsNodeModulesPathCandidate reports whether an expanded paths candidate points
-// inside a `/node_modules/` directory sequence where tsgo's shouldResolveSymlink
-// dereferences symlinks when resolving non-relative paths aliases.
-func IsNodeModulesPathCandidate(candidate string) bool {
-	trimmed := candidate
-	if len(trimmed) > tspath.GetRootLength(trimmed) {
-		trimmed = tspath.RemoveTrailingDirectorySeparator(trimmed)
-	}
-	rooted, ok := tspath.TryRootedFilePathFromAbsolute(trimmed)
-	return ok && (rooted.ContainsLowercaseDirectorySequence("/node_modules/") || strings.HasSuffix(trimmed, "/node_modules"))
-}
-
-// ResolveNodeModulesPathCandidate resolves an expanded paths candidate under
-// `/node_modules/` through a single wildcard non-relative paths alias (`*`) so
-// tsgo's shouldResolveSymlink / loadedPath dereferences symlinked packages
-// before evaluating ContentMapperFileMatcher and ProjectReferenceSources
-// without triggering tsgo's explicit-extension substitution shortcut or
-// mangling literal `*` characters in candidate.
-func ResolveNodeModulesPathCandidate(
+// NewPathAliasCandidateResolver constructs a reusable module.DefaultResolver
+// configured with a single wildcard non-relative paths alias (`*`) backed by
+// noSyntheticAliasFallbackFS. Resolving `syntheticPathAliasPrefix + candidate`
+// runs tsgo's exact paths loader without falling through to node_modules or
+// typeRoots, while preserving non-relative `shouldResolveSymlink` / `loadedPath`
+// behavior for any target landing under `/node_modules/` (directly or via
+// package.json main/types/typesVersions), avoiding tsgo's explicit-extension
+// substitution shortcut, and preserving literal `*` characters in candidate.
+func NewPathAliasCandidateResolver(
 	fsys vfs.FS,
 	currentDirectory string,
 	options *core.CompilerOptions,
 	contentMappers *module.ContentMapperResolution,
-	candidate string,
-	containingFile tspath.RootedFilePath,
-	mode core.ResolutionMode,
-) *module.ResolvedModule {
+) *module.DefaultResolver {
 	var cloned *core.CompilerOptions
 	if options != nil {
 		cloned = options.Clone()
@@ -86,11 +73,21 @@ func ResolveNodeModulesPathCandidate(
 	cloned.PathsBasePath = ""
 	cloned.RootDirs = nil
 	cloned.TraceResolution = core.TSFalse
-	resolver := module.NewResolver(module.ResolverOptions{
+	return module.NewResolver(module.ResolverOptions{
 		Host:            &nodeResolutionHost{fs: noSyntheticAliasFallbackFS{FS: fsys}, cwd: rootedDirOrRoot(currentDirectory)},
 		CompilerOptions: cloned,
 		ContentMappers:  contentMappers,
 	})
+}
+
+// ResolvePathAliasCandidate resolves an already-expanded paths candidate using
+// a resolver created by NewPathAliasCandidateResolver.
+func ResolvePathAliasCandidate(
+	resolver *module.DefaultResolver,
+	candidate string,
+	containingFile tspath.RootedFilePath,
+	mode core.ResolutionMode,
+) *module.ResolvedModule {
 	resolved, _, _ := resolver.ResolveModuleName(syntheticPathAliasPrefix+candidate, containingFile, mode, nil)
 	return resolved
 }
@@ -142,19 +139,12 @@ func (r *PathAliasResolver) HasAliasAt(sourceFile *ast.SourceFile, name string, 
 	if activeFS == nil {
 		activeFS = p.FS()
 	}
-	contentMappers := p.ContentMapperResolutionFor(redirect)
 	if r.resolver == nil {
-		// Mapped targets must not reapply paths or rootDirs. Only a successful
-		// substitution from the selected pattern establishes an alias.
-		aliasOptions := options.Clone()
-		aliasOptions.Paths = nil
-		aliasOptions.RootDirs = nil
-		aliasOptions.TraceResolution = core.TSFalse
-		r.resolver = module.NewResolver(module.ResolverOptions{
-			Host:            &nodeResolutionHost{fs: activeFS, cwd: rootedDirOrRoot(p.CurrentDirectory())},
-			CompilerOptions: aliasOptions,
-			ContentMappers:  contentMappers,
-		})
+		// Mapped targets must not reapply user paths or rootDirs. Using the
+		// wildcard synthetic alias keeps r.name non-relative so tsgo's
+		// shouldResolveSymlink / loadedPath matches tsc even when a target
+		// directory's package.json redirects into symlinked node_modules.
+		r.resolver = NewPathAliasCandidateResolver(activeFS, p.CurrentDirectory(), options, p.ContentMapperResolutionFor(redirect))
 	}
 	fileName := sourceFile.FileName()
 	if containingPath != "" {
@@ -171,13 +161,7 @@ func (r *PathAliasResolver) HasAliasAt(sourceFile *ast.SourceFile, name string, 
 	base := options.GetPathsBasePath(rootedDirOrRoot(p.CurrentDirectory()))
 	for _, target := range options.Paths.GetOrZero(pattern.Text) {
 		candidate := tspath.ResolvePath(base.AsString(), strings.Replace(target, "*", pattern.MatchedText(name), 1))
-		var resolved *module.ResolvedModule
-		if options.PreserveSymlinks != core.TSTrue && IsNodeModulesPathCandidate(candidate) {
-			resolved = ResolveNodeModulesPathCandidate(activeFS, p.CurrentDirectory(), options, contentMappers, candidate, fileName, mode)
-		} else {
-			resolved, _, _ = r.resolver.ResolveModuleName(candidate, fileName, mode, nil)
-		}
-		if resolved.IsResolved() {
+		if resolved := ResolvePathAliasCandidate(r.resolver, candidate, fileName, mode); resolved.IsResolved() {
 			return true
 		}
 	}

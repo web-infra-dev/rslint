@@ -597,8 +597,10 @@ func (r *hashImportState) eval(value hujson.Value) (string, importTargetState) {
 					return resolved, importTargetResolved
 				}
 				if r.tsPkgDir != r.pkgDir {
-					if resolved, _, ok := r.resolveTSImportValue(r.pkgDir, r.request, r.matchedKey, member.Value, false); ok {
-						return resolved, importTargetResolved
+					if bareOnly, _, hasBare := pruneNonBareImportTargets(member.Value, r.isPattern, r.subpath); hasBare {
+						if resolved, _, ok := r.resolveTSImportValue(r.pkgDir, r.request, r.matchedKey, bareOnly, false); ok {
+							return resolved, importTargetResolved
+						}
 					}
 				}
 				continue
@@ -628,6 +630,123 @@ func (r *hashImportState) eval(value hujson.Value) (string, importTargetState) {
 		return "", last
 	}
 	return "", importTargetInvalid
+}
+
+// escapesNodeModules reports whether a bare package specifier traverses above
+// its node_modules directory (e.g. "dep/../../assets/site.toml" or
+// "dep/../../../node_modules/site.toml"). When true, tsgo resolves the escaped
+// path outside the starting node_modules directory against the anchor's logical
+// path rather than dereferencing a package symlink inside node_modules.
+func escapesNodeModules(specifier string) bool {
+	normalized := tspath.NormalizeSlashes(specifier)
+	if tspath.GetRootLength(normalized) != 0 {
+		return true
+	}
+	depth := 0
+	for part := range strings.SplitSeq(normalized, "/") {
+		switch part {
+		case "", ".":
+		case "..":
+			depth--
+			if depth < 0 {
+				return true
+			}
+		default:
+			depth++
+		}
+	}
+	return depth <= 0
+}
+
+// pruneNonBareImportTargets strips relative and rooted path targets from a
+// package.json `imports` value while retaining bare package targets and
+// explicit `null` exclusions. When retrying a compiler-only condition branch
+// from the physical package directory (to find hoisted node_modules under a
+// symlinked package's real parent), relative targets must stay anchored to the
+// logical directory so they cannot bypass scoped contentMapper include patterns.
+func pruneNonBareImportTargets(value hujson.Value, isPattern bool, subpath string) (hujson.Value, bool, bool) {
+	switch v := value.Value.(type) {
+	case hujson.Literal:
+		switch v.Kind() {
+		case '"':
+			target := v.String()
+			if target == "" ||
+				(!isPattern && subpath != "" && !strings.HasSuffix(target, "/")) ||
+				strings.HasPrefix(target, "./") ||
+				strings.HasPrefix(target, "../") ||
+				strings.HasPrefix(target, "/") ||
+				strings.HasPrefix(target, `\`) ||
+				tspath.IsRootedDiskPath(target) {
+				return hujson.Value{}, false, false
+			}
+			combined := target + subpath
+			if isPattern {
+				combined = strings.ReplaceAll(target, "*", subpath)
+			}
+			if combined == "" || strings.HasPrefix(combined, "#") || tspath.IsExternalModuleNameRelative(combined) || escapesNodeModules(combined) {
+				return hujson.Value{}, false, false
+			}
+			return hujson.Value{Value: v}, true, true
+		case 'n':
+			return hujson.Value{Value: v}, true, false
+		default:
+			return hujson.Value{}, false, false
+		}
+	case *hujson.Array:
+		if len(v.Elements) == 0 {
+			return hujson.Value{}, false, false
+		}
+		kept := make([]hujson.Value, 0, len(v.Elements))
+		anyBare := false
+		for _, elem := range v.Elements {
+			pruned, keep, hasBare := pruneNonBareImportTargets(elem, isPattern, subpath)
+			if keep || hasBare {
+				kept = append(kept, pruned)
+				if hasBare {
+					anyBare = true
+				}
+			}
+		}
+		if len(kept) == 0 {
+			return hujson.Value{}, false, false
+		}
+		return hujson.Value{Value: &hujson.Array{Elements: kept}}, true, anyBare
+	case *hujson.Object:
+		// Deduplicate condition keys before pruning so a later duplicate key
+		// overwrites earlier entries (matching tsgo's OrderedMap.Set) and cannot
+		// resurrect shadowed bare targets or null exclusions.
+		effective := make([]hujson.ObjectMember, 0, len(v.Members))
+		keyIndex := make(map[string]int, len(v.Members))
+		for _, member := range v.Members {
+			name := importMemberName(member)
+			if idx, dup := keyIndex[name]; dup {
+				effective[idx].Value = member.Value
+			} else {
+				keyIndex[name] = len(effective)
+				effective = append(effective, member)
+			}
+		}
+		kept := make([]hujson.ObjectMember, 0, len(effective))
+		anyBare := false
+		for _, member := range effective {
+			pruned, keep, hasBare := pruneNonBareImportTargets(member.Value, isPattern, subpath)
+			if keep || hasBare {
+				kept = append(kept, hujson.ObjectMember{
+					Name:  hujson.Value{Value: member.Name.Value},
+					Value: pruned,
+				})
+				if hasBare {
+					anyBare = true
+				}
+			}
+		}
+		if len(kept) == 0 {
+			return hujson.Value{}, false, false
+		}
+		return hujson.Value{Value: &hujson.Object{Members: kept}}, true, anyBare
+	default:
+		return hujson.Value{}, false, false
+	}
 }
 
 func hasInvalidRelativeSegments(target string) bool {
@@ -870,7 +989,11 @@ func (r *hashImportState) resolveBareCandidate(pkgReq string) (string, importTar
 		return exactFile, importTargetResolved
 	}
 	isDeclTarget := tspath.FileExtensionIsOneOf(pkgReq, tspath.SupportedDeclarationExtensions)
-	if resolvedFile, ext, ok := r.resolveTSImportValue(r.pkgDir, "#__rslint__", "#__rslint__", hujson.Value{Value: hujson.String(pkgReq)}, true); ok && (!isDeclTarget || tspath.FileExtensionIsOneOf(resolvedFile, tspath.SupportedDeclarationExtensions)) {
+	bareAnchor := r.pkgDir
+	if r.tsPkgDir != r.pkgDir && escapesNodeModules(pkgReq) {
+		bareAnchor = r.tsPkgDir
+	}
+	if resolvedFile, ext, ok := r.resolveTSImportValue(bareAnchor, "#__rslint__", "#__rslint__", hujson.Value{Value: hujson.String(pkgReq)}, true); ok && (!isDeclTarget || tspath.FileExtensionIsOneOf(resolvedFile, tspath.SupportedDeclarationExtensions)) {
 		isArbitraryDecl := tspath.ExtensionIsTs(ext) && !tspath.ExtensionIsOneOf(ext, tspath.SupportedTSExtensionsFlat)
 		if exactFile != "" && !isArbitraryDecl {
 			return exactFile, importTargetResolved

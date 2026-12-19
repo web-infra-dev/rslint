@@ -73,17 +73,20 @@ func main() {
 func getDiagnostics(diagnostics []*ast.Diagnostic, fileMap *map[string]int32) []Diagnostics {
 	diags := []Diagnostics{}
 	for _, diag := range diagnostics {
-		// Match the UTF-16 positions used by encoded AST nodes and semantic data.
-		positionMap := diag.File().GetPositionMap()
-		diags = append(diags, Diagnostics{
+		d := Diagnostics{
 			Message:  diag.String(),
 			Category: int32(diag.Category()),
-			File:     (*fileMap)[diag.File().FileName().AsString()],
-			Loc: Location{
+		}
+		if file := diag.File(); file != nil {
+			// Match the UTF-16 positions used by encoded AST nodes and semantic data.
+			positionMap := file.GetPositionMap()
+			d.File = (*fileMap)[file.FileName().AsString()]
+			d.Loc = Location{
 				Start: int32(positionMap.UTF8ToUTF16(diag.Pos())),
 				End:   int32(positionMap.UTF8ToUTF16(diag.End())),
-			},
-		})
+			}
+		}
+		diags = append(diags, d)
 	}
 	return diags
 }

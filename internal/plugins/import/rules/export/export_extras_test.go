@@ -5,8 +5,12 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	"github.com/web-infra-dev/rslint/internal/plugins/import/rules/export"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
+	"github.com/web-infra-dev/rslint/internal/testutil/embedfs"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestExportShadowing(t *testing.T) {
@@ -462,4 +466,20 @@ export default 0;`,
 			},
 		},
 	)
+}
+
+func TestExportIgnoresContentMapperFailureStubs(t *testing.T) {
+	const dir = "/export-content-mapper-stub"
+	root := embedfs.Root{
+		Dir: dir,
+		FS: hostfs.NewOverlayVFS(osvfs.FS(), map[string]string{
+			tspath.ResolvePath(dir, "node_modules/mapper/package.json"): `{"name":"mapper","typescript":{"contentMapper":{"exec":["mapper"]}}}`,
+			tspath.ResolvePath(dir, "tsconfig.json"):                    `{"compilerOptions":{"noLib":true,"module":"nodenext","moduleResolution":"nodenext"},"contentMappers":[{"package":"mapper","extensions":[".toml"]}],"include":["index.ts"]}`,
+			tspath.ResolvePath(dir, "settings.toml"):                    "title = 'hello'\n",
+			tspath.ResolvePath(dir, "index.ts"):                         "export {};\n",
+		}),
+	}
+	rule_tester.RunRuleTester(root, "tsconfig.json", t, &export.ExportRule, []rule_tester.ValidTestCase{
+		{FileName: "index.ts", Code: `export * from './settings.toml';`},
+	}, nil)
 }
