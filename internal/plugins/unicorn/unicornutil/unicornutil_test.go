@@ -811,3 +811,41 @@ func TestIsSameComparisonOperand(t *testing.T) {
 		t.Fatal("nil operands must not match")
 	}
 }
+
+func TestShouldSkipKnownNonArrayReceiverWithOptions(t *testing.T) {
+	options := ArrayReceiverOptions{
+		CheckArrayProducers:    true,
+		CheckInterfaceHeritage: true,
+		ReadJSDoc:              true,
+	}
+	for _, test := range []struct {
+		name, code, file string
+		wantSkip         bool
+	}{
+		{"jsdoc-set", "/** @param {Set<number>} x */ function f(x) { check(x); }", "file.js", true},
+		{"jsdoc-array", "/** @param {number[]} x */ function f(x) { check(x); }", "file.js", false},
+		{"jsdoc-cast-literal", "check(/** @type {Set<number>} */ ('abc'));", "file.js", false},
+		{"interface-array-heritage", "interface CustomArray extends Array<number> {} function f(x: CustomArray) { check(x); }", "file.ts", false},
+		{"interface-non-array", "interface Box { with(): void } function f(x: Box) { check(x); }", "file.ts", true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			testRule := rule.Rule{
+				Name: "test/skip-known-non-array-options",
+				Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
+					return rule.RuleListeners{
+						ast.KindCallExpression: func(node *ast.Node) {
+							if !ast.IsIdentifier(node.Expression()) || node.Expression().Text() != "check" || len(node.Arguments()) != 1 {
+								return
+							}
+							if got := ShouldSkipKnownNonArrayReceiverWithOptions(ctx, node.Arguments()[0], options); got != test.wantSkip {
+								ctx.ReportNode(node, rule.RuleMessage{Id: "mismatch", Description: "receiver skip mismatch"})
+							}
+						},
+					}
+				},
+			}
+			rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &testRule,
+				[]rule_tester.ValidTestCase{{Code: test.code, FileName: test.file}}, nil)
+		})
+	}
+}
