@@ -1482,6 +1482,112 @@ func TestStaticEvaluatorForOfAndRegExpConstructorSideEffects(t *testing.T) {
 			wantKnown: false,
 		},
 		{
+			name: "destructuring swap preserves incoming alias read on RHS",
+			code: `
+				function clear(list: string[]) { list.length = 0; }
+				const flags = ["g"];
+				let current = flags;
+				let next: string[] = [];
+				[current, next] = [next, current];
+				clear(next);
+				const re = new RegExp("a", ` + "`${flags}`" + `);
+			`,
+			wantKnown: false,
+		},
+		{
+			name: "chained destructuring swaps preserve incoming alias",
+			code: `
+				function clear(list: string[]) { list.length = 0; }
+				const flags = ["g"];
+				let a = flags;
+				let b: string[] = [];
+				let c: string[] = [];
+				[a, b] = [b, a];
+				[b, c] = [c, b];
+				clear(c);
+				const re = new RegExp("a", ` + "`${flags}`" + `);
+			`,
+			wantKnown: false,
+		},
+		{
+			name: "saved alias before destructuring reassignment still taints original array",
+			code: `
+				function clear(list: string[]) { list.length = 0; }
+				const flags = ["g"];
+				let current = flags;
+				const saved = current;
+				[current] = [[]];
+				clear(saved);
+				const re = new RegExp("a", ` + "`${flags}`" + `);
+			`,
+			wantKnown: false,
+		},
+		{
+			name: "saved alias before plain reassignment still taints original array",
+			code: `
+				function clear(list: string[]) { list.length = 0; }
+				const flags = ["g"];
+				let current = flags;
+				const saved = current;
+				current = [];
+				clear(saved);
+				const re = new RegExp("a", ` + "`${flags}`" + `);
+			`,
+			wantKnown: false,
+		},
+		{
+			name: "self-referencing destructuring default preserves incoming alias",
+			code: `
+				function clear(list: string[]) { list.length = 0; }
+				const flags = ["g"];
+				let current = flags;
+				[current = current] = [];
+				clear(current);
+				const re = new RegExp("a", ` + "`${flags}`" + `);
+			`,
+			wantKnown: false,
+		},
+		{
+			name: "self-wrapping reassignment preserves incoming alias",
+			code: `
+				function clear(list: any) { list[0].length = 0; }
+				const flags = ["g"];
+				let current: any = flags;
+				current = [current];
+				clear(current);
+				const re = new RegExp("a", ` + "`${flags}`" + `);
+			`,
+			wantKnown: false,
+		},
+		{
+			name: "saved container alias before reassignment still propagates Object.assign store",
+			code: `
+				function clear(box: any) { box.flags.length = 0; }
+				const flags = ["g"];
+				const box: any = {};
+				let current: any = box;
+				const saved = current;
+				current = {};
+				Object.assign(saved, { flags });
+				clear(box);
+				const re = new RegExp("a", ` + "`${flags}`" + `);
+			`,
+			wantKnown: false,
+		},
+		{
+			name: "reassignment before saving alias still shields original array",
+			code: `
+				function clear(list: string[]) { list.length = 0; }
+				const flags = ["g"];
+				let current = flags;
+				current = [];
+				const saved = current;
+				clear(saved);
+				const re = new RegExp("a", ` + "`${flags}`" + `);
+			`,
+			wantKnown: true,
+		},
+		{
 			name: "for-of without mutation or escape does not taint original RegExp",
 			code: `
 				const base = /a/g;

@@ -12,6 +12,11 @@ type staticReferenceTransfer struct {
 	nested      bool
 }
 
+type staticVisitedKey struct {
+	symbol  *ast.Symbol
+	binding *ast.Node
+}
+
 type staticEscapeFacts struct {
 	call       *ast.Node
 	collecting bool
@@ -19,14 +24,14 @@ type staticEscapeFacts struct {
 	// A false entry only exposes elements through a spread. The elements
 	// may change, but the call does not receive the array itself.
 	sites       map[*ast.Symbol]map[*ast.Node]bool
-	visited     map[*ast.Symbol]staticReferenceFlags
+	visited     map[staticVisitedKey]staticReferenceFlags
 	captures    map[*ast.Symbol]staticEvalResult
 	capturing   map[*ast.Symbol]bool
 	ownCaptures map[*ast.Symbol]*staticObjectValue
 }
 
 func newStaticEscapeFacts() *staticEscapeFacts {
-	return &staticEscapeFacts{explicit: make(map[*ast.Symbol]bool), sites: make(map[*ast.Symbol]map[*ast.Node]bool), visited: make(map[*ast.Symbol]staticReferenceFlags), captures: make(map[*ast.Symbol]staticEvalResult), capturing: make(map[*ast.Symbol]bool)}
+	return &staticEscapeFacts{explicit: make(map[*ast.Symbol]bool), sites: make(map[*ast.Symbol]map[*ast.Node]bool), visited: make(map[staticVisitedKey]staticReferenceFlags), captures: make(map[*ast.Symbol]staticEvalResult), capturing: make(map[*ast.Symbol]bool)}
 }
 
 func executionRoot(node *ast.Node) *ast.Node {
@@ -312,13 +317,13 @@ func statementContainer(node *ast.Node) *ast.Node {
 	return nil
 }
 
-// A straight-line reassignment replaces the old binding. Conditional writes
-// remain possible origins, and transfers after the call cannot affect it.
-func (e *StaticStringEvaluator) latestBindingTransfer(symbol *ast.Symbol) *ast.Node {
+// A straight-line reassignment replaces the old binding at later reads.
+// Resolve at point (where the alias is actually read), not the outer call site.
+func (e *StaticStringEvaluator) latestBindingTransfer(symbol *ast.Symbol, point *ast.Node) *ast.Node {
 	if e.escapeFacts == nil || e.escapeFacts.call == nil {
 		return nil
 	}
-	return e.latestBindingAt(symbol, e.escapeFacts.call)
+	return e.latestBindingAt(symbol, point)
 }
 
 func (e *StaticStringEvaluator) latestBindingAt(symbol *ast.Symbol, point *ast.Node) *ast.Node {

@@ -3207,7 +3207,7 @@ func (staticEvaluator *StaticStringEvaluator) computeReferenceFlags() {
 	}
 	for _, call := range calls {
 		staticEvaluator.escapeFacts.call = call
-		staticEvaluator.escapeFacts.visited = make(map[*ast.Symbol]staticReferenceFlags)
+		staticEvaluator.escapeFacts.visited = make(map[staticVisitedKey]staticReferenceFlags)
 		staticEvaluator.markedReferences = nil
 		staticEvaluator.markCallEscapes(call)
 	}
@@ -3308,6 +3308,7 @@ func (staticEvaluator *StaticStringEvaluator) markReference(node *ast.Node, flag
 		if symbol == nil {
 			return
 		}
+		latestBinding := staticEvaluator.latestBindingTransfer(symbol, node)
 		if facts := staticEvaluator.escapeFacts; facts != nil && flag&staticReferencePropertyMutation != 0 {
 			if facts.call == nil {
 				facts.explicit[symbol] = true
@@ -3320,10 +3321,11 @@ func (staticEvaluator *StaticStringEvaluator) markReference(node *ast.Node, flag
 				facts.sites[symbol][facts.call] = direct || facts.sites[symbol][facts.call]
 			}
 			if facts.call != nil && flag&staticReferenceCallEscape != 0 {
-				if facts.visited[symbol]&flag == flag {
+				key := staticVisitedKey{symbol: symbol, binding: latestBinding}
+				if facts.visited[key]&flag == flag {
 					return
 				}
-				facts.visited[symbol] |= flag
+				facts.visited[key] |= flag
 			} else if staticEvaluator.referenceFlags[symbol]&flag == flag {
 				return
 			}
@@ -3337,7 +3339,6 @@ func (staticEvaluator *StaticStringEvaluator) markReference(node *ast.Node, flag
 			staticEvaluator.referenceFlags[symbol] |= flag
 			staticEvaluator.invalidateMutationValues()
 		}
-		latestBinding := staticEvaluator.latestBindingTransfer(symbol)
 		if flag&staticReferencePropertyMutation != 0 && staticEvaluator.escapeFacts != nil {
 			for _, transfer := range staticEvaluator.storedReferences[symbol] {
 				// A direct property write follows aliases of the receiver.

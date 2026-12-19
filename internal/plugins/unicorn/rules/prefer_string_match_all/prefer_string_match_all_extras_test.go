@@ -409,6 +409,19 @@ func TestPreferStringMatchAllExtras(t *testing.T) {
 				Code:     "function clear(list) {\n\tlist.length = 0;\n}\nconst flags = ['g'];\nlet current = flags;\nfor (let i = 0; i < 2; i++) {\n\tclear(current);\n\tcurrent = [];\n}\nconst re = new RegExp('a', `${flags}`);\nconst text = 'a';\nlet match;\nwhile ((match = re.exec(text)) !== null) {\n\tconsole.log(match[0]);\n\tbreak;\n}",
 				FileName: "file.js",
 			},
+			// Destructuring swaps, saved aliases before reassignment, and self-referencing defaults preserve incoming aliases.
+			{
+				Code:     "function clear(list) {\n\tlist.length = 0;\n}\nconst flags = ['g'];\nlet current = flags;\nlet next = [];\n[current, next] = [next, current];\nclear(next);\nconst re = new RegExp('a', `${flags}`);\nconst text = 'a';\nlet match;\nwhile ((match = re.exec(text)) !== null) {\n\tconsole.log(match[0]);\n\tbreak;\n}",
+				FileName: "file.js",
+			},
+			{
+				Code:     "function clear(list) {\n\tlist.length = 0;\n}\nconst flags = ['g'];\nlet current = flags;\nconst saved = current;\n[current] = [[]];\nclear(saved);\nconst re = new RegExp('a', `${flags}`);\nconst text = 'a';\nlet match;\nwhile ((match = re.exec(text)) !== null) {\n\tconsole.log(match[0]);\n\tbreak;\n}",
+				FileName: "file.js",
+			},
+			{
+				Code:     "function clear(list) {\n\tlist.length = 0;\n}\nconst flags = ['g'];\nlet current = flags;\n[current = current] = [];\nclear(current);\nconst re = new RegExp('a', `${flags}`);\nconst text = 'a';\nlet match;\nwhile ((match = re.exec(text)) !== null) {\n\tconsole.log(match[0]);\n\tbreak;\n}",
+				FileName: "file.js",
+			},
 		},
 		[]rule_tester.InvalidTestCase{
 			// `let regexp` declared in the same scope and only used in condition.

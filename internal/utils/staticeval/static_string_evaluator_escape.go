@@ -429,7 +429,7 @@ func (staticEvaluator *StaticStringEvaluator) markReturnedReferences(node *ast.N
 // Index references stored after an object's initializer, including writes made
 // through aliases. The index is built once with the other reference facts.
 func (staticEvaluator *StaticStringEvaluator) recordStoredReferences(target, value, site *ast.Node, copied bool) {
-	visited := make(map[*ast.Symbol]bool)
+	visited := make(map[staticVisitedKey]bool)
 	var visit func(*ast.Node, bool)
 	visit = func(node *ast.Node, nested bool) {
 		node = utils.SkipAssertionsAndParens(node)
@@ -438,15 +438,19 @@ func (staticEvaluator *StaticStringEvaluator) recordStoredReferences(target, val
 		}
 		if ast.IsIdentifier(node) {
 			symbol := staticEvaluator.referenceSymbol(node)
-			if symbol == nil || visited[symbol] {
+			if symbol == nil {
 				return
 			}
-			visited[symbol] = true
+			latest := staticEvaluator.latestBindingAt(symbol, node)
+			key := staticVisitedKey{symbol: symbol, binding: latest}
+			if visited[key] {
+				return
+			}
+			visited[key] = true
 			if staticEvaluator.storedReferences == nil {
 				staticEvaluator.storedReferences = make(map[*ast.Symbol][]staticReferenceTransfer)
 			}
 			staticEvaluator.storedReferences[symbol] = append(staticEvaluator.storedReferences[symbol], staticReferenceTransfer{value: value, site: site, copied: copied})
-			latest := staticEvaluator.latestBindingAt(symbol, site)
 			for _, transfer := range staticEvaluator.storedReferences[symbol] {
 				if transfer.binding && transferAvailableAt(transfer, site) && (latest == nil || transfer.site.End() > latest.Pos()) {
 					visit(transfer.value, nested || transfer.nested || ast.IsDestructuringAssignment(transfer.site))
