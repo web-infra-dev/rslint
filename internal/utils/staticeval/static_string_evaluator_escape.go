@@ -448,7 +448,7 @@ func (staticEvaluator *StaticStringEvaluator) recordStoredReferences(target, val
 			staticEvaluator.storedReferences[symbol] = append(staticEvaluator.storedReferences[symbol], staticReferenceTransfer{value: value, site: site, copied: copied})
 			latest := staticEvaluator.latestBindingAt(symbol, site)
 			for _, transfer := range staticEvaluator.storedReferences[symbol] {
-				if transfer.binding && transferAvailableAt(transfer, site) && (latest == nil || transfer.site.End() >= latest.End()) {
+				if transfer.binding && transferAvailableAt(transfer, site) && (latest == nil || transfer.site.End() > latest.Pos()) {
 					visit(transfer.value, nested || transfer.nested || ast.IsDestructuringAssignment(transfer.site))
 				}
 			}

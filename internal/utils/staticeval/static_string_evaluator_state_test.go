@@ -1456,6 +1456,32 @@ func TestStaticEvaluatorForOfAndRegExpConstructorSideEffects(t *testing.T) {
 			wantKnown: true,
 		},
 		{
+			name: "array destructuring reassignment before call shields initial alias",
+			code: `
+				function clear(list: string[]) { list.length = 0; }
+				const flags = ["g"];
+				let current = flags;
+				[current] = [[]];
+				clear(current);
+				const re = new RegExp("a", ` + "`${flags}`" + `);
+			`,
+			wantKnown: true,
+		},
+		{
+			name: "later loop array destructuring reassignment does not hide first-iteration mutation",
+			code: `
+				function clear(list: string[]) { list.length = 0; }
+				const flags = ["g"];
+				let current = flags;
+				for (let i = 0; i < 2; i++) {
+					clear(current);
+					[current] = [[]];
+				}
+				const re = new RegExp("a", ` + "`${flags}`" + `);
+			`,
+			wantKnown: false,
+		},
+		{
 			name: "for-of without mutation or escape does not taint original RegExp",
 			code: `
 				const base = /a/g;

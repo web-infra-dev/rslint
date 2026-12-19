@@ -3346,7 +3346,7 @@ func (staticEvaluator *StaticStringEvaluator) markReference(node *ast.Node, flag
 				if !transfer.binding && flag&(staticReferenceCallEscape|staticReferenceNestedMutation) == 0 {
 					continue
 				}
-				if !staticEvaluator.transferAvailable(transfer) || transfer.binding && latestBinding != nil && transfer.site.End() < latestBinding.End() {
+				if !staticEvaluator.transferAvailable(transfer) || transfer.binding && latestBinding != nil && transfer.site.End() <= latestBinding.Pos() {
 					continue
 				}
 				flags := flag &^ staticReferenceCallReceiver

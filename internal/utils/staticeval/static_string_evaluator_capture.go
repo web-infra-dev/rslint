@@ -335,7 +335,6 @@ func (e *StaticStringEvaluator) latestBindingAt(symbol *ast.Symbol, point *ast.N
 		// loop iteration remain possible origins, never definite overwrites.
 		if transfer.binding && executionRoot(node) == root && node != point && !ast.IsNodeDescendantOf(node, point) && evaluatedBy(node, point) &&
 			node.Kind == ast.KindBinaryExpression && node.AsBinaryExpression().OperatorToken.Kind == ast.KindEqualsToken &&
-			ast.IsIdentifier(utils.SkipAssertionsAndParens(node.AsBinaryExpression().Left)) &&
 			node.Parent.Kind == ast.KindExpressionStatement && node.Parent.Parent == container &&
 			(latest == nil || latest.End() < node.End()) {
 			latest = node
