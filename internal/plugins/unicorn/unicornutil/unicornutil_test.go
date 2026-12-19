@@ -827,6 +827,10 @@ func TestShouldSkipKnownNonArrayReceiverWithOptions(t *testing.T) {
 		{"jsdoc-set", "/** @param {Set<number>} x */ function f(x) { check(x); }", "file.js", true},
 		{"jsdoc-array", "/** @param {number[]} x */ function f(x) { check(x); }", "file.js", false},
 		{"jsdoc-cast-literal", "check(/** @type {Set<number>} */ ('abc'));", "file.js", false},
+		{"object-freeze-const-object", "const obj = {}; check(Object.freeze(obj));", "file.js", true},
+		{"object-seal-const-set", "const s = new Set(); check(Object.seal(s));", "file.js", true},
+		{"object-prevent-extensions-const-array", "const arr = [1]; check(Object.preventExtensions(arr));", "file.js", false},
+		{"shadowed-object-freeze", "const Object = { freeze: x => [1] }; const obj = {}; check(Object.freeze(obj));", "file.js", false},
 		{"interface-array-heritage", "interface CustomArray extends Array<number> {} function f(x: CustomArray) { check(x); }", "file.ts", false},
 		{"interface-non-array", "interface Box { with(): void } function f(x: Box) { check(x); }", "file.ts", true},
 	} {
