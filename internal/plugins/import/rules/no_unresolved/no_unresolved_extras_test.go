@@ -423,3 +423,47 @@ func TestNoUnresolvedSymlinkImporter(t *testing.T) {
 		}
 	}
 }
+
+func TestNoUnresolvedScopedContentMappers(t *testing.T) {
+	const dir = "/no-unresolved-scoped-content-mappers"
+	files := map[string]string{
+		tspath.ResolvePath(dir, "node_modules/mapper/package.json"): `{"name":"mapper","typescript":{"contentMapper":{"exec":["mapper"]}}}`,
+		tspath.ResolvePath(dir, "tsconfig.json"): `{
+			"compilerOptions": {
+				"noLib": true,
+				"module": "esnext",
+				"moduleResolution": "bundler",
+				"moduleSuffixes": [".native", ""],
+				"paths": {
+					"#config/*": ["./config/*"],
+					"#assets/*": ["./assets/*"]
+				}
+			},
+			"contentMappers": [{
+				"package": "mapper",
+				"extensions": [".toml"],
+				"include": ["config/**/*.toml"]
+			}],
+			"include": ["app.ts"]
+		}`,
+		tspath.ResolvePath(dir, "app.ts"):                  "export {};\n",
+		tspath.ResolvePath(dir, "config/site.native.toml"): "title = 'allowed'\n",
+		tspath.ResolvePath(dir, "assets/site.native.toml"): "title = 'excluded'\n",
+	}
+	root := embedfs.Root{
+		Dir: dir,
+		FS:  hostfs.NewOverlayVFS(osvfs.FS(), files),
+	}
+	rule_tester.RunRuleTester(root, "tsconfig.json", t, &no_unresolved.NoUnresolvedRule,
+		[]rule_tester.ValidTestCase{
+			{FileName: "app.ts", Code: `import '#config/site.toml';`},
+		},
+		[]rule_tester.InvalidTestCase{
+			{
+				FileName: "app.ts",
+				Code:     `import '#assets/site.toml';`,
+				Errors:   unresolvedErrors(`import '#assets/site.toml';`, "#assets/site.toml"),
+			},
+		},
+	)
+}

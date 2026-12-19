@@ -2064,3 +2064,35 @@ func TestProjectServiceLSPLexicalAliases(t *testing.T) {
 		t.Fatal("lexical alias projects shared one source identity")
 	}
 }
+
+func TestLintProjectSnapshotsEqualComparesContentMappers(t *testing.T) {
+	const root = "/lsp-content-mapper-snapshot"
+	const manifest = `{"name":"mapper","typescript":{"contentMapper":{"exec":["mapper"]}}}`
+	parseWithInclude := func(includeGlob string) (*tsoptions.ParsedCommandLine, vfs.FS) {
+		fsys := hostfs.NewOverlayVFS(osvfs.FS(), map[string]string{
+			tspath.ResolvePath(root, "node_modules/mapper/package.json"): manifest,
+			tspath.ResolvePath(root, "tsconfig.json"): `{
+				"compilerOptions": {"noLib": true, "module": "esnext", "moduleResolution": "bundler"},
+				"contentMappers": [{"package": "mapper", "extensions": [".toml"], "include": ["` + includeGlob + `"]}],
+				"include": ["app.ts"]
+			}`,
+			tspath.ResolvePath(root, "app.ts"): "export const ok = 1;\n",
+		})
+		project, err := parseStandaloneLintProject(tspath.ResolvePath(root, "tsconfig.json"), fsys, fsys)
+		if err != nil {
+			t.Fatalf("parseStandaloneLintProject(%q): %v", includeGlob, err)
+		}
+		return project.commandLine, fsys
+	}
+
+	first, fsys := parseWithInclude("config/**/*.toml")
+	same, _ := parseWithInclude("config/**/*.toml")
+	changed, _ := parseWithInclude("assets/**/*.toml")
+
+	if !lintProjectSnapshotsEqual(first, same, fsys) {
+		t.Fatal("identical contentMappers snapshots reported unequal")
+	}
+	if lintProjectSnapshotsEqual(first, changed, fsys) {
+		t.Fatal("changed contentMappers include scope reported equal")
+	}
+}

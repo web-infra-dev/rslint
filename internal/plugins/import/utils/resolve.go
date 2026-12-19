@@ -442,6 +442,15 @@ func optionsConfigPath(options *core.CompilerOptions) string {
 	return options.ConfigFilePath.AsString()
 }
 
+func effectiveConfigPath(redirect module.ResolvedProjectReference, options *core.CompilerOptions) string {
+	if redirect != nil && redirect.CompilerOptions() != nil {
+		if cfg := redirect.ConfigName().AsString(); cfg != "" {
+			return cfg
+		}
+	}
+	return optionsConfigPath(options)
+}
+
 func isDisallowedArbitraryExtension(options *core.CompilerOptions, sourceFile *ast.SourceFile, ext string) bool {
 	allowArbitrary := options.AllowArbitraryExtensions.IsTrue() || sourceFile.IsDeclarationFile
 	return !allowArbitrary && tspath.ExtensionIsTs(ext) && !tspath.ExtensionIsOneOf(ext, tspath.SupportedTSExtensionsFlat)
@@ -464,8 +473,8 @@ func rootedDirectoryPath(dir string) tspath.RootedDirectoryPath {
 	return ""
 }
 
-func parsedPathsPatterns(p *program.Program, options *core.CompilerOptions) *module.ParsedPatterns {
-	return program.Cached(p, parsedPathsKey{optionsConfigPath(options)}, func() *module.ParsedPatterns {
+func parsedPathsPatterns(p *program.Program, redirect module.ResolvedProjectReference, options *core.CompilerOptions) *module.ParsedPatterns {
+	return program.Cached(p, parsedPathsKey{effectiveConfigPath(redirect, options)}, func() *module.ParsedPatterns {
 		return module.TryParsePatterns(options.Paths)
 	})
 }
@@ -479,6 +488,9 @@ func resolveFS(p *program.Program, fsys vfs.FS) vfs.FS {
 
 func tsResolutionFS(p *program.Program, fsys vfs.FS) vfs.FS {
 	if fsys == nil {
+		if resFS := p.ResolutionFS(); resFS != nil {
+			return resFS
+		}
 		return p.FS()
 	}
 	if rf, ok := fsys.(rebasedFS); ok {
@@ -489,16 +501,7 @@ func tsResolutionFS(p *program.Program, fsys vfs.FS) vfs.FS {
 	return fsys
 }
 
-func contentMapperResolution(extraExtensions []string) *module.ContentMapperResolution {
-	if len(extraExtensions) == 0 {
-		return nil
-	}
-	return &module.ContentMapperResolution{
-		Extensions: extraExtensions,
-	}
-}
-
-func newNoPathsResolver(fsys vfs.FS, currentDirectory string, options *core.CompilerOptions, extraExtensions []string) *module.DefaultResolver {
+func newNoPathsResolver(fsys vfs.FS, currentDirectory string, options *core.CompilerOptions, contentMappers *module.ContentMapperResolution) *module.DefaultResolver {
 	var cloned *core.CompilerOptions
 	if options != nil {
 		cloned = options.Clone()
@@ -512,26 +515,26 @@ func newNoPathsResolver(fsys vfs.FS, currentDirectory string, options *core.Comp
 	return module.NewResolver(module.ResolverOptions{
 		Host:            resolutionHost{fs: fsys, currentDirectory: rootedDirectoryPath(currentDirectory)},
 		CompilerOptions: cloned,
-		ContentMappers:  contentMapperResolution(extraExtensions),
+		ContentMappers:  contentMappers,
 	})
 }
 
-func noPathsResolver(p *program.Program, options *core.CompilerOptions) *module.DefaultResolver {
-	return program.Cached(p, noPathsResolverKey{optionsConfigPath(options)}, func() *module.DefaultResolver {
-		return newNoPathsResolver(tsResolutionFS(p, nil), p.CurrentDirectory(), options, p.ContentMapperExtensions())
+func noPathsResolver(p *program.Program, redirect module.ResolvedProjectReference, options *core.CompilerOptions) *module.DefaultResolver {
+	return program.Cached(p, noPathsResolverKey{effectiveConfigPath(redirect, options)}, func() *module.DefaultResolver {
+		return newNoPathsResolver(tsResolutionFS(p, nil), p.CurrentDirectory(), options, p.ContentMapperResolutionFor(redirect))
 	})
 }
 
-func noPathsResolverWithFS(p *program.Program, fsys vfs.FS, options *core.CompilerOptions) *module.DefaultResolver {
+func noPathsResolverWithFS(p *program.Program, fsys vfs.FS, redirect module.ResolvedProjectReference, options *core.CompilerOptions) *module.DefaultResolver {
 	if fsys == nil {
-		return noPathsResolver(p, options)
+		return noPathsResolver(p, redirect, options)
 	}
 	if cf, ok := fsys.(cacheableFS); ok {
-		return program.Cached(p, fsNoPathsResolverKey{cf.fsCacheKey(), optionsConfigPath(options)}, func() *module.DefaultResolver {
-			return newNoPathsResolver(tsResolutionFS(p, fsys), p.CurrentDirectory(), options, p.ContentMapperExtensions())
+		return program.Cached(p, fsNoPathsResolverKey{cf.fsCacheKey(), effectiveConfigPath(redirect, options)}, func() *module.DefaultResolver {
+			return newNoPathsResolver(tsResolutionFS(p, fsys), p.CurrentDirectory(), options, p.ContentMapperResolutionFor(redirect))
 		})
 	}
-	return newNoPathsResolver(tsResolutionFS(p, fsys), p.CurrentDirectory(), options, p.ContentMapperExtensions())
+	return newNoPathsResolver(tsResolutionFS(p, fsys), p.CurrentDirectory(), options, p.ContentMapperResolutionFor(redirect))
 }
 
 func tsModuleResolverWithFS(p *program.Program, fsys vfs.FS) *module.DefaultResolver {
@@ -546,7 +549,7 @@ func tsModuleResolverWithFS(p *program.Program, fsys vfs.FS) *module.DefaultReso
 		return module.NewResolver(module.ResolverOptions{
 			Host:            resolutionHost{fs: tsResolutionFS(p, fsys), currentDirectory: rootedDirectoryPath(p.CurrentDirectory())},
 			CompilerOptions: cloned,
-			ContentMappers:  contentMapperResolution(p.ContentMapperExtensions()),
+			ContentMappers:  p.ContentMapperResolutionFor(nil),
 		})
 	}
 	if cf, ok := fsys.(cacheableFS); ok {
@@ -720,11 +723,11 @@ func resolvePreparedFallbackWithFS(p *program.Program, fsys vfs.FS, options *cor
 	return resolveSymlinkPreservingCaseWithFS(p, resolveFS(p, fsys), result.Path), true
 }
 
-func matchPathsPattern(p *program.Program, options *core.CompilerOptions, candidateName string) pathsMatchInfo {
+func matchPathsPattern(p *program.Program, redirect module.ResolvedProjectReference, options *core.CompilerOptions, candidateName string) pathsMatchInfo {
 	if options == nil || options.Paths.Size() == 0 {
 		return pathsMatchInfo{}
 	}
-	pattern := module.MatchPatternOrExact(parsedPathsPatterns(p, options), candidateName)
+	pattern := module.MatchPatternOrExact(parsedPathsPatterns(p, redirect, options), candidateName)
 	if !pattern.IsValid() {
 		return pathsMatchInfo{}
 	}
@@ -735,8 +738,8 @@ func matchPathsPattern(p *program.Program, options *core.CompilerOptions, candid
 	}
 }
 
-func resolvePathsAlias(p *program.Program, fsys vfs.FS, options *core.CompilerOptions, base, candidateName string) (string, pathsMatchInfo) {
-	info := matchPathsPattern(p, options, candidateName)
+func resolvePathsAlias(p *program.Program, fsys vfs.FS, redirect module.ResolvedProjectReference, options *core.CompilerOptions, base, candidateName string) (string, pathsMatchInfo) {
+	info := matchPathsPattern(p, redirect, options, candidateName)
 	if !info.matched {
 		return "", info
 	}
@@ -794,18 +797,19 @@ func resolveTypeScript(ctx rule.RuleContext, fsys vfs.FS, name string, source mo
 		}
 	}
 	if strings.HasPrefix(name, "#") {
-		return resolveTypeScriptHash(ctx, p, fsys, options, fileName, name, source)
+		return resolveTypeScriptHash(ctx, p, fsys, redirect, options, fileName, name, source)
 	}
 	if path, ok := resolveTSModule(p, fsys, ctx.SourceFile, redirect, fileName, name, source); ok {
 		return path, true
 	}
-	return resolveTypeScriptFallback(p, fsys, options, fileName, name)
+	return resolveTypeScriptFallback(p, fsys, redirect, options, fileName, name)
 }
 
 func resolveTypeScriptHash(
 	ctx rule.RuleContext,
 	p *program.Program,
 	fsys vfs.FS,
+	redirect module.ResolvedProjectReference,
 	options *core.CompilerOptions,
 	fileName, name string,
 	source modules.Source,
@@ -817,19 +821,21 @@ func resolveTypeScriptHash(
 	if options != nil && options.Paths.Size() > 0 {
 		pathsBase := options.GetPathsBasePath(rootedDirectoryPath(p.CurrentDirectory())).AsString()
 		if resolved, ok := tryWithFragment(queryStripped, func(candidateName string) (string, bool) {
+			triedSuffixTS := false
 			if len(options.ModuleSuffixes) > 0 {
-				if info := matchPathsPattern(p, options, candidateName); info.matched {
-					if resolved, ok := resolveMatchedPathsTS(p, fsys, ctx.SourceFile, options, fileName, pathsBase, info, source); ok {
+				if info := matchPathsPattern(p, redirect, options, candidateName); info.matched {
+					triedSuffixTS = true
+					if resolved, ok := resolveMatchedPathsTS(p, fsys, ctx.SourceFile, redirect, options, fileName, pathsBase, info, source); ok {
 						return resolved, true
 					}
 				}
 			}
-			resolved, info := resolvePathsAlias(p, fsys, options, pathsBase, candidateName)
+			resolved, info := resolvePathsAlias(p, fsys, redirect, options, pathsBase, candidateName)
 			if resolved != "" {
 				return resolved, true
 			}
-			if info.matched {
-				return resolveMatchedPathsTS(p, fsys, ctx.SourceFile, options, fileName, pathsBase, info, source)
+			if info.matched && !triedSuffixTS {
+				return resolveMatchedPathsTS(p, fsys, ctx.SourceFile, redirect, options, fileName, pathsBase, info, source)
 			}
 			return "", false
 		}); ok {
@@ -837,7 +843,7 @@ func resolveTypeScriptHash(
 		}
 	}
 	return tryWithFragment(queryStripped, func(candidateName string) (string, bool) {
-		return resolvePackageImport(p, ctx.SourceFile, options, fileName, candidateName, source)
+		return resolvePackageImport(p, fsys, ctx.SourceFile, redirect, options, fileName, candidateName, source)
 	})
 }
 
@@ -845,6 +851,7 @@ func resolveMatchedPathsTS(
 	p *program.Program,
 	fsys vfs.FS,
 	sourceFile *ast.SourceFile,
+	redirect module.ResolvedProjectReference,
 	options *core.CompilerOptions,
 	fileName, pathsBase string,
 	info pathsMatchInfo,
@@ -860,7 +867,7 @@ func resolveMatchedPathsTS(
 	}
 	activeFS := tsResolutionFS(p, fsys)
 	mode := p.ResolutionMode(sourceFile, specifier)
-	resolver := noPathsResolverWithFS(p, fsys, options)
+	resolver := noPathsResolverWithFS(p, fsys, redirect, options)
 	for _, target := range options.Paths.GetOrZero(info.patternText) {
 		subst := strings.Replace(target, "*", info.matchedText, 1)
 		if hasPOSIXBackslash(pathsBase, subst) {
@@ -885,7 +892,13 @@ func resolveMatchedPathsTS(
 			}
 		}
 		if rootedFile, ok := tspath.TryRootedFilePathFromAbsolute(fileName); ok {
-			if resolved, _, _ := resolver.ResolveModuleName(candidate, rootedFile, mode, nil); resolved != nil && resolved.IsResolved() && !isDisallowedArbitraryExtension(options, sourceFile, resolved.Extension) {
+			var resolved *module.ResolvedModule
+			if !options.PreserveSymlinks.IsTrue() && moduleresolver.IsNodeModulesPathCandidate(candidate) {
+				resolved = moduleresolver.ResolveNodeModulesPathCandidate(activeFS, p.CurrentDirectory(), options, p.ContentMapperResolutionFor(redirect), candidate, rootedFile, mode)
+			} else {
+				resolved, _, _ = resolver.ResolveModuleName(candidate, rootedFile, mode, nil)
+			}
+			if resolved != nil && resolved.IsResolved() && !isDisallowedArbitraryExtension(options, sourceFile, resolved.Extension) {
 				resolvedPath := resolved.ResolvedFileName.AsString()
 				if !options.PreserveSymlinks.IsTrue() {
 					resolvedPath = resolveSymlinkPreservingCaseWithFS(p, activeFS, resolvedPath)
@@ -915,7 +928,7 @@ func resolveWithBaseURL(
 ) (string, bool) {
 	baseAnchor := tspath.CombinePaths(baseURL, "__rslint__.ts")
 	tryLocal := func(candidateName string) (string, pathsMatchInfo, bool) {
-		resolved, info := resolvePathsAlias(p, fsys, options, baseURL, candidateName)
+		resolved, info := resolvePathsAlias(p, fsys, redirect, options, baseURL, candidateName)
 		if resolved != "" {
 			return resolved, info, true
 		}
@@ -962,14 +975,14 @@ func resolveWithBaseURL(
 		// directory typesVersions) by resolving each substituted target directly
 		// through noPathsResolver (Paths: nil, RootDirs: nil) so package.json #imports
 		// can never re-enter paths and backslash-keyed aliases still work.
-		if resolved, ok := resolveMatchedPathsTS(p, fsys, ctx.SourceFile, options, fileName, baseURL, info, source); ok {
+		if resolved, ok := resolveMatchedPathsTS(p, fsys, ctx.SourceFile, redirect, options, fileName, baseURL, info, source); ok {
 			return resolved, true
 		}
 		if hasPOSIXBackslash(baseURL, candidateName) {
 			return "", false
 		}
 		if strings.HasPrefix(candidateName, "#") {
-			return resolvePackageImport(p, ctx.SourceFile, options, fileName, candidateName, source)
+			return resolvePackageImport(p, fsys, ctx.SourceFile, redirect, options, fileName, candidateName, source)
 		}
 		if options.Paths.Size() == 0 || (!info.matched && name == candidateName) {
 			if resolved, ok := resolveTSModule(p, fsys, ctx.SourceFile, redirect, fileName, candidateName, source); ok {
@@ -981,7 +994,7 @@ func resolveWithBaseURL(
 			return "", false
 		}
 		if rootedFile, ok := tspath.TryRootedFilePathFromAbsolute(fileName); ok {
-			if resolved, _, _ := noPathsResolverWithFS(p, fsys, options).ResolveModuleName(candidateName, rootedFile, p.ResolutionMode(ctx.SourceFile, specifier), nil); resolved != nil && resolved.IsResolved() && !isDisallowedArbitrary(resolved.Extension) {
+			if resolved, _, _ := noPathsResolverWithFS(p, fsys, redirect, options).ResolveModuleName(candidateName, rootedFile, p.ResolutionMode(ctx.SourceFile, specifier), nil); resolved != nil && resolved.IsResolved() && !isDisallowedArbitrary(resolved.Extension) {
 				return resolved.ResolvedFileName.AsString(), true
 			}
 		}
@@ -1006,7 +1019,7 @@ func resolveWithBaseURL(
 	})
 }
 
-func resolveTypeScriptFallback(p *program.Program, fsys vfs.FS, options *core.CompilerOptions, fileName, name string) (string, bool) {
+func resolveTypeScriptFallback(p *program.Program, fsys vfs.FS, redirect module.ResolvedProjectReference, options *core.CompilerOptions, fileName, name string) (string, bool) {
 	queryStripped := stripQuery(name)
 	if queryStripped == "" {
 		return "", false
@@ -1021,7 +1034,7 @@ func resolveTypeScriptFallback(p *program.Program, fsys vfs.FS, options *core.Co
 	return tryWithFragment(queryStripped, func(candidateName string) (string, bool) {
 		if options != nil && options.Paths.Size() > 0 && !strings.HasPrefix(candidateName, ".") && !tspath.IsExternalModuleNameRelative(candidateName) {
 			// A matched pattern's targets are tried in order before package lookup.
-			if resolved, _ := resolvePathsAlias(p, fsys, options, options.GetPathsBasePath(rootedDirectoryPath(p.CurrentDirectory())).AsString(), candidateName); resolved != "" {
+			if resolved, _ := resolvePathsAlias(p, fsys, redirect, options, options.GetPathsBasePath(rootedDirectoryPath(p.CurrentDirectory())).AsString(), candidateName); resolved != "" {
 				return resolved, true
 			}
 		}

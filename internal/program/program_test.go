@@ -21,6 +21,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
 	"github.com/microsoft/TypeScript/tsc/shim/compiler"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/diagnostics"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/microsoft/TypeScript/tsc/shim/tsoptions"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
@@ -3576,5 +3577,315 @@ func TestProgramUnversionedCompilerHasNoProjectKeyAcrossSubpathRemap(t *testing.
 		if p.ProjectKey() != (lintprogram.ProjectKey{}) {
 			t.Fatal("an independently constructed compiler cannot certify its filesystem inputs")
 		}
+	}
+}
+
+func TestNoEmitDiagnosticsContentMapperUnavailable(t *testing.T) {
+	t.Parallel()
+	const mapperManifest = `{"name":"mapper","typescript":{"contentMapper":{"exec":["mapper"]}}}`
+	unavailableCode := diagnostics.Content_mappers_require_the_runExternalCode_command_line_flag_to_be_enabled.Code()
+
+	t.Run("direct contentMappers reports TS18068 on tsconfig when mapped file is loaded", func(t *testing.T) {
+		t.Parallel()
+		const root = "/content-mapper-direct"
+		tsconfigPath := tspath.ResolvePath(root, "tsconfig.json")
+		appPath := tspath.ResolvePath(root, "app.ts")
+		tomlPath := tspath.ResolvePath(root, "settings.toml")
+		fs := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
+			tspath.ResolvePath(root, "node_modules/mapper/package.json"): mapperManifest,
+			tsconfigPath: `{"compilerOptions":{"module":"esnext","moduleResolution":"bundler","noUncheckedSideEffectImports":true,"skipLibCheck":true},"contentMappers":[{"package":"mapper","extensions":[".toml"]}],"include":["app.ts"]}`,
+			appPath:      "import './settings.toml';\n",
+			tomlPath:     "name = 'demo'\n",
+		})
+		raw, err := hostfs.CreateProgram(true, fs, root, "tsconfig.json", hostfs.CreateCompilerHost(root, fs))
+		if err != nil {
+			t.Fatalf("CreateProgram: %v", err)
+		}
+		diags := lintprogram.NewFromCompiler(raw).NoEmitDiagnostics(context.Background())
+		var found *ast.Diagnostic
+		for _, d := range diags {
+			if d.Code() == unavailableCode {
+				found = d
+				break
+			}
+		}
+		if found == nil {
+			t.Fatalf("expected TS%d in NoEmitDiagnostics, got %d diagnostics", unavailableCode, len(diags))
+		}
+		if found.File() == nil || found.File().FileName().AsString() != tsconfigPath {
+			t.Fatalf("TS%d file = %v, want %q", unavailableCode, found.File(), tsconfigPath)
+		}
+		if found.Loc().End() <= found.Loc().Pos() {
+			t.Fatalf("expected non-empty tsconfig range for direct contentMappers, got %v", found.Loc())
+		}
+	})
+
+	t.Run("inherited contentMappers via extends anchors TS18068 to tsconfig", func(t *testing.T) {
+		t.Parallel()
+		const root = "/content-mapper-extends"
+		tsconfigPath := tspath.ResolvePath(root, "tsconfig.json")
+		basePath := tspath.ResolvePath(root, "tsconfig.base.json")
+		appPath := tspath.ResolvePath(root, "app.ts")
+		tomlPath := tspath.ResolvePath(root, "settings.toml")
+		fs := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
+			tspath.ResolvePath(root, "node_modules/mapper/package.json"): mapperManifest,
+			basePath:     `{"contentMappers":[{"package":"mapper","extensions":[".toml"]}]}`,
+			tsconfigPath: `{"extends":"./tsconfig.base.json","compilerOptions":{"module":"esnext","moduleResolution":"bundler","noUncheckedSideEffectImports":true,"skipLibCheck":true},"include":["app.ts"]}`,
+			appPath:      "import './settings.toml';\n",
+			tomlPath:     "name = 'demo'\n",
+		})
+		raw, err := hostfs.CreateProgram(true, fs, root, "tsconfig.json", hostfs.CreateCompilerHost(root, fs))
+		if err != nil {
+			t.Fatalf("CreateProgram: %v", err)
+		}
+		diags := lintprogram.NewFromCompiler(raw).NoEmitDiagnostics(context.Background())
+		var found *ast.Diagnostic
+		for _, d := range diags {
+			if d.Code() == unavailableCode {
+				found = d
+				break
+			}
+		}
+		if found == nil {
+			t.Fatalf("expected anchored TS%d for extends-inherited contentMappers, got %d diagnostics", unavailableCode, len(diags))
+		}
+		if found.File() == nil || found.File().FileName().AsString() != tsconfigPath {
+			t.Fatalf("anchored TS%d file = %v, want %q", unavailableCode, found.File(), tsconfigPath)
+		}
+		if found.Loc() != core.NewTextRange(0, 0) {
+			t.Fatalf("anchored TS%d loc = %v, want 0..0", unavailableCode, found.Loc())
+		}
+	})
+
+	t.Run("declared contentMappers with no loaded mapped file emits no TS18068", func(t *testing.T) {
+		t.Parallel()
+		const root = "/content-mapper-unused"
+		tsconfigPath := tspath.ResolvePath(root, "tsconfig.json")
+		appPath := tspath.ResolvePath(root, "app.ts")
+		fs := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
+			tspath.ResolvePath(root, "node_modules/mapper/package.json"): mapperManifest,
+			tsconfigPath: `{"compilerOptions":{"module":"esnext","moduleResolution":"bundler","noUncheckedSideEffectImports":true,"skipLibCheck":true},"contentMappers":[{"package":"mapper","extensions":[".toml"]}],"include":["app.ts"]}`,
+			appPath:      "export const ok = 1;\n",
+		})
+		raw, err := hostfs.CreateProgram(true, fs, root, "tsconfig.json", hostfs.CreateCompilerHost(root, fs))
+		if err != nil {
+			t.Fatalf("CreateProgram: %v", err)
+		}
+		diags := lintprogram.NewFromCompiler(raw).NoEmitDiagnostics(context.Background())
+		if len(diags) != 0 {
+			t.Fatalf("expected 0 diagnostics when no mapped file is loaded, got %d (%v)", len(diags), diags[0].String())
+		}
+	})
+
+	t.Run("referenced project extends-inherited contentMappers anchors TS18068 to referenced tsconfig", func(t *testing.T) {
+		t.Parallel()
+		const root = "/content-mapper-ref-extends"
+		rootConfig := tspath.ResolvePath(root, "tsconfig.json")
+		rootApp := tspath.ResolvePath(root, "app.ts")
+		libBase := tspath.ResolvePath(root, "lib/tsconfig.base.json")
+		libConfig := tspath.ResolvePath(root, "lib/tsconfig.json")
+		libIndex := tspath.ResolvePath(root, "lib/index.ts")
+		libToml := tspath.ResolvePath(root, "lib/settings.toml")
+		fs := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
+			tspath.ResolvePath(root, "node_modules/mapper/package.json"): mapperManifest,
+			rootConfig: `{"compilerOptions":{"module":"esnext","moduleResolution":"bundler","skipLibCheck":true},"include":["app.ts"],"references":[{"path":"./lib"}]}`,
+			rootApp:    "import './lib/index';\n",
+			libBase:    `{"contentMappers":[{"package":"mapper","extensions":[".toml"]}]}`,
+			libConfig:  `{"extends":"./tsconfig.base.json","compilerOptions":{"composite":true,"module":"esnext","moduleResolution":"bundler","noUncheckedSideEffectImports":true,"skipLibCheck":true},"include":["index.ts","settings.toml"]}`,
+			libIndex:   "import './settings.toml';\nexport const lib = 1;\n",
+			libToml:    "name = 'lib'\n",
+		})
+		raw, err := hostfs.CreateProgramUsingProjectReferenceSources(true, fs, root, "tsconfig.json", hostfs.CreateCompilerHost(root, fs))
+		if err != nil {
+			t.Fatalf("CreateProgramUsingProjectReferenceSources: %v", err)
+		}
+		diags := lintprogram.NewFromCompiler(raw).NoEmitDiagnostics(context.Background())
+		var ts18068 []*ast.Diagnostic
+		for _, d := range diags {
+			if d.Code() == unavailableCode {
+				ts18068 = append(ts18068, d)
+			}
+		}
+		if len(ts18068) != 1 || ts18068[0].File() == nil || ts18068[0].File().FileName().AsString() != libConfig {
+			t.Fatalf("expected 1 TS18068 anchored to %q, got %d (%+v)", libConfig, len(ts18068), ts18068)
+		}
+		if ts18068[0].Loc() != core.NewTextRange(0, 0) {
+			t.Fatalf("referenced extends TS18068 loc = %v, want 0..0", ts18068[0].Loc())
+		}
+	})
+
+	t.Run("root direct contentMappers plus referenced extends contentMappers anchors each to its own tsconfig without duplicating root", func(t *testing.T) {
+		t.Parallel()
+		const root = "/content-mapper-root-direct-ref-extends"
+		rootConfig := tspath.ResolvePath(root, "tsconfig.json")
+		rootApp := tspath.ResolvePath(root, "app.ts")
+		rootYaml := tspath.ResolvePath(root, "app.yaml")
+		libBase := tspath.ResolvePath(root, "lib/tsconfig.base.json")
+		libConfig := tspath.ResolvePath(root, "lib/tsconfig.json")
+		libIndex := tspath.ResolvePath(root, "lib/index.ts")
+		libToml := tspath.ResolvePath(root, "lib/settings.toml")
+		libBBase := tspath.ResolvePath(root, "lib-b/tsconfig.base.json")
+		libBConfig := tspath.ResolvePath(root, "lib-b/tsconfig.json")
+		libBIndex := tspath.ResolvePath(root, "lib-b/index.ts")
+		libBToml := tspath.ResolvePath(root, "lib-b/settings.toml")
+		fs := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
+			tspath.ResolvePath(root, "node_modules/yaml-mapper/package.json"): `{"name":"yaml-mapper","typescript":{"contentMapper":{"exec":["yaml-mapper"]}}}`,
+			tspath.ResolvePath(root, "node_modules/mapper/package.json"):      mapperManifest,
+			rootConfig: `{"compilerOptions":{"module":"esnext","moduleResolution":"bundler","noUncheckedSideEffectImports":true,"skipLibCheck":true},"contentMappers":[{"package":"yaml-mapper","extensions":[".yaml"]}],"include":["app.ts"],"references":[{"path":"./lib"},{"path":"./lib-b"}]}`,
+			rootApp:    "import './app.yaml';\nimport './lib/index';\nimport './lib-b/index';\n",
+			rootYaml:   "name: root\n",
+			libBase:    `{"contentMappers":[{"package":"mapper","extensions":[".toml"]}]}`,
+			libConfig:  `{"extends":"./tsconfig.base.json","compilerOptions":{"composite":true,"module":"esnext","moduleResolution":"bundler","noUncheckedSideEffectImports":true,"skipLibCheck":true},"include":["index.ts","settings.toml"]}`,
+			libIndex:   "import './settings.toml';\nexport const lib = 1;\n",
+			libToml:    "name = 'lib'\n",
+			libBBase:   `{"contentMappers":[{"package":"mapper","extensions":[".toml"]}]}`,
+			libBConfig: `{"extends":"./tsconfig.base.json","compilerOptions":{"composite":true,"module":"esnext","moduleResolution":"bundler","noUncheckedSideEffectImports":true,"skipLibCheck":true},"include":["index.ts","settings.toml"]}`,
+			libBIndex:  "import './settings.toml';\nexport const libB = 2;\n",
+			libBToml:   "name = 'lib-b'\n",
+		})
+		raw, err := hostfs.CreateProgramUsingProjectReferenceSources(true, fs, root, "tsconfig.json", hostfs.CreateCompilerHost(root, fs))
+		if err != nil {
+			t.Fatalf("CreateProgramUsingProjectReferenceSources: %v", err)
+		}
+		diags := lintprogram.NewFromCompiler(raw).NoEmitDiagnostics(context.Background())
+		byFile := make(map[string][]core.TextRange)
+		for _, d := range diags {
+			if d.Code() == unavailableCode && d.File() != nil {
+				byFile[d.File().FileName().AsString()] = append(byFile[d.File().FileName().AsString()], d.Loc())
+			}
+		}
+		if len(byFile[rootConfig]) != 1 || byFile[rootConfig][0].End() <= byFile[rootConfig][0].Pos() {
+			t.Fatalf("expected exactly 1 located TS18068 on root %q, got %+v", rootConfig, byFile[rootConfig])
+		}
+		for _, wantRef := range []string{libConfig, libBConfig} {
+			if len(byFile[wantRef]) != 1 || byFile[wantRef][0] != core.NewTextRange(0, 0) {
+				t.Fatalf("expected 1 anchored TS18068 (0..0) on %q, got %+v (all=%+v)", wantRef, byFile[wantRef], byFile)
+			}
+		}
+		if len(byFile) != 3 {
+			t.Fatalf("expected TS18068 on 3 distinct tsconfigs, got %+v", byFile)
+		}
+	})
+}
+
+func TestContentMapperResolutionForScopedAndProjectReferences(t *testing.T) {
+	t.Parallel()
+	const root = "/content-mapper-resolution-ref"
+	rootConfig := tspath.ResolvePath(root, "tsconfig.json")
+	rootApp := tspath.ResolvePath(root, "app.ts")
+	rootAllowed := tspath.ResolvePath(root, "config/site.native.toml")
+	rootExcluded := tspath.ResolvePath(root, "assets/site.native.toml")
+	libConfig := tspath.ResolvePath(root, "lib/tsconfig.json")
+	libEntry := tspath.ResolvePath(root, "lib/index.ts")
+	libAllowed := tspath.ResolvePath(root, "lib/config/lib.native.yaml")
+	libExcluded := tspath.ResolvePath(root, "lib/assets/lib.native.yaml")
+
+	fs := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
+		tspath.ResolvePath(root, "node_modules/root-mapper/package.json"): `{"name":"root-mapper","typescript":{"contentMapper":{"exec":["root-mapper"]}}}`,
+		tspath.ResolvePath(root, "node_modules/lib-mapper/package.json"):  `{"name":"lib-mapper","typescript":{"contentMapper":{"exec":["lib-mapper"]}}}`,
+		rootConfig:   `{"compilerOptions":{"noLib":true,"module":"esnext","moduleResolution":"bundler"},"contentMappers":[{"package":"root-mapper","extensions":[".toml"],"include":["config/**/*.toml"]}],"include":["app.ts"],"references":[{"path":"./lib"}]}`,
+		rootApp:      "import './lib/index';\nexport const ok = 1;\n",
+		rootAllowed:  "title = 'ok'\n",
+		rootExcluded: "title = 'no'\n",
+		// Intentionally include assets/**/*.yaml in tsconfig "include" so libExcluded
+		// enters SourceToProjectReference() and proves GetContentMapperForFileName filters it.
+		libConfig:   `{"compilerOptions":{"composite":true,"noLib":true,"module":"esnext","moduleResolution":"bundler","moduleSuffixes":[".native",""]},"contentMappers":[{"package":"lib-mapper","extensions":[".yaml"],"include":["config/**/*.yaml"]}],"include":["index.ts","config/**/*.yaml","assets/**/*.yaml"]}`,
+		libEntry:    "const a = require('./config/lib.yaml');\nconst b = require('./assets/lib.yaml');\nexport const lib = [a, b];\n",
+		libAllowed:  "title: lib-ok\n",
+		libExcluded: "title: lib-no\n",
+	})
+	raw, err := hostfs.CreateProgramUsingProjectReferenceSources(true, fs, root, "tsconfig.json", hostfs.CreateCompilerHost(root, fs))
+	if err != nil {
+		t.Fatalf("CreateProgramUsingProjectReferenceSources: %v", err)
+	}
+	prog := lintprogram.NewFromCompiler(raw)
+
+	rootRes := prog.ContentMapperResolutionFor(nil)
+	if rootRes == nil || !slices.Equal(rootRes.Extensions, []string{".toml"}) || rootRes.FileMatcher == nil {
+		t.Fatalf("unexpected root ContentMapperResolutionFor(nil): %+v", rootRes)
+	}
+	if rootRes.FileMatcher.GetMapperForFileName(tspath.RootedFilePathFromAbsolute(rootAllowed)) == nil {
+		t.Fatal("root FileMatcher rejected file inside include")
+	}
+	if rootRes.FileMatcher.GetMapperForFileName(tspath.RootedFilePathFromAbsolute(rootExcluded)) != nil {
+		t.Fatal("root FileMatcher accepted file outside include")
+	}
+	if rootRes.FileMatcher.GetMapperForFileName(tspath.RootedFilePathFromAbsolute(libAllowed)) != nil {
+		t.Fatal("root FileMatcher accepted referenced project's .yaml file")
+	}
+	if !slices.Equal(rootRes.ProjectReferenceExtensions, []string{".yaml"}) {
+		t.Fatalf("ProjectReferenceExtensions = %v, want [.yaml]", rootRes.ProjectReferenceExtensions)
+	}
+	allowedKey := fs.CaseSensitivity().PathKey(tspath.RootedPathFromAbsolute(libAllowed))
+	excludedKey := fs.CaseSensitivity().PathKey(tspath.RootedPathFromAbsolute(libExcluded))
+	libEntryKey := fs.CaseSensitivity().PathKey(tspath.RootedPathFromAbsolute(libEntry))
+	if !rootRes.ProjectReferenceSources.Has(allowedKey) {
+		t.Fatalf("expected %q in ProjectReferenceSources", libAllowed)
+	}
+	if rootRes.ProjectReferenceSources.Has(excludedKey) {
+		t.Fatalf("did not expect excluded %q in ProjectReferenceSources", libExcluded)
+	}
+	if rootRes.ProjectReferenceSources.Has(libEntryKey) {
+		t.Fatalf("did not expect non-mapped %q in ProjectReferenceSources", libEntry)
+	}
+
+	libSF := prog.GetSourceFile(libEntry)
+	if libSF == nil {
+		t.Fatalf("missing referenced source file %q", libEntry)
+	}
+	redirect, _, _ := prog.ResolutionProjectFor(libSF)
+	if redirect == nil {
+		t.Fatal("expected non-nil project reference redirect for lib/index.ts")
+	}
+	libRes := prog.ContentMapperResolutionFor(redirect)
+	if libRes == nil || !slices.Equal(libRes.Extensions, []string{".yaml"}) || libRes.FileMatcher == nil {
+		t.Fatalf("unexpected redirected ContentMapperResolutionFor: %+v", libRes)
+	}
+	if libRes.FileMatcher.GetMapperForFileName(tspath.RootedFilePathFromAbsolute(libAllowed)) == nil {
+		t.Fatal("lib FileMatcher rejected file inside lib include")
+	}
+	if libRes.FileMatcher.GetMapperForFileName(tspath.RootedFilePathFromAbsolute(libExcluded)) != nil {
+		t.Fatal("lib FileMatcher accepted file outside lib include")
+	}
+	if libRes.FileMatcher.GetMapperForFileName(tspath.RootedFilePathFromAbsolute(rootAllowed)) != nil {
+		t.Fatal("lib FileMatcher accepted root's .toml file")
+	}
+
+	// Uncollected specifier resolution (ResolveModuleName) must pass lib's redirect.
+	if resolved := prog.ResolveModuleName("./config/lib.yaml", libEntry, core.ResolutionModeCommonJS); resolved == nil || !resolved.IsResolved() || resolved.ResolvedFileName.AsString() != libAllowed {
+		t.Fatalf("ResolveModuleName(./config/lib.yaml) in lib = %+v, want %q", resolved, libAllowed)
+	}
+	if resolved := prog.ResolveModuleName("./assets/lib.yaml", libEntry, core.ResolutionModeCommonJS); resolved != nil && resolved.IsResolved() {
+		t.Fatalf("ResolveModuleName(./assets/lib.yaml) in lib unexpectedly resolved to %q", resolved.ResolvedFileName)
+	}
+
+	// Verify NewFromBoundSources preserves root content mapper metadata AND per-file redirects.
+	boundProg, err := lintprogram.NewFromBoundSources(raw, []*ast.SourceFile{
+		raw.GetSourceFile(tspath.RootedFilePathFromAbsolute(rootApp)),
+		libSF,
+	})
+	if err != nil {
+		t.Fatalf("NewFromBoundSources: %v", err)
+	}
+	boundRes := boundProg.ContentMapperResolutionFor(nil)
+	if boundRes == nil || boundRes.FileMatcher == nil {
+		t.Fatalf("NewFromBoundSources lost ContentMapperResolution: %+v", boundRes)
+	}
+	if boundRes.FileMatcher.GetMapperForFileName(tspath.RootedFilePathFromAbsolute(rootAllowed)) == nil ||
+		boundRes.FileMatcher.GetMapperForFileName(tspath.RootedFilePathFromAbsolute(rootExcluded)) != nil {
+		t.Fatal("NewFromBoundSources FileMatcher did not honor include scope")
+	}
+	if !boundRes.ProjectReferenceSources.Has(allowedKey) {
+		t.Fatal("NewFromBoundSources lost ProjectReferenceSources")
+	}
+	boundRedirect, _, _ := boundProg.ResolutionProjectFor(libSF)
+	if boundRedirect == nil {
+		t.Fatal("NewFromBoundSources lost per-file project reference redirect")
+	}
+	boundLibRes := boundProg.ContentMapperResolutionFor(boundRedirect)
+	if boundLibRes == nil || !slices.Equal(boundLibRes.Extensions, []string{".yaml"}) || boundLibRes.FileMatcher == nil ||
+		boundLibRes.FileMatcher.GetMapperForFileName(tspath.RootedFilePathFromAbsolute(libAllowed)) == nil ||
+		boundLibRes.FileMatcher.GetMapperForFileName(tspath.RootedFilePathFromAbsolute(libExcluded)) != nil {
+		t.Fatalf("NewFromBoundSources redirected ContentMapperResolutionFor invalid: %+v", boundLibRes)
 	}
 }
