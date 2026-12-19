@@ -322,14 +322,22 @@ func (e *StaticStringEvaluator) latestBindingTransfer(symbol *ast.Symbol) *ast.N
 }
 
 func (e *StaticStringEvaluator) latestBindingAt(symbol *ast.Symbol, point *ast.Node) *ast.Node {
+	if point == nil {
+		return nil
+	}
 	root := executionRoot(point)
 	container := statementContainer(point)
 	var latest *ast.Node
 	for _, transfer := range e.storedReferences[symbol] {
 		node := transfer.site
-		if transfer.binding && executionRoot(node) == root && transferAvailableAt(transfer, point) && node.Kind == ast.KindBinaryExpression &&
-			node.AsBinaryExpression().OperatorToken.Kind == ast.KindEqualsToken && node.Parent.Kind == ast.KindExpressionStatement &&
-			node.Parent.Parent == container && (latest == nil || latest.End() < node.End()) {
+		// Only a straight-line overwrite that definitely runs before point
+		// kills earlier bindings. Transfers reachable only from a previous
+		// loop iteration remain possible origins, never definite overwrites.
+		if transfer.binding && executionRoot(node) == root && node != point && !ast.IsNodeDescendantOf(node, point) && evaluatedBy(node, point) &&
+			node.Kind == ast.KindBinaryExpression && node.AsBinaryExpression().OperatorToken.Kind == ast.KindEqualsToken &&
+			ast.IsIdentifier(utils.SkipAssertionsAndParens(node.AsBinaryExpression().Left)) &&
+			node.Parent.Kind == ast.KindExpressionStatement && node.Parent.Parent == container &&
+			(latest == nil || latest.End() < node.End()) {
 			latest = node
 		}
 	}

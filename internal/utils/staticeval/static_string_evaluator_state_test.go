@@ -1400,6 +1400,62 @@ func TestStaticEvaluatorForOfAndRegExpConstructorSideEffects(t *testing.T) {
 			wantKnown: false,
 		},
 		{
+			name: "later loop reassignment does not hide first-iteration mutation of initial alias",
+			code: `
+				function clear(list: string[]) { list.length = 0; }
+				const flags = ["g"];
+				let current = flags;
+				for (let i = 0; i < 2; i++) {
+					clear(current);
+					current = [];
+				}
+				const re = new RegExp("a", ` + "`${flags}`" + `);
+			`,
+			wantKnown: false,
+		},
+		{
+			name: "later loop reassignment does not hide first-iteration Object.assign store",
+			code: `
+				function clear(box: any) { box.x.length = 0; }
+				const flags = ["g"];
+				const box: any = {};
+				let current = flags;
+				for (let i = 0; i < 2; i++) {
+					Object.assign(box, { x: current });
+					current = [];
+				}
+				clear(box);
+				const re = new RegExp("a", ` + "`${flags}`" + `);
+			`,
+			wantKnown: false,
+		},
+		{
+			name: "destructuring default assignment does not hide fallback alias mutation",
+			code: `
+				function clear(list: string[]) { list.length = 0; }
+				const flags = ["g"];
+				let current: string[] = [];
+				[current = flags] = [];
+				clear(current);
+				const re = new RegExp("a", ` + "`${flags}`" + `);
+			`,
+			wantKnown: false,
+		},
+		{
+			name: "earlier loop reassignment before call still shields initial alias",
+			code: `
+				function clear(list: string[]) { list.length = 0; }
+				const flags = ["g"];
+				let current = flags;
+				for (let i = 0; i < 2; i++) {
+					current = [];
+					clear(current);
+				}
+				const re = new RegExp("a", ` + "`${flags}`" + `);
+			`,
+			wantKnown: true,
+		},
+		{
 			name: "for-of without mutation or escape does not taint original RegExp",
 			code: `
 				const base = /a/g;

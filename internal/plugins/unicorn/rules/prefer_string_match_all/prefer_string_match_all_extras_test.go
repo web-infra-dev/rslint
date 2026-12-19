@@ -404,6 +404,11 @@ func TestPreferStringMatchAllExtras(t *testing.T) {
 				Code:     "Object.prototype.valueOf = () => 1;\nconst string = {} + {};\nconst regexp = /foo/g;\nlet match;\nwhile ((match = regexp.exec(string)) !== null) {\n\tconsole.log(match);\n}",
 				FileName: "file.js",
 			},
+			// Later reassignment inside a loop does not prevent the first iteration from mutating the initial alias.
+			{
+				Code:     "function clear(list) {\n\tlist.length = 0;\n}\nconst flags = ['g'];\nlet current = flags;\nfor (let i = 0; i < 2; i++) {\n\tclear(current);\n\tcurrent = [];\n}\nconst re = new RegExp('a', `${flags}`);\nconst text = 'a';\nlet match;\nwhile ((match = re.exec(text)) !== null) {\n\tconsole.log(match[0]);\n\tbreak;\n}",
+				FileName: "file.js",
+			},
 		},
 		[]rule_tester.InvalidTestCase{
 			// `let regexp` declared in the same scope and only used in condition.
@@ -620,6 +625,13 @@ func TestPreferStringMatchAllExtras(t *testing.T) {
 				FileName: "file.ts",
 				Output:   []string{"const regexp = /foo/g;\nconst string = 'foo foo';\nfor (const status of string.matchAll(regexp)) {\n\tconsole.log(status);\n}"},
 				Errors:   []rule_tester.InvalidTestCaseError{expectedError(4, 1, 6, 2)},
+			},
+			// Positive control: unconditional reassignment before the call inside the loop shields the initial alias.
+			{
+				Code:     "function clear(list) {\n\tlist.length = 0;\n}\nconst flags = ['g'];\nlet current = flags;\nfor (let i = 0; i < 2; i++) {\n\tcurrent = [];\n\tclear(current);\n}\nconst re = new RegExp('a', `${flags}`);\nconst text = 'a';\nlet match;\nwhile ((match = re.exec(text)) !== null) {\n\tconsole.log(match[0]);\n\tbreak;\n}",
+				FileName: "file.js",
+				Output:   []string{"function clear(list) {\n\tlist.length = 0;\n}\nconst flags = ['g'];\nlet current = flags;\nfor (let i = 0; i < 2; i++) {\n\tcurrent = [];\n\tclear(current);\n}\nconst re = new RegExp('a', `${flags}`);\nconst text = 'a';\nfor (const match of text.matchAll(re)) {\n\tconsole.log(match[0]);\n\tbreak;\n}"},
+				Errors:   []rule_tester.InvalidTestCaseError{expectedError(13, 1, 16, 2)},
 			},
 		},
 	)
