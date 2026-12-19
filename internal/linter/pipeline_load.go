@@ -7,6 +7,7 @@ import (
 	"slices"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/web-infra-dev/rslint/internal/linter/sysmem"
 	"github.com/web-infra-dev/rslint/internal/rule"
 )
 
@@ -70,16 +71,44 @@ func executeObservation(
 	}
 	sourceReads := make(pluginSourceReadSlots, sourceReadLimit)
 	budget := max(1, runtime.GOMAXPROCS(0))
+	var memBudget, maxPrograms, soloExtraMemBudget int
+	var memLimit sysmem.MemoryLimit
+	expectedElasticCap := 1
+	if !plan.SingleThreaded && len(loads) > 1 {
+		memBudget, maxPrograms, soloExtraMemBudget, memLimit = effectiveElasticSchedulingLimits(budget)
+		expectedElasticCap = max(1, budget/max(1, maxPrograms))
+	}
 	estimates := make([]int, len(loads))
+	maxCheckers := make([]int, len(loads))
 	weights := make([]int, len(loads))
+	initialWorks := make([]int64, len(loads))
+	elasticReserves := make([]int, len(loads))
+	staticExtraCheckerMems := make([]int, len(loads))
 	thinRoots := make([]bool, len(loads))
 	retainedCheckers := make([]int, len(loads))
 	checkerFreeCaps := make([]int, len(loads))
 	for i, load := range loads {
 		thinRoots[i] = load.ThinRoot
 		retainedCheckers[i] = load.CheckerCount
+		initialWorks[i] = max(int64(1), int64(max(load.TargetCount, 1))*elasticEstimatedWorkUsPerFile)
+		initialCheckers := load.CheckerCount
+		elasticPlan := false
 		if load.CheckerCount > 0 {
-			estimates[i] = load.CheckerCount
+			if load.ElasticCheckers && !plan.SingleThreaded {
+				// Elastic one-shot loads reserve a single CPU shard up front so
+				// constrained hosts run concurrent Programs on 1 checker each,
+				// while pre-reserving expected concurrent checker headroom
+				// (bounded by soloExtraMemBudget on constrained hosts) so large
+				// graphs neither over-pack memory nor bypass solo limits.
+				elasticPlan = true
+				initialCheckers = min(load.CheckerCount, expectedElasticCap)
+				retainedCheckers[i] = 1
+				estimates[i] = 1
+				maxCheckers[i] = max(1, load.CheckerCount)
+			} else {
+				estimates[i] = load.CheckerCount
+				maxCheckers[i] = load.CheckerCount
+			}
 		} else if len(loads) > 1 && load.TargetCount <= streamedSmallCheckerFreeTargetCap {
 			checkerFreeCaps[i] = max(1, streamedSmallCheckerFreeWorkerCount(load.TargetCount, budget))
 			// Reserve only the single loading/parsing slot up front so up to
@@ -87,15 +116,26 @@ func executeObservation(
 			// and AST construction; native lint claims any spare worker shards from
 			// the remaining CPU budget when execution begins.
 			estimates[i] = 1
+			maxCheckers[i] = checkerFreeCaps[i]
 		} else {
 			estimates[i] = max(1, checkerFreeLintWorkerCount(load.TargetCount, budget))
+			maxCheckers[i] = estimates[i]
 		}
-		weights[i] = estimateProgramMemoryWeight(
-			load.CheckerCount > 0,
-			load.RootFileCount,
-			load.TargetCount,
-			load.CheckerCount,
-		)
+		if elasticPlan {
+			extraWeight := extraCheckerMemoryWeight(max(load.RootFileCount, load.TargetCount))
+			reserve := max(0, initialCheckers-1) * extraWeight
+			if soloExtraMemBudget > 0 {
+				reserve = min(reserve, soloExtraMemBudget)
+			}
+			weights[i] = estimateProgramMemoryWeight(true, load.RootFileCount, load.TargetCount, 1) + reserve
+		} else {
+			weights[i] = estimateProgramMemoryWeight(
+				load.CheckerCount > 0,
+				load.RootFileCount,
+				load.TargetCount,
+				initialCheckers,
+			)
+		}
 	}
 	needsScheduling := !plan.SingleThreaded && len(loads) > 1
 	var singleUnitAutofixCache *autofixNativeCache
@@ -112,38 +152,95 @@ func executeObservation(
 			reservation.finishBuild(0)
 			return prepared, err
 		}
+		// Multi-load scheduling governs elastic admission via load.ElasticCheckers
+		// on single-Program loads; single-load plans (reservation == nil) delegate
+		// per-Program elastic eligibility to lintExecution.run. When typed plugin
+		// rules run on a mode that will not shrink the checker pool post-native
+		// (PluginAfterNativeJoined, fix planning, or owner-leased pools), keep
+		// static checker accounting so a skipped native pass cannot leave an
+		// uninitialized multi-checker pool unbudgeted during plugin IPC.
+		canDowngradeTypedPlugin := policy.Plugin == PluginConcurrentJoined && !planChanges && !prepared.lease.hasOwnerRelease()
+		canUseElastic := needsScheduling &&
+			load.ElasticCheckers &&
+			!plan.SingleThreaded &&
+			prepared.allReclaimableElastic &&
+			prepared.reclaimableProgramCount == 1 &&
+			(!prepared.plugin.usesTypeCheckers() || canDowngradeTypedPlugin) &&
+			(prepared.native == nil || prepared.native.execution == nil || !prepared.native.execution.typeCheck)
 		if collectWeight {
 			effectiveRootFiles := load.RootFileCount
+			checkerGraphFiles := load.RootFileCount
 			if prepared.hasLoadedPrograms {
 				effectiveRootFiles = prepared.loadedWeightFiles
+				checkerGraphFiles = max(prepared.loadedCheckerGraphFiles, effectiveRootFiles)
 			}
 			effectiveCheckers := load.CheckerCount
 			if prepared.actualCheckerCount > 0 {
 				effectiveCheckers = prepared.actualCheckerCount
 			}
+			reservedElasticMem := 0
 			typed := load.CheckerCount > 0 || effectiveCheckers > 0
 			if typed {
-				prepared.perExtraCheckerWeight = extraCheckerMemoryWeight(max(effectiveRootFiles, load.TargetCount))
+				prepared.perExtraCheckerWeight = extraCheckerMemoryWeight(max(checkerGraphFiles, load.TargetCount))
+			}
+			if canUseElastic {
+				plannedMax := max(1, effectiveCheckers)
+				expectedCheckers := min(plannedMax, expectedElasticCap)
+				reservedElasticMem = max(0, expectedCheckers-1) * prepared.perExtraCheckerWeight
+				if soloExtraMemBudget > 0 {
+					reservedElasticMem = min(reservedElasticMem, soloExtraMemBudget)
+				}
+				effectiveCheckers = 1
+				if reservation == nil {
+					maxCheckers[i] = plannedMax
+				} else {
+					reservation.setMaxWantedShards(plannedMax)
+				}
+			} else if load.ElasticCheckers && reservation != nil {
+				wanted := max(1, effectiveCheckers)
+				reservation.ensureAtLeast(wanted)
+				reservation.setMaxWantedShards(wanted)
+			}
+			if load.TargetCount == 0 && effectiveRootFiles > 0 {
+				reconciledWork := max(int64(1), int64(effectiveRootFiles)*elasticEstimatedWorkUsPerFile)
+				if reservation == nil {
+					initialWorks[i] = reconciledWork
+				} else {
+					reservation.setRemainingWork(reconciledWork)
+				}
 			}
 			actualWeight := estimateProgramMemoryWeight(
 				typed,
 				effectiveRootFiles,
 				load.TargetCount,
-				effectiveCheckers,
+				1,
 			)
+			staticExtraCheckerMem := 0
+			if typed && effectiveCheckers > 1 {
+				staticExtraCheckerMem = (effectiveCheckers - 1) * prepared.perExtraCheckerWeight
+				actualWeight += staticExtraCheckerMem
+			}
 			var ownedASTs []*ast.SourceFile
 			if typed {
 				ownedASTs = prepared.loadedASTs
 			}
 			prepared.loadedASTs = nil
 			if reservation == nil {
-				weights[i] = actualWeight
+				weights[i] = actualWeight + reservedElasticMem
+				elasticReserves[i] = reservedElasticMem
+				staticExtraCheckerMems[i] = staticExtraCheckerMem
+				if !canUseElastic && load.ElasticCheckers {
+					estimates[i] = max(1, effectiveCheckers)
+					maxCheckers[i] = estimates[i]
+				}
 				prepared.loadedASTs = ownedASTs
 			} else {
-				reservation.finishBuildWithASTs(actualWeight, ownedASTs)
+				reservation.finishBuildWithASTsAndReserve(actualWeight, staticExtraCheckerMem, reservedElasticMem, ownedASTs)
 			}
 		}
-		if prepared.actualCheckerCount > 0 {
+		if canUseElastic {
+			retainedCheckers[i] = 1
+		} else if prepared.actualCheckerCount > 0 {
 			retainedCheckers[i] = prepared.actualCheckerCount
 		}
 		if prepared.lease.hasOwnerRelease() || planChanges {
@@ -152,8 +249,14 @@ func executeObservation(
 			// release unused native shards on ready()/done() and downgrade post-native.
 			reservation.retainUntilClose(retainedCheckers[i])
 		}
-		if prepared.native != nil && prepared.native.execution != nil && checkerFreeCaps[i] > 0 {
-			prepared.native.execution.options.checkerFreeWorkers = checkerFreeCaps[i]
+		if prepared.native != nil && prepared.native.execution != nil {
+			if canUseElastic {
+				prepared.native.execution.options.elasticEnabled = true
+				prepared.native.execution.options.perExtraCheckerWeight = prepared.perExtraCheckerWeight
+			}
+			if checkerFreeCaps[i] > 0 {
+				prepared.native.execution.options.checkerFreeWorkers = checkerFreeCaps[i]
+			}
 		}
 		prepared.plugin.resources = resources
 		if len(prepared.plugin.inputs) != 0 {
@@ -200,7 +303,12 @@ func executeObservation(
 			prepared[i] = preparedObservation{}
 			work.reservation = reservation
 			if reservation != nil {
-				reservation.finishBuildWithASTs(weights[i], work.loadedASTs)
+				reservation.finishBuildWithASTsAndReserve(
+					weights[i]-elasticReserves[i],
+					staticExtraCheckerMems[i],
+					elasticReserves[i],
+					work.loadedASTs,
+				)
 			} else {
 				clear(work.loadedASTs)
 			}
@@ -231,17 +339,19 @@ func executeObservation(
 		runScheduled := func(i int, reservation *programReservation) {
 			runUnit(i, reservation, nil)
 		}
-		memBudget, maxPrograms := effectiveSchedulingLimits(budget)
 		maxBuilding := 0
 		if prepared == nil {
 			maxBuilding = min(maxPrograms, maxConcurrentProgramBuilds)
 		}
-		newProgramAdmissionWithBuildCap(
+		admission := newProgramAdmissionWithBuildCap(
 			budget,
 			maxPrograms,
 			maxBuilding,
 			memBudget,
-		).runWithThinRoots(estimates, weights, thinRoots, runScheduled)
+		)
+		admission.soloExtraMemBudget = soloExtraMemBudget
+		admission.heap.limit = memLimit
+		admission.runWithTaskPlanAndWork(estimates, weights, thinRoots, maxCheckers, initialWorks, runScheduled)
 	}
 	result, err := mergeObservationUnits(results, index)
 	if err != nil {

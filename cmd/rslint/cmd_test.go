@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -3686,6 +3687,110 @@ func TestCLIFixTypeCheckDiamondNestedExtendsPropagatesLeafDependency(t *testing.
 			freshOut := freshStdout + freshStderr
 			if freshCode != 1 || !strings.Contains(freshOut, "TS2322") {
 				t.Fatalf("fresh rslint --type-check (%s) missed TS2322: code=%d out=%q", mode.name, freshCode, freshOut)
+			}
+		})
+	}
+}
+
+// Regression test: crossing the elastic checker-pool target threshold (19 -> 20
+// files) or enabling elastic helpers must preserve the original target query
+// order so order-sensitive TypeScript circular parameter default inference
+// produces the same diagnostics and exit code as single-threaded execution.
+func TestElasticTargetQueryOrderPreservedAcrossHelperThreshold(t *testing.T) {
+	prev := runtime.GOMAXPROCS(4)
+	t.Cleanup(func() { runtime.GOMAXPROCS(prev) })
+	const (
+		tsconfigText = `{"compilerOptions":{"strict":true,"noImplicitAny":false,"skipLibCheck":true,"target":"ES2022"},"include":["*.ts"]}`
+		fileAText    = "import { f } from './b';\nf();\n"
+		fileBText    = "/* eslint-disable @typescript-eslint/no-unsafe-assignment */\n" +
+			"// eslint-disable-next-line @typescript-eslint/no-unsafe-call\n" +
+			"export const f = (x = g()) => x;\n" +
+			"const g = (x = f()) => x;\n" +
+			"f();\n"
+	)
+
+	want := []string{
+		"@typescript-eslint/no-unsafe-call a.ts:2",
+		"@typescript-eslint/no-unsafe-call b.ts:4",
+		"@typescript-eslint/no-unsafe-call b.ts:5",
+	}
+
+	var heavyFiller strings.Builder
+	for i := range 40 {
+		fmt.Fprintf(&heavyFiller, "export const v%02d = %d;\n", i, i)
+	}
+	heavyFillerText := heavyFiller.String()
+
+	cases := []struct {
+		name           string
+		extraFiles     int
+		fillerText     string
+		singleThreaded bool
+	}{
+		{name: "19-files-default", extraFiles: 17, fillerText: "export const zero = 0;\n", singleThreaded: false},
+		{name: "20-files-default", extraFiles: 18, fillerText: "export const zero = 0;\n", singleThreaded: false},
+		{name: "20-files-single-threaded", extraFiles: 18, fillerText: "export const zero = 0;\n", singleThreaded: true},
+		{name: "64-files-with-helpers", extraFiles: 62, fillerText: heavyFillerText, singleThreaded: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := tspath.NormalizePath(osvfs.FS().Realpath(tspath.RootedPathFromAbsolute(t.TempDir())).AsString())
+			write := func(name, content string) {
+				t.Helper()
+				if err := os.WriteFile(tspath.ResolvePath(root, name), []byte(content), 0o644); err != nil {
+					t.Fatalf("write %s: %v", name, err)
+				}
+			}
+			write("tsconfig.json", tsconfigText)
+			write("a.ts", fileAText)
+			write("b.ts", fileBText)
+			for i := range tc.extraFiles {
+				write(fmt.Sprintf("f%02d.ts", i), tc.fillerText)
+			}
+
+			code, stdout, stderr := runLintCommandForTest(t, root, lintArgs{
+				ConfigCatalog: explicitConfigCatalogForTest(root, rslintconfig.RslintConfig{{
+					Files: []string{"*.ts"},
+					LanguageOptions: &rslintconfig.LanguageOptions{ParserOptions: &rslintconfig.ParserOptions{
+						Project: rslintconfig.ProjectPaths{"./tsconfig.json"},
+					}},
+					Plugins: []string{"@typescript-eslint"},
+					Rules: rslintconfig.Rules{
+						"@typescript-eslint/no-unsafe-assignment": "error",
+						"@typescript-eslint/no-unsafe-call":       "error",
+					},
+				}}),
+				Format:         "jsonline",
+				NoColor:        true,
+				SingleThreaded: tc.singleThreaded,
+			})
+			if code != 1 {
+				t.Fatalf("expected exit code 1, got %d (stdout=%q stderr=%q)", code, stdout, stderr)
+			}
+
+			var got []string
+			for line := range strings.SplitSeq(strings.TrimSpace(stdout), "\n") {
+				if strings.TrimSpace(line) == "" {
+					continue
+				}
+				var row struct {
+					RuleName string `json:"ruleName"`
+					FilePath string `json:"filePath"`
+					Range    struct {
+						Start struct {
+							Line int `json:"line"`
+						} `json:"start"`
+					} `json:"range"`
+				}
+				if err := json.Unmarshal([]byte(line), &row); err != nil {
+					t.Fatalf("unmarshal jsonline %q: %v", line, err)
+				}
+				got = append(got, fmt.Sprintf("%s %s:%d", row.RuleName, filepath.Base(row.FilePath), row.Range.Start.Line))
+			}
+			slices.Sort(got)
+			if !slices.Equal(got, want) {
+				t.Fatalf("diagnostics = %v, want %v (stdout=%q stderr=%q)", got, want, stdout, stderr)
 			}
 		})
 	}

@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"math/bits"
 	"runtime"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/web-infra-dev/rslint/internal/program"
@@ -45,12 +47,14 @@ func validatePrograms(sourcePrograms []*program.Program) error {
 // programRunOptions contains the run-scoped sinks and scheduling knobs that do
 // not change a prepared plan's meaning.
 type programRunOptions struct {
-	Cwd                  string
-	CollectExecutedRules bool
-	SingleThreaded       bool
-	Timing               *TimingCollector
-	reservation          *programReservation
-	checkerFreeWorkers   int
+	Cwd                   string
+	CollectExecutedRules  bool
+	SingleThreaded        bool
+	Timing                *TimingCollector
+	reservation           *programReservation
+	checkerFreeWorkers    int
+	elasticEnabled        bool
+	perExtraCheckerWeight int
 }
 
 // Keep checker-free lint shards large enough to amortize their goroutine,
@@ -462,7 +466,8 @@ func runLintRulesInProgramWithAutofix(
 	// Correctness never depends on the grouping: each task only uses the
 	// checker it acquired exclusively for its own shard.
 	ctx := context.Background()
-	checkerGroups := make(map[*checker.Checker][]int)
+	var plainIndices []int
+	var typedIndices []int
 	checkerFreeGeneration := true
 	for fileIndex := range filesToLint {
 		filePlan := &filesToLint[fileIndex]
@@ -498,12 +503,180 @@ func runLintRulesInProgramWithAutofix(
 			}
 		}
 		if !filePlan.hasTypeChecker {
-			checkerGroups[nil] = append(checkerGroups[nil], fileIndex)
+			plainIndices = append(plainIndices, fileIndex)
 			continue
 		}
-		chk, release := sourceProgram.TypeCheckerForFile(ctx, file)
+		typedIndices = append(typedIndices, fileIndex)
+	}
+
+	if opts.elasticEnabled &&
+		!opts.SingleThreaded &&
+		len(typedIndices) > 0 &&
+		sourceProgram.HasReclaimableCheckerPool() {
+		typedFiles := make([]*ast.SourceFile, len(typedIndices))
+		for pos, fileIndex := range typedIndices {
+			typedFiles[pos] = filesToLint[fileIndex].file
+		}
+		extraWeight := opts.perExtraCheckerWeight
+		if extraWeight <= 0 {
+			extraWeight = extraCheckerMemoryWeight(max(loadedProgramWeightFiles(sourceProgram), len(filesToLint)))
+		}
+		var tryClaim func(burst bool) (program.ElasticHelperClaim, bool)
+		soloBudget := 0
+		if opts.reservation != nil {
+			tryClaim = func(burst bool) (program.ElasticHelperClaim, bool) {
+				return opts.reservation.claimElasticChecker(extraWeight, burst)
+			}
+			soloBudget = opts.reservation.admission.soloExtraMemBudget
+		} else {
+			memLimit := hostMemoryLimit()
+			soloBudget = soloExtraCheckerMemoryBudget(memLimit)
+			soloLimiter := newSoloElasticLimiter(
+				max(1, runtime.GOMAXPROCS(0)),
+				soloBudget,
+				memLimit,
+			)
+			tryClaim = func(burst bool) (program.ElasticHelperClaim, bool) {
+				return soloLimiter.tryClaim(extraWeight, burst)
+			}
+		}
+		burstCap := burstCapForHost(runtime.GOMAXPROCS(0), soloBudget)
+		started := false
+		releasePrimary := sync.OnceFunc(func() {
+			opts.reservation.done()
+		})
+		onPrimaryDone := func() {
+			opts.reservation.markPrimaryDone()
+			if len(plainIndices) == 0 {
+				releasePrimary()
+			}
+		}
+		handled := func() bool {
+			defer func() {
+				if started {
+					releasePrimary()
+				}
+			}()
+			if !sourceProgram.RunElasticNativeLint(
+				ctx,
+				typedFiles,
+				program.ElasticNativeLintOptions{
+					AdaptiveBurstCap: burstCap,
+					TryClaim:         tryClaim,
+					OnStarted: func() {
+						started = true
+						opts.reservation.readyElastic()
+					},
+					OnRampUpDone:   opts.reservation.releaseReservedElasticMem,
+					OnPrimaryDone:  onPrimaryDone,
+					OnWorkProgress: opts.reservation.setRemainingWork,
+					OnWantedShards: opts.reservation.setMaxWantedShards,
+				},
+				func() func(pos int, chk *checker.Checker) {
+					registeredListeners := newListenerRegistry()
+					return func(pos int, chk *checker.Checker) {
+						lintFile(typedIndices[pos], chk, registeredListeners)
+					}
+				},
+			) {
+				return false
+			}
+			// Lint any plain (checker-free) files after RunElasticNativeLint
+			// releases primarySlot.mu and isolatedDeclMu.RLock(), avoiding AB-BA
+			// deadlocks on program.Cached UMD default-lib lookups. When many
+			// plain files remain on a multi-core host, fan them out across
+			// available CPU shards without leaking or double-releasing primary.
+			if len(plainIndices) > 0 && (ctx == nil || ctx.Err() == nil) {
+				workerCount := 1
+				extra := 0
+				var releasedExtra atomic.Int32
+				if !opts.SingleThreaded && len(plainIndices) > 1 {
+					desired := checkerFreeLintWorkerCount(len(plainIndices), runtime.GOMAXPROCS(0))
+					if desired > 1 {
+						if opts.reservation != nil {
+							workerCount = min(len(plainIndices), opts.reservation.claimShards(min(len(plainIndices), desired)))
+							if workerCount > 1 {
+								extra = workerCount - 1
+								defer func() {
+									for rem := extra - int(releasedExtra.Load()); rem > 0; rem-- {
+										opts.reservation.done()
+									}
+								}()
+							}
+						} else {
+							workerCount = min(len(plainIndices), desired)
+						}
+					}
+				}
+				if workerCount <= 1 {
+					registeredListeners := newListenerRegistry()
+					for _, fileIndex := range plainIndices {
+						lintFile(fileIndex, nil, registeredListeners)
+					}
+				} else {
+					plainWG := newLintWorkGroup(false)
+					for w := range workerCount {
+						start := (w * len(plainIndices)) / workerCount
+						end := ((w + 1) * len(plainIndices)) / workerCount
+						if start >= end {
+							continue
+						}
+						chunk := plainIndices[start:end]
+						releaseShard := w > 0 && extra > 0
+						plainWG.Queue(func() {
+							if releaseShard {
+								defer func() {
+									releasedExtra.Add(1)
+									opts.reservation.done()
+								}()
+							}
+							registeredListeners := newListenerRegistry()
+							for _, fileIndex := range chunk {
+								lintFile(fileIndex, nil, registeredListeners)
+							}
+						})
+					}
+					plainWG.RunAndWait()
+				}
+			}
+			return true
+		}()
+		if handled {
+			return result
+		}
+	}
+	checkerGroups := make(map[*checker.Checker][]int)
+	if len(plainIndices) > 0 {
+		checkerGroups[nil] = plainIndices
+	}
+	for _, fileIndex := range typedIndices {
+		chk, release := sourceProgram.TypeCheckerForFile(ctx, filesToLint[fileIndex].file)
 		release()
 		checkerGroups[chk] = append(checkerGroups[chk], fileIndex)
+	}
+	if opts.elasticEnabled && opts.reservation != nil {
+		// Elastic mode was skipped (for example plugin-only or plain-only loads)
+		// or fell back to static sharding (for example a concurrently
+		// initialized checker pool). Convert the reserve into charged static
+		// checker weight for any active multi-checker pool before releasing
+		// unused headroom or waking sibling Programs.
+		typedCheckers := len(checkerGroups)
+		if _, hasPlain := checkerGroups[nil]; hasPlain {
+			typedCheckers--
+		}
+		liveCheckers := typedCheckers
+		if sourceProgram.HasReclaimableCheckerPool() && !sourceProgram.CanRunElasticNativeLint() {
+			liveCheckers = max(liveCheckers, sourceProgram.ConfiguredCheckerCount())
+		}
+		neededExtraWeight := 0
+		if liveCheckers > 1 {
+			extraWeight := opts.perExtraCheckerWeight
+			if extraWeight <= 0 {
+				extraWeight = extraCheckerMemoryWeight(max(loadedProgramWeightFiles(sourceProgram), len(filesToLint)))
+			}
+			neededExtraWeight = (liveCheckers - 1) * extraWeight
+		}
+		opts.reservation.commitStaticFallbackCheckers(neededExtraWeight)
 	}
 
 	shards := make([]lintShard, 0, len(checkerGroups))

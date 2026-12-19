@@ -8,9 +8,11 @@ import (
 	"sort"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/web-infra-dev/rslint/internal/linter/sysmem"
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 )
@@ -144,6 +146,7 @@ func (e *lintExecution) typeCheckWork(source *program.Program) int {
 
 func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]collectedTypeCheckDiagnostic) {
 	defer e.close()
+	defer e.options.reservation.releaseReservedElasticMem()
 	result := &LintResult{ExecutedRules: make(map[string]struct{})}
 	programResults := make([]programLintResult, len(e.programs))
 	var typeResults [][]collectedTypeCheckDiagnostic
@@ -186,7 +189,7 @@ func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]
 		if e.completePrograms && e.typeCheck {
 			typeResults = make([][]collectedTypeCheckDiagnostic, len(e.programs))
 		}
-		runProgram := func(index int, reservation *programReservation) {
+		runProgram := func(index int, reservation *programReservation, elasticMode bool, perExtraCheckerWeight int) {
 			task := e.programs[index]
 			e.programs[index] = nil
 			var slot *autofixProgramSlot
@@ -195,6 +198,7 @@ func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]
 				programSlots[index] = nil
 			}
 			defer func() { *task = programLintPlan{} }()
+			defer reservation.releaseReservedElasticMem()
 			if slot != nil && slot.reuseProject {
 				reservation.ready(0)
 				for fileIdx := range task.files {
@@ -218,6 +222,10 @@ func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]
 			}
 			options := e.options
 			options.reservation = reservation
+			if e.options.reservation == nil {
+				options.elasticEnabled = elasticMode
+				options.perExtraCheckerWeight = perExtraCheckerWeight
+			}
 			programResults[index] = runLintRulesInProgramWithAutofix(task, options, consumer, slot)
 			if slot != nil {
 				slot.finishProgram(task.program, programResults[index].executedRules)
@@ -226,49 +234,89 @@ func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]
 		if len(e.programs) == 1 && e.options.reservation != nil {
 			// Loading already acquired this reservation. Transfer its progress
 			// notifications to the native shards instead of admitting twice.
-			runProgram(0, e.options.reservation)
+			runProgram(0, e.options.reservation, e.options.elasticEnabled, e.options.perExtraCheckerWeight)
 		} else {
 			budget := max(1, runtime.GOMAXPROCS(0))
-			var memBudget, maxPrograms int
-			var estimates, weights []int
+			var memBudget, maxPrograms, soloExtraMemBudget int
+			var memLimit sysmem.MemoryLimit
+			var estimates, weights, elasticReserves, elasticExtraWeights, maxCheckers []int
+			var elasticPrograms []bool
+			var initialWorks []int64
 			needsAdmission := false
+			hasElasticProgram := false
 			if !e.options.SingleThreaded && len(e.programs) > 1 {
-				memBudget, maxPrograms = effectiveSchedulingLimits(budget)
+				memBudget, maxPrograms, soloExtraMemBudget, memLimit = effectiveElasticSchedulingLimits(budget)
 				estimates = make([]int, len(e.programs))
 				weights = make([]int, len(e.programs))
+				elasticReserves = make([]int, len(e.programs))
+				elasticExtraWeights = make([]int, len(e.programs))
+				elasticPrograms = make([]bool, len(e.programs))
+				maxCheckers = make([]int, len(e.programs))
+				initialWorks = make([]int64, len(e.programs))
+				expectedCap := max(1, budget/max(1, maxPrograms))
 				totalShards, totalWeight := 0, 0
 				for index, task := range e.programs {
 					if index < len(programSlots) && programSlots[index] != nil && programSlots[index].reuseProject {
 						continue
 					}
 					preceding := e.typeCheckWork(task.program)
-					estimates[index] = max(estimateProgramLintShards(task, budget), preceding)
-					weights[index] = e.estimateProgramMemoryWeight(task)
+					elastic := e.options.reservation == nil &&
+						preceding == 0 &&
+						isElasticProgram(task.program, e.options.SingleThreaded, e.typeCheck)
+					initialWorks[index] = max(int64(1), int64(max(len(task.files), 1))*elasticEstimatedWorkUsPerFile)
+					if elastic {
+						hasElasticProgram = true
+						elasticPrograms[index] = true
+						weightFiles := loadedProgramWeightFiles(task.program)
+						hintCheckers := programCheckerHint(task.program)
+						expectedCheckers := min(hintCheckers, expectedCap)
+						extraWeight := extraCheckerMemoryWeight(max(weightFiles, len(task.files)))
+						reserve := max(0, expectedCheckers-1) * extraWeight
+						if soloExtraMemBudget > 0 {
+							reserve = min(reserve, soloExtraMemBudget)
+						}
+						estimates[index] = estimateElasticProgramLintShards(task, budget)
+						maxCheckers[index] = max(estimates[index], hintCheckers)
+						weights[index] = estimateProgramMemoryWeight(true, weightFiles, len(task.files), 1) + reserve
+						elasticReserves[index] = reserve
+						elasticExtraWeights[index] = extraWeight
+					} else {
+						estimates[index] = max(estimateProgramLintShards(task, budget), preceding)
+						maxCheckers[index] = estimates[index]
+						weights[index] = e.estimateProgramMemoryWeight(task)
+					}
 					totalShards += estimates[index]
 					totalWeight += weights[index]
 				}
 				needsAdmission = len(e.programs) > maxPrograms ||
 					totalShards > budget ||
-					totalWeight > memBudget
+					totalWeight > memBudget ||
+					hasElasticProgram
 			}
 			if !e.options.SingleThreaded && needsAdmission {
-				runWithWeightedProgramAdmission(
-					estimates,
-					weights,
-					budget,
-					maxPrograms,
-					memBudget,
-					runProgram,
-				)
+				admission := newProgramAdmission(budget, maxPrograms, memBudget)
+				admission.soloExtraMemBudget = soloExtraMemBudget
+				admission.heap.limit = memLimit
+				admission.runWithTaskPlanAndWork(estimates, weights, nil, maxCheckers, initialWorks, func(index int, reservation *programReservation) {
+					if elasticReserves[index] > 0 {
+						reservation.splitReservedElasticMem(elasticReserves[index])
+					}
+					runProgram(index, reservation, elasticPrograms[index], elasticExtraWeights[index])
+				})
 			} else {
 				work := newLintWorkGroup(e.options.SingleThreaded)
 				for index := range e.programs {
-					work.Queue(func() { runProgram(index, nil) })
+					elasticMode := isElasticProgram(e.programs[index].program, e.options.SingleThreaded, e.typeCheck)
+					work.Queue(func() { runProgram(index, nil, elasticMode, 0) })
 				}
 				work.RunAndWait()
 			}
 		}
 		e.programs = nil
+	} else if e.options.reservation != nil {
+		// No native programs to run (e.g. plugin-only load with nil RulesForFile):
+		// release phantom wanted-shard demand immediately before any plugin IPC.
+		e.options.reservation.ready(0)
 	}
 	// Delay detaching type diagnostics until native work has established
 	// whether each project can actually be replayed.
@@ -293,6 +341,31 @@ func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]
 	// The caller publishes type diagnostics after every native report and
 	// chooses dedupe survivors in this original Program order.
 	return result, typeResults
+}
+
+func isElasticProgram(source *program.Program, singleThreaded bool, typeCheck bool) bool {
+	if singleThreaded || typeCheck || source == nil {
+		return false
+	}
+	return source.CanRunElasticNativeLint()
+}
+
+func estimateElasticProgramLintShards(plan *programLintPlan, maxWorkers int) int {
+	capable, plain := 0, 0
+	for _, file := range plan.files {
+		if file.rules == nil || len(file.rules.native) == 0 {
+			continue
+		}
+		if file.hasTypeChecker {
+			capable++
+		} else {
+			plain++
+		}
+	}
+	if capable == 0 {
+		return max(1, checkerFreeLintWorkerCount(plain, maxWorkers))
+	}
+	return 1
 }
 
 // estimateProgramLintShards reads only the frozen native file projection. It
@@ -336,10 +409,11 @@ func programCheckerHint(source *program.Program) int {
 }
 
 const (
-	// maxAdmittedPrograms caps resident Programs actively building or running
-	// native checkers at once so high-core machines saturate cores (up to 4 x 4 =
-	// 16 checkers) without multiplying concurrent AST/checker heaps or GC churn.
-	maxAdmittedPrograms = 4
+	// maxAdmittedPrograms is the baseline concurrent Program cap up to 19 cores
+	// (4 x 4 = 16 checkers); maxAdmittedProgramsCeiling bounds smooth scaling on
+	// 20-64+ core high-RAM servers without unbounded resident AST/checker heaps.
+	maxAdmittedPrograms        = 4
+	maxAdmittedProgramsCeiling = 16
 
 	// maxConcurrentProgramBuilds bounds simultaneous pending Acquire() calls on
 	// thin-root units (GenerationLoad.ThinRoot) so post-Acquire weight
@@ -363,13 +437,20 @@ const (
 
 	// Weight model constants in file-equivalent units (~1 MiB per unit on
 	// typical TypeScript graphs):
-	typedProgramBaseWeight  = 150 // bundled lib.d.ts, @types/*, and first checker
-	maxExtraCheckerWeight   = 80  // per additional checker in a medium/large Program
-	minExtraCheckerWeight   = 35  // per additional checker in a small Program
-	untypedProgramMinWeight = 60  // minimum floor for checker-free AST batches
+	typedProgramBaseWeight        = 150 // bundled lib.d.ts, @types/*, and first checker
+	maxExtraCheckerWeight         = 80  // per additional checker in a medium/large Program (<= 8k files)
+	minExtraCheckerWeight         = 35  // per additional checker in a small Program
+	largeExtraCheckerSlopeStart   = 8_000
+	largeExtraCheckerSlopeDiv     = 100
+	hugeExtraCheckerWeight        = 240  // smooth upper bound per additional checker on >=24k-file graphs
+	untypedProgramMinWeight       = 60   // minimum floor for checker-free AST batches
+	elasticEstimatedWorkUsPerFile = 5000 // ~5ms/file prior matching OnWorkProgress microsecond units
 )
 
 func extraCheckerMemoryWeight(files int) int {
+	if files > largeExtraCheckerSlopeStart {
+		return min(hugeExtraCheckerWeight, maxExtraCheckerWeight+(files-largeExtraCheckerSlopeStart)/largeExtraCheckerSlopeDiv)
+	}
 	return min(maxExtraCheckerWeight, max(minExtraCheckerWeight, files/2))
 }
 
@@ -404,11 +485,104 @@ func (e *lintExecution) estimateProgramMemoryWeight(plan *programLintPlan) int {
 }
 
 type scheduledProgramTask struct {
-	index    int
-	estimate int
-	weight   int
-	thinRoot bool
-	skipped  int
+	index       int
+	estimate    int
+	maxCheckers int
+	weight      int
+	initialWork int64
+	thinRoot    bool
+	skipped     int
+}
+
+// heapController provides closed-loop runtime heap feedback using lock-free
+// runtime/metrics samples cached for heapSampleInterval, with separate soft
+// stop-scale-up, high GC-gated yield, and emergency yield watermarks to avoid
+// sawtooth jitter or thundering-herd scale-downs. All methods require the
+// caller's mutex to be held.
+type heapController struct {
+	limit              sysmem.MemoryLimit
+	snap               runtimeHeapSnapshot
+	sampledAt          time.Time
+	hasSample          bool
+	lastYieldGC        uint64
+	hasYielded         bool
+	lastEmergencyYield time.Time
+}
+
+func (h *heapController) sampleLocked() runtimeHeapSnapshot {
+	now := heapClockNow()
+	if h.hasSample && heapSampleInterval > 0 && now.Sub(h.sampledAt) < heapSampleInterval {
+		return h.snap
+	}
+	h.snap = readRuntimeHeap()
+	h.sampledAt = now
+	h.hasSample = true
+	return h.snap
+}
+
+func (h *heapController) blocksScaleUpLocked(burst bool) bool {
+	snap := h.sampleLocked()
+	th := computeHeapPressureThresholds(h.limit, snap.goMemLimit)
+	if th.softStopBytes == 0 {
+		return false
+	}
+	limitBytes := th.softStopBytes
+	if burst {
+		limitBytes = th.burstSoftStopBytes
+	}
+	return max(snap.liveBytes, snap.inUseBytes) >= limitBytes
+}
+
+// blocksProgramAdmissionLocked gates admitting an additional concurrent Program
+// when retained live heap has reached the soft-stop watermark (70% GOMEMLIMIT /
+// 55% host RAM) or active allocated footprint has reached the emergency-yield
+// watermark (92% / 80%), avoiding sawtooth stalls on transient pre-GC garbage.
+// Callers always admit when activeUnits == 0 so forward progress is guaranteed
+// even before a GC cycle completes.
+func (h *heapController) blocksProgramAdmissionLocked() bool {
+	snap := h.sampleLocked()
+	th := computeHeapPressureThresholds(h.limit, snap.goMemLimit)
+	if th.softStopBytes == 0 {
+		return false
+	}
+	if snap.liveBytes >= th.softStopBytes {
+		return true
+	}
+	return th.emergencyYieldBytes > 0 && snap.inUseBytes >= th.emergencyYieldBytes
+}
+
+func (h *heapController) requestsYieldLocked(burst bool) (yield bool, emergency bool, snap runtimeHeapSnapshot) {
+	snap = h.sampleLocked()
+	th := computeHeapPressureThresholds(h.limit, snap.goMemLimit)
+	yieldBytes := th.highYieldBytes
+	if burst {
+		// Burst helpers stop scaling up at burstSoftStopBytes (56%/44%) and
+		// yield on sawtooth-free live heap at softStopBytes (70%/55%), keeping
+		// an 11-14% hysteresis band and GC-cycle anti-stampede gating.
+		yieldBytes = th.softStopBytes
+	}
+	if yieldBytes == 0 {
+		return false, false, snap
+	}
+	now := heapClockNow()
+	if th.emergencyYieldBytes > 0 && snap.inUseBytes >= th.emergencyYieldBytes {
+		if h.lastEmergencyYield.IsZero() || now.Sub(h.lastEmergencyYield) >= emergencyYieldCooldown || (!h.hasYielded || snap.gcCycles > h.lastYieldGC) {
+			return true, true, snap
+		}
+		return false, false, snap
+	}
+	if snap.liveBytes >= yieldBytes && (!h.hasYielded || snap.gcCycles > h.lastYieldGC) {
+		return true, false, snap
+	}
+	return false, false, snap
+}
+
+func (h *heapController) commitYieldLocked(snap runtimeHeapSnapshot, emergency bool) {
+	h.hasYielded = true
+	h.lastYieldGC = snap.gcCycles
+	if emergency {
+		h.lastEmergencyYield = heapClockNow()
+	}
 }
 
 // programAdmission reserves unfinished shards and resident memory weight before
@@ -421,37 +595,65 @@ type liveASTRefs struct {
 }
 
 type programAdmission struct {
-	mu               sync.Mutex
-	changed          chan struct{}
-	limit            int
-	maxPrograms      int
-	maxBuilding      int
-	memBudget        int
-	shards           int
-	programs         int
-	building         int
-	activeUnits      int
-	privateMemUsed   int
-	programASTCount  int
-	retainedASTCount int
-	liveASTs         map[*ast.SourceFile]liveASTRefs
+	mu                 sync.Mutex
+	changed            chan struct{}
+	limit              int
+	maxPrograms        int
+	maxBuilding        int
+	memBudget          int
+	soloExtraMemBudget int
+	shards             int
+	programs           int
+	building           int
+	activeUnits        int
+	privateMemUsed     int
+	programASTCount    int
+	retainedASTCount   int
+	liveASTs           map[*ast.SourceFile]liveASTRefs
+	activePrograms     []*programReservation
+	pending            []scheduledProgramTask
+	lastMemYieldAt     time.Time
+	heap               heapController
 }
 
 type programReservation struct {
-	admission           *programAdmission
-	remaining           int                          // protected by admission.mu
-	retained            int                          // minimum capacity until close, protected by admission.mu
-	memWeight           int                          // private Program or base plugin weight, protected by admission.mu
-	syntaxWeight        int                          // independent detached syntax-session AST weight, protected by admission.mu
-	pluginBaseWeight    int                          // active post-native syntax-plugin floor, protected by admission.mu
-	syntaxParsedASTs    int                          // detached ASTs parsed in syntaxSessionData, protected by admission.mu
-	programASTs         []*ast.SourceFile            // live first-party ASTs while Program is held, protected by admission.mu
-	pluginASTs          map[*ast.SourceFile]struct{} // pending plugin input ASTs, protected by admission.mu
-	retainedASTs        []*ast.SourceFile            // post-native response ASTs retained until close, protected by admission.mu
-	pluginASTsPooled    bool                         // whether pluginASTs are registered in liveASTs, protected by admission.mu
-	syntaxSessionClosed bool                         // protected by admission.mu
-	holdsProgram        bool                         // protected by admission.mu
-	building            bool                         // protected by admission.mu
+	admission             *programAdmission
+	remaining             int                          // protected by admission.mu
+	retained              int                          // minimum capacity until close, protected by admission.mu
+	elasticShards         int                          // active on-demand elastic helper shards, protected by admission.mu
+	maxWantedShards       int                          // upper bound on shards this Program can use, protected by admission.mu
+	remainingWork         int64                        // live remaining syntax work for weighted fair share, protected by admission.mu
+	memWeight             int                          // private Program or base plugin weight, protected by admission.mu
+	staticExtraCheckerMem int                          // static extra-checker weight included in memWeight, protected by admission.mu
+	reservedElasticMem    int                          // pre-reserved headroom for initial elastic ramp-up, protected by admission.mu
+	elasticMem            int                          // active on-demand elastic helper memory weight, protected by admission.mu
+	syntaxWeight          int                          // independent detached syntax-session AST weight, protected by admission.mu
+	pluginBaseWeight      int                          // active post-native syntax-plugin floor, protected by admission.mu
+	syntaxParsedASTs      int                          // detached ASTs parsed in syntaxSessionData, protected by admission.mu
+	programASTs           []*ast.SourceFile            // live first-party ASTs while Program is held, protected by admission.mu
+	pluginASTs            map[*ast.SourceFile]struct{} // pending plugin input ASTs, protected by admission.mu
+	retainedASTs          []*ast.SourceFile            // post-native response ASTs retained until close, protected by admission.mu
+	pluginASTsPooled      bool                         // whether pluginASTs are registered in liveASTs, protected by admission.mu
+	syntaxSessionClosed   bool                         // protected by admission.mu
+	holdsProgram          bool                         // protected by admission.mu
+	building              bool                         // protected by admission.mu
+	closed                bool                         // protected by admission.mu
+}
+
+func (r *programReservation) totalShardsLocked() int {
+	return r.remaining + r.elasticShards
+}
+
+func (a *programAdmission) removeActiveProgramLocked(target *programReservation) {
+	for i, candidate := range a.activePrograms {
+		if candidate == target {
+			last := len(a.activePrograms) - 1
+			a.activePrograms[i] = a.activePrograms[last]
+			a.activePrograms[last] = nil
+			a.activePrograms = a.activePrograms[:last]
+			return
+		}
+	}
 }
 
 func (a *programAdmission) memUsedLocked() int {
@@ -569,6 +771,27 @@ func (a *programAdmission) runWithThinRoots(
 	thinRoots []bool,
 	run func(int, *programReservation),
 ) {
+	a.runWithTaskPlan(estimates, weights, thinRoots, nil, run)
+}
+
+func (a *programAdmission) runWithTaskPlan(
+	estimates []int,
+	weights []int,
+	thinRoots []bool,
+	maxCheckers []int,
+	run func(int, *programReservation),
+) {
+	a.runWithTaskPlanAndWork(estimates, weights, thinRoots, maxCheckers, nil, run)
+}
+
+func (a *programAdmission) runWithTaskPlanAndWork(
+	estimates []int,
+	weights []int,
+	thinRoots []bool,
+	maxCheckers []int,
+	initialWorks []int64,
+	run func(int, *programReservation),
+) {
 	if len(estimates) == 0 {
 		return
 	}
@@ -579,11 +802,22 @@ func (a *programAdmission) runWithThinRoots(
 			weight = max(0, weights[index])
 		}
 		thinRoot := index < len(thinRoots) && thinRoots[index]
+		est := max(0, estimate)
+		wanted := est
+		if index < len(maxCheckers) && maxCheckers[index] > wanted {
+			wanted = maxCheckers[index]
+		}
+		var work int64
+		if index < len(initialWorks) && initialWorks[index] > 0 {
+			work = initialWorks[index]
+		}
 		pending[index] = scheduledProgramTask{
-			index:    index,
-			estimate: max(0, estimate),
-			weight:   weight,
-			thinRoot: thinRoot,
+			index:       index,
+			estimate:    est,
+			maxCheckers: wanted,
+			weight:      weight,
+			initialWork: work,
+			thinRoot:    thinRoot,
 		}
 	}
 	// Schedule heaviest units first (LPT) whenever memory budgeting is active
@@ -595,13 +829,17 @@ func (a *programAdmission) runWithThinRoots(
 			return cmp.Compare(right.weight, left.weight)
 		})
 	}
+	a.mu.Lock()
+	a.pending = pending
+	a.mu.Unlock()
+
 	var workers sync.WaitGroup
 	var panics workerPanic
-	for len(pending) > 0 {
-		if panics.aborted.Load() {
+	for !panics.aborted.Load() {
+		index, reservation, ok := a.acquireNext()
+		if !ok {
 			break
 		}
-		index, reservation := a.acquireNext(&pending)
 		if panics.aborted.Load() {
 			reservation.close()
 			break
@@ -613,20 +851,37 @@ func (a *programAdmission) runWithThinRoots(
 			panics.run(func() { run(index, reservation) })
 		}()
 	}
+	a.mu.Lock()
+	a.pending = nil
+	a.mu.Unlock()
 	workers.Wait()
 	panics.rethrow()
 }
 
-func (a *programAdmission) canFitLocked(weight int, thinRoot bool) bool {
+func (a *programAdmission) canFitLocked(weight int, thinRoot bool, heapBlocked bool) bool {
+	if a.activeUnits == 0 {
+		return true
+	}
+	if heapBlocked {
+		return false
+	}
 	needsBuildSlot := a.maxBuilding > 0 && thinRoot
-	return a.activeUnits == 0 || (a.shards < a.limit &&
+	return a.shards < a.limit &&
 		a.programs < a.maxPrograms &&
 		(!needsBuildSlot || a.building < a.maxBuilding) &&
 		a.activeUnits < a.maxPrograms+maxDetachedPluginUnits &&
-		(a.memBudget <= 0 || a.memUsedLocked()+weight <= a.memBudget))
+		(a.memBudget <= 0 || a.memUsedLocked()+weight <= a.memBudget)
 }
 
 func (a *programAdmission) reserveLocked(estimate int, weight int, thinRoot bool) *programReservation {
+	return a.reserveTaskLocked(estimate, estimate, weight, thinRoot)
+}
+
+func (a *programAdmission) reserveTaskLocked(estimate int, maxCheckers int, weight int, thinRoot bool) *programReservation {
+	return a.reserveTaskWithWorkLocked(estimate, maxCheckers, weight, 0, thinRoot)
+}
+
+func (a *programAdmission) reserveTaskWithWorkLocked(estimate int, maxCheckers int, weight int, initialWork int64, thinRoot bool) *programReservation {
 	// Always admit at least one unit when completely empty, including one
 	// larger than the shard or memory budget, guaranteeing forward progress.
 	tracksBuild := a.maxBuilding > 0 && thinRoot
@@ -637,28 +892,41 @@ func (a *programAdmission) reserveLocked(estimate int, weight int, thinRoot bool
 	}
 	a.activeUnits++
 	a.privateMemUsed += weight
-	return &programReservation{
-		admission:    a,
-		remaining:    estimate,
-		memWeight:    weight,
-		holdsProgram: true,
-		building:     tracksBuild,
+	work := initialWork
+	if work <= 0 {
+		work = 1
 	}
+	res := &programReservation{
+		admission:       a,
+		remaining:       estimate,
+		maxWantedShards: max(estimate, maxCheckers),
+		remainingWork:   work,
+		memWeight:       weight,
+		holdsProgram:    true,
+		building:        tracksBuild,
+	}
+	a.activePrograms = append(a.activePrograms, res)
+	return res
 }
 
 func (a *programAdmission) selectNextLocked(pending *[]scheduledProgramTask) (int, *programReservation, bool) {
+	return a.selectNextWithHeapLocked(pending, a.activeUnits > 0 && a.heap.blocksProgramAdmissionLocked())
+}
+
+func (a *programAdmission) selectNextWithHeapLocked(pending *[]scheduledProgramTask, heapBlocked bool) (int, *programReservation, bool) {
 	queue := *pending
 	head := queue[0]
-	if a.canFitLocked(head.weight, head.thinRoot) {
+	if a.canFitLocked(head.weight, head.thinRoot, heapBlocked) {
 		*pending = queue[1:]
-		return head.index, a.reserveLocked(head.estimate, head.weight, head.thinRoot), true
+		return head.index, a.reserveTaskWithWorkLocked(head.estimate, head.maxCheckers, head.weight, head.initialWork, head.thinRoot), true
 	}
 	// Non-blocking backfill: search for a lighter unit only when shard and
 	// Program slots are open and head is waiting for memory headroom (or when no
 	// active Program remains while an earlier oversized unit finishes its
 	// detached plugin tail) within head's bounded skip limit.
 	headOversized := a.memBudget > 0 && head.weight > a.memBudget
-	if (!headOversized || a.programs == 0) &&
+	if !heapBlocked &&
+		(!headOversized || a.programs == 0) &&
 		head.skipped < min(a.maxPrograms, maxBackfillSkips) &&
 		a.shards < a.limit &&
 		a.programs < a.maxPrograms &&
@@ -669,27 +937,568 @@ func (a *programAdmission) selectNextLocked(pending *[]scheduledProgramTask) (in
 			return queue[1+k].weight <= remainingBudget
 		})
 		for ; j < len(queue); j++ {
-			if a.canFitLocked(queue[j].weight, queue[j].thinRoot) {
+			if a.canFitLocked(queue[j].weight, queue[j].thinRoot, false) {
 				chosen := queue[j]
 				queue[0].skipped++
 				*pending = slices.Delete(queue, j, j+1)
-				return chosen.index, a.reserveLocked(chosen.estimate, chosen.weight, chosen.thinRoot), true
+				return chosen.index, a.reserveTaskWithWorkLocked(chosen.estimate, chosen.maxCheckers, chosen.weight, chosen.initialWork, chosen.thinRoot), true
 			}
 		}
 	}
 	return 0, nil, false
 }
 
-func (a *programAdmission) acquireNext(pending *[]scheduledProgramTask) (int, *programReservation) {
+func (a *programAdmission) acquireNext() (int, *programReservation, bool) {
 	for {
 		a.mu.Lock()
-		index, res, ok := a.selectNextLocked(pending)
+		if len(a.pending) == 0 {
+			a.mu.Unlock()
+			return 0, nil, false
+		}
+		// Sample heap admission gate once per lock acquisition so head check,
+		// backfill, and waitForHeap observe one consistent decision without
+		// drift across heapSampleInterval boundaries.
+		heapBlocked := a.activeUnits > 0 && a.heap.blocksProgramAdmissionLocked()
+		index, res, ok := a.selectNextWithHeapLocked(&a.pending, heapBlocked)
+		waitForHeap := !ok && heapBlocked &&
+			a.shards < a.limit &&
+			a.programs < a.maxPrograms &&
+			a.activeUnits < a.maxPrograms+maxDetachedPluginUnits
 		a.mu.Unlock()
 		if ok {
-			return index, res
+			return index, res, true
+		}
+		if waitForHeap {
+			timer := time.NewTimer(heapAdmissionPollInterval)
+			select {
+			case <-a.changed:
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+			case <-timer.C:
+			}
+			continue
 		}
 		<-a.changed
 	}
+}
+
+// pendingShardReserveLocked counts how many currently queued units could be
+// admitted immediately (bounded by remaining maxPrograms slots and memory/build
+// limits), so elastic helper expansion leaves enough CPU shards open for
+// pending Program builds instead of stalling the admission pipeline.
+func (a *programAdmission) pendingShardReserveLocked() int {
+	if len(a.pending) == 0 ||
+		a.programs >= a.maxPrograms ||
+		a.activeUnits >= a.maxPrograms+maxDetachedPluginUnits ||
+		(a.activeUnits > 0 && a.heap.blocksProgramAdmissionLocked()) {
+		return 0
+	}
+	maxMore := min(
+		len(a.pending),
+		a.maxPrograms-a.programs,
+		a.maxPrograms+maxDetachedPluginUnits-a.activeUnits,
+	)
+	if maxMore <= 0 {
+		return 0
+	}
+	memUsed := a.memUsedLocked()
+	building := a.building
+	fits := func(task scheduledProgramTask) bool {
+		if a.maxBuilding > 0 && task.thinRoot && building >= a.maxBuilding {
+			return false
+		}
+		if a.memBudget > 0 && memUsed+task.weight > a.memBudget {
+			return false
+		}
+		return true
+	}
+	head := a.pending[0]
+	if fits(head) {
+		reserved := 1
+		memUsed += head.weight
+		if a.maxBuilding > 0 && head.thinRoot {
+			building++
+		}
+		for i := 1; i < len(a.pending) && reserved < maxMore; i++ {
+			next := a.pending[i]
+			if !fits(next) {
+				break
+			}
+			reserved++
+			memUsed += next.weight
+			if a.maxBuilding > 0 && next.thinRoot {
+				building++
+			}
+		}
+		return reserved
+	}
+	headOversized := a.memBudget > 0 && head.weight > a.memBudget
+	if (!headOversized || a.programs == 0) &&
+		head.skipped < min(a.maxPrograms, maxBackfillSkips) &&
+		a.memBudget > 0 {
+		remainingBudget := a.memBudget - memUsed
+		j := 1 + sort.Search(len(a.pending)-1, func(k int) bool {
+			return a.pending[1+k].weight <= remainingBudget
+		})
+		for ; j < len(a.pending); j++ {
+			if fits(a.pending[j]) {
+				return 1
+			}
+		}
+	}
+	return 0
+}
+
+// splitReservedElasticMem reclassifies up to reserved units of r.memWeight
+// into r.reservedElasticMem without changing admission's total private memory,
+// so initial elastic ramp-up consumes the pre-reserved headroom before
+// releasing any unused portion.
+func (r *programReservation) splitReservedElasticMem(reserved int) {
+	if r == nil || reserved <= 0 {
+		return
+	}
+	a := r.admission
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if r.closed || !r.holdsProgram {
+		return
+	}
+	move := min(r.memWeight, reserved)
+	r.memWeight -= move
+	r.reservedElasticMem += move
+}
+
+// releaseReservedElasticMem refunds any pre-reserved elastic checker headroom
+// that was not claimed during initial ramp-up and wakes waiting units.
+func (r *programReservation) releaseReservedElasticMem() {
+	if r == nil {
+		return
+	}
+	a := r.admission
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if r.closed || r.reservedElasticMem == 0 {
+		return
+	}
+	a.privateMemUsed -= r.reservedElasticMem
+	r.reservedElasticMem = 0
+	a.notify()
+}
+
+// commitStaticFallbackCheckers reconciles memory accounting when an elastic
+// reservation skips elastic execution or falls back to static multi-checker
+// sharding. It charges neededExtraWeight into r.memWeight and
+// r.staticExtraCheckerMem (absorbing r.reservedElasticMem first and adding any
+// deficit so active static checkers are never unbudgeted) and refunds only
+// surplus reservedElasticMem above neededExtraWeight.
+func (r *programReservation) commitStaticFallbackCheckers(neededExtraWeight int) {
+	if r == nil {
+		return
+	}
+	neededExtraWeight = max(0, neededExtraWeight)
+	a := r.admission
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if r.closed || !r.holdsProgram {
+		return
+	}
+	prevTotal := a.memUsedLocked()
+	delta := neededExtraWeight - r.reservedElasticMem
+	a.privateMemUsed += delta
+	r.memWeight += neededExtraWeight
+	r.staticExtraCheckerMem += neededExtraWeight
+	r.reservedElasticMem = 0
+	if a.memUsedLocked() < prevTotal {
+		a.notify()
+	}
+}
+
+type fairShareSnapshot struct {
+	otherReserve   int
+	targetShare    int
+	starvedSibling bool
+	maxSibWork     int64
+	maxSibShards   int
+}
+
+const maxNormalizedFairShareWork = int64(1) << 40
+
+func normalizedFairShareWork(w int64) int64 {
+	return max(int64(1), min(w, maxNormalizedFairShareWork))
+}
+
+// fairShareReserveLocked distributes available CPU shards (excluding pending
+// admission reserves, detached plugin tails, and draining Programs) across
+// active Programs with demand using exact highest-averages minimax allocation:
+// every active Program receives a starvation-free 1-shard floor when avail >= n
+// (or top-avail by remainingWork when avail < n), and each spare shard goes to
+// the uncapped Program maximizing remainingWork / shares[i], provably
+// minimizing max_i (remainingWork_i / shares_i) without heap allocation.
+func (a *programAdmission) fairShareReserveLocked(target *programReservation, pendingReserve int) fairShareSnapshot {
+	var stackProgs [maxAdmittedProgramsCeiling]*programReservation
+	var stackShares [maxAdmittedProgramsCeiling]int
+	active := stackProgs[:0]
+	activeShards := 0
+	for _, p := range a.activePrograms {
+		if p.closed || !p.holdsProgram || p.maxWantedShards <= 0 {
+			continue
+		}
+		active = append(active, p)
+		activeShards += p.totalShardsLocked()
+	}
+	unsharedShards := max(0, a.shards-activeShards)
+	avail := max(1, a.limit-pendingReserve-unsharedShards)
+	n := len(active)
+	if n == 0 {
+		return fairShareSnapshot{targetShare: avail}
+	}
+	if n == 1 {
+		if active[0] == target {
+			return fairShareSnapshot{targetShare: min(avail, active[0].maxWantedShards)}
+		}
+		want := min(avail, active[0].maxWantedShards)
+		cur := active[0].totalShardsLocked()
+		snap := fairShareSnapshot{}
+		if cur < want {
+			snap.otherReserve = want - cur
+			snap.starvedSibling = cur <= 1
+			snap.maxSibWork = normalizedFairShareWork(active[0].remainingWork)
+			snap.maxSibShards = max(1, cur)
+		}
+		return snap
+	}
+	var shares []int
+	if n <= len(stackShares) {
+		shares = stackShares[:n]
+	} else {
+		shares = make([]int, n)
+	}
+	// Step 1: starvation-free floor of 1 shard per active Program (or top-avail
+	// by remainingWork if a caller configured avail < n).
+	used := 0
+	if avail >= n {
+		for i := range active {
+			shares[i] = 1
+		}
+		used = n
+	} else {
+		for used < avail {
+			bestIdx := -1
+			var bestWork int64
+			for i, p := range active {
+				if shares[i] > 0 {
+					continue
+				}
+				w := normalizedFairShareWork(p.remainingWork)
+				if bestIdx < 0 || w > bestWork {
+					bestIdx = i
+					bestWork = w
+				}
+			}
+			if bestIdx < 0 {
+				break
+			}
+			shares[bestIdx] = 1
+			used++
+		}
+	}
+	// Step 2: exact highest-averages minimax allocation (max w_i / shares[i]).
+	// Safe against int64 overflow: w <= 1<<40 and shares[i] <= cap <= a.limit.
+	totalRoom := 0
+	for i, p := range active {
+		if room := p.maxWantedShards - shares[i]; room > 0 {
+			totalRoom += room
+		}
+	}
+	spare := min(avail-used, totalRoom)
+	for spare > 0 {
+		bestIdx := -1
+		var bestWork int64
+		for i, p := range active {
+			if shares[i] >= p.maxWantedShards {
+				continue
+			}
+			w := normalizedFairShareWork(p.remainingWork)
+			if bestIdx < 0 {
+				bestIdx, bestWork = i, w
+				continue
+			}
+			lhs := w * int64(shares[bestIdx])
+			rhs := bestWork * int64(shares[i])
+			if lhs > rhs || (lhs == rhs && (w > bestWork || (w == bestWork && shares[i] < shares[bestIdx]))) {
+				bestIdx, bestWork = i, w
+			}
+		}
+		if bestIdx < 0 {
+			break
+		}
+		shares[bestIdx]++
+		spare--
+	}
+
+	var snap fairShareSnapshot
+	for i, p := range active {
+		if p == target {
+			snap.targetShare = shares[i]
+			continue
+		}
+		cur := p.totalShardsLocked()
+		if cur < shares[i] {
+			snap.otherReserve += shares[i] - cur
+			if cur <= 1 {
+				snap.starvedSibling = true
+			}
+			w := normalizedFairShareWork(p.remainingWork)
+			s := max(1, cur)
+			if snap.maxSibShards == 0 || w*int64(snap.maxSibShards) > snap.maxSibWork*int64(s) {
+				snap.maxSibWork = w
+				snap.maxSibShards = s
+			}
+		}
+	}
+	return snap
+}
+
+func (r *programReservation) setRemainingWork(work int64) {
+	if r == nil {
+		return
+	}
+	a := r.admission
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if r.closed {
+		return
+	}
+	r.remainingWork = max(int64(0), work)
+}
+
+func (r *programReservation) setMaxWantedShards(maxCheckers int) {
+	if r == nil {
+		return
+	}
+	a := r.admission
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if r.closed || !r.holdsProgram {
+		return
+	}
+	r.maxWantedShards = max(0, maxCheckers)
+}
+
+func (r *programReservation) markPrimaryDone() {
+	if r == nil {
+		return
+	}
+	a := r.admission
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if r.closed {
+		return
+	}
+	// Once primary exits, q.closing is true and this Program will never claim
+	// another helper shard; zero maxWantedShards so draining helpers or plain
+	// file tails do not reserve phantom fair-share shards from active siblings.
+	r.maxWantedShards = 0
+}
+
+// shouldYieldOneHelperLocked reports whether one helper on r should retire
+// cooperatively to relieve pending-admission CPU pressure, cross-Program
+// fairness imbalance, admission memory over-budget, burst contention, or real
+// runtime heap watermarks.
+func (r *programReservation) shouldYieldOneHelperLocked(burst bool) (yield bool, memYield bool, heapYield bool, emergency bool, snap runtimeHeapSnapshot) {
+	a := r.admission
+	pendingReserve := a.pendingShardReserveLocked()
+	if burst && (a.activeUnits > 1 || pendingReserve > 0) {
+		return true, false, false, false, snap
+	}
+	if a.shards+pendingReserve > a.limit {
+		return true, false, false, false, snap
+	}
+	if a.memBudget > 0 && a.activeUnits > 1 && a.memUsedLocked() > (a.memBudget*memYieldHysteresisPct)/100 {
+		return true, true, false, false, snap
+	}
+	fs := a.fairShareReserveLocked(r, pendingReserve)
+	cur := r.totalShardsLocked()
+	if a.programs > 1 && cur > fs.targetShare && a.shards+pendingReserve+fs.otherReserve > a.limit {
+		// Hysteresis against warm-checker ping-pong on small work fluctuations:
+		// evict a warm helper for fairness only when surplus >= 2 shards, an
+		// under-share sibling is stuck at 1 shard, or sibling per-shard work is
+		// at least 1.5x higher than ours after releasing one shard.
+		rWork := normalizedFairShareWork(r.remainingWork)
+		materialImbalance := cur > 1 && fs.maxSibShards > 0 &&
+			2*fs.maxSibWork*int64(cur-1) >= 3*rWork*int64(fs.maxSibShards)
+		if cur >= fs.targetShare+2 || fs.starvedSibling || materialImbalance {
+			return true, false, false, false, snap
+		}
+	}
+	if req, emerg, s := a.heap.requestsYieldLocked(burst); req {
+		return true, true, true, emerg, s
+	}
+	return false, false, false, false, snap
+}
+
+// claimElasticChecker requests one additional CPU shard and memory headroom
+// for an on-demand helper checker on this reservation. The returned claim's
+// Release is idempotent, and TryYield atomically retires this single helper
+// under a.mu when pressure rises so siblings never stampede.
+func (r *programReservation) claimElasticChecker(extraWeight int, burst bool) (program.ElasticHelperClaim, bool) {
+	if r == nil {
+		return program.ElasticHelperClaim{}, false
+	}
+	extraWeight = max(0, extraWeight)
+	a := r.admission
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if r.closed || !r.holdsProgram {
+		return program.ElasticHelperClaim{}, false
+	}
+	pendingReserve := a.pendingShardReserveLocked()
+	if burst && (a.activeUnits > 1 || pendingReserve > 0) {
+		return program.ElasticHelperClaim{}, false
+	}
+	fs := a.fairShareReserveLocked(r, pendingReserve)
+	if a.shards+1+pendingReserve+fs.otherReserve > a.limit {
+		return program.ElasticHelperClaim{}, false
+	}
+	if a.heap.blocksScaleUpLocked(burst) {
+		return program.ElasticHelperClaim{}, false
+	}
+	fromReserve := min(r.reservedElasticMem, extraWeight)
+	additionalMem := extraWeight - fromReserve
+	overBudget := a.memBudget > 0 && a.memUsedLocked() > a.memBudget
+	if a.memBudget > 0 && (additionalMem > 0 || overBudget) {
+		effectiveMemBudget := a.memBudget
+		if a.activeUnits > 1 && !a.lastMemYieldAt.IsZero() && heapClockNow().Sub(a.lastMemYieldAt) < admissionYieldReclaimCooldown {
+			effectiveMemBudget = (a.memBudget * postYieldMemHysteresisPct) / 100
+		}
+		fitsShared := a.memUsedLocked()+additionalMem <= effectiveMemBudget
+		soloCap := a.soloExtraMemBudget
+		fitsSolo := a.activeUnits == 1 && soloCap > 0 &&
+			r.elasticMem+extraWeight <= soloCap
+		if !fitsShared && !fitsSolo {
+			return program.ElasticHelperClaim{}, false
+		}
+	}
+	a.shards++
+	r.elasticShards++
+	r.reservedElasticMem -= fromReserve
+	r.elasticMem += extraWeight
+	a.privateMemUsed += additionalMem
+
+	released := false
+	release := func() {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if released || r.closed {
+			return
+		}
+		released = true
+		a.shards--
+		r.elasticShards--
+		a.privateMemUsed -= extraWeight
+		r.elasticMem -= extraWeight
+		a.notify()
+	}
+	tryYield := func() bool {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if released || r.closed {
+			return true
+		}
+		shouldYield, memYield, heapYield, emergency, snap := r.shouldYieldOneHelperLocked(burst)
+		if !shouldYield {
+			return false
+		}
+		released = true
+		a.shards--
+		r.elasticShards--
+		a.privateMemUsed -= extraWeight
+		r.elasticMem -= extraWeight
+		if memYield {
+			a.lastMemYieldAt = heapClockNow()
+		}
+		if heapYield {
+			a.heap.commitYieldLocked(snap, emergency)
+		}
+		a.notify()
+		return true
+	}
+	return program.ElasticHelperClaim{
+		Release:  release,
+		TryYield: tryYield,
+	}, true
+}
+
+// soloElasticLimiter bounds on-demand helper checkers for a single-Program run
+// that bypassed multi-Program admission (reservation == nil), enforcing CPU
+// count, solo/burst memory headroom, and closed-loop runtime heap pressure.
+type soloElasticLimiter struct {
+	mu             sync.Mutex
+	activeHelpers  int
+	maxHelpers     int
+	memUsed        int
+	extraMemBudget int
+	heap           heapController
+}
+
+func newSoloElasticLimiter(limit int, extraMemBudget int, memLimit sysmem.MemoryLimit) *soloElasticLimiter {
+	return &soloElasticLimiter{
+		maxHelpers:     max(0, limit-1),
+		extraMemBudget: extraMemBudget,
+		heap:           heapController{limit: memLimit},
+	}
+}
+
+func (l *soloElasticLimiter) tryClaim(extraWeight int, burst bool) (program.ElasticHelperClaim, bool) {
+	extraWeight = max(0, extraWeight)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.activeHelpers >= l.maxHelpers {
+		return program.ElasticHelperClaim{}, false
+	}
+	if l.heap.blocksScaleUpLocked(burst) {
+		return program.ElasticHelperClaim{}, false
+	}
+	budget := l.extraMemBudget
+	if budget > 0 && extraWeight > 0 && l.memUsed+extraWeight > budget {
+		return program.ElasticHelperClaim{}, false
+	}
+	l.activeHelpers++
+	l.memUsed += extraWeight
+	released := false
+	release := func() {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		if released {
+			return
+		}
+		released = true
+		l.activeHelpers--
+		l.memUsed -= extraWeight
+	}
+	tryYield := func() bool {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		if released {
+			return true
+		}
+		if req, emergency, snap := l.heap.requestsYieldLocked(burst); req {
+			released = true
+			l.activeHelpers--
+			l.memUsed -= extraWeight
+			l.heap.commitYieldLocked(snap, emergency)
+			return true
+		}
+		return false
+	}
+	return program.ElasticHelperClaim{
+		Release:  release,
+		TryYield: tryYield,
+	}, true
 }
 
 // notify is called with mu held. Only the dispatcher waits on changed, and a
@@ -720,8 +1529,10 @@ func (r *programReservation) claimShards(desired int) int {
 	return max(1, granted)
 }
 
-// ready replaces the estimate once the executor knows the actual shard groups.
-// A nil reservation is the small-project and single-threaded execution path.
+// ready replaces the estimate once the executor knows the actual static shard
+// groups, pinning maxWantedShards to the active count so finished static units
+// never reserve phantom fair-share shards from elastic siblings. A nil
+// reservation is the small-project and single-threaded execution path.
 func (r *programReservation) ready(shards int) {
 	if r == nil {
 		return
@@ -730,6 +1541,23 @@ func (r *programReservation) ready(shards int) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	shards = max(shards, r.retained)
+	a.shards += shards - r.remaining
+	r.remaining = shards
+	r.maxWantedShards = r.totalShardsLocked()
+	a.notify()
+}
+
+// readyElastic transitions an elastic Program reservation to its single primary
+// shard while preserving maxWantedShards so sibling Programs keep reserving its
+// fair share during helper ramp-up.
+func (r *programReservation) readyElastic() {
+	if r == nil {
+		return
+	}
+	a := r.admission
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	shards := max(1, r.retained)
 	a.shards += shards - r.remaining
 	r.remaining = shards
 	a.notify()
@@ -745,6 +1573,9 @@ func (r *programReservation) done() {
 	if r.remaining > r.retained {
 		r.remaining--
 		a.shards--
+	}
+	if r.elasticShards == 0 && r.maxWantedShards > 0 {
+		r.maxWantedShards = min(r.maxWantedShards, r.totalShardsLocked())
 	}
 	a.notify()
 }
@@ -942,10 +1773,21 @@ func (r *programReservation) finishBuild(actualWeight int) {
 // exact units solo, discounting only ASTs currently co-owned by another live
 // Program and automatically transferring base ownership if the first closes).
 func (r *programReservation) finishBuildWithASTs(actualFullWeight int, asts []*ast.SourceFile) {
+	r.finishBuildWithASTsAndReserve(actualFullWeight, 0, 0, asts)
+}
+
+func (r *programReservation) finishBuildWithASTsAndReserve(
+	actualFullWeight int,
+	staticExtraCheckerMem int,
+	reservedElasticMem int,
+	asts []*ast.SourceFile,
+) {
 	if r == nil {
 		return
 	}
 	actualFullWeight = max(0, actualFullWeight)
+	staticExtraCheckerMem = max(0, staticExtraCheckerMem)
+	reservedElasticMem = max(0, reservedElasticMem)
 	a := r.admission
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -970,8 +1812,10 @@ func (r *programReservation) finishBuildWithASTs(actualFullWeight int, asts []*a
 			poolShare = (7 * len(asts)) / 8
 		}
 		privateWeight := max(0, actualFullWeight-poolShare)
-		a.privateMemUsed += privateWeight - r.memWeight
+		a.privateMemUsed += (privateWeight + reservedElasticMem) - (r.memWeight + r.reservedElasticMem)
 		r.memWeight = privateWeight
+		r.staticExtraCheckerMem = min(privateWeight, staticExtraCheckerMem)
+		r.reservedElasticMem = reservedElasticMem
 		if a.memUsedLocked() < prevTotal {
 			woke = true
 		}
@@ -1001,15 +1845,22 @@ func (r *programReservation) downgradeTypedAfterNative(retainedShards int, recla
 		a.building--
 	}
 	r.holdsProgram = false
+	r.maxWantedShards = 0
 	a.programs--
+	a.removeActiveProgramLocked(r)
 	retainedShards = max(0, min(retainedShards, r.remaining))
 	a.shards -= r.remaining - retainedShards
 	r.remaining = retainedShards
 	r.retained = retainedShards
-	if reclaimedCheckerWeight > 0 {
-		deduct := min(r.memWeight, reclaimedCheckerWeight)
+	if r.reservedElasticMem > 0 {
+		a.privateMemUsed -= r.reservedElasticMem
+		r.reservedElasticMem = 0
+	}
+	if reclaimedCheckerWeight > 0 && r.staticExtraCheckerMem > 0 {
+		deduct := min(r.memWeight, min(reclaimedCheckerWeight, r.staticExtraCheckerMem))
 		a.privateMemUsed -= deduct
 		r.memWeight -= deduct
+		r.staticExtraCheckerMem -= deduct
 	}
 	a.notify()
 }
@@ -1041,13 +1892,17 @@ func (r *programReservation) downgradeAfterNativeWithRetainedASTs(
 		a.building--
 	}
 	r.holdsProgram = false
+	r.maxWantedShards = 0
 	a.programs--
+	a.removeActiveProgramLocked(r)
 	retainedShards = max(0, min(retainedShards, r.remaining))
 	a.shards -= r.remaining - retainedShards
 	r.remaining = retainedShards
 	r.retained = retainedShards
-	a.privateMemUsed -= r.memWeight
+	a.privateMemUsed -= r.memWeight + r.reservedElasticMem
 	r.memWeight = 0
+	r.staticExtraCheckerMem = 0
+	r.reservedElasticMem = 0
 	r.releaseRetainedASTsLocked()
 	r.releaseProgramASTsLocked()
 	sizeHint := max(len(r.pluginASTs), len(retainedASTs))
@@ -1081,10 +1936,18 @@ func (r *programReservation) close() {
 	a := r.admission
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	r.closed = true
 	r.syntaxSessionClosed = true
-	a.shards -= r.remaining
-	a.privateMemUsed -= r.memWeight + r.syntaxWeight
+	a.shards -= r.remaining + r.elasticShards
+	a.privateMemUsed -= r.memWeight + r.reservedElasticMem + r.elasticMem + r.syntaxWeight
+	r.remaining = 0
+	r.retained = 0
+	r.elasticShards = 0
+	r.maxWantedShards = 0
 	r.memWeight = 0
+	r.staticExtraCheckerMem = 0
+	r.reservedElasticMem = 0
+	r.elasticMem = 0
 	r.syntaxWeight = 0
 	r.pluginBaseWeight = 0
 	r.syntaxParsedASTs = 0
@@ -1098,6 +1961,7 @@ func (r *programReservation) close() {
 	if r.holdsProgram {
 		r.holdsProgram = false
 		a.programs--
+		a.removeActiveProgramLocked(r)
 	}
 	a.activeUnits--
 	a.notify()
