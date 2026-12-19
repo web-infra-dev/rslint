@@ -9,23 +9,32 @@ type staticReferenceTransfer struct {
 	value, site *ast.Node
 	copied      bool
 	binding     bool
+	nested      bool
+	iterable    bool
 }
 
 type staticEscapeFacts struct {
 	call       *ast.Node
 	collecting bool
-	explicit   map[*ast.Symbol]bool
+	explicit   map[*ast.Symbol]staticReferenceFlags
 	// A false entry only exposes elements through a spread. The elements
 	// may change, but the call does not receive the array itself.
-	sites       map[*ast.Symbol]map[*ast.Node]bool
-	visited     map[*ast.Symbol]staticReferenceFlags
-	captures    map[*ast.Symbol]staticEvalResult
-	capturing   map[*ast.Symbol]bool
-	ownCaptures map[*ast.Symbol]*staticObjectValue
+	sites           map[*ast.Symbol]map[*ast.Node]bool
+	visited         map[*ast.Symbol]staticReferenceFlags
+	captures        map[*ast.Symbol]staticEvalResult
+	capturing       map[*ast.Symbol]bool
+	ownCaptures     map[*ast.Symbol]*staticObjectValue
+	directEvalCalls []*ast.Node
 }
 
 func newStaticEscapeFacts() *staticEscapeFacts {
-	return &staticEscapeFacts{explicit: make(map[*ast.Symbol]bool), sites: make(map[*ast.Symbol]map[*ast.Node]bool), visited: make(map[*ast.Symbol]staticReferenceFlags), captures: make(map[*ast.Symbol]staticEvalResult), capturing: make(map[*ast.Symbol]bool)}
+	return &staticEscapeFacts{
+		explicit:  make(map[*ast.Symbol]staticReferenceFlags),
+		sites:     make(map[*ast.Symbol]map[*ast.Node]bool),
+		visited:   make(map[*ast.Symbol]staticReferenceFlags),
+		captures:  make(map[*ast.Symbol]staticEvalResult),
+		capturing: make(map[*ast.Symbol]bool),
+	}
 }
 
 func executionRoot(node *ast.Node) *ast.Node {
@@ -117,7 +126,26 @@ func destructuringParts(node *ast.Node) (pattern, source *ast.Node) {
 		assignment := node.AsBinaryExpression()
 		return assignment.Left, assignment.Right
 	}
+	if node.Kind == ast.KindForOfStatement {
+		forOf := node.AsForInOrOfStatement()
+		if forOf != nil && forOf.Initializer != nil && forOf.Expression != nil {
+			return forOf.Initializer, forOf.Expression
+		}
+	}
 	return nil, nil
+}
+
+func forOfExpressionForDeclaration(declaration *ast.Node) *ast.Node {
+	if declaration == nil || declaration.Kind != ast.KindVariableDeclaration ||
+		declaration.Parent == nil || declaration.Parent.Kind != ast.KindVariableDeclarationList ||
+		declaration.Parent.Parent == nil || declaration.Parent.Parent.Kind != ast.KindForOfStatement {
+		return nil
+	}
+	forOf := declaration.Parent.Parent.AsForInOrOfStatement()
+	if forOf == nil || forOf.Initializer != declaration.Parent {
+		return nil
+	}
+	return forOf.Expression
 }
 
 func evaluatedBy(site, point *ast.Node) bool {
@@ -219,15 +247,317 @@ func (e *StaticStringEvaluator) useReferenceFacts(source *StaticStringEvaluator)
 	e.referenceFlagsComputed = true
 }
 
-func (e *StaticStringEvaluator) recordBindingTransfer(target, value, site *ast.Node) {
+func (e *StaticStringEvaluator) recordBindingTransfer(target, value, site *ast.Node, nested, copied, iterable bool) {
 	symbol := e.referenceSymbol(utils.SkipAssertionsAndParens(target))
+	e.recordSymbolBindingTransfer(symbol, value, site, nested, copied, iterable)
+}
+
+func (e *StaticStringEvaluator) recordSymbolBindingTransfer(symbol *ast.Symbol, value, site *ast.Node, nested, copied, iterable bool) {
 	if symbol == nil {
 		return
 	}
 	if e.storedReferences == nil {
 		e.storedReferences = make(map[*ast.Symbol][]staticReferenceTransfer)
 	}
-	e.storedReferences[symbol] = append(e.storedReferences[symbol], staticReferenceTransfer{value: value, site: site, binding: true})
+	e.storedReferences[symbol] = append(e.storedReferences[symbol], staticReferenceTransfer{
+		value:    value,
+		site:     site,
+		copied:   copied,
+		binding:  true,
+		nested:   nested,
+		iterable: iterable,
+	})
+}
+
+func (e *StaticStringEvaluator) bindingNameSymbol(id *ast.Node) *ast.Symbol {
+	if e.referenceResolver == nil && e.typeChecker != nil {
+		if id.Flags&ast.NodeFlagsInWithStatement != 0 {
+			return e.typeChecker.ResolveName(id.Text(), id, ast.SymbolFlagsValue|ast.SymbolFlagsAlias, false)
+		}
+		return e.typeChecker.GetSymbolAtLocation(id)
+	}
+	return utils.BindingNameSymbol(id)
+}
+
+func isDirectEvalCall(node *ast.Node) bool {
+	if !ast.IsCallExpression(node) || node.AsCallExpression().QuestionDotToken != nil {
+		return false
+	}
+	callee := ast.SkipOuterExpressions(node.Expression(), ast.OEKAll)
+	return ast.IsIdentifier(callee) && callee.Text() == "eval"
+}
+
+func isVariableScopeNode(node *ast.Node) bool {
+	if node == nil {
+		return false
+	}
+	switch node.Kind {
+	case ast.KindSourceFile, ast.KindModuleBlock, ast.KindClassStaticBlockDeclaration:
+		return true
+	default:
+		return ast.IsFunctionLikeDeclaration(node)
+	}
+}
+
+func evalVariableScope(evalNode *ast.Node) *ast.Node {
+	prev := evalNode
+	for cur := evalNode.Parent; cur != nil; cur = cur.Parent {
+		if cur.Kind == ast.KindPropertyDeclaration && prev == cur.Initializer() {
+			return cur
+		}
+		if ast.IsFunctionLikeDeclaration(cur) {
+			if prev == cur.Name() || ast.IsDecorator(prev) || isInParameterDecorator(evalNode, cur) {
+				prev = cur
+				continue
+			}
+			return cur
+		}
+		if cur.Kind == ast.KindSourceFile || cur.Kind == ast.KindModuleBlock || cur.Kind == ast.KindClassStaticBlockDeclaration {
+			return cur
+		}
+		prev = cur
+	}
+	return nil
+}
+
+func isInParameterDecorator(node, fn *ast.Node) bool {
+	for cur := node; cur != nil && cur != fn; cur = cur.Parent {
+		if ast.IsDecorator(cur) && cur.Parent != nil && cur.Parent.Kind == ast.KindParameter && cur.Parent.Parent == fn {
+			return true
+		}
+	}
+	return false
+}
+
+// isShadowedByDirectEval reports whether a direct eval in an enclosing
+// variable scope of expr can inject a sloppy-mode `var` binding that shadows
+// an outer declaration (or a global builtin when decl == nil).
+func (e *StaticStringEvaluator) isShadowedByDirectEval(expr, decl *ast.Node) bool {
+	if !e.trackCallEscapes || e.sourceFile == nil || !utils.SourceFileMayHaveIdentifier(e.sourceFile, "eval") {
+		return false
+	}
+	if !e.ensureReferenceFlags() || e.escapeFacts == nil || len(e.escapeFacts.directEvalCalls) == 0 {
+		return false
+	}
+	for cur := expr.Parent; cur != nil; cur = cur.Parent {
+		if decl != nil && ast.IsNodeDescendantOf(decl, cur) {
+			return false
+		}
+		if isVariableScopeNode(cur) {
+			for _, evalNode := range e.escapeFacts.directEvalCalls {
+				if evalVariableScope(evalNode) == cur {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func evalCanReachSymbol(evalNode *ast.Node, symbol *ast.Symbol, file *ast.SourceFile) bool {
+	if evalNode == nil || symbol == nil {
+		return false
+	}
+	if len(symbol.Declarations()) == 0 {
+		return true
+	}
+	for _, decl := range symbol.Declarations() {
+		if decl == nil {
+			continue
+		}
+		if file != nil && ast.GetSourceFileOfNode(decl) != file {
+			return true
+		}
+		if scope := declarationScope(decl, isMutableNamespaceDeclaration(decl)); scope != nil && ast.IsNodeDescendantOf(evalNode, scope) {
+			return true
+		}
+	}
+	return false
+}
+
+func declarationScope(decl *ast.Node, skipModuleBlock bool) *ast.Node {
+	if decl == nil {
+		return nil
+	}
+	blockScoped := false
+	if decl.Kind == ast.KindVariableDeclaration && decl.Parent != nil && decl.Parent.Kind == ast.KindVariableDeclarationList {
+		blockScoped = decl.Parent.Flags&ast.NodeFlagsBlockScoped != 0
+	} else if decl.Kind == ast.KindBindingElement {
+		if root := utils.EnclosingVariableDeclarationOfBindingElement(decl); root != nil && root.Parent != nil {
+			blockScoped = root.Parent.Flags&ast.NodeFlagsBlockScoped != 0
+		}
+	}
+	for cur := decl.Parent; cur != nil; cur = cur.Parent {
+		switch cur.Kind {
+		case ast.KindSourceFile, ast.KindClassStaticBlockDeclaration:
+			return cur
+		case ast.KindModuleBlock:
+			if !skipModuleBlock {
+				return cur
+			}
+		case ast.KindBlock, ast.KindCaseBlock, ast.KindForStatement, ast.KindForInStatement, ast.KindForOfStatement:
+			if blockScoped {
+				return cur
+			}
+		default:
+			if ast.IsFunctionLikeDeclaration(cur) {
+				return cur
+			}
+		}
+	}
+	return nil
+}
+
+func (e *StaticStringEvaluator) recordForOfVarDeclarations(forOf *ast.ForInOrOfStatement) {
+	declList := forOf.Initializer.AsVariableDeclarationList()
+	if declList == nil || declList.Declarations == nil {
+		return
+	}
+	for _, decl := range declList.Declarations.Nodes {
+		utils.CollectBindingNames(decl.Name(), func(id *ast.Node, _ string) {
+			sym := e.bindingNameSymbol(id)
+			if sym == nil || (len(sym.Declarations()) <= 1 && forOf.Initializer.Flags&ast.NodeFlagsBlockScoped != 0) {
+				return
+			}
+			e.recordSymbolBindingTransfer(sym, forOf.Expression, id, true, false, true)
+		})
+	}
+}
+
+// visitForOfTarget walks a non-declaring `for...of` target once in left-to-right
+// runtime order, visiting subexpressions (computed keys, defaults, member
+// objects) and recording one transfer per leaf. Ancestor `=` defaults are
+// resolved lazily with memoization when a leaf is followed, keeping both
+// recording and propagation linear in pattern size.
+func (e *StaticStringEvaluator) visitForOfTarget(
+	target, value *ast.Node,
+	nested, iterable bool,
+	visit func(*ast.Node),
+	explicitWrites *[]*ast.Node,
+) {
+	raw := target
+	target = utils.SkipAssertionsAndParens(target)
+	if target == nil {
+		return
+	}
+	switch target.Kind {
+	case ast.KindIdentifier:
+		e.markReference(target, staticReferenceWrite)
+		e.recordBindingTransfer(target, value, target, nested, false, iterable)
+	case ast.KindPropertyAccessExpression, ast.KindElementAccessExpression:
+		object := utils.AccessExpressionObject(target)
+		visit(object)
+		if target.Kind == ast.KindElementAccessExpression {
+			visit(target.AsElementAccessExpression().ArgumentExpression)
+		}
+		*explicitWrites = append(*explicitWrites, object)
+		e.recordStoredTransfer(object, value, target, false, iterable, nested)
+	case ast.KindBinaryExpression:
+		binary := target.AsBinaryExpression()
+		if binary != nil && binary.OperatorToken != nil && binary.OperatorToken.Kind == ast.KindEqualsToken {
+			left := utils.SkipAssertionsAndParens(binary.Left)
+			if left != nil && (left.Kind == ast.KindArrayLiteralExpression || left.Kind == ast.KindObjectLiteralExpression) {
+				visit(binary.Right)
+				e.visitForOfTarget(binary.Left, value, nested, iterable, visit, explicitWrites)
+			} else {
+				e.visitForOfTarget(binary.Left, value, nested, iterable, visit, explicitWrites)
+				visit(binary.Right)
+			}
+			return
+		}
+		visit(raw)
+	case ast.KindShorthandPropertyAssignment:
+		shorthand := target.AsShorthandPropertyAssignment()
+		if shorthand != nil && shorthand.Name() != nil {
+			if shorthand.ObjectAssignmentInitializer != nil {
+				visit(shorthand.ObjectAssignmentInitializer)
+			}
+			e.markReference(shorthand.Name(), staticReferenceWrite)
+			e.recordBindingTransfer(shorthand.Name(), value, target, nested, false, iterable)
+			if shorthand.ObjectAssignmentInitializer != nil {
+				e.recordBindingTransfer(shorthand.Name(), shorthand.ObjectAssignmentInitializer, target, false, false, false)
+			}
+		}
+	case ast.KindPropertyAssignment:
+		if pa := target.AsPropertyAssignment(); pa != nil {
+			visit(pa.Name())
+			e.visitForOfTarget(pa.Initializer, value, true, iterable, visit, explicitWrites)
+		}
+	case ast.KindArrayLiteralExpression:
+		if arr := target.AsArrayLiteralExpression(); arr != nil && arr.Elements != nil {
+			for _, elem := range arr.Elements.Nodes {
+				if elem.Kind == ast.KindSpreadElement {
+					e.visitForOfTarget(elem.Expression(), value, true, iterable, visit, explicitWrites)
+				} else {
+					e.visitForOfTarget(elem, value, true, iterable, visit, explicitWrites)
+				}
+			}
+		}
+	case ast.KindObjectLiteralExpression:
+		if obj := target.AsObjectLiteralExpression(); obj != nil && obj.Properties != nil {
+			for _, prop := range obj.Properties.Nodes {
+				if prop.Kind == ast.KindSpreadAssignment {
+					e.visitForOfTarget(prop.Expression(), value, true, iterable, visit, explicitWrites)
+				} else {
+					e.visitForOfTarget(prop, value, true, iterable, visit, explicitWrites)
+				}
+			}
+		}
+	default:
+		visit(raw)
+	}
+}
+
+// markForOfAncestorDefaults walks enclosing `=` / `BindingElement` default
+// initializers of a `for...of` target leaf and marks them once per flag set.
+func (e *StaticStringEvaluator) markForOfAncestorDefaults(site *ast.Node, flag staticReferenceFlags) {
+	if site == nil {
+		return
+	}
+	nested := false
+	prev := site
+	for cur := site.Parent; cur != nil && cur.Kind != ast.KindForOfStatement; cur = cur.Parent {
+		switch cur.Kind {
+		case ast.KindBinaryExpression:
+			binary := cur.AsBinaryExpression()
+			if binary != nil && binary.OperatorToken != nil && binary.OperatorToken.Kind == ast.KindEqualsToken && prev == binary.Left {
+				defFlag := flag
+				if nested {
+					defFlag |= staticReferenceNestedMutation
+				}
+				if e.markedReferences[cur]&defFlag == defFlag {
+					return
+				}
+				if e.markedReferences == nil {
+					e.markedReferences = make(map[*ast.Node]staticReferenceFlags)
+				}
+				e.markedReferences[cur] |= defFlag
+				e.markReference(binary.Right, defFlag)
+			}
+		case ast.KindBindingElement:
+			if prev == cur.Name() {
+				if init := cur.AsBindingElement().Initializer; init != nil {
+					defFlag := flag
+					if nested {
+						defFlag |= staticReferenceNestedMutation
+					}
+					if e.markedReferences[cur]&defFlag == defFlag {
+						return
+					}
+					if e.markedReferences == nil {
+						e.markedReferences = make(map[*ast.Node]staticReferenceFlags)
+					}
+					e.markedReferences[cur] |= defFlag
+					e.markReference(init, defFlag)
+				}
+				nested = true
+			}
+		case ast.KindArrayLiteralExpression, ast.KindObjectLiteralExpression, ast.KindPropertyAssignment,
+			ast.KindArrayBindingPattern, ast.KindObjectBindingPattern:
+			nested = true
+		}
+		prev = cur
+	}
 }
 
 func statementContainer(node *ast.Node) *ast.Node {

@@ -1,0 +1,49 @@
+# prefer-string-match-all
+
+Prefer `String#matchAll()` over `RegExp#exec()` loops when collecting every match from a string.
+
+`String#matchAll()` expresses iterating over all matches directly and avoids declaring a loop variable and manually checking `exec()` results in a `while` condition.
+
+## Examples
+
+### Incorrect
+
+```js
+const regexp = /foo/g;
+const string = 'foo bar foo';
+let match;
+while ((match = regexp.exec(string)) !== null) {
+  console.log(match);
+}
+```
+
+### Correct
+
+```js
+const regexp = /foo/g;
+const string = 'foo bar foo';
+for (const match of string.matchAll(regexp)) {
+  console.log(match);
+}
+```
+
+This rule only reports `while` loops immediately preceded by an uninitialized `let` declaration for the match variable, calling `.exec()` on a global regular expression declared in the same scope as the loop that cannot match an empty string, with a statically known `const` string variable. Loops where the regular expression is referenced elsewhere, or where the match variable is used outside the loop, reassigned in the loop body, or captured by a nested function or class body, are ignored.
+
+Automatic fixes are withheld when replacing the `let` declaration and `while` header would discard a comment.
+
+## Differences from upstream
+
+- **ES2025 inline modifier groups**: Rslint analyzes inline modifier groups such as `(?i:foo)` when checking whether a regular expression can match an empty string. For example, `const regexp = new RegExp('(?i:foo)', 'g')` is reported and fixed, whereas empty-matching modifier groups such as `new RegExp('(?i:)', 'g')` are still skipped.
+- **Legacy regular expression escapes**: Without the `u` or `v` flag, Rslint follows JavaScript's legacy regular expression escape rules when checking whether a regular expression can match an empty string. For example, `/\k<x>/g` (when the pattern has no named capturing groups) and `/\400?/g` (parsed as the two-digit octal escape `\40` followed by an optional literal `0?`) are recognized as non-empty and reported and fixed.
+- **Forward declarations, mutable bindings, `with` scopes, and `eval`**: Rslint skips loops where `regexp`, `string`, or a binding referenced by `string` or `new RegExp()` is declared after use (for example, `function run() { const regexp = /foo/g; let match; while ((match = regexp.exec(string)) !== null) {} } const string = 'foo';`), reads a `let` or `var` binding (such as `let raw = 'foo'; const string = raw;` or `let flags = 'g'; const regexp = new RegExp('foo', flags);`), reads a TypeScript `namespace` export or a binding shadowed by a cross-file merged global `namespace` (and when linting without type information, outer or global bindings and `new RegExp()` calls inside a global `namespace`), references an object, array, or regular expression that is mutated directly, escapes to a call, or is mutated through a `for...of` alias, crosses a `with` statement, or sits within an enclosing scope containing a direct `eval()` call.
+- **Calls and tagged templates in initializers**: Rslint skips loops where `string` or a `new RegExp()` argument depends on a call such as `String('foo foo')`, `'foo foo'.toUpperCase()`, or `['foo', 'foo'].join(' ')`, or where a `const` initializer uses a member-based tagged template such as `` const string = String.raw`foo foo` `` or `` const pattern = String.raw`foo` ``.
+- **Ambient and `using` declarations**: Rslint skips loops backed by ambient declarations (`declare let match;`, `declare const string`, or declarations inside `declare namespace`) or `using` / `await using` declarations for `regexp`.
+
+## Options
+
+This rule has no options.
+
+## References
+
+- [unicorn/prefer-string-match-all](https://github.com/sindresorhus/eslint-plugin-unicorn/blob/v81.0.2/docs/rules/prefer-string-match-all.md)
+- [Source code](https://github.com/sindresorhus/eslint-plugin-unicorn/blob/v81.0.2/rules/prefer-string-match-all.js)

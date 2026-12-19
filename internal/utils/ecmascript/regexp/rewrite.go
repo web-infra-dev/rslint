@@ -124,15 +124,18 @@ func rewrite(source string, options rewriteOptions, captures captureLayout) (str
 
 		switch r {
 		case '\\':
-			// `\k<name>` names a group. The name is not text to be matched,
-			// so widening the letters in it would rewrite the reference.
-			if name, nameSize, ok := namedBackreference(source[i:]); ok {
-				if current.ignoreCase {
-					exact = false
+			// `\k<name>` names a group only when the pattern defines a named
+			// capturing group. Under Annex B without named groups, `\k` is an
+			// identity escape for `k` and `<...>` is ordinary pattern text.
+			if captures.named {
+				if name, nameSize, ok := namedBackreference(source[i:]); ok {
+					if current.ignoreCase {
+						exact = false
+					}
+					out.WriteString(name)
+					i += nameSize
+					continue
 				}
-				out.WriteString(name)
-				i += nameSize
-				continue
 			}
 			escape, err := decodeEscape(source, i+size, context())
 			if err != nil {

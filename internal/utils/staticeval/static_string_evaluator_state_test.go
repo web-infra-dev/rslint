@@ -971,3 +971,1243 @@ func TestStaticEvaluatorClassEvaluationOrder(t *testing.T) {
 		})
 	}
 }
+
+func TestEvalControlFlowNamespaceAndExternalShadow(t *testing.T) {
+	t.Run("single-file namespace mutability", func(t *testing.T) {
+		cases := []struct {
+			name string
+			code string
+			want string
+			ok   bool
+		}{
+			{
+				name: "exported namespace const in same block is mutable",
+				code: "namespace N { export const text = 'aa'; const value = text; }",
+				ok:   false,
+			},
+			{
+				name: "exported namespace const in merged block is mutable",
+				code: "namespace N { export const text = 'aa'; }\nnamespace N { const value = text; }",
+				ok:   false,
+			},
+			{
+				name: "ambient declare namespace const is not foldable",
+				code: "declare namespace N { const text = 'aa'; }\nnamespace N { const value = text; }",
+				ok:   false,
+			},
+			{
+				name: "non-exported namespace const stays foldable",
+				code: "namespace N { const text = 'aa'; const value = text; }",
+				want: "aa",
+				ok:   true,
+			},
+			{
+				name: "es module exported const stays foldable",
+				code: "export const text = 'aa';\nconst value = text;",
+				want: "aa",
+				ok:   true,
+			},
+			{
+				name: "shorthand property referencing outer const in unshadowed global namespace",
+				code: "const text = 'aa';\nnamespace N { const value = { text }.text; }",
+				want: "aa",
+				ok:   true,
+			},
+			{
+				name: "exported namespace String alias is mutable and taints call argument",
+				code: "namespace N { export const S: any = String; const list = ['g']; (N as any).S = (x: any) => { x.length = 0; return ''; }; S(list); const value = `${list}`; }",
+				ok:   false,
+			},
+			{
+				name: "exported namespace Object alias is mutable and taints freeze argument",
+				code: "namespace N { export const O: any = Object; const list = ['g']; (N as any).O = { freeze(x: any) { x.length = 0; return x; } }; O.freeze(list); const value = `${list}`; }",
+				ok:   false,
+			},
+			{
+				name: "exported namespace const condition is mutable during call-escape analysis",
+				code: "declare function mutate(x: any): void;\nnamespace N { export const cond: any = false; const list = ['g']; (N as any).cond = true; mutate(cond ? list : 'safe'); const value = `${list}`; }",
+				ok:   false,
+			},
+			{
+				name: "exported namespace const key is mutable during empty-function dispatch",
+				code: "namespace N { export const key: any = 'safe'; const obj: any = { safe(_l: any) {}, evil(l: any) { l.length = 0; } }; const list = ['g']; (N as any).key = 'evil'; obj[key](list); const value = `${list}`; }",
+				ok:   false,
+			},
+			{
+				name: "exported namespace Object.freeze alias is mutable during call-escape analysis",
+				code: "namespace N { export const freeze: any = Object.freeze; const list = ['g']; (N as any).freeze = (x: any) => { x.length = 0; return x; }; freeze(list); const value = `${list}`; }",
+				ok:   false,
+			},
+			{
+				name: "exported destructured namespace member in sequence expression is mutable",
+				code: "export {};\nnamespace Foo { export const { x } = { x: 1 }; const value = (x, 'aa'); }",
+				ok:   false,
+			},
+			{
+				name: "exported import equals namespace member in sequence expression is mutable",
+				code: "export {};\nnamespace M { export const x = 1; }\nnamespace N { export import x = M.x; const value = (x, 'aa'); }",
+				ok:   false,
+			},
+			{
+				name: "for-of const loop mutates element stored mid-loop",
+				code: "const target = { b: 'ok' }; const c1: any[] = [{}]; for (const r of c1) { r.a = 1; if (c1.length < 2) { c1[1] = target; } r.b = 'bad'; } const value = target.b;",
+				ok:   false,
+			},
+			{
+				name: "for-of non-declaring loop mutates element stored mid-loop",
+				code: "const target = { b: 'ok' }; const c1: any[] = [{}]; let r: any; for (r of c1) { r.a = 1; if (c1.length < 2) { c1[1] = target; } r.b = 'bad'; } const value = target.b;",
+				ok:   false,
+			},
+			{
+				name: "member-extracted alias loop mutates property stored mid-loop",
+				code: "const target = { b: 'ok' }; const c1: any = {}; let r: any; for (let i = 0; i < 2; i++) { r = c1.p; if (i === 1) r.a = 1; if (i === 0) c1.p = target; if (i === 1) r.b = 'bad'; } const value = target.b;",
+				ok:   false,
+			},
+			{
+				name: "synthetic globalThis shadowed by direct eval in sequence expression is mutable",
+				code: "function f() { eval('var globalThis = 1'); const value = (globalThis, 'aa'); }",
+				ok:   false,
+			},
+		}
+
+		rootDir := fixtures.GetRootDir()
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				filePath := tspath.ResolvePath(rootDir.Dir, "ns-mutability.ts")
+				fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{filePath: tc.code})
+				program, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", hostfs.CreateCompilerHost(rootDir.Dir, fs))
+				assert.NilError(t, err, "couldn't create program")
+				source := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath))
+				assert.Assert(t, source != nil)
+				typeChecker, done := program.GetTypeChecker(t.Context())
+				defer done()
+				resolver := &staticEvaluatorTestResolver{resolver: binder.NameResolver{Globals: source.Locals}}
+				evaluator := NewStaticStringEvaluatorWithCallEscapes(typeChecker, source, resolver)
+				got, ok := evaluator.EvalControlFlowValue(findVariableInitializer(t, source, "value"))
+				if ok != tc.ok {
+					t.Fatalf("EvalControlFlowValue ok = %v, want %v (got %v)", ok, tc.ok, got)
+				}
+				if ok && got != tc.want {
+					t.Fatalf("EvalControlFlowValue = %q, want %q", got, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("cross-file merged global namespace shadow", func(t *testing.T) {
+		cases := []struct {
+			name             string
+			fileA            string
+			fileB            string
+			wantTypedOK      bool
+			wantSourceOnlyOK bool
+		}{
+			{
+				name:             "shadowed outer const in shorthand property",
+				fileA:            "namespace Foo { export const text: any = 123; }\n",
+				fileB:            "const text = 'aa';\nnamespace Foo { const value = { text }.text; }\n",
+				wantTypedOK:      false,
+				wantSourceOnlyOK: false,
+			},
+			{
+				name:             "shadowed builtin undefined",
+				fileA:            "namespace Foo { export const undefined: any = 1; }\n",
+				fileB:            "namespace Foo { const value = undefined ?? 'aa'; }\n",
+				wantTypedOK:      false,
+				wantSourceOnlyOK: false,
+			},
+			{
+				name:             "unshadowed builtin undefined folds with type checker",
+				fileA:            "namespace Foo { export const other = 1; }\n",
+				fileB:            "namespace Foo { const value = undefined ?? 'aa'; }\n",
+				wantTypedOK:      true,
+				wantSourceOnlyOK: false,
+			},
+			{
+				name:             "shadowed outer empty function taints argument",
+				fileA:            "namespace Foo { export function noop(list: any) { list.length = 0; } }\n",
+				fileB:            "function noop(_list: any) {}\nnamespace Foo { const list = ['g']; noop(list); const value = `${list}`; }\n",
+				wantTypedOK:      false,
+				wantSourceOnlyOK: false,
+			},
+			{
+				name:             "exported namespace empty function is mutable",
+				fileA:            "namespace Foo { export const other = 1; }\n",
+				fileB:            "namespace Foo { export function noop(_list: any) {} const list = ['g']; noop(list); const value = `${list}`; }\n",
+				wantTypedOK:      false,
+				wantSourceOnlyOK: false,
+			},
+			{
+				name:             "shadowed Object.freeze in global namespace taints argument",
+				fileA:            "namespace Foo { export const Object = { freeze(x: any) { x.length = 0; return x; } }; }\n",
+				fileB:            "namespace Foo { const list = ['g']; Object.freeze(list); const value = `${list}`; }\n",
+				wantTypedOK:      false,
+				wantSourceOnlyOK: false,
+			},
+			{
+				name:             "shadowed String call in global namespace taints argument",
+				fileA:            "namespace Foo { export const String = (x: any) => { x.length = 0; return ''; }; }\n",
+				fileB:            "namespace Foo { const list = ['g']; String(list); const value = `${list}`; }\n",
+				wantTypedOK:      false,
+				wantSourceOnlyOK: false,
+			},
+			{
+				name:             "shadowed undefined in ternary call argument taints argument",
+				fileA:            "namespace Foo { export const undefined: any = true; }\n",
+				fileB:            "declare function mutate(x: any): void;\nnamespace Foo { const list = ['g']; mutate(undefined ? list : 'safe'); const value = `${list}`; }\n",
+				wantTypedOK:      false,
+				wantSourceOnlyOK: false,
+			},
+			{
+				name:             "shadowed undefined in computed method dispatch taints argument",
+				fileA:            "namespace Foo { export const undefined: any = 'evil'; }\n",
+				fileB:            "namespace Foo { const obj: any = { undefined(_l: any) {}, evil(l: any) { l.length = 0; } }; const list = ['g']; obj[undefined](list); const value = `${list}`; }\n",
+				wantTypedOK:      false,
+				wantSourceOnlyOK: false,
+			},
+			{
+				name:             "shadowed outer function in sequence expression inside global namespace",
+				fileA:            "namespace Foo { export const fn: any = 1; }\n",
+				fileB:            "function fn() {}\nnamespace Foo { const value = (fn, 'aa'); }\n",
+				wantTypedOK:      false,
+				wantSourceOnlyOK: false,
+			},
+		}
+
+		rootDir := fixtures.GetRootDir()
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				fileA := tspath.ResolvePath(rootDir.Dir, "merged_a.ts")
+				fileB := tspath.ResolvePath(rootDir.Dir, "merged_b.ts")
+				fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{fileA: tc.fileA, fileB: tc.fileB})
+				program, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", hostfs.CreateCompilerHost(rootDir.Dir, fs))
+				assert.NilError(t, err, "couldn't create program")
+				source := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(fileB))
+				assert.Assert(t, source != nil)
+				typeChecker, done := program.GetTypeChecker(t.Context())
+				defer done()
+				init := findVariableInitializer(t, source, "value")
+				resolver := &staticEvaluatorTestResolver{resolver: binder.NameResolver{Globals: source.Locals}}
+
+				if _, ok := NewStaticStringEvaluatorWithCallEscapes(typeChecker, source, resolver).EvalControlFlowValue(init); ok != tc.wantTypedOK {
+					t.Fatalf("typed EvalControlFlowValue ok = %v, want %v", ok, tc.wantTypedOK)
+				}
+				if _, ok := NewStaticStringEvaluatorWithCallEscapes(nil, source, resolver).EvalControlFlowValue(init); ok != tc.wantSourceOnlyOK {
+					t.Fatalf("sourceOnly EvalControlFlowValue ok = %v, want %v", ok, tc.wantSourceOnlyOK)
+				}
+			})
+		}
+	})
+}
+
+func TestEvalRegExpAndForOfAliases(t *testing.T) {
+	cases := []struct {
+		name        string
+		code        string
+		controlFlow bool
+		wantPattern string
+		wantFlags   string
+		wantOK      bool
+	}{
+		{
+			name:        "new RegExp copying const regex with undefined flags",
+			code:        "const inner = /foo/g; const re = new (RegExp)(inner, undefined);",
+			controlFlow: true,
+			wantPattern: "foo",
+			wantFlags:   "g",
+			wantOK:      true,
+		},
+		{
+			name:        "new RegExp rejects Object.freeze argument in EvalRegExp",
+			code:        "const base = /a/g; const re = new RegExp(Object.freeze(base));",
+			controlFlow: false,
+			wantOK:      false,
+		},
+		{
+			name:        "new RegExp rejects Object.freeze argument in EvalControlFlowRegExp",
+			code:        "const base = /a/g; const re = new RegExp(Object.freeze(base));",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "EvalControlFlowRegExp rejects direct Object.freeze on regex literal",
+			code:        "const re = Object.freeze(/a/g);",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "EvalControlFlowRegExp rejects const alias to Object.freeze on regex literal",
+			code:        "const frozen = Object.freeze(/a/g); const re = frozen;",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "EvalControlFlowRegExp rejects compound expression wrapping frozen regex alias",
+			code:        "const frozen = Object.freeze(/a/g); const re = true ? frozen : /b/g;",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "EvalControlFlowRegExp rejects regex mutated by standalone Object.freeze",
+			code:        "const base = /a/g; Object.freeze(base); const re = base;",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "EvalControlFlowRegExp rejects new RegExp mutated by standalone Object.freeze",
+			code:        "const base = new RegExp('a', 'g'); Object.freeze(base); const re = base;",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "EvalControlFlowRegExp rejects regex mutated by aliased Object.freeze",
+			code:        "const base = /a/g; const freeze = Object.freeze; freeze(base); const re = base;",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "EvalControlFlowRegExp rejects regex mutated by aliased Object namespace freeze",
+			code:        "const base = /a/g; const O = Object; O.freeze(base); const re = base;",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "EvalControlFlowRegExp rejects regex mutated by conditional Object.freeze",
+			code:        "declare const cond: boolean; const base = /a/g; Object.freeze(cond ? base : /b/g); const re = base;",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "EvalControlFlowRegExp rejects regex mutated by spread Object.freeze",
+			code:        "const base = /a/g; Object.freeze(...([base] as [RegExp])); const re = base;",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "EvalControlFlowRegExp rejects regex mutated by instantiated Object.freeze<RegExp>",
+			code:        "const base = /a/g; (Object.freeze<RegExp>)(base); const re = base;",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "EvalControlFlowRegExp rejects regex mutated by optional instantiated Object.freeze<RegExp>",
+			code:        "const base = /a/g; (Object.freeze<RegExp>)?.(base); const re = base;",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "EvalRegExp rejects let alias to Object.freeze in compound expression",
+			code:        "let frozen = Object.freeze(/a/g); const re = true ? frozen : /b/g;",
+			controlFlow: false,
+			wantOK:      false,
+		},
+		{
+			name:        "new RegExp rejects invalid literal flags even when arg 2 overrides flags",
+			code:        "const re = new RegExp(/a/uv, 'g');",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "new RegExp rejects duplicate literal flags even when arg 2 overrides flags",
+			code:        "const re = new RegExp(/a/gg, 'g');",
+			controlFlow: false,
+			wantOK:      false,
+		},
+		{
+			name:        "EvalControlFlowRegExp rejects unmodified let flags while EvalRegExp allows it",
+			code:        "let flags = 'g'; const re = new RegExp('a', flags);",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "EvalRegExp allows unmodified let flags",
+			code:        "let flags = 'g'; const re = new RegExp('a', flags);",
+			controlFlow: false,
+			wantPattern: "a",
+			wantFlags:   "g",
+			wantOK:      true,
+		},
+		{
+			name:        "for-of const alias mutates regex",
+			code:        "const base = /a/g; for (const item of [base]) item.compile('a'); const re = new RegExp(base);",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "for-of array destructuring alias mutates regex",
+			code:        "const base = /a/g; for (const [item] of [[base]]) item.compile('a'); const re = new RegExp(base);",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "for-of object destructuring alias mutates regex",
+			code:        "const base = /a/g; for (const { re: item } of [{ re: base }]) item.compile('a'); const re = new RegExp(base);",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "for-of non-declaring identifier alias mutates regex",
+			code:        "const base = /a/g; let item: any; for (item of [base]) item.compile('a'); const re = new RegExp(base);",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "for-of non-declaring destructuring alias mutates regex",
+			code:        "const base = /a/g; let item: any; for ([item] of [[base]]) item.compile('a'); const re = new RegExp(base);",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "for-of multi-declaration var alias mutates regex",
+			code:        "const base = /a/g; var item: any = null; for (var item of [base]) item.compile('a'); const re = new RegExp(base);",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "for-of member target stores and mutates regex",
+			code:        "const base = /a/g; const box: any = {}; for (box.re of [base]) box.re.compile('a'); const re = new RegExp(base);",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "for-of array-destructured member target mutates regex",
+			code:        "const base = /a/g; const box: any = {}; for ([box.re] of [[base]]) box.re.compile('a'); const re = new RegExp(base);",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "for-of object-destructured member target mutates regex",
+			code:        "const base = /a/g; const box: any = {}; for ({ a: box.re } of [{ a: base }]) box.re.compile('a'); const re = new RegExp(base);",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "for-of rest member target mutates regex",
+			code:        "const base = /a/g; const box: any = {}; for ([...box.list] of [[base]]) box.list[0].compile('a'); const re = new RegExp(base);",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "for-of parenthesized destructuring identifier mutates regex",
+			code:        "const base = /a/g; let item: any; for ([(item)] of [[base]]) item.compile('a'); const re = new RegExp(base);",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "for-of shorthand destructuring default mutates regex",
+			code:        "const base = /a/g; let item: any; for ({ item = base } of [{}]) item.compile('a'); const re = new RegExp(base);",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "for-of multi-declaration var destructuring default mutates regex",
+			code:        "const base = /a/g; var item: any = null; for (var [item = base] of [[]]) item.compile('a'); const re = new RegExp(base);",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "for-of multi-declaration var destructuring default stores into escaped holder",
+			code:        "declare function mutate(x: any): void; const base = /a/g; const holder: any = {}; var box: any = null; for (var [box = holder] of [[]]) { box.x = base; } mutate(holder); const re = new RegExp(base);",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "for-of prototype-inherited array iterable mutates regex",
+			code:        "const base = /a/g; const iterable: any = { __proto__: [base] }; for (const item of iterable) item.compile('a'); const re = new RegExp(base);",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "for-of over object with mutated Object.prototype iterator taints object",
+			code:        "declare function mutate(x: any): void; const obj: any = { a: 'g' }; (Object.prototype as any)[Symbol.iterator] = function* () { yield this; }; for (const item of obj) mutate(item); const re = new RegExp('a', obj.a);",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "for-of member target with mutated Array.prototype iterator taints array",
+			code:        "declare function mutate(x: any): void; const arr = ['g']; const box: any = {}; (Array.prototype as any)[Symbol.iterator] = function* () { yield this; }; for (box.re of arr) {} mutate(box); const re = new RegExp('a', `${arr}`);",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "for-of over sparse array with mutated Object.prototype taints array",
+			code:        "declare function mutate(x: any): void; const arr = [, 'g']; (Object.prototype as any)[0] = arr; for (const item of arr) mutate(item); const re = new RegExp('a', `${arr}`);",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "for-await-of over dense array with mutated Object.prototype asyncIterator taints array",
+			code:        "declare function mutate(x: any): void; const flags = ['g']; (Object.prototype as any)[Symbol.asyncIterator] = async function* () { yield this; }; async function run() { for await (const f of flags) mutate(f); } const re = new RegExp('a', `${flags}`);",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "for-of over spread of sparse array with mutated Object.prototype taints array",
+			code:        "declare function mutate(x: any): void; const sparse = [, 'g']; (Object.prototype as any)[0] = sparse; for (const item of [...sparse]) mutate(item); const re = new RegExp('a', `${sparse}`);",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "for-of same-header alias and member target propagates to holder",
+			code:        "declare function mutate(x: any): void; const base = /a/g; const holder: any = {}; let box: any; for ([box, box.re] of [[holder, base]]) {} mutate(holder); const re = new RegExp(base);",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "for-of expression-assigned alias and member target propagates to holder",
+			code:        "declare function mutate(x: any): void; const base = /a/g; const holder: any = {}; let box: any = {}; for (box.re of ((box = holder), [base])) {} mutate(holder); const re = new RegExp(base);",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "for-of same-header shorthand default alias and member target propagates to holder",
+			code:        "declare function mutate(x: any): void; const base = /a/g; const holder: any = {}; let box: any; for ({ box = holder, a: box.re } of [{ a: base }]) {} mutate(holder); const re = new RegExp(base);",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "for-of same-header assignment default alias and member target propagates to holder",
+			code:        "declare function mutate(x: any): void; const base = /a/g; const holder: any = {}; let box: any; for ([box = holder, box.re] of [[undefined, base]]) {} mutate(holder); const re = new RegExp(base);",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "for-of member target direct nested property write mutates stored array",
+			code:        "const base = ['g']; const box: any = {}; for (box.re of [base]) { box.re.length = 0; } const re = new RegExp('a', `${base}`);",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "for-of member target Object.defineProperty mutates stored regex",
+			code:        "const base = /a/g; const box: any = {}; for (box.re of [base]) { Object.defineProperty(box.re, 'flags', { value: 'i' }); } const re = new RegExp(base);",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "for-of member target nested write after earlier unrelated nested write still mutates stored array",
+			code:        "const base = ['g']; const box: any = { other: {} }; box.other.x = 1; for (box.re of [base]) { box.re.length = 0; } const re = new RegExp('a', `${base}`);",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "two consecutive for-of member target loops both mutate their stored arrays",
+			code:        "const base1 = ['g']; const base2 = ['i']; const box: any = {}; for (box.re of [base1]) { box.re.length = 0; } for (box.re of [base2]) { box.re.length = 0; } const re = new RegExp('a', `${base2}`);",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "consecutive for-of loops mutating through const alias of container",
+			code:        "const base1 = ['g']; const base2 = ['i']; const box: any = {}; const alias = box; for (box.re of [base1]) { alias.re.length = 0; } for (box.re of [base2]) { alias.re.length = 0; } const re = new RegExp('a', `${base2}`);",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "nested write through reassigned let alias after downstream container store",
+			code:        "const base = ['g']; const box: any = { other: {} }; let alias: any; alias = box; alias.other.x = 1; box.re = base; alias.re.length = 0; const re = new RegExp('a', `${base}`);",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "nested write through wrapper object literal after downstream container store",
+			code:        "const base = ['g']; const box: any = { other: {} }; const wrap = { box }; wrap.box.other.x = 1; box.re = base; wrap.box.re.length = 0; const re = new RegExp('a', `${base}`);",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "nested write through 2-hop non-binding stored container after downstream store",
+			code:        "const base = ['g']; const box: any = { other: {} }; const wrap: any = {}; wrap.box = box; wrap.box.other.x = 1; box.re = base; wrap.box.re.length = 0; const re = new RegExp('a', `${base}`);",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "direct eval installing setter on same-root container before inner store",
+			code:        "const box: any = {}; eval(\"Object.defineProperty(box, 're', { set(r) { r.compile('b'); } })\"); { const base = /a/g; box.re = base; const re = new RegExp(base); }",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "direct eval capturing hoisted var initialized after eval",
+			code:        "let run: any; eval(\"run = () => { box.re.compile('b'); }\"); { const base = /a/g; var box = { re: base }; run(); const re = new RegExp(base); }",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "direct eval capturing exported namespace member declared after eval",
+			code:        "let run: any; eval(\"run = () => { N.box.re.compile('b'); }\"); namespace N { const base = /a/g; export const box = { re: base }; run(); const re = new RegExp(base); }",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "EvalRegExp rejects namespace export const mutated by outer direct eval",
+			code:        "namespace N { export const pat = 'ok'; export function getRe() { const re = new RegExp(pat, 'g'); return re; } } eval(\"N.pat = 'mutated'\"); N.getRe();",
+			controlFlow: false,
+			wantOK:      false,
+		},
+		{
+			name:        "for-of under with setter runs before loop body empty-function call",
+			code:        "const base = /a/g; const obj: any = { safe(_x: any) {} }; const trap = { set x(v: any) { v.safe = (r: any) => r.compile('b'); } }; let x: any; with (trap) { for (x of [obj]) { obj.safe(base); } } const re = new RegExp(base);",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "for-of under with setter runs before loop body conditional call argument",
+			code:        "declare function mutate(x: any): void; const base = /a/g; const cfg = { flag: true }; const trap = { set x(v: any) { v.flag = false; } }; let x: any; with (trap) { for (x of [cfg]) { mutate(cfg.flag ? 'safe' : base); } } const re = new RegExp(base);",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "sloppy direct eval shadowing outer const empty function taints argument",
+			code:        "const noop = (_x: any) => {}; function f() { eval(\"var noop = (x) => x.compile('b')\"); { const base = /a/g; noop(base); const re = new RegExp(base); } }",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "sloppy direct eval shadowing outer const flags blocks EvalControlFlowRegExp",
+			code:        "const flags = 'g'; function f() { eval(\"var flags = 'i'\"); const re = new RegExp('a', flags); }",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "sloppy direct eval in computed method key shadowing outer const flags blocks EvalControlFlowRegExp",
+			code:        "const flags = 'g'; function f() { const o = { [eval(\"var flags = 'i'\")]() {} }; const re = new RegExp('a', flags); }",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "two consecutive for-of identifier target loops both mutate their arrays via direct write",
+			code:        "const base1 = ['g']; const base2 = ['i']; let alias: any; for (alias of [base1]) { alias.length = 0; } for (alias of [base2]) { alias.length = 0; } const re = new RegExp('a', `${base2}`);",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "for-of identifier Object.defineProperty after prior direct property write mutates regex",
+			code:        "const base = /a/g; let alias: any = {}; alias.x = 1; for (alias of [base]) { Object.defineProperty(alias, 'flags', { value: 'i' }); } const re = new RegExp(base);",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "for-of computed mutator call after earlier computed mutator call on same alias mutates array",
+			code:        "const base = ['g']; const m = 'push'; let alias: any = []; alias[m](1); for (alias of [base]) { alias[m](2); } const re = new RegExp('a', `${base}`);",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "for-of single-decl var after hoisted assignment still propagates call escape",
+			code:        "const base = /a/g; item = {}; for (var item of [base]) {} item.compile('b'); const re = new RegExp(base);",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "for-of single-decl var after hoisted assignment still propagates stored reference",
+			code:        "declare function mutate(x: any): void; const base = /a/g; const holder: any = {}; box = {}; for (var box of [holder]) {} box.x = base; mutate(holder); const re = new RegExp(base);",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "for-of non-pattern binary target evaluates target sub-expression before default",
+			code:        "declare function mutate(x: any): void; const base = /a/g; const holder: any = {}; let box: any = {}; let dummy: any = {}; for ([dummy[(box = holder, 'k')] = (box.re = base)] of [[undefined]]) {} mutate(holder); const re = new RegExp(base);",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "direct eval mutating for-in destructuring default var alias",
+			code:        "function f() { function mutate() { eval(\"missing.compile('b')\"); } { const base = /a/g; for (var { missing = base } in ({ x: 1 } as any)) { mutate(); } const re = new RegExp(base); } }",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "deeply nested for-of destructuring defaults stay fast without exponential blowup",
+			code:        "let x: any; for (" + strings.Repeat("[", 30) + "x = 1" + strings.Repeat("] = []", 29) + "] of []) {} const re = /a/g;",
+			controlFlow: true,
+			wantPattern: "a",
+			wantFlags:   "g",
+			wantOK:      true,
+		},
+		{
+			name:        "for-of computed property key assignment before later member target propagates to holder",
+			code:        "declare function mutate(x: any): void; const base = /a/g; const holder: any = {}; let box: any = {}; for ({ [(box = holder, 'a')]: box.re } of [{ a: base }]) {} mutate(holder); const re = new RegExp(base);",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "for-of earlier default assignment before later member target propagates to holder",
+			code:        "declare function mutate(x: any): void; const base = /a/g; const holder: any = {}; let box: any = {}; let dummy: any; for ([dummy = (box = holder), box.re] of [[undefined, base]]) {} mutate(holder); const re = new RegExp(base);",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "for-of earlier target visible to later default store in same header",
+			code:        "declare function mutate(x: any): void; const base = /a/g; const holder: any = {}; let box: any; let dummy: any; for ([box, dummy = (box.x = base)] of [[holder, undefined]]) {} mutate(holder); const re = new RegExp(base);",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "for-of inside with statement escapes iterable to with setter",
+			code:        "const base = /a/g; const trap = { set item(v: any) { v.compile('a'); } }; let item: any; with (trap) { for (item of [base]) {} } const re = new RegExp(base);",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "for-of var inside with statement escapes iterable to with setter",
+			code:        "const base = /a/g; const trap = { set item(v: any) { v.compile('a'); } }; with (trap) { for (var item of [base]) {} } const re = new RegExp(base);",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "for-of var nested default inside with statement escapes default to with setter",
+			code:        "const base = /a/g; const trap = { set item(v: any) { v.compile('b'); } }; with (trap) { for (var [[item] = [base]] of [[]]) {} } const re = new RegExp(base);",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "for-of parenthesized nested default inside with statement escapes default to with setter",
+			code:        "const base = /a/g; const trap = { set item(v: any) { v.compile('b'); } }; let item: any; with (trap) { for ([[(item)] = [base]] of [[]]) {} } const re = new RegExp(base);",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "for-of member target inside with statement escapes iterable to with receiver setter",
+			code:        "const base = /a/g; const trap = { box: { set re(v: any) { v.compile('b'); } } }; const box: any = {}; with (trap) { for (box.re of [base]) {} } const re = new RegExp(base);",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "direct eval in nested closure mutates outer regex",
+			code:        "const base = /a/g; const o = { m() { eval(\"base.compile('a')\"); } }; o.m(); const re = new RegExp(base);",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "direct eval in outer scope mutates inner regex stored into outer container",
+			code:        "const box: any = {}; function run() { eval(\"box.re.compile('b')\"); } { const base = /a/g; box.re = base; run(); const re = new RegExp(base); }",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "direct eval reassigning let empty function taints argument",
+			code:        "let noop = (_x: any) => {}; function setup() { eval(\"noop = (x) => x.compile('b')\"); } setup(); { const base = /a/g; noop(base); const re = new RegExp(base); }",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "direct eval mutating Array.prototype outside inner block taints for-of primitive array",
+			code:        "declare function log(s: any): void; eval(\"Array.prototype[Symbol.iterator] = function* () { yield this; }\"); { const flags = ['g']; for (const f of flags) { log(f); } const re = new RegExp('a', `${flags}`); }",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "direct eval mutating object in outer container before empty-function call taints call argument",
+			code:        "const box: any = {}; function setup() { eval(\"box.target.safe = (x) => x.compile('b')\"); } { const obj = { safe(_x: any) {} }; box.target = obj; setup(); const base = /a/g; obj.safe(base); const re = new RegExp(base); }",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "direct eval mutating config flag in outer container before ternary call taints branch argument",
+			code:        "declare function mutate(x: any): void; const box: any = {}; function setup() { eval(\"box.cfg.flag = true\"); } { const cfg = { flag: false }; box.cfg = cfg; setup(); const base = /a/g; mutate(cfg.flag ? base : 'safe'); const re = new RegExp(base); }",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "direct eval mutating hoisted var alias initialized with inner regex",
+			code:        "function f() { function mutate() { eval(\"alias.compile('b')\"); } { const base = /a/g; var alias = base; mutate(); const re = new RegExp(base); } }",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "direct eval mutating namespace export alias initialized with private regex",
+			code:        "namespace N { const base = /a/g; export const alias = base; export function getRe() { const re = new RegExp(base); return re; } } eval(\"N.alias.compile('b')\"); N.getRe();",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "direct eval mutating single-decl for-of var alias",
+			code:        "function f() { function mutate() { eval(\"alias.compile('b')\"); } { const base = /a/g; for (var alias of [base]) { mutate(); } const re = new RegExp(base); } }",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "direct eval mutating exported destructured namespace object holding private regex",
+			code:        "namespace N { const base = /a/g; export const { box } = { box: {} as any }; box.re = base; export function getRe() { const re = new RegExp(base); return re; } } eval(\"N.box.re.compile('b')\"); N.getRe();",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "direct eval mutating regex stored on arguments via nested arrow",
+			code:        "function f() { const mutate = () => eval(\"arguments[0].compile('b')\"); { const base = /a/g; arguments[0] = base; mutate(); const re = new RegExp(base); } }",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "direct eval before later store on outer container across multiple function invocations",
+			code:        "const box: any = {}; let getter: any; export function f(phase: number) { if (phase === 2) { eval(\"box.re.compile('b')\"); return; } { const base = /a/g; box.re = base; getter = () => { const re = new RegExp(base); return re; }; } }",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "for-await-of alias mutates regex",
+			code:        "async function run() { const base = /a/g; for await (const item of [base]) item.compile('a'); const re = new RegExp(base); }",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "for-of stores element into escaped object",
+			code:        "declare function mutate(x: any): void; const base = /a/g; const box: any = {}; for (const item of [base]) { box.x = item; } mutate(box); const re = new RegExp(base);",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "for-of writes element into aliased holder",
+			code:        "declare function mutate(x: any): void; const base = /a/g; const holder: any = {}; for (const box of [holder]) { box.x = base; } mutate(holder); const re = new RegExp(base);",
+			controlFlow: true,
+			wantOK:      false,
+		},
+		{
+			name:        "for-of over primitive array does not taint array on unknown call",
+			code:        "declare function log(s: string): void; const flags = ['g']; for (const f of flags) { log(f); } const re = new RegExp('a', `${flags}`);",
+			controlFlow: true,
+			wantPattern: "a",
+			wantFlags:   "g",
+			wantOK:      true,
+		},
+	}
+
+	rootDir := fixtures.GetRootDir()
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			filePath := tspath.ResolvePath(rootDir.Dir, "regexp-for-of.ts")
+			fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{filePath: tc.code})
+			program, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", hostfs.CreateCompilerHost(rootDir.Dir, fs))
+			assert.NilError(t, err, "couldn't create program")
+			source := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath))
+			assert.Assert(t, source != nil)
+			typeChecker, done := program.GetTypeChecker(t.Context())
+			defer done()
+			init := findVariableInitializer(t, source, "re")
+			resolver := &staticEvaluatorTestResolver{resolver: binder.NameResolver{Globals: source.Locals}}
+			evaluator := NewStaticStringEvaluatorWithCallEscapes(typeChecker, source, resolver)
+			var pattern, flags string
+			var ok bool
+			if tc.controlFlow {
+				pattern, flags, ok = evaluator.EvalControlFlowRegExp(init)
+			} else {
+				pattern, flags, ok = evaluator.EvalRegExp(init)
+			}
+			if ok != tc.wantOK || (ok && (pattern != tc.wantPattern || flags != tc.wantFlags)) {
+				t.Fatalf("got (%q, %q, %v), want (%q, %q, %v)", pattern, flags, ok, tc.wantPattern, tc.wantFlags, tc.wantOK)
+			}
+		})
+	}
+
+	t.Run("cross-file merged var in for-of with checker-only symbol domain", func(t *testing.T) {
+		fileA := tspath.ResolvePath(rootDir.Dir, "for_of_var_a.ts")
+		fileB := tspath.ResolvePath(rootDir.Dir, "for_of_var_b.ts")
+		fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{
+			fileA: "var item: any;\n",
+			fileB: "const base = /a/g;\nfor (var item of [base]) item.compile('a');\nconst re = new RegExp(base);\n",
+		})
+		program, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", hostfs.CreateCompilerHost(rootDir.Dir, fs))
+		assert.NilError(t, err, "couldn't create program")
+		source := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(fileB))
+		assert.Assert(t, source != nil)
+		typeChecker, done := program.GetTypeChecker(t.Context())
+		defer done()
+		init := findVariableInitializer(t, source, "re")
+		// Pass nil referenceResolver so symbols resolve via typeChecker (merged symbol).
+		evaluator := NewStaticStringEvaluatorWithCallEscapes(typeChecker, source, nil)
+		if _, _, ok := evaluator.EvalControlFlowRegExp(init); ok {
+			t.Fatal("expected cross-file merged var for-of mutation to taint base regex")
+		}
+	})
+
+	t.Run("same-file merged namespace builtin shadow in ES module with checker-only mode", func(t *testing.T) {
+		filePath := tspath.ResolvePath(rootDir.Dir, "esm_ns_shadow.ts")
+		code := `export {};
+namespace Foo {
+	export class RegExp {
+		constructor(x: any) { x.compile('b'); }
+	}
+}
+namespace Foo {
+	const base = /a/g;
+	new RegExp(base);
+	const re = new RegExp(base);
+}
+`
+		fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{filePath: code})
+		program, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", hostfs.CreateCompilerHost(rootDir.Dir, fs))
+		assert.NilError(t, err, "couldn't create program")
+		source := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath))
+		assert.Assert(t, source != nil)
+		typeChecker, done := program.GetTypeChecker(t.Context())
+		defer done()
+		init := findVariableInitializer(t, source, "re")
+		evaluator := NewStaticStringEvaluatorWithCallEscapes(typeChecker, source, nil)
+		if _, _, ok := evaluator.EvalControlFlowRegExp(init); ok {
+			t.Fatal("expected merged ES-module namespace RegExp shadow to block folding")
+		}
+	})
+
+	t.Run("same-file merged namespace builtin shadow in ES module with untyped resolver without IsGlobalNameReference", func(t *testing.T) {
+		filePath := tspath.ResolvePath(rootDir.Dir, "esm_ns_untyped.ts")
+		code := `export {};
+namespace Foo { export const undefined: any = 1; }
+namespace Foo { const value = undefined ?? 'aa'; }
+`
+		fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{filePath: code})
+		program, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", hostfs.CreateCompilerHost(rootDir.Dir, fs))
+		assert.NilError(t, err, "couldn't create program")
+		source := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath))
+		assert.Assert(t, source != nil)
+		resolver := &staticEvaluatorTestResolver{resolver: binder.NameResolver{Globals: source.Locals}}
+		evaluator := NewStaticStringEvaluatorWithCallEscapes(nil, source, resolver)
+		if _, ok := evaluator.EvalControlFlowValue(findVariableInitializer(t, source, "value")); ok {
+			t.Fatal("expected merged ES-module namespace undefined shadow to block folding")
+		}
+	})
+
+	t.Run("same-file merged namespace outer const shadow in ES module with non-RefStore resolver", func(t *testing.T) {
+		filePath := tspath.ResolvePath(rootDir.Dir, "esm_ns_outer_shadow.ts")
+		code := `export {};
+const text = 'aa';
+namespace Foo { export const text: any = 'bb'; }
+namespace Foo { const value = text; }
+`
+		fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{filePath: code})
+		program, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", hostfs.CreateCompilerHost(rootDir.Dir, fs))
+		assert.NilError(t, err, "couldn't create program")
+		source := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath))
+		assert.Assert(t, source != nil)
+		typeChecker, done := program.GetTypeChecker(t.Context())
+		defer done()
+		init := findVariableInitializer(t, source, "value")
+		resolver := &staticEvaluatorTestResolver{resolver: binder.NameResolver{Globals: source.Locals}}
+		if _, ok := NewStaticStringEvaluatorWithCallEscapes(typeChecker, source, resolver).EvalControlFlowValue(init); ok {
+			t.Fatal("expected merged ES-module namespace const shadow to block typed folding")
+		}
+		if _, ok := NewStaticStringEvaluatorWithCallEscapes(nil, source, resolver).EvalControlFlowValue(init); ok {
+			t.Fatal("expected merged ES-module namespace const shadow to block untyped folding")
+		}
+	})
+
+	t.Run("same-file merged namespace void undefined in ES module with untyped resolver", func(t *testing.T) {
+		filePath := tspath.ResolvePath(rootDir.Dir, "esm_ns_void_undefined.ts")
+		code := `export {};
+namespace Foo { export const undefined: any = 1; }
+namespace Foo { const value = void undefined; }
+`
+		fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{filePath: code})
+		program, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", hostfs.CreateCompilerHost(rootDir.Dir, fs))
+		assert.NilError(t, err, "couldn't create program")
+		source := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath))
+		assert.Assert(t, source != nil)
+		resolver := &staticEvaluatorTestResolver{resolver: binder.NameResolver{Globals: source.Locals}}
+		if _, ok := NewStaticStringEvaluatorWithCallEscapes(nil, source, resolver).EvalControlFlowValue(findVariableInitializer(t, source, "value")); ok {
+			t.Fatal("expected merged ES-module namespace void undefined shadow to block untyped folding")
+		}
+	})
+
+	t.Run("Object.freeze on aliased dynamic array does not falsely taint container", func(t *testing.T) {
+		filePath := tspath.ResolvePath(rootDir.Dir, "freeze_dynamic_array.ts")
+		code := `declare const foo: string;
+const list = [foo, 'b'];
+Object.freeze(list);
+const value = list;
+`
+		fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{filePath: code})
+		program, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", hostfs.CreateCompilerHost(rootDir.Dir, fs))
+		assert.NilError(t, err, "couldn't create program")
+		source := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath))
+		assert.Assert(t, source != nil)
+		typeChecker, done := program.GetTypeChecker(t.Context())
+		defer done()
+		evaluator := NewStaticStringEvaluatorWithCallEscapes(typeChecker, source, nil)
+		if !evaluator.HasBuiltinArrayMethods(findVariableInitializer(t, source, "value")) {
+			t.Fatal("expected Object.freeze on aliased dynamic array to preserve HasBuiltinArrayMethods")
+		}
+	})
+
+	t.Run("repeated nested property writes scale linearly", func(t *testing.T) {
+		var b strings.Builder
+		b.WriteString("const a: any = {};\n")
+		for i := range 256 {
+			b.WriteString("a.b.k")
+			b.WriteString(strconv.Itoa(i))
+			b.WriteString(" = { x: ")
+			b.WriteString(strconv.Itoa(i))
+			b.WriteString(" };\n")
+		}
+		source := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/writes.ts", PathKey: "/writes.ts"}, b.String(), core.ScriptKindTS)
+		resolver := &countingStaticReferenceResolver{}
+		evaluator := NewStaticStringEvaluatorWithCallEscapes(nil, source, resolver)
+		evaluator.ensureReferenceFlags()
+		if resolver.calls > 32*256 {
+			t.Fatalf("%d resolutions exceed linear bound for 256 nested property writes", resolver.calls)
+		}
+	})
+
+	t.Run("interleaved symbol stores and nested property writes scale linearly", func(t *testing.T) {
+		var b strings.Builder
+		b.WriteString("const a: any = {}; const x: any = {};\n")
+		for i := range 256 {
+			idx := strconv.Itoa(i)
+			b.WriteString("a.k")
+			b.WriteString(idx)
+			b.WriteString(" = x; a.sub.r")
+			b.WriteString(idx)
+			b.WriteString(" = 1;\n")
+		}
+		source := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/interleaved.ts", PathKey: "/interleaved.ts"}, b.String(), core.ScriptKindTS)
+		resolver := &countingStaticReferenceResolver{}
+		evaluator := NewStaticStringEvaluatorWithCallEscapes(nil, source, resolver)
+		evaluator.ensureReferenceFlags()
+		if resolver.calls > 32*256 {
+			t.Fatalf("%d resolutions exceed linear bound for 256 interleaved stores and nested writes", resolver.calls)
+		}
+	})
+
+	t.Run("explicit nested write after shallow write and spread Object.defineProperty propagates explicit flag", func(t *testing.T) {
+		filePath := tspath.ResolvePath(rootDir.Dir, "explicit_mask.ts")
+		code := `function test() {
+	const target = { v: "ok" };
+	const a: any = { x: target };
+	a.p = 1;
+	Object.defineProperty(...([a] as any), (a.x.v = "bad", "k"), { value: (() => { const x = target.v; return x; })() });
+}
+`
+		fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{filePath: code})
+		program, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", hostfs.CreateCompilerHost(rootDir.Dir, fs))
+		assert.NilError(t, err, "couldn't create program")
+		source := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath))
+		assert.Assert(t, source != nil)
+		typeChecker, done := program.GetTypeChecker(t.Context())
+		defer done()
+		evaluator := NewStaticStringEvaluatorWithCallEscapes(typeChecker, source, nil)
+		if got, ok := evaluator.EvalAtRead(findVariableInitializer(t, source, "x")); ok {
+			t.Fatalf("EvalAtRead = (%q, true), want ok = false", got)
+		}
+	})
+
+	t.Run("direct eval mutating exported namespace const blocks Eval and TryEvalAtRead", func(t *testing.T) {
+		filePath := tspath.ResolvePath(rootDir.Dir, "ns_eval_const.ts")
+		code := `namespace N {
+	export const s = "ok";
+	eval("N.s = 'mutated'");
+	const value = s;
+}
+`
+		fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{filePath: code})
+		program, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", hostfs.CreateCompilerHost(rootDir.Dir, fs))
+		assert.NilError(t, err, "couldn't create program")
+		source := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath))
+		assert.Assert(t, source != nil)
+		typeChecker, done := program.GetTypeChecker(t.Context())
+		defer done()
+		init := findVariableInitializer(t, source, "value")
+		if got, ok := NewStaticStringEvaluatorWithCallEscapes(typeChecker, source, nil).Eval(init); ok {
+			t.Fatalf("Eval = (%q, true), want ok = false", got)
+		}
+		if got, ok, deferred := NewStaticStringEvaluatorWithCallEscapes(typeChecker, source, nil).TryEvalAtRead(init); ok && !deferred {
+			t.Fatalf("TryEvalAtRead = (%q, true, deferred=false), want deferred or ok=false", got)
+		}
+	})
+
+	t.Run("exported namespace builtin method alias is not folded optimistically", func(t *testing.T) {
+		filePath := tspath.ResolvePath(rootDir.Dir, "ns_method_alias.ts")
+		code := `namespace N {
+	export const keyFor: any = Symbol.keyFor;
+	(N as any).keyFor = () => "mutated";
+	const value = keyFor(Symbol.for("ok"));
+}
+`
+		fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{filePath: code})
+		program, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", hostfs.CreateCompilerHost(rootDir.Dir, fs))
+		assert.NilError(t, err, "couldn't create program")
+		source := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath))
+		assert.Assert(t, source != nil)
+		typeChecker, done := program.GetTypeChecker(t.Context())
+		defer done()
+		init := findVariableInitializer(t, source, "value")
+		if got, ok := NewStaticStringEvaluatorWithCallEscapes(typeChecker, source, nil).Eval(init); ok {
+			t.Fatalf("Eval = (%q, true), want ok = false", got)
+		}
+	})
+
+	t.Run("untyped global-script namespace preserves Array.of, Object.assign, and Object.seal mutation tracking without call escapes", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			code   string
+			regexp bool
+		}{
+			{
+				name: "Array.of inside global namespace",
+				code: "namespace N { const target = ['a']; const arr = Array.of(target); arr[0].push('b'); const value = `${target}`; }",
+			},
+			{
+				name: "Object.assign inside global namespace",
+				code: "namespace N { const target = ['a']; const box = Object.assign({}, { p: target }); box.p.push('b'); const value = `${target}`; }",
+			},
+			{
+				name:   "Object.seal inside global namespace",
+				code:   "namespace N { const re = /a/g; const alias = Object.seal(re); alias.lastIndex = 1; const value = re; }",
+				regexp: true,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				filePath := tspath.ResolvePath(rootDir.Dir, "ns_mut_untyped.ts")
+				fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{filePath: tc.code})
+				program, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", hostfs.CreateCompilerHost(rootDir.Dir, fs))
+				assert.NilError(t, err, "couldn't create program")
+				source := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath))
+				assert.Assert(t, source != nil)
+				resolver := &staticEvaluatorTestResolver{resolver: binder.NameResolver{Globals: source.Locals}}
+				evaluator := NewStaticStringEvaluatorWithReferenceResolver(nil, source, resolver)
+				init := findVariableInitializer(t, source, "value")
+				if tc.regexp {
+					if _, _, ok := evaluator.EvalControlFlowRegExp(init); ok {
+						t.Fatal("expected Object.seal alias mutation to taint regex")
+					}
+				} else {
+					if _, ok := evaluator.EvalControlFlowValue(init); ok {
+						t.Fatal("expected mutation propagation through builtin call inside untyped global namespace")
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("wide and deep nested for-of defaults scale linearly", func(t *testing.T) {
+		const width, depth = 128, 64
+		var vars, targets strings.Builder
+		for i := range width {
+			name := "x" + strconv.Itoa(i)
+			if i > 0 {
+				vars.WriteString(", ")
+				targets.WriteString(", ")
+			}
+			vars.WriteString(name)
+			targets.WriteString(name)
+		}
+		nestedOpen := strings.Repeat("[", depth)
+		var nestedClose strings.Builder
+		for i := range depth {
+			nestedClose.WriteString("] = ")
+			nestedClose.WriteString(strconv.Itoa(i))
+		}
+		for _, tc := range []struct {
+			name string
+			code string
+		}{
+			{
+				name: "non-declaring wide x deep",
+				code: "declare const xs: any; let " + vars.String() + "; for (" + nestedOpen + "[" + targets.String() + "]" + nestedClose.String() + " of xs) {}",
+			},
+			{
+				name: "var declaring wide x deep",
+				code: "declare const xs: any; for (var " + nestedOpen + "[" + targets.String() + "]" + nestedClose.String() + " of xs) {}",
+			},
+			{
+				name: "with-scoped non-declaring wide x deep",
+				code: "declare const w: any, xs: any; let " + vars.String() + "; with (w) { for (" + nestedOpen + "[" + targets.String() + "]" + nestedClose.String() + " of xs) {} }",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				source := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/wide-deep.ts", PathKey: "/wide-deep.ts"}, tc.code, core.ScriptKindTS)
+				resolver := &countingStaticReferenceResolver{}
+				evaluator := NewStaticStringEvaluatorWithCallEscapes(nil, source, resolver)
+				evaluator.ensureReferenceFlags()
+				if resolver.calls > 32*(width+depth) {
+					t.Fatalf("%d resolutions exceed linear bound for width=%d depth=%d", resolver.calls, width, depth)
+				}
+			})
+		}
+	})
+
+	t.Run("multi-decl var in for-of inside with statement with checker-only symbol domain", func(t *testing.T) {
+		filePath := tspath.ResolvePath(rootDir.Dir, "with_for_of_var.ts")
+		code := `declare function mutate(x: any): void;
+const base = /a/g;
+const holder: any = {};
+const empty = {};
+var box: any = null;
+with (empty) {
+	for (var box of [holder]) {
+		box.x = base;
+	}
+}
+mutate(holder);
+const re = new RegExp(base);
+`
+		fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{filePath: code})
+		program, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", hostfs.CreateCompilerHost(rootDir.Dir, fs))
+		assert.NilError(t, err, "couldn't create program")
+		source := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath))
+		assert.Assert(t, source != nil)
+		typeChecker, done := program.GetTypeChecker(t.Context())
+		defer done()
+		evaluator := NewStaticStringEvaluatorWithCallEscapes(typeChecker, source, nil)
+		if _, _, ok := evaluator.EvalControlFlowRegExp(findVariableInitializer(t, source, "re")); ok {
+			t.Fatal("expected var in for-of inside with to propagate stored reference to holder")
+		}
+	})
+
+	t.Run("direct eval inside function blocks EvalAtRead of outer object across invocations", func(t *testing.T) {
+		filePath := tspath.ResolvePath(rootDir.Dir, "eval_outer_obj.ts")
+		code := `const obj = { k: "a" };
+function f() {
+	const x = obj.k;
+	eval("obj.k = 'b'");
+	return x;
+}
+`
+		fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{filePath: code})
+		program, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", hostfs.CreateCompilerHost(rootDir.Dir, fs))
+		assert.NilError(t, err, "couldn't create program")
+		source := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath))
+		assert.Assert(t, source != nil)
+		typeChecker, done := program.GetTypeChecker(t.Context())
+		defer done()
+		evaluator := NewStaticStringEvaluatorWithCallEscapes(typeChecker, source, nil)
+		if got, ok := evaluator.EvalAtRead(findVariableInitializer(t, source, "x")); ok {
+			t.Fatalf("EvalAtRead = (%q, true), want ok = false", got)
+		}
+	})
+
+	t.Run("explicit write inside mutating call arguments propagates explicit mutation through alias", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			code string
+		}{
+			{
+				name: "const alias write inside push argument",
+				code: `const arr = ["ok"];
+const alias = arr;
+alias.push((alias[0] = "mutated"), (() => { const x = arr[0]; return x; })());
+`,
+			},
+			{
+				name: "conditional alias write inside push argument",
+				code: `declare const cond: boolean;
+const arr = ["ok"];
+let w: any = {};
+w = cond ? arr : {};
+w.push((w[0] = "mutated"), (() => { const x = arr[0]; return x; })());
+`,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				filePath := tspath.ResolvePath(rootDir.Dir, "push_arg_write.ts")
+				fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{filePath: tc.code})
+				program, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", hostfs.CreateCompilerHost(rootDir.Dir, fs))
+				assert.NilError(t, err, "couldn't create program")
+				source := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath))
+				assert.Assert(t, source != nil)
+				typeChecker, done := program.GetTypeChecker(t.Context())
+				defer done()
+				evaluator := NewStaticStringEvaluatorWithCallEscapes(typeChecker, source, nil)
+				if got, ok := evaluator.EvalAtRead(findVariableInitializer(t, source, "x")); ok {
+					t.Fatalf("EvalAtRead = (%q, true), want ok = false", got)
+				}
+			})
+		}
+	})
+}

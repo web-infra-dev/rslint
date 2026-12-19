@@ -189,8 +189,9 @@ func (staticEvaluator *StaticStringEvaluator) EvalControlFlowNullish(node *ast.N
 }
 
 type staticControlFlowSafety struct {
-	evaluator *StaticStringEvaluator
-	visiting  map[*ast.Symbol]bool
+	evaluator           *StaticStringEvaluator
+	visiting            map[*ast.Symbol]bool
+	disallowPassThrough bool
 }
 
 func (safety *staticControlFlowSafety) safeValue(node *ast.Node, considerGetters bool) bool {
@@ -201,8 +202,10 @@ func (safety *staticControlFlowSafety) safeValue(node *ast.Node, considerGetters
 	// Only a complete, non-optional Object.freeze/seal/preventExtensions call
 	// with one statically known argument is a side-effect exception. Calls
 	// nested in a larger expression do not inherit that exception.
-	if argument, ok := safety.passThroughArgument(node); ok {
-		return safety.safeValue(argument, false) && safety.evaluator.evalValue(argument).ok
+	if !safety.disallowPassThrough {
+		if argument, ok := safety.passThroughArgument(node); ok {
+			return safety.safeValue(argument, false) && safety.evaluator.evalValue(argument).ok
+		}
 	}
 	return !safety.evaluator.HasSideEffect(node, considerGetters) && safety.safeReferencesAndMembers(node)
 }
@@ -234,7 +237,7 @@ func (safety *staticControlFlowSafety) safeReferencesAndMembers(node *ast.Node) 
 			return true
 		}
 		initializer, symbol, ok := safety.evaluator.resolveIdentifierInitializer(node)
-		if !ok || !ast.IsVarConst(symbol.Declarations()[0].Parent) {
+		if !ok || (!safety.disallowPassThrough && !ast.IsVarConst(symbol.Declarations()[0].Parent)) {
 			return true
 		}
 		if safety.visiting[symbol] {
@@ -430,6 +433,19 @@ func (safety *staticControlFlowSafety) hasMutableBinding(node *ast.Node) bool {
 		if utils.IsNonReferenceIdentifier(node) {
 			return false
 		}
+		if safety.evaluator.typeChecker == nil && safety.evaluator.sourceFile != nil &&
+			ast.IsGlobalSourceFile(safety.evaluator.sourceFile.AsNode()) {
+			// Without type information, any global or outer identifier read
+			// inside a global-script namespace may be shadowed by a merged
+			// namespace member from another script (e.g. `export const undefined = 1`).
+			if ns := ast.FindAncestorKind(node, ast.KindModuleDeclaration); ns != nil {
+				symbol := safety.evaluator.referenceSymbol(node)
+				if symbol == nil || len(symbol.Declarations()) != 1 ||
+					((ns.Symbol() == nil || symbol.Parent() != ns.Symbol()) && !ast.IsNodeDescendantOf(symbol.Declarations()[0], ns)) {
+					return true
+				}
+			}
+		}
 		switch node.Text() {
 		case "undefined", "Infinity", "NaN":
 			// These immutable globals can resolve to ambient var declarations.
@@ -438,7 +454,18 @@ func (safety *staticControlFlowSafety) hasMutableBinding(node *ast.Node) bool {
 			}
 		}
 		symbol := safety.evaluator.referenceSymbol(node)
-		if symbol == nil || len(symbol.Declarations()) != 1 {
+		if symbol == nil || len(symbol.Declarations()) == 0 {
+			return safety.evaluator.isShadowedByExternalNamespace(node, nil, nil) ||
+				safety.evaluator.isShadowedByDirectEval(node, nil)
+		}
+		for _, decl := range symbol.Declarations() {
+			if isMutableNamespaceDeclaration(decl) ||
+				safety.evaluator.isShadowedByExternalNamespace(node, decl, symbol) ||
+				safety.evaluator.isShadowedByDirectEval(node, decl) {
+				return true
+			}
+		}
+		if len(symbol.Declarations()) != 1 {
 			return false
 		}
 		declaration := symbol.Declarations()[0]
@@ -446,7 +473,7 @@ func (safety *staticControlFlowSafety) hasMutableBinding(node *ast.Node) bool {
 			declaration.Parent.Kind != ast.KindVariableDeclarationList {
 			return false
 		}
-		if !ast.IsVarConst(declaration.Parent) {
+		if !ast.IsVarConst(declaration.Parent) || declaration.Flags&ast.NodeFlagsAmbient != 0 {
 			return true
 		}
 		// Initialization order is meaningful only within the same source file.
