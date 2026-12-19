@@ -110,10 +110,12 @@ func isLengthOf(node, object *ast.Node) bool {
 		return false
 	}
 	node = ast.SkipOuterExpressions(node, expressionWrappers)
-	return node != nil &&
-		ast.IsPropertyAccessExpression(node) &&
-		!ast.IsOptionalChain(node) &&
-		ast.IsIdentifier(node.Name()) &&
-		node.Name().Text() == "length" &&
+	if node == nil || !ast.IsPropertyAccessExpression(node) || ast.IsOptionalChain(node) {
+		return false
+	}
+	name := node.Name()
+	return name != nil &&
+		ast.IsIdentifier(name) &&
+		name.Text() == "length" &&
 		unicornutil.IsSameComparisonOperand(node.Expression(), object)
 }

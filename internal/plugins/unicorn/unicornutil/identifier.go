@@ -117,23 +117,27 @@ func referencePropertyName(node *ast.Node, comparison bool, evaluateKey func(*as
 		return utils.AccessExpressionStaticName(node)
 	}
 	key := utils.ESTreeRuntimeExpression(node.AsElementAccessExpression().ArgumentExpression)
+	if key == nil {
+		return "", false
+	}
 	if comparison {
 		key = ast.SkipOuterExpressions(key, ast.OEKParentheses|ast.OEKAssertions|ast.OEKExpressionsWithTypeArguments)
+		if key == nil {
+			return "", false
+		}
 	} else if _, wrapped := utils.TransparentExpression(key); wrapped {
 		return "", false
 	}
 	if evaluateKey != nil {
 		return evaluateKey(key)
 	}
-	if key == nil {
-		return "", false
-	}
 	switch key.Kind {
 	case ast.KindIdentifier:
 		return "", false
+	case ast.KindNumericLiteral:
+		return utils.NormalizeNumericLiteral(key.AsNumericLiteral().Text), true
 	case ast.KindStringLiteral, ast.KindNoSubstitutionTemplateLiteral,
-		ast.KindNumericLiteral, ast.KindNullKeyword,
-		ast.KindTrueKeyword, ast.KindFalseKeyword:
+		ast.KindNullKeyword, ast.KindTrueKeyword, ast.KindFalseKeyword:
 		return utils.GetStaticExpressionValue(key)
 	}
 	return staticeval.NewStaticStringEvaluatorWithoutScope().EvalToString(key)

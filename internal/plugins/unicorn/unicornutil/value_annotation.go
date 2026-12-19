@@ -342,6 +342,9 @@ func collectJSDocCallableReturns(node *ast.Node, returns *[]*ast.Node, inInterse
 }
 
 func callableJSDoc(ctx rule.RuleContext, host *ast.Node) ([]*ast.Node, string) {
+	if ctx.SourceFile == nil {
+		return nil, ""
+	}
 	source := ctx.SourceFile.Text()
 	if docs := host.JSDoc(ctx.SourceFile); len(docs) != 0 {
 		return docs, source

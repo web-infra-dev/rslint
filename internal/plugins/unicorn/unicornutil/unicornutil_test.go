@@ -796,6 +796,8 @@ func TestIsSameComparisonOperand(t *testing.T) {
 		{"`ab`", `"cd"`, false},
 		{`a.#value`, `a["#value"]`, false},
 		{`a[key]`, `a[other]`, false},
+		{`a[0x2000000000000101]`, `a[+0x2000000000000101]`, true},
+		{`a[0x2000000000000101]`, `a[0x2000000000000000]`, false},
 		{`get()`, `get()`, false},
 	} {
 		t.Run(test.left+"/"+test.right, func(t *testing.T) {
@@ -847,5 +849,16 @@ func TestShouldSkipKnownNonArrayReceiverWithOptions(t *testing.T) {
 			rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &testRule,
 				[]rule_tester.ValidTestCase{{Code: test.code, FileName: test.file}}, nil)
 		})
+	}
+
+	// Nil receiver and nil SourceFile must not panic.
+	if ShouldSkipKnownNonArrayReceiverWithOptions(rule.RuleContext{}, nil, options) {
+		t.Fatal("nil receiver should not be skipped")
+	}
+	source := parseTestJavaScript("((() => {})()).with(-1, 0);")
+	call := source.Statements.Nodes[0].AsExpressionStatement().Expression.AsCallExpression()
+	receiver := call.Expression.AsPropertyAccessExpression().Expression
+	if ShouldSkipKnownNonArrayReceiverWithOptions(rule.RuleContext{}, receiver, options) {
+		t.Fatal("IIFE receiver with nil SourceFile should not be skipped")
 	}
 }

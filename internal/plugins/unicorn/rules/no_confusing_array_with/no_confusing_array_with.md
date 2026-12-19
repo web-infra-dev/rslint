@@ -37,19 +37,14 @@ This rule has no options.
 
 ## Differences from upstream
 
-- In JavaScript files (and TypeScript files linted without type information), calls on `this` inside a class or directly on `undefined` are still reported:
+- **Inline JSDoc `@type` casts in JavaScript**: Rslint skips calls on receivers cast to a known non-array type via an inline JSDoc cast, whereas `eslint-plugin-unicorn` v81.0.2 reports them unless TypeScript type checking is enabled on the JavaScript file:
 
-  ```js
-  class CustomList {
-    replaceLast(value) {
-      return this.with(-1, value);
-    }
-  }
-
-  undefined.with(-1, value);
+  ```javascript
+  /** @type {Set<number>} */ (foo).with(-1, value);
   ```
 
-  In TypeScript files with type information enabled, both are skipped as in `eslint-plugin-unicorn` v81.0.2.
+- **Pure built-in calls in JavaScript**: Calls on known non-array built-in results such as `Number(1).with(-1, value)`, `String('a').with(-1, value)`, `Boolean(1).with(-1, value)`, or `Math.abs(-1).with(-1, value)` are skipped in JavaScript files, whereas `eslint-plugin-unicorn` v81.0.2 reports them without TypeScript type information.
+- **Inferred non-array receivers in JavaScript files**: Even when TypeScript type checking is enabled on `.js` files, Rslint classifies JavaScript receivers syntactically and via JSDoc rather than through TypeScript type inference. Unannotated non-array receivers whose type is only known via inference (for example, `function getBox() { return { with(i, v) {} }; } getBox().with(-1, value);`) are therefore still reported in `.js` files, whereas `eslint-plugin-unicorn` v81.0.2 skips them when type information is available.
 
 ## Original Documentation
 
