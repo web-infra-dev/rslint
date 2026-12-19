@@ -446,7 +446,8 @@ func (safety *staticControlFlowSafety) hasMutableBinding(node *ast.Node) bool {
 			declaration.Parent.Kind != ast.KindVariableDeclarationList {
 			return false
 		}
-		if !ast.IsVarConst(declaration.Parent) {
+		if !ast.IsVarConst(declaration.Parent) || isMutableNamespaceDeclaration(declaration) ||
+			safety.evaluator.isShadowedByExternalNamespace(node, declaration, symbol) {
 			return true
 		}
 		// Initialization order is meaningful only within the same source file.

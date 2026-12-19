@@ -1077,13 +1077,8 @@ func (staticEvaluator *StaticStringEvaluator) resolveIdentifierInitializerUnchec
 	if declarationNode == nil || declarationNode.Kind != ast.KindVariableDeclaration {
 		return nil, nil, false, false
 	}
-	if staticEvaluator.typeChecker == nil && staticEvaluator.sourceFile != nil && ast.IsGlobalSourceFile(staticEvaluator.sourceFile.AsNode()) {
-		// The file binder cannot see namespace members contributed by other
-		// scripts. A member can shadow an otherwise visible outer variable.
-		ns := ast.FindAncestorKind(expr, ast.KindModuleDeclaration)
-		if ns != nil && symbol.Parent() != ns.Symbol() && !ast.IsNodeDescendantOf(declarationNode, ns) {
-			return nil, nil, false, false
-		}
+	if staticEvaluator.isShadowedByExternalNamespace(expr, declarationNode, symbol) {
+		return nil, nil, false, false
 	}
 
 	declaration := declarationNode.AsVariableDeclaration()
@@ -1093,6 +1088,9 @@ func (staticEvaluator *StaticStringEvaluator) resolveIdentifierInitializerUnchec
 
 	declarationList := declarationNode.Parent
 	if declarationList == nil || declarationList.Kind != ast.KindVariableDeclarationList {
+		return nil, nil, false, false
+	}
+	if declarationNode.Flags&ast.NodeFlagsAmbient != 0 {
 		return nil, nil, false, false
 	}
 	isConst := ast.IsVarConst(declarationList)
@@ -1106,13 +1104,83 @@ func (staticEvaluator *StaticStringEvaluator) resolveIdentifierInitializerUnchec
 	return declaration.Initializer, symbol, isConst, true
 }
 
+// isMutableNamespaceDeclaration reports whether decl is ambient or exported
+// from a TypeScript namespace (emitted as mutable `N.x` rather than a lexical
+// constant, unlike ES module exports or non-exported namespace locals).
+func isMutableNamespaceDeclaration(decl *ast.Node) bool {
+	if decl == nil {
+		return false
+	}
+	if decl.Flags&ast.NodeFlagsAmbient != 0 {
+		return true
+	}
+	switch decl.Kind {
+	case ast.KindVariableDeclaration:
+		declList := decl.Parent
+		if declList == nil || declList.Kind != ast.KindVariableDeclarationList {
+			return false
+		}
+		varStmt := declList.Parent
+		return varStmt != nil && varStmt.Kind == ast.KindVariableStatement &&
+			varStmt.Parent != nil && varStmt.Parent.Kind == ast.KindModuleBlock &&
+			(varStmt.ModifierFlags()&ast.ModifierFlagsExport != 0 || varStmt.Flags&ast.NodeFlagsExportContext != 0)
+	case ast.KindFunctionDeclaration:
+		return decl.Parent != nil && decl.Parent.Kind == ast.KindModuleBlock &&
+			(decl.ModifierFlags()&ast.ModifierFlagsExport != 0 || decl.Flags&ast.NodeFlagsExportContext != 0)
+	}
+	return false
+}
+
+// isShadowedByExternalNamespace reports whether expr inside a global-script
+// TypeScript namespace may be shadowed by a merged namespace member from
+// another script that the single-file binder cannot see. When decl == nil,
+// expr is a global builtin identifier checked against namespace members.
+func (staticEvaluator *StaticStringEvaluator) isShadowedByExternalNamespace(expr, decl *ast.Node, symbol *ast.Symbol) bool {
+	if staticEvaluator.sourceFile == nil || !ast.IsGlobalSourceFile(staticEvaluator.sourceFile.AsNode()) {
+		return false
+	}
+	ns := ast.FindAncestorKind(expr, ast.KindModuleDeclaration)
+	if ns == nil {
+		return false
+	}
+	if decl != nil && (symbol != nil && symbol.Parent() == ns.Symbol() || ast.IsNodeDescendantOf(decl, ns)) {
+		return false
+	}
+	if staticEvaluator.typeChecker == nil {
+		return true
+	}
+	if decl != nil && staticEvaluator.referenceResolver == nil {
+		// readSymbol already resolved expr via the type checker.
+		return false
+	}
+	tcSym := utils.GetReferenceSymbol(expr, staticEvaluator.typeChecker)
+	if decl != nil {
+		return tcSym == nil || !slices.Contains(tcSym.Declarations(), decl)
+	}
+	return tcSym != nil && tcSym.Parent() != nil
+}
+
 // Coercing an object can invoke user code, including inherited methods.
 // The dataflow evaluator can inspect fresh literal structure for binding
 // patterns, but cannot use its assumed string or numeric representation.
 func (e *StaticStringEvaluator) evalCoercionOperand(node *ast.Node) staticEvalResult {
 	result := e.evalValue(node)
-	if e.primitiveConstantsOnly && result.ok && !IsPrimitiveStaticValue(result.value) {
-		return staticEvalResult{}
+	if result.ok && !IsPrimitiveStaticValue(result.value) {
+		if e.primitiveConstantsOnly {
+			return staticEvalResult{}
+		}
+		if e.ensureReferenceFlags() {
+			switch result.value.(type) {
+			case *staticArrayValue:
+				if e.arrayPrototypeMutated || e.objectPrototypeMutated {
+					return staticEvalResult{}
+				}
+			case *staticObjectValue:
+				if e.objectPrototypeMutated {
+					return staticEvalResult{}
+				}
+			}
+		}
 	}
 	return result
 }
@@ -2803,7 +2871,8 @@ func (staticEvaluator *StaticStringEvaluator) isBuiltinValue(node *ast.Node, nam
 func (staticEvaluator *StaticStringEvaluator) isBuiltinIdentifier(node *ast.Node, name string) bool {
 	if !isIdentifierWithText(node, name) || node.Flags&ast.NodeFlagsInWithStatement != 0 ||
 		staticEvaluator.HasBlockFunctionCopy != nil && staticEvaluator.HasBlockFunctionCopy(node, name) ||
-		staticEvaluator.GlobalAccess != nil && !staticEvaluator.GlobalAccess(name).IsDeclared() {
+		staticEvaluator.GlobalAccess != nil && !staticEvaluator.GlobalAccess(name).IsDeclared() ||
+		staticEvaluator.isShadowedByExternalNamespace(node, nil, nil) {
 		return false
 	}
 	if refs, ok := staticEvaluator.referenceResolver.(interface {
@@ -3053,11 +3122,32 @@ func (staticEvaluator *StaticStringEvaluator) computeReferenceFlags() {
 		if staticEvaluator.trackCallEscapes && node.Kind == ast.KindBinaryExpression {
 			assignment := node.AsBinaryExpression()
 			if ast.IsDestructuringAssignment(node) {
-				utils.VisitDestructuringIdentifiers(assignment.Left, func(target *ast.Node) {
-					staticEvaluator.recordBindingTransfer(target, assignment.Right, node)
-				})
+				staticEvaluator.recordDestructuringTargets(assignment.Left, assignment.Right, node, true, false)
 			} else if ast.IsIdentifier(utils.SkipAssertionsAndParens(assignment.Left)) && ast.IsAssignmentOperator(assignment.OperatorToken.Kind) {
-				staticEvaluator.recordBindingTransfer(assignment.Left, assignment.Right, node)
+				staticEvaluator.recordBindingTransfer(assignment.Left, assignment.Right, node, false, false)
+			}
+		}
+		if staticEvaluator.trackCallEscapes && node.Kind == ast.KindForOfStatement {
+			forOf := node.AsForInOrOfStatement()
+			if forOf != nil && forOf.Initializer != nil && forOf.Expression != nil {
+				if forOf.Initializer.Kind == ast.KindVariableDeclarationList {
+					for _, decl := range forOf.Initializer.AsVariableDeclarationList().Declarations.Nodes {
+						utils.CollectBindingNames(decl.Name(), func(id *ast.Node, _ string) {
+							if sym := utils.BindingNameSymbol(id); sym != nil && len(sym.Declarations()) > 1 {
+								staticEvaluator.recordSymbolBindingTransfer(sym, forOf.Expression, forOf.Expression, true, true)
+								nested := false
+								for binding := id.Parent; binding != nil && binding.Kind == ast.KindBindingElement; binding = binding.Parent.Parent {
+									if init := binding.AsBindingElement().Initializer; init != nil {
+										staticEvaluator.recordSymbolBindingTransfer(sym, init, init, nested, false)
+									}
+									nested = true
+								}
+							}
+						})
+					}
+				} else {
+					staticEvaluator.recordDestructuringTargets(forOf.Initializer, forOf.Expression, forOf.Expression, true, true)
+				}
 			}
 		}
 		if node.Kind == ast.KindIdentifier && !utils.IsNonReferenceIdentifier(node) {
@@ -3182,13 +3272,13 @@ func (e *StaticStringEvaluator) markPrototypeMutation(node *ast.Node) {
 			return e.GlobalAccess == nil || e.GlobalAccess(global).IsDeclared()
 		})
 	}
-	array, str := matches("Array"), matches("String")
-	if array && !e.arrayPrototypeMutated || str && !e.stringPrototypeMutated {
+	array, str, obj := matches("Array"), matches("String"), matches("Object")
+	if array && !e.arrayPrototypeMutated || str && !e.stringPrototypeMutated || obj && !e.objectPrototypeMutated {
 		e.invalidateMutationValues()
 	}
 	e.arrayPrototypeMutated = e.arrayPrototypeMutated || array
 	e.stringPrototypeMutated = e.stringPrototypeMutated || str
-	e.objectPrototypeMutated = e.objectPrototypeMutated || matches("Object")
+	e.objectPrototypeMutated = e.objectPrototypeMutated || obj
 }
 
 func (staticEvaluator *StaticStringEvaluator) markReference(node *ast.Node, flag staticReferenceFlags) {
@@ -3251,18 +3341,23 @@ func (staticEvaluator *StaticStringEvaluator) markReference(node *ast.Node, flag
 		if flag&staticReferencePropertyMutation != 0 && staticEvaluator.escapeFacts != nil {
 			for _, transfer := range staticEvaluator.storedReferences[symbol] {
 				// A direct property write follows aliases of the receiver.
-				// Only an escaping call can also mutate its stored values.
-				if !transfer.binding && flag&staticReferenceCallEscape == 0 {
+				// A nested mutation (e.g. box.x.length = 0) or escaping call
+				// can also mutate stored values.
+				if !transfer.binding && flag&(staticReferenceCallEscape|staticReferenceNestedMutation) == 0 {
 					continue
 				}
 				if !staticEvaluator.transferAvailable(transfer) || transfer.binding && latestBinding != nil && transfer.site.End() < latestBinding.End() {
 					continue
 				}
 				flags := flag &^ staticReferenceCallReceiver
-				if transfer.binding && ast.IsDestructuringAssignment(transfer.site) {
+				if transfer.binding && (transfer.nested || ast.IsDestructuringAssignment(transfer.site)) {
 					flags |= staticReferenceNestedMutation
 				}
-				if transfer.copied {
+				useCopied := transfer.copied
+				if useCopied && transfer.binding && transfer.nested && (staticEvaluator.arrayPrototypeMutated || staticEvaluator.stringPrototypeMutated) {
+					useCopied = false
+				}
+				if useCopied {
 					staticEvaluator.markCopiedReferences(transfer.value, flags)
 				} else {
 					staticEvaluator.markReference(transfer.value, flags)
@@ -3302,6 +3397,15 @@ func (staticEvaluator *StaticStringEvaluator) markReference(node *ast.Node, flag
 				staticEvaluator.markReturnedReferences(declaration, flag)
 			}
 			return
+		}
+		if forOfExpr := forOfExpressionForDeclaration(declaration); forOfExpr != nil {
+			flag = (flag &^ staticReferenceCallReceiver) | staticReferenceNestedMutation
+			if !staticEvaluator.arrayPrototypeMutated && !staticEvaluator.stringPrototypeMutated {
+				staticEvaluator.markCopiedReferences(forOfExpr, flag)
+				return
+			}
+			node = utils.SkipAssertionsAndParens(forOfExpr)
+			continue
 		}
 		// A local alias may still share its initializer's aggregate even when
 		// the binding has other writes. Propagate only property mutations;

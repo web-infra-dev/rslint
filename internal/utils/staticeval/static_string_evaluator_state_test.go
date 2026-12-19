@@ -459,31 +459,31 @@ func TestStaticEvaluatorSurrogateKeyProbeAndEvalAtRead(t *testing.T) {
 	}
 }
 
-func TestStaticEvaluatorClassEvaluationOrder(t *testing.T) {
-	findReadArg := func(t *testing.T, source *ast.SourceFile) *ast.Node {
-		t.Helper()
-		var target *ast.Node
-		var visit func(*ast.Node)
-		visit = func(node *ast.Node) {
-			if node == nil || target != nil {
+func findReadArg(t *testing.T, source *ast.SourceFile) *ast.Node {
+	t.Helper()
+	var target *ast.Node
+	var visit func(*ast.Node)
+	visit = func(node *ast.Node) {
+		if node == nil || target != nil {
+			return
+		}
+		if node.Kind == ast.KindCallExpression && ast.IsIdentifier(node.Expression()) && node.Expression().AsIdentifier().Text == "read" {
+			args := node.Arguments()
+			if len(args) == 1 {
+				target = args[0]
 				return
 			}
-			if node.Kind == ast.KindCallExpression && ast.IsIdentifier(node.Expression()) && node.Expression().AsIdentifier().Text == "read" {
-				args := node.Arguments()
-				if len(args) == 1 {
-					target = args[0]
-					return
-				}
-			}
-			node.ForEachChild(func(child *ast.Node) bool { visit(child); return false })
 		}
-		visit(source.AsNode())
-		if target == nil {
-			t.Fatal("read(...) call not found")
-		}
-		return target
+		node.ForEachChild(func(child *ast.Node) bool { visit(child); return false })
 	}
+	visit(source.AsNode())
+	if target == nil {
+		t.Fatal("read(...) call not found")
+	}
+	return target
+}
 
+func TestStaticEvaluatorClassEvaluationOrder(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		code string
@@ -970,4 +970,534 @@ func TestStaticEvaluatorClassEvaluationOrder(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestStaticEvaluatorNamespaceExportsAndCrossFileShadow(t *testing.T) {
+	t.Run("namespace exports are mutable while locals and module exports fold", func(t *testing.T) {
+		cases := []struct {
+			name string
+			code string
+			want bool
+		}{
+			{
+				name: "merged namespace export does not fold",
+				code: `
+					declare function read(s: string): unknown;
+					namespace N { export const text = "aa"; }
+					namespace N { read(text); }
+				`,
+				want: false,
+			},
+			{
+				name: "same-block namespace export does not fold",
+				code: `
+					declare function read(s: string): unknown;
+					namespace N { export const text = "aa"; read(text); }
+				`,
+				want: false,
+			},
+			{
+				name: "nested namespace export does not fold",
+				code: `
+					declare function read(s: string): unknown;
+					namespace A.B { export const text = "aa"; read(text); }
+				`,
+				want: false,
+			},
+			{
+				name: "non-exported namespace local still folds",
+				code: `
+					declare function read(s: string): unknown;
+					namespace N { const text = "aa"; read(text); }
+				`,
+				want: true,
+			},
+			{
+				name: "ES module export const still folds",
+				code: `
+					declare function read(s: string): unknown;
+					export const text = "aa";
+					read(text);
+				`,
+				want: true,
+			},
+			{
+				name: "shorthand property in global namespace still folds outer const",
+				code: `
+					declare function read(s: string): unknown;
+					const text = "aa";
+					namespace N {
+						read(({ text }).text);
+					}
+				`,
+				want: true,
+			},
+			{
+				name: "ambient declare namespace implicit export does not fold",
+				code: `
+					declare function read(s: string): unknown;
+					declare namespace N { const text = "aa"; }
+					namespace N { read(text); }
+				`,
+				want: false,
+			},
+			{
+				name: "comma expression reading mutable namespace export is rejected by control-flow safety",
+				code: `
+					declare function read(s: string): unknown;
+					namespace N {
+						export const x = "unused";
+						read((x, "aa"));
+					}
+				`,
+				want: false,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				rootDir := fixtures.GetRootDir()
+				filePath := tspath.ResolvePath(rootDir.Dir, "ns-export.ts")
+				fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{filePath: tc.code})
+				program, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", hostfs.CreateCompilerHost(rootDir.Dir, fs))
+				assert.NilError(t, err)
+				source := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath))
+				assert.Assert(t, source != nil)
+				typeChecker, done := program.GetTypeChecker(t.Context())
+				defer done()
+				arg := findReadArg(t, source)
+
+				for _, mode := range []string{"checker", "references"} {
+					if mode == "references" && tc.name == "shorthand property in global namespace still folds outer const" {
+						// Without a type checker, outer variables inside a global
+						// script namespace are conservatively treated as shadowed.
+						continue
+					}
+					t.Run(mode, func(t *testing.T) {
+						var evaluator *StaticStringEvaluator
+						if mode == "checker" {
+							evaluator = NewStaticStringEvaluatorWithCallEscapes(typeChecker, source, nil)
+						} else {
+							resolver := &staticEvaluatorTestResolver{resolver: binder.NameResolver{Globals: source.Locals}}
+							evaluator = NewStaticStringEvaluatorWithCallEscapes(nil, source, resolver)
+						}
+						got, ok := evaluator.EvalControlFlowValue(arg)
+						if ok != tc.want || (ok && got != "aa") {
+							t.Fatalf("EvalControlFlowValue = (%#v, %v), want ok = %v", got, ok, tc.want)
+						}
+					})
+				}
+			})
+		}
+	})
+
+	t.Run("cross-file merged global namespace shadows outer const with type checker", func(t *testing.T) {
+		rootDir := fixtures.GetRootDir()
+		fileA := tspath.ResolvePath(rootDir.Dir, "ns_a.ts")
+		fileB := tspath.ResolvePath(rootDir.Dir, "ns_b.ts")
+		fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{
+			fileA: `namespace N { export const flags: any = ""; }`,
+			fileB: `
+				declare function read(s: string): unknown;
+				const flags = "g";
+				namespace N {
+					read(flags);
+				}
+			`,
+		})
+		program, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", hostfs.CreateCompilerHost(rootDir.Dir, fs))
+		assert.NilError(t, err)
+		source := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(fileB))
+		assert.Assert(t, source != nil)
+		typeChecker, done := program.GetTypeChecker(t.Context())
+		defer done()
+		arg := findReadArg(t, source)
+
+		resolver := &staticEvaluatorTestResolver{resolver: binder.NameResolver{Globals: source.Locals}}
+		evaluator := NewStaticStringEvaluatorWithCallEscapes(typeChecker, source, resolver)
+		if value, ok := evaluator.EvalControlFlowValue(arg); ok {
+			t.Fatalf("expected shadowed global namespace identifier not to fold, got %#v", value)
+		}
+	})
+
+	t.Run("cross-file merged global namespace shadows builtin RegExp and undefined", func(t *testing.T) {
+		cases := []struct {
+			name  string
+			fileA string
+			fileB string
+		}{
+			{
+				name:  "shadowed undefined in new RegExp",
+				fileA: `namespace N { export const undefined = ""; }`,
+				fileB: `namespace N { const re = new RegExp(/a/g, undefined); }`,
+			},
+			{
+				name:  "shadowed RegExp constructor",
+				fileA: `namespace N { export class RegExp { constructor(_p: string, _f: string) {} } }`,
+				fileB: `namespace N { const re = new RegExp("a", "g"); }`,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				rootDir := fixtures.GetRootDir()
+				fileA := tspath.ResolvePath(rootDir.Dir, "ns_builtin_a.ts")
+				fileB := tspath.ResolvePath(rootDir.Dir, "ns_builtin_b.ts")
+				fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{fileA: tc.fileA, fileB: tc.fileB})
+				program, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", hostfs.CreateCompilerHost(rootDir.Dir, fs))
+				assert.NilError(t, err)
+				source := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(fileB))
+				assert.Assert(t, source != nil)
+				typeChecker, done := program.GetTypeChecker(t.Context())
+				defer done()
+				init := findVariableInitializer(t, source, "re")
+
+				resolver := &staticEvaluatorTestResolver{resolver: binder.NameResolver{Globals: source.Locals}}
+				evaluator := NewStaticStringEvaluatorWithCallEscapes(typeChecker, source, resolver)
+				if pattern, flags, known := evaluator.EvalControlFlowRegExp(init); known {
+					t.Fatalf("expected shadowed builtin not to fold, got (%q, %q, true)", pattern, flags)
+				}
+			})
+		}
+	})
+}
+
+func TestStaticEvaluatorForOfAndRegExpConstructorSideEffects(t *testing.T) {
+	cases := []struct {
+		name      string
+		code      string
+		wantKnown bool
+	}{
+		{
+			name: "direct Object.freeze argument rejected by RegExp constructor",
+			code: `
+				const base = /a/g;
+				const re = new RegExp(Object.freeze(base));
+			`,
+			wantKnown: false,
+		},
+		{
+			name: "direct Object.freeze flags argument rejected by RegExp constructor",
+			code: `
+				const re = new RegExp("a", Object.freeze("g"));
+			`,
+			wantKnown: false,
+		},
+		{
+			name: "for-of const alias compile mutates original RegExp",
+			code: `
+				const base = /a/g;
+				for (const item of [base]) item.compile("a");
+				const re = new RegExp(base);
+			`,
+			wantKnown: false,
+		},
+		{
+			name: "for-of indirect array alias compile mutates original RegExp",
+			code: `
+				const base = /a/g;
+				const list = [base];
+				for (const item of list) item.compile("a");
+				const re = new RegExp(base);
+			`,
+			wantKnown: false,
+		},
+		{
+			name: "for-of array destructuring alias compile mutates original RegExp",
+			code: `
+				const base = /a/g;
+				for (const [item] of [[base]]) item.compile("a");
+				const re = new RegExp(base);
+			`,
+			wantKnown: false,
+		},
+		{
+			name: "for-of object destructuring alias compile mutates original RegExp",
+			code: `
+				const base = /a/g;
+				for (const { re: item } of [{ re: base }]) item.compile("a");
+				const re = new RegExp(base);
+			`,
+			wantKnown: false,
+		},
+		{
+			name: "for-of assignment target identifier alias compile mutates original RegExp",
+			code: `
+				const base = /a/g;
+				let item: RegExp;
+				for (item of [base]) item.compile("a");
+				const re = new RegExp(base);
+			`,
+			wantKnown: false,
+		},
+		{
+			name: "for-of assignment target destructuring alias compile mutates original RegExp",
+			code: `
+				const base = /a/g;
+				let item: RegExp;
+				for ([item] of [[base]]) item.compile("a");
+				const re = new RegExp(base);
+			`,
+			wantKnown: false,
+		},
+		{
+			name: "for-of redeclared var alias compile mutates original RegExp",
+			code: `
+				const base = /a/g;
+				var item: RegExp;
+				for (var item of [base]) item.compile("a");
+				const re = new RegExp(base);
+			`,
+			wantKnown: false,
+		},
+		{
+			name: "for-await-of alias compile mutates original RegExp",
+			code: `
+				const base = /a/g;
+				async function run() {
+					for await (const item of [base]) item.compile("a");
+				}
+				const re = new RegExp(base);
+			`,
+			wantKnown: false,
+		},
+		{
+			name: "for-of property assignment target mutates original RegExp",
+			code: `
+				const base = /a/g;
+				const box: any = {};
+				for (box.re of [base]) box.re.compile("a");
+				const re = new RegExp(base);
+			`,
+			wantKnown: false,
+		},
+		{
+			name: "for-of stored reference escapes later",
+			code: `
+				const base = /a/g;
+				const box: any = {};
+				for (const item of [base]) { box.re = item; }
+				box.re.compile("a");
+				const re = new RegExp(base);
+			`,
+			wantKnown: false,
+		},
+		{
+			name: "for-of destructured property target mutates original RegExp",
+			code: `
+				const base = /a/g;
+				const box: any = {};
+				for ([box.re] of [[base]]) box.re.compile("a");
+				const re = new RegExp(base);
+			`,
+			wantKnown: false,
+		},
+		{
+			name: "for-of parenthesized destructuring target mutates original RegExp",
+			code: `
+				const base = /a/g;
+				let item: RegExp;
+				for ([(item)] of [[base]]) item.compile("a");
+				const re = new RegExp(base);
+			`,
+			wantKnown: false,
+		},
+		{
+			name: "for-of shorthand destructuring default value mutates original RegExp",
+			code: `
+				const base = /a/g;
+				let item: RegExp;
+				for ({ item = base } of [{}]) item.compile("a");
+				const re = new RegExp(base);
+			`,
+			wantKnown: false,
+		},
+		{
+			name: "for-of redeclared var destructuring default mutates original RegExp",
+			code: `
+				const base = /a/g;
+				var item: RegExp;
+				for (var [item = base] of [[]]) item.compile("a");
+				const re = new RegExp(base);
+			`,
+			wantKnown: false,
+		},
+		{
+			name: "for-of loop back-edge stores reference mutated on next iteration",
+			code: `
+				const base = /a/g;
+				const box: any = {};
+				for (const item of [base, /b/g]) {
+					if (box.re) box.re.compile("a");
+					box.re = item;
+				}
+				const re = new RegExp(base);
+			`,
+			wantKnown: false,
+		},
+		{
+			name: "outer loop back-edge feeds for-of reassignment to earlier call",
+			code: `
+				const base = /a/g;
+				let item = /b/g;
+				for (let i = 0; i < 2; i++) {
+					item.compile("a");
+					for (item of [base]) {}
+				}
+				const re = new RegExp(base);
+			`,
+			wantKnown: false,
+		},
+		{
+			name: "for-of inside with statement escapes iterable expression",
+			code: `
+				declare const obj: any;
+				const base = /a/g;
+				with (obj) {
+					for (x of [base]) {}
+				}
+				const re = new RegExp(base);
+			`,
+			wantKnown: false,
+		},
+		{
+			name: "mutable namespace exported empty function does not hide escape",
+			code: `
+				namespace N {
+					export const noop = (_r: RegExp) => {};
+					(N as any).noop = (r: RegExp) => r.compile("a");
+					const base = /a/g;
+					noop(base);
+					const re = new RegExp(base);
+				}
+			`,
+			wantKnown: false,
+		},
+		{
+			name: "direct nested property write through stored reference invalidates source array",
+			code: `
+				const arr = ["g"];
+				const box: any = {};
+				box.x = arr;
+				box.x.length = 0;
+				const re = new RegExp("a", ` + "`${arr}`" + `);
+			`,
+			wantKnown: false,
+		},
+		{
+			name: "thrown array mutated in catch invalidates template coercion",
+			code: `
+				const arr = ["g"];
+				try { throw arr; } catch (e: any) { e.length = 0; }
+				const re = new RegExp("a", ` + "`${arr}`" + `);
+			`,
+			wantKnown: false,
+		},
+		{
+			name: "Array.prototype mutation invalidates array template coercion",
+			code: `
+				(Array.prototype as any).join = () => "";
+				const re = new RegExp("a", ` + "`${['g']}`" + `);
+			`,
+			wantKnown: false,
+		},
+		{
+			name: "for-of without mutation or escape does not taint original RegExp",
+			code: `
+				const base = /a/g;
+				for (const item of [base]) { void item; }
+				const re = new RegExp(base);
+			`,
+			wantKnown: true,
+		},
+		{
+			name: "for-of mutating unrelated RegExp does not taint original RegExp",
+			code: `
+				const base = /a/g;
+				const other = /b/g;
+				for (const item of [other]) item.compile("b");
+				const re = new RegExp(base);
+			`,
+			wantKnown: true,
+		},
+		{
+			name: "mutation before for-of rebinds loop variable does not taint original RegExp",
+			code: `
+				const base = /a/g;
+				let item = /b/g;
+				item.compile("b");
+				for (item of [base]) {}
+				const re = new RegExp(base);
+			`,
+			wantKnown: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rootDir := fixtures.GetRootDir()
+			filePath := tspath.ResolvePath(rootDir.Dir, "for-of-regexp.ts")
+			fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{filePath: tc.code})
+			program, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", hostfs.CreateCompilerHost(rootDir.Dir, fs))
+			assert.NilError(t, err)
+			source := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath))
+			assert.Assert(t, source != nil)
+			typeChecker, done := program.GetTypeChecker(t.Context())
+			defer done()
+			init := findVariableInitializer(t, source, "re")
+
+			for _, mode := range []string{"checker", "references"} {
+				t.Run(mode, func(t *testing.T) {
+					var evaluator *StaticStringEvaluator
+					if mode == "checker" {
+						evaluator = NewStaticStringEvaluatorWithCallEscapes(typeChecker, source, nil)
+					} else {
+						resolver := &staticEvaluatorTestResolver{resolver: binder.NameResolver{Globals: source.Locals}}
+						evaluator = NewStaticStringEvaluatorWithCallEscapes(nil, source, resolver)
+					}
+					pattern, flags, known := evaluator.EvalControlFlowRegExp(init)
+					if known != tc.wantKnown || (known && (pattern != "a" || flags != "g")) {
+						t.Fatalf("EvalControlFlowRegExp = (%q, %q, %v), want known = %v", pattern, flags, known, tc.wantKnown)
+					}
+				})
+			}
+		})
+	}
+
+	t.Run("for-of over primitive-only array does not taint array elements or builtin methods", func(t *testing.T) {
+		rootDir := fixtures.GetRootDir()
+		filePath := tspath.ResolvePath(rootDir.Dir, "for-of-primitives.ts")
+		code := `
+			declare function log(s: string): void;
+			declare function read(s: string): unknown;
+			const flags = ["g", "i"];
+			for (const f of flags) { log(f); }
+			read(flags[0]);
+		`
+		fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{filePath: code})
+		program, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", hostfs.CreateCompilerHost(rootDir.Dir, fs))
+		assert.NilError(t, err)
+		source := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath))
+		assert.Assert(t, source != nil)
+		typeChecker, done := program.GetTypeChecker(t.Context())
+		defer done()
+		arg := findReadArg(t, source)
+		arrExpr := arg.AsElementAccessExpression().Expression
+
+		for _, mode := range []string{"checker", "references"} {
+			t.Run(mode, func(t *testing.T) {
+				var evaluator *StaticStringEvaluator
+				if mode == "checker" {
+					evaluator = NewStaticStringEvaluatorWithCallEscapes(typeChecker, source, nil)
+				} else {
+					resolver := &staticEvaluatorTestResolver{resolver: binder.NameResolver{Globals: source.Locals}}
+					evaluator = NewStaticStringEvaluatorWithCallEscapes(nil, source, resolver)
+				}
+				if got, ok := evaluator.EvalAtRead(arg); !ok || got != "g" {
+					t.Fatalf("EvalAtRead(flags[0]) = (%q, %v), want (\"g\", true)", got, ok)
+				}
+				if !evaluator.HasBuiltinArrayMethods(arrExpr) {
+					t.Fatalf("HasBuiltinArrayMethods(flags) = false, want true")
+				}
+			})
+		}
+	})
 }

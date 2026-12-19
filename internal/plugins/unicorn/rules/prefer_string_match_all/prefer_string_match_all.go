@@ -1,7 +1,6 @@
 package prefer_string_match_all
 
 import (
-	"slices"
 	"sort"
 	"strings"
 
@@ -48,8 +47,7 @@ var PreferStringMatchAllRule = rule.Rule{
 
 				// Perform cheap local binder checks before static evaluation,
 				// regex analysis, or file-wide reference collection.
-				stringDecl := resolveSingleConstVariable(ctx, stringNode)
-				if stringDecl == nil {
+				if !isSingleConstVariable(ctx, stringNode) {
 					return
 				}
 
@@ -63,11 +61,15 @@ var PreferStringMatchAllRule = rule.Rule{
 					return
 				}
 
+				if hasDirectEvalInScope(ctx, node.Parent) {
+					return
+				}
+
 				if !isGlobalNonEmptyRegExp(ctx, regexpInit) {
 					return
 				}
 
-				if !isStaticStringValue(ctx, stringNode, stringDecl) {
+				if !isStaticStringValue(ctx, stringNode) {
 					return
 				}
 
@@ -203,27 +205,26 @@ func findPreviousLetDeclaration(whileNode *ast.Node, matchName string) (stmt *as
 	return prev, decls[0]
 }
 
-func resolveSingleConstVariable(ctx rule.RuleContext, id *ast.Node) *ast.Node {
+func isSingleConstVariable(ctx rule.RuleContext, id *ast.Node) bool {
 	sym := ctx.Refs.ResolveInFile(id)
 	if sym == nil || len(sym.Declarations()) != 1 {
-		return nil
+		return false
 	}
 	decl := sym.Declarations()[0]
 	if decl == nil || decl.Kind != ast.KindVariableDeclaration || decl.Parent == nil {
-		return nil
+		return false
 	}
 	vd := decl.AsVariableDeclaration()
 	if vd == nil || vd.Initializer == nil || vd.Name() == nil || !ast.IsIdentifier(vd.Name()) {
-		return nil
+		return false
 	}
 	if utils.GetVarDeclListKind(decl.Parent) != "const" {
-		return nil
+		return false
 	}
-	if decl.Parent.Parent != nil && decl.Parent.Parent.Kind == ast.KindVariableStatement &&
-		decl.Parent.Parent.ModifierFlags()&ast.ModifierFlagsAmbient != 0 {
-		return nil
+	if decl.Flags&ast.NodeFlagsAmbient != 0 {
+		return false
 	}
-	return decl
+	return true
 }
 
 func resolveLocalRegExpDeclaration(ctx rule.RuleContext, regexpNode, loopParent *ast.Node, beforePos int) (sym *ast.Symbol, init *ast.Node) {
@@ -314,18 +315,7 @@ func isGlobalNonEmptyRegExp(ctx rule.RuleContext, init *ast.Node) bool {
 	return !regexputil.CanMatchEmpty(pattern, regexputil.ParseRegexFlags(flags))
 }
 
-func isStaticStringValue(ctx rule.RuleContext, stringNode, stringDecl *ast.Node) bool {
-	// In a global script file, a cross-file merged namespace member can shadow
-	// an outer top-level `const` that the file-local binder still resolves to.
-	if ctx.TypeChecker != nil && ast.IsGlobalSourceFile(ctx.SourceFile.AsNode()) {
-		if ns := ast.FindAncestorKind(stringNode, ast.KindModuleDeclaration); ns != nil && !ast.IsNodeDescendantOf(stringDecl, ns) {
-			tcSym := ctx.TypeChecker.GetSymbolAtLocation(stringNode)
-			if tcSym == nil || !slices.Contains(tcSym.Declarations(), stringDecl) {
-				return false
-			}
-		}
-	}
-
+func isStaticStringValue(ctx rule.RuleContext, stringNode *ast.Node) bool {
 	value, ok := rulectx.ForWithCallEscapes(ctx).EvalControlFlowValue(stringNode)
 	if !ok {
 		return false
@@ -341,6 +331,34 @@ func isRegExpOnlyUsedInCondition(ctx rule.RuleContext, regexpSym *ast.Symbol, co
 		}
 	}
 	return true
+}
+
+type directEvalScopeKey struct{ block *ast.Node }
+
+func hasDirectEvalInScope(ctx rule.RuleContext, loopParent *ast.Node) bool {
+	if loopParent == nil || !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "eval") {
+		return false
+	}
+	block := loopParent
+	if ast.IsCaseClause(block) || ast.IsDefaultClause(block) {
+		block = block.Parent
+	}
+	return rule.CachedByFile(ctx, directEvalScopeKey{block}, func() bool {
+		return hasDirectEvalInSubtree(block)
+	})
+}
+
+func hasDirectEvalInSubtree(node *ast.Node) bool {
+	if node == nil {
+		return false
+	}
+	if node.Kind == ast.KindExpressionWithTypeArguments {
+		return !ast.IsPartOfTypeNode(node) && hasDirectEvalInSubtree(node.Expression())
+	}
+	if ast.IsTypeNode(node) {
+		return false
+	}
+	return unicornutil.IsDirectEvalCall(node) || node.ForEachChild(hasDirectEvalInSubtree)
 }
 
 func isMatchVariableSafe(ctx rule.RuleContext, matchSym *ast.Symbol, whileNode, body *ast.Node) bool {

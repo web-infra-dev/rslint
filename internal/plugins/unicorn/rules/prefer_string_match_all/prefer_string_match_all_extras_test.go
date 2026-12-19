@@ -5,7 +5,6 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
@@ -328,6 +327,83 @@ func TestPreferStringMatchAllExtras(t *testing.T) {
 				Code:     "const regexp = /foo/g;\nconst string = String.raw`foo foo`;\nlet match;\nwhile ((match = regexp.exec(string)) !== null) {}",
 				FileName: "file.js",
 			},
+			// TypeScript namespace exports compile to mutable properties (`N.x`), even when declared `const`.
+			{
+				Code:     "namespace N { export const text = 'aa'; }\nnamespace N {\n\tconst re = /a/g;\n\tlet match;\n\twhile ((match = re.exec(text)) !== null) {\n\t\tconsole.log(match.index);\n\t\tObject.assign(N, { text: '' });\n\t}\n}",
+				FileName: "file.ts",
+			},
+			{
+				Code:     "namespace N {\n\texport const text = 'aa';\n\tconst re = /a/g;\n\tlet match;\n\twhile ((match = re.exec(text)) !== null) {\n\t\tconsole.log(match.index);\n\t\tObject.assign(N, { text: '' });\n\t}\n}",
+				FileName: "file.ts",
+			},
+			{
+				Code:     "namespace N { export const flags = 'g'; }\nnamespace N {\n\tObject.assign(N, { flags: '' });\n\tconst re = new RegExp('a', flags);\n\tconst text = 'a';\n\tlet match;\n\twhile ((match = re.exec(text)) !== null) {\n\t\tconsole.log(match[0]);\n\t\tbreak;\n\t}\n}",
+				FileName: "file.ts",
+			},
+			// `new RegExp` arguments with side effects (e.g. `Object.freeze`) and `for...of` alias mutations must be skipped.
+			{
+				Code:     "const base = /a/g;\nfor (const item of [base]) item.compile('a');\nconst re = new RegExp(Object.freeze(base));\nconst text = 'a';\nlet match;\nwhile ((match = re.exec(text)) !== null) {\n\tconsole.log(match[0]);\n\tbreak;\n}",
+				FileName: "file.js",
+			},
+			{
+				Code:     "const base = /a/g;\nfor (const item of [base]) item.compile('a');\nconst re = new RegExp(base);\nconst text = 'a';\nlet match;\nwhile ((match = re.exec(text)) !== null) {\n\tconsole.log(match[0]);\n\tbreak;\n}",
+				FileName: "file.js",
+			},
+			{
+				Code:     "const base = /a/g;\nconst re = new RegExp(Object.freeze(base));\nconst text = 'a';\nlet match;\nwhile ((match = re.exec(text)) !== null) {\n\tconsole.log(match[0]);\n\tbreak;\n}",
+				FileName: "file.js",
+			},
+			{
+				Code:     "const base = /a/g;\nlet item;\nfor (item of [base]) item.compile('a');\nconst re = new RegExp(base);\nconst text = 'a';\nlet match;\nwhile ((match = re.exec(text)) !== null) {\n\tconsole.log(match[0]);\n\tbreak;\n}",
+				FileName: "file.js",
+			},
+			{
+				Code:     "const base = /a/g;\nfor (const [item] of [[base]]) item.compile('a');\nconst re = new RegExp(base);\nconst text = 'a';\nlet match;\nwhile ((match = re.exec(text)) !== null) {\n\tconsole.log(match[0]);\n\tbreak;\n}",
+				FileName: "file.js",
+			},
+			// Ambient `declare namespace` implicitly exports `const` members without an explicit `export` keyword.
+			{
+				Code:     "declare namespace N { const text = 'aa'; }\nnamespace N {\n\tconst re = /a/g;\n\tlet match;\n\twhile ((match = re.exec(text)) !== null) {\n\t\tconsole.log(match.index);\n\t}\n}",
+				FileName: "file.ts",
+			},
+			// Direct `eval` in the loop's enclosing scope can read or mutate `match` or `regexp`.
+			{
+				Code:     "const regexp = /foo/g;\nconst string = 'foo foo';\nlet match;\nwhile ((match = regexp.exec(string)) !== null) {\n\teval('match = null');\n}",
+				FileName: "file.js",
+			},
+			{
+				Code:     "const regexp = /foo/g;\nconst string = 'foo foo';\nlet match;\nwhile ((match = regexp.exec(string)) !== null) {}\neval('match');",
+				FileName: "file.js",
+			},
+			{
+				Code:     "const regexp = /foo/g;\nconst string = 'foo foo';\nlet match;\nwhile ((match = regexp.exec(string)) !== null) {\n\tconsole.log(eval('regexp.lastIndex'));\n}",
+				FileName: "file.js",
+			},
+			{
+				Code:     "switch (x) {\n\tcase 1:\n\t\tconst regexp = /foo/g;\n\t\tconst string = 'foo foo';\n\t\tlet match;\n\t\twhile ((match = regexp.exec(string)) !== null) {}\n\t\tbreak;\n\tcase 2:\n\t\teval('match');\n}",
+				FileName: "file.js",
+			},
+			// Mutated stored reference, thrown aggregate, destructured `for...of` target, and prototype coercion mutation.
+			{
+				Code:     "const arr = ['g'];\nconst box = {};\nbox.x = arr;\nbox.x.length = 0;\nconst re = new RegExp('foo', `${arr}`);\nconst text = 'foo foo';\nlet match;\nwhile ((match = re.exec(text)) !== null) {\n\tconsole.log(match[0]);\n\tbreak;\n}",
+				FileName: "file.js",
+			},
+			{
+				Code:     "const base = /a/g;\nconst box = {};\nfor ([box.re] of [[base]]) box.re.compile('a');\nconst re = new RegExp(base);\nconst text = 'aa';\nlet match;\nwhile ((match = re.exec(text)) !== null) {\n\tconsole.log(match[0]);\n\tbreak;\n}",
+				FileName: "file.js",
+			},
+			{
+				Code:     "const arr = ['g'];\ntry { throw arr; } catch (e) { e.length = 0; }\nconst re = new RegExp('foo', `${arr}`);\nconst text = 'foo foo';\nlet match;\nwhile ((match = re.exec(text)) !== null) {\n\tconsole.log(match[0]);\n\tbreak;\n}",
+				FileName: "file.js",
+			},
+			{
+				Code:     "Array.prototype.join = () => '';\nconst re = new RegExp('foo', `${['g']}`);\nconst text = 'foo foo';\nlet match;\nwhile ((match = re.exec(text)) !== null) {\n\tconsole.log(match[0]);\n\tbreak;\n}",
+				FileName: "file.js",
+			},
+			{
+				Code:     "Object.prototype.valueOf = () => 1;\nconst string = {} + {};\nconst regexp = /foo/g;\nlet match;\nwhile ((match = regexp.exec(string)) !== null) {\n\tconsole.log(match);\n}",
+				FileName: "file.js",
+			},
 		},
 		[]rule_tester.InvalidTestCase{
 			// `let regexp` declared in the same scope and only used in condition.
@@ -398,6 +474,19 @@ func TestPreferStringMatchAllExtras(t *testing.T) {
 				FileName: "file.js",
 				Output:   []string{"const regexp = /😀?/g;\nconst string = '😀';\nfor (const match of string.matchAll(regexp)) {}"},
 				Errors:   []rule_tester.InvalidTestCaseError{expectedError(4, 1, 4, 50)},
+			},
+			// Legacy Annex B escapes without `u`/`v` flags cannot match empty.
+			{
+				Code:     "const re = /\\k<x>/g;\nconst text = 'k<x>';\nlet match;\nwhile ((match = re.exec(text)) !== null) {\n\tconsole.log(match.index);\n}",
+				FileName: "file.js",
+				Output:   []string{"const re = /\\k<x>/g;\nconst text = 'k<x>';\nfor (const match of text.matchAll(re)) {\n\tconsole.log(match.index);\n}"},
+				Errors:   []rule_tester.InvalidTestCaseError{expectedError(4, 1, 6, 2)},
+			},
+			{
+				Code:     "const re = /\\400?/g;\nconst text = ' 0';\nlet match;\nwhile ((match = re.exec(text)) !== null) {\n\tconsole.log(match.index);\n}",
+				FileName: "file.js",
+				Output:   []string{"const re = /\\400?/g;\nconst text = ' 0';\nfor (const match of text.matchAll(re)) {\n\tconsole.log(match.index);\n}"},
+				Errors:   []rule_tester.InvalidTestCaseError{expectedError(4, 1, 6, 2)},
 			},
 			// Class static block and TypeScript namespace block.
 			{
@@ -537,44 +626,100 @@ func TestPreferStringMatchAllExtras(t *testing.T) {
 }
 
 func TestPreferStringMatchAllCrossFileMergedNamespaceShadow(t *testing.T) {
+	cases := []struct {
+		name           string
+		fileA          string
+		fileB          string
+		wantTyped      int
+		wantSourceOnly int
+	}{
+		{
+			name:           "shadowed outer const string",
+			fileA:          "namespace Foo {\n\texport const string: any = 123;\n}\n",
+			fileB:          "const string = 'foo foo';\nnamespace Foo {\n\tconst regexp = /foo/g;\n\tlet match;\n\twhile ((match = regexp.exec(string)) !== null) {\n\t\tconsole.log(match);\n\t}\n}\n",
+			wantTyped:      0,
+			wantSourceOnly: 0,
+		},
+		{
+			name:           "shadowed outer const flags",
+			fileA:          "namespace Foo {\n\texport const flags: any = '';\n}\n",
+			fileB:          "const flags = 'g';\nnamespace Foo {\n\tconst regexp = new RegExp('foo', flags);\n\tconst string = 'foo foo';\n\tlet match;\n\twhile ((match = regexp.exec(string)) !== null) {\n\t\tconsole.log(match);\n\t}\n}\n",
+			wantTyped:      0,
+			wantSourceOnly: 0,
+		},
+		{
+			name:           "shadowed builtin undefined",
+			fileA:          "namespace Foo {\n\texport const undefined = '';\n}\n",
+			fileB:          "namespace Foo {\n\tconst regexp = new RegExp(/foo/g, undefined);\n\tconst string = 'foo foo';\n\tlet match;\n\twhile ((match = regexp.exec(string)) !== null) {\n\t\tconsole.log(match);\n\t\tbreak;\n\t}\n}\n",
+			wantTyped:      0,
+			wantSourceOnly: 0,
+		},
+		{
+			name:           "shadowed builtin RegExp",
+			fileA:          "namespace Foo {\n\texport class RegExp {\n\t\tconstructor(_p: string, _f: string) {}\n\t\texec(_s: string) { return null; }\n\t}\n}\n",
+			fileB:          "namespace Foo {\n\tconst regexp = new RegExp('foo', 'g');\n\tconst string = 'foo foo';\n\tlet match;\n\twhile ((match = regexp.exec(string)) !== null) {\n\t\tconsole.log(match);\n\t}\n}\n",
+			wantTyped:      0,
+			wantSourceOnly: 0,
+		},
+		{
+			name:           "unshadowed new RegExp in merged namespace still reports with type checker",
+			fileA:          "namespace Foo {\n\texport const other = 1;\n}\n",
+			fileB:          "namespace Foo {\n\tconst regexp = new RegExp('foo', 'g');\n\tconst string = 'foo foo';\n\tlet match;\n\twhile ((match = regexp.exec(string)) !== null) {\n\t\tconsole.log(match);\n\t}\n}\n",
+			wantTyped:      1,
+			wantSourceOnly: 0,
+		},
+	}
+
 	root := fixtures.GetRootDir()
-	fileA := tspath.ResolvePath(root.Dir, "ns_shadow_a.ts")
-	fileB := tspath.ResolvePath(root.Dir, "ns_shadow_b.ts")
-	files := map[string]string{
-		fileA: "namespace Foo {\n\texport const string: any = 123;\n}\n",
-		fileB: "const string = 'foo foo';\nnamespace Foo {\n\tconst regexp = /foo/g;\n\tlet match;\n\twhile ((match = regexp.exec(string)) !== null) {\n\t\tconsole.log(match);\n\t}\n}\n",
-	}
-
-	fs := hostfs.NewOverlayVFS(root.FS, files)
-	prog, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
-		Host:            hostfs.CreateCompilerHost(root.Dir, fs),
-		RootFileNames:   []string{fileA, fileB},
-		CompilerOptions: &core.CompilerOptions{Target: core.ScriptTargetES2022},
-		SingleThreaded:  true,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
 	r := prefer_string_match_all.PreferStringMatchAllRule
-	var got []rule.RuleDiagnostic
-	linter.LintSingleFile(linter.LintSingleFileOptions{
-		Program: prog,
-		File:    fileB,
-		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
-			return []rule.ConfiguredRule{{
-				Name:     r.Name,
-				Severity: rule.SeverityError,
-				Run:      func(ctx rule.RuleContext) rule.RuleListeners { return r.Run(ctx, nil) },
-			}}
-		},
-		Consumer: rule.DiagnosticConsumer{
-			Demand: rule.EditDemandAll,
-			Report: func(d rule.RuleDiagnostic) { got = append(got, d) },
-		},
-	})
-	if len(got) != 0 {
-		t.Fatalf("expected 0 diagnostics when cross-file merged namespace shadows outer const string, got %d: %+v", len(got), got)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fileA := tspath.ResolvePath(root.Dir, "ns_shadow_a.ts")
+			fileB := tspath.ResolvePath(root.Dir, "ns_shadow_b.ts")
+			files := map[string]string{fileA: tc.fileA, fileB: tc.fileB}
+
+			fs := hostfs.NewOverlayVFS(root.FS, files)
+			compilerProg, err := hostfs.CreateProgram(true, fs, root.Dir, "tsconfig.json", hostfs.CreateCompilerHost(root.Dir, fs))
+			if err != nil {
+				t.Fatal(err)
+			}
+			typedProg := lintprogram.NewFromCompiler(compilerProg)
+			sourceOnlyProg, err := lintprogram.NewFromBoundSources(compilerProg, compilerProg.SourceFiles())
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			for _, mode := range []struct {
+				name string
+				prog *lintprogram.Program
+				want int
+			}{
+				{"typed", typedProg, tc.wantTyped},
+				{"sourceOnly", sourceOnlyProg, tc.wantSourceOnly},
+			} {
+				t.Run(mode.name, func(t *testing.T) {
+					var got []rule.RuleDiagnostic
+					linter.LintSingleFile(linter.LintSingleFileOptions{
+						Program: mode.prog,
+						File:    fileB,
+						GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+							return []rule.ConfiguredRule{{
+								Name:     r.Name,
+								Severity: rule.SeverityError,
+								Run:      func(ctx rule.RuleContext) rule.RuleListeners { return r.Run(ctx, nil) },
+							}}
+						},
+						Consumer: rule.DiagnosticConsumer{
+							Demand: rule.EditDemandAll,
+							Report: func(d rule.RuleDiagnostic) { got = append(got, d) },
+						},
+					})
+					if len(got) != mode.want {
+						t.Fatalf("got %d diagnostics, want %d: %+v", len(got), mode.want, got)
+					}
+				})
+			}
+		})
 	}
 }
 

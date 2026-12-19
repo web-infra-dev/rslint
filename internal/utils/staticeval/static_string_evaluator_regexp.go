@@ -46,6 +46,7 @@ func (staticEvaluator *StaticStringEvaluator) evalRegExp(node *ast.Node, visitin
 			if controlFlow {
 				decl := symbol.Declarations()[0]
 				if utils.GetVarDeclListKind(decl.Parent) != "const" ||
+					isMutableNamespaceDeclaration(decl) ||
 					ast.GetSourceFileOfNode(decl) != ast.GetSourceFileOfNode(node) ||
 					decl.End() > node.Pos() {
 					return "", "", false
@@ -61,7 +62,7 @@ func (staticEvaluator *StaticStringEvaluator) evalRegExp(node *ast.Node, visitin
 	args := node.Arguments()
 	values := make([]any, len(args))
 	for index, arg := range args {
-		if arg.Kind == ast.KindSpreadElement {
+		if arg.Kind == ast.KindSpreadElement || staticEvaluator.HasSideEffect(arg, false) {
 			return "", "", false
 		}
 		value, ok := evalArg(arg)
