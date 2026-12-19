@@ -90,6 +90,16 @@ func isSourceOnlyFile(ctx rule.RuleContext) bool {
 // checker) for `.ts` inputs where type annotations make the classification
 // defensible.
 func ShouldSkipKnownNonArrayReceiver(ctx rule.RuleContext, node *ast.Node) bool {
+	return ShouldSkipKnownNonArrayReceiverWithOptions(ctx, node, ArrayReceiverOptions{})
+}
+
+// ShouldSkipKnownNonArrayReceiverWithOptions applies rule-specific receiver
+// classification policies while preserving directly-reportable receiver shapes.
+func ShouldSkipKnownNonArrayReceiverWithOptions(
+	ctx rule.RuleContext,
+	node *ast.Node,
+	options ArrayReceiverOptions,
+) bool {
 	directNode := node
 	if isSourceOnlyFile(ctx) {
 		// tsgo materializes a JSDoc cast in JavaScript as an assertion wrapper;
@@ -99,10 +109,5 @@ func ShouldSkipKnownNonArrayReceiver(ctx rule.RuleContext, node *ast.Node) bool 
 	if isDirectlyReportableReceiver(directNode) {
 		return false
 	}
-	if isSourceOnlyFile(ctx) {
-		return classifySourceOnlyArrayReceiver(
-			ctx, node, indexedCollectionTargets, knownNonIndexedCollectionNames,
-		) == arrayClassNonTarget
-	}
-	return IsKnownNonIndexedCollection(ctx, node)
+	return IsKnownNonIndexedCollectionWithOptions(ctx, node, options)
 }

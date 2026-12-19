@@ -125,6 +125,17 @@ func referencePropertyName(node *ast.Node, comparison bool, evaluateKey func(*as
 	if evaluateKey != nil {
 		return evaluateKey(key)
 	}
+	if key == nil {
+		return "", false
+	}
+	switch key.Kind {
+	case ast.KindIdentifier:
+		return "", false
+	case ast.KindStringLiteral, ast.KindNoSubstitutionTemplateLiteral,
+		ast.KindNumericLiteral, ast.KindNullKeyword,
+		ast.KindTrueKeyword, ast.KindFalseKeyword:
+		return utils.GetStaticExpressionValue(key)
+	}
 	return staticeval.NewStaticStringEvaluatorWithoutScope().EvalToString(key)
 }
 
