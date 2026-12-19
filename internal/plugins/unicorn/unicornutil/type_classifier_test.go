@@ -378,10 +378,9 @@ void overwrittenByData.ok;
 void setterThenData.ok;
 void getterThenSetter.ok;
 void computedGetter.ok;
-class Rows {}
-function logicalCheck(cond, rows) {
-	void (cond && new Rows());
-	void (rows &&= new Rows());
+const List = Array;
+function logicalCheck(config) {
+	void (config && new List(1, 2));
 }
 `
 	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{tsPath: tsCode, jsPath: jsCode})
@@ -461,9 +460,8 @@ function logicalCheck(cond, rows) {
 
 	jsCtx := rule.RuleContext{SourceFile: jsSF, Refs: refs}
 	prodOpts := ArrayReceiverOptions{CheckArrayProducers: true, ReadJSDoc: true}
-	assert.Equal(t, len(binaries), 2)
-	assert.Assert(t, IsKnownNonIndexedCollectionWithOptions(jsCtx, binaries[0], prodOpts)) // cond && new Rows()
-	assert.Assert(t, IsKnownNonIndexedCollectionWithOptions(jsCtx, binaries[1], prodOpts)) // rows &&= new Rows()
+	assert.Equal(t, len(binaries), 1)
+	assert.Assert(t, !IsKnownNonIndexedCollectionWithOptions(jsCtx, binaries[0], prodOpts)) // config && new List(1, 2) stays unknown
 }
 
 func findReferenceIdentifier(t *testing.T, sourceFile *ast.SourceFile, name string) *ast.Node {

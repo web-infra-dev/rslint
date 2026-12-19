@@ -167,9 +167,28 @@ func containsExtraCallbackEffect(ctx rule.RuleContext, evaluator *staticeval.Sta
 		switch node.Kind {
 		case ast.KindFunctionExpression, ast.KindArrowFunction:
 			return false
-		case ast.KindMethodDeclaration, ast.KindSetAccessor, ast.KindConstructor:
+		case ast.KindSetAccessor, ast.KindConstructor:
 			// Decorators are already caught by evaluator.HasSideEffect above.
 			return visit(node.Name())
+		case ast.KindMethodDeclaration:
+			if isImplicitConversionHookName(evaluator, node.Name()) {
+				return visit(node.Name()) || hasCallbackSideEffect(ctx, evaluator, node.Body())
+			}
+			return visit(node.Name())
+		case ast.KindPropertyAssignment:
+			if isImplicitConversionHookName(evaluator, node.Name()) {
+				if fn := utils.ESTreeRuntimeExpression(node.Initializer()); fn != nil &&
+					(fn.Kind == ast.KindArrowFunction || fn.Kind == ast.KindFunctionExpression) {
+					if hasCallbackSideEffect(ctx, evaluator, fn.Body()) {
+						return true
+					}
+					for _, param := range fn.Parameters() {
+						if !utils.IsJSDocSyntaxNode(param) && hasCallbackSideEffect(ctx, evaluator, param) {
+							return true
+						}
+					}
+				}
+			}
 		case ast.KindGetAccessor:
 			// A getter declared inside the callback can run on a plain property
 			// read or destructuring without any explicit call expression.
@@ -215,16 +234,52 @@ func containsExtraCallbackEffect(ctx rule.RuleContext, evaluator *staticeval.Sta
 	return visit(root)
 }
 
-func hasDestructuringMemberTargetSideEffect(ctx rule.RuleContext, elem *ast.Node) bool {
-	target := ast.SkipParentheses(elem)
+func isImplicitConversionHookName(evaluator *staticeval.StaticStringEvaluator, nameNode *ast.Node) bool {
+	if nameNode == nil {
+		return false
+	}
+	if nameNode.Kind == ast.KindComputedPropertyName {
+		expr := nameNode.AsComputedPropertyName().Expression
+		if unicornutil.NodeMatchesPath(expr, "Symbol.toPrimitive") ||
+			unicornutil.NodeMatchesPath(expr, "Symbol.hasInstance") {
+			return true
+		}
+	}
+	var name string
+	var ok bool
+	if evaluator != nil {
+		name, ok = evaluator.EvalPropertyName(nameNode)
+	} else {
+		name, ok = utils.GetStaticPropertyName(nameNode)
+	}
+	return ok && (name == "valueOf" || name == "toString")
+}
+
+// hasDestructuringMemberTargetOrderRisk reports whether unwrapping
+// `[target] = receiver.filter(cb, thisArg?)` to `target = receiver.find(...)`
+// can observe a different evaluation order. For member-access targets, the
+// unwrapped assignment evaluates the target base/key before the RHS instead
+// of after it, so side effects on either side can change the target object or key.
+func hasDestructuringMemberTargetOrderRisk(ctx rule.RuleContext, elem *ast.Node, filterCall unicornutil.DotMethodCall) bool {
+	target := utils.SkipAssertionsAndParens(elem)
 	if target == nil || !ast.IsAccessExpression(target) {
 		return false
 	}
-	return hasCallbackSideEffect(ctx, rulectx.For(ctx), target)
+	evaluator := rulectx.For(ctx)
+	if hasCallbackSideEffect(ctx, evaluator, target) {
+		return true
+	}
+	if hasCallbackSideEffect(ctx, evaluator, filterCall.Object) {
+		return true
+	}
+	if args := filterCall.Call.Arguments(); len(args) > 1 && hasCallbackSideEffect(ctx, evaluator, args[1]) {
+		return true
+	}
+	return false
 }
 
 func isSyntacticallySparseArray(ctx rule.RuleContext, receiver *ast.Node) bool {
-	node := utils.ESTreeRuntimeExpression(receiver)
+	node := utils.SkipAssertionsAndParens(receiver)
 	if node == nil {
 		return false
 	}
@@ -232,7 +287,7 @@ func isSyntacticallySparseArray(ctx rule.RuleContext, receiver *ast.Node) bool {
 	case ast.KindArrayLiteralExpression:
 		return slices.ContainsFunc(node.Elements(), ast.IsOmittedExpression)
 	case ast.KindCallExpression, ast.KindNewExpression:
-		callee := utils.ESTreeRuntimeExpression(node.Expression())
+		callee := utils.SkipAssertionsAndParens(node.Expression())
 		if callee == nil || !ast.IsIdentifier(callee) || callee.Text() != "Array" ||
 			!ctx.Globals.Access("Array").IsDeclared() || !unicornutil.IsGlobalReference(ctx, callee) {
 			return false
@@ -348,10 +403,14 @@ func isReplacementPredicateIncompatible(
 		return false
 	}
 
+	var secondArgType *checker.Type
+	if len(args) > 1 {
+		secondArgType = chk.GetTypeAtLocation(args[1])
+	}
 	argCount := len(args)
 	typeArgCount := len(filterCall.Call.TypeArguments())
 	for _, part := range utils.UnionTypeParts(receiverType) {
-		if isReplacementPartIncompatible(chk, filterCall.Call, part, cbType, replacementMethod, argCount, typeArgCount) {
+		if isReplacementPartIncompatible(chk, filterCall.Call, part, cbType, secondArgType, replacementMethod, argCount, typeArgCount) {
 			return true
 		}
 	}
@@ -363,6 +422,7 @@ func isReplacementPartIncompatible(
 	callNode *ast.Node,
 	part *checker.Type,
 	cbType *checker.Type,
+	secondArgType *checker.Type,
 	replacementMethod string,
 	argCount int,
 	typeArgCount int,
@@ -375,7 +435,7 @@ func isReplacementPartIncompatible(
 		constraint := checker.Checker_getBaseConstraintOfType(chk, part)
 		if constraint != nil && utils.IsUnionType(constraint) {
 			for _, sub := range utils.UnionTypeParts(constraint) {
-				if isReplacementPartIncompatible(chk, callNode, sub, cbType, replacementMethod, argCount, typeArgCount) {
+				if isReplacementPartIncompatible(chk, callNode, sub, cbType, secondArgType, replacementMethod, argCount, typeArgCount) {
 					return true
 				}
 			}
@@ -409,17 +469,23 @@ func isReplacementPartIncompatible(
 	if len(sigs) == 0 {
 		return true
 	}
-	return !isCallbackCompatibleWithOverloads(chk, callNode, cbType, sigs, argCount, typeArgCount)
+	return !isCallbackCompatibleWithOverloads(chk, callNode, cbType, secondArgType, sigs, argCount, typeArgCount)
 }
 
 func isCallbackCompatibleWithOverloads(
 	chk *checker.Checker,
 	callNode *ast.Node,
 	cbType *checker.Type,
+	secondArgType *checker.Type,
 	sigs []*checker.Signature,
 	argCount int,
 	typeArgCount int,
 ) bool {
+	checkSecondArg := argCount > 1 && secondArgType != nil &&
+		!utils.IsTypeAnyType(secondArgType) &&
+		!utils.IsTypeUnknownType(secondArgType) &&
+		!utils.IsIntrinsicErrorType(secondArgType)
+
 	for _, sig := range sigs {
 		if !sig.HasRestParameter() && len(sig.Parameters()) < argCount {
 			continue
@@ -430,7 +496,14 @@ func isCallbackCompatibleWithOverloads(
 		if typeArgCount > 0 && len(sig.TypeParameters()) < typeArgCount {
 			continue
 		}
-		predParamType := chk.GetTypeOfSymbolAtLocation(sig.Parameters()[0], callNode)
+		if checkSecondArg {
+			secondParamType := signatureParamTypeAt(chk, callNode, sig, 1)
+			if secondParamType != nil && !utils.IsTypeAnyType(secondParamType) && !utils.IsTypeUnknownType(secondParamType) &&
+				!chk.IsTypeAssignableTo(secondArgType, secondParamType) {
+				continue
+			}
+		}
+		predParamType := signatureParamTypeAt(chk, callNode, sig, 0)
 		if predParamType == nil || utils.IsTypeAnyType(predParamType) || utils.IsTypeUnknownType(predParamType) {
 			return true
 		}
@@ -445,6 +518,25 @@ func isCallbackCompatibleWithOverloads(
 		}
 	}
 	return false
+}
+
+func signatureParamTypeAt(chk *checker.Checker, callNode *ast.Node, sig *checker.Signature, index int) *checker.Type {
+	params := sig.Parameters()
+	if len(params) == 0 {
+		return nil
+	}
+	last := len(params) - 1
+	if sig.HasRestParameter() && index >= last {
+		restType := chk.GetTypeOfSymbolAtLocation(params[last], callNode)
+		if restType == nil || utils.IsTypeAnyType(restType) || utils.IsTypeUnknownType(restType) {
+			return restType
+		}
+		return checker.Checker_getIndexTypeOfType(chk, restType, chk.GetNumberType())
+	}
+	if index >= len(params) {
+		return nil
+	}
+	return chk.GetTypeOfSymbolAtLocation(params[index], callNode)
 }
 
 func isCallbackReturnCompatible(chk *checker.Checker, cbType, predParamType *checker.Type) bool {
@@ -547,6 +639,15 @@ func buildAssignmentDestructuringFixes(
 	elemRange := utils.TrimNodeTextRange(ctx.SourceFile, elem)
 
 	fixes := make([]rule.RuleFix, 0, 4)
+	if ast.IsAssertionExpression(elem) || elem.Kind == ast.KindSatisfiesExpression {
+		// `[first as T] = ...`, `[first satisfies T] = ...`, and `[<T>first] = ...`
+		// require parentheses around the assignment target once `[` / `]` are removed.
+		fixes = append(fixes,
+			rule.RuleFixReplaceRange(core.NewTextRange(patternRange.Pos(), elemRange.Pos()), "("),
+			rule.RuleFixReplaceRange(core.NewTextRange(elemRange.End(), patternRange.End()), ")"),
+		)
+		return fixes, true
+	}
 	needsParens := (elem.Kind == ast.KindObjectLiteralExpression || unicornutil.StartsWithDeclarationLikeToken(ctx.SourceFile, elem)) &&
 		outermostParenthesizedOrJSDoc(assignNode) == assignNode
 	if needsParens {

@@ -443,7 +443,7 @@ func checkFilterDestructuringAssignment(ctx rule.RuleContext, assignNode *ast.No
 		return
 	}
 	canAutofix := func() bool {
-		return !hasDestructuringMemberTargetSideEffect(ctx, elem)
+		return !hasDestructuringMemberTargetOrderRisk(ctx, elem, filterCall)
 	}
 	reportWithFilterEdits(ctx, filterCall, messageIDDestructuringAssignment, "find", canAutofix, func() []rule.RuleFix {
 		destructuringFixes, ok := buildAssignmentDestructuringFixes(ctx, assignNode, bin.Left, elem, true)
@@ -687,6 +687,11 @@ func varDeclDominatesRef(varDecl, ref *ast.Node) bool {
 	for current := ref.Parent; current != nil; current = current.Parent {
 		if current == scopeNode {
 			return true
+		}
+		// A hoisted function declaration can be invoked before `varDecl`'s
+		// initializer executes even when its declaration text appears later.
+		if current.Kind == ast.KindFunctionDeclaration {
+			return false
 		}
 	}
 	return false

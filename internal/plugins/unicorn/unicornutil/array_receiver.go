@@ -262,23 +262,7 @@ func classifyArrayReceiverInner(
 		if operator == ast.KindCommaToken || state.options.CheckArrayProducers && operator == ast.KindEqualsToken {
 			return classifyArrayReceiverInner(ctx, binary.Right, targetNames, nonTargetNames, state)
 		}
-		if state.options.CheckArrayProducers &&
-			(operator == ast.KindAmpersandAmpersandToken || operator == ast.KindAmpersandAmpersandEqualsToken) {
-			// In JS, `a && b` yields either a falsy value (never an object) or `b`.
-			rightClass := classifyArrayReceiverInner(ctx, binary.Right, targetNames, nonTargetNames, state)
-			if rightClass == arrayClassNonTarget || rightClass == arrayClassNullish {
-				return arrayClassNonTarget
-			}
-			if operator == ast.KindAmpersandAmpersandToken {
-				class := combineSourceTypeUnion([]TypeClass{
-					classifyArrayReceiverInner(ctx, binary.Left, targetNames, nonTargetNames, state),
-					rightClass,
-				}, arrayTypeOptions(targetNames, nonTargetNames, state.options))
-				if class != arrayClassUnknown {
-					return class
-				}
-			}
-		} else if state.options.CheckArrayProducers && ast.IsLogicalOrCoalescingBinaryOperator(operator) {
+		if state.options.CheckArrayProducers && ast.IsLogicalOrCoalescingBinaryOperator(operator) {
 			class := combineSourceTypeUnion([]TypeClass{
 				classifyArrayReceiverInner(ctx, binary.Left, targetNames, nonTargetNames, state),
 				classifyArrayReceiverInner(ctx, binary.Right, targetNames, nonTargetNames, state),
