@@ -3482,8 +3482,9 @@ func (staticEvaluator *StaticStringEvaluator) markReference(node *ast.Node, flag
 				}
 			}
 		}
-		if latestBinding != nil && flag&staticReferenceCallEscape != 0 {
-			return
+		var effectiveLatest *ast.Node
+		if flag&staticReferenceCallEscape != 0 {
+			effectiveLatest = latestBinding
 		}
 		if flag&staticReferencePropertyMutation == 0 || len(symbol.Declarations()) == 0 {
 			return
@@ -3492,7 +3493,12 @@ func (staticEvaluator *StaticStringEvaluator) markReference(node *ast.Node, flag
 			declaration := symbol.Declarations()[0]
 			if declaration.Kind == ast.KindVariableDeclaration {
 				if forOfExpr := forOfExpressionForDeclaration(declaration); forOfExpr != nil {
-					staticEvaluator.markCopiedReferences(forOfExpr, (flag&^staticReferenceCallReceiver)|staticReferenceNestedMutation)
+					if !declarationSkippedByBinding(forOfExpr, effectiveLatest, readPoint) {
+						staticEvaluator.markCopiedReferences(forOfExpr, (flag&^staticReferenceCallReceiver)|staticReferenceNestedMutation)
+					}
+					return
+				}
+				if declarationSkippedByBinding(declaration, effectiveLatest, readPoint) {
 					return
 				}
 				// A local alias may still share its initializer's aggregate even when
@@ -3510,15 +3516,30 @@ func (staticEvaluator *StaticStringEvaluator) markReference(node *ast.Node, flag
 			switch declaration.Kind {
 			case ast.KindVariableDeclaration:
 				if forOfExpr := forOfExpressionForDeclaration(declaration); forOfExpr != nil {
-					staticEvaluator.markCopiedReferences(forOfExpr, (flag&^staticReferenceCallReceiver)|staticReferenceNestedMutation)
+					if !declarationSkippedByBinding(forOfExpr, effectiveLatest, readPoint) {
+						staticEvaluator.markCopiedReferences(forOfExpr, (flag&^staticReferenceCallReceiver)|staticReferenceNestedMutation)
+					}
+					continue
+				}
+				if declarationSkippedByBinding(declaration, effectiveLatest, readPoint) {
 					continue
 				}
 				staticEvaluator.markReference(declaration.AsVariableDeclaration().Initializer, flag)
 			case ast.KindParameter:
+				if declarationSkippedByBinding(declaration, effectiveLatest, readPoint) {
+					continue
+				}
 				staticEvaluator.markReference(declaration.AsParameterDeclaration().Initializer, flag)
 			case ast.KindBindingElement:
 				root := enclosingBindingRoot(declaration)
 				if root == nil {
+					continue
+				}
+				declSite := root
+				if forOfExpr := forOfExpressionForDeclaration(root); forOfExpr != nil {
+					declSite = forOfExpr
+				}
+				if declarationSkippedByBinding(declSite, effectiveLatest, readPoint) {
 					continue
 				}
 				declFlag := flag
@@ -3548,7 +3569,7 @@ func (staticEvaluator *StaticStringEvaluator) markReference(node *ast.Node, flag
 				}
 				staticEvaluator.markReference(root.Initializer(), declFlag)
 			default:
-				if flag&staticReferenceCallEscape != 0 {
+				if effectiveLatest == nil && flag&staticReferenceCallEscape != 0 {
 					staticEvaluator.markReturnedReferences(declaration, flag)
 				}
 			}

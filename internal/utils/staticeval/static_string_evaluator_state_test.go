@@ -1893,6 +1893,83 @@ func TestStaticEvaluatorForOfAndRegExpConstructorSideEffects(t *testing.T) {
 			wantKnown: true,
 		},
 		{
+			name: "outer assignment before hoisted for-of var does not hide loop iterable mutation",
+			code: `
+				function clear(list: string[]) { list.length = 0; }
+				const flags = ["g"];
+				current = [];
+				for (var current of [flags]) {
+					clear(current);
+				}
+				const re = new RegExp("a", ` + "`${flags}`" + `);
+			`,
+			wantKnown: false,
+		},
+		{
+			name: "outer assignment before hoisted var initializer does not hide mutation",
+			code: `
+				function clear(list: string[]) { list.length = 0; }
+				const flags = ["g"];
+				current = [];
+				var current = flags;
+				clear(current);
+				const re = new RegExp("a", ` + "`${flags}`" + `);
+			`,
+			wantKnown: false,
+		},
+		{
+			name: "outer assignment before hoisted var destructuring does not hide mutation",
+			code: `
+				function clear(list: string[]) { list.length = 0; }
+				const flags = ["g"];
+				current = [];
+				var [current] = [flags];
+				clear(current);
+				const re = new RegExp("a", ` + "`${flags}`" + `);
+			`,
+			wantKnown: false,
+		},
+		{
+			name: "outer assignment before hoisted for-of var propagates stored reference",
+			code: `
+				function clear(box: any) { box.flags.length = 0; }
+				const flags = ["g"];
+				const box: any = {};
+				current = {};
+				for (var current of [box]) {
+					current.flags = flags;
+				}
+				clear(box);
+				const re = new RegExp("a", ` + "`${flags}`" + `);
+			`,
+			wantKnown: false,
+		},
+		{
+			name: "overwrite inside hoisted for-of body before call still shields iterable",
+			code: `
+				function clear(list: string[]) { list.length = 0; }
+				const flags = ["g"];
+				for (var current of [flags]) {
+					current = [];
+					clear(current);
+				}
+				const re = new RegExp("a", ` + "`${flags}`" + `);
+			`,
+			wantKnown: true,
+		},
+		{
+			name: "hoisted var initializer after call does not taint earlier cleared alias",
+			code: `
+				function clear(list: string[]) { list.length = 0; }
+				const flags = ["g"];
+				current = [];
+				clear(current);
+				var current = flags;
+				const re = new RegExp("a", ` + "`${flags}`" + `);
+			`,
+			wantKnown: true,
+		},
+		{
 			name: "for-of without mutation or escape does not taint original RegExp",
 			code: `
 				const base = /a/g;

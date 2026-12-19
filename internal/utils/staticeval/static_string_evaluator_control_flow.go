@@ -430,6 +430,19 @@ func (safety *staticControlFlowSafety) hasMutableBinding(node *ast.Node) bool {
 		if utils.IsNonReferenceIdentifier(node) {
 			return false
 		}
+		if safety.evaluator.typeChecker == nil && safety.evaluator.sourceFile != nil &&
+			ast.IsGlobalSourceFile(safety.evaluator.sourceFile.AsNode()) {
+			// Without type information, any global or outer identifier read
+			// inside a global-script namespace may be shadowed by a merged
+			// namespace member from another script (e.g. `export const undefined = 1`).
+			if ns := ast.FindAncestorKind(node, ast.KindModuleDeclaration); ns != nil {
+				symbol := safety.evaluator.referenceSymbol(node)
+				if symbol == nil || len(symbol.Declarations()) != 1 ||
+					(symbol.Parent() != ns.Symbol() && !ast.IsNodeDescendantOf(symbol.Declarations()[0], ns)) {
+					return true
+				}
+			}
+		}
 		switch node.Text() {
 		case "undefined", "Infinity", "NaN":
 			// These immutable globals can resolve to ambient var declarations.

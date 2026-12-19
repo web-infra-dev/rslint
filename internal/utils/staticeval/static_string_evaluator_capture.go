@@ -366,6 +366,22 @@ func killedByBinding(transfer staticReferenceTransfer, latest *ast.Node) bool {
 	return latest != nil && executionRoot(transfer.site) == executionRoot(latest) && transfer.site.End() <= latest.Pos()
 }
 
+// A straight-line overwrite kills declarations that ran before it, but not a
+// hoisted `var` declaration or `for (var ... of ...)` header that executes
+// after the overwrite and can still reach readPoint.
+func declarationSkippedByBinding(declSite, latest, readPoint *ast.Node) bool {
+	if latest == nil {
+		return false
+	}
+	if declSite == nil {
+		return true
+	}
+	if executionRoot(declSite) == executionRoot(latest) && declSite.End() <= latest.Pos() {
+		return true
+	}
+	return !transferAvailableAt(staticReferenceTransfer{site: declSite}, readPoint)
+}
+
 func (e *StaticStringEvaluator) transferAvailable(transfer staticReferenceTransfer) bool {
 	return transferAvailableAt(transfer, e.escapeFacts.call)
 }

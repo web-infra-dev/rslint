@@ -527,9 +527,6 @@ func (staticEvaluator *StaticStringEvaluator) recordStoredReferences(target, val
 					visit(transfer.value, nested || transfer.nested || ast.IsDestructuringAssignment(transfer.site))
 				}
 			}
-			if latest != nil {
-				return
-			}
 			for _, declaration := range symbol.Declarations() {
 				if declaration == nil {
 					continue
@@ -537,13 +534,28 @@ func (staticEvaluator *StaticStringEvaluator) recordStoredReferences(target, val
 				switch declaration.Kind {
 				case ast.KindVariableDeclaration:
 					if forOfExpr := forOfExpressionForDeclaration(declaration); forOfExpr != nil {
-						visit(forOfExpr, true)
-					} else {
+						if !declarationSkippedByBinding(forOfExpr, latest, readPoint) {
+							visit(forOfExpr, true)
+						}
+					} else if !declarationSkippedByBinding(declaration, latest, readPoint) {
 						visit(declaration.AsVariableDeclaration().Initializer, nested)
 					}
 				case ast.KindParameter:
-					visit(declaration.AsParameterDeclaration().Initializer, nested)
+					if !declarationSkippedByBinding(declaration, latest, readPoint) {
+						visit(declaration.AsParameterDeclaration().Initializer, nested)
+					}
 				case ast.KindBindingElement:
+					root := enclosingBindingRoot(declaration)
+					if root == nil {
+						continue
+					}
+					declSite := root
+					if forOfExpr := forOfExpressionForDeclaration(root); forOfExpr != nil {
+						declSite = forOfExpr
+					}
+					if declarationSkippedByBinding(declSite, latest, readPoint) {
+						continue
+					}
 					declNested := nested
 					skipRoot := false
 					for binding := declaration; binding.Kind == ast.KindBindingElement; binding = binding.Parent.Parent {
@@ -558,12 +570,10 @@ func (staticEvaluator *StaticStringEvaluator) recordStoredReferences(target, val
 					if skipRoot {
 						continue
 					}
-					if root := enclosingBindingRoot(declaration); root != nil {
-						if forOfExpr := forOfExpressionForDeclaration(root); forOfExpr != nil {
-							visit(forOfExpr, true)
-						} else {
-							visit(root.Initializer(), true)
-						}
+					if forOfExpr := forOfExpressionForDeclaration(root); forOfExpr != nil {
+						visit(forOfExpr, true)
+					} else {
+						visit(root.Initializer(), true)
 					}
 				}
 			}

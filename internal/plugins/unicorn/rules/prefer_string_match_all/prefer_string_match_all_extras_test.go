@@ -447,6 +447,11 @@ func TestPreferStringMatchAllExtras(t *testing.T) {
 				Code:     "Object.freeze = () => 123;\nconst string = Object.freeze('foo foo');\nconst regexp = /foo/g;\nlet match;\nwhile ((match = regexp.exec(string)) !== null) {\n\tconsole.log(match);\n}",
 				FileName: "file.js",
 			},
+			// Outer assignment before a hoisted `for (var ... of ...)` header does not hide the loop iterable alias.
+			{
+				Code:     "function clear(list) {\n\tlist.length = 0;\n}\nconst flags = ['g'];\ncurrent = [];\nfor (var current of [flags]) {\n\tclear(current);\n}\nconst re = new RegExp('a', `${flags}`);\nconst text = 'a';\nlet match;\nwhile ((match = re.exec(text)) !== null) {\n\tconsole.log(match[0]);\n\tbreak;\n}",
+				FileName: "file.js",
+			},
 		},
 		[]rule_tester.InvalidTestCase{
 			// `let regexp` declared in the same scope and only used in condition.
@@ -736,6 +741,20 @@ func TestPreferStringMatchAllCrossFileMergedNamespaceShadow(t *testing.T) {
 			name:           "unshadowed new RegExp in merged namespace still reports with type checker",
 			fileA:          "namespace Foo {\n\texport const other = 1;\n}\n",
 			fileB:          "namespace Foo {\n\tconst regexp = new RegExp('foo', 'g');\n\tconst string = 'foo foo';\n\tlet match;\n\twhile ((match = regexp.exec(string)) !== null) {\n\t\tconsole.log(match);\n\t}\n}\n",
+			wantTyped:      1,
+			wantSourceOnly: 0,
+		},
+		{
+			name:           "shadowed builtin undefined in string initializer",
+			fileA:          "namespace Foo {\n\texport const undefined: any = 1;\n}\n",
+			fileB:          "namespace Foo {\n\tconst text = undefined ?? '1';\n\tconst re = /1/g;\n\tlet match;\n\twhile ((match = re.exec(text)) !== null) {\n\t\tconsole.log(match[0]);\n\t}\n}\n",
+			wantTyped:      0,
+			wantSourceOnly: 0,
+		},
+		{
+			name:           "unshadowed builtin undefined in merged namespace still reports with type checker",
+			fileA:          "namespace Foo {\n\texport const other = 1;\n}\n",
+			fileB:          "namespace Foo {\n\tconst text = undefined ?? '1';\n\tconst re = /1/g;\n\tlet match;\n\twhile ((match = re.exec(text)) !== null) {\n\t\tconsole.log(match[0]);\n\t}\n}\n",
 			wantTyped:      1,
 			wantSourceOnly: 0,
 		},
