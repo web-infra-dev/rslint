@@ -77,10 +77,10 @@ func TestPreferArrayFindExtras(t *testing.T) {
 		{FileName: "case.js", Code: `var items = items.filter(fn); console.log(items[0]);`},
 		// Destructuring assignment used as default value inside another pattern is not discarded.
 		{FileName: "case.js", Code: `[[first] = array.filter(fn)] = source;`},
-		// Fallback / logical-AND local class / assignment expressions producing known non-indexed collections.
+		// Fallback / assignment expressions producing known non-indexed collections, and aliased `new List(3)` (matching upstream).
 		{FileName: "case.js", Code: `class Rows { filter(fn) { return [1, 2].filter(fn); } } function first(enabled) { const rows = enabled ? new Rows() : null; return (rows ?? new Rows()).filter(x => x > 0)[0]; }`},
-		{FileName: "case.js", Code: `class Rows { filter(fn) { return [1, 2].filter(fn); } } function first(options) { const rows = options && new Rows(); return rows?.filter(x => x > 0)[0]; }`},
 		{FileName: "case.js", Code: `class Rows { filter(fn) { return [1, 2].filter(fn); } } let rows; (rows = new Rows()).filter(x => x > 0)[0];`},
+		{FileName: "case.js", Code: `const List = Array; new List(3).filter(x => x.active)[0];`},
 		// Classes extending Array (including class+interface declaration merges in either order) remain excluded.
 		{FileName: "case.ts", Code: `class SubArray extends Array<number> {} declare const state: { scores: SubArray }; const best = state.scores.filter(x => x > 0)[0];`},
 		{FileName: "case.ts", Code: `class MergedArray extends Array<number> {} interface MergedArray { tag: string } declare const state: { scores: MergedArray }; const best = state.scores.filter(x => x > 0)[0];`},
@@ -124,16 +124,17 @@ func TestPreferArrayFindExtras(t *testing.T) {
 		suggestCase("case.ts", `class Item { get id() { return 1; } } declare const xs: Item[]; xs.filter(x => x["i" + "d"] > 0)[0];`, errZeroIndex, "find", `class Item { get id() { return 1; } } declare const xs: Item[]; xs.find(x => x["i" + "d"] > 0);`),
 		suggestCase("case.ts", `const k = "id"; class Item { get id() { return 1; } } declare const xs: Item[]; xs.filter(({ [k]: v }) => v > 0)[0];`, errZeroIndex, "find", `const k = "id"; class Item { get id() { return 1; } } declare const xs: Item[]; xs.find(({ [k]: v }) => v > 0);`),
 		suggestCase("case.ts", `const sym = Symbol("id"); class Item { get [sym]() { return 1; } } declare const xs: Item[]; xs.filter(x => x[sym] > 0)[0];`, errZeroIndex, "find", `const sym = Symbol("id"); class Item { get [sym]() { return 1; } } declare const xs: Item[]; xs.find(x => x[sym] > 0);`),
-		// Inline getters, implicit conversion hooks, expression-target `for..in`, sparse arrays (including asserted),
-		// and member destructuring assignments with evaluation-order risk downgrade to suggestion.
+		// Inline getters, tagged templates / spreads inside nested functions/methods (matching upstream),
+		// expression-target `for..in`, sparse arrays (including asserted), and member destructuring assignments with evaluation-order risk downgrade to suggestion.
 		suggestCase("case.js", "[1, 2].filter(x => ({ get ok() { return track`${x}`; } }).ok)[0];", errZeroIndex, "find", "[1, 2].find(x => ({ get ok() { return track`${x}`; } }).ok);"),
 		suggestCase("case.js", `let calls = 0; [1, 2].filter(x => ({ get ok() { calls++; return true; } }).ok)[0];`, errZeroIndex, "find", `let calls = 0; [1, 2].find(x => ({ get ok() { calls++; return true; } }).ok);`),
 		suggestCase("case.js", "[1, 2].filter(x => +{ valueOf() { return track`${x}`; } })[0];", errZeroIndex, "find", "[1, 2].find(x => +{ valueOf() { return track`${x}`; } });"),
 		suggestCase("case.js", "[1, 2].filter(x => +{ valueOf(v = track`${x}`) { return v; } })[0];", errZeroIndex, "find", "[1, 2].find(x => +{ valueOf(v = track`${x}`) { return v; } });"),
 		suggestCase("case.js", "[1, 2].filter(x => +{ valueOf: () => track`${x}` })[0];", errZeroIndex, "find", "[1, 2].find(x => +{ valueOf: () => track`${x}` });"),
 		suggestCase("case.ts", "function track(...args: unknown[]) { return 1; } [1, 2].filter(x => +{ valueOf: (() => track`${x}`) as () => number })[0];", errZeroIndex, "find", "function track(...args: unknown[]) { return 1; } [1, 2].find(x => +{ valueOf: (() => track`${x}`) as () => number });"),
-		suggestCase("case.js", "let calls = 0; [1, 2].filter(x => `${{ toString() { calls++; return '1'; } }}` === '1')[0];", errZeroIndex, "find", "let calls = 0; [1, 2].find(x => `${{ toString() { calls++; return '1'; } }}` === '1');"),
-		suggestCase("case.js", `let calls = 0; [1, 2].filter(x => +{ [Symbol.toPrimitive]() { calls++; return 1; } })[0];`, errZeroIndex, "find", `let calls = 0; [1, 2].find(x => +{ [Symbol.toPrimitive]() { calls++; return 1; } });`),
+		suggestCase("case.js", "const key = Symbol.toPrimitive; [1, 2].filter(x => +{ [key]() { return track`${x}`; } })[0];", errZeroIndex, "find", "const key = Symbol.toPrimitive; [1, 2].find(x => +{ [key]() { return track`${x}`; } });"),
+		suggestCase("case.js", `values.filter(x => { const f = () => [...x]; return x > 0; })[0];`, errZeroIndex, "find", `values.find(x => { const f = () => [...x]; return x > 0; });`),
+		suggestCase("case.js", "[1, 2].filter(x => { const f = () => track`${x}`; return x > 0; })[0];", errZeroIndex, "find", "[1, 2].find(x => { const f = () => track`${x}`; return x > 0; });"),
 		suggestCase("case.js", `let lastKey; [{ a: 1 }, { b: 2 }].filter(x => { for (lastKey in x) {} return true; })[0];`, errZeroIndex, "find", `let lastKey; [{ a: 1 }, { b: 2 }].find(x => { for (lastKey in x) {} return true; });`),
 		suggestCase("case.js", `[, 2].filter(x => x !== 1)[0];`, errZeroIndex, "find", `[, 2].find(x => x !== 1);`),
 		suggestCase("case.ts", `([, 2] as const).filter(() => true)[0];`, errZeroIndex, "find", `([, 2] as const).find(() => true);`),
@@ -141,8 +142,10 @@ func TestPreferArrayFindExtras(t *testing.T) {
 		suggestCase("case.js", `[pick().x] = arr.filter(v => v > 0);`, errDestructuringAssignment, "find", `pick().x = arr.find(v => v > 0);`),
 		suggestCase("case.js", `[box.value] = rows().filter(x => x > 0);`, errDestructuringAssignment, "find", `box.value = rows().find(x => x > 0);`),
 		suggestCase("case.js", `[box.value] = array.filter(x => x > 0, mutateBox());`, errDestructuringAssignment, "find", `box.value = array.find(x => x > 0, mutateBox());`),
-		// Aliased Array constructor behind `&&` still reports (matching upstream).
+		// Aliased Array constructor and Array subclass behind `&&` still report (matching upstream), and nested `&&` chains stay linear in TS.
 		autofixCase("case.js", `const List = Array; function run(config) { const xs = config && new List(1, 2); return xs?.filter(x => x > 0)[0]; }`, errZeroIndex, `const List = Array; function run(config) { const xs = config && new List(1, 2); return xs?.find(x => x > 0); }`),
+		autofixCase("case.js", `class Items extends Array {} function first(options) { const values = options && new Items(1, 2); return values?.filter(x => x > 0)[0]; }`, errZeroIndex, `class Items extends Array {} function first(options) { const values = options && new Items(1, 2); return values?.find(x => x > 0); }`),
+		autofixCase("case.ts", `function first(e?: true) { const a0 = [1, 2]; const a1 = e && a0; const a2 = e && a1; const a3 = e && a2; const a4 = e && a3; const a5 = e && a4; const a6 = e && a5; const a7 = e && a6; const a8 = e && a7; const a9 = e && a8; const a10 = e && a9; const a11 = e && a10; const a12 = e && a11; const a13 = e && a12; const a14 = e && a13; const a15 = e && a14; const a16 = e && a15; return a16?.filter(n => n > 0)[0]; }`, errZeroIndex, `function first(e?: true) { const a0 = [1, 2]; const a1 = e && a0; const a2 = e && a1; const a3 = e && a2; const a4 = e && a3; const a5 = e && a4; const a6 = e && a5; const a7 = e && a6; const a8 = e && a7; const a9 = e && a8; const a10 = e && a9; const a11 = e && a10; const a12 = e && a11; const a13 = e && a12; const a14 = e && a13; const a15 = e && a14; const a16 = e && a15; return a16?.find(n => n > 0); }`),
 		// TypeScript assertion / `satisfies` destructuring targets are parenthesized when `[` / `]` are removed.
 		autofixCase("case.ts", `let first: number | undefined; [first as number | undefined] = [1, 2].filter(x => x > 0);`, errDestructuringAssignment, `let first: number | undefined; (first as number | undefined) = [1, 2].find(x => x > 0);`),
 		autofixCase("case.ts", `let first: number | undefined; [first satisfies number | undefined] = [1, 2].filter(x => x > 0);`, errDestructuringAssignment, `let first: number | undefined; (first satisfies number | undefined) = [1, 2].find(x => x > 0);`),
@@ -162,6 +165,8 @@ func TestPreferArrayFindExtras(t *testing.T) {
 		suggestCase("case.ts", `interface Rows { filter(fn: (n: number) => boolean, ctx: unknown): number[]; find(fn: (n: number) => boolean, ...args: [ctx: number, label?: string]): number | undefined; } declare const xs: Rows | number[]; const first = xs.filter(n => n > 0, "label")[0];`, errZeroIndex, "find", `interface Rows { filter(fn: (n: number) => boolean, ctx: unknown): number[]; find(fn: (n: number) => boolean, ...args: [ctx: number, label?: string]): number | undefined; } declare const xs: Rows | number[]; const first = xs.find(n => n > 0, "label");`),
 		suggestCase("case.ts", `interface Rows { filter(fn: (n: number) => boolean, ctx: unknown): number[]; find(fn: (n: number) => boolean, ...args: [ctx: unknown, label: string]): number | undefined; } declare const xs: Rows | number[]; const first = xs.filter(n => n > 0, "label")[0];`, errZeroIndex, "find", `interface Rows { filter(fn: (n: number) => boolean, ctx: unknown): number[]; find(fn: (n: number) => boolean, ...args: [ctx: unknown, label: string]): number | undefined; } declare const xs: Rows | number[]; const first = xs.find(n => n > 0, "label");`),
 		suggestCase("case.ts", `interface Rows { filter(fn: (n: number) => boolean, ctx: unknown): number[]; find(fn: (n: number) => boolean, ...args: []): number | undefined; } declare const xs: Rows | number[]; const first = xs.filter(n => n > 0, "label")[0];`, errZeroIndex, "find", `interface Rows { filter(fn: (n: number) => boolean, ctx: unknown): number[]; find(fn: (n: number) => boolean, ...args: []): number | undefined; } declare const xs: Rows | number[]; const first = xs.find(n => n > 0, "label");`),
+		suggestCase("case.ts", `interface Rows { filter(fn: (n: number) => boolean, ctx?: unknown): number[]; find(fn: (n: number) => boolean, ...args: [...ids: number[], tag: string]): number | undefined; } declare const xs: Rows | number[]; const first = xs.filter(n => n > 0, 1)[0];`, errZeroIndex, "find", `interface Rows { filter(fn: (n: number) => boolean, ctx?: unknown): number[]; find(fn: (n: number) => boolean, ...args: [...ids: number[], tag: string]): number | undefined; } declare const xs: Rows | number[]; const first = xs.find(n => n > 0, 1);`),
+		suggestCase("case.ts", `interface Rows { filter(fn: (n: number) => boolean, ctx?: unknown): number[]; find(fn: (n: number) => boolean, ...args: [] | [ctx: number, label: string]): number | undefined; } declare const xs: Rows | number[]; const first = xs.filter(n => n > 0, 1)[0];`, errZeroIndex, "find", `interface Rows { filter(fn: (n: number) => boolean, ctx?: unknown): number[]; find(fn: (n: number) => boolean, ...args: [] | [ctx: number, label: string]): number | undefined; } declare const xs: Rows | number[]; const first = xs.find(n => n > 0, 1);`),
 		autofixCase("case.ts", `interface Rows { filter(fn: (n: number) => boolean, ctx: unknown): number[]; find(fn: (n: number) => boolean, ...args: [ctx: string, label?: number]): number | undefined; } declare const xs: Rows | number[]; const first = xs.filter(n => n > 0, "label")[0];`, errZeroIndex, `interface Rows { filter(fn: (n: number) => boolean, ctx: unknown): number[]; find(fn: (n: number) => boolean, ...args: [ctx: string, label?: number]): number | undefined; } declare const xs: Rows | number[]; const first = xs.find(n => n > 0, "label");`),
 		suggestCase("case.ts", `interface Custom<T> extends Array<T> { filter<S>(predicate: (value: T) => boolean): S[]; } declare const xs: Custom<string | number>; const first = xs.filter<string>(x => x !== 0)[0];`, errZeroIndex, "find", `interface Custom<T> extends Array<T> { filter<S>(predicate: (value: T) => boolean): S[]; } declare const xs: Custom<string | number>; const first = xs.find<string>(x => x !== 0);`),
 		autofixCase("case.ts", `declare const bytes: Uint8Array; const first = bytes.filter(x => x > 0)[0];`, errZeroIndex, `declare const bytes: Uint8Array; const first = bytes.find(x => x > 0);`),
@@ -177,9 +182,8 @@ func TestPreferArrayFindExtras(t *testing.T) {
 		// `items[0]` in the `with` discriminant expression is in the outer scope, and parenthesized `return(items[0])` adds no spurious space.
 		autofixCase("case.js", `const items = [1, 2].filter(x => x > 0); with (items[0]) { foo(); }`, errVariable, `const item = [1, 2].find(x => x > 0); with (item) { foo(); }`),
 		autofixCase("case.js", `const items = array.filter(x => x > 0); function f() { return(items[0]); }`, errVariable, `const item = array.find(x => x > 0); function f() { return(item); }`),
-		// Spread / tagged template inside an uncalled nested arrow function does NOT block autofix.
-		autofixCase("case.js", `values.filter(x => { const f = () => [...x]; return x > 0; })[0];`, errZeroIndex, `values.find(x => { const f = () => [...x]; return x > 0; });`),
-		autofixCase("case.js", "[1, 2].filter(x => { const f = () => track`${x}`; return x > 0; })[0];", errZeroIndex, "[1, 2].find(x => { const f = () => track`${x}`; return x > 0; });"),
+		// Pure uncalled nested arrow function does NOT block autofix.
+		autofixCase("case.js", `values.filter(x => { const f = () => x + 1; return x > 0; })[0];`, errZeroIndex, `values.find(x => { const f = () => x + 1; return x > 0; });`),
 		// Destructuring target referencing the same filtered variable inside a computed key stays non-overlapping.
 		autofixCase("case.js", `const items = array.filter(x => x > 0); [obj[items[0]]] = items;`, errVariable, `const item = array.find(x => x > 0); obj[item] = item;`),
 		// Type annotation on destructuring declaration referencing filtered variable blocks edit.
@@ -454,8 +458,14 @@ func TestPreferArrayFindSourceOnlyBehavior(t *testing.T) {
 			wantSuggestion: true,
 		},
 		{
-			name:        "unused-nested-arrow-control",
-			code:        "[1, 2].filter(x => { const f = () => track`${x}`; return x > 0; })[0];",
+			name:           "implicit-conversion-hook-symbol-alias",
+			code:           "const key = Symbol.toPrimitive; let count = 0; function track() { count++; return 1; } [1, 2].filter(x => +{ [key]() { return track`${x}`; } })[0];",
+			wantCount:      1,
+			wantSuggestion: true,
+		},
+		{
+			name:        "pure-nested-arrow-control",
+			code:        "[1, 2].filter(x => { const f = () => x + 1; return x > 0; })[0];",
 			wantCount:   1,
 			wantAutofix: true,
 		},
@@ -465,13 +475,19 @@ func TestPreferArrayFindSourceOnlyBehavior(t *testing.T) {
 			wantCount: 0,
 		},
 		{
-			name:      "logical-and-local-class-skipped",
-			code:      "class Rows { filter(fn) { return [1, 2].filter(fn); } } function first(options) { const rows = options && new Rows(); return rows?.filter(x => x > 0)[0]; }",
+			name:      "aliased-new-list-sparse-skipped",
+			code:      "const List = Array; new List(3).filter(x => x.active)[0];",
 			wantCount: 0,
 		},
 		{
 			name:        "aliased-array-constructor-logical-and-reported",
 			code:        "const List = Array; function run(config) { const xs = config && new List(1, 2); return xs?.filter(x => x > 0)[0]; }",
+			wantCount:   1,
+			wantAutofix: true,
+		},
+		{
+			name:        "array-subclass-logical-and-reported",
+			code:        "class Items extends Array {} function first(options) { const values = options && new Items(1, 2); return values?.filter(x => x > 0)[0]; }",
 			wantCount:   1,
 			wantAutofix: true,
 		},

@@ -72,7 +72,7 @@ const last = array.filter(x => isUnicorn(x)).at(-1);
 ## Differences from upstream
 
 - **Singularized variable names**: When renaming a plural `.filter(…)` variable to its singular form, Rslint uses different English singularization rules for some words (for example, `cookies` becomes `cookie` instead of `cooky`). For hoisted `var` declarations, Rslint checks the enclosing function or script scope (including sibling blocks). For all renamed bindings, Rslint avoids colliding with ambient TypeScript script globals, built-in TypeScript utility type names, classic JSX factories, or global value properties (`undefined`, `NaN`, `Infinity`, `globalThis`).
-- **Additional callback side effects and uncalled nested functions**: Inline `.filter(…)` callbacks containing `throw`, `for…of`, expression-target `for…in`, array destructuring or rest bindings (`[a]`, `[...rest]`, `{...rest}`), JSX elements/fragments/spreads, `with`, `debugger`, decorators, `using` / `await using`, inline implicit conversion hooks (`valueOf`, `toString`, `Symbol.toPrimitive`, `Symbol.hasInstance`) with side effects, or property reads (including object destructuring) known to invoke a getter or auto-accessor receive an editor suggestion instead of an automatic fix:
+- **Additional callback side effects**: Inline `.filter(…)` callbacks containing `throw`, `for…of`, expression-target `for…in`, array destructuring or rest bindings (`[a]`, `[...rest]`, `{...rest}`), JSX elements/fragments/spreads, `with`, `debugger`, decorators, `using` / `await using`, or property reads (including object destructuring) known to invoke a getter or auto-accessor receive an editor suggestion instead of an automatic fix:
 
   ```ts
   class Item {
@@ -83,8 +83,6 @@ const last = array.filter(x => isUnicorn(x)).at(-1);
   declare const items: Item[];
   items.filter(({ id }) => id > 0)[0];
   ```
-
-  Conversely, spreads and tagged templates inside uncalled nested arrow functions, function expressions, or methods (such as `values.filter(x => { const f = () => [...x]; return x > 0; })[0]`) do not block automatic fixes.
 
 - **Sparse arrays and evaluation-order-sensitive destructuring targets**: Rslint offers an editor suggestion instead of an automatic fix when `.filter(…)` is called on a syntactically sparse array literal (including through TypeScript assertions such as `[, 2] as const`) or `Array(n)` / `new Array(n)` constructor (because `.filter()` skips holes while `.find()` / `.findLast()` visit them as `undefined`), or when unwrapping a member-access destructuring assignment (`[pick().x] = arr.filter(…)` or `[box.value] = rows().filter(…)`) could change evaluation order.
 - **Incompatible replacement methods in TypeScript**: When TypeScript's type for the selected replacement method (`.find()` or `.findLast()`) is missing, optional, or rejects the `.filter(…)` arguments—for example, `TypedArray#find` (including intersections and extending interfaces) requires a `boolean` return while `.filter()` accepts `any` (whereas `TypedArray#findLast` accepts `unknown`), a second argument has an incompatible type, or a project's `lib` omits `findLast`—Rslint offers an editor suggestion instead of an automatic fix.

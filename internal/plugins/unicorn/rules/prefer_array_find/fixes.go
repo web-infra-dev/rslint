@@ -124,19 +124,16 @@ func isSideEffectFreeCallback(ctx rule.RuleContext, callback *ast.Node) bool {
 	if fn == nil || (fn.Kind != ast.KindArrowFunction && fn.Kind != ast.KindFunctionExpression) {
 		return false
 	}
-	return !hasFunctionLikeSideEffect(ctx, rulectx.For(ctx), fn)
-}
-
-func hasFunctionLikeSideEffect(ctx rule.RuleContext, evaluator *staticeval.StaticStringEvaluator, fn *ast.Node) bool {
+	evaluator := rulectx.For(ctx)
 	for _, param := range fn.Parameters() {
 		if utils.IsJSDocSyntaxNode(param) {
 			continue
 		}
 		if hasCallbackSideEffect(ctx, evaluator, param) {
-			return true
+			return false
 		}
 	}
-	return hasCallbackSideEffect(ctx, evaluator, fn.Body())
+	return !hasCallbackSideEffect(ctx, evaluator, fn.Body())
 }
 
 func hasCallbackSideEffect(ctx rule.RuleContext, evaluator *staticeval.StaticStringEvaluator, root *ast.Node) bool {
@@ -151,106 +148,85 @@ func hasCallbackSideEffect(ctx rule.RuleContext, evaluator *staticeval.StaticStr
 
 // containsExtraCallbackEffect complements StaticStringEvaluator.HasSideEffect
 // with effects that change observable behavior when `.filter()` becomes
-// short-circuiting `.find()` / `.findLast()`: all tagged templates, spreads,
+// short-circuiting `.find()` / `.findLast()`: tagged templates and spreads
+// anywhere in the callback (matching upstream `hasPossibleSideEffect`), plus
 // `throw`, `for…of`, expression-target `for…in`, array destructuring and rest
 // bindings, JSX expressions, `with`, `debugger`, `using`/`await using`,
 // inline getters with side effects, and proven property/destructuring getters.
 func containsExtraCallbackEffect(ctx rule.RuleContext, evaluator *staticeval.StaticStringEvaluator, root *ast.Node) bool {
-	var visit func(*ast.Node) bool
-	visit = func(node *ast.Node) bool {
+	var visit func(*ast.Node, bool) bool
+	visit = func(node *ast.Node, inNestedFn bool) bool {
 		if node == nil {
 			return false
 		}
 		if node.Kind == ast.KindExpressionWithTypeArguments {
-			return !ast.IsPartOfTypeNode(node) && visit(node.Expression())
+			return !ast.IsPartOfTypeNode(node) && visit(node.Expression(), inNestedFn)
 		}
 		if ast.IsTypeNode(node) {
 			return false
 		}
 		switch node.Kind {
+		case ast.KindTaggedTemplateExpression, ast.KindSpreadElement, ast.KindSpreadAssignment, ast.KindJsxSpreadAttribute:
+			return true
 		case ast.KindFunctionExpression, ast.KindArrowFunction:
-			return false
-		case ast.KindSetAccessor, ast.KindConstructor:
-			// Decorators are already caught by evaluator.HasSideEffect above.
-			return visit(node.Name())
-		case ast.KindMethodDeclaration:
-			if isImplicitConversionHookName(evaluator, node.Name()) {
-				return visit(node.Name()) || hasFunctionLikeSideEffect(ctx, evaluator, node)
-			}
-			return visit(node.Name())
-		case ast.KindPropertyAssignment:
-			if isImplicitConversionHookName(evaluator, node.Name()) {
-				if fn := utils.SkipAssertionsAndParens(node.Initializer()); fn != nil &&
-					(fn.Kind == ast.KindArrowFunction || fn.Kind == ast.KindFunctionExpression) {
-					if hasFunctionLikeSideEffect(ctx, evaluator, fn) {
-						return true
-					}
+			return node.ForEachChild(func(child *ast.Node) bool { return visit(child, true) })
+		case ast.KindMethodDeclaration, ast.KindSetAccessor, ast.KindConstructor:
+			name := node.Name()
+			return node.ForEachChild(func(child *ast.Node) bool {
+				if child == name {
+					return visit(child, inNestedFn)
 				}
-			}
+				return visit(child, true)
+			})
 		case ast.KindGetAccessor:
+			if inNestedFn {
+				return node.ForEachChild(func(child *ast.Node) bool { return visit(child, true) })
+			}
 			// A getter declared inside the callback can run on a plain property
 			// read or destructuring without any explicit call expression.
-			return visit(node.Name()) || hasCallbackSideEffect(ctx, evaluator, node.Body())
-		case ast.KindTaggedTemplateExpression, ast.KindSpreadElement, ast.KindSpreadAssignment,
-			ast.KindJsxSpreadAttribute, ast.KindJsxElement, ast.KindJsxSelfClosingElement,
-			ast.KindJsxFragment, ast.KindThrowStatement, ast.KindForOfStatement,
-			ast.KindArrayBindingPattern, ast.KindWithStatement, ast.KindDebuggerStatement:
-			return true
-		case ast.KindForInStatement:
-			if init := node.AsForInOrOfStatement().Initializer; init != nil && init.Kind != ast.KindVariableDeclarationList {
+			return visit(node.Name(), false) || hasCallbackSideEffect(ctx, evaluator, node.Body())
+		}
+		if !inNestedFn {
+			switch node.Kind {
+			case ast.KindJsxElement, ast.KindJsxSelfClosingElement, ast.KindJsxFragment,
+				ast.KindThrowStatement, ast.KindForOfStatement,
+				ast.KindArrayBindingPattern, ast.KindWithStatement, ast.KindDebuggerStatement:
 				return true
-			}
-		case ast.KindBindingElement:
-			be := node.AsBindingElement()
-			if be != nil && be.DotDotDotToken != nil {
-				return true
-			}
-			if bindingElementHasGetter(ctx, evaluator, node) {
-				return true
-			}
-		case ast.KindVariableDeclarationList:
-			if ast.IsVarUsing(node) || ast.IsVarAwaitUsing(node) {
-				return true
-			}
-		case ast.KindPropertyAccessExpression, ast.KindElementAccessExpression:
-			if ctx.TypeChecker != nil {
-				if unicornutil.AccessHasGetter(ctx.TypeChecker, node) {
+			case ast.KindForInStatement:
+				if init := node.AsForInOrOfStatement().Initializer; init != nil && init.Kind != ast.KindVariableDeclarationList {
 					return true
 				}
-				if node.Kind == ast.KindElementAccessExpression && evaluator != nil {
-					if objType := ctx.TypeChecker.GetTypeAtLocation(node.Expression()); objType != nil &&
-						unicornutil.TypePropertyKeyHasGetter(ctx.TypeChecker, evaluator, objType, node.AsElementAccessExpression().ArgumentExpression) {
+			case ast.KindBindingElement:
+				be := node.AsBindingElement()
+				if be != nil && be.DotDotDotToken != nil {
+					return true
+				}
+				if bindingElementHasGetter(ctx, evaluator, node) {
+					return true
+				}
+			case ast.KindVariableDeclarationList:
+				if ast.IsVarUsing(node) || ast.IsVarAwaitUsing(node) {
+					return true
+				}
+			case ast.KindPropertyAccessExpression, ast.KindElementAccessExpression:
+				if ctx.TypeChecker != nil {
+					if unicornutil.AccessHasGetter(ctx.TypeChecker, node) {
 						return true
 					}
+					if node.Kind == ast.KindElementAccessExpression && evaluator != nil {
+						if objType := ctx.TypeChecker.GetTypeAtLocation(node.Expression()); objType != nil &&
+							unicornutil.TypePropertyKeyHasGetter(ctx.TypeChecker, evaluator, objType, node.AsElementAccessExpression().ArgumentExpression) {
+							return true
+						}
+					}
+				} else if unicornutil.ObjectLiteralAccessHasGetter(evaluator, node) {
+					return true
 				}
-			} else if unicornutil.ObjectLiteralAccessHasGetter(evaluator, node) {
-				return true
 			}
 		}
-		return node.ForEachChild(visit)
+		return node.ForEachChild(func(child *ast.Node) bool { return visit(child, inNestedFn) })
 	}
-	return visit(root)
-}
-
-func isImplicitConversionHookName(evaluator *staticeval.StaticStringEvaluator, nameNode *ast.Node) bool {
-	if nameNode == nil {
-		return false
-	}
-	if nameNode.Kind == ast.KindComputedPropertyName {
-		expr := nameNode.AsComputedPropertyName().Expression
-		if unicornutil.NodeMatchesPath(expr, "Symbol.toPrimitive") ||
-			unicornutil.NodeMatchesPath(expr, "Symbol.hasInstance") {
-			return true
-		}
-	}
-	var name string
-	var ok bool
-	if evaluator != nil {
-		name, ok = evaluator.EvalPropertyName(nameNode)
-	} else {
-		name, ok = utils.GetStaticPropertyName(nameNode)
-	}
-	return ok && (name == "valueOf" || name == "toString")
+	return visit(root, false)
 }
 
 // hasDestructuringMemberTargetOrderRisk reports whether unwrapping
@@ -493,13 +469,19 @@ func isCallbackCompatibleWithOverloads(
 			continue
 		}
 		if checkSecondArg {
-			secondParamType := signatureParamTypeAt(chk, callNode, sig, 1)
+			secondParamType, ok := signatureParamTypeAt(chk, callNode, sig, 1)
+			if !ok {
+				continue
+			}
 			if secondParamType != nil && !utils.IsTypeAnyType(secondParamType) && !utils.IsTypeUnknownType(secondParamType) &&
 				!chk.IsTypeAssignableTo(secondArgType, secondParamType) {
 				continue
 			}
 		}
-		predParamType := signatureParamTypeAt(chk, callNode, sig, 0)
+		predParamType, ok := signatureParamTypeAt(chk, callNode, sig, 0)
+		if !ok {
+			continue
+		}
 		if predParamType == nil || utils.IsTypeAnyType(predParamType) || utils.IsTypeUnknownType(predParamType) {
 			return true
 		}
@@ -529,7 +511,15 @@ func signatureAcceptsArgCount(chk *checker.Checker, callNode *ast.Node, sig *che
 	}
 	last := len(params) - 1
 	restType := chk.GetTypeOfSymbolAtLocation(params[last], callNode)
-	if restType != nil && checker.IsTupleType(restType) {
+	if restType == nil {
+		return true
+	}
+	if utils.IsUnionType(restType) {
+		// Union rest parameters (e.g. `...args: [] | [ctx: number, label: string]`)
+		// carry per-branch arity and positional constraints; do not assume compatibility.
+		return false
+	}
+	if checker.IsTupleType(restType) {
 		tuple := restType.TargetTupleType()
 		if checker.TupleType_combinedFlags(tuple)&checker.ElementFlagsVariable == 0 {
 			return argCount <= last+len(tuple.ElementFlags())
@@ -538,28 +528,30 @@ func signatureAcceptsArgCount(chk *checker.Checker, callNode *ast.Node, sig *che
 	return true
 }
 
-func signatureParamTypeAt(chk *checker.Checker, callNode *ast.Node, sig *checker.Signature, index int) *checker.Type {
+func signatureParamTypeAt(chk *checker.Checker, callNode *ast.Node, sig *checker.Signature, index int) (*checker.Type, bool) {
 	params := sig.Parameters()
 	if len(params) == 0 {
-		return nil
+		return nil, false
 	}
 	last := len(params) - 1
 	if sig.HasRestParameter() && index >= last {
 		restType := chk.GetTypeOfSymbolAtLocation(params[last], callNode)
 		if restType == nil || utils.IsTypeAnyType(restType) || utils.IsTypeUnknownType(restType) {
-			return restType
+			return restType, true
+		}
+		if utils.IsUnionType(restType) {
+			return nil, false
 		}
 		if checker.IsTupleType(restType) {
-			if slot := tupleSlotTypeAt(chk, restType, index-last); slot != nil {
-				return slot
-			}
+			slot := tupleSlotTypeAt(chk, restType, index-last)
+			return slot, slot != nil
 		}
-		return checker.Checker_getIndexTypeOfType(chk, restType, chk.GetNumberType())
+		return checker.Checker_getIndexTypeOfType(chk, restType, chk.GetNumberType()), true
 	}
 	if index >= len(params) {
-		return nil
+		return nil, false
 	}
-	return chk.GetTypeOfSymbolAtLocation(params[index], callNode)
+	return chk.GetTypeOfSymbolAtLocation(params[index], callNode), true
 }
 
 func tupleSlotTypeAt(chk *checker.Checker, restType *checker.Type, offset int) *checker.Type {

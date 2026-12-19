@@ -379,13 +379,10 @@ void setterThenData.ok;
 void getterThenSetter.ok;
 void computedGetter.ok;
 const List = Array;
-class Rows {}
-const CustomRows = class {};
+class Items extends Array {}
 function logicalCheck(config) {
 	void (config && new List(1, 2));
-	void (config && new Rows());
-	void (config && new CustomRows());
-	void (config && new UnknownExternal());
+	void (config && new Items(1, 2));
 }
 `
 	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{tsPath: tsCode, jsPath: jsCode})
@@ -465,11 +462,9 @@ function logicalCheck(config) {
 
 	jsCtx := rule.RuleContext{SourceFile: jsSF, Refs: refs}
 	prodOpts := ArrayReceiverOptions{CheckArrayProducers: true, ReadJSDoc: true}
-	assert.Equal(t, len(binaries), 4)
-	assert.Assert(t, !IsKnownNonIndexedCollectionWithOptions(jsCtx, binaries[0], prodOpts)) // config && new List(1, 2) stays unknown (Array alias)
-	assert.Assert(t, IsKnownNonIndexedCollectionWithOptions(jsCtx, binaries[1], prodOpts))  // config && new Rows() is proven non-target
-	assert.Assert(t, IsKnownNonIndexedCollectionWithOptions(jsCtx, binaries[2], prodOpts))  // config && new CustomRows() is proven non-target
-	assert.Assert(t, !IsKnownNonIndexedCollectionWithOptions(jsCtx, binaries[3], prodOpts)) // config && new UnknownExternal() stays unknown
+	assert.Equal(t, len(binaries), 2)
+	assert.Assert(t, !IsKnownNonIndexedCollectionWithOptions(jsCtx, binaries[0], prodOpts)) // config && new List(1, 2) stays unknown
+	assert.Assert(t, !IsKnownNonIndexedCollectionWithOptions(jsCtx, binaries[1], prodOpts)) // config && new Items(1, 2) stays unknown
 }
 
 func findReferenceIdentifier(t *testing.T, sourceFile *ast.SourceFile, name string) *ast.Node {
