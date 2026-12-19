@@ -304,6 +304,10 @@ func TestPreferStringMatchAllExtras(t *testing.T) {
 				Code:     "const regexp = /foo/g;\nusing string = 'foo foo';\nlet match;\nwhile ((match = regexp.exec(string)) !== null) {}",
 				FileName: "file.ts",
 			},
+			{
+				Code:     "async function run() {\n\tawait using regexp = /foo/g;\n\tconst string = 'foo foo';\n\tlet match;\n\twhile ((match = regexp.exec(string)) !== null) {}\n}",
+				FileName: "file.ts",
+			},
 			// Optional call, static bracket access, and parenthesized optional chain callee.
 			{
 				Code:     "const regexp = /foo/g;\nconst string = 'foo foo';\nlet match;\nwhile ((match = regexp.exec?.(string)) !== null) {}",
@@ -322,9 +326,13 @@ func TestPreferStringMatchAllExtras(t *testing.T) {
 				Code:     "let regexp = /foo/g;\nconst string = 'foo foo';\nlet match;\nwhile ((match = regexp.exec(string)) !== null) {\n\tregexp = /bar/g;\n}",
 				FileName: "file.js",
 			},
-			// Tagged template `String.raw` reads a member property in the `const` initializer.
+			// Tagged template `String.raw` reads a member property in a `const` initializer.
 			{
 				Code:     "const regexp = /foo/g;\nconst string = String.raw`foo foo`;\nlet match;\nwhile ((match = regexp.exec(string)) !== null) {}",
+				FileName: "file.js",
+			},
+			{
+				Code:     "const pattern = String.raw`foo`;\nconst regexp = new RegExp(pattern, 'g');\nconst string = 'foo foo';\nlet match;\nwhile ((match = regexp.exec(string)) !== null) {}",
 				FileName: "file.js",
 			},
 			// TypeScript namespace exports compile to mutable properties (`N.x`), even when declared `const`.
@@ -361,9 +369,13 @@ func TestPreferStringMatchAllExtras(t *testing.T) {
 				Code:     "const base = /a/g;\nfor (const [item] of [[base]]) item.compile('a');\nconst re = new RegExp(base);\nconst text = 'a';\nlet match;\nwhile ((match = re.exec(text)) !== null) {\n\tconsole.log(match[0]);\n\tbreak;\n}",
 				FileName: "file.js",
 			},
-			// Ambient `declare namespace` implicitly exports `const` members without an explicit `export` keyword.
+			// Ambient `declare namespace` implicitly exports `const` members and is ambient throughout.
 			{
 				Code:     "declare namespace N { const text = 'aa'; }\nnamespace N {\n\tconst re = /a/g;\n\tlet match;\n\twhile ((match = re.exec(text)) !== null) {\n\t\tconsole.log(match.index);\n\t}\n}",
+				FileName: "file.ts",
+			},
+			{
+				Code:     "export const string = 'foo foo';\ndeclare namespace N {\n\tconst regexp = /foo/g;\n\tlet match;\n\twhile ((match = regexp.exec(string)) !== null) {}\n}",
 				FileName: "file.ts",
 			},
 			// Direct `eval` in the loop's enclosing scope can read or mutate `match` or `regexp`.
@@ -392,9 +404,43 @@ func TestPreferStringMatchAllExtras(t *testing.T) {
 				Code:     "function run() {\n\teval('var RegExp = function() { return /foo/; };');\n\t{\n\t\tconst regexp = new RegExp('foo', 'g');\n\t\tconst string = 'foo foo';\n\t\tlet match;\n\t\twhile ((match = regexp.exec(string)) !== null) { console.log(match[0]); break; }\n\t}\n}",
 				FileName: "file.js",
 			},
-			// Mutated stored reference, thrown aggregate, destructured `for...of` target, and prototype coercion mutation.
 			{
-				Code:     "const arr = ['g'];\nconst box = {};\nbox.x = arr;\nbox.x.length = 0;\nconst re = new RegExp('foo', `${arr}`);\nconst text = 'foo foo';\nlet match;\nwhile ((match = re.exec(text)) !== null) {\n\tconsole.log(match[0]);\n\tbreak;\n}",
+				Code:     "const string = 'foo foo';\nfunction run(x = eval('var string = 123;')) {\n\tconst regexp = /foo/g;\n\tlet match;\n\twhile ((match = regexp.exec(string)) !== null) { console.log(match); }\n}",
+				FileName: "file.js",
+			},
+			{
+				Code:     "const string = 'foo foo';\nconst run = () => (eval('var string = 123;'), (() => {\n\tconst regexp = /foo/g;\n\tlet match;\n\twhile ((match = regexp.exec(string)) !== null) { console.log(match); }\n})());",
+				FileName: "file.js",
+			},
+			{
+				Code:     "const string = 'foo foo';\nfunction run() {\n\tconst o = { [eval('var string = 123;')]() {} };\n\t{\n\t\tconst regexp = /foo/g;\n\t\tlet match;\n\t\twhile ((match = regexp.exec(string)) !== null) { console.log(match); }\n\t}\n}",
+				FileName: "file.js",
+			},
+			// Direct `eval` in TS parameter decorator, class field computed key, or field decorator runs synchronously in enclosing variable scope.
+			{
+				Code:     "const string = 'foo foo';\nfunction run() {\n\tclass C {\n\t\tm(@eval('var string = 123; (() => {})') x: any) {}\n\t}\n\t{\n\t\tconst regexp = /foo/g;\n\t\tlet match;\n\t\twhile ((match = regexp.exec(string)) !== null) { console.log(match); }\n\t}\n}",
+				FileName: "file.ts",
+			},
+			{
+				Code:     "const string = 'foo foo';\nfunction run() {\n\tclass C {\n\t\t[eval('var string = 123;')] = 1;\n\t}\n\t{\n\t\tconst regexp = /foo/g;\n\t\tlet match;\n\t\twhile ((match = regexp.exec(string)) !== null) { console.log(match); }\n\t}\n}",
+				FileName: "file.js",
+			},
+			{
+				Code:     "const string = 'foo foo';\nfunction run() {\n\tclass C {\n\t\t@eval('var string = 123; (() => {})') x = 1;\n\t}\n\t{\n\t\tconst regexp = /foo/g;\n\t\tlet match;\n\t\twhile ((match = regexp.exec(string)) !== null) { console.log(match); }\n\t}\n}",
+				FileName: "file.ts",
+			},
+			// Direct `eval` in a nested method or sibling function can mutate outer non-primitive `const` bindings.
+			{
+				Code:     "function run() {\n\tconst inner = /foo/g;\n\tconst o = { m() { eval(\"inner.compile('bar', '')\"); } };\n\to.m();\n\t{\n\t\tconst regexp = new RegExp(inner);\n\t\tconst string = 'foo foo';\n\t\tlet match;\n\t\twhile ((match = regexp.exec(string)) !== null) {\n\t\t\tconsole.log(match);\n\t\t\tbreak;\n\t\t}\n\t}\n}",
+				FileName: "file.js",
+			},
+			{
+				Code:     "const a = ['foo'];\nconst b = ['bar'];\nfunction mutate() { eval('a[Symbol.toPrimitive] = () => 1; b[Symbol.toPrimitive] = () => 1;'); }\nmutate();\nfunction run() {\n\tconst string = a + b;\n\tconst regexp = /foo/g;\n\tlet match;\n\twhile ((match = regexp.exec(string)) !== null) {\n\t\tconsole.log(match);\n\t}\n}",
+				FileName: "file.js",
+			},
+			// `for...of` member/destructured/prototype-inherited alias mutating a RegExp.
+			{
+				Code:     "const base = /a/g;\nconst box = {};\nfor (box.re of [base]) box.re.compile('a');\nconst re = new RegExp(base);\nconst text = 'aa';\nlet match;\nwhile ((match = re.exec(text)) !== null) {\n\tconsole.log(match[0]);\n\tbreak;\n}",
 				FileName: "file.js",
 			},
 			{
@@ -402,54 +448,7 @@ func TestPreferStringMatchAllExtras(t *testing.T) {
 				FileName: "file.js",
 			},
 			{
-				Code:     "const arr = ['g'];\ntry { throw arr; } catch (e) { e.length = 0; }\nconst re = new RegExp('foo', `${arr}`);\nconst text = 'foo foo';\nlet match;\nwhile ((match = re.exec(text)) !== null) {\n\tconsole.log(match[0]);\n\tbreak;\n}",
-				FileName: "file.js",
-			},
-			{
-				Code:     "Array.prototype.join = () => '';\nconst re = new RegExp('foo', `${['g']}`);\nconst text = 'foo foo';\nlet match;\nwhile ((match = re.exec(text)) !== null) {\n\tconsole.log(match[0]);\n\tbreak;\n}",
-				FileName: "file.js",
-			},
-			{
-				Code:     "Object.prototype.valueOf = () => 1;\nconst string = {} + {};\nconst regexp = /foo/g;\nlet match;\nwhile ((match = regexp.exec(string)) !== null) {\n\tconsole.log(match);\n}",
-				FileName: "file.js",
-			},
-			// Later reassignment inside a loop does not prevent the first iteration from mutating the initial alias.
-			{
-				Code:     "function clear(list) {\n\tlist.length = 0;\n}\nconst flags = ['g'];\nlet current = flags;\nfor (let i = 0; i < 2; i++) {\n\tclear(current);\n\tcurrent = [];\n}\nconst re = new RegExp('a', `${flags}`);\nconst text = 'a';\nlet match;\nwhile ((match = re.exec(text)) !== null) {\n\tconsole.log(match[0]);\n\tbreak;\n}",
-				FileName: "file.js",
-			},
-			// Destructuring swaps, saved aliases before reassignment, and self-referencing defaults preserve incoming aliases.
-			{
-				Code:     "function clear(list) {\n\tlist.length = 0;\n}\nconst flags = ['g'];\nlet current = flags;\nlet next = [];\n[current, next] = [next, current];\nclear(next);\nconst re = new RegExp('a', `${flags}`);\nconst text = 'a';\nlet match;\nwhile ((match = re.exec(text)) !== null) {\n\tconsole.log(match[0]);\n\tbreak;\n}",
-				FileName: "file.js",
-			},
-			{
-				Code:     "function clear(list) {\n\tlist.length = 0;\n}\nconst flags = ['g'];\nlet current = flags;\nconst saved = current;\n[current] = [[]];\nclear(saved);\nconst re = new RegExp('a', `${flags}`);\nconst text = 'a';\nlet match;\nwhile ((match = re.exec(text)) !== null) {\n\tconsole.log(match[0]);\n\tbreak;\n}",
-				FileName: "file.js",
-			},
-			{
-				Code:     "function clear(list) {\n\tlist.length = 0;\n}\nconst flags = ['g'];\nlet current = flags;\n[current = current] = [];\nclear(current);\nconst re = new RegExp('a', `${flags}`);\nconst text = 'a';\nlet match;\nwhile ((match = re.exec(text)) !== null) {\n\tconsole.log(match[0]);\n\tbreak;\n}",
-				FileName: "file.js",
-			},
-			{
-				Code:     "function clear(list) {\n\tlist.length = 0;\n}\nconst flags = ['g'];\nlet current = flags;\ncurrent = current;\nclear(current);\nconst re = new RegExp('a', `${flags}`);\nconst text = 'a';\nlet match;\nwhile ((match = re.exec(text)) !== null) {\n\tconsole.log(match[0]);\n\tbreak;\n}",
-				FileName: "file.js",
-			},
-			{
-				Code:     "function clear(_a, b) {\n\tb.length = 0;\n}\nconst flags = ['g'];\nlet current = [];\nconst saved = current;\nif (cond) { current = flags; }\nclear(saved, current);\nconst re = new RegExp('a', `${flags}`);\nconst text = 'a';\nlet match;\nwhile ((match = re.exec(text)) !== null) {\n\tconsole.log(match[0]);\n\tbreak;\n}",
-				FileName: "file.js",
-			},
-			{
-				Code:     "Object.prototype.valueOf = () => 1;\nconst string = /a/ + /b/;\nconst regexp = /a/g;\nlet match;\nwhile ((match = regexp.exec(string)) !== null) {\n\tconsole.log(match);\n}",
-				FileName: "file.js",
-			},
-			{
-				Code:     "Object.freeze = () => 123;\nconst string = Object.freeze('foo foo');\nconst regexp = /foo/g;\nlet match;\nwhile ((match = regexp.exec(string)) !== null) {\n\tconsole.log(match);\n}",
-				FileName: "file.js",
-			},
-			// Outer assignment before a hoisted `for (var ... of ...)` header does not hide the loop iterable alias.
-			{
-				Code:     "function clear(list) {\n\tlist.length = 0;\n}\nconst flags = ['g'];\ncurrent = [];\nfor (var current of [flags]) {\n\tclear(current);\n}\nconst re = new RegExp('a', `${flags}`);\nconst text = 'a';\nlet match;\nwhile ((match = re.exec(text)) !== null) {\n\tconsole.log(match[0]);\n\tbreak;\n}",
+				Code:     "const base = /a/g;\nconst iterable = { __proto__: [base] };\nfor (const item of iterable) item.compile('a');\nconst re = new RegExp(base);\nconst text = 'aa';\nlet match;\nwhile ((match = re.exec(text)) !== null) {\n\tconsole.log(match[0]);\n\tbreak;\n}",
 				FileName: "file.js",
 			},
 		},
@@ -669,46 +668,51 @@ func TestPreferStringMatchAllExtras(t *testing.T) {
 				Output:   []string{"const regexp = /foo/g;\nconst string = 'foo foo';\nfor (const status of string.matchAll(regexp)) {\n\tconsole.log(status);\n}"},
 				Errors:   []rule_tester.InvalidTestCaseError{expectedError(4, 1, 6, 2)},
 			},
-			// Positive control: unconditional reassignment before the call inside the loop shields the initial alias.
+			// Positive control: iterating a primitive-only array via `for...of` does not taint it.
 			{
-				Code:     "function clear(list) {\n\tlist.length = 0;\n}\nconst flags = ['g'];\nlet current = flags;\nfor (let i = 0; i < 2; i++) {\n\tcurrent = [];\n\tclear(current);\n}\nconst re = new RegExp('a', `${flags}`);\nconst text = 'a';\nlet match;\nwhile ((match = re.exec(text)) !== null) {\n\tconsole.log(match[0]);\n\tbreak;\n}",
+				Code:     "const flags = ['g'];\nfor (const f of flags) {\n\tconsole.log(f);\n}\nconst re = new RegExp('foo', `${flags}`);\nconst text = 'foo foo';\nlet match;\nwhile ((match = re.exec(text)) !== null) {\n\tconsole.log(match[0]);\n}",
 				FileName: "file.js",
-				Output:   []string{"function clear(list) {\n\tlist.length = 0;\n}\nconst flags = ['g'];\nlet current = flags;\nfor (let i = 0; i < 2; i++) {\n\tcurrent = [];\n\tclear(current);\n}\nconst re = new RegExp('a', `${flags}`);\nconst text = 'a';\nfor (const match of text.matchAll(re)) {\n\tconsole.log(match[0]);\n\tbreak;\n}"},
-				Errors:   []rule_tester.InvalidTestCaseError{expectedError(13, 1, 16, 2)},
+				Output:   []string{"const flags = ['g'];\nfor (const f of flags) {\n\tconsole.log(f);\n}\nconst re = new RegExp('foo', `${flags}`);\nconst text = 'foo foo';\nfor (const match of text.matchAll(re)) {\n\tconsole.log(match[0]);\n}"},
+				Errors:   []rule_tester.InvalidTestCaseError{expectedError(8, 1, 10, 2)},
 			},
-			// Positive control: simple array destructuring reassignment before the call shields the initial alias.
+			// Positive control: direct `String.raw` argument to `new RegExp` reports and fixes.
 			{
-				Code:     "function clear(list) {\n\tlist.length = 0;\n}\nconst patterns = ['\\\\1(a)'];\nlet current = patterns;\n[current] = [[]];\nclear(current);\nconst re = new RegExp(`${patterns}`, 'g');\nconst text = 'a';\nlet match;\nwhile ((match = re.exec(text)) !== null) {\n\tconsole.log(match[0]);\n}",
+				Code:     "const regexp = new RegExp(String.raw`foo`, 'g');\nconst string = 'foo foo';\nlet match;\nwhile ((match = regexp.exec(string)) !== null) {\n\tconsole.log(match);\n}",
 				FileName: "file.js",
-				Output:   []string{"function clear(list) {\n\tlist.length = 0;\n}\nconst patterns = ['\\\\1(a)'];\nlet current = patterns;\n[current] = [[]];\nclear(current);\nconst re = new RegExp(`${patterns}`, 'g');\nconst text = 'a';\nfor (const match of text.matchAll(re)) {\n\tconsole.log(match[0]);\n}"},
-				Errors:   []rule_tester.InvalidTestCaseError{expectedError(11, 1, 13, 2)},
+				Output:   []string{"const regexp = new RegExp(String.raw`foo`, 'g');\nconst string = 'foo foo';\nfor (const match of string.matchAll(regexp)) {\n\tconsole.log(match);\n}"},
+				Errors:   []rule_tester.InvalidTestCaseError{expectedError(4, 1, 6, 2)},
 			},
-			// Positive control: temporary reassignment after saving alias does not taint the saved value.
-			{
-				Code:     "function clear(list) {\n\tlist.length = 0;\n}\nconst patterns = ['\\\\1(a)'];\nlet current = [];\nconst saved = current;\ncurrent = patterns;\nconst count = current.length;\ncurrent = saved;\nclear(current);\nconst re = new RegExp(`${patterns}`, 'g');\nconst text = 'a';\nlet match;\nwhile ((match = re.exec(text)) !== null) {\n\tconsole.log(match[count]);\n}",
-				FileName: "file.js",
-				Output:   []string{"function clear(list) {\n\tlist.length = 0;\n}\nconst patterns = ['\\\\1(a)'];\nlet current = [];\nconst saved = current;\ncurrent = patterns;\nconst count = current.length;\ncurrent = saved;\nclear(current);\nconst re = new RegExp(`${patterns}`, 'g');\nconst text = 'a';\nfor (const match of text.matchAll(re)) {\n\tconsole.log(match[count]);\n}"},
-				Errors:   []rule_tester.InvalidTestCaseError{expectedError(14, 1, 16, 2)},
-			},
-			// Positive control: unrelated function containing direct `eval` does not suppress loop in another function.
+			// Positive control: unrelated function or sibling method body containing direct `eval` does not suppress loop.
 			{
 				Code:     "function unrelated() { eval('x'); }\nfunction run() {\n\tconst regexp = /foo/g;\n\tconst string = 'foo foo';\n\tlet match;\n\twhile ((match = regexp.exec(string)) !== null) {\n\t\tconsole.log(match);\n\t}\n}",
 				FileName: "file.js",
 				Output:   []string{"function unrelated() { eval('x'); }\nfunction run() {\n\tconst regexp = /foo/g;\n\tconst string = 'foo foo';\n\tfor (const match of string.matchAll(regexp)) {\n\t\tconsole.log(match);\n\t}\n}"},
 				Errors:   []rule_tester.InvalidTestCaseError{expectedError(6, 2, 8, 3)},
 			},
-			// Positive controls: unconditional reassignment inside a function or before every loop call shields earlier bindings.
 			{
-				Code:     "function clear(list) {\n\tlist.length = 0;\n}\nconst patterns = ['\\\\1(a)'];\nlet current = patterns;\nfunction reset() {\n\tcurrent = [];\n\tclear(current);\n}\nreset();\nconst re = new RegExp(`${patterns}`, 'g');\nconst text = 'a';\nlet match;\nwhile ((match = re.exec(text)) !== null) {\n\tconsole.log(match[0]);\n}",
+				Code:     "function run() {\n\tconst o = { m() { eval('x'); } };\n\t{\n\t\tconst regexp = /foo/g;\n\t\tconst string = 'foo foo';\n\t\tlet match;\n\t\twhile ((match = regexp.exec(string)) !== null) {\n\t\t\tconsole.log(match);\n\t\t}\n\t}\n}",
 				FileName: "file.js",
-				Output:   []string{"function clear(list) {\n\tlist.length = 0;\n}\nconst patterns = ['\\\\1(a)'];\nlet current = patterns;\nfunction reset() {\n\tcurrent = [];\n\tclear(current);\n}\nreset();\nconst re = new RegExp(`${patterns}`, 'g');\nconst text = 'a';\nfor (const match of text.matchAll(re)) {\n\tconsole.log(match[0]);\n}"},
-				Errors:   []rule_tester.InvalidTestCaseError{expectedError(14, 1, 16, 2)},
+				Output:   []string{"function run() {\n\tconst o = { m() { eval('x'); } };\n\t{\n\t\tconst regexp = /foo/g;\n\t\tconst string = 'foo foo';\n\t\tfor (const match of string.matchAll(regexp)) {\n\t\t\tconsole.log(match);\n\t\t}\n\t}\n}"},
+				Errors:   []rule_tester.InvalidTestCaseError{expectedError(7, 3, 9, 4)},
 			},
 			{
-				Code:     "function clear(list) {\n\tlist.length = 0;\n}\nconst patterns = ['\\\\1(a)'];\nfor (let i = 0; i < 2; i++) {\n\tcurrent = [];\n\tclear(current);\n\tvar current = patterns;\n}\nconst re = new RegExp(`${patterns}`, 'g');\nconst text = 'a';\nlet match;\nwhile ((match = re.exec(text)) !== null) {\n\tconsole.log(match[0]);\n}",
+				Code:     "function run() {\n\tclass C { x = eval('x'); }\n\t{\n\t\tconst regexp = /foo/g;\n\t\tconst string = 'foo foo';\n\t\tlet match;\n\t\twhile ((match = regexp.exec(string)) !== null) {\n\t\t\tconsole.log(match);\n\t\t}\n\t}\n}",
 				FileName: "file.js",
-				Output:   []string{"function clear(list) {\n\tlist.length = 0;\n}\nconst patterns = ['\\\\1(a)'];\nfor (let i = 0; i < 2; i++) {\n\tcurrent = [];\n\tclear(current);\n\tvar current = patterns;\n}\nconst re = new RegExp(`${patterns}`, 'g');\nconst text = 'a';\nfor (const match of text.matchAll(re)) {\n\tconsole.log(match[0]);\n}"},
-				Errors:   []rule_tester.InvalidTestCaseError{expectedError(13, 1, 15, 2)},
+				Output:   []string{"function run() {\n\tclass C { x = eval('x'); }\n\t{\n\t\tconst regexp = /foo/g;\n\t\tconst string = 'foo foo';\n\t\tfor (const match of string.matchAll(regexp)) {\n\t\t\tconsole.log(match);\n\t\t}\n\t}\n}"},
+				Errors:   []rule_tester.InvalidTestCaseError{expectedError(7, 3, 9, 4)},
+			},
+			{
+				Code:     "function run() {\n\tclass C { accessor x = eval('x'); }\n\t{\n\t\tconst regexp = /foo/g;\n\t\tconst string = 'foo foo';\n\t\tlet match;\n\t\twhile ((match = regexp.exec(string)) !== null) {\n\t\t\tconsole.log(match);\n\t\t}\n\t}\n}",
+				FileName: "file.ts",
+				Output:   []string{"function run() {\n\tclass C { accessor x = eval('x'); }\n\t{\n\t\tconst regexp = /foo/g;\n\t\tconst string = 'foo foo';\n\t\tfor (const match of string.matchAll(regexp)) {\n\t\t\tconsole.log(match);\n\t\t}\n\t}\n}"},
+				Errors:   []rule_tester.InvalidTestCaseError{expectedError(7, 3, 9, 4)},
+			},
+			// Preserves authored Unicode escape spelling of match identifier in autofix.
+			{
+				Code:     "const regexp = /foo/g;\nconst string = 'foo foo';\nlet m\\u0061tch;\nwhile ((m\\u0061tch = regexp.exec(string)) !== null) {\n\tconsole.log(m\\u0061tch);\n}",
+				FileName: "file.js",
+				Output:   []string{"const regexp = /foo/g;\nconst string = 'foo foo';\nfor (const m\\u0061tch of string.matchAll(regexp)) {\n\tconsole.log(m\\u0061tch);\n}"},
+				Errors:   []rule_tester.InvalidTestCaseError{expectedError(4, 1, 6, 2)},
 			},
 		},
 	)

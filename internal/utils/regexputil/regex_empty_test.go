@@ -176,6 +176,22 @@ func TestCanMatchEmpty(t *testing.T) {
 		{name: "unclosed class", pattern: "[abc", flags: "g", want: true},
 		{name: "conflicting u and v flags", pattern: "foo", flags: "guv", want: true},
 		{name: "dangling backslash", pattern: `foo\`, flags: "g", want: true},
+		{name: "out-of-order quantifier range fails closed", pattern: "a{1,0}", flags: "g", want: true},
+
+		// Additional Annex B / quantifier / backref edge cases
+		{name: "huge quantifier in legacy mode fails closed", pattern: "a{999999999999999999999}", flags: "g", want: true},
+		{name: "huge quantifier non-zero min u does not overflow", pattern: "a{999999999999999999999}", flags: "gu", want: false},
+		{name: "huge quantifier zero min", pattern: "a{0,999999999999999999999}", flags: "g", want: true},
+		{name: "Annex B literal open brace with zero quantifier", pattern: "{{0}", flags: "g", want: true},
+		{name: "Annex B literal close brace with zero quantifier", pattern: "}{0}", flags: "g", want: true},
+		{name: "Annex B literal close bracket with zero quantifier", pattern: "]{0}", flags: "g", want: true},
+		{name: "Annex B legacy k with empty alternation", pattern: `\k<|>?`, flags: "g", want: true},
+		{name: "leading-zero octal is not backreference", pattern: `(a)|\01`, flags: "g", want: false},
+		{name: "self backreference can match empty", pattern: `(\1)`, flags: "g", want: true},
+		{name: "forward backreference with required atom", pattern: `(\1a)`, flags: "g", want: false},
+		{name: "backreference to optional group can match empty", pattern: `(a)?\1`, flags: "g", want: true},
+		{name: "bare control escape before underscore outside class", pattern: `\c_?`, flags: "g", want: false},
+		{name: "control escape before underscore inside class", pattern: `[\c_]?`, flags: "g", want: true},
 	}
 
 	for _, tc := range tests {

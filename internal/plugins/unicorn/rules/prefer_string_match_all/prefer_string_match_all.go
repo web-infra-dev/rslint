@@ -26,7 +26,7 @@ var PreferStringMatchAllRule = rule.Rule{
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
 		return rule.RuleListeners{
 			ast.KindWhileStatement: func(node *ast.Node) {
-				if ctx.Refs == nil {
+				if ctx.Refs == nil || node.Flags&ast.NodeFlagsAmbient != 0 {
 					return
 				}
 
@@ -352,7 +352,7 @@ func hasDirectEvalInScope(ctx rule.RuleContext, loopParent *ast.Node) bool {
 	// Direct eval in an enclosing variable-environment scope (including sibling
 	// blocks within that scope) can inject a `var` binding shadowing outer
 	// constants or globals in sloppy mode.
-	for current := loopParent; current != nil; current = current.Parent {
+	for current := loopParent.Parent; current != nil; current = current.Parent {
 		if !isVariableScopeContainer(current) {
 			continue
 		}
@@ -372,16 +372,15 @@ func isVariableScopeContainer(node *ast.Node) bool {
 	switch node.Kind {
 	case ast.KindSourceFile, ast.KindModuleBlock, ast.KindClassStaticBlockDeclaration:
 		return true
-	case ast.KindBlock:
-		return node.Parent != nil && ast.IsFunctionLike(node.Parent)
+	default:
+		return ast.IsFunctionLikeDeclaration(node)
 	}
-	return false
 }
 
 func hasDirectEvalInSubtree(root *ast.Node, includeNestedScopes bool) bool {
 	var visit func(*ast.Node) bool
 	visit = func(node *ast.Node) bool {
-		if node == nil {
+		if node == nil || utils.IsJSDocSyntaxNode(node) {
 			return false
 		}
 		if node.Kind == ast.KindExpressionWithTypeArguments {
@@ -393,8 +392,44 @@ func hasDirectEvalInSubtree(root *ast.Node, includeNestedScopes bool) bool {
 		if unicornutil.IsDirectEvalCall(node) {
 			return true
 		}
-		if !includeNestedScopes && node != root && (ast.IsFunctionLike(node) || node.Kind == ast.KindClassStaticBlockDeclaration || node.Kind == ast.KindModuleBlock) {
-			return false
+		if !includeNestedScopes && node != root {
+			switch {
+			case ast.IsFunctionLikeDeclaration(node):
+				// Computed method/accessor names and decorators (including legacy
+				// parameter decorators) evaluate synchronously in the enclosing
+				// variable scope.
+				if name := node.Name(); name != nil && name.Kind == ast.KindComputedPropertyName && visit(name) {
+					return true
+				}
+				for _, decorator := range node.Decorators() {
+					if visit(decorator) {
+						return true
+					}
+				}
+				for _, parameter := range node.Parameters() {
+					for _, decorator := range parameter.Decorators() {
+						if visit(decorator) {
+							return true
+						}
+					}
+				}
+				return false
+			case node.Kind == ast.KindPropertyDeclaration:
+				// Class field initializers run in their own strict initializer
+				// environment, whereas computed keys and decorators run in the
+				// enclosing variable scope.
+				if name := node.Name(); name != nil && name.Kind == ast.KindComputedPropertyName && visit(name) {
+					return true
+				}
+				for _, decorator := range node.Decorators() {
+					if visit(decorator) {
+						return true
+					}
+				}
+				return false
+			case node.Kind == ast.KindClassStaticBlockDeclaration || node.Kind == ast.KindModuleBlock:
+				return false
+			}
 		}
 		return node.ForEachChild(visit)
 	}
@@ -450,9 +485,10 @@ func buildFix(
 		return nil
 	}
 
+	matchText := utils.TrimmedNodeText(ctx.SourceFile, matchIdentifier)
 	regexpText := utils.TrimmedNodeText(ctx.SourceFile, regexpNode)
 	stringText := utils.TrimmedNodeText(ctx.SourceFile, stringNode)
-	replacement := "for (const " + matchIdentifier.Text() + " of " + stringText + ".matchAll(" + regexpText + "))"
+	replacement := "for (const " + matchText + " of " + stringText + ".matchAll(" + regexpText + "))"
 
 	return []rule.RuleFix{
 		rule.RuleFixReplaceRange(core.NewTextRange(replacementStart, replacementEnd), replacement),

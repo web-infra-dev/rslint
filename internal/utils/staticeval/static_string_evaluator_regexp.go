@@ -27,17 +27,25 @@ func (staticEvaluator *StaticStringEvaluator) evalRegExp(node *ast.Node, visitin
 	visiting[node] = true
 	defer delete(visiting, node)
 	node = utils.SkipAssertionsAndParens(node)
-	evalArg := staticEvaluator.EvalValueIfNoSideEffects
-	if controlFlow {
-		evalArg = staticEvaluator.EvalControlFlowValue
+	evalArg := func(expr *ast.Node, disallowPassThrough bool) (any, bool) {
+		safety := staticControlFlowSafety{
+			evaluator:           staticEvaluator,
+			disallowPassThrough: disallowPassThrough,
+		}
+		if !safety.safeValue(expr, false) || (controlFlow && safety.hasMutableBinding(expr)) {
+			return nil, false
+		}
+		return staticEvaluator.EvalValue(expr)
 	}
-	if value, ok := evalArg(node); ok {
-		if literal, ok := value.(*staticRegExpNode); ok {
-			pattern, flags := utils.ExtractRegexPatternAndFlags((*ast.Node)(literal).Text())
-			if !regexputil.IsValidRegexFlags(flags) {
-				return "", "", false
+	if !ast.IsIdentifier(node) {
+		if value, ok := evalArg(node, true); ok {
+			if literal, ok := value.(*staticRegExpNode); ok {
+				pattern, flags := utils.ExtractRegexPatternAndFlags((*ast.Node)(literal).Text())
+				if !regexputil.IsValidRegexFlags(flags) || !regexputil.IsValidRegexPattern(pattern, regexputil.ParseRegexFlags(flags)) {
+					return "", "", false
+				}
+				return pattern, flags, true
 			}
-			return pattern, flags, true
 		}
 	}
 	if ast.IsIdentifier(node) {
@@ -45,7 +53,7 @@ func (staticEvaluator *StaticStringEvaluator) evalRegExp(node *ast.Node, visitin
 		if ok && !staticEvaluator.hasPropertyMutation(symbol) {
 			if controlFlow {
 				decl := symbol.Declarations()[0]
-				if utils.GetVarDeclListKind(decl.Parent) != "const" ||
+				if !ast.IsVarConst(decl.Parent) ||
 					isMutableNamespaceDeclaration(decl) ||
 					ast.GetSourceFileOfNode(decl) != ast.GetSourceFileOfNode(node) ||
 					decl.End() > node.Pos() {
@@ -59,20 +67,13 @@ func (staticEvaluator *StaticStringEvaluator) evalRegExp(node *ast.Node, visitin
 	if node.Kind != ast.KindNewExpression || !staticEvaluator.isBuiltinIdentifier(utils.ESTreeCallCallee(node.Expression()), "RegExp") {
 		return "", "", false
 	}
-	if controlFlow && staticEvaluator.typeChecker == nil && staticEvaluator.sourceFile != nil &&
-		ast.IsGlobalSourceFile(staticEvaluator.sourceFile.AsNode()) &&
-		ast.FindAncestorKind(node, ast.KindModuleDeclaration) != nil {
-		// Without a type checker, a cross-file merged global namespace may
-		// shadow `RegExp` or `undefined` inside this namespace block.
-		return "", "", false
-	}
 	args := node.Arguments()
 	values := make([]any, len(args))
 	for index, arg := range args {
 		if arg.Kind == ast.KindSpreadElement || staticEvaluator.HasSideEffect(arg, false) {
 			return "", "", false
 		}
-		value, ok := evalArg(arg)
+		value, ok := evalArg(arg, false)
 		_, regex := value.(*staticRegExpNode)
 		if !ok || (staticValueIsAggregate(value) && !regex) {
 			return "", "", false
@@ -84,6 +85,9 @@ func (staticEvaluator *StaticStringEvaluator) evalRegExp(node *ast.Node, visitin
 		var ok bool
 		if literal, regex := values[0].(*staticRegExpNode); regex {
 			pattern, flags = utils.ExtractRegexPatternAndFlags((*ast.Node)(literal).Text())
+			if !regexputil.IsValidRegexFlags(flags) || !regexputil.IsValidRegexPattern(pattern, regexputil.ParseRegexFlags(flags)) {
+				return "", "", false
+			}
 		} else if pattern, ok = staticValueToString(values[0]); !ok {
 			return "", "", false
 		}

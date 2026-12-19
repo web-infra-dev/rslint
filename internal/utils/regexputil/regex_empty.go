@@ -156,7 +156,7 @@ func CanMatchEmpty(pattern string, flags RegexFlags) bool {
 				if !ok {
 					return true
 				}
-				if !flags.UV() && nextChar != 'x' && nextChar != 'u' && nextChar != 'p' && nextChar != 'P' && nextChar != 'q' {
+				if !flags.UV() && nextChar >= 0xF0 {
 					if r, _ := ecmascript.DecodeStringRune(pattern[i+1:]); r > 0xFFFF {
 						// In legacy mode, `\` escapes only the high surrogate; any
 						// trailing quantifier applies only to the low surrogate.
