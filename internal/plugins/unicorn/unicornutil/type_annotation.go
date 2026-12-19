@@ -231,6 +231,13 @@ func classifyGenericTypeAlias(ctx rule.RuleContext, declaration *ast.Node, typeA
 }
 
 func classifyTypeDeclaration(ctx rule.RuleContext, symbol *ast.Symbol, name string, walk *typeAnnotationWalk, options TypeClassifierOptions) TypeClass {
+	// When class heritage is disabled, a symbol merged between a class and an
+	// interface still represents a class instance and must not widen via base types.
+	if options.HeritageSymbolFlags&ast.SymbolFlagsClass == 0 && symbol.Flags()&ast.SymbolFlagsClass != 0 {
+		return TypeNonTarget
+	}
+	var interfaceClasses []TypeClass
+	hasInterface := false
 	for _, declaration := range symbol.Declarations() {
 		if declaration == nil {
 			continue
@@ -247,9 +254,10 @@ func classifyTypeDeclaration(ctx rule.RuleContext, symbol *ast.Symbol, name stri
 			}
 			return constraint
 		case ast.KindInterfaceDeclaration:
-			return classifyInterfaceAnnotation(
+			hasInterface = true
+			interfaceClasses = append(interfaceClasses, classifyInterfaceAnnotation(
 				ctx, declaration, walk, options,
-			)
+			))
 		case ast.KindClassDeclaration, ast.KindClassExpression:
 			return classifyClassReference(ctx, declaration, make(map[*ast.Symbol]bool), options)
 		case ast.KindImportClause, ast.KindImportSpecifier, ast.KindNamespaceImport:
@@ -270,6 +278,9 @@ func classifyTypeDeclaration(ctx rule.RuleContext, symbol *ast.Symbol, name stri
 			}
 			return TypeUnknown
 		}
+	}
+	if hasInterface {
+		return combineSourceTypeIntersection(interfaceClasses)
 	}
 	return TypeUnknown
 }
@@ -335,11 +346,11 @@ func classifyInterfaceAnnotation(
 			continue
 		}
 		for _, heritageNode := range clause.Types.Nodes {
-			heritage := heritageNode.AsTypeReferenceNode()
-			if heritage == nil {
+			if heritageNode == nil || heritageNode.Kind != ast.KindTypeReference {
 				classes = append(classes, TypeUnknown)
 				continue
 			}
+			heritage := heritageNode.AsTypeReferenceNode()
 			classes = append(classes, classifyTypeReference(
 				ctx, heritage.TypeName, nil, walk, options,
 			))

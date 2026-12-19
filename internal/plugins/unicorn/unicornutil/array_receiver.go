@@ -49,6 +49,7 @@ type ArrayReceiverOptions struct {
 	CheckArrayProducers        bool // Rest parameters, array-producing calls, and value-preserving expressions.
 	CheckClassHeritage         bool
 	CheckClassSyntax           bool
+	CheckInterfaceHeritage     bool
 	ReadJSDoc                  bool
 	TreatMixedUnionAsNonTarget bool
 	preferKnownAnnotationNames bool
@@ -788,8 +789,11 @@ func isSyntacticNonArrayNode(node *ast.Node) bool {
 // syntactic path, in classifyKnownArrayTypeName.
 func arrayTypeOptions(targetNames, nonTargetNames *utils.Set[string], options ArrayReceiverOptions) TypeClassifierOptions {
 	var heritage ast.SymbolFlags
+	if options.CheckInterfaceHeritage {
+		heritage |= ast.SymbolFlagsInterface
+	}
 	if options.CheckClassHeritage {
-		heritage = ast.SymbolFlagsClass | ast.SymbolFlagsInterface
+		heritage |= ast.SymbolFlagsClass | ast.SymbolFlagsInterface
 	}
 	return TypeClassifierOptions{
 		TargetTypeNames:            targetNames,
