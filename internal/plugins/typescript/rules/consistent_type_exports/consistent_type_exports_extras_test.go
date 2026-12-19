@@ -944,8 +944,11 @@ func TestConsistentTypeExportsIgnoresContentMapperFailureStubs(t *testing.T) {
 				tspath.ResolvePath(dir, "tsconfig.json"):                    `{"compilerOptions":{"noLib":true,"module":"esnext","moduleResolution":"bundler","moduleDetection":"force"},"contentMappers":[{"package":"mapper","extensions":[".toml"]}],"include":["*.ts"]}`,
 				tspath.ResolvePath(dir, "settings.toml"):                    "title = 'hello'\n",
 				tspath.ResolvePath(dir, "other.toml"):                       "title = 'other'\n",
-				tspath.ResolvePath(dir, "global.d.ts"):                      "declare module '*.toml' { export const title: string; }\n",
+				tspath.ResolvePath(dir, "global.d.ts"):                      "declare module '*.toml' { export const title: string; }\ntype GlobalCfg = typeof import('./settings.toml');\n",
 				tspath.ResolvePath(dir, "pure-types.ts"):                    "export type Bar = number;\n",
+				tspath.ResolvePath(dir, "typeof-query-barrel.ts"):           "const cfg: typeof import('./settings.toml') = { title: 'demo' };\nexport = cfg;\n",
+				tspath.ResolvePath(dir, "import-type-ns-barrel.ts"):         "import type * as Settings from './settings.toml';\nconst cfg: typeof Settings = { title: 'demo' };\nexport = cfg;\n",
+				tspath.ResolvePath(dir, "global-type-barrel.ts"):            "const cfg: GlobalCfg = { title: 'demo' };\nexport = cfg;\n",
 				tspath.ResolvePath(dir, "mid.ts"):                           "export * from './settings.toml';\n",
 				tspath.ResolvePath(dir, "barrel.ts"):                        "export * from './mid';\n",
 				tspath.ResolvePath(dir, "mixed-barrel.ts"):                  "export type Foo = string;\nexport type Bar = number;\nexport const realVal = 1;\nexport * from './settings.toml';\n",
@@ -1009,6 +1012,10 @@ func TestConsistentTypeExportsIgnoresContentMapperFailureStubs(t *testing.T) {
 			{FileName: "index.ts", Code: `export * from './cjs-helper-barrel';`},
 			{FileName: "index.ts", Code: `export * from './cjs-helper-named-barrel';`},
 			{FileName: "index.ts", Code: `export * from './cjs-helper-reexport-barrel';`},
+			{FileName: "index.ts", Code: `export * from './typeof-query-barrel';`},
+			{FileName: "index.ts", Code: `export * from './import-type-ns-barrel';`},
+			{FileName: "index.ts", Code: `export * from './global-type-barrel';`},
+			{FileName: "index.ts", Code: `export * from './cjs-type-ns-helper-barrel';`},
 			{FileName: "index.ts", Code: `export * from './cjs-prop-barrel';`},
 			{FileName: "index.ts", Code: `export * from './dotted-ns';`},
 			{FileName: "index.ts", Code: `export * from './dotted-ns-stub';`},
@@ -1080,15 +1087,33 @@ func TestConsistentTypeExportsIgnoresContentMapperFailureStubs(t *testing.T) {
 			},
 			{
 				FileName: "index.ts",
-				Code:     `export * from './cjs-type-ns-helper-barrel';`,
-				Output:   []string{`export type * from './cjs-type-ns-helper-barrel';`},
-				Errors:   []rule_tester.InvalidTestCaseError{{MessageId: "typeOverValue"}},
+				Code:     "import { title } from './typeof-query-barrel';\ntype Foo = number;\nexport { Foo, title };",
+				Output:   []string{"import { title } from './typeof-query-barrel';\ntype Foo = number;\nexport type { Foo };\nexport { title };"},
+				Errors:   []rule_tester.InvalidTestCaseError{{MessageId: "singleExportIsType"}},
+			},
+			{
+				FileName: "index.ts",
+				Code:     "import { title } from './typeof-query-barrel';\ntype Foo = number;\nconst id = 1;\nexport { Foo, title, id };",
+				Output:   []string{"import { title } from './typeof-query-barrel';\ntype Foo = number;\nconst id = 1;\nexport type { Foo };\nexport { title, id };"},
+				Errors:   []rule_tester.InvalidTestCaseError{{MessageId: "singleExportIsType"}},
+			},
+			{
+				FileName: "index.ts",
+				Code:     "import { title } from './import-type-ns-barrel';\ntype Foo = number;\nexport { Foo, title };",
+				Output:   []string{"import { title } from './import-type-ns-barrel';\ntype Foo = number;\nexport type { Foo };\nexport { title };"},
+				Errors:   []rule_tester.InvalidTestCaseError{{MessageId: "singleExportIsType"}},
+			},
+			{
+				FileName: "index.ts",
+				Code:     "import { title } from './global-type-barrel';\ntype Foo = number;\nexport { Foo, title };",
+				Output:   []string{"import { title } from './global-type-barrel';\ntype Foo = number;\nexport type { Foo };\nexport { title };"},
+				Errors:   []rule_tester.InvalidTestCaseError{{MessageId: "singleExportIsType"}},
 			},
 			{
 				FileName: "index.ts",
 				Code:     "import * as src from './cjs-type-ns-source';\nimport title = src.ns.title;\ntype Foo = string;\nexport { Foo, title };",
-				Output:   []string{"import * as src from './cjs-type-ns-source';\nimport title = src.ns.title;\ntype Foo = string;\nexport type { Foo, title };"},
-				Errors:   []rule_tester.InvalidTestCaseError{{MessageId: "typeOverValue"}},
+				Output:   []string{"import * as src from './cjs-type-ns-source';\nimport title = src.ns.title;\ntype Foo = string;\nexport type { Foo };\nexport { title };"},
+				Errors:   []rule_tester.InvalidTestCaseError{{MessageId: "singleExportIsType"}},
 			},
 			{
 				FileName: "index.ts",
@@ -1195,8 +1220,8 @@ func TestConsistentTypeExportsIgnoresContentMapperFailureStubs(t *testing.T) {
 			{
 				FileName: "index.ts",
 				Code:     `export { Foo, title } from './type-only-barrel';`,
-				Output:   []string{`export type { Foo, title } from './type-only-barrel';`},
-				Errors:   []rule_tester.InvalidTestCaseError{{MessageId: "typeOverValue"}},
+				Output:   []string{"export type { Foo } from './type-only-barrel';\nexport { title } from './type-only-barrel';"},
+				Errors:   []rule_tester.InvalidTestCaseError{{MessageId: "singleExportIsType"}},
 			},
 			{
 				FileName: "index.ts",
@@ -1361,5 +1386,27 @@ func TestConsistentTypeExportsIgnoresContentMapperFailureStubs(t *testing.T) {
 			{FileName: "index.mts", Code: `export * from './barrel.mjs';`},
 			{FileName: "index.mts", Code: `export * from 'dual-pkg';`},
 		}, nil)
+	})
+
+	// When contentMappers are configured but no failure stub was loaded into the
+	// program, upstream behavior for unresolved identifiers remains unchanged.
+	t.Run("configured-without-failure-stub", func(t *testing.T) {
+		const cleanDir = "/consistent-type-exports-content-mapper-unused"
+		cleanRoot := embedfs.Root{
+			Dir: cleanDir,
+			FS: hostfs.NewOverlayVFS(osvfs.FS(), map[string]string{
+				tspath.ResolvePath(cleanDir, "node_modules/mapper/package.json"): `{"name":"mapper","typescript":{"contentMapper":{"exec":["mapper"]}}}`,
+				tspath.ResolvePath(cleanDir, "tsconfig.json"):                    `{"compilerOptions":{"noLib":true,"module":"esnext","moduleResolution":"bundler"},"contentMappers":[{"package":"mapper","extensions":[".toml"]}],"include":["*.ts"]}`,
+				tspath.ResolvePath(cleanDir, "index.ts"):                         "export {};\n",
+			}),
+		}
+		rule_tester.RunRuleTester(cleanRoot, "tsconfig.json", t, &ConsistentTypeExportsRule, nil, []rule_tester.InvalidTestCase{
+			{
+				FileName: "index.ts",
+				Code:     "type Foo = string;\nexport { Foo, Missing };",
+				Output:   []string{"type Foo = string;\nexport type { Foo, Missing };"},
+				Errors:   []rule_tester.InvalidTestCaseError{{MessageId: "typeOverValue"}},
+			},
+		})
 	})
 }
