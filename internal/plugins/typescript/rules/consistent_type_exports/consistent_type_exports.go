@@ -45,11 +45,19 @@ func typeOverValueMessage() rule.RuleMessage {
 	}
 }
 
+type exportSurfaceKind uint8
+
+const (
+	exportSurfaceNone exportSurfaceKind = iota
+	exportSurfaceReexportOnly
+	exportSurfaceLocalValue
+)
+
 // reachesContentMapperFailureStub reports whether root itself is an unavailable
-// content-mapper failure stub or transitively re-exports runtime values from
-// one through value `export *`, namespace/named/local re-exports, `export import`,
-// `export =`, or `export default`. Skipping type-only conversion prevents
-// destructive autofixes when a content mapper cannot run without `--runExternalCode`.
+// content-mapper failure stub or has a runtime export surface whose runtime
+// dependency closure reaches one (without `--runExternalCode`). Walking the
+// runtime import closure avoids brittle AST matching across arbitrary wrapper
+// expressions (`satisfies`, `as`, local variables, helper calls, etc.).
 func reachesContentMapperFailureStub(tc *checker.Checker, p *program.Program, root *ast.SourceFile) bool {
 	if root == nil {
 		return false
@@ -60,188 +68,437 @@ func reachesContentMapperFailureStub(tc *checker.Checker, p *program.Program, ro
 	if p == nil || p.ContentMapperResolutionFor(nil) == nil {
 		return false
 	}
+	surface := rootExportSurface(tc, root)
+	if surface == exportSurfaceNone {
+		return false
+	}
 	visited := map[*ast.SourceFile]struct{}{root: {}}
 	queue := []*ast.SourceFile{root}
-	enqueue := func(target *ast.SourceFile) bool {
-		if target == nil {
-			return false
-		}
-		if target.IsContentMapperFailureStub() {
-			return true
-		}
-		if _, seen := visited[target]; !seen {
-			visited[target] = struct{}{}
-			queue = append(queue, target)
-		}
-		return false
-	}
-	enqueueAll := func(targets []*ast.SourceFile) bool {
-		for _, target := range targets {
-			if enqueue(target) {
-				return true
-			}
-		}
-		return false
-	}
 	for len(queue) > 0 {
 		cur := queue[0]
 		queue = queue[1:]
-		if cur.Statements == nil {
-			continue
+		curSurface := surface
+		if cur != root {
+			curSurface = anyRuntimeExportSurface(tc, cur)
+			if curSurface == exportSurfaceNone {
+				continue
+			}
 		}
-		for _, stmt := range cur.Statements.Nodes {
-			switch stmt.Kind {
-			case ast.KindExportAssignment:
-				assign := stmt.AsExportAssignment()
-				if assign.Expression != nil && enqueueAll(exportValueExprTargets(tc, p, cur, assign.Expression)) {
-					return true
-				}
-			case ast.KindImportEqualsDeclaration:
-				importDecl := stmt.AsImportEqualsDeclaration()
-				if !ast.HasSyntacticModifier(stmt, ast.ModifierFlagsExport) || importDecl.IsTypeOnly {
-					continue
-				}
-				if tc != nil {
-					if _, known, lastAlias := isSymbolTypeBased(tc, tc.GetSymbolAtLocation(importDecl.Name())); !known {
-						if enqueueAll(aliasTargetFiles(tc, p, lastAlias)) {
-							return true
-						}
-					}
-				} else if owner, spec := moduleSpecifierOfAliasDecl(stmt); owner != nil && spec != nil {
-					if target := resolveModuleSpecifierTarget(p, owner, spec); target != nil && target.IsContentMapperFailureStub() {
-						return true
-					}
-				}
-			case ast.KindExportDeclaration:
-				decl := stmt.AsExportDeclaration()
-				if decl.IsTypeOnly {
-					continue
-				}
-				if decl.ModuleSpecifier == nil {
-					if tc != nil && decl.ExportClause != nil && decl.ExportClause.Kind == ast.KindNamedExports {
-						for _, elem := range decl.ExportClause.AsNamedExports().Elements.Nodes {
-							if elem.IsTypeOnly() {
-								continue
-							}
-							if _, known, lastAlias := isSymbolTypeBased(tc, tc.GetSymbolAtLocation(elem.Name())); !known && lastAlias != nil {
-								if enqueueAll(aliasTargetFiles(tc, p, lastAlias)) {
-									return true
-								}
-							}
-						}
-					}
-					continue
-				}
-				if !ast.IsStringLiteralLike(decl.ModuleSpecifier) {
-					continue
-				}
-				followChain := false
-				checkDirectStub := false
-				if decl.ExportClause == nil {
-					followChain = true
-				} else if decl.ExportClause.Kind == ast.KindNamespaceExport {
-					checkDirectStub = true
-					if tc != nil {
-						if _, known, _ := isSymbolTypeBased(tc, tc.GetSymbolAtLocation(decl.ExportClause.Name())); !known {
-							followChain = true
-						}
-					}
-				} else if decl.ExportClause.Kind == ast.KindNamedExports {
-					for _, elem := range decl.ExportClause.AsNamedExports().Elements.Nodes {
-						if elem.IsTypeOnly() {
-							continue
-						}
-						checkDirectStub = true
-						if tc != nil {
-							if _, known, lastAlias := isSymbolTypeBased(tc, tc.GetSymbolAtLocation(elem.Name())); !known {
-								followChain = true
-								if enqueueAll(aliasTargetFiles(tc, p, lastAlias)) {
-									return true
-								}
-								break
-							}
-						}
-					}
-				}
-				if !followChain && !checkDirectStub {
-					continue
-				}
-				target := resolveModuleSpecifierTarget(p, cur, decl.ModuleSpecifier)
-				if target == nil {
-					continue
-				}
-				if target.IsContentMapperFailureStub() {
-					return true
-				}
-				if followChain {
-					enqueue(target)
-				}
+		targets, foundStub := runtimeDependencyTargets(tc, p, cur, curSurface == exportSurfaceReexportOnly)
+		if foundStub {
+			return true
+		}
+		for _, target := range targets {
+			if target == nil {
+				continue
+			}
+			if target.IsContentMapperFailureStub() {
+				return true
+			}
+			if _, seen := visited[target]; !seen {
+				visited[target] = struct{}{}
+				queue = append(queue, target)
 			}
 		}
 	}
 	return false
 }
 
-func exportValueExprTargets(tc *checker.Checker, p *program.Program, cur *ast.SourceFile, expr *ast.Node) []*ast.SourceFile {
-	var seen collections.Set[*ast.Symbol]
-	return exportValueExprTargetsSeen(tc, p, cur, expr, &seen)
+// rootExportSurface classifies how sf can forward runtime exports whose members
+// may be hidden by an unavailable content-mapper stub: none, only via direct
+// `export ... from` / `export import ... = require(...)` edges, or via local
+// value scope (`export =`, `export default`, local `export { ... }`, CommonJS
+// exports, or instantiated `export namespace`).
+func rootExportSurface(tc *checker.Checker, sf *ast.SourceFile) exportSurfaceKind {
+	if sf == nil {
+		return exportSurfaceNone
+	}
+	if hasCommonJSExportAssignment(sf) {
+		return exportSurfaceLocalValue
+	}
+	if sf.Statements == nil {
+		return exportSurfaceNone
+	}
+	return statementsExportSurface(tc, sf.Statements.Nodes)
 }
 
-func exportValueExprTargetsSeen(tc *checker.Checker, p *program.Program, cur *ast.SourceFile, expr *ast.Node, seen *collections.Set[*ast.Symbol]) []*ast.SourceFile {
-	expr = ast.SkipParentheses(expr)
-	if expr == nil {
-		return nil
-	}
-	if ast.IsCallExpression(expr) {
-		call := expr.AsCallExpression()
-		if ast.IsIdentifier(call.Expression) && call.Expression.Text() == "require" &&
-			call.Arguments != nil && len(call.Arguments.Nodes) == 1 && ast.IsStringLiteralLike(call.Arguments.Nodes[0]) {
-			if target := resolveModuleSpecifierTarget(p, cur, call.Arguments.Nodes[0]); target != nil {
-				return []*ast.SourceFile{target}
+func statementsExportSurface(tc *checker.Checker, stmts []*ast.Node) exportSurfaceKind {
+	surface := exportSurfaceNone
+	for _, stmt := range stmts {
+		switch stmt.Kind {
+		case ast.KindExportAssignment:
+			if !isKnownPureTypeExpr(tc, stmt.AsExportAssignment().Expression) {
+				return exportSurfaceLocalValue
+			}
+		case ast.KindImportEqualsDeclaration:
+			importDecl := stmt.AsImportEqualsDeclaration()
+			if !ast.HasSyntacticModifier(stmt, ast.ModifierFlagsExport) || importDecl.IsTypeOnly {
+				continue
+			}
+			if tc == nil {
+				if importDecl.ModuleReference != nil && ast.IsExternalModuleReference(importDecl.ModuleReference) {
+					surface = max(surface, exportSurfaceReexportOnly)
+				} else {
+					return exportSurfaceLocalValue
+				}
+				continue
+			}
+			if _, known, _ := isSymbolTypeBased(tc, tc.GetSymbolAtLocation(importDecl.Name())); !known {
+				if importDecl.ModuleReference != nil && ast.IsExternalModuleReference(importDecl.ModuleReference) {
+					surface = max(surface, exportSurfaceReexportOnly)
+				} else {
+					return exportSurfaceLocalValue
+				}
+			}
+		case ast.KindExportDeclaration:
+			decl := stmt.AsExportDeclaration()
+			if decl.IsTypeOnly {
+				continue
+			}
+			if decl.ExportClause == nil {
+				surface = max(surface, exportSurfaceReexportOnly)
+				continue
+			}
+			if decl.ExportClause.Kind == ast.KindNamespaceExport {
+				if tc == nil {
+					surface = max(surface, exportSurfaceReexportOnly)
+					continue
+				}
+				if _, known, _ := isSymbolTypeBased(tc, tc.GetSymbolAtLocation(decl.ExportClause.Name())); !known {
+					surface = max(surface, exportSurfaceReexportOnly)
+				}
+				continue
+			}
+			if decl.ExportClause.Kind == ast.KindNamedExports {
+				for _, elem := range decl.ExportClause.AsNamedExports().Elements.Nodes {
+					if elem.IsTypeOnly() {
+						continue
+					}
+					if tc == nil {
+						if decl.ModuleSpecifier != nil {
+							surface = max(surface, exportSurfaceReexportOnly)
+						} else {
+							return exportSurfaceLocalValue
+						}
+						break
+					}
+					if _, known, _ := isSymbolTypeBased(tc, tc.GetSymbolAtLocation(elem.Name())); !known {
+						if decl.ModuleSpecifier != nil {
+							surface = max(surface, exportSurfaceReexportOnly)
+						} else {
+							return exportSurfaceLocalValue
+						}
+						break
+					}
+				}
+			}
+		case ast.KindModuleDeclaration:
+			if !ast.HasSyntacticModifier(stmt, ast.ModifierFlagsExport) ||
+				ast.GetModuleInstanceState(stmt) == ast.ModuleInstanceStateNonInstantiated {
+				continue
+			}
+			body := stmt.Body()
+			for body != nil && ast.IsModuleDeclaration(body) {
+				body = body.Body()
+			}
+			if body != nil && ast.IsModuleBlock(body) && body.Statements() != nil {
+				if statementsExportSurface(tc, body.Statements()) != exportSurfaceNone {
+					return exportSurfaceLocalValue
+				}
 			}
 		}
-		return nil
 	}
-	if tc == nil {
-		return nil
-	}
-	sym := tc.GetSymbolAtLocation(expr)
-	if sym == nil || tc.IsUnknownSymbol(sym) {
-		// For `export = mid.title` or `export import x = mid.title`, the member
-		// symbol is missing on an unavailable stub; inspect the receiver instead.
-		if ast.IsPropertyAccessExpression(expr) {
-			return exportValueExprTargetsSeen(tc, p, cur, expr.AsPropertyAccessExpression().Expression, seen)
-		}
-		if ast.IsQualifiedName(expr) {
-			return exportValueExprTargetsSeen(tc, p, cur, expr.AsQualifiedName().Left, seen)
-		}
-		return nil
-	}
-	return unresolvedOrModuleSymbolTargetsSeen(tc, p, sym, seen)
+	return surface
 }
 
-func unresolvedOrModuleSymbolTargetsSeen(tc *checker.Checker, p *program.Program, sym *ast.Symbol, seen *collections.Set[*ast.Symbol]) []*ast.SourceFile {
+func hasCommonJSExportAssignment(sf *ast.SourceFile) bool {
+	if sf == nil || sf.CommonJSModuleIndicator == nil || !ast.IsInJSFile(sf.AsNode()) {
+		return false
+	}
+	found := false
+	var visit func(*ast.Node) bool
+	visit = func(n *ast.Node) bool {
+		switch ast.GetAssignmentDeclarationKind(n) {
+		case ast.JSDeclarationKindModuleExports,
+			ast.JSDeclarationKindExportsProperty,
+			ast.JSDeclarationKindObjectDefinePropertyExports:
+			found = true
+			return true
+		}
+		return n.ForEachChild(visit)
+	}
+	sf.AsNode().ForEachChild(visit)
+	return found
+}
+
+// anyRuntimeExportSurface classifies whether a transitive dependency module
+// exports runtime values directly/locally or only via re-export edges.
+func anyRuntimeExportSurface(tc *checker.Checker, sf *ast.SourceFile) exportSurfaceKind {
+	if sf == nil {
+		return exportSurfaceNone
+	}
+	if hasCommonJSExportAssignment(sf) {
+		return exportSurfaceLocalValue
+	}
+	if sf.Statements == nil {
+		return exportSurfaceNone
+	}
+	surface := exportSurfaceNone
+	for _, stmt := range sf.Statements.Nodes {
+		switch stmt.Kind {
+		case ast.KindExportDeclaration:
+			decl := stmt.AsExportDeclaration()
+			if exportDeclarationHasRuntimeEdge(tc, decl) {
+				if decl.ModuleSpecifier != nil {
+					surface = max(surface, exportSurfaceReexportOnly)
+				} else {
+					return exportSurfaceLocalValue
+				}
+			}
+		case ast.KindExportAssignment:
+			if !isKnownPureTypeExpr(tc, stmt.AsExportAssignment().Expression) {
+				return exportSurfaceLocalValue
+			}
+		case ast.KindImportEqualsDeclaration:
+			importDecl := stmt.AsImportEqualsDeclaration()
+			if !ast.HasSyntacticModifier(stmt, ast.ModifierFlagsExport) || importDecl.IsTypeOnly {
+				continue
+			}
+			if tc == nil {
+				if importDecl.ModuleReference != nil && ast.IsExternalModuleReference(importDecl.ModuleReference) {
+					surface = max(surface, exportSurfaceReexportOnly)
+				} else {
+					return exportSurfaceLocalValue
+				}
+				continue
+			}
+			if isType, known, _ := isSymbolTypeBased(tc, tc.GetSymbolAtLocation(importDecl.Name())); !known || !isType {
+				if importDecl.ModuleReference != nil && ast.IsExternalModuleReference(importDecl.ModuleReference) {
+					surface = max(surface, exportSurfaceReexportOnly)
+				} else {
+					return exportSurfaceLocalValue
+				}
+			}
+		case ast.KindModuleDeclaration:
+			if ast.HasSyntacticModifier(stmt, ast.ModifierFlagsExport) &&
+				ast.GetModuleInstanceState(stmt) != ast.ModuleInstanceStateNonInstantiated {
+				return exportSurfaceLocalValue
+			}
+		case ast.KindInterfaceDeclaration, ast.KindTypeAliasDeclaration:
+			continue
+		default:
+			if ast.HasSyntacticModifier(stmt, ast.ModifierFlagsExport) {
+				return exportSurfaceLocalValue
+			}
+		}
+	}
+	return surface
+}
+
+func isKnownPureTypeExpr(tc *checker.Checker, expr *ast.Node) bool {
+	if tc == nil || expr == nil {
+		return false
+	}
+	sym := tc.GetSymbolAtLocation(ast.SkipParentheses(expr))
+	if sym == nil || tc.IsUnknownSymbol(sym) {
+		return false
+	}
+	isType, known, _ := isSymbolTypeBased(tc, sym)
+	return known && isType
+}
+
+func runtimeDependencyTargets(tc *checker.Checker, p *program.Program, cur *ast.SourceFile, reexportOnly bool) ([]*ast.SourceFile, bool) {
+	if cur == nil || p == nil {
+		return nil, false
+	}
+	var targets []*ast.SourceFile
+	for _, spec := range cur.Imports() {
+		if spec == nil || spec.Parent == nil {
+			continue
+		}
+		switch spec.Parent.Kind {
+		case ast.KindImportDeclaration:
+			if reexportOnly || !importClauseHasRuntimeBinding(tc, spec.Parent.AsImportDeclaration().ImportClause) {
+				continue
+			}
+		case ast.KindExportDeclaration:
+			if !exportDeclarationHasRuntimeEdge(tc, spec.Parent.AsExportDeclaration()) {
+				continue
+			}
+		case ast.KindExternalModuleReference:
+			importEq := spec.Parent.Parent
+			if importEq != nil && ast.IsImportEqualsDeclaration(importEq) {
+				decl := importEq.AsImportEqualsDeclaration()
+				if decl.IsTypeOnly {
+					continue
+				}
+				if reexportOnly && !ast.HasSyntacticModifier(importEq, ast.ModifierFlagsExport) {
+					continue
+				}
+				if tc != nil {
+					if isType, known, _ := isSymbolTypeBased(tc, tc.GetSymbolAtLocation(decl.Name())); known && isType {
+						continue
+					}
+				}
+			} else if reexportOnly {
+				continue
+			}
+		case ast.KindCallExpression:
+			if reexportOnly {
+				continue
+			}
+			// Dynamic `import('...')` or JS `require('...')` runtime call.
+		default:
+			// Skip type-space imports such as `import('...').Type`.
+			continue
+		}
+		target, isStub := resolveModuleTargetOrStub(p, cur, spec)
+		if isStub {
+			return nil, true
+		}
+		if target != nil {
+			targets = append(targets, target)
+		}
+	}
+	// SourceFile.Imports omits bare `require('...')` calls in non-JS files.
+	if !reexportOnly && !ast.IsInJSFile(cur.AsNode()) && strings.Contains(cur.Text(), "require") {
+		foundStub := false
+		var visit func(*ast.Node) bool
+		visit = func(n *ast.Node) bool {
+			if ast.IsCallExpression(n) {
+				call := n.AsCallExpression()
+				if ast.IsIdentifier(call.Expression) && call.Expression.Text() == "require" &&
+					call.Arguments != nil && len(call.Arguments.Nodes) == 1 && ast.IsStringLiteralLike(call.Arguments.Nodes[0]) {
+					target, isStub := resolveModuleTargetOrStub(p, cur, call.Arguments.Nodes[0])
+					if isStub {
+						foundStub = true
+						return true
+					}
+					if target != nil {
+						targets = append(targets, target)
+					}
+				}
+			}
+			return n.ForEachChild(visit)
+		}
+		cur.AsNode().ForEachChild(visit)
+		if foundStub {
+			return nil, true
+		}
+	}
+	return targets, false
+}
+
+func importClauseHasRuntimeBinding(tc *checker.Checker, clause *ast.Node) bool {
+	if clause == nil {
+		return false
+	}
+	ic := clause.AsImportClause()
+	if ic.IsTypeOnly() {
+		return false
+	}
+	if ic.Name() != nil {
+		if tc == nil {
+			return true
+		}
+		if isType, known, _ := isSymbolTypeBased(tc, tc.GetSymbolAtLocation(ic.Name())); !known || !isType {
+			return true
+		}
+	}
+	if ic.NamedBindings == nil {
+		return false
+	}
+	if ic.NamedBindings.Kind == ast.KindNamespaceImport {
+		return true
+	}
+	if ic.NamedBindings.Kind == ast.KindNamedImports {
+		for _, elem := range ic.NamedBindings.AsNamedImports().Elements.Nodes {
+			if elem.IsTypeOnly() {
+				continue
+			}
+			if tc == nil {
+				return true
+			}
+			if isType, known, _ := isSymbolTypeBased(tc, tc.GetSymbolAtLocation(elem.Name())); !known || !isType {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func exportDeclarationHasRuntimeEdge(tc *checker.Checker, decl *ast.ExportDeclaration) bool {
+	if decl == nil || decl.IsTypeOnly {
+		return false
+	}
+	if decl.ExportClause == nil || decl.ExportClause.Kind == ast.KindNamespaceExport {
+		return true
+	}
+	if decl.ExportClause.Kind == ast.KindNamedExports {
+		for _, elem := range decl.ExportClause.AsNamedExports().Elements.Nodes {
+			if elem.IsTypeOnly() {
+				continue
+			}
+			if tc == nil {
+				return true
+			}
+			if isType, known, _ := isSymbolTypeBased(tc, tc.GetSymbolAtLocation(elem.Name())); !known || !isType {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func entityNameTargetFilesSeen(tc *checker.Checker, p *program.Program, name *ast.Node, seen *collections.Set[*ast.Symbol]) ([]*ast.SourceFile, bool) {
+	if tc == nil || name == nil {
+		return nil, false
+	}
+	// Step from the full qualified name toward its left prefix, stopping at
+	// the first resolved symbol so intermediate type-only namespaces (e.g.
+	// `export type * as ns`) and namespace re-exports (`N.c`) are preserved.
+	var sym *ast.Symbol
+	cur := name
+	for cur != nil {
+		s := tc.GetSymbolAtLocation(cur)
+		if s != nil && !tc.IsUnknownSymbol(s) {
+			sym = s
+			break
+		}
+		if !ast.IsQualifiedName(cur) {
+			break
+		}
+		cur = cur.AsQualifiedName().Left
+	}
+	if sym == nil && cur != nil && ast.IsIdentifier(cur) {
+		ident := cur.Text()
+		for container := cur; container != nil; container = container.Parent {
+			if locals := container.Locals(); locals != nil {
+				if s := locals.Get(ident); s != nil {
+					sym = s
+					break
+				}
+			}
+		}
+	}
 	var lastAlias *ast.Symbol
 	for sym != nil && !tc.IsUnknownSymbol(sym) {
 		for _, decl := range sym.Declarations() {
 			if ast.IsTypeOnlyImportOrExportDeclaration(decl) {
-				return nil
+				return nil, false
 			}
 		}
 		if sym.Flags()&ast.SymbolFlagsValue != 0 {
 			var targets []*ast.SourceFile
 			for _, decl := range sym.Declarations() {
-				if ast.IsSourceFile(decl) {
-					targets = append(targets, decl.AsSourceFile())
+				if owner := ast.GetSourceFileOfNode(decl); owner != nil {
+					targets = append(targets, owner)
 				}
 			}
-			return targets
+			return targets, false
 		}
-		if sym.Flags()&ast.SymbolFlagsAlias == 0 {
-			return nil
-		}
-		if !seen.AddIfAbsent(sym) {
-			return nil
+		if sym.Flags()&ast.SymbolFlagsAlias == 0 || !seen.AddIfAbsent(sym) {
+			return nil, false
 		}
 		lastAlias = sym
 		sym = tc.GetImmediateAliasedSymbol(sym)
@@ -249,7 +506,7 @@ func unresolvedOrModuleSymbolTargetsSeen(tc *checker.Checker, p *program.Program
 	return aliasTargetFilesSeen(tc, p, lastAlias, seen)
 }
 
-func aliasTargetFiles(tc *checker.Checker, p *program.Program, alias *ast.Symbol) []*ast.SourceFile {
+func aliasTargetFiles(tc *checker.Checker, p *program.Program, alias *ast.Symbol) ([]*ast.SourceFile, bool) {
 	var seen collections.Set[*ast.Symbol]
 	if alias != nil {
 		seen.Add(alias)
@@ -257,25 +514,48 @@ func aliasTargetFiles(tc *checker.Checker, p *program.Program, alias *ast.Symbol
 	return aliasTargetFilesSeen(tc, p, alias, &seen)
 }
 
-func aliasTargetFilesSeen(tc *checker.Checker, p *program.Program, alias *ast.Symbol, seen *collections.Set[*ast.Symbol]) []*ast.SourceFile {
+func aliasTargetFilesSeen(tc *checker.Checker, p *program.Program, alias *ast.Symbol, seen *collections.Set[*ast.Symbol]) ([]*ast.SourceFile, bool) {
 	if alias == nil || p == nil {
-		return nil
+		return nil, false
 	}
 	var targets []*ast.SourceFile
 	for _, decl := range alias.Declarations() {
+		if decl == nil || ast.IsTypeOnlyImportOrExportDeclaration(decl) {
+			continue
+		}
 		if owner, spec := moduleSpecifierOfAliasDecl(decl); owner != nil && spec != nil {
-			if target := resolveModuleSpecifierTarget(p, owner, spec); target != nil {
+			target, isStub := resolveModuleTargetOrStub(p, owner, spec)
+			if isStub {
+				return nil, true
+			}
+			if target != nil {
 				targets = append(targets, target)
 			}
 			continue
 		}
-		if decl != nil && !ast.IsTypeOnlyImportOrExportDeclaration(decl) && ast.IsImportEqualsDeclaration(decl) {
+		if ast.IsImportEqualsDeclaration(decl) {
 			if ref := decl.AsImportEqualsDeclaration().ModuleReference; ref != nil && !ast.IsExternalModuleReference(ref) {
-				targets = append(targets, exportValueExprTargetsSeen(tc, p, ast.GetSourceFileOfNode(decl), ref, seen)...)
+				refTargets, isStub := entityNameTargetFilesSeen(tc, p, ref, seen)
+				if isStub {
+					return nil, true
+				}
+				targets = append(targets, refTargets...)
+			}
+			continue
+		}
+		switch decl.Kind {
+		case ast.KindExportAssignment,
+			ast.KindBinaryExpression,
+			ast.KindVariableDeclaration,
+			ast.KindBindingElement,
+			ast.KindPropertyAssignment,
+			ast.KindShorthandPropertyAssignment:
+			if owner := ast.GetSourceFileOfNode(decl); owner != nil {
+				targets = append(targets, owner)
 			}
 		}
 	}
-	return targets
+	return targets, false
 }
 
 func moduleSpecifierOfAliasDecl(decl *ast.Node) (*ast.SourceFile, *ast.StringLiteralLike) {
@@ -321,26 +601,38 @@ func moduleSpecifierOfAliasDecl(decl *ast.Node) (*ast.SourceFile, *ast.StringLit
 	return ast.GetSourceFileOfNode(decl), spec
 }
 
-func resolveModuleSpecifierTarget(p *program.Program, cur *ast.SourceFile, specifier *ast.StringLiteralLike) *ast.SourceFile {
+func resolveModuleTargetOrStub(p *program.Program, cur *ast.SourceFile, specifier *ast.StringLiteralLike) (*ast.SourceFile, bool) {
 	if p == nil || cur == nil || specifier == nil || !ast.IsStringLiteralLike(specifier) {
-		return nil
+		return nil, false
 	}
 	if resolved := p.GetResolvedModuleFromModuleSpecifier(cur, specifier); resolved != nil && resolved.IsResolved() {
 		if sf := p.GetSourceFileForResolvedModule(resolved.ResolvedFileName.AsString()); sf != nil {
-			return sf
+			return sf, sf.IsContentMapperFailureStub()
+		}
+		if resolved.ResolvedUsingExtraExtensions {
+			return nil, true
 		}
 	}
 	if resolved := p.ResolveModuleName(specifier.Text(), cur.FileName().AsString(), core.ResolutionModeNone); resolved != nil && resolved.IsResolved() {
-		return p.GetSourceFileForResolvedModule(resolved.ResolvedFileName.AsString())
+		if sf := p.GetSourceFileForResolvedModule(resolved.ResolvedFileName.AsString()); sf != nil {
+			return sf, sf.IsContentMapperFailureStub()
+		}
+		if resolved.ResolvedUsingExtraExtensions {
+			return nil, true
+		}
 	}
-	return nil
+	return nil, false
 }
 
 func aliasReachesContentMapperFailureStub(tc *checker.Checker, p *program.Program, alias *ast.Symbol) bool {
 	if alias == nil || p == nil || p.ContentMapperResolutionFor(nil) == nil {
 		return false
 	}
-	for _, target := range aliasTargetFiles(tc, p, alias) {
+	targets, foundStub := aliasTargetFiles(tc, p, alias)
+	if foundStub {
+		return true
+	}
+	for _, target := range targets {
 		if reachesContentMapperFailureStub(tc, p, target) {
 			return true
 		}
@@ -415,7 +707,7 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 					return
 				}
 				if prog.ContentMapperResolutionFor(nil) != nil {
-					if modeTarget := resolveModuleSpecifierTarget(prog, ctx.SourceFile, declaration.ModuleSpecifier); modeTarget != nil && modeTarget != source && reachesContentMapperFailureStub(ctx.TypeChecker, prog, modeTarget) {
+					if modeTarget, isStub := resolveModuleTargetOrStub(prog, ctx.SourceFile, declaration.ModuleSpecifier); isStub || (modeTarget != nil && modeTarget != source && reachesContentMapperFailureStub(ctx.TypeChecker, prog, modeTarget)) {
 						return
 					}
 				}
@@ -513,12 +805,13 @@ func fixSeparateExports(ctx rule.RuleContext, prog *program.Program, node *ast.N
 		typeNames = append(typeNames, specifierText(ctx.SourceFile, specifier))
 	}
 	var valueNames []string
+	preserveUnknown := prog != nil && prog.ContentMapperResolutionFor(nil) != nil
 	// Materialize the remaining specifiers only when an autofix is requested.
 	// Upstream puts inferred types before existing inline type specifiers.
 	for _, specifier := range declaration.ExportClause.AsNamedExports().Elements.Nodes {
 		if specifier.IsTypeOnly() {
 			typeNames = append(typeNames, specifierText(ctx.SourceFile, specifier))
-		} else if isType, known := classifyExportSymbol(ctx.TypeChecker, prog, ctx.TypeChecker.GetSymbolAtLocation(specifier.Name())); known && !isType {
+		} else if isType, known := classifyExportSymbol(ctx.TypeChecker, prog, ctx.TypeChecker.GetSymbolAtLocation(specifier.Name())); (!known && preserveUnknown) || (known && !isType) {
 			valueNames = append(valueNames, specifierText(ctx.SourceFile, specifier))
 		}
 	}
