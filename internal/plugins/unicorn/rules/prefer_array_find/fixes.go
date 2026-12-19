@@ -14,6 +14,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/jsnum"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/unicornutil"
+	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule/typeglobals"
 	"github.com/web-infra-dev/rslint/internal/utils"
@@ -262,56 +263,198 @@ func isSyntacticallySparseArray(ctx rule.RuleContext, receiver *ast.Node) bool {
 		return slices.ContainsFunc(node.Elements(), ast.IsOmittedExpression)
 	case ast.KindCallExpression, ast.KindNewExpression:
 		evaluator := rulectx.For(ctx)
-		callee := utils.SkipAssertionsAndParens(node.Expression())
-		var visited map[*ast.Node]bool
-		for steps := 0; steps < 16 && callee != nil && ast.IsIdentifier(callee); steps++ {
-			if isGlobalArrayConstructor(ctx, callee) {
-				break
-			}
-			init, ok := evaluator.ResolveIdentifierInitializer(callee)
-			if !ok || init == nil {
-				break
-			}
-			if visited == nil {
-				visited = make(map[*ast.Node]bool, 4)
-			}
-			if visited[init] {
-				break
-			}
-			visited[init] = true
-			callee = utils.SkipAssertionsAndParens(init)
-		}
-		if !isGlobalArrayConstructor(ctx, callee) {
+		if !isArrayConstructorInvocation(ctx, evaluator, node) {
 			return false
 		}
-		args := node.Arguments()
-		if len(args) != 1 || ast.IsSpreadElement(args[0]) {
-			return false
-		}
-		value, known := evaluator.EvalValueIfNoSideEffects(args[0])
-		length, numeric := value.(jsnum.Number)
-		return !known || (numeric && length > 0)
+		return arrayConstructorArgsMayBeSparse(evaluator, node.Arguments())
 	}
 	return false
 }
 
-func isGlobalArrayConstructor(ctx rule.RuleContext, node *ast.Node) bool {
+func unwrapExpressionWithTypeArgs(node *ast.Node) *ast.Node {
 	if node == nil {
-		return false
+		return nil
 	}
-	if ast.IsIdentifier(node) {
-		return node.Text() == "Array" && ctx.Globals.Access("Array").IsDeclared() && unicornutil.IsGlobalReference(ctx, node)
-	}
-	if node.Kind == ast.KindPropertyAccessExpression && !ast.IsOptionalChainRoot(node) {
-		prop := node.Name()
-		if prop == nil || !ast.IsIdentifier(prop) || prop.Text() != "Array" {
+	return ast.SkipOuterExpressions(node, ast.OEKParentheses|ast.OEKAssertions|ast.OEKExpressionsWithTypeArguments)
+}
+
+func arrayConstructorArgsMayBeSparse(evaluator *staticeval.StaticStringEvaluator, args []*ast.Node) bool {
+	var singleArg *ast.Node
+	nonSpread := 0
+	hasSpread := false
+	for _, arg := range args {
+		if ast.IsSpreadElement(arg) {
+			hasSpread = true
+			continue
+		}
+		nonSpread++
+		if nonSpread >= 2 {
 			return false
 		}
-		obj := utils.SkipAssertionsAndParens(node.Expression())
-		return obj != nil && ast.IsIdentifier(obj) && obj.Text() == "globalThis" &&
-			ctx.Globals.Access("globalThis").IsDeclared() && unicornutil.IsGlobalReference(ctx, obj)
+		singleArg = arg
+	}
+	if nonSpread == 0 {
+		return hasSpread
+	}
+	value, known := evaluator.EvalValueIfNoSideEffects(singleArg)
+	length, numeric := value.(jsnum.Number)
+	return !known || (numeric && length > 0)
+}
+
+func isArrayConstructorInvocation(ctx rule.RuleContext, evaluator *staticeval.StaticStringEvaluator, node *ast.Node) bool {
+	if chk := ctx.TypeChecker; chk != nil {
+		if prog := program.FromContext(&ctx); prog != nil {
+			if isDefaultLibArrayConstructorSignature(prog, chk.GetResolvedSignature(node)) {
+				return true
+			}
+			if calleeType := chk.GetTypeAtLocation(node.Expression()); calleeType != nil {
+				sigKind := checker.SignatureKindCall
+				if node.Kind == ast.KindNewExpression {
+					sigKind = checker.SignatureKindConstruct
+				}
+				if isTypeDefaultLibArrayConstructor(prog, chk, calleeType, sigKind, 0) {
+					return true
+				}
+				if !typeContainsAnyUnknownOrError(chk.GetNonNullableType(calleeType)) {
+					return false
+				}
+			}
+		}
+	}
+	return isSyntacticGlobalArrayConstructor(ctx, evaluator, node.Expression())
+}
+
+func isDefaultLibArrayConstructorSignature(prog *program.Program, sig *checker.Signature) bool {
+	if prog == nil || sig == nil {
+		return false
+	}
+	decl := sig.Declaration()
+	if decl == nil || (decl.Kind != ast.KindConstructSignature && decl.Kind != ast.KindCallSignature) {
+		return false
+	}
+	parent := decl.Parent
+	if parent == nil || parent.Kind != ast.KindInterfaceDeclaration || parent.Name() == nil || parent.Name().Text() != "ArrayConstructor" {
+		return false
+	}
+	return prog.IsSourceFileDefaultLibrary(ast.GetSourceFileOfNode(decl))
+}
+
+func isTypeDefaultLibArrayConstructor(prog *program.Program, chk *checker.Checker, t *checker.Type, sigKind checker.SignatureKind, depth int) bool {
+	if t == nil || depth >= 8 {
+		return false
+	}
+	for _, part := range utils.UnionTypeParts(chk.GetNonNullableType(t)) {
+		if part == nil || utils.IsTypeAnyType(part) || utils.IsTypeUnknownType(part) || utils.IsIntrinsicErrorType(part) {
+			continue
+		}
+		if utils.IsTypeParameter(part) {
+			if constraint := checker.Checker_getBaseConstraintOfType(chk, part); constraint != nil && constraint != part {
+				if isTypeDefaultLibArrayConstructor(prog, chk, constraint, sigKind, depth+1) {
+					return true
+				}
+			}
+			continue
+		}
+		for _, sig := range checker.Checker_getSignaturesOfType(chk, part, sigKind) {
+			if isDefaultLibArrayConstructorSignature(prog, sig) {
+				return true
+			}
+		}
 	}
 	return false
+}
+
+func typeContainsAnyUnknownOrError(t *checker.Type) bool {
+	if t == nil {
+		return true
+	}
+	for _, part := range utils.UnionTypeParts(t) {
+		if part == nil || utils.IsTypeAnyType(part) || utils.IsTypeUnknownType(part) || utils.IsIntrinsicErrorType(part) {
+			return true
+		}
+	}
+	return false
+}
+
+func isSyntacticGlobalArrayConstructor(ctx rule.RuleContext, evaluator *staticeval.StaticStringEvaluator, expr *ast.Node) bool {
+	isDeclaredGlobal := func(name string) bool {
+		return ctx.Globals.Access(name).IsDeclared()
+	}
+	callee := unwrapExpressionWithTypeArgs(expr)
+	var visited map[*ast.Node]bool
+	for steps := 0; steps < 16 && callee != nil; steps++ {
+		if utils.IsBuiltinGlobalCallee(callee, "Array", isDeclaredGlobal) {
+			return true
+		}
+		if !ast.IsIdentifier(callee) {
+			return false
+		}
+		if isGlobalObjectArrayDestructuring(ctx, evaluator, callee) {
+			return true
+		}
+		init, ok := evaluator.ResolveIdentifierInitializer(callee)
+		if !ok || init == nil {
+			return false
+		}
+		if visited == nil {
+			visited = make(map[*ast.Node]bool, 4)
+		}
+		if visited[init] {
+			return false
+		}
+		visited[init] = true
+		callee = unwrapExpressionWithTypeArgs(init)
+	}
+	return false
+}
+
+func isGlobalObjectArrayDestructuring(ctx rule.RuleContext, evaluator *staticeval.StaticStringEvaluator, ident *ast.Node) bool {
+	if ident == nil || !ast.IsIdentifier(ident) || ctx.Refs == nil {
+		return false
+	}
+	symbol := ctx.Refs.ResolveInFile(ident)
+	if symbol == nil || len(symbol.Declarations()) != 1 {
+		return false
+	}
+	decl := symbol.Declarations()[0]
+	if decl == nil || decl.Kind != ast.KindBindingElement {
+		return false
+	}
+	be := decl.AsBindingElement()
+	if be == nil || be.DotDotDotToken != nil {
+		return false
+	}
+	pattern := decl.Parent
+	if pattern == nil || pattern.Kind != ast.KindObjectBindingPattern {
+		return false
+	}
+	varDecl := pattern.Parent
+	if varDecl == nil || varDecl.Kind != ast.KindVariableDeclaration || !ast.IsVarConst(varDecl) {
+		return false
+	}
+	init := unwrapExpressionWithTypeArgs(varDecl.Initializer())
+	if init == nil || !ast.IsIdentifier(init) {
+		return false
+	}
+	switch init.Text() {
+	case "globalThis", "window", "self", "global":
+		if utils.IsShadowed(init, init.Text()) || !ctx.Globals.Access(init.Text()).IsDeclared() {
+			return false
+		}
+	default:
+		return false
+	}
+	if be.PropertyName == nil {
+		return ast.IsIdentifier(be.Name()) && be.Name().Text() == "Array"
+	}
+	var propName string
+	var ok bool
+	if evaluator != nil {
+		propName, ok = evaluator.EvalPropertyName(be.PropertyName)
+	} else {
+		propName, ok = utils.GetStaticPropertyName(be.PropertyName)
+	}
+	return ok && propName == "Array"
 }
 
 func bindingElementHasGetter(ctx rule.RuleContext, evaluator *staticeval.StaticStringEvaluator, elem *ast.Node) bool {
