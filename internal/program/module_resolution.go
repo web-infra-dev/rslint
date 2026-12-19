@@ -152,7 +152,11 @@ func isRequireCall(node *ast.Node, kinds ast.OuterExpressionKinds) bool {
 // TypeScript did collect was resolved under. It goes through the Program's own
 // resolver, so a specifier several rules ask about is walked once.
 func resolveWithModuleResolver(sourceProgram *Program, sourceFile *ast.SourceFile, specifier string, mode core.ResolutionMode) string {
-	resolved := sourceProgram.source.resolveModuleName(specifier, sourceFile.FileName().AsString(), mode)
+	redirect, _, containingFile := sourceProgram.ResolutionProjectFor(sourceFile)
+	if containingFile == "" {
+		containingFile = sourceFile.FileName().AsString()
+	}
+	resolved := sourceProgram.source.resolveModuleName(specifier, containingFile, mode, redirect)
 	if resolved == nil || !resolved.IsResolved() {
 		return ""
 	}

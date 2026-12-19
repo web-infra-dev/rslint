@@ -8,6 +8,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
+	"github.com/microsoft/TypeScript/tsc/shim/collections"
 	"github.com/microsoft/TypeScript/tsc/shim/compiler"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/module"
@@ -89,7 +90,7 @@ type sourceBackend interface {
 	fileExists(path string) bool
 	modeForUsageLocation(sourceFile ast.HasFileName, location *ast.StringLiteralLike) core.ResolutionMode
 	resolvedModule(sourceFile ast.HasFileName, moduleName string, mode core.ResolutionMode) *module.ResolvedModule
-	resolveModuleName(moduleName string, containingFile string, mode core.ResolutionMode) *module.ResolvedModule
+	resolveModuleName(moduleName string, containingFile string, mode core.ResolutionMode, redirect module.ResolvedProjectReference) *module.ResolvedModule
 	resolutionRedirect(file *ast.SourceFile) (module.ResolvedProjectReference, string)
 	projectReferenceDtsData() *projectReferenceDtsData
 	sourceFileForResolvedModule(fileName string) *ast.SourceFile
@@ -101,6 +102,7 @@ type sourceBackend interface {
 	isSourceFileDefaultLibrary(file *ast.SourceFile) bool
 	isSourceFileFromExternalLibrary(file *ast.SourceFile) bool
 	contentMapperExtensions() []string
+	contentMapperResolution(redirect module.ResolvedProjectReference) *module.ContentMapperResolution
 	packageNamesBySourceFile(getSourceFile func(string) *ast.SourceFile) map[tspath.PathKey][]string
 	sourceFilePackageNames() []PackageNameEntry
 }
@@ -120,10 +122,13 @@ type typeBackend interface {
 }
 
 type compilerBackend struct {
-	raw          *compiler.Program
-	cache        *derivedCache
-	resolverOnce sync.Once
-	resolver     *module.DefaultResolver
+	raw                     *compiler.Program
+	cache                   *derivedCache
+	resolverOnce            sync.Once
+	resolver                *module.DefaultResolver
+	contentMapperRefsOnce   sync.Once
+	contentMapperRefSources *collections.Set[tspath.PathKey]
+	contentMapperRefExts    []string
 }
 
 func tryToRootedPath(rawPath string, cwd tspath.RootedDirectoryPath) (tspath.RootedPath, bool) {
@@ -298,6 +303,17 @@ func (p *Program) ContentMapperExtensions() []string {
 	return p.source.contentMapperExtensions()
 }
 
+// ContentMapperResolutionFor returns the complete content-mapper module
+// resolution configuration (extensions, include-honoring file matcher, and
+// referenced projects' mapped sources) for redirect, or for the root project
+// when redirect is nil. The returned value holds no reference to *compiler.Program.
+func (p *Program) ContentMapperResolutionFor(redirect module.ResolvedProjectReference) *module.ContentMapperResolution {
+	if !p.IsValid() {
+		return nil
+	}
+	return p.source.contentMapperResolution(redirect)
+}
+
 func (p *Program) FS() vfs.FS {
 	if !p.IsValid() {
 		return nil
@@ -364,7 +380,15 @@ func (p *Program) ResolveModuleName(moduleName string, containingFile string, mo
 		return nil
 	}
 	p.noteExternalFSRead()
-	return p.source.resolveModuleName(moduleName, containingFile, mode)
+	var redirect module.ResolvedProjectReference
+	if sf := p.GetSourceFile(containingFile); sf != nil {
+		var resolvedContaining string
+		redirect, _, resolvedContaining = p.ResolutionProjectFor(sf)
+		if resolvedContaining != "" {
+			containingFile = resolvedContaining
+		}
+	}
+	return p.source.resolveModuleName(moduleName, containingFile, mode, redirect)
 }
 
 func (p *Program) GetSourceFileForResolvedModule(fileName string) *ast.SourceFile {
@@ -761,12 +785,12 @@ func (b *compilerBackend) modeForUsageLocation(file ast.HasFileName, location *a
 func (b *compilerBackend) resolvedModule(file ast.HasFileName, name string, mode core.ResolutionMode) *module.ResolvedModule {
 	return b.raw.GetResolvedModule(file, name, mode)
 }
-func (b *compilerBackend) resolveModuleName(name string, containingFile string, mode core.ResolutionMode) *module.ResolvedModule {
+func (b *compilerBackend) resolveModuleName(name string, containingFile string, mode core.ResolutionMode, redirect module.ResolvedProjectReference) *module.ResolvedModule {
 	file, ok := tryToRootedFilePath(containingFile, b.raw.GetCurrentDirectory())
 	if !ok {
 		return nil
 	}
-	resolved, _, _ := b.getResolver().ResolveModuleName(name, file, mode, nil)
+	resolved, _, _ := b.getResolver().ResolveModuleName(name, file, mode, redirect)
 	return resolved
 }
 func (b *compilerBackend) resolutionRedirect(file *ast.SourceFile) (module.ResolvedProjectReference, string) {
@@ -810,6 +834,79 @@ func (b *compilerBackend) isSourceFileFromExternalLibrary(file *ast.SourceFile) 
 }
 func (b *compilerBackend) contentMapperExtensions() []string {
 	return b.raw.CommandLine().ContentMapperExtensions()
+}
+func (b *compilerBackend) contentMapperResolution(redirect module.ResolvedProjectReference) *module.ContentMapperResolution {
+	b.contentMapperRefsOnce.Do(func() {
+		b.contentMapperRefSources, b.contentMapperRefExts = contentMappedProjectReferenceSources(b.raw)
+	})
+	return composeContentMapperResolution(
+		b.raw.CommandLine(),
+		redirect,
+		b.contentMapperRefSources,
+		b.contentMapperRefExts,
+	)
+}
+
+func contentMappedProjectReferenceSources(raw *compiler.Program) (*collections.Set[tspath.PathKey], []string) {
+	if raw == nil {
+		return nil, nil
+	}
+	var sources *collections.Set[tspath.PathKey]
+	var extensions []string
+	raw.RangeResolvedProjectReference(func(_ tspath.PathKey, config *tsoptions.ParsedCommandLine, _ *tsoptions.ParsedCommandLine, _ int) bool {
+		if config == nil {
+			return true
+		}
+		configExtensions := config.ContentMapperExtensions()
+		if len(configExtensions) == 0 {
+			return true
+		}
+		for _, ext := range configExtensions {
+			if !slices.Contains(extensions, ext) {
+				extensions = append(extensions, ext)
+			}
+		}
+		for path, ref := range config.SourceToProjectReference() {
+			if config.GetContentMapperForFileName(ref.Source) != nil {
+				if sources == nil {
+					sources = &collections.Set[tspath.PathKey]{}
+				}
+				sources.Add(path)
+			}
+		}
+		return true
+	})
+	return sources, slices.Clip(extensions)
+}
+
+func composeContentMapperResolution(
+	root *tsoptions.ParsedCommandLine,
+	redirect module.ResolvedProjectReference,
+	projectReferenceSources *collections.Set[tspath.PathKey],
+	projectReferenceExtensions []string,
+) *module.ContentMapperResolution {
+	var res module.ContentMapperResolution
+	if redirect != nil && redirect.CompilerOptions() != nil {
+		res.Extensions = redirect.ContentMapperExtensions()
+		res.FileMatcher = redirect.ContentMapperFileMatcher()
+	} else if root != nil {
+		res.Extensions = root.ContentMapperExtensions()
+		res.FileMatcher = root.ContentMapperFileMatcher()
+	}
+	res.ProjectReferenceSources = projectReferenceSources
+	res.ProjectReferenceExtensions = projectReferenceExtensions
+	if len(res.Extensions) == 0 && len(res.ProjectReferenceExtensions) == 0 && res.ProjectReferenceSources.Len() == 0 {
+		return nil
+	}
+	return &res
+}
+
+func buildContentMapperResolution(raw *compiler.Program, redirect module.ResolvedProjectReference) *module.ContentMapperResolution {
+	if raw == nil {
+		return nil
+	}
+	sources, extensions := contentMappedProjectReferenceSources(raw)
+	return composeContentMapperResolution(raw.CommandLine(), redirect, sources, extensions)
 }
 func (b *compilerBackend) knownSourceFileName(string) string { return "" }
 
@@ -936,7 +1033,11 @@ func (s *parsedBackend) modeForUsageLocation(file ast.HasFileName, location *ast
 	if file == nil {
 		return core.ResolutionModeNone
 	}
-	return compiler.GetModeForUsageLocation(file.FileName(), s.metadataByPath[file.PathKey()], location, s.options)
+	options := s.options
+	if entry, ok := s.redirectsByPath[file.PathKey()]; ok && entry.redirect != nil {
+		options = module.GetCompilerOptionsWithRedirect(s.options, entry.redirect)
+	}
+	return compiler.GetModeForUsageLocation(file.FileName(), s.metadataByPath[file.PathKey()], location, options)
 }
 func (s *parsedBackend) resolvedModule(file ast.HasFileName, name string, mode core.ResolutionMode) *module.ResolvedModule {
 	if file == nil {
@@ -944,15 +1045,18 @@ func (s *parsedBackend) resolvedModule(file ast.HasFileName, name string, mode c
 	}
 	return s.resolvedModules[file.PathKey()][module.ModeAwareCacheKey{Name: name, Mode: mode}]
 }
-func (s *parsedBackend) resolveModuleName(name string, containingFile string, mode core.ResolutionMode) *module.ResolvedModule {
+func (s *parsedBackend) resolveModuleName(name string, containingFile string, mode core.ResolutionMode, redirect module.ResolvedProjectReference) *module.ResolvedModule {
 	file, ok := tryToRootedFilePath(containingFile, s.currentDirectory)
 	if !ok {
 		return nil
 	}
-	resolved, _, _ := s.resolver.ResolveModuleName(name, file, mode, nil)
+	resolved, _, _ := s.resolver.ResolveModuleName(name, file, mode, redirect)
 	return resolved
 }
 func (s *parsedBackend) resolutionRedirect(file *ast.SourceFile) (module.ResolvedProjectReference, string) {
+	if entry, ok := s.redirectsByPath[file.PathKey()]; ok {
+		return entry.redirect, entry.sourcePath
+	}
 	return nil, file.FileName().AsString()
 }
 func (s *parsedBackend) sourceFileForResolvedModule(fileName string) *ast.SourceFile {
@@ -985,7 +1089,33 @@ func (s *parsedBackend) isSourceFileDefaultLibrary(file *ast.SourceFile) bool {
 	return ok
 }
 func (s *parsedBackend) isSourceFileFromExternalLibrary(*ast.SourceFile) bool { return false }
-func (s *parsedBackend) contentMapperExtensions() []string                    { return nil }
+func (s *parsedBackend) contentMapperExtensions() []string {
+	if s.contentMappers == nil {
+		return nil
+	}
+	return s.contentMappers.Extensions
+}
+func (s *parsedBackend) contentMapperResolution(redirect module.ResolvedProjectReference) *module.ContentMapperResolution {
+	var refSources *collections.Set[tspath.PathKey]
+	var refExtensions []string
+	if s.contentMappers != nil {
+		refSources = s.contentMappers.ProjectReferenceSources
+		refExtensions = s.contentMappers.ProjectReferenceExtensions
+	}
+	if redirect != nil && redirect.CompilerOptions() != nil {
+		res := &module.ContentMapperResolution{
+			Extensions:                 redirect.ContentMapperExtensions(),
+			FileMatcher:                redirect.ContentMapperFileMatcher(),
+			ProjectReferenceSources:    refSources,
+			ProjectReferenceExtensions: refExtensions,
+		}
+		if len(res.Extensions) == 0 && len(res.ProjectReferenceExtensions) == 0 && res.ProjectReferenceSources.Len() == 0 {
+			return nil
+		}
+		return res
+	}
+	return s.contentMappers
+}
 func (s *parsedBackend) packageNamesBySourceFile(getSourceFile func(string) *ast.SourceFile) map[tspath.PathKey][]string {
 	return packageNamesFromResolutions(getSourceFile, s.resolvedModules, nil, nil, nil)
 }

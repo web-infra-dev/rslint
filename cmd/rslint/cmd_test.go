@@ -3690,3 +3690,360 @@ func TestCLIFixTypeCheckDiamondNestedExtendsPropagatesLeafDependency(t *testing.
 		})
 	}
 }
+
+func TestCLITypeCheckContentMapperUnavailable(t *testing.T) {
+	writeProject := func(t *testing.T, files map[string]string) string {
+		t.Helper()
+		root := tspath.NormalizePath(t.TempDir())
+		for rel, content := range files {
+			full := filepath.Join(root, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return root
+	}
+	catalog := func(root string) *discovery.ConfigCatalog {
+		return &discovery.ConfigCatalog{
+			Configs: map[string]rslintconfig.RslintConfig{
+				root: {
+					{
+						Files: []string{"**/*.ts"},
+						LanguageOptions: &rslintconfig.LanguageOptions{
+							ParserOptions: &rslintconfig.ParserOptions{
+								Project: rslintconfig.ProjectPaths{"./tsconfig.json"},
+							},
+						},
+					},
+				},
+			},
+			Explicit: true,
+		}
+	}
+
+	parseJSONLines := func(t *testing.T, stdout string) []struct {
+		RuleName string `json:"ruleName"`
+		Message  string `json:"message"`
+		FilePath string `json:"filePath"`
+		Range    struct {
+			Start struct {
+				Line   int `json:"line"`
+				Column int `json:"column"`
+			} `json:"start"`
+			End struct {
+				Line   int `json:"line"`
+				Column int `json:"column"`
+			} `json:"end"`
+		} `json:"range"`
+	} {
+		t.Helper()
+		type row struct {
+			RuleName string `json:"ruleName"`
+			Message  string `json:"message"`
+			FilePath string `json:"filePath"`
+			Range    struct {
+				Start struct {
+					Line   int `json:"line"`
+					Column int `json:"column"`
+				} `json:"start"`
+				End struct {
+					Line   int `json:"line"`
+					Column int `json:"column"`
+				} `json:"end"`
+			} `json:"range"`
+		}
+		var rows []row
+		for _, line := range strings.Split(strings.TrimSpace(stdout), "\n") {
+			if line == "" {
+				continue
+			}
+			var r row
+			if err := json.Unmarshal([]byte(line), &r); err != nil {
+				t.Fatalf("invalid jsonline %q: %v", line, err)
+			}
+			rows = append(rows, r)
+		}
+		out := make([]struct {
+			RuleName string `json:"ruleName"`
+			Message  string `json:"message"`
+			FilePath string `json:"filePath"`
+			Range    struct {
+				Start struct {
+					Line   int `json:"line"`
+					Column int `json:"column"`
+				} `json:"start"`
+				End struct {
+					Line   int `json:"line"`
+					Column int `json:"column"`
+				} `json:"end"`
+			} `json:"range"`
+		}, len(rows))
+		for i, r := range rows {
+			out[i] = r
+		}
+		return out
+	}
+
+	t.Run("side-effect import fails type-check-only and type-check with TS18068", func(t *testing.T) {
+		root := writeProject(t, map[string]string{
+			"node_modules/mapper/package.json": `{"name":"mapper","typescript":{"contentMapper":{"exec":["mapper"]}}}`,
+			"tsconfig.json":                    `{"compilerOptions":{"module":"esnext","moduleResolution":"bundler","noUncheckedSideEffectImports":true,"skipLibCheck":true},"contentMappers":[{"package":"mapper","extensions":[".toml"]}],"include":["app.ts"]}`,
+			"app.ts":                           "import './settings.toml';\n",
+			"settings.toml":                    "name = 'demo'\n",
+		})
+		for _, typeCheckOnly := range []bool{true, false} {
+			for _, format := range []string{"default", "jsonline"} {
+				code, stdout, stderr := runLintCommandForTest(t, root, lintArgs{
+					ConfigCatalog: catalog(root),
+					TypeCheck:     true,
+					TypeCheckOnly: typeCheckOnly,
+					Format:        format,
+					NoColor:       true,
+					Positional:    []string{"app.ts"},
+				})
+				if stderr != "" {
+					t.Fatalf("typeCheckOnly=%v format=%s: unexpected stderr=%q", typeCheckOnly, format, stderr)
+				}
+				if code != 1 {
+					t.Fatalf("typeCheckOnly=%v format=%s: expected exit 1, got %d stdout=%q", typeCheckOnly, format, code, stdout)
+				}
+				if format == "jsonline" {
+					rows := parseJSONLines(t, stdout)
+					if len(rows) != 1 || rows[0].RuleName != "TypeScript(TS18068)" || rows[0].FilePath != "tsconfig.json" || rows[0].Range.End.Column <= rows[0].Range.Start.Column {
+						t.Fatalf("typeCheckOnly=%v: unexpected jsonline rows: %+v", typeCheckOnly, rows)
+					}
+				} else if !strings.Contains(stdout, "TS18068") || !strings.Contains(stdout, "tsconfig.json") {
+					t.Fatalf("typeCheckOnly=%v format=default: missing TS18068 on tsconfig.json: %q", typeCheckOnly, stdout)
+				}
+			}
+		}
+	})
+
+	t.Run("extends-inherited contentMappers fails type-check-only with anchored TS18068", func(t *testing.T) {
+		root := writeProject(t, map[string]string{
+			"node_modules/mapper/package.json": `{"name":"mapper","typescript":{"contentMapper":{"exec":["mapper"]}}}`,
+			"tsconfig.base.json":               `{"contentMappers":[{"package":"mapper","extensions":[".toml"]}]}`,
+			"tsconfig.json":                    `{"extends":"./tsconfig.base.json","compilerOptions":{"module":"esnext","moduleResolution":"bundler","noUncheckedSideEffectImports":true,"skipLibCheck":true},"include":["app.ts"]}`,
+			"app.ts":                           "import './settings.toml';\n",
+			"settings.toml":                    "name = 'demo'\n",
+		})
+		for _, format := range []string{"default", "jsonline"} {
+			code, stdout, stderr := runLintCommandForTest(t, root, lintArgs{
+				ConfigCatalog: catalog(root),
+				TypeCheck:     true,
+				TypeCheckOnly: true,
+				Format:        format,
+				NoColor:       true,
+				Positional:    []string{"app.ts"},
+			})
+			if stderr != "" {
+				t.Fatalf("format=%s: unexpected stderr=%q", format, stderr)
+			}
+			if code != 1 {
+				t.Fatalf("format=%s: expected exit 1, got %d stdout=%q", format, code, stdout)
+			}
+			if format == "jsonline" {
+				rows := parseJSONLines(t, stdout)
+				if len(rows) != 1 || rows[0].RuleName != "TypeScript(TS18068)" || rows[0].FilePath != "tsconfig.json" ||
+					rows[0].Range.Start.Line != 1 || rows[0].Range.Start.Column != 1 || rows[0].Range.End.Line != 1 || rows[0].Range.End.Column != 1 {
+					t.Fatalf("unexpected extends jsonline rows: %+v", rows)
+				}
+			} else if !strings.Contains(stdout, "TS18068") || !strings.Contains(stdout, "tsconfig.json") {
+				t.Fatalf("format=default: missing anchored TS18068 on tsconfig.json: %q", stdout)
+			}
+		}
+	})
+
+	t.Run("declared contentMappers with no loaded mapped file succeeds", func(t *testing.T) {
+		root := writeProject(t, map[string]string{
+			"node_modules/mapper/package.json": `{"name":"mapper","typescript":{"contentMapper":{"exec":["mapper"]}}}`,
+			"tsconfig.json":                    `{"compilerOptions":{"module":"esnext","moduleResolution":"bundler","noUncheckedSideEffectImports":true,"skipLibCheck":true},"contentMappers":[{"package":"mapper","extensions":[".toml"]}],"include":["app.ts"]}`,
+			"app.ts":                           "export const ok = 1;\n",
+		})
+		code, stdout, stderr := runLintCommandForTest(t, root, lintArgs{
+			ConfigCatalog: catalog(root),
+			TypeCheck:     true,
+			TypeCheckOnly: true,
+			Format:        "jsonline",
+			NoColor:       true,
+			Positional:    []string{"app.ts"},
+		})
+		if code != 0 || stdout != "" || stderr != "" {
+			t.Fatalf("expected exit 0 with empty stdout/stderr, got code=%d stdout=%q stderr=%q", code, stdout, stderr)
+		}
+	})
+}
+
+func TestCLIScopedContentMapperNoUnresolved(t *testing.T) {
+	writeProject := func(t *testing.T, appSource string) string {
+		t.Helper()
+		root := tspath.NormalizePath(t.TempDir())
+		files := map[string]string{
+			"node_modules/mapper/package.json": `{"name":"mapper","typescript":{"contentMapper":{"exec":["mapper"]}}}`,
+			"tsconfig.json": `{
+				"compilerOptions": {
+					"noLib": true,
+					"module": "esnext",
+					"moduleResolution": "bundler",
+					"moduleSuffixes": [".native", ""],
+					"paths": {
+						"#config/*": ["./config/*"],
+						"#assets/*": ["./assets/*"]
+					}
+				},
+				"contentMappers": [{
+					"package": "mapper",
+					"extensions": [".toml"],
+					"include": ["config/**/*.toml"]
+				}],
+				"include": ["app.ts"]
+			}`,
+			"app.ts":                  appSource,
+			"config/site.native.toml": "title = 'allowed'\n",
+			"assets/site.native.toml": "title = 'excluded'\n",
+		}
+		for rel, content := range files {
+			full := filepath.Join(root, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return root
+	}
+	catalog := func(root string) *discovery.ConfigCatalog {
+		return &discovery.ConfigCatalog{
+			Configs: map[string]rslintconfig.RslintConfig{
+				root: {
+					{
+						Files:   []string{"**/*.ts"},
+						Plugins: []string{"import"},
+						Rules:   rslintconfig.Rules{"import/no-unresolved": "error"},
+						LanguageOptions: &rslintconfig.LanguageOptions{
+							ParserOptions: &rslintconfig.ParserOptions{
+								Project: rslintconfig.ProjectPaths{"./tsconfig.json"},
+							},
+						},
+					},
+				},
+			},
+			Explicit: true,
+		}
+	}
+
+	allowedRoot := writeProject(t, "import '#config/site.toml';\n")
+	code, stdout, stderr := runLintCommandForTest(t, allowedRoot, lintArgs{
+		ConfigCatalog: catalog(allowedRoot),
+		Format:        "jsonline",
+		NoColor:       true,
+		Positional:    []string{"app.ts"},
+	})
+	if code != 0 || stdout != "" || stderr != "" {
+		t.Fatalf("allowed scoped import failed: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+
+	excludedRoot := writeProject(t, "import '#assets/site.toml';\n")
+	code, stdout, stderr = runLintCommandForTest(t, excludedRoot, lintArgs{
+		ConfigCatalog: catalog(excludedRoot),
+		Format:        "jsonline",
+		NoColor:       true,
+		Positional:    []string{"app.ts"},
+	})
+	if code != 1 || stderr != "" {
+		t.Fatalf("excluded scoped import: code=%d stderr=%q stdout=%q", code, stderr, stdout)
+	}
+	var diag struct {
+		RuleName string `json:"ruleName"`
+		Message  string `json:"message"`
+		FilePath string `json:"filePath"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(stdout)), &diag); err != nil {
+		t.Fatalf("invalid jsonline %q: %v", stdout, err)
+	}
+	if diag.RuleName != "import/no-unresolved" || diag.FilePath != "app.ts" || !strings.Contains(diag.Message, "#assets/site.toml") {
+		t.Fatalf("unexpected diagnostic: %+v", diag)
+	}
+
+	t.Run("conditional #imports through symlink do not bypass include scope", func(t *testing.T) {
+		rawRoot := t.TempDir()
+		if resolved, err := filepath.EvalSymlinks(rawRoot); err == nil {
+			rawRoot = resolved
+		}
+		condRoot := tspath.NormalizePath(rawRoot)
+		condFiles := map[string]string{
+			"node_modules/mapper/package.json": `{"name":"mapper","typescript":{"contentMapper":{"exec":["mapper"]}}}`,
+			"tsconfig.json": `{
+				"compilerOptions": {
+					"noLib": true,
+					"module": "esnext",
+					"moduleResolution": "bundler",
+					"moduleSuffixes": [".native", ""],
+					"customConditions": ["dev"]
+				},
+				"contentMappers": [{
+					"package": "mapper",
+					"extensions": [".toml"],
+					"include": ["packages/**/*.toml"]
+				}],
+				"files": ["src/linked/app.ts"]
+			}`,
+			"packages/pkg/package.json": `{
+				"name": "pkg",
+				"imports": {
+					"#plain": "./assets/site.toml",
+					"#cond": { "dev": "./assets/site.toml" },
+					"#ver": { "types@>=5": "./assets/site.toml" }
+				}
+			}`,
+			"packages/pkg/assets/site.native.toml": "title = 'excluded-via-symlink'\n",
+			"packages/pkg/app.ts":                  "import '#plain';\nimport '#cond';\nimport '#ver';\n",
+		}
+		for rel, content := range condFiles {
+			full := filepath.Join(condRoot, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		srcDir := filepath.Join(condRoot, "src")
+		if err := os.MkdirAll(srcDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(condRoot, "packages", "pkg"), filepath.Join(srcDir, "linked")); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		code, stdout, stderr := runLintCommandForTest(t, condRoot, lintArgs{
+			ConfigCatalog: catalog(condRoot),
+			Format:        "jsonline",
+			NoColor:       true,
+			AllowFiles:    []string{tspath.ResolvePath(condRoot, "src/linked/app.ts")},
+		})
+		if code != 1 || stderr != "" {
+			t.Fatalf("conditional symlink imports: code=%d stderr=%q stdout=%q", code, stderr, stdout)
+		}
+		lines := strings.Split(strings.TrimSpace(stdout), "\n")
+		if len(lines) != 3 {
+			t.Fatalf("expected 3 unresolved diagnostics (#plain, #cond, #ver), got %d: %q", len(lines), stdout)
+		}
+		for i, wantSpec := range []string{"#plain", "#cond", "#ver"} {
+			var row struct {
+				RuleName string `json:"ruleName"`
+				Message  string `json:"message"`
+				FilePath string `json:"filePath"`
+			}
+			if err := json.Unmarshal([]byte(lines[i]), &row); err != nil {
+				t.Fatalf("invalid jsonline[%d] %q: %v", i, lines[i], err)
+			}
+			if row.RuleName != "import/no-unresolved" || row.FilePath != "src/linked/app.ts" || !strings.Contains(row.Message, wantSpec) {
+				t.Fatalf("unexpected diagnostic[%d]: %+v (want %q)", i, row, wantSpec)
+			}
+		}
+	})
+}

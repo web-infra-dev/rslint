@@ -64,6 +64,8 @@ type ExtendedConfigCacheEntry = tsoptions.ExtendedConfigCacheEntry
 func ForEachCompilerOptionAffectingBuildInfo(options *core.CompilerOptions, fn func(option *tsoptions.CommandLineOption, value any))
 //go:linkname GetCallbackForFindingPropertyAssignmentByValue github.com/microsoft/TypeScript/tsc/internal/tsoptions.GetCallbackForFindingPropertyAssignmentByValue
 func GetCallbackForFindingPropertyAssignmentByValue(value string) func(property *ast.PropertyAssignment) *ast.Node
+//go:linkname GetContentMapperDiagnosticLocation github.com/microsoft/TypeScript/tsc/internal/tsoptions.GetContentMapperDiagnosticLocation
+func GetContentMapperDiagnosticLocation(config *tsoptions.ParsedCommandLine, mapper *contentmapper.Mapper) (*ast.SourceFile, core.TextRange)
 //go:linkname GetContentMapperOptionDiagnosticLocation github.com/microsoft/TypeScript/tsc/internal/tsoptions.GetContentMapperOptionDiagnosticLocation
 func GetContentMapperOptionDiagnosticLocation(config *tsoptions.ParsedCommandLine, mapper *contentmapper.Mapper, path []contentmapper.OptionPathSegment) (*ast.SourceFile, core.TextRange)
 //go:linkname GetDefaultLibFileName github.com/microsoft/TypeScript/tsc/internal/tsoptions.GetDefaultLibFileName

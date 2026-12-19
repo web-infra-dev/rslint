@@ -40,10 +40,10 @@ type Location = struct {
 	End   int32 `json:"end"`
 }
 type Diagnostics = struct {
-	Message  string   `json:"message"`
-	Category int32    `json:"category"`
-	File     int32    `json:"file"`
-	Loc      Location `json:"loc"`
+	Message  string    `json:"message"`
+	Category int32     `json:"category"`
+	File     *int32    `json:"file"`
+	Loc      *Location `json:"loc"`
 }
 
 func CreateProgram(config string) (*compiler.Program, error) {
@@ -70,25 +70,33 @@ func main() {
 	os.Exit(runMain())
 }
 
-func getDiagnostics(diagnostics []*ast.Diagnostic, fileMap *map[string]int32) []Diagnostics {
+func getDiagnostics(diagnostics []*ast.Diagnostic, fileMap map[string]int32) []Diagnostics {
 	diags := []Diagnostics{}
 	for _, diag := range diagnostics {
-		// Match the UTF-16 positions used by encoded AST nodes and semantic data.
-		positionMap := diag.File().GetPositionMap()
-		diags = append(diags, Diagnostics{
+		d := Diagnostics{
 			Message:  diag.String(),
 			Category: int32(diag.Category()),
-			File:     (*fileMap)[diag.File().FileName().AsString()],
-			Loc: Location{
-				Start: int32(positionMap.UTF8ToUTF16(diag.Pos())),
-				End:   int32(positionMap.UTF8ToUTF16(diag.End())),
-			},
-		})
+		}
+		if file := diag.File(); file != nil {
+			if fileID, ok := fileMap[file.FileName().AsString()]; ok {
+				d.File = &fileID
+				if diag.Pos() >= 0 && diag.End() >= 0 {
+					// Match the UTF-16 positions used by encoded AST nodes and semantic data.
+					positionMap := file.GetPositionMap()
+					loc := Location{
+						Start: int32(positionMap.UTF8ToUTF16(diag.Pos())),
+						End:   int32(positionMap.UTF8ToUTF16(diag.End())),
+					}
+					d.Loc = &loc
+				}
+			}
+		}
+		diags = append(diags, d)
 	}
 	return diags
 }
 
-func printDiagnostics(diagnostics []Diagnostics, fileMap map[string]int32) {
+func printDiagnostics(diagnostics []*ast.Diagnostic) {
 	if len(diagnostics) == 0 {
 		log.Println("✓ No diagnostics found.")
 		return
@@ -97,7 +105,7 @@ func printDiagnostics(diagnostics []Diagnostics, fileMap map[string]int32) {
 	// Count by category
 	var warnings, errors, suggestions, messages int
 	for _, diag := range diagnostics {
-		switch diag.Category {
+		switch int32(diag.Category()) {
 		case 0:
 			warnings++
 		case 1:
@@ -114,16 +122,8 @@ func printDiagnostics(diagnostics []Diagnostics, fileMap map[string]int32) {
 	log.Println(strings.Repeat("─", 80))
 
 	for i, diag := range diagnostics {
-		fileName := ""
-		for file, id := range fileMap {
-			if id == diag.File {
-				fileName = file
-				break
-			}
-		}
-
 		var category, icon string
-		switch diag.Category {
+		switch int32(diag.Category()) {
 		case 0:
 			category = "Warning"
 			icon = "⚠"
@@ -142,8 +142,17 @@ func printDiagnostics(diagnostics []Diagnostics, fileMap map[string]int32) {
 		}
 
 		log.Printf("\n %s %s\n", icon, category)
-		log.Printf("   %s\n", diag.Message)
-		log.Printf("   → %s:%d-%d\n", fileName, diag.Loc.Start, diag.Loc.End)
+		log.Printf("   %s\n", diag.String())
+		if file := diag.File(); file != nil {
+			if diag.Pos() >= 0 && diag.End() >= 0 {
+				positionMap := file.GetPositionMap()
+				start := positionMap.UTF8ToUTF16(diag.Pos())
+				end := positionMap.UTF8ToUTF16(diag.End())
+				log.Printf("   → %s:%d-%d\n", file.FileName().AsString(), start, end)
+			} else {
+				log.Printf("   → %s\n", file.FileName().AsString())
+			}
+		}
 
 		if i < len(diagnostics)-1 {
 			log.Println(strings.Repeat("─", 80))
@@ -279,12 +288,12 @@ func runProject(args []string, stdout, stderr io.Writer) int {
 		}
 		checkResult.ModuleExports = append(checkResult.ModuleExports, exports)
 	}
-	checkResult.Diagnostics = getDiagnostics(diagnostics, &fileMap)
+	checkResult.Diagnostics = getDiagnostics(diagnostics, fileMap)
 
 	if !apiMode {
 		// Print diagnostics in human-readable format
-		printDiagnostics(checkResult.Diagnostics, fileMap)
-		if len(checkResult.Diagnostics) > 0 {
+		printDiagnostics(diagnostics)
+		if len(diagnostics) > 0 {
 			return 1
 		}
 		return 0

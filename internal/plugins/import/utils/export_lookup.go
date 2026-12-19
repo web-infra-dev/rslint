@@ -277,6 +277,9 @@ func resolveExportLinkForLookup(sourceProgram *program.Program, origin *ast.Sour
 	if path != "" && settings.IsIgnoredPath(path) || sourceFile != nil && settings.IsIgnoredPath(sourceFile.FileName().AsString()) {
 		return exportLink{}
 	}
+	if sourceFile != nil && sourceFile.IsContentMapperFailureStub() {
+		return exportLink{UnavailableContentMapper: true}
+	}
 	return exportLink{
 		Target: sourceFile, Path: path, Resolved: true, View: view,
 		NodeDefault: sourceFile != nil && hasNodeDefault(sourceProgram, origin, source, sourceFile),

@@ -4,8 +4,8 @@ github.com/klauspost/compress v1.20.5 h1:rJj5VjH4xQxbnLphg6eqUcDxRFCw1jpMdDY9qXl
 github.com/klauspost/compress v1.20.5/go.mod h1:LUdAzn7YLVvxLpc7y3V1m40wESHTgc1422pwwBSKYuI=
 github.com/klauspost/cpuid/v2 v2.2.10 h1:tBs3QSyvjDyFTq3uoc/9xFpCuOsJQFNPiAhYdw2skhE=
 github.com/klauspost/cpuid/v2 v2.2.10/go.mod h1:hqwkgyIinND0mEev00jJYCxPNVRVXFQeu1XKlok6oO0=
-github.com/microsoft/TypeScript/tsc v0.0.0-20261203234819-752806420946 h1:6FqLFB+3YJkY6nt+jNVvyvdAwI37586FFypwAmYqQfY=
-github.com/microsoft/TypeScript/tsc v0.0.0-20261203234819-752806420946/go.mod h1:hW3RlGP1ivsxVZQmpU6AIw8Mt3vT2nveCgRI2pGznMk=
+github.com/microsoft/TypeScript/tsc v0.0.0-20261217180605-715a8bf8d11b h1:JGjlWvVYa5UpBw82VU3QoTZ0jUZoODPbN/6xOrlmH1M=
+github.com/microsoft/TypeScript/tsc v0.0.0-20261217180605-715a8bf8d11b/go.mod h1:hW3RlGP1ivsxVZQmpU6AIw8Mt3vT2nveCgRI2pGznMk=
 github.com/zeebo/xxh3 v1.1.0 h1:s7DLGDK45Dyfg7++yxI0khrfwq9661w9EN78eP/UZVs=
 github.com/zeebo/xxh3 v1.1.0/go.mod h1:IisAie1LELR4xhVinxWS5+zf1lA4p0MW4T+w+W07F5s=
 golang.org/x/sync v0.25.0 h1:dJnifr0nMV8/SBnBvdo4eSGGnrc3O4FFx6IqvtLcmRs=

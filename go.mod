@@ -96,7 +96,7 @@ require (
 	github.com/mackerelio/go-osstat v0.2.8 // indirect
 	github.com/mattn/go-colorable v0.1.14 // indirect
 	github.com/mattn/go-isatty v0.0.20 // indirect
-	github.com/microsoft/TypeScript/tsc v0.0.0-20261203234819-752806420946 // indirect
+	github.com/microsoft/TypeScript/tsc v0.0.0-20261217180605-715a8bf8d11b // indirect
 	github.com/x448/float16 v0.8.4 // indirect
 	golang.org/x/mod v0.43.0 // indirect
 )

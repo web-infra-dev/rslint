@@ -31,13 +31,14 @@ type ExportMeta struct {
 // nothing here that writes is exported — only the builder in this package, which
 // owns a map until it publishes it, may fill one in.
 type ExportMap struct {
-	exports         map[string]*ExportMeta
-	names           []string
-	hasUnknown      bool
-	reexports       map[string]string
-	implicitDefault bool
-	docFile         *ast.SourceFile
-	defaultDoc      *exportDocSource
+	exports                     map[string]*ExportMeta
+	names                       []string
+	hasUnknown                  bool
+	hasUnavailableContentMapper bool
+	reexports                   map[string]string
+	implicitDefault             bool
+	docFile                     *ast.SourceFile
+	defaultDoc                  *exportDocSource
 }
 
 func newExportMap() *ExportMap {
@@ -81,6 +82,12 @@ func (m *ExportMap) HasDefault() bool {
 	}
 	meta := m.Get(defaultExportName)
 	return m.implicitDefault || (meta != nil && !meta.unresolved)
+}
+
+// HasUnavailableContentMapper reports whether a star re-export in this module's
+// closure reached a content-mapper failure stub whose exports are unavailable.
+func (m *ExportMap) HasUnavailableContentMapper() bool {
+	return m != nil && m.hasUnavailableContentMapper
 }
 
 // ReexportSource returns the resolved file of an explicit `export { … } from`.
@@ -157,6 +164,9 @@ func (m *ExportMap) mergeFrom(other *ExportMap, includeDefault bool) {
 	}
 	if other.hasUnknown {
 		m.addUnknown()
+	}
+	if other.hasUnavailableContentMapper {
+		m.hasUnavailableContentMapper = true
 	}
 }
 
@@ -327,6 +337,9 @@ func (builder *exportBuilder) applyStep(exports *ExportMap, local *localExports,
 	case exportStepStar:
 		if !step.Link.Resolved {
 			exports.addUnknown()
+			if step.Link.UnavailableContentMapper {
+				exports.hasUnavailableContentMapper = true
+			}
 			return
 		}
 		exports.mergeFrom(builder.exportMapForLink(step.Link), false)

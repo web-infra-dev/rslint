@@ -86,17 +86,24 @@ func SourceOnlyCompilerOptions() *core.CompilerOptions {
 	}
 }
 
+type parsedRedirect struct {
+	redirect   module.ResolvedProjectReference
+	sourcePath string
+}
+
 type parsedBackend struct {
 	host                       compiler.CompilerHost
 	fs                         vfs.FS
 	currentDirectory           tspath.RootedDirectoryPath
 	options                    *core.CompilerOptions
+	contentMappers             *module.ContentMapperResolution
 	resolver                   *module.DefaultResolver
 	files                      []*ast.SourceFile
 	metadataByPath             map[tspath.PathKey]ast.SourceFileMetaData
 	sourcesByPath              map[tspath.PathKey]*ast.SourceFile
 	knownRootPaths             map[tspath.PathKey]string
 	defaultLibPaths            map[tspath.PathKey]struct{}
+	redirectsByPath            map[tspath.PathKey]parsedRedirect
 	resolvedModules            map[tspath.PathKey]module.ModeAwareCache[*module.ResolvedModule]
 	syntacticDiagnosticsByPath map[tspath.PathKey][]*ast.Diagnostic
 }
@@ -153,7 +160,7 @@ func NewFromRoots(opts RootOptions) (*Program, error) {
 			return
 		}
 		syntacticDiagnostics := backend.computeSyntacticDiagnostics(file)
-		resolvedModules := backend.resolveImports(file, metadata)
+		resolvedModules := backend.resolveImports(file, metadata, nil, "")
 		binder.BindSourceFile(file)
 		results[index] = parsedResult{
 			file:                 file,
@@ -269,14 +276,17 @@ func NewFromBoundSources(
 	}
 	currentDirectory := typeScript.GetCurrentDirectory()
 
+	contentMappers := buildContentMapperResolution(typeScript, nil)
 	backend := &parsedBackend{
 		host:             host,
 		fs:               fs,
 		currentDirectory: currentDirectory,
 		options:          options,
+		contentMappers:   contentMappers,
 		resolver: module.NewResolver(module.ResolverOptions{
 			Host:            &parsedResolutionHost{fs: fs, currentDirectory: currentDirectory},
 			CompilerOptions: options,
+			ContentMappers:  contentMappers,
 		}),
 		metadataByPath:  make(map[tspath.PathKey]ast.SourceFileMetaData, len(files)),
 		sourcesByPath:   make(map[tspath.PathKey]*ast.SourceFile, len(files)),
@@ -299,11 +309,25 @@ func NewFromBoundSources(
 			}
 			backend.defaultLibPaths[file.PathKey()] = struct{}{}
 		}
+		var redirect module.ResolvedProjectReference
+		if r := typeScript.GetRedirectForResolution(file); r != nil {
+			redirect = r
+		}
+		sourcePath := typeScript.GetSourceOfProjectReferenceIfOutputIncluded(file).AsString()
+		if redirect != nil || (sourcePath != "" && sourcePath != file.FileName().AsString()) {
+			if backend.redirectsByPath == nil {
+				backend.redirectsByPath = make(map[tspath.PathKey]parsedRedirect)
+			}
+			backend.redirectsByPath[file.PathKey()] = parsedRedirect{
+				redirect:   redirect,
+				sourcePath: sourcePath,
+			}
+		}
 		metadata := backend.sourceFileMetaData(file.FileName())
 		backend.install(
 			file,
 			metadata,
-			backend.resolveImports(file, metadata),
+			backend.resolveImports(file, metadata, redirect, sourcePath),
 			backend.computeSyntacticDiagnostics(file),
 		)
 	}
@@ -377,6 +401,8 @@ func (p *parsedBackend) parse(fileName tspath.RootedFilePath) (*ast.SourceFile, 
 func (p *parsedBackend) resolveImports(
 	file *ast.SourceFile,
 	metadata ast.SourceFileMetaData,
+	redirect module.ResolvedProjectReference,
+	sourcePath string,
 ) module.ModeAwareCache[*module.ResolvedModule] {
 	moduleNames := append([]*ast.Node(nil), file.Imports()...)
 	for _, augmentation := range file.ModuleAugmentations {
@@ -388,14 +414,21 @@ func (p *parsedBackend) resolveImports(
 		return nil
 	}
 
+	options := module.GetCompilerOptionsWithRedirect(p.options, redirect)
+	containingFile := file.FileName()
+	if sourcePath != "" {
+		if rooted, ok := tryToRootedFilePath(sourcePath, p.currentDirectory); ok {
+			containingFile = rooted
+		}
+	}
 	resolutions := make(module.ModeAwareCache[*module.ResolvedModule], len(moduleNames))
 	for _, moduleName := range moduleNames {
 		name := moduleName.Text()
 		if name == "" {
 			continue
 		}
-		mode := compiler.GetModeForUsageLocation(file.FileName(), metadata, moduleName, p.options)
-		resolved, _, _ := p.resolver.ResolveModuleName(name, file.FileName(), mode, nil)
+		mode := compiler.GetModeForUsageLocation(file.FileName(), metadata, moduleName, options)
+		resolved, _, _ := p.resolver.ResolveModuleName(name, containingFile, mode, redirect)
 		resolutions[module.ModeAwareCacheKey{Name: name, Mode: mode}] = resolved
 	}
 	return resolutions

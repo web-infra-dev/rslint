@@ -14,6 +14,7 @@ import _ "unsafe"
 
 //go:linkname ComparePatternKeys github.com/microsoft/TypeScript/tsc/internal/module.ComparePatternKeys
 func ComparePatternKeys(a string, b string) int
+type ContentMapperResolution = module.ContentMapperResolution
 type DefaultResolver = module.DefaultResolver
 type DiagAndArgs = module.DiagAndArgs
 type Ending = module.Ending

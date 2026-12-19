@@ -24,8 +24,8 @@ github.com/mattn/go-colorable v0.1.14 h1:9A9LHSqF/7dyVVX6g0U9cwm9pG3kP9gSzcuIPHP
 github.com/mattn/go-colorable v0.1.14/go.mod h1:6LmQG8QLFO4G5z1gPvYEzlUgJ2wF+stgPZH1UqBm1s8=
 github.com/mattn/go-isatty v0.0.20 h1:xfD0iDuEKnDkl03q4limB+vH+GxLEtL/jb4xVJSWWEY=
 github.com/mattn/go-isatty v0.0.20/go.mod h1:W+V8PltTTMOvKvAeJH7IuucS94S2C6jfK/D7dTCTo3Y=
-github.com/microsoft/TypeScript/tsc v0.0.0-20261203234819-752806420946 h1:6FqLFB+3YJkY6nt+jNVvyvdAwI37586FFypwAmYqQfY=
-github.com/microsoft/TypeScript/tsc v0.0.0-20261203234819-752806420946/go.mod h1:hW3RlGP1ivsxVZQmpU6AIw8Mt3vT2nveCgRI2pGznMk=
+github.com/microsoft/TypeScript/tsc v0.0.0-20261217180605-715a8bf8d11b h1:JGjlWvVYa5UpBw82VU3QoTZ0jUZoODPbN/6xOrlmH1M=
+github.com/microsoft/TypeScript/tsc v0.0.0-20261217180605-715a8bf8d11b/go.mod h1:hW3RlGP1ivsxVZQmpU6AIw8Mt3vT2nveCgRI2pGznMk=
 github.com/peter-evans/patience v0.3.0 h1:rX0JdJeepqdQl1Sk9c9uvorjYYzL2TfgLX1adqYm9cA=
 github.com/peter-evans/patience v0.3.0/go.mod h1:Kmxu5sY1NmBLFSStvXjX1wS9mIv7wMcP/ubucyMOAu0=
 github.com/rivo/uniseg v0.4.7 h1:WUdvkW8uEhrYfLC4ZzdpI2ztxP1I582+49Oc5Mq64VQ=

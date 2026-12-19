@@ -20,6 +20,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
+	"github.com/web-infra-dev/rslint/internal/utils/moduleresolver"
 	"github.com/web-infra-dev/rslint/internal/utils/modules"
 	"github.com/web-infra-dev/rslint/internal/utils/packagejson"
 )
@@ -2163,7 +2164,590 @@ func TestResolveTypeScript(t *testing.T) {
 			}
 			t.Fatal("noPathsResolver pinned *compiler.Program through program.Cached")
 		})
+
+		t.Run("scoped contentMappers honor include across paths, moduleSuffixes, custom FS, #imports, PathAliasResolver, project references, symlinks, and GC", func(t *testing.T) {
+			const root = "/scoped-content-mappers"
+			tsconfigPath := tspath.ResolvePath(root, "tsconfig.json")
+			pkgPath := tspath.ResolvePath(root, "package.json")
+			appPath := tspath.ResolvePath(root, "app.ts")
+			configToml := tspath.ResolvePath(root, "config/site.native.toml")
+			assetsToml := tspath.ResolvePath(root, "assets/site.native.toml")
+			libTsconfig := tspath.ResolvePath(root, "lib/tsconfig.json")
+			libApp := tspath.ResolvePath(root, "lib/index.ts")
+			libConfigToml := tspath.ResolvePath(root, "lib/config/lib.native.toml")
+			libAssetsToml := tspath.ResolvePath(root, "lib/assets/lib.native.toml")
+
+			overlay := hostfs.NewOverlayVFS(osvfs.FS(), map[string]string{
+				tspath.ResolvePath(root, "node_modules/mapper/package.json"):     `{"name":"mapper","typescript":{"contentMapper":{"exec":["mapper"]}}}`,
+				tspath.ResolvePath(root, "node_modules/lib-mapper/package.json"): `{"name":"lib-mapper","typescript":{"contentMapper":{"exec":["lib-mapper"]}}}`,
+				tsconfigPath: `{
+					"compilerOptions": {
+						"noLib": true,
+						"module": "esnext",
+						"moduleResolution": "bundler",
+						"moduleSuffixes": [".native", ""],
+						"paths": {
+							"#config/*": ["./config/*"],
+							"#assets/*": ["./assets/*"],
+							"@config/*": ["./config/*"],
+							"@assets/*": ["./assets/*"]
+						}
+					},
+					"contentMappers": [{
+						"package": "mapper",
+						"extensions": [".toml"],
+						"include": ["config/**/*.toml"]
+					}],
+					"include": ["app.ts"],
+					"references": [{"path": "./lib"}]
+				}`,
+				pkgPath: `{
+					"name": "scoped-content-mappers",
+					"imports": {
+						"#pkg-config/*": "./config/*",
+						"#pkg-assets/*": "./assets/*"
+					}
+				}`,
+				appPath: strings.Join([]string{
+					`import './lib/index';`,
+					`import './lib/config/lib.toml';`,
+					`import './lib/assets/lib.toml';`,
+					`import '#config/site.toml';`,
+					`import '#assets/site.toml';`,
+					`import '@config/site.toml';`,
+					`import '@assets/site.toml';`,
+					`import '#pkg-config/site.toml';`,
+					`import '#pkg-assets/site.toml';`,
+				}, "\n"),
+				configToml: "title = 'allowed'\n",
+				assetsToml: "title = 'excluded'\n",
+				libTsconfig: `{
+					"compilerOptions": {
+						"composite": true,
+						"noLib": true,
+						"module": "esnext",
+						"moduleResolution": "bundler",
+						"moduleSuffixes": [".native", ""],
+						"paths": {
+							"#lib-config/*": ["./config/*"],
+							"#lib-assets/*": ["./assets/*"]
+						}
+					},
+					"contentMappers": [{
+						"package": "lib-mapper",
+						"extensions": [".toml"],
+						"include": ["config/**/*.toml"]
+					}],
+					"include": ["index.ts", "config/**/*.toml"]
+				}`,
+				libApp: strings.Join([]string{
+					`import '#lib-config/lib.toml';`,
+					`import '#lib-assets/lib.toml';`,
+					`const reqOk = require('./config/lib.toml');`,
+					`const reqBad = require('./assets/lib.toml');`,
+					`export const refs = [reqOk, reqBad];`,
+				}, "\n"),
+				libConfigToml: "title = 'lib-allowed'\n",
+				libAssetsToml: "title = 'lib-excluded'\n",
+			})
+
+			buildProg := func() (*compiler.Program, *program.Program) {
+				cp, err := hostfs.CreateProgramUsingProjectReferenceSources(true, overlay, root, "tsconfig.json", hostfs.CreateCompilerHost(root, overlay))
+				if err != nil {
+					t.Fatalf("CreateProgramUsingProjectReferenceSources: %v", err)
+				}
+				return cp, program.NewFromCompiler(cp)
+			}
+
+			_, prog := buildProg()
+			appCtx, appSources := loadFileSources(t, prog, appPath)
+			assertTSResolved(t, appCtx, appSources, map[string]string{
+				"./lib/config/lib.toml": libConfigToml,
+				"#config/site.toml":     configToml,
+				"@config/site.toml":     configToml,
+				"#pkg-config/site.toml": configToml,
+			})
+			assertTSUnresolved(t, appCtx, appSources, []string{
+				"./lib/assets/lib.toml",
+				"#assets/site.toml",
+				"@assets/site.toml",
+				"#pkg-assets/site.toml",
+			})
+
+			// Cacheable custom VFS exercises fsNoPathsResolverKey (#-paths) AND tsModuleResolverKey (non-# paths).
+			cachedCustomFS := &testCacheableHiddenFS{FS: overlay, key: "scoped-cacheable", hidePath: ""}
+			for req, want := range map[string]string{
+				"#config/site.toml": configToml,
+				"@config/site.toml": configToml,
+			} {
+				if got, ok := ResolveTypeScriptWithFS(appCtx, cachedCustomFS, req, appSources[req]); !ok || got != want {
+					t.Fatalf("ResolveTypeScriptWithFS(%q) = (%q, %v), want (%q, true)", req, got, ok, want)
+				}
+			}
+			for _, req := range []string{"#assets/site.toml", "@assets/site.toml"} {
+				if got, ok := ResolveTypeScriptWithFS(appCtx, cachedCustomFS, req, appSources[req]); ok || got != "" {
+					t.Fatalf("ResolveTypeScriptWithFS(%q) = (%q, %v), want (\"\", false)", req, got, ok)
+				}
+			}
+
+			// Custom VFS hiding config/site.native.toml must also apply to package.json #imports
+			// without consulting or polluting the unfiltered Program cache.
+			hidingFS := &testCacheableHiddenFS{FS: overlay, key: "hide-config", hidePath: configToml}
+			if got, ok := ResolveTypeScriptWithFS(appCtx, hidingFS, "#pkg-config/site.toml", appSources["#pkg-config/site.toml"]); ok || got != "" {
+				t.Fatalf("ResolveTypeScriptWithFS(#pkg-config/site.toml) bypassed hidingFS: (%q, %v)", got, ok)
+			}
+			// Unfiltered ResolveTypeScript must remain unaffected after hidingFS call.
+			assertTSResolved(t, appCtx, appSources, map[string]string{"#pkg-config/site.toml": configToml})
+
+			// PathAliasResolver must honor scoped contentMappers too.
+			aliasResolver := moduleresolver.NewPathAliasResolver(prog)
+			if !aliasResolver.HasAliasAt(appCtx.SourceFile, "#config/site.toml", appSources["#config/site.toml"]) {
+				t.Fatal("PathAliasResolver rejected #config/site.toml inside include")
+			}
+			if aliasResolver.HasAliasAt(appCtx.SourceFile, "#assets/site.toml", appSources["#assets/site.toml"]) {
+				t.Fatal("PathAliasResolver accepted #assets/site.toml outside include")
+			}
+
+			// Referenced project redirect must use lib's scoped FileMatcher, paths, and uncollected require().
+			libSF := prog.GetSourceFile(libApp)
+			libCtx := program.BindContext(rule.RuleContext{SourceFile: libSF}, prog)
+			libSources := map[string]modules.Source{}
+			for _, ref := range modules.Collect(libSF, modules.ESModuleReferences|modules.CommonJSReferences) {
+				libSources[ref.Specifier().Text()] = ref
+			}
+			assertTSResolved(t, libCtx, libSources, map[string]string{
+				"#lib-config/lib.toml": libConfigToml,
+				"./config/lib.toml":    libConfigToml,
+			})
+			assertTSUnresolved(t, libCtx, libSources, []string{
+				"#lib-assets/lib.toml",
+				"./assets/lib.toml",
+			})
+			if !aliasResolver.HasAliasAt(libCtx.SourceFile, "#lib-config/lib.toml", libSources["#lib-config/lib.toml"]) {
+				t.Fatal("PathAliasResolver rejected redirected #lib-config/lib.toml inside lib include")
+			}
+			if aliasResolver.HasAliasAt(libCtx.SourceFile, "#lib-assets/lib.toml", libSources["#lib-assets/lib.toml"]) {
+				t.Fatal("PathAliasResolver accepted redirected #lib-assets/lib.toml outside lib include")
+			}
+
+			// Symlinked project root: package.json #imports must keep logical pkgDir so FileMatcher matches.
+			t.Run("symlinked project root preserves logical FileMatcher for #imports", func(t *testing.T) {
+				baseTmp := t.TempDir()
+				realProj := filepath.Join(baseTmp, "real-proj")
+				linkProj := filepath.Join(baseTmp, "link-proj")
+				writeRel := func(rel, content string) string {
+					t.Helper()
+					full := filepath.Join(realProj, filepath.FromSlash(rel))
+					if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+						t.Fatal(err)
+					}
+					return tspath.NormalizePath(full)
+				}
+				writeRel("node_modules/mapper/package.json", `{"name":"mapper","typescript":{"contentMapper":{"exec":["mapper"]}}}`)
+				writeRel("package.json", `{"name":"sym-root","imports":{"#pkg-config/*":"./config/*","#pkg-assets/*":"./assets/*"}}`)
+				writeRel("tsconfig.json", `{
+					"compilerOptions": {
+						"noLib": true,
+						"module": "esnext",
+						"moduleResolution": "bundler",
+						"moduleSuffixes": [".native", ""]
+					},
+					"contentMappers": [{
+						"package": "mapper",
+						"extensions": [".toml"],
+						"include": ["config/**/*.toml"]
+					}],
+					"include": ["app.ts"]
+				}`)
+				writeRel("app.ts", "import '#pkg-config/site.toml';\nimport '#pkg-assets/site.toml';\n")
+				wantRealConfig := writeRel("config/site.native.toml", "title = 'ok'\n")
+				if resolved, err := filepath.EvalSymlinks(wantRealConfig); err == nil {
+					wantRealConfig = tspath.NormalizePath(resolved)
+				}
+				writeRel("assets/site.native.toml", "title = 'excluded'\n")
+				if err := os.Symlink(realProj, linkProj); err != nil {
+					t.Skipf("symlinks unavailable: %v", err)
+				}
+				symProg := loadTSProgram(t, linkProj, "tsconfig.json")
+				symCtx, symSources := loadFileSources(t, symProg, tspath.NormalizePath(filepath.Join(linkProj, "app.ts")))
+				assertTSResolved(t, symCtx, symSources, map[string]string{"#pkg-config/site.toml": wantRealConfig})
+				assertTSUnresolved(t, symCtx, symSources, []string{"#pkg-assets/site.toml"})
+			})
+
+			// Symlinked node_modules target in paths: ResolveTypeScript and PathAliasResolver must
+			// evaluate FileMatcher against the dereferenced realpath, matching tsgo's shouldResolveSymlink.
+			t.Run("symlinked node_modules paths alias evaluates FileMatcher against realpath", func(t *testing.T) {
+				for _, tc := range []struct {
+					name        string
+					includeGlob string
+					wantMatch   bool
+				}{
+					{name: "include matches realpath", includeGlob: "packages/lib/**/*.toml", wantMatch: true},
+					{name: "include only matches symlink path", includeGlob: "node_modules/@scope/lib/**/*.toml", wantMatch: false},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						wsDir := t.TempDir()
+						if resolved, err := filepath.EvalSymlinks(wsDir); err == nil {
+							wsDir = resolved
+						}
+						writeWS := func(rel, content string) string {
+							t.Helper()
+							full := filepath.Join(wsDir, filepath.FromSlash(rel))
+							if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+								t.Fatal(err)
+							}
+							if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+								t.Fatal(err)
+							}
+							return tspath.NormalizePath(full)
+						}
+						writeWS("node_modules/mapper/package.json", `{"name":"mapper","typescript":{"contentMapper":{"exec":["mapper"]}}}`)
+						wantReal := writeWS("packages/lib/site.native.toml", "title = 'pkg'\n")
+						wantDTS := writeWS("packages/lib/foo.native.d.ts", "export declare const foo: number;\n")
+						writeWS("packages/lib/foo.native.js", "export const foo = 1;\n")
+						writeWS("packages/lib/data.native.json", "{\"ok\":true}\n")
+						writeWS("dir-pkg/package.json", `{"main":"./node_modules/dep/site.toml"}`)
+						writeWS("tsconfig.json", fmt.Sprintf(`{
+							"compilerOptions": {
+								"noLib": true,
+								"module": "esnext",
+								"moduleResolution": "bundler",
+								"resolveJsonModule": false,
+								"moduleSuffixes": [".native", ""],
+								"paths": {
+									"#pkg/*": ["./node_modules/@scope/lib/*"],
+									"#dir-alias": ["./dir-pkg"],
+									"@dir-alias": ["./dir-pkg"]
+								}
+							},
+							"contentMappers": [{
+								"package": "mapper",
+								"extensions": [".toml"],
+								"include": [%q]
+							}],
+							"include": ["app.ts"]
+						}`, tc.includeGlob))
+						entry := writeWS("app.ts", "import '#pkg/site.toml';\nimport '#pkg/foo.js';\nimport '#pkg/data.json';\nimport '#dir-alias';\nimport '@dir-alias';\n")
+						scopeDir := filepath.Join(wsDir, "node_modules", "@scope")
+						if err := os.MkdirAll(scopeDir, 0o755); err != nil {
+							t.Fatal(err)
+						}
+						if err := os.Symlink(filepath.Join(wsDir, "packages", "lib"), filepath.Join(scopeDir, "lib")); err != nil {
+							t.Skipf("symlinks unavailable: %v", err)
+						}
+						dirPkgNM := filepath.Join(wsDir, "dir-pkg", "node_modules")
+						if err := os.MkdirAll(dirPkgNM, 0o755); err != nil {
+							t.Fatal(err)
+						}
+						if err := os.Symlink(filepath.Join(wsDir, "packages", "lib"), filepath.Join(dirPkgNM, "dep")); err != nil {
+							t.Skipf("symlinks unavailable: %v", err)
+						}
+						wsProg := loadTSProgram(t, wsDir, "tsconfig.json")
+						wsCtx, wsSources := loadFileSources(t, wsProg, entry)
+						wsAlias := moduleresolver.NewPathAliasResolver(wsProg)
+						// .js must resolve to .d.ts ahead of .js, and resolveJsonModule:false must reject .json.
+						assertTSResolved(t, wsCtx, wsSources, map[string]string{"#pkg/foo.js": wantDTS})
+						if wsAlias.HasAliasAt(wsCtx.SourceFile, "#pkg/data.json", wsSources["#pkg/data.json"]) {
+							t.Fatal("PathAliasResolver bypassed resolveJsonModule:false on symlinked node_modules paths alias")
+						}
+						if tc.wantMatch {
+							assertTSResolved(t, wsCtx, wsSources, map[string]string{
+								"#pkg/site.toml": wantReal,
+								"#dir-alias":     wantReal,
+								"@dir-alias":     wantReal,
+							})
+							for _, spec := range []string{"#pkg/site.toml", "#dir-alias", "@dir-alias"} {
+								if !wsAlias.HasAliasAt(wsCtx.SourceFile, spec, wsSources[spec]) {
+									t.Fatalf("PathAliasResolver rejected realpath-included symlinked alias %q", spec)
+								}
+							}
+						} else {
+							assertTSUnresolved(t, wsCtx, wsSources, []string{"#pkg/site.toml", "#dir-alias", "@dir-alias"})
+							for _, spec := range []string{"#pkg/site.toml", "#dir-alias", "@dir-alias"} {
+								if wsAlias.HasAliasAt(wsCtx.SourceFile, spec, wsSources[spec]) {
+									t.Fatalf("PathAliasResolver accepted symlink-only include outside realpath for %q", spec)
+								}
+							}
+						}
+					})
+				}
+			})
+
+			// Symlinked package inside a workspace must still resolve bare #imports and
+			// compiler-only conditions from hoisted node_modules under its real parent.
+			t.Run("symlinked package preserves hoisted node_modules lookup for bare #imports", func(t *testing.T) {
+				wsDir := t.TempDir()
+				if resolved, err := filepath.EvalSymlinks(wsDir); err == nil {
+					wsDir = resolved
+				}
+				writeWS := func(rel, content string) string {
+					t.Helper()
+					full := filepath.Join(wsDir, filepath.FromSlash(rel))
+					if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+						t.Fatal(err)
+					}
+					return tspath.NormalizePath(full)
+				}
+				writeWS("real-parent/pkg/package.json", `{
+					"name": "linked-pkg",
+					"imports": {
+						"#dep": "hoisted-dep",
+						"#cond": {"my-cond": "hoisted-dep"}
+					}
+				}`)
+				writeWS("real-parent/pkg/index.ts", "import '#dep';\nimport '#cond';\n")
+				writeWS("real-parent/node_modules/hoisted-dep/package.json", `{"name":"hoisted-dep","exports":{".":{"my-cond":"./custom.d.ts","default":"./index.d.ts"}}}`)
+				writeWS("real-parent/node_modules/hoisted-dep/index.d.ts", "export declare const x: number;\n")
+				wantCustom := writeWS("real-parent/node_modules/hoisted-dep/custom.d.ts", "export declare const y: number;\n")
+				writeWS("project/tsconfig.json", `{
+					"compilerOptions": {
+						"noLib": true,
+						"module": "esnext",
+						"moduleResolution": "bundler",
+						"customConditions": ["my-cond"]
+					},
+					"include": ["linked-pkg/index.ts"]
+				}`)
+				linkPkg := filepath.Join(wsDir, "project", "linked-pkg")
+				if err := os.Symlink(filepath.Join(wsDir, "real-parent", "pkg"), linkPkg); err != nil {
+					t.Skipf("symlinks unavailable: %v", err)
+				}
+				wsProg := loadTSProgram(t, filepath.Join(wsDir, "project"), "tsconfig.json")
+				wsCtx, wsSources := loadFileSources(t, wsProg, tspath.NormalizePath(filepath.Join(linkPkg, "index.ts")))
+				assertTSResolved(t, wsCtx, wsSources, map[string]string{
+					"#dep":  wantCustom,
+					"#cond": wantCustom,
+				})
+			})
+
+			// Compiler-only conditional #imports (customConditions, types@>=5) must keep
+			// relative targets anchored to the logical package directory so symlinks cannot
+			// bypass scoped contentMappers include patterns, while still allowing bare
+			// targets inside mixed fallback arrays / nested objects to resolve hoisted deps
+			// and preserving explicit null exclusions.
+			t.Run("conditional #imports keep relative targets anchored to logical contentMapper scope", func(t *testing.T) {
+				for _, tc := range []struct {
+					name        string
+					includeGlob string
+					wantRel     bool
+				}{
+					{name: "include matches physical dir only", includeGlob: "packages/**/*.toml", wantRel: false},
+					{name: "include matches logical symlink dir", includeGlob: "src/linked/**/*.toml", wantRel: true},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						wsDir := t.TempDir()
+						if resolved, err := filepath.EvalSymlinks(wsDir); err == nil {
+							wsDir = resolved
+						}
+						writeWS := func(rel, content string) string {
+							t.Helper()
+							full := filepath.Join(wsDir, filepath.FromSlash(rel))
+							if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+								t.Fatal(err)
+							}
+							if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+								t.Fatal(err)
+							}
+							return tspath.NormalizePath(full)
+						}
+						writeWS("node_modules/mapper/package.json", `{"name":"mapper","typescript":{"contentMapper":{"exec":["mapper"]}}}`)
+						writeWS("packages/node_modules/hoisted-dep/package.json", `{"name":"hoisted-dep","exports":{".":{"dev":"./dev.d.ts","default":"./index.d.ts"}}}`)
+						wantHoisted := writeWS("packages/node_modules/hoisted-dep/dev.d.ts", "export declare const dep: number;\n")
+						writeWS("packages/node_modules/hoisted-dep/index.d.ts", "export declare const dep: number;\n")
+						wantRelFile := writeWS("packages/pkg/assets/site.native.toml", "title = 'site'\n")
+						writeWS("packages/pkg/package.json", `{
+							"name": "pkg",
+							"imports": {
+								"#plain": "./assets/site.toml",
+								"#cond": { "dev": "./assets/site.toml" },
+								"#ver": { "types@>=5": "./assets/site.toml" },
+								"#any/*": { "dev": "*" },
+								"#dep/*": { "dev": "dep/*" },
+								"#plain-dep/*": "dep/*",
+								"#mixed": { "dev": ["./assets/site.toml", "hoisted-dep"] },
+								"#nested": { "dev": { "import": "./assets/site.toml", "default": "hoisted-dep" } },
+								"#dup-shadow": { "dev": { "import": "hoisted-dep", "import": "./assets/site.toml" } },
+								"#dup-null": { "dev": { "import": null, "import": "./assets/site.toml", "default": "hoisted-dep" } },
+								"#blocked-obj": { "dev": { "import": null, "default": "hoisted-dep" } },
+								"#blocked-arr": { "dev": [null, "hoisted-dep"] }
+							}
+						}`)
+						writeWS("packages/node_modules/site.native.toml", "title = 'hoisted-escaped'\n")
+						writeWS("packages/pkg/node_modules/.keep", "")
+						writeWS("packages/pkg/app.ts", strings.Join([]string{
+							`import '#plain';`,
+							`import '#cond';`,
+							`import '#ver';`,
+							`import '#any/./assets/site.toml';`,
+							`import '#dep/../../assets/site.toml';`,
+							`import '#dep/../../../node_modules/site.toml';`,
+							`import '#plain-dep/../../assets/site.toml';`,
+							`import '#mixed';`,
+							`import '#nested';`,
+							`import '#dup-shadow';`,
+							`import '#dup-null';`,
+							`import '#blocked-obj';`,
+							`import '#blocked-arr';`,
+						}, "\n"))
+						writeWS("tsconfig.json", fmt.Sprintf(`{
+							"compilerOptions": {
+								"noLib": true,
+								"module": "esnext",
+								"moduleResolution": "bundler",
+								"moduleSuffixes": [".native", ""],
+								"customConditions": ["dev"]
+							},
+							"contentMappers": [{
+								"package": "mapper",
+								"extensions": [".toml"],
+								"include": [%q]
+							}],
+							"files": ["src/linked/app.ts"]
+						}`, tc.includeGlob))
+						srcDir := filepath.Join(wsDir, "src")
+						if err := os.MkdirAll(srcDir, 0o755); err != nil {
+							t.Fatal(err)
+						}
+						linkDir := filepath.Join(srcDir, "linked")
+						if err := os.Symlink(filepath.Join(wsDir, "packages", "pkg"), linkDir); err != nil {
+							t.Skipf("symlinks unavailable: %v", err)
+						}
+						wsProg := loadTSProgram(t, wsDir, "tsconfig.json")
+						wsCtx, wsSources := loadFileSources(t, wsProg, tspath.NormalizePath(filepath.Join(linkDir, "app.ts")))
+						assertTSUnresolved(t, wsCtx, wsSources, []string{
+							"#dep/../../../node_modules/site.toml",
+							"#blocked-obj",
+							"#blocked-arr",
+						})
+						if tc.wantRel {
+							assertTSResolved(t, wsCtx, wsSources, map[string]string{
+								"#plain":                            wantRelFile,
+								"#cond":                             wantRelFile,
+								"#ver":                              wantRelFile,
+								"#any/./assets/site.toml":           wantRelFile,
+								"#dep/../../assets/site.toml":       wantRelFile,
+								"#plain-dep/../../assets/site.toml": wantRelFile,
+								"#mixed":                            wantRelFile,
+								"#nested":                           wantRelFile,
+								"#dup-shadow":                       wantRelFile,
+								"#dup-null":                         wantRelFile,
+							})
+						} else {
+							assertTSUnresolved(t, wsCtx, wsSources, []string{
+								"#plain",
+								"#cond",
+								"#ver",
+								"#any/./assets/site.toml",
+								"#dep/../../assets/site.toml",
+								"#plain-dep/../../assets/site.toml",
+								"#dup-shadow",
+							})
+							assertTSResolved(t, wsCtx, wsSources, map[string]string{
+								"#mixed":    wantHoisted,
+								"#nested":   wantHoisted,
+								"#dup-null": wantHoisted,
+							})
+						}
+					})
+				}
+			})
+
+			// #-prefixed paths without moduleSuffixes must still run TS paths resolution
+			// first when scoped contentMappers or allowArbitraryExtensions are active so
+			// claimed substitutions and .d.<ext>.ts declarations beat unclaimed assets.
+			t.Run("hash paths without moduleSuffixes honor scoped contentMappers and allowArbitraryExtensions", func(t *testing.T) {
+				const hashRoot = "/hash-paths-no-suffixes"
+				hashOverlay := hostfs.NewOverlayVFS(osvfs.FS(), map[string]string{
+					tspath.ResolvePath(hashRoot, "node_modules/mapper/package.json"): `{"name":"mapper","typescript":{"contentMapper":{"exec":["mapper"]}}}`,
+					tspath.ResolvePath(hashRoot, "tsconfig.json"): `{
+						"compilerOptions": {
+							"noLib": true,
+							"module": "esnext",
+							"moduleResolution": "bundler",
+							"allowArbitraryExtensions": true,
+							"paths": {
+								"#cfg/*": ["./outside/*", "./config/*"],
+								"#decl/*": ["./outside/*"]
+							}
+						},
+						"contentMappers": [{
+							"package": "mapper",
+							"extensions": [".toml"],
+							"include": ["config/**/*.toml"]
+						}],
+						"include": ["app.ts"]
+					}`,
+					tspath.ResolvePath(hashRoot, "app.ts"):                  "import '#cfg/site.toml';\nimport '#decl/other.toml';\n",
+					tspath.ResolvePath(hashRoot, "outside/site.toml"):       "title = 'unclaimed'\n",
+					tspath.ResolvePath(hashRoot, "config/site.toml"):        "title = 'claimed'\n",
+					tspath.ResolvePath(hashRoot, "outside/other.toml"):      "title = 'unclaimed'\n",
+					tspath.ResolvePath(hashRoot, "outside/other.d.toml.ts"): "export declare const title: string;\n",
+				})
+				cp, err := hostfs.CreateProgram(true, hashOverlay, hashRoot, "tsconfig.json", hostfs.CreateCompilerHost(hashRoot, hashOverlay))
+				if err != nil {
+					t.Fatalf("CreateProgram: %v", err)
+				}
+				hashProg := program.NewFromCompiler(cp)
+				hashCtx, hashSources := loadFileSources(t, hashProg, tspath.ResolvePath(hashRoot, "app.ts"))
+				assertTSResolved(t, hashCtx, hashSources, map[string]string{
+					"#cfg/site.toml":   tspath.ResolvePath(hashRoot, "config/site.toml"),
+					"#decl/other.toml": tspath.ResolvePath(hashRoot, "outside/other.d.toml.ts"),
+				})
+			})
+
+			// Caching resolvers across root, redirect, #imports, and cacheableFS must not pin *compiler.Program.
+			weakRef := func() weak.Pointer[compiler.Program] {
+				gcCompiler, gcProg := buildProg()
+				gcAppCtx, gcAppSources := loadFileSources(t, gcProg, appPath)
+				gcLibCtx, gcLibSources := loadFileSources(t, gcProg, libApp)
+				assertTSResolved(t, gcAppCtx, gcAppSources, map[string]string{
+					"#config/site.toml":     configToml,
+					"#pkg-config/site.toml": configToml,
+				})
+				assertTSUnresolved(t, gcAppCtx, gcAppSources, []string{"#assets/site.toml"})
+				assertTSResolved(t, gcLibCtx, gcLibSources, map[string]string{"#lib-config/lib.toml": libConfigToml})
+				gcCacheFS := &testCacheableHiddenFS{FS: overlay, key: "gc-cacheable"}
+				_, _ = ResolveTypeScriptWithFS(gcAppCtx, gcCacheFS, "#config/site.toml", gcAppSources["#config/site.toml"])
+				_, _ = ResolveTypeScriptWithFS(gcAppCtx, gcCacheFS, "@config/site.toml", gcAppSources["@config/site.toml"])
+				return weak.Make(gcCompiler)
+			}()
+			for range 10 {
+				runtime.GC()
+				if weakRef.Value() == nil {
+					return
+				}
+			}
+			t.Fatal("scoped contentMapper resolvers pinned *compiler.Program through program.Cached")
+		})
 	})
+}
+
+type testCacheableHiddenFS struct {
+	vfs.FS
+	key      string
+	hidePath string
+}
+
+func (f *testCacheableHiddenFS) fsCacheKey() any { return f.key }
+
+func (f *testCacheableHiddenFS) FileExists(p tspath.RootedFilePath) bool {
+	if f.hidePath != "" && tspath.ComparePaths(p.AsString(), f.hidePath, f.CaseSensitivity()) == 0 {
+		return false
+	}
+	return f.FS.FileExists(p)
+}
+
+func (f *testCacheableHiddenFS) ReadFile(p tspath.RootedFilePath) (string, bool) {
+	if f.hidePath != "" && tspath.ComparePaths(p.AsString(), f.hidePath, f.CaseSensitivity()) == 0 {
+		return "", false
+	}
+	return f.FS.ReadFile(p)
 }
 
 func TestExportMapMergeFromPreservesPreallocation(t *testing.T) {

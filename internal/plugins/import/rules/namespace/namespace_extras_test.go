@@ -3,9 +3,13 @@ package namespace_test
 import (
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	"github.com/web-infra-dev/rslint/internal/plugins/import/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/import/rules/namespace"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
+	"github.com/web-infra-dev/rslint/internal/testutil/embedfs"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 // TestNamespaceExtras locks in branches and edge shapes that the upstream test
@@ -271,4 +275,23 @@ func TestNamespaceHeritage(t *testing.T) {
 			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "notFound", Message: notFoundNamesC, Line: 1, Column: 69, EndLine: 1, EndColumn: 70}},
 		},
 	})
+}
+
+func TestNamespaceIgnoresContentMapperFailureStubs(t *testing.T) {
+	const dir = "/namespace-content-mapper-stub"
+	root := embedfs.Root{
+		Dir: dir,
+		FS: hostfs.NewOverlayVFS(osvfs.FS(), map[string]string{
+			tspath.ResolvePath(dir, "node_modules/mapper/package.json"): `{"name":"mapper","typescript":{"contentMapper":{"exec":["mapper"]}}}`,
+			tspath.ResolvePath(dir, "tsconfig.json"):                    `{"compilerOptions":{"noLib":true,"module":"esnext","moduleResolution":"bundler","moduleDetection":"force"},"contentMappers":[{"package":"mapper","extensions":[".toml"]}],"include":["index.ts","barrel.ts"]}`,
+			tspath.ResolvePath(dir, "settings.toml"):                    "title = 'hello'\n",
+			tspath.ResolvePath(dir, "barrel.ts"):                        "export * from './settings.toml';\n",
+			tspath.ResolvePath(dir, "index.ts"):                         "export {};\n",
+		}),
+	}
+	rule_tester.RunRuleTester(root, "tsconfig.json", t, &namespace.NamespaceRule, []rule_tester.ValidTestCase{
+		{FileName: "index.ts", Code: `import * as s from './settings.toml'; console.log(s.title);`},
+		{FileName: "index.ts", Code: `export * as s from './settings.toml';`},
+		{FileName: "index.ts", Code: `import * as b from './barrel'; console.log(b.title);`},
+	}, nil)
 }

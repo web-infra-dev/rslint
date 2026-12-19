@@ -354,6 +354,15 @@ func lintProjectSnapshotsEqual(selected, built *tsoptions.ParsedCommandLine, fs 
 		!slices.EqualFunc(selected.GetConfigFileParsingDiagnostics(), built.GetConfigFileParsingDiagnostics(), ast.EqualDiagnostics) {
 		return false
 	}
+	selectedMappers, builtMappers := selected.ContentMappers(), built.ContentMappers()
+	if len(selectedMappers) != len(builtMappers) {
+		return false
+	}
+	for i := range selectedMappers {
+		if !selectedMappers[i].Equals(builtMappers[i]) {
+			return false
+		}
+	}
 	samePath := func(a, b string) bool {
 		return lintProgramLexicalPathID(a, fs) == lintProgramLexicalPathID(b, fs)
 	}

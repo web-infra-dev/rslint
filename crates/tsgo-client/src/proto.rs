@@ -19,7 +19,7 @@ pub struct SourceFileExtra {
     pub has_common_js_module_indicator: bool,
     pub has_external_module_indicator: bool,
 }
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Location {
     pub start: u32,
     pub end: u32,
@@ -28,8 +28,10 @@ pub struct Location {
 pub struct Diagnostic {
     pub message: String,
     pub category: u32,
-    pub file: u32,
-    pub loc: Location,
+    #[serde(default)]
+    pub file: Option<u32>,
+    #[serde(default)]
+    pub loc: Option<Location>,
 }
 #[derive(Debug, Clone, Deserialize)]
 pub struct Semantic {
@@ -277,5 +279,96 @@ impl Semantic {
                     && node_ref.end == location.end
             })
             .map(|(_, sym_id)| *sym_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde::Serialize;
+
+    #[test]
+    fn diagnostic_deserializes_optional_file_and_location_from_cbor() {
+        #[derive(Serialize)]
+        struct FullWire {
+            message: &'static str,
+            category: u32,
+            file: Option<u32>,
+            loc: Option<LocationWire>,
+        }
+
+        #[derive(Serialize)]
+        struct LocationWire {
+            start: u32,
+            end: u32,
+        }
+
+        #[derive(Serialize)]
+        struct OmittedWire {
+            message: &'static str,
+            category: u32,
+        }
+
+        let decode = |bytes: Vec<u8>| -> Diagnostic {
+            cbor4ii::serde::from_slice(&bytes).expect("CBOR diagnostic decode failed")
+        };
+
+        let null_diag = decode(
+            cbor4ii::serde::to_vec(
+                Vec::new(),
+                &FullWire {
+                    message: "fileless",
+                    category: 1,
+                    file: None,
+                    loc: None,
+                },
+            )
+            .unwrap(),
+        );
+        assert_eq!(null_diag.file, None);
+        assert_eq!(null_diag.loc, None);
+
+        let omitted_diag = decode(
+            cbor4ii::serde::to_vec(
+                Vec::new(),
+                &OmittedWire {
+                    message: "omitted",
+                    category: 1,
+                },
+            )
+            .unwrap(),
+        );
+        assert_eq!(omitted_diag.file, None);
+        assert_eq!(omitted_diag.loc, None);
+
+        let file_only_diag = decode(
+            cbor4ii::serde::to_vec(
+                Vec::new(),
+                &FullWire {
+                    message: "file-only",
+                    category: 1,
+                    file: Some(0),
+                    loc: None,
+                },
+            )
+            .unwrap(),
+        );
+        assert_eq!(file_only_diag.file, Some(0));
+        assert_eq!(file_only_diag.loc, None);
+
+        let zero_loc_diag = decode(
+            cbor4ii::serde::to_vec(
+                Vec::new(),
+                &FullWire {
+                    message: "zero-loc",
+                    category: 1,
+                    file: Some(0),
+                    loc: Some(LocationWire { start: 0, end: 0 }),
+                },
+            )
+            .unwrap(),
+        );
+        assert_eq!(zero_loc_diag.file, Some(0));
+        assert_eq!(zero_loc_diag.loc, Some(Location { start: 0, end: 0 }));
     }
 }
