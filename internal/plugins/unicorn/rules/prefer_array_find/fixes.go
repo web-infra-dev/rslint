@@ -261,18 +261,55 @@ func isSyntacticallySparseArray(ctx rule.RuleContext, receiver *ast.Node) bool {
 	case ast.KindArrayLiteralExpression:
 		return slices.ContainsFunc(node.Elements(), ast.IsOmittedExpression)
 	case ast.KindCallExpression, ast.KindNewExpression:
+		evaluator := rulectx.For(ctx)
 		callee := utils.SkipAssertionsAndParens(node.Expression())
-		if callee == nil || !ast.IsIdentifier(callee) || callee.Text() != "Array" ||
-			!ctx.Globals.Access("Array").IsDeclared() || !unicornutil.IsGlobalReference(ctx, callee) {
+		var visited map[*ast.Node]bool
+		for steps := 0; steps < 16 && callee != nil && ast.IsIdentifier(callee); steps++ {
+			if isGlobalArrayConstructor(ctx, callee) {
+				break
+			}
+			init, ok := evaluator.ResolveIdentifierInitializer(callee)
+			if !ok || init == nil {
+				break
+			}
+			if visited == nil {
+				visited = make(map[*ast.Node]bool, 4)
+			}
+			if visited[init] {
+				break
+			}
+			visited[init] = true
+			callee = utils.SkipAssertionsAndParens(init)
+		}
+		if !isGlobalArrayConstructor(ctx, callee) {
 			return false
 		}
 		args := node.Arguments()
 		if len(args) != 1 || ast.IsSpreadElement(args[0]) {
 			return false
 		}
-		value, known := rulectx.For(ctx).EvalValueIfNoSideEffects(args[0])
+		value, known := evaluator.EvalValueIfNoSideEffects(args[0])
 		length, numeric := value.(jsnum.Number)
 		return !known || (numeric && length > 0)
+	}
+	return false
+}
+
+func isGlobalArrayConstructor(ctx rule.RuleContext, node *ast.Node) bool {
+	if node == nil {
+		return false
+	}
+	if ast.IsIdentifier(node) {
+		return node.Text() == "Array" && ctx.Globals.Access("Array").IsDeclared() && unicornutil.IsGlobalReference(ctx, node)
+	}
+	if node.Kind == ast.KindPropertyAccessExpression && !ast.IsOptionalChainRoot(node) {
+		prop := node.Name()
+		if prop == nil || !ast.IsIdentifier(prop) || prop.Text() != "Array" {
+			return false
+		}
+		obj := utils.SkipAssertionsAndParens(node.Expression())
+		return obj != nil && ast.IsIdentifier(obj) && obj.Text() == "globalThis" &&
+			ctx.Globals.Access("globalThis").IsDeclared() && unicornutil.IsGlobalReference(ctx, obj)
 	}
 	return false
 }
@@ -511,21 +548,26 @@ func signatureAcceptsArgCount(chk *checker.Checker, callNode *ast.Node, sig *che
 	}
 	last := len(params) - 1
 	restType := chk.GetTypeOfSymbolAtLocation(params[last], callNode)
-	if restType == nil {
+	if restType == nil || utils.IsTypeAnyType(restType) || utils.IsTypeUnknownType(restType) || chk.IsArrayType(restType) {
 		return true
-	}
-	if utils.IsUnionType(restType) {
-		// Union rest parameters (e.g. `...args: [] | [ctx: number, label: string]`)
-		// carry per-branch arity and positional constraints; do not assume compatibility.
-		return false
 	}
 	if checker.IsTupleType(restType) {
 		tuple := restType.TargetTupleType()
-		if checker.TupleType_combinedFlags(tuple)&checker.ElementFlagsVariable == 0 {
+		combined := checker.TupleType_combinedFlags(tuple)
+		if combined&checker.ElementFlagsVariadic != 0 {
+			return false
+		}
+		if argCount < last+checker.TupleType_minLength(tuple) {
+			return false
+		}
+		if combined&checker.ElementFlagsVariable == 0 {
 			return argCount <= last+len(tuple.ElementFlags())
 		}
+		return true
 	}
-	return true
+	// Union, generic/type-parameter, intersection, or other non-array rest
+	// parameters carry arity or positional constraints we cannot verify here.
+	return false
 }
 
 func signatureParamTypeAt(chk *checker.Checker, callNode *ast.Node, sig *checker.Signature, index int) (*checker.Type, bool) {
