@@ -521,7 +521,7 @@ func isReplacementPredicateIncompatible(
 ) bool {
 	chk := ctx.TypeChecker
 	if chk == nil {
-		return !ast.IsInJSFile(filterCall.Object) && hasUnprovenTSAssertion(ctx, filterCall.Object, false, nil, nil)
+		return !ast.IsInJSFile(filterCall.Object) && hasUnverifiedTSAssertion(ctx, filterCall.Object, false, nil)
 	}
 	args := filterCall.Call.Arguments()
 	if len(args) == 0 {
@@ -541,7 +541,7 @@ func isReplacementPredicateIncompatible(
 		// TypeScript already evaluated the receiver (including generics,
 		// defaults, overloads, named aliases, and indexed accesses) to `any`.
 		// Withhold autofix when an explicit TS assertion caused that erasure.
-		return !ast.IsInJSFile(filterCall.Object) && hasUnprovenTSAssertion(ctx, filterCall.Object, false, nil, nil)
+		return !ast.IsInJSFile(filterCall.Object) && hasUnverifiedTSAssertion(ctx, filterCall.Object, false, nil)
 	}
 
 	// Always reject missing/optional/non-callable replacement methods (even in
@@ -675,64 +675,58 @@ func isPotentiallyCallableType(chk *checker.Checker, t *checker.Type, visited ma
 	return false
 }
 
-type unprovenAssertionVisitKey struct {
+type assertedReceiverVisitKey struct {
 	symbol   *ast.Symbol
 	asCallee bool
 }
 
-// hasUnprovenTSAssertion reports whether expr (or its call callee / local
+// hasUnverifiedTSAssertion reports whether expr (or its call callee / local
 // binding initializer chain) passes through an explicit TypeScript assertion
-// (`as T` / `<T>`) whose result is not proven to be an indexed collection.
-// When ctx.TypeChecker != nil, callers invoke this only after the checker has
-// already resolved the receiver to `any`, so any explicit TS assertion suffices.
-// When ctx.TypeChecker == nil (source-only TS), it withholds autofix unless
-// syntax proves the asserted type (or callable return type) is an indexed
-// collection (Array / ReadonlyArray / tuple / TypedArray).
-func hasUnprovenTSAssertion(
+// (`as T` / `<T>`) whose runtime `.find()` / `.findLast()` support cannot be
+// verified:
+//   - With a TypeChecker, callers invoke this only after the checker resolved
+//     the receiver to `any`, so any explicit TS assertion means the assertion
+//     erased the receiver's capabilities.
+//   - Without a TypeChecker (source-only TS), value assertions are trusted only
+//     when unicornutil.IsIndexedCollection proves an indexed collection, and
+//     callable assertions downgrade to a suggestion rather than syntactically
+//     instantiating arbitrary TypeScript callable types.
+func hasUnverifiedTSAssertion(
 	ctx rule.RuleContext,
 	expr *ast.Node,
 	asCallee bool,
-	callTypeArgs []*ast.Node,
-	visited map[unprovenAssertionVisitKey]bool,
+	visited map[assertedReceiverVisitKey]bool,
 ) bool {
 	for expr != nil {
 		switch expr.Kind {
-		case ast.KindParenthesizedExpression, ast.KindNonNullExpression, ast.KindSatisfiesExpression:
-			expr = expr.Expression()
-		case ast.KindExpressionWithTypeArguments:
-			if asCallee && len(callTypeArgs) == 0 {
-				callTypeArgs = expr.TypeArguments()
-			}
+		case ast.KindParenthesizedExpression, ast.KindNonNullExpression, ast.KindSatisfiesExpression, ast.KindExpressionWithTypeArguments:
 			expr = expr.Expression()
 		case ast.KindAsExpression, ast.KindTypeAssertionExpression:
 			typeNode := expr.Type()
 			if typeNode == nil || utils.IsJSDocSyntaxNode(typeNode) {
 				return false
 			}
-			if ctx.TypeChecker != nil {
+			if ctx.TypeChecker != nil || asCallee {
 				return true
 			}
-			if !asCallee {
-				return !unicornutil.IsIndexedCollection(ctx, expr)
-			}
-			return !isSyntaxCallableReturningIndexedCollection(ctx, typeNode, callTypeArgs, nil, nil)
+			return !unicornutil.IsIndexedCollection(ctx, expr)
 		case ast.KindCallExpression:
 			if asCallee {
 				return false
 			}
-			return hasUnprovenTSAssertion(ctx, expr.Expression(), true, expr.TypeArguments(), visited)
+			return hasUnverifiedTSAssertion(ctx, expr.Expression(), true, visited)
 		case ast.KindConditionalExpression:
 			cond := expr.AsConditionalExpression()
-			return hasUnprovenTSAssertion(ctx, cond.WhenTrue, asCallee, callTypeArgs, visited) ||
-				hasUnprovenTSAssertion(ctx, cond.WhenFalse, asCallee, callTypeArgs, visited)
+			return hasUnverifiedTSAssertion(ctx, cond.WhenTrue, asCallee, visited) ||
+				hasUnverifiedTSAssertion(ctx, cond.WhenFalse, asCallee, visited)
 		case ast.KindBinaryExpression:
 			bin := expr.AsBinaryExpression()
 			switch bin.OperatorToken.Kind {
 			case ast.KindCommaToken, ast.KindEqualsToken:
 				expr = bin.Right
 			case ast.KindAmpersandAmpersandToken, ast.KindBarBarToken, ast.KindQuestionQuestionToken:
-				return hasUnprovenTSAssertion(ctx, bin.Left, asCallee, callTypeArgs, visited) ||
-					hasUnprovenTSAssertion(ctx, bin.Right, asCallee, callTypeArgs, visited)
+				return hasUnverifiedTSAssertion(ctx, bin.Left, asCallee, visited) ||
+					hasUnverifiedTSAssertion(ctx, bin.Right, asCallee, visited)
 			default:
 				return false
 			}
@@ -741,7 +735,7 @@ func hasUnprovenTSAssertion(
 				return false
 			}
 			symbol := ctx.Refs.ResolveInFile(expr)
-			key := unprovenAssertionVisitKey{symbol: symbol, asCallee: asCallee}
+			key := assertedReceiverVisitKey{symbol: symbol, asCallee: asCallee}
 			if symbol == nil || len(symbol.Declarations()) != 1 || visited[key] {
 				return false
 			}
@@ -754,274 +748,12 @@ func hasUnprovenTSAssertion(
 				return false
 			}
 			if visited == nil {
-				visited = make(map[unprovenAssertionVisitKey]bool)
+				visited = make(map[assertedReceiverVisitKey]bool)
 			}
 			visited[key] = true
-			return hasUnprovenTSAssertion(ctx, init, asCallee, callTypeArgs, visited)
+			return hasUnverifiedTSAssertion(ctx, init, asCallee, visited)
 		default:
 			return false
-		}
-	}
-	return false
-}
-
-func bindSyntaxTypeParams(
-	params []*ast.Node,
-	args []*ast.Node,
-	outer map[*ast.Node]*ast.Node,
-) map[*ast.Node]*ast.Node {
-	if len(params) == 0 {
-		return outer
-	}
-	next := make(map[*ast.Node]*ast.Node, len(outer)+len(params))
-	for k, v := range outer {
-		next[k] = v
-	}
-	for i, param := range params {
-		if i < len(args) {
-			next[param] = args[i]
-		} else if def := param.AsTypeParameterDeclaration().DefaultType; def != nil {
-			next[param] = def
-		} else {
-			next[param] = nil
-		}
-	}
-	return next
-}
-
-func cloneSymbolVisited(visited map[*ast.Symbol]bool, add *ast.Symbol) map[*ast.Symbol]bool {
-	next := make(map[*ast.Symbol]bool, len(visited)+1)
-	for k, v := range visited {
-		next[k] = v
-	}
-	next[add] = true
-	return next
-}
-
-func resolveSyntaxTypeRef(ctx rule.RuleContext, node *ast.Node) (typeName *ast.Node, symbol *ast.Symbol) {
-	if node.Kind == ast.KindTypeReference {
-		if ref := node.AsTypeReferenceNode(); ref != nil {
-			typeName = ref.TypeName
-		}
-	} else {
-		typeName = node.Expression()
-	}
-	if typeName == nil || ctx.Refs == nil {
-		return typeName, nil
-	}
-	return typeName, ctx.Refs.ResolveInFileWithMeaning(
-		typeName, ast.SymbolFlagsType|ast.SymbolFlagsNamespace|ast.SymbolFlagsAlias,
-	)
-}
-
-func isSyntaxCallableReturningIndexedCollection(
-	ctx rule.RuleContext,
-	node *ast.Node,
-	callTypeArgs []*ast.Node,
-	bindings map[*ast.Node]*ast.Node,
-	visited map[*ast.Symbol]bool,
-) bool {
-	node = ast.SkipTypeParentheses(node)
-	if node == nil {
-		return false
-	}
-	switch node.Kind {
-	case ast.KindFunctionType:
-		sigBindings := bindSyntaxTypeParams(node.TypeParameters(), callTypeArgs, bindings)
-		return isSyntaxIndexedCollectionType(ctx, node.Type(), sigBindings, visited)
-	case ast.KindUnionType:
-		members := node.AsUnionTypeNode().Types.Nodes
-		if len(members) == 0 {
-			return false
-		}
-		for _, member := range members {
-			if !isSyntaxCallableReturningIndexedCollection(ctx, member, callTypeArgs, bindings, visited) {
-				return false
-			}
-		}
-		return true
-	case ast.KindTypeLiteral:
-		found, ok := checkSyntaxCallSignatures(ctx, node.AsTypeLiteralNode().Members.Nodes, callTypeArgs, bindings, visited)
-		return found && ok
-	case ast.KindTypeReference, ast.KindExpressionWithTypeArguments:
-		_, symbol := resolveSyntaxTypeRef(ctx, node)
-		if symbol == nil {
-			return false
-		}
-		interfaceFound := false
-		for _, decl := range symbol.Declarations() {
-			if decl == nil {
-				continue
-			}
-			switch decl.Kind {
-			case ast.KindTypeParameter:
-				if bound, ok := bindings[decl]; ok {
-					return isSyntaxCallableReturningIndexedCollection(ctx, bound, callTypeArgs, bindings, visited)
-				}
-			case ast.KindTypeAliasDeclaration:
-				if visited[symbol] {
-					continue
-				}
-				nextBindings := bindSyntaxTypeParams(decl.TypeParameters(), node.TypeArguments(), bindings)
-				return isSyntaxCallableReturningIndexedCollection(ctx, decl.AsTypeAliasDeclaration().Type, callTypeArgs, nextBindings, cloneSymbolVisited(visited, symbol))
-			case ast.KindInterfaceDeclaration:
-				if visited[symbol] {
-					continue
-				}
-				nextBindings := bindSyntaxTypeParams(decl.TypeParameters(), node.TypeArguments(), bindings)
-				nextVisited := cloneSymbolVisited(visited, symbol)
-				found, ok := checkSyntaxCallSignatures(ctx, decl.Members(), callTypeArgs, nextBindings, nextVisited)
-				if found {
-					if !ok {
-						return false
-					}
-					interfaceFound = true
-				}
-				for _, base := range ast.GetHeritageElements(decl, ast.KindExtendsKeyword) {
-					if isSyntaxCallableReturningIndexedCollection(ctx, base, callTypeArgs, nextBindings, nextVisited) {
-						interfaceFound = true
-					} else if hasAnySyntaxCallSignature(ctx, base, nextVisited) {
-						return false
-					}
-				}
-			}
-		}
-		return interfaceFound
-	}
-	return false
-}
-
-func hasAnySyntaxCallSignature(ctx rule.RuleContext, node *ast.Node, visited map[*ast.Symbol]bool) bool {
-	node = ast.SkipTypeParentheses(node)
-	if node == nil {
-		return false
-	}
-	switch node.Kind {
-	case ast.KindFunctionType:
-		return true
-	case ast.KindTypeLiteral:
-		for _, m := range node.AsTypeLiteralNode().Members.Nodes {
-			if m != nil && m.Kind == ast.KindCallSignature {
-				return true
-			}
-		}
-	case ast.KindTypeReference, ast.KindExpressionWithTypeArguments:
-		_, symbol := resolveSyntaxTypeRef(ctx, node)
-		if symbol == nil || visited[symbol] {
-			return false
-		}
-		nextVisited := cloneSymbolVisited(visited, symbol)
-		for _, decl := range symbol.Declarations() {
-			if decl == nil {
-				continue
-			}
-			switch decl.Kind {
-			case ast.KindTypeAliasDeclaration:
-				if hasAnySyntaxCallSignature(ctx, decl.AsTypeAliasDeclaration().Type, nextVisited) {
-					return true
-				}
-			case ast.KindInterfaceDeclaration:
-				for _, m := range decl.Members() {
-					if m != nil && m.Kind == ast.KindCallSignature {
-						return true
-					}
-				}
-				for _, base := range ast.GetHeritageElements(decl, ast.KindExtendsKeyword) {
-					if hasAnySyntaxCallSignature(ctx, base, nextVisited) {
-						return true
-					}
-				}
-			}
-		}
-	}
-	return false
-}
-
-func checkSyntaxCallSignatures(
-	ctx rule.RuleContext,
-	members []*ast.Node,
-	callTypeArgs []*ast.Node,
-	bindings map[*ast.Node]*ast.Node,
-	visited map[*ast.Symbol]bool,
-) (found bool, allIndexed bool) {
-	allIndexed = true
-	for _, member := range members {
-		if member == nil || member.Kind != ast.KindCallSignature {
-			continue
-		}
-		found = true
-		sigBindings := bindSyntaxTypeParams(member.TypeParameters(), callTypeArgs, bindings)
-		if !isSyntaxIndexedCollectionType(ctx, member.Type(), sigBindings, visited) {
-			allIndexed = false
-		}
-	}
-	return found, allIndexed
-}
-
-func isSyntaxIndexedCollectionType(
-	ctx rule.RuleContext,
-	node *ast.Node,
-	bindings map[*ast.Node]*ast.Node,
-	visited map[*ast.Symbol]bool,
-) bool {
-	node = ast.SkipTypeParentheses(node)
-	if node == nil {
-		return false
-	}
-	switch node.Kind {
-	case ast.KindTypeOperator:
-		if node.AsTypeOperatorNode().Operator == ast.KindReadonlyKeyword {
-			return isSyntaxIndexedCollectionType(ctx, node.Type(), bindings, visited)
-		}
-	case ast.KindArrayType, ast.KindTupleType:
-		return true
-	case ast.KindUnionType:
-		members := node.AsUnionTypeNode().Types.Nodes
-		if len(members) == 0 {
-			return false
-		}
-		for _, member := range members {
-			if !isSyntaxIndexedCollectionType(ctx, member, bindings, visited) {
-				return false
-			}
-		}
-		return true
-	case ast.KindTypeReference, ast.KindExpressionWithTypeArguments:
-		typeName, symbol := resolveSyntaxTypeRef(ctx, node)
-		if symbol == nil {
-			if typeName != nil && ast.IsIdentifier(typeName) {
-				name := typeName.Text()
-				return name == "Array" || name == "ReadonlyArray" || unicornutil.IsTypedArrayName(name)
-			}
-			return false
-		}
-		for _, decl := range symbol.Declarations() {
-			if decl == nil {
-				continue
-			}
-			switch decl.Kind {
-			case ast.KindTypeParameter:
-				if bound, ok := bindings[decl]; ok {
-					return isSyntaxIndexedCollectionType(ctx, bound, bindings, visited)
-				}
-			case ast.KindTypeAliasDeclaration:
-				if visited[symbol] {
-					continue
-				}
-				nextBindings := bindSyntaxTypeParams(decl.TypeParameters(), node.TypeArguments(), bindings)
-				return isSyntaxIndexedCollectionType(ctx, decl.AsTypeAliasDeclaration().Type, nextBindings, cloneSymbolVisited(visited, symbol))
-			case ast.KindInterfaceDeclaration:
-				if visited[symbol] {
-					continue
-				}
-				nextBindings := bindSyntaxTypeParams(decl.TypeParameters(), node.TypeArguments(), bindings)
-				nextVisited := cloneSymbolVisited(visited, symbol)
-				for _, base := range ast.GetHeritageElements(decl, ast.KindExtendsKeyword) {
-					if isSyntaxIndexedCollectionType(ctx, base, nextBindings, nextVisited) {
-						return true
-					}
-				}
-			}
 		}
 	}
 	return false
