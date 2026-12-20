@@ -186,6 +186,36 @@ func TestPreferArrayFindExtras(t *testing.T) {
 				),
 			},
 		},
+		{
+			FileName: "case.ts",
+			Code:     `class Rows { filter(fn: (n: number) => boolean) { return [1, 2].filter(fn); } } function load(): unknown { return new Rows(); } type Loader = <T = any>() => T; /** @type {() => { filter: Function }} */ const rows = load as Loader; const first = rows().filter((n: number) => n > 0)[0];`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				makeError(
+					`class Rows { filter(fn: (n: number) => boolean) { return [1, 2].filter(fn); } } function load(): unknown { return new Rows(); } type Loader = <T = any>() => T; /** @type {() => { filter: Function }} */ const rows = load as Loader; const first = rows().filter((n: number) => n > 0)[0];`,
+					errZeroIndex,
+					1,
+					makeSuggestion(`class Rows { filter(fn: (n: number) => boolean) { return [1, 2].filter(fn); } } function load(): unknown { return new Rows(); } type Loader = <T = any>() => T; /** @type {() => { filter: Function }} */ const rows = load as Loader; const first = rows().find((n: number) => n > 0);`),
+				),
+			},
+		},
+		{
+			FileName: "case.ts",
+			Code:     `class Rows { filter(fn: (n: number) => boolean) { return [1, 2].filter(fn); } } function load(): unknown { return new Rows(); } type Loader = <T>() => T; /** @type {() => { filter: Function }} */ const rows = load as Loader; const first = rows<any>().filter((n: number) => n > 0)[0];`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				makeError(
+					`class Rows { filter(fn: (n: number) => boolean) { return [1, 2].filter(fn); } } function load(): unknown { return new Rows(); } type Loader = <T>() => T; /** @type {() => { filter: Function }} */ const rows = load as Loader; const first = rows<any>().filter((n: number) => n > 0)[0];`,
+					errZeroIndex,
+					1,
+					makeSuggestion(`class Rows { filter(fn: (n: number) => boolean) { return [1, 2].filter(fn); } } function load(): unknown { return new Rows(); } type Loader = <T>() => T; /** @type {() => { filter: Function }} */ const rows = load as Loader; const first = rows<any>().find((n: number) => n > 0);`),
+				),
+			},
+		},
+		autofixCase(
+			"case.ts",
+			`function load(): unknown { return [1, 2]; } interface Loader<T> { (): T } const rows = load as Loader<number[]>; const first = rows().filter((n: number) => n > 0)[0];`,
+			errZeroIndex,
+			`function load(): unknown { return [1, 2]; } interface Loader<T> { (): T } const rows = load as Loader<number[]>; const first = rows().find((n: number) => n > 0);`,
+		),
 		// Authored TypeScript assertion on callback keeps edit as suggestion.
 		suggestCase("case.ts", `declare const values: number[]; const first = values.filter((x => x > 0) as (x: number) => boolean)[0];`, errZeroIndex, "find", `declare const values: number[]; const first = values.find((x => x > 0) as (x: number) => boolean);`),
 		// Side effects in callbacks that downgrade autofix to suggestion.
@@ -654,6 +684,62 @@ func TestPreferArrayFindSourceOnlyBehavior(t *testing.T) {
 			code:           `class Rows { filter(fn: (n: number) => boolean) { return [1, 2].filter(fn); } } function load(): unknown { return new Rows(); } type Loader<T> = () => T; /** @type {() => { filter: Function }} */ const rows = load as Loader<any>; const first = rows().filter((n: number) => n > 0)[0];`,
 			wantCount:      1,
 			wantSuggestion: true,
+		},
+		{
+			name:           "ts-source-only-generic-default-any-suggestion",
+			ext:            ".ts",
+			code:           `class Rows { filter(fn: (n: number) => boolean) { return [1, 2].filter(fn); } } function load(): unknown { return new Rows(); } type Loader = <T = any>() => T; /** @type {() => { filter: Function }} */ const rows = load as Loader; const first = rows().filter((n: number) => n > 0)[0];`,
+			wantCount:      1,
+			wantSuggestion: true,
+		},
+		{
+			name:           "ts-source-only-generic-call-arg-any-suggestion",
+			ext:            ".ts",
+			code:           `class Rows { filter(fn: (n: number) => boolean) { return [1, 2].filter(fn); } } function load(): unknown { return new Rows(); } type Loader = <T>() => T; /** @type {() => { filter: Function }} */ const rows = load as Loader; const first = rows<any>().filter((n: number) => n > 0)[0];`,
+			wantCount:      1,
+			wantSuggestion: true,
+		},
+		{
+			name:           "ts-source-only-interface-loader-any-suggestion",
+			ext:            ".ts",
+			code:           `class Rows { filter(fn: (n: number) => boolean) { return [1, 2].filter(fn); } } function load(): unknown { return new Rows(); } interface Loader<T> { (): T } /** @type {() => { filter: Function }} */ const rows = load as Loader<any>; const first = rows().filter((n: number) => n > 0)[0];`,
+			wantCount:      1,
+			wantSuggestion: true,
+		},
+		{
+			name:           "ts-source-only-interface-default-any-suggestion",
+			ext:            ".ts",
+			code:           `class Rows { filter(fn: (n: number) => boolean) { return [1, 2].filter(fn); } } function load(): unknown { return new Rows(); } interface Loader<T = any> { (): T } /** @type {() => { filter: Function }} */ const rows = load as Loader; const first = rows().filter((n: number) => n > 0)[0];`,
+			wantCount:      1,
+			wantSuggestion: true,
+		},
+		{
+			name:           "ts-source-only-interface-extends-any-suggestion",
+			ext:            ".ts",
+			code:           `class Rows { filter(fn: (n: number) => boolean) { return [1, 2].filter(fn); } } function load(): unknown { return new Rows(); } interface Loader<T> { (): T } interface Sub extends Loader<any> {} /** @type {() => { filter: Function }} */ const rows = load as Sub; const first = rows().filter((n: number) => n > 0)[0];`,
+			wantCount:      1,
+			wantSuggestion: true,
+		},
+		{
+			name:           "ts-source-only-qualified-alias-suggestion",
+			ext:            ".ts",
+			code:           `namespace NS { export type Loader = () => any; } class Rows { filter(fn: (n: number) => boolean) { return [1, 2].filter(fn); } } function load(): unknown { return new Rows(); } /** @type {() => { filter: Function }} */ const rows = load as NS.Loader; const first = rows().filter((n: number) => n > 0)[0];`,
+			wantCount:      1,
+			wantSuggestion: true,
+		},
+		{
+			name:           "ts-source-only-indexed-access-suggestion",
+			ext:            ".ts",
+			code:           `interface Source { load: () => any } class Rows { filter(fn: (n: number) => boolean) { return [1, 2].filter(fn); } } function load(): unknown { return new Rows(); } /** @type {() => { filter: Function }} */ const rows = load as Source["load"]; const first = rows().filter((n: number) => n > 0)[0];`,
+			wantCount:      1,
+			wantSuggestion: true,
+		},
+		{
+			name:        "ts-source-only-interface-loader-array-autofix",
+			ext:         ".ts",
+			code:        `function load(): unknown { return [1, 2]; } interface Loader<T> { (): T } const rows = load as Loader<number[]>; const first = rows().filter((n: number) => n > 0)[0];`,
+			wantCount:   1,
+			wantAutofix: true,
 		},
 		{
 			name:        "ts-source-only-ordinary-array-autofix",
