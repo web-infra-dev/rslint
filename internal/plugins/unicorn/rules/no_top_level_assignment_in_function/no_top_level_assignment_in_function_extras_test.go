@@ -66,7 +66,11 @@ func TestNoTopLevelAssignmentInFunctionExtras(t *testing.T) {
 			jsValid("let arguments;\nfunction f() {\n\targuments = [];\n}"),
 			jsValid("let arguments;\nfunction f() {\n\tconst g = () => {\n\t\targuments = [];\n\t};\n}"),
 			jsValid("let x = 1;\nif (cond) {\n\tconst x = require('foo');\n\tfunction f() {\n\t\tx = 2;\n\t}\n}"),
+			jsValid("let cache = require('node:path');\nif (debug) {\n\tlet cache = require('node:os');\n\tfunction reset() {\n\t\tcache = null;\n\t}\n}"),
+			jsValid("export {};\nlet cache = require('node:path');\nif (debug) {\n\tlet cache = require('node:os');\n\tfunction reset() {\n\t\tcache = null;\n\t}\n}"),
 			jsValid("/** @typedef {number} N.Foo */\nif (cond) {\n\tconst N = require('n');\n\tfunction f() {\n\t\tN = 1;\n\t}\n}"),
+			tsValid("let N: any = 1;\nif (cond) {\n\tnamespace N {\n\t\texport type T = number;\n\t}\n\tfunction f() {\n\t\tN = 2;\n\t}\n}"),
+			jsValid("let index = 0;\nfunction build() {\n\treturn {\n\t\t[(() => {\n\t\t\tlet index = 1;\n\t\t\tindex++;\n\t\t})()]() {\n\t\t\tconst index = 10;\n\t\t\treturn index;\n\t\t},\n\t};\n}"),
 			tsValid("namespace N {\n\texport const y = 2;\n}\nif (cond) {\n\tnamespace N {\n\t\texport const x = 1;\n\t}\n\tfunction f() {\n\t\tN = {} as any;\n\t}\n}"),
 			tsValid("namespace N {\n\texport type T = number;\n}\nif (cond) {\n\tnamespace N {\n\t\texport const x = 1;\n\t}\n\tfunction f() {\n\t\tN = {} as any;\n\t}\n}"),
 			tsValid("namespace N.Sub {\n\texport const a = 1;\n}\nif (cond) {\n\tnamespace N {\n\t\texport const b = 2;\n\t}\n\tfunction f() {\n\t\tN = {} as any;\n\t}\n}"),
@@ -109,8 +113,6 @@ func TestNoTopLevelAssignmentInFunctionExtras(t *testing.T) {
 			// Documented differences from upstream (ignored in Rslint, reported in upstream).
 			tsValid("interface Map<K, V> {}\nfunction f() {\n\tMap = 1;\n}"),
 			tsValid("type Map = number;\nfunction f() {\n\tMap = 1 as any;\n}"),
-			tsValid("namespace N {\n\texport type T = number;\n}\nfunction f() {\n\tN = {} as any;\n}"),
-			tsValid("namespace N {}\ndeclare namespace M {\n\ttype T = number;\n}\nfunction f() {\n\tN = {} as any;\n\tM = {} as any;\n}"),
 			jsValid("let arguments;\nfunction f(x = (arguments = [])) {}"),
 		},
 		[]rule_tester.InvalidTestCase{
@@ -356,6 +358,24 @@ func TestNoTopLevelAssignmentInFunctionExtras(t *testing.T) {
 				makeError("x", 6, 2, 6, 3),
 			),
 			jsInvalid(
+				"let cache;\nfunction load(local, value) {\n\tif (local) {\n\t\tconst cache = require('node:path');\n\t\treturn cache.sep;\n\t}\n\tcache = value;\n}",
+				makeError("cache", 7, 2, 7, 7),
+			),
+			jsInvalid(
+				"let index = 0;\nfunction build() {\n\treturn {\n\t\t[index++]() {\n\t\t\tconst index = 10;\n\t\t\treturn index;\n\t\t},\n\t};\n}",
+				makeError("index", 4, 4, 4, 9),
+			),
+			jsInvalid(
+				"let index = 0;\nfunction build() {\n\tclass C {\n\t\t[index++]() {\n\t\t\tconst index = 10;\n\t\t\treturn index;\n\t\t}\n\t\tget [++index]() {\n\t\t\tconst index = 10;\n\t\t\treturn index;\n\t\t}\n\t}\n}",
+				makeError("index", 4, 4, 4, 9),
+				makeError("index", 8, 10, 8, 15),
+			),
+			tsInvalid(
+				"namespace N {\n\texport type T = number;\n}\ndeclare namespace M {\n\ttype T = number;\n}\nfunction f() {\n\tN = {} as any;\n\tM = {} as any;\n}",
+				makeError("N", 8, 2, 8, 3),
+				makeError("M", 9, 2, 9, 3),
+			),
+			jsInvalid(
 				"let cache;\nmodule.exports = function build() {\n\tcache = new Map();\n};",
 				makeError("cache", 3, 2, 3, 7),
 			),
@@ -417,13 +437,13 @@ func TestNoTopLevelAssignmentInFunctionExtras(t *testing.T) {
 
 func TestNoTopLevelAssignmentInFunctionNilGuards(t *testing.T) {
 	if listeners := no_top_level_assignment_in_function.NoTopLevelAssignmentInFunctionRule.Run(rule.RuleContext{}, nil); listeners != nil {
-		t.Fatalf("expected nil listeners when SourceFile and Refs are nil, got %v", listeners)
+		t.Fatalf("expected nil listeners when SourceFile is nil, got %v", listeners)
 	}
 	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
-		FileName: tspath.RootedFilePath("/file.js"),
-		PathKey:  tspath.PathKey("/file.js"),
-	}, "let cache;\nfunction f() { cache = 1; }\n", core.ScriptKindJS)
+		FileName: tspath.RootedFilePath("/empty.js"),
+		PathKey:  tspath.PathKey("/empty.js"),
+	}, "", core.ScriptKindJS)
 	if listeners := no_top_level_assignment_in_function.NoTopLevelAssignmentInFunctionRule.Run(rule.RuleContext{SourceFile: sf}, nil); listeners != nil {
-		t.Fatalf("expected nil listeners when Refs is nil, got %v", listeners)
+		t.Fatalf("expected nil listeners when SourceFile has no statements, got %v", listeners)
 	}
 }

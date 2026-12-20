@@ -5,21 +5,11 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/scope"
+	"github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
 )
 
-const (
-	messageID = "no-top-level-assignment-in-function"
-
-	// Only value-space declarations and aliases (imports) can be referenced by
-	// a runtime assignment. Type-only declarations such as interfaces, type
-	// aliases, and non-instantiated namespaces are excluded.
-	valueAndAliasMeaning = ast.SymbolFlagsValue | ast.SymbolFlagsAlias
-
-	// In external modules, tsgo stores exported value bindings (including named
-	// `export default` functions and classes) in SourceFile.Locals with
-	// SymbolFlagsExportValue pointing to their ExportSymbol.
-	topLevelLocalMeaning = valueAndAliasMeaning | ast.SymbolFlagsExportValue
-)
+const messageID = "no-top-level-assignment-in-function"
 
 func buildMessage(name string) rule.RuleMessage {
 	return rule.RuleMessage{
@@ -37,44 +27,21 @@ var NoTopLevelAssignmentInFunctionRule = rule.Rule{
 	Name:   "unicorn/no-top-level-assignment-in-function",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		if ctx.SourceFile == nil || ctx.Refs == nil {
-			return nil
-		}
-		if ctx.SourceFile.Statements == nil || len(ctx.SourceFile.Statements.Nodes) == 0 {
+		if ctx.SourceFile == nil || ctx.SourceFile.Statements == nil || len(ctx.SourceFile.Statements.Nodes) == 0 {
 			return nil
 		}
 
 		sf := ctx.SourceFile
-		sfNode := sf.AsNode()
-		locals := sf.Locals
-
-		// Every exported top-level value declaration (including named default
-		// exports) has a SymbolFlagsExportValue entry in sf.Locals. The only
-		// top-level value/alias binding stored exclusively in sfSym.Exports()
-		// is `export import x = ...`.
 		var exports ast.SymbolTable
 		if ast.IsExternalModule(sf) {
-			if sfSym := sfNode.Symbol(); sfSym != nil {
-				for _, stmt := range sf.Statements.Nodes {
-					if stmt != nil && stmt.Kind == ast.KindImportEqualsDeclaration &&
-						ast.HasSyntacticModifier(stmt, ast.ModifierFlagsExport) {
-						exports = sfSym.Exports()
-						break
-					}
-				}
+			if sfSym := sf.AsNode().Symbol(); sfSym != nil {
+				exports = sfSym.Exports()
 			}
-		}
-
-		// Skip files with no top-level value or import declarations (e.g.
-		// type-only modules, barrel re-exports, or declaration-less scripts).
-		if exports == nil && !hasAnyTopLevelLocal(locals) {
-			return nil
 		}
 
 		c := &topLevelWriteChecker{
 			ctx:     ctx,
-			sfNode:  sfNode,
-			locals:  locals,
+			locals:  sf.Locals,
 			exports: exports,
 		}
 
@@ -110,10 +77,11 @@ var NoTopLevelAssignmentInFunctionRule = rule.Rule{
 }
 
 type topLevelWriteChecker struct {
-	ctx     rule.RuleContext
-	sfNode  *ast.Node
-	locals  ast.SymbolTable
-	exports ast.SymbolTable
+	ctx              rule.RuleContext
+	locals           ast.SymbolTable
+	exports          ast.SymbolTable
+	scopes           *scope.Manager
+	hasTopLevelValue bool
 	// pending holds matched direct targets of an enclosing destructuring
 	// assignment or for-in/for-of target so inner expression writes (computed
 	// keys, default-value assignments/RHS, member indices) are emitted in exact
@@ -141,11 +109,11 @@ func (c *topLevelWriteChecker) checkBinaryExpression(node *ast.Node) {
 	}
 	switch target.Kind {
 	case ast.KindIdentifier:
-		if cand := c.candidateSymbol(target.Text()); cand != nil && isInsideFunction(node) {
-			c.checkIdentifierWrite(target, cand, false)
+		if c.mayBeTopLevel(target.Text()) && isInsideFunction(node) {
+			c.checkIdentifierWrite(target, false)
 		}
 	case ast.KindArrayLiteralExpression, ast.KindObjectLiteralExpression:
-		if isInsideFunction(node) {
+		if (c.scopes == nil || c.hasTopLevelValue) && isInsideFunction(node) {
 			c.checkDestructuringTarget(target)
 		}
 	}
@@ -178,11 +146,11 @@ func (c *topLevelWriteChecker) checkForInOrOf(node *ast.Node) {
 	}
 	switch target.Kind {
 	case ast.KindIdentifier:
-		if cand := c.candidateSymbol(target.Text()); cand != nil && isInsideFunction(node) {
-			c.checkIdentifierWrite(target, cand, false)
+		if c.mayBeTopLevel(target.Text()) && isInsideFunction(node) {
+			c.checkIdentifierWrite(target, false)
 		}
 	case ast.KindArrayLiteralExpression, ast.KindObjectLiteralExpression:
-		if isInsideFunction(node) {
+		if (c.scopes == nil || c.hasTopLevelValue) && isInsideFunction(node) {
 			c.checkDestructuringTarget(target)
 		}
 	}
@@ -190,10 +158,9 @@ func (c *topLevelWriteChecker) checkForInOrOf(node *ast.Node) {
 
 func (c *topLevelWriteChecker) checkSimpleTarget(rawTarget, container *ast.Node) {
 	target := unwrapAssignableTarget(rawTarget)
-	if target != nil && target.Kind == ast.KindIdentifier {
-		if cand := c.candidateSymbol(target.Text()); cand != nil && isInsideFunction(container) {
-			c.checkIdentifierWrite(target, cand, false)
-		}
+	if target != nil && target.Kind == ast.KindIdentifier &&
+		c.mayBeTopLevel(target.Text()) && isInsideFunction(container) {
+		c.checkIdentifierWrite(target, false)
 	}
 }
 
@@ -209,8 +176,8 @@ func (c *topLevelWriteChecker) checkDestructuringTarget(target *ast.Node) {
 	}
 	switch target.Kind {
 	case ast.KindIdentifier:
-		if cand := c.candidateSymbol(target.Text()); cand != nil {
-			c.checkIdentifierWrite(target, cand, true)
+		if c.mayBeTopLevel(target.Text()) {
+			c.checkIdentifierWrite(target, true)
 		}
 	case ast.KindArrayLiteralExpression:
 		elements := target.AsArrayLiteralExpression().Elements
@@ -239,10 +206,8 @@ func (c *topLevelWriteChecker) checkDestructuringTarget(target *ast.Node) {
 			switch prop.Kind {
 			case ast.KindShorthandPropertyAssignment:
 				// `({ cache } = obj)` and `({ cache = 1 } = obj)`
-				if name := prop.Name(); name != nil && name.Kind == ast.KindIdentifier {
-					if cand := c.candidateSymbol(name.Text()); cand != nil {
-						c.checkIdentifierWrite(name, cand, true)
-					}
+				if name := prop.Name(); name != nil && name.Kind == ast.KindIdentifier && c.mayBeTopLevel(name.Text()) {
+					c.checkIdentifierWrite(name, true)
 				}
 			case ast.KindPropertyAssignment:
 				// `({ key: cache } = obj)`
@@ -255,39 +220,42 @@ func (c *topLevelWriteChecker) checkDestructuringTarget(target *ast.Node) {
 	}
 }
 
-func (c *topLevelWriteChecker) candidateSymbol(name string) *ast.Symbol {
-	if sym := c.locals.Get(name); sym != nil && sym.Flags()&topLevelLocalMeaning != 0 {
-		return sym
+// mayBeTopLevel is a cheap, allocation-free name-presence filter so writes to
+// purely local names do not trigger full scope-tree construction. Once the
+// scope graph is loaded, it checks scopes.Global directly.
+func (c *topLevelWriteChecker) mayBeTopLevel(name string) bool {
+	if c.scopes != nil {
+		return c.hasTopLevelValue && len(c.scopes.Global.ByName[name]) > 0
 	}
-	if c.exports != nil {
-		if sym := c.exports.Get(name); sym != nil && sym.Flags()&ast.SymbolFlagsAlias != 0 &&
-			ast.GetDeclarationOfKind(sym, ast.KindImportEqualsDeclaration) != nil {
-			return sym
-		}
+	if c.locals == nil && c.exports == nil {
+		return true
 	}
-	return nil
+	return c.locals.Get(name) != nil || c.exports.Get(name) != nil
 }
 
-func (c *topLevelWriteChecker) checkIdentifierWrite(id *ast.Node, cand *ast.Symbol, deferReport bool) {
-	sym := c.ctx.Refs.ResolveInFileWithMeaning(id, valueAndAliasMeaning)
-	if sym == nil {
-		// When `export default interface I {}` merges with `export default function foo() {}`,
-		// NameResolver only checks the first declaration's local name ("I") on the
-		// `"default"` export symbol. When no inner binding shadowed `id`, recover
-		// the default export symbol from its local ExportValue proxy.
-		if cand.Flags()&ast.SymbolFlagsExportValue != 0 {
-			if exp := cand.ExportSymbol(); exp != nil && exp.Name() == ast.InternalSymbolNameDefault {
-				sym = exp
+func (c *topLevelWriteChecker) ensureScopes() bool {
+	if c.scopes == nil {
+		c.scopes = scopeanalysis.Declarations(c.ctx)
+		for _, v := range c.scopes.Global.Vars {
+			if v.Kind.DeclaresValue() {
+				c.hasTopLevelValue = true
+				break
 			}
 		}
-		if sym == nil {
-			return
-		}
 	}
-	if sym != cand && sym != cand.ExportSymbol() {
+	return c.hasTopLevelValue
+}
+
+func (c *topLevelWriteChecker) checkIdentifierWrite(id *ast.Node, deferReport bool) {
+	if !c.ensureScopes() {
 		return
 	}
-	if !isTopLevelVariableSymbol(sym, id, c.sfNode) {
+	name := id.Text()
+	if len(c.scopes.Global.ByName[name]) == 0 {
+		return
+	}
+	decls := c.scopes.ResolveValueAt(id, name)
+	if len(decls) == 0 || decls[0].Scope != c.scopes.Global {
 		return
 	}
 	if deferReport {
@@ -297,7 +265,7 @@ func (c *topLevelWriteChecker) checkIdentifierWrite(id *ast.Node, cand *ast.Symb
 	if len(c.pending) > 0 {
 		c.flushPendingBefore(id.Pos())
 	}
-	c.ctx.ReportNode(id, buildMessage(id.Text()))
+	c.ctx.ReportNode(id, buildMessage(name))
 }
 
 func (c *topLevelWriteChecker) enqueuePending(id *ast.Node) {
@@ -325,15 +293,6 @@ func (c *topLevelWriteChecker) flushPendingBefore(limit int) {
 	}
 }
 
-func hasAnyTopLevelLocal(table ast.SymbolTable) bool {
-	for i := range table.Len() {
-		if sym := table.SymbolAt(i); sym != nil && sym.Flags()&topLevelLocalMeaning != 0 {
-			return true
-		}
-	}
-	return false
-}
-
 // unwrapAssignableTarget strips parenthesized expressions, TypeScript type and
 // non-null assertions (`as`, `<T>`, `!`), and JavaScript JSDoc `@type` /
 // `@satisfies` cast wrappers. Authored TypeScript `satisfies` expressions are
@@ -357,147 +316,6 @@ func unwrapAssignableTarget(node *ast.Node) *ast.Node {
 		}
 	}
 	return nil
-}
-
-// isTopLevelVariableSymbol reports whether sym has an authored top-level value
-// declaration in sfNode that id actually binds to (rather than a class
-// declaration's inner binding or a block-scoped shadow that tsgo's binder
-// merged into SourceFile.Locals).
-func isTopLevelVariableSymbol(sym *ast.Symbol, id, sfNode *ast.Node) bool {
-	if sym == nil {
-		return false
-	}
-	isDefaultExport := sym.Name() == ast.InternalSymbolNameDefault
-	hasTopLevelDecl := false
-	for _, decl := range sym.Declarations() {
-		if isDefaultExport && !declarationMatchesLocalName(decl, id.Text()) {
-			continue
-		}
-		if isInnerShadowingDeclaration(decl, id, sfNode) {
-			return false
-		}
-		if !hasTopLevelDecl && isTopLevelDeclaration(decl, sfNode) {
-			hasTopLevelDecl = true
-		}
-	}
-	return hasTopLevelDecl
-}
-
-func declarationMatchesLocalName(decl *ast.Node, name string) bool {
-	if decl == nil {
-		return false
-	}
-	declName := decl.Name()
-	return declName != nil && declName.Kind == ast.KindIdentifier && declName.Text() == name
-}
-
-func isInnerShadowingDeclaration(decl, id, sfNode *ast.Node) bool {
-	if decl == nil {
-		return false
-	}
-	switch decl.Kind {
-	case ast.KindClassDeclaration:
-		// A class declaration creates a separate immutable inner binding inside
-		// its own heritage clauses and body; writes there target that inner
-		// binding even if the class merges with a namespace.
-		return isInsideClassScope(id, decl)
-	case ast.KindVariableDeclaration, ast.KindBindingElement:
-		// In JS files, tsgo binds block-scoped `const/let x = require(...)`
-		// into SourceFile.Locals as an alias, merging it with a top-level
-		// binding of the same name.
-		declList := utils.GetDeclListForSymbolDecl(decl)
-		if declList == nil || utils.IsVarKeyword(declList) {
-			return false
-		}
-		block := ast.GetEnclosingBlockScopeContainer(declList)
-		return block != nil && block != sfNode && isNodeInRange(id, block) && ast.IsNodeDescendantOf(id, block)
-	case ast.KindModuleDeclaration:
-		// tsgo attaches block-nested namespaces to SourceFile.Locals; an
-		// instantiated non-dotted one shadows a merged top-level namespace
-		// inside its lexical block.
-		if isJSDocReparsed(decl) || utils.IsQualifiedNamespaceSegment(decl) || !ast.IsInstantiatedModule(decl, true) {
-			return false
-		}
-		if block := utils.LexicalBlockOfNamespace(decl); block != nil {
-			return isNodeInRange(id, block) && ast.IsNodeDescendantOf(id, block)
-		}
-	}
-	return false
-}
-
-func isTopLevelDeclaration(decl, sfNode *ast.Node) bool {
-	if decl == nil {
-		return false
-	}
-	switch decl.Kind {
-	case ast.KindVariableDeclaration, ast.KindBindingElement:
-		declList := utils.GetDeclListForSymbolDecl(decl)
-		if declList == nil {
-			// Parameter or catch-clause binding.
-			return false
-		}
-		if utils.IsVarKeyword(declList) {
-			// `var` hoists to the nearest function, static block, module, or source file.
-			return utils.FindEnclosingScope(declList) == sfNode
-		}
-		return ast.GetEnclosingBlockScopeContainer(declList) == sfNode
-
-	case ast.KindFunctionDeclaration,
-		ast.KindClassDeclaration,
-		ast.KindEnumDeclaration,
-		ast.KindImportEqualsDeclaration:
-		return ast.GetEnclosingBlockScopeContainer(decl) == sfNode
-
-	case ast.KindImportClause,
-		ast.KindImportSpecifier,
-		ast.KindNamespaceImport:
-		// RefStore only retains a JSDoc-reparsed `@import` symbol when a real
-		// top-level `import` declaration for the same name collided with it on
-		// SymbolFlagsAliasExcludes.
-		return ast.GetEnclosingBlockScopeContainer(decl) == sfNode || isJSDocReparsed(decl)
-
-	case ast.KindModuleDeclaration:
-		if isJSDocReparsed(decl) ||
-			ast.IsGlobalScopeAugmentation(decl) ||
-			utils.IsQualifiedNamespaceSegment(decl) ||
-			!ast.IsInstantiatedModule(decl, true) {
-			return false
-		}
-		name := decl.Name()
-		return name != nil && name.Kind == ast.KindIdentifier &&
-			ast.GetEnclosingBlockScopeContainer(decl) == sfNode
-	}
-	return false
-}
-
-func isJSDocReparsed(node *ast.Node) bool {
-	for current := node; current != nil; current = current.Parent {
-		if current.Flags&ast.NodeFlagsReparsed != 0 {
-			return true
-		}
-	}
-	return false
-}
-
-func isNodeInRange(node, container *ast.Node) bool {
-	return node.Pos() >= container.Pos() && node.End() <= container.End()
-}
-
-// isInsideClassScope reports whether node lies inside classDecl's own inner
-// class scope (heritage clauses and members), excluding class-level decorators
-// which evaluate in the enclosing scope.
-func isInsideClassScope(node, classDecl *ast.Node) bool {
-	if !isNodeInRange(node, classDecl) {
-		return false
-	}
-	child := node
-	for current := node.Parent; current != nil; current = current.Parent {
-		if current == classDecl {
-			return child.Kind != ast.KindDecorator
-		}
-		child = current
-	}
-	return false
 }
 
 // isInsideFunction reports whether node lies inside a runtime function body or
