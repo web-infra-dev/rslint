@@ -33,6 +33,10 @@ func TestNoUnreadableForOfExpressionExtras(t *testing.T) {
 		validCase("for (const x of (getItems)<number>()) {}", "case.ts"),
 		validCase("for (const x of getItems<number>) {}", "case.ts"),
 		validCase("for (const x of items) { use(<Row key={x.id} />); }", "case.tsx"),
+		validCase(`const palette = { values: () => ['red', 'blue'] };
+const Colors = palette.values();
+type Colors = (typeof Colors)[number];
+for (const color of Colors.map(color => color.toUpperCase())) {}`, "case.ts"),
 		{
 			Code: "for (const x of Iterator.from(items).map(fn)) {}", FileName: "case.js",
 			LanguageOptions: rule.LanguageOptions{SourceType: "module", ECMAVersion: 2024},

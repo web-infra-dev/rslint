@@ -1,0 +1,8 @@
+{
+  "extends": "../../tsconfig.virtual.json",
+  "compilerOptions": {
+    "lib": ["es2015", "es2017", "esnext", "DOM"],
+    "moduleDetection": "force"
+  },
+  "include": ["../../src/virtual.*"]
+}

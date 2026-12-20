@@ -99,6 +99,8 @@ func TestPreferIncludesExtras(t *testing.T) {
 		{Code: `let p = /a/; "/a/".indexOf(p) !== -1;`, FileName: "case.js"},
 		// JS iterator unions / inferred generator returns under allowJs + ESNext lib.
 		{Code: "/** @type {string[] | IteratorObject<string>} */\nconst values = getValues();\nvalues.some(value => value === \"a\");", FileName: "case.js"},
+		{Code: "/** @returns {IteratorObject<number>} */\nfunction getRows() {\n  return [1, 2].values();\n}\n/** @type {IteratorObject<number> | number[]} */\nconst rows = getRows();\nrows.some(x => x === 2);", FileName: "case.js"},
+		{Code: "/** @returns {IteratorObject<number>} */\nfunction getRows() {\n  return [1, 2].values();\n}\n/** @type {any} */\nconst rows = getRows();\nrows.some(x => x === 2);", FileName: "case.js"},
 		{Code: `function* gen() { yield "a"; } const values = flag ? ["a"] : gen(); values.some(value => value === "a");`, FileName: "case.js"},
 		{Code: `const set = new Set(["a", "b"]); function getIter() { return set.values(); } getIter().some(value => value === "a");`, FileName: "case.js"},
 		// Inline JSDoc cast widening the search value in `.some()`.
@@ -285,6 +287,19 @@ func TestPreferIncludesExtras(t *testing.T) {
 				Column:    5,
 				EndLine:   1,
 				EndColumn: 14,
+			}},
+		},
+		{
+			FileName: "case.js",
+			Code:     "/** @deprecated */\nconst rows = [1, 2];\nrows.some(x => x === 2);",
+			Output:   []string{"/** @deprecated */\nconst rows = [1, 2];\nrows.includes(2);"},
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "prefer-includes-over-some/error",
+				Message:   "Use `.includes()` instead of `.some()` when checking value existence.",
+				Line:      3,
+				Column:    6,
+				EndLine:   3,
+				EndColumn: 10,
 			}},
 		},
 	}
@@ -571,6 +586,36 @@ func TestPreferIncludesSourceOnlyExtras(t *testing.T) {
 			file:      "case.js",
 			code:      `values.some(x => x === )`,
 			wantCount: 0,
+		},
+		{
+			name: "const initialized from iterator-returning call skips some rewrite under wider jsdoc union",
+			file: "case.js",
+			code: `/** @returns {IteratorObject<number>} */
+function getRows() {
+  return [1, 2].values();
+}
+/** @type {IteratorObject<number> | number[]} */
+const rows = getRows();
+rows.some(x => x === 2);`,
+			wantCount: 0,
+		},
+		{
+			name: "const initialized from iterator-returning call skips some rewrite under jsdoc any",
+			file: "case.js",
+			code: `/** @returns {IteratorObject<number>} */
+function getRows() {
+  return [1, 2].values();
+}
+/** @type {any} */
+const rows = getRows();
+rows.some(x => x === 2);`,
+			wantCount: 0,
+		},
+		{
+			name:      "deprecated tag on plain array does not panic and still reports some",
+			file:      "case.js",
+			code:      "/** @deprecated */\nconst rows = [1, 2];\nrows.some(x => x === 2);",
+			wantCount: 1,
 		},
 	}
 

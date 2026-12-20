@@ -40,24 +40,36 @@ func UnwrapIteratorExpression(node *ast.Node) *ast.Node {
 
 // IsIteratorExpression reports whether the expression produces a known iterator.
 func IsIteratorExpression(ctx *rule.RuleContext, expression *ast.Node) bool {
-	return isIteratorExpression(ctx, expression, make(map[*ast.Node]struct{}))
+	if ctx == nil {
+		return false
+	}
+	return isIteratorExpression(ctx, expression, nil)
 }
 
-// IsLazyIteratorHelperCall matches a lazy helper called on a known iterator.
-func IsLazyIteratorHelperCall(ctx *rule.RuleContext, node *ast.Node) bool {
+// MatchLazyIteratorHelperCall matches a lazy helper called on a known iterator.
+func MatchLazyIteratorHelperCall(ctx *rule.RuleContext, node *ast.Node) (DotMethodCall, bool) {
+	if ctx == nil {
+		return DotMethodCall{}, false
+	}
 	call, ok := MatchDotMethodCall(node, lazyIteratorHelperCall)
-	return ok && IsIteratorExpression(ctx, call.Object)
+	if !ok || !IsIteratorExpression(ctx, call.Object) {
+		return DotMethodCall{}, false
+	}
+	return call, true
 }
 
-func isIteratorExpression(ctx *rule.RuleContext, expression *ast.Node, visited map[*ast.Node]struct{}) bool {
+// IsLazyIteratorHelperCall reports whether node is a lazy helper called on a
+// known iterator.
+func IsLazyIteratorHelperCall(ctx *rule.RuleContext, node *ast.Node) bool {
+	_, ok := MatchLazyIteratorHelperCall(ctx, node)
+	return ok
+}
+
+func isIteratorExpression(ctx *rule.RuleContext, expression *ast.Node, visited map[*ast.Symbol]struct{}) bool {
 	node := UnwrapIteratorExpression(expression)
 	if node == nil {
 		return false
 	}
-	if _, seen := visited[node]; seen {
-		return false
-	}
-	visited[node] = struct{}{}
 
 	switch node.Kind {
 	case ast.KindCallExpression:
@@ -65,14 +77,30 @@ func isIteratorExpression(ctx *rule.RuleContext, expression *ast.Node, visited m
 			return true
 		}
 	case ast.KindIdentifier:
-		if value := immutableValue(ctx, node); value != nil && isIteratorExpression(ctx, value, visited) {
-			return true
+		symbol := ctx.Refs.ResolveInFile(node)
+		if value := constUnannotatedInitializerOfSymbol(symbol); value != nil {
+			if visited != nil {
+				if _, seen := visited[symbol]; seen {
+					return false
+				}
+			} else {
+				visited = make(map[*ast.Symbol]struct{}, 4)
+			}
+			visited[symbol] = struct{}{}
+			if isIteratorExpression(ctx, value, visited) && bindingIsUnchanged(ctx, symbol) {
+				return true
+			}
+			if node == expression {
+				return isKnownIteratorIdentifierType(ctx, expression, symbol, false)
+			}
+		} else if node == expression {
+			return isKnownIteratorIdentifierType(ctx, expression, symbol, true)
 		}
 	}
 	return isKnownIteratorType(ctx, expression)
 }
 
-func isIteratorCall(ctx *rule.RuleContext, node *ast.Node, visited map[*ast.Node]struct{}) bool {
+func isIteratorCall(ctx *rule.RuleContext, node *ast.Node, visited map[*ast.Symbol]struct{}) bool {
 	call, ok := MatchDotMethodCall(node, iteratorMethodCall)
 	if ok {
 		args := node.Arguments()
@@ -88,7 +116,10 @@ func isIteratorCall(ctx *rule.RuleContext, node *ast.Node, visited map[*ast.Node
 		return len(args) > 0 && matchesMethodName(method, lazyIteratorHelperCall) &&
 			isIteratorExpression(ctx, call.Object, visited)
 	}
-	return !ast.IsOptionalChainRoot(node) && isSynchronousGenerator(ctx, node.Expression(), visited)
+	if ast.IsOptionalChainRoot(node) {
+		return false
+	}
+	return isSynchronousGenerator(ctx, node.Expression(), visited)
 }
 
 func isGlobalIterator(ctx *rule.RuleContext, node *ast.Node) bool {
@@ -111,25 +142,51 @@ func isGlobalName(ctx *rule.RuleContext, node *ast.Node, name string) bool {
 		ctx.Globals.Access(name).IsDeclared() && ctx.Refs.IsGlobalReference(node)
 }
 
-func immutableValue(ctx *rule.RuleContext, identifier *ast.Node) *ast.Node {
-	symbol := ctx.Refs.ResolveInFile(identifier)
-	if symbol == nil || len(symbol.Declarations()) != 1 {
+// singleAuthoredDeclaration returns symbol's unique authored declaration,
+// ignoring synthetic declarations reparsed by tsgo from JSDoc comments (such
+// as `@overload` or `@typedef`). Authored TypeScript declarations (such as
+// `type` or `interface` sharing a name with a value) remain counted to match
+// Unicorn's single-definition guard.
+func singleAuthoredDeclaration(symbol *ast.Symbol) *ast.Node {
+	if symbol == nil {
 		return nil
 	}
-	declaration := symbol.Declarations()[0]
-	switch declaration.Kind {
-	case ast.KindFunctionDeclaration:
-		if bindingIsUnchanged(ctx, symbol) {
-			return declaration
+	decls := symbol.Declarations()
+	if len(decls) == 1 {
+		if decls[0] == nil || utils.IsJSDocSyntaxNode(decls[0]) {
+			return nil
 		}
-	case ast.KindVariableDeclaration:
-		if value := declaration.Initializer(); value != nil && ast.IsVarConst(declaration) &&
-			(declaration.Type() == nil || utils.IsJSDocSyntaxNode(declaration.Type())) &&
-			bindingIsUnchanged(ctx, symbol) {
-			return value
-		}
+		return decls[0]
 	}
-	return nil
+	var found *ast.Node
+	for _, decl := range decls {
+		if decl == nil || utils.IsJSDocSyntaxNode(decl) {
+			continue
+		}
+		if found != nil {
+			return nil
+		}
+		found = decl
+	}
+	return found
+}
+
+func constUnannotatedInitializer(declaration *ast.Node) *ast.Node {
+	if declaration == nil || declaration.Kind != ast.KindVariableDeclaration {
+		return nil
+	}
+	value := declaration.Initializer()
+	if value == nil || !ast.IsVarConst(declaration) {
+		return nil
+	}
+	if declType := declaration.Type(); declType != nil && !utils.IsJSDocSyntaxNode(declType) {
+		return nil
+	}
+	return value
+}
+
+func constUnannotatedInitializerOfSymbol(symbol *ast.Symbol) *ast.Node {
+	return constUnannotatedInitializer(singleAuthoredDeclaration(symbol))
 }
 
 type unchangedBindingCacheKey struct{}
@@ -147,20 +204,42 @@ func bindingIsUnchanged(ctx *rule.RuleContext, symbol *ast.Symbol) bool {
 	return unchanged
 }
 
-func isSynchronousGenerator(ctx *rule.RuleContext, node *ast.Node, visited map[*ast.Node]struct{}) bool {
-	for node != nil {
-		node = UnwrapIteratorExpression(node)
-		if _, seen := visited[node]; seen {
+func isSynchronousGeneratorFunction(node *ast.Node) bool {
+	body := node.BodyData()
+	return body != nil && body.AsteriskToken != nil && !ast.HasSyntacticModifier(node, ast.ModifierFlagsAsync)
+}
+
+func isSynchronousGenerator(ctx *rule.RuleContext, node *ast.Node, visited map[*ast.Symbol]struct{}) bool {
+	node = UnwrapIteratorExpression(node)
+	if node == nil {
+		return false
+	}
+	switch node.Kind {
+	case ast.KindFunctionDeclaration, ast.KindFunctionExpression:
+		return isSynchronousGeneratorFunction(node)
+	case ast.KindIdentifier:
+		symbol := ctx.Refs.ResolveInFile(node)
+		decl := singleAuthoredDeclaration(symbol)
+		if decl == nil {
 			return false
 		}
-		visited[node] = struct{}{}
-		switch node.Kind {
-		case ast.KindFunctionDeclaration, ast.KindFunctionExpression:
-			return node.BodyData().AsteriskToken != nil && !ast.HasSyntacticModifier(node, ast.ModifierFlagsAsync)
-		case ast.KindIdentifier:
-			node = immutableValue(ctx, node)
-		default:
-			return false
+		switch decl.Kind {
+		case ast.KindFunctionDeclaration:
+			return isSynchronousGeneratorFunction(decl) && bindingIsUnchanged(ctx, symbol)
+		case ast.KindVariableDeclaration:
+			value := constUnannotatedInitializer(decl)
+			if value == nil {
+				return false
+			}
+			if visited != nil {
+				if _, seen := visited[symbol]; seen {
+					return false
+				}
+			} else {
+				visited = make(map[*ast.Symbol]struct{}, 4)
+			}
+			visited[symbol] = struct{}{}
+			return isSynchronousGenerator(ctx, value, visited) && bindingIsUnchanged(ctx, symbol)
 		}
 	}
 	return false

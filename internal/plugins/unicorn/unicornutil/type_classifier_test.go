@@ -27,6 +27,9 @@ declare const unknownValue: unknown;
 declare const mixedValue: string | number;
 declare const nonTargetUnion: number | boolean;
 declare const nullableString: string | null;
+declare const nullishOnly: null | undefined;
+declare const undefinedOnly: undefined;
+function constrainedNullish<T extends undefined>(empty: T) { return empty; }
 declare const stringIntersection: string & {brand: true};
 function constrained<T extends string>(value: T) { return value; }
 interface Text extends String {}
@@ -42,6 +45,8 @@ void unknownValue;
 void mixedValue;
 void nonTargetUnion;
 void nullableString;
+void nullishOnly;
+void undefinedOnly;
 void stringIntersection;
 void inheritedString;
 void inheritedClassString;
@@ -96,6 +101,9 @@ void inheritedClassConstructor;
 	options.AllowNullishInMixedUnion = true
 	nullable := findReferenceIdentifier(t, sourceFile, "nullableString")
 	assert.Equal(t, ClassifyType(ctx, typeChecker.GetTypeAtLocation(nullable), options), TypeTarget)
+	assert.Equal(t, ClassifyType(ctx, typeChecker.GetTypeAtLocation(findReferenceIdentifier(t, sourceFile, "undefinedOnly")), options), TypeNullish)
+	assert.Equal(t, ClassifyType(ctx, typeChecker.GetTypeAtLocation(findReferenceIdentifier(t, sourceFile, "nullishOnly")), options), TypeNullish)
+	assert.Equal(t, ClassifyType(ctx, typeChecker.GetTypeAtLocation(findReferenceIdentifier(t, sourceFile, "empty")), options), TypeNullish)
 
 	arrayOptions := TypeClassifierOptions{
 		TargetTypeNames:          utils.NewSetFromItems("Array", "ReadonlyArray"),

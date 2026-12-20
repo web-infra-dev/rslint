@@ -43,26 +43,38 @@ func valueTypeAnnotation(ctx rule.RuleContext, declaration *ast.Node, recoverJSD
 			if tags := doc.AsJSDoc().Tags; tags != nil {
 				for _, tag := range tags.Nodes {
 					originalTag := tag
-					if source != "" && tag.TypeExpression() != nil {
-						tag = adaptClosureCallableTag(tag, source, declaration)
-					}
 					var expression *ast.Node
 					switch tag.Kind {
 					case ast.KindJSDocParameterTag:
+						if declaration.Kind != ast.KindParameter || !ast.IsIdentifier(declaration.Name()) {
+							continue
+						}
+						if source != "" && tag.AsJSDocParameterOrPropertyTag().TypeExpression != nil {
+							tag = adaptClosureCallableTag(tag, source, declaration)
+						}
 						parameter := tag.AsJSDocParameterOrPropertyTag()
-						if declaration.Kind == ast.KindParameter && ast.IsIdentifier(declaration.Name()) &&
-							ast.IsIdentifier(parameter.Name()) && parameter.Name().Text() == declaration.Name().Text() {
+						if ast.IsIdentifier(parameter.Name()) && parameter.Name().Text() == declaration.Name().Text() {
 							expression = parameter.TypeExpression
 							optional = optional || parameter.IsBracketed
 						}
 					case ast.KindJSDocTypeTag:
-						if declaration.Kind == ast.KindVariableDeclaration {
-							expression = tag.AsJSDocTypeTag().TypeExpression
+						if declaration.Kind != ast.KindVariableDeclaration {
+							continue
 						}
+						if source != "" && tag.AsJSDocTypeTag().TypeExpression != nil {
+							tag = adaptClosureCallableTag(tag, source, declaration)
+						}
+						expression = tag.AsJSDocTypeTag().TypeExpression
 					case ast.KindJSDocReturnTag:
-						if ast.IsFunctionLike(declaration) {
-							expression = tag.AsJSDocReturnTag().TypeExpression
+						if !ast.IsFunctionLike(declaration) {
+							continue
 						}
+						if source != "" && tag.AsJSDocReturnTag().TypeExpression != nil {
+							tag = adaptClosureCallableTag(tag, source, declaration)
+						}
+						expression = tag.AsJSDocReturnTag().TypeExpression
+					default:
+						continue
 					}
 					if expression != nil {
 						if annotation == nil || tag != originalTag {
@@ -233,30 +245,35 @@ func CallableReturnTypeAnnotation(ctx rule.RuleContext, declaration *ast.Node) *
 				continue
 			}
 			for _, tag := range doc.AsJSDoc().Tags.Nodes {
-				if tag.TypeExpression() == nil {
-					continue
-				}
 				if parameter {
 					if tag.Kind != ast.KindJSDocParameterTag || !ast.IsIdentifier(declaration.Name()) {
 						continue
 					}
-					if !ast.IsIdentifier(tag.Name()) {
+					param := tag.AsJSDocParameterOrPropertyTag()
+					if param.TypeExpression == nil || !ast.IsIdentifier(param.Name()) {
 						continue
 					}
-					if name := tag.Name().Text(); name != "" && name != declaration.Name().Text() {
+					if name := param.Name().Text(); name != "" && name != declaration.Name().Text() {
 						continue
 					}
 					tag = adaptClosureCallableTag(tag, source, declaration)
-					param := tag.AsJSDocParameterOrPropertyTag()
-					if !param.IsBracketed && ast.IsIdentifier(param.Name()) && param.Name().Text() == declaration.Name().Text() {
+					param = tag.AsJSDocParameterOrPropertyTag()
+					if !param.IsBracketed && param.TypeExpression != nil && ast.IsIdentifier(param.Name()) && param.Name().Text() == declaration.Name().Text() {
 						return callableBindingReturnType(param.TypeExpression.Type())
 					}
 				} else if ast.IsJSDocReturnTag(tag) {
-					return tag.TypeExpression().Type()
+					if expr := tag.AsJSDocReturnTag().TypeExpression; expr != nil {
+						return expr.Type()
+					}
 				} else if ast.IsJSDocTypeTag(tag) {
+					if tag.AsJSDocTypeTag().TypeExpression == nil {
+						continue
+					}
 					tag = adaptClosureCallableTag(tag, source, declaration)
-					if result := callableBindingReturnType(tag.TypeExpression().Type()); result != nil {
-						return result
+					if expr := tag.AsJSDocTypeTag().TypeExpression; expr != nil {
+						if result := callableBindingReturnType(expr.Type()); result != nil {
+							return result
+						}
 					}
 				}
 			}
@@ -331,6 +348,9 @@ func callableJSDoc(ctx rule.RuleContext, host *ast.Node) ([]*ast.Node, string) {
 	}
 	// tsgo may attach a same-line JSDoc as trailing trivia of the previous
 	// statement. Use the closest comment in this node's leading trivia.
+	if ctx.Comments == nil {
+		return nil, ""
+	}
 	start, end := host.Pos(), scanner.SkipTrivia(source, host.Pos())
 	if !strings.Contains(source[start:end], "/**") {
 		return nil, ""
