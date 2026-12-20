@@ -78,38 +78,26 @@ func isIteratorExpression(ctx *rule.RuleContext, expression *ast.Node, visited m
 		}
 	case ast.KindIdentifier:
 		symbol := ctx.Refs.ResolveInFile(node)
-		if isSyntacticIteratorBinding(ctx, symbol, visited) {
-			return true
-		}
-		if node == expression {
-			return isKnownIteratorIdentifierType(ctx, expression, symbol)
+		if value := constUnannotatedInitializerOfSymbol(symbol); value != nil {
+			if visited != nil {
+				if _, seen := visited[symbol]; seen {
+					return false
+				}
+			} else {
+				visited = make(map[*ast.Symbol]struct{}, 4)
+			}
+			visited[symbol] = struct{}{}
+			if isIteratorExpression(ctx, value, visited) && bindingIsUnchanged(ctx, symbol) {
+				return true
+			}
+			if node == expression {
+				return isKnownIteratorIdentifierType(ctx, expression, symbol, false)
+			}
+		} else if node == expression {
+			return isKnownIteratorIdentifierType(ctx, expression, symbol, true)
 		}
 	}
 	return isKnownIteratorType(ctx, expression)
-}
-
-func isSyntacticIteratorBinding(ctx *rule.RuleContext, symbol *ast.Symbol, visited map[*ast.Symbol]struct{}) bool {
-	value := UnwrapIteratorExpression(constUnannotatedInitializerOfSymbol(symbol))
-	if value == nil {
-		return false
-	}
-	switch value.Kind {
-	case ast.KindCallExpression, ast.KindIdentifier:
-	default:
-		return false
-	}
-	if visited != nil {
-		if _, seen := visited[symbol]; seen {
-			return false
-		}
-	} else {
-		visited = make(map[*ast.Symbol]struct{}, 4)
-	}
-	visited[symbol] = struct{}{}
-	if value.Kind == ast.KindCallExpression {
-		return isIteratorCall(ctx, value, visited) && bindingIsUnchanged(ctx, symbol)
-	}
-	return isSyntacticIteratorBinding(ctx, ctx.Refs.ResolveInFile(value), visited) && bindingIsUnchanged(ctx, symbol)
 }
 
 func isIteratorCall(ctx *rule.RuleContext, node *ast.Node, visited map[*ast.Symbol]struct{}) bool {

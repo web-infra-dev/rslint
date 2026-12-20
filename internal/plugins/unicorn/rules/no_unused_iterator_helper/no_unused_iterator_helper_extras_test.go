@@ -223,6 +223,31 @@ function visit(input, fallback) {
 		// Same-line leading JSDoc after `{` is recovered on class and object methods.
 		suggestForEachCase("class Logger { /** @param {IteratorObject<number>} rows */\n  log(rows) { rows.map(console.log); }\n}", "case.js"),
 		suggestForEachCase("const logger = { /** @param {IteratorObject<number>} rows */\n  log(rows) { rows.map(console.log); }\n};", "case.js"),
+		// Unchanged JS const initialized from an iterator-returning call keeps its iterator identity even under a wider JSDoc `@type`.
+		suggestForEachCase(`/** @returns {IteratorObject<number>} */
+function getRows() {
+  return [1, 2].values();
+}
+/** @type {IteratorObject<number> | number[]} */
+const rows = getRows();
+rows.map(console.log);`, "case.js"),
+		suggestForEachCase(`/** @returns {IteratorObject<number>} */
+function getRows() {
+  return [1, 2].values();
+}
+/** @type {any} */
+const rows = getRows();
+rows.map(console.log);`, "case.js"),
+		// Initializer is classified in its own lexical scope even when an inner block shadows `IteratorObject`.
+		suggestForEachCase(`/** @returns {IteratorObject<number>} */
+function getRows() {
+  return [1, 2].values();
+}
+const rows = getRows();
+function f() {
+  const IteratorObject = class {};
+  rows.map(console.log);
+}`, "case.js"),
 		// Block-scoped `type Iterator` in a sibling function does not shadow global `Iterator` elsewhere.
 		suggestForEachCase(`function f() { type Iterator<T> = T[]; return (x: Iterator<number>) => x; } function g(y: Iterator<number>) { y.map(transform); }`, "case.ts"),
 		// Direct call to an anonymous synchronous generator expression.
@@ -391,6 +416,20 @@ const alias: unknown = source;
   const rows = input;
   (rows ?? fallback).map(x => console.log(x));
 }`, "case.ts"),
+		suggestForEachCase(`/** @returns {IteratorObject<number>} */
+function getRows() {
+  return [1, 2].values();
+}
+/** @type {IteratorObject<number> | number[]} */
+const rows = getRows();
+rows.map(console.log);`, "case.js"),
+		suggestForEachCase(`/** @returns {IteratorObject<number>} */
+function getRows() {
+  return [1, 2].values();
+}
+/** @type {any} */
+const rows = getRows();
+rows.map(console.log);`, "case.js"),
 	})
 }
 
