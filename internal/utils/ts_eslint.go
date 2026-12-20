@@ -2667,10 +2667,13 @@ func AreNodesStructurallyEqual(a, b *ast.Node) bool {
 // equality and literal-form / trivia differences should NOT matter (e.g.
 // duplicate case detection).
 func HasSameTokens(sourceFile *ast.SourceFile, a, b *ast.Node) bool {
+	a = ESTreeRuntimeExpression(a)
+	b = ESTreeRuntimeExpression(b)
 	if a == nil || b == nil {
 		return a == b
 	}
-	return hasSameTokens(sourceFile, ast.SkipParentheses(a), ast.SkipParentheses(b), compareParserIdentifierValues)
+	cmp := tokenComparator{sf: sourceFile, identifiers: compareParserIdentifierValues}
+	return cmp.equal(a, b, a.End(), b.End())
 }
 
 // HasSameTokensWithDecodedIdentifiers compares the same token structure as
@@ -2680,10 +2683,31 @@ func HasSameTokens(sourceFile *ast.SourceFile, a, b *ast.Node) bool {
 // change the meaning of generated code; it does not model TypeScript parser
 // token equality.
 func HasSameTokensWithDecodedIdentifiers(sourceFile *ast.SourceFile, a, b *ast.Node) bool {
+	a = ESTreeRuntimeExpression(a)
+	b = ESTreeRuntimeExpression(b)
 	if a == nil || b == nil {
 		return a == b
 	}
-	return hasSameTokens(sourceFile, ast.SkipParentheses(a), ast.SkipParentheses(b), compareDecodedIdentifierValues)
+	cmp := tokenComparator{sf: sourceFile, identifiers: compareDecodedIdentifierValues}
+	return cmp.equal(a, b, a.End(), b.End())
+}
+
+// HasSameStatementTokens reports whether two statements produce the same
+// parser token stream and AST structure, ignoring comments, formatting, and
+// a single optional trailing semicolon on each statement. Statements with no
+// remaining tokens (such as `;`) never compare equal.
+func HasSameStatementTokens(sourceFile *ast.SourceFile, a, b *ast.Node) bool {
+	if a == nil || b == nil || a.Kind != b.Kind || a.Kind == ast.KindEmptyStatement {
+		return false
+	}
+	aLimit := statementEndWithoutTrailingSemicolon(sourceFile, a)
+	bLimit := statementEndWithoutTrailingSemicolon(sourceFile, b)
+	text := sourceFile.Text()
+	if aLimit <= scanner.SkipTrivia(text, a.Pos()) || bLimit <= scanner.SkipTrivia(text, b.Pos()) {
+		return false
+	}
+	cmp := tokenComparator{sf: sourceFile, identifiers: compareParserIdentifierValues}
+	return cmp.equal(a, b, aLimit, bLimit)
 }
 
 type identifierTokenComparison uint8
@@ -2693,11 +2717,18 @@ const (
 	compareDecodedIdentifierValues
 )
 
-// hasSameTokens is the recursive core. It does NOT call SkipParentheses
-// on its inputs — parens nested inside a compound expression are visible
-// tokens in ESLint's per-node getTokens view (e.g. `(x).y` has tokens
-// `[(, x, ), ., y]`), so a recursive paren strip would collapse them.
-func hasSameTokens(sf *ast.SourceFile, a, b *ast.Node, identifiers identifierTokenComparison) bool {
+type tokenComparator struct {
+	sf          *ast.SourceFile
+	identifiers identifierTokenComparison
+	sa, sb      *scanner.Scanner
+}
+
+// equal is the recursive core. It does NOT call SkipParentheses on its inputs —
+// parens nested inside a compound expression are visible tokens in ESLint's
+// per-node getTokens view (e.g. `(x).y` has tokens `[(, x, ), ., y]`), so a
+// recursive paren strip would collapse them. aLimit/bLimit clamp the comparison
+// end (used by HasSameStatementTokens to ignore an optional trailing semicolon).
+func (c *tokenComparator) equal(a, b *ast.Node, aLimit, bLimit int) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
@@ -2705,9 +2736,9 @@ func hasSameTokens(sf *ast.SourceFile, a, b *ast.Node, identifiers identifierTok
 		if !isJSXTextKind(a.Kind) || !isJSXTextKind(b.Kind) {
 			return false
 		}
-		left := sf.Text()[a.Pos():a.End()]
-		right := sf.Text()[b.Pos():b.End()]
-		switch sf.ScriptKind {
+		left := c.sf.Text()[a.Pos():a.End()]
+		right := c.sf.Text()[b.Pos():b.End()]
+		switch c.sf.ScriptKind {
 		case core.ScriptKindJS, core.ScriptKindJSX:
 			return ecmascript.JSXTextTokenValuesEqual(left, right)
 		case core.ScriptKindTS, core.ScriptKindTSX:
@@ -2722,70 +2753,55 @@ func hasSameTokens(sf *ast.SourceFile, a, b *ast.Node, identifiers identifierTok
 	if a.Kind != b.Kind {
 		return false
 	}
-	aKids, bKids := collectKids(a), collectKids(b)
-	// Leaves (no children via ForEachChild). Two sub-classes collide here:
-	//   1. True leaves (Identifier, Literal, keyword tokens) — raw source
-	//      text is exactly the single token's text, so raw-text equality
-	//      is correct.
-	//   2. Empty composites (`[]`, `{}`) — raw text includes the brackets
-	//      AND any whitespace/comments inside, so raw-text would
-	//      incorrectly distinguish `[]` from `[ ]` or `[\n/*c*/\n]`. ESLint's
-	//      `getTokens` treats these as equivalent (only `[`, `]` tokens).
-	// For class 2 we scan tokens; for class 1 we keep the raw-text shortcut
-	// because some leaf kinds (e.g. TemplateHead / TemplateTail inside a
-	// TemplateExpression) cannot be re-scanned standalone — the scanner
-	// needs `ReScanTemplateToken` context that isn't exposed through the
-	// shim.
-	if len(aKids) == 0 && len(bKids) == 0 {
+	if ast.IsTokenKind(a.Kind) {
 		switch a.Kind {
-		case ast.KindArrayLiteralExpression, ast.KindObjectLiteralExpression:
-			return sameTokensInRange(sf, a.Pos(), a.End(), b.Pos(), b.End())
 		case ast.KindIdentifier:
 			if a.AsIdentifier().Text != b.AsIdentifier().Text {
 				return false
 			}
-			return identifiers == compareDecodedIdentifierValues ||
-				!usesRawIdentifierTokenValues(sf) ||
-				scanner.GetSourceTextOfNodeFromSourceFile(sf, a, false) ==
-					scanner.GetSourceTextOfNodeFromSourceFile(sf, b, false)
+			return c.identifiers == compareDecodedIdentifierValues ||
+				!usesRawIdentifierTokenValues(c.sf) ||
+				scanner.GetSourceTextOfNodeFromSourceFile(c.sf, a, false) ==
+					scanner.GetSourceTextOfNodeFromSourceFile(c.sf, b, false)
 		case ast.KindPrivateIdentifier:
 			if a.AsPrivateIdentifier().Text != b.AsPrivateIdentifier().Text {
 				return false
 			}
-			return identifiers == compareDecodedIdentifierValues ||
-				!usesRawIdentifierTokenValues(sf) ||
-				scanner.GetSourceTextOfNodeFromSourceFile(sf, a, false) ==
-					scanner.GetSourceTextOfNodeFromSourceFile(sf, b, false)
+			return c.identifiers == compareDecodedIdentifierValues ||
+				!usesRawIdentifierTokenValues(c.sf) ||
+				scanner.GetSourceTextOfNodeFromSourceFile(c.sf, a, false) ==
+					scanner.GetSourceTextOfNodeFromSourceFile(c.sf, b, false)
 		}
-		return scanner.GetSourceTextOfNodeFromSourceFile(sf, a, false) ==
-			scanner.GetSourceTextOfNodeFromSourceFile(sf, b, false)
+		return scanner.GetSourceTextOfNodeFromSourceFile(c.sf, a, false) ==
+			scanner.GetSourceTextOfNodeFromSourceFile(c.sf, b, false)
 	}
+
+	aEnd := min(a.End(), aLimit)
+	bEnd := min(b.End(), bLimit)
+
+	var aBuf, bBuf [4]*ast.Node
+	aKids := appendCompareChildren(aBuf[:0], a)
+	bKids := appendCompareChildren(bBuf[:0], b)
 	if len(aKids) != len(bKids) {
 		return false
 	}
-	// Compare children pairwise AND compare the token sequences living in
-	// the gaps between children (and the prefix / suffix gaps). Gap tokens
-	// are the operators / punctuation / keywords that ForEachChild does not
-	// yield as nodes — `(` `)` `,` `.` between call arguments, `+` / `-` for
-	// PrefixUnaryExpression, `new` / `import` for MetaProperty, and so on.
-	//
-	// With zero children the loop is skipped and the two nodes are compared
-	// entirely via the trailing gap scan — this covers both simple leaves
-	// (identifiers, literals, keyword tokens: one token each) AND empty
-	// composites (`[]`, `{}`: bracket/brace tokens only). The scanner treats
-	// whitespace and comments as trivia, so `[]` and `[ ]` compare equal —
-	// matching ESLint's `getTokens` semantics.
+	// Empty composites (`[]`, `{}`, `class {}`, `return;`, `<>`, etc.) have no
+	// child nodes via ForEachChild and fall through directly to the trailing
+	// gap scan, which skips whitespace and comments as trivia.
 	prevA, prevB := a.Pos(), b.Pos()
 	for i := range aKids {
-		if !sameTokensInRange(sf, prevA, aKids[i].Pos(), prevB, bKids[i].Pos()) {
+		aChildStart := min(aKids[i].Pos(), aEnd)
+		bChildStart := min(bKids[i].Pos(), bEnd)
+		if !c.sameTokensInRange(prevA, aChildStart, prevB, bChildStart) {
 			return false
 		}
-		if !hasSameTokens(sf, aKids[i], bKids[i], identifiers) {
+		if !c.equal(aKids[i], bKids[i], aEnd, bEnd) {
 			return false
 		}
-		prevA, prevB = aKids[i].End(), bKids[i].End()
+		prevA = min(aKids[i].End(), aEnd)
+		prevB = min(bKids[i].End(), bEnd)
 	}
-	return sameTokensInRange(sf, prevA, a.End(), prevB, b.End())
+	return c.sameTokensInRange(prevA, aEnd, prevB, bEnd)
 }
 
 func usesRawIdentifierTokenValues(sourceFile *ast.SourceFile) bool {
@@ -2796,40 +2812,127 @@ func isJSXTextKind(kind ast.Kind) bool {
 	return kind == ast.KindJsxText || kind == ast.KindJsxTextAllWhiteSpaces
 }
 
-func collectKids(n *ast.Node) []*ast.Node {
-	var out []*ast.Node
-	n.ForEachChild(func(c *ast.Node) bool { out = append(out, c); return false })
-	return out
+func unwrapJSDocTypeCastAssertion(node *ast.Node) *ast.Node {
+	for node != nil && (node.Kind == ast.KindAsExpression || node.Kind == ast.KindSatisfiesExpression) {
+		inner := JSDocTypeCastExpression(node)
+		if inner == nil {
+			break
+		}
+		node = inner
+	}
+	return node
+}
+
+func appendCompareChildren(dst []*ast.Node, node *ast.Node) []*ast.Node {
+	node.ForEachChild(func(child *ast.Node) bool {
+		child = unwrapJSDocTypeCastAssertion(child)
+		if child == nil || IsJSDocCommentSyntax(child) {
+			return false
+		}
+		dst = append(dst, child)
+		return false
+	})
+	return dst
+}
+
+func statementEndWithoutTrailingSemicolon(sourceFile *ast.SourceFile, stmt *ast.Node) int {
+	end := stmt.End()
+	text := sourceFile.Text()
+	if end <= stmt.Pos() || end > len(text) || text[end-1] != ';' {
+		return end
+	}
+	// Verify the trailing ';' is a real semicolon token rather than part of an
+	// unterminated non-semicolon token leaf (e.g. an unclosed string at EOF).
+	current := stmt
+	for {
+		if ast.IsTokenKind(current.Kind) {
+			if current.Kind == ast.KindSemicolonToken {
+				return end - 1
+			}
+			return end
+		}
+		var lastChild *ast.Node
+		current.ForEachChild(func(child *ast.Node) bool {
+			child = unwrapJSDocTypeCastAssertion(child)
+			if child != nil && !IsJSDocCommentSyntax(child) {
+				lastChild = child
+			}
+			return false
+		})
+		if lastChild == nil || lastChild.End() != end {
+			return end - 1
+		}
+		current = lastChild
+	}
+}
+
+func trimASCIIWhitespace(s string) string {
+	start := 0
+	for start < len(s) {
+		switch s[start] {
+		case ' ', '\t', '\n', '\r':
+			start++
+		default:
+			goto trimEnd
+		}
+	}
+	return ""
+trimEnd:
+	end := len(s)
+	for end > start {
+		switch s[end-1] {
+		case ' ', '\t', '\n', '\r':
+			end--
+		default:
+			return s[start:end]
+		}
+	}
+	return ""
 }
 
 // sameTokensInRange reports whether scanning [aStart, aEnd) and
 // [bStart, bEnd) produces the same sequence of (kind, raw text) pairs.
-// Trivia (whitespace, comments) is skipped by the scanner, matching
-// ESLint's `getTokens` which excludes comments by default.
-func sameTokensInRange(sf *ast.SourceFile, aStart, aEnd, bStart, bEnd int) bool {
-	var sa, sb *scanner.Scanner
+// Slicing each gap bounds the scanner to the gap so adjacent tokens across
+// child boundaries (such as `>>` or `>=` at nested TypeScript generic ends)
+// are not fused. Trivia (whitespace, comments) is skipped by the scanner,
+// matching ESLint's `getTokens` which excludes comments by default.
+func (c *tokenComparator) sameTokensInRange(aStart, aEnd, bStart, bEnd int) bool {
+	text := c.sf.Text()
+	var aText, bText string
 	if aStart < aEnd {
-		sa = scanner.GetScannerForSourceFile(sf, aStart)
+		aText = trimASCIIWhitespace(text[aStart:aEnd])
 	}
 	if bStart < bEnd {
-		sb = scanner.GetScannerForSourceFile(sf, bStart)
+		bText = trimASCIIWhitespace(text[bStart:bEnd])
 	}
-	liveA := func() bool {
-		return sa != nil && sa.Token() != ast.KindEndOfFile && sa.TokenStart() < aEnd && sa.TokenEnd() <= aEnd
+	if aText == bText {
+		return true
 	}
-	liveB := func() bool {
-		return sb != nil && sb.Token() != ast.KindEndOfFile && sb.TokenStart() < bEnd && sb.TokenEnd() <= bEnd
+
+	if c.sa == nil {
+		c.sa = scanner.NewScanner()
+		c.sa.SetLanguageVariant(c.sf.LanguageVariant)
 	}
+	if c.sb == nil {
+		c.sb = scanner.NewScanner()
+		c.sb.SetLanguageVariant(c.sf.LanguageVariant)
+	}
+	c.sa.SetText(aText)
+	c.sb.SetText(bText)
+	c.sa.Scan()
+	c.sb.Scan()
+
 	for {
-		la, lb := liveA(), liveB()
+		la := c.sa.Token() != ast.KindEndOfFile
+		lb := c.sb.Token() != ast.KindEndOfFile
 		if !la && !lb {
 			return true
 		}
-		if la != lb || sa.Token() != sb.Token() || sa.TokenText() != sb.TokenText() {
+		if la != lb || c.sa.Token() != c.sb.Token() || c.sa.TokenText() != c.sb.TokenText() {
 			return false
 		}
-		sa.Scan()
-		sb.Scan()
+		c.sa.Scan()
+		c.sb.Scan()
 	}
 }
 
