@@ -40,13 +40,23 @@ func UnwrapIteratorExpression(node *ast.Node) *ast.Node {
 
 // IsIteratorExpression reports whether the expression produces a known iterator.
 func IsIteratorExpression(ctx *rule.RuleContext, expression *ast.Node) bool {
-	return isIteratorExpression(ctx, expression, make(map[*ast.Node]struct{}))
+	return isIteratorExpression(ctx, expression, nil)
 }
 
-// IsLazyIteratorHelperCall matches a lazy helper called on a known iterator.
-func IsLazyIteratorHelperCall(ctx *rule.RuleContext, node *ast.Node) bool {
+// MatchLazyIteratorHelperCall matches a lazy helper called on a known iterator.
+func MatchLazyIteratorHelperCall(ctx *rule.RuleContext, node *ast.Node) (DotMethodCall, bool) {
 	call, ok := MatchDotMethodCall(node, lazyIteratorHelperCall)
-	return ok && IsIteratorExpression(ctx, call.Object)
+	if !ok || !IsIteratorExpression(ctx, call.Object) {
+		return DotMethodCall{}, false
+	}
+	return call, true
+}
+
+// IsLazyIteratorHelperCall reports whether node is a lazy helper called on a
+// known iterator.
+func IsLazyIteratorHelperCall(ctx *rule.RuleContext, node *ast.Node) bool {
+	_, ok := MatchLazyIteratorHelperCall(ctx, node)
+	return ok
 }
 
 func isIteratorExpression(ctx *rule.RuleContext, expression *ast.Node, visited map[*ast.Node]struct{}) bool {
@@ -54,10 +64,12 @@ func isIteratorExpression(ctx *rule.RuleContext, expression *ast.Node, visited m
 	if node == nil {
 		return false
 	}
-	if _, seen := visited[node]; seen {
-		return false
+	if visited != nil {
+		if _, seen := visited[node]; seen {
+			return false
+		}
+		visited[node] = struct{}{}
 	}
-	visited[node] = struct{}{}
 
 	switch node.Kind {
 	case ast.KindCallExpression:
@@ -65,8 +77,17 @@ func isIteratorExpression(ctx *rule.RuleContext, expression *ast.Node, visited m
 			return true
 		}
 	case ast.KindIdentifier:
-		if value := immutableValue(ctx, node); value != nil && isIteratorExpression(ctx, value, visited) {
-			return true
+		symbol := ctx.Refs.ResolveInFile(node)
+		if value := immutableValueOfSymbol(ctx, symbol); value != nil {
+			if visited == nil {
+				visited = map[*ast.Node]struct{}{node: {}}
+			}
+			if isIteratorExpression(ctx, value, visited) {
+				return true
+			}
+		}
+		if node == expression {
+			return isKnownIteratorTypeResolved(ctx, expression, symbol, true)
 		}
 	}
 	return isKnownIteratorType(ctx, expression)
@@ -85,10 +106,18 @@ func isIteratorCall(ctx *rule.RuleContext, node *ast.Node, visited map[*ast.Node
 		case "matchAll":
 			return len(args) == 0 || (len(args) == 1 && args[0].Kind != ast.KindSpreadElement)
 		}
-		return len(args) > 0 && matchesMethodName(method, lazyIteratorHelperCall) &&
-			isIteratorExpression(ctx, call.Object, visited)
+		if len(args) == 0 || !matchesMethodName(method, lazyIteratorHelperCall) {
+			return false
+		}
+		if visited == nil {
+			visited = map[*ast.Node]struct{}{node: {}}
+		}
+		return isIteratorExpression(ctx, call.Object, visited)
 	}
-	return !ast.IsOptionalChainRoot(node) && isSynchronousGenerator(ctx, node.Expression(), visited)
+	if ast.IsOptionalChainRoot(node) {
+		return false
+	}
+	return isSynchronousGenerator(ctx, node.Expression(), visited)
 }
 
 func isGlobalIterator(ctx *rule.RuleContext, node *ast.Node) bool {
@@ -112,7 +141,10 @@ func isGlobalName(ctx *rule.RuleContext, node *ast.Node, name string) bool {
 }
 
 func immutableValue(ctx *rule.RuleContext, identifier *ast.Node) *ast.Node {
-	symbol := ctx.Refs.ResolveInFile(identifier)
+	return immutableValueOfSymbol(ctx, ctx.Refs.ResolveInFile(identifier))
+}
+
+func immutableValueOfSymbol(ctx *rule.RuleContext, symbol *ast.Symbol) *ast.Node {
 	if symbol == nil || len(symbol.Declarations()) != 1 {
 		return nil
 	}
@@ -150,15 +182,27 @@ func bindingIsUnchanged(ctx *rule.RuleContext, symbol *ast.Symbol) bool {
 func isSynchronousGenerator(ctx *rule.RuleContext, node *ast.Node, visited map[*ast.Node]struct{}) bool {
 	for node != nil {
 		node = UnwrapIteratorExpression(node)
-		if _, seen := visited[node]; seen {
+		if node == nil {
 			return false
 		}
-		visited[node] = struct{}{}
+		if visited != nil {
+			if _, seen := visited[node]; seen {
+				return false
+			}
+			visited[node] = struct{}{}
+		}
 		switch node.Kind {
 		case ast.KindFunctionDeclaration, ast.KindFunctionExpression:
 			return node.BodyData().AsteriskToken != nil && !ast.HasSyntacticModifier(node, ast.ModifierFlagsAsync)
 		case ast.KindIdentifier:
-			node = immutableValue(ctx, node)
+			next := immutableValue(ctx, node)
+			if next == nil {
+				return false
+			}
+			if visited == nil {
+				visited = map[*ast.Node]struct{}{node: {}}
+			}
+			node = next
 		default:
 			return false
 		}

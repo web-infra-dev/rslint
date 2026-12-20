@@ -21,11 +21,15 @@ var iteratorTypes = TypeClassifierOptions{
 const annotationWrappers = ast.OEKParentheses | ast.OEKNonNullAssertions | ast.OEKSatisfies
 
 func isKnownIteratorType(ctx *rule.RuleContext, expression *ast.Node) bool {
-	switch classifyIteratorSourceType(ctx, expression, iteratorTypes, nil) {
+	return isKnownIteratorTypeResolved(ctx, expression, nil, false)
+}
+
+func isKnownIteratorTypeResolved(ctx *rule.RuleContext, expression *ast.Node, resolvedSymbol *ast.Symbol, hasResolvedSymbol bool) bool {
+	switch classifyIteratorSourceType(ctx, expression, iteratorTypes, nil, resolvedSymbol, hasResolvedSymbol) {
 	case TypeTarget:
 		options := iteratorTypesAt(ctx, expression)
 		return options.TargetTypeNames == iteratorTypes.TargetTypeNames ||
-			classifyIteratorSourceType(ctx, expression, options, nil) == TypeTarget
+			classifyIteratorSourceType(ctx, expression, options, nil, resolvedSymbol, hasResolvedSymbol) == TypeTarget
 	case TypeNonTarget:
 		return false
 	}
@@ -94,11 +98,26 @@ func iteratorTypesAt(ctx *rule.RuleContext, expression *ast.Node) TypeClassifier
 	return options
 }
 
-func classifyIteratorSourceType(ctx *rule.RuleContext, expression *ast.Node, options TypeClassifierOptions, aliases map[*ast.Symbol]TypeClass) TypeClass {
+func classifyIteratorSourceType(ctx *rule.RuleContext, expression *ast.Node, options TypeClassifierOptions, aliases map[*ast.Symbol]TypeClass, resolvedSymbol *ast.Symbol, hasResolvedSymbol bool) TypeClass {
 	node := ast.SkipOuterExpressions(expression, annotationWrappers|ast.OEKAssignments|ast.OEKComma)
 	var annotation *ast.Node
 	var binding *ast.Symbol
 	switch node.Kind {
+	case ast.KindArrayLiteralExpression,
+		ast.KindObjectLiteralExpression,
+		ast.KindStringLiteral,
+		ast.KindNoSubstitutionTemplateLiteral,
+		ast.KindTemplateExpression,
+		ast.KindNumericLiteral,
+		ast.KindBigIntLiteral,
+		ast.KindRegularExpressionLiteral,
+		ast.KindTrueKeyword,
+		ast.KindFalseKeyword,
+		ast.KindNullKeyword,
+		ast.KindArrowFunction,
+		ast.KindFunctionExpression,
+		ast.KindClassExpression:
+		return TypeNonTarget
 	case ast.KindConditionalExpression:
 		conditional := node.AsConditionalExpression()
 		return classifyIteratorAlternatives(ctx, conditional.WhenTrue, conditional.WhenFalse, options, aliases)
@@ -109,14 +128,18 @@ func classifyIteratorSourceType(ctx *rule.RuleContext, expression *ast.Node, opt
 		}
 	case ast.KindAsExpression, ast.KindTypeAssertionExpression:
 		if utils.IsJSDocTypeCastWrapper(node) {
-			return classifyIteratorSourceType(ctx, node.Expression(), options, aliases)
+			return classifyIteratorSourceType(ctx, node.Expression(), options, aliases, nil, false)
 		}
 		annotation = node.Type()
 		if annotation != nil && (annotation.Kind == ast.KindAnyKeyword || annotation.Kind == ast.KindUnknownKeyword) {
-			return classifyIteratorSourceType(ctx, node.Expression(), options, aliases)
+			return classifyIteratorSourceType(ctx, node.Expression(), options, aliases, nil, false)
 		}
 	case ast.KindIdentifier:
-		binding = ctx.Refs.ResolveInFile(node)
+		if hasResolvedSymbol && node == expression {
+			binding = resolvedSymbol
+		} else {
+			binding = ctx.Refs.ResolveInFile(node)
+		}
 		if binding == nil || len(binding.Declarations()) != 1 {
 			return TypeUnknown
 		}
@@ -161,14 +184,14 @@ func classifyIteratorConstInitializer(ctx *rule.RuleContext, symbol *ast.Symbol,
 	}
 	// Mark this binding as unknown until its initializer has been classified.
 	aliases[symbol] = TypeUnknown
-	class := classifyIteratorSourceType(ctx, initializer, options, aliases)
+	class := classifyIteratorSourceType(ctx, initializer, options, aliases, nil, false)
 	aliases[symbol] = class
 	return class
 }
 
 func classifyIteratorAlternatives(ctx *rule.RuleContext, left, right *ast.Node, options TypeClassifierOptions, aliases map[*ast.Symbol]TypeClass) TypeClass {
-	leftType := classifyIteratorSourceType(ctx, left, options, aliases)
-	rightType := classifyIteratorSourceType(ctx, right, options, aliases)
+	leftType := classifyIteratorSourceType(ctx, left, options, aliases, nil, false)
+	rightType := classifyIteratorSourceType(ctx, right, options, aliases, nil, false)
 	switch {
 	case leftType == TypeNullish:
 		return rightType
