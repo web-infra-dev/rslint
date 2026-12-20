@@ -28,6 +28,7 @@ func TestPreferEventTargetExtras(t *testing.T) {
 			{Code: `const {EventEmitter} = (require)("eventemitter3"); new EventEmitter();`, FileName: "file.js"},
 			{Code: `const {EventEmitter} = require(("eventemitter3")); new EventEmitter();`, FileName: "file.js"},
 			{Code: `const {EventEmitter} = /** @type {any} */ (require("eventemitter3")); new EventEmitter();`, FileName: "file.js"},
+			{Code: `const {EventEmitter} = /** @satisfies {any} */ (require("eventemitter3")); new EventEmitter();`, FileName: "file.js"},
 			{Code: `const EventEmitter = (require("eventemitter3")).EventEmitter; new EventEmitter();`, FileName: "file.js"},
 			{Code: `const EventEmitter = (require("eventemitter3").EventEmitter); new EventEmitter();`, FileName: "file.js"},
 			{Code: `const EventEmitter = (require)("eventemitter3").EventEmitter; new EventEmitter();`, FileName: "file.js"},
@@ -36,11 +37,17 @@ func TestPreferEventTargetExtras(t *testing.T) {
 			{Code: `const {EventEmitter} = await import(("eventemitter3")); new EventEmitter();`, FileName: "file.js"},
 			{Code: `const {EventEmitter} = await import("eventemitter3", { with: { type: "json" } }); new EventEmitter();`, FileName: "file.js"},
 			{Code: `async function f() { const {EventEmitter} = await (import("eventemitter3")); new EventEmitter(); }`, FileName: "file.js"},
+			{Code: `async function f() { const EventEmitter = (await (import("eventemitter3"))).EventEmitter; new EventEmitter(); }`, FileName: "file.js"},
+			{Code: `export {}; const {EventEmitter} = await (import("eventemitter3")); new EventEmitter();`, FileName: "file.js"},
+			{Code: `const {EventEmitter} = await (import("eventemitter3")); new EventEmitter(); export {};`, FileName: "file.js"},
+			{Code: `export {}; const EventEmitter = (await (import("eventemitter3"))).EventEmitter; new EventEmitter();`, FileName: "file.js"},
+			{Code: `const {EventEmitter} = await (import("eventemitter3")); new EventEmitter();`, FileName: "file.mjs"},
 			{Code: `const {EventEmitter} = require("eventemitter3"); new (EventEmitter);`, FileName: "file.js"},
 			{Code: `const {EventEmitter} = require("eventemitter3"); class Foo extends (EventEmitter) {}`, FileName: "file.js"},
 
 			// Import and destructuring variations from ignored packages.
 			{Code: `import * as EventEmitter from "eventemitter3"; new EventEmitter();`, FileName: "file.js"},
+			{Code: `import EventEmitter, { Other } from "eventemitter3"; new EventEmitter();`, FileName: "file.js"},
 			{Code: `import { Foo as EventEmitter } from "@angular/core"; new EventEmitter();`, FileName: "file.js"},
 			{Code: `import { "Foo" as EventEmitter } from "@angular/core"; class Foo extends EventEmitter {}`, FileName: "file.js"},
 			{Code: "import { EventEmitter } from \"eventemitter\\u{33}\"; new EventEmitter();", FileName: "file.js"},
@@ -64,14 +71,28 @@ func TestPreferEventTargetExtras(t *testing.T) {
 				LanguageOptions: rule.LanguageOptions{SourceType: "script"},
 			},
 
-			// JSDoc @typedef preceding an ignored binding in JS must not hide the runtime const.
+			// JS block-scoped const destructuring from require() must shadow outer bindings without leaking.
+			{Code: `import { EventEmitter } from "node:events"; { const { EventEmitter } = require("eventemitter3"); new EventEmitter(); }`, FileName: "file.js"},
+			{Code: `const { EventEmitter } = require("node:events"); if (cond) { const { EventEmitter } = require("eventemitter3"); new EventEmitter(); }`, FileName: "file.js"},
+			{Code: `const EventEmitter = require("node:events").EventEmitter; { const { EventEmitter } = require("eventemitter3"); new EventEmitter(); }`, FileName: "file.js"},
+			{Code: `class EventEmitter {} { const { EventEmitter } = require("eventemitter3"); new EventEmitter(); }`, FileName: "file.js"},
+			{Code: `{ const { EventEmitter } = require("node:events"); } const EventEmitter = require("eventemitter3").EventEmitter; new EventEmitter();`, FileName: "file.js"},
+			{Code: `let { EventEmitter } = require("eventemitter3"); { const { EventEmitter } = require("eventemitter3"); new EventEmitter(); }`, FileName: "file.js"},
+
+			// JSDoc @typedef and @import preceding an ignored binding in JS must not hide the runtime binding.
 			{Code: "/** @typedef {object} EventEmitter */\nconst { EventEmitter } = require(\"eventemitter3\");\nnew EventEmitter();", FileName: "file.js"},
+			{Code: "/** @import { EventEmitter } from \"node:events\" */\nimport { EventEmitter } from \"eventemitter3\";\nnew EventEmitter();", FileName: "file.js"},
+			{Code: "/** @import { EventEmitter } from \"eventemitter3\" */\nconst { EventEmitter } = require(\"eventemitter3\");\nnew EventEmitter();", FileName: "file.js"},
 
 			// TypeScript-specific valid cases.
 			{Code: `interface Foo extends EventEmitter {}`, FileName: "file.ts"},
 			{Code: `class Foo implements EventEmitter {}`, FileName: "file.ts"},
 			{Code: `new (EventEmitter as any)()`, FileName: "file.ts"},
 			{Code: `class Foo extends (EventEmitter as any) {}`, FileName: "file.ts"},
+			{Code: `new EventEmitter!()`, FileName: "file.ts"},
+			{Code: `class Foo extends EventEmitter! {}`, FileName: "file.ts"},
+			{Code: `new (EventEmitter satisfies any)()`, FileName: "file.ts"},
+			{Code: `new (<any>EventEmitter)()`, FileName: "file.ts"},
 			{Code: `new (EventEmitter<string>)()`, FileName: "file.ts"},
 			{Code: `import type { EventEmitter } from "eventemitter3"; declare class Foo extends EventEmitter {}`, FileName: "file.ts"},
 			{Code: `import { type EventEmitter } from "@angular/core"; declare class Foo extends EventEmitter {}`, FileName: "file.ts"},
@@ -79,11 +100,15 @@ func TestPreferEventTargetExtras(t *testing.T) {
 			{Code: `const EventEmitter: any = require("eventemitter3").EventEmitter; new EventEmitter();`, FileName: "file.ts"},
 			{Code: `namespace Foo { const { EventEmitter } = require("eventemitter3"); export class Bar extends EventEmitter {} }`, FileName: "file.ts"},
 
-			// TypeScript declaration merging: type-only declarations do not hide runtime ignored imports.
+			// TypeScript type-only declarations do not hide runtime ignored imports (merging and nested shadowing).
 			{Code: `import { EventEmitter } from "eventemitter3"; interface EventEmitter {} new EventEmitter();`, FileName: "file.ts"},
 			{Code: `interface EventEmitter { custom?: boolean; } import { EventEmitter } from "eventemitter3"; new EventEmitter();`, FileName: "file.ts"},
+			{Code: `interface EventEmitter {} const { EventEmitter } = require("eventemitter3"); new EventEmitter();`, FileName: "file.ts"},
 			{Code: `type EventEmitter = unknown; const { EventEmitter } = require("eventemitter3"); new EventEmitter();`, FileName: "file.ts"},
 			{Code: `namespace EventEmitter { export type T = number; } import { EventEmitter } from "eventemitter3"; new EventEmitter();`, FileName: "file.ts"},
+			{Code: `import { EventEmitter } from "eventemitter3"; function f<EventEmitter>() { new EventEmitter(); }`, FileName: "file.ts"},
+			{Code: `import { EventEmitter } from "eventemitter3"; function f() { interface EventEmitter {} new EventEmitter(); }`, FileName: "file.ts"},
+			{Code: `import { EventEmitter } from "eventemitter3"; namespace Outer { namespace EventEmitter { export type T = number; } export const x = new EventEmitter(); }`, FileName: "file.ts"},
 
 			// Parameter default scoping: resolves against outer ignored import, not function-body const.
 			{Code: `import { EventEmitter } from "eventemitter3"; function create(emitter = new EventEmitter()) { const EventEmitter = require("node:events").EventEmitter; return emitter; }`, FileName: "file.js"},
@@ -114,6 +139,11 @@ func TestPreferEventTargetExtras(t *testing.T) {
 				Errors:   preferEventTargetError(1, 26, 1, 38),
 			},
 			{
+				Code:     `new (/** @satisfies {any} */ (EventEmitter))()`,
+				FileName: "file.js",
+				Errors:   preferEventTargetError(1, 31, 1, 43),
+			},
+			{
 				Code:     `class Foo extends /** @type {any} */ (EventEmitter) {}`,
 				FileName: "file.js",
 				Errors:   preferEventTargetError(1, 39, 1, 51),
@@ -122,6 +152,29 @@ func TestPreferEventTargetExtras(t *testing.T) {
 				Code:     `export default class extends EventEmitter {}`,
 				FileName: "file.js",
 				Errors:   preferEventTargetError(1, 30, 1, 42),
+			},
+			// Multiple diagnostics in one file.
+			{
+				Code:     "import { EventEmitter } from \"node:events\";\nclass Foo extends EventEmitter {}\nconst e = new EventEmitter();",
+				FileName: "file.js",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "prefer-event-target",
+						Message:   preferEventTargetMessage,
+						Line:      2,
+						Column:    19,
+						EndLine:   2,
+						EndColumn: 31,
+					},
+					{
+						MessageId: "prefer-event-target",
+						Message:   preferEventTargetMessage,
+						Line:      3,
+						Column:    15,
+						EndLine:   3,
+						EndColumn: 27,
+					},
+				},
 			},
 
 			// Non-ignored packages and non-binding imports.
@@ -159,6 +212,54 @@ func TestPreferEventTargetExtras(t *testing.T) {
 				Code:     "/** @import { EventEmitter } from \"eventemitter3\" */\nnew EventEmitter();",
 				FileName: "file.js",
 				Errors:   preferEventTargetError(2, 5, 2, 17),
+			},
+			// Direct require / await import without destructuring or .EventEmitter (intentionally reported upstream).
+			{
+				Code:     `const EventEmitter = require("eventemitter3"); new EventEmitter();`,
+				FileName: "file.js",
+				Errors:   preferEventTargetError(1, 52, 1, 64),
+			},
+			{
+				Code:     `const EventEmitter = await import("eventemitter3"); new EventEmitter();`,
+				FileName: "file.js",
+				Errors:   preferEventTargetError(1, 57, 1, 69),
+			},
+
+			// JS block-scoped require() must not leak out of blocks or fail to be shadowed inside inner blocks.
+			{
+				Code:     `{ const { EventEmitter } = require("eventemitter3"); } new EventEmitter();`,
+				FileName: "file.js",
+				Errors:   preferEventTargetError(1, 60, 1, 72),
+			},
+			{
+				Code:     `function f(cond) { if (cond) { const { EventEmitter } = require("eventemitter3"); } new EventEmitter(); }`,
+				FileName: "file.js",
+				Errors:   preferEventTargetError(1, 89, 1, 101),
+			},
+			{
+				Code:     `for (const { EventEmitter } = require("eventemitter3"); ;) {} new EventEmitter();`,
+				FileName: "file.js",
+				Errors:   preferEventTargetError(1, 67, 1, 79),
+			},
+			{
+				Code:     `try { const { EventEmitter } = require("eventemitter3"); } catch (e) { new EventEmitter(); }`,
+				FileName: "file.js",
+				Errors:   preferEventTargetError(1, 76, 1, 88),
+			},
+			{
+				Code:     `if (cond) { const { EventEmitter } = require("eventemitter3"); new EventEmitter(); } else { const { EventEmitter } = require("node:events"); new EventEmitter(); }`,
+				FileName: "file.js",
+				Errors:   preferEventTargetError(1, 146, 1, 158),
+			},
+			{
+				Code:     `{ const { EventEmitter } = require("eventemitter3"); } class EventEmitter {} new EventEmitter();`,
+				FileName: "file.js",
+				Errors:   preferEventTargetError(1, 82, 1, 94),
+			},
+			{
+				Code:     `const { EventEmitter } = require("eventemitter3"); { const { EventEmitter } = require("node:events"); new EventEmitter(); }`,
+				FileName: "file.js",
+				Errors:   preferEventTargetError(1, 107, 1, 119),
 			},
 
 			// Non-const, optional chaining, computed/default/rest/nested destructuring, wrong calls.
@@ -283,6 +384,11 @@ func TestPreferEventTargetExtras(t *testing.T) {
 				FileName: "file.js",
 				Errors:   preferEventTargetError(1, 61, 1, 73),
 			},
+			{
+				Code:     `const EventEmitter = (await (import("eventemitter3"))).EventEmitter; new EventEmitter();`,
+				FileName: "file.js",
+				Errors:   preferEventTargetError(1, 74, 1, 86),
+			},
 
 			// Scoping & shadowing regressions.
 			{
@@ -384,35 +490,47 @@ func TestPreferEventTargetExtras(t *testing.T) {
 	)
 }
 
-func TestPreferEventTargetNilRefsContext(t *testing.T) {
-	sourceFile := parser.ParseSourceFile(
-		ast.SourceFileParseOptions{
-			FileName: tspath.RootedFilePath("/virtual.js"),
-			PathKey:  tspath.PathKey("/virtual.js"),
-		},
-		`new EventEmitter();`,
-		core.ScriptKindJS,
-	)
+func TestPreferEventTargetMinimalContext(t *testing.T) {
+	runWithMinimalContext := func(source string) []rule.RuleDiagnostic {
+		sourceFile := parser.ParseSourceFile(
+			ast.SourceFileParseOptions{
+				FileName: tspath.RootedFilePath("/virtual.js"),
+				PathKey:  tspath.PathKey("/virtual.js"),
+			},
+			source,
+			core.ScriptKindJS,
+		)
 
-	var reported []rule.RuleDiagnostic
-	ctx := rule.RuleContext{
-		SourceFile: sourceFile,
-	}.WithReporter(prefer_event_target.PreferEventTargetRule.Name, rule.SeverityError, func(d rule.RuleDiagnostic) {
-		reported = append(reported, d)
-	})
+		var reported []rule.RuleDiagnostic
+		ctx := rule.RuleContext{
+			SourceFile: sourceFile,
+		}.WithReporter(prefer_event_target.PreferEventTargetRule.Name, rule.SeverityError, func(d rule.RuleDiagnostic) {
+			reported = append(reported, d)
+		})
 
-	listeners := prefer_event_target.PreferEventTargetRule.Run(ctx, nil)
-	var walk ast.Visitor
-	walk = func(node *ast.Node) bool {
-		if listener, ok := listeners[node.Kind]; ok {
-			listener(node)
+		listeners := prefer_event_target.PreferEventTargetRule.Run(ctx, nil)
+		var walk ast.Visitor
+		walk = func(node *ast.Node) bool {
+			if listener, ok := listeners[node.Kind]; ok {
+				listener(node)
+			}
+			node.ForEachChild(walk)
+			return false
 		}
-		node.ForEachChild(walk)
-		return false
+		walk(sourceFile.AsNode())
+		return reported
 	}
-	walk(sourceFile.AsNode())
 
-	if len(reported) != 1 || reported[0].Message.Id != "prefer-event-target" {
-		t.Fatalf("expected 1 prefer-event-target diagnostic with nil Refs, got %d", len(reported))
+	reported := runWithMinimalContext(`new EventEmitter();`)
+	if len(reported) != 1 {
+		t.Fatalf("expected 1 diagnostic with minimal context, got %d", len(reported))
+	}
+	if reported[0].Message.Id != "prefer-event-target" {
+		t.Fatalf("expected messageId %q, got %q", "prefer-event-target", reported[0].Message.Id)
+	}
+
+	ignored := runWithMinimalContext(`const { EventEmitter } = require("eventemitter3"); new EventEmitter();`)
+	if len(ignored) != 0 {
+		t.Fatalf("expected 0 diagnostics for ignored package with minimal context, got %d", len(ignored))
 	}
 }

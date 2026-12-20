@@ -50,7 +50,7 @@ This rule has no options.
 
 ## Differences from upstream
 
-- **TypeScript declaration merging**: When a type-only declaration (such as `interface EventEmitter {}`) precedes an `import` or `const` binding from `@angular/core` or `eventemitter3`, Rslint follows the runtime value binding and skips reporting, whereas `eslint-plugin-unicorn` v81.0.2 reports it:
+- **TypeScript type-only declarations**: When a type-only declaration (such as `interface EventEmitter {}`, `type EventEmitter = ...`, a type-only `namespace`, or a generic type parameter `<EventEmitter>`) precedes or shadows an `import` or `const` binding from `@angular/core` or `eventemitter3`, Rslint follows the runtime value binding and skips reporting, whereas `eslint-plugin-unicorn` v81.0.2 reports it:
 
   ```typescript
   interface EventEmitter {
@@ -61,7 +61,7 @@ This rule has no options.
   new EventEmitter();
   ```
 
-- **Parameter default value scoping**: When a function parameter default references `EventEmitter` and the function body declares a separate `const EventEmitter`, Rslint resolves the parameter default in the outer scope (matching JavaScript runtime scoping), whereas `eslint-plugin-unicorn` v81.0.2 resolves it against the declaration in the function body:
+- **Parameter default value scoping**: When a function parameter default references `EventEmitter` and the function body declares a separate `const EventEmitter`, Rslint resolves the parameter default in the outer scope (matching JavaScript runtime scoping) — reporting the example below — whereas `eslint-plugin-unicorn` v81.0.2 resolves it against the declaration in the function body and skips it (and conversely when the outer binding is from an ignored package):
 
   ```javascript
   import { EventEmitter } from 'node:events';
@@ -73,7 +73,7 @@ This rule has no options.
   ```
 
 - **Computed destructuring keys**: Destructuring with a computed key such as `const { [EventEmitter]: EventEmitter } = require('eventemitter3');` is not treated as reading the `.EventEmitter` export from an ignored package, so Rslint reports subsequent `EventEmitter` uses whereas `eslint-plugin-unicorn` v81.0.2 skips them.
-- **Top-level parenthesized `await (import(...))` without module syntax**: In files with no `import` or `export` statement, top-level `const { EventEmitter } = await (import('eventemitter3'));` is still reported. Remove the extra parentheses around `import(...)`, place it inside an `async` function, or mark the file as a module (for example with `export {};`) so it is recognized as an ignored import.
+- **Top-level parenthesized `await (import(...))` without module syntax**: In `.js` or `.ts` files not treated as modules (for example, files with no `import`, `export`, or `import.meta` when module mode is not forced), top-level parenthesized `await (import(...))` such as `const { EventEmitter } = await (import('eventemitter3'));` or `const EventEmitter = (await (import('eventemitter3'))).EventEmitter;` is still reported, whereas `eslint-plugin-unicorn` v81.0.2 skips it in module mode. Remove the extra parentheses around `import(...)`, place it inside an `async` function, or mark the file as a module (for example with `export {};`) so it is recognized as an ignored import.
 
 ## Original Documentation
 

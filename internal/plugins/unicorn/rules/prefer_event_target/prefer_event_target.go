@@ -5,6 +5,8 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/scope"
+	"github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
 )
 
 const eventEmitterName = "EventEmitter"
@@ -29,78 +31,114 @@ var PreferEventTargetRule = rule.Rule{
 	},
 }
 
+type targetChecker struct {
+	ctx    rule.RuleContext
+	scopes *scope.Manager
+}
+
 func newListeners(ctx rule.RuleContext) rule.RuleListeners {
+	checker := &targetChecker{ctx: ctx}
 	checkClass := func(node *ast.Node) {
 		base := ast.GetClassExtendsHeritageElement(node)
 		if base == nil {
 			return
 		}
-		checkTarget(&ctx, utils.ESTreeRuntimeExpression(base.Expression()))
+		checker.checkTarget(utils.ESTreeRuntimeExpression(base.Expression()))
 	}
 
 	return rule.RuleListeners{
 		ast.KindClassDeclaration: checkClass,
 		ast.KindClassExpression:  checkClass,
 		ast.KindNewExpression: func(node *ast.Node) {
-			checkTarget(&ctx, utils.ESTreeRuntimeExpression(node.AsNewExpression().Expression))
+			checker.checkTarget(utils.ESTreeRuntimeExpression(node.AsNewExpression().Expression))
 		},
 	}
 }
 
-func checkTarget(ctx *rule.RuleContext, target *ast.Node) {
+func (c *targetChecker) checkTarget(target *ast.Node) {
 	if target == nil || target.Kind != ast.KindIdentifier || target.AsIdentifier().Text != eventEmitterName {
 		return
 	}
-	if isFromIgnoredPackage(ctx, target) {
+	if c.isFromIgnoredPackage(target) {
 		return
 	}
-	ctx.ReportNode(target, preferEventTargetMessage)
+	c.ctx.ReportNode(target, preferEventTargetMessage)
 }
 
-func isIgnoredPackage(name string) bool {
-	return name == "@angular/core" || name == "eventemitter3"
-}
-
-func isFromIgnoredPackage(ctx *rule.RuleContext, identifier *ast.Node) bool {
-	symbol := ctx.Refs.ResolveInFile(identifier)
-	if symbol == nil {
-		return false
+func (c *targetChecker) isFromIgnoredPackage(identifier *ast.Node) bool {
+	if c.scopes == nil {
+		c.scopes = scopeanalysis.Declarations(c.ctx)
+		if c.scopes == nil {
+			return false
+		}
 	}
-	decl := firstAuthoredValueOrAliasDeclaration(symbol)
+	decl := resolveValueOrAliasDeclaration(c.scopes, identifier)
 	if decl == nil {
 		return false
 	}
 	return isDeclarationFromIgnoredPackage(decl)
 }
 
-func firstAuthoredValueOrAliasDeclaration(symbol *ast.Symbol) *ast.Node {
-	for _, decl := range symbol.Declarations() {
-		if decl == nil || utils.IsJSDocSyntaxNode(decl) {
+func resolveValueOrAliasDeclaration(manager *scope.Manager, identifier *ast.Node) *ast.Node {
+	pos := identifier.Pos()
+	for current := manager.EvaluationScope(identifier); current != nil; current = current.Parent {
+		declarations := current.Declarations(eventEmitterName)
+		if len(declarations) == 0 {
 			continue
 		}
-		switch decl.Kind {
-		case ast.KindInterfaceDeclaration, ast.KindTypeAliasDeclaration,
-			ast.KindJSTypeAliasDeclaration, ast.KindTypeParameter:
-			continue
-		case ast.KindModuleDeclaration:
-			if !ast.IsInstantiatedModule(decl, true) {
-				continue
-			}
+		if decl := firstVisibleValueOrAliasDeclaration(current, pos, declarations); decl != nil {
+			return decl
 		}
-		return decl
 	}
 	return nil
 }
 
+func firstVisibleValueOrAliasDeclaration(current *scope.Scope, pos int, declarations []*scope.Variable) *ast.Node {
+	bodyPos := -1
+	if current.Kind == scope.KindFunction && current.Block != nil {
+		if body := current.Block.Body(); body != nil && pos < body.Pos() {
+			bodyPos = body.Pos()
+		}
+	}
+	for _, variable := range declarations {
+		if variable == nil || variable.DefNode == nil {
+			continue
+		}
+		if bodyPos >= 0 && (variable.ID == nil || variable.ID.Pos() >= bodyPos) {
+			continue
+		}
+		if !variable.Kind.DeclaresValue() {
+			continue
+		}
+		if variable.Kind == scope.DefNamespaceName && !isInstantiatedNamespace(variable.DefNode) {
+			continue
+		}
+		return variable.DefNode
+	}
+	return nil
+}
+
+func isInstantiatedNamespace(decl *ast.Node) bool {
+	if sym := decl.Symbol(); sym != nil {
+		switch sym.Flags() & ast.SymbolFlagsModule {
+		case ast.SymbolFlagsNamespaceModule:
+			return false
+		case ast.SymbolFlagsValueModule:
+			return true
+		}
+	}
+	return ast.IsInstantiatedModule(decl, true)
+}
+
+func isIgnoredPackage(name string) bool {
+	return name == "@angular/core" || name == "eventemitter3"
+}
+
 func isDeclarationFromIgnoredPackage(decl *ast.Node) bool {
 	switch decl.Kind {
-	case ast.KindImportClause, ast.KindImportSpecifier, ast.KindNamespaceImport:
-		importDecl := ast.FindAncestorKind(decl, ast.KindImportDeclaration)
-		if importDecl == nil {
-			return false
-		}
-		pkg, ok := utils.GetStaticStringLiteralValue(importDecl.AsImportDeclaration().ModuleSpecifier)
-		return ok && isIgnoredPackage(pkg)
+	case ast.KindImportDeclaration:
+		spec := decl.AsImportDeclaration().ModuleSpecifier
+		return spec != nil && spec.Kind == ast.KindStringLiteral && isIgnoredPackage(spec.AsStringLiteral().Text)
 
 	case ast.KindBindingElement:
 		return isDestructuredIgnoredImport(decl)
@@ -128,11 +166,11 @@ func isDestructuredIgnoredImport(decl *ast.Node) bool {
 	if binding == nil || binding.DotDotDotToken != nil || binding.Initializer != nil {
 		return false
 	}
-	if binding.PropertyName != nil {
-		if binding.PropertyName.Kind != ast.KindIdentifier || binding.PropertyName.AsIdentifier().Text != eventEmitterName {
-			return false
-		}
-	} else if name := binding.Name(); name == nil || name.Kind != ast.KindIdentifier || name.AsIdentifier().Text != eventEmitterName {
+	key := binding.PropertyName
+	if key == nil {
+		key = binding.Name()
+	}
+	if key == nil || key.Kind != ast.KindIdentifier || key.AsIdentifier().Text != eventEmitterName {
 		return false
 	}
 
