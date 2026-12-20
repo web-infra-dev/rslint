@@ -41,7 +41,10 @@ func TestPreferEventTargetExtras(t *testing.T) {
 			{Code: `export {}; const {EventEmitter} = await (import("eventemitter3")); new EventEmitter();`, FileName: "file.js"},
 			{Code: `const {EventEmitter} = await (import("eventemitter3")); new EventEmitter(); export {};`, FileName: "file.js"},
 			{Code: `export {}; const EventEmitter = (await (import("eventemitter3"))).EventEmitter; new EventEmitter();`, FileName: "file.js"},
+			{Code: "export {};\nconst {EventEmitter} = await\n  import(\"eventemitter3\");\nnew EventEmitter();", FileName: "file.js"},
+			{Code: "async function f() {\n  const {EventEmitter} = await\n    import(\"eventemitter3\");\n  new EventEmitter();\n}", FileName: "file.js"},
 			{Code: `const {EventEmitter} = await (import("eventemitter3")); new EventEmitter();`, FileName: "file.mjs"},
+			{Code: "const {EventEmitter} = await\n  import(\"eventemitter3\");\nnew EventEmitter();", FileName: "file.mjs"},
 			{Code: `const {EventEmitter} = require("eventemitter3"); new (EventEmitter);`, FileName: "file.js"},
 			{Code: `const {EventEmitter} = require("eventemitter3"); class Foo extends (EventEmitter) {}`, FileName: "file.js"},
 
@@ -110,8 +113,10 @@ func TestPreferEventTargetExtras(t *testing.T) {
 			{Code: `import { EventEmitter } from "eventemitter3"; function f() { interface EventEmitter {} new EventEmitter(); }`, FileName: "file.ts"},
 			{Code: `import { EventEmitter } from "eventemitter3"; namespace Outer { namespace EventEmitter { export type T = number; } export const x = new EventEmitter(); }`, FileName: "file.ts"},
 
-			// Parameter default scoping: resolves against outer ignored import, not function-body const.
+			// Outer-scope evaluation: parameter defaults, switch discriminants, and parameter decorators.
 			{Code: `import { EventEmitter } from "eventemitter3"; function create(emitter = new EventEmitter()) { const EventEmitter = require("node:events").EventEmitter; return emitter; }`, FileName: "file.js"},
+			{Code: "import { EventEmitter } from \"eventemitter3\";\nswitch (new EventEmitter().listenerCount(\"ready\")) {\n  case 0:\n    const { EventEmitter } = require(\"node:events\");\n    break;\n}", FileName: "file.js"},
+			{Code: "import { EventEmitter, Inject } from \"@angular/core\";\nclass C {\n  constructor(@Inject(new EventEmitter()) EventEmitter: unknown) {}\n}", FileName: "file.ts"},
 
 			// Inner ignored binding shadows outer node:events import.
 			{Code: `import { EventEmitter } from "node:events"; function create() { const { EventEmitter } = require("eventemitter3"); return new EventEmitter(); }`, FileName: "file.js"},
@@ -378,7 +383,7 @@ func TestPreferEventTargetExtras(t *testing.T) {
 				FileName: "file.js",
 				Errors:   preferEventTargetError(1, 59, 1, 71),
 			},
-			// Top-level parenthesized await (import(...)) without module syntax (documented difference).
+			// Top-level await with parentheses or a line break before import(...) without module syntax (documented difference).
 			{
 				Code:     `const {EventEmitter} = await (import("eventemitter3")); new EventEmitter();`,
 				FileName: "file.js",
@@ -388,6 +393,11 @@ func TestPreferEventTargetExtras(t *testing.T) {
 				Code:     `const EventEmitter = (await (import("eventemitter3"))).EventEmitter; new EventEmitter();`,
 				FileName: "file.js",
 				Errors:   preferEventTargetError(1, 74, 1, 86),
+			},
+			{
+				Code:     "const {EventEmitter} = await\n  import(\"eventemitter3\");\nnew EventEmitter();",
+				FileName: "file.js",
+				Errors:   preferEventTargetError(3, 5, 3, 17),
 			},
 
 			// Scoping & shadowing regressions.
@@ -406,11 +416,21 @@ func TestPreferEventTargetExtras(t *testing.T) {
 				FileName: "file.js",
 				Errors:   preferEventTargetError(1, 71, 1, 83),
 			},
-			// Parameter default scoping (documented difference): resolves to outer node:events import.
+			// Outer-scope evaluation (documented differences): resolves to outer node:events import.
 			{
 				Code:     `import { EventEmitter } from "node:events"; function create(emitter = new EventEmitter()) { const { EventEmitter } = require("eventemitter3"); return emitter; }`,
 				FileName: "file.js",
 				Errors:   preferEventTargetError(1, 75, 1, 87),
+			},
+			{
+				Code:     "import { EventEmitter } from \"node:events\";\nswitch (new EventEmitter().listenerCount(\"ready\")) {\n  case 0:\n    const { EventEmitter } = require(\"eventemitter3\");\n    break;\n}",
+				FileName: "file.js",
+				Errors:   preferEventTargetError(2, 13, 2, 25),
+			},
+			{
+				Code:     "import { EventEmitter } from \"node:events\";\nclass C {\n  constructor(@Inject(new EventEmitter()) EventEmitter: unknown) {}\n}",
+				FileName: "file.ts",
+				Errors:   preferEventTargetError(3, 27, 3, 39),
 			},
 
 			// TypeScript-specific invalid cases.

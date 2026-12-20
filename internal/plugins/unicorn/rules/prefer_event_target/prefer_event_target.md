@@ -61,7 +61,7 @@ This rule has no options.
   new EventEmitter();
   ```
 
-- **Parameter default value scoping**: When a function parameter default references `EventEmitter` and the function body declares a separate `const EventEmitter`, Rslint resolves the parameter default in the outer scope (matching JavaScript runtime scoping) — reporting the example below — whereas `eslint-plugin-unicorn` v81.0.2 resolves it against the declaration in the function body and skips it (and conversely when the outer binding is from an ignored package):
+- **Outer-scope evaluation for parameter defaults, `switch` discriminants, and parameter decorators**: Expressions that execute before an inner scope is entered — function parameter defaults, `switch` discriminants, and TypeScript parameter decorators — resolve `EventEmitter` in the enclosing outer scope (matching runtime behavior), whereas `eslint-plugin-unicorn` v81.0.2 resolves them against declarations inside the function body, `switch` cases, or parameter list. For example, Rslint reports the first snippet and skips the next two, while `eslint-plugin-unicorn` v81.0.2 does the opposite (and swapping the package names reverses the results):
 
   ```javascript
   import { EventEmitter } from 'node:events';
@@ -72,8 +72,39 @@ This rule has no options.
   }
   ```
 
+  ```javascript
+  import { EventEmitter } from 'eventemitter3';
+
+  switch (new EventEmitter().listenerCount('ready')) {
+    case 0:
+      const { EventEmitter } = require('node:events');
+      break;
+  }
+  ```
+
+  ```typescript
+  import { EventEmitter, Inject } from '@angular/core';
+
+  class C {
+    constructor(@Inject(new EventEmitter()) EventEmitter: unknown) {}
+  }
+  ```
+
 - **Computed destructuring keys**: Destructuring with a computed key such as `const { [EventEmitter]: EventEmitter } = require('eventemitter3');` is not treated as reading the `.EventEmitter` export from an ignored package, so Rslint reports subsequent `EventEmitter` uses whereas `eslint-plugin-unicorn` v81.0.2 skips them.
-- **Top-level parenthesized `await (import(...))` without module syntax**: In `.js` or `.ts` files not treated as modules (for example, files with no `import`, `export`, or `import.meta` when module mode is not forced), top-level parenthesized `await (import(...))` such as `const { EventEmitter } = await (import('eventemitter3'));` or `const EventEmitter = (await (import('eventemitter3'))).EventEmitter;` is still reported, whereas `eslint-plugin-unicorn` v81.0.2 skips it in module mode. Remove the extra parentheses around `import(...)`, place it inside an `async` function, or mark the file as a module (for example with `export {};`) so it is recognized as an ignored import.
+- **Top-level `await` with parentheses or a line break before `import(...)` without module syntax**: In `.js` or `.ts` files not treated as modules (for example, files with no `import`, `export`, or `import.meta` when `compilerOptions.moduleDetection: "force"` is not enabled), top-level `await` forms with parentheses or a line break before `import(...)` are still reported — whereas `eslint-plugin-unicorn` v81.0.2 skips them in module mode:
+
+  ```javascript
+  const { EventEmitter } = await (import('eventemitter3'));
+  new EventEmitter();
+  ```
+
+  ```javascript
+  const { EventEmitter } = await
+    import('eventemitter3');
+  new EventEmitter();
+  ```
+
+  The same applies to the `.EventEmitter` member form (`const EventEmitter = (await (import('eventemitter3'))).EventEmitter;`). Keep `await import(...)` on the same line without extra parentheses, place it inside an `async` function, or mark the file as a module (for example with `export {};` or `compilerOptions.moduleDetection: "force"` in `tsconfig.json`) so it is recognized as an ignored import.
 
 ## Original Documentation
 
