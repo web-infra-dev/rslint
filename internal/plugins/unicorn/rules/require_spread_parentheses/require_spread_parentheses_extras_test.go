@@ -1,0 +1,403 @@
+package require_spread_parentheses_test
+
+import (
+	"testing"
+
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
+	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/require_spread_parentheses"
+	lintprogram "github.com/web-infra-dev/rslint/internal/program"
+	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule_tester"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
+	"gotest.tools/v3/assert"
+)
+
+func TestRequireSpreadParenthesesExtras(t *testing.T) {
+	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &require_spread_parentheses.RequireSpreadParenthesesRule,
+		[]rule_tester.ValidTestCase{
+			// Non-checked expression kinds.
+			{Code: "fn(...source!);", FileName: "example.ts"},
+			{Code: "fn(...(first + second)!);", FileName: "example.ts"},
+			{Code: "fn(...generic<string>);", FileName: "example.ts"},
+			{Code: "fn(...typeof value);", FileName: "example.js"},
+			{Code: "fn(...!value);", FileName: "example.js"},
+			{Code: "fn(...void value);", FileName: "example.js"},
+			{Code: "fn(...++count);", FileName: "example.js"},
+			{Code: "fn(...new Set(items));", FileName: "example.js"},
+			{Code: "fn(...tag`template`);", FileName: "example.js"},
+			{Code: "fn(...() => []);", FileName: "example.js"},
+			{Code: "fn(...function() {});", FileName: "example.js"},
+			{Code: "fn(...class {});", FileName: "example.js"},
+			{Code: "fn(...[first + second]);", FileName: "example.js"},
+
+			// Non-async `await(...)` is a call expression, not an AwaitExpression.
+			{Code: "function f() { return fn(...await (load())); }", FileName: "example.js"},
+
+			// JSX spread attributes skip await/yield; JSX spread children are not checked.
+			{Code: "<Component {...await (a || b)} />;", FileName: "example.jsx"},
+			{Code: "function* render() { return <Component {...yield* props} />; }", FileName: "example.jsx"},
+			{Code: "function* render() { return <Component {...yield} />; }", FileName: "example.jsx"},
+			{Code: "<div>{...a && b}</div>;", FileName: "example.jsx"},
+
+			// JavaScript JSDoc @type / @satisfies casts already have surrounding parentheses.
+			{Code: "fn(.../** @type {string[]} */ (first + second));", FileName: "example.js"},
+			{Code: "fn(.../** @type {string[]} */ (source));", FileName: "example.js"},
+			{Code: "fn(.../** @satisfies {string[]} */ (first + second));", FileName: "example.js"},
+			{Code: "const obj = { /** @type {any} */ ...source };", FileName: "example.js"},
+
+			// Destructuring assignment rest targets (RestElement in ESTree, SpreadElement/SpreadAssignment in tsgo).
+			{Code: "const {...rest} = obj;", FileName: "example.js"},
+			{Code: "function f(...rest: number[]) {}", FileName: "example.ts"},
+			{Code: "type T = [...U];", FileName: "example.ts"},
+			{Code: "[...a as any] = arr;", FileName: "example.ts"},
+			{Code: "({...a as any} = obj);", FileName: "example.ts"},
+			{Code: "for ([...a as any] of arr) {}", FileName: "example.ts"},
+			{Code: "for ({...a as any} of arr) {}", FileName: "example.ts"},
+			{Code: "for ([...a as any] in obj) {}", FileName: "example.ts"},
+			{Code: "[...<any>a] = arr;", FileName: "example.ts"},
+			{Code: "[...a satisfies any] = arr;", FileName: "example.ts"},
+			{Code: "({ x: [...a as any] } = obj);", FileName: "example.ts"},
+			{Code: "[{ ...a as any }] = arr;", FileName: "example.ts"},
+			{Code: "({ x: { ...a as any } = fallback } = obj);", FileName: "example.ts"},
+		},
+		[]rule_tester.InvalidTestCase{
+			// Default values and computed keys inside destructuring are still runtime spreads.
+			{
+				Code:     "[a = [...x && y]] = arr;",
+				FileName: "example.js",
+				Output:   []string{"[a = [...(x && y)]] = arr;"},
+				Errors:   []rule_tester.InvalidTestCaseError{spreadParenError(1, 10, 1, 16)},
+			},
+			{
+				Code:     "({ a = [...x && y] } = obj);",
+				FileName: "example.js",
+				Output:   []string{"({ a = [...(x && y)] } = obj);"},
+				Errors:   []rule_tester.InvalidTestCaseError{spreadParenError(1, 12, 1, 18)},
+			},
+			{
+				Code:     "({ a: b = [...x && y] } = obj);",
+				FileName: "example.js",
+				Output:   []string{"({ a: b = [...(x && y)] } = obj);"},
+				Errors:   []rule_tester.InvalidTestCaseError{spreadParenError(1, 15, 1, 21)},
+			},
+			{
+				Code:     "({ [[...x && y]]: target } = obj);",
+				FileName: "example.js",
+				Output:   []string{"({ [[...(x && y)]]: target } = obj);"},
+				Errors:   []rule_tester.InvalidTestCaseError{spreadParenError(1, 9, 1, 15)},
+			},
+			{
+				Code:     "({ ...a as any } = { ...b && c });",
+				FileName: "example.ts",
+				Output:   []string{"({ ...a as any } = { ...(b && c) });"},
+				Errors:   []rule_tester.InvalidTestCaseError{spreadParenError(1, 25, 1, 31)},
+			},
+			{
+				Code:     "for (const item of [...a && b]) {}",
+				FileName: "example.js",
+				Output:   []string{"for (const item of [...(a && b)]) {}"},
+				Errors:   []rule_tester.InvalidTestCaseError{spreadParenError(1, 24, 1, 30)},
+			},
+			{
+				Code:     "([...a && b]).foo = 1;",
+				FileName: "example.js",
+				Output:   []string{"([...(a && b)]).foo = 1;"},
+				Errors:   []rule_tester.InvalidTestCaseError{spreadParenError(1, 6, 1, 12)},
+			},
+
+			// Inner parentheses do not wrap the outermost expression.
+			{
+				Code:     "fn(...(first) as string[]);",
+				FileName: "example.ts",
+				Output:   []string{"fn(...((first) as string[]));"},
+				Errors:   []rule_tester.InvalidTestCaseError{spreadParenError(1, 7, 1, 26)},
+			},
+			{
+				Code:     "fn(...(first) satisfies string[]);",
+				FileName: "example.ts",
+				Output:   []string{"fn(...((first) satisfies string[]));"},
+				Errors:   []rule_tester.InvalidTestCaseError{spreadParenError(1, 7, 1, 33)},
+			},
+			{
+				Code:     "fn(...<string[]>(source));",
+				FileName: "example.ts",
+				Output:   []string{"fn(...(<string[]>(source)));"},
+				Errors:   []rule_tester.InvalidTestCaseError{spreadParenError(1, 7, 1, 25)},
+			},
+			{
+				Code:     "async function f() { fn(...await (load())); }",
+				FileName: "example.js",
+				Output:   []string{"async function f() { fn(...(await (load()))); }"},
+				Errors:   []rule_tester.InvalidTestCaseError{spreadParenError(1, 28, 1, 42)},
+			},
+			{
+				Code:     "export {}; fn(...await (load()));",
+				FileName: "example.js",
+				Output:   []string{"export {}; fn(...(await (load())));"},
+				Errors:   []rule_tester.InvalidTestCaseError{spreadParenError(1, 18, 1, 32)},
+			},
+			{
+				Code:     "function* g() { fn(...yield (source)); }",
+				FileName: "example.js",
+				Output:   []string{"function* g() { fn(...(yield (source))); }"},
+				Errors:   []rule_tester.InvalidTestCaseError{spreadParenError(1, 23, 1, 37)},
+			},
+			{
+				Code:     "fn(...(a) ? b : (c));",
+				FileName: "example.js",
+				Output:   []string{"fn(...((a) ? b : (c)));"},
+				Errors:   []rule_tester.InvalidTestCaseError{spreadParenError(1, 7, 1, 20)},
+			},
+
+			// JavaScript JSDoc cast on left operand only: outer binary expression still requires parentheses.
+			{
+				Code:     "fn(.../** @type {string} */ (first) + second);",
+				FileName: "example.js",
+				Output:   []string{"fn(...(/** @type {string} */ (first) + second));"},
+				Errors:   []rule_tester.InvalidTestCaseError{spreadParenError(1, 29, 1, 45)},
+			},
+
+			// JSX spread attributes with binary/conditional/assignment/TS assertions (including binary wrapping await).
+			{
+				Code:     "<Component {...await a || b} />;",
+				FileName: "example.jsx",
+				Output:   []string{"<Component {...(await a || b)} />;"},
+				Errors:   []rule_tester.InvalidTestCaseError{spreadParenError(1, 16, 1, 28)},
+			},
+			{
+				Code:     "<Component {...props as Record<string, unknown>} />;",
+				FileName: "example.tsx",
+				Output:   []string{"<Component {...(props as Record<string, unknown>)} />;"},
+				Errors:   []rule_tester.InvalidTestCaseError{spreadParenError(1, 16, 1, 48)},
+			},
+			{
+				Code:     "<Component {...props satisfies Record<string, unknown>} />;",
+				FileName: "example.tsx",
+				Output:   []string{"<Component {...(props satisfies Record<string, unknown>)} />;"},
+				Errors:   []rule_tester.InvalidTestCaseError{spreadParenError(1, 16, 1, 55)},
+			},
+			{
+				Code:     "<Component {...cond ? a : b} />;",
+				FileName: "example.jsx",
+				Output:   []string{"<Component {...(cond ? a : b)} />;"},
+				Errors:   []rule_tester.InvalidTestCaseError{spreadParenError(1, 16, 1, 28)},
+			},
+			{
+				Code:     "<Component {...p = fallback} />;",
+				FileName: "example.jsx",
+				Output:   []string{"<Component {...(p = fallback)} />;"},
+				Errors:   []rule_tester.InvalidTestCaseError{spreadParenError(1, 16, 1, 28)},
+			},
+
+			// Comment placement and @ts-expect-error / @ts-ignore handling.
+			{
+				Code:     "<Component { /* before */ ... /* after */ a && b } />;",
+				FileName: "example.jsx",
+				Output:   []string{"<Component { /* before */ ... (/* after */ a && b) } />;"},
+				Errors:   []rule_tester.InvalidTestCaseError{spreadParenError(1, 43, 1, 49)},
+			},
+			{
+				Code:     "<Component { /* @ts-ignore */ ...a && b } />;",
+				FileName: "example.tsx",
+				Output:   []string{"<Component { /* @ts-ignore */ ...(a && b) } />;"},
+				Errors:   []rule_tester.InvalidTestCaseError{spreadParenError(1, 34, 1, 40)},
+			},
+			{
+				Code:     "<Component {...\n// @ts-expect-error\na && b} />;",
+				FileName: "example.tsx",
+				Errors:   []rule_tester.InvalidTestCaseError{spreadParenError(3, 1, 3, 7)},
+			},
+			{
+				Code:     "const obj = {...\n/* @ts-ignore */\na && b};",
+				FileName: "example.ts",
+				Errors:   []rule_tester.InvalidTestCaseError{spreadParenError(3, 1, 3, 7)},
+			},
+			{
+				Code:     "const values = [.../* note @ts-ignore here */ a + b];",
+				FileName: "example.ts",
+				Errors:   []rule_tester.InvalidTestCaseError{spreadParenError(1, 47, 1, 52)},
+			},
+			{
+				Code:     "const values = [.../* @ts-nocheck */ a + b];",
+				FileName: "example.ts",
+				Output:   []string{"const values = [...(/* @ts-nocheck */ a + b)];"},
+				Errors:   []rule_tester.InvalidTestCaseError{spreadParenError(1, 38, 1, 43)},
+			},
+			{
+				Code:     "const values = [.../* @TS-IGNORE */ a + b];",
+				FileName: "example.ts",
+				Output:   []string{"const values = [...(/* @TS-IGNORE */ a + b)];"},
+				Errors:   []rule_tester.InvalidTestCaseError{spreadParenError(1, 37, 1, 42)},
+			},
+			{
+				Code:     "fn(...a + b // trailing\n);",
+				FileName: "example.js",
+				Output:   []string{"fn(...(a + b) // trailing\n);"},
+				Errors:   []rule_tester.InvalidTestCaseError{spreadParenError(1, 7, 1, 12)},
+			},
+			{
+				Code:     "fn(...a + b /* @ts-expect-error */);",
+				FileName: "example.ts",
+				Output:   []string{"fn(...(a + b) /* @ts-expect-error */);"},
+				Errors:   []rule_tester.InvalidTestCaseError{spreadParenError(1, 7, 1, 12)},
+			},
+			{
+				Code:     "fn(...a + /* @ts-expect-error */ b);",
+				FileName: "example.ts",
+				Output:   []string{"fn(...(a + /* @ts-expect-error */ b));"},
+				Errors:   []rule_tester.InvalidTestCaseError{spreadParenError(1, 7, 1, 35)},
+			},
+			{
+				Code:     "fn(.../* first */\n/* second */ a + b);",
+				FileName: "example.js",
+				Output:   []string{"fn(...(/* first */\n/* second */ a + b));"},
+				Errors:   []rule_tester.InvalidTestCaseError{spreadParenError(2, 14, 2, 19)},
+			},
+			{
+				Code:     "fn(.../* first */\u2028/* @ts-ignore */\na + b);",
+				FileName: "example.ts",
+				Errors:   []rule_tester.InvalidTestCaseError{spreadParenError(3, 1, 3, 6)},
+			},
+			{
+				Code:     "fn(...\n  // indented\n  a + b);",
+				FileName: "example.js",
+				Output:   []string{"fn(...\n  (// indented\n  a + b));"},
+				Errors:   []rule_tester.InvalidTestCaseError{spreadParenError(3, 3, 3, 8)},
+			},
+
+			// Adjacent non-overlapping spreads fix in a single pass.
+			{
+				Code:     "fn(...a + b, ...c && d);",
+				FileName: "example.js",
+				Output:   []string{"fn(...(a + b), ...(c && d));"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					spreadParenError(1, 7, 1, 12),
+					spreadParenError(1, 17, 1, 23),
+				},
+			},
+
+			// Deeply nested overlapping spreads converge cleanly across passes.
+			{
+				Code:     "fn(...a ? [...b ? {...c && d} : e] : f);",
+				FileName: "example.js",
+				Output: []string{
+					"fn(...(a ? [...b ? {...c && d} : e] : f));",
+					"fn(...(a ? [...(b ? {...c && d} : e)] : f));",
+					"fn(...(a ? [...(b ? {...(c && d)} : e)] : f));",
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					spreadParenError(1, 7, 1, 39),
+					spreadParenError(1, 15, 1, 34),
+					spreadParenError(1, 23, 1, 29),
+				},
+			},
+
+			// Surrogate-pair UTF-16 column accounting and byte-offset fix accuracy.
+			{
+				Code:     `const prefix = "🎉"; fn(...a + b);`,
+				FileName: "example.js",
+				Output:   []string{`const prefix = "🎉"; fn(...(a + b));`},
+				// "🎉" is 2 UTF-16 code units, so `a + b` starts at column 28.
+				Errors: []rule_tester.InvalidTestCaseError{spreadParenError(1, 28, 1, 33)},
+			},
+		},
+	)
+}
+
+func TestRequireSpreadParenthesesEditDemand(t *testing.T) {
+	t.Parallel()
+
+	const code = "const a = [...x && y];\nconst b = [...\n// @ts-expect-error\n1 + 2];\n"
+	const expectedFixed = "const a = [...(x && y)];\nconst b = [...\n// @ts-expect-error\n1 + 2];\n"
+
+	for _, tc := range []struct {
+		name    string
+		demand  rule.EditDemand
+		wantFix bool
+	}{
+		{"none", rule.EditDemandNone, false},
+		{"autofix", rule.EditDemandAutofix, true},
+		{"suggestion", rule.EditDemandSuggestion, false},
+		{"all", rule.EditDemandAll, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			diagnostics := runRequireSpreadParentheses(t, code, tc.demand)
+			assert.Equal(t, 2, len(diagnostics))
+
+			first, second := diagnostics[0], diagnostics[1]
+			assert.Equal(t, require_spread_parentheses.RequireSpreadParenthesesRule.Name, first.RuleName)
+			assert.Equal(t, "require-spread-parentheses", first.Message.Id)
+			assert.Equal(t, "Wrap the spread argument in parentheses.", first.Message.Description)
+			assert.Assert(t, first.Suggestions == nil)
+			assert.Assert(t, second.Suggestions == nil)
+			// Second diagnostic has a leading @ts-expect-error comment and never attaches fixes.
+			assert.Assert(t, second.FixesPtr == nil)
+
+			if tc.wantFix {
+				assert.Assert(t, first.FixesPtr != nil)
+				assert.Equal(t, 2, len(first.Fixes()))
+			} else {
+				assert.Assert(t, first.FixesPtr == nil)
+				assert.Equal(t, 0, len(first.Fixes()))
+			}
+
+			output, unapplied, fixed := linter.ApplyRuleFixes(code, diagnostics)
+			assert.Equal(t, tc.wantFix, fixed)
+			if tc.wantFix {
+				assert.Equal(t, expectedFixed, output)
+				assert.Equal(t, 1, len(unapplied))
+			} else {
+				assert.Equal(t, code, output)
+				assert.Equal(t, 2, len(unapplied))
+			}
+		})
+	}
+}
+
+func runRequireSpreadParentheses(t *testing.T, code string, demand rule.EditDemand) []rule.RuleDiagnostic {
+	t.Helper()
+
+	root := fixtures.GetRootDir()
+	filePath := tspath.ResolvePath(root.Dir, "file.ts")
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{filePath: code})
+	host := hostfs.CreateCompilerHost(root.Dir, fs)
+
+	prog, err := hostfs.CreateProgram(true, fs, root.Dir, "tsconfig.json", host)
+	assert.NilError(t, err)
+
+	sf := prog.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath))
+	assert.Assert(t, sf != nil)
+
+	var diagnostics []rule.RuleDiagnostic
+	lintPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
+		Programs:         []*lintprogram.Program{lintprogram.NewFromCompiler(prog)},
+		TargetsByProgram: [][]string{{sf.FileName().AsString()}},
+		SingleThreaded:   true,
+		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+			return []rule.ConfiguredRule{{
+				Name:     require_spread_parentheses.RequireSpreadParenthesesRule.Name,
+				Severity: rule.SeverityError,
+				Run: func(ctx rule.RuleContext) rule.RuleListeners {
+					return require_spread_parentheses.RequireSpreadParenthesesRule.Run(ctx, nil)
+				},
+			}}
+		},
+	})
+	assert.NilError(t, err)
+	_, err = linter.RunLinter(linter.RunLinterOptions{
+		SingleThreaded: true,
+		LintPlan:       lintPlan,
+		Consumer: rule.DiagnosticConsumer{
+			Demand: demand,
+			Report: func(d rule.RuleDiagnostic) { diagnostics = append(diagnostics, d) },
+		},
+	})
+	assert.NilError(t, err)
+
+	return diagnostics
+}
