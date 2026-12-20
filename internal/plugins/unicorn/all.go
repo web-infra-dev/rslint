@@ -72,6 +72,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/no_thenable"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/no_this_assignment"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/no_this_outside_of_class"
+	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/no_top_level_assignment_in_function"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/no_typeof_undefined"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/no_unnecessary_array_flat_depth"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/no_unnecessary_array_splice_count"
@@ -234,6 +235,7 @@ func GetAllRules() []rule.Rule {
 		no_thenable.NoThenableRule,
 		no_this_assignment.NoThisAssignmentRule,
 		no_this_outside_of_class.NoThisOutsideOfClassRule,
+		no_top_level_assignment_in_function.NoTopLevelAssignmentInFunctionRule,
 		no_typeof_undefined.NoTypeofUndefinedRule,
 		no_unnecessary_array_flat_depth.NoUnnecessaryArrayFlatDepthRule,
 		no_unnecessary_array_splice_count.NoUnnecessaryArraySpliceCountRule,
