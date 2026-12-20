@@ -5,6 +5,9 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/binder"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
@@ -13,6 +16,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
+	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
@@ -35,9 +39,11 @@ func TestNoUnusedIteratorHelperExtras(t *testing.T) {
 		validCase(`for (const it = items.values().map(transform); condition;) {}`, "case.js"),
 		validCase(`for (; await items.values().map(transform);) {}`, "case.js"),
 		validCase(`for (items.values().map(transform), other(); condition;) {}`, "case.js"),
+		validCase(`for (; condition; other(), items.values().map(transform)) {}`, "case.js"),
 		validCase(`class Sub extends items.values().map(transform) {}`, "case.ts"),
 		validCase(`@items.values().map(transform) class Decorated {}`, "case.ts"),
 		validCase(`const view = <div>{items.values().map(transform)}</div>;`, "case.jsx"),
+		validCase(`const view = <View prop={items.values().map(transform)} />;`, "case.jsx"),
 		// Optional generator call and optional globalThis.Iterator.
 		validCase(`function* generate() { yield 1; } generate?.().map(transform);`, "case.js"),
 		validCase(`globalThis?.Iterator.from(items).map(transform);`, "case.js"),
@@ -60,8 +66,15 @@ func TestNoUnusedIteratorHelperExtras(t *testing.T) {
 		},
 		// JS files in a TypeScript project rely on source/JSDoc evidence, not inferred TS types.
 		validCase(`const iterator = "value"[Symbol.iterator](); iterator.map(value => value);`, "case.js"),
-		// Non-iterator class / custom shadowed Iterator in nested block.
+		// Inline JSDoc cast on a receiver stays ignored (matching upstream declaration-only JSDoc checks).
+		validCase(`/** @type {Iterator<number>} */ (source).map(transform);`, "case.js"),
+		// Non-iterator class / custom shadowed Iterator in nested block or subclass.
 		validCase(`function run() { type Iterator<T> = T[]; return (x: Iterator<number>) => { x.map(transform); }; }`, "case.ts"),
+		validCase(`class Iterator { map(callback: unknown) {} } class CustomIterator extends Iterator {} new CustomIterator().map(transform);`, "case.ts"),
+		// Logical AND with nullish left operand evaluates to nullish, never an iterator.
+		validCase(`declare const n: null; declare const it: IteratorObject<number>; (n && it)?.map(transform);`, "case.ts"),
+		validCase(`declare const it: IteratorObject<number>; (null && it)?.map(transform);`, "case.ts"),
+		validCase(`declare const it: IteratorObject<number>; (it && null)?.map(transform);`, "case.ts"),
 		// Instantiation expression as callee does not match a direct dot call.
 		validCase(`(items.values().map<number>)(transform);`, "case.ts"),
 		// Uncalled generator function expression is a function, not an iterator.
@@ -69,6 +82,8 @@ func TestNoUnusedIteratorHelperExtras(t *testing.T) {
 		// Without `import`/`export` or `moduleDetection: "force"`, top-level
 		// `await (...)` parses as a call expression to `await`, not an `await` expression.
 		validCase(`await (items.values().map(transform) as Iterator<number>);`, "case.ts"),
+		validCase(`void await (items.values().map(transform) as Iterator<number>);`, "case.ts"),
+		validCase(`await (items.values().map(transform));`, "case.js"),
 		// No helper identifier present exercises the source pre-filter.
 		validCase(`items.values().toArray();`, "case.js"),
 	}, []rule_tester.InvalidTestCase{
@@ -77,9 +92,15 @@ func TestNoUnusedIteratorHelperExtras(t *testing.T) {
 		suggestForEachCase(`(items?.values()).map(transform);`, "case.js"),
 		// Statement positions and nested wrappers.
 		suggestForEachCase(`if (condition) items.values().map(transform);`, "case.js"),
+		suggestForEachCase(`for (let i = 0; i < 1; i++) items.values().map(transform);`, "case.js"),
 		suggestForEachCase(`const fn = () => { items.values().map(transform); };`, "case.js"),
 		suggestForEachCase(`label: items.values().map(transform);`, "case.js"),
 		suggestForEachCase(`class C { static { items.values().map(transform); } }`, "case.js"),
+		suggestForEachCase(`const view = <View prop={void items.values().map(transform)} />;`, "case.jsx"),
+		reportOnlyCase(`const view = <div>{void (items.values().map(transform) as Iterator<number>)}</div>;`, "case.tsx", "map"),
+		suggestForEachCase(`items.values().map(a).map(b);`, "case.js"),
+		suggestForEachCase(`(items.values() satisfies Iterator<number>).map(transform);`, "case.ts"),
+		reportOnlyCase(`items.values().map?.<number>(transform);`, "case.ts", "map"),
 		suggestForEachCase(`void await items.values().map(transform);`, "case.js"),
 		suggestForEachCase(`await (void items.values().map(transform));`, "case.js"),
 		suggestForEachCase(`await await items.values().map(transform);`, "case.js"),
@@ -103,14 +124,60 @@ func TestNoUnusedIteratorHelperExtras(t *testing.T) {
 		// JSDoc casts in JavaScript remain transparent and preserve the `.forEach()` suggestion.
 		suggestForEachCase(`/** @type {Iterator<number>} */ (items.values().map(transform));`, "case.js"),
 		suggestForEachCase(`/** @satisfies {Iterator<number>} */ (items.values().map(transform));`, "case.js"),
-		// JSDoc parameter annotation recognizes iterators in JavaScript.
+		// JSDoc parameter, variable, and function return annotations recognize iterators in JavaScript.
 		suggestForEachCase(`/** @param {Iterator<number>} iterator */ function run(iterator) { iterator.map(transform); }`, "case.js"),
+		suggestForEachCase(`/** @type {Iterator<number>} */ const it = source; it.map(transform);`, "case.js"),
+		suggestForEachCase(`/** @returns {Iterator<number>} */ function getIt() { return source; } getIt().map(transform);`, "case.js"),
+		// Reparsed JSDoc `@overload`/`@typedef` and merged TypeScript type aliases do not hide a unique value declaration.
+		suggestForEachCase("/**\n * @overload\n * @returns {Generator<number>}\n */\nfunction* generate() { yield 1; }\ngenerate().map(transform);", "case.js"),
+		suggestForEachCase("/** @typedef {number} iterator */\nconst iterator = items.values();\niterator.map(transform);", "case.js"),
+		suggestForEachCase(`type iterator = number; const iterator = items.values(); iterator.map(transform);`, "case.ts"),
+		// Conditional / nullish-coalescing with `null` literal propagates nullish branch cleanly.
+		suggestForEachCase(`declare const it: IteratorObject<number>; const alias: any = condition ? it : null; alias.map(transform);`, "case.ts"),
+		suggestForEachCase(`declare const it: IteratorObject<number>; (null ?? it).map(transform);`, "case.ts"),
 		// Block-scoped `type Iterator` in a sibling function does not shadow global `Iterator` elsewhere.
 		suggestForEachCase(`function f() { type Iterator<T> = T[]; return (x: Iterator<number>) => x; } function g(y: Iterator<number>) { y.map(transform); }`, "case.ts"),
 		// Direct call to an anonymous synchronous generator expression.
 		suggestForEachCase(`(function* () { yield 1; })().map(transform);`, "case.js"),
-		// Subclass extending the global built-in `Iterator` class is recognized in TypeScript.
+		// Subclasses and interfaces extending global built-in iterator types are recognized in TypeScript.
 		suggestForEachCase(`class CustomIterator extends Iterator<number> { next(): IteratorResult<number> { return { done: true, value: undefined }; } } new CustomIterator().map(transform);`, "case.ts"),
+		suggestForEachCase(`class CustomIterator<T> extends Iterator<T> { next(): IteratorResult<T> { return { done: true, value: undefined }; } } new CustomIterator<number>().map(transform);`, "case.ts"),
+		suggestForEachCase(`interface MyIterator extends IteratorObject<number> {} declare const it: MyIterator; it.map(transform);`, "case.ts"),
+		// Comment/whitespace between `.` / `?.` and method name preserves exact token span and replacement.
+		{
+			Code:            `items.values(). /* comment */ map(transform);`,
+			FileName:        "case.js",
+			LanguageOptions: moduleLanguageOptions,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: messageID,
+				Message:   expectedMessage("map"),
+				Line:      1,
+				Column:    31,
+				EndLine:   1,
+				EndColumn: 34,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: suggestionMessageID,
+					Output:    `items.values(). /* comment */ forEach(transform);`,
+				}},
+			}},
+		},
+		{
+			Code:            `items.values()?. /* comment */ map(transform);`,
+			FileName:        "case.js",
+			LanguageOptions: moduleLanguageOptions,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: messageID,
+				Message:   expectedMessage("map"),
+				Line:      1,
+				Column:    32,
+				EndLine:   1,
+				EndColumn: 35,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: suggestionMessageID,
+					Output:    `items.values()?. /* comment */ forEach(transform);`,
+				}},
+			}},
+		},
 		// Typed `using` declaration inferred as ArrayIterator by the TypeScript checker.
 		suggestForEachCase(`declare const list: number[]; { using it = list.values(); it.map(transform); }`, "case.ts"),
 		// Unicode-escaped method name bypasses the identifier pre-filter and replaces the raw token cleanly.
@@ -307,17 +374,81 @@ func assertEditDemand(t *testing.T, prog *program.Program, file string, wantCoun
 				t.Errorf("demand %d: unexpected suggestions for diagnostic %d: %+v", demand, i, d.Suggestions)
 			}
 			if wantSuggestion {
+				if len(*d.Suggestions) != 1 {
+					t.Fatalf("demand %d: got %d suggestions for diagnostic %d, want 1", demand, len(*d.Suggestions), i)
+				}
 				sug := (*d.Suggestions)[0]
 				if sug.Message.Id != suggestionMessageID || sug.Message.Description != "Use `.forEach()` to run the callback." {
 					t.Errorf("demand %d: unexpected suggestion metadata for diagnostic %d: %+v", demand, i, sug.Message)
+				}
+				if len(sug.FixesArr) != 1 || sug.FixesArr[0].Range != d.Range || sug.FixesArr[0].Text != "forEach" {
+					t.Errorf("demand %d: unexpected suggestion fixes for diagnostic %d: %+v (want replace %+v with %q)", demand, i, sug.FixesArr, d.Range, "forEach")
 				}
 			}
 		}
 	}
 }
 
-func TestNoUnusedIteratorHelperSchemaRejectsOptions(t *testing.T) {
-	if err := ruleschema.Validate(no_unused_iterator_helper.NoUnusedIteratorHelperRule.Schema, []any{map[string]any{}}); err == nil {
-		t.Fatal("expected schema to reject options")
+func TestNoUnusedIteratorHelperNilRefs(t *testing.T) {
+	testRule := no_unused_iterator_helper.NoUnusedIteratorHelperRule
+	testRule.Run = func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		ctx.Refs = nil
+		return no_unused_iterator_helper.NoUnusedIteratorHelperRule.Run(ctx, options)
+	}
+	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &testRule, []rule_tester.ValidTestCase{
+		validCase(`Iterator.from(items).map(transform);`, "case.js"),
+		validCase(`const it = items.values(); it.map(transform);`, "case.js"),
+	}, []rule_tester.InvalidTestCase{
+		suggestForEachCase(`items.values().map(transform);`, "case.js"),
+		suggestForEachCase(`function run(it: Iterator<number>) { it.map(transform); }`, "case.ts"),
+	})
+}
+
+func TestNoUnusedIteratorHelperSchema(t *testing.T) {
+	schema := no_unused_iterator_helper.NoUnusedIteratorHelperRule.Schema
+	if err := ruleschema.Validate(schema, nil); err != nil {
+		t.Fatalf("expected schema to accept nil options, got %v", err)
+	}
+	if err := ruleschema.Validate(schema, []any{}); err != nil {
+		t.Fatalf("expected schema to accept empty options, got %v", err)
+	}
+	if err := ruleschema.Validate(schema, []any{map[string]any{}}); err == nil {
+		t.Fatal("expected schema to reject non-empty options")
+	}
+}
+
+func TestNoUnusedIteratorHelperRecoveredOmittedArgument(t *testing.T) {
+	filePath, ok := tspath.TryRootedFilePathFromAbsolute("/recovered.js")
+	if !ok {
+		t.Fatal("invalid test file path")
+	}
+	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: filePath,
+		PathKey:  tspath.PathKey(filePath),
+	}, `items.values().map(,);`, core.ScriptKindJS)
+	binder.BindSourceFile(sf)
+
+	var diagnostics []rule.RuleDiagnostic
+	ctx := rule.RuleContext{
+		SourceFile: sf,
+	}.WithDiagnosticConsumer(
+		no_unused_iterator_helper.NoUnusedIteratorHelperRule.Name,
+		rule.SeverityError,
+		rule.DiagnosticConsumer{
+			Demand: rule.EditDemandAll,
+			Report: func(d rule.RuleDiagnostic) {
+				diagnostics = append(diagnostics, d)
+			},
+		},
+	)
+	listeners := no_unused_iterator_helper.NoUnusedIteratorHelperRule.Run(ctx, nil)
+	utils.VisitDescendants(sf.AsNode(), func(node *ast.Node) bool {
+		if listener := listeners[node.Kind]; listener != nil {
+			listener(node)
+		}
+		return true
+	})
+	if len(diagnostics) != 0 {
+		t.Fatalf("expected 0 diagnostics for malformed empty comma call, got %+v", diagnostics)
 	}
 }

@@ -33,9 +33,8 @@ Computed helper calls, discards nested inside logical, conditional, or comma exp
 
 ## Differences from upstream
 
-- In files without an `import` or `export`, a top-level parenthesized `await (…)` (such as `void await (items.values().map(transform) as Iterator<number>);`) is not reported unless the expression is inside an `async` function or the file is treated as a module (for example via `export {};` or `compilerOptions.moduleDetection: "force"` in `tsconfig.json`).
+- In files without an `import` or `export`, setting `languageOptions.sourceType: "module"` alone does not enable this rule for top-level parenthesized `await (…)` expressions (such as `void await (items.values().map(transform) as Iterator<number>);`). They are reported inside `async` functions or when the file is recognized as a module (for example via `export {};` or `compilerOptions.moduleDetection: "force"` in `tsconfig.json`).
 - In JavaScript files inside a TypeScript project (`allowJs: true`), Rslint relies on syntax and JSDoc annotations rather than TypeScript inferred types (for example, `const iterator = 'value'[Symbol.iterator](); iterator.map(value => value);` is reported in `.ts` files with type information, not in `.js` files).
-- In TypeScript files with type information, subclasses extending a global built-in iterator class (such as `class CustomIterator extends Iterator<number> { … }; new CustomIterator().map(transform);`) are also recognized as iterators.
 
 ## Options
 

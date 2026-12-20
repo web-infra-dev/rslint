@@ -32,6 +32,14 @@ func lastMethodSpan(code, method string) (int, int, int, int, int) {
 		panic("could not locate ." + method + " in: " + code)
 	}
 	pos := idx + 1
+	end := pos + len(method)
+	if end < len(code) {
+		next := code[end]
+		if (next >= 'a' && next <= 'z') || (next >= 'A' && next <= 'Z') ||
+			(next >= '0' && next <= '9') || next == '_' || next == '$' {
+			panic("matched prefix of larger identifier for ." + method + " in: " + code)
+		}
+	}
 	before := code[:pos]
 	line := strings.Count(before, "\n") + 1
 	col := ecmascript.StringCodeUnitCount(before[strings.LastIndexByte(before, '\n')+1:]) + 1

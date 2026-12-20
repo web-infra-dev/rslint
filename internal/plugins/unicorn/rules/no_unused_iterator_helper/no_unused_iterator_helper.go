@@ -11,8 +11,6 @@ import (
 const (
 	ruleName            = "no-unused-iterator-helper"
 	suggestionMessageID = ruleName + "/suggestion"
-
-	tsExpressionWrapperKinds = ast.OEKAssertions | ast.OEKExpressionsWithTypeArguments
 )
 
 var (
@@ -75,14 +73,20 @@ func isDiscardedExpression(node *ast.Node) (hasTSWrapper bool, ok bool) {
 				return false, false
 			}
 			current = parent
-		default:
-			if !ast.IsOuterExpression(parent, tsExpressionWrapperKinds) || parent.Expression() != current {
+		case ast.KindAsExpression,
+			ast.KindSatisfiesExpression,
+			ast.KindNonNullExpression,
+			ast.KindTypeAssertionExpression,
+			ast.KindExpressionWithTypeArguments:
+			if parent.Expression() != current {
 				return false, false
 			}
 			if !utils.IsJSDocTypeCastWrapper(parent) {
 				hasTSWrapper = true
 			}
 			current = parent
+		default:
+			return false, false
 		}
 	}
 	return false, false
