@@ -289,6 +289,19 @@ func TestPreferIncludesExtras(t *testing.T) {
 				EndColumn: 14,
 			}},
 		},
+		{
+			FileName: "case.js",
+			Code:     "/** @deprecated */\nconst rows = [1, 2];\nrows.some(x => x === 2);",
+			Output:   []string{"/** @deprecated */\nconst rows = [1, 2];\nrows.includes(2);"},
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "prefer-includes-over-some/error",
+				Message:   "Use `.includes()` instead of `.some()` when checking value existence.",
+				Line:      3,
+				Column:    6,
+				EndLine:   3,
+				EndColumn: 10,
+			}},
+		},
 	}
 
 	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &prefer_includes.PreferIncludesRule, valid, invalid)
@@ -597,6 +610,12 @@ function getRows() {
 const rows = getRows();
 rows.some(x => x === 2);`,
 			wantCount: 0,
+		},
+		{
+			name:      "deprecated tag on plain array does not panic and still reports some",
+			file:      "case.js",
+			code:      "/** @deprecated */\nconst rows = [1, 2];\nrows.some(x => x === 2);",
+			wantCount: 1,
 		},
 	}
 

@@ -139,6 +139,11 @@ function visit(fallback) {
 }`, "case.ts"),
 		// A closer non-JSDoc comment blocks leading JSDoc recovery on a class method.
 		validCase("class Logger { /** @param {IteratorObject<number>} rows */ /* note */\n  log(rows) { rows.map(console.log); }\n}", "case.js"),
+		// Non-type JSDoc tags such as `@deprecated` do not panic on plain arrays or factories.
+		validCase("/** @deprecated */\nconst rows = [1, 2];\nrows.map(console.log);", "case.js"),
+		validCase("/** @deprecated */\nconst rows = [1, 2];\nrows.map(console.log);", "case.ts"),
+		validCase("/** @deprecated */\nfunction getRows() { return [1, 2]; }\n/** @type {any} */\nconst rows = getRows();\nrows.map(console.log);", "case.js"),
+		validCase("/** @see other @example rows.map(console.log) */\nconst rows = [1, 2];\nrows.map(console.log);", "case.js"),
 		// No helper identifier present exercises the source pre-filter.
 		validCase(`items.values().toArray();`, "case.js"),
 	}, []rule_tester.InvalidTestCase{
@@ -248,6 +253,27 @@ function f() {
   const IteratorObject = class {};
   rows.map(console.log);
 }`, "case.js"),
+		// Non-type JSDoc tags (`@deprecated`, `@see`, `@template`) before `@type`/`@param`/`@returns` are skipped safely.
+		suggestForEachCase(`/**
+ * @deprecated
+ * @returns {IteratorObject<number>}
+ */
+function getRows() { return [1, 2].values(); }
+getRows().map(console.log);`, "case.js"),
+		suggestForEachCase(`/**
+ * @deprecated
+ * @see other
+ * @type {IteratorObject<number>}
+ */
+const rows = source;
+rows.map(console.log);`, "case.js"),
+		suggestForEachCase(`/**
+ * @deprecated
+ * @template T
+ * @param {IteratorObject<T>} rows
+ */
+function visit(rows) { rows.map(console.log); }`, "case.js"),
+		suggestForEachCase("class Logger { /**\n * @deprecated\n * @param {IteratorObject<number>} rows\n */\n  log(rows) { rows.map(console.log); }\n}", "case.js"),
 		// Block-scoped `type Iterator` in a sibling function does not shadow global `Iterator` elsewhere.
 		suggestForEachCase(`function f() { type Iterator<T> = T[]; return (x: Iterator<number>) => x; } function g(y: Iterator<number>) { y.map(transform); }`, "case.ts"),
 		// Direct call to an anonymous synchronous generator expression.
@@ -405,6 +431,8 @@ alias.map(transform);`, "case.ts"),
 const Colors = palette.values();
 type Colors = (typeof Colors)[number];
 Colors.map(color => console.log(color));`, "case.ts"),
+		validCase("/** @deprecated */\nconst rows = [1, 2];\nrows.map(console.log);", "case.js"),
+		validCase("/** @deprecated */\nfunction getRows() { return [1, 2]; }\n/** @type {any} */\nconst rows = getRows();\nrows.map(console.log);", "case.js"),
 	}, []rule_tester.InvalidTestCase{
 		suggestForEachCase(`declare const source: IteratorObject<number>;
 const alias: any = source;
