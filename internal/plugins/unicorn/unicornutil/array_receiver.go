@@ -766,7 +766,7 @@ func classifyArrayFactoryReturnInner(ctx rule.RuleContext, callee *ast.Node, tar
 				}
 				directInit = ast.SkipOuterExpressions(initializer, factoryCalleeWrappers)
 				if directInit != nil && ast.IsFunctionLike(directInit) {
-					if len(directInit.TypeParameters()) != 0 {
+					if len(utils.ESTreeTypeParameters(directInit)) != 0 {
 						return arrayClassUnknown
 					}
 					if hasExplicitTSType(directInit) {
@@ -843,7 +843,7 @@ func classifyArrayFactoryReturnInner(ctx rule.RuleContext, callee *ast.Node, tar
 // result type.
 func hasContextDependentFactoryReturn(node *ast.Node, checkAsyncOrGenerator bool) bool {
 	return node != nil && ast.IsFunctionLike(node) &&
-		(len(node.TypeParameters()) != 0 || checkAsyncOrGenerator && isAsyncOrGenerator(node))
+		(len(utils.ESTreeTypeParameters(node)) != 0 || checkAsyncOrGenerator && isAsyncOrGenerator(node))
 }
 
 func isSyntacticArrayNode(node *ast.Node) bool {

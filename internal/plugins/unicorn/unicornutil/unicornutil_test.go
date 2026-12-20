@@ -92,6 +92,9 @@ func TestArrayFactoryReturnAnnotationsWithoutChecker(t *testing.T) {
 		{"jsdoc-callable-malformed", "/** @type {function} */ const make = () => ({}); const value = make(); check(value);", "case.js", false},
 		{"jsdoc-callable-let", "/** @type {() => {length: number}} */ let make = () => ({length: 0}); const value = make(); check(value);", "case.js", true},
 		{"jsdoc-var", "/** @returns {{length: number}} */ var make = () => ({length: 0}); const value = make(); check(value);", "case.js", true},
+		{"jsdoc-template-object", "/** @template T\n * @param {T} item\n * @returns {{length: number, with: (index: number, value: T) => T}}\n */ function makeBox(item) { return {length: 1, with(index, value) { return item; }}; } const box = makeBox(1); check(box);", "case.js", true},
+		{"jsdoc-template-arrow-object", "/** @template T\n * @param {T} item\n * @returns {{length: number, with: (index: number, value: T) => T}}\n */ const makeBox = item => ({length: 1, with(index, value) { return item; }}); const box = makeBox(1); check(box);", "case.js", true},
+		{"jsdoc-template-array", "/** @template T\n * @param {T} item\n * @returns {T[]}\n */ function makeArray(item) { return [item]; } const xs = makeArray(1); check(xs);", "case.js", false},
 		{"reassigned-function", "/** @returns {Set<number>} */ function make() { return new Set(); } make = () => [1]; const value = make(); check(value);", "case.js", false},
 		{"reassigned-let", "let make = (): Set<number> => new Set(); make = () => [1]; const value = make(); check(value);", "case.ts", false},
 		{"reassigned-callable", "/** @type {function(): Set<number>} */ var make = () => new Set(); make = () => [1]; const value = make(); check(value);", "case.js", false},
@@ -872,6 +875,9 @@ func TestShouldSkipKnownNonArrayReceiverWithOptions(t *testing.T) {
 		{"ts-angle-assertion-skips-jsdoc", "function load() { return [1, 2]; } /** @type {() => { length: number, with: Function }} */ const read = <() => number[]>load; check(read());", "file.ts", false},
 		{"ts-as-any-skips-jsdoc", "function load() { return [1, 2]; } /** @type {() => { length: number, with: Function }} */ const read = load as any; check(read());", "file.ts", false},
 		{"ts-as-value-skips-jsdoc", "/** @type {{ length: number, with: Function }} */ const xs = [1, 2] as number[]; check(xs);", "file.ts", false},
+		{"jsdoc-template-object", "/** @template T\n * @param {T} item\n * @returns {{ length: number, with: (index: number, value: T) => T }}\n */ function makeBox(item) { return { length: 1, with(index, value) { return index < 0 ? item : value; } }; } check(makeBox(1));", "file.js", true},
+		{"jsdoc-template-arrow-object", "/** @template T\n * @param {T} item\n * @returns {{ length: number, with: (index: number, value: T) => T }}\n */ const makeBox = item => ({ length: 1, with(index, value) { return index < 0 ? item : value; } }); check(makeBox(1));", "file.js", true},
+		{"jsdoc-template-array", "/** @template T\n * @param {T} item\n * @returns {T[]}\n */ function makeArray(item) { return [item]; } check(makeArray(1));", "file.js", false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			testRule := rule.Rule{

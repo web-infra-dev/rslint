@@ -20,7 +20,7 @@ func ValueTypeAnnotation(ctx rule.RuleContext, declaration *ast.Node) (*ast.Node
 }
 
 func hasExplicitTSType(node *ast.Node) bool {
-	return node != nil && node.Type() != nil && !utils.IsJSDocSyntaxNode(node.Type())
+	return node != nil && utils.ESTreeType(node) != nil
 }
 
 // hasExplicitTSAssertion reports whether node is wrapped in a TypeScript `as`
