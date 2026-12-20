@@ -66,6 +66,10 @@ func TestArrayFactoryReturnAnnotationsWithoutChecker(t *testing.T) {
 		{"let-arrow", "let make = (): {length: number} => ({length: 0}); const value = make(); check(value);", "case.ts", true},
 		{"var-alias", "function make(): Set<number> { return new Set(); } var factory = make; const value = factory(); check(value);", "case.ts", true},
 		{"callable-binding", "const make: () => {length: number} = () => ({length: 0}); const value = make(); check(value);", "case.ts", true},
+		{"generic-callable-binding", "const id: <T extends {length: number}>(x: T) => T = x => x; const value = id([1, 2]); check(value);", "case.ts", false},
+		{"declared-generic-callable", "declare const copy: <T extends {length: number}>(x: T) => T; const value = copy([1, 2]); check(value);", "case.ts", false},
+		{"generic-arrow", "const id = <T extends {length: number}>(x: T): T => x; const value = id([1, 2]); check(value);", "case.ts", false},
+		{"generic-function", "function id<T extends {length: number}>(x: T): T { return x; } const value = id([1, 2]); check(value);", "case.ts", false},
 		{"jsdoc-callable", "/** @type {function(): {length: number}} */ const make = () => ({length: 0}); const value = make(); check(value);", "case.js", true},
 		{"jsdoc-callable-multiline", "/**\n * @type {function(number): {\n *   length: number\n * }}\n */ const make = n => ({length: n}); const value = make(0); check(value);", "case.js", true},
 		{"jsdoc-callable-reference", "class Result { length = 0; }\n/** @type {function(): Result} */\nconst make = () => new Result(); const value = make(); check(value);", "case.js", true},
@@ -834,6 +838,9 @@ func TestShouldSkipKnownNonArrayReceiverWithOptions(t *testing.T) {
 		{"shadowed-object-freeze", "const Object = { freeze: x => [1] }; const obj = {}; check(Object.freeze(obj));", "file.js", false},
 		{"interface-array-heritage", "interface CustomArray extends Array<number> {} function f(x: CustomArray) { check(x); }", "file.ts", false},
 		{"interface-non-array", "interface Box { with(): void } function f(x: Box) { check(x); }", "file.ts", true},
+		{"generic-callable-array", "declare const copy: <T extends { length: number }>(x: T) => T; check(copy([1, 2]));", "file.ts", false},
+		{"generic-callable-non-array", "declare const copy: <T extends { length: number }>(x: T) => T; check(copy({ length: 1 }));", "file.ts", true},
+		{"jsdoc-overloaded-callable-ts", "/** @type {(() => { length: number }) | (() => string)} */ const make = () => ''; check(make());", "file.ts", true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			testRule := rule.Rule{

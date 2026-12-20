@@ -85,6 +85,8 @@ func TestNoConfusingArrayWithExtras(t *testing.T) {
 			jsValid(`const obj = {}; Object.seal(obj).with(-1, value);`),
 			jsValid(`const obj = Object.freeze({}); Object.preventExtensions(obj).with(-1, value);`),
 			tsValid(`const s = new Set(); Object.seal(s).with(-1, value);`),
+			tsValid(`declare const copy: <T extends { length: number }>(x: T) => T; copy({ length: 1, with() {} }).with(-1, 0);`),
+			tsValid(`declare const pick: { (x: Set<number>): Set<number>; (x: number[]): number[]; }; pick(new Set()).with(-1, 0);`),
 			tsValid(`function f<T extends Set<number>>(xs: T & Pick<number[], "with">) { return xs.with(-1, 0); }`),
 			jsValid(`(void 0).with(-1, value)`),
 			tsValid(`(void 0).with(-1, value)`),
@@ -209,6 +211,11 @@ func TestNoConfusingArrayWithExtras(t *testing.T) {
 			tsInvalid(`([1, 2] as const).with(-1, value)`, errNegativeIndex),
 			tsInvalid(`([] as Pick<number[], "with">).with(-1, 0)`, errNegativeIndex),
 			tsInvalid(`interface List { with(index: number, value: number): number[] } const make: () => number[] | List = (): List => []; make().with(-1, 0);`, errNegativeIndex),
+			tsInvalid(`const id: <T extends { length: number }>(x: T) => T = x => x; const xs = id([1, 2]); xs.with(xs.length, 3);`, errLengthIndex),
+			tsInvalid(`const id: <T extends { length: number }>(x: T) => T = x => x; id<number[]>([]).with(-1, 0);`, errNegativeIndex),
+			tsInvalid(`declare const copy: <T extends { length: number }>(x: T) => T; copy([1, 2]).with(-1, 0);`, errNegativeIndex),
+			tsInvalid(`function run(copy: <T extends { length: number }>(x: T) => T) { copy([1, 2]).with(-1, 0); }`, errNegativeIndex),
+			tsInvalid(`declare const pick: { (x: Set<number>): Set<number>; (x: number[]): number[]; }; pick([1, 2]).with(-1, 0);`, errNegativeIndex),
 			tsInvalid(`const make: any = (): Set<number> => new Set(); make().with(-1, 0);`, errNegativeIndex),
 			tsInvalid(`function replace<T>(xs: T & Pick<number[], "with">) { return xs.with(-1, 0); }`, errNegativeIndex),
 			tsInvalid(`function replace<T>(xs: unknown) { return (xs as T & Pick<number[], "with">).with(-1, 0); }`, errNegativeIndex),
@@ -317,31 +324,42 @@ func TestNoConfusingArrayWithSourceOnlyTS(t *testing.T) {
 			tsInvalid(`class CustomList { replaceLast(value: number) { return this.with(-1, value); } }`, errNegativeIndex),
 			tsInvalid(`undefined.with(-1, value)`, errNegativeIndex),
 			tsInvalid(`const foo = new Foo(); function f<T>() { (foo as T).with(-1, value); }`, errNegativeIndex),
+			tsInvalid(`const id: <T extends { length: number }>(x: T) => T = x => x; const xs = id([1, 2]); xs.with(xs.length, 3);`, errLengthIndex),
+			tsInvalid(`declare const copy: <T extends { length: number }>(x: T) => T; copy([1, 2]).with(-1, 0);`, errNegativeIndex),
 			tsInvalid(`([1, 2] as const).with(-1, value)`, errNegativeIndex),
 		},
 	)
 }
 
 // TestNoConfusingArrayWithDeepLogicalDAG guards against exponential receiver
-// walks on TypeScript logical DAGs (`a_k = a_{k-1} || a_{k-1}`).
+// walks on logical DAGs (`a_k = a_{k-1} || a_{k-1}`), both in TypeScript and
+// through JavaScript `Object.freeze(...)`.
 func TestNoConfusingArrayWithDeepLogicalDAG(t *testing.T) {
-	var sb strings.Builder
-	sb.WriteString("const a0: number[] = [1];\n")
-	for i := 1; i <= 30; i++ {
-		fmt.Fprintf(&sb, "const a%d = a%d || a%d;\n", i, i-1, i-1)
+	buildDAG := func(init, call string) string {
+		var sb strings.Builder
+		sb.WriteString("const a0 = " + init + ";\n")
+		for i := 1; i <= 30; i++ {
+			fmt.Fprintf(&sb, "const a%d = a%d || a%d;\n", i, i-1, i-1)
+		}
+		sb.WriteString(call + "\n")
+		return sb.String()
 	}
-	sb.WriteString("a30.with(-1, 0);\n")
-	code := sb.String()
+
+	tsCode := buildDAG("[1] as number[]", "a30.with(-1, 0);")
+	jsArrayCode := buildDAG("[]", "Object.freeze(a30).with(-1, 0);")
+	jsObjectCode := buildDAG("{}", "Object.freeze(a30).with(-1, 0);")
 
 	rule_tester.RunRuleTester(
 		fixtures.GetRootDir(),
 		"tsconfig.json",
 		t,
 		&no_confusing_array_with.NoConfusingArrayWithRule,
-		nil,
+		[]rule_tester.ValidTestCase{
+			{Code: jsObjectCode, FileName: "file.js"},
+		},
 		[]rule_tester.InvalidTestCase{
 			{
-				Code:     code,
+				Code:     tsCode,
 				FileName: "file.ts",
 				Errors: []rule_tester.InvalidTestCaseError{
 					{
@@ -351,6 +369,20 @@ func TestNoConfusingArrayWithDeepLogicalDAG(t *testing.T) {
 						Column:    5,
 						EndLine:   32,
 						EndColumn: 9,
+					},
+				},
+			},
+			{
+				Code:     jsArrayCode,
+				FileName: "file.js",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: errNegativeIndex,
+						Message:   expectedMessage(errNegativeIndex),
+						Line:      32,
+						Column:    20,
+						EndLine:   32,
+						EndColumn: 24,
 					},
 				},
 			},

@@ -712,8 +712,11 @@ func isAnyOrUnknownTypeAnnotation(node *ast.Node) bool {
 	return node != nil && (node.Kind == ast.KindAnyKeyword || node.Kind == ast.KindUnknownKeyword || node.Kind == ast.KindJSDocAllType)
 }
 
-// A local factory's explicit return annotation is useful even when source-only
-// linting has no checker. Resolve bindings through the existing per-file index.
+// A local factory's explicit return annotation is useful when source-only
+// linting has no checker, or for JSDoc annotations that TypeScript ignores in
+// `.ts` files. When a TypeChecker is active in TypeScript, TypeScript-typed
+// callables defer to the checker so generics, overloads, and assertions resolve
+// at the call site.
 func classifyArrayFactoryReturn(ctx rule.RuleContext, callee *ast.Node, targetNames, nonTargetNames *utils.Set[string], state *arrayReceiverWalkState) arrayClass {
 	if callee == nil {
 		return arrayClassUnknown
@@ -722,6 +725,7 @@ func classifyArrayFactoryReturn(ctx rule.RuleContext, callee *ast.Node, targetNa
 	if callee == nil {
 		return arrayClassUnknown
 	}
+	jsDocOnly := state.useTypeInformation && ctx.TypeChecker != nil
 	if ast.IsIdentifier(callee) {
 		if ctx.Refs == nil {
 			return arrayClassUnknown
@@ -734,14 +738,20 @@ func classifyArrayFactoryReturn(ctx rule.RuleContext, callee *ast.Node, targetNa
 		defer delete(state.visiting, symbol)
 		declaration := symbol.Declarations()[0]
 		if ast.IsVariableDeclaration(declaration) {
+			if jsDocOnly && declaration.Type() != nil && !utils.IsJSDocSyntaxNode(declaration.Type()) {
+				return arrayClassUnknown
+			}
 			initializer, ok := arrayReceiverStaticEvaluator(ctx).ResolveIdentifierInitializer(callee)
-			if ok && state.options.ReadJSDoc && hasContextDependentFactoryReturn(ast.SkipOuterExpressions(initializer, factoryCalleeWrappers)) {
+			if ok && hasContextDependentFactoryReturn(ast.SkipOuterExpressions(initializer, factoryCalleeWrappers), state.options.ReadJSDoc) {
 				return arrayClassUnknown
 			}
 			if !ok && (declaration.AsVariableDeclaration().Initializer != nil || slices.ContainsFunc(ctx.Refs.References(symbol), utils.IsWriteReference)) {
 				return arrayClassUnknown
 			}
 			if returnAnnotation := CallableReturnTypeAnnotation(ctx, declaration); returnAnnotation != nil {
+				if jsDocOnly && !utils.IsJSDocSyntaxNode(returnAnnotation) {
+					return arrayClassUnknown
+				}
 				return ClassifyTypeAnnotation(ctx, returnAnnotation, arrayTypeOptions(targetNames, nonTargetNames, state.options))
 			}
 			if declaration.Type() != nil || !ok {
@@ -755,18 +765,27 @@ func classifyArrayFactoryReturn(ctx rule.RuleContext, callee *ast.Node, targetNa
 		callee = declaration
 	}
 	if ast.IsFunctionLike(callee) || state.options.ReadJSDoc && ast.IsParameterDeclaration(callee) {
-		if state.options.ReadJSDoc && hasContextDependentFactoryReturn(callee) {
+		if jsDocOnly && callee.Type() != nil && !utils.IsJSDocSyntaxNode(callee.Type()) {
 			return arrayClassUnknown
 		}
-		return ClassifyTypeAnnotation(ctx, CallableReturnTypeAnnotation(ctx, callee), arrayTypeOptions(targetNames, nonTargetNames, state.options))
+		if hasContextDependentFactoryReturn(callee, state.options.ReadJSDoc) {
+			return arrayClassUnknown
+		}
+		returnAnnotation := CallableReturnTypeAnnotation(ctx, callee)
+		if jsDocOnly && !utils.IsJSDocSyntaxNode(returnAnnotation) {
+			return arrayClassUnknown
+		}
+		return ClassifyTypeAnnotation(ctx, returnAnnotation, arrayTypeOptions(targetNames, nonTargetNames, state.options))
 	}
 	return arrayClassUnknown
 }
 
-// Syntax alone cannot use a return annotation to classify the result of an
-// async, generator, or generic function call.
-func hasContextDependentFactoryReturn(node *ast.Node) bool {
-	return node != nil && ast.IsFunctionLike(node) && (isAsyncOrGenerator(node) || len(node.TypeParameters()) != 0)
+// Syntax alone cannot instantiate generic type parameters, and JSDoc return
+// annotations on async or generator functions do not reliably reflect the call
+// result type.
+func hasContextDependentFactoryReturn(node *ast.Node, checkAsyncOrGenerator bool) bool {
+	return node != nil && ast.IsFunctionLike(node) &&
+		(len(node.TypeParameters()) != 0 || checkAsyncOrGenerator && isAsyncOrGenerator(node))
 }
 
 func isSyntacticArrayNode(node *ast.Node) bool {

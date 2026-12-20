@@ -90,15 +90,9 @@ func (safety *staticControlFlowSafety) hasMutableMember(node *ast.Node) bool {
 		if !ok || utils.GetVarDeclListKind(symbol.Declarations()[0].Parent) != "const" {
 			return false
 		}
-		if safety.visiting[symbol] {
-			return true
-		}
-		if safety.visiting == nil {
-			safety.visiting = make(map[*ast.Symbol]bool)
-		}
-		safety.visiting[symbol] = true
-		defer delete(safety.visiting, symbol)
-		return safety.hasMutableMember(initializer)
+		return memoizeControlFlow(safety, &safety.mutableMemberSymbols, symbol, symbol, true, func() bool {
+			return safety.hasMutableMember(initializer)
+		})
 	case ast.KindPropertyAccessExpression:
 		return !safety.safeMember(node) || safety.hasMutableMember(node.AsPropertyAccessExpression().Expression)
 	case ast.KindElementAccessExpression:
@@ -189,10 +183,46 @@ func (staticEvaluator *StaticStringEvaluator) EvalControlFlowNullish(node *ast.N
 }
 
 type staticControlFlowSafety struct {
-	evaluator   *StaticStringEvaluator
-	visiting    map[*ast.Symbol]bool
-	safeSymbols map[*ast.Symbol]bool
-	safeDecls   map[*ast.Node]bool
+	evaluator            *StaticStringEvaluator
+	visiting             map[*ast.Symbol]bool
+	safeSymbols          map[*ast.Symbol]bool
+	mutableMemberSymbols map[*ast.Symbol]bool
+	mutableBindingDecls  map[*ast.Node]bool
+	hitCycle             bool
+}
+
+func memoizeControlFlow[K comparable](
+	safety *staticControlFlowSafety,
+	cache *map[K]bool,
+	key K,
+	symbol *ast.Symbol,
+	cycleResult bool,
+	compute func() bool,
+) bool {
+	if safety.visiting[symbol] {
+		safety.hitCycle = true
+		return cycleResult
+	}
+	if cached, ok := (*cache)[key]; ok {
+		return cached
+	}
+	if safety.visiting == nil {
+		safety.visiting = make(map[*ast.Symbol]bool)
+	}
+	safety.visiting[symbol] = true
+	previousCycle := safety.hitCycle
+	safety.hitCycle = false
+	result := compute()
+	delete(safety.visiting, symbol)
+	cycled := safety.hitCycle
+	safety.hitCycle = previousCycle || cycled
+	if !cycled {
+		if *cache == nil {
+			*cache = make(map[K]bool)
+		}
+		(*cache)[key] = result
+	}
+	return result
 }
 
 func (safety *staticControlFlowSafety) safeValue(node *ast.Node, considerGetters bool) bool {
@@ -239,25 +269,9 @@ func (safety *staticControlFlowSafety) safeReferencesAndMembers(node *ast.Node) 
 		if !ok || !ast.IsVarConst(symbol.Declarations()[0].Parent) {
 			return true
 		}
-		if safety.safeSymbols[symbol] {
-			return true
-		}
-		if safety.visiting[symbol] {
-			return false
-		}
-		if safety.visiting == nil {
-			safety.visiting = make(map[*ast.Symbol]bool)
-		}
-		safety.visiting[symbol] = true
-		defer delete(safety.visiting, symbol)
-		if !safety.safeValue(initializer, true) {
-			return false
-		}
-		if safety.safeSymbols == nil {
-			safety.safeSymbols = make(map[*ast.Symbol]bool)
-		}
-		safety.safeSymbols[symbol] = true
-		return true
+		return memoizeControlFlow(safety, &safety.safeSymbols, symbol, symbol, false, func() bool {
+			return safety.safeValue(initializer, true)
+		})
 	case ast.KindPropertyAccessExpression, ast.KindElementAccessExpression:
 		if !safety.safeMember(node) {
 			return false
@@ -468,25 +482,9 @@ func (safety *staticControlFlowSafety) hasMutableBinding(node *ast.Node) bool {
 		if ast.GetSourceFileOfNode(declaration) != ast.GetSourceFileOfNode(node) || declaration.End() > node.Pos() {
 			return true
 		}
-		if safety.safeDecls[declaration] {
-			return false
-		}
-		if safety.visiting[symbol] {
-			return false
-		}
-		if safety.visiting == nil {
-			safety.visiting = make(map[*ast.Symbol]bool)
-		}
-		safety.visiting[symbol] = true
-		defer delete(safety.visiting, symbol)
-		if safety.hasMutableBinding(declaration.AsVariableDeclaration().Initializer) {
-			return true
-		}
-		if safety.safeDecls == nil {
-			safety.safeDecls = make(map[*ast.Node]bool)
-		}
-		safety.safeDecls[declaration] = true
-		return false
+		return memoizeControlFlow(safety, &safety.mutableBindingDecls, declaration, symbol, false, func() bool {
+			return safety.hasMutableBinding(declaration.AsVariableDeclaration().Initializer)
+		})
 	case ast.KindConditionalExpression:
 		conditional := node.AsConditionalExpression()
 		if safety.hasMutableBinding(conditional.Condition) {

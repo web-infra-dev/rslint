@@ -288,6 +288,9 @@ func callableBindingReturnType(node *ast.Node) *ast.Node {
 	}
 	node = ast.SkipTypeParentheses(node)
 	if ast.IsFunctionTypeNode(node) {
+		if len(node.TypeParameters()) != 0 {
+			return nil
+		}
 		return node.Type()
 	}
 	if !utils.IsJSDocSyntaxNode(node) {
@@ -302,7 +305,9 @@ func callableBindingReturnType(node *ast.Node) *ast.Node {
 	}
 	// Any overload may supply the result, so classify these as a union.
 	factory := ast.NewNodeFactory(ast.NodeFactoryHooks{})
-	return factory.NewUnionTypeNode(factory.NewNodeList(returns))
+	union := factory.NewUnionTypeNode(factory.NewNodeList(returns))
+	union.Flags |= ast.NodeFlagsJSDoc
+	return union
 }
 
 func collectJSDocCallableReturns(node *ast.Node, returns *[]*ast.Node, inIntersection bool) bool {
@@ -314,9 +319,11 @@ func collectJSDocCallableReturns(node *ast.Node, returns *[]*ast.Node, inInterse
 	case ast.KindJSDocNonNullableType:
 		return collectJSDocCallableReturns(node.Type(), returns, inIntersection)
 	case ast.KindFunctionType:
-		if result := node.Type(); result != nil {
-			*returns = append(*returns, result)
-			return true
+		if len(node.TypeParameters()) == 0 {
+			if result := node.Type(); result != nil {
+				*returns = append(*returns, result)
+				return true
+			}
 		}
 	case ast.KindUnionType, ast.KindIntersectionType:
 		intersection := node.Kind == ast.KindIntersectionType
@@ -330,7 +337,7 @@ func collectJSDocCallableReturns(node *ast.Node, returns *[]*ast.Node, inInterse
 		start := len(*returns)
 		for _, member := range members {
 			if member.Kind == ast.KindCallSignature {
-				if member.Type() == nil {
+				if member.Type() == nil || len(member.TypeParameters()) != 0 {
 					return false
 				}
 				*returns = append(*returns, member.Type())
