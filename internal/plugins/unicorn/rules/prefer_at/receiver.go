@@ -108,8 +108,10 @@ func callReturnAnnotation(ctx rule.RuleContext, call *ast.Node) *ast.Node {
 		return nil
 	}
 	declaration := symbol.Declarations()[0]
+	var function *ast.Node
 	switch declaration.Kind {
 	case ast.KindFunctionDeclaration:
+		function = declaration
 	case ast.KindParameter, ast.KindVariableDeclaration:
 		// Upstream requires type services for TypeScript callable bindings.
 		// JSDoc function types and directly declared function results also
@@ -118,17 +120,26 @@ func callReturnAnnotation(ctx rule.RuleContext, call *ast.Node) *ast.Node {
 			return nil
 		}
 		if initializer := declaration.Initializer(); ast.IsVariableDeclaration(declaration) && initializer != nil {
+			if raw := utils.SkipAssertionsAndParens(initializer); ast.IsFunctionLike(raw) &&
+				ast.GetFunctionFlags(raw)&ast.FunctionFlagsAsyncGenerator != 0 {
+				return nil
+			}
 			initializer = ast.SkipOuterExpressions(initializer, ast.OEKParentheses|ast.OEKSatisfies|ast.OEKNonNullAssertions)
-			if function := utils.ESTreeRuntimeExpression(initializer); ast.IsFunctionLike(function) {
-				declaration = function
+			if candidate := utils.ESTreeRuntimeExpression(initializer); ast.IsFunctionLike(candidate) {
+				function = candidate
 			}
 		}
 	default:
 		return nil
 	}
-	if ast.IsFunctionLike(declaration) && (len(declaration.TypeParameters()) != 0 ||
-		ast.GetFunctionFlags(declaration)&ast.FunctionFlagsAsyncGenerator != 0) {
-		return nil
+	if function != nil {
+		if slices.ContainsFunc(function.TypeParameters(), func(param *ast.Node) bool { return !utils.IsJSDocSyntaxNode(param) }) ||
+			ast.GetFunctionFlags(function)&ast.FunctionFlagsAsyncGenerator != 0 {
+			return nil
+		}
+		if ret := function.Type(); ret != nil && !utils.IsJSDocSyntaxNode(ret) {
+			return ret
+		}
 	}
 	return unicornutil.CallableReturnTypeAnnotation(ctx, declaration)
 }

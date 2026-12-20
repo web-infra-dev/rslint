@@ -190,6 +190,10 @@ func TestPreferAtCallableAnnotations(t *testing.T) {
 		for _, source := range []string{
 			"/** @param {(function(): NodeList) | (function(): HTMLCollection)} read */ function f(read) { return _.last(read()); }",
 			"/** @type {(function(): NodeList) | (function(): HTMLCollection)} */ const read = getCallback(); _.last(read());",
+			"/** @type {() => HTMLCollection} */\nconst read = () => document.body.children;\nconst nodes = read();\nconst last = nodes[nodes.length - 1];",
+			"/** @type {() => NodeList} */\nconst read = () => document.querySelectorAll('div');\nconst nodes = read();\nconst last = nodes[nodes.length - 1];",
+			"/** @type {() => NodeListOf<HTMLDivElement>} */\nconst read = () => document.querySelectorAll('div');\nconst nodes = read();\nconst last = nodes[nodes.length - 1];",
+			"/** @returns {HTMLCollection} */\nconst read = () => document.body.children;\nconst nodes = read();\nconst last = nodes[nodes.length - 1];",
 			"/** @param {(function(function(number): number): NodeList) & (() => HTMLCollection)} read */ function f(read) { return _.last(read()); }",
 			"const unused = 0; /** @param {() => NodeList} read */ function f(read) { return _.last(read()); }",
 			"const unused = 0; /** @param {(function(): NodeList) | (function(): HTMLCollection)} read */ function f(read) { return _.last(read()); }",

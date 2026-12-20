@@ -104,6 +104,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_array_flat_map"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_array_index_of"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_array_last_methods"
+	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_array_slice"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_array_some"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_at"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_bigint_literals"
@@ -265,6 +266,7 @@ func GetAllRules() []rule.Rule {
 		prefer_array_flat_map.PreferArrayFlatMapRule,
 		prefer_array_index_of.PreferArrayIndexOfRule,
 		prefer_array_last_methods.PreferArrayLastMethodsRule,
+		prefer_array_slice.PreferArraySliceRule,
 		prefer_array_some.PreferArraySomeRule,
 		prefer_at.PreferAtRule,
 		prefer_bigint_literals.PreferBigIntLiteralsRule,
