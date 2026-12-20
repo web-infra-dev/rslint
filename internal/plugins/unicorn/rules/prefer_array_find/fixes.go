@@ -534,8 +534,13 @@ func isReplacementPredicateIncompatible(
 		return false
 	}
 	receiverType := chk.GetNonNullableType(objType)
-	if receiverType == nil || utils.IsTypeAnyType(receiverType) || utils.IsTypeUnknownType(receiverType) || utils.IsIntrinsicErrorType(receiverType) {
+	if receiverType == nil || utils.IsTypeUnknownType(receiverType) || utils.IsIntrinsicErrorType(receiverType) {
 		return false
+	}
+	if utils.IsTypeAnyType(receiverType) {
+		// An explicit TypeScript `as any` / `<any>` assertion hides whether the
+		// underlying receiver actually implements `.find()` / `.findLast()`.
+		return !ast.IsInJSFile(filterCall.Object) && hasExplicitAnyAssertion(ctx, filterCall.Object, false, nil)
 	}
 
 	// Always reject missing/optional/non-callable replacement methods (even in
@@ -653,12 +658,93 @@ func isPotentiallyCallableType(chk *checker.Checker, t *checker.Type, visited ma
 		if sym := checker.Type_symbol(member); sym != nil && sym.Name() == "Function" {
 			return true
 		}
+		if constraint := checker.Checker_getBaseConstraintOfType(chk, member); constraint != nil && constraint != member {
+			if isPotentiallyCallableType(chk, constraint, visited) {
+				return true
+			}
+		}
 		if utils.IsObjectType(member) {
 			for _, base := range checker.Checker_getBaseTypes(chk, member) {
 				if isPotentiallyCallableType(chk, base, visited) {
 					return true
 				}
 			}
+		}
+	}
+	return false
+}
+
+type anyAssertionVisitKey struct {
+	symbol   *ast.Symbol
+	asCallee bool
+}
+
+// hasExplicitAnyAssertion reports whether expr (or its call callee / local
+// variable initializer chain) is erased to `any` by an explicit TypeScript
+// assertion (`as any`, `<any>`, or `as () => any`).
+func hasExplicitAnyAssertion(ctx rule.RuleContext, expr *ast.Node, asCallee bool, visited map[anyAssertionVisitKey]bool) bool {
+	for expr != nil {
+		switch expr.Kind {
+		case ast.KindParenthesizedExpression, ast.KindNonNullExpression, ast.KindSatisfiesExpression, ast.KindExpressionWithTypeArguments:
+			expr = expr.Expression()
+		case ast.KindAsExpression, ast.KindTypeAssertionExpression:
+			typeNode := expr.Type()
+			if typeNode != nil && !utils.IsJSDocSyntaxNode(typeNode) {
+				t := ast.SkipTypeParentheses(typeNode)
+				if t != nil && t.Kind == ast.KindAnyKeyword {
+					return true
+				}
+				if asCallee && t != nil && ast.IsFunctionTypeNode(t) {
+					if ret := ast.SkipTypeParentheses(t.Type()); ret != nil && ret.Kind == ast.KindAnyKeyword {
+						return true
+					}
+				}
+			}
+			return false
+		case ast.KindCallExpression:
+			if asCallee {
+				return false
+			}
+			return hasExplicitAnyAssertion(ctx, expr.Expression(), true, visited)
+		case ast.KindConditionalExpression:
+			cond := expr.AsConditionalExpression()
+			return hasExplicitAnyAssertion(ctx, cond.WhenTrue, asCallee, visited) ||
+				hasExplicitAnyAssertion(ctx, cond.WhenFalse, asCallee, visited)
+		case ast.KindBinaryExpression:
+			bin := expr.AsBinaryExpression()
+			switch bin.OperatorToken.Kind {
+			case ast.KindCommaToken, ast.KindEqualsToken:
+				expr = bin.Right
+			case ast.KindAmpersandAmpersandToken, ast.KindBarBarToken, ast.KindQuestionQuestionToken:
+				return hasExplicitAnyAssertion(ctx, bin.Left, asCallee, visited) ||
+					hasExplicitAnyAssertion(ctx, bin.Right, asCallee, visited)
+			default:
+				return false
+			}
+		case ast.KindIdentifier:
+			if ctx.Refs == nil {
+				return false
+			}
+			symbol := ctx.Refs.ResolveInFile(expr)
+			key := anyAssertionVisitKey{symbol: symbol, asCallee: asCallee}
+			if symbol == nil || len(symbol.Declarations()) != 1 || visited[key] {
+				return false
+			}
+			decl := symbol.Declarations()[0]
+			if decl == nil || (!ast.IsVariableDeclaration(decl) && !ast.IsParameterDeclaration(decl)) {
+				return false
+			}
+			init := decl.Initializer()
+			if init == nil {
+				return false
+			}
+			if visited == nil {
+				visited = make(map[anyAssertionVisitKey]bool)
+			}
+			visited[key] = true
+			return hasExplicitAnyAssertion(ctx, init, asCallee, visited)
+		default:
+			return false
 		}
 	}
 	return false

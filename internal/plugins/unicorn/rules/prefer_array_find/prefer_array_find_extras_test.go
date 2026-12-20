@@ -129,6 +129,27 @@ func TestPreferArrayFindExtras(t *testing.T) {
 				),
 			},
 		},
+		// JavaScript JSDoc `@template {Function} F` type parameter constrained to `Function` withholds autofix when `find` is missing.
+		suggestCase(
+			"case.js",
+			`/** @template {Function} F @param {F} filter */ function first(filter) { /** @returns {{ filter: F }} */ function load() { return { filter }; } const read = load; return read().filter((/** @type {number} */ n) => n > 0)[0]; }`,
+			errZeroIndex,
+			"find",
+			`/** @template {Function} F @param {F} filter */ function first(filter) { /** @returns {{ filter: F }} */ function load() { return { filter }; } const read = load; return read().find((/** @type {number} */ n) => n > 0); }`,
+		),
+		// Explicit `as any` on a callable alias keeps the diagnostic (matching upstream) while withholding the unsafe autofix.
+		{
+			FileName: "case.ts",
+			Code:     `class Rows { filter(fn: (n: number) => boolean) { return [1, 2].filter(fn); } } function load(): unknown { return new Rows(); } /** @type {() => { filter: Function }} */ const rows = load as any; const first = rows().filter((n: number) => n > 0)[0];`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				makeError(
+					`class Rows { filter(fn: (n: number) => boolean) { return [1, 2].filter(fn); } } function load(): unknown { return new Rows(); } /** @type {() => { filter: Function }} */ const rows = load as any; const first = rows().filter((n: number) => n > 0)[0];`,
+					errZeroIndex,
+					1,
+					makeSuggestion(`class Rows { filter(fn: (n: number) => boolean) { return [1, 2].filter(fn); } } function load(): unknown { return new Rows(); } /** @type {() => { filter: Function }} */ const rows = load as any; const first = rows().find((n: number) => n > 0);`),
+				),
+			},
+		},
 		// Authored TypeScript assertion on callback keeps edit as suggestion.
 		suggestCase("case.ts", `declare const values: number[]; const first = values.filter((x => x > 0) as (x: number) => boolean)[0];`, errZeroIndex, "find", `declare const values: number[]; const first = values.find((x => x > 0) as (x: number) => boolean);`),
 		// Side effects in callbacks that downgrade autofix to suggestion.
