@@ -89,8 +89,6 @@ func TestPreferArrayFindExtras(t *testing.T) {
 		{FileName: "case.ts", Code: `class Rows { filter(fn: (n: number) => boolean) { return [1, 2].filter(fn); } } function load(): any { return new Rows(); } /** @type {() => { filter: Function }} */ const rows = load; const first = rows().filter((n: number) => n > 0)[0];`},
 		// Generic parameter default without an explicit return type still respects the parameter's JSDoc @param.
 		{FileName: "case.ts", Code: `class Rows { filter(fn: (n: number) => boolean) { return [1, 2].filter(fn); } } /** @param {(source: any) => { filter: Function }} get */ function first(get = <T extends { rows: any }>(x: T) => x.rows) { return get({ rows: new Rows() }).filter((n: number) => n > 0)[0]; } first();`},
-		// JSDoc @type on an `as any` alias still takes precedence over `any`.
-		{FileName: "case.ts", Code: `class Rows { filter(fn: (n: number) => boolean) { return [1, 2].filter(fn); } } function load(): unknown { return new Rows(); } /** @type {() => { filter: Function }} */ const rows = load as any; const first = rows().filter((n: number) => n > 0)[0];`},
 	}
 
 	invalid := []rule_tester.InvalidTestCase{
@@ -115,6 +113,19 @@ func TestPreferArrayFindExtras(t *testing.T) {
 					errZeroIndex,
 					1,
 					makeSuggestion(`class Rows { /** @param {(n: number) => boolean} fn */ filter(fn) { return [1, 2].filter(fn); } } /** @returns {Rows} */ function load() { return new Rows(); } const read = load; const first = read().find(n => n > 0);`),
+				),
+			},
+		},
+		// JavaScript alias resolving to `{ filter: Function }` (zero call signatures) still withholds autofix when `find` is missing.
+		{
+			FileName: "case.js",
+			Code:     `class Rows { /** @param {(n: number) => boolean} fn */ filter(fn) { return [1, 2].filter(fn); } } /** @returns {{ filter: Function }} */ function load() { return new Rows(); } const read = load; const first = read().filter((/** @type {number} */ n) => n > 0)[0];`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				makeError(
+					`class Rows { /** @param {(n: number) => boolean} fn */ filter(fn) { return [1, 2].filter(fn); } } /** @returns {{ filter: Function }} */ function load() { return new Rows(); } const read = load; const first = read().filter((/** @type {number} */ n) => n > 0)[0];`,
+					errZeroIndex,
+					1,
+					makeSuggestion(`class Rows { /** @param {(n: number) => boolean} fn */ filter(fn) { return [1, 2].filter(fn); } } /** @returns {{ filter: Function }} */ function load() { return new Rows(); } const read = load; const first = read().find((/** @type {number} */ n) => n > 0);`),
 				),
 			},
 		},

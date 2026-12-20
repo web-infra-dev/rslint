@@ -714,27 +714,6 @@ func isAnyOrUnknownTypeAnnotation(node *ast.Node) bool {
 
 const allTSExpressionWrappers = ast.OEKParentheses | ast.OEKAssertions | ast.OEKSatisfies | ast.OEKNonNullAssertions | ast.OEKExpressionsWithTypeArguments
 
-func hasExplicitTSType(node *ast.Node) bool {
-	return node != nil && node.Type() != nil && !utils.IsJSDocSyntaxNode(node.Type())
-}
-
-// hasExplicitTSAssertion reports whether node is wrapped in a TypeScript `as`
-// or `<T>` assertion, ignoring JSDoc `@type` casts reparsed in `.js` files.
-func hasExplicitTSAssertion(node *ast.Node) bool {
-	for node != nil {
-		if ast.IsAssertionExpression(node) && hasExplicitTSType(node) {
-			return true
-		}
-		switch node.Kind {
-		case ast.KindParenthesizedExpression, ast.KindNonNullExpression, ast.KindSatisfiesExpression, ast.KindExpressionWithTypeArguments:
-			node = node.Expression()
-		default:
-			return false
-		}
-	}
-	return false
-}
-
 // A local factory's explicit return annotation is useful when source-only
 // linting has no checker, or for JSDoc annotations that TypeScript ignores in
 // `.ts` files. Explicit TypeScript annotations on a binding, a directly

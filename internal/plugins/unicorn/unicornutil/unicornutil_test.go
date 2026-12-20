@@ -80,7 +80,9 @@ func TestArrayFactoryReturnAnnotationsWithoutChecker(t *testing.T) {
 		{"unannotated-alias-skips-target-jsdoc", "/** @returns {{length: number}} */ function load() { return [1, 2]; } const read = load; const value = read(); check(value);", "case.js", false},
 		{"non-null-callee-skips-jsdoc", "/** @type {() => {length: number}} */ let load = [() => [1, 2]].at(0); const value = load!(); check(value);", "case.ts", false},
 		{"satisfies-callee-skips-jsdoc", "/** @type {() => {length: number}} */ const load = () => [1, 2]; const value = (load satisfies () => unknown)(); check(value);", "case.ts", false},
-		{"jsdoc-type-on-as-any-alias", "function load(): unknown { return {}; } /** @type {() => {length: number}} */ const rows = load as any; const value = rows(); check(value);", "case.ts", true},
+		{"ts-as-callable-skips-jsdoc", "function load() { return [1, 2]; } /** @type {() => {length: number}} */ const read = load as () => number[]; const value = read(); check(value);", "case.ts", false},
+		{"ts-angle-assertion-skips-jsdoc", "function load() { return [1, 2]; } /** @type {() => {length: number}} */ const read = <() => number[]>load; const value = read(); check(value);", "case.ts", false},
+		{"ts-as-any-skips-jsdoc", "function load() { return [1, 2]; } /** @type {() => {length: number}} */ const read = load as any; const value = read(); check(value);", "case.ts", false},
 		{"jsdoc-callable", "/** @type {function(): {length: number}} */ const make = () => ({length: 0}); const value = make(); check(value);", "case.js", true},
 		{"jsdoc-callable-multiline", "/**\n * @type {function(number): {\n *   length: number\n * }}\n */ const make = n => ({length: n}); const value = make(0); check(value);", "case.js", true},
 		{"jsdoc-callable-reference", "class Result { length = 0; }\n/** @type {function(): Result} */\nconst make = () => new Result(); const value = make(); check(value);", "case.js", true},
@@ -866,7 +868,10 @@ func TestShouldSkipKnownNonArrayReceiverWithOptions(t *testing.T) {
 		{"non-null-callee-skips-jsdoc", "/** @type {() => { length: number, with: Function }} */ let load = [() => [1, 2]].at(0); check(load!());", "file.ts", false},
 		{"satisfies-callee-skips-jsdoc", "/** @type {() => { length: number, with: Function }} */ const load = () => [1, 2]; check((load satisfies () => unknown)());", "file.ts", false},
 		{"optional-call-skips-jsdoc", "/** @type {() => { length: number, with: Function }} */ let load = [() => [1, 2]].at(0); check(load?.());", "file.ts", false},
-		{"jsdoc-type-on-as-any-alias", "function load(): unknown { return {}; } /** @type {() => { length: number }} */ const rows = load as any; check(rows());", "file.ts", true},
+		{"ts-as-callable-skips-jsdoc", "function load() { return [1, 2]; } /** @type {() => { length: number, with: Function }} */ const read = load as () => number[]; check(read());", "file.ts", false},
+		{"ts-angle-assertion-skips-jsdoc", "function load() { return [1, 2]; } /** @type {() => { length: number, with: Function }} */ const read = <() => number[]>load; check(read());", "file.ts", false},
+		{"ts-as-any-skips-jsdoc", "function load() { return [1, 2]; } /** @type {() => { length: number, with: Function }} */ const read = load as any; check(read());", "file.ts", false},
+		{"ts-as-value-skips-jsdoc", "/** @type {{ length: number, with: Function }} */ const xs = [1, 2] as number[]; check(xs);", "file.ts", false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			testRule := rule.Rule{

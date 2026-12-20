@@ -19,12 +19,41 @@ func ValueTypeAnnotation(ctx rule.RuleContext, declaration *ast.Node) (*ast.Node
 	return valueTypeAnnotation(ctx, declaration, false)
 }
 
+func hasExplicitTSType(node *ast.Node) bool {
+	return node != nil && node.Type() != nil && !utils.IsJSDocSyntaxNode(node.Type())
+}
+
+// hasExplicitTSAssertion reports whether node is wrapped in a TypeScript `as`
+// or `<T>` assertion, ignoring JSDoc `@type` casts reparsed in `.js` files.
+func hasExplicitTSAssertion(node *ast.Node) bool {
+	for node != nil {
+		if ast.IsAssertionExpression(node) && hasExplicitTSType(node) {
+			return true
+		}
+		switch node.Kind {
+		case ast.KindParenthesizedExpression, ast.KindNonNullExpression, ast.KindSatisfiesExpression, ast.KindExpressionWithTypeArguments:
+			node = node.Expression()
+		default:
+			return false
+		}
+	}
+	return false
+}
+
 func valueTypeAnnotation(ctx rule.RuleContext, declaration *ast.Node, recoverJSDoc bool) (annotation *ast.Node, optional bool) {
 	annotation = ast.GetTypeAnnotationNode(declaration)
 	optional = ast.HasQuestionToken(declaration)
 	jsdocAnnotation := utils.IsJSDocSyntaxNode(annotation)
 	recoverJSDoc = recoverJSDoc && (annotation == nil || jsdocAnnotation && containsClosureCallableType(annotation))
 	if annotation != nil && !recoverJSDoc && (declaration.Kind != ast.KindParameter || !jsdocAnnotation) {
+		return annotation, optional
+	}
+	// TypeScript assertions on a variable initializer take precedence over
+	// binding JSDoc `@type` annotations (matching Unicorn's jsdoc-type.js).
+	if declaration.Kind == ast.KindVariableDeclaration && hasExplicitTSAssertion(declaration.AsVariableDeclaration().Initializer) {
+		if jsdocAnnotation {
+			return nil, optional
+		}
 		return annotation, optional
 	}
 	host := declaration
@@ -235,7 +264,8 @@ func CallableReturnTypeAnnotation(ctx rule.RuleContext, declaration *ast.Node) *
 		if result := callableBindingReturnType(annotation); result != nil {
 			return result
 		}
-		if annotation != nil && !utils.IsJSDocSyntaxNode(annotation) {
+		if (annotation != nil && !utils.IsJSDocSyntaxNode(annotation)) ||
+			hasExplicitTSAssertion(declaration.AsVariableDeclaration().Initializer) {
 			return nil
 		}
 	} else if annotation != nil {

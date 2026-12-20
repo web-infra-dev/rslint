@@ -590,13 +590,14 @@ func isReplacementPartIncompatible(
 	prop := chk.GetPropertyOfType(part, replacementMethod)
 	if prop == nil {
 		// Only flag a missing replacement method if this part actually exposes a
-		// callable `filter` method (catches `Rows | number[]` and pre-ES2023 `lib`).
+		// potentially callable `filter` method (catches `Rows | number[]`,
+		// `{ filter: Function }`, `{ filter: any }`, and pre-ES2023 `lib`).
 		filterProp := chk.GetPropertyOfType(part, "filter")
 		if filterProp == nil {
 			return false
 		}
 		filterType := chk.GetTypeOfSymbolAtLocation(filterProp, callNode)
-		return len(utils.GetCallSignatures(chk, filterType)) > 0
+		return isPotentiallyCallableType(chk, filterType, nil)
 	}
 	if prop.Flags()&ast.SymbolFlagsOptional != 0 {
 		return true
@@ -618,6 +619,49 @@ func isReplacementPartIncompatible(
 		return false
 	}
 	return !isCallbackCompatibleWithOverloads(chk, callNode, cbType, secondArgType, sigs, argCount, typeArgCount)
+}
+
+// isPotentiallyCallableType reports whether t can be invoked as a function,
+// including concrete call signatures, `any`, and the global `Function` type
+// (which exposes zero call signatures in TypeScript's lib declarations).
+func isPotentiallyCallableType(chk *checker.Checker, t *checker.Type, visited map[*checker.Type]bool) bool {
+	if t == nil {
+		return false
+	}
+	for _, member := range utils.UnionTypeParts(t) {
+		if member == nil {
+			continue
+		}
+		if utils.IsTypeAnyType(member) || len(utils.GetCallSignatures(chk, member)) > 0 {
+			return true
+		}
+		if visited[member] {
+			continue
+		}
+		if visited == nil {
+			visited = make(map[*checker.Type]bool)
+		}
+		visited[member] = true
+		if utils.IsIntersectionType(member) {
+			for _, sub := range member.Types() {
+				if isPotentiallyCallableType(chk, sub, visited) {
+					return true
+				}
+			}
+			continue
+		}
+		if sym := checker.Type_symbol(member); sym != nil && sym.Name() == "Function" {
+			return true
+		}
+		if utils.IsObjectType(member) {
+			for _, base := range checker.Checker_getBaseTypes(chk, member) {
+				if isPotentiallyCallableType(chk, base, visited) {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func isCallbackCompatibleWithOverloads(
