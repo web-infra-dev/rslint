@@ -137,7 +137,7 @@ func TestPreferArrayFindExtras(t *testing.T) {
 			"find",
 			`/** @template {Function} F @param {F} filter */ function first(filter) { /** @returns {{ filter: F }} */ function load() { return { filter }; } const read = load; return read().find((/** @type {number} */ n) => n > 0); }`,
 		),
-		// Explicit `as any` on a callable alias keeps the diagnostic (matching upstream) while withholding the unsafe autofix.
+		// Explicit `as any` / inline `as () => any` / named `as Loader` / generic `as Loader<any>` keep the diagnostic while withholding the unsafe autofix.
 		{
 			FileName: "case.ts",
 			Code:     `class Rows { filter(fn: (n: number) => boolean) { return [1, 2].filter(fn); } } function load(): unknown { return new Rows(); } /** @type {() => { filter: Function }} */ const rows = load as any; const first = rows().filter((n: number) => n > 0)[0];`,
@@ -147,6 +147,42 @@ func TestPreferArrayFindExtras(t *testing.T) {
 					errZeroIndex,
 					1,
 					makeSuggestion(`class Rows { filter(fn: (n: number) => boolean) { return [1, 2].filter(fn); } } function load(): unknown { return new Rows(); } /** @type {() => { filter: Function }} */ const rows = load as any; const first = rows().find((n: number) => n > 0);`),
+				),
+			},
+		},
+		{
+			FileName: "case.ts",
+			Code:     `class Rows { filter(fn: (n: number) => boolean) { return [1, 2].filter(fn); } } function load(): unknown { return new Rows(); } /** @type {() => { filter: Function }} */ const rows = load as () => any; const first = rows().filter((n: number) => n > 0)[0];`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				makeError(
+					`class Rows { filter(fn: (n: number) => boolean) { return [1, 2].filter(fn); } } function load(): unknown { return new Rows(); } /** @type {() => { filter: Function }} */ const rows = load as () => any; const first = rows().filter((n: number) => n > 0)[0];`,
+					errZeroIndex,
+					1,
+					makeSuggestion(`class Rows { filter(fn: (n: number) => boolean) { return [1, 2].filter(fn); } } function load(): unknown { return new Rows(); } /** @type {() => { filter: Function }} */ const rows = load as () => any; const first = rows().find((n: number) => n > 0);`),
+				),
+			},
+		},
+		{
+			FileName: "case.ts",
+			Code:     `class Rows { filter(fn: (n: number) => boolean) { return [1, 2].filter(fn); } } function load(): unknown { return new Rows(); } type Loader = () => any; /** @type {() => { filter: Function }} */ const rows = load as Loader; const first = rows().filter((n: number) => n > 0)[0];`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				makeError(
+					`class Rows { filter(fn: (n: number) => boolean) { return [1, 2].filter(fn); } } function load(): unknown { return new Rows(); } type Loader = () => any; /** @type {() => { filter: Function }} */ const rows = load as Loader; const first = rows().filter((n: number) => n > 0)[0];`,
+					errZeroIndex,
+					1,
+					makeSuggestion(`class Rows { filter(fn: (n: number) => boolean) { return [1, 2].filter(fn); } } function load(): unknown { return new Rows(); } type Loader = () => any; /** @type {() => { filter: Function }} */ const rows = load as Loader; const first = rows().find((n: number) => n > 0);`),
+				),
+			},
+		},
+		{
+			FileName: "case.ts",
+			Code:     `class Rows { filter(fn: (n: number) => boolean) { return [1, 2].filter(fn); } } function load(): unknown { return new Rows(); } type Loader<T> = () => T; /** @type {() => { filter: Function }} */ const rows = load as Loader<any>; const first = rows().filter((n: number) => n > 0)[0];`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				makeError(
+					`class Rows { filter(fn: (n: number) => boolean) { return [1, 2].filter(fn); } } function load(): unknown { return new Rows(); } type Loader<T> = () => T; /** @type {() => { filter: Function }} */ const rows = load as Loader<any>; const first = rows().filter((n: number) => n > 0)[0];`,
+					errZeroIndex,
+					1,
+					makeSuggestion(`class Rows { filter(fn: (n: number) => boolean) { return [1, 2].filter(fn); } } function load(): unknown { return new Rows(); } type Loader<T> = () => T; /** @type {() => { filter: Function }} */ const rows = load as Loader<any>; const first = rows().find((n: number) => n > 0);`),
 				),
 			},
 		},
@@ -471,6 +507,7 @@ func TestPreferArrayFindCrossFileScriptVar(t *testing.T) {
 func TestPreferArrayFindSourceOnlyBehavior(t *testing.T) {
 	tests := []struct {
 		name           string
+		ext            string
 		code           string
 		wantCount      int
 		wantAutofix    bool
@@ -604,12 +641,37 @@ func TestPreferArrayFindSourceOnlyBehavior(t *testing.T) {
 			code:      "function run(ok) { if (ok) var items = [1, 2].filter(x => x > 0); else return items[0]; }",
 			wantCount: 0,
 		},
+		{
+			name:           "ts-source-only-as-any-suggestion",
+			ext:            ".ts",
+			code:           `class Rows { filter(fn: (n: number) => boolean) { return [1, 2].filter(fn); } } function load(): unknown { return new Rows(); } /** @type {{ filter: Function }} */ const rows = load() as any; const first = rows.filter((n: number) => n > 0)[0];`,
+			wantCount:      1,
+			wantSuggestion: true,
+		},
+		{
+			name:           "ts-source-only-named-loader-any-suggestion",
+			ext:            ".ts",
+			code:           `class Rows { filter(fn: (n: number) => boolean) { return [1, 2].filter(fn); } } function load(): unknown { return new Rows(); } type Loader<T> = () => T; /** @type {() => { filter: Function }} */ const rows = load as Loader<any>; const first = rows().filter((n: number) => n > 0)[0];`,
+			wantCount:      1,
+			wantSuggestion: true,
+		},
+		{
+			name:        "ts-source-only-ordinary-array-autofix",
+			ext:         ".ts",
+			code:        `const rows = [1, 2] as number[]; const first = rows.filter((n: number) => n > 0)[0];`,
+			wantCount:   1,
+			wantAutofix: true,
+		},
 	}
 
 	root := fixtures.GetRootDir()
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			file := tspath.ResolvePath(root.Dir, tc.name+".js")
+			ext := tc.ext
+			if ext == "" {
+				ext = ".js"
+			}
+			file := tspath.ResolvePath(root.Dir, tc.name+ext)
 			fs := hostfs.NewOverlayVFS(root.FS, map[string]string{file: tc.code})
 			prog, err := program.NewFromRoots(program.RootOptions{
 				Host:            hostfs.CreateCompilerHost(root.Dir, fs),

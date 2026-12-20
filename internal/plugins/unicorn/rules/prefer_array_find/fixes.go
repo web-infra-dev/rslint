@@ -521,7 +521,7 @@ func isReplacementPredicateIncompatible(
 ) bool {
 	chk := ctx.TypeChecker
 	if chk == nil {
-		return false
+		return !ast.IsInJSFile(filterCall.Object) && hasExplicitAnyAssertion(ctx, filterCall.Object, false, nil)
 	}
 	args := filterCall.Call.Arguments()
 	if len(args) == 0 {
@@ -690,15 +690,10 @@ func hasExplicitAnyAssertion(ctx rule.RuleContext, expr *ast.Node, asCallee bool
 		case ast.KindAsExpression, ast.KindTypeAssertionExpression:
 			typeNode := expr.Type()
 			if typeNode != nil && !utils.IsJSDocSyntaxNode(typeNode) {
-				t := ast.SkipTypeParentheses(typeNode)
-				if t != nil && t.Kind == ast.KindAnyKeyword {
-					return true
+				if ctx.TypeChecker != nil {
+					return isCheckerAnyAssertion(ctx.TypeChecker, expr, asCallee)
 				}
-				if asCallee && t != nil && ast.IsFunctionTypeNode(t) {
-					if ret := ast.SkipTypeParentheses(t.Type()); ret != nil && ret.Kind == ast.KindAnyKeyword {
-						return true
-					}
-				}
+				return isSyntaxAnyTypeNode(ctx, typeNode, asCallee, nil, nil)
 			}
 			return false
 		case ast.KindCallExpression:
@@ -745,6 +740,186 @@ func hasExplicitAnyAssertion(ctx rule.RuleContext, expr *ast.Node, asCallee bool
 			return hasExplicitAnyAssertion(ctx, init, asCallee, visited)
 		default:
 			return false
+		}
+	}
+	return false
+}
+
+func isCheckerAnyAssertion(chk *checker.Checker, expr *ast.Node, asCallee bool) bool {
+	t := chk.GetTypeAtLocation(expr)
+	if t == nil {
+		return false
+	}
+	return isCheckerTypeAnyResult(chk, t, asCallee, nil)
+}
+
+func isCheckerTypeAnyResult(chk *checker.Checker, t *checker.Type, asCallee bool, visited map[*checker.Type]bool) bool {
+	if t == nil {
+		return false
+	}
+	for _, member := range utils.UnionTypeParts(t) {
+		if member == nil {
+			continue
+		}
+		if utils.IsTypeAnyType(member) {
+			return true
+		}
+		if !asCallee {
+			continue
+		}
+		if visited[member] {
+			continue
+		}
+		if visited == nil {
+			visited = make(map[*checker.Type]bool)
+		}
+		visited[member] = true
+		for _, sig := range utils.GetCallSignatures(chk, member) {
+			if ret := chk.GetReturnTypeOfSignature(sig); ret != nil && utils.IsTypeAnyType(ret) {
+				return true
+			}
+		}
+		if sym := checker.Type_symbol(member); sym != nil && sym.Name() == "Function" {
+			return true
+		}
+		if constraint := checker.Checker_getBaseConstraintOfType(chk, member); constraint != nil && constraint != member {
+			if isCheckerTypeAnyResult(chk, constraint, true, visited) {
+				return true
+			}
+		}
+		if utils.IsIntersectionType(member) {
+			for _, sub := range member.Types() {
+				if isCheckerTypeAnyResult(chk, sub, true, visited) {
+					return true
+				}
+			}
+			continue
+		}
+		if utils.IsObjectType(member) {
+			for _, base := range checker.Checker_getBaseTypes(chk, member) {
+				if isCheckerTypeAnyResult(chk, base, true, visited) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func isSyntaxAnyTypeNode(
+	ctx rule.RuleContext,
+	node *ast.Node,
+	asCallee bool,
+	bindings map[*ast.Node]*ast.Node,
+	visited map[*ast.Symbol]bool,
+) bool {
+	node = ast.SkipTypeParentheses(node)
+	if node == nil {
+		return false
+	}
+	switch node.Kind {
+	case ast.KindAnyKeyword:
+		return true
+	case ast.KindFunctionType:
+		return asCallee && isSyntaxAnyTypeNode(ctx, node.Type(), false, bindings, visited)
+	case ast.KindUnionType:
+		for _, member := range node.AsUnionTypeNode().Types.Nodes {
+			if isSyntaxAnyTypeNode(ctx, member, asCallee, bindings, visited) {
+				return true
+			}
+		}
+	case ast.KindIntersectionType:
+		for _, member := range node.AsIntersectionTypeNode().Types.Nodes {
+			if isSyntaxAnyTypeNode(ctx, member, asCallee, bindings, visited) {
+				return true
+			}
+		}
+	case ast.KindTypeLiteral:
+		if !asCallee {
+			return false
+		}
+		for _, member := range node.AsTypeLiteralNode().Members.Nodes {
+			if member.Kind == ast.KindCallSignature && isSyntaxAnyTypeNode(ctx, member.Type(), false, bindings, visited) {
+				return true
+			}
+		}
+	case ast.KindTypeReference, ast.KindExpressionWithTypeArguments:
+		var typeName *ast.Node
+		if node.Kind == ast.KindTypeReference {
+			ref := node.AsTypeReferenceNode()
+			if ref == nil {
+				return false
+			}
+			typeName = ref.TypeName
+		} else {
+			typeName = node.Expression()
+		}
+		if typeName == nil {
+			return false
+		}
+		typeArgs := node.TypeArguments()
+		var symbol *ast.Symbol
+		if ctx.Refs != nil {
+			symbol = ctx.Refs.ResolveInFileWithMeaning(
+				typeName, ast.SymbolFlagsType|ast.SymbolFlagsNamespace|ast.SymbolFlagsAlias,
+			)
+		}
+		if symbol == nil {
+			return asCallee && ast.IsIdentifier(typeName) && typeName.Text() == "Function"
+		}
+		for _, decl := range symbol.Declarations() {
+			if decl == nil {
+				continue
+			}
+			switch decl.Kind {
+			case ast.KindTypeParameter:
+				if bound, ok := bindings[decl]; ok {
+					return isSyntaxAnyTypeNode(ctx, bound, asCallee, bindings, visited)
+				}
+			case ast.KindTypeAliasDeclaration:
+				if visited[symbol] {
+					continue
+				}
+				nextVisited := make(map[*ast.Symbol]bool, len(visited)+1)
+				for k, v := range visited {
+					nextVisited[k] = v
+				}
+				nextVisited[symbol] = true
+				nextBindings := make(map[*ast.Node]*ast.Node, len(bindings))
+				for k, v := range bindings {
+					nextBindings[k] = v
+				}
+				params := decl.TypeParameters()
+				for i, param := range params {
+					if i < len(typeArgs) {
+						nextBindings[param] = typeArgs[i]
+					} else if def := param.AsTypeParameterDeclaration().DefaultType; def != nil {
+						nextBindings[param] = def
+					}
+				}
+				if isSyntaxAnyTypeNode(ctx, decl.AsTypeAliasDeclaration().Type, asCallee, nextBindings, nextVisited) {
+					return true
+				}
+			case ast.KindInterfaceDeclaration:
+				if !asCallee || visited[symbol] {
+					continue
+				}
+				nextVisited := make(map[*ast.Symbol]bool, len(visited)+1)
+				for k, v := range visited {
+					nextVisited[k] = v
+				}
+				nextVisited[symbol] = true
+				for _, member := range decl.Members() {
+					if member.Kind == ast.KindCallSignature && isSyntaxAnyTypeNode(ctx, member.Type(), false, bindings, nextVisited) {
+						return true
+					}
+				}
+				for _, base := range ast.GetHeritageElements(decl, ast.KindExtendsKeyword) {
+					if isSyntaxAnyTypeNode(ctx, base, true, bindings, nextVisited) {
+						return true
+					}
+				}
+			}
 		}
 	}
 	return false
