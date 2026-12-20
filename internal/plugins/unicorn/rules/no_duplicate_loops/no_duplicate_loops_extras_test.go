@@ -86,6 +86,10 @@ for (const x of it.map(fn)) {}`, "case.js", loopDiagnostic("map", "for…of", 3,
 		invalidCase("function consume(it: Iterator<number> | number[]) { for (const x of it.map(fn)) {} }", "case.ts", loopDiagnostic("map", "for…of", 1, 72, 75)),
 		invalidCase("type Iterator = { map(fn: Function): number[] }; function consume(it: Iterator) { for (const x of it.map(fn)) {} }", "case.ts", loopDiagnostic("map", "for…of", 1, 102, 105)),
 		invalidCase("const Iterator = {}; function consume(it: Iterator<number>) { for (const x of it.map(fn)) {} }", "case.ts", loopDiagnostic("map", "for…of", 1, 82, 85)),
+		invalidCase(`const palette = { values: () => ['red', 'blue'] };
+const Colors = palette.values();
+type Colors = (typeof Colors)[number];
+for (const color of Colors.map(color => color.toUpperCase())) {}`, "case.ts", loopDiagnostic("map", "for…of", 4, 28, 31)),
 		// TSX loop body.
 		invalidCase("for (const x of items.filter(fn)) { use(<Row key={x.id} />); }", "case.tsx", loopDiagnostic("filter", "for…of", 1, 23, 29)),
 		// Iterator is an ES2025 global and can be disabled explicitly.

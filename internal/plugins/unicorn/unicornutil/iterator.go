@@ -78,24 +78,38 @@ func isIteratorExpression(ctx *rule.RuleContext, expression *ast.Node, visited m
 		}
 	case ast.KindIdentifier:
 		symbol := ctx.Refs.ResolveInFile(node)
-		if value := constUnannotatedInitializerOfSymbol(symbol); value != nil {
-			if visited != nil {
-				if _, seen := visited[symbol]; seen {
-					return false
-				}
-			} else {
-				visited = make(map[*ast.Symbol]struct{}, 4)
-			}
-			visited[symbol] = struct{}{}
-			if isIteratorExpression(ctx, value, visited) && bindingIsUnchanged(ctx, symbol) {
-				return true
-			}
+		if isSyntacticIteratorBinding(ctx, symbol, visited) {
+			return true
 		}
 		if node == expression {
 			return isKnownIteratorIdentifierType(ctx, expression, symbol)
 		}
 	}
 	return isKnownIteratorType(ctx, expression)
+}
+
+func isSyntacticIteratorBinding(ctx *rule.RuleContext, symbol *ast.Symbol, visited map[*ast.Symbol]struct{}) bool {
+	value := UnwrapIteratorExpression(constUnannotatedInitializerOfSymbol(symbol))
+	if value == nil {
+		return false
+	}
+	switch value.Kind {
+	case ast.KindCallExpression, ast.KindIdentifier:
+	default:
+		return false
+	}
+	if visited != nil {
+		if _, seen := visited[symbol]; seen {
+			return false
+		}
+	} else {
+		visited = make(map[*ast.Symbol]struct{}, 4)
+	}
+	visited[symbol] = struct{}{}
+	if value.Kind == ast.KindCallExpression {
+		return isIteratorCall(ctx, value, visited) && bindingIsUnchanged(ctx, symbol)
+	}
+	return isSyntacticIteratorBinding(ctx, ctx.Refs.ResolveInFile(value), visited) && bindingIsUnchanged(ctx, symbol)
 }
 
 func isIteratorCall(ctx *rule.RuleContext, node *ast.Node, visited map[*ast.Symbol]struct{}) bool {
@@ -140,34 +154,25 @@ func isGlobalName(ctx *rule.RuleContext, node *ast.Node, name string) bool {
 		ctx.Globals.Access(name).IsDeclared() && ctx.Refs.IsGlobalReference(node)
 }
 
-func isNonValueOrReparsedDeclaration(decl *ast.Node) bool {
-	if decl == nil || utils.IsJSDocSyntaxNode(decl) {
-		return true
-	}
-	switch decl.Kind {
-	case ast.KindTypeAliasDeclaration, ast.KindJSTypeAliasDeclaration, ast.KindInterfaceDeclaration:
-		return true
-	}
-	return false
-}
-
-// singleValueDeclaration returns symbol's unique authored value declaration,
-// ignoring reparsed JSDoc declarations (such as `@overload`/`@typedef`) and
-// merged type-only declarations (`type`/`interface`).
-func singleValueDeclaration(symbol *ast.Symbol) *ast.Node {
+// singleAuthoredDeclaration returns symbol's unique authored declaration,
+// ignoring synthetic declarations reparsed by tsgo from JSDoc comments (such
+// as `@overload` or `@typedef`). Authored TypeScript declarations (such as
+// `type` or `interface` sharing a name with a value) remain counted to match
+// Unicorn's single-definition guard.
+func singleAuthoredDeclaration(symbol *ast.Symbol) *ast.Node {
 	if symbol == nil {
 		return nil
 	}
 	decls := symbol.Declarations()
 	if len(decls) == 1 {
-		if isNonValueOrReparsedDeclaration(decls[0]) {
+		if decls[0] == nil || utils.IsJSDocSyntaxNode(decls[0]) {
 			return nil
 		}
 		return decls[0]
 	}
 	var found *ast.Node
 	for _, decl := range decls {
-		if isNonValueOrReparsedDeclaration(decl) {
+		if decl == nil || utils.IsJSDocSyntaxNode(decl) {
 			continue
 		}
 		if found != nil {
@@ -193,7 +198,7 @@ func constUnannotatedInitializer(declaration *ast.Node) *ast.Node {
 }
 
 func constUnannotatedInitializerOfSymbol(symbol *ast.Symbol) *ast.Node {
-	return constUnannotatedInitializer(singleValueDeclaration(symbol))
+	return constUnannotatedInitializer(singleAuthoredDeclaration(symbol))
 }
 
 type unchangedBindingCacheKey struct{}
@@ -226,7 +231,7 @@ func isSynchronousGenerator(ctx *rule.RuleContext, node *ast.Node, visited map[*
 		return isSynchronousGeneratorFunction(node)
 	case ast.KindIdentifier:
 		symbol := ctx.Refs.ResolveInFile(node)
-		decl := singleValueDeclaration(symbol)
+		decl := singleAuthoredDeclaration(symbol)
 		if decl == nil {
 			return false
 		}

@@ -21,44 +21,34 @@ var iteratorTypes = TypeClassifierOptions{
 const annotationWrappers = ast.OEKParentheses | ast.OEKNonNullAssertions | ast.OEKSatisfies
 
 func isKnownIteratorType(ctx *rule.RuleContext, expression *ast.Node) bool {
-	switch classifyIteratorSourceType(ctx, expression, iteratorTypes, nil) {
-	case TypeTarget:
-		options := iteratorTypesAt(ctx, expression)
-		return options.TargetTypeNames == iteratorTypes.TargetTypeNames ||
-			classifyIteratorSourceType(ctx, expression, options, nil) == TypeTarget
-	case TypeNonTarget, TypeNullish:
-		return false
-	}
-	return isKnownIteratorCheckerType(ctx, expression)
-}
-
-func isKnownIteratorIdentifierType(ctx *rule.RuleContext, identifier *ast.Node, symbol *ast.Symbol) bool {
-	if decl := singleValueDeclaration(symbol); decl != nil {
-		switch classifyIteratorIdentifier(ctx, identifier, symbol, decl, iteratorTypes, nil) {
-		case TypeTarget:
-			options := iteratorTypesAt(ctx, identifier)
-			return options.TargetTypeNames == iteratorTypes.TargetTypeNames ||
-				classifyIteratorIdentifier(ctx, identifier, symbol, decl, options, nil) == TypeTarget
-		case TypeNonTarget, TypeNullish:
-			return false
-		}
-	}
-	return isKnownIteratorCheckerType(ctx, identifier)
-}
-
-func isKnownIteratorCheckerType(ctx *rule.RuleContext, expression *ast.Node) bool {
-	// Use the TypeScript project for inferred and imported types. In JavaScript
-	// rely on source evidence, as Unicorn does with its default parser.
-	if ctx.TypeChecker == nil || ast.IsInJSFile(expression) {
-		return false
-	}
-	t := ctx.TypeChecker.GetTypeAtLocation(expression)
-	if ClassifyType(*ctx, t, iteratorTypes) != TypeTarget {
+	if classifyIteratorType(ctx, expression, iteratorTypes, nil) != TypeTarget {
 		return false
 	}
 	options := iteratorTypesAt(ctx, expression)
-	return (options.TargetTypeNames == iteratorTypes.TargetTypeNames ||
-		ClassifyType(*ctx, t, options) == TypeTarget) && !isArrayForIterator(ctx, expression)
+	return options.TargetTypeNames == iteratorTypes.TargetTypeNames ||
+		classifyIteratorType(ctx, expression, options, nil) == TypeTarget
+}
+
+func isKnownIteratorIdentifierType(ctx *rule.RuleContext, identifier *ast.Node, symbol *ast.Symbol) bool {
+	if classifyIteratorIdentifier(ctx, identifier, symbol, iteratorTypes, nil) != TypeTarget {
+		return false
+	}
+	options := iteratorTypesAt(ctx, identifier)
+	return options.TargetTypeNames == iteratorTypes.TargetTypeNames ||
+		classifyIteratorIdentifier(ctx, identifier, symbol, options, nil) == TypeTarget
+}
+
+func classifyIteratorCheckerType(ctx *rule.RuleContext, node *ast.Node, options TypeClassifierOptions) TypeClass {
+	// Use the TypeScript project for inferred and imported types. In JavaScript
+	// rely on source evidence, as Unicorn does with its default parser.
+	if ctx.TypeChecker == nil || ast.IsInJSFile(node) {
+		return TypeUnknown
+	}
+	class := ClassifyType(*ctx, ctx.TypeChecker.GetTypeAtLocation(node), options)
+	if class == TypeTarget && isArrayForIterator(ctx, node) {
+		return TypeNonTarget
+	}
+	return class
 }
 
 var iteratorUnionTypes = func() TypeClassifierOptions {
@@ -111,9 +101,11 @@ func iteratorTypesAt(ctx *rule.RuleContext, expression *ast.Node) TypeClassifier
 	return options
 }
 
-func classifyIteratorSourceType(ctx *rule.RuleContext, expression *ast.Node, options TypeClassifierOptions, aliases map[*ast.Symbol]TypeClass) TypeClass {
+func classifyIteratorType(ctx *rule.RuleContext, expression *ast.Node, options TypeClassifierOptions, aliases map[*ast.Symbol]TypeClass) TypeClass {
 	node := ast.SkipOuterExpressions(expression, annotationWrappers|ast.OEKAssignments|ast.OEKComma)
-	var annotation *ast.Node
+	if node == nil {
+		return TypeUnknown
+	}
 	switch node.Kind {
 	case ast.KindNullKeyword:
 		if options.AllowNullishInMixedUnion {
@@ -136,56 +128,87 @@ func classifyIteratorSourceType(ctx *rule.RuleContext, expression *ast.Node, opt
 		return TypeNonTarget
 	case ast.KindConditionalExpression:
 		conditional := node.AsConditionalExpression()
-		return classifyIteratorAlternatives(ctx, conditional.WhenTrue, conditional.WhenFalse, options, aliases)
+		if class := classifyIteratorAlternatives(ctx, conditional.WhenTrue, conditional.WhenFalse, options, aliases); class != TypeUnknown {
+			return class
+		}
 	case ast.KindBinaryExpression:
 		binary := node.AsBinaryExpression()
 		switch binary.OperatorToken.Kind {
 		case ast.KindBarBarToken, ast.KindQuestionQuestionToken:
-			return classifyIteratorAlternatives(ctx, binary.Left, binary.Right, options, aliases)
+			if class := classifyIteratorAlternatives(ctx, binary.Left, binary.Right, options, aliases); class != TypeUnknown {
+				return class
+			}
 		case ast.KindAmpersandAmpersandToken:
-			return classifyIteratorLogicalAnd(ctx, binary.Left, binary.Right, options, aliases)
+			if class := classifyIteratorLogicalAnd(ctx, binary.Left, binary.Right, options, aliases); class != TypeUnknown {
+				return class
+			}
 		}
 	case ast.KindAsExpression, ast.KindTypeAssertionExpression:
 		if utils.IsJSDocTypeCastWrapper(node) {
-			return classifyIteratorSourceType(ctx, node.Expression(), options, aliases)
+			return classifyIteratorType(ctx, node.Expression(), options, aliases)
 		}
-		annotation = node.Type()
-		if annotation != nil && (annotation.Kind == ast.KindAnyKeyword || annotation.Kind == ast.KindUnknownKeyword) {
-			return classifyIteratorSourceType(ctx, node.Expression(), options, aliases)
+		annotation := node.Type()
+		if isAnyOrUnknownTypeNode(annotation) {
+			return classifyIteratorType(ctx, node.Expression(), options, aliases)
+		}
+		if annotation != nil {
+			if class := classifyIteratorAnnotatedNode(ctx, node, annotation, options); class != TypeUnknown {
+				return class
+			}
 		}
 	case ast.KindIdentifier:
-		binding := ctx.Refs.ResolveInFile(node)
-		decl := singleValueDeclaration(binding)
-		if decl == nil {
-			return TypeUnknown
-		}
-		return classifyIteratorIdentifier(ctx, node, binding, decl, options, aliases)
+		return classifyIteratorIdentifier(ctx, node, ctx.Refs.ResolveInFile(node), options, aliases)
 	case ast.KindCallExpression:
-		annotation = iteratorReturnAnnotation(ctx, utils.ESTreeCallCallee(node.Expression()))
+		if annotation := iteratorReturnAnnotation(ctx, utils.ESTreeCallCallee(node.Expression())); annotation != nil {
+			if class := classifyIteratorAnnotatedNode(ctx, node, annotation, options); class != TypeUnknown {
+				return class
+			}
+		}
 	}
-	if annotation != nil {
-		return classifyIteratorAnnotatedNode(ctx, node, annotation, options)
-	}
-	return TypeUnknown
+	return classifyIteratorCheckerType(ctx, node, options)
 }
 
-func classifyIteratorIdentifier(ctx *rule.RuleContext, node *ast.Node, binding *ast.Symbol, declaration *ast.Node, options TypeClassifierOptions, aliases map[*ast.Symbol]TypeClass) TypeClass {
-	if class, ok := aliases[binding]; ok {
-		return class
-	}
-	var annotation *ast.Node
-	if declaration.Kind == ast.KindParameter || declaration.Kind == ast.KindVariableDeclaration {
-		annotation, _ = ValueTypeAnnotation(*ctx, declaration)
-	}
-	if annotation != nil {
-		class := classifyIteratorAnnotatedNode(ctx, node, annotation, options)
-		if class != TypeUnknown || utils.IsJSDocSyntaxNode(annotation) {
+func isAnyOrUnknownTypeNode(node *ast.Node) bool {
+	node = ast.SkipTypeParentheses(node)
+	return node != nil && (node.Kind == ast.KindAnyKeyword || node.Kind == ast.KindUnknownKeyword)
+}
+
+func classifyIteratorIdentifier(ctx *rule.RuleContext, node *ast.Node, binding *ast.Symbol, options TypeClassifierOptions, aliases map[*ast.Symbol]TypeClass) TypeClass {
+	if decl := singleAuthoredDeclaration(binding); decl != nil {
+		if class, ok := aliases[binding]; ok {
+			if class != TypeUnknown {
+				return class
+			}
+			return classifyIteratorCheckerType(ctx, node, options)
+		}
+		var annotation *ast.Node
+		if decl.Kind == ast.KindParameter || decl.Kind == ast.KindVariableDeclaration {
+			annotation, _ = valueTypeAnnotation(*ctx, decl, true)
+		}
+		checkedChecker := false
+		if annotation != nil {
+			class := classifyIteratorAnnotatedNode(ctx, node, annotation, options)
+			if class != TypeUnknown {
+				return class
+			}
+			if utils.IsJSDocSyntaxNode(annotation) {
+				return classifyIteratorCheckerType(ctx, node, options)
+			}
+			if !isAnyOrUnknownTypeNode(annotation) {
+				checkedChecker = true
+				if class := classifyIteratorCheckerType(ctx, node, options); class != TypeUnknown {
+					return class
+				}
+			}
+		}
+		if class := classifyIteratorConstInitializer(ctx, binding, decl, options, aliases); class != TypeUnknown {
 			return class
 		}
-	} else if aliases == nil {
-		return TypeUnknown
+		if checkedChecker {
+			return TypeUnknown
+		}
 	}
-	return classifyIteratorConstInitializer(ctx, binding, declaration, options, aliases)
+	return classifyIteratorCheckerType(ctx, node, options)
 }
 
 func classifyIteratorAnnotatedNode(ctx *rule.RuleContext, node, annotation *ast.Node, options TypeClassifierOptions) TypeClass {
@@ -196,29 +219,32 @@ func classifyIteratorAnnotatedNode(ctx *rule.RuleContext, node, annotation *ast.
 	return class
 }
 
-// Follow an unchanged const after encountering an inconclusive annotation.
+// Follow an unchanged const when its own annotation is absent or inconclusive.
 func classifyIteratorConstInitializer(ctx *rule.RuleContext, symbol *ast.Symbol, declaration *ast.Node, options TypeClassifierOptions, aliases map[*ast.Symbol]TypeClass) TypeClass {
 	if !ast.IsVariableDeclaration(declaration) || !ast.IsVarConst(declaration) {
 		return TypeUnknown
 	}
 	initializer := declaration.Initializer()
 	name := declaration.Name()
-	if initializer == nil || name == nil || !ast.IsIdentifier(name) || !bindingIsUnchanged(ctx, symbol) {
+	if initializer == nil || name == nil || !ast.IsIdentifier(name) {
 		return TypeUnknown
 	}
 	if aliases == nil {
-		aliases = make(map[*ast.Symbol]TypeClass)
+		aliases = make(map[*ast.Symbol]TypeClass, 4)
 	}
 	// Mark this binding as unknown until its initializer has been classified.
 	aliases[symbol] = TypeUnknown
-	class := classifyIteratorSourceType(ctx, initializer, options, aliases)
+	class := classifyIteratorType(ctx, initializer, options, aliases)
+	if (class == TypeTarget || class == TypeNullish) && !bindingIsUnchanged(ctx, symbol) {
+		class = TypeUnknown
+	}
 	aliases[symbol] = class
 	return class
 }
 
 func classifyIteratorAlternatives(ctx *rule.RuleContext, left, right *ast.Node, options TypeClassifierOptions, aliases map[*ast.Symbol]TypeClass) TypeClass {
-	leftType := classifyIteratorSourceType(ctx, left, options, aliases)
-	rightType := classifyIteratorSourceType(ctx, right, options, aliases)
+	leftType := classifyIteratorType(ctx, left, options, aliases)
+	rightType := classifyIteratorType(ctx, right, options, aliases)
 	switch {
 	case leftType == TypeNullish:
 		return rightType
@@ -230,11 +256,11 @@ func classifyIteratorAlternatives(ctx *rule.RuleContext, left, right *ast.Node, 
 }
 
 func classifyIteratorLogicalAnd(ctx *rule.RuleContext, left, right *ast.Node, options TypeClassifierOptions, aliases map[*ast.Symbol]TypeClass) TypeClass {
-	leftType := classifyIteratorSourceType(ctx, left, options, aliases)
+	leftType := classifyIteratorType(ctx, left, options, aliases)
 	if leftType == TypeNullish {
 		return TypeNullish
 	}
-	rightType := classifyIteratorSourceType(ctx, right, options, aliases)
+	rightType := classifyIteratorType(ctx, right, options, aliases)
 	switch {
 	case rightType == TypeNullish:
 		if leftType == TypeNonTarget {
@@ -250,7 +276,7 @@ func classifyIteratorLogicalAnd(ctx *rule.RuleContext, left, right *ast.Node, op
 
 func iteratorReturnAnnotation(ctx *rule.RuleContext, callee *ast.Node) *ast.Node {
 	symbol := ctx.Refs.ResolveInFile(callee)
-	declaration := singleValueDeclaration(symbol)
+	declaration := singleAuthoredDeclaration(symbol)
 	if declaration == nil {
 		return nil
 	}

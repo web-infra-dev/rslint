@@ -331,6 +331,9 @@ func callableJSDoc(ctx rule.RuleContext, host *ast.Node) ([]*ast.Node, string) {
 	}
 	// tsgo may attach a same-line JSDoc as trailing trivia of the previous
 	// statement. Use the closest comment in this node's leading trivia.
+	if ctx.Comments == nil {
+		return nil, ""
+	}
 	start, end := host.Pos(), scanner.SkipTrivia(source, host.Pos())
 	if !strings.Contains(source[start:end], "/**") {
 		return nil, ""

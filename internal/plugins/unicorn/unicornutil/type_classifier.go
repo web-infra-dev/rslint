@@ -15,8 +15,8 @@ const (
 	TypeUnknown TypeClass = iota
 	TypeTarget
 	TypeNonTarget
-	// TypeNullish is retained in authored annotations when the classifier
-	// ignores nullish branches of a mixed union.
+	// TypeNullish is retained when AllowNullishInMixedUnion ignores nullish
+	// branches of a mixed union.
 	TypeNullish
 	// Internal states used when walking authored annotations.
 	typeAny
@@ -70,6 +70,9 @@ func ClassifyType(ctx rule.RuleContext, t *checker.Type, options TypeClassifierO
 		return TypeUnknown
 	}
 	if utils.IsTypeFlagSet(t, checker.TypeFlagsNull|checker.TypeFlagsUndefined) {
+		if options.AllowNullishInMixedUnion {
+			return TypeNullish
+		}
 		return TypeNonTarget
 	}
 
@@ -133,12 +136,18 @@ func classifyUnion(ctx rule.RuleContext, parts []*checker.Type, options TypeClas
 			continue
 		}
 		class := ClassifyType(ctx, part, options)
+		if options.AllowNullishInMixedUnion && class == TypeNullish {
+			continue
+		}
 		if options.TreatMixedUnionAsTarget && class == TypeTarget {
 			return TypeTarget
 		}
 		classes = append(classes, class)
 	}
 	if len(classes) == 0 {
+		if options.AllowNullishInMixedUnion {
+			return TypeNullish
+		}
 		return TypeNonTarget
 	}
 
@@ -168,7 +177,7 @@ func classifyIntersection(ctx rule.RuleContext, parts []*checker.Type, options T
 		if class == TypeTarget {
 			return TypeTarget
 		}
-		allNonTarget = allNonTarget && class == TypeNonTarget
+		allNonTarget = allNonTarget && (class == TypeNonTarget || class == TypeNullish)
 	}
 	if allNonTarget {
 		return TypeNonTarget

@@ -84,6 +84,61 @@ func TestNoUnusedIteratorHelperExtras(t *testing.T) {
 		validCase(`await (items.values().map(transform) as Iterator<number>);`, "case.ts"),
 		validCase(`void await (items.values().map(transform) as Iterator<number>);`, "case.ts"),
 		validCase(`await (items.values().map(transform));`, "case.js"),
+		// Authored TS type/value name sharing counts as multiple declarations (matching Unicorn).
+		validCase(`type iterator = number; const iterator = items.values(); iterator.map(transform);`, "case.ts"),
+		validCase(`const palette = { values: () => ['red', 'blue'] };
+const Colors = palette.values();
+type Colors = (typeof Colors)[number];
+Colors.map(color => console.log(color));`, "case.ts"),
+		// Mutable or cyclic aliases inside `??` stay unclassified in JavaScript.
+		validCase(`/**
+ * @param {IteratorObject<number> | undefined} input
+ * @param {IteratorObject<number>} fallback
+ */
+function visit(input, fallback) {
+  let rows = input;
+  (rows ?? fallback).map(x => console.log(x));
+}`, "case.js"),
+		validCase(`/**
+ * @param {IteratorObject<number> | undefined} input
+ * @param {IteratorObject<number>} fallback
+ */
+function visit(input, fallback) {
+  const rows = input;
+  rows = [];
+  (rows ?? fallback).map(x => console.log(x));
+}`, "case.js"),
+		validCase(`/** @param {IteratorObject<number>} fallback */
+function visit(fallback) {
+  const a = b;
+  const b = a;
+  (a ?? fallback).map(x => console.log(x));
+}`, "case.js"),
+		// Locally shadowed `undefined` retains its actual type; nullish-only ternaries are not iterators.
+		validCase(`function run(input: IteratorObject<number>, enabled: boolean) {
+  const undefined = [1, 2];
+  const rows: any = enabled ? input : undefined;
+  rows?.drop(1);
+}`, "case.ts"),
+		validCase(`function run(input: IteratorObject<number>, enabled: boolean) {
+  let undefined = [1, 2];
+  const rows: any = enabled ? input : undefined;
+  rows?.drop(1);
+}`, "case.ts"),
+		validCase(`function run(enabled: boolean) {
+  const rows: any = enabled ? null : undefined;
+  rows?.drop(1);
+}`, "case.ts"),
+		validCase(`function run(input: IteratorObject<number>) {
+  const rows: any = undefined && input;
+  rows?.drop(1);
+}`, "case.ts"),
+		validCase(`function run(input: IteratorObject<number>) {
+  const rows: any = input && undefined;
+  rows?.drop(1);
+}`, "case.ts"),
+		// A closer non-JSDoc comment blocks leading JSDoc recovery on a class method.
+		validCase("class Logger { /** @param {IteratorObject<number>} rows */ /* note */\n  log(rows) { rows.map(console.log); }\n}", "case.js"),
 		// No helper identifier present exercises the source pre-filter.
 		validCase(`items.values().toArray();`, "case.js"),
 	}, []rule_tester.InvalidTestCase{
@@ -128,13 +183,46 @@ func TestNoUnusedIteratorHelperExtras(t *testing.T) {
 		suggestForEachCase(`/** @param {Iterator<number>} iterator */ function run(iterator) { iterator.map(transform); }`, "case.js"),
 		suggestForEachCase(`/** @type {Iterator<number>} */ const it = source; it.map(transform);`, "case.js"),
 		suggestForEachCase(`/** @returns {Iterator<number>} */ function getIt() { return source; } getIt().map(transform);`, "case.js"),
-		// Reparsed JSDoc `@overload`/`@typedef` and merged TypeScript type aliases do not hide a unique value declaration.
+		// Reparsed JSDoc `@overload`/`@typedef` do not hide a unique authored declaration.
 		suggestForEachCase("/**\n * @overload\n * @returns {Generator<number>}\n */\nfunction* generate() { yield 1; }\ngenerate().map(transform);", "case.js"),
 		suggestForEachCase("/** @typedef {number} iterator */\nconst iterator = items.values();\niterator.map(transform);", "case.js"),
-		suggestForEachCase(`type iterator = number; const iterator = items.values(); iterator.map(transform);`, "case.ts"),
-		// Conditional / nullish-coalescing with `null` literal propagates nullish branch cleanly.
+		// Merged TS type/value name still reports when the TypeScript checker proves an iterator type.
+		suggestForEachCase(`const items = new Set([1]);
+const Colors = items.values();
+type Colors = number;
+Colors.map(color => console.log(color));`, "case.ts"),
+		// Unannotated const aliases inside composite expressions (??, ||, ?:, &&) are followed.
+		suggestForEachCase(`/**
+ * @param {IteratorObject<number> | undefined} input
+ * @param {IteratorObject<number>} fallback
+ */
+function visit(input, fallback) {
+  const rows = input;
+  (rows ?? fallback).map(x => console.log(x));
+}`, "case.js"),
+		suggestForEachCase(`/**
+ * @param {IteratorObject<number> | undefined} input
+ * @param {IteratorObject<number>} fallback
+ */
+function visit(input, fallback) {
+  const first = input;
+  const rows = first;
+  (rows ?? fallback).map(x => console.log(x));
+}`, "case.js"),
+		// Conditional / nullish-coalescing with `null` or typed `undefined` resolves per branch.
 		suggestForEachCase(`declare const it: IteratorObject<number>; const alias: any = condition ? it : null; alias.map(transform);`, "case.ts"),
 		suggestForEachCase(`declare const it: IteratorObject<number>; (null ?? it).map(transform);`, "case.ts"),
+		reportOnlyCase(`function run(input: IteratorObject<number>, enabled: boolean) {
+  const rows: any = enabled ? input : undefined;
+  rows?.drop(1);
+}`, "case.ts", "drop"),
+		reportOnlyCase(`function run<T extends undefined>(input: IteratorObject<number>, enabled: boolean, empty: T) {
+  const rows: any = enabled ? input : empty;
+  rows?.drop(1);
+}`, "case.ts", "drop"),
+		// Same-line leading JSDoc after `{` is recovered on class and object methods.
+		suggestForEachCase("class Logger { /** @param {IteratorObject<number>} rows */\n  log(rows) { rows.map(console.log); }\n}", "case.js"),
+		suggestForEachCase("const logger = { /** @param {IteratorObject<number>} rows */\n  log(rows) { rows.map(console.log); }\n};", "case.js"),
 		// Block-scoped `type Iterator` in a sibling function does not shadow global `Iterator` elsewhere.
 		suggestForEachCase(`function f() { type Iterator<T> = T[]; return (x: Iterator<number>) => x; } function g(y: Iterator<number>) { y.map(transform); }`, "case.ts"),
 		// Direct call to an anonymous synchronous generator expression.
@@ -282,6 +370,16 @@ array.map(transform);`, "case.ts"),
 let alias: any = source;
 alias = [];
 alias.map(transform);`, "case.ts"),
+		// Without type information, global `undefined` stays unknown (matching Unicorn).
+		validCase(`function run(input: IteratorObject<number>, enabled: boolean) {
+  const rows: any = enabled ? input : undefined;
+  rows?.drop(1);
+}`, "case.ts"),
+		// Merged TS type and value name stays unclassified without type information.
+		validCase(`const palette = { values: () => ['red', 'blue'] };
+const Colors = palette.values();
+type Colors = (typeof Colors)[number];
+Colors.map(color => console.log(color));`, "case.ts"),
 	}, []rule_tester.InvalidTestCase{
 		suggestForEachCase(`declare const source: IteratorObject<number>;
 const alias: any = source;
@@ -289,6 +387,10 @@ alias.map(transform);`, "case.ts"),
 		suggestForEachCase(`declare const source: IteratorObject<number>;
 const alias: unknown = source;
 (alias as any).map(transform);`, "case.ts"),
+		suggestForEachCase(`function visit(input: IteratorObject<number> | undefined, fallback: IteratorObject<number>) {
+  const rows = input;
+  (rows ?? fallback).map(x => console.log(x));
+}`, "case.ts"),
 	})
 }
 
