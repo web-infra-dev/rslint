@@ -8,6 +8,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/binder"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
 )
 
 // AttributeState describes how precisely a module reference's import
@@ -96,7 +97,10 @@ func staticImportAttributes(node *ast.Node) ImportAttributes {
 			name.Flags&ast.NodeFlagsThisNodeHasError != 0 || attribute.Value.Flags&ast.NodeFlagsThisNodeHasError != 0 {
 			return unknownImportAttributes(node, AttributesInvalid)
 		}
-		entries = append(entries, ImportAttribute{Name: name.Text(), Value: attribute.Value.Text()})
+		entries = append(entries, ImportAttribute{
+			Name:  ecmascript.CombineSurrogatePairs(name.Text()),
+			Value: ecmascript.CombineSurrogatePairs(attribute.Value.Text()),
+		})
 	}
 	if hasDuplicateAttributeNames(entries) {
 		return unknownImportAttributes(node, AttributesInvalid)
@@ -146,7 +150,10 @@ func dynamicImportAttributes(call *ast.CallExpression) ImportAttributes {
 		if !ok || value == nil || !ast.IsStringLiteralLike(value) {
 			return unknownImportAttributes(with, AttributesDynamic)
 		}
-		entries = append(entries, ImportAttribute{Name: name, Value: value.Text()})
+		entries = append(entries, ImportAttribute{
+			Name:  name,
+			Value: ecmascript.CombineSurrogatePairs(value.Text()),
+		})
 	}
 	if hasDuplicateAttributeNames(entries) {
 		return unknownImportAttributes(with, AttributesDynamic)
@@ -313,12 +320,12 @@ func staticAttributeName(node *ast.Node) (string, bool) {
 		if expression == nil || !ast.IsStringLiteralLike(expression) && expression.Kind != ast.KindNumericLiteral {
 			return "", false
 		}
-		return expression.Text(), true
+		return ecmascript.CombineSurrogatePairs(expression.Text()), true
 	}
 	if node.Kind != ast.KindIdentifier && !ast.IsStringLiteralLike(node) && node.Kind != ast.KindNumericLiteral {
 		return "", false
 	}
-	return node.Text(), true
+	return ecmascript.CombineSurrogatePairs(node.Text()), true
 }
 
 func knownImportAttributes(node *ast.Node, entries []ImportAttribute) ImportAttributes {

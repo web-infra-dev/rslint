@@ -5,6 +5,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
 	"github.com/web-infra-dev/rslint/internal/utils/modules"
 )
 
@@ -162,7 +163,7 @@ func isTypeScriptSourceFile(file *ast.SourceFile) bool {
 
 // staticModuleRequest requires a non-nil StringLiteral moduleSpecifier.
 func staticModuleRequest(moduleSpecifier, attributes *ast.Node) moduleRequest {
-	request := moduleRequest{specifier: moduleSpecifier.Text()}
+	request := moduleRequest{specifier: ecmascript.CombineSurrogatePairs(moduleSpecifier.Text())}
 	if attributes != nil {
 		request.attributes = modules.SourceFromSpecifier(moduleSpecifier).Attributes().Key()
 	}
@@ -171,7 +172,7 @@ func staticModuleRequest(moduleSpecifier, attributes *ast.Node) moduleRequest {
 
 // matchesModuleRequest requires a non-nil StringLiteral moduleSpecifier.
 func matchesModuleRequest(moduleSpecifier, attributes *ast.Node, target moduleRequest) bool {
-	if moduleSpecifier.Text() != target.specifier {
+	if ecmascript.CombineSurrogatePairs(moduleSpecifier.Text()) != target.specifier {
 		return false
 	}
 	if attributes == nil {
@@ -193,7 +194,7 @@ func ambientModuleBlock(stmt *ast.Node) (string, []*ast.Node, bool) {
 	if block.Statements == nil {
 		return "", nil, false
 	}
-	return name.Text(), block.Statements.Nodes, true
+	return ecmascript.CombineSurrogatePairs(name.Text()), block.Statements.Nodes, true
 }
 
 func reportAmbientModule(ctx rule.RuleContext, blockStmts []*ast.Node, ambientStates map[string]*wildcardState, name string, isTypeScript bool) {

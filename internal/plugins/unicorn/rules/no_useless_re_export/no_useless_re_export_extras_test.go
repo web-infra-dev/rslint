@@ -55,8 +55,9 @@ func TestNoUselessReExportExtras(t *testing.T) {
 				// Named re-export from another module triggers evaluation-phase ordering in JS.
 				{FileName: "test.js", Code: `export {value} from "first"; export {other} from "second"; export * from "first";`},
 
-				// Duplicate import attribute keys are invalid and never matched.
+				// Duplicate import attribute keys are invalid and never matched (including surrogate pairs split across a line continuation).
 				{FileName: "test.js", Code: `export * from './foo.js' with {mode: 'a', mode: 'b'}; export {foo} from './foo.js' with {mode: 'a', mode: 'b'};`},
+				{FileName: "test.js", Code: "export * from './m' with {'🚀': 'a', '\\ud83d\\\n\\ude80': 'b'}; export {x} from './m' with {'🚀': 'a', '\\ud83d\\\n\\ude80': 'b'};"},
 			},
 			[]rule_tester.InvalidTestCase{
 				// Inline `type` specifier covered by `export type *` and by `export *`.
@@ -139,6 +140,32 @@ func TestNoUselessReExportExtras(t *testing.T) {
 					FileName: "test.js",
 					Code:     `export * from './foo.js' with {}; export {foo} from './\u0066oo.js';`,
 					Errors:   []rule_tester.InvalidTestCaseError{redundantError(1, 43, 1, 46)},
+				},
+				// Surrogate-pair escapes in module specifiers and import attributes (both on one line and split across a line continuation).
+				{
+					FileName: "test.js",
+					Code:     "export * from './🚀.js';\nexport {x} from './\\ud83d\\ude80.js';",
+					Errors:   []rule_tester.InvalidTestCaseError{redundantError(2, 9, 2, 10)},
+				},
+				{
+					FileName: "test.js",
+					Code:     "export * from './🚀.js';\nexport {x} from './\\ud83d\\\n\\ude80.js';",
+					Errors:   []rule_tester.InvalidTestCaseError{redundantError(2, 9, 2, 10)},
+				},
+				{
+					FileName: "test.js",
+					Code:     "export * from './m' with { mode: '🚀' };\nexport {x} from './m' with { mode: '\\ud83d\\ude80' };",
+					Errors:   []rule_tester.InvalidTestCaseError{redundantError(2, 9, 2, 10)},
+				},
+				{
+					FileName: "test.js",
+					Code:     "export * from './m' with { mode: '🚀' };\nexport {x} from './m' with { mode: '\\ud83d\\\n\\ude80' };",
+					Errors:   []rule_tester.InvalidTestCaseError{redundantError(2, 9, 2, 10)},
+				},
+				{
+					FileName: "test.js",
+					Code:     "export * from './m' with { '🚀': '1' };\nexport {x} from './m' with { '\\ud83d\\\n\\ude80': '1' };",
+					Errors:   []rule_tester.InvalidTestCaseError{redundantError(2, 9, 2, 10)},
 				},
 				{
 					FileName: "test.js",
@@ -265,6 +292,10 @@ declare module "\u0061" {
   export * from './foo.js';
   export {shared} from './foo.js';
 }`,
+				},
+				{
+					FileName: "types.d.ts",
+					Code:     "declare module '🚀' {\n  export * from './foo.js';\n  export {shared} from './foo.js';\n}\ndeclare module '\\ud83d\\\n\\ude80' {\n  export * from './bar.js';\n}",
 				},
 				// Value re-export in a second merged `declare module` block is not adjacent to the first block's wildcard.
 				{

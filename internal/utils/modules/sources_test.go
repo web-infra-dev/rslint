@@ -383,3 +383,29 @@ func TestImportAttributesRejectMalformedAndTemplateValues(t *testing.T) {
 		})
 	}
 }
+
+func TestImportAttributesCanonicalizeLineContinuedSurrogatePairs(t *testing.T) {
+	file := parseModuleSpecifierCacheFile(
+		"import a from './m' with { '🚀': '🚀' };\n" +
+			"import b from './m' with { '\\ud83d\\\n\\ude80': '\\ud83d\\\n\\ude80' };\n" +
+			"import('./m', { with: { '\\ud83d\\\n\\ude80': '\\ud83d\\\n\\ude80' } });\n" +
+			"import dup from './m' with { '🚀': 'a', '\\ud83d\\\n\\ude80': 'b' };\n",
+	)
+	sources := Collect(file, ESModuleReferences)
+	if len(sources) != 4 {
+		t.Fatalf("collected %d sources, want 4", len(sources))
+	}
+	wantKey := sources[0].Attributes().Key()
+	for i := 1; i <= 2; i++ {
+		got := sources[i].Attributes()
+		if got.State != AttributesStatic || got.Key() != wantKey {
+			t.Errorf("source %d = (%v, %q), want static %q", i, got.State, got.Key(), wantKey)
+		}
+		if val, ok := got.Value("🚀"); !ok || val != "🚀" {
+			t.Errorf("source %d Value(\"🚀\") = (%q, %v), want (\"🚀\", true)", i, val, ok)
+		}
+	}
+	if got := sources[3].Attributes().State; got != AttributesInvalid {
+		t.Errorf("duplicate surrogate-split attribute state = %v, want AttributesInvalid", got)
+	}
+}
