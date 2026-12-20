@@ -742,6 +742,10 @@ func hasExplicitTSAssertion(node *ast.Node) bool {
 // JSDoc, and defer to the TypeChecker when one is active so generics,
 // overloads, and assertions resolve at the call site.
 func classifyArrayFactoryReturn(ctx rule.RuleContext, callee *ast.Node, targetNames, nonTargetNames *utils.Set[string], state *arrayReceiverWalkState) arrayClass {
+	return classifyArrayFactoryReturnInner(ctx, callee, targetNames, nonTargetNames, state, true)
+}
+
+func classifyArrayFactoryReturnInner(ctx rule.RuleContext, callee *ast.Node, targetNames, nonTargetNames *utils.Set[string], state *arrayReceiverWalkState, allowJSDoc bool) arrayClass {
 	if callee == nil {
 		return arrayClassUnknown
 	}
@@ -778,27 +782,36 @@ func classifyArrayFactoryReturn(ctx rule.RuleContext, callee *ast.Node, targetNa
 				}
 				return ClassifyTypeAnnotation(ctx, callableBindingReturnType(declaration.Type()), arrayTypeOptions(targetNames, nonTargetNames, state.options))
 			}
+			var directInit *ast.Node
 			if ok {
 				unwrapped := ast.SkipOuterExpressions(initializer, allTSExpressionWrappers)
-				if hasContextDependentFactoryReturn(unwrapped, state.options.ReadJSDoc) {
+				if state.options.ReadJSDoc && unwrapped != nil && ast.IsFunctionLike(unwrapped) && isAsyncOrGenerator(unwrapped) {
 					return arrayClassUnknown
 				}
-				directInit := ast.SkipOuterExpressions(initializer, factoryCalleeWrappers)
+				directInit = ast.SkipOuterExpressions(initializer, factoryCalleeWrappers)
+				if directInit != nil && ast.IsFunctionLike(directInit) && len(directInit.TypeParameters()) != 0 {
+					return arrayClassUnknown
+				}
 				if directInit != nil && ((ast.IsFunctionLike(directInit) && hasExplicitTSType(directInit)) ||
 					(ast.IsAssertionExpression(directInit) && hasExplicitTSType(directInit))) {
-					return classifyArrayFactoryReturn(ctx, directInit, targetNames, nonTargetNames, state)
+					return classifyArrayFactoryReturnInner(ctx, directInit, targetNames, nonTargetNames, state, allowJSDoc)
 				}
 			}
-			if returnAnnotation := CallableReturnTypeAnnotation(ctx, declaration); returnAnnotation != nil {
-				if jsDocOnly && !utils.IsJSDocSyntaxNode(returnAnnotation) {
-					return arrayClassUnknown
+			if allowJSDoc {
+				if returnAnnotation := CallableReturnTypeAnnotation(ctx, declaration); returnAnnotation != nil {
+					if jsDocOnly && !utils.IsJSDocSyntaxNode(returnAnnotation) {
+						return arrayClassUnknown
+					}
+					return ClassifyTypeAnnotation(ctx, returnAnnotation, arrayTypeOptions(targetNames, nonTargetNames, state.options))
 				}
-				return ClassifyTypeAnnotation(ctx, returnAnnotation, arrayTypeOptions(targetNames, nonTargetNames, state.options))
 			}
 			if declaration.Type() != nil || !ok {
 				return arrayClassUnknown
 			}
-			return classifyArrayFactoryReturn(ctx, initializer, targetNames, nonTargetNames, state)
+			// Only a directly assigned function literal inherits JSDoc traversal;
+			// following an identifier alias preserves explicit TS types only.
+			nextAllowJSDoc := allowJSDoc && directInit != nil && ast.IsFunctionLike(directInit)
+			return classifyArrayFactoryReturnInner(ctx, initializer, targetNames, nonTargetNames, state, nextAllowJSDoc)
 		}
 		if slices.ContainsFunc(ctx.Refs.References(symbol), utils.IsWriteReference) {
 			return arrayClassUnknown
@@ -822,11 +835,13 @@ func classifyArrayFactoryReturn(ctx rule.RuleContext, callee *ast.Node, targetNa
 			}
 			return ClassifyTypeAnnotation(ctx, returnAnnotation, arrayTypeOptions(targetNames, nonTargetNames, state.options))
 		}
+		if !allowJSDoc {
+			return arrayClassUnknown
+		}
 		if ast.IsParameterDeclaration(callee) {
 			if defaultInit := callee.Initializer(); defaultInit != nil {
 				defaultValue := ast.SkipOuterExpressions(defaultInit, allTSExpressionWrappers)
-				if hasContextDependentFactoryReturn(defaultValue, state.options.ReadJSDoc) ||
-					(ast.IsFunctionLike(defaultValue) && hasExplicitTSType(defaultValue)) ||
+				if (defaultValue != nil && ast.IsFunctionLike(defaultValue) && (isAsyncOrGenerator(defaultValue) || hasExplicitTSType(defaultValue))) ||
 					hasExplicitTSAssertion(defaultInit) {
 					return arrayClassUnknown
 				}

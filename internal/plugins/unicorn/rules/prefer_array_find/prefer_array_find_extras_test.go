@@ -87,6 +87,8 @@ func TestPreferArrayFindExtras(t *testing.T) {
 		{FileName: "case.ts", Code: `interface MergedFirst extends Array<number> {} class MergedFirst extends Array<number> {} declare const direct: MergedFirst; const best = direct.filter(x => x > 0)[0];`},
 		// JSDoc @type on an identifier alias takes precedence over the target function's `: any` return type.
 		{FileName: "case.ts", Code: `class Rows { filter(fn: (n: number) => boolean) { return [1, 2].filter(fn); } } function load(): any { return new Rows(); } /** @type {() => { filter: Function }} */ const rows = load; const first = rows().filter((n: number) => n > 0)[0];`},
+		// Generic parameter default without an explicit return type still respects the parameter's JSDoc @param.
+		{FileName: "case.ts", Code: `class Rows { filter(fn: (n: number) => boolean) { return [1, 2].filter(fn); } } /** @param {(source: any) => { filter: Function }} get */ function first(get = <T extends { rows: any }>(x: T) => x.rows) { return get({ rows: new Rows() }).filter((n: number) => n > 0)[0]; } first();`},
 	}
 
 	invalid := []rule_tester.InvalidTestCase{

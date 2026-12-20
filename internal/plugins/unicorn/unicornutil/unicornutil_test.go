@@ -77,6 +77,7 @@ func TestArrayFactoryReturnAnnotationsWithoutChecker(t *testing.T) {
 		{"ts-assertion-beats-jsdoc", "/** @returns {{length: number}} */ const get = (() => [1, 2]) as () => number[]; const value = get(); check(value);", "case.ts", false},
 		{"ts-alias-beats-jsdoc", "function base(): number[] { return [1, 2]; } /** @returns {{length: number}} */ const get = base; const value = get(); check(value);", "case.ts", false},
 		{"jsdoc-type-on-alias", "function load(): any { return {}; } /** @type {() => {length: number}} */ const rows = load; const value = rows(); check(value);", "case.ts", true},
+		{"unannotated-alias-skips-target-jsdoc", "/** @returns {{length: number}} */ function load() { return [1, 2]; } const read = load; const value = read(); check(value);", "case.js", false},
 		{"jsdoc-callable", "/** @type {function(): {length: number}} */ const make = () => ({length: 0}); const value = make(); check(value);", "case.js", true},
 		{"jsdoc-callable-multiline", "/**\n * @type {function(number): {\n *   length: number\n * }}\n */ const make = n => ({length: n}); const value = make(0); check(value);", "case.js", true},
 		{"jsdoc-callable-reference", "class Result { length = 0; }\n/** @type {function(): Result} */\nconst make = () => new Result(); const value = make(); check(value);", "case.js", true},
@@ -856,6 +857,9 @@ func TestShouldSkipKnownNonArrayReceiverWithOptions(t *testing.T) {
 		{"param-default-ts-return", "/** @param {() => { length: number }} get */ function f(get = (): number[] => [1, 2]) { check(get()); }", "file.ts", false},
 		{"param-default-ts-assertion", "/** @param {() => { length: number }} get */ function f(get = (() => [1, 2]) as () => number[]) { check(get()); }", "file.ts", false},
 		{"param-default-unannotated", "/** @param {() => { length: number }} get */ function f(get = () => [1, 2]) { check(get()); }", "file.ts", true},
+		{"param-default-generic-unannotated-return", "/** @param {(source: any) => { filter: Function }} get */ function f(get = <T extends { rows: any }>(x: T) => x.rows) { check(get({ rows: [] })); }", "file.ts", true},
+		{"unannotated-alias-skips-target-jsdoc-ts", "/** @returns {{ length: number, with: Function }} */ function load() { return [1, 2]; } const read = load; check(read());", "file.ts", false},
+		{"unannotated-alias-skips-target-jsdoc-js", "/** @returns {{ length: number, with: Function }} */ function load() { return [1, 2]; } const read = load; check(read());", "file.js", false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			testRule := rule.Rule{

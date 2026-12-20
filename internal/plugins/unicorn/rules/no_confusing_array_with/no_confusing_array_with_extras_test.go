@@ -232,10 +232,12 @@ func TestNoConfusingArrayWithExtras(t *testing.T) {
 			tsInvalid(`function base(): number[] { return [1, 2]; } /** @returns {{ length: number }} */ const get = base; get().with(-1, 0);`, errNegativeIndex),
 			tsInvalid(`/** @param {() => { length: number }} get */ function update(get = (): number[] => [1, 2]) { const xs = get(); xs.with(xs.length, 3); }`, errLengthIndex),
 			tsInvalid(`/** @param {() => { length: number }} get */ function update(get = (() => [1, 2]) as () => number[]) { const xs = get(); xs.with(xs.length, 3); }`, errLengthIndex),
+			tsInvalid(`/** @returns {{ length: number, with: Function }} */ function load() { return [1, 2]; } const read = load; const xs = read(); xs.with(xs.length, 3);`, errLengthIndex),
 			tsInvalid(`interface CustomArray extends Array<number> {} function f(foo: CustomArray) { foo.with(-1, value); }`, errNegativeIndex),
 			jsInvalid(`/** @param {number[]} foo */ function f(foo) { foo.with(-1, value); }`, errNegativeIndex),
 			jsInvalid(`/** @param {Uint8Array} foo */ function f(foo) { foo.with(-1, value); }`, errNegativeIndex),
 			jsInvalid(`/** @returns {number[]} */ function make() { return []; } make().with(-1, value);`, errNegativeIndex),
+			jsInvalid(`/** @returns {{ length: number, with: Function }} */ function load() { return [1, 2]; } const read = load; const xs = read(); xs.with(xs.length, 3);`, errLengthIndex),
 			jsInvalid(`class CustomList { replaceLast(value) { return this.with(-1, value); } }`, errNegativeIndex),
 			jsInvalid(`undefined.with(-1, value)`, errNegativeIndex),
 			// Documented difference: unannotated inferred non-array receiver in JS
@@ -348,6 +350,7 @@ func TestNoConfusingArrayWithSourceOnlyTS(t *testing.T) {
 			tsInvalid(`function base(): number[] { return [1, 2]; } /** @returns {{ length: number }} */ const get = base; get().with(-1, 0);`, errNegativeIndex),
 			tsInvalid(`/** @param {() => { length: number }} get */ function update(get = (): number[] => [1, 2]) { const xs = get(); xs.with(xs.length, 3); }`, errLengthIndex),
 			tsInvalid(`/** @param {() => { length: number }} get */ function update(get = (() => [1, 2]) as () => number[]) { const xs = get(); xs.with(xs.length, 3); }`, errLengthIndex),
+			tsInvalid(`/** @returns {{ length: number, with: Function }} */ function load() { return [1, 2]; } const read = load; const xs = read(); xs.with(xs.length, 3);`, errLengthIndex),
 			tsInvalid(`([1, 2] as const).with(-1, value)`, errNegativeIndex),
 		},
 	)
