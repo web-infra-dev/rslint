@@ -11,6 +11,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/no_optional_chaining_on_undeclared_variable"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
+	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
 func TestNoOptionalChainingOnUndeclaredVariableExtras(t *testing.T) {
@@ -27,9 +28,15 @@ func TestNoOptionalChainingOnUndeclaredVariableExtras(t *testing.T) {
 			{Code: `const C = class foo { m() { foo?.bar; } };`, FileName: "file.js"},
 			{Code: `const C = class foo { static x = foo?.bar; };`, FileName: "file.js"},
 			{Code: `try {} catch (foo) { foo?.bar; }`, FileName: "file.js"},
+			{Code: `try {} catch ({foo}) { foo?.bar; }`, FileName: "file.js"},
+			{Code: `function f([foo]) { foo?.bar; }`, FileName: "file.js"},
 			{Code: `let foo = foo?.bar;`, FileName: "file.js"},
 			{Code: `for (let foo of foo?.bar) {}`, FileName: "file.js"},
 			{Code: `function f(foo, a = foo?.bar) {}`, FileName: "file.js"},
+			{Code: `const foo = {}; function f(a = foo?.bar) { const foo = {}; }`, FileName: "file.js"},
+			{Code: `const foo = {}; const obj = { [foo?.bar]() { const foo = {}; } };`, FileName: "file.js"},
+			{Code: `const obj = { [(() => { const foo = {}; return foo?.bar; })()]() { const foo = {}; } };`, FileName: "file.js"},
+			{Code: `class C { static { var foo = {}; foo?.bar; } }`, FileName: "file.js"},
 			{Code: `export default function foo() {} foo?.bar;`, FileName: "file.js"},
 			{Code: `export default class foo {} foo?.bar;`, FileName: "file.js"},
 			{Code: `export const foo = {}; foo?.bar;`, FileName: "file.js"},
@@ -38,17 +45,26 @@ func TestNoOptionalChainingOnUndeclaredVariableExtras(t *testing.T) {
 			{Code: `for (const foo of arr) { foo?.bar; }`, FileName: "file.js"},
 			{Code: `for (var foo of arr) {} foo?.bar;`, FileName: "file.js"},
 			{Code: `using foo = getRes(); foo?.bar;`, FileName: "file.ts"},
+			{Code: `async function f() { await using foo = getRes(); foo?.bar; }`, FileName: "file.ts"},
 
 			// Implicit arguments and CommonJS wrapper globals
 			{Code: `function f() { arguments?.[0]; }`, FileName: "file.js"},
+			{Code: `const f = function() { arguments?.[0]; };`, FileName: "file.js"},
 			{Code: `function f() { /* global arguments: off */ arguments?.[0]; }`, FileName: "file.js"},
 			{Code: `function f(a = arguments?.[0]) {}`, FileName: "file.js"},
 			{Code: `function f() { const g = () => arguments?.[0]; }`, FileName: "file.js"},
 			{Code: `function f() { const obj = { [arguments?.[0]]() {} }; }`, FileName: "file.js"},
+			{Code: `const obj = { [(function() { return arguments?.[0]; })()]() {} };`, FileName: "file.js"},
+			{Code: `var arguments = ["a"]; const obj = { [arguments?.[0]]() {} };`, FileName: "file.js", LanguageOptions: rule.LanguageOptions{SourceType: "script"}},
+			{Code: `declare const arguments: any; class C { [arguments?.[0]]() {} }`, FileName: "file.ts"},
 			{Code: `function f() { class C { @(arguments?.[0]) method() {} } }`, FileName: "file.ts"},
 			{Code: `function f() { class C { method(@(arguments?.[0]) x: any) {} } }`, FileName: "file.ts"},
 			{Code: `class C { @dec method(x = arguments?.[0]) {} }`, FileName: "file.ts"},
+			{Code: `class C { constructor() { arguments?.[0]; } }`, FileName: "file.js"},
+			{Code: `class C { get x() { return arguments?.[0]; } }`, FileName: "file.js"},
+			{Code: `class C { set x(v) { arguments?.[0]; } }`, FileName: "file.js"},
 			{Code: `class C { m() { arguments?.[0]; } }`, FileName: "file.js"},
+			{Code: `class C { #foo = 1; m() { this.#foo?.bar; } }`, FileName: "file.js"},
 			{Code: `class C { #bar = 1; m(foo) { foo.#bar?.baz; } }`, FileName: "file.js"},
 			{Code: `class C { method(x: any, y = x?.bar) {} }`, FileName: "file.ts"},
 			{Code: `arguments?.[0];`, FileName: "file.cjs"},
@@ -56,6 +72,7 @@ func TestNoOptionalChainingOnUndeclaredVariableExtras(t *testing.T) {
 			{Code: `module?.exports;`, FileName: "file.cjs"},
 			{Code: `exports?.foo;`, FileName: "file.cjs"},
 			{Code: `global?.foo;`, FileName: "file.cjs"},
+			{Code: `require?.resolve;`, FileName: "file.cts", LanguageOptions: rule.LanguageOptions{SourceType: "commonjs"}},
 
 			// Globals, inline directives, and ECMAScript editions
 			{Code: `/* global foo */ foo?.bar;`, FileName: "file.js"},
@@ -96,7 +113,10 @@ func TestNoOptionalChainingOnUndeclaredVariableExtras(t *testing.T) {
 			{Code: `import foo = require("foo"); foo?.bar;`, FileName: "file.ts"},
 			{Code: `import foo from "foo"; foo?.bar;`, FileName: "file.ts"},
 			{Code: `import * as foo from "foo"; foo?.bar;`, FileName: "file.ts"},
+			{Code: `import defer * as foo from "foo"; foo?.bar;`, FileName: "file.ts"},
+			{Code: `import source foo from "foo"; foo?.bar;`, FileName: "file.ts"},
 			{Code: `import {foo as bar} from "foo"; bar?.x;`, FileName: "file.ts"},
+			{Code: `import foo, {type bar} from "foo"; foo?.x;`, FileName: "file.ts"},
 			{Code: `import type {foo} from "foo"; const foo = {}; foo?.bar;`, FileName: "file.ts"},
 			{Code: `const foo = {}; import type {foo} from "foo"; foo?.bar;`, FileName: "file.ts"},
 			{Code: `import type {foo} from "foo"; function foo() {} foo?.bar;`, FileName: "file.ts"},
@@ -106,12 +126,31 @@ func TestNoOptionalChainingOnUndeclaredVariableExtras(t *testing.T) {
 				Globals:  map[string]any{"foo": "readonly"},
 			},
 			{Code: `const foo = {}; { type foo = {}; foo?.bar; }`, FileName: "file.ts"},
-			// Difference from upstream: in script mode, a type-only declaration does not erase a configured global.
+			{Code: `import {foo} from "bar"; { type foo = {}; foo?.bar; }`, FileName: "file.ts"},
+			{Code: `const foo = {}; function f<foo>() { foo?.bar; }`, FileName: "file.ts"},
+			{Code: `const foo = {}; class C { method(@(foo?.dec) x: any, foo: any) {} }`, FileName: "file.ts"},
+			// Difference from upstream: in script mode, a type-only declaration does not erase a built-in, inline, or configured global.
 			{
 				Code:            `type foo = {}; foo?.bar;`,
 				FileName:        "file.ts",
 				LanguageOptions: rule.LanguageOptions{SourceType: "script"},
 				Globals:         map[string]any{"foo": "readonly"},
+			},
+			{
+				Code:            `interface foo {} foo?.bar;`,
+				FileName:        "file.ts",
+				LanguageOptions: rule.LanguageOptions{SourceType: "script"},
+				Globals:         map[string]any{"foo": "readonly"},
+			},
+			{
+				Code:            `/* global foo */ type foo = {}; foo?.bar;`,
+				FileName:        "file.ts",
+				LanguageOptions: rule.LanguageOptions{SourceType: "script"},
+			},
+			{
+				Code:            `type Math = {}; Math?.abs;`,
+				FileName:        "file.ts",
+				LanguageOptions: rule.LanguageOptions{SourceType: "script"},
 			},
 			// Difference from upstream: merged namespaces share their exported bindings across blocks.
 			{Code: `namespace N { export const foo = 1; } namespace N { foo?.bar; }`, FileName: "file.ts"},
@@ -147,6 +186,41 @@ func TestNoOptionalChainingOnUndeclaredVariableExtras(t *testing.T) {
 				Code:     `foo.bar?.<string>();`,
 				FileName: "file.ts",
 				Errors:   []rule_tester.InvalidTestCaseError{undeclaredError("foo", 1, 1, 1, 4)},
+			},
+			{
+				Code:     `foo<string>?.();`,
+				FileName: "file.ts",
+				Errors:   []rule_tester.InvalidTestCaseError{undeclaredError("foo", 1, 1, 1, 4)},
+			},
+			{
+				Code:     `foo.bar<string>?.();`,
+				FileName: "file.ts",
+				Errors:   []rule_tester.InvalidTestCaseError{undeclaredError("foo", 1, 1, 1, 4)},
+			},
+			{
+				Code:     `(foo?.bar)<string>?.();`,
+				FileName: "file.ts",
+				Errors:   []rule_tester.InvalidTestCaseError{undeclaredError("foo", 1, 2, 1, 5)},
+			},
+			{
+				Code:     `foo?.bar()?.baz;`,
+				FileName: "file.js",
+				Errors:   []rule_tester.InvalidTestCaseError{undeclaredError("foo", 1, 1, 1, 4)},
+			},
+			{
+				Code:     `(foo?.bar)()?.baz;`,
+				FileName: "file.js",
+				Errors:   []rule_tester.InvalidTestCaseError{undeclaredError("foo", 1, 2, 1, 5)},
+			},
+			{
+				Code:     `(foo.bar as Foo)?.baz;`,
+				FileName: "file.ts",
+				Errors:   []rule_tester.InvalidTestCaseError{undeclaredError("foo", 1, 2, 1, 5)},
+			},
+			{
+				Code:     `(foo as Foo).bar?.baz;`,
+				FileName: "file.ts",
+				Errors:   []rule_tester.InvalidTestCaseError{undeclaredError("foo", 1, 2, 1, 5)},
 			},
 			{
 				Code:     `foo?.bar!.baz?.qux;`,
@@ -423,6 +497,144 @@ func TestNoOptionalChainingOnUndeclaredVariableExtras(t *testing.T) {
 				Errors:   []rule_tester.InvalidTestCaseError{undeclaredError("arguments", 1, 16, 1, 25)},
 			},
 			{
+				Code:     `const obj = { [foo?.bar]() { const foo = {}; } };`,
+				FileName: "file.js",
+				Errors:   []rule_tester.InvalidTestCaseError{undeclaredError("foo", 1, 16, 1, 19)},
+			},
+			{
+				Code:     `class C { [foo?.bar]() { const foo = {}; } }`,
+				FileName: "file.js",
+				Errors:   []rule_tester.InvalidTestCaseError{undeclaredError("foo", 1, 12, 1, 15)},
+			},
+			{
+				Code:     `class C { get [foo?.bar]() { const foo = {}; } }`,
+				FileName: "file.js",
+				Errors:   []rule_tester.InvalidTestCaseError{undeclaredError("foo", 1, 16, 1, 19)},
+			},
+			{
+				Code:     `class C { set [foo?.bar](v) { const foo = {}; } }`,
+				FileName: "file.js",
+				Errors:   []rule_tester.InvalidTestCaseError{undeclaredError("foo", 1, 16, 1, 19)},
+			},
+			{
+				Code:     `const obj = { [(() => foo?.bar)()]() { const foo = {}; } };`,
+				FileName: "file.js",
+				Errors:   []rule_tester.InvalidTestCaseError{undeclaredError("foo", 1, 23, 1, 26)},
+			},
+			{
+				Code:     `const obj = { [foo?.bar](foo) {} };`,
+				FileName: "file.js",
+				Errors:   []rule_tester.InvalidTestCaseError{undeclaredError("foo", 1, 16, 1, 19)},
+			},
+			{
+				Code:     `class C { static { var foo = 1; } m() { foo?.bar; } }`,
+				FileName: "file.js",
+				Errors:   []rule_tester.InvalidTestCaseError{undeclaredError("foo", 1, 41, 1, 44)},
+			},
+			{
+				Code:     `class C { static { arguments?.[0]; } }`,
+				FileName: "file.ts",
+				Errors:   []rule_tester.InvalidTestCaseError{undeclaredError("arguments", 1, 20, 1, 29)},
+			},
+			{
+				Code:     `class C { x = arguments?.[0]; }`,
+				FileName: "file.ts",
+				Errors:   []rule_tester.InvalidTestCaseError{undeclaredError("arguments", 1, 15, 1, 24)},
+			},
+			{
+				Code:     `function f() { class C { static { arguments?.[0]; } } }`,
+				FileName: "file.ts",
+				Errors:   []rule_tester.InvalidTestCaseError{undeclaredError("arguments", 1, 35, 1, 44)},
+			},
+			{
+				Code:     `function f() { class C { x = arguments?.[0]; } }`,
+				FileName: "file.ts",
+				Errors:   []rule_tester.InvalidTestCaseError{undeclaredError("arguments", 1, 30, 1, 39)},
+			},
+			{
+				Code:            `arguments?.[0];`,
+				FileName:        "file.cts",
+				LanguageOptions: rule.LanguageOptions{SourceType: "commonjs"},
+				Errors:          []rule_tester.InvalidTestCaseError{undeclaredError("arguments", 1, 1, 1, 10)},
+			},
+			// CommonJS-synthesized exports/module symbols in module JS files and disabled .cjs globals
+			{
+				Code:     `exports.foo = 1; exports?.bar;`,
+				FileName: "file.js",
+				Errors:   []rule_tester.InvalidTestCaseError{undeclaredError("exports", 1, 18, 1, 25)},
+			},
+			{
+				Code:     `module.exports = {}; module?.exports;`,
+				FileName: "file.js",
+				Errors:   []rule_tester.InvalidTestCaseError{undeclaredError("module", 1, 22, 1, 28)},
+			},
+			{
+				Code:     `require("x"); exports?.bar;`,
+				FileName: "file.mjs",
+				Errors:   []rule_tester.InvalidTestCaseError{undeclaredError("exports", 1, 15, 1, 22)},
+			},
+			{
+				Code:     `/* global exports: off */ exports.foo = 1; exports?.bar;`,
+				FileName: "file.cjs",
+				Errors:   []rule_tester.InvalidTestCaseError{undeclaredError("exports", 1, 44, 1, 51)},
+			},
+			{
+				Code:     `/* global module: off */ module.exports = {}; module?.exports;`,
+				FileName: "file.cjs",
+				Errors:   []rule_tester.InvalidTestCaseError{undeclaredError("module", 1, 47, 1, 53)},
+			},
+			{
+				Code:     "/** @typedef {{ bar?: number }} foo */\nexports.foo = 1;\nfoo?.bar;",
+				FileName: "file.js",
+				Errors:   []rule_tester.InvalidTestCaseError{undeclaredError("foo", 3, 1, 3, 4)},
+			},
+			{
+				Code:     "/** @typedef {{ bar?: number }} foo */\nObject.defineProperty(exports, \"foo\", { value: 1 });\nfoo?.bar;",
+				FileName: "file.cjs",
+				Errors:   []rule_tester.InvalidTestCaseError{undeclaredError("foo", 3, 1, 3, 4)},
+			},
+			// Export aliases merged with type-only declarations
+			{
+				Code:     `export type foo = { bar?: number }; export {foo}; foo?.bar;`,
+				FileName: "file.ts",
+				Errors:   []rule_tester.InvalidTestCaseError{undeclaredError("foo", 1, 51, 1, 54)},
+			},
+			{
+				Code:     `export interface foo { bar?: number } export {foo} from "./other"; foo?.bar;`,
+				FileName: "file.ts",
+				Errors:   []rule_tester.InvalidTestCaseError{undeclaredError("foo", 1, 68, 1, 71)},
+			},
+			{
+				Code:     `export interface foo { bar?: number } export * as foo from "./other"; foo?.bar;`,
+				FileName: "file.ts",
+				Errors:   []rule_tester.InvalidTestCaseError{undeclaredError("foo", 1, 71, 1, 74)},
+			},
+			{
+				Code:     `export default interface foo {} foo?.bar;`,
+				FileName: "file.ts",
+				Errors:   []rule_tester.InvalidTestCaseError{undeclaredError("foo", 1, 33, 1, 36)},
+			},
+			{
+				Code:     `import foo, {type bar} from "foo"; bar?.y;`,
+				FileName: "file.ts",
+				Errors:   []rule_tester.InvalidTestCaseError{undeclaredError("bar", 1, 36, 1, 39)},
+			},
+			{
+				Code:     `namespace N { const foo = 1; } namespace N { foo?.bar; }`,
+				FileName: "file.ts",
+				Errors:   []rule_tester.InvalidTestCaseError{undeclaredError("foo", 1, 46, 1, 49)},
+			},
+			{
+				Code:     `namespace N { export type foo = 1; } namespace N { foo?.bar; }`,
+				FileName: "file.ts",
+				Errors:   []rule_tester.InvalidTestCaseError{undeclaredError("foo", 1, 52, 1, 55)},
+			},
+			{
+				Code:     `declare global { var foo: any; } global?.bar;`,
+				FileName: "file.ts",
+				Errors:   []rule_tester.InvalidTestCaseError{undeclaredError("global", 1, 34, 1, 40)},
+			},
+			{
 				Code:     `class C { @(arguments?.[0]) method() {} }`,
 				FileName: "file.ts",
 				Errors:   []rule_tester.InvalidTestCaseError{undeclaredError("arguments", 1, 13, 1, 22)},
@@ -524,6 +736,18 @@ func TestNoOptionalChainingOnUndeclaredVariableExtras(t *testing.T) {
 				Errors:   []rule_tester.InvalidTestCaseError{undeclaredError("Record", 1, 1, 1, 7)},
 			},
 			{
+				Code:            `BigInt?.(1);`,
+				FileName:        "file.ts",
+				LanguageOptions: rule.LanguageOptions{ECMAVersion: 2019},
+				Errors:          []rule_tester.InvalidTestCaseError{undeclaredError("BigInt", 1, 1, 1, 7)},
+			},
+			{
+				Code:            `Temporal?.Now;`,
+				FileName:        "file.ts",
+				LanguageOptions: rule.LanguageOptions{ECMAVersion: 2020},
+				Errors:          []rule_tester.InvalidTestCaseError{undeclaredError("Temporal", 1, 1, 1, 9)},
+			},
+			{
 				Code:     `function f(a = foo?.bar) { const foo = {}; }`,
 				FileName: "file.js",
 				Errors:   []rule_tester.InvalidTestCaseError{undeclaredError("foo", 1, 16, 1, 19)},
@@ -544,9 +768,24 @@ func TestNoOptionalChainingOnUndeclaredVariableExtras(t *testing.T) {
 				Errors:   []rule_tester.InvalidTestCaseError{undeclaredError("foo", 1, 20, 1, 23)},
 			},
 			{
+				Code:     `class C { method(@(foo?.dec) x: any) { const foo = 1; } }`,
+				FileName: "file.ts",
+				Errors:   []rule_tester.InvalidTestCaseError{undeclaredError("foo", 1, 20, 1, 23)},
+			},
+			{
+				Code:     `class C { constructor(@(foo?.dec) x: any, foo: any) {} }`,
+				FileName: "file.ts",
+				Errors:   []rule_tester.InvalidTestCaseError{undeclaredError("foo", 1, 25, 1, 28)},
+			},
+			{
 				Code:     `class C { method(@(arguments?.[0]) x: any) {} }`,
 				FileName: "file.ts",
 				Errors:   []rule_tester.InvalidTestCaseError{undeclaredError("arguments", 1, 20, 1, 29)},
+			},
+			{
+				Code:     `class C { set x(@(arguments?.[0]) v: any) {} }`,
+				FileName: "file.ts",
+				Errors:   []rule_tester.InvalidTestCaseError{undeclaredError("arguments", 1, 19, 1, 28)},
 			},
 		},
 	)
@@ -554,15 +793,18 @@ func TestNoOptionalChainingOnUndeclaredVariableExtras(t *testing.T) {
 
 func TestNoOptionalChainingOnUndeclaredVariableNilRefs(t *testing.T) {
 	cases := []struct {
-		name     string
-		code     string
-		wantName string
+		name      string
+		code      string
+		wantName  string
+		wantRange core.TextRange
 	}{
-		{name: "undeclared", code: `foo?.bar;`, wantName: "foo"},
+		{name: "undeclared", code: `foo?.bar;`, wantName: "foo", wantRange: core.NewTextRange(0, 3)},
 		{name: "declared", code: `let foo; foo?.bar;`, wantName: ""},
 		{name: "global", code: `globalThis?.foo;`, wantName: ""},
+		{name: "no-optional-chain", code: `foo.bar;`, wantName: ""},
+		{name: "arguments-in-function", code: `function f() { arguments?.[0]; }`, wantName: ""},
 		{name: "missing-base-recovery", code: `?.bar;`, wantName: ""},
-		{name: "missing-member-recovery", code: `foo?.`, wantName: "foo"},
+		{name: "missing-member-recovery", code: `foo?.`, wantName: "foo", wantRange: core.NewTextRange(0, 3)},
 	}
 
 	for _, tc := range cases {
@@ -576,9 +818,9 @@ func TestNoOptionalChainingOnUndeclaredVariableNilRefs(t *testing.T) {
 				core.ScriptKindJS,
 			)
 			var diagnostics []rule.RuleDiagnostic
-			ctx := (rule.RuleContext{
+			ctx := rule.RuleContext{
 				SourceFile: sf,
-			}).WithReporter(
+			}.WithReporter(
 				no_optional_chaining_on_undeclared_variable.NoOptionalChainingOnUndeclaredVariableRule.Name,
 				rule.SeverityError,
 				func(d rule.RuleDiagnostic) {
@@ -587,15 +829,12 @@ func TestNoOptionalChainingOnUndeclaredVariableNilRefs(t *testing.T) {
 			)
 
 			listeners := no_optional_chaining_on_undeclared_variable.NoOptionalChainingOnUndeclaredVariableRule.Run(ctx, nil)
-			var walk func(*ast.Node) bool
-			walk = func(n *ast.Node) bool {
+			utils.VisitDescendants(sf.AsNode(), func(n *ast.Node) bool {
 				if listener, ok := listeners[n.Kind]; ok {
 					listener(n)
 				}
-				n.ForEachChild(walk)
-				return false
-			}
-			walk(sf.AsNode())
+				return true
+			})
 
 			if tc.wantName == "" {
 				if len(diagnostics) != 0 {
@@ -609,6 +848,12 @@ func TestNoOptionalChainingOnUndeclaredVariableNilRefs(t *testing.T) {
 			wantMsg := "Optional chaining on undeclared variable `" + tc.wantName + "` throws a ReferenceError."
 			if diagnostics[0].Message.Id != messageID || diagnostics[0].Message.Description != wantMsg {
 				t.Fatalf("got (%q, %q), want (%q, %q)", diagnostics[0].Message.Id, diagnostics[0].Message.Description, messageID, wantMsg)
+			}
+			if diagnostics[0].Message.Data["name"] != tc.wantName {
+				t.Fatalf("got Data=%v, want name=%q", diagnostics[0].Message.Data, tc.wantName)
+			}
+			if diagnostics[0].Range != tc.wantRange {
+				t.Fatalf("got Range=%v, want %v", diagnostics[0].Range, tc.wantRange)
 			}
 		})
 	}

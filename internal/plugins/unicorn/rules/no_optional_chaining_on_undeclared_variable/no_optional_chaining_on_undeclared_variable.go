@@ -2,6 +2,8 @@
 package no_optional_chaining_on_undeclared_variable
 
 import (
+	"strings"
+
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
@@ -25,17 +27,25 @@ var NoOptionalChainingOnUndeclaredVariableRule = rule.Rule{
 	Name:   "unicorn/no-optional-chaining-on-undeclared-variable",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
+		// Every optional chain contains the contiguous `?.` token, so files
+		// without it need no listeners and keep ctx on the stack.
+		if ctx.SourceFile != nil && !strings.Contains(ctx.SourceFile.Text(), "?.") {
+			return nil
+		}
+		reportCtx := ctx
 		checkOptionalChain := func(node *ast.Node) {
-			if !ast.IsOptionalChainRoot(node) {
+			if node.Flags&ast.NodeFlagsOptionalChain == 0 || !ast.IsOptionalChainRoot(node) {
 				return
 			}
 			identifier := optionalChainBaseIdentifier(node.Expression())
-			if identifier == nil || !isUndeclaredRuntimeVariable(&ctx, identifier) {
+			if identifier == nil || !isUndeclaredRuntimeVariable(&reportCtx, identifier) {
 				return
 			}
-			ctx.ReportNode(identifier, rule.RuleMessage{
+			name := identifier.Text()
+			reportCtx.ReportNode(identifier, rule.RuleMessage{
 				Id:          messageID,
-				Description: "Optional chaining on undeclared variable `" + identifier.Text() + "` throws a ReferenceError.",
+				Description: "Optional chaining on undeclared variable `" + name + "` throws a ReferenceError.",
+				Data:        map[string]string{"name": name},
 			})
 		}
 
@@ -62,7 +72,7 @@ func optionalChainBaseIdentifier(node *ast.Node) *ast.Node {
 		}
 		node = node.Expression()
 	}
-	if node != nil && ast.IsIdentifier(node) && !ast.NodeIsMissing(node) {
+	if node != nil && ast.IsIdentifier(node) && !ast.NodeIsMissing(node) && node.Text() != "" {
 		return node
 	}
 	return nil
@@ -74,6 +84,9 @@ func isUndeclaredRuntimeVariable(ctx *rule.RuleContext, identifier *ast.Node) bo
 		return false
 	}
 	if ctx.Refs == nil {
+		if name == "arguments" && isInNonArrowFunctionScope(identifier) {
+			return false
+		}
 		return !utils.IsShadowed(identifier, name)
 	}
 	if ctx.Refs.HasImplicitWrapperBinding(name) {
@@ -86,14 +99,18 @@ func isUndeclaredRuntimeVariable(ctx *rule.RuleContext, identifier *ast.Node) bo
 	if isRuntimeDeclaredSymbol(sym, identifier, ctx.SourceFile) {
 		return false
 	}
-	// A type-only import alias does not declare a runtime binding; check
-	// whether a non-alias runtime binding exists in this or an outer scope.
+	if sym.Flags()&ast.SymbolFlagsAlias == 0 {
+		return true
+	}
+	// A type-only import or export-merged alias does not declare a runtime
+	// binding; check whether a non-alias runtime binding exists in this or an
+	// outer scope.
 	outer := ctx.Refs.ResolveInFileWithMeaning(identifier, runtimeVariableNonAliasMeaning)
-	return outer == nil || !isRuntimeDeclaredSymbol(outer, identifier, ctx.SourceFile)
+	return outer == nil || outer == sym || !isRuntimeDeclaredSymbol(outer, identifier, ctx.SourceFile)
 }
 
 func isRuntimeDeclaredSymbol(sym *ast.Symbol, identifier *ast.Node, sf *ast.SourceFile) bool {
-	if utils.IsRuntimeValueSymbolDeclaredInFile(sym, sf) {
+	if hasAuthoredRuntimeDeclaration(sym, sf) {
 		return true
 	}
 	return sym.Flags()&ast.SymbolFlagsTransient != 0 &&
@@ -101,19 +118,82 @@ func isRuntimeDeclaredSymbol(sym *ast.Symbol, identifier *ast.Node, sf *ast.Sour
 		isInNonArrowFunctionScope(identifier)
 }
 
-func isInNonArrowFunctionScope(node *ast.Node) bool {
-	for current := node.Parent; current != nil; current = current.Parent {
-		switch current.Kind {
-		case ast.KindFunctionDeclaration,
-			ast.KindFunctionExpression,
-			ast.KindMethodDeclaration,
-			ast.KindConstructor,
-			ast.KindGetAccessor,
-			ast.KindSetAccessor:
-			if pos, end, ok := utils.BodyLikeRange(current); ok && node.Pos() >= pos && node.End() <= end {
-				return true
-			}
+// hasAuthoredRuntimeDeclaration reports whether sym has at least one authored
+// lexical runtime declaration in sf. Using a strict allowlist excludes
+// type-only declarations/imports, export specifiers, JSDoc-synthesized nodes,
+// ambient augmentations, and CommonJS binder-synthesized SourceFile / property
+// assignment entries.
+func hasAuthoredRuntimeDeclaration(sym *ast.Symbol, sf *ast.SourceFile) bool {
+	if sym == nil || sf == nil {
+		return false
+	}
+	sourceFileNode := sf.AsNode()
+	for _, decl := range sym.Declarations() {
+		if !isRuntimeDeclarationKind(decl) {
+			continue
 		}
+		if isAuthoredInFileOutsideAugmentation(decl, sourceFileNode) {
+			return true
+		}
+	}
+	return false
+}
+
+func isRuntimeDeclarationKind(decl *ast.Node) bool {
+	if decl == nil || utils.IsJSDocSyntaxNode(decl) {
+		return false
+	}
+	switch decl.Kind {
+	case ast.KindVariableDeclaration,
+		ast.KindBindingElement,
+		ast.KindParameter,
+		ast.KindFunctionDeclaration,
+		ast.KindFunctionExpression,
+		ast.KindClassDeclaration,
+		ast.KindClassExpression,
+		ast.KindEnumDeclaration,
+		ast.KindEnumMember,
+		ast.KindModuleDeclaration:
+		return true
+	case ast.KindImportClause,
+		ast.KindImportSpecifier,
+		ast.KindNamespaceImport,
+		ast.KindImportEqualsDeclaration:
+		return !ast.IsTypeOnlyImportDeclaration(decl)
+	default:
+		return false
+	}
+}
+
+func isAuthoredInFileOutsideAugmentation(decl, sourceFileNode *ast.Node) bool {
+	for current := decl; current != nil; current = current.Parent {
+		if current.Flags&ast.NodeFlagsReparsed != 0 {
+			return false
+		}
+		if current.Kind == ast.KindModuleDeclaration &&
+			(ast.IsGlobalScopeAugmentation(current) || ast.IsExternalModuleAugmentation(current)) {
+			return false
+		}
+		if current == sourceFileNode {
+			return true
+		}
+	}
+	return false
+}
+
+func isInNonArrowFunctionScope(node *ast.Node) bool {
+	if node == nil || node.Parent == nil {
+		return false
+	}
+	container := ast.GetThisContainer(node, false, false)
+	switch container.Kind {
+	case ast.KindFunctionDeclaration,
+		ast.KindFunctionExpression,
+		ast.KindMethodDeclaration,
+		ast.KindConstructor,
+		ast.KindGetAccessor,
+		ast.KindSetAccessor:
+		return container.Body() != nil
 	}
 	return false
 }

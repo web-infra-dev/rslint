@@ -434,6 +434,9 @@ func (s *RefStore) stepPastBarrier(
 		}
 		return nil, fn.Parent, true
 	}
+	if member := s.computedPropertyMemberBarrier(location, result); member != nil {
+		return nil, member.Parent, true
+	}
 	return nil, nil, false
 }
 
@@ -822,6 +825,57 @@ func declaredOnlyWithin(symbol *ast.Symbol, body *ast.Node) bool {
 		}
 	}
 	return true
+}
+
+func anyDeclaredWithin(symbol *ast.Symbol, container *ast.Node) bool {
+	var containerFile *ast.SourceFile
+	for _, decl := range symbol.Declarations() {
+		if decl.Pos() >= container.Pos() && decl.End() <= container.End() {
+			if containerFile == nil {
+				containerFile = ast.GetSourceFileOfNode(container)
+			}
+			if ast.GetSourceFileOfNode(decl) == containerFile {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// computedPropertyMemberBarrier returns the method or accessor whose own
+// bindings or implicit `arguments` were matched while location sits inside
+// that member's computed property name. A computed key evaluates in the
+// enclosing scope before the member exists, so none of the member's own
+// declarations (body, parameters, type parameters) or implicit `arguments`
+// are visible there.
+func (s *RefStore) computedPropertyMemberBarrier(location *ast.Node, result *ast.Symbol) *ast.Node {
+	isArguments := result == s.resolver.ArgumentsSymbol || (s.tc != nil && result == s.tc.GetArgumentsSymbol())
+	hasDecls := len(result.Declarations()) > 0
+	if !isArguments && !hasDecls {
+		return nil
+	}
+	var prevChild *ast.Node
+	for node := location; node != nil; node = node.Parent {
+		if isArguments && ast.IsFunctionLike(node) && node.Kind != ast.KindArrowFunction &&
+			prevChild != nil && prevChild != node.Name() && prevChild.Kind != ast.KindDecorator {
+			// An enclosing non-arrow function inside the computed key supplies
+			// its own `arguments` binding.
+			return nil
+		}
+		if node.Kind == ast.KindComputedPropertyName && node.Parent != nil {
+			member := node.Parent
+			if ast.IsFunctionLike(member) && member.Name() == node {
+				if isArguments {
+					return member
+				}
+				if declaredOnlyWithin(result, member) && !anyDeclaredWithin(result, node) {
+					return member
+				}
+			}
+		}
+		prevChild = node
+	}
+	return nil
 }
 
 // functionExpressionSelfBinding returns the symbol a named function expression
