@@ -19,12 +19,41 @@ func ValueTypeAnnotation(ctx rule.RuleContext, declaration *ast.Node) (*ast.Node
 	return valueTypeAnnotation(ctx, declaration, false)
 }
 
+func hasExplicitTSType(node *ast.Node) bool {
+	return node != nil && utils.ESTreeType(node) != nil
+}
+
+// hasExplicitTSAssertion reports whether node is wrapped in a TypeScript `as`
+// or `<T>` assertion, ignoring JSDoc `@type` casts reparsed in `.js` files.
+func hasExplicitTSAssertion(node *ast.Node) bool {
+	for node != nil {
+		if ast.IsAssertionExpression(node) && hasExplicitTSType(node) {
+			return true
+		}
+		switch node.Kind {
+		case ast.KindParenthesizedExpression, ast.KindNonNullExpression, ast.KindSatisfiesExpression, ast.KindExpressionWithTypeArguments:
+			node = node.Expression()
+		default:
+			return false
+		}
+	}
+	return false
+}
+
 func valueTypeAnnotation(ctx rule.RuleContext, declaration *ast.Node, recoverJSDoc bool) (annotation *ast.Node, optional bool) {
 	annotation = ast.GetTypeAnnotationNode(declaration)
 	optional = ast.HasQuestionToken(declaration)
 	jsdocAnnotation := utils.IsJSDocSyntaxNode(annotation)
 	recoverJSDoc = recoverJSDoc && (annotation == nil || jsdocAnnotation && containsClosureCallableType(annotation))
 	if annotation != nil && !recoverJSDoc && (declaration.Kind != ast.KindParameter || !jsdocAnnotation) {
+		return annotation, optional
+	}
+	// TypeScript assertions on a variable initializer take precedence over
+	// binding JSDoc `@type` annotations (matching Unicorn's jsdoc-type.js).
+	if declaration.Kind == ast.KindVariableDeclaration && hasExplicitTSAssertion(declaration.AsVariableDeclaration().Initializer) {
+		if jsdocAnnotation {
+			return nil, optional
+		}
 		return annotation, optional
 	}
 	host := declaration
@@ -235,8 +264,17 @@ func CallableReturnTypeAnnotation(ctx rule.RuleContext, declaration *ast.Node) *
 		if result := callableBindingReturnType(annotation); result != nil {
 			return result
 		}
+		if (annotation != nil && !utils.IsJSDocSyntaxNode(annotation)) ||
+			hasExplicitTSAssertion(declaration.AsVariableDeclaration().Initializer) {
+			return nil
+		}
 	} else if annotation != nil {
 		return annotation
+	}
+	allowsReturnTag := ast.IsFunctionLike(declaration)
+	if !allowsReturnTag && ast.IsVariableDeclaration(declaration) {
+		init := ast.SkipOuterExpressions(declaration.AsVariableDeclaration().Initializer, factoryCalleeWrappers)
+		allowsReturnTag = init != nil && ast.IsFunctionLike(init)
 	}
 	for ; host != nil; host = ast.GetNextJSDocCommentLocation(host) {
 		docs, source := callableJSDoc(ctx, host)
@@ -261,7 +299,7 @@ func CallableReturnTypeAnnotation(ctx rule.RuleContext, declaration *ast.Node) *
 					if !param.IsBracketed && param.TypeExpression != nil && ast.IsIdentifier(param.Name()) && param.Name().Text() == declaration.Name().Text() {
 						return callableBindingReturnType(param.TypeExpression.Type())
 					}
-				} else if ast.IsJSDocReturnTag(tag) {
+				} else if allowsReturnTag && ast.IsJSDocReturnTag(tag) {
 					if expr := tag.AsJSDocReturnTag().TypeExpression; expr != nil {
 						return expr.Type()
 					}
@@ -288,6 +326,9 @@ func callableBindingReturnType(node *ast.Node) *ast.Node {
 	}
 	node = ast.SkipTypeParentheses(node)
 	if ast.IsFunctionTypeNode(node) {
+		if len(node.TypeParameters()) != 0 {
+			return nil
+		}
 		return node.Type()
 	}
 	if !utils.IsJSDocSyntaxNode(node) {
@@ -302,7 +343,9 @@ func callableBindingReturnType(node *ast.Node) *ast.Node {
 	}
 	// Any overload may supply the result, so classify these as a union.
 	factory := ast.NewNodeFactory(ast.NodeFactoryHooks{})
-	return factory.NewUnionTypeNode(factory.NewNodeList(returns))
+	union := factory.NewUnionTypeNode(factory.NewNodeList(returns))
+	union.Flags |= ast.NodeFlagsJSDoc
+	return union
 }
 
 func collectJSDocCallableReturns(node *ast.Node, returns *[]*ast.Node, inIntersection bool) bool {
@@ -314,9 +357,11 @@ func collectJSDocCallableReturns(node *ast.Node, returns *[]*ast.Node, inInterse
 	case ast.KindJSDocNonNullableType:
 		return collectJSDocCallableReturns(node.Type(), returns, inIntersection)
 	case ast.KindFunctionType:
-		if result := node.Type(); result != nil {
-			*returns = append(*returns, result)
-			return true
+		if len(node.TypeParameters()) == 0 {
+			if result := node.Type(); result != nil {
+				*returns = append(*returns, result)
+				return true
+			}
 		}
 	case ast.KindUnionType, ast.KindIntersectionType:
 		intersection := node.Kind == ast.KindIntersectionType
@@ -330,7 +375,7 @@ func collectJSDocCallableReturns(node *ast.Node, returns *[]*ast.Node, inInterse
 		start := len(*returns)
 		for _, member := range members {
 			if member.Kind == ast.KindCallSignature {
-				if member.Type() == nil {
+				if member.Type() == nil || len(member.TypeParameters()) != 0 {
 					return false
 				}
 				*returns = append(*returns, member.Type())
@@ -342,6 +387,9 @@ func collectJSDocCallableReturns(node *ast.Node, returns *[]*ast.Node, inInterse
 }
 
 func callableJSDoc(ctx rule.RuleContext, host *ast.Node) ([]*ast.Node, string) {
+	if ctx.SourceFile == nil {
+		return nil, ""
+	}
 	source := ctx.SourceFile.Text()
 	if docs := host.JSDoc(ctx.SourceFile); len(docs) != 0 {
 		return docs, source

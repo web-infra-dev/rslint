@@ -66,6 +66,23 @@ func TestArrayFactoryReturnAnnotationsWithoutChecker(t *testing.T) {
 		{"let-arrow", "let make = (): {length: number} => ({length: 0}); const value = make(); check(value);", "case.ts", true},
 		{"var-alias", "function make(): Set<number> { return new Set(); } var factory = make; const value = factory(); check(value);", "case.ts", true},
 		{"callable-binding", "const make: () => {length: number} = () => ({length: 0}); const value = make(); check(value);", "case.ts", true},
+		{"generic-callable-binding", "const id: <T extends {length: number}>(x: T) => T = x => x; const value = id([1, 2]); check(value);", "case.ts", false},
+		{"declared-generic-callable", "declare const copy: <T extends {length: number}>(x: T) => T; const value = copy([1, 2]); check(value);", "case.ts", false},
+		{"generic-arrow", "const id = <T extends {length: number}>(x: T): T => x; const value = id([1, 2]); check(value);", "case.ts", false},
+		{"generic-function", "function id<T extends {length: number}>(x: T): T { return x; } const value = id([1, 2]); check(value);", "case.ts", false},
+		{"ts-arrow-beats-jsdoc", "/** @returns {{length: number}} */ const get = (): number[] => [1, 2]; const value = get(); check(value);", "case.ts", false},
+		{"ts-fn-expr-beats-jsdoc", "/** @returns {{length: number}} */ const get = function(): number[] { return [1, 2]; }; const value = get(); check(value);", "case.ts", false},
+		{"ts-non-array-arrow-beats-jsdoc", "/** @returns {number[]} */ const get = (): {length: number} => ({length: 1}); const value = get(); check(value);", "case.ts", true},
+		{"ts-any-arrow-beats-jsdoc", "/** @returns {{length: number}} */ const get = (): any => [1, 2]; const value = get(); check(value);", "case.ts", false},
+		{"ts-assertion-beats-jsdoc", "/** @returns {{length: number}} */ const get = (() => [1, 2]) as () => number[]; const value = get(); check(value);", "case.ts", false},
+		{"ts-alias-beats-jsdoc", "function base(): number[] { return [1, 2]; } /** @returns {{length: number}} */ const get = base; const value = get(); check(value);", "case.ts", false},
+		{"jsdoc-type-on-alias", "function load(): any { return {}; } /** @type {() => {length: number}} */ const rows = load; const value = rows(); check(value);", "case.ts", true},
+		{"unannotated-alias-skips-target-jsdoc", "/** @returns {{length: number}} */ function load() { return [1, 2]; } const read = load; const value = read(); check(value);", "case.js", false},
+		{"non-null-callee-skips-jsdoc", "/** @type {() => {length: number}} */ let load = [() => [1, 2]].at(0); const value = load!(); check(value);", "case.ts", false},
+		{"satisfies-callee-skips-jsdoc", "/** @type {() => {length: number}} */ const load = () => [1, 2]; const value = (load satisfies () => unknown)(); check(value);", "case.ts", false},
+		{"ts-as-callable-skips-jsdoc", "function load() { return [1, 2]; } /** @type {() => {length: number}} */ const read = load as () => number[]; const value = read(); check(value);", "case.ts", false},
+		{"ts-angle-assertion-skips-jsdoc", "function load() { return [1, 2]; } /** @type {() => {length: number}} */ const read = <() => number[]>load; const value = read(); check(value);", "case.ts", false},
+		{"ts-as-any-skips-jsdoc", "function load() { return [1, 2]; } /** @type {() => {length: number}} */ const read = load as any; const value = read(); check(value);", "case.ts", false},
 		{"jsdoc-callable", "/** @type {function(): {length: number}} */ const make = () => ({length: 0}); const value = make(); check(value);", "case.js", true},
 		{"jsdoc-callable-multiline", "/**\n * @type {function(number): {\n *   length: number\n * }}\n */ const make = n => ({length: n}); const value = make(0); check(value);", "case.js", true},
 		{"jsdoc-callable-reference", "class Result { length = 0; }\n/** @type {function(): Result} */\nconst make = () => new Result(); const value = make(); check(value);", "case.js", true},
@@ -75,6 +92,9 @@ func TestArrayFactoryReturnAnnotationsWithoutChecker(t *testing.T) {
 		{"jsdoc-callable-malformed", "/** @type {function} */ const make = () => ({}); const value = make(); check(value);", "case.js", false},
 		{"jsdoc-callable-let", "/** @type {() => {length: number}} */ let make = () => ({length: 0}); const value = make(); check(value);", "case.js", true},
 		{"jsdoc-var", "/** @returns {{length: number}} */ var make = () => ({length: 0}); const value = make(); check(value);", "case.js", true},
+		{"jsdoc-template-object", "/** @template T\n * @param {T} item\n * @returns {{length: number, with: (index: number, value: T) => T}}\n */ function makeBox(item) { return {length: 1, with(index, value) { return item; }}; } const box = makeBox(1); check(box);", "case.js", true},
+		{"jsdoc-template-arrow-object", "/** @template T\n * @param {T} item\n * @returns {{length: number, with: (index: number, value: T) => T}}\n */ const makeBox = item => ({length: 1, with(index, value) { return item; }}); const box = makeBox(1); check(box);", "case.js", true},
+		{"jsdoc-template-array", "/** @template T\n * @param {T} item\n * @returns {T[]}\n */ function makeArray(item) { return [item]; } const xs = makeArray(1); check(xs);", "case.js", false},
 		{"reassigned-function", "/** @returns {Set<number>} */ function make() { return new Set(); } make = () => [1]; const value = make(); check(value);", "case.js", false},
 		{"reassigned-let", "let make = (): Set<number> => new Set(); make = () => [1]; const value = make(); check(value);", "case.ts", false},
 		{"reassigned-callable", "/** @type {function(): Set<number>} */ var make = () => new Set(); make = () => [1]; const value = make(); check(value);", "case.js", false},
@@ -796,6 +816,8 @@ func TestIsSameComparisonOperand(t *testing.T) {
 		{"`ab`", `"cd"`, false},
 		{`a.#value`, `a["#value"]`, false},
 		{`a[key]`, `a[other]`, false},
+		{`a[0x2000000000000101]`, `a[+0x2000000000000101]`, true},
+		{`a[0x2000000000000101]`, `a[0x2000000000000000]`, false},
 		{`get()`, `get()`, false},
 	} {
 		t.Run(test.left+"/"+test.right, func(t *testing.T) {
@@ -809,5 +831,83 @@ func TestIsSameComparisonOperand(t *testing.T) {
 	}
 	if IsSameComparisonOperand(nil, nil) {
 		t.Fatal("nil operands must not match")
+	}
+}
+
+func TestShouldSkipKnownNonArrayReceiverWithOptions(t *testing.T) {
+	options := ArrayReceiverOptions{
+		CheckArrayProducers:    true,
+		CheckInterfaceHeritage: true,
+		ReadJSDoc:              true,
+	}
+	for _, test := range []struct {
+		name, code, file string
+		wantSkip         bool
+	}{
+		{"jsdoc-set", "/** @param {Set<number>} x */ function f(x) { check(x); }", "file.js", true},
+		{"jsdoc-array", "/** @param {number[]} x */ function f(x) { check(x); }", "file.js", false},
+		{"jsdoc-cast-literal", "check(/** @type {Set<number>} */ ('abc'));", "file.js", false},
+		{"object-freeze-const-object", "const obj = {}; check(Object.freeze(obj));", "file.js", true},
+		{"object-seal-const-object", "const obj = {}; check(Object.seal(obj));", "file.js", true},
+		{"object-freeze-proxy", "const xs = Object.freeze(new Proxy([1, 2], {})); check(xs);", "file.js", false},
+		{"object-prevent-extensions-const-array", "const arr = [1]; check(Object.preventExtensions(arr));", "file.js", false},
+		{"shadowed-object-freeze", "const Object = { freeze: x => [1] }; const obj = {}; check(Object.freeze(obj));", "file.js", false},
+		{"interface-array-heritage", "interface CustomArray extends Array<number> {} function f(x: CustomArray) { check(x); }", "file.ts", false},
+		{"interface-non-array", "interface Box { with(): void } function f(x: Box) { check(x); }", "file.ts", true},
+		{"generic-callable-array", "declare const copy: <T extends { length: number }>(x: T) => T; check(copy([1, 2]));", "file.ts", false},
+		{"generic-callable-non-array", "declare const copy: <T extends { length: number }>(x: T) => T; check(copy({ length: 1 }));", "file.ts", true},
+		{"jsdoc-overloaded-callable-ts", "/** @type {(() => { length: number }) | (() => string)} */ const make = () => ''; check(make());", "file.ts", true},
+		{"ts-arrow-beats-jsdoc", "/** @returns {{ length: number }} */ const get = (): number[] => [1, 2]; check(get());", "file.ts", false},
+		{"ts-fn-expr-beats-jsdoc", "/** @returns {{ length: number }} */ const get = function (): number[] { return [1, 2]; }; check(get());", "file.ts", false},
+		{"ts-non-array-arrow-beats-jsdoc", "/** @returns {number[]} */ const get = (): { length: number } => ({ length: 1 }); check(get());", "file.ts", true},
+		{"ts-alias-beats-jsdoc", "function base(): number[] { return [1, 2]; } /** @returns {{ length: number }} */ const get = base; check(get());", "file.ts", false},
+		{"jsdoc-type-on-alias-any", "function load(): any { return {}; } /** @type {() => { length: number }} */ const rows = load; check(rows());", "file.ts", true},
+		{"param-default-ts-return", "/** @param {() => { length: number }} get */ function f(get = (): number[] => [1, 2]) { check(get()); }", "file.ts", false},
+		{"param-default-ts-assertion", "/** @param {() => { length: number }} get */ function f(get = (() => [1, 2]) as () => number[]) { check(get()); }", "file.ts", false},
+		{"param-default-unannotated", "/** @param {() => { length: number }} get */ function f(get = () => [1, 2]) { check(get()); }", "file.ts", true},
+		{"param-default-generic-unannotated-return", "/** @param {(source: any) => { filter: Function }} get */ function f(get = <T extends { rows: any }>(x: T) => x.rows) { check(get({ rows: [] })); }", "file.ts", true},
+		{"unannotated-alias-skips-target-jsdoc-ts", "/** @returns {{ length: number, with: Function }} */ function load() { return [1, 2]; } const read = load; check(read());", "file.ts", false},
+		{"unannotated-alias-skips-target-jsdoc-js", "/** @returns {{ length: number, with: Function }} */ function load() { return [1, 2]; } const read = load; check(read());", "file.js", false},
+		{"non-null-callee-skips-jsdoc", "/** @type {() => { length: number, with: Function }} */ let load = [() => [1, 2]].at(0); check(load!());", "file.ts", false},
+		{"satisfies-callee-skips-jsdoc", "/** @type {() => { length: number, with: Function }} */ const load = () => [1, 2]; check((load satisfies () => unknown)());", "file.ts", false},
+		{"optional-call-skips-jsdoc", "/** @type {() => { length: number, with: Function }} */ let load = [() => [1, 2]].at(0); check(load?.());", "file.ts", false},
+		{"ts-as-callable-skips-jsdoc", "function load() { return [1, 2]; } /** @type {() => { length: number, with: Function }} */ const read = load as () => number[]; check(read());", "file.ts", false},
+		{"ts-angle-assertion-skips-jsdoc", "function load() { return [1, 2]; } /** @type {() => { length: number, with: Function }} */ const read = <() => number[]>load; check(read());", "file.ts", false},
+		{"ts-as-any-skips-jsdoc", "function load() { return [1, 2]; } /** @type {() => { length: number, with: Function }} */ const read = load as any; check(read());", "file.ts", false},
+		{"ts-as-value-skips-jsdoc", "/** @type {{ length: number, with: Function }} */ const xs = [1, 2] as number[]; check(xs);", "file.ts", false},
+		{"jsdoc-template-object", "/** @template T\n * @param {T} item\n * @returns {{ length: number, with: (index: number, value: T) => T }}\n */ function makeBox(item) { return { length: 1, with(index, value) { return index < 0 ? item : value; } }; } check(makeBox(1));", "file.js", true},
+		{"jsdoc-template-arrow-object", "/** @template T\n * @param {T} item\n * @returns {{ length: number, with: (index: number, value: T) => T }}\n */ const makeBox = item => ({ length: 1, with(index, value) { return index < 0 ? item : value; } }); check(makeBox(1));", "file.js", true},
+		{"jsdoc-template-array", "/** @template T\n * @param {T} item\n * @returns {T[]}\n */ function makeArray(item) { return [item]; } check(makeArray(1));", "file.js", false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			testRule := rule.Rule{
+				Name: "test/skip-known-non-array-options",
+				Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
+					return rule.RuleListeners{
+						ast.KindCallExpression: func(node *ast.Node) {
+							if !ast.IsIdentifier(node.Expression()) || node.Expression().Text() != "check" || len(node.Arguments()) != 1 {
+								return
+							}
+							if got := ShouldSkipKnownNonArrayReceiverWithOptions(ctx, node.Arguments()[0], options); got != test.wantSkip {
+								ctx.ReportNode(node, rule.RuleMessage{Id: "mismatch", Description: "receiver skip mismatch"})
+							}
+						},
+					}
+				},
+			}
+			rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &testRule,
+				[]rule_tester.ValidTestCase{{Code: test.code, FileName: test.file}}, nil)
+		})
+	}
+
+	// Nil receiver and nil SourceFile must not panic.
+	if ShouldSkipKnownNonArrayReceiverWithOptions(rule.RuleContext{}, nil, options) {
+		t.Fatal("nil receiver should not be skipped")
+	}
+	source := parseTestJavaScript("((() => {})()).with(-1, 0);")
+	call := source.Statements.Nodes[0].AsExpressionStatement().Expression.AsCallExpression()
+	receiver := call.Expression.AsPropertyAccessExpression().Expression
+	if ShouldSkipKnownNonArrayReceiverWithOptions(rule.RuleContext{}, receiver, options) {
+		t.Fatal("IIFE receiver with nil SourceFile should not be skipped")
 	}
 }

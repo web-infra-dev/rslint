@@ -971,3 +971,42 @@ func TestStaticEvaluatorClassEvaluationOrder(t *testing.T) {
 		})
 	}
 }
+
+func TestEvalControlFlowArrayValueDeepAliasDAG(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		init      string
+		wantArray bool
+		wantKnown bool
+	}{
+		{name: "array", init: "[]", wantArray: true, wantKnown: true},
+		{name: "object", init: "{}", wantArray: false, wantKnown: true},
+		{name: "falsy-number", init: "0", wantArray: false, wantKnown: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var sb strings.Builder
+			sb.WriteString("const a0 = " + tc.init + ";\n")
+			for i := 1; i <= 30; i++ {
+				prev := strconv.Itoa(i - 1)
+				sb.WriteString("const a" + strconv.Itoa(i) + " = a" + prev + " || a" + prev + ";\n")
+			}
+			sb.WriteString("Object.freeze(a30);\n")
+			source := parser.ParseSourceFile(ast.SourceFileParseOptions{
+				FileName: "/dag.js",
+				PathKey:  "/dag.js",
+			}, sb.String(), core.ScriptKindJS)
+			binder.BindSourceFile(source)
+			resolver := &staticEvaluatorTestResolver{resolver: binder.NameResolver{Globals: source.Locals}}
+			evaluator := NewStaticStringEvaluatorWithReferenceResolver(nil, source, resolver)
+			arg := source.Statements.Nodes[len(source.Statements.Nodes)-1].AsExpressionStatement().Expression
+
+			isArray, known := evaluator.EvalControlFlowArrayValue(arg)
+			if isArray != tc.wantArray || known != tc.wantKnown {
+				t.Fatalf("EvalControlFlowArrayValue = (%v, %v), want (%v, %v)", isArray, known, tc.wantArray, tc.wantKnown)
+			}
+			if evaluator.HasPotentiallyMutableMemberAccess(arg) {
+				t.Fatal("HasPotentiallyMutableMemberAccess = true, want false")
+			}
+		})
+	}
+}

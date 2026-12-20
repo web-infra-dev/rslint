@@ -153,6 +153,7 @@ type arrayReceiverWalkState struct {
 	useTypeInformation bool
 	visiting           map[*ast.Symbol]bool
 	memo               map[*ast.Symbol]arrayClass
+	hitCycle           bool
 	depth              int
 	steps              int
 }
@@ -226,11 +227,16 @@ func classifyArrayReceiverInner(
 	}
 	if node.Kind == ast.KindAsExpression || node.Kind == ast.KindTypeAssertionExpression {
 		if state.useTypeInformation || state.options.ReadJSDoc && utils.IsJSDocTypeCastWrapper(node) {
-			if class := ClassifyTypeAnnotation(ctx, node.Type(), arrayTypeOptions(targetNames, nonTargetNames, state.options)); class != arrayClassUnknown {
+			typeNode := node.Type()
+			if class := ClassifyTypeAnnotation(ctx, typeNode, arrayTypeOptions(targetNames, nonTargetNames, state.options)); class != arrayClassUnknown {
 				return class
 			}
+			if isAnyOrUnknownTypeAnnotation(typeNode) {
+				return classifyArrayReceiverInner(ctx, node.Expression(), targetNames, nonTargetNames, state)
+			}
+		} else {
+			return classifyArrayReceiverInner(ctx, node.Expression(), targetNames, nonTargetNames, state)
 		}
-		return classifyArrayReceiverInner(ctx, node.Expression(), targetNames, nonTargetNames, state)
 	}
 	if node.Kind == ast.KindNonNullExpression {
 		return classifyArrayReceiverInner(ctx, node.Expression(), targetNames, nonTargetNames, state)
@@ -241,7 +247,7 @@ func classifyArrayReceiverInner(
 			return class
 		}
 	}
-	if ast.IsCallExpression(node) && (state.options.ReadJSDoc || (state.useTypeInformation && ctx.TypeChecker == nil)) {
+	if ast.IsCallExpression(node) && !ast.IsOptionalChain(node) && (state.options.ReadJSDoc || (state.useTypeInformation && ctx.TypeChecker == nil)) {
 		if class := classifyArrayFactoryReturn(ctx, node.Expression(), targetNames, nonTargetNames, state); class != arrayClassUnknown {
 			return class
 		}
@@ -349,7 +355,7 @@ func classifyArrayReceiverInner(
 	}
 
 	if state.useTypeInformation && ctx.TypeChecker != nil {
-		t := utils.GetConstrainedTypeAtLocation(ctx.TypeChecker, node)
+		t := ctx.TypeChecker.GetTypeAtLocation(node)
 		if class := classifyArrayType(ctx, t, targetNames, state.options); class != arrayClassUnknown {
 			return class
 		}
@@ -363,9 +369,11 @@ func classifyArrayReceiverInner(
 
 func arrayReceiverStaticEvaluator(ctx rule.RuleContext) *staticeval.StaticStringEvaluator {
 	return rule.CachedByFile(ctx, arrayReceiverStaticEvaluatorFileCacheKey{}, func() *staticeval.StaticStringEvaluator {
-		return staticeval.NewStaticStringEvaluatorWithReferenceResolver(
+		evaluator := staticeval.NewStaticStringEvaluatorWithReferenceResolver(
 			ctx.TypeChecker, ctx.SourceFile, ctx.Refs,
 		)
+		evaluator.GlobalAccess = ctx.Globals.Access
+		return evaluator
 	})
 }
 
@@ -384,6 +392,12 @@ func classifySourceOnlyStaticCall(
 		return arrayClassUnknown
 	}
 	evaluator := arrayReceiverStaticEvaluator(ctx)
+	if isArray, known := evaluator.EvalControlFlowArrayValue(node); known {
+		if isArray {
+			return arrayClassTarget
+		}
+		return arrayClassNonTarget
+	}
 	bounded := isBoundedSourceStaticExpression(ctx, node)
 	root, method, builtin := staticBuiltinCall(ctx, call.Expression)
 	if !bounded && !builtin {
@@ -594,20 +608,25 @@ func classifyArrayIdentifier(
 		return arrayClassUnknown
 	}
 	if state.visiting[symbol] {
+		state.hitCycle = true
 		return arrayClassUnknown
 	}
 	declaration := symbol.Declarations()[0]
 	if declaration == nil {
 		return arrayClassUnknown
 	}
-	if !state.useTypeInformation && ast.IsVariableDeclaration(declaration) {
-		// Const initializer proofs are independent of where the binding is read.
-		// Receiver policies and target types can produce different proofs.
+	if ast.IsVariableDeclaration(declaration) {
 		if state.memo == nil {
-			key := sourceOnlyArrayReceiverCacheKey{targetNames, nonTargetNames, state.options}
-			state.memo = rule.CachedByFile(ctx, key, func() map[*ast.Symbol]arrayClass {
-				return map[*ast.Symbol]arrayClass{}
-			})
+			if !state.useTypeInformation {
+				// Const initializer proofs are independent of where the binding is read.
+				// Receiver policies and target types can produce different proofs.
+				key := sourceOnlyArrayReceiverCacheKey{targetNames, nonTargetNames, state.options}
+				state.memo = rule.CachedByFile(ctx, key, func() map[*ast.Symbol]arrayClass {
+					return map[*ast.Symbol]arrayClass{}
+				})
+			} else {
+				state.memo = map[*ast.Symbol]arrayClass{}
+			}
 		}
 		if class, ok := state.memo[symbol]; ok {
 			return class
@@ -652,9 +671,13 @@ func classifyArrayIdentifier(
 		!ast.IsIdentifier(variable.Name()) || variable.Initializer == nil {
 		return arrayClassUnknown
 	}
+	previousCycle := state.hitCycle
+	state.hitCycle = false
 	class := classifyArrayReceiverInner(ctx, variable.Initializer, targetNames, nonTargetNames, state)
+	cycled := state.hitCycle
+	state.hitCycle = previousCycle || cycled
 	// A cycle or a walk limit can make this query inconclusive.
-	if state.memo != nil && class != arrayClassUnknown {
+	if state.memo != nil && !cycled && (state.useTypeInformation || class != arrayClassUnknown) {
 		state.memo[symbol] = class
 	}
 	return class
@@ -679,13 +702,40 @@ func arrayBindingTypeAnnotation(declaration *ast.Node) *ast.Node {
 	}
 }
 
-// A local factory's explicit return annotation is useful even when source-only
-// linting has no checker. Resolve bindings through the existing per-file index.
+const factoryCalleeWrappers = ast.OEKParentheses | ast.OEKNonNullAssertions | ast.OEKSatisfies
+
+func isAnyOrUnknownTypeAnnotation(node *ast.Node) bool {
+	if node == nil {
+		return false
+	}
+	node = ast.SkipTypeParentheses(node)
+	return node != nil && (node.Kind == ast.KindAnyKeyword || node.Kind == ast.KindUnknownKeyword || node.Kind == ast.KindJSDocAllType)
+}
+
+const allTSExpressionWrappers = ast.OEKParentheses | ast.OEKAssertions | ast.OEKSatisfies | ast.OEKNonNullAssertions | ast.OEKExpressionsWithTypeArguments
+
+// A local factory's explicit return annotation is useful when source-only
+// linting has no checker, or for JSDoc annotations that TypeScript ignores in
+// `.ts` files. Explicit TypeScript annotations on a binding, a directly
+// assigned function, or a parameter default take precedence over JSDoc, and
+// defer to the TypeChecker when one is active so generics, overloads, and
+// assertions resolve at the call site.
 func classifyArrayFactoryReturn(ctx rule.RuleContext, callee *ast.Node, targetNames, nonTargetNames *utils.Set[string], state *arrayReceiverWalkState) arrayClass {
-	callee = utils.SkipAssertionsAndParens(callee)
+	// At the call site, strip parentheses only and require a bare identifier
+	// (matching Unicorn's getTypeFromFunctionCall): wrappers like `load!()`,
+	// `(load satisfies T)()`, or IIFEs must not consult JSDoc here.
+	callee = ast.SkipParentheses(callee)
+	if callee == nil || !ast.IsIdentifier(callee) {
+		return arrayClassUnknown
+	}
+	return classifyArrayFactoryReturnInner(ctx, callee, targetNames, nonTargetNames, state, true)
+}
+
+func classifyArrayFactoryReturnInner(ctx rule.RuleContext, callee *ast.Node, targetNames, nonTargetNames *utils.Set[string], state *arrayReceiverWalkState, allowJSDoc bool) arrayClass {
 	if callee == nil {
 		return arrayClassUnknown
 	}
+	jsDocOnly := state.useTypeInformation && ctx.TypeChecker != nil
 	if ast.IsIdentifier(callee) {
 		if ctx.Refs == nil {
 			return arrayClassUnknown
@@ -699,13 +749,51 @@ func classifyArrayFactoryReturn(ctx rule.RuleContext, callee *ast.Node, targetNa
 		declaration := symbol.Declarations()[0]
 		if ast.IsVariableDeclaration(declaration) {
 			initializer, ok := arrayReceiverStaticEvaluator(ctx).ResolveIdentifierInitializer(callee)
-			if !ok || state.options.ReadJSDoc && hasContextDependentFactoryReturn(utils.SkipAssertionsAndParens(initializer)) {
+			if !ok && (declaration.AsVariableDeclaration().Initializer != nil || slices.ContainsFunc(ctx.Refs.References(symbol), utils.IsWriteReference)) {
 				return arrayClassUnknown
 			}
-			if class := ClassifyTypeAnnotation(ctx, CallableReturnTypeAnnotation(ctx, declaration), arrayTypeOptions(targetNames, nonTargetNames, state.options)); class != arrayClassUnknown {
-				return class
+			if hasExplicitTSType(declaration) {
+				if jsDocOnly {
+					return arrayClassUnknown
+				}
+				return ClassifyTypeAnnotation(ctx, callableBindingReturnType(declaration.Type()), arrayTypeOptions(targetNames, nonTargetNames, state.options))
 			}
-			return classifyArrayFactoryReturn(ctx, initializer, targetNames, nonTargetNames, state)
+			var directInit *ast.Node
+			if ok {
+				unwrapped := ast.SkipOuterExpressions(initializer, allTSExpressionWrappers)
+				if state.options.ReadJSDoc && unwrapped != nil && ast.IsFunctionLike(unwrapped) && isAsyncOrGenerator(unwrapped) {
+					return arrayClassUnknown
+				}
+				directInit = ast.SkipOuterExpressions(initializer, factoryCalleeWrappers)
+				if directInit != nil && ast.IsFunctionLike(directInit) {
+					if len(utils.ESTreeTypeParameters(directInit)) != 0 {
+						return arrayClassUnknown
+					}
+					if hasExplicitTSType(directInit) {
+						return classifyArrayFactoryReturnInner(ctx, directInit, targetNames, nonTargetNames, state, allowJSDoc)
+					}
+				}
+			}
+			if allowJSDoc {
+				if returnAnnotation := CallableReturnTypeAnnotation(ctx, declaration); returnAnnotation != nil {
+					if jsDocOnly && !utils.IsJSDocSyntaxNode(returnAnnotation) {
+						return arrayClassUnknown
+					}
+					return ClassifyTypeAnnotation(ctx, returnAnnotation, arrayTypeOptions(targetNames, nonTargetNames, state.options))
+				}
+			}
+			if declaration.Type() != nil || !ok || directInit == nil {
+				return arrayClassUnknown
+			}
+			// Only a directly assigned function literal inherits JSDoc traversal;
+			// following an identifier alias preserves explicit TS types only.
+			if ast.IsFunctionLike(directInit) {
+				return classifyArrayFactoryReturnInner(ctx, directInit, targetNames, nonTargetNames, state, allowJSDoc)
+			}
+			if ast.IsIdentifier(directInit) {
+				return classifyArrayFactoryReturnInner(ctx, directInit, targetNames, nonTargetNames, state, false)
+			}
+			return arrayClassUnknown
 		}
 		if slices.ContainsFunc(ctx.Refs.References(symbol), utils.IsWriteReference) {
 			return arrayClassUnknown
@@ -713,18 +801,49 @@ func classifyArrayFactoryReturn(ctx rule.RuleContext, callee *ast.Node, targetNa
 		callee = declaration
 	}
 	if ast.IsFunctionLike(callee) || state.options.ReadJSDoc && ast.IsParameterDeclaration(callee) {
-		if state.options.ReadJSDoc && hasContextDependentFactoryReturn(callee) {
+		if hasContextDependentFactoryReturn(callee, state.options.ReadJSDoc) {
 			return arrayClassUnknown
 		}
-		return ClassifyTypeAnnotation(ctx, CallableReturnTypeAnnotation(ctx, callee), arrayTypeOptions(targetNames, nonTargetNames, state.options))
+		if hasExplicitTSType(callee) {
+			if jsDocOnly {
+				return arrayClassUnknown
+			}
+			returnAnnotation := callee.Type()
+			if ast.IsParameterDeclaration(callee) {
+				if ast.HasQuestionToken(callee) {
+					return arrayClassUnknown
+				}
+				returnAnnotation = callableBindingReturnType(returnAnnotation)
+			}
+			return ClassifyTypeAnnotation(ctx, returnAnnotation, arrayTypeOptions(targetNames, nonTargetNames, state.options))
+		}
+		if !allowJSDoc {
+			return arrayClassUnknown
+		}
+		if ast.IsParameterDeclaration(callee) {
+			if defaultInit := callee.Initializer(); defaultInit != nil {
+				defaultValue := ast.SkipOuterExpressions(defaultInit, allTSExpressionWrappers)
+				if (defaultValue != nil && ast.IsFunctionLike(defaultValue) && (isAsyncOrGenerator(defaultValue) || hasExplicitTSType(defaultValue))) ||
+					hasExplicitTSAssertion(defaultInit) {
+					return arrayClassUnknown
+				}
+			}
+		}
+		returnAnnotation := CallableReturnTypeAnnotation(ctx, callee)
+		if jsDocOnly && !utils.IsJSDocSyntaxNode(returnAnnotation) {
+			return arrayClassUnknown
+		}
+		return ClassifyTypeAnnotation(ctx, returnAnnotation, arrayTypeOptions(targetNames, nonTargetNames, state.options))
 	}
 	return arrayClassUnknown
 }
 
-// Syntax alone cannot use a return annotation to classify the result of an
-// async, generator, or generic function call.
-func hasContextDependentFactoryReturn(node *ast.Node) bool {
-	return node != nil && ast.IsFunctionLike(node) && (isAsyncOrGenerator(node) || len(node.TypeParameters()) != 0)
+// Syntax alone cannot instantiate generic type parameters, and JSDoc return
+// annotations on async or generator functions do not reliably reflect the call
+// result type.
+func hasContextDependentFactoryReturn(node *ast.Node, checkAsyncOrGenerator bool) bool {
+	return node != nil && ast.IsFunctionLike(node) &&
+		(len(utils.ESTreeTypeParameters(node)) != 0 || checkAsyncOrGenerator && isAsyncOrGenerator(node))
 }
 
 func isSyntacticArrayNode(node *ast.Node) bool {

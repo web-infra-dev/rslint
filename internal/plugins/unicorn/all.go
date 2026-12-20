@@ -34,6 +34,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/no_boolean_sort_comparator"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/no_canvas_to_image"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/no_chained_comparison"
+	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/no_confusing_array_with"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/no_console_spaces"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/no_constant_zero_expression"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/no_document_cookie"
@@ -193,6 +194,7 @@ func GetAllRules() []rule.Rule {
 		no_boolean_sort_comparator.NoBooleanSortComparatorRule,
 		no_canvas_to_image.NoCanvasToImageRule,
 		no_chained_comparison.NoChainedComparisonRule,
+		no_confusing_array_with.NoConfusingArrayWithRule,
 		no_console_spaces.NoConsoleSpacesRule,
 		no_constant_zero_expression.NoConstantZeroExpressionRule,
 		no_document_cookie.NoDocumentCookieRule,

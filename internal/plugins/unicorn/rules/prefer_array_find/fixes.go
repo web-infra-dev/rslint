@@ -520,15 +520,11 @@ func isReplacementPredicateIncompatible(
 	replacementMethod string,
 ) bool {
 	chk := ctx.TypeChecker
-	if chk == nil || ast.IsInJSFile(filterCall.Object) {
-		return false
+	if chk == nil {
+		return !ast.IsInJSFile(filterCall.Object) && hasUnverifiedTSAssertion(ctx, filterCall.Object, false, nil)
 	}
 	args := filterCall.Call.Arguments()
 	if len(args) == 0 {
-		return false
-	}
-	cbType := chk.GetTypeAtLocation(args[0])
-	if cbType == nil || utils.IsTypeAnyType(cbType) || utils.IsTypeUnknownType(cbType) || utils.IsIntrinsicErrorType(cbType) {
 		return false
 	}
 	// Keep type parameters intact initially so `this`-typed callback
@@ -538,12 +534,28 @@ func isReplacementPredicateIncompatible(
 		return false
 	}
 	receiverType := chk.GetNonNullableType(objType)
-	if receiverType == nil || utils.IsTypeAnyType(receiverType) || utils.IsTypeUnknownType(receiverType) || utils.IsIntrinsicErrorType(receiverType) {
+	if receiverType == nil || utils.IsTypeUnknownType(receiverType) || utils.IsIntrinsicErrorType(receiverType) {
 		return false
 	}
+	if utils.IsTypeAnyType(receiverType) {
+		// TypeScript already evaluated the receiver (including generics,
+		// defaults, overloads, named aliases, and indexed accesses) to `any`.
+		// Withhold autofix when an explicit TS assertion caused that erasure.
+		return !ast.IsInJSFile(filterCall.Object) && hasUnverifiedTSAssertion(ctx, filterCall.Object, false, nil)
+	}
 
+	// Always reject missing/optional/non-callable replacement methods (even in
+	// JavaScript files with a checker), while keeping TypeScript-only callback
+	// assignability checks scoped to TypeScript files.
+	var cbType *checker.Type
+	if !ast.IsInJSFile(filterCall.Object) {
+		candidate := chk.GetTypeAtLocation(args[0])
+		if candidate != nil && !utils.IsTypeAnyType(candidate) && !utils.IsTypeUnknownType(candidate) && !utils.IsIntrinsicErrorType(candidate) {
+			cbType = candidate
+		}
+	}
 	var secondArgType *checker.Type
-	if len(args) > 1 {
+	if cbType != nil && len(args) > 1 {
 		secondArgType = chk.GetTypeAtLocation(args[1])
 	}
 	argCount := len(args)
@@ -584,13 +596,14 @@ func isReplacementPartIncompatible(
 	prop := chk.GetPropertyOfType(part, replacementMethod)
 	if prop == nil {
 		// Only flag a missing replacement method if this part actually exposes a
-		// callable `filter` method (catches `Rows | number[]` and pre-ES2023 `lib`).
+		// potentially callable `filter` method (catches `Rows | number[]`,
+		// `{ filter: Function }`, `{ filter: any }`, and pre-ES2023 `lib`).
 		filterProp := chk.GetPropertyOfType(part, "filter")
 		if filterProp == nil {
 			return false
 		}
 		filterType := chk.GetTypeOfSymbolAtLocation(filterProp, callNode)
-		return len(utils.GetCallSignatures(chk, filterType)) > 0
+		return isPotentiallyCallableType(chk, filterType, nil)
 	}
 	if prop.Flags()&ast.SymbolFlagsOptional != 0 {
 		return true
@@ -608,7 +621,142 @@ func isReplacementPartIncompatible(
 	if len(sigs) == 0 {
 		return true
 	}
+	if cbType == nil {
+		return false
+	}
 	return !isCallbackCompatibleWithOverloads(chk, callNode, cbType, secondArgType, sigs, argCount, typeArgCount)
+}
+
+// isPotentiallyCallableType reports whether t can be invoked as a function,
+// including concrete call signatures, `any`, and the global `Function` type
+// (which exposes zero call signatures in TypeScript's lib declarations).
+func isPotentiallyCallableType(chk *checker.Checker, t *checker.Type, visited map[*checker.Type]bool) bool {
+	if t == nil {
+		return false
+	}
+	for _, member := range utils.UnionTypeParts(t) {
+		if member == nil {
+			continue
+		}
+		if utils.IsTypeAnyType(member) || len(utils.GetCallSignatures(chk, member)) > 0 {
+			return true
+		}
+		if visited[member] {
+			continue
+		}
+		if visited == nil {
+			visited = make(map[*checker.Type]bool)
+		}
+		visited[member] = true
+		if utils.IsIntersectionType(member) {
+			for _, sub := range member.Types() {
+				if isPotentiallyCallableType(chk, sub, visited) {
+					return true
+				}
+			}
+			continue
+		}
+		if sym := checker.Type_symbol(member); sym != nil && sym.Name() == "Function" {
+			return true
+		}
+		if constraint := checker.Checker_getBaseConstraintOfType(chk, member); constraint != nil && constraint != member {
+			if isPotentiallyCallableType(chk, constraint, visited) {
+				return true
+			}
+		}
+		if utils.IsObjectType(member) {
+			for _, base := range checker.Checker_getBaseTypes(chk, member) {
+				if isPotentiallyCallableType(chk, base, visited) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+type assertedReceiverVisitKey struct {
+	symbol   *ast.Symbol
+	asCallee bool
+}
+
+// hasUnverifiedTSAssertion reports whether expr (or its call callee / local
+// binding initializer chain) passes through an explicit TypeScript assertion
+// (`as T` / `<T>`) whose runtime `.find()` / `.findLast()` support cannot be
+// verified:
+//   - With a TypeChecker, callers invoke this only after the checker resolved
+//     the receiver to `any`, so any explicit TS assertion means the assertion
+//     erased the receiver's capabilities.
+//   - Without a TypeChecker (source-only TS), value assertions are trusted only
+//     when unicornutil.IsIndexedCollection proves an indexed collection, and
+//     callable assertions downgrade to a suggestion rather than syntactically
+//     instantiating arbitrary TypeScript callable types.
+func hasUnverifiedTSAssertion(
+	ctx rule.RuleContext,
+	expr *ast.Node,
+	asCallee bool,
+	visited map[assertedReceiverVisitKey]bool,
+) bool {
+	for expr != nil {
+		switch expr.Kind {
+		case ast.KindParenthesizedExpression, ast.KindNonNullExpression, ast.KindSatisfiesExpression, ast.KindExpressionWithTypeArguments:
+			expr = expr.Expression()
+		case ast.KindAsExpression, ast.KindTypeAssertionExpression:
+			typeNode := expr.Type()
+			if typeNode == nil || utils.IsJSDocSyntaxNode(typeNode) {
+				return false
+			}
+			if ctx.TypeChecker != nil || asCallee {
+				return true
+			}
+			return !unicornutil.IsIndexedCollection(ctx, expr)
+		case ast.KindCallExpression:
+			if asCallee {
+				return false
+			}
+			return hasUnverifiedTSAssertion(ctx, expr.Expression(), true, visited)
+		case ast.KindConditionalExpression:
+			cond := expr.AsConditionalExpression()
+			return hasUnverifiedTSAssertion(ctx, cond.WhenTrue, asCallee, visited) ||
+				hasUnverifiedTSAssertion(ctx, cond.WhenFalse, asCallee, visited)
+		case ast.KindBinaryExpression:
+			bin := expr.AsBinaryExpression()
+			switch bin.OperatorToken.Kind {
+			case ast.KindCommaToken, ast.KindEqualsToken:
+				expr = bin.Right
+			case ast.KindAmpersandAmpersandToken, ast.KindBarBarToken, ast.KindQuestionQuestionToken:
+				return hasUnverifiedTSAssertion(ctx, bin.Left, asCallee, visited) ||
+					hasUnverifiedTSAssertion(ctx, bin.Right, asCallee, visited)
+			default:
+				return false
+			}
+		case ast.KindIdentifier:
+			if ctx.Refs == nil {
+				return false
+			}
+			symbol := ctx.Refs.ResolveInFile(expr)
+			key := assertedReceiverVisitKey{symbol: symbol, asCallee: asCallee}
+			if symbol == nil || len(symbol.Declarations()) != 1 || visited[key] {
+				return false
+			}
+			decl := symbol.Declarations()[0]
+			if decl == nil || (!ast.IsVariableDeclaration(decl) && !ast.IsParameterDeclaration(decl)) {
+				return false
+			}
+			init := decl.Initializer()
+			if init == nil {
+				return false
+			}
+			if visited == nil {
+				visited = make(map[assertedReceiverVisitKey]bool)
+			}
+			visited[key] = true
+			return hasUnverifiedTSAssertion(ctx, init, asCallee, visited)
+		default:
+			return false
+		}
+	}
+	return false
 }
 
 func isCallbackCompatibleWithOverloads(
