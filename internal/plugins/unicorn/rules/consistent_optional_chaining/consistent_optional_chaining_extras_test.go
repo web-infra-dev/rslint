@@ -41,6 +41,7 @@ func TestConsistentOptionalChainingExtras(t *testing.T) {
 
 		// Distinct bases or distinct dynamic/private keys.
 		{FileName: "case.js", Code: `foo[a]?.bar || foo[b].baz;`},
+		{FileName: "case.js", Code: `foo['a']?.x || foo['b'].y;`},
 		{FileName: "case.js", Code: `foo.a?.bar || foo.b.baz;`},
 		{FileName: "case.js", Code: `foo?.bar && foo?.baz.qux;`},
 		{FileName: "case.js", Code: `foo.bar && foo?.bar?.baz;`},
@@ -130,6 +131,54 @@ func TestConsistentOptionalChainingExtras(t *testing.T) {
 				}},
 			}},
 		},
+		{
+			FileName: "case.js",
+			Code:     `foo?.bar?.baz && foo?.bar?.qux;`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: messageIDRemoveOptional,
+				Message:   removeOptionalDescription,
+				Line:      1,
+				Column:    18,
+				EndLine:   1,
+				EndColumn: 31,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: messageIDSuggestRemoveOptional,
+					Output:    `foo?.bar?.baz && foo?.bar.qux;`,
+				}},
+			}},
+		},
+		{
+			FileName: "case.js",
+			Code:     `foo?.bar?.baz || foo?.bar.qux;`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: messageIDUseOptional,
+				Message:   useOptionalDescription,
+				Line:      1,
+				Column:    18,
+				EndLine:   1,
+				EndColumn: 30,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: messageIDSuggestUseOptional,
+					Output:    `foo?.bar?.baz || foo?.bar?.qux;`,
+				}},
+			}},
+		},
+		{
+			FileName: "case.js",
+			Code:     `foo?.bar?.[baz] && foo?.bar?.[qux];`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: messageIDRemoveOptional,
+				Message:   removeOptionalDescription,
+				Line:      1,
+				Column:    20,
+				EndLine:   1,
+				EndColumn: 35,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: messageIDSuggestRemoveOptional,
+					Output:    `foo?.bar?.[baz] && foo?.bar[qux];`,
+				}},
+			}},
+		},
 
 		// Mixed dot and computed access on left vs right.
 		{
@@ -211,6 +260,54 @@ func TestConsistentOptionalChainingExtras(t *testing.T) {
 				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
 					MessageId: messageIDSuggestUseOptional,
 					Output:    `foo[0x10]?.a || foo[16]?.b;`,
+				}},
+			}},
+		},
+		{
+			FileName: "case.js",
+			Code:     `foo[null]?.a || foo['null'].b;`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: messageIDUseOptional,
+				Message:   useOptionalDescription,
+				Line:      1,
+				Column:    17,
+				EndLine:   1,
+				EndColumn: 30,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: messageIDSuggestUseOptional,
+					Output:    `foo[null]?.a || foo['null']?.b;`,
+				}},
+			}},
+		},
+		{
+			FileName: "case.js",
+			Code:     `foo[1n]?.a || foo['1'].b;`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: messageIDUseOptional,
+				Message:   useOptionalDescription,
+				Line:      1,
+				Column:    15,
+				EndLine:   1,
+				EndColumn: 25,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: messageIDSuggestUseOptional,
+					Output:    `foo[1n]?.a || foo['1']?.b;`,
+				}},
+			}},
+		},
+		{
+			FileName: "case.js",
+			Code:     `foo[a?.b]?.c || foo[a.b].d;`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: messageIDUseOptional,
+				Message:   useOptionalDescription,
+				Line:      1,
+				Column:    17,
+				EndLine:   1,
+				EndColumn: 27,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: messageIDSuggestUseOptional,
+					Output:    `foo[a?.b]?.c || foo[a.b]?.d;`,
 				}},
 			}},
 		},
@@ -392,6 +489,124 @@ func TestConsistentOptionalChainingExtras(t *testing.T) {
 				}},
 			}},
 		},
+		{
+			FileName: "case.js",
+			Code:     "const x = 1;\r\nfoo?.bar || foo\r\n  .baz;",
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: messageIDUseOptional,
+				Message:   useOptionalDescription,
+				Line:      2,
+				Column:    13,
+				EndLine:   3,
+				EndColumn: 7,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: messageIDSuggestUseOptional,
+					Output:    "const x = 1;\r\nfoo?.bar || foo?.baz;",
+				}},
+			}},
+		},
+		{
+			FileName: "case.js",
+			Code:     "foo?.bar || foo // comment\r\n  .baz;",
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: messageIDUseOptional,
+				Message:   useOptionalDescription,
+				Line:      1,
+				Column:    13,
+				EndLine:   2,
+				EndColumn: 7,
+			}},
+		},
+		{
+			FileName: "case.js",
+			Code:     "foo?.[bar] || foo\n  [baz];",
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: messageIDUseOptional,
+				Message:   useOptionalDescription,
+				Line:      1,
+				Column:    15,
+				EndLine:   2,
+				EndColumn: 8,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: messageIDSuggestUseOptional,
+					Output:    `foo?.[bar] || foo?.[baz];`,
+				}},
+			}},
+		},
+		{
+			FileName: "case.js",
+			Code:     "foo[bar] && foo\n  ?.[baz];",
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: messageIDRemoveOptional,
+				Message:   removeOptionalDescription,
+				Line:      1,
+				Column:    13,
+				EndLine:   2,
+				EndColumn: 10,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: messageIDSuggestRemoveOptional,
+					Output:    `foo[bar] && foo[baz];`,
+				}},
+			}},
+		},
+		{
+			FileName: "case.js",
+			Code:     `foo?.bar || foo/*c*/.baz;`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: messageIDUseOptional,
+				Message:   useOptionalDescription,
+				Line:      1,
+				Column:    13,
+				EndLine:   1,
+				EndColumn: 25,
+			}},
+		},
+		{
+			FileName: "case.js",
+			Code:     `foo?.bar || /* comment */ foo.baz;`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: messageIDUseOptional,
+				Message:   useOptionalDescription,
+				Line:      1,
+				Column:    27,
+				EndLine:   1,
+				EndColumn: 34,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: messageIDSuggestUseOptional,
+					Output:    `foo?.bar || /* comment */ foo?.baz;`,
+				}},
+			}},
+		},
+		{
+			FileName: "case.js",
+			Code:     `(foo?.bar || foo.baz) && (qux.a && qux?.b);`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: messageIDUseOptional,
+					Message:   useOptionalDescription,
+					Line:      1,
+					Column:    14,
+					EndLine:   1,
+					EndColumn: 21,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+						MessageId: messageIDSuggestUseOptional,
+						Output:    `(foo?.bar || foo?.baz) && (qux.a && qux?.b);`,
+					}},
+				},
+				{
+					MessageId: messageIDRemoveOptional,
+					Message:   removeOptionalDescription,
+					Line:      1,
+					Column:    36,
+					EndLine:   1,
+					EndColumn: 42,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+						MessageId: messageIDSuggestRemoveOptional,
+						Output:    `(foo?.bar || foo.baz) && (qux.a && qux.b);`,
+					}},
+				},
+			},
+		},
 
 		// TypeScript wrappers on right-hand side and bases (`as`, `satisfies`, `!`, `<T>`, instantiation).
 		{
@@ -460,6 +675,54 @@ func TestConsistentOptionalChainingExtras(t *testing.T) {
 		},
 		{
 			FileName: "file.ts",
+			Code:     `foo?.bar || (foo satisfies Foo).baz;`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: messageIDUseOptional,
+				Message:   useOptionalDescription,
+				Line:      1,
+				Column:    13,
+				EndLine:   1,
+				EndColumn: 36,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: messageIDSuggestUseOptional,
+					Output:    `foo?.bar || (foo satisfies Foo)?.baz;`,
+				}},
+			}},
+		},
+		{
+			FileName: "file.ts",
+			Code:     `(foo satisfies Foo).bar || foo?.baz;`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: messageIDRemoveOptional,
+				Message:   removeOptionalDescription,
+				Line:      1,
+				Column:    28,
+				EndLine:   1,
+				EndColumn: 36,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: messageIDSuggestRemoveOptional,
+					Output:    `(foo satisfies Foo).bar || foo.baz;`,
+				}},
+			}},
+		},
+		{
+			FileName: "file.ts",
+			Code:     `foo?.bar || (foo.baz satisfies Foo);`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: messageIDUseOptional,
+				Message:   useOptionalDescription,
+				Line:      1,
+				Column:    14,
+				EndLine:   1,
+				EndColumn: 21,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: messageIDSuggestUseOptional,
+					Output:    `foo?.bar || (foo?.baz satisfies Foo);`,
+				}},
+			}},
+		},
+		{
+			FileName: "file.ts",
 			Code:     `foo?.bar || foo.baz!;`,
 			Errors: []rule_tester.InvalidTestCaseError{{
 				MessageId: messageIDUseOptional,
@@ -503,6 +766,131 @@ func TestConsistentOptionalChainingExtras(t *testing.T) {
 				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
 					MessageId: messageIDSuggestUseOptional,
 					Output:    `foo?.bar<number> || foo?.baz;`,
+				}},
+			}},
+		},
+		// Removing `?.` from unparenthesized TS instantiation element access wraps the base in parens.
+		{
+			FileName: "file.ts",
+			Code:     `foo.bar && foo<T>?.[baz];`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: messageIDRemoveOptional,
+				Message:   removeOptionalDescription,
+				Line:      1,
+				Column:    12,
+				EndLine:   1,
+				EndColumn: 25,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: messageIDSuggestRemoveOptional,
+					Output:    `foo.bar && (foo<T>)[baz];`,
+				}},
+			}},
+		},
+		{
+			FileName: "file.ts",
+			Code:     `foo.bar && foo<{ a: number }>?.[baz];`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: messageIDRemoveOptional,
+				Message:   removeOptionalDescription,
+				Line:      1,
+				Column:    12,
+				EndLine:   1,
+				EndColumn: 37,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: messageIDSuggestRemoveOptional,
+					Output:    `foo.bar && (foo<{ a: number }>)[baz];`,
+				}},
+			}},
+		},
+		{
+			FileName: "file.ts",
+			Code:     `foo.bar || foo<string, number>?.[baz];`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: messageIDRemoveOptional,
+				Message:   removeOptionalDescription,
+				Line:      1,
+				Column:    12,
+				EndLine:   1,
+				EndColumn: 38,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: messageIDSuggestRemoveOptional,
+					Output:    `foo.bar || (foo<string, number>)[baz];`,
+				}},
+			}},
+		},
+		{
+			FileName: "file.ts",
+			Code:     "foo.bar && foo<T>\n  ?.[baz];",
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: messageIDRemoveOptional,
+				Message:   removeOptionalDescription,
+				Line:      1,
+				Column:    12,
+				EndLine:   2,
+				EndColumn: 10,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: messageIDSuggestRemoveOptional,
+					Output:    `foo.bar && (foo<T>)[baz];`,
+				}},
+			}},
+		},
+		{
+			FileName: "file.ts",
+			Code:     `foo.a.bar && foo.a<T>?.[baz];`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: messageIDRemoveOptional,
+				Message:   removeOptionalDescription,
+				Line:      1,
+				Column:    14,
+				EndLine:   1,
+				EndColumn: 29,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: messageIDSuggestRemoveOptional,
+					Output:    `foo.a.bar && (foo.a<T>)[baz];`,
+				}},
+			}},
+		},
+		{
+			FileName: "file.ts",
+			Code:     `foo.bar && (foo<T>)?.[baz];`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: messageIDRemoveOptional,
+				Message:   removeOptionalDescription,
+				Line:      1,
+				Column:    12,
+				EndLine:   1,
+				EndColumn: 27,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: messageIDSuggestRemoveOptional,
+					Output:    `foo.bar && (foo<T>)[baz];`,
+				}},
+			}},
+		},
+		{
+			FileName: "file.ts",
+			Code:     `foo.bar && foo<T> /* comment */ ?.[baz];`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: messageIDRemoveOptional,
+				Message:   removeOptionalDescription,
+				Line:      1,
+				Column:    12,
+				EndLine:   1,
+				EndColumn: 40,
+			}},
+		},
+		{
+			FileName: "file.ts",
+			Code:     "foo?.bar || foo<T>\n[baz];",
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: messageIDUseOptional,
+				Message:   useOptionalDescription,
+				Line:      1,
+				Column:    13,
+				EndLine:   2,
+				EndColumn: 6,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: messageIDSuggestUseOptional,
+					Output:    `foo?.bar || foo<T>?.[baz];`,
 				}},
 			}},
 		},
@@ -572,6 +960,54 @@ func TestConsistentOptionalChainingExtras(t *testing.T) {
 				}},
 			}},
 		},
+		{
+			FileName: "case.js",
+			Code:     `/** @satisfies {Foo} */ (foo?.bar) || foo.baz;`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: messageIDUseOptional,
+				Message:   useOptionalDescription,
+				Line:      1,
+				Column:    39,
+				EndLine:   1,
+				EndColumn: 46,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: messageIDSuggestUseOptional,
+					Output:    `/** @satisfies {Foo} */ (foo?.bar) || foo?.baz;`,
+				}},
+			}},
+		},
+		{
+			FileName: "case.js",
+			Code:     `foo?.bar || /** @satisfies {Foo} */ (foo).baz;`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: messageIDUseOptional,
+				Message:   useOptionalDescription,
+				Line:      1,
+				Column:    37,
+				EndLine:   1,
+				EndColumn: 46,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: messageIDSuggestUseOptional,
+					Output:    `foo?.bar || /** @satisfies {Foo} */ (foo)?.baz;`,
+				}},
+			}},
+		},
+		{
+			FileName: "case.js",
+			Code:     `foo?.bar || /** @satisfies {Foo} */ (foo.baz);`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: messageIDUseOptional,
+				Message:   useOptionalDescription,
+				Line:      1,
+				Column:    38,
+				EndLine:   1,
+				EndColumn: 45,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: messageIDSuggestUseOptional,
+					Output:    `foo?.bar || /** @satisfies {Foo} */ (foo?.baz);`,
+				}},
+			}},
+		},
 
 		// Multi-byte / surrogate-pair UTF-16 span and edit byte offset accuracy.
 		{
@@ -607,32 +1043,143 @@ func TestConsistentOptionalChainingRecoveredSyntax(t *testing.T) {
 	target := consistent_optional_chaining.ConsistentOptionalChainingRule
 	cases := []struct {
 		name      string
+		fileName  string
 		code      string
 		wantCount int
+		wantID    string
 		wantSug   bool
 	}{
 		{
-			name:      "bare super optional chain does not report or suggest super?.baz",
+			name:      "bare super optional chain on LHS does not report",
+			fileName:  "recovered.js",
 			code:      `class A extends B { m() { return super?.bar || super.baz; } }`,
 			wantCount: 0,
 		},
 		{
+			name:      "bare super optional chain on RHS does not report",
+			fileName:  "recovered.js",
+			code:      `class A extends B { m() { return super.bar && super?.baz; } }`,
+			wantCount: 0,
+		},
+		{
+			name:      "parenthesized bare super does not bypass super exclusion",
+			fileName:  "recovered.js",
+			code:      `class A extends B { m() { return super?.bar || (super).baz; } }`,
+			wantCount: 0,
+		},
+		{
+			name:      "non-null bare super does not bypass super exclusion",
+			fileName:  "recovered.ts",
+			code:      `class A extends B { m() { return super!?.bar || super!.baz; } }`,
+			wantCount: 0,
+		},
+		{
+			name:      "missing root identifiers do not compare equal",
+			fileName:  "recovered.js",
+			code:      `?.bar || .baz;`,
+			wantCount: 0,
+		},
+		{
+			name:      "missing intermediate property names do not compare equal",
+			fileName:  "recovered.js",
+			code:      `foo.?.bar || foo..baz;`,
+			wantCount: 0,
+		},
+		{
+			name:      "missing intermediate element keys do not compare equal",
+			fileName:  "recovered.js",
+			code:      `foo[]?.bar || foo[].baz;`,
+			wantCount: 0,
+		},
+		{
+			name:      "missing right logical operand does not panic or report",
+			fileName:  "recovered.js",
+			code:      `foo?.bar ||`,
+			wantCount: 0,
+		},
+		{
+			name:      "missing left logical operand does not panic or report",
+			fileName:  "recovered.js",
+			code:      `|| foo?.baz`,
+			wantCount: 0,
+		},
+		{
 			name:      "incomplete property access omits broken suggestion",
+			fileName:  "recovered.js",
 			code:      `foo?.bar || foo.`,
 			wantCount: 1,
+			wantID:    messageIDUseOptional,
+			wantSug:   false,
+		},
+		{
+			name:      "incomplete optional property access omits broken suggestion",
+			fileName:  "recovered.js",
+			code:      `foo.bar && foo?.`,
+			wantCount: 1,
+			wantID:    messageIDRemoveOptional,
 			wantSug:   false,
 		},
 		{
 			name:      "incomplete element access omits broken suggestion",
+			fileName:  "recovered.js",
 			code:      `foo?.[bar] || foo[`,
 			wantCount: 1,
+			wantID:    messageIDUseOptional,
+			wantSug:   false,
+		},
+		{
+			name:      "incomplete optional element access omits broken suggestion",
+			fileName:  "recovered.js",
+			code:      `foo[bar] && foo?.[`,
+			wantCount: 1,
+			wantID:    messageIDRemoveOptional,
+			wantSug:   false,
+		},
+		{
+			name:      "empty brackets omit broken suggestion",
+			fileName:  "recovered.js",
+			code:      `foo?.[bar] || foo[]`,
+			wantCount: 1,
+			wantID:    messageIDUseOptional,
+			wantSug:   false,
+		},
+		{
+			name:      "conflict marker before dot omits suggestion",
+			fileName:  "recovered.js",
+			code:      "foo?.bar || foo\n<<<<<<< HEAD\n.baz;",
+			wantCount: 1,
+			wantID:    messageIDUseOptional,
+			wantSug:   false,
+		},
+		{
+			name:      "conflict marker with comment before dot omits suggestion",
+			fileName:  "recovered.js",
+			code:      "foo?.bar || foo\n<<<<<<< HEAD\n/* keep me */\n.baz;",
+			wantCount: 1,
+			wantID:    messageIDUseOptional,
+			wantSug:   false,
+		},
+		{
+			name:      "conflict marker block after dot omits suggestion",
+			fileName:  "recovered.js",
+			code:      "foo?.bar || foo.\n=======\nimportantCode();\n>>>>>>> branch\nbaz;",
+			wantCount: 1,
+			wantID:    messageIDUseOptional,
+			wantSug:   false,
+		},
+		{
+			name:      "conflict marker before bracket omits suggestion",
+			fileName:  "recovered.js",
+			code:      "foo?.[bar] || foo\n<<<<<<< HEAD\n[baz];",
+			wantCount: 1,
+			wantID:    messageIDUseOptional,
 			wantSug:   false,
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			file := tspath.ResolvePath(root.Dir, "recovered.js")
+			file := tspath.ResolvePath(root.Dir, tc.fileName)
 			fs := hostfs.NewOverlayVFS(root.FS, map[string]string{file: tc.code})
 			prog, err := program.NewFromRoots(program.RootOptions{
 				Host:            hostfs.CreateCompilerHost(root.Dir, fs),
@@ -665,6 +1212,9 @@ func TestConsistentOptionalChainingRecoveredSyntax(t *testing.T) {
 				t.Fatalf("got %d diagnostics, want %d: %+v", len(diagnostics), tc.wantCount, diagnostics)
 			}
 			if tc.wantCount > 0 {
+				if diagnostics[0].Message.Id != tc.wantID {
+					t.Errorf("messageId = %q, want %q", diagnostics[0].Message.Id, tc.wantID)
+				}
 				hasSug := diagnostics[0].Suggestions != nil && len(*diagnostics[0].Suggestions) > 0
 				if hasSug != tc.wantSug {
 					t.Fatalf("hasSuggestions = %v, want %v: %+v", hasSug, tc.wantSug, diagnostics[0].Suggestions)
@@ -691,10 +1241,29 @@ func TestConsistentOptionalChainingEditDemand(t *testing.T) {
 		assertEditDemand(t, program.NewFromCompiler(tsProgram), sf.FileName().AsString(), wantSuggest, wantSuggestID, wantSuggestDesc)
 	})
 
-	t.Run("source-only", func(t *testing.T) {
+	t.Run("source-only-js", func(t *testing.T) {
 		root := fixtures.GetRootDir()
 		file := tspath.ResolvePath(root.Dir, "edit-demand.js")
 		fs := hostfs.NewOverlayVFS(root.FS, map[string]string{file: code})
+		prog, err := program.NewFromRoots(program.RootOptions{
+			Host:            hostfs.CreateCompilerHost(root.Dir, fs),
+			RootFileNames:   []string{file},
+			CompilerOptions: program.SourceOnlyCompilerOptions(),
+			SingleThreaded:  true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertEditDemand(t, prog, file, wantSuggest, wantSuggestID, wantSuggestDesc)
+	})
+
+	t.Run("source-only-ts", func(t *testing.T) {
+		const tsCode = "(foo as Foo)?.bar || foo.baz;\n" +
+			"foo.bar && foo<T>?.[baz];\n" +
+			"foo?.bar || foo /* comment */ .baz;\n"
+		root := fixtures.GetRootDir()
+		file := tspath.ResolvePath(root.Dir, "edit-demand-source-only.ts")
+		fs := hostfs.NewOverlayVFS(root.FS, map[string]string{file: tsCode})
 		prog, err := program.NewFromRoots(program.RootOptions{
 			Host:            hostfs.CreateCompilerHost(root.Dir, fs),
 			RootFileNames:   []string{file},

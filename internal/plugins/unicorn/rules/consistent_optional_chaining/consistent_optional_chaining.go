@@ -9,7 +9,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/unicornutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
 )
 
 const (
@@ -76,9 +76,6 @@ func checkLogicalExpression(ctx *rule.RuleContext, binary *ast.BinaryExpression)
 	if operator == ast.KindAmpersandAmpersandToken && !rightOptional {
 		return
 	}
-	if !rightOptional && rightMember.Kind == ast.KindPropertyAccessExpression && ast.IsPrivateIdentifier(rightMember.Name()) {
-		return
-	}
 
 	leftMember := unwrapMemberExpression(binary.Left)
 	if leftMember == nil {
@@ -87,6 +84,11 @@ func checkLogicalExpression(ctx *rule.RuleContext, binary *ast.BinaryExpression)
 	leftOptional := leftMember.QuestionDotToken() != nil
 	if operator == ast.KindBarBarToken && leftOptional == rightOptional {
 		return
+	}
+	if !rightOptional && rightMember.Kind == ast.KindPropertyAccessExpression {
+		if name := rightMember.Name(); name != nil && ast.IsPrivateIdentifier(name) {
+			return
+		}
 	}
 
 	leftBase := unwrapOuterExpressions(leftMember.Expression())
@@ -118,19 +120,31 @@ func unwrapMemberExpression(node *ast.Node) *ast.Node {
 
 // isSupportedMemberBase accepts Identifier, this, or a chain of member
 // accesses rooted in Identifier, this, or super (such as super.foo). Direct
-// bare super is excluded because optional chaining directly on super is never
-// valid ECMAScript syntax.
+// bare super and error-recovered missing nodes are excluded.
 func isSupportedMemberBase(node *ast.Node) bool {
-	if node == nil || node.Kind == ast.KindSuperKeyword {
+	if node == nil || ast.NodeIsMissing(node) || node.Kind == ast.KindSuperKeyword {
 		return false
 	}
 	for {
 		switch node.Kind {
 		case ast.KindIdentifier, ast.KindThisKeyword, ast.KindSuperKeyword:
-			return true
-		case ast.KindPropertyAccessExpression, ast.KindElementAccessExpression:
+			return !ast.NodeIsMissing(node)
+		case ast.KindPropertyAccessExpression:
+			name := node.Name()
+			if name == nil || ast.NodeIsMissing(name) {
+				return false
+			}
 			node = unwrapOuterExpressions(node.Expression())
-			if node == nil {
+			if node == nil || ast.NodeIsMissing(node) {
+				return false
+			}
+		case ast.KindElementAccessExpression:
+			arg := node.AsElementAccessExpression().ArgumentExpression
+			if arg == nil || ast.NodeIsMissing(arg) {
+				return false
+			}
+			node = unwrapOuterExpressions(node.Expression())
+			if node == nil || ast.NodeIsMissing(node) {
 				return false
 			}
 		default:
@@ -155,11 +169,25 @@ func reportInconsistentOptionalChaining(ctx *rule.RuleContext, rightMember *ast.
 		if !ok {
 			return nil
 		}
-		text := ctx.SourceFile.Text()
-		if ctx.Comments != nil &&
-			strings.IndexByte(text[operatorRange.Pos():operatorRange.End()], '/') >= 0 &&
-			utils.HasCommentInSpan(ctx.Comments.All(), operatorRange.Pos(), operatorRange.End()) {
-			return nil
+
+		// Removing `?.` from `foo<T>?.[baz]` produces `foo<T>[baz]`, which
+		// reparses as `(foo < T) > [baz]` or a syntax error in TypeScript.
+		// Parenthesize the instantiation base so the suggestion stays a valid
+		// element access: `(foo<T>)[baz]`.
+		if removeOptional && rightMember.Kind == ast.KindElementAccessExpression {
+			if expr := rightMember.Expression(); expr != nil && expr.Kind == ast.KindExpressionWithTypeArguments {
+				exprStart := scanner.SkipTrivia(ctx.SourceFile.Text(), expr.Pos())
+				if exprStart < 0 || exprStart >= operatorRange.Pos() {
+					return nil
+				}
+				return []rule.RuleSuggestion{{
+					Message: suggestMessage,
+					FixesArr: []rule.RuleFix{
+						rule.RuleFixReplaceRange(core.NewTextRange(exprStart, exprStart), "("),
+						rule.RuleFixReplaceRange(operatorRange, ")["),
+					},
+				}}
+			}
 		}
 
 		return []rule.RuleSuggestion{{
@@ -185,6 +213,13 @@ func memberAccessOperatorRange(sourceFile *ast.SourceFile, member *ast.Node) (co
 		if start < 0 || start >= end || end > len(text) {
 			return core.TextRange{}, false
 		}
+		expectedOp := "."
+		if access.QuestionDotToken != nil {
+			expectedOp = "?."
+		}
+		if ecmascript.StringTrim(text[start:end]) != expectedOp {
+			return core.TextRange{}, false
+		}
 		return core.NewTextRange(start, end), true
 	case ast.KindElementAccessExpression:
 		access := member.AsElementAccessExpression()
@@ -197,7 +232,14 @@ func memberAccessOperatorRange(sourceFile *ast.SourceFile, member *ast.Node) (co
 			afterPos = access.QuestionDotToken.End()
 		}
 		openPos := scanner.SkipTrivia(text, afterPos)
-		if start < 0 || openPos >= len(text) || text[openPos] != '[' || start >= openPos+1 {
+		if start < 0 || openPos < start || openPos >= len(text) || text[openPos] != '[' {
+			return core.TextRange{}, false
+		}
+		if access.QuestionDotToken != nil {
+			if ecmascript.StringTrim(text[start:openPos]) != "?." {
+				return core.TextRange{}, false
+			}
+		} else if !ecmascript.IsBlank(text[start:openPos]) {
 			return core.TextRange{}, false
 		}
 		return core.NewTextRange(start, openPos+1), true

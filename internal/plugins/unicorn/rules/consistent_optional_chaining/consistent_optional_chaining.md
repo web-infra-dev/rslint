@@ -52,7 +52,7 @@ This rule has no options.
 
 ## Differences from upstream
 
-- **Private identifier accesses on the right-hand side**: Rslint skips expressions where adding optional chaining would place `?.` directly before a private field or method (which TypeScript disallows), whereas `eslint-plugin-unicorn` v81.0.2 reports them and suggests `?.#`:
+- **Private field or method accesses on the right-hand side**: Rslint skips expressions where adding optional chaining would place `?.` directly before a private field or method (which TypeScript disallows), whereas `eslint-plugin-unicorn` v81.0.2 reports them and suggests `?.#`:
 
   ```javascript
   class Example {
@@ -66,6 +66,8 @@ This rule has no options.
   ```
 
   Optional chaining after a private field base (such as `foo.#a?.bar || foo.#a.baz`) is still reported.
+
+- **Removing optional chaining on TypeScript instantiation element accesses**: When removing `?.` from an unparenthesized instantiation expression followed by bracket access (such as `foo.bar && foo<T>?.[baz]`), Rslint parenthesizes the base in its suggestion (`foo.bar && (foo<T>)[baz]`) so the code stays a valid element access instead of parsing as a comparison or syntax error (`foo<T>[baz]`), whereas `eslint-plugin-unicorn` v81.0.2 suggests `foo.bar && foo<T>[baz]`.
 
 ## Original Documentation
 
