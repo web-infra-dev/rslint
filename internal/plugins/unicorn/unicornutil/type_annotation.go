@@ -21,10 +21,19 @@ func ClassifyTypeAnnotation(ctx rule.RuleContext, node *ast.Node, options TypeCl
 }
 
 type typeAnnotationWalk struct {
-	visiting      map[annotationReference]bool
-	completed     map[annotationReference]TypeClass
-	bindings      map[*ast.Symbol]TypeClass
-	instantiation string
+	visitingBuf      [4]annotationReference
+	visitingLen      int
+	visitingOverflow []annotationReference
+	completedBuf     [4]completedAnnotationRef
+	completedLen     int
+	completedMap     map[annotationReference]TypeClass
+	bindings         map[*ast.Symbol]TypeClass
+	instantiation    string
+}
+
+type completedAnnotationRef struct {
+	ref   annotationReference
+	class TypeClass
 }
 
 // Type aliases and typeof queries can resolve to the same merged symbol.
@@ -34,28 +43,75 @@ type annotationReference struct {
 	arguments string
 }
 
-func (walk *typeAnnotationWalk) classifyReference(ref annotationReference, classify func() TypeClass) TypeClass {
+func (walk *typeAnnotationWalk) isVisiting(active annotationReference) bool {
+	for i := range walk.visitingLen {
+		if walk.visitingBuf[i] == active {
+			return true
+		}
+	}
+	return slices.Contains(walk.visitingOverflow, active)
+}
+
+func (walk *typeAnnotationWalk) lookupCompleted(ref annotationReference) (TypeClass, bool) {
+	if walk.completedMap != nil {
+		class, ok := walk.completedMap[ref]
+		return class, ok
+	}
+	for i := range walk.completedLen {
+		if walk.completedBuf[i].ref == ref {
+			return walk.completedBuf[i].class, true
+		}
+	}
+	return 0, false
+}
+
+func (walk *typeAnnotationWalk) recordCompleted(ref annotationReference, class TypeClass) {
+	if walk.completedMap != nil {
+		walk.completedMap[ref] = class
+		return
+	}
+	if walk.completedLen < len(walk.completedBuf) {
+		walk.completedBuf[walk.completedLen] = completedAnnotationRef{ref: ref, class: class}
+		walk.completedLen++
+		return
+	}
+	walk.completedMap = make(map[annotationReference]TypeClass, walk.completedLen+4)
+	for i := range walk.completedLen {
+		entry := walk.completedBuf[i]
+		walk.completedMap[entry.ref] = entry.class
+	}
+	walk.completedLen = 0
+	walk.completedMap[ref] = class
+}
+
+func (walk *typeAnnotationWalk) enterReference(ref annotationReference) (TypeClass, bool) {
 	// Recursive aliases remain cyclic when their arguments change.
 	active := ref
 	active.arguments = ""
-	if walk.visiting[active] {
+	if walk.isVisiting(active) {
 		// Propagate cycles so an enclosing intersection cannot cache a
 		// classification based only on its non-cyclic members.
-		return typeCyclic
+		return typeCyclic, true
 	}
-	if completed, ok := walk.completed[ref]; ok {
-		return completed
+	if completed, ok := walk.lookupCompleted(ref); ok {
+		return completed, true
 	}
-	if walk.visiting == nil {
-		walk.visiting = make(map[annotationReference]bool)
+	if walk.visitingLen < len(walk.visitingBuf) {
+		walk.visitingBuf[walk.visitingLen] = active
+		walk.visitingLen++
+	} else {
+		walk.visitingOverflow = append(walk.visitingOverflow, active)
 	}
-	walk.visiting[active] = true
-	class := classify()
-	delete(walk.visiting, active)
-	if walk.completed == nil {
-		walk.completed = make(map[annotationReference]TypeClass)
+	return 0, false
+}
+
+func (walk *typeAnnotationWalk) exitReference(ref annotationReference, class TypeClass) TypeClass {
+	if len(walk.visitingOverflow) > 0 {
+		walk.visitingOverflow = walk.visitingOverflow[:len(walk.visitingOverflow)-1]
+	} else {
+		walk.visitingLen--
 	}
-	walk.completed[ref] = class
+	walk.recordCompleted(ref, class)
 	return class
 }
 
@@ -74,6 +130,9 @@ func classifyTypeAnnotation(
 		if typeOperator.Operator != ast.KindReadonlyKeyword {
 			return TypeUnknown
 		}
+		if utils.IsJSDocSyntaxNode(node) && !isJSDocReadonlyArrayTarget(typeOperator.Type) {
+			return TypeUnknown
+		}
 		return classifyTypeAnnotation(ctx, typeOperator.Type, walk, options)
 	}
 
@@ -87,8 +146,18 @@ func classifyTypeAnnotation(
 		return TypeNonTarget
 	case ast.KindJSDocNonNullableType:
 		return classifyTypeAnnotation(ctx, node.Type(), walk, options)
-	case ast.KindJSDocNullableType, ast.KindJSDocOptionalType:
+	case ast.KindJSDocNullableType:
+		if inner := node.Type(); inner == nil || ast.NodeIsMissing(inner) {
+			return TypeUnknown
+		}
 		return includeNullishSourceType(classifyTypeAnnotation(ctx, node.Type(), walk, options), options)
+	case ast.KindJSDocOptionalType:
+		return includeNullishSourceType(classifyTypeAnnotation(ctx, node.Type(), walk, options), options)
+	case ast.KindJSDocVariadicType:
+		if options.IsTargetTypeAnnotation != nil && options.IsTargetTypeAnnotation(node) {
+			return TypeTarget
+		}
+		return TypeNonTarget
 	case ast.KindNullKeyword, ast.KindUndefinedKeyword:
 		if options.AllowNullishInMixedUnion {
 			return TypeNullish
@@ -104,30 +173,88 @@ func classifyTypeAnnotation(
 		return TypeNonTarget
 	case ast.KindUnionType:
 		types := node.AsUnionTypeNode().Types.Nodes
-		classes := make([]TypeClass, 0, len(types))
+		var classesBuf [8]TypeClass
+		classes := classesBuf[:0]
 		for _, part := range types {
 			classes = append(classes, classifyTypeAnnotation(ctx, part, walk, options))
 		}
 		return combineSourceTypeUnion(classes, options)
 	case ast.KindIntersectionType:
 		types := node.AsIntersectionTypeNode().Types.Nodes
-		classes := make([]TypeClass, 0, len(types))
+		var classesBuf [8]TypeClass
+		classes := classesBuf[:0]
 		for _, part := range types {
 			classes = append(classes, classifyTypeAnnotation(ctx, part, walk, options))
 		}
 		return combineSourceTypeIntersection(classes)
 	case ast.KindTypeReference:
 		typeName := node.AsTypeReferenceNode().TypeName
-		if options.AllowNullishInMixedUnion && utils.IsJSDocSyntaxNode(node) &&
-			ast.IsIdentifier(typeName) && (typeName.Text() == "Null" || typeName.Text() == "Undefined") {
-			return TypeNullish
+		if utils.IsJSDocSyntaxNode(node) && ast.IsIdentifier(typeName) {
+			if len(node.TypeArguments()) == 0 {
+				switch typeName.Text() {
+				case "Null", "Undefined":
+					if options.AllowNullishInMixedUnion {
+						return TypeNullish
+					}
+					return TypeNonTarget
+				}
+				if primitive, ok := jsdocPrimitiveKeywords[typeName.Text()]; ok {
+					if options.TargetTypeNames != nil && (options.TargetTypeNames.Has(typeName.Text()) || options.TargetTypeNames.Has(primitive.lower)) {
+						return TypeTarget
+					}
+					if options.IsTargetTypeAnnotation != nil && (options.IsTargetTypeAnnotation(node) || options.IsTargetTypeAnnotation(primitive.node)) {
+						return TypeTarget
+					}
+					return TypeNonTarget
+				}
+			} else if typeName.Text() == "Object" {
+				// Generic JSDoc `Object<K, V>` / `Object.<K, V>` denotes a dictionary
+				// object rather than a possible array; plain `Object` stays unknown.
+				if options.IsTargetTypeAnnotation != nil && options.IsTargetTypeAnnotation(node) {
+					return TypeTarget
+				}
+				if options.TargetTypeNames == nil || !options.TargetTypeNames.Has("Object") {
+					return TypeNonTarget
+				}
+			}
 		}
 		return classifyTypeReference(ctx, typeName, node.TypeArguments(), walk, options)
 	case ast.KindTypeQuery:
 		return classifyTypeQuery(ctx, node, walk, options)
-	case ast.KindBigIntKeyword, ast.KindBooleanKeyword, ast.KindNeverKeyword,
+	case ast.KindNeverKeyword:
+		if utils.IsJSDocSyntaxNode(node) {
+			return TypeUnknown
+		}
+		if options.IsTargetTypeAnnotation != nil && options.IsTargetTypeAnnotation(node) {
+			return TypeTarget
+		}
+		return TypeNonTarget
+	case ast.KindTypeLiteral:
+		if utils.IsJSDocSyntaxNode(node) && len(node.AsTypeLiteralNode().Members.Nodes) == 0 {
+			return TypeUnknown
+		}
+		if options.IsTargetTypeAnnotation != nil && options.IsTargetTypeAnnotation(node) {
+			return TypeTarget
+		}
+		return TypeNonTarget
+	case ast.KindJSDocTypeLiteral:
+		lit := node.AsJSDocTypeLiteral()
+		if lit.IsArrayType {
+			if classifyKnownTypeName("Array", options) == TypeTarget {
+				return TypeTarget
+			}
+			return TypeNonTarget
+		}
+		if len(lit.JSDocPropertyTags) == 0 {
+			return TypeUnknown
+		}
+		if options.IsTargetTypeAnnotation != nil && options.IsTargetTypeAnnotation(node) {
+			return TypeTarget
+		}
+		return TypeNonTarget
+	case ast.KindBigIntKeyword, ast.KindBooleanKeyword,
 		ast.KindNumberKeyword, ast.KindStringKeyword, ast.KindSymbolKeyword,
-		ast.KindVoidKeyword, ast.KindTypeLiteral,
+		ast.KindVoidKeyword,
 		ast.KindFunctionType, ast.KindConstructorType:
 		if options.IsTargetTypeAnnotation != nil && options.IsTargetTypeAnnotation(node) {
 			return TypeTarget
@@ -138,6 +265,38 @@ func classifyTypeAnnotation(
 			return TypeTarget
 		}
 		return TypeUnknown
+	}
+}
+
+var jsdocPrimitiveKeywords = func() map[string]struct {
+	lower string
+	node  *ast.Node
+} {
+	factory := ast.NewNodeFactory(ast.NodeFactoryHooks{})
+	return map[string]struct {
+		lower string
+		node  *ast.Node
+	}{
+		"Boolean": {lower: "boolean", node: factory.NewKeywordTypeNode(ast.KindBooleanKeyword)},
+		"String":  {lower: "string", node: factory.NewKeywordTypeNode(ast.KindStringKeyword)},
+		"Number":  {lower: "number", node: factory.NewKeywordTypeNode(ast.KindNumberKeyword)},
+		"Void":    {lower: "void", node: factory.NewKeywordTypeNode(ast.KindVoidKeyword)},
+	}
+}()
+
+func isJSDocReadonlyArrayTarget(node *ast.Node) bool {
+	if node == nil {
+		return false
+	}
+	node = ast.SkipTypeParentheses(node)
+	switch node.Kind {
+	case ast.KindArrayType, ast.KindTupleType:
+		return true
+	case ast.KindTypeReference:
+		name := node.AsTypeReferenceNode().TypeName
+		return ast.IsIdentifier(name) && (name.Text() == "Array" || name.Text() == "ReadonlyArray")
+	default:
+		return false
 	}
 }
 
@@ -189,14 +348,15 @@ func classifyTypeReference(
 		// A nested function type's constraint can depend on alias arguments.
 		ref.arguments = walk.instantiation
 	}
-	return walk.classifyReference(ref, func() TypeClass {
-		return classifyTypeDeclaration(ctx, symbol, name, walk, options)
-	})
+	if class, done := walk.enterReference(ref); done {
+		return class
+	}
+	return walk.exitReference(ref, classifyTypeDeclaration(ctx, symbol, name, walk, options))
 }
 
 func classifyGenericTypeAlias(ctx rule.RuleContext, declaration *ast.Node, typeArguments []*ast.Node, walk *typeAnnotationWalk, options TypeClassifierOptions) TypeClass {
 	symbol := declaration.Symbol()
-	if walk.visiting[annotationReference{symbol: symbol}] {
+	if walk.isVisiting(annotationReference{symbol: symbol}) {
 		return typeCyclic
 	}
 	// Evaluate supplied arguments in the caller's bindings. The classification
@@ -206,28 +366,28 @@ func classifyGenericTypeAlias(ctx rule.RuleContext, declaration *ast.Node, typeA
 		arguments[i] = byte(classifyTypeAnnotation(ctx, argument, walk, options))
 	}
 	ref := annotationReference{symbol: symbol, arguments: string(arguments)}
-	return walk.classifyReference(ref, func() TypeClass {
-		previous, previousInstantiation := walk.bindings, walk.instantiation
-		walk.bindings = maps.Clone(previous)
-		walk.instantiation = ref.arguments
-		if walk.bindings == nil {
-			walk.bindings = make(map[*ast.Symbol]TypeClass)
+	if class, done := walk.enterReference(ref); done {
+		return class
+	}
+	previous, previousInstantiation := walk.bindings, walk.instantiation
+	walk.bindings = maps.Clone(previous)
+	walk.instantiation = ref.arguments
+	if walk.bindings == nil {
+		walk.bindings = make(map[*ast.Symbol]TypeClass)
+	}
+	for i, parameter := range declaration.TypeParameters() {
+		class := TypeUnknown
+		if i < len(arguments) {
+			class = TypeClass(arguments[i])
+		} else if fallback := parameter.AsTypeParameterDeclaration().DefaultType; fallback != nil {
+			class = classifyTypeAnnotation(ctx, fallback, walk, options)
 		}
-		defer func() {
-			walk.bindings = previous
-			walk.instantiation = previousInstantiation
-		}()
-		for i, parameter := range declaration.TypeParameters() {
-			class := TypeUnknown
-			if i < len(arguments) {
-				class = TypeClass(arguments[i])
-			} else if fallback := parameter.AsTypeParameterDeclaration().DefaultType; fallback != nil {
-				class = classifyTypeAnnotation(ctx, fallback, walk, options)
-			}
-			walk.bindings[parameter.Symbol()] = class
-		}
-		return classifyTypeAnnotation(ctx, declaration.AsTypeAliasDeclaration().Type, walk, options)
-	})
+		walk.bindings[parameter.Symbol()] = class
+	}
+	class := classifyTypeAnnotation(ctx, declaration.AsTypeAliasDeclaration().Type, walk, options)
+	walk.bindings = previous
+	walk.instantiation = previousInstantiation
+	return walk.exitReference(ref, class)
 }
 
 func classifyTypeDeclaration(ctx rule.RuleContext, symbol *ast.Symbol, name string, walk *typeAnnotationWalk, options TypeClassifierOptions) TypeClass {
@@ -236,8 +396,8 @@ func classifyTypeDeclaration(ctx rule.RuleContext, symbol *ast.Symbol, name stri
 	if options.HeritageSymbolFlags&ast.SymbolFlagsClass == 0 && symbol.Flags()&ast.SymbolFlagsClass != 0 {
 		return TypeNonTarget
 	}
-	var interfaceClasses []TypeClass
-	hasInterface := false
+	var classesBuf [4]TypeClass
+	classes := classesBuf[:0]
 	for _, declaration := range symbol.Declarations() {
 		if declaration == nil {
 			continue
@@ -254,12 +414,11 @@ func classifyTypeDeclaration(ctx rule.RuleContext, symbol *ast.Symbol, name stri
 			}
 			return constraint
 		case ast.KindInterfaceDeclaration:
-			hasInterface = true
-			interfaceClasses = append(interfaceClasses, classifyInterfaceAnnotation(
+			classes = append(classes, classifyInterfaceAnnotation(
 				ctx, declaration, walk, options,
 			))
 		case ast.KindClassDeclaration, ast.KindClassExpression:
-			return classifyClassReference(ctx, declaration, make(map[*ast.Symbol]bool), options)
+			classes = append(classes, classifyClassReferenceRoot(ctx, declaration, false, options))
 		case ast.KindImportClause, ast.KindImportSpecifier, ast.KindNamespaceImport:
 			importedName := name
 			if declaration.Kind == ast.KindImportSpecifier {
@@ -279,8 +438,8 @@ func classifyTypeDeclaration(ctx rule.RuleContext, symbol *ast.Symbol, name stri
 			return TypeUnknown
 		}
 	}
-	if hasInterface {
-		return combineSourceTypeIntersection(interfaceClasses)
+	if len(classes) > 0 {
+		return combineSourceTypeIntersection(classes)
 	}
 	return TypeUnknown
 }
@@ -323,10 +482,11 @@ func classifyTypeQuery(ctx rule.RuleContext, node *ast.Node, walk *typeAnnotatio
 		return TypeUnknown
 	}
 	ref := annotationReference{symbol: symbol, value: true, arguments: walk.instantiation}
-	return walk.classifyReference(ref, func() TypeClass {
-		annotation, _ := ValueTypeAnnotation(ctx, declaration)
-		return classifyTypeAnnotation(ctx, annotation, walk, options)
-	})
+	if class, done := walk.enterReference(ref); done {
+		return class
+	}
+	annotation, _ := ValueTypeAnnotation(ctx, declaration)
+	return walk.exitReference(ref, classifyTypeAnnotation(ctx, annotation, walk, options))
 }
 
 func classifyInterfaceAnnotation(
@@ -372,7 +532,22 @@ func classifyKnownTypeName(name string, options TypeClassifierOptions) TypeClass
 	return TypeUnknown
 }
 
-func classifyClassReference(ctx rule.RuleContext, node *ast.Node, visited map[*ast.Symbol]bool, options TypeClassifierOptions) TypeClass {
+// classifyClassExpression classifies a class reference or class expression for
+// value-side callers, normalizing internal walk sentinels to TypeUnknown.
+func classifyClassExpression(ctx rule.RuleContext, node *ast.Node, options TypeClassifierOptions) TypeClass {
+	class := classifyClassReferenceRoot(ctx, node, true, options)
+	if class == typeAny || class == typeCyclic {
+		return TypeUnknown
+	}
+	return class
+}
+
+func classifyClassReferenceRoot(ctx rule.RuleContext, node *ast.Node, includeMergedInterfaces bool, options TypeClassifierOptions) TypeClass {
+	var visitedBuf [4]*ast.Symbol
+	return classifyClassReference(ctx, node, visitedBuf[:0], includeMergedInterfaces, options)
+}
+
+func classifyClassReference(ctx rule.RuleContext, node *ast.Node, visited []*ast.Symbol, includeMergedInterfaces bool, options TypeClassifierOptions) TypeClass {
 	node = utils.ESTreeRuntimeExpression(node)
 	if node == nil {
 		return TypeUnknown
@@ -385,33 +560,61 @@ func classifyClassReference(ctx rule.RuleContext, node *ast.Node, visited map[*a
 		if symbol == nil {
 			return classifyKnownTypeName(node.Text(), options)
 		}
-		if visited[symbol] {
+		if slices.Contains(visited, symbol) {
 			return typeCyclic
 		}
-		if len(symbol.Declarations()) == 0 {
-			return TypeUnknown
+		declaration := symbol.ValueDeclaration()
+		if declaration == nil {
+			if len(symbol.Declarations()) == 0 {
+				return TypeUnknown
+			}
+			declaration = symbol.Declarations()[0]
 		}
-		visited[symbol] = true
-		defer delete(visited, symbol)
-		declaration := symbol.Declarations()[0]
 		if ast.IsVariableDeclaration(declaration) && ast.IsIdentifier(declaration.Name()) && ast.IsVarConst(declaration) {
-			return classifyClassReference(ctx, declaration.AsVariableDeclaration().Initializer, visited, options)
+			return classifyClassReference(ctx, declaration.AsVariableDeclaration().Initializer, append(visited, symbol), includeMergedInterfaces, options)
 		}
-		if ast.IsClassDeclaration(declaration) || ast.IsClassExpression(declaration) {
-			return classifyClassReference(ctx, declaration, visited, options)
+		if ast.IsClassLike(declaration) {
+			return classifyClassReference(ctx, declaration, append(visited, symbol), includeMergedInterfaces, options)
 		}
 		return TypeUnknown
 	}
-	if !ast.IsClassDeclaration(node) && !ast.IsClassExpression(node) {
+	if !ast.IsClassLike(node) {
 		return TypeUnknown
 	}
 	if options.HeritageSymbolFlags&ast.SymbolFlagsClass == 0 {
 		return TypeNonTarget
 	}
 	if base := ast.GetClassExtendsHeritageElement(node); base != nil {
-		return classifyClassReference(ctx, base.AsExpressionWithTypeArguments().Expression, visited, options)
+		class := classifyClassReference(ctx, base.AsExpressionWithTypeArguments().Expression, visited, includeMergedInterfaces, options)
+		if class != TypeNonTarget {
+			return class
+		}
+	}
+	if includeMergedInterfaces {
+		if sym := node.Symbol(); sym != nil && sym.Flags()&ast.SymbolFlagsInterface != 0 {
+			return classifyMergedClassInterfaces(ctx, sym, options)
+		}
 	}
 	return TypeNonTarget
+}
+
+func classifyMergedClassInterfaces(ctx rule.RuleContext, symbol *ast.Symbol, options TypeClassifierOptions) TypeClass {
+	var walk typeAnnotationWalk
+	// Seed symbol as active so cyclic merged interfaces (`interface M extends M {} class M {}`)
+	// cannot re-enter classifyMergedClassInterfaces.
+	walk.visitingBuf[0] = annotationReference{symbol: symbol}
+	walk.visitingLen = 1
+	var classesBuf [4]TypeClass
+	classes := classesBuf[:0]
+	for _, decl := range symbol.Declarations() {
+		if decl != nil && decl.Kind == ast.KindInterfaceDeclaration {
+			classes = append(classes, classifyInterfaceAnnotation(ctx, decl, &walk, options))
+		}
+	}
+	if len(classes) == 0 {
+		return TypeNonTarget
+	}
+	return combineSourceTypeIntersection(classes)
 }
 
 func includeNullishSourceType(class TypeClass, options TypeClassifierOptions) TypeClass {
@@ -425,12 +628,6 @@ func combineSourceTypeUnion(classes []TypeClass, options TypeClassifierOptions) 
 	if options.TreatMixedUnionAsTarget && slices.Contains(classes, TypeTarget) {
 		return TypeTarget
 	}
-	if slices.Contains(classes, typeAny) {
-		return typeAny
-	}
-	if slices.Contains(classes, typeCyclic) {
-		return typeCyclic
-	}
 	if options.AllowNullishInMixedUnion {
 		classes = slices.DeleteFunc(classes, func(class TypeClass) bool { return class == TypeNullish })
 		if len(classes) == 0 {
@@ -439,6 +636,12 @@ func combineSourceTypeUnion(classes []TypeClass, options TypeClassifierOptions) 
 	}
 	if options.TreatMixedUnionAsNonTarget && slices.Contains(classes, TypeNonTarget) {
 		return TypeNonTarget
+	}
+	if slices.Contains(classes, typeAny) {
+		return typeAny
+	}
+	if slices.Contains(classes, typeCyclic) {
+		return typeCyclic
 	}
 	if len(classes) == 0 {
 		return TypeNonTarget

@@ -3,6 +3,7 @@ package unicornutil
 import (
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
@@ -10,6 +11,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
 )
 
 // ValueTypeAnnotation reads authored annotations through tsgo's AST, retaining
@@ -19,104 +21,81 @@ func ValueTypeAnnotation(ctx rule.RuleContext, declaration *ast.Node) (*ast.Node
 	return valueTypeAnnotation(ctx, declaration, false)
 }
 
-func hasExplicitTSType(node *ast.Node) bool {
-	return node != nil && utils.ESTreeType(node) != nil
+func hasNativeQuestionToken(node *ast.Node) bool {
+	if node == nil {
+		return false
+	}
+	token := node.QuestionToken()
+	return token != nil && !utils.IsJSDocSyntaxNode(token)
 }
 
 // hasExplicitTSAssertion reports whether node is wrapped in a TypeScript `as`
 // or `<T>` assertion, ignoring JSDoc `@type` casts reparsed in `.js` files.
 func hasExplicitTSAssertion(node *ast.Node) bool {
-	for node != nil {
-		if ast.IsAssertionExpression(node) && hasExplicitTSType(node) {
-			return true
-		}
-		switch node.Kind {
-		case ast.KindParenthesizedExpression, ast.KindNonNullExpression, ast.KindSatisfiesExpression, ast.KindExpressionWithTypeArguments:
-			node = node.Expression()
-		default:
-			return false
-		}
+	if node == nil {
+		return false
 	}
-	return false
+	node = ast.SkipOuterExpressions(node, ast.OEKParentheses|ast.OEKNonNullAssertions|ast.OEKSatisfies|ast.OEKExpressionsWithTypeArguments)
+	return node != nil && ast.IsAssertionExpression(node) && utils.ESTreeType(node) != nil
 }
 
 func valueTypeAnnotation(ctx rule.RuleContext, declaration *ast.Node, recoverJSDoc bool) (annotation *ast.Node, optional bool) {
-	annotation = ast.GetTypeAnnotationNode(declaration)
-	optional = ast.HasQuestionToken(declaration)
-	jsdocAnnotation := utils.IsJSDocSyntaxNode(annotation)
-	recoverJSDoc = recoverJSDoc && (annotation == nil || jsdocAnnotation && containsClosureCallableType(annotation))
-	if annotation != nil && !recoverJSDoc && (declaration.Kind != ast.KindParameter || !jsdocAnnotation) {
-		return annotation, optional
+	if declaration == nil {
+		return nil, false
 	}
-	// TypeScript assertions on a variable initializer take precedence over
-	// binding JSDoc `@type` annotations (matching Unicorn's jsdoc-type.js).
-	if declaration.Kind == ast.KindVariableDeclaration && hasExplicitTSAssertion(declaration.AsVariableDeclaration().Initializer) {
-		if jsdocAnnotation {
-			return nil, optional
+	nativeOptional := hasNativeQuestionToken(declaration)
+	if native := ast.GetTypeAnnotationNode(declaration); native != nil && !utils.IsJSDocSyntaxNode(native) {
+		return native, nativeOptional
+	}
+
+	switch declaration.Kind {
+	case ast.KindParameter:
+		if !ast.IsIdentifier(declaration.Name()) {
+			return nil, nativeOptional
+		}
+		inlineDoc, inlineSource := closestJSDocComment(ctx, declaration, false)
+		inlineType := uniqueJSDocTypeTag(inlineDoc, inlineSource, declaration, recoverJSDoc)
+
+		namedDoc, namedSource := closestJSDocComment(ctx, declaration.Parent, true)
+		namedType, namedOptional := uniqueJSDocParamTag(namedDoc, declaration.Name().Text(), namedSource, declaration, recoverJSDoc)
+
+		annotation = inlineType
+		if annotation == nil {
+			annotation = namedType
+		}
+		if annotation == nil {
+			return nil, nativeOptional
+		}
+		inlineOptional := inlineType != nil && ast.IsJSDocOptionalType(inlineType)
+		optional = nativeOptional || inlineOptional || namedOptional
+		if ast.IsJSDocOptionalType(annotation) {
+			annotation = annotation.Type()
 		}
 		return annotation, optional
-	}
-	host := declaration
-	if declaration.Kind == ast.KindParameter {
-		host = declaration.Parent
-	}
-	for host != nil {
-		var docs []*ast.Node
-		var source string
-		if recoverJSDoc {
-			docs, source = callableJSDoc(ctx, host)
-		} else {
-			docs = host.JSDoc(ctx.SourceFile)
+	case ast.KindVariableDeclaration:
+		// TypeScript assertions on a variable initializer take precedence over
+		// binding JSDoc `@type` annotations (matching Unicorn's jsdoc-type.js).
+		if hasExplicitTSAssertion(declaration.Initializer()) {
+			return nil, false
 		}
-		for _, doc := range docs {
-			if tags := doc.AsJSDoc().Tags; tags != nil {
-				for _, tag := range tags.Nodes {
-					originalTag := tag
-					var expression *ast.Node
-					switch tag.Kind {
-					case ast.KindJSDocParameterTag:
-						if declaration.Kind != ast.KindParameter || !ast.IsIdentifier(declaration.Name()) {
-							continue
-						}
-						if source != "" && tag.AsJSDocParameterOrPropertyTag().TypeExpression != nil {
-							tag = adaptClosureCallableTag(tag, source, declaration)
-						}
-						parameter := tag.AsJSDocParameterOrPropertyTag()
-						if ast.IsIdentifier(parameter.Name()) && parameter.Name().Text() == declaration.Name().Text() {
-							expression = parameter.TypeExpression
-							optional = optional || parameter.IsBracketed
-						}
-					case ast.KindJSDocTypeTag:
-						if declaration.Kind != ast.KindVariableDeclaration {
-							continue
-						}
-						if source != "" && tag.AsJSDocTypeTag().TypeExpression != nil {
-							tag = adaptClosureCallableTag(tag, source, declaration)
-						}
-						expression = tag.AsJSDocTypeTag().TypeExpression
-					case ast.KindJSDocReturnTag:
-						if !ast.IsFunctionLike(declaration) {
-							continue
-						}
-						if source != "" && tag.AsJSDocReturnTag().TypeExpression != nil {
-							tag = adaptClosureCallableTag(tag, source, declaration)
-						}
-						expression = tag.AsJSDocReturnTag().TypeExpression
-					default:
-						continue
-					}
-					if expression != nil {
-						if annotation == nil || tag != originalTag {
-							annotation = expression.Type()
-						}
-						return annotation, optional
-					}
-				}
-			}
+		doc, source := closestJSDocComment(ctx, declaration, true)
+		annotation = uniqueJSDocTypeTag(doc, source, declaration, recoverJSDoc)
+		if annotation == nil {
+			return nil, false
 		}
-		host = ast.GetNextJSDocCommentLocation(host)
+		optional = ast.IsJSDocOptionalType(annotation)
+		if optional {
+			annotation = annotation.Type()
+		}
+		return annotation, optional
+
+	default:
+		if ast.IsFunctionLike(declaration) {
+			doc, source := closestJSDocComment(ctx, declaration, true)
+			return uniqueJSDocReturnTag(doc, declaration.Kind == ast.KindGetAccessor, source, declaration, recoverJSDoc), false
+		}
+		return nil, nativeOptional
 	}
-	return annotation, optional
 }
 
 // UnmodifiedFunctionValue finds a local callable whose authored return type can
@@ -124,7 +103,7 @@ func valueTypeAnnotation(ctx rule.RuleContext, declaration *ast.Node, recoverJSD
 // callable annotation on the binding. Pass a symbol with one declaration.
 func UnmodifiedFunctionValue(ctx rule.RuleContext, symbol *ast.Symbol) (function *ast.Node, ok bool) {
 	declaration := symbol.Declarations()[0]
-	if declaration.Kind != ast.KindFunctionDeclaration && declaration.Type() != nil && !utils.IsJSDocSyntaxNode(declaration.Type()) {
+	if declaration.Kind != ast.KindFunctionDeclaration && utils.ESTreeType(declaration) != nil {
 		return nil, false
 	}
 	for _, reference := range ctx.Refs.References(symbol) {
@@ -136,21 +115,34 @@ func UnmodifiedFunctionValue(ctx rule.RuleContext, symbol *ast.Symbol) (function
 	case ast.KindFunctionDeclaration:
 		function = declaration
 	case ast.KindVariableDeclaration:
-		initializer := utils.ESTreeRuntimeExpression(declaration.AsVariableDeclaration().Initializer)
-		for initializer != nil && (initializer.Kind == ast.KindSatisfiesExpression || initializer.Kind == ast.KindNonNullExpression) {
-			initializer = utils.ESTreeRuntimeExpression(initializer.Expression())
+		rawInit := declaration.AsVariableDeclaration().Initializer
+		if rawInit != nil && isAsyncOrGenerator(ast.SkipOuterExpressions(rawInit, allTSExpressionWrappers)) {
+			return nil, false
 		}
+		initializer := unwrapFactoryInitializer(rawInit)
 		if initializer != nil && (initializer.Kind == ast.KindFunctionExpression || initializer.Kind == ast.KindArrowFunction) {
 			function = initializer
 		}
+	case ast.KindParameter:
+		rawInit := declaration.Initializer()
+		if rawInit != nil {
+			unwrapped := ast.SkipOuterExpressions(rawInit, allTSExpressionWrappers)
+			if isAsyncOrGenerator(unwrapped) || hasExplicitTSAssertion(rawInit) ||
+				(unwrapped != nil && ast.IsFunctionLike(unwrapped) && utils.ESTreeType(unwrapped) != nil) {
+				return nil, false
+			}
+		}
 	}
-	if function != nil && (isAsyncOrGenerator(function) || len(function.TypeParameters()) > 0) {
+	if function != nil && (isAsyncOrGenerator(function) || len(utils.ESTreeTypeParameters(function)) != 0) {
 		return nil, false
 	}
 	return function, true
 }
 
 func isAsyncOrGenerator(function *ast.Node) bool {
+	if function == nil || !ast.IsFunctionLike(function) {
+		return false
+	}
 	body := function.BodyData()
 	return ast.HasSyntacticModifier(function, ast.ModifierFlagsAsync) || (body != nil && body.AsteriskToken != nil)
 }
@@ -165,11 +157,18 @@ func classifyCallableReturnType(annotation *ast.Node, classify func(*ast.Node) T
 	case ast.KindJSDocNonNullableType:
 		return classifyCallableReturnType(annotation.Type(), classify)
 	case ast.KindFunctionType:
+		if len(annotation.TypeParameters()) != 0 {
+			return TypeUnknown
+		}
 		return classify(annotation.Type())
 	case ast.KindTypeLiteral:
 		var classes []TypeClass
 		for _, member := range annotation.AsTypeLiteralNode().Members.Nodes {
 			if member.Kind == ast.KindCallSignature {
+				if len(member.TypeParameters()) != 0 {
+					classes = append(classes, TypeUnknown)
+					continue
+				}
 				classes = append(classes, classify(member.Type()))
 			}
 		}
@@ -199,7 +198,7 @@ func classifyCallableReturnType(annotation *ast.Node, classify func(*ast.Node) T
 				}
 				return
 			}
-			if member.Kind == ast.KindTypeLiteral && !slices.ContainsFunc(member.AsTypeLiteralNode().Members.Nodes, func(part *ast.Node) bool { return part.Kind == ast.KindCallSignature }) {
+			if isJSDocNonCallableIntersectionObject(member) {
 				return
 			}
 			classes = append(classes, classifyCallableReturnType(member, classify))
@@ -244,78 +243,58 @@ func HasJSDocTypeReference(ctx rule.RuleContext, node *ast.Node, visited map[*as
 // CallableReturnTypeAnnotation reads the return type authored on a function
 // or on a binding annotated as a function.
 func CallableReturnTypeAnnotation(ctx rule.RuleContext, declaration *ast.Node) *ast.Node {
-	annotation := declaration.Type()
-	parameter := ast.IsParameterDeclaration(declaration)
-	host := declaration
-	if parameter {
-		var optional bool
-		annotation, optional = ValueTypeAnnotation(ctx, declaration)
+	if declaration == nil {
+		return nil
+	}
+	if ast.IsParameterDeclaration(declaration) {
+		annotation, optional := valueTypeAnnotation(ctx, declaration, true)
 		if optional {
 			return nil
 		}
-		if result := callableBindingReturnType(annotation); result != nil {
-			return result
-		}
-		if annotation != nil && !utils.IsJSDocSyntaxNode(annotation) {
-			return nil
-		}
-		host = declaration.Parent
-	} else if ast.IsVariableDeclaration(declaration) {
-		if result := callableBindingReturnType(annotation); result != nil {
-			return result
-		}
-		if (annotation != nil && !utils.IsJSDocSyntaxNode(annotation)) ||
-			hasExplicitTSAssertion(declaration.AsVariableDeclaration().Initializer) {
-			return nil
-		}
-	} else if annotation != nil {
-		return annotation
+		return callableBindingReturnType(annotation)
 	}
-	allowsReturnTag := ast.IsFunctionLike(declaration)
-	if !allowsReturnTag && ast.IsVariableDeclaration(declaration) {
-		init := ast.SkipOuterExpressions(declaration.AsVariableDeclaration().Initializer, factoryCalleeWrappers)
-		allowsReturnTag = init != nil && ast.IsFunctionLike(init)
-	}
-	for ; host != nil; host = ast.GetNextJSDocCommentLocation(host) {
-		docs, source := callableJSDoc(ctx, host)
-		for _, doc := range docs {
-			if doc.AsJSDoc().Tags == nil {
-				continue
+	if ast.IsVariableDeclaration(declaration) {
+		if annotation := utils.ESTreeType(declaration); annotation != nil {
+			if hasNativeQuestionToken(declaration) {
+				return nil
 			}
-			for _, tag := range doc.AsJSDoc().Tags.Nodes {
-				if parameter {
-					if tag.Kind != ast.KindJSDocParameterTag || !ast.IsIdentifier(declaration.Name()) {
-						continue
-					}
-					param := tag.AsJSDocParameterOrPropertyTag()
-					if param.TypeExpression == nil || !ast.IsIdentifier(param.Name()) {
-						continue
-					}
-					if name := param.Name().Text(); name != "" && name != declaration.Name().Text() {
-						continue
-					}
-					tag = adaptClosureCallableTag(tag, source, declaration)
-					param = tag.AsJSDocParameterOrPropertyTag()
-					if !param.IsBracketed && param.TypeExpression != nil && ast.IsIdentifier(param.Name()) && param.Name().Text() == declaration.Name().Text() {
-						return callableBindingReturnType(param.TypeExpression.Type())
-					}
-				} else if allowsReturnTag && ast.IsJSDocReturnTag(tag) {
-					if expr := tag.AsJSDocReturnTag().TypeExpression; expr != nil {
-						return expr.Type()
-					}
-				} else if ast.IsJSDocTypeTag(tag) {
-					if tag.AsJSDocTypeTag().TypeExpression == nil {
-						continue
-					}
-					tag = adaptClosureCallableTag(tag, source, declaration)
-					if expr := tag.AsJSDocTypeTag().TypeExpression; expr != nil {
-						if result := callableBindingReturnType(expr.Type()); result != nil {
-							return result
-						}
-					}
-				}
+			return callableBindingReturnType(annotation)
+		}
+		init := unwrapFactoryInitializer(declaration.Initializer())
+		if init != nil && ast.IsFunctionLike(init) {
+			if len(utils.ESTreeTypeParameters(init)) != 0 {
+				return nil
+			}
+			if ret := utils.ESTreeType(init); ret != nil {
+				return ret
 			}
 		}
+		annotation, optional := valueTypeAnnotation(ctx, declaration, true)
+		if annotation != nil {
+			if optional {
+				return nil
+			}
+			return callableBindingReturnType(annotation)
+		}
+		if init != nil && ast.IsFunctionLike(init) {
+			return CallableReturnTypeAnnotation(ctx, init)
+		}
+		return nil
+	}
+	if ast.IsFunctionLike(declaration) {
+		if annotation := utils.ESTreeType(declaration); annotation != nil {
+			return annotation
+		}
+		// A native TypeScript annotation on an owning variable or property takes
+		// precedence over JSDoc @returns on the enclosing statement.
+		for owner := declaration; owner != nil; owner = nextJSDocOwner(owner) {
+			if (ast.IsVariableDeclaration(owner) || ast.IsPropertyDeclaration(owner)) &&
+				utils.ESTreeType(owner) != nil {
+				return nil
+			}
+		}
+		doc, source := closestJSDocComment(ctx, declaration, true)
+		return uniqueJSDocReturnTag(doc, declaration.Kind == ast.KindGetAccessor, source, declaration, true)
 	}
 	return nil
 }
@@ -357,11 +336,12 @@ func collectJSDocCallableReturns(node *ast.Node, returns *[]*ast.Node, inInterse
 	case ast.KindJSDocNonNullableType:
 		return collectJSDocCallableReturns(node.Type(), returns, inIntersection)
 	case ast.KindFunctionType:
-		if len(node.TypeParameters()) == 0 {
-			if result := node.Type(); result != nil {
-				*returns = append(*returns, result)
-				return true
-			}
+		if len(node.TypeParameters()) != 0 {
+			return false
+		}
+		if result := node.Type(); result != nil {
+			*returns = append(*returns, result)
+			return true
 		}
 	case ast.KindUnionType, ast.KindIntersectionType:
 		intersection := node.Kind == ast.KindIntersectionType
@@ -375,44 +355,337 @@ func collectJSDocCallableReturns(node *ast.Node, returns *[]*ast.Node, inInterse
 		start := len(*returns)
 		for _, member := range members {
 			if member.Kind == ast.KindCallSignature {
-				if member.Type() == nil || len(member.TypeParameters()) != 0 {
+				if len(member.TypeParameters()) != 0 || member.Type() == nil {
 					return false
 				}
 				*returns = append(*returns, member.Type())
 			}
 		}
 		return len(*returns) > start || (inIntersection && len(members) > 0)
+	case ast.KindTypeReference:
+		return inIntersection && isJSDocGenericObject(node)
 	}
 	return false
 }
 
-func callableJSDoc(ctx rule.RuleContext, host *ast.Node) ([]*ast.Node, string) {
+func isJSDocGenericObject(node *ast.Node) bool {
+	if node == nil || !ast.IsTypeReferenceNode(node) || !utils.IsJSDocSyntaxNode(node) || len(node.TypeArguments()) == 0 {
+		return false
+	}
+	name := node.AsTypeReferenceNode().TypeName
+	return ast.IsIdentifier(name) && name.Text() == "Object"
+}
+
+func isJSDocNonCallableIntersectionObject(member *ast.Node) bool {
+	if isJSDocGenericObject(member) {
+		return true
+	}
+	if member.Kind == ast.KindTypeLiteral {
+		members := member.AsTypeLiteralNode().Members.Nodes
+		return len(members) > 0 && !slices.ContainsFunc(members, func(part *ast.Node) bool { return part.Kind == ast.KindCallSignature })
+	}
+	return false
+}
+
+func nextJSDocOwner(node *ast.Node) *ast.Node {
+	origin := node
+	for node != nil && node.Parent != nil {
+		parent := node.Parent
+		// Grouping parentheses and synthetic JSDoc cast wrappers are not AST
+		// comment owners in ESTree; walk through them to the enclosing owner.
+		if (parent.Kind == ast.KindParenthesizedExpression || utils.IsJSDocTypeCastWrapper(parent)) &&
+			parent.Expression() == node {
+			node = parent
+			continue
+		}
+		switch parent.Kind {
+		case ast.KindAsExpression, ast.KindTypeAssertionExpression,
+			ast.KindNonNullExpression, ast.KindSatisfiesExpression, ast.KindExpressionWithTypeArguments:
+			if parent.Expression() == node {
+				return parent
+			}
+			return nil
+		case ast.KindVariableDeclaration:
+			if parent.AsVariableDeclaration().Initializer == node {
+				return parent
+			}
+			return nil
+		case ast.KindVariableDeclarationList:
+			// Statement-level JSDoc only describes a single declarator.
+			if len(parent.AsVariableDeclarationList().Declarations.Nodes) == 1 {
+				return parent
+			}
+			return nil
+		case ast.KindVariableStatement:
+			return parent
+		case ast.KindBinaryExpression:
+			bin := parent.AsBinaryExpression()
+			if bin.OperatorToken != nil && bin.OperatorToken.Kind == ast.KindEqualsToken && bin.Right == node {
+				if exprStmt := utils.ESTreeParent(parent); exprStmt != nil && exprStmt.Kind == ast.KindExpressionStatement {
+					return parent
+				}
+			}
+			return nil
+		case ast.KindExpressionStatement:
+			if origin.Kind == ast.KindBinaryExpression && origin.AsBinaryExpression().OperatorToken != nil &&
+				origin.AsBinaryExpression().OperatorToken.Kind == ast.KindEqualsToken {
+				return parent
+			}
+			return nil
+		case ast.KindPropertyAssignment, ast.KindPropertyDeclaration:
+			if parent.Initializer() == node {
+				return parent
+			}
+			return nil
+		case ast.KindExportAssignment:
+			if !parent.AsExportAssignment().IsExportEquals && parent.Expression() == node {
+				return parent
+			}
+			return nil
+		default:
+			return nil
+		}
+	}
+	return nil
+}
+
+func closestJSDocComment(ctx rule.RuleContext, host *ast.Node, walkOwners bool) (*ast.Node, string) {
 	if ctx.SourceFile == nil {
 		return nil, ""
 	}
 	source := ctx.SourceFile.Text()
-	if docs := host.JSDoc(ctx.SourceFile); len(docs) != 0 {
-		return docs, source
+	for owner := host; owner != nil; {
+		doc, docSource, stopped := directClosestJSDocComment(ctx, owner, source)
+		if stopped {
+			if doc == nil || isIgnoredJSDocBlock(doc) {
+				return nil, ""
+			}
+			return doc, docSource
+		}
+		if !walkOwners {
+			return nil, ""
+		}
+		owner = nextJSDocOwner(owner)
 	}
-	// tsgo may attach a same-line JSDoc as trailing trivia of the previous
-	// statement. Use the closest comment in this node's leading trivia.
+	return nil, ""
+}
+
+func directClosestJSDocComment(ctx rule.RuleContext, owner *ast.Node, source string) (doc *ast.Node, docSource string, stopped bool) {
+	docs := owner.JSDoc(ctx.SourceFile)
 	if ctx.Comments == nil {
-		return nil, ""
+		if len(docs) == 0 {
+			return nil, "", false
+		}
+		return docs[len(docs)-1], source, true
 	}
-	start, end := host.Pos(), scanner.SkipTrivia(source, host.Pos())
-	if !strings.Contains(source[start:end], "/**") {
-		return nil, ""
+	// In tsgo, `export` and `export default` are modifiers on the declaration
+	// itself rather than a separate wrapper node. Check for a JSDoc comment
+	// between `export`/`default` and the declaration first so it takes priority
+	// over comments before `export` (matching ESTree's `[node, exportParent]`).
+	if innerStart, ok := exportModifierEnd(owner); ok {
+		innerEnd := scanner.SkipTrivia(source, innerStart)
+		if doc, docSource, stopped := findClosestJSDocInSpan(ctx, owner, docs, source, innerStart, innerEnd); stopped {
+			return doc, docSource, true
+		}
+	}
+	start := owner.Pos()
+	end := scanner.SkipTrivia(source, start)
+	return findClosestJSDocInSpan(ctx, owner, docs, source, start, end)
+}
+
+func exportModifierEnd(node *ast.Node) (int, bool) {
+	if node == nil {
+		return 0, false
+	}
+	end := -1
+	for _, mod := range node.ModifierNodes() {
+		if mod.Kind == ast.KindExportKeyword || mod.Kind == ast.KindDefaultKeyword {
+			end = mod.End()
+		}
+	}
+	return end, end >= 0
+}
+
+func findClosestJSDocInSpan(ctx rule.RuleContext, owner *ast.Node, docs []*ast.Node, source string, start, end int) (doc *ast.Node, docSource string, stopped bool) {
+	if end <= start {
+		return nil, "", false
 	}
 	comments := utils.CommentsInSpan(ctx.Comments.All(), start, end)
-	if len(comments) == 0 {
-		return nil, ""
+	for i := len(comments) - 1; i >= 0; i-- {
+		comment := comments[i]
+		if comment.Pos() < start || comment.End() > end {
+			continue
+		}
+		if utils.IsDirectiveComment(comment.Kind, ecmascript.StringTrim(utils.CommentValue(source, comment))) {
+			continue
+		}
+		if comment.Kind != ast.KindMultiLineCommentTrivia || comment.End()-comment.Pos() < 5 || !strings.HasPrefix(source[comment.Pos():comment.End()], "/**") {
+			return nil, "", true
+		}
+		for j := len(docs) - 1; j >= 0; j-- {
+			if docs[j].Pos() == comment.Pos() {
+				return docs[j], source, true
+			}
+		}
+		// tsgo may attach a same-line or post-export JSDoc outside owner.JSDoc.
+		// Parse this comment in the owner's lexical scope.
+		text := source[comment.Pos():comment.End()]
+		if parsed := parseCallableJSDoc(text, owner); len(parsed) != 0 {
+			return parsed[len(parsed)-1], text, true
+		}
+		return nil, "", true
 	}
-	comment := comments[len(comments)-1]
-	if comment.Pos() < start || comment.End() > end || comment.Kind != ast.KindMultiLineCommentTrivia {
-		return nil, ""
+	return nil, "", false
+}
+
+func isIgnoredJSDocBlock(doc *ast.Node) bool {
+	if doc == nil {
+		return true
 	}
-	text := source[comment.Pos():comment.End()]
-	return parseCallableJSDoc(text, host), text
+	tags := doc.AsJSDoc().Tags
+	if tags == nil {
+		return false
+	}
+	for _, tag := range tags.Nodes {
+		switch tag.Kind {
+		case ast.KindJSDocTypedefTag, ast.KindJSDocCallbackTag, ast.KindJSDocOverloadTag:
+			return true
+		}
+	}
+	return false
+}
+
+func uniqueJSDocTypeTag(doc *ast.Node, source string, scope *ast.Node, recoverJSDoc bool) *ast.Node {
+	if doc == nil || doc.AsJSDoc().Tags == nil {
+		return nil
+	}
+	var match *ast.Node
+	for _, tag := range doc.AsJSDoc().Tags.Nodes {
+		if tag.Kind != ast.KindJSDocTypeTag {
+			continue
+		}
+		if match != nil {
+			return nil
+		}
+		match = tag
+	}
+	if match == nil || match.AsJSDocTypeTag().TypeExpression == nil {
+		return nil
+	}
+	if recoverJSDoc && source != "" {
+		match, _ = adaptClosureCallableTag(match, source, scope)
+	}
+	if expr := match.AsJSDocTypeTag().TypeExpression; expr != nil {
+		return expr.Type()
+	}
+	return nil
+}
+
+func uniqueJSDocParamTag(doc *ast.Node, paramName, source string, scope *ast.Node, recoverJSDoc bool) (annotation *ast.Node, optional bool) {
+	if doc == nil || doc.AsJSDoc().Tags == nil {
+		return nil, false
+	}
+	var found bool
+	for _, tag := range doc.AsJSDoc().Tags.Nodes {
+		if tag.Kind != ast.KindJSDocParameterTag {
+			continue
+		}
+		param := tag.AsJSDocParameterOrPropertyTag()
+		if param.Name() == nil || !ast.IsIdentifier(param.Name()) {
+			continue
+		}
+		nameText := param.Name().Text()
+		if nameText != "" && nameText != paramName {
+			continue
+		}
+		tagSource := source
+		if param.TypeExpression != nil && source != "" && recoverJSDoc {
+			tag, tagSource = adaptClosureCallableTag(tag, source, scope)
+			param = tag.AsJSDocParameterOrPropertyTag()
+		}
+		if param.Name() == nil || !ast.IsIdentifier(param.Name()) || param.Name().Text() != paramName {
+			continue
+		}
+		if !hasValidJSDocParamNameBoundary(tag, param, tagSource) {
+			continue
+		}
+		if found {
+			return nil, false
+		}
+		found = true
+		if param.TypeExpression != nil {
+			annotation = param.TypeExpression.Type()
+		}
+		optional = param.IsBracketed || (annotation != nil && ast.IsJSDocOptionalType(annotation))
+	}
+	return annotation, optional
+}
+
+func hasValidJSDocParamNameBoundary(tag *ast.Node, param *ast.JSDocParameterOrPropertyTag, source string) bool {
+	if source == "" || tag == nil || param == nil || param.Name() == nil {
+		return true
+	}
+	nameEnd := param.Name().End()
+	limit := min(tag.End(), len(source))
+	if nameEnd < 0 || nameEnd > limit {
+		return true
+	}
+	rest := source[nameEnd:limit]
+	if param.IsBracketed {
+		for len(rest) > 0 {
+			r, size := utf8.DecodeRuneInString(rest)
+			if !ecmascript.IsWhiteSpaceOrLineTerminator(r) {
+				break
+			}
+			rest = rest[size:]
+		}
+		if len(rest) == 0 {
+			return false
+		}
+		switch rest[0] {
+		case '=':
+			return true
+		case ']':
+			if len(rest) == 1 {
+				return true
+			}
+			next, _ := utf8.DecodeRuneInString(rest[1:])
+			return ecmascript.IsWhiteSpaceOrLineTerminator(next)
+		default:
+			return false
+		}
+	}
+	if len(rest) == 0 {
+		return true
+	}
+	next, _ := utf8.DecodeRuneInString(rest)
+	return ecmascript.IsWhiteSpaceOrLineTerminator(next)
+}
+
+func uniqueJSDocReturnTag(doc *ast.Node, allowTypeTag bool, source string, scope *ast.Node, recoverJSDoc bool) *ast.Node {
+	if doc == nil || doc.AsJSDoc().Tags == nil {
+		return nil
+	}
+	var match *ast.Node
+	for _, tag := range doc.AsJSDoc().Tags.Nodes {
+		if tag.Kind != ast.KindJSDocReturnTag && (!allowTypeTag || tag.Kind != ast.KindJSDocTypeTag) {
+			continue
+		}
+		if match != nil {
+			return nil
+		}
+		match = tag
+	}
+	if match == nil || match.TypeExpression() == nil {
+		return nil
+	}
+	if recoverJSDoc && source != "" {
+		match, _ = adaptClosureCallableTag(match, source, scope)
+	}
+	if expr := match.TypeExpression(); expr != nil {
+		return expr.Type()
+	}
+	return nil
 }
 
 func parseCallableJSDoc(comment string, scope *ast.Node) []*ast.Node {
@@ -426,30 +699,58 @@ func parseCallableJSDoc(comment string, scope *ast.Node) []*ast.Node {
 	return docs
 }
 
-func adaptClosureCallableTag(tag *ast.Node, source string, scope *ast.Node) *ast.Node {
-	expression := tag.TypeExpression()
-	raw := source[expression.Pos():tag.End()]
-	if !strings.Contains(raw, "function") || !containsClosureCallableType(expression.Type()) {
-		return tag
+func adaptJSDocCastType(ctx rule.RuleContext, cast *ast.Node) *ast.Node {
+	typeNode := cast.Type()
+	if !utils.IsJSDocSyntaxNode(typeNode) || !containsClosureCallableType(typeNode) || cast.Parent == nil {
+		return typeNode
 	}
-	end := closureTypeEnd(raw)
+	doc, source := closestJSDocComment(ctx, cast.Parent, false)
+	if adapted := uniqueJSDocTypeTag(doc, source, cast, true); adapted != nil {
+		return adapted
+	}
+	return typeNode
+}
+
+func adaptClosureCallableTag(tag *ast.Node, source string, scope *ast.Node) (*ast.Node, string) {
+	if tag == nil {
+		return nil, source
+	}
+	switch tag.Kind {
+	case ast.KindJSDocParameterTag, ast.KindJSDocTypeTag, ast.KindJSDocReturnTag:
+	default:
+		return tag, source
+	}
+	expression := tag.TypeExpression()
+	if expression == nil {
+		return tag, source
+	}
+	raw := source[expression.Pos():tag.End()]
+	brace := strings.IndexByte(raw, '{')
+	if brace < 0 {
+		return tag, source
+	}
+	braced := raw[brace:]
+	if !strings.Contains(braced, "function") {
+		return tag, source
+	}
+	end := closureTypeEnd(braced)
 	if end == 0 {
-		return tag
+		return tag, source
 	}
 	// Call signatures preserve the grouping of Closure callables under ? and !.
-	normalized, changed := normalizeClosureFunctionTypes(raw[1 : end-1])
+	normalized, changed := normalizeClosureFunctionTypes(braced[1 : end-1])
 	if !changed {
-		return tag
+		return tag, source
 	}
-	comment := "/** " + source[tag.Pos():expression.Pos()] + "{" + normalized + raw[end-1:] + " */"
+	comment := "/** " + source[tag.Pos():expression.Pos()+brace] + "{" + normalized + braced[end-1:] + " */"
 	for _, doc := range parseCallableJSDoc(comment, scope) {
 		if tags := doc.AsJSDoc().Tags; tags != nil && len(tags.Nodes) != 0 {
 			if parsed := tags.Nodes[0]; parsed.Kind == tag.Kind && parsed.TypeExpression() != nil {
-				return parsed
+				return parsed, comment
 			}
 		}
 	}
-	return tag
+	return tag, source
 }
 
 func containsClosureCallableType(node *ast.Node) bool {

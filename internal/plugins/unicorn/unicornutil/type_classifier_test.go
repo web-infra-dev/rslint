@@ -475,6 +475,114 @@ function logicalCheck(config) {
 	assert.Assert(t, !IsKnownNonIndexedCollectionWithOptions(jsCtx, binaries[1], prodOpts)) // config && new Items(1, 2) stays unknown
 }
 
+func TestIsKnownNonArrayWithOptionsAndThisSyntax(t *testing.T) {
+	root := fixtures.GetRootDir()
+	jsPath := tspath.ResolvePath(root.Dir, "this-syntax-js.js")
+	tsPath := tspath.ResolvePath(root.Dir, "this-syntax-ts.ts")
+	jsCode := `
+const obj = {
+	method() { return this; },
+	fn: function() { return this; },
+	arrow: () => this,
+};
+class Custom {
+	field = this;
+	method() { return this; }
+}
+class Sub extends Array {
+	field = this;
+	static s = this;
+	static { void this; }
+	method() { return this; }
+	static sm() { return this; }
+}
+void new Uint8Array();
+`
+	tsCode := `
+interface Custom { splice(i: number): string[]; }
+interface MergedArray { tag: string; }
+class MergedArray extends Array<number> {}
+function withCustom(this: Custom) { return this; }
+function withArray(this: string[]) { return this; }
+declare const bytes: Uint8Array;
+declare const mixed: string[] | Custom;
+void bytes;
+void mixed;
+void new MergedArray();
+`
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{jsPath: jsCode, tsPath: tsCode})
+	program, err := hostfs.CreateProgram(true, fs, root.Dir, "tsconfig.json", hostfs.CreateCompilerHost(root.Dir, fs))
+	assert.NilError(t, err)
+
+	opts := ArrayReceiverOptions{
+		CheckArrayProducers:        true,
+		CheckClassHeritage:         true,
+		CheckClassSyntax:           true,
+		ReadJSDoc:                  true,
+		TreatMixedUnionAsNonTarget: true,
+	}
+
+	jsSF := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(jsPath))
+	jsCtx := rule.RuleContext{
+		SourceFile: jsSF,
+		Refs:       ruleruntime.NewRefStore(jsSF, program.Options(), nil, ruleruntime.RefStoreInit{}),
+	}
+	var jsThis []*ast.Node
+	var jsNew *ast.Node
+	var walkJS func(*ast.Node) bool
+	walkJS = func(node *ast.Node) bool {
+		if node != nil {
+			switch node.Kind {
+			case ast.KindThisKeyword:
+				jsThis = append(jsThis, node)
+			case ast.KindNewExpression:
+				jsNew = node
+			}
+		}
+		return node.ForEachChild(walkJS)
+	}
+	walkJS(jsSF.AsNode())
+	assert.Equal(t, len(jsThis), 10)
+	assert.Assert(t, IsKnownNonArrayWithOptions(jsCtx, jsThis[0], opts))  // obj.method
+	assert.Assert(t, IsKnownNonArrayWithOptions(jsCtx, jsThis[1], opts))  // obj.fn
+	assert.Assert(t, !IsKnownNonArrayWithOptions(jsCtx, jsThis[2], opts)) // obj.arrow (outer this -> unknown)
+	assert.Assert(t, IsKnownNonArrayWithOptions(jsCtx, jsThis[3], opts))  // Custom.field
+	assert.Assert(t, IsKnownNonArrayWithOptions(jsCtx, jsThis[4], opts))  // Custom.method
+	assert.Assert(t, !IsKnownNonArrayWithOptions(jsCtx, jsThis[5], opts)) // Sub.field
+	assert.Assert(t, IsKnownNonArrayWithOptions(jsCtx, jsThis[6], opts))  // Sub.s (static field)
+	assert.Assert(t, IsKnownNonArrayWithOptions(jsCtx, jsThis[7], opts))  // Sub static block
+	assert.Assert(t, !IsKnownNonArrayWithOptions(jsCtx, jsThis[8], opts)) // Sub.method
+	assert.Assert(t, IsKnownNonArrayWithOptions(jsCtx, jsThis[9], opts))  // Sub.sm (static method)
+	assert.Assert(t, IsKnownNonArrayWithOptions(jsCtx, jsNew, opts))      // new Uint8Array()
+
+	tsSF := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(tsPath))
+	tsCtx := rule.RuleContext{
+		SourceFile: tsSF,
+		Refs:       ruleruntime.NewRefStore(tsSF, program.Options(), nil, ruleruntime.RefStoreInit{}),
+	}
+	var tsThis []*ast.Node
+	var tsNew *ast.Node
+	var walkTS func(*ast.Node) bool
+	walkTS = func(node *ast.Node) bool {
+		if node != nil {
+			switch node.Kind {
+			case ast.KindThisKeyword:
+				tsThis = append(tsThis, node)
+			case ast.KindNewExpression:
+				tsNew = node
+			}
+		}
+		return node.ForEachChild(walkTS)
+	}
+	walkTS(tsSF.AsNode())
+	assert.Equal(t, len(tsThis), 2)
+	assert.Assert(t, IsKnownNonArrayWithOptions(tsCtx, tsThis[0], opts))  // withCustom
+	assert.Assert(t, !IsKnownNonArrayWithOptions(tsCtx, tsThis[1], opts)) // withArray
+	assert.Assert(t, IsKnownNonArrayWithOptions(tsCtx, findReferenceIdentifier(t, tsSF, "bytes"), opts))
+	assert.Assert(t, IsKnownNonArrayWithOptions(tsCtx, findReferenceIdentifier(t, tsSF, "mixed"), opts))
+	assert.Assert(t, !IsKnownNonArrayWithOptions(tsCtx, tsNew, opts)) // new MergedArray()
+}
+
 func findReferenceIdentifier(t *testing.T, sourceFile *ast.SourceFile, name string) *ast.Node {
 	t.Helper()
 	var found *ast.Node
