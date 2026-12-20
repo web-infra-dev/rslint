@@ -180,6 +180,7 @@ estree
 esutils
 eszett
 Ethi
+eventemitter
 exclam
 execdir
 extensionless
