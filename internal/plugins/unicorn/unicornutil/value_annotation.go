@@ -235,6 +235,9 @@ func CallableReturnTypeAnnotation(ctx rule.RuleContext, declaration *ast.Node) *
 		if result := callableBindingReturnType(annotation); result != nil {
 			return result
 		}
+		if annotation != nil && !utils.IsJSDocSyntaxNode(annotation) {
+			return nil
+		}
 	} else if annotation != nil {
 		return annotation
 	}

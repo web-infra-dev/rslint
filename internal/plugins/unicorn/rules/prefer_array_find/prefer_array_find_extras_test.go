@@ -97,6 +97,8 @@ func TestPreferArrayFindExtras(t *testing.T) {
 		autofixCase("case.ts", `declare const values: (string | number)[]; const first = values.filter<string>((x): x is string => typeof x === 'string')[0];`, errZeroIndex, `declare const values: (string | number)[]; const first = values.find<string>((x): x is string => typeof x === 'string');`),
 		// Generic callable binding whose call result instantiates to an array.
 		autofixCase("case.ts", `declare const copy: <T extends { length: number }>(x: T) => T; const first = copy([1, 2]).filter(x => x > 0)[0];`, errZeroIndex, `declare const copy: <T extends { length: number }>(x: T) => T; const first = copy([1, 2]).find(x => x > 0);`),
+		// Explicit TypeScript return type on an arrow initializer takes precedence over JSDoc on the variable.
+		autofixCase("case.ts", `/** @returns {{ length: number }} */ const get = (): number[] => [1, 2]; const first = get().filter(x => x > 0)[0];`, errZeroIndex, `/** @returns {{ length: number }} */ const get = (): number[] => [1, 2]; const first = get().find(x => x > 0);`),
 		// Authored TypeScript assertion on callback keeps edit as suggestion.
 		suggestCase("case.ts", `declare const values: number[]; const first = values.filter((x => x > 0) as (x: number) => boolean)[0];`, errZeroIndex, "find", `declare const values: number[]; const first = values.find((x => x > 0) as (x: number) => boolean);`),
 		// Side effects in callbacks that downgrade autofix to suggestion.

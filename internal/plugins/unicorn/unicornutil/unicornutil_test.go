@@ -70,6 +70,12 @@ func TestArrayFactoryReturnAnnotationsWithoutChecker(t *testing.T) {
 		{"declared-generic-callable", "declare const copy: <T extends {length: number}>(x: T) => T; const value = copy([1, 2]); check(value);", "case.ts", false},
 		{"generic-arrow", "const id = <T extends {length: number}>(x: T): T => x; const value = id([1, 2]); check(value);", "case.ts", false},
 		{"generic-function", "function id<T extends {length: number}>(x: T): T { return x; } const value = id([1, 2]); check(value);", "case.ts", false},
+		{"ts-arrow-beats-jsdoc", "/** @returns {{length: number}} */ const get = (): number[] => [1, 2]; const value = get(); check(value);", "case.ts", false},
+		{"ts-fn-expr-beats-jsdoc", "/** @returns {{length: number}} */ const get = function(): number[] { return [1, 2]; }; const value = get(); check(value);", "case.ts", false},
+		{"ts-non-array-arrow-beats-jsdoc", "/** @returns {number[]} */ const get = (): {length: number} => ({length: 1}); const value = get(); check(value);", "case.ts", true},
+		{"ts-any-arrow-beats-jsdoc", "/** @returns {{length: number}} */ const get = (): any => [1, 2]; const value = get(); check(value);", "case.ts", false},
+		{"ts-assertion-beats-jsdoc", "/** @returns {{length: number}} */ const get = (() => [1, 2]) as () => number[]; const value = get(); check(value);", "case.ts", false},
+		{"ts-alias-beats-jsdoc", "function base(): number[] { return [1, 2]; } /** @returns {{length: number}} */ const get = base; const value = get(); check(value);", "case.ts", false},
 		{"jsdoc-callable", "/** @type {function(): {length: number}} */ const make = () => ({length: 0}); const value = make(); check(value);", "case.js", true},
 		{"jsdoc-callable-multiline", "/**\n * @type {function(number): {\n *   length: number\n * }}\n */ const make = n => ({length: n}); const value = make(0); check(value);", "case.js", true},
 		{"jsdoc-callable-reference", "class Result { length = 0; }\n/** @type {function(): Result} */\nconst make = () => new Result(); const value = make(); check(value);", "case.js", true},
@@ -841,6 +847,10 @@ func TestShouldSkipKnownNonArrayReceiverWithOptions(t *testing.T) {
 		{"generic-callable-array", "declare const copy: <T extends { length: number }>(x: T) => T; check(copy([1, 2]));", "file.ts", false},
 		{"generic-callable-non-array", "declare const copy: <T extends { length: number }>(x: T) => T; check(copy({ length: 1 }));", "file.ts", true},
 		{"jsdoc-overloaded-callable-ts", "/** @type {(() => { length: number }) | (() => string)} */ const make = () => ''; check(make());", "file.ts", true},
+		{"ts-arrow-beats-jsdoc", "/** @returns {{ length: number }} */ const get = (): number[] => [1, 2]; check(get());", "file.ts", false},
+		{"ts-fn-expr-beats-jsdoc", "/** @returns {{ length: number }} */ const get = function (): number[] { return [1, 2]; }; check(get());", "file.ts", false},
+		{"ts-non-array-arrow-beats-jsdoc", "/** @returns {number[]} */ const get = (): { length: number } => ({ length: 1 }); check(get());", "file.ts", true},
+		{"ts-alias-beats-jsdoc", "function base(): number[] { return [1, 2]; } /** @returns {{ length: number }} */ const get = base; check(get());", "file.ts", false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			testRule := rule.Rule{
