@@ -61,7 +61,7 @@ This rule has no options.
   new EventEmitter();
   ```
 
-- **Outer-scope evaluation for parameter defaults, `switch` discriminants, and parameter decorators**: Expressions that execute before an inner scope is entered — function parameter defaults, `switch` discriminants, and TypeScript parameter decorators — resolve `EventEmitter` in the enclosing outer scope (matching runtime behavior), whereas `eslint-plugin-unicorn` v81.0.2 resolves them against declarations inside the function body, `switch` cases, or parameter list. For example, Rslint reports the first snippet and skips the next two, while `eslint-plugin-unicorn` v81.0.2 does the opposite (and swapping the package names reverses the results):
+- **Outer-scope evaluation for parameter defaults, `switch` discriminants, and parameter decorators**: Expressions that execute before an inner scope is entered — function parameter defaults, `switch` discriminants, and TypeScript parameter decorators — resolve `EventEmitter` in the enclosing outer scope (matching runtime behavior), whereas `eslint-plugin-unicorn` v81.0.2 resolves them against declarations inside the function body, `switch` cases, or parameter list. For example, Rslint reports the first snippet and skips the next two, while `eslint-plugin-unicorn` v81.0.2 does the opposite. Swapping the package names in the first two examples reverses both tools' results; in the decorator example, changing the outer import to `node:events` makes both tools report:
 
   ```javascript
   import { EventEmitter } from 'node:events';
@@ -104,7 +104,7 @@ This rule has no options.
   new EventEmitter();
   ```
 
-  The same applies to the `.EventEmitter` member form (`const EventEmitter = (await (import('eventemitter3'))).EventEmitter;`). Keep `await import(...)` on the same line without extra parentheses, place it inside an `async` function, or mark the file as a module (for example with `export {};` or `compilerOptions.moduleDetection: "force"` in `tsconfig.json`) so it is recognized as an ignored import.
+  The parenthesized form also affects `.EventEmitter` member access (`const EventEmitter = (await (import('eventemitter3'))).EventEmitter;`), while a line break between `await` and `import(...)` inside the parenthesized member expression (`const EventEmitter = (await\n  import('eventemitter3')).EventEmitter;`) produces a syntax error when the file is not treated as a module. Keep `await import(...)` on the same line without extra parentheses, place it inside an `async` function, or mark the file as a module (for example with `export {};` or `compilerOptions.moduleDetection: "force"` in `tsconfig.json`) so it is recognized as an ignored import.
 
 ## Original Documentation
 
