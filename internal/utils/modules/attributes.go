@@ -8,6 +8,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/binder"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
 )
 
 // AttributeState describes how precisely a module reference's import
@@ -76,9 +77,9 @@ func staticImportAttributes(node *ast.Node) ImportAttributes {
 		return ImportAttributes{State: AttributesNone}
 	}
 	attributes := node.AsImportAttributes()
-	if attributes.Token != ast.KindWithKeyword {
-		// The parser recovers `assert` into this node, but it is not `with` and
-		// does not carry the same semantics.
+	if attributes.Token != ast.KindWithKeyword || node.Flags&ast.NodeFlagsThisNodeHasError != 0 {
+		// The parser recovers `assert` and malformed `with` clauses into this
+		// node, but neither carries valid `with` import attribute semantics.
 		return unknownImportAttributes(node, AttributesInvalid)
 	}
 	list := attributes.Attributes
@@ -87,15 +88,19 @@ func staticImportAttributes(node *ast.Node) ImportAttributes {
 	}
 	entries := make([]ImportAttribute, 0, len(list.Nodes))
 	for _, attributeNode := range list.Nodes {
-		if attributeNode == nil || attributeNode.Kind != ast.KindImportAttribute {
+		if attributeNode == nil || attributeNode.Kind != ast.KindImportAttribute || attributeNode.Flags&ast.NodeFlagsThisNodeHasError != 0 {
 			return unknownImportAttributes(node, AttributesInvalid)
 		}
 		attribute := attributeNode.AsImportAttribute()
 		name := attribute.Name()
-		if name == nil || attribute.Value == nil || !ast.IsStringLiteralLike(attribute.Value) {
+		if name == nil || attribute.Value == nil || !ast.IsStringLiteral(attribute.Value) ||
+			name.Flags&ast.NodeFlagsThisNodeHasError != 0 || attribute.Value.Flags&ast.NodeFlagsThisNodeHasError != 0 {
 			return unknownImportAttributes(node, AttributesInvalid)
 		}
-		entries = append(entries, ImportAttribute{Name: name.Text(), Value: attribute.Value.Text()})
+		entries = append(entries, ImportAttribute{
+			Name:  ecmascript.CombineSurrogatePairs(name.Text()),
+			Value: ecmascript.CombineSurrogatePairs(attribute.Value.Text()),
+		})
 	}
 	if hasDuplicateAttributeNames(entries) {
 		return unknownImportAttributes(node, AttributesInvalid)
@@ -145,7 +150,10 @@ func dynamicImportAttributes(call *ast.CallExpression) ImportAttributes {
 		if !ok || value == nil || !ast.IsStringLiteralLike(value) {
 			return unknownImportAttributes(with, AttributesDynamic)
 		}
-		entries = append(entries, ImportAttribute{Name: name, Value: value.Text()})
+		entries = append(entries, ImportAttribute{
+			Name:  name,
+			Value: ecmascript.CombineSurrogatePairs(value.Text()),
+		})
 	}
 	if hasDuplicateAttributeNames(entries) {
 		return unknownImportAttributes(with, AttributesDynamic)
@@ -312,12 +320,12 @@ func staticAttributeName(node *ast.Node) (string, bool) {
 		if expression == nil || !ast.IsStringLiteralLike(expression) && expression.Kind != ast.KindNumericLiteral {
 			return "", false
 		}
-		return expression.Text(), true
+		return ecmascript.CombineSurrogatePairs(expression.Text()), true
 	}
 	if node.Kind != ast.KindIdentifier && !ast.IsStringLiteralLike(node) && node.Kind != ast.KindNumericLiteral {
 		return "", false
 	}
-	return node.Text(), true
+	return ecmascript.CombineSurrogatePairs(node.Text()), true
 }
 
 func knownImportAttributes(node *ast.Node, entries []ImportAttribute) ImportAttributes {

@@ -336,3 +336,76 @@ func TestImportAttributesRejectAssertKeyword(t *testing.T) {
 		t.Errorf("with state = (%v, %q), want static and distinct from assert", got.State, got.Key())
 	}
 }
+
+func TestImportAttributesRejectMalformedAndTemplateValues(t *testing.T) {
+	cases := []struct {
+		name string
+		code string
+		want AttributeState
+	}{
+		{
+			name: "template literal value",
+			code: "import a from './data.json' with { type: `json` };",
+			want: AttributesInvalid,
+		},
+		{
+			name: "missing opening brace",
+			code: `import b from "./data.json" with;`,
+			want: AttributesInvalid,
+		},
+		{
+			name: "unclosed brace",
+			code: `import c from "./data.json" with {;`,
+			want: AttributesInvalid,
+		},
+		{
+			name: "missing colon",
+			code: `import d from "./data.json" with { type "json" };`,
+			want: AttributesInvalid,
+		},
+		{
+			name: "valid trailing comma",
+			code: `import e from "./data.json" with { type: "json", };`,
+			want: AttributesStatic,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			file := parseModuleSpecifierCacheFile(tc.code)
+			sources := Collect(file, ESModuleReferences)
+			if len(sources) != 1 {
+				t.Fatalf("collected %d sources, want 1", len(sources))
+			}
+			if got := sources[0].Attributes().State; got != tc.want {
+				t.Errorf("state = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestImportAttributesCanonicalizeLineContinuedSurrogatePairs(t *testing.T) {
+	file := parseModuleSpecifierCacheFile(
+		"import a from './m' with { '🚀': '🚀' };\n" +
+			"import b from './m' with { '\\ud83d\\\n\\ude80': '\\ud83d\\\n\\ude80' };\n" +
+			"import('./m', { with: { '\\ud83d\\\n\\ude80': '\\ud83d\\\n\\ude80' } });\n" +
+			"import dup from './m' with { '🚀': 'a', '\\ud83d\\\n\\ude80': 'b' };\n",
+	)
+	sources := Collect(file, ESModuleReferences)
+	if len(sources) != 4 {
+		t.Fatalf("collected %d sources, want 4", len(sources))
+	}
+	wantKey := sources[0].Attributes().Key()
+	for i := 1; i <= 2; i++ {
+		got := sources[i].Attributes()
+		if got.State != AttributesStatic || got.Key() != wantKey {
+			t.Errorf("source %d = (%v, %q), want static %q", i, got.State, got.Key(), wantKey)
+		}
+		if val, ok := got.Value("🚀"); !ok || val != "🚀" {
+			t.Errorf("source %d Value(\"🚀\") = (%q, %v), want (\"🚀\", true)", i, val, ok)
+		}
+	}
+	if got := sources[3].Attributes().State; got != AttributesInvalid {
+		t.Errorf("duplicate surrogate-split attribute state = %v, want AttributesInvalid", got)
+	}
+}
