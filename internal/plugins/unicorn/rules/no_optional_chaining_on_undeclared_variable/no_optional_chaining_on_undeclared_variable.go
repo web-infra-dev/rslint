@@ -84,7 +84,7 @@ func isUndeclaredRuntimeVariable(ctx *rule.RuleContext, identifier *ast.Node) bo
 		return false
 	}
 	if ctx.Refs == nil {
-		if name == "arguments" && isInNonArrowFunctionScope(identifier) {
+		if name == "arguments" && hasEnclosingNonArrowFunction(identifier) {
 			return false
 		}
 		return !utils.IsShadowed(identifier, name)
@@ -110,20 +110,21 @@ func isUndeclaredRuntimeVariable(ctx *rule.RuleContext, identifier *ast.Node) bo
 }
 
 func isRuntimeDeclaredSymbol(sym *ast.Symbol, identifier *ast.Node, sf *ast.SourceFile) bool {
-	if hasAuthoredRuntimeDeclaration(sym, sf) {
+	if hasAuthoredRuntimeDeclaration(sym, identifier, sf) {
 		return true
 	}
-	return sym.Flags()&ast.SymbolFlagsTransient != 0 &&
-		sym.Name() == "arguments" &&
-		isInNonArrowFunctionScope(identifier)
+	// RefStore (with NameResolver and its computed-property/decorator barriers)
+	// resolves the transient `arguments` symbol only when an enclosing non-arrow
+	// function binds `arguments` at identifier's scope.
+	return sym.Flags()&ast.SymbolFlagsTransient != 0 && sym.Name() == "arguments"
 }
 
 // hasAuthoredRuntimeDeclaration reports whether sym has at least one authored
-// lexical runtime declaration in sf. Using a strict allowlist excludes
-// type-only declarations/imports, export specifiers, JSDoc-synthesized nodes,
-// ambient augmentations, and CommonJS binder-synthesized SourceFile / property
-// assignment entries.
-func hasAuthoredRuntimeDeclaration(sym *ast.Symbol, sf *ast.SourceFile) bool {
+// lexical runtime declaration in sf visible at identifier. Using a strict
+// allowlist excludes type-only declarations/imports, export specifiers,
+// JSDoc-synthesized nodes, out-of-scope ambient augmentations, and CommonJS
+// binder-synthesized SourceFile / property assignment entries.
+func hasAuthoredRuntimeDeclaration(sym *ast.Symbol, identifier *ast.Node, sf *ast.SourceFile) bool {
 	if sym == nil || sf == nil {
 		return false
 	}
@@ -132,7 +133,7 @@ func hasAuthoredRuntimeDeclaration(sym *ast.Symbol, sf *ast.SourceFile) bool {
 		if !isRuntimeDeclarationKind(decl) {
 			continue
 		}
-		if isAuthoredInFileOutsideAugmentation(decl, sourceFileNode) {
+		if isAuthoredRuntimeDeclInScope(decl, identifier, sourceFileNode) {
 			return true
 		}
 	}
@@ -165,13 +166,14 @@ func isRuntimeDeclarationKind(decl *ast.Node) bool {
 	}
 }
 
-func isAuthoredInFileOutsideAugmentation(decl, sourceFileNode *ast.Node) bool {
+func isAuthoredRuntimeDeclInScope(decl, identifier, sourceFileNode *ast.Node) bool {
 	for current := decl; current != nil; current = current.Parent {
 		if current.Flags&ast.NodeFlagsReparsed != 0 {
 			return false
 		}
 		if current.Kind == ast.KindModuleDeclaration &&
-			(ast.IsGlobalScopeAugmentation(current) || ast.IsExternalModuleAugmentation(current)) {
+			(ast.IsGlobalScopeAugmentation(current) || ast.IsExternalModuleAugmentation(current)) &&
+			!ast.IsNodeDescendantOf(identifier, current) {
 			return false
 		}
 		if current == sourceFileNode {
@@ -181,19 +183,35 @@ func isAuthoredInFileOutsideAugmentation(decl, sourceFileNode *ast.Node) bool {
 	return false
 }
 
-func isInNonArrowFunctionScope(node *ast.Node) bool {
-	if node == nil || node.Parent == nil {
-		return false
-	}
-	container := ast.GetThisContainer(node, false, false)
-	switch container.Kind {
-	case ast.KindFunctionDeclaration,
-		ast.KindFunctionExpression,
-		ast.KindMethodDeclaration,
-		ast.KindConstructor,
-		ast.KindGetAccessor,
-		ast.KindSetAccessor:
-		return container.Body() != nil
+// hasEnclosingNonArrowFunction is used only as a fallback when ctx.Refs is nil
+// (manually constructed contexts). Unlike ast.GetThisContainer, it continues
+// past enums, namespaces, and type signatures while skipping computed member
+// keys and decorators.
+func hasEnclosingNonArrowFunction(node *ast.Node) bool {
+	var prevChild *ast.Node
+	for current := node; current != nil; current = current.Parent {
+		switch current.Kind {
+		case ast.KindComputedPropertyName:
+			if current.Parent != nil {
+				current = current.Parent
+			}
+		case ast.KindDecorator:
+			if current.Parent != nil && current.Parent.Kind == ast.KindParameter && current.Parent.Parent != nil {
+				current = current.Parent.Parent
+			} else if current.Parent != nil && ast.IsClassElement(current.Parent) {
+				current = current.Parent
+			}
+		case ast.KindFunctionDeclaration,
+			ast.KindFunctionExpression,
+			ast.KindMethodDeclaration,
+			ast.KindConstructor,
+			ast.KindGetAccessor,
+			ast.KindSetAccessor:
+			if prevChild != nil && current.Body() != nil {
+				return true
+			}
+		}
+		prevChild = current
 	}
 	return false
 }

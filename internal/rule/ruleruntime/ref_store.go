@@ -55,9 +55,11 @@ type RefStore struct {
 	// still awaiting resolution; entries move into refs on first query.
 	candidates map[string][]*ast.Node
 	refs       map[*ast.Symbol][]*ast.Node
-	// authoredImports holds the local names bound by the file's own import
-	// declarations; nil until a JSDoc-synthesized binding forces the question.
-	authoredImports map[string]struct{}
+	// authoredImports maps each local name bound by an authored import
+	// declaration in this file to its real bound symbol (preferring a runtime
+	// import over a type-only import when both exist); nil until a JSDoc-
+	// synthesized binding forces the question.
+	authoredImports map[string]*ast.Symbol
 	// merged maps a raw binder symbol onto the checker-merged symbol that
 	// refs is keyed by for it; see mergedSymbol.
 	merged map[*ast.Symbol]*ast.Symbol
@@ -400,7 +402,15 @@ func (s *RefStore) stepPastBarrier(
 	result *ast.Symbol,
 	allowCheckerExports bool,
 ) (replacement *ast.Symbol, next *ast.Node, skipped bool) {
-	if scope := jsdocOnlyScope(result, name, s.sourceFile); scope != nil && !s.hasAuthoredImportBinding(name) {
+	if scope := jsdocOnlyScope(result, name, s.sourceFile); scope != nil {
+		if scope == s.sourceFile.AsNode() {
+			if authored := s.authoredImportSymbol(name); authored != nil {
+				if authored.Flags()&meaning != 0 {
+					return authored, nil, true
+				}
+				return nil, scope.Parent, true
+			}
+		}
 		if fallback := s.scopeFallbackBinding(scope, location, name, meaning, result, allowCheckerExports); fallback != nil {
 			return fallback, nil, true
 		}
@@ -749,42 +759,88 @@ func jsdocOnlyScope(symbol *ast.Symbol, name string, sf *ast.SourceFile) *ast.No
 	return nil
 }
 
-// hasAuthoredImportBinding reports whether an import declaration the file
-// spells introduces name. Two aliases cannot share one table slot, so when a
-// JSDoc `@import` tag binds a name a real import already binds, the symbol the
-// binder keeps carries only one of them — and it can be the synthesized one.
-// The authored syntax declares the name either way.
-func (s *RefStore) hasAuthoredImportBinding(name string) bool {
+// authoredImportSymbol returns the bound symbol of an authored import
+// declaration introducing name. Two aliases cannot share one table slot, so
+// when a JSDoc `@import` tag precedes a real import of the same name, the
+// binder keeps the synthesized symbol in SourceFile.Locals and creates a
+// separate symbol attached to the authored declaration node. Returning that
+// authored symbol lets every RefStore consumer observe the real declaration.
+func (s *RefStore) authoredImportSymbol(name string) *ast.Symbol {
 	if s.authoredImports == nil {
 		s.authoredImports = collectAuthoredImportBindings(s.sourceFile)
 	}
-	_, ok := s.authoredImports[name]
-	return ok
+	return s.authoredImports[name]
 }
 
-// collectAuthoredImportBindings gathers every local name bound by an import
-// declaration written in the file. The declarations reparsed from `@import`
-// tags carry their own node kind, so they never enter this set.
-func collectAuthoredImportBindings(sourceFile *ast.SourceFile) map[string]struct{} {
-	bindings := make(map[string]struct{})
+func (s *RefStore) hasAuthoredImportBinding(name string) bool {
+	return s.authoredImportSymbol(name) != nil
+}
+
+// collectAuthoredImportBindings gathers every local binding symbol introduced
+// by an import declaration written in the file. The declarations reparsed from
+// `@import` tags carry their own node kind, so they never enter this map.
+func collectAuthoredImportBindings(sourceFile *ast.SourceFile) map[string]*ast.Symbol {
+	bindings := make(map[string]*ast.Symbol)
 	if sourceFile == nil || sourceFile.Statements == nil {
 		return bindings
 	}
-	var visit func(*ast.Node) bool
-	visit = func(node *ast.Node) bool {
-		if node.Kind == ast.KindIdentifier && ast.IsDeclarationName(node) {
-			bindings[node.Text()] = struct{}{}
+	record := func(decl *ast.Node) {
+		if decl == nil {
+			return
 		}
-		node.ForEachChild(visit)
-		return false
+		name := decl.Name()
+		if name == nil || name.Kind != ast.KindIdentifier {
+			return
+		}
+		sym := decl.Symbol()
+		if sym == nil {
+			return
+		}
+		key := name.Text()
+		if existing, ok := bindings[key]; ok && !isTypeOnlyImportSymbol(existing) {
+			return
+		}
+		bindings[key] = sym
 	}
 	for _, statement := range sourceFile.Statements.Nodes {
-		if statement.Kind == ast.KindImportDeclaration ||
-			statement.Kind == ast.KindImportEqualsDeclaration {
-			statement.ForEachChild(visit)
+		switch statement.Kind {
+		case ast.KindImportEqualsDeclaration:
+			record(statement)
+		case ast.KindImportDeclaration:
+			clause := statement.AsImportDeclaration().ImportClause
+			if clause == nil {
+				continue
+			}
+			record(clause)
+			named := clause.AsImportClause().NamedBindings
+			if named == nil {
+				continue
+			}
+			switch named.Kind {
+			case ast.KindNamespaceImport:
+				record(named)
+			case ast.KindNamedImports:
+				if elements := named.AsNamedImports().Elements; elements != nil {
+					for _, elem := range elements.Nodes {
+						record(elem)
+					}
+				}
+			}
 		}
 	}
 	return bindings
+}
+
+func isTypeOnlyImportSymbol(sym *ast.Symbol) bool {
+	if sym == nil || len(sym.Declarations()) == 0 {
+		return false
+	}
+	for _, decl := range sym.Declarations() {
+		if !ast.IsTypeOnlyImportDeclaration(decl) {
+			return false
+		}
+	}
+	return true
 }
 
 // bodyOnlyParameterBarrier returns the function whose body holds every

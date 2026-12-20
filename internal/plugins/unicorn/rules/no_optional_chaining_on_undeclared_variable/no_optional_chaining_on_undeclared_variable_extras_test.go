@@ -64,6 +64,11 @@ func TestNoOptionalChainingOnUndeclaredVariableExtras(t *testing.T) {
 			{Code: `class C { get x() { return arguments?.[0]; } }`, FileName: "file.js"},
 			{Code: `class C { set x(v) { arguments?.[0]; } }`, FileName: "file.js"},
 			{Code: `class C { m() { arguments?.[0]; } }`, FileName: "file.js"},
+			{Code: "function f() {\n\tenum E { Size = arguments?.length }\n\treturn E.Size;\n}", FileName: "file.ts"},
+			{Code: `function f() { namespace N { export const x = arguments?.length; } }`, FileName: "file.ts"},
+			{Code: `function f() { interface I { [arguments?.length]: number } }`, FileName: "file.ts"},
+			{Code: `function f() { class C { static { arguments?.[0]; } } }`, FileName: "file.ts"},
+			{Code: `function f() { class C { x = arguments?.[0]; } }`, FileName: "file.ts"},
 			{Code: `class C { #foo = 1; m() { this.#foo?.bar; } }`, FileName: "file.js"},
 			{Code: `class C { #bar = 1; m(foo) { foo.#bar?.baz; } }`, FileName: "file.js"},
 			{Code: `class C { method(x: any, y = x?.bar) {} }`, FileName: "file.ts"},
@@ -83,6 +88,21 @@ func TestNoOptionalChainingOnUndeclaredVariableExtras(t *testing.T) {
 			{Code: `Temporal?.Now;`, FileName: "file.js"},
 			{Code: `let foo; fo\u006f?.bar;`, FileName: "file.js"},
 			{Code: `let foo; /** @type {any} */ (foo)?.bar;`, FileName: "file.js"},
+			// JSDoc @import colliding with an authored runtime import in either order
+			{Code: "/** @import { join } from 'node:path' */\nimport { join } from 'node:path';\njoin?.('a', 'b');", FileName: "file.js"},
+			{Code: "import { join } from 'node:path';\n/** @import { join } from 'node:path' */\njoin?.('a', 'b');", FileName: "file.js"},
+			{Code: "/** @import { join } from 'node:path' */\nimport join from 'node:path';\njoin?.('a', 'b');", FileName: "file.js"},
+			{Code: "/** @import { join } from 'node:path' */\nimport * as join from 'node:path';\njoin?.('a', 'b');", FileName: "file.js"},
+			{Code: "/** @import { join } from 'node:path' */\nimport { resolve as join } from 'node:path';\njoin?.('a', 'b');", FileName: "file.js"},
+			// Declarations used inside their own ambient augmentation block
+			{
+				Code:     "export {};\ndeclare global {\n\tconst keys: { readonly id: unique symbol };\n\tinterface Item { [keys?.id]: number; }\n}",
+				FileName: "file.ts",
+			},
+			{
+				Code:     "export {};\ndeclare module \"foo\" {\n\tconst keys: { readonly id: unique symbol };\n\tinterface Item { [keys?.id]: number; }\n}",
+				FileName: "file.ts",
+			},
 
 			// Non-identifier / non-member optional chain bases
 			{Code: `import.meta?.url;`, FileName: "file.js"},
@@ -542,14 +562,34 @@ func TestNoOptionalChainingOnUndeclaredVariableExtras(t *testing.T) {
 				Errors:   []rule_tester.InvalidTestCaseError{undeclaredError("arguments", 1, 15, 1, 24)},
 			},
 			{
-				Code:     `function f() { class C { static { arguments?.[0]; } } }`,
+				Code:     `enum E { Size = arguments?.length }`,
 				FileName: "file.ts",
-				Errors:   []rule_tester.InvalidTestCaseError{undeclaredError("arguments", 1, 35, 1, 44)},
+				Errors:   []rule_tester.InvalidTestCaseError{undeclaredError("arguments", 1, 17, 1, 26)},
 			},
 			{
-				Code:     `function f() { class C { x = arguments?.[0]; } }`,
+				Code:     `namespace N { export const x = arguments?.length; }`,
 				FileName: "file.ts",
-				Errors:   []rule_tester.InvalidTestCaseError{undeclaredError("arguments", 1, 30, 1, 39)},
+				Errors:   []rule_tester.InvalidTestCaseError{undeclaredError("arguments", 1, 32, 1, 41)},
+			},
+			{
+				Code:     `interface I { [arguments?.length]: number }`,
+				FileName: "file.ts",
+				Errors:   []rule_tester.InvalidTestCaseError{undeclaredError("arguments", 1, 16, 1, 25)},
+			},
+			{
+				Code:     "/** @import { join } from 'node:path' */\nimport type { join } from 'node:path';\njoin?.('a', 'b');",
+				FileName: "file.ts",
+				Errors:   []rule_tester.InvalidTestCaseError{undeclaredError("join", 3, 1, 3, 5)},
+			},
+			{
+				Code:     "export {};\ndeclare global {\n\tconst keys: { readonly id: unique symbol };\n}\nkeys?.id;",
+				FileName: "file.ts",
+				Errors:   []rule_tester.InvalidTestCaseError{undeclaredError("keys", 5, 1, 5, 5)},
+			},
+			{
+				Code:     "export {};\ndeclare global {\n\tconst keys: { readonly id: unique symbol };\n}\ndeclare global {\n\tinterface Item { [keys?.id]: number; }\n}",
+				FileName: "file.ts",
+				Errors:   []rule_tester.InvalidTestCaseError{undeclaredError("keys", 6, 20, 6, 24)},
 			},
 			{
 				Code:            `arguments?.[0];`,

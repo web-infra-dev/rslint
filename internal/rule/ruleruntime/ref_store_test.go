@@ -2510,3 +2510,51 @@ func TestRefStoreComputedPropertyMemberBarrier(t *testing.T) {
 		}
 	})
 }
+
+func TestRefStoreJSDocImportBeforeAuthoredImportResolvesToAuthoredSymbol(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		source string
+	}{
+		{
+			name:   "named import after JSDoc @import",
+			source: "/** @import { join } from 'node:path' */\nimport { join } from 'node:path';\njoin('a', 'b');",
+		},
+		{
+			name:   "default import after JSDoc @import",
+			source: "/** @import { join } from 'node:path' */\nimport join from 'node:path';\njoin('a', 'b');",
+		},
+		{
+			name:   "namespace import after JSDoc @import",
+			source: "/** @import { join } from 'node:path' */\nimport * as join from 'node:path';\njoin('a', 'b');",
+		},
+		{
+			name:   "aliased import after JSDoc @import",
+			source: "/** @import { join } from 'node:path' */\nimport { resolve as join } from 'node:path';\njoin('a', 'b');",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sf, refs := newBoundRefStore(t, "/jsdoc-import-collision.js", core.ScriptKindJS, tc.source)
+			ids := identifiers(sf.AsNode(), "join")
+			if len(ids) != 3 {
+				t.Fatalf("expected 3 join identifiers (JSDoc @import, authored import, call), got %d", len(ids))
+			}
+			jsdocSym := ids[0].Parent.Symbol()
+			authoredDecl := ids[1].Parent
+			authoredSym := authoredDecl.Symbol()
+			use := ids[2]
+			if authoredSym == nil {
+				t.Fatal("authored import declaration has nil symbol")
+			}
+			if authoredSym == jsdocSym {
+				t.Fatal("expected binder to create a distinct symbol for the colliding authored import")
+			}
+			if got := refs.ResolveInFile(use); got != authoredSym {
+				t.Fatalf("ResolveInFile(join) = %v, want authored import symbol %v", got, authoredSym)
+			}
+			if got := refs.References(authoredSym); !slices.Equal(got, []*ast.Node{use}) {
+				t.Fatalf("References(authoredSym) = %v, want [%v]", got, use)
+			}
+		})
+	}
+}
