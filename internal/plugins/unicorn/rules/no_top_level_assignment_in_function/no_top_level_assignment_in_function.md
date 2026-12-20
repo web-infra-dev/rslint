@@ -48,7 +48,7 @@ This rule has no options.
 
 ## Differences from upstream
 
-- **Destructuring assignments with default values**: Rslint reports a single diagnostic on the target variable when a destructuring assignment also has a default value, whereas `eslint-plugin-unicorn` v81.0.2 reports two identical diagnostics on the same identifier:
+- **Destructuring assignments with default values**: Rslint reports a single diagnostic on the target variable when a destructuring assignment also has a default value, whereas `eslint-plugin-unicorn` v81.0.2 reports duplicate diagnostics on the same identifier (two for a single default value):
 
   ```javascript
   let cache;
@@ -57,9 +57,9 @@ This rule has no options.
   }
   ```
 
-- **Type-only TypeScript declarations**:
-  - Assigning to a type-only (non-instantiated) `namespace` (such as `namespace N { export type T = number; }`) or to a global name augmented only by an `interface` in a script file (such as `interface Map<K, V> {}`) is ignored in Rslint because those declarations do not introduce a runtime variable, whereas `eslint-plugin-unicorn` v81.0.2 reports them.
-  - When a destructuring target contains a TypeScript type assertion (such as `[cache as T] = values`), Rslint reports only the assigned variable `cache` and does not also report a same-named top-level variable `T` appearing in the type position.
+- **Type-only TypeScript declarations**: Assigning to a type-only (non-instantiated) `namespace` (such as `namespace N { export type T = number; }`) or to a global name declared only by an `interface` or `type` alias in a script file (such as `interface Map<K, V> {}` or `type Map = number;`) is ignored in Rslint because those declarations do not introduce a runtime variable, whereas `eslint-plugin-unicorn` v81.0.2 reports them.
+- **Type assertions in assignment targets**: When a destructuring or `for-in`/`for-of` target contains a TypeScript type assertion (such as `[cache as T] = values` or `for ((cache as T) of values) {}`), Rslint reports only the assigned variable `cache` and does not also report a same-named top-level variable `T` appearing in the type position.
+- **`arguments` in non-arrow function parameter defaults**: In non-strict script files that declare a top-level `arguments` variable, assigning to `arguments` in a non-arrow function's parameter default (such as `let arguments; function f(x = (arguments = [])) {}`) targets the function's own `arguments` binding and is ignored in Rslint, whereas `eslint-plugin-unicorn` v81.0.2 reports it.
 
 ## Original Documentation
 
