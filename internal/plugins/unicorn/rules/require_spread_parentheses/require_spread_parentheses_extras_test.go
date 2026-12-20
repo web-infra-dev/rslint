@@ -33,12 +33,44 @@ func TestRequireSpreadParenthesesExtras(t *testing.T) {
 			{Code: "fn(...class {});", FileName: "example.js"},
 			{Code: "fn(...[first + second]);", FileName: "example.js"},
 
-			// Non-async `await(...)` is a call expression, not an AwaitExpression.
+			// Non-async `await(...)` and script-mode `await(...)` are call expressions, not AwaitExpressions.
 			{Code: "function f() { return fn(...await (load())); }", FileName: "example.js"},
-			// Documented difference: top-level `await (...)` in a file without `import`/`export`
-			// is parsed as a call expression even with `sourceType: "module"`.
 			{
 				Code:            "fn(...await (load()));",
+				FileName:        "example.js",
+				LanguageOptions: rule.LanguageOptions{SourceType: "script"},
+			},
+
+			// Top-level `await` followed by a regular expression in module mode (no import/export):
+			// `/id(...foo|bar)/g` is a regex literal, not division around a spread call.
+			{
+				Code:            `console.log(await /id(...foo|bar)/g.test("id` + `bar"));`,
+				FileName:        "example.js",
+				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+			},
+			{
+				Code:            `console.log(await/id(...foo|bar)/g.test("id` + `bar"));`,
+				FileName:        "example.js",
+				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+			},
+			{
+				Code:            `console.log(...(await /a,b/g.exec("a,b")));`,
+				FileName:        "example.js",
+				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+			},
+			{
+				Code:            `<Component {...await /a|b/g.exec("a")} />;`,
+				FileName:        "example.jsx",
+				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+			},
+			// Invalid ESM syntax using bare/divided `await` produces no diagnostics or bogus edits in module mode.
+			{
+				Code:            "const obj = { ...await };",
+				FileName:        "example.js",
+				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+			},
+			{
+				Code:            "const r = await / 2;\nfn(...a + b);",
 				FileName:        "example.js",
 				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
 			},
@@ -174,10 +206,116 @@ func TestRequireSpreadParenthesesExtras(t *testing.T) {
 				Errors:   []rule_tester.InvalidTestCaseError{spreadParenError(1, 28, 1, 42)},
 			},
 			{
+				Code:            "fn(...await (load()));",
+				FileName:        "example.js",
+				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+				Output:          []string{"fn(...(await (load())));"},
+				Errors:          []rule_tester.InvalidTestCaseError{spreadParenError(1, 7, 1, 21)},
+			},
+			{
+				Code:            "fn(...await [1, 2]);",
+				FileName:        "example.js",
+				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+				Output:          []string{"fn(...(await [1, 2]));"},
+				Errors:          []rule_tester.InvalidTestCaseError{spreadParenError(1, 7, 1, 19)},
+			},
+			{
+				Code:            "fn(...await `abc`);",
+				FileName:        "example.js",
+				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+				Output:          []string{"fn(...(await `abc`));"},
+				Errors:          []rule_tester.InvalidTestCaseError{spreadParenError(1, 7, 1, 18)},
+			},
+			{
 				Code:     "export {}; fn(...await (load()));",
 				FileName: "example.js",
 				Output:   []string{"export {}; fn(...(await (load())));"},
 				Errors:   []rule_tester.InvalidTestCaseError{spreadParenError(1, 18, 1, 32)},
+			},
+			// Top-level `await /regex/` in module mode without `import`/`export`:
+			// parentheses must wrap the full `AwaitExpression`, never cut inside the regex.
+			{
+				Code:            `console.log(...await /a,b/g.exec("a,b"));`,
+				FileName:        "example.js",
+				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+				Output:          []string{`console.log(...(await /a,b/g.exec("a,b")));`},
+				Errors:          []rule_tester.InvalidTestCaseError{spreadParenError(1, 16, 1, 40)},
+			},
+			{
+				Code:            `console.log(...await/a,b/g.exec("a,b"));`,
+				FileName:        "example.js",
+				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+				Output:          []string{`console.log(...(await/a,b/g.exec("a,b")));`},
+				Errors:          []rule_tester.InvalidTestCaseError{spreadParenError(1, 16, 1, 39)},
+			},
+			{
+				Code:            `console.log(await /id(...foo|bar)/g.test("id` + `bar"), ...x && y);`,
+				FileName:        "example.js",
+				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+				Output:          []string{`console.log(await /id(...foo|bar)/g.test("id` + `bar"), ...(x && y));`},
+				Errors:          []rule_tester.InvalidTestCaseError{spreadParenError(1, 55, 1, 61)},
+			},
+			{
+				Code:            `console.log(.../* keep */ await /a,b/g.exec("a,b"));`,
+				FileName:        "example.js",
+				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+				Output:          []string{`console.log(...(/* keep */ await /a,b/g.exec("a,b")));`},
+				Errors:          []rule_tester.InvalidTestCaseError{spreadParenError(1, 27, 1, 51)},
+			},
+			{
+				Code:            "console.log(...\n// @ts-expect-error\nawait /a,b/g.exec(\"a,b\"));",
+				FileName:        "example.ts",
+				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+				Errors:          []rule_tester.InvalidTestCaseError{spreadParenError(3, 1, 3, 25)},
+			},
+			{
+				Code:            `console.log(...cond ? [...await /a,b/g.exec("a,b")] : other);`,
+				FileName:        "example.js",
+				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+				Output: []string{
+					`console.log(...(cond ? [...await /a,b/g.exec("a,b")] : other));`,
+					`console.log(...(cond ? [...(await /a,b/g.exec("a,b"))] : other));`,
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					spreadParenError(1, 16, 1, 60),
+					spreadParenError(1, 27, 1, 51),
+				},
+			},
+			{
+				Code:            `<Component {...await /a|b/g.exec("a") || fallback} />;`,
+				FileName:        "example.jsx",
+				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+				Output:          []string{`<Component {...(await /a|b/g.exec("a") || fallback)} />;`},
+				Errors:          []rule_tester.InvalidTestCaseError{spreadParenError(1, 16, 1, 50)},
+			},
+			{
+				Code:            "await init(); fn(.../** @type {string[]} */ ([...a && b]));",
+				FileName:        "example.js",
+				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+				Output:          []string{"await init(); fn(.../** @type {string[]} */ ([...(a && b)]));"},
+				Errors:          []rule_tester.InvalidTestCaseError{spreadParenError(1, 50, 1, 56)},
+			},
+			{
+				Code:            "#!/usr/bin/env node\nconsole.log(...await /a,b/g.exec(\"a,b\"));",
+				FileName:        "example.js",
+				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+				Output:          []string{"#!/usr/bin/env node\nconsole.log(...(await /a,b/g.exec(\"a,b\")));"},
+				Errors:          []rule_tester.InvalidTestCaseError{spreadParenError(2, 16, 2, 40)},
+			},
+			// Explicit script mode preserves Identifier `await` and division semantics.
+			{
+				Code:            `console.log(...await /a,b/g.exec("a,b"));`,
+				FileName:        "example.js",
+				LanguageOptions: rule.LanguageOptions{SourceType: "script"},
+				Output:          []string{`console.log(...(await /a),b/g.exec("a,b"));`},
+				Errors:          []rule_tester.InvalidTestCaseError{spreadParenError(1, 16, 1, 24)},
+			},
+			{
+				Code:            `console.log(await /id(...foo|bar)/g.test("id` + `bar"));`,
+				FileName:        "example.js",
+				LanguageOptions: rule.LanguageOptions{SourceType: "script"},
+				Output:          []string{`console.log(await /id(...(foo|bar))/g.test("id` + `bar"));`},
+				Errors:          []rule_tester.InvalidTestCaseError{spreadParenError(1, 26, 1, 33)},
 			},
 			{
 				Code:     "function* g() { fn(...yield (source)); }",
@@ -470,4 +608,100 @@ func runRequireSpreadParentheses(t *testing.T, code string, demand rule.EditDema
 	assert.NilError(t, err)
 
 	return diagnostics
+}
+
+// Verifies source-only (no tsconfig) ES module linting with top-level `await`
+// followed by regular expressions, including BOM preservation and inline
+// disable directives.
+func TestRequireSpreadParenthesesSourceOnlyModuleTopLevelAwait(t *testing.T) {
+	t.Parallel()
+
+	runSourceOnly := func(t *testing.T, code string) ([]rule.RuleDiagnostic, string) {
+		t.Helper()
+		root := fixtures.GetRootDir()
+		pkgPath := tspath.ResolvePath(root.Dir, "package.json")
+		filePath := tspath.ResolvePath(root.Dir, "sample.js")
+		fs := hostfs.NewOverlayVFS(root.FS, map[string]string{
+			pkgPath:  `{"type":"module"}`,
+			filePath: code,
+		})
+		host := hostfs.CreateCompilerHost(root.Dir, fs)
+		prog, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
+			RootFileNames:   []string{filePath},
+			Host:            host,
+			CompilerOptions: lintprogram.SourceOnlyCompilerOptions(),
+			SingleThreaded:  true,
+		})
+		assert.NilError(t, err)
+
+		var diagnostics []rule.RuleDiagnostic
+		lintPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
+			Programs:         []*lintprogram.Program{prog},
+			TargetsByProgram: [][]string{{filePath}},
+			SingleThreaded:   true,
+			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+				return []rule.ConfiguredRule{{
+					Name:     require_spread_parentheses.RequireSpreadParenthesesRule.Name,
+					Severity: rule.SeverityError,
+					Run: func(ctx rule.RuleContext) rule.RuleListeners {
+						return require_spread_parentheses.RequireSpreadParenthesesRule.Run(ctx, nil)
+					},
+				}}
+			},
+		})
+		assert.NilError(t, err)
+		_, err = linter.RunLinter(linter.RunLinterOptions{
+			SingleThreaded: true,
+			LintPlan:       lintPlan,
+			Consumer: rule.DiagnosticConsumer{
+				Demand: rule.EditDemandAll,
+				Report: func(d rule.RuleDiagnostic) { diagnostics = append(diagnostics, d) },
+			},
+		})
+		assert.NilError(t, err)
+
+		output, _, _ := linter.ApplyRuleFixes(code, diagnostics)
+		return diagnostics, output
+	}
+
+	t.Run("wraps full await regex expression instead of cutting inside pattern", func(t *testing.T) {
+		t.Parallel()
+		const input = `console.log(...await /a,b/g.exec("a,b"));`
+		const want = `console.log(...(await /a,b/g.exec("a,b")));`
+
+		diagnostics, output := runSourceOnly(t, input)
+		assert.Equal(t, 1, len(diagnostics))
+		assert.Equal(t, want, output)
+
+		afterDiagnostics, _ := runSourceOnly(t, output)
+		assert.Equal(t, 0, len(afterDiagnostics))
+	})
+
+	t.Run("reports zero diagnostics when spread-like syntax is inside regex after await", func(t *testing.T) {
+		t.Parallel()
+		const input = `console.log(await /id(...foo|bar)/g.test("id` + `bar"));`
+
+		diagnostics, output := runSourceOnly(t, input)
+		assert.Equal(t, 0, len(diagnostics))
+		assert.Equal(t, input, output)
+	})
+
+	t.Run("preserves BOM when fixing top-level await regex", func(t *testing.T) {
+		t.Parallel()
+		const input = "\uFEFFconsole.log(...await /a,b/g.exec(\"a,b\"));"
+		const want = "\uFEFFconsole.log(...(await /a,b/g.exec(\"a,b\")));"
+
+		diagnostics, output := runSourceOnly(t, input)
+		assert.Equal(t, 1, len(diagnostics))
+		assert.Equal(t, want, output)
+	})
+
+	t.Run("honors eslint-disable-next-line on reparsed top-level await", func(t *testing.T) {
+		t.Parallel()
+		const input = "// eslint-disable-next-line unicorn/require-spread-parentheses\nconsole.log(...await /a,b/g.exec(\"a,b\"));"
+
+		diagnostics, output := runSourceOnly(t, input)
+		assert.Equal(t, 0, len(diagnostics))
+		assert.Equal(t, input, output)
+	})
 }

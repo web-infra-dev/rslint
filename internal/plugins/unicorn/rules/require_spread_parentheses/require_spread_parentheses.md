@@ -38,7 +38,6 @@ This rule has no options.
 ## Differences from upstream
 
 - **Vue Single-File Components**: Rslint lints JavaScript and TypeScript files (including JSX and TSX) and does not lint `.vue` Single-File Components (neither `<script>`/`<script setup>` nor `<template>` blocks, for example `<template><Component :items="[...primary ?? fallback]" /></template>`).
-- **Top-level `await (...)` without `import` or `export`**: In files without an `import` or `export`, setting `languageOptions.sourceType: "module"` alone does not treat top-level `fn(...await (load()));` as an `await` expression (it is treated as a call to `await`), whereas upstream reports it in module mode. Add `export {};` or use a `tsconfig.json` with `compilerOptions.moduleDetection: "force"` to check top-level `await (...)` in files without module syntax.
 
 ## References
 

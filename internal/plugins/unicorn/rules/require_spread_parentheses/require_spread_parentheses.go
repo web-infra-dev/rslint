@@ -6,6 +6,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
@@ -31,6 +32,15 @@ var RequireSpreadParenthesesRule = rule.Rule{
 			}
 			reportSpreadArgument(ctx, node, argument)
 		}
+		// When a file is linted as an ES module without `import`/`export`, tsgo
+		// parses top-level `await` as an identifier unless module mode is forced,
+		// which parses `await /regex/` as division and `await (...)` as a call.
+		// Reparse with tsgo's own forced-module mode so top-level `await` matches
+		// ECMAScript Module syntax without heuristics.
+		if needsModuleReparse(ctx) {
+			walkModuleSourceFile(ctx, checkSpread)
+			return nil
+		}
 		listeners := rule.RuleListeners{
 			ast.KindSpreadElement:    checkSpread,
 			ast.KindSpreadAssignment: checkSpread,
@@ -40,6 +50,47 @@ var RequireSpreadParenthesesRule = rule.Rule{
 		}
 		return listeners
 	},
+}
+
+func needsModuleReparse(ctx rule.RuleContext) bool {
+	return ctx.SourceFile.ExternalModuleIndicator == nil &&
+		!ctx.SourceFile.IsDeclarationFile &&
+		ctx.LanguageOptions.EffectiveSourceType() == "module" &&
+		utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "await")
+}
+
+func walkModuleSourceFile(ctx rule.RuleContext, checkSpread func(*ast.Node)) {
+	moduleFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName:                       ctx.SourceFile.FileName(),
+		PathKey:                        ctx.SourceFile.PathKey(),
+		ExternalModuleIndicatorOptions: ast.ExternalModuleIndicatorOptions{Force: true},
+	}, ctx.SourceFile.Text(), ctx.SourceFile.ScriptKind)
+	if len(moduleFile.Diagnostics()) > 0 {
+		return
+	}
+
+	checkJSX := moduleFile.LanguageVariant == core.LanguageVariantJSX
+	var visit func(*ast.Node) bool
+	visit = func(node *ast.Node) bool {
+		if expression := utils.JSDocTypeCastExpression(node); expression != nil {
+			visit(expression)
+			return false
+		}
+		if utils.IsJSDocSyntaxNode(node) {
+			return false
+		}
+		switch node.Kind {
+		case ast.KindSpreadElement, ast.KindSpreadAssignment:
+			checkSpread(node)
+		case ast.KindJsxSpreadAttribute:
+			if checkJSX {
+				checkSpread(node)
+			}
+		}
+		node.ForEachChild(visit)
+		return false
+	}
+	moduleFile.Node.ForEachChild(visit)
 }
 
 func reportSpreadArgument(ctx rule.RuleContext, node *ast.Node, argument *ast.Node) {
