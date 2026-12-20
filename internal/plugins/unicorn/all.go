@@ -115,6 +115,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_date_now"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_dom_node_append"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_dom_node_text_content"
+	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_event_target"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_export_from"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_flat_math_min_max"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_global_number_constants"
@@ -277,6 +278,7 @@ func GetAllRules() []rule.Rule {
 		prefer_date_now.PreferDateNowRule,
 		prefer_dom_node_append.PreferDomNodeAppendRule,
 		prefer_dom_node_text_content.PreferDomNodeTextContentRule,
+		prefer_event_target.PreferEventTargetRule,
 		prefer_export_from.PreferExportFromRule,
 		prefer_flat_math_min_max.PreferFlatMathMinMaxRule,
 		prefer_global_number_constants.PreferGlobalNumberConstantsRule,
