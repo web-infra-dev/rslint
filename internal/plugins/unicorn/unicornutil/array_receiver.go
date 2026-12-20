@@ -231,16 +231,12 @@ func classifyArrayReceiverInner(
 			if class := ClassifyTypeAnnotation(ctx, typeNode, arrayTypeOptions(targetNames, nonTargetNames, state.options)); class != arrayClassUnknown {
 				return class
 			}
-			if !isAnyOrUnknownTypeAnnotation(typeNode) {
-				if state.useTypeInformation && ctx.TypeChecker != nil {
-					return classifyArrayType(ctx, utils.GetConstrainedTypeAtLocation(ctx.TypeChecker, node), targetNames, state.options)
-				}
-				if !isConstTypeAnnotation(typeNode) {
-					return arrayClassUnknown
-				}
+			if isAnyOrUnknownTypeAnnotation(typeNode) {
+				return classifyArrayReceiverInner(ctx, node.Expression(), targetNames, nonTargetNames, state)
 			}
+		} else {
+			return classifyArrayReceiverInner(ctx, node.Expression(), targetNames, nonTargetNames, state)
 		}
-		return classifyArrayReceiverInner(ctx, node.Expression(), targetNames, nonTargetNames, state)
 	}
 	if node.Kind == ast.KindNonNullExpression {
 		return classifyArrayReceiverInner(ctx, node.Expression(), targetNames, nonTargetNames, state)
@@ -350,16 +346,6 @@ func classifyArrayReceiverInner(
 			if state.options.CheckArrayProducers && classifyArrays && NodeMatchesPath(call.Object, "Object") {
 				return arrayClassTarget
 			}
-		case "freeze", "seal", "preventExtensions":
-			if args := call.Call.Arguments(); len(args) == 1 && !ast.IsSpreadElement(args[0]) {
-				object := utils.ESTreeRuntimeExpression(call.Object)
-				if object != nil && ast.IsIdentifier(object) && object.AsIdentifier().Text == "Object" &&
-					isUnshadowedGlobal(ctx, object) {
-					if class := classifyArrayReceiverInner(ctx, args[0], targetNames, nonTargetNames, state); class != arrayClassUnknown {
-						return class
-					}
-				}
-			}
 		case "copyWithin", "fill", "reverse", "sort", "toReversed", "toSorted", "toSpliced", "with":
 			if state.options.CheckArrayProducers && targetNames == arrayTargets &&
 				classifyArrayReceiverInner(ctx, call.Object, targetNames, nonTargetNames, state) == arrayClassTarget {
@@ -369,7 +355,7 @@ func classifyArrayReceiverInner(
 	}
 
 	if state.useTypeInformation && ctx.TypeChecker != nil {
-		t := utils.GetConstrainedTypeAtLocation(ctx.TypeChecker, node)
+		t := ctx.TypeChecker.GetTypeAtLocation(node)
 		if class := classifyArrayType(ctx, t, targetNames, state.options); class != arrayClassUnknown {
 			return class
 		}
@@ -383,9 +369,11 @@ func classifyArrayReceiverInner(
 
 func arrayReceiverStaticEvaluator(ctx rule.RuleContext) *staticeval.StaticStringEvaluator {
 	return rule.CachedByFile(ctx, arrayReceiverStaticEvaluatorFileCacheKey{}, func() *staticeval.StaticStringEvaluator {
-		return staticeval.NewStaticStringEvaluatorWithReferenceResolver(
+		evaluator := staticeval.NewStaticStringEvaluatorWithReferenceResolver(
 			ctx.TypeChecker, ctx.SourceFile, ctx.Refs,
 		)
+		evaluator.GlobalAccess = ctx.Globals.Access
+		return evaluator
 	})
 }
 
@@ -404,6 +392,12 @@ func classifySourceOnlyStaticCall(
 		return arrayClassUnknown
 	}
 	evaluator := arrayReceiverStaticEvaluator(ctx)
+	if isArray, known := evaluator.EvalControlFlowArrayValue(node); known {
+		if isArray {
+			return arrayClassTarget
+		}
+		return arrayClassNonTarget
+	}
 	bounded := isBoundedSourceStaticExpression(ctx, node)
 	root, method, builtin := staticBuiltinCall(ctx, call.Expression)
 	if !bounded && !builtin {
@@ -718,18 +712,6 @@ func isAnyOrUnknownTypeAnnotation(node *ast.Node) bool {
 	return node != nil && (node.Kind == ast.KindAnyKeyword || node.Kind == ast.KindUnknownKeyword || node.Kind == ast.KindJSDocAllType)
 }
 
-func isConstTypeAnnotation(node *ast.Node) bool {
-	if node == nil {
-		return false
-	}
-	node = ast.SkipTypeParentheses(node)
-	if node == nil || node.Kind != ast.KindTypeReference {
-		return false
-	}
-	typeName := node.AsTypeReferenceNode().TypeName
-	return typeName != nil && ast.IsIdentifier(typeName) && typeName.AsIdentifier().Text == "const"
-}
-
 // A local factory's explicit return annotation is useful even when source-only
 // linting has no checker. Resolve bindings through the existing per-file index.
 func classifyArrayFactoryReturn(ctx rule.RuleContext, callee *ast.Node, targetNames, nonTargetNames *utils.Set[string], state *arrayReceiverWalkState) arrayClass {
@@ -759,10 +741,10 @@ func classifyArrayFactoryReturn(ctx rule.RuleContext, callee *ast.Node, targetNa
 			if !ok && (declaration.AsVariableDeclaration().Initializer != nil || slices.ContainsFunc(ctx.Refs.References(symbol), utils.IsWriteReference)) {
 				return arrayClassUnknown
 			}
-			if class := ClassifyTypeAnnotation(ctx, CallableReturnTypeAnnotation(ctx, declaration), arrayTypeOptions(targetNames, nonTargetNames, state.options)); class != arrayClassUnknown {
-				return class
+			if returnAnnotation := CallableReturnTypeAnnotation(ctx, declaration); returnAnnotation != nil {
+				return ClassifyTypeAnnotation(ctx, returnAnnotation, arrayTypeOptions(targetNames, nonTargetNames, state.options))
 			}
-			if !ok {
+			if declaration.Type() != nil || !ok {
 				return arrayClassUnknown
 			}
 			return classifyArrayFactoryReturn(ctx, initializer, targetNames, nonTargetNames, state)
