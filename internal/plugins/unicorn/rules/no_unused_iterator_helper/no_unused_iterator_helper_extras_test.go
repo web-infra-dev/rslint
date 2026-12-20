@@ -144,6 +144,16 @@ function visit(fallback) {
 		validCase("/** @deprecated */\nconst rows = [1, 2];\nrows.map(console.log);", "case.ts"),
 		validCase("/** @deprecated */\nfunction getRows() { return [1, 2]; }\n/** @type {any} */\nconst rows = getRows();\nrows.map(console.log);", "case.js"),
 		validCase("/** @see other @example rows.map(console.log) */\nconst rows = [1, 2];\nrows.map(console.log);", "case.js"),
+		// Generic JS `@template` function returning a plain array stays valid.
+		validCase(`/**
+ * @template T
+ * @param {T[]} items
+ * @returns {T[]}
+ */
+function getRows(items) {
+  return [...items];
+}
+getRows([1, 2]).map(console.log);`, "case.js"),
 		// No helper identifier present exercises the source pre-filter.
 		validCase(`items.values().toArray();`, "case.js"),
 	}, []rule_tester.InvalidTestCase{
@@ -274,6 +284,26 @@ rows.map(console.log);`, "case.js"),
  */
 function visit(rows) { rows.map(console.log); }`, "case.js"),
 		suggestForEachCase("class Logger { /**\n * @deprecated\n * @param {IteratorObject<number>} rows\n */\n  log(rows) { rows.map(console.log); }\n}", "case.js"),
+		// JSDoc `@template` type parameters do not block reading `@returns` in JavaScript.
+		suggestForEachCase(`/**
+ * @template T
+ * @param {T[]} items
+ * @returns {IteratorObject<T>}
+ */
+function getRows(items) {
+  return items.values();
+}
+getRows([1, 2]).map(console.log);`, "case.js"),
+		reportOnlyCase(`/**
+ * @template T
+ * @param {T[]} items
+ * @returns {IteratorObject<T>}
+ */
+function getRows(items) {
+  return items.values();
+}
+const rows = getRows([1, 2]);
+rows.drop(1);`, "case.js", "drop"),
 		// Block-scoped `type Iterator` in a sibling function does not shadow global `Iterator` elsewhere.
 		suggestForEachCase(`function f() { type Iterator<T> = T[]; return (x: Iterator<number>) => x; } function g(y: Iterator<number>) { y.map(transform); }`, "case.ts"),
 		// Direct call to an anonymous synchronous generator expression.
@@ -433,6 +463,20 @@ type Colors = (typeof Colors)[number];
 Colors.map(color => console.log(color));`, "case.ts"),
 		validCase("/** @deprecated */\nconst rows = [1, 2];\nrows.map(console.log);", "case.js"),
 		validCase("/** @deprecated */\nfunction getRows() { return [1, 2]; }\n/** @type {any} */\nconst rows = getRows();\nrows.map(console.log);", "case.js"),
+		// TypeScript `<T>` type parameters still guard syntax-only return classification, and `@template` returning `T[]` stays valid.
+		validCase(`function getRows<T>(items: T[]): IteratorObject<T> {
+  return items.values();
+}
+getRows([1, 2]).map(console.log);`, "case.ts"),
+		validCase(`/**
+ * @template T
+ * @param {T[]} items
+ * @returns {T[]}
+ */
+function getRows(items) {
+  return [...items];
+}
+getRows([1, 2]).map(console.log);`, "case.js"),
 	}, []rule_tester.InvalidTestCase{
 		suggestForEachCase(`declare const source: IteratorObject<number>;
 const alias: any = source;
@@ -458,6 +502,15 @@ function getRows() {
 /** @type {any} */
 const rows = getRows();
 rows.map(console.log);`, "case.js"),
+		suggestForEachCase(`/**
+ * @template T
+ * @param {T[]} items
+ * @returns {IteratorObject<T>}
+ */
+function getRows(items) {
+  return items.values();
+}
+getRows([1, 2]).map(console.log);`, "case.js"),
 	})
 }
 

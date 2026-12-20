@@ -308,7 +308,7 @@ func iteratorReturnAnnotation(ctx *rule.RuleContext, callee *ast.Node) *ast.Node
 	}
 	if function != nil && ast.IsFunctionLike(function) {
 		if ast.HasSyntacticModifier(function, ast.ModifierFlagsAsync) ||
-			isSynchronousGeneratorFunction(function) || len(function.TypeParameters()) != 0 {
+			isSynchronousGeneratorFunction(function) || len(utils.ESTreeTypeParameters(function)) != 0 {
 			return nil
 		}
 		if annotation := CallableReturnTypeAnnotation(*ctx, function); annotation != nil {
