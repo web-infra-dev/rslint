@@ -247,7 +247,7 @@ func classifyArrayReceiverInner(
 			return class
 		}
 	}
-	if ast.IsCallExpression(node) && (state.options.ReadJSDoc || (state.useTypeInformation && ctx.TypeChecker == nil)) {
+	if ast.IsCallExpression(node) && !ast.IsOptionalChain(node) && (state.options.ReadJSDoc || (state.useTypeInformation && ctx.TypeChecker == nil)) {
 		if class := classifyArrayFactoryReturn(ctx, node.Expression(), targetNames, nonTargetNames, state); class != arrayClassUnknown {
 			return class
 		}
@@ -738,10 +738,17 @@ func hasExplicitTSAssertion(node *ast.Node) bool {
 // A local factory's explicit return annotation is useful when source-only
 // linting has no checker, or for JSDoc annotations that TypeScript ignores in
 // `.ts` files. Explicit TypeScript annotations on a binding, a directly
-// assigned function or assertion, or a parameter default take precedence over
-// JSDoc, and defer to the TypeChecker when one is active so generics,
-// overloads, and assertions resolve at the call site.
+// assigned function, or a parameter default take precedence over JSDoc, and
+// defer to the TypeChecker when one is active so generics, overloads, and
+// assertions resolve at the call site.
 func classifyArrayFactoryReturn(ctx rule.RuleContext, callee *ast.Node, targetNames, nonTargetNames *utils.Set[string], state *arrayReceiverWalkState) arrayClass {
+	// At the call site, strip parentheses only and require a bare identifier
+	// (matching Unicorn's getTypeFromFunctionCall): wrappers like `load!()`,
+	// `(load satisfies T)()`, or IIFEs must not consult JSDoc here.
+	callee = ast.SkipParentheses(callee)
+	if callee == nil || !ast.IsIdentifier(callee) {
+		return arrayClassUnknown
+	}
 	return classifyArrayFactoryReturnInner(ctx, callee, targetNames, nonTargetNames, state, true)
 }
 
@@ -749,17 +756,7 @@ func classifyArrayFactoryReturnInner(ctx rule.RuleContext, callee *ast.Node, tar
 	if callee == nil {
 		return arrayClassUnknown
 	}
-	callee = ast.SkipOuterExpressions(callee, factoryCalleeWrappers)
-	if callee == nil {
-		return arrayClassUnknown
-	}
 	jsDocOnly := state.useTypeInformation && ctx.TypeChecker != nil
-	if ast.IsAssertionExpression(callee) && hasExplicitTSType(callee) {
-		if jsDocOnly {
-			return arrayClassUnknown
-		}
-		return ClassifyTypeAnnotation(ctx, callableBindingReturnType(callee.Type()), arrayTypeOptions(targetNames, nonTargetNames, state.options))
-	}
 	if ast.IsIdentifier(callee) {
 		if ctx.Refs == nil {
 			return arrayClassUnknown
@@ -789,12 +786,13 @@ func classifyArrayFactoryReturnInner(ctx rule.RuleContext, callee *ast.Node, tar
 					return arrayClassUnknown
 				}
 				directInit = ast.SkipOuterExpressions(initializer, factoryCalleeWrappers)
-				if directInit != nil && ast.IsFunctionLike(directInit) && len(directInit.TypeParameters()) != 0 {
-					return arrayClassUnknown
-				}
-				if directInit != nil && ((ast.IsFunctionLike(directInit) && hasExplicitTSType(directInit)) ||
-					(ast.IsAssertionExpression(directInit) && hasExplicitTSType(directInit))) {
-					return classifyArrayFactoryReturnInner(ctx, directInit, targetNames, nonTargetNames, state, allowJSDoc)
+				if directInit != nil && ast.IsFunctionLike(directInit) {
+					if len(directInit.TypeParameters()) != 0 {
+						return arrayClassUnknown
+					}
+					if hasExplicitTSType(directInit) {
+						return classifyArrayFactoryReturnInner(ctx, directInit, targetNames, nonTargetNames, state, allowJSDoc)
+					}
 				}
 			}
 			if allowJSDoc {
@@ -805,13 +803,18 @@ func classifyArrayFactoryReturnInner(ctx rule.RuleContext, callee *ast.Node, tar
 					return ClassifyTypeAnnotation(ctx, returnAnnotation, arrayTypeOptions(targetNames, nonTargetNames, state.options))
 				}
 			}
-			if declaration.Type() != nil || !ok {
+			if declaration.Type() != nil || !ok || directInit == nil {
 				return arrayClassUnknown
 			}
 			// Only a directly assigned function literal inherits JSDoc traversal;
 			// following an identifier alias preserves explicit TS types only.
-			nextAllowJSDoc := allowJSDoc && directInit != nil && ast.IsFunctionLike(directInit)
-			return classifyArrayFactoryReturnInner(ctx, initializer, targetNames, nonTargetNames, state, nextAllowJSDoc)
+			if ast.IsFunctionLike(directInit) {
+				return classifyArrayFactoryReturnInner(ctx, directInit, targetNames, nonTargetNames, state, allowJSDoc)
+			}
+			if ast.IsIdentifier(directInit) {
+				return classifyArrayFactoryReturnInner(ctx, directInit, targetNames, nonTargetNames, state, false)
+			}
+			return arrayClassUnknown
 		}
 		if slices.ContainsFunc(ctx.Refs.References(symbol), utils.IsWriteReference) {
 			return arrayClassUnknown

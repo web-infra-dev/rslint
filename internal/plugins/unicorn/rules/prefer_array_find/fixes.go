@@ -520,15 +520,11 @@ func isReplacementPredicateIncompatible(
 	replacementMethod string,
 ) bool {
 	chk := ctx.TypeChecker
-	if chk == nil || ast.IsInJSFile(filterCall.Object) {
+	if chk == nil {
 		return false
 	}
 	args := filterCall.Call.Arguments()
 	if len(args) == 0 {
-		return false
-	}
-	cbType := chk.GetTypeAtLocation(args[0])
-	if cbType == nil || utils.IsTypeAnyType(cbType) || utils.IsTypeUnknownType(cbType) || utils.IsIntrinsicErrorType(cbType) {
 		return false
 	}
 	// Keep type parameters intact initially so `this`-typed callback
@@ -542,8 +538,18 @@ func isReplacementPredicateIncompatible(
 		return false
 	}
 
+	// Always reject missing/optional/non-callable replacement methods (even in
+	// JavaScript files with a checker), while keeping TypeScript-only callback
+	// assignability checks scoped to TypeScript files.
+	var cbType *checker.Type
+	if !ast.IsInJSFile(filterCall.Object) {
+		candidate := chk.GetTypeAtLocation(args[0])
+		if candidate != nil && !utils.IsTypeAnyType(candidate) && !utils.IsTypeUnknownType(candidate) && !utils.IsIntrinsicErrorType(candidate) {
+			cbType = candidate
+		}
+	}
 	var secondArgType *checker.Type
-	if len(args) > 1 {
+	if cbType != nil && len(args) > 1 {
 		secondArgType = chk.GetTypeAtLocation(args[1])
 	}
 	argCount := len(args)
@@ -607,6 +613,9 @@ func isReplacementPartIncompatible(
 	sigs := utils.GetCallSignatures(chk, methodType)
 	if len(sigs) == 0 {
 		return true
+	}
+	if cbType == nil {
+		return false
 	}
 	return !isCallbackCompatibleWithOverloads(chk, callNode, cbType, secondArgType, sigs, argCount, typeArgCount)
 }

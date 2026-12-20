@@ -89,6 +89,8 @@ func TestPreferArrayFindExtras(t *testing.T) {
 		{FileName: "case.ts", Code: `class Rows { filter(fn: (n: number) => boolean) { return [1, 2].filter(fn); } } function load(): any { return new Rows(); } /** @type {() => { filter: Function }} */ const rows = load; const first = rows().filter((n: number) => n > 0)[0];`},
 		// Generic parameter default without an explicit return type still respects the parameter's JSDoc @param.
 		{FileName: "case.ts", Code: `class Rows { filter(fn: (n: number) => boolean) { return [1, 2].filter(fn); } } /** @param {(source: any) => { filter: Function }} get */ function first(get = <T extends { rows: any }>(x: T) => x.rows) { return get({ rows: new Rows() }).filter((n: number) => n > 0)[0]; } first();`},
+		// JSDoc @type on an `as any` alias still takes precedence over `any`.
+		{FileName: "case.ts", Code: `class Rows { filter(fn: (n: number) => boolean) { return [1, 2].filter(fn); } } function load(): unknown { return new Rows(); } /** @type {() => { filter: Function }} */ const rows = load as any; const first = rows().filter((n: number) => n > 0)[0];`},
 	}
 
 	invalid := []rule_tester.InvalidTestCase{
@@ -103,6 +105,19 @@ func TestPreferArrayFindExtras(t *testing.T) {
 		autofixCase("case.ts", `declare const copy: <T extends { length: number }>(x: T) => T; const first = copy([1, 2]).filter(x => x > 0)[0];`, errZeroIndex, `declare const copy: <T extends { length: number }>(x: T) => T; const first = copy([1, 2]).find(x => x > 0);`),
 		// Explicit TypeScript return type on an arrow initializer takes precedence over JSDoc on the variable.
 		autofixCase("case.ts", `/** @returns {{ length: number }} */ const get = (): number[] => [1, 2]; const first = get().filter(x => x > 0)[0];`, errZeroIndex, `/** @returns {{ length: number }} */ const get = (): number[] => [1, 2]; const first = get().find(x => x > 0);`),
+		// JavaScript alias resolving to a class with `filter` but no `find` downgrades autofix to suggestion when the checker resolves the return type.
+		{
+			FileName: "case.js",
+			Code:     `class Rows { /** @param {(n: number) => boolean} fn */ filter(fn) { return [1, 2].filter(fn); } } /** @returns {Rows} */ function load() { return new Rows(); } const read = load; const first = read().filter(n => n > 0)[0];`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				makeError(
+					`class Rows { /** @param {(n: number) => boolean} fn */ filter(fn) { return [1, 2].filter(fn); } } /** @returns {Rows} */ function load() { return new Rows(); } const read = load; const first = read().filter(n => n > 0)[0];`,
+					errZeroIndex,
+					1,
+					makeSuggestion(`class Rows { /** @param {(n: number) => boolean} fn */ filter(fn) { return [1, 2].filter(fn); } } /** @returns {Rows} */ function load() { return new Rows(); } const read = load; const first = read().find(n => n > 0);`),
+				),
+			},
+		},
 		// Authored TypeScript assertion on callback keeps edit as suggestion.
 		suggestCase("case.ts", `declare const values: number[]; const first = values.filter((x => x > 0) as (x: number) => boolean)[0];`, errZeroIndex, "find", `declare const values: number[]; const first = values.find((x => x > 0) as (x: number) => boolean);`),
 		// Side effects in callbacks that downgrade autofix to suggestion.
