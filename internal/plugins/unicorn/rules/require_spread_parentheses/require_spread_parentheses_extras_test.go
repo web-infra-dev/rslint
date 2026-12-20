@@ -35,9 +35,17 @@ func TestRequireSpreadParenthesesExtras(t *testing.T) {
 
 			// Non-async `await(...)` is a call expression, not an AwaitExpression.
 			{Code: "function f() { return fn(...await (load())); }", FileName: "example.js"},
+			// Documented difference: top-level `await (...)` in a file without `import`/`export`
+			// is parsed as a call expression even with `sourceType: "module"`.
+			{
+				Code:            "fn(...await (load()));",
+				FileName:        "example.js",
+				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+			},
 
 			// JSX spread attributes skip await/yield; JSX spread children are not checked.
 			{Code: "<Component {...await (a || b)} />;", FileName: "example.jsx"},
+			{Code: "function* render() { return <Component {...yield a || b} />; }", FileName: "example.jsx"},
 			{Code: "function* render() { return <Component {...yield* props} />; }", FileName: "example.jsx"},
 			{Code: "function* render() { return <Component {...yield} />; }", FileName: "example.jsx"},
 			{Code: "<div>{...a && b}</div>;", FileName: "example.jsx"},
@@ -106,6 +114,38 @@ func TestRequireSpreadParenthesesExtras(t *testing.T) {
 				FileName: "example.js",
 				Output:   []string{"([...(a && b)]).foo = 1;"},
 				Errors:   []rule_tester.InvalidTestCaseError{spreadParenError(1, 6, 1, 12)},
+			},
+			// Runtime object spreads (SpreadAssignment) inside destructuring/assignments.
+			{
+				Code:     "({ a = { ...x && y } } = obj);",
+				FileName: "example.js",
+				Output:   []string{"({ a = { ...(x && y) } } = obj);"},
+				Errors:   []rule_tester.InvalidTestCaseError{spreadParenError(1, 13, 1, 19)},
+			},
+			{
+				Code:     "({ [{ ...x && y }]: target } = obj);",
+				FileName: "example.js",
+				Output:   []string{"({ [{ ...(x && y) }]: target } = obj);"},
+				Errors:   []rule_tester.InvalidTestCaseError{spreadParenError(1, 10, 1, 16)},
+			},
+			{
+				Code:     "const { a = { ...x && y } } = obj;",
+				FileName: "example.js",
+				Output:   []string{"const { a = { ...(x && y) } } = obj;"},
+				Errors:   []rule_tester.InvalidTestCaseError{spreadParenError(1, 18, 1, 24)},
+			},
+			{
+				Code:     "({...a && b}).foo = 1;",
+				FileName: "example.js",
+				Output:   []string{"({...(a && b)}).foo = 1;"},
+				Errors:   []rule_tester.InvalidTestCaseError{spreadParenError(1, 6, 1, 12)},
+			},
+			// Spread inside `super(...)` call.
+			{
+				Code:     "class Sub extends Base { constructor() { super(...a && b); } }",
+				FileName: "example.js",
+				Output:   []string{"class Sub extends Base { constructor() { super(...(a && b)); } }"},
+				Errors:   []rule_tester.InvalidTestCaseError{spreadParenError(1, 51, 1, 57)},
 			},
 
 			// Inner parentheses do not wrap the outermost expression.
@@ -191,6 +231,20 @@ func TestRequireSpreadParenthesesExtras(t *testing.T) {
 				Output:   []string{"<Component {...(p = fallback)} />;"},
 				Errors:   []rule_tester.InvalidTestCaseError{spreadParenError(1, 16, 1, 28)},
 			},
+			// Outermost comma expression wrapping yield in JSX spread attribute is reported.
+			{
+				Code:     "function* render() { return <Component {...yield a, b} />; }",
+				FileName: "example.jsx",
+				Output:   []string{"function* render() { return <Component {...(yield a, b)} />; }"},
+				Errors:   []rule_tester.InvalidTestCaseError{spreadParenError(1, 44, 1, 54)},
+			},
+			// Nested non-JSX spread inside a JSX spread attribute still checks await.
+			{
+				Code:     "async function render() { return <Component {...{ ...await load() }} />; }",
+				FileName: "example.jsx",
+				Output:   []string{"async function render() { return <Component {...{ ...(await load()) }} />; }"},
+				Errors:   []rule_tester.InvalidTestCaseError{spreadParenError(1, 54, 1, 66)},
+			},
 
 			// Comment placement and @ts-expect-error / @ts-ignore handling.
 			{
@@ -214,6 +268,22 @@ func TestRequireSpreadParenthesesExtras(t *testing.T) {
 				Code:     "const obj = {...\n/* @ts-ignore */\na && b};",
 				FileName: "example.ts",
 				Errors:   []rule_tester.InvalidTestCaseError{spreadParenError(3, 1, 3, 7)},
+			},
+			{
+				Code:     "const obj = { /* before */ ... /* after */ a && b };",
+				FileName: "example.js",
+				Output:   []string{"const obj = { /* before */ ... (/* after */ a && b) };"},
+				Errors:   []rule_tester.InvalidTestCaseError{spreadParenError(1, 44, 1, 50)},
+			},
+			{
+				Code:     "const values = [... // note\n// @ts-ignore\n1 + 2];",
+				FileName: "example.ts",
+				Errors:   []rule_tester.InvalidTestCaseError{spreadParenError(3, 1, 3, 6)},
+			},
+			{
+				Code:     "const values = [.../* a */ /* @ts-ignore */ 1 + 2];",
+				FileName: "example.ts",
+				Errors:   []rule_tester.InvalidTestCaseError{spreadParenError(1, 45, 1, 50)},
 			},
 			{
 				Code:     "const values = [.../* note @ts-ignore here */ a + b];",

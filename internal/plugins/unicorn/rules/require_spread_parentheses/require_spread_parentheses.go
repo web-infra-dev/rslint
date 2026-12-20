@@ -21,31 +21,32 @@ var RequireSpreadParenthesesRule = rule.Rule{
 	Name:   "unicorn/require-spread-parentheses",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
+		if ctx.SourceFile == nil {
+			return nil
+		}
 		checkSpread := func(node *ast.Node) {
-			checkSpreadArgument(ctx, node, true)
+			argument := node.Expression()
+			if !shouldRequireParentheses(argument, node.Kind) {
+				return
+			}
+			reportSpreadArgument(ctx, node, argument)
 		}
 		listeners := rule.RuleListeners{
 			ast.KindSpreadElement:    checkSpread,
 			ast.KindSpreadAssignment: checkSpread,
 		}
-		if ctx.SourceFile != nil && ctx.SourceFile.LanguageVariant == core.LanguageVariantJSX {
-			listeners[ast.KindJsxSpreadAttribute] = func(node *ast.Node) {
-				checkSpreadArgument(ctx, node, false)
-			}
+		if ctx.SourceFile.LanguageVariant == core.LanguageVariantJSX {
+			listeners[ast.KindJsxSpreadAttribute] = checkSpread
 		}
 		return listeners
 	},
 }
 
-func checkSpreadArgument(ctx rule.RuleContext, node *ast.Node, checkAwaitAndYield bool) {
-	argument := node.Expression()
-	if !shouldRequireParentheses(argument, checkAwaitAndYield) {
-		return
-	}
+func reportSpreadArgument(ctx rule.RuleContext, node *ast.Node, argument *ast.Node) {
 	// In tsgo, destructuring assignment rest targets (`[...a as any] = arr`,
 	// `({...a as any} = obj)`) parse as SpreadElement/SpreadAssignment instead
 	// of ESTree's RestElement.
-	if checkAwaitAndYield && ast.IsAssignmentTarget(argument) {
+	if node.Kind != ast.KindJsxSpreadAttribute && utils.IsInDestructuringAssignment(node) {
 		return
 	}
 
@@ -66,7 +67,7 @@ func checkSpreadArgument(ctx rule.RuleContext, node *ast.Node, checkAwaitAndYiel
 	)
 }
 
-func shouldRequireParentheses(argument *ast.Node, checkAwaitAndYield bool) bool {
+func shouldRequireParentheses(argument *ast.Node, spreadKind ast.Kind) bool {
 	if argument == nil {
 		return false
 	}
@@ -78,7 +79,7 @@ func shouldRequireParentheses(argument *ast.Node, checkAwaitAndYield bool) bool 
 		ast.KindTypeAssertionExpression:
 		return true
 	case ast.KindAwaitExpression, ast.KindYieldExpression:
-		return checkAwaitAndYield
+		return spreadKind != ast.KindJsxSpreadAttribute
 	default:
 		return false
 	}
