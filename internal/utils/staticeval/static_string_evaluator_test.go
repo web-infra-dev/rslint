@@ -1959,3 +1959,409 @@ func findFirstNodeOfKind(t *testing.T, sourceFile *ast.SourceFile, kind ast.Kind
 	}
 	return found
 }
+
+type countingReferenceResolver struct {
+	inner StaticReferenceResolver
+	calls int
+}
+
+func (c *countingReferenceResolver) Resolve(node *ast.Node) *ast.Symbol {
+	c.calls++
+	return c.inner.Resolve(node)
+}
+
+func TestStaticControlFlowSafetyMemoizesSharedInitializers(t *testing.T) {
+	t.Run("shared destructuring chain visits linearly", func(t *testing.T) {
+		code := `
+const [x0, y0] = [1, 0];
+const [x1, y1] = [x0 + y0, x0 - y0];
+const [x2, y2] = [x1 + y1, x1 - y1];
+const [x3, y3] = [x2 + y2, x2 - y2];
+const [x4, y4] = [x3 + y3, x3 - y3];
+const [x5, y5] = [x4 + y4, x4 - y4];
+const [x6, y6] = [x5 + y5, x5 - y5];
+const value = new RegExp(x6, "g");
+`
+		source := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/dag.js", PathKey: "/dag.js"}, code, core.ScriptKindJS)
+		binder.BindSourceFile(source)
+		node := findVariableInitializer(t, source, "value")
+		counter := &countingReferenceResolver{
+			inner: &staticEvaluatorTestResolver{resolver: binder.NameResolver{Globals: source.Locals}},
+		}
+		_, _, ok := NewStaticStringEvaluatorWithPrimitiveConstants(nil, source, counter).EvalRegExp(node)
+		assert.Equal(t, ok, false)
+		// 6 steps have 25 distinct identifier references; without declaration
+		// memoization the mutability check revisits them 5,461 times (4^N).
+		if counter.calls > 64 {
+			t.Fatalf("expected linear reference visits, got %d", counter.calls)
+		}
+	})
+
+	t.Run("shared destructuring chain still detects mutable root", func(t *testing.T) {
+		code := `
+let seed = 1;
+const [x0, y0] = [seed, 0];
+const [x1, y1] = [x0 + y0, x0 - y0];
+const [x2, y2] = [x1 + y1, x1 - y1];
+const value = (x2, "g");
+`
+		source := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/dag-mut.js", PathKey: "/dag-mut.js"}, code, core.ScriptKindJS)
+		binder.BindSourceFile(source)
+		node := findVariableInitializer(t, source, "value")
+		resolver := &staticEvaluatorTestResolver{resolver: binder.NameResolver{Globals: source.Locals}}
+		_, ok := NewStaticStringEvaluatorWithPrimitiveConstants(nil, source, resolver).EvalControlFlowValue(node)
+		assert.Equal(t, ok, false)
+	})
+
+	t.Run("diamond const chain visits linearly in safeReferencesAndMembers and hasMutableBinding", func(t *testing.T) {
+		code := `
+const a0 = "a";
+const a1 = a0 + a0;
+const a2 = a1 + a1;
+const a3 = a2 + a2;
+const a4 = a3 + a3;
+const a5 = a4 + a4;
+const a6 = a5 + a5;
+const a7 = a6 + a6;
+const a8 = a7 + a7;
+const a9 = a8 + a8;
+const a10 = a9 + a9;
+const value = a10;
+`
+		source := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/diamond.js", PathKey: "/diamond.js"}, code, core.ScriptKindJS)
+		binder.BindSourceFile(source)
+		node := findVariableInitializer(t, source, "value")
+		counter := &countingReferenceResolver{
+			inner: &staticEvaluatorTestResolver{resolver: binder.NameResolver{Globals: source.Locals}},
+		}
+		got, ok := NewStaticStringEvaluatorWithPrimitiveConstants(nil, source, counter).EvalControlFlowValue(node)
+		assert.Equal(t, ok, true)
+		assert.Equal(t, len(got.(string)), 1024)
+		// Without memoization a 10-step diamond triggers 2^11 = 2,048+ visits per pass.
+		if counter.calls > 128 {
+			t.Fatalf("expected linear reference visits on diamond const chain, got %d", counter.calls)
+		}
+	})
+
+	t.Run("nested ternaries with unknown condition avoid exponential visits", func(t *testing.T) {
+		expr := "enabled"
+		for range 16 {
+			expr = "(" + expr + " ? 0 : 1)"
+		}
+		code := "function collect(enabled) { const value = new RegExp('a', " + expr + " ? 'g' : 'gi'); }"
+		source := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/ternary.js", PathKey: "/ternary.js"}, code, core.ScriptKindJS)
+		binder.BindSourceFile(source)
+		node := findVariableInitializer(t, source, "value")
+		counter := &countingReferenceResolver{
+			inner: &staticEvaluatorTestResolver{resolver: binder.NameResolver{Globals: source.Locals}},
+		}
+		_, _, ok := NewStaticStringEvaluatorWithPrimitiveConstants(nil, source, counter).EvalRegExp(node)
+		assert.Equal(t, ok, false)
+		// Without returning after checking both ternary branches, depth 17 visits
+		// `enabled` 2^17 = 131,072 times in hasMutableBinding alone.
+		if counter.calls > 64 {
+			t.Fatalf("expected bounded reference visits on nested ternaries, got %d", counter.calls)
+		}
+	})
+
+	t.Run("unknown ternary condition still rejects mutable binding in either branch", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			code   string
+			wantOK bool
+		}{
+			{
+				name:   "mutable binding in consequent branch",
+				code:   "let m = 1; function f(cond) { const value = (cond ? m : 0, 'g'); }",
+				wantOK: false,
+			},
+			{
+				name:   "mutable binding in alternate branch",
+				code:   "let m = 1; function f(cond) { const value = (cond ? 0 : m, 'g'); }",
+				wantOK: false,
+			},
+			{
+				name:   "const bindings in both branches still fold",
+				code:   "const a = 1; const b = 2; function f(cond) { const value = (cond ? a : b, 'g'); }",
+				wantOK: true,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				source := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/ternary-mut.js", PathKey: "/ternary-mut.js"}, tc.code, core.ScriptKindJS)
+				binder.BindSourceFile(source)
+				node := findVariableInitializer(t, source, "value")
+				resolver := &staticEvaluatorTestResolver{resolver: binder.NameResolver{Globals: source.Locals}}
+				_, ok := NewStaticStringEvaluatorWithPrimitiveConstants(nil, source, resolver).EvalControlFlowValue(node)
+				assert.Equal(t, ok, tc.wantOK)
+			})
+		}
+	})
+}
+
+func TestStaticStringEvaluatorPrimitiveConstantsAndRegExpGuards(t *testing.T) {
+	t.Run("primitive constants reject ambient, exported namespace vars, and merged namespace shadows", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			code       string
+			scriptKind core.ScriptKind
+			want       string
+			wantOK     bool
+		}{
+			{
+				name:       "ambient declare const",
+				code:       "declare const raw = 'foo'; const value = raw;",
+				scriptKind: core.ScriptKindTS,
+				wantOK:     false,
+			},
+			{
+				name:       "exported namespace const",
+				code:       "export {}; namespace N { export const raw = 'foo'; const value = raw; }",
+				scriptKind: core.ScriptKindTS,
+				wantOK:     false,
+			},
+			{
+				name:       "local non-exported namespace const in ES module",
+				code:       "export {}; namespace N { const raw = 'foo'; const value = raw; }",
+				scriptKind: core.ScriptKindTS,
+				want:       "foo",
+				wantOK:     true,
+			},
+			{
+				name:       "same-file merged ES module namespace shadows outer const",
+				code:       "export {}; const raw = 'foo'; namespace N { export const raw = 'bar'; } namespace N { const value = raw; }",
+				scriptKind: core.ScriptKindTS,
+				wantOK:     false,
+			},
+			{
+				name:       "same-file merged ES module namespace shadows builtin undefined",
+				code:       "export {}; namespace N { export const undefined = 'x'; } namespace N { const value = undefined ?? 'foo'; }",
+				scriptKind: core.ScriptKindTS,
+				wantOK:     false,
+			},
+			{
+				name:       "global script namespace skips builtin undefined conservatively",
+				code:       "namespace N { const value = undefined ?? 'foo'; }",
+				scriptKind: core.ScriptKindTS,
+				wantOK:     false,
+			},
+			{
+				name:       "same-file merged ES module enum shadows outer const",
+				code:       "export {}; const raw = 'foo'; enum E { raw = 'bar' } enum E { A = (() => { const value = raw; return 0; })() }",
+				scriptKind: core.ScriptKindTS,
+				wantOK:     false,
+			},
+			{
+				name:       "exported ES module namespace skips outer const in source-only mode",
+				code:       "const raw = 'foo'; export namespace N { const value = raw; }",
+				scriptKind: core.ScriptKindTS,
+				wantOK:     false,
+			},
+			{
+				name:       "re-exported ES module namespace skips outer const in source-only mode",
+				code:       "const raw = 'foo'; namespace N { const value = raw; } export { N };",
+				scriptKind: core.ScriptKindTS,
+				wantOK:     false,
+			},
+			{
+				name:       "export assignment namespace skips outer const in source-only mode",
+				code:       "const raw = 'foo'; namespace N { const value = raw; } export = N;",
+				scriptKind: core.ScriptKindTS,
+				wantOK:     false,
+			},
+			{
+				name:       "dotted exported namespace skips outer const in source-only mode",
+				code:       "const raw = 'foo'; export namespace A.B { const value = raw; }",
+				scriptKind: core.ScriptKindTS,
+				wantOK:     false,
+			},
+			{
+				name:       "export import alias namespace skips outer const in source-only mode",
+				code:       "const raw = 'foo'; namespace A { const value = raw; } export import X = A;",
+				scriptKind: core.ScriptKindTS,
+				wantOK:     false,
+			},
+			{
+				name:       "qualified export assignment namespace skips outer const in source-only mode",
+				code:       "const raw = 'foo'; namespace A.B { const value = raw; } export = A.B;",
+				scriptKind: core.ScriptKindTS,
+				wantOK:     false,
+			},
+			{
+				name:       "nested export import inside namespace skips outer const in source-only mode",
+				code:       "export namespace Outer { const raw = 'foo'; namespace Inner { const value = raw; } export import PublicInner = Inner; }",
+				scriptKind: core.ScriptKindTS,
+				wantOK:     false,
+			},
+			{
+				name:       "local function-scoped enum still folds outer const",
+				code:       "export {}; const raw = 'foo'; function f() { enum E { A = (() => { const value = raw; return 0; })() } }",
+				scriptKind: core.ScriptKindTS,
+				want:       "foo",
+				wantOK:     true,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				source := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/ns.ts", PathKey: "/ns.ts"}, tc.code, tc.scriptKind)
+				binder.BindSourceFile(source)
+				node := findVariableInitializer(t, source, "value")
+				resolver := &staticEvaluatorTestResolver{resolver: binder.NameResolver{Globals: source.Locals}}
+				got, ok := NewStaticStringEvaluatorWithPrimitiveConstants(nil, source, resolver).Eval(node)
+				assert.Equal(t, ok, tc.wantOK)
+				if tc.wantOK {
+					assert.Equal(t, got, tc.want)
+				}
+			})
+		}
+
+		// Local non-exported namespace in source-only mode rejects nested container
+		// reading outer namespace export since `export import` could augment it.
+		source := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/ns-nested.ts", PathKey: "/ns-nested.ts"},
+			"export {}; namespace A { export const x = 'bar'; } namespace A { namespace B { const value = x; } }", core.ScriptKindTS)
+		binder.BindSourceFile(source)
+		node := findVariableInitializer(t, source, "value")
+		resolver := &staticEvaluatorTestResolver{resolver: binder.NameResolver{Globals: source.Locals}}
+		_, ok := NewStaticStringEvaluatorWithReferenceResolver(nil, source, resolver).Eval(node)
+		assert.Equal(t, ok, false)
+	})
+
+	t.Run("EvalRegExp validates flags, literal patterns, and preserves wrapper behavior in ordinary mode", func(t *testing.T) {
+		for _, tc := range []struct {
+			name          string
+			code          string
+			primitiveOnly bool
+			wantPattern   string
+			wantFlags     string
+			wantOK        bool
+		}{
+			{
+				name:          "direct invalid literal flags rejected",
+				code:          "const value = /foo/xyz;",
+				primitiveOnly: true,
+				wantOK:        false,
+			},
+			{
+				name:          "direct invalid literal pattern rejected",
+				code:          "const value = /[/g;",
+				primitiveOnly: true,
+				wantOK:        false,
+			},
+			{
+				name:          "mutually exclusive u and v flags rejected",
+				code:          "const value = new RegExp('foo', 'guv');",
+				primitiveOnly: true,
+				wantOK:        false,
+			},
+			{
+				name:          "invalid literal flags rejected before override",
+				code:          "const value = new RegExp(/foo/xyz, 'g');",
+				primitiveOnly: true,
+				wantOK:        false,
+			},
+			{
+				name:          "primitive constants mode skips identifier RegExp alias",
+				code:          "const base = new RegExp('foo', 'g'); const value = base;",
+				primitiveOnly: true,
+				wantOK:        false,
+			},
+			{
+				name:          "primitive constants mode skips Object.freeze wrapper",
+				code:          "const value = new RegExp(Object.freeze(/foo/g));",
+				primitiveOnly: true,
+				wantOK:        false,
+			},
+			{
+				name:          "primitive constants mode skips discarded mutable destructured binding in third argument",
+				code:          "let [level] = [1]; const value = new RegExp('a', 'g', (level, /b/));",
+				primitiveOnly: true,
+				wantOK:        false,
+			},
+			{
+				name:          "primitive constants mode allows discarded const destructured binding in third argument",
+				code:          "const [level] = [1]; const value = new RegExp('a', 'g', (level, /b/));",
+				primitiveOnly: true,
+				wantPattern:   "a",
+				wantFlags:     "g",
+				wantOK:        true,
+			},
+			{
+				name:          "primitive constants mode skips discarded mutable read in comma expression",
+				code:          "let level = 1; const value = new RegExp('a', (level, 'g'));",
+				primitiveOnly: true,
+				wantOK:        false,
+			},
+			{
+				name:          "primitive constants mode skips discarded mutable read in void expression",
+				code:          "let options; const value = new RegExp(/a/g, void options);",
+				primitiveOnly: true,
+				wantOK:        false,
+			},
+			{
+				name:          "primitive constants mode allows unselected mutable branch in ternary",
+				code:          "let options; const value = new RegExp('a', true ? 'g' : options);",
+				primitiveOnly: true,
+				wantPattern:   "a",
+				wantFlags:     "g",
+				wantOK:        true,
+			},
+			{
+				name:          "primitive constants mode allows ignored regex literal in third argument",
+				code:          "const value = new RegExp('a', 'g', /b/);",
+				primitiveOnly: true,
+				wantPattern:   "a",
+				wantFlags:     "g",
+				wantOK:        true,
+			},
+			{
+				name:          "ordinary mode allows ignored regex literal in third argument",
+				code:          "const value = new RegExp('a', '', /b/);",
+				primitiveOnly: false,
+				wantPattern:   "a",
+				wantFlags:     "",
+				wantOK:        true,
+			},
+			{
+				name:          "ordinary mode preserves Object.seal wrapper",
+				code:          "const value = Object.seal(/a/);",
+				primitiveOnly: false,
+				wantPattern:   "a",
+				wantFlags:     "",
+				wantOK:        true,
+			},
+			{
+				name:          "ordinary mode preserves Object.freeze wrapper",
+				code:          "const value = Object.freeze(/a/);",
+				primitiveOnly: false,
+				wantPattern:   "a",
+				wantFlags:     "",
+				wantOK:        true,
+			},
+			{
+				name:          "ordinary mode preserves Object.preventExtensions wrapper",
+				code:          "const value = Object.preventExtensions(/a/);",
+				primitiveOnly: false,
+				wantPattern:   "a",
+				wantFlags:     "",
+				wantOK:        true,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				source := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/re.ts", PathKey: "/re.ts"}, tc.code, core.ScriptKindTS)
+				binder.BindSourceFile(source)
+				node := findVariableInitializer(t, source, "value")
+				resolver := &staticEvaluatorTestResolver{resolver: binder.NameResolver{Globals: source.Locals}}
+				var evaluator *StaticStringEvaluator
+				if tc.primitiveOnly {
+					evaluator = NewStaticStringEvaluatorWithPrimitiveConstants(nil, source, resolver)
+				} else {
+					evaluator = NewStaticStringEvaluatorWithReferenceResolver(nil, source, resolver)
+				}
+				pattern, flags, ok := evaluator.EvalRegExp(node)
+				assert.Equal(t, ok, tc.wantOK)
+				if tc.wantOK {
+					assert.Equal(t, pattern, tc.wantPattern)
+					assert.Equal(t, flags, tc.wantFlags)
+				}
+			})
+		}
+	})
+}

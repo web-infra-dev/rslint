@@ -250,6 +250,8 @@ func TestTest(t *testing.T) {
 		{name: "i incomplete unicode escape", source: `^\u$`, flags: "i", subject: "U", want: true},
 		{name: "i incomplete hex escape in class", source: `^[\x]$`, flags: "i", subject: "X", want: true},
 		{name: "i hex escape on no hex digits", source: `^\xZZ$`, flags: "i", subject: "XZZ", want: true},
+		{name: "legacy k without named capturing groups", source: `^\k<x>$`, subject: "k<x>", want: true},
+		{name: "i legacy k without named capturing groups", source: `^\k<x>$`, flags: "i", subject: "K<X>", want: true},
 
 		// ---- inside a class `\b` is a backspace and `\B` is a letter ----
 		{name: "i negated boundary in class", source: `^[\B]$`, flags: "i", subject: "b", want: true},
@@ -321,6 +323,7 @@ func TestCompileRejects(t *testing.T) {
 		{name: "u unicode escape naming no character", source: `\u{110000}`, flags: "u", is: ErrUnsupportedSyntax},
 		{name: "u legacy octal", source: `\07`, flags: "u", is: ErrUnsupportedSyntax},
 		{name: "u backreference no group answers", source: `\1`, flags: "u", is: ErrUnsupportedSyntax},
+		{name: "u k without named capturing groups", source: `\k<x>`, flags: "u", is: ErrUnsupportedSyntax},
 		{name: "u control escape naming nothing", source: `\c`, flags: "u", is: ErrUnsupportedSyntax},
 		{name: "u identity escape", source: `\a`, flags: "u", is: ErrUnsupportedSyntax},
 		{name: "u set at the end of a range", source: `[\d-A]`, flags: "u", is: ErrUnsupportedSyntax},

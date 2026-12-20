@@ -189,8 +189,10 @@ func (staticEvaluator *StaticStringEvaluator) EvalControlFlowNullish(node *ast.N
 }
 
 type staticControlFlowSafety struct {
-	evaluator *StaticStringEvaluator
-	visiting  map[*ast.Symbol]bool
+	evaluator   *StaticStringEvaluator
+	visiting    map[*ast.Symbol]bool
+	safeSymbols map[*ast.Symbol]bool
+	safeDecls   map[*ast.Node]bool
 }
 
 func (safety *staticControlFlowSafety) safeValue(node *ast.Node, considerGetters bool) bool {
@@ -237,6 +239,9 @@ func (safety *staticControlFlowSafety) safeReferencesAndMembers(node *ast.Node) 
 		if !ok || !ast.IsVarConst(symbol.Declarations()[0].Parent) {
 			return true
 		}
+		if safety.safeSymbols[symbol] {
+			return true
+		}
 		if safety.visiting[symbol] {
 			return false
 		}
@@ -245,7 +250,14 @@ func (safety *staticControlFlowSafety) safeReferencesAndMembers(node *ast.Node) 
 		}
 		safety.visiting[symbol] = true
 		defer delete(safety.visiting, symbol)
-		return safety.safeValue(initializer, true)
+		if !safety.safeValue(initializer, true) {
+			return false
+		}
+		if safety.safeSymbols == nil {
+			safety.safeSymbols = make(map[*ast.Symbol]bool)
+		}
+		safety.safeSymbols[symbol] = true
+		return true
 	case ast.KindPropertyAccessExpression, ast.KindElementAccessExpression:
 		if !safety.safeMember(node) {
 			return false
@@ -442,7 +454,10 @@ func (safety *staticControlFlowSafety) hasMutableBinding(node *ast.Node) bool {
 			return false
 		}
 		declaration := symbol.Declarations()[0]
-		if declaration.Kind != ast.KindVariableDeclaration || declaration.Parent == nil ||
+		if declaration.Kind == ast.KindBindingElement {
+			declaration = utils.EnclosingVariableDeclarationOfBindingElement(declaration)
+		}
+		if declaration == nil || declaration.Kind != ast.KindVariableDeclaration || declaration.Parent == nil ||
 			declaration.Parent.Kind != ast.KindVariableDeclarationList {
 			return false
 		}
@@ -453,6 +468,9 @@ func (safety *staticControlFlowSafety) hasMutableBinding(node *ast.Node) bool {
 		if ast.GetSourceFileOfNode(declaration) != ast.GetSourceFileOfNode(node) || declaration.End() > node.Pos() {
 			return true
 		}
+		if safety.safeDecls[declaration] {
+			return false
+		}
 		if safety.visiting[symbol] {
 			return false
 		}
@@ -461,7 +479,14 @@ func (safety *staticControlFlowSafety) hasMutableBinding(node *ast.Node) bool {
 		}
 		safety.visiting[symbol] = true
 		defer delete(safety.visiting, symbol)
-		return safety.hasMutableBinding(declaration.AsVariableDeclaration().Initializer)
+		if safety.hasMutableBinding(declaration.AsVariableDeclaration().Initializer) {
+			return true
+		}
+		if safety.safeDecls == nil {
+			safety.safeDecls = make(map[*ast.Node]bool)
+		}
+		safety.safeDecls[declaration] = true
+		return false
 	case ast.KindConditionalExpression:
 		conditional := node.AsConditionalExpression()
 		if safety.hasMutableBinding(conditional.Condition) {
@@ -476,6 +501,7 @@ func (safety *staticControlFlowSafety) hasMutableBinding(node *ast.Node) bool {
 				return safety.hasMutableBinding(conditional.WhenFalse)
 			}
 		}
+		return safety.hasMutableBinding(conditional.WhenTrue) || safety.hasMutableBinding(conditional.WhenFalse)
 	case ast.KindBinaryExpression:
 		binary := node.AsBinaryExpression()
 		operator := binary.OperatorToken.Kind
