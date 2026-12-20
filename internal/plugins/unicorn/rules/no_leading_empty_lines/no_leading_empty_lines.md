@@ -47,6 +47,7 @@ This rule has no options.
 
 - **Supported file types**: Rslint checks JavaScript and TypeScript files (`.js`, `.mjs`, `.cjs`, `.jsx`, `.ts`, `.tsx`, `.mts`, `.cts`, including `.d.ts`, `.d.mts`, and `.d.cts` declaration files). Upstream also checks non-JavaScript files such as CSS, HTML, JSON, JSONC, JSON5, Markdown, SOML, TOML, YAML, Vue, and Svelte.
 - **Inline rule-configuration comments**: Leading empty lines before an inline `/* eslint unicorn/no-leading-empty-lines: off */` comment are still reported in Rslint (for example, a file starting with an empty line followed by `/* eslint unicorn/no-leading-empty-lines: off */`), whereas upstream allows that file. Disable the rule for the file in your Rslint configuration instead.
+- **Consecutive leading `U+FEFF` characters**: Rslint treats only the first leading `U+FEFF` as the file's byte order mark (BOM) and keeps any second `U+FEFF` as content on line 1. As a result, a file starting with `\uFEFF\uFEFF\nconst value = 1;` is allowed (and `\uFEFF\n\uFEFF\nconst value = 1;` fixes to `\uFEFF\uFEFF\nconst value = 1;`), whereas upstream strips both leading `U+FEFF` characters in JavaScript and TypeScript files and removes the following newline as well.
 
 ## Original Documentation
 
