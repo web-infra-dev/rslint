@@ -76,6 +76,7 @@ func TestArrayFactoryReturnAnnotationsWithoutChecker(t *testing.T) {
 		{"ts-any-arrow-beats-jsdoc", "/** @returns {{length: number}} */ const get = (): any => [1, 2]; const value = get(); check(value);", "case.ts", false},
 		{"ts-assertion-beats-jsdoc", "/** @returns {{length: number}} */ const get = (() => [1, 2]) as () => number[]; const value = get(); check(value);", "case.ts", false},
 		{"ts-alias-beats-jsdoc", "function base(): number[] { return [1, 2]; } /** @returns {{length: number}} */ const get = base; const value = get(); check(value);", "case.ts", false},
+		{"jsdoc-type-on-alias", "function load(): any { return {}; } /** @type {() => {length: number}} */ const rows = load; const value = rows(); check(value);", "case.ts", true},
 		{"jsdoc-callable", "/** @type {function(): {length: number}} */ const make = () => ({length: 0}); const value = make(); check(value);", "case.js", true},
 		{"jsdoc-callable-multiline", "/**\n * @type {function(number): {\n *   length: number\n * }}\n */ const make = n => ({length: n}); const value = make(0); check(value);", "case.js", true},
 		{"jsdoc-callable-reference", "class Result { length = 0; }\n/** @type {function(): Result} */\nconst make = () => new Result(); const value = make(); check(value);", "case.js", true},
@@ -851,6 +852,10 @@ func TestShouldSkipKnownNonArrayReceiverWithOptions(t *testing.T) {
 		{"ts-fn-expr-beats-jsdoc", "/** @returns {{ length: number }} */ const get = function (): number[] { return [1, 2]; }; check(get());", "file.ts", false},
 		{"ts-non-array-arrow-beats-jsdoc", "/** @returns {number[]} */ const get = (): { length: number } => ({ length: 1 }); check(get());", "file.ts", true},
 		{"ts-alias-beats-jsdoc", "function base(): number[] { return [1, 2]; } /** @returns {{ length: number }} */ const get = base; check(get());", "file.ts", false},
+		{"jsdoc-type-on-alias-any", "function load(): any { return {}; } /** @type {() => { length: number }} */ const rows = load; check(rows());", "file.ts", true},
+		{"param-default-ts-return", "/** @param {() => { length: number }} get */ function f(get = (): number[] => [1, 2]) { check(get()); }", "file.ts", false},
+		{"param-default-ts-assertion", "/** @param {() => { length: number }} get */ function f(get = (() => [1, 2]) as () => number[]) { check(get()); }", "file.ts", false},
+		{"param-default-unannotated", "/** @param {() => { length: number }} get */ function f(get = () => [1, 2]) { check(get()); }", "file.ts", true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			testRule := rule.Rule{

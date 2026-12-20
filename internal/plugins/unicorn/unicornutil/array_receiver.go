@@ -712,47 +712,57 @@ func isAnyOrUnknownTypeAnnotation(node *ast.Node) bool {
 	return node != nil && (node.Kind == ast.KindAnyKeyword || node.Kind == ast.KindUnknownKeyword || node.Kind == ast.KindJSDocAllType)
 }
 
+const allTSExpressionWrappers = ast.OEKParentheses | ast.OEKAssertions | ast.OEKSatisfies | ast.OEKNonNullAssertions | ast.OEKExpressionsWithTypeArguments
+
 func hasExplicitTSType(node *ast.Node) bool {
 	return node != nil && node.Type() != nil && !utils.IsJSDocSyntaxNode(node.Type())
 }
 
-// A local factory's explicit return annotation is useful when source-only
-// linting has no checker, or for JSDoc annotations that TypeScript ignores in
-// `.ts` files. Explicit TypeScript annotations on a binding, assertion, or
-// underlying callable always take precedence over JSDoc, and defer to the
-// TypeChecker when one is active so generics, overloads, and assertions
-// resolve at the call site.
-func classifyArrayFactoryReturn(ctx rule.RuleContext, callee *ast.Node, targetNames, nonTargetNames *utils.Set[string], state *arrayReceiverWalkState) arrayClass {
-	class, _ := classifyArrayFactoryReturnInner(ctx, callee, targetNames, nonTargetNames, state)
-	return class
+// hasExplicitTSAssertion reports whether node is wrapped in a TypeScript `as`
+// or `<T>` assertion, ignoring JSDoc `@type` casts reparsed in `.js` files.
+func hasExplicitTSAssertion(node *ast.Node) bool {
+	for node != nil {
+		if ast.IsAssertionExpression(node) && hasExplicitTSType(node) {
+			return true
+		}
+		switch node.Kind {
+		case ast.KindParenthesizedExpression, ast.KindNonNullExpression, ast.KindSatisfiesExpression, ast.KindExpressionWithTypeArguments:
+			node = node.Expression()
+		default:
+			return false
+		}
+	}
+	return false
 }
 
-// classifyArrayFactoryReturnInner returns decisive=true when an explicit
-// TypeScript type annotation or context-dependent function signature (generic,
-// async, or generator) determines or blocks classification, preventing an
-// enclosing binding's JSDoc from overriding it.
-func classifyArrayFactoryReturnInner(ctx rule.RuleContext, callee *ast.Node, targetNames, nonTargetNames *utils.Set[string], state *arrayReceiverWalkState) (class arrayClass, decisive bool) {
+// A local factory's explicit return annotation is useful when source-only
+// linting has no checker, or for JSDoc annotations that TypeScript ignores in
+// `.ts` files. Explicit TypeScript annotations on a binding, a directly
+// assigned function or assertion, or a parameter default take precedence over
+// JSDoc, and defer to the TypeChecker when one is active so generics,
+// overloads, and assertions resolve at the call site.
+func classifyArrayFactoryReturn(ctx rule.RuleContext, callee *ast.Node, targetNames, nonTargetNames *utils.Set[string], state *arrayReceiverWalkState) arrayClass {
 	if callee == nil {
-		return arrayClassUnknown, false
+		return arrayClassUnknown
 	}
 	callee = ast.SkipOuterExpressions(callee, factoryCalleeWrappers)
 	if callee == nil {
-		return arrayClassUnknown, false
+		return arrayClassUnknown
 	}
 	jsDocOnly := state.useTypeInformation && ctx.TypeChecker != nil
 	if ast.IsAssertionExpression(callee) && hasExplicitTSType(callee) {
 		if jsDocOnly {
-			return arrayClassUnknown, true
+			return arrayClassUnknown
 		}
-		return ClassifyTypeAnnotation(ctx, callableBindingReturnType(callee.Type()), arrayTypeOptions(targetNames, nonTargetNames, state.options)), true
+		return ClassifyTypeAnnotation(ctx, callableBindingReturnType(callee.Type()), arrayTypeOptions(targetNames, nonTargetNames, state.options))
 	}
 	if ast.IsIdentifier(callee) {
 		if ctx.Refs == nil {
-			return arrayClassUnknown, false
+			return arrayClassUnknown
 		}
 		symbol := ctx.Refs.ResolveInFile(callee)
 		if symbol == nil || len(symbol.Declarations()) != 1 || state.visiting[symbol] {
-			return arrayClassUnknown, false
+			return arrayClassUnknown
 		}
 		state.visiting[symbol] = true
 		defer delete(state.visiting, symbol)
@@ -760,62 +770,75 @@ func classifyArrayFactoryReturnInner(ctx rule.RuleContext, callee *ast.Node, tar
 		if ast.IsVariableDeclaration(declaration) {
 			initializer, ok := arrayReceiverStaticEvaluator(ctx).ResolveIdentifierInitializer(callee)
 			if !ok && (declaration.AsVariableDeclaration().Initializer != nil || slices.ContainsFunc(ctx.Refs.References(symbol), utils.IsWriteReference)) {
-				return arrayClassUnknown, false
+				return arrayClassUnknown
 			}
 			if hasExplicitTSType(declaration) {
 				if jsDocOnly {
-					return arrayClassUnknown, true
+					return arrayClassUnknown
 				}
-				return ClassifyTypeAnnotation(ctx, callableBindingReturnType(declaration.Type()), arrayTypeOptions(targetNames, nonTargetNames, state.options)), true
+				return ClassifyTypeAnnotation(ctx, callableBindingReturnType(declaration.Type()), arrayTypeOptions(targetNames, nonTargetNames, state.options))
 			}
-			var initClass arrayClass
 			if ok {
-				var initDecisive bool
-				initClass, initDecisive = classifyArrayFactoryReturnInner(ctx, initializer, targetNames, nonTargetNames, state)
-				if initDecisive {
-					return initClass, true
+				unwrapped := ast.SkipOuterExpressions(initializer, allTSExpressionWrappers)
+				if hasContextDependentFactoryReturn(unwrapped, state.options.ReadJSDoc) {
+					return arrayClassUnknown
+				}
+				directInit := ast.SkipOuterExpressions(initializer, factoryCalleeWrappers)
+				if directInit != nil && ((ast.IsFunctionLike(directInit) && hasExplicitTSType(directInit)) ||
+					(ast.IsAssertionExpression(directInit) && hasExplicitTSType(directInit))) {
+					return classifyArrayFactoryReturn(ctx, directInit, targetNames, nonTargetNames, state)
 				}
 			}
 			if returnAnnotation := CallableReturnTypeAnnotation(ctx, declaration); returnAnnotation != nil {
 				if jsDocOnly && !utils.IsJSDocSyntaxNode(returnAnnotation) {
-					return arrayClassUnknown, true
+					return arrayClassUnknown
 				}
-				return ClassifyTypeAnnotation(ctx, returnAnnotation, arrayTypeOptions(targetNames, nonTargetNames, state.options)), false
+				return ClassifyTypeAnnotation(ctx, returnAnnotation, arrayTypeOptions(targetNames, nonTargetNames, state.options))
 			}
 			if declaration.Type() != nil || !ok {
-				return arrayClassUnknown, false
+				return arrayClassUnknown
 			}
-			return initClass, false
+			return classifyArrayFactoryReturn(ctx, initializer, targetNames, nonTargetNames, state)
 		}
 		if slices.ContainsFunc(ctx.Refs.References(symbol), utils.IsWriteReference) {
-			return arrayClassUnknown, false
+			return arrayClassUnknown
 		}
 		callee = declaration
 	}
 	if ast.IsFunctionLike(callee) || state.options.ReadJSDoc && ast.IsParameterDeclaration(callee) {
 		if hasContextDependentFactoryReturn(callee, state.options.ReadJSDoc) {
-			return arrayClassUnknown, true
+			return arrayClassUnknown
 		}
 		if hasExplicitTSType(callee) {
 			if jsDocOnly {
-				return arrayClassUnknown, true
+				return arrayClassUnknown
 			}
 			returnAnnotation := callee.Type()
 			if ast.IsParameterDeclaration(callee) {
 				if ast.HasQuestionToken(callee) {
-					return arrayClassUnknown, true
+					return arrayClassUnknown
 				}
 				returnAnnotation = callableBindingReturnType(returnAnnotation)
 			}
-			return ClassifyTypeAnnotation(ctx, returnAnnotation, arrayTypeOptions(targetNames, nonTargetNames, state.options)), true
+			return ClassifyTypeAnnotation(ctx, returnAnnotation, arrayTypeOptions(targetNames, nonTargetNames, state.options))
+		}
+		if ast.IsParameterDeclaration(callee) {
+			if defaultInit := callee.Initializer(); defaultInit != nil {
+				defaultValue := ast.SkipOuterExpressions(defaultInit, allTSExpressionWrappers)
+				if hasContextDependentFactoryReturn(defaultValue, state.options.ReadJSDoc) ||
+					(ast.IsFunctionLike(defaultValue) && hasExplicitTSType(defaultValue)) ||
+					hasExplicitTSAssertion(defaultInit) {
+					return arrayClassUnknown
+				}
+			}
 		}
 		returnAnnotation := CallableReturnTypeAnnotation(ctx, callee)
 		if jsDocOnly && !utils.IsJSDocSyntaxNode(returnAnnotation) {
-			return arrayClassUnknown, true
+			return arrayClassUnknown
 		}
-		return ClassifyTypeAnnotation(ctx, returnAnnotation, arrayTypeOptions(targetNames, nonTargetNames, state.options)), false
+		return ClassifyTypeAnnotation(ctx, returnAnnotation, arrayTypeOptions(targetNames, nonTargetNames, state.options))
 	}
-	return arrayClassUnknown, false
+	return arrayClassUnknown
 }
 
 // Syntax alone cannot instantiate generic type parameters, and JSDoc return

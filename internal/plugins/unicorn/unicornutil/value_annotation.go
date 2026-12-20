@@ -241,6 +241,11 @@ func CallableReturnTypeAnnotation(ctx rule.RuleContext, declaration *ast.Node) *
 	} else if annotation != nil {
 		return annotation
 	}
+	allowsReturnTag := ast.IsFunctionLike(declaration)
+	if !allowsReturnTag && ast.IsVariableDeclaration(declaration) {
+		init := ast.SkipOuterExpressions(declaration.AsVariableDeclaration().Initializer, factoryCalleeWrappers)
+		allowsReturnTag = init != nil && ast.IsFunctionLike(init)
+	}
 	for ; host != nil; host = ast.GetNextJSDocCommentLocation(host) {
 		docs, source := callableJSDoc(ctx, host)
 		for _, doc := range docs {
@@ -264,7 +269,7 @@ func CallableReturnTypeAnnotation(ctx rule.RuleContext, declaration *ast.Node) *
 					if !param.IsBracketed && param.TypeExpression != nil && ast.IsIdentifier(param.Name()) && param.Name().Text() == declaration.Name().Text() {
 						return callableBindingReturnType(param.TypeExpression.Type())
 					}
-				} else if ast.IsJSDocReturnTag(tag) {
+				} else if allowsReturnTag && ast.IsJSDocReturnTag(tag) {
 					if expr := tag.AsJSDocReturnTag().TypeExpression; expr != nil {
 						return expr.Type()
 					}

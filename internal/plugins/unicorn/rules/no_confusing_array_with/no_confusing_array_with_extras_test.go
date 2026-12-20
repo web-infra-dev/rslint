@@ -114,6 +114,8 @@ func TestNoConfusingArrayWithExtras(t *testing.T) {
 			jsValid(`/** @returns {Set<number>} */ function make() { return s; } make().with(-1, value);`),
 			jsValid(`/** @type {() => Set<number>} */ let make; make().with(-1, value);`),
 			tsValid(`/** @returns {number[]} */ const get = (): { length: number } => ({ length: 1 }); get().with(-1, 0);`),
+			tsValid(`function load(): any { return {}; } /** @type {() => { length: number }} */ const rows = load; rows().with(-1, 0);`),
+			tsValid(`/** @param {() => { length: number }} get */ function update(get = () => [1, 2]) { get().with(-1, 0); }`),
 
 			// Documented differences from upstream in JavaScript
 			jsValid(`/** @type {Set<number>} */ (foo).with(-1, value);`),
@@ -228,6 +230,8 @@ func TestNoConfusingArrayWithExtras(t *testing.T) {
 			tsInvalid(`/** @returns {{ length: number }} */ const get = (): any => [1, 2]; get().with(-1, 0);`, errNegativeIndex),
 			tsInvalid(`/** @returns {{ length: number }} */ const get = (() => [1, 2]) as () => number[]; get().with(-1, 0);`, errNegativeIndex),
 			tsInvalid(`function base(): number[] { return [1, 2]; } /** @returns {{ length: number }} */ const get = base; get().with(-1, 0);`, errNegativeIndex),
+			tsInvalid(`/** @param {() => { length: number }} get */ function update(get = (): number[] => [1, 2]) { const xs = get(); xs.with(xs.length, 3); }`, errLengthIndex),
+			tsInvalid(`/** @param {() => { length: number }} get */ function update(get = (() => [1, 2]) as () => number[]) { const xs = get(); xs.with(xs.length, 3); }`, errLengthIndex),
 			tsInvalid(`interface CustomArray extends Array<number> {} function f(foo: CustomArray) { foo.with(-1, value); }`, errNegativeIndex),
 			jsInvalid(`/** @param {number[]} foo */ function f(foo) { foo.with(-1, value); }`, errNegativeIndex),
 			jsInvalid(`/** @param {Uint8Array} foo */ function f(foo) { foo.with(-1, value); }`, errNegativeIndex),
@@ -324,6 +328,8 @@ func TestNoConfusingArrayWithSourceOnlyTS(t *testing.T) {
 			tsValid(`function f(foo: {with(index: number, value: unknown): void}) { foo.with(-1, value); }`),
 			tsValid(`class CustomArray extends Array<number> {} function f(foo: CustomArray) { foo.with(-1, value); }`),
 			tsValid(`/** @returns {number[]} */ const get = (): { length: number } => ({ length: 1 }); get().with(-1, 0);`),
+			tsValid(`function load(): any { return {}; } /** @type {() => { length: number }} */ const rows = load; rows().with(-1, 0);`),
+			tsValid(`/** @param {() => { length: number }} get */ function update(get = () => [1, 2]) { get().with(-1, 0); }`),
 		},
 		[]rule_tester.InvalidTestCase{
 			tsInvalid(`function f(foo: number[]) { foo.with(-1, value); }`, errNegativeIndex),
@@ -340,6 +346,8 @@ func TestNoConfusingArrayWithSourceOnlyTS(t *testing.T) {
 			tsInvalid(`/** @returns {{ length: number }} */ const get = (): any => [1, 2]; get().with(-1, 0);`, errNegativeIndex),
 			tsInvalid(`/** @returns {{ length: number }} */ const get = (() => [1, 2]) as () => number[]; get().with(-1, 0);`, errNegativeIndex),
 			tsInvalid(`function base(): number[] { return [1, 2]; } /** @returns {{ length: number }} */ const get = base; get().with(-1, 0);`, errNegativeIndex),
+			tsInvalid(`/** @param {() => { length: number }} get */ function update(get = (): number[] => [1, 2]) { const xs = get(); xs.with(xs.length, 3); }`, errLengthIndex),
+			tsInvalid(`/** @param {() => { length: number }} get */ function update(get = (() => [1, 2]) as () => number[]) { const xs = get(); xs.with(xs.length, 3); }`, errLengthIndex),
 			tsInvalid(`([1, 2] as const).with(-1, value)`, errNegativeIndex),
 		},
 	)

@@ -85,6 +85,8 @@ func TestPreferArrayFindExtras(t *testing.T) {
 		{FileName: "case.ts", Code: `class SubArray extends Array<number> {} declare const state: { scores: SubArray }; const best = state.scores.filter(x => x > 0)[0];`},
 		{FileName: "case.ts", Code: `class MergedArray extends Array<number> {} interface MergedArray { tag: string } declare const state: { scores: MergedArray }; const best = state.scores.filter(x => x > 0)[0];`},
 		{FileName: "case.ts", Code: `interface MergedFirst extends Array<number> {} class MergedFirst extends Array<number> {} declare const direct: MergedFirst; const best = direct.filter(x => x > 0)[0];`},
+		// JSDoc @type on an identifier alias takes precedence over the target function's `: any` return type.
+		{FileName: "case.ts", Code: `class Rows { filter(fn: (n: number) => boolean) { return [1, 2].filter(fn); } } function load(): any { return new Rows(); } /** @type {() => { filter: Function }} */ const rows = load; const first = rows().filter((n: number) => n > 0)[0];`},
 	}
 
 	invalid := []rule_tester.InvalidTestCase{
