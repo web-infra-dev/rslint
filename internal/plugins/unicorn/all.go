@@ -6,6 +6,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/consistent_assert"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/consistent_date_clone"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/consistent_json_file_read"
+	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/consistent_optional_chaining"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/consistent_template_literal_escape"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/consistent_tuple_labels"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/empty_brace_spaces"
@@ -170,6 +171,7 @@ func GetAllRules() []rule.Rule {
 		consistent_assert.ConsistentAssertRule,
 		consistent_date_clone.ConsistentDateCloneRule,
 		consistent_json_file_read.ConsistentJSONFileReadRule,
+		consistent_optional_chaining.ConsistentOptionalChainingRule,
 		consistent_template_literal_escape.ConsistentTemplateLiteralEscapeRule,
 		consistent_tuple_labels.ConsistentTupleLabelsRule,
 		empty_brace_spaces.EmptyBraceSpacesRule,

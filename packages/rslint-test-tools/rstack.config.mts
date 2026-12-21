@@ -856,6 +856,7 @@ const ecosystemTests = {
     './tests/eslint-plugin-unicorn/rules/consistent-assert.test.ts',
     './tests/eslint-plugin-unicorn/rules/consistent-date-clone.test.ts',
     './tests/eslint-plugin-unicorn/rules/consistent-json-file-read.test.ts',
+    './tests/eslint-plugin-unicorn/rules/consistent-optional-chaining.test.ts',
     './tests/eslint-plugin-unicorn/rules/consistent-template-literal-escape.test.ts',
     './tests/eslint-plugin-unicorn/rules/consistent-tuple-labels.test.ts',
     './tests/eslint-plugin-unicorn/rules/empty-brace-spaces.test.ts',
