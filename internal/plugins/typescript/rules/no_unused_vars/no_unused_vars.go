@@ -949,20 +949,6 @@ func reportUnusedImport(
 	)
 }
 
-func hasNonGlobalProgramScope(ctx rule.RuleContext) bool {
-	if ctx.Refs != nil {
-		return ctx.Refs.HasNonGlobalProgramScope()
-	}
-	sourceType := ctx.LanguageOptions.EffectiveSourceType()
-	if sourceType == "module" {
-		return true
-	}
-	if sourceType == "commonjs" && ctx.SourceFile != nil && ast.IsInJSFile(ctx.SourceFile.AsNode()) {
-		return true
-	}
-	return sourceType != "script" && ctx.SourceFile != nil && ast.IsExternalModule(ctx.SourceFile)
-}
-
 func reportNodeForVariable(lv *logicalVariable) *ast.Node {
 	varScope := lv.Scope.VariableScope()
 	var lastWrite *ast.Node
@@ -1016,7 +1002,7 @@ func analyzeSourceFile(ctx rule.RuleContext, opts *Config) {
 	}
 
 	manager := scopeanalysis.Get(ctx, scope.Options{CollectReferences: true})
-	hasNonGlobalScope := hasNonGlobalProgramScope(ctx)
+	hasNonGlobalScope := typescriptutil.HasNonGlobalProgramScope(ctx)
 	inlineGlobals := ctx.Globals.InlineDeclarations()
 	trackInlineGlobals := len(inlineGlobals) > 0
 

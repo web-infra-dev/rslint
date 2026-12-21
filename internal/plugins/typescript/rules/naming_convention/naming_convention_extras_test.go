@@ -623,6 +623,13 @@ func TestNamingConventionSelectorOrderingRegressions(t *testing.T) {
 				map[string]any{"selector": "class", "modifiers": []any{"unused"}, "leadingUnderscore": "require", "format": nil},
 			},
 		},
+		{
+			Code:            "/* exported scriptGlobal */\nconst scriptGlobal = 1;",
+			LanguageOptions: rule.LanguageOptions{SourceType: "script"},
+			Options: []any{
+				map[string]any{"selector": "variable", "modifiers": []any{"unused"}, "leadingUnderscore": "require", "format": nil},
+			},
+		},
 		// Multi-type types arrays combining primitive + non-primitive selectors
 		// reuse cached per-category type matches across selectors on one identifier.
 		{

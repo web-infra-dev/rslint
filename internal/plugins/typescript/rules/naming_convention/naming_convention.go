@@ -1586,6 +1586,15 @@ func getModifiers(
 		mods |= modifierPublic
 	}
 
+	// Unused check runs before re-export lookup so when a file needs both
+	// `unused` and `exported`, `UnusedVariables` primes `scopeanalysis`'s
+	// complete-references graph once and `reExports` reuses it without a second
+	// scope build. Evaluated independently of `exported`, matching upstream.
+	if needed&modifierUnused != 0 && sel&selectorUnusedSupported != 0 &&
+		isIdentifierUnused(ctx, unusedVars, node, sel, name) {
+		mods |= modifierUnused
+	}
+
 	// Export check: direct export (`export ...` / `export default (...)`), or
 	// local re-export (`export { name }` / `export default name`) resolved via
 	// the file's ESLint lexical scope tree.
@@ -1603,14 +1612,6 @@ func getModifiers(
 	// Destructured check (per-identifier, set during extraction)
 	if needed&modifierDestructured != 0 && destructured {
 		mods |= modifierDestructured
-	}
-
-	// Unused check: matches upstream's `isUnused(name, initialScope)` via the
-	// shared per-file `typescriptutil.UnusedVariables` index, evaluated
-	// independently of `exported`.
-	if needed&modifierUnused != 0 && sel&selectorUnusedSupported != 0 &&
-		isIdentifierUnused(ctx, unusedVars, node, sel, name) {
-		mods |= modifierUnused
 	}
 
 	// Const check for variables only (upstream never attaches `const` to enums;

@@ -72,6 +72,23 @@ type UnusedVariablesIndex struct {
 
 type unusedVariablesKey struct{}
 
+// HasNonGlobalProgramScope reports whether ctx's file introduces a module or
+// CommonJS wrapper scope rather than binding top-level declarations directly
+// in the global script scope.
+func HasNonGlobalProgramScope(ctx rule.RuleContext) bool {
+	if ctx.Refs != nil {
+		return ctx.Refs.HasNonGlobalProgramScope()
+	}
+	sourceType := ctx.LanguageOptions.EffectiveSourceType()
+	if sourceType == "module" {
+		return true
+	}
+	if sourceType == "commonjs" && ctx.SourceFile != nil && ast.IsInJSFile(ctx.SourceFile.AsNode()) {
+		return true
+	}
+	return sourceType != "script" && ctx.SourceFile != nil && ast.IsExternalModule(ctx.SourceFile)
+}
+
 // UnusedVariables returns the cached base unused-variable index for ctx's
 // source file. The returned index is immutable and safe to share across rules
 // via rule.CachedByFile.
@@ -82,10 +99,19 @@ func UnusedVariables(ctx rule.RuleContext) *UnusedVariablesIndex {
 	return rule.CachedByFile(ctx, unusedVariablesKey{}, func() *UnusedVariablesIndex {
 		manager := scopeanalysis.Get(ctx, scope.Options{CollectReferences: true})
 		collected := CollectBaseUnusedVariables(manager, nil)
+		isScriptScope := !HasNonGlobalProgramScope(ctx)
 		var unusedByFirstDecl map[*scope.Variable]bool
 		for i := range collected.AllVars {
 			lv := &collected.AllVars[i]
-			if len(lv.Defs) > 0 && !IsVariableUsed(lv) {
+			if len(lv.Defs) == 0 {
+				continue
+			}
+			// Script-mode `/* exported name */` marks matching global bindings used
+			// (ESLint core applies this on scopeManager.scopes[0] before rules run).
+			if isScriptScope && lv.Scope == manager.Global && ctx.Exported.Has(lv.Name) {
+				continue
+			}
+			if !IsVariableUsed(lv) {
 				if unusedByFirstDecl == nil {
 					unusedByFirstDecl = make(map[*scope.Variable]bool)
 				}
