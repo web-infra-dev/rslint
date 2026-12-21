@@ -55,7 +55,7 @@ catalog:
   '@codspeed/tinybench-plugin': ^5.7.1
   tinybench: ^6.2.3
   ajv: ^6.15.0
-  rstack: ^0.9.4
+  rstack: ^0.10.2
   zx: ^8.8.5
   '@types/node': ^26.6.6
   '@types/react': ^19.2.17
