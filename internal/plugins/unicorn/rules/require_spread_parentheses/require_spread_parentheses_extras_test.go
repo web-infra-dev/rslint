@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
@@ -73,6 +74,17 @@ func TestRequireSpreadParenthesesExtras(t *testing.T) {
 				Code:            "const r = await / 2;\nfn(...a + b);",
 				FileName:        "example.js",
 				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+			},
+			// Destructuring rest targets remain ignored in reparsed module/commonjs ASTs.
+			{
+				Code:            "await init();\n[...a as any] = arr;",
+				FileName:        "example.ts",
+				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+			},
+			{
+				Code:            "const await = 2;\n[...a as any] = arr;",
+				FileName:        "sample.cts",
+				LanguageOptions: rule.LanguageOptions{SourceType: "commonjs"},
 			},
 
 			// JSX spread attributes skip await/yield; JSX spread children are not checked.
@@ -302,6 +314,14 @@ func TestRequireSpreadParenthesesExtras(t *testing.T) {
 				Output:          []string{"#!/usr/bin/env node\nconsole.log(...(await /a,b/g.exec(\"a,b\")));"},
 				Errors:          []rule_tester.InvalidTestCaseError{spreadParenError(2, 16, 2, 40)},
 			},
+			// Top-level `await /regex/` in module mode without `import`/`export` where wrapping in `(...)`
+			// would fail host parsing: reports exact ESM range and withholds autofix.
+			{
+				Code:            `const obj = { ...await /a, b: 1/g };`,
+				FileName:        "example.js",
+				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+				Errors:          []rule_tester.InvalidTestCaseError{spreadParenError(1, 18, 1, 34)},
+			},
 			// Explicit script mode preserves Identifier `await` and division semantics.
 			{
 				Code:            `console.log(...await /a,b/g.exec("a,b"));`,
@@ -316,6 +336,66 @@ func TestRequireSpreadParenthesesExtras(t *testing.T) {
 				LanguageOptions: rule.LanguageOptions{SourceType: "script"},
 				Output:          []string{`console.log(await /id(...(foo|bar))/g.test("id` + `bar"));`},
 				Errors:          []rule_tester.InvalidTestCaseError{spreadParenError(1, 26, 1, 33)},
+			},
+			// CommonJS `.cjs` / `.cts` (and `.mjs` with explicit script mode) where tsgo forces
+			// ExternalModuleIndicator by extension: `await` is an identifier so `/` stays division.
+			// When wrapping in `(...)` would fail host `.cjs` parsing, the exact range is reported
+			// and the autofix is withheld instead of corrupting the following argument.
+			{
+				Code:     "const await = 2;\nconsole.log(...await / 2 && [1], 4 / -2);",
+				FileName: "sample.cjs",
+				Errors:   []rule_tester.InvalidTestCaseError{spreadParenError(2, 16, 2, 32)},
+			},
+			{
+				Code:            "const await = 2;\nconsole.log(...await / 2 && [1], 4 / -2);",
+				FileName:        "sample.cjs",
+				LanguageOptions: rule.LanguageOptions{SourceType: "commonjs"},
+				Errors:          []rule_tester.InvalidTestCaseError{spreadParenError(2, 16, 2, 32)},
+			},
+			{
+				Code:     "const fs = require(\"fs\");\nconst await = 2;\nconsole.log(...await / 2 && [1], 4 / -2);",
+				FileName: "sample.cjs",
+				Errors:   []rule_tester.InvalidTestCaseError{spreadParenError(3, 16, 3, 32)},
+			},
+			{
+				Code:            "const await = 2;\nconsole.log(...await / 2 && [1], 4 / -2);",
+				FileName:        "sample.cts",
+				LanguageOptions: rule.LanguageOptions{SourceType: "commonjs"},
+				Errors:          []rule_tester.InvalidTestCaseError{spreadParenError(2, 16, 2, 32)},
+			},
+			{
+				Code:            "const await = 2;\nconsole.log(...await / 2 && [1], 4 / -2);",
+				FileName:        "sample.mjs",
+				LanguageOptions: rule.LanguageOptions{SourceType: "script"},
+				Errors:          []rule_tester.InvalidTestCaseError{spreadParenError(2, 16, 2, 32)},
+			},
+			// CommonJS `.cjs` spreads whose parenthesized output parses cleanly still autofix.
+			{
+				Code:     "const await = 2;\nconsole.log(...await + 2);",
+				FileName: "sample.cjs",
+				Output:   []string{"const await = 2;\nconsole.log(...(await + 2));"},
+				Errors:   []rule_tester.InvalidTestCaseError{spreadParenError(2, 16, 2, 25)},
+			},
+			{
+				Code:     "const await = 2;\nconsole.log(...await / 2 && 1 / -2 && [1]);",
+				FileName: "sample.cjs",
+				Output:   []string{"const await = 2;\nconsole.log(...(await / 2 && 1 / -2 && [1]));"},
+				Errors:   []rule_tester.InvalidTestCaseError{spreadParenError(2, 16, 2, 42)},
+			},
+			{
+				Code:     "const await = 2;\nconsole.log(await / fn(...a + b) / -2);",
+				FileName: "sample.cjs",
+				Output:   []string{"const await = 2;\nconsole.log(await / fn(...(a + b)) / -2);"},
+				Errors:   []rule_tester.InvalidTestCaseError{spreadParenError(2, 27, 2, 32)},
+			},
+			{
+				Code:     "const await = 2;\nconsole.log(...await / 2 && [...a + b], 4 / -2);",
+				FileName: "sample.cjs",
+				Output:   []string{"const await = 2;\nconsole.log(...await / 2 && [...(a + b)], 4 / -2);"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					spreadParenError(2, 16, 2, 39),
+					spreadParenError(2, 33, 2, 38),
+				},
 			},
 			{
 				Code:     "function* g() { fn(...yield (source)); }",
@@ -616,11 +696,11 @@ func runRequireSpreadParentheses(t *testing.T, code string, demand rule.EditDema
 func TestRequireSpreadParenthesesSourceOnlyModuleTopLevelAwait(t *testing.T) {
 	t.Parallel()
 
-	runSourceOnly := func(t *testing.T, code string) ([]rule.RuleDiagnostic, string) {
+	runSourceOnly := func(t *testing.T, fileName, code string) ([]rule.RuleDiagnostic, string) {
 		t.Helper()
 		root := fixtures.GetRootDir()
 		pkgPath := tspath.ResolvePath(root.Dir, "package.json")
-		filePath := tspath.ResolvePath(root.Dir, "sample.js")
+		filePath := tspath.ResolvePath(root.Dir, fileName)
 		fs := hostfs.NewOverlayVFS(root.FS, map[string]string{
 			pkgPath:  `{"type":"module"}`,
 			filePath: code,
@@ -650,6 +730,7 @@ func TestRequireSpreadParenthesesSourceOnlyModuleTopLevelAwait(t *testing.T) {
 			},
 		})
 		assert.NilError(t, err)
+		assert.Equal(t, false, lintPlan.HasSyntacticDiagnostics())
 		_, err = linter.RunLinter(linter.RunLinterOptions{
 			SingleThreaded: true,
 			LintPlan:       lintPlan,
@@ -669,11 +750,11 @@ func TestRequireSpreadParenthesesSourceOnlyModuleTopLevelAwait(t *testing.T) {
 		const input = `console.log(...await /a,b/g.exec("a,b"));`
 		const want = `console.log(...(await /a,b/g.exec("a,b")));`
 
-		diagnostics, output := runSourceOnly(t, input)
+		diagnostics, output := runSourceOnly(t, "sample.js", input)
 		assert.Equal(t, 1, len(diagnostics))
 		assert.Equal(t, want, output)
 
-		afterDiagnostics, _ := runSourceOnly(t, output)
+		afterDiagnostics, _ := runSourceOnly(t, "sample.js", output)
 		assert.Equal(t, 0, len(afterDiagnostics))
 	})
 
@@ -681,7 +762,7 @@ func TestRequireSpreadParenthesesSourceOnlyModuleTopLevelAwait(t *testing.T) {
 		t.Parallel()
 		const input = `console.log(await /id(...foo|bar)/g.test("id` + `bar"));`
 
-		diagnostics, output := runSourceOnly(t, input)
+		diagnostics, output := runSourceOnly(t, "sample.js", input)
 		assert.Equal(t, 0, len(diagnostics))
 		assert.Equal(t, input, output)
 	})
@@ -691,7 +772,7 @@ func TestRequireSpreadParenthesesSourceOnlyModuleTopLevelAwait(t *testing.T) {
 		const input = "\uFEFFconsole.log(...await /a,b/g.exec(\"a,b\"));"
 		const want = "\uFEFFconsole.log(...(await /a,b/g.exec(\"a,b\")));"
 
-		diagnostics, output := runSourceOnly(t, input)
+		diagnostics, output := runSourceOnly(t, "sample.js", input)
 		assert.Equal(t, 1, len(diagnostics))
 		assert.Equal(t, want, output)
 	})
@@ -700,8 +781,86 @@ func TestRequireSpreadParenthesesSourceOnlyModuleTopLevelAwait(t *testing.T) {
 		t.Parallel()
 		const input = "// eslint-disable-next-line unicorn/require-spread-parentheses\nconsole.log(...await /a,b/g.exec(\"a,b\"));"
 
-		diagnostics, output := runSourceOnly(t, input)
+		diagnostics, output := runSourceOnly(t, "sample.js", input)
 		assert.Equal(t, 0, len(diagnostics))
+		assert.Equal(t, input, output)
+	})
+
+	t.Run("keeps next call argument outside spread in CommonJS .cjs file", func(t *testing.T) {
+		t.Parallel()
+		const input = "const await = 2;\nconsole.log(...await / 2 && [1], 4 / -2);"
+
+		diagnostics, output := runSourceOnly(t, "sample.cjs", input)
+		assert.Equal(t, 1, len(diagnostics))
+		assert.Equal(t, "await / 2 && [1]", input[diagnostics[0].Range.Pos():diagnostics[0].Range.End()])
+		assert.Assert(t, diagnostics[0].FixesPtr == nil)
+		assert.Equal(t, input, output)
+	})
+
+	t.Run("autofixes CommonJS .cjs spread when parenthesized output parses cleanly", func(t *testing.T) {
+		t.Parallel()
+		const input = "const await = 2;\nconsole.log(await / fn(...a + b) / -2);"
+		const want = "const await = 2;\nconsole.log(await / fn(...(a + b)) / -2);"
+
+		diagnostics, output := runSourceOnly(t, "sample.cjs", input)
+		assert.Equal(t, 1, len(diagnostics))
+		assert.Equal(t, want, output)
+
+		afterDiagnostics, _ := runSourceOnly(t, "sample.cjs", output)
+		assert.Equal(t, 0, len(afterDiagnostics))
+	})
+
+	t.Run("reparses JSX-inferred module indicator in script mode", func(t *testing.T) {
+		t.Parallel()
+		const input = "const el = <div />;\nconst await = 2;\nconsole.log(...await / 2 && [1], 4 / -2);"
+
+		root := fixtures.GetRootDir()
+		filePath := tspath.ResolvePath(root.Dir, "sample.jsx")
+		fs := hostfs.NewOverlayVFS(root.FS, map[string]string{filePath: input})
+		host := hostfs.CreateCompilerHost(root.Dir, fs)
+		options := lintprogram.SourceOnlyCompilerOptions()
+		options.Jsx = core.JsxEmitReactJSX
+		prog, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
+			RootFileNames:   []string{filePath},
+			Host:            host,
+			CompilerOptions: options,
+			SingleThreaded:  true,
+		})
+		assert.NilError(t, err)
+
+		var diagnostics []rule.RuleDiagnostic
+		lintPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
+			Programs:         []*lintprogram.Program{prog},
+			TargetsByProgram: [][]string{{filePath}},
+			SingleThreaded:   true,
+			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+				return []rule.ConfiguredRule{{
+					Name:     require_spread_parentheses.RequireSpreadParenthesesRule.Name,
+					Severity: rule.SeverityError,
+					Run: func(ctx rule.RuleContext) rule.RuleListeners {
+						ctx.LanguageOptions.SourceType = "script"
+						return require_spread_parentheses.RequireSpreadParenthesesRule.Run(ctx, nil)
+					},
+				}}
+			},
+		})
+		assert.NilError(t, err)
+		assert.Equal(t, false, lintPlan.HasSyntacticDiagnostics())
+		_, err = linter.RunLinter(linter.RunLinterOptions{
+			SingleThreaded: true,
+			LintPlan:       lintPlan,
+			Consumer: rule.DiagnosticConsumer{
+				Demand: rule.EditDemandAll,
+				Report: func(d rule.RuleDiagnostic) { diagnostics = append(diagnostics, d) },
+			},
+		})
+		assert.NilError(t, err)
+
+		output, _, fixed := linter.ApplyRuleFixes(input, diagnostics)
+		assert.Equal(t, false, fixed)
+		assert.Equal(t, 1, len(diagnostics))
+		assert.Equal(t, "await / 2 && [1]", input[diagnostics[0].Range.Pos():diagnostics[0].Range.End()])
+		assert.Assert(t, diagnostics[0].FixesPtr == nil)
 		assert.Equal(t, input, output)
 	})
 }

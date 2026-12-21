@@ -38,6 +38,7 @@ This rule has no options.
 ## Differences from upstream
 
 - **Vue Single-File Components**: Rslint lints JavaScript and TypeScript files (including JSX and TSX) and does not lint `.vue` Single-File Components (neither `<script>`/`<script setup>` nor `<template>` blocks, for example `<template><Component :items="[...primary ?? fallback]" /></template>`).
+- **Ambiguous top-level `await / ...` autofixes**: When a top-level spread starts with `await` followed by `/` and wrapping it in parentheses would fail to parse under TypeScript's file-format rules (for example, `const await = 2; console.log(...await / 2 && [1], 4 / -2);` in a `.cjs` file, or `const obj = { ...await /a, b: 1/g };` in an ES module without `import`/`export`), rslint reports the spread at the exact runtime expression range but skips autofixing it instead of introducing a parse error.
 
 ## References
 

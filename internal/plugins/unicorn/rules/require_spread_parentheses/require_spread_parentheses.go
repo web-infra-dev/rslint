@@ -25,21 +25,16 @@ var RequireSpreadParenthesesRule = rule.Rule{
 		if ctx.SourceFile == nil {
 			return nil
 		}
-		checkSpread := func(node *ast.Node) {
-			argument := node.Expression()
-			if !shouldRequireParentheses(argument, node.Kind) {
-				return
-			}
-			reportSpreadArgument(ctx, node, argument)
-		}
-		// When a file is linted as an ES module without `import`/`export`, tsgo
-		// parses top-level `await` as an identifier unless module mode is forced,
-		// which parses `await /regex/` as division and `await (...)` as a call.
-		// Reparse with tsgo's own forced-module mode so top-level `await` matches
-		// ECMAScript Module syntax without heuristics.
-		if needsModuleReparse(ctx) {
-			walkModuleSourceFile(ctx, checkSpread)
+		// Realign top-level `await` parsing with the configured sourceType when
+		// tsgo's ExternalModuleIndicator disagrees (e.g. `.js` in module mode
+		// without `import`/`export`, or `.cjs`/forced-module files in commonjs
+		// or script mode). Reparse via tsgo's own parser without heuristics.
+		if forceModule, ok := reparseGoal(ctx); ok {
+			walkReparsedSourceFile(ctx, forceModule)
 			return nil
+		}
+		checkSpread := func(node *ast.Node) {
+			checkSpreadNode(ctx, ctx.SourceFile, node, false)
 		}
 		listeners := rule.RuleListeners{
 			ast.KindSpreadElement:    checkSpread,
@@ -52,24 +47,56 @@ var RequireSpreadParenthesesRule = rule.Rule{
 	},
 }
 
-func needsModuleReparse(ctx rule.RuleContext) bool {
-	return ctx.SourceFile.ExternalModuleIndicator == nil &&
-		!ctx.SourceFile.IsDeclarationFile &&
-		ctx.LanguageOptions.EffectiveSourceType() == "module" &&
-		utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "await")
-}
-
-func walkModuleSourceFile(ctx rule.RuleContext, checkSpread func(*ast.Node)) {
-	moduleFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
-		FileName:                       ctx.SourceFile.FileName(),
-		PathKey:                        ctx.SourceFile.PathKey(),
-		ExternalModuleIndicatorOptions: ast.ExternalModuleIndicatorOptions{Force: true},
-	}, ctx.SourceFile.Text(), ctx.SourceFile.ScriptKind)
-	if len(moduleFile.Diagnostics()) > 0 {
+func checkSpreadNode(ctx rule.RuleContext, sourceFile *ast.SourceFile, node *ast.Node, verifyHostParse bool) {
+	argument := node.Expression()
+	if !shouldRequireParentheses(argument, node.Kind) {
 		return
 	}
+	reportSpreadArgument(ctx, sourceFile, node, argument, verifyHostParse)
+}
 
-	checkJSX := moduleFile.LanguageVariant == core.LanguageVariantJSX
+func reparseGoal(ctx rule.RuleContext) (forceModule bool, ok bool) {
+	sf := ctx.SourceFile
+	if sf.IsDeclarationFile || sf.ScriptKind == core.ScriptKindJSON {
+		return false, false
+	}
+	wantModule := ctx.LanguageOptions.EffectiveSourceType() == "module"
+	hasModuleIndicator := sf.ExternalModuleIndicator != nil
+	if wantModule == hasModuleIndicator {
+		return false, false
+	}
+	// Explicit module syntax (`import`/`export`/`import.meta`) still marks the
+	// file as a module under empty ExternalModuleIndicatorOptions; only forced
+	// (`.cjs`/`.cts`/`.mjs`/`.mts`, `moduleDetection: "force"`, `NodeNext` +
+	// `"type": "module"`) or JSX-inferred indicators change under script mode.
+	if !wantModule && !isForcedOrJSXModuleIndicator(sf) {
+		return false, false
+	}
+	if !utils.SourceFileMayHaveIdentifier(sf, "await") {
+		return false, false
+	}
+	return wantModule, true
+}
+
+func isForcedOrJSXModuleIndicator(sf *ast.SourceFile) bool {
+	indicator := sf.ExternalModuleIndicator
+	return indicator == sf.AsNode() ||
+		ast.IsJsxOpeningLikeElement(indicator) ||
+		ast.IsJsxFragment(indicator)
+}
+
+func walkReparsedSourceFile(ctx rule.RuleContext, forceModule bool) {
+	reparsed := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName:                       ctx.SourceFile.FileName(),
+		PathKey:                        ctx.SourceFile.PathKey(),
+		ExternalModuleIndicatorOptions: ast.ExternalModuleIndicatorOptions{Force: forceModule},
+	}, ctx.SourceFile.Text(), ctx.SourceFile.ScriptKind)
+	if len(reparsed.Diagnostics()) > 0 || len(reparsed.JSDiagnostics()) > 0 {
+		return
+	}
+	ast.SetParentInChildren(reparsed.AsNode())
+
+	checkJSX := reparsed.LanguageVariant == core.LanguageVariantJSX
 	var visit func(*ast.Node) bool
 	visit = func(node *ast.Node) bool {
 		if expression := utils.JSDocTypeCastExpression(node); expression != nil {
@@ -81,19 +108,19 @@ func walkModuleSourceFile(ctx rule.RuleContext, checkSpread func(*ast.Node)) {
 		}
 		switch node.Kind {
 		case ast.KindSpreadElement, ast.KindSpreadAssignment:
-			checkSpread(node)
+			checkSpreadNode(ctx, reparsed, node, true)
 		case ast.KindJsxSpreadAttribute:
 			if checkJSX {
-				checkSpread(node)
+				checkSpreadNode(ctx, reparsed, node, true)
 			}
 		}
 		node.ForEachChild(visit)
 		return false
 	}
-	moduleFile.Node.ForEachChild(visit)
+	reparsed.Node.ForEachChild(visit)
 }
 
-func reportSpreadArgument(ctx rule.RuleContext, node *ast.Node, argument *ast.Node) {
+func reportSpreadArgument(ctx rule.RuleContext, sourceFile *ast.SourceFile, node *ast.Node, argument *ast.Node, verifyHostParse bool) {
 	// In tsgo, destructuring assignment rest targets (`[...a as any] = arr`,
 	// `({...a as any} = obj)`) parse as SpreadElement/SpreadAssignment instead
 	// of ESTree's RestElement.
@@ -101,21 +128,37 @@ func reportSpreadArgument(ctx rule.RuleContext, node *ast.Node, argument *ast.No
 		return
 	}
 
-	argStart := scanner.GetTokenPosOfNode(argument, ctx.SourceFile, false)
+	argStart := scanner.GetTokenPosOfNode(argument, sourceFile, false)
+	argPos := argument.Pos()
+	argEnd := argument.End()
 	ctx.ReportRangeWithDeferredFixes(
-		core.NewTextRange(argStart, argument.End()),
+		core.NewTextRange(argStart, argEnd),
 		requireSpreadParenthesesMessage,
 		func() []rule.RuleFix {
-			insertStart, ok := leadingFixInsertPos(ctx.SourceFile, argument.Pos(), argStart)
+			insertStart, ok := leadingFixInsertPos(sourceFile, argPos, argStart)
 			if !ok {
+				return nil
+			}
+			// When the rule reparsed under a different module goal than the host
+			// program (e.g. CommonJS `.cjs` where tsgo forces module parsing),
+			// withhold edits that the host parser cannot parse cleanly on the
+			// next pass.
+			if verifyHostParse && !fixParsesCleanly(ctx.SourceFile, insertStart, argEnd) {
 				return nil
 			}
 			return []rule.RuleFix{
 				rule.RuleFixReplaceRange(core.NewTextRange(insertStart, insertStart), "("),
-				rule.RuleFixInsertAfter(argument, ")"),
+				rule.RuleFixReplaceRange(core.NewTextRange(argEnd, argEnd), ")"),
 			}
 		},
 	)
+}
+
+func fixParsesCleanly(hostFile *ast.SourceFile, insertStart, argEnd int) bool {
+	text := hostFile.Text()
+	candidate := text[:insertStart] + "(" + text[insertStart:argEnd] + ")" + text[argEnd:]
+	reparsed := parser.ParseSourceFile(hostFile.ParseOptions(), candidate, hostFile.ScriptKind)
+	return len(reparsed.Diagnostics()) == 0 && len(reparsed.JSDiagnostics()) == 0
 }
 
 func shouldRequireParentheses(argument *ast.Node, spreadKind ast.Kind) bool {
