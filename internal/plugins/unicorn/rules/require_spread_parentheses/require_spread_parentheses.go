@@ -17,42 +17,51 @@ var requireSpreadParenthesesMessage = rule.RuleMessage{
 	Description: "Wrap the spread argument in parentheses.",
 }
 
+type sourceFileParser func(ast.SourceFileParseOptions, string, core.ScriptKind) *ast.SourceFile
+
+type spreadBoundary struct {
+	kind     ast.Kind
+	argPos   int
+	argStart int
+	argEnd   int
+}
+
 // https://github.com/sindresorhus/eslint-plugin-unicorn/blob/v81.0.2/rules/require-spread-parentheses.js
 var RequireSpreadParenthesesRule = rule.Rule{
 	Name:   "unicorn/require-spread-parentheses",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		if ctx.SourceFile == nil {
-			return nil
-		}
-		// Realign top-level `await` parsing with the configured sourceType when
-		// tsgo's ExternalModuleIndicator disagrees (e.g. `.js` in module mode
-		// without `import`/`export`, or `.cjs`/forced-module files in commonjs
-		// or script mode). Reparse via tsgo's own parser without heuristics.
-		if forceModule, ok := reparseGoal(ctx); ok {
-			walkReparsedSourceFile(ctx, forceModule)
-			return nil
-		}
-		checkSpread := func(node *ast.Node) {
-			checkSpreadNode(ctx, ctx.SourceFile, node, false)
-		}
-		listeners := rule.RuleListeners{
-			ast.KindSpreadElement:    checkSpread,
-			ast.KindSpreadAssignment: checkSpread,
-		}
-		if ctx.SourceFile.LanguageVariant == core.LanguageVariantJSX {
-			listeners[ast.KindJsxSpreadAttribute] = checkSpread
-		}
-		return listeners
+		return runRule(ctx, parser.ParseSourceFile)
 	},
 }
 
-func checkSpreadNode(ctx rule.RuleContext, sourceFile *ast.SourceFile, node *ast.Node, verifyHostParse bool) {
-	argument := node.Expression()
-	if !shouldRequireParentheses(argument, node.Kind) {
-		return
+func runRule(ctx rule.RuleContext, parseSourceFile sourceFileParser) rule.RuleListeners {
+	if ctx.SourceFile == nil {
+		return nil
 	}
-	reportSpreadArgument(ctx, sourceFile, node, argument, verifyHostParse)
+	// Realign top-level `await` parsing with the configured sourceType when
+	// tsgo's ExternalModuleIndicator disagrees (e.g. `.js` in module mode
+	// without `import`/`export`, or `.cjs`/forced-module files in commonjs
+	// or script mode). Reparse via tsgo's own parser without heuristics.
+	if forceModule, ok := reparseGoal(ctx); ok {
+		walkReparsedSourceFile(ctx, forceModule, parseSourceFile)
+		return nil
+	}
+	checkSpread := func(node *ast.Node) {
+		argument := node.Expression()
+		if !shouldRequireParentheses(argument, node.Kind) {
+			return
+		}
+		reportSpreadArgument(ctx, ctx.SourceFile, node, argument, nil)
+	}
+	listeners := rule.RuleListeners{
+		ast.KindSpreadElement:    checkSpread,
+		ast.KindSpreadAssignment: checkSpread,
+	}
+	if ctx.SourceFile.LanguageVariant == core.LanguageVariantJSX {
+		listeners[ast.KindJsxSpreadAttribute] = checkSpread
+	}
+	return listeners
 }
 
 func reparseGoal(ctx rule.RuleContext) (forceModule bool, ok bool) {
@@ -75,6 +84,17 @@ func reparseGoal(ctx rule.RuleContext) (forceModule bool, ok bool) {
 	if !utils.SourceFileMayHaveIdentifier(sf, "await") {
 		return false, false
 	}
+	// Skip reparse when `await` only appeared in comments/strings/templates
+	// or inside async functions: tsgo's top-level await reparser only triggers
+	// on `Identifier("await")` tokens (module mode) and stamps
+	// `NodeFlagsAwaitContext` onto reparsed top-level statements (forced mode).
+	if wantModule {
+		if !hasAwaitIdentifier(sf) {
+			return false, false
+		}
+	} else if !hasTopLevelAwaitContextStatement(sf) {
+		return false, false
+	}
 	return wantModule, true
 }
 
@@ -85,8 +105,37 @@ func isForcedOrJSXModuleIndicator(sf *ast.SourceFile) bool {
 		ast.IsJsxFragment(indicator)
 }
 
-func walkReparsedSourceFile(ctx rule.RuleContext, forceModule bool) {
-	reparsed := parser.ParseSourceFile(ast.SourceFileParseOptions{
+func hasAwaitIdentifier(sf *ast.SourceFile) bool {
+	found := false
+	var visit func(*ast.Node) bool
+	visit = func(node *ast.Node) bool {
+		if utils.IsJSDocSyntaxNode(node) {
+			return false
+		}
+		if node.Kind == ast.KindIdentifier && node.Text() == "await" {
+			found = true
+			return true
+		}
+		return node.ForEachChild(visit)
+	}
+	sf.Node.ForEachChild(visit)
+	return found
+}
+
+func hasTopLevelAwaitContextStatement(sf *ast.SourceFile) bool {
+	if sf.Statements == nil {
+		return false
+	}
+	for _, stmt := range sf.Statements.Nodes {
+		if stmt.Flags&ast.NodeFlagsAwaitContext != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func walkReparsedSourceFile(ctx rule.RuleContext, forceModule bool, parseSourceFile sourceFileParser) {
+	reparsed := parseSourceFile(ast.SourceFileParseOptions{
 		FileName:                       ctx.SourceFile.FileName(),
 		PathKey:                        ctx.SourceFile.PathKey(),
 		ExternalModuleIndicatorOptions: ast.ExternalModuleIndicatorOptions{Force: forceModule},
@@ -96,7 +145,32 @@ func walkReparsedSourceFile(ctx rule.RuleContext, forceModule bool) {
 	}
 	ast.SetParentInChildren(reparsed.AsNode())
 
-	checkJSX := reparsed.LanguageVariant == core.LanguageVariantJSX
+	// Collect host spread boundaries lazily once per file so ordinary spreads
+	// whose boundaries agree across both ASTs skip redundant full-file parses.
+	var hostSpreads map[spreadBoundary]struct{}
+	hostSpreadsBuilt := false
+	validateFix := func(boundary spreadBoundary, insertStart int) bool {
+		if !hostSpreadsBuilt {
+			hostSpreads = collectHostSpreads(ctx.SourceFile)
+			hostSpreadsBuilt = true
+		}
+		if _, ok := hostSpreads[boundary]; ok {
+			return true
+		}
+		return fixParsesCleanly(ctx.SourceFile, insertStart, boundary.argEnd, parseSourceFile)
+	}
+
+	visitSpreads(reparsed, func(node *ast.Node) {
+		argument := node.Expression()
+		if !shouldRequireParentheses(argument, node.Kind) {
+			return
+		}
+		reportSpreadArgument(ctx, reparsed, node, argument, validateFix)
+	})
+}
+
+func visitSpreads(sf *ast.SourceFile, fn func(*ast.Node)) {
+	checkJSX := sf.LanguageVariant == core.LanguageVariantJSX
 	var visit func(*ast.Node) bool
 	visit = func(node *ast.Node) bool {
 		if expression := utils.JSDocTypeCastExpression(node); expression != nil {
@@ -108,19 +182,48 @@ func walkReparsedSourceFile(ctx rule.RuleContext, forceModule bool) {
 		}
 		switch node.Kind {
 		case ast.KindSpreadElement, ast.KindSpreadAssignment:
-			checkSpreadNode(ctx, reparsed, node, true)
+			fn(node)
 		case ast.KindJsxSpreadAttribute:
 			if checkJSX {
-				checkSpreadNode(ctx, reparsed, node, true)
+				fn(node)
 			}
 		}
 		node.ForEachChild(visit)
 		return false
 	}
-	reparsed.Node.ForEachChild(visit)
+	sf.Node.ForEachChild(visit)
 }
 
-func reportSpreadArgument(ctx rule.RuleContext, sourceFile *ast.SourceFile, node *ast.Node, argument *ast.Node, verifyHostParse bool) {
+func collectHostSpreads(sf *ast.SourceFile) map[spreadBoundary]struct{} {
+	var spreads map[spreadBoundary]struct{}
+	visitSpreads(sf, func(node *ast.Node) {
+		argument := node.Expression()
+		if argument == nil {
+			return
+		}
+		if node.Kind != ast.KindJsxSpreadAttribute && utils.IsInDestructuringAssignment(node) {
+			return
+		}
+		if spreads == nil {
+			spreads = make(map[spreadBoundary]struct{})
+		}
+		spreads[spreadBoundary{
+			kind:     node.Kind,
+			argPos:   argument.Pos(),
+			argStart: scanner.GetTokenPosOfNode(argument, sf, false),
+			argEnd:   argument.End(),
+		}] = struct{}{}
+	})
+	return spreads
+}
+
+func reportSpreadArgument(
+	ctx rule.RuleContext,
+	sourceFile *ast.SourceFile,
+	node *ast.Node,
+	argument *ast.Node,
+	validateFix func(boundary spreadBoundary, insertStart int) bool,
+) {
 	// In tsgo, destructuring assignment rest targets (`[...a as any] = arr`,
 	// `({...a as any} = obj)`) parse as SpreadElement/SpreadAssignment instead
 	// of ESTree's RestElement.
@@ -128,36 +231,39 @@ func reportSpreadArgument(ctx rule.RuleContext, sourceFile *ast.SourceFile, node
 		return
 	}
 
-	argStart := scanner.GetTokenPosOfNode(argument, sourceFile, false)
-	argPos := argument.Pos()
-	argEnd := argument.End()
+	boundary := spreadBoundary{
+		kind:     node.Kind,
+		argPos:   argument.Pos(),
+		argStart: scanner.GetTokenPosOfNode(argument, sourceFile, false),
+		argEnd:   argument.End(),
+	}
 	ctx.ReportRangeWithDeferredFixes(
-		core.NewTextRange(argStart, argEnd),
+		core.NewTextRange(boundary.argStart, boundary.argEnd),
 		requireSpreadParenthesesMessage,
 		func() []rule.RuleFix {
-			insertStart, ok := leadingFixInsertPos(sourceFile, argPos, argStart)
+			insertStart, ok := leadingFixInsertPos(sourceFile, boundary.argPos, boundary.argStart)
 			if !ok {
 				return nil
 			}
 			// When the rule reparsed under a different module goal than the host
-			// program (e.g. CommonJS `.cjs` where tsgo forces module parsing),
+			// program and this spread's boundary differs from the host AST,
 			// withhold edits that the host parser cannot parse cleanly on the
 			// next pass.
-			if verifyHostParse && !fixParsesCleanly(ctx.SourceFile, insertStart, argEnd) {
+			if validateFix != nil && !validateFix(boundary, insertStart) {
 				return nil
 			}
 			return []rule.RuleFix{
 				rule.RuleFixReplaceRange(core.NewTextRange(insertStart, insertStart), "("),
-				rule.RuleFixReplaceRange(core.NewTextRange(argEnd, argEnd), ")"),
+				rule.RuleFixReplaceRange(core.NewTextRange(boundary.argEnd, boundary.argEnd), ")"),
 			}
 		},
 	)
 }
 
-func fixParsesCleanly(hostFile *ast.SourceFile, insertStart, argEnd int) bool {
+func fixParsesCleanly(hostFile *ast.SourceFile, insertStart, argEnd int, parseSourceFile sourceFileParser) bool {
 	text := hostFile.Text()
 	candidate := text[:insertStart] + "(" + text[insertStart:argEnd] + ")" + text[argEnd:]
-	reparsed := parser.ParseSourceFile(hostFile.ParseOptions(), candidate, hostFile.ScriptKind)
+	reparsed := parseSourceFile(hostFile.ParseOptions(), candidate, hostFile.ScriptKind)
 	return len(reparsed.Diagnostics()) == 0 && len(reparsed.JSDiagnostics()) == 0
 }
 
