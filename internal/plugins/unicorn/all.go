@@ -161,6 +161,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/require_array_join_separator"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/require_number_to_fixed_digits_argument"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/require_post_message_target_origin"
+	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/require_spread_parentheses"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/throw_new_error"
 	"github.com/web-infra-dev/rslint/internal/rule"
 )
@@ -327,6 +328,7 @@ func GetAllRules() []rule.Rule {
 		require_array_join_separator.RequireArrayJoinSeparatorRule,
 		require_number_to_fixed_digits_argument.RequireNumberToFixedDigitsArgumentRule,
 		require_post_message_target_origin.RequirePostMessageTargetOriginRule,
+		require_spread_parentheses.RequireSpreadParenthesesRule,
 		throw_new_error.ThrowNewErrorRule,
 	}
 }
