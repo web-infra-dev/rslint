@@ -181,6 +181,9 @@ func TestHasSameTokens(t *testing.T) {
 		{"empty array differ arity", `[] === [a]`, false},
 		{"empty object space-padded", `({}) === ({ })`, true},
 		{"empty object with comment", "({}) === ({/*c*/})", true},
+		{"empty arrow block space-padded", `(() => {}) === (() => { })`, true},
+		{"empty class expression space-padded", `(class {}) === (class { })`, true},
+		{"nested generic close boundary", `foo<Array<number>>() === foo<Array<number> >()`, true},
 
 		// ---- Regex ----
 		{"regex equal", `/a/ === /a/`, true},
@@ -364,6 +367,61 @@ func TestHasSameTokensNilHandling(t *testing.T) {
 	}
 	if utils.HasSameTokens(sf, left, nil) {
 		t.Error("HasSameTokens(left, nil) = true, want false")
+	}
+}
+
+func TestHasSameStatementTokens(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name       string
+		code       string
+		scriptKind core.ScriptKind
+		want       bool
+	}{
+		{"optional trailing semicolon", "if (a) foo();\nelse foo()", core.ScriptKindJS, true},
+		{"space before semicolon on bare return", "function f() { if (a) return ; else return; }", core.ScriptKindJS, true},
+		{"empty statements never match", "if (a) ; else ;", core.ScriptKindJS, false},
+		{"nested block keeps inner semicolon", "if (a) { foo(); } else { foo() }", core.ScriptKindJS, false},
+		{"nested single-statement loop strips trailing semicolon", "if (a) while (b) foo(); else while (b) foo()", core.ScriptKindJS, true},
+		{"ASI splits return", "if (a) callback = () => { return\n42; }; else callback = () => { return 42; };", core.ScriptKindJS, false},
+		{"JSDoc cast in JS matches parenthesized expr", "if (a) x = /** @type {number} */ (y); else x = (y);", core.ScriptKindJS, true},
+		{"JSDoc cast in JS differs from unparenthesized expr", "if (a) x = /** @type {number} */ (y); else x = y;", core.ScriptKindJS, false},
+		{"TS nested generics split >> cleanly", "if (a) { const x: Array<Array<number>> = y; } else { const x: Array<Array<number> > = y; }", core.ScriptKindTS, true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+				FileName: "/file",
+				PathKey:  "/file",
+			}, tt.code, tt.scriptKind)
+			var ifNode *ast.Node
+			var find func(*ast.Node) bool
+			find = func(n *ast.Node) bool {
+				if n == nil {
+					return false
+				}
+				if n.Kind == ast.KindIfStatement {
+					ifNode = n
+					return true
+				}
+				return n.ForEachChild(find)
+			}
+			for _, stmt := range sf.Statements.Nodes {
+				if find(stmt) {
+					break
+				}
+			}
+			if ifNode == nil {
+				t.Fatalf("no IfStatement in %q", tt.code)
+			}
+			ifStmt := ifNode.AsIfStatement()
+			if got := utils.HasSameStatementTokens(sf, ifStmt.ThenStatement, ifStmt.ElseStatement); got != tt.want {
+				t.Errorf("HasSameStatementTokens(%q) = %v, want %v", tt.code, got, tt.want)
+			}
+		})
 	}
 }
 

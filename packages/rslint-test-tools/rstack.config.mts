@@ -890,6 +890,7 @@ const ecosystemTests = {
     './tests/eslint-plugin-unicorn/rules/no-console-spaces.test.ts',
     './tests/eslint-plugin-unicorn/rules/no-constant-zero-expression.test.ts',
     './tests/eslint-plugin-unicorn/rules/no-document-cookie.test.ts',
+    './tests/eslint-plugin-unicorn/rules/no-duplicate-if-branches.test.ts',
     './tests/eslint-plugin-unicorn/rules/no-duplicate-logical-operands.test.ts',
     './tests/eslint-plugin-unicorn/rules/no-duplicate-loops.test.ts',
     './tests/eslint-plugin-unicorn/rules/no-duplicate-set-values.test.ts',
