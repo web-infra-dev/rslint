@@ -630,6 +630,32 @@ func TestNamingConventionSelectorOrderingRegressions(t *testing.T) {
 				map[string]any{"selector": "variable", "modifiers": []any{"unused"}, "leadingUnderscore": "require", "format": nil},
 			},
 		},
+		// Classic JSX implicitly reads its factory and fragment factory bindings
+		// (even when the only explicit reference is a type query or assignment).
+		{
+			FileName: "jsx-classic-typeof.tsx",
+			TSConfig: "tsconfig.react.json",
+			Code:     "const React = { createElement() {} };\nexport type Factory = typeof React.createElement;\nfunction View() { return null; }\nexport const el = <View />;",
+			Options: []any{
+				map[string]any{"selector": "variable", "modifiers": []any{"unused"}, "leadingUnderscore": "require", "format": nil},
+			},
+		},
+		{
+			FileName: "jsx-classic-assign.tsx",
+			TSConfig: "tsconfig.react.json",
+			Code:     "let React;\nReact = { createElement() {} };\nfunction View() { return null; }\nexport const el = <View />;",
+			Options: []any{
+				map[string]any{"selector": "variable", "modifiers": []any{"unused"}, "leadingUnderscore": "require", "format": nil},
+			},
+		},
+		{
+			FileName: "jsx-classic-pragma.tsx",
+			TSConfig: "tsconfig.react.json",
+			Code:     "/** @jsx h */\n/** @jsxFrag Frag */\nconst h = () => {};\nconst Frag = () => {};\nexport const el = <><div /></>;",
+			Options: []any{
+				map[string]any{"selector": "variable", "modifiers": []any{"unused"}, "leadingUnderscore": "require", "format": nil},
+			},
+		},
 		// Multi-type types arrays combining primitive + non-primitive selectors
 		// reuse cached per-category type matches across selectors on one identifier.
 		{
@@ -1057,6 +1083,52 @@ func TestNamingConventionSelectorOrderingRegressions(t *testing.T) {
 			Errors: []rule_tester.InvalidTestCaseError{
 				{MessageId: "missingUnderscore", Line: 1, Column: 10},
 				{MessageId: "missingUnderscore", Line: 1, Column: 32},
+			},
+		},
+		// Classic JSX factory controls without JSX, under automatic JSX runtime,
+		// or when shadowed in a nested scope still flag the unused binding.
+		{
+			FileName: "jsx-no-jsx-typeof.tsx",
+			TSConfig: "tsconfig.react.json",
+			Code:     "const React = { createElement() {} };\nexport type Factory = typeof React.createElement;",
+			Options: []any{
+				map[string]any{"selector": "variable", "modifiers": []any{"unused"}, "leadingUnderscore": "require", "format": nil},
+			},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "missingUnderscore", Line: 1, Column: 7},
+			},
+		},
+		{
+			FileName: "jsx-no-jsx-assign.tsx",
+			TSConfig: "tsconfig.react.json",
+			Code:     "let React;\nReact = { createElement() {} };\nexport {};",
+			Options: []any{
+				map[string]any{"selector": "variable", "modifiers": []any{"unused"}, "leadingUnderscore": "require", "format": nil},
+			},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "missingUnderscore", Line: 1, Column: 5},
+			},
+		},
+		{
+			FileName: "jsx-automatic-runtime.tsx",
+			TSConfig: "tsconfig.react-jsx.json",
+			Code:     "const React = { createElement() {} };\nexport type Factory = typeof React.createElement;\nfunction View() { return null; }\nexport const el = <View />;",
+			Options: []any{
+				map[string]any{"selector": "variable", "modifiers": []any{"unused"}, "leadingUnderscore": "require", "format": nil},
+			},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "missingUnderscore", Line: 1, Column: 7},
+			},
+		},
+		{
+			FileName: "jsx-classic-shadowed.tsx",
+			TSConfig: "tsconfig.react.json",
+			Code:     "const React = { createElement() {} };\nexport function make() { const React = { createElement() {} }; return <div />; }",
+			Options: []any{
+				map[string]any{"selector": "variable", "modifiers": []any{"unused"}, "leadingUnderscore": "require", "format": nil},
+			},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "missingUnderscore", Line: 1, Column: 7},
 			},
 		},
 	})

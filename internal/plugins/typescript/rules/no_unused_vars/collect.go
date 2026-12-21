@@ -142,52 +142,6 @@ func markRuleImplicitUses(
 	markJSXFactoryUses(ctx, manager, collected, hasNonGlobalScope)
 }
 
-// markClassicJSXFactoryInScope resolves classic JSX factory `name` at `node`,
-// marking the nearest ambient (`declare`) declaration as well as the
-// runtime-emitted lexical binding (or an unshadowed `/* global */` declaration)
-// as used. It returns the number of newly-marked bindings so the caller's
-// remaining counter stays exact.
-func markClassicJSXFactoryInScope(
-	ctx rule.RuleContext,
-	manager *scope.Manager,
-	node *ast.Node,
-	name string,
-	collected *collectedVariables,
-	jsx scopeanalysis.JSXRuntime,
-	hasNonGlobalScope bool,
-) int {
-	marked := 0
-	resolved := scopeanalysis.WalkJSXFactoryBindings(manager, node, name, jsx.PreserveConstEnums, func(decls []*scope.Variable, _ bool) {
-		if len(decls) == 0 {
-			return
-		}
-		lv := collected.LookupByFirstDecl(decls[0])
-		if lv == nil || lv.EslintUsed {
-			return
-		}
-		// A lint-only factory name cannot turn a type-only import into
-		// a value read. Its module may still supply global JSX declarations.
-		if typescriptutil.IsImportedAsType(lv) && jsx.Configured && ctx.TypeChecker != nil &&
-			!scopeanalysis.CompilerReadsJSXImport(ctx, node, decls[0]) {
-			lv.KeepJSXImport = true
-			return
-		}
-		wasUsed := typescriptutil.IsVariableUsed(lv)
-		lv.EslintUsed = true
-		if !wasUsed {
-			marked++
-		}
-	})
-	if !resolved && hasTrackableUnusedInlineGlobal(manager, collected, name, hasNonGlobalScope) {
-		if collected.usedInlineGlobals == nil {
-			collected.usedInlineGlobals = make(map[string]bool)
-		}
-		collected.usedInlineGlobals[name] = true
-		marked++
-	}
-	return marked
-}
-
 // hasTrackableUnusedInlineGlobal reports whether `name` has an unmarked inline
 // `/* global */` declaration that is not shadowed by a script-mode global
 // declaration in the file (matching the reporting filter in analyzeSourceFile).
@@ -350,7 +304,21 @@ func markJSXFactoryUses(ctx rule.RuleContext, manager *scope.Manager, collected 
 
 	jsx := scopeanalysis.JSXRuntimeFor(ctx)
 	if !jsx.Automatic {
-		markClassicJSXFactoryUses(ctx, manager, collected, jsx, hasNonGlobalScope)
+		typescriptutil.MarkClassicJSXFactoryUses(
+			ctx,
+			manager,
+			collected.CollectedVariables,
+			jsx,
+			func(name string) bool {
+				return hasTrackableUnusedInlineGlobal(manager, collected, name, hasNonGlobalScope)
+			},
+			func(name string) {
+				if collected.usedInlineGlobals == nil {
+					collected.usedInlineGlobals = make(map[string]bool)
+				}
+				collected.usedInlineGlobals[name] = true
+			},
+		)
 	}
 	if typeNS := scopeanalysis.JSXTypeNamespaceFor(ctx); typeNS != "" {
 		markJSXTypeNamespaceUses(ctx, collected, typeNS)
@@ -412,80 +380,6 @@ func markJSXTypeNamespaceUses(ctx rule.RuleContext, collected *collectedVariable
 			return node.ForEachChild(visit)
 		}
 		return false
-	}
-	ctx.SourceFile.AsNode().ForEachChild(visit)
-}
-
-// markClassicJSXFactoryUses handles classic, preserved, and syntax-only JSX
-// (any mode without an explicit automatic JSX runtime), where TypeScript or a
-// downstream bundler (esbuild, Babel, SWC) can emit concrete factory/fragment
-// calls at every JSX node in its own lexical scope. Checking every JSX scope
-// preserves hoisted imports and prevents import autofix removal from deleting
-// a runtime-required factory import.
-func markClassicJSXFactoryUses(
-	ctx rule.RuleContext,
-	manager *scope.Manager,
-	collected *collectedVariables,
-	jsx scopeanalysis.JSXRuntime,
-	hasNonGlobalScope bool,
-) {
-	factoryName, fragmentName := jsx.Factory, jsx.Fragment
-	if fragmentName == factoryName {
-		fragmentName = ""
-	}
-	remainingFactory := 0
-	remainingFragment := 0
-	for i := range collected.AllVars {
-		lv := &collected.AllVars[i]
-		matchFactory := factoryName != "" && lv.Name == factoryName
-		matchFragment := fragmentName != "" && lv.Name == fragmentName
-		if !matchFactory && !matchFragment {
-			continue
-		}
-		if lv.EslintUsed || typescriptutil.IsVariableUsed(lv) {
-			continue
-		}
-		if matchFactory {
-			remainingFactory++
-		} else {
-			remainingFragment++
-		}
-	}
-	if hasTrackableUnusedInlineGlobal(manager, collected, factoryName, hasNonGlobalScope) {
-		remainingFactory++
-	}
-	if hasTrackableUnusedInlineGlobal(manager, collected, fragmentName, hasNonGlobalScope) {
-		remainingFragment++
-	}
-	if remainingFactory == 0 && remainingFragment == 0 {
-		return
-	}
-
-	var visit func(*ast.Node) bool
-	visit = func(node *ast.Node) bool {
-		if remainingFactory == 0 && remainingFragment == 0 {
-			return true
-		}
-		if utils.IsJSDocCommentSyntax(node) {
-			return false
-		}
-		switch node.Kind {
-		case ast.KindJsxOpeningElement, ast.KindJsxSelfClosingElement:
-			if remainingFactory > 0 {
-				remainingFactory -= markClassicJSXFactoryInScope(ctx, manager, node, factoryName, collected, jsx, hasNonGlobalScope)
-			}
-		case ast.KindJsxOpeningFragment:
-			if remainingFactory > 0 {
-				remainingFactory -= markClassicJSXFactoryInScope(ctx, manager, node, factoryName, collected, jsx, hasNonGlobalScope)
-			}
-			if remainingFragment > 0 {
-				remainingFragment -= markClassicJSXFactoryInScope(ctx, manager, node, fragmentName, collected, jsx, hasNonGlobalScope)
-			}
-		}
-		if remainingFactory == 0 && remainingFragment == 0 {
-			return true
-		}
-		return node.ForEachChild(visit)
 	}
 	ctx.SourceFile.AsNode().ForEachChild(visit)
 }

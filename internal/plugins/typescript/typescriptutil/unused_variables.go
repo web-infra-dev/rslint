@@ -5,6 +5,7 @@ import (
 	"slices"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/scope"
@@ -99,6 +100,11 @@ func UnusedVariables(ctx rule.RuleContext) *UnusedVariablesIndex {
 	return rule.CachedByFile(ctx, unusedVariablesKey{}, func() *UnusedVariablesIndex {
 		manager := scopeanalysis.Get(ctx, scope.Options{CollectReferences: true})
 		collected := CollectBaseUnusedVariables(manager, nil)
+		if ctx.SourceFile.LanguageVariant == core.LanguageVariantJSX {
+			if jsx := scopeanalysis.JSXRuntimeFor(ctx); !jsx.Automatic {
+				MarkClassicJSXFactoryUses(ctx, manager, collected, jsx, nil, nil)
+			}
+		}
 		isScriptScope := !HasNonGlobalProgramScope(ctx)
 		var unusedByFirstDecl map[*scope.Variable]bool
 		for i := range collected.AllVars {
@@ -257,6 +263,118 @@ func CollectBaseUnusedVariables(
 
 	markBaseImplicitUses(manager, collected)
 	return collected
+}
+
+// MarkClassicJSXFactoryUses handles classic, preserved, and syntax-only JSX
+// (any mode without an explicit automatic JSX runtime), where TypeScript or a
+// downstream bundler (esbuild, Babel, SWC) can emit concrete factory/fragment
+// calls at every JSX node in its own lexical scope. Optional inline-global
+// callbacks allow callers (such as no-unused-vars) to also track unresolved
+// `/* global */` directives without duplicating the JSX traversal.
+func MarkClassicJSXFactoryUses(
+	ctx rule.RuleContext,
+	manager *scope.Manager,
+	collected *CollectedVariables,
+	jsx scopeanalysis.JSXRuntime,
+	hasTrackableUnresolved func(name string) bool,
+	markUnresolved func(name string),
+) {
+	if ctx.SourceFile == nil {
+		return
+	}
+	factoryName, fragmentName := jsx.Factory, jsx.Fragment
+	if fragmentName == factoryName {
+		fragmentName = ""
+	}
+	remainingFactory := 0
+	remainingFragment := 0
+	for i := range collected.AllVars {
+		lv := &collected.AllVars[i]
+		matchFactory := factoryName != "" && lv.Name == factoryName
+		matchFragment := fragmentName != "" && lv.Name == fragmentName
+		if !matchFactory && !matchFragment {
+			continue
+		}
+		if lv.EslintUsed || IsVariableUsed(lv) {
+			continue
+		}
+		if matchFactory {
+			remainingFactory++
+		} else {
+			remainingFragment++
+		}
+	}
+	if hasTrackableUnresolved != nil {
+		if hasTrackableUnresolved(factoryName) {
+			remainingFactory++
+		}
+		if hasTrackableUnresolved(fragmentName) {
+			remainingFragment++
+		}
+	}
+	if remainingFactory == 0 && remainingFragment == 0 {
+		return
+	}
+
+	markInScope := func(node *ast.Node, name string) int {
+		marked := 0
+		resolved := scopeanalysis.WalkJSXFactoryBindings(manager, node, name, jsx.PreserveConstEnums, func(decls []*scope.Variable, _ bool) {
+			if len(decls) == 0 {
+				return
+			}
+			lv := collected.LookupByFirstDecl(decls[0])
+			if lv == nil || lv.EslintUsed {
+				return
+			}
+			// A lint-only factory name cannot turn a type-only import into
+			// a value read. Its module may still supply global JSX declarations.
+			if IsImportedAsType(lv) && jsx.Configured && ctx.TypeChecker != nil &&
+				!scopeanalysis.CompilerReadsJSXImport(ctx, node, decls[0]) {
+				lv.KeepJSXImport = true
+				return
+			}
+			wasUsed := IsVariableUsed(lv)
+			lv.EslintUsed = true
+			if !wasUsed {
+				marked++
+			}
+		})
+		if !resolved && hasTrackableUnresolved != nil && hasTrackableUnresolved(name) {
+			if markUnresolved != nil {
+				markUnresolved(name)
+			}
+			marked++
+		}
+		return marked
+	}
+
+	var visit func(*ast.Node) bool
+	visit = func(node *ast.Node) bool {
+		if remainingFactory == 0 && remainingFragment == 0 {
+			return true
+		}
+		if utils.IsJSDocCommentSyntax(node) {
+			return false
+		}
+		switch node.Kind {
+		case ast.KindJsxOpeningElement, ast.KindJsxSelfClosingElement:
+			if remainingFactory > 0 {
+				remainingFactory -= markInScope(node, factoryName)
+			}
+		case ast.KindJsxOpeningFragment:
+			if remainingFactory > 0 {
+				remainingFactory -= markInScope(node, factoryName)
+			}
+			if remainingFragment > 0 {
+				remainingFragment -= markInScope(node, fragmentName)
+			}
+		}
+		if remainingFactory == 0 && remainingFragment == 0 {
+			return true
+		}
+		return node.ForEachChild(visit)
+	}
+	ctx.SourceFile.AsNode().ForEachChild(visit)
 }
 
 // SortClassifiedReferences orders classified references by AST position.
