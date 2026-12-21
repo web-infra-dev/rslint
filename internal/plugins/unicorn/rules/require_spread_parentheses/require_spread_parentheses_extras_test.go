@@ -108,6 +108,17 @@ func TestRequireSpreadParenthesesExtras(t *testing.T) {
 				FileName:        "example.ts",
 				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
 			},
+			// Class static blocks alongside top-level `await` must not crash and keep static-block semantics.
+			{
+				Code:            "class Cache {\n  static { this.items = []; }\n}\nawait Promise.resolve();",
+				FileName:        "sample.mjs",
+				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+			},
+			{
+				Code:            "class Cache {\n  static { this.items = []; }\n}\nawait Promise.resolve();",
+				FileName:        "example.js",
+				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+			},
 			// Invalid ESM syntax using bare/divided `await` produces no diagnostics or bogus edits in module mode.
 			{
 				Code:            "const obj = { ...await };",
@@ -524,6 +535,31 @@ func TestRequireSpreadParenthesesExtras(t *testing.T) {
 				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
 				Output:          []string{`class C { x = { [String(...(await / 2 && [1]), 4 / -2)]: 1 }; }`},
 				Errors:          []rule_tester.InvalidTestCaseError{spreadParenError(1, 28, 1, 44)},
+			},
+			// Class static blocks still check ordinary spreads alongside top-level `await` or computed keys.
+			{
+				Code:            "class Cache {\n  static { this.items = [...items || []]; }\n}\nawait Promise.resolve();",
+				FileName:        "sample.mjs",
+				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+				Output:          []string{"class Cache {\n  static { this.items = [...(items || [])]; }\n}\nawait Promise.resolve();"},
+				Errors:          []rule_tester.InvalidTestCaseError{spreadParenError(2, 29, 2, 40)},
+			},
+			{
+				Code:            "class Cache {\n  [String(...await /a,b/g.exec(\"a,b\"))] = 1;\n  static { this.items = [...items || []]; }\n}",
+				FileName:        "sample.mjs",
+				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+				Output:          []string{"class Cache {\n  [String(...(await /a,b/g.exec(\"a,b\")))] = 1;\n  static { this.items = [...(items || [])]; }\n}"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					spreadParenError(2, 14, 2, 38),
+					spreadParenError(3, 29, 3, 40),
+				},
+			},
+			{
+				Code:            "class Cache {\n  static { this.items = [...items || []]; }\n}\nawait Promise.resolve();",
+				FileName:        "example.js",
+				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+				Output:          []string{"class Cache {\n  static { this.items = [...(items || [])]; }\n}\nawait Promise.resolve();"},
+				Errors:          []rule_tester.InvalidTestCaseError{spreadParenError(2, 29, 2, 40)},
 			},
 			// CommonJS computed key keeps division semantics and autofixes cleanly.
 			{

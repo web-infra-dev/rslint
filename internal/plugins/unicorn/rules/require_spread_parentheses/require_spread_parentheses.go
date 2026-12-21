@@ -144,9 +144,10 @@ func visitTopLevelAwaitContext(root *ast.Node, fn func(*ast.Node) bool) bool {
 		switch {
 		case node.Kind == ast.KindPropertyDeclaration:
 			return visitDecoratorsAndComputedName(node, visit)
-		case ast.IsFunctionLikeOrClassStaticBlockDeclaration(node):
+		case ast.IsFunctionLike(node):
 			return visitFunctionOuterAwaitChildren(node, visit)
-		case node.Kind == ast.KindEnumDeclaration,
+		case node.Kind == ast.KindClassStaticBlockDeclaration,
+			node.Kind == ast.KindEnumDeclaration,
 			node.Kind == ast.KindModuleDeclaration,
 			node.Kind == ast.KindInterfaceDeclaration,
 			node.Kind == ast.KindTypeAliasDeclaration,
@@ -250,11 +251,13 @@ func visitFunctionOuterAwaitChildren(node *ast.Node, visit func(*ast.Node) bool)
 	// Parameter decorators evaluate in the outer Await context while parameter
 	// names, types, initializers, and the body use the function's own context
 	// (matching tsgo's parseParameterEx).
-	for _, param := range node.Parameters() {
-		if mods := param.Modifiers(); mods != nil {
-			for _, mod := range mods.Nodes {
-				if mod.Kind == ast.KindDecorator && visit(mod) {
-					return true
+	if data := node.FunctionLikeData(); data != nil && data.Parameters != nil {
+		for _, param := range data.Parameters.Nodes {
+			if mods := param.Modifiers(); mods != nil {
+				for _, mod := range mods.Nodes {
+					if mod.Kind == ast.KindDecorator && visit(mod) {
+						return true
+					}
 				}
 			}
 		}

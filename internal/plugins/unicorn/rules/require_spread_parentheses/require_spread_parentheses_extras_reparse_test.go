@@ -269,6 +269,14 @@ func TestRequireSpreadParenthesesReparseCount(t *testing.T) {
 			wantParseCount: 2,
 		},
 		{
+			name:           "mjs with class static block and top-level await performs zero rule reparses",
+			fileName:       "sample.mjs",
+			prefix:         "class Cache {\n  static { this.items = []; }\n}\nawait Promise.resolve();\n",
+			wantFixedPref:  "class Cache {\n  static { this.items = []; }\n}\nawait Promise.resolve();\n",
+			wantDiags:      spreadCount,
+			wantParseCount: 0,
+		},
+		{
 			name:           "mjs with await only in comment performs zero rule reparses",
 			fileName:       "sample.mjs",
 			prefix:         "// await\n",
