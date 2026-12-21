@@ -1142,5 +1142,31 @@
       "commit": "75280642094620aaa7fa01077be1f456d0178655",
       "releaseVersion": "7.1-rc"
     }
+  },
+  {
+    "version": "0.11.2",
+    "rules": [
+      "eslint-plugin-unicorn:consistent-optional-chaining",
+      "eslint-plugin-unicorn:no-confusing-array-with",
+      "eslint-plugin-unicorn:no-duplicate-if-branches",
+      "eslint-plugin-unicorn:no-leading-empty-lines",
+      "eslint-plugin-unicorn:no-optional-chaining-on-undeclared-variable",
+      "eslint-plugin-unicorn:no-top-level-assignment-in-function",
+      "eslint-plugin-unicorn:no-unused-iterator-helper",
+      "eslint-plugin-unicorn:no-useless-re-export",
+      "eslint-plugin-unicorn:prefer-array-find",
+      "eslint-plugin-unicorn:prefer-array-slice",
+      "eslint-plugin-unicorn:prefer-event-target",
+      "eslint-plugin-unicorn:prefer-includes",
+      "eslint-plugin-unicorn:prefer-map-from-entries",
+      "eslint-plugin-unicorn:prefer-response-static-json",
+      "eslint-plugin-unicorn:prefer-spread",
+      "eslint-plugin-unicorn:prefer-string-match-all",
+      "eslint-plugin-unicorn:require-spread-parentheses"
+    ],
+    "typescript": {
+      "commit": "715a8bf8d11b6ffac48be74167ea8caefa09e7a7",
+      "releaseVersion": "7.1.2"
+    }
   }
 ]
