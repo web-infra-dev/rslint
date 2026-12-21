@@ -690,6 +690,32 @@ func TestNamingConventionSelectorOrderingRegressions(t *testing.T) {
 				map[string]any{"selector": "class", "modifiers": []any{"unused"}, "leadingUnderscore": "require", "format": nil},
 			},
 		},
+		// On merged type+value bindings, the exported or referenced type half
+		// itself must not be flagged as `unused` when only the value half is unused.
+		{
+			Code: `export type Token = string; const Token = Symbol();`,
+			Options: []any{
+				map[string]any{"selector": "typeAlias", "modifiers": []any{"unused"}, "leadingUnderscore": "require", "format": nil},
+			},
+		},
+		{
+			Code: `export interface Token {} const Token = Symbol();`,
+			Options: []any{
+				map[string]any{"selector": "interface", "modifiers": []any{"unused"}, "leadingUnderscore": "require", "format": nil},
+			},
+		},
+		{
+			Code: `interface Widget {} const Widget = class Widget {}; export type Public = Widget;`,
+			Options: []any{
+				map[string]any{"selector": "interface", "modifiers": []any{"unused"}, "leadingUnderscore": "require", "format": nil},
+			},
+		},
+		{
+			Code: `type Token = string; const Token = Symbol(); export type { Token };`,
+			Options: []any{
+				map[string]any{"selector": "typeAlias", "modifiers": []any{"unused"}, "leadingUnderscore": "require", "format": nil},
+			},
+		},
 		// Multi-type types arrays combining primitive + non-primitive selectors
 		// reuse cached per-category type matches across selectors on one identifier.
 		{
@@ -1201,6 +1227,25 @@ func TestNamingConventionSelectorOrderingRegressions(t *testing.T) {
 			},
 			Errors: []rule_tester.InvalidTestCaseError{
 				{MessageId: "missingUnderscore", Line: 1, Column: 28},
+			},
+		},
+		{
+			Code: `export type Token = string; const Token = Symbol();`,
+			Options: []any{
+				map[string]any{"selector": "default", "modifiers": []any{"unused"}, "leadingUnderscore": "require", "format": nil},
+			},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "missingUnderscore", Line: 1, Column: 35},
+			},
+		},
+		{
+			Code: `interface Widget {} const Widget = class Widget {}; export type Public = Widget;`,
+			Options: []any{
+				map[string]any{"selector": "default", "modifiers": []any{"unused"}, "leadingUnderscore": "require", "format": nil},
+			},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "missingUnderscore", Line: 1, Column: 27},
+				{MessageId: "missingUnderscore", Line: 1, Column: 42},
 			},
 		},
 	})

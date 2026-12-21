@@ -2485,18 +2485,19 @@ func isIdentifierUnused(
 	if idx == nil || idx.Manager == nil {
 		return false
 	}
-	var initialScope *scope.Scope
 	switch sel {
-	case selectorVariable, selectorParameter, selectorInterface, selectorTypeAlias, selectorTypeParameter:
-		initialScope = idx.Manager.Acquire(node)
+	case selectorVariable, selectorParameter:
+		return idx.IsValueUnused(name, idx.Manager.Acquire(node))
 	case selectorFunction, selectorClass, selectorEnum:
 		if acquired := idx.Manager.Acquire(node); acquired != nil {
-			initialScope = acquired.Parent
+			return idx.IsValueUnused(name, acquired.Parent)
 		}
+		return false
+	case selectorInterface, selectorTypeAlias, selectorTypeParameter:
+		return idx.IsUnused(name, idx.Manager.Acquire(node))
 	default:
 		return false
 	}
-	return idx.IsUnused(name, initialScope)
 }
 
 // ---- Main run function ----

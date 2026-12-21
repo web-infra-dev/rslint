@@ -62,13 +62,20 @@ func (c *CollectedVariables) Lookup(s *scope.Scope, name string) *LogicalVariabl
 	return c.LookupByFirstDecl(defs[0])
 }
 
+type unusedStatus uint8
+
+const (
+	unusedAll       unusedStatus = 1 << iota // binding is unused in both type and value spaces
+	unusedValueOnly                          // merged type+value binding whose type half is exported/used, but value half is unused
+)
+
 // UnusedVariablesIndex caches read-only base unused-variable status for a
 // source file, mirroring @typescript-eslint/eslint-plugin's
 // util/collectUnusedVariables.ts (excluding no-unused-vars-specific ambient
-// declaration auto-exports, /* exported */ directives, and JSX factory tracking).
+// declaration auto-exports and JSX type-namespace tracking).
 type UnusedVariablesIndex struct {
 	Manager           *scope.Manager
-	unusedByFirstDecl map[*scope.Variable]bool
+	unusedByFirstDecl map[*scope.Variable]unusedStatus
 }
 
 type unusedVariablesKey struct{}
@@ -106,7 +113,7 @@ func UnusedVariables(ctx rule.RuleContext) *UnusedVariablesIndex {
 			}
 		}
 		isScriptScope := !HasNonGlobalProgramScope(ctx)
-		var unusedByFirstDecl map[*scope.Variable]bool
+		var unusedByFirstDecl map[*scope.Variable]unusedStatus
 		for i := range collected.AllVars {
 			lv := &collected.AllVars[i]
 			if len(lv.Defs) == 0 {
@@ -117,11 +124,17 @@ func UnusedVariables(ctx rule.RuleContext) *UnusedVariablesIndex {
 			if isScriptScope && lv.Scope == manager.Global && ctx.Exported.Has(lv.Name) {
 				continue
 			}
-			if !isVariableUsed(lv, true) {
+			var status unusedStatus
+			if !isVariableUsed(lv, false) {
+				status = unusedAll
+			} else if isMergedTypeValueVariable(lv) && !isVariableUsed(lv, true) {
+				status = unusedValueOnly
+			}
+			if status != 0 {
 				if unusedByFirstDecl == nil {
-					unusedByFirstDecl = make(map[*scope.Variable]bool)
+					unusedByFirstDecl = make(map[*scope.Variable]unusedStatus)
 				}
-				unusedByFirstDecl[lv.Defs[0]] = true
+				unusedByFirstDecl[lv.Defs[0]] = status
 			}
 		}
 		return &UnusedVariablesIndex{
@@ -131,13 +144,25 @@ func UnusedVariables(ctx rule.RuleContext) *UnusedVariablesIndex {
 	})
 }
 
-// IsUnused mirrors upstream naming-convention's `isUnused(name, initialScope)`:
-// walk outward from initialScope to the nearest variable named `name` and
-// report whether it is unused. Returns false when no binding exists or when the
-// nearest binding lives in a skipped scope (such as FunctionExpressionNameScope).
+// IsUnused mirrors upstream naming-convention's `isUnused(name, initialScope)`
+// for type-only declarations (`interface`, `typeAlias`, `typeParameter`): walk
+// outward from initialScope to the nearest variable named `name` and report
+// whether it is completely unused.
 func (u *UnusedVariablesIndex) IsUnused(name string, initialScope *scope.Scope) bool {
+	return u.lookupUnusedStatus(name, initialScope)&unusedAll != 0
+}
+
+// IsValueUnused mirrors upstream naming-convention's `isUnused(name, initialScope)`
+// for value-bearing declarations (`variable`, `function`, `class`, `enum`,
+// `parameter`): also treats a merged type+value binding as unused when only its
+// type half is exported or referenced in type position.
+func (u *UnusedVariablesIndex) IsValueUnused(name string, initialScope *scope.Scope) bool {
+	return u.lookupUnusedStatus(name, initialScope) != 0
+}
+
+func (u *UnusedVariablesIndex) lookupUnusedStatus(name string, initialScope *scope.Scope) unusedStatus {
 	if u == nil || initialScope == nil {
-		return false
+		return 0
 	}
 	for cur := initialScope; cur != nil; cur = cur.Parent {
 		defs := cur.ByName[name]
@@ -148,10 +173,10 @@ func (u *UnusedVariablesIndex) IsUnused(name string, initialScope *scope.Scope) 
 		// in non-arrow runtime functions (marked eslintUsed by visitFunction).
 		if name == "arguments" && cur.Kind == scope.KindFunction &&
 			cur.Block != nil && cur.Block.Kind != ast.KindArrowFunction && cur.Block.Body() != nil {
-			return false
+			return 0
 		}
 	}
-	return false
+	return 0
 }
 
 // CollectBaseUnusedVariables collects logical variables, classifies their
