@@ -17,6 +17,8 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
 	esregexp "github.com/web-infra-dev/rslint/internal/utils/ecmascript/regexp"
+	"github.com/web-infra-dev/rslint/internal/utils/scope"
+	"github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
 )
 
 //go:embed naming_convention.schema.json
@@ -1488,7 +1490,7 @@ func getModifiers(
 	nameNode *ast.Node,
 	sel selectorKind,
 	name string,
-	reExportedNames map[string]bool,
+	reExports *reExportIndex,
 	destructured bool,
 	refInfo *referencedInfo,
 	needed modifierKind,
@@ -1588,9 +1590,12 @@ func getModifiers(
 		mods |= modifierPublic
 	}
 
-	// Export check (direct export via combined modifier flags, or top-level
-	// re-export via `export { ... }`)
-	if needed&modifierExported != 0 && (flags&ast.ModifierFlagsExport != 0 || (len(reExportedNames) != 0 && reExportedNames[name] && isSourceFileScope(node))) {
+	// Export check: direct export (`export ...` / `export default (...)`), or
+	// local re-export (`export { name }` / `export default name`) resolved via
+	// the file's ESLint lexical scope tree.
+	if needed&modifierExported != 0 && (flags&ast.ModifierFlagsExport != 0 ||
+		isDirectDefaultExport(node) ||
+		reExports.isReExported(ctx, node, sel, name)) {
 		mods |= modifierExported
 	}
 
@@ -1655,46 +1660,20 @@ func getModifiers(
 	return mods
 }
 
-// isSourceFileScope reports whether node binds directly in the file's
-// top-level module/script scope (the only scope top-level `export { ... }`
-// specifiers can re-export from). Block-scoped declarations (`let`, `const`,
-// `class`, `interface`, `type`, `enum`) must sit directly under SourceFile;
-// `function` declarations reuse `isGlobalScope` (matching scope-less control
-// flow such as `if (true) function f() {}`), and `var` declarations hoist
-// through control-flow/block statements until a function, class static block,
-// or module/namespace boundary.
-func isSourceFileScope(node *ast.Node) bool {
-	if node == nil || node.Parent == nil {
+// isDirectDefaultExport reports whether an expression declaration such as
+// `export default (class widget {})` or `export default (function fn() {})`
+// (including JS JSDoc cast wrappers) is directly wrapped by an ES `export
+// default` assignment.
+func isDirectDefaultExport(node *ast.Node) bool {
+	if node == nil || (node.Kind != ast.KindClassExpression && node.Kind != ast.KindFunctionExpression) {
 		return false
 	}
-	if node.Kind == ast.KindFunctionDeclaration {
-		return isGlobalScope(node, selectorFunction)
-	}
-	if ast.IsVariableDeclaration(node) {
-		declList := node.Parent
-		if declList.Kind != ast.KindVariableDeclarationList || declList.Parent == nil {
-			return false
-		}
-		if declList.Flags&ast.NodeFlagsBlockScoped != 0 {
-			return declList.Parent.Kind == ast.KindVariableStatement &&
-				declList.Parent.Parent != nil &&
-				declList.Parent.Parent.Kind == ast.KindSourceFile
-		}
-		for cur := declList.Parent; cur != nil; cur = cur.Parent {
-			switch cur.Kind {
-			case ast.KindSourceFile:
-				return true
-			case ast.KindClassStaticBlockDeclaration, ast.KindModuleBlock:
-				return false
-			default:
-				if ast.IsFunctionLike(cur) {
-					return false
-				}
-			}
-		}
+	p := utils.ESTreeParent(node)
+	if p == nil || p.Kind != ast.KindExportAssignment {
 		return false
 	}
-	return node.Parent.Kind == ast.KindSourceFile
+	ea := p.AsExportAssignment()
+	return ea != nil && !ea.IsExportEquals
 }
 
 // isGlobalScope reports whether node's lexical scope in @typescript-eslint/scope-manager
@@ -2456,53 +2435,147 @@ func getIdentifiersFromNamespaceImport(node *ast.Node, result []identifierInfo) 
 	})
 }
 
-// ---- Re-export name collection ----
+// ---- Re-export resolution ----
 
-func collectReExportedNames(sourceFile *ast.SourceFile) map[string]bool {
+// reExportIndex lazily resolves local `export { ... }` / `export default <ident>`
+// reference sites against the file's ESLint lexical scope tree so `modifierExported`
+// matches upstream's `isExported` without scanning expressions in files that have
+// no local re-exports.
+type reExportIndex struct {
+	refs  []*ast.Node
+	names map[string]bool
+
+	resolved bool
+	mgr      *scope.Manager
+	bindings map[*scope.Scope]map[string]bool
+}
+
+func collectReExports(sourceFile *ast.SourceFile) *reExportIndex {
 	if sourceFile == nil || sourceFile.Statements == nil {
 		return nil
 	}
-	var reExported map[string]bool
-	for _, stmt := range sourceFile.Statements.Nodes {
-		if stmt.Kind != ast.KindExportDeclaration {
-			continue
+	var idx *reExportIndex
+	collectReExportsFromStatements(sourceFile.Statements.Nodes, &idx)
+	return idx
+}
+
+func collectReExportsFromStatements(stmts []*ast.Node, idx **reExportIndex) {
+	addRef := func(refID *ast.Node) {
+		if *idx == nil {
+			*idx = &reExportIndex{names: make(map[string]bool)}
 		}
-		ed := stmt.AsExportDeclaration()
-		if ed == nil || ed.ExportClause == nil {
-			continue
-		}
-		// Only handle named exports without a module specifier (re-exports of local names)
-		if ed.ModuleSpecifier != nil {
-			continue
-		}
-		if ed.ExportClause.Kind != ast.KindNamedExports {
-			continue
-		}
-		namedExports := ed.ExportClause.AsNamedExports()
-		if namedExports == nil || namedExports.Elements == nil {
-			continue
-		}
-		for _, element := range namedExports.Elements.Nodes {
-			spec := element.AsExportSpecifier()
-			if spec == nil {
+		(*idx).refs = append((*idx).refs, refID)
+		(*idx).names[refID.AsIdentifier().Text] = true
+	}
+	for _, stmt := range stmts {
+		switch stmt.Kind {
+		case ast.KindExportDeclaration:
+			ed := stmt.AsExportDeclaration()
+			if ed == nil || ed.ModuleSpecifier != nil || ed.ExportClause == nil ||
+				ed.ExportClause.Kind != ast.KindNamedExports {
 				continue
 			}
-			// The local name is PropertyName if aliased, otherwise Name
-			var localName *ast.Node
-			if spec.PropertyName != nil {
-				localName = spec.PropertyName
-			} else {
-				localName = spec.Name()
+			namedExports := ed.ExportClause.AsNamedExports()
+			if namedExports == nil || namedExports.Elements == nil {
+				continue
 			}
-			if localName != nil && localName.Kind == ast.KindIdentifier {
-				if reExported == nil {
-					reExported = make(map[string]bool)
+			for _, element := range namedExports.Elements.Nodes {
+				spec := element.AsExportSpecifier()
+				if spec == nil {
+					continue
 				}
-				reExported[localName.AsIdentifier().Text] = true
+				// The local name is PropertyName if aliased, otherwise Name.
+				localName := spec.Name()
+				if spec.PropertyName != nil {
+					localName = spec.PropertyName
+				}
+				if localName != nil && localName.Kind == ast.KindIdentifier {
+					addRef(localName)
+				}
+			}
+		case ast.KindExportAssignment:
+			// Handle `export default name;` (excluding CommonJS `export = name;`)
+			ea := stmt.AsExportAssignment()
+			if ea == nil || ea.IsExportEquals || ea.Expression == nil {
+				continue
+			}
+			if expr := utils.ESTreeRuntimeExpression(ea.Expression); expr != nil && expr.Kind == ast.KindIdentifier {
+				addRef(expr)
+			}
+		case ast.KindModuleDeclaration:
+			// Ambient modules (`declare module "m" { ... }`), `declare global`,
+			// and namespaces can contain local `export { ... }` / `export default`.
+			md := stmt.AsModuleDeclaration()
+			for md != nil && md.Body != nil && md.Body.Kind == ast.KindModuleDeclaration {
+				md = md.Body.AsModuleDeclaration()
+			}
+			if md != nil && md.Body != nil && md.Body.Kind == ast.KindModuleBlock {
+				if mb := md.Body.AsModuleBlock(); mb != nil && mb.Statements != nil {
+					collectReExportsFromStatements(mb.Statements.Nodes, idx)
+				}
 			}
 		}
 	}
-	return reExported
+}
+
+func (r *reExportIndex) isReExported(
+	ctx *rule.RuleContext,
+	node *ast.Node,
+	sel selectorKind,
+	name string,
+) bool {
+	if r == nil || !r.names[name] || node == nil || ctx.SourceFile == nil {
+		return false
+	}
+	if !r.resolved {
+		r.resolved = true
+		r.mgr = scopeanalysis.Declarations(*ctx)
+		r.bindings = make(map[*scope.Scope]map[string]bool)
+		for _, refID := range r.refs {
+			from := r.mgr.Acquire(refID)
+			space := scope.ESLintReferenceSpace(refID)
+			decls := r.mgr.ResolveFromScope(from, refID.Pos(), refID.Text(), space)
+			if len(decls) == 0 || decls[0].Scope == nil {
+				continue
+			}
+			target := decls[0].Scope
+			byName := r.bindings[target]
+			if byName == nil {
+				byName = make(map[string]bool)
+				r.bindings[target] = byName
+			}
+			byName[refID.Text()] = true
+		}
+	}
+
+	var s *scope.Scope
+	switch sel {
+	case selectorVariable:
+		// Matches upstream `getScope(id)`.
+		s = r.mgr.Acquire(node)
+	case selectorFunction, selectorClass, selectorEnum:
+		// Matches upstream `getScope(node).upper`:
+		// - FunctionDeclaration / ClassDeclaration / ClassExpression / EnumDeclaration
+		//   each own a scope on `node`, so `.Parent` is their enclosing lexical scope.
+		// - FunctionExpression owns `KindFunction` inside `KindFunctionExprName`, so
+		//   `.Parent` is `KindFunctionExprName` (never an exported binding scope),
+		//   matching upstream.
+		if acquired := r.mgr.Acquire(node); acquired != nil {
+			s = acquired.Parent
+		}
+	case selectorInterface, selectorTypeAlias:
+		// Documented improvement over upstream: generic interfaces/type aliases
+		// push a `KindType` scope on `node` (which hides them from upstream's
+		// `getScope(node)`). Unwrapping that own scope resolves both generic and
+		// non-generic declarations in their enclosing lexical scope.
+		s = r.mgr.Acquire(node)
+		if s != nil && s.Block == node {
+			s = s.Parent
+		}
+	default:
+		return false
+	}
+	return s != nil && r.bindings[s][name]
 }
 
 // ---- Main run function ----
@@ -2545,9 +2618,9 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		return nil
 	}
 
-	var reExportedNames map[string]bool
+	var reExports *reExportIndex
 	if parsed.allModifiers&modifierExported != 0 {
-		reExportedNames = collectReExportedNames(ctx.SourceFile)
+		reExports = collectReExports(ctx.SourceFile)
 	}
 	var refInfo *referencedInfo
 	if parsed.allModifiers&modifierUnused != 0 {
@@ -2563,7 +2636,7 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 			if len(selectors) == 0 {
 				continue
 			}
-			validateIdentifier(&ctx, id, selectors, node, reExportedNames, refInfo, parsed.neededModifiers[idx])
+			validateIdentifier(&ctx, id, selectors, node, reExports, refInfo, parsed.neededModifiers[idx])
 		}
 	}
 
@@ -2581,7 +2654,7 @@ func validateIdentifier(
 	id identifierInfo,
 	selectors []normalizedSelector,
 	originalNode *ast.Node,
-	reExportedNames map[string]bool,
+	reExports *reExportIndex,
 	referencedInfo *referencedInfo,
 	neededMods modifierKind,
 ) {
@@ -2604,7 +2677,7 @@ func validateIdentifier(
 		// until a selector has passed its filter and type predicates.
 		if sel.modifiers != 0 {
 			if !modsReady {
-				idMods = getModifiers(ctx, modNode, id.node, id.selector, id.name, reExportedNames, id.destructured, referencedInfo, neededMods)
+				idMods = getModifiers(ctx, modNode, id.node, id.selector, id.name, reExports, id.destructured, referencedInfo, neededMods)
 				modsReady = true
 			}
 			if (idMods & sel.modifiers) != sel.modifiers {

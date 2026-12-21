@@ -449,7 +449,68 @@ func TestNamingConventionSelectorOrderingRegressions(t *testing.T) {
 				map[string]any{"selector": []any{"variable", "function"}, "modifiers": []any{"exported"}, "format": []any{"UPPER_CASE"}},
 			},
 		},
-		// Multi-type `types` arrays combining primitive + non-primitive selectors
+		// Named class expression inside a function, block, namespace, or
+		// `for (const ...)` loop does not inherit `exported` from a top-level
+		// re-export of the same name; named function expressions never inherit
+		// `exported` via re-export either (FunctionExpressionNameScope).
+		{
+			Code: `const widget = 1; export { widget }; function f() { return class widget {}; } { const a = class widget {}; void a; } namespace N { const b = class widget {}; void b; } for (const x of [1]) { void (class widget {}); }`,
+			Options: []any{
+				map[string]any{"selector": "class", "modifiers": []any{"exported"}, "format": []any{"PascalCase"}},
+			},
+		},
+		{
+			Code: `const fn = function fn() {}; export { fn };`,
+			Options: []any{
+				map[string]any{"selector": "function", "modifiers": []any{"exported"}, "format": []any{"PascalCase"}},
+			},
+		},
+		{
+			Code: `export const widget = class widget {};`,
+			Options: []any{
+				map[string]any{"selector": "class", "modifiers": []any{"exported"}, "format": []any{"PascalCase"}},
+			},
+		},
+		// Named class expression without a matching outer binding must not
+		// inherit `exported`, and type-only exports (`export type { ... }` /
+		// `export { type ... }`) must not mark value-only declarations `exported`.
+		{
+			Code: `const other = class widget {}; export { widget };`,
+			Options: []any{
+				map[string]any{"selector": "class", "modifiers": []any{"exported"}, "format": []any{"PascalCase"}},
+			},
+		},
+		{
+			Code: `const other = class widget {}; export default widget;`,
+			Options: []any{
+				map[string]any{"selector": "class", "modifiers": []any{"exported"}, "format": []any{"PascalCase"}},
+			},
+		},
+		{
+			Code: `const foo = 1; export type { foo };`,
+			Options: []any{
+				map[string]any{"selector": "variable", "modifiers": []any{"exported"}, "format": []any{"PascalCase"}},
+			},
+		},
+		{
+			Code: `const foo = 1; export { type foo };`,
+			Options: []any{
+				map[string]any{"selector": "variable", "modifiers": []any{"exported"}, "format": []any{"PascalCase"}},
+			},
+		},
+		{
+			Code: `function foo() {} export type { foo };`,
+			Options: []any{
+				map[string]any{"selector": "function", "modifiers": []any{"exported"}, "format": []any{"PascalCase"}},
+			},
+		},
+		{
+			Code: `const widget = class widget {}; export type { widget };`,
+			Options: []any{
+				map[string]any{"selector": "class", "modifiers": []any{"exported"}, "format": []any{"PascalCase"}},
+			},
+		},
+		// Multi-type types arrays combining primitive + non-primitive selectors
 		// reuse cached per-category type matches across selectors on one identifier.
 		{
 			Code: `const prim_flag = true; const prim_str = "hi"; const fn_num = 1; const fn_cb = () => {}; const arr_list = [1]; const plainObj = {};`,
@@ -576,6 +637,182 @@ func TestNamingConventionSelectorOrderingRegressions(t *testing.T) {
 			Errors: []rule_tester.InvalidTestCaseError{
 				{MessageId: "doesNotMatchFormat", Line: 1, Column: 58},
 				{MessageId: "doesNotMatchFormat", Line: 1, Column: 96},
+			},
+		},
+		// Named class expression in module scope matches `exported` when its
+		// name is re-exported (plain, aliased, or via `export default`), and
+		// directly wrapped `export default (class ...)` / `export default (function ...)`
+		// match `exported` as well.
+		{
+			Code: `const widget = class widget {}; export { widget };`,
+			Options: []any{
+				map[string]any{"selector": "class", "modifiers": []any{"exported"}, "format": []any{"PascalCase"}},
+			},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "doesNotMatchFormat", Line: 1, Column: 22},
+			},
+		},
+		{
+			Code: `const widget = class widget {}; export { widget as Widget };`,
+			Options: []any{
+				map[string]any{"selector": "class", "modifiers": []any{"exported"}, "format": []any{"PascalCase"}},
+			},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "doesNotMatchFormat", Line: 1, Column: 22},
+			},
+		},
+		{
+			Code: `const widget = class widget {}; export default widget;`,
+			Options: []any{
+				map[string]any{"selector": "class", "modifiers": []any{"exported"}, "format": []any{"PascalCase"}},
+			},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "doesNotMatchFormat", Line: 1, Column: 22},
+			},
+		},
+		{
+			Code: `export default (class widget {});`,
+			Options: []any{
+				map[string]any{"selector": "class", "modifiers": []any{"exported"}, "format": []any{"PascalCase"}},
+			},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "doesNotMatchFormat", Line: 1, Column: 23},
+			},
+		},
+		{
+			Code: `export default (function badFn() {});`,
+			Options: []any{
+				map[string]any{"selector": "function", "modifiers": []any{"exported"}, "format": []any{"PascalCase"}},
+			},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "doesNotMatchFormat", Line: 1, Column: 26},
+			},
+		},
+		{
+			Code: `const widget = 1; export default widget;`,
+			Options: []any{
+				map[string]any{"selector": "variable", "modifiers": []any{"exported"}, "format": []any{"PascalCase"}},
+			},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "doesNotMatchFormat", Line: 1, Column: 7},
+			},
+		},
+		// Type-only exports do not mark value-only variables as used or exported,
+		// while type-declaring bindings (class, interface, merged value+type) are exported.
+		{
+			Code: `const foo = 1; export type { foo };`,
+			Options: []any{
+				map[string]any{"selector": "variable", "modifiers": []any{"unused"}, "format": []any{"PascalCase"}},
+			},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "doesNotMatchFormat", Line: 1, Column: 7},
+			},
+		},
+		{
+			Code: `const foo = 1; export { type foo };`,
+			Options: []any{
+				map[string]any{"selector": "variable", "modifiers": []any{"unused"}, "format": []any{"PascalCase"}},
+			},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "doesNotMatchFormat", Line: 1, Column: 7},
+			},
+		},
+		{
+			Code: `class foo {} export type { foo };`,
+			Options: []any{
+				map[string]any{"selector": "class", "modifiers": []any{"exported"}, "format": []any{"PascalCase"}},
+			},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "doesNotMatchFormat", Line: 1, Column: 7},
+			},
+		},
+		{
+			Code: `interface foo {} export type { foo };`,
+			Options: []any{
+				map[string]any{"selector": "interface", "modifiers": []any{"exported"}, "format": []any{"PascalCase"}},
+			},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "doesNotMatchFormat", Line: 1, Column: 11},
+			},
+		},
+		{
+			Code: `const foo = 1; type foo = number; export type { foo };`,
+			Options: []any{
+				map[string]any{"selector": "variable", "modifiers": []any{"exported"}, "format": []any{"PascalCase"}},
+			},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "doesNotMatchFormat", Line: 1, Column: 7},
+			},
+		},
+		// Documented difference: re-exported generic interfaces and type aliases
+		// resolve against their enclosing lexical scope and match `exported`.
+		{
+			Code: `interface foo<T> { value: T } export { foo };`,
+			Options: []any{
+				map[string]any{"selector": "interface", "modifiers": []any{"exported"}, "format": []any{"PascalCase"}},
+			},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "doesNotMatchFormat", Line: 1, Column: 11},
+			},
+		},
+		{
+			Code: `type foo<T> = T; export { foo };`,
+			Options: []any{
+				map[string]any{"selector": "typeAlias", "modifiers": []any{"exported"}, "format": []any{"PascalCase"}},
+			},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "doesNotMatchFormat", Line: 1, Column: 6},
+			},
+		},
+		// Ambient module re-exports respect lexical scoping and shadowing.
+		{
+			Code: `declare module "m" { const foo = 1; export { foo }; } const foo = 2;`,
+			Options: []any{
+				map[string]any{"selector": "variable", "modifiers": []any{"exported"}, "format": []any{"PascalCase"}},
+			},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "doesNotMatchFormat", Line: 1, Column: 28},
+			},
+		},
+		{
+			Code: `const foo = 1; declare module "m" { export { foo }; }`,
+			Options: []any{
+				map[string]any{"selector": "variable", "modifiers": []any{"exported"}, "format": []any{"PascalCase"}},
+			},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "doesNotMatchFormat", Line: 1, Column: 7},
+			},
+		},
+		{
+			Code: `const foo = 1; declare module "m" { const foo = 2; export { foo }; }`,
+			Options: []any{
+				map[string]any{"selector": "variable", "modifiers": []any{"exported"}, "format": []any{"PascalCase"}},
+			},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "doesNotMatchFormat", Line: 1, Column: 43},
+			},
+		},
+		// JS JSDoc cast wrappers around `export default` remain transparent like ESTree.
+		{
+			FileName: "jsdoc-export-class.js",
+			TSConfig: "tsconfig.allowJs.json",
+			Code:     `export default /** @type {any} */ (class widget {});`,
+			Options: []any{
+				map[string]any{"selector": "class", "modifiers": []any{"exported"}, "format": []any{"PascalCase"}},
+			},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "doesNotMatchFormat", Line: 1, Column: 42},
+			},
+		},
+		{
+			FileName: "jsdoc-export-ident.js",
+			TSConfig: "tsconfig.allowJs.json",
+			Code:     `const widget = 1; export default /** @type {any} */ (widget);`,
+			Options: []any{
+				map[string]any{"selector": "variable", "modifiers": []any{"exported"}, "format": []any{"PascalCase"}},
+			},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "doesNotMatchFormat", Line: 1, Column: 7},
 			},
 		},
 	})

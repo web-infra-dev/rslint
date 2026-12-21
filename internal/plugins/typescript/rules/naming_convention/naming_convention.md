@@ -190,6 +190,7 @@ When no options are provided, the rule uses the following defaults:
 
 - When both `accessor` and `memberLike` are configured, rslint gives the narrower `accessor` group selector higher precedence than `memberLike` (matching `method` and `property`), whereas upstream compares meta-selector bitmasks numerically so `memberLike` takes precedence over `accessor`.
 - The `types` option is enforced on `autoAccessor` members (whether matched directly via `autoAccessor` or via group selectors such as `accessor`), matching upstream's documentation and JSON Schema, whereas upstream's frozen runtime `SelectorsAllowedToHaveTypes` check omits `autoAccessor`.
+- Re-exported generic interfaces and type aliases (`interface Foo<T> {} export { Foo };`, `type Foo<T> = T; export { Foo };`) receive the `exported` modifier in rslint, whereas upstream queries `getScope(node)` directly (landing in the inner generic type-parameter scope) and misses the enclosing scope's export reference.
 
 ## Original Documentation
 
