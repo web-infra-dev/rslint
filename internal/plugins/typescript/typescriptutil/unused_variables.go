@@ -102,7 +102,7 @@ func UnusedVariables(ctx rule.RuleContext) *UnusedVariablesIndex {
 		collected := CollectBaseUnusedVariables(manager, nil)
 		if ctx.SourceFile.LanguageVariant == core.LanguageVariantJSX {
 			if jsx := scopeanalysis.JSXRuntimeFor(ctx); !jsx.Automatic {
-				MarkClassicJSXFactoryUses(ctx, manager, collected, jsx, nil, nil)
+				markClassicJSXFactoryUses(ctx, manager, collected, jsx, true, nil, nil)
 			}
 		}
 		isScriptScope := !HasNonGlobalProgramScope(ctx)
@@ -117,7 +117,7 @@ func UnusedVariables(ctx rule.RuleContext) *UnusedVariablesIndex {
 			if isScriptScope && lv.Scope == manager.Global && ctx.Exported.Has(lv.Name) {
 				continue
 			}
-			if !IsVariableUsed(lv) {
+			if !isVariableUsed(lv, true) {
 				if unusedByFirstDecl == nil {
 					unusedByFirstDecl = make(map[*scope.Variable]bool)
 				}
@@ -279,6 +279,18 @@ func MarkClassicJSXFactoryUses(
 	hasTrackableUnresolved func(name string) bool,
 	markUnresolved func(name string),
 ) {
+	markClassicJSXFactoryUses(ctx, manager, collected, jsx, false, hasTrackableUnresolved, markUnresolved)
+}
+
+func markClassicJSXFactoryUses(
+	ctx rule.RuleContext,
+	manager *scope.Manager,
+	collected *CollectedVariables,
+	jsx scopeanalysis.JSXRuntime,
+	strictMergedTypeValue bool,
+	hasTrackableUnresolved func(name string) bool,
+	markUnresolved func(name string),
+) {
 	if ctx.SourceFile == nil {
 		return
 	}
@@ -295,7 +307,7 @@ func MarkClassicJSXFactoryUses(
 		if !matchFactory && !matchFragment {
 			continue
 		}
-		if lv.EslintUsed || IsVariableUsed(lv) {
+		if lv.EslintUsed || isVariableUsed(lv, strictMergedTypeValue) {
 			continue
 		}
 		if matchFactory {
@@ -333,7 +345,7 @@ func MarkClassicJSXFactoryUses(
 				lv.KeepJSXImport = true
 				return
 			}
-			wasUsed := IsVariableUsed(lv)
+			wasUsed := isVariableUsed(lv, strictMergedTypeValue)
 			lv.EslintUsed = true
 			if !wasUsed {
 				marked++
@@ -623,17 +635,48 @@ func ForInBodyIsSingleReturn(body *ast.Node) bool {
 // exported (or merged with an exported declaration), or has a meaningful
 // non-self-modifying, non-self-referencing, non-type-only read reference.
 func IsVariableUsed(lv *LogicalVariable) bool {
-	if lv.EslintUsed || IsDirectlyExportedVariable(lv) {
+	return isVariableUsed(lv, false)
+}
+
+func isVariableUsed(lv *LogicalVariable, strictMergedTypeValue bool) bool {
+	if lv.EslintUsed || isDirectlyExportedVariable(lv, strictMergedTypeValue) {
 		return true
 	}
-	return hasMeaningfulReadReference(lv)
+	return hasMeaningfulReadReference(lv, strictMergedTypeValue)
+}
+
+func isMergedTypeValueVariable(lv *LogicalVariable) bool {
+	hasType := false
+	hasValue := false
+	for _, def := range lv.Defs {
+		if def.Kind.DeclaresType() {
+			hasType = true
+		}
+		if def.Kind.DeclaresValue() {
+			hasValue = true
+		}
+		if hasType && hasValue {
+			return true
+		}
+	}
+	return false
 }
 
 // IsDirectlyExportedVariable reports whether any non-parameter declaration of
 // lv carries an explicit `export` modifier.
 func IsDirectlyExportedVariable(lv *LogicalVariable) bool {
+	return isDirectlyExportedVariable(lv, false)
+}
+
+func isDirectlyExportedVariable(lv *LogicalVariable, strictMergedTypeValue bool) bool {
+	mergedTypeValue := strictMergedTypeValue && isMergedTypeValueVariable(lv)
 	for _, def := range lv.Defs {
 		if def.Kind == scope.DefParameter || def.DefNode == nil {
+			continue
+		}
+		// When a binding merges a value and a type alias / interface, exporting
+		// only the type declaration does not export or use the value binding.
+		if mergedTypeValue && (def.DefNode.Kind == ast.KindTypeAliasDeclaration || def.DefNode.Kind == ast.KindInterfaceDeclaration) {
 			continue
 		}
 		if isDirectlyExportedNode(def.DefNode) {
@@ -675,7 +718,7 @@ func IsImportedAsType(lv *LogicalVariable) bool {
 	return true
 }
 
-func hasMeaningfulReadReference(lv *LogicalVariable) bool {
+func hasMeaningfulReadReference(lv *LogicalVariable, strictMergedTypeValue bool) bool {
 	if len(lv.Refs) == 0 {
 		return false
 	}
@@ -698,6 +741,7 @@ func hasMeaningfulReadReference(lv *LogicalVariable) bool {
 
 	var typeDeclSingle *ast.Node
 	var typeDeclNodes []*ast.Node
+	hasVarDef := false
 
 	for _, def := range lv.Defs {
 		if def.DefNode == nil {
@@ -707,6 +751,7 @@ func hasMeaningfulReadReference(lv *LogicalVariable) bool {
 		case scope.DefFunctionName, scope.DefNamespaceName, scope.DefEnumName:
 			addSelfScope(def.DefNode)
 		case scope.DefVariable:
+			hasVarDef = true
 			if varDecl := variableDeclarationOfDef(def); varDecl != nil {
 				if init := varDecl.AsVariableDeclaration().Initializer; init != nil {
 					unwrapped := utils.ESTreeRuntimeExpression(init)
@@ -741,7 +786,7 @@ func hasMeaningfulReadReference(lv *LogicalVariable) bool {
 		if !ref.IsRead || forItself {
 			continue
 		}
-		if !importedAsType && IsTypeOnlyReference(ref.Ref.Identifier) {
+		if !importedAsType && (IsTypeOnlyReference(ref.Ref.Identifier) || (strictMergedTypeValue && hasVarDef && !ref.Ref.IsValueReference())) {
 			continue
 		}
 		if selfScopeSingle != nil && isSelfScopeReference(ref.Ref, lv.Scope, selfScopeSingle, selfScopeSet) {

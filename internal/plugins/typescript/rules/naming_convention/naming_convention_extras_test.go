@@ -656,6 +656,40 @@ func TestNamingConventionSelectorOrderingRegressions(t *testing.T) {
 				map[string]any{"selector": "variable", "modifiers": []any{"unused"}, "leadingUnderscore": "require", "format": nil},
 			},
 		},
+		{
+			FileName: "jsx-classic-merged-type.tsx",
+			TSConfig: "tsconfig.react.json",
+			Code:     "interface React {}\nconst React = { createElement() {} };\nexport type T = React;\nexport const el = <div />;",
+			Options: []any{
+				map[string]any{"selector": "variable", "modifiers": []any{"unused"}, "leadingUnderscore": "require", "format": nil},
+			},
+		},
+		// Merged type+value controls: exporting or reading the value clears `unused`,
+		// and a standalone class declaration used as a type remains used.
+		{
+			Code: `export type Token = string; const Token = Symbol(); void Token;`,
+			Options: []any{
+				map[string]any{"selector": "variable", "modifiers": []any{"unused"}, "leadingUnderscore": "require", "format": nil},
+			},
+		},
+		{
+			Code: `export type Token = string; export const Token = Symbol();`,
+			Options: []any{
+				map[string]any{"selector": "variable", "modifiers": []any{"unused"}, "leadingUnderscore": "require", "format": nil},
+			},
+		},
+		{
+			Code: `interface Widget {} const Widget = class Widget {}; export type Public = Widget; new Widget();`,
+			Options: []any{
+				map[string]any{"selector": "class", "modifiers": []any{"unused"}, "leadingUnderscore": "require", "format": nil},
+			},
+		},
+		{
+			Code: `class Widget {} export type Public = Widget;`,
+			Options: []any{
+				map[string]any{"selector": "class", "modifiers": []any{"unused"}, "leadingUnderscore": "require", "format": nil},
+			},
+		},
 		// Multi-type types arrays combining primitive + non-primitive selectors
 		// reuse cached per-category type matches across selectors on one identifier.
 		{
@@ -1129,6 +1163,44 @@ func TestNamingConventionSelectorOrderingRegressions(t *testing.T) {
 			},
 			Errors: []rule_tester.InvalidTestCaseError{
 				{MessageId: "missingUnderscore", Line: 1, Column: 7},
+			},
+		},
+		// Merged type+value bindings: exporting only the type alias / interface or
+		// referencing only the type does not mark the local runtime value as used.
+		{
+			Code: `export type Token = string; const Token = Symbol();`,
+			Options: []any{
+				map[string]any{"selector": "variable", "modifiers": []any{"unused"}, "leadingUnderscore": "require", "format": nil},
+			},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "missingUnderscore", Line: 1, Column: 35},
+			},
+		},
+		{
+			Code: `export interface Token {} const Token = Symbol();`,
+			Options: []any{
+				map[string]any{"selector": "variable", "modifiers": []any{"unused"}, "leadingUnderscore": "require", "format": nil},
+			},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "missingUnderscore", Line: 1, Column: 33},
+			},
+		},
+		{
+			Code: `interface Widget {} const Widget = class Widget {}; export type Public = Widget;`,
+			Options: []any{
+				map[string]any{"selector": "class", "modifiers": []any{"unused"}, "leadingUnderscore": "require", "format": nil},
+			},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "missingUnderscore", Line: 1, Column: 42},
+			},
+		},
+		{
+			Code: `type Token = string; const Token = Symbol(); export type { Token };`,
+			Options: []any{
+				map[string]any{"selector": "variable", "modifiers": []any{"unused"}, "leadingUnderscore": "require", "format": nil},
+			},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "missingUnderscore", Line: 1, Column: 28},
 			},
 		},
 	})
