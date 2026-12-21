@@ -66,6 +66,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/no_new_buffer"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/no_null"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/no_object_as_default_parameter"
+	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/no_optional_chaining_on_undeclared_variable"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/no_redundant_comparison"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/no_return_array_push"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/no_selector_as_dom_name"
@@ -232,6 +233,7 @@ func GetAllRules() []rule.Rule {
 		no_nested_ternary.NoNestedTernaryRule,
 		no_null.NoNullRule,
 		no_object_as_default_parameter.NoObjectAsDefaultParameterRule,
+		no_optional_chaining_on_undeclared_variable.NoOptionalChainingOnUndeclaredVariableRule,
 		no_redundant_comparison.NoRedundantComparisonRule,
 		no_return_array_push.NoReturnArrayPushRule,
 		no_selector_as_dom_name.NoSelectorAsDomNameRule,

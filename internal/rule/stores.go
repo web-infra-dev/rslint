@@ -114,6 +114,7 @@ type RefStoreBackend interface {
 	ResolveInFile(node *ast.Node) *ast.Symbol
 	ResolveInFileWithMeaning(node *ast.Node, meaning ast.SymbolFlags) *ast.Symbol
 	ResolveNameInFile(location *ast.Node, name string) *ast.Symbol
+	ResolveNameInFileWithMeaning(location *ast.Node, name string, meaning ast.SymbolFlags) *ast.Symbol
 	HasImplicitWrapperBinding(name string) bool
 	IsDefinedInFile(node *ast.Node) bool
 	IsNameDefinedInFile(location *ast.Node, name string) bool
@@ -180,6 +181,13 @@ func (s *RefStore) ResolveNameInFile(location *ast.Node, name string) *ast.Symbo
 		return nil
 	}
 	return s.backend.ResolveNameInFile(location, name)
+}
+
+func (s *RefStore) ResolveNameInFileWithMeaning(location *ast.Node, name string, meaning ast.SymbolFlags) *ast.Symbol {
+	if s == nil || s.backend == nil {
+		return nil
+	}
+	return s.backend.ResolveNameInFileWithMeaning(location, name, meaning)
 }
 
 func (s *RefStore) HasImplicitWrapperBinding(name string) bool {

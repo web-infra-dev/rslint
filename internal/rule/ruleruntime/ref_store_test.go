@@ -2429,3 +2429,132 @@ Math();`)
 		}
 	})
 }
+
+func TestRefStoreComputedPropertyMemberBarrier(t *testing.T) {
+	t.Run("skips own body declarations in computed method name", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			source string
+		}{
+			{name: "object method const", source: `const obj = { [foo]() { const foo = 1; } };`},
+			{name: "class method const", source: `class C { [foo]() { const foo = 1; } }`},
+			{name: "getter const", source: `class C { get [foo]() { const foo = 1; } }`},
+			{name: "setter const", source: `class C { set [foo](v: any) { const foo = 1; } }`},
+			{name: "arrow inside computed key", source: `const obj = { [(() => foo)()]() { const foo = 1; } };`},
+			{name: "method parameter", source: `const obj = { [foo](foo: any) {} };`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				sf, refs := newBoundRefStore(t, "/computed-key-barrier.ts", core.ScriptKindTS, tc.source)
+				ids := identifiers(sf.AsNode(), "foo")
+				if len(ids) != 2 {
+					t.Fatalf("expected 2 foo identifiers, got %d", len(ids))
+				}
+				if got := refs.ResolveInFile(ids[0]); got != nil {
+					t.Fatalf("ResolveInFile(computed key foo) = %v, want nil", got)
+				}
+			})
+		}
+	})
+
+	t.Run("resolves outer declaration past own body declaration", func(t *testing.T) {
+		sf, refs := newBoundRefStore(t, "/computed-key-outer.ts", core.ScriptKindTS, `const foo = 1; const obj = { [foo]() { const foo = 2; } };`)
+		ids := identifiers(sf.AsNode(), "foo")
+		if len(ids) != 3 {
+			t.Fatalf("expected 3 foo identifiers, got %d", len(ids))
+		}
+		outerSym := ids[0].Parent.Symbol()
+		if got := refs.ResolveInFile(ids[1]); got != outerSym {
+			t.Fatalf("ResolveInFile(computed key foo) = %v, want outer %v", got, outerSym)
+		}
+	})
+
+	t.Run("preserves declarations nested inside the computed key itself", func(t *testing.T) {
+		sf, refs := newBoundRefStore(t, "/computed-key-inner-decl.ts", core.ScriptKindTS, `const obj = { [(() => { const foo = 1; return foo; })()]() { const foo = 2; } };`)
+		ids := identifiers(sf.AsNode(), "foo")
+		if len(ids) != 3 {
+			t.Fatalf("expected 3 foo identifiers, got %d", len(ids))
+		}
+		innerSym := ids[0].Parent.Symbol()
+		if got := refs.ResolveInFile(ids[1]); got != innerSym {
+			t.Fatalf("ResolveInFile(inner key foo) = %v, want inner %v", got, innerSym)
+		}
+	})
+
+	t.Run("skips own implicit arguments and finds outer arguments binding", func(t *testing.T) {
+		sf, refs := newBoundRefStore(t, "/computed-key-args-none.ts", core.ScriptKindTS, `class C { [arguments[0]]() {} }`)
+		ids := identifiers(sf.AsNode(), "arguments")
+		if len(ids) != 1 {
+			t.Fatalf("expected 1 arguments identifier, got %d", len(ids))
+		}
+		if got := refs.ResolveInFile(ids[0]); got != nil {
+			t.Fatalf("ResolveInFile(top-level computed key arguments) = %v, want nil", got)
+		}
+
+		sfOuter, refsOuter := newBoundRefStore(t, "/computed-key-args-outer.ts", core.ScriptKindTS, `declare const arguments: any; class C { [arguments[0]]() {} }`)
+		outerIDs := identifiers(sfOuter.AsNode(), "arguments")
+		if len(outerIDs) != 2 {
+			t.Fatalf("expected 2 arguments identifiers, got %d", len(outerIDs))
+		}
+		outerSym := outerIDs[0].Parent.Symbol()
+		if got := refsOuter.ResolveInFile(outerIDs[1]); got != outerSym {
+			t.Fatalf("ResolveInFile(computed key arguments) = %v, want outer %v", got, outerSym)
+		}
+
+		sfInnerFn, refsInnerFn := newBoundRefStore(t, "/computed-key-args-inner-fn.ts", core.ScriptKindTS, `const obj = { [(function() { return arguments[0]; })()]() {} };`)
+		innerFnIDs := identifiers(sfInnerFn.AsNode(), "arguments")
+		if len(innerFnIDs) != 1 {
+			t.Fatalf("expected 1 arguments identifier, got %d", len(innerFnIDs))
+		}
+		if got := refsInnerFn.ResolveInFile(innerFnIDs[0]); got == nil {
+			t.Fatal("ResolveInFile(arguments inside inner function in computed key) = nil, want arguments symbol")
+		}
+	})
+}
+
+func TestRefStoreJSDocImportBeforeAuthoredImportResolvesToAuthoredSymbol(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		source string
+	}{
+		{
+			name:   "named import after JSDoc @import",
+			source: "/** @import { join } from 'node:path' */\nimport { join } from 'node:path';\njoin('a', 'b');",
+		},
+		{
+			name:   "default import after JSDoc @import",
+			source: "/** @import { join } from 'node:path' */\nimport join from 'node:path';\njoin('a', 'b');",
+		},
+		{
+			name:   "namespace import after JSDoc @import",
+			source: "/** @import { join } from 'node:path' */\nimport * as join from 'node:path';\njoin('a', 'b');",
+		},
+		{
+			name:   "aliased import after JSDoc @import",
+			source: "/** @import { join } from 'node:path' */\nimport { resolve as join } from 'node:path';\njoin('a', 'b');",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sf, refs := newBoundRefStore(t, "/jsdoc-import-collision.js", core.ScriptKindJS, tc.source)
+			ids := identifiers(sf.AsNode(), "join")
+			if len(ids) != 3 {
+				t.Fatalf("expected 3 join identifiers (JSDoc @import, authored import, call), got %d", len(ids))
+			}
+			jsdocSym := ids[0].Parent.Symbol()
+			authoredDecl := ids[1].Parent
+			authoredSym := authoredDecl.Symbol()
+			use := ids[2]
+			if authoredSym == nil {
+				t.Fatal("authored import declaration has nil symbol")
+			}
+			if authoredSym == jsdocSym {
+				t.Fatal("expected binder to create a distinct symbol for the colliding authored import")
+			}
+			if got := refs.ResolveInFile(use); got != authoredSym {
+				t.Fatalf("ResolveInFile(join) = %v, want authored import symbol %v", got, authoredSym)
+			}
+			if got := refs.References(authoredSym); !slices.Equal(got, []*ast.Node{use}) {
+				t.Fatalf("References(authoredSym) = %v, want [%v]", got, use)
+			}
+		})
+	}
+}
