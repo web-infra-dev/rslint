@@ -318,6 +318,7 @@ type normalizedSelector struct {
 	selector           selectorKind
 	modifiers          modifierKind
 	types              typeModifierKind
+	hasTypes           bool
 	filter             *matchRegex
 	format             []predefinedFormat // nil means "no format check" (format: null)
 	formatNull         bool
@@ -713,7 +714,9 @@ func parseOneSelector(optMap map[string]interface{}) []normalizedSelector {
 
 	// Parse types
 	var types typeModifierKind
+	hasTypes := false
 	if typesVal, ok := optMap["types"].([]interface{}); ok {
+		hasTypes = true
 		for _, t := range typesVal {
 			if str, ok := t.(string); ok {
 				if tk, ok := parseTypeModifier(str); ok {
@@ -768,14 +771,17 @@ func parseOneSelector(optMap map[string]interface{}) []normalizedSelector {
 	for _, sk := range selectorKinds {
 		// Only apply types filter to selectors that support it
 		selectorTypes := types
+		selectorHasTypes := hasTypes
 		if !selectorSupportsTypes(sk) {
 			selectorTypes = 0
+			selectorHasTypes = false
 		}
 		weight := calculateWeight(mods, selectorTypes, filter)
 		result = append(result, normalizedSelector{
 			selector:           sk,
 			modifiers:          mods,
 			types:              selectorTypes,
+			hasTypes:           selectorHasTypes,
 			filter:             filter,
 			format:             formats,
 			formatNull:         formatNull,
@@ -1190,86 +1196,149 @@ func isCorrectType(ch *checker.Checker, node *ast.Node, types typeModifierKind) 
 }
 
 func checkTypeMatch(ch *checker.Checker, t *checker.Type, types typeModifierKind) bool {
-	if types&typeModBoolean != 0 {
-		if isBooleanLikeType(t) {
-			return true
-		}
+	t = nonNullableType(ch, t)
+	if t == nil {
+		return false
 	}
-	if types&typeModString != 0 {
-		if isStringLikeType(t) {
-			return true
-		}
-	}
-	if types&typeModNumber != 0 {
-		if isNumberLikeType(t) {
+
+	if types&primitiveTypeModMask != 0 {
+		if types&resolvePrimitiveTypeModifier(ch, t) != 0 {
 			return true
 		}
 	}
 	if types&typeModFunction != 0 {
-		if isFunctionLikeType(ch, t) {
+		if isFunctionType(ch, t) {
 			return true
 		}
 	}
 	if types&typeModArray != 0 {
-		if isArrayLikeType(ch, t) {
+		if isArrayType(ch, t) {
 			return true
 		}
 	}
 	return false
 }
 
-func isBooleanLikeType(t *checker.Type) bool {
-	if utils.IsTypeFlagSet(t, checker.TypeFlagsBooleanLike|checker.TypeFlagsNull|checker.TypeFlagsUndefined) {
-		return true
-	}
-	if utils.IsUnionType(t) {
-		for _, part := range utils.UnionTypeParts(t) {
-			if !utils.IsTypeFlagSet(part, checker.TypeFlagsBooleanLike|checker.TypeFlagsNull|checker.TypeFlagsUndefined) {
-				return false
+const primitiveTypeModMask = typeModBoolean | typeModString | typeModNumber
+
+const primitiveTypeCandidateFlags = checker.TypeFlagsBooleanLike |
+	checker.TypeFlagsString |
+	checker.TypeFlagsStringLiteral |
+	checker.TypeFlagsTemplateLiteral |
+	checker.TypeFlagsStringMapping |
+	checker.TypeFlagsNumber |
+	checker.TypeFlagsNumberLiteral |
+	checker.TypeFlagsSubstitution |
+	checker.TypeFlagsUnion
+
+const definitelyNonNullableStrictFlags = checker.TypeFlagsString |
+	checker.TypeFlagsStringLiteral |
+	checker.TypeFlagsNumber |
+	checker.TypeFlagsNumberLiteral |
+	checker.TypeFlagsBigInt |
+	checker.TypeFlagsBigIntLiteral |
+	checker.TypeFlagsBoolean |
+	checker.TypeFlagsBooleanLiteral |
+	checker.TypeFlagsESSymbol |
+	checker.TypeFlagsUniqueESSymbol |
+	checker.TypeFlagsEnum |
+	checker.TypeFlagsEnumLiteral |
+	checker.TypeFlagsObject |
+	checker.TypeFlagsNonPrimitive
+
+// nonNullableType returns ch.GetNonNullableType(t), skipping the checker's
+// TypeFacts walk (which resolves object members to test empty/function facts)
+// when t or all union constituents are provably non-nullable.
+func nonNullableType(ch *checker.Checker, t *checker.Type) *checker.Type {
+	flags := checker.Type_flags(t)
+	if flags&checker.TypeFlagsUnion != 0 {
+		if flags&checker.TypeFlagsBoolean != 0 {
+			return t
+		}
+		for _, part := range t.Types() {
+			if checker.Type_flags(part)&definitelyNonNullableStrictFlags == 0 {
+				return ch.GetNonNullableType(t)
 			}
 		}
-		return true
+		return t
 	}
-	return false
+	if flags&definitelyNonNullableStrictFlags != 0 {
+		return t
+	}
+	return ch.GetNonNullableType(t)
 }
 
-func isStringLikeType(t *checker.Type) bool {
-	if utils.IsTypeFlagSet(t, checker.TypeFlagsStringLike|checker.TypeFlagsNull|checker.TypeFlagsUndefined) {
-		return true
+// resolvePrimitiveTypeModifier maps a non-nullable type to the primitive
+// typeModifierKind (boolean, string, or number) matching upstream's:
+//
+//	checker.typeToString(checker.getWidenedType(checker.getBaseTypeOfLiteralType(type)))
+//
+// In TypeScript's type printer, a type formats as "boolean", "string", or
+// "number" iff after reduction it carries the corresponding intrinsic flag
+// (and no alias for boolean, which getBaseTypeOfLiteralType strips), except
+// for non-NoInfer substitution types which unwrap to their base type during
+// printing. Checking the flags directly matches upstream semantics while
+// avoiding TypeToString allocations on non-primitives.
+func resolvePrimitiveTypeModifier(ch *checker.Checker, t *checker.Type) typeModifierKind {
+	flags := checker.Type_flags(t)
+	if flags&checker.TypeFlagsEnumLike != 0 || flags&primitiveTypeCandidateFlags == 0 {
+		return 0
 	}
-	if utils.IsUnionType(t) {
-		for _, part := range utils.UnionTypeParts(t) {
-			if !utils.IsTypeFlagSet(part, checker.TypeFlagsStringLike|checker.TypeFlagsNull|checker.TypeFlagsUndefined) {
-				return false
-			}
+	if flags&checker.TypeFlagsBoolean != 0 {
+		return typeModBoolean
+	}
+	if flags&checker.TypeFlagsUnion == 0 {
+		switch {
+		case flags&checker.TypeFlagsSubstitution != 0:
+			return primitiveModifierFromTypeString(ch, ch.GetWidenedType(ch.GetBaseTypeOfLiteralType(t)))
+		case flags&checker.TypeFlagsStringLike != 0:
+			return typeModString
+		case flags&(checker.TypeFlagsNumber|checker.TypeFlagsNumberLiteral) != 0:
+			return typeModNumber
+		case flags&checker.TypeFlagsBooleanLiteral != 0:
+			return typeModBoolean
 		}
-		return true
+		return 0
 	}
-	return false
+
+	widened := ch.GetReducedType(ch.GetWidenedType(ch.GetBaseTypeOfLiteralType(t)))
+	if widened == nil {
+		return 0
+	}
+	switch wFlags := checker.Type_flags(widened); {
+	case wFlags&checker.TypeFlagsSubstitution != 0:
+		return primitiveModifierFromTypeString(ch, widened)
+	case wFlags&checker.TypeFlagsBoolean != 0:
+		return typeModBoolean
+	case wFlags&checker.TypeFlagsString != 0:
+		return typeModString
+	case wFlags&checker.TypeFlagsNumber != 0:
+		return typeModNumber
+	default:
+		return 0
+	}
 }
 
-func isNumberLikeType(t *checker.Type) bool {
-	if utils.IsTypeFlagSet(t, checker.TypeFlagsNumberLike|checker.TypeFlagsNull|checker.TypeFlagsUndefined) {
-		return true
+func primitiveModifierFromTypeString(ch *checker.Checker, t *checker.Type) typeModifierKind {
+	if t == nil {
+		return 0
 	}
-	if utils.IsUnionType(t) {
-		for _, part := range utils.UnionTypeParts(t) {
-			if !utils.IsTypeFlagSet(part, checker.TypeFlagsNumberLike|checker.TypeFlagsNull|checker.TypeFlagsUndefined) {
-				return false
-			}
-		}
-		return true
+	switch ch.TypeToString(t) {
+	case "boolean":
+		return typeModBoolean
+	case "string":
+		return typeModString
+	case "number":
+		return typeModNumber
+	default:
+		return 0
 	}
-	return false
 }
 
-func isFunctionLikeType(ch *checker.Checker, t *checker.Type) bool {
-	if utils.IsTypeFlagSet(t, checker.TypeFlagsNull|checker.TypeFlagsUndefined) {
-		return true
-	}
+func isFunctionType(ch *checker.Checker, t *checker.Type) bool {
 	if utils.IsUnionType(t) {
-		for _, part := range utils.UnionTypeParts(t) {
-			if !isFunctionLikeType(ch, part) {
+		for _, part := range t.Types() {
+			if len(utils.GetCallSignatures(ch, part)) == 0 {
 				return false
 			}
 		}
@@ -1278,19 +1347,16 @@ func isFunctionLikeType(ch *checker.Checker, t *checker.Type) bool {
 	return len(utils.GetCallSignatures(ch, t)) > 0
 }
 
-func isArrayLikeType(ch *checker.Checker, t *checker.Type) bool {
-	if utils.IsTypeFlagSet(t, checker.TypeFlagsNull|checker.TypeFlagsUndefined) {
-		return true
-	}
+func isArrayType(ch *checker.Checker, t *checker.Type) bool {
 	if utils.IsUnionType(t) {
-		for _, part := range utils.UnionTypeParts(t) {
-			if !isArrayLikeType(ch, part) {
+		for _, part := range t.Types() {
+			if !checker.Checker_isArrayOrTupleType(ch, part) {
 				return false
 			}
 		}
 		return true
 	}
-	return checker.Checker_isArrayType(ch, t) || checker.Checker_isArrayOrTupleType(ch, t)
+	return checker.Checker_isArrayOrTupleType(ch, t)
 }
 
 // ---- Modifier detection helpers ----
@@ -2396,8 +2462,8 @@ func validateIdentifier(
 		}
 
 		// Check type match
-		if sel.types != 0 {
-			if !isCorrectType(ctx.TypeChecker, id.node, sel.types) {
+		if sel.hasTypes && selectorSupportsTypes(id.selector) {
+			if sel.types == 0 || !isCorrectType(ctx.TypeChecker, id.node, sel.types) {
 				continue
 			}
 		}
