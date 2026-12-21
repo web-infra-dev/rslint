@@ -36,8 +36,10 @@ var RequireSpreadParenthesesRule = rule.Rule{
 }
 
 const (
-	asyncStmtPrefix = "async () => {\n"
-	asyncStmtSuffix = "\n}"
+	asyncStmtPrefix     = "async () => {\n"
+	asyncStmtSuffix     = "\n}"
+	asyncExprStmtPrefix = "async () => {\nreturn (\n"
+	asyncExprStmtSuffix = "\n)\n}"
 )
 
 func runRule(ctx rule.RuleContext, parseSourceFile sourceFileParser) rule.RuleListeners {
@@ -102,12 +104,13 @@ func reparseGoal(ctx rule.RuleContext) (forceModule bool, ok bool) {
 	if !utils.SourceFileMayHaveIdentifier(sf, "await") {
 		return false, false
 	}
-	// Skip reparse when `await` only appeared in comments/strings/templates
-	// or inside async functions: tsgo's top-level await reparser only triggers
-	// on `Identifier("await")` tokens (module mode) and stamps
-	// `NodeFlagsAwaitContext` onto reparsed top-level statements (forced mode).
+	// Skip reparse when `await` only appeared in comments/strings/templates,
+	// property names (`opts.await`), or non-top-level scopes: tsgo's top-level
+	// await reparser only triggers on `Identifier("await")` tokens in outer
+	// await context (module mode) and stamps `NodeFlagsAwaitContext` onto
+	// reparsed top-level statements (forced mode).
 	if wantModule {
-		if !hasAwaitIdentifierInNode(sf.AsNode()) {
+		if !hasTopLevelAwaitIdentifier(sf.AsNode()) {
 			return false, false
 		}
 	} else if !hasTopLevelAwaitContextStatement(sf) {
@@ -123,21 +126,72 @@ func isForcedOrJSXModuleIndicator(sf *ast.SourceFile) bool {
 		ast.IsJsxFragment(indicator)
 }
 
-func hasAwaitIdentifierInNode(root *ast.Node) bool {
-	found := false
+// Walks every node within root that evaluates in the enclosing top-level module
+// Await context (skipping function/method/arrow bodies, parameter names/defaults,
+// class field initializers, static blocks, enums, namespaces, ambient/type-only
+// constructs, and JSDoc). Decorators on classes, members, and parameters, as
+// well as computed property/method/accessor names, stay in the enclosing Await
+// context (matching tsgo's parser).
+func visitTopLevelAwaitContext(root *ast.Node, fn func(*ast.Node) bool) bool {
 	var visit func(*ast.Node) bool
 	visit = func(node *ast.Node) bool {
-		if utils.IsJSDocSyntaxNode(node) {
+		if utils.IsJSDocSyntaxNode(node) || ast.HasSyntacticModifier(node, ast.ModifierFlagsAmbient) {
 			return false
 		}
-		if node.Kind == ast.KindIdentifier && node.Text() == "await" {
-			found = true
+		if fn(node) {
 			return true
+		}
+		switch {
+		case node.Kind == ast.KindPropertyDeclaration:
+			return visitDecoratorsAndComputedName(node, visit)
+		case ast.IsFunctionLikeOrClassStaticBlockDeclaration(node):
+			return visitFunctionOuterAwaitChildren(node, visit)
+		case node.Kind == ast.KindEnumDeclaration,
+			node.Kind == ast.KindModuleDeclaration,
+			node.Kind == ast.KindInterfaceDeclaration,
+			node.Kind == ast.KindTypeAliasDeclaration,
+			node.Kind == ast.KindPropertySignature,
+			ast.IsTypeNode(node):
+			return false
 		}
 		return node.ForEachChild(visit)
 	}
-	root.ForEachChild(visit)
-	return found
+	return visit(root)
+}
+
+func isNonAwaitIdentifierPosition(node *ast.Node) bool {
+	parent := node.Parent
+	if parent == nil {
+		return false
+	}
+	switch parent.Kind {
+	case ast.KindPropertyAccessExpression,
+		ast.KindPropertyAssignment,
+		ast.KindPropertyDeclaration,
+		ast.KindMethodDeclaration,
+		ast.KindGetAccessor,
+		ast.KindSetAccessor,
+		ast.KindPropertySignature,
+		ast.KindMethodSignature,
+		ast.KindEnumMember,
+		ast.KindJsxAttribute:
+		return parent.Name() == node
+	case ast.KindBindingElement, ast.KindImportSpecifier:
+		return parent.PropertyName() == node
+	case ast.KindExportSpecifier:
+		return parent.Name() == node
+	case ast.KindQualifiedName:
+		return parent.AsQualifiedName().Right == node
+	}
+	return false
+}
+
+func hasTopLevelAwaitIdentifier(root *ast.Node) bool {
+	return visitTopLevelAwaitContext(root, func(node *ast.Node) bool {
+		return node.Kind == ast.KindIdentifier &&
+			node.Text() == "await" &&
+			!isNonAwaitIdentifierPosition(node)
+	})
 }
 
 func hasTopLevelAwaitContextStatement(sf *ast.SourceFile) bool {
@@ -168,37 +222,11 @@ func hasPendingComputedKeyAwait(stmt *ast.Node) bool {
 	if stmt.Flags&ast.NodeFlagsAwaitContext != 0 {
 		return false
 	}
-	found := false
-	var visit func(*ast.Node) bool
-	visit = func(node *ast.Node) bool {
-		if utils.IsJSDocSyntaxNode(node) || ast.HasSyntacticModifier(node, ast.ModifierFlagsAmbient) {
-			return false
-		}
-		switch {
-		case node.Kind == ast.KindComputedPropertyName:
-			if node.Flags&ast.NodeFlagsAwaitContext == 0 && hasAwaitIdentifierInNode(node) {
-				found = true
-				return true
-			}
-			return false
-		case node.Kind == ast.KindPropertyDeclaration,
-			ast.IsFunctionLikeOrClassStaticBlockDeclaration(node):
-			// Only decorators and computed property/method/accessor names
-			// evaluate in the enclosing Await context; field initializers,
-			// parameters, function bodies, and static blocks do not.
-			return visitDecoratorsAndComputedName(node, visit)
-		case node.Kind == ast.KindEnumDeclaration,
-			node.Kind == ast.KindModuleDeclaration,
-			node.Kind == ast.KindInterfaceDeclaration,
-			node.Kind == ast.KindTypeAliasDeclaration,
-			node.Kind == ast.KindPropertySignature,
-			ast.IsTypeNode(node):
-			return false
-		}
-		return node.ForEachChild(visit)
-	}
-	visit(stmt)
-	return found
+	return visitTopLevelAwaitContext(stmt, func(node *ast.Node) bool {
+		return node.Kind == ast.KindComputedPropertyName &&
+			node.Flags&ast.NodeFlagsAwaitContext == 0 &&
+			hasTopLevelAwaitIdentifier(node)
+	})
 }
 
 func visitDecoratorsAndComputedName(node *ast.Node, visit func(*ast.Node) bool) bool {
@@ -211,6 +239,25 @@ func visitDecoratorsAndComputedName(node *ast.Node, visit func(*ast.Node) bool) 
 	}
 	if name := node.Name(); name != nil && name.Kind == ast.KindComputedPropertyName {
 		return visit(name)
+	}
+	return false
+}
+
+func visitFunctionOuterAwaitChildren(node *ast.Node, visit func(*ast.Node) bool) bool {
+	if visitDecoratorsAndComputedName(node, visit) {
+		return true
+	}
+	// Parameter decorators evaluate in the outer Await context while parameter
+	// names, types, initializers, and the body use the function's own context
+	// (matching tsgo's parseParameterEx).
+	for _, param := range node.Parameters() {
+		if mods := param.Modifiers(); mods != nil {
+			for _, mod := range mods.Nodes {
+				if mod.Kind == ast.KindDecorator && visit(mod) {
+					return true
+				}
+			}
+		}
 	}
 	return false
 }
@@ -333,8 +380,13 @@ func parseWrappedModuleStatements(
 		return wrappedStatementAST{}, 0, false
 	}
 
-	sliceText := maskLeadingExportModifier(first, sf, text[stmtStart:stmtEnd], stmtStart)
-	wrappedText := asyncStmtPrefix + sliceText + asyncStmtSuffix
+	wrapAsExpr := len(stmts) == 1 && hasDefaultExportModifier(first)
+	sliceText := maskTopLevelExportModifiers(first, sf, text[stmtStart:stmtEnd], stmtStart, wrapAsExpr)
+	prefix, suffix := asyncStmtPrefix, asyncStmtSuffix
+	if wrapAsExpr {
+		prefix, suffix = asyncExprStmtPrefix, asyncExprStmtSuffix
+	}
+	wrappedText := prefix + sliceText + suffix
 	wrappedFile := parseSourceFile(ast.SourceFileParseOptions{
 		FileName: sf.FileName(),
 		PathKey:  sf.PathKey(),
@@ -354,21 +406,47 @@ func parseWrappedModuleStatements(
 		return wrappedStatementAST{}, 0, false
 	}
 	ast.SetParentInChildren(wrappedFile.AsNode())
-	return wrappedStatementAST{file: wrappedFile, block: arrow.Body()}, stmtStart - len(asyncStmtPrefix), true
+	return wrappedStatementAST{file: wrappedFile, block: arrow.Body()}, stmtStart - len(prefix), true
 }
 
-// Replaces top-level `export` (and `default` on named declarations) with
-// equal-length spaces so the statement parses inside `async () => { ... }`
-// while preserving exact byte offsets for every remaining token.
-func maskLeadingExportModifier(stmt *ast.Node, sf *ast.SourceFile, sliceText string, stmtStart int) string {
+func hasDefaultExportModifier(stmt *ast.Node) bool {
+	mods := stmt.Modifiers()
+	if mods == nil {
+		return false
+	}
+	hasExport := false
+	hasDefault := false
+	for _, mod := range mods.Nodes {
+		switch mod.Kind {
+		case ast.KindExportKeyword:
+			hasExport = true
+		case ast.KindDefaultKeyword:
+			hasDefault = true
+		}
+	}
+	return hasExport && hasDefault
+}
+
+// Replaces top-level `export` (and `default` / `abstract` when wrapping a
+// default-exported declaration as an expression) with equal-length spaces so
+// the statement parses inside `async () => { ... }` while preserving exact byte
+// offsets for every remaining token.
+func maskTopLevelExportModifiers(
+	stmt *ast.Node,
+	sf *ast.SourceFile,
+	sliceText string,
+	stmtStart int,
+	wrapAsExpr bool,
+) string {
 	mods := stmt.Modifiers()
 	if mods == nil {
 		return sliceText
 	}
 	var buf []byte
 	for _, mod := range mods.Nodes {
-		if mod.Kind != ast.KindExportKeyword &&
-			(mod.Kind != ast.KindDefaultKeyword || stmt.Name() == nil) {
+		shouldMask := mod.Kind == ast.KindExportKeyword ||
+			(wrapAsExpr && (mod.Kind == ast.KindDefaultKeyword || mod.Kind == ast.KindAbstractKeyword))
+		if !shouldMask {
 			continue
 		}
 		modStart := scanner.GetTokenPosOfNode(mod, sf, false) - stmtStart

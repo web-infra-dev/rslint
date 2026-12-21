@@ -229,6 +229,22 @@ func TestRequireSpreadParenthesesReparseCount(t *testing.T) {
 			wantParseCount: 0,
 		},
 		{
+			name:           "module with await only as property name performs zero rule reparses",
+			fileName:       "sample.js",
+			prefix:         "const opts = { await: \"ready\" };\nconst label = opts.await;\n",
+			wantFixedPref:  "const opts = { await: \"ready\" };\nconst label = opts.await;\n",
+			wantDiags:      spreadCount,
+			wantParseCount: 0,
+		},
+		{
+			name:           "ts decorated anonymous default export using property await performs zero rule reparses",
+			fileName:       "sample.ts",
+			prefix:         "const opts = { await: \"ready\" };\nexport default @tag({ [opts.await]: 1 }) class {}\n",
+			wantFixedPref:  "const opts = { await: \"ready\" };\nexport default @tag({ [opts.await]: 1 }) class {}\n",
+			wantDiags:      spreadCount,
+			wantParseCount: 0,
+		},
+		{
 			name:           "module with await only inside async function performs zero rule reparses",
 			fileName:       "sample.js",
 			prefix:         "async function init() { await ready(); }\n",

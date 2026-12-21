@@ -96,6 +96,18 @@ func TestRequireSpreadParenthesesExtras(t *testing.T) {
 				FileName:        "sample.mjs",
 				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
 			},
+			// Top-level `await /regex/` inside method, constructor, and setter parameter
+			// decorators in ES modules: regexes resembling spreads must not be rewritten.
+			{
+				Code:            "class C {\n  run(@tag({ [String(await /id(...foo|bar)/g.test(\"id" + "bar\"))]: 1 }) n: number) {}\n}\nexport {};",
+				FileName:        "example.ts",
+				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+			},
+			{
+				Code:            "class C {\n  constructor(@tag({ [String(await /id(...foo|bar)/g.test(\"id" + "bar\"))]: 1 }) n: number) {}\n  set value(@tag({ [String(await /id(...foo|bar)/g.test(\"id" + "bar\"))]: 1 }) v: number) {}\n}\nexport {};",
+				FileName:        "example.ts",
+				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+			},
 			// Invalid ESM syntax using bare/divided `await` produces no diagnostics or bogus edits in module mode.
 			{
 				Code:            "const obj = { ...await };",
@@ -412,6 +424,81 @@ func TestRequireSpreadParenthesesExtras(t *testing.T) {
 				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
 				Output:          []string{`@dec({ [String(...(await /a,b/g.exec("a,b")))]: 1 }) export class C {}`},
 				Errors:          []rule_tester.InvalidTestCaseError{spreadParenError(1, 19, 1, 43)},
+			},
+			// Real spread inside method/constructor/setter parameter decorators wraps the full `await /regex/`.
+			{
+				Code:            "class C {\n  run(@tag({ [key(...await /a,b/g.exec(\"a,b\")!)]: 1 }) n: number) {}\n}\nexport {};",
+				FileName:        "example.ts",
+				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+				Output:          []string{"class C {\n  run(@tag({ [key(...(await /a,b/g.exec(\"a,b\")!))]: 1 }) n: number) {}\n}\nexport {};"},
+				Errors:          []rule_tester.InvalidTestCaseError{spreadParenError(2, 22, 2, 47)},
+			},
+			{
+				Code:            "class C {\n  constructor(@tag({ [key(...await /a,b/g.exec(\"a,b\")!)]: 1 }) n: number) {}\n  set value(@tag({ [key(...await /a,b/g.exec(\"a,b\")!)]: 1 }) v: number) {}\n}\nexport {};",
+				FileName:        "example.ts",
+				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+				Output:          []string{"class C {\n  constructor(@tag({ [key(...(await /a,b/g.exec(\"a,b\")!))]: 1 }) n: number) {}\n  set value(@tag({ [key(...(await /a,b/g.exec(\"a,b\")!))]: 1 }) v: number) {}\n}\nexport {};"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					spreadParenError(2, 30, 2, 55),
+					spreadParenError(3, 28, 3, 53),
+				},
+			},
+			// Parameter initializers (unlike parameter decorators) are NOT in outer Await context.
+			{
+				Code:            "class C {\n  run(x = { [String(...await / 2 && [1], 4 / -2)]: 1 }) {}\n}\nexport {};",
+				FileName:        "example.ts",
+				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+				Output:          []string{"class C {\n  run(x = { [String(...(await / 2 && [1]), 4 / -2)]: 1 }) {}\n}\nexport {};"},
+				Errors:          []rule_tester.InvalidTestCaseError{spreadParenError(2, 24, 2, 40)},
+			},
+			// Decorated anonymous and named default-exported classes preserve diagnostics both
+			// when using property `.await` (no reparse) and real top-level `await` (expression wrap).
+			{
+				Code:            "const opts = { await: \"ready\" };\nexport default @tag({ [opts.await]: 1 }) class {\n  run(items?: string[]) { return [...items || []]; }\n}",
+				FileName:        "example.ts",
+				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+				Output:          []string{"const opts = { await: \"ready\" };\nexport default @tag({ [opts.await]: 1 }) class {\n  run(items?: string[]) { return [...(items || [])]; }\n}"},
+				Errors:          []rule_tester.InvalidTestCaseError{spreadParenError(3, 38, 3, 49)},
+			},
+			{
+				Code:            "export default @tag({ [String(...await /a,b/g.exec(\"a,b\")!)]: 1 }) class {\n  run(items?: string[]) { return [...items || []]; }\n}",
+				FileName:        "example.ts",
+				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+				Output:          []string{"export default @tag({ [String(...(await /a,b/g.exec(\"a,b\")!))]: 1 }) class {\n  run(items?: string[]) { return [...(items || [])]; }\n}"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					spreadParenError(1, 34, 1, 59),
+					spreadParenError(2, 38, 2, 49),
+				},
+			},
+			{
+				Code:            "@tag({ [String(...await /a,b/g.exec(\"a,b\")!)]: 1 }) export default class {\n  run(items?: string[]) { return [...items || []]; }\n}",
+				FileName:        "example.ts",
+				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+				Output:          []string{"@tag({ [String(...(await /a,b/g.exec(\"a,b\")!))]: 1 }) export default class {\n  run(items?: string[]) { return [...(items || [])]; }\n}"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					spreadParenError(1, 19, 1, 44),
+					spreadParenError(2, 38, 2, 49),
+				},
+			},
+			{
+				Code:            "export default @tag({ [String(...await /a,b/g.exec(\"a,b\")!)]: 1 }) class Named {\n  run(items?: string[]) { return [...items || []]; }\n}",
+				FileName:        "example.ts",
+				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+				Output:          []string{"export default @tag({ [String(...(await /a,b/g.exec(\"a,b\")!))]: 1 }) class Named {\n  run(items?: string[]) { return [...(items || [])]; }\n}"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					spreadParenError(1, 34, 1, 59),
+					spreadParenError(2, 38, 2, 49),
+				},
+			},
+			{
+				Code:            "export default @tag({ [String(...await /a,b/g.exec(\"a,b\")!)]: 1 }) abstract class {\n  run(items?: string[]) { return [...items || []]; }\n}",
+				FileName:        "example.ts",
+				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+				Output:          []string{"export default @tag({ [String(...(await /a,b/g.exec(\"a,b\")!))]: 1 }) abstract class {\n  run(items?: string[]) { return [...(items || [])]; }\n}"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					spreadParenError(1, 34, 1, 59),
+					spreadParenError(2, 38, 2, 49),
+				},
 			},
 			// Computed key inside a spread argument whose regex crosses `}`: reports exact ESM range
 			// without inserting `)` inside the regex literal.
