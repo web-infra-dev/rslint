@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/binder"
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/web-infra-dev/rslint/internal/program"
@@ -28,7 +29,8 @@ var NoUselessBackreferenceRule = rule.Rule{
 			return nil
 		}
 
-		mayUseRegExp := sourceMayUseRegExp(ctx)
+		hasTypedProgram := ctx.TypeChecker != nil && program.FromContext(&ctx) != nil
+		mayUseRegExp := hasTypedProgram || sourceMayUseUntypedRegExp(ctx)
 		var cache *regExpConstructorCache
 		listeners := rule.RuleListeners{
 			ast.KindRegularExpressionLiteral: func(node *ast.Node) {
@@ -50,6 +52,11 @@ var NoUselessBackreferenceRule = rule.Rule{
 			return listeners
 		}
 		cache = &regExpConstructorCache{}
+		if !hasTypedProgram {
+			// sourceMayUseUntypedRegExp already confirmed "RegExp" may appear in this file.
+			cache.hasRegExpNameChecked = true
+			cache.hasRegExpNameValue = true
+		}
 
 		listeners[ast.KindCallExpression] = func(node *ast.Node) {
 			call := node.AsCallExpression()
@@ -63,26 +70,23 @@ var NoUselessBackreferenceRule = rule.Rule{
 	},
 }
 
-func sourceMayUseRegExp(ctx rule.RuleContext) bool {
-	// With type information, an alias can arrive through an import or ambient
-	// declaration without any RegExp-related identifier in this source file.
-	// Keep the broad listeners in that case so those aliases remain observable.
-	if ctx.TypeChecker != nil && program.FromContext(&ctx) != nil {
-		return true
-	}
-
+func sourceMayUseUntypedRegExp(ctx rule.RuleContext) bool {
 	// Without type information only the syntactically recognized global
-	// constructor forms can match, so files lacking all declared roots can
-	// safely avoid broad call/new listeners.
-	var names [5]string
-	n := 0
+	// constructor forms can match. Every such form (direct `RegExp(...)`,
+	// `<root>.RegExp(...)`, or a destructured/aliased `RegExp` binding)
+	// requires both at least one declared global root and the name `"RegExp"`
+	// somewhere in the source file.
+	anyDeclared := false
 	for _, name := range [...]string{"RegExp", "globalThis", "window", "self", "global"} {
 		if ctx.Globals.Access(name).IsDeclared() {
-			names[n] = name
-			n++
+			anyDeclared = true
+			break
 		}
 	}
-	return utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, names[:n]...)
+	if !anyDeclared {
+		return false
+	}
+	return utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "RegExp")
 }
 
 func handleRegExpConstructor(
@@ -110,20 +114,31 @@ func handleRegExpConstructor(
 		pattern, flags = utils.ExtractRegexPatternAndFlags(patternNode.Text())
 		known = true
 	}
+	if known && !mayContainBackreference(pattern) {
+		return
+	}
+	if !known && !mayEvaluateToRegexPattern(patternNode) {
+		return
+	}
+	if callee.Kind == ast.KindIdentifier &&
+		!cache.hasRegExpName(ctx) &&
+		isDefinitelyNonRegExpLocalCallee(ctx, callee, cache) {
+		return
+	}
 	deferred := false
 	if !known {
-		if !mayEvaluateToRegexPattern(patternNode) {
+		if !mayPatternEvalToBackreference(ctx, patternNode, cache, 0) {
 			return
 		}
 		pattern, known, deferred = cache.evaluator(ctx).TryEvalAtRead(patternNode)
 		if !known && !deferred {
 			return
 		}
-	}
-	// Resolve the callee only for possible backreferences. Defer a file-wide
-	// mutation scan until we know the call constructs a regular expression.
-	if known && !mayContainBackreference(pattern) {
-		return
+		// Resolve the callee only for possible backreferences. Defer a file-wide
+		// mutation scan until we know the call constructs a regular expression.
+		if known && !mayContainBackreference(pattern) {
+			return
+		}
 	}
 	if !isBuiltinRegExpCallee(ctx, callee, cache) {
 		return
@@ -141,8 +156,12 @@ func handleRegExpConstructor(
 		if flagsNode != nil {
 			if v, ok := literalStringValue(flagsNode); ok {
 				flags = v
-			} else if v, ok := cache.evaluator(ctx).EvalAtRead(flagsNode); ok {
-				flags = v
+			} else if mayEvaluateToRegexPattern(flagsNode) && mayNodeEvalToAnyStaticValue(ctx, flagsNode, cache, 0) {
+				if v, ok := cache.evaluator(ctx).EvalAtRead(flagsNode); ok {
+					flags = v
+				} else {
+					flags = ""
+				}
 			} else {
 				flags = ""
 			}
@@ -240,6 +259,17 @@ type regExpConstructorCache struct {
 	globalRoots map[string]bool
 
 	arguments *staticeval.StaticStringEvaluator
+
+	hasRegExpNameChecked  bool
+	hasRegExpNameValue    bool
+	useBinderRefsChecked  bool
+	useBinderRefsValue    bool
+	typeChecker           *checker.Checker
+	nameResolver          binder.NameResolver
+	aliasHasValue         map[*ast.Symbol]bool
+	exportedLocalsChecked bool
+	exportedLocals        map[string]bool
+	hasOpaqueExportAssign bool
 }
 
 func (cache *regExpConstructorCache) evaluator(ctx rule.RuleContext) *staticeval.StaticStringEvaluator {
@@ -248,7 +278,9 @@ func (cache *regExpConstructorCache) evaluator(ctx rule.RuleContext) *staticeval
 			cache.arguments = rulectx.ForWithCallEscapes(ctx)
 		} else {
 			// Per-file lookup can pick an outer binding over a namespace
-			// member merged across scripts. Prefer the checker when available.
+			// member merged across scripts, and RefStore.IsGlobalNameReference
+			// treats type-only bindings (`type String = ...`) as shadowing
+			// runtime globals. Prefer the checker when available.
 			cache.arguments = staticeval.NewStaticStringEvaluatorWithCallEscapes(ctx.TypeChecker, ctx.SourceFile, nil)
 			cache.arguments.GlobalAccess = ctx.Globals.Access
 		}
@@ -285,6 +317,13 @@ func isBuiltinRegExpCallee(ctx rule.RuleContext, callee *ast.Node, cache *regExp
 		return false
 	}
 	if callee.Kind == ast.KindIdentifier {
+		if !cache.hasRegExpName(ctx) {
+			if isDefinitelyNonRegExpLocalCallee(ctx, callee, cache) {
+				return false
+			}
+			isConstructor, _ := classifyBuiltinRegExpConstructorType(ctx, callee, cache)
+			return isConstructor
+		}
 		name := callee.AsIdentifier().Text
 		if name == "RegExp" {
 			// A direct reference starts from the `RegExp` variable in ESLint's
@@ -334,6 +373,9 @@ func isBuiltinRegExpCallee(ctx rule.RuleContext, callee *ast.Node, cache *regExp
 			// An unrooted same-named local is an ordinary shadow.
 			return false
 		}
+		if isDefinitelyNonRegExpLocalCallee(ctx, callee, cache) {
+			return false
+		}
 
 		// A local/imported/ambient alias whose value is independent of the
 		// effective globals is an rslint TypeScript extension. Only the type
@@ -347,6 +389,9 @@ func isBuiltinRegExpCallee(ctx rule.RuleContext, callee *ast.Node, cache *regExp
 	// not remove that object's property; conversely, a host root such as
 	// `window` exists only when the effective globals declare it.
 	if ast.IsAccessExpression(callee) {
+		if !cache.hasRegExpName(ctx) {
+			return false
+		}
 		property, ok := utils.AccessExpressionStaticName(callee)
 		if !ok || property != "RegExp" {
 			return false
