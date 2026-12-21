@@ -367,3 +367,97 @@ func TestNamingConventionTypesStrictNullChecksOff(t *testing.T) {
 		},
 	})
 }
+
+// TestNamingConventionAutoAccessorTypesDifference locks in that `autoAccessor`
+// members enforce the `types` option (both via `autoAccessor` and via group
+// selectors such as `accessor`), matching upstream's docs and JSON Schema.
+// See "Differences from upstream" in naming_convention.md.
+func TestNamingConventionAutoAccessorTypesDifference(t *testing.T) {
+	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &NamingConventionRule, []rule_tester.ValidTestCase{
+		// Direct `autoAccessor` selector with `types: ["boolean"]`: non-boolean / null / undefined
+		// auto-accessors skip the boolean rule and fall through to camelCase.
+		{
+			Code: `
+				class AutoAccessorDirect {
+					accessor isReady: boolean = true;
+					accessor count: number = 1;
+					accessor empty = null;
+					accessor nothing = undefined;
+				}
+			`,
+			Options: []any{
+				map[string]any{"selector": "autoAccessor", "types": []any{"boolean"}, "format": []any{"PascalCase"}, "prefix": []any{"is"}},
+				map[string]any{"selector": "autoAccessor", "format": []any{"camelCase"}},
+			},
+		},
+		// Group `accessor` selector with `types: ["boolean"]`: both auto-accessors and classic
+		// getters consistently skip non-boolean / null / undefined members.
+		{
+			Code: `
+				class AccessorGroupValid {
+					accessor Ready: boolean = true;
+					accessor ready = undefined;
+					accessor empty = null;
+					accessor count: number = 1;
+					get value() { return undefined; }
+					get Active(): boolean { return true; }
+				}
+			`,
+			Options: []any{
+				map[string]any{"selector": "accessor", "types": []any{"boolean"}, "format": []any{"PascalCase"}},
+			},
+		},
+		// Explicit empty `types: []` matches no auto-accessors (nor classic accessors),
+		// whether configured via `autoAccessor` or `accessor`.
+		{
+			Code: `
+				class AccessorEmptyTypes {
+					accessor ready = true;
+					accessor nothing = undefined;
+					get value(): boolean { return true; }
+				}
+			`,
+			Options: []any{
+				map[string]any{"selector": "autoAccessor", "types": []any{}, "format": []any{"PascalCase"}},
+				map[string]any{"selector": "accessor", "types": []any{}, "format": []any{"PascalCase"}},
+			},
+		},
+	}, []rule_tester.InvalidTestCase{
+		// Direct `autoAccessor` selector enforces `types: ["boolean"]` on boolean auto-accessors.
+		{
+			Code: `
+				class AutoAccessorDirectInvalid {
+					accessor enabled: boolean = true;
+					accessor count: number = 1;
+					accessor nothing = undefined;
+				}
+			`,
+			Options: []any{
+				map[string]any{"selector": "autoAccessor", "types": []any{"boolean"}, "format": []any{"PascalCase"}, "prefix": []any{"is"}},
+				map[string]any{"selector": "autoAccessor", "format": []any{"camelCase"}},
+			},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "missingAffix", Line: 3, Column: 15},
+			},
+		},
+		// Group `accessor` selector enforces `types: ["boolean"]` on both auto-accessors and classic accessors.
+		{
+			Code: `
+				class AccessorGroupInvalid {
+					accessor enabled: boolean = true;
+					accessor ready = undefined;
+					accessor count: number = 1;
+					get active(): boolean { return true; }
+					get value() { return undefined; }
+				}
+			`,
+			Options: []any{
+				map[string]any{"selector": "accessor", "types": []any{"boolean"}, "format": []any{"PascalCase"}},
+			},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "doesNotMatchFormat", Line: 3, Column: 15},
+				{MessageId: "doesNotMatchFormat", Line: 6, Column: 10},
+			},
+		},
+	})
+}
