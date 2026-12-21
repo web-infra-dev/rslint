@@ -253,6 +253,32 @@ func TestNoDuplicateIfBranchesExtras(t *testing.T) {
 				"function f() {\n\tif (foo) {\n\t\treturn <Box<Array<number>> />;\n\t} else {\n\t\treturn <Box<Array<number> > />;\n\t}\n}",
 				makeError("2", 4, 9, 6, 3),
 			),
+			// TSX closing tags and fragments with comments immediately after `</` (documented difference from upstream)
+			// as well as with intervening whitespace.
+			tsxInvalid(
+				"if (ok) {\n\trender(<div></div>);\n} else {\n\trender(<div><//* note */div>);\n}",
+				makeError("1", 3, 8, 5, 2),
+			),
+			tsxInvalid(
+				"if (ok) {\n\trender(<div></div>);\n} else {\n\trender(<div></ /* note */div>);\n}",
+				makeError("1", 3, 8, 5, 2),
+			),
+			tsxInvalid(
+				"if (ok) {\n\trender(<div></div>);\n} else {\n\trender(<div></// note\ndiv>);\n}",
+				makeError("1", 3, 8, 6, 2),
+			),
+			tsxInvalid(
+				"if (ok) {\n\trender(<></>);\n} else {\n\trender(<><//* note */>);\n}",
+				makeError("1", 3, 8, 5, 2),
+			),
+			tsxInvalid(
+				"if (ok) {\n\trender(<></>);\n} else {\n\trender(<></ /* note */>);\n}",
+				makeError("1", 3, 8, 5, 2),
+			),
+			tsxInvalid(
+				"if (ok) {\n\trender(<></>);\n} else {\n\trender(<></// note\n>);\n}",
+				makeError("1", 3, 8, 6, 2),
+			),
 		},
 	)
 }

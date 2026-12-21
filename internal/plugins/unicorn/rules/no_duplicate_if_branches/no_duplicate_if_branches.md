@@ -53,6 +53,18 @@ if (value === 'a' || value === 'b') {
 
 This rule has no options.
 
+## Differences from upstream
+
+- **Comments immediately after `</` in TSX closing tags and fragments**: In `.tsx` files, Rslint ignores a block or line comment placed directly after `</` without intervening whitespace (such as `<div><//* note */div>` or `<><//* note */>`) and still reports duplicate branches, whereas `eslint-plugin-unicorn` v81.0.2 does not report them unless there is whitespace after `</` (such as `<div></ /* note */div>`):
+
+  ```tsx
+  if (ok) {
+    render(<div></div>);
+  } else {
+    render(<div><//* note */div>);
+  }
+  ```
+
 ## Original Documentation
 
 - [eslint-plugin-unicorn: no-duplicate-if-branches](https://github.com/sindresorhus/eslint-plugin-unicorn/blob/v81.0.2/docs/rules/no-duplicate-if-branches.md)
