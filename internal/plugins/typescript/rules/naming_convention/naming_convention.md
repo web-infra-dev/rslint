@@ -145,7 +145,7 @@ Limits the selector to only match identifiers with the specified modifiers. All 
 
 ### `types`
 
-Limits the selector to only match identifiers whose type matches. Only available for: `variable`, `parameter`, `classProperty`, `objectLiteralProperty`, `typeProperty`, `accessor`, `property`, `parameterProperty`.
+Limits the selector to only match identifiers whose type matches. Only available for: `variable`, `parameter`, `classProperty`, `objectLiteralProperty`, `typeProperty`, `parameterProperty`, `classicAccessor`, `autoAccessor`, `accessor`, `property`.
 
 **Allowed values:** `boolean`, `string`, `number`, `function`, `array`
 
@@ -185,6 +185,10 @@ When no options are provided, the rule uses the following defaults:
   { "selector": "typeLike", "format": ["PascalCase"] }
 ]
 ```
+
+## Differences from upstream
+
+- The `types` option is enforced on `autoAccessor` members (whether matched directly via `autoAccessor` or via group selectors such as `accessor`), matching upstream's documentation and JSON Schema, whereas upstream's frozen runtime `SelectorsAllowedToHaveTypes` check omits `autoAccessor`.
 
 ## Original Documentation
 
