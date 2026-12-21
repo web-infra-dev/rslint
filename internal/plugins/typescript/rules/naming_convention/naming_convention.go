@@ -1609,13 +1609,28 @@ func getModifiers(
 		mods |= modifierDestructured
 	}
 
-	// Unused check - exported symbols are never considered unused, and only
-	// scope-participating declarations (not members or imports) can be unused.
-	// Use nameNode (the specific identifier) for symbol lookup, not the declaration node,
-	// so that individual destructured bindings are correctly detected as unused.
-	if needed&modifierUnused != 0 && sel&selectorUnusedSupported != 0 &&
-		mods&modifierExported == 0 && isUnusedByNameNode(ctx, nameNode, refInfo) {
-		mods |= modifierUnused
+	// Unused check - only scope-participating declarations (not members or
+	// imports) can be unused.
+	// - FunctionExpression's internal name lives in FunctionExpressionNameScope,
+	//   which upstream's collectUnusedVariables skips (never `unused`).
+	// - ClassExpression resolves `unused` independently of `exported` by walking
+	//   outward from its enclosing lexical scope, matching upstream's
+	//   `isUnused(id.name, getScope(node).upper)`.
+	// - All other declarations are never `unused` when exported; otherwise check
+	//   references to the declaration's own identifier symbol.
+	if needed&modifierUnused != 0 && sel&selectorUnusedSupported != 0 {
+		switch node.Kind {
+		case ast.KindFunctionExpression:
+			// Upstream skips FunctionExpressionNameScope when collecting unused variables.
+		case ast.KindClassExpression:
+			if isClassExpressionOuterUnused(ctx, node, name, reExports, refInfo) {
+				mods |= modifierUnused
+			}
+		default:
+			if mods&modifierExported == 0 && isUnusedByNameNode(ctx, nameNode, refInfo) {
+				mods |= modifierUnused
+			}
+		}
 	}
 
 	// Const check for variables only (upstream never attaches `const` to enums;
@@ -2518,6 +2533,30 @@ func collectReExportsFromStatements(stmts []*ast.Node, idx **reExportIndex) {
 	}
 }
 
+func (r *reExportIndex) ensureResolved(ctx *rule.RuleContext) {
+	if r.resolved {
+		return
+	}
+	r.resolved = true
+	r.mgr = scopeanalysis.Declarations(*ctx)
+	r.bindings = make(map[*scope.Scope]map[string]bool)
+	for _, refID := range r.refs {
+		from := r.mgr.Acquire(refID)
+		space := scope.ESLintReferenceSpace(refID)
+		decls := r.mgr.ResolveFromScope(from, refID.Pos(), refID.Text(), space)
+		if len(decls) == 0 || decls[0].Scope == nil {
+			continue
+		}
+		target := decls[0].Scope
+		byName := r.bindings[target]
+		if byName == nil {
+			byName = make(map[string]bool)
+			r.bindings[target] = byName
+		}
+		byName[refID.Text()] = true
+	}
+}
+
 func (r *reExportIndex) isReExported(
 	ctx *rule.RuleContext,
 	node *ast.Node,
@@ -2527,25 +2566,9 @@ func (r *reExportIndex) isReExported(
 	if r == nil || !r.names[name] || node == nil || ctx.SourceFile == nil {
 		return false
 	}
-	if !r.resolved {
-		r.resolved = true
-		r.mgr = scopeanalysis.Declarations(*ctx)
-		r.bindings = make(map[*scope.Scope]map[string]bool)
-		for _, refID := range r.refs {
-			from := r.mgr.Acquire(refID)
-			space := scope.ESLintReferenceSpace(refID)
-			decls := r.mgr.ResolveFromScope(from, refID.Pos(), refID.Text(), space)
-			if len(decls) == 0 || decls[0].Scope == nil {
-				continue
-			}
-			target := decls[0].Scope
-			byName := r.bindings[target]
-			if byName == nil {
-				byName = make(map[string]bool)
-				r.bindings[target] = byName
-			}
-			byName[refID.Text()] = true
-		}
+	r.ensureResolved(ctx)
+	if len(r.bindings) == 0 {
+		return false
 	}
 
 	var s *scope.Scope
@@ -2576,6 +2599,86 @@ func (r *reExportIndex) isReExported(
 		return false
 	}
 	return s != nil && r.bindings[s][name]
+}
+
+// isClassExpressionOuterUnused mirrors upstream's `isUnused(id.name, getScope(node).upper)`
+// for named ClassExpressions: walk outward from the enclosing lexical scope to the
+// nearest binding with the same name and report whether that binding is unused.
+// Returns false when no outer binding exists or when the nearest binding is in a
+// scope/kind upstream excludes from unused-variable collection.
+func isClassExpressionOuterUnused(
+	ctx *rule.RuleContext,
+	node *ast.Node,
+	name string,
+	reExports *reExportIndex,
+	refInfo *referencedInfo,
+) bool {
+	if node == nil || ctx.SourceFile == nil {
+		return false
+	}
+	var mgr *scope.Manager
+	var exportedInScope map[*scope.Scope]map[string]bool
+	if reExports != nil && reExports.names[name] {
+		reExports.ensureResolved(ctx)
+		mgr = reExports.mgr
+		exportedInScope = reExports.bindings
+	} else if reExports != nil && reExports.mgr != nil {
+		mgr = reExports.mgr
+	} else {
+		mgr = scopeanalysis.Declarations(*ctx)
+	}
+	acquired := mgr.Acquire(node)
+	if acquired == nil {
+		return false
+	}
+	for cur := acquired.Parent; cur != nil; cur = cur.Parent {
+		decls := cur.Declarations(name)
+		if len(decls) == 0 {
+			continue
+		}
+		if cur.Kind == scope.KindFunctionExprName {
+			return false
+		}
+		if exportedInScope[cur][name] {
+			return false
+		}
+		for _, d := range decls {
+			if isScopeDeclImplicitlyUsed(cur, d) || isScopeDeclDirectlyExported(d) {
+				return false
+			}
+			if d.ID != nil && !isUnusedByNameNode(ctx, d.ID, refInfo) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// isScopeDeclImplicitlyUsed reports whether upstream's collectUnusedVariables
+// unconditionally marks `d` as used (skipping it from unusedVariables).
+func isScopeDeclImplicitlyUsed(cur *scope.Scope, d *scope.Variable) bool {
+	if d == nil {
+		return true
+	}
+	switch d.Kind {
+	case scope.DefClassInnerName, scope.DefFnExprName, scope.DefEnumMember:
+		return true
+	case scope.DefTypeParameter:
+		return cur != nil && cur.Block != nil && cur.Block.Kind == ast.KindMappedType
+	case scope.DefParameter:
+		if d.Parent != nil && (d.Parent.Kind == ast.KindSetAccessor || ast.IsParameterPropertyDeclaration(d.DefNode, d.Parent)) {
+			return true
+		}
+		if cur != nil && (cur.Kind == scope.KindFunctionType || (cur.Block != nil && cur.Block.Body() == nil)) {
+			return true
+		}
+	}
+	return false
+}
+
+func isScopeDeclDirectlyExported(d *scope.Variable) bool {
+	return d != nil && d.DefNode != nil && ast.GetCombinedModifierFlags(d.DefNode)&ast.ModifierFlagsExport != 0
 }
 
 // ---- Main run function ----

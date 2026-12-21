@@ -510,6 +510,75 @@ func TestNamingConventionSelectorOrderingRegressions(t *testing.T) {
 				map[string]any{"selector": "class", "modifiers": []any{"exported"}, "format": []any{"PascalCase"}},
 			},
 		},
+		// Named function expressions are never marked `unused` (upstream skips
+		// FunctionExpressionNameScope), and named class expressions resolve
+		// `unused` against the nearest enclosing binding independently of `exported`.
+		{
+			Code: `const render = function render() {}; export { render };`,
+			Options: []any{
+				map[string]any{"selector": []any{"class", "function"}, "modifiers": []any{"unused"}, "leadingUnderscore": "require", "format": nil},
+			},
+		},
+		{
+			Code: `const render = function render() {}; export { render as renderFn };`,
+			Options: []any{
+				map[string]any{"selector": []any{"class", "function"}, "modifiers": []any{"unused"}, "leadingUnderscore": "require", "format": nil},
+			},
+		},
+		{
+			Code: `const render = function render() {};`,
+			Options: []any{
+				map[string]any{"selector": []any{"class", "function"}, "modifiers": []any{"unused"}, "leadingUnderscore": "require", "format": nil},
+			},
+		},
+		{
+			Code: `const widget = 1; export { widget }; export function make() { return class widget {}; }`,
+			Options: []any{
+				map[string]any{"selector": []any{"class", "function"}, "modifiers": []any{"unused"}, "leadingUnderscore": "require", "format": nil},
+			},
+		},
+		{
+			Code: `const widget = 1; void widget; export default (class widget {});`,
+			Options: []any{
+				map[string]any{"selector": []any{"class", "function"}, "modifiers": []any{"unused"}, "leadingUnderscore": "require", "format": nil},
+			},
+		},
+		{
+			Code: `export const widget = class widget {};`,
+			Options: []any{
+				map[string]any{"selector": []any{"class", "function"}, "modifiers": []any{"unused"}, "leadingUnderscore": "require", "format": nil},
+			},
+		},
+		{
+			Code: `export const other = class widget {};`,
+			Options: []any{
+				map[string]any{"selector": []any{"class", "function"}, "modifiers": []any{"unused"}, "leadingUnderscore": "require", "format": nil},
+			},
+		},
+		{
+			Code: `export const { widget } = { widget: 1 }; export function make() { return class widget {}; }`,
+			Options: []any{
+				map[string]any{"selector": []any{"class", "function"}, "modifiers": []any{"unused"}, "leadingUnderscore": "require", "format": nil},
+			},
+		},
+		{
+			Code: `export class widget { f = class widget {}; }`,
+			Options: []any{
+				map[string]any{"selector": []any{"class", "function"}, "modifiers": []any{"unused"}, "leadingUnderscore": "require", "format": nil},
+			},
+		},
+		{
+			Code: `export const fn = function widget() { return class widget {}; };`,
+			Options: []any{
+				map[string]any{"selector": []any{"class", "function"}, "modifiers": []any{"unused"}, "leadingUnderscore": "require", "format": nil},
+			},
+		},
+		{
+			Code: `export const obj = { set prop(widget: number) { const c = class widget {}; void c; } };`,
+			Options: []any{
+				map[string]any{"selector": []any{"class", "function"}, "modifiers": []any{"unused"}, "leadingUnderscore": "require", "format": nil},
+			},
+		},
 		// Multi-type types arrays combining primitive + non-primitive selectors
 		// reuse cached per-category type matches across selectors on one identifier.
 		{
@@ -813,6 +882,62 @@ func TestNamingConventionSelectorOrderingRegressions(t *testing.T) {
 			},
 			Errors: []rule_tester.InvalidTestCaseError{
 				{MessageId: "doesNotMatchFormat", Line: 1, Column: 7},
+			},
+		},
+		// Class expressions resolve `unused` against the nearest enclosing binding
+		// independently of `exported`.
+		{
+			Code: `const widget = 1; export default (class widget {});`,
+			Options: []any{
+				map[string]any{"selector": []any{"class", "function"}, "modifiers": []any{"unused"}, "leadingUnderscore": "require", "format": nil},
+			},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "missingUnderscore", Line: 1, Column: 41},
+			},
+		},
+		{
+			Code: `const widget = 1; export default (class widget {});`,
+			Options: []any{
+				map[string]any{"selector": "class", "modifiers": []any{"exported", "unused"}, "leadingUnderscore": "require", "format": nil},
+			},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "missingUnderscore", Line: 1, Column: 41},
+			},
+		},
+		{
+			Code: `const widget = 1; export default (class widget { static self = widget; });`,
+			Options: []any{
+				map[string]any{"selector": "class", "modifiers": []any{"unused"}, "leadingUnderscore": "require", "format": nil},
+			},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "missingUnderscore", Line: 1, Column: 41},
+			},
+		},
+		{
+			Code: `const widget = class widget {};`,
+			Options: []any{
+				map[string]any{"selector": "class", "modifiers": []any{"unused"}, "leadingUnderscore": "require", "format": nil},
+			},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "missingUnderscore", Line: 1, Column: 22},
+			},
+		},
+		{
+			Code: `export function make() { const widget = 1; return class widget {}; }`,
+			Options: []any{
+				map[string]any{"selector": "class", "modifiers": []any{"unused"}, "leadingUnderscore": "require", "format": nil},
+			},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "missingUnderscore", Line: 1, Column: 57},
+			},
+		},
+		{
+			Code: `const widget = 1; export type { widget }; export default (class widget {});`,
+			Options: []any{
+				map[string]any{"selector": "class", "modifiers": []any{"unused"}, "leadingUnderscore": "require", "format": nil},
+			},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "missingUnderscore", Line: 1, Column: 65},
 			},
 		},
 	})
