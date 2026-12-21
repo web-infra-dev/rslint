@@ -92,21 +92,39 @@ func isUndeclaredRuntimeVariable(ctx *rule.RuleContext, identifier *ast.Node) bo
 	if ctx.Refs.HasImplicitWrapperBinding(name) {
 		return false
 	}
-	sym := ctx.Refs.ResolveInFileWithMeaning(identifier, scope.ReferenceValue.DeclarationMeaning())
-	if sym == nil {
-		return true
+	if sym := ctx.Refs.ResolveInFileWithMeaning(identifier, scope.ReferenceValue.DeclarationMeaning()); sym != nil {
+		if isRuntimeDeclaredSymbol(sym, identifier, ctx.SourceFile) {
+			return false
+		}
+		if sym.Flags()&ast.SymbolFlagsAlias != 0 {
+			// A type-only import or export-merged alias does not declare a runtime
+			// binding; check whether a non-alias runtime binding exists in this or
+			// an outer scope.
+			if outer := ctx.Refs.ResolveInFileWithMeaning(identifier, runtimeVariableNonAliasMeaning); outer != nil &&
+				outer != sym &&
+				isRuntimeDeclaredSymbol(outer, identifier, ctx.SourceFile) {
+				return false
+			}
+		}
+		// Sibling ambient augmentations (`declare global`, `declare module "..."`)
+		// share merged binder exports. When a sibling block's declaration was
+		// rejected above, resume lookup outside the augmentation enclosing
+		// identifier so a visible outer binding is not hidden.
+		for aug := enclosingAmbientAugmentation(identifier); aug != nil; aug = enclosingAmbientAugmentation(aug.Parent) {
+			if aug.Parent == nil {
+				break
+			}
+			if outer := ctx.Refs.ResolveNameInFile(aug.Parent, name); outer != nil &&
+				isRuntimeDeclaredSymbol(outer, identifier, ctx.SourceFile) {
+				return false
+			}
+			if aug.Parent.Kind == ast.KindSourceFile &&
+				ctx.Refs.IsNameDefinedInFileWithMeaning(aug.Parent, name, ast.SymbolFlagsNamespace) {
+				return false
+			}
+		}
 	}
-	if isRuntimeDeclaredSymbol(sym, identifier, ctx.SourceFile) {
-		return false
-	}
-	if sym.Flags()&ast.SymbolFlagsAlias == 0 {
-		return true
-	}
-	// A type-only import or export-merged alias does not declare a runtime
-	// binding; check whether a non-alias runtime binding exists in this or an
-	// outer scope.
-	outer := ctx.Refs.ResolveInFileWithMeaning(identifier, runtimeVariableNonAliasMeaning)
-	return outer == nil || outer == sym || !isRuntimeDeclaredSymbol(outer, identifier, ctx.SourceFile)
+	return true
 }
 
 func isRuntimeDeclaredSymbol(sym *ast.Symbol, identifier *ast.Node, sf *ast.SourceFile) bool {
@@ -166,14 +184,26 @@ func isRuntimeDeclarationKind(decl *ast.Node) bool {
 	}
 }
 
+func isAmbientAugmentation(node *ast.Node) bool {
+	return node != nil && node.Kind == ast.KindModuleDeclaration &&
+		(ast.IsGlobalScopeAugmentation(node) || ast.IsExternalModuleAugmentation(node))
+}
+
+func enclosingAmbientAugmentation(node *ast.Node) *ast.Node {
+	for current := node; current != nil; current = current.Parent {
+		if isAmbientAugmentation(current) {
+			return current
+		}
+	}
+	return nil
+}
+
 func isAuthoredRuntimeDeclInScope(decl, identifier, sourceFileNode *ast.Node) bool {
 	for current := decl; current != nil; current = current.Parent {
 		if current.Flags&ast.NodeFlagsReparsed != 0 {
 			return false
 		}
-		if current.Kind == ast.KindModuleDeclaration &&
-			(ast.IsGlobalScopeAugmentation(current) || ast.IsExternalModuleAugmentation(current)) &&
-			!ast.IsNodeDescendantOf(identifier, current) {
+		if isAmbientAugmentation(current) && !ast.IsNodeDescendantOf(identifier, current) {
 			return false
 		}
 		if current == sourceFileNode {

@@ -103,6 +103,31 @@ func TestNoOptionalChainingOnUndeclaredVariableExtras(t *testing.T) {
 				Code:     "export {};\ndeclare module \"foo\" {\n\tconst keys: { readonly id: unique symbol };\n\tinterface Item { [keys?.id]: number; }\n}",
 				FileName: "file.ts",
 			},
+			// Outer module bindings remain visible inside a sibling augmentation block
+			{
+				Code:     "export const keys = { id: 'id' } as const;\ndeclare global { const keys: { id: 'id' }; }\ndeclare global { interface Item { [keys?.id]: number; } }",
+				FileName: "file.ts",
+			},
+			{
+				Code:     "export const keys = { id: 'id' } as const;\ndeclare global { interface Item { [keys?.id]: number; } }\ndeclare global { const keys: { id: 'id' }; }",
+				FileName: "file.ts",
+			},
+			{
+				Code:     "export const keys = { id: 'id' } as const;\ndeclare global { interface Item { [keys?.id]: number; } }",
+				FileName: "file.ts",
+			},
+			{
+				Code:     "import { keys } from './keys';\ndeclare global { const keys: { id: 'id' }; }\ndeclare global { interface Item { [keys?.id]: number; } }",
+				FileName: "file.ts",
+			},
+			{
+				Code:     "namespace keys { export type T = number; }\nexport {};\ndeclare global { const keys: { id: 'id' }; }\ndeclare global { interface Item { [keys?.id]: number; } }",
+				FileName: "file.ts",
+			},
+			{
+				Code:     "export const keys = { id: 'id' } as const;\ndeclare module \"foo\" { const keys: { id: 'id' }; }\ndeclare module \"foo\" { interface Item { [keys?.id]: number; } }",
+				FileName: "file.ts",
+			},
 
 			// Non-identifier / non-member optional chain bases
 			{Code: `import.meta?.url;`, FileName: "file.js"},
@@ -590,6 +615,21 @@ func TestNoOptionalChainingOnUndeclaredVariableExtras(t *testing.T) {
 				Code:     "export {};\ndeclare global {\n\tconst keys: { readonly id: unique symbol };\n}\ndeclare global {\n\tinterface Item { [keys?.id]: number; }\n}",
 				FileName: "file.ts",
 				Errors:   []rule_tester.InvalidTestCaseError{undeclaredError("keys", 6, 20, 6, 24)},
+			},
+			{
+				Code:     "export type keys = { id: 'id' };\ndeclare global { const keys: { id: 'id' }; }\ndeclare global { interface Item { [keys?.id]: number; } }",
+				FileName: "file.ts",
+				Errors:   []rule_tester.InvalidTestCaseError{undeclaredError("keys", 3, 36, 3, 40)},
+			},
+			{
+				Code:     "import type { keys } from './keys';\ndeclare global { const keys: { id: 'id' }; }\ndeclare global { interface Item { [keys?.id]: number; } }",
+				FileName: "file.ts",
+				Errors:   []rule_tester.InvalidTestCaseError{undeclaredError("keys", 3, 36, 3, 40)},
+			},
+			{
+				Code:     "export {};\ndeclare module \"foo\" { const keys: { id: 'id' }; }\ndeclare module \"foo\" { interface Item { [keys?.id]: number; } }",
+				FileName: "file.ts",
+				Errors:   []rule_tester.InvalidTestCaseError{undeclaredError("keys", 3, 42, 3, 46)},
 			},
 			{
 				Code:            `arguments?.[0];`,
