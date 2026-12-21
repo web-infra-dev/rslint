@@ -38,6 +38,10 @@ func TestConsistentOptionalChainingExtras(t *testing.T) {
 		{FileName: "case.js", Code: `function f() { return new.target?.name || new.target.length; }`},
 		{FileName: "case.js", Code: `(a || b)?.bar || (a || b).baz;`},
 		{FileName: "case.js", Code: `foo[bar()]?.baz || foo[bar()].qux;`},
+		{FileName: "case.js", Code: `rows[getKey()]?.x || rows[getKey()].y;`},
+
+		// Intentional static-evaluation limit: primitive prototype calls like `(1).toString()` are not folded.
+		{FileName: "case.js", Code: `rows[1].x && rows[(1).toString()]?.y;`},
 
 		// Distinct bases or distinct dynamic/private keys.
 		{FileName: "case.js", Code: `foo[a]?.bar || foo[b].baz;`},
@@ -180,6 +184,194 @@ func TestConsistentOptionalChainingExtras(t *testing.T) {
 			}},
 		},
 
+		// Short-circuit preservation under `||`: withhold suggestions that leave the right lookup outside an isolated optional chain.
+		{
+			FileName: "case.js",
+			Code:     `o?.user.name || (o?.user)?.email;`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: messageIDRemoveOptional,
+				Message:   removeOptionalDescription,
+				Line:      1,
+				Column:    17,
+				EndLine:   1,
+				EndColumn: 33,
+			}},
+		},
+		{
+			FileName: "case.js",
+			Code:     `o?.user.name || (o?.user)?.[key];`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: messageIDRemoveOptional,
+				Message:   removeOptionalDescription,
+				Line:      1,
+				Column:    17,
+				EndLine:   1,
+				EndColumn: 33,
+			}},
+		},
+		{
+			FileName: "file.ts",
+			Code:     `function read(o?: { f: <T>() => T }) { return o?.f.length || o?.f<number>?.["name"]; }`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: messageIDRemoveOptional,
+				Message:   removeOptionalDescription,
+				Line:      1,
+				Column:    62,
+				EndLine:   1,
+				EndColumn: 84,
+			}},
+		},
+		{
+			FileName: "file.ts",
+			Code:     `o?.user.name || (o?.user as User)?.email;`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: messageIDRemoveOptional,
+				Message:   removeOptionalDescription,
+				Line:      1,
+				Column:    17,
+				EndLine:   1,
+				EndColumn: 41,
+			}},
+		},
+		{
+			FileName: "file.ts",
+			Code:     `o?.user.name || (o?.user)!?.email;`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: messageIDRemoveOptional,
+				Message:   removeOptionalDescription,
+				Line:      1,
+				Column:    17,
+				EndLine:   1,
+				EndColumn: 34,
+			}},
+		},
+		{
+			FileName: "case.js",
+			Code:     `o?.user.name || /** @type {User} */ (o?.user)?.email;`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: messageIDRemoveOptional,
+				Message:   removeOptionalDescription,
+				Line:      1,
+				Column:    37,
+				EndLine:   1,
+				EndColumn: 53,
+			}},
+		},
+
+		// Safe controls: continuous optional chain under `||`, `&&` short-circuiting, or non-short-circuiting LHS.
+		{
+			FileName: "case.js",
+			Code:     `o?.user.name || o?.user?.email;`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: messageIDRemoveOptional,
+				Message:   removeOptionalDescription,
+				Line:      1,
+				Column:    17,
+				EndLine:   1,
+				EndColumn: 31,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: messageIDSuggestRemoveOptional,
+					Output:    `o?.user.name || o?.user.email;`,
+				}},
+			}},
+		},
+		{
+			FileName: "case.js",
+			Code:     `o?.user.name || o?.user?.[key];`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: messageIDRemoveOptional,
+				Message:   removeOptionalDescription,
+				Line:      1,
+				Column:    17,
+				EndLine:   1,
+				EndColumn: 31,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: messageIDSuggestRemoveOptional,
+					Output:    `o?.user.name || o?.user[key];`,
+				}},
+			}},
+		},
+		{
+			FileName: "file.ts",
+			Code:     `o?.user.name || o?.user!?.email;`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: messageIDRemoveOptional,
+				Message:   removeOptionalDescription,
+				Line:      1,
+				Column:    17,
+				EndLine:   1,
+				EndColumn: 32,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: messageIDSuggestRemoveOptional,
+					Output:    `o?.user.name || o?.user!.email;`,
+				}},
+			}},
+		},
+		{
+			FileName: "case.js",
+			Code:     `o?.user.name && (o?.user)?.email;`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: messageIDRemoveOptional,
+				Message:   removeOptionalDescription,
+				Line:      1,
+				Column:    17,
+				EndLine:   1,
+				EndColumn: 33,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: messageIDSuggestRemoveOptional,
+					Output:    `o?.user.name && (o?.user).email;`,
+				}},
+			}},
+		},
+		{
+			FileName: "case.js",
+			Code:     `(o?.user).name || (o?.user)?.email;`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: messageIDRemoveOptional,
+				Message:   removeOptionalDescription,
+				Line:      1,
+				Column:    19,
+				EndLine:   1,
+				EndColumn: 35,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: messageIDSuggestRemoveOptional,
+					Output:    `(o?.user).name || (o?.user).email;`,
+				}},
+			}},
+		},
+		{
+			FileName: "file.ts",
+			Code:     `o?.f.length && o?.f<number>?.["name"];`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: messageIDRemoveOptional,
+				Message:   removeOptionalDescription,
+				Line:      1,
+				Column:    16,
+				EndLine:   1,
+				EndColumn: 38,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: messageIDSuggestRemoveOptional,
+					Output:    `o?.f.length && (o?.f<number>)["name"];`,
+				}},
+			}},
+		},
+		{
+			FileName: "file.ts",
+			Code:     `o.f.length || o?.f<number>?.["name"];`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: messageIDRemoveOptional,
+				Message:   removeOptionalDescription,
+				Line:      1,
+				Column:    15,
+				EndLine:   1,
+				EndColumn: 37,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: messageIDSuggestRemoveOptional,
+					Output:    `o.f.length || (o?.f<number>)["name"];`,
+				}},
+			}},
+		},
+
 		// Mixed dot and computed access on left vs right.
 		{
 			FileName: "case.js",
@@ -308,6 +500,38 @@ func TestConsistentOptionalChainingExtras(t *testing.T) {
 				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
 					MessageId: messageIDSuggestUseOptional,
 					Output:    `foo[a?.b]?.c || foo[a.b]?.d;`,
+				}},
+			}},
+		},
+		{
+			FileName: "case.js",
+			Code:     `users["cafe\u0301".normalize()]?.first || users["café"].last;`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: messageIDUseOptional,
+				Message:   useOptionalDescription,
+				Line:      1,
+				Column:    43,
+				EndLine:   1,
+				EndColumn: 61,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: messageIDSuggestUseOptional,
+					Output:    `users["cafe\u0301".normalize()]?.first || users["café"]?.last;`,
+				}},
+			}},
+		},
+		{
+			FileName: "case.js",
+			Code:     `rows[1].name && rows[["a", "b"].indexOf("b")]?.id;`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: messageIDRemoveOptional,
+				Message:   removeOptionalDescription,
+				Line:      1,
+				Column:    17,
+				EndLine:   1,
+				EndColumn: 50,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: messageIDSuggestRemoveOptional,
+					Output:    `rows[1].name && rows[["a", "b"].indexOf("b")].id;`,
 				}},
 			}},
 		},
@@ -1260,7 +1484,7 @@ func TestConsistentOptionalChainingEditDemand(t *testing.T) {
 	t.Run("source-only-ts", func(t *testing.T) {
 		const tsCode = "(foo as Foo)?.bar || foo.baz;\n" +
 			"foo.bar && foo<T>?.[baz];\n" +
-			"foo?.bar || foo /* comment */ .baz;\n"
+			"o?.f.length || o?.f<number>?.[\"name\"];\n"
 		root := fixtures.GetRootDir()
 		file := tspath.ResolvePath(root.Dir, "edit-demand-source-only.ts")
 		fs := hostfs.NewOverlayVFS(root.FS, map[string]string{file: tsCode})

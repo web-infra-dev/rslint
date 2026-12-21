@@ -51,15 +51,16 @@ var ConsistentOptionalChainingRule = rule.Rule{
 			}
 		}
 
+		var computedKeys unicornutil.ComputedKeyEvaluator
 		return rule.RuleListeners{
 			ast.KindBinaryExpression: func(node *ast.Node) {
-				checkLogicalExpression(&ctx, node.AsBinaryExpression())
+				checkLogicalExpression(&ctx, node.AsBinaryExpression(), &computedKeys)
 			},
 		}
 	},
 }
 
-func checkLogicalExpression(ctx *rule.RuleContext, binary *ast.BinaryExpression) {
+func checkLogicalExpression(ctx *rule.RuleContext, binary *ast.BinaryExpression, computedKeys *unicornutil.ComputedKeyEvaluator) {
 	if binary == nil || binary.OperatorToken == nil {
 		return
 	}
@@ -96,11 +97,11 @@ func checkLogicalExpression(ctx *rule.RuleContext, binary *ast.BinaryExpression)
 	if !isSupportedMemberBase(leftBase) || !isSupportedMemberBase(rightBase) {
 		return
 	}
-	if !unicornutil.IsSameComparisonOperand(leftBase, rightBase) {
+	if !unicornutil.IsSameComparisonOperandWithKeyEvaluator(leftBase, rightBase, computedKeys.Eval) {
 		return
 	}
 
-	reportInconsistentOptionalChaining(ctx, rightMember, rightOptional)
+	reportInconsistentOptionalChaining(ctx, operator, leftMember, rightMember, rightOptional)
 }
 
 func unwrapOuterExpressions(node *ast.Node) *ast.Node {
@@ -153,7 +154,13 @@ func isSupportedMemberBase(node *ast.Node) bool {
 	}
 }
 
-func reportInconsistentOptionalChaining(ctx *rule.RuleContext, rightMember *ast.Node, removeOptional bool) {
+func reportInconsistentOptionalChaining(
+	ctx *rule.RuleContext,
+	operator ast.Kind,
+	leftMember *ast.Node,
+	rightMember *ast.Node,
+	removeOptional bool,
+) {
 	message := useOptionalMessage
 	suggestMessage := suggestUseOptionalMessage
 	if removeOptional {
@@ -163,6 +170,9 @@ func reportInconsistentOptionalChaining(ctx *rule.RuleContext, rightMember *ast.
 
 	ctx.ReportNodeWithDeferredSuggestions(rightMember, message, func() []rule.RuleSuggestion {
 		if ctx.SourceFile == nil {
+			return nil
+		}
+		if removeOptional && removalBreaksOptionalChainShortCircuit(operator, leftMember, rightMember) {
 			return nil
 		}
 		operatorRange, ok := memberAccessOperatorRange(ctx.SourceFile, rightMember)
@@ -197,6 +207,32 @@ func reportInconsistentOptionalChaining(ctx *rule.RuleContext, rightMember *ast.
 			},
 		}}
 	})
+}
+
+// removalBreaksOptionalChainShortCircuit reports whether removing `?.` from
+// rightMember would turn a short-circuiting `undefined` into a runtime
+// TypeError. Under `||`, if leftMember itself short-circuits via an optional
+// chain, a nullish prefix falls through to rightMember; removing `?.` is then
+// unsafe when rightMember's base short-circuits through an isolated optional
+// chain (parentheses or instantiation grouping) that would leave the resulting
+// lookup outside the optional chain.
+func removalBreaksOptionalChainShortCircuit(
+	operator ast.Kind,
+	leftMember *ast.Node,
+	rightMember *ast.Node,
+) bool {
+	if operator != ast.KindBarBarToken || !ast.IsOptionalChain(leftMember) {
+		return false
+	}
+	rightExpr := rightMember.Expression()
+	return !isContinuousOptionalChain(rightExpr) && ast.IsOptionalChain(unwrapOuterExpressions(rightExpr))
+}
+
+func isContinuousOptionalChain(node *ast.Node) bool {
+	for node != nil && node.Kind == ast.KindNonNullExpression {
+		node = node.Expression()
+	}
+	return node != nil && ast.IsOptionalChain(node)
 }
 
 func memberAccessOperatorRange(sourceFile *ast.SourceFile, member *ast.Node) (core.TextRange, bool) {
