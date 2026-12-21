@@ -9,6 +9,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
+	"github.com/web-infra-dev/rslint/internal/plugins/typescript/typescriptutil"
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule/typeglobals"
@@ -147,221 +148,6 @@ func compilePatterns(config Config) Config {
 	return config
 }
 
-// isTypeOnlyReference mirrors typescript-eslint's narrow type-only reference
-// semantics. A value binding is ignored only when its identifier chain is the
-// operand of `typeof` in a type query or names a parameter in a type predicate.
-// Other expressions embedded in type declarations (notably computed property
-// names) are runtime value references.
-func isTypeOnlyReference(node *ast.Node) bool {
-	for node != nil && (node.Kind == ast.KindIdentifier || node.Kind == ast.KindQualifiedName) {
-		node = node.Parent
-	}
-	return node != nil && (node.Kind == ast.KindTypeQuery || node.Kind == ast.KindTypePredicate)
-}
-
-type assignmentReferenceKind uint8
-
-const (
-	assignmentReferenceNone assignmentReferenceKind = iota
-	assignmentReferenceWriteOnly
-	assignmentReferenceReadWrite
-)
-
-// classifyAssignmentReference distinguishes write-only references from
-// read/write updates, walking upward through transparent wrappers
-// (parentheses, non-null, and type assertions) and destructuring containers
-// until it reaches the enclosing assignment, update, or for-in/of target.
-func classifyAssignmentReference(node *ast.Node) assignmentReferenceKind {
-	if node == nil || node.Parent == nil {
-		return assignmentReferenceNone
-	}
-
-	current := node
-	sawSatisfies := false
-	assertionLayers := 0
-	for current.Parent != nil {
-		parent := current.Parent
-		switch parent.Kind {
-		case ast.KindParenthesizedExpression:
-			current = parent
-			continue
-
-		case ast.KindNonNullExpression:
-			assertionLayers++
-			current = parent
-			continue
-
-		case ast.KindAsExpression:
-			if parent.Expression() != current {
-				return assignmentReferenceNone
-			}
-			if !utils.IsJSDocTypeCastWrapper(parent) {
-				assertionLayers++
-			}
-			current = parent
-			continue
-
-		case ast.KindTypeAssertionExpression:
-			if parent.Expression() != current {
-				return assignmentReferenceNone
-			}
-			assertionLayers++
-			current = parent
-			continue
-
-		case ast.KindSatisfiesExpression:
-			if parent.Expression() != current {
-				return assignmentReferenceNone
-			}
-			if !utils.IsJSDocTypeCastWrapper(parent) {
-				sawSatisfies = true
-				assertionLayers++
-			}
-			current = parent
-			continue
-
-		case ast.KindShorthandPropertyAssignment:
-			// Only the shorthand binding name itself can be an assignment
-			// target; an identifier in `ObjectAssignmentInitializer`
-			// (`({ a = def } = obj)`) is a read of the default expression.
-			if parent.Name() != current {
-				return assignmentReferenceNone
-			}
-			sawSatisfies = false
-			assertionLayers = 0
-			current = parent
-			continue
-
-		case ast.KindPropertyAssignment:
-			if parent.Initializer() != current {
-				return assignmentReferenceNone
-			}
-			sawSatisfies = false
-			assertionLayers = 0
-			current = parent
-			continue
-
-		case ast.KindArrayLiteralExpression,
-			ast.KindObjectLiteralExpression,
-			ast.KindSpreadElement,
-			ast.KindSpreadAssignment:
-			sawSatisfies = false
-			assertionLayers = 0
-			current = parent
-			continue
-
-		case ast.KindBinaryExpression:
-			bin := parent.AsBinaryExpression()
-			if bin == nil || bin.Left != current || !ast.IsAssignmentOperator(bin.OperatorToken.Kind) {
-				return assignmentReferenceNone
-			}
-			if bin.OperatorToken.Kind == ast.KindEqualsToken {
-				if utils.IsDefaultValueInDestructuringAssignment(parent) {
-					sawSatisfies = false
-					assertionLayers = 0
-					current = parent
-					continue
-				}
-				if sawSatisfies || assertionLayers > 1 {
-					return assignmentReferenceNone
-				}
-				return assignmentReferenceWriteOnly
-			}
-			if ast.IsCompoundAssignment(bin.OperatorToken.Kind) {
-				return assignmentReferenceReadWrite
-			}
-			return assignmentReferenceNone
-
-		case ast.KindPrefixUnaryExpression:
-			op := parent.AsPrefixUnaryExpression().Operator
-			if op == ast.KindPlusPlusToken || op == ast.KindMinusMinusToken {
-				return assignmentReferenceReadWrite
-			}
-			return assignmentReferenceNone
-
-		case ast.KindPostfixUnaryExpression:
-			op := parent.AsPostfixUnaryExpression().Operator
-			if op == ast.KindPlusPlusToken || op == ast.KindMinusMinusToken {
-				return assignmentReferenceReadWrite
-			}
-			return assignmentReferenceNone
-
-		case ast.KindForInStatement, ast.KindForOfStatement:
-			if parent.Initializer() != current {
-				return assignmentReferenceNone
-			}
-			return assignmentReferenceWriteOnly
-
-		default:
-			return assignmentReferenceNone
-		}
-	}
-	return assignmentReferenceNone
-}
-
-// isInsideLoop checks whether node is lexically inside a loop construct (for,
-// for-in, for-of, while, do-while) without crossing a function boundary first.
-// Mirrors ESLint's astUtils.isInLoop.
-func isInsideLoop(node *ast.Node) bool {
-	for current := node; current != nil && !ast.IsFunctionLike(current); current = current.Parent {
-		if ast.IsIterationStatement(current, false) {
-			return true
-		}
-	}
-	return false
-}
-
-// isUnusedExpression checks if an expression's result is not consumed.
-// Walks up through parentheses and comma expressions to find the ultimate
-// consumer. Returns true if the expression ends up in an ExpressionStatement
-// (result discarded) or as the left operand of a comma (result discarded).
-func isUnusedExpression(node *ast.Node) bool {
-	current := node
-	for current != nil && current.Parent != nil {
-		parent := current.Parent
-		if ast.IsExpressionStatement(parent) {
-			return true
-		}
-		if parent.Kind == ast.KindParenthesizedExpression ||
-			((parent.Kind == ast.KindAsExpression || parent.Kind == ast.KindSatisfiesExpression) &&
-				utils.IsJSDocTypeCastWrapper(parent)) {
-			current = parent
-			continue
-		}
-		if parent.Kind == ast.KindBinaryExpression {
-			bin := parent.AsBinaryExpression()
-			if bin != nil && bin.OperatorToken.Kind == ast.KindCommaToken {
-				if bin.Left == current {
-					return true
-				}
-				current = parent
-				continue
-			}
-		}
-		return false
-	}
-	return false
-}
-
-// isForInOfDeclaration checks if a VariableDeclaration is the initializer of a
-// for-in/for-of loop (e.g., `for (var name in obj)`).
-func isForInOfDeclaration(node *ast.Node) *ast.Node {
-	if node == nil || node.Parent == nil {
-		return nil
-	}
-	declList := node.Parent
-	if declList == nil || declList.Kind != ast.KindVariableDeclarationList {
-		return nil
-	}
-	forStmt := declList.Parent
-	if forStmt == nil {
-		return nil
-	}
-	if ast.IsForInOrOfStatement(forStmt) {
-		return forStmt
-	}
-	return nil
-}
 
 // isDirectArrayDestructuredDef recreates ESTree's `def.name.parent.type ===
 // ArrayPattern` test for declaration bindings. tsgo stores defaults and rest
@@ -386,7 +172,7 @@ func isDirectArrayDestructuredDef(def *scope.Variable) bool {
 // as a redeclared destructuring with an initializer or for-in/of loop, but not
 // an ambient `declare var [x]: [T]` redeclaration).
 func hasDirectArrayDestructuredDef(lv *logicalVariable) bool {
-	for i, def := range lv.defs {
+	for i, def := range lv.Defs {
 		if isDirectArrayDestructuredDef(def) && (i == 0 || hasInitializerWrite(def)) {
 			return true
 		}
@@ -399,10 +185,10 @@ func hasDirectArrayDestructuredDef(lv *logicalVariable) bool {
 // intermediate ESTree node and intentionally do not match.
 func hasDirectArrayDestructuredRef(refs []classifiedReference) bool {
 	for _, ref := range refs {
-		if !ref.isWrite {
+		if !ref.IsWrite {
 			continue
 		}
-		parent := utils.ESTreeParent(ref.ref.Identifier)
+		parent := utils.ESTreeParent(ref.Ref.Identifier)
 		if parent != nil && parent.Kind == ast.KindArrayLiteralExpression &&
 			utils.IsInDestructuringAssignment(parent) {
 			return true
@@ -412,13 +198,13 @@ func hasDirectArrayDestructuredRef(refs []classifiedReference) bool {
 }
 
 func hasRestSpreadSibling(lv *logicalVariable) bool {
-	for _, def := range lv.defs {
+	for _, def := range lv.Defs {
 		if hasObjectRestSiblingDef(def) {
 			return true
 		}
 	}
-	for _, ref := range lv.refs {
-		if ref.isWrite && hasObjectRestSiblingRef(ref.ref.Identifier) {
+	for _, ref := range lv.Refs {
+		if ref.IsWrite && hasObjectRestSiblingRef(ref.Ref.Identifier) {
 			return true
 		}
 	}
@@ -1163,42 +949,28 @@ func reportUnusedImport(
 	)
 }
 
-func hasNonGlobalProgramScope(ctx rule.RuleContext) bool {
-	if ctx.Refs != nil {
-		return ctx.Refs.HasNonGlobalProgramScope()
-	}
-	sourceType := ctx.LanguageOptions.EffectiveSourceType()
-	if sourceType == "module" {
-		return true
-	}
-	if sourceType == "commonjs" && ctx.SourceFile != nil && ast.IsInJSFile(ctx.SourceFile.AsNode()) {
-		return true
-	}
-	return sourceType != "script" && ctx.SourceFile != nil && ast.IsExternalModule(ctx.SourceFile)
-}
-
 func reportNodeForVariable(lv *logicalVariable) *ast.Node {
-	varScope := lv.scope.VariableScope()
+	varScope := lv.Scope.VariableScope()
 	var lastWrite *ast.Node
 
-	for _, def := range lv.defs {
+	for _, def := range lv.Defs {
 		if def.ID != nil && hasInitializerWrite(def) {
 			if lastWrite == nil || def.ID.Pos() >= lastWrite.Pos() {
 				lastWrite = def.ID
 			}
 		}
 	}
-	for _, ref := range lv.refs {
-		if ref.isWrite && ref.ref.From.VariableScope() == varScope {
-			if lastWrite == nil || ref.ref.Identifier.Pos() >= lastWrite.Pos() {
-				lastWrite = ref.ref.Identifier
+	for _, ref := range lv.Refs {
+		if ref.IsWrite && ref.Ref.From.VariableScope() == varScope {
+			if lastWrite == nil || ref.Ref.Identifier.Pos() >= lastWrite.Pos() {
+				lastWrite = ref.Ref.Identifier
 			}
 		}
 	}
 	if lastWrite != nil {
 		return lastWrite
 	}
-	for _, def := range lv.defs {
+	for _, def := range lv.Defs {
 		if def.ID != nil {
 			return def.ID
 		}
@@ -1207,8 +979,8 @@ func reportNodeForVariable(lv *logicalVariable) *ast.Node {
 }
 
 func hasTypeOnlyReference(lv *logicalVariable) bool {
-	for _, ref := range lv.refs {
-		if isTypeOnlyReference(ref.ref.Identifier) {
+	for _, ref := range lv.Refs {
+		if typescriptutil.IsTypeOnlyReference(ref.Ref.Identifier) {
 			return true
 		}
 	}
@@ -1216,7 +988,7 @@ func hasTypeOnlyReference(lv *logicalVariable) bool {
 }
 
 func hasImportDefinition(lv *logicalVariable) bool {
-	for _, def := range lv.defs {
+	for _, def := range lv.Defs {
 		if def.Kind == scope.DefImport {
 			return true
 		}
@@ -1230,7 +1002,7 @@ func analyzeSourceFile(ctx rule.RuleContext, opts *Config) {
 	}
 
 	manager := scopeanalysis.Get(ctx, scope.Options{CollectReferences: true})
-	hasNonGlobalScope := hasNonGlobalProgramScope(ctx)
+	hasNonGlobalScope := typescriptutil.HasNonGlobalProgramScope(ctx)
 	inlineGlobals := ctx.Globals.InlineDeclarations()
 	trackInlineGlobals := len(inlineGlobals) > 0
 
@@ -1256,41 +1028,41 @@ func analyzeSourceFile(ctx rule.RuleContext, opts *Config) {
 		return libGlobals.Has(name)
 	}
 
-	for i := range collected.allVars {
-		lv := &collected.allVars[i]
-		if len(lv.defs) == 0 {
+	for i := range collected.AllVars {
+		lv := &collected.AllVars[i]
+		if len(lv.Defs) == 0 {
 			continue
 		}
-		if !opts.ReportUsedIgnorePattern && lv.eslintUsed {
+		if !opts.ReportUsedIgnorePattern && lv.EslintUsed {
 			continue
 		}
-		if !hasNonGlobalScope && lv.scope == manager.Global && isImplicitLibName(lv.name) {
+		if !hasNonGlobalScope && lv.Scope == manager.Global && isImplicitLibName(lv.Name) {
 			continue
 		}
 
 		// Mirror upstream: skip global-scope variables under vars: "local"
 		// before pattern checks and reportUsedIgnorePattern.
-		if lv.scope == manager.Global && !hasNonGlobalScope && opts.Vars == "local" {
+		if lv.Scope == manager.Global && !hasNonGlobalScope && opts.Vars == "local" {
 			continue
 		}
 
-		used := isVariableUsed(lv)
+		used := typescriptutil.IsVariableUsed(lv)
 		if used && !opts.ReportUsedIgnorePattern {
 			continue
 		}
 
-		def := lv.defs[0]
+		def := lv.Defs[0]
 
 		// destructuredArrayIgnorePattern is evaluated before category-specific
 		// ignore patterns, matching upstream's priority and message wording.
 		if opts.destructuredArrayIgnoreRe != nil &&
-			opts.destructuredArrayIgnoreRe.TestOrTimeout(lv.name) &&
-			(hasDirectArrayDestructuredDef(lv) || hasDirectArrayDestructuredRef(lv.refs)) {
+			opts.destructuredArrayIgnoreRe.TestOrTimeout(lv.Name) &&
+			(hasDirectArrayDestructuredDef(lv) || hasDirectArrayDestructuredRef(lv.Refs)) {
 			if opts.ReportUsedIgnorePattern && used {
 				reportNode := reportNodeForVariable(lv)
 				if reportNode != nil {
 					additional := ignorePatternAdditional(variableTypeArrayDestructure, opts, true)
-					ctx.ReportNode(reportNode, buildUsedIgnoredVarMessage(lv.name, additional))
+					ctx.ReportNode(reportNode, buildUsedIgnoredVarMessage(lv.Name, additional))
 				}
 			}
 			continue
@@ -1307,12 +1079,12 @@ func analyzeSourceFile(ctx rule.RuleContext, opts *Config) {
 			if opts.CaughtErrors == "none" {
 				continue
 			}
-			if opts.caughtErrorsIgnoreRe != nil && opts.caughtErrorsIgnoreRe.TestOrTimeout(lv.name) {
+			if opts.caughtErrorsIgnoreRe != nil && opts.caughtErrorsIgnoreRe.TestOrTimeout(lv.Name) {
 				if opts.ReportUsedIgnorePattern && used {
 					reportNode := reportNodeForVariable(lv)
 					if reportNode != nil {
 						additional := ignorePatternAdditional(variableTypeCatchClause, opts, true)
-						ctx.ReportNode(reportNode, buildUsedIgnoredVarMessage(lv.name, additional))
+						ctx.ReportNode(reportNode, buildUsedIgnoredVarMessage(lv.Name, additional))
 					}
 				}
 				continue
@@ -1322,12 +1094,12 @@ func analyzeSourceFile(ctx rule.RuleContext, opts *Config) {
 			if opts.Args == "none" {
 				continue
 			}
-			if opts.argsIgnoreRe != nil && opts.argsIgnoreRe.TestOrTimeout(lv.name) {
+			if opts.argsIgnoreRe != nil && opts.argsIgnoreRe.TestOrTimeout(lv.Name) {
 				if opts.ReportUsedIgnorePattern && used {
 					reportNode := reportNodeForVariable(lv)
 					if reportNode != nil {
 						additional := ignorePatternAdditional(variableTypeParameter, opts, true)
-						ctx.ReportNode(reportNode, buildUsedIgnoredVarMessage(lv.name, additional))
+						ctx.ReportNode(reportNode, buildUsedIgnoredVarMessage(lv.Name, additional))
 					}
 				}
 				continue
@@ -1339,12 +1111,12 @@ func analyzeSourceFile(ctx rule.RuleContext, opts *Config) {
 			}
 
 		default:
-			if opts.varsIgnoreRe != nil && opts.varsIgnoreRe.TestOrTimeout(lv.name) {
+			if opts.varsIgnoreRe != nil && opts.varsIgnoreRe.TestOrTimeout(lv.Name) {
 				if opts.ReportUsedIgnorePattern && used && def.Kind != scope.DefEnumMember {
 					reportNode := reportNodeForVariable(lv)
 					if reportNode != nil {
 						additional := ignorePatternAdditional(variableTypeVariable, opts, true)
-						ctx.ReportNode(reportNode, buildUsedIgnoredVarMessage(lv.name, additional))
+						ctx.ReportNode(reportNode, buildUsedIgnoredVarMessage(lv.Name, additional))
 					}
 				}
 				continue
@@ -1374,14 +1146,14 @@ func analyzeSourceFile(ctx rule.RuleContext, opts *Config) {
 		additional := ignorePatternAdditional(defVariableType(def, opts), opts, false)
 
 		if usedOnlyAsType {
-			ctx.ReportNode(reportNode, buildUsedOnlyAsTypeMessage(lv.name, assigned, additional))
+			ctx.ReportNode(reportNode, buildUsedOnlyAsTypeMessage(lv.Name, assigned, additional))
 			continue
 		}
 
-		msg := buildUnusedVarMessage(lv.name, assigned, additional)
-		if len(lv.defs) == 1 && def.Kind == scope.DefImport {
+		msg := buildUnusedVarMessage(lv.Name, assigned, additional)
+		if len(lv.Defs) == 1 && def.Kind == scope.DefImport {
 			if importNode := importBindingNode(def); importNode != nil {
-				mayBeJSXFactory := lv.keepJSXImport || collected.mayBeCompilerJSXBinding(ctx, lv.name)
+				mayBeJSXFactory := lv.KeepJSXImport || collected.mayBeCompilerJSXBinding(ctx, lv.Name)
 				reportUnusedImport(
 					ctx,
 					reportNode,
@@ -1446,7 +1218,7 @@ func analyzeSourceFile(ctx rule.RuleContext, opts *Config) {
 			if !hasNonGlobalScope && manager.Global.ByName[inlineGlobal.Name] != nil {
 				continue
 			}
-			if hasInlineGlobalReadUse(collected.unresolvedByName[inlineGlobal.Name], globalVarScope) {
+			if typescriptutil.HasInlineGlobalReadUse(collected.unresolvedByName[inlineGlobal.Name], globalVarScope) {
 				continue
 			}
 			ctx.ReportRange(inlineGlobal.NameRanges[0], buildUnusedVarMessage(inlineGlobal.Name, false, ""))
