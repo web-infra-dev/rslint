@@ -35,8 +35,14 @@ var RequireSpreadParenthesesRule = rule.Rule{
 	},
 }
 
+const (
+	asyncStmtPrefix = "async () => {\n"
+	asyncStmtSuffix = "\n}"
+)
+
 func runRule(ctx rule.RuleContext, parseSourceFile sourceFileParser) rule.RuleListeners {
-	if ctx.SourceFile == nil {
+	sf := ctx.SourceFile
+	if sf == nil {
 		return nil
 	}
 	// Realign top-level `await` parsing with the configured sourceType when
@@ -47,18 +53,30 @@ func runRule(ctx rule.RuleContext, parseSourceFile sourceFileParser) rule.RuleLi
 		walkReparsedSourceFile(ctx, forceModule, parseSourceFile)
 		return nil
 	}
+	// In module mode, tsgo's `parsePropertyName` restores
+	// `statementHasAwaitIdentifier` after parsing a `ComputedPropertyName`, so
+	// top-level statements whose only `await` sits in an object/class computed
+	// key skip `reparseTopLevelAwait` even in `.mjs` or files with `export`.
+	if !sf.IsDeclarationFile && sf.ScriptKind != core.ScriptKindJSON &&
+		ctx.LanguageOptions.EffectiveSourceType() == "module" &&
+		strings.IndexByte(sf.Text(), '[') >= 0 &&
+		utils.SourceFileMayHaveIdentifier(sf, "await") &&
+		fileHasPendingComputedKeyAwait(sf) {
+		walkModuleStatements(ctx, sf, parseSourceFile, nil)
+		return nil
+	}
 	checkSpread := func(node *ast.Node) {
 		argument := node.Expression()
 		if !shouldRequireParentheses(argument, node.Kind) {
 			return
 		}
-		reportSpreadArgument(ctx, ctx.SourceFile, node, argument, nil)
+		reportSpreadArgument(ctx, sf, node, argument, 0, nil)
 	}
 	listeners := rule.RuleListeners{
 		ast.KindSpreadElement:    checkSpread,
 		ast.KindSpreadAssignment: checkSpread,
 	}
-	if ctx.SourceFile.LanguageVariant == core.LanguageVariantJSX {
+	if sf.LanguageVariant == core.LanguageVariantJSX {
 		listeners[ast.KindJsxSpreadAttribute] = checkSpread
 	}
 	return listeners
@@ -89,7 +107,7 @@ func reparseGoal(ctx rule.RuleContext) (forceModule bool, ok bool) {
 	// on `Identifier("await")` tokens (module mode) and stamps
 	// `NodeFlagsAwaitContext` onto reparsed top-level statements (forced mode).
 	if wantModule {
-		if !hasAwaitIdentifier(sf) {
+		if !hasAwaitIdentifierInNode(sf.AsNode()) {
 			return false, false
 		}
 	} else if !hasTopLevelAwaitContextStatement(sf) {
@@ -105,7 +123,7 @@ func isForcedOrJSXModuleIndicator(sf *ast.SourceFile) bool {
 		ast.IsJsxFragment(indicator)
 }
 
-func hasAwaitIdentifier(sf *ast.SourceFile) bool {
+func hasAwaitIdentifierInNode(root *ast.Node) bool {
 	found := false
 	var visit func(*ast.Node) bool
 	visit = func(node *ast.Node) bool {
@@ -118,7 +136,7 @@ func hasAwaitIdentifier(sf *ast.SourceFile) bool {
 		}
 		return node.ForEachChild(visit)
 	}
-	sf.Node.ForEachChild(visit)
+	root.ForEachChild(visit)
 	return found
 }
 
@@ -134,6 +152,69 @@ func hasTopLevelAwaitContextStatement(sf *ast.SourceFile) bool {
 	return false
 }
 
+func fileHasPendingComputedKeyAwait(sf *ast.SourceFile) bool {
+	if sf.Statements == nil {
+		return false
+	}
+	for _, stmt := range sf.Statements.Nodes {
+		if hasPendingComputedKeyAwait(stmt) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasPendingComputedKeyAwait(stmt *ast.Node) bool {
+	if stmt.Flags&ast.NodeFlagsAwaitContext != 0 {
+		return false
+	}
+	found := false
+	var visit func(*ast.Node) bool
+	visit = func(node *ast.Node) bool {
+		if utils.IsJSDocSyntaxNode(node) || ast.HasSyntacticModifier(node, ast.ModifierFlagsAmbient) {
+			return false
+		}
+		switch {
+		case node.Kind == ast.KindComputedPropertyName:
+			if node.Flags&ast.NodeFlagsAwaitContext == 0 && hasAwaitIdentifierInNode(node) {
+				found = true
+				return true
+			}
+			return false
+		case node.Kind == ast.KindPropertyDeclaration,
+			ast.IsFunctionLikeOrClassStaticBlockDeclaration(node):
+			// Only decorators and computed property/method/accessor names
+			// evaluate in the enclosing Await context; field initializers,
+			// parameters, function bodies, and static blocks do not.
+			return visitDecoratorsAndComputedName(node, visit)
+		case node.Kind == ast.KindEnumDeclaration,
+			node.Kind == ast.KindModuleDeclaration,
+			node.Kind == ast.KindInterfaceDeclaration,
+			node.Kind == ast.KindTypeAliasDeclaration,
+			node.Kind == ast.KindPropertySignature,
+			ast.IsTypeNode(node):
+			return false
+		}
+		return node.ForEachChild(visit)
+	}
+	visit(stmt)
+	return found
+}
+
+func visitDecoratorsAndComputedName(node *ast.Node, visit func(*ast.Node) bool) bool {
+	if mods := node.Modifiers(); mods != nil {
+		for _, mod := range mods.Nodes {
+			if mod.Kind == ast.KindDecorator && visit(mod) {
+				return true
+			}
+		}
+	}
+	if name := node.Name(); name != nil && name.Kind == ast.KindComputedPropertyName {
+		return visit(name)
+	}
+	return false
+}
+
 func walkReparsedSourceFile(ctx rule.RuleContext, forceModule bool, parseSourceFile sourceFileParser) {
 	reparsed := parseSourceFile(ast.SourceFileParseOptions{
 		FileName:                       ctx.SourceFile.FileName(),
@@ -145,32 +226,218 @@ func walkReparsedSourceFile(ctx rule.RuleContext, forceModule bool, parseSourceF
 	}
 	ast.SetParentInChildren(reparsed.AsNode())
 
+	validateFix := newHostBoundaryValidator(ctx.SourceFile, parseSourceFile)
+	if forceModule {
+		walkModuleStatements(ctx, reparsed, parseSourceFile, validateFix)
+		return
+	}
+
+	visitSpreadsInNode(reparsed.AsNode(), reparsed.LanguageVariant == core.LanguageVariantJSX, func(node *ast.Node) {
+		argument := node.Expression()
+		if !shouldRequireParentheses(argument, node.Kind) {
+			return
+		}
+		reportSpreadArgument(ctx, reparsed, node, argument, 0, validateFix)
+	})
+}
+
+func newHostBoundaryValidator(
+	hostFile *ast.SourceFile,
+	parseSourceFile sourceFileParser,
+) func(boundary spreadBoundary, insertStart int) bool {
 	// Collect host spread boundaries lazily once per file so ordinary spreads
 	// whose boundaries agree across both ASTs skip redundant full-file parses.
 	var hostSpreads map[spreadBoundary]struct{}
 	hostSpreadsBuilt := false
-	validateFix := func(boundary spreadBoundary, insertStart int) bool {
+	return func(boundary spreadBoundary, insertStart int) bool {
 		if !hostSpreadsBuilt {
-			hostSpreads = collectHostSpreads(ctx.SourceFile)
+			hostSpreads = collectHostSpreadsInNode(hostFile, hostFile.AsNode())
 			hostSpreadsBuilt = true
 		}
 		if _, ok := hostSpreads[boundary]; ok {
 			return true
 		}
-		return fixParsesCleanly(ctx.SourceFile, insertStart, boundary.argEnd, parseSourceFile)
+		return fixParsesCleanly(hostFile, insertStart, boundary.argEnd, parseSourceFile)
 	}
-
-	visitSpreads(reparsed, func(node *ast.Node) {
-		argument := node.Expression()
-		if !shouldRequireParentheses(argument, node.Kind) {
-			return
-		}
-		reportSpreadArgument(ctx, reparsed, node, argument, validateFix)
-	})
 }
 
-func visitSpreads(sf *ast.SourceFile, fn func(*ast.Node)) {
+func walkModuleStatements(
+	ctx rule.RuleContext,
+	sf *ast.SourceFile,
+	parseSourceFile sourceFileParser,
+	fileValidator func(boundary spreadBoundary, insertStart int) bool,
+) {
+	if sf.Statements == nil {
+		return
+	}
+	stmts := sf.Statements.Nodes
 	checkJSX := sf.LanguageVariant == core.LanguageVariantJSX
+	for i := 0; i < len(stmts); {
+		stmt := stmts[i]
+		if !hasPendingComputedKeyAwait(stmt) {
+			visitSpreadsInNode(stmt, checkJSX, func(node *ast.Node) {
+				argument := node.Expression()
+				if !shouldRequireParentheses(argument, node.Kind) {
+					return
+				}
+				reportSpreadArgument(ctx, sf, node, argument, 0, fileValidator)
+			})
+			i++
+			continue
+		}
+
+		// Try to reparse this single statement in an explicit Await context
+		// first; if a regex literal inside the computed key crossed `;` onto
+		// following statements on the same line, extend to the same-line run.
+		endIdx := i
+		wrapped, offsetDelta, ok := parseWrappedModuleStatements(sf, stmts[i:i+1], parseSourceFile)
+		if !ok {
+			if sameLineEnd := sameLineStatementEndIndex(stmts, i, sf); sameLineEnd > i {
+				endIdx = sameLineEnd
+				wrapped, offsetDelta, ok = parseWrappedModuleStatements(sf, stmts[i:endIdx+1], parseSourceFile)
+			}
+		}
+		if ok {
+			validator := fileValidator
+			if validator == nil {
+				validator = newHostStatementsValidator(ctx.SourceFile, stmts[i:endIdx+1], parseSourceFile)
+			}
+			visitSpreadsInNode(wrapped.block, checkJSX, func(node *ast.Node) {
+				argument := node.Expression()
+				if !shouldRequireParentheses(argument, node.Kind) {
+					return
+				}
+				reportSpreadArgument(ctx, wrapped.file, node, argument, offsetDelta, validator)
+			})
+		}
+		i = endIdx + 1
+	}
+}
+
+type wrappedStatementAST struct {
+	file  *ast.SourceFile
+	block *ast.Node
+}
+
+func parseWrappedModuleStatements(
+	sf *ast.SourceFile,
+	stmts []*ast.Node,
+	parseSourceFile sourceFileParser,
+) (wrappedStatementAST, int, bool) {
+	first := stmts[0]
+	last := stmts[len(stmts)-1]
+	stmtStart := scanner.GetTokenPosOfNode(first, sf, false)
+	stmtEnd := last.End()
+	text := sf.Text()
+	if stmtStart < 0 || stmtEnd <= stmtStart || stmtEnd > len(text) {
+		return wrappedStatementAST{}, 0, false
+	}
+
+	sliceText := maskLeadingExportModifier(first, sf, text[stmtStart:stmtEnd], stmtStart)
+	wrappedText := asyncStmtPrefix + sliceText + asyncStmtSuffix
+	wrappedFile := parseSourceFile(ast.SourceFileParseOptions{
+		FileName: sf.FileName(),
+		PathKey:  sf.PathKey(),
+	}, wrappedText, sf.ScriptKind)
+	if len(wrappedFile.Diagnostics()) > 0 || len(wrappedFile.JSDiagnostics()) > 0 {
+		return wrappedStatementAST{}, 0, false
+	}
+	if wrappedFile.Statements == nil || len(wrappedFile.Statements.Nodes) != 1 {
+		return wrappedStatementAST{}, 0, false
+	}
+	exprStmt := wrappedFile.Statements.Nodes[0]
+	if exprStmt.Kind != ast.KindExpressionStatement {
+		return wrappedStatementAST{}, 0, false
+	}
+	arrow := exprStmt.Expression()
+	if arrow == nil || arrow.Kind != ast.KindArrowFunction || arrow.Body() == nil {
+		return wrappedStatementAST{}, 0, false
+	}
+	ast.SetParentInChildren(wrappedFile.AsNode())
+	return wrappedStatementAST{file: wrappedFile, block: arrow.Body()}, stmtStart - len(asyncStmtPrefix), true
+}
+
+// Replaces top-level `export` (and `default` on named declarations) with
+// equal-length spaces so the statement parses inside `async () => { ... }`
+// while preserving exact byte offsets for every remaining token.
+func maskLeadingExportModifier(stmt *ast.Node, sf *ast.SourceFile, sliceText string, stmtStart int) string {
+	mods := stmt.Modifiers()
+	if mods == nil {
+		return sliceText
+	}
+	var buf []byte
+	for _, mod := range mods.Nodes {
+		if mod.Kind != ast.KindExportKeyword &&
+			(mod.Kind != ast.KindDefaultKeyword || stmt.Name() == nil) {
+			continue
+		}
+		modStart := scanner.GetTokenPosOfNode(mod, sf, false) - stmtStart
+		modEnd := mod.End() - stmtStart
+		if modStart < 0 || modEnd <= modStart || modEnd > len(sliceText) {
+			continue
+		}
+		if buf == nil {
+			buf = []byte(sliceText)
+		}
+		for j := modStart; j < modEnd; j++ {
+			buf[j] = ' '
+		}
+	}
+	if buf == nil {
+		return sliceText
+	}
+	return string(buf)
+}
+
+func sameLineStatementEndIndex(stmts []*ast.Node, startIdx int, sf *ast.SourceFile) int {
+	text := sf.Text()
+	idx := startIdx
+	for idx+1 < len(stmts) {
+		nextStart := scanner.GetTokenPosOfNode(stmts[idx+1], sf, false)
+		if hasLineTerminator(text[stmts[idx].End():nextStart]) {
+			break
+		}
+		idx++
+	}
+	return idx
+}
+
+func hasLineTerminator(s string) bool {
+	for i := range len(s) {
+		switch s[i] {
+		case '\n', '\r':
+			return true
+		case 0xe2: // UTF-8 lead byte for U+2028 (E2 80 A8) and U+2029 (E2 80 A9)
+			if i+2 < len(s) && s[i+1] == 0x80 && (s[i+2] == 0xa8 || s[i+2] == 0xa9) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func newHostStatementsValidator(
+	hostFile *ast.SourceFile,
+	hostStmts []*ast.Node,
+	parseSourceFile sourceFileParser,
+) func(boundary spreadBoundary, insertStart int) bool {
+	var hostSpreads map[spreadBoundary]struct{}
+	hostSpreadsBuilt := false
+	return func(boundary spreadBoundary, insertStart int) bool {
+		if !hostSpreadsBuilt {
+			for _, stmt := range hostStmts {
+				hostSpreads = appendHostSpreadsInNode(hostFile, stmt, hostSpreads)
+			}
+			hostSpreadsBuilt = true
+		}
+		if _, ok := hostSpreads[boundary]; ok {
+			return true
+		}
+		return fixParsesCleanly(hostFile, insertStart, boundary.argEnd, parseSourceFile)
+	}
+}
+
+func visitSpreadsInNode(root *ast.Node, checkJSX bool, fn func(*ast.Node)) {
 	var visit func(*ast.Node) bool
 	visit = func(node *ast.Node) bool {
 		if expression := utils.JSDocTypeCastExpression(node); expression != nil {
@@ -191,12 +458,19 @@ func visitSpreads(sf *ast.SourceFile, fn func(*ast.Node)) {
 		node.ForEachChild(visit)
 		return false
 	}
-	sf.Node.ForEachChild(visit)
+	root.ForEachChild(visit)
 }
 
-func collectHostSpreads(sf *ast.SourceFile) map[spreadBoundary]struct{} {
-	var spreads map[spreadBoundary]struct{}
-	visitSpreads(sf, func(node *ast.Node) {
+func collectHostSpreadsInNode(sf *ast.SourceFile, root *ast.Node) map[spreadBoundary]struct{} {
+	return appendHostSpreadsInNode(sf, root, nil)
+}
+
+func appendHostSpreadsInNode(
+	sf *ast.SourceFile,
+	root *ast.Node,
+	spreads map[spreadBoundary]struct{},
+) map[spreadBoundary]struct{} {
+	visitSpreadsInNode(root, sf.LanguageVariant == core.LanguageVariantJSX, func(node *ast.Node) {
 		argument := node.Expression()
 		if argument == nil {
 			return
@@ -222,6 +496,7 @@ func reportSpreadArgument(
 	sourceFile *ast.SourceFile,
 	node *ast.Node,
 	argument *ast.Node,
+	offsetDelta int,
 	validateFix func(boundary spreadBoundary, insertStart int) bool,
 ) {
 	// In tsgo, destructuring assignment rest targets (`[...a as any] = arr`,
@@ -233,22 +508,22 @@ func reportSpreadArgument(
 
 	boundary := spreadBoundary{
 		kind:     node.Kind,
-		argPos:   argument.Pos(),
-		argStart: scanner.GetTokenPosOfNode(argument, sourceFile, false),
-		argEnd:   argument.End(),
+		argPos:   argument.Pos() + offsetDelta,
+		argStart: scanner.GetTokenPosOfNode(argument, sourceFile, false) + offsetDelta,
+		argEnd:   argument.End() + offsetDelta,
 	}
 	ctx.ReportRangeWithDeferredFixes(
 		core.NewTextRange(boundary.argStart, boundary.argEnd),
 		requireSpreadParenthesesMessage,
 		func() []rule.RuleFix {
-			insertStart, ok := leadingFixInsertPos(sourceFile, boundary.argPos, boundary.argStart)
+			insertStart, ok := leadingFixInsertPos(ctx.SourceFile, boundary.argPos, boundary.argStart)
 			if !ok {
 				return nil
 			}
-			// When the rule reparsed under a different module goal than the host
-			// program and this spread's boundary differs from the host AST,
-			// withhold edits that the host parser cannot parse cleanly on the
-			// next pass.
+			// When the rule reparsed under a different module/await goal than
+			// the host program and this spread's boundary differs from the host
+			// AST, withhold edits that the host parser cannot parse cleanly on
+			// the next pass.
 			if validateFix != nil && !validateFix(boundary, insertStart) {
 				return nil
 			}

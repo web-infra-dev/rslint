@@ -161,6 +161,24 @@ func TestRequireSpreadParenthesesSourceOnlyModuleTopLevelAwait(t *testing.T) {
 		assert.Equal(t, 1, afterParses)
 	})
 
+	t.Run("resolves top-level await regex in computed object and class keys in .mjs", func(t *testing.T) {
+		t.Parallel()
+		const input = "const table = { [String(...await /a,b/g.exec(\"a,b\"))]: 1 };\n" +
+			"class C { [await /id(...foo|bar)/g.test(\"id" + "bar\")]() {} [String(...await /a,b/g.exec(\"a,b\"))] = 1; }\n"
+		const want = "const table = { [String(...(await /a,b/g.exec(\"a,b\")))]: 1 };\n" +
+			"class C { [await /id(...foo|bar)/g.test(\"id" + "bar\")]() {} [String(...(await /a,b/g.exec(\"a,b\")))] = 1; }\n"
+
+		diagnostics, output, parseCount := runSourceOnlyWithParseCount(t, "sample.mjs", input, nil, "module", rule.EditDemandAll)
+		assert.Equal(t, 2, len(diagnostics))
+		assert.Equal(t, want, output)
+		// 2 wrapped statement parses + 2 host-parse safety checks for the 2 ambiguous spreads.
+		assert.Equal(t, 4, parseCount)
+
+		afterDiagnostics, _, afterParses := runSourceOnlyWithParseCount(t, "sample.mjs", output, nil, "module", rule.EditDemandAll)
+		assert.Equal(t, 0, len(afterDiagnostics))
+		assert.Equal(t, 2, afterParses)
+	})
+
 	t.Run("reparses JSX-inferred module indicator in script mode", func(t *testing.T) {
 		t.Parallel()
 		const input = "const el = <div />;\nconst await = 2;\nconsole.log(...await / 2 && [1], 4 / -2);"
@@ -231,6 +249,30 @@ func TestRequireSpreadParenthesesReparseCount(t *testing.T) {
 			fileName:       "sample.js",
 			prefix:         "console.log(...await /a,b/g.exec(\"a,b\"));\n",
 			wantFixedPref:  "console.log(...(await /a,b/g.exec(\"a,b\")));\n",
+			wantDiags:      spreadCount + 1,
+			wantParseCount: 2,
+		},
+		{
+			name:           "mjs with await only in comment performs zero rule reparses",
+			fileName:       "sample.mjs",
+			prefix:         "// await\n",
+			wantFixedPref:  "// await\n",
+			wantDiags:      spreadCount,
+			wantParseCount: 0,
+		},
+		{
+			name:           "mjs with await inside async function computed key performs zero rule reparses",
+			fileName:       "sample.mjs",
+			prefix:         "async function f() { return { [String(...(await /a,b/g.exec(\"a,b\")))]: 1 }; }\n",
+			wantFixedPref:  "async function f() { return { [String(...(await /a,b/g.exec(\"a,b\")))]: 1 }; }\n",
+			wantDiags:      spreadCount,
+			wantParseCount: 0,
+		},
+		{
+			name:           "mjs with one computed-key await spread plus 200 ordinary spreads parses twice total",
+			fileName:       "sample.mjs",
+			prefix:         "const table = { [String(...await /a,b/g.exec(\"a,b\"))]: 1 };\n",
+			wantFixedPref:  "const table = { [String(...(await /a,b/g.exec(\"a,b\")))]: 1 };\n",
 			wantDiags:      spreadCount + 1,
 			wantParseCount: 2,
 		},

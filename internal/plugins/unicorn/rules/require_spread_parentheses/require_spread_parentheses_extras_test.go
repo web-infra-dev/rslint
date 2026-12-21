@@ -63,6 +63,39 @@ func TestRequireSpreadParenthesesExtras(t *testing.T) {
 				FileName:        "example.jsx",
 				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
 			},
+			// Top-level `await /regex/` inside object/class computed keys in ES modules
+			// (with or without `export {}`, and in `.mjs`): regexes that resemble spreads
+			// must produce zero diagnostics and never be rewritten.
+			{
+				Code:            `const table = { [await /id(...foo|bar)/g.test("id` + `bar")]: 1 };`,
+				FileName:        "sample.mjs",
+				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+			},
+			{
+				Code:            `export {}; const table = { [await /id(...foo|bar)/g.test("id` + `bar")]: 1 };`,
+				FileName:        "example.js",
+				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+			},
+			{
+				Code:            `const table = { [await /id(...foo|bar)/g.test("id` + `bar")]: 1 };`,
+				FileName:        "example.js",
+				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+			},
+			{
+				Code:            `class C { [await /id(...foo|bar)/g.test("id` + `bar")] = 1; static [await /id(...foo|bar)/g.test("id` + `bar")]() {} }`,
+				FileName:        "sample.mjs",
+				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+			},
+			{
+				Code:            `const table = { [await /a]: 1, [[fn(...b + c)]/g]: 2 };`,
+				FileName:        "sample.mjs",
+				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+			},
+			{
+				Code:            `const a = { [await /x]: 1 }; fn(...b + c); const z = { [[y]/g]: 2 };`,
+				FileName:        "sample.mjs",
+				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+			},
 			// Invalid ESM syntax using bare/divided `await` produces no diagnostics or bogus edits in module mode.
 			{
 				Code:            "const obj = { ...await };",
@@ -320,6 +353,97 @@ func TestRequireSpreadParenthesesExtras(t *testing.T) {
 				FileName:        "example.js",
 				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
 				Errors:          []rule_tester.InvalidTestCaseError{spreadParenError(1, 18, 1, 34)},
+			},
+			// Top-level `await /regex/` inside object and class computed keys in ES modules
+			// (`.mjs`, `.js` with or without `export {}`, and `export const`): parentheses must
+			// wrap the full `AwaitExpression`, never cut inside the regex literal.
+			{
+				Code:            `const table = { [String(...await /a,b/g.exec("a,b"))]: 1 };`,
+				FileName:        "sample.mjs",
+				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+				Output:          []string{`const table = { [String(...(await /a,b/g.exec("a,b")))]: 1 };`},
+				Errors:          []rule_tester.InvalidTestCaseError{spreadParenError(1, 28, 1, 52)},
+			},
+			{
+				Code:            `export {}; const table = { [String(...await /a,b/g.exec("a,b"))]: 1 };`,
+				FileName:        "example.js",
+				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+				Output:          []string{`export {}; const table = { [String(...(await /a,b/g.exec("a,b")))]: 1 };`},
+				Errors:          []rule_tester.InvalidTestCaseError{spreadParenError(1, 39, 1, 63)},
+			},
+			{
+				Code:            `const table = { [String(...await /a,b/g.exec("a,b"))]: 1 };`,
+				FileName:        "example.js",
+				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+				Output:          []string{`const table = { [String(...(await /a,b/g.exec("a,b")))]: 1 };`},
+				Errors:          []rule_tester.InvalidTestCaseError{spreadParenError(1, 28, 1, 52)},
+			},
+			{
+				Code:            `export const table = { [String(...await /a,b/g.exec("a,b"))]: 1 };`,
+				FileName:        "sample.mjs",
+				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+				Output:          []string{`export const table = { [String(...(await /a,b/g.exec("a,b")))]: 1 };`},
+				Errors:          []rule_tester.InvalidTestCaseError{spreadParenError(1, 35, 1, 59)},
+			},
+			{
+				Code:            `class C { [String(...await /a,b/g.exec("a,b"))] = 1; }`,
+				FileName:        "sample.mjs",
+				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+				Output:          []string{`class C { [String(...(await /a,b/g.exec("a,b")))] = 1; }`},
+				Errors:          []rule_tester.InvalidTestCaseError{spreadParenError(1, 22, 1, 46)},
+			},
+			{
+				Code:            `class C { [String(...await /a,b/g.exec("a,b"))]() {} }`,
+				FileName:        "sample.mjs",
+				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+				Output:          []string{`class C { [String(...(await /a,b/g.exec("a,b")))]() {} }`},
+				Errors:          []rule_tester.InvalidTestCaseError{spreadParenError(1, 22, 1, 46)},
+			},
+			{
+				Code:            `const C = class { static get [String(...await /a,b/g.exec("a,b"))]() { return 1; } };`,
+				FileName:        "sample.mjs",
+				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+				Output:          []string{`const C = class { static get [String(...(await /a,b/g.exec("a,b")))]() { return 1; } };`},
+				Errors:          []rule_tester.InvalidTestCaseError{spreadParenError(1, 41, 1, 65)},
+			},
+			{
+				Code:            `@dec({ [String(...await /a,b/g.exec("a,b"))]: 1 }) export class C {}`,
+				FileName:        "example.ts",
+				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+				Output:          []string{`@dec({ [String(...(await /a,b/g.exec("a,b")))]: 1 }) export class C {}`},
+				Errors:          []rule_tester.InvalidTestCaseError{spreadParenError(1, 19, 1, 43)},
+			},
+			// Computed key inside a spread argument whose regex crosses `}`: reports exact ESM range
+			// without inserting `)` inside the regex literal.
+			{
+				Code:            `fn(...cond || { [await /a]: 1 }, { [[b]/g]: 2 });`,
+				FileName:        "sample.mjs",
+				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+				Output:          []string{`fn(...(cond || { [await /a]: 1 }, { [[b]/g]: 2 }));`},
+				Errors:          []rule_tester.InvalidTestCaseError{spreadParenError(1, 7, 1, 48)},
+			},
+			// Computed key whose parenthesized spread would fail host parsing: reports exact ESM range
+			// and withholds autofix.
+			{
+				Code:            `const table = { [{ ...await /a, b: 1/g }.x]: 1 };`,
+				FileName:        "sample.mjs",
+				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+				Errors:          []rule_tester.InvalidTestCaseError{spreadParenError(1, 23, 1, 39)},
+			},
+			// Class field initializers are not in top-level Await context (`await` stays an identifier).
+			{
+				Code:            `class C { x = { [String(...await / 2 && [1], 4 / -2)]: 1 }; }`,
+				FileName:        "sample.mjs",
+				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+				Output:          []string{`class C { x = { [String(...(await / 2 && [1]), 4 / -2)]: 1 }; }`},
+				Errors:          []rule_tester.InvalidTestCaseError{spreadParenError(1, 28, 1, 44)},
+			},
+			// CommonJS computed key keeps division semantics and autofixes cleanly.
+			{
+				Code:     "const await = 2;\nconst table = { [String(...await / 2 && [1], 4 / -2)]: 1 };",
+				FileName: "sample.cjs",
+				Output:   []string{"const await = 2;\nconst table = { [String(...(await / 2 && [1]), 4 / -2)]: 1 };"},
+				Errors:   []rule_tester.InvalidTestCaseError{spreadParenError(2, 28, 2, 44)},
 			},
 			// Explicit script mode preserves Identifier `await` and division semantics.
 			{
