@@ -13,6 +13,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
+	"github.com/web-infra-dev/rslint/internal/plugins/typescript/typescriptutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
@@ -527,11 +528,6 @@ func buildParsedNamingOptions(options []any) *parsedNamingOptions {
 				bucket = bucket[: i+1 : i+1]
 				break
 			}
-		}
-		// Exported declarations never receive the unused modifier, even when
-		// the selector does not explicitly mention exported.
-		if needed&modifierUnused != 0 && supportedMods&modifierExported != 0 {
-			needed |= modifierExported
 		}
 		parsed.selectorsByKind[index] = bucket
 		parsed.neededModifiers[index] = needed
@@ -1491,8 +1487,8 @@ func getModifiers(
 	sel selectorKind,
 	name string,
 	reExports *reExportIndex,
+	unusedVars **typescriptutil.UnusedVariablesIndex,
 	destructured bool,
-	refInfo *referencedInfo,
 	needed modifierKind,
 ) modifierKind {
 	var mods modifierKind
@@ -1609,28 +1605,12 @@ func getModifiers(
 		mods |= modifierDestructured
 	}
 
-	// Unused check - only scope-participating declarations (not members or
-	// imports) can be unused.
-	// - FunctionExpression's internal name lives in FunctionExpressionNameScope,
-	//   which upstream's collectUnusedVariables skips (never `unused`).
-	// - ClassExpression resolves `unused` independently of `exported` by walking
-	//   outward from its enclosing lexical scope, matching upstream's
-	//   `isUnused(id.name, getScope(node).upper)`.
-	// - All other declarations are never `unused` when exported; otherwise check
-	//   references to the declaration's own identifier symbol.
-	if needed&modifierUnused != 0 && sel&selectorUnusedSupported != 0 {
-		switch node.Kind {
-		case ast.KindFunctionExpression:
-			// Upstream skips FunctionExpressionNameScope when collecting unused variables.
-		case ast.KindClassExpression:
-			if isClassExpressionOuterUnused(ctx, node, name, reExports, refInfo) {
-				mods |= modifierUnused
-			}
-		default:
-			if mods&modifierExported == 0 && isUnusedByNameNode(ctx, nameNode, refInfo) {
-				mods |= modifierUnused
-			}
-		}
+	// Unused check: matches upstream's `isUnused(name, initialScope)` via the
+	// shared per-file `typescriptutil.UnusedVariables` index, evaluated
+	// independently of `exported`.
+	if needed&modifierUnused != 0 && sel&selectorUnusedSupported != 0 &&
+		isIdentifierUnused(ctx, unusedVars, node, sel, name) {
+		mods |= modifierUnused
 	}
 
 	// Const check for variables only (upstream never attaches `const` to enums;
@@ -1743,123 +1723,6 @@ func isGlobalScope(node *ast.Node, sel selectorKind) bool {
 	}
 
 	return false
-}
-
-type referencedInfo struct {
-	symbols        map[*ast.Symbol]bool
-	shorthandNames map[string]bool // names used in shorthand property assignments
-}
-
-func getReferencedInfo(ctx *rule.RuleContext) *referencedInfo {
-	if ctx.Refs != nil {
-		return nil
-	}
-	return collectReferencedSymbols(ctx)
-}
-
-// collectReferencedSymbols walks the source file and collects all symbols that are referenced
-// (i.e., used in a non-declaration context). This is used to detect the "unused" modifier.
-//
-// The symbol set is only ever queried for symbols of declaration names in this file,
-// and any reference resolving to such a symbol is an identifier with the same text as
-// the declared name. So the walk first gathers all declaration-name texts in one
-// pure-syntax pass, then consults the checker only for identifiers matching one of
-// them — GetSymbolAtLocation is expensive (property accesses trigger lazy type
-// checking; failed resolutions trigger spelling suggestions).
-func collectReferencedSymbols(ctx *rule.RuleContext) *referencedInfo {
-	if ctx.TypeChecker == nil {
-		return nil
-	}
-
-	declNames := make(map[string]bool)
-	var collectDeclNames func(node *ast.Node)
-	collectDeclNames = func(node *ast.Node) {
-		if node == nil {
-			return
-		}
-		if node.Kind == ast.KindIdentifier && node.Parent != nil &&
-			ast.GetNameOfDeclaration(node.Parent) == node {
-			declNames[node.AsIdentifier().Text] = true
-		}
-		node.ForEachChild(func(child *ast.Node) bool {
-			collectDeclNames(child)
-			return false
-		})
-	}
-	collectDeclNames(&ctx.SourceFile.Node)
-
-	info := &referencedInfo{
-		symbols:        make(map[*ast.Symbol]bool),
-		shorthandNames: make(map[string]bool),
-	}
-	var walk func(node *ast.Node)
-	walk = func(node *ast.Node) {
-		if node == nil {
-			return
-		}
-
-		if node.Kind == ast.KindIdentifier {
-			parent := node.Parent
-			isDeclarationName := parent != nil && ast.GetNameOfDeclaration(parent) == node
-			if !isDeclarationName && declNames[node.AsIdentifier().Text] {
-				sym := ctx.TypeChecker.GetSymbolAtLocation(node)
-				if sym != nil {
-					info.symbols[sym] = true
-				}
-			}
-		}
-		// ShorthandPropertyAssignment `{ foo }` references the variable `foo`,
-		// but GetSymbolAtLocation returns the property symbol, not the variable
-		// symbol. Track names so isUnused can check by name as fallback.
-		if node.Kind == ast.KindShorthandPropertyAssignment {
-			nameNode := ast.GetNameOfDeclaration(node)
-			if nameNode != nil && nameNode.Kind == ast.KindIdentifier {
-				info.shorthandNames[nameNode.AsIdentifier().Text] = true
-			}
-		}
-
-		node.ForEachChild(func(child *ast.Node) bool {
-			walk(child)
-			return false
-		})
-	}
-
-	walk(&ctx.SourceFile.Node)
-	return info
-}
-
-// isUnusedByNameNode checks if a specific identifier node is unused by looking up
-// its symbol directly, rather than going through the declaration node.
-// This correctly handles individual bindings in destructuring patterns.
-func isUnusedByNameNode(ctx *rule.RuleContext, nameNode *ast.Node, refInfo *referencedInfo) bool {
-	if nameNode == nil {
-		return false
-	}
-	if ctx.Refs != nil {
-		symbol := utils.BindingNameSymbol(nameNode)
-		return symbol != nil && len(ctx.Refs.References(symbol)) == 0
-	}
-	if refInfo == nil || ctx.TypeChecker == nil {
-		return false
-	}
-
-	symbol := ctx.TypeChecker.GetSymbolAtLocation(nameNode)
-	if symbol == nil {
-		return false
-	}
-
-	if refInfo.symbols[symbol] {
-		return false
-	}
-
-	// Shorthand property fallback: `{ foo }` references variable `foo` but
-	// GetSymbolAtLocation on the shorthand returns the property symbol.
-	// Check by name to catch this case.
-	if nameNode.Kind == ast.KindIdentifier && refInfo.shorthandNames[nameNode.AsIdentifier().Text] {
-		return false
-	}
-
-	return true
 }
 
 func requiresQuoting(nameNode *ast.Node) bool {
@@ -2601,84 +2464,38 @@ func (r *reExportIndex) isReExported(
 	return s != nil && r.bindings[s][name]
 }
 
-// isClassExpressionOuterUnused mirrors upstream's `isUnused(id.name, getScope(node).upper)`
-// for named ClassExpressions: walk outward from the enclosing lexical scope to the
-// nearest binding with the same name and report whether that binding is unused.
-// Returns false when no outer binding exists or when the nearest binding is in a
-// scope/kind upstream excludes from unused-variable collection.
-func isClassExpressionOuterUnused(
+// isIdentifierUnused mirrors upstream naming-convention's
+// `isUnused(name, initialScope)` using the shared per-file
+// `typescriptutil.UnusedVariables` index.
+func isIdentifierUnused(
 	ctx *rule.RuleContext,
+	unusedVars **typescriptutil.UnusedVariablesIndex,
 	node *ast.Node,
+	sel selectorKind,
 	name string,
-	reExports *reExportIndex,
-	refInfo *referencedInfo,
 ) bool {
 	if node == nil || ctx.SourceFile == nil {
 		return false
 	}
-	var mgr *scope.Manager
-	var exportedInScope map[*scope.Scope]map[string]bool
-	if reExports != nil && reExports.names[name] {
-		reExports.ensureResolved(ctx)
-		mgr = reExports.mgr
-		exportedInScope = reExports.bindings
-	} else if reExports != nil && reExports.mgr != nil {
-		mgr = reExports.mgr
-	} else {
-		mgr = scopeanalysis.Declarations(*ctx)
+	if *unusedVars == nil {
+		*unusedVars = typescriptutil.UnusedVariables(*ctx)
 	}
-	acquired := mgr.Acquire(node)
-	if acquired == nil {
+	idx := *unusedVars
+	if idx == nil || idx.Manager == nil {
 		return false
 	}
-	for cur := acquired.Parent; cur != nil; cur = cur.Parent {
-		decls := cur.Declarations(name)
-		if len(decls) == 0 {
-			continue
+	var initialScope *scope.Scope
+	switch sel {
+	case selectorVariable, selectorParameter, selectorInterface, selectorTypeAlias, selectorTypeParameter:
+		initialScope = idx.Manager.Acquire(node)
+	case selectorFunction, selectorClass, selectorEnum:
+		if acquired := idx.Manager.Acquire(node); acquired != nil {
+			initialScope = acquired.Parent
 		}
-		if cur.Kind == scope.KindFunctionExprName {
-			return false
-		}
-		if exportedInScope[cur][name] {
-			return false
-		}
-		for _, d := range decls {
-			if isScopeDeclImplicitlyUsed(cur, d) || isScopeDeclDirectlyExported(d) {
-				return false
-			}
-			if d.ID != nil && !isUnusedByNameNode(ctx, d.ID, refInfo) {
-				return false
-			}
-		}
-		return true
+	default:
+		return false
 	}
-	return false
-}
-
-// isScopeDeclImplicitlyUsed reports whether upstream's collectUnusedVariables
-// unconditionally marks `d` as used (skipping it from unusedVariables).
-func isScopeDeclImplicitlyUsed(cur *scope.Scope, d *scope.Variable) bool {
-	if d == nil {
-		return true
-	}
-	switch d.Kind {
-	case scope.DefClassInnerName, scope.DefFnExprName, scope.DefEnumMember:
-		return true
-	case scope.DefTypeParameter:
-		return cur != nil && cur.Block != nil && cur.Block.Kind == ast.KindMappedType
-	case scope.DefParameter:
-		if d.Parent != nil && (d.Parent.Kind == ast.KindSetAccessor || ast.IsParameterPropertyDeclaration(d.DefNode, d.Parent)) {
-			return true
-		}
-		if cur != nil && (cur.Kind == scope.KindFunctionType || (cur.Block != nil && cur.Block.Body() == nil)) {
-			return true
-		}
-	}
-	return false
-}
-
-func isScopeDeclDirectlyExported(d *scope.Variable) bool {
-	return d != nil && d.DefNode != nil && ast.GetCombinedModifierFlags(d.DefNode)&ast.ModifierFlagsExport != 0
+	return idx.IsUnused(name, initialScope)
 }
 
 // ---- Main run function ----
@@ -2725,10 +2542,7 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 	if parsed.allModifiers&modifierExported != 0 {
 		reExports = collectReExports(ctx.SourceFile)
 	}
-	var refInfo *referencedInfo
-	if parsed.allModifiers&modifierUnused != 0 {
-		refInfo = getReferencedInfo(&ctx)
-	}
+	var unusedVars *typescriptutil.UnusedVariablesIndex
 
 	handleNode := func(node *ast.Node) {
 		var stackBuf [8]identifierInfo
@@ -2739,7 +2553,7 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 			if len(selectors) == 0 {
 				continue
 			}
-			validateIdentifier(&ctx, id, selectors, node, reExports, refInfo, parsed.neededModifiers[idx])
+			validateIdentifier(&ctx, id, selectors, node, reExports, &unusedVars, parsed.neededModifiers[idx])
 		}
 	}
 
@@ -2758,7 +2572,7 @@ func validateIdentifier(
 	selectors []normalizedSelector,
 	originalNode *ast.Node,
 	reExports *reExportIndex,
-	referencedInfo *referencedInfo,
+	unusedVars **typescriptutil.UnusedVariablesIndex,
 	neededMods modifierKind,
 ) {
 	// Use the declaration node for modifier detection if available
@@ -2780,7 +2594,7 @@ func validateIdentifier(
 		// until a selector has passed its filter and type predicates.
 		if sel.modifiers != 0 {
 			if !modsReady {
-				idMods = getModifiers(ctx, modNode, id.node, id.selector, id.name, reExports, id.destructured, referencedInfo, neededMods)
+				idMods = getModifiers(ctx, modNode, id.node, id.selector, id.name, reExports, unusedVars, id.destructured, neededMods)
 				modsReady = true
 			}
 			if (idMods & sel.modifiers) != sel.modifiers {

@@ -579,6 +579,50 @@ func TestNamingConventionSelectorOrderingRegressions(t *testing.T) {
 				map[string]any{"selector": []any{"class", "function"}, "modifiers": []any{"unused"}, "leadingUnderscore": "require", "format": nil},
 			},
 		},
+		// Runtime reads clear `unused` on type-query / assignment-target controls,
+		// and single-return `for...of` / `for...in` loops mark their loop binding used.
+		{
+			Code: `const Widget = class Widget {}; export type T = typeof Widget; new Widget();`,
+			Options: []any{
+				map[string]any{"selector": "class", "modifiers": []any{"unused"}, "leadingUnderscore": "require", "format": nil},
+			},
+		},
+		{
+			Code: `let Widget; Widget = class Widget {}; new Widget(); export {};`,
+			Options: []any{
+				map[string]any{"selector": "class", "modifiers": []any{"unused"}, "leadingUnderscore": "require", "format": nil},
+			},
+		},
+		{
+			Code: `export function make(xs: string[]) { for (const Widget of xs) return class Widget { static self = Widget; }; }`,
+			Options: []any{
+				map[string]any{"selector": "class", "modifiers": []any{"unused"}, "leadingUnderscore": "require", "format": nil},
+			},
+		},
+		{
+			Code: `export function make(xs: Record<string, number>) { for (const Widget in xs) return class Widget { static self = Widget; }; }`,
+			Options: []any{
+				map[string]any{"selector": "class", "modifiers": []any{"unused"}, "leadingUnderscore": "require", "format": nil},
+			},
+		},
+		{
+			Code: `export function make(xs: Record<string, number>) { let Widget; for (Widget in xs) return class Widget { static self = Widget; }; }`,
+			Options: []any{
+				map[string]any{"selector": "class", "modifiers": []any{"unused"}, "leadingUnderscore": "require", "format": nil},
+			},
+		},
+		{
+			Code: `export function make(xs: string[]) { for (const item of xs) return 1; }`,
+			Options: []any{
+				map[string]any{"selector": "variable", "modifiers": []any{"unused"}, "leadingUnderscore": "require", "format": nil},
+			},
+		},
+		{
+			Code: `var arguments: any; export function f() { return class arguments {}; }`,
+			Options: []any{
+				map[string]any{"selector": "class", "modifiers": []any{"unused"}, "leadingUnderscore": "require", "format": nil},
+			},
+		},
 		// Multi-type types arrays combining primitive + non-primitive selectors
 		// reuse cached per-category type matches across selectors on one identifier.
 		{
@@ -938,6 +982,74 @@ func TestNamingConventionSelectorOrderingRegressions(t *testing.T) {
 			},
 			Errors: []rule_tester.InvalidTestCaseError{
 				{MessageId: "missingUnderscore", Line: 1, Column: 65},
+			},
+		},
+		// Type queries (`typeof`), write-only assignments, and multi-statement
+		// `for...of` / `for...in` loops do not mark the outer binding used.
+		{
+			Code: `const Widget = class Widget {}; export type T = typeof Widget;`,
+			Options: []any{
+				map[string]any{"selector": "class", "modifiers": []any{"unused"}, "leadingUnderscore": "require", "format": nil},
+			},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "missingUnderscore", Line: 1, Column: 22},
+			},
+		},
+		{
+			Code: `let Widget; Widget = class Widget {}; export {};`,
+			Options: []any{
+				map[string]any{"selector": "class", "modifiers": []any{"unused"}, "leadingUnderscore": "require", "format": nil},
+			},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "missingUnderscore", Line: 1, Column: 28},
+			},
+		},
+		{
+			Code: `export function make(xs: string[]) { for (const Widget of xs) { void xs; return class Widget { static self = Widget; }; } }`,
+			Options: []any{
+				map[string]any{"selector": "class", "modifiers": []any{"unused"}, "leadingUnderscore": "require", "format": nil},
+			},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "missingUnderscore", Line: 1, Column: 87},
+			},
+		},
+		{
+			Code: `export function make(xs: Record<string, number>) { for (const Widget in xs) { void xs; return class Widget { static self = Widget; }; } }`,
+			Options: []any{
+				map[string]any{"selector": "class", "modifiers": []any{"unused"}, "leadingUnderscore": "require", "format": nil},
+			},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "missingUnderscore", Line: 1, Column: 101},
+			},
+		},
+		// Same upstream unused-variable semantics apply consistently across
+		// variables, functions, and type aliases (type queries, write-only, self-recursion).
+		{
+			Code: `const foo = 1; export type T = typeof foo;`,
+			Options: []any{
+				map[string]any{"selector": "variable", "modifiers": []any{"unused"}, "leadingUnderscore": "require", "format": nil},
+			},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "missingUnderscore", Line: 1, Column: 7},
+			},
+		},
+		{
+			Code: `let foo; foo = 1; export {};`,
+			Options: []any{
+				map[string]any{"selector": "variable", "modifiers": []any{"unused"}, "leadingUnderscore": "require", "format": nil},
+			},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "missingUnderscore", Line: 1, Column: 5},
+			},
+		},
+		{
+			Code: `function foo() { foo(); } type Bar = Bar[];`,
+			Options: []any{
+				map[string]any{"selector": []any{"function", "typeAlias"}, "modifiers": []any{"unused"}, "leadingUnderscore": "require", "format": nil},
+			},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "missingUnderscore", Line: 1, Column: 10},
+				{MessageId: "missingUnderscore", Line: 1, Column: 32},
 			},
 		},
 	})
