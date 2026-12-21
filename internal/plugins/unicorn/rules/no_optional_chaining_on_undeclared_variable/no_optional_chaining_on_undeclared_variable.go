@@ -106,20 +106,20 @@ func isUndeclaredRuntimeVariable(ctx *rule.RuleContext, identifier *ast.Node) bo
 				return false
 			}
 		}
-		// Sibling ambient augmentations (`declare global`, `declare module "..."`)
-		// share merged binder exports. When a sibling block's declaration was
-		// rejected above, resume lookup outside the augmentation enclosing
-		// identifier so a visible outer binding is not hidden.
-		for aug := enclosingAmbientAugmentation(identifier); aug != nil; aug = enclosingAmbientAugmentation(aug.Parent) {
-			if aug.Parent == nil {
+		// Module declarations (`namespace`, `declare global`, `declare module "..."`)
+		// share merged binder exports across sibling blocks. When a sibling block's
+		// declaration was rejected above, resume lookup outward one module
+		// declaration at a time so an intermediate or outer binding is not hidden.
+		for container := enclosingModuleDeclaration(identifier); container != nil; container = enclosingModuleDeclaration(container.Parent) {
+			if container.Parent == nil {
 				break
 			}
-			if outer := ctx.Refs.ResolveNameInFile(aug.Parent, name); outer != nil &&
+			if outer := ctx.Refs.ResolveNameInFile(container.Parent, name); outer != nil &&
 				isRuntimeDeclaredSymbol(outer, identifier, ctx.SourceFile) {
 				return false
 			}
-			if aug.Parent.Kind == ast.KindSourceFile &&
-				ctx.Refs.IsNameDefinedInFileWithMeaning(aug.Parent, name, ast.SymbolFlagsNamespace) {
+			if container.Parent.Kind == ast.KindSourceFile &&
+				ctx.Refs.IsNameDefinedInFileWithMeaning(container.Parent, name, ast.SymbolFlagsNamespace) {
 				return false
 			}
 		}
@@ -189,9 +189,9 @@ func isAmbientAugmentation(node *ast.Node) bool {
 		(ast.IsGlobalScopeAugmentation(node) || ast.IsExternalModuleAugmentation(node))
 }
 
-func enclosingAmbientAugmentation(node *ast.Node) *ast.Node {
+func enclosingModuleDeclaration(node *ast.Node) *ast.Node {
 	for current := node; current != nil; current = current.Parent {
-		if isAmbientAugmentation(current) {
+		if current.Kind == ast.KindModuleDeclaration {
 			return current
 		}
 	}

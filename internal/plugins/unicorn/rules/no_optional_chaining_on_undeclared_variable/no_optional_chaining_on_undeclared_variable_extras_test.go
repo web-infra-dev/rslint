@@ -128,6 +128,23 @@ func TestNoOptionalChainingOnUndeclaredVariableExtras(t *testing.T) {
 				Code:     "export const keys = { id: 'id' } as const;\ndeclare module \"foo\" { const keys: { id: 'id' }; }\ndeclare module \"foo\" { interface Item { [keys?.id]: number; } }",
 				FileName: "file.ts",
 			},
+			// Nested namespaces inside sibling augmentations preserve intermediate declarations
+			{
+				Code:     "export {};\ndeclare global { namespace N { const keys: { id: 'id' }; } }\ndeclare global {\n\tconst keys: { id: 'id' };\n\tnamespace N { interface Item { [keys?.id]: number; } }\n}",
+				FileName: "file.ts",
+			},
+			{
+				Code:     "export {};\ndeclare global {\n\tconst keys: { id: 'id' };\n\tnamespace N { interface Item { [keys?.id]: number; } }\n}\ndeclare global { namespace N { const keys: { id: 'id' }; } }",
+				FileName: "file.ts",
+			},
+			{
+				Code:     "export {};\ndeclare global {\n\tconst keys: { id: 'id' };\n\tnamespace N { interface Item { [keys?.id]: number; } }\n}",
+				FileName: "file.ts",
+			},
+			{
+				Code:     "export {};\ndeclare global { namespace A.B { const keys: { id: 'id' }; } }\ndeclare global {\n\tconst keys: { id: 'id' };\n\tnamespace A.B { interface Item { [keys?.id]: number; } }\n}",
+				FileName: "file.ts",
+			},
 
 			// Non-identifier / non-member optional chain bases
 			{Code: `import.meta?.url;`, FileName: "file.js"},
@@ -630,6 +647,16 @@ func TestNoOptionalChainingOnUndeclaredVariableExtras(t *testing.T) {
 				Code:     "export {};\ndeclare module \"foo\" { const keys: { id: 'id' }; }\ndeclare module \"foo\" { interface Item { [keys?.id]: number; } }",
 				FileName: "file.ts",
 				Errors:   []rule_tester.InvalidTestCaseError{undeclaredError("keys", 3, 42, 3, 46)},
+			},
+			{
+				Code:     "export {};\ndeclare global { namespace N { const keys: { id: 'id' }; } }\ndeclare global {\n\tnamespace N { interface Item { [keys?.id]: number; } }\n}",
+				FileName: "file.ts",
+				Errors:   []rule_tester.InvalidTestCaseError{undeclaredError("keys", 4, 34, 4, 38)},
+			},
+			{
+				Code:     "export {};\ndeclare global { namespace N { const keys: { id: 'id' }; } }\ndeclare global {\n\ttype keys = { id: 'id' };\n\tnamespace N { interface Item { [keys?.id]: number; } }\n}",
+				FileName: "file.ts",
+				Errors:   []rule_tester.InvalidTestCaseError{undeclaredError("keys", 5, 34, 5, 38)},
 			},
 			{
 				Code:            `arguments?.[0];`,
