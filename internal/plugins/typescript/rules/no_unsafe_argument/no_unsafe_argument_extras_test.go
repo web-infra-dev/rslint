@@ -1674,3 +1674,1215 @@ const mustBeNumber: number = "bad";
 		})
 	}
 }
+
+func TestNoUnsafeArgumentFastPathAndContextualTypingExtras(t *testing.T) {
+	validCases := []rule_tester.ValidTestCase{
+		// Safe syntactic non-spread fast paths: unary, binary comparison, string concat,
+		// void, typeof, delete, non-spread object literals, non-context-sensitive functions,
+		// untagged template expressions, and safe array literals.
+		{
+			Code: `
+declare const anyVal: any;
+declare const s: string;
+declare const n: number;
+declare const b: boolean;
+declare const obj: { prop?: number; nested: { id: string } };
+declare const arr: string[];
+declare const map: Map<string, number>;
+declare const set: Set<Set<string>>;
+declare const tuple: readonly [number, string];
+declare const unionPart: 'a' | 'b';
+declare let counter: number;
+declare function takeAll(...args: unknown[]): void;
+declare function takeTyped(
+  a: boolean,
+  b: number,
+  c: string,
+  d: undefined,
+  e: object,
+  f: (x: number) => number,
+  g: string[],
+  h: Map<string, number>,
+): void;
+
+takeTyped(
+  !anyVal,
+  +anyVal,
+  typeof anyVal,
+  void anyVal,
+  { a: 1, b: anyVal, [anyVal]: 2, nested: { ...anyVal } },
+  (x: number) => x + 1,
+  ['ok', s],
+  map,
+);
+takeTyped(
+  s === anyVal,
+  -anyVal,
+  'prefix_' + anyVal,
+  void 0,
+  { a: 1, b: s } as const,
+  function (x: number) { return x; },
+  [],
+  map,
+);
+takeTyped(
+  delete obj.prop,
+  ~anyVal,
+  ` + "`hello ${s} (${n}) ${unionPart}`" + `,
+  void (counter++),
+  { m(x: number) { return x; } },
+  <T>(x: T) => x,
+  [[1], [n]] as unknown as string[],
+  map,
+);
+takeAll(
+  counter++,
+  ++counter,
+  counter--,
+  --counter,
+  n < 10,
+  n <= 10,
+  n > 0,
+  n >= 0,
+  s != anyVal,
+  s !== anyVal,
+  s == anyVal,
+  obj instanceof Object,
+  'prop' in obj,
+  anyVal + '_suffix',
+  'a' + n + anyVal,
+  ` + "`prefix`" + ` + anyVal,
+  () => {},
+  async () => { const v = s; return v; },
+  arr,
+  set,
+  tuple,
+  ...arr,
+  ...tuple,
+  ...([1, 'ok', new Set<string>()] as const),
+  [1, 2, 3] as const,
+  [null],
+  [void 0],
+);
+`,
+		},
+		// Non-strict mode: empty array literal, [null], [void 0], and safe fast paths.
+		{
+			TSConfig: "tsconfig.unstrict.json",
+			Code: `
+declare function takeNumbers(xs: number[]): void;
+declare function takeAnyArgs(a: number, b: string, c: boolean, d: object, e: () => void): void;
+declare const s: string;
+takeNumbers([]);
+takeNumbers([null]);
+takeNumbers([void 0]);
+takeNumbers([1, 2]);
+takeAnyArgs(-1, ` + "`hi ${s}`" + `, !s, { a: 1 }, () => {});
+`,
+		},
+		// Generic contextual inference: make() and overloaded make() preserve contextual return type.
+		{
+			Code: `
+declare function make<T>(): T;
+declare function takeNum(x: number): void;
+declare function takeOverloaded(x: string): void;
+declare function takeOverloaded(x: number): void;
+declare function takeObj(o: { a: number }): void;
+declare function takeTuple(t: [number, string]): void;
+declare function takeAny(x: any): void;
+declare function takeGeneric<T>(a: T, cb: (x: T) => void): void;
+declare function useNum(n: number): void;
+declare const n: number;
+
+takeNum(make());
+takeOverloaded(make());
+takeObj({ a: make() });
+takeTuple([1, make()]);
+takeAny(make());
+takeGeneric(1, x => useNum(x));
+takeGeneric(n, x => useNum(x));
+`,
+		},
+		// Any-typed callees must never report across all new fast-path shapes, spreads, and unsafe args.
+		{
+			Code: `
+declare const anyFn: any;
+declare const anyVal: any;
+declare const anyArr: any[];
+anyFn(
+  !anyVal,
+  anyVal + 1,
+  1n - 1,
+  { ...anyVal },
+  [1, anyVal],
+  new Set<any>(),
+  ...anyVal,
+  ...anyArr,
+  ...([1, anyVal] as const),
+);
+`,
+		},
+		// Tagged templates: 0-span, exact 8-span stack-buffer boundary, and >8-span heap fallback stay valid.
+		{
+			Code: `
+declare function tag(
+  strings: TemplateStringsArray,
+  ...values: (string | number | boolean)[]
+): void;
+declare const s: string;
+declare const n: number;
+declare const b: boolean;
+tag` + "`plain`" + `;
+tag` + "`${1}${s}${!b}${n === 1}${'a' + s}${+n}${-n}${~n}`" + `;
+tag` + "`${1}${s}${!b}${n === 1}${'a' + s}${+n}${-n}${~n}${typeof s}${s}`" + `;
+`,
+		},
+		// Finding 1 FP lock-ins: single-signature generic inner call whose constraint
+		// rejects Set<any> must NOT skip constraint checks via re-entrant resolveCall.
+		{
+			Code: `
+declare function takeSet(s: Set<string>): void;
+declare function takeSets(xs: Set<string>[]): void;
+declare function coerce<T extends number>(x: T): T;
+declare const bad: Set<any>;
+declare const cond: boolean;
+declare const okSet: Set<string>;
+takeSet(coerce(bad));
+takeSet((coerce(bad)));
+takeSet(cond ? coerce(bad) : okSet);
+takeSets([coerce(bad)]);
+`,
+		},
+		// `with` statement must not falsely report when callee is error-typed inside `with`.
+		{
+			TSConfig: "tsconfig.unstrict.json",
+			Code: `
+declare function takeNum(n: number): void;
+declare const obj: Record<string, unknown>;
+declare const x: number;
+with (obj) {
+  takeNum(1);
+  takeNum(-1);
+  takeNum(!x);
+  takeNum(x === 1);
+  takeNum('a' + x);
+  takeNum({ a: 1 });
+  takeNum([1]);
+  takeNum(() => {});
+  takeNum(void 0);
+}
+`,
+		},
+		// JS file safe calls without JSDoc casts stay valid.
+		{
+			FileName: "no_unsafe_argument_safe.js",
+			TSConfig: "tsconfig.allowJs.json",
+			Code: `
+/**
+ * @param {number} a
+ * @param {boolean} b
+ * @param {object} c
+ * @param {number[]} d
+ * @param {() => void} e
+ */
+function take(a, b, c, d, e) {}
+take(-1, !0, { a: 1 }, [1, 2], () => {});
+take(+1, 1 === 1, { a: 1 }, [], function () {});
+`,
+		},
+		// Disable directive suppresses unsafe argument even inside skipped non-context-sensitive callback.
+		{
+			Code: `
+declare function run(cb: () => void): void;
+declare function takeNum(n: number): void;
+declare const anyVal: any;
+run(() => {
+  // eslint-disable-next-line test
+  takeNum(anyVal);
+});
+`,
+		},
+	}
+
+	// Contextual typing side-effect lock-ins across both strict and unstrict tsconfigs:
+	// skipping outer calls/arguments must NEVER break contextual parameter or binding-element
+	// typing for inner calls.
+	contextualValidSnippets := []string{
+		`declare function run(f: (props: { ad: { id: string } }) => void): void;
+declare function use(s: string): void;
+run(({ ad = {} }) => {
+  use(ad.id);
+});`,
+		`declare function takeObj(o: { outer?: number; f(p: { ad: { id: string } }): void }): void;
+declare function use(s: string): void;
+takeObj({
+  outer: 1,
+  f({ ad = {} }) {
+    use(ad.id);
+  },
+});`,
+		`declare function takeMaker(m: () => (p: { ad: { id: string } }) => void): void;
+declare function use(s: string): void;
+takeMaker(() => ({ ad = {} }) => {
+  use(ad.id);
+});
+takeMaker(() => {
+  return ({ ad = {} }) => {
+    use(ad.id);
+  };
+});`,
+		`declare function use(s: string): void;
+export function label(input: { item: { id: string } }) {
+  return (({ item = {} }) => {
+    use(item.id);
+  })(input);
+}`,
+		`declare function takeUnknown(x: unknown): void;
+declare function takeBool(b: boolean): void;
+declare const anyFn: any;
+declare let fn: (p: { ad: { id: string } }) => void;
+declare function use(s: string): void;
+takeUnknown((({ ad = {} }) => {
+  use(ad.id);
+}) as (p: { ad: { id: string } }) => void);
+takeBool(!anyFn((({ ad = {} }) => {
+  use(ad.id);
+}) as (p: { ad: { id: string } }) => void));
+takeBool(!(fn = ({ ad = {} }) => {
+  use(ad.id);
+}));
+async function asyncWrap() {
+  takeUnknown(await ((({ ad = {} }) => {
+    use(ad.id);
+  }) as ((p: { ad: { id: string } }) => void) as unknown as Promise<number>));
+}`,
+		`declare function takeObj(o: { a: (p: { ad: { id: string } }) => void }): void;
+declare function id<T>(x: T): T;
+declare function use(s: string): void;
+takeObj({
+  a: id(({ ad = {} }) => {
+    use(ad.id);
+  }),
+});`,
+		`declare function takeObj(o: { a: (x: number) => void }): void;
+declare function id<T>(x: T): T;
+declare function useNum(n: number): void;
+takeObj({ a: id(x => useNum(x)) });`,
+		// Finding 2: quick-typed assertions wrapping satisfies, assignments, comma/&& LHS,
+		// await, and nested assertions inside containers must preserve contextual typing.
+		`declare function takeUnknown(x: unknown): void;
+declare function use(s: string): void;
+declare let fn: (p: { ad: { id: string } }) => void;
+declare const cond: boolean;
+declare const fallback: unknown;
+takeUnknown(({ f: ({ ad = {} }) => { use(ad.id); } } satisfies { f: (p: { ad: { id: string } }) => void }) as unknown);
+takeUnknown((fn = ({ ad = {} }) => { use(ad.id); }) as unknown);
+takeUnknown((fn ||= ({ ad = {} }) => { use(ad.id); }) as unknown);
+takeUnknown((fn ??= ({ ad = {} }) => { use(ad.id); }) as unknown);
+takeUnknown((fn &&= ({ ad = {} }) => { use(ad.id); }) as unknown);
+takeUnknown((((({ ad = {} }) => { use(ad.id); }) as (p: { ad: { id: string } }) => void), 0) as unknown);
+takeUnknown((((({ ad = {} }) => { use(ad.id); }) as (p: { ad: { id: string } }) => void) && 0) as unknown);
+takeUnknown(cond ? ((({ ad = {} }) => { use(ad.id); }) as (p: { ad: { id: string } }) => void) : fallback);
+takeUnknown(((({ ad = {} }) => { use(ad.id); }) as (p: { ad: { id: string } }) => void) || fallback);
+takeUnknown({ a: ((({ ad = {} }) => { use(ad.id); }) as (p: { ad: { id: string } }) => void) });
+takeUnknown([((({ ad = {} }) => { use(ad.id); }) as (p: { ad: { id: string } }) => void)]);
+async function awaitContextual(takeCb: (f: (p: { ad: { id: string } }) => void) => void) {
+  takeCb(await (({ ad = {} }) => { use(ad.id); }));
+}`,
+		// Finding 3: generic arrow/method without return annotation and non-pure return
+		// expressions (satisfies, assignment, await) must preserve contextual typing.
+		`declare function takeMaker(m: <T>() => (p: { ad: { id: string } }) => void): void;
+declare function takeObj(o: { m<T>(): (p: { ad: { id: string } }) => void }): void;
+declare function takeCb(cb: () => unknown): void;
+declare function takeAsyncCb(cb: () => Promise<unknown>): void;
+declare let fn: (p: { ad: { id: string } }) => void;
+declare function use(s: string): void;
+takeMaker(<T>() => ({ ad = {} }) => {
+  use(ad.id);
+});
+takeObj({
+  m<T>() {
+    return ({ ad = {} }) => {
+      use(ad.id);
+    };
+  },
+});
+takeCb(() => ({ f: ({ ad = {} }) => { use(ad.id); } } satisfies { f: (p: { ad: { id: string } }) => void }));
+takeCb(() => (fn = ({ ad = {} }) => { use(ad.id); }));
+takeAsyncCb(async () => await ((({ ad = {} }) => { use(ad.id); }) as (p: { ad: { id: string } }) => void));`,
+		// Finding 4: non-bare IIFE callees (as, satisfies, assignment, member access on
+		// satisfied object, comma expression, NewExpression, TaggedTemplateExpression).
+		`declare function use(s: string): void;
+declare let fn: (p: { ad: { id: string } }) => void;
+declare const arg: { ad: { id: string } };
+((({ ad = {} }) => { use(ad.id); }) as (p: { ad: { id: string } }) => void)(arg);
+((({ ad = {} }) => { use(ad.id); }) satisfies (p: { ad: { id: string } }) => void)(arg);
+(fn = ({ ad = {} }) => { use(ad.id); })(arg);
+({ f: ({ ad = {} }) => { use(ad.id); } } satisfies { f: (p: { ad: { id: string } }) => void }).f(arg);
+(0, (({ ad = {} }) => { use(ad.id); }) as (p: { ad: { id: string } }) => void)(arg);
+new (({
+  C: class { constructor(_p: { ad: { id: string } }) {} },
+  f: ({ ad = {} }) => { use(ad.id); },
+} satisfies { C: new (p: { ad: { id: string } }) => object; f: (p: { ad: { id: string } }) => void }).C)(arg);
+(({
+  t: (_s: TemplateStringsArray, _x: number) => {},
+  f: ({ ad = {} }) => { use(ad.id); },
+} satisfies { t: (s: TemplateStringsArray, x: number) => void; f: (p: { ad: { id: string } }) => void }).t)` + "`${1}`" + `;`,
+		// Finding 5: tuple spread with quick-typed asserted spread argument preserves contextual typing.
+		`declare function takeFn(cb: (p: { ad: { id: string } }) => void): void;
+declare function use(s: string): void;
+takeFn(...([({ ad = {} }) => { use(ad.id); }] as [(p: { ad: { id: string } }) => void]));`,
+		`declare function takeTuple(t: [number, (p: { ad: { id: string } }) => void]): void;
+declare function use(s: string): void;
+takeTuple([1, ({ ad = {} }) => {
+  use(ad.id);
+}]);`,
+		`declare function takeOverloaded(o: { kind: 'a'; f(p: { ad: { id: string } }): void }): void;
+declare function takeOverloaded(o: { kind: 'b'; f(p: { count: number }): void }): void;
+declare function use(s: string): void;
+takeOverloaded({
+  kind: 'a',
+  f({ ad = {} }) {
+    use(ad.id);
+  },
+});`,
+	}
+	for _, tsconfig := range []string{"tsconfig.json", "tsconfig.unstrict.json"} {
+		for _, code := range contextualValidSnippets {
+			validCases = append(validCases, rule_tester.ValidTestCase{
+				Code:     code,
+				TSConfig: tsconfig,
+			})
+		}
+	}
+	// Contextual ThisType<D & M> inside object literal method (strict mode).
+	validCases = append(validCases, rule_tester.ValidTestCase{
+		TSConfig: "tsconfig.json",
+		Code: `
+declare function define<D, M>(opts: { data: D; methods: M & ThisType<D & M> }): void;
+declare function use(n: number): void;
+define({
+  data: { count: 1 },
+  methods: {
+    inc() {
+      use(this.count);
+    },
+  },
+});
+`,
+	})
+
+	invalidCases := []rule_tester.InvalidTestCase{
+		// Parameter cursor must stay exact across every skipped syntactic fast path.
+		{
+			Code: `
+declare const anyVal: any;
+declare const s: string;
+declare const n: number;
+declare const obj: { p?: number };
+declare function takeAfterSafe(
+  a: boolean,
+  b: number,
+  c: string,
+  d: undefined,
+  e: object,
+  f: () => void,
+  g: string,
+  h: number[],
+  i: string,
+): void;
+takeAfterSafe(
+  !s,
+  -n,
+  'p_' + anyVal,
+  void 0,
+  { a: 1 },
+  () => {},
+  ` + "`hi ${s}`" + `,
+  [1, 2],
+  anyVal,
+);
+`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "unsafeArgument",
+				Message:   "Unsafe argument of type `any` assigned to a parameter of type `string`.",
+				Line:      26,
+				Column:    3,
+				EndLine:   26,
+				EndColumn: 9,
+			}},
+		},
+		// Binary arithmetic operators that can yield `any` or `errorType` must NOT be skipped.
+		{
+			Code: `
+declare const anyVal: any;
+declare function takeNum(n: number): void;
+takeNum(anyVal + 1);
+takeNum(1 + anyVal);
+takeNum(1n + 1);
+takeNum(({} as object) + ({} as object));
+takeNum(1n - 1);
+takeNum(1n * 2);
+takeNum(1n / 2);
+takeNum(1n & 2);
+takeNum(1n << 2);
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unsafeArgument", Message: "Unsafe argument of type `any` assigned to a parameter of type `number`.", Line: 4, Column: 9, EndLine: 4, EndColumn: 19},
+				{MessageId: "unsafeArgument", Message: "Unsafe argument of type `any` assigned to a parameter of type `number`.", Line: 5, Column: 9, EndLine: 5, EndColumn: 19},
+				{MessageId: "unsafeArgument", Message: "Unsafe argument of type `any` assigned to a parameter of type `number`.", Line: 6, Column: 9, EndLine: 6, EndColumn: 15},
+				{MessageId: "unsafeArgument", Message: "Unsafe argument of type `any` assigned to a parameter of type `number`.", Line: 7, Column: 9, EndLine: 7, EndColumn: 40},
+				{MessageId: "unsafeArgument", Message: "Unsafe argument of type error typed assigned to a parameter of type `number`.", Line: 8, Column: 9, EndLine: 8, EndColumn: 15},
+				{MessageId: "unsafeArgument", Message: "Unsafe argument of type error typed assigned to a parameter of type `number`.", Line: 9, Column: 9, EndLine: 9, EndColumn: 15},
+				{MessageId: "unsafeArgument", Message: "Unsafe argument of type error typed assigned to a parameter of type `number`.", Line: 10, Column: 9, EndLine: 10, EndColumn: 15},
+				{MessageId: "unsafeArgument", Message: "Unsafe argument of type error typed assigned to a parameter of type `number`.", Line: 11, Column: 9, EndLine: 11, EndColumn: 15},
+				{MessageId: "unsafeArgument", Message: "Unsafe argument of type error typed assigned to a parameter of type `number`.", Line: 12, Column: 9, EndLine: 12, EndColumn: 16},
+			},
+		},
+		// Spread object literals and `as any` wrapped in `as const` must NOT be skipped.
+		{
+			Code: `
+declare const anyVal: any;
+declare function takeObj(o: { a: number }): void;
+takeObj({ ...anyVal });
+takeObj({ ...1 });
+takeObj(({ a: 1 } as any) as const);
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unsafeArgument", Message: "Unsafe argument of type `any` assigned to a parameter of type `{ a: number; }`.", Line: 4, Column: 9, EndLine: 4, EndColumn: 22},
+				{MessageId: "unsafeArgument", Message: "Unsafe argument of type error typed assigned to a parameter of type `{ a: number; }`.", Line: 5, Column: 9, EndLine: 5, EndColumn: 17},
+				{MessageId: "unsafeArgument", Message: "Unsafe argument of type `any` assigned to a parameter of type `{ a: number; }`.", Line: 6, Column: 9, EndLine: 6, EndColumn: 35},
+			},
+		},
+		// Unsafe array literals and `as any` array wrapped in `as const` must NOT be skipped.
+		{
+			Code: `
+declare const anyVal: any;
+declare function takeNumbers(xs: number[]): void;
+declare function takeTuple(xs: [number, string]): void;
+declare function takeSets(xs: Set<string>[]): void;
+declare function takeMaps(xs: Map<string, string>[]): void;
+takeNumbers([1, anyVal]);
+takeTuple([1, anyVal]);
+takeSets([new Set<any>()]);
+takeMaps([new Map()]);
+takeNumbers([] as any[]);
+takeNumbers(([1, 2] as any) as const);
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unsafeArgument", Line: 7, Column: 13, EndLine: 7, EndColumn: 24},
+				{MessageId: "unsafeArgument", Line: 8, Column: 11, EndLine: 8, EndColumn: 22},
+				{MessageId: "unsafeArgument", Line: 9, Column: 10, EndLine: 9, EndColumn: 26},
+				{MessageId: "unsafeArgument", Line: 10, Column: 10, EndLine: 10, EndColumn: 21},
+				{MessageId: "unsafeArgument", Line: 11, Column: 13, EndLine: 11, EndColumn: 24},
+				{MessageId: "unsafeArgument", Line: 12, Column: 13, EndLine: 12, EndColumn: 37},
+			},
+		},
+		// Non-strict variable initialized with `[null]` widens to `any[]` and must still report.
+		{
+			TSConfig: "tsconfig.unstrict.json",
+			Code: `
+declare function takeNumbers(xs: number[]): void;
+const widenedNulls = [null];
+takeNumbers(widenedNulls);
+`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "unsafeArgument",
+				Message:   "Unsafe argument of type `any[]` assigned to a parameter of type `number[]`.",
+				Line:      4,
+				Column:    13,
+				EndLine:   4,
+				EndColumn: 25,
+			}},
+		},
+		// Template literal cross-product overflow (>100k union members) produces `errorType` and must still report.
+		{
+			Code: `
+type D = '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9';
+declare const a: D;
+declare const b: D;
+declare const c: D;
+declare const d: D;
+declare const e: D;
+declare function takeTemplate(s: ` + "`p_${string}`" + `): void;
+takeTemplate(` + "`p_${a}${b}${c}${d}${e}`" + `);
+`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "unsafeArgument",
+				Message:   "Unsafe argument of type error typed assigned to a parameter of type ``p_${string}``.",
+				Line:      9,
+				Column:    14,
+				EndLine:   9,
+				EndColumn: 38,
+			}},
+		},
+		// Six `typeof` spans in a template literal context (8^6 > 100k) produce `errorType` and must still report.
+		{
+			Code: `
+declare const x: unknown;
+declare function takeTemplate(s: ` + "`t_${string}`" + `): void;
+takeTemplate(` + "`t_${typeof x}${typeof x}${typeof x}${typeof x}${typeof x}${typeof x}`" + `);
+`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "unsafeArgument",
+				Message:   "Unsafe argument of type error typed assigned to a parameter of type ``t_${string}``.",
+				Line:      4,
+				Column:    14,
+				EndLine:   4,
+				EndColumn: 84,
+			}},
+		},
+		// Contextual parameter default widening must still report `error typed` inside callback body.
+		{
+			Code: `
+declare const m: { 1: string };
+declare function run(f: (x: 1) => void): void;
+declare function use(s: string): void;
+run((x = 2) => {
+  use(m[x]);
+});
+`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "unsafeArgument",
+				Message:   "Unsafe argument of type error typed assigned to a parameter of type `string`.",
+				Line:      6,
+				Column:    7,
+				EndLine:   6,
+				EndColumn: 11,
+			}},
+		},
+		// Generic contextual inference with unsafe inner expressions: foo(id(anyVal)), foo(id(new Set<any>())),
+		// foo(id(new Map())), foo({ a: id<number>(anyVal) }), and takeTuple([1, id(anyVal)]).
+		{
+			Code: `
+declare const anyVal: any;
+declare function id<T>(x: T): T;
+declare function takeNum(x: number): void;
+declare function takeSet(x: Set<string>): void;
+declare function takeMap(x: Map<string, string>): void;
+declare function takeObj(o: { a: number }): void;
+declare function takeTuple(t: [number, string]): void;
+
+takeNum(id(anyVal));
+takeSet(id(new Set<any>()));
+takeMap(id(new Map()));
+takeObj({ a: id<number>(anyVal) });
+takeTuple([1, id(anyVal)]);
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unsafeArgument", Message: "Unsafe argument of type `any` assigned to a parameter of type `number`.", Line: 10, Column: 9, EndLine: 10, EndColumn: 19},
+				{MessageId: "unsafeArgument", Message: "Unsafe argument of type `Set<any>` assigned to a parameter of type `Set<string>`.", Line: 11, Column: 9, EndLine: 11, EndColumn: 27},
+				{MessageId: "unsafeArgument", Message: "Unsafe argument of type `Map<any, any>` assigned to a parameter of type `Map<string, string>`.", Line: 12, Column: 9, EndLine: 12, EndColumn: 22},
+				{MessageId: "unsafeArgument", Message: "Unsafe argument of type `any` assigned to a parameter of type `number`.", Line: 13, Column: 25, EndLine: 13, EndColumn: 31},
+				{MessageId: "unsafeArgument", Message: "Unsafe argument of type `[number, any]` assigned to a parameter of type `[number, string]`.", Line: 14, Column: 11, EndLine: 14, EndColumn: 26},
+			},
+		},
+		// Overloaded calls with unsafe `any` and unsafe `TypeReference` arguments.
+		{
+			Code: `
+declare const anyVal: any;
+declare function overloaded(x: string): void;
+declare function overloaded(x: Set<string>): void;
+overloaded(anyVal);
+overloaded(new Set<any>());
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unsafeArgument", Message: "Unsafe argument of type `any` assigned to a parameter of type `string`.", Line: 5, Column: 12, EndLine: 5, EndColumn: 18},
+				{MessageId: "unsafeArgument", Message: "Unsafe argument of type `Set<any>` assigned to a parameter of type `Set<string>`.", Line: 6, Column: 12, EndLine: 6, EndColumn: 26},
+			},
+		},
+		// Tagged template with >8 spans (exceeds stack buffer) reports exact span and parameter type.
+		{
+			Code: `
+declare const anyVal: any;
+declare function tag(
+  strings: TemplateStringsArray,
+  a: number,
+  b: number,
+  c: number,
+  d: number,
+  e: number,
+  f: number,
+  g: number,
+  h: number,
+  i: string,
+): void;
+tag` + "`${1}${2}${3}${4}${5}${6}${7}${8}${anyVal}`" + `;
+`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "unsafeArgument",
+				Message:   "Unsafe argument of type `any` assigned to a parameter of type `string`.",
+				Line:      15,
+				Column:    39,
+				EndLine:   15,
+				EndColumn: 45,
+			}},
+		},
+		// Unsafe call nested inside a skipped non-context-sensitive arrow function must still report.
+		{
+			Code: `
+declare const anyVal: any;
+declare function run(cb: () => void): void;
+declare function takeNum(n: number): void;
+run(() => {
+  takeNum(anyVal);
+});
+`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "unsafeArgument",
+				Message:   "Unsafe argument of type `any` assigned to a parameter of type `number`.",
+				Line:      6,
+				Column:    11,
+				EndLine:   6,
+				EndColumn: 17,
+			}},
+		},
+		// JSDoc casts in JS files on unary, void, object, array, string-concat, template, and unparenthesized arrow must NOT be skipped.
+		{
+			FileName: "no_unsafe_argument_jsdoc_casts.js",
+			TSConfig: "tsconfig.allowJs.json",
+			Code: `
+/** @param {number} n */
+function takeNum(n) {}
+/** @param {number[]} xs */
+function takeArr(xs) {}
+takeNum(/** @type {any} */ (-1));
+takeNum(/** @type {any} */ (void 0));
+takeNum(/** @type {any} */ ({ a: 1 }));
+takeNum(/** @type {any} */ ([1]));
+takeNum(/** @type {any} */ ('a' + 1));
+takeNum(/** @type {any} */ ('a') + 1);
+takeNum(/** @satisfies {MissingType} */ (1));
+takeArr([/** @type {any} */ (1)]);
+takeNum(/** @type {any} */ (() => {}));
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unsafeArgument", Line: 6},
+				{MessageId: "unsafeArgument", Line: 7},
+				{MessageId: "unsafeArgument", Line: 8},
+				{MessageId: "unsafeArgument", Line: 9},
+				{MessageId: "unsafeArgument", Line: 10},
+				{MessageId: "unsafeArgument", Line: 11},
+				{MessageId: "unsafeArgument", Line: 12},
+				{MessageId: "unsafeArgument", Line: 13},
+				{MessageId: "unsafeArgument", Line: 14},
+			},
+		},
+		// Finding 1 FN lock-ins: single-signature generic inner call whose constraint
+		// falls back to `any[]` must still report across CallExpression, NewExpression,
+		// TaggedTemplateExpression, array literals, and contextual-spine wrappers.
+		{
+			Code: `
+declare function takeNumbers(xs: number[]): void;
+declare function takeArrays(xs: number[][]): void;
+declare class Box { constructor(xs: number[]); }
+declare function tag(strings: TemplateStringsArray, xs: number[]): void;
+declare function coerce<T extends any[]>(x: T): T;
+declare const s: string;
+declare const cond: boolean;
+declare const maybeArr: number[] | undefined;
+
+takeNumbers(coerce(s));
+new Box(coerce(s));
+tag` + "`${coerce(s)}`" + `;
+takeArrays([coerce(s)]);
+takeNumbers(cond ? coerce(s) : [1]);
+takeNumbers(maybeArr ?? coerce(s));
+takeNumbers(true && coerce(s));
+takeNumbers((0, coerce(s)));
+takeNumbers(coerce(s)!);
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unsafeArgument", Message: "Unsafe argument of type `any[]` assigned to a parameter of type `number[]`.", Line: 11, Column: 13, EndLine: 11, EndColumn: 22},
+				{MessageId: "unsafeArgument", Message: "Unsafe argument of type `any[]` assigned to a parameter of type `number[]`.", Line: 12, Column: 9, EndLine: 12, EndColumn: 18},
+				{MessageId: "unsafeArgument", Message: "Unsafe argument of type `any[]` assigned to a parameter of type `number[]`.", Line: 13, Column: 7, EndLine: 13, EndColumn: 16},
+				{MessageId: "unsafeArgument", Message: "Unsafe argument of type `any[][]` assigned to a parameter of type `number[][]`.", Line: 14, Column: 12, EndLine: 14, EndColumn: 23},
+				{MessageId: "unsafeArgument", Message: "Unsafe argument of type `any[]` assigned to a parameter of type `number[]`.", Line: 15, Column: 13, EndLine: 15, EndColumn: 35},
+				{MessageId: "unsafeArgument", Message: "Unsafe argument of type `any[]` assigned to a parameter of type `number[]`.", Line: 16, Column: 13, EndLine: 16, EndColumn: 34},
+				{MessageId: "unsafeArgument", Message: "Unsafe argument of type `any[]` assigned to a parameter of type `number[]`.", Line: 17, Column: 13, EndLine: 17, EndColumn: 30},
+				{MessageId: "unsafeArgument", Message: "Unsafe argument of type `any[]` assigned to a parameter of type `number[]`.", Line: 18, Column: 14, EndLine: 18, EndColumn: 26},
+				{MessageId: "unsafeArgument", Message: "Unsafe argument of type `any[]` assigned to a parameter of type `number[]`.", Line: 19, Column: 13, EndLine: 19, EndColumn: 23},
+			},
+		},
+		// Excess arguments after signature is already loaded (both fixed-only and after variable-length tuple spread).
+		{
+			Code: `
+declare const anyVal: any;
+declare function oneArg(a: number): void;
+declare const varTuple: [number, ...number[]];
+oneArg(anyVal, 1 as any, 2 as any);
+oneArg(...varTuple, anyVal);
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unsafeArgument", Message: "Unsafe argument of type `any` assigned to a parameter of type `number`.", Line: 5, Column: 8, EndLine: 5, EndColumn: 14},
+			},
+		},
+		// Tuple spread with leading safe elements followed by unsafe element still checks cursor accurately.
+		{
+			Code: `
+declare const anyVal: any;
+declare function takeThree(a: number, b: Set<string>, c: boolean): void;
+const tuple = [1, new Set<string>(), anyVal] as const;
+takeThree(...tuple);
+`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "unsafeTupleSpread",
+				Message:   "Unsafe spread of a tuple type. The argument is of type `any` and is assigned to a parameter of type `boolean`.",
+				Line:      5,
+				Column:    11,
+				EndLine:   5,
+				EndColumn: 19,
+			}},
+		},
+	}
+
+	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &NoUnsafeArgumentRule, validCases, invalidCases)
+}
+
+func TestNoUnsafeArgumentDoesNotPoisonInnerGenericConstraint(t *testing.T) {
+	t.Parallel()
+
+	// Verifies that running no-unsafe-argument on outer calls wrapping a
+	// single-signature generic inner call (`coerce(s)`) does NOT cache a
+	// poisoned signature via re-entrant InferenceFlagsNoConstraintChecks.
+	// A sibling rule querying GetTypeAtLocation(coerce(s)) afterwards on the
+	// same TypeChecker must observe `any[]`, never `string`.
+	const fileName = "inner_generic_constraint_no_poison.ts"
+	const code = `
+declare function takeUnknown(x: unknown): void;
+declare function takeObj(o: { xs: number[] }): void;
+declare function takeCb(cb: () => number[]): void;
+declare function coerce<T extends any[]>(x: T): T;
+declare const s: string;
+
+takeUnknown(coerce(s));
+takeObj({ xs: coerce(s) });
+takeCb(() => coerce(s));
+`
+
+	root := fixtures.GetRootDir()
+	entryPath := tspath.ResolvePath(root.Dir, fileName)
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{entryPath: code})
+	host := hostfs.CreateCompilerHost(root.Dir, fs)
+	program, err := hostfs.CreateProgramFromOptionsLenient(
+		false,
+		&core.CompilerOptions{
+			Target: core.ScriptTargetES2020,
+			Strict: core.TSTrue,
+		},
+		[]string{entryPath},
+		host,
+	)
+	if err != nil {
+		t.Fatalf("create program: %v", err)
+	}
+	sourceFile := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(entryPath))
+	if sourceFile == nil {
+		t.Fatalf("program did not contain %s", fileName)
+	}
+
+	lintProg := lintprogram.NewFromCompiler(program)
+	var observedTypes []string
+	var reported []rule.RuleDiagnostic
+
+	linter.LintSingleFile(linter.LintSingleFileOptions{
+		Program:     lintProg,
+		File:        sourceFile.FileName().AsString(),
+		HasTypeInfo: true,
+		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+			return []rule.ConfiguredRule{
+				{
+					Name:             NoUnsafeArgumentRule.Name,
+					Severity:         rule.SeverityError,
+					RequiresTypeInfo: true,
+					Run: func(ctx rule.RuleContext) rule.RuleListeners {
+						return NoUnsafeArgumentRule.Run(ctx, nil)
+					},
+				},
+				{
+					Name:             "verify-sibling-checker-state",
+					Severity:         rule.SeverityError,
+					RequiresTypeInfo: true,
+					Run: func(ctx rule.RuleContext) rule.RuleListeners {
+						return rule.RuleListeners{
+							ast.KindCallExpression: func(node *ast.Node) {
+								if ast.IsIdentifier(node.Expression()) && node.Expression().Text() == "coerce" {
+									observedTypes = append(observedTypes, ctx.TypeChecker.TypeToString(ctx.TypeChecker.GetTypeAtLocation(node)))
+								}
+							},
+						}
+					},
+				},
+			}
+		},
+		Consumer: rule.DiagnosticConsumer{
+			Demand: rule.EditDemandNone,
+			Report: func(diagnostic rule.RuleDiagnostic) {
+				reported = append(reported, diagnostic)
+			},
+		},
+	})
+
+	if len(reported) != 0 {
+		t.Fatalf("expected 0 diagnostics, got %#v", reported)
+	}
+	want := []string{"any[]", "any[]", "any[]"}
+	if !slices.Equal(observedTypes, want) {
+		t.Fatalf("sibling rule observed coerce(s) types %v, want %v (cached signature poisoned!)", observedTypes, want)
+	}
+}
+
+func TestNoUnsafeArgumentRound2Regressions(t *testing.T) {
+	validCases := []rule_tester.ValidTestCase{
+		// Finding 1: React/TSX callbacks across JsxAttribute, intrinsic elements,
+		// generic components, JsxSpreadAttribute, render-prop children, nested
+		// arrows, logical/conditional/new/tagged-template/template/array/spread/
+		// unary/binary/object-literal calls must have 0 false positives.
+		{
+			Tsx: true,
+			Code: `
+declare global {
+  namespace JSX {
+    interface Element { _jsx: true }
+    interface ElementChildrenAttribute { children: {} }
+    interface IntrinsicElements {
+      div: { onClick?: (e: { target?: { value: string }; current?: { name: string } }) => void };
+    }
+  }
+}
+declare function Comp(props: {
+  onEvent?: (p: { data?: { id: string; obj?: { a: number } } }) => void;
+  onTuple?: (p: [{ id: string }?]) => void;
+  onNested?: (p: { a?: { b?: { id: string } } }) => void;
+  onParam?: (p?: { id: string }) => void;
+  children?: ((p: { data?: { id: string } }) => JSX.Element | null) | string;
+}): JSX.Element;
+declare function GenComp<T>(props: {
+  value: T;
+  onChange: (p: { data?: T }) => void;
+  onDirect: (x: T) => void;
+}): JSX.Element;
+declare function useOpt(s: string | undefined): void;
+declare function useStr(s: string): void;
+declare function takeObj(o: { id?: string }): void;
+declare function takeArr(xs: (string | undefined)[]): void;
+declare function takeSpread(...xs: (string | undefined)[]): void;
+declare function takeTuple(t: readonly [string | undefined]): void;
+declare function takeBool(b: boolean): void;
+declare function tag(s: TemplateStringsArray, x: string | undefined): void;
+declare class Box { constructor(x: string | undefined); }
+declare const cond: boolean;
+
+export const a1 = <Comp onEvent={(p) => { if (p.data) useStr(p.data.id); }} />;
+export const a2 = <Comp onEvent={({ data }) => { if (data) useStr(data.id); }} />;
+export const a3 = <Comp onEvent={({ data = {} }) => { useOpt(data.id); }} />;
+export const a4 = <Comp onTuple={([item = {}]) => { useOpt(item.id); }} />;
+export const a5 = <Comp onNested={({ a: { b = {} } = {} }) => { useOpt(b.id); }} />;
+export const a6 = <Comp onParam={(p = {}) => { useOpt(p.id); }} />;
+export const a7 = <GenComp value={{ id: 'ok' }} onChange={({ data = {} }) => { useOpt(data.id); }} onDirect={(x) => { useStr(x.id); }} />;
+export const a8 = <div onClick={({ target = {} }) => { useOpt(target.value); }} />;
+export const a9 = <Comp>{({ data = {} }) => { useOpt(data.id); return null; }}</Comp>;
+export const a10 = <Comp {...{ onEvent: ({ data = {} }) => { useOpt(data.id); } }} />;
+export const a11 = <Comp {...{ onEvent: ({ data = {} }) => { useOpt(data.id); } }}>hello</Comp>;
+export const a12 = <Comp onEvent={({ data = {} }) => {
+  const inner = () => { useOpt(data.id); };
+  inner();
+  takeObj(data);
+  takeArr([data.id]);
+  useStr(` + "`${data.id}`" + `);
+  takeSpread(...[data.id]);
+  takeTuple([data.id] as const);
+  useOpt(data.id || 'x');
+  useOpt(data.id ?? 'x');
+  useOpt(cond ? data.id : 'x');
+  takeBool(!data.id);
+  useStr('p_' + data.id);
+  tag` + "`${data.id}`" + `;
+  new Box(data.id);
+}} />;
+export function App(): JSX.Element {
+  return <Comp onEvent={({ data = {} }) => { useOpt(data.id); }} />;
+}
+`,
+		},
+		// Finding 2: ClassExpression static initializer, generator yield, annotated-return
+		// parameter default, and object setter default must NOT skip generic constraint checks (FP lock-in).
+		{
+			Code: `
+declare function takeSet(s: Set<string>): void;
+declare function coerceNum<T extends number>(x: T): T;
+declare const bad: Set<any>;
+declare const cond: boolean;
+declare const nev: never;
+declare function takeCtorGen<T extends { x: Set<string> }>(c: T): T;
+declare function takeCtorArr<T extends { x: Set<string> }>(xs: T[]): T;
+declare function takeCtorObj<T extends { x: Set<string> }>(o: { C: T }): T;
+declare function takeCtorMaker<T extends { x: Set<string> }>(f: () => T): T;
+declare function takeCtorSpread<T extends { x: Set<string> }>(...cs: [T]): T;
+declare function takeGenConstrained<T extends () => Generator<Set<string>>>(f: T): T extends () => Generator<infer Y> ? Y : never;
+declare function takeCbConstrained<T extends (x?: Set<string>) => void>(f: T): Parameters<T>[0];
+
+const c1 = takeCtorGen(class { static x = coerceNum(bad); });
+takeSet(c1.x);
+const c3 = takeCtorGen(cond ? class { static x = coerceNum(bad); } : nev);
+takeSet(c3.x);
+const c4 = takeCtorArr([class { static x = coerceNum(bad); }]);
+takeSet(c4.x);
+const c5 = takeCtorObj({ C: class { static x = coerceNum(bad); } });
+takeSet(c5.x);
+const c6 = takeCtorMaker(() => class { static x = coerceNum(bad); });
+takeSet(c6.x);
+const c7 = takeCtorSpread(...[class { static x = coerceNum(bad); }]);
+takeSet(c7.x);
+takeSet(takeGenConstrained(function* () { yield coerceNum(bad); }));
+takeSet(takeCbConstrained((x = coerceNum(bad)): void => {})!);
+takeSet(takeCbConstrained((x = coerceNum(bad)) => {})!);
+`,
+		},
+	}
+
+	invalidCases := []rule_tester.InvalidTestCase{
+		// Finding 1: JSX callback parameter default widening error must STILL report `error typed`.
+		{
+			Tsx: true,
+			Code: `
+declare global {
+  namespace JSX {
+    interface Element { _jsx: true }
+  }
+}
+declare function Comp(props: { onNum?: (x: 1) => void }): JSX.Element;
+declare function useStr(s: string): void;
+declare const m: { 1: string };
+export const bad = <Comp onNum={(x = 2) => { useStr(m[x]); }} />;
+`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "unsafeArgument",
+				Message:   "Unsafe argument of type error typed assigned to a parameter of type `string`.",
+				Line:      10,
+				Column:    53,
+				EndLine:   10,
+				EndColumn: 57,
+			}},
+		},
+		// Finding 2: ClassExpression static initializer FN lock-ins (`coerceArr<T extends any[]>`
+		// must fall back to `any[]` and report `any[]` -> `number[]`, not stay poisoned to `Set<any>` / `string`),
+		// and write-only setter default in `takeSetter` matches upstream `any` -> `Set<string>`.
+		{
+			Code: `
+declare function takeNumbers(xs: number[]): void;
+declare function takeSet(s: Set<string>): void;
+declare function coerceNum<T extends number>(x: T): T;
+declare function coerceArr<T extends any[]>(x: T): T;
+declare const bad: Set<any>;
+declare const s: string;
+declare const cond: boolean;
+declare const nev: never;
+declare function takeCtorGen2<T extends { x: number[] }>(c: T): T;
+declare function takeSetter<T extends { x: Set<string> }>(o: T): T['x'];
+
+const c1 = takeCtorGen2(class { static x = coerceArr(bad); });
+takeNumbers(c1.x);
+const c2 = takeCtorGen2(class { static x = coerceArr(s); });
+takeNumbers(c2.x);
+const c3 = takeCtorGen2(cond ? class { static x = coerceArr(s); } : nev);
+takeNumbers(c3.x);
+takeSet(takeSetter({ set x(v = coerceNum(bad)) {} }));
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unsafeArgument", Message: "Unsafe argument of type `any[]` assigned to a parameter of type `number[]`.", Line: 14, Column: 13, EndLine: 14, EndColumn: 17},
+				{MessageId: "unsafeArgument", Message: "Unsafe argument of type `any[]` assigned to a parameter of type `number[]`.", Line: 16, Column: 13, EndLine: 16, EndColumn: 17},
+				{MessageId: "unsafeArgument", Message: "Unsafe argument of type `any[]` assigned to a parameter of type `number[]`.", Line: 18, Column: 13, EndLine: 18, EndColumn: 17},
+				{MessageId: "unsafeArgument", Message: "Unsafe argument of type `any` assigned to a parameter of type `Set<string>`.", Line: 19, Column: 9, EndLine: 19, EndColumn: 53},
+			},
+		},
+	}
+
+	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &NoUnsafeArgumentRule, validCases, invalidCases)
+}
+
+func TestNoUnsafeArgumentJsxCallbackDoesNotPoisonSiblingFlowCache(t *testing.T) {
+	t.Parallel()
+
+	// Verifies that running no-unsafe-argument inside JSX callbacks does NOT
+	// poison checker.flowTypeCache[data.obj] with stale first-pass errorType
+	// before sibling rules (e.g. restrict-template-expressions, no-base-to-string,
+	// restrict-plus-operands) query GetTypeAtLocation(data.obj).
+	const fileName = "jsx_callback_flow_cache_no_poison.tsx"
+	const code = `
+declare global {
+  namespace JSX {
+    interface Element { _jsx: true }
+  }
+}
+declare function Comp(props: { onEvent?: (p: { data?: { obj: { a: number } } }) => void }): JSX.Element;
+declare function takeStr(s: string): void;
+declare function takeArr(xs: unknown[]): void;
+
+export const x1 = <Comp onEvent={({ data = {} }) => { String(data.obj); }} />;
+export const x2 = <Comp onEvent={({ data = {} }) => { takeStr(` + "`${data.obj}`" + `); }} />;
+export const x3 = <Comp onEvent={({ data = {} }) => { takeArr([` + "`${data.obj}`" + `]); }} />;
+export const x4 = <Comp onEvent={({ data = {} }) => { takeArr([data.obj]); }} />;
+export const x5 = <Comp onEvent={({ data = {} }) => { takeStr('p_' + data.obj); }} />;
+`
+
+	root := fixtures.GetRootDir()
+	entryPath := tspath.ResolvePath(root.Dir, fileName)
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{entryPath: code})
+	host := hostfs.CreateCompilerHost(root.Dir, fs)
+	program, err := hostfs.CreateProgramFromOptionsLenient(
+		false,
+		&core.CompilerOptions{
+			Target: core.ScriptTargetES2020,
+			Strict: core.TSTrue,
+			Jsx:    core.JsxEmitPreserve,
+		},
+		[]string{entryPath},
+		host,
+	)
+	if err != nil {
+		t.Fatalf("create program: %v", err)
+	}
+	sourceFile := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(entryPath))
+	if sourceFile == nil {
+		t.Fatalf("program did not contain %s", fileName)
+	}
+
+	lintProg := lintprogram.NewFromCompiler(program)
+	var observedTypes []string
+	var reported []rule.RuleDiagnostic
+
+	linter.LintSingleFile(linter.LintSingleFileOptions{
+		Program:     lintProg,
+		File:        sourceFile.FileName().AsString(),
+		HasTypeInfo: true,
+		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+			return []rule.ConfiguredRule{
+				{
+					Name:             NoUnsafeArgumentRule.Name,
+					Severity:         rule.SeverityError,
+					RequiresTypeInfo: true,
+					Run: func(ctx rule.RuleContext) rule.RuleListeners {
+						return NoUnsafeArgumentRule.Run(ctx, nil)
+					},
+				},
+				{
+					Name:             "verify-sibling-jsx-flow-cache",
+					Severity:         rule.SeverityError,
+					RequiresTypeInfo: true,
+					Run: func(ctx rule.RuleContext) rule.RuleListeners {
+						return rule.RuleListeners{
+							ast.KindPropertyAccessExpression: func(node *ast.Node) {
+								if ast.IsIdentifier(node.Expression()) && node.Expression().Text() == "data" && node.Name().Text() == "obj" {
+									observedTypes = append(observedTypes, ctx.TypeChecker.TypeToString(ctx.TypeChecker.GetTypeAtLocation(node)))
+								}
+							},
+						}
+					},
+				},
+			}
+		},
+		Consumer: rule.DiagnosticConsumer{
+			Demand: rule.EditDemandNone,
+			Report: func(diagnostic rule.RuleDiagnostic) {
+				reported = append(reported, diagnostic)
+			},
+		},
+	})
+
+	if len(reported) != 0 {
+		t.Fatalf("expected 0 diagnostics, got %#v", reported)
+	}
+	want := []string{
+		"{ a: number; } | undefined",
+		"{ a: number; } | undefined",
+		"{ a: number; } | undefined",
+		"{ a: number; } | undefined",
+		"{ a: number; } | undefined",
+	}
+	if !slices.Equal(observedTypes, want) {
+		t.Fatalf("sibling rule observed data.obj types %v, want %v (flowTypeCache poisoned!)", observedTypes, want)
+	}
+}
+
+func TestIsSafeTemplateSpanPartRejectsBigIntLiteral(t *testing.T) {
+	t.Parallel()
+
+	// Verifies Finding 3: TypeFlagsBigIntLiteral is rejected by isSafeTemplateSpanPart
+	// so huge BigInt literals in template-literal contextual positions fall back to
+	// Checker.checkTemplateExpression (which can return errorType on length overflow).
+	const fileName = "bigint_template_span.ts"
+	const code = `
+const big = 12345678901234567890n;
+const plain: bigint = 1n;
+declare function takeTemplate(s: ` + "`n_${string}`" + `): void;
+takeTemplate(` + "`n_${big}`" + `);
+takeTemplate(` + "`n_${plain}`" + `);
+`
+
+	root := fixtures.GetRootDir()
+	entryPath := tspath.ResolvePath(root.Dir, fileName)
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{entryPath: code})
+	host := hostfs.CreateCompilerHost(root.Dir, fs)
+	program, err := hostfs.CreateProgramFromOptionsLenient(
+		false,
+		&core.CompilerOptions{
+			Target: core.ScriptTargetES2020,
+			Strict: core.TSTrue,
+		},
+		[]string{entryPath},
+		host,
+	)
+	if err != nil {
+		t.Fatalf("create program: %v", err)
+	}
+	sourceFile := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(entryPath))
+	if sourceFile == nil {
+		t.Fatalf("program did not contain %s", fileName)
+	}
+
+	lintProg := lintprogram.NewFromCompiler(program)
+	checkedBig := false
+	checkedPlain := false
+
+	linter.LintSingleFile(linter.LintSingleFileOptions{
+		Program:     lintProg,
+		File:        sourceFile.FileName().AsString(),
+		HasTypeInfo: true,
+		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+			return []rule.ConfiguredRule{{
+				Name:             "verify-bigint-template-span-part",
+				Severity:         rule.SeverityError,
+				RequiresTypeInfo: true,
+				Run: func(ctx rule.RuleContext) rule.RuleListeners {
+					return rule.RuleListeners{
+						ast.KindTemplateSpan: func(node *ast.Node) {
+							expr := node.Expression()
+							if !ast.IsIdentifier(expr) {
+								return
+							}
+							exprType := ctx.TypeChecker.GetTypeAtLocation(expr)
+							switch expr.Text() {
+							case "big":
+								checkedBig = true
+								if isSafeTemplateSpanPart(exprType) {
+									t.Errorf("isSafeTemplateSpanPart(12345678901234567890n) = true, want false")
+								}
+							case "plain":
+								checkedPlain = true
+								if !isSafeTemplateSpanPart(exprType) {
+									t.Errorf("isSafeTemplateSpanPart(bigint) = false, want true")
+								}
+							}
+						},
+					}
+				},
+			}}
+		},
+		Consumer: rule.DiagnosticConsumer{Demand: rule.EditDemandNone},
+	})
+
+	if !checkedBig || !checkedPlain {
+		t.Fatalf("expected both bigint spans checked (checkedBig=%v, checkedPlain=%v)", checkedBig, checkedPlain)
+	}
+}
