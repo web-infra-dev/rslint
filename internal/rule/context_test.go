@@ -546,6 +546,7 @@ func TestNilStoreHandlesReturnZeroValues(t *testing.T) {
 				tc.refs.ResolveInFile(nil) != nil ||
 				tc.refs.ResolveInFileWithMeaning(nil, 0) != nil ||
 				tc.refs.ResolveNameInFile(nil, "x") != nil ||
+				tc.refs.ResolveNameInFileWithMeaning(nil, "x", 0) != nil ||
 				tc.refs.HasImplicitWrapperBinding("require") ||
 				tc.refs.IsDefinedInFile(nil) ||
 				tc.refs.IsNameDefinedInFile(nil, "x") ||

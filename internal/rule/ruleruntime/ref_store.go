@@ -303,7 +303,17 @@ func (s *RefStore) ResolveInFileWithMeaning(node *ast.Node, meaning ast.SymbolFl
 func (s *RefStore) ResolveNameInFile(location *ast.Node, name string) *ast.Symbol {
 	// Match tsgo's value reference lookup. An export or import alias in
 	// a merged namespace can shadow a same-named outer function.
-	sym, _ := s.resolveName(location, name, ast.SymbolFlagsValue|ast.SymbolFlagsExportValue|ast.SymbolFlagsAlias)
+	return s.ResolveNameInFileWithMeaning(location, name, ast.SymbolFlagsValue|ast.SymbolFlagsExportValue|ast.SymbolFlagsAlias)
+}
+
+// ResolveNameInFileWithMeaning is ResolveNameInFile with an explicit
+// declaration-space meaning. Like ResolveInFileWithMeaning, it never consults
+// the TypeChecker or declarations outside this source file.
+func (s *RefStore) ResolveNameInFileWithMeaning(location *ast.Node, name string, meaning ast.SymbolFlags) *ast.Symbol {
+	if s == nil || location == nil || name == "" {
+		return nil
+	}
+	sym, _ := s.resolveName(location, name, meaning)
 	return sym
 }
 

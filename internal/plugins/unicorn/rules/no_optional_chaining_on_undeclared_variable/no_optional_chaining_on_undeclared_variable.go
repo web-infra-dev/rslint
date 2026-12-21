@@ -92,7 +92,8 @@ func isUndeclaredRuntimeVariable(ctx *rule.RuleContext, identifier *ast.Node) bo
 	if ctx.Refs.HasImplicitWrapperBinding(name) {
 		return false
 	}
-	if sym := ctx.Refs.ResolveInFileWithMeaning(identifier, scope.ReferenceValue.DeclarationMeaning()); sym != nil {
+	meaning := scope.ReferenceValue.DeclarationMeaning()
+	if sym := ctx.Refs.ResolveInFileWithMeaning(identifier, meaning); sym != nil {
 		if isRuntimeDeclaredSymbol(sym, identifier, ctx.SourceFile) {
 			return false
 		}
@@ -109,18 +110,25 @@ func isUndeclaredRuntimeVariable(ctx *rule.RuleContext, identifier *ast.Node) bo
 		// Module declarations (`namespace`, `declare global`, `declare module "..."`)
 		// share merged binder exports across sibling blocks. When a sibling block's
 		// declaration was rejected above, resume lookup outward one module
-		// declaration at a time so an intermediate or outer binding is not hidden.
+		// declaration at a time using the same declaration-space meaning and
+		// visibility checks so an intermediate or outer binding is not hidden.
 		for container := enclosingModuleDeclaration(identifier); container != nil; container = enclosingModuleDeclaration(container.Parent) {
 			if container.Parent == nil {
 				break
 			}
-			if outer := ctx.Refs.ResolveNameInFile(container.Parent, name); outer != nil &&
-				isRuntimeDeclaredSymbol(outer, identifier, ctx.SourceFile) {
+			outer := ctx.Refs.ResolveNameInFileWithMeaning(container.Parent, name, meaning)
+			if outer == nil {
+				break
+			}
+			if isRuntimeDeclaredSymbol(outer, identifier, ctx.SourceFile) {
 				return false
 			}
-			if container.Parent.Kind == ast.KindSourceFile &&
-				ctx.Refs.IsNameDefinedInFileWithMeaning(container.Parent, name, ast.SymbolFlagsNamespace) {
-				return false
+			if outer.Flags()&ast.SymbolFlagsAlias != 0 {
+				if nonAlias := ctx.Refs.ResolveNameInFileWithMeaning(container.Parent, name, runtimeVariableNonAliasMeaning); nonAlias != nil &&
+					nonAlias != outer &&
+					isRuntimeDeclaredSymbol(nonAlias, identifier, ctx.SourceFile) {
+					return false
+				}
 			}
 		}
 	}
