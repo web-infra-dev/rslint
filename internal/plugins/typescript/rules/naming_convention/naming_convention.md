@@ -40,9 +40,9 @@ This rule accepts an array of objects, where each object describes a naming conv
 
 **(Required)** The selector(s) to apply the convention to. Can be a string or an array of strings.
 
-**Individual selectors:** `variable`, `function`, `parameter`, `property`, `parameterProperty`, `accessor`, `enumMember`, `classMethod`, `objectLiteralMethod`, `typeMethod`, `classProperty`, `objectLiteralProperty`, `typeProperty`, `class`, `interface`, `typeAlias`, `enum`, `typeParameter`, `import`
+**Individual selectors:** `variable`, `function`, `parameter`, `parameterProperty`, `classicAccessor`, `autoAccessor`, `enumMember`, `classMethod`, `objectLiteralMethod`, `typeMethod`, `classProperty`, `objectLiteralProperty`, `typeProperty`, `class`, `interface`, `typeAlias`, `enum`, `typeParameter`, `import`
 
-**Group selectors:** `default` (matches all), `variableLike` (variable, function, parameter), `memberLike` (property, parameterProperty, enumMember, classMethod, objectLiteralMethod, typeMethod, classProperty, objectLiteralProperty, typeProperty, accessor), `typeLike` (class, interface, typeAlias, enum), `method` (classMethod, objectLiteralMethod, typeMethod), `objectLiteralMember` (objectLiteralProperty, objectLiteralMethod)
+**Group selectors:** `default` (matches all), `variableLike` (`variable`, `function`, `parameter`), `memberLike` (`classicAccessor`, `autoAccessor`, `enumMember`, `method`, `parameterProperty`, `property`), `typeLike` (`class`, `interface`, `typeAlias`, `enum`, `typeParameter`), `method` (`classMethod`, `objectLiteralMethod`, `typeMethod`), `property` (`classProperty`, `objectLiteralProperty`, `typeProperty`), `accessor` (`classicAccessor`, `autoAccessor`)
 
 ### `format`
 
@@ -188,6 +188,7 @@ When no options are provided, the rule uses the following defaults:
 
 ## Differences from upstream
 
+- When both `accessor` and `memberLike` are configured, rslint gives the narrower `accessor` group selector higher precedence than `memberLike` (matching `method` and `property`), whereas upstream compares meta-selector bitmasks numerically so `memberLike` takes precedence over `accessor`.
 - The `types` option is enforced on `autoAccessor` members (whether matched directly via `autoAccessor` or via group selectors such as `accessor`), matching upstream's documentation and JSON Schema, whereas upstream's frozen runtime `SelectorsAllowedToHaveTypes` check omits `autoAccessor`.
 
 ## Original Documentation

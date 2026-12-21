@@ -1,12 +1,14 @@
 package naming_convention
 
 import (
+	"cmp"
 	_ "embed"
 	"fmt"
 	"math/bits"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
@@ -305,29 +307,20 @@ type matchRegex struct {
 	match bool
 }
 
-const maxCachedNamingRegexps = 256
-
-var namingRegexpCache = struct {
-	sync.RWMutex
-	entries map[string]*esregexp.RegExp
-}{
-	entries: make(map[string]*esregexp.RegExp),
-}
-
 type normalizedSelector struct {
 	selector           selectorKind
 	modifiers          modifierKind
 	types              typeModifierKind
-	hasTypes           bool
 	filter             *matchRegex
 	format             []predefinedFormat // nil means "no format check" (format: null)
-	formatNull         bool
 	custom             *matchRegex
 	leadingUnderscore  underscoreOption
 	trailingUnderscore underscoreOption
 	prefix             []string
 	suffix             []string
 	modifierWeight     int
+	formatNull         bool
+	hasTypes           bool
 }
 
 type namingOptionsCacheKey struct {
@@ -340,8 +333,10 @@ type namingOptionsCacheKey struct {
 const individualSelectorCount = 19
 
 type parsedNamingOptions struct {
-	selectors       []normalizedSelector
+	selectorsByKind [individualSelectorCount][]normalizedSelector
 	neededModifiers [individualSelectorCount]modifierKind
+	activeSelectors selectorKind
+	listenerCount   int
 	allModifiers    modifierKind
 }
 
@@ -396,30 +391,173 @@ func getParsedNamingOptions(options []any) *parsedNamingOptions {
 	return parsed
 }
 
+const quotingSelectors = selectorProperty | selectorMethod | selectorAccessor | selectorEnumMember
+
+// supportedModifiersForSelector returns the exact modifiers an individual
+// selector can receive at runtime, matching upstream typescript-eslint's
+// per-selector handlers.
+func supportedModifiersForSelector(sk selectorKind) modifierKind {
+	switch sk {
+	case selectorVariable:
+		return modifierConst | modifierDestructured | modifierExported | modifierGlobal | modifierUnused | modifierAsync
+	case selectorFunction:
+		return modifierExported | modifierGlobal | modifierUnused | modifierAsync
+	case selectorParameter:
+		return modifierDestructured | modifierUnused
+	case selectorClassProperty:
+		return modifierPublic | modifierProtected | modifierPrivate | modifierHashPrivate |
+			modifierStatic | modifierReadonly | modifierAbstract | modifierOverride | modifierRequiresQuotes
+	case selectorObjectLiteralProperty:
+		return modifierPublic | modifierRequiresQuotes
+	case selectorTypeProperty:
+		return modifierPublic | modifierReadonly | modifierRequiresQuotes
+	case selectorParameterProperty:
+		return modifierPublic | modifierProtected | modifierPrivate | modifierReadonly | modifierOverride
+	case selectorEnumMember:
+		return modifierRequiresQuotes
+	case selectorClassMethod:
+		return modifierPublic | modifierProtected | modifierPrivate | modifierHashPrivate |
+			modifierStatic | modifierReadonly | modifierAbstract | modifierOverride | modifierAsync | modifierRequiresQuotes
+	case selectorObjectLiteralMethod:
+		return modifierPublic | modifierAsync | modifierRequiresQuotes
+	case selectorTypeMethod:
+		return modifierPublic | modifierRequiresQuotes
+	case selectorClassicAccessor, selectorAutoAccessor:
+		return modifierPublic | modifierProtected | modifierPrivate | modifierHashPrivate |
+			modifierStatic | modifierAbstract | modifierOverride | modifierRequiresQuotes
+	case selectorClass:
+		return modifierAbstract | modifierExported | modifierUnused
+	case selectorInterface, selectorTypeAlias, selectorEnum:
+		return modifierExported | modifierUnused
+	case selectorTypeParameter:
+		return modifierUnused
+	case selectorImport:
+		return modifierDefault | modifierNamespace
+	default:
+		return 0
+	}
+}
+
+func selectorApplicableToIndividual(sel *normalizedSelector, individual selectorKind, supportedMods modifierKind, supportsTypes bool) bool {
+	if sel.selector&individual == 0 {
+		return false
+	}
+	// If the option requires any modifier that this individual selector can
+	// never carry, it can never match at runtime.
+	if sel.modifiers&^supportedMods != 0 {
+		return false
+	}
+	// An explicitly empty `types: []` list matches no type on selectors that
+	// support type checks (whereas selectors that do not support `types` ignore
+	// the `types` option, matching upstream isCorrectType).
+	if supportsTypes && sel.hasTypes && sel.types == 0 {
+		return false
+	}
+	return true
+}
+
 func buildParsedNamingOptions(options []any) *parsedNamingOptions {
-	parsed := &parsedNamingOptions{selectors: parseOptions(options)}
-	const quotingSelectors = selectorProperty | selectorMethod | selectorAccessor | selectorEnumMember
+	allSelectors := parseOptions(options)
+	parsed := &parsedNamingOptions{}
+	var bucketCounts [individualSelectorCount]int
+	total := 0
 	for index := range individualSelectorCount {
 		individual := selectorKind(1 << index)
-		var needed modifierKind
-		for _, sel := range parsed.selectors {
-			if sel.selector&individual == 0 {
+		supportedMods := supportedModifiersForSelector(individual)
+		supportsTypes := selectorSupportsTypes(individual)
+		for i := range allSelectors {
+			if selectorApplicableToIndividual(&allSelectors[i], individual, supportedMods, supportsTypes) {
+				bucketCounts[index]++
+			}
+		}
+		total += bucketCounts[index]
+	}
+	if total == 0 {
+		return parsed
+	}
+
+	backing := make([]normalizedSelector, 0, total)
+	for index := range individualSelectorCount {
+		count := bucketCounts[index]
+		if count == 0 {
+			continue
+		}
+		individual := selectorKind(1 << index)
+		supportedMods := supportedModifiersForSelector(individual)
+		supportsTypes := selectorSupportsTypes(individual)
+		start := len(backing)
+		for i := range allSelectors {
+			sel := allSelectors[i]
+			if !selectorApplicableToIndividual(&sel, individual, supportedMods, supportsTypes) {
 				continue
 			}
+			// Keep modifierWeight (already computed from option.types) matching
+			// upstream normalizeOption, while only enforcing type checks on
+			// individual selectors that actually support types.
+			if !supportsTypes {
+				sel.types = 0
+				sel.hasTypes = false
+			}
+			backing = append(backing, sel)
+		}
+		bucket := backing[start : start+count : start+count]
+		// Sort each individual selector's applicable configs independently so
+		// unrelated selectors never compare against each other. Within one
+		// individual selector, every distinct selectorKind has a unique rank
+		// (individual < method/property/accessor < variableLike/memberLike/typeLike < default),
+		// so comparing (rank, -modifierWeight) is a strict weak ordering and
+		// SortStableFunc preserves option order for equal selector & weight.
+		slices.SortStableFunc(bucket, func(a, b normalizedSelector) int {
+			if c := cmp.Compare(selectorSpecificityRank(a.selector), selectorSpecificityRank(b.selector)); c != 0 {
+				return c
+			}
+			return cmp.Compare(b.modifierWeight, a.modifierWeight)
+		})
+		// Truncate unreachable selectors shadowed by an unconditional match
+		// before computing neededModifiers/allModifiers, so dead tail rules
+		// (e.g. a `default` rule with `unused`/`exported` behind an
+		// unconditional individual override) never trigger modifier collection.
+		var needed modifierKind
+		for i := range bucket {
+			sel := &bucket[i]
 			needed |= sel.modifiers
-			if individual&quotingSelectors != 0 && !sel.formatNull && len(sel.format) != 0 {
-				needed |= modifierRequiresQuotes
+			if sel.modifiers == 0 && sel.filter == nil && sel.types == 0 {
+				bucket = bucket[: i+1 : i+1]
+				break
 			}
 		}
 		// Exported declarations never receive the unused modifier, even when
 		// the selector does not explicitly mention exported.
-		if needed&modifierUnused != 0 {
+		if needed&modifierUnused != 0 && supportedMods&modifierExported != 0 {
 			needed |= modifierExported
 		}
+		parsed.selectorsByKind[index] = bucket
 		parsed.neededModifiers[index] = needed
+		parsed.activeSelectors |= individual
 		parsed.allModifiers |= needed
 	}
+	for _, binding := range namingListenerBindings {
+		if parsed.activeSelectors&binding.selectors != 0 {
+			parsed.listenerCount++
+		}
+	}
 	return parsed
+}
+
+// selectorSpecificityRank orders selector kinds from narrowest to broadest
+// within a single individual selector's bucket.
+func selectorSpecificityRank(sk selectorKind) int {
+	if bits.OnesCount(uint(sk)) == 1 {
+		return 0
+	}
+	switch sk {
+	case selectorMethod, selectorProperty, selectorAccessor:
+		return 1
+	case selectorDefault:
+		return 3
+	default:
+		return 2
+	}
 }
 
 // ---- Format checking functions ----
@@ -432,14 +570,10 @@ func buildParsedNamingOptions(options []any) *parsedNamingOptions {
 //     checks, matching JS `c === c.toLowerCase() && c === c.toUpperCase()`.
 // See: https://github.com/typescript-eslint/typescript-eslint/blob/v6.21.0/packages/eslint-plugin/src/rules/naming-convention-utils/format.ts
 
-func firstRune(name string) rune {
-	for _, r := range name {
-		return r
-	}
-	return 0
-}
-
 func isUppercaseRune(r rune) bool {
+	if r < utf8.RuneSelf {
+		return r >= 'A' && r <= 'Z'
+	}
 	// Upstream reads one UTF-16 code unit, and a lone surrogate has no case,
 	// so a character outside the BMP counts as neither upper nor lower case.
 	if r > 0xFFFF {
@@ -454,7 +588,13 @@ func isUppercaseRune(r rune) bool {
 // a character outside the BMP among them, since upstream indexes one UTF-16
 // code unit and a lone surrogate is its own uppercase.
 func firstIsUpper(name string) bool {
-	r := firstRune(name)
+	if len(name) == 0 {
+		return true
+	}
+	if b := name[0]; b < utf8.RuneSelf {
+		return b < 'a' || b > 'z'
+	}
+	r, _ := utf8.DecodeRuneInString(name)
 	if r > 0xFFFF {
 		return true
 	}
@@ -464,7 +604,13 @@ func firstIsUpper(name string) bool {
 
 // Matches JS `name[0] === name[0].toLowerCase()`: symmetric to firstIsUpper.
 func firstIsLower(name string) bool {
-	r := firstRune(name)
+	if len(name) == 0 {
+		return true
+	}
+	if b := name[0]; b < utf8.RuneSelf {
+		return b < 'A' || b > 'Z'
+	}
+	r, _ := utf8.DecodeRuneInString(name)
 	if r > 0xFFFF {
 		return true
 	}
@@ -476,7 +622,7 @@ func checkPascalCase(name string) bool {
 	if len(name) == 0 {
 		return true
 	}
-	return firstIsUpper(name) && !strings.Contains(name, "_")
+	return firstIsUpper(name) && strings.IndexByte(name, '_') < 0
 }
 
 func checkStrictPascalCase(name string) bool {
@@ -490,7 +636,7 @@ func checkCamelCase(name string) bool {
 	if len(name) == 0 {
 		return true
 	}
-	return firstIsLower(name) && !strings.Contains(name, "_")
+	return firstIsLower(name) && strings.IndexByte(name, '_') < 0
 }
 
 func checkStrictCamelCase(name string) bool {
@@ -506,18 +652,36 @@ func checkStrictCamelCase(name string) bool {
 // to be uppercase; on a mismatch we flip, on a match of two uppercase runs
 // we reject.
 func hasStrictCamelHumps(name string, isUpper bool) bool {
-	runes := []rune(name)
-	if len(runes) == 0 {
+	if len(name) == 0 {
 		return true
 	}
-	if runes[0] == '_' {
+	if name[0] == '_' {
 		return false
 	}
-	for i := 1; i < len(runes); i++ {
-		if runes[i] == '_' {
-			return false
+	i := 1
+	if name[0] >= utf8.RuneSelf {
+		var r rune
+		r, i = utf8.DecodeRuneInString(name)
+		// In UTF-16, a non-BMP character occupies two surrogates; upstream's loop
+		// starts at index 1 and sees the caseless low surrogate, flipping isUpper
+		// to false before checking the next character.
+		if r > 0xFFFF {
+			isUpper = false
 		}
-		charIsUpper := isUppercaseRune(runes[i])
+	}
+	for i < len(name) {
+		var charIsUpper bool
+		if b := name[i]; b < utf8.RuneSelf {
+			if b == '_' {
+				return false
+			}
+			charIsUpper = b >= 'A' && b <= 'Z'
+			i++
+		} else {
+			r, size := utf8.DecodeRuneInString(name[i:])
+			charIsUpper = isUppercaseRune(r)
+			i += size
+		}
 		if isUpper == charIsUpper {
 			if isUpper {
 				return false
@@ -529,41 +693,52 @@ func hasStrictCamelHumps(name string, isUpper bool) bool {
 	return true
 }
 
+func isLowerCaseString(name string) bool {
+	for i := range len(name) {
+		c := name[i]
+		if c >= utf8.RuneSelf {
+			return name == ecmascript.StringToLowerCase(name)
+		}
+		if c >= 'A' && c <= 'Z' {
+			return false
+		}
+	}
+	return true
+}
+
+func isUpperCaseString(name string) bool {
+	for i := range len(name) {
+		c := name[i]
+		if c >= utf8.RuneSelf {
+			return name == ecmascript.StringToUpperCase(name)
+		}
+		if c >= 'a' && c <= 'z' {
+			return false
+		}
+	}
+	return true
+}
+
 func checkSnakeCase(name string) bool {
 	if len(name) == 0 {
 		return true
 	}
-	return name == ecmascript.StringToLowerCase(name) && validateSnakeUnderscores(name)
+	return isLowerCaseString(name) && validateSnakeUnderscores(name)
 }
 
 func checkUpperCase(name string) bool {
 	if len(name) == 0 {
 		return true
 	}
-	return name == ecmascript.StringToUpperCase(name) && validateSnakeUnderscores(name)
+	return isUpperCaseString(name) && validateSnakeUnderscores(name)
 }
 
 // validateSnakeUnderscores rejects leading `_`, adjacent `__`, and trailing `_`.
 func validateSnakeUnderscores(name string) bool {
-	runes := []rune(name)
-	if len(runes) == 0 {
+	if len(name) == 0 {
 		return true
 	}
-	if runes[0] == '_' {
-		return false
-	}
-	wasUnderscore := false
-	for i := 1; i < len(runes); i++ {
-		if runes[i] == '_' {
-			if wasUnderscore {
-				return false
-			}
-			wasUnderscore = true
-		} else {
-			wasUnderscore = false
-		}
-	}
-	return !wasUnderscore
+	return name[0] != '_' && name[len(name)-1] != '_' && !strings.Contains(name, "__")
 }
 
 func checkFormat(name string, format predefinedFormat) bool {
@@ -600,38 +775,6 @@ func parseOptions(options []any) []normalizedSelector {
 		}
 		selectors = append(selectors, parseOneSelector(optMap)...)
 	}
-
-	// Sort by specificity (more specific first). Selector-kind specificity
-	// (individual > method/property meta > other meta groups) always takes
-	// precedence over modifierWeight — modifierWeight (modifiers/types/filter)
-	// only breaks ties between selectors that target the exact same selector
-	// kind. Otherwise a `filter` on a broad, earlier selector (e.g. memberLike)
-	// would wrongly outrank a narrower, later one (e.g. property) that has no
-	// filter at all.
-	sort.SliceStable(selectors, func(i, j int) bool {
-		a, b := selectors[i], selectors[j]
-		if a.selector == b.selector {
-			return a.modifierWeight > b.modifierWeight
-		}
-
-		aIndividual := bitCount(int(a.selector)) == 1
-		bIndividual := bitCount(int(b.selector)) == 1
-		if aIndividual != bIndividual {
-			return aIndividual
-		}
-
-		// For backward compatibility, method and property have higher
-		// precedence than other meta selectors (matches upstream
-		// @typescript-eslint/eslint-plugin behavior).
-		aMethodOrProperty := a.selector == selectorMethod || a.selector == selectorProperty
-		bMethodOrProperty := b.selector == selectorMethod || b.selector == selectorProperty
-		if aMethodOrProperty != bMethodOrProperty {
-			return aMethodOrProperty
-		}
-
-		// Fewer bits = a narrower/more specific group.
-		return bitCount(int(a.selector)) < bitCount(int(b.selector))
-	})
 
 	return selectors
 }
@@ -767,30 +910,23 @@ func parseOneSelector(optMap map[string]interface{}) []normalizedSelector {
 		}
 	}
 
-	var result []normalizedSelector
+	weight := calculateWeight(mods, types, filter)
+	result := make([]normalizedSelector, 0, len(selectorKinds))
 	for _, sk := range selectorKinds {
-		// Only apply types filter to selectors that support it
-		selectorTypes := types
-		selectorHasTypes := hasTypes
-		if !selectorSupportsTypes(sk) {
-			selectorTypes = 0
-			selectorHasTypes = false
-		}
-		weight := calculateWeight(mods, selectorTypes, filter)
 		result = append(result, normalizedSelector{
 			selector:           sk,
 			modifiers:          mods,
-			types:              selectorTypes,
-			hasTypes:           selectorHasTypes,
+			types:              types,
 			filter:             filter,
 			format:             formats,
-			formatNull:         formatNull,
 			custom:             custom,
 			leadingUnderscore:  leadingUnderscore,
 			trailingUnderscore: trailingUnderscore,
 			prefix:             prefix,
 			suffix:             suffix,
 			modifierWeight:     weight,
+			formatNull:         formatNull,
+			hasTypes:           hasTypes,
 		})
 	}
 	return result
@@ -810,8 +946,8 @@ func parseMatchRegex(val interface{}) *matchRegex {
 	}
 	switch v := val.(type) {
 	case string:
-		re := compileNamingRegexp(v)
-		if re == nil {
+		re, err := esregexp.Compile(v, "u")
+		if err != nil {
 			return nil
 		}
 		return &matchRegex{regex: re, match: true}
@@ -821,8 +957,8 @@ func parseMatchRegex(val interface{}) *matchRegex {
 		if m, ok := v["match"].(bool); ok {
 			matchVal = m
 		}
-		re := compileNamingRegexp(regexStr)
-		if re == nil {
+		re, err := esregexp.Compile(regexStr, "u")
+		if err != nil {
 			return nil
 		}
 		return &matchRegex{regex: re, match: matchVal}
@@ -830,38 +966,11 @@ func parseMatchRegex(val interface{}) *matchRegex {
 	return nil
 }
 
-// compileNamingRegexp shares immutable compiled programs across files using
-// the same config. regexp2.Regexp is safe for concurrent use. The bounded
-// cache avoids retaining an unbounded stream of patterns in long-lived LSP
-// processes while removing repeated compilation for ordinary project configs.
-func compileNamingRegexp(pattern string) *esregexp.RegExp {
-	namingRegexpCache.RLock()
-	re, ok := namingRegexpCache.entries[pattern]
-	namingRegexpCache.RUnlock()
-	if ok {
-		return re
-	}
-
-	namingRegexpCache.Lock()
-	defer namingRegexpCache.Unlock()
-
-	if re, ok = namingRegexpCache.entries[pattern]; ok {
-		return re
-	}
-	re, err := esregexp.Compile(pattern, "u")
-	if err != nil {
-		return nil
-	}
-	if len(namingRegexpCache.entries) < maxCachedNamingRegexps {
-		namingRegexpCache.entries[pattern] = re
-	}
-	return re
-}
-
 // calculateWeight mirrors the original ESLint rule's modifierWeight
 // calculation. It is used only to break ties between selectors that target
 // the exact same selector kind — selector-kind specificity itself is decided
-// separately (see parseOptions' sort), never by this weight.
+// separately (see buildParsedNamingOptions' per-selector sort), never by this
+// weight.
 func calculateWeight(mods modifierKind, types typeModifierKind, filter *matchRegex) int {
 	weight := 0
 
@@ -878,10 +987,6 @@ func calculateWeight(mods modifierKind, types typeModifierKind, filter *matchReg
 		weight |= 1 << 30
 	}
 	return weight
-}
-
-func bitCount(x int) int {
-	return bits.OnesCount(uint(x))
 }
 
 // ---- Message helpers ----
@@ -996,9 +1101,7 @@ type validationResult struct {
 	message *rule.RuleMessage
 }
 
-func validate(name string, sel normalizedSelector, idMods modifierKind, idSelector selectorKind) validationResult {
-	typeName := selectorTypeToMessageString(idSelector)
-
+func validate(name string, sel *normalizedSelector, requiresQuotes bool, idSelector selectorKind) validationResult {
 	// Filter is checked in validateIdentifier as part of selector matching,
 	// not here, so that non-matching filters cause the selector to be skipped
 	// (allowing the next selector in specificity order to match).
@@ -1006,15 +1109,21 @@ func validate(name string, sel normalizedSelector, idMods modifierKind, idSelect
 	processedName := name
 
 	// 3. Validate leading underscore
-	processedName, result := validateUnderscore("leading", processedName, typeName, name, sel.leadingUnderscore)
-	if !result.valid {
-		return result
+	if sel.leadingUnderscore != underscoreNone {
+		var result validationResult
+		processedName, result = validateUnderscore(true, processedName, idSelector, name, sel.leadingUnderscore)
+		if !result.valid {
+			return result
+		}
 	}
 
 	// 4. Validate trailing underscore
-	processedName, result = validateUnderscore("trailing", processedName, typeName, name, sel.trailingUnderscore)
-	if !result.valid {
-		return result
+	if sel.trailingUnderscore != underscoreNone {
+		var result validationResult
+		processedName, result = validateUnderscore(false, processedName, idSelector, name, sel.trailingUnderscore)
+		if !result.valid {
+			return result
+		}
 	}
 
 	// 5. Validate prefix
@@ -1028,7 +1137,7 @@ func validate(name string, sel normalizedSelector, idMods modifierKind, idSelect
 			}
 		}
 		if !found {
-			msg := missingAffixMessage(typeName, name, "prefix", sel.prefix)
+			msg := missingAffixMessage(selectorTypeToMessageString(idSelector), name, "prefix", sel.prefix)
 			return validationResult{valid: false, message: &msg}
 		}
 	}
@@ -1044,7 +1153,7 @@ func validate(name string, sel normalizedSelector, idMods modifierKind, idSelect
 			}
 		}
 		if !found {
-			msg := missingAffixMessage(typeName, name, "suffix", sel.suffix)
+			msg := missingAffixMessage(selectorTypeToMessageString(idSelector), name, "suffix", sel.suffix)
 			return validationResult{valid: false, message: &msg}
 		}
 	}
@@ -1053,7 +1162,7 @@ func validate(name string, sel normalizedSelector, idMods modifierKind, idSelect
 	if sel.custom != nil {
 		matches, err := sel.custom.regex.TestOrError(processedName)
 		if err == nil && sel.custom.match != matches {
-			msg := satisfyCustomMessage(typeName, name, sel.custom.match, sel.custom.regex.Source())
+			msg := satisfyCustomMessage(selectorTypeToMessageString(idSelector), name, sel.custom.match, sel.custom.regex.Source())
 			return validationResult{valid: false, message: &msg}
 		}
 	}
@@ -1070,7 +1179,7 @@ func validate(name string, sel normalizedSelector, idMods modifierKind, idSelect
 	// If the identifier doesn't require quoting, check format normally.
 	// If it does require quoting, skip format checks (name can never match any predefined format)
 	// and fall through to report an error.
-	if idMods&modifierRequiresQuotes == 0 {
+	if !requiresQuotes {
 		for _, f := range sel.format {
 			if checkFormat(processedName, f) {
 				return validationResult{valid: true}
@@ -1079,6 +1188,7 @@ func validate(name string, sel normalizedSelector, idMods modifierKind, idSelect
 	}
 
 	// Format check failed
+	typeName := selectorTypeToMessageString(idSelector)
 	if processedName != name {
 		msg := doesNotMatchFormatTrimmedMessage(typeName, name, processedName, sel.format)
 		return validationResult{valid: false, message: &msg}
@@ -1087,35 +1197,35 @@ func validate(name string, sel normalizedSelector, idMods modifierKind, idSelect
 	return validationResult{valid: false, message: &msg}
 }
 
-func validateUnderscore(position string, processedName string, typeName string, originalName string, option underscoreOption) (string, validationResult) {
-	isLeading := position == "leading"
+func validateUnderscore(isLeading bool, processedName string, idSelector selectorKind, originalName string, option underscoreOption) (string, validationResult) {
+	position := "trailing"
+	if isLeading {
+		position = "leading"
+	}
 
 	switch option {
-	case underscoreNone:
-		// Not specified — no check, no stripping. Pass through unchanged.
-		return processedName, validationResult{valid: true}
 	case underscoreForbid:
 		if isLeading {
 			if len(processedName) > 0 && processedName[0] == '_' {
-				msg := unexpectedUnderscoreMessage(typeName, originalName, position)
+				msg := unexpectedUnderscoreMessage(selectorTypeToMessageString(idSelector), originalName, position)
 				return processedName, validationResult{valid: false, message: &msg}
 			}
 		} else {
 			if len(processedName) > 0 && processedName[len(processedName)-1] == '_' {
-				msg := unexpectedUnderscoreMessage(typeName, originalName, position)
+				msg := unexpectedUnderscoreMessage(selectorTypeToMessageString(idSelector), originalName, position)
 				return processedName, validationResult{valid: false, message: &msg}
 			}
 		}
 	case underscoreRequire:
 		if isLeading {
 			if len(processedName) == 0 || processedName[0] != '_' {
-				msg := missingUnderscoreMessage(typeName, originalName, 1, position)
+				msg := missingUnderscoreMessage(selectorTypeToMessageString(idSelector), originalName, 1, position)
 				return processedName, validationResult{valid: false, message: &msg}
 			}
 			processedName = processedName[1:]
 		} else {
 			if len(processedName) == 0 || processedName[len(processedName)-1] != '_' {
-				msg := missingUnderscoreMessage(typeName, originalName, 1, position)
+				msg := missingUnderscoreMessage(selectorTypeToMessageString(idSelector), originalName, 1, position)
 				return processedName, validationResult{valid: false, message: &msg}
 			}
 			processedName = processedName[:len(processedName)-1]
@@ -1123,13 +1233,13 @@ func validateUnderscore(position string, processedName string, typeName string, 
 	case underscoreRequireDouble:
 		if isLeading {
 			if !strings.HasPrefix(processedName, "__") {
-				msg := missingUnderscoreMessage(typeName, originalName, 2, position)
+				msg := missingUnderscoreMessage(selectorTypeToMessageString(idSelector), originalName, 2, position)
 				return processedName, validationResult{valid: false, message: &msg}
 			}
 			processedName = processedName[2:]
 		} else {
 			if !strings.HasSuffix(processedName, "__") {
-				msg := missingUnderscoreMessage(typeName, originalName, 2, position)
+				msg := missingUnderscoreMessage(selectorTypeToMessageString(idSelector), originalName, 2, position)
 				return processedName, validationResult{valid: false, message: &msg}
 			}
 			processedName = processedName[:len(processedName)-2]
@@ -1182,37 +1292,48 @@ func validateUnderscore(position string, processedName string, typeName string, 
 
 // ---- Type checking helpers ----
 
-func isCorrectType(ch *checker.Checker, node *ast.Node, types typeModifierKind) bool {
-	if types == 0 || ch == nil {
+// unmatchableIntrinsicTypeFlags are non-union intrinsic types that can never
+// satisfy any of the five naming-convention `types` modifiers (`boolean`,
+// `string`, `number`, `function`, `array`) under either strictNullChecks mode.
+const unmatchableIntrinsicTypeFlags = checker.TypeFlagsAny |
+	checker.TypeFlagsUnknown |
+	checker.TypeFlagsNull |
+	checker.TypeFlagsUndefined |
+	checker.TypeFlagsVoid |
+	checker.TypeFlagsNever
+
+// checkTypeMatchCached evaluates a selector's `types` mask against an
+// identifier's already-resolved non-nullable type, caching each category's
+// check result in (resolvedTypes, matchedTypes) across multiple selectors for
+// the same identifier.
+func checkTypeMatchCached(
+	ch *checker.Checker,
+	nonNullable *checker.Type,
+	types typeModifierKind,
+	resolvedTypes *typeModifierKind,
+	matchedTypes *typeModifierKind,
+) bool {
+	if types&*matchedTypes != 0 {
 		return true
 	}
-
-	t := ch.GetTypeAtLocation(node)
-	if t == nil {
-		return false
-	}
-
-	return checkTypeMatch(ch, t, types)
-}
-
-func checkTypeMatch(ch *checker.Checker, t *checker.Type, types typeModifierKind) bool {
-	t = nonNullableType(ch, t)
-	if t == nil {
-		return false
-	}
-
-	if types&primitiveTypeModMask != 0 {
-		if types&resolvePrimitiveTypeModifier(ch, t) != 0 {
+	if types&primitiveTypeModMask != 0 && *resolvedTypes&primitiveTypeModMask == 0 {
+		*matchedTypes |= resolvePrimitiveTypeModifier(ch, nonNullable)
+		*resolvedTypes |= primitiveTypeModMask
+		if types&*matchedTypes != 0 {
 			return true
 		}
 	}
-	if types&typeModFunction != 0 {
-		if isFunctionType(ch, t) {
+	if types&typeModFunction != 0 && *resolvedTypes&typeModFunction == 0 {
+		*resolvedTypes |= typeModFunction
+		if isFunctionType(ch, nonNullable) {
+			*matchedTypes |= typeModFunction
 			return true
 		}
 	}
-	if types&typeModArray != 0 {
-		if isArrayType(ch, t) {
+	if types&typeModArray != 0 && *resolvedTypes&typeModArray == 0 {
+		*resolvedTypes |= typeModArray
+		if isArrayType(ch, nonNullable) {
+			*matchedTypes |= typeModArray
 			return true
 		}
 	}
@@ -1362,7 +1483,7 @@ func isArrayType(ch *checker.Checker, t *checker.Type) bool {
 // ---- Modifier detection helpers ----
 
 func getModifiers(
-	ctx rule.RuleContext,
+	ctx *rule.RuleContext,
 	node *ast.Node,
 	nameNode *ast.Node,
 	sel selectorKind,
@@ -1379,7 +1500,15 @@ func getModifiers(
 		modifierOverride | modifierExported
 	var flags ast.ModifierFlags
 	if needed&flagModifiers != 0 {
-		flags = ast.GetCombinedModifierFlags(node)
+		if sel == selectorVariable {
+			// For variable declarations, `export` lives on the enclosing
+			// VariableStatement (`async` lives on the initializer below).
+			if needed&modifierExported != 0 {
+				flags = ast.GetCombinedModifierFlags(node)
+			}
+		} else {
+			flags = node.ModifierFlags()
+		}
 	}
 
 	// Access modifiers
@@ -1416,7 +1545,7 @@ func getModifiers(
 		case ast.KindPropertyDeclaration:
 			if init := node.AsPropertyDeclaration().Initializer; init != nil {
 				if ast.IsArrowFunction(init) || ast.IsFunctionExpression(init) {
-					if ast.GetCombinedModifierFlags(init)&ast.ModifierFlagsAsync != 0 {
+					if init.ModifierFlags()&ast.ModifierFlagsAsync != 0 {
 						mods |= modifierAsync
 					}
 				}
@@ -1424,7 +1553,7 @@ func getModifiers(
 		case ast.KindPropertyAssignment:
 			if init := node.AsPropertyAssignment().Initializer; init != nil {
 				if ast.IsArrowFunction(init) || ast.IsFunctionExpression(init) {
-					if ast.GetCombinedModifierFlags(init)&ast.ModifierFlagsAsync != 0 {
+					if init.ModifierFlags()&ast.ModifierFlagsAsync != 0 {
 						mods |= modifierAsync
 					}
 				}
@@ -1432,7 +1561,7 @@ func getModifiers(
 		case ast.KindVariableDeclaration:
 			if init := node.AsVariableDeclaration().Initializer; init != nil {
 				if ast.IsArrowFunction(init) || ast.IsFunctionExpression(init) {
-					if ast.GetCombinedModifierFlags(init)&ast.ModifierFlagsAsync != 0 {
+					if init.ModifierFlags()&ast.ModifierFlagsAsync != 0 {
 						mods |= modifierAsync
 					}
 				}
@@ -1450,15 +1579,18 @@ func getModifiers(
 		mods |= modifierHashPrivate
 	}
 
-	// Default accessibility: if no access modifier on a class member, it's public
-	if needed&modifierPublic != 0 && sel&selectorMemberLike != 0 &&
+	// Default accessibility: members (other than enumMember, which only carries
+	// requiresQuotes in upstream) default to public when no explicit access
+	// modifier or `#private` identifier is present.
+	if needed&modifierPublic != 0 && sel&(selectorMemberLike&^selectorEnumMember) != 0 &&
 		flags&(ast.ModifierFlagsPublic|ast.ModifierFlagsProtected|ast.ModifierFlagsPrivate) == 0 &&
 		(nameNode == nil || nameNode.Kind != ast.KindPrivateIdentifier) {
 		mods |= modifierPublic
 	}
 
-	// Export check (direct export or re-export via export { ... })
-	if needed&modifierExported != 0 && (isExported(node, flags) || reExportedNames[name]) {
+	// Export check (direct export via combined modifier flags, or top-level
+	// re-export via `export { ... }`)
+	if needed&modifierExported != 0 && (flags&ast.ModifierFlagsExport != 0 || (len(reExportedNames) != 0 && reExportedNames[name] && isSourceFileScope(node))) {
 		mods |= modifierExported
 	}
 
@@ -1490,7 +1622,7 @@ func getModifiers(
 	}
 
 	// requiresQuotes check for members
-	if needed&modifierRequiresQuotes != 0 && sel&(selectorProperty|selectorMethod|selectorAccessor|selectorEnumMember) != 0 {
+	if needed&modifierRequiresQuotes != 0 && sel&quotingSelectors != 0 {
 		if requiresQuoting(nameNode) {
 			mods |= modifierRequiresQuotes
 		}
@@ -1523,32 +1655,46 @@ func getModifiers(
 	return mods
 }
 
-func isExported(node *ast.Node, flags ast.ModifierFlags) bool {
-	// Check if node itself has export keyword
-	if flags&ast.ModifierFlagsExport != 0 {
-		return true
-	}
-
-	parent := node.Parent
-	if parent == nil {
+// isSourceFileScope reports whether node binds directly in the file's
+// top-level module/script scope (the only scope top-level `export { ... }`
+// specifiers can re-export from). Block-scoped declarations (`let`, `const`,
+// `class`, `interface`, `type`, `enum`) must sit directly under SourceFile;
+// `function` declarations reuse `isGlobalScope` (matching scope-less control
+// flow such as `if (true) function f() {}`), and `var` declarations hoist
+// through control-flow/block statements until a function, class static block,
+// or module/namespace boundary.
+func isSourceFileScope(node *ast.Node) bool {
+	if node == nil || node.Parent == nil {
 		return false
 	}
-
-	// Check variable statement: `export const x = 1`
+	if node.Kind == ast.KindFunctionDeclaration {
+		return isGlobalScope(node, selectorFunction)
+	}
 	if ast.IsVariableDeclaration(node) {
 		declList := node.Parent
-		if declList != nil && declList.Kind == ast.KindVariableDeclarationList {
-			varStmt := declList.Parent
-			if varStmt != nil && varStmt.Kind == ast.KindVariableStatement {
-				stmtFlags := ast.GetCombinedModifierFlags(varStmt)
-				if stmtFlags&ast.ModifierFlagsExport != 0 {
-					return true
+		if declList.Kind != ast.KindVariableDeclarationList || declList.Parent == nil {
+			return false
+		}
+		if declList.Flags&ast.NodeFlagsBlockScoped != 0 {
+			return declList.Parent.Kind == ast.KindVariableStatement &&
+				declList.Parent.Parent != nil &&
+				declList.Parent.Parent.Kind == ast.KindSourceFile
+		}
+		for cur := declList.Parent; cur != nil; cur = cur.Parent {
+			switch cur.Kind {
+			case ast.KindSourceFile:
+				return true
+			case ast.KindClassStaticBlockDeclaration, ast.KindModuleBlock:
+				return false
+			default:
+				if ast.IsFunctionLike(cur) {
+					return false
 				}
 			}
 		}
+		return false
 	}
-
-	return false
+	return node.Parent.Kind == ast.KindSourceFile
 }
 
 // isGlobalScope reports whether node's lexical scope in @typescript-eslint/scope-manager
@@ -1606,14 +1752,13 @@ func isGlobalScope(node *ast.Node, sel selectorKind) bool {
 }
 
 type referencedInfo struct {
-	refs           *rule.RefStore
 	symbols        map[*ast.Symbol]bool
 	shorthandNames map[string]bool // names used in shorthand property assignments
 }
 
-func getReferencedInfo(ctx rule.RuleContext) *referencedInfo {
+func getReferencedInfo(ctx *rule.RuleContext) *referencedInfo {
 	if ctx.Refs != nil {
-		return &referencedInfo{refs: ctx.Refs}
+		return nil
 	}
 	return collectReferencedSymbols(ctx)
 }
@@ -1627,7 +1772,7 @@ func getReferencedInfo(ctx rule.RuleContext) *referencedInfo {
 // pure-syntax pass, then consults the checker only for identifiers matching one of
 // them — GetSymbolAtLocation is expensive (property accesses trigger lazy type
 // checking; failed resolutions trigger spelling suggestions).
-func collectReferencedSymbols(ctx rule.RuleContext) *referencedInfo {
+func collectReferencedSymbols(ctx *rule.RuleContext) *referencedInfo {
 	if ctx.TypeChecker == nil {
 		return nil
 	}
@@ -1692,15 +1837,15 @@ func collectReferencedSymbols(ctx rule.RuleContext) *referencedInfo {
 // isUnusedByNameNode checks if a specific identifier node is unused by looking up
 // its symbol directly, rather than going through the declaration node.
 // This correctly handles individual bindings in destructuring patterns.
-func isUnusedByNameNode(ctx rule.RuleContext, nameNode *ast.Node, refInfo *referencedInfo) bool {
-	if refInfo == nil || nameNode == nil {
+func isUnusedByNameNode(ctx *rule.RuleContext, nameNode *ast.Node, refInfo *referencedInfo) bool {
+	if nameNode == nil {
 		return false
 	}
-	if refInfo.refs != nil {
+	if ctx.Refs != nil {
 		symbol := utils.BindingNameSymbol(nameNode)
-		return symbol != nil && len(refInfo.refs.References(symbol)) == 0
+		return symbol != nil && len(ctx.Refs.References(symbol)) == 0
 	}
-	if ctx.TypeChecker == nil {
+	if refInfo == nil || ctx.TypeChecker == nil {
 		return false
 	}
 
@@ -1748,12 +1893,13 @@ func requiresQuoting(nameNode *ast.Node) bool {
 
 // ---- Name extraction helper ----
 
-// getNameFromNode extracts the name string from a member name node, handling string/numeric literals
-// that GetNameFromMember doesn't handle directly.
-// Returns ("", false) for computed property names, matching the original ESLint rule
-// which skips all computed members via [computed = false] selector filters.
-func getNameFromNode(ctx rule.RuleContext, nameNode *ast.Node) (string, bool) {
+// getNameFromNode extracts the name string from a statically-named member
+// key node. Returns ("", false) for computed property names, matching the
+// original ESLint rule which skips all computed members via [computed = false].
+func getNameFromNode(nameNode *ast.Node) (string, bool) {
 	switch nameNode.Kind {
+	case ast.KindIdentifier:
+		return nameNode.AsIdentifier().Text, true
 	case ast.KindComputedPropertyName:
 		// The original ESLint rule uses [computed = false] selectors to skip
 		// all computed members — even string literal computed names like ["foo"].
@@ -1766,11 +1912,7 @@ func getNameFromNode(ctx rule.RuleContext, nameNode *ast.Node) (string, bool) {
 		// Strip the '#' prefix from private identifiers
 		return strings.TrimPrefix(nameNode.Text(), "#"), true
 	default:
-		name, memberType := utils.GetNameFromMember(ctx.SourceFile, nameNode)
-		if memberType == utils.MemberNameTypeExpression {
-			return "", false
-		}
-		return name, true
+		return "", false
 	}
 }
 
@@ -1784,7 +1926,7 @@ type identifierInfo struct {
 	destructured bool // whether this identifier comes from a destructured binding (without rename)
 }
 
-func getIdentifierFromNode(ctx rule.RuleContext, node *ast.Node, result []identifierInfo) []identifierInfo {
+func getIdentifierFromNode(node *ast.Node, result []identifierInfo) []identifierInfo {
 	switch node.Kind {
 	case ast.KindVariableStatement:
 		return getIdentifiersFromVariableStatement(node, result)
@@ -1807,21 +1949,21 @@ func getIdentifierFromNode(ctx rule.RuleContext, node *ast.Node, result []identi
 	case ast.KindEnumDeclaration:
 		return getIdentifiersFromEnumDeclaration(node, result)
 	case ast.KindEnumMember:
-		return getIdentifiersFromEnumMember(ctx, node, result)
+		return getIdentifiersFromEnumMember(node, result)
 	case ast.KindTypeParameter:
 		return getIdentifiersFromTypeParameter(node, result)
 	case ast.KindPropertyDeclaration:
-		return getIdentifiersFromPropertyDeclaration(ctx, node, result)
+		return getIdentifiersFromPropertyDeclaration(node, result)
 	case ast.KindMethodDeclaration:
-		return getIdentifiersFromMethodDeclaration(ctx, node, result)
+		return getIdentifiersFromMethodDeclaration(node, result)
 	case ast.KindGetAccessor, ast.KindSetAccessor:
-		return getIdentifiersFromAccessorDeclaration(ctx, node, result)
+		return getIdentifiersFromAccessorDeclaration(node, result)
 	case ast.KindPropertySignature:
-		return getIdentifiersFromPropertySignature(ctx, node, result)
+		return getIdentifiersFromPropertySignature(node, result)
 	case ast.KindMethodSignature:
-		return getIdentifiersFromMethodSignature(ctx, node, result)
+		return getIdentifiersFromMethodSignature(node, result)
 	case ast.KindPropertyAssignment:
-		return getIdentifiersFromPropertyAssignment(ctx, node, result)
+		return getIdentifiersFromPropertyAssignment(node, result)
 	case ast.KindShorthandPropertyAssignment:
 		return getIdentifiersFromShorthandPropertyAssignment(node, result)
 	case ast.KindImportClause:
@@ -1895,12 +2037,14 @@ func getIdentifiersFromBindingPattern(pattern *ast.Node, result []identifierInfo
 			if nameNode == nil {
 				continue
 			}
-			// A binding element is "destructured" only if it's in an OBJECT pattern
-			// without a rename (shorthand property). Array pattern elements are NOT
-			// considered destructured, matching the original ESLint rule behavior.
-			// e.g., `{ foo }` → destructured, `{ bar: foo }` → NOT, `[foo]` → NOT.
+			// A binding element is "destructured" only if it's a non-rest shorthand
+			// property in an OBJECT pattern, matching upstream `isDestructured`.
+			// e.g., `{ foo }` and `{ foo = 1 }` → destructured;
+			// `{ bar: foo }`, `{ ...rest }`, `[foo]` → NOT.
+			bindingElem := elem.AsBindingElement()
 			isDestructuredBinding := pattern.Kind == ast.KindObjectBindingPattern &&
-				elem.AsBindingElement().PropertyName == nil
+				bindingElem.PropertyName == nil &&
+				bindingElem.DotDotDotToken == nil
 			switch nameNode.Kind {
 			case ast.KindIdentifier:
 				result = append(result, identifierInfo{
@@ -1919,7 +2063,7 @@ func getIdentifiersFromBindingPattern(pattern *ast.Node, result []identifierInfo
 }
 
 func getIdentifiersFromFunctionDeclaration(node *ast.Node, result []identifierInfo) []identifierInfo {
-	nameNode := ast.GetNameOfDeclaration(node)
+	nameNode := node.Name()
 	if nameNode == nil || nameNode.Kind != ast.KindIdentifier {
 		return result
 	}
@@ -1989,7 +2133,7 @@ func getIdentifiersFromParameter(node *ast.Node, result []identifierInfo) []iden
 }
 
 func getIdentifiersFromClassDeclaration(node *ast.Node, result []identifierInfo) []identifierInfo {
-	nameNode := ast.GetNameOfDeclaration(node)
+	nameNode := node.Name()
 	if nameNode == nil || nameNode.Kind != ast.KindIdentifier {
 		return result
 	}
@@ -2020,7 +2164,7 @@ func getIdentifiersFromClassExpression(node *ast.Node, result []identifierInfo) 
 }
 
 func getIdentifiersFromInterfaceDeclaration(node *ast.Node, result []identifierInfo) []identifierInfo {
-	nameNode := ast.GetNameOfDeclaration(node)
+	nameNode := node.Name()
 	if nameNode == nil || nameNode.Kind != ast.KindIdentifier {
 		return result
 	}
@@ -2032,7 +2176,7 @@ func getIdentifiersFromInterfaceDeclaration(node *ast.Node, result []identifierI
 }
 
 func getIdentifiersFromTypeAliasDeclaration(node *ast.Node, result []identifierInfo) []identifierInfo {
-	nameNode := ast.GetNameOfDeclaration(node)
+	nameNode := node.Name()
 	if nameNode == nil || nameNode.Kind != ast.KindIdentifier {
 		return result
 	}
@@ -2044,7 +2188,7 @@ func getIdentifiersFromTypeAliasDeclaration(node *ast.Node, result []identifierI
 }
 
 func getIdentifiersFromEnumDeclaration(node *ast.Node, result []identifierInfo) []identifierInfo {
-	nameNode := ast.GetNameOfDeclaration(node)
+	nameNode := node.Name()
 	if nameNode == nil || nameNode.Kind != ast.KindIdentifier {
 		return result
 	}
@@ -2055,13 +2199,13 @@ func getIdentifiersFromEnumDeclaration(node *ast.Node, result []identifierInfo) 
 	})
 }
 
-func getIdentifiersFromEnumMember(ctx rule.RuleContext, node *ast.Node, result []identifierInfo) []identifierInfo {
-	nameNode := ast.GetNameOfDeclaration(node)
+func getIdentifiersFromEnumMember(node *ast.Node, result []identifierInfo) []identifierInfo {
+	nameNode := node.Name()
 	if nameNode == nil {
 		return result
 	}
 
-	name, ok := getNameFromNode(ctx, nameNode)
+	name, ok := getNameFromNode(nameNode)
 	if !ok {
 		return result
 	}
@@ -2083,7 +2227,7 @@ func getIdentifiersFromTypeParameter(node *ast.Node, result []identifierInfo) []
 		return result
 	}
 
-	nameNode := ast.GetNameOfDeclaration(node)
+	nameNode := node.Name()
 	if nameNode == nil || nameNode.Kind != ast.KindIdentifier {
 		return result
 	}
@@ -2094,20 +2238,19 @@ func getIdentifiersFromTypeParameter(node *ast.Node, result []identifierInfo) []
 	})
 }
 
-func getIdentifiersFromPropertyDeclaration(ctx rule.RuleContext, node *ast.Node, result []identifierInfo) []identifierInfo {
-	nameNode := ast.GetNameOfDeclaration(node)
+func getIdentifiersFromPropertyDeclaration(node *ast.Node, result []identifierInfo) []identifierInfo {
+	nameNode := node.Name()
 	if nameNode == nil {
 		return result
 	}
 
-	name, ok := getNameFromNode(ctx, nameNode)
+	name, ok := getNameFromNode(nameNode)
 	if !ok {
 		return result
 	}
 
 	// Check if this is an accessor property
-	flags := ast.GetCombinedModifierFlags(node)
-	if flags&ast.ModifierFlagsAccessor != 0 {
+	if node.ModifierFlags()&ast.ModifierFlagsAccessor != 0 {
 		return append(result, identifierInfo{
 			name:     name,
 			node:     nameNode,
@@ -2134,13 +2277,13 @@ func getIdentifiersFromPropertyDeclaration(ctx rule.RuleContext, node *ast.Node,
 	})
 }
 
-func getIdentifiersFromMethodDeclaration(ctx rule.RuleContext, node *ast.Node, result []identifierInfo) []identifierInfo {
-	nameNode := ast.GetNameOfDeclaration(node)
+func getIdentifiersFromMethodDeclaration(node *ast.Node, result []identifierInfo) []identifierInfo {
+	nameNode := node.Name()
 	if nameNode == nil {
 		return result
 	}
 
-	name, ok := getNameFromNode(ctx, nameNode)
+	name, ok := getNameFromNode(nameNode)
 	if !ok {
 		return result
 	}
@@ -2159,13 +2302,13 @@ func getIdentifiersFromMethodDeclaration(ctx rule.RuleContext, node *ast.Node, r
 	})
 }
 
-func getIdentifiersFromAccessorDeclaration(ctx rule.RuleContext, node *ast.Node, result []identifierInfo) []identifierInfo {
-	nameNode := ast.GetNameOfDeclaration(node)
+func getIdentifiersFromAccessorDeclaration(node *ast.Node, result []identifierInfo) []identifierInfo {
+	nameNode := node.Name()
 	if nameNode == nil {
 		return result
 	}
 
-	name, ok := getNameFromNode(ctx, nameNode)
+	name, ok := getNameFromNode(nameNode)
 	if !ok {
 		return result
 	}
@@ -2177,13 +2320,13 @@ func getIdentifiersFromAccessorDeclaration(ctx rule.RuleContext, node *ast.Node,
 	})
 }
 
-func getIdentifiersFromPropertySignature(ctx rule.RuleContext, node *ast.Node, result []identifierInfo) []identifierInfo {
-	nameNode := ast.GetNameOfDeclaration(node)
+func getIdentifiersFromPropertySignature(node *ast.Node, result []identifierInfo) []identifierInfo {
+	nameNode := node.Name()
 	if nameNode == nil {
 		return result
 	}
 
-	name, ok := getNameFromNode(ctx, nameNode)
+	name, ok := getNameFromNode(nameNode)
 	if !ok {
 		return result
 	}
@@ -2203,13 +2346,13 @@ func getIdentifiersFromPropertySignature(ctx rule.RuleContext, node *ast.Node, r
 	})
 }
 
-func getIdentifiersFromMethodSignature(ctx rule.RuleContext, node *ast.Node, result []identifierInfo) []identifierInfo {
-	nameNode := ast.GetNameOfDeclaration(node)
+func getIdentifiersFromMethodSignature(node *ast.Node, result []identifierInfo) []identifierInfo {
+	nameNode := node.Name()
 	if nameNode == nil {
 		return result
 	}
 
-	name, ok := getNameFromNode(ctx, nameNode)
+	name, ok := getNameFromNode(nameNode)
 	if !ok {
 		return result
 	}
@@ -2221,13 +2364,13 @@ func getIdentifiersFromMethodSignature(ctx rule.RuleContext, node *ast.Node, res
 	})
 }
 
-func getIdentifiersFromPropertyAssignment(ctx rule.RuleContext, node *ast.Node, result []identifierInfo) []identifierInfo {
-	nameNode := ast.GetNameOfDeclaration(node)
+func getIdentifiersFromPropertyAssignment(node *ast.Node, result []identifierInfo) []identifierInfo {
+	nameNode := node.Name()
 	if nameNode == nil {
 		return result
 	}
 
-	name, ok := getNameFromNode(ctx, nameNode)
+	name, ok := getNameFromNode(nameNode)
 	if !ok {
 		return result
 	}
@@ -2251,7 +2394,7 @@ func getIdentifiersFromPropertyAssignment(ctx rule.RuleContext, node *ast.Node, 
 }
 
 func getIdentifiersFromShorthandPropertyAssignment(node *ast.Node, result []identifierInfo) []identifierInfo {
-	nameNode := ast.GetNameOfDeclaration(node)
+	nameNode := node.Name()
 	if nameNode == nil || nameNode.Kind != ast.KindIdentifier {
 		return result
 	}
@@ -2315,12 +2458,12 @@ func getIdentifiersFromNamespaceImport(node *ast.Node, result []identifierInfo) 
 
 // ---- Re-export name collection ----
 
-func collectReExportedNames(ctx rule.RuleContext) map[string]bool {
-	reExported := make(map[string]bool)
-	if ctx.SourceFile == nil || ctx.SourceFile.Statements == nil {
-		return reExported
+func collectReExportedNames(sourceFile *ast.SourceFile) map[string]bool {
+	if sourceFile == nil || sourceFile.Statements == nil {
+		return nil
 	}
-	for _, stmt := range ctx.SourceFile.Statements.Nodes {
+	var reExported map[string]bool
+	for _, stmt := range sourceFile.Statements.Nodes {
 		if stmt.Kind != ast.KindExportDeclaration {
 			continue
 		}
@@ -2352,6 +2495,9 @@ func collectReExportedNames(ctx rule.RuleContext) map[string]bool {
 				localName = spec.Name()
 			}
 			if localName != nil && localName.Kind == ast.KindIdentifier {
+				if reExported == nil {
+					reExported = make(map[string]bool)
+				}
 				reExported[localName.AsIdentifier().Text] = true
 			}
 		}
@@ -2361,63 +2507,77 @@ func collectReExportedNames(ctx rule.RuleContext) map[string]bool {
 
 // ---- Main run function ----
 
+var namingListenerBindings = [...]struct {
+	kind      ast.Kind
+	selectors selectorKind
+}{
+	{ast.KindVariableStatement, selectorVariable},
+	{ast.KindForOfStatement, selectorVariable},
+	{ast.KindForInStatement, selectorVariable},
+	{ast.KindForStatement, selectorVariable},
+	{ast.KindFunctionDeclaration, selectorFunction},
+	{ast.KindFunctionExpression, selectorFunction},
+	{ast.KindParameter, selectorParameter | selectorParameterProperty},
+	{ast.KindClassDeclaration, selectorClass},
+	{ast.KindClassExpression, selectorClass},
+	{ast.KindInterfaceDeclaration, selectorInterface},
+	{ast.KindTypeAliasDeclaration, selectorTypeAlias},
+	{ast.KindEnumDeclaration, selectorEnum},
+	{ast.KindEnumMember, selectorEnumMember},
+	{ast.KindTypeParameter, selectorTypeParameter},
+	{ast.KindPropertyDeclaration, selectorAutoAccessor | selectorClassMethod | selectorClassProperty},
+	{ast.KindMethodDeclaration, selectorClassMethod | selectorObjectLiteralMethod},
+	{ast.KindGetAccessor, selectorClassicAccessor},
+	{ast.KindSetAccessor, selectorClassicAccessor},
+	{ast.KindPropertySignature, selectorTypeProperty | selectorTypeMethod},
+	{ast.KindMethodSignature, selectorTypeMethod},
+	{ast.KindPropertyAssignment, selectorObjectLiteralMethod | selectorObjectLiteralProperty},
+	{ast.KindShorthandPropertyAssignment, selectorObjectLiteralProperty},
+	{ast.KindImportClause, selectorImport},
+	{ast.KindImportSpecifier, selectorImport},
+	{ast.KindNamespaceImport, selectorImport},
+}
+
 func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 	parsed := getParsedNamingOptions(options)
-	selectors := parsed.selectors
 
-	if len(selectors) == 0 {
+	if parsed.activeSelectors == 0 {
 		return nil
 	}
 
 	var reExportedNames map[string]bool
 	if parsed.allModifiers&modifierExported != 0 {
-		reExportedNames = collectReExportedNames(ctx)
+		reExportedNames = collectReExportedNames(ctx.SourceFile)
 	}
 	var refInfo *referencedInfo
 	if parsed.allModifiers&modifierUnused != 0 {
-		refInfo = getReferencedInfo(ctx)
+		refInfo = getReferencedInfo(&ctx)
 	}
-	identifierBuffer := make([]identifierInfo, 0, 8)
 
 	handleNode := func(node *ast.Node) {
-		identifierBuffer = getIdentifierFromNode(ctx, node, identifierBuffer[:0])
-		for _, id := range identifierBuffer {
-			neededMods := parsed.neededModifiers[bits.TrailingZeros(uint(id.selector))]
-			validateIdentifier(ctx, id, selectors, node, reExportedNames, refInfo, neededMods)
+		var stackBuf [8]identifierInfo
+		identifiers := getIdentifierFromNode(node, stackBuf[:0])
+		for _, id := range identifiers {
+			idx := bits.TrailingZeros(uint(id.selector))
+			selectors := parsed.selectorsByKind[idx]
+			if len(selectors) == 0 {
+				continue
+			}
+			validateIdentifier(&ctx, id, selectors, node, reExportedNames, refInfo, parsed.neededModifiers[idx])
 		}
 	}
 
-	return rule.RuleListeners{
-		ast.KindVariableStatement:           handleNode,
-		ast.KindForOfStatement:              handleNode,
-		ast.KindForInStatement:              handleNode,
-		ast.KindForStatement:                handleNode,
-		ast.KindFunctionDeclaration:         handleNode,
-		ast.KindFunctionExpression:          handleNode,
-		ast.KindParameter:                   handleNode,
-		ast.KindClassDeclaration:            handleNode,
-		ast.KindClassExpression:             handleNode,
-		ast.KindInterfaceDeclaration:        handleNode,
-		ast.KindTypeAliasDeclaration:        handleNode,
-		ast.KindEnumDeclaration:             handleNode,
-		ast.KindEnumMember:                  handleNode,
-		ast.KindTypeParameter:               handleNode,
-		ast.KindPropertyDeclaration:         handleNode,
-		ast.KindMethodDeclaration:           handleNode,
-		ast.KindGetAccessor:                 handleNode,
-		ast.KindSetAccessor:                 handleNode,
-		ast.KindPropertySignature:           handleNode,
-		ast.KindMethodSignature:             handleNode,
-		ast.KindPropertyAssignment:          handleNode,
-		ast.KindShorthandPropertyAssignment: handleNode,
-		ast.KindImportClause:                handleNode,
-		ast.KindImportSpecifier:             handleNode,
-		ast.KindNamespaceImport:             handleNode,
+	listeners := make(rule.RuleListeners, parsed.listenerCount)
+	for _, binding := range namingListenerBindings {
+		if parsed.activeSelectors&binding.selectors != 0 {
+			listeners[binding.kind] = handleNode
+		}
 	}
+	return listeners
 }
 
 func validateIdentifier(
-	ctx rule.RuleContext,
+	ctx *rule.RuleContext,
 	id identifierInfo,
 	selectors []normalizedSelector,
 	originalNode *ast.Node,
@@ -2433,11 +2593,11 @@ func validateIdentifier(
 
 	var idMods modifierKind
 	modsReady := neededMods == 0
-	for _, sel := range selectors {
-		// Check if this selector matches the identifier's selector kind
-		if id.selector&sel.selector == 0 {
-			continue
-		}
+	var nodeType *checker.Type
+	typeResolved := false
+	var resolvedTypes, matchedTypes typeModifierKind
+	for i := range selectors {
+		sel := &selectors[i]
 
 		// Preserve the cheap modifier gate before configured regexes when the
 		// selector actually asks for modifiers. Otherwise defer modifier work
@@ -2461,19 +2621,36 @@ func validateIdentifier(
 			}
 		}
 
-		// Check type match
-		if sel.hasTypes && selectorSupportsTypes(id.selector) {
-			if sel.types == 0 || !isCorrectType(ctx.TypeChecker, id.node, sel.types) {
+		// Check type match (resolve the identifier's non-nullable type and
+		// per-category type matches at most once across selectors).
+		if sel.types != 0 && ctx.TypeChecker != nil {
+			if !typeResolved {
+				if rawType := ctx.TypeChecker.GetTypeAtLocation(id.node); rawType != nil {
+					rawFlags := checker.Type_flags(rawType)
+					if rawFlags&checker.TypeFlagsUnion != 0 || rawFlags&unmatchableIntrinsicTypeFlags == 0 {
+						if nonNull := nonNullableType(ctx.TypeChecker, rawType); nonNull != nil && checker.Type_flags(nonNull)&checker.TypeFlagsNever == 0 {
+							nodeType = nonNull
+						}
+					}
+				}
+				typeResolved = true
+			}
+			if nodeType == nil || !checkTypeMatchCached(ctx.TypeChecker, nodeType, sel.types, &resolvedTypes, &matchedTypes) {
 				continue
 			}
 		}
 
-		if !modsReady {
-			idMods = getModifiers(ctx, modNode, id.node, id.selector, id.name, reExportedNames, id.destructured, referencedInfo, neededMods)
+		requiresQuotes := false
+		if !sel.formatNull && len(sel.format) != 0 && id.selector&quotingSelectors != 0 {
+			if modsReady && neededMods&modifierRequiresQuotes != 0 {
+				requiresQuotes = idMods&modifierRequiresQuotes != 0
+			} else {
+				requiresQuotes = requiresQuoting(id.node)
+			}
 		}
 
 		// This selector matches - validate the name
-		result := validate(id.name, sel, idMods, id.selector)
+		result := validate(id.name, sel, requiresQuotes, id.selector)
 		if !result.valid && result.message != nil {
 			ctx.ReportNode(id.node, *result.message)
 		}
