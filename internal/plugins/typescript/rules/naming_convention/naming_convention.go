@@ -1310,7 +1310,7 @@ func getModifiers(
 
 	const flagModifiers = modifierPublic | modifierProtected | modifierPrivate |
 		modifierStatic | modifierReadonly | modifierAbstract | modifierAsync |
-		modifierConst | modifierOverride | modifierExported
+		modifierOverride | modifierExported
 	var flags ast.ModifierFlags
 	if needed&flagModifiers != 0 {
 		flags = ast.GetCombinedModifierFlags(node)
@@ -1374,9 +1374,6 @@ func getModifiers(
 		}
 	}
 
-	if needed&modifierConst != 0 && flags&ast.ModifierFlagsConst != 0 {
-		mods |= modifierConst
-	}
 	if needed&modifierOverride != 0 && flags&ast.ModifierFlagsOverride != 0 {
 		mods |= modifierOverride
 	}
@@ -1400,7 +1397,7 @@ func getModifiers(
 	}
 
 	// Global check
-	if needed&modifierGlobal != 0 && isGlobalScope(node) {
+	if needed&modifierGlobal != 0 && isGlobalScope(node, sel) {
 		mods |= modifierGlobal
 	}
 
@@ -1418,16 +1415,10 @@ func getModifiers(
 		mods |= modifierUnused
 	}
 
-	// Const check for variables
+	// Const check for variables only (upstream never attaches `const` to enums;
+	// uses tsgo's IsVarConst so `await using` does not match NodeFlagsConst).
 	if needed&modifierConst != 0 && sel&selectorVariable != 0 {
-		if isConstVariable(node) {
-			mods |= modifierConst
-		}
-	}
-
-	// Const check for enum
-	if needed&modifierConst != 0 && sel&selectorEnum != 0 {
-		if flags&ast.ModifierFlagsConst != 0 {
+		if ast.IsVariableDeclaration(node) && ast.IsVarConst(node) {
 			mods |= modifierConst
 		}
 	}
@@ -1494,32 +1485,58 @@ func isExported(node *ast.Node, flags ast.ModifierFlags) bool {
 	return false
 }
 
-func isGlobalScope(node *ast.Node) bool {
-	parent := node.Parent
-	if parent == nil {
-		return false
-	}
-
-	// Variable: check if the VariableStatement is at top level
-	if ast.IsVariableDeclaration(node) {
-		declList := node.Parent
-		if declList != nil && declList.Kind == ast.KindVariableDeclarationList {
-			varStmt := declList.Parent
-			if varStmt != nil {
-				return isTopLevelScope(varStmt.Parent)
-			}
-		}
-		return false
-	}
-
-	return isTopLevelScope(parent)
-}
-
-func isTopLevelScope(node *ast.Node) bool {
+// isGlobalScope reports whether node's lexical scope in @typescript-eslint/scope-manager
+// is `global` or `module`. Upstream only attaches the `global` modifier to `variable`
+// (`isGlobal(getScope(node))`) and `function` (`isGlobal(getScope(node).upper)`).
+func isGlobalScope(node *ast.Node, sel selectorKind) bool {
 	if node == nil {
 		return false
 	}
-	return node.Kind == ast.KindSourceFile || node.Kind == ast.KindModuleBlock
+
+	var cur *ast.Node
+	switch sel {
+	case selectorVariable:
+		if !ast.IsVariableDeclaration(node) {
+			return false
+		}
+		cur = node.Parent
+	case selectorFunction:
+		// Named FunctionExpressions always nest a FunctionExpressionNameScope
+		// between the enclosing scope and FunctionScope, so upstream's
+		// `isGlobal(getScope(node).upper)` is always false for them.
+		if node.Kind != ast.KindFunctionDeclaration {
+			return false
+		}
+		cur = node.Parent
+	default:
+		return false
+	}
+
+	for cur != nil {
+		switch cur.Kind {
+		case ast.KindSourceFile:
+			return true
+		case ast.KindVariableDeclarationList,
+			ast.KindVariableStatement,
+			ast.KindIfStatement,
+			ast.KindWhileStatement,
+			ast.KindDoStatement,
+			ast.KindLabeledStatement:
+			cur = cur.Parent
+		case ast.KindForStatement, ast.KindForInStatement, ast.KindForOfStatement:
+			// Upstream Referencer only nests a ForScope when the loop initializer
+			// is a block-scoped VariableDeclaration (let/const/using/await using).
+			init := cur.Initializer()
+			if init != nil && init.Kind == ast.KindVariableDeclarationList && !utils.IsVarKeyword(init) {
+				return false
+			}
+			cur = cur.Parent
+		default:
+			return false
+		}
+	}
+
+	return false
 }
 
 type referencedInfo struct {
@@ -1640,21 +1657,6 @@ func isUnusedByNameNode(ctx rule.RuleContext, nameNode *ast.Node, refInfo *refer
 	return true
 }
 
-func isConstVariable(node *ast.Node) bool {
-	if !ast.IsVariableDeclaration(node) {
-		return false
-	}
-
-	parent := node.Parent
-	if parent == nil || parent.Kind != ast.KindVariableDeclarationList {
-		return false
-	}
-
-	// Check if the declaration list uses `const`
-	declList := parent.AsVariableDeclarationList()
-	return declList.Flags&ast.NodeFlagsConst != 0
-}
-
 func requiresQuoting(nameNode *ast.Node) bool {
 	if nameNode == nil {
 		return false
@@ -1769,49 +1771,32 @@ func getIdentifierFromNode(ctx rule.RuleContext, node *ast.Node, result []identi
 
 func getIdentifiersFromVariableStatement(node *ast.Node, result []identifierInfo) []identifierInfo {
 	varStmt := node.AsVariableStatement()
-	if varStmt.DeclarationList == nil {
+	if varStmt == nil {
 		return result
 	}
-
-	declList := varStmt.DeclarationList.AsVariableDeclarationList()
-
-	for _, decl := range declList.Declarations.Nodes {
-		nameNode := decl.Name()
-		if nameNode == nil {
-			continue
-		}
-
-		switch nameNode.Kind {
-		case ast.KindIdentifier:
-			result = append(result, identifierInfo{
-				name:     nameNode.AsIdentifier().Text,
-				node:     nameNode,
-				declNode: decl,
-				selector: selectorVariable,
-			})
-		case ast.KindObjectBindingPattern, ast.KindArrayBindingPattern:
-			start := len(result)
-			result = getIdentifiersFromBindingPattern(nameNode, result)
-			for i := start; i < len(result); i++ {
-				result[i].declNode = decl
-			}
-		}
-	}
-	return result
+	return getIdentifiersFromVariableDeclarationList(varStmt.DeclarationList, result)
 }
 
 // getIdentifiersFromForLoopInitializer extracts variable identifiers from
 // for-of, for-in, and for statement initializers (e.g., `for (const x of arr)`).
 // These are VariableDeclarationLists that are NOT inside a VariableStatement.
 func getIdentifiersFromForLoopInitializer(node *ast.Node, result []identifierInfo) []identifierInfo {
-	init := node.Initializer()
-	if init == nil || init.Kind != ast.KindVariableDeclarationList {
+	return getIdentifiersFromVariableDeclarationList(node.Initializer(), result)
+}
+
+func getIdentifiersFromVariableDeclarationList(declListNode *ast.Node, result []identifierInfo) []identifierInfo {
+	if declListNode == nil || declListNode.Kind != ast.KindVariableDeclarationList {
+		return result
+	}
+	declList := declListNode.AsVariableDeclarationList()
+	if declList == nil || declList.Declarations == nil {
 		return result
 	}
 
-	declList := init.AsVariableDeclarationList()
-
 	for _, decl := range declList.Declarations.Nodes {
+		if decl == nil {
+			continue
+		}
 		nameNode := decl.Name()
 		if nameNode == nil {
 			continue
