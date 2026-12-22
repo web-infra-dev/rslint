@@ -88,6 +88,27 @@ func TestNoRestrictedTypesExtras(t *testing.T) {
 				},
 			}}),
 		},
+		// ---- Runtime `null` expressions must never be flagged when `null` is banned as a type ----
+		{
+			Code: `
+				const x = null;
+				const obj = Object.create(null);
+				function f(v = null) {
+					if (v === null) return null;
+					switch (v) {
+						case null:
+							return [null, { a: null }];
+						default:
+							return null ?? 1;
+					}
+				}
+				const a = null as unknown;
+				const b = null satisfies unknown;
+			`,
+			Options: optionsArr(map[string]interface{}{"types": map[string]interface{}{
+				"null": map[string]interface{}{"message": "Use undefined.", "fixWith": "undefined"},
+			}}),
+		},
 		// ---- Dimension 4 / Receiver wrappers: N/A ----
 		// N/A: TypeReference cannot itself be wrapped by `(...)` /
 		// non-null / `as` / optional-chain — those are value-expression
@@ -422,11 +443,11 @@ func TestNoRestrictedTypesExtras(t *testing.T) {
 				{MessageId: "bannedTypeMessage", Message: "Don't use `Banned` as a type.", Line: 1, Column: 19},
 			},
 		},
-		// ---- tsgo AST: KindNullKeyword fires inside union/array/tuple positions ----
-		// In tsgo, `null` in type position is `KindNullKeyword` directly (not
-		// wrapped in `KindLiteralType`). The keyword listener must fire on it
-		// regardless of how deeply nested it is, not just at the top of the
-		// type annotation. Three positions, three reports.
+		// ---- tsgo AST: type-position KindNullKeyword (wrapped in KindLiteralType) ----
+		// In tsgo, type-position `null` is a `KindNullKeyword` child of
+		// `KindLiteralType`, whereas runtime `null` expressions are bare
+		// `KindNullKeyword` nodes. Every type position must report without
+		// touching runtime `null` values in the same declaration.
 		{
 			Code: `let a: string | null; let b: null[]; let c: [null];`,
 			Options: optionsArr(map[string]interface{}{"types": map[string]interface{}{
@@ -438,10 +459,25 @@ func TestNoRestrictedTypesExtras(t *testing.T) {
 				{MessageId: "bannedTypeMessage", Message: "Don't use `null` as a type. Use `unknown` or be explicit.", Line: 1, Column: 46},
 			},
 		},
+		{
+			Code: `let x: null = null; type V = (null); function f(p: null): null { return null; } const a = x as null; const b = x satisfies null;`,
+			Options: optionsArr(map[string]interface{}{"types": map[string]interface{}{
+				"null": map[string]interface{}{"message": "Use undefined.", "fixWith": "undefined"},
+			}}),
+			Output: []string{`let x: undefined = null; type V = (undefined); function f(p: undefined): undefined { return null; } const a = x as undefined; const b = x satisfies undefined;`},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "bannedTypeMessage", Message: "Don't use `null` as a type. Use undefined.", Line: 1, Column: 8},
+				{MessageId: "bannedTypeMessage", Message: "Don't use `null` as a type. Use undefined.", Line: 1, Column: 31},
+				{MessageId: "bannedTypeMessage", Message: "Don't use `null` as a type. Use undefined.", Line: 1, Column: 52},
+				{MessageId: "bannedTypeMessage", Message: "Don't use `null` as a type. Use undefined.", Line: 1, Column: 59},
+				{MessageId: "bannedTypeMessage", Message: "Don't use `null` as a type. Use undefined.", Line: 1, Column: 96},
+				{MessageId: "bannedTypeMessage", Message: "Don't use `null` as a type. Use undefined.", Line: 1, Column: 124},
+			},
+		},
 		// ---- tsgo AST: KindUndefinedKeyword fires inside union/array/type-arg positions ----
-		// Same shape lock-in for undefined as for null — both are top-level
-		// keyword kinds in tsgo (not literal-type wrapped), so the keyword
-		// listener should fire in any nested position.
+		// In tsgo, `undefined` in type position is a bare `KindUndefinedKeyword`
+		// (unlike `null`, which is wrapped in `KindLiteralType`), so its keyword
+		// listener should fire in any nested type position.
 		{
 			Code: `let a: string | undefined; let b: Array<undefined>;`,
 			Options: optionsArr(map[string]interface{}{"types": map[string]interface{}{

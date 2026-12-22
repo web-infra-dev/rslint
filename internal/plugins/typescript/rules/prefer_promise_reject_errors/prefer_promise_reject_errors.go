@@ -22,17 +22,23 @@ func buildRejectAnErrorMessage() rule.RuleMessage {
 }
 
 type PreferPromiseRejectErrorsOptions struct {
+	Allow                []typeutil.TypeOrValueSpecifier
 	AllowEmptyReject     bool
 	AllowThrowingAny     bool
 	AllowThrowingUnknown bool
 }
 
 func parseOptions(options []any) PreferPromiseRejectErrorsOptions {
-	opts := PreferPromiseRejectErrorsOptions{}
+	opts := PreferPromiseRejectErrorsOptions{
+		Allow: []typeutil.TypeOrValueSpecifier{},
+	}
 	if len(options) == 0 {
 		return opts
 	}
 	optsMap, _ := options[0].(map[string]any)
+	if specifiers := typeutil.ParseTypeOrValueSpecifiers(optsMap["allow"]); specifiers != nil {
+		opts.Allow = specifiers
+	}
 	if value, ok := optsMap["allowEmptyReject"].(bool); ok {
 		opts.AllowEmptyReject = value
 	}
@@ -52,19 +58,17 @@ var PreferPromiseRejectErrorsRule = rule.CreateRule(rule.Rule{
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		opts := parseOptions(options)
 
+		prog := program.FromContext(&ctx)
 		checkRejectCall := func(callExpression *ast.CallExpression) {
-			if len(callExpression.Arguments.Nodes) != 0 {
+			if callExpression.Arguments != nil && len(callExpression.Arguments.Nodes) != 0 {
 				argument := callExpression.Arguments.Nodes[0]
 				t := ctx.TypeChecker.GetTypeAtLocation(argument)
 
-				if opts.AllowThrowingAny && utils.IsTypeAnyType(t) {
-					return
-				}
-				if opts.AllowThrowingUnknown && utils.IsTypeUnknownType(t) {
-					return
-				}
-
-				if typeutil.IsErrorLike(program.FromContext(&ctx), ctx.TypeChecker, t) || typeutil.IsReadonlyErrorLike(program.FromContext(&ctx), ctx.TypeChecker, t) {
+				if (len(opts.Allow) > 0 && typeutil.TypeMatchesSomeSpecifier(t, opts.Allow, nil, prog)) ||
+					(opts.AllowThrowingAny && utils.IsTypeAnyType(t)) ||
+					(opts.AllowThrowingUnknown && utils.IsTypeUnknownType(t)) ||
+					typeutil.IsErrorLike(prog, ctx.TypeChecker, t) ||
+					typeutil.IsReadonlyErrorLike(prog, ctx.TypeChecker, t) {
 					return
 				}
 			} else if opts.AllowEmptyReject {

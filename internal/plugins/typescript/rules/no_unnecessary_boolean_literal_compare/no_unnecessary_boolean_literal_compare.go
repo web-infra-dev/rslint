@@ -6,9 +6,12 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/scanner"
+	"github.com/web-infra-dev/rslint/internal/plugins/typescript/typescriptutil"
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
 )
 
 //go:embed no_unnecessary_boolean_literal_compare.schema.json
@@ -87,6 +90,127 @@ type booleanComparison struct {
 
 func isBooleanType(t *checker.Type) bool {
 	return utils.IsTypeFlagSet(t, checker.TypeFlagsBooleanLike)
+}
+
+func needsOuterParens(mutatedNode *ast.Node, innerExpression *ast.Node, hasNullishDefault bool) bool {
+	parent := mutatedNode.Parent
+	if parent == nil || ast.IsParenthesizedExpression(parent) {
+		return false
+	}
+	if typescriptutil.IsWeakPrecedenceParent(mutatedNode) {
+		return true
+	}
+	switch parent.Kind {
+	case ast.KindAsExpression, ast.KindSatisfiesExpression, ast.KindTypeAssertionExpression, ast.KindNonNullExpression:
+		return parent.Expression() == mutatedNode
+	}
+	if !hasNullishDefault && utils.IsCommaOperator(innerExpression) {
+		// Sequence expressions require parentheses in AssignmentExpression positions
+		// (arguments, array elements, property values, variable initializers, etc.).
+		switch parent.Kind {
+		case ast.KindExpressionStatement, ast.KindIfStatement, ast.KindWhileStatement,
+			ast.KindDoStatement, ast.KindForStatement, ast.KindSwitchStatement,
+			ast.KindReturnStatement, ast.KindThrowStatement, ast.KindWithStatement:
+			return false
+		default:
+			return true
+		}
+	}
+	return false
+}
+
+// enclosingLeadingPosition reports whether node starts an enclosing
+// ExpressionStatement or concise ArrowFunction body without crossing a
+// ParenthesizedExpression.
+func enclosingLeadingPosition(sourceFile *ast.SourceFile, node *ast.Node) (inExprStmt bool, inConciseArrowBody bool) {
+	nodeStart := utils.TrimNodeTextRange(sourceFile, node).Pos()
+	prev := node
+	for current := node.Parent; current != nil; prev, current = current, current.Parent {
+		if current.Kind == ast.KindParenthesizedExpression {
+			return false, false
+		}
+		if current.Kind == ast.KindExpressionStatement {
+			return nodeStart == utils.TrimNodeTextRange(sourceFile, current).Pos(), false
+		}
+		if current.Kind == ast.KindArrowFunction {
+			body := current.AsArrowFunction().Body
+			return false, body == prev && nodeStart == utils.TrimNodeTextRange(sourceFile, body).Pos()
+		}
+		if !ast.IsExpression(current) {
+			return false, false
+		}
+	}
+	return false, false
+}
+
+// needsLeadingTokenParens reports whether replacement would parse as a
+// block/declaration (or SyntaxError) when placed at the start of an
+// ExpressionStatement or concise ArrowFunction body.
+func needsLeadingTokenParens(sourceFile *ast.SourceFile, mutatedNode *ast.Node, replacement string) bool {
+	inExprStmt, inConciseArrowBody := enclosingLeadingPosition(sourceFile, mutatedNode)
+	if !inExprStmt && !inConciseArrowBody {
+		return false
+	}
+
+	s := scanner.NewScanner()
+	s.SetText(replacement)
+	first := s.Scan()
+	if inConciseArrowBody {
+		return first == ast.KindOpenBraceToken
+	}
+
+	switch first {
+	case ast.KindOpenBraceToken, ast.KindFunctionKeyword, ast.KindClassKeyword, ast.KindAtToken:
+		return true
+	case ast.KindAsyncKeyword:
+		return s.Scan() == ast.KindFunctionKeyword && !s.HasPrecedingLineBreak()
+	case ast.KindLetKeyword:
+		return s.Scan() == ast.KindOpenBracketToken
+	}
+	return false
+}
+
+// needsPrecedingSemicolonForReplacement reports whether placing replacement at
+// the start of an ExpressionStatement could continue the previous unterminated
+// statement across a line break (ASI hazard) and therefore requires a leading `;`.
+func needsPrecedingSemicolonForReplacement(sourceFile *ast.SourceFile, node *ast.Node, replacement string) bool {
+	s := scanner.NewScanner()
+	s.SetText(replacement)
+	isBinaryContinuation := false
+	switch s.Scan() {
+	case ast.KindOpenParenToken,
+		ast.KindOpenBracketToken,
+		ast.KindNoSubstitutionTemplateLiteral,
+		ast.KindTemplateHead:
+	case ast.KindSlashToken,
+		ast.KindSlashEqualsToken,
+		ast.KindRegularExpressionLiteral,
+		ast.KindPlusToken,
+		ast.KindMinusToken,
+		ast.KindLessThanToken:
+		isBinaryContinuation = true
+	default:
+		return false
+	}
+
+	if !utils.IsStartOfExpressionStatement(sourceFile, node) {
+		return false
+	}
+	if utils.NeedsPrecedingSemicolon(sourceFile, node) {
+		return true
+	}
+	if !isBinaryContinuation {
+		return false
+	}
+
+	// utils.NeedsPrecedingSemicolon exempts postfix ++/-- because they cannot
+	// start a call, element access, or tagged template, but they are valid left
+	// operands of binary /, +, -, and <.
+	nodeStart := utils.TrimNodeTextRange(sourceFile, node).Pos()
+	previous, ok := utils.TokenBeforePosition(sourceFile, nodeStart)
+	return ok &&
+		(previous.Kind == ast.KindPlusPlusToken || previous.Kind == ast.KindMinusMinusToken) &&
+		ecmascript.ContainsLineTerminator(sourceFile.Text(), previous.End, nodeStart)
 }
 
 var NoUnnecessaryBooleanLiteralCompareRule = rule.CreateRule(rule.Rule{
@@ -213,26 +337,40 @@ var NoUnnecessaryBooleanLiteralCompareRule = rule.CreateRule(rule.Rule{
 					mutatedNode = parent
 				}
 
-				fixes := make([]rule.RuleFix, 0, 6)
-
 				innerExpression := ast.SkipParentheses(comparison.expression)
 				expressionRange := utils.TrimNodeTextRange(ctx.SourceFile, innerExpression)
-				expressionText := ctx.SourceFile.Text()[expressionRange.Pos():expressionRange.End()]
-				fixes = append(fixes, rule.RuleFixReplace(ctx.SourceFile, mutatedNode, expressionText))
+				replacement := ctx.SourceFile.Text()[expressionRange.Pos():expressionRange.End()]
+				mayNeedParens := !utils.IsStrongPrecedenceNode(innerExpression)
+
+				needsNullishDefault := comparison.expressionIsNullableBoolean && !comparison.literalBooleanInComparison
+				if needsNullishDefault {
+					if mayNeedParens {
+						replacement = "(" + replacement + ")"
+					}
+					replacement += " ?? true"
+					mayNeedParens = true
+				}
 
 				if shouldNegate == isUnaryNegation {
-					fixes = append(fixes, rule.RuleFixInsertBefore(ctx.SourceFile, mutatedNode, "!"))
-
-					if !utils.IsStrongPrecedenceNode(innerExpression) {
-						fixes = append(fixes, rule.RuleFixInsertBefore(ctx.SourceFile, mutatedNode, "("), rule.RuleFixInsertAfter(mutatedNode, ")"))
+					if mayNeedParens {
+						replacement = "(" + replacement + ")"
 					}
+					replacement = "!" + replacement
+					mayNeedParens = false
 				}
 
-				if comparison.expressionIsNullableBoolean && !comparison.literalBooleanInComparison {
-					fixes = append(fixes, rule.RuleFixInsertBefore(ctx.SourceFile, mutatedNode, "("), rule.RuleFixInsertAfter(mutatedNode, " ?? true)"))
+				if mayNeedParens && needsOuterParens(mutatedNode, innerExpression, needsNullishDefault) {
+					replacement = "(" + replacement + ")"
+				} else if needsLeadingTokenParens(ctx.SourceFile, mutatedNode, replacement) {
+					replacement = "(" + replacement + ")"
 				}
 
-				ctx.ReportNodeWithFixes(node, msg, fixes...)
+				if needsPrecedingSemicolonForReplacement(ctx.SourceFile, mutatedNode, replacement) {
+					replacement = ";" + replacement
+				}
+
+				replacement = utils.SafeReplacementText(ctx.SourceFile, mutatedNode, replacement)
+				ctx.ReportNodeWithFixes(node, msg, rule.RuleFixReplace(ctx.SourceFile, mutatedNode, replacement))
 			},
 		}
 	},

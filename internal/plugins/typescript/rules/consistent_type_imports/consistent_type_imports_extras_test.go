@@ -356,6 +356,95 @@ import Value from 'foo'; Value(); type T = Type.Foo;`},
 			Output:   []string{"import type { h } from 'preact';\nexport type H = typeof h;\nexport const el = <div />;"},
 			Errors:   []rule_tester.InvalidTestCaseError{{MessageId: "typeOverValue", Line: 1, Column: 1}},
 		},
+		// ---- Default + named specifiers with trailing comma must remove the entire named clause ----
+		{
+			Code: `import Default, { A, } from 'foo'; type T = [Default, A];`,
+			Output: []string{`import type { A, } from 'foo';
+import type Default from 'foo'; type T = [Default, A];`},
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "typeOverValue", Line: 1, Column: 1}},
+		},
+		{
+			Code: `import Default, { A, B, } from 'foo'; type T = [Default, A, B];`,
+			Output: []string{`import type { A, B, } from 'foo';
+import type Default from 'foo'; type T = [Default, A, B];`},
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "typeOverValue", Line: 1, Column: 1}},
+		},
+		{
+			Code: `import Default, { A, } from 'foo'; Default(); type T = A;`,
+			Output: []string{`import type { A, } from 'foo';
+import Default from 'foo'; Default(); type T = A;`},
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "someImportsAreOnlyTypes", Line: 1, Column: 1}},
+		},
+		{
+			Code:    `import Default, { A, } from 'foo'; type T = [Default, A];`,
+			Options: map[string]interface{}{"fixStyle": "inline-type-imports"},
+			Output: []string{`import {type A} from 'foo';
+import type Default from 'foo'; type T = [Default, A];`},
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "typeOverValue", Line: 1, Column: 1}},
+		},
+		{
+			Code: `import Default, { A /* c1 */, /* c2 */ } from 'foo'; type T = [Default, A];`,
+			Output: []string{`import type { A /* c1 */, /* c2 */ } from 'foo';
+import type Default from 'foo'; type T = [Default, A];`},
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "typeOverValue", Line: 1, Column: 1}},
+		},
+		{
+			Code:   "import Default, {\n  A, // trailing\n} from 'foo';\ntype T = [Default, A];",
+			Output: []string{"import type {\n  A, // trailing\n} from 'foo';\nimport type Default from 'foo';\ntype T = [Default, A];"},
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "typeOverValue", Line: 1, Column: 1}},
+		},
+		{
+			Code:   "import type { Existing } from 'foo';\nimport Default, { A, } from 'foo';\ntype T = [Existing, Default, A];",
+			Output: []string{"import type { Existing , A, } from 'foo';\nimport type Default from 'foo';\ntype T = [Existing, Default, A];"},
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "typeOverValue", Line: 2, Column: 1}},
+		},
+		// ---- Removing a named clause adjacent to `from` must not merge identifier tokens (`D` + `from`) ----
+		{
+			Code: `import D, { A, }from 'foo'; D(); type T = A;`,
+			Output: []string{`import type { A, } from 'foo';
+import D from 'foo'; D(); type T = A;`},
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "someImportsAreOnlyTypes", Line: 1, Column: 1}},
+		},
+		{
+			Code: `import D, { A }from 'foo'; type T = [D, A];`,
+			Output: []string{`import type { A } from 'foo';
+import type D from 'foo'; type T = [D, A];`},
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "typeOverValue", Line: 1, Column: 1}},
+		},
+		{
+			Code: `import D , { A, }from 'foo'; D(); type T = A;`,
+			Output: []string{`import type { A, } from 'foo';
+import D from 'foo'; D(); type T = A;`},
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "someImportsAreOnlyTypes", Line: 1, Column: 1}},
+		},
+		{
+			Code: `import D, { A, }/*keep*/from 'foo'; D(); type T = A;`,
+			Output: []string{`import type { A, } from 'foo';
+import D/*keep*/from 'foo'; D(); type T = A;`},
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "someImportsAreOnlyTypes", Line: 1, Column: 1}},
+		},
+		{
+			Code:   `import D, {}from 'foo'; type T = D;`,
+			Output: []string{`import type D from 'foo'; type T = D;`},
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "typeOverValue", Line: 1, Column: 1}},
+		},
+		{
+			Code: `import \u{44}, { A, }from 'foo'; D(); type T = A;`,
+			Output: []string{`import type { A, } from 'foo';
+import \u{44} from 'foo'; D(); type T = A;`},
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "someImportsAreOnlyTypes", Line: 1, Column: 1}},
+		},
+		{
+			Code: `import \u0044, { A, }from 'foo'; D(); type T = A;`,
+			Output: []string{`import type { A, } from 'foo';
+import \u0044 from 'foo'; D(); type T = A;`},
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "someImportsAreOnlyTypes", Line: 1, Column: 1}},
+		},
+		{
+			Code:   `import \u{44}, {}from 'foo'; type T = D;`,
+			Output: []string{`import type \u{44} from 'foo'; type T = D;`},
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "typeOverValue", Line: 1, Column: 1}},
+		},
 	})
 }
 

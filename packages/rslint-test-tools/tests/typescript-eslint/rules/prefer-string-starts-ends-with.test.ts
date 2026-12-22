@@ -1140,11 +1140,7 @@ ruleTester.run('prefer-string-starts-ends-with', {
         }
       `,
       errors: [{ messageId: 'preferStartsWith' }],
-      output: `
-        function f(s: string) {
-          (a + b).startsWith("bar");
-        }
-      `,
+      output: null,
     },
 
     // Test for variation of string types.
