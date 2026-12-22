@@ -332,6 +332,32 @@ func TestNoUnsafeArgumentExtras(t *testing.T) {
 		&NoUnsafeArgumentRule,
 		[]rule_tester.ValidTestCase{
 			{
+				// import() and import.defer() produce ESTree ImportExpression (not
+				// CallExpression) in upstream @typescript-eslint/typescript-estree
+				// (8.68.0+); import.source() is rslint coverage for tsgo (rejected
+				// syntactically by parser 8.68.0). None should query callee types.
+				Code: `
+declare const p: string;
+void import(p);
+void import.defer(p);
+void import.source(p);
+`,
+			},
+			{
+				// Upstream skips ImportExpression for import() and import.defer() even
+				// when the specifier or options are any; import.source() is rslint
+				// coverage for tsgo.
+				Code: `
+declare const a: any;
+void import(a);
+void import.defer(a);
+void import.source(a);
+void import('./a', a);
+void import.defer('./a', a);
+void import.source('./a', a);
+`,
+			},
+			{
 				// Upstream skips non-tuple iterables, including Set<any>.
 				Code: `
 declare function acceptStrings(...values: string[]): void;
@@ -571,6 +597,33 @@ takeTree(tree);
 			},
 		},
 		[]rule_tester.InvalidTestCase{
+			{
+				// Skipping an outer phase-import call must still check nested calls in its arguments.
+				Code: `
+declare function fn(path: string): string;
+declare const a: any;
+void import.defer(fn(a));
+void import.source(fn(a));
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "unsafeArgument",
+						Message:   "Unsafe argument of type `any` assigned to a parameter of type `string`.",
+						Line:      4,
+						Column:    22,
+						EndLine:   4,
+						EndColumn: 23,
+					},
+					{
+						MessageId: "unsafeArgument",
+						Message:   "Unsafe argument of type `any` assigned to a parameter of type `string`.",
+						Line:      5,
+						Column:    23,
+						EndLine:   5,
+						EndColumn: 24,
+					},
+				},
+			},
 			{
 				// Skipping an iterable must not consume the parameter for a later argument.
 				Code: `

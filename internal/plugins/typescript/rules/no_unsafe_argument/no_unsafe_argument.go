@@ -320,6 +320,9 @@ var NoUnsafeArgumentRule = rule.CreateRule(rule.Rule{
 
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
+				if ast.IsImportCall(node) {
+					return
+				}
 				checkUnsafeArguments(node.Arguments(), node.Expression(), node)
 			},
 			ast.KindNewExpression: func(node *ast.Node) {

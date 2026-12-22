@@ -323,9 +323,10 @@ func isDefaultClauseExpressionToken(native *ast.Node) bool {
 }
 
 // isSafeSymbolLocation guards known tsgo Checker.GetSymbolAtLocation panics on
-// special/unbound AST nodes (import.defer, unbound import/export specifier
-// property names, `this` in unbound JSDoc functions, top-level ephemeral string
-// literals, unbound ExportAssignment keywords, and DefaultClause tokens).
+// special/unbound AST nodes (phase-import meta-properties such as import.defer
+// and import.source, unbound import/export specifier property names, `this` in
+// unbound JSDoc functions, top-level ephemeral string literals, unbound
+// ExportAssignment keywords, and DefaultClause tokens).
 // Callers should pass an already-remapped node when available.
 func isSafeSymbolLocation(target *ast.Node) bool {
 	if target == nil || isDefaultClauseExpressionToken(target) || hasUnboundJSDocContext(target) {
@@ -333,9 +334,7 @@ func isSafeSymbolLocation(target *ast.Node) bool {
 	}
 	switch target.Kind {
 	case ast.KindMetaProperty:
-		mp := target.AsMetaProperty()
-		if mp.KeywordToken == ast.KindImportKeyword &&
-			mp.Name() != nil && mp.Name().Text() == "defer" &&
+		if target.AsMetaProperty().Name() != nil && ast.IsImportPhaseMetaProperty(target) &&
 			target.Parent != nil && ast.IsCallExpression(target.Parent) &&
 			target.Parent.Expression() == target {
 			return false
