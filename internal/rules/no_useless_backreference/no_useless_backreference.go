@@ -264,7 +264,8 @@ type regExpConstructorCache struct {
 	resolving   map[regExpAliasKey]bool
 	globalRoots map[string]bool
 
-	arguments *staticeval.StaticStringEvaluator
+	arguments   *staticeval.StaticStringEvaluator
+	shadowCache *utils.ShadowCache
 
 	hasRegExpNameChecked  bool
 	hasRegExpNameValue    bool
@@ -276,6 +277,16 @@ type regExpConstructorCache struct {
 	exportedLocalsChecked bool
 	exportedLocals        map[string]bool
 	hasOpaqueExportAssign bool
+}
+
+func (cache *regExpConstructorCache) isShadowed(sf *ast.SourceFile, ident *ast.Node, name string) bool {
+	if sf == nil || cache == nil {
+		return utils.IsShadowed(ident, name)
+	}
+	if cache.shadowCache == nil {
+		cache.shadowCache = utils.NewShadowCache(sf)
+	}
+	return cache.shadowCache.IsShadowed(ident, name)
 }
 
 func (cache *regExpConstructorCache) evaluator(ctx rule.RuleContext) *staticeval.StaticStringEvaluator {
@@ -338,7 +349,7 @@ func isBuiltinRegExpCallee(ctx rule.RuleContext, callee *ast.Node, cache *regExp
 			// checker merges the declaration with lib.d.ts.
 			if ctx.Refs != nil {
 				if ctx.Refs.ResolveInFile(callee) == nil {
-					return isRegExpGlobalReference(ctx, callee) &&
+					return isRegExpGlobalReference(ctx, callee, cache) &&
 						isAvailableRegExpGlobalRoot(ctx, callee, "RegExp", cache)
 				}
 				// A same-named local can itself be an alias, for example
@@ -409,7 +420,7 @@ func isBuiltinRegExpCallee(ctx rule.RuleContext, callee *ast.Node, cache *regExp
 		name := object.AsIdentifier().Text
 		switch name {
 		case "globalThis", "window", "self", "global":
-			if isRegExpGlobalReference(ctx, object) &&
+			if isRegExpGlobalReference(ctx, object, cache) &&
 				isAvailableRegExpGlobalRoot(ctx, object, name, cache) {
 				return true
 			}
@@ -670,7 +681,7 @@ func classifyRegExpAliasExpression(
 		if symbol := ctx.Refs.ResolveInFile(expression); symbol != nil {
 			return classifyRegExpAliasSymbol(ctx, symbol, kind, cache)
 		}
-		if !isRegExpGlobalReference(ctx, expression) {
+		if !isRegExpGlobalReference(ctx, expression, cache) {
 			return regExpAliasDependency{hasIndependent: true}
 		}
 		switch kind {
@@ -744,7 +755,7 @@ func isAvailableRegExpGlobalRoot(
 	if ctx.Refs != nil && ctx.Refs.ResolveInFile(identifier) != nil {
 		return false
 	}
-	if !isRegExpGlobalReference(ctx, identifier) {
+	if !isRegExpGlobalReference(ctx, identifier, cache) {
 		return false
 	}
 	if available, ok := cache.globalRoots[name]; ok {
@@ -763,7 +774,7 @@ func isAvailableRegExpGlobalRoot(
 			}
 			if node.Kind == ast.KindIdentifier && node.AsIdentifier().Text == name &&
 				!utils.IsNonReferenceIdentifier(node) && utils.IsWriteReference(node) {
-				if isRegExpGlobalReference(ctx, node) {
+				if isRegExpGlobalReference(ctx, node, cache) {
 					available = false
 					return true
 				}
@@ -780,13 +791,13 @@ func isAvailableRegExpGlobalRoot(
 	return available
 }
 
-func isRegExpGlobalReference(ctx rule.RuleContext, identifier *ast.Node) bool {
+func isRegExpGlobalReference(ctx rule.RuleContext, identifier *ast.Node, cache *regExpConstructorCache) bool {
 	if ctx.Refs != nil {
 		if symbol := ctx.Refs.Resolve(identifier); symbol != nil {
 			return !utils.IsValueSymbolDeclaredInFile(symbol, ctx.SourceFile)
 		}
 	}
-	return !utils.IsShadowed(identifier, identifier.AsIdentifier().Text)
+	return !cache.isShadowed(ctx.SourceFile, identifier, identifier.AsIdentifier().Text)
 }
 
 // checkRegex parses the pattern and reports useless backreferences. `node` is

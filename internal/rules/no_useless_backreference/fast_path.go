@@ -132,12 +132,17 @@ func (cache *regExpConstructorCache) resolveLocalInFile(ctx rule.RuleContext, id
 
 // isUnshadowedGlobalBuiltin mirrors StaticStringEvaluator.isBuiltinIdentifier
 // for an identifier in a file where canResolveLocalInFile is already true.
-func isUnshadowedGlobalBuiltin(ctx rule.RuleContext, ident *ast.Node, name string) bool {
+func isUnshadowedGlobalBuiltin(
+	ctx rule.RuleContext,
+	ident *ast.Node,
+	name string,
+	cache *regExpConstructorCache,
+) bool {
 	if ident.Flags&ast.NodeFlagsInWithStatement != 0 || !ctx.Globals.Access(name).IsDeclared() {
 		return false
 	}
 	if ctx.TypeChecker != nil {
-		return !utils.IsShadowed(ident, name)
+		return !cache.isShadowed(ctx.SourceFile, ident, name)
 	}
 	return ctx.Refs != nil && ctx.Refs.IsGlobalNameReference(ident, name, ast.SymbolFlagsAll)
 }
@@ -476,7 +481,7 @@ func mayPatternEvalToBackreference(
 		symbol := cache.resolveLocalInFile(ctx, expr)
 		if symbol == nil {
 			if (name == "undefined" || name == "Infinity" || name == "NaN") &&
-				isUnshadowedGlobalBuiltin(ctx, expr, name) {
+				isUnshadowedGlobalBuiltin(ctx, expr, name, cache) {
 				return false
 			}
 			return true
@@ -618,7 +623,7 @@ func mayCallEvalToBackreference(
 		name := callCallee.AsIdentifier().Text
 		switch name {
 		case "String":
-			if cache.resolveLocalInFile(ctx, callCallee) != nil || !isUnshadowedGlobalBuiltin(ctx, callCallee, name) {
+			if cache.resolveLocalInFile(ctx, callCallee) != nil || !isUnshadowedGlobalBuiltin(ctx, callCallee, name, cache) {
 				return true
 			}
 			args := callNode.Arguments()
@@ -645,7 +650,7 @@ func mayCallEvalToBackreference(
 			// Only non-string when not shadowed locally and the global builtin
 			// is declared and unshadowed (otherwise StaticStringEvaluator falls
 			// through to a cross-file global declaration such as `var Number = String`).
-			return cache.resolveLocalInFile(ctx, callCallee) != nil || !isUnshadowedGlobalBuiltin(ctx, callCallee, name)
+			return cache.resolveLocalInFile(ctx, callCallee) != nil || !isUnshadowedGlobalBuiltin(ctx, callCallee, name, cache)
 		default:
 			symbol := cache.resolveLocalInFile(ctx, callCallee)
 			if symbol == nil {
@@ -973,7 +978,7 @@ func mayReceiverEvalToString(
 		symbol := cache.resolveLocalInFile(ctx, expr)
 		if symbol == nil {
 			if (name == "undefined" || name == "Infinity" || name == "NaN") &&
-				isUnshadowedGlobalBuiltin(ctx, expr, name) {
+				isUnshadowedGlobalBuiltin(ctx, expr, name, cache) {
 				return false
 			}
 			return true
@@ -1267,7 +1272,7 @@ func isNoBackslashConstant(
 		symbol := cache.resolveLocalInFile(ctx, expr)
 		if symbol == nil {
 			return (name == "undefined" || name == "Infinity" || name == "NaN") &&
-				isUnshadowedGlobalBuiltin(ctx, expr, name)
+				isUnshadowedGlobalBuiltin(ctx, expr, name, cache)
 		}
 		init, ok := singleLocalVariableInitializer(symbol, name)
 		if !ok {

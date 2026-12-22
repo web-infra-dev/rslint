@@ -2210,6 +2210,161 @@ RegExp(t["0400000000000000001"]);`
 			t.Fatalf("probed %d calls, want 2", probed)
 		}
 	})
+
+	t.Run("P2 cached shadow checks stay O(N) across 1024 nullish String calls", func(t *testing.T) {
+		const numCalls = 1024
+		var sb strings.Builder
+		sb.WriteString("export {};\nconst t = {\n")
+		for i := range numCalls {
+			fmt.Fprintf(&sb, "  k%d: \"ok\",\n", i)
+		}
+		sb.WriteString("};\nconst line = \"\\n\";\nvoid line;\n")
+		for i := range numCalls {
+			fmt.Fprintf(&sb, "RegExp(t.k%d ?? String(%d));\n", i, i)
+		}
+
+		filePath := tspath.ResolvePath(rootDir.Dir, "cached_shadow_1024.ts")
+		fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{filePath: sb.String()})
+		prog, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", hostfs.CreateCompilerHost(rootDir.Dir, fs))
+		if err != nil {
+			t.Fatal(err)
+		}
+		typed := lintprogram.NewFromCompiler(prog)
+
+		probed := 0
+		var sharedShadowCache any
+		testutil.LintProgram(t, testutil.LintProgramOptions{
+			Program: typed,
+			Files:   []string{filePath},
+			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+				return []rule.ConfiguredRule{{
+					Name:     "shadow-cache-probe",
+					Severity: rule.SeverityError,
+					Run: func(ctx rule.RuleContext) rule.RuleListeners {
+						cache := &regExpConstructorCache{}
+						return rule.RuleListeners{
+							ast.KindCallExpression: func(node *ast.Node) {
+								call := node.AsCallExpression()
+								if call == nil || call.Expression.Kind != ast.KindIdentifier ||
+									call.Expression.AsIdentifier().Text != "RegExp" ||
+									call.Arguments == nil || len(call.Arguments.Nodes) == 0 {
+									return
+								}
+								probed++
+								budget := maxPatternProbeSteps
+								if mayPatternEvalToBackreference(ctx, call.Arguments.Nodes[0], cache, 0, &budget) {
+									t.Fatalf("call #%d: expected safe `t.k_i ?? String(i)` to be fast-rejected", probed)
+								}
+								if cache.shadowCache == nil {
+									t.Fatalf("call #%d: expected cache.shadowCache to be initialized", probed)
+								}
+								if sharedShadowCache == nil {
+									sharedShadowCache = cache.shadowCache
+								} else if sharedShadowCache != cache.shadowCache {
+									t.Fatalf("call #%d: expected cache.shadowCache to be reused across calls", probed)
+								}
+							},
+						}
+					},
+				}}
+			},
+			OnDiagnostic: func(rule.RuleDiagnostic) {},
+		})
+		if probed != numCalls {
+			t.Fatalf("probed %d RegExp calls, want %d", probed, numCalls)
+		}
+		if got := lintConstructorPatterns(t, typed, filePath); len(got) != 0 {
+			t.Fatalf("1024 nullish String calls reports = %q, want none", got)
+		}
+	})
+
+	t.Run("ShadowCache keeps locally shadowed String distinct from unshadowed calls", func(t *testing.T) {
+		filePath := tspath.ResolvePath(rootDir.Dir, "shadow_cache_scopes.ts")
+		code := `export {};
+type String = number;
+interface String {}
+const t = { k0: "ok" };
+const nullVal = null;
+const keyFor = Symbol.keyFor;
+const sym = Symbol.for("\\1(a)");
+
+RegExp(t.k0 ?? String(0));
+
+function shadowedParam(String: any) {
+  RegExp(t.k0 ?? String(0));
+}
+
+{
+  const String = keyFor;
+  RegExp(nullVal ?? String(sym)!);
+}
+
+{
+  const String = () => "\\1(a)";
+  RegExp(nullVal ?? String(0));
+}
+
+RegExp(nullVal ?? String(0));
+void shadowedParam;`
+
+		fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{filePath: code})
+		prog, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", hostfs.CreateCompilerHost(rootDir.Dir, fs))
+		if err != nil {
+			t.Fatal(err)
+		}
+		typed := lintprogram.NewFromCompiler(prog)
+
+		var mayEvalResults []bool
+		var isShadowedResults []bool
+		testutil.LintProgram(t, testutil.LintProgramOptions{
+			Program: typed,
+			Files:   []string{filePath},
+			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+				return []rule.ConfiguredRule{{
+					Name:     "shadow-cache-scope-probe",
+					Severity: rule.SeverityError,
+					Run: func(ctx rule.RuleContext) rule.RuleListeners {
+						cache := &regExpConstructorCache{}
+						return rule.RuleListeners{
+							ast.KindCallExpression: func(node *ast.Node) {
+								call := node.AsCallExpression()
+								if call == nil || call.Expression.Kind != ast.KindIdentifier {
+									return
+								}
+								switch call.Expression.AsIdentifier().Text {
+								case "RegExp":
+									if call.Arguments == nil || len(call.Arguments.Nodes) == 0 {
+										return
+									}
+									budget := maxPatternProbeSteps
+									mayEvalResults = append(mayEvalResults, mayPatternEvalToBackreference(ctx, call.Arguments.Nodes[0], cache, 0, &budget))
+								case "String":
+									isShadowedResults = append(isShadowedResults, cache.isShadowed(ctx.SourceFile, call.Expression, "String"))
+								}
+							},
+						}
+					},
+				}}
+			},
+			OnDiagnostic: func(rule.RuleDiagnostic) {},
+		})
+		// Call order: top-level (unshadowed), shadowedParam (shadowed), block keyFor (shadowed),
+		// block arrow (shadowed), trailing top-level (unshadowed).
+		wantMayEval := []bool{false, true, true, true, false}
+		if !slices.Equal(mayEvalResults, wantMayEval) {
+			t.Fatalf("mayPatternEvalToBackreference results = %v, want %v", mayEvalResults, wantMayEval)
+		}
+		wantShadowed := []bool{false, true, true, true, false}
+		if !slices.Equal(isShadowedResults, wantShadowed) {
+			t.Fatalf("cache.isShadowed results = %v, want %v", isShadowedResults, wantShadowed)
+		}
+
+		got := lintConstructorPatterns(t, typed, filePath)
+		want := []string{`RegExp(nullVal ?? String(sym)!)`}
+		if !slices.Equal(got, want) {
+			t.Fatalf("scoped shadowed String reports = %q, want %q", got, want)
+		}
+	})
 }
 
 func lintConstructorPatterns(t testing.TB, program *lintprogram.Program, file string) []string {
