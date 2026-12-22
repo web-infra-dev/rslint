@@ -14,8 +14,17 @@ import (
 
 const (
 	maxPatternProbeDepth = 6
+	maxPatternProbeSteps = 64
 	maxConstFlowSteps    = 32
 )
+
+func consumeProbeBudget(budget *int) bool {
+	if *budget <= 0 {
+		return false
+	}
+	*budget--
+	return true
+}
 
 func (cache *regExpConstructorCache) hasRegExpName(ctx rule.RuleContext) bool {
 	if !cache.hasRegExpNameChecked {
@@ -423,18 +432,22 @@ func isObjectLiteralOrClassExpressionMethodOrAccessor(node *ast.Node) bool {
 	return false
 }
 
-// mayPatternEvalToBackreference is a sound, zero-allocation negative pre-filter
-// for StaticStringEvaluator.TryEvalAtRead / EvalAtRead followed by
-// mayContainBackreference. Returning false proves that static evaluation either
-// fails or produces a string without any backreference, avoiding unnecessary
-// StaticStringEvaluator setup, symbol lookups, and deferred callee type checks.
+// mayPatternEvalToBackreference is a sound, zero-allocation, O(1)-bounded
+// negative pre-filter for StaticStringEvaluator.TryEvalAtRead / EvalAtRead
+// followed by mayContainBackreference. Returning false proves that static
+// evaluation either fails or produces a string without any backreference,
+// avoiding unnecessary StaticStringEvaluator setup, symbol lookups, and
+// deferred callee type checks. When the shared step budget is exhausted, it
+// fails closed (returns true) so StaticStringEvaluator handles the expression
+// with its memoized evaluator.
 func mayPatternEvalToBackreference(
 	ctx rule.RuleContext,
 	node *ast.Node,
 	cache *regExpConstructorCache,
 	depth int,
+	budget *int,
 ) bool {
-	if depth >= maxPatternProbeDepth {
+	if !consumeProbeBudget(budget) || depth >= maxPatternProbeDepth {
 		return true
 	}
 	expr := utils.SkipAssertionsAndParens(node)
@@ -472,7 +485,7 @@ func mayPatternEvalToBackreference(
 		if !ok {
 			return false
 		}
-		return mayPatternEvalToBackreference(ctx, init, cache, depth+1)
+		return mayPatternEvalToBackreference(ctx, init, cache, depth+1, budget)
 	case ast.KindBinaryExpression:
 		binary := expr.AsBinaryExpression()
 		if binary == nil || binary.OperatorToken == nil {
@@ -480,34 +493,34 @@ func mayPatternEvalToBackreference(
 		}
 		switch binary.OperatorToken.Kind {
 		case ast.KindCommaToken, ast.KindEqualsToken:
-			return mayPatternEvalToBackreference(ctx, binary.Right, cache, depth+1)
+			return mayPatternEvalToBackreference(ctx, binary.Right, cache, depth+1, budget)
 		case ast.KindPlusToken:
-			if !mayNodeEvalToAnyStaticValue(ctx, binary.Left, cache, depth+1) ||
-				!mayNodeEvalToAnyStaticValue(ctx, binary.Right, cache, depth+1) {
+			if !mayNodeEvalToAnyStaticValue(ctx, binary.Left, cache, depth+1, budget) ||
+				!mayNodeEvalToAnyStaticValue(ctx, binary.Right, cache, depth+1, budget) {
 				return false
 			}
-			return !isNoBackslashConstant(ctx, expr, cache, depth)
+			return !isNoBackslashConstant(ctx, expr, cache, depth, budget)
 		case ast.KindBarBarToken, ast.KindAmpersandAmpersandToken, ast.KindQuestionQuestionToken:
-			if !mayNodeEvalToAnyStaticValue(ctx, binary.Left, cache, depth+1) {
+			if !mayNodeEvalToAnyStaticValue(ctx, binary.Left, cache, depth+1, budget) {
 				return false
 			}
-			return mayPatternEvalToBackreference(ctx, binary.Left, cache, depth+1) ||
-				mayPatternEvalToBackreference(ctx, binary.Right, cache, depth+1)
+			return mayPatternEvalToBackreference(ctx, binary.Left, cache, depth+1, budget) ||
+				mayPatternEvalToBackreference(ctx, binary.Right, cache, depth+1, budget)
 		default:
 			return false
 		}
 	case ast.KindConditionalExpression:
 		conditional := expr.AsConditionalExpression()
-		if conditional == nil || !mayNodeEvalToAnyStaticValue(ctx, conditional.Condition, cache, depth+1) {
+		if conditional == nil || !mayNodeEvalToAnyStaticValue(ctx, conditional.Condition, cache, depth+1, budget) {
 			return false
 		}
-		return mayPatternEvalToBackreference(ctx, conditional.WhenTrue, cache, depth+1) ||
-			mayPatternEvalToBackreference(ctx, conditional.WhenFalse, cache, depth+1)
+		return mayPatternEvalToBackreference(ctx, conditional.WhenTrue, cache, depth+1, budget) ||
+			mayPatternEvalToBackreference(ctx, conditional.WhenFalse, cache, depth+1, budget)
 	case ast.KindTemplateExpression:
-		if !mayTemplateSpansEval(ctx, expr, cache, depth+1) {
+		if !mayTemplateSpansEval(ctx, expr, cache, depth+1, budget) {
 			return false
 		}
-		return !isNoBackslashConstant(ctx, expr, cache, depth)
+		return !isNoBackslashConstant(ctx, expr, cache, depth, budget)
 	case ast.KindTaggedTemplateExpression:
 		tagged := expr.AsTaggedTemplateExpression()
 		if tagged == nil || tagged.Tag == nil {
@@ -520,17 +533,17 @@ func mayPatternEvalToBackreference(
 		if name, ok := utils.AccessExpressionStaticName(tag); ok && name != "raw" {
 			return false
 		}
-		if !mayNodeEvalToAnyStaticValue(ctx, utils.AccessExpressionObject(tag), cache, depth+1) {
+		if !mayNodeEvalToAnyStaticValue(ctx, utils.AccessExpressionObject(tag), cache, depth+1, budget) {
 			return false
 		}
 		if tagged.Template != nil && tagged.Template.Kind == ast.KindTemplateExpression {
-			return mayTemplateSpansEval(ctx, tagged.Template, cache, depth+1)
+			return mayTemplateSpansEval(ctx, tagged.Template, cache, depth+1, budget)
 		}
 		return true
 	case ast.KindCallExpression:
-		return mayCallEvalToBackreference(ctx, expr, cache, depth+1)
+		return mayCallEvalToBackreference(ctx, expr, cache, depth+1, budget)
 	case ast.KindPropertyAccessExpression, ast.KindElementAccessExpression:
-		return mayMemberAccessEvalToBackreference(ctx, expr, cache, depth+1)
+		return mayMemberAccessEvalToBackreference(ctx, expr, cache, depth+1, budget)
 	default:
 		return true
 	}
@@ -541,14 +554,27 @@ func mayTemplateSpansEval(
 	tmplNode *ast.Node,
 	cache *regExpConstructorCache,
 	depth int,
+	budget *int,
 ) bool {
+	if !consumeProbeBudget(budget) || depth >= maxPatternProbeDepth {
+		return true
+	}
 	tmpl := tmplNode.AsTemplateExpression()
 	if tmpl == nil || tmpl.TemplateSpans == nil {
 		return true
 	}
 	for _, spanNode := range tmpl.TemplateSpans.Nodes {
-		if span := spanNode.AsTemplateSpan(); span != nil &&
-			!mayNodeEvalToAnyStaticValue(ctx, span.Expression, cache, depth) {
+		span := spanNode.AsTemplateSpan()
+		if span == nil {
+			if !consumeProbeBudget(budget) {
+				return true
+			}
+			continue
+		}
+		if *budget <= 0 {
+			return true
+		}
+		if !mayNodeEvalToAnyStaticValue(ctx, span.Expression, cache, depth, budget) {
 			return false
 		}
 	}
@@ -572,7 +598,11 @@ func mayCallEvalToBackreference(
 	callNode *ast.Node,
 	cache *regExpConstructorCache,
 	depth int,
+	budget *int,
 ) bool {
+	if !consumeProbeBudget(budget) || depth >= maxPatternProbeDepth {
+		return true
+	}
 	call := callNode.AsCallExpression()
 	if call == nil {
 		return false
@@ -596,15 +626,18 @@ func mayCallEvalToBackreference(
 				return false
 			}
 			for _, arg := range args {
+				if *budget <= 0 {
+					return true
+				}
 				target := arg
 				if ast.IsSpreadElement(arg) {
 					target = arg.Expression()
 				}
-				if !mayNodeEvalToAnyStaticValue(ctx, target, cache, depth) {
+				if !mayNodeEvalToAnyStaticValue(ctx, target, cache, depth, budget) {
 					return false
 				}
 			}
-			if !ast.IsSpreadElement(args[0]) && isNoBackslashConstant(ctx, args[0], cache, depth) {
+			if !ast.IsSpreadElement(args[0]) && isNoBackslashConstant(ctx, args[0], cache, depth, budget) {
 				return false
 			}
 			return true
@@ -632,12 +665,12 @@ func mayCallEvalToBackreference(
 	receiver := utils.AccessExpressionObject(callCallee)
 	method, hasStaticName := utils.AccessExpressionStaticName(callCallee)
 	if !hasStaticName {
-		return mayNodeEvalToAnyStaticValue(ctx, receiver, cache, depth)
+		return mayNodeEvalToAnyStaticValue(ctx, receiver, cache, depth, budget)
 	}
 	if !isStaticStringMethodName(method) {
 		return false
 	}
-	if !mayNodeEvalToAnyStaticValue(ctx, receiver, cache, depth) {
+	if !mayNodeEvalToAnyStaticValue(ctx, receiver, cache, depth, budget) {
 		return false
 	}
 	switch method {
@@ -646,10 +679,10 @@ func mayCallEvalToBackreference(
 		if len(args) == 0 || ast.IsSpreadElement(args[0]) {
 			return false
 		}
-		return mayPatternEvalToBackreference(ctx, args[0], cache, depth)
+		return mayPatternEvalToBackreference(ctx, args[0], cache, depth, budget)
 	case "slice", "trim", "trimStart", "trimLeft", "trimEnd", "trimRight",
 		"toUpperCase", "toLowerCase", "substring", "substr", "charAt":
-		if !mayReceiverEvalToString(ctx, receiver, cache, depth) {
+		if !mayReceiverEvalToString(ctx, receiver, cache, depth, budget) {
 			return false
 		}
 		if text, ok := resolvePlainLocalStringLiteral(ctx, receiver, cache); ok && !strings.ContainsRune(text, '\\') {
@@ -661,14 +694,14 @@ func mayCallEvalToBackreference(
 		}
 	case "join":
 		if arrLit := resolveLocalArrayLiteral(ctx, receiver, cache); arrLit != nil {
-			return mayLocalArrayJoinBeBackref(ctx, callNode, arrLit, true, cache, depth)
+			return mayLocalArrayJoinBeBackref(ctx, callNode, arrLit, true, cache, depth, budget)
 		}
 	case "toString":
 		if text, ok := resolvePlainLocalStringLiteral(ctx, receiver, cache); ok && !strings.ContainsRune(text, '\\') {
 			return false
 		}
 		if arrLit := resolveLocalArrayLiteral(ctx, receiver, cache); arrLit != nil {
-			return mayLocalArrayJoinBeBackref(ctx, callNode, arrLit, false, cache, depth)
+			return mayLocalArrayJoinBeBackref(ctx, callNode, arrLit, false, cache, depth, budget)
 		}
 	}
 	return true
@@ -679,17 +712,21 @@ func mayMemberAccessEvalToBackreference(
 	expr *ast.Node,
 	cache *regExpConstructorCache,
 	depth int,
+	budget *int,
 ) bool {
+	if !consumeProbeBudget(budget) || depth >= maxPatternProbeDepth {
+		return true
+	}
 	objectNode := utils.SkipAssertionsAndParens(utils.AccessExpressionObject(expr))
 	if objectNode == nil {
 		return false
 	}
 	if expr.Kind == ast.KindElementAccessExpression {
-		if !mayNodeEvalToAnyStaticValue(ctx, expr.AsElementAccessExpression().ArgumentExpression, cache, depth) {
+		if !mayNodeEvalToAnyStaticValue(ctx, expr.AsElementAccessExpression().ArgumentExpression, cache, depth, budget) {
 			return false
 		}
 	}
-	if !mayNodeEvalToAnyStaticValue(ctx, objectNode, cache, depth) {
+	if !mayNodeEvalToAnyStaticValue(ctx, objectNode, cache, depth, budget) {
 		return false
 	}
 	key, hasStaticKey := utils.AccessExpressionStaticName(expr)
@@ -702,14 +739,14 @@ func mayMemberAccessEvalToBackreference(
 	}
 	switch lit.Kind {
 	case ast.KindObjectLiteralExpression:
-		return mayPlainObjectLiteralMemberBeBackref(ctx, lit, key, cache, depth)
+		return mayPlainObjectLiteralMemberBeBackref(ctx, lit, key, cache, depth, budget)
 	case ast.KindArrayLiteralExpression:
-		return mayPlainArrayLiteralMemberBeBackref(ctx, lit, key, cache, depth)
+		return mayPlainArrayLiteralMemberBeBackref(ctx, lit, key, cache, depth, budget)
 	}
 	return true
 }
 
-// mayNodeEvalToAnyStaticValue is a sound negative pre-filter for
+// mayNodeEvalToAnyStaticValue is a sound, O(1)-bounded negative pre-filter for
 // StaticStringEvaluator.evalValue (producing any JS static value, not only
 // strings). Returning false proves StaticStringEvaluator.evalValue fails.
 func mayNodeEvalToAnyStaticValue(
@@ -717,8 +754,9 @@ func mayNodeEvalToAnyStaticValue(
 	node *ast.Node,
 	cache *regExpConstructorCache,
 	depth int,
+	budget *int,
 ) bool {
-	if depth >= maxPatternProbeDepth {
+	if !consumeProbeBudget(budget) || depth >= maxPatternProbeDepth {
 		return true
 	}
 	expr := utils.SkipAssertionsAndParens(node)
@@ -768,14 +806,14 @@ func mayNodeEvalToAnyStaticValue(
 		if !ok {
 			return false
 		}
-		return mayNodeEvalToAnyStaticValue(ctx, init, cache, depth+1)
+		return mayNodeEvalToAnyStaticValue(ctx, init, cache, depth+1, budget)
 	case ast.KindPropertyAccessExpression, ast.KindElementAccessExpression:
 		objectNode := utils.SkipAssertionsAndParens(utils.AccessExpressionObject(expr))
-		if objectNode == nil || !mayNodeEvalToAnyStaticValue(ctx, objectNode, cache, depth+1) {
+		if objectNode == nil || !mayNodeEvalToAnyStaticValue(ctx, objectNode, cache, depth+1, budget) {
 			return false
 		}
 		if expr.Kind == ast.KindElementAccessExpression {
-			return mayNodeEvalToAnyStaticValue(ctx, expr.AsElementAccessExpression().ArgumentExpression, cache, depth+1)
+			return mayNodeEvalToAnyStaticValue(ctx, expr.AsElementAccessExpression().ArgumentExpression, cache, depth+1, budget)
 		}
 		return true
 	case ast.KindCallExpression:
@@ -814,7 +852,7 @@ func mayNodeEvalToAnyStaticValue(
 		if method, ok := utils.AccessExpressionStaticName(callCallee); ok && !isStaticAnyValueMethodName(method) {
 			return false
 		}
-		return mayNodeEvalToAnyStaticValue(ctx, utils.AccessExpressionObject(callCallee), cache, depth+1)
+		return mayNodeEvalToAnyStaticValue(ctx, utils.AccessExpressionObject(callCallee), cache, depth+1, budget)
 	case ast.KindTaggedTemplateExpression:
 		tagged := expr.AsTaggedTemplateExpression()
 		if tagged == nil || tagged.Tag == nil {
@@ -827,15 +865,15 @@ func mayNodeEvalToAnyStaticValue(
 		if name, ok := utils.AccessExpressionStaticName(tag); ok && name != "raw" {
 			return false
 		}
-		if !mayNodeEvalToAnyStaticValue(ctx, utils.AccessExpressionObject(tag), cache, depth+1) {
+		if !mayNodeEvalToAnyStaticValue(ctx, utils.AccessExpressionObject(tag), cache, depth+1, budget) {
 			return false
 		}
 		if tagged.Template != nil && tagged.Template.Kind == ast.KindTemplateExpression {
-			return mayTemplateSpansEval(ctx, tagged.Template, cache, depth+1)
+			return mayTemplateSpansEval(ctx, tagged.Template, cache, depth+1, budget)
 		}
 		return true
 	case ast.KindTemplateExpression:
-		return mayTemplateSpansEval(ctx, expr, cache, depth+1)
+		return mayTemplateSpansEval(ctx, expr, cache, depth+1, budget)
 	case ast.KindBinaryExpression:
 		binary := expr.AsBinaryExpression()
 		if binary == nil || binary.OperatorToken == nil {
@@ -843,9 +881,9 @@ func mayNodeEvalToAnyStaticValue(
 		}
 		switch binary.OperatorToken.Kind {
 		case ast.KindCommaToken, ast.KindEqualsToken:
-			return mayNodeEvalToAnyStaticValue(ctx, binary.Right, cache, depth+1)
+			return mayNodeEvalToAnyStaticValue(ctx, binary.Right, cache, depth+1, budget)
 		case ast.KindBarBarToken, ast.KindAmpersandAmpersandToken, ast.KindQuestionQuestionToken:
-			return mayNodeEvalToAnyStaticValue(ctx, binary.Left, cache, depth+1)
+			return mayNodeEvalToAnyStaticValue(ctx, binary.Left, cache, depth+1, budget)
 		case ast.KindPlusToken,
 			ast.KindMinusToken,
 			ast.KindAsteriskToken,
@@ -866,8 +904,8 @@ func mayNodeEvalToAnyStaticValue(
 			ast.KindLessThanEqualsToken,
 			ast.KindGreaterThanToken,
 			ast.KindGreaterThanEqualsToken:
-			return mayNodeEvalToAnyStaticValue(ctx, binary.Left, cache, depth+1) &&
-				mayNodeEvalToAnyStaticValue(ctx, binary.Right, cache, depth+1)
+			return mayNodeEvalToAnyStaticValue(ctx, binary.Left, cache, depth+1, budget) &&
+				mayNodeEvalToAnyStaticValue(ctx, binary.Right, cache, depth+1, budget)
 		default:
 			return false
 		}
@@ -876,7 +914,7 @@ func mayNodeEvalToAnyStaticValue(
 		if conditional == nil {
 			return false
 		}
-		return mayNodeEvalToAnyStaticValue(ctx, conditional.Condition, cache, depth+1)
+		return mayNodeEvalToAnyStaticValue(ctx, conditional.Condition, cache, depth+1, budget)
 	case ast.KindPrefixUnaryExpression:
 		prefix := expr.AsPrefixUnaryExpression()
 		if prefix == nil {
@@ -884,11 +922,11 @@ func mayNodeEvalToAnyStaticValue(
 		}
 		switch prefix.Operator {
 		case ast.KindExclamationToken, ast.KindPlusToken, ast.KindMinusToken, ast.KindTildeToken:
-			return mayNodeEvalToAnyStaticValue(ctx, prefix.Operand, cache, depth+1)
+			return mayNodeEvalToAnyStaticValue(ctx, prefix.Operand, cache, depth+1, budget)
 		}
 		return true
 	case ast.KindTypeOfExpression:
-		return mayNodeEvalToAnyStaticValue(ctx, expr.Expression(), cache, depth+1)
+		return mayNodeEvalToAnyStaticValue(ctx, expr.Expression(), cache, depth+1, budget)
 	default:
 		return true
 	}
@@ -921,8 +959,9 @@ func mayReceiverEvalToString(
 	receiver *ast.Node,
 	cache *regExpConstructorCache,
 	depth int,
+	budget *int,
 ) bool {
-	if depth >= maxPatternProbeDepth {
+	if !consumeProbeBudget(budget) || depth >= maxPatternProbeDepth {
 		return true
 	}
 	expr := utils.SkipAssertionsAndParens(receiver)
@@ -943,7 +982,7 @@ func mayReceiverEvalToString(
 		if !ok {
 			return false
 		}
-		return mayReceiverEvalToString(ctx, init, cache, depth+1)
+		return mayReceiverEvalToString(ctx, init, cache, depth+1, budget)
 	}
 	return true
 }
@@ -1016,59 +1055,83 @@ func mayPlainObjectLiteralMemberBeBackref(
 	key string,
 	cache *regExpConstructorCache,
 	depth int,
+	budget *int,
 ) bool {
-	if !isASCIIString(key) {
+	if !consumeProbeBudget(budget) || depth >= maxPatternProbeDepth || !isASCIIString(key) {
+		return true
+	}
+	if ctx.SourceFile != nil && len(ctx.SourceFile.Diagnostics()) > 0 {
+		// Scanner/parser error recovery (e.g., legacy octal literals under
+		// SkipSyntaxCheck) can diverge from binder member keys; bail out.
 		return true
 	}
 	obj := lit.AsObjectLiteralExpression()
-	if obj == nil || obj.Properties == nil {
+	if obj == nil || obj.Properties == nil || len(obj.Properties.Nodes) == 0 {
 		return false
 	}
-	var lastMatch *ast.Node
-	for _, prop := range obj.Properties.Nodes {
-		if prop == nil {
-			return true
-		}
-		nameNode := prop.Name()
-		if nameNode == nil {
-			return true
-		}
-		var valueNode *ast.Node
-		switch prop.Kind {
-		case ast.KindPropertyAssignment:
-			if ast.IsProtoSetter(nameNode) {
-				return true
-			}
-			valueNode = prop.AsPropertyAssignment().Initializer
-		case ast.KindShorthandPropertyAssignment:
-			valueNode = nameNode
-		default:
-			// Spread, method, or accessor: bail out conservatively.
-			return true
-		}
-		var propKey string
-		switch nameNode.Kind {
-		case ast.KindIdentifier:
-			propKey = nameNode.AsIdentifier().Text
-		case ast.KindStringLiteral:
-			propKey = nameNode.AsStringLiteral().Text
-		default:
-			// Computed or numeric keys can alias ASCII keys (e.g. `[-0]` -> `"0"`).
-			return true
-		}
-		if !isASCIIString(propKey) {
-			return true
-		}
-		if propKey == key {
-			lastMatch = valueNode
-		}
+	// Reuse tsgo's O(1) binder member index (mirroring
+	// StaticStringEvaluator.probeLiteralMember) rather than scanning every
+	// property linearly on each read. Spread assignments, dynamic computed
+	// keys, duplicate keys, and parse-error missing names all break the 1:1
+	// mapping between properties and members.
+	objSym := lit.Symbol()
+	if objSym == nil {
+		return true
 	}
-	if lastMatch == nil {
-		// Absent key resolves to `undefined` or an unresolved Object.prototype
-		// member — never a string.
-		return false
+	members := objSym.Members()
+	if members == nil || members.Len() != len(obj.Properties.Nodes) {
+		return true
 	}
-	return mayPatternEvalToBackreference(ctx, lastMatch, cache, depth)
+	if members.Get("__proto__") != nil ||
+		members.Get("+"+key) != nil ||
+		(key == "0" && members.Get("-0") != nil) {
+		return true
+	}
+	member := members.Get(key)
+	if member == nil {
+		// Mirror StaticStringEvaluator.probeLiteralMember: fall back on absent
+		// keys rather than assuming no subtle key-encoding alias exists.
+		return true
+	}
+	prop := member.ValueDeclaration()
+	if prop == nil {
+		return true
+	}
+	nameNode := prop.Name()
+	if nameNode == nil {
+		return true
+	}
+	var valueNode *ast.Node
+	switch prop.Kind {
+	case ast.KindPropertyAssignment:
+		if ast.IsProtoSetter(nameNode) {
+			return true
+		}
+		valueNode = prop.AsPropertyAssignment().Initializer
+	case ast.KindShorthandPropertyAssignment:
+		valueNode = nameNode
+	default:
+		// Method or accessor: bail out conservatively.
+		return true
+	}
+	var propKey string
+	switch nameNode.Kind {
+	case ast.KindIdentifier:
+		propKey = nameNode.AsIdentifier().Text
+	case ast.KindStringLiteral:
+		propKey = nameNode.AsStringLiteral().Text
+	case ast.KindNoSubstitutionTemplateLiteral:
+		propKey = nameNode.AsNoSubstitutionTemplateLiteral().Text
+	case ast.KindNumericLiteral:
+		propKey = nameNode.AsNumericLiteral().Text
+	default:
+		// Computed or other property name: fall back to StaticStringEvaluator.
+		return true
+	}
+	if propKey != key {
+		return true
+	}
+	return mayPatternEvalToBackreference(ctx, valueNode, cache, depth, budget)
 }
 
 func mayPlainArrayLiteralMemberBeBackref(
@@ -1077,8 +1140,9 @@ func mayPlainArrayLiteralMemberBeBackref(
 	key string,
 	cache *regExpConstructorCache,
 	depth int,
+	budget *int,
 ) bool {
-	if lit.SubtreeFacts()&ast.SubtreeContainsRestOrSpread != 0 {
+	if !consumeProbeBudget(budget) || depth >= maxPatternProbeDepth || lit.SubtreeFacts()&ast.SubtreeContainsRestOrSpread != 0 {
 		return true
 	}
 	if key == "length" {
@@ -1096,7 +1160,7 @@ func mayPlainArrayLiteralMemberBeBackref(
 	if elem == nil || elem.Kind == ast.KindOmittedExpression {
 		return false
 	}
-	return mayPatternEvalToBackreference(ctx, elem, cache, depth)
+	return mayPatternEvalToBackreference(ctx, elem, cache, depth, budget)
 }
 
 func mayLocalArrayJoinBeBackref(
@@ -1106,8 +1170,9 @@ func mayLocalArrayJoinBeBackref(
 	acceptsSeparator bool,
 	cache *regExpConstructorCache,
 	depth int,
+	budget *int,
 ) bool {
-	if arrLit.SubtreeFacts()&ast.SubtreeContainsRestOrSpread != 0 {
+	if !consumeProbeBudget(budget) || depth >= maxPatternProbeDepth || arrLit.SubtreeFacts()&ast.SubtreeContainsRestOrSpread != 0 {
 		return true
 	}
 	arr := arrLit.AsArrayLiteralExpression()
@@ -1116,11 +1181,14 @@ func mayLocalArrayJoinBeBackref(
 	}
 	hasBackslash := false
 	for _, elem := range arr.Elements.Nodes {
+		if !consumeProbeBudget(budget) {
+			return true
+		}
 		if elem == nil || elem.Kind == ast.KindOmittedExpression {
 			continue
 		}
 		unwrapped := utils.SkipAssertionsAndParens(elem)
-		if unwrapped == nil || !mayNodeEvalToAnyStaticValue(ctx, unwrapped, cache, depth) {
+		if unwrapped == nil || !mayNodeEvalToAnyStaticValue(ctx, unwrapped, cache, depth, budget) {
 			return false
 		}
 		if text, ok := literalStringValue(unwrapped); ok {
@@ -1132,11 +1200,14 @@ func mayLocalArrayJoinBeBackref(
 		}
 	}
 	for i, arg := range callNode.Arguments() {
+		if !consumeProbeBudget(budget) {
+			return true
+		}
 		if ast.IsSpreadElement(arg) {
 			return true
 		}
 		unwrapped := utils.SkipAssertionsAndParens(arg)
-		if unwrapped == nil || !mayNodeEvalToAnyStaticValue(ctx, unwrapped, cache, depth) {
+		if unwrapped == nil || !mayNodeEvalToAnyStaticValue(ctx, unwrapped, cache, depth, budget) {
 			return false
 		}
 		if acceptsSeparator && i == 0 {
@@ -1172,8 +1243,9 @@ func isNoBackslashConstant(
 	node *ast.Node,
 	cache *regExpConstructorCache,
 	depth int,
+	budget *int,
 ) bool {
-	if depth >= maxPatternProbeDepth {
+	if !consumeProbeBudget(budget) || depth >= maxPatternProbeDepth {
 		return false
 	}
 	expr := utils.SkipAssertionsAndParens(node)
@@ -1201,12 +1273,12 @@ func isNoBackslashConstant(
 		if !ok {
 			return false
 		}
-		return isNoBackslashConstant(ctx, init, cache, depth+1)
+		return isNoBackslashConstant(ctx, init, cache, depth+1, budget)
 	case ast.KindBinaryExpression:
 		binary := expr.AsBinaryExpression()
 		if binary != nil && binary.OperatorToken != nil && binary.OperatorToken.Kind == ast.KindPlusToken {
-			return isNoBackslashConstant(ctx, binary.Left, cache, depth+1) &&
-				isNoBackslashConstant(ctx, binary.Right, cache, depth+1)
+			return isNoBackslashConstant(ctx, binary.Left, cache, depth+1, budget) &&
+				isNoBackslashConstant(ctx, binary.Right, cache, depth+1, budget)
 		}
 	case ast.KindTemplateExpression:
 		tmpl := expr.AsTemplateExpression()
@@ -1218,6 +1290,9 @@ func isNoBackslashConstant(
 		}
 		if tmpl.TemplateSpans != nil {
 			for _, spanNode := range tmpl.TemplateSpans.Nodes {
+				if *budget <= 0 {
+					return false
+				}
 				span := spanNode.AsTemplateSpan()
 				if span == nil {
 					return false
@@ -1225,7 +1300,7 @@ func isNoBackslashConstant(
 				if span.Literal != nil && strings.ContainsRune(span.Literal.Text(), '\\') {
 					return false
 				}
-				if !isNoBackslashConstant(ctx, span.Expression, cache, depth+1) {
+				if !isNoBackslashConstant(ctx, span.Expression, cache, depth+1, budget) {
 					return false
 				}
 			}

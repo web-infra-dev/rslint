@@ -127,7 +127,8 @@ func handleRegExpConstructor(
 	}
 	deferred := false
 	if !known {
-		if !mayPatternEvalToBackreference(ctx, patternNode, cache, 0) {
+		patternBudget := maxPatternProbeSteps
+		if !mayPatternEvalToBackreference(ctx, patternNode, cache, 0, &patternBudget) {
 			return
 		}
 		pattern, known, deferred = cache.evaluator(ctx).TryEvalAtRead(patternNode)
@@ -156,9 +157,14 @@ func handleRegExpConstructor(
 		if flagsNode != nil {
 			if v, ok := literalStringValue(flagsNode); ok {
 				flags = v
-			} else if mayEvaluateToRegexPattern(flagsNode) && mayNodeEvalToAnyStaticValue(ctx, flagsNode, cache, 0) {
-				if v, ok := cache.evaluator(ctx).EvalAtRead(flagsNode); ok {
-					flags = v
+			} else if mayEvaluateToRegexPattern(flagsNode) {
+				flagsBudget := maxPatternProbeSteps
+				if mayNodeEvalToAnyStaticValue(ctx, flagsNode, cache, 0, &flagsBudget) {
+					if v, ok := cache.evaluator(ctx).EvalAtRead(flagsNode); ok {
+						flags = v
+					} else {
+						flags = ""
+					}
 				} else {
 					flags = ""
 				}

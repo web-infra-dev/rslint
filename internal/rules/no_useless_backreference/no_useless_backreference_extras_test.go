@@ -1,7 +1,9 @@
 package no_useless_backreference
 
 import (
+	"fmt"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -1595,6 +1597,7 @@ const slash = "\u005c";
 const nullVal = null;
 const rx = /\1(a)/;
 const obj = { ok: "safe", bad: "\\1(a)" };
+const emptyObj: any = {};
 const dynObj = { ok: "safe", dyn: dyn() };
 const arr = ["safe", "\\1(a)"];
 const dynArr = ["safe", dyn()];
@@ -1648,7 +1651,7 @@ async function check(param: string, objParam: { text: string }) {
   const neg_9 = String(plain);
   const neg_10 = obj.ok;
   const neg_11 = dynObj.dyn;
-  const neg_12 = (obj as any).missing;
+  const neg_12 = emptyObj.missing;
   const neg_13 = arr[0];
   const neg_14 = dynArr[1];
   const neg_15 = plainArr.join(",");
@@ -1701,7 +1704,8 @@ async function check(param: string, objParam: { text: string }) {
 							if !isPos && !isNeg {
 								return
 							}
-							mayEval := mayPatternEvalToBackreference(ctx, vd.Initializer, cache, 0)
+							budget := maxPatternProbeSteps
+							mayEval := mayPatternEvalToBackreference(ctx, vd.Initializer, cache, 0, &budget)
 							val, ok := refEval.EvalAtRead(vd.Initializer)
 							hasBackref := ok && mayContainBackreference(val)
 							if hasBackref && !mayEval {
@@ -1732,6 +1736,480 @@ async function check(param: string, objParam: { text: string }) {
 	if negChecked != 25 {
 		t.Fatalf("checked %d negative cases, want 25", negChecked)
 	}
+}
+
+func TestPatternProbeComplexityAndBinderLookup(t *testing.T) {
+	rootDir := fixtures.GetRootDir()
+
+	t.Run("P1 chained template substitutions stay within O(1) probe step budget", func(t *testing.T) {
+		const repeat = 128
+		var sb strings.Builder
+		sb.WriteString("export {};\nconst x = \"\";\nconst a = `")
+		for range repeat {
+			sb.WriteString("${x}")
+		}
+		sb.WriteString("`;\nconst b = `")
+		for range repeat {
+			sb.WriteString("${a}")
+		}
+		sb.WriteString("`;\nRegExp(`\\\\1(a)")
+		for range repeat {
+			sb.WriteString("${b}")
+		}
+		sb.WriteString("`);\n")
+
+		filePath := tspath.ResolvePath(rootDir.Dir, "chained_template_budget.ts")
+		fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{filePath: sb.String()})
+		prog, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", hostfs.CreateCompilerHost(rootDir.Dir, fs))
+		if err != nil {
+			t.Fatal(err)
+		}
+		typed := lintprogram.NewFromCompiler(prog)
+
+		probed := 0
+		lookupCalls := 0
+		testutil.LintProgram(t, testutil.LintProgramOptions{
+			Program: typed,
+			Files:   []string{filePath},
+			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+				return []rule.ConfiguredRule{{
+					Name:     "budget-probe",
+					Severity: rule.SeverityError,
+					Run: func(ctx rule.RuleContext) rule.RuleListeners {
+						cache := &regExpConstructorCache{}
+						if !cache.canUseBinderRefs(ctx) {
+							t.Fatal("expected binder refs fast path to be active")
+						}
+						origLookup := cache.nameResolver.Lookup
+						cache.nameResolver.Lookup = func(symbols ast.SymbolTable, name string, meaning ast.SymbolFlags) *ast.Symbol {
+							lookupCalls++
+							return origLookup(symbols, name, meaning)
+						}
+						return rule.RuleListeners{
+							ast.KindCallExpression: func(node *ast.Node) {
+								call := node.AsCallExpression()
+								if call == nil || call.Arguments == nil || len(call.Arguments.Nodes) == 0 {
+									return
+								}
+								probed++
+								budget := maxPatternProbeSteps
+								mayEval := mayPatternEvalToBackreference(ctx, call.Arguments.Nodes[0], cache, 0, &budget)
+								if !mayEval {
+									t.Fatal("expected chained template probe to fail closed (return true)")
+								}
+								if budget != 0 {
+									t.Fatalf("expected step budget to be exhausted at 0, got %d", budget)
+								}
+							},
+						}
+					},
+				}}
+			},
+			OnDiagnostic: func(rule.RuleDiagnostic) {},
+		})
+		if probed != 1 {
+			t.Fatalf("probed %d RegExp calls, want 1", probed)
+		}
+		// Previously expanded cubically (2,113,664 resolveLocalInFile calls at n=128).
+		// With the 64-step budget, total lookup calls stay strictly bounded.
+		if lookupCalls > maxPatternProbeSteps*2 {
+			t.Fatalf("lookupCalls = %d, expected strictly bounded work (<= %d)", lookupCalls, maxPatternProbeSteps*2)
+		}
+
+		// End-to-end rule must still report the useless backreference via StaticStringEvaluator.
+		got := lintConstructorPatterns(t, typed, filePath)
+		if len(got) != 1 || !strings.HasPrefix(got[0], "RegExp(`\\\\1(a)${b}") {
+			t.Fatalf("chained template reports = %q, want 1 RegExp diagnostic", got)
+		}
+	})
+
+	t.Run("large array join stays within O(1) probe step budget", func(t *testing.T) {
+		var sb strings.Builder
+		sb.WriteString("export {};\nconst line = \"\\n\";\nvoid line;\nconst parts = [")
+		for i := range 256 {
+			if i > 0 {
+				sb.WriteString(", ")
+			}
+			sb.WriteString(`"a"`)
+		}
+		sb.WriteString("];\nRegExp(parts.join(\"\"));\n")
+
+		filePath := tspath.ResolvePath(rootDir.Dir, "large_array_join_budget.ts")
+		fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{filePath: sb.String()})
+		prog, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", hostfs.CreateCompilerHost(rootDir.Dir, fs))
+		if err != nil {
+			t.Fatal(err)
+		}
+		typed := lintprogram.NewFromCompiler(prog)
+
+		probed := 0
+		testutil.LintProgram(t, testutil.LintProgramOptions{
+			Program: typed,
+			Files:   []string{filePath},
+			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+				return []rule.ConfiguredRule{{
+					Name:     "array-join-budget-probe",
+					Severity: rule.SeverityError,
+					Run: func(ctx rule.RuleContext) rule.RuleListeners {
+						cache := &regExpConstructorCache{}
+						return rule.RuleListeners{
+							ast.KindCallExpression: func(node *ast.Node) {
+								call := node.AsCallExpression()
+								if call == nil || call.Expression.Kind != ast.KindIdentifier ||
+									call.Expression.AsIdentifier().Text != "RegExp" ||
+									call.Arguments == nil || len(call.Arguments.Nodes) == 0 {
+									return
+								}
+								probed++
+								budget := maxPatternProbeSteps
+								mayEval := mayPatternEvalToBackreference(ctx, call.Arguments.Nodes[0], cache, 0, &budget)
+								if !mayEval {
+									t.Fatal("expected oversized array join probe to fail closed (return true)")
+								}
+								if budget != 0 {
+									t.Fatalf("expected step budget to be exhausted at 0, got %d", budget)
+								}
+							},
+						}
+					},
+				}}
+			},
+			OnDiagnostic: func(rule.RuleDiagnostic) {},
+		})
+		if probed != 1 {
+			t.Fatalf("probed %d RegExp calls, want 1", probed)
+		}
+		if got := lintConstructorPatterns(t, typed, filePath); len(got) != 0 {
+			t.Fatalf("large safe array join reports = %q, want none", got)
+		}
+	})
+
+	t.Run("P2 1024-key lookup table uses O(1) binder member lookup", func(t *testing.T) {
+		const numKeys = 1024
+		var sb strings.Builder
+		sb.WriteString("export {};\nconst t = {\n")
+		for i := range numKeys {
+			fmt.Fprintf(&sb, "  k%d: \"ok\",\n", i)
+		}
+		sb.WriteString("};\nconst line = \"\\n\";\nvoid line;\n")
+		for i := range numKeys {
+			fmt.Fprintf(&sb, "RegExp(t.k%d);\n", i)
+		}
+
+		filePath := tspath.ResolvePath(rootDir.Dir, "lookup_table_1024.ts")
+		fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{filePath: sb.String()})
+		prog, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", hostfs.CreateCompilerHost(rootDir.Dir, fs))
+		if err != nil {
+			t.Fatal(err)
+		}
+		typed := lintprogram.NewFromCompiler(prog)
+
+		probed := 0
+		testutil.LintProgram(t, testutil.LintProgramOptions{
+			Program: typed,
+			Files:   []string{filePath},
+			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+				return []rule.ConfiguredRule{{
+					Name:     "table-probe",
+					Severity: rule.SeverityError,
+					Run: func(ctx rule.RuleContext) rule.RuleListeners {
+						cache := &regExpConstructorCache{}
+						return rule.RuleListeners{
+							ast.KindCallExpression: func(node *ast.Node) {
+								call := node.AsCallExpression()
+								if call == nil || call.Arguments == nil || len(call.Arguments.Nodes) == 0 {
+									return
+								}
+								probed++
+								budget := maxPatternProbeSteps
+								if mayPatternEvalToBackreference(ctx, call.Arguments.Nodes[0], cache, 0, &budget) {
+									t.Fatalf("read #%d: expected safe table member to be fast-rejected", probed)
+								}
+								stepsUsed := maxPatternProbeSteps - budget
+								if stepsUsed > 8 {
+									t.Fatalf("read #%d: used %d steps, expected O(1) (<= 8)", probed, stepsUsed)
+								}
+							},
+						}
+					},
+				}}
+			},
+			OnDiagnostic: func(rule.RuleDiagnostic) {},
+		})
+		if probed != numKeys {
+			t.Fatalf("probed %d reads, want %d", probed, numKeys)
+		}
+		if got := lintConstructorPatterns(t, typed, filePath); len(got) != 0 {
+			t.Fatalf("1024-key lookup table reports = %q, want none", got)
+		}
+	})
+
+	t.Run("P2 O(1) object literal binder lookup edge cases preserve exact parity", func(t *testing.T) {
+		filePath := tspath.ResolvePath(rootDir.Dir, "object_binder_edge_cases.ts")
+		code := `export {};
+const dynKey = "a";
+const objComputed = { a: "ok", [dynKey]: "\\1(a)" };
+const objDuplicate = { a: "ok", "a": "\\1(a)" };
+const spreadSrc = { a: "\\1(a)" };
+const objSpread = { a: "ok", ...spreadSrc };
+const objProto: any = { __proto__: { a: "\\1(a)" }, b: "ok" };
+const objNegZero: any = { "0": "ok", [-0]: "\\1(a)" };
+const objPlusOne: any = { "1": "ok", [+1]: "\\1(a)" };
+const objBigInt: any = { "1": "ok", [1n]: "\\1(a)" };
+const objLiteralComputedSafe = { __computed: "ok" };
+const objLiteralComputedBad = { __computed: "\\1(a)" };
+const objMixedAsciiNonAscii = { a: "ok", "😀": "\\1(a)" };
+const objAbsent: any = { a: "ok" };
+const objEmpty: any = {};
+
+RegExp(objComputed.a);
+RegExp(objDuplicate.a);
+RegExp(objSpread.a);
+RegExp(objProto.a);
+RegExp(objNegZero[0]);
+RegExp(objPlusOne[1]);
+RegExp(objBigInt[1]);
+RegExp(objLiteralComputedSafe.__computed);
+RegExp(objLiteralComputedBad.__computed);
+RegExp(objMixedAsciiNonAscii.a);
+RegExp(objMixedAsciiNonAscii["😀"]);
+RegExp(objAbsent.missing);
+RegExp(objEmpty.a);`
+
+		fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{filePath: code})
+		prog, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", hostfs.CreateCompilerHost(rootDir.Dir, fs))
+		if err != nil {
+			t.Fatal(err)
+		}
+		typed := lintprogram.NewFromCompiler(prog)
+
+		// Verify soundness and exact parity between fast path and StaticStringEvaluator.
+		var expectedReports []string
+		safeLiteralComputedRejected := false
+		source := typed.GetSourceFile(filePath).Text()
+		testutil.LintProgram(t, testutil.LintProgramOptions{
+			Program: typed,
+			Files:   []string{filePath},
+			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+				return []rule.ConfiguredRule{{
+					Name:     "binder-edge-parity-probe",
+					Severity: rule.SeverityError,
+					Run: func(ctx rule.RuleContext) rule.RuleListeners {
+						cache := &regExpConstructorCache{}
+						refEval := staticeval.NewStaticStringEvaluatorWithCallEscapes(ctx.TypeChecker, ctx.SourceFile, nil)
+						refEval.GlobalAccess = ctx.Globals.Access
+						return rule.RuleListeners{
+							ast.KindCallExpression: func(node *ast.Node) {
+								call := node.AsCallExpression()
+								if call == nil || call.Arguments == nil || len(call.Arguments.Nodes) == 0 {
+									return
+								}
+								arg := call.Arguments.Nodes[0]
+								callText := source[node.Pos():node.End()]
+								callText = strings.TrimSpace(callText)
+								budget := maxPatternProbeSteps
+								mayEval := mayPatternEvalToBackreference(ctx, arg, cache, 0, &budget)
+								val, ok := refEval.EvalAtRead(arg)
+								hasBackref := ok && mayContainBackreference(val)
+								if hasBackref && !mayEval {
+									t.Errorf("%s: FALSE NEGATIVE! refEval=%q, mayPatternEvalToBackreference=false", callText, val)
+								}
+								if hasBackref {
+									expectedReports = append(expectedReports, callText)
+								}
+								if callText == "RegExp(objLiteralComputedSafe.__computed)" {
+									safeLiteralComputedRejected = !mayEval
+								}
+							},
+						}
+					},
+				}}
+			},
+			OnDiagnostic: func(rule.RuleDiagnostic) {},
+		})
+		if !safeLiteralComputedRejected {
+			t.Fatal("expected literal `__computed` property with safe value to be fast-rejected via O(1) binder lookup")
+		}
+		got := lintConstructorPatterns(t, typed, filePath)
+		if !slices.Equal(got, expectedReports) {
+			t.Fatalf("object binder edge case reports = %q, want %q", got, expectedReports)
+		}
+		// Ensure the key adversarial cases actually produced diagnostics (non-vacuous check).
+		for _, mustReport := range []string{
+			"RegExp(objComputed.a)",
+			"RegExp(objDuplicate.a)",
+			"RegExp(objSpread.a)",
+			"RegExp(objProto.a)",
+			"RegExp(objNegZero[0])",
+			"RegExp(objPlusOne[1])",
+			"RegExp(objLiteralComputedBad.__computed)",
+			`RegExp(objMixedAsciiNonAscii["😀"])`,
+		} {
+			if !slices.Contains(got, mustReport) {
+				t.Fatalf("expected %q to be reported, got %q", mustReport, got)
+			}
+		}
+	})
+
+	t.Run("depth boundary (maxPatternProbeDepth-1) never bypasses step budget", func(t *testing.T) {
+		const wide = 2000
+		var sb strings.Builder
+		sb.WriteString("export {};\nconst line = \"\\n\";\nvoid line;\ndeclare const u: string;\nconst x = \"\";\n")
+		// TemplateExpression at depth 5 via 5-hop const chain (d -> c -> b -> a -> t).
+		sb.WriteString("const t = `${u}")
+		for range wide - 1 {
+			sb.WriteString("${x}")
+		}
+		sb.WriteString("`;\nconst ta = t;\nconst tb = ta;\nconst tc = tb;\nconst td = tc;\n")
+
+		// TaggedTemplateExpression (String.raw) at depth 5 via 5-hop const chain.
+		sb.WriteString("const rt = String.raw`${u}")
+		for range wide - 1 {
+			sb.WriteString("${x}")
+		}
+		sb.WriteString("`;\nconst rta = rt;\nconst rtb = rta;\nconst rtc = rtb;\nconst rtd = rtc;\n")
+
+		// String(...) call at depth 5 via 5-hop const chain.
+		sb.WriteString("const s = String(u")
+		for range wide - 1 {
+			sb.WriteString(", x")
+		}
+		sb.WriteString(");\nconst sa = s;\nconst sb1 = sa;\nconst sc = sb1;\nconst sd = sc;\n")
+
+		sb.WriteString("RegExp(td);\n")
+		sb.WriteString("RegExp(rtd);\n")
+		sb.WriteString("RegExp(sd);\n")
+		// flagsNode with TemplateExpression reaching depth 5 across 10 outer spans.
+		sb.WriteString("RegExp(\"\\\\1(a)\", `")
+		for range 10 {
+			sb.WriteString("${tc}")
+		}
+		sb.WriteString("`);\n")
+
+		filePath := tspath.ResolvePath(rootDir.Dir, "depth_boundary_budget.ts")
+		fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{filePath: sb.String()})
+		prog, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", hostfs.CreateCompilerHost(rootDir.Dir, fs))
+		if err != nil {
+			t.Fatal(err)
+		}
+		typed := lintprogram.NewFromCompiler(prog)
+
+		patternProbes := 0
+		flagsProbes := 0
+		lookupCalls := 0
+		testutil.LintProgram(t, testutil.LintProgramOptions{
+			Program: typed,
+			Files:   []string{filePath},
+			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+				return []rule.ConfiguredRule{{
+					Name:     "depth-boundary-probe",
+					Severity: rule.SeverityError,
+					Run: func(ctx rule.RuleContext) rule.RuleListeners {
+						cache := &regExpConstructorCache{}
+						if !cache.canUseBinderRefs(ctx) {
+							t.Fatal("expected binder refs fast path to be active")
+						}
+						origLookup := cache.nameResolver.Lookup
+						cache.nameResolver.Lookup = func(symbols ast.SymbolTable, name string, meaning ast.SymbolFlags) *ast.Symbol {
+							lookupCalls++
+							return origLookup(symbols, name, meaning)
+						}
+						return rule.RuleListeners{
+							ast.KindCallExpression: func(node *ast.Node) {
+								call := node.AsCallExpression()
+								if call == nil || call.Expression.Kind != ast.KindIdentifier ||
+									call.Expression.AsIdentifier().Text != "RegExp" ||
+									call.Arguments == nil || len(call.Arguments.Nodes) == 0 {
+									return
+								}
+								if len(call.Arguments.Nodes) == 1 {
+									patternProbes++
+									budget := maxPatternProbeSteps
+									if !mayPatternEvalToBackreference(ctx, call.Arguments.Nodes[0], cache, 0, &budget) {
+										t.Fatalf("pattern probe #%d: expected fail-closed true at depth boundary", patternProbes)
+									}
+									if budget < 0 {
+										t.Fatalf("pattern probe #%d: budget dropped below zero (%d)", patternProbes, budget)
+									}
+								} else if len(call.Arguments.Nodes) >= 2 {
+									flagsProbes++
+									budget := maxPatternProbeSteps
+									if !mayNodeEvalToAnyStaticValue(ctx, call.Arguments.Nodes[1], cache, 0, &budget) {
+										t.Fatalf("flags probe #%d: expected fail-closed true at depth boundary", flagsProbes)
+									}
+									if budget < 0 {
+										t.Fatalf("flags probe #%d: budget dropped below zero (%d)", flagsProbes, budget)
+									}
+								}
+							},
+						}
+					},
+				}}
+			},
+			OnDiagnostic: func(rule.RuleDiagnostic) {},
+		})
+		if patternProbes != 3 || flagsProbes != 1 {
+			t.Fatalf("probed %d patterns and %d flags, want 3 and 1", patternProbes, flagsProbes)
+		}
+		// Previously walked all 2000+ spans/args per probe without decrementing budget.
+		if lookupCalls > maxPatternProbeSteps*4 {
+			t.Fatalf("lookupCalls = %d across 4 depth-boundary probes, expected strictly bounded work (<= %d)", lookupCalls, maxPatternProbeSteps*4)
+		}
+		// End-to-end rule must report only the 4th call (`RegExp("\\1(a)", ...)`).
+		got := lintConstructorPatterns(t, typed, filePath)
+		if len(got) != 1 || !strings.HasPrefix(got[0], `RegExp("\\1(a)"`) {
+			t.Fatalf("depth boundary reports = %q, want 1 RegExp diagnostic", got)
+		}
+	})
+
+	t.Run("legacy octal object key with syntax diagnostics bails out safely", func(t *testing.T) {
+		filePath := tspath.ResolvePath(rootDir.Dir, "legacy_octal_key.ts")
+		code := `export {};
+const t: any = { 0400000000000000001: "\\1(a)", "18014398509481984": "ok" };
+RegExp(t["18014398509481984"]);
+RegExp(t["0400000000000000001"]);`
+		fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{filePath: code})
+		prog, err := hostfs.CreateProgramLenient(true, fs, rootDir.Dir, "tsconfig.json", hostfs.CreateCompilerHost(rootDir.Dir, fs))
+		if err != nil {
+			t.Fatal(err)
+		}
+		typed := lintprogram.NewFromCompiler(prog)
+
+		probed := 0
+		testutil.LintProgram(t, testutil.LintProgramOptions{
+			Program: typed,
+			Files:   []string{filePath},
+			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+				return []rule.ConfiguredRule{{
+					Name:     "octal-bailout-probe",
+					Severity: rule.SeverityError,
+					Run: func(ctx rule.RuleContext) rule.RuleListeners {
+						if len(ctx.SourceFile.Diagnostics()) == 0 {
+							t.Fatal("expected syntax diagnostics on legacy octal literal in strict ESM")
+						}
+						cache := &regExpConstructorCache{}
+						return rule.RuleListeners{
+							ast.KindCallExpression: func(node *ast.Node) {
+								call := node.AsCallExpression()
+								if call == nil || call.Arguments == nil || len(call.Arguments.Nodes) == 0 {
+									return
+								}
+								probed++
+								budget := maxPatternProbeSteps
+								if !mayPatternEvalToBackreference(ctx, call.Arguments.Nodes[0], cache, 0, &budget) {
+									t.Fatalf("octal call #%d: expected syntax-error file to bail out (return true)", probed)
+								}
+							},
+						}
+					},
+				}}
+			},
+			OnDiagnostic: func(rule.RuleDiagnostic) {},
+		})
+		if probed != 2 {
+			t.Fatalf("probed %d calls, want 2", probed)
+		}
+	})
 }
 
 func lintConstructorPatterns(t testing.TB, program *lintprogram.Program, file string) []string {
