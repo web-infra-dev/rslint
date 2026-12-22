@@ -117,6 +117,7 @@ func (staticEvaluator *StaticStringEvaluator) builtinMethodName(node *ast.Node, 
 	// the symbol on the same stack as ordinary identifier evaluation.
 	staticEvaluator.resolving[symbol] = true
 	defer delete(staticEvaluator.resolving, symbol)
+	defer staticEvaluator.restoreNodeFile(staticEvaluator.enterNodeFile(initializer))
 	name, ok := staticEvaluator.builtinMethodName(initializer, objectName)
 	if !ok || (!isConst && staticEvaluator.hasWrites(symbol)) {
 		return "", false

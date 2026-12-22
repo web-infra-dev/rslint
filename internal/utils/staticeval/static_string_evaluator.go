@@ -42,6 +42,7 @@ type StaticStringEvaluator struct {
 	referenceFlagsComputed bool
 	probing                bool
 	needsReferenceScan     bool
+	inForeignFile          bool
 	referenceFlags         map[*ast.Symbol]staticReferenceFlags
 	storedReferences       map[*ast.Symbol][]staticReferenceTransfer
 	markedReferences       map[*ast.Node]staticReferenceFlags
@@ -928,6 +929,7 @@ func (staticEvaluator *StaticStringEvaluator) evalIdentifier(node *ast.Node) sta
 	}
 	staticEvaluator.resolving[symbol] = true
 	defer delete(staticEvaluator.resolving, symbol)
+	defer staticEvaluator.restoreNodeFile(staticEvaluator.enterNodeFile(initializer))
 	if staticEvaluator.primitiveConstantsOnly {
 		result := staticEvaluator.evalValue(initializer)
 		if result.ok && IsPrimitiveStaticValue(result.value) {
@@ -1006,6 +1008,10 @@ func (e *StaticStringEvaluator) resolveContainerInitializer(node, point, capture
 	if e == nil || node == nil {
 		return nil, false
 	}
+	nodeSF := ast.GetSourceFileOfNode(node)
+	if nodeSF == nil || (e.sourceFile != nil && nodeSF != e.sourceFile) {
+		return nil, false
+	}
 	if !canCaptureAt(point) {
 		point = nil
 	}
@@ -1025,7 +1031,7 @@ func (e *StaticStringEvaluator) resolveContainerInitializer(node, point, capture
 			break
 		}
 		init, symbol, ok := e.resolveIdentifierInitializer(node)
-		if !ok || seen[symbol] {
+		if !ok || seen[symbol] || ast.GetSourceFileOfNode(init) != nodeSF {
 			return nil, false
 		}
 		seen[symbol] = true
@@ -1036,15 +1042,78 @@ func (e *StaticStringEvaluator) resolveContainerInitializer(node, point, capture
 }
 
 // ResolveIdentifierInitializer resolves an identifier to a stable variable
-// initializer: const bindings, or let/var bindings with no write references in
-// the current source file. It returns false for destructuring, using bindings,
-// ambiguous symbols, or files where let/var writes cannot be checked.
+// initializer in the same source file: const bindings, or let/var bindings
+// with no write references in the current source file. It returns false for
+// cross-file bindings, destructuring, using bindings, ambiguous symbols, or
+// files where let/var writes cannot be checked.
 func (staticEvaluator *StaticStringEvaluator) ResolveIdentifierInitializer(node *ast.Node) (*ast.Node, bool) {
-	if staticEvaluator == nil {
+	if staticEvaluator == nil || node == nil {
+		return nil, false
+	}
+	nodeSF := ast.GetSourceFileOfNode(node)
+	if nodeSF == nil || (staticEvaluator.sourceFile != nil && nodeSF != staticEvaluator.sourceFile) {
 		return nil, false
 	}
 	initializer, _, ok := staticEvaluator.resolveIdentifierInitializer(node)
-	return initializer, ok
+	if !ok || ast.GetSourceFileOfNode(initializer) != nodeSF {
+		return nil, false
+	}
+	return initializer, true
+}
+
+// ResolveInitializerAcrossFiles resolves an identifier to its single
+// non-ambient variable initializer, including declarations in other source
+// files.
+//
+// When sameFile is true, the binding satisfies ResolveIdentifierInitializer's
+// same-file stability contract (const, or let/var with no writes in the
+// current source file) and initializer belongs to the evaluator's source file.
+//
+// When sameFile is false, initializer belongs to a foreign source file whose
+// writes and mutations are not scanned. Callers must only use foreign
+// initializers for conservative fail-closed safety guards and must never pass
+// them to source-file-scoped APIs (such as ctx.Refs, source-file text slicing,
+// or byte-offset comparisons). Wrap any evaluator queries on a foreign
+// initializer or its descendants in InNodeFile.
+func (staticEvaluator *StaticStringEvaluator) ResolveInitializerAcrossFiles(node *ast.Node) (initializer *ast.Node, sameFile bool, ok bool) {
+	if staticEvaluator == nil || node == nil {
+		return nil, false, false
+	}
+	prevForeign := staticEvaluator.enterNodeFile(node)
+	defer staticEvaluator.restoreNodeFile(prevForeign)
+	init, symbol, isConst, resolved := staticEvaluator.resolveIdentifierInitializerUnchecked(node)
+	if !resolved {
+		return nil, false, false
+	}
+	initSF := ast.GetSourceFileOfNode(init)
+	if initSF == nil {
+		return nil, false, false
+	}
+	localSF := staticEvaluator.sourceFile
+	if localSF == nil {
+		localSF = ast.GetSourceFileOfNode(node)
+	}
+	if initSF == localSF {
+		if !isConst && staticEvaluator.hasWrites(symbol) {
+			return nil, false, false
+		}
+		return init, true, true
+	}
+	return init, false, true
+}
+
+// InNodeFile temporarily aligns file-local hook isolation with node's source
+// file while fn executes, restoring the previous state on return. Callers
+// inspecting a foreign AST node returned by ResolveInitializerAcrossFiles must
+// wrap evaluator queries on that node or its descendants in InNodeFile.
+func (staticEvaluator *StaticStringEvaluator) InNodeFile(node *ast.Node, fn func()) {
+	if staticEvaluator == nil {
+		fn()
+		return
+	}
+	prev := staticEvaluator.enterNodeFile(node)
+	defer staticEvaluator.restoreNodeFile(prev)
+	fn()
 }
 
 func (staticEvaluator *StaticStringEvaluator) resolveIdentifierInitializer(node *ast.Node) (*ast.Node, *ast.Symbol, bool) {
@@ -1092,7 +1161,7 @@ func (staticEvaluator *StaticStringEvaluator) resolveIdentifierInitializerUnchec
 	isConst := ast.IsVarConst(declarationList)
 	if staticEvaluator.primitiveConstantsOnly && (!isConst ||
 		isExportedNamespaceVar(declarationNode) ||
-		ast.GetSourceFileOfNode(declarationNode) != ast.GetSourceFileOfNode(expr) ||
+		!sameSourceFile(declarationNode, expr) ||
 		declarationNode.End() > expr.Pos() || isAggregateLiteral(declaration.Initializer)) {
 		return nil, nil, false, false
 	}
@@ -1130,7 +1199,7 @@ func (staticEvaluator *StaticStringEvaluator) isShadowedByMergedContainer(expr, 
 	}
 	if staticEvaluator.typeChecker != nil {
 		if decl != nil {
-			if staticEvaluator.referenceResolver == nil {
+			if staticEvaluator.referenceResolver == nil || staticEvaluator.inForeignFile {
 				// readSymbol already resolved expr via the type checker.
 				return false
 			}
@@ -1812,7 +1881,7 @@ func (staticEvaluator *StaticStringEvaluator) evalMemberAccess(node *ast.Node) s
 // evaluation still checks writes, aliases and calls before using its value.
 func (e *StaticStringEvaluator) probeLiteralMember(receiver *ast.Node, key string) staticEvalResult {
 	init, symbol, _, ok := e.resolveIdentifierInitializerUnchecked(receiver)
-	if !ok || e.resolving[symbol] {
+	if !ok || e.resolving[symbol] || !e.inSameLocalFile(init, receiver) {
 		return staticEvalResult{}
 	}
 	literal := utils.SkipAssertionsAndParens(init)
@@ -2891,22 +2960,25 @@ func (staticEvaluator *StaticStringEvaluator) isBuiltinValue(node *ast.Node, nam
 	}
 	staticEvaluator.resolving[symbol] = true
 	defer delete(staticEvaluator.resolving, symbol)
+	defer staticEvaluator.restoreNodeFile(staticEvaluator.enterNodeFile(initializer))
 	return staticEvaluator.isBuiltinValue(initializer, name) && (isConst || !staticEvaluator.hasWrites(symbol))
 }
 
 func (staticEvaluator *StaticStringEvaluator) isBuiltinIdentifier(node *ast.Node, name string) bool {
 	if !isIdentifierWithText(node, name) || node.Flags&ast.NodeFlagsInWithStatement != 0 ||
-		staticEvaluator.HasBlockFunctionCopy != nil && staticEvaluator.HasBlockFunctionCopy(node, name) ||
+		(!staticEvaluator.inForeignFile && staticEvaluator.HasBlockFunctionCopy != nil && staticEvaluator.HasBlockFunctionCopy(node, name)) ||
 		staticEvaluator.GlobalAccess != nil && !staticEvaluator.GlobalAccess(name).IsDeclared() ||
 		staticEvaluator.isShadowedByMergedContainer(node, nil, nil) {
 		return false
 	}
-	if refs, ok := staticEvaluator.referenceResolver.(interface {
-		IsGlobalNameReference(location *ast.Node, name string, meaning ast.SymbolFlags) bool
-	}); ok {
-		// eslint-utils' static lookup considers type-only bindings too. Reuse
-		// the existing reference index instead of scanning every enclosing scope.
-		return refs.IsGlobalNameReference(node, name, ast.SymbolFlagsAll)
+	if !staticEvaluator.inForeignFile {
+		if refs, ok := staticEvaluator.referenceResolver.(interface {
+			IsGlobalNameReference(location *ast.Node, name string, meaning ast.SymbolFlags) bool
+		}); ok {
+			// eslint-utils' static lookup considers type-only bindings too. Reuse
+			// the existing reference index instead of scanning every enclosing scope.
+			return refs.IsGlobalNameReference(node, name, ast.SymbolFlagsAll)
+		}
 	}
 	return !utils.IsShadowed(node, name)
 }
@@ -2940,9 +3012,69 @@ func (staticEvaluator *StaticStringEvaluator) evaluateEntity(expr *ast.Node, loc
 	return evaluator.Result{Value: result.value}
 }
 
+func sameSourceFile(a, b *ast.Node) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	sfA := ast.GetSourceFileOfNode(a)
+	return sfA != nil && sfA == ast.GetSourceFileOfNode(b)
+}
+
+// inSameLocalFile reports whether node belongs to a non-nil SourceFile matching
+// staticEvaluator.sourceFile (when set) and ref's SourceFile (when ref != nil).
+func (staticEvaluator *StaticStringEvaluator) inSameLocalFile(node, ref *ast.Node) bool {
+	if node == nil {
+		return false
+	}
+	sf := ast.GetSourceFileOfNode(node)
+	if sf == nil {
+		return false
+	}
+	if staticEvaluator.sourceFile != nil && sf != staticEvaluator.sourceFile {
+		return false
+	}
+	return ref == nil || sf == ast.GetSourceFileOfNode(ref)
+}
+
+// enterNodeFile updates inForeignFile when stepping into a resolved
+// identifier initializer, isolating file-local hooks (referenceResolver and
+// HasBlockFunctionCopy) while evaluating foreign AST nodes and restoring them
+// when a cross-file chain returns to staticEvaluator.sourceFile.
+func (staticEvaluator *StaticStringEvaluator) enterNodeFile(node *ast.Node) bool {
+	prev := staticEvaluator.inForeignFile
+	if staticEvaluator.typeChecker == nil || staticEvaluator.sourceFile == nil ||
+		(staticEvaluator.referenceResolver == nil && staticEvaluator.HasBlockFunctionCopy == nil) ||
+		node == nil {
+		return prev
+	}
+	staticEvaluator.inForeignFile = ast.GetSourceFileOfNode(node) != staticEvaluator.sourceFile
+	return prev
+}
+
+func (staticEvaluator *StaticStringEvaluator) restoreNodeFile(prev bool) {
+	staticEvaluator.inForeignFile = prev
+}
+
+func (staticEvaluator *StaticStringEvaluator) isDeclaredInSourceFile(symbol *ast.Symbol) bool {
+	if staticEvaluator.sourceFile == nil || symbol == nil {
+		return false
+	}
+	decls := symbol.Declarations()
+	if len(decls) == 0 {
+		return false
+	}
+	for _, decl := range decls {
+		if ast.GetSourceFileOfNode(decl) != staticEvaluator.sourceFile {
+			return false
+		}
+	}
+	return true
+}
+
 func (staticEvaluator *StaticStringEvaluator) hasWrites(symbol *ast.Symbol) bool {
 	if staticEvaluator.sourceFile == nil ||
-		(staticEvaluator.typeChecker == nil && staticEvaluator.referenceResolver == nil) {
+		(staticEvaluator.typeChecker == nil && staticEvaluator.referenceResolver == nil) ||
+		!staticEvaluator.isDeclaredInSourceFile(symbol) {
 		return true
 	}
 	return staticEvaluator.referenceFlagsFor(symbol)&staticReferenceWrite != 0
@@ -2954,7 +3086,8 @@ func (staticEvaluator *StaticStringEvaluator) hasPropertyMutation(symbol *ast.Sy
 
 func (staticEvaluator *StaticStringEvaluator) hasPropertyMutationAt(symbol *ast.Symbol, point, capture *ast.Node, shallow bool) bool {
 	if staticEvaluator.sourceFile == nil ||
-		(staticEvaluator.typeChecker == nil && staticEvaluator.referenceResolver == nil) {
+		(staticEvaluator.typeChecker == nil && staticEvaluator.referenceResolver == nil) ||
+		!staticEvaluator.isDeclaredInSourceFile(symbol) {
 		return true
 	}
 	if staticEvaluator.referenceFlagsFor(symbol)&staticReferencePropertyMutation == 0 {
@@ -3303,6 +3436,8 @@ func (staticEvaluator *StaticStringEvaluator) markReference(node *ast.Node, flag
 		}
 		staticEvaluator.markedReferences[node] |= flag
 	}
+	prevForeign := staticEvaluator.inForeignFile
+	defer staticEvaluator.restoreNodeFile(prevForeign)
 	for node != nil && ast.IsIdentifier(node) {
 		if flag&staticReferenceNestedMutation != 0 && flag&staticReferenceCallReceiver == 0 {
 			// Destructuring a constructor can reach its prototype without a
@@ -3357,11 +3492,15 @@ func (staticEvaluator *StaticStringEvaluator) markReference(node *ast.Node, flag
 				if transfer.binding && ast.IsDestructuringAssignment(transfer.site) {
 					flags |= staticReferenceNestedMutation
 				}
+				// transfer.value is always an AST node from staticEvaluator.sourceFile.
+				savedForeign := staticEvaluator.inForeignFile
+				staticEvaluator.inForeignFile = false
 				if transfer.copied {
 					staticEvaluator.markCopiedReferences(transfer.value, flags)
 				} else {
 					staticEvaluator.markReference(transfer.value, flags)
 				}
+				staticEvaluator.inForeignFile = savedForeign
 			}
 		}
 		if latestBinding != nil && flag&staticReferenceCallEscape != 0 {
@@ -3371,6 +3510,7 @@ func (staticEvaluator *StaticStringEvaluator) markReference(node *ast.Node, flag
 			return
 		}
 		declaration := symbol.Declarations()[0]
+		staticEvaluator.enterNodeFile(declaration)
 		if declaration.Kind == ast.KindBindingElement {
 			root := utils.EnclosingVariableDeclarationOfBindingElement(declaration)
 			if root == nil {
@@ -3512,7 +3652,7 @@ func (staticEvaluator *StaticStringEvaluator) markReference(node *ast.Node, flag
 // A lexical binding is still a possible write target inside with, but
 // reading the name can produce a property of the with object instead.
 func (staticEvaluator *StaticStringEvaluator) readSymbol(node *ast.Node) *ast.Symbol {
-	if staticEvaluator.HasBlockFunctionCopy != nil && staticEvaluator.HasBlockFunctionCopy(node, node.Text()) {
+	if !staticEvaluator.inForeignFile && staticEvaluator.HasBlockFunctionCopy != nil && staticEvaluator.HasBlockFunctionCopy(node, node.Text()) {
 		return nil
 	}
 	symbol := staticEvaluator.referenceSymbol(node)
@@ -3523,7 +3663,7 @@ func (staticEvaluator *StaticStringEvaluator) readSymbol(node *ast.Node) *ast.Sy
 }
 
 func (staticEvaluator *StaticStringEvaluator) referenceSymbol(node *ast.Node) *ast.Symbol {
-	if staticEvaluator.referenceResolver != nil {
+	if !staticEvaluator.inForeignFile && staticEvaluator.referenceResolver != nil {
 		if symbol := staticEvaluator.referenceResolver.Resolve(node); symbol != nil {
 			return symbol
 		}

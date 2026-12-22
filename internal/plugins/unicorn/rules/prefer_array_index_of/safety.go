@@ -25,29 +25,31 @@ const (
 // initializer was dense, for example after delete or a length assignment.
 func receiverDensity(ctx rule.RuleContext, receiver *ast.Node, getEvaluator func() *staticeval.StaticStringEvaluator) arrayDensity {
 	seen := make(map[*ast.Node]bool)
+	sameFile := true
 	receiver = utils.SkipAssertionsAndParens(receiver)
 	for receiver != nil && ast.IsIdentifier(receiver) {
 		if seen[receiver] {
 			return unknownDensity
 		}
 		seen[receiver] = true
-		initializer, ok := getEvaluator().ResolveIdentifierInitializer(receiver)
+		initializer, local, ok := getEvaluator().ResolveInitializerAcrossFiles(receiver)
 		if !ok {
 			return unknownDensity
 		}
+		sameFile = local
 		receiver = utils.SkipAssertionsAndParens(initializer)
 	}
 	if receiver == nil {
 		return unknownDensity
 	}
-	density := arrayCreationDensity(ctx, receiver, getEvaluator)
+	density := arrayCreationDensity(ctx, receiver, sameFile, getEvaluator)
 	if density == denseArray && len(seen) > 0 {
 		return unknownDensity
 	}
 	return density
 }
 
-func arrayCreationDensity(ctx rule.RuleContext, receiver *ast.Node, getEvaluator func() *staticeval.StaticStringEvaluator) arrayDensity {
+func arrayCreationDensity(ctx rule.RuleContext, receiver *ast.Node, sameFile bool, getEvaluator func() *staticeval.StaticStringEvaluator) arrayDensity {
 	switch receiver.Kind {
 	case ast.KindArrayLiteralExpression:
 		if slices.ContainsFunc(receiver.Elements(), ast.IsOmittedExpression) {
@@ -57,7 +59,14 @@ func arrayCreationDensity(ctx rule.RuleContext, receiver *ast.Node, getEvaluator
 	case ast.KindCallExpression, ast.KindNewExpression:
 		callee := utils.ESTreeRuntimeExpression(receiver.Expression())
 		if callee == nil || !ast.IsIdentifier(callee) || callee.Text() != "Array" ||
-			!ctx.Globals.Access("Array").IsDeclared() || !unicornutil.IsGlobalReference(ctx, callee) {
+			!ctx.Globals.Access("Array").IsDeclared() {
+			return unknownDensity
+		}
+		if sameFile {
+			if !unicornutil.IsGlobalReference(ctx, callee) {
+				return unknownDensity
+			}
+		} else if utils.IsShadowed(callee, "Array") {
 			return unknownDensity
 		}
 		args := receiver.Arguments()
@@ -65,7 +74,16 @@ func arrayCreationDensity(ctx rule.RuleContext, receiver *ast.Node, getEvaluator
 			return unknownDensity
 		}
 		if len(args) == 1 {
-			value, known := getEvaluator().EvalValueIfNoSideEffects(args[0])
+			evaluator := getEvaluator()
+			var value any
+			var known bool
+			if sameFile {
+				value, known = evaluator.EvalValueIfNoSideEffects(args[0])
+			} else {
+				evaluator.InNodeFile(receiver, func() {
+					value, known = evaluator.EvalValueIfNoSideEffects(args[0])
+				})
+			}
 			length, numeric := value.(jsnum.Number)
 			if !known || (numeric && length > 0) {
 				return sparseArray

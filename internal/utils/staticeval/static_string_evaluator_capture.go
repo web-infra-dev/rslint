@@ -121,6 +121,9 @@ func destructuringParts(node *ast.Node) (pattern, source *ast.Node) {
 }
 
 func evaluatedBy(site, point *ast.Node) bool {
+	if !sameSourceFile(site, point) {
+		return true
+	}
 	before := site.End() <= point.End()
 	left, right := site, point
 	if !before {
@@ -151,7 +154,9 @@ func evaluatedBy(site, point *ast.Node) bool {
 // copied into a fresh literal container. Containers retaining object references
 // use ordinary evaluation. Capture views share facts without another file scan.
 func (e *StaticStringEvaluator) capturedInitializer(initializer *ast.Node, symbol *ast.Symbol) staticEvalResult {
-	if e.escapeFacts == nil || e.escapeFacts.collecting || e.capturePoint != nil && initializer.End() > e.capturePoint.Pos() {
+	if e.escapeFacts == nil || e.escapeFacts.collecting ||
+		!e.inSameLocalFile(initializer, e.capturePoint) ||
+		e.capturePoint != nil && initializer.End() > e.capturePoint.Pos() {
 		return staticEvalResult{}
 	}
 	if result, found := e.escapeFacts.captures[symbol]; found {
@@ -190,7 +195,7 @@ func (e *StaticStringEvaluator) capturedInitializer(initializer *ast.Node, symbo
 
 func (e *StaticStringEvaluator) capturedOwnMember(node *ast.Node, key string) staticEvalResult {
 	initializer, symbol, ok := e.resolveIdentifierInitializer(node)
-	if !ok || e.resolving[symbol] || e.hasPropertyMutation(symbol) ||
+	if !ok || e.resolving[symbol] || !e.inSameLocalFile(initializer, e.capturePoint) || e.hasPropertyMutation(symbol) ||
 		e.capturePoint != nil && initializer.End() > e.capturePoint.Pos() {
 		return staticEvalResult{}
 	}

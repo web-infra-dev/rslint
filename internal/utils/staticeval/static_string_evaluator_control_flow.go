@@ -91,6 +91,7 @@ func (safety *staticControlFlowSafety) hasMutableMember(node *ast.Node) bool {
 			return false
 		}
 		return memoizeControlFlow(safety, &safety.mutableMemberSymbols, symbol, symbol, true, func() bool {
+			defer safety.evaluator.restoreNodeFile(safety.evaluator.enterNodeFile(initializer))
 			return safety.hasMutableMember(initializer)
 		})
 	case ast.KindPropertyAccessExpression:
@@ -270,6 +271,7 @@ func (safety *staticControlFlowSafety) safeReferencesAndMembers(node *ast.Node) 
 			return true
 		}
 		return memoizeControlFlow(safety, &safety.safeSymbols, symbol, symbol, false, func() bool {
+			defer safety.evaluator.restoreNodeFile(safety.evaluator.enterNodeFile(initializer))
 			return safety.safeValue(initializer, true)
 		})
 	case ast.KindPropertyAccessExpression, ast.KindElementAccessExpression:

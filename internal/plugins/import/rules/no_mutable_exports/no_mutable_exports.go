@@ -48,8 +48,11 @@ var NoMutableExportsRule = rule.Rule{
 			}
 			// Iterate all declarations to handle declaration merging
 			// (e.g., var Foo + namespace Foo — Declarations[0] may not be the var).
+			// Only inspect bindings declared in the current file; SkipAlias may follow
+			// imports or globals (e.g. `export default Object;` -> lib.es5.d.ts) into
+			// foreign source files, which upstream never reports.
 			for _, decl := range resolved.Declarations() {
-				if ast.IsVariableDeclaration(decl) {
+				if ast.IsVariableDeclaration(decl) && ast.GetSourceFileOfNode(decl) == ctx.SourceFile {
 					declList := decl.Parent
 					if declList != nil && ast.IsVariableDeclarationList(declList) {
 						return declList

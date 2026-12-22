@@ -628,7 +628,8 @@ func readClassEscape(pattern string, i int, flags RegexFlags) (RegexCharElement,
 		return RegexCharElement{}, 0, false
 	}
 	// Identity escape — value is the (possibly multi-byte) character after `\`.
-	r, w := utf8.DecodeRuneInString(pattern[i+1:])
+	// Decode with DecodeStringRune so WTF-8 lone surrogates are preserved.
+	r, w := ecmascript.DecodeStringRune(pattern[i+1:])
 	if w == 0 {
 		return RegexCharElement{}, 0, false
 	}
@@ -651,7 +652,7 @@ func readClassEscape(pattern string, i int, flags RegexFlags) (RegexCharElement,
 // only in string-literal contexts, where the layer-3 parser already does the
 // UTF-16 surrogate split.
 func readRawClassChar(pattern string, i int, flags RegexFlags) (RegexCharElement, int, bool) {
-	r, w := utf8.DecodeRuneInString(pattern[i:])
+	r, w := ecmascript.DecodeStringRune(pattern[i:])
 	if w == 0 {
 		return RegexCharElement{}, 0, false
 	}

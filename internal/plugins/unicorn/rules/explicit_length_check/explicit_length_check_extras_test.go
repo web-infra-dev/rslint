@@ -2,15 +2,19 @@
 package explicit_length_check_test
 
 import (
+	"reflect"
+	"strings"
+	"testing"
+
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/explicit_length_check"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
-	"reflect"
-	"testing"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestExplicitLengthCheckExtras(t *testing.T) {
@@ -89,6 +93,26 @@ func TestExplicitLengthCheckExtras(t *testing.T) {
 		{Code: "const box = {length: -1}; ({a: [box.length]} = {a: [2]}); if (box.length) {}", FileName: "case.js", LanguageOptions: rule.LanguageOptions{SourceType: "module"}},
 		{Code: "const box = {length: -1}; do {box.length = 2;} while (false); if (box.length) {}", FileName: "case.js", LanguageOptions: rule.LanguageOptions{SourceType: "module"}},
 		{Code: "const box = {length: -1}; try {} finally {box.length = 2;} if (box.length) {}", FileName: "case.js", LanguageOptions: rule.LanguageOptions{SourceType: "module"}},
+		// Plain object literals fail closed on getters, dynamic values, and call-mutated keys.
+		{Code: "const box = {get length() { return -1; }}; if (box.length) {}", FileName: "case.js", LanguageOptions: rule.LanguageOptions{SourceType: "module"}},
+		{Code: `const model = { get size() { return -1; } }; const box = { size: model.size }; if (box.size) {}`, FileName: "case.js", LanguageOptions: rule.LanguageOptions{SourceType: "module"}},
+		{Code: `function setKey(c) { c.key = "size"; } const config = { key: "other" }; setKey(config); const box = { size: 2, [config.key]: -1 }; if (box.size) {}`, FileName: "case.js", LanguageOptions: rule.LanguageOptions{SourceType: "module"}},
+		{Code: `const escaped = { size: 2 }; globalThis.ref = escaped; const panel = { ...escaped }; if (panel.size) {}`, FileName: "case.js", LanguageOptions: rule.LanguageOptions{SourceType: "module"}},
+		{Code: `const escaped = { size: 2 }; function leak() { return escaped; } const panel = { ...escaped }; if (panel.size) {}`, FileName: "case.js", LanguageOptions: rule.LanguageOptions{SourceType: "module"}},
+		{Code: `const box = { size: 2, get other() { this.size = -1; return 0; } }; void box.other; if (box.size) {}`, FileName: "case.js", LanguageOptions: rule.LanguageOptions{SourceType: "module"}},
+		{Code: `const box = { get other() { this.size = -1; return 0; }, size: 2 }; void box.other; if (box.size) {}`, FileName: "case.js", LanguageOptions: rule.LanguageOptions{SourceType: "module"}},
+		{Code: `const escaped = { size: 2 }; globalThis.ref = escaped; const mid = { size: escaped.size }; const panel = { size: mid.size }; if (panel.size) {}`, FileName: "case.js", LanguageOptions: rule.LanguageOptions{SourceType: "module"}},
+		{Code: `const escaped = { key: "other" }; globalThis.ref = escaped; const mid = { key: escaped.key }; const panel = { size: 2, [mid.key]: -1 }; if (panel.size) {}`, FileName: "case.js", LanguageOptions: rule.LanguageOptions{SourceType: "module"}},
+		// Call-escaped non-object-literal receivers initialized with non-cardinality values stay skipped.
+		{Code: `const panel = Object.freeze({ size: -1 }); const selected = []; if (panel.size) selected.push(panel);`, FileName: "case.js", LanguageOptions: rule.LanguageOptions{SourceType: "module"}},
+		{Code: `const settings = { panel: { size: -1 } }; const selected = []; if (settings.panel.size) selected.push(settings);`, FileName: "case.js", LanguageOptions: rule.LanguageOptions{SourceType: "module"}},
+		{Code: `const panels = [{ size: -1 }]; const selected = []; if (panels[0].size) selected.push(panels);`, FileName: "case.js", LanguageOptions: rule.LanguageOptions{SourceType: "module"}},
+		{Code: `declare function computeSize(prefix: string): number; const config = { prefix: "item-" }; const box = { size: computeSize(config.prefix) }; if (box.size) {}`, FileName: "case.ts", LanguageOptions: rule.LanguageOptions{SourceType: "module"}},
+		// Disabling built-in globals must also disable their static values.
+		{Code: "const foo = {length: NaN}; if (foo.length) {}", FileName: "case.js", Globals: map[string]any{"NaN": "off"}},
+		{Code: "const foo = {length: Infinity}; if (foo.length) {}", FileName: "case.js", Globals: map[string]any{"Infinity": "off"}},
+		{Code: "const foo = {length: Number.isNaN(NaN) ? 2 : -1}; if (foo.length) {}", FileName: "case.js", Globals: map[string]any{"NaN": "off"}},
+		{Code: "const foo = {length: Number.isFinite(Infinity) ? -1 : 2}; if (foo.length) {}", FileName: "case.js", Globals: map[string]any{"Infinity": "off"}},
 	}, []rule_tester.InvalidTestCase{
 		// Keep the diagnostic without an edit when replacing a wrapper would erase a comment.
 		{Code: "if (items.length /* keep */ !== 0) {}", FileName: "case.js", Output: []string{}, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "non-zero", Message: "Use `.length > 0` when checking length is not zero.", Line: 1, Column: 5, EndLine: 1, EndColumn: 34}}},
@@ -137,9 +161,9 @@ func TestExplicitLengthCheckExtras(t *testing.T) {
 		{Code: "const x = 1 + (Boolean(items.length));", FileName: "case.js", LanguageOptions: rule.LanguageOptions{SourceType: "module"}, Output: []string{"const x = 1 + (items.length > 0);"}, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "non-zero", Message: "Use `.length > 0` when checking length is not zero.", Line: 1, Column: 16, EndLine: 1, EndColumn: 37}}},
 		{Code: "const box = {length: -1, size: 2}; if (box.length) {} if (box.size) {}", FileName: "case.js", LanguageOptions: rule.LanguageOptions{SourceType: "module"}, Output: []string{"const box = {length: -1, size: 2}; if (box.length) {} if (box.size > 0) {}"}, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "non-zero", Message: "Use `.size > 0` when checking size is not zero.", Line: 1, Column: 59, EndLine: 1, EndColumn: 67}}},
 
-		// Disabling built-in globals must also disable their static values.
-		{Code: "const foo = {length: NaN}; if (foo.length) {}", FileName: "case.js", Globals: map[string]any{"NaN": "off"}, Output: []string{"const foo = {length: NaN}; if (foo.length > 0) {}"}, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "non-zero", Message: "Use `.length > 0` when checking length is not zero.", Line: 1, Column: 32, EndLine: 1, EndColumn: 42}}},
-		{Code: "const foo = {length: Infinity}; if (foo.length) {}", FileName: "case.js", Globals: map[string]any{"Infinity": "off"}, Output: []string{"const foo = {length: Infinity}; if (foo.length > 0) {}"}, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "non-zero", Message: "Use `.length > 0` when checking length is not zero.", Line: 1, Column: 37, EndLine: 1, EndColumn: 47}}},
+		// Built-in globals fold to known cardinalities when enabled.
+		{Code: "const foo = {length: Number.isNaN(NaN) ? 2 : -1}; if (foo.length) {}", FileName: "case.js", Output: []string{"const foo = {length: Number.isNaN(NaN) ? 2 : -1}; if (foo.length > 0) {}"}, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "non-zero", Message: "Use `.length > 0` when checking length is not zero.", Line: 1, Column: 55, EndLine: 1, EndColumn: 65}}},
+		{Code: "const foo = {length: Number.isFinite(Infinity) ? -1 : 2}; if (foo.length) {}", FileName: "case.js", Output: []string{"const foo = {length: Number.isFinite(Infinity) ? -1 : 2}; if (foo.length > 0) {}"}, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "non-zero", Message: "Use `.length > 0` when checking length is not zero.", Line: 1, Column: 63, EndLine: 1, EndColumn: 73}}},
 
 		{Code: "if (box.width || box.length) {}", FileName: "case.js", LanguageOptions: rule.LanguageOptions{SourceType: "module"}, Output: []string{"if (box.width || box.length > 0) {}"}, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "non-zero", Message: "Use `.length > 0` when checking length is not zero.", Line: 1, Column: 18, EndLine: 1, EndColumn: 28}}},
 		{Code: "if (box?.width && box.length) {}", FileName: "case.js", LanguageOptions: rule.LanguageOptions{SourceType: "module"}, Output: []string{"if (box?.width && box.length > 0) {}"}, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "non-zero", Message: "Use `.length > 0` when checking length is not zero.", Line: 1, Column: 19, EndLine: 1, EndColumn: 29}}},
@@ -169,7 +193,14 @@ func TestExplicitLengthCheckExtras(t *testing.T) {
 		{Code: "if (/** @type {unknown[]} */ (items).length) {}", FileName: "case.js", LanguageOptions: rule.LanguageOptions{SourceType: "module"}, Output: []string{"if (/** @type {unknown[]} */ (items).length > 0) {}"}, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "non-zero", Message: "Use `.length > 0` when checking length is not zero.", Line: 1, Column: 30, EndLine: 1, EndColumn: 44}}},
 		{Code: "if (Boolean(/** @type {number} */ (items.length))) {}", FileName: "case.js", LanguageOptions: rule.LanguageOptions{SourceType: "module"}, Output: []string{}, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "non-zero", Message: "Use `.length > 0` when checking length is not zero.", Line: 1, Column: 5, EndLine: 1, EndColumn: 50}}},
 		{Tsx: true, Code: "const view = <div>{items.length && <span />}</div>;", FileName: "case.tsx", LanguageOptions: rule.LanguageOptions{SourceType: "module"}, Output: []string{}, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "non-zero", Message: "Use `.length > 0` when checking length is not zero.", Line: 1, Column: 20, EndLine: 1, EndColumn: 32, Suggestions: []rule_tester.InvalidTestCaseSuggestion{{MessageId: "suggestion", Output: "const view = <div>{items.length > 0 && <span />}</div>;"}}}}},
-		{Code: "const box = {get length() { return -1; }}; if (box.length) {}", FileName: "case.js", LanguageOptions: rule.LanguageOptions{SourceType: "module"}, Output: []string{"const box = {get length() { return -1; }}; if (box.length > 0) {}"}, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "non-zero", Message: "Use `.length > 0` when checking length is not zero.", Line: 1, Column: 48, EndLine: 1, EndColumn: 58}}},
+		{Code: `const box = { length: 2, other: unknown }; if (box.length) {}`, FileName: "case.js", LanguageOptions: rule.LanguageOptions{SourceType: "module"}, Output: []string{`const box = { length: 2, other: unknown }; if (box.length > 0) {}`}, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "non-zero", Message: "Use `.length > 0` when checking length is not zero.", Line: 1, Column: 48, EndLine: 1, EndColumn: 58}}},
+		{Code: `const box = { size: -1, ...Object.freeze({ size: 2 }) }; if (box.size) {}`, FileName: "case.js", LanguageOptions: rule.LanguageOptions{SourceType: "module"}, Output: []string{`const box = { size: -1, ...Object.freeze({ size: 2 }) }; if (box.size > 0) {}`}, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "non-zero", Message: "Use `.size > 0` when checking size is not zero.", Line: 1, Column: 62, EndLine: 1, EndColumn: 70}}},
+		{Code: `const config = { mode: "dark" }; if (getItems(config.mode).length) {}`, FileName: "case.js", LanguageOptions: rule.LanguageOptions{SourceType: "module"}, Output: []string{`const config = { mode: "dark" }; if (getItems(config.mode).length > 0) {}`}, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "non-zero", Message: "Use `.length > 0` when checking length is not zero.", Line: 1, Column: 38, EndLine: 1, EndColumn: 66}}},
+		{Code: `const keys = { users: "users" }; if (store[keys.users].length) {}`, FileName: "case.js", LanguageOptions: rule.LanguageOptions{SourceType: "module"}, Output: []string{`const keys = { users: "users" }; if (store[keys.users].length > 0) {}`}, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "non-zero", Message: "Use `.length > 0` when checking length is not zero.", Line: 1, Column: 38, EndLine: 1, EndColumn: 62}}},
+		{Code: `function getItems(x) { return x.items; } const params = { items: [1, 2] }; const config = { params }; if (getItems(config.params).length) {}`, FileName: "case.js", LanguageOptions: rule.LanguageOptions{SourceType: "module"}, Output: []string{`function getItems(x) { return x.items; } const params = { items: [1, 2] }; const config = { params }; if (getItems(config.params).length > 0) {}`}, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "non-zero", Message: "Use `.length > 0` when checking length is not zero.", Line: 1, Column: 107, EndLine: 1, EndColumn: 137}}},
+		{Code: `const panel = Object.freeze({ size: 2 }); const selected = []; if (panel.size) selected.push(panel);`, FileName: "case.js", LanguageOptions: rule.LanguageOptions{SourceType: "module"}, Output: []string{`const panel = Object.freeze({ size: 2 }); const selected = []; if (panel.size > 0) selected.push(panel);`}, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "non-zero", Message: "Use `.size > 0` when checking size is not zero.", Line: 1, Column: 68, EndLine: 1, EndColumn: 78}}},
+		{Code: `const items = [1, 2]; const selected = []; if (items.length) selected.push(items);`, FileName: "case.js", LanguageOptions: rule.LanguageOptions{SourceType: "module"}, Output: []string{`const items = [1, 2]; const selected = []; if (items.length > 0) selected.push(items);`}, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "non-zero", Message: "Use `.length > 0` when checking length is not zero.", Line: 1, Column: 48, EndLine: 1, EndColumn: 60}}},
+		{Code: `const set = new Set([1]); const selected = []; if (set.size) selected.push(set);`, FileName: "case.js", LanguageOptions: rule.LanguageOptions{SourceType: "module"}, Output: []string{`const set = new Set([1]); const selected = []; if (set.size > 0) selected.push(set);`}, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "non-zero", Message: "Use `.size > 0` when checking size is not zero.", Line: 1, Column: 52, EndLine: 1, EndColumn: 60}}},
 	})
 }
 
@@ -259,4 +290,528 @@ func TestExplicitLengthCheckArtifactsFollowDemand(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestExplicitLengthCheckCrossFile(t *testing.T) {
+	root := fixtures.GetRootDir()
+	fileA := tspath.ResolvePath(root.Dir, "cross_len_a.ts")
+	fileB := tspath.ResolvePath(root.Dir, "cross_len_b.ts")
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{
+		fileA: `namespace Game { export interface Map { size: number } }
+namespace Model { export interface Array { length: number } }
+class GoodMap extends Map<string, number> {}
+class BadMap extends Map<string, number> { get size() { return -1; } }
+const state = { length: -1 };
+const mutated = { length: 1 };
+mutated.length = -1;
+const getter = { get length() { return -1; } };
+const foreignPingPong = localObj;
+const defaults = { size: -1 };
+const settings = { panel: { size: -1 }, items: [1, 2], tags: new Set([1]) };
+const foreignPanel = settings.panel;
+const panels = [{ size: -1 }];
+const sizes = [-1];
+let delta = 1;
+let mutNeg = -1;
+let foreignKey = "size";
+let foreignColor = "blue";
+const foreignPalette = { color: "blue" };
+let foreignSize = -1;
+declare function make<T>(): T;
+const game: { map: Game.Map } = { map: { size: -1 } };
+const model: { array: Model.Array } = { array: { length: -1 } };
+const goodMap = new GoodMap();
+const badMap = new BadMap();
+const pickedSet: Pick<Set<number>, "size"> = make();
+const mappedNeg: { [K in keyof Set<number>]: -1 } = make();
+const arrayLike: ArrayLike<number> = make();
+const roSetLike: ReadonlySetLike<number> = make();
+const setOrObj: Set<number> | { size: number } = make();
+const arrWithUserLen: number[] & { length: number } = Object.assign([1], { length: -1 });
+const anyVal: any = make();
+const unknownVal: unknown = make();
+const nullishVal: null | undefined = null;
+const neverVal: never = undefined as never;
+const domItems = document.querySelectorAll("li");
+const domCollection = document.getElementsByTagName("li");
+const strOrArr: string | number[] = Math.random() > 0.5 ? "abc" : [1, 2];
+const roArr: ReadonlyArray<number> = [1, 2];
+const roSet: ReadonlySet<number> = new Set([1]);
+const roMap: ReadonlyMap<string, number> = new Map([["a", 1]]);
+const typedArr = new Int32Array(2);
+const blob = new Blob(["a"]);
+const searchParams = new URLSearchParams("a=1");
+const nullableArr: number[] | null = Math.random() > 0.5 ? [1] : null;
+const arr = [1, 2];
+const str = "abc";
+const set = new Set([1]);
+declare const ext: { length: number };
+declare const ambientNum: number;
+`,
+		fileB: `declare const unknownKey: string;
+declare const unknownParam: Record<string, number>;
+declare function mutate(obj: { size: number }): void;
+const alias = state;
+const localObj = { length: 1 };
+const localWithMutNeg = { length: mutNeg };
+const localPanel = settings.panel;
+const style = { color: "blue" };
+const localNeg = { size: -1 };
+const badLocalWithUnknown = { size: -1, other: unknownKey };
+const mutatedLocal = { size: 2 };
+mutatedLocal.size = -1;
+const escaped = { size: 2 };
+mutate(escaped);
+const escaped2 = { size: 2 };
+(globalThis as any).ref = escaped2;
+const safeLocalOverride = { size: 2 };
+const getterSpreadObj = { get other() { this.size = -1; return 0; }, size: 2 };
+const spreadPanel = { ...settings.panel };
+const trailingStyleSpread = { ...defaults, ...style };
+const trailingLiteralSpread = { size: defaults.size, ...{ color: "blue" } };
+const localNegSpread = { size: 2, ...localNeg };
+const spreadBadLocal = { ...badLocalWithUnknown };
+const condNegSpread = { size: 2, ...(true ? { size: -1 } : {}) };
+const frozenNegSpread = { size: 2, ...Object.freeze({ size: -1 }) };
+const negPlusUnknownSpread = { size: -1, ...unknownParam };
+const escapedSpread = { ...escaped };
+const escapedOverCardSpread = { size: 2, ...escaped };
+const escapedProto = { __proto__: escaped };
+const escapedFreezeSpread = { size: -1, ...Object.freeze(escaped) };
+const escapedCondSpread = { size: -1, ...(true ? escaped : {}) };
+const escapedGlobalSpread = { ...escaped2 };
+const escapedPlusFrozenColor = { ...escaped, ...Object.freeze({ color: "blue" }) };
+const escapedProtoPlusFrozenColor = { __proto__: escaped, ...Object.freeze({ color: "blue" }) };
+const localNegForOverride = { size: -1 };
+const frozenPosOverrides = Object.freeze({ size: 2 });
+const frozenNegOverrides = Object.freeze({ size: -2 });
+const localNegPlusFrozenNeg = { ...localNegForOverride, ...frozenNegOverrides };
+const localNegPlusFrozenPos = { ...localNegForOverride, ...frozenPosOverrides };
+const localNegProtoPlusFrozenPos = { __proto__: { size: -1 }, ...frozenPosOverrides };
+const siblingPalette = { color: "blue" };
+const localDefaultsWithPalette = { size: 2, palette: siblingPalette };
+const panelFromDefaultsSize = { size: localDefaultsWithPalette.size };
+const defaultsWithEscapedSize = { size: escaped.size, other: 1 };
+const panelFromEscapedDefaultsSize = { size: defaultsWithEscapedSize.size };
+const negPalette = { size: -1 };
+const defaultsWithNegPalette = { palette: negPalette };
+const panelFromNestedPaletteSize = { size: defaultsWithNegPalette.palette.size };
+const mutatedKeySource = { size: 2 };
+mutatedKeySource.size = -1;
+const defaultsForKeyLookup = { size: mutatedKeySource.size };
+const sizeKeyName = "size";
+const panelFromMutatedKeyLookup = { size: defaultsForKeyLookup[sizeKeyName] };
+let selectedPanel: any = null;
+const unrelatedKeyObj = { a: 1 };
+const defaultsWithKeySibling = { size: 2, key: unrelatedKeyObj };
+const key = "size";
+const panelFromKeySibling = { size: defaultsWithKeySibling[key] };
+const defaultsForDynKey = { size: mutatedKeySource.size, other: 2 };
+const panelFromDynKey = { size: defaultsForDynKey[unknownKey] };
+const defaultsWithForeignSibling = { size: 2, palette: foreignPalette };
+const panelFromForeignSiblingDot = { size: defaultsWithForeignSibling.size };
+const panelFromForeignSiblingKey = { size: defaultsWithForeignSibling[key] };
+const defaultsNegWithForeignSibling = { size: -1, palette: foreignPalette };
+const panelFromNegWithForeignSibling = { size: defaultsNegWithForeignSibling.size };
+const defaultsWithForeignSize = { size: foreignSize, palette: foreignPalette };
+const panelFromForeignSizeProp = { size: defaultsWithForeignSize.size };
+const defaultsWithForeignSpread = { size: 2, ...defaults };
+const panelFromForeignSpreadProp = { size: defaultsWithForeignSpread.size };
+const defaultsWithForeignComputed = { size: 2, [foreignKey]: -1 };
+const panelFromForeignComputedProp = { size: defaultsWithForeignComputed.size };
+const panelFromForeignKeyIndex = { size: defaultsWithForeignSibling[foreignKey] };
+const twoHopForeignD1 = { size: foreignSize };
+const twoHopForeignD2 = { size: twoHopForeignD1.size };
+const panelTwoHopForeign = { size: twoHopForeignD2.size };
+const twoHopLocalNegD1 = { size: -1, other: unknownKey };
+const twoHopLocalNegD2 = { size: twoHopLocalNegD1.size };
+const panelTwoHopLocalNeg = { size: twoHopLocalNegD2.size };
+const mutatedOverCardSpread = { size: 2, ...mutatedLocal };
+const mutatedOnlySpread = { ...mutatedLocal };
+const foreignPlusMutatedSpread = { ...defaults, ...mutatedLocal };
+const foreignPlusNegInlineSpread = { ...defaults, ...{ size: -1 } };
+const getterMutatedSpread = { ...getterSpreadObj };
+const foreignPlusUnknownKey = { ...defaults, [unknownKey]: 1 };
+const foreignPlusForeignKey = { ...defaults, [foreignKey]: 1 };
+const cardPlusForeignKey = { size: 2, [foreignKey]: -1 };
+const foreignColorSpread = { size: 2, ...{ color: foreignColor } };
+const frozenPosSpread = { size: -1, ...Object.freeze({ size: 2 }) };
+const condPosSpread = { size: -1, ...(true ? { size: 2 } : {}) };
+const localPos = { size: 2 };
+const localPosSpread = { size: -1, ...localPos };
+const localPosWithUnknown = { size: 2, other: unknownKey };
+const localPosUnknownSpread = { size: -1, ...localPosWithUnknown };
+const spreadOverriddenSafeLocal = { ...defaults, ...safeLocalOverride };
+const spreadOverriddenNested = { ...defaults, ...{ ...{ size: 2 } } };
+const spreadOverriddenLiteral = { ...defaults, ...{ size: 2 } };
+const spreadOverriddenDirect = { ...defaults, size: 2 };
+const cyclicA: any = cyclicB;
+const cyclicB: any = cyclicA;
+const cyclicSpreadBox = { size: 2, ...cyclicA };
+const boxProp = { size: defaults.size };
+const boxIndex = { length: sizes[0] };
+const boxUnary = { length: -delta };
+const indirectSize = defaults.size;
+const boxIndirect = { size: indirectSize };
+const boxAmbient = { size: ambientNum };
+let ran = false;
+if (state.length) ran = true;
+if (alias.length) ran = true;
+if (mutated.length) ran = true;
+if (getter.length) ran = true;
+if (foreignPingPong.length) ran = true;
+if (localWithMutNeg.length) ran = true;
+if (({ length: mutNeg }).length) ran = true;
+if (settings.panel.size) ran = true;
+if (foreignPanel.size) ran = true;
+if (localPanel.size) ran = true;
+if (panels[0].size) ran = true;
+if (spreadPanel.size) ran = true;
+if (trailingStyleSpread.size) ran = true;
+if (trailingLiteralSpread.size) ran = true;
+if (localNegSpread.size) ran = true;
+if (spreadBadLocal.size) ran = true;
+if (condNegSpread.size) ran = true;
+if (frozenNegSpread.size) ran = true;
+if (negPlusUnknownSpread.size) ran = true;
+if (escapedSpread.size) ran = true;
+if (escapedOverCardSpread.size) ran = true;
+if (escapedProto.size) ran = true;
+if (escapedFreezeSpread.size) ran = true;
+if (escapedCondSpread.size) ran = true;
+if (escapedGlobalSpread.size) ran = true;
+if (escapedPlusFrozenColor.size) ran = true;
+if (escapedProtoPlusFrozenColor.size) ran = true;
+if (localNegPlusFrozenNeg.size) ran = true;
+if (panelFromEscapedDefaultsSize.size) ran = true;
+if (panelFromNestedPaletteSize.size) ran = true;
+if (panelFromMutatedKeyLookup.size) selectedPanel = { ...panelFromMutatedKeyLookup };
+void selectedPanel;
+if (panelFromDynKey.size) ran = true;
+if (panelFromNegWithForeignSibling.size) ran = true;
+if (panelFromForeignSizeProp.size) ran = true;
+if (panelFromForeignSpreadProp.size) ran = true;
+if (panelFromForeignComputedProp.size) ran = true;
+if (panelFromForeignKeyIndex.size) ran = true;
+if (panelTwoHopForeign.size) ran = true;
+if (panelTwoHopLocalNeg.size) ran = true;
+if (mutatedOverCardSpread.size) ran = true;
+if (mutatedOnlySpread.size) ran = true;
+if (foreignPlusMutatedSpread.size) ran = true;
+if (foreignPlusNegInlineSpread.size) ran = true;
+if (getterMutatedSpread.size) ran = true;
+if (getterSpreadObj.size) ran = true;
+if (foreignPlusUnknownKey.size) ran = true;
+if (foreignPlusForeignKey.size) ran = true;
+if (cardPlusForeignKey.size) ran = true;
+if (game.map.size) ran = true;
+if (model.array.length) ran = true;
+if (badMap.size) ran = true;
+if (pickedSet.size) ran = true;
+if (mappedNeg.size) ran = true;
+if (arrayLike.length) ran = true;
+if (roSetLike.size) ran = true;
+if (setOrObj.size) ran = true;
+if (arrWithUserLen.length) ran = true;
+if (anyVal.length) ran = true;
+if (unknownVal.length) ran = true;
+if (nullishVal.length) ran = true;
+if (neverVal.length) ran = true;
+if (boxProp.size) ran = true;
+if (boxIndex.length) ran = true;
+if (boxUnary.length) ran = true;
+if (boxIndirect.size) ran = true;
+if (foreignColorSpread.size) ran = true;
+if (frozenPosSpread.size) ran = true;
+if (condPosSpread.size) ran = true;
+if (localPosSpread.size) ran = true;
+if (localPosUnknownSpread.size) ran = true;
+if (localNegPlusFrozenPos.size) ran = true;
+if (localNegProtoPlusFrozenPos.size) ran = true;
+if (panelFromDefaultsSize.size) ran = true;
+if (panelFromKeySibling.size) ran = true;
+if (panelFromForeignSiblingDot.size) ran = true;
+if (panelFromForeignSiblingKey.size) ran = true;
+if (spreadOverriddenSafeLocal.size) ran = true;
+if (spreadOverriddenNested.size) ran = true;
+if (spreadOverriddenLiteral.size) ran = true;
+if (spreadOverriddenDirect.size) ran = true;
+if (cyclicSpreadBox.size) ran = true;
+if (boxAmbient.size) ran = true;
+function checkParam(param: number) {
+  const localBox = { size: param };
+  if (localBox.size) ran = true;
+}
+function checkGenerics<T extends NodeListOf<Element>, U extends T, V extends T, W extends { items: T }>(
+  single: T,
+  diamond: U | V,
+  indexed: W["items"],
+) {
+  if ((Math.random() > 0.5 ? domItems : single).length) ran = true;
+  if ((Math.random() > 0.5 ? domItems : diamond).length) ran = true;
+  if ((Math.random() > 0.5 ? domItems : indexed).length) ran = true;
+}
+function checkArgs() {
+  const args: IArguments = arguments;
+  if ((Math.random() > 0.5 ? domItems : args).length) ran = true;
+}
+void [checkParam, checkGenerics, checkArgs];
+if (goodMap.size) ran = true;
+if (domItems.length) ran = true;
+if (domCollection.length) ran = true;
+if (strOrArr.length) ran = true;
+if (roArr.length) ran = true;
+if (roSet.size) ran = true;
+if (roMap.size) ran = true;
+if (typedArr.length) ran = true;
+if (blob.size) ran = true;
+if (searchParams.size) ran = true;
+if (nullableArr.length) ran = true;
+if (settings.items.length) ran = true;
+if (settings.tags.size) ran = true;
+if (arr.length) ran = true;
+if (str.length) ran = true;
+if (set.size) ran = true;
+if (ext.length) ran = true;
+`,
+	})
+	tsProgram, err := hostfs.CreateProgram(true, fs, root.Dir, "tsconfig.json", hostfs.CreateCompilerHost(root.Dir, fs))
+	if err != nil {
+		t.Fatal(err)
+	}
+	prog := lintprogram.NewFromCompiler(tsProgram)
+	sourceB := prog.GetSourceFile(fileB).Text()
+
+	var diagnostics []rule.RuleDiagnostic
+	linter.LintSingleFile(linter.LintSingleFileOptions{
+		Program: prog,
+		File:    fileB,
+		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+			return []rule.ConfiguredRule{{
+				Name:     explicit_length_check.ExplicitLengthCheckRule.Name,
+				Severity: rule.SeverityError,
+				Run: func(ctx rule.RuleContext) rule.RuleListeners {
+					return explicit_length_check.ExplicitLengthCheckRule.Run(ctx, nil)
+				},
+			}}
+		},
+		Consumer: rule.DiagnosticConsumer{
+			Demand: rule.EditDemandAll,
+			Report: func(d rule.RuleDiagnostic) {
+				diagnostics = append(diagnostics, d)
+			},
+		},
+	})
+
+	wantLines := []string{
+		`if (frozenPosSpread.size) ran = true;`,
+		`if (condPosSpread.size) ran = true;`,
+		`if (localNegProtoPlusFrozenPos.size) ran = true;`,
+		`if (spreadOverriddenDirect.size) ran = true;`,
+		`  if ((Math.random() > 0.5 ? domItems : single).length) ran = true;`,
+		`  if ((Math.random() > 0.5 ? domItems : diamond).length) ran = true;`,
+		`  if ((Math.random() > 0.5 ? domItems : indexed).length) ran = true;`,
+		`  if ((Math.random() > 0.5 ? domItems : args).length) ran = true;`,
+		`if (goodMap.size) ran = true;`,
+		`if (domItems.length) ran = true;`,
+		`if (domCollection.length) ran = true;`,
+		`if (strOrArr.length) ran = true;`,
+		`if (roArr.length) ran = true;`,
+		`if (roSet.size) ran = true;`,
+		`if (roMap.size) ran = true;`,
+		`if (typedArr.length) ran = true;`,
+		`if (blob.size) ran = true;`,
+		`if (searchParams.size) ran = true;`,
+		`if (nullableArr.length) ran = true;`,
+		`if (settings.items.length) ran = true;`,
+		`if (settings.tags.size) ran = true;`,
+		`if (arr.length) ran = true;`,
+		`if (str.length) ran = true;`,
+		`if (set.size) ran = true;`,
+		`if (ext.length) ran = true;`,
+	}
+	if len(diagnostics) != len(wantLines) {
+		t.Fatalf("got %d diagnostics, want %d: %+v", len(diagnostics), len(wantLines), diagnostics)
+	}
+	for i, d := range diagnostics {
+		lineStart := strings.LastIndex(sourceB[:d.Range.Pos()], "\n") + 1
+		lineEnd := strings.Index(sourceB[lineStart:], "\n")
+		if lineEnd < 0 {
+			lineEnd = len(sourceB) - lineStart
+		}
+		gotLine := sourceB[lineStart : lineStart+lineEnd]
+		if gotLine != wantLines[i] {
+			t.Fatalf("diagnostic %d on line %q, want %q", i, gotLine, wantLines[i])
+		}
+	}
+
+	t.Run("strictNullChecks false rejects optional default-lib length", func(t *testing.T) {
+		nonStrictConfig := tspath.ResolvePath(root.Dir, "tsconfig.non-strict.json")
+		nonStrictA := tspath.ResolvePath(root.Dir, "non_strict_a.ts")
+		nonStrictB := tspath.ResolvePath(root.Dir, "non_strict_b.ts")
+		nonStrictFS := hostfs.NewOverlayVFS(root.FS, map[string]string{
+			nonStrictConfig: `{"compilerOptions":{"target":"esnext","lib":["esnext","DOM"],"strictNullChecks":false}}`,
+			nonStrictA:      `declare function make<T>(): T; const css: CSSNumericType = make();`,
+			nonStrictB:      `let ran = false; if (css.length) ran = true;`,
+		})
+		nonStrictProg, err := hostfs.CreateProgram(true, nonStrictFS, root.Dir, "tsconfig.non-strict.json", hostfs.CreateCompilerHost(root.Dir, nonStrictFS))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var nonStrictDiags []rule.RuleDiagnostic
+		linter.LintSingleFile(linter.LintSingleFileOptions{
+			Program: lintprogram.NewFromCompiler(nonStrictProg),
+			File:    nonStrictB,
+			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+				return []rule.ConfiguredRule{{
+					Name:     explicit_length_check.ExplicitLengthCheckRule.Name,
+					Severity: rule.SeverityError,
+					Run: func(ctx rule.RuleContext) rule.RuleListeners {
+						return explicit_length_check.ExplicitLengthCheckRule.Run(ctx, nil)
+					},
+				}}
+			},
+			Consumer: rule.DiagnosticConsumer{
+				Demand: rule.EditDemandAll,
+				Report: func(d rule.RuleDiagnostic) {
+					nonStrictDiags = append(nonStrictDiags, d)
+				},
+			},
+		})
+		if len(nonStrictDiags) != 0 {
+			t.Fatalf("got %d diagnostics for optional CSSNumericType.length under strictNullChecks:false, want 0: %+v", len(nonStrictDiags), nonStrictDiags)
+		}
+	})
+
+	t.Run("cross-file __proto__ in allowJs", func(t *testing.T) {
+		jsConfig := tspath.ResolvePath(root.Dir, "tsconfig.allowjs.json")
+		jsA := tspath.ResolvePath(root.Dir, "proto_a.js")
+		jsB := tspath.ResolvePath(root.Dir, "proto_b.js")
+		jsFS := hostfs.NewOverlayVFS(root.FS, map[string]string{
+			jsConfig: `{"compilerOptions":{"target":"esnext","allowJs":true,"checkJs":false}}`,
+			jsA: `const defaults = { size: -1 };
+const palette = { color: "blue" };`,
+			jsB: `const panel = { __proto__: defaults };
+const nestedProto = { __proto__: { __proto__: defaults } };
+const stringProto = { "__proto__": defaults };
+const protoWithUnknownKey = { __proto__: defaults, [unknownKey]: 1 };
+const inlineNegProto = { __proto__: { size: -1, other: unknownVal } };
+const nullProto = { __proto__: null };
+const protoSpreadSource = { __proto__: defaults };
+const computedProtoUndefined = { ['__proto__']: defaults };
+const computedProtoSpread = { ['__proto__']: defaults, ...unknownObj };
+const spreadOfProtoVar = { size: 2, ...protoSpreadSource };
+const protoOwnWins = { __proto__: defaults, size: 2 };
+const protoSpreadWins = { __proto__: defaults, ...{ size: 2 } };
+const ownBeforeProto = { size: 2, __proto__: defaults };
+const nullProtoWithSize = { __proto__: null, size: 2 };
+const nullProtoUndefined = { __proto__: null, other: unknownVal };
+const nullProtoSpread = { __proto__: null, ...unknownObj };
+const numProtoUndefined = { __proto__: 1, other: unknownVal };
+const numProtoSpread = { __proto__: 1, ...unknownObj };
+const strProtoUndefined = { __proto__: "str", other: unknownVal };
+const strProtoSpread = { __proto__: "str", ...unknownObj };
+const spreadProtoBefore = { ...{ __proto__: defaults }, size: 2 };
+const spreadProtoAfter = { size: 2, ...{ __proto__: defaults } };
+const jsDefaults = { size: 2, palette };
+const jsKey = "size";
+const jsPanelDot = { size: jsDefaults.size };
+const jsPanelKey = { size: jsDefaults[jsKey] };
+const jsNegDefaults = { size: -1, palette };
+const jsNegSize = jsNegDefaults.size;
+const jsPanelFromAlias = { size: jsNegSize };
+const jsPosDefaults = { size: 2, palette };
+const jsPanelNegUnary = { size: -jsPosDefaults.size };
+const jsSettings = { panel: { size: -1 }, palette };
+const jsPanelSpreadNeg = { ...jsSettings.panel };
+const jsPanelSpreadOverride = { ...jsSettings.panel, size: 2 };
+const jsPanelSpreadTrailingUnknown = { ...jsSettings.panel, other: unknownVal };
+function getItems(x) { return x.items; }
+const localParams = { items: [1, 2] };
+const configWithForeignSibling = { params: localParams, palette };
+const foreignParams = { items: palette };
+const configWithForeignParams = { params: foreignParams };
+let selected = null;
+let ran = false;
+if (panel.size) ran = true;
+if (nestedProto.size) ran = true;
+if (stringProto.size) ran = true;
+if (protoWithUnknownKey.size) ran = true;
+if (inlineNegProto.size) ran = true;
+if (nullProto.size) ran = true;
+if (computedProtoUndefined.size) ran = true;
+if (nullProtoUndefined.size) ran = true;
+if (numProtoUndefined.size) ran = true;
+if (strProtoUndefined.size) ran = true;
+if (protoSpreadSource.size) ran = true;
+if (jsPanelFromAlias.size) selected = { ...jsPanelFromAlias };
+if (jsPanelNegUnary.size) selected = { ...jsPanelNegUnary };
+if (jsPanelSpreadNeg.size) selected = { ...jsPanelSpreadNeg };
+if (jsPanelSpreadTrailingUnknown.size) selected = { ...jsPanelSpreadTrailingUnknown };
+if (getItems(configWithForeignParams.params).length) ran = true;
+void selected;
+if (computedProtoSpread.size) ran = true;
+if (spreadOfProtoVar.size) ran = true;
+if (protoOwnWins.size) ran = true;
+if (protoSpreadWins.size) ran = true;
+if (ownBeforeProto.size) ran = true;
+if (nullProtoWithSize.size) ran = true;
+if (nullProtoSpread.size) ran = true;
+if (numProtoSpread.size) ran = true;
+if (strProtoSpread.size) ran = true;
+if (spreadProtoBefore.size) ran = true;
+if (spreadProtoAfter.size) ran = true;
+if (jsPanelDot.size) ran = true;
+if (jsPanelKey.size) ran = true;
+if (jsPanelSpreadOverride.size) selected = { ...jsPanelSpreadOverride };
+if (getItems(configWithForeignSibling.params).length) ran = true;
+`,
+		})
+		jsProg, err := hostfs.CreateProgram(true, jsFS, root.Dir, "tsconfig.allowjs.json", hostfs.CreateCompilerHost(root.Dir, jsFS))
+		if err != nil {
+			t.Fatal(err)
+		}
+		progJS := lintprogram.NewFromCompiler(jsProg)
+		sourceJSB := progJS.GetSourceFile(jsB).Text()
+		var jsDiags []rule.RuleDiagnostic
+		linter.LintSingleFile(linter.LintSingleFileOptions{
+			Program: progJS,
+			File:    jsB,
+			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+				return []rule.ConfiguredRule{{
+					Name:     explicit_length_check.ExplicitLengthCheckRule.Name,
+					Severity: rule.SeverityError,
+					Run: func(ctx rule.RuleContext) rule.RuleListeners {
+						return explicit_length_check.ExplicitLengthCheckRule.Run(ctx, nil)
+					},
+				}}
+			},
+			Consumer: rule.DiagnosticConsumer{
+				Demand: rule.EditDemandAll,
+				Report: func(d rule.RuleDiagnostic) {
+					jsDiags = append(jsDiags, d)
+				},
+			},
+		})
+		wantJSLines := []string{
+			`if (protoOwnWins.size) ran = true;`,
+			`if (ownBeforeProto.size) ran = true;`,
+			`if (nullProtoWithSize.size) ran = true;`,
+			`if (spreadProtoBefore.size) ran = true;`,
+		}
+		if len(jsDiags) != len(wantJSLines) {
+			t.Fatalf("got %d diagnostics for cross-file __proto__, want %d: %+v", len(jsDiags), len(wantJSLines), jsDiags)
+		}
+		for i, d := range jsDiags {
+			lineStart := strings.LastIndex(sourceJSB[:d.Range.Pos()], "\n") + 1
+			lineEnd := strings.Index(sourceJSB[lineStart:], "\n")
+			if lineEnd < 0 {
+				lineEnd = len(sourceJSB) - lineStart
+			}
+			gotLine := sourceJSB[lineStart : lineStart+lineEnd]
+			if gotLine != wantJSLines[i] {
+				t.Fatalf("diagnostic %d on line %q, want %q", i, gotLine, wantJSLines[i])
+			}
+		}
+	})
 }

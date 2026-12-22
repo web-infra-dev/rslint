@@ -1,11 +1,18 @@
 package no_mutable_exports_test
 
 import (
+	"strings"
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/plugins/import/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/import/rules/no_mutable_exports"
+	lintprogram "github.com/web-infra-dev/rslint/internal/program"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
+	"github.com/web-infra-dev/rslint/internal/testutil"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestNoMutableExportsRule(t *testing.T) {
@@ -140,6 +147,11 @@ func TestNoMutableExportsRule(t *testing.T) {
 
 			// === String literal export name with const ===
 			{Code: `const x = 1; export { x as "foo-bar" }`},
+
+			// === Ambient globals declared via `declare var` in lib.d.ts ===
+			{Code: `export default Object;`},
+			{Code: `export { Object };`},
+			{Code: `export default Array;`},
 		},
 		[]rule_tester.InvalidTestCase{
 			// === Direct export let/var ===
@@ -449,67 +461,67 @@ func TestNoMutableExportsRule(t *testing.T) {
 			},
 			// switch / while / do-while / label / else / catch / finally
 			{
-				Code: "switch (1) { case 1: var x = 1; break; }\nexport { x }",
+				Code:   "switch (1) { case 1: var x = 1; break; }\nexport { x }",
 				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "noMutableExports"}},
 			},
 			{
-				Code: "while (false) { var x = 1 }\nexport { x }",
+				Code:   "while (false) { var x = 1 }\nexport { x }",
 				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "noMutableExports"}},
 			},
 			{
-				Code: "do { var x = 1 } while (false)\nexport { x }",
+				Code:   "do { var x = 1 } while (false)\nexport { x }",
 				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "noMutableExports"}},
 			},
 			{
-				Code: "label: var x = 1\nexport { x }",
+				Code:   "label: var x = 1\nexport { x }",
 				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "noMutableExports"}},
 			},
 			{
-				Code: "if (false) {} else { var x = 1 }\nexport { x }",
+				Code:   "if (false) {} else { var x = 1 }\nexport { x }",
 				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "noMutableExports"}},
 			},
 			{
-				Code: "try {} catch (e) { var x = 1 }\nexport { x }",
+				Code:   "try {} catch (e) { var x = 1 }\nexport { x }",
 				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "noMutableExports"}},
 			},
 			{
-				Code: "try {} finally { var x = 1 }\nexport { x }",
+				Code:   "try {} finally { var x = 1 }\nexport { x }",
 				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "noMutableExports"}},
 			},
 			// Hoisted var with alias
 			{
-				Code: "if (true) { var x = 1 }\nexport { x as y }",
+				Code:   "if (true) { var x = 1 }\nexport { x as y }",
 				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "noMutableExports"}},
 			},
 			// Hoisted var with default export
 			{
-				Code: "switch (1) { default: var x = 1 }\nexport default x",
+				Code:   "switch (1) { default: var x = 1 }\nexport default x",
 				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "noMutableExports"}},
 			},
 
 			// === Declaration merging: mutable binding ===
 			{
-				Code: "var Foo = 1\nnamespace Foo {}\nexport { Foo }",
+				Code:   "var Foo = 1\nnamespace Foo {}\nexport { Foo }",
 				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "noMutableExports"}},
 			},
 			{
-				Code: "let Foo: any\ninterface Foo {}\nexport { Foo }",
+				Code:   "let Foo: any\ninterface Foo {}\nexport { Foo }",
 				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "noMutableExports"}},
 			},
 
 			// === declare var/let (ambient but mutable binding) ===
 			{
-				Code: "declare var x: number\nexport { x }",
+				Code:   "declare var x: number\nexport { x }",
 				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "noMutableExports"}},
 			},
 			{
-				Code: "declare let x: number\nexport { x }",
+				Code:   "declare let x: number\nexport { x }",
 				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "noMutableExports"}},
 			},
 
 			// === var redeclaration ===
 			{
-				Code: "var x = 1\nvar x = 2\nexport { x }",
+				Code:   "var x = 1\nvar x = 2\nexport { x }",
 				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "noMutableExports"}},
 			},
 
@@ -526,6 +538,64 @@ func TestNoMutableExportsRule(t *testing.T) {
 					{MessageId: "noMutableExports", Line: 1, Column: 1},
 				},
 			},
+			// Local mutable binding shadowing a global builtin must still report
+			{
+				Code: "var Object = 1\nexport default Object",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "noMutableExports", Line: 1, Column: 1},
+				},
+			},
 		},
 	)
+}
+
+func TestNoMutableExportsCrossFile(t *testing.T) {
+	rootDir := fixtures.GetRootDir()
+	exporterPath := tspath.ResolvePath(rootDir.Dir, "mutable_exporter.ts")
+	scriptPath := tspath.ResolvePath(rootDir.Dir, "mutable_script_global.ts")
+	consumerPath := tspath.ResolvePath(rootDir.Dir, "mutable_consumer.ts")
+	padding := strings.Repeat("// padding comment so foreign offsets exceed consumer length\n", 8)
+	fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{
+		exporterPath: padding + "export let exportedLet = 1;\nexport var exportedVar = 2;\n",
+		scriptPath:   padding + "var scriptGlobal = 1;\n",
+		consumerPath: `import { exportedLet, exportedVar } from "./mutable_exporter";
+export { exportedLet, exportedVar };
+export default exportedLet;
+export { Object };
+export { scriptGlobal };
+`,
+	})
+	program, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", hostfs.CreateCompilerHost(rootDir.Dir, fs))
+	if err != nil {
+		t.Fatal(err)
+	}
+	typed := lintprogram.NewFromCompiler(program)
+
+	lintFile := func(filePath string) []rule.RuleDiagnostic {
+		var diags []rule.RuleDiagnostic
+		testutil.LintProgram(t, testutil.LintProgramOptions{
+			Program: typed,
+			Files:   []string{filePath},
+			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+				return []rule.ConfiguredRule{{
+					Name:     no_mutable_exports.NoMutableExportsRule.Name,
+					Severity: rule.SeverityError,
+					Run: func(ctx rule.RuleContext) rule.RuleListeners {
+						return no_mutable_exports.NoMutableExportsRule.Run(ctx, nil)
+					},
+				}}
+			},
+			OnDiagnostic: func(d rule.RuleDiagnostic) {
+				diags = append(diags, d)
+			},
+		})
+		return diags
+	}
+
+	if got := lintFile(consumerPath); len(got) != 0 {
+		t.Fatalf("re-exporting imported/global/script bindings reported %d diagnostics, want 0: %+v", len(got), got)
+	}
+	if got := lintFile(exporterPath); len(got) != 2 {
+		t.Fatalf("exporter reported %d diagnostics, want 2: %+v", len(got), got)
+	}
 }

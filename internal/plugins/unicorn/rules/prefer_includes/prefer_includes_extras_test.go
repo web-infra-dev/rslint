@@ -749,3 +749,127 @@ func assertEditDemand(t *testing.T, prog *program.Program, file string, wantCoun
 		}
 	}
 }
+
+func TestPreferIncludesCrossFileNaN(t *testing.T) {
+	root := fixtures.GetRootDir()
+	fileA := tspath.ResolvePath(root.Dir, "cross_nan_a.ts")
+	fileB := tspath.ResolvePath(root.Dir, "cross_nan_b.ts")
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{
+		fileA: `let needle = NaN;
+const data = [NaN];
+let safe = "ok";
+`,
+		fileB: `[NaN].indexOf(needle) !== -1;
+[NaN].indexOf(data[0]) !== -1;
+[NaN].some(x => x === needle);
+[NaN].some(x => x === data[0]);
+["ok"].indexOf(safe) !== -1;
+`,
+	})
+	tsProgram, err := hostfs.CreateProgram(true, fs, root.Dir, "tsconfig.json", hostfs.CreateCompilerHost(root.Dir, fs))
+	if err != nil {
+		t.Fatal(err)
+	}
+	prog := program.NewFromCompiler(tsProgram)
+	sourceB := prog.GetSourceFile(fileB).Text()
+
+	var diagnostics []rule.RuleDiagnostic
+	linter.LintSingleFile(linter.LintSingleFileOptions{
+		Program: prog,
+		File:    fileB,
+		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+			return []rule.ConfiguredRule{{
+				Name:     prefer_includes.PreferIncludesRule.Name,
+				Severity: rule.SeverityError,
+				Run:      func(ctx rule.RuleContext) rule.RuleListeners { return prefer_includes.PreferIncludesRule.Run(ctx, nil) },
+			}}
+		},
+		Consumer: rule.DiagnosticConsumer{
+			Demand: rule.EditDemandAll,
+			Report: func(d rule.RuleDiagnostic) {
+				diagnostics = append(diagnostics, d)
+			},
+		},
+	})
+
+	// Only `["ok"].indexOf(safe) !== -1;` should be reported; cross-file
+	// `let needle = NaN` and `const data = [NaN]` must stay withheld so autofix
+	// does not flip `false` to `true` at runtime.
+	if len(diagnostics) != 1 {
+		t.Fatalf("got %d diagnostics, want 1: %+v", len(diagnostics), diagnostics)
+	}
+	lineStart := strings.LastIndex(sourceB[:diagnostics[0].Range.Pos()], "\n") + 1
+	lineEnd := strings.Index(sourceB[lineStart:], "\n")
+	if lineEnd < 0 {
+		lineEnd = len(sourceB) - lineStart
+	}
+	gotLine := sourceB[lineStart : lineStart+lineEnd]
+	if gotLine != `["ok"].indexOf(safe) !== -1;` {
+		t.Fatalf("unexpected diagnostic on line %q, want %q", gotLine, `["ok"].indexOf(safe) !== -1;`)
+	}
+}
+
+func TestPreferIncludesCrossFileSparseArray(t *testing.T) {
+	root := fixtures.GetRootDir()
+	fileA := tspath.ResolvePath(root.Dir, "cross_sparse_a.ts")
+	fileB := tspath.ResolvePath(root.Dir, "cross_sparse_b.ts")
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{
+		fileA: `const sparse = [, 1];
+const sparseCtor = new Array(2);
+const dense = [1, 2];
+declare const ext: (number | undefined)[];
+`,
+		fileB: `sparse.indexOf(undefined) !== -1;
+sparse.some(x => x === undefined);
+sparseCtor.indexOf(undefined) !== -1;
+sparse.indexOf(1) !== -1;
+dense.indexOf(undefined) !== -1;
+ext.indexOf(undefined) !== -1;
+`,
+	})
+	tsProgram, err := hostfs.CreateProgram(true, fs, root.Dir, "tsconfig.json", hostfs.CreateCompilerHost(root.Dir, fs))
+	if err != nil {
+		t.Fatal(err)
+	}
+	prog := program.NewFromCompiler(tsProgram)
+	sourceB := prog.GetSourceFile(fileB).Text()
+
+	var diagnostics []rule.RuleDiagnostic
+	linter.LintSingleFile(linter.LintSingleFileOptions{
+		Program: prog,
+		File:    fileB,
+		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+			return []rule.ConfiguredRule{{
+				Name:     prefer_includes.PreferIncludesRule.Name,
+				Severity: rule.SeverityError,
+				Run:      func(ctx rule.RuleContext) rule.RuleListeners { return prefer_includes.PreferIncludesRule.Run(ctx, nil) },
+			}}
+		},
+		Consumer: rule.DiagnosticConsumer{
+			Demand: rule.EditDemandAll,
+			Report: func(d rule.RuleDiagnostic) {
+				diagnostics = append(diagnostics, d)
+			},
+		},
+	})
+
+	wantLines := []string{
+		`sparse.indexOf(1) !== -1;`,
+		`dense.indexOf(undefined) !== -1;`,
+		`ext.indexOf(undefined) !== -1;`,
+	}
+	if len(diagnostics) != len(wantLines) {
+		t.Fatalf("got %d diagnostics, want %d: %+v", len(diagnostics), len(wantLines), diagnostics)
+	}
+	for i, d := range diagnostics {
+		lineStart := strings.LastIndex(sourceB[:d.Range.Pos()], "\n") + 1
+		lineEnd := strings.Index(sourceB[lineStart:], "\n")
+		if lineEnd < 0 {
+			lineEnd = len(sourceB) - lineStart
+		}
+		gotLine := sourceB[lineStart : lineStart+lineEnd]
+		if gotLine != wantLines[i] {
+			t.Fatalf("diagnostic %d on line %q, want %q", i, gotLine, wantLines[i])
+		}
+	}
+}

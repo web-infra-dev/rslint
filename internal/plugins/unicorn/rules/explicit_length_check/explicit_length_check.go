@@ -6,10 +6,13 @@ import (
 	"math"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/checker"
 	"github.com/microsoft/TypeScript/tsc/shim/jsnum"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/unicornutil"
+	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/scope"
 	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
@@ -27,7 +30,15 @@ var ExplicitLengthCheckRule = rule.Rule{
 			}
 		}
 		var evaluator *staticeval.StaticStringEvaluator
+		var initialEvaluator *staticeval.StaticStringEvaluator
 		var unsafeObjects map[*ast.Node]bool
+		evalInitial := func() *staticeval.StaticStringEvaluator {
+			if initialEvaluator == nil {
+				initialEvaluator = staticeval.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
+				initialEvaluator.GlobalAccess = ctx.Globals.Access
+			}
+			return initialEvaluator
+		}
 		return rule.RuleListeners{
 			ast.KindPropertyAccessExpression: func(length *ast.Node) {
 				if !isLengthOrSize(length) || utils.ESTreeRuntimeExpression(length.Expression()).Kind == ast.KindThisKeyword {
@@ -63,11 +74,11 @@ var ExplicitLengthCheckRule = rule.Rule{
 					return
 				}
 				if evaluator == nil {
-					evaluator = staticeval.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
+					evaluator = staticeval.NewStaticStringEvaluatorWithCallEscapes(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
 					evaluator.GlobalAccess = ctx.Globals.Access
 					unsafeObjects = make(map[*ast.Node]bool)
 				}
-				if shouldSkipLengthCheck(ctx, evaluator, unsafeObjects, length) {
+				if shouldSkipLengthCheck(ctx, evaluator, evalInitial, unsafeObjects, length) {
 					return
 				}
 				property := length.Name().Text()
@@ -119,79 +130,440 @@ var ExplicitLengthCheckRule = rule.Rule{
 	},
 }
 
-func shouldSkipLengthCheck(ctx rule.RuleContext, evaluator *staticeval.StaticStringEvaluator, unsafeObjects map[*ast.Node]bool, member *ast.Node) bool {
-	object := utils.SkipAssertionsAndParens(member.Expression())
+func shouldSkipLengthCheck(
+	ctx rule.RuleContext,
+	evaluator *staticeval.StaticStringEvaluator,
+	evalInitial func() *staticeval.StaticStringEvaluator,
+	unsafeObjects map[*ast.Node]bool,
+	member *ast.Node,
+) bool {
+	receiver := utils.SkipAssertionsAndParens(member.Expression())
+	object := receiver
 	if ast.IsIdentifier(object) {
-		initializer, known := evaluator.ResolveIdentifierInitializer(object)
+		initializer, local, known := evaluator.ResolveInitializerAcrossFiles(object)
 		if !known {
 			return false
 		}
-		if utils.SkipAssertionsAndParens(initializer).Kind != ast.KindObjectLiteralExpression || ctx.Refs == nil {
-			value, known := evaluator.EvalValue(member)
-			return known && !isCardinality(value)
-		}
-		if skip, checked := unsafeObjects[initializer]; checked {
-			if skip {
+		unwrapped := utils.SkipAssertionsAndParens(initializer)
+		if local && unwrapped != nil && unwrapped.Kind == ast.KindObjectLiteralExpression && ctx.Refs != nil {
+			if isLocalObjectUnsafe(ctx, unsafeObjects, object, initializer) {
 				return true
 			}
+			object = unwrapped
 		} else {
-			// A local object can use these names for non-collection properties.
-			// Check once whether references could change or expose it; do not
-			// reconstruct values after writes or calls.
-			unsafeObjects[initializer] = true
-			for _, reference := range ctx.Refs.References(ctx.Refs.ResolveInFile(object)) {
-				if !utils.IsReadReference(reference) {
-					continue
+			// Follow alias chains across files without touching ctx.Refs on
+			// foreign nodes. Once an object literal is reachable through an
+			// alias or foreign binding, its writes and escapes cannot be ruled
+			// out, so fail closed.
+			crossedForeign := !local
+			object = unwrapped
+			var seen map[*ast.Node]bool
+			for object != nil && ast.IsIdentifier(object) {
+				if seen[object] {
+					break
 				}
-				access := ast.FindAncestor(reference.Parent, func(parent *ast.Node) bool {
-					return !ast.IsOuterExpression(parent, ast.OEKAll)
-				})
-				if access != nil && (access.Kind == ast.KindTypeOfExpression || access.Kind == ast.KindVoidExpression ||
-					access.Kind == ast.KindExpressionStatement || unicornutil.IsBooleanExpression(ctx, reference) ||
-					unicornutil.IsControlFlowTest(reference)) {
-					continue
+				if seen == nil {
+					seen = make(map[*ast.Node]bool, 4)
 				}
-				if access == nil || !ast.IsAccessExpression(access) || utils.SkipAssertionsAndParens(access.Expression()) != reference {
-					return true
+				seen[object] = true
+				next, nextLocal, ok := evaluator.ResolveInitializerAcrossFiles(object)
+				if !ok {
+					break
 				}
-				parent := ast.FindAncestor(access.Parent, func(parent *ast.Node) bool {
-					return !ast.IsOuterExpression(parent, ast.OEKAll)
-				})
-				if utils.IsWriteReference(access) || utils.IsCallee(access) || ast.IsTaggedTemplateTag(access, false, true) ||
-					(parent != nil && (parent.Kind == ast.KindDeleteExpression || ast.IsAccessExpression(parent))) {
-					return true
-				}
+				crossedForeign = crossedForeign || !nextLocal
+				object = utils.SkipAssertionsAndParens(next)
 			}
-			unsafeObjects[initializer] = false
+			if object != nil && object.Kind == ast.KindObjectLiteralExpression {
+				return true
+			}
+			if value, known := evaluator.EvalValue(member); known {
+				return !isCardinality(value)
+			}
+			if value, known := evalInitial().EvalValue(member); known && !isCardinality(value) {
+				return true
+			}
+			return (crossedForeign || exprReferencesForeignInitializer(evaluator, object)) &&
+				!isKnownCollectionForProperty(ctx, receiver, member.Name().Text())
 		}
-		object = utils.SkipAssertionsAndParens(initializer)
 	}
-	if ast.IsObjectLiteralExpression(object) && object.AsObjectLiteralExpression().Properties != nil {
-		// Only the final matching property determines this value. Unknown sibling
-		// values must not hide a known non-collection length or size.
-		properties := object.AsObjectLiteralExpression().Properties.Nodes
-		for i := len(properties) - 1; i >= 0; i-- {
-			property := properties[i]
-			name, known := evaluator.EvalPropertyName(property.Name())
-			if !known {
-				break // A spread or unknown key may override the selected property.
-			}
-			if name != member.Name().Text() {
-				continue
-			}
-			if _, value, ok := unicornutil.ObjectDataProperty(property); ok {
-				if value, known := evaluator.EvalValue(value); known {
-					return !isCardinality(value)
-				}
-			}
-			break
+	if ast.IsObjectLiteralExpression(object) {
+		return shouldSkipObjectLiteral(ctx, evaluator, unsafeObjects, object, member)
+	}
+	if value, known := evaluator.EvalValue(member); known {
+		return !isCardinality(value)
+	}
+	if value, known := evalInitial().EvalValue(member); known && !isCardinality(value) {
+		return true
+	}
+	return exprReferencesForeignInitializer(evaluator, receiver) &&
+		!isKnownCollectionForProperty(ctx, receiver, member.Name().Text())
+}
+
+func isLocalObjectUnsafe(ctx rule.RuleContext, unsafeObjects map[*ast.Node]bool, object, initializer *ast.Node) bool {
+	if skip, checked := unsafeObjects[initializer]; checked {
+		return skip
+	}
+	// A local object can use these names for non-collection properties.
+	// Check once whether references could change or expose it; do not
+	// reconstruct values after writes or calls.
+	unsafeObjects[initializer] = true
+	sym := ctx.Refs.ResolveInFile(object)
+	if sym == nil {
+		return true
+	}
+	for _, reference := range ctx.Refs.References(sym) {
+		if !utils.IsReadReference(reference) {
+			continue
 		}
+		access := ast.FindAncestor(reference.Parent, func(parent *ast.Node) bool {
+			return !ast.IsOuterExpression(parent, ast.OEKAll)
+		})
+		if access != nil && (access.Kind == ast.KindTypeOfExpression || access.Kind == ast.KindVoidExpression ||
+			access.Kind == ast.KindExpressionStatement || unicornutil.IsBooleanExpression(ctx, reference) ||
+			unicornutil.IsControlFlowTest(reference)) {
+			continue
+		}
+		if access == nil || !ast.IsAccessExpression(access) || utils.SkipAssertionsAndParens(access.Expression()) != reference {
+			return true
+		}
+		parent := ast.FindAncestor(access.Parent, func(parent *ast.Node) bool {
+			return !ast.IsOuterExpression(parent, ast.OEKAll)
+		})
+		if utils.IsWriteReference(access) || utils.IsCallee(access) || ast.IsTaggedTemplateTag(access, false, true) ||
+			(parent != nil && (parent.Kind == ast.KindDeleteExpression || ast.IsAccessExpression(parent))) {
+			return true
+		}
+	}
+	unsafeObjects[initializer] = false
+	return false
+}
+
+// shouldSkipObjectLiteral applies a fail-closed whitelist to plain object
+// literals: it reports only when the selected property is statically proven to
+// be a non-negative integer cardinality without reading any escaped local
+// object. Getters, methods, unresolved spreads, prototypes, and dynamic values
+// on plain object literals are left unchanged.
+func shouldSkipObjectLiteral(
+	ctx rule.RuleContext,
+	evaluator *staticeval.StaticStringEvaluator,
+	unsafeObjects map[*ast.Node]bool,
+	object *ast.Node,
+	member *ast.Node,
+) bool {
+	if object.AsObjectLiteralExpression().Properties == nil {
+		return true
+	}
+	targetName := member.Name().Text()
+	properties := object.AsObjectLiteralExpression().Properties.Nodes
+	for _, property := range properties {
+		if property.Kind == ast.KindGetAccessor {
+			return true
+		}
+	}
+	for i := len(properties) - 1; i >= 0; i-- {
+		property := properties[i]
+		if property.Kind == ast.KindSpreadAssignment {
+			// A trailing spread can shadow earlier properties. Allow EvalValue
+			// only when no expression in the literal references an escaped
+			// local object (handles e.g. `{ size: -1, ...Object.freeze({ size: 2 }) }`
+			// while failing closed on non-call escapes like `globalThis.ref = escaped`).
+			if objectLiteralHasUnsafeLocalObject(ctx, evaluator, unsafeObjects, properties) {
+				return true
+			}
+			value, known := evaluator.EvalValue(member)
+			return !known || !isCardinality(value)
+		}
+		if property.Kind == ast.KindPropertyAssignment && ast.IsProtoSetter(property.Name()) {
+			continue
+		}
+		if property.Name() != nil && exprHasUnsafeLocalObject(ctx, evaluator, unsafeObjects, property.Name()) {
+			return true
+		}
+		name, known := evaluator.EvalPropertyName(property.Name())
+		if !known {
+			return true
+		}
+		if name != targetName {
+			continue
+		}
+		if _, value, ok := unicornutil.ObjectDataProperty(property); ok {
+			if exprHasUnsafeLocalObject(ctx, evaluator, unsafeObjects, value) {
+				return true
+			}
+			if evaluated, known := evaluator.EvalValue(value); known {
+				return !isCardinality(evaluated)
+			}
+		}
+		return true
+	}
+	// No own matching property found (e.g. `{ __proto__: ... }` or `{ other: unknown }`).
+	if objectLiteralHasUnsafeLocalObject(ctx, evaluator, unsafeObjects, properties) {
+		return true
 	}
 	value, known := evaluator.EvalValue(member)
-	if !known {
+	return !known || !isCardinality(value)
+}
+
+func objectLiteralHasUnsafeLocalObject(
+	ctx rule.RuleContext,
+	evaluator *staticeval.StaticStringEvaluator,
+	unsafeObjects map[*ast.Node]bool,
+	properties []*ast.Node,
+) bool {
+	for _, property := range properties {
+		if exprHasUnsafeLocalObject(ctx, evaluator, unsafeObjects, property) {
+			return true
+		}
+	}
+	return false
+}
+
+// exprHasUnsafeLocalObject reports whether expr directly references a local
+// object-literal binding (or local alias chain) that fails isLocalObjectUnsafe,
+// guarding against non-call escapes (e.g. `globalThis.ref = escaped` or
+// `return escaped`) that call-escape analysis does not track.
+func exprHasUnsafeLocalObject(
+	ctx rule.RuleContext,
+	evaluator *staticeval.StaticStringEvaluator,
+	unsafeObjects map[*ast.Node]bool,
+	expr *ast.Node,
+) bool {
+	if expr == nil || ctx.Refs == nil {
 		return false
 	}
-	return !isCardinality(value)
+	var seen map[*ast.Node]bool
+	var visit func(*ast.Node) bool
+	visit = func(node *ast.Node) bool {
+		if node == nil || ast.IsTypeNode(node) {
+			return false
+		}
+		switch node.Kind {
+		case ast.KindFunctionExpression, ast.KindArrowFunction, ast.KindClassExpression, ast.KindTypeQuery:
+			return false
+		}
+		if ast.IsIdentifier(node) {
+			if !scope.IsReferenceIdentifier(node) {
+				return false
+			}
+			cur := node
+			for cur != nil && ast.IsIdentifier(cur) {
+				if seen[cur] {
+					return false
+				}
+				if seen == nil {
+					seen = make(map[*ast.Node]bool, 4)
+				}
+				seen[cur] = true
+				next, local, ok := evaluator.ResolveInitializerAcrossFiles(cur)
+				if !ok || !local {
+					return false
+				}
+				unwrapped := utils.SkipAssertionsAndParens(next)
+				if unwrapped != nil && unwrapped.Kind == ast.KindObjectLiteralExpression {
+					return isLocalObjectUnsafe(ctx, unsafeObjects, cur, next) || visit(unwrapped)
+				}
+				cur = unwrapped
+			}
+			if cur != nil && cur != node {
+				return visit(cur)
+			}
+			return false
+		}
+		return node.ForEachChild(visit)
+	}
+	return visit(expr)
+}
+
+func isDefaultLibCollectionOwner(owner *ast.Symbol) bool {
+	if owner == nil {
+		return false
+	}
+	if owner.Flags()&ast.SymbolFlagsValue != 0 {
+		return true
+	}
+	switch owner.Name() {
+	case "ReadonlyArray", "ReadonlyMap", "ReadonlySet", "HTMLCollectionBase", "IArguments":
+		return true
+	}
+	return false
+}
+
+// isKnownCollectionForProperty reports whether receiver's TypeScript type
+// proves that property ("length" or "size") comes strictly from a non-optional,
+// numeric default-library runtime collection declaration (covering built-in
+// arrays, tuples, strings, typed arrays, Map, Set, DOM collections such as
+// NodeList/HTMLCollection, subclasses inheriting those properties, and unions
+// thereof) while rejecting user-defined interfaces/classes (Game.Map,
+// Model.Array), overridden getters, structural/WebIDL dictionary interfaces
+// without runtime constructors (ArrayLike, ReadonlySetLike, CSSNumericType),
+// mapped/anonymous types (Pick<Set<number>, "size">), and any/unknown.
+func isKnownCollectionForProperty(ctx rule.RuleContext, receiver *ast.Node, property string) bool {
+	prog := lintprogram.FromContext(&ctx)
+	if ctx.TypeChecker == nil || prog == nil || receiver == nil {
+		return false
+	}
+	t := ctx.TypeChecker.GetTypeAtLocation(receiver)
+	if t == nil {
+		return false
+	}
+	count := 0
+	ok := true
+	var seen map[*checker.Type]bool
+	var check func(*checker.Type)
+	check = func(cur *checker.Type) {
+		if !ok || cur == nil {
+			ok = false
+			return
+		}
+		if utils.IsTypeFlagSet(cur, checker.TypeFlagsNull|checker.TypeFlagsUndefined) {
+			return
+		}
+		if utils.IsTypeFlagSet(cur, checker.TypeFlagsAny|checker.TypeFlagsUnknown|checker.TypeFlagsNever) || utils.IsIntrinsicErrorType(cur) {
+			ok = false
+			return
+		}
+		if utils.IsUnionType(cur) {
+			for _, part := range utils.UnionTypeParts(cur) {
+				check(part)
+				if !ok {
+					return
+				}
+			}
+			return
+		}
+		if property == "length" && (utils.IsTypeFlagSet(cur, checker.TypeFlagsStringLike) || checker.IsTupleType(cur)) {
+			count++
+			return
+		}
+		if constraint := checker.Checker_getBaseConstraintOfType(ctx.TypeChecker, cur); constraint != nil && constraint != cur {
+			if seen[cur] {
+				ok = false
+				return
+			}
+			if seen == nil {
+				seen = make(map[*checker.Type]bool, 4)
+			}
+			seen[cur] = true
+			defer delete(seen, cur)
+			check(constraint)
+			return
+		}
+		if utils.IsTypeParameter(cur) {
+			ok = false
+			return
+		}
+		count++
+		if checker.Type_objectFlags(cur)&(checker.ObjectFlagsMapped|checker.ObjectFlagsAnonymous) != 0 {
+			ok = false
+			return
+		}
+		propSym := ctx.TypeChecker.GetPropertyOfType(cur, property)
+		if propSym == nil || len(propSym.Declarations()) == 0 ||
+			propSym.Flags()&ast.SymbolFlagsOptional != 0 ||
+			propSym.CheckFlags()&ast.CheckFlagsMapped != 0 {
+			ok = false
+			return
+		}
+		for _, decl := range propSym.Declarations() {
+			sf := ast.GetSourceFileOfNode(decl)
+			if sf == nil || !prog.IsSourceFileDefaultLibrary(sf) {
+				ok = false
+				return
+			}
+			var owner *ast.Symbol
+			if decl.Parent != nil {
+				owner = decl.Parent.Symbol()
+			}
+			if owner == nil {
+				owner = propSym.Parent()
+			}
+			if !isDefaultLibCollectionOwner(owner) {
+				ok = false
+				return
+			}
+		}
+		if !isStrictlyNumericType(ctx.TypeChecker.GetTypeOfPropertyOfType(cur, property)) {
+			ok = false
+			return
+		}
+	}
+	check(t)
+	return ok && count > 0
+}
+
+func isStrictlyNumericType(t *checker.Type) bool {
+	if t == nil {
+		return false
+	}
+	parts := utils.UnionTypeParts(t)
+	if len(parts) == 0 {
+		return false
+	}
+	for _, part := range parts {
+		if !utils.IsTypeFlagSet(part, checker.TypeFlagsNumberLike) {
+			return false
+		}
+		if utils.IsTypeFlagSet(part, checker.TypeFlagsNumberLiteral) {
+			literal := part.AsLiteralType()
+			if literal == nil || !isCardinality(literal.Value()) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// exprReferencesForeignInitializer reports whether evaluating value depends on
+// a non-ambient variable declared in another source file (directly or through
+// local aliases). When EvalValue cannot fold a non-collection expression
+// across files, failing closed prevents unsafe autofixes.
+func exprReferencesForeignInitializer(evaluator *staticeval.StaticStringEvaluator, value *ast.Node) bool {
+	if value == nil {
+		return false
+	}
+	var seen map[*ast.Node]bool
+	var visit func(node *ast.Node) bool
+	visit = func(node *ast.Node) bool {
+		if node == nil || ast.IsTypeNode(node) {
+			return false
+		}
+		// Do not descend into deferred bodies or type-only nodes that do not
+		// execute while computing the property value.
+		switch node.Kind {
+		case ast.KindFunctionExpression, ast.KindArrowFunction, ast.KindClassExpression,
+			ast.KindTypeQuery:
+			return false
+		}
+		if ast.IsIdentifier(node) {
+			if !scope.IsReferenceIdentifier(node) {
+				return false
+			}
+			cur := node
+			for cur != nil && ast.IsIdentifier(cur) {
+				if seen[cur] {
+					return false
+				}
+				if seen == nil {
+					seen = make(map[*ast.Node]bool, 4)
+				}
+				seen[cur] = true
+				next, local, ok := evaluator.ResolveInitializerAcrossFiles(cur)
+				if !ok {
+					return false
+				}
+				if !local {
+					return true
+				}
+				cur = utils.SkipAssertionsAndParens(next)
+			}
+			if cur != nil && cur != node {
+				return visit(cur)
+			}
+			return false
+		}
+		return node.ForEachChild(visit)
+	}
+	return visit(value)
 }
 
 func isCardinality(value any) bool {

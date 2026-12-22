@@ -9,6 +9,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
 	"github.com/web-infra-dev/rslint/internal/plugins/react/reactutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
 //go:embed jsx_max_depth.schema.json
@@ -294,14 +295,45 @@ func resolveLatestWrite(ident *ast.Node, tc *checker.Checker) *ast.Node {
 		if n == nil {
 			return
 		}
-		// At a function-like boundary other than the scope itself, descend
-		// only when the inner function doesn't shadow `name` (parameter or
-		// local declaration). Shadowing means writes inside refer to a
-		// different binding and must not bleed into our resolution.
+		// At a function-like boundary other than the scope itself, check
+		// parameter shadowing separately from body shadowing: in JavaScript,
+		// default parameter initializers execute in the parameter scope before
+		// body `var`/`let`/`const` bindings take effect, so an inner body `var`
+		// must not hide an assignment inside a parameter default initializer.
 		if n != scope && isFunctionLikeContainer(n) {
-			if functionLikeShadowsName(n, name) {
+			for _, decorator := range n.Decorators() {
+				visit(decorator)
+			}
+			switch n.Kind {
+			case ast.KindMethodDeclaration, ast.KindGetAccessor, ast.KindSetAccessor:
+				if nameNode := n.Name(); nameNode != nil && nameNode.Kind == ast.KindComputedPropertyName {
+					visit(nameNode)
+				}
+			case ast.KindFunctionExpression:
+				if fnName := n.AsFunctionExpression().Name(); fnName != nil &&
+					fnName.Kind == ast.KindIdentifier && fnName.AsIdentifier().Text == name {
+					return
+				}
+			}
+			if functionParamsShadowName(n, name) {
+				for _, p := range functionParameters(n) {
+					for _, decorator := range p.Decorators() {
+						visit(decorator)
+					}
+				}
 				return
 			}
+			for _, p := range functionParameters(n) {
+				visit(p)
+			}
+			if !functionBodyShadowsName(n, name) {
+				if n.Kind == ast.KindArrowFunction {
+					visit(n.AsArrowFunction().Body)
+				} else {
+					visit(functionBody(n))
+				}
+			}
+			return
 		}
 		// Block-level shadowing: `let` / `const` introduce fresh bindings
 		// scoped to the enclosing Block (or CaseBlock). When an inner block
@@ -367,52 +399,65 @@ func resolveLatestWrite(ident *ast.Node, tc *checker.Checker) *ast.Node {
 	return latest
 }
 
-// resolveDeclarationOf returns the declaration node that defines the
-// binding referenced by `ident`. Tries the TypeChecker first (the only
-// path that resolves cross-module imports correctly) and falls back to a
-// local scan over enclosing scopes. Recognizes three declaration kinds:
+func resolveBindingFromDecl(d *ast.Node, name string) *ast.Node {
+	switch d.Kind {
+	case ast.KindVariableDeclaration:
+		// tsgo's TypeChecker returns the outer VariableDeclaration
+		// even for destructured bindings (`const { x } = obj` →
+		// ValueDeclaration is the whole `const`). Drill into the
+		// binding pattern when the declaration's name doesn't
+		// match `name` directly.
+		return matchVarDeclBinding(d, name)
+	case ast.KindParameter:
+		if pn := d.AsParameterDeclaration().Name(); pn != nil {
+			if pn.Kind == ast.KindIdentifier && pn.AsIdentifier().Text == name {
+				return d
+			}
+			// Destructured parameter: drill in.
+			return findBindingElementByName(pn, name)
+		}
+	case ast.KindBindingElement:
+		return d
+	}
+	return nil
+}
+
+// resolveDeclarationOf returns the same-file declaration node that defines the
+// binding referenced by `ident`. Tries the TypeChecker first (so imports,
+// globals, and cross-file script bindings are recognized cleanly) and falls
+// back to a local scan over enclosing scopes. Recognizes three declaration
+// kinds:
 //
 //   - VariableDeclaration (`var/let/const name = …`)
 //   - Parameter (`function f(name = …)`)
 //   - BindingElement (destructured: `function f({ name = … })` or
 //     `const { name } = …`)
 //
-// Returns nil when the binding can't be resolved or the declaration kind
-// isn't one of those three (e.g. function declaration, class declaration,
-// import specifier).
+// Returns nil when the binding can't be resolved, lives in another source file
+// (matching upstream eslint-plugin-react's single-file scope lookup), or the
+// declaration kind isn't one of those three (e.g. function declaration, class
+// declaration, import specifier).
 func resolveDeclarationOf(ident *ast.Node, name string, tc *checker.Checker) *ast.Node {
 	if tc != nil {
 		if sym := tc.GetSymbolAtLocation(ident); sym != nil {
-			d := sym.ValueDeclaration()
-			if d == nil && len(sym.Declarations()) > 0 {
-				d = sym.Declarations()[0]
-			}
-			if d != nil {
-				switch d.Kind {
-				case ast.KindVariableDeclaration:
-					// tsgo's TypeChecker returns the outer VariableDeclaration
-					// even for destructured bindings (`const { x } = obj` →
-					// ValueDeclaration is the whole `const`). Drill into the
-					// binding pattern when the declaration's name doesn't
-					// match `name` directly.
-					if found := matchVarDeclBinding(d, name); found != nil {
-						return found
-					}
-				case ast.KindParameter:
-					if pn := d.AsParameterDeclaration().Name(); pn != nil &&
-						pn.Kind == ast.KindIdentifier &&
-						pn.AsIdentifier().Text == name {
-						return d
-					}
-					// Destructured parameter: drill in.
-					if pn := d.AsParameterDeclaration().Name(); pn != nil {
-						if be := findBindingElementByName(pn, name); be != nil {
-							return be
-						}
-					}
-				case ast.KindBindingElement:
-					return d
+			sourceFile := ast.GetSourceFileOfNode(ident)
+			if d := sym.ValueDeclaration(); d != nil && ast.GetSourceFileOfNode(d) == sourceFile {
+				if found := resolveBindingFromDecl(d, name); found != nil {
+					return found
 				}
+			}
+			hasSameFileDecl := false
+			for _, decl := range sym.Declarations() {
+				if decl == nil || ast.GetSourceFileOfNode(decl) != sourceFile {
+					continue
+				}
+				hasSameFileDecl = true
+				if found := resolveBindingFromDecl(decl, name); found != nil {
+					return found
+				}
+			}
+			if !hasSameFileDecl && len(sym.Declarations()) > 0 {
+				return nil
 			}
 		}
 	}
@@ -679,21 +724,36 @@ func matchVarDeclBinding(vd *ast.Node, name string) *ast.Node {
 }
 
 // enclosingScopeContainer returns the AST node that owns `node`'s binding's
-// lexical scope. Walks up the parent chain looking for the nearest
-// scope-introducing kind:
+// scope. Walks up the parent chain looking for the appropriate scope container:
 //
-//   - For a VariableDeclaration declared in a for-loop initializer
+//   - For a hoisted `var` VariableDeclaration (`NodeFlagsBlockScoped == 0`),
+//     the binding is hoisted to the enclosing variable scope (function body,
+//     class static block, module block, or source file), not inner blocks or
+//     `for` statements.
+//   - For a block-scoped VariableDeclaration declared in a for-loop initializer
 //     (`for (let x = …; …; …)`, `for (let x of …)`, `for (let x in …)`),
 //     the loop statement itself is the scope — `let` / `const` introduced
-//     in for-init are scoped to the entire ForStatement (init + condition
-//   - incrementor + body), not the enclosing Block. Returning the outer
-//     Block would let us see same-name writes that don't refer to this
-//     binding and miss reassignments in the loop body.
+//     in for-init are scoped to the entire ForStatement (init, condition,
+//     incrementor, and body), not the enclosing Block.
 //   - Otherwise, the nearest enclosing Block / SourceFile / ModuleBlock /
 //     CaseBlock.
 func enclosingScopeContainer(node *ast.Node) *ast.Node {
 	if node != nil && node.Parent != nil &&
 		node.Parent.Kind == ast.KindVariableDeclarationList {
+		if node.Parent.Flags&ast.NodeFlagsBlockScoped == 0 {
+			for cur := node.Parent.Parent; cur != nil; cur = cur.Parent {
+				if cur.Kind == ast.KindSourceFile || cur.Kind == ast.KindModuleBlock {
+					return cur
+				}
+				if isFunctionLikeContainer(cur) {
+					if body := functionBody(cur); body != nil {
+						return body
+					}
+					return cur
+				}
+			}
+			return nil
+		}
 		if gp := node.Parent.Parent; gp != nil {
 			switch gp.Kind {
 			case ast.KindForStatement, ast.KindForInStatement, ast.KindForOfStatement:
@@ -848,22 +908,25 @@ func blockShadowsName(block *ast.Node, name string) bool {
 	return found
 }
 
-// functionLikeShadowsName reports whether `funcLike` introduces a binding
-// named `name` that would shadow an outer binding. Checks parameters and
-// top-level `var/let/const` declarations in the function body — covers the
-// cases where descending into the body would attribute writes to the wrong
-// binding.
-func functionLikeShadowsName(funcLike *ast.Node, name string) bool {
+// functionParamsShadowName reports whether any parameter of `funcLike` binds
+// `name`. In JavaScript, parameter names occupy the parameter scope (covering
+// both default parameter initializers and the function body).
+func functionParamsShadowName(funcLike *ast.Node, name string) bool {
 	for _, p := range functionParameters(funcLike) {
 		if parameterBindsName(p, name) {
 			return true
 		}
 	}
-	body := functionBody(funcLike)
-	if body != nil && findVarDeclByName(body, name) != nil {
-		return true
-	}
 	return false
+}
+
+// functionBodyShadowsName reports whether `funcLike`'s body declares a
+// top-level `var/let/const` or block-nested hoisted `var` binding named `name`
+// that shadows an outer binding inside the body (without shadowing default
+// parameter initializers).
+func functionBodyShadowsName(funcLike *ast.Node, name string) bool {
+	body := functionBody(funcLike)
+	return body != nil && (findVarDeclByName(body, name) != nil || utils.HasHoistedVarDeclaration(body, name))
 }
 
 func functionParameters(funcLike *ast.Node) []*ast.Node {

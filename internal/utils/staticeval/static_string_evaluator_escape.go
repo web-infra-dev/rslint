@@ -355,7 +355,11 @@ func (staticEvaluator *StaticStringEvaluator) recordStoredReferences(target, val
 			latest := staticEvaluator.latestBindingAt(symbol, site)
 			for _, transfer := range staticEvaluator.storedReferences[symbol] {
 				if transfer.binding && transferAvailableAt(transfer, site) && (latest == nil || transfer.site.End() >= latest.End()) {
+					// transfer.value is always an AST node from staticEvaluator.sourceFile.
+					savedForeign := staticEvaluator.inForeignFile
+					staticEvaluator.inForeignFile = false
 					visit(transfer.value, nested || ast.IsDestructuringAssignment(transfer.site))
+					staticEvaluator.inForeignFile = savedForeign
 				}
 			}
 			if latest != nil {
@@ -363,6 +367,8 @@ func (staticEvaluator *StaticStringEvaluator) recordStoredReferences(target, val
 			}
 			if len(symbol.Declarations()) == 1 {
 				declaration := symbol.Declarations()[0]
+				prevForeign := staticEvaluator.enterNodeFile(declaration)
+				defer staticEvaluator.restoreNodeFile(prevForeign)
 				switch declaration.Kind {
 				case ast.KindVariableDeclaration:
 					visit(declaration.AsVariableDeclaration().Initializer, nested)

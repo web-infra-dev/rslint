@@ -1660,20 +1660,19 @@ func splitOnBreakerBeforeOptimization(chars []regexChar) [][]*regexChar {
 }
 
 func appendDetectorMatchesBeforeOptimization(matches []foundMatch, chars, unfiltered []*regexChar, flags regexputil.RegexFlags) []foundMatch {
-	if !flags.UV() {
-		for i := 1; i < len(chars); i++ {
-			previous, current := chars[i-1], chars[i]
-			if previous != nil && current != nil &&
-				isSurrogatePair(previous.value, current.value) &&
-				!previous.isUBrace && !current.isUBrace {
-				matches = append(matches, foundMatch{
-					kind:     "surrogatePairWithoutUFlag",
-					srcStart: previous.srcStart,
-					srcEnd:   current.srcEnd,
-				})
-			}
+	for i := 1; i < len(chars); i++ {
+		previous, current := chars[i-1], chars[i]
+		if previous != nil && current != nil &&
+			isSurrogatePair(previous.value, current.value) &&
+			!previous.isUBrace && !current.isUBrace {
+			matches = append(matches, foundMatch{
+				kind:     "surrogatePairWithoutUFlag",
+				srcStart: previous.srcStart,
+				srcEnd:   current.srcEnd,
+			})
 		}
-	} else {
+	}
+	if flags.UV() {
 		for i := 1; i < len(chars); i++ {
 			previous, current := chars[i-1], chars[i]
 			if previous != nil && current != nil &&
