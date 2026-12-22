@@ -18,7 +18,8 @@ const (
 	// TypeNullish is retained when AllowNullishInMixedUnion ignores nullish
 	// branches of a mixed union.
 	TypeNullish
-	// Internal states used when walking authored annotations.
+	// Internal states used when walking authored annotations or logical operands.
+	typeFalsy
 	typeAny
 	typeCyclic
 )
@@ -53,6 +54,7 @@ type TypeClassifierOptions struct {
 	HeritageSymbolFlags          ast.SymbolFlags
 	NonTargetSymbolLessTypeFlags checker.TypeFlags
 	AllowNullishInMixedUnion     bool
+	allowFalsyInMixedUnion       bool
 	TreatMixedUnionAsTarget      bool
 	TreatMixedUnionAsNonTarget   bool
 	PreferKnownAnnotationNames   bool
@@ -74,6 +76,9 @@ func ClassifyType(ctx rule.RuleContext, t *checker.Type, options TypeClassifierO
 			return TypeNullish
 		}
 		return TypeNonTarget
+	}
+	if options.allowFalsyInMixedUnion && isAlwaysFalsyCheckerType(t) {
+		return typeFalsy
 	}
 
 	if utils.IsTypeParameter(t) {
@@ -130,13 +135,25 @@ func ClassifyType(ctx rule.RuleContext, t *checker.Type, options TypeClassifierO
 
 func classifyUnion(ctx rule.RuleContext, parts []*checker.Type, options TypeClassifierOptions) TypeClass {
 	classes := make([]TypeClass, 0, len(parts))
+	hadNullish := false
+	hadFalsy := false
 	for _, part := range parts {
 		if options.AllowNullishInMixedUnion &&
 			utils.IsTypeFlagSet(part, checker.TypeFlagsNull|checker.TypeFlagsUndefined) {
+			hadNullish = true
+			continue
+		}
+		if options.allowFalsyInMixedUnion && isAlwaysFalsyCheckerType(part) {
+			hadFalsy = true
 			continue
 		}
 		class := ClassifyType(ctx, part, options)
 		if options.AllowNullishInMixedUnion && class == TypeNullish {
+			hadNullish = true
+			continue
+		}
+		if options.allowFalsyInMixedUnion && class == typeFalsy {
+			hadFalsy = true
 			continue
 		}
 		if options.TreatMixedUnionAsTarget && class == TypeTarget {
@@ -145,7 +162,10 @@ func classifyUnion(ctx rule.RuleContext, parts []*checker.Type, options TypeClas
 		classes = append(classes, class)
 	}
 	if len(classes) == 0 {
-		if options.AllowNullishInMixedUnion {
+		if hadFalsy {
+			return typeFalsy
+		}
+		if hadNullish {
 			return TypeNullish
 		}
 		return TypeNonTarget
@@ -177,7 +197,7 @@ func classifyIntersection(ctx rule.RuleContext, parts []*checker.Type, options T
 		if class == TypeTarget {
 			return TypeTarget
 		}
-		allNonTarget = allNonTarget && (class == TypeNonTarget || class == TypeNullish)
+		allNonTarget = allNonTarget && (class == TypeNonTarget || class == TypeNullish || class == typeFalsy)
 	}
 	if allNonTarget {
 		return TypeNonTarget
@@ -224,4 +244,22 @@ func TypeSymbolName(t *checker.Type) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+func isAlwaysFalsyCheckerType(t *checker.Type) bool {
+	flags := checker.Type_flags(t)
+	if flags&checker.TypeFlagsBooleanLiteral != 0 {
+		return utils.IsFalseLiteralType(t)
+	}
+	if flags&checker.TypeFlagsStringLiteral != 0 {
+		s, ok := t.AsLiteralType().Value().(string)
+		return ok && s == ""
+	}
+	if flags&checker.TypeFlagsNumberLiteral != 0 {
+		return utils.IsNumberLiteralZeroOrNaN(t.AsLiteralType().Value())
+	}
+	if flags&checker.TypeFlagsBigIntLiteral != 0 {
+		return checker.ValueToString(t.AsLiteralType().Value()) == "0n"
+	}
+	return false
 }

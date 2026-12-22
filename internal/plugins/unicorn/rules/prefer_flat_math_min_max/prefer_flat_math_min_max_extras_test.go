@@ -34,6 +34,9 @@ func TestPreferFlatMathMinMaxExtras(t *testing.T) {
 			{Code: "Math.max(Math.max(void sideEffect()), state = -1);", Output: []string{}, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "prefer-flat-math-min-max", Message: "Prefer a flat `Math.max()` call instead of nested calls."}}},
 			// Converting a symbol throws before later arguments are evaluated.
 			{Code: "Math.max(Math.max(Symbol.iterator), sideEffect());", Output: []string{}, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "prefer-flat-math-min-max", Message: "Prefer a flat `Math.max()` call instead of nested calls."}}},
+			// Unshadowed `undefined` is a static primitive whose numeric coercion cannot invoke user code.
+			{Code: "Math.max(Math.max(undefined, 1), 2);", Output: []string{"Math.max(undefined, 1, 2);"}, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "prefer-flat-math-min-max", Message: "Prefer a flat `Math.max()` call instead of nested calls."}}},
+			{Code: "function f(undefined) { return Math.max(Math.max(undefined, 1), 2); }", Output: []string{}, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "prefer-flat-math-min-max", Message: "Prefer a flat `Math.max()` call instead of nested calls."}}},
 		},
 	)
 }

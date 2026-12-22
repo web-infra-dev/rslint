@@ -231,6 +231,54 @@ func TestNoUnnecessaryArraySpliceCountReviewRegressions(t *testing.T) {
 			Code:     "let a = [0,1,2], b = [0]; a.splice((a = b, 1), a.length);",
 			FileName: "review.js",
 		},
+		{
+			Code:     "array.splice(void foo(), array.length);",
+			FileName: "review.js",
+		},
+		{
+			Code:     "array.splice(typeof foo(), array.length);",
+			FileName: "review.js",
+		},
+		{
+			Code:     "let a = [1, 2, 3]; const x = { valueOf() { a = [9]; return 0; } }; a.splice(void +x, a.length);",
+			FileName: "review.js",
+		},
+		{
+			Code:     "let a = [1, 2, 3]; const x = { valueOf() { a = [9]; return 0; } }; a.splice(typeof +x, a.length);",
+			FileName: "review.js",
+		},
+		{
+			Code:     "let a = [1, 2, 3]; const x = { valueOf() { a = [9]; return 0; } }; a.splice(+x, a.length);",
+			FileName: "review.js",
+		},
+		{
+			Code:     "with ({ Number: { POSITIVE_INFINITY: 1 } }) { [1, 2, 3].splice(0, Number.POSITIVE_INFINITY); }",
+			FileName: "review.js",
+		},
+		{
+			Code:     "const a = [1, 2, 3]; a.splice(start(), Number.POSITIVE_INFINITY); function start() { globalThis.Number = { POSITIVE_INFINITY: 1 }; return 0; }",
+			FileName: "review.js",
+		},
+		{
+			Code:     "const a = [1, 2, 3]; mutate(); a.splice(0, Number.POSITIVE_INFINITY); function mutate() { globalThis.Number = { POSITIVE_INFINITY: 1 }; }",
+			FileName: "review.js",
+		},
+		{
+			Code:     "const a = [1, 2, 3]; mutate(); a.splice(0, Number.POSITIVE_INFINITY); function mutate() { Number = { POSITIVE_INFINITY: 1 }; }",
+			FileName: "review.js",
+		},
+		{
+			Code:     "const a = [1, 2, 3]; class C { x = a.splice(0, Number.POSITIVE_INFINITY); } globalThis.Number = { POSITIVE_INFINITY: 1 }; const result = new C().x;",
+			FileName: "review.js",
+		},
+		{
+			Code:     "const a = [1, 2, 3]; class C { x = a.splice(0, Number.POSITIVE_INFINITY); } Number = { POSITIVE_INFINITY: 1 }; const result = new C().x;",
+			FileName: "review.js",
+		},
+		{
+			Code:     "class View { [Symbol.asyncDispose]() {} splice(start, count) { return []; } } async function run() { await using view = new View(); return view.splice(1, view.length); }",
+			FileName: "review.js",
+		},
 	}, []rule_tester.InvalidTestCase{
 		{
 			Code:     "const globalThis = {Number: {POSITIVE_INFINITY: 1}}; const array = [0,1,2]; array.splice(1, Number.POSITIVE_INFINITY);",
@@ -244,6 +292,54 @@ func TestNoUnnecessaryArraySpliceCountReviewRegressions(t *testing.T) {
 			Code:     "const array = [0,1,2]; array.splice(1, Number.POSITIVE_INFINITY); globalThis.Number = {POSITIVE_INFINITY: 1};",
 			FileName: "review.js",
 			Output:   []string{"const array = [0,1,2]; array.splice(1); globalThis.Number = {POSITIVE_INFINITY: 1};"},
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "no-unnecessary-array-splice-count",
+			}},
+		},
+		{
+			Code:     "[1, 2, 3].splice(0, Number.POSITIVE_INFINITY);",
+			FileName: "review.js",
+			Output:   []string{"[1, 2, 3].splice(0);"},
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "no-unnecessary-array-splice-count",
+			}},
+		},
+		{
+			Code:     "arr.splice(i + 1, Number.POSITIVE_INFINITY);",
+			FileName: "review.js",
+			Output:   []string{"arr.splice(i + 1);"},
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "no-unnecessary-array-splice-count",
+			}},
+		},
+		{
+			Code:     "arr.splice(void 0, arr.length);",
+			FileName: "review.js",
+			Output:   []string{"arr.splice(void 0);"},
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "no-unnecessary-array-splice-count",
+			}},
+		},
+		{
+			Code:     "arr.splice(typeof x, arr.length);",
+			FileName: "review.js",
+			Output:   []string{"arr.splice(typeof x);"},
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "no-unnecessary-array-splice-count",
+			}},
+		},
+		{
+			Code:     "arr.splice(-1, arr.length);",
+			FileName: "review.js",
+			Output:   []string{"arr.splice(-1);"},
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "no-unnecessary-array-splice-count",
+			}},
+		},
+		{
+			Code:     "class Batch extends Array { [Symbol.dispose]() { this.length = 0; } } function run() { using items = new Batch(1, 2, 3); return items.splice(1, items.length); }",
+			FileName: "review.js",
+			Output:   []string{"class Batch extends Array { [Symbol.dispose]() { this.length = 0; } } function run() { using items = new Batch(1, 2, 3); return items.splice(1); }"},
 			Errors: []rule_tester.InvalidTestCaseError{{
 				MessageId: "no-unnecessary-array-splice-count",
 			}},

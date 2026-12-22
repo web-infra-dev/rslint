@@ -65,6 +65,7 @@ This rule has no options.
 - When a method declares an explicit TypeScript `this` parameter whose type is `any`, `unknown`, or an imported/unresolved type (such as `class Custom { splice() { return []; } method(this: any) { return this.splice(0)[0]; } }`), Rslint uses that `this` annotation instead of falling back to the enclosing class or object literal.
 - In JavaScript, inline JSDoc `@type` casts on the receiver (such as `/** @type {Set<string>} */ (value).splice(0)[0]`) are also used to identify non-array receivers.
 - When an `interface` and a `class` are declaration-merged (such as `interface MergedArray { tag: string } class MergedArray extends Array<number> {}` or `interface MergedArray extends Array<number> {} class MergedArray {}`), Rslint combines heritage from both declarations regardless of order for `new MergedArray()`, `this` inside `MergedArray`, and `MergedArray`-annotated variables, including without type information.
+- For logical fallback receivers (`??` and `||`) whose right operand is a proven array, Rslint strips nullish values on the left of `??` (and always-falsy literals/types on the left of `||`), so expressions like `(arr ?? [1, 2]).splice(0)[0]` (for `arr: number[] | null`), `(null ?? [1, 2]).splice(0)[0]`, and `(false || [1, 2]).splice(0)[0]` are reported instead of skipped, while unverified fallbacks like `(items ?? backup).splice(0)[0]` remain skipped.
 
 ## References
 

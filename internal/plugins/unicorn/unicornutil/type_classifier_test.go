@@ -1,6 +1,7 @@
 package unicornutil
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -581,6 +582,307 @@ void new MergedArray();
 	assert.Assert(t, IsKnownNonArrayWithOptions(tsCtx, findReferenceIdentifier(t, tsSF, "bytes"), opts))
 	assert.Assert(t, IsKnownNonArrayWithOptions(tsCtx, findReferenceIdentifier(t, tsSF, "mixed"), opts))
 	assert.Assert(t, !IsKnownNonArrayWithOptions(tsCtx, tsNew, opts)) // new MergedArray()
+}
+
+func TestLogicalArrayReceiverNullishAndFalsy(t *testing.T) {
+	root := fixtures.GetRootDir()
+	tsPath := tspath.ResolvePath(root.Dir, "logical-array-ts.ts")
+	jsPath := tspath.ResolvePath(root.Dir, "logical-array-js.js")
+	tsCode := `
+export {};
+declare const arrOrNull: number[] | null;
+declare const arrOrUndefined: number[] | undefined;
+declare const arrOrFalse: number[] | false;
+declare const arrOrBool: number[] | boolean;
+declare const numOrNull: number | null;
+declare const num: number;
+declare const str: string;
+declare const flag: boolean;
+declare const onlyNullish: null | undefined;
+function getMaybeArr() { return Math.random() > 0.5 ? [1, 2] : null; }
+const inferredNullable = getMaybeArr();
+const custom = { splice() { return []; } };
+const nullishCoalesceArr = arrOrNull ?? [1, 2];
+const nullishCoalesceUndefinedArr = arrOrUndefined ?? [1, 2];
+const nullishCoalesceInferred = inferredNullable ?? [1, 2];
+const nullishCoalesceNull = null ?? [1, 2];
+const nullishCoalesceUndefined = undefined ?? [1, 2];
+const nullishCoalesceVoid = void 0 ?? [1, 2];
+const nullishCoalesceOnlyNullish = onlyNullish ?? [1, 2];
+const nullishCoalesceFalse = false ?? [1, 2];
+const nullishCoalesceZero = 0 ?? [1, 2];
+const nullishCoalesceNum = num ?? [1, 2];
+const nullishCoalesceNumOrNull = numOrNull ?? [1, 2];
+const nullishCoalesceCustom = null ?? custom;
+const nullishCoalesceArrNull = arrOrNull ?? null;
+const orFalse = false || [1, 2];
+const orZero = 0 || [1, 2];
+const orNegZero = -0 || [1, 2];
+const orEmptyStr = "" || [1, 2];
+const orEmptyTpl = ` + "``" + ` || [1, 2];
+const orZeroBigInt = 0n || [1, 2];
+const orNaN = NaN || [1, 2];
+const orNull = null || [1, 2];
+const orUndefined = undefined || [1, 2];
+const orArrOrFalse = arrOrFalse || [1, 2];
+const orArrOrNull = arrOrNull || [1, 2];
+const orArrOrBool = arrOrBool || [1, 2];
+const orStr = str || [1, 2];
+const orNum = num || [1, 2];
+const orFlag = flag || [1, 2];
+const orTrue = true || [1, 2];
+const orOne = 1 || [1, 2];
+const orNonEmpty = "x" || [1, 2];
+const orOneBigInt = 1n || [1, 2];
+const nestedNullishThenOr = (arrOrNull ?? false) || [1, 2];
+const nestedOrThenNullish = (arrOrNull || false) ?? [1, 2];
+declare const backup: unknown;
+const nestedNullishBackup = (arrOrNull ?? backup) ?? [1, 2];
+const nestedArrFallback = (arrOrNull ?? arrOrUndefined) ?? [1, 2];
+`
+	jsCode := `
+const custom = { splice() { return []; } };
+const f = false;
+const n = null;
+const nullishNull = null ?? [1, 2];
+const nullishUndefined = undefined ?? [1, 2];
+const nullishVoid = void 0 ?? [1, 2];
+const nullishConstNull = n ?? [1, 2];
+const nullishFalse = false ?? [1, 2];
+const orFalse = false || [1, 2];
+const orConstFalse = f || [1, 2];
+const orZero = 0 || [1, 2];
+const orEmpty = "" || [1, 2];
+const orZeroBigInt = 0n || [1, 2];
+const orHexZeroBigInt = 0x0n || [1, 2];
+const orNegZeroBigInt = -0n || [1, 2];
+const orNaN = NaN || [1, 2];
+const orTrue = true || [1, 2];
+const orCustom = unknownArr || custom;
+function unknownFallback(flag, backup) {
+	const nullableItems = flag ? [1] : null;
+	const falsyItems = flag ? [1] : false;
+	const conditionalNullOrBackup = flag ? null : backup;
+	const nullishUnknownFallback = nullableItems ?? backup;
+	const orUnknownFallback = falsyItems || backup;
+	const nullUnknownFallback = null ?? backup;
+	const falseUnknownFallback = false || backup;
+	const conditionalNullishArray = conditionalNullOrBackup ?? [1, 2];
+	const nestedNullBackupNullish = (null ?? backup) ?? [1, 2];
+	const nestedNullBackupOr = (null ?? backup) || [1, 2];
+	const nestedFalseBackupOr = (false || backup) || [1, 2];
+	return [
+		nullishUnknownFallback,
+		orUnknownFallback,
+		nullUnknownFallback,
+		falseUnknownFallback,
+		conditionalNullishArray,
+		nestedNullBackupNullish,
+		nestedNullBackupOr,
+		nestedFalseBackupOr,
+	];
+}
+function shadowed(undefined, NaN) {
+	const shadowedUndef = undefined ?? [1, 2];
+	const shadowedNaN = NaN || [1, 2];
+	return [shadowedUndef, shadowedNaN];
+}
+with ({ undefined: custom }) {
+	const withUndef = undefined ?? [1, 2];
+	void withUndef;
+}
+with ({ NaN: custom }) {
+	const withNaN = NaN || [1, 2];
+	void withNaN;
+}
+`
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{tsPath: tsCode, jsPath: jsCode})
+	program, err := hostfs.CreateProgram(true, fs, root.Dir, "tsconfig.json", hostfs.CreateCompilerHost(root.Dir, fs))
+	assert.NilError(t, err)
+
+	opts := ArrayReceiverOptions{
+		CheckArrayProducers:        true,
+		CheckClassHeritage:         true,
+		CheckClassSyntax:           true,
+		ReadJSDoc:                  true,
+		TreatMixedUnionAsNonTarget: true,
+	}
+
+	collectInits := func(sf *ast.SourceFile) map[string]*ast.Node {
+		inits := make(map[string]*ast.Node)
+		var walk func(*ast.Node) bool
+		walk = func(n *ast.Node) bool {
+			if n != nil && ast.IsVariableDeclaration(n) && ast.IsIdentifier(n.Name()) && n.Initializer() != nil {
+				inits[n.Name().Text()] = n.Initializer()
+			}
+			return n.ForEachChild(walk)
+		}
+		walk(sf.AsNode())
+		return inits
+	}
+
+	tsSF := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(tsPath))
+	chk, release := program.GetTypeCheckerForFile(t.Context(), tsSF)
+	defer release()
+	tsInits := collectInits(tsSF)
+
+	for _, withChecker := range []bool{true, false} {
+		var tc *checker.Checker
+		if withChecker {
+			tc = chk
+		}
+		tsCtx := rule.RuleContext{
+			SourceFile:  tsSF,
+			TypeChecker: tc,
+			Refs:        ruleruntime.NewRefStore(tsSF, program.Options(), tc, ruleruntime.RefStoreInit{}),
+		}
+		for _, tcCase := range []struct {
+			name        string
+			wantNonArr  bool
+			wantIsArr   bool
+			checkerOnly bool
+		}{
+			{name: "nullishCoalesceArr", wantNonArr: false, wantIsArr: true},
+			{name: "nullishCoalesceUndefinedArr", wantNonArr: false, wantIsArr: true},
+			{name: "nullishCoalesceInferred", wantNonArr: false, wantIsArr: true, checkerOnly: true},
+			{name: "nullishCoalesceNull", wantNonArr: false, wantIsArr: true},
+			{name: "nullishCoalesceUndefined", wantNonArr: false, wantIsArr: true},
+			{name: "nullishCoalesceVoid", wantNonArr: false, wantIsArr: true},
+			{name: "nullishCoalesceOnlyNullish", wantNonArr: false, wantIsArr: true},
+			{name: "nullishCoalesceFalse", wantNonArr: true, wantIsArr: false},
+			{name: "nullishCoalesceZero", wantNonArr: true, wantIsArr: false},
+			{name: "nullishCoalesceNum", wantNonArr: true, wantIsArr: false},
+			{name: "nullishCoalesceNumOrNull", wantNonArr: true, wantIsArr: false},
+			{name: "nullishCoalesceCustom", wantNonArr: true, wantIsArr: false},
+			{name: "nullishCoalesceArrNull", wantNonArr: true, wantIsArr: false},
+			{name: "orFalse", wantNonArr: false, wantIsArr: true},
+			{name: "orZero", wantNonArr: false, wantIsArr: true},
+			{name: "orNegZero", wantNonArr: false, wantIsArr: true},
+			{name: "orEmptyStr", wantNonArr: false, wantIsArr: true},
+			{name: "orEmptyTpl", wantNonArr: false, wantIsArr: true},
+			{name: "orZeroBigInt", wantNonArr: false, wantIsArr: true},
+			{name: "orNaN", wantNonArr: false, wantIsArr: true},
+			{name: "orNull", wantNonArr: false, wantIsArr: true},
+			{name: "orUndefined", wantNonArr: false, wantIsArr: true},
+			{name: "orArrOrFalse", wantNonArr: false, wantIsArr: true},
+			{name: "orArrOrNull", wantNonArr: false, wantIsArr: true},
+			{name: "orArrOrBool", wantNonArr: true, wantIsArr: false},
+			{name: "orStr", wantNonArr: true, wantIsArr: false},
+			{name: "orNum", wantNonArr: true, wantIsArr: false},
+			{name: "orFlag", wantNonArr: true, wantIsArr: false},
+			{name: "orTrue", wantNonArr: true, wantIsArr: false},
+			{name: "orOne", wantNonArr: true, wantIsArr: false},
+			{name: "orNonEmpty", wantNonArr: true, wantIsArr: false},
+			{name: "orOneBigInt", wantNonArr: true, wantIsArr: false},
+			{name: "nestedNullishThenOr", wantNonArr: false, wantIsArr: true},
+			{name: "nestedOrThenNullish", wantNonArr: true, wantIsArr: false},
+			{name: "nestedNullishBackup", wantNonArr: true, wantIsArr: false},
+			{name: "nestedArrFallback", wantNonArr: false, wantIsArr: true},
+		} {
+			if tcCase.checkerOnly && !withChecker {
+				continue
+			}
+			expr := tsInits[tcCase.name]
+			assert.Assert(t, expr != nil, tcCase.name)
+			if got := IsKnownNonArrayWithOptions(tsCtx, expr, opts); got != tcCase.wantNonArr {
+				t.Errorf("ts(checker=%v) IsKnownNonArrayWithOptions(%s) = %v, want %v", withChecker, tcCase.name, got, tcCase.wantNonArr)
+			}
+			if got := IsArrayWithOptions(tsCtx, expr, opts); got != tcCase.wantIsArr {
+				t.Errorf("ts(checker=%v) IsArrayWithOptions(%s) = %v, want %v", withChecker, tcCase.name, got, tcCase.wantIsArr)
+			}
+		}
+	}
+
+	jsSF := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(jsPath))
+	jsCtx := rule.RuleContext{
+		SourceFile: jsSF,
+		Refs:       ruleruntime.NewRefStore(jsSF, program.Options(), nil, ruleruntime.RefStoreInit{}),
+	}
+	jsInits := collectInits(jsSF)
+	for _, tcCase := range []struct {
+		name       string
+		wantNonArr bool
+		wantIsArr  bool
+	}{
+		{name: "nullishNull", wantNonArr: false, wantIsArr: true},
+		{name: "nullishUndefined", wantNonArr: false, wantIsArr: true},
+		{name: "nullishVoid", wantNonArr: false, wantIsArr: true},
+		{name: "nullishConstNull", wantNonArr: false, wantIsArr: true},
+		{name: "nullishFalse", wantNonArr: true, wantIsArr: false},
+		{name: "orFalse", wantNonArr: false, wantIsArr: true},
+		{name: "orConstFalse", wantNonArr: false, wantIsArr: true},
+		{name: "orZero", wantNonArr: false, wantIsArr: true},
+		{name: "orEmpty", wantNonArr: false, wantIsArr: true},
+		{name: "orZeroBigInt", wantNonArr: false, wantIsArr: true},
+		{name: "orHexZeroBigInt", wantNonArr: false, wantIsArr: true},
+		{name: "orNegZeroBigInt", wantNonArr: false, wantIsArr: true},
+		{name: "orNaN", wantNonArr: false, wantIsArr: true},
+		{name: "orTrue", wantNonArr: true, wantIsArr: false},
+		{name: "orCustom", wantNonArr: true, wantIsArr: false},
+		// Unproven fallbacks must NOT be simplified by stripping nullish/falsy from left.
+		{name: "nullishUnknownFallback", wantNonArr: true, wantIsArr: false},
+		{name: "orUnknownFallback", wantNonArr: true, wantIsArr: false},
+		{name: "nullUnknownFallback", wantNonArr: true, wantIsArr: false},
+		{name: "falseUnknownFallback", wantNonArr: true, wantIsArr: false},
+		// Nested/conditional expressions whose stripped left stays unknown must fall back
+		// to unstripped classification so mixed unions stay non-target.
+		{name: "conditionalNullishArray", wantNonArr: true, wantIsArr: false},
+		{name: "nestedNullBackupNullish", wantNonArr: true, wantIsArr: false},
+		{name: "nestedNullBackupOr", wantNonArr: true, wantIsArr: false},
+		{name: "nestedFalseBackupOr", wantNonArr: true, wantIsArr: false},
+		// Shadowed `undefined` and `NaN` parameters and `with` bindings must NOT be stripped.
+		{name: "shadowedUndef", wantNonArr: false, wantIsArr: false},
+		{name: "shadowedNaN", wantNonArr: false, wantIsArr: false},
+		{name: "withUndef", wantNonArr: false, wantIsArr: false},
+		{name: "withNaN", wantNonArr: false, wantIsArr: false},
+	} {
+		expr := jsInits[tcCase.name]
+		assert.Assert(t, expr != nil, tcCase.name)
+		if got := IsKnownNonArrayWithOptions(jsCtx, expr, opts); got != tcCase.wantNonArr {
+			t.Errorf("js IsKnownNonArrayWithOptions(%s) = %v, want %v", tcCase.name, got, tcCase.wantNonArr)
+		}
+		if got := IsArrayWithOptions(jsCtx, expr, opts); got != tcCase.wantIsArr {
+			t.Errorf("js IsArrayWithOptions(%s) = %v, want %v", tcCase.name, got, tcCase.wantIsArr)
+		}
+	}
+
+	// Long inline `??` / `||` chains must not hit exponential O(2^N) step blowup.
+	chainCode := "const nonTargetChain = 1" + strings.Repeat(" ?? [1]", 25) + ";\n" +
+		"const unknownChain = unknownValue" + strings.Repeat(" ?? [1]", 25) + ";\n" +
+		"const nestedNullBackupChain = (null ?? backup)" + strings.Repeat(" ?? [1]", 25) + ";\n" +
+		"const nullishChain = null" + strings.Repeat(" ?? [1]", 25) + ";\n" +
+		"const orNonTargetChain = 1" + strings.Repeat(" || [1]", 25) + ";\n"
+	chainSF := parseTestJavaScript(chainCode)
+	chainCtx := rule.RuleContext{
+		SourceFile: chainSF,
+		Refs:       ruleruntime.NewRefStore(chainSF, program.Options(), nil, ruleruntime.RefStoreInit{}),
+	}
+	chainInits := collectInits(chainSF)
+	for _, tcCase := range []struct {
+		name       string
+		wantNonArr bool
+		wantIsArr  bool
+	}{
+		{name: "nonTargetChain", wantNonArr: true, wantIsArr: false},
+		{name: "unknownChain", wantNonArr: false, wantIsArr: false},
+		{name: "nestedNullBackupChain", wantNonArr: true, wantIsArr: false},
+		{name: "nullishChain", wantNonArr: false, wantIsArr: true},
+		{name: "orNonTargetChain", wantNonArr: true, wantIsArr: false},
+	} {
+		expr := chainInits[tcCase.name]
+		assert.Assert(t, expr != nil, tcCase.name)
+		state := &arrayReceiverWalkState{options: opts}
+		_ = classifyArrayReceiverInner(chainCtx, expr, arrayTargets, knownNonArrayNames, state)
+		if state.hitLimit {
+			t.Errorf("chain(%s) hit maxArrayReceiverSteps (%d steps)", tcCase.name, state.steps)
+		}
+		if got := IsKnownNonArrayWithOptions(chainCtx, expr, opts); got != tcCase.wantNonArr {
+			t.Errorf("chain IsKnownNonArrayWithOptions(%s) = %v, want %v", tcCase.name, got, tcCase.wantNonArr)
+		}
+		if got := IsArrayWithOptions(chainCtx, expr, opts); got != tcCase.wantIsArr {
+			t.Errorf("chain IsArrayWithOptions(%s) = %v, want %v", tcCase.name, got, tcCase.wantIsArr)
+		}
+	}
 }
 
 func findReferenceIdentifier(t *testing.T, sourceFile *ast.SourceFile, name string) *ast.Node {

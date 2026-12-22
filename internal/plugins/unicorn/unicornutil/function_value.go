@@ -9,6 +9,10 @@ import (
 // It rejects callback arguments that cannot be a callback (literals, objects,
 // arrays, etc.), while treating `.bind()` calls as possible functions.
 func IsNodeValueNotFunction(node *ast.Node) bool {
+	node = utils.ESTreeRuntimeExpression(node)
+	if node == nil {
+		return false
+	}
 	switch node.Kind {
 	case ast.KindArrayLiteralExpression,
 		ast.KindObjectLiteralExpression,

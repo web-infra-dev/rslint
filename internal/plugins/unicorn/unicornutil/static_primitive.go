@@ -13,6 +13,9 @@ func IsStaticPrimitiveArgument(evaluator *staticeval.StaticStringEvaluator, node
 	}
 	value, known := evaluator.EvalValue(node)
 	if known {
+		if staticeval.IsNullishStaticValue(value) {
+			return true
+		}
 		switch value.(type) {
 		case string, bool, interface{ IsNaN() bool }:
 			return true
@@ -20,8 +23,11 @@ func IsStaticPrimitiveArgument(evaluator *staticeval.StaticStringEvaluator, node
 	}
 
 	node = ast.SkipOuterExpressions(node, ast.OEKParentheses|ast.OEKAssertions)
+	if node == nil {
+		return false
+	}
 	switch node.Kind {
-	case ast.KindNullKeyword, ast.KindUndefinedKeyword, ast.KindVoidExpression:
+	case ast.KindNullKeyword, ast.KindVoidExpression:
 		return true
 	}
 	return false

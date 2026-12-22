@@ -53,6 +53,472 @@ func TestArrayClassificationQueryOrder(t *testing.T) {
 	}
 }
 
+func TestArrayCacheIsolationWithAndWithoutTypeChecker(t *testing.T) {
+	for _, stringFirst := range []bool{false, true} {
+		name := "checker-first"
+		if stringFirst {
+			name = "string-first"
+		}
+		t.Run(name, func(t *testing.T) {
+			for _, tc := range []struct {
+				name       string
+				code       string
+				wantNonIdx bool
+			}{
+				{
+					name:       "inferred-set",
+					code:       "function getBox() { return new Set<number>(); } const value = getBox(); check(value.join());",
+					wantNonIdx: true,
+				},
+				{
+					name:       "inferred-array",
+					code:       "function getArr() { return [1, 2]; } const value = getArr(); check(value.join());",
+					wantNonIdx: false,
+				},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					testRule := rule.Rule{
+						Name: "test/array-cache-isolation",
+						Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
+							evaluator := staticeval.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
+							evaluator.GlobalAccess = ctx.Globals.Access
+							seen := false
+							return rule.RuleListeners{
+								ast.KindCallExpression: func(node *ast.Node) {
+									callee := node.Expression()
+									if !ast.IsIdentifier(callee) || callee.Text() != "check" || len(node.Arguments()) != 1 {
+										return
+									}
+									seen = true
+									joinCall := node.Arguments()[0]
+									receiver := joinCall.Expression().AsPropertyAccessExpression().Expression
+									noCheckerCtx := ctx
+									noCheckerCtx.TypeChecker = nil
+									var gotString, gotNonIdx, gotNoCheckerNonIdx bool
+									if stringFirst {
+										gotString = IsString(ctx, joinCall, evaluator)
+										gotNoCheckerNonIdx = IsKnownNonIndexedCollection(noCheckerCtx, receiver)
+										gotNonIdx = IsKnownNonIndexedCollection(ctx, receiver)
+									} else {
+										gotNonIdx = IsKnownNonIndexedCollection(ctx, receiver)
+										gotNoCheckerNonIdx = IsKnownNonIndexedCollection(noCheckerCtx, receiver)
+										gotString = IsString(ctx, joinCall, evaluator)
+									}
+									// Clearing ctx.TypeChecker locally (both directly and inside IsString)
+									// must never poison or read checker-backed cache entries on the shared FileCache.
+									if gotString {
+										ctx.ReportNode(joinCall, rule.RuleMessage{Id: "string", Description: "IsString unexpectedly used checker-cached array result."})
+									}
+									if gotNoCheckerNonIdx {
+										ctx.ReportNode(receiver, rule.RuleMessage{Id: "no-checker", Description: "No-checker IsKnownNonIndexedCollection unexpectedly read checker-cached entry."})
+									}
+									if gotNonIdx != tc.wantNonIdx {
+										ctx.ReportNode(receiver, rule.RuleMessage{Id: "non-indexed", Description: "IsKnownNonIndexedCollection cache was poisoned by no-checker lookup."})
+									}
+								},
+								rule.ListenerOnExit(ast.KindEndOfFile): func(node *ast.Node) {
+									if !seen {
+										ctx.ReportNode(node, rule.RuleMessage{Id: "missing", Description: "Missing check call."})
+									}
+								},
+							}
+						},
+					}
+					rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &testRule,
+						[]rule_tester.ValidTestCase{{Code: tc.code, FileName: "cache.ts"}}, nil)
+				})
+			}
+		})
+	}
+}
+
+func TestClassifyArrayIdentifierUsingBindings(t *testing.T) {
+	// `const`, `using`, and `await using` are all immutable bindings and follow
+	// their initializers consistently across both `.ts` and `.js`, even without
+	// a TypeChecker.
+	for _, file := range []string{"case.ts", "case.js"} {
+		for _, tc := range []struct {
+			name string
+			code string
+			want bool
+		}{
+			{
+				name: "const-set-is-non-indexed",
+				code: "async function run() { const value = new Set(); check(value); }",
+				want: true,
+			},
+			{
+				name: "using-set-is-non-indexed-without-checker",
+				code: "async function run() { using value = new Set(); check(value); }",
+				want: true,
+			},
+			{
+				name: "await-using-set-is-non-indexed-without-checker",
+				code: "async function run() { await using value = new Set(); check(value); }",
+				want: true,
+			},
+			{
+				name: "let-set-stays-unknown-without-checker",
+				code: "async function run() { let value = new Set(); check(value); }",
+				want: false,
+			},
+		} {
+			t.Run(file+"/"+tc.name, func(t *testing.T) {
+				testRule := rule.Rule{
+					Name: "test/using-const-like",
+					Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
+						ctx.TypeChecker = nil
+						seen := false
+						return rule.RuleListeners{
+							ast.KindCallExpression: func(node *ast.Node) {
+								callee := node.Expression()
+								if !ast.IsIdentifier(callee) || callee.Text() != "check" || len(node.Arguments()) != 1 {
+									return
+								}
+								seen = true
+								arg := node.Arguments()[0]
+								if IsKnownNonArray(ctx, arg) != tc.want ||
+									IsKnownNonIndexedCollection(ctx, arg) != tc.want ||
+									IsKnownNonIndexedCollectionWithOptions(ctx, arg, ArrayReceiverOptions{}) != tc.want {
+									ctx.ReportNode(node, rule.RuleMessage{Id: "classification", Description: "Unexpected using/await using classification."})
+								}
+							},
+							rule.ListenerOnExit(ast.KindEndOfFile): func(node *ast.Node) {
+								if !seen {
+									ctx.ReportNode(node, rule.RuleMessage{Id: "missing", Description: "Missing check call."})
+								}
+							},
+						}
+					},
+				}
+				rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &testRule,
+					[]rule_tester.ValidTestCase{{Code: tc.code, FileName: file}}, nil)
+			})
+		}
+
+		// `IsKnownNonString` must keep `new CustomClass()` unknown (preserving
+		// `prefer-includes` safety on custom classes), while opt-in
+		// `StringReceiverOptions` classifies local non-String classes and objects.
+		t.Run(file+"/using-class-non-string-options-without-checker", func(t *testing.T) {
+			for _, tc := range []struct {
+				name           string
+				code           string
+				wantDefault    bool
+				wantWithSyntax bool
+			}{
+				{
+					name:           "new-catalog",
+					code:           "class Catalog {} const catalog = new Catalog(); check(catalog);",
+					wantDefault:    false,
+					wantWithSyntax: true,
+				},
+				{
+					name:           "using-page",
+					code:           "class Page {} async function run() { using value = new Page(); check(value); }",
+					wantDefault:    false,
+					wantWithSyntax: true,
+				},
+				{
+					name:           "await-using-page",
+					code:           "class Page {} async function run() { await using value = new Page(); check(value); }",
+					wantDefault:    false,
+					wantWithSyntax: true,
+				},
+				{
+					name:           "object-literal",
+					code:           "check(({ slice(start, end) { return end; } }));",
+					wantDefault:    false,
+					wantWithSyntax: true,
+				},
+				{
+					name:           "const-object-literal",
+					code:           "const page = { slice(start, end) { return end; } }; check(page);",
+					wantDefault:    false,
+					wantWithSyntax: true,
+				},
+				{
+					name:           "string-subclass",
+					code:           "class CustomString extends String {} check(new CustomString('a'));",
+					wantDefault:    false,
+					wantWithSyntax: false,
+				},
+				{
+					name:           "class-this",
+					code:           "class Page { read() { check(this); } }",
+					wantDefault:    false,
+					wantWithSyntax: true,
+				},
+				{
+					name:           "string-subclass-this",
+					code:           "class CustomString extends String { read() { check(this); } }",
+					wantDefault:    false,
+					wantWithSyntax: false,
+				},
+				{
+					name:           "object-method-this",
+					code:           "const page = { read() { check(this); } };",
+					wantDefault:    false,
+					wantWithSyntax: true,
+				},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					testRule := rule.Rule{
+						Name: "test/using-non-string",
+						Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
+							ctx.TypeChecker = nil
+							seen := false
+							return rule.RuleListeners{
+								ast.KindCallExpression: func(node *ast.Node) {
+									callee := node.Expression()
+									if !ast.IsIdentifier(callee) || callee.Text() != "check" || len(node.Arguments()) != 1 {
+										return
+									}
+									seen = true
+									arg := node.Arguments()[0]
+									if IsKnownNonString(ctx, arg) != tc.wantDefault ||
+										IsKnownNonStringWithAnnotations(ctx, arg) != tc.wantDefault {
+										ctx.ReportNode(node, rule.RuleMessage{Id: "default-non-string", Description: "Unexpected default IsKnownNonString result."})
+									}
+									if IsKnownNonStringWithOptions(ctx, arg, StringReceiverOptions{
+										CheckClassSyntax:  true,
+										CheckObjectSyntax: true,
+									}) != tc.wantWithSyntax {
+										ctx.ReportNode(node, rule.RuleMessage{Id: "syntax-non-string", Description: "Unexpected IsKnownNonStringWithOptions result."})
+									}
+								},
+								rule.ListenerOnExit(ast.KindEndOfFile): func(node *ast.Node) {
+									if !seen {
+										ctx.ReportNode(node, rule.RuleMessage{Id: "missing", Description: "Missing check call."})
+									}
+								},
+							}
+						},
+					}
+					rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &testRule,
+						[]rule_tester.ValidTestCase{{Code: tc.code, FileName: file}}, nil)
+				})
+			}
+		})
+
+		// Disposable Array subclasses must not be ruled out as non-arrays, while
+		// non-array disposable classes stay guarded and unknown external resources
+		// stay unknown when ancestry is unavailable.
+		t.Run(file+"/using-disposable-class-ancestry", func(t *testing.T) {
+			for _, tc := range []struct {
+				name        string
+				code        string
+				wantNonArr  bool
+				wantIsArray bool
+			}{
+				{
+					name:        "disposable-array-subclass",
+					code:        "class Batch extends Array { [Symbol.dispose]() { this.length = 0; } } function run() { using items = new Batch([1, 2], [3]); check(items); }",
+					wantNonArr:  false,
+					wantIsArray: true,
+				},
+				{
+					name:        "async-disposable-non-array-class",
+					code:        "class View { [Symbol.asyncDispose]() {} } async function run() { await using view = new View(); check(view); }",
+					wantNonArr:  true,
+					wantIsArray: false,
+				},
+				{
+					name:        "unknown-external-disposable-without-checker",
+					code:        "function run() { using resource = new ExternalDisposable(); check(resource); }",
+					wantNonArr:  false,
+					wantIsArray: false,
+				},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					testRule := rule.Rule{
+						Name: "test/using-class-ancestry",
+						Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
+							ctx.TypeChecker = nil
+							seen := false
+							return rule.RuleListeners{
+								ast.KindCallExpression: func(node *ast.Node) {
+									callee := node.Expression()
+									if !ast.IsIdentifier(callee) || callee.Text() != "check" || len(node.Arguments()) != 1 {
+										return
+									}
+									seen = true
+									arg := node.Arguments()[0]
+									if IsKnownNonArray(ctx, arg) != tc.wantNonArr ||
+										IsKnownNonIndexedCollection(ctx, arg) != tc.wantNonArr ||
+										ShouldSkipKnownNonArrayReceiver(ctx, arg) != tc.wantNonArr ||
+										IsArray(ctx, arg) != tc.wantIsArray ||
+										IsIndexedCollection(ctx, arg) != tc.wantIsArray {
+										ctx.ReportNode(node, rule.RuleMessage{Id: "ancestry", Description: "Unexpected disposable class ancestry classification."})
+									}
+								},
+								rule.ListenerOnExit(ast.KindEndOfFile): func(node *ast.Node) {
+									if !seen {
+										ctx.ReportNode(node, rule.RuleMessage{Id: "missing", Description: "Missing check call."})
+									}
+								},
+							}
+						},
+					}
+					rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &testRule,
+						[]rule_tester.ValidTestCase{{Code: tc.code, FileName: file}}, nil)
+				})
+			}
+		})
+	}
+
+	// Malformed interface heritage expressions (e.g. `extends base()`) must return
+	// unknown instead of panicking on TypeReferenceNode casts.
+	t.Run("invalid-interface-heritage-no-panic", func(t *testing.T) {
+		testRule := rule.Rule{
+			Name: "test/invalid-interface-heritage",
+			Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
+				ctx.TypeChecker = nil
+				seen := false
+				checkNonDOM := NewNonDOMNodeCheck(ctx)
+				return rule.RuleListeners{
+					ast.KindCallExpression: func(node *ast.Node) {
+						callee := node.Expression()
+						if !ast.IsIdentifier(callee) || callee.Text() != "check" || len(node.Arguments()) != 1 {
+							return
+						}
+						seen = true
+						arg := node.Arguments()[0]
+						if IsKnownNonString(ctx, arg) ||
+							IsKnownNonStringWithOptions(ctx, arg, StringReceiverOptions{CheckClassSyntax: true, CheckObjectSyntax: true}) ||
+							IsKnownNonStringSyntax(ctx, arg) ||
+							IsKnownNonStringWithAnnotations(ctx, arg) ||
+							checkNonDOM(arg) {
+							ctx.ReportNode(node, rule.RuleMessage{Id: "heritage", Description: "Invalid interface heritage must stay unknown."})
+						}
+					},
+					rule.ListenerOnExit(ast.KindEndOfFile): func(node *ast.Node) {
+						if !seen {
+							ctx.ReportNode(node, rule.RuleMessage{Id: "missing", Description: "Missing check call."})
+						}
+					},
+				}
+			},
+		}
+		rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &testRule,
+			[]rule_tester.ValidTestCase{{
+				Code:     "declare function base(): any; interface Items extends base() { slice(start: number, end: number): number[]; } declare const items: Items; check(items);",
+				FileName: "invalid-heritage.ts",
+			}}, nil)
+	})
+
+	t.Run("await-using-explicit-annotation", func(t *testing.T) {
+		testRule := rule.Rule{
+			Name: "test/using-annotation",
+			Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
+				ctx.TypeChecker = nil
+				seen := false
+				return rule.RuleListeners{
+					ast.KindCallExpression: func(node *ast.Node) {
+						callee := node.Expression()
+						if !ast.IsIdentifier(callee) || callee.Text() != "check" || len(node.Arguments()) != 1 {
+							return
+						}
+						seen = true
+						if !IsKnownNonIndexedCollection(ctx, node.Arguments()[0]) {
+							ctx.ReportNode(node, rule.RuleMessage{Id: "classification", Description: "Expected annotated await using to be non-indexed."})
+						}
+					},
+					rule.ListenerOnExit(ast.KindEndOfFile): func(node *ast.Node) {
+						if !seen {
+							ctx.ReportNode(node, rule.RuleMessage{Id: "missing", Description: "Missing check call."})
+						}
+					},
+				}
+			},
+		}
+		rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &testRule,
+			[]rule_tester.ValidTestCase{{Code: "async function run() { await using value: Set<number> = getResource(); check(value); }", FileName: "case.ts"}}, nil)
+	})
+
+	// Explicit ConstOnlyBindings keeps upstream's `kind === 'const'` semantics
+	// consistently across `.js` and `.ts`, rejecting both `using` and `await using`.
+	t.Run("const-only-bindings-rejects-using-and-await-using", func(t *testing.T) {
+		for _, file := range []string{"case.js", "case.ts"} {
+			t.Run(file, func(t *testing.T) {
+				testRule := rule.Rule{
+					Name: "test/const-only-using",
+					Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
+						ctx.TypeChecker = nil
+						seen := false
+						return rule.RuleListeners{
+							ast.KindCallExpression: func(node *ast.Node) {
+								callee := node.Expression()
+								if !ast.IsIdentifier(callee) || callee.Text() != "check" || len(node.Arguments()) != 1 {
+									return
+								}
+								seen = true
+								if ShouldSkipKnownNonArrayReceiverWithOptions(ctx, node.Arguments()[0], ArrayReceiverOptions{ConstOnlyBindings: true}) {
+									ctx.ReportNode(node, rule.RuleMessage{Id: "using", Description: "ConstOnlyBindings must not follow using/await using."})
+								}
+							},
+							rule.ListenerOnExit(ast.KindEndOfFile): func(node *ast.Node) {
+								if !seen {
+									ctx.ReportNode(node, rule.RuleMessage{Id: "missing", Description: "Missing check call."})
+								}
+							},
+						}
+					},
+				}
+				rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &testRule,
+					[]rule_tester.ValidTestCase{
+						{Code: "async function run() { using value = new Set(); check(value); }", FileName: file},
+						{Code: "async function run() { await using value = new Set(); check(value); }", FileName: file},
+					}, nil)
+			})
+		}
+	})
+
+	// IsString keeps its `const`-only policy consistent between direct identifiers and `.join()`.
+	t.Run("string-join-ignores-using", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			code string
+			want bool
+		}{
+			{name: "const-join", code: "async function run() { const value = [1, 2]; check(value.join()); }", want: true},
+			{name: "using-join", code: "async function run() { using value = [1, 2]; check(value.join()); }", want: false},
+			{name: "await-using-join", code: "async function run() { await using value = [1, 2]; check(value.join()); }", want: false},
+			{name: "using-string", code: "async function run() { using value = 'a'; check(value); }", want: false},
+			{name: "await-using-string", code: "async function run() { await using value = 'a'; check(value); }", want: false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				testRule := rule.Rule{
+					Name: "test/string-using",
+					Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
+						evaluator := staticeval.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
+						evaluator.GlobalAccess = ctx.Globals.Access
+						seen := false
+						return rule.RuleListeners{
+							ast.KindCallExpression: func(node *ast.Node) {
+								callee := node.Expression()
+								if !ast.IsIdentifier(callee) || callee.Text() != "check" || len(node.Arguments()) != 1 {
+									return
+								}
+								seen = true
+								if IsString(ctx, node.Arguments()[0], evaluator) != tc.want {
+									ctx.ReportNode(node, rule.RuleMessage{Id: "string-using", Description: "IsString must treat using/await using consistently."})
+								}
+							},
+							rule.ListenerOnExit(ast.KindEndOfFile): func(node *ast.Node) {
+								if !seen {
+									ctx.ReportNode(node, rule.RuleMessage{Id: "missing", Description: "Missing check call."})
+								}
+							},
+						}
+					},
+				}
+				rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &testRule,
+					[]rule_tester.ValidTestCase{{Code: tc.code, FileName: "case.ts"}}, nil)
+			})
+		}
+	})
+}
+
 func TestArrayFactoryReturnAnnotationsWithoutChecker(t *testing.T) {
 	for _, test := range []struct {
 		name, code, file string
@@ -200,6 +666,9 @@ func TestIsStaticPrimitiveArgument(t *testing.T) {
 consume("value");
 consume(1);
 consume(null);
+consume(undefined);
+consume(void 0);
+consume(1n);
 consume({});
 consume(value);
 `)
@@ -212,6 +681,10 @@ consume(value);
 		{text: `"value"`, want: true},
 		{text: "1", want: true},
 		{text: "null", want: true},
+		// Without scope info, identifier `undefined` may be shadowed.
+		{text: "undefined", want: false},
+		{text: "void 0", want: true},
+		{text: "1n", want: false},
 		{text: "{}", want: false},
 		{text: "value", want: false},
 	} {
@@ -226,6 +699,113 @@ consume(value);
 	}
 	if IsStaticPrimitiveArgument(nil, findTestNode(t, sourceFile, "1")) {
 		t.Fatal("nil evaluator must not treat an expression as a static primitive")
+	}
+
+	// With a scoped evaluator, unshadowed `undefined` and const nullish aliases
+	// evaluate to primitives, while shadowed `undefined`, BigInt, and Symbol do not.
+	for _, tc := range []struct {
+		name string
+		code string
+		want bool
+	}{
+		{name: "global-undefined", code: "consume(undefined);", want: true},
+		{name: "parenthesized-undefined", code: "consume((undefined));", want: true},
+		{name: "const-undefined", code: "const u = undefined; consume(u);", want: true},
+		{name: "const-null", code: "const n = null; consume(n);", want: true},
+		{name: "const-void", code: "const v = void 0; consume(v);", want: true},
+		{name: "conditional-undefined", code: "consume(true ? undefined : 1);", want: true},
+		{name: "shadowed-undefined", code: "function f(undefined) { consume(undefined); }", want: false},
+		{name: "bigint-literal", code: "consume(1n);", want: false},
+		{name: "symbol-call", code: "consume(Symbol.iterator);", want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testRule := rule.Rule{
+				Name: "test/static-primitive",
+				Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
+					scoped := staticeval.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
+					scoped.GlobalAccess = ctx.Globals.Access
+					seen := false
+					return rule.RuleListeners{
+						ast.KindCallExpression: func(node *ast.Node) {
+							callee := node.Expression()
+							if !ast.IsIdentifier(callee) || callee.Text() != "consume" || len(node.Arguments()) != 1 {
+								return
+							}
+							seen = true
+							if got := IsStaticPrimitiveArgument(scoped, node.Arguments()[0]); got != tc.want {
+								ctx.ReportNode(node, rule.RuleMessage{Id: "mismatch", Description: "IsStaticPrimitiveArgument mismatch"})
+							}
+						},
+						rule.ListenerOnExit(ast.KindEndOfFile): func(node *ast.Node) {
+							if !seen {
+								ctx.ReportNode(node, rule.RuleMessage{Id: "missing", Description: "Missing consume call"})
+							}
+						},
+					}
+				},
+			}
+			rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &testRule,
+				[]rule_tester.ValidTestCase{{Code: tc.code, FileName: "case.js"}}, nil)
+		})
+	}
+}
+
+func TestIsNodeValueNotFunction(t *testing.T) {
+	if IsNodeValueNotFunction(nil) {
+		t.Fatal("nil node must not be classified as non-function")
+	}
+
+	tsSource := parseTestSource(`
+consume((123));
+consume((("abc")));
+consume((null));
+consume((undefined));
+consume((getPredicate()));
+consume((cb.bind(thisArg)));
+consume((fn));
+consume(('a' as any));
+consume((!flag));
+consume((typeof x));
+consume((void 0));
+`)
+	for _, test := range []struct {
+		call string
+		want bool
+	}{
+		{call: `consume((123))`, want: true},
+		{call: `consume((("abc")))`, want: true},
+		{call: `consume((null))`, want: true},
+		{call: `consume((undefined))`, want: true},
+		{call: `consume((getPredicate()))`, want: true},
+		{call: `consume((cb.bind(thisArg)))`, want: false},
+		{call: `consume((fn))`, want: false},
+		// TSAsExpression stays unknown (matching ESTree / upstream).
+		{call: `consume(('a' as any))`, want: false},
+		{call: `consume((!flag))`, want: true},
+		{call: `consume((typeof x))`, want: true},
+		{call: `consume((void 0))`, want: true},
+	} {
+		call := findTestCall(t, tsSource, test.call)
+		if got := IsNodeValueNotFunction(call.Arguments()[0]); got != test.want {
+			t.Fatalf("IsNodeValueNotFunction(%s) = %v, want %v", test.call, got, test.want)
+		}
+	}
+
+	jsSource := parseTestJavaScript(`
+consume(/** @type {any} */ (123));
+consume(/** @type {any} */ (fn));
+`)
+	for _, test := range []struct {
+		call string
+		want bool
+	}{
+		{call: `consume(/** @type {any} */ (123))`, want: true},
+		{call: `consume(/** @type {any} */ (fn))`, want: false},
+	} {
+		call := findTestCall(t, jsSource, test.call)
+		if got := IsNodeValueNotFunction(call.Arguments()[0]); got != test.want {
+			t.Fatalf("IsNodeValueNotFunction(%s) = %v, want %v", test.call, got, test.want)
+		}
 	}
 }
 

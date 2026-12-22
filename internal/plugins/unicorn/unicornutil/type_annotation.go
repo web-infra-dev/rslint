@@ -2,11 +2,13 @@ package unicornutil
 
 import (
 	"maps"
+	"math"
 	"slices"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
 )
 
 // ClassifyTypeAnnotation classifies authored type syntax without requiring a
@@ -167,8 +169,12 @@ func classifyTypeAnnotation(
 		if options.IsTargetTypeAnnotation != nil && options.IsTargetTypeAnnotation(node) {
 			return TypeTarget
 		}
-		if literal := node.AsLiteralTypeNode().Literal; literal.Kind == ast.KindNullKeyword {
+		literal := node.AsLiteralTypeNode().Literal
+		if literal.Kind == ast.KindNullKeyword {
 			return classifyTypeAnnotation(ctx, literal, walk, options)
+		}
+		if options.allowFalsyInMixedUnion && isFalsyLiteralNode(literal) {
+			return typeFalsy
 		}
 		return TypeNonTarget
 	case ast.KindUnionType:
@@ -628,10 +634,30 @@ func combineSourceTypeUnion(classes []TypeClass, options TypeClassifierOptions) 
 	if options.TreatMixedUnionAsTarget && slices.Contains(classes, TypeTarget) {
 		return TypeTarget
 	}
-	if options.AllowNullishInMixedUnion {
-		classes = slices.DeleteFunc(classes, func(class TypeClass) bool { return class == TypeNullish })
+	if options.AllowNullishInMixedUnion || options.allowFalsyInMixedUnion {
+		hadNullish := false
+		hadFalsy := false
+		filtered := classes[:0]
+		for _, class := range classes {
+			if options.AllowNullishInMixedUnion && class == TypeNullish {
+				hadNullish = true
+				continue
+			}
+			if options.allowFalsyInMixedUnion && class == typeFalsy {
+				hadFalsy = true
+				continue
+			}
+			filtered = append(filtered, class)
+		}
+		classes = filtered
 		if len(classes) == 0 {
-			return TypeNullish
+			if hadFalsy {
+				return typeFalsy
+			}
+			if hadNullish {
+				return TypeNullish
+			}
+			return TypeNonTarget
 		}
 	}
 	if options.TreatMixedUnionAsNonTarget && slices.Contains(classes, TypeNonTarget) {
@@ -675,10 +701,47 @@ func combineSourceTypeIntersection(classes []TypeClass) TypeClass {
 		if class == TypeTarget {
 			return TypeTarget
 		}
-		allNonTarget = allNonTarget && class == TypeNonTarget
+		allNonTarget = allNonTarget && (class == TypeNonTarget || class == TypeNullish || class == typeFalsy)
 	}
 	if allNonTarget {
 		return TypeNonTarget
 	}
 	return TypeUnknown
+}
+
+func isFalsyLiteralNode(node *ast.Node) bool {
+	if node == nil {
+		return false
+	}
+	if node.Kind == ast.KindPrefixUnaryExpression {
+		prefix := node.AsPrefixUnaryExpression()
+		if prefix.Operator != ast.KindMinusToken && prefix.Operator != ast.KindPlusToken {
+			return false
+		}
+		operand := ast.SkipParentheses(prefix.Operand)
+		if operand == nil {
+			return false
+		}
+		switch operand.Kind {
+		case ast.KindNumericLiteral:
+			value, ok := ecmascript.StringToNumber(utils.NormalizeNumericLiteral(operand.Text()))
+			return ok && (value == 0 || math.IsNaN(value))
+		case ast.KindBigIntLiteral:
+			return prefix.Operator == ast.KindMinusToken && utils.NormalizeBigIntLiteral(operand.Text()) == "0"
+		default:
+			return false
+		}
+	}
+	switch node.Kind {
+	case ast.KindFalseKeyword:
+		return true
+	case ast.KindStringLiteral, ast.KindNoSubstitutionTemplateLiteral:
+		return node.Text() == ""
+	case ast.KindNumericLiteral:
+		value, ok := ecmascript.StringToNumber(utils.NormalizeNumericLiteral(node.Text()))
+		return ok && (value == 0 || math.IsNaN(value))
+	case ast.KindBigIntLiteral:
+		return utils.NormalizeBigIntLiteral(node.Text()) == "0"
+	}
+	return false
 }

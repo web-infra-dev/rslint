@@ -7,15 +7,30 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
+// StringReceiverOptions controls opt-in syntactic non-string checks in
+// IsKnownNonStringWithOptions. The zero value matches IsKnownNonString.
+type StringReceiverOptions struct {
+	CheckClassSyntax  bool // Classify `new CustomClass()`, `this`, and `super` via local class heritage (excluding String subclasses).
+	CheckObjectSyntax bool // Classify object literals as non-strings.
+}
+
 // IsKnownNonString reports whether node's type is definitely not string-like.
 // It follows local TypeScript annotations and const initializers before using
 // the checker, matching Unicorn's source-only behavior for files that are not
 // part of a configured project. Unknown receivers return false so syntactic
 // string rules can still report them.
 func IsKnownNonString(ctx rule.RuleContext, node *ast.Node) bool {
+	return IsKnownNonStringWithOptions(ctx, node, StringReceiverOptions{})
+}
+
+// IsKnownNonStringWithOptions reports whether node is definitely not
+// string-like, with opt-in syntactic checks beyond IsKnownNonString.
+func IsKnownNonStringWithOptions(ctx rule.RuleContext, node *ast.Node, options StringReceiverOptions) bool {
 	return classifyStringReceiver(ctx, node, &stringReceiverWalkState{
-		visiting: map[*ast.Symbol]bool{},
-		memo:     map[*ast.Symbol]TypeClass{},
+		visiting:          map[*ast.Symbol]bool{},
+		memo:              map[*ast.Symbol]TypeClass{},
+		checkClassSyntax:  options.CheckClassSyntax,
+		checkObjectSyntax: options.CheckObjectSyntax,
 	}) == TypeNonTarget
 }
 
@@ -58,6 +73,8 @@ type stringReceiverWalkState struct {
 	callReturnTypes   bool
 	includeJSDoc      bool
 	followResultTypes bool
+	checkClassSyntax  bool
+	checkObjectSyntax bool
 }
 
 type stringTypeWalkState struct {
@@ -154,6 +171,25 @@ func classifyStringReceiver(ctx rule.RuleContext, node *ast.Node, state *stringR
 	if isSyntacticStringCall(node) {
 		return TypeTarget
 	}
+	if state.checkObjectSyntax && node.Kind == ast.KindObjectLiteralExpression {
+		return TypeNonTarget
+	}
+	if state.checkClassSyntax {
+		switch {
+		case node.Kind == ast.KindThisKeyword:
+			if class := classifyStringThisExpression(ctx, node, state.includeJSDoc); class != TypeUnknown {
+				return class
+			}
+		case node.Kind == ast.KindSuperKeyword:
+			if class := classifyStringSuperExpression(ctx, node); class != TypeUnknown {
+				return class
+			}
+		case ast.IsNewExpression(node):
+			if class := classifyStringClassReference(ctx, node.Expression(), newStringTypeWalkState()); class != TypeUnknown {
+				return class
+			}
+		}
+	}
 
 	if ctx.TypeChecker != nil {
 		return classifyStringType(ctx, node)
@@ -199,8 +235,7 @@ func classifyStringIdentifier(ctx rule.RuleContext, node *ast.Node, state *strin
 	declarationList := declaration.Parent
 	variable := declaration.AsVariableDeclaration()
 	if declarationList == nil || !ast.IsVariableDeclarationList(declarationList) ||
-		ast.IsVarUsing(declarationList) || ast.IsVarAwaitUsing(declarationList) ||
-		declarationList.Flags&ast.NodeFlagsConst == 0 || variable.Name() == nil ||
+		!ast.IsVarConstLike(declarationList) || variable.Name() == nil ||
 		!ast.IsIdentifier(variable.Name()) || variable.Initializer == nil {
 		return TypeUnknown
 	}
@@ -347,11 +382,11 @@ func classifyStringInterface(
 			continue
 		}
 		for _, heritageNode := range clause.Types.Nodes {
-			heritage := heritageNode.AsTypeReferenceNode()
-			if heritage == nil {
+			if heritageNode == nil || heritageNode.Kind != ast.KindTypeReference {
 				classes = append(classes, TypeUnknown)
 				continue
 			}
+			heritage := heritageNode.AsTypeReferenceNode()
 			classes = append(classes, classifyStringTypeReference(ctx, heritage.TypeName, state))
 		}
 	}
@@ -359,6 +394,32 @@ func classifyStringInterface(
 		return TypeNonTarget
 	}
 	return combineStringIntersection(classes)
+}
+
+func classifyStringThisExpression(ctx rule.RuleContext, node *ast.Node, includeJSDoc bool) TypeClass {
+	kind, target := resolveThisBinding(node)
+	switch kind {
+	case thisBindingExplicitType:
+		return classifyStringTypeSyntax(ctx, target, newStringTypeWalkState(), includeJSDoc)
+	case thisBindingClass:
+		return classifyStringClass(ctx, target, newStringTypeWalkState(), false)
+	case thisBindingStaticOrObject:
+		return TypeNonTarget
+	default:
+		return TypeUnknown
+	}
+}
+
+func classifyStringSuperExpression(ctx rule.RuleContext, node *ast.Node) TypeClass {
+	kind, target := resolveSuperBinding(node)
+	switch kind {
+	case thisBindingClass:
+		return classifyStringClassReference(ctx, target, newStringTypeWalkState())
+	case thisBindingStaticOrObject:
+		return TypeNonTarget
+	default:
+		return TypeUnknown
+	}
 }
 
 func classifyStringClass(

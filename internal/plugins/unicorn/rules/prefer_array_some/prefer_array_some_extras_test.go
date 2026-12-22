@@ -100,6 +100,14 @@ func TestPreferArraySomeExtras(t *testing.T) {
 		// A `.bind()` call IS possibly a function, so it should still report
 		// (covered in invalid). Here the negative: a non-bind call is skipped.
 		{Code: `array.filter(getPredicate()).length > 0`},
+		// Parenthesized and JSDoc-cast non-function first arguments are skipped.
+		{Code: `array.filter((1)).length > 0`},
+		{Code: `array.filter((("x"))).length > 0`},
+		{Code: `array.filter((null)).length > 0`},
+		{Code: `array.filter((getPredicate())).length > 0`},
+		{Code: `array.filter(/** @type {any} */ (1)).length > 0`, FileName: "file.js"},
+		// Disposable non-array class resource is skipped safely.
+		{Code: `class View { [Symbol.asyncDispose]() {} filter(fn) { return [1]; } } async function run() { await using view = new View(); return view.filter(Boolean).length > 0; }`, FileName: "file.js"},
 	}, []rule_tester.InvalidTestCase{
 		// ---- Dimension 4: parenthesized receiver in boolean position ----
 		{
@@ -140,6 +148,9 @@ func TestPreferArraySomeExtras(t *testing.T) {
 		// ---- Locks in filter().length arm: `.bind()` arg is a possible function ----
 		// #1305-style: `array.filter(cb.bind(thisArg)).length > 0` reports.
 		{Code: `array.filter(cb.bind(thisArg)).length > 0`, Output: []string{`array.some(cb.bind(thisArg))`}, Errors: []rule_tester.InvalidTestCaseError{{MessageId: messageFilter}}},
+		{Code: `array.filter((cb.bind(thisArg))).length > 0`, Output: []string{`array.some((cb.bind(thisArg)))`}, Errors: []rule_tester.InvalidTestCaseError{{MessageId: messageFilter}}},
+		// TypeScript assertion stays unknown (ESTree TSAsExpression).
+		{Code: `array.filter(('a' as any)).length > 0`, Output: []string{`array.some(('a' as any))`}, Errors: []rule_tester.InvalidTestCaseError{{MessageId: messageFilter}}},
 
 		// ---- Locks in filter().length arm: `!== 0` operator ----
 		{Code: `array.filter(fn).length !== 0`, Output: []string{`array.some(fn)`}, Errors: []rule_tester.InvalidTestCaseError{{MessageId: messageFilter}}},
@@ -147,6 +158,13 @@ func TestPreferArraySomeExtras(t *testing.T) {
 		// ---- Real-user: logical-expression boolean context (&& / ||) ----
 		// `x && foo.find(fn)` where the whole thing is a control-flow test.
 		{Code: `if (x && foo.find(fn)) {}`, Errors: []rule_tester.InvalidTestCaseError{findErrorExtras(`if (x && foo.some(fn)) {}`)}},
+		// Disposable Array subclass keeps reporting.
+		{
+			Code:     `class Batch extends Array { [Symbol.dispose]() { this.length = 0; } } function run() { using items = new Batch(1, 2, 3); return items.filter(Boolean).length > 0; }`,
+			FileName: "file.js",
+			Output:   []string{`class Batch extends Array { [Symbol.dispose]() { this.length = 0; } } function run() { using items = new Batch(1, 2, 3); return items.some(Boolean); }`},
+			Errors:   []rule_tester.InvalidTestCaseError{{MessageId: messageFilter}},
+		},
 	})
 }
 
@@ -327,7 +345,12 @@ func TestPreferArraySomeReassignedFactoryWithoutChecker(t *testing.T) {
 		ctx.TypeChecker = nil
 		return prefer_array_some.PreferArraySomeRule.Run(ctx, options)
 	}
-	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &testRule, nil, []rule_tester.InvalidTestCase{
+	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &testRule, []rule_tester.ValidTestCase{
+		// Immutable `using` and `await using` custom resources must not
+		// get a crashing `.some()` autofix when type information is absent.
+		{Code: "class View { [Symbol.dispose]() {} filter(fn) { return [42].filter(fn); } } async function read() { await using view = new View(); return view.filter(Boolean).length > 0; }", FileName: "case.js"},
+		{Code: "class View { [Symbol.dispose]() {} filter(fn) { return [42].filter(fn); } } function read() { using view = new View(); return view.filter(Boolean).length > 0; }", FileName: "case.js"},
+	}, []rule_tester.InvalidTestCase{
 		// Reassignment invalidates the original factory return annotation.
 		{Code: "/** @returns {Set<number>} */ function make() { return new Set(); } make = () => [1]; const array = make(); if (array.find(Boolean)) {}", FileName: "case.js", Errors: []rule_tester.InvalidTestCaseError{findErrorExtras("/** @returns {Set<number>} */ function make() { return new Set(); } make = () => [1]; const array = make(); if (array.some(Boolean)) {}")}},
 	})

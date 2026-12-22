@@ -68,7 +68,9 @@ var NoMagicArrayFlatDepthRule = rule.Rule{
 				// reportable, but receivers like `new Set()` are skipped, and
 				// directly-visible mismatches like `"x".flat(2)` or
 				// `({flat(){}}).flat(2)` are always reported.
-				if unicornutil.ShouldSkipKnownNonArrayReceiver(ctx, call.Object) {
+				if unicornutil.ShouldSkipKnownNonArrayReceiverWithOptions(ctx, call.Object, unicornutil.ArrayReceiverOptions{
+					ConstOnlyBindings: true,
+				}) {
 					return
 				}
 

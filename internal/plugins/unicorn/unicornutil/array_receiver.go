@@ -2,6 +2,7 @@ package unicornutil
 
 import (
 	"math"
+	"math/big"
 	"slices"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -50,8 +51,13 @@ type ArrayReceiverOptions struct {
 	CheckClassHeritage         bool
 	CheckClassSyntax           bool
 	CheckInterfaceHeritage     bool
+	ConstOnlyBindings          bool // Follow only `const` bindings (excluding `using` / `await using`).
 	ReadJSDoc                  bool
 	TreatMixedUnionAsNonTarget bool
+	UseTypeInformation         bool // Always consult annotations and TypeChecker, even in `.js` files.
+	allowFalsyInMixedUnion     bool
+	stripNullishExpressions    bool
+	skipUnknownNewFallback     bool
 	preferKnownAnnotationNames bool
 	treatMixedUnionAsTarget    bool
 }
@@ -111,6 +117,7 @@ const (
 	arrayClassTarget    = TypeTarget
 	arrayClassNonTarget = TypeNonTarget
 	arrayClassNullish   = TypeNullish
+	arrayClassFalsy     = typeFalsy
 )
 
 var arrayTargets = utils.NewSetFromItems("Array", "ReadonlyArray")
@@ -148,11 +155,14 @@ func IsTypedArrayName(name string) bool {
 	return slices.Contains(typedArrayNames, name)
 }
 
-type arrayReceiverStaticEvaluatorFileCacheKey struct{}
+type arrayReceiverStaticEvaluatorFileCacheKey struct {
+	hasTypeChecker bool
+}
 type arrayReceiverCacheKey struct {
 	targetNames, nonTargetNames *utils.Set[string]
 	options                     ArrayReceiverOptions
 	useTypeInformation          bool
+	hasTypeChecker              bool
 }
 
 type arrayReceiverWalkState struct {
@@ -210,7 +220,7 @@ func classifyArrayReceiver(ctx rule.RuleContext, node *ast.Node, targetNames, no
 
 func classifyArrayReceiverWithOptions(ctx rule.RuleContext, node *ast.Node, targetNames, nonTargetNames *utils.Set[string], options ArrayReceiverOptions) arrayClass {
 	return classifyArrayReceiverInner(ctx, node, targetNames, nonTargetNames, &arrayReceiverWalkState{
-		useTypeInformation: !isSourceOnlyFile(ctx),
+		useTypeInformation: options.UseTypeInformation || !isSourceOnlyFile(ctx),
 		options:            options,
 	})
 }
@@ -278,6 +288,13 @@ func classifyArrayReceiverInner(
 		return classifyArrayReceiverInner(ctx, node.Expression(), targetNames, nonTargetNames, state)
 	}
 
+	if state.options.stripNullishExpressions &&
+		(node.Kind == ast.KindNullKeyword || node.Kind == ast.KindVoidExpression) {
+		return arrayClassNullish
+	}
+	if state.options.allowFalsyInMixedUnion && isFalsyLiteralNode(node) {
+		return arrayClassFalsy
+	}
 	if isDirectNonArrayExpression(node) {
 		return arrayClassNonTarget
 	}
@@ -285,6 +302,12 @@ func classifyArrayReceiverInner(
 	if ast.IsIdentifier(node) {
 		if class := classifyArrayIdentifier(ctx, node, targetNames, nonTargetNames, state); class != arrayClassUnknown {
 			return class
+		}
+		if state.options.stripNullishExpressions && node.Text() == "undefined" && isUnshadowedGlobal(ctx, node) {
+			return arrayClassNullish
+		}
+		if state.options.allowFalsyInMixedUnion && node.Text() == "NaN" && isUnshadowedGlobal(ctx, node) {
+			return arrayClassFalsy
 		}
 	}
 	if ast.IsCallExpression(node) && !ast.IsOptionalChain(node) && (state.options.ReadJSDoc || (state.useTypeInformation && ctx.TypeChecker == nil)) {
@@ -309,11 +332,7 @@ func classifyArrayReceiverInner(
 			return classifyArrayReceiverInner(ctx, binary.Right, targetNames, nonTargetNames, state)
 		}
 		if state.options.CheckArrayProducers && ast.IsLogicalOrCoalescingBinaryOperator(operator) {
-			class := combineSourceTypeUnion([]TypeClass{
-				classifyArrayReceiverInner(ctx, binary.Left, targetNames, nonTargetNames, state),
-				classifyArrayReceiverInner(ctx, binary.Right, targetNames, nonTargetNames, state),
-			}, arrayTypeOptions(targetNames, nonTargetNames, state.options))
-			if class != arrayClassUnknown {
+			if class := classifyLogicalArrayReceiver(ctx, binary, targetNames, nonTargetNames, state); class != arrayClassUnknown {
 				return class
 			}
 		}
@@ -349,6 +368,16 @@ func classifyArrayReceiverInner(
 			if isArray, known := staticEvaluator.EvalArrayValue(node); known {
 				if isArray {
 					return arrayClassTarget
+				}
+				if state.options.stripNullishExpressions || state.options.allowFalsyInMixedUnion {
+					if value, ok := staticEvaluator.EvalValue(node); ok {
+						if state.options.stripNullishExpressions && staticeval.IsNullishStaticValue(value) {
+							return arrayClassNullish
+						}
+						if state.options.allowFalsyInMixedUnion && isFalsyStaticValue(value) {
+							return arrayClassFalsy
+						}
+					}
 				}
 				return arrayClassNonTarget
 			}
@@ -394,7 +423,7 @@ func classifyArrayReceiverInner(
 		}
 	}
 
-	if node.Kind == ast.KindNewExpression {
+	if node.Kind == ast.KindNewExpression && !state.options.skipUnknownNewFallback {
 		return arrayClassNonTarget
 	}
 	// TypeScript assertions are erased at runtime. When an assertion's target
@@ -403,6 +432,13 @@ func classifyArrayReceiverInner(
 	// without requiring every property or element to fold statically.
 	if node.Kind == ast.KindAsExpression || node.Kind == ast.KindTypeAssertionExpression {
 		if inner := utils.SkipAssertionsAndParens(node); inner != nil {
+			if state.options.stripNullishExpressions &&
+				(inner.Kind == ast.KindNullKeyword || inner.Kind == ast.KindVoidExpression) {
+				return arrayClassNullish
+			}
+			if state.options.allowFalsyInMixedUnion && isFalsyLiteralNode(inner) {
+				return arrayClassFalsy
+			}
 			if isDirectNonArrayExpression(inner) {
 				return arrayClassNonTarget
 			}
@@ -414,8 +450,95 @@ func classifyArrayReceiverInner(
 	return arrayClassUnknown
 }
 
+func classifyLogicalArrayReceiver(
+	ctx rule.RuleContext,
+	binary *ast.BinaryExpression,
+	targetNames, nonTargetNames *utils.Set[string],
+	state *arrayReceiverWalkState,
+) arrayClass {
+	operator := binary.OperatorToken.Kind
+	switch operator {
+	case ast.KindQuestionQuestionToken, ast.KindBarBarToken:
+		rightClass := classifyArrayReceiverInner(ctx, binary.Right, targetNames, nonTargetNames, state)
+		canStripLeft := rightClass == arrayClassTarget ||
+			(state.options.stripNullishExpressions && rightClass == arrayClassNullish) ||
+			(state.options.allowFalsyInMixedUnion && rightClass == arrayClassFalsy)
+		if canStripLeft {
+			leftOptions := state.options
+			leftOptions.AllowNullishInMixedUnion = true
+			leftOptions.stripNullishExpressions = true
+			if operator == ast.KindBarBarToken {
+				leftOptions.allowFalsyInMixedUnion = true
+			}
+			leftClass := classifyArrayReceiverWithChildOptions(ctx, binary.Left, targetNames, nonTargetNames, state, leftOptions)
+			if leftClass == arrayClassNullish || (operator == ast.KindBarBarToken && leftClass == arrayClassFalsy) {
+				return rightClass
+			}
+			if leftClass == arrayClassTarget || leftClass == arrayClassNonTarget ||
+				leftOptions == state.options || !state.options.TreatMixedUnionAsNonTarget {
+				return combineSourceTypeUnion(
+					[]TypeClass{leftClass, rightClass},
+					arrayTypeOptions(targetNames, nonTargetNames, state.options),
+				)
+			}
+		}
+		return combineSourceTypeUnion([]TypeClass{
+			classifyArrayReceiverInner(ctx, binary.Left, targetNames, nonTargetNames, state),
+			rightClass,
+		}, arrayTypeOptions(targetNames, nonTargetNames, state.options))
+	default:
+		return combineSourceTypeUnion([]TypeClass{
+			classifyArrayReceiverInner(ctx, binary.Left, targetNames, nonTargetNames, state),
+			classifyArrayReceiverInner(ctx, binary.Right, targetNames, nonTargetNames, state),
+		}, arrayTypeOptions(targetNames, nonTargetNames, state.options))
+	}
+}
+
+func classifyArrayReceiverWithChildOptions(
+	ctx rule.RuleContext,
+	node *ast.Node,
+	targetNames, nonTargetNames *utils.Set[string],
+	state *arrayReceiverWalkState,
+	options ArrayReceiverOptions,
+) arrayClass {
+	if options == state.options {
+		return classifyArrayReceiverInner(ctx, node, targetNames, nonTargetNames, state)
+	}
+	child := arrayReceiverWalkState{
+		options:            options,
+		useTypeInformation: state.useTypeInformation,
+		visitingBuf:        state.visitingBuf,
+		visitingLen:        state.visitingLen,
+		depth:              state.depth,
+		steps:              state.steps,
+	}
+	if len(state.visitingOverflow) > 0 {
+		child.visitingOverflow = slices.Clone(state.visitingOverflow)
+	}
+	class := classifyArrayReceiverInner(ctx, node, targetNames, nonTargetNames, &child)
+	state.steps = child.steps
+	state.hitCycle = state.hitCycle || child.hitCycle
+	state.hitLimit = state.hitLimit || child.hitLimit
+	return class
+}
+
+func isFalsyStaticValue(value any) bool {
+	switch v := value.(type) {
+	case bool:
+		return !v
+	case string:
+		return v == ""
+	case *big.Int:
+		return v != nil && v.Sign() == 0
+	}
+	if num, ok := staticeval.StaticNumberValue(value); ok {
+		return num == 0 || math.IsNaN(num)
+	}
+	return false
+}
+
 func arrayReceiverStaticEvaluator(ctx rule.RuleContext) *staticeval.StaticStringEvaluator {
-	return rule.CachedByFile(ctx, arrayReceiverStaticEvaluatorFileCacheKey{}, func() *staticeval.StaticStringEvaluator {
+	return rule.CachedByFile(ctx, arrayReceiverStaticEvaluatorFileCacheKey{hasTypeChecker: ctx.TypeChecker != nil}, func() *staticeval.StaticStringEvaluator {
 		evaluator := staticeval.NewStaticStringEvaluatorWithReferenceResolver(
 			ctx.TypeChecker, ctx.SourceFile, ctx.Refs,
 		)
@@ -629,7 +752,8 @@ func staticPrimitiveArguments(evaluator *staticeval.StaticStringEvaluator, argum
 
 func isUnshadowedGlobal(ctx rule.RuleContext, identifier *ast.Node) bool {
 	name := identifier.AsIdentifier().Text
-	return ctx.Globals.Access(name).IsDeclared() && ctx.Refs != nil &&
+	return identifier.Flags&ast.NodeFlagsInWithStatement == 0 &&
+		ctx.Globals.Access(name).IsDeclared() && ctx.Refs != nil &&
 		ctx.Refs.IsGlobalNameReference(identifier, name, staticCallGlobalMeaning)
 }
 
@@ -665,7 +789,7 @@ func classifyArrayIdentifier(
 		// Const initializer proofs are independent of where the binding is read.
 		// Receiver policies and target types can produce different proofs.
 		if state.memo == nil {
-			key := arrayReceiverCacheKey{targetNames, nonTargetNames, state.options, state.useTypeInformation}
+			key := arrayReceiverCacheKey{targetNames, nonTargetNames, state.options, state.useTypeInformation, ctx.TypeChecker != nil}
 			state.memo = rule.CachedByFile(ctx, key, func() map[*ast.Symbol]arrayClass {
 				return map[*ast.Symbol]arrayClass{}
 			})
@@ -712,14 +836,32 @@ func classifyArrayIdentifier(
 	declarationList := declaration.Parent
 	variable := declaration.AsVariableDeclaration()
 	if declarationList == nil || !ast.IsVariableDeclarationList(declarationList) ||
-		(!state.useTypeInformation && (ast.IsVarUsing(declarationList) || ast.IsVarAwaitUsing(declarationList))) ||
-		declarationList.Flags&ast.NodeFlagsConst == 0 || variable.Name() == nil ||
-		!ast.IsIdentifier(variable.Name()) || variable.Initializer == nil {
+		variable.Name() == nil || !ast.IsIdentifier(variable.Name()) || variable.Initializer == nil {
+		return arrayClassUnknown
+	}
+	isConst := ast.IsVarConst(declarationList)
+	if state.options.ConstOnlyBindings {
+		if !isConst {
+			return arrayClassUnknown
+		}
+	} else if !isConst && !ast.IsVarConstLike(declarationList) {
 		return arrayClassUnknown
 	}
 	prevCycle, prevLimit := state.hitCycle, state.hitLimit
 	state.hitCycle, state.hitLimit = false, false
-	class := classifyArrayReceiverInner(ctx, variable.Initializer, targetNames, nonTargetNames, state)
+	var class arrayClass
+	if !isConst {
+		// For `using` / `await using` resource bindings, check class ancestry
+		// before ruling out a constructor initializer so disposable Array
+		// subclasses keep reporting while non-array resources remain guarded.
+		initOptions := state.options
+		initOptions.CheckClassHeritage = true
+		initOptions.CheckClassSyntax = true
+		initOptions.skipUnknownNewFallback = true
+		class = classifyArrayReceiverWithChildOptions(ctx, variable.Initializer, targetNames, nonTargetNames, state, initOptions)
+	} else {
+		class = classifyArrayReceiverInner(ctx, variable.Initializer, targetNames, nonTargetNames, state)
+	}
 	subCycle, subLimit := state.hitCycle, state.hitLimit
 	state.hitCycle = prevCycle || subCycle
 	state.hitLimit = prevLimit || subLimit
@@ -997,6 +1139,7 @@ func arrayTypeOptions(targetNames, nonTargetNames *utils.Set[string], options Ar
 		NonTargetTypeNames:         nonTargetNames,
 		HeritageSymbolFlags:        heritage,
 		AllowNullishInMixedUnion:   options.AllowNullishInMixedUnion,
+		allowFalsyInMixedUnion:     options.allowFalsyInMixedUnion,
 		TreatMixedUnionAsNonTarget: options.TreatMixedUnionAsNonTarget,
 		PreferKnownAnnotationNames: options.preferKnownAnnotationNames,
 		TreatMixedUnionAsTarget:    options.treatMixedUnionAsTarget,
@@ -1011,93 +1154,128 @@ func classifyArrayType(ctx rule.RuleContext, t *checker.Type, targetNames *utils
 	return ClassifyType(ctx, t, typeOptions)
 }
 
-func classifyThisExpression(ctx rule.RuleContext, node *ast.Node, options TypeClassifierOptions) arrayClass {
+type thisBindingKind uint8
+
+const (
+	thisBindingUnknown thisBindingKind = iota
+	thisBindingExplicitType
+	thisBindingClass
+	thisBindingStaticOrObject
+)
+
+func resolveThisBinding(node *ast.Node) (thisBindingKind, *ast.Node) {
 	if node == nil || node.Parent == nil {
-		return arrayClassUnknown
+		return thisBindingUnknown, nil
 	}
 	container := ast.GetThisContainer(node, false, false)
 	if container == nil {
-		return arrayClassUnknown
+		return thisBindingUnknown, nil
 	}
 	switch container.Kind {
 	case ast.KindClassStaticBlockDeclaration:
-		return arrayClassNonTarget
+		return thisBindingStaticOrObject, nil
 	case ast.KindPropertyDeclaration:
 		if ast.HasStaticModifier(container) {
-			return arrayClassNonTarget
+			return thisBindingStaticOrObject, nil
 		}
 		if container.Parent != nil && ast.IsClassLike(container.Parent) {
-			return classifyClassExpression(ctx, container.Parent, options)
+			return thisBindingClass, container.Parent
 		}
-		return arrayClassUnknown
+		return thisBindingUnknown, nil
 	case ast.KindConstructor:
 		if container.Parent != nil && ast.IsClassLike(container.Parent) {
-			return classifyClassExpression(ctx, container.Parent, options)
+			return thisBindingClass, container.Parent
 		}
-		return arrayClassUnknown
+		return thisBindingUnknown, nil
 	case ast.KindMethodDeclaration, ast.KindGetAccessor, ast.KindSetAccessor:
-		if class, ok := classifyExplicitThisParameter(ctx, container, options); ok {
-			return class
+		if thisType := explicitThisParameterType(container); thisType != nil {
+			return thisBindingExplicitType, thisType
 		}
 		if container.Parent == nil {
-			return arrayClassUnknown
+			return thisBindingUnknown, nil
 		}
 		if container.Parent.Kind == ast.KindObjectLiteralExpression {
-			return arrayClassNonTarget
+			return thisBindingStaticOrObject, nil
 		}
 		if ast.IsClassLike(container.Parent) {
 			if ast.HasStaticModifier(container) {
-				return arrayClassNonTarget
+				return thisBindingStaticOrObject, nil
 			}
-			return classifyClassExpression(ctx, container.Parent, options)
+			return thisBindingClass, container.Parent
 		}
-		return arrayClassUnknown
+		return thisBindingUnknown, nil
 	case ast.KindFunctionDeclaration, ast.KindFunctionExpression:
-		if class, ok := classifyExplicitThisParameter(ctx, container, options); ok {
-			return class
+		if thisType := explicitThisParameterType(container); thisType != nil {
+			return thisBindingExplicitType, thisType
 		}
 		if container.Kind == ast.KindFunctionExpression {
 			if prop := utils.ESTreeParent(container); prop != nil &&
 				prop.Kind == ast.KindPropertyAssignment &&
 				utils.ESTreeRuntimeExpression(prop.Initializer()) == container &&
 				prop.Parent != nil && prop.Parent.Kind == ast.KindObjectLiteralExpression {
-				return arrayClassNonTarget
+				return thisBindingStaticOrObject, nil
 			}
 		}
-		return arrayClassUnknown
+		return thisBindingUnknown, nil
+	default:
+		return thisBindingUnknown, nil
+	}
+}
+
+func explicitThisParameterType(fn *ast.Node) *ast.Node {
+	thisParam := ast.GetThisParameter(fn)
+	if thisParam == nil || thisParam.Type() == nil || utils.IsJSDocSyntaxNode(thisParam) {
+		return nil
+	}
+	// `this: this` preserves the enclosing class/object receiver.
+	if ast.SkipTypeParentheses(thisParam.Type()).Kind == ast.KindThisType {
+		return nil
+	}
+	return thisParam.Type()
+}
+
+func resolveSuperBinding(node *ast.Node) (thisBindingKind, *ast.Node) {
+	if node == nil || node.Parent == nil {
+		return thisBindingUnknown, nil
+	}
+	container := ast.GetSuperContainer(node, false)
+	if container == nil {
+		return thisBindingUnknown, nil
+	}
+	if container.Kind == ast.KindClassStaticBlockDeclaration || ast.HasStaticModifier(container) {
+		return thisBindingStaticOrObject, nil
+	}
+	if container.Parent != nil && ast.IsClassLike(container.Parent) {
+		if base := ast.GetClassExtendsHeritageElement(container.Parent); base != nil {
+			return thisBindingClass, base.AsExpressionWithTypeArguments().Expression
+		}
+		return thisBindingStaticOrObject, nil
+	}
+	return thisBindingUnknown, nil
+}
+
+func classifyThisExpression(ctx rule.RuleContext, node *ast.Node, options TypeClassifierOptions) arrayClass {
+	kind, target := resolveThisBinding(node)
+	switch kind {
+	case thisBindingExplicitType:
+		return ClassifyTypeAnnotation(ctx, target, options)
+	case thisBindingClass:
+		return classifyClassExpression(ctx, target, options)
+	case thisBindingStaticOrObject:
+		return arrayClassNonTarget
 	default:
 		return arrayClassUnknown
 	}
 }
 
-func classifyExplicitThisParameter(ctx rule.RuleContext, fn *ast.Node, options TypeClassifierOptions) (arrayClass, bool) {
-	thisParam := ast.GetThisParameter(fn)
-	if thisParam == nil || thisParam.Type() == nil || utils.IsJSDocSyntaxNode(thisParam) {
-		return arrayClassUnknown, false
-	}
-	// `this: this` preserves the enclosing class/object receiver.
-	if ast.SkipTypeParentheses(thisParam.Type()).Kind == ast.KindThisType {
-		return arrayClassUnknown, false
-	}
-	return ClassifyTypeAnnotation(ctx, thisParam.Type(), options), true
-}
-
 func classifySuperExpression(ctx rule.RuleContext, node *ast.Node, options TypeClassifierOptions) arrayClass {
-	if node == nil || node.Parent == nil {
+	kind, target := resolveSuperBinding(node)
+	switch kind {
+	case thisBindingClass:
+		return classifyClassExpression(ctx, target, options)
+	case thisBindingStaticOrObject:
+		return arrayClassNonTarget
+	default:
 		return arrayClassUnknown
 	}
-	container := ast.GetSuperContainer(node, false)
-	if container == nil {
-		return arrayClassUnknown
-	}
-	if container.Kind == ast.KindClassStaticBlockDeclaration || ast.HasStaticModifier(container) {
-		return arrayClassNonTarget
-	}
-	if container.Parent != nil && ast.IsClassLike(container.Parent) {
-		if base := ast.GetClassExtendsHeritageElement(container.Parent); base != nil {
-			return classifyClassExpression(ctx, base.AsExpressionWithTypeArguments().Expression, options)
-		}
-		return arrayClassNonTarget
-	}
-	return arrayClassUnknown
 }
