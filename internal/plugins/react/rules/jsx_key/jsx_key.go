@@ -222,9 +222,14 @@ var JsxKeyRule = rule.Rule{
 			if len(jsxEls) == 0 {
 				return
 			}
-			var keysByText map[string][]*ast.Node
+			type keyedAttr struct {
+				attr *ast.Node
+				text string
+			}
+			var keyCounts map[string]int
+			var keyedAttrs []keyedAttr
 			if opts.warnOnDuplicates {
-				keysByText = map[string][]*ast.Node{}
+				keyCounts = map[string]int{}
 			}
 			for _, el := range jsxEls {
 				attrs := getJsxAttributeProps(el)
@@ -238,7 +243,8 @@ var JsxKeyRule = rule.Rule{
 				for _, k := range keyAttrs {
 					if opts.warnOnDuplicates {
 						text := keyValueText(ctx.SourceFile, k)
-						keysByText[text] = append(keysByText[text], k)
+						keyCounts[text]++
+						keyedAttrs = append(keyedAttrs, keyedAttr{attr: k, text: text})
 					}
 					if opts.checkKeyMustBeforeSpread && isKeyAfterSpread(attrs) {
 						// Upstream reports on the container (the array or
@@ -247,12 +253,10 @@ var JsxKeyRule = rule.Rule{
 					}
 				}
 			}
-			for _, group := range keysByText {
-				if len(group) <= 1 {
-					continue
-				}
-				for _, attr := range group {
-					reportNonUniqueKeys(attr)
+			// Emit duplicate-key diagnostics in source order rather than map order.
+			for _, item := range keyedAttrs {
+				if keyCounts[item.text] > 1 {
+					reportNonUniqueKeys(item.attr)
 				}
 			}
 		}

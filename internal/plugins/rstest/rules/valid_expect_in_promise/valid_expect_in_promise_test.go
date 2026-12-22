@@ -1,11 +1,19 @@
 package valid_expect_in_promise_test
 
 import (
+	"slices"
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/scanner"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/rstest/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/rstest/rules/valid_expect_in_promise"
+	lintprogram "github.com/web-infra-dev/rslint/internal/program"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestValidExpectInPromiseRule(t *testing.T) {
@@ -465,4 +473,68 @@ func TestValidExpectInPromiseRstackTestModule(t *testing.T) {
 			},
 		},
 	)
+}
+
+func TestValidExpectInPromiseDeterministicOrder(t *testing.T) {
+	t.Parallel()
+
+	const code = `function shared(v) { assert.equal(v, 1); }
+test("one", () => { promise.then(shared); });
+test("two", () => { promise.then(shared); });
+test("three", () => { promise.then(shared); });
+test("four", () => { promise.then(shared); });
+`
+	root := fixtures.GetRootDir()
+	filePath := tspath.ResolvePath(root.Dir, "determinism.ts")
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{filePath: code})
+	host := hostfs.CreateCompilerHost(root.Dir, fs)
+	compilerProgram, err := hostfs.CreateProgram(true, fs, root.Dir, "tsconfig.json", host)
+	if err != nil {
+		t.Fatalf("CreateProgram failed: %v", err)
+	}
+	prog := lintprogram.NewFromCompiler(compilerProgram)
+
+	type diagPos struct {
+		line int
+		col  int
+		id   string
+	}
+	expected := []diagPos{
+		{line: 2, col: 21, id: "expectInFloatingPromise"},
+		{line: 3, col: 21, id: "expectInFloatingPromise"},
+		{line: 4, col: 23, id: "expectInFloatingPromise"},
+		{line: 5, col: 22, id: "expectInFloatingPromise"},
+	}
+
+	for iter := range 50 {
+		var got []diagPos
+		linter.LintSingleFile(linter.LintSingleFileOptions{
+			Program:     prog,
+			File:        filePath,
+			HasTypeInfo: true,
+			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+				return []rule.ConfiguredRule{{
+					Name:     valid_expect_in_promise.ValidExpectInPromiseRule.Name,
+					Severity: rule.SeverityError,
+					Run: func(ctx rule.RuleContext) rule.RuleListeners {
+						return valid_expect_in_promise.ValidExpectInPromiseRule.Run(ctx, nil)
+					},
+				}}
+			},
+			Consumer: rule.DiagnosticConsumer{
+				Demand: rule.EditDemandNone,
+				Report: func(d rule.RuleDiagnostic) {
+					lineIdx, colIdx := scanner.GetECMALineAndUTF16CharacterOfPosition(d.SourceFile, d.Range.Pos())
+					got = append(got, diagPos{
+						line: lineIdx + 1,
+						col:  int(colIdx) + 1,
+						id:   d.Message.Id,
+					})
+				},
+			},
+		})
+		if !slices.Equal(got, expected) {
+			t.Fatalf("iteration %d: diagnostics order mismatch\ngot:  %#v\nwant: %#v", iter, got, expected)
+		}
+	}
 }

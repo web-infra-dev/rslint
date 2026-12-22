@@ -338,10 +338,26 @@ var NoRedundantTypeConstituentsRule = rule.CreateRule(rule.Rule{
 				checkLiteralTypeOverridesPrimitive(seenStringLiteralTypes, seenStringPrimitiveTypes, "string")
 			},
 			ast.KindUnionType: func(node *ast.Node) {
-				overriddenBigIntTypeNodes := map[*ast.Node][]typeFlagsWithNodeOrType{}
-				overriddenBooleanTypeNodes := map[*ast.Node][]typeFlagsWithNodeOrType{}
-				overriddenNumberTypeNodes := map[*ast.Node][]typeFlagsWithNodeOrType{}
-				overriddenStringTypeNodes := map[*ast.Node][]typeFlagsWithNodeOrType{}
+				type overriddenTypeNode struct {
+					node  *ast.Node
+					flags []typeFlagsWithNodeOrType
+				}
+
+				var overriddenBigIntTypeNodes []overriddenTypeNode
+				var overriddenBooleanTypeNodes []overriddenTypeNode
+				var overriddenNumberTypeNodes []overriddenTypeNode
+				var overriddenStringTypeNodes []overriddenTypeNode
+
+				appendOverridden := func(nodes *[]overriddenTypeNode, typeNode *ast.Node, typePart typeFlagsWithNodeOrType) {
+					if n := len(*nodes); n > 0 && (*nodes)[n-1].node == typeNode {
+						(*nodes)[n-1].flags = append((*nodes)[n-1].flags, typePart)
+						return
+					}
+					*nodes = append(*nodes, overriddenTypeNode{
+						node:  typeNode,
+						flags: []typeFlagsWithNodeOrType{typePart},
+					})
+				}
 
 				seenPrimitiveTypeFlags := checker.TypeFlagsNone
 
@@ -382,15 +398,16 @@ var NoRedundantTypeConstituentsRule = rule.CreateRule(rule.Rule{
 						// For each primitive type of all the seen literal types,
 						// if there was a primitive type seen that overrides it,
 						// upsert the literal text and primitive type under the backing type node
+						// in source order so reporting is deterministic.
 						switch typePart.flags {
 						case checker.TypeFlagsBigIntLiteral:
-							overriddenBigIntTypeNodes[typeNode] = append(overriddenBigIntTypeNodes[typeNode], typePart)
+							appendOverridden(&overriddenBigIntTypeNodes, typeNode, typePart)
 						case checker.TypeFlagsBooleanLiteral:
-							overriddenBooleanTypeNodes[typeNode] = append(overriddenBooleanTypeNodes[typeNode], typePart)
+							appendOverridden(&overriddenBooleanTypeNodes, typeNode, typePart)
 						case checker.TypeFlagsNumberLiteral:
-							overriddenNumberTypeNodes[typeNode] = append(overriddenNumberTypeNodes[typeNode], typePart)
+							appendOverridden(&overriddenNumberTypeNodes, typeNode, typePart)
 						case checker.TypeFlagsStringLiteral, checker.TypeFlagsTemplateLiteral:
-							overriddenStringTypeNodes[typeNode] = append(overriddenStringTypeNodes[typeNode], typePart)
+							appendOverridden(&overriddenStringTypeNodes, typeNode, typePart)
 						}
 
 						seenPrimitiveTypeFlags |= typePart.flags & (checker.TypeFlagsBigInt | checker.TypeFlagsBoolean | checker.TypeFlagsNumber | checker.TypeFlagsString)
@@ -401,16 +418,15 @@ var NoRedundantTypeConstituentsRule = rule.CreateRule(rule.Rule{
 				// group those literals by their primitive type,
 				// then report each primitive type with all its literals
 
-				checkOverriddenTypes := func(primitiveFlag checker.TypeFlags, overriddenNodes map[*ast.Node][]typeFlagsWithNodeOrType, primitiveName string) {
+				checkOverriddenTypes := func(primitiveFlag checker.TypeFlags, overriddenNodes []overriddenTypeNode, primitiveName string) {
 					if seenPrimitiveTypeFlags&primitiveFlag == 0 {
 						return
 					}
 
-					for typeNode, typeFlags := range overriddenNodes {
-						ctx.ReportNode(typeNode, buildLiteralOverriddenMessage(strings.Join(utils.Map(typeFlags, func(t typeFlagsWithNodeOrType) string {
+					for _, entry := range overriddenNodes {
+						ctx.ReportNode(entry.node, buildLiteralOverriddenMessage(strings.Join(utils.Map(entry.flags, func(t typeFlagsWithNodeOrType) string {
 							return t.ToString(ctx.TypeChecker)
 						}), " | "), primitiveName))
-
 					}
 				}
 
