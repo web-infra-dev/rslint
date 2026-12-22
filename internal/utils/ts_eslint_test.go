@@ -403,3 +403,211 @@ func TestIsGuaranteedSafeLiteral(t *testing.T) {
 		})
 	}
 }
+
+func TestGetNameFromMember(t *testing.T) {
+	t.Parallel()
+
+	if name, kind := GetNameFromMember(nil, nil); name != "" || kind != MemberNameTypeExpression {
+		t.Fatalf("GetNameFromMember(nil, nil) = (%q, %v), want (\"\", MemberNameTypeExpression)", name, kind)
+	}
+
+	code := `
+class C {
+  normal() {}
+  #priv() {}
+  get 'singleFoo'() { return 1; }
+  set "doubleFoo"(v: number) {}
+  'kebab-name'() {}
+  '#private'() {}
+  ""() {}
+  1() {}
+  0x10() {}
+  ['computedFoo']() {}
+  [('parenFoo')]() {}
+  [(('paren-kebab'))]() {}
+  [(1)]() {}
+  [(0x10)]() {}
+  [true]() {}
+  [false]() {}
+  [null]() {}
+  [1n]() {}
+  [/a/mi]() {}
+  [` + "`tpl`" + `]() {}
+  [ ` + "`tpl`" + ` ]() {}
+  [Symbol.iterator]() {}
+  [ Symbol.iterator ]() {}
+  [(Symbol.iterator)]() {}
+  [dynamicKey]() {}
+}
+`
+	sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/test.ts",
+		PathKey:  "/test.ts",
+	}, code, core.ScriptKindTS)
+
+	classDecl := findFirstNodeOfKind(t, sourceFile, ast.KindClassDeclaration)
+	members := classDecl.Members()
+	want := []struct {
+		name     string
+		nameType MemberNameType
+	}{
+		{"normal", MemberNameTypeNormal},
+		{"#priv", MemberNameTypePrivate},
+		{"singleFoo", MemberNameTypeNormal},
+		{"doubleFoo", MemberNameTypeNormal},
+		{`"kebab-name"`, MemberNameTypeQuoted},
+		{`"#private"`, MemberNameTypeQuoted},
+		{`""`, MemberNameTypeQuoted},
+		{`"1"`, MemberNameTypeQuoted},
+		{`"16"`, MemberNameTypeQuoted},
+		{"computedFoo", MemberNameTypeNormal},
+		{"parenFoo", MemberNameTypeNormal},
+		{`"paren-kebab"`, MemberNameTypeQuoted},
+		{`"1"`, MemberNameTypeQuoted},
+		{`"16"`, MemberNameTypeQuoted},
+		{"true", MemberNameTypeNormal},
+		{"false", MemberNameTypeNormal},
+		{"null", MemberNameTypeNormal},
+		{`"1"`, MemberNameTypeQuoted},
+		{`"/a/im"`, MemberNameTypeQuoted},
+		{"`tpl`", MemberNameTypeExpression},
+		{"`tpl`", MemberNameTypeExpression},
+		{"Symbol.iterator", MemberNameTypeExpression},
+		{"Symbol.iterator", MemberNameTypeExpression},
+		{"Symbol.iterator", MemberNameTypeExpression},
+		{"dynamicKey", MemberNameTypeExpression},
+	}
+	if len(members) != len(want) {
+		t.Fatalf("parsed %d class members, want %d", len(members), len(want))
+	}
+	for i, member := range members {
+		gotName, gotType := GetNameFromMember(sourceFile, member.Name())
+		if gotName != want[i].name || gotType != want[i].nameType {
+			t.Errorf("member[%d] (%s): GetNameFromMember() = (%q, %v), want (%q, %v)",
+				i, TrimmedNodeText(sourceFile, member.Name()), gotName, gotType, want[i].name, want[i].nameType)
+		}
+	}
+}
+
+func TestGetStaticExpressionValueParenthesized(t *testing.T) {
+	t.Parallel()
+
+	if got, ok := GetStaticExpressionValue(nil); ok || got != "" {
+		t.Fatalf("GetStaticExpressionValue(nil) = (%q, %v), want (\"\", false)", got, ok)
+	}
+
+	code := `
+const a = ("foo");
+const b = (("bar"));
+const c = (0x10);
+const d = (` + "`tpl`" + `);
+const e = (true);
+const f = (false);
+const g = (null);
+const h = (1n);
+const i = (/a/mi);
+const j = (dynamic);
+const k = ("foo" as const);
+`
+	sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/test.ts",
+		PathKey:  "/test.ts",
+	}, code, core.ScriptKindTS)
+
+	tests := []struct {
+		text   string
+		want   string
+		wantOK bool
+	}{
+		{text: `("foo")`, want: "foo", wantOK: true},
+		{text: `(("bar"))`, want: "bar", wantOK: true},
+		{text: `(0x10)`, want: "16", wantOK: true},
+		{text: "(`tpl`)", want: "tpl", wantOK: true},
+		{text: `(true)`, want: "true", wantOK: true},
+		{text: `(false)`, want: "false", wantOK: true},
+		{text: `(null)`, want: "null", wantOK: true},
+		{text: `(1n)`, want: "1", wantOK: true},
+		{text: `(/a/mi)`, want: "/a/im", wantOK: true},
+		{text: `(dynamic)`, wantOK: false},
+		{text: `("foo" as const)`, wantOK: false},
+	}
+	for _, tt := range tests {
+		node := findNodeWithText(t, sourceFile, tt.text)
+		got, ok := GetStaticExpressionValue(node)
+		if ok != tt.wantOK || got != tt.want {
+			t.Errorf("GetStaticExpressionValue(%s) = (%q, %v), want (%q, %v)", tt.text, got, ok, tt.want, tt.wantOK)
+		}
+	}
+}
+
+func TestIsArgumentOfSpecificCall(t *testing.T) {
+	t.Parallel()
+
+	if IsArgumentOfSpecificCall(nil, 0, "Object", "defineProperty") {
+		t.Fatal("IsArgumentOfSpecificCall(nil, ...) = true, want false")
+	}
+
+	tsFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/test.ts",
+		PathKey:  "/test.ts",
+	}, `
+Object.defineProperty(obj, "a", { set(v) {} });
+Object.defineProperty(obj, "b", ({ set(v) {} }));
+(Object?.defineProperty)(obj, "c", (({ set(v) {} })));
+Reflect.defineProperty(obj, "d", ({ set(v) {} }));
+Object.create(proto, ({ e: { set(v) {} } }));
+Object.defineProperty(obj, "f", { set(v) {} } as any);
+other.defineProperty(obj, "g", ({ set(v) {} }));
+`, core.ScriptKindTS)
+
+	stmts := tsFile.Statements.Nodes
+	firstObjIn := func(root *ast.Node) *ast.Node {
+		t.Helper()
+		var found *ast.Node
+		VisitDescendants(root, func(node *ast.Node) bool {
+			if found == nil && node.Kind == ast.KindObjectLiteralExpression {
+				found = node
+			}
+			return found == nil
+		})
+		if found == nil {
+			t.Fatal("expected object literal")
+		}
+		return found
+	}
+
+	tests := []struct {
+		stmtIdx int
+		argIdx  int
+		obj     string
+		method  string
+		want    bool
+	}{
+		{0, 2, "Object", "defineProperty", true},
+		{0, 1, "Object", "defineProperty", false},
+		{0, -1, "Object", "defineProperty", false},
+		{1, 2, "Object", "defineProperty", true},
+		{2, 2, "Object", "defineProperty", true},
+		{3, 2, "Reflect", "defineProperty", true},
+		{4, 1, "Object", "create", true},
+		{5, 2, "Object", "defineProperty", false},
+		{6, 2, "Object", "defineProperty", false},
+	}
+	for _, tt := range tests {
+		obj := firstObjIn(stmts[tt.stmtIdx])
+		if got := IsArgumentOfSpecificCall(obj, tt.argIdx, tt.obj, tt.method); got != tt.want {
+			t.Errorf("stmt[%d] IsArgumentOfSpecificCall(idx=%d, %s.%s) = %v, want %v",
+				tt.stmtIdx, tt.argIdx, tt.obj, tt.method, got, tt.want)
+		}
+	}
+
+	// JSDoc @type cast wrapper in JS is transparent in ESTree.
+	jsFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/test.js",
+		PathKey:  "/test.js",
+	}, `Object.defineProperty(obj, "j", /** @type {any} */ ({ set(v) {} }));`, core.ScriptKindJS)
+	jsObj := firstObjIn(jsFile.AsNode())
+	if !IsArgumentOfSpecificCall(jsObj, 2, "Object", "defineProperty") {
+		t.Fatal("expected JSDoc-cast parenthesized argument to match IsArgumentOfSpecificCall")
+	}
+}

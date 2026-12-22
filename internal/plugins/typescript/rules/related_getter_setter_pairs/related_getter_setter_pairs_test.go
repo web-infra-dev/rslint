@@ -241,5 +241,17 @@ declare class Foo {
 				},
 			},
 		},
+		{
+			Code: "interface A {\n  get [`foo`](): string;\n  set [ `foo` ](value: number);\n}\n",
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "mismatch",
+					Line:      2,
+					Column:    18,
+					EndLine:   2,
+					EndColumn: 24,
+				},
+			},
+		},
 	})
 }

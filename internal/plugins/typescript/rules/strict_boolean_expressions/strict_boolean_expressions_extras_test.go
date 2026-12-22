@@ -106,6 +106,8 @@ func TestStrictBooleanExpressionsExtras(t *testing.T) {
 		{Code: "declare function isString(x: unknown): x is string;\n['a', 1, null].filter(isString);"},
 		// Arrow predicate already returning explicit boolean comparison.
 		{Code: "declare const arr: (string | null)[];\narr.filter(x => x === 'a');"},
+		// Object passed to a function may mutate its property from 'some' to 'map' (call escape).
+		{Code: "export {};\nconst methods: { pick: 'some' | 'map' } = { pick: 'some' };\nfunction change(m: typeof methods) { m.pick = 'map'; }\nchange(methods);\nconst xs = [1];\nxs[methods.pick](() => ({}));"},
 
 		// ==== Dimension 4: more wrapper combinations on the test condition ====
 		// `as boolean` then negate.
@@ -218,6 +220,8 @@ func TestStrictBooleanExpressionsExtras(t *testing.T) {
 		{Code: "declare const m: Map<string, number>;\nm.has;"},
 		// Locks in checkArrayMethodCallPredicate predicate-as-identifier-returning-boolean arm.
 		{Code: "declare const pred: (x: number) => boolean;\n[1].filter(pred);"},
+		// Ambient-only `declare const` has no static runtime value; upstream is silent.
+		{Code: "export {};\ndeclare const method: 'filter';\nconst xs = [1];\n(xs[method])(() => ({}));"},
 
 		// Locks in traverseLogical right-operand-is-not-condition arm: top-level `||`.
 		{Code: "declare const a: boolean;\ndeclare const b: number;\na || b;"},
@@ -2051,6 +2055,26 @@ if (tag` + "`hi`" + ` !== "") {}`},
 				MessageId: "conditionErrorNullish", Line: 1, Column: 17, EndLine: 1, EndColumn: 32,
 				Suggestions: []rule_tester.InvalidTestCaseSuggestion{
 					{MessageId: "explicitBooleanReturnType", Output: "[1, null].every((): boolean => undefined);"},
+				},
+			}},
+		},
+
+		// ---- Computed array predicate resolved via staticeval ----
+		{
+			Code: "export {};\nconst methods = { pick: 'filter' } as const;\nconst key = methods.pick;\nconst xs = [1];\nxs[key](() => ({}));",
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "conditionErrorObject", Line: 5, Column: 9, EndLine: 5, EndColumn: 19,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+					{MessageId: "explicitBooleanReturnType", Output: "export {};\nconst methods = { pick: 'filter' } as const;\nconst key = methods.pick;\nconst xs = [1];\nxs[key]((): boolean => ({}));"},
+				},
+			}},
+		},
+		{
+			Code: "export {};\nconst methods = ['filter'] as const;\nconst xs = [1];\nxs[methods[0]](() => ({}));",
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "conditionErrorObject", Line: 4, Column: 16, EndLine: 4, EndColumn: 26,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+					{MessageId: "explicitBooleanReturnType", Output: "export {};\nconst methods = ['filter'] as const;\nconst xs = [1];\nxs[methods[0]]((): boolean => ({}));"},
 				},
 			}},
 		},

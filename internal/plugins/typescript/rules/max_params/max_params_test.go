@@ -82,6 +82,10 @@ class Foo {
 				Options: objectOption(map[string]interface{}{"max": 1}),
 			},
 			{
+				Code:    "function testD(this: (void), a) {}",
+				Options: objectOption(map[string]interface{}{"max": 1}),
+			},
+			{
 				Code:    "function testD(this: void, a) {}",
 				Options: objectOption(map[string]interface{}{"countVoidThis": true, "max": 2}),
 			},

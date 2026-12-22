@@ -96,19 +96,93 @@ func IsESTreeLiteralKind(kind ast.Kind) bool {
 }
 
 // RangeEnclosingDelimiters widens the inner range [start, end) outward to the
-// nearest enclosing `open`/`close` delimiter pair and returns the widened
+// nearest enclosing `open`/`closeCh` delimiter pair and returns the widened
 // offsets. Given the span of a comma-separated list whose own range excludes
 // the surrounding brackets, it scans left from `start` to the `open` byte and
-// right from `end` to the `close` byte, both inclusive, tolerating comments or
-// whitespace between a delimiter and the list. Used to recover
-// bracket-delimited source such as `<T>` type-argument lists and `(…)`
-// parameter lists whose AST node ranges start after the opening bracket.
+// scans right from `end` to `closeCh`, skipping trivia (whitespace and
+// comments) and at most one trailing comma before `closeCh`.
+//
+// The backward search scans raw bytes without full lexical context; callers
+// with an *ast.SourceFile should prefer [RangeEnclosingDelimitersInFile] (or
+// [SliceEnclosingDelimitersInFile]) so opening-delimiter characters inside
+// preceding comments are skipped accurately.
 //
 // ok is false when either delimiter is missing, so callers that build fixer
 // text never emit a silently truncated span.
 func RangeEnclosingDelimiters(text string, start, end int, open byte, closeCh byte) (int, int, bool) {
-	if start > len(text) {
-		start = len(text)
+	start, end, ok := clampDelimiterRange(len(text), start, end)
+	if !ok {
+		return 0, 0, false
+	}
+
+	openPos := start
+	for openPos > 0 && text[openPos-1] != open {
+		openPos--
+	}
+	if openPos == 0 {
+		return 0, 0, false
+	}
+	openPos--
+
+	closeEnd, ok := findCloseDelimiterAtOrAfter(text, end, closeCh)
+	if !ok {
+		return 0, 0, false
+	}
+
+	if openPos > closeEnd {
+		return 0, 0, false
+	}
+	return openPos, closeEnd, true
+}
+
+// RangeEnclosingDelimitersInFile widens the inner range [start, end) outward
+// to the nearest enclosing `open`/`closeCh` delimiter tokens in sourceFile,
+// returning the widened range including both delimiters. It skips comments
+// (including comments containing delimiter characters), whitespace, and at
+// most one trailing comma before `closeCh`, reusing sourceFile's cached token
+// index when comments or non-ASCII trivia sit before `start`.
+//
+// ok is false when sourceFile is nil or either delimiter token is missing.
+func RangeEnclosingDelimitersInFile(sourceFile *ast.SourceFile, start, end int, open byte, closeCh byte) (core.TextRange, bool) {
+	if sourceFile == nil {
+		return core.TextRange{}, false
+	}
+	text := sourceFile.Text()
+	start, end, ok := clampDelimiterRange(len(text), start, end)
+	if !ok {
+		return core.TextRange{}, false
+	}
+
+	openPos, ok := findOpenDelimiterInFile(sourceFile, text, start, open)
+	if !ok {
+		return core.TextRange{}, false
+	}
+
+	closeEnd, ok := findCloseDelimiterAtOrAfter(text, end, closeCh)
+	if !ok {
+		return core.TextRange{}, false
+	}
+
+	if openPos > closeEnd {
+		return core.TextRange{}, false
+	}
+	return core.NewTextRange(openPos, closeEnd), true
+}
+
+// SliceEnclosingDelimitersInFile returns the source text of the range computed
+// by RangeEnclosingDelimitersInFile, including both delimiters. ok is false
+// when sourceFile is nil or either delimiter token is missing.
+func SliceEnclosingDelimitersInFile(sourceFile *ast.SourceFile, start, end int, open byte, closeCh byte) (string, bool) {
+	r, ok := RangeEnclosingDelimitersInFile(sourceFile, start, end, open, closeCh)
+	if !ok {
+		return "", false
+	}
+	return sourceFile.Text()[r.Pos():r.End()], true
+}
+
+func clampDelimiterRange(textLen, start, end int) (int, int, bool) {
+	if start > textLen {
+		start = textLen
 	}
 	if start < 0 {
 		start = 0
@@ -116,30 +190,117 @@ func RangeEnclosingDelimiters(text string, start, end int, open byte, closeCh by
 	if end < 0 {
 		end = 0
 	}
-	if end > len(text) {
-		end = len(text)
+	if end > textLen {
+		end = textLen
 	}
-
-	for start > 0 && text[start-1] != open {
-		start--
-	}
-	if start == 0 {
-		return 0, 0, false // no opening delimiter
-	}
-	start--
-
-	for end < len(text) && text[end] != closeCh {
-		end++
-	}
-	if end == len(text) {
-		return 0, 0, false // no closing delimiter
-	}
-	end++
-
 	if start > end {
 		return 0, 0, false
 	}
 	return start, end, true
+}
+
+func findOpenDelimiterInFile(sourceFile *ast.SourceFile, text string, start int, open byte) (int, bool) {
+	if start <= 0 {
+		return 0, false
+	}
+
+	// Fast path: walk backwards over ASCII whitespace. When no newline is
+	// crossed (or the line containing `open` has no line-comment/hashbang
+	// introducer before `open`) and `open` is not the tail byte of a multi-byte
+	// token (`<<`, `${`), `open` is guaranteed to be the standalone token
+	// immediately preceding `start`.
+	i := start
+	crossedNewline := false
+	for i > 0 {
+		switch text[i-1] {
+		case ' ', '\t', '\v', '\f':
+			i--
+			continue
+		case '\r', '\n':
+			crossedNewline = true
+			i--
+			continue
+		}
+		break
+	}
+	if i > 0 && text[i-1] == open &&
+		isStandaloneOpenDelimiterCandidate(text, i-1, open) &&
+		(!crossedNewline || !linePrefixMayContainComment(text, i-1)) {
+		return i - 1, true
+	}
+
+	// Slow path: reuse sourceFile's cached parser token index (exact
+	// ScriptKind, zero re-parsing) so delimiter characters inside comments,
+	// strings, templates, regexes, or JSX text are never matched.
+	tok, ok := TokenBeforePosition(sourceFile, start)
+	if !ok || tok.End-tok.Start != 1 || text[tok.Start] != open {
+		return 0, false
+	}
+	return tok.Start, true
+}
+
+func isStandaloneOpenDelimiterCandidate(text string, pos int, open byte) bool {
+	if pos <= 0 {
+		return true
+	}
+	switch open {
+	case '<':
+		// Reject `<<` (left shift) as a `<` delimiter; fall back to tokens.
+		return text[pos-1] != '<'
+	case '{':
+		// Reject `${` (template head) as a `{` delimiter; fall back to tokens.
+		return text[pos-1] != '$'
+	default:
+		return true
+	}
+}
+
+func linePrefixMayContainComment(text string, pos int) bool {
+	for i := pos - 1; i >= 0; i-- {
+		c := text[i]
+		if c == '\n' || c == '\r' {
+			return false
+		}
+		// Stop at Unicode line terminators U+2028 / U+2029 (0xE2 0x80 0xA8/0xA9).
+		if i >= 2 && text[i-2] == 0xE2 && text[i-1] == 0x80 && (c == 0xA8 || c == 0xA9) {
+			return false
+		}
+		if c == '/' && i > 0 && text[i-1] == '/' {
+			return true
+		}
+		if c == '-' && i >= 3 && text[i-3] == '<' && text[i-2] == '!' && text[i-1] == '-' {
+			return true
+		}
+		if c == '>' && i >= 2 && text[i-2] == '-' && text[i-1] == '-' {
+			return true
+		}
+		if i == 1 && c == '!' && text[0] == '#' {
+			return true
+		}
+	}
+	return false
+}
+
+func findCloseDelimiterAtOrAfter(text string, end int, closeCh byte) (int, bool) {
+	pos := end
+	seenComma := false
+	for {
+		pos = scanner.SkipTrivia(text, pos)
+		if pos >= len(text) {
+			return 0, false
+		}
+		if text[pos] == closeCh {
+			return pos + 1, true
+		}
+		// Lists may have at most one trailing comma between the last element
+		// and the closing delimiter (e.g. `f(a, /* ) */)` or `<T, /* > */>`).
+		if !seenComma && text[pos] == ',' {
+			seenComma = true
+			pos++
+			continue
+		}
+		return 0, false
+	}
 }
 
 // SliceEnclosingDelimiters returns the source text of the range computed by
@@ -405,13 +566,31 @@ func IncludesModifier(node interface{ Modifiers() *ast.ModifierList }, modifier 
 }
 
 // IsThisVoidParameter reports whether param is TypeScript's synthetic
-// `this: void` parameter. It delegates the `this` shape check to tsgo so
-// callers do not need to duplicate identifier/name assumptions.
+// `this: void` parameter on the raw compiler AST (without unwrapping
+// ParenthesizedType, matching upstream rules like `unbound-method` that
+// inspect `ts.ParameterDeclaration.type.kind === ts.SyntaxKind.VoidKeyword`).
+// For ESTree-level rules where type parentheses do not produce an AST node
+// (such as `max-params`), use [IsESTreeThisVoidParameter].
 func IsThisVoidParameter(param *ast.Node) bool {
 	if param == nil || !ast.IsThisParameter(param) {
 		return false
 	}
 	t := param.Type()
+	return t != nil && t.Kind == ast.KindVoidKeyword
+}
+
+// IsESTreeThisVoidParameter reports whether param is `this: void` under
+// ESTree semantics where parenthesized types like `this: (void)` are
+// transparent.
+func IsESTreeThisVoidParameter(param *ast.Node) bool {
+	if param == nil || !ast.IsThisParameter(param) {
+		return false
+	}
+	t := param.Type()
+	if t == nil {
+		return false
+	}
+	t = ast.SkipTypeParentheses(t)
 	return t != nil && t.Kind == ast.KindVoidKeyword
 }
 

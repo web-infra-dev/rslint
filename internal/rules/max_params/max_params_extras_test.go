@@ -74,8 +74,9 @@ func TestMaxParamsExtras(t *testing.T) {
 			{Code: "function f(a, b, c, d, e) {}", Options: option(map[string]interface{}{"maximum": 0})},
 			// Locks in upstream countThis arm 1: "never" strips any this parameter.
 			{Code: "function f(this: Foo, a, b, c) {}", Options: option(map[string]interface{}{"max": 3, "countThis": "never"})},
-			// Locks in upstream countThis arm 2: "except-void" strips this: void.
+			// Locks in upstream countThis arm 2: "except-void" strips this: void (including parenthesized (void)).
 			{Code: "function f(this: void, a, b, c) {}", Options: option(map[string]interface{}{"max": 3, "countThis": "except-void"})},
+			{Code: "function f(this: (void), a, b, c) {}", Options: option(map[string]interface{}{"max": 3, "countThis": "except-void"})},
 			// Locks in upstream countVoidThis arm 1: false maps to except-void.
 			{Code: "function f(this: void, a, b, c) {}", Options: option(map[string]interface{}{"max": 3, "countVoidThis": false})},
 

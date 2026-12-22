@@ -2,6 +2,7 @@ package utils
 
 import (
 	"math"
+	"strings"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -369,6 +370,12 @@ func TestIsIntegerElementAccess(t *testing.T) {
 	source := "array[0];\n" +
 		"array[(1e2)];\n" +
 		"array[0x10];\n" +
+		"array[0x0];\n" +
+		"array[0b0];\n" +
+		"array[0o0];\n" +
+		"array[0b101];\n" +
+		"array[0o77];\n" +
+		"array[0X1_0];\n" +
 		"array[1_000];\n" +
 		"array[1e-400];\n" +
 		"array?.[0];\n" +
@@ -392,6 +399,12 @@ func TestIsIntegerElementAccess(t *testing.T) {
 		{text: "array[0]", want: true},
 		{text: "array[(1e2)]", want: true},
 		{text: "array[0x10]", want: true},
+		{text: "array[0x0]", want: true},
+		{text: "array[0b0]", want: true},
+		{text: "array[0o0]", want: true},
+		{text: "array[0b101]", want: true},
+		{text: "array[0o77]", want: true},
+		{text: "array[0X1_0]", want: true},
 		{text: "array[1_000]", want: true},
 		// tsgo normalizes this tiny literal to zero.
 		{text: "array[1e-400]", want: true},
@@ -414,6 +427,54 @@ func TestIsIntegerElementAccess(t *testing.T) {
 	}
 	if IsIntegerElementAccess(nil) {
 		t.Fatal("IsIntegerElementAccess(nil) = true, want false")
+	}
+
+	// Verify synthetic/unnormalized NumericLiteral texts with explicit radix
+	// prefixes (which strconv.ParseFloat rejects).
+	factory := ast.NewNodeFactory(ast.NodeFactoryHooks{})
+	syntheticCases := []struct {
+		text  string
+		flags ast.TokenFlags
+		want  bool
+	}{
+		{text: "0x0", flags: ast.TokenFlagsHexSpecifier, want: true},
+		{text: "0b0", flags: ast.TokenFlagsBinarySpecifier, want: true},
+		{text: "0o0", flags: ast.TokenFlagsOctalSpecifier, want: true},
+		{text: "0x10", flags: ast.TokenFlagsHexSpecifier, want: true},
+		{text: "0b101", flags: ast.TokenFlagsBinarySpecifier, want: true},
+		{text: "0o77", flags: ast.TokenFlagsOctalSpecifier, want: true},
+		{text: "1_0", flags: ast.TokenFlagsNone, want: true},
+		{text: "0x1_0", flags: ast.TokenFlagsHexSpecifier, want: true},
+		{text: "0b1_01", flags: ast.TokenFlagsBinarySpecifier, want: true},
+		{text: "0o7_7", flags: ast.TokenFlagsOctalSpecifier, want: true},
+		{text: "1e-400", flags: ast.TokenFlagsNone, want: true},
+		{text: "1e309", flags: ast.TokenFlagsNone, want: false},
+		{text: "1.5", flags: ast.TokenFlagsNone, want: false},
+		{text: "1_0.5", flags: ast.TokenFlagsNone, want: false},
+		{text: "", flags: ast.TokenFlagsNone, want: false},
+		{text: "   ", flags: ast.TokenFlagsNone, want: false},
+		{text: " 1 ", flags: ast.TokenFlagsNone, want: false},
+		{text: "1 ", flags: ast.TokenFlagsNone, want: false},
+		{text: "-1", flags: ast.TokenFlagsNone, want: false},
+		{text: "+1", flags: ast.TokenFlagsNone, want: false},
+		{text: "-0", flags: ast.TokenFlagsNone, want: false},
+		{text: "Infinity", flags: ast.TokenFlagsNone, want: false},
+		{text: "0x", flags: ast.TokenFlagsHexSpecifier, want: false},
+		{text: "1__0", flags: ast.TokenFlagsNone, want: false},
+		{text: "0x_1", flags: ast.TokenFlagsHexSpecifier, want: false},
+		{text: "1_", flags: ast.TokenFlagsNone, want: false},
+		{text: "_1", flags: ast.TokenFlagsNone, want: false},
+	}
+	for _, tt := range syntheticCases {
+		elem := factory.NewElementAccessExpression(
+			factory.NewIdentifier("array"),
+			nil,
+			factory.NewNumericLiteral(tt.text, tt.flags),
+			ast.NodeFlagsNone,
+		)
+		if got := IsIntegerElementAccess(elem); got != tt.want {
+			t.Errorf("IsIntegerElementAccess(synthetic %q) = %v, want %v", tt.text, got, tt.want)
+		}
 	}
 }
 
@@ -543,19 +604,226 @@ func TestIsThisVoidParameter(t *testing.T) {
 	sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
 		FileName: "/test.ts",
 		PathKey:  "/test.ts",
-	}, "function f(this: void, value: void) {}\nfunction g(this: Foo) {}\n", core.ScriptKindTS)
+	}, "function f(this: void, value: void) {}\n"+
+		"function g(this: Foo) {}\n"+
+		"function h(this: (void)) {}\n"+
+		"function i(this: ((void))) {}\n"+
+		"function j(this: (Foo)) {}\n"+
+		"function k(value: (void)) {}\n"+
+		"function l(this) {}\n", core.ScriptKindTS)
 
 	if IsThisVoidParameter(nil) {
 		t.Fatal("IsThisVoidParameter(nil) = true, want false")
 	}
-	if got := IsThisVoidParameter(findNodeWithText(t, sourceFile, "this: void")); !got {
-		t.Fatal("IsThisVoidParameter(this: void) = false, want true")
+	if IsESTreeThisVoidParameter(nil) {
+		t.Fatal("IsESTreeThisVoidParameter(nil) = true, want false")
 	}
-	if got := IsThisVoidParameter(findNodeWithText(t, sourceFile, "value: void")); got {
-		t.Fatal("IsThisVoidParameter(value: void) = true, want false")
+	tests := []struct {
+		text       string
+		wantRaw    bool
+		wantESTree bool
+	}{
+		{text: "this: void", wantRaw: true, wantESTree: true},
+		{text: "this: (void)", wantRaw: false, wantESTree: true},
+		{text: "this: ((void))", wantRaw: false, wantESTree: true},
+		{text: "value: void", wantRaw: false, wantESTree: false},
+		{text: "value: (void)", wantRaw: false, wantESTree: false},
+		{text: "this: Foo", wantRaw: false, wantESTree: false},
+		{text: "this: (Foo)", wantRaw: false, wantESTree: false},
+		{text: "this", wantRaw: false, wantESTree: false},
 	}
-	if got := IsThisVoidParameter(findNodeWithText(t, sourceFile, "this: Foo")); got {
-		t.Fatal("IsThisVoidParameter(this: Foo) = true, want false")
+	for _, tt := range tests {
+		node := findNodeWithText(t, sourceFile, tt.text)
+		if got := IsThisVoidParameter(node); got != tt.wantRaw {
+			t.Errorf("IsThisVoidParameter(%q) = %v, want %v", tt.text, got, tt.wantRaw)
+		}
+		if got := IsESTreeThisVoidParameter(node); got != tt.wantESTree {
+			t.Errorf("IsESTreeThisVoidParameter(%q) = %v, want %v", tt.text, got, tt.wantESTree)
+		}
+	}
+}
+
+func TestNestedTryTraversalCountLinear(t *testing.T) {
+	t.Parallel()
+
+	for _, depth := range []int{12, 16, 20} {
+		body := "work();"
+		for range depth {
+			body = "try { " + body + " } catch { return; } work();"
+		}
+		sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/nested-try.ts",
+			PathKey:  "/nested-try.ts",
+		}, "function f() { "+body+" }", core.ScriptKindTS)
+		fnBody := sourceFile.Statements.Nodes[0].Body()
+
+		a := flowAnalyzer{treatProcessExit: true}
+		res := a.analyzeStatementList(fnBody.Statements())
+		if res.toCompletion() != CompletionFallsThrough {
+			t.Fatalf("depth=%d: completion = %v, want CompletionFallsThrough", depth, res.toCompletion())
+		}
+		// 1 outer block + depth try blocks + depth catch blocks = 2*depth + 1.
+		wantVisits := 2*depth + 1
+		if a.listVisits != wantVisits {
+			t.Errorf("depth=%d: analyzeStatementList visits = %d, want %d (must stay strictly linear)", depth, a.listVisits, wantVisits)
+		}
+
+		b := flowAnalyzer{treatProcessExit: false}
+		if b.analyzeStatementList(fnBody.Statements()).throwOutcome == blockTerminatesCleanly {
+			t.Fatalf("depth=%d: throwOutcome = blockTerminatesCleanly, want throwing", depth)
+		}
+		if b.listVisits != wantVisits {
+			t.Errorf("depth=%d: CanBlockThrow visits = %d, want %d (must stay strictly linear)", depth, b.listVisits, wantVisits)
+		}
+	}
+}
+
+func TestLongStringConcatTraversalCountLinear(t *testing.T) {
+	t.Parallel()
+	for _, n := range []int{64, 512, 1024} {
+		var sb strings.Builder
+		sb.WriteString("function f() { return ")
+		for i := range n {
+			if i > 0 {
+				sb.WriteString(" + ")
+			}
+			sb.WriteString("'a'")
+		}
+		sb.WriteString("; }")
+
+		sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/long-concat.ts",
+			PathKey:  "/long-concat.ts",
+		}, sb.String(), core.ScriptKindTS)
+		fnBody := sourceFile.Statements.Nodes[0].Body()
+
+		a := flowAnalyzer{treatProcessExit: true}
+		res := a.analyzeStatementList(fnBody.Statements())
+		if res.toCompletion() != CompletionTerminates {
+			t.Fatalf("n=%d: completion = %v, want CompletionTerminates", n, res.toCompletion())
+		}
+		if res.throwOutcome != blockTerminatesCleanly {
+			t.Fatalf("n=%d: throwOutcome = %v, want blockTerminatesCleanly", n, res.throwOutcome)
+		}
+		// n string literals + (n - 1) binary `+` expressions = 2*n - 1 expression nodes.
+		wantExprVisits := 2*n - 1
+		if a.exprVisits != wantExprVisits {
+			t.Errorf("n=%d: analyzeExpressionThrow visits = %d, want %d (must stay strictly linear)", n, a.exprVisits, wantExprVisits)
+		}
+	}
+}
+
+func TestNestedReachableTryThrowCacheLinear(t *testing.T) {
+	t.Parallel()
+	for _, depth := range []int{64, 128} {
+		body := "work();"
+		for range depth {
+			body = "try { " + body + " } catch (e) { log(e); }"
+		}
+		sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/nested-reachable-try.ts",
+			PathKey:  "/nested-reachable-try.ts",
+		}, "function f() { "+body+" }", core.ScriptKindTS)
+
+		// Collect every TryBlock in source order, simulating repeated top-down
+		// CanBlockThrow checks across all nested try statements.
+		var tryBlocks []*ast.Node
+		var collect func(*ast.Node)
+		collect = func(n *ast.Node) {
+			if n == nil {
+				return
+			}
+			if n.Kind == ast.KindTryStatement {
+				if ts := n.AsTryStatement(); ts != nil && ts.TryBlock != nil {
+					tryBlocks = append(tryBlocks, ts.TryBlock)
+				}
+			}
+			n.ForEachChild(func(child *ast.Node) bool {
+				collect(child)
+				return false
+			})
+		}
+		collect(&sourceFile.Node)
+		if len(tryBlocks) != depth {
+			t.Fatalf("depth=%d: collected %d try blocks, want %d", depth, len(tryBlocks), depth)
+		}
+
+		var cache BlockThrowCache
+		// Query every TryBlock twice (mirroring statement-list + try-statement checks).
+		for _, tb := range tryBlocks {
+			if !cache.CanBlockThrow(tb) {
+				t.Fatalf("depth=%d: CanBlockThrow = false, want true", depth)
+			}
+			if !cache.CanBlockThrow(tb) {
+				t.Fatalf("depth=%d: second CanBlockThrow = false, want true", depth)
+			}
+		}
+
+		// Each of the `depth` try blocks + `depth` catch blocks is analyzed once: 2*depth - 1
+		// (outermost try's catch is not entered from its TryBlock; inner `depth-1` try+catch
+		// plus outermost TryBlock = 2*depth - 1).
+		wantVisits := 2*depth - 1
+		if cache.listVisits != wantVisits {
+			t.Errorf("depth=%d: cached listVisits = %d, want %d (must stay strictly linear)", depth, cache.listVisits, wantVisits)
+		}
+	}
+}
+
+func TestInDerivedConstructor(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		code string
+		want bool
+	}{
+		{
+			name: "object computed method name",
+			code: `class B extends A { constructor() { ({ [void this]() {} }); } }`,
+			want: true,
+		},
+		{
+			name: "nested class computed method name",
+			code: `class B extends A { constructor() { class C { [void this]() {} } } }`,
+			want: true,
+		},
+		{
+			name: "nested class computed field name",
+			code: `class B extends A { constructor() { class C { [void this] = 1; } } }`,
+			want: true,
+		},
+		{
+			name: "nested class extends clause",
+			code: `class B extends A { constructor() { class C extends (void this) {} } }`,
+			want: true,
+		},
+		{
+			name: "nested class static field initializer",
+			code: `class B extends A { constructor() { class C { static x = void this; } } }`,
+			want: false,
+		},
+		{
+			name: "nested class instance field initializer",
+			code: `class B extends A { constructor() { class C { x = void this; } } }`,
+			want: false,
+		},
+		{
+			name: "nested object method body",
+			code: `class B extends A { constructor() { ({ m() { void this; } }); } }`,
+			want: false,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+				FileName: "/derived-ctor.ts",
+				PathKey:  "/derived-ctor.ts",
+			}, tt.code, core.ScriptKindTS)
+			thisNode := findFirstNodeOfKind(t, sf, ast.KindThisKeyword)
+			if got := inDerivedConstructor(thisNode); got != tt.want {
+				t.Errorf("inDerivedConstructor(%s) = %v, want %v", tt.code, got, tt.want)
+			}
+		})
 	}
 }
 
@@ -824,12 +1092,88 @@ func TestSliceEnclosingDelimiters(t *testing.T) {
 		// Out-of-bounds offsets are clamped before scanning.
 		{name: "end past len", text: "<T>", start: 1, end: 99, open: '<', close: '>', wantOK: false},
 		{name: "start past len", text: "abc", start: 99, end: 99, open: '<', close: '>', wantOK: false},
+		{name: "inverted range", text: "Foo<T>", start: 5, end: 4, open: '<', close: '>', wantOK: false},
+		// Closing delimiter scanning skips comments and at most one trailing comma.
+		{name: "block comment with close angle", text: "Foo<T /* > */>", start: 4, end: 5, open: '<', close: '>', want: "<T /* > */>", wantOK: true},
+		{name: "line comment with close angle", text: "Foo<T // >\n>", start: 4, end: 5, open: '<', close: '>', want: "<T // >\n>", wantOK: true},
+		{name: "trailing comma with comment containing close paren", text: "f(a, /* ) */)", start: 2, end: 3, open: '(', close: ')', want: "(a, /* ) */)", wantOK: true},
+		{name: "comment before trailing comma and close paren", text: "f(a /* ) */, /* ) */)", start: 2, end: 3, open: '(', close: ')', want: "(a /* ) */, /* ) */)", wantOK: true},
+		{name: "double trailing comma rejected", text: "f(a,,)", start: 2, end: 3, open: '(', close: ')', wantOK: false},
+		{name: "consecutive closing angles", text: "Array<Map<string, number>>", start: 10, end: 24, open: '<', close: '>', want: "<string, number>", wantOK: true},
+		{name: "close only inside unclosed block comment", text: "Foo<T /* >", start: 4, end: 5, open: '<', close: '>', wantOK: false},
+		{name: "close only inside line comment at EOF", text: "Foo<T // >", start: 4, end: 5, open: '<', close: '>', wantOK: false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			got, ok := SliceEnclosingDelimiters(tt.text, tt.start, tt.end, tt.open, tt.close)
 			if ok != tt.wantOK || got != tt.want {
 				t.Errorf("SliceEnclosingDelimiters(%q, %d, %d, %q, %q) = (%q, %v), want (%q, %v)",
+					tt.text, tt.start, tt.end, tt.open, tt.close, got, ok, tt.want, tt.wantOK)
+			}
+		})
+	}
+}
+
+func TestSliceEnclosingDelimitersInFile(t *testing.T) {
+	t.Parallel()
+
+	if _, ok := RangeEnclosingDelimitersInFile(nil, 0, 0, '(', ')'); ok {
+		t.Fatal("RangeEnclosingDelimitersInFile(nil, ...) = true, want false")
+	}
+	if _, ok := SliceEnclosingDelimitersInFile(nil, 0, 0, '(', ')'); ok {
+		t.Fatal("SliceEnclosingDelimitersInFile(nil, ...) = true, want false")
+	}
+
+	tests := []struct {
+		name        string
+		text        string
+		tsx         bool
+		start, end  int
+		open, close byte
+		want        string
+		wantOK      bool
+	}{
+		{name: "type args", text: "Foo<T>", start: 4, end: 5, open: '<', close: '>', want: "<T>", wantOK: true},
+		{name: "param list", text: "f(a, b)", start: 2, end: 6, open: '(', close: ')', want: "(a, b)", wantOK: true},
+		{name: "block comment with open angle", text: "Foo</* < */ T>", start: 12, end: 13, open: '<', close: '>', want: "</* < */ T>", wantOK: true},
+		{name: "block comment with nested /* and open angle", text: "Foo</* < /* */ T>", start: 15, end: 16, open: '<', close: '>', want: "</* < /* */ T>", wantOK: true},
+		{name: "block comment with close angle", text: "Foo<T /* > */>", start: 4, end: 5, open: '<', close: '>', want: "<T /* > */>", wantOK: true},
+		{name: "line comment with open angle", text: "Foo<\n  // <\n  T>", start: 14, end: 15, open: '<', close: '>', want: "<\n  // <\n  T>", wantOK: true},
+		{name: "line comment with close angle", text: "Foo<T // >\n>", start: 4, end: 5, open: '<', close: '>', want: "<T // >\n>", wantOK: true},
+		{name: "block comments with parens on both sides", text: "f(/* ( */ a /* ) */)", start: 10, end: 11, open: '(', close: ')', want: "(/* ( */ a /* ) */)", wantOK: true},
+		{name: "trailing comma with comment containing close paren", text: "f(a, /* ) */)", start: 2, end: 3, open: '(', close: ')', want: "(a, /* ) */)", wantOK: true},
+		{name: "double trailing comma rejected", text: "f(a,,)", start: 2, end: 3, open: '(', close: ')', wantOK: false},
+		{name: "multiline params without comments", text: "interface A {\n  foo(\n    a: string,\n  ): void;\n}", start: 25, end: 34, open: '(', close: ')', want: "(\n    a: string,\n  )", wantOK: true},
+		{name: "consecutive closing angles", text: "Array<Map<string, number>>", start: 10, end: 24, open: '<', close: '>', want: "<string, number>", wantOK: true},
+		{name: "preceding string containing open and /*", text: `const s = "(/*"; f(/* ( */ a)`, start: 27, end: 28, open: '(', close: ')', want: "(/* ( */ a)", wantOK: true},
+		{name: "preceding regex containing /*", text: `const r = /[/*]/; f(/* ( */ a)`, start: 28, end: 29, open: '(', close: ')', want: "(/* ( */ a)", wantOK: true},
+		{name: "preceding template containing /*", text: "const s = `a ${x} /* b`; f(/* ( */ a)", start: 35, end: 36, open: '(', close: ')', want: "(/* ( */ a)", wantOK: true},
+		{name: "preceding JSX text containing /*", text: "const el = <div>/*</div>; f(/* ( */ a)", tsx: true, start: 36, end: 37, open: '(', close: ')', want: "(/* ( */ a)", wantOK: true},
+		{name: "preceding JSX text with apostrophe before commented open paren", text: "const el = <div>don't</div>; f(\n  // ' (\n  a)", tsx: true, start: 43, end: 44, open: '(', close: ')', want: "(\n  // ' (\n  a)", wantOK: true},
+		{name: "same-line string with // before multiline open", text: `const u = "http://x"; f(` + "\n  a)", start: 27, end: 28, open: '(', close: ')', want: "(\n  a)", wantOK: true},
+		{name: "generic arrow with comments", text: "const f = </* < */ T /* > */>(a: T) => a", start: 19, end: 20, open: '<', close: '>', want: "</* < */ T /* > */>", wantOK: true},
+		{name: "left-shift << is not a < delimiter", text: "a << b>", start: 5, end: 6, open: '<', close: '>', wantOK: false},
+		{name: "hashbang containing open paren is trivia", text: "#!(\na)", start: 4, end: 5, open: '(', close: ')', wantOK: false},
+		{name: "open only inside block comment", text: "/* ( */ a)", start: 8, end: 9, open: '(', close: ')', wantOK: false},
+		{name: "open only inside line comment", text: "// (\na)", start: 5, end: 6, open: '(', close: ')', wantOK: false},
+		{name: "close only inside unclosed block comment", text: "Foo<T /* >", start: 4, end: 5, open: '<', close: '>', wantOK: false},
+		{name: "close only inside line comment at EOF", text: "Foo<T // >", start: 4, end: 5, open: '<', close: '>', wantOK: false},
+		{name: "inverted range", text: "Foo<T>", start: 5, end: 4, open: '<', close: '>', wantOK: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			opts := ast.SourceFileParseOptions{FileName: "/case.ts", PathKey: "/case.ts"}
+			kind := core.ScriptKindTS
+			if tt.tsx {
+				opts = ast.SourceFileParseOptions{FileName: "/case.tsx", PathKey: "/case.tsx"}
+				kind = core.ScriptKindTSX
+			}
+			sf := parser.ParseSourceFile(opts, tt.text, kind)
+			got, ok := SliceEnclosingDelimitersInFile(sf, tt.start, tt.end, tt.open, tt.close)
+			if ok != tt.wantOK || got != tt.want {
+				t.Errorf("SliceEnclosingDelimitersInFile(%q, %d, %d, %q, %q) = (%q, %v), want (%q, %v)",
 					tt.text, tt.start, tt.end, tt.open, tt.close, got, ok, tt.want, tt.wantOK)
 			}
 		})

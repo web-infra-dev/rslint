@@ -237,8 +237,18 @@ func getFunctionDeclName(ctx rule.RuleContext, node *ast.Node) string {
 		if methodDecl == nil || methodDecl.Name() == nil {
 			return ""
 		}
-		name, _ := utils.GetNameFromMember(ctx.SourceFile, methodDecl.Name())
-		return name
+		memberName := methodDecl.Name()
+		if memberName.Kind == ast.KindPrivateIdentifier {
+			return "private:" + memberName.AsPrivateIdentifier().Text
+		}
+		if name, ok := utils.GetStaticPropertyName(memberName); ok {
+			return "prop:" + name
+		}
+		name, _ := utils.GetNameFromMember(ctx.SourceFile, memberName)
+		if name == "" {
+			return ""
+		}
+		return "expr:" + name
 	}
 	return ""
 }

@@ -6,6 +6,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
+	"github.com/web-infra-dev/rslint/internal/plugins/typescript/typescriptutil"
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
@@ -197,15 +198,6 @@ func unannotatedFunctionHasNoContextualReturn(fn *ast.Node) bool {
 		return fn.Parent != nil && !ast.IsObjectLiteralExpression(fn.Parent)
 	}
 	return false
-}
-
-func isArrayPredicateName(name string) bool {
-	switch name {
-	case "every", "filter", "find", "findIndex", "findLast", "findLastIndex", "some":
-		return true
-	default:
-		return false
-	}
 }
 
 // A syntactic check to see if an annotated type is maybe a function type.
@@ -569,7 +561,7 @@ func (c *noMisusedPromisesChecker) isThenableInVoidContext(expr *ast.Node) bool 
 }
 
 func (c *noMisusedPromisesChecker) checkArrayPredicates(node *ast.Node) {
-	parent := node.Parent
+	parent := utils.ESTreeParent(node)
 	if !ast.IsCallExpression(parent) {
 		return
 	}
@@ -579,7 +571,7 @@ func (c *noMisusedPromisesChecker) checkArrayPredicates(node *ast.Node) {
 	// so only fire when the access expression IS the callee. Without this
 	// guard, the listener also fires for member-access arguments and would
 	// double-report on the callback.
-	if expr.Expression != node {
+	if utils.ESTreeCallCallee(expr.Expression) != node {
 		return
 	}
 
@@ -588,8 +580,7 @@ func (c *noMisusedPromisesChecker) checkArrayPredicates(node *ast.Node) {
 		return
 	}
 
-	propertyName, ok := checker.Checker_getAccessedPropertyName(c.ctx.TypeChecker, node)
-	if !ok || !isArrayPredicateName(propertyName) {
+	if !typescriptutil.IsArrayMethodCallWithPredicate(c.ctx, expr) {
 		return
 	}
 
@@ -598,7 +589,7 @@ func (c *noMisusedPromisesChecker) checkArrayPredicates(node *ast.Node) {
 		return
 	}
 
-	if utils.IsArrayMethodCallWithPredicate(c.ctx.TypeChecker, expr) && c.returnsThenable(callback) {
+	if c.returnsThenable(callback) {
 		c.ctx.ReportNode(callback, buildPredicateMessage())
 	}
 }

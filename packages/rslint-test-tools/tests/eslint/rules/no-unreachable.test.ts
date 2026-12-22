@@ -74,7 +74,7 @@ ruleTester.run('no-unreachable', {
       code: 'function foo() { if (x) { return 1; } else { return 2; } bar(); }',
       errors: [{ messageId: 'unreachableCode' }],
     },
-    // Unreachable after try/catch where both return
+    // Unreachable after try/catch where both return (merged range `{ return 2; } bar();`)
     {
       code: 'function foo() { try { return 1; } catch(e) { return 2; } bar(); }',
       errors: [{ messageId: 'unreachableCode' }],

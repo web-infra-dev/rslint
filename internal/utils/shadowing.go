@@ -29,45 +29,72 @@ func CrossesWithScope(identifier *ast.Node, binding *ast.Symbol) bool {
 //
 // Scopes examined:
 //   - Function-like parameter lists (covers all 7 function-like kinds).
-//   - Function expression names and hoisted `var` declarations in function bodies.
-//   - Block-scoped declarations (var/let/const/function/class inside a Block).
+//   - Function expression names and hoisted `var` declarations in nested function bodies.
+//   - Class static blocks and namespace/module blocks (including hoisted `var`).
+//   - Block-scoped declarations (let/const/using/await using/function/class/enum/namespace inside a Block or CaseBlock).
 //   - Catch-clause variable bindings (including destructured patterns).
-//   - For-statement `let`/`const` init (scoped to the loop).
-//   - For-in / for-of `let`/`const` init (scoped to the loop).
+//   - For-statement `let`/`const`/`using`/`await using` init (scoped to the loop).
+//   - For-in / for-of `let`/`const`/`using`/`await using` init (scoped to the loop).
 //   - Class declaration/expression names (scoped to the class body).
 //   - Enum declaration names.
+//
+// Hoisted `var` declarations inside blocks, switch cases, or loop initializers
+// belong to the enclosing function/static-block/module/file variable environment
+// rather than to the block itself, so they do not shadow a binding at `boundary`
+// unless a nested variable environment sits between `node` and `boundary`.
 //
 // Use this when a rule tracks a specific declaration (e.g. a parameter, class,
 // or function name) and needs to ignore references that were shadowed before
 // they reached the declaration site. For scope walks that should also examine
 // the SourceFile or module boundary, use `IsShadowed` instead.
 func IsNameShadowedBetween(node *ast.Node, boundary *ast.Node, name string) bool {
+	if node == nil {
+		return false
+	}
 	prevChild := node
+	inParameterDecorator := false
+	crossedScope := false
 	for current := node.Parent; current != nil && current != boundary; current = current.Parent {
+		if current.Kind == ast.KindParameter {
+			inParameterDecorator = prevChild.Kind == ast.KindDecorator
+		}
 		if ast.IsFunctionLikeDeclaration(current) {
-			if HasShadowingParameter(current, name) {
-				return true
-			}
-			if current.Kind == ast.KindFunctionDeclaration || current.Kind == ast.KindFunctionExpression {
-				if n := current.Name(); n != nil && n.Kind == ast.KindIdentifier && n.Text() == name {
+			if !escapesFunctionScope(current, prevChild, inParameterDecorator, crossedScope) {
+				if !isDirectTypeParameterOf(current, prevChild) && HasShadowingParameter(current, name) {
 					return true
 				}
-			}
-			// See IsShadowed: a reference within the parameter list itself
-			// (e.g. a default value) is not shadowed by a body-level `var`.
-			if !isDirectParameterOf(current, prevChild) {
-				if body := current.Body(); body != nil && HasHoistedVarDeclaration(body, name) {
+				if current.Kind == ast.KindFunctionDeclaration || current.Kind == ast.KindFunctionExpression {
+					if n := current.Name(); n != nil && n.Kind == ast.KindIdentifier && n.Text() == name {
+						return true
+					}
+				}
+				// Body-level `var` declarations are scoped to the function body
+				// alone — not to parameters, return type annotations, or type
+				// parameter constraints/defaults.
+				if body := current.Body(); body != nil && prevChild == body && HasHoistedVarDeclaration(body, name) {
 					return true
 				}
 			}
 		}
 		switch current.Kind {
 		case ast.KindBlock:
-			if HasShadowingDeclaration(current, name) {
+			if hasBlockScopedShadowingDeclaration(current, name) {
+				return true
+			}
+		case ast.KindModuleBlock:
+			if block := current.AsModuleBlock(); block != nil && block.Statements != nil &&
+				HasLocalDeclarationInStatements(block.Statements.Nodes, name) {
+				return true
+			}
+			if HasHoistedVarDeclaration(current, name) || hasHoistedFunctionDeclaration(current, name) {
+				return true
+			}
+		case ast.KindClassStaticBlockDeclaration:
+			if body := current.AsClassStaticBlockDeclaration().Body; body != nil && HasHoistedVarDeclaration(body, name) {
 				return true
 			}
 		case ast.KindCaseBlock:
-			if HasShadowingDeclarationInCaseBlock(current, name) {
+			if hasBlockScopedShadowingDeclarationInCaseBlock(current, name) {
 				return true
 			}
 		case ast.KindCatchClause:
@@ -80,22 +107,26 @@ func IsNameShadowedBetween(node *ast.Node, boundary *ast.Node, name string) bool
 			}
 		case ast.KindForStatement:
 			forStmt := current.AsForStatement()
-			if forStmt != nil && forStmt.Initializer != nil &&
-				forStmt.Initializer.Kind == ast.KindVariableDeclarationList &&
+			if forStmt != nil && isBlockScopedForInitializer(forStmt.Initializer) &&
 				HasVarDeclListWithName(forStmt.Initializer, name) {
 				return true
 			}
 		case ast.KindForInStatement, ast.KindForOfStatement:
 			stmt := current.AsForInOrOfStatement()
-			if stmt != nil && stmt.Initializer != nil &&
-				stmt.Initializer.Kind == ast.KindVariableDeclarationList &&
+			if stmt != nil && isBlockScopedForInitializer(stmt.Initializer) &&
 				HasVarDeclListWithName(stmt.Initializer, name) {
 				return true
 			}
 		case ast.KindClassDeclaration, ast.KindClassExpression, ast.KindEnumDeclaration:
+			if current.Kind == ast.KindClassExpression && escapesClassScope(prevChild, crossedScope) {
+				break
+			}
 			if n := current.Name(); n != nil && n.Kind == ast.KindIdentifier && n.Text() == name {
 				return true
 			}
+		}
+		if ast.IsFunctionLikeDeclaration(current) || ast.IsClassLike(current) {
+			crossedScope = true
 		}
 		prevChild = current
 	}
@@ -197,6 +228,18 @@ func GetConstVariableInitializer(node *ast.Node, typeChecker *checker.Checker) *
 func isDirectParameterOf(fn *ast.Node, child *ast.Node) bool {
 	for _, param := range fn.Parameters() {
 		if param == child {
+			return true
+		}
+	}
+	return false
+}
+
+// isDirectTypeParameterOf reports whether child is one of fn's own
+// TypeParameter nodes (e.g. `<T extends typeof x>`), where fn's runtime
+// parameters and body declarations are not in scope.
+func isDirectTypeParameterOf(fn *ast.Node, child *ast.Node) bool {
+	for _, tp := range fn.TypeParameters() {
+		if tp == child {
 			return true
 		}
 	}
@@ -712,7 +755,7 @@ func isShadowed(node *ast.Node, name string, scans *shadowScanCache) bool {
 				if escapesFunctionScope(current, prevChild, inParameterDecorator, crossedScope) {
 					break
 				}
-				if scans.check(current, name, shadowScanParameters) {
+				if !isDirectTypeParameterOf(current, prevChild) && scans.check(current, name, shadowScanParameters) {
 					return true
 				}
 				// Function declarations and expressions can shadow via their own name.
@@ -721,14 +764,11 @@ func isShadowed(node *ast.Node, name string, scans *shadowScanCache) bool {
 						return true
 					}
 				}
-				// A reference inside the parameter list itself (e.g. a default
-				// value `a = foo`) is evaluated in the parameter environment,
-				// which is a *parent* of the body's variable environment — so a
-				// `var` declared in the body does not shadow it.
-				if !isDirectParameterOf(current, prevChild) {
-					if body := current.Body(); body != nil && scans.check(body, name, shadowScanHoistedVar) {
-						return true
-					}
+				// Body-level `var` declarations are scoped to the function body
+				// alone — not to parameters, return type annotations, or type
+				// parameter constraints/defaults.
+				if body := current.Body(); body != nil && prevChild == body && scans.check(body, name, shadowScanHoistedVar) {
+					return true
 				}
 			}
 		}
@@ -841,10 +881,11 @@ func HasShadowingParameter(node *ast.Node, name string) bool {
 	return false
 }
 
-// HasShadowingDeclaration checks if a block contains a variable, function,
-// class, enum, or namespace declaration whose name matches the given name.
+// HasShadowingDeclaration checks if a block contains a variable (including
+// `var`), function, class, enum, or namespace declaration whose name matches
+// the given name.
 func HasShadowingDeclaration(node *ast.Node, name string) bool {
-	if node.Kind != ast.KindBlock {
+	if node == nil || node.Kind != ast.KindBlock {
 		return false
 	}
 
@@ -853,16 +894,37 @@ func HasShadowingDeclaration(node *ast.Node, name string) bool {
 		return false
 	}
 
-	return hasShadowingDeclarationInStatements(block.Statements.Nodes, name)
+	return hasShadowingDeclarationInStatements(block.Statements.Nodes, name, true)
 }
 
 // HasShadowingDeclarationInCaseBlock checks whether any case/default clause
 // of a switch statement's CaseBlock declares name. All clauses of a switch
-// share a single lexical scope (the CaseBlock), so a `let`/`const`/class/
-// function declaration in one clause shadows references to that name in
-// every other clause of the same switch, regardless of clause order.
+// share a single lexical scope (the CaseBlock), so a declaration in one clause
+// shadows references to that name in every other clause of the same switch,
+// regardless of clause order.
 func HasShadowingDeclarationInCaseBlock(node *ast.Node, name string) bool {
-	if node.Kind != ast.KindCaseBlock {
+	return hasShadowingDeclarationInCaseBlock(node, name, true)
+}
+
+func hasBlockScopedShadowingDeclaration(node *ast.Node, name string) bool {
+	if node == nil || node.Kind != ast.KindBlock {
+		return false
+	}
+	block := node.AsBlock()
+	if block == nil || block.Statements == nil {
+		return false
+	}
+	return hasShadowingDeclarationInStatements(block.Statements.Nodes, name, false) ||
+		hasHoistedFunctionDeclaration(node, name)
+}
+
+func hasBlockScopedShadowingDeclarationInCaseBlock(node *ast.Node, name string) bool {
+	return hasShadowingDeclarationInCaseBlock(node, name, false) ||
+		hasHoistedFunctionDeclaration(node, name)
+}
+
+func hasShadowingDeclarationInCaseBlock(node *ast.Node, name string, includeVar bool) bool {
+	if node == nil || node.Kind != ast.KindCaseBlock {
 		return false
 	}
 
@@ -879,7 +941,7 @@ func HasShadowingDeclarationInCaseBlock(node *ast.Node, name string) bool {
 		if clauseData == nil || clauseData.Statements == nil {
 			continue
 		}
-		if hasShadowingDeclarationInStatements(clauseData.Statements.Nodes, name) {
+		if hasShadowingDeclarationInStatements(clauseData.Statements.Nodes, name, includeVar) {
 			return true
 		}
 	}
@@ -889,7 +951,8 @@ func HasShadowingDeclarationInCaseBlock(node *ast.Node, name string) bool {
 // hasShadowingDeclarationInStatements checks if a list of statements
 // (typically a Block's or switch clause's body) contains a variable,
 // function, class, enum, or namespace declaration whose name matches name.
-func hasShadowingDeclarationInStatements(statements []*ast.Node, name string) bool {
+// When includeVar is false, hoisted `var` statements are skipped.
+func hasShadowingDeclarationInStatements(statements []*ast.Node, name string, includeVar bool) bool {
 	for _, stmt := range statements {
 		if stmt == nil {
 			continue
@@ -900,27 +963,11 @@ func hasShadowingDeclarationInStatements(statements []*ast.Node, name string) bo
 			if varStmt == nil || varStmt.DeclarationList == nil {
 				continue
 			}
-			declList := varStmt.DeclarationList.AsVariableDeclarationList()
-			if declList == nil || declList.Declarations == nil {
+			if !includeVar && IsVarKeyword(varStmt.DeclarationList) {
 				continue
 			}
-			for _, decl := range declList.Declarations.Nodes {
-				if decl == nil || decl.Kind != ast.KindVariableDeclaration {
-					continue
-				}
-				varDecl := decl.AsVariableDeclaration()
-				if varDecl == nil || varDecl.Name() == nil {
-					continue
-				}
-				found := false
-				CollectBindingNames(varDecl.Name(), func(_ *ast.Node, n string) {
-					if n == name {
-						found = true
-					}
-				})
-				if found {
-					return true
-				}
+			if HasVarDeclListWithName(varStmt.DeclarationList, name) {
+				return true
 			}
 		case ast.KindFunctionDeclaration:
 			if n := stmt.Name(); n != nil && n.Kind == ast.KindIdentifier && n.Text() == name {

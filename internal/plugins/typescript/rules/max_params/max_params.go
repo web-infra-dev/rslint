@@ -36,7 +36,7 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 	check := func(node *ast.Node) {
 		params := utils.ESTreeParameters(node)
 		effective := len(params)
-		if !opts.countVoidThis && len(params) > 0 && utils.IsThisVoidParameter(params[0]) {
+		if !opts.countVoidThis && len(params) > 0 && utils.IsESTreeThisVoidParameter(params[0]) {
 			effective--
 		}
 		if effective <= opts.max {

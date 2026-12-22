@@ -880,5 +880,15 @@ class Test {
 				},
 			},
 		},
+		{
+			Code: "interface T {\n  [`foo`](a: number): void;\n  other(): void;\n  [ `foo` ](a: string): void;\n}\n",
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "adjacentSignature",
+					Line:      4,
+					Column:    3,
+				},
+			},
+		},
 	})
 }

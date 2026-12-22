@@ -4,6 +4,7 @@ import (
 	"slices"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 )
 
 // skipTransparentKinds matches parentheses + TS type assertions.
@@ -289,14 +290,21 @@ func isGlobalObjectAlias(node *ast.Node, isDeclaredGlobal func(string) bool) boo
 	return false
 }
 
-// IsNonReferenceIdentifier checks if an identifier is NOT a value reference
-// (i.e., it's a declaration name, property key, label, or module specifier name
-// rather than a reference to a variable).
+// IsNonReferenceIdentifier checks if an identifier is syntactically NOT a
+// reference (i.e., it's a declaration name, property key, label, import
+// attribute key, intrinsic/namespaced JSX name, or module specifier name
+// rather than a reference to a binding).
+//
+// Type-position identifiers (such as `type A = B` or `const x: Record<K, V>`)
+// still return false because callers like no-unused-vars, id-match,
+// id-denylist, and block-scoped-var track type references too; callers that
+// only want runtime value reads should pair this with ast.IsPartOfTypeNode or
+// use IsReadReference.
 func IsNonReferenceIdentifier(node *ast.Node) bool {
-	parent := node.Parent
-	if parent == nil {
+	if node == nil || node.Parent == nil {
 		return false
 	}
+	parent := node.Parent
 
 	// Property access name: a.b — `b` is a property key, not a variable reference.
 	if parent.Kind == ast.KindPropertyAccessExpression && parent.AsPropertyAccessExpression().Name() == node {
@@ -310,6 +318,21 @@ func IsNonReferenceIdentifier(node *ast.Node) bool {
 
 	// Meta property: new.target, import.meta — `target`/`meta` are keywords.
 	if parent.Kind == ast.KindMetaProperty {
+		return true
+	}
+
+	// Static import/re-export attribute key: `with { type: "json" }`.
+	if parent.Kind == ast.KindImportAttribute && parent.AsImportAttribute().Name() == node {
+		return true
+	}
+
+	// JSX namespaced names (`<svg:path />`, `<div xml:lang="en" />`) and
+	// intrinsic JSX tag names (`<div />`, `<span />`, `<custom-element />`)
+	// are markup identifiers, not variable references.
+	if parent.Kind == ast.KindJsxNamespacedName {
+		return true
+	}
+	if node.Kind == ast.KindIdentifier && ast.IsJsxTagName(node) && scanner.IsIntrinsicJsxName(node.AsIdentifier().Text) {
 		return true
 	}
 
@@ -329,7 +352,7 @@ func IsNonReferenceIdentifier(node *ast.Node) bool {
 	}
 
 	// ast.IsDeclarationName covers: variable, function, class, parameter,
-	// property assignment, method, accessor, enum member, etc.
+	// property assignment, method, accessor, enum member, JSX attribute, etc.
 	if ast.IsDeclarationName(node) {
 		// ShorthandPropertyAssignment { x } — x IS a reference to the variable.
 		if parent.Kind == ast.KindShorthandPropertyAssignment {

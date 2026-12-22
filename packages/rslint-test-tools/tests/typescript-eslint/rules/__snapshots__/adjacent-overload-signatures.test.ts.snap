@@ -1162,7 +1162,7 @@ class Test {
       "ruleName": "@typescript-eslint/adjacent-overload-signatures",
     },
     {
-      "message": "All '#private' signatures should be adjacent.",
+      "message": "All "#private" signatures should be adjacent.",
       "messageId": "adjacentSignature",
       "range": {
         "end": {
