@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/checker"
 	"github.com/microsoft/TypeScript/tsc/shim/compiler"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
@@ -2884,5 +2885,530 @@ takeTemplate(` + "`n_${plain}`" + `);
 
 	if !checkedBig || !checkedPlain {
 		t.Fatalf("expected both bigint spans checked (checkedBig=%v, checkedPlain=%v)", checkedBig, checkedPlain)
+	}
+}
+
+func TestNoUnsafeArgumentExternalReviewRegressions(t *testing.T) {
+	validCases := []rule_tester.ValidTestCase{
+		// Issue 1 negative controls: single-element array literals with union
+		// elements do not run UnionReductionSubtype across multiple elements,
+		// so ESLint leaves `consume([row])` unreported; safe unions remain valid.
+		{
+			Code: `
+declare function consume(rows: number[][]): void;
+declare const row: number[] | any[];
+consume([row]);
+
+declare function consumeSets(sets: Set<string>[]): void;
+declare const setUnion: Set<string> | Set<any>;
+consumeSets([setUnion]);
+
+declare function takeNumbers(xs: number[]): void;
+declare const numOrStr: number | string;
+takeNumbers([numOrStr, 1]);
+
+declare function takeMatrix(rows: number[][]): void;
+declare const safeRow: number[] | string[];
+takeMatrix([safeRow, []]);
+`,
+		},
+		// Issue 2: deeply shared 8-way `as const` tuple DAG passed to `unknown`
+		// must stay fast without exponential traversal or false positives.
+		{
+			Code: `
+const a = [1, 2, 3, 4, 5, 6, 7, 8] as const;
+const b = [a, a, a, a, a, a, a, a] as const;
+const c = [b, b, b, b, b, b, b, b] as const;
+const d = [c, c, c, c, c, c, c, c] as const;
+const e = [d, d, d, d, d, d, d, d] as const;
+const f = [e, e, e, e, e, e, e, e] as const;
+const g = [f, f, f, f, f, f, f, f] as const;
+const h = [g, g, g, g, g, g, g, g] as const;
+declare function output(x: unknown): void;
+output(h);
+output(h);
+`,
+		},
+		// Issue 3 positive controls: when the outer callee is typed (not `any`),
+		// resolving its signature checks `satisfies` arguments and contextually
+		// types the inner callback before the nested call is visited.
+		{
+			Code: `
+declare function logId(id: string | undefined): void;
+type Handler = (event: { data?: { id: string } }) => void;
+declare function takeHandler(h: Handler): void;
+declare function takeUnknown(x: unknown): void;
+
+takeHandler((({ data = {} }) => { logId(data.id); }) satisfies Handler);
+takeUnknown((({ data = {} }) => { logId(data.id); }) satisfies Handler);
+takeUnknown([(({ data = {} }) => { logId(data.id); }) satisfies Handler]);
+`,
+		},
+		// Unannotated-return block callbacks resolving block-local `satisfies`
+		// variables (plus void/literal-returning blocks) and hoisted call inside
+		// unary `!` must not false-positive on valid strict TypeScript.
+		{
+			Code: `
+declare function logId(id: string | undefined): void;
+type Handler = (event: { data?: { id: string } }) => void;
+declare function takeFn(fn: () => Handler): void;
+declare function takeVoidFn(fn: () => void): void;
+declare function takeNumFn(fn: () => number): void;
+declare function takeStrFn(fn: () => 'ok'): void;
+declare function takeAsync(fn: () => Promise<Handler>): void;
+declare function takeObj(o: { m(): Handler }): void;
+declare function takeArr(xs: Array<() => Handler>): void;
+declare function takeBool(b: boolean): void;
+declare const ev: { data?: { id: string } };
+
+takeFn(() => { const h = (({ data = {} }) => { logId(data.id); }) satisfies Handler; return h; });
+takeAsync(async () => { const h = (({ data = {} }) => { logId(data.id); }) satisfies Handler; return h; });
+takeObj({ m() { const h = (({ data = {} }) => { logId(data.id); }) satisfies Handler; return h; } });
+takeArr([() => { const h = (({ data = {} }) => { logId(data.id); }) satisfies Handler; return h; }]);
+takeBool(!(() => { const h = (({ data = {} }) => { logId(data.id); }) satisfies Handler; return h; })());
+(() => { const h = (({ data = {} }) => { logId(data.id); }) satisfies Handler; return h; })()(ev);
+
+takeVoidFn(() => { logId('ok'); });
+takeVoidFn(() => { return; });
+takeNumFn(() => { return 1; });
+takeStrFn(() => { return 'ok' as const; });
+
+takeBool(!make1());
+function make1() {
+  return (({ data = {} }) => { logId(data.id); }) satisfies Handler;
+}
+`,
+		},
+	}
+
+	invalidCases := []rule_tester.InvalidTestCase{
+		// Issue 1: array literal with union element `number[] | any[]` combined
+		// with `[]` or `[1]` reduces via UnionReductionSubtype to `any[][]`.
+		{
+			Code: `
+declare function consume(rows: number[][]): void;
+declare function consume3(rows: number[][][]): void;
+declare function consumeSets(sets: Set<string>[]): void;
+declare const row: number[] | any[];
+declare const rowWithBrand: (number[] & { tag?: 1 }) | any[];
+declare const setUnion: Set<string> | Set<any>;
+
+consume([row, []]);
+consume([[], row]);
+consume([row, [1]]);
+consume3([[row, []], []]);
+consume([rowWithBrand, []]);
+consumeSets([setUnion, new Set<never>()]);
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unsafeArgument", Message: "Unsafe argument of type `any[][]` assigned to a parameter of type `number[][]`.", Line: 9, Column: 9, EndLine: 9, EndColumn: 18},
+				{MessageId: "unsafeArgument", Message: "Unsafe argument of type `any[][]` assigned to a parameter of type `number[][]`.", Line: 10, Column: 9, EndLine: 10, EndColumn: 18},
+				{MessageId: "unsafeArgument", Message: "Unsafe argument of type `any[][]` assigned to a parameter of type `number[][]`.", Line: 11, Column: 9, EndLine: 11, EndColumn: 19},
+				{MessageId: "unsafeArgument", Message: "Unsafe argument of type `any[][][]` assigned to a parameter of type `number[][][]`.", Line: 12, Column: 10, EndLine: 12, EndColumn: 25},
+				{MessageId: "unsafeArgument", Message: "Unsafe argument of type `any[][]` assigned to a parameter of type `number[][]`.", Line: 13, Column: 9, EndLine: 13, EndColumn: 27},
+				{MessageId: "unsafeArgument", Message: "Unsafe argument of type `Set<any>[]` assigned to a parameter of type `Set<string>[]`.", Line: 14, Column: 13, EndLine: 14, EndColumn: 41},
+			},
+		},
+		// Issue 2: cyclic multi-branch TypeReferences must not poison cache for
+		// intermediate cycle members when checked in sequence.
+		{
+			Code: `
+type M1 = [M2[], M3[]];
+type M2 = [M1[], string];
+type M3 = [M2[], any];
+type S1 = [S2[], S3[]];
+type S2 = [S1[], string];
+type S3 = [S2[], number];
+declare const m1: M1;
+declare const m2: M2;
+declare function takeS1(x: S1): void;
+declare function takeS2(x: S2): void;
+takeS1(m1);
+takeS2(m2);
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unsafeArgument", Message: "Unsafe argument of type `M1` assigned to a parameter of type `S1`.", Line: 12, Column: 8, EndLine: 12, EndColumn: 10},
+				{MessageId: "unsafeArgument", Message: "Unsafe argument of type `M2` assigned to a parameter of type `S2`.", Line: 13, Column: 8, EndLine: 13, EndColumn: 10},
+			},
+		},
+		// Issue 3: `any`-typed callee must not eagerly evaluate `satisfies`,
+		// callback, assignment, or `void` arguments before checking whether the
+		// callee is `any` (and `void` defers its operand even on typed callees),
+		// matching ESLint & origin/main parity.
+		{
+			Code: `
+declare const register: any;
+declare function takeVoid(v: void): void;
+declare function logId(id: string | undefined): void;
+type Handler = (event: { data?: { id: string } }) => void;
+declare let savedHandler: Handler;
+
+register((({ data = {} }) => { logId(data.id); }) satisfies Handler);
+register({ h: (({ data = {} }) => { logId(data.id); }) satisfies Handler });
+register([(({ data = {} }) => { logId(data.id); }) satisfies Handler]);
+register(...([(({ data = {} }) => { logId(data.id); }) satisfies Handler]));
+register(savedHandler = ({ data = {} }) => { logId(data.id); });
+register(void ((({ data = {} }) => { logId(data.id); }) satisfies Handler));
+new register((({ data = {} }) => { logId(data.id); }) satisfies Handler);
+register` + "`${(({ data = {} }) => { logId(data.id); }) satisfies Handler}`" + `;
+takeVoid(void ((({ data = {} }) => { logId(data.id); }) satisfies Handler));
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unsafeArgument", Message: "Unsafe argument of type error typed assigned to a parameter of type `string | undefined`.", Line: 8, Column: 38, EndLine: 8, EndColumn: 45},
+				{MessageId: "unsafeArgument", Message: "Unsafe argument of type error typed assigned to a parameter of type `string | undefined`.", Line: 9, Column: 43, EndLine: 9, EndColumn: 50},
+				{MessageId: "unsafeArgument", Message: "Unsafe argument of type error typed assigned to a parameter of type `string | undefined`.", Line: 10, Column: 39, EndLine: 10, EndColumn: 46},
+				{MessageId: "unsafeArgument", Message: "Unsafe argument of type error typed assigned to a parameter of type `string | undefined`.", Line: 11, Column: 43, EndLine: 11, EndColumn: 50},
+				{MessageId: "unsafeArgument", Message: "Unsafe argument of type error typed assigned to a parameter of type `string | undefined`.", Line: 12, Column: 52, EndLine: 12, EndColumn: 59},
+				{MessageId: "unsafeArgument", Message: "Unsafe argument of type error typed assigned to a parameter of type `string | undefined`.", Line: 13, Column: 44, EndLine: 13, EndColumn: 51},
+				{MessageId: "unsafeArgument", Message: "Unsafe argument of type error typed assigned to a parameter of type `string | undefined`.", Line: 14, Column: 42, EndLine: 14, EndColumn: 49},
+				{MessageId: "unsafeArgument", Message: "Unsafe argument of type error typed assigned to a parameter of type `string | undefined`.", Line: 15, Column: 40, EndLine: 15, EndColumn: 47},
+				{MessageId: "unsafeArgument", Message: "Unsafe argument of type error typed assigned to a parameter of type `string | undefined`.", Line: 16, Column: 44, EndLine: 16, EndColumn: 51},
+			},
+		},
+		// Unannotated-return block callback and all 7 hoisted call-in-arg forms
+		// inside an `any`-typed call must check callee first and preserve
+		// upstream/origin-main diagnostics inside the inner callbacks (and
+		// uncalled `!(() => { ... })` does not invoke the block return type).
+		{
+			Code: `
+declare const register: any;
+declare function takeBool(b: boolean): void;
+declare function logId(id: string | undefined): void;
+type Handler = (event: { data?: { id: string } }) => void;
+
+register(() => { const h = (({ data = {} }) => { logId(data.id); }) satisfies Handler; return h; });
+takeBool(!(() => { const h = (({ data = {} }) => { logId(data.id); }) satisfies Handler; return h; }));
+register` + "`${make1()}`" + `;
+register([make2().h]);
+register(make3().h);
+register(make4()[0]);
+register(make5() && 1);
+register(make6() ? 1 : 2);
+register((make7(), 1));
+
+function make1() { return (({ data = {} }) => { logId(data.id); }) satisfies Handler; }
+function make2() { return { h: (({ data = {} }) => { logId(data.id); }) satisfies Handler }; }
+function make3() { return { h: (({ data = {} }) => { logId(data.id); }) satisfies Handler }; }
+function make4() { return [(({ data = {} }) => { logId(data.id); }) satisfies Handler] as const; }
+function make5() { return (({ data = {} }) => { logId(data.id); }) satisfies Handler; }
+function make6() { return (({ data = {} }) => { logId(data.id); }) satisfies Handler; }
+function make7() { return (({ data = {} }) => { logId(data.id); }) satisfies Handler; }
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unsafeArgument", Message: "Unsafe argument of type error typed assigned to a parameter of type `string | undefined`.", Line: 7, Column: 56, EndLine: 7, EndColumn: 63},
+				{MessageId: "unsafeArgument", Message: "Unsafe argument of type error typed assigned to a parameter of type `string | undefined`.", Line: 8, Column: 58, EndLine: 8, EndColumn: 65},
+				{MessageId: "unsafeArgument", Message: "Unsafe argument of type error typed assigned to a parameter of type `string | undefined`.", Line: 17, Column: 55, EndLine: 17, EndColumn: 62},
+				{MessageId: "unsafeArgument", Message: "Unsafe argument of type error typed assigned to a parameter of type `string | undefined`.", Line: 18, Column: 60, EndLine: 18, EndColumn: 67},
+				{MessageId: "unsafeArgument", Message: "Unsafe argument of type error typed assigned to a parameter of type `string | undefined`.", Line: 19, Column: 60, EndLine: 19, EndColumn: 67},
+				{MessageId: "unsafeArgument", Message: "Unsafe argument of type error typed assigned to a parameter of type `string | undefined`.", Line: 20, Column: 56, EndLine: 20, EndColumn: 63},
+				{MessageId: "unsafeArgument", Message: "Unsafe argument of type error typed assigned to a parameter of type `string | undefined`.", Line: 21, Column: 55, EndLine: 21, EndColumn: 62},
+				{MessageId: "unsafeArgument", Message: "Unsafe argument of type error typed assigned to a parameter of type `string | undefined`.", Line: 22, Column: 55, EndLine: 22, EndColumn: 62},
+				{MessageId: "unsafeArgument", Message: "Unsafe argument of type error typed assigned to a parameter of type `string | undefined`.", Line: 23, Column: 55, EndLine: 23, EndColumn: 62},
+			},
+		},
+	}
+
+	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &NoUnsafeArgumentRule, validCases, invalidCases)
+}
+
+func TestNoUnsafeArgumentRemoveSubtypesOverflow(t *testing.T) {
+	t.Parallel()
+
+	// Verifies that isSafeArrayLiteralArg enforces maxSafeArrayUnionParts so
+	// Checker.removeSubtypes complexity overflow (producing Array<errorType> ->
+	// `any[]`) is never skipped — both for >1000 object-literal elements and
+	// for a 2-element array `[u1, u2]` whose union constituents exceed 1000.
+	var b strings.Builder
+	b.WriteString("declare function consume(xs: { target: number }[]): void;\n")
+	b.WriteString("declare function consumeObj(xs: object[]): void;\n")
+
+	// 1. 1005-element safe object literal array -> removeSubtypes overflows.
+	b.WriteString("consume([")
+	for i := range 1005 {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		b.WriteString("{ k")
+		b.WriteString(strconv.Itoa(i))
+		b.WriteString(": ")
+		b.WriteString(strconv.Itoa(i))
+		b.WriteString(" }")
+	}
+	b.WriteString("]);\n")
+
+	// 2. Two 505-member object unions in a 2-element array [u1, u2] -> overflows.
+	b.WriteString("type U1 = ")
+	for i := range 505 {
+		if i > 0 {
+			b.WriteString(" | ")
+		}
+		b.WriteString("{ a")
+		b.WriteString(strconv.Itoa(i))
+		b.WriteString(": ")
+		b.WriteString(strconv.Itoa(i))
+		b.WriteString(" }")
+	}
+	b.WriteString(";\ntype U2 = ")
+	for i := range 505 {
+		if i > 0 {
+			b.WriteString(" | ")
+		}
+		b.WriteString("{ b")
+		b.WriteString(strconv.Itoa(i))
+		b.WriteString(": ")
+		b.WriteString(strconv.Itoa(i))
+		b.WriteString(" }")
+	}
+	b.WriteString(";\ndeclare const u1: U1;\ndeclare const u2: U2;\nconsume([u1, u2]);\n")
+
+	// 3. Negative control: small 20-element object literal array stays clean.
+	b.WriteString("consumeObj([")
+	for i := range 20 {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		b.WriteString("{ s")
+		b.WriteString(strconv.Itoa(i))
+		b.WriteString(": ")
+		b.WriteString(strconv.Itoa(i))
+		b.WriteString(" }")
+	}
+	b.WriteString("]);\n")
+
+	diags := runNoUnsafeArgumentLenientProgram(t, "remove_subtypes_overflow.ts", map[string]string{
+		"remove_subtypes_overflow.ts": b.String(),
+	})
+	if len(diags) != 2 {
+		t.Fatalf("expected 2 unsafeArgument diagnostics for removeSubtypes overflow cases, got %d: %#v", len(diags), diags)
+	}
+	for i, d := range diags {
+		if d.Message.Id != "unsafeArgument" {
+			t.Errorf("diagnostic %d id = %q, want unsafeArgument (%q)", i, d.Message.Id, d.Message.Description)
+		}
+	}
+}
+
+func TestTypeRefMayContainAnyDagAndCycleBounds(t *testing.T) {
+	t.Parallel()
+
+	const fileName = "type_ref_dag_and_cycle_bounds.ts"
+	var flatHuge strings.Builder
+	flatHuge.WriteString("const flatHugeTuple = [")
+	for i := range 300 {
+		if i > 0 {
+			flatHuge.WriteString(", ")
+		}
+		flatHuge.WriteString(strconv.Itoa(i))
+	}
+	flatHuge.WriteString("] as const;\n")
+
+	code := `
+const a = [1, 2, 3, 4, 5, 6, 7, 8] as const;
+const b = [a, a, a, a, a, a, a, a] as const;
+const c = [b, b, b, b, b, b, b, b] as const;
+const d = [c, c, c, c, c, c, c, c] as const;
+const e = [d, d, d, d, d, d, d, d] as const;
+const f = [e, e, e, e, e, e, e, e] as const;
+const g = [f, f, f, f, f, f, f, f] as const;
+const h = [g, g, g, g, g, g, g, g] as const;
+
+declare const anyVal: any;
+const s1 = [1, 2, 3, 4] as const;
+const s2 = [s1, s1] as const;
+const s3 = [s2, s2] as const;
+const s4 = [s3, s3] as const;
+const badBranch = [s4, anyVal] as const;
+const rootMixed = [s4, badBranch] as const;
+
+type M1 = [M2[], M3[]];
+type M2 = [M1[], string];
+type M3 = [M2[], any];
+declare const m1: M1;
+declare const m2: M2;
+declare const m3: M3;
+
+const deepTuple = [[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]] as const;
+const flatModerateTuple = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16] as const;
+` + flatHuge.String() + `
+const wideTuple = [
+  [1] as const, [2] as const, [3] as const, [4] as const, [5] as const,
+  [6] as const, [7] as const, [8] as const, [9] as const, [10] as const,
+  [11] as const, [12] as const, [13] as const, [14] as const, [15] as const,
+  [16] as const, [17] as const, [18] as const, [19] as const, [20] as const,
+  [21] as const, [22] as const, [23] as const, [24] as const, [25] as const,
+  [26] as const, [27] as const, [28] as const, [29] as const, [30] as const,
+  [31] as const, [32] as const, [33] as const, [34] as const, [35] as const,
+  [36] as const, [37] as const, [38] as const, [39] as const, [40] as const,
+  [41] as const, [42] as const, [43] as const, [44] as const, [45] as const,
+  [46] as const, [47] as const, [48] as const, [49] as const, [50] as const,
+  [51] as const, [52] as const, [53] as const, [54] as const, [55] as const,
+  [56] as const, [57] as const, [58] as const, [59] as const, [60] as const,
+  [61] as const, [62] as const, [63] as const, [64] as const, [65] as const,
+] as const;
+
+declare function probe(x: unknown): void;
+probe(h);
+probe(b);
+probe(rootMixed);
+probe(s4);
+probe(m1);
+probe(m2);
+probe(m3);
+probe(deepTuple);
+probe(wideTuple);
+probe(flatModerateTuple);
+probe(flatHugeTuple);
+`
+
+	root := fixtures.GetRootDir()
+	entryPath := tspath.ResolvePath(root.Dir, fileName)
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{entryPath: code})
+	host := hostfs.CreateCompilerHost(root.Dir, fs)
+	program, err := hostfs.CreateProgramFromOptionsLenient(
+		false,
+		&core.CompilerOptions{
+			Target: core.ScriptTargetES2020,
+			Strict: core.TSTrue,
+		},
+		[]string{entryPath},
+		host,
+	)
+	if err != nil {
+		t.Fatalf("create program: %v", err)
+	}
+	sourceFile := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(entryPath))
+	if sourceFile == nil {
+		t.Fatalf("program did not contain %s", fileName)
+	}
+
+	lintProg := lintprogram.NewFromCompiler(program)
+	typesByName := make(map[string]*checker.Type)
+	var tc *checker.Checker
+
+	linter.LintSingleFile(linter.LintSingleFileOptions{
+		Program:     lintProg,
+		File:        sourceFile.FileName().AsString(),
+		HasTypeInfo: true,
+		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+			return []rule.ConfiguredRule{{
+				Name:             "collect-probe-types",
+				Severity:         rule.SeverityError,
+				RequiresTypeInfo: true,
+				Run: func(ctx rule.RuleContext) rule.RuleListeners {
+					tc = ctx.TypeChecker
+					return rule.RuleListeners{
+						ast.KindCallExpression: func(node *ast.Node) {
+							if !ast.IsIdentifier(node.Expression()) || node.Expression().Text() != "probe" {
+								return
+							}
+							args := node.Arguments()
+							if len(args) != 1 || !ast.IsIdentifier(args[0]) {
+								return
+							}
+							typesByName[args[0].Text()] = ctx.TypeChecker.GetTypeAtLocation(args[0])
+						},
+					}
+				},
+			}}
+		},
+		Consumer: rule.DiagnosticConsumer{Demand: rule.EditDemandNone},
+	})
+
+	if tc == nil {
+		t.Fatal("type checker was not captured")
+	}
+	for _, name := range []string{"h", "b", "rootMixed", "s4", "m1", "m2", "m3", "deepTuple", "wideTuple", "flatModerateTuple", "flatHugeTuple"} {
+		if typesByName[name] == nil {
+			t.Fatalf("missing type for %q", name)
+		}
+	}
+
+	var cache typeRefAnyCache
+
+	// 1. 8-level 8-wide shared tuple DAG: must finish in tiny bounded steps
+	// (nowhere near 8^7 = 2,396,745) and populate the per-file cache.
+	var stateH typeRefScanState
+	if got := typeRefMayContainAnyWithState(tc, typesByName["h"], &cache, &stateH); got {
+		t.Fatalf("typeRefMayContainAny(h) = true, want false")
+	}
+	if stateH.budgetExceeded || stateH.sawDeferred {
+		t.Fatalf("typeRefMayContainAny(h) unexpected flags (budgetExceeded=%v, sawDeferred=%v, steps=%d, argChecks=%d)", stateH.budgetExceeded, stateH.sawDeferred, stateH.steps, stateH.argChecks)
+	}
+	if stateH.steps > 16 || stateH.argChecks > 128 {
+		t.Fatalf("typeRefMayContainAny(h) took (steps=%d, argChecks=%d), want <= (16, 128)", stateH.steps, stateH.argChecks)
+	}
+
+	// Second lookup on `h` and shared subtree `b` must hit cache with 0 steps.
+	var stateH2 typeRefScanState
+	if got := typeRefMayContainAnyWithState(tc, typesByName["h"], &cache, &stateH2); got || stateH2.steps != 0 {
+		t.Fatalf("cached typeRefMayContainAny(h) = (%v, steps=%d), want (false, 0)", got, stateH2.steps)
+	}
+	var stateB typeRefScanState
+	if got := typeRefMayContainAnyWithState(tc, typesByName["b"], &cache, &stateB); got || stateB.steps != 0 {
+		t.Fatalf("cached typeRefMayContainAny(b) = (%v, steps=%d), want (false, 0)", got, stateB.steps)
+	}
+
+	// 2. Shared DAG with `any` on one branch: rootMixed returns true and caches
+	// only rootMixed; safe sibling s4 must NOT be poisoned to true.
+	var stateMixed typeRefScanState
+	if got := typeRefMayContainAnyWithState(tc, typesByName["rootMixed"], &cache, &stateMixed); !got {
+		t.Fatalf("typeRefMayContainAny(rootMixed) = false, want true")
+	}
+	var stateS4 typeRefScanState
+	if got := typeRefMayContainAnyWithState(tc, typesByName["s4"], &cache, &stateS4); got || stateS4.budgetExceeded {
+		t.Fatalf("typeRefMayContainAny(s4) = (%v, budgetExceeded=%v), want (false, false)", got, stateS4.budgetExceeded)
+	}
+
+	// 3. Cyclic deferred TypeReferences conservatively return true without caching.
+	for _, name := range []string{"m1", "m2", "m3"} {
+		var st typeRefScanState
+		if got := typeRefMayContainAnyWithState(tc, typesByName[name], &cache, &st); !got || !st.sawDeferred {
+			t.Fatalf("typeRefMayContainAny(%s) = (%v, sawDeferred=%v), want (true, true)", name, got, st.sawDeferred)
+		}
+		if _, cached := cache.results[typesByName[name]]; cached {
+			t.Fatalf("deferred type %s must not be cached", name)
+		}
+	}
+
+	// 4. Depth cutoff on non-deferred tuple (depth 18 > maxTypeRefDepth):
+	// returns true with budgetExceeded=true and is NOT cached.
+	var stateDeep typeRefScanState
+	if got := typeRefMayContainAnyWithState(tc, typesByName["deepTuple"], &cache, &stateDeep); !got || !stateDeep.budgetExceeded {
+		t.Fatalf("typeRefMayContainAny(deepTuple) = (%v, budgetExceeded=%v, sawDeferred=%v), want (true, true, false)", got, stateDeep.budgetExceeded, stateDeep.sawDeferred)
+	}
+	if _, cached := cache.results[typesByName["deepTuple"]]; cached {
+		t.Fatalf("budget-exceeded type deepTuple must not be cached")
+	}
+
+	// 5. Step cutoff on 65 distinct non-deferred child tuples (> maxTypeRefSteps):
+	// returns true with budgetExceeded=true, steps==maxTypeRefSteps, NOT cached.
+	var stateWide typeRefScanState
+	if got := typeRefMayContainAnyWithState(tc, typesByName["wideTuple"], &cache, &stateWide); !got || !stateWide.budgetExceeded || stateWide.steps != maxTypeRefSteps {
+		t.Fatalf("typeRefMayContainAny(wideTuple) = (%v, budgetExceeded=%v, steps=%d), want (true, true, %d)", got, stateWide.budgetExceeded, stateWide.steps, maxTypeRefSteps)
+	}
+	if _, cached := cache.results[typesByName["wideTuple"]]; cached {
+		t.Fatalf("budget-exceeded type wideTuple must not be cached")
+	}
+
+	// 6. Moderate flat tuple (16 primitive elements >= typeRefVisitedMinSteps):
+	// returns false and caches root even without allocating visited map.
+	var stateFlatMod typeRefScanState
+	if got := typeRefMayContainAnyWithState(tc, typesByName["flatModerateTuple"], &cache, &stateFlatMod); got || stateFlatMod.budgetExceeded || stateFlatMod.argChecks != 16 {
+		t.Fatalf("typeRefMayContainAny(flatModerateTuple) = (%v, budgetExceeded=%v, argChecks=%d), want (false, false, 16)", got, stateFlatMod.budgetExceeded, stateFlatMod.argChecks)
+	}
+	var stateFlatMod2 typeRefScanState
+	if got := typeRefMayContainAnyWithState(tc, typesByName["flatModerateTuple"], &cache, &stateFlatMod2); got || stateFlatMod2.steps != 0 || stateFlatMod2.argChecks != 0 {
+		t.Fatalf("cached typeRefMayContainAny(flatModerateTuple) = (%v, steps=%d, argChecks=%d), want (false, 0, 0)", got, stateFlatMod2.steps, stateFlatMod2.argChecks)
+	}
+
+	// 7. Flat huge tuple (300 primitive elements > maxTypeRefArgChecks):
+	// exceeds argChecks budget immediately in O(1) without scanning all 300 elements,
+	// returns true with budgetExceeded=true, and is NOT cached.
+	var stateFlatHuge typeRefScanState
+	if got := typeRefMayContainAnyWithState(tc, typesByName["flatHugeTuple"], &cache, &stateFlatHuge); !got || !stateFlatHuge.budgetExceeded || stateFlatHuge.steps != 1 || stateFlatHuge.argChecks != 0 {
+		t.Fatalf("typeRefMayContainAny(flatHugeTuple) = (%v, budgetExceeded=%v, steps=%d, argChecks=%d), want (true, true, 1, 0)", got, stateFlatHuge.budgetExceeded, stateFlatHuge.steps, stateFlatHuge.argChecks)
+	}
+	if _, cached := cache.results[typesByName["flatHugeTuple"]]; cached {
+		t.Fatalf("budget-exceeded type flatHugeTuple must not be cached")
 	}
 }

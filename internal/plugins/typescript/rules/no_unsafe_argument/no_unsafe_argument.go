@@ -108,16 +108,19 @@ func isContextSensitiveFunction(node *ast.Node, depth int) bool {
 	}
 	// Checker.contextuallyCheckFunctionExpressionOrObjectLiteralMethod calls
 	// getReturnTypeFromBody whenever the function has no return type annotation,
-	// even if it has type parameters.
+	// even if it has type parameters. For block bodies, checkAndAggregateReturnExpressionTypes
+	// evaluates every non-empty return expression, which can resolve block-local
+	// symbols (e.g. `const h = (...) satisfies Handler; return h;`), so only
+	// void-returning or literal-returning blocks stay on the pure fast path.
 	if node.Type() == nil {
 		body := node.Body()
 		if body != nil {
 			if !ast.IsBlock(body) {
-				return !hasPureNonContextSensitiveTree(body, depth+1) || hasContextualCallLikeSpine(body, depth+1)
+				return !hasPureNonContextSensitiveTree(body, depth+1)
 			}
 			if ast.ForEachReturnStatement(body, func(stmt *ast.Node) bool {
 				expr := stmt.Expression()
-				return expr != nil && (!hasPureNonContextSensitiveTree(expr, depth+1) || hasContextualCallLikeSpine(expr, depth+1))
+				return expr != nil && !utils.IsGuaranteedSafeLiteral(skipParensAndConstAssertions(expr))
 			}) {
 				return true
 			}
@@ -126,265 +129,13 @@ func isContextSensitiveFunction(node *ast.Node, depth int) bool {
 	return false
 }
 
-// isContextSensitiveExpr conservatively mirrors Checker.isContextSensitive so
-// fast paths never skip expressions that rely on contextual typing from an
-// enclosing call or assertion.
-func isContextSensitiveExpr(node *ast.Node, depth int) bool {
-	for node != nil {
-		if depth > maxSafeExprDepth || node.Flags&(ast.NodeFlagsInWithStatement|ast.NodeFlagsJSDoc) != 0 {
-			return true
-		}
-		switch node.Kind {
-		case ast.KindParenthesizedExpression,
-			ast.KindNonNullExpression,
-			ast.KindAwaitExpression,
-			ast.KindYieldExpression,
-			ast.KindSpreadAssignment:
-			node = node.Expression()
-			depth++
-			continue
-		case ast.KindPropertyAssignment:
-			node = node.Initializer()
-			depth++
-			continue
-		case ast.KindFunctionExpression,
-			ast.KindArrowFunction,
-			ast.KindMethodDeclaration,
-			ast.KindFunctionDeclaration:
-			return isContextSensitiveFunction(node, depth+1)
-		case ast.KindGetAccessor,
-			ast.KindSetAccessor,
-			ast.KindClassExpression,
-			ast.KindJsxElement,
-			ast.KindJsxSelfClosingElement,
-			ast.KindJsxFragment:
-			return true
-		case ast.KindObjectLiteralExpression:
-			for _, prop := range node.Properties() {
-				if isContextSensitiveExpr(prop, depth+1) {
-					return true
-				}
-			}
-			return false
-		case ast.KindArrayLiteralExpression:
-			for _, elem := range node.Elements() {
-				if isContextSensitiveExpr(elem, depth+1) {
-					return true
-				}
-			}
-			return false
-		case ast.KindConditionalExpression:
-			cond := node.AsConditionalExpression()
-			return isContextSensitiveExpr(cond.WhenTrue, depth+1) || isContextSensitiveExpr(cond.WhenFalse, depth+1)
-		case ast.KindBinaryExpression:
-			binary := node.AsBinaryExpression()
-			switch binary.OperatorToken.Kind {
-			case ast.KindBarBarToken, ast.KindQuestionQuestionToken:
-				return isContextSensitiveExpr(binary.Left, depth+1) || isContextSensitiveExpr(binary.Right, depth+1)
-			case ast.KindAmpersandAmpersandToken, ast.KindCommaToken:
-				node = binary.Right
-				depth++
-				continue
-			}
-			return false
-		case ast.KindAsExpression, ast.KindTypeAssertionExpression:
-			if ast.IsConstAssertion(node) {
-				node = node.Expression()
-				depth++
-				continue
-			}
-			return false
-		}
-		return false
-	}
-	return false
-}
-
-// hasQuickAssertionContextSensitiveInner reports whether node (or a nested
-// container expression) contains a non-const assertion whose operand is not
-// guaranteed pure/context-insensitive. Checker.getQuickTypeOfExpression returns
-// an assertion's target type without checking its operand, so we must resolve
-// the enclosing call signature before visiting the inner expression.
-func hasQuickAssertionContextSensitiveInner(node *ast.Node, depth int) bool {
-	for node != nil {
-		if depth > maxSafeExprDepth {
-			return true
-		}
-		switch node.Kind {
-		case ast.KindParenthesizedExpression,
-			ast.KindAwaitExpression,
-			ast.KindNonNullExpression,
-			ast.KindSatisfiesExpression,
-			ast.KindSpreadAssignment,
-			ast.KindSpreadElement:
-			node = node.Expression()
-			depth++
-			continue
-		case ast.KindPropertyAssignment:
-			node = node.Initializer()
-			depth++
-			continue
-		case ast.KindAsExpression, ast.KindTypeAssertionExpression:
-			if !ast.IsConstAssertion(node) {
-				return !hasPureNonContextSensitiveTree(node.Expression(), depth+1)
-			}
-			node = node.Expression()
-			depth++
-			continue
-		case ast.KindObjectLiteralExpression:
-			for _, prop := range node.Properties() {
-				if hasQuickAssertionContextSensitiveInner(prop, depth+1) {
-					return true
-				}
-			}
-			return false
-		case ast.KindArrayLiteralExpression:
-			for _, elem := range node.Elements() {
-				if hasQuickAssertionContextSensitiveInner(elem, depth+1) {
-					return true
-				}
-			}
-			return false
-		case ast.KindConditionalExpression:
-			cond := node.AsConditionalExpression()
-			return hasQuickAssertionContextSensitiveInner(cond.WhenTrue, depth+1) ||
-				hasQuickAssertionContextSensitiveInner(cond.WhenFalse, depth+1)
-		case ast.KindBinaryExpression:
-			binary := node.AsBinaryExpression()
-			switch binary.OperatorToken.Kind {
-			case ast.KindBarBarToken, ast.KindQuestionQuestionToken, ast.KindAmpersandAmpersandToken, ast.KindCommaToken:
-				return hasQuickAssertionContextSensitiveInner(binary.Left, depth+1) ||
-					hasQuickAssertionContextSensitiveInner(binary.Right, depth+1)
-			}
-			return false
-		}
-		return false
-	}
-	return false
-}
-
-// hasContextualCallLikeSpine reports whether a call-like expression (or JSX
-// element) is reachable along the contextual-type-propagating spine from an
-// enclosing call argument. Querying GetTypeAtLocation on such an argument
-// before resolving the enclosing call's signature would let the inner call's
-// inferTypeArguments -> getContextualType -> getResolvedSignature(outerCall)
-// re-enter resolveCall(innerCall) with recursiveResolution=true
-// (InferenceFlagsNoConstraintChecks), skipping generic constraint checks and
-// caching the poisoned signature.
-func hasContextualCallLikeSpine(node *ast.Node, depth int) bool {
-	for node != nil {
-		if depth > maxSafeExprDepth {
-			return true
-		}
-		switch node.Kind {
-		case ast.KindCallExpression,
-			ast.KindNewExpression,
-			ast.KindTaggedTemplateExpression,
-			ast.KindJsxElement,
-			ast.KindJsxSelfClosingElement,
-			ast.KindJsxFragment,
-			ast.KindClassExpression,
-			ast.KindGetAccessor,
-			ast.KindSetAccessor:
-			return true
-		case ast.KindParenthesizedExpression,
-			ast.KindNonNullExpression,
-			ast.KindAwaitExpression,
-			ast.KindYieldExpression,
-			ast.KindSpreadAssignment,
-			ast.KindSpreadElement:
-			node = node.Expression()
-			depth++
-			continue
-		case ast.KindAsExpression, ast.KindTypeAssertionExpression:
-			if ast.IsConstAssertion(node) {
-				node = node.Expression()
-				depth++
-				continue
-			}
-			return false
-		case ast.KindPropertyAssignment:
-			node = node.Initializer()
-			depth++
-			continue
-		case ast.KindShorthandPropertyAssignment:
-			init := node.AsShorthandPropertyAssignment().ObjectAssignmentInitializer
-			if init != nil {
-				node = init
-				depth++
-				continue
-			}
-			return false
-		case ast.KindObjectLiteralExpression:
-			for _, prop := range node.Properties() {
-				if hasContextualCallLikeSpine(prop, depth+1) {
-					return true
-				}
-			}
-			return false
-		case ast.KindArrayLiteralExpression:
-			for _, elem := range node.Elements() {
-				if hasContextualCallLikeSpine(elem, depth+1) {
-					return true
-				}
-			}
-			return false
-		case ast.KindConditionalExpression:
-			cond := node.AsConditionalExpression()
-			return hasContextualCallLikeSpine(cond.WhenTrue, depth+1) ||
-				hasContextualCallLikeSpine(cond.WhenFalse, depth+1)
-		case ast.KindBinaryExpression:
-			binary := node.AsBinaryExpression()
-			switch binary.OperatorToken.Kind {
-			case ast.KindBarBarToken, ast.KindQuestionQuestionToken:
-				return hasContextualCallLikeSpine(binary.Left, depth+1) ||
-					hasContextualCallLikeSpine(binary.Right, depth+1)
-			case ast.KindAmpersandAmpersandToken, ast.KindCommaToken:
-				node = binary.Right
-				depth++
-				continue
-			}
-			return false
-		case ast.KindArrowFunction, ast.KindFunctionExpression, ast.KindMethodDeclaration:
-			for _, param := range node.Parameters() {
-				if !ast.IsIdentifier(param.Name()) {
-					return true
-				}
-				if param.Initializer() != nil && hasContextualCallLikeSpine(param.Initializer(), depth+1) {
-					return true
-				}
-			}
-			if ast.GetFunctionFlags(node)&ast.FunctionFlagsGenerator != 0 {
-				return true
-			}
-			if node.Type() != nil {
-				return false
-			}
-			body := node.Body()
-			if body == nil {
-				return false
-			}
-			if !ast.IsBlock(body) {
-				node = body
-				depth++
-				continue
-			}
-			return ast.ForEachReturnStatement(body, func(stmt *ast.Node) bool {
-				expr := stmt.Expression()
-				return expr != nil && hasContextualCallLikeSpine(expr, depth+1)
-			})
-		}
-		return false
-	}
-	return false
-}
-
 const maxSafeExprDepth = 16
 
 // hasPureNonContextSensitiveTree reports whether node contains no unvisited
-// context-sensitive functions, object-literal methods/accessors, assignments,
-// classes, or JSX whose contextual typing side effects could be missed if the
-// enclosing expression is skipped without checking it.
+// calls, context-sensitive functions, object-literal methods/accessors,
+// assignments, classes, or JSX whose contextual typing or lazy-checking side
+// effects could be observed if the enclosing expression is skipped or checked
+// before its callee/signature.
 func hasPureNonContextSensitiveTree(node *ast.Node, depth int) bool {
 	if node == nil || depth > maxSafeExprDepth {
 		return false
@@ -437,33 +188,6 @@ func hasPureNonContextSensitiveTree(node *ast.Node, depth int) bool {
 		for _, span := range node.AsTemplateExpression().TemplateSpans.Nodes {
 			if !hasPureNonContextSensitiveTree(span.Expression(), depth+1) {
 				return false
-			}
-		}
-		return true
-	case ast.KindCallExpression, ast.KindNewExpression:
-		if !hasPureNonContextSensitiveTree(node.Expression(), depth+1) {
-			return false
-		}
-		for _, arg := range node.Arguments() {
-			if arg.Kind == ast.KindSpreadElement {
-				if !hasPureNonContextSensitiveTree(arg.Expression(), depth+1) {
-					return false
-				}
-			} else if !hasPureNonContextSensitiveTree(arg, depth+1) {
-				return false
-			}
-		}
-		return true
-	case ast.KindTaggedTemplateExpression:
-		tagged := node.AsTaggedTemplateExpression()
-		if !hasPureNonContextSensitiveTree(tagged.Tag, depth+1) {
-			return false
-		}
-		if ast.IsTemplateExpression(tagged.Template) {
-			for _, span := range tagged.Template.AsTemplateExpression().TemplateSpans.Nodes {
-				if !hasPureNonContextSensitiveTree(span.Expression(), depth+1) {
-					return false
-				}
 			}
 		}
 		return true
@@ -564,7 +288,8 @@ func isGuaranteedSafeNonSpreadArg(node *ast.Node) bool {
 	}
 	switch inner.Kind {
 	case ast.KindVoidExpression:
-		return inner.Parent != nil && ast.IsInExpressionContext(inner)
+		return inner.Parent != nil && ast.IsInExpressionContext(inner) &&
+			hasPureNonContextSensitiveTree(inner.Expression(), 0)
 	case ast.KindTypeOfExpression, ast.KindDeleteExpression:
 		return hasPureNonContextSensitiveTree(inner.Expression(), 0)
 	case ast.KindPrefixUnaryExpression:
@@ -607,8 +332,7 @@ func isGuaranteedSafeNonSpreadArg(node *ast.Node) bool {
 		}
 	case ast.KindObjectLiteralExpression:
 		return !hasSpreadAssignment(inner) &&
-			hasPureObjectProperties(inner, 0) &&
-			!hasContextualCallLikeSpine(inner, 0)
+			hasPureObjectProperties(inner, 0)
 	case ast.KindArrowFunction, ast.KindFunctionExpression:
 		return !isContextSensitiveFunction(inner, 0)
 	}
@@ -656,37 +380,45 @@ func isSafeTemplateSpanType(t *checker.Type, unionProduct *int) bool {
 // isSafeTemplateExpressionArg avoids calling Checker.checkTemplateExpression on
 // ordinary untagged template literals (which queries contextual type and forces
 // getResolvedSignature on the enclosing call) when all spans are bounded and
-// cannot overflow TypeScript's template literal union/length limits.
-func isSafeTemplateExpressionArg(typeChecker *checker.Checker, node *ast.Node) bool {
+// cannot overflow TypeScript's template literal union/length limits. It also
+// returns the upper bound on union constituents produced by the template.
+func isSafeTemplateExpressionArg(typeChecker *checker.Checker, node *ast.Node) (bool, int) {
 	inner := skipParensAndConstAssertions(node)
 	if inner == nil || inner.Kind != ast.KindTemplateExpression {
-		return false
+		return false, 0
 	}
 	spans := inner.AsTemplateExpression().TemplateSpans.Nodes
 	if len(spans) > 16 || inner.End()-inner.Pos() > 16384 {
-		return false
+		return false, 0
 	}
 	unionProduct := 1
 	for _, span := range spans {
 		expr := span.Expression()
 		if !hasPureNonContextSensitiveTree(expr, 0) {
-			return false
+			return false, 0
 		}
 		if lit := skipParensAndConstAssertions(expr); utils.IsGuaranteedSafeLiteral(lit) {
 			continue
 		}
 		if !isSafeTemplateSpanType(typeChecker.GetTypeAtLocation(expr), &unionProduct) {
-			return false
+			return false, 0
 		}
 	}
-	return true
+	return true, unionProduct
 }
+
+// maxSafeArrayUnionParts caps the cumulative union constituent count across
+// array-literal elements below Checker.removeSubtypes' complexity threshold
+// (256 * 255 = 65,280 < 100,000) so removeSubtypes can never overflow to
+// errorType (`any[]`).
+const maxSafeArrayUnionParts = 256
 
 // isSafeArrayLiteralArg avoids calling Checker.checkArrayLiteral (which queries
 // contextual type and forces getResolvedSignature on the enclosing call) for
-// non-spread array literals whose elements are all non-context-sensitive and
-// cannot produce `any` or a potentially unsafe `TypeReference`.
-func isSafeArrayLiteralArg(typeChecker *checker.Checker, node *ast.Node, depth int) bool {
+// non-spread array literals whose elements are all pure, non-context-sensitive,
+// and cannot produce `any` or a potentially unsafe `TypeReference` (even after
+// TypeScript's UnionReductionSubtype reduction across elements).
+func isSafeArrayLiteralArg(typeChecker *checker.Checker, node *ast.Node, depth int, cache *typeRefAnyCache) bool {
 	if depth >= 4 {
 		return false
 	}
@@ -694,53 +426,198 @@ func isSafeArrayLiteralArg(typeChecker *checker.Checker, node *ast.Node, depth i
 	if inner == nil || inner.Kind != ast.KindArrayLiteralExpression {
 		return false
 	}
-	for _, elem := range inner.Elements() {
+	elements := inner.Elements()
+	if len(elements) > maxSafeArrayUnionParts {
+		return false
+	}
+	unionParts := 0
+	for _, elem := range elements {
 		if elem.Kind == ast.KindSpreadElement || elem.Kind == ast.KindOmittedExpression {
 			return false
 		}
 		if isGuaranteedSafeNonSpreadArg(elem) {
+			unionParts++
+			if unionParts > maxSafeArrayUnionParts {
+				return false
+			}
 			continue
 		}
-		if isContextSensitiveExpr(elem, 0) ||
-			hasQuickAssertionContextSensitiveInner(elem, 0) ||
-			hasContextualCallLikeSpine(elem, 0) {
+		if !hasPureNonContextSensitiveTree(elem, 0) {
 			return false
 		}
 		elemNode := ast.SkipParentheses(elem)
-		if isSafeTemplateExpressionArg(typeChecker, elemNode) || isSafeArrayLiteralArg(typeChecker, elemNode, depth+1) {
+		if ok, parts := isSafeTemplateExpressionArg(typeChecker, elemNode); ok {
+			unionParts += parts
+			if unionParts > maxSafeArrayUnionParts {
+				return false
+			}
 			continue
 		}
-		if isPotentiallyUnsafeType(typeChecker, typeChecker.GetTypeAtLocation(elemNode)) {
+		if isSafeArrayLiteralArg(typeChecker, elemNode, depth+1, cache) {
+			unionParts++
+			if unionParts > maxSafeArrayUnionParts {
+				return false
+			}
+			continue
+		}
+		if isPotentiallyUnsafeArrayElementType(typeChecker, typeChecker.GetTypeAtLocation(elemNode), cache, &unionParts) {
 			return false
 		}
 	}
 	return true
 }
 
+const (
+	maxTypeRefDepth        = 16
+	maxTypeRefSteps        = 64
+	maxTypeRefArgChecks    = 256
+	typeRefVisitedMinDepth = 4
+	typeRefVisitedMinSteps = 8
+	maxTypeRefCacheEntries = 4096
+)
+
+type typeRefAnyCache struct {
+	results map[*checker.Type]bool
+}
+
+type typeRefScanState struct {
+	visited        map[*checker.Type]struct{}
+	steps          int
+	argChecks      int
+	budgetExceeded bool
+	sawDeferred    bool
+}
+
+// isPotentiallyUnsafeArrayElementType reports whether an array-literal element
+// type could yield an unsafe array element type — either directly or after
+// Checker.checkArrayLiteral flattens unions with UnionReductionSubtype (for
+// example, combining `number[] | any[]` with `[]` reduces to `any[]`, inferring
+// `any[][]`, or overflowing Checker.removeSubtypes' complexity limit to
+// `errorType`).
+func isPotentiallyUnsafeArrayElementType(
+	typeChecker *checker.Checker,
+	t *checker.Type,
+	cache *typeRefAnyCache,
+	unionParts *int,
+) bool {
+	if t == nil {
+		return true
+	}
+	parts := utils.UnionTypeParts(t)
+	*unionParts += len(parts)
+	if *unionParts > maxSafeArrayUnionParts {
+		return true
+	}
+	for _, part := range parts {
+		if part == nil || utils.IsTypeAnyType(part) ||
+			utils.IsTypeFlagSet(part, checker.TypeFlagsInstantiable|checker.TypeFlagsIntersection) {
+			return true
+		}
+		if utils.IsTypeReference(part) && typeRefMayContainAny(typeChecker, part, cache) {
+			return true
+		}
+	}
+	return false
+}
+
 // isPotentiallyUnsafeType reports whether t can ever trigger a diagnostic in
 // utils.IsUnsafeAssignment against some receiver type. Non-`any`, non-reference
 // types and non-deferred TypeReferences whose type arguments recursively
 // contain no `any` or deferred TypeReference can never be unsafe.
-func isPotentiallyUnsafeType(typeChecker *checker.Checker, t *checker.Type) bool {
+func isPotentiallyUnsafeType(typeChecker *checker.Checker, t *checker.Type, cache *typeRefAnyCache) bool {
 	if utils.IsTypeAnyType(t) {
 		return true
 	}
 	if !utils.IsTypeReference(t) {
 		return false
 	}
-	return typeRefMayContainAny(typeChecker, t, 0)
+	return typeRefMayContainAny(typeChecker, t, cache)
 }
 
-func typeRefMayContainAny(typeChecker *checker.Checker, t *checker.Type, depth int) bool {
-	if depth >= 8 || !checker.IsNonDeferredTypeReference(t) {
+func typeRefMayContainAny(typeChecker *checker.Checker, t *checker.Type, cache *typeRefAnyCache) bool {
+	var state typeRefScanState
+	return typeRefMayContainAnyWithState(typeChecker, t, cache, &state)
+}
+
+func typeRefMayContainAnyWithState(
+	typeChecker *checker.Checker,
+	t *checker.Type,
+	cache *typeRefAnyCache,
+	state *typeRefScanState,
+) bool {
+	if cache != nil && cache.results != nil {
+		if cached, ok := cache.results[t]; ok {
+			return cached
+		}
+	}
+	found := typeRefMayContainAnyWalk(typeChecker, t, 0, cache, state)
+	if cache != nil && !state.budgetExceeded && !state.sawDeferred && (state.visited != nil || state.argChecks >= typeRefVisitedMinSteps) && len(cache.results) < maxTypeRefCacheEntries {
+		if cache.results == nil {
+			cache.results = make(map[*checker.Type]bool, len(state.visited)+1)
+		}
+		if !found {
+			// Every node in state.visited is reachable from t and no reachable node
+			// contained `any`, a deferred TypeReference, or hit the budget cutoff,
+			// so the entire visited subgraph is closed and provably safe.
+			cache.results[t] = false
+			for seen := range state.visited {
+				if len(cache.results) >= maxTypeRefCacheEntries {
+					break
+				}
+				cache.results[seen] = false
+			}
+		} else {
+			// On a positive hit, cache only root t; intermediate visited nodes may
+			// belong to safe sibling branches or partial cycles.
+			cache.results[t] = true
+		}
+	}
+	return found
+}
+
+func typeRefMayContainAnyWalk(
+	typeChecker *checker.Checker,
+	t *checker.Type,
+	depth int,
+	cache *typeRefAnyCache,
+	state *typeRefScanState,
+) bool {
+	if cache != nil && cache.results != nil {
+		if cached, ok := cache.results[t]; ok {
+			return cached
+		}
+	}
+	if state.visited != nil {
+		if _, seen := state.visited[t]; seen {
+			return false
+		}
+	}
+	if depth >= maxTypeRefDepth || state.steps >= maxTypeRefSteps {
+		state.budgetExceeded = true
 		return true
 	}
+	state.steps++
+	if !checker.IsNonDeferredTypeReference(t) {
+		state.sawDeferred = true
+		return true
+	}
+	if state.visited == nil && (depth >= typeRefVisitedMinDepth || state.steps >= typeRefVisitedMinSteps) {
+		state.visited = make(map[*checker.Type]struct{}, 16)
+	}
+	if state.visited != nil {
+		state.visited[t] = struct{}{}
+	}
 	typeArguments := checker.Checker_getTypeArguments(typeChecker, t)
+	if state.argChecks+len(typeArguments) > maxTypeRefArgChecks {
+		state.budgetExceeded = true
+		return true
+	}
+	state.argChecks += len(typeArguments)
 	for _, arg := range typeArguments {
 		if utils.IsTypeAnyType(arg) {
 			return true
 		}
-		if utils.IsTypeReference(arg) && typeRefMayContainAny(typeChecker, arg, depth+1) {
+		if utils.IsTypeReference(arg) && typeRefMayContainAnyWalk(typeChecker, arg, depth+1, cache, state) {
 			return true
 		}
 	}
@@ -975,6 +852,7 @@ func checkUnsafeArguments(
 	callee *ast.Expression,
 	node *ast.Node,
 	inJsxFunction bool,
+	typeRefCache *typeRefAnyCache,
 ) {
 	if len(args) == 0 {
 		return
@@ -1016,7 +894,7 @@ func checkUnsafeArguments(
 		// spreads consume
 		case ast.KindSpreadElement:
 			spreadExpr := argument.Expression()
-			if hasQuickAssertionContextSensitiveInner(spreadExpr, 0) || hasContextualCallLikeSpine(spreadExpr, 0) {
+			if !hasPureNonContextSensitiveTree(spreadExpr, 0) {
 				if !calleeChecked {
 					calleeChecked = true
 					if utils.IsTypeAnyType(typeChecker.GetTypeAtLocation(callee)) {
@@ -1055,7 +933,7 @@ func checkUnsafeArguments(
 				for _, tupleType := range spreadTypeArguments {
 					index := argIndex
 					argIndex += 1
-					if !isPotentiallyUnsafeType(typeChecker, tupleType) {
+					if !isPotentiallyUnsafeType(typeChecker, tupleType, typeRefCache) {
 						continue
 					}
 					if !calleeChecked {
@@ -1103,18 +981,17 @@ func checkUnsafeArguments(
 			}
 
 			reportNode := ast.SkipParentheses(argument)
-			if isSafeTemplateExpressionArg(typeChecker, reportNode) || isSafeArrayLiteralArg(typeChecker, reportNode, 0) {
+			if ok, _ := isSafeTemplateExpressionArg(typeChecker, reportNode); ok || isSafeArrayLiteralArg(typeChecker, reportNode, 0, typeRefCache) {
 				continue
 			}
 
-			// Resolve the enclosing call signature before querying GetTypeAtLocation(reportNode) when:
-			//  1. reportNode contains a quick-typed assertion wrapping a non-pure expression
-			//     (Checker.getQuickTypeOfExpression returns the asserted type without checking the operand);
-			//  2. a call-like expression is reachable along the contextual-type-propagating spine
-			//     (querying an inner generic call first can cause inferTypeArguments -> getContextualType ->
-			//     getResolvedSignature(node) to re-enter resolveCall(innerCall) with
-			//     InferenceFlagsNoConstraintChecks, skipping generic constraint checks).
-			if hasQuickAssertionContextSensitiveInner(reportNode, 0) || hasContextualCallLikeSpine(reportNode, 0) {
+			// Preserve the callee-and-signature-before-argument order whenever
+			// reportNode is not a pure context-insensitive expression tree — covering
+			// calls/new/tagged-templates (so inner generic calls cannot re-enter
+			// resolveCall with InferenceFlagsNoConstraintChecks and any-typed callees
+			// do not evaluate call arguments), callbacks, satisfies/as expressions,
+			// assignments, classes, accessors, and JSX.
+			if !hasPureNonContextSensitiveTree(reportNode, 0) {
 				if !calleeChecked {
 					calleeChecked = true
 					if utils.IsTypeAnyType(typeChecker.GetTypeAtLocation(callee)) {
@@ -1137,7 +1014,7 @@ func checkUnsafeArguments(
 			}
 
 			argumentType := typeChecker.GetTypeAtLocation(reportNode)
-			if !isPotentiallyUnsafeType(typeChecker, argumentType) {
+			if !isPotentiallyUnsafeType(typeChecker, argumentType, typeRefCache) {
 				continue
 			}
 
@@ -1179,13 +1056,14 @@ var NoUnsafeArgumentRule = rule.CreateRule(rule.Rule{
 		isJSX := ctx.SourceFile != nil && ctx.SourceFile.LanguageVariant == core.LanguageVariantJSX
 		jsxDepth := 0
 		jsxFuncDepth := 0
+		var typeRefCache typeRefAnyCache
 
 		listeners := rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
-				checkUnsafeArguments(ctx, node.Arguments(), node.Expression(), node, jsxFuncDepth > 0)
+				checkUnsafeArguments(ctx, node.Arguments(), node.Expression(), node, jsxFuncDepth > 0, &typeRefCache)
 			},
 			ast.KindNewExpression: func(node *ast.Node) {
-				checkUnsafeArguments(ctx, node.Arguments(), node.Expression(), node, jsxFuncDepth > 0)
+				checkUnsafeArguments(ctx, node.Arguments(), node.Expression(), node, jsxFuncDepth > 0, &typeRefCache)
 			},
 			ast.KindTaggedTemplateExpression: func(node *ast.Node) {
 				expr := node.AsTaggedTemplateExpression()
@@ -1205,7 +1083,7 @@ var NoUnsafeArgumentRule = rule.CreateRule(rule.Rule{
 					for i, span := range spans {
 						args[i] = span.Expression()
 					}
-					checkUnsafeArguments(ctx, args, expr.Tag, node, jsxFuncDepth > 0)
+					checkUnsafeArguments(ctx, args, expr.Tag, node, jsxFuncDepth > 0, &typeRefCache)
 				}
 			},
 		}
