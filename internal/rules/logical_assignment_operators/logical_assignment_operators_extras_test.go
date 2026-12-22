@@ -915,6 +915,81 @@ this.a &&= b`},
 					{MessageId: `assignment`, Message: `Assignment (=) can be replaced with operator assignment (||=).`, Line: 1, Column: 1, EndLine: 1, EndColumn: 18},
 				},
 			},
+			// ---- Bug fix: leading semicolon when logical rewrite starts a statement with `(` ----
+			{
+				Code:   "foo()\na || ((a) = b)",
+				Output: []string{"foo()\n;(a) ||= b"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: `logical`, Message: `Logical expression can be replaced with an assignment (||=).`, Line: 2, Column: 1, EndLine: 2, EndColumn: 15},
+				},
+			},
+			{
+				Code:   "foo()\na || (((a) = b))",
+				Output: []string{"foo()\n;(a) ||= b"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: `logical`, Message: `Logical expression can be replaced with an assignment (||=).`, Line: 2, Column: 1, EndLine: 2, EndColumn: 17},
+				},
+			},
+			{
+				Code:   "foo()\na || (a = b) ? 1 : 2",
+				Output: []string{"foo()\n;(a ||= b) ? 1 : 2"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: `logical`, Message: `Logical expression can be replaced with an assignment (||=).`, Line: 2, Column: 1, EndLine: 2, EndColumn: 13},
+				},
+			},
+			{
+				Code:   "foo()\na && (a = b) || c",
+				Output: []string{"foo()\n;(a &&= b) || c"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: `logical`, Message: `Logical expression can be replaced with an assignment (&&=).`, Line: 2, Column: 1, EndLine: 2, EndColumn: 13},
+				},
+			},
+			{
+				Code:   "foo()\na.b || ((a).b = c)",
+				Output: []string{"foo()\n;(a).b ||= c"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: `logical`, Message: `Logical expression can be replaced with an assignment (||=).`, Line: 2, Column: 1, EndLine: 2, EndColumn: 19},
+				},
+			},
+			{
+				Code: "foo()\na.b.c || ((a).b.c = d)",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: `logical`, Message: `Logical expression can be replaced with an assignment (||=).`, Line: 2, Column: 1, EndLine: 2, EndColumn: 23,
+						Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+							{MessageId: `convertLogical`, Output: "foo()\n;(a).b.c ||= d"},
+						},
+					},
+				},
+			},
+			{
+				Code:   "foo;\na || ((a) = b)",
+				Output: []string{"foo;\n(a) ||= b"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: `logical`, Message: `Logical expression can be replaced with an assignment (||=).`, Line: 2, Column: 1, EndLine: 2, EndColumn: 15},
+				},
+			},
+			{
+				Code:   "foo;\na || (a = b) ? 1 : 2",
+				Output: []string{"foo;\n(a ||= b) ? 1 : 2"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: `logical`, Message: `Logical expression can be replaced with an assignment (||=).`, Line: 2, Column: 1, EndLine: 2, EndColumn: 13},
+				},
+			},
+			{
+				Code:   "if (x)\na || ((a) = b)",
+				Output: []string{"if (x)\n(a) ||= b"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: `logical`, Message: `Logical expression can be replaced with an assignment (||=).`, Line: 2, Column: 1, EndLine: 2, EndColumn: 15},
+				},
+			},
+			{
+				Code:   "foo()\n(a || ((a) = b))",
+				Output: []string{"foo()\n((a) ||= b)"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: `logical`, Message: `Logical expression can be replaced with an assignment (||=).`, Line: 2, Column: 2, EndLine: 2, EndColumn: 16},
+				},
+			},
 		},
 	)
 }

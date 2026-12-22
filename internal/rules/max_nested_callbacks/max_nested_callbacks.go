@@ -18,67 +18,40 @@ var MaxNestedCallbacksRule = rule.Rule{
 	Name:   "max-nested-callbacks",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		threshold := parseThreshold(options)
+		opts := parseOptions(options)
 
-		// `callbackStack` mirrors ESLint's stack of FunctionExpression /
-		// ArrowFunctionExpression nodes that sit *directly* under a
-		// CallExpression — i.e. function-likes used as call arguments or as
-		// the callee of an immediately-invoked call. Push happens only when
-		// the (paren-flattened) parent is a CallExpression; pop fires on
-		// every function-like exit, even when the entry didn't push. The
-		// asymmetry is preserved verbatim from ESLint to keep diagnostic
-		// counts byte-for-byte identical with upstream.
+		// `callbackStack` mirrors ESLint v10's stack of FunctionExpression /
+		// ArrowFunctionExpression nodes that sit as direct arguments of a
+		// CallExpression (or a NewExpression when `checkConstructorCallCallbacks`
+		// is enabled), excluding callee expressions. Non-callbacks return early
+		// without pushing or reporting, and `pop` only removes a node that was
+		// pushed.
 		var callbackStack []*ast.Node
 
 		check := func(node *ast.Node) {
 			// tsgo preserves ParenthesizedExpression nodes that ESTree
-			// flattens. Walk them so `(function(){})()` and `foo((fn))` are
-			// recognized as the function's "real" parent being a CallExpression.
-			parent := ast.WalkUpParenthesizedExpressions(node.Parent)
-			if parent != nil && ast.IsCallExpression(parent) {
-				callbackStack = append(callbackStack, node)
+			// flattens. Walk them so `foo((fn))`, `(function(){})()`, and
+			// `new Foo((fn))` are recognized against their ESTree parent.
+			parent := utils.ESTreeParent(node)
+			if !isCallbackParent(parent, node, opts.checkConstructorCallCallbacks) {
+				return
 			}
-			if len(callbackStack) > threshold {
-				ctx.ReportNode(node, buildExceedMessage(len(callbackStack), threshold))
+			callbackStack = append(callbackStack, node)
+			if len(callbackStack) > opts.threshold {
+				ctx.ReportRange(utils.GetFunctionHeadLoc(ctx.SourceFile, node), buildExceedMessage(len(callbackStack), opts.threshold))
 			}
 		}
 		pop := func(node *ast.Node) {
-			// JS Array#pop on an empty array is a no-op; bound the slice
-			// likewise so the asymmetric exit-pop can't underflow.
-			if len(callbackStack) > 0 {
+			if len(callbackStack) > 0 && callbackStack[len(callbackStack)-1] == node {
 				callbackStack = callbackStack[:len(callbackStack)-1]
 			}
 		}
 
 		return rule.RuleListeners{
-			// FunctionExpression / ArrowFunction map directly to ESLint's
-			// FunctionExpression / ArrowFunctionExpression — push when the
-			// (paren-flattened) parent is a CallExpression, pop on exit.
 			ast.KindFunctionExpression:                      check,
 			rule.ListenerOnExit(ast.KindFunctionExpression): pop,
 			ast.KindArrowFunction:                           check,
 			rule.ListenerOnExit(ast.KindArrowFunction):      pop,
-
-			// In ESTree, class methods / getters / setters / constructors and
-			// object-shorthand methods are all `FunctionExpression` nodes
-			// nested inside `MethodDefinition` / `Property`. ESLint's listener
-			// therefore fires on each of them — performing both the threshold
-			// check on entry (without pushing, since parent is not a
-			// CallExpression) and the unconditional pop on exit. tsgo
-			// represents these as distinct AST kinds with no inner FE node, so
-			// we wire entry+exit on each kind to reproduce the diagnostic
-			// count exactly. The reported start position is the tsgo node
-			// itself rather than the wrapped FE — message text, messageId,
-			// num / max values, and line all match upstream; column may shift
-			// by the length of the method name and modifiers.
-			ast.KindMethodDeclaration:                      check,
-			rule.ListenerOnExit(ast.KindMethodDeclaration): pop,
-			ast.KindGetAccessor:                            check,
-			rule.ListenerOnExit(ast.KindGetAccessor):       pop,
-			ast.KindSetAccessor:                            check,
-			rule.ListenerOnExit(ast.KindSetAccessor):       pop,
-			ast.KindConstructor:                            check,
-			rule.ListenerOnExit(ast.KindConstructor):       pop,
 		}
 	},
 }
@@ -90,12 +63,55 @@ func buildExceedMessage(num, threshold int) rule.RuleMessage {
 	}
 }
 
-// parseThreshold resolves the configured maximum nesting depth. This rule uses
-// the same legacy `maximum || max` option behavior as other max-* core rules.
-func parseThreshold(options []any) int {
-	const defaultMax = 10
-	if len(options) == 0 {
-		return defaultMax
+type ruleOptions struct {
+	threshold                     int
+	checkConstructorCallCallbacks bool
+}
+
+// isCallbackParent reports whether node is an argument (not the callee) of a
+// CallExpression, or of a NewExpression when checkConstructorCallCallbacks is
+// enabled.
+func isCallbackParent(parent, node *ast.Node, checkConstructorCallCallbacks bool) bool {
+	if parent == nil {
+		return false
 	}
-	return utils.ResolveLegacyMaxOption(options[0], defaultMax)
+	var callee *ast.Node
+	switch parent.Kind {
+	case ast.KindCallExpression:
+		callee = parent.AsCallExpression().Expression
+	case ast.KindNewExpression:
+		if !checkConstructorCallCallbacks {
+			return false
+		}
+		callee = parent.AsNewExpression().Expression
+	default:
+		return false
+	}
+	if callee == nil {
+		return false
+	}
+	for current := node; current != nil && current != parent; current = current.Parent {
+		if current == callee {
+			return false
+		}
+	}
+	return true
+}
+
+// parseOptions resolves the configured maximum nesting depth and
+// `checkConstructorCallCallbacks` flag. This rule uses the same legacy
+// `maximum || max` option behavior as other max-* core rules.
+func parseOptions(options []any) ruleOptions {
+	const defaultMax = 10
+	opts := ruleOptions{threshold: defaultMax}
+	if len(options) == 0 {
+		return opts
+	}
+	opts.threshold = utils.ResolveLegacyMaxOption(options[0], defaultMax)
+	if m, ok := options[0].(map[string]any); ok {
+		if v, ok := m["checkConstructorCallCallbacks"].(bool); ok {
+			opts.checkConstructorCallCallbacks = v
+		}
+	}
+	return opts
 }

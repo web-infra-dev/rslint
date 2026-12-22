@@ -182,6 +182,121 @@ func TestPreferArrowCallbackExtras(t *testing.T) {
 
 			// Locks in upstream fix arm: `.bind(this)` containing comments reports but is not fixed.
 			invalidCase("foo(function() { return this; }.bind(/* keep */ this));", "", nil, 1),
+
+			// ---- Bug fix: token lookup before body must not be fooled by `//` in strings or `/*` inside block comments ----
+			invalidCase(`foo("http://example.com", function() { return 1; });`, `foo("http://example.com", () => { return 1; });`, nil, 1),
+			invalidCase(`foo(function() /* /* c */ { return 1; });`, `foo(() => /* /* c */ { return 1; });`, nil, 1),
+			invalidCase(`foo(function(x = "a//b") { return x; });`, `foo((x = "a//b") => { return x; });`, nil, 1),
+			invalidCase(`foo(function(x = "/*") /* /* c */ { return x; });`, `foo((x = "/*") => /* /* c */ { return x; });`, nil, 1),
+			invalidCase(`foo(function(): "a//b" { return "a//b"; });`, `foo((): "a//b" => { return "a//b"; });`, nil, 1),
+			invalidCase("foo(function() /* a */ /* b */ // c\n { return 1; });", "foo(() => /* a */ /* b */ // c\n { return 1; });", nil, 1),
+
+			// ---- Bug fix: preserve generic type parameters and disambiguate `<T>` in TSX ----
+			invalidCase(`foo(function<T>(x: T): T { return x; });`, `foo(<T>(x: T): T => { return x; });`, nil, 1),
+			invalidCase(`foo(function<T extends () => void>(x: T) { return x; });`, `foo(<T extends () => void>(x: T) => { return x; });`, nil, 1),
+			invalidCase(`foo(function named<T extends () => void>(x: T) { return x; });`, `foo(<T extends () => void>(x: T) => { return x; });`, nil, 1),
+			invalidCase(`foo(function /* c */ <T>(x: T) { return x; });`, `foo( /* c */ <T>(x: T) => { return x; });`, nil, 1),
+			invalidCase(`foo(async function<T>(x: T) { return x; });`, `foo(async <T>(x: T) => { return x; });`, nil, 1),
+			invalidCase("foo(async function\n<T>(x: T) { return x; });", "", nil, 1),
+			invalidCase(`foo(function<T>() { return this; }.bind(this));`, `foo(<T>() => { return this; });`, nil, 1),
+			invalidCase(`new Promise(function<T>(resolve) {});`, `new Promise((<T>(resolve) => {}));`, nil, 1),
+			{
+				Code:   `foo(function<T>(x: T): T { return x; });`,
+				Output: []string{`foo(<T,>(x: T): T => { return x; });`},
+				Tsx:    true,
+				Errors: preferArrowErrors(`foo(function<T>(x: T): T { return x; });`, 1),
+			},
+			{
+				Code:   `foo(function<const T>(x: T) { return x; });`,
+				Output: []string{`foo(<const T,>(x: T) => { return x; });`},
+				Tsx:    true,
+				Errors: preferArrowErrors(`foo(function<const T>(x: T) { return x; });`, 1),
+			},
+			{
+				Code:   `foo(async function<T>(x: T) { return x; });`,
+				Output: []string{`foo(async <T,>(x: T) => { return x; });`},
+				Tsx:    true,
+				Errors: preferArrowErrors(`foo(async function<T>(x: T) { return x; });`, 1),
+			},
+			{
+				Code:   `foo(function<T /* c */>(x: T) { return x; });`,
+				Output: []string{`foo(<T, /* c */>(x: T) => { return x; });`},
+				Tsx:    true,
+				Errors: preferArrowErrors(`foo(function<T /* c */>(x: T) { return x; });`, 1),
+			},
+			{
+				Code:   `foo(function<T,>(x: T) { return x; });`,
+				Output: []string{`foo(<T,>(x: T) => { return x; });`},
+				Tsx:    true,
+				Errors: preferArrowErrors(`foo(function<T,>(x: T) { return x; });`, 1),
+			},
+			{
+				Code:   `foo(function<T extends () => void>(x: T) { return x; });`,
+				Output: []string{`foo(<T extends () => void>(x: T) => { return x; });`},
+				Tsx:    true,
+				Errors: preferArrowErrors(`foo(function<T extends () => void>(x: T) { return x; });`, 1),
+			},
+			{
+				Code:   `foo(function<T = string>(x: T) { return x; });`,
+				Output: []string{`foo(<T = string>(x: T) => { return x; });`},
+				Tsx:    true,
+				Errors: preferArrowErrors(`foo(function<T = string>(x: T) { return x; });`, 1),
+			},
+			{
+				Code:   `foo(function<T, U>(x: T, y: U) { return x; });`,
+				Output: []string{`foo(<T, U>(x: T, y: U) => { return x; });`},
+				Tsx:    true,
+				Errors: preferArrowErrors(`foo(function<T, U>(x: T, y: U) { return x; });`, 1),
+			},
+			// ---- Bug fix: avoid TS7060 reserved arrow type parameter syntax in `.mts`/`.cts` ----
+			{
+				Code:     `foo(function<T>(x: T): T { return x; });`,
+				FileName: "sample.mts",
+				Output:   []string{`foo(<T,>(x: T): T => { return x; });`},
+				Errors:   preferArrowErrors(`foo(function<T>(x: T): T { return x; });`, 1),
+			},
+			{
+				Code:     `foo(function<T>(x: T): T { return x; });`,
+				FileName: "sample.cts",
+				Output:   []string{`foo(<T,>(x: T): T => { return x; });`},
+				Errors:   preferArrowErrors(`foo(function<T>(x: T): T { return x; });`, 1),
+			},
+			{
+				Code:     `foo(function<T = unknown>(x: T): T { return x; });`,
+				FileName: "sample.mts",
+				Output:   []string{`foo(<T = unknown,>(x: T): T => { return x; });`},
+				Errors:   preferArrowErrors(`foo(function<T = unknown>(x: T): T { return x; });`, 1),
+			},
+			{
+				Code:     `foo(function<T = unknown>(x: T): T { return x; });`,
+				FileName: "sample.cts",
+				Output:   []string{`foo(<T = unknown,>(x: T): T => { return x; });`},
+				Errors:   preferArrowErrors(`foo(function<T = unknown>(x: T): T { return x; });`, 1),
+			},
+			{
+				Code:     `foo(function<const T>(x: T) { return x; });`,
+				FileName: "sample.mts",
+				Output:   []string{`foo(<const T,>(x: T) => { return x; });`},
+				Errors:   preferArrowErrors(`foo(function<const T>(x: T) { return x; });`, 1),
+			},
+			{
+				Code:     `foo(function<T extends unknown>(x: T): T { return x; });`,
+				FileName: "sample.mts",
+				Output:   []string{`foo(<T extends unknown>(x: T): T => { return x; });`},
+				Errors:   preferArrowErrors(`foo(function<T extends unknown>(x: T): T { return x; });`, 1),
+			},
+			{
+				Code:     `foo(function<T,>(x: T): T { return x; });`,
+				FileName: "sample.cts",
+				Output:   []string{`foo(<T,>(x: T): T => { return x; });`},
+				Errors:   preferArrowErrors(`foo(function<T,>(x: T): T { return x; });`, 1),
+			},
+			{
+				Code:     `foo(function<T, U>(x: T, y: U) { return x; });`,
+				FileName: "sample.mts",
+				Output:   []string{`foo(<T, U>(x: T, y: U) => { return x; });`},
+				Errors:   preferArrowErrors(`foo(function<T, U>(x: T, y: U) { return x; });`, 1),
+			},
 		},
 	)
 }

@@ -107,10 +107,44 @@ func TestMaxNestedCallbacks(t *testing.T) {
 				Code:    "var arr = [function() {}, function() {}];",
 				Options: 0,
 			},
-			// `new Foo(fn)` — NewExpression, not CallExpression, no push.
+			// `new Foo(fn)` — NewExpression, not CallExpression, no push by default.
 			{
 				Code:    "new Foo(function() { new Bar(function() {}); });",
 				Options: 0,
+			},
+			{
+				Code:    "new Foo(function() { new Bar(function() {}); });",
+				Options: map[string]interface{}{"max": 0, "checkConstructorCallCallbacks": false},
+			},
+			// `checkConstructorCallCallbacks: true` counts constructor arguments,
+			// but not the callee expression or non-direct wrappers.
+			{
+				Code:    "new Foo(function() { new Bar(function() {}); });",
+				Options: map[string]interface{}{"max": 2, "checkConstructorCallCallbacks": true},
+			},
+			{
+				Code:    "new (function() {})();",
+				Options: map[string]interface{}{"max": 0, "checkConstructorCallCallbacks": true},
+			},
+			{
+				Code:    "new (((function() {})))();",
+				Options: map[string]interface{}{"max": 0, "checkConstructorCallCallbacks": true},
+			},
+			{
+				Code:    "new (function() { new Bar(function() {}); })();",
+				Options: map[string]interface{}{"max": 1, "checkConstructorCallCallbacks": true},
+			},
+			{
+				Code:    "new Foo(function() {} as any);",
+				Options: map[string]interface{}{"max": 0, "checkConstructorCallCallbacks": true},
+			},
+			{
+				Code:    "new Foo(...[function() {}]);",
+				Options: map[string]interface{}{"max": 0, "checkConstructorCallCallbacks": true},
+			},
+			{
+				Code:    strings.Repeat("new Promise(function() {", 10) + strings.Repeat("});", 10),
+				Options: map[string]interface{}{"checkConstructorCallCallbacks": true},
 			},
 			// Tagged template — TemplateExpression child, not CallExpression.
 			{
@@ -145,49 +179,32 @@ func TestMaxNestedCallbacks(t *testing.T) {
 				Options: 0,
 			},
 
-			// --- Class / object-method exit pop mirrors ESLint's exit-pop bug:
-			//     a class or object method sitting between two callback frames
-			//     pops the outer frame on its exit, so siblings after the
-			//     method see a smaller depth count. Without this, rslint would
-			//     over-report compared to ESLint.
-			//   `outer(function(){ class C { m(){} } bar(function(){}); })`:
-			//     ESLint sees bar at depth 1 (m's exit-pop cleared outer);
-			//     rslint matches via the KindMethodDeclaration exit listener.
-			{
-				Code:    "outer(function() { class C { m() {} } bar(function() {}); });",
-				Options: 1,
-			},
-			// Same with object shorthand method.
-			{
-				Code:    "outer(function() { ({ m() {} }); bar(function() {}); });",
-				Options: 1,
-			},
-			// Same with getter / setter / constructor.
-			{
-				Code:    "outer(function() { class C { get x() {} } bar(function() {}); });",
-				Options: 1,
-			},
-			{
-				Code:    "outer(function() { class C { set x(v) {} } bar(function() {}); });",
-				Options: 1,
-			},
-			{
-				Code:    "outer(function() { class C { constructor() {} } bar(function() {}); });",
-				Options: 1,
-			},
-
-			// --- Paren-walked parent: `(function(){})()` IIFE callee position ---
-			// Single paren wrap.
+			// --- IIFE callees do NOT count as callbacks (aligned with ESLint v10) ---
 			{
 				Code:    "(function() {})();",
-				Options: 1,
+				Options: 0,
 			},
-			// Multiple paren wraps.
 			{
 				Code:    "(((function() {})))();",
+				Options: 0,
+			},
+			{
+				Code:    "(function() { foo(function() { bar(function() {}); }); })();",
+				Options: 2,
+			},
+			{
+				Code:    "((function() { foo(function() { bar(function() {}); }); }))();",
+				Options: 2,
+			},
+			{
+				Code:    "(((function() { (((function() { (((function() {})))(); })))(); })))();",
+				Options: 0,
+			},
+			{
+				Code:    "foo(function() { (function() {})(); });",
 				Options: 1,
 			},
-			// Paren-wrapped argument.
+			// Paren-wrapped argument counts as a callback.
 			{
 				Code:    "foo((function() {}));",
 				Options: 1,
@@ -500,17 +517,6 @@ func TestMaxNestedCallbacks(t *testing.T) {
 				Options: 3,
 			},
 
-			// --- Sibling chains separated by class declaration with method ---
-			// Validates the method-exit pop fully clears between siblings.
-			{
-				Code: `outer(function() {
-  class A { m() {} }
-  class B { m() {} }
-  bar(function() {});
-});`,
-				Options: 1,
-			},
-
 			// --- Real-world: jQuery-like AJAX shape ---
 			{
 				Code: `$(function() {
@@ -536,6 +542,16 @@ func TestMaxNestedCallbacks(t *testing.T) {
   cb(null, data);
 });`,
 				Options: 1,
+			},
+
+			// --- Multiline arrow reports on `=>`, so eslint-disable-line on that line suppresses it ---
+			{
+				Code: `new Promise((
+  resolve
+) => { // eslint-disable-line test
+  resolve(1);
+});`,
+				Options: map[string]interface{}{"max": 0, "checkConstructorCallCallbacks": true},
 			},
 		},
 		[]rule_tester.InvalidTestCase{
@@ -574,7 +590,7 @@ func TestMaxNestedCallbacks(t *testing.T) {
 						MessageId: "exceed",
 						Message:   "Too many nested callbacks (3). Maximum allowed is 2.",
 						Line:      1,
-						Column:    41,
+						Column:    44,
 					},
 				},
 			},
@@ -670,32 +686,6 @@ func TestMaxNestedCallbacks(t *testing.T) {
 				},
 			},
 
-			// --- IIFE callee + nested callbacks ---
-			{
-				Code:    "(function() { foo(function() { bar(function() {}); }); })();",
-				Options: 2,
-				Errors: []rule_tester.InvalidTestCaseError{
-					{
-						MessageId: "exceed",
-						Message:   "Too many nested callbacks (3). Maximum allowed is 2.",
-						Line:      1,
-						Column:    36,
-					},
-				},
-			},
-			// IIFE wrapped in extra parens — paren walking lets the outer FE push.
-			{
-				Code:    "((function() { foo(function() { bar(function() {}); }); }))();",
-				Options: 2,
-				Errors: []rule_tester.InvalidTestCaseError{
-					{
-						MessageId: "exceed",
-						Message:   "Too many nested callbacks (3). Maximum allowed is 2.",
-						Line:      1,
-						Column:    37,
-					},
-				},
-			},
 			// Paren-wrapped argument — function's parent is ParenthesizedExpression,
 			// but paren walking treats CallExpression as the effective parent.
 			{
@@ -720,7 +710,7 @@ func TestMaxNestedCallbacks(t *testing.T) {
 						MessageId: "exceed",
 						Message:   "Too many nested callbacks (3). Maximum allowed is 2.",
 						Line:      1,
-						Column:    32,
+						Column:    35,
 					},
 				},
 			},
@@ -758,7 +748,7 @@ func TestMaxNestedCallbacks(t *testing.T) {
 						MessageId: "exceed",
 						Message:   "Too many nested callbacks (3). Maximum allowed is 2.",
 						Line:      1,
-						Column:    41,
+						Column:    50,
 					},
 				},
 			},
@@ -853,28 +843,70 @@ func TestMaxNestedCallbacks(t *testing.T) {
 				},
 			},
 
-			// --- Lock-in: asymmetric exit pop. A non-pushed FunctionExpression
-			//     (var-declared, not a callback) still pops the stack on exit,
-			//     mirroring ESLint's `popStack` ALWAYS calling Array#pop. The
-			//     practical effect: code AFTER `var x = function(){}` inside a
-			//     callback sees a stack length one less than its true depth. ---
-			// Without the asymmetric pop, the inner `bar(...)` would see depth=2
-			// (outer + bar). With the pop, it sees depth=1 (outer was popped by
-			// `var x`'s exit). With max=1, no report. We assert this by using
-			// max=0 instead — bar's callback still reports as length=1.
+			// --- Non-callback functions neither report nor pop the callback stack
+			//     (aligned with ESLint v10). `var x = function(){}` leaves `foo`'s
+			//     callback on the stack, so `bar`'s callback is at depth 2. ---
 			{
 				Code:    "foo(function() { var x = function() {}; bar(function() {}); });",
 				Options: 0,
 				Errors: []rule_tester.InvalidTestCaseError{
-					// Outer callback is direct call argument → pushed → reported.
 					{MessageId: "exceed", Message: "Too many nested callbacks (1). Maximum allowed is 0.", Line: 1, Column: 5},
-					// `var x = function(){}` doesn't push. But ESLint also runs
-					// the length check after the (skipped) push: stack=[outer]
-					// length=1 > 0 → REPORT.
-					{MessageId: "exceed", Message: "Too many nested callbacks (1). Maximum allowed is 0.", Line: 1, Column: 26},
-					// `var x`'s exit pops → stack=[]. `bar(function(){})` pushes.
-					// Length=1 > 0 → REPORT.
-					{MessageId: "exceed", Message: "Too many nested callbacks (1). Maximum allowed is 0.", Line: 1, Column: 45},
+					{MessageId: "exceed", Message: "Too many nested callbacks (2). Maximum allowed is 0.", Line: 1, Column: 45},
+				},
+			},
+			// Class / object methods and IIFEs inside a callback do not pop the
+			// outer callback frame either, so subsequent nested callbacks see depth 2.
+			{
+				Code:    "outer(function() { class C { m() {} } bar(function() {}); });",
+				Options: 1,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "exceed", Message: "Too many nested callbacks (2). Maximum allowed is 1.", Line: 1, Column: 43},
+				},
+			},
+			{
+				Code:    "outer(function() { ({ m() {} }); bar(function() {}); });",
+				Options: 1,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "exceed", Message: "Too many nested callbacks (2). Maximum allowed is 1.", Line: 1, Column: 38},
+				},
+			},
+			{
+				Code:    "outer(function() { class C { get x() {} } bar(function() {}); });",
+				Options: 1,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "exceed", Message: "Too many nested callbacks (2). Maximum allowed is 1.", Line: 1, Column: 47},
+				},
+			},
+			{
+				Code:    "outer(function() { class C { set x(v) {} } bar(function() {}); });",
+				Options: 1,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "exceed", Message: "Too many nested callbacks (2). Maximum allowed is 1.", Line: 1, Column: 48},
+				},
+			},
+			{
+				Code:    "outer(function() { class C { constructor() {} } bar(function() {}); });",
+				Options: 1,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "exceed", Message: "Too many nested callbacks (2). Maximum allowed is 1.", Line: 1, Column: 53},
+				},
+			},
+			{
+				Code: `outer(function() {
+  class A { m() {} }
+  class B { m() {} }
+  bar(function() {});
+});`,
+				Options: 1,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "exceed", Message: "Too many nested callbacks (2). Maximum allowed is 1.", Line: 4, Column: 7},
+				},
+			},
+			{
+				Code:    "foo(function() { (function() {})(); bar(function() {}); });",
+				Options: 1,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "exceed", Message: "Too many nested callbacks (2). Maximum allowed is 1.", Line: 1, Column: 41},
 				},
 			},
 
@@ -998,7 +1030,7 @@ func TestMaxNestedCallbacks(t *testing.T) {
 				Code:    "foo(() => bar(() => baz(() => qux(() => {}))));",
 				Options: 3,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "exceed", Message: "Too many nested callbacks (4). Maximum allowed is 3.", Line: 1, Column: 35},
+					{MessageId: "exceed", Message: "Too many nested callbacks (4). Maximum allowed is 3.", Line: 1, Column: 38},
 				},
 			},
 
@@ -1088,15 +1120,6 @@ func TestMaxNestedCallbacks(t *testing.T) {
 				},
 			},
 
-			// --- Mixed paren wraps in IIFE callee + nested ---
-			{
-				Code:    "(((function() { (((function() { (((function() {})))(); })))(); })))();",
-				Options: 2,
-				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "exceed", Message: "Too many nested callbacks (3). Maximum allowed is 2.", Line: 1, Column: 36},
-				},
-			},
-
 			// --- Function inside object spread (not a CallExpression child)
 			//     yet OUTER call still pushes because the function in args
 			//     directly is. Tests that we don't mistakenly attribute push
@@ -1107,6 +1130,118 @@ func TestMaxNestedCallbacks(t *testing.T) {
 				Errors: []rule_tester.InvalidTestCaseError{
 					// Only the trailing function is a direct CallExpression argument.
 					{MessageId: "exceed", Message: "Too many nested callbacks (1). Maximum allowed is 0.", Line: 1, Column: 31},
+				},
+			},
+
+			// ============================================================
+			// 7. checkConstructorCallCallbacks option
+			// ============================================================
+			{
+				Code:    "new Foo(function() {});",
+				Options: map[string]interface{}{"max": 0, "checkConstructorCallCallbacks": true},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "exceed", Message: "Too many nested callbacks (1). Maximum allowed is 0.", Line: 1, Column: 9},
+				},
+			},
+			{
+				Code:    "new Foo(() => {});",
+				Options: map[string]interface{}{"max": 0, "checkConstructorCallCallbacks": true},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "exceed", Message: "Too many nested callbacks (1). Maximum allowed is 0.", Line: 1, Column: 12},
+				},
+			},
+			{
+				Code:    "new Foo((function() {}));",
+				Options: map[string]interface{}{"max": 0, "checkConstructorCallCallbacks": true},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "exceed", Message: "Too many nested callbacks (1). Maximum allowed is 0.", Line: 1, Column: 10},
+				},
+			},
+			{
+				Code:    "new Foo(function() { new Bar(function() { new Baz(function() {}); }); });",
+				Options: map[string]interface{}{"max": 2, "checkConstructorCallCallbacks": true},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "exceed", Message: "Too many nested callbacks (3). Maximum allowed is 2.", Line: 1, Column: 51},
+				},
+			},
+			{
+				Code:    "foo(function() { new Promise(function(resolve) { bar(function() {}); }); });",
+				Options: map[string]interface{}{"max": 2, "checkConstructorCallCallbacks": true},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "exceed", Message: "Too many nested callbacks (3). Maximum allowed is 2.", Line: 1, Column: 54},
+				},
+			},
+			{
+				Code:    "new (function() {})(function() {});",
+				Options: map[string]interface{}{"max": 0, "checkConstructorCallCallbacks": true},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "exceed", Message: "Too many nested callbacks (1). Maximum allowed is 0.", Line: 1, Column: 21},
+				},
+			},
+			{
+				Code:    "new Foo<T>(function() { new Bar<U>(function() {}); });",
+				Options: map[string]interface{}{"max": 1, "checkConstructorCallCallbacks": true},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "exceed", Message: "Too many nested callbacks (2). Maximum allowed is 1.", Line: 1, Column: 36},
+				},
+			},
+			{
+				Code:    strings.Repeat("new Promise(function() {", 11) + strings.Repeat("});", 11),
+				Options: map[string]interface{}{"checkConstructorCallCallbacks": true},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "exceed", Message: "Too many nested callbacks (11). Maximum allowed is 10.", Line: 1, Column: 253},
+				},
+			},
+			{
+				Code:    "new Foo(function() { new Bar(function() {}); });",
+				Options: map[string]interface{}{"maximum": 1, "checkConstructorCallCallbacks": true},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "exceed", Message: "Too many nested callbacks (2). Maximum allowed is 1.", Line: 1, Column: 30},
+				},
+			},
+			// Non-callback `new (function() {})()` inside a constructor callback
+			// must neither be reported nor pop the enclosing callback frame.
+			{
+				Code:    "new Foo(function() { new (function() {})(); });",
+				Options: map[string]interface{}{"max": 0, "checkConstructorCallCallbacks": true},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "exceed", Message: "Too many nested callbacks (1). Maximum allowed is 0.", Line: 1, Column: 9},
+				},
+			},
+			{
+				Code:    "new Foo(function() { new (function() {})(); new Bar(function() {}); });",
+				Options: map[string]interface{}{"max": 1, "checkConstructorCallCallbacks": true},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "exceed", Message: "Too many nested callbacks (2). Maximum allowed is 1.", Line: 1, Column: 53},
+				},
+			},
+			// Multiline arrow reports on the `=>` token head, matching ESLint's
+			// astUtils.getFunctionHeadLoc.
+			{
+				Code: `new Promise((
+  resolve
+) => {
+  resolve(1);
+});`,
+				Options: map[string]interface{}{"max": 0, "checkConstructorCallCallbacks": true},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "exceed", Message: "Too many nested callbacks (1). Maximum allowed is 0.", Line: 3, Column: 3, EndLine: 3, EndColumn: 5},
+				},
+			},
+			// Generic function callbacks with `(` inside type-parameter constraints
+			// or defaults report the full head up to the parameter list `(`.
+			{
+				Code:    "new Foo(function<T extends () => void>(cb: T) { cb(); });",
+				Options: map[string]interface{}{"max": 0, "checkConstructorCallCallbacks": true},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "exceed", Message: "Too many nested callbacks (1). Maximum allowed is 0.", Line: 1, Column: 9, EndLine: 1, EndColumn: 39},
+				},
+			},
+			{
+				Code:    "new Foo(function<T = () => void>(cb: T) { cb(); });",
+				Options: map[string]interface{}{"max": 0, "checkConstructorCallCallbacks": true},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "exceed", Message: "Too many nested callbacks (1). Maximum allowed is 0.", Line: 1, Column: 9, EndLine: 1, EndColumn: 33},
 				},
 			},
 		},

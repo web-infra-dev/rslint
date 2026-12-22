@@ -476,6 +476,379 @@ func TestYodaExtras(t *testing.T) {
 				Options: []any{"never", map[string]any{"exceptRange": true}},
 				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "expected", Line: 1, Column: 5, EndLine: 1, EndColumn: 15}},
 			},
+
+			// ---- Bug fix: parenthesize `{`, `function`, `class`, and `async function`
+			// when flipping moves them to statement start, concise arrow body, or `export default` ----
+			{
+				Code:    `() => 0 == {}`,
+				Output:  []string{`() => ({} == 0)`},
+				Options: "never",
+				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "expected", Line: 1, Column: 7}},
+			},
+			{
+				Code:    `()=>0=={}`,
+				Output:  []string{`()=>({}==0)`},
+				Options: "never",
+				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "expected", Line: 1, Column: 5}},
+			},
+			{
+				Code:    `() => (0 == {})`,
+				Output:  []string{`() => ({} == 0)`},
+				Options: "never",
+				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "expected", Line: 1, Column: 8}},
+			},
+			{
+				Code:    `() => 0 == ({ a: 1 })`,
+				Output:  []string{`() => ({ a: 1 }) == 0`},
+				Options: "never",
+				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "expected", Line: 1, Column: 7}},
+			},
+			{
+				Code:    `() => 0 == { a: 1 }.a`,
+				Output:  []string{`() => ({ a: 1 }.a == 0)`},
+				Options: "never",
+				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "expected", Line: 1, Column: 7}},
+			},
+			{
+				Code:    `0 == {}`,
+				Output:  []string{`({} == 0)`},
+				Options: "never",
+				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "expected", Line: 1, Column: 1}},
+			},
+			{
+				Code:    `0 == function(){}`,
+				Output:  []string{`(function(){} == 0)`},
+				Options: "never",
+				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "expected", Line: 1, Column: 1}},
+			},
+			{
+				Code:    `0 == class {}`,
+				Output:  []string{`(class {} == 0)`},
+				Options: "never",
+				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "expected", Line: 1, Column: 1}},
+			},
+			{
+				Code:    `0 == async function(){}`,
+				Output:  []string{`(async function(){} == 0)`},
+				Options: "never",
+				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "expected", Line: 1, Column: 1}},
+			},
+			{
+				Code:    `0 == async function*(){}`,
+				Output:  []string{`(async function*(){} == 0)`},
+				Options: "never",
+				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "expected", Line: 1, Column: 1}},
+			},
+			{
+				Code:    `0 == (function(){})`,
+				Output:  []string{`(function(){}) == 0`},
+				Options: "never",
+				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "expected", Line: 1, Column: 1}},
+			},
+			{
+				Code:    `0 == async`,
+				Output:  []string{`async == 0`},
+				Options: "never",
+				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "expected", Line: 1, Column: 1}},
+			},
+			{
+				Code:    `0 == async()`,
+				Output:  []string{`async() == 0`},
+				Options: "never",
+				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "expected", Line: 1, Column: 1}},
+			},
+			{
+				Code:    `if (x) 0 == {}`,
+				Output:  []string{`if (x) ({} == 0)`},
+				Options: "never",
+				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "expected", Line: 1, Column: 8}},
+			},
+			{
+				Code:    `/a/ < {}in obj`,
+				Output:  []string{`({} > /a/) in obj`},
+				Options: "never",
+				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "expected", Line: 1, Column: 1}},
+			},
+			{
+				Code:    `export default 0 == function(){}`,
+				Output:  []string{`export default (function(){} == 0)`},
+				Options: "never",
+				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "expected", Line: 1, Column: 16}},
+			},
+			{
+				Code:    `export default 0 == class {}`,
+				Output:  []string{`export default (class {} == 0)`},
+				Options: "never",
+				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "expected", Line: 1, Column: 16}},
+			},
+			{
+				Code:    `export default 0 == async function(){}`,
+				Output:  []string{`export default (async function(){} == 0)`},
+				Options: "never",
+				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "expected", Line: 1, Column: 16}},
+			},
+			{
+				Code:    `export default 0 == {}`,
+				Output:  []string{`export default {} == 0`},
+				Options: "never",
+				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "expected", Line: 1, Column: 16}},
+			},
+			{
+				Code:    `export default (0 == function(){})`,
+				Output:  []string{`export default (function(){} == 0)`},
+				Options: "never",
+				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "expected", Line: 1, Column: 17}},
+			},
+
+			// ---- Bug fix: ASI leading semicolon before `(`, `[`, `+`, `-`, `/regex/`, and `` `template` `` ----
+			{
+				Code:    "foo\n0 == {}",
+				Output:  []string{"foo\n;({} == 0)"},
+				Options: "never",
+				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "expected", Line: 2, Column: 1}},
+			},
+			{
+				Code:    "foo\n0 == function(){}",
+				Output:  []string{"foo\n;(function(){} == 0)"},
+				Options: "never",
+				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "expected", Line: 2, Column: 1}},
+			},
+			{
+				Code:    "foo\n0 == async function(){}",
+				Output:  []string{"foo\n;(async function(){} == 0)"},
+				Options: "never",
+				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "expected", Line: 2, Column: 1}},
+			},
+			{
+				Code:    "foo\n0 == (x)",
+				Output:  []string{"foo\n;(x) == 0"},
+				Options: "never",
+				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "expected", Line: 2, Column: 1}},
+			},
+			{
+				Code:    "foo\n0 == [1]",
+				Output:  []string{"foo\n;[1] == 0"},
+				Options: "never",
+				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "expected", Line: 2, Column: 1}},
+			},
+			{
+				Code:    "foo\n0 == +x",
+				Output:  []string{"foo\n;+x == 0"},
+				Options: "never",
+				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "expected", Line: 2, Column: 1}},
+			},
+			{
+				Code:    "foo\n0 == -x",
+				Output:  []string{"foo\n;-x == 0"},
+				Options: "never",
+				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "expected", Line: 2, Column: 1}},
+			},
+			{
+				Code:    "foo\n0 == `a${b}`",
+				Output:  []string{"foo\n;`a${b}` == 0"},
+				Options: "never",
+				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "expected", Line: 2, Column: 1}},
+			},
+			{
+				Code:    "foo\nx == /a/",
+				Output:  []string{"foo\n;/a/ == x"},
+				Options: "always",
+				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "expected", Line: 2, Column: 1}},
+			},
+			{
+				Code:    "foo\nx == `a`",
+				Output:  []string{"foo\n;`a` == x"},
+				Options: "always",
+				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "expected", Line: 2, Column: 1}},
+			},
+			{
+				Code:    "foo\nx == -1",
+				Output:  []string{"foo\n;-1 == x"},
+				Options: "always",
+				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "expected", Line: 2, Column: 1}},
+			},
+			{
+				Code:    "foo;\nx == /a/",
+				Output:  []string{"foo;\n/a/ == x"},
+				Options: "always",
+				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "expected", Line: 2, Column: 1}},
+			},
+			{
+				Code:    "foo\n(0 == {})",
+				Output:  []string{"foo\n({} == 0)"},
+				Options: "never",
+				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "expected", Line: 2, Column: 2}},
+			},
+			{
+				Code:    "foo\n(0 == [1])",
+				Output:  []string{"foo\n([1] == 0)"},
+				Options: "never",
+				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "expected", Line: 2, Column: 2}},
+			},
+			{
+				Code:    "foo\n0 == ++x",
+				Output:  []string{"foo\n++x == 0"},
+				Options: "never",
+				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "expected", Line: 2, Column: 1}},
+			},
+			// Postfix `++`/`--` ends before `(`/ `[` / `({`, but `+`, `-`, and `/regex/` continue it.
+			{
+				Code:    "foo++\nx == /a/",
+				Output:  []string{"foo++\n;/a/ == x"},
+				Options: "always",
+				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "expected", Line: 2, Column: 1}},
+			},
+			{
+				Code:    "foo++\nx == -1",
+				Output:  []string{"foo++\n;-1 == x"},
+				Options: "always",
+				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "expected", Line: 2, Column: 1}},
+			},
+			{
+				Code:    "foo++\n0 == +x",
+				Output:  []string{"foo++\n;+x == 0"},
+				Options: "never",
+				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "expected", Line: 2, Column: 1}},
+			},
+			{
+				Code:    "foo--\n0 == -x",
+				Output:  []string{"foo--\n;-x == 0"},
+				Options: "never",
+				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "expected", Line: 2, Column: 1}},
+			},
+			{
+				Code:    "foo++\n0 == (x)",
+				Output:  []string{"foo++\n(x) == 0"},
+				Options: "never",
+				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "expected", Line: 2, Column: 1}},
+			},
+			{
+				Code:    "foo++\n0 == [1]",
+				Output:  []string{"foo++\n[1] == 0"},
+				Options: "never",
+				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "expected", Line: 2, Column: 1}},
+			},
+			{
+				Code:    "foo++\n0 == {}",
+				Output:  []string{"foo++\n({} == 0)"},
+				Options: "never",
+				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "expected", Line: 2, Column: 1}},
+			},
+
+			// ---- Bug fix: Unicode-escaped contextual keywords must stay separated from adjacent keywords ----
+			{
+				Code:    `function f(){return'a' == \u0067et}`,
+				Output:  []string{`function f(){return \u0067et == 'a'}`},
+				Options: "never",
+				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "expected", Line: 1, Column: 20}},
+			},
+			{
+				Code:    `function f(){return'a' == \u{61}sync}`,
+				Output:  []string{`function f(){return \u{61}sync == 'a'}`},
+				Options: "never",
+				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "expected", Line: 1, Column: 20}},
+			},
+
+			// ---- Bug fix: ASI semicolon after TS `as { ... }` / `satisfies { ... }` type literals before `+`, `-`, `/regex/` ----
+			{
+				Code:    "const x = a as { b: number }\n0 == +y",
+				Output:  []string{"const x = a as { b: number }\n;+y == 0"},
+				Options: "never",
+				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "expected", Line: 2, Column: 1}},
+			},
+			{
+				Code:    "const x = a as { b: number }\n0 == -y",
+				Output:  []string{"const x = a as { b: number }\n;-y == 0"},
+				Options: "never",
+				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "expected", Line: 2, Column: 1}},
+			},
+			{
+				Code:    "const x = a satisfies { b: number }\n0 == +y",
+				Output:  []string{"const x = a satisfies { b: number }\n;+y == 0"},
+				Options: "never",
+				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "expected", Line: 2, Column: 1}},
+			},
+			{
+				Code:    "const x = a as { b: number } | { c: string }\n0 == +y",
+				Output:  []string{"const x = a as { b: number } | { c: string }\n;+y == 0"},
+				Options: "never",
+				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "expected", Line: 2, Column: 1}},
+			},
+			{
+				Code:    "const x = a as { [K in string]: number }\n0 == -y",
+				Output:  []string{"const x = a as { [K in string]: number }\n;-y == 0"},
+				Options: "never",
+				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "expected", Line: 2, Column: 1}},
+			},
+			{
+				Code:    "const x = a as { b: number }\ny == /a/",
+				Output:  []string{"const x = a as { b: number }\n;/a/ == y"},
+				Options: "always",
+				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "expected", Line: 2, Column: 1}},
+			},
+			{
+				Code:    "const x = a as { b: number }\ny == -1",
+				Output:  []string{"const x = a as { b: number }\n;-1 == y"},
+				Options: "always",
+				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "expected", Line: 2, Column: 1}},
+			},
+			// Non-expression type declarations and non-binary continuation tokens do not need a semicolon.
+			{
+				Code:    "type T = { b: number }\n0 == +y",
+				Output:  []string{"type T = { b: number }\n+y == 0"},
+				Options: "never",
+				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "expected", Line: 2, Column: 1}},
+			},
+			{
+				Code:    "const x = a as { b: number }\n0 == (y)",
+				Output:  []string{"const x = a as { b: number }\n(y) == 0"},
+				Options: "never",
+				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "expected", Line: 2, Column: 1}},
+			},
+
+			// ---- Bug fix: decorated class expressions (`@dec class {}`) at statement start, `export default`, and concise arrow ----
+			{
+				Code:    `0 == @dec class {}`,
+				Output:  []string{`(@dec class {} == 0)`},
+				Options: "never",
+				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "expected", Line: 1, Column: 1}},
+			},
+			{
+				Code:    `0 == @dec class {}.name`,
+				Output:  []string{`(@dec class {}.name == 0)`},
+				Options: "never",
+				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "expected", Line: 1, Column: 1}},
+			},
+			{
+				Code:    `export default 0 == @dec class {}`,
+				Output:  []string{`export default (@dec class {} == 0)`},
+				Options: "never",
+				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "expected", Line: 1, Column: 16}},
+			},
+			{
+				Code:    `export default 0 == @dec class {}.name`,
+				Output:  []string{`export default (@dec class {}.name == 0)`},
+				Options: "never",
+				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "expected", Line: 1, Column: 16}},
+			},
+			{
+				Code:    `() => 0 == @dec class {}`,
+				Output:  []string{`() => (@dec class {} == 0)`},
+				Options: "never",
+				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "expected", Line: 1, Column: 7}},
+			},
+			{
+				Code:    "foo\n0 == @dec class {}",
+				Output:  []string{"foo\n;(@dec class {} == 0)"},
+				Options: "never",
+				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "expected", Line: 2, Column: 1}},
+			},
+			{
+				Code:    `0 == (@dec class {})`,
+				Output:  []string{`(@dec class {}) == 0`},
+				Options: "never",
+				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "expected", Line: 1, Column: 1}},
+			},
 		},
 	)
 }

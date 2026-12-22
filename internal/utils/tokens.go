@@ -293,7 +293,8 @@ func startsWithEscapedIdentifier(text string) bool {
 	}
 	s := scanner.NewScanner()
 	s.SetText(text)
-	return s.Scan() == ast.KindIdentifier && s.TokenStart() == 0
+	kind := s.Scan()
+	return (kind == ast.KindIdentifier || ast.IsKeywordKind(kind)) && s.TokenStart() == 0
 }
 
 // IsSameLine reports whether two positions are on the same ECMAScript line.

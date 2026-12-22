@@ -704,9 +704,21 @@ func (s *ruleState) checkLogical(node *ast.Node, logical *ast.BinaryExpression, 
 			operatorRange := utils.TrimNodeTextRange(sourceFile, assignment.OperatorToken)
 
 			wrap := !isParenthesised(sourceFile, node) && requiresOuterParenthesis(node)
+			firstAssignmentToken, hasFirstAssignmentToken := utils.TokenAtOrAfter(sourceFile, assignmentRange.Pos())
+			needsLeadingSemicolon := (wrap || (hasFirstAssignmentToken && firstAssignmentToken.Kind == ast.KindOpenParenToken)) &&
+				utils.IsStartOfExpressionStatement(sourceFile, node) &&
+				utils.NeedsPrecedingSemicolon(sourceFile, node)
+
 			fixes := make([]rule.RuleFix, 0, 5)
+			leading := ""
+			if needsLeadingSemicolon {
+				leading += ";"
+			}
 			if wrap {
-				fixes = append(fixes, insertAt(nodeRange.Pos(), "("))
+				leading += "("
+			}
+			if leading != "" {
+				fixes = append(fixes, insertAt(nodeRange.Pos(), leading))
 			}
 			fixes = append(fixes,
 				// Everything the logical expression adds around the assignment —

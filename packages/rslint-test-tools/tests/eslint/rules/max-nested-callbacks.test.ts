@@ -50,9 +50,17 @@ ruleTester.run('max-nested-callbacks', {
       options: [0] as any,
     },
 
-    // Paren-walked parent — IIFE callee and paren-wrapped arguments.
-    { code: '(function() {})();', options: [1] as any },
-    { code: '(((function() {})))();', options: [1] as any },
+    // IIFE callees do not count as callbacks (aligned with ESLint v10).
+    { code: '(function() {})();', options: [0] as any },
+    { code: '(((function() {})))();', options: [0] as any },
+    {
+      code: '(function() { foo(function() { bar(function() {}); }); })();',
+      options: [2] as any,
+    },
+    {
+      code: '(((function() { (((function() { (((function() {})))(); })))(); })))();',
+      options: [0] as any,
+    },
     { code: 'foo((function() {}));', options: [1] as any },
 
     // Optional chain calls push like normal calls.
@@ -73,26 +81,6 @@ ruleTester.run('max-nested-callbacks', {
     { code: 'foo(function*() {});', options: [1] as any },
     { code: 'foo(async function*() {});', options: [1] as any },
     { code: 'foo(async () => {});', options: [1] as any },
-
-    // Sibling callback after a class / object method — the method's exit pop
-    // clears the outer frame, matching ESLint's exit-pop semantics. Without
-    // the method-exit listener rslint would over-report here.
-    {
-      code: 'outer(function() { class C { m() {} } bar(function() {}); });',
-      options: [1] as any,
-    },
-    {
-      code: 'outer(function() { ({ m() {} }); bar(function() {}); });',
-      options: [1] as any,
-    },
-    {
-      code: 'outer(function() { class C { get x() {} } bar(function() {}); });',
-      options: [1] as any,
-    },
-    {
-      code: 'outer(function() { class C { constructor() {} } bar(function() {}); });',
-      options: [1] as any,
-    },
 
     // Container nesting — depth carries across control-flow constructs.
     {
@@ -149,7 +137,7 @@ ruleTester.run('max-nested-callbacks', {
     {
       code: 'foo(() => { bar(thing, (data) => { baz( () => {}); }); });',
       options: [2] as any,
-      errors: [{ messageId: 'exceed', line: 1, column: 41 }],
+      errors: [{ messageId: 'exceed', line: 1, column: 44 }],
     },
     {
       code: 'foo(function() { if (isTrue) { bar(function(data) { baz(function() {}); }); } });',
@@ -175,12 +163,6 @@ ruleTester.run('max-nested-callbacks', {
       options: [{ max: 2 }] as any,
       errors: [{ messageId: 'exceed', line: 1, column: 50 }],
     },
-    // IIFE callee + nested callbacks.
-    {
-      code: '(function() { foo(function() { bar(function() {}); }); })();',
-      options: [2] as any,
-      errors: [{ messageId: 'exceed', line: 1, column: 36 }],
-    },
     // Paren-wrapped arguments still trigger via paren-walk.
     {
       code: 'foo((function() { bar((function() { baz((function() {})); })); }));',
@@ -191,7 +173,7 @@ ruleTester.run('max-nested-callbacks', {
     {
       code: 'foo(() => bar(function() { baz(() => {}); }));',
       options: [2] as any,
-      errors: [{ messageId: 'exceed', line: 1, column: 32 }],
+      errors: [{ messageId: 'exceed', line: 1, column: 35 }],
     },
     // Optional chain calls in callback chains.
     {
@@ -256,7 +238,7 @@ ruleTester.run('max-nested-callbacks', {
     {
       code: 'foo(() => bar(() => baz(() => qux(() => {}))));',
       options: [3] as any,
-      errors: [{ messageId: 'exceed', line: 1, column: 35 }],
+      errors: [{ messageId: 'exceed', line: 1, column: 38 }],
     },
     // Optional chain combined with paren-wrapped function arg.
     {
@@ -264,11 +246,26 @@ ruleTester.run('max-nested-callbacks', {
       options: [2] as any,
       errors: [{ messageId: 'exceed', line: 1, column: 47 }],
     },
-    // Mixed paren wraps in IIFE chain.
+    // Non-callback class / object methods do not pop the outer callback frame.
     {
-      code: '(((function() { (((function() { (((function() {})))(); })))(); })))();',
-      options: [2] as any,
-      errors: [{ messageId: 'exceed', line: 1, column: 36 }],
+      code: 'outer(function() { class C { m() {} } bar(function() {}); });',
+      options: [1] as any,
+      errors: [{ messageId: 'exceed', line: 1, column: 43 }],
+    },
+    {
+      code: 'outer(function() { ({ m() {} }); bar(function() {}); });',
+      options: [1] as any,
+      errors: [{ messageId: 'exceed', line: 1, column: 38 }],
+    },
+    {
+      code: 'outer(function() { class C { get x() {} } bar(function() {}); });',
+      options: [1] as any,
+      errors: [{ messageId: 'exceed', line: 1, column: 47 }],
+    },
+    {
+      code: 'outer(function() { class C { constructor() {} } bar(function() {}); });',
+      options: [1] as any,
+      errors: [{ messageId: 'exceed', line: 1, column: 53 }],
     },
     // Object spread containing function — only the trailing direct arg pushes.
     {

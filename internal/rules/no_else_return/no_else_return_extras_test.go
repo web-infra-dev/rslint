@@ -337,6 +337,217 @@ func TestNoElseReturnExtras(t *testing.T) {
 					unexpectedAt(`function load(config) { if (!config) { return defaults; } else if (config.extends) { return merge(config); } }`, `if (config.extends) { return merge(config); }`),
 				},
 			},
+
+			// ---- Bug fix: chained else-if must resolve collisions against the true
+			// enclosing scope (not the outer IfStatement) ----
+			{
+				Code: `function f() { const x = 1; if (a) { return 1; } else if (b) { return 2; } else { const x = 2; return x; } }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					unexpectedAt(`function f() { const x = 1; if (a) { return 1; } else if (b) { return 2; } else { const x = 2; return x; } }`, `{ const x = 2; return x; }`),
+				},
+			},
+			{
+				Code: `function f() { let x = 1; if (a) { return 1; } else if (b) { return 2; } else if (c) { return 3; } else { let x = 2; return x; } }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					unexpectedAt(`function f() { let x = 1; if (a) { return 1; } else if (b) { return 2; } else if (c) { return 3; } else { let x = 2; return x; } }`, `{ let x = 2; return x; }`),
+				},
+			},
+			{
+				Code: `function f() { class C {} if (a) { return 1; } else if (b) { return 2; } else { class C {} return C; } }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					unexpectedAt(`function f() { class C {} if (a) { return 1; } else if (b) { return 2; } else { class C {} return C; } }`, `{ class C {} return C; }`),
+				},
+			},
+			{
+				Code: `function f(x) { if (a) { return 1; } else if (b) { return 2; } else { const x = 2; return x; } }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					unexpectedAt(`function f(x) { if (a) { return 1; } else if (b) { return 2; } else { const x = 2; return x; } }`, `{ const x = 2; return x; }`),
+				},
+			},
+			{
+				Code: `function f() { if (a) { return 1; } else if (b) { return 2; } else { const x = 2; return x; } var x = 1; }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					unexpectedAt(`function f() { if (a) { return 1; } else if (b) { return 2; } else { const x = 2; return x; } var x = 1; }`, `{ const x = 2; return x; }`),
+				},
+			},
+			{
+				Code: `function f() { console.log(x); if (a) { return 1; } else if (b) { return 2; } else { const x = 2; return x; } }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					unexpectedAt(`function f() { console.log(x); if (a) { return 1; } else if (b) { return 2; } else { const x = 2; return x; } }`, `{ const x = 2; return x; }`),
+				},
+			},
+			{
+				Code: `function f() { if (a) { return 1; } else if (b) { return 2; } else { const x = 2; return x; } console.log(x); }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					unexpectedAt(`function f() { if (a) { return 1; } else if (b) { return 2; } else { const x = 2; return x; } console.log(x); }`, `{ const x = 2; return x; }`),
+				},
+			},
+			{
+				Code: `function f() { if (a) { return x; } else if (b) { return 2; } else { const x = 2; return x; } }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					unexpectedAt(`function f() { if (a) { return x; } else if (b) { return 2; } else { const x = 2; return x; } }`, `{ const x = 2; return x; }`),
+				},
+			},
+			{
+				Code: `function f() { try {} catch (e) { if (a) { return 1; } else if (b) { return 2; } else { const e = 2; return e; } } }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					unexpectedAt(`function f() { try {} catch (e) { if (a) { return 1; } else if (b) { return 2; } else { const e = 2; return e; } } }`, `{ const e = 2; return e; }`),
+				},
+			},
+			{
+				Code: `function f(k) { switch (k) { case 1: const x = 1; break; case 2: if (a) { return 1; } else if (b) { return 2; } else { const x = 2; return x; } } }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					unexpectedAt(`function f(k) { switch (k) { case 1: const x = 1; break; case 2: if (a) { return 1; } else if (b) { return 2; } else { const x = 2; return x; } } }`, `{ const x = 2; return x; }`),
+				},
+			},
+			{
+				Code: `function f(k) { switch (k) { case 1: const x = 1; break; case 2: if (a) { return 1; } else { const x = 2; return x; } } }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					unexpectedAt(`function f(k) { switch (k) { case 1: const x = 1; break; case 2: if (a) { return 1; } else { const x = 2; return x; } } }`, `{ const x = 2; return x; }`),
+				},
+			},
+			{
+				Code: `const x = 1; if (a) { return 1; } else if (b) { return 2; } else { const x = 2; return x; }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					unexpectedAt(`const x = 1; if (a) { return 1; } else if (b) { return 2; } else { const x = 2; return x; }`, `{ const x = 2; return x; }`),
+				},
+			},
+			// Non-colliding lexical declaration in chained else-if remains fixable.
+			{
+				Code:   `function f() { if (a) { return 1; } else if (b) { return 2; } else { const x = 2; return x; } }`,
+				Output: []string{`function f() { if (a) { return 1; } else if (b) { return 2; }  const x = 2; return x;  }`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					unexpectedAt(`function f() { if (a) { return 1; } else if (b) { return 2; } else { const x = 2; return x; } }`, `{ const x = 2; return x; }`),
+				},
+			},
+			// References shadowed by an intervening callback parameter or inner
+			// scope do not resolve to target, so the fix remains safe.
+			{
+				Code:   `function pick(items) { const ids = items.map(x => x.id); if (!ids.length) return null; else if (ids.length === 1) return ids[0]; else { const x = ids[1]; return x; } }`,
+				Output: []string{`function pick(items) { const ids = items.map(x => x.id); if (!ids.length) return null; else if (ids.length === 1) return ids[0];  const x = ids[1]; return x;  }`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					unexpectedAt(`function pick(items) { const ids = items.map(x => x.id); if (!ids.length) return null; else if (ids.length === 1) return ids[0]; else { const x = ids[1]; return x; } }`, `{ const x = ids[1]; return x; }`),
+				},
+			},
+			{
+				Code:   `function pick(items) { const ids = items.map(x => ({ x })); if (!ids.length) return null; else if (ids.length === 1) return ids[0]; else { const x = ids[1]; return x; } }`,
+				Output: []string{`function pick(items) { const ids = items.map(x => ({ x })); if (!ids.length) return null; else if (ids.length === 1) return ids[0];  const x = ids[1]; return x;  }`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					unexpectedAt(`function pick(items) { const ids = items.map(x => ({ x })); if (!ids.length) return null; else if (ids.length === 1) return ids[0]; else { const x = ids[1]; return x; } }`, `{ const x = ids[1]; return x; }`),
+				},
+			},
+			// Closures that capture the enclosing scope (unshadowed reference)
+			// must still withhold the fix to avoid hijacking or TDZ errors.
+			{
+				Code: `function pick(items) { const ids = items.map(item => x.id); if (!ids.length) return null; else if (ids.length === 1) return ids[0]; else { const x = ids[1]; return x; } }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					unexpectedAt(`function pick(items) { const ids = items.map(item => x.id); if (!ids.length) return null; else if (ids.length === 1) return ids[0]; else { const x = ids[1]; return x; } }`, `{ const x = ids[1]; return x; }`),
+				},
+			},
+			{
+				Code: `function pick(items) { const ids = items.map(item => ({ x })); if (!ids.length) return null; else if (ids.length === 1) return ids[0]; else { const x = ids[1]; return x; } }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					unexpectedAt(`function pick(items) { const ids = items.map(item => ({ x })); if (!ids.length) return null; else if (ids.length === 1) return ids[0]; else { const x = ids[1]; return x; } }`, `{ const x = ids[1]; return x; }`),
+				},
+			},
+			// Computed member names evaluate in the enclosing scope, so a same-named
+			// method parameter does not shadow them.
+			{
+				Code: `function f() { const o = { [x](x) { return x; } }; if (a) return 1; else { const x = 2; return x; } }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					unexpectedAt(`function f() { const o = { [x](x) { return x; } }; if (a) return 1; else { const x = 2; return x; } }`, `{ const x = 2; return x; }`),
+				},
+			},
+			// Inner value bindings do not shadow TS type references, including
+			// qualified type names and type-only heritage clauses.
+			{
+				Code: `function f() { { const T = 1; let value: T; } if (a) return 1; else { type T = string; } }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					unexpectedAt(`function f() { { const T = 1; let value: T; } if (a) return 1; else { type T = string; } }`, `{ type T = string; }`),
+				},
+			},
+			{
+				Code: `enum x { Foo = 1 } function f(a: boolean) { const g = (x: number) => { let y: x.Foo = 1; return [x, y]; }; if (a) { return g(1); } else { enum x { Bar = 2 } return x.Bar; } }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					unexpectedAt(`enum x { Foo = 1 } function f(a: boolean) { const g = (x: number) => { let y: x.Foo = 1; return [x, y]; }; if (a) { return g(1); } else { enum x { Bar = 2 } return x.Bar; } }`, `{ enum x { Bar = 2 } return x.Bar; }`),
+				},
+			},
+			{
+				Code: `namespace x { export namespace A { export type B = number; } } function f(a: boolean) { const g = (x: number) => { let y: x.A.B = 1; return [x, y]; }; if (a) { return g(1); } else { enum x { Bar = 2 } return x.Bar; } }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					unexpectedAt(`namespace x { export namespace A { export type B = number; } } function f(a: boolean) { const g = (x: number) => { let y: x.A.B = 1; return [x, y]; }; if (a) { return g(1); } else { enum x { Bar = 2 } return x.Bar; } }`, `{ enum x { Bar = 2 } return x.Bar; }`),
+				},
+			},
+			{
+				Code: `namespace x { export interface Foo { v: number; } } function f(a: boolean) { const g = (x: number) => { class C implements x.Foo { v = x; } return C; }; if (a) { return g(1); } else { enum x { Bar = 2 } return x.Bar; } }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					unexpectedAt(`namespace x { export interface Foo { v: number; } } function f(a: boolean) { const g = (x: number) => { class C implements x.Foo { v = x; } return C; }; if (a) { return g(1); } else { enum x { Bar = 2 } return x.Bar; } }`, `{ enum x { Bar = 2 } return x.Bar; }`),
+				},
+			},
+			{
+				Code: `namespace x { export interface Foo { v: number; } } function f(a: boolean) { const g = (x: number) => { interface I extends x.Foo {} return x; }; if (a) { return g(1); } else { enum x { Bar = 2 } return x.Bar; } }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					unexpectedAt(`namespace x { export interface Foo { v: number; } } function f(a: boolean) { const g = (x: number) => { interface I extends x.Foo {} return x; }; if (a) { return g(1); } else { enum x { Bar = 2 } return x.Bar; } }`, `{ enum x { Bar = 2 } return x.Bar; }`),
+				},
+			},
+			{
+				Code: `enum x { Foo = 1 } function f(a: boolean) { const g = (x: number) => { function h<U extends x.Foo>(u: U) { return u; } return [x, h]; }; if (a) { return g(1); } else { enum x { Bar = 2 } return x.Bar; } }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					unexpectedAt(`enum x { Foo = 1 } function f(a: boolean) { const g = (x: number) => { function h<U extends x.Foo>(u: U) { return u; } return [x, h]; }; if (a) { return g(1); } else { enum x { Bar = 2 } return x.Bar; } }`, `{ enum x { Bar = 2 } return x.Bar; }`),
+				},
+			},
+			// Value queries (`typeof x`, `typeof x.a`) and runtime class heritage
+			// targets (`class C extends x.Foo`) resolve through runtime scope, so
+			// an intervening parameter still shadows them safely.
+			{
+				Code:   `function f(a: boolean) { const g = (x: { a: number }) => { let y: typeof x = x; let z: typeof x.a = x.a; return [y, z]; }; if (a) { return g({ a: 1 }); } else { const x = 2; return x; } }`,
+				Output: []string{`function f(a: boolean) { const g = (x: { a: number }) => { let y: typeof x = x; let z: typeof x.a = x.a; return [y, z]; }; if (a) { return g({ a: 1 }); }  const x = 2; return x;  }`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					unexpectedAt(`function f(a: boolean) { const g = (x: { a: number }) => { let y: typeof x = x; let z: typeof x.a = x.a; return [y, z]; }; if (a) { return g({ a: 1 }); } else { const x = 2; return x; } }`, `{ const x = 2; return x; }`),
+				},
+			},
+			{
+				Code:   `class Base {} function f(a: boolean) { const g = (x: { Foo: typeof Base }) => { class C extends x.Foo {} return C; }; if (a) { return g({ Foo: Base }); } else { const x = 2; return x; } }`,
+				Output: []string{`class Base {} function f(a: boolean) { const g = (x: { Foo: typeof Base }) => { class C extends x.Foo {} return C; }; if (a) { return g({ Foo: Base }); }  const x = 2; return x;  }`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					unexpectedAt(`class Base {} function f(a: boolean) { const g = (x: { Foo: typeof Base }) => { class C extends x.Foo {} return C; }; if (a) { return g({ Foo: Base }); } else { const x = 2; return x; } }`, `{ const x = 2; return x; }`),
+				},
+			},
+			// Body-level `var` inside a nested function does not shadow `typeof x`
+			// in that function's return type or generic constraint, so hoisting
+			// `const x` out of `else` would hijack the signature reference.
+			{
+				Code: `let x = 1;
+function f(ok: boolean) {
+  function g(): typeof x { var x = 2; return x; }
+  if (ok) return g();
+  else { const x = "fallback"; return x; }
+}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					unexpectedAt(`let x = 1;
+function f(ok: boolean) {
+  function g(): typeof x { var x = 2; return x; }
+  if (ok) return g();
+  else { const x = "fallback"; return x; }
+}`, `{ const x = "fallback"; return x; }`),
+				},
+			},
+			{
+				Code: `let x = 1;
+function f(ok: boolean) {
+  function g<T extends typeof x>(a: T) { var x = 2; return a; }
+  if (ok) return g(1);
+  else { const x = "fallback"; return x; }
+}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					unexpectedAt(`let x = 1;
+function f(ok: boolean) {
+  function g<T extends typeof x>(a: T) { var x = 2; return a; }
+  if (ok) return g(1);
+  else { const x = "fallback"; return x; }
+}`, `{ const x = "fallback"; return x; }`),
+				},
+			},
 		},
 	)
 }

@@ -84,6 +84,13 @@ func TestCanTokenTextsBeAdjacentFixBoundaries(t *testing.T) {
 		{left: "return", right: `"a"`, want: true},
 		{left: `"a"`, right: "instanceof", want: true},
 		{left: "return", right: "`a`", want: true},
+		{left: "else", right: `\u0061()`, want: false},
+		{left: "else", right: `\u0067et()`, want: false},
+		{left: "return", right: `\u{61}sync`, want: false},
+		{left: "do", right: `\u0074ype`, want: false},
+		{left: "else", right: `\u0061s`, want: false},
+		{left: "else", right: `\u0066rom`, want: false},
+		{left: "else", right: `\u0020`, want: true},
 	} {
 		if got := CanTokenTextsBeAdjacent(tt.left, tt.right); got != tt.want {
 			t.Errorf("CanTokenTextsBeAdjacent(%q, %q) = %v, want %v", tt.left, tt.right, got, tt.want)

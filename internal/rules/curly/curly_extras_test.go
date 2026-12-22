@@ -295,6 +295,116 @@ func TestCurlyExtras(t *testing.T) {
 					{MessageId: "unexpectedCurlyAfter", Line: 1, Column: 3, EndLine: 1, EndColumn: 9},
 				},
 			},
+			// Unicode-escaped identifier after `do{` or `else{` → space inserted so
+			// removing `{` does not fuse into an invalid identifier token.
+			{
+				Code:    `do{\u0061();}while(x)`,
+				Output:  []string{`do \u0061();while(x)`},
+				Options: "multi",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedCurlyAfter", Line: 1, Column: 3, EndLine: 1, EndColumn: 14},
+				},
+			},
+			// Unicode-escaped contextual keywords (`get`, `async`) scan as keyword
+			// tokens in tsgo and still require a separating space.
+			{
+				Code:    `do{\u{61}sync();}while(x)`,
+				Output:  []string{`do \u{61}sync();while(x)`},
+				Options: "multi",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedCurlyAfter", Line: 1, Column: 3, EndLine: 1, EndColumn: 18},
+				},
+			},
+			{
+				Code:    `if (a) foo(); else{\u0067et();}`,
+				Output:  []string{`if (a) foo(); else \u0067et();`},
+				Options: "multi",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedCurlyAfter", Line: 1, Column: 19, EndLine: 1, EndColumn: 32},
+				},
+			},
+			{
+				Code:    `if (a) foo(); else{\u{61}sync();}`,
+				Output:  []string{`if (a) foo(); else \u{61}sync();`},
+				Options: "multi",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedCurlyAfter", Line: 1, Column: 19, EndLine: 1, EndColumn: 34},
+				},
+			},
+			{
+				Code:    `do{bar();}while(x)`,
+				Output:  []string{`do bar();while(x)`},
+				Options: "multi",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedCurlyAfter", Line: 1, Column: 3, EndLine: 1, EndColumn: 11},
+				},
+			},
+			{
+				Code:    `do{/a/.test(x);}while(x)`,
+				Output:  []string{`do /a/.test(x);while(x)`},
+				Options: "multi",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedCurlyAfter", Line: 1, Column: 3, EndLine: 1, EndColumn: 17},
+				},
+			},
+			// `else{...}` glued to `else` also requires token-adjacency spacing.
+			{
+				Code:    `if (a) foo(); else{bar();}`,
+				Output:  []string{`if (a) foo(); else bar();`},
+				Options: "multi",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedCurlyAfter", Line: 1, Column: 19, EndLine: 1, EndColumn: 27},
+				},
+			},
+			{
+				Code:    `if (a) foo(); else{ bar(); }`,
+				Output:  []string{`if (a) foo(); else  bar(); `},
+				Options: "multi",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedCurlyAfter", Line: 1, Column: 19, EndLine: 1, EndColumn: 29},
+				},
+			},
+			{
+				Code:    `if (a) foo(); else{\u0061();}`,
+				Output:  []string{`if (a) foo(); else \u0061();`},
+				Options: "multi",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedCurlyAfter", Line: 1, Column: 19, EndLine: 1, EndColumn: 30},
+				},
+			},
+			{
+				Code:    `if (a) foo(); else{/a/.test(x);}`,
+				Output:  []string{`if (a) foo(); else /a/.test(x);`},
+				Options: "multi",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedCurlyAfter", Line: 1, Column: 19, EndLine: 1, EndColumn: 33},
+				},
+			},
+			{
+				Code:    `if (a) foo(); else{(bar());}`,
+				Output:  []string{`if (a) foo(); else(bar());`},
+				Options: "multi",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedCurlyAfter", Line: 1, Column: 19, EndLine: 1, EndColumn: 29},
+				},
+			},
+			{
+				Code:    `if (a) foo(); else/*c*/{bar();}`,
+				Output:  []string{`if (a) foo(); else/*c*/bar();`},
+				Options: "multi",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedCurlyAfter", Line: 1, Column: 24, EndLine: 1, EndColumn: 32},
+				},
+			},
+			// Preceded by `)` → no extra space needed when removing `{`.
+			{
+				Code:    `if (a){bar();}`,
+				Output:  []string{`if (a)bar();`},
+				Options: "multi",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedCurlyAfterCondition", Line: 1, Column: 7, EndLine: 1, EndColumn: 15},
+				},
+			},
 
 			// ---- Dimension 4: labeled statement as the sole removable body ----
 			{

@@ -2,14 +2,13 @@ package prefer_arrow_callback
 
 import (
 	_ "embed"
-	"strings"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
-	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
 )
 
 //go:embed prefer_arrow_callback.schema.json
@@ -390,26 +389,6 @@ func findTokenRange(sf *ast.SourceFile, start, end int, kind ast.Kind) (core.Tex
 	return core.TextRange{}, false
 }
 
-func previousTokenEndBefore(text string, pos int) int {
-	i := pos
-	for i > 0 {
-		i = ecmascript.SkipTrailingWhitespace(text, 0, i)
-		if i >= 2 && text[i-2:i] == "*/" {
-			if start := strings.LastIndex(text[:i-2], "/*"); start >= 0 {
-				i = start
-				continue
-			}
-		}
-		lineStart := strings.LastIndexByte(text[:i], '\n') + 1
-		if comment := strings.Index(text[lineStart:i], "//"); comment >= 0 {
-			i = lineStart + comment
-			continue
-		}
-		return i
-	}
-	return pos
-}
-
 func sameLine(sf *ast.SourceFile, a, b int) bool {
 	lineA, _ := scanner.GetECMALineAndUTF16CharacterOfPosition(sf, a)
 	lineB, _ := scanner.GetECMALineAndUTF16CharacterOfPosition(sf, b)
@@ -447,15 +426,29 @@ func buildFixes(ctx rule.RuleContext, node *ast.Node, scope scopeInfo, info call
 	if !ok {
 		return nil
 	}
-	leftParenToken, ok := findTokenRange(sf, functionToken.End(), bodyStart, ast.KindOpenParenToken)
+	fn := node.AsFunctionExpression()
+	var typeParams *ast.NodeList
+	if fn != nil {
+		typeParams = fn.TypeParameters
+	}
+	var firstParamPartToken core.TextRange
+	if typeParams != nil && len(typeParams.Nodes) > 0 {
+		firstParamPartToken, ok = findTokenRange(sf, functionToken.End(), bodyStart, ast.KindLessThanToken)
+	} else {
+		firstParamPartToken, ok = findTokenRange(sf, functionToken.End(), bodyStart, ast.KindOpenParenToken)
+	}
 	if !ok {
 		return nil
 	}
 	flags := ast.GetFunctionFlags(node)
-	if flags&ast.FunctionFlagsAsync != 0 && !sameLine(sf, functionToken.End(), leftParenToken.Pos()) {
+	if flags&ast.FunctionFlagsAsync != 0 && !sameLine(sf, functionToken.End(), firstParamPartToken.Pos()) {
 		return nil
 	}
-	insertArrowAt := previousTokenEndBefore(text, bodyStart)
+	tokenBeforeBody, ok := utils.PreviousTokenBefore(sf, node, bodyStart)
+	if !ok {
+		return nil
+	}
+	insertArrowAt := tokenBeforeBody.End
 
 	fixes := []rule.RuleFix{}
 	if info.isLexicalThis {
@@ -471,13 +464,19 @@ func buildFixes(ctx rule.RuleContext, node *ast.Node, scope scopeInfo, info call
 		fixes = append(fixes, rule.RuleFixRemoveRange(core.NewTextRange(removeStart, removeEnd)))
 	}
 
-	if utils.HasCommentInSpan(ctx.Comments.All(), functionToken.End(), leftParenToken.Pos()) {
+	if utils.HasCommentInSpan(ctx.Comments.All(), functionToken.End(), firstParamPartToken.Pos()) {
 		fixes = append(fixes, rule.RuleFixRemoveRange(functionToken))
 		if name := node.Name(); name != nil {
 			fixes = append(fixes, rule.RuleFixRemove(sf, name))
 		}
 	} else {
-		fixes = append(fixes, rule.RuleFixRemoveRange(core.NewTextRange(functionToken.Pos(), leftParenToken.Pos())))
+		fixes = append(fixes, rule.RuleFixRemoveRange(core.NewTextRange(functionToken.Pos(), firstParamPartToken.Pos())))
+	}
+	// Disambiguate a single unconstrained type parameter from JSX in `.tsx`
+	// files and from TS7060 reserved arrow syntax in `.mts`/`.cts` files.
+	if needsTrailingCommaForArrowTypeParam(sf, typeParams) {
+		tpEnd := utils.TrimNodeTextRange(sf, typeParams.Nodes[0]).End()
+		fixes = append(fixes, rule.RuleFixReplaceRange(core.NewTextRange(tpEnd, tpEnd), ","))
 	}
 	fixes = append(fixes, rule.RuleFixReplaceRange(core.NewTextRange(insertArrowAt, insertArrowAt), " =>"))
 
@@ -499,6 +498,33 @@ func buildFixes(ctx rule.RuleContext, node *ast.Node, scope scopeInfo, info call
 	}
 
 	return fixes
+}
+
+var mtsOrCtsExtensions = []string{tspath.ExtensionMts, tspath.ExtensionCts}
+
+// needsTrailingCommaForArrowTypeParam reports whether converting a function
+// expression's type parameter list to an arrow function requires inserting a
+// trailing comma after its sole type parameter.
+//
+// Matches TypeScript's grammar checks:
+//   - In `.mts`/`.cts` files (TS7060, checkGrammarArrowFunction), any single
+//     unconstrained type parameter without a trailing comma is reserved,
+//     including defaulted parameters such as `<T = unknown>`.
+//   - In `.tsx`/JSX files, a single unconstrained type parameter without a
+//     default type or trailing comma (`<T>`, `<const T>`) is parsed as a JSX
+//     opening tag instead of an arrow type parameter list.
+func needsTrailingCommaForArrowTypeParam(sf *ast.SourceFile, typeParams *ast.NodeList) bool {
+	if typeParams == nil || len(typeParams.Nodes) != 1 || typeParams.HasTrailingComma() {
+		return false
+	}
+	tp := typeParams.Nodes[0].AsTypeParameterDeclaration()
+	if tp == nil || tp.Constraint != nil {
+		return false
+	}
+	if sf.FileName().ExtensionIsOneOf(mtsOrCtsExtensions) {
+		return true
+	}
+	return sf.LanguageVariant == core.LanguageVariantJSX && tp.DefaultType == nil
 }
 
 var PreferArrowCallbackRule = rule.Rule{

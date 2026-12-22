@@ -7,11 +7,12 @@ code readability. A common anti-pattern is "callback hell" — deeply nested
 callbacks that grow rightward and become hard to follow.
 
 A function expression or arrow function counts toward the nesting depth only
-when it is passed directly to a call (as a call argument or as the callee of
-an immediately-invoked call). Function-likes assigned to variables, object or
-class properties, array elements, JSX attributes, default parameter values,
-or used as `new` arguments / tagged-template arguments do not increase the
-counter.
+when it is passed directly as a call argument. Function-likes used as the callee
+of an immediately-invoked call (`(function () {})()`), assigned to variables,
+object or class properties, array elements, JSX attributes, default parameter
+values, or used as tagged-template arguments do not increase the counter.
+Arguments to `new` constructor calls are excluded by default and counted when
+`checkConstructorCallCallbacks` is set to `true`.
 
 Examples of **incorrect** code for this rule with the default `{ "max": 10 }`
 option:
@@ -63,6 +64,9 @@ This rule accepts a number, or an object with the following properties:
 - `maximum`: deprecated alias for `max`. When both keys are present and
   `maximum` is truthy, `maximum` wins (matching ESLint's
   `option.maximum || option.max` coercion).
+- `checkConstructorCallCallbacks` (default `false`): when `true`, also count
+  callbacks passed as arguments to `new` constructor calls (e.g.
+  `new Promise(resolve => ...)`).
 
 ### `max`
 
@@ -111,4 +115,4 @@ foo1(() => {
 ## Original Documentation
 
 - [ESLint: max-nested-callbacks](https://eslint.org/docs/latest/rules/max-nested-callbacks)
-- [Source code](https://github.com/eslint/eslint/blob/v10.3.0/lib/rules/max-nested-callbacks.js)
+- [Source code](https://github.com/eslint/eslint/blob/v10.17.0/lib/rules/max-nested-callbacks.js)
