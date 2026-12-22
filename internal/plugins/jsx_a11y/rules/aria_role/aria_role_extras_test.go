@@ -1,8 +1,9 @@
-// cspell:ignore datepicker fakeDOM foobar
+// cspell:ignore datepicker fakeDOM foobar utton
 
 package aria_role
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/web-infra-dev/rslint/internal/plugins/jsx_a11y/rules/fixtures"
@@ -176,14 +177,16 @@ func TestAriaRoleExtras(t *testing.T) {
 
 			// ============================================================
 			// ArrayLiteralExpression valid cases — upstream's LITERAL_TYPES
-			// evaluates each element and joins with `,`. `String(['button'])`
-			// is `"button"` → split by space → `["button"]` → valid.
-			// Null / undefined elements are filtered before stringification.
+			// evaluates each element via TYPES (recursing into nested arrays),
+			// filters only top-level `null` (retaining `undefined`), and joins
+			// with `,`. `String(['button'])` is `"button"` → valid.
 			// ============================================================
 			{Code: `<div role={["button"]} />`, Tsx: true},
 			{Code: `<div role={["doc-abstract"]} />`, Tsx: true},
 			{Code: `<div role={[null, "button"]} />`, Tsx: true},
-			{Code: `<div role={["button", undefined]} />`, Tsx: true},
+			{Code: `<div role={[["button"]]} />`, Tsx: true},
+			// Entity-encoded direct JSX attribute — decoded to `"button"`.
+			{Code: `<div role="&#98;utton" />`, Tsx: true},
 
 			// ============================================================
 			// allowedInvalidRoles option — edge values.
@@ -515,6 +518,13 @@ func TestAriaRoleExtras(t *testing.T) {
 			{Code: `<div role={[1]} />`, Tsx: true, Errors: []rule_tester.InvalidTestCaseError{invalidRoleError()}},
 			{Code: `<div role={[null]} />`, Tsx: true, Errors: []rule_tester.InvalidTestCaseError{invalidRoleError()}},
 			{Code: `<div role={[undefined]} />`, Tsx: true, Errors: []rule_tester.InvalidTestCaseError{invalidRoleError()}},
+			// `undefined` is retained by LITERAL_TYPES.ArrayExpression's
+			// `val !== null` filter, producing `"button,"` / `",button"` → invalid.
+			{Code: `<div role={["button", undefined]} />`, Tsx: true, Errors: []rule_tester.InvalidTestCaseError{invalidRoleError()}},
+			{Code: `<div role={[undefined, "button"]} />`, Tsx: true, Errors: []rule_tester.InvalidTestCaseError{invalidRoleError()}},
+			// Nested arrays evaluate via TYPES (no null filter), so
+			// `[[null, "button"]]` stringifies to `",button"` → invalid.
+			{Code: `<div role={[[null, "button"]]} />`, Tsx: true, Errors: []rule_tester.InvalidTestCaseError{invalidRoleError()}},
 
 			// ============================================================
 			// Case-sensitive `validRoles.has(val)` — every common variation
@@ -682,6 +692,37 @@ func TestAriaRoleExtras(t *testing.T) {
 			},
 			{
 				Code: `<div role="datepicker" />`, Tsx: true,
+				Errors: []rule_tester.InvalidTestCaseError{invalidRoleError()},
+			},
+			// Raw template text preserved inside nested role arrays (`but\x74on` != `button`).
+			{
+				Code: "<div role={[[`but\\x74on`]]} />", Tsx: true,
+				Errors: []rule_tester.InvalidTestCaseError{invalidRoleError()},
+			},
+			// Null-padded and >4KB whitespace-padded role arrays must still catch trailing invalid roles.
+			{
+				Code: `<div role={["button",` + strings.Repeat("null,", 256) + `"invalid"]} />`, Tsx: true,
+				Errors: []rule_tester.InvalidTestCaseError{invalidRoleError()},
+			},
+			{
+				Code: `<div role={["button " + "` + strings.Repeat(" ", 4096) + `" + "invalid"]} />`, Tsx: true,
+				Errors: []rule_tester.InvalidTestCaseError{invalidRoleError()},
+			},
+			// Empty tokens from consecutive/leading/trailing spaces and conditional branches in truncated arrays.
+			{
+				Code: `<div role={["button " + "` + strings.Repeat(" ", 4096) + `" + "button"]} />`, Tsx: true,
+				Errors: []rule_tester.InvalidTestCaseError{invalidRoleError()},
+			},
+			{
+				Code: `<div role={[" " + "` + strings.Repeat(" ", 4096) + `" + "button"]} />`, Tsx: true,
+				Errors: []rule_tester.InvalidTestCaseError{invalidRoleError()},
+			},
+			{
+				Code: `<div role={["button" + "` + strings.Repeat(" ", 4096) + `"]} />`, Tsx: true,
+				Errors: []rule_tester.InvalidTestCaseError{invalidRoleError()},
+			},
+			{
+				Code: `<div role={[true ? ("` + strings.Repeat("row ", 1023) + `" + "main" + " invalid") : "row"]} />`, Tsx: true,
 				Errors: []rule_tester.InvalidTestCaseError{invalidRoleError()},
 			},
 		},

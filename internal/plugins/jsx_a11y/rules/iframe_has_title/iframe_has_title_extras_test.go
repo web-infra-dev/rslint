@@ -142,13 +142,11 @@ func TestIframeHasTitleExtras(t *testing.T) {
 		{Code: `<iframe title={"" + getTitle()} />`, Tsx: true},
 
 		// ---- AssignmentExpression — upstream's extractor returns
-		//      "${left} ${op} ${right}" string. tsgo collapses ESTree's
-		//      AssignmentExpression into BinaryExpression with an
-		//      assignment operator; staticEval treats this kind as
-		//      jvTruthy (truthy generic), but iframe-has-title's typeof
-		//      gate would actually need a string. Lock the current
-		//      behavior in below in the INVALID block as a known
-		//      divergence — see comment there. ----
+		//      "${left} ${op} ${right}" string, passing iframe-has-title's
+		//      typeof-string gate. ----
+		{Code: `<iframe title={x = "hello"} />`, Tsx: true},
+		{Code: `<iframe title={x += "world"} />`, Tsx: true},
+		{Code: `<iframe title={x ||= "fallback"} />`, Tsx: true},
 
 		// ---- Dimension 4: TS-only expression wrappers on the title value.
 		//      jsx-ast-utils' `extract` while-loops past TSAsExpression and

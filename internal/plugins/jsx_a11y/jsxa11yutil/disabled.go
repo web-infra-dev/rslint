@@ -30,13 +30,13 @@ import "github.com/microsoft/TypeScript/tsc/shim/ast"
 //     literal-coerced-string `aria-disabled="true"`) counts.
 func IsDisabledElement(attrs []*ast.Node) bool {
 	if disabledAttr := FindAttributeByName(attrs, "disabled"); disabledAttr != nil {
-		// upstream `getPropValue(disabledAttr) !== undefined`. The only
-		// shapes that resolve to JS undefined are:
-		//   - explicit `disabled={undefined}` (and TS-wrapped variants).
-		// Boolean form, missing initializer (empty `{}`), string, number,
-		// identifier, call, member, etc. all resolve to non-undefined and
-		// therefore count as HTML5-disabled.
-		if !AttributeIsExplicitUndefined(disabledAttr) {
+		// upstream `getPropValue(disabledAttr) !== undefined`. Covers
+		// `disabled={undefined}`, TS-wrapped `disabled={undefined as any}`,
+		// and expressions evaluating to undefined (`disabled={void 0}`,
+		// `disabled={false || undefined}`). Boolean form, empty `{}`, string,
+		// number, boolean, null, identifier, call, member, etc. all resolve to
+		// non-undefined and therefore count as HTML5-disabled.
+		if !jsValueIsExactlyUndefined(evalAttributePropValue(disabledAttr)) {
 			return true
 		}
 	}

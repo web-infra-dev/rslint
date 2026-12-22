@@ -112,11 +112,13 @@ func TestNoAutofocusExtras(t *testing.T) {
 		{Code: "<div autoFocus={`false`} />", Tsx: true},
 
 		// ============================================================
-		// Group 3: Boolean / Conditional resolving to false
+		// Group 3: Boolean / Conditional resolving to constant false
 		// ============================================================
 		{Code: `<div autoFocus={true && false} />`, Tsx: true},
 		{Code: `<div autoFocus={true ? false : true} />`, Tsx: true},
 		{Code: `<div autoFocus={false || false} />`, Tsx: true},
+		{Code: `<div autoFocus={1 > 2} />`, Tsx: true},
+		{Code: `<div autoFocus={!("x")} />`, Tsx: true},
 
 		// ============================================================
 		// Group 4: ignoreNonDOM matrix — skips
@@ -816,6 +818,110 @@ func TestNoAutofocusExtras(t *testing.T) {
 		// ============================================================
 		{
 			Code:   `function Form({ initial: { autoFocus = true } }) { return <input autoFocus={autoFocus} />; }`,
+			Tsx:    true,
+			Errors: []rule_tester.InvalidTestCaseError{expectedError},
+		},
+
+		// ============================================================
+		// Group 33: Dynamic comparisons, in/instanceof, nested TS wrappers
+		// ============================================================
+		// Runtime-dependent expressions must never suppress no-autofocus.
+		{
+			Code:   `const items = ["x"]; <input autoFocus={items.length > 0} />;`,
+			Tsx:    true,
+			Errors: []rule_tester.InvalidTestCaseError{expectedError},
+		},
+		{
+			Code:   `<input autoFocus={row.id === selected.id} />`,
+			Tsx:    true,
+			Errors: []rule_tester.InvalidTestCaseError{expectedError},
+		},
+		{
+			Code:   `<input autoFocus={!isEditing} />`,
+			Tsx:    true,
+			Errors: []rule_tester.InvalidTestCaseError{expectedError},
+		},
+		// Static `in`, `instanceof`, and nested `(2!) > 1` evaluate to true → report.
+		{
+			Code:   `<input autoFocus={"name" in {name: 1}} />`,
+			Tsx:    true,
+			Errors: []rule_tester.InvalidTestCaseError{expectedError},
+		},
+		{
+			Code:   `<input autoFocus={[] instanceof Array} />`,
+			Tsx:    true,
+			Errors: []rule_tester.InvalidTestCaseError{expectedError},
+		},
+		{
+			Code:   `<input autoFocus={(2!) > 1} />`,
+			Tsx:    true,
+			Errors: []rule_tester.InvalidTestCaseError{expectedError},
+		},
+		// Built-in singleton equality, nested JS string literals, and object ToPrimitive.
+		{
+			Code:   `<input autoFocus={Math === Math} />`,
+			Tsx:    true,
+			Errors: []rule_tester.InvalidTestCaseError{expectedError},
+		},
+		{
+			Code:   `<input autoFocus={Array === Array} />`,
+			Tsx:    true,
+			Errors: []rule_tester.InvalidTestCaseError{expectedError},
+		},
+		{
+			Code:   `<input autoFocus={!!"false"} />`,
+			Tsx:    true,
+			Errors: []rule_tester.InvalidTestCaseError{expectedError},
+		},
+		{
+			Code:   `<input autoFocus={"false" !== false} />`,
+			Tsx:    true,
+			Errors: []rule_tester.InvalidTestCaseError{expectedError},
+		},
+		{
+			Code:   `<input autoFocus={"FALSE" !== "false"} />`,
+			Tsx:    true,
+			Errors: []rule_tester.InvalidTestCaseError{expectedError},
+		},
+		{
+			Code:   `<input autoFocus={"FALSE" in { FALSE: 1 }} />`,
+			Tsx:    true,
+			Errors: []rule_tester.InvalidTestCaseError{expectedError},
+		},
+		{
+			Code:   `<input autoFocus={"false" && true} />`,
+			Tsx:    true,
+			Errors: []rule_tester.InvalidTestCaseError{expectedError},
+		},
+		{
+			Code:   `<input autoFocus={({ valueOf: () => 1 }) > 0} />`,
+			Tsx:    true,
+			Errors: []rule_tester.InvalidTestCaseError{expectedError},
+		},
+		// Exponentiation (`**`) and template escape comparison must not falsely skip.
+		{
+			Code:   `<input autoFocus={2 ** 3 > 1} />`,
+			Tsx:    true,
+			Errors: []rule_tester.InvalidTestCaseError{expectedError},
+		},
+		{
+			Code:   `<input autoFocus={n ** 2 > 0} />`,
+			Tsx:    true,
+			Errors: []rule_tester.InvalidTestCaseError{expectedError},
+		},
+		{
+			Code:   "<input autoFocus={`\\n` === \"\\n\"} />",
+			Tsx:    true,
+			Errors: []rule_tester.InvalidTestCaseError{expectedError},
+		},
+		{
+			Code:   "<input autoFocus={`${\"a\"}\\n` === \"a\\n\"} />",
+			Tsx:    true,
+			Errors: []rule_tester.InvalidTestCaseError{expectedError},
+		},
+		// ES2025 `Math.f16round` (standard on Node 24) resolves to true → report.
+		{
+			Code:   `<input autoFocus={"f16round" in Math} />`,
 			Tsx:    true,
 			Errors: []rule_tester.InvalidTestCaseError{expectedError},
 		},

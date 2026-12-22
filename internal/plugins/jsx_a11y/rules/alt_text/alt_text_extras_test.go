@@ -1,6 +1,8 @@
+//nolint:misspell // cspell:ignore alse
 package alt_text
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/web-infra-dev/rslint/internal/plugins/jsx_a11y/rules/fixtures"
@@ -218,8 +220,6 @@ func TestAltTextExtras(t *testing.T) {
 		{Code: `<img alt={2 & 3} />`, Tsx: true},
 		// Modulo: `5 % 2` → 1 → truthy → valid.
 		{Code: `<img alt={5 % 2} />`, Tsx: true},
-		// Power: `2 ** 3` → 8 → truthy → valid.
-		{Code: `<img alt={2 ** 3} />`, Tsx: true},
 
 		// ---- Multi-line / formatting ----
 		// Multi-line JSX with valid alt — rule must accept across newlines.
@@ -462,6 +462,32 @@ func TestAltTextExtras(t *testing.T) {
 		// `aria-hidden="true"` is parsed as StringLiteral "true".
 		// Both should classify the div as hidden, hence the object is invalid.
 		// Already covered with explicit invalid cases below.
+
+		// Upstream jsx-ast-utils expression synthesis parity (MemberExpression,
+		// CallExpression Array.join semantics, JSXElement omitting attributes).
+		{Code: `<img alt={obj[a.b] === obj.a.b ? "ok" : false} />`, Tsx: true},
+		{Code: `<img alt={props["name"] === props.name ? "ok" : false} />`, Tsx: true},
+		{Code: `<img alt={fn(...a) === fn(...b) ? "ok" : false} />`, Tsx: true},
+		{Code: `<img alt={<Icon name="a" /> === <Icon name="b" /> ? "ok" : false} />`, Tsx: true},
+		// Abstract equality coercion (ECMA-262 7.2.14).
+		{Code: `<img alt={[1] == 1 ? "ok" : false} />`, Tsx: true},
+		// Built-in singleton identity (`Math === Math` → true).
+		{Code: `<img alt={Math === Math ? "ok" : false} />`, Tsx: true},
+		// Built-in constructor property checks (`"map" in Array` is false; `"isArray" in Array` is true).
+		{Code: `<img alt={"map" in Array ? undefined : "Map"} />`, Tsx: true},
+		{Code: `<img alt={"isArray" in Array ? "Map" : undefined} />`, Tsx: true},
+		// ES2025 `Math.f16round` (standard on Node 24) resolves to true.
+		{Code: `<img alt={"f16round" in Math ? "Preview" : undefined} />`, Tsx: true},
+		// Polymorphic prop with array literal must not coerce to `"img"`.
+		{
+			Code: `<Box as={["img"]} />`,
+			Tsx:  true,
+			Settings: map[string]interface{}{
+				"jsx-a11y": map[string]interface{}{
+					"polymorphicPropName": "as",
+				},
+			},
+		},
 	}, []rule_tester.InvalidTestCase{
 		// ---- Lock-in: extra invalid edge cases beyond upstream ----
 		// Locks in upstream branch where alt is `<img alt={null} />` —
@@ -1079,6 +1105,153 @@ func TestAltTextExtras(t *testing.T) {
 			},
 			Errors: []rule_tester.InvalidTestCaseError{
 				{MessageId: "missingProp", Message: "img elements must have an alt prop, either with meaningful text, or an empty string for decorative images.", Line: 1, Column: 1},
+			},
+		},
+		// Distinct member / call / JSX comparisons must not spuriously equate.
+		{
+			Code: `<img alt={props.tab === Tab.Inactive ? "ok" : false} />`,
+			Tsx:  true,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "altValue", Message: `Invalid alt value for img. Use alt="" for presentational images.`, Line: 1, Column: 1},
+			},
+		},
+		// Entity-encoded direct JSX attributes decoded before coercion / matching.
+		{
+			Code: `<img alt="&#102;alse" />`,
+			Tsx:  true,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "altValue", Message: `Invalid alt value for img. Use alt="" for presentational images.`, Line: 1, Column: 1},
+			},
+		},
+		{
+			Code: `<input type="&#105;mage" />`,
+			Tsx:  true,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "inputImage", Message: "<input> elements with type=\"image\" must have a text alternative through the `alt`, `aria-label`, or `aria-labelledby` prop.", Line: 1, Column: 1},
+			},
+		},
+		{
+			Code: `<object title="&#102;alse" />`,
+			Tsx:  true,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "object", Message: "Embedded <object> elements must have alternative text by providing inner text, aria-label or aria-labelledby props.", Line: 1, Column: 1},
+			},
+		},
+		// JSXSpreadChild (`{...children}`) is not JSXExpressionContainer.
+		{
+			Code: `<object>{...children}</object>`,
+			Tsx:  true,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "object", Message: "Embedded <object> elements must have alternative text by providing inner text, aria-label or aria-labelledby props.", Line: 1, Column: 1},
+			},
+		},
+		// Escaped template raw text preserved inside unary `+tag`\x31`` → NaN → invalid.
+		{
+			Code: "<img alt={+tag`\\x31`} />",
+			Tsx:  true,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "altValue", Message: `Invalid alt value for img. Use alt="" for presentational images.`, Line: 1, Column: 1},
+			},
+		},
+		// Truncation flag preserved through `+` concatenation so >4KB shared prefixes cannot compare equal.
+		{
+			Code: `<img alt={"` + strings.Repeat("a", 4096) + `" + "a" === "` + strings.Repeat("a", 4096) + `" + "b" ? "ok" : false} />`,
+			Tsx:  true,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "altValue", Message: `Invalid alt value for img. Use alt="" for presentational images.`, Line: 1, Column: 1},
+			},
+		},
+		// UTF-16 code-unit ordering for synthesized string comparisons (`0xD83D < 0xFF3A`).
+		{
+			Code: `<img alt={t("😀") > t("Ｚ") ? "ok" : false} />`,
+			Tsx:  true,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "altValue", Message: `Invalid alt value for img. Use alt="" for presentational images.`, Line: 1, Column: 1},
+			},
+		},
+		// Abstract equality: `null == 0` is false per ECMA-262 7.2.14.
+		{
+			Code: `<img alt={null == 0 ? "ok" : false} />`,
+			Tsx:  true,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "altValue", Message: `Invalid alt value for img. Use alt="" for presentational images.`, Line: 1, Column: 1},
+			},
+		},
+		// `in` on array: `"length" in []` is true → `=== false` is false → reports.
+		{
+			Code: `<img alt={("length" in []) === false ? "ok" : false} />`,
+			Tsx:  true,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "altValue", Message: `Invalid alt value for img. Use alt="" for presentational images.`, Line: 1, Column: 1},
+			},
+		},
+		// Exact BigInt division (`1n / 2n` = `0n` falsy) and ordering beyond 2^53.
+		{
+			Code: `<img alt={1n / 2n} />`,
+			Tsx:  true,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "altValue", Message: `Invalid alt value for img. Use alt="" for presentational images.`, Line: 1, Column: 1},
+			},
+		},
+		{
+			Code: `<img alt={9007199254740993n <= 9007199254740992n} />`,
+			Tsx:  true,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "altValue", Message: `Invalid alt value for img. Use alt="" for presentational images.`, Line: 1, Column: 1},
+			},
+		},
+		// Upstream jsx-ast-utils@3.3.5 BinaryExpression.js has no `**` case (returns undefined).
+		{
+			Code: `<img alt={2 ** 3} />`,
+			Tsx:  true,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "altValue", Message: `Invalid alt value for img. Use alt="" for presentational images.`, Line: 1, Column: 1},
+			},
+		},
+		// Reserved global `Math` coerces to `"[object Math]"`, not `"Math"`.
+		{
+			Code: `<img alt={Math == "Math" ? "ok" : false} />`,
+			Tsx:  true,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "altValue", Message: `Invalid alt value for img. Use alt="" for presentational images.`, Line: 1, Column: 1},
+			},
+		},
+		// `in` / `instanceof` non-constantOnly parity (`"foo" in []`, `new Foo() instanceof Array`, `{} instanceof (function() {})`).
+		{
+			Code: `<img alt={"foo" in []} />`,
+			Tsx:  true,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "altValue", Message: `Invalid alt value for img. Use alt="" for presentational images.`, Line: 1, Column: 1},
+			},
+		},
+		{
+			Code: `<img alt={new Foo() instanceof Array} />`,
+			Tsx:  true,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "altValue", Message: `Invalid alt value for img. Use alt="" for presentational images.`, Line: 1, Column: 1},
+			},
+		},
+		{
+			Code: `<img alt={{} instanceof (function() {})} />`,
+			Tsx:  true,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "altValue", Message: `Invalid alt value for img. Use alt="" for presentational images.`, Line: 1, Column: 1},
+			},
+		},
+		// `"map" in Array` is false (`map` is on Array.prototype), taking the `undefined` branch.
+		{
+			Code: `<img alt={"map" in Array ? "Map" : undefined} />`,
+			Tsx:  true,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "altValue", Message: `Invalid alt value for img. Use alt="" for presentational images.`, Line: 1, Column: 1},
+			},
+		},
+		// ES2025 `"f16round" in Math` is true, taking the `undefined` branch.
+		{
+			Code: `<img alt={"f16round" in Math ? undefined : "Preview"} />`,
+			Tsx:  true,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "altValue", Message: `Invalid alt value for img. Use alt="" for presentational images.`, Line: 1, Column: 1},
 			},
 		},
 	})

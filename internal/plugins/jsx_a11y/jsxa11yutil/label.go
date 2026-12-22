@@ -4,6 +4,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	jsxtx "github.com/microsoft/TypeScript/tsc/shim/transformers/jsxtransforms"
 	"github.com/web-infra-dev/rslint/internal/plugins/react/reactutil"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
 	"github.com/web-infra-dev/rslint/internal/utils/minimatch3"
@@ -228,10 +229,130 @@ func labellingValueIsPresent(attr *ast.Node) bool {
 	if AttributeIsBooleanForm(attr) {
 		return true
 	}
-	if s, ok := PropStaticStringValue(attr); ok {
-		return ecmascript.StringTrim(s) != ""
+	v := evalAttributePropValue(attr)
+	if v.Kind == jvExprString {
+		// Synthesized expression strings (`obj.prop`, `fn()`, `<X />`) always
+		// contain non-whitespace syntax tokens, so tryTrim is non-empty.
+		return true
 	}
-	return PropValueIsTruthy(attr)
+	if v.Kind == jvString {
+		if ecmascript.StringTrim(v.Str) != "" {
+			return true
+		}
+		if v.Truncated {
+			return exprHasNonWhitespaceText(attributeInnerExpression(attr), 0, false)
+		}
+		return false
+	}
+	return jsTruthy_(v)
+}
+
+// exprHasNonWhitespaceText lazily inspects an expression whose staticEval
+// stringified output was truncated with a whitespace-only prefix (e.g.
+// `" ".repeat(4096) + "Save"`), avoiding unbounded string allocation while
+// distinguishing trailing visible text from whitespace-only strings.
+// When inStringConcat is true, non-string scalars (`0`, `false`, `null`,
+// `undefined`) stringify to non-whitespace strings (`"0"`, `"false"`, etc.).
+func exprHasNonWhitespaceText(node *ast.Node, depth int, inStringConcat bool) bool {
+	if node == nil || depth > maxStaticEvalDepth {
+		return true
+	}
+	if depth == 0 {
+		node = ast.SkipOuterExpressions(node, skipTransparent)
+	} else {
+		node = ast.SkipOuterExpressions(node, skipTransparent|ast.OEKNonNullAssertions|ast.OEKSatisfies)
+	}
+	switch node.Kind {
+	case ast.KindStringLiteral:
+		return ecmascript.StringTrim(node.AsStringLiteral().Text) != ""
+	case ast.KindNoSubstitutionTemplateLiteral:
+		return ecmascript.StringTrim(rawTemplateLiteralText(node)) != ""
+	case ast.KindTemplateExpression:
+		return ecmascript.StringTrim(staticEvalTemplate(node.AsTemplateExpression()).Str) != ""
+	case ast.KindTaggedTemplateExpression:
+		tt := node.AsTaggedTemplateExpression()
+		if tt == nil || tt.Template == nil {
+			return false
+		}
+		return exprHasNonWhitespaceText(tt.Template, depth+1, inStringConcat)
+	case ast.KindNonNullExpression:
+		// At depth == 0, TSNonNullExpression always appends `!` (non-whitespace).
+		return true
+	case ast.KindCallExpression,
+		ast.KindPropertyAccessExpression,
+		ast.KindElementAccessExpression,
+		ast.KindJsxElement,
+		ast.KindJsxSelfClosingElement,
+		ast.KindJsxFragment:
+		return true
+	case ast.KindConditionalExpression:
+		ce := node.AsConditionalExpression()
+		if jsTruthy_(staticEvalDepth(ce.Condition, depth+1, false)) {
+			return exprHasNonWhitespaceText(ce.WhenTrue, depth+1, inStringConcat)
+		}
+		return exprHasNonWhitespaceText(ce.WhenFalse, depth+1, inStringConcat)
+	case ast.KindBinaryExpression:
+		bin := node.AsBinaryExpression()
+		if bin == nil || bin.OperatorToken == nil {
+			return true
+		}
+		op := bin.OperatorToken.Kind
+		switch op {
+		case ast.KindBarBarToken:
+			left := staticEvalDepth(bin.Left, depth+1, false)
+			if jsTruthy_(left) {
+				return exprHasNonWhitespaceText(bin.Left, depth+1, inStringConcat)
+			}
+			return exprHasNonWhitespaceText(bin.Right, depth+1, inStringConcat)
+		case ast.KindAmpersandAmpersandToken:
+			left := staticEvalDepth(bin.Left, depth+1, false)
+			if !jsTruthy_(left) {
+				return exprHasNonWhitespaceText(bin.Left, depth+1, inStringConcat)
+			}
+			return exprHasNonWhitespaceText(bin.Right, depth+1, inStringConcat)
+		case ast.KindQuestionQuestionToken:
+			left := staticEvalDepth(bin.Left, depth+1, false)
+			if left.Kind == jvNull || left.Kind == jvUndef {
+				return exprHasNonWhitespaceText(bin.Right, depth+1, inStringConcat)
+			}
+			return exprHasNonWhitespaceText(bin.Left, depth+1, inStringConcat)
+		case ast.KindPlusToken:
+			return exprHasNonWhitespaceText(bin.Left, depth+1, true) || exprHasNonWhitespaceText(bin.Right, depth+1, true)
+		}
+		if _, isAssign := assignmentOperatorText(op); isAssign {
+			return true
+		}
+	case ast.KindArrayLiteralExpression:
+		arr := node.AsArrayLiteralExpression()
+		if arr == nil || arr.Elements == nil || len(arr.Elements.Nodes) == 0 {
+			return false
+		}
+		if len(arr.Elements.Nodes) > 1 {
+			// Multi-element array joins with `,` (non-whitespace).
+			return true
+		}
+		el := arr.Elements.Nodes[0]
+		if el == nil || el.Kind == ast.KindOmittedExpression {
+			return false
+		}
+		ev := staticEvalDepth(el, depth+1, false)
+		if ev.Kind == jvNull || ev.Kind == jvUndef {
+			return false
+		}
+		return exprHasNonWhitespaceText(el, depth+1, true)
+	}
+	v := staticEvalDepth(node, depth, false)
+	if v.Kind == jvString {
+		return ecmascript.StringTrim(v.Str) != ""
+	}
+	if v.Kind == jvExprString {
+		return true
+	}
+	if inStringConcat {
+		// Non-string scalars stringify to non-whitespace ("0", "false", "null", "undefined", etc.).
+		return ecmascript.StringTrim(jsScalarToString(v)) != ""
+	}
+	return jsTruthy_(v)
 }
 
 // MayHaveAccessibleLabel mirrors upstream's
@@ -269,9 +390,10 @@ func MayHaveAccessibleLabel(node *ast.Node, depth, maxDepth int, labelAttributes
 
 	switch node.Kind {
 	// JSXText — upstream's `node.type === 'JSXText' && !!tryTrim(node.value)`.
-	// tsgo splits text into two kinds; both carry the raw text on `.Text`.
+	// tsgo splits text into two kinds and preserves raw HTML entities on `.Text`,
+	// so decode entities first (`&nbsp;` → U+00A0, which trims to empty).
 	case ast.KindJsxText, ast.KindJsxTextAllWhiteSpaces:
-		return ecmascript.StringTrim(node.AsJsxText().Text) != ""
+		return ecmascript.StringTrim(jsxtx.DecodeEntities(node.AsJsxText().Text)) != ""
 	// Literal text — upstream's `node.type === 'Literal' && !!tryTrim(node.value)`.
 	// tsgo splits the ESTree `Literal` across several `Kind*Literal` kinds.
 	// Only string-shaped literals can carry a textual label; other literal
@@ -282,10 +404,11 @@ func MayHaveAccessibleLabel(node *ast.Node, depth, maxDepth int, labelAttributes
 	case ast.KindNoSubstitutionTemplateLiteral:
 		return ecmascript.StringTrim(node.AsNoSubstitutionTemplateLiteral().Text) != ""
 	// JSXExpressionContainer — upstream returns true unconditionally, even
-	// for `{undefined}`. We mirror; the only sound static analysis would
-	// require full constant folding which jsx-ast-utils does not perform.
+	// for `{undefined}`. JSXSpreadChild (`{...children}`) shares
+	// KindJsxExpression in tsgo with DotDotDotToken != nil and does NOT match
+	// upstream's JSXExpressionContainer case.
 	case ast.KindJsxExpression:
-		return true
+		return node.AsJsxExpression().DotDotDotToken == nil
 	}
 
 	// Labelling-prop check on the opening element. Upstream's `node.openingElement
@@ -374,9 +497,14 @@ func mayContainChildComponentWalk(node *ast.Node, componentName *minimatch3.Matc
 	for _, child := range reactutil.GetJsxChildren(node) {
 		// JsxExpression — upstream's `child.type === 'JSXExpressionContainer'`
 		// short-circuits to true. Even `{undefined}` counts; static analysis
-		// can't disprove the child renders the target component.
+		// can't disprove the child renders the target component. Exclude
+		// JSXSpreadChild (`{...children}`, DotDotDotToken != nil), which is a
+		// distinct AST type in ESTree and does not match.
 		if child.Kind == ast.KindJsxExpression {
-			return true
+			if child.AsJsxExpression().DotDotDotToken == nil {
+				return true
+			}
+			continue
 		}
 		// JSXElement match. Upstream gates on
 		// `child.type === 'JSXElement' && child.openingElement &&

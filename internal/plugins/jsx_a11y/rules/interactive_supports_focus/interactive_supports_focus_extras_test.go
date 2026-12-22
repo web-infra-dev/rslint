@@ -345,6 +345,8 @@ func TestInteractiveSupportsFocusExtras(t *testing.T) {
 				Tsx:     true,
 				Options: map[string]interface{}{},
 			},
+			// ---- Unary plus on single-element numeric array (`+[1]` → 1).
+			{Code: `<div role="button" onClick={fn} tabIndex={+[1]} />`, Tsx: true},
 		},
 		[]rule_tester.InvalidTestCase{
 			// ---- Plain failure — fixed columns + suggestion output assertion.
@@ -674,6 +676,41 @@ func TestInteractiveSupportsFocusExtras(t *testing.T) {
 					Suggestions: extrasFocusableSuggestionsTwo(`<div tabIndex={0} role="button" onClick={() => void 0} disabled={undefined} />`, `<div tabIndex={-1} role="button" onClick={() => void 0} disabled={undefined} />`),
 				}},
 			},
+			// TS-wrapped undefined and expressions resolving to undefined also
+			// yield `getPropValue(disabledAttr) === undefined` → NOT disabled → report.
+			{
+				Code: `<div role="button" onClick={() => void 0} disabled={undefined as any} />`,
+				Tsx:  true,
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId:   "focusable",
+					Message:     extrasFocusableMessage("button"),
+					Line:        1,
+					Column:      1,
+					Suggestions: extrasFocusableSuggestionsTwo(`<div tabIndex={0} role="button" onClick={() => void 0} disabled={undefined as any} />`, `<div tabIndex={-1} role="button" onClick={() => void 0} disabled={undefined as any} />`),
+				}},
+			},
+			{
+				Code: `<div role="button" onClick={() => void 0} disabled={void 0} />`,
+				Tsx:  true,
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId:   "focusable",
+					Message:     extrasFocusableMessage("button"),
+					Line:        1,
+					Column:      1,
+					Suggestions: extrasFocusableSuggestionsTwo(`<div tabIndex={0} role="button" onClick={() => void 0} disabled={void 0} />`, `<div tabIndex={-1} role="button" onClick={() => void 0} disabled={void 0} />`),
+				}},
+			},
+			{
+				Code: `<div role="button" onClick={() => void 0} disabled={false || undefined} />`,
+				Tsx:  true,
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId:   "focusable",
+					Message:     extrasFocusableMessage("button"),
+					Line:        1,
+					Column:      1,
+					Suggestions: extrasFocusableSuggestionsTwo(`<div tabIndex={0} role="button" onClick={() => void 0} disabled={false || undefined} />`, `<div tabIndex={-1} role="button" onClick={() => void 0} disabled={false || undefined} />`),
+				}},
+			},
 			// ---- Template literal with non-Identifier non-Expression
 			//      substitution: `` `button${1}` ``. upstream
 			//      `extractValueFromTemplateLiteral` emits `""` for the
@@ -791,7 +828,19 @@ func TestInteractiveSupportsFocusExtras(t *testing.T) {
 					},
 				},
 			},
+			// ---- Nested `satisfies` inside relational expression unwraps to 2
+			//      (`2 < 1` → false, NOT hidden) matching jsx-ast-utils recursive extract.
+			{
+				Code: `<div role="button" onClick={fn} aria-hidden={(2 satisfies number) < 1} />`,
+				Tsx:  true,
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId:   "focusable",
+					Message:     extrasFocusableMessage("button"),
+					Line:        1,
+					Column:      1,
+					Suggestions: extrasFocusableSuggestionsTwo(`<div tabIndex={0} role="button" onClick={fn} aria-hidden={(2 satisfies number) < 1} />`, `<div tabIndex={-1} role="button" onClick={fn} aria-hidden={(2 satisfies number) < 1} />`),
+				}},
+			},
 		},
 	)
 }
-
