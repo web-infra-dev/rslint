@@ -498,3 +498,60 @@ func TestExportIgnoresContentMapperFailureStubs(t *testing.T) {
 		},
 	})
 }
+
+func TestExportUMDDottedNamespaceAndDynamicImport(t *testing.T) {
+	const dir = "/export-umd-dotted-and-dynamic"
+	root := embedfs.Root{
+		Dir: dir,
+		FS: hostfs.NewOverlayVFS(osvfs.FS(), map[string]string{
+			tspath.ResolvePath(dir, "tsconfig.json"):         `{"compilerOptions":{"allowJs":true,"noLib":true,"module":"commonjs","esModuleInterop":false},"include":["**/*"]}`,
+			tspath.ResolvePath(dir, "tsconfig.interop.json"): `{"compilerOptions":{"allowJs":true,"noLib":true,"module":"commonjs","esModuleInterop":true},"include":["**/*"]}`,
+			tspath.ResolvePath(dir, "umd-dotted.d.ts"):       "declare namespace Lib { namespace Foo.Bar { const x: number; } }\nexport as namespace Lib;\nexport default Lib;\n",
+			tspath.ResolvePath(dir, "umd-simple.d.ts"):       "declare namespace Lib { namespace Foo { const x: number; } }\nexport as namespace Lib;\nexport default Lib;\n",
+			tspath.ResolvePath(dir, "umd-empty.d.ts"):        "declare namespace Lib {}\nexport as namespace Lib;\nexport default Lib;\n",
+			tspath.ResolvePath(dir, "leaf.mjs"):              "export const x = 1;\n",
+			tspath.ResolvePath(dir, "loader.mjs"):            "void import('./leaf.mjs');\n",
+			tspath.ResolvePath(dir, "index.ts"):              "export {};\n",
+		}),
+	}
+	allExt := map[string]any{"import/extensions": []any{".ts", ".js", ".cjs", ".mjs"}}
+	rule_tester.RunRuleTester(root, "tsconfig.interop.json", t, &export.ExportRule,
+		[]rule_tester.ValidTestCase{
+			{FileName: "index.ts", Code: `export * from './umd-dotted';`},
+			{FileName: "index.ts", Code: `export * from './umd-simple';`},
+			// Dotted namespace member must not be exposed as a conflicting name 'Foo'.
+			{FileName: "index.ts", Code: `export const Foo = 1; export * from './umd-dotted';`},
+		},
+		[]rule_tester.InvalidTestCase{
+			{
+				FileName: "index.ts",
+				Code:     `export * from './umd-empty';`,
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "noNamed",
+					Message:   "No named exports found in module './umd-empty'.",
+					Line:      1, Column: 15, EndLine: 1, EndColumn: 28,
+				}},
+			},
+			{
+				FileName: "index.ts",
+				TSConfig: "tsconfig.json",
+				Code:     `export * from './umd-dotted';`,
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "noNamed",
+					Message:   "No named exports found in module './umd-dotted'.",
+					Line:      1, Column: 15, EndLine: 1, EndColumn: 29,
+				}},
+			},
+			{
+				FileName: "index.ts",
+				Code:     `export * from './loader.mjs';`,
+				Settings: allExt,
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "noNamed",
+					Message:   "No named exports found in module './loader.mjs'.",
+					Line:      1, Column: 15, EndLine: 1, EndColumn: 29,
+				}},
+			},
+		},
+	)
+}

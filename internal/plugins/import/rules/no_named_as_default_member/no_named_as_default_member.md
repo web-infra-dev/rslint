@@ -70,11 +70,6 @@ This rule has no options. It does not provide automatic fixes or suggestions.
   named exports from `fruit.ts` are checked without an `import/parsers` setting.
   An explicit `import/extensions` list still restricts which files are checked;
   extensions listed under `import/parsers` are also allowed.
-- **TypeScript's default interop settings apply.** With `module: 'nodenext'`,
-  rslint can warn about `obj.foo` when a library exposes `foo` through an
-  `export as namespace` declaration. Upstream only checks those members when
-  `esModuleInterop: true` is set explicitly. Set `esModuleInterop: false` to
-  disable this behavior in both tools.
 
 ## Original Documentation
 

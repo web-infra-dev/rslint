@@ -22,7 +22,6 @@ import (
 // module resolution and target-file validation.
 type ExportLookup struct {
 	builder     exportBuilder
-	settings    map[string]interface{}
 	link        exportLink
 	rootLocal   *localExports
 	skipExports bool
@@ -51,21 +50,19 @@ func (index *ModuleIndex) ResolveExportLookup(ctx rule.RuleContext, source modul
 		return ExportLookup{link: link}
 	}
 	file := link.Target
-	// File extensions and moduleDetection can make tsgo mark a CommonJS file
-	// as external. Upstream requires an authored import/export declaration;
-	// neither a forced SourceFile marker nor import.meta establishes that.
-	if file.ExternalModuleIndicator == nil || !ast.IsExternalModuleIndicator(file.ExternalModuleIndicator) {
+	// Dynamic import() alone builds an ExportMap with an ambiguous parse goal;
+	// upstream import/named skips ambiguous modules instead of reporting missing names.
+	if !hasAuthoredExternalModule(file) {
 		return ExportLookup{link: link, skipExports: true}
 	}
 	// As with other import rules, dependency parser errors are not translated
 	// into ESLint parser messages. Do not diagnose exports from a partial AST.
-	if !exportExtensionAllowed(ctx.Settings, file.FileName().AsString()) || len(sourceProgram.SyntacticDiagnostics(context.Background(), file)) != 0 {
+	if len(sourceProgram.SyntacticDiagnostics(context.Background(), file)) != 0 {
 		return ExportLookup{link: link, skipExports: true}
 	}
 	return ExportLookup{
-		builder:  exportBuilder{index: index, sourceProgram: sourceProgram},
-		settings: ctx.Settings,
-		link:     link,
+		builder: exportBuilder{index: index, sourceProgram: sourceProgram},
+		link:    link,
 	}
 }
 
@@ -88,7 +85,7 @@ func (lookup *ExportLookup) Find(name string) (bool, []string) {
 		lookup.rootLocal = lookup.builder.index.localExportsOf(lookup.builder.program(), lookup.link.Target)
 	}
 	clear(lookup.builder.seen)
-	return lookup.builder.findExportInResolvedFile(lookup.link, lookup.rootLocal, name, lookup.settings)
+	return lookup.builder.findExportInResolvedFile(lookup.link, lookup.rootLocal, name)
 }
 
 // FindExport follows a name through explicit and star re-exports. The path
@@ -103,26 +100,23 @@ func FindExport(ctx rule.RuleContext, source modules.Source, name string) (bool,
 	return lookup.Find(name)
 }
 
-func (builder *exportBuilder) findExport(link exportLink, name string, settings map[string]interface{}) (bool, []string) {
+func (builder *exportBuilder) findExport(link exportLink, name string) (bool, []string) {
 	if link.View == moduleViewDefaultOnly {
 		return name == defaultExportName, []string{link.Path}
 	}
 	file := link.Target
-	// File extensions and moduleDetection can make tsgo mark a CommonJS file
-	// as external. Upstream requires an authored import/export declaration;
-	// neither a forced SourceFile marker nor import.meta establishes that.
-	if file.ExternalModuleIndicator == nil || !ast.IsExternalModuleIndicator(file.ExternalModuleIndicator) {
+	if !hasAuthoredExternalModule(file) {
 		return true, nil
 	}
 	// As with other import rules, dependency parser errors are not translated
 	// into ESLint parser messages. Do not diagnose exports from a partial AST.
-	if !exportExtensionAllowed(settings, file.FileName().AsString()) || len(builder.program().SyntacticDiagnostics(context.Background(), file)) != 0 {
+	if len(builder.program().SyntacticDiagnostics(context.Background(), file)) != 0 {
 		return true, nil
 	}
-	return builder.findExportInResolvedFile(link, nil, name, settings)
+	return builder.findExportInResolvedFile(link, nil, name)
 }
 
-func (builder *exportBuilder) findExportInResolvedFile(link exportLink, local *localExports, name string, settings map[string]interface{}) (bool, []string) {
+func (builder *exportBuilder) findExportInResolvedFile(link exportLink, local *localExports, name string) (bool, []string) {
 	path := []string{link.Path}
 	if name == defaultExportName && link.NodeDefault {
 		return true, path
@@ -186,7 +180,7 @@ func (builder *exportBuilder) findExportInResolvedFile(link exportLink, local *l
 			return false, path
 		}
 		markSeen()
-		found, dependencyPath := builder.findExport(reexport.Link, importedName, settings)
+		found, dependencyPath := builder.findExport(reexport.Link, importedName)
 		return found, append(path, dependencyPath...)
 	}
 	if name != defaultExportName {
@@ -198,7 +192,7 @@ func (builder *exportBuilder) findExportInResolvedFile(link exportLink, local *l
 				return true, path
 			}
 			markSeen()
-			if found, dependencyPath := builder.findExport(step.Link, name, settings); found {
+			if found, dependencyPath := builder.findExport(step.Link, name); found {
 				return true, append(path, dependencyPath...)
 			}
 		}
@@ -218,7 +212,8 @@ func HasDefaultExport(ctx rule.RuleContext, source modules.Source) (bool, bool) 
 	}
 	builder := newExportBuilder(IndexFor(ctx), program.FromContext(&ctx))
 	builder.defaultImport = true
-	return hasExport(ctx.SourceFile, source, defaultExportName, builder)
+	found, state := hasExport(ctx.SourceFile, source, defaultExportName, builder)
+	return found, state == exportLookupInspected
 }
 
 // HasExport resolves moduleSpecifier from ctx.SourceFile and reports whether
@@ -229,7 +224,8 @@ func HasExport(ctx rule.RuleContext, source modules.Source, exportName string) (
 	if !program.FromContext(&ctx).IsValid() || ctx.SourceFile == nil || source.Specifier() == nil || !ast.IsStringLiteralLike(source.Specifier()) {
 		return false, false
 	}
-	return hasExport(ctx.SourceFile, source, exportName, newExportBuilder(IndexFor(ctx), program.FromContext(&ctx)))
+	found, state := hasExport(ctx.SourceFile, source, exportName, newExportBuilder(IndexFor(ctx), program.FromContext(&ctx)))
+	return found, state == exportLookupInspected
 }
 
 // exportKey identifies one (file, name) lookup, so a re-export chain that
@@ -240,21 +236,36 @@ type exportKey struct {
 	name string
 }
 
-func hasExport(origin *ast.SourceFile, source modules.Source, exportName string, builder *exportBuilder) (bool, bool) {
+type exportLookupState uint8
+
+const (
+	exportLookupUnavailable exportLookupState = iota
+	exportLookupNoExportMap
+	exportLookupInspected
+)
+
+func hasExport(origin *ast.SourceFile, source modules.Source, exportName string, builder *exportBuilder) (bool, exportLookupState) {
 	link := resolveExportLinkForLookup(builder.program(), origin, builder.index.settings, source)
 	if !link.Resolved {
-		return false, false
+		return false, exportLookupUnavailable
 	}
 	if link.View == moduleViewDefaultOnly {
-		return exportName == defaultExportName, true
+		return exportName == defaultExportName, exportLookupInspected
+	}
+	if fileName := linkFileName(link); fileName != "" && !builder.index.settings.isExportExtensionAllowed(fileName) {
+		return false, exportLookupNoExportMap
 	}
 	if link.Target == nil {
-		return false, false
+		return false, exportLookupUnavailable
 	}
 	if exportName == defaultExportName && link.NodeDefault && !builder.defaultImport {
-		return true, true
+		return true, exportLookupInspected
 	}
-	return sourceFileHasExport(link.Target, exportName, builder)
+	found, ok := sourceFileHasExport(link.Target, exportName, builder)
+	if !ok {
+		return false, exportLookupNoExportMap
+	}
+	return found, exportLookupInspected
 }
 
 var resolveModuleObserver atomic.Pointer[func(*program.Program, *ast.SourceFile, modules.Source)]
@@ -302,14 +313,8 @@ func sourceFileHasExport(sourceFile *ast.SourceFile, exportName string, builder 
 	// Upstream builds export maps for authored module declarations or runtime
 	// dynamic imports. A compiler-forced module marker or import.meta alone
 	// does not make CommonJS exports statically visible.
-	indicator := sourceFile.ExternalModuleIndicator
-	if indicator == nil || !ast.IsExternalModuleIndicator(indicator) {
-		// The parser flag also covers import types and can survive incremental
-		// edits, so confirm that a runtime import remains in the syntax tree.
-		if sourceFile.AsNode().Flags&ast.NodeFlagsPossiblyContainsDynamicImport == 0 ||
-			sourceFile.SubtreeFacts()&ast.SubtreeContainsDynamicImport == 0 {
-			return false, false
-		}
+	if !hasExportMapModuleSyntax(sourceFile) {
+		return false, false
 	}
 	if !builder.defaultImport && exportName == defaultExportName && sourceFile.IsDeclarationFile && builder.index.localExportsOf(builder.program(), sourceFile).ImplicitDefault {
 		return true, true
@@ -331,6 +336,11 @@ func sourceFileHasExport(sourceFile *ast.SourceFile, exportName string, builder 
 		return false, true
 	}
 
+	// Prioritize local exports over explicit re-exports, and explicit
+	// re-exports over star re-exports, independently of statement order.
+	var reexportModule *ast.Node
+	var reexportSourceName *ast.Node
+	hasStar := false
 	for _, stmt := range statements.Nodes {
 		if stmt == nil {
 			continue
@@ -342,14 +352,89 @@ func sourceFileHasExport(sourceFile *ast.SourceFile, exportName string, builder 
 
 		switch stmt.Kind {
 		case ast.KindExportAssignment:
-			syntheticDefault := compilerOptionsAllowSyntheticDefaultImports(builder.program())
-			if exportName == defaultExportName && exportAssignmentHasDefaultWithSyntheticDefault(sourceFile, stmt.AsExportAssignment(), syntheticDefault) {
+			assignment := stmt.AsExportAssignment()
+			if exportName == defaultExportName &&
+				exportAssignmentHasDefaultWithSyntheticDefault(sourceFile, assignment, compilerOptionsAllowSyntheticDefaultImports(builder.program())) {
+				return true, true
+			}
+			if assignment.IsExportEquals && namespaceAssignmentHasName(sourceFile, assignment.Expression, exportName) {
+				return true, true
+			}
+		case ast.KindNamespaceExportDeclaration:
+			if explicitESModuleInterop(builder.program()) && namespaceAssignmentHasName(sourceFile, stmt.Name(), exportName) {
 				return true, true
 			}
 		case ast.KindExportDeclaration:
-			found, done := exportDeclarationHasName(sourceFile, stmt.AsExportDeclaration(), exportName, builder)
-			if done {
-				return found, true
+			exportDecl := stmt.AsExportDeclaration()
+			if exportDecl == nil {
+				continue
+			}
+			if exportDecl.ExportClause == nil {
+				if exportDecl.ModuleSpecifier != nil {
+					hasStar = true
+				}
+				continue
+			}
+			switch exportDecl.ExportClause.Kind {
+			case ast.KindNamedExports:
+				namedExports := exportDecl.ExportClause.AsNamedExports()
+				if namedExports.Elements == nil {
+					continue
+				}
+				for _, spec := range namedExports.Elements.Nodes {
+					if spec == nil || spec.Kind != ast.KindExportSpecifier {
+						continue
+					}
+					exportSpec := spec.AsExportSpecifier()
+					if !moduleExportNameMatches(exportSpec.Name(), exportName) {
+						continue
+					}
+					if exportDecl.ModuleSpecifier == nil {
+						return true, true
+					}
+					sourceName := exportSpec.PropertyName
+					if sourceName == nil {
+						sourceName = exportSpec.Name()
+					}
+					reexportModule = exportDecl.ModuleSpecifier
+					reexportSourceName = sourceName
+				}
+			case ast.KindNamespaceExport:
+				namespaceExport := exportDecl.ExportClause.AsNamespaceExport()
+				if moduleExportNameMatches(namespaceExport.Name(), exportName) {
+					return true, true
+				}
+			}
+		}
+	}
+
+	if reexportModule != nil {
+		localName, ok := moduleExportName(reexportSourceName)
+		if !ok {
+			return false, true
+		}
+		hasName, state := hasExport(sourceFile, modules.SourceFromSpecifier(reexportModule), localName, builder)
+		if state != exportLookupInspected {
+			return true, true
+		}
+		return hasName, true
+	}
+
+	if hasStar && exportName != defaultExportName {
+		for _, stmt := range statements.Nodes {
+			if stmt == nil || stmt.Kind != ast.KindExportDeclaration {
+				continue
+			}
+			exportDecl := stmt.AsExportDeclaration()
+			if exportDecl == nil || exportDecl.ExportClause != nil || exportDecl.ModuleSpecifier == nil {
+				continue
+			}
+			found, state := hasExport(sourceFile, modules.SourceFromSpecifier(exportDecl.ModuleSpecifier), exportName, builder)
+			if state == exportLookupNoExportMap {
+				continue
+			}
+			if state == exportLookupUnavailable || found {
+				return true, true
 			}
 		}
 	}
@@ -454,6 +539,10 @@ func compilerOptionsAllowSyntheticDefaultImports(sourceProgram *program.Program)
 	return compilerOptionsESModuleInterop(sourceProgram) || options.Module == core.ModuleKindSystem || resolution == core.ModuleResolutionKindBundler
 }
 
+func isNodeModuleKind(moduleKind core.ModuleKind) bool {
+	return core.ModuleKindNode16 <= moduleKind && moduleKind <= core.ModuleKindNodeNext
+}
+
 // The tsgo shim exposes CompilerOptions fields but not GetESModuleInterop.
 //
 //nolint:staticcheck // esModuleInterop still needs to be inspected for import/export compatibility.
@@ -465,12 +554,7 @@ func compilerOptionsESModuleInterop(sourceProgram *program.Program) bool {
 	if options.ESModuleInterop != core.TSUnknown {
 		return options.ESModuleInterop == core.TSTrue
 	}
-	switch options.Module {
-	case core.ModuleKindNode16, core.ModuleKindNodeNext, core.ModuleKindPreserve:
-		return true
-	default:
-		return false
-	}
+	return isNodeModuleKind(options.Module) || options.Module == core.ModuleKindPreserve
 }
 
 type exportAssignmentLocalDeclarationKind int
@@ -498,7 +582,10 @@ func sourceFileExportAssignmentLocalDeclarationKind(sourceFile *ast.SourceFile, 
 				return exportAssignmentLocalDeclarationOther, true
 			}
 		case ast.KindFunctionDeclaration:
-			if ast.HasSyntacticModifier(stmt, ast.ModifierFlagsAmbient) && declarationHasName(stmt, name) {
+			// Upstream only includes TSDeclareFunction (bodyless declarations
+			// such as ambient declarations and overload signatures), not
+			// runtime function implementations.
+			if stmt.Body() == nil && declarationHasName(stmt, name) {
 				return exportAssignmentLocalDeclarationOther, true
 			}
 		case ast.KindClassDeclaration,
@@ -545,67 +632,6 @@ func variableStatementDeclaresName(stmt *ast.Node, name string) bool {
 		}
 	}
 	return false
-}
-
-func exportDeclarationHasName(sourceFile *ast.SourceFile, exportDecl *ast.ExportDeclaration, exportName string, builder *exportBuilder) (bool, bool) {
-	if exportDecl == nil {
-		return false, false
-	}
-
-	if exportDecl.ExportClause == nil {
-		if exportDecl.ModuleSpecifier == nil || exportName == defaultExportName {
-			return false, false
-		}
-		found, ok := hasExport(sourceFile, modules.SourceFromSpecifier(exportDecl.ModuleSpecifier), exportName, builder)
-		if !ok {
-			return true, true
-		}
-		return found, found
-	}
-
-	switch exportDecl.ExportClause.Kind {
-	case ast.KindNamedExports:
-		namedExports := exportDecl.ExportClause.AsNamedExports()
-		if namedExports.Elements == nil {
-			return false, false
-		}
-		for _, spec := range namedExports.Elements.Nodes {
-			if spec == nil || spec.Kind != ast.KindExportSpecifier {
-				continue
-			}
-
-			exportSpec := spec.AsExportSpecifier()
-			if !moduleExportNameMatches(exportSpec.Name(), exportName) {
-				continue
-			}
-
-			if exportDecl.ModuleSpecifier == nil {
-				return true, true
-			}
-
-			sourceName := exportSpec.PropertyName
-			if sourceName == nil {
-				sourceName = exportSpec.Name()
-			}
-
-			localName, ok := moduleExportName(sourceName)
-			if !ok {
-				return false, true
-			}
-
-			hasName, ok := hasExport(sourceFile, modules.SourceFromSpecifier(exportDecl.ModuleSpecifier), localName, builder)
-			if !ok {
-				return true, true
-			}
-			return hasName, hasName
-		}
-	case ast.KindNamespaceExport:
-		namespaceExport := exportDecl.ExportClause.AsNamespaceExport()
-		matched := moduleExportNameMatches(namespaceExport.Name(), exportName)
-		return matched, matched
-	}
-
-	return false, false
 }
 
 func moduleExportNameMatches(node *ast.Node, exportName string) bool {

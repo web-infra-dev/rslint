@@ -165,6 +165,8 @@ var importUtilsSingleFileFuncs = map[string]struct{}{
 	"NewImportResolver":           {},
 	"NewPathGroupMatcher":         {},
 	"NodeVersion":                 {},
+	"PlatformRelativePath":        {},
+	"RelativePathFromDirectory":   {},
 	"ResolveTypeScript":           {},
 	"ResolveTypeScriptWithFS":     {},
 	"SettingsFor":                 {},

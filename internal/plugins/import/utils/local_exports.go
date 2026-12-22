@@ -52,7 +52,7 @@ func HasCommonJSNamespaceDefault(ctx rule.RuleContext, source modules.Source) bo
 		if link.Target.IsDeclarationFile {
 			return isCommonJSDeclaration(program.FromContext(&ctx), link.Target)
 		}
-		if link.Target.ExternalModuleIndicator == nil || !ast.IsExternalModuleIndicator(link.Target.ExternalModuleIndicator) {
+		if !hasAuthoredExternalModule(link.Target) {
 			return true
 		}
 	}
@@ -76,7 +76,7 @@ func GetLocalExportNames(ctx rule.RuleContext, source modules.Source) []string {
 	if link.View == moduleViewDefaultOnly {
 		return []string{defaultExportName}
 	}
-	if link.Target == nil || !exportExtensionAllowed(ctx.Settings, link.Target.FileName().AsString()) {
+	if link.Target == nil {
 		return nil
 	}
 	if len(program.FromContext(&ctx).SyntacticDiagnostics(context.Background(), link.Target)) != 0 {
@@ -120,7 +120,11 @@ type localExports struct {
 	// default to ordinary ES module exports.
 	// It is not an authored name for enumeration or namespace-member checks.
 	ImplicitDefault bool
-	DefaultDoc      *exportDocSource
+	// HasUnnamedExport records a dotted or non-identifier inner namespace in an
+	// `export =` / `export as namespace` block. Upstream stores it under key
+	// `undefined`, which keeps ExportMap.Size non-zero without matching names.
+	HasUnnamedExport bool
+	DefaultDoc       *exportDocSource
 
 	sourceFile      *ast.SourceFile
 	importDecls     []*ast.ImportDeclaration
@@ -164,6 +168,12 @@ type exportLink struct {
 	Target   *ast.SourceFile
 	Path     string
 	Resolved bool
+	// NoExportMap is true when the module resolved to a target that
+	// intentionally has no ES export map (either excluded by
+	// `import/extensions`/`import/parsers` or a non-module/CommonJS file).
+	// Unlike a failed resolution, star exports to such targets are skipped by
+	// ExportMap membership and Size checks rather than opening the map.
+	NoExportMap bool
 	// UnavailableContentMapper is true when the module resolved to a content
 	// mapper failure stub (unable to run without --runExternalCode).
 	UnavailableContentMapper bool
@@ -231,8 +241,8 @@ func collectLocalExports(sourceProgram *program.Program, sourceFile *ast.SourceF
 				continue
 			}
 		case ast.KindNamespaceExportDeclaration:
-			// A UMD global alias exposes namespace members only with interop.
-			if compilerOptionsESModuleInterop(sourceProgram) {
+			// A UMD global alias exposes namespace members only with explicit interop.
+			if explicitESModuleInterop(sourceProgram) {
 				first := len(local.Steps)
 				local.appendNamespaceAssignment(sourceFile, stmt.Name())
 				local.captureTypeScriptExportDocs(sourceFile, stmt, first)
@@ -293,35 +303,93 @@ func isCommonJSDeclaration(sourceProgram *program.Program, sourceFile *ast.Sourc
 // members without an export modifier. Synthetic defaults are tracked separately
 // from these authored names.
 func (local *localExports) appendNamespaceAssignment(sourceFile *ast.SourceFile, expression *ast.Node) {
+	var names []string
+	forEachNamespaceAssignmentMember(sourceFile, expression, func(member *ast.Node) bool {
+		if memberNames := namespaceAssignmentMemberNames(member); len(memberNames) > 0 {
+			names = append(names, memberNames...)
+			return true
+		}
+		if member.Kind == ast.KindModuleDeclaration && !isSimpleNamespaceDeclaration(member) {
+			local.HasUnnamedExport = true
+		}
+		return true
+	})
+	if len(names) > 0 {
+		local.Steps = append(local.Steps, exportStep{Kind: exportStepNames, Names: names})
+	}
+}
+
+func namespaceAssignmentHasName(sourceFile *ast.SourceFile, expression *ast.Node, exportName string) bool {
+	found := false
+	forEachNamespaceAssignmentMember(sourceFile, expression, func(member *ast.Node) bool {
+		if slices.Contains(namespaceAssignmentMemberNames(member), exportName) {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+func forEachNamespaceAssignmentMember(sourceFile *ast.SourceFile, expression *ast.Node, visit func(*ast.Node) bool) {
+	if sourceFile == nil || sourceFile.Statements == nil {
+		return
+	}
 	name := referencedIdentifierText(expression)
 	if name == "" {
 		return
 	}
 	for _, statement := range sourceFile.Statements.Nodes {
-		if statement.Kind != ast.KindModuleDeclaration || statement.Name().Text() != name ||
+		if statement == nil || statement.Kind != ast.KindModuleDeclaration || statement.Name() == nil ||
+			statement.Name().Kind != ast.KindIdentifier || statement.Name().Text() != name ||
 			ast.HasSyntacticModifier(statement, ast.ModifierFlagsExport) {
 			continue
 		}
 		body := statement.AsModuleDeclaration().Body
 		// Modern TS-ESTree represents a dotted namespace with a qualified
 		// identifier, which upstream does not match to `export = identifier`.
-		if body == nil || body.Kind != ast.KindModuleBlock {
+		if body == nil || body.Kind != ast.KindModuleBlock || body.AsModuleBlock().Statements == nil {
 			continue
 		}
-		var names []string
 		for _, member := range body.AsModuleBlock().Statements.Nodes {
-			// Namespace assignments also expose import aliases; ordinary
-			// top-level import aliases are not collected by the upstream map.
-			if member.Kind == ast.KindImportEqualsDeclaration {
-				names = append(names, member.Name().Text())
-				continue
+			if member != nil && !visit(member) {
+				return
 			}
-			names = append(names, exportedDeclarationNames(member)...)
-		}
-		if len(names) > 0 {
-			local.Steps = append(local.Steps, exportStep{Kind: exportStepNames, Names: names})
 		}
 	}
+}
+
+func namespaceAssignmentMemberNames(member *ast.Node) []string {
+	if member == nil {
+		return nil
+	}
+	// Namespace assignments also expose import aliases; ordinary
+	// top-level import aliases are not collected by the upstream map.
+	if member.Kind == ast.KindImportEqualsDeclaration {
+		if name := member.Name(); name != nil {
+			return []string{name.Text()}
+		}
+		return nil
+	}
+	// Modern TS-ESTree represents a dotted namespace with a qualified
+	// identifier (and string modules with a literal), which have no simple
+	// `.name` in upstream's exportMap visitor.
+	if member.Kind == ast.KindModuleDeclaration && !isSimpleNamespaceDeclaration(member) {
+		return nil
+	}
+	return exportedDeclarationNames(member)
+}
+
+func isSimpleNamespaceDeclaration(stmt *ast.Node) bool {
+	if stmt == nil || stmt.Kind != ast.KindModuleDeclaration {
+		return false
+	}
+	name := stmt.Name()
+	if name == nil || name.Kind != ast.KindIdentifier {
+		return false
+	}
+	body := stmt.AsModuleDeclaration().Body
+	return body == nil || body.Kind != ast.KindModuleDeclaration
 }
 
 func (local *localExports) appendExportDeclaration(exportDecl *ast.ExportDeclaration) {
@@ -622,6 +690,38 @@ func importBinding(sourceProgram *program.Program, sourceFile *ast.SourceFile, s
 	}
 }
 
+func linkFileName(link exportLink) string {
+	if link.Target != nil {
+		return link.Target.FileName().AsString()
+	}
+	return link.Path
+}
+
+// hasAuthoredExternalModule reports whether file contains an authored import or
+// export declaration or export assignment. File extensions (.cjs/.mjs),
+// moduleDetection: "force", JSX automatic runtime, and import.meta alone can
+// cause tsgo to set ExternalModuleIndicator without an authored module
+// declaration, which must not turn a CommonJS or script file into an empty
+// ExportMap.
+func hasAuthoredExternalModule(file *ast.SourceFile) bool {
+	return file != nil && file.ExternalModuleIndicator != nil && ast.IsExternalModuleIndicator(file.ExternalModuleIndicator)
+}
+
+// hasRuntimeDynamicImport reports whether file contains a runtime `import(...)`
+// call expression rather than only a type-level `import(...)` type query.
+func hasRuntimeDynamicImport(file *ast.SourceFile) bool {
+	return file != nil &&
+		file.AsNode().Flags&ast.NodeFlagsPossiblyContainsDynamicImport != 0 &&
+		file.SubtreeFacts()&ast.SubtreeContainsDynamicImport != 0
+}
+
+// hasExportMapModuleSyntax reports whether upstream builds an ExportMap for
+// file: either an authored static import/export (or export assignment) or a
+// runtime dynamic import().
+func hasExportMapModuleSyntax(file *ast.SourceFile) bool {
+	return hasAuthoredExternalModule(file) || hasRuntimeDynamicImport(file)
+}
+
 // resolveExportLink answers what getExportMap would answer for one specifier,
 // without building the target's map.
 func resolveExportLink(sourceProgram *program.Program, sourceFile *ast.SourceFile, settings *ModuleSettings, source modules.Source) exportLink {
@@ -632,15 +732,23 @@ func resolveExportLink(sourceProgram *program.Program, sourceFile *ast.SourceFil
 	if !link.Resolved {
 		return link
 	}
-	if link.View == moduleViewAuthored && (link.Target == nil || !ast.IsExternalModule(link.Target)) {
-		return exportLink{}
+	if link.View == moduleViewAuthored {
+		if fileName := linkFileName(link); fileName != "" && !settings.isExportExtensionAllowed(fileName) {
+			return exportLink{NoExportMap: true}
+		}
+		if link.Target == nil {
+			return exportLink{}
+		}
+		if !hasExportMapModuleSyntax(link.Target) {
+			return exportLink{NoExportMap: true}
+		}
 	}
 	return link
 }
 
 func hasNodeDefault(sourceProgram *program.Program, origin *ast.SourceFile, source modules.Source, target *ast.SourceFile) bool {
 	options := sourceProgram.Options()
-	if options == nil || options.GetEmitModuleKind() < core.ModuleKindNode16 || options.GetEmitModuleKind() > core.ModuleKindNodeNext {
+	if options == nil || !isNodeModuleKind(options.GetEmitModuleKind()) {
 		return false
 	}
 	// require() reads the CommonJS object itself, not Node's ES namespace.

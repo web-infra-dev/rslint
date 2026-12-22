@@ -295,3 +295,146 @@ func TestNamespaceIgnoresContentMapperFailureStubs(t *testing.T) {
 		{FileName: "index.ts", Code: `import * as b from './barrel'; console.log(b.title);`},
 	}, nil)
 }
+
+func TestNamespaceImportExtensionsAndStarShadowing(t *testing.T) {
+	const dir = "/namespace-extensions-and-star-shadowing"
+	root := embedfs.Root{
+		Dir: dir,
+		FS: hostfs.NewOverlayVFS(osvfs.FS(), map[string]string{
+			tspath.ResolvePath(dir, "tsconfig.json"):               `{"compilerOptions":{"allowJs":true,"noLib":true,"module":"esnext","moduleResolution":"bundler"},"include":["**/*"]}`,
+			tspath.ResolvePath(dir, "leaf-a.ts"):                   `export const onlyA = 1;`,
+			tspath.ResolvePath(dir, "leaf-b.ts"):                   `export const onlyB = 1;`,
+			tspath.ResolvePath(dir, "dep.ts"):                      `import * as nsA from "./leaf-a"; export { nsA as sub };`,
+			tspath.ResolvePath(dir, "barrel-value.ts"):             `export const sub = { anything: 1 }; export * from "./dep";`,
+			tspath.ResolvePath(dir, "barrel-ns.ts"):                `import * as nsB from "./leaf-b"; export { nsB as sub }; export * from "./dep";`,
+			tspath.ResolvePath(dir, "barrel-excluded-star.ts"):     "export const own = 1;\nexport * from \"./leaf.js\";",
+			tspath.ResolvePath(dir, "barrel-cjs-excluded-star.ts"): "export const own = 1;\nexport * from \"./cjs-leaf.js\";",
+			tspath.ResolvePath(dir, "cjs-leaf.js"):                 `module.exports = { real: 1 };`,
+			tspath.ResolvePath(dir, "legacy.cjs"):                  `exports.real = 1;`,
+			tspath.ResolvePath(dir, "barrel-legacy-cjs.mjs"):       "export const own = 1;\nexport * from \"./legacy.cjs\";",
+			tspath.ResolvePath(dir, "loader.mjs"):                  `void import("./leaf-a");`,
+			tspath.ResolvePath(dir, "empty.js"):                    `export {};`,
+			tspath.ResolvePath(dir, "leaf.js"):                     `export const present = 1;`,
+			tspath.ResolvePath(dir, "ns-dotted-only.ts"):           `namespace NS { export namespace Foo.Bar { export const x = 1; } } export = NS;`,
+			tspath.ResolvePath(dir, "ns-dotted-only-decl.d.ts"):    `declare namespace NS { export namespace Foo.Bar { const x: number; } } export = NS;`,
+			tspath.ResolvePath(dir, "barrel-dotted-only.ts"):       `export * from "./ns-dotted-only";`,
+			tspath.ResolvePath(dir, "index.ts"):                    `export {};`,
+		}),
+	}
+	rule_tester.RunRuleTester(root, "tsconfig.json", t, &namespace.NamespaceRule,
+		[]rule_tester.ValidTestCase{
+			// Bug 4: import/extensions skips disallowed extensions.
+			{FileName: "index.ts", Code: `import * as empty from "./empty.js";`, Settings: map[string]any{"import/extensions": []any{".ts"}}},
+			{FileName: "index.ts", Code: `import * as leaf from "./leaf.js"; console.log(leaf.missing);`, Settings: map[string]any{"import/extensions": []any{".ts"}}},
+			{FileName: "index.ts", Code: `import * as ns from "./barrel-excluded-star"; console.log(ns.own);`, Settings: map[string]any{"import/extensions": []any{".ts"}}},
+			{FileName: "index.ts", Code: `import * as ns from "./barrel-cjs-excluded-star"; console.log(ns.own);`, Settings: map[string]any{"import/extensions": []any{".ts"}}},
+			{FileName: "index.ts", Code: `import * as api from "./barrel-legacy-cjs.mjs"; console.log(api.own);`, Settings: map[string]any{"import/extensions": []any{".ts", ".js", ".cjs", ".mjs"}}},
+			// Bug 5: local value export before export * is not overwritten with star namespace metadata.
+			{FileName: "index.ts", Code: `import { sub } from "./barrel-value"; console.log(sub.anything);`},
+			// Bug 5: local namespace export before export * keeps its own namespace metadata.
+			{FileName: "index.ts", Code: `import { sub } from "./barrel-ns"; console.log(sub.onlyB);`},
+			// Module whose export = NS contains only a dotted inner namespace is non-empty.
+			{FileName: "index.ts", Code: `import * as api from "./ns-dotted-only";`},
+			{FileName: "index.ts", Code: `export * as api from "./ns-dotted-only";`},
+			{FileName: "index.ts", Code: `import * as api from "./ns-dotted-only-decl";`},
+			{FileName: "index.ts", Code: `import * as api from "./barrel-dotted-only";`},
+		},
+		[]rule_tester.InvalidTestCase{
+			// Excluded star export (ESM or CommonJS) inside a barrel must not hide missing names on that barrel.
+			{
+				FileName: "index.ts",
+				Code:     `import * as ns from "./barrel-excluded-star"; console.log(ns.typo);`,
+				Settings: map[string]any{"import/extensions": []any{".ts"}},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "notFound",
+					Message:   `'typo' not found in imported namespace 'ns'.`,
+					Line:      1, Column: 62, EndLine: 1, EndColumn: 66,
+				}},
+			},
+			{
+				FileName: "index.ts",
+				Code:     `import * as ns from "./barrel-cjs-excluded-star"; console.log(ns.typo);`,
+				Settings: map[string]any{"import/extensions": []any{".ts"}},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "notFound",
+					Message:   `'typo' not found in imported namespace 'ns'.`,
+					Line:      1, Column: 66, EndLine: 1, EndColumn: 70,
+				}},
+			},
+			// Bug 4: import/parsers re-enables namespace validation for .js.
+			{
+				FileName: "index.ts",
+				Code:     `import * as leaf from "./leaf.js"; console.log(leaf.missing);`,
+				Settings: map[string]any{
+					"import/extensions": []any{".ts"},
+					"import/parsers":    map[string]any{"custom": []any{".js"}},
+				},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "notFound",
+					Message:   `'missing' not found in imported namespace 'leaf'.`,
+					Line:      1, Column: 53, EndLine: 1, EndColumn: 60,
+				}},
+			},
+			// Bug 5: local namespace export before export * reports members absent from the local namespace.
+			{
+				FileName: "index.ts",
+				Code:     `import { sub } from "./barrel-ns"; console.log(sub.onlyA);`,
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "notFound",
+					Message:   `'onlyA' not found in imported namespace 'sub'.`,
+					Line:      1, Column: 52, EndLine: 1, EndColumn: 57,
+				}},
+			},
+			// Dotted inner namespace keeps named member lookups precise.
+			{
+				FileName: "index.ts",
+				Code:     `import * as api from "./ns-dotted-only"; console.log(api.Foo);`,
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "notFound",
+					Message:   `'Foo' not found in imported namespace 'api'.`,
+					Line:      1, Column: 58, EndLine: 1, EndColumn: 61,
+				}},
+			},
+			{
+				FileName: "index.ts",
+				Code:     `import * as api from "./ns-dotted-only"; console.log(api.missing);`,
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "notFound",
+					Message:   `'missing' not found in imported namespace 'api'.`,
+					Line:      1, Column: 58, EndLine: 1, EndColumn: 65,
+				}},
+			},
+			{
+				FileName: "index.ts",
+				Code:     `import * as api from "./ns-dotted-only-decl"; console.log(api.Foo);`,
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "notFound",
+					Message:   `'Foo' not found in imported namespace 'api'.`,
+					Line:      1, Column: 63, EndLine: 1, EndColumn: 66,
+				}},
+			},
+			// CommonJS star re-export must not hide typos in the barrel namespace.
+			{
+				FileName: "index.ts",
+				Code:     `import * as api from "./barrel-legacy-cjs.mjs"; api.typo;`,
+				Settings: map[string]any{"import/extensions": []any{".ts", ".js", ".cjs", ".mjs"}},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "notFound",
+					Message:   `'typo' not found in imported namespace 'api'.`,
+					Line:      1, Column: 53, EndLine: 1, EndColumn: 57,
+				}},
+			},
+			// Module containing only dynamic import() builds an empty ExportMap.
+			{
+				FileName: "index.ts",
+				Code:     `import * as loader from "./loader.mjs";`,
+				Settings: map[string]any{"import/extensions": []any{".ts", ".js", ".cjs", ".mjs"}},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "noExports",
+					Message:   `No exported names found in module './loader.mjs'.`,
+					Line:      1, Column: 13, EndLine: 1, EndColumn: 19,
+				}},
+			},
+		},
+	)
+}

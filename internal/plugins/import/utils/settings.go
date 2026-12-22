@@ -24,21 +24,25 @@ import (
 // An explicit extension list restricts export inspection; alternate parser
 // extensions also count upstream. Without a list, use the Program's native
 // JavaScript/TypeScript support instead of requiring an ESLint parser setting.
-func exportExtensionAllowed(settings map[string]interface{}, fileName string) bool {
-	if settings["import/extensions"] == nil {
-		return true
+func allowedExportExtensions(settings map[string]interface{}) ([]string, bool) {
+	if settings == nil || settings["import/extensions"] == nil {
+		return nil, false
 	}
-	extension := tspath.GetAnyExtensionFromPath(fileName, nil, tspath.CaseSensitive)
-	if slices.Contains(settingsStringList(settings, "import/extensions"), extension) {
-		return true
-	}
-	parsers, _ := settings["import/parsers"].(map[string]interface{})
-	for parser := range parsers {
-		if slices.Contains(settingsStringList(parsers, parser), extension) {
-			return true
+	var unique []string
+	add := func(values []string) {
+		for _, extension := range values {
+			if !slices.Contains(unique, extension) {
+				unique = append(unique, extension)
+			}
 		}
 	}
-	return false
+	add(settingsStringList(settings, "import/extensions"))
+	parsers, _ := settings["import/parsers"].(map[string]interface{})
+	for parser := range parsers {
+		add(settingsStringList(parsers, parser))
+	}
+	slices.Sort(unique)
+	return unique, true
 }
 
 // FileExtensions combines import/extensions with alternate parser extensions.
@@ -69,12 +73,14 @@ func FileExtensions(settings map[string]interface{}) []string {
 // reference otherwise, which means recompiling the import/ignore patterns and
 // re-deriving the external module folders each time.
 type ModuleSettings struct {
-	ignore          []*esregexp.RegExp
-	internalRegex   *esregexp.RegExp
-	coreModules     map[string]struct{}
-	externalFolders []string
-	key             string
-	docStyles       []string
+	ignore             []*esregexp.RegExp
+	internalRegex      *esregexp.RegExp
+	coreModules        map[string]struct{}
+	externalFolders    []string
+	key                string
+	docStyles          []string
+	restrictExportExts bool
+	allowedExportExts  []string
 }
 
 // settingsKey identifies one compiled ModuleSettings in the source cache.
@@ -102,6 +108,7 @@ func compileModuleSettings(settings map[string]interface{}) *ModuleSettings {
 		key:             moduleSettingsKey(settings),
 		docStyles:       settingsStringList(settings, "import/docstyle"),
 	}
+	compiled.allowedExportExts, compiled.restrictExportExts = allowedExportExtensions(settings)
 	if settings["import/docstyle"] == nil {
 		compiled.docStyles = []string{"jsdoc"}
 	}
@@ -144,6 +151,13 @@ func moduleSettingsKey(settings map[string]interface{}) string {
 	for _, folder := range externalModuleFolders(settings) {
 		key.WriteString(strconv.Quote(folder))
 	}
+	key.WriteByte('\x00')
+	if extensions, restricted := allowedExportExtensions(settings); restricted {
+		key.WriteString("restricted")
+		for _, extension := range extensions {
+			key.WriteString(strconv.Quote(extension))
+		}
+	}
 	return key.String()
 }
 
@@ -168,6 +182,14 @@ func (compiled *ModuleSettings) Key() string {
 		return ""
 	}
 	return compiled.key
+}
+
+func (compiled *ModuleSettings) isExportExtensionAllowed(fileName string) bool {
+	if compiled == nil || !compiled.restrictExportExts {
+		return true
+	}
+	extension := tspath.GetAnyExtensionFromPath(fileName, nil, tspath.CaseSensitive)
+	return slices.Contains(compiled.allowedExportExts, extension)
 }
 
 // IsIgnoredPath reports whether `import/ignore` covers a resolved import
@@ -273,24 +295,86 @@ func (compiled *ModuleSettings) IsExternalPath(specifier string, resolvedPath st
 // policy, upstream also treats bare aliases outside the importing package as
 // external. Keep that distinction here, without changing graph classification.
 func (compiled *ModuleSettings) IsExternalResolvedImport(ctx rule.RuleContext, specifier, resolvedPath string) bool {
-	if resolvedPath == "" || compiled.IsInternalSpecifier(specifier) ||
+	if compiled == nil || resolvedPath == "" || compiled.IsInternalSpecifier(specifier) ||
 		tspath.PathIsRelative(specifier) || nodeutil.IsAbsolutePath(specifier) {
 		return false
 	}
-	packagePath := program.FromContext(&ctx).NearestPackageJSONDirectory(tspath.GetDirectoryPath(ctx.SourceFile.FileName().AsString()))
-	if packagePath == "" {
-		packagePath = program.FromContext(&ctx).CurrentDirectory()
+	sourceProgram := program.FromContext(&ctx)
+	var packagePath string
+	if sourceProgram.IsValid() {
+		if ctx.SourceFile != nil {
+			packagePath = sourceProgram.NearestPackageJSONDirectory(tspath.GetDirectoryPath(ctx.SourceFile.FileName().AsString()))
+		}
+		if packagePath == "" {
+			packagePath = sourceProgram.CurrentDirectory()
+		}
 	}
-	if relative, err := filepath.Rel(packagePath, resolvedPath); err == nil && strings.HasPrefix(relative, "..") {
+	return compiled.isExternalResolvedPathInPackage(packagePath, resolvedPath, hostfs.VFSCaseSensitivity(sourceProgram.FS()))
+}
+
+func (compiled *ModuleSettings) isExternalResolvedPathInPackage(packagePath, resolvedPath string, cs tspath.CaseSensitivity) bool {
+	if packagePath != "" && !tspath.ContainsPath(packagePath, resolvedPath, cs) {
 		return true
 	}
 	for _, folder := range compiled.externalFolders {
-		folderPath := tspath.ResolvePath(packagePath, folder)
-		if relative, err := filepath.Rel(folderPath, resolvedPath); err == nil && !strings.HasPrefix(relative, "..") {
+		folderPath := folder
+		if !tspath.IsRootedDiskPath(folderPath) {
+			if packagePath == "" {
+				continue
+			}
+			folderPath = tspath.ResolvePath(packagePath, folderPath)
+		}
+		if tspath.ContainsPath(folderPath, resolvedPath, cs) {
 			return true
 		}
 	}
 	return false
+}
+
+// RelativePathFromDirectory returns targetPath relative to fromDirectory using
+// forward slashes and the Program VFS's case sensitivity. It returns false when
+// the paths do not share a root (such as different Windows drives or mixed
+// absolute and relative paths).
+func RelativePathFromDirectory(ctx rule.RuleContext, fromDirectory, targetPath string) (string, bool) {
+	return relativePathFromDirectory(fromDirectory, targetPath, hostfs.VFSCaseSensitivity(program.FromContext(&ctx).FS()))
+}
+
+func relativePathFromDirectory(fromDirectory, targetPath string, cs tspath.CaseSensitivity) (string, bool) {
+	if fromDirectory == "" || targetPath == "" {
+		return "", false
+	}
+	fromNormalized := tspath.NormalizeSlashes(fromDirectory)
+	targetNormalized := tspath.NormalizeSlashes(targetPath)
+	fromRoot := tspath.GetRootLength(fromNormalized)
+	targetRoot := tspath.GetRootLength(targetNormalized)
+	if (fromRoot > 0) != (targetRoot > 0) {
+		return "", false
+	}
+	if fromRoot > 0 && tspath.CaseInsensitive.Canonicalize(fromNormalized[:fromRoot]) != tspath.CaseInsensitive.Canonicalize(targetNormalized[:targetRoot]) {
+		return "", false
+	}
+	return tspath.GetRelativePathFromDirectory(fromNormalized, targetNormalized, cs), true
+}
+
+// PlatformRelativePath converts a forward-slash relative path to use the path
+// separator of its base directory: backslashes for Windows-rooted paths (drive
+// or UNC) and for relative bases on Windows, forward slashes for POSIX roots.
+func PlatformRelativePath(basePath, relativePath string) string {
+	normalized := tspath.NormalizeSlashes(basePath)
+	if isWindowsRootedPath(normalized) {
+		return strings.ReplaceAll(relativePath, "/", `\`)
+	}
+	if tspath.GetRootLength(normalized) == 0 {
+		return filepath.FromSlash(relativePath)
+	}
+	return relativePath
+}
+
+func isWindowsRootedPath(normalized string) bool {
+	if _, rest, ok := tspath.SplitVolumePath(normalized); ok {
+		return rest == "" || rest[0] == '/'
+	}
+	return strings.HasPrefix(normalized, "//")
 }
 
 // IsExternalModule adds importType's package-name filter and unresolved-module

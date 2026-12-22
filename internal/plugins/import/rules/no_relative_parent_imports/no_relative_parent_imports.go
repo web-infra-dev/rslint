@@ -3,7 +3,6 @@ package no_relative_parent_imports
 import (
 	_ "embed"
 	"fmt"
-	"path/filepath"
 	"slices"
 	"strings"
 
@@ -68,9 +67,10 @@ var NoRelativeParentImportsRule = rule.Rule{
 			if !found || resolvedPath == "" || settings.IsExternalResolvedImport(ctx, source.Text(), resolvedPath) {
 				continue
 			}
-			relativePath, err := filepath.Rel(tspath.GetDirectoryPath(fileName.AsString()), resolvedPath)
-			if err != nil || settings.IsInternalSpecifier(relativePath) ||
-				!strings.HasPrefix(relativePath, "../") && !strings.HasPrefix(relativePath, `..\`) {
+			fromDir := tspath.GetDirectoryPath(fileName.AsString())
+			relativePath, ok := import_utils.RelativePathFromDirectory(ctx, fromDir, resolvedPath)
+			if !ok || !strings.HasPrefix(relativePath, "../") ||
+				settings.IsInternalSpecifier(import_utils.PlatformRelativePath(fromDir, relativePath)) {
 				continue
 			}
 			ctx.ReportNode(source, rule.RuleMessage{Description: fmt.Sprintf(

@@ -12,8 +12,9 @@ func TestNoNamedAsDefaultMemberExtras(t *testing.T) {
 		[]rule_tester.ValidTestCase{
 			// Global namespace aliases are not named exports
 			{Code: `import obj from './global-alias'; obj.foo;`},
-			// Without interop, a global namespace declaration does not add exports
+			// Without explicit esModuleInterop, a global namespace declaration does not add exports
 			{Code: `import obj from './global-members'; obj.Lib; obj.foo;`},
+			{Code: `import obj from './global-members'; obj.foo;`, FileName: "implicit/consumer.ts", TSConfig: "implicit/tsconfig.json"},
 			// Non-identifier computed keys and object expressions are not evaluated
 			{Code: `import obj from './base.js'; obj[foo!]; obj[foo as any]; obj[(foo, other)]; (obj, obj).foo;`},
 			// Default-only modules cannot produce member reports
@@ -60,9 +61,6 @@ func TestNoNamedAsDefaultMemberExtras(t *testing.T) {
 			{Code: `import cjs from 'cjs-package'; cjs.foo; const {foo} = cjs;`},
 		},
 		[]rule_tester.InvalidTestCase{
-			// rslint follows TypeScript's implicit interop default for NodeNext;
-			// upstream requires esModuleInterop to be explicitly true.
-			{Code: `import obj from './global-members'; obj.foo;`, FileName: "implicit/consumer.ts", TSConfig: "implicit/tsconfig.json", Errors: []rule_tester.InvalidTestCaseError{defaultMemberError("obj", "foo", "./global-members", 1, 37, 1, 44)}},
 			// Property writes, deletions, updates and nested optional chains
 			{Code: `import obj from './base.js'; obj.foo = 1; delete obj.other; ++obj.foo; obj?.foo?.value;`, Errors: []rule_tester.InvalidTestCaseError{defaultMemberError("obj", "foo", "./base.js", 1, 30, 1, 37), defaultMemberError("obj", "other", "./base.js", 1, 50, 1, 59), defaultMemberError("obj", "foo", "./base.js", 1, 63, 1, 70), defaultMemberError("obj", "foo", "./base.js", 1, 72, 1, 80)}},
 			// Object prototype names remain ordinary exported names

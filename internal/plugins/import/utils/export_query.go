@@ -78,7 +78,7 @@ func localExportPossibilities(local *localExports) exportPossibilities {
 				add(spec.Exported, namespace)
 			}
 		case exportStepStar:
-			possible.star = possible.star || !step.Link.Resolved || step.Link.View != moduleViewDefaultOnly
+			possible.star = possible.star || (!step.Link.Resolved && !step.Link.NoExportMap) || (step.Link.Resolved && step.Link.View != moduleViewDefaultOnly)
 		}
 	}
 	return possible

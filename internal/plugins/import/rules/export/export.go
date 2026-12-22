@@ -197,7 +197,7 @@ func (c *collector) collectExport(node *ast.Node) {
 	if !ok {
 		return
 	}
-	anyNamed := false
+	anyNamed := exports.HasUnnamedExport()
 	for name := range exports.Names() {
 		if name != "default" {
 			anyNamed = true
