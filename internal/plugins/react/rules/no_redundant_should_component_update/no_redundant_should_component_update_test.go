@@ -158,6 +158,35 @@ func TestNoRedundantShouldComponentUpdateRule(t *testing.T) {
           }
         }
       `, Tsx: true},
+
+		// Optional-chain extends does not match PureComponent upstream.
+		{Code: `
+        class Foo extends (React?.PureComponent) {
+          shouldComponentUpdate() { return true; }
+        }
+      `, Tsx: true},
+
+		// Bracket literal extends stays rejected per upstream.
+		{Code: `
+        class Foo extends React['PureComponent'] {
+          shouldComponentUpdate() { return true; }
+        }
+      `, Tsx: true},
+
+		// File-level @jsx pragma overrides default React and settings.react.pragma.
+		{Code: `
+        /** @jsx Preact.h */
+        class Foo extends React.PureComponent {
+          shouldComponentUpdate() { return true; }
+        }
+      `, Tsx: true, Settings: map[string]interface{}{"react": map[string]interface{}{"pragma": "React"}}},
+
+		// JS JSDoc cast wrapping only the receiver remains inside superClass text and does not match upstream.
+		{Code: `
+        class Foo extends (/** @type {any} */ (React)).PureComponent {
+          shouldComponentUpdate() { return true; }
+        }
+      `},
 	}, []rule_tester.InvalidTestCase{
 		// ---- Upstream invalid: ClassDeclaration extends React.PureComponent ----
 		{
@@ -573,6 +602,43 @@ func TestNoRedundantShouldComponentUpdateRule(t *testing.T) {
 					Message:   " does not need shouldComponentUpdate when extending React.PureComponent.",
 					Line:      2,
 					Column:    26,
+				},
+			},
+		},
+
+		// JS JSDoc cast wrapping React.PureComponent is unwrapped like ESTree.
+		{
+			Code: `
+        class Foo extends (/** @type {any} */ (React.PureComponent)) {
+          shouldComponentUpdate() { return true; }
+        }
+      `,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "noShouldCompUpdate",
+					Message:   "Foo does not need shouldComponentUpdate when extending React.PureComponent.",
+					Line:      2,
+					Column:    9,
+				},
+			},
+		},
+
+		// File-level @jsx pragma overrides settings.react.pragma.
+		{
+			Code: `
+        /** @jsx Preact.h */
+        class Foo extends Preact.PureComponent {
+          shouldComponentUpdate() { return true; }
+        }
+      `,
+			Tsx:      true,
+			Settings: map[string]interface{}{"react": map[string]interface{}{"pragma": "Other"}},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "noShouldCompUpdate",
+					Message:   "Foo does not need shouldComponentUpdate when extending React.PureComponent.",
+					Line:      3,
+					Column:    9,
 				},
 			},
 		},

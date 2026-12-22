@@ -85,7 +85,7 @@ var NoDirectMutationStateRule = rule.Rule{
 	Name:   "react/no-direct-mutation-state",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		pragma := reactutil.GetReactPragma(ctx.Settings)
+		pragma := reactutil.GetReactPragmaFromContext(ctx)
 		createClass := reactutil.GetReactCreateClass(ctx.Settings)
 		wrappers := reactutil.GetComponentWrapperFunctions(ctx.Settings, pragma)
 		scopes := scopeAnalysis.For(ctx)

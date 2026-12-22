@@ -250,13 +250,13 @@ func mergeProps(left, right []*prop) []*prop {
 	return left
 }
 
-func typeProps(node *ast.Node, aliases map[string][]*ast.Node, resolve func(*ast.Node) *ast.Symbol, seen map[string]bool, prefix string) []*prop {
+func typeProps(node *ast.Node, aliases map[string][]*ast.Node, resolve func(*ast.Node) *ast.Symbol, scopes scopeAnalysis.Provider, seen map[string]bool, prefix string) []*prop {
 	if node == nil {
 		return nil
 	}
 	switch node.Kind {
 	case ast.KindParenthesizedType:
-		return typeProps(node.AsParenthesizedTypeNode().Type, aliases, resolve, seen, prefix)
+		return typeProps(node.AsParenthesizedTypeNode().Type, aliases, resolve, scopes, seen, prefix)
 	case ast.KindTypeLiteral:
 		var result []*prop
 		members := node.AsTypeLiteralNode().Members
@@ -305,9 +305,9 @@ func typeProps(node *ast.Node, aliases map[string][]*ast.Node, resolve func(*ast
 				}
 				for _, typ := range clause.AsHeritageClause().Types.Nodes {
 					if typ != nil && typ.Kind == ast.KindExpressionWithTypeArguments {
-						result = mergeProps(result, typeProps(typ.AsExpressionWithTypeArguments().Expression, aliases, resolve, seen, prefix))
+						result = mergeProps(result, typeProps(typ.AsExpressionWithTypeArguments().Expression, aliases, resolve, scopes, seen, prefix))
 					} else if typ != nil && typ.Kind == ast.KindTypeReference {
-						result = mergeProps(result, typeProps(typ, aliases, resolve, seen, prefix))
+						result = mergeProps(result, typeProps(typ, aliases, resolve, scopes, seen, prefix))
 					}
 				}
 			}
@@ -346,7 +346,7 @@ func typeProps(node *ast.Node, aliases map[string][]*ast.Node, resolve func(*ast
 		return result
 	case ast.KindTypeReference:
 		if argument := reactutil.ReactGenericArgument(node.AsTypeReferenceNode().TypeName, node.AsTypeReferenceNode().TypeArguments, resolve); argument != nil {
-			return typeProps(argument, aliases, resolve, seen, prefix)
+			return typeProps(argument, aliases, resolve, scopes, seen, prefix)
 		}
 		// Unknown qualified types are opaque, not references to same-named local aliases.
 		if node.AsTypeReferenceNode().TypeName.Kind == ast.KindQualifiedName {
@@ -361,15 +361,15 @@ func typeProps(node *ast.Node, aliases map[string][]*ast.Node, resolve func(*ast
 			if args != nil && len(args.Nodes) > 0 {
 				argument := args.Nodes[0]
 				if argument.Kind == ast.KindFunctionType {
-					return typeProps(argument.AsFunctionTypeNode().Type, aliases, resolve, seen, prefix)
+					return typeProps(argument.AsFunctionTypeNode().Type, aliases, resolve, scopes, seen, prefix)
 				}
 				if argument.Kind == ast.KindTypeQuery {
 					query := argument.AsTypeQueryNode()
 					if query.ExprName != nil && query.ExprName.Kind == ast.KindIdentifier {
-						if initializer := reactutil.ResolveIdentifierInitializer(query.ExprName.AsNode(), nil); initializer != nil {
+						if initializer := reactutil.ResolveIdentifierInitializer(query.ExprName.AsNode(), nil, scopes); initializer != nil {
 							initializer = unwrap(initializer)
 							if isFunctionLike(initializer) {
-								return typePropsFromFunctionBody(initializer.Body(), aliases, resolve, seen, prefix)
+								return typePropsFromFunctionBody(initializer.Body(), aliases, resolve, scopes, seen, prefix)
 							}
 						}
 					}
@@ -380,13 +380,13 @@ func typeProps(node *ast.Node, aliases map[string][]*ast.Node, resolve func(*ast
 		seen[name.AsIdentifier().Text] = true
 		var result []*prop
 		for _, declaration := range visibleTypeAliases(node, aliases[name.AsIdentifier().Text]) {
-			result = mergeProps(result, typeProps(declaration, aliases, resolve, seen, prefix))
+			result = mergeProps(result, typeProps(declaration, aliases, resolve, scopes, seen, prefix))
 		}
 		return result
 	case ast.KindIntersectionType:
 		var result []*prop
 		for _, part := range node.AsIntersectionTypeNode().Types.Nodes {
-			result = mergeProps(result, typeProps(part, aliases, resolve, seen, prefix))
+			result = mergeProps(result, typeProps(part, aliases, resolve, scopes, seen, prefix))
 		}
 		return result
 	}
@@ -429,7 +429,7 @@ func typeDeclarationScope(node *ast.Node) *ast.Node {
 	return nil
 }
 
-func typePropsFromFunctionBody(body *ast.Node, aliases map[string][]*ast.Node, resolve func(*ast.Node) *ast.Symbol, seen map[string]bool, prefix string) []*prop {
+func typePropsFromFunctionBody(body *ast.Node, aliases map[string][]*ast.Node, resolve func(*ast.Node) *ast.Symbol, scopes scopeAnalysis.Provider, seen map[string]bool, prefix string) []*prop {
 	body = unwrap(body)
 	if body == nil {
 		return nil
@@ -449,13 +449,13 @@ func typePropsFromFunctionBody(body *ast.Node, aliases map[string][]*ast.Node, r
 			return false
 		}
 		body.ForEachChild(visit)
-		return typePropsFromFunctionBody(returned, aliases, resolve, seen, prefix)
+		return typePropsFromFunctionBody(returned, aliases, resolve, scopes, seen, prefix)
 	}
 	if body.Kind == ast.KindCallExpression {
 		var result []*prop
 		if arguments := body.AsCallExpression().TypeArguments; arguments != nil {
 			for _, argument := range arguments.Nodes {
-				result = mergeProps(result, typeProps(argument, aliases, resolve, seen, prefix))
+				result = mergeProps(result, typeProps(argument, aliases, resolve, scopes, seen, prefix))
 			}
 		}
 		return result
@@ -464,7 +464,7 @@ func typePropsFromFunctionBody(body *ast.Node, aliases map[string][]*ast.Node, r
 		var result []*prop
 		for _, member := range body.AsObjectLiteralExpression().Properties.Nodes {
 			if member != nil && member.Kind == ast.KindSpreadAssignment {
-				result = mergeProps(result, typePropsFromFunctionBody(member.AsSpreadAssignment().Expression, aliases, resolve, seen, prefix))
+				result = mergeProps(result, typePropsFromFunctionBody(member.AsSpreadAssignment().Expression, aliases, resolve, scopes, seen, prefix))
 				continue
 			}
 			if member == nil || (member.Kind != ast.KindPropertyAssignment && member.Kind != ast.KindShorthandPropertyAssignment && member.Kind != ast.KindMethodDeclaration) {
@@ -1088,7 +1088,7 @@ func NoUnusedPropTypesRuleRun(ctx rule.RuleContext, optionsRaw []any) rule.RuleL
 				switch c.node.Kind {
 				case ast.KindClassDeclaration, ast.KindClassExpression:
 					if typ := reactutil.ClassPropsType(c.node); typ != nil {
-						appendDeclared(c, typeProps(typ, aliases, resolveSymbol, map[string]bool{}, ""))
+						appendDeclared(c, typeProps(typ, aliases, resolveSymbol, scopes, map[string]bool{}, ""))
 					}
 					for _, member := range c.node.Members() {
 						if member.Kind == ast.KindPropertyDeclaration {
@@ -1098,7 +1098,7 @@ func NoUnusedPropTypesRuleRun(ctx rule.RuleContext, optionsRaw []any) rule.RuleL
 								appendDeclared(c, declaredProps(pd.Initializer, opts.customValidators, propWrappers, resolveSymbol))
 							}
 							if name == "props" && pd.Type != nil {
-								appendDeclared(c, typeProps(pd.Type, aliases, resolveSymbol, map[string]bool{}, ""))
+								appendDeclared(c, typeProps(pd.Type, aliases, resolveSymbol, scopes, map[string]bool{}, ""))
 							}
 						} else if (member.Kind == ast.KindGetAccessor || member.Kind == ast.KindMethodDeclaration) && ast.IsStatic(member) && propertyName(member.Name()) == "propTypes" {
 							body := member.Body()
@@ -1134,7 +1134,7 @@ func NoUnusedPropTypesRuleRun(ctx rule.RuleContext, optionsRaw []any) rule.RuleL
 							}
 						}
 						if componentType != nil {
-							appendDeclared(c, typeProps(componentType, aliases, resolveSymbol, map[string]bool{}, ""))
+							appendDeclared(c, typeProps(componentType, aliases, resolveSymbol, scopes, map[string]bool{}, ""))
 						}
 					}
 					c.walkUsage(c.node, nested, checkAsyncSafe)

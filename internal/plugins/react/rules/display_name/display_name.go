@@ -807,7 +807,7 @@ func (w *nodeWalker) resolveDeepRelatedComponent(member *ast.Node) *ast.Node {
 	// back to a syntactic local-block / SourceFile scan when `tc` is
 	// nil — `reactutil` already encodes the defensive pattern, so we
 	// just call through. When even that fails, drop to `topBindings`.
-	init := reactutil.ResolveIdentifierInitializer(cur, w.tc)
+	init := reactutil.ResolveIdentifierInitializer(cur, w.tc, w.scopes)
 	if init == nil {
 		root := cur.AsIdentifier().Text
 		if v, ok := w.topBindings[root]; ok {

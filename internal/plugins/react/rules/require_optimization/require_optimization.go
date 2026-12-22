@@ -281,7 +281,7 @@ var RequireOptimizationRule = rule.Rule{
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		scopes := scopeAnalysis.For(ctx)
 		opts := parseOptions(options)
-		pragma := reactutil.GetReactPragma(ctx.Settings)
+		pragma := reactutil.GetReactPragmaFromContext(ctx)
 		createClass := reactutil.GetReactCreateClass(ctx.Settings)
 
 		msg := rule.RuleMessage{

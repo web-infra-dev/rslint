@@ -67,7 +67,7 @@ Examples of **correct** code with this configuration:
 
 ## Limitations
 
-- Detects `<pragma>.createElement(...)` where `<pragma>` defaults to `React` and can be overridden via `settings.react.pragma` (e.g. `"Foo"` → `Foo.createElement(...)`). Destructured `createElement` (e.g. `import { createElement } from 'react'`) and `@jsx` comment pragmas are not supported.
+- Detects `<pragma>.createElement(...)` (where `<pragma>` defaults to `React` and can be overridden via a file-level `@jsx` comment pragma or `settings.react.pragma`, e.g. `"Foo"` → `Foo.createElement(...)`) as well as bare `createElement(...)` imported or destructured from the pragma module (e.g. `import { createElement } from 'react'`, `const { createElement } = React`, `const createElement = React.createElement`, or `const { createElement } = require('react')`). Aliased imports (e.g. `import { createElement as h } from 'react'`) are not matched, matching upstream.
 
 ## Original Documentation
 

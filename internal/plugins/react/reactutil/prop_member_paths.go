@@ -66,15 +66,8 @@ func propMemberNamesWithMode(node *ast.Node, estreePropertyNames, staticKeys boo
 			argument := SkipExpressionWrappers(access.ArgumentExpression)
 			name := ""
 			if staticKeys {
-				if argument == nil || argument.Kind == ast.KindIdentifier {
-					return nil, nil, false
-				}
 				var ok bool
-				if argument.Kind == ast.KindNoSubstitutionTemplateLiteral {
-					name, ok = argument.Text(), true
-				} else {
-					name, ok = utils.GetStaticPropertyName(argument)
-				}
+				name, ok = utils.GetStaticExpressionValue(argument)
 				if !ok {
 					return nil, nil, false
 				}
@@ -126,20 +119,20 @@ func finishPropMemberNames(names []string, preserveNames bool) []string {
 	return names
 }
 
+// propElementName extracts only the element-access keys that upstream
+// eslint-plugin-react's `usedPropTypes.js` treats as non-computed prop reads:
+// string and numeric literals. No-substitution templates, booleans, null, and
+// regex literals map to `__COMPUTED_PROP__` upstream so direct reads like
+// `props[true]` or “props[`foo`]“ do not emit `missingPropType`.
 func propElementName(node *ast.Node) string {
 	node = SkipExpressionWrappers(node)
 	if node == nil {
 		return ""
 	}
 	switch node.Kind {
-	case ast.KindStringLiteral,
-		ast.KindNumericLiteral,
-		ast.KindNoSubstitutionTemplateLiteral,
-		ast.KindNullKeyword,
-		ast.KindTrueKeyword,
-		ast.KindFalseKeyword,
-		ast.KindRegularExpressionLiteral:
-		return StaticPropertyName(node)
+	case ast.KindStringLiteral, ast.KindNumericLiteral:
+		name, _ := utils.GetStaticExpressionValue(node)
+		return name
 	}
 	return ""
 }

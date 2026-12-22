@@ -96,7 +96,7 @@ var NoUnsafeRule = rule.Rule{
 
 		checkAliases := parseOptions(options)
 		unsafeMap := buildUnsafeMap(checkAliases)
-		pragma := reactutil.GetReactPragma(ctx.Settings)
+		pragma := reactutil.GetReactPragmaFromContext(ctx)
 		createClass := reactutil.GetReactCreateClass(ctx.Settings)
 
 		// checkLifeCycleMethods iterates a component's members in source

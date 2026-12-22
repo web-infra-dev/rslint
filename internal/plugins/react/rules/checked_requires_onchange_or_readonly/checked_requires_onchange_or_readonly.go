@@ -50,8 +50,7 @@ var CheckedRequiresOnchangeOrReadonlyRule = rule.Rule{
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		o := parseOptions(options)
-		pragma := reactutil.GetReactPragma(ctx.Settings)
-		scopes := scopeAnalysis.For(ctx)
+		isCreateElement := reactutil.NewCreateElementCallMatcher(ctx, scopeAnalysis.For(ctx))
 
 		// checkAndReport mirrors upstream's `checkAttributesAndReport`: report
 		// only when `checked` is present, then emit the exclusive-attribute and
@@ -95,7 +94,7 @@ var CheckedRequiresOnchangeOrReadonlyRule = rule.Rule{
 			ast.KindJsxSelfClosingElement: checkJsxElement,
 			ast.KindCallExpression: func(node *ast.Node) {
 				call := node.AsCallExpression()
-				if !reactutil.IsCreateElementCall(call.Expression, pragma, scopes) {
+				if !isCreateElement(call.Expression) {
 					return
 				}
 				// Upstream requires `arguments[0]` to be a string Literal "input"

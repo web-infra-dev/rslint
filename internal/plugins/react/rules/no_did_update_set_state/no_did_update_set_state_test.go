@@ -293,6 +293,21 @@ func TestNoDidUpdateSetStateRule(t *testing.T) {
           }
         }
       `, Tsx: true},
+		// Numeric version >= 16.3 and defaultVersion >= 16.3.0 both activate noop.
+		{Code: `
+        class Hello extends React.Component {
+          componentDidUpdate() {
+            this.setState({});
+          }
+        }
+      `, Tsx: true, Settings: map[string]interface{}{"react": map[string]interface{}{"version": 17}}},
+		{Code: `
+        class Hello extends React.Component {
+          componentDidUpdate() {
+            this.setState({});
+          }
+        }
+      `, Tsx: true, Settings: map[string]interface{}{"react": map[string]interface{}{"defaultVersion": "18.2.0"}}},
 	}, []rule_tester.InvalidTestCase{
 		// ---- Upstream #1: createReactClass componentDidUpdate → setState ----
 		{

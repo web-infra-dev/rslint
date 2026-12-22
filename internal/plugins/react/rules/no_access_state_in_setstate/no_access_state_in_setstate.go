@@ -303,7 +303,7 @@ var NoAccessStateInSetstateRule = rule.Rule{
 	Name:   "react/no-access-state-in-setstate",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		pragma := reactutil.GetReactPragma(ctx.Settings)
+		pragma := reactutil.GetReactPragmaFromContext(ctx)
 		createClass := reactutil.GetReactCreateClass(ctx.Settings)
 
 		// Upstream `no-access-state-in-setstate` calls

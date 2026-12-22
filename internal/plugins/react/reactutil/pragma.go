@@ -25,6 +25,9 @@ const DefaultReactCreateClass = "createReactClass"
 
 // GetReactPragma reads `settings.react.pragma` from the config settings map.
 // Returns DefaultReactPragma when the setting is absent, not a string, or empty.
+//
+// Rules should call [GetReactPragmaFromContext] so file-level `@jsx` comment
+// annotations take precedence over `settings.react.pragma`.
 func GetReactPragma(settings map[string]interface{}) string {
 	if settings == nil {
 		return DefaultReactPragma

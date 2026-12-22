@@ -33,11 +33,11 @@ var VoidDomElementsNoChildrenRule = rule.Rule{
 	Name:   "react/void-dom-elements-no-children",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		scopes := scopeAnalysis.For(ctx)
+		isCreateElement := reactutil.NewCreateElementCallMatcher(ctx, scopeAnalysis.For(ctx))
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
 				call := node.AsCallExpression()
-				if !reactutil.IsCreateElementCall(call.Expression, reactutil.GetReactPragma(ctx.Settings), scopes) {
+				if !isCreateElement(call.Expression) {
 					return
 				}
 				args := call.Arguments

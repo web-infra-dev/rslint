@@ -184,7 +184,7 @@ var RequireRenderReturnRule = rule.Rule{
 	Name:   "react/require-render-return",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		pragma := reactutil.GetReactPragma(ctx.Settings)
+		pragma := reactutil.GetReactPragmaFromContext(ctx)
 		createClass := reactutil.GetReactCreateClass(ctx.Settings)
 
 		report := func(member *ast.Node) {

@@ -42,7 +42,7 @@ var ButtonHasTypeRule = rule.Rule{
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		cfg := parseOptions(options)
-		scopes := scopeAnalysis.For(ctx)
+		isCreateElement := reactutil.NewCreateElementCallMatcher(ctx, scopeAnalysis.For(ctx))
 
 		reportMissing := func(node *ast.Node) {
 			ctx.ReportNode(node, rule.RuleMessage{
@@ -148,7 +148,7 @@ var ButtonHasTypeRule = rule.Rule{
 			},
 			ast.KindCallExpression: func(node *ast.Node) {
 				call := node.AsCallExpression()
-				if !reactutil.IsCreateElementCall(call.Expression, reactutil.GetReactPragma(ctx.Settings), scopes) {
+				if !isCreateElement(call.Expression) {
 					return
 				}
 				if call.Arguments == nil || len(call.Arguments.Nodes) < 1 {
