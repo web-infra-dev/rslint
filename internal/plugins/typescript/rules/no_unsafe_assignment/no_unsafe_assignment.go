@@ -232,45 +232,6 @@ func isDestructuringPattern(node *ast.Node) bool {
 		ast.IsObjectLiteralExpression(node)
 }
 
-func markAssignmentPatternLiterals(node *ast.Node, marked *map[*ast.Node]struct{}) {
-	if node == nil {
-		return
-	}
-	node = ast.SkipParentheses(node)
-	switch {
-	case ast.IsObjectLiteralExpression(node):
-		if *marked == nil {
-			*marked = make(map[*ast.Node]struct{})
-		}
-		(*marked)[node] = struct{}{}
-		for _, property := range node.AsObjectLiteralExpression().Properties.Nodes {
-			switch {
-			case ast.IsPropertyAssignment(property):
-				markAssignmentPatternLiterals(property.Initializer(), marked)
-			case ast.IsSpreadAssignment(property):
-				markAssignmentPatternLiterals(property.Expression(), marked)
-			}
-		}
-	case ast.IsArrayLiteralExpression(node):
-		if *marked == nil {
-			*marked = make(map[*ast.Node]struct{})
-		}
-		(*marked)[node] = struct{}{}
-		for _, element := range node.AsArrayLiteralExpression().Elements.Nodes {
-			if ast.IsSpreadElement(element) {
-				markAssignmentPatternLiterals(element.Expression(), marked)
-			} else {
-				markAssignmentPatternLiterals(element, marked)
-			}
-		}
-	case ast.IsBinaryExpression(node):
-		binary := node.AsBinaryExpression()
-		if binary.OperatorToken.Kind == ast.KindEqualsToken {
-			markAssignmentPatternLiterals(binary.Left, marked)
-		}
-	}
-}
-
 type comparisonType uint8
 
 const (
@@ -972,13 +933,6 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 			return comparisonTypeNone
 		}
 
-		// The traversal normally keeps destructuring targets out of expression
-		// listeners. An AssignmentPattern inside an assignment target is the one
-		// exception: its left subtree is visited as ordinary syntax. Mark only
-		// those rare literal-pattern nodes up front so the hot object/array
-		// expression listeners avoid walking parent chains for every literal.
-		var assignmentPatternLiterals map[*ast.Node]struct{}
-
 		checkAssignmentFull := func(id *ast.Node, init *ast.Node, node *ast.Node) {
 			if id == nil || init == nil {
 				return
@@ -1053,9 +1007,6 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 				}
 
 				expr := node.AsBinaryExpression()
-				if utils.IsDefaultValueInDestructuringAssignment(node) {
-					markAssignmentPatternLiterals(expr.Left, &assignmentPatternLiterals)
-				}
 				checkAssignmentFull(expr.Left, expr.Right, node)
 			},
 
@@ -1103,11 +1054,6 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 
 			// object pattern props are checked via assignments
 			rule.ListenerOnNotAllowPattern(ast.KindObjectLiteralExpression): func(node *ast.Node) {
-				if assignmentPatternLiterals != nil {
-					if _, marked := assignmentPatternLiterals[node]; marked {
-						return
-					}
-				}
 				checkedContextForMethods := false
 				for _, prop := range node.AsObjectLiteralExpression().Properties.Nodes {
 					var init *ast.Node
@@ -1155,11 +1101,6 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 			},
 
 			rule.ListenerOnNotAllowPattern(ast.KindArrayLiteralExpression): func(node *ast.Node) {
-				if assignmentPatternLiterals != nil {
-					if _, marked := assignmentPatternLiterals[node]; marked {
-						return
-					}
-				}
 				for _, node := range node.AsArrayLiteralExpression().Elements.Nodes {
 					if !ast.IsSpreadElement(node) {
 						continue

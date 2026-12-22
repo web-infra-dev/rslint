@@ -200,6 +200,27 @@ func (r *listenerRegistry) reset() {
 	}
 }
 
+// isAssignmentPatternBinary reports whether expr is a plain `=` assignment
+// whose left operand (unwrapping parentheses and TS assertion/non-null
+// wrappers) is a left-hand-side expression. Compound assignments (`+=`, etc.)
+// and non-assignment binary operators short-circuit on the first check.
+func isAssignmentPatternBinary(expr *ast.BinaryExpression) bool {
+	if expr.OperatorToken == nil || expr.OperatorToken.Kind != ast.KindEqualsToken {
+		return false
+	}
+	left := expr.Left
+	for left != nil {
+		switch left.Kind {
+		case ast.KindParenthesizedExpression, ast.KindNonNullExpression,
+			ast.KindAsExpression, ast.KindSatisfiesExpression, ast.KindTypeAssertionExpression:
+			left = left.Expression()
+		default:
+			return ast.IsLeftHandSideExpression(left)
+		}
+	}
+	return false
+}
+
 // runLintRulesInProgram executes the files and rules already frozen for one
 // Program. It does not perform target discovery, filtering, or rule resolution.
 //
@@ -345,20 +366,30 @@ func runLintRulesInProgramWithAutofix(
 		/* convert.ts -> allowPattern:
 		catch name
 		variabledeclaration name
-		forinstatement initializer
-		forofstatement initializer
+		forinstatement initializer (non-VariableDeclarationList)
+		forofstatement initializer (non-VariableDeclarationList)
 		(propagation) allowPattern > arrayliteralexpression elements
 		(propagation) allowPattern > objectliteralexpression properties
 		(propagation) allowPattern > spreadassignment,spreadelement expression
-		(propagation) allowPattern > propertyassignment value
+		(propagation) allowPattern > propertyassignment value (key stays normal)
+		(propagation) allowPattern > ShorthandPropertyAssignment name (default initializer stays normal)
+		(propagation) allowPattern > binaryexpression(with '=' operator) left (operator & right stay normal)
+		rslint extension beyond typescript-estree convert.ts: propagate pattern
+		context through ParenthesizedExpression, NonNullExpression, AsExpression,
+		SatisfiesExpression, and TypeAssertionExpression (keeping type annotations
+		on childVisitor) for leniently-parsed wrapped destructuring targets, while
+		wrapped member/call targets still fall back to childVisitor via default.
 		arraybindingpattern elements
 		objectbindingpattern elements
-		(init) binaryexpression(with '=' operator') left
+		(init) binaryexpression(with '=' operator) left
 		*/
 
 		var childVisitor ast.Visitor
 		var patternVisitor func(node *ast.Node)
 		patternVisitor = func(node *ast.Node) {
+			if node == nil {
+				return
+			}
 			if expression := utils.JSDocTypeCastExpression(node); expression != nil {
 				patternVisitor(expression)
 				return
@@ -372,25 +403,72 @@ func runLintRulesInProgramWithAutofix(
 
 			switch node.Kind {
 			case ast.KindArrayLiteralExpression:
-				for _, element := range node.AsArrayLiteralExpression().Elements.Nodes {
-					patternVisitor(element)
+				if elements := node.AsArrayLiteralExpression().Elements; elements != nil {
+					for _, element := range elements.Nodes {
+						patternVisitor(element)
+					}
 				}
 			case ast.KindObjectLiteralExpression:
-				for _, property := range node.AsObjectLiteralExpression().Properties.Nodes {
-					patternVisitor(property)
+				if properties := node.AsObjectLiteralExpression().Properties; properties != nil {
+					for _, property := range properties.Nodes {
+						patternVisitor(property)
+					}
 				}
-			case ast.KindSpreadElement, ast.KindSpreadAssignment:
+			case ast.KindSpreadElement, ast.KindSpreadAssignment,
+				ast.KindParenthesizedExpression, ast.KindNonNullExpression:
 				patternVisitor(node.Expression())
+			case ast.KindAsExpression:
+				asExpr := node.AsAsExpression()
+				patternVisitor(asExpr.Expression)
+				if asExpr.Type != nil {
+					childVisitor(asExpr.Type)
+				}
+			case ast.KindSatisfiesExpression:
+				satExpr := node.AsSatisfiesExpression()
+				patternVisitor(satExpr.Expression)
+				if satExpr.Type != nil {
+					childVisitor(satExpr.Type)
+				}
+			case ast.KindTypeAssertionExpression:
+				typeAssertion := node.AsTypeAssertion()
+				if typeAssertion.Type != nil {
+					childVisitor(typeAssertion.Type)
+				}
+				patternVisitor(typeAssertion.Expression)
 			case ast.KindPropertyAssignment:
 				// Only the value of a pattern property is an assignment
-				// target; its key stays an ordinary expression (a computed one
-				// is even evaluated as such). ESTree visits that key like any
-				// other child, so visit it through the normal path before
-				// propagating pattern context to the initializer.
-				if name := node.Name(); name != nil {
-					childVisitor(name)
+				// target; its key and any syntax-recovery tokens stay on the
+				// ordinary child path in ForEachChild order.
+				initializer := node.AsPropertyAssignment().Initializer
+				node.ForEachChild(func(child *ast.Node) bool {
+					if child == initializer {
+						patternVisitor(child)
+						return false
+					}
+					return childVisitor(child)
+				})
+			case ast.KindShorthandPropertyAssignment:
+				// The identifier is the assignment target, while any default
+				// initializer (`{ a = expr } = x`) and syntax-recovery tokens
+				// stay on the ordinary child path in ForEachChild order.
+				name := node.AsShorthandPropertyAssignment().Name()
+				node.ForEachChild(func(child *ast.Node) bool {
+					if child == name {
+						patternVisitor(child)
+						return false
+					}
+					return childVisitor(child)
+				})
+			case ast.KindBinaryExpression:
+				if expr := node.AsBinaryExpression(); isAssignmentPatternBinary(expr) {
+					patternVisitor(expr.Left)
+					childVisitor(expr.OperatorToken)
+					if expr.Right != nil {
+						childVisitor(expr.Right)
+					}
+				} else {
+					node.ForEachChild(childVisitor)
 				}
-				patternVisitor(node.Initializer())
 			default:
 				node.ForEachChild(childVisitor)
 			}
@@ -414,15 +492,36 @@ func runLintRulesInProgramWithAutofix(
 				registeredListeners.run(kind, node)
 				node.ForEachChild(childVisitor)
 				registeredListeners.run(rule.ListenerOnExit(kind), node)
-			default:
-				if ast.IsAssignmentExpression(node, true) {
-					expr := node.AsBinaryExpression()
+			case ast.KindBinaryExpression:
+				if expr := node.AsBinaryExpression(); isAssignmentPatternBinary(expr) {
 					patternVisitor(expr.Left)
 					childVisitor(expr.OperatorToken)
-					childVisitor(expr.Right)
+					if expr.Right != nil {
+						childVisitor(expr.Right)
+					}
 				} else {
 					node.ForEachChild(childVisitor)
 				}
+			case ast.KindForInStatement, ast.KindForOfStatement:
+				stmt := node.AsForInOrOfStatement()
+				if stmt.AwaitModifier != nil {
+					childVisitor(stmt.AwaitModifier)
+				}
+				if stmt.Initializer != nil {
+					if stmt.Initializer.Kind == ast.KindVariableDeclarationList {
+						childVisitor(stmt.Initializer)
+					} else {
+						patternVisitor(stmt.Initializer)
+					}
+				}
+				if stmt.Expression != nil {
+					childVisitor(stmt.Expression)
+				}
+				if stmt.Statement != nil {
+					childVisitor(stmt.Statement)
+				}
+			default:
+				node.ForEachChild(childVisitor)
 			}
 
 			registeredListeners.run(rule.ListenerOnExit(node.Kind), node)

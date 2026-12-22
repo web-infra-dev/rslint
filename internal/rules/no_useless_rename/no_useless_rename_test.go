@@ -126,6 +126,11 @@ const {foo: foo} = value;
 			{Code: `const z = {...obj, foo: foo};`},
 			// RHS of assignment — not an assignment pattern.
 			{Code: `x = {foo: foo};`},
+			// Default initializers and iteration RHS expressions are ordinary expressions.
+			{Code: `({foo = {bar: bar}} = obj);`},
+			{Code: `for ({foo = {bar: bar}} of arr) {}`},
+			{Code: `[{a: b} = {foo: foo}] = arr;`},
+			{Code: `for (const x of [{foo: foo}]) {}`},
 			// TS: destructuring with a type annotation still supports shorthand.
 			{Code: `const {foo}: {foo: string} = obj;`},
 			{Code: `function fn({foo: bar}: {foo: string}) {}`},
@@ -1010,6 +1015,57 @@ const {foo: foo} = value;
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "unnecessarilyRenamed", Message: "Destructuring assignment inner unnecessarily renamed."},
 					{MessageId: "unnecessarilyRenamed", Message: "Destructuring assignment kept unnecessarily renamed."},
+				},
+			},
+			// Default-value targets inside destructuring assignments and loops.
+			{
+				Code:   `[{foo: foo} = {bar: bar}] = arr;`,
+				Output: []string{`[{foo} = {bar: bar}] = arr;`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessarilyRenamed", Message: "Destructuring assignment foo unnecessarily renamed.", Line: 1, Column: 3},
+				},
+			},
+			{
+				Code:   `({a: {foo: foo} = {bar: bar}} = obj);`,
+				Output: []string{`({a: {foo} = {bar: bar}} = obj);`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessarilyRenamed", Message: "Destructuring assignment foo unnecessarily renamed.", Line: 1, Column: 7},
+				},
+			},
+			{
+				Code:   `for ({a: {foo: foo} = {bar: bar}} of arr) {}`,
+				Output: []string{`for ({a: {foo} = {bar: bar}} of arr) {}`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessarilyRenamed", Message: "Destructuring assignment foo unnecessarily renamed.", Line: 1, Column: 11},
+				},
+			},
+			// Parenthesized and TS assertion wrappers propagate pattern context cleanly.
+			{
+				Code:   `for (({foo: foo}) of arr) {}`,
+				Output: []string{`for (({foo}) of arr) {}`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessarilyRenamed", Message: "Destructuring assignment foo unnecessarily renamed.", Line: 1, Column: 8},
+				},
+			},
+			{
+				Code:   `({a: ({foo: foo} as any)} = obj);`,
+				Output: []string{`({a: ({foo} as any)} = obj);`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessarilyRenamed", Message: "Destructuring assignment foo unnecessarily renamed.", Line: 1, Column: 8},
+				},
+			},
+			{
+				Code:   `({a: ({foo: foo} satisfies any)} = obj);`,
+				Output: []string{`({a: ({foo} satisfies any)} = obj);`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessarilyRenamed", Message: "Destructuring assignment foo unnecessarily renamed.", Line: 1, Column: 8},
+				},
+			},
+			{
+				Code:   `({a: (<any>{foo: foo})} = obj);`,
+				Output: []string{`({a: (<any>{foo})} = obj);`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessarilyRenamed", Message: "Destructuring assignment foo unnecessarily renamed.", Line: 1, Column: 13},
 				},
 			},
 			// TS: destructuring with a type annotation — the annotation is
