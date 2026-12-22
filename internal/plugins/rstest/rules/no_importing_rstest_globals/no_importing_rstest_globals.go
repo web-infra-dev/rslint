@@ -8,6 +8,7 @@ import (
 	rstestUtils "github.com/web-infra-dev/rslint/internal/plugins/rstest/utils"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	internalUtils "github.com/web-infra-dev/rslint/internal/utils"
+	testFramework "github.com/web-infra-dev/rslint/internal/utils/test_framework"
 )
 
 func noImportMessage(name, module string) rule.RuleMessage {
@@ -235,11 +236,8 @@ var NoImportingRstestGlobalsRule = rule.Rule{
 		return rule.RuleListeners{
 			ast.KindImportDeclaration: func(node *ast.Node) {
 				declaration := node.AsImportDeclaration()
-				if declaration == nil || declaration.ModuleSpecifier == nil {
-					return
-				}
-				module := declaration.ModuleSpecifier.Text()
-				if !rstestUtils.IsRstestCoreImportModule(module) {
+				module, ok := testFramework.ImportDeclarationModuleSpecifier(declaration)
+				if !ok || !rstestUtils.IsRstestCoreImportModule(module) {
 					return
 				}
 				elements := rstestUtils.NamedImportElements(declaration)

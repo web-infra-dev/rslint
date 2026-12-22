@@ -7,6 +7,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	testFramework "github.com/web-infra-dev/rslint/internal/utils/test_framework"
 )
 
 const mocksDirName = "__mocks__"
@@ -19,7 +20,11 @@ func NewRule(name string, mockFunction string) rule.Rule {
 		Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
 			return rule.RuleListeners{
 				ast.KindImportDeclaration: func(node *ast.Node) {
-					if isMocksImportPath(node.AsImportDeclaration().ModuleSpecifier.Text()) {
+					specifier, ok := testFramework.ImportDeclarationModuleSpecifier(node.AsImportDeclaration())
+					if !ok {
+						return
+					}
+					if isMocksImportPath(specifier) {
 						ctx.ReportNode(node, buildNoManualImportErrorMessage(mockFunction))
 					}
 				},

@@ -91,6 +91,51 @@ func TestGetMemberEntries(t *testing.T) {
 	}
 }
 
+func TestGetMemberEntriesTaggedTemplates(t *testing.T) {
+	bareTag := parseFirstNodeOfKind(t, "expect.any`foo`", ast.KindTaggedTemplateExpression)
+	entries := GetMemberEntries(bareTag)
+	if len(entries) != 2 || entries[0].Name != "expect" || entries[1].Name != "any" ||
+		entries[0].TaggedTemplate != nil || entries[1].TaggedTemplate != bareTag || entries[1].Call != nil {
+		t.Fatalf("GetMemberEntries(expect.any`foo`) = %#v", entries)
+	}
+
+	_, taggedExpect := parseFirstCall(t, "expect`hello`.toHaveLength(1)")
+	entries = GetMemberEntries(taggedExpect)
+	if len(entries) != 2 || entries[0].Name != "expect" || entries[0].TaggedTemplate == nil || entries[0].Call != nil ||
+		entries[1].Name != "toHaveLength" || entries[1].TaggedTemplate != nil || entries[1].Call != taggedExpect {
+		t.Fatalf("GetMemberEntries(expect`hello`.toHaveLength(1)) = %#v", entries)
+	}
+
+	_, taggedEach := parseFirstCall(t, "it.each`table`('name', () => {})")
+	entries = GetMemberEntries(taggedEach)
+	if len(entries) != 2 || entries[0].Name != "it" || entries[1].Name != "each" ||
+		entries[1].TaggedTemplate == nil || entries[1].Call != taggedEach {
+		t.Fatalf("GetMemberEntries(it.each`table`(...)) = %#v", entries)
+	}
+
+	rejected := []string{
+		"expect(1)`foo`()",
+		"expect(a > b).toBe(true)`foo`()",
+		"expect(a > b).toBe(1)`foo`()(true)",
+		"expect(a > b)`foo`.toBe(true)",
+		"expect(a > b)`foo`().toBe(true)",
+		"expect(a > b).not`foo`.toBe(true)",
+		"expect(a > b)`foo`.not.toBe(true)",
+		"expect(a > b)`foo`['toBe'](true)",
+		"expect`foo`().toBe(true)",
+		"it.each`table`('name', () => {})()",
+		"it.each`a``b`('name', () => {})",
+	}
+	for _, code := range rejected {
+		t.Run(code, func(t *testing.T) {
+			_, call := parseFirstCall(t, code)
+			if entries := GetMemberEntries(call); len(entries) != 0 {
+				t.Fatalf("GetMemberEntries(%s) = %#v, want nil", code, entries)
+			}
+		})
+	}
+}
+
 func TestGetMemberEntriesRejectsDynamicElementAccess(t *testing.T) {
 	_, call := parseFirstCall(t, "describe[getMode()]()")
 	if entries := GetMemberEntries(call); entries != nil {

@@ -412,6 +412,18 @@ test("case", { retry: 1 }, callback);`,
 					{MessageId: "conditionalExpect"},
 				},
 			},
+			{
+				Code: "test('tag', () => {\n  if (ok) expect`hello`.toHaveLength(1);\n});",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "conditionalExpect"},
+				},
+			},
+			{
+				Code: "test('ctx tag', ({ expect }) => {\n  if (ok) expect`hello`.toHaveLength(1);\n});",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "conditionalExpect"},
+				},
+			},
 		},
 	)
 }

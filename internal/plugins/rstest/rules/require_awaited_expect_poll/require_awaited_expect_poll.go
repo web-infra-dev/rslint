@@ -52,11 +52,13 @@ var RequireAwaitedExpectPollRule = rule.Rule{
 	},
 }
 
-// isAwaitedFactory reports chains produced by an assertion factory whose
+// isAwaitedFactory reports chains produced by an assertion factory call whose
 // matchers resolve asynchronously: expect.poll(fn) polls until its matcher
-// passes, and expect.element(locator) has none but async matchers.
+// passes, and expect.element(locator) has none but async matchers. Requiring
+// parsed.Head != nil keeps the rule defensive to call-expression invocations.
 func isAwaitedFactory(parsed *rstestUtils.ParsedRstestExpectCall) bool {
 	if parsed == nil ||
+		parsed.Head == nil ||
 		parsed.Expression == nil ||
 		parsed.Reason != rstestUtils.RstestExpectParseReasonNone ||
 		len(parsed.MemberEntries) == 0 {

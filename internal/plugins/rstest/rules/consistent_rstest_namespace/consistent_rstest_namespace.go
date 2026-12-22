@@ -87,9 +87,8 @@ var ConsistentRstestNamespaceRule = rule.Rule{
 		return rule.RuleListeners{
 			ast.KindImportDeclaration: func(node *ast.Node) {
 				declaration := node.AsImportDeclaration()
-				if declaration == nil ||
-					declaration.ModuleSpecifier == nil ||
-					!rstestUtils.IsRstestCoreImportModule(declaration.ModuleSpecifier.Text()) {
+				specifier, ok := testFramework.ImportDeclarationModuleSpecifier(declaration)
+				if !ok || !rstestUtils.IsRstestCoreImportModule(specifier) {
 					return
 				}
 				elements := namedImportElements(declaration)
@@ -328,9 +327,8 @@ func (file *fileNamespaces) scan() {
 			continue
 		}
 		declaration := statement.AsImportDeclaration()
-		if declaration == nil ||
-			declaration.ModuleSpecifier == nil ||
-			!rstestUtils.IsRstestCoreImportModule(declaration.ModuleSpecifier.Text()) {
+		specifier, ok := testFramework.ImportDeclarationModuleSpecifier(declaration)
+		if !ok || !rstestUtils.IsRstestCoreImportModule(specifier) {
 			continue
 		}
 		for _, element := range namedImportElements(declaration) {
@@ -421,9 +419,8 @@ func isRstestNamespaceSpecifier(element *ast.Node) bool {
 		return false
 	}
 	declaration := testFramework.FindImportDeclaration(element)
-	if declaration == nil ||
-		declaration.ModuleSpecifier == nil ||
-		!rstestUtils.IsRstestCoreImportModule(declaration.ModuleSpecifier.Text()) {
+	specifierText, ok := testFramework.ImportDeclarationModuleSpecifier(declaration)
+	if !ok || !rstestUtils.IsRstestCoreImportModule(specifierText) {
 		return false
 	}
 	imported := specifier.Name()

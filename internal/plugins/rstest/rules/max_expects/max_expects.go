@@ -11,7 +11,7 @@ func isCountedExpectCall(parsed *rstestUtils.ParsedRstestExpectCall) bool {
 	if parsed == nil ||
 		parsed.Reason != rstestUtils.RstestExpectParseReasonNone ||
 		parsed.MatcherEntry == nil ||
-		parsed.Head == nil {
+		(parsed.Head == nil && parsed.HeadTag == nil) {
 		return false
 	}
 

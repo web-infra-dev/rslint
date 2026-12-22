@@ -34,6 +34,7 @@ func TestNoDeprecatedFunctionsRule(t *testing.T) {
 			{Code: `arr[0].jest.resetModuleRegistry()`, Settings: jestSettings("21")},
 			{Code: `(/a/).jest.addMatchers()`, Settings: jestSettings("24")},
 			{Code: `re!.jest.runTimersToTime()`, Settings: jestSettings("22")},
+			{Code: "jest`foo`.resetModuleRegistry()", Settings: jestSettings("21")},
 		},
 		[]rule_tester.InvalidTestCase{
 			// jest.resetModuleRegistry -> jest.resetModules (Jest 21)

@@ -118,6 +118,7 @@ func TestPreferExpectAssertionsExtras(t *testing.T) {
 	directive := rstestImport + "test('t', function () { 'use strict'; run(); });"
 	directiveWithoutSemicolon := rstestImport + "test('t', () => {\n  'use strict'\n  run();\n});"
 	matcherNamedAssertions := rstestImport + "test('t', () => { expect(value).assertions(1); });"
+	taggedTemplateAssertions := rstestImport + "test('t', () => { expect`hello`.assertions(1); });"
 	logicalFirst := rstestImport + "test('t', () => { strict && expect.hasAssertions(); run(); });"
 	conditionalFirst := rstestImport + "test('t', () => { strict ? expect.assertions(1) : null; run(); });"
 	parameterDefault := rstestImport + "test('t', (context = expect.hasAssertions()) => { run(); });"
@@ -301,6 +302,7 @@ func TestPreferExpectAssertionsExtras(t *testing.T) {
 				},
 			}),
 			invalid(matcherNamedAssertions, missing(matcherNamedAssertions, "test('t', () => { expect(value).assertions(1); })", "() => {", "expect")),
+			invalid(taggedTemplateAssertions, missing(taggedTemplateAssertions, "test('t', () => { expect`hello`.assertions(1); })", "() => {", "expect")),
 			invalid(logicalFirst, missing(logicalFirst, "test('t', () => { strict && expect.hasAssertions(); run(); })", "() => {", "expect")),
 			invalid(conditionalFirst, missing(conditionalFirst, "test('t', () => { strict ? expect.assertions(1) : null; run(); })", "() => {", "expect")),
 			invalid(parameterDefault, missing(parameterDefault, "test('t', (context = expect.hasAssertions()) => { run(); })", "=> {", "expect")),

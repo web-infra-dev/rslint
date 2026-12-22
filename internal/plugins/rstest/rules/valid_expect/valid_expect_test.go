@@ -60,6 +60,12 @@ func TestValidExpectRule(t *testing.T) {
 
 			// Async assertions awaited or returned.
 			{Code: `test("t", async () => { await expect(p).resolves.toBe(1); });`},
+			// Direct tagged-template expect passes a template strings array, so
+			// `.resolves`/`.rejects` throw synchronously rather than returning a
+			// promise to await (matching upstream vitest valid-expect).
+			{Code: "test(\"t\", async () => { expect`hello`.resolves.toHaveLength(1); });"},
+			{Code: "test(\"t\", async () => { expect.soft`hello`.resolves.toHaveLength(1); });"},
+			{Code: "test(\"t\", async () => { expect`hello`.rejects.toThrow(); });"},
 			{Code: `test("t", () => { return expect(p).rejects.toThrow(); });`},
 			{Code: `test("t", async () => { await expect(p).resolves.to.be.true; });`},
 			{Code: `test("t", () => { return expect(p).resolves.to.be.true; });`},
@@ -79,6 +85,7 @@ func TestValidExpectRule(t *testing.T) {
 			{Code: `test("t", () => { return expect(p).resolves.to.be.a("string").that.contains("x"); });`},
 			{Code: `expect(value).not.toBe(1);`},
 			{Code: `test("t", async () => { await expect.poll(() => value).toBe(1); });`},
+			{Code: `test("poll", async () => { await expect.poll(() => "hello").toHaveLength(5); });`},
 			// poll/element are not treated as async by valid-expect (matching
 			// vitest: only resolves/rejects modifiers and asyncMatchers require
 			// await), so a poll chain without await is not reported here.
@@ -170,6 +177,18 @@ func TestValidExpectRule(t *testing.T) {
 				Code: `expect(value).foo.toBe(1);`,
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "modifierUnknown"},
+				},
+			},
+			{
+				Code: "test(\"poll\", async () => { await expect.poll`hello`.toHaveLength(1); });",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "modifierUnknown", Line: 1, Column: 34, EndLine: 1, EndColumn: 68},
+				},
+			},
+			{
+				Code: "expect.element`hello`.toBeVisible();",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "modifierUnknown", Line: 1, Column: 1, EndLine: 1, EndColumn: 36},
 				},
 			},
 

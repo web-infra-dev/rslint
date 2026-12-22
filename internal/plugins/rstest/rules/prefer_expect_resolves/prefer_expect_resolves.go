@@ -17,7 +17,7 @@ var PreferExpectResolvesRule = shared.NewRule(shared.Config{
 		analysis := rstest.GetRstestCallAnalysis(ctx)
 		return func(node *ast.Node) *shared.ExpectCall {
 			parsed := analysis.ParseExpectCallThroughTransparentExpressions(node)
-			if parsed == nil || parsed.Entry != rstest.RstestExpectEntryCall ||
+			if parsed == nil || parsed.Head == nil || parsed.Entry != rstest.RstestExpectEntryCall ||
 				parsed.Reason != rstest.RstestExpectParseReasonNone || len(parsed.Matchers) != 1 ||
 				parsed.Matchers[0].Kind != rstest.RstestExpectMatcherCall || parsed.PromiseModifierEntry() != nil ||
 				rstest.RSTEST_BROWSER_ELEMENT_MATCHERS[parsed.Matcher] || parsed.Matcher == "toHaveTitle" || parsed.Matcher == "toHaveURL" {

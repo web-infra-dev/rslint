@@ -133,6 +133,10 @@ test('fixture plus expect destructured still counts as test callback', ({ value,
 });`,
 				Options: max1Option,
 			},
+			{
+				Code:    "test('tagged poll and element chains do not count', () => {\n  expect.poll`hello`.toHaveLength(1);\n  expect.element`hello`.toBeVisible();\n  expect(value).toBe(1);\n});",
+				Options: max1Option,
+			},
 
 			// ---- Dimension 4: chai property and multi-matcher chain count once ----
 			{
@@ -572,6 +576,13 @@ test('callback behind satisfies expression', (() => {
   expect(1).toBe(1);
   expect(2).toBe(2);
 })!);`,
+				Options: max1Option,
+				Errors: []rule_tester.InvalidTestCaseError{
+					exceededMaxError(2, 1, 3, 3),
+				},
+			},
+			{
+				Code:    "test('tagged-template assertions count', () => {\n  expect`a`.toHaveLength(1);\n  expect`b`.toHaveLength(1);\n});",
 				Options: max1Option,
 				Errors: []rule_tester.InvalidTestCaseError{
 					exceededMaxError(2, 1, 3, 3),

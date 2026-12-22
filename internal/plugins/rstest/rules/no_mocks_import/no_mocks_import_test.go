@@ -25,6 +25,8 @@ func TestNoMocksImport(t *testing.T) {
 			{Code: `require()`},
 			{Code: `var path = "./__mocks__.js"; require(path)`},
 			{Code: `entirelyDifferent(fn)`},
+			{Code: `import x from (foo)`},
+			{Code: `import x from 123`},
 		},
 		[]rule_tester.InvalidTestCase{
 			{

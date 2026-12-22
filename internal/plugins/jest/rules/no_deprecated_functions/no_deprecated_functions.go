@@ -93,6 +93,11 @@ var NoDeprecatedFunctionsRule = rule.Rule{
 				if len(entries) < 2 {
 					return
 				}
+				for _, entry := range entries {
+					if entry.Call != nil || entry.TaggedTemplate != nil {
+						return
+					}
+				}
 
 				chain := utils.JoinJestFnMemberEntries(entries)
 				replacement, ok := depMap[chain]

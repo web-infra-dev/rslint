@@ -24,6 +24,10 @@ func TestRequireAwaitedExpectPollExtras(t *testing.T) {
 			// ---- A. The two positions upstream accepts ----
 			// Locks in upstream isHandled arm 1: AwaitExpression.
 			{Code: `async function run() { await expect.poll(() => el).toBeVisible(); }`},
+			// Tagged-template `expect.poll` passes a template strings array and
+			// throws synchronously instead of returning a polling promise.
+			{Code: "expect.poll`hello`.toHaveLength(1);"},
+			{Code: "expect.element`hello`.toBeVisible();"},
 			{Code: `async function run() { await expect.element(el).toBeVisible(); }`},
 			// Locks in upstream isHandled arm 2: ReturnStatement.
 			{Code: `function run() { return expect.poll(() => el).toBeVisible(); }`},

@@ -28,6 +28,7 @@ func TestRstestResolvesExtras(t *testing.T) {
 		"function run(expect: any) { expect(await p).toBe(1); }",
 		"let { expect } = require('@rstest/core'); expect = replacement; expect(await p).toBe(1);",
 		"expect().nothing();", "expect.hasAssertions();",
+		"expect`hello`.toHaveLength(1);", "expect`hello`.resolves.toHaveLength(1);",
 	} {
 		valid = append(valid, rule_tester.ValidTestCase{Code: code})
 	}

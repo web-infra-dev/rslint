@@ -77,7 +77,7 @@ func getMemberEntries(
 	case ast.KindPropertyAccessExpression:
 		property := node.AsPropertyAccessExpression()
 		left := getMemberEntries(property.Expression, throughTransparentExpressions, matchRoot)
-		if len(left) == 0 {
+		if len(left) == 0 || (left[len(left)-1].TaggedTemplate != nil && left[len(left)-1].Call != nil) {
 			return nil
 		}
 		nameNode := property.Name()
@@ -91,7 +91,8 @@ func getMemberEntries(
 	case ast.KindElementAccessExpression:
 		element := node.AsElementAccessExpression()
 		left := getMemberEntries(element.Expression, throughTransparentExpressions, matchRoot)
-		if len(left) == 0 || element.ArgumentExpression == nil {
+		if len(left) == 0 || element.ArgumentExpression == nil ||
+			(left[len(left)-1].TaggedTemplate != nil && left[len(left)-1].Call != nil) {
 			return nil
 		}
 		var nameNode *ast.Node
@@ -109,12 +110,32 @@ func getMemberEntries(
 		return nil
 	case ast.KindCallExpression:
 		entries := getMemberEntries(node.AsCallExpression().Expression, throughTransparentExpressions, matchRoot)
-		if len(entries) > 0 {
-			entries[len(entries)-1].Call = node
+		if len(entries) == 0 {
+			return nil
 		}
+		last := &entries[len(entries)-1]
+		if last.TaggedTemplate != nil && last.Call != nil {
+			return nil
+		}
+		last.Call = node
 		return entries
 	case ast.KindTaggedTemplateExpression:
-		return getMemberEntries(node.AsTaggedTemplateExpression().Tag, throughTransparentExpressions, matchRoot)
+		// Only a call-free, tag-free member chain may be invoked as a template
+		// tag (e.g. `expect`hello`.toHaveLength(1)` or `test.each`table`(...)`).
+		// Tagging the result of a prior call or tag (e.g.
+		// `expect(a > b)`foo`.toBe(true)` or `it.each`a``b`(...)`) invokes an
+		// opaque return value and breaks the chain.
+		entries := getMemberEntries(node.AsTaggedTemplateExpression().Tag, throughTransparentExpressions, matchRoot)
+		if len(entries) == 0 {
+			return nil
+		}
+		for _, entry := range entries {
+			if entry.Call != nil || entry.TaggedTemplate != nil {
+				return nil
+			}
+		}
+		entries[len(entries)-1].TaggedTemplate = node
+		return entries
 	default:
 		return nil
 	}

@@ -326,3 +326,55 @@ func TestResolveModuleRequireBinding(t *testing.T) {
 		})
 	}
 }
+
+func TestImportDeclarationModuleSpecifierAndNonStringImports(t *testing.T) {
+	if got, ok := ImportDeclarationModuleSpecifier(nil); ok || got != "" {
+		t.Fatalf("ImportDeclarationModuleSpecifier(nil) = (%q, %v), want (\"\", false)", got, ok)
+	}
+
+	for _, tc := range []struct {
+		code   string
+		want   string
+		wantOK bool
+	}{
+		{`import { expect } from "@rstest/core";`, "@rstest/core", true},
+		{`import { expect } from (foo);`, "", false},
+		{`import { expect } from 123;`, "", false},
+	} {
+		t.Run(tc.code, func(t *testing.T) {
+			sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
+				FileName: "/test.ts",
+				PathKey:  "/test.ts",
+			}, tc.code, core.ScriptKindTS)
+			if len(sourceFile.Statements.Nodes) == 0 || sourceFile.Statements.Nodes[0].Kind != ast.KindImportDeclaration {
+				t.Fatalf("expected import declaration in %q", tc.code)
+			}
+			got, ok := ImportDeclarationModuleSpecifier(sourceFile.Statements.Nodes[0].AsImportDeclaration())
+			if ok != tc.wantOK || got != tc.want {
+				t.Fatalf("ImportDeclarationModuleSpecifier = (%q, %v), want (%q, %v)", got, ok, tc.want, tc.wantOK)
+			}
+		})
+	}
+
+	// Non-string module specifiers must not panic when resolving createRequire bindings.
+	for _, code := range []string{
+		`import { createRequire } from (foo); const require = createRequire(import.meta.url); const r = require("@rstest/core");`,
+		`import * as mod from (foo); const require = mod.createRequire(import.meta.url); const r = require("@rstest/core");`,
+		`import mod from (foo); const require = mod.createRequire(import.meta.url); const r = require("@rstest/core");`,
+	} {
+		t.Run(code, func(t *testing.T) {
+			sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
+				FileName: "/test.ts",
+				PathKey:  "/test.ts",
+			}, code, core.ScriptKindTS)
+			binder.BindSourceFile(sourceFile)
+			reqCall := findRequireCallForModule(sourceFile, "@rstest/core")
+			if reqCall == nil {
+				t.Fatal("expected a require call")
+			}
+			if IsModuleRequireCallModules(reqCall, []string{"@rstest/core"}) {
+				t.Fatal("non-string module specifier import must not resolve as node:module createRequire")
+			}
+		})
+	}
+}

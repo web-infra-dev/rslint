@@ -213,6 +213,9 @@ func findExpectModifiersAndMatcher(entries []ParsedJestFnMemberEntry) (
 
 	modifiers := make([]ParsedJestFnMemberEntry, 0, len(entries))
 	for _, member := range entries {
+		if member.TaggedTemplate != nil {
+			return nil, nil, ExpectParseReasonModifierUnknown
+		}
 		_, accessor := GetAccessorReceiverAndParent(&member)
 		if accessor == nil {
 			return nil, nil, ExpectParseReasonModifierUnknown
@@ -376,7 +379,7 @@ func isInvalidTaggedTemplateCall(callExpr *ast.CallExpression, members []string)
 // `x()`.
 func isOutermostJestCall(node *ast.Node, entries []ParsedJestFnMemberEntry) bool {
 	for _, entry := range entries[:len(entries)-1] {
-		if !IsMemberAccessNode(internalUtils.ESTreeParent(entry.Node)) {
+		if entry.TaggedTemplate != nil || !IsMemberAccessNode(internalUtils.ESTreeParent(entry.Node)) {
 			return false
 		}
 	}

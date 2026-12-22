@@ -282,6 +282,12 @@ func TestNoStandaloneExpectRule(t *testing.T) {
 					{MessageId: "unexpectedExpect", Line: 4, Column: 26, EndColumn: 54},
 				},
 			},
+			{
+				Code: "expect`hello`.toHaveLength(1);",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedExpect", Line: 1, Column: 1, EndColumn: 30},
+				},
+			},
 		},
 	)
 }

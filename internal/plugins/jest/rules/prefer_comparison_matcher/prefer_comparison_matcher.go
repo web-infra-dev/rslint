@@ -29,13 +29,14 @@ var PreferComparisonMatcherRule = shared.NewRule(shared.Config{
 		}
 	},
 	BuildFixes: func(ctx rule.RuleContext, match shared.Match) []rule.RuleFix {
-		_, accessor := testFramework.AccessorReceiverAndParent(&match.Expect.MatcherEntry)
+		receiver, accessor := testFramework.AccessorReceiverAndParent(&match.Expect.MatcherEntry)
 		if accessor == nil {
 			return nil
 		}
-		// Replacing across receiver parentheses would leave unmatched opening parentheses.
-		for receiver := accessor.Expression(); receiver != match.Expect.HeadCall; receiver = receiver.Expression() {
-			if receiver == nil || receiver.Kind == ast.KindParenthesizedExpression {
+		// Replacing across non-access receivers (such as parentheses or extra
+		// calls) would leave unmatched delimiters or drop intermediate invocations.
+		for ; receiver != match.Expect.HeadCall; receiver = receiver.Expression() {
+			if receiver == nil || !ast.IsAccessExpression(receiver) {
 				return nil
 			}
 		}

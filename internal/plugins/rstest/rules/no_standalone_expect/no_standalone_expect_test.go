@@ -234,6 +234,14 @@ describe("suite", () => {
 				Options: []any{map[string]any{"additionalTestBlockFunctions": []any{"t"}}},
 				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "unexpectedExpect"}},
 			},
+			{
+				Code:   "expect`hello`.toHaveLength(1);",
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unexpectedExpect"}},
+			},
+			{
+				Code:   "expect.soft`hello`.toHaveLength(1);",
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unexpectedExpect"}},
+			},
 		},
 	)
 }

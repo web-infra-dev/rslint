@@ -30,9 +30,10 @@ const (
 
 // MemberEntry describes one segment in a test API member chain.
 type MemberEntry struct {
-	Name string
-	Node *ast.Node
-	Call *ast.Node
+	Name           string
+	Node           *ast.Node
+	Call           *ast.Node
+	TaggedTemplate *ast.Node
 }
 
 // ParsedCall is the framework-neutral portion of a parsed test API call.

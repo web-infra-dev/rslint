@@ -401,11 +401,10 @@ func isRstestNamespaceImportSymbol(symbol *ast.Symbol) bool {
 		if declaration == nil || declaration.Kind != ast.KindNamespaceImport {
 			continue
 		}
-		importDeclaration := testFramework.FindImportDeclaration(declaration)
-		if importDeclaration == nil || importDeclaration.ModuleSpecifier == nil {
+		specifier, ok := testFramework.ImportDeclarationModuleSpecifier(testFramework.FindImportDeclaration(declaration))
+		if !ok {
 			continue
 		}
-		specifier := importDeclaration.ModuleSpecifier.Text()
 		if rstestUtils.IsRstestCoreImportModule(specifier) ||
 			specifier == rstestUtils.RstestPlaywrightImportModule {
 			return true

@@ -517,7 +517,9 @@ func isExpectHelperCall(node *ast.Node, rootName string) bool {
 		return false
 	}
 	entries := test_framework.GetMemberEntries(ast.SkipParentheses(node.AsCallExpression().Expression))
-	if len(entries) != 2 || entries[0].Name != rootName || entries[0].Call != nil {
+	if len(entries) != 2 || entries[0].Name != rootName ||
+		entries[0].Call != nil || entries[0].TaggedTemplate != nil ||
+		entries[1].Call != nil || entries[1].TaggedTemplate != nil {
 		return false
 	}
 	// The root name alone says nothing: for the test-context `expect` the root
