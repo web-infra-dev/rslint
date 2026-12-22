@@ -54,9 +54,18 @@ var JsxIndentRule = rule.Rule{
 		// upstream's `report(node, …)` anchors at `node.loc.start` which
 		// sits at the JsxText's raw start (right after the preceding `>`
 		// of the parent's opening tag).
+		//
+		// When `needed` is negative (reachable via a negative `indentSize`
+		// option such as `[-2]`), report the diagnostic without a fix —
+		// matching `reactutil.ReportIndentReplaceLeading`.
 		reportLiteral := func(node *ast.Node, needed, gotten int, fixed string) {
 			rawRange := core.NewTextRange(node.Pos(), node.End())
-			ctx.ReportRangeWithFixes(rawRange, reactutil.WrongIndentMessage(needed, gotten, indentType), rule.RuleFix{
+			msg := reactutil.WrongIndentMessage(needed, gotten, indentType)
+			if needed < 0 {
+				ctx.ReportRange(rawRange, msg)
+				return
+			}
+			ctx.ReportRangeWithFixes(rawRange, msg, rule.RuleFix{
 				Text:  fixed,
 				Range: rawRange,
 			})
@@ -226,8 +235,11 @@ var JsxIndentRule = rule.Rule{
 			if allMatch {
 				return
 			}
-			indentStr := strings.Repeat(string(indentChar), expected)
-			fixedText := replaceLeadingIndentInText(value, indentStr)
+			var fixedText string
+			if expected >= 0 {
+				indentStr := strings.Repeat(string(indentChar), expected)
+				fixedText = replaceLeadingIndentInText(value, indentStr)
+			}
 			for _, actualIndent := range indents {
 				reportLiteral(node, expected, actualIndent, fixedText)
 			}

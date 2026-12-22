@@ -96,11 +96,17 @@ func stringLiteralText(node *ast.Node) (string, bool) {
 }
 
 func jsxAttributeStringValue(sf *ast.SourceFile, node *ast.Node) (string, bool) {
-	if node == nil || node.Kind != ast.KindStringLiteral {
+	if node == nil || node.Kind != ast.KindStringLiteral || ast.IsUnterminatedLiteral(node) {
 		return "", false
 	}
 	raw := utils.TrimmedNodeText(sf, node)
-	// Use the JSX transform's code-point semantics, not Espree's uint16 truncation.
+	if len(raw) < 2 || (raw[0] != '"' && raw[0] != '\'') || raw[len(raw)-1] != raw[0] {
+		return "", false
+	}
+	// Read the raw interior rather than `literal.Text`: a comment between `=`
+	// and the quote makes tsgo fall back to JS string scanning (interpreting
+	// `\r`, `\uXXXX`, etc.), which is invalid for JSX attributes. Use the JSX
+	// transform's code-point semantics, not Espree's uint16 truncation.
 	return jsxtransforms.DecodeEntities(raw[1 : len(raw)-1]), true
 }
 
