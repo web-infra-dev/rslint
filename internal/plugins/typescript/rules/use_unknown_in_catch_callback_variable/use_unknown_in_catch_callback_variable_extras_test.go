@@ -156,3 +156,104 @@ func TestUseUnknownInCatchCallbackVariableCapturedValues(t *testing.T) {
 		{Code: "const methods = { current: 'catch' as const };\nconst key = methods.current;\nfunction change(value: { current: string }) {\n  value.current = 'then';\n}\nchange(methods);\nconst second = key + '';\nPromise.resolve(1)[second]((error: any) => {});\n", Errors: []rule_tester.InvalidTestCaseError{{MessageId: "useUnknown", Message: "Prefer the safe `: unknown` for a `catch` callback variable.", Line: 8, Column: 29, EndLine: 8, EndColumn: 39, Suggestions: []rule_tester.InvalidTestCaseSuggestion{{MessageId: "wrongTypeAnnotationSuggestion", Output: "const methods = { current: 'catch' as const };\nconst key = methods.current;\nfunction change(value: { current: string }) {\n  value.current = 'then';\n}\nchange(methods);\nconst second = key + '';\nPromise.resolve(1)[second]((error: unknown) => {});\n"}}}}},
 	})
 }
+
+func TestUseUnknownInCatchCallbackVariableEmptyTupleRest(t *testing.T) {
+	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &UseUnknownInCatchCallbackVariableRule, []rule_tester.ValidTestCase{
+		{Code: "Promise.reject(new Error('fail')).catch((...args: readonly [unknown]) => {});"},
+		{Code: "Promise.reject(new Error('fail')).catch((...args: [...unknown[]]) => {});"},
+		{Code: "Promise.reject('fail').catch(function (this: void) {});"},
+		{Code: "Promise.reject('fail').catch(function (this: void, err: unknown) {});"},
+		{Code: "Promise.reject('fail').catch(function (this: void, ...args: [unknown]) {});"},
+	}, []rule_tester.InvalidTestCase{
+		{
+			Code: "Promise.reject(new Error('fail')).catch((...args: []) => {});",
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "useUnknown",
+				Message:   "Prefer the safe `: unknown` for a `catch` callback variable.",
+				Line:      1,
+				Column:    42,
+				EndLine:   1,
+				EndColumn: 53,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: "wrongRestTypeAnnotationSuggestion",
+					Output:    "Promise.reject(new Error('fail')).catch((...args: [unknown]) => {});",
+				}},
+			}},
+		},
+		{
+			Code: "Promise.reject(new Error('fail')).catch((...args: readonly []) => {});",
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "useUnknown",
+				Message:   "Prefer the safe `: unknown` for a `catch` callback variable.",
+				Line:      1,
+				Column:    42,
+				EndLine:   1,
+				EndColumn: 62,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: "wrongRestTypeAnnotationSuggestion",
+					Output:    "Promise.reject(new Error('fail')).catch((...args: [unknown]) => {});",
+				}},
+			}},
+		},
+		{
+			Code: "Promise.resolve().then(() => {}, (...args: []) => {});",
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "useUnknown",
+				Message:   "Prefer the safe `: unknown` for a `then` rejection callback variable.",
+				Line:      1,
+				Column:    35,
+				EndLine:   1,
+				EndColumn: 46,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: "wrongRestTypeAnnotationSuggestion",
+					Output:    "Promise.resolve().then(() => {}, (...args: [unknown]) => {});",
+				}},
+			}},
+		},
+		{
+			Code: "Promise.reject('fail').catch(function (this: void, ...args: []) {});",
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "useUnknown",
+				Message:   "Prefer the safe `: unknown` for a `catch` callback variable.",
+				Line:      1,
+				Column:    52,
+				EndLine:   1,
+				EndColumn: 63,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: "wrongRestTypeAnnotationSuggestion",
+					Output:    "Promise.reject('fail').catch(function (this: void, ...args: [unknown]) {});",
+				}},
+			}},
+		},
+		{
+			Code: "Promise.reject('fail').catch(function (this: void, err: Error) {});",
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "useUnknown",
+				Message:   "Prefer the safe `: unknown` for a `catch` callback variable.",
+				Line:      1,
+				Column:    52,
+				EndLine:   1,
+				EndColumn: 62,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: "wrongTypeAnnotationSuggestion",
+					Output:    "Promise.reject('fail').catch(function (this: void, err: unknown) {});",
+				}},
+			}},
+		},
+		{
+			Code: "Promise.reject('fail').catch(function (this: void, err) {});",
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "useUnknown",
+				Message:   "Prefer the safe `: unknown` for a `catch` callback variable.",
+				Line:      1,
+				Column:    52,
+				EndLine:   1,
+				EndColumn: 55,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: "addUnknownTypeAnnotationSuggestion",
+					Output:    "Promise.reject('fail').catch(function (this: void, err: unknown) {});",
+				}},
+			}},
+		},
+	})
+}

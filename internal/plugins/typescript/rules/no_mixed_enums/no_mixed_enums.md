@@ -41,6 +41,10 @@ enum Direction {
 }
 ```
 
+## Differences from Upstream
+
+When an enum is split across multiple declarations in an imported module and its first declaration is empty (for example, `export enum E {}` followed by `export enum E { A = 'a' }`), a `declare module` augmentation adding a conflicting member type (`enum E { B = 1 }`) is reported by rslint. Upstream only checks the symbol's `valueDeclaration` and skips the empty declaration without scanning subsequent enum declarations in the imported module.
+
 ## Original Documentation
 
 - [typescript-eslint: no-mixed-enums](https://typescript-eslint.io/rules/no-mixed-enums)

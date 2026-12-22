@@ -267,6 +267,44 @@ func TestConsistentReturnTypeAwareExtras(t *testing.T) {
 		{
 			Code: `async function f(b: boolean): Promise<void> { if (b) return; return; return Promise.resolve(); }`,
 		},
+		// cyclic thenable whose awaited union includes void.
+		{
+			Code: `interface Box<T> { then(cb: () => unknown): unknown; value?: T; }
+type LoopVoid = Box<LoopVoid | void>;
+async function f(flag: boolean): Promise<LoopVoid> {
+  if (flag) return {} as LoopVoid;
+  return;
+}`,
+		},
+		// finite thenable chain resolving to void at the unwrap budget boundary (100 levels).
+		{
+			Code: `type Chain99<T extends 0[] = []> =
+  T['length'] extends 99 ? void : Promise<Chain99<[0, ...T]>>;
+async function f(flag: boolean): Promise<Chain99> {
+  if (flag) return Promise.resolve();
+  return;
+}`,
+		},
+		// finite thenable chain resolving to void past the unwrap budget (101 levels)
+		// must not emit a false positive when the budget is exhausted.
+		{
+			Code: `type Chain100<T extends 0[] = []> =
+  T['length'] extends 100 ? void : Promise<Chain100<[0, ...T]>>;
+async function f(flag: boolean): Promise<Chain100> {
+  if (flag) return Promise.resolve();
+  return;
+}`,
+		},
+		// non-regular expanding generic thenable hits the unwrap budget cleanly
+		// without hanging or poisoning the checker.
+		{
+			Code: `interface Box<T> { then(cb: () => unknown): unknown; value?: T; }
+type Grow<T> = Box<Grow<[T]>>;
+async function f(flag: boolean): Promise<Grow<number>> {
+  if (flag) return {} as Grow<number>;
+  return;
+}`,
+		},
 	}, []rule_tester.InvalidTestCase{
 		// undefined calls are specified by default.
 		{
@@ -475,6 +513,43 @@ func TestConsistentReturnTypeAwareExtras(t *testing.T) {
 			Options: map[string]any{"treatUndefinedAsUnspecified": true},
 			Errors: []rule_tester.InvalidTestCaseError{
 				{MessageId: "missingReturnValue", Message: "Function 'f' expected a return value.", Line: 1, Column: 66, EndLine: 1, EndColumn: 73},
+			},
+		},
+		// direct cyclic thenable is not Promise<void> and must not stack overflow.
+		{
+			Code: `interface Box<T> { then(cb: () => unknown): unknown; value?: T; }
+type Loop = Box<Loop>;
+async function f(flag: boolean): Promise<Loop> {
+  if (flag) return {} as Loop;
+  return;
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "missingReturnValue", Message: "Async function 'f' expected a return value.", Line: 5, Column: 3, EndLine: 5, EndColumn: 10},
+			},
+		},
+		// mutually cyclic thenables are not Promise<void> and must not stack overflow.
+		{
+			Code: `interface A<T> { then(cb: () => unknown): unknown; a?: T; }
+interface B<T> { then(cb: () => unknown): unknown; b?: T; }
+type CycleA = A<B<CycleA>>;
+async function f(flag: boolean): Promise<CycleA> {
+  if (flag) return {} as CycleA;
+  return;
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "missingReturnValue", Message: "Async function 'f' expected a return value.", Line: 6, Column: 3, EndLine: 6, EndColumn: 10},
+			},
+		},
+		// finite thenable chain confirmed non-void right at the unwrap budget boundary (100 levels).
+		{
+			Code: `type ChainNum99<T extends 0[] = []> =
+  T['length'] extends 99 ? number : Promise<ChainNum99<[0, ...T]>>;
+async function f(flag: boolean): Promise<ChainNum99> {
+  if (flag) return 1 as any;
+  return;
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "missingReturnValue", Message: "Async function 'f' expected a return value.", Line: 5, Column: 3, EndLine: 5, EndColumn: 10},
 			},
 		},
 	})

@@ -78,12 +78,16 @@ var UseUnknownInCatchCallbackVariableRule = rule.CreateRule(rule.Rule{
 					firstParamType := checker.Checker_getTypeOfSymbol(ctx.TypeChecker, firstParam)
 					decl := firstParam.ValueDeclaration()
 
-					if decl != nil && decl.AsParameterDeclaration().DotDotDotToken != nil {
+					if decl != nil && ast.IsParameterDeclaration(decl) && decl.AsParameterDeclaration().DotDotDotToken != nil {
 						// a rest arg that's not an array or tuple should definitely be flagged.
 						if !checker.Checker_isArrayOrTupleType(ctx.TypeChecker, firstParamType) {
 							return true
 						}
-						firstParamType = checker.Checker_getTypeArguments(ctx.TypeChecker, firstParamType)[0]
+						typeArgs := checker.Checker_getTypeArguments(ctx.TypeChecker, firstParamType)
+						if len(typeArgs) == 0 {
+							return true
+						}
+						firstParamType = typeArgs[0]
 					}
 
 					if !utils.IsTypeFlagSet(firstParamType, checker.TypeFlagsUnknown) {
@@ -174,7 +178,14 @@ var UseUnknownInCatchCallbackVariableRule = rule.CreateRule(rule.Rule{
 				}
 
 				for _, flagged := range collectFlaggedNodes(expr.Arguments.Nodes[argIndexToCheck]) {
-					catchParamNode := flagged.Parameters()[0]
+					params := flagged.Parameters()
+					for len(params) > 0 && ast.IsThisParameter(params[0]) {
+						params = params[1:]
+					}
+					if len(params) == 0 {
+						continue
+					}
+					catchParamNode := params[0]
 					catchParam := catchParamNode.AsParameterDeclaration()
 					catchVariable := catchParam.Name()
 					catchTypeAnnotation := catchParam.Type

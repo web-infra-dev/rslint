@@ -743,34 +743,50 @@ func collectInferredObjectSpreadExpressionUsages(tc *checker.Checker, expression
 	return collectInferredObjectSpreadUsagesWorker(tc, nil, expression)
 }
 
+// unwrapTransparentLegacyExpression peels parentheses and transparent wrapper
+// expressions (`!`, `satisfies`, optional `await`, `as const`, partially
+// emitted). It returns ok=false when an opaque non-const type assertion stops
+// traversal.
+func unwrapTransparentLegacyExpression(expression *ast.Node, unwrapAwait bool) (*ast.Node, bool) {
+	for expression != nil {
+		expression = ast.SkipParentheses(expression)
+		switch expression.Kind {
+		case ast.KindNonNullExpression, ast.KindSatisfiesExpression, ast.KindPartiallyEmittedExpression:
+			expression = expression.Expression()
+			continue
+		case ast.KindAwaitExpression:
+			if unwrapAwait {
+				expression = expression.Expression()
+				continue
+			}
+		case ast.KindAsExpression, ast.KindTypeAssertionExpression:
+			if ast.IsConstTypeReference(expression.Type()) {
+				expression = expression.Expression()
+				continue
+			}
+			return nil, false
+		}
+		break
+	}
+	return expression, true
+}
+
 // collectSimpleLegacyObjectSpreadUsages handles the dominant compatibility
 // shape without constructing the general return-flow walker: an inferred
 // expression-bodied function (or default initializer) whose result is one
 // object literal with one direct spread. The general path remains responsible
 // for nested spreads, branches, calls, selections, and destructuring.
 func collectSimpleLegacyObjectSpreadUsages(tc *checker.Checker, expression *ast.Node) (map[*ast.Node]int, bool) {
-	for expression != nil {
-		expression = ast.SkipParentheses(expression)
-		switch expression.Kind {
-		case ast.KindNonNullExpression, ast.KindSatisfiesExpression,
-			ast.KindAwaitExpression, ast.KindPartiallyEmittedExpression:
-			expression = expression.Expression()
-			continue
-		case ast.KindAsExpression, ast.KindTypeAssertionExpression:
-			if ast.IsConstTypeReference(expression.Type()) {
-				expression = expression.Expression()
-				continue
-			}
-			return nil, true
-		}
-		break
+	unwrapped, ok := unwrapTransparentLegacyExpression(expression, true)
+	if !ok {
+		return nil, true
 	}
-	if expression == nil || expression.Kind != ast.KindObjectLiteralExpression {
+	if unwrapped == nil || unwrapped.Kind != ast.KindObjectLiteralExpression {
 		return nil, false
 	}
 
 	var spreadExpression *ast.Node
-	for _, property := range expression.AsObjectLiteralExpression().Properties.Nodes {
+	for _, property := range unwrapped.AsObjectLiteralExpression().Properties.Nodes {
 		if property.Kind == ast.KindSpreadAssignment {
 			if spreadExpression != nil {
 				return nil, false
@@ -880,12 +896,95 @@ func collectInferredObjectSpreadUsagesWorker(tc *checker.Checker, node *ast.Node
 			usages[name] += delta
 		}
 	}
-	collectAlternatives := func(expressions []*ast.Node, alternativesRemainDistinct bool) {
-		actions := make([]func(), 0, len(expressions))
-		for _, expression := range expressions {
-			actions = append(actions, func() { collectExpression(expression) })
+	collectAlternativeExpressions := func(expressions []*ast.Node, allowSubsumption bool, firstCanSubsume bool, alternativesRemainDistinct bool) {
+		if len(expressions) == 0 {
+			return
 		}
-		collectAlternativeActions(actions, alternativesRemainDistinct)
+		if len(expressions) == 1 {
+			collectExpression(expressions[0])
+			return
+		}
+		if !allowSubsumption && alternativesRemainDistinct {
+			for _, expression := range expressions {
+				collectExpression(expression)
+			}
+			return
+		}
+		before := cloneUsages(usages)
+		branchDeltas := make([]map[*ast.Node]int, len(expressions))
+		hasAnyDelta := false
+		for index, expression := range expressions {
+			usages = cloneUsages(before)
+			collectExpression(expression)
+			var delta map[*ast.Node]int
+			for name, count := range usages {
+				if diff := count - before[name]; diff > 0 {
+					if delta == nil {
+						delta = make(map[*ast.Node]int)
+					}
+					delta[name] = diff
+					hasAnyDelta = true
+				}
+			}
+			branchDeltas[index] = delta
+		}
+		usages = before
+		if !hasAnyDelta {
+			return
+		}
+
+		// Pre-compute competing non-delta branch types once (O(B)) and short-
+		// circuit immediately if any competing branch is a universal supertype.
+		var competingTypes []*checker.Type
+		if allowSubsumption {
+			for otherIndex, otherExpr := range expressions {
+				if (otherIndex == 0 && !firstCanSubsume) || len(branchDeltas[otherIndex]) != 0 || otherExpr == nil {
+					continue
+				}
+				otherType := tc.GetTypeAtLocation(otherExpr)
+				if otherType == nil {
+					continue
+				}
+				if isUniversalLegacySupertype(tc, otherType) {
+					return
+				}
+				competingTypes = append(competingTypes, otherType)
+			}
+		}
+
+		var maxDeltas map[*ast.Node]int
+		for index, delta := range branchDeltas {
+			if len(delta) == 0 {
+				continue
+			}
+			for name, diff := range delta {
+				if len(competingTypes) != 0 && legacyTopLevelBranchSubsumedByAny(tc, expressions[index], name, competingTypes) {
+					continue
+				}
+				if alternativesRemainDistinct {
+					if usages == nil {
+						usages = make(map[*ast.Node]int)
+					}
+					usages[name] += diff
+				} else {
+					if maxDeltas == nil {
+						maxDeltas = make(map[*ast.Node]int)
+					}
+					if diff > maxDeltas[name] {
+						maxDeltas[name] = diff
+					}
+				}
+			}
+		}
+		for name, delta := range maxDeltas {
+			if usages == nil {
+				usages = make(map[*ast.Node]int)
+			}
+			usages[name] += delta
+		}
+	}
+	collectAlternatives := func(expressions []*ast.Node, alternativesRemainDistinct bool) {
+		collectAlternativeExpressions(expressions, true, true, alternativesRemainDistinct)
 	}
 	type callArgumentGroup struct {
 		returnCount int
@@ -909,9 +1008,12 @@ func collectInferredObjectSpreadUsagesWorker(tc *checker.Checker, node *ast.Node
 				group.arguments = append(group.arguments, argument)
 			}
 		}
-		for _, group := range groups {
+		for groupKey, group := range groups {
 			before := cloneUsages(usages)
-			collectAlternatives(group.arguments, false)
+			// Intersection return groups (`A & B`) retain both operands rather
+			// than subtype-reducing one into the other; only deduplicate
+			// repeated uses of the same enclosing type parameter.
+			collectAlternativeExpressions(group.arguments, groupKey.Kind != ast.KindIntersectionType, true, false)
 			if group.returnCount <= 1 {
 				continue
 			}
@@ -1544,7 +1646,9 @@ func collectInferredObjectSpreadUsagesWorker(tc *checker.Checker, node *ast.Node
 		case ast.KindBinaryExpression:
 			binary := expression.AsBinaryExpression()
 			switch binary.OperatorToken.Kind {
-			case ast.KindAmpersandAmpersandToken, ast.KindBarBarToken, ast.KindQuestionQuestionToken:
+			case ast.KindAmpersandAmpersandToken:
+				collectAlternativeExpressions([]*ast.Node{binary.Left, binary.Right}, true, false, utils.IsUnionType(tc.GetTypeAtLocation(expression)))
+			case ast.KindBarBarToken, ast.KindQuestionQuestionToken:
 				collectAlternatives([]*ast.Node{binary.Left, binary.Right}, utils.IsUnionType(tc.GetTypeAtLocation(expression)))
 			case ast.KindCommaToken, ast.KindEqualsToken:
 				collectExpression(binary.Right)
@@ -1573,11 +1677,15 @@ func collectInferredObjectSpreadUsagesWorker(tc *checker.Checker, node *ast.Node
 			}
 
 		case ast.KindCallExpression:
-			collectCallArguments(expression, expression.AsCallExpression().Arguments.Nodes, 0)
+			if args := expression.Arguments(); len(args) > 0 {
+				collectCallArguments(expression, args, 0)
+			}
 			collectResolvedFunction(expression)
 
 		case ast.KindNewExpression:
-			collectCallArguments(expression, expression.AsNewExpression().Arguments.Nodes, 0)
+			if args := expression.Arguments(); len(args) > 0 {
+				collectCallArguments(expression, args, 0)
+			}
 
 		case ast.KindTaggedTemplateExpression:
 			tagged := expression.AsTaggedTemplateExpression()
@@ -1617,6 +1725,101 @@ func collectInferredObjectSpreadUsagesWorker(tc *checker.Checker, node *ast.Node
 		collectFunction(node)
 	}
 	return usages
+}
+
+func isEmptyObjectType(tc *checker.Checker, t *checker.Type) bool {
+	return t != nil &&
+		utils.IsObjectType(t) &&
+		checker.Type_objectFlags(t)&checker.ObjectFlagsMapped == 0 &&
+		len(checker.Checker_getPropertiesOfType(tc, t)) == 0 &&
+		len(checker.Checker_getIndexInfosOfType(tc, t)) == 0 &&
+		len(utils.GetCallSignatures(tc, t)) == 0 &&
+		len(utils.GetConstructSignatures(tc, t)) == 0
+}
+
+func isUniversalLegacySupertype(tc *checker.Checker, otherType *checker.Type) bool {
+	if otherType == nil {
+		return false
+	}
+	if utils.IsTypeFlagSet(otherType, checker.TypeFlagsAny|checker.TypeFlagsUnknown) {
+		return true
+	}
+	nonNullOther := tc.GetNonNullableType(otherType)
+	return isEmptyObjectType(tc, nonNullOther) &&
+		checker.Type_objectFlags(nonNullOther)&checker.ObjectFlagsFreshLiteral == 0
+}
+
+type legacySpreadBranchKind uint8
+
+const (
+	legacySpreadNested legacySpreadBranchKind = iota
+	legacySpreadDirectSingle
+	legacySpreadDirectMultiProperty
+)
+
+// classifyTopLevelLegacySpread reports whether expression is a top-level object
+// literal directly spreading typeParamName rather than a nested container such
+// as `{ nested: { ...x } }` or `[{ ...x }]`.
+func classifyTopLevelLegacySpread(tc *checker.Checker, expression *ast.Node, typeParamName *ast.Node) legacySpreadBranchKind {
+	unwrapped, ok := unwrapTransparentLegacyExpression(expression, false)
+	if !ok || unwrapped == nil || unwrapped.Kind != ast.KindObjectLiteralExpression {
+		return legacySpreadNested
+	}
+	properties := unwrapped.AsObjectLiteralExpression().Properties.Nodes
+	hasDirectTypeParamSpread := false
+	for _, property := range properties {
+		if property.Kind == ast.KindSpreadAssignment {
+			spreadExpr := property.AsSpreadAssignment().Expression
+			if usages := collectLegacyNullableSpreadUsages(tc, spreadExpr); usages[typeParamName] > 0 {
+				hasDirectTypeParamSpread = true
+				continue
+			}
+			if containsObjectSpreadSyntax(spreadExpr) {
+				return legacySpreadNested
+			}
+			continue
+		}
+		if containsObjectSpreadSyntax(property) {
+			return legacySpreadNested
+		}
+	}
+	if !hasDirectTypeParamSpread {
+		return legacySpreadNested
+	}
+	if len(properties) == 1 {
+		return legacySpreadDirectSingle
+	}
+	return legacySpreadDirectMultiProperty
+}
+
+// legacyTopLevelBranchSubsumedByAny reports whether any non-universal competing
+// branch type subsumes a top-level spread branch (e.g. `T | {}` or
+// `(T & { a: number }) | { a: number }`). Nested containers are not checked
+// against tsgo's erased `{}` property types to avoid false positives against
+// `object` or all-optional targets.
+func legacyTopLevelBranchSubsumedByAny(tc *checker.Checker, branchExpr *ast.Node, typeParamName *ast.Node, competingTypes []*checker.Type) bool {
+	kind := classifyTopLevelLegacySpread(tc, branchExpr, typeParamName)
+	if kind == legacySpreadNested {
+		return false
+	}
+	var branchType *checker.Type
+	if kind != legacySpreadDirectSingle {
+		branchType = tc.GetTypeAtLocation(branchExpr)
+	}
+	if kind == legacySpreadDirectSingle || isEmptyObjectType(tc, branchType) {
+		if typeParamType := tc.GetTypeAtLocation(typeParamName); typeParamType != nil {
+			branchType = tc.GetNonNullableType(typeParamType)
+		}
+	}
+	if branchType == nil || utils.IsTypeFlagSet(branchType, checker.TypeFlagsAny|checker.TypeFlagsNever) {
+		return false
+	}
+	for _, otherType := range competingTypes {
+		if checker.Checker_isTypeStrictSubtypeOf(tc, branchType, otherType) {
+			return true
+		}
+	}
+	return false
 }
 
 // needsLegacyObjectSpreadRecovery identifies the one default mismatch behind

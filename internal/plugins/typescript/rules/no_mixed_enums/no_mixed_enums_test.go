@@ -3,8 +3,12 @@ package no_mixed_enums
 import (
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/bundled"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
+	"github.com/web-infra-dev/rslint/internal/testutil/txtarfs"
 )
 
 func TestNoMixedEnumsRule(t *testing.T) {
@@ -245,6 +249,40 @@ namespace Different {
       B = 'B',
     }
   }
+}
+    `},
+		{Code: `
+enum Foo {}
+enum Foo {
+  A = 1,
+}
+    `},
+		{Code: `
+namespace Bar {
+  export const x = 1;
+}
+enum Bar {
+  A = 1,
+}
+    `},
+		{Code: `
+interface Baz {
+  x: number;
+}
+enum Baz {
+  A = 1,
+}
+    `},
+		{Code: `
+namespace Qux {
+  export const x = 1;
+}
+enum Qux {}
+enum Qux {
+  A = 'a',
+}
+enum Qux {
+  B = 'b',
 }
     `},
 	}, []rule_tester.InvalidTestCase{
@@ -653,5 +691,145 @@ namespace Outer {
 				},
 			},
 		},
+		{
+			Code: `
+enum Foo {}
+enum Foo {
+  A = 1,
+  B = 'b',
+}
+      `,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "mixed",
+					Line:      5,
+					Column:    7,
+					EndColumn: 10,
+				},
+			},
+		},
+		{
+			Code: `
+enum Foo {}
+enum Foo {
+  A = 'a',
+}
+enum Foo {
+  B = 1,
+}
+      `,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "mixed",
+					Line:      7,
+					Column:    7,
+					EndColumn: 8,
+				},
+			},
+		},
+		{
+			Code: `
+namespace Bar {
+  export const x = 1;
+}
+enum Bar {
+  A = 1,
+  B = 'b',
+}
+      `,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "mixed",
+					Line:      7,
+					Column:    7,
+					EndColumn: 10,
+				},
+			},
+		},
+		{
+			Code: `
+interface Baz {
+  x: number;
+}
+enum Baz {
+  A = 1,
+  B = 'b',
+}
+      `,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "mixed",
+					Line:      7,
+					Column:    7,
+					EndColumn: 10,
+				},
+			},
+		},
+		{
+			Code: `
+namespace Qux {
+  export const x = 1;
+}
+enum Qux {}
+enum Qux {
+  A = 'a',
+}
+enum Qux {
+  B = 1,
+}
+      `,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "mixed",
+					Line:      10,
+					Column:    7,
+					EndColumn: 8,
+				},
+			},
+		},
 	})
+}
+
+func TestNoMixedEnumsCrossFileMergedEmptyEnum(t *testing.T) {
+	// When an imported module declares an empty enum followed by a non-empty
+	// enum of the same name, scanning past the empty declaration detects a
+	// conflicting module augmentation in another file.
+	archive := txtarfs.MustParseFile(t, "testdata/cross-file-merged-empty-enum.txtar")
+	mainSource, err := archive.ReadFile("main.ts")
+	if err != nil {
+		t.Fatalf("read main.ts from fixture archive: %v", err)
+	}
+	root := rule_tester.Root{
+		Dir: tspath.NormalizePath(archive.Materialize(t, "")),
+		FS:  bundled.WrapFS(osvfs.FS()),
+	}
+	rule_tester.RunRuleTester(root, "tsconfig.json", t, &NoMixedEnumsRule,
+		[]rule_tester.ValidTestCase{
+			{
+				FileName: "main.ts",
+				Code: `import { E } from './lib';
+
+declare module './lib' {
+  enum E {
+    B = 'b',
+  }
+}
+`,
+			},
+		},
+		[]rule_tester.InvalidTestCase{
+			{
+				FileName: "main.ts",
+				Code:     string(mainSource),
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "mixed",
+						Line:      5,
+						Column:    9,
+						EndColumn: 10,
+					},
+				},
+			},
+		},
+	)
 }
