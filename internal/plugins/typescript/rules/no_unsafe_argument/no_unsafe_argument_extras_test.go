@@ -2979,6 +2979,93 @@ function make1() {
 }
 `,
 		},
+		// Forward-referenced callbacks passed through symbol-bearing wrappers
+		// (shorthand/property objects, unary `!`/`typeof`, comparisons, string `+`,
+		// arrays, type queries in `as`, or called directly as callee) must not skip
+		// checking the referenced initializer or callee.
+		{
+			Code: `
+declare function register(event: { handler: Handler }): void;
+declare function takeBool(b: boolean): void;
+declare function takeStr(s: string): void;
+declare function takeArr(xs: Array<{ handler: Handler }>): void;
+declare function logId(id: string | undefined): void;
+type Handler = (event: { data?: { id: string } }) => void;
+type StrHandler = (s: string, event?: { data?: { id: string } }) => void;
+
+function setup1() { register({ handler }); }
+const handler = (({ data = {} }) => { logId(data.id); }) satisfies Handler;
+
+function setup2() { register({ handler: h2 }); }
+const h2 = (({ data = {} }) => { logId(data.id); }) satisfies Handler;
+
+function setup3() { takeBool(!h3); }
+const h3 = (({ data = {} }) => { logId(data.id); }) satisfies Handler;
+
+function setup4() { takeStr(typeof h4); }
+const h4 = (({ data = {} }) => { logId(data.id); }) satisfies Handler;
+
+function setup5() { takeBool(h5 === h6); }
+const h5 = (({ data = {} }) => { logId(data.id); }) satisfies Handler;
+const h6 = (({ data = {} }) => { logId(data.id); }) satisfies Handler;
+
+function setup6() { takeStr('p_' + h7); }
+const h7 = (({ data = {} }) => { logId(data.id); }) satisfies Handler;
+
+function setup7() { takeArr([{ handler: h8 }]); }
+const h8 = (({ data = {} }) => { logId(data.id); }) satisfies Handler;
+
+function setup8() { takeBool(!(1 as unknown as typeof h9)); }
+const h9 = (({ data = {} }) => { logId(data.id); }) satisfies Handler;
+
+function setup9() { h10({ data: { id: 'x' } }); }
+const h10 = (({ data = {} }) => { logId(data.id); }) satisfies Handler;
+
+function setup10() { h11('x'); }
+const h11 = ((s, { data = {} } = {}) => { logId(data.id); }) satisfies StrHandler;
+`,
+		},
+		// Explicit type arguments on calls, `new`, and tagged templates must
+		// resolve the call signature before skipping safe arguments so type
+		// queries like `typeof h` inside `node.TypeArguments()` are evaluated.
+		{
+			Code: `
+declare function fn<T>(n: number): void;
+declare function fnBool<T>(b: boolean): void;
+declare function fnArr<T>(xs: number[]): void;
+declare function fnStr<T>(s: string): void;
+declare class Box<T> { constructor(n: number); }
+declare function tag<T>(s: TemplateStringsArray, n: number): void;
+declare function logId(id: string | undefined): void;
+type Handler = (event: { data?: { id: string } }) => void;
+declare const n: number;
+declare const s: string;
+
+function t1() { fn<typeof h1>(n); }
+const h1 = (({ data = {} }) => { logId(data.id); }) satisfies Handler;
+
+function t2() { fnBool<typeof h2>(!0); }
+const h2 = (({ data = {} }) => { logId(data.id); }) satisfies Handler;
+
+function t3() { new Box<typeof h3>(n); }
+const h3 = (({ data = {} }) => { logId(data.id); }) satisfies Handler;
+
+function t4() { tag<typeof h4>` + "`${n}`" + `; }
+const h4 = (({ data = {} }) => { logId(data.id); }) satisfies Handler;
+
+function t5() { fn<keyof typeof h5>(n); }
+const h5 = (({ data = {} }) => { logId(data.id); }) satisfies Handler;
+
+function t6() { fnArr<typeof h6>([n]); }
+const h6 = (({ data = {} }) => { logId(data.id); }) satisfies Handler;
+
+function t7() { fnStr<typeof h7>(` + "`x_${s}`" + `); }
+const h7 = (({ data = {} }) => { logId(data.id); }) satisfies Handler;
+
+function t8() { fnArr<typeof h8>([]); }
+const h8 = (({ data = {} }) => { logId(data.id); }) satisfies Handler;
+`,
+		},
 	}
 
 	invalidCases := []rule_tester.InvalidTestCase{
@@ -3104,6 +3191,47 @@ function make7() { return (({ data = {} }) => { logId(data.id); }) satisfies Han
 				{MessageId: "unsafeArgument", Message: "Unsafe argument of type error typed assigned to a parameter of type `string | undefined`.", Line: 21, Column: 55, EndLine: 21, EndColumn: 62},
 				{MessageId: "unsafeArgument", Message: "Unsafe argument of type error typed assigned to a parameter of type `string | undefined`.", Line: 22, Column: 55, EndLine: 22, EndColumn: 62},
 				{MessageId: "unsafeArgument", Message: "Unsafe argument of type error typed assigned to a parameter of type `string | undefined`.", Line: 23, Column: 55, EndLine: 23, EndColumn: 62},
+			},
+		},
+		// Any-typed callee must be checked before querying forward-referenced
+		// identifiers, member/element accesses, spreads, arrays, templates,
+		// objects, or unary expressions so upstream diagnostics on inner callbacks
+		// are preserved.
+		{
+			Code: `
+declare const register: any;
+declare function logId(id: string | undefined): void;
+type Handler = (event: { data?: { id: string } }) => void;
+
+function setup1() { register(handler); }
+const handler = (({ data = {} }) => { logId(data.id); }) satisfies Handler;
+function setup2() { register(obj.prop); }
+const obj = { prop: (({ data = {} }) => { logId(data.id); }) satisfies Handler };
+function setup3() { register(arr[0]); }
+const arr = [(({ data = {} }) => { logId(data.id); }) satisfies Handler] as const;
+function setup4() { register(...arr4); }
+const arr4 = [(({ data = {} }) => { logId(data.id); }) satisfies Handler] as const;
+function setup5() { register([h5]); }
+const h5 = (({ data = {} }) => { logId(data.id); }) satisfies Handler;
+function setup6() { register(` + "`${h6}`" + `); }
+const h6 = (({ data = {} }) => { logId(data.id); }) satisfies Handler;
+function setup7() { register({ h7 }); }
+const h7 = (({ data = {} }) => { logId(data.id); }) satisfies Handler;
+function setup8() { register(!h8); }
+const h8 = (({ data = {} }) => { logId(data.id); }) satisfies Handler;
+function setup9() { register<typeof h9>(!0); }
+const h9 = (({ data = {} }) => { logId(data.id); }) satisfies Handler;
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unsafeArgument", Message: "Unsafe argument of type error typed assigned to a parameter of type `string | undefined`.", Line: 7, Column: 45, EndLine: 7, EndColumn: 52},
+				{MessageId: "unsafeArgument", Message: "Unsafe argument of type error typed assigned to a parameter of type `string | undefined`.", Line: 9, Column: 49, EndLine: 9, EndColumn: 56},
+				{MessageId: "unsafeArgument", Message: "Unsafe argument of type error typed assigned to a parameter of type `string | undefined`.", Line: 11, Column: 42, EndLine: 11, EndColumn: 49},
+				{MessageId: "unsafeArgument", Message: "Unsafe argument of type error typed assigned to a parameter of type `string | undefined`.", Line: 13, Column: 43, EndLine: 13, EndColumn: 50},
+				{MessageId: "unsafeArgument", Message: "Unsafe argument of type error typed assigned to a parameter of type `string | undefined`.", Line: 15, Column: 40, EndLine: 15, EndColumn: 47},
+				{MessageId: "unsafeArgument", Message: "Unsafe argument of type error typed assigned to a parameter of type `string | undefined`.", Line: 17, Column: 40, EndLine: 17, EndColumn: 47},
+				{MessageId: "unsafeArgument", Message: "Unsafe argument of type error typed assigned to a parameter of type `string | undefined`.", Line: 19, Column: 40, EndLine: 19, EndColumn: 47},
+				{MessageId: "unsafeArgument", Message: "Unsafe argument of type error typed assigned to a parameter of type `string | undefined`.", Line: 21, Column: 40, EndLine: 21, EndColumn: 47},
+				{MessageId: "unsafeArgument", Message: "Unsafe argument of type error typed assigned to a parameter of type `string | undefined`.", Line: 23, Column: 40, EndLine: 23, EndColumn: 47},
 			},
 		},
 	}

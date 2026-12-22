@@ -88,7 +88,9 @@ func hasSpreadAssignment(obj *ast.Node) bool {
 // contextual typing side effects (parameter/binding-element assignment,
 // contextual `this`, generator yield typing, or context-sensitive/call-like
 // return expressions) when checked inside an enclosing call or assertion.
-func isContextSensitiveFunction(node *ast.Node, depth int) bool {
+// When allowSymbols is false, any parameter/return/type-parameter annotation or
+// symbol reference is also rejected so Tier-1 skipping stays strictly symbol-free.
+func isContextSensitiveFunction(node *ast.Node, depth int, allowSymbols bool) bool {
 	if node == nil || depth > maxSafeExprDepth || node.Flags&(ast.NodeFlagsInWithStatement|ast.NodeFlagsJSDoc) != 0 {
 		return true
 	}
@@ -96,6 +98,9 @@ func isContextSensitiveFunction(node *ast.Node, depth int) bool {
 		return true
 	}
 	if ast.HasContextSensitiveParameters(node) {
+		return true
+	}
+	if !allowSymbols && (len(node.Parameters()) > 0 || node.Type() != nil || len(node.TypeParameters()) > 0) {
 		return true
 	}
 	for _, param := range node.Parameters() {
@@ -116,7 +121,7 @@ func isContextSensitiveFunction(node *ast.Node, depth int) bool {
 		body := node.Body()
 		if body != nil {
 			if !ast.IsBlock(body) {
-				return !hasPureNonContextSensitiveTree(body, depth+1)
+				return !hasPureNonContextSensitiveTree(body, depth+1, allowSymbols)
 			}
 			if ast.ForEachReturnStatement(body, func(stmt *ast.Node) bool {
 				expr := stmt.Expression()
@@ -135,8 +140,10 @@ const maxSafeExprDepth = 16
 // calls, context-sensitive functions, object-literal methods/accessors,
 // assignments, classes, or JSX whose contextual typing or lazy-checking side
 // effects could be observed if the enclosing expression is skipped or checked
-// before its callee/signature.
-func hasPureNonContextSensitiveTree(node *ast.Node, depth int) bool {
+// before its signature. When allowSymbols is false (Tier 1), any value or type
+// symbol reference is also rejected so skipping GetTypeAtLocation(node) cannot
+// defer checking a referenced variable's initializer.
+func hasPureNonContextSensitiveTree(node *ast.Node, depth int, allowSymbols bool) bool {
 	if node == nil || depth > maxSafeExprDepth {
 		return false
 	}
@@ -147,73 +154,84 @@ func hasPureNonContextSensitiveTree(node *ast.Node, depth int) bool {
 		return true
 	}
 	switch node.Kind {
+	case ast.KindRegularExpressionLiteral:
+		return true
 	case ast.KindIdentifier,
 		ast.KindThisKeyword,
-		ast.KindSuperKeyword,
-		ast.KindRegularExpressionLiteral:
-		return true
+		ast.KindSuperKeyword:
+		return allowSymbols
 	case ast.KindParenthesizedExpression,
 		ast.KindNonNullExpression,
 		ast.KindVoidExpression,
 		ast.KindTypeOfExpression,
 		ast.KindDeleteExpression,
-		ast.KindAwaitExpression,
-		ast.KindPropertyAccessExpression,
+		ast.KindAwaitExpression:
+		return hasPureNonContextSensitiveTree(node.Expression(), depth+1, allowSymbols)
+	case ast.KindAsExpression, ast.KindTypeAssertionExpression:
+		if !allowSymbols && !ast.IsConstAssertion(node) {
+			return false
+		}
+		return hasPureNonContextSensitiveTree(node.Expression(), depth+1, allowSymbols)
+	case ast.KindPropertyAccessExpression,
 		ast.KindExpressionWithTypeArguments,
-		ast.KindAsExpression,
-		ast.KindTypeAssertionExpression,
 		ast.KindSatisfiesExpression:
-		return hasPureNonContextSensitiveTree(node.Expression(), depth+1)
+		if !allowSymbols {
+			return false
+		}
+		return hasPureNonContextSensitiveTree(node.Expression(), depth+1, true)
 	case ast.KindPrefixUnaryExpression:
-		return hasPureNonContextSensitiveTree(node.AsPrefixUnaryExpression().Operand, depth+1)
+		return hasPureNonContextSensitiveTree(node.AsPrefixUnaryExpression().Operand, depth+1, allowSymbols)
 	case ast.KindPostfixUnaryExpression:
-		return hasPureNonContextSensitiveTree(node.AsPostfixUnaryExpression().Operand, depth+1)
+		return hasPureNonContextSensitiveTree(node.AsPostfixUnaryExpression().Operand, depth+1, allowSymbols)
 	case ast.KindElementAccessExpression:
+		if !allowSymbols {
+			return false
+		}
 		elem := node.AsElementAccessExpression()
-		return hasPureNonContextSensitiveTree(elem.Expression, depth+1) &&
-			hasPureNonContextSensitiveTree(elem.ArgumentExpression, depth+1)
+		return hasPureNonContextSensitiveTree(elem.Expression, depth+1, true) &&
+			hasPureNonContextSensitiveTree(elem.ArgumentExpression, depth+1, true)
 	case ast.KindBinaryExpression:
 		binary := node.AsBinaryExpression()
 		if ast.IsAssignmentOperator(binary.OperatorToken.Kind) {
 			return false
 		}
-		return hasPureNonContextSensitiveTree(binary.Left, depth+1) &&
-			hasPureNonContextSensitiveTree(binary.Right, depth+1)
+		return hasPureNonContextSensitiveTree(binary.Left, depth+1, allowSymbols) &&
+			hasPureNonContextSensitiveTree(binary.Right, depth+1, allowSymbols)
 	case ast.KindConditionalExpression:
 		cond := node.AsConditionalExpression()
-		return hasPureNonContextSensitiveTree(cond.Condition, depth+1) &&
-			hasPureNonContextSensitiveTree(cond.WhenTrue, depth+1) &&
-			hasPureNonContextSensitiveTree(cond.WhenFalse, depth+1)
+		return hasPureNonContextSensitiveTree(cond.Condition, depth+1, allowSymbols) &&
+			hasPureNonContextSensitiveTree(cond.WhenTrue, depth+1, allowSymbols) &&
+			hasPureNonContextSensitiveTree(cond.WhenFalse, depth+1, allowSymbols)
 	case ast.KindTemplateExpression:
 		for _, span := range node.AsTemplateExpression().TemplateSpans.Nodes {
-			if !hasPureNonContextSensitiveTree(span.Expression(), depth+1) {
+			if !hasPureNonContextSensitiveTree(span.Expression(), depth+1, allowSymbols) {
 				return false
 			}
 		}
 		return true
 	case ast.KindObjectLiteralExpression:
-		return hasPureObjectProperties(node, depth+1)
+		return hasPureObjectProperties(node, depth+1, allowSymbols)
 	case ast.KindArrayLiteralExpression:
 		for _, elem := range node.Elements() {
 			if elem.Kind == ast.KindOmittedExpression {
 				continue
 			}
 			if elem.Kind == ast.KindSpreadElement {
-				if !hasPureNonContextSensitiveTree(elem.Expression(), depth+1) {
+				if !hasPureNonContextSensitiveTree(elem.Expression(), depth+1, allowSymbols) {
 					return false
 				}
-			} else if !hasPureNonContextSensitiveTree(elem, depth+1) {
+			} else if !hasPureNonContextSensitiveTree(elem, depth+1, allowSymbols) {
 				return false
 			}
 		}
 		return true
 	case ast.KindArrowFunction, ast.KindFunctionExpression:
-		return !isContextSensitiveFunction(node, depth+1)
+		return !isContextSensitiveFunction(node, depth+1, allowSymbols)
 	}
 	return false
 }
 
-func hasPureObjectProperties(obj *ast.Node, depth int) bool {
+func hasPureObjectProperties(obj *ast.Node, depth int, allowSymbols bool) bool {
 	if depth > maxSafeExprDepth || obj.Flags&(ast.NodeFlagsInWithStatement|ast.NodeFlagsJSDoc) != 0 {
 		return false
 	}
@@ -222,25 +240,25 @@ func hasPureObjectProperties(obj *ast.Node, depth int) bool {
 			return false
 		}
 		if name := prop.Name(); name != nil && name.Kind == ast.KindComputedPropertyName {
-			if !hasPureNonContextSensitiveTree(name.Expression(), depth+1) {
+			if !hasPureNonContextSensitiveTree(name.Expression(), depth+1, allowSymbols) {
 				return false
 			}
 		}
 		switch prop.Kind {
 		case ast.KindPropertyAssignment:
-			if !hasPureNonContextSensitiveTree(prop.Initializer(), depth+1) {
+			if !hasPureNonContextSensitiveTree(prop.Initializer(), depth+1, allowSymbols) {
 				return false
 			}
 		case ast.KindShorthandPropertyAssignment:
-			if prop.AsShorthandPropertyAssignment().ObjectAssignmentInitializer != nil {
+			if !allowSymbols || prop.AsShorthandPropertyAssignment().ObjectAssignmentInitializer != nil {
 				return false
 			}
 		case ast.KindMethodDeclaration:
-			if isContextSensitiveFunction(prop, depth+1) {
+			if isContextSensitiveFunction(prop, depth+1, allowSymbols) {
 				return false
 			}
 		case ast.KindSpreadAssignment:
-			if !hasPureNonContextSensitiveTree(prop.Expression(), depth+1) {
+			if !hasPureNonContextSensitiveTree(prop.Expression(), depth+1, allowSymbols) {
 				return false
 			}
 		default:
@@ -274,10 +292,11 @@ func isGuaranteedStringExpr(node *ast.Node, depth int) bool {
 }
 
 // isGuaranteedSafeNonSpreadArg reports whether a non-spread argument expression
-// is syntactically guaranteed to:
+// is syntactically symbol-free and guaranteed to:
 //  1. evaluate to neither `any` (including `errorType`) nor a `TypeReference`,
 //     even with `strictNullChecks: false`;
-//  2. carry no contextual typing side effects observable by later queries.
+//  2. trigger no symbol-initializer or contextual typing side effects observable
+//     by later queries.
 func isGuaranteedSafeNonSpreadArg(node *ast.Node) bool {
 	inner := skipParensAndConstAssertions(node)
 	if inner == nil {
@@ -289,9 +308,9 @@ func isGuaranteedSafeNonSpreadArg(node *ast.Node) bool {
 	switch inner.Kind {
 	case ast.KindVoidExpression:
 		return inner.Parent != nil && ast.IsInExpressionContext(inner) &&
-			hasPureNonContextSensitiveTree(inner.Expression(), 0)
+			hasPureNonContextSensitiveTree(inner.Expression(), 0, false)
 	case ast.KindTypeOfExpression, ast.KindDeleteExpression:
-		return hasPureNonContextSensitiveTree(inner.Expression(), 0)
+		return hasPureNonContextSensitiveTree(inner.Expression(), 0, false)
 	case ast.KindPrefixUnaryExpression:
 		prefix := inner.AsPrefixUnaryExpression()
 		switch prefix.Operator {
@@ -301,13 +320,13 @@ func isGuaranteedSafeNonSpreadArg(node *ast.Node) bool {
 			ast.KindExclamationToken,
 			ast.KindPlusPlusToken,
 			ast.KindMinusMinusToken:
-			return hasPureNonContextSensitiveTree(prefix.Operand, 0)
+			return hasPureNonContextSensitiveTree(prefix.Operand, 0, false)
 		}
 	case ast.KindPostfixUnaryExpression:
 		postfix := inner.AsPostfixUnaryExpression()
 		switch postfix.Operator {
 		case ast.KindPlusPlusToken, ast.KindMinusMinusToken:
-			return hasPureNonContextSensitiveTree(postfix.Operand, 0)
+			return hasPureNonContextSensitiveTree(postfix.Operand, 0, false)
 		}
 	case ast.KindBinaryExpression:
 		binary := inner.AsBinaryExpression()
@@ -322,19 +341,19 @@ func isGuaranteedSafeNonSpreadArg(node *ast.Node) bool {
 			ast.KindGreaterThanEqualsToken,
 			ast.KindInstanceOfKeyword,
 			ast.KindInKeyword:
-			return hasPureNonContextSensitiveTree(binary.Left, 0) &&
-				hasPureNonContextSensitiveTree(binary.Right, 0)
+			return hasPureNonContextSensitiveTree(binary.Left, 0, false) &&
+				hasPureNonContextSensitiveTree(binary.Right, 0, false)
 		case ast.KindPlusToken:
 			if isGuaranteedStringExpr(binary.Left, 0) || isGuaranteedStringExpr(binary.Right, 0) {
-				return hasPureNonContextSensitiveTree(binary.Left, 0) &&
-					hasPureNonContextSensitiveTree(binary.Right, 0)
+				return hasPureNonContextSensitiveTree(binary.Left, 0, false) &&
+					hasPureNonContextSensitiveTree(binary.Right, 0, false)
 			}
 		}
 	case ast.KindObjectLiteralExpression:
 		return !hasSpreadAssignment(inner) &&
-			hasPureObjectProperties(inner, 0)
+			hasPureObjectProperties(inner, 0, false)
 	case ast.KindArrowFunction, ast.KindFunctionExpression:
-		return !isContextSensitiveFunction(inner, 0)
+		return !isContextSensitiveFunction(inner, 0, false)
 	}
 	return false
 }
@@ -394,7 +413,7 @@ func isSafeTemplateExpressionArg(typeChecker *checker.Checker, node *ast.Node) (
 	unionProduct := 1
 	for _, span := range spans {
 		expr := span.Expression()
-		if !hasPureNonContextSensitiveTree(expr, 0) {
+		if !hasPureNonContextSensitiveTree(expr, 0, true) {
 			return false, 0
 		}
 		if lit := skipParensAndConstAssertions(expr); utils.IsGuaranteedSafeLiteral(lit) {
@@ -442,7 +461,7 @@ func isSafeArrayLiteralArg(typeChecker *checker.Checker, node *ast.Node, depth i
 			}
 			continue
 		}
-		if !hasPureNonContextSensitiveTree(elem, 0) {
+		if !hasPureNonContextSensitiveTree(elem, 0, true) {
 			return false
 		}
 		elemNode := ast.SkipParentheses(elem)
@@ -868,17 +887,22 @@ func checkUnsafeArguments(
 	}
 
 	typeChecker := ctx.TypeChecker
-	calleeChecked := false
+
+	// Ignore any-typed calls (handled by no-unsafe-call) before touching any
+	// argument so checking an argument can never trigger lazy initializer or
+	// contextual-typing side effects on a call upstream skips immediately.
+	if utils.IsTypeAnyType(typeChecker.GetTypeAtLocation(callee)) {
+		return
+	}
+
 	var signature functionSignature
 
-	// Preserve contextual typing side effects for any non-pure callee expression
-	// (bare IIFEs, asserted/satisfied/assigned/comma-wrapped callbacks, object
-	// literals with context-sensitive methods, etc.) before skipping safe args.
-	if !hasPureNonContextSensitiveTree(callee, 0) {
-		calleeChecked = true
-		if utils.IsTypeAnyType(typeChecker.GetTypeAtLocation(callee)) {
-			return
-		}
+	// Preserve contextual typing and type-argument resolution side effects for
+	// non-pure callees (bare IIFEs, asserted/satisfied/assigned/comma-wrapped
+	// callbacks, object literals with context-sensitive methods, etc.) and calls
+	// with explicit type arguments (e.g. `fn<typeof h>(x)`) before skipping safe
+	// arguments.
+	if !hasPureNonContextSensitiveTree(callee, 0, true) || len(node.TypeArguments()) > 0 {
 		signature.ensureLoaded(typeChecker, node)
 	}
 
@@ -894,13 +918,7 @@ func checkUnsafeArguments(
 		// spreads consume
 		case ast.KindSpreadElement:
 			spreadExpr := argument.Expression()
-			if !hasPureNonContextSensitiveTree(spreadExpr, 0) {
-				if !calleeChecked {
-					calleeChecked = true
-					if utils.IsTypeAnyType(typeChecker.GetTypeAtLocation(callee)) {
-						return
-					}
-				}
+			if !hasPureNonContextSensitiveTree(spreadExpr, 0, true) {
 				signature.ensureLoaded(typeChecker, node)
 			}
 			spreadArgType := typeChecker.GetTypeAtLocation(spreadExpr)
@@ -908,21 +926,9 @@ func checkUnsafeArguments(
 			// Match upstream: check any, any[] and concrete tuples only. Other
 			// iterable spreads are ignored without advancing the parameter cursor.
 			if utils.IsTypeAnyType(spreadArgType) {
-				if !calleeChecked {
-					calleeChecked = true
-					if utils.IsTypeAnyType(typeChecker.GetTypeAtLocation(callee)) {
-						return
-					}
-				}
 				// foo(...any)
 				ctx.ReportNode(argument, buildUnsafeSpreadMessage(typeChecker, spreadArgType))
 			} else if utils.IsTypeAnyArrayType(spreadArgType, typeChecker) {
-				if !calleeChecked {
-					calleeChecked = true
-					if utils.IsTypeAnyType(typeChecker.GetTypeAtLocation(callee)) {
-						return
-					}
-				}
 				// foo(...any[])
 
 				// TODO - we could break down the spread and compare the array type against each argument
@@ -935,12 +941,6 @@ func checkUnsafeArguments(
 					argIndex += 1
 					if !isPotentiallyUnsafeType(typeChecker, tupleType, typeRefCache) {
 						continue
-					}
-					if !calleeChecked {
-						calleeChecked = true
-						if utils.IsTypeAnyType(typeChecker.GetTypeAtLocation(callee)) {
-							return
-						}
 					}
 					parameterType := signature.getParameterType(typeChecker, node, index, hasConsumedArguments)
 					if parameterType == nil || utils.IsTypeFlagSet(parameterType, checker.TypeFlagsAny|checker.TypeFlagsUnknown) {
@@ -985,19 +985,12 @@ func checkUnsafeArguments(
 				continue
 			}
 
-			// Preserve the callee-and-signature-before-argument order whenever
-			// reportNode is not a pure context-insensitive expression tree — covering
-			// calls/new/tagged-templates (so inner generic calls cannot re-enter
-			// resolveCall with InferenceFlagsNoConstraintChecks and any-typed callees
-			// do not evaluate call arguments), callbacks, satisfies/as expressions,
-			// assignments, classes, accessors, and JSX.
-			if !hasPureNonContextSensitiveTree(reportNode, 0) {
-				if !calleeChecked {
-					calleeChecked = true
-					if utils.IsTypeAnyType(typeChecker.GetTypeAtLocation(callee)) {
-						return
-					}
-				}
+			// Preserve the signature-before-argument order whenever reportNode is
+			// not a pure context-insensitive expression tree — covering calls/new/
+			// tagged-templates (so inner generic calls cannot re-enter resolveCall
+			// with InferenceFlagsNoConstraintChecks), callbacks, satisfies/as
+			// expressions, assignments, classes, accessors, and JSX.
+			if !hasPureNonContextSensitiveTree(reportNode, 0, true) {
 				parameterType := signature.getParameterType(typeChecker, node, index, hasConsumedArguments)
 				if parameterType == nil || utils.IsTypeFlagSet(parameterType, checker.TypeFlagsAny|checker.TypeFlagsUnknown) {
 					continue
@@ -1016,14 +1009,6 @@ func checkUnsafeArguments(
 			argumentType := typeChecker.GetTypeAtLocation(reportNode)
 			if !isPotentiallyUnsafeType(typeChecker, argumentType, typeRefCache) {
 				continue
-			}
-
-			// ignore any-typed calls as these are caught by no-unsafe-call
-			if !calleeChecked {
-				calleeChecked = true
-				if utils.IsTypeAnyType(typeChecker.GetTypeAtLocation(callee)) {
-					return
-				}
 			}
 
 			parameterType := signature.getParameterType(typeChecker, node, index, hasConsumedArguments)
