@@ -12,6 +12,7 @@ import (
 	sharedValidExpect "github.com/web-infra-dev/rslint/internal/utils/test_framework/rules/valid_expect"
 	"slices"
 	"strconv"
+	"unicode/utf8"
 )
 
 //go:embed valid_expect.schema.json
@@ -195,8 +196,13 @@ func expectOpenParenRange(sourceFile *ast.SourceFile, call *ast.Node) core.TextR
 func tooManyArgsRange(sourceFile *ast.SourceFile, args []*ast.Node, maxArgs int) core.TextRange {
 	start := internalUtils.TrimNodeTextRange(sourceFile, args[maxArgs]).Pos()
 	end := internalUtils.TrimNodeTextRange(sourceFile, args[len(args)-1]).End()
-	if end > start {
-		end--
+	if end > start && sourceFile != nil {
+		text := sourceFile.Text()
+		if end <= len(text) {
+			if _, size := utf8.DecodeLastRuneInString(text[start:end]); size > 0 && end-size >= start {
+				end -= size
+			}
+		}
 	}
 	return core.NewTextRange(start, end)
 }

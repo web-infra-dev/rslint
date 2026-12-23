@@ -176,6 +176,12 @@ func TestValidExpectRule(t *testing.T) {
 				},
 			},
 			{
+				Code: "const 名 = 3; expect(1, 2, 名).toBe(1);",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "tooManyArgs", Column: 24, EndColumn: 27},
+				},
+			},
+			{
 				Code:    "expect(\"something\", \"else\", \"entirely\").toEqual(\"something\");",
 				Options: map[string]interface{}{"maxArgs": 2},
 				Errors: []rule_tester.InvalidTestCaseError{

@@ -540,7 +540,7 @@ func findDeclared(props []*prop, fullName string) *prop {
 	return nil
 }
 
-func declaredProps(node *ast.Node, customValidators []string, wrappers []reactutil.PropWrapperEntry, resolve func(*ast.Node) *ast.Symbol) []*prop {
+func declaredProps(sourceFile *ast.SourceFile, node *ast.Node, customValidators []string, wrappers []reactutil.PropWrapperEntry, resolve func(*ast.Node) *ast.Symbol) []*prop {
 	seen := map[*ast.Node]bool{}
 	for node = unwrap(node); node != nil && !seen[node]; node = unwrap(node) {
 		seen[node] = true
@@ -555,7 +555,7 @@ func declaredProps(node *ast.Node, customValidators []string, wrappers []reactut
 			if symbol := resolve(node); symbol != nil {
 				var initializer *ast.Node
 				for _, declaration := range symbol.Declarations() {
-					if declaration.Kind == ast.KindVariableDeclaration {
+					if declaration.Kind == ast.KindVariableDeclaration && ast.GetSourceFileOfNode(declaration) == sourceFile {
 						if value := declaration.AsVariableDeclaration().Initializer; value != nil {
 							initializer = value
 						}
@@ -606,7 +606,8 @@ func assignmentComponent(target []string, root *ast.Node, components []*componen
 	return nil
 }
 
-func addAssignmentDeclarations(root *ast.Node, components []*component, customValidators []string, wrappers []reactutil.PropWrapperEntry, resolve func(*ast.Node) *ast.Symbol) {
+func addAssignmentDeclarations(sourceFile *ast.SourceFile, components []*component, customValidators []string, wrappers []reactutil.PropWrapperEntry, resolve func(*ast.Node) *ast.Symbol) {
+	root := sourceFile.AsNode()
 	var walk ast.Visitor
 	walk = func(node *ast.Node) bool {
 		if node == nil {
@@ -631,7 +632,7 @@ func addAssignmentDeclarations(root *ast.Node, components []*component, customVa
 					c := assignmentComponent(target, reactutil.PropertyAccessRoot(bin.Left), components, resolve)
 					if c != nil {
 						if propTypesIndex == len(parts)-1 {
-							appendDeclared(c, declaredProps(bin.Right, customValidators, wrappers, resolve))
+							appendDeclared(c, declaredProps(sourceFile, bin.Right, customValidators, wrappers, resolve))
 						} else {
 							path := parts[propTypesIndex+1:]
 							declared := newProp(path[len(path)-1], strings.Join(path, "."), node)
@@ -1095,7 +1096,7 @@ func NoUnusedPropTypesRuleRun(ctx rule.RuleContext, optionsRaw []any) rule.RuleL
 							pd := member.AsPropertyDeclaration()
 							name := propertyName(pd.Name())
 							if name == "propTypes" && pd.Initializer != nil {
-								appendDeclared(c, declaredProps(pd.Initializer, opts.customValidators, propWrappers, resolveSymbol))
+								appendDeclared(c, declaredProps(ctx.SourceFile, pd.Initializer, opts.customValidators, propWrappers, resolveSymbol))
 							}
 							if name == "props" && pd.Type != nil {
 								appendDeclared(c, typeProps(pd.Type, aliases, resolveSymbol, scopes, map[string]bool{}, ""))
@@ -1105,7 +1106,7 @@ func NoUnusedPropTypesRuleRun(ctx rule.RuleContext, optionsRaw []any) rule.RuleL
 							if body != nil {
 								body.ForEachChild(func(n *ast.Node) bool {
 									if n.Kind == ast.KindReturnStatement && n.AsReturnStatement().Expression != nil {
-										appendDeclared(c, declaredProps(n.AsReturnStatement().Expression, opts.customValidators, propWrappers, resolveSymbol))
+										appendDeclared(c, declaredProps(ctx.SourceFile, n.AsReturnStatement().Expression, opts.customValidators, propWrappers, resolveSymbol))
 									}
 									return false
 								})
@@ -1115,7 +1116,7 @@ func NoUnusedPropTypesRuleRun(ctx rule.RuleContext, optionsRaw []any) rule.RuleL
 				case ast.KindObjectLiteralExpression:
 					for _, member := range c.node.AsObjectLiteralExpression().Properties.Nodes {
 						if propertyName(member.Name()) == "propTypes" && member.Kind == ast.KindPropertyAssignment {
-							appendDeclared(c, declaredProps(member.AsPropertyAssignment().Initializer, opts.customValidators, propWrappers, resolveSymbol))
+							appendDeclared(c, declaredProps(ctx.SourceFile, member.AsPropertyAssignment().Initializer, opts.customValidators, propWrappers, resolveSymbol))
 						}
 					}
 				}
@@ -1140,7 +1141,7 @@ func NoUnusedPropTypesRuleRun(ctx rule.RuleContext, optionsRaw []any) rule.RuleL
 					c.walkUsage(c.node, nested, checkAsyncSafe)
 				}
 			}
-			addAssignmentDeclarations(ctx.SourceFile.AsNode(), components, opts.customValidators, propWrappers, resolveSymbol)
+			addAssignmentDeclarations(ctx.SourceFile, components, opts.customValidators, propWrappers, resolveSymbol)
 			for _, c := range components {
 				c.report(ctx, opts, c.declared)
 			}

@@ -17,8 +17,46 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
 )
 
+// TrimNodeTextRange returns node's span with leading trivia stripped while
+// guaranteeing a valid node.Loc never inverts past node.End().
+// Keep in sync with rule.trimNodeTextRange (internal/rule cannot import
+// internal/utils).
 func TrimNodeTextRange(sourceFile *ast.SourceFile, node *ast.Node) core.TextRange {
-	return scanner.GetRangeOfTokenAtPosition(sourceFile, node.Pos()).WithEnd(node.End())
+	pos, end := node.Pos(), node.End()
+	if pos < 0 || pos >= end {
+		return core.NewTextRange(pos, end)
+	}
+	if node.Kind == ast.KindJsxText || node.Kind == ast.KindJsxTextAllWhiteSpaces || ast.IsJSDocNode(node) {
+		text := sourceFile.Text()
+		limit := min(end, len(text))
+		for pos < limit {
+			r, size := utf8.DecodeRuneInString(text[pos:limit])
+			if !isNodeTrimWhitespace(r) {
+				break
+			}
+			pos += size
+		}
+		return core.NewTextRange(pos, end)
+	}
+	trimmedPos := scanner.GetTokenPosOfNode(node, sourceFile, false)
+	if trimmedPos > end {
+		trimmedPos = end
+	}
+	return core.NewTextRange(trimmedPos, end)
+}
+
+// isNodeTrimWhitespace matches tsgo's stringutil.IsWhiteSpaceLike without
+// invoking comment or merge-conflict trivia skipping.
+func isNodeTrimWhitespace(r rune) bool {
+	switch r {
+	case ' ', '\t', '\v', '\f', '\n', '\r',
+		0x0085, 0x00A0, 0x1680,
+		0x2000, 0x2001, 0x2002, 0x2003, 0x2004, 0x2005,
+		0x2006, 0x2007, 0x2008, 0x2009, 0x200A, 0x200B,
+		0x2028, 0x2029, 0x202F, 0x205F, 0x3000, 0xFEFF:
+		return true
+	}
+	return false
 }
 
 // BracedNodeInnerRange returns the span between a braced node's opening and

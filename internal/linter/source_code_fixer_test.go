@@ -457,7 +457,7 @@ func TestNormalizeRuleFixes_ValidationAndStability(t *testing.T) {
 		}
 		origSnapshot := append([]rule.RuleFix(nil), input...)
 
-		normalized, ok := NormalizeRuleFixes(2, input)
+		normalized, ok := NormalizeRuleFixes("ab", input)
 		if !ok {
 			t.Fatal("NormalizeRuleFixes() returned ok=false, want true")
 		}
@@ -521,7 +521,7 @@ func TestNormalizeRuleFixes_ValidationAndStability(t *testing.T) {
 
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
-				if normalized, ok := NormalizeRuleFixes(len(tc.code), tc.fixes); ok || normalized != nil {
+				if normalized, ok := NormalizeRuleFixes(tc.code, tc.fixes); ok || normalized != nil {
 					t.Fatalf("NormalizeRuleFixes() = (%+v, %v), want (nil, false)", normalized, ok)
 				}
 				result, unapplied, fixed := ApplyRuleFixes(tc.code, []mockDiagnostic{newMockDiagnostic(tc.fixes...)})
@@ -531,5 +531,262 @@ func TestNormalizeRuleFixes_ValidationAndStability(t *testing.T) {
 				}
 			})
 		}
+	})
+
+	t.Run("UTF-8 rune boundary validation", func(t *testing.T) {
+		// Byte layout of "aé中😀b":
+		//   0: 'a' (1 byte)
+		//   1..3: 'é' (2 bytes)
+		//   3..6: '中' (3 bytes)
+		//   6..10: '😀' (4 bytes)
+		//   10: 'b' (1 byte)
+		// Total length: 11 bytes.
+		const multiByte = "aé中😀b"
+
+		t.Run("accepts valid multi-byte rune boundaries and BOM sentinel", func(t *testing.T) {
+			validCases := []struct {
+				name       string
+				code       string
+				normText   string
+				fixes      []rule.RuleFix
+				wantOutput string
+			}{
+				{
+					name:       "replace 2-byte rune",
+					code:       multiByte,
+					normText:   multiByte,
+					fixes:      []rule.RuleFix{newReplaceFix(1, 3, "e")},
+					wantOutput: "ae中😀b",
+				},
+				{
+					name:       "replace 3-byte CJK rune",
+					code:       multiByte,
+					normText:   multiByte,
+					fixes:      []rule.RuleFix{newReplaceFix(3, 6, "文")},
+					wantOutput: "aé文😀b",
+				},
+				{
+					name:       "replace 4-byte emoji rune",
+					code:       multiByte,
+					normText:   multiByte,
+					fixes:      []rule.RuleFix{newReplaceFix(6, 10, "!")},
+					wantOutput: "aé中!b",
+				},
+				{
+					name:       "insert at start, rune boundary, and EOF",
+					code:       multiByte,
+					normText:   multiByte,
+					fixes:      []rule.RuleFix{newInsertFix(0, "["), newInsertFix(6, "|"), newInsertFix(11, "]")},
+					wantOutput: "[aé中|😀b]",
+				},
+				{
+					name:       "BOM removal sentinel [-1, 0] before emoji",
+					code:       "\uFEFF😀x",
+					normText:   "😀x",
+					fixes:      []rule.RuleFix{newReplaceFix(-1, 0, "")},
+					wantOutput: "😀x",
+				},
+				{
+					name:       "BOM sentinel paired with rune-aligned non-zero end [-1, 4]",
+					code:       "\uFEFF😀x",
+					normText:   "😀x",
+					fixes:      []rule.RuleFix{newReplaceFix(-1, 4, "y")},
+					wantOutput: "yx",
+				},
+				{
+					name:       "BOM removal on empty file",
+					code:       "\uFEFF",
+					normText:   "",
+					fixes:      []rule.RuleFix{newReplaceFix(-1, 0, "")},
+					wantOutput: "",
+				},
+				{
+					name:       "offset 0 allowed even when raw byte 0 is a continuation byte",
+					code:       "\x80a",
+					normText:   "\x80a",
+					fixes:      []rule.RuleFix{newInsertFix(0, "x")},
+					wantOutput: "x\x80a",
+				},
+				{
+					name:       "BOM removal allowed even when raw byte 0 is a continuation byte",
+					code:       "\uFEFF\x80a",
+					normText:   "\x80a",
+					fixes:      []rule.RuleFix{newReplaceFix(-1, 0, "")},
+					wantOutput: "\x80a",
+				},
+				{
+					name:       "standalone Latin-1 byte in 0x80..0xBF before const",
+					code:       " \xA9const x = 1;",
+					normText:   " \xA9const x = 1;",
+					fixes:      []rule.RuleFix{newReplaceFix(1, 2, "(c) ")},
+					wantOutput: " (c) const x = 1;",
+				},
+				{
+					name:       "standalone Latin-1 byte between ASCII bytes",
+					code:       "a\xA9b",
+					normText:   "a\xA9b",
+					fixes:      []rule.RuleFix{newReplaceFix(1, 2, "X")},
+					wantOutput: "aXb",
+				},
+				{
+					name:       "valid 3-byte CJK immediately followed by Latin-1 byte",
+					code:       "中\xA9",
+					normText:   "中\xA9",
+					fixes:      []rule.RuleFix{newReplaceFix(0, 3, "X")},
+					wantOutput: "X\xA9",
+				},
+				{
+					name:       "valid 4-byte emoji immediately followed by Latin-1 byte",
+					code:       "😀\xA9",
+					normText:   "😀\xA9",
+					fixes:      []rule.RuleFix{newReplaceFix(0, 4, "X")},
+					wantOutput: "X\xA9",
+				},
+			}
+
+			for _, tc := range validCases {
+				t.Run(tc.name, func(t *testing.T) {
+					if normalized, ok := NormalizeRuleFixes(tc.normText, tc.fixes); !ok || len(normalized) != len(tc.fixes) {
+						t.Fatalf("NormalizeRuleFixes() = (%+v, %v), want valid slice of len %d", normalized, ok, len(tc.fixes))
+					}
+					result, unapplied, fixed := ApplyRuleFixes(tc.code, []mockDiagnostic{newMockDiagnostic(tc.fixes...)})
+					if result != tc.wantOutput || len(unapplied) != 0 || !fixed {
+						t.Fatalf("ApplyRuleFixes() = (%q, unapplied=%d, fixed=%v), want (%q, 0, true)",
+							result, len(unapplied), fixed, tc.wantOutput)
+					}
+				})
+			}
+		})
+
+		t.Run("rejects mid-rune splits in 2/3/4-byte UTF-8 characters", func(t *testing.T) {
+			invalidCases := []struct {
+				name     string
+				code     string
+				normText string
+				fixes    []rule.RuleFix
+			}{
+				{
+					name:     "split 2-byte rune at end",
+					code:     multiByte,
+					normText: multiByte,
+					fixes:    []rule.RuleFix{newReplaceFix(1, 2, "x")},
+				},
+				{
+					name:     "split 2-byte rune at pos",
+					code:     multiByte,
+					normText: multiByte,
+					fixes:    []rule.RuleFix{newReplaceFix(2, 3, "x")},
+				},
+				{
+					name:     "insert mid 2-byte rune",
+					code:     multiByte,
+					normText: multiByte,
+					fixes:    []rule.RuleFix{newInsertFix(2, "x")},
+				},
+				{
+					name:     "split 3-byte CJK at end (offset +1)",
+					code:     multiByte,
+					normText: multiByte,
+					fixes:    []rule.RuleFix{newReplaceFix(3, 4, "x")},
+				},
+				{
+					name:     "split 3-byte CJK at end (offset +2)",
+					code:     multiByte,
+					normText: multiByte,
+					fixes:    []rule.RuleFix{newReplaceFix(3, 5, "x")},
+				},
+				{
+					name:     "split 3-byte CJK at pos (offset +1)",
+					code:     multiByte,
+					normText: multiByte,
+					fixes:    []rule.RuleFix{newReplaceFix(4, 6, "x")},
+				},
+				{
+					name:     "split 3-byte CJK at pos (offset +2)",
+					code:     multiByte,
+					normText: multiByte,
+					fixes:    []rule.RuleFix{newReplaceFix(5, 6, "x")},
+				},
+				{
+					name:     "split 4-byte emoji at end (offset +1)",
+					code:     multiByte,
+					normText: multiByte,
+					fixes:    []rule.RuleFix{newReplaceFix(6, 7, "x")},
+				},
+				{
+					name:     "split 4-byte emoji at end (offset +2)",
+					code:     multiByte,
+					normText: multiByte,
+					fixes:    []rule.RuleFix{newReplaceFix(6, 8, "x")},
+				},
+				{
+					name:     "split 4-byte emoji at end (offset +3)",
+					code:     multiByte,
+					normText: multiByte,
+					fixes:    []rule.RuleFix{newReplaceFix(6, 9, "x")},
+				},
+				{
+					name:     "split 4-byte emoji at pos (offset +1)",
+					code:     multiByte,
+					normText: multiByte,
+					fixes:    []rule.RuleFix{newReplaceFix(7, 10, "x")},
+				},
+				{
+					name:     "split 4-byte emoji at pos (offset +3)",
+					code:     multiByte,
+					normText: multiByte,
+					fixes:    []rule.RuleFix{newReplaceFix(9, 10, "x")},
+				},
+				{
+					name:     "insert mid 4-byte emoji",
+					code:     multiByte,
+					normText: multiByte,
+					fixes:    []rule.RuleFix{newInsertFix(8, "x")},
+				},
+				{
+					name:     "BOM sentinel paired with mid-emoji end [-1, 2]",
+					code:     "\uFEFF😀x",
+					normText: "😀x",
+					fixes:    []rule.RuleFix{newReplaceFix(-1, 2, "y")},
+				},
+				{
+					name:     "multi-edit with second edit splitting emoji",
+					code:     multiByte,
+					normText: multiByte,
+					fixes:    []rule.RuleFix{newReplaceFix(0, 1, "A"), newReplaceFix(7, 10, "B")},
+				},
+				{
+					name:     "split 3-byte CJK followed by Latin-1 byte",
+					code:     "中\xA9",
+					normText: "中\xA9",
+					fixes:    []rule.RuleFix{newReplaceFix(1, 3, "X")},
+				},
+				{
+					name:     "split 4-byte emoji followed by Latin-1 byte",
+					code:     "😀\xA9",
+					normText: "😀\xA9",
+					fixes:    []rule.RuleFix{newReplaceFix(2, 4, "X")},
+				},
+			}
+
+			for _, tc := range invalidCases {
+				t.Run(tc.name, func(t *testing.T) {
+					origSnapshot := append([]rule.RuleFix(nil), tc.fixes...)
+					if normalized, ok := NormalizeRuleFixes(tc.normText, tc.fixes); ok || normalized != nil {
+						t.Fatalf("NormalizeRuleFixes() = (%+v, %v), want (nil, false)", normalized, ok)
+					}
+					for i := range tc.fixes {
+						if tc.fixes[i] != origSnapshot[i] {
+							t.Fatalf("input slice mutated at index %d: got %+v, want %+v", i, tc.fixes[i], origSnapshot[i])
+						}
+					}
+					result, unapplied, fixed := ApplyRuleFixes(tc.code, []mockDiagnostic{newMockDiagnostic(tc.fixes...)})
+					if result != tc.code || len(unapplied) != 1 || fixed {
+						t.Fatalf("ApplyRuleFixes() = (%q, unapplied=%d, fixed=%v), want (%q, 1, false)",
+							result, len(unapplied), fixed, tc.code)
+					}
+				})
+			}
+		})
 	})
 }

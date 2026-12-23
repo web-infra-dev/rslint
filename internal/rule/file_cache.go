@@ -1,5 +1,7 @@
 package rule
 
+import "github.com/microsoft/TypeScript/tsc/shim/ast"
+
 // FileCache holds file-pass shared values for the duration of one source
 // file's lint. Rules on one file run serially, so the cache intentionally does
 // not synchronize access.
@@ -10,6 +12,13 @@ type FileCache struct {
 
 	// Options is shared by files using the same prepared rule set.
 	Options *OptionCache
+
+	// verifiedOwnerFile and verifiedNodes memoize deep parent-chain walks for
+	// RuleContext.ReportNode* so deeply nested ASTs stay O(N) overall across
+	// repeated reports. Keyed to verifiedOwnerFile so a mismatched FileCache
+	// can never validate a foreign SourceFile.
+	verifiedOwnerFile *ast.SourceFile
+	verifiedNodes     map[*ast.Node]struct{}
 }
 
 // NewFileCache creates the cache that the linter shares with every rule on one
