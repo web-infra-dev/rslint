@@ -381,6 +381,16 @@ func trimDoubleNot(node *ast.Node) *ast.Node {
 	return trimDoubleNot(ast.SkipParentheses(u2.Operand))
 }
 
+// wrapIfLowerPrecedence wraps text in parentheses when node's expression
+// precedence is weaker than minPrecedence. Already-parenthesized nodes carry
+// OperatorPrecedenceParentheses and are never double-wrapped.
+func wrapIfLowerPrecedence(text string, node *ast.Node, minPrecedence ast.OperatorPrecedence) string {
+	if ast.GetExpressionPrecedence(node) < minPrecedence {
+		return "(" + text + ")"
+	}
+	return text
+}
+
 // buildFix produces the autofix for a report. fixStrategy controls the output
 // shape (`coerce` → `!! left && right`, `ternary` → `left ? right : null`).
 // reportedNode is the BinaryExpression (`a && b`) or ConditionalExpression
@@ -406,7 +416,15 @@ func buildFix(
 
 	if fixStrategy == strategyTernary {
 		trimmed := trimDoubleNot(leftNode)
-		leftSideText := utils.TrimmedNodeText(sf, trimmed)
+		// ConditionalExpression's test slot is ShortCircuitExpression
+		// (LogicalOR / Coalesce or higher). Re-wrap weaker expressions
+		// (e.g. `?:`, `=`, `,`, `yield`, arrow functions) whose outer parens
+		// were stripped by trimDoubleNot.
+		leftSideText := wrapIfLowerPrecedence(
+			utils.TrimmedNodeText(sf, trimmed),
+			trimmed,
+			ast.OperatorPrecedenceLogicalOR,
+		)
 		rightSideText := utils.TrimmedNodeText(sf, rightNode)
 		newText := leftSideText + " ? " + rightSideText + " : null"
 		if newText == existing {
@@ -420,7 +438,9 @@ func buildFix(
 	// hasFalseConsequent: special inverse-ternary case
 	// (`cond ? false : alt` with validStrategies: ['coerce']). When the
 	// reported node is a ConditionalExpression whose consequent is `false`,
-	// upstream emits `!cond && alt` instead of `!!cond && false`.
+	// a single-operand condition collapses to `!cond && alt`, while a multi-
+	// operand `&&` chain preserves `? false : alt` with coerced operands
+	// (`!!a && !!b ? false : alt`, matching upstream).
 	hasFalseConsequent := false
 	if reportedNode.Kind == ast.KindConditionalExpression {
 		cond := reportedNode.AsConditionalExpression()
@@ -433,17 +453,31 @@ func buildFix(
 	}
 
 	operands := extractAndOperands(leftNode)
+	willEmitTernary := hasFalseConsequent && len(operands) > 1
 	parts := make([]string, 0, len(operands))
 	for _, op := range operands {
 		opText := utils.TrimmedNodeText(sf, op)
 		valid := isCoerceValidNestedLogical(op)
 		var prefix string
-		if valid {
-			prefix = ""
-		} else if hasFalseConsequent && operandHasConditionalFalseParent(op) {
+		if hasFalseConsequent && !willEmitTernary {
+			// Collapsing `cond ? false : alt` to `!cond && alt` must always
+			// negate the condition (even when `cond` is already coerce-valid)
+			// so truthiness is never inverted.
 			prefix = "!"
+		} else if valid {
+			prefix = ""
 		} else {
 			prefix = "!!"
+		}
+		if prefix != "" {
+			// Unary `!` / `!!` binds at OperatorPrecedenceUnary; wrap weaker
+			// operands (e.g. `??`, `||`, `as`, `satisfies`, `?:`, `=`, `,`).
+			opText = wrapIfLowerPrecedence(opText, op, ast.OperatorPrecedenceUnary)
+		} else {
+			// Unprefixed operand joined into an `&&` chain must be at least
+			// LogicalAND (wraps unparenthesized `||` / `??` such as
+			// `!a || !b ? <div /> : null` -> `(!a || !b) && <div />`).
+			opText = wrapIfLowerPrecedence(opText, op, ast.OperatorPrecedenceLogicalAND)
 		}
 		parts = append(parts, prefix+opText)
 	}
@@ -453,14 +487,14 @@ func buildFix(
 		cond := reportedNode.AsConditionalExpression()
 		// Source text of the alternate (preserves any parens around it).
 		alternateText := utils.TrimmedNodeText(sf, cond.WhenFalse)
-		// If the test itself was a logical chain, upstream preserves the
-		// `? false : alt` shape; otherwise it collapses to `&& alt`.
-		isTestLogical := ast.IsLogicalOrCoalescingBinaryExpression(ast.SkipParentheses(cond.Condition))
 		var out string
-		if isTestLogical {
+		if willEmitTernary {
 			consequentText := utils.TrimmedNodeText(sf, cond.WhenTrue)
 			out = newText + " ? " + consequentText + " : " + alternateText
 		} else {
+			// Right operand of `&&` is BitwiseORExpression; wrap weaker
+			// alternates (e.g. `||`, `??`, `&&`, `?:`, `=`, arrow, `yield`).
+			alternateText = wrapIfLowerPrecedence(alternateText, cond.WhenFalse, ast.OperatorPrecedenceBitwiseOR)
 			out = newText + " && " + alternateText
 		}
 		if out == existing {
@@ -474,17 +508,13 @@ func buildFix(
 	rightTextWithParens := utils.TrimmedNodeText(sf, rightNode)
 	rightInnerText := utils.TrimmedNodeText(sf, rightInner)
 
-	// Right side is a logical / conditional expression — wrap in parens for
-	// precedence (upstream rule). When the source already wraps the right side
-	// in parens (tsgo preserves them), use the source text as-is to avoid
-	// double-wrapping.
-	if ast.IsConditionalExpression(rightInner) || ast.IsLogicalOrCoalescingBinaryExpression(rightInner) {
-		var out string
-		if rightNode != rightInner {
-			out = newText + " && " + rightTextWithParens
-		} else {
-			out = newText + " && (" + rightInnerText + ")"
-		}
+	// Right operand of `&&` is BitwiseORExpression — wrap any unparenthesized
+	// expression with precedence <= LogicalAND (logical/coalescing, ternary,
+	// assignment, arrow function, yield, comma) to preserve precedence and
+	// valid syntax. Already-parenthesized nodes carry OperatorPrecedenceParentheses
+	// and fall through without double-wrapping.
+	if ast.GetExpressionPrecedence(rightNode) < ast.OperatorPrecedenceBitwiseOR {
+		out := newText + " && (" + rightTextWithParens + ")"
 		if out == existing {
 			return nil
 		}
@@ -528,26 +558,6 @@ func buildFix(
 	}
 	f := rule.RuleFixReplace(sf, reportedNode, out)
 	return &f
-}
-
-// operandHasConditionalFalseParent reports whether the operand's structural
-// (paren-skipped) parent is a ConditionalExpression with `false` consequent.
-// This drives upstream's special-case `!` (vs `!!`) prefix in the inverse
-// ternary fix.
-func operandHasConditionalFalseParent(op *ast.Node) bool {
-	p := op.Parent
-	for p != nil && p.Kind == ast.KindParenthesizedExpression {
-		p = p.Parent
-	}
-	if p == nil || p.Kind != ast.KindConditionalExpression {
-		return false
-	}
-	cond := p.AsConditionalExpression()
-	if cond.WhenTrue == nil {
-		return false
-	}
-	consequent := ast.SkipParentheses(cond.WhenTrue)
-	return consequent.Kind == ast.KindFalseKeyword
 }
 
 // isLiteralLike mirrors ESTree's `Literal` test: any tsgo literal kind plus

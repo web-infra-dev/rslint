@@ -1271,6 +1271,175 @@ func TestJsxNoLeakedRender(t *testing.T) {
 			},
 			Tsx: true,
 		},
+
+		// ---- P0-28 regressions: operator precedence in coerce & ternary autofixes ----
+		// Unparenthesized `??` and `||` conditions must be wrapped before `!!`.
+		{
+			Code:    `const C = ({ a, b }) => <div>{a ?? b ? <div /> : null}</div>`,
+			Options: map[string]interface{}{"validStrategies": []interface{}{"coerce"}},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "noPotentialLeakedRender", Line: 1, Column: 31}},
+			Output:  []string{`const C = ({ a, b }) => <div>{!!(a ?? b) && <div />}</div>`},
+			Tsx:     true,
+		},
+		{
+			Code:    `const C = ({ a, b }) => <div>{a || b ? <div /> : null}</div>`,
+			Options: map[string]interface{}{"validStrategies": []interface{}{"coerce"}},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "noPotentialLeakedRender", Line: 1, Column: 31}},
+			Output:  []string{`const C = ({ a, b }) => <div>{!!(a || b) && <div />}</div>`},
+			Tsx:     true,
+		},
+		// Already coerce-valid `||` / `??` conditions still need parens before `&&`.
+		{
+			Code:    `const C = ({ a, b }) => <div>{!a || !b ? <div /> : null}</div>`,
+			Options: map[string]interface{}{"validStrategies": []interface{}{"coerce"}},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "noPotentialLeakedRender", Line: 1, Column: 31}},
+			Output:  []string{`const C = ({ a, b }) => <div>{(!a || !b) && <div />}</div>`},
+			Tsx:     true,
+		},
+		{
+			Code:    `const C = ({ a, b }) => <div>{!a ?? !b ? <div /> : null}</div>`,
+			Options: map[string]interface{}{"validStrategies": []interface{}{"coerce"}},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "noPotentialLeakedRender", Line: 1, Column: 31}},
+			Output:  []string{`const C = ({ a, b }) => <div>{(!a ?? !b) && <div />}</div>`},
+			Tsx:     true,
+		},
+		{
+			Code:    `const C = ({ a, b }) => <div>{a > 0 || b > 0 ? <div /> : null}</div>`,
+			Options: map[string]interface{}{"validStrategies": []interface{}{"coerce"}},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "noPotentialLeakedRender", Line: 1, Column: 31}},
+			Output:  []string{`const C = ({ a, b }) => <div>{(a > 0 || b > 0) && <div />}</div>`},
+			Tsx:     true,
+		},
+		// TypeScript `as` / `satisfies` bind looser than unary `!` / `!!`.
+		{
+			Code:    `const C = ({ count }: { count: unknown }) => <div>{count as number && <div />}</div>`,
+			Options: map[string]interface{}{"validStrategies": []interface{}{"coerce"}},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "noPotentialLeakedRender", Line: 1, Column: 52}},
+			Output:  []string{`const C = ({ count }: { count: unknown }) => <div>{!!(count as number) && <div />}</div>`},
+			Tsx:     true,
+		},
+		{
+			Code:    `const C = ({ count }: { count: number }) => <div>{count satisfies number && <div />}</div>`,
+			Options: map[string]interface{}{"validStrategies": []interface{}{"coerce"}},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "noPotentialLeakedRender", Line: 1, Column: 51}},
+			Output:  []string{`const C = ({ count }: { count: number }) => <div>{!!(count satisfies number) && <div />}</div>`},
+			Tsx:     true,
+		},
+		// Coerce right-hand side weaker than `&&` (assignment, arrow, inverse-ternary alternate).
+		{
+			Code:    `const C = ({ count }) => { let x; return <div>{count ? x = <div /> : null}</div> }`,
+			Options: map[string]interface{}{"validStrategies": []interface{}{"coerce"}},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "noPotentialLeakedRender", Line: 1, Column: 48}},
+			Output:  []string{`const C = ({ count }) => { let x; return <div>{!!count && (x = <div />)}</div> }`},
+			Tsx:     true,
+		},
+		{
+			Code:    `const C = ({ count }) => <Foo render={count ? () => <div /> : null} />`,
+			Options: map[string]interface{}{"validStrategies": []interface{}{"coerce"}},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "noPotentialLeakedRender", Line: 1, Column: 39}},
+			Output:  []string{`const C = ({ count }) => <Foo render={!!count && (() => <div />)} />`},
+			Tsx:     true,
+		},
+		{
+			Code:    `const C = ({ a, b, c }) => <div>{a ? false : b || c}</div>`,
+			Options: map[string]interface{}{"validStrategies": []interface{}{"coerce"}},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "noPotentialLeakedRender", Line: 1, Column: 34}},
+			Output:  []string{`const C = ({ a, b, c }) => <div>{!a && (b || c)}</div>`},
+			Tsx:     true,
+		},
+		{
+			Code:    `const C = ({ a, b, c }) => <div>{a ? false : b ?? c}</div>`,
+			Options: map[string]interface{}{"validStrategies": []interface{}{"coerce"}},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "noPotentialLeakedRender", Line: 1, Column: 34}},
+			Output:  []string{`const C = ({ a, b, c }) => <div>{!a && (b ?? c)}</div>`},
+			Tsx:     true,
+		},
+		{
+			Code:    `const C = ({ a, b }) => <div>{a ? false : b ? <A /> : <B />}</div>`,
+			Options: map[string]interface{}{"validStrategies": []interface{}{"coerce"}},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "noPotentialLeakedRender", Line: 1, Column: 31}},
+			Output:  []string{`const C = ({ a, b }) => <div>{!a && (b ? <A /> : <B />)}</div>`},
+			Tsx:     true,
+		},
+		{
+			Code:    `const C = ({ a, b, alt }) => <div>{a || b ? false : alt}</div>`,
+			Options: map[string]interface{}{"validStrategies": []interface{}{"coerce"}},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "noPotentialLeakedRender", Line: 1, Column: 36}},
+			Output:  []string{`const C = ({ a, b, alt }) => <div>{!(a || b) && alt}</div>`},
+			Tsx:     true,
+		},
+		{
+			Code:    `const C = ({ a, b, alt }) => <div>{a ?? b ? false : alt}</div>`,
+			Options: map[string]interface{}{"validStrategies": []interface{}{"coerce"}},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "noPotentialLeakedRender", Line: 1, Column: 36}},
+			Output:  []string{`const C = ({ a, b, alt }) => <div>{!(a ?? b) && alt}</div>`},
+			Tsx:     true,
+		},
+		{
+			Code:    `const C = ({ a, alt }) => <div>{a > 0 ? false : alt}</div>`,
+			Options: map[string]interface{}{"validStrategies": []interface{}{"coerce"}},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "noPotentialLeakedRender", Line: 1, Column: 33}},
+			Output:  []string{`const C = ({ a, alt }) => <div>{!(a > 0) && alt}</div>`},
+			Tsx:     true,
+		},
+		// Ternary strategy: trimDoubleNot must re-wrap expressions weaker than ShortCircuitExpression.
+		{
+			Code:    `const C = ({ a, b, c }) => <div>{!!(a ? b : c) && <div />}</div>`,
+			Options: map[string]interface{}{"validStrategies": []interface{}{"ternary"}},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "noPotentialLeakedRender", Line: 1, Column: 34}},
+			Output:  []string{`const C = ({ a, b, c }) => <div>{(a ? b : c) ? <div /> : null}</div>`},
+			Tsx:     true,
+		},
+		{
+			Code:    `const C = ({ a, b, c }) => <div>{!!!!(a ? b : c) && <div />}</div>`,
+			Options: map[string]interface{}{"validStrategies": []interface{}{"ternary"}},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "noPotentialLeakedRender", Line: 1, Column: 34}},
+			Output:  []string{`const C = ({ a, b, c }) => <div>{(a ? b : c) ? <div /> : null}</div>`},
+			Tsx:     true,
+		},
+		{
+			Code:    `const C = ({ b }) => { let a; return <div>{!!(a = b) && <div />}</div> }`,
+			Options: map[string]interface{}{"validStrategies": []interface{}{"ternary"}},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "noPotentialLeakedRender", Line: 1, Column: 44}},
+			Output:  []string{`const C = ({ b }) => { let a; return <div>{(a = b) ? <div /> : null}</div> }`},
+			Tsx:     true,
+		},
+		{
+			Code:    `const C = ({ a, b }) => <div>{!!(a, b) && <div />}</div>`,
+			Options: map[string]interface{}{"validStrategies": []interface{}{"ternary"}},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "noPotentialLeakedRender", Line: 1, Column: 31}},
+			Output:  []string{`const C = ({ a, b }) => <div>{(a, b) ? <div /> : null}</div>`},
+			Tsx:     true,
+		},
+		{
+			Code:    `const C = ({ a }) => <div>{!!(() => a) && <div />}</div>`,
+			Options: map[string]interface{}{"validStrategies": []interface{}{"ternary"}},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "noPotentialLeakedRender", Line: 1, Column: 28}},
+			Output:  []string{`const C = ({ a }) => <div>{(() => a) ? <div /> : null}</div>`},
+			Tsx:     true,
+		},
+		{
+			Code:    `function* gen(a) { return <div>{!!(yield a) && <div />}</div> }`,
+			Options: map[string]interface{}{"validStrategies": []interface{}{"ternary"}},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "noPotentialLeakedRender", Line: 1, Column: 33}},
+			Output:  []string{`function* gen(a) { return <div>{(yield a) ? <div /> : null}</div> }`},
+			Tsx:     true,
+		},
+		// Logical OR / Coalesce are valid ShortCircuitExpressions without parens.
+		{
+			Code:    `const C = ({ a, b }) => <div>{!!(a || b) && <div />}</div>`,
+			Options: map[string]interface{}{"validStrategies": []interface{}{"ternary"}},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "noPotentialLeakedRender", Line: 1, Column: 31}},
+			Output:  []string{`const C = ({ a, b }) => <div>{a || b ? <div /> : null}</div>`},
+			Tsx:     true,
+		},
+		{
+			Code:    `const C = ({ a, b }) => <div>{!!(a ?? b) && <div />}</div>`,
+			Options: map[string]interface{}{"validStrategies": []interface{}{"ternary"}},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "noPotentialLeakedRender", Line: 1, Column: 31}},
+			Output:  []string{`const C = ({ a, b }) => <div>{a ?? b ? <div /> : null}</div>`},
+			Tsx:     true,
+		},
 	})
 }
 

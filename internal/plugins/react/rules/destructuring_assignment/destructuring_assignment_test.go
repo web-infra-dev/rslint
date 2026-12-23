@@ -678,6 +678,87 @@ function Card(props) {
   return <div>{title}</div>;
 }
 `, Tsx: true, Options: []interface{}{"always"}},
+
+		// ---- P0-25 regressions: destructureInSignature must count props
+		// references across sibling parameter defaults, destructuring defaults,
+		// parameter/return type queries, and reject shadowed `props` ----
+		{Code: `
+function Foo(props, x = props) {
+  const { a } = props;
+  return <p>{a}{x}</p>;
+}
+`, Tsx: true, Options: []interface{}{"always", map[string]interface{}{"destructureInSignature": "always"}}},
+		{Code: `
+function Foo(props, { x = props } = {}) {
+  const { a } = props;
+  return <p>{a}{x}</p>;
+}
+`, Tsx: true, Options: []interface{}{"always", map[string]interface{}{"destructureInSignature": "always"}}},
+		{Code: `
+function Foo(props: { a: string }, x?: typeof props) {
+  const { a } = props;
+  return <p>{a}{x ? 1 : 0}</p>;
+}
+`, Tsx: true, Options: []interface{}{"always", map[string]interface{}{"destructureInSignature": "always"}}},
+		{Code: `
+function Foo(props: { a: string }) {
+  {
+    const props = { a: 'inner' };
+    const { a } = props;
+    return <p>{a}</p>;
+  }
+}
+`, Tsx: true, Options: []interface{}{"always", map[string]interface{}{"destructureInSignature": "always"}}},
+		{Code: `
+function Foo(...props: any[]) {
+  const { length } = props;
+  return <p>{length}</p>;
+}
+`, Tsx: true, Options: []interface{}{"always", map[string]interface{}{"destructureInSignature": "always"}}},
+		{Code: `
+function Foo(props) {
+  const { a } = props;
+  var props = { a: 1 };
+  return <p>{a}</p>;
+}
+`, Tsx: true, Options: []interface{}{"always", map[string]interface{}{"destructureInSignature": "always"}}},
+		{Code: `
+function Foo(props) {
+  const { a } = props;
+  function props() {}
+  return <p>{a}</p>;
+}
+`, Tsx: true, Options: []interface{}{"always", map[string]interface{}{"destructureInSignature": "always"}}},
+		// Sloppy-mode script: block-scoped `function props()` inside `if` can
+		// bind in variable scope (Annex B), so it remains guarded.
+		{
+			Code: `
+function Card(props) {
+  const { title } = props;
+  if (title) {
+    function props() { return { id: 1 }; }
+    console.log(props());
+  }
+  return <p>{title}</p>;
+}
+`,
+			Tsx:             true,
+			LanguageOptions: rule.LanguageOptions{SourceType: "script"},
+			Options:         []interface{}{"always", map[string]interface{}{"destructureInSignature": "always"}},
+		},
+		// Type parameter `<props>` sharing name with `(props: props)` still
+		// counts `typeof props` as a value-meaning reference.
+		{
+			Code: `
+export function Card<props extends { title: string }>(props: props) {
+  type T = typeof props;
+  const { title } = props;
+  return <p>{title as unknown as T}</p>;
+}
+`,
+			Tsx:     true,
+			Options: []interface{}{"always", map[string]interface{}{"destructureInSignature": "always"}},
+		},
 	}, []rule_tester.InvalidTestCase{
 		// ---- Upstream: SFC accessing `props.id` directly ----
 		{
@@ -1711,6 +1792,509 @@ function Card(props) {
 			Errors: []rule_tester.InvalidTestCaseError{
 				{MessageId: "useDestructAssignment", Line: 5, Column: 16, EndLine: 5, EndColumn: 30},
 			},
+		},
+
+		// ---- P0-25 regressions: destructureInSignature autofix safety ----
+		// 1. Optional parameter suppresses autofix instead of emitting invalid TS
+		// `{ a }?: ...` or altering caller arity (TS2554 / TS2322).
+		{
+			Code: `function Baz(props?: { a?: string }) {
+  const { a } = props;
+  return <p>{a}</p>;
+}`,
+			Tsx:     true,
+			Options: []interface{}{"always", map[string]interface{}{"destructureInSignature": "always"}},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "destructureInSignature", Line: 2}},
+		},
+		{
+			Code: `function Baz(props?) {
+  const { a } = props;
+  return <p>{a}</p>;
+}`,
+			Tsx:     true,
+			Options: []interface{}{"always", map[string]interface{}{"destructureInSignature": "always"}},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "destructureInSignature", Line: 2}},
+		},
+		// Default parameter value is preserved alongside type annotation.
+		{
+			Code: `function Baz(props: { a?: string } = {}) {
+  const { a } = props;
+  return <p>{a}</p>;
+}`,
+			Tsx:     true,
+			Options: []interface{}{"always", map[string]interface{}{"destructureInSignature": "always"}},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "destructureInSignature", Line: 2}},
+			Output: []string{`function Baz({ a }: { a?: string } = {}) {
+  
+  return <p>{a}</p>;
+}`},
+		},
+		// 2. Sibling parameter default referencing `props.b` suppresses
+		// destructureInSignature (only `useDestructAssignment` on `props.b` fires).
+		{
+			Code: `function Foo(props, x = props.b) {
+  const { a } = props;
+  return <p>{a}{x}</p>;
+}`,
+			Tsx:     true,
+			Options: []interface{}{"always", map[string]interface{}{"destructureInSignature": "always"}},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "useDestructAssignment", Line: 1}},
+		},
+		// 3. Parenless arrow parameter wraps destructuring pattern in parens.
+		{
+			Code: `const Bar = props => {
+  const { a } = props;
+  return <p>{a}</p>;
+};`,
+			Tsx:     true,
+			Options: []interface{}{"always", map[string]interface{}{"destructureInSignature": "always"}},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "destructureInSignature", Line: 2}},
+			Output: []string{`const Bar = ({ a }) => {
+  
+  return <p>{a}</p>;
+};`},
+		},
+		{
+			Code: `const Bar = async props => {
+  const { a } = props;
+  return <p>{a}</p>;
+};`,
+			Tsx:     true,
+			Options: []interface{}{"always", map[string]interface{}{"destructureInSignature": "always"}},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "destructureInSignature", Line: 2}},
+			Output: []string{`const Bar = async ({ a }) => {
+  
+  return <p>{a}</p>;
+};`},
+		},
+		// 4. Multi-declarator statements: first declarator removes only the props
+		// declarator; non-first declarators suppress autofix instead of deleting
+		// siblings or reordering evaluation past earlier declarators.
+		{
+			Code: `function Foo(props) {
+  const { a } = props, b = 1;
+  return <p>{a}{b}</p>;
+}`,
+			Tsx:     true,
+			Options: []interface{}{"always", map[string]interface{}{"destructureInSignature": "always"}},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "destructureInSignature", Line: 2}},
+			Output: []string{`function Foo({ a }) {
+  const b = 1;
+  return <p>{a}{b}</p>;
+}`},
+		},
+		{
+			Code: `function Foo(props) {
+  const{ a } = props, b = 1;
+  return <p>{a}{b}</p>;
+}`,
+			Tsx:     true,
+			Options: []interface{}{"always", map[string]interface{}{"destructureInSignature": "always"}},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "destructureInSignature", Line: 2}},
+			Output: []string{`function Foo({ a }) {
+  const b = 1;
+  return <p>{a}{b}</p>;
+}`},
+		},
+		{
+			Code: `function Foo(props) {
+  const b = 1, { a } = props;
+  return <p>{a}{b}</p>;
+}`,
+			Tsx:     true,
+			Options: []interface{}{"always", map[string]interface{}{"destructureInSignature": "always"}},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "destructureInSignature", Line: 2}},
+		},
+		{
+			Code: `function Foo(props) {
+  const x = 0, { a } = props, y = 2;
+  return <p>{x}{a}{y}</p>;
+}`,
+			Tsx:     true,
+			Options: []interface{}{"always", map[string]interface{}{"destructureInSignature": "always"}},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "destructureInSignature", Line: 2}},
+		},
+		// Non-body-direct parents (single-statement if, nested if/try, for)
+		// report without autofix instead of corrupting control flow or syntax.
+		{
+			Code: `function Foo(props) {
+  if (ok) var { a } = props;
+  return <p>{a}</p>;
+}`,
+			Tsx:     true,
+			Options: []interface{}{"always", map[string]interface{}{"destructureInSignature": "always"}},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "destructureInSignature", Line: 2}},
+		},
+		{
+			Code: `function Foo(props) {
+  if (ok) {
+    const { a } = props;
+    return <p>{a}</p>;
+  }
+  return null;
+}`,
+			Tsx:     true,
+			Options: []interface{}{"always", map[string]interface{}{"destructureInSignature": "always"}},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "destructureInSignature", Line: 3}},
+		},
+		{
+			Code: `function Foo(props) {
+  for (const { a } = props; false;) {}
+  return <p />;
+}`,
+			Tsx:     true,
+			Options: []interface{}{"always", map[string]interface{}{"destructureInSignature": "always"}},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "destructureInSignature", Line: 2}},
+		},
+		// Non-first body statements suppress autofix to prevent ASI merges
+		// (`<div />`, `[1, 2]`, `(bar)()`), hoisting past early returns/guards,
+		// and `var` pre-read reordering.
+		{
+			Code: `function Foo(props) {
+  const x = 1
+  const { a } = props;
+  <div />
+  return <p>{a}{x}</p>
+}`,
+			Tsx:     true,
+			Options: []interface{}{"always", map[string]interface{}{"destructureInSignature": "always"}},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "destructureInSignature", Line: 3}},
+		},
+		{
+			Code: `function Foo(props) {
+  const x = {}
+  const { a } = props;
+  [1, 2].map(v => v)
+  return <p>{a}{x}</p>
+}`,
+			Tsx:     true,
+			Options: []interface{}{"always", map[string]interface{}{"destructureInSignature": "always"}},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "destructureInSignature", Line: 3}},
+		},
+		{
+			Code: `function Foo(props) {
+  const f = () => {}
+  const { a } = props;
+  (bar)()
+  return <p>{a}{f()}</p>
+}`,
+			Tsx:     true,
+			Options: []interface{}{"always", map[string]interface{}{"destructureInSignature": "always"}},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "destructureInSignature", Line: 3}},
+		},
+		{
+			Code: `function Foo(props) {
+  if (!enabled) return <div />;
+  const { a } = props;
+  return <p>{a}</p>;
+}`,
+			Tsx:     true,
+			Options: []interface{}{"always", map[string]interface{}{"destructureInSignature": "always"}},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "destructureInSignature", Line: 3}},
+		},
+		{
+			Code: `function Foo(props) {
+  console.log(a);
+  var { a } = props;
+  return <p>{a}</p>;
+}`,
+			Tsx:     true,
+			Options: []interface{}{"always", map[string]interface{}{"destructureInSignature": "always"}},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "destructureInSignature", Line: 3}},
+		},
+		// Comments inside removed declaration text suppress autofix; comments
+		// outside the statement are preserved.
+		{
+			Code: `function Foo(props) {
+  const /* keep */ { a } = props;
+  return <p>{a}</p>;
+}`,
+			Tsx:     true,
+			Options: []interface{}{"always", map[string]interface{}{"destructureInSignature": "always"}},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "destructureInSignature", Line: 2}},
+		},
+		{
+			Code: `function Foo(props) {
+  // leading comment
+  const { a } = props; // trailing comment
+  return <p>{a}</p>;
+}`,
+			Tsx:     true,
+			Options: []interface{}{"always", map[string]interface{}{"destructureInSignature": "always"}},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "destructureInSignature", Line: 3}},
+			Output: []string{`function Foo({ a }) {
+  // leading comment
+   // trailing comment
+  return <p>{a}</p>;
+}`},
+		},
+		// Hoisting safety: body local references (including hoisted functions),
+		// computed method key `await`, variable type annotation, duplicate
+		// parameter names, signature capture/TDZ, and `"use strict"` directives
+		// (leading or promoted) all suppress autofix.
+		{
+			Code: `function Foo(props) {
+  const { a = helper() } = props;
+  function helper() { return 'x'; }
+  return <p>{a}</p>;
+}`,
+			Tsx:     true,
+			Options: []interface{}{"always", map[string]interface{}{"destructureInSignature": "always"}},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "destructureInSignature", Line: 2}},
+		},
+		{
+			Code: `async function Foo(props) {
+  const { a = { [await getKey()]() {} } } = props;
+  return <p>{a}</p>;
+}`,
+			Tsx:     true,
+			Options: []interface{}{"always", map[string]interface{}{"destructureInSignature": "always"}},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "destructureInSignature", Line: 2}},
+		},
+		{
+			Code: `async function Foo(props) {
+  const { a = class { @(await dec()) m() {} } } = props;
+  return <p>{a}</p>;
+}`,
+			Tsx:     true,
+			Options: []interface{}{"always", map[string]interface{}{"destructureInSignature": "always"}},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "destructureInSignature", Line: 2}},
+		},
+		// `var` destructuring redeclarations and self/forward default TDZ suppress autofix;
+		// backward references (`var { a, b = a } = props`) stay fixable.
+		{
+			Code: `function Foo(props) {
+  var { a } = props;
+  function a() {}
+  return <p>{a}</p>;
+}`,
+			Tsx:     true,
+			Options: []interface{}{"always", map[string]interface{}{"destructureInSignature": "always"}},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "destructureInSignature", Line: 2}},
+		},
+		{
+			Code: `function Foo(props) {
+  var { a, b = () => a } = props;
+  var a = 2;
+  return <p>{a}{b()}</p>;
+}`,
+			Tsx:     true,
+			Options: []interface{}{"always", map[string]interface{}{"destructureInSignature": "always"}},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "destructureInSignature", Line: 2}},
+		},
+		{
+			Code: `function Foo(props) {
+  var { a = b, b = 1 } = props;
+  return <p>{a}{b}</p>;
+}`,
+			Tsx:     true,
+			Options: []interface{}{"always", map[string]interface{}{"destructureInSignature": "always"}},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "destructureInSignature", Line: 2}},
+		},
+		{
+			Code: `function Foo(props) {
+  var { a = a } = props;
+  return <p>{a}</p>;
+}`,
+			Tsx:     true,
+			Options: []interface{}{"always", map[string]interface{}{"destructureInSignature": "always"}},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "destructureInSignature", Line: 2}},
+		},
+		{
+			Code: `function Foo(props) {
+  var { a, b = a } = props;
+  return <p>{a}{b}</p>;
+}`,
+			Tsx:     true,
+			Options: []interface{}{"always", map[string]interface{}{"destructureInSignature": "always"}},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "destructureInSignature", Line: 2}},
+			Output: []string{`function Foo({ a, b = a }) {
+  
+  return <p>{a}{b}</p>;
+}`},
+		},
+		{
+			Code: `function Foo(props: any) {
+  const { a }: { a: string } = props;
+  return <p>{a}</p>;
+}`,
+			Tsx:     true,
+			Options: []interface{}{"always", map[string]interface{}{"destructureInSignature": "always"}},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "destructureInSignature", Line: 2}},
+		},
+		{
+			Code: `function Foo(props, a) {
+  var { a } = props;
+  return <p>{a}</p>;
+}`,
+			Tsx:     true,
+			Options: []interface{}{"always", map[string]interface{}{"destructureInSignature": "always"}},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "destructureInSignature", Line: 2}},
+		},
+		{
+			Code: `function Foo(props) {
+  var { a, b: a } = props;
+  return <p>{a}</p>;
+}`,
+			Tsx:     true,
+			Options: []interface{}{"always", map[string]interface{}{"destructureInSignature": "always"}},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "destructureInSignature", Line: 2}},
+		},
+		{
+			Code: `function Foo(props, x, x) {
+  const { a } = props;
+  return <p>{a}{x}</p>;
+}`,
+			Tsx:     true,
+			Options: []interface{}{"always", map[string]interface{}{"destructureInSignature": "always"}},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "destructureInSignature", Line: 2}},
+		},
+		{
+			Code: `const a = { a: 1 };
+function Foo(props = a) {
+  const { a } = props;
+  return <p>{a}</p>;
+}`,
+			Tsx:     true,
+			Options: []interface{}{"always", map[string]interface{}{"destructureInSignature": "always"}},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "destructureInSignature", Line: 3}},
+		},
+		{
+			Code: `const a = { a: 1 };
+function Foo(props: typeof a) {
+  const { a } = props;
+  return <p>{a}</p>;
+}`,
+			Tsx:     true,
+			Options: []interface{}{"always", map[string]interface{}{"destructureInSignature": "always"}},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "destructureInSignature", Line: 3}},
+		},
+		{
+			Code: `const a = 1;
+function Foo(props, b = a) {
+  const { a } = props;
+  return <p>{a}{b}</p>;
+}`,
+			Tsx:     true,
+			Options: []interface{}{"always", map[string]interface{}{"destructureInSignature": "always"}},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "destructureInSignature", Line: 3}},
+		},
+		{
+			Code: `function Foo(props) {
+  "use strict";
+  const { a } = props;
+  return <p>{a}</p>;
+}`,
+			Tsx:     true,
+			Options: []interface{}{"always", map[string]interface{}{"destructureInSignature": "always"}},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "destructureInSignature", Line: 3}},
+		},
+		{
+			Code: `function Foo(props) {
+  const { a } = props;
+  "use strict";
+  return <p>{a}</p>;
+}`,
+			Tsx:     true,
+			Options: []interface{}{"always", map[string]interface{}{"destructureInSignature": "always"}},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "destructureInSignature", Line: 2}},
+		},
+		{
+			Code: `function Foo(props) {
+  const { a } = props;
+  "other directive";
+  "use strict";
+  return <p>{a}</p>;
+}`,
+			Tsx:     true,
+			Options: []interface{}{"always", map[string]interface{}{"destructureInSignature": "always"}},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "destructureInSignature", Line: 2}},
+		},
+		// Self-referencing sibling binding inside the same pattern stays fixable.
+		{
+			Code: `function Foo(props) {
+  const { a, b = a } = props;
+  return <p>{a}{b}</p>;
+}`,
+			Tsx:     true,
+			Options: []interface{}{"always", map[string]interface{}{"destructureInSignature": "always"}},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "destructureInSignature", Line: 2}},
+			Output: []string{`function Foo({ a, b = a }) {
+  
+  return <p>{a}{b}</p>;
+}`},
+		},
+		// Strict-mode ESM module: block-scoped `function props()` inside `if`
+		// cannot bind in variable scope, so the rule reports and fixes cleanly.
+		{
+			Code: `export function Card(props: { title: string }) {
+  const { title } = props;
+  if (title) {
+    function props() { return { id: 1 }; }
+    console.log(props());
+  }
+  return <p>{title}</p>;
+}`,
+			Tsx:     true,
+			Options: []interface{}{"always", map[string]interface{}{"destructureInSignature": "always"}},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "destructureInSignature", Line: 2}},
+			Output: []string{`export function Card({ title }: { title: string }) {
+  
+  if (title) {
+    function props() { return { id: 1 }; }
+    console.log(props());
+  }
+  return <p>{title}</p>;
+}`},
+		},
+		// Type parameter `<props>` sharing name with `(props: props)` does not
+		// suppress the diagnostic or autofix on the value parameter.
+		{
+			Code: `export function Card<props extends { title: string }>(props: props) {
+  const { title } = props;
+  return <p>{title}</p>;
+}`,
+			Tsx:     true,
+			Options: []interface{}{"always", map[string]interface{}{"destructureInSignature": "always"}},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "destructureInSignature", Line: 2}},
+			Output: []string{`export function Card<props extends { title: string }>({ title }: props) {
+  
+  return <p>{title}</p>;
+}`},
+		},
+		// Locally shadowed callback parameter in a sibling default does not
+		// block autofix, while an unshadowed outer reference still suppresses it.
+		{
+			Code: `export function Card(
+  props: { title: string },
+  format = (title: string) => title.trim(),
+) {
+  const { title } = props;
+  return <p>{format(title)}</p>;
+}`,
+			Tsx:     true,
+			Options: []interface{}{"always", map[string]interface{}{"destructureInSignature": "always"}},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "destructureInSignature", Line: 5}},
+			Output: []string{`export function Card(
+  { title }: { title: string },
+  format = (title: string) => title.trim(),
+) {
+  
+  return <p>{format(title)}</p>;
+}`},
+		},
+		{
+			Code: `const title = 'outer';
+export function Card(
+  props: { title: string },
+  format = () => title,
+) {
+  const { title } = props;
+  return <p>{format()}{title}</p>;
+}`,
+			Tsx:     true,
+			Options: []interface{}{"always", map[string]interface{}{"destructureInSignature": "always"}},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "destructureInSignature", Line: 6}},
 		},
 	})
 }

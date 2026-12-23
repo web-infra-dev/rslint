@@ -41,30 +41,35 @@ func parseOptions(opts []any) options {
 type noUselessRenameState struct {
 	ctx        rule.RuleContext
 	sourceText string
+	comments   []*ast.CommentRange
+	commentsOk bool
 }
 
-// hasCommentBytes reports whether `//` or `/*` appears in the byte range
-// [start, end). Scanner-based lookups are anchored at token boundaries and can
-// miss comments between these specific child nodes. The ranges here contain
-// only identifiers, punctuation, parentheses, and the `as` keyword, so a raw
-// scan cannot mistake string or regexp contents for comments.
-func (s *noUselessRenameState) hasCommentBytes(start, end int) bool {
-	if end > len(s.sourceText) {
-		end = len(s.sourceText)
+func (s *noUselessRenameState) hasCommentInSpan(start, end int) bool {
+	if start >= end {
+		return false
 	}
-	for i := start; i+1 < end; i++ {
-		if s.sourceText[i] == '/' && (s.sourceText[i+1] == '/' || s.sourceText[i+1] == '*') {
-			return true
+	if !s.commentsOk {
+		if s.ctx.Comments != nil {
+			s.comments = s.ctx.Comments.All()
+		} else {
+			s.comments = utils.CollectSourceFileComments(s.ctx.SourceFile)
 		}
+		s.commentsOk = true
 	}
-	return false
+	return utils.HasCommentInSpan(s.comments, start, end)
 }
 
-// report emits a diagnostic and, when requested, replaces outerNode with the
-// source text at keepNode. keepThroughEnd retains the suffix from keepNode to
-// outerNode's end (used for a binding default such as `{foo: foo = 1}`).
+// report emits a diagnostic on outerNode and, when requested, replaces the
+// fix span [fixStartNode.Pos(), outerNode.End()) with the source text at
+// keepNode. Passing spec.PropertyName as fixStartNode for import/export
+// specifiers preserves any leading inline `type` modifier (and comments
+// between `type` and PropertyName). keepThroughEnd retains the suffix from
+// keepNode to outerNode's end (used for a binding default such as
+// `{foo: foo = 1}`).
 func (s *noUselessRenameState) report(
 	outerNode *ast.Node,
+	fixStartNode *ast.Node,
 	displayName string,
 	reportType string,
 	keepNode *ast.Node,
@@ -81,18 +86,36 @@ func (s *noUselessRenameState) report(
 	}
 
 	s.ctx.ReportRangeWithDeferredFixes(outerRange, msg, func() []rule.RuleFix {
+		fixRange := outerRange
+		if fixStartNode != nil && fixStartNode != outerNode {
+			fixStart := utils.TrimNodeTextRange(s.ctx.SourceFile, fixStartNode).Pos()
+			if fixStart > outerRange.Pos() && fixStart <= outerRange.End() {
+				fixRange = core.NewTextRange(fixStart, outerRange.End())
+			}
+		}
 		keepRange := utils.TrimNodeTextRange(s.ctx.SourceFile, keepNode)
 		if keepThroughEnd {
 			keepRange = core.NewTextRange(keepRange.Pos(), outerRange.End())
 		}
-		// Comments outside keepRange would be lost by the replacement, so the
-		// diagnostic remains intentionally unfixable in that case.
-		if s.hasCommentBytes(outerRange.Pos(), keepRange.Pos()) ||
-			s.hasCommentBytes(keepRange.End(), outerRange.End()) {
+		// Comments inside fixRange but outside keepRange would be lost by the
+		// replacement, so the diagnostic remains intentionally unfixable.
+		if s.hasCommentInSpan(fixRange.Pos(), keepRange.Pos()) ||
+			s.hasCommentInSpan(keepRange.End(), fixRange.End()) {
 			return nil
 		}
+		replacement := s.sourceText[keepRange.Pos():keepRange.End()]
+		// When keeping a leading inline `type` modifier (e.g.
+		// `import { type"foo" as foo }`), ensure the kept identifier does not
+		// merge into the `type` token.
+		if fixRange.Pos() > outerRange.Pos() {
+			if prev, ok := utils.PreviousTokenBefore(s.ctx.SourceFile, outerNode, fixRange.Pos()); ok &&
+				prev.End == fixRange.Pos() &&
+				!utils.CanTokenTextsBeAdjacent(prev.Text, replacement) {
+				replacement = " " + replacement
+			}
+		}
 		return []rule.RuleFix{
-			rule.RuleFixReplaceRange(outerRange, s.sourceText[keepRange.Pos():keepRange.End()]),
+			rule.RuleFixReplaceRange(fixRange, replacement),
 		}
 	})
 }
@@ -111,7 +134,7 @@ func (s *noUselessRenameState) checkImport(node *ast.Node) {
 	if importedName != local.AsIdentifier().Text {
 		return
 	}
-	s.report(node, importedName, "Import", local, false)
+	s.report(node, spec.PropertyName, importedName, "Import", local, false)
 }
 
 // checkExport handles `export { foo as foo }`.
@@ -128,7 +151,7 @@ func (s *noUselessRenameState) checkExport(node *ast.Node) {
 	if !ok || localName != exportedName {
 		return
 	}
-	s.report(node, localName, "Export", spec.PropertyName, false)
+	s.report(node, spec.PropertyName, localName, "Export", spec.PropertyName, false)
 }
 
 // checkBindingElement handles declaration patterns such as
@@ -151,7 +174,7 @@ func (s *noUselessRenameState) checkBindingElement(node *ast.Node) {
 		return
 	}
 	// Retain any default initializer: `{foo: foo = 1}` becomes `{foo = 1}`.
-	s.report(node, keyName, "Destructuring assignment", bindingName, true)
+	s.report(node, node, keyName, "Destructuring assignment", bindingName, true)
 }
 
 // checkAssignmentProperty is registered only for object properties traversed
@@ -189,14 +212,14 @@ func (s *noUselessRenameState) checkAssignmentProperty(node *ast.Node) {
 	// `{foo: (foo) = value}` cannot become a shorthand property while keeping
 	// the parentheses, matching ESLint's diagnostic-without-fix behavior.
 	if leftParenthesized {
-		s.report(node, keyName, "Destructuring assignment", nil, false)
+		s.report(node, node, keyName, "Destructuring assignment", nil, false)
 		return
 	}
 	keepNode := targetIdentifier
 	if hasDefault {
 		keepNode = initializer
 	}
-	s.report(node, keyName, "Destructuring assignment", keepNode, false)
+	s.report(node, node, keyName, "Destructuring assignment", keepNode, false)
 }
 
 var NoUselessRenameRule = rule.Rule{
