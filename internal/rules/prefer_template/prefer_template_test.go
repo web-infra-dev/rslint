@@ -802,6 +802,92 @@ func TestPreferTemplate(t *testing.T) {
 					{MessageId: "unexpectedStringConcatenation", Line: 1, Column: 1},
 				},
 			},
+
+			// ---- Bug fix: ASI leading semicolon guard when template starts a statement ----
+			{
+				Code:   "foo\n\"a\" + bar",
+				Output: []string{"foo\n;`a${  bar}`"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedStringConcatenation", Line: 2, Column: 1},
+				},
+			},
+			{
+				Code:   "foo()\nbar + \"a\"",
+				Output: []string{"foo()\n;`${bar  }a`"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedStringConcatenation", Line: 2, Column: 1},
+				},
+			},
+			{
+				Code:   "foo\n\"a\" + bar ? 1 : 2",
+				Output: []string{"foo\n;`a${  bar}` ? 1 : 2"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedStringConcatenation", Line: 2, Column: 1},
+				},
+			},
+			{
+				Code:   "var x = {}\n\"a\" + bar",
+				Output: []string{"var x = {}\n;`a${  bar}`"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedStringConcatenation", Line: 2, Column: 1},
+				},
+			},
+			{
+				Code:   "var f = function() {}\n\"a\" + bar",
+				Output: []string{"var f = function() {}\n;`a${  bar}`"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedStringConcatenation", Line: 2, Column: 1},
+				},
+			},
+			{
+				Code:   "foo;\n\"a\" + bar",
+				Output: []string{"foo;\n`a${  bar}`"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedStringConcatenation", Line: 2, Column: 1},
+				},
+			},
+			{
+				Code:   "const x = \"a\" + bar",
+				Output: []string{"const x = `a${  bar}`"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedStringConcatenation", Line: 1, Column: 11},
+				},
+			},
+			{
+				Code:   "foo\n(\"a\" + bar)",
+				Output: []string{"foo\n(`a${  bar}`)"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedStringConcatenation", Line: 2, Column: 2},
+				},
+			},
+			{
+				Code:   "if (x)\n\"a\" + bar",
+				Output: []string{"if (x)\n`a${  bar}`"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedStringConcatenation", Line: 2, Column: 1},
+				},
+			},
+			{
+				Code:   "{}\n\"a\" + bar",
+				Output: []string{"{}\n`a${  bar}`"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedStringConcatenation", Line: 2, Column: 1},
+				},
+			},
+			{
+				Code:   "function f() { return\n\"a\" + bar }",
+				Output: []string{"function f() { return\n`a${  bar}` }"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedStringConcatenation", Line: 2, Column: 1},
+				},
+			},
+			{
+				Code:   "foo++\n\"a\" + bar",
+				Output: []string{"foo++\n`a${  bar}`"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedStringConcatenation", Line: 2, Column: 1},
+				},
+			},
 		},
 	)
 }

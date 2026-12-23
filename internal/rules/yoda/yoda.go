@@ -381,14 +381,88 @@ func isRangeTest(sf *ast.SourceFile, node *ast.Node) bool {
 	return isParenWrapped(sf, parent)
 }
 
+// startsFunctionOrClass reports whether rightTokens begins with `function`,
+// `class`, or `async function`, which would parse as a declaration at the
+// start of an expression statement or after `export default`.
+func startsFunctionOrClass(rightTokens []utils.SourceToken) bool {
+	if len(rightTokens) == 0 {
+		return false
+	}
+	first := rightTokens[0]
+	if first.Kind == ast.KindFunctionKeyword || first.Kind == ast.KindClassKeyword {
+		return true
+	}
+	return len(rightTokens) >= 2 &&
+		(first.Kind == ast.KindAsyncKeyword || (first.Kind == ast.KindIdentifier && first.Text == "async")) &&
+		rightTokens[1].Kind == ast.KindFunctionKeyword
+}
+
+// canContinueExpression reports whether token at the start of a line can
+// continue the previous line's expression across ASI.
+func canContinueExpression(token utils.SourceToken) bool {
+	switch token.Kind {
+	case ast.KindNoSubstitutionTemplateLiteral,
+		ast.KindTemplateHead,
+		ast.KindRegularExpressionLiteral,
+		ast.KindOpenParenToken,
+		ast.KindOpenBracketToken,
+		ast.KindPlusToken,
+		ast.KindMinusToken:
+		return true
+	}
+	return false
+}
+
+// isBinaryContinuationToken reports whether kind is `+`, `-`, or `/regex/`,
+// which can continue certain preceding expressions (postfix `++`/`--` and
+// TypeScript `as { ... }` / `satisfies { ... }` type literals) as a binary
+// operator across a line break.
+func isBinaryContinuationToken(kind ast.Kind) bool {
+	return kind == ast.KindRegularExpressionLiteral ||
+		kind == ast.KindPlusToken ||
+		kind == ast.KindMinusToken
+}
+
+// continuesPostfixUpdate reports whether firstRight would continue a preceding
+// postfix `++` or `--` expression. Postfix `++`/`--` terminates before `(` or
+// `[`, but `+`, `-`, and `/regex/` continue it.
+func continuesPostfixUpdate(firstRight utils.SourceToken, tokenBefore utils.SourceToken, hasTokenBefore bool) bool {
+	return hasTokenBefore &&
+		(tokenBefore.Kind == ast.KindPlusPlusToken || tokenBefore.Kind == ast.KindMinusMinusToken) &&
+		isBinaryContinuationToken(firstRight.Kind)
+}
+
+// continuesTypeAssertionObject reports whether firstRight would continue a
+// preceding TypeScript `as { ... }` or `satisfies { ... }` type literal across
+// a line break (`+`, `-`, or `/regex/`).
+func continuesTypeAssertionObject(sf *ast.SourceFile, nodeStart int, firstRight utils.SourceToken, tokenBefore utils.SourceToken, hasTokenBefore bool) bool {
+	if !hasTokenBefore || tokenBefore.Kind != ast.KindCloseBraceToken || !isBinaryContinuationToken(firstRight.Kind) {
+		return false
+	}
+	if !ecmascript.ContainsLineTerminator(sf.Text(), tokenBefore.End, nodeStart) {
+		return false
+	}
+	for current := ast.GetNodeAtPosition(sf, tokenBefore.Start, false); current != nil; current = current.Parent {
+		if current.Kind == ast.KindAsExpression || current.Kind == ast.KindSatisfiesExpression {
+			return true
+		}
+		if !ast.IsTypeNode(current) {
+			return false
+		}
+	}
+	return false
+}
+
 // buildFlippedText returns node's source text with Left/Right swapped and
-// the operator flipped, preserving whitespace/comments around the operator
-// and guarding against the replacement fusing with an adjacent token.
+// the operator flipped, preserving whitespace/comments around the operator,
+// guarding against adjacent token fusion, parenthesizing statement/arrow/
+// export-default hazards, and prepending `;` for ASI continuations.
 // Mirrors ESLint's getFlippedString.
 func buildFlippedText(sf *ast.SourceFile, node *ast.Node) string {
 	bin := node.AsBinaryExpression()
 	text := sf.Text()
 
+	nodeRange := utils.TrimNodeTextRange(sf, node)
 	leftRange := utils.TrimNodeTextRange(sf, bin.Left)
 	opRange := utils.TrimNodeTextRange(sf, bin.OperatorToken)
 	rightRange := utils.TrimNodeTextRange(sf, bin.Right)
@@ -400,7 +474,52 @@ func buildFlippedText(sf *ast.SourceFile, node *ast.Node) string {
 	flippedOperator := scanner.TokenToString(flipOperatorKind(bin.OperatorToken.Kind))
 
 	flipped := rightText + textBeforeOperator + flippedOperator + textAfterOperator + leftText
-	return utils.SafeReplacementText(sf, node, flipped)
+
+	tokenBefore, hasTokenBefore := utils.TokenBeforePosition(sf, nodeRange.Pos())
+	tokenAfter, hasTokenAfter := utils.TokenAtOrAfter(sf, nodeRange.End())
+
+	prefix := ""
+	suffix := ""
+	if hasTokenBefore && tokenBefore.End == nodeRange.Pos() && !utils.CanTokenTextsBeAdjacent(tokenBefore.Text, flipped) {
+		prefix = " "
+	}
+	if hasTokenAfter && tokenAfter.Start == nodeRange.End() && !utils.CanTokenTextsBeAdjacent(flipped, tokenAfter.Text) {
+		suffix = " "
+	}
+
+	isStart := utils.IsStartOfExpressionStatement(sf, node)
+	afterDefault := hasTokenBefore && tokenBefore.Kind == ast.KindDefaultKeyword
+	afterArrow := hasTokenBefore && tokenBefore.Kind == ast.KindEqualsGreaterThanToken
+	if isStart || afterDefault || afterArrow {
+		rightTokens := utils.TokensOfNode(sf, bin.Right)
+		if len(rightTokens) > 0 {
+			firstRightToken := rightTokens[0]
+
+			// `{` cannot start an expression statement or the concise body of an
+			// arrow function; `function` / `async function` / `class` cannot
+			// start an expression statement or follow `export default`; and a
+			// decorated class expression (`@dec class {}`) cannot start any of
+			// those three positions.
+			needsParens := ((isStart || afterDefault) && startsFunctionOrClass(rightTokens)) ||
+				((isStart || afterArrow) && firstRightToken.Kind == ast.KindOpenBraceToken) ||
+				((isStart || afterDefault || afterArrow) && firstRightToken.Kind == ast.KindAtToken)
+
+			if needsParens {
+				flipped = "(" + flipped + ")"
+			}
+
+			if prefix == "" &&
+				isStart &&
+				(needsParens || canContinueExpression(firstRightToken)) &&
+				(utils.NeedsPrecedingSemicolon(sf, node) ||
+					continuesPostfixUpdate(firstRightToken, tokenBefore, hasTokenBefore) ||
+					continuesTypeAssertionObject(sf, nodeRange.Pos(), firstRightToken, tokenBefore, hasTokenBefore)) {
+				prefix = ";"
+			}
+		}
+	}
+
+	return prefix + flipped + suffix
 }
 
 // YodaRule requires or disallows "Yoda" conditions.

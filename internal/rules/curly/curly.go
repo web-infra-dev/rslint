@@ -2,7 +2,6 @@ package curly
 
 import (
 	_ "embed"
-	"unicode/utf8"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
@@ -364,30 +363,30 @@ func (c *curlyChecker) buildRemoveBracesFix(node, body *ast.Node, bodyRange core
 
 	resultingBodyText := c.text[openBraceStart+1 : closeBracePos]
 	prefix := ""
-	if c.needsPrecedingSpace(node, body, openBraceStart) {
+	if c.needsPrecedingSpace(node, body, openBraceStart, closeBracePos) {
 		prefix = " "
 	}
 	return rule.RuleFixReplaceRange(bodyRange, prefix+resultingBodyText), true
 }
 
-// needsPrecedingSpace mirrors the `do{...}` special case: removing the braces
-// from a `do` body that is glued to the `do` keyword can fuse the keyword with
-// the first inner token (e.g. `do{foo()}` would lose the token boundary between
-// `do` and the call), so a space is required.
-func (c *curlyChecker) needsPrecedingSpace(node, body *ast.Node, openBraceStart int) bool {
-	if node.Kind != ast.KindDoStatement {
-		return false
-	}
-	// `do` is adjacent to `{` only when there is no trivia before the block.
+// needsPrecedingSpace mirrors ESLint's `do`/`else` spacing guard: removing the
+// braces from a block glued to its preceding token (e.g. `do{foo();}` or
+// `else{bar();}`) can fuse that token with the first inner token, so a single
+// space must be inserted when the two tokens cannot be adjacent.
+func (c *curlyChecker) needsPrecedingSpace(node, body *ast.Node, openBraceStart, closeBracePos int) bool {
+	// Fast path: there is already whitespace or a comment before `{`.
 	if openBraceStart != body.Pos() {
 		return false
 	}
-	firstContent := scanner.SkipTrivia(c.text, openBraceStart+1)
-	if firstContent >= len(c.text) {
+	tokenBeforeBody, ok := utils.PreviousTokenBefore(c.sf, node, openBraceStart)
+	if !ok || tokenBeforeBody.End != openBraceStart {
 		return false
 	}
-	r, _ := utf8.DecodeRuneInString(c.text[firstContent:])
-	return scanner.IsIdentifierPart(r)
+	firstContent := scanner.SkipTrivia(c.text, openBraceStart+1)
+	if firstContent >= closeBracePos {
+		return false
+	}
+	return !utils.CanTokenTextsBeAdjacent(tokenBeforeBody.Text, c.text[firstContent:closeBracePos])
 }
 
 // needsSemicolon reports whether removing the braces would require a semicolon

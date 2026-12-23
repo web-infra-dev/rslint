@@ -283,7 +283,16 @@ func isSafeFromNameCollisions(elseNode *ast.Node) bool {
 	}
 
 	target := elseNode.Parent
+	for target != nil && target.Kind == ast.KindIfStatement &&
+		target.Parent != nil && target.Parent.Kind == ast.KindIfStatement &&
+		target.Parent.AsIfStatement().ElseStatement == target {
+		target = target.Parent
+	}
 	if target != nil {
+		target = target.Parent
+	}
+	if target != nil && (target.Kind == ast.KindCaseClause || target.Kind == ast.KindDefaultClause) &&
+		target.Parent != nil && target.Parent.Kind == ast.KindCaseBlock {
 		target = target.Parent
 	}
 	if target == nil {
@@ -446,6 +455,19 @@ func directStatements(target *ast.Node) []*ast.Node {
 		if block := target.AsModuleBlock(); block != nil && block.Statements != nil {
 			return block.Statements.Nodes
 		}
+	case ast.KindCaseBlock:
+		if caseBlock := target.AsCaseBlock(); caseBlock != nil && caseBlock.Clauses != nil {
+			var statements []*ast.Node
+			for _, clause := range caseBlock.Clauses.Nodes {
+				if clause == nil {
+					continue
+				}
+				if data := clause.CaseOrDefaultClauseData(); data != nil && data.Statements != nil {
+					statements = append(statements, data.Statements.Nodes...)
+				}
+			}
+			return statements
+		}
 	case ast.KindCaseClause, ast.KindDefaultClause:
 		if clause := target.CaseOrDefaultClauseData(); clause != nil && clause.Statements != nil {
 			return clause.Statements.Nodes
@@ -471,12 +493,14 @@ func hasUnsafeReference(target, elseNode *ast.Node, name string) bool {
 		}
 		if node.Kind == ast.KindShorthandPropertyAssignment && !utils.IsInDestructuringAssignment(node) {
 			shorthand := node.AsShorthandPropertyAssignment()
-			if shorthand != nil && shorthand.Name() != nil && shorthand.Name().Text() == name {
+			if shorthand != nil && shorthand.Name() != nil && shorthand.Name().Text() == name &&
+				!isShadowedReference(node, target, name) {
 				found = true
 				return true
 			}
 		}
-		if node.Kind == ast.KindIdentifier && node.Text() == name && !utils.IsNonReferenceIdentifier(node) {
+		if node.Kind == ast.KindIdentifier && node.Text() == name && !utils.IsNonReferenceIdentifier(node) &&
+			!isShadowedReference(node, target, name) {
 			found = true
 			return true
 		}
@@ -487,4 +511,66 @@ func hasUnsafeReference(target, elseNode *ast.Node, name string) bool {
 	}
 	walk(target)
 	return found
+}
+
+// isShadowedReference reports whether a reference at node is shadowed by an
+// intervening runtime binding strictly inside target. Type positions are
+// treated conservatively so inner value bindings cannot mask outer type
+// references, and computed member names / decorators step past the member or
+// class whose own scope does not enclose them.
+func isShadowedReference(node, target *ast.Node, name string) bool {
+	if isInTypeOnlyPosition(node) {
+		return false
+	}
+	probe := node
+	prev := node
+	fromParamDecorator := false
+	for current := node.Parent; current != nil && current != target; current = current.Parent {
+		isOuterEvaluated := false
+		switch {
+		case prev.Kind == ast.KindDecorator && current.Kind == ast.KindParameter:
+			fromParamDecorator = true
+		case fromParamDecorator && ast.IsFunctionLikeDeclaration(current):
+			isOuterEvaluated = true
+			fromParamDecorator = false
+		case prev.Kind == ast.KindDecorator && (ast.IsFunctionLikeDeclaration(current) || ast.IsClassLike(current)):
+			isOuterEvaluated = true
+		case prev == current.Name() && ast.IsFunctionLikeDeclaration(current):
+			isOuterEvaluated = true
+		default:
+			fromParamDecorator = false
+		}
+		if isOuterEvaluated {
+			if utils.IsNameShadowedBetween(probe, current, name) {
+				return true
+			}
+			probe = current
+		}
+		prev = current
+	}
+	return utils.IsNameShadowedBetween(probe, target, name)
+}
+
+// isInTypeOnlyPosition reports whether node sits inside a TypeScript type-only
+// position, including qualified namespace prefixes such as `x.Foo`, `x.A.B`,
+// `implements x.Foo`, `interface I extends x.Foo`, and `<U extends x.Foo>`.
+// Value queries (`typeof x`, `typeof x.a`) and runtime class heritage targets
+// (`class C extends x.Foo`) return false so intervening runtime bindings can
+// still shadow them.
+func isInTypeOnlyPosition(node *ast.Node) bool {
+	cur := node
+	for cur != nil && cur.Parent != nil {
+		switch cur.Parent.Kind {
+		case ast.KindQualifiedName:
+			cur = cur.Parent
+			continue
+		case ast.KindPropertyAccessExpression:
+			if cur.Parent.AsPropertyAccessExpression().Expression == cur {
+				cur = cur.Parent
+				continue
+			}
+		}
+		break
+	}
+	return cur != nil && ast.IsPartOfTypeNode(cur)
 }

@@ -50,7 +50,12 @@ var PreferTemplateRule = rule.Rule{
 					return nil
 				}
 
-				fixed := toTemplateLiteral(ctx.SourceFile, top, "", "")
+				prefix := ""
+				if utils.IsStartOfExpressionStatement(ctx.SourceFile, top) &&
+					utils.NeedsPrecedingSemicolon(ctx.SourceFile, top) {
+					prefix = ";"
+				}
+				fixed := prefix + toTemplateLiteral(ctx.SourceFile, top, "", "")
 				return []rule.RuleFix{rule.RuleFixReplace(ctx.SourceFile, top, fixed)}
 			})
 		}
