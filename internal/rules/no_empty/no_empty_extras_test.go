@@ -8,6 +8,8 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -185,5 +187,47 @@ func TestNoEmptyEditDemand(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestNoEmptySyntaxRecovery(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		code string
+	}{
+		{name: "missing catch block", code: "try { await ; } catch ("},
+		{name: "unclosed if block", code: "if (x) {"},
+		{name: "unclosed if block with spaces", code: "if (x) {   "},
+		{name: "missing switch case block", code: "switch (x)"},
+		{name: "unclosed switch case block", code: "switch (x) {   "},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+				FileName: "/recovery.ts",
+				PathKey:  "/recovery.ts",
+			}, tc.code, core.ScriptKindTS)
+			var diagnostics []rule.RuleDiagnostic
+			ctx := rule.RuleContext{SourceFile: sf}.WithReporter(
+				NoEmptyRule.Name,
+				rule.SeverityError,
+				func(d rule.RuleDiagnostic) { diagnostics = append(diagnostics, d) },
+			)
+			listeners := NoEmptyRule.Run(ctx, nil)
+			var walk func(*ast.Node) bool
+			walk = func(n *ast.Node) bool {
+				if fn := listeners[n.Kind]; fn != nil {
+					fn(n)
+				}
+				return n.ForEachChild(walk)
+			}
+			walk(sf.AsNode())
+			if len(diagnostics) != 0 {
+				t.Fatalf("got %d diagnostics on incomplete block %q, want 0: %+v", len(diagnostics), tc.code, diagnostics)
+			}
+		})
 	}
 }

@@ -621,7 +621,16 @@ export function NullableView(props: { profile?: Profile | null; emptyLabel?: str
   );
 }
 -- recovery/broken-imports-and-decls.ts --
+import { x } from a.b;
+import * as ns from a.b;
+import {} from a.b;
+import def from a.b;
+import a.b;
 import { from "mod";
+export { x } from a.b;
+export * from a.b;
+export * as nsOut from a.b;
+ns.forEach(() => {});
 const = ;
 let brokenType: = 123;
 export { from "mod";
@@ -655,14 +664,24 @@ const wrapped = ((a as ) satisfies )!;
 async function brokenAwait() {
   try {
     await ;
-  } catch (err) {
-    throw ;
-  }
+  } catch (
 }
 const unclosed = fn((1 + 2, [3, 4;
+if (x) {
+-- recovery/broken-switch-and-templates.ts --
+switch (x)
+const t1 = `${x
+-- recovery/broken-template-close.ts --
+const t2 = `${x}
+-- recovery/broken-template-tail.ts --
+const t3 = `${x}hello
+-- recovery/broken-template-plain.ts --
+const t4 = `foo
 -- recovery/broken-jsx-and-comments.tsx --
-import React from "react";
+import React from a.b;
 export function BrokenComponent({ a, }: { a?: { b?: () => string } }) {
+  const ref = React.useState(0);
+  void ref;
   return <div className={a><span attr= >{a?.b(</span>/* unclosed comment
 -- utf8-crlf/utf8_crlf.ts --
 // 🚀 顶部注释 — café 日本語 한국어

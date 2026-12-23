@@ -93,7 +93,7 @@ func CollectModulePropertyReads(ctx rule.RuleContext, moduleName, propertyName s
 			continue
 		}
 		source := ast.GetExternalModuleName(statement)
-		if source == nil || source.Text() != moduleName {
+		if source == nil || !ast.IsStringLiteral(source) || source.Text() != moduleName {
 			continue
 		}
 		for _, binding := range utils.GetImportBindingNodes(statement) {

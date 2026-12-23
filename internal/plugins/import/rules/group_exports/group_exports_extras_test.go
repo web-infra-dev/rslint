@@ -3,6 +3,9 @@ package group_exports
 import (
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/import/fixtures"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
@@ -395,4 +398,34 @@ module.exports.second = 2;`,
 				}},
 		},
 	)
+}
+
+func TestGroupExportsSyntaxRecovery(t *testing.T) {
+	t.Parallel()
+	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/recovery.ts",
+		PathKey:  "/recovery.ts",
+	}, "export { a } from a.b;\nexport { b } from a.b;", core.ScriptKindTS)
+	var diagnostics []rule.RuleDiagnostic
+	ctx := rule.RuleContext{SourceFile: sf}.WithReporter(
+		GroupExportsRule.Name,
+		rule.SeverityError,
+		func(d rule.RuleDiagnostic) { diagnostics = append(diagnostics, d) },
+	)
+	listeners := GroupExportsRule.Run(ctx, nil)
+	var walk func(*ast.Node) bool
+	walk = func(n *ast.Node) bool {
+		if fn := listeners[n.Kind]; fn != nil {
+			fn(n)
+		}
+		n.ForEachChild(walk)
+		if fn := listeners[rule.ListenerOnExit(n.Kind)]; fn != nil {
+			fn(n)
+		}
+		return false
+	}
+	walk(sf.AsNode())
+	if len(diagnostics) != 0 {
+		t.Fatalf("got %d diagnostics for non-string export specifier, want 0: %+v", len(diagnostics), diagnostics)
+	}
 }

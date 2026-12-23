@@ -119,7 +119,7 @@ func needsFullModuleScan(file *ast.SourceFile) bool {
 		// The parser's resolution list omits empty module names. Rules
 		// still need their source nodes to diagnose imports and re-exports.
 		if statement != nil && ast.IsAnyImportOrReExport(statement) {
-			if specifier := ast.GetExternalModuleName(statement); specifier != nil && specifier.Text() == "" {
+			if specifier := ast.GetExternalModuleName(statement); specifier != nil && (!ast.IsStringLiteral(specifier) || specifier.Text() == "") {
 				return true
 			}
 		}

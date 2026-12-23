@@ -115,7 +115,8 @@ func reactImportedName(name *ast.Node, resolve func(*ast.Node) *ast.Symbol, allo
 			continue
 		}
 		declaration := statement.AsImportDeclaration()
-		if declaration.ModuleSpecifier == nil || declaration.ModuleSpecifier.Text() != "react" || declaration.ImportClause == nil {
+		if declaration.ModuleSpecifier == nil || !ast.IsStringLiteral(declaration.ModuleSpecifier) ||
+			declaration.ModuleSpecifier.Text() != "react" || declaration.ImportClause == nil {
 			continue
 		}
 		clause := declaration.ImportClause.AsImportClause()

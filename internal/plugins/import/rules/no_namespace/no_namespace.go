@@ -40,7 +40,11 @@ var NoNamespaceRule = rule.Rule{
 				if node.Parent.AsImportClause().PhaseModifier == ast.KindDeferKeyword {
 					return
 				}
-				source := node.Parent.Parent.AsImportDeclaration().ModuleSpecifier.Text()
+				importDecl := node.Parent.Parent.AsImportDeclaration()
+				if importDecl == nil || importDecl.ModuleSpecifier == nil || !ast.IsStringLiteral(importDecl.ModuleSpecifier) {
+					return
+				}
+				source := importDecl.ModuleSpecifier.Text()
 				for index, pattern := range ignored {
 					if pattern.Match(source) {
 						// Array.find stops at an empty pattern too, but its

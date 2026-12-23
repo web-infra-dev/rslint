@@ -51,7 +51,7 @@ func VisitModules(visitor func(source modules.Source), options VisitModulesOptio
 	}
 
 	checkSourceValue := func(source *ast.StringLiteralLike, node *ast.Node, kind modules.ReferenceKind, typeOnly bool) {
-		if source == nil {
+		if source == nil || !ast.IsStringLiteral(source) {
 			return
 		}
 

@@ -89,7 +89,7 @@ var NoUnassignedImportRule = rule.Rule{
 					return
 				}
 			}
-			if declaration.ModuleSpecifier != nil && !isAllowed(declaration.ModuleSpecifier.Text()) {
+			if declaration.ModuleSpecifier != nil && ast.IsStringLiteral(declaration.ModuleSpecifier) && !isAllowed(declaration.ModuleSpecifier.Text()) {
 				ctx.ReportNode(node, message)
 			}
 		}

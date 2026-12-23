@@ -372,6 +372,9 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 			if declaration.IsTypeOnly {
 				return
 			}
+			if declaration.ModuleSpecifier != nil && !ast.IsStringLiteral(declaration.ModuleSpecifier) {
+				return
+			}
 			prog := program.FromContext(&ctx)
 			if declaration.ExportClause == nil || declaration.ExportClause.Kind == ast.KindNamespaceExport {
 				if declaration.ModuleSpecifier == nil {

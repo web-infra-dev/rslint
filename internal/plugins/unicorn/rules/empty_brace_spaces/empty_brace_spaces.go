@@ -77,7 +77,8 @@ func innerBraceRange(node *ast.Node, sourceFile *ast.SourceFile) (core.TextRange
 		}
 	}, sourceFile)
 
-	if opening < 0 {
+	text := sourceFile.Text()
+	if opening < 0 || depth != 0 || end <= opening || end > len(text) || text[end-1] != '}' {
 		return core.TextRange{}, false
 	}
 	return core.NewTextRange(opening, end-1), true

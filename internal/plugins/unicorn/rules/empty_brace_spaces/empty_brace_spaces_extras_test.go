@@ -10,6 +10,9 @@ import (
 	"testing"
 	"unicode/utf16"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/empty_brace_spaces"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -336,4 +339,45 @@ func TestEmptyBraceSpacesExtras(t *testing.T) {
 	}
 
 	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &empty_brace_spaces.EmptyBraceSpacesRule, valid, invalid)
+}
+
+func TestEmptyBraceSpacesSyntaxRecovery(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		code string
+	}{
+		{name: "unclosed if block", code: "if (x) {"},
+		{name: "unclosed if block with spaces", code: "if (x) {   "},
+		{name: "unclosed class body", code: "class A {  "},
+		{name: "unclosed object literal", code: "const o = {  "},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+				FileName: "/recovery.ts",
+				PathKey:  "/recovery.ts",
+			}, tc.code, core.ScriptKindTS)
+			var diagnostics []rule.RuleDiagnostic
+			ctx := rule.RuleContext{SourceFile: sf}.WithReporter(
+				empty_brace_spaces.EmptyBraceSpacesRule.Name,
+				rule.SeverityError,
+				func(d rule.RuleDiagnostic) { diagnostics = append(diagnostics, d) },
+			)
+			listeners := empty_brace_spaces.EmptyBraceSpacesRule.Run(ctx, nil)
+			var walk func(*ast.Node) bool
+			walk = func(n *ast.Node) bool {
+				if fn := listeners[n.Kind]; fn != nil {
+					fn(n)
+				}
+				return n.ForEachChild(walk)
+			}
+			walk(sf.AsNode())
+			if len(diagnostics) != 0 {
+				t.Fatalf("got %d diagnostics on unclosed braces %q, want 0: %+v", len(diagnostics), tc.code, diagnostics)
+			}
+		})
+	}
 }

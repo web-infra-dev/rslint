@@ -645,19 +645,6 @@ function unreachableForOf() { for (const value of (() => { throw 1; })()) { cons
 // UTF-8 + CRLF + comments/parens inputs, asserting zero panics, valid ranges,
 // clean autofix and suggestion re-parses, deterministic output, and EditDemand
 // invariance.
-//
-// Three additional syntax-recovery shapes currently trigger pre-existing
-// panics in rules under internal/rules/* and internal/plugins/* and are
-// intentionally tracked outside this test-only harness until those rule fixes
-// land:
-//  1. Non-string-literal module specifiers (import { x } from a.b;,
-//     import * as ns from a.b;, export * from a.b;) panic in
-//     import/utils.VisitModules (8 import/* rules), import/no-namespace,
-//     @typescript-eslint/consistent-type-exports, and unicorn/consistent-assert.
-//  2. Zero-width missing catch block ("try { await ; } catch (") panics in
-//     no-empty with an inverted diagnostic range.
-//  3. Unclosed template tail panics in
-//     unicorn/consistent-template-literal-escape with slice bounds out of range.
 func TestAllRulesAdversarialCorpus(t *testing.T) {
 	harness := newRuleCatalogHarness(t)
 	archive := txtarfs.MustParseFile(t, "testdata/adversarial_corpus.txtar")

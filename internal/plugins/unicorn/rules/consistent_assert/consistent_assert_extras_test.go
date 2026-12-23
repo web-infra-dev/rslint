@@ -5,6 +5,8 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/consistent_assert"
@@ -104,5 +106,31 @@ func TestConsistentAssertEditDemand(t *testing.T) {
 		if !ok || fixed != output {
 			t.Errorf("demand %d: unexpected autofix %q", demand, fixed)
 		}
+	}
+}
+
+func TestConsistentAssertSyntaxRecovery(t *testing.T) {
+	t.Parallel()
+	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/recovery.ts",
+		PathKey:  "/recovery.ts",
+	}, "import { x } from a.b;\nimport assert from a.b;", core.ScriptKindTS)
+	var diagnostics []rule.RuleDiagnostic
+	ctx := rule.RuleContext{SourceFile: sf}.WithReporter(
+		consistent_assert.ConsistentAssertRule.Name,
+		rule.SeverityError,
+		func(d rule.RuleDiagnostic) { diagnostics = append(diagnostics, d) },
+	)
+	listeners := consistent_assert.ConsistentAssertRule.Run(ctx, nil)
+	var walk func(*ast.Node) bool
+	walk = func(n *ast.Node) bool {
+		if fn := listeners[n.Kind]; fn != nil {
+			fn(n)
+		}
+		return n.ForEachChild(walk)
+	}
+	walk(sf.AsNode())
+	if len(diagnostics) != 0 {
+		t.Fatalf("got %d diagnostics for non-string module specifier, want 0: %+v", len(diagnostics), diagnostics)
 	}
 }

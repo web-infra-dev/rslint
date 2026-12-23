@@ -5,6 +5,8 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/consistent_template_literal_escape"
@@ -86,5 +88,46 @@ func TestConsistentTemplateLiteralEscapeEditDemand(t *testing.T) {
 		if fixed != wantFix || output != expected {
 			t.Errorf("demand %d: unexpected autofix %q", demand, output)
 		}
+	}
+}
+
+func TestConsistentTemplateLiteralEscapeSyntaxRecovery(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		code string
+	}{
+		{name: "missing template tail", code: "const t1 = `${x"},
+		{name: "unterminated empty tail", code: "const t2 = `${x}"},
+		{name: "unterminated tail text", code: "const t3 = `${x}hello"},
+		{name: "unterminated escape in no-substitution template", code: "const t4 = `foo$\\{bar"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+				FileName: "/recovery.ts",
+				PathKey:  "/recovery.ts",
+			}, tc.code, core.ScriptKindTS)
+			var diagnostics []rule.RuleDiagnostic
+			ctx := rule.RuleContext{SourceFile: sf}.WithReporter(
+				consistent_template_literal_escape.ConsistentTemplateLiteralEscapeRule.Name,
+				rule.SeverityError,
+				func(d rule.RuleDiagnostic) { diagnostics = append(diagnostics, d) },
+			)
+			listeners := consistent_template_literal_escape.ConsistentTemplateLiteralEscapeRule.Run(ctx, nil)
+			var walk func(*ast.Node) bool
+			walk = func(n *ast.Node) bool {
+				if fn := listeners[n.Kind]; fn != nil {
+					fn(n)
+				}
+				return n.ForEachChild(walk)
+			}
+			walk(sf.AsNode())
+			if len(diagnostics) != 0 {
+				t.Fatalf("got %d diagnostics on unterminated template %q, want 0: %+v", len(diagnostics), tc.code, diagnostics)
+			}
+		})
 	}
 }
