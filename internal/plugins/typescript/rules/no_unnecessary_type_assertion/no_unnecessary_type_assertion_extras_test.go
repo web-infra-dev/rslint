@@ -2032,3 +2032,48 @@ func TestNoUnnecessaryTypeAssertionImportPhaseCalls(t *testing.T) {
 		},
 	)
 }
+
+func TestNoUnnecessaryTypeAssertionUsingDeclarations(t *testing.T) {
+	rule_tester.RunRuleTester(
+		fixtures.GetRootDir(),
+		"tsconfig.json",
+		t,
+		&NoUnnecessaryTypeAssertionRule,
+		[]rule_tester.ValidTestCase{
+			// `const` infers `unique symbol`, so `as symbol` changes the type.
+			{Code: `const s = Symbol() as symbol;`},
+			// Mutable `let` is not an implicitly narrowed literal declaration.
+			{Code: `declare const a: 'a'; let x = a as 'a';`},
+			// Fresh literal initializers still fail widening preservation on `using`/`await using`,
+			// matching `const` (a later `let y = x` would widen if freshness were retained).
+			{Code: `function f() { using x = 'a' as 'a'; }`},
+			{Code: `async function f() { await using x = 'a' as 'a'; }`},
+		},
+		[]rule_tester.InvalidTestCase{
+			// Neither `using` nor `await using` infers `unique symbol` (TypeScript's
+			// isValidESSymbolDeclaration checks IsVarConst), so `as symbol` is unnecessary.
+			{
+				Code:   `function f() { using s = Symbol() as symbol; }`,
+				Output: []string{`function f() { using s = Symbol(); }`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssertion"}},
+			},
+			{
+				Code:   `async function f() { await using s = Symbol() as symbol; }`,
+				Output: []string{`async function f() { await using s = Symbol(); }`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssertion"}},
+			},
+			// TypeScript's getWidenedLiteralTypeForInitializer checks NodeFlagsConstant, so
+			// `const`, `using`, and `await using` all preserve non-fresh literal types.
+			{
+				Code:   `declare const a: 'a'; function f() { using x = a as 'a'; }`,
+				Output: []string{`declare const a: 'a'; function f() { using x = a; }`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssertion"}},
+			},
+			{
+				Code:   `declare const a: 'a'; async function f() { await using x = a as 'a'; }`,
+				Output: []string{`declare const a: 'a'; async function f() { await using x = a; }`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssertion"}},
+			},
+		},
+	)
+}

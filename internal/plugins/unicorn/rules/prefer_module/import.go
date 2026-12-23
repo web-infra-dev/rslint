@@ -50,7 +50,7 @@ func importFixes(ctx rule.RuleContext, identifier *ast.Node) []rule.RuleFix {
 			return nil
 		}
 		list := parent.Parent
-		if list.Kind != ast.KindVariableDeclarationList || list.Flags&ast.NodeFlagsConst == 0 || len(list.AsVariableDeclarationList().Declarations.Nodes) != 1 {
+		if list.Kind != ast.KindVariableDeclarationList || !ast.IsVarConst(list) || len(list.AsVariableDeclarationList().Declarations.Nodes) != 1 {
 			return nil
 		}
 		declaration = list.Parent

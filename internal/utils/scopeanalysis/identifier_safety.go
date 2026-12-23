@@ -277,7 +277,7 @@ func (c *IdentifierSafety) computeSymbolInfo(sym *ast.Symbol) safeAccessInfo {
 				}
 				continue
 			}
-			mutable := parent.Flags&ast.NodeFlagsConst == 0 && !ast.IsVarUsing(parent) && !ast.IsVarAwaitUsing(parent)
+			mutable := !ast.IsVarConstLike(parent)
 			if !mutable {
 				hasImmutableDecl = true
 			}

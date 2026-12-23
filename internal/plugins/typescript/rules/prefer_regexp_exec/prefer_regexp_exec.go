@@ -221,7 +221,7 @@ func resolveStaticArgumentInfo(ctx rule.RuleContext, node *ast.Node, seen map[*a
 			if decl == nil || decl.Kind != ast.KindVariableDeclaration {
 				continue
 			}
-			if !ast.IsVariableDeclarationList(decl.Parent) || decl.Parent.Flags&ast.NodeFlagsConst == 0 {
+			if decl.Parent == nil || !ast.IsVariableDeclarationList(decl.Parent) || !ast.IsVarConst(decl.Parent) {
 				return staticArgInfo{}
 			}
 			varDecl := decl.AsVariableDeclaration()

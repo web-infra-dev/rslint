@@ -27,8 +27,8 @@ var PreferForOfRule = rule.CreateRule(rule.Rule{
 				if declList == nil || declList.Declarations == nil {
 					return
 				}
-				// Must not be const
-				if init.Flags&ast.NodeFlagsConst != 0 {
+				// Must not be const / using / await using
+				if ast.IsVarConstLike(init) {
 					return
 				}
 				decls := declList.Declarations.Nodes

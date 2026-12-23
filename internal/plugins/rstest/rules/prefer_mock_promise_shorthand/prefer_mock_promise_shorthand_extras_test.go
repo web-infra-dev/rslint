@@ -65,6 +65,16 @@ aVariable.mockImplementation(() => Promise.reject(1));`},
 aVariable.mockImplementation(() => Promise.resolve(value));`},
 			{Code: `var value = 1;
 aVariable.mockImplementationOnce(() => Promise.resolve(value));`},
+			// Disposable bindings (`using` / `await using`) mutate state on scope
+			// exit and must not be evaluated eagerly at mock configuration time.
+			{Code: `{
+  using stack = new DisposableStack();
+  aVariable.mockImplementation(() => Promise.reject(stack.disposed));
+}`},
+			{Code: `async function f() {
+  await using stack = new AsyncDisposableStack();
+  aVariable.mockImplementation(() => Promise.resolve(stack.disposed));
+}`},
 			{Code: `let attempt = 0;
 aVariable.mockImplementation(() => Promise.reject(new Error(` + "`attempt ${attempt}`" + `)));`},
 			{Code: `let value = 1;

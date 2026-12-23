@@ -215,7 +215,7 @@ func isConstVariableDeclaration(node *ast.Node) bool {
 		return false
 	}
 	parent := node.Parent
-	return parent != nil && ast.IsVariableDeclarationList(parent) && parent.Flags&ast.NodeFlagsConst != 0
+	return parent != nil && ast.IsVariableDeclarationList(parent) && ast.IsVarConst(parent)
 }
 
 // PreferIncludesRule checks for indexOf comparisons that can use includes instead.

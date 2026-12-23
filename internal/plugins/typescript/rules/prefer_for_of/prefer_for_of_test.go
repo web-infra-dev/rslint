@@ -98,6 +98,17 @@ for (var q in obj) {
     console.log(q);
   }
 }`},
+		// ---- const / using / await using loop index cannot be incremented ----
+		{Code: `
+for (using i = 0; i < arr.length; i++) {
+  console.log(arr[i]);
+}`},
+		{Code: `
+async function f() {
+  for (await using i = 0; i < arr.length; i++) {
+    console.log(arr[i]);
+  }
+}`},
 		{Code: `
 for (var r of arr) {
   console.log(r);

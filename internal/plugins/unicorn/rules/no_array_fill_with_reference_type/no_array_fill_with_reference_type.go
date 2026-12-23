@@ -120,7 +120,7 @@ func getConstVariableInitializer(ctx rule.RuleContext, node *ast.Node) *ast.Node
 
 	declarationList := declaration.Parent
 	if declarationList == nil || !ast.IsVariableDeclarationList(declarationList) ||
-		declarationList.Flags&ast.NodeFlagsConst == 0 {
+		!ast.IsVarConst(declarationList) {
 		return nil
 	}
 	variableDeclaration := declaration.AsVariableDeclaration()

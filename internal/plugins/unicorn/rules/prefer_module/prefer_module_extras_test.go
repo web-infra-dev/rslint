@@ -265,6 +265,11 @@ func TestPreferModuleExtras(t *testing.T) {
 			Errors: []rule_tester.InvalidTestCaseError{
 				{MessageId: "error/identifier", Message: "Do not use \"require\".", Line: 1, Column: 18, EndLine: 1, EndColumn: 25},
 			}},
+		// `await using` must not match `const` and produce broken `import using ...` suggestions.
+		{Code: "await using x = require(\"a\");", FileName: "extras.ts",
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "error/identifier", Message: "Do not use \"require\".", Line: 1, Column: 17, EndLine: 1, EndColumn: 24},
+			}},
 		{Code: "const x = (require as Function)(\"a\");", FileName: "extras.ts",
 			Errors: []rule_tester.InvalidTestCaseError{
 				{MessageId: "error/identifier", Message: "Do not use \"require\".", Line: 1, Column: 12, EndLine: 1, EndColumn: 19},

@@ -194,7 +194,7 @@ func isSetBinding(ctx rule.RuleContext, node *ast.Node, state *setWalkState) boo
 		list := declaration.Parent
 		variable := declaration.AsVariableDeclaration()
 		if list == nil || list.Kind != ast.KindVariableDeclarationList ||
-			list.Flags&ast.NodeFlagsConst == 0 || variable == nil ||
+			!ast.IsVarConst(list) || variable == nil ||
 			!ast.IsIdentifier(variable.Name()) || variable.Initializer == nil {
 			return false
 		}

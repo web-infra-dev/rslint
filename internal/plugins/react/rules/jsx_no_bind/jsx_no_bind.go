@@ -192,7 +192,7 @@ var JsxNoBindRule = rule.Rule{
 				if declList == nil || declList.Kind != ast.KindVariableDeclarationList {
 					return
 				}
-				if declList.Flags&ast.NodeFlagsConst == 0 {
+				if !ast.IsVarConst(declList) {
 					return
 				}
 				// `for (const x of ...)` and friends: the declaration lives inside a

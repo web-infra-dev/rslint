@@ -92,6 +92,8 @@ func TestNoArrayFillWithReferenceTypeExtras(t *testing.T) {
 			// destructured, parameter, and recursively aliased values are not chased.
 			{Code: `let value = {}; array.fill(value)`, FileName: "file.js"},
 			{Code: `var value = {}; array.fill(value)`, FileName: "file.js"},
+			{Code: `function f() { using value = {}; array.fill(value); }`, FileName: "file.ts", Tsx: false},
+			{Code: `async function f() { await using value = {}; array.fill(value); }`, FileName: "file.ts", Tsx: false},
 			{Code: `function f(value = {}) { array.fill(value); }`, FileName: "file.js"},
 
 			// Locks in upstream isKnownNonArray(): every typed-array constructor

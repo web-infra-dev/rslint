@@ -666,7 +666,10 @@ func (scanner *betweenScanner) isInertDeclaration(statement *ast.Node) bool {
 	if list == nil || list.Declarations == nil {
 		return false
 	}
-	hoisted := declarationList.Flags&(ast.NodeFlagsConst|ast.NodeFlagsLet) == 0
+	if ast.IsVarUsing(declarationList) || ast.IsVarAwaitUsing(declarationList) {
+		return false
+	}
+	hoisted := declarationList.Flags&ast.NodeFlagsBlockScoped == 0
 	for _, declaration := range list.Declarations.Nodes {
 		if declaration == nil {
 			return false

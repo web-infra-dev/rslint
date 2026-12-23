@@ -105,6 +105,33 @@ aVariable.mockImplementation(() => value);`},
 aVariable.mockImplementation(() => value);`},
 			{Code: `let [value] = source;
 aVariable.mockImplementation(() => value);`},
+			// Disposable bindings (`using` / `await using`) mutate state on scope
+			// exit and may sit in TDZ when declared after mock setup, so evaluating
+			// them at configuration time changes runtime behavior.
+			{Code: `const read = rs.fn();
+{
+  using stack = new DisposableStack();
+  read.mockImplementation(() => stack.disposed);
+}
+read();`},
+			{Code: `async function f() {
+  const read = rs.fn();
+  {
+    await using stack = new AsyncDisposableStack();
+    read.mockImplementation(() => stack.disposed);
+  }
+  read();
+}`},
+			{Code: `function setup(mock) {
+  mock.mockImplementation(() => stack);
+  using stack = new DisposableStack();
+  return mock() === stack;
+}`},
+			{Code: `async function setup(mock) {
+  mock.mockImplementation(() => stack);
+  await using stack = new AsyncDisposableStack();
+  return mock() === stack;
+}`},
 			// A closure the expression hands back still observes the binding after
 			// the mock is configured, so a mutable one blocks the rewrite wherever
 			// in the expression it is read.

@@ -226,7 +226,7 @@ func isFindResultVariableUsedOnlyAsBoolean(ctx rule.RuleContext, callExpression 
 	// The declaration list must be `const` and not part of an `export`.
 	declList := declarator.Parent
 	if declList == nil || !ast.IsVariableDeclarationList(declList) ||
-		declList.Flags&ast.NodeFlagsConst == 0 {
+		!ast.IsVarConst(declList) {
 		return false
 	}
 	statement := declList.Parent
