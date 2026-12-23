@@ -289,14 +289,22 @@ func ExtendsReactPureComponent(classNode *ast.Node, pragma string) bool {
 	if hc == nil || hc.Expression == nil {
 		return false
 	}
-	expr := ast.SkipParentheses(hc.Expression)
+	expr := utils.ESTreeRuntimeExpression(hc.Expression)
+	if expr == nil || ast.IsOptionalChain(expr) {
+		return false
+	}
 	switch expr.Kind {
 	case ast.KindIdentifier:
 		return expr.AsIdentifier().Text == "PureComponent"
 	case ast.KindPropertyAccessExpression:
 		pa := expr.AsPropertyAccessExpression()
-		obj := ast.SkipParentheses(pa.Expression)
-		if obj.Kind != ast.KindIdentifier || obj.AsIdentifier().Text != pragma {
+		// Upstream matches `getText(node.superClass)` against
+		// `/^(<pragma>\.)?PureComponent$/`: wrapping the whole expression in
+		// parens or a JSDoc cast stays outside `superClass`'s range, whereas
+		// wrapping only the receiver (e.g. `(React).PureComponent` or
+		// `(/** @type {any} */ (React)).PureComponent`) leaves extra tokens
+		// inside `superClass`'s text and does not match.
+		if pa.Expression == nil || pa.Expression.Kind != ast.KindIdentifier || pa.Expression.AsIdentifier().Text != pragma {
 			return false
 		}
 		name := pa.Name()

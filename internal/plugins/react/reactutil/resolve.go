@@ -3,146 +3,117 @@ package reactutil
 import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
+	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/scope"
+	scopeAnalysis "github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
 )
 
 // ResolveIdentifierInitializer returns the value-side AST node that an
 // Identifier reference is bound to, or nil when the binding cannot be
 // determined.
 //
-//   - When `tc` is non-nil, asks the TypeChecker for the resolved symbol's
-//     ValueDeclaration, then returns that declaration's `.Initializer`
-//     (only the const/let/var case — class / function declarations have
-//     no `Initializer` and aren't useful for JSX-return resolution). This
-//     is upstream-equivalent to `findVariableByName` because the TS
-//     resolver already follows the full lexical scope chain.
+// Matches upstream `eslint-plugin-react`'s `variableUtil.findVariableByName`:
+// follows the first same-file value definition in source order and returns its
+// `VariableDeclaration.Initializer`, stopping with nil if that first
+// definition lacks an initializer (e.g. an uninitialized `var el;` before a
+// conditional `var el = <div />;`) or is not a `VariableDeclaration`
+// (parameter, destructuring binding, function/class/import declaration).
 //
-//   - When `tc` is nil, falls back to scanning enclosing Block /
-//     SourceFile / ModuleBlock / CaseBlock statements for a
-//     `VariableStatement` declaring `name` — catches the common
-//     same-block initializer case without scope analysis.
-func ResolveIdentifierInitializer(ident *ast.Node, tc *checker.Checker) *ast.Node {
+//   - When `tc` is non-nil, resolves `ident` via [utils.GetReferenceSymbol]
+//     and inspects the earliest same-file value declaration on that symbol.
+//     When the checker resolves a symbol, resolution stops there instead of
+//     falling through past shadowing or foreign-file bindings.
+//
+//   - When `tc` is nil (or the checker has no symbol), resolves `ident` in
+//     value space through `scopes.Declarations()` (`ResolveValueAt`), which
+//     respects `var` hoisting, evaluation scopes (e.g. computed method keys),
+//     function-header visibility, and lexical shadowing.
+func ResolveIdentifierInitializer(ident *ast.Node, tc *checker.Checker, scopes scopeAnalysis.Provider) *ast.Node {
 	if ident == nil || ident.Kind != ast.KindIdentifier {
 		return nil
 	}
 	if tc != nil {
-		if init := resolveIdentifierViaChecker(ident, tc); init != nil {
+		if init, resolved := resolveIdentifierViaChecker(ident, tc); resolved {
 			return init
 		}
-		// Fall through: TypeChecker may not resolve the binding (e.g. a
-		// type-only declaration in a JS file, or a synthesized symbol).
-		// The local-block scan is a strict subset, so trying it as a
-		// safety net costs nothing.
 	}
-	return lookupLocalInitializer(ident)
+	return resolveIdentifierViaScopes(ident, scopes)
 }
 
 // resolveIdentifierViaChecker resolves an Identifier through the
-// TypeChecker. Returns the initializer of the resolved
-// VariableDeclaration, or nil when the symbol's value declaration is not a
-// VariableDeclaration with an Initializer.
+// TypeChecker. Returns (initializer, true) when the checker resolved a symbol
+// — with a nil initializer when the earliest same-file value declaration is
+// absent, is not a VariableDeclaration, or lacks an Initializer — so the
+// caller knows not to walk past a shadowing binding. Returns (nil, false) only
+// when the checker is nil or did not resolve a symbol at all.
 //
 // All `checker.Checker` access on rslint runs without `--type-check` is
 // nil; this function MUST be defensive even though its callers already
 // gate on a non-nil `tc`. The double guard keeps the file safe to call
 // from any future site that forgets the gate.
-func resolveIdentifierViaChecker(ident *ast.Node, tc *checker.Checker) *ast.Node {
+func resolveIdentifierViaChecker(ident *ast.Node, tc *checker.Checker) (*ast.Node, bool) {
 	if tc == nil || ident == nil {
-		return nil
+		return nil, false
 	}
-	symbol := tc.GetSymbolAtLocation(ident)
+	symbol := utils.GetReferenceSymbol(ident, tc)
 	if symbol == nil {
-		return nil
+		return nil, false
 	}
-	// `ValueDeclaration` is the symbol's primary declaration site; for
-	// `const x = <div/>` it's the VariableDeclaration. When ValueDeclaration
-	// is absent (interfaces, type aliases, ambient symbols) we explicitly
-	// don't try to walk `Declarations` — those don't have a JSX value.
-	decl := symbol.ValueDeclaration()
-	if decl == nil {
-		// Fall back to Declarations[0] when ValueDeclaration is missing
-		// but the symbol still has a concrete declaration (e.g. some
-		// shorthand-property bindings).
-		if len(symbol.Declarations()) == 0 {
-			return nil
+	identSF := ast.GetSourceFileOfNode(ident)
+	sameFileValueDecl := func(decl *ast.Node) bool {
+		if decl == nil || (identSF != nil && ast.GetSourceFileOfNode(decl) != identSF) {
+			return false
 		}
-		decl = symbol.Declarations()[0]
+		if utils.IsJSDocSyntaxNode(decl) {
+			return false
+		}
+		switch decl.Kind {
+		case ast.KindTypeAliasDeclaration, ast.KindJSTypeAliasDeclaration,
+			ast.KindInterfaceDeclaration, ast.KindTypeParameter:
+			return false
+		}
+		return true
 	}
-	if decl == nil || decl.Kind != ast.KindVariableDeclaration {
-		return nil
+	var earliest *ast.Node
+	for _, decl := range symbol.Declarations() {
+		if !sameFileValueDecl(decl) {
+			continue
+		}
+		if earliest == nil || decl.Pos() < earliest.Pos() {
+			earliest = decl
+		}
 	}
-	return decl.AsVariableDeclaration().Initializer
+	if earliest == nil {
+		if vd := symbol.ValueDeclaration(); sameFileValueDecl(vd) {
+			earliest = vd
+		}
+	}
+	if earliest != nil && earliest.Kind == ast.KindVariableDeclaration {
+		return earliest.AsVariableDeclaration().Initializer, true
+	}
+	return nil, true
 }
 
-// lookupLocalInitializer mirrors upstream `variableUtil.findVariableByName`'s
-// happy path for the cases this rule cares about: a const/let/var binding
-// whose initializer is a JSX-or-createElement expression, declared in the
-// same enclosing function/program. Walks lexically up the parent chain
-// looking for a Block / SourceFile that contains a `VariableStatement`
-// declaring `name` with a non-nil initializer; returns the initializer or
-// nil when no such declaration is reachable.
-//
-// We deliberately do NOT re-implement a full scope manager — the tradeoff
-// is that re-bindings (e.g. `let x = <div/>; x = 1; return x`) and
-// destructuring patterns are not resolved, matching the conservative subset
-// of upstream's behavior that the no-unstable-nested-components rule
-// actually exercises in its tests.
-func lookupLocalInitializer(ident *ast.Node) *ast.Node {
+// resolveIdentifierViaScopes resolves `ident` in value space using rslint's
+// cached lexical scope graph (`scopes.Declarations()`). Inspects the first
+// value-space declaration in source order (`variable.defs[0]` upstream) and
+// stops immediately if it is not a VariableDeclaration or lacks an initializer.
+func resolveIdentifierViaScopes(ident *ast.Node, scopes scopeAnalysis.Provider) *ast.Node {
 	if ident == nil || ident.Kind != ast.KindIdentifier {
 		return nil
 	}
-	name := ident.AsIdentifier().Text
-	for cur := ident.Parent; cur != nil; cur = cur.Parent {
-		switch cur.Kind {
-		case ast.KindBlock, ast.KindSourceFile, ast.KindCaseBlock, ast.KindModuleBlock:
-			if init := findInitializerInStatements(cur, name); init != nil {
-				return init
-			}
-		}
-	}
-	return nil
-}
-
-// findInitializerInStatements scans the statements of a Block / SourceFile
-// (or anything with a `Statements` field exposed via ForEachChild) for a
-// `VariableStatement` declaring `name` with a direct initializer.
-func findInitializerInStatements(scope *ast.Node, name string) *ast.Node {
-	if scope == nil {
+	manager := scopes.Declarations()
+	if manager == nil {
 		return nil
 	}
-	var found *ast.Node
-	scope.ForEachChild(func(stmt *ast.Node) bool {
-		if found != nil || stmt == nil {
-			return false
+	for _, decl := range manager.ResolveValueAt(ident, ident.AsIdentifier().Text) {
+		if decl == nil || !decl.Kind.DeclaresValue() {
+			continue
 		}
-		var declList *ast.Node
-		switch stmt.Kind {
-		case ast.KindVariableStatement:
-			declList = stmt.AsVariableStatement().DeclarationList
+		if decl.Kind == scope.DefVariable && decl.DefNode != nil && decl.DefNode.Kind == ast.KindVariableDeclaration {
+			return decl.DefNode.AsVariableDeclaration().Initializer
 		}
-		if declList == nil {
-			return false
-		}
-		decls := declList.AsVariableDeclarationList()
-		if decls == nil || decls.Declarations == nil {
-			return false
-		}
-		for _, d := range decls.Declarations.Nodes {
-			if d == nil || d.Kind != ast.KindVariableDeclaration {
-				continue
-			}
-			vd := d.AsVariableDeclaration()
-			if vd.Name() == nil || vd.Name().Kind != ast.KindIdentifier {
-				continue
-			}
-			if vd.Name().AsIdentifier().Text != name {
-				continue
-			}
-			if vd.Initializer != nil {
-				found = vd.Initializer
-				return true
-			}
-		}
-		return false
-	})
-	return found
+		return nil
+	}
+	return nil
 }

@@ -497,19 +497,16 @@ func IsStatelessReactComponentWithWrappers(fn *ast.Node, pragma string, tc *chec
 					return false
 				}
 			case ast.KindPropertyAssignment:
-				name := grand.AsPropertyAssignment().Name()
-				if name != nil && name.Kind == ast.KindIdentifier {
-					return isFirstLetterCapitalized(name.AsIdentifier().Text)
-				}
-				return false
+				return isFirstLetterCapitalized(estreePropertyKeyIdentifier(grand.AsPropertyAssignment().Name()))
 			}
 		}
 	}
 
 	// Branches 7 & 8 — inner function in a ReturnStatement whose enclosing
 	// function itself sits in an AssignmentExpression / PropertyAssignment
-	// position. Upstream first checks the inner FE's own id (if capitalized
-	// return it), then walks functionExpr = parent.parent.parent.
+	// position (including object-literal shorthand methods/accessors).
+	// Upstream first checks the inner FE's own id (if capitalized return it),
+	// then walks functionExpr = parent.parent.parent.
 	if parent.Kind == ast.KindReturnStatement {
 		if fn.Kind == ast.KindFunctionExpression {
 			name := fn.Name()
@@ -522,24 +519,26 @@ func IsStatelessReactComponentWithWrappers(fn *ast.Node, pragma string, tc *chec
 		if funcExpr != nil {
 			funcExpr = funcExpr.Parent
 		}
-		if funcExpr != nil && funcExpr.Parent != nil && !isMEAssign && functionReturnsJSXInternal(fn, true, pragma, tc, scopes) {
-			gp := funcExpr.Parent
-			switch gp.Kind {
-			case ast.KindBinaryExpression:
-				bin := gp.AsBinaryExpression()
-				if bin.OperatorToken != nil && bin.OperatorToken.Kind == ast.KindEqualsToken && bin.Right == funcExpr {
-					left := ast.SkipParentheses(bin.Left)
-					if left.Kind == ast.KindIdentifier {
-						return isFirstLetterCapitalized(left.AsIdentifier().Text)
+		if funcExpr != nil && !isMEAssign && functionReturnsJSXInternal(fn, true, pragma, tc, scopes) {
+			if IsObjectLiteralShorthandFunction(funcExpr) {
+				return isFirstLetterCapitalized(estreePropertyKeyIdentifier(funcExpr.Name()))
+			}
+			if gp := utils.ESTreeParent(funcExpr); gp != nil {
+				switch gp.Kind {
+				case ast.KindBinaryExpression:
+					bin := gp.AsBinaryExpression()
+					if bin.OperatorToken != nil && bin.OperatorToken.Kind == ast.KindEqualsToken && utils.ESTreeRuntimeExpression(bin.Right) == funcExpr {
+						left := utils.ESTreeRuntimeExpression(bin.Left)
+						if left != nil && left.Kind == ast.KindIdentifier {
+							return isFirstLetterCapitalized(left.AsIdentifier().Text)
+						}
+						return false
 					}
-					return false
+				case ast.KindPropertyAssignment:
+					if utils.ESTreeRuntimeExpression(gp.AsPropertyAssignment().Initializer) == funcExpr {
+						return isFirstLetterCapitalized(estreePropertyKeyIdentifier(gp.AsPropertyAssignment().Name()))
+					}
 				}
-			case ast.KindPropertyAssignment:
-				name := gp.AsPropertyAssignment().Name()
-				if name != nil && name.Kind == ast.KindIdentifier {
-					return isFirstLetterCapitalized(name.AsIdentifier().Text)
-				}
-				return false
 			}
 		}
 	}
@@ -613,10 +612,9 @@ func IsStatelessReactComponentWithWrappers(fn *ast.Node, pragma string, tc *chec
 
 	// Branch 13 — isParentComponentNotStatelessComponent carve-out.
 	if parent.Kind == ast.KindPropertyAssignment {
-		name := parent.AsPropertyAssignment().Name()
-		if name != nil && name.Kind == ast.KindIdentifier &&
-			!isFirstLetterCapitalized(name.AsIdentifier().Text) &&
-			len(fn.Parameters()) > 0 {
+		if keyName := estreePropertyKeyIdentifier(parent.AsPropertyAssignment().Name()); keyName != "" &&
+			IsLowercaseFirstLetter(keyName) &&
+			len(utils.ESTreeParameters(fn)) > 0 {
 			return false
 		}
 	}
@@ -657,6 +655,23 @@ func IsStatelessReactComponentWithWrappers(fn *ast.Node, pragma string, tc *chec
 		return false
 	}
 	return true
+}
+
+// estreePropertyKeyIdentifier returns the Identifier text of an object
+// property's ESTree `key` (unwrapping `ComputedPropertyName` and parens/JSDoc
+// casts because ESTree stores computed keys directly on `Property.key` with
+// `computed: true`). Returns "" for non-Identifier keys (literals, etc.).
+func estreePropertyKeyIdentifier(name *ast.Node) string {
+	if name == nil {
+		return ""
+	}
+	if name.Kind == ast.KindComputedPropertyName {
+		name = utils.ESTreeRuntimeExpression(name.AsComputedPropertyName().Expression)
+	}
+	if name != nil && name.Kind == ast.KindIdentifier {
+		return name.AsIdentifier().Text
+	}
+	return ""
 }
 
 // functionReturnsOnlyNull mirrors jsxUtil.isReturningOnlyNull: every

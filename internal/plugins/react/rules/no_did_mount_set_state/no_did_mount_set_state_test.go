@@ -386,6 +386,29 @@ func TestNoDidMountSetStateRule(t *testing.T) {
           }
         }
       `, Tsx: true, Settings: map[string]interface{}{"react": map[string]interface{}{"version": "16.4.0"}}},
+		// Numeric settings.react.version >= 16.3 and defaultVersion >= 16.3.0 both
+		// activate the noop gate, matching upstream's getReactVersionFromContext.
+		{Code: `
+        class Hello extends React.Component {
+          componentDidMount() {
+            this.setState({});
+          }
+        }
+      `, Tsx: true, Settings: map[string]interface{}{"react": map[string]interface{}{"version": 16.3}}},
+		{Code: `
+        class Hello extends React.Component {
+          componentDidMount() {
+            this.setState({});
+          }
+        }
+      `, Tsx: true, Settings: map[string]interface{}{"react": map[string]interface{}{"version": 17}}},
+		{Code: `
+        class Hello extends React.Component {
+          componentDidMount() {
+            this.setState({});
+          }
+        }
+      `, Tsx: true, Settings: map[string]interface{}{"react": map[string]interface{}{"defaultVersion": "18.2.0"}}},
 		// settings.react is not a map (e.g. boolean). reactVersionNoop must not crash and the rule
 		// stays active (no version pinned ⇒ same as unset ⇒ rule active under our gate). Tested
 		// separately under invalid because the call should still flag.
@@ -1189,8 +1212,8 @@ func TestNoDidMountSetStateRule(t *testing.T) {
 				{MessageId: "noSetState", Line: 4, Column: 13},
 			},
 		},
-		// settings.react.version is a non-string (e.g. number) — rule must NOT crash and
-		// stays active. Locks the defensive `_, ok := rs["version"].(string)` guard.
+		// settings.react.version is an unparseable non-string (e.g. bool) — rule must
+		// NOT crash and stays active.
 		{
 			Code: `
         class Hello extends React.Component {
@@ -1200,7 +1223,37 @@ func TestNoDidMountSetStateRule(t *testing.T) {
         }
       `,
 			Tsx:      true,
-			Settings: map[string]interface{}{"react": map[string]interface{}{"version": 16.3}},
+			Settings: map[string]interface{}{"react": map[string]interface{}{"version": true}},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "noSetState", Line: 4, Column: 13},
+			},
+		},
+		// Numeric settings.react.version below 16.3 keeps the rule active.
+		{
+			Code: `
+        class Hello extends React.Component {
+          componentDidMount() {
+            this.setState({});
+          }
+        }
+      `,
+			Tsx:      true,
+			Settings: map[string]interface{}{"react": map[string]interface{}{"version": 16.2}},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "noSetState", Line: 4, Column: 13},
+			},
+		},
+		// defaultVersion below 16.3 keeps the rule active.
+		{
+			Code: `
+        class Hello extends React.Component {
+          componentDidMount() {
+            this.setState({});
+          }
+        }
+      `,
+			Tsx:      true,
+			Settings: map[string]interface{}{"react": map[string]interface{}{"defaultVersion": "16.2.0"}},
 			Errors: []rule_tester.InvalidTestCaseError{
 				{MessageId: "noSetState", Line: 4, Column: 13},
 			},

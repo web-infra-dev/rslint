@@ -245,8 +245,8 @@ func TestJsxIndentPropsRule(t *testing.T) {
 		// `Attributes.Properties.Nodes`, so prop processing must ignore
 		// them and treat the multi-line props normally.
 		{
-			Code:    "\n        <Foo<string>\n            a\n            b\n        />\n      ",
-			Tsx:     true,
+			Code: "\n        <Foo<string>\n            a\n            b\n        />\n      ",
+			Tsx:  true,
 		},
 
 		// Member-expression tag `<Foo.Bar>` — the dotted name must not
@@ -839,6 +839,21 @@ func TestJsxIndentPropsRule(t *testing.T) {
 			Errors: []rule_tester.InvalidTestCaseError{
 				{MessageId: "wrongIndent", Message: "Expected indentation of 14 space characters but found 12.", Line: 4, Column: 13},
 			},
+		},
+
+		// CR-only and U+2028 line terminators: IsNodeFirstInLine and fix ranges
+		// must respect ECMAScript line terminators without deleting them.
+		{
+			Code:   "<App\r  foo\r/>",
+			Output: []string{"<App\r    foo\r/>"},
+			Tsx:    true,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "wrongIndent", Message: "Expected indentation of 4 space characters but found 2.", Line: 2, Column: 3}},
+		},
+		{
+			Code:   "<App\u2028  foo\u2028/>",
+			Output: []string{"<App\u2028    foo\u2028/>"},
+			Tsx:    true,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "wrongIndent", Message: "Expected indentation of 4 space characters but found 2.", Line: 2, Column: 3}},
 		},
 	})
 }

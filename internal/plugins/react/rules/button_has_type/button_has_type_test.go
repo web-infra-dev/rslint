@@ -113,6 +113,12 @@ func TestButtonHasTypeRule(t *testing.T) {
 			Settings: pragmaFoo,
 			Tsx:      true,
 		},
+		// File-level @jsx pragma overrides settings.react.pragma.
+		{
+			Code:     `/** @jsx Preact.h */ Foo.createElement("button")`,
+			Settings: pragmaFoo,
+			Tsx:      true,
+		},
 		// Spread at JSX side: we don't inspect spread values
 		{Code: `var x = <button type="button" {...props}/>`, Tsx: true},
 	}, []rule_tester.InvalidTestCase{
@@ -375,6 +381,15 @@ func TestButtonHasTypeRule(t *testing.T) {
 			Tsx:      true,
 			Errors: []rule_tester.InvalidTestCaseError{
 				{MessageId: "missingType", Line: 1, Column: 1},
+			},
+		},
+		// File-level @jsx pragma overrides settings.react.pragma.
+		{
+			Code:     `/** @jsx Preact.h */ Preact.createElement("button")`,
+			Settings: pragmaFoo,
+			Tsx:      true,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "missingType", Line: 1, Column: 22},
 			},
 		},
 		{

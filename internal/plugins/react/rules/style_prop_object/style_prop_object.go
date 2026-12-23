@@ -67,6 +67,7 @@ var StylePropObjectRule = rule.Rule{
 			}
 		}
 
+		isCreateElement := reactutil.NewCreateElementCallMatcher(ctx, scopes)
 		return rule.RuleListeners{
 			ast.KindJsxAttribute: func(node *ast.Node) {
 				attr := node.AsJsxAttribute()
@@ -120,12 +121,11 @@ var StylePropObjectRule = rule.Rule{
 				}
 			},
 
-			// Handle <pragma>.createElement('div', { style: ... })
-			// NOTE: Destructured createElement (e.g. import { createElement } from 'react')
-			// and @jsx comment pragmas are not supported.
+			// Handle <pragma>.createElement('div', { style: ... }) and bare
+			// createElement(...) imported or destructured from the pragma module.
 			ast.KindCallExpression: func(node *ast.Node) {
 				call := node.AsCallExpression()
-				if !reactutil.IsCreateElementCall(call.Expression, reactutil.GetReactPragma(ctx.Settings), scopes) {
+				if !isCreateElement(call.Expression) {
 					return
 				}
 				args := call.Arguments

@@ -207,25 +207,15 @@ func parseDisallowInFunc(options []any) bool {
 
 // MethodNoopAtReactVersion returns a [NoMethodSetStateConfig.ShouldBeNoop]
 // callback equivalent to upstream's `shouldBeNoop` for entries in
-// `methodNoopsAsOf`: noop iff `settings.react.version` is explicitly set
-// AND falls in the half-open range [major.minor.patch, 999.999.999).
+// `methodNoopsAsOf`: noop iff the configured React version (via
+// `settings.react.version` — string or numeric — or `settings.react.defaultVersion`)
+// falls in the half-open range [major.minor.patch, 999.999.999).
 //
 // The upper-bound 999.999.999 carve-out matches upstream — it is the
-// "version absent" sentinel both upstream and rslint use, so a user who
-// pins that string is treated as "version unpinned" and the rule stays
-// active.
+// "version absent" sentinel both upstream and rslint use, so an unconfigured
+// or sentinel-pinned version keeps the rule active.
 func MethodNoopAtReactVersion(major, minor, patch int) func(map[string]interface{}) bool {
 	return func(settings map[string]interface{}) bool {
-		if settings == nil {
-			return false
-		}
-		rs, ok := settings["react"].(map[string]interface{})
-		if !ok {
-			return false
-		}
-		if _, ok := rs["version"].(string); !ok {
-			return false
-		}
 		return !ReactVersionLessThan(settings, major, minor, patch) &&
 			ReactVersionLessThan(settings, 999, 999, 999)
 	}

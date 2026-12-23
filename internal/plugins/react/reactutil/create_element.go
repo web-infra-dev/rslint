@@ -11,11 +11,13 @@ import (
 )
 
 // IsCreateElementCall reports whether the callee is `<pragma>.createElement`
-// (or, with the WithChecker variant below, bare `createElement` resolved
-// to a pragma-destructured binding).
+// or a bare `createElement` resolved to a pragma-destructured binding
+// (`import { createElement } from 'react'`, `const { createElement } = React`,
+// `const createElement = React.createElement`, or
+// `const { createElement } = require('react')`).
 //
-// Pass an empty pragma to default to "React"; pass GetReactPragma(ctx.Settings)
-// to honor the user's `settings.react.pragma` configuration.
+// Pass an empty pragma to default to "React"; pass GetReactPragmaFromContext(ctx)
+// to honor both file-level `@jsx` comment pragmas and `settings.react.pragma`.
 //
 // Parentheses are transparently skipped on both the callee and the pragma
 // identifier (e.g. `(React).createElement` / `(React.createElement)(...)`),
@@ -30,21 +32,17 @@ import (
 // — where the parens freeze the chain into a `ChainExpression` callee that
 // upstream does not match; this variant rejects it too.
 //
-// This non-checker variant only recognizes the member-access form. To
-// recognize bare `createElement(...)` calls (with the
-// `isDestructuredFromPragmaImport` gate), use
-// `IsCreateElementCallWithChecker`.
+// This non-checker variant resolves bare `createElement(...)` bindings via
+// `scopes` (`IsDestructuredFromPragmaImport` with `tc == nil`). Use
+// `IsCreateElementCallWithChecker` when a TypeChecker is available, or
+// `NewCreateElementCallMatcher` for cached eslint-plugin-react variable lookup.
 func IsCreateElementCall(callee *ast.Node, pragma string, scopes scopeAnalysis.Provider) bool {
 	return isPragmaFactoryCallCore(callee, pragma, nil, scopes, nil, createElementOnly)
 }
 
-// IsCreateElementCallWithChecker is the import-aware variant. When `tc`
-// is non-nil, additionally recognizes bare `createElement(arg)` calls
-// where the bare callee resolves to a pragma-destructured binding
-// (`import { createElement } from 'react'` /
-// `const { createElement } = React` / `const createElement = React.createElement`
-// / `const { createElement } = require('react')`). Mirrors upstream
-// `isCreateElement`'s second branch byte-for-byte.
+// IsCreateElementCallWithChecker is the TypeChecker-backed variant of
+// [IsCreateElementCall]. When `tc` is non-nil, bare `createElement(arg)`
+// bindings are resolved through the TypeChecker instead of `scopes`.
 func IsCreateElementCallWithChecker(
 	callee *ast.Node,
 	pragma string,

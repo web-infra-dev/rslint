@@ -23,7 +23,52 @@ func TestNoMultiCompAssignmentName(t *testing.T) {
         helper = function NamedComp() { return <div /> }
         class App extends React.Component { render() { return <div /> } }
       `, Tsx: true},
-	}, nil)
+		// Parenthesized outer function / shorthand method / computed lowercase key with param
+		// must not be misclassified as a second component.
+		{Code: `
+        var foo;
+        foo = (function() { return () => <div />; });
+        class App extends React.Component { render() { return <div /> } }
+      `, Tsx: true},
+		{Code: `
+        const obj = { foo() { return () => <div />; } };
+        class App extends React.Component { render() { return <div /> } }
+      `, Tsx: true},
+		{Code: `
+        const bar = 'x';
+        const obj = { [bar]: (x) => <div /> };
+        class App extends React.Component { render() { return <div /> } }
+      `, Tsx: true},
+		// File-level @jsx pragma overrides default React pragma.
+		{Code: `
+        /** @jsx Preact.h */
+        class A extends React.Component { render() { return <div /> } }
+        class B extends React.Component { render() { return <div /> } }
+      `, Tsx: true},
+		// Uninitialized first var before conditional var JSX must not turn helper into a component.
+		{Code: `
+        function App() { return <main />; }
+        function GetTag(flag) {
+          var el;
+          if (flag) {
+            var el = <div />;
+            return el.type;
+          }
+          return el;
+        }
+      `, Tsx: true},
+	}, []rule_tester.InvalidTestCase{
+		{
+			Code: `
+        /** @jsx Preact.h */
+        class A extends Preact.Component { render() { return <div /> } }
+        class B extends Preact.Component { render() { return <div /> } }
+      `,
+			Tsx:      true,
+			Settings: map[string]interface{}{"react": map[string]interface{}{"pragma": "Other"}},
+			Errors:   []rule_tester.InvalidTestCaseError{{MessageId: onlyOne, Line: 4}},
+		},
+	})
 }
 
 func BenchmarkNoMultiCompSingleRuleWithHelpers(b *testing.B) {

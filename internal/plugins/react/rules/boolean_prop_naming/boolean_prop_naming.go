@@ -120,7 +120,7 @@ func runRule(ctx rule.RuleContext, options []any) rule.RuleListeners {
 	}
 	opts.rule = re
 
-	pragma := reactutil.GetReactPragma(ctx.Settings)
+	pragma := reactutil.GetReactPragmaFromContext(ctx)
 	createClass := reactutil.GetReactCreateClass(ctx.Settings)
 	propWrappers := reactutil.GetPropWrapperFunctions(ctx.Settings)
 	componentWrappers := reactutil.GetComponentWrapperFunctions(ctx.Settings, pragma)

@@ -146,7 +146,7 @@ var NoArrayIndexKeyRule = rule.Rule{
 	Name:   "react/no-array-index-key",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		pragma := reactutil.GetReactPragma(ctx.Settings)
+		pragma := reactutil.GetReactPragmaFromContext(ctx)
 
 		// indexParamNames is a stack of identifier names introduced as the
 		// index parameter of an enclosing tracked iterator callback. An

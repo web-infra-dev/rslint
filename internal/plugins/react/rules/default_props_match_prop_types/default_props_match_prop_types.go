@@ -320,7 +320,7 @@ var DefaultPropsMatchPropTypesRule = rule.Rule{
 			}
 		}
 		a := analysis{ctx: ctx, wrappers: reactutil.GetPropWrapperFunctions(ctx.Settings)}
-		pragma := reactutil.GetReactPragma(ctx.Settings)
+		pragma := reactutil.GetReactPragmaFromContext(ctx)
 		wrappers := reactutil.GetComponentWrapperFunctions(ctx.Settings, pragma)
 		scopes := scopeAnalysis.For(ctx)
 		byNode := map[*ast.Node]*component{}

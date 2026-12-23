@@ -5,6 +5,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
+	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
 // SkipExpressionWrappers is a paren-and-TS-type-wrapper-transparent variant
@@ -66,27 +67,36 @@ func SkipExpressionWrappersUp(node *ast.Node) *ast.Node {
 
 // ParamListOpenParenPos returns the source position of the `(` that opens
 // `node`'s parameter list, or -1 when the position cannot be located.
-// Walks tokens after `node.Name().End()` via the scanner — robust against
-// type-parameter lists (`<T>(p: T)`) where the `(` is not contiguous with
-// the name. Use this when narrowing a diagnostic range on an
-// object-literal shorthand method / getter / setter so the report site
-// aligns with ESTree's `Property { value: FunctionExpression }` shape
-// (FE.loc.start at `(`).
+// Starts scanning after `funcLike.TypeParameters.End()` (when present after
+// `node.Name()`) so parentheses inside generic type constraints such as
+// `Child<T extends (string | number)>(props: T)` are skipped. For ESTree
+// shorthand-method reporting (where generics start at `<`), prefer
+// [ObjectShorthandFunctionStartPos].
 //
-// `node` must be a MethodDeclaration / GetAccessor / SetAccessor (or
-// anything with a non-nil `Name()`); other inputs return -1.
+// `node` must be a function-like node with a non-nil `Name()` (such as a
+// MethodDeclaration / GetAccessor / SetAccessor); non-function-like or
+// anonymous inputs return -1 without panicking.
 func ParamListOpenParenPos(sf *ast.SourceFile, node *ast.Node) int {
 	if sf == nil || node == nil {
+		return -1
+	}
+	funcLike := node.FunctionLikeData()
+	if funcLike == nil {
 		return -1
 	}
 	name := node.Name()
 	if name == nil {
 		return -1
 	}
-	sc := scanner.GetScannerForSourceFile(sf, name.End())
+	scanStart := name.End()
+	if funcLike.TypeParameters != nil &&
+		funcLike.TypeParameters.End() > scanStart && funcLike.TypeParameters.End() <= node.End() {
+		scanStart = funcLike.TypeParameters.End()
+	}
+	sc := scanner.GetScannerForSourceFile(sf, scanStart)
 	for {
 		tok := sc.Token()
-		if tok == ast.KindEndOfFile {
+		if tok == ast.KindEndOfFile || sc.TokenStart() >= node.End() {
 			return -1
 		}
 		if tok == ast.KindOpenParenToken {
@@ -96,12 +106,54 @@ func ParamListOpenParenPos(sf *ast.SourceFile, node *ast.Node) int {
 	}
 }
 
+// ObjectShorthandFunctionStartPos returns the ESTree start offset of the
+// inner `FunctionExpression` for an object-literal shorthand method / getter /
+// setter, or -1 when the position cannot be located.
+//
+// In TypeScript-ESTree, a shorthand method's `FunctionExpression` starts at
+// the opening `<` of its source-authored type parameters when present
+// (`Child<T>(props: T) { ... }`), and at the parameter-list `(` otherwise
+// (`Child(props) { ... }`, or JS methods whose type parameters come only from
+// JSDoc `@template` comments). Aligning to `<` preserves line-based directives
+// such as `// eslint-disable-next-line` on multiline generic methods.
+func ObjectShorthandFunctionStartPos(sf *ast.SourceFile, node *ast.Node) int {
+	if sf == nil || node == nil {
+		return -1
+	}
+	funcLike := node.FunctionLikeData()
+	if funcLike == nil {
+		return -1
+	}
+	name := node.Name()
+	if name == nil {
+		return -1
+	}
+	if typeParams := funcLike.TypeParameters; typeParams != nil &&
+		!ast.IsInJSFile(node) &&
+		(len(typeParams.Nodes) == 0 || !utils.IsJSDocSyntaxNode(typeParams.Nodes[0])) &&
+		typeParams.End() > name.End() && typeParams.End() <= node.End() {
+		sc := scanner.GetScannerForSourceFile(sf, name.End())
+		for {
+			tok := sc.Token()
+			if tok == ast.KindEndOfFile || sc.TokenStart() >= typeParams.Pos() {
+				break
+			}
+			if tok == ast.KindLessThanToken {
+				return sc.TokenStart()
+			}
+			sc.Scan()
+		}
+	}
+	return ParamListOpenParenPos(sf, node)
+}
+
 // IsObjectLiteralShorthandFunction reports whether `node` is a
 // FunctionLike that, in ESTree, would be the inner FunctionExpression of
 // a `Property { value: FunctionExpression }` — i.e. an object-literal
 // shorthand method / getter / setter. Useful for callers that want to
-// narrow diagnostic ranges to the parameter-list `(` (see
-// ParamListOpenParenPos) so positions align with ESTree's reporting shape.
+// narrow diagnostic ranges to the inner FunctionExpression start (see
+// ObjectShorthandFunctionStartPos) so positions align with ESTree's reporting
+// shape.
 func IsObjectLiteralShorthandFunction(node *ast.Node) bool {
 	if node == nil || node.Parent == nil {
 		return false

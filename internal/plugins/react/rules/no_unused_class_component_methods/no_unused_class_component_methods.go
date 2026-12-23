@@ -427,7 +427,7 @@ var NoUnusedClassComponentMethodsRule = rule.Rule{
 	Name:   "react/no-unused-class-component-methods",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		pragma := reactutil.GetReactPragma(ctx.Settings)
+		pragma := reactutil.GetReactPragmaFromContext(ctx)
 		createClass := reactutil.GetReactCreateClass(ctx.Settings)
 
 		runOnClass := func(node *ast.Node) {

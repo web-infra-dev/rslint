@@ -568,7 +568,7 @@ var NoUnstableNestedComponentsRule = rule.Rule{
 		// `ctx.Settings` lookups and the risk of helpers drifting on
 		// pragma / createClass / wrapper / TypeChecker reads.
 		env := &componentEnv{
-			pragma:      reactutil.GetReactPragma(ctx.Settings),
+			pragma:      reactutil.GetReactPragmaFromContext(ctx),
 			createClass: reactutil.GetReactCreateClass(ctx.Settings),
 			tc:          ctx.TypeChecker,
 			scopes:      scopeAnalysis.For(ctx),
@@ -725,13 +725,13 @@ var NoUnstableNestedComponentsRule = rule.Rule{
 			// `MethodDeclaration` / `GetAccessor` / `SetAccessor` node in
 			// tsgo, but ESTree wraps them as `Property { kind, value:
 			// FunctionExpression }` and reports on the inner FE — whose
-			// `loc.start` lands at the `(` of the parameter list, after
-			// the `get`/`set`/`async` modifier and the property name.
-			// Mirror that by narrowing the report range to start at the
-			// parameter list's `(` for these node kinds when they live
-			// inside an ObjectLiteralExpression.
+			// `loc.start` lands at `<` for source-authored generics and at
+			// `(` otherwise, after the `get`/`set`/`async` modifier and the
+			// property name. Mirror that by narrowing the report range via
+			// `ObjectShorthandFunctionStartPos` for these node kinds when
+			// they live inside an ObjectLiteralExpression.
 			if reactutil.IsObjectLiteralShorthandFunction(node) {
-				if start := reactutil.ParamListOpenParenPos(ctx.SourceFile, node); start >= 0 {
+				if start := reactutil.ObjectShorthandFunctionStartPos(ctx.SourceFile, node); start >= 0 {
 					ctx.ReportRange(core.NewTextRange(start, node.End()), ruleMsg)
 					return
 				}

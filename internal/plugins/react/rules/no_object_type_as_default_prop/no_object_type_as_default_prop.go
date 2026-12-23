@@ -15,7 +15,7 @@ var NoObjectTypeAsDefaultPropRule = rule.Rule{
 	Name:   "react/no-object-type-as-default-prop",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		pragma := reactutil.GetReactPragma(ctx.Settings)
+		pragma := reactutil.GetReactPragmaFromContext(ctx)
 		wrappers := reactutil.GetComponentWrapperFunctions(ctx.Settings, pragma)
 		scopes := scopeAnalysis.For(ctx)
 

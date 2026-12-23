@@ -119,6 +119,11 @@ func TestDefaultPropsMatchPropTypesExtras(t *testing.T) {
 			// ---- Dimension 4: individual key [`a`] ----
 			// NOTE: Intentional: normalize static keys, keep dynamic declarations opaque, and analyze TypeScript props independently of the parameter name.
 			{Code: "function C(props) { return <div/>; }C.propTypes = { a: P.string.isRequired, b: P.string };C.defaultProps={};C.defaultProps[`a`]=1;", Tsx: true, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "requiredHasDefault", Message: "defaultProp \"a\" defined for isRequired propType.", Line: 1, Column: 109, EndLine: 1, EndColumn: 130}}},
+			// ---- Dimension 4: individual boolean/null literal keys ----
+			{Code: "function C(props) { return <div/>; }C.propTypes = { true: P.string.isRequired, null: P.string.isRequired };C.defaultProps={};C.defaultProps[true]=1;C.defaultProps[null]=1;", Tsx: true, Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "requiredHasDefault", Message: "defaultProp \"true\" defined for isRequired propType.", Line: 1, Column: 126, EndLine: 1, EndColumn: 148},
+				{MessageId: "requiredHasDefault", Message: "defaultProp \"null\" defined for isRequired propType.", Line: 1, Column: 149, EndLine: 1, EndColumn: 171},
+			}},
 			// ---- Dimension 4: shorthand method accessor defaults ----
 			{Code: "function C(props) { return <div/>; }C.propTypes = { a: P.string.isRequired, b: P.string };const a=1;C.defaultProps={a,b(){},get c(){return 1}};", Tsx: true, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "requiredHasDefault", Message: "defaultProp \"a\" defined for isRequired propType.", Line: 1, Column: 117, EndLine: 1, EndColumn: 118}, {MessageId: "defaultHasNoType", Message: "defaultProp \"c\" has no corresponding propTypes declaration.", Line: 1, Column: 125, EndLine: 1, EndColumn: 142}}},
 			// ---- Dimension 4: container const C = function(props){return <div/>;} ----

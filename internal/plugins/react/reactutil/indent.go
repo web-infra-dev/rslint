@@ -68,28 +68,20 @@ func NodeStartUTF16Column(sf *ast.SourceFile, node *ast.Node) int {
 	return int(char)
 }
 
-// IsNodeFirstInLine reports whether node is the first non-whitespace
-// (and non-comma) source character on its line. Walks back from the
-// trimmed start over spaces, tabs, commas and CR; a leading newline (or
-// start-of-file) means yes, anything else means no. The comma skip
-// mirrors upstream's `getFirstNodeInLine` behaviour for array-literal
-// siblings.
+// IsNodeFirstInLine reports whether node is the first non-whitespace source
+// character on its line under ECMAScript line-terminator and horizontal
+// whitespace rules. Punctuators such as a leading comma (e.g. comma-first
+// `  , <Bar />`) are NOT skipped so indent autofixes never delete syntax
+// tokens.
 func IsNodeFirstInLine(sf *ast.SourceFile, node *ast.Node) bool {
-	text := sf.Text()
-	trimmed := utils.TrimNodeTextRange(sf, node)
-	i := trimmed.Pos() - 1
-	for i >= 0 {
-		c := text[i]
-		if c == '\n' {
-			return true
-		}
-		if c == ' ' || c == '\t' || c == ',' || c == '\r' {
-			i--
-			continue
-		}
+	if sf == nil || node == nil {
 		return false
 	}
-	return true
+	text := sf.Text()
+	trimmed := utils.TrimNodeTextRange(sf, node)
+	startPos := trimmed.Pos()
+	lineStart := IndentLineStart(sf.ECMALineMap(), startPos)
+	return len(HorizontalWhitespacePrefix(text[lineStart:startPos])) == startPos-lineStart
 }
 
 // WrongIndentMessage builds the standard `wrongIndent` rule message used

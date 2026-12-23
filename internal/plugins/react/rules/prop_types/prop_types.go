@@ -194,8 +194,6 @@ func validatorTypeSeen(n *ast.Node, customValidators []string, seen map[*ast.Nod
 		var initializer *ast.Node
 		if resolve != nil {
 			initializer, _ = resolve(n)
-		} else {
-			initializer = reactutil.ResolveIdentifierInitializer(n, nil)
 		}
 		if initializer != nil && initializer != n {
 			return validatorTypeSeen(initializer, customValidators, seen, compositeDepth, resolve)
@@ -274,9 +272,6 @@ func declaredSeen(n *ast.Node, customValidators []string, propWrappers []reactut
 		var found bool
 		if resolve != nil {
 			initializer, found = resolve(n)
-		} else {
-			initializer = reactutil.ResolveIdentifierInitializer(n, nil)
-			found = initializer != nil
 		}
 		if initializer != nil && initializer != n {
 			return declaredSeen(initializer, customValidators, propWrappers, seen, resolve)
@@ -418,9 +413,6 @@ func returnTypeDeclaration(query *ast.Node, aliases map[string][]*ast.Node, alia
 	var found bool
 	if resolve != nil {
 		initializer, found = resolve(expr)
-	} else {
-		initializer = reactutil.ResolveIdentifierInitializer(expr, nil)
-		found = initializer != nil
 	}
 	if initializer == nil {
 		if found {
@@ -1191,7 +1183,7 @@ var PropTypesRule = rule.Rule{
 	Name: "react/prop-types", Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, raw []any) rule.RuleListeners {
 		o := parseOptions(raw)
-		pragma := reactutil.GetReactPragma(ctx.Settings)
+		pragma := reactutil.GetReactPragmaFromContext(ctx)
 		scopes := scopeAnalysis.For(ctx)
 		createClass := reactutil.GetReactCreateClass(ctx.Settings)
 		checkAsyncSafe := !reactutil.ReactVersionLessThan(ctx.Settings, 16, 3, 0)
@@ -1216,7 +1208,7 @@ var PropTypesRule = rule.Rule{
 					return declaration.AsVariableDeclaration().Initializer, true
 				}
 			}
-			initializer := reactutil.ResolveIdentifierInitializer(identifier, ctx.TypeChecker)
+			initializer := reactutil.ResolveIdentifierInitializer(identifier, ctx.TypeChecker, scopes)
 			return initializer, initializer != nil
 		}
 		typeAliases := map[string][]*ast.Node{}

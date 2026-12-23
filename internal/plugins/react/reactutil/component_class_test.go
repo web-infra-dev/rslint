@@ -129,3 +129,38 @@ func TestExtendsReactComponent(t *testing.T) {
 		})
 	}
 }
+
+func TestExtendsReactPureComponent(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, code, pragma string
+		kind               core.ScriptKind
+		want               []bool
+	}{
+		{"ordinary bases", `class A extends PureComponent {} class B extends React.PureComponent {} class C extends Component {} class D extends React.Component {}`, "", core.ScriptKindTSX, []bool{true, true, false, false}},
+		{"parenthesized base vs receiver", `class A extends (React.PureComponent) {} class B extends (React).PureComponent {}`, "", core.ScriptKindTSX, []bool{true, false}},
+		{"JSDoc base cast", `class C extends (/** @type {any} */ (React.PureComponent)) {}`, "", core.ScriptKindJSX, []bool{true}},
+		{"JSDoc receiver cast stays rejected", `class C extends (/** @type {any} */ (Custom)).PureComponent {}`, "Custom", core.ScriptKindJSX, []bool{false}},
+		{"authored TypeScript cast", `class C extends (React.PureComponent as any) {}`, "", core.ScriptKindTSX, []bool{false}},
+		{"optional chain base", `class A extends (React?.PureComponent) {}`, "", core.ScriptKindTSX, []bool{false}},
+		{"optional chain base with JSDoc", `class A extends (/** @type {any} */ (React?.PureComponent)) {}`, "", core.ScriptKindJSX, []bool{false}},
+		{"bracket literal base stays rejected", "class A extends React['PureComponent'] {} class B extends React[`PureComponent`] {}", "", core.ScriptKindJSX, []bool{false, false}},
+		{"private base", `class React { static #PureComponent; static make() { return class C extends React.#PureComponent {}; } }`, "", core.ScriptKindTSX, []bool{false, false}},
+		{"custom pragma", `class A extends Preact.PureComponent {} class B extends React.PureComponent {}`, "Preact", core.ScriptKindTSX, []bool{true, false}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			source := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/pure_component.tsx", PathKey: "/pure_component.tsx"}, tc.code, tc.kind)
+			var got []bool
+			utils.VisitDescendants(source.AsNode(), func(node *ast.Node) bool {
+				if ast.IsClassLike(node) {
+					got = append(got, ExtendsReactPureComponent(node, tc.pragma))
+				}
+				return true
+			})
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("ExtendsReactPureComponent() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

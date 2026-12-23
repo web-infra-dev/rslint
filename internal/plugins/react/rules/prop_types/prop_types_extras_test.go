@@ -76,6 +76,8 @@ func TestPropTypesRuleExtras(t *testing.T) {
 			{Code: `type A = B; type B = C; type C = D; type D = E; type E = F; type F = { name: string }; function Hello(props: A) { return <div>{props.name}</div>; }`, Tsx: true},
 			// ---- Regression: React.FC without type arguments is safe ----
 			{Code: "import React from 'react'; const Hello: React.FC = props => <div />;", Tsx: true},
+			// Computed element-access reads (template, boolean, null, regex) are skipped upstream.
+			{Code: "function Hello(props) { return <div>{props[`foo`]}{props[true]}{props[false]}{props[null]}{props[/a/gi]}</div>; }", Tsx: true},
 		}, []rule_tester.InvalidTestCase{
 			{Code: `function Hello(props) { return <div>{props[0]}</div>; }`, Tsx: true, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "missingPropType", Message: `'0' is missing in props validation`}}},
 			{Code: `function Hello({ user }) { return <div>{user.name}</div>; } Hello.propTypes = { user: PropTypes.shape({}) };`, Tsx: true, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "missingPropType"}}},

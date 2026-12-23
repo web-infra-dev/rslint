@@ -216,3 +216,43 @@ func TestGetReactPragmaFromContextCommentAnnotations(t *testing.T) {
 		})
 	}
 }
+
+func TestMethodNoopAtReactVersion(t *testing.T) {
+	t.Parallel()
+
+	noop := MethodNoopAtReactVersion(16, 3, 0)
+	reactSettings := func(values map[string]interface{}) map[string]interface{} {
+		return map[string]interface{}{"react": values}
+	}
+
+	for _, testCase := range []struct {
+		name     string
+		settings map[string]interface{}
+		want     bool
+	}{
+		{name: "nil settings stays active", settings: nil, want: false},
+		{name: "non-map react setting stays active", settings: map[string]interface{}{"react": true}, want: false},
+		{name: "empty react settings stays active", settings: reactSettings(map[string]interface{}{}), want: false},
+		{name: "string version below cutoff stays active", settings: reactSettings(map[string]interface{}{"version": "16.2.0"}), want: false},
+		{name: "string version at cutoff is noop", settings: reactSettings(map[string]interface{}{"version": "16.3.0"}), want: true},
+		{name: "sentinel version stays active", settings: reactSettings(map[string]interface{}{"version": "999.999.999"}), want: false},
+		{name: "numeric integer version above cutoff is noop", settings: reactSettings(map[string]interface{}{"version": 17}), want: true},
+		{name: "numeric float version at cutoff is noop", settings: reactSettings(map[string]interface{}{"version": 16.3}), want: true},
+		{name: "numeric float version below cutoff stays active", settings: reactSettings(map[string]interface{}{"version": 16.2}), want: false},
+		{name: "json.Number version above cutoff is noop", settings: reactSettings(map[string]interface{}{"version": json.Number("18.2")}), want: true},
+		{name: "defaultVersion above cutoff is noop", settings: reactSettings(map[string]interface{}{"defaultVersion": "18.2.0"}), want: true},
+		{name: "defaultVersion below cutoff stays active", settings: reactSettings(map[string]interface{}{"defaultVersion": "16.2.0"}), want: false},
+		{name: "detect with defaultVersion above cutoff is noop", settings: reactSettings(map[string]interface{}{"version": "detect", "defaultVersion": "18.2.0"}), want: true},
+		{name: "detect without defaultVersion stays active", settings: reactSettings(map[string]interface{}{"version": "detect"}), want: false},
+		{name: "boolean true version stays active", settings: reactSettings(map[string]interface{}{"version": true}), want: false},
+		{name: "boolean false version stays active", settings: reactSettings(map[string]interface{}{"version": false}), want: false},
+		{name: "invalid version without defaultVersion stays active", settings: reactSettings(map[string]interface{}{"version": "invalid"}), want: false},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+			if got := noop(testCase.settings); got != testCase.want {
+				t.Fatalf("MethodNoopAtReactVersion(16, 3, 0)(%#v) = %v, want %v", testCase.settings, got, testCase.want)
+			}
+		})
+	}
+}

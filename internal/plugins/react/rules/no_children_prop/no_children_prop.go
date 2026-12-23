@@ -40,8 +40,7 @@ var NoChildrenPropRule = rule.Rule{
 			return ast.IsFunctionExpressionOrArrowFunction(ast.SkipParentheses(node))
 		}
 
-		pragma := reactutil.GetReactPragma(ctx.Settings)
-		scopes := scopeAnalysis.For(ctx)
+		isCreateElement := reactutil.NewCreateElementCallMatcher(ctx, scopeAnalysis.For(ctx))
 
 		return rule.RuleListeners{
 			ast.KindJsxAttribute: func(node *ast.Node) {
@@ -65,7 +64,7 @@ var NoChildrenPropRule = rule.Rule{
 			},
 			ast.KindCallExpression: func(node *ast.Node) {
 				call := node.AsCallExpression()
-				if !reactutil.IsCreateElementCall(call.Expression, pragma, scopes) {
+				if !isCreateElement(call.Expression) {
 					return
 				}
 				if call.Arguments == nil || len(call.Arguments.Nodes) < 2 {

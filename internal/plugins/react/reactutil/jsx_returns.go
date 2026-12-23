@@ -188,7 +188,7 @@ func isJSXExpression(
 		// (`createElement`) / nested Identifiers. We mirror that here:
 		// resolve the initializer one step, accept iff the resolved node
 		// is itself a JSX element/fragment. Anything else returns false.
-		init := ResolveIdentifierInitializer(expr, tc)
+		init := ResolveIdentifierInitializer(expr, tc, scopes)
 		if init == nil {
 			return false
 		}

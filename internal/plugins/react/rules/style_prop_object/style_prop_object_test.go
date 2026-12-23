@@ -100,6 +100,24 @@ func TestStylePropObjectRule(t *testing.T) {
 			Code: `const props = { style: { color: "red" } }; React.createElement("div", props)`,
 			Tsx:  true,
 		},
+		{
+			// File-level @jsx pragma overrides default React and settings.react.pragma
+			Code:     `/** @jsx Preact.h */ React.createElement("div", { style: "red" })`,
+			Settings: map[string]interface{}{"react": map[string]interface{}{"pragma": "React"}},
+			Tsx:      true,
+		},
+		{
+			// First-child scope parameter shadows outer pragma factory alias (upstream parity with iframe-missing-sandbox)
+			Code: `
+/** @jsx Preact.h */
+const createElement = Preact.h;
+function View() {
+  const child = createElement => createElement("span");
+  return createElement("iframe", { style: "display:block" });
+}
+`,
+			Tsx: true,
+		},
 	}, []rule_tester.InvalidTestCase{
 		{
 			Code: `var x = <div style="color: red" />`,
@@ -287,6 +305,37 @@ func TestStylePropObjectRule(t *testing.T) {
 					MessageId: "stylePropNotObject",
 					Line:      1,
 					Column:    51,
+				},
+			},
+		},
+		{
+			// File-level @jsx pragma overrides settings.react.pragma
+			Code:     `/** @jsx Preact.h */ Preact.createElement("div", { style: "red" })`,
+			Settings: map[string]interface{}{"react": map[string]interface{}{"pragma": "Other"}},
+			Tsx:      true,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "stylePropNotObject",
+					Line:      1,
+					Column:    59,
+				},
+			},
+		},
+		{
+			// Outer pragma factory alias without shadowing child-scope parameter reports
+			Code: `
+/** @jsx Preact.h */
+const createElement = Preact.h;
+function View() {
+  return createElement("iframe", { style: "display:block" });
+}
+`,
+			Tsx: true,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "stylePropNotObject",
+					Line:      5,
+					Column:    43,
 				},
 			},
 		},

@@ -119,7 +119,7 @@ func isCreateElementCall(callee *ast.Node, pragma string, tc *checker.Checker, s
 		return false
 	}
 	if pragma == "" {
-		// Defensive: GetReactPragma returns the default ("React") when
+		// Defensive: GetReactPragmaFromContext returns the default ("React") when
 		// settings.react.pragma is unset, but a caller could pass an
 		// empty string explicitly. Mirror the shared helper's fallback
 		// so behavior is consistent in that edge.
@@ -180,7 +180,7 @@ var ForbidElementsRule = rule.Rule{
 			reportIfForbidden(ctx, indexed, utils.TrimmedNodeText(ctx.SourceFile, tagName), tagName)
 		}
 
-		pragma := reactutil.GetReactPragma(ctx.Settings)
+		pragma := reactutil.GetReactPragmaFromContext(ctx)
 		scopes := scopeAnalysis.For(ctx)
 
 		return rule.RuleListeners{
