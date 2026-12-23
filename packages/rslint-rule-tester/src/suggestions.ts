@@ -1,17 +1,19 @@
 import assert from 'node:assert/strict';
 import type { Diagnostic } from '@rslint/core/internal';
 import { applyEdits } from './edits.ts';
+import type { ReparseTarget } from './syntax.ts';
 import type { ExpectedSuggestion } from './types.ts';
 
 /**
- * Checks a diagnostic's suggestions against the expectation. Omitting the
- * expectation, or passing an empty array, requires that there are none.
+ * Checks a diagnostic's suggestions against the expectation and returns the
+ * applied suggestion outputs that require syntax re-parse validation.
+ * Omitting the expectation, or passing an empty array, requires that there are none.
  */
 export function checkSuggestions(
   code: string,
   diagnostic: Pick<Diagnostic, 'message' | 'suggestions'>,
   expected: readonly ExpectedSuggestion[] | undefined,
-): void {
+): ReparseTarget[] {
   const actual = diagnostic.suggestions ?? [];
   const context = `on error with message: "${diagnostic.message}"`;
   if (!expected?.length) {
@@ -20,7 +22,7 @@ export function checkSuggestions(
       0,
       `Error should have no suggestions ${context}, but has ${JSON.stringify(actual)}. Specify them in 'suggestions'.`,
     );
-    return;
+    return [];
   }
   assert.equal(
     actual.length,
@@ -38,6 +40,7 @@ export function checkSuggestions(
     );
   }
   const seen = new Set<string>();
+  const targets: ReparseTarget[] = [];
   for (const [index, suggestion] of actual.entries()) {
     const want: ExpectedSuggestion = expected[index];
     const at = `suggestion ${index} ${context}`;
@@ -52,5 +55,7 @@ export function checkSuggestions(
     const output = applyEdits(code, suggestion.fixes);
     assert.notEqual(output, code, `Output of ${at} should differ from code`);
     assert.equal(output, want.output, `Output of ${at}`);
+    targets.push({ output, label: `Output of ${at}` });
   }
+  return targets;
 }

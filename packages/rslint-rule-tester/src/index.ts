@@ -14,7 +14,8 @@ import {
 } from './cases.ts';
 import { checkOutput, checkResult } from './diagnostics.ts';
 import { createFixtureRoot, removeFixtureRoot } from './fixture.ts';
-import { buildLintRequest } from './request.ts';
+import { buildLintRequest, buildParseCheckRequest } from './request.ts';
+import { checkParseResult } from './syntax.ts';
 import type {
   FixtureTestCase,
   RuleTesterConfig,
@@ -134,15 +135,35 @@ export class RuleTester {
               root,
               resolved,
             );
-            checkResult(await runLint(request), errors, {
+            const reparseTargets = checkResult(await runLint(request), errors, {
               code: resolved.code,
               ruleName,
               root,
               hasOutput: resolved.output !== undefined,
             });
+            const verifiedOutputs = new Set<string>();
+            for (const target of reparseTargets) {
+              if (verifiedOutputs.has(target.output)) continue;
+              const reparsed = await runLint(
+                buildParseCheckRequest(request, filename, target.output),
+              );
+              checkParseResult(reparsed, target.output, target.label);
+              verifiedOutputs.add(target.output);
+            }
             if (resolved.output !== undefined) {
               const fixed = await runLint({ ...request, fix: true });
-              checkOutput(fixed.output, root, filename, resolved.output);
+              assert.equal(
+                fixed.fileCount,
+                1,
+                'Expected exactly one linted file in autofix pass',
+              );
+              checkOutput(
+                fixed.output,
+                root,
+                filename,
+                resolved.output,
+                fixed.diagnostics,
+              );
             }
           });
         });

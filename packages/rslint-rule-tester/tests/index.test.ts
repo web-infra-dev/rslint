@@ -396,4 +396,480 @@ describe('RuleTester.run', () => {
       serviceMocks.instances[1],
     );
   });
+
+  test('rejects syntactically broken autofix output', async () => {
+    rs.mocked(lint)
+      .mockResolvedValueOnce({
+        diagnostics: [
+          {
+            ruleName: 'node/no-process-exit',
+            messageId: 'expected',
+            message: 'Expected diagnostic',
+            severity: 'error',
+            filePath: 'input.js',
+            range: {
+              start: { line: 1, column: 1 },
+              end: { line: 1, column: 11 },
+            },
+            fixes: [{ startPos: 0, endPos: 5, text: 'const' }],
+          },
+        ],
+        errorCount: 1,
+        warningCount: 0,
+        fixableErrorCount: 1,
+        fixableWarningCount: 0,
+        fileCount: 1,
+        ruleCount: 1,
+      })
+      .mockResolvedValueOnce({
+        diagnostics: [
+          {
+            ruleName: 'TypeScript(TS1134)',
+            messageId: '',
+            message: 'Variable declaration expected.',
+            severity: 'error',
+            filePath: 'input.js',
+            range: {
+              start: { line: 1, column: 7 },
+              end: { line: 1, column: 8 },
+            },
+          },
+        ],
+        output: { 'input.js': 'const = 1;' },
+        errorCount: 1,
+        warningCount: 0,
+        fixableErrorCount: 0,
+        fixableWarningCount: 0,
+        fileCount: 1,
+        ruleCount: 0,
+      });
+
+    tester.run('no-process-exit', {
+      valid: [],
+      invalid: [
+        {
+          code: 'var a = 1;',
+          output: 'const = 1;',
+          errors: [
+            {
+              messageId: 'expected',
+              message: 'Expected diagnostic',
+              line: 1,
+              column: 1,
+              endLine: 1,
+              endColumn: 11,
+            },
+          ],
+        },
+      ],
+    });
+    await runner.beforeAll.mock.calls[0][0]();
+    await expect(runner.test.mock.calls[0][1]()).rejects.toThrow(
+      /Autofix output produced invalid syntax:[\s\S]*1:7 TypeScript\(TS1134\): Variable declaration expected\.[\s\S]*const = 1;/,
+    );
+  });
+
+  test('re-parses suggestion output with a zero-rule request and passes when valid', async () => {
+    const root = path.resolve('/fixture');
+    rs.mocked(lint)
+      .mockResolvedValueOnce({
+        diagnostics: [
+          {
+            ruleName: 'node/no-process-exit',
+            messageId: 'expected',
+            message: 'Expected diagnostic',
+            severity: 'error',
+            filePath: 'src/a.tsx',
+            range: {
+              start: { line: 1, column: 1 },
+              end: { line: 1, column: 11 },
+            },
+            suggestions: [
+              {
+                messageId: 'useConst',
+                message: 'Use const.',
+                fixes: [{ startPos: 0, endPos: 3, text: 'const' }],
+              },
+            ],
+          },
+        ],
+        errorCount: 1,
+        warningCount: 0,
+        fixableErrorCount: 0,
+        fixableWarningCount: 0,
+        fileCount: 1,
+        ruleCount: 1,
+      })
+      .mockResolvedValueOnce({
+        diagnostics: [],
+        errorCount: 0,
+        warningCount: 0,
+        fixableErrorCount: 0,
+        fixableWarningCount: 0,
+        fileCount: 1,
+        ruleCount: 0,
+      });
+
+    tester.run('no-process-exit', {
+      valid: [],
+      invalid: [
+        {
+          filename: 'src/a.tsx',
+          code: 'var a = <div />;',
+          errors: [
+            {
+              messageId: 'expected',
+              message: 'Expected diagnostic',
+              line: 1,
+              column: 1,
+              endLine: 1,
+              endColumn: 11,
+              suggestions: [
+                {
+                  messageId: 'useConst',
+                  desc: 'Use const.',
+                  output: 'const a = <div />;',
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+    await runner.beforeAll.mock.calls[0][0]();
+    await runner.test.mock.calls[0][1]();
+    expect(lint).toHaveBeenCalledTimes(2);
+    expect(rs.mocked(lint).mock.calls[1][0]).toEqual({
+      configDirectory: root,
+      workingDirectory: root,
+      config: [
+        {
+          plugins: [],
+          languageOptions: {
+            globals: {},
+            parserOptions: { projectService: false },
+          },
+          rules: {},
+        },
+      ],
+      fileContents: { [path.join(root, 'src/a.tsx')]: 'const a = <div />;' },
+    });
+  });
+
+  test('rejects syntactically broken suggestion output clearly', async () => {
+    rs.mocked(lint)
+      .mockResolvedValueOnce({
+        diagnostics: [
+          {
+            ruleName: 'node/no-process-exit',
+            messageId: 'expected',
+            message: 'Expected diagnostic',
+            severity: 'error',
+            filePath: 'input.js',
+            range: {
+              start: { line: 1, column: 1 },
+              end: { line: 1, column: 11 },
+            },
+            suggestions: [
+              {
+                messageId: 'useConst',
+                message: 'Use const.',
+                fixes: [{ startPos: 0, endPos: 5, text: 'const' }],
+              },
+            ],
+          },
+        ],
+        errorCount: 1,
+        warningCount: 0,
+        fixableErrorCount: 0,
+        fixableWarningCount: 0,
+        fileCount: 1,
+        ruleCount: 1,
+      })
+      .mockResolvedValueOnce({
+        diagnostics: [
+          {
+            ruleName: 'TypeScript(TS1134)',
+            messageId: '',
+            message: 'Variable declaration expected.',
+            severity: 'error',
+            filePath: 'input.js',
+            range: {
+              start: { line: 1, column: 7 },
+              end: { line: 1, column: 8 },
+            },
+          },
+        ],
+        errorCount: 1,
+        warningCount: 0,
+        fixableErrorCount: 0,
+        fixableWarningCount: 0,
+        fileCount: 1,
+        ruleCount: 0,
+      });
+
+    tester.run('no-process-exit', {
+      valid: [],
+      invalid: [
+        {
+          code: 'var a = 1;',
+          errors: [
+            {
+              messageId: 'expected',
+              message: 'Expected diagnostic',
+              line: 1,
+              column: 1,
+              endLine: 1,
+              endColumn: 11,
+              suggestions: [
+                {
+                  messageId: 'useConst',
+                  desc: 'Use const.',
+                  output: 'const = 1;',
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+    await runner.beforeAll.mock.calls[0][0]();
+    await expect(runner.test.mock.calls[0][1]()).rejects.toThrow(
+      /Output of suggestion 0 on error with message: "Expected diagnostic" produced invalid syntax:[\s\S]*1:7 TypeScript\(TS1134\): Variable declaration expected\.[\s\S]*const = 1;/,
+    );
+  });
+
+  test('rejects syntactically broken expected.fix without top-level output', async () => {
+    rs.mocked(lint)
+      .mockResolvedValueOnce({
+        diagnostics: [
+          {
+            ruleName: 'node/no-process-exit',
+            messageId: 'expected',
+            message: 'Expected diagnostic',
+            severity: 'error',
+            filePath: 'input.js',
+            range: {
+              start: { line: 1, column: 1 },
+              end: { line: 1, column: 11 },
+            },
+            fixes: [{ startPos: 0, endPos: 5, text: 'const' }],
+          },
+        ],
+        errorCount: 1,
+        warningCount: 0,
+        fixableErrorCount: 1,
+        fixableWarningCount: 0,
+        fileCount: 1,
+        ruleCount: 1,
+      })
+      .mockResolvedValueOnce({
+        diagnostics: [
+          {
+            ruleName: 'TypeScript(TS1134)',
+            messageId: '',
+            message: 'Variable declaration expected.',
+            severity: 'error',
+            filePath: 'input.js',
+            range: {
+              start: { line: 1, column: 7 },
+              end: { line: 1, column: 8 },
+            },
+          },
+        ],
+        errorCount: 1,
+        warningCount: 0,
+        fixableErrorCount: 0,
+        fixableWarningCount: 0,
+        fileCount: 1,
+        ruleCount: 0,
+      });
+
+    tester.run('no-process-exit', {
+      valid: [],
+      invalid: [
+        {
+          code: 'var a = 1;',
+          errors: [
+            {
+              messageId: 'expected',
+              message: 'Expected diagnostic',
+              line: 1,
+              column: 1,
+              endLine: 1,
+              endColumn: 11,
+              fix: { range: [0, 5], text: 'const' },
+            },
+          ],
+        },
+      ],
+    });
+    await runner.beforeAll.mock.calls[0][0]();
+    await expect(runner.test.mock.calls[0][1]()).rejects.toThrow(
+      /Output of errors\[0\]\.fix produced invalid syntax:[\s\S]*1:7 TypeScript\(TS1134\): Variable declaration expected\.[\s\S]*const = 1;/,
+    );
+  });
+
+  test('deduplicates identical re-parse outputs across suggestions within one case', async () => {
+    rs.mocked(lint)
+      .mockResolvedValueOnce({
+        diagnostics: [
+          {
+            ruleName: 'node/no-process-exit',
+            messageId: 'expected',
+            message: 'First diagnostic',
+            severity: 'error',
+            filePath: 'input.js',
+            range: {
+              start: { line: 1, column: 1 },
+              end: { line: 1, column: 4 },
+            },
+            suggestions: [
+              {
+                messageId: 'useConst',
+                message: 'Use const.',
+                fixes: [{ startPos: 0, endPos: 3, text: 'const' }],
+              },
+            ],
+          },
+          {
+            ruleName: 'node/no-process-exit',
+            messageId: 'expected',
+            message: 'Second diagnostic',
+            severity: 'error',
+            filePath: 'input.js',
+            range: {
+              start: { line: 1, column: 5 },
+              end: { line: 1, column: 6 },
+            },
+            suggestions: [
+              {
+                messageId: 'useConst',
+                message: 'Use const.',
+                fixes: [{ startPos: 0, endPos: 3, text: 'const' }],
+              },
+            ],
+          },
+        ],
+        errorCount: 2,
+        warningCount: 0,
+        fixableErrorCount: 0,
+        fixableWarningCount: 0,
+        fileCount: 1,
+        ruleCount: 1,
+      })
+      .mockResolvedValueOnce({
+        diagnostics: [],
+        errorCount: 0,
+        warningCount: 0,
+        fixableErrorCount: 0,
+        fixableWarningCount: 0,
+        fileCount: 1,
+        ruleCount: 0,
+      });
+
+    tester.run('no-process-exit', {
+      valid: [],
+      invalid: [
+        {
+          code: 'var a = 1;',
+          errors: [
+            {
+              messageId: 'expected',
+              message: 'First diagnostic',
+              line: 1,
+              column: 1,
+              endLine: 1,
+              endColumn: 4,
+              suggestions: [
+                {
+                  messageId: 'useConst',
+                  desc: 'Use const.',
+                  output: 'const a = 1;',
+                },
+              ],
+            },
+            {
+              messageId: 'expected',
+              message: 'Second diagnostic',
+              line: 1,
+              column: 5,
+              endLine: 1,
+              endColumn: 6,
+              suggestions: [
+                {
+                  messageId: 'useConst',
+                  desc: 'Use const.',
+                  output: 'const a = 1;',
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+    await runner.beforeAll.mock.calls[0][0]();
+    await runner.test.mock.calls[0][1]();
+    expect(lint).toHaveBeenCalledTimes(2);
+  });
+
+  test('rejects an autofix pass that does not lint exactly one file', async () => {
+    rs.mocked(lint)
+      .mockResolvedValueOnce({
+        diagnostics: [
+          {
+            ruleName: 'node/no-process-exit',
+            messageId: 'expected',
+            message: 'Expected diagnostic',
+            severity: 'error',
+            filePath: 'input.js',
+            range: {
+              start: { line: 1, column: 1 },
+              end: { line: 1, column: 4 },
+            },
+            fixes: [{ startPos: 0, endPos: 3, text: 'const' }],
+          },
+        ],
+        errorCount: 1,
+        warningCount: 0,
+        fixableErrorCount: 1,
+        fixableWarningCount: 0,
+        fileCount: 1,
+        ruleCount: 1,
+      })
+      .mockResolvedValueOnce({
+        diagnostics: [],
+        output: { 'input.js': 'const a = 1;' },
+        errorCount: 0,
+        warningCount: 0,
+        fixableErrorCount: 0,
+        fixableWarningCount: 0,
+        fileCount: 0,
+        ruleCount: 0,
+      });
+
+    tester.run('no-process-exit', {
+      valid: [],
+      invalid: [
+        {
+          code: 'var a = 1;',
+          output: 'const a = 1;',
+          errors: [
+            {
+              messageId: 'expected',
+              message: 'Expected diagnostic',
+              line: 1,
+              column: 1,
+              endLine: 1,
+              endColumn: 4,
+            },
+          ],
+        },
+      ],
+    });
+    await runner.beforeAll.mock.calls[0][0]();
+    await expect(runner.test.mock.calls[0][1]()).rejects.toThrow(
+      'Expected exactly one linted file in autofix pass',
+    );
+  });
 });
