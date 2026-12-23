@@ -74,6 +74,9 @@ func TestIsPromiseChainCall(t *testing.T) {
 		{`promise.other(fn);`, false},
 		{`then(fn);`, false},
 		{`(promise.then)(fn);`, true},
+		{`(promise.then as any)(fn);`, true},
+		{`promise["then" as const](fn);`, true},
+		{`promise!.then(fn);`, true},
 		{`promise?.then(fn);`, true},
 	}
 	for _, test := range tests {
@@ -86,6 +89,33 @@ func TestIsPromiseChainCall(t *testing.T) {
 
 	if testFramework.IsPromiseChainCall(nil) {
 		t.Error("IsPromiseChainCall(nil) should be false")
+	}
+}
+
+func TestIsPromiseChainMethodCall(t *testing.T) {
+	tests := []struct {
+		code string
+		want bool
+	}{
+		{`promise.then();`, true},
+		{`promise.catch();`, true},
+		{`promise.finally();`, true},
+		{`promise.then(fn);`, true},
+		{`promise.then(a, b, c);`, false},
+		{`promise.catch(a, b);`, false},
+		{`promise.finally(a, b);`, false},
+		{`promise.other();`, false},
+	}
+	for _, test := range tests {
+		t.Run(test.code, func(t *testing.T) {
+			if got := testFramework.IsPromiseChainMethodCall(firstCall(t, test.code)); got != test.want {
+				t.Errorf("IsPromiseChainMethodCall = %t, want %t", got, test.want)
+			}
+		})
+	}
+
+	if testFramework.IsPromiseChainMethodCall(nil) {
+		t.Error("IsPromiseChainMethodCall(nil) should be false")
 	}
 }
 
@@ -143,6 +173,60 @@ func TestAbruptCompletionPropagatesFailure(t *testing.T) {
 			code: `function callback() { try { throw new Error("suppressed"); } finally { return; } }`,
 			kind: ast.KindThrowStatement,
 			want: false,
+		},
+		{
+			name: "switch break inside catch still reaches rethrow",
+			code: `async function callback() { try { await pending; } catch (e) { switch (e) { case 1: log(e); break; } throw e; } }`,
+			kind: ast.KindAwaitExpression,
+			want: true,
+		},
+		{
+			name: "loop break inside catch still reaches rethrow",
+			code: `async function callback() { try { await pending; } catch (e) { for (const x of items) { if (x) break; } throw e; } }`,
+			kind: ast.KindAwaitExpression,
+			want: true,
+		},
+		{
+			name: "local labeled break inside catch still reaches rethrow",
+			code: `async function callback() { try { await pending; } catch (e) { L: { break L; } throw e; } }`,
+			kind: ast.KindAwaitExpression,
+			want: true,
+		},
+		{
+			name: "outer labeled break inside catch skips rethrow",
+			code: `async function callback() { outer: for (const x of items) { try { await pending; } catch (e) { break outer; throw e; } } }`,
+			kind: ast.KindAwaitExpression,
+			want: false,
+		},
+		{
+			name: "continue targeting outer loop inside switch skips rethrow",
+			code: `async function callback() { for (const x of items) { try { await pending; } catch (e) { switch (e) { case 1: continue; } throw e; } } }`,
+			kind: ast.KindAwaitExpression,
+			want: false,
+		},
+		{
+			name: "switch break inside finally does not suppress rejection",
+			code: `async function callback() { try { await pending; } finally { switch (x) { case 1: break; } } }`,
+			kind: ast.KindAwaitExpression,
+			want: true,
+		},
+		{
+			name: "conditional early return inside catch suppresses rejection",
+			code: `async function callback() { try { await pending; } catch (e) { if (cond) return; throw e; } }`,
+			kind: ast.KindAwaitExpression,
+			want: false,
+		},
+		{
+			name: "finally return inside catch suppresses rethrow",
+			code: `async function callback() { try { await pending; } catch (e) { try { throw e; } finally { return; } } }`,
+			kind: ast.KindAwaitExpression,
+			want: false,
+		},
+		{
+			name: "return inside nested helper function in catch does not suppress rethrow",
+			code: `async function callback() { try { await pending; } catch (e) { const helper = () => { return 1; }; throw e; } }`,
+			kind: ast.KindAwaitExpression,
+			want: true,
 		},
 	}
 

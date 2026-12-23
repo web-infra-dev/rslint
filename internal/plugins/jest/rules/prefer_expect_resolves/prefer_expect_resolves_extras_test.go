@@ -72,5 +72,23 @@ func TestPreferExpectResolvesExtras(t *testing.T) {
 				{MessageId: "expectResolves", Line: 4, Column: 18, EndColumn: 29},
 			},
 		},
+		{
+			Code: `async function f() { return(expect(await p).toBe(1)); }`,
+			Output: []string{
+				`async function f() { return await (expect(p).resolves.toBe(1)); }`,
+			},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "expectResolves", Line: 1, Column: 36, EndColumn: 43},
+			},
+		},
+		{
+			Code: `async function f() { void(expect(await p).toBe(1)); }`,
+			Output: []string{
+				`async function f() { void await (expect(p).resolves.toBe(1)); }`,
+			},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "expectResolves", Line: 1, Column: 34, EndColumn: 41},
+			},
+		},
 	})
 }

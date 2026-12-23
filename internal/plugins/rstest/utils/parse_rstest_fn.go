@@ -61,7 +61,7 @@ const (
 
 func parseRstestFnCall(
 	node *ast.Node,
-	ctx rule.RuleContext,
+	analysis *RstestCallAnalysis,
 ) *ParsedRstestFnCall {
 	if node == nil || node.Kind != ast.KindCallExpression {
 		return nil
@@ -75,7 +75,7 @@ func parseRstestFnCall(
 		resolved, consumed, ok = resolveRstestRoot(
 			root,
 			parts,
-			ctx,
+			analysis,
 			nil,
 			0,
 		)
@@ -347,7 +347,7 @@ func resolveRstestRootSymbol(ctx rule.RuleContext, root *ast.Node) *ast.Symbol {
 func resolveRstestRoot(
 	root *ast.Node,
 	parts []rstestChainPart,
-	ctx rule.RuleContext,
+	analysis *RstestCallAnalysis,
 	visited map[*ast.Symbol]bool,
 	depth int,
 ) (rstestResolvedAPI, int, bool) {
@@ -355,8 +355,12 @@ func resolveRstestRoot(
 		return rstestResolvedAPI{}, 0, false
 	}
 
+	ctx := analysis.ctx
 	localName := root.AsIdentifier().Text
 	symbol := resolveRstestRootSymbol(ctx, root)
+	if hasMultipleLocalInitializations(symbol, ctx.SourceFile) {
+		return rstestResolvedAPI{}, 0, false
+	}
 	for _, profile := range rstestAllProfiles {
 		name, originalNode, mode := testFramework.ResolveFunctionIdentifierReferenceFromSymbolModules(
 			localName,
@@ -390,6 +394,9 @@ func resolveRstestRoot(
 
 	for _, profile := range rstestAllProfiles {
 		if testFramework.IsModuleNamespaceSymbolModules(symbol, profileImportModules(profile)) {
+			if analysis.symbolIsRebound(symbol) {
+				return rstestResolvedAPI{}, 0, false
+			}
 			if len(parts) == 0 || parts[0].invocation != rstestNotInvoked {
 				return rstestResolvedAPI{}, 0, false
 			}
@@ -448,7 +455,7 @@ func resolveRstestRoot(
 		resolved, consumed, ok := resolveRstestRoot(
 			aliasRoot,
 			aliasParts,
-			ctx,
+			analysis,
 			visited,
 			depth+1,
 		)
@@ -625,16 +632,18 @@ func applyResolvedRstestChainPart(resolved *rstestResolvedAPI, part rstestChainP
 		resolved.state = rstestAPIInvalid
 		return false
 	}
-	// `test.beforeEach()` resolves to the hook the member selects, not to the
-	// test object it was read from, so the reported name and original node move
-	// to the member. Rules keyed on the hook name — prefer-hooks-in-order, for
-	// one — would otherwise see every Playwright hook as `test`.
+	// `test.beforeEach()` and Playwright's `test.describe()` resolve to the
+	// hook or suite API the member selects, not to the test object it was read
+	// from, so the reported name and original node move to the member. Rules
+	// keyed on the resolved API name — such as prefer-hooks-in-order and
+	// prefer-lowercase-title — would otherwise see them as `test`.
 	//
 	// No guard against a hook→hook transition is needed: applyRstestChainPart
 	// has no rstestAPIHook branch, so a member applied to a hook always
-	// invalidates the chain and returns above. Reaching here with a hook state
-	// therefore means the member just introduced it.
-	if state == rstestAPIHook {
+	// invalidates the chain and returns above. For describe, only the initial
+	// transition into rstestAPIDescribe updates the name so subsequent suite
+	// modifiers such as `.only` or `.skip` preserve `"describe"`.
+	if state == rstestAPIHook || (state == rstestAPIDescribe && resolved.state != rstestAPIDescribe) {
 		resolved.name = part.name
 		resolved.originalNode = part.node
 	}

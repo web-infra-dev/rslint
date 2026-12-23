@@ -41,8 +41,9 @@ func LocalFunctionBinding(
 }
 
 // LocalFunctionImplementation returns the unique same-file implementation a
-// callback symbol always denotes. Bodyless overload signatures are ignored;
-// mutable bindings and ambiguous runtime declarations are rejected.
+// callback symbol always denotes. Type-only, ambient, and bodyless overload
+// declarations are ignored; mutable bindings and competing runtime declarations
+// are rejected.
 func LocalFunctionImplementation(
 	sourceFile *ast.SourceFile,
 	refs *rule.RefStore,
@@ -57,7 +58,10 @@ func LocalFunctionImplementation(
 
 	var implementation *ast.Node
 	for _, declaration := range symbol.Declarations() {
-		if declaration == nil || ast.GetSourceFileOfNode(declaration) != sourceFile {
+		if declaration == nil || isTypeOnlyOrAmbientDeclaration(declaration) {
+			continue
+		}
+		if ast.GetSourceFileOfNode(declaration) != sourceFile {
 			return nil
 		}
 		var candidate *ast.Node
@@ -83,6 +87,31 @@ func LocalFunctionImplementation(
 		implementation = candidate
 	}
 	return implementation
+}
+
+func isTypeOnlyOrAmbientDeclaration(decl *ast.Node) bool {
+	if decl == nil || decl.Kind == ast.KindSourceFile {
+		return true
+	}
+	if decl.Flags&ast.NodeFlagsAmbient != 0 || ast.HasSyntacticModifier(decl, ast.ModifierFlagsAmbient) {
+		return true
+	}
+	switch decl.Kind {
+	case ast.KindInterfaceDeclaration, ast.KindTypeAliasDeclaration, ast.KindTypeParameter:
+		return true
+	case ast.KindImportSpecifier, ast.KindNamespaceImport, ast.KindImportClause, ast.KindImportDeclaration:
+		return ast.IsTypeOnlyImportDeclaration(decl)
+	case ast.KindImportEqualsDeclaration:
+		return decl.AsImportEqualsDeclaration().IsTypeOnly
+	case ast.KindModuleDeclaration:
+		return ast.GetModuleInstanceState(decl) != ast.ModuleInstanceStateInstantiated
+	case ast.KindVariableDeclaration:
+		if decl.Parent != nil && decl.Parent.Parent != nil &&
+			ast.HasSyntacticModifier(decl.Parent.Parent, ast.ModifierFlagsAmbient) {
+			return true
+		}
+	}
+	return false
 }
 
 func localFunctionBindingIsWritten(refs *rule.RefStore, symbol *ast.Symbol) bool {

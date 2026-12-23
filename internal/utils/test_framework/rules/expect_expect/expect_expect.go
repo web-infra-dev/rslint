@@ -23,6 +23,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils"
 	esregexp "github.com/web-infra-dev/rslint/internal/utils/ecmascript/regexp"
 	testFramework "github.com/web-infra-dev/rslint/internal/utils/test_framework"
 )
@@ -335,7 +336,7 @@ func checkCallExpressionUsed(
 			if declaration != nil && declaration.Name() != nil &&
 				declaration.Name().Kind == ast.KindIdentifier &&
 				declaration.Initializer != nil {
-				initializer := ast.SkipParentheses(declaration.Initializer)
+				initializer := utils.SkipAssertionsAndParens(declaration.Initializer)
 				if ast.IsFunctionExpressionOrArrowFunction(initializer) {
 					markAsserted(initializer, declaration.Name().Text(),
 						unchecked, uncheckedByDecl, uncheckedByName, assertedByDecl, assertedByName)

@@ -1,12 +1,16 @@
 package test_framework
 
-import "github.com/microsoft/TypeScript/tsc/shim/ast"
+import (
+	"slices"
 
-// IsPromiseChainCall reports promise-chain method calls: the callee is a
-// member access of then / catch / finally with a statically known name, and
-// the argument count is within the method's arity — at least 1, at most 2 for
-// then and at most 1 for catch / finally.
-func IsPromiseChainCall(node *ast.Node) bool {
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	internalUtils "github.com/web-infra-dev/rslint/internal/utils"
+)
+
+// IsPromiseChainMethodCall reports calls to promise-chain methods (`then`,
+// `catch`, `finally`) within their arity, including 0-argument pass-through
+// calls such as `p.then()`.
+func IsPromiseChainMethodCall(node *ast.Node) bool {
 	if node == nil || node.Kind != ast.KindCallExpression {
 		return false
 	}
@@ -20,9 +24,6 @@ func IsPromiseChainCall(node *ast.Node) bool {
 	if call.Arguments != nil {
 		argumentCount = len(call.Arguments.Nodes)
 	}
-	if argumentCount == 0 {
-		return false
-	}
 
 	switch name {
 	case "then":
@@ -34,11 +35,20 @@ func IsPromiseChainCall(node *ast.Node) bool {
 	}
 }
 
-func promiseChainMethodName(callee *ast.Node) string {
-	if callee == nil {
-		return ""
+// IsPromiseChainCall reports promise-chain method calls: the callee is a
+// member access of then / catch / finally with a statically known name, and
+// the argument count is within the method's arity — at least 1, at most 2 for
+// then and at most 1 for catch / finally.
+func IsPromiseChainCall(node *ast.Node) bool {
+	if !IsPromiseChainMethodCall(node) {
+		return false
 	}
-	callee = ast.SkipParentheses(callee)
+	args := node.AsCallExpression().Arguments
+	return args != nil && len(args.Nodes) > 0
+}
+
+func promiseChainMethodName(callee *ast.Node) string {
+	callee = internalUtils.SkipAssertionsAndParens(callee)
 	if callee == nil {
 		return ""
 	}
@@ -50,7 +60,7 @@ func promiseChainMethodName(callee *ast.Node) string {
 			return name.AsIdentifier().Text
 		}
 	case ast.KindElementAccessExpression:
-		key := ast.SkipParentheses(callee.AsElementAccessExpression().ArgumentExpression)
+		key := internalUtils.SkipAssertionsAndParens(callee.AsElementAccessExpression().ArgumentExpression)
 		if key == nil {
 			return ""
 		}
@@ -111,8 +121,7 @@ func statementAlwaysThrows(node *ast.Node) bool {
 			if statementAlwaysThrows(statement) {
 				return true
 			}
-			switch statement.Kind {
-			case ast.KindReturnStatement, ast.KindBreakStatement, ast.KindContinueStatement:
+			if statementMaySuppressFailure(statement) {
 				return false
 			}
 		}
@@ -128,9 +137,13 @@ func statementAlwaysThrows(node *ast.Node) bool {
 		if tryStatement == nil {
 			return false
 		}
-		if tryStatement.FinallyBlock != nil &&
-			statementAlwaysThrows(tryStatement.FinallyBlock) {
-			return true
+		if tryStatement.FinallyBlock != nil {
+			if statementAlwaysThrows(tryStatement.FinallyBlock) {
+				return true
+			}
+			if statementMaySuppressFailure(tryStatement.FinallyBlock) {
+				return false
+			}
 		}
 		return statementAlwaysThrows(tryStatement.TryBlock) &&
 			(tryStatement.CatchClause == nil ||
@@ -141,19 +154,59 @@ func statementAlwaysThrows(node *ast.Node) bool {
 }
 
 func statementMaySuppressFailure(node *ast.Node) bool {
-	if node == nil {
+	return statementMaySuppressFailureIn(node, false, false, nil)
+}
+
+func statementMaySuppressFailureIn(
+	node *ast.Node,
+	insideLoop bool,
+	insideSwitch bool,
+	localLabels []string,
+) bool {
+	if node == nil || IsFunction(node) {
 		return false
 	}
 	switch node.Kind {
-	case ast.KindReturnStatement, ast.KindBreakStatement, ast.KindContinueStatement:
+	case ast.KindReturnStatement:
 		return true
-	}
-	if IsFunction(node) {
-		return false
+	case ast.KindBreakStatement:
+		label := node.AsBreakStatement().Label
+		if label != nil {
+			return !slices.Contains(localLabels, label.Text())
+		}
+		return !insideLoop && !insideSwitch
+	case ast.KindContinueStatement:
+		label := node.AsContinueStatement().Label
+		if label != nil {
+			return !slices.Contains(localLabels, label.Text())
+		}
+		return !insideLoop
+	case ast.KindLabeledStatement:
+		labeled := node.AsLabeledStatement()
+		if labeled == nil {
+			return false
+		}
+		nextLabels := localLabels
+		if labeled.Label != nil {
+			nextLabels = append(localLabels[:len(localLabels):len(localLabels)], labeled.Label.Text())
+		}
+		return statementMaySuppressFailureIn(labeled.Statement, insideLoop, insideSwitch, nextLabels)
+	case ast.KindSwitchStatement:
+		sw := node.AsSwitchStatement()
+		if sw == nil {
+			return false
+		}
+		return statementMaySuppressFailureIn(sw.CaseBlock, insideLoop, true, localLabels)
+	case ast.KindForStatement,
+		ast.KindForInStatement,
+		ast.KindForOfStatement,
+		ast.KindWhileStatement,
+		ast.KindDoStatement:
+		return statementMaySuppressFailureIn(node.Statement(), true, insideSwitch, localLabels)
 	}
 	found := false
 	node.ForEachChild(func(child *ast.Node) bool {
-		if statementMaySuppressFailure(child) {
+		if statementMaySuppressFailureIn(child, insideLoop, insideSwitch, localLabels) {
 			found = true
 			return true
 		}

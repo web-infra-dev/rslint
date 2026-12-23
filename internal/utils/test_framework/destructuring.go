@@ -18,15 +18,16 @@ func StaticBindingForValue(value *ast.Node) *ast.Node {
 	if value == nil {
 		return nil
 	}
-	current := ast.SkipParentheses(value)
+	current := internalUtils.SkipAssertionsAndParens(value)
 	var steps []destructuringStep
 
-	for current != nil && current.Parent != nil {
+	for current != nil {
+		current = internalUtils.OutermostTransparentExpression(current)
 		parent := current.Parent
+		if parent == nil {
+			break
+		}
 		switch parent.Kind {
-		case ast.KindParenthesizedExpression:
-			current = parent
-
 		case ast.KindArrayLiteralExpression:
 			index, ok := staticArrayElementIndex(parent, current)
 			if !ok {
@@ -38,7 +39,7 @@ func StaticBindingForValue(value *ast.Node) *ast.Node {
 
 		case ast.KindPropertyAssignment:
 			property := parent.AsPropertyAssignment()
-			if property == nil || ast.SkipParentheses(property.Initializer) != current ||
+			if property == nil || property.Initializer != current ||
 				parent.Parent == nil || parent.Parent.Kind != ast.KindObjectLiteralExpression {
 				return nil
 			}
@@ -52,7 +53,7 @@ func StaticBindingForValue(value *ast.Node) *ast.Node {
 		case ast.KindVariableDeclaration:
 			declaration := parent.AsVariableDeclaration()
 			if declaration == nil ||
-				ast.SkipParentheses(declaration.Initializer) != current ||
+				declaration.Initializer != current ||
 				len(steps) == 0 {
 				return nil
 			}
@@ -63,7 +64,7 @@ func StaticBindingForValue(value *ast.Node) *ast.Node {
 				assignment := parent.AsBinaryExpression()
 				if assignment == nil ||
 					assignment.OperatorToken.Kind != ast.KindEqualsToken ||
-					ast.SkipParentheses(assignment.Right) != current ||
+					assignment.Right != current ||
 					len(steps) == 0 {
 					return nil
 				}
@@ -85,7 +86,7 @@ func staticArrayElementIndex(arrayNode, value *ast.Node) (int, bool) {
 		if element == nil || element.Kind == ast.KindSpreadElement {
 			return 0, false
 		}
-		if ast.SkipParentheses(element) == value {
+		if element == value {
 			index = elementIndex
 		}
 	}

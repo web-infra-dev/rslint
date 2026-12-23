@@ -53,6 +53,8 @@ func TestNoInterpolationInSnapshotsRule(t *testing.T) {
 
 			// A property-style Chai assertion has no arguments to interpolate into.
 			{Code: `expect(something).to.be.ok;`},
+			// Chained call after an inline snapshot without interpolation stays valid.
+			{Code: "expect(something).toMatchInlineSnapshot(`No interpolation`)();"},
 		},
 		[]rule_tester.InvalidTestCase{
 			{
@@ -271,6 +273,13 @@ func TestNoInterpolationInSnapshotsRule(t *testing.T) {
 				Code: "expect(something).to.be.a(\"string\").and.toMatchInlineSnapshot(`${interpolated}`);",
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "noInterpolation", Column: 63},
+				},
+			},
+			{
+				// Chained call after an interpolated inline snapshot still inspects the matcher's own call.
+				Code: "expect(something).toMatchInlineSnapshot(`${interpolated}`)();",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "noInterpolation", Column: 41},
 				},
 			},
 		},

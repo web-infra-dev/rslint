@@ -6,6 +6,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	jestUtils "github.com/web-infra-dev/rslint/internal/plugins/jest/utils"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	internalUtils "github.com/web-infra-dev/rslint/internal/utils"
 	shared "github.com/web-infra-dev/rslint/internal/utils/test_framework/rules/valid_expect_in_promise"
 )
 
@@ -37,8 +38,8 @@ var ValidExpectInPromiseRule = shared.NewRule(shared.Config{
 					len(head.AsCallExpression().Arguments.Nodes) == 0 {
 					return false
 				}
-				return ast.SkipParentheses(head.AsCallExpression().Arguments.Nodes[0]) ==
-					ast.SkipParentheses(value)
+				return internalUtils.SkipAssertionsAndParens(head.AsCallExpression().Arguments.Nodes[0]) ==
+					internalUtils.SkipAssertionsAndParens(value)
 			},
 		}
 	},

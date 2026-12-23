@@ -21,6 +21,11 @@ type RstestCallAnalysis struct {
 	// resolve through the same bindings as `expect`.
 	isAssert    map[*ast.Node]bool
 	assertRoots map[*ast.Symbol]rstestExpectRootKind
+	// reboundSymbols memoizes whether a symbol has multiple local
+	// initializations or any write reference in this file, including negative
+	// results, so repeated calls through a namespace or API binding do not
+	// repeatedly scan RefStore.References per call site.
+	reboundSymbols map[*ast.Symbol]bool
 	calls       []*ast.Node
 	// globalExpectWritten records whether the file assigns to the unresolved
 	// global expect binding. Source-only programs cannot resolve that binding
@@ -112,6 +117,7 @@ func newRstestCallAnalysis(ctx rule.RuleContext) *RstestCallAnalysis {
 		expectRoots:      map[*ast.Symbol]rstestExpectRoot{},
 		isAssert:         map[*ast.Node]bool{},
 		assertRoots:      map[*ast.Symbol]rstestExpectRootKind{},
+		reboundSymbols:   map[*ast.Symbol]bool{},
 		functions:        map[string]rstestFunctionEntry{},
 		callbackInfos:    map[*ast.Node]rstestCallbackInfo{},
 		callbackBindings: map[*ast.Symbol]rstestCallbackInfo{},
@@ -138,7 +144,7 @@ func (analysis *RstestCallAnalysis) parseFnCallCandidate(
 	if parsed, ok := analysis.fnCalls[node]; ok {
 		return parsed
 	}
-	parsed := parseRstestFnCall(node, analysis.ctx)
+	parsed := parseRstestFnCall(node, analysis)
 	analysis.fnCalls[node] = parsed
 	return parsed
 }
@@ -921,6 +927,71 @@ func isSameFileRuntimeValueDecl(decl *ast.Node, sf *ast.SourceFile) bool {
 		}
 	}
 	return true
+}
+
+func hasMultipleLocalInitializations(symbol *ast.Symbol, sourceFile *ast.SourceFile) bool {
+	if symbol == nil {
+		return false
+	}
+	initializations := 0
+	for _, declaration := range symbol.Declarations() {
+		if !isSameFileRuntimeValueDecl(declaration, sourceFile) {
+			continue
+		}
+		switch declaration.Kind {
+		case ast.KindVariableDeclaration, ast.KindBindingElement:
+			if internalUtils.IsVariableWriteReference(declaration.Name()) {
+				initializations++
+			}
+		case ast.KindFunctionDeclaration:
+			if declaration.Body() != nil {
+				initializations++
+			}
+		case ast.KindParameter, ast.KindImportSpecifier, ast.KindImportClause, ast.KindNamespaceImport, ast.KindImportEqualsDeclaration, ast.KindClassDeclaration:
+			initializations++
+		}
+		if initializations > 1 {
+			return true
+		}
+	}
+	return false
+}
+
+func (analysis *RstestCallAnalysis) symbolIsRebound(symbol *ast.Symbol) bool {
+	if symbol == nil {
+		return false
+	}
+	if analysis != nil && analysis.reboundSymbols != nil {
+		if rebound, cached := analysis.reboundSymbols[symbol]; cached {
+			return rebound
+		}
+	}
+	var ctx rule.RuleContext
+	if analysis != nil {
+		ctx = analysis.ctx
+	}
+	rebound := symbolIsRebound(symbol, ctx)
+	if analysis != nil && analysis.reboundSymbols != nil {
+		analysis.reboundSymbols[symbol] = rebound
+	}
+	return rebound
+}
+
+func symbolIsRebound(symbol *ast.Symbol, ctx rule.RuleContext) bool {
+	if symbol == nil {
+		return false
+	}
+	if hasMultipleLocalInitializations(symbol, ctx.SourceFile) {
+		return true
+	}
+	if ctx.Refs != nil {
+		for _, reference := range ctx.Refs.References(symbol) {
+			if internalUtils.IsWriteReference(reference) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (analysis *RstestCallAnalysis) isDynamicRstestImportCall(node *ast.Node) bool {
@@ -2092,7 +2163,11 @@ func (analysis *RstestCallAnalysis) collectVariableCandidates(
 	isConst := node.Parent != nil &&
 		node.Parent.Kind == ast.KindVariableDeclarationList &&
 		ast.IsVarConst(node.Parent)
-	if isRstestRequireCall(initializer) || isImportMetaRstest(initializer) {
+	if isRstestRequireCall(initializer) {
+		analysis.candidates[localName] |= rstestCandidateAll
+		return
+	}
+	if isImportMetaRstest(initializer) {
 		if isConst {
 			analysis.candidates[localName] |= rstestCandidateAll
 		} else {
@@ -2103,7 +2178,7 @@ func (analysis *RstestCallAnalysis) collectVariableCandidates(
 	if !isConst {
 		return
 	}
-	root := testFramework.ResolveFirstIdentifier(initializer)
+	root := testFramework.ResolveFirstIdentifierThroughTransparentExpressions(initializer)
 	if root != nil && root.Kind == ast.KindIdentifier {
 		*aliases = append(*aliases, rstestAliasCandidate{
 			localName: localName,

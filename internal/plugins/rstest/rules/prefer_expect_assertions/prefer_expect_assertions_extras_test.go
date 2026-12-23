@@ -81,6 +81,7 @@ func TestPreferExpectAssertionsExtras(t *testing.T) {
 	helperHookTopLevelTest := rstestImport + "function installAssertions() { beforeEach(() => expect.hasAssertions()); }\ndescribe('A', () => { installAssertions(); });\ntest('top', () => {});"
 	optionalCallInHook := rstestImport + "beforeEach(() => maybe?.(expect.hasAssertions())); test('t', () => {});"
 	optionalChainInHook := rstestImport + "beforeEach(() => { maybe?.run(expect.hasAssertions()); }); test('t', () => {});"
+	optionalDeclInHook := rstestImport + "beforeEach(() => { expect?.hasAssertions(); }); test('t', () => {});"
 	bindingDefaultInHook := rstestImport + "beforeEach(() => { const { x = expect.hasAssertions() } = { x: 1 }; }); test('t', () => {});"
 	assignmentDefaultInHook := rstestImport + "beforeEach(() => { let x; [x = expect.hasAssertions()] = [1]; }); test('t', () => {});"
 	shorthandDefaultInHook := rstestImport + "beforeEach(() => { let x; ({ x = expect.hasAssertions() } = { x: 1 }); }); test('t', () => {});"
@@ -121,6 +122,8 @@ func TestPreferExpectAssertionsExtras(t *testing.T) {
 	taggedTemplateAssertions := rstestImport + "test('t', () => { expect`hello`.assertions(1); });"
 	logicalFirst := rstestImport + "test('t', () => { strict && expect.hasAssertions(); run(); });"
 	conditionalFirst := rstestImport + "test('t', () => { strict ? expect.assertions(1) : null; run(); });"
+	optionalDeclFirst := rstestImport + "test('t', () => { expect?.hasAssertions(); run(); });"
+	optionalCallTokenFirst := rstestImport + "test('t', () => { expect.assertions?.(1); run(); });"
 	parameterDefault := rstestImport + "test('t', (context = expect.hasAssertions()) => { run(); });"
 
 	// ---- Arguments ----
@@ -231,6 +234,7 @@ func TestPreferExpectAssertionsExtras(t *testing.T) {
 			invalid(tryInHook, missing(tryInHook, "test('t', () => {})", "test('t', () => {", "expect")),
 			invalid(optionalCallInHook, missing(optionalCallInHook, "test('t', () => {})", "test('t', () => {", "expect")),
 			invalid(optionalChainInHook, missing(optionalChainInHook, "test('t', () => {})", "test('t', () => {", "expect")),
+			invalid(optionalDeclInHook, missing(optionalDeclInHook, "test('t', () => {})", "test('t', () => {", "expect")),
 			invalid(bindingDefaultInHook, missing(bindingDefaultInHook, "test('t', () => {})", "test('t', () => {", "expect")),
 			invalid(assignmentDefaultInHook, missing(assignmentDefaultInHook, "test('t', () => {})", "test('t', () => {", "expect")),
 			invalid(shorthandDefaultInHook, missing(shorthandDefaultInHook, "test('t', () => {})", "test('t', () => {", "expect")),
@@ -305,6 +309,8 @@ func TestPreferExpectAssertionsExtras(t *testing.T) {
 			invalid(taggedTemplateAssertions, missing(taggedTemplateAssertions, "test('t', () => { expect`hello`.assertions(1); })", "() => {", "expect")),
 			invalid(logicalFirst, missing(logicalFirst, "test('t', () => { strict && expect.hasAssertions(); run(); })", "() => {", "expect")),
 			invalid(conditionalFirst, missing(conditionalFirst, "test('t', () => { strict ? expect.assertions(1) : null; run(); })", "() => {", "expect")),
+			invalid(optionalDeclFirst, missing(optionalDeclFirst, "test('t', () => { expect?.hasAssertions(); run(); })", "() => {", "expect")),
+			invalid(optionalCallTokenFirst, missing(optionalCallTokenFirst, "test('t', () => { expect.assertions?.(1); run(); })", "() => {", "expect")),
 			invalid(parameterDefault, missing(parameterDefault, "test('t', (context = expect.hasAssertions()) => { run(); })", "=> {", "expect")),
 
 			// ---- Arguments ----

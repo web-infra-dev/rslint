@@ -117,7 +117,15 @@ func getMemberEntries(
 		if last.TaggedTemplate != nil && last.Call != nil {
 			return nil
 		}
-		last.Call = node
+		// Record only the first CallExpression on this segment: either its
+		// direct call or the call on its tagged template (when
+		// last.TaggedTemplate != nil, e.g. `it.each`table`('name', fn)`).
+		// Subsequent chained calls such as `expect(x).toBe(true)(false)` or
+		// `test.each(cases)('name', fn)` preserve the chain without
+		// overwriting last.Call.
+		if last.Call == nil {
+			last.Call = node
+		}
 		return entries
 	case ast.KindTaggedTemplateExpression:
 		// Only a call-free, tag-free member chain may be invoked as a template

@@ -72,6 +72,8 @@ func TestPreferSnapshotHintExtras(t *testing.T) {
 		{Code: "await expect(Promise.resolve(1)).resolves.toMatchSnapshot('named').catch(() => {});", Options: []any{"always"}},
 		{Code: "await expect(Promise.resolve(1)).resolves.toMatchSnapshot('named').finally(() => {});", Options: []any{"always"}},
 		{Code: "await expect(Promise.resolve(1)).resolves.toMatchSnapshot().then(() => {});", Options: []any{"multi"}},
+		// Chained invocation on the matcher's return value must not hide the matcher's own hint argument.
+		{Code: "expect(value).toMatchSnapshot('hint')();", Options: []any{"always"}},
 	}, []rule_tester.InvalidTestCase{
 		// The upstream parser treats this static-looking call as an expect matcher.
 		{Code: "expect.toMatchSnapshot();", Options: []any{"always"}, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "missingHint", Line: 1, Column: 8, EndLine: 1, EndColumn: 23}}},
@@ -195,6 +197,10 @@ func TestPreferSnapshotHintExtras(t *testing.T) {
 		// Locks in upstream: not is still checked
 		{Code: "expect(value).not.toMatchSnapshot();", Options: []any{"always"}, Errors: []rule_tester.InvalidTestCaseError{
 			{MessageId: "missingHint", Message: "You should provide a hint for this snapshot", Line: 1, Column: 19, EndLine: 1, EndColumn: 34},
+		}},
+		// Chained invocation after a snapshot without a hint reports the matcher once.
+		{Code: "expect(value).toMatchSnapshot()();", Options: []any{"always"}, Errors: []rule_tester.InvalidTestCaseError{
+			{MessageId: "missingHint", Message: "You should provide a hint for this snapshot", Line: 1, Column: 15, EndLine: 1, EndColumn: 30},
 		}},
 	})
 }

@@ -2,7 +2,6 @@ package utils
 
 import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	internalUtils "github.com/web-infra-dev/rslint/internal/utils"
 	testFramework "github.com/web-infra-dev/rslint/internal/utils/test_framework"
 )
 
@@ -108,26 +107,8 @@ func classifyRstestAssertRoot(
 	analysis *RstestCallAnalysis,
 ) rstestExpectRootKind {
 	ctx := analysis.ctx
-	initializations := 0
-	for _, declaration := range symbol.Declarations() {
-		switch declaration.Kind {
-		case ast.KindVariableDeclaration, ast.KindBindingElement:
-			if internalUtils.IsVariableWriteReference(declaration.Name()) {
-				initializations++
-			}
-		case ast.KindParameter, ast.KindImportSpecifier, ast.KindImportClause, ast.KindNamespaceImport, ast.KindImportEqualsDeclaration, ast.KindFunctionDeclaration, ast.KindClassDeclaration:
-			initializations++
-		}
-		if initializations > 1 {
-			return rstestExpectRootNone
-		}
-	}
-	if ctx.Refs != nil {
-		for _, reference := range ctx.Refs.References(symbol) {
-			if internalUtils.IsWriteReference(reference) {
-				return rstestExpectRootNone
-			}
-		}
+	if analysis.symbolIsRebound(symbol) {
+		return rstestExpectRootNone
 	}
 	if name, _, ok := resolveImportMetaRstestBinding(symbol); ok {
 		if name == rstestAssertAPIName {

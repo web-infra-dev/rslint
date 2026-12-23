@@ -148,8 +148,8 @@ var ValidExpectInPromiseRule = shared.NewRule(shared.Config{
 					len(parsed.Head.AsCallExpression().Arguments.Nodes) == 0 {
 					return false
 				}
-				return ast.SkipParentheses(parsed.Head.AsCallExpression().Arguments.Nodes[0]) ==
-					ast.SkipParentheses(value)
+				return utils.SkipAssertionsAndParens(parsed.Head.AsCallExpression().Arguments.Nodes[0]) ==
+					utils.SkipAssertionsAndParens(value)
 			},
 		}
 	},

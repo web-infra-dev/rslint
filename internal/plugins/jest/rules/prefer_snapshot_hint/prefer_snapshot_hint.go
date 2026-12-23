@@ -4,6 +4,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/plugins/jest/utils"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	testFramework "github.com/web-infra-dev/rslint/internal/utils/test_framework"
 	shared "github.com/web-infra-dev/rslint/internal/utils/test_framework/rules/prefer_snapshot_hint"
 )
 
@@ -23,7 +24,7 @@ var PreferSnapshotHintRule = shared.NewRule(shared.Config{
 					(parsed.Matcher != "toMatchSnapshot" && parsed.Matcher != "toThrowErrorMatchingSnapshot") {
 					return nil
 				}
-				matcherCall := parsed.MatcherEntry.Call
+				matcherCall := testFramework.InvokedAccessorCall(parsed.MatcherEntry)
 				if matcherCall == nil || matcherCall != node {
 					return nil
 				}

@@ -58,6 +58,19 @@ func TestPreferEqualityMatcherRule(t *testing.T) {
 				},
 			},
 			{
+				Code: `expect(a === b).toBe(true)(false);`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "useEqualityMatcher",
+						Line:      1,
+						Column:    17,
+						Suggestions: expectSuggestions(func(equalityMatcher string) string {
+							return `expect(a).` + equalityMatcher + `(b)(false);`
+						}),
+					},
+				},
+			},
+			{
 				Code: `expect((a === b)).toBe(true);`,
 				Errors: []rule_tester.InvalidTestCaseError{
 					{

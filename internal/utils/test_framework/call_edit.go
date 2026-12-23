@@ -26,12 +26,13 @@ func FollowTypeAssertionChain(node *ast.Node) *ast.Node {
 }
 
 // InvokedAccessorCall returns the call expression that directly invokes
-// entry's accessor, or nil when the accessor is not called.
+// entry's member accessor through optional parentheses, or nil when the
+// accessor is not directly called.
 //
-// MemberEntry.Call is not sufficient for nested calls: GetMemberEntries marks
-// the last entry of a callee chain as invoked, so an outer call can overwrite
-// the matcher entry's Call field. Walking from the accessor always finds the
-// argument list owned by that matcher.
+// Unlike MemberEntry.Call (which can also hold a call on a root identifier, a
+// call through erased TypeScript assertions, or a call applied to a tagged
+// template), walking strictly from the member accessor through parentheses
+// matches only direct invocations of that accessor's own argument list.
 func InvokedAccessorCall(entry *MemberEntry) *ast.Node {
 	_, accessor := AccessorReceiverAndParent(entry)
 	if accessor == nil {

@@ -20,6 +20,12 @@ func TestValidTitleRule(t *testing.T) {
 	valid := []rule_tester.ValidTestCase{
 		{Code: `describe("the correct way to properly handle all the things", () => {});`},
 		{Code: `test("that all is as it should be", () => {});`},
+		// Parenthesized title literals, templates, and string concatenations.
+		{Code: `test(("parenthesized string"), () => {});`},
+		{Code: "test((`parenthesized ${value}`), () => {});"},
+		{Code: `test(("a" + b), () => {});`},
+		{Code: `test(("a") + b, () => {});`},
+		{Code: `test(a + ("b"), () => {});`},
 		// Non-identifier and broken-chain receivers must not be treated as Jest tests (#2630).
 		{Code: `const re = /a/; const text = "a"; /a/.test(text); re.test(text);`},
 		{Code: `new RegExp("a").test(text);`},
@@ -612,6 +618,20 @@ func TestValidTitleRule(t *testing.T) {
 		{
 			Code:   `it(123, () => {});`,
 			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "titleMustBeString"}},
+		},
+		{
+			Code:   `it((123), () => {});`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "titleMustBeString"}},
+		},
+		{
+			Code:   `test((" accidental"), () => {});`,
+			Output: []string{`test(("accidental"), () => {});`},
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "accidentalSpace"}},
+		},
+		{
+			Code:   `test(("test duplicate"), () => {});`,
+			Output: []string{`test(("duplicate"), () => {});`},
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "duplicatePrefix"}},
 		},
 		{
 			Code:   `it.concurrent(123, () => {});`,

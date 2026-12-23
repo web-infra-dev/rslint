@@ -4,6 +4,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/plugins/rstest/utils"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	testFramework "github.com/web-infra-dev/rslint/internal/utils/test_framework"
 	shared "github.com/web-infra-dev/rslint/internal/utils/test_framework/rules/prefer_snapshot_hint"
 )
 
@@ -26,13 +27,14 @@ var PreferSnapshotHintRule = shared.NewRule(shared.Config{
 				}
 				var snapshots []shared.Snapshot
 				for _, matcher := range parsed.Matchers {
-					if matcher.Negated || matcher.Entry.Call == nil ||
+					matcherCall := testFramework.DirectMemberCall(&matcher.Entry)
+					if matcher.Negated || matcherCall == nil ||
 						(matcher.Name != "toMatchSnapshot" && matcher.Name != "matchSnapshot" && matcher.Name != "toThrowErrorMatchingSnapshot") {
 						continue
 					}
 					snapshots = append(snapshots, shared.Snapshot{
 						Matcher:    matcher.Entry.Node,
-						Args:       matcher.Entry.Call.Arguments(),
+						Args:       matcherCall.Arguments(),
 						Properties: matcher.Name != "toThrowErrorMatchingSnapshot",
 					})
 				}

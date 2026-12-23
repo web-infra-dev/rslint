@@ -468,6 +468,9 @@ func runsOnEveryHookCall(call *ast.Node, function *ast.Node) bool {
 // a nested statement or block, or on a path its statement does not always
 // evaluate.
 func declarationStatement(call *ast.Node, function *ast.Node) (statement *ast.Node, ok bool) {
+	if ast.IsOptionalChain(call) {
+		return nil, false
+	}
 	body := function.Body()
 	if body == nil {
 		return nil, false

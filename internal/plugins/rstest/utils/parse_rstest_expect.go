@@ -1144,26 +1144,8 @@ func classifyRstestExpectRoot(
 ) rstestExpectRoot {
 	callbacks := analysis.callbacksRef()
 	ctx := analysis.ctx
-	initializations := 0
-	for _, declaration := range symbol.Declarations() {
-		switch declaration.Kind {
-		case ast.KindVariableDeclaration, ast.KindBindingElement:
-			if internalUtils.IsVariableWriteReference(declaration.Name()) {
-				initializations++
-			}
-		case ast.KindParameter, ast.KindImportSpecifier, ast.KindImportClause, ast.KindNamespaceImport, ast.KindImportEqualsDeclaration, ast.KindFunctionDeclaration, ast.KindClassDeclaration:
-			initializations++
-		}
-		if initializations > 1 {
-			return rstestExpectRoot{Kind: rstestExpectRootNone}
-		}
-	}
-	if ctx.Refs != nil {
-		for _, reference := range ctx.Refs.References(symbol) {
-			if internalUtils.IsWriteReference(reference) {
-				return rstestExpectRoot{Kind: rstestExpectRootNone}
-			}
-		}
+	if analysis.symbolIsRebound(symbol) {
+		return rstestExpectRoot{Kind: rstestExpectRootNone}
 	}
 	if callbacks.ContextExpectNames[symbol] {
 		return rstestExpectRoot{Kind: rstestExpectRootDirect, FromTestContext: true}

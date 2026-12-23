@@ -70,8 +70,12 @@ func TestPreferExpectAssertionsExtras(t *testing.T) {
 	unusedHelper := "describe('A', () => { function setup() { beforeEach(() => expect.hasAssertions()); } });\ndescribe('B', () => { it('b', () => {}); });"
 	aliasedHelper := "function setup() { beforeEach(() => expect.hasAssertions()); }\nconst install = setup;\ndescribe('A', () => { install(); });\ndescribe('B', () => { it('b', () => {}); });"
 	optionalCallInHook := `beforeEach(() => maybe?.(expect.hasAssertions())); it('t', () => {});`
+	optionalDeclInHook := `beforeEach(() => { expect?.hasAssertions(); }); it('t', () => {});`
 	bindingDefaultInHook := `afterEach(() => { const { x = expect.hasAssertions() } = { x: 1 }; }); it('t', () => {});`
 	optionalCallFirst := `it('t', () => { maybe?.(expect.hasAssertions()); run(); });`
+	optionalDeclFirst := `it('t', () => { expect?.hasAssertions(); run(); });`
+	optionalCallTokenFirst := `it('t', () => { expect.hasAssertions?.(); run(); });`
+	optionalAssertionsFirst := `it('t', () => { expect?.assertions(1); run(); });`
 	whileLoop := `it('t', () => { while (next()) { expect(current()).toBe(1); } });`
 	methodCallback := `it('t', () => { register({ handle() { expect(1).toBe(1); } }); });`
 	leak := "it('a', () => { expect.assertions(1); expect(1).toBe(1); });\nit('b', async () => { await run(); });"
@@ -143,6 +147,7 @@ it("returns numbers that are greater than five", () => {
 			invalid(unusedHelper, nil, missing(unusedHelper, "it('b', () => {})", "it('b', () => {")),
 			invalid(aliasedHelper, nil, missing(aliasedHelper, "it('b', () => {})", "it('b', () => {")),
 			invalid(optionalCallInHook, nil, missing(optionalCallInHook, "it('t', () => {})", "it('t', () => {")),
+			invalid(optionalDeclInHook, nil, missing(optionalDeclInHook, "it('t', () => {})", "it('t', () => {")),
 			invalid(bindingDefaultInHook, nil, missing(bindingDefaultInHook, "it('t', () => {})", "it('t', () => {")),
 
 			// ---- First statement ----
@@ -154,6 +159,9 @@ it("returns numbers that are greater than five", () => {
 			// So does one on the right of a short-circuiting operator.
 			invalid(logicalFirst, nil, missing(logicalFirst, logicalFirst[:len(logicalFirst)-1], "() => {")),
 			invalid(optionalCallFirst, nil, missing(optionalCallFirst, optionalCallFirst[:len(optionalCallFirst)-1], "() => {")),
+			invalid(optionalDeclFirst, nil, missing(optionalDeclFirst, optionalDeclFirst[:len(optionalDeclFirst)-1], "() => {")),
+			invalid(optionalCallTokenFirst, nil, missing(optionalCallTokenFirst, optionalCallTokenFirst[:len(optionalCallTokenFirst)-1], "() => {")),
+			invalid(optionalAssertionsFirst, nil, missing(optionalAssertionsFirst, optionalAssertionsFirst[:len(optionalAssertionsFirst)-1], "() => {")),
 			invalid(directive, nil, rule_tester.InvalidTestCaseError{
 				MessageId: "haveExpectAssertions", Line: 1, Column: 1, EndLine: 1, EndColumn: 46,
 				Suggestions: []rule_tester.InvalidTestCaseSuggestion{

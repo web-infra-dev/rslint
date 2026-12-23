@@ -60,6 +60,9 @@ func TestRequireHookExtras(t *testing.T) {
 			{Code: `describe.only('suite', () => {
   beforeEach(() => setup());
 });`},
+			{Code: `describe('suite', { concurrent: true }, () => {
+  beforeEach(() => setup());
+});`},
 			// A callback passed by name is not descended into: the same
 			// function can be registered more than once and called elsewhere.
 			{Code: `function body() {
@@ -199,6 +202,35 @@ onTestFinished();`,
 				Code: `describe('suite', (function () {
   setup();
 })!);`,
+				Errors: []rule_tester.InvalidTestCaseError{useHookError(2, 3)},
+			},
+			// Rstest's `describe(name, options, fn)` overload puts the callback
+			// at argument index 2.
+			{
+				Code: `describe('suite', { concurrent: true }, () => {
+  setup();
+});`,
+				Errors: []rule_tester.InvalidTestCaseError{useHookError(2, 3)},
+			},
+			{
+				Code: `describe('suite', { timeout: 5000 }, (() => {
+  setup();
+}) as () => void);`,
+				Errors: []rule_tester.InvalidTestCaseError{useHookError(2, 3)},
+			},
+			{
+				Code: `describe('suite', () => {
+  setup();
+}, 5000);`,
+				Errors: []rule_tester.InvalidTestCaseError{useHookError(2, 3)},
+			},
+			// When args[1] is already a function, prefer it over a trailing function argument.
+			{
+				Code: `describe('suite', () => {
+  setup();
+}, () => {
+  ignored();
+});`,
 				Errors: []rule_tester.InvalidTestCaseError{useHookError(2, 3)},
 			},
 			// A skipped suite still executes its callback while the file is

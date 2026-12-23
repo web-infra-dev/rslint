@@ -65,6 +65,8 @@ func TestPreferComparisonMatcherExtras(t *testing.T) {
 		rule_tester.InvalidTestCase{Code: `((expect(a > b).not)).toBe(false);`, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "useToBeComparison"}}},
 		rule_tester.InvalidTestCase{Code: `expect(a > b)().toBe(true);`, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "useToBeComparison"}}},
 		rule_tester.InvalidTestCase{Code: "expect(a > b).toBe(true)`foo`();", Output: []string{"expect(a).toBeGreaterThan(b)`foo`();"}, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "useToBeComparison"}}},
+		rule_tester.InvalidTestCase{Code: `expect(a > b).toBe(true)(false);`, Output: []string{`expect(a).toBeGreaterThan(b)(false);`}, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "useToBeComparison", Message: "Prefer using `toBeGreaterThan` instead"}}},
+		rule_tester.InvalidTestCase{Code: `expect(a > b).toBe(false)(true);`, Output: []string{`expect(a).toBeLessThanOrEqual(b)(true);`}, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "useToBeComparison", Message: "Prefer using `toBeLessThanOrEqual` instead"}}},
 	)
 	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &prefer_comparison_matcher.PreferComparisonMatcherRule, valid, invalid)
 }

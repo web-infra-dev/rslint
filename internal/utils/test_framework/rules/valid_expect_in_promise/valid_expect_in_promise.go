@@ -80,13 +80,14 @@ type flowEvent struct {
 }
 
 type analyzer struct {
-	values    *staticeval.StaticStringEvaluator
-	ctx       rule.RuleContext
-	runtime   Runtime
-	functions map[*ast.Node]*functionSummary
-	groups    map[*ast.Node]*chainGroup
-	ordered   []*chainGroup
-	message   rule.RuleMessage
+	values            *staticeval.StaticStringEvaluator
+	ctx               rule.RuleContext
+	runtime           Runtime
+	functions         map[*ast.Node]*functionSummary
+	groups            map[*ast.Node]*chainGroup
+	ordered           []*chainGroup
+	resolvedFunctions map[*ast.Symbol]*ast.Node
+	message           rule.RuleMessage
 }
 
 func buildFloatingPromiseMessage(description string) rule.RuleMessage {
@@ -103,11 +104,12 @@ func NewRule(config Config) rule.Rule {
 		Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
 			runtime := config.Prepare(ctx)
 			analyzer := &analyzer{
-				ctx:       ctx,
-				runtime:   runtime,
-				functions: map[*ast.Node]*functionSummary{},
-				groups:    map[*ast.Node]*chainGroup{},
-				message:   buildFloatingPromiseMessage(config.MessageDescription),
+				ctx:               ctx,
+				runtime:           runtime,
+				functions:         map[*ast.Node]*functionSummary{},
+				groups:            map[*ast.Node]*chainGroup{},
+				resolvedFunctions: map[*ast.Symbol]*ast.Node{},
+				message:           buildFloatingPromiseMessage(config.MessageDescription),
 			}
 			callbacks := make([]*ast.Node, 0, len(runtime.TestCallbackFunctions))
 			for function, enabled := range runtime.TestCallbackFunctions {
@@ -225,14 +227,26 @@ func (a *analyzer) groupFor(
 	return group
 }
 
+func promiseChainCallForCallee(access *ast.Node) *ast.Node {
+	outer := internalUtils.OutermostTransparentExpression(access)
+	if outer == nil || outer.Parent == nil || outer.Parent.Kind != ast.KindCallExpression {
+		return nil
+	}
+	call := outer.Parent
+	if call.AsCallExpression().Expression != outer || !testFramework.IsPromiseChainCall(call) {
+		return nil
+	}
+	return call
+}
+
 func topMostPromiseChainCall(node *ast.Node) *ast.Node {
 	top := node
 	current := node
-	for current != nil && current.Parent != nil {
+	for current != nil {
+		current = internalUtils.OutermostTransparentExpression(current)
 		parent := current.Parent
-		if parent.Kind == ast.KindParenthesizedExpression {
-			current = parent
-			continue
+		if parent == nil {
+			break
 		}
 		if parent.Kind != ast.KindPropertyAccessExpression &&
 			parent.Kind != ast.KindElementAccessExpression {
@@ -244,25 +258,28 @@ func topMostPromiseChainCall(node *ast.Node) *ast.Node {
 		} else {
 			receiver = parent.AsElementAccessExpression().Expression
 		}
-		if receiver != current || parent.Parent == nil ||
-			parent.Parent.Kind != ast.KindCallExpression ||
-			parent.Parent.AsCallExpression().Expression != parent ||
-			!testFramework.IsPromiseChainCall(parent.Parent) {
+		if receiver != current {
 			break
 		}
-		top = parent.Parent
-		current = parent.Parent
+		call := promiseChainCallForCallee(parent)
+		if call == nil {
+			break
+		}
+		top = call
+		current = call
 	}
 	return top
 }
 
 func promiseReportNode(root, function *ast.Node) *ast.Node {
 	current := root
-	for current != nil && current.Parent != nil && current.Parent != function {
+	for current != nil {
+		current = internalUtils.OutermostTransparentExpression(current)
 		parent := current.Parent
+		if parent == nil || parent == function {
+			break
+		}
 		switch parent.Kind {
-		case ast.KindParenthesizedExpression:
-			current = parent
 		case ast.KindExpressionStatement, ast.KindVariableDeclaration:
 			return parent
 		case ast.KindCallExpression,
@@ -289,7 +306,7 @@ func promiseReportNode(root, function *ast.Node) *ast.Node {
 }
 
 func (a *analyzer) resolveFunction(node *ast.Node) *ast.Node {
-	node = ast.SkipParentheses(node)
+	node = internalUtils.SkipAssertionsAndParens(node)
 	if node == nil {
 		return nil
 	}
@@ -299,20 +316,38 @@ func (a *analyzer) resolveFunction(node *ast.Node) *ast.Node {
 	if node.Kind != ast.KindIdentifier {
 		return nil
 	}
+	if a.ctx.Refs != nil {
+		symbol := a.ctx.Refs.Resolve(node)
+		if symbol == nil {
+			return nil
+		}
+		if resolved, cached := a.resolvedFunctions[symbol]; cached {
+			return resolved
+		}
+		resolved := testFramework.LocalFunctionImplementation(
+			a.ctx.SourceFile,
+			a.ctx.Refs,
+			symbol,
+		)
+		a.resolvedFunctions[symbol] = resolved
+		return resolved
+	}
 	declaration := internalUtils.GetDeclaration(a.ctx.TypeChecker, node)
-	if declaration == nil {
+	if declaration == nil ||
+		(a.ctx.SourceFile != nil && ast.GetSourceFileOfNode(declaration) != a.ctx.SourceFile) {
 		return nil
 	}
 	switch declaration.Kind {
 	case ast.KindFunctionDeclaration:
-		return declaration
-	case ast.KindVariableDeclaration:
-		initializer := declaration.AsVariableDeclaration().Initializer
-		if initializer == nil {
+		if declaration.Body() == nil {
 			return nil
 		}
-		initializer = ast.SkipParentheses(initializer)
-		if ast.IsFunctionExpressionOrArrowFunction(initializer) {
+		return declaration
+	case ast.KindVariableDeclaration:
+		initializer := internalUtils.SkipAssertionsAndParens(
+			declaration.AsVariableDeclaration().Initializer,
+		)
+		if initializer != nil && ast.IsFunctionExpressionOrArrowFunction(initializer) {
 			return initializer
 		}
 	}
@@ -447,15 +482,15 @@ func (a *analyzer) bindingFor(group *chainGroup) *chainBinding {
 	}
 	current := group.root
 	aggregate := false
-	for current != nil && current.Parent != nil {
+	for current != nil {
+		current = internalUtils.OutermostTransparentExpression(current)
 		parent := current.Parent
-		if parent.Kind == ast.KindParenthesizedExpression {
-			current = parent
-			continue
+		if parent == nil {
+			break
 		}
 		if parent.Kind == ast.KindVariableDeclaration {
 			declaration := parent.AsVariableDeclaration()
-			if ast.SkipParentheses(declaration.Initializer) != ast.SkipParentheses(current) {
+			if declaration.Initializer != current {
 				return nil
 			}
 			name := ast.SkipParentheses(declaration.Name())
@@ -478,7 +513,7 @@ func (a *analyzer) bindingFor(group *chainGroup) *chainBinding {
 			preserving := operator == ast.KindBarBarEqualsToken ||
 				operator == ast.KindQuestionQuestionEqualsToken
 			if (operator != ast.KindEqualsToken && !logical) ||
-				ast.SkipParentheses(binary.Right) != ast.SkipParentheses(current) {
+				binary.Right != current {
 				return nil
 			}
 			target := ast.SkipParentheses(binary.Left)
@@ -500,8 +535,12 @@ func (a *analyzer) bindingFor(group *chainGroup) *chainBinding {
 			}
 		}
 		if parent.Kind == ast.KindArrayLiteralExpression {
-			// `const list = [chain]` stores the chain in list, but only an
-			// element-wise consumption of list reaches it.
+			// `const list = [chain]` stores the chain in list, so only an
+			// element-wise consumption of list reaches it. A nested array
+			// literal (`[[chain]]`) is not awaited by `Promise.all(list)`.
+			if aggregate {
+				return nil
+			}
 			aggregate = true
 			current = parent
 			continue
@@ -537,8 +576,38 @@ func promiseChainStartsWithSymbol(
 	if root == nil || symbol == nil {
 		return false
 	}
-	identifier := testFramework.ResolveFirstIdentifier(root.AsCallExpression().Expression)
-	return identifier != nil && a.symbolOf(identifier) == symbol
+	current := internalUtils.SkipAssertionsAndParens(root)
+	sawChainCall := false
+	for current != nil {
+		if current.Kind == ast.KindIdentifier {
+			return sawChainCall && a.symbolOf(current) == symbol
+		}
+		if current.Kind == ast.KindBinaryExpression &&
+			current.AsBinaryExpression().OperatorToken.Kind == ast.KindCommaToken {
+			current = internalUtils.SkipAssertionsAndParens(current.AsBinaryExpression().Right)
+			continue
+		}
+		if current.Kind != ast.KindCallExpression ||
+			!testFramework.IsPromiseChainMethodCall(current) {
+			return false
+		}
+		callee := internalUtils.SkipAssertionsAndParens(current.AsCallExpression().Expression)
+		if callee == nil {
+			return false
+		}
+		var receiver *ast.Node
+		switch callee.Kind {
+		case ast.KindPropertyAccessExpression:
+			receiver = callee.AsPropertyAccessExpression().Expression
+		case ast.KindElementAccessExpression:
+			receiver = callee.AsElementAccessExpression().Expression
+		default:
+			return false
+		}
+		sawChainCall = true
+		current = internalUtils.SkipAssertionsAndParens(receiver)
+	}
+	return false
 }
 
 func (a *analyzer) symbolOf(node *ast.Node) *ast.Symbol {
@@ -560,16 +629,14 @@ func (a *analyzer) symbolOf(node *ast.Node) *ast.Symbol {
 }
 
 func (a *analyzer) isDirectlyConsumed(root, function *ast.Node) bool {
-	if function != nil && function.Kind == ast.KindArrowFunction &&
-		ast.SkipParentheses(function.AsArrowFunction().Body) == ast.SkipParentheses(root) {
-		return true
-	}
 	current := root
-	for current != nil && current.Parent != nil && current.Parent != function {
+	for current != nil {
+		current = internalUtils.OutermostTransparentExpression(current)
 		parent := current.Parent
+		if parent == nil || parent == function {
+			break
+		}
 		switch parent.Kind {
-		case ast.KindParenthesizedExpression:
-			current = parent
 		case ast.KindAwaitExpression:
 			return testFramework.AbruptCompletionPropagatesFailure(parent, function)
 		case ast.KindReturnStatement:
@@ -583,7 +650,7 @@ func (a *analyzer) isDirectlyConsumed(root, function *ast.Node) bool {
 			}
 			return false
 		case ast.KindCallExpression:
-			if a.isAsyncAssertionSink(parent, root) ||
+			if a.isAsyncAssertionSink(parent, current) ||
 				safePromiseWrapperForExpression(parent, current, function) {
 				return true
 			}
@@ -604,11 +671,8 @@ func (a *analyzer) isDirectlyConsumed(root, function *ast.Node) bool {
 			return false
 		}
 	}
-	if function != nil && function.Kind == ast.KindArrowFunction &&
-		ast.SkipParentheses(function.AsArrowFunction().Body) == ast.SkipParentheses(current) {
-		return true
-	}
-	return false
+	return function != nil && function.Kind == ast.KindArrowFunction &&
+		function.AsArrowFunction().Body == current
 }
 
 // isSafeIdentifierUse reports whether this use of an identifier consumes the
@@ -625,18 +689,28 @@ func (a *analyzer) isSafeIdentifierUse(identifier, function *ast.Node) (bool, bo
 	// and the consumption, so the consumption reaches one element of what the
 	// identifier holds rather than the value itself.
 	viaElement := false
-	for current.Parent != nil {
+	for current != nil {
+		current = internalUtils.OutermostTransparentExpression(current)
 		parent := current.Parent
+		if parent == nil {
+			break
+		}
 		switch parent.Kind {
-		case ast.KindParenthesizedExpression:
-			current = parent
 		case ast.KindAwaitExpression:
 			return testFramework.AbruptCompletionPropagatesFailure(parent, function), viaElement
 		case ast.KindReturnStatement:
 			return testFramework.AbruptCompletionPropagatesFailure(parent, function), viaElement
+		case ast.KindArrowFunction:
+			return parent == function && parent.AsArrowFunction().Body == current, viaElement
 		case ast.KindForOfStatement:
+			if viaElement {
+				return false, false
+			}
 			return forAwaitConsumesExpression(current, function), true
 		case ast.KindArrayLiteralExpression:
+			if viaElement {
+				return false, false
+			}
 			if safePromiseAggregatorForExpression(parent, current, function) ||
 				forAwaitConsumesExpression(parent, function) {
 				return true, false
@@ -645,6 +719,9 @@ func (a *analyzer) isSafeIdentifierUse(identifier, function *ast.Node) (bool, bo
 		case ast.KindSpreadElement:
 			// `[...list]` spreads every element into the literal, so a literal
 			// that is consumed element-wise consumes what list holds.
+			if viaElement {
+				return false, false
+			}
 			array := parent.Parent
 			if array == nil || array.Kind != ast.KindArrayLiteralExpression {
 				return false, false
@@ -655,7 +732,10 @@ func (a *analyzer) isSafeIdentifierUse(identifier, function *ast.Node) (bool, bo
 			}
 			return false, false
 		case ast.KindCallExpression:
-			if a.isAsyncAssertionSink(parent, identifier) ||
+			if viaElement {
+				return false, false
+			}
+			if a.isAsyncAssertionSink(parent, current) ||
 				safePromiseWrapperForExpression(parent, current, function) {
 				return true, false
 			}
@@ -677,12 +757,10 @@ func (a *analyzer) isSafeIdentifierUse(identifier, function *ast.Node) (bool, bo
 			current = parent
 		case ast.KindElementAccessExpression:
 			// A computed key cannot supply the returned promise.
-			if parent.AsElementAccessExpression().Expression != current {
+			if parent.AsElementAccessExpression().Expression != current || viaElement {
 				return false, false
 			}
 			viaElement = true
-			current = parent
-		case ast.KindPropertyAccessExpression:
 			current = parent
 		default:
 			return false, false
@@ -697,28 +775,19 @@ func (a *analyzer) isSafeIdentifierUse(identifier, function *ast.Node) (bool, bo
 // and neither does the longhand `p = p || chain`. `p &&= chain` and
 // `p = p && chain` always do, and are not included.
 func (a *analyzer) writePreservesPreviousValue(node *ast.Node) bool {
-	current := node
-	for current != nil && current.Parent != nil {
-		parent := current.Parent
-		if parent.Kind == ast.KindParenthesizedExpression {
-			current = parent
-			continue
-		}
-		if !ast.IsAssignmentExpression(parent, false) {
-			return false
-		}
-		binary := parent.AsBinaryExpression()
-		if binary == nil ||
-			ast.SkipParentheses(binary.Left) != ast.SkipParentheses(current) {
-			return false
-		}
-		switch binary.OperatorToken.Kind {
-		case ast.KindBarBarEqualsToken, ast.KindQuestionQuestionEqualsToken:
-			return true
-		case ast.KindEqualsToken:
-			return a.assignmentPreservesSymbol(binary.Right, a.symbolOf(node))
-		}
+	current := internalUtils.OutermostTransparentExpression(node)
+	if current == nil || current.Parent == nil || !ast.IsAssignmentExpression(current.Parent, false) {
 		return false
+	}
+	binary := current.Parent.AsBinaryExpression()
+	if binary == nil || binary.Left != current {
+		return false
+	}
+	switch binary.OperatorToken.Kind {
+	case ast.KindBarBarEqualsToken, ast.KindQuestionQuestionEqualsToken:
+		return true
+	case ast.KindEqualsToken:
+		return a.assignmentPreservesSymbol(binary.Right, a.symbolOf(node))
 	}
 	return false
 }
@@ -728,7 +797,7 @@ func (a *analyzer) writePreservesPreviousValue(node *ast.Node) bool {
 // p holds, because a promise is truthy, so the write must not kill an earlier
 // candidate for p.
 func (a *analyzer) assignmentPreservesSymbol(value *ast.Node, symbol *ast.Symbol) bool {
-	value = ast.SkipParentheses(value)
+	value = internalUtils.SkipAssertionsAndParens(value)
 	if value == nil || symbol == nil {
 		return false
 	}
@@ -765,22 +834,14 @@ func (a *analyzer) assignmentPreservesSymbol(value *ast.Node, symbol *ast.Symbol
 // `for await` loop, which awaits every element and lets a rejection leave the
 // loop the way an await does.
 func forAwaitConsumesExpression(node, function *ast.Node) bool {
-	current := node
-	for current != nil && current.Parent != nil {
-		parent := current.Parent
-		if parent.Kind == ast.KindParenthesizedExpression {
-			current = parent
-			continue
-		}
-		if parent.Kind != ast.KindForOfStatement {
-			return false
-		}
-		statement := parent.AsForInOrOfStatement()
-		return statement != nil && statement.AwaitModifier != nil &&
-			statement.Expression == current &&
-			testFramework.AbruptCompletionPropagatesFailure(parent, function)
+	current := internalUtils.OutermostTransparentExpression(node)
+	if current == nil || current.Parent == nil || current.Parent.Kind != ast.KindForOfStatement {
+		return false
 	}
-	return false
+	statement := current.Parent.AsForInOrOfStatement()
+	return statement != nil && statement.AwaitModifier != nil &&
+		statement.Expression == current &&
+		testFramework.AbruptCompletionPropagatesFailure(current.Parent, function)
 }
 
 func promiseValueFlowsThroughBinary(parent, current *ast.Node) bool {
@@ -813,7 +874,7 @@ func safePromiseWrapperForExpression(callNode, value, function *ast.Node) bool {
 	}
 	call := callNode.AsCallExpression()
 	if call.Arguments == nil || len(call.Arguments.Nodes) != 1 ||
-		ast.SkipParentheses(call.Arguments.Nodes[0]) != ast.SkipParentheses(value) ||
+		internalUtils.SkipAssertionsAndParens(call.Arguments.Nodes[0]) != internalUtils.SkipAssertionsAndParens(value) ||
 		testFramework.CalleeChainName(call.Expression) != "Promise.resolve" {
 		return false
 	}
@@ -821,14 +882,17 @@ func safePromiseWrapperForExpression(callNode, value, function *ast.Node) bool {
 }
 
 func safePromiseAggregatorForExpression(arrayNode, value, function *ast.Node) bool {
-	if arrayNode == nil || arrayNode.Kind != ast.KindArrayLiteralExpression ||
-		arrayNode.Parent == nil || arrayNode.Parent.Kind != ast.KindCallExpression {
+	if arrayNode == nil || arrayNode.Kind != ast.KindArrayLiteralExpression {
 		return false
 	}
-	callNode := arrayNode.Parent
+	outerArray := internalUtils.OutermostTransparentExpression(arrayNode)
+	if outerArray == nil || outerArray.Parent == nil || outerArray.Parent.Kind != ast.KindCallExpression {
+		return false
+	}
+	callNode := outerArray.Parent
 	call := callNode.AsCallExpression()
 	if call.Arguments == nil || len(call.Arguments.Nodes) != 1 ||
-		ast.SkipParentheses(call.Arguments.Nodes[0]) != ast.SkipParentheses(arrayNode) {
+		internalUtils.SkipAssertionsAndParens(call.Arguments.Nodes[0]) != internalUtils.SkipAssertionsAndParens(arrayNode) {
 		return false
 	}
 	name := testFramework.CalleeChainName(call.Expression)
@@ -848,7 +912,7 @@ func safePromiseAggregatorForValue(callNode, value, function *ast.Node) bool {
 	}
 	call := callNode.AsCallExpression()
 	if call.Arguments == nil || len(call.Arguments.Nodes) != 1 ||
-		ast.SkipParentheses(call.Arguments.Nodes[0]) != ast.SkipParentheses(value) ||
+		internalUtils.SkipAssertionsAndParens(call.Arguments.Nodes[0]) != internalUtils.SkipAssertionsAndParens(value) ||
 		testFramework.CalleeChainName(call.Expression) != "Promise.all" {
 		return false
 	}
@@ -856,21 +920,17 @@ func safePromiseAggregatorForValue(callNode, value, function *ast.Node) bool {
 }
 
 func expressionIsAwaitedOrReturned(node, function *ast.Node) bool {
-	current := node
-	for current != nil && current.Parent != nil {
-		parent := current.Parent
-		if parent.Kind == ast.KindParenthesizedExpression {
-			current = parent
-			continue
-		}
-		return (parent.Kind == ast.KindAwaitExpression &&
-			testFramework.AbruptCompletionPropagatesFailure(parent, function)) ||
-			(parent.Kind == ast.KindReturnStatement &&
-				testFramework.AbruptCompletionPropagatesFailure(parent, function)) ||
-			(parent.Kind == ast.KindArrowFunction &&
-				parent.AsArrowFunction().Body == current)
+	current := internalUtils.OutermostTransparentExpression(node)
+	if current == nil || current.Parent == nil {
+		return false
 	}
-	return false
+	parent := current.Parent
+	return (parent.Kind == ast.KindAwaitExpression &&
+		testFramework.AbruptCompletionPropagatesFailure(parent, function)) ||
+		(parent.Kind == ast.KindReturnStatement &&
+			testFramework.AbruptCompletionPropagatesFailure(parent, function)) ||
+		(parent.Kind == ast.KindArrowFunction &&
+			parent.AsArrowFunction().Body == current)
 }
 
 func (a *analyzer) isAsyncAssertionSink(callNode, value *ast.Node) bool {

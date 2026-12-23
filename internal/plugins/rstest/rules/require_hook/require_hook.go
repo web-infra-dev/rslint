@@ -135,7 +135,8 @@ func isRstestFnCall(
 }
 
 var RequireHookRule = shared.NewRule(shared.Config{
-	Name: "rstest/require-hook",
+	Name:                       "rstest/require-hook",
+	AllowOptionsBeforeCallback: true,
 	Prepare: func(ctx rule.RuleContext) shared.Runtime {
 		analysis := rstestUtils.GetRstestCallAnalysis(ctx)
 		return shared.Runtime{
