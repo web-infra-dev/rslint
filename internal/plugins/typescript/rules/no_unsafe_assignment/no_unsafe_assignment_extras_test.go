@@ -859,3 +859,48 @@ export function badDefault(input: { item: { id: string } }) {
 
 	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &NoUnsafeAssignmentRule, validCases, invalidCases)
 }
+
+func TestNoUnsafeAssignmentPatternContexts(t *testing.T) {
+	valid := []rule_tester.ValidTestCase{
+		// for-of / for-in destructuring targets must not fire expression-only literal listeners.
+		{Code: `declare let rest: any[]; for ([...rest] of [[1, 2]]) {}`},
+		{Code: `declare let a: any; for ({ a } of [{ a: 1 }]) {}`},
+		{Code: `declare let a: any; for ({ a } in { a: 1 }) {}`},
+		{Code: `declare let a: any; for (({ a }) of [{ a: 1 }]) {}`},
+		{Code: `declare let a: any; for (({ a }!) of [{ a: 1 }]) {}`},
+		{Code: `declare let a: any; for ([{ a } = { a: 1 }] of [[{ a: 1 }]]) {}`},
+		// Wrapped assignment targets remain in pattern context.
+		{Code: `declare let a: any; ([({ a })] = [{ a: 1 }]);`},
+		{Code: `declare let a: any; ([({ a })!] = [{ a: 1 }]);`},
+		{Code: `declare let a: any; ([({ a } as { a: number })] = [{ a: 1 }]);`},
+	}
+	invalid := []rule_tester.InvalidTestCase{
+		// Shorthand default initializers and nested default expressions stay ordinary expressions.
+		{
+			Code: `declare const anyVal: any; let a: number; ({ a = anyVal } = { a: 1 });`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "anyAssignment", Line: 1, Column: 46, EndColumn: 56},
+			},
+		},
+		{
+			Code: `declare const anyVal: any; let a: { b: number }; ({ a = { b: anyVal } } = { a: { b: 1 } });`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "anyAssignment", Line: 1, Column: 59, EndColumn: 68},
+			},
+		},
+		{
+			Code: `declare const anyVal: any; declare let a: any; for ({ a = { b: anyVal } } of [{ a: { b: 1 } }]) {}`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "anyAssignment", Line: 1, Column: 61, EndColumn: 70},
+			},
+		},
+		{
+			Code: `declare const anyArr: any[]; declare let rest: any[]; [[...rest] = [...anyArr]] = [[1]];`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unsafeArrayPattern", Line: 1, Column: 56, EndColumn: 65},
+				{MessageId: "unsafeArraySpread", Line: 1, Column: 69, EndColumn: 78},
+			},
+		},
+	}
+	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &NoUnsafeAssignmentRule, valid, invalid)
+}

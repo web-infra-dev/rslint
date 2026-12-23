@@ -199,54 +199,6 @@ func (s *noUselessRenameState) checkAssignmentProperty(node *ast.Node) {
 	s.report(node, keyName, "Destructuring assignment", keepNode, false)
 }
 
-// checkWrappedAssignmentPattern continues the linter's allow-pattern walk
-// through syntax wrappers whose children are otherwise visited as ordinary
-// expressions. It is registered on the allow-pattern listener keys, so normal
-// parenthesized and non-null expressions do not enter this path.
-func (s *noUselessRenameState) checkWrappedAssignmentPattern(node *ast.Node) {
-	for node != nil && (node.Kind == ast.KindParenthesizedExpression || node.Kind == ast.KindNonNullExpression) {
-		node = node.Expression()
-	}
-	s.walkAssignmentPattern(node)
-}
-
-// checkIterationStatement covers assignment patterns used as for-in/of
-// initializers. The linter's dedicated allow-pattern traversal is initiated by
-// `=` assignments; iteration targets need this narrow rule-level entry point.
-func (s *noUselessRenameState) checkIterationStatement(node *ast.Node) {
-	s.walkAssignmentPattern(node.Initializer())
-}
-
-func (s *noUselessRenameState) walkAssignmentPattern(node *ast.Node) {
-	if node == nil {
-		return
-	}
-	switch node.Kind {
-	case ast.KindParenthesizedExpression, ast.KindNonNullExpression:
-		s.walkAssignmentPattern(node.Expression())
-	case ast.KindArrayLiteralExpression:
-		for _, element := range node.AsArrayLiteralExpression().Elements.Nodes {
-			s.walkAssignmentPattern(element)
-		}
-	case ast.KindObjectLiteralExpression:
-		for _, property := range node.AsObjectLiteralExpression().Properties.Nodes {
-			s.walkAssignmentPattern(property)
-		}
-	case ast.KindSpreadElement, ast.KindSpreadAssignment:
-		s.walkAssignmentPattern(node.Expression())
-	case ast.KindPropertyAssignment:
-		s.checkAssignmentProperty(node)
-		initializer := node.AsPropertyAssignment().Initializer
-		if initializer != nil && initializer.Kind == ast.KindBinaryExpression {
-			binary := initializer.AsBinaryExpression()
-			if binary.OperatorToken != nil && binary.OperatorToken.Kind == ast.KindEqualsToken {
-				return
-			}
-		}
-		s.walkAssignmentPattern(initializer)
-	}
-}
-
 var NoUselessRenameRule = rule.Rule{
 	Name:   "no-useless-rename",
 	Schema: rule.NewSchema(schemaJSON),
@@ -260,7 +212,7 @@ var NoUselessRenameRule = rule.Rule{
 			ctx:        ctx,
 			sourceText: ctx.SourceFile.Text(),
 		}
-		listeners := make(rule.RuleListeners, 8)
+		listeners := make(rule.RuleListeners, 4)
 		if !opts.ignoreImport {
 			listeners[ast.KindImportSpecifier] = state.checkImport
 		}
@@ -270,12 +222,6 @@ var NoUselessRenameRule = rule.Rule{
 		if !opts.ignoreDestructuring {
 			listeners[ast.KindBindingElement] = state.checkBindingElement
 			listeners[rule.ListenerOnAllowPattern(ast.KindPropertyAssignment)] = state.checkAssignmentProperty
-			checkWrappedPattern := state.checkWrappedAssignmentPattern
-			listeners[rule.ListenerOnAllowPattern(ast.KindParenthesizedExpression)] = checkWrappedPattern
-			listeners[rule.ListenerOnAllowPattern(ast.KindNonNullExpression)] = checkWrappedPattern
-			checkIteration := state.checkIterationStatement
-			listeners[ast.KindForInStatement] = checkIteration
-			listeners[ast.KindForOfStatement] = checkIteration
 		}
 		return listeners
 	},

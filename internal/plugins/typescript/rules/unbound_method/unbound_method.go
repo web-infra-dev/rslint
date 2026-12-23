@@ -237,22 +237,30 @@ func CreateListeners(ctx rule.RuleContext, options []any, exempt func(*ast.Node)
 	opts := parseOptions(options)
 
 	isNativelyBound := func(object *ast.Node, property *ast.Node) bool {
+		if object == nil || property == nil {
+			return false
+		}
+
 		// We can't rely entirely on the type-level checks made at the end of this
 		// function, because sometimes type declarations don't come from the
 		// default library, but come from, for example, "@types/node". And we can't
 		// tell if a method is unbound just by looking at its signature declared in
 		// the interface.
 		//
+		// Unwrap parentheses and JS JSDoc cast wrappers only for this syntactic
+		// global lookup so `object` retains its cast type for the fallback below.
+		//
 		// See related discussion https://github.com/typescript-eslint/typescript-eslint/pull/8952#discussion_r1576543310
-		if ast.IsIdentifier(object) && ast.IsIdentifier(property) {
-			objectSymbol := ctx.TypeChecker.GetSymbolAtLocation(object)
+		if runtimeObject := utils.ESTreeRuntimeExpression(object); runtimeObject != nil &&
+			ast.IsIdentifier(runtimeObject) && ast.IsIdentifier(property) {
+			objectSymbol := ctx.TypeChecker.GetSymbolAtLocation(runtimeObject)
 			if utils.IsHeritageQualifiedName(property.Parent) {
-				objectSymbol = heritageValueSymbol(ctx.TypeChecker, object)
+				objectSymbol = heritageValueSymbol(ctx.TypeChecker, runtimeObject)
 			}
 			notImported := objectSymbol != nil && isNotImported(objectSymbol, ctx.SourceFile)
 
 			if notImported {
-				if members, ok := nativelyBoundMembers[object.Text()]; ok {
+				if members, ok := nativelyBoundMembers[runtimeObject.Text()]; ok {
 					if _, ok := members[property.Text()]; ok {
 						return true
 					}
@@ -285,6 +293,9 @@ func CreateListeners(ctx rule.RuleContext, options []any, exempt func(*ast.Node)
 	}
 
 	checkBindingProperty := func(patternNode *ast.Node, initNode *ast.Node, propertyName *ast.Node, parentIsAssignmentPatternLike bool) {
+		// Unwrap parentheses and JS JSDoc cast wrappers so both the built-in
+		// check and property-type lookup observe the same ESTree expression.
+		initNode = utils.ESTreeRuntimeExpression(initNode)
 		if initNode != nil {
 			if !isNativelyBound(initNode, propertyName) {
 				reported := checkIfMethodAndReport(propertyName, checker.Checker_getPropertyOfType(ctx.TypeChecker, ctx.TypeChecker.GetTypeAtLocation(initNode), propertyName.Text()))

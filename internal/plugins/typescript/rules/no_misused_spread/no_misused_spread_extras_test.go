@@ -83,3 +83,79 @@ debugger;`},
 	}
 	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &NoMisusedSpreadRule, nil, invalid)
 }
+
+func TestNoMisusedSpreadPatternContexts(t *testing.T) {
+	valid := []rule_tester.ValidTestCase{
+		// for-of / for-in destructuring targets are assignment patterns, not spreads.
+		{Code: `declare let rest: string; for ([...rest] of [['a']]) {}`},
+		{Code: `declare let rest: Map<string, number>; for ({ ...rest } of [{ a: 1 }]) {}`},
+		{Code: `declare let rest: number[]; for ({ ...rest } in { a: 1 }) {}`},
+		{Code: `declare let rest: string; for (([...rest]) of [['a']]) {}`},
+		{Code: `declare let rest: Map<string, number>; for (({ ...rest }) of [{ a: 1 }]) {}`},
+		{Code: `declare let rest: string; async function f(xs: AsyncIterable<string[]>) { for await ([...rest] of xs) {} }`},
+		{Code: `for (const { ...rest } of [{ a: 1 }]) { void rest; }`},
+		// Default-value targets inside destructuring patterns stay in pattern context.
+		{Code: `declare let rest: string; [[...rest] = []] = [['a']];`},
+		{Code: `declare let rest: Map<string, number>; ({ a: { ...rest } = {} } = { a: {} });`},
+		// Parenthesized and TS assertion / non-null wrappers keep pattern context.
+		{Code: `declare let rest: string; (([...rest]) = ['a']);`},
+		{Code: `declare let rest: Map<string, number>; ({ ...rest }! = {});`},
+		{Code: `declare let rest: Map<string, number>; [({ ...rest } as Record<string, number>)] = [{}];`},
+	}
+	invalid := []rule_tester.InvalidTestCase{
+		// Default value RHS expressions remain ordinary expressions and must still report.
+		{
+			Code: `declare let rest: string; const str = 'hi'; [[...rest] = [...str]] = [[]];`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "noStringSpread", Line: 1, Column: 59, EndColumn: 65},
+			},
+		},
+		{
+			Code: `declare let rest: Map<string, number>; const map = new Map<string, number>(); ({ a: { ...rest } = { ...map } } = { a: {} });`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "noMapSpreadInObject",
+					Line:      1,
+					Column:    101,
+					EndColumn: 107,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{
+							MessageId: "replaceMapSpreadInObject",
+							Output:    `declare let rest: Map<string, number>; const map = new Map<string, number>(); ({ a: { ...rest } = (Object.fromEntries(map)) } = { a: {} });`,
+						},
+					},
+				},
+			},
+		},
+		{
+			Code: `declare let a: string[]; const str = 'hi'; ({ a = [...str] } = { a: [] });`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "noStringSpread", Line: 1, Column: 52, EndColumn: 58},
+			},
+		},
+		{
+			Code: `declare let a: Record<string, number>; const map = new Map<string, number>(); for ({ a = { ...map } } of [{}]) {}`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "noMapSpreadInObject",
+					Line:      1,
+					Column:    92,
+					EndColumn: 98,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{
+							MessageId: "replaceMapSpreadInObject",
+							Output:    `declare let a: Record<string, number>; const map = new Map<string, number>(); for ({ a = Object.fromEntries(map) } of [{}]) {}`,
+						},
+					},
+				},
+			},
+		},
+		{
+			Code: `const str = 'hi'; for (const ch of [...str]) { void ch; }`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "noStringSpread", Line: 1, Column: 37, EndColumn: 43},
+			},
+		},
+	}
+	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &NoMisusedSpreadRule, valid, invalid)
+}

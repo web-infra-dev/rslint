@@ -1,23 +1,36 @@
 package linter
 
 import (
+	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/bundled"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	"github.com/microsoft/TypeScript/tsc/shim/vfs/cachedvfs"
+	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func runPatternTraversalTest(t *testing.T, source string, listeners rule.RuleListeners) {
 	t.Helper()
+	runPatternTraversalTestForFile(t, "input.ts", "{}", source, listeners)
+}
 
-	program, paths := createTestProgramWithFiles(t, map[string]string{"input.ts": source})
+func runPatternTraversalTestForFile(t *testing.T, fileName, compilerOptions, source string, listeners rule.RuleListeners) {
+	t.Helper()
+
+	program, paths := createTestProgramWithFilesAndCompilerOptions(t, map[string]string{fileName: source}, compilerOptions)
 	programs := wrapTestPrograms(program)
 	lintPlan := mustPrepareLintPlan(t, PrepareLintPlanOptions{
 		Programs:         programs,
 		SingleThreaded:   true,
-		TargetsByProgram: [][]string{{paths["input.ts"]}},
+		TargetsByProgram: [][]string{{paths[fileName]}},
 		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 			return []rule.ConfiguredRule{{
 				Name:     "pattern-traversal",
@@ -241,5 +254,600 @@ for ({ [forInKey]: forInTarget } in source) {}
 		if ordinary[name] != 1 || patterns[name] != 0 {
 			t.Errorf("%s visits = (%d ordinary, %d pattern), want (1, 0)", name, ordinary[name], patterns[name])
 		}
+	}
+}
+
+func TestPatternTraversalForInAndForOfInitializers(t *testing.T) {
+	ordinary := make(map[string]int)
+	patterns := make(map[string]int)
+	arrayAllow, arrayNotAllow := 0, 0
+	objectAllow, objectNotAllow := 0, 0
+	varDeclListAllow := 0
+
+	runPatternTraversalTest(t, `
+for ([...arrTarget] of arrSource) {}
+for ({ ...objTarget } of objSource) {}
+for ([inTarget] in inSource) {}
+for ({ inKey } in inObj) {}
+for (({ parenTarget }) of parenSource) {}
+for ({ [forOfKey]: forOfTarget } of keyedSource) {}
+for ({ [forInKey]: forInTarget } in keyedObj) {}
+for (const { bindingProp } of bindingSource) {}
+for (let [bindingElem] of bindingSource2) {}
+for (var legacyVar = {} in legacySource) {}
+for (const item of [rhsExpr]) {}
+`, rule.RuleListeners{
+		ast.KindIdentifier: func(node *ast.Node) {
+			ordinary[node.AsIdentifier().Text]++
+		},
+		rule.ListenerOnAllowPattern(ast.KindIdentifier): func(node *ast.Node) {
+			patterns[node.AsIdentifier().Text]++
+		},
+		rule.ListenerOnAllowPattern(ast.KindArrayLiteralExpression): func(*ast.Node) {
+			arrayAllow++
+		},
+		rule.ListenerOnNotAllowPattern(ast.KindArrayLiteralExpression): func(*ast.Node) {
+			arrayNotAllow++
+		},
+		rule.ListenerOnAllowPattern(ast.KindObjectLiteralExpression): func(*ast.Node) {
+			objectAllow++
+		},
+		rule.ListenerOnNotAllowPattern(ast.KindObjectLiteralExpression): func(*ast.Node) {
+			objectNotAllow++
+		},
+		rule.ListenerOnAllowPattern(ast.KindVariableDeclarationList): func(*ast.Node) {
+			varDeclListAllow++
+		},
+	})
+
+	// 2 pattern arrays ([...arrTarget], [inTarget]) and 1 expression array ([rhsExpr]).
+	if arrayAllow != 2 || arrayNotAllow != 1 {
+		t.Errorf("array literal contexts = (%d allow, %d not-allow), want (2, 1)", arrayAllow, arrayNotAllow)
+	}
+	// 5 pattern objects ({...objTarget}, {inKey}, {parenTarget}, {[forOfKey]:...}, {[forInKey]:...})
+	// and 1 expression object (`var legacyVar = {}`).
+	if objectAllow != 5 || objectNotAllow != 1 {
+		t.Errorf("object literal contexts = (%d allow, %d not-allow), want (5, 1)", objectAllow, objectNotAllow)
+	}
+	if varDeclListAllow != 0 {
+		t.Errorf("VariableDeclarationList allow-pattern visits = %d, want 0", varDeclListAllow)
+	}
+
+	wantPatterns := map[string]int{
+		"arrTarget":   1,
+		"objTarget":   1,
+		"inTarget":    1,
+		"inKey":       1,
+		"parenTarget": 1,
+		"forOfTarget": 1,
+		"forInTarget": 1,
+	}
+	if !reflect.DeepEqual(patterns, wantPatterns) {
+		t.Errorf("pattern identifier visits = %#v, want %#v", patterns, wantPatterns)
+	}
+	for _, exprIdent := range []string{
+		"arrSource", "objSource", "inSource", "inObj", "parenSource",
+		"forOfKey", "keyedSource", "forInKey", "keyedObj",
+		"bindingProp", "bindingSource", "bindingElem", "bindingSource2",
+		"legacyVar", "legacySource", "item", "rhsExpr",
+	} {
+		if ordinary[exprIdent] != 1 || patterns[exprIdent] != 0 {
+			t.Errorf("%s visits = (%d ordinary, %d pattern), want (1, 0)", exprIdent, ordinary[exprIdent], patterns[exprIdent])
+		}
+	}
+}
+
+func TestPatternTraversalForAwaitEventOrder(t *testing.T) {
+	var events []string
+	record := func(label string) func(*ast.Node) {
+		return func(*ast.Node) {
+			events = append(events, label)
+		}
+	}
+	recordIdent := func(suffix string) func(*ast.Node) {
+		return func(node *ast.Node) {
+			if name := node.AsIdentifier().Text; name == "target" || name == "source" {
+				events = append(events, "ident:"+name+suffix)
+			}
+		}
+	}
+
+	runPatternTraversalTest(t, `async function f() { for await ([...target] of source) {} }`, rule.RuleListeners{
+		ast.KindAwaitKeyword:                                                             record("await:enter"),
+		rule.ListenerOnAllowPattern(ast.KindAwaitKeyword):                                record("await:pattern-enter"),
+		rule.ListenerOnExit(ast.KindAwaitKeyword):                                        record("await:exit"),
+		ast.KindArrayLiteralExpression:                                                   record("array:enter"),
+		rule.ListenerOnAllowPattern(ast.KindArrayLiteralExpression):                      record("array:pattern-enter"),
+		rule.ListenerOnNotAllowPattern(ast.KindArrayLiteralExpression):                   record("array:not-pattern-enter"),
+		rule.ListenerOnExit(rule.ListenerOnAllowPattern(ast.KindArrayLiteralExpression)): record("array:pattern-exit"),
+		rule.ListenerOnExit(ast.KindArrayLiteralExpression):                              record("array:exit"),
+		ast.KindSpreadElement:                                                            record("spread:enter"),
+		rule.ListenerOnAllowPattern(ast.KindSpreadElement):                               record("spread:pattern-enter"),
+		rule.ListenerOnExit(rule.ListenerOnAllowPattern(ast.KindSpreadElement)):          record("spread:pattern-exit"),
+		rule.ListenerOnExit(ast.KindSpreadElement):                                       record("spread:exit"),
+		ast.KindIdentifier:                                                               recordIdent(":enter"),
+		rule.ListenerOnAllowPattern(ast.KindIdentifier):                                  recordIdent(":pattern-enter"),
+		rule.ListenerOnExit(rule.ListenerOnAllowPattern(ast.KindIdentifier)):             recordIdent(":pattern-exit"),
+		rule.ListenerOnExit(ast.KindIdentifier):                                          recordIdent(":exit"),
+	})
+
+	want := []string{
+		"await:enter",
+		"await:exit",
+		"array:enter",
+		"array:pattern-enter",
+		"spread:enter",
+		"spread:pattern-enter",
+		"ident:target:enter",
+		"ident:target:pattern-enter",
+		"ident:target:pattern-exit",
+		"ident:target:exit",
+		"spread:pattern-exit",
+		"spread:exit",
+		"array:pattern-exit",
+		"array:exit",
+		"ident:source:enter",
+		"ident:source:exit",
+	}
+	if !reflect.DeepEqual(events, want) {
+		t.Fatalf("listener events = %#v, want %#v", events, want)
+	}
+}
+
+func TestPatternTraversalDefaultAssignmentExpressions(t *testing.T) {
+	t.Run("exact event order for destructuring default", func(t *testing.T) {
+		var events []string
+		record := func(label string) func(*ast.Node) {
+			return func(*ast.Node) {
+				events = append(events, label)
+			}
+		}
+		recordIdent := func(suffix string) func(*ast.Node) {
+			return func(node *ast.Node) {
+				events = append(events, "ident:"+node.AsIdentifier().Text+suffix)
+			}
+		}
+
+		runPatternTraversalTest(t, `[{ a } = { fallback: 1 }] = source;`, rule.RuleListeners{
+			ast.KindArrayLiteralExpression:                                                       record("array:enter"),
+			rule.ListenerOnAllowPattern(ast.KindArrayLiteralExpression):                          record("array:pattern-enter"),
+			rule.ListenerOnNotAllowPattern(ast.KindArrayLiteralExpression):                       record("array:not-pattern-enter"),
+			rule.ListenerOnExit(rule.ListenerOnAllowPattern(ast.KindArrayLiteralExpression)):     record("array:pattern-exit"),
+			rule.ListenerOnExit(ast.KindArrayLiteralExpression):                                  record("array:exit"),
+			ast.KindBinaryExpression:                                                             record("bin:enter"),
+			rule.ListenerOnAllowPattern(ast.KindBinaryExpression):                                record("bin:pattern-enter"),
+			rule.ListenerOnExit(rule.ListenerOnAllowPattern(ast.KindBinaryExpression)):           record("bin:pattern-exit"),
+			rule.ListenerOnExit(ast.KindBinaryExpression):                                        record("bin:exit"),
+			ast.KindObjectLiteralExpression:                                                      record("obj:enter"),
+			rule.ListenerOnAllowPattern(ast.KindObjectLiteralExpression):                         record("obj:pattern-enter"),
+			rule.ListenerOnNotAllowPattern(ast.KindObjectLiteralExpression):                      record("obj:not-pattern-enter"),
+			rule.ListenerOnExit(rule.ListenerOnAllowPattern(ast.KindObjectLiteralExpression)):    record("obj:pattern-exit"),
+			rule.ListenerOnExit(rule.ListenerOnNotAllowPattern(ast.KindObjectLiteralExpression)): record("obj:not-pattern-exit"),
+			rule.ListenerOnExit(ast.KindObjectLiteralExpression):                                 record("obj:exit"),
+			ast.KindEqualsToken: record("eq:enter"),
+			rule.ListenerOnAllowPattern(ast.KindEqualsToken):                     record("eq:pattern-enter"),
+			rule.ListenerOnExit(ast.KindEqualsToken):                             record("eq:exit"),
+			ast.KindIdentifier:                                                   recordIdent(":enter"),
+			rule.ListenerOnAllowPattern(ast.KindIdentifier):                      recordIdent(":pattern-enter"),
+			rule.ListenerOnExit(rule.ListenerOnAllowPattern(ast.KindIdentifier)): recordIdent(":pattern-exit"),
+			rule.ListenerOnExit(ast.KindIdentifier):                              recordIdent(":exit"),
+		})
+
+		want := []string{
+			"bin:enter",
+			"array:enter",
+			"array:pattern-enter",
+			"bin:enter",
+			"bin:pattern-enter",
+			"obj:enter",
+			"obj:pattern-enter",
+			"ident:a:enter",
+			"ident:a:pattern-enter",
+			"ident:a:pattern-exit",
+			"ident:a:exit",
+			"obj:pattern-exit",
+			"obj:exit",
+			"eq:enter",
+			"eq:exit",
+			"obj:enter",
+			"obj:not-pattern-enter",
+			"ident:fallback:enter",
+			"ident:fallback:exit",
+			"obj:not-pattern-exit",
+			"obj:exit",
+			"bin:pattern-exit",
+			"bin:exit",
+			"array:pattern-exit",
+			"array:exit",
+			"eq:enter",
+			"eq:exit",
+			"ident:source:enter",
+			"ident:source:exit",
+			"bin:exit",
+		}
+		if !reflect.DeepEqual(events, want) {
+			t.Fatalf("listener events = %#v, want %#v", events, want)
+		}
+	})
+
+	t.Run("nested defaults, loops, and compound assignments", func(t *testing.T) {
+		patterns := make(map[string]int)
+		objAllow, objNotAllow := 0, 0
+
+		runPatternTraversalTest(t, `
+({ outer: { inner } = { fallback: 1 } } = source1);
+for ([{ loopTarget } = { loopFallback: 1 }] of loopSource) {}
+[{ nestedA } = ({ nestedB } = nestedSource)] = source2;
+compoundTarget += 1;
+({ compoundObj } += { compoundRhs: 1 });
+`, rule.RuleListeners{
+			rule.ListenerOnAllowPattern(ast.KindIdentifier): func(node *ast.Node) {
+				patterns[node.AsIdentifier().Text]++
+			},
+			rule.ListenerOnAllowPattern(ast.KindObjectLiteralExpression): func(*ast.Node) {
+				objAllow++
+			},
+			rule.ListenerOnNotAllowPattern(ast.KindObjectLiteralExpression): func(*ast.Node) {
+				objNotAllow++
+			},
+		})
+
+		// Pattern objects: {outer:...}, {inner}, {loopTarget}, {nestedA}, {nestedB} => 5.
+		// Expression objects: {fallback:1}, {loopFallback:1}, {compoundObj}, {compoundRhs:1} => 4.
+		if objAllow != 5 || objNotAllow != 4 {
+			t.Errorf("object contexts = (%d allow, %d not-allow), want (5, 4)", objAllow, objNotAllow)
+		}
+		wantPatterns := map[string]int{
+			"inner":      1,
+			"loopTarget": 1,
+			"nestedA":    1,
+			"nestedB":    1,
+		}
+		if !reflect.DeepEqual(patterns, wantPatterns) {
+			t.Errorf("pattern identifier visits = %#v, want %#v", patterns, wantPatterns)
+		}
+	})
+}
+
+func TestPatternTraversalShorthandPropertyAssignment(t *testing.T) {
+	var events []string
+	record := func(label string) func(*ast.Node) {
+		return func(*ast.Node) {
+			events = append(events, label)
+		}
+	}
+	recordIdent := func(suffix string) func(*ast.Node) {
+		return func(node *ast.Node) {
+			events = append(events, "ident:"+node.AsIdentifier().Text+suffix)
+		}
+	}
+
+	runPatternTraversalTest(t, `({ a, b = { fallback: 1 } } = source);`, rule.RuleListeners{
+		ast.KindShorthandPropertyAssignment:                                                   record("short:enter"),
+		rule.ListenerOnAllowPattern(ast.KindShorthandPropertyAssignment):                      record("short:pattern-enter"),
+		rule.ListenerOnExit(rule.ListenerOnAllowPattern(ast.KindShorthandPropertyAssignment)): record("short:pattern-exit"),
+		rule.ListenerOnExit(ast.KindShorthandPropertyAssignment):                              record("short:exit"),
+		ast.KindEqualsToken: record("eq:enter"),
+		rule.ListenerOnAllowPattern(ast.KindEqualsToken):                                     record("eq:pattern-enter"),
+		rule.ListenerOnExit(ast.KindEqualsToken):                                             record("eq:exit"),
+		rule.ListenerOnAllowPattern(ast.KindObjectLiteralExpression):                         record("obj:pattern-enter"),
+		rule.ListenerOnNotAllowPattern(ast.KindObjectLiteralExpression):                      record("obj:not-pattern-enter"),
+		rule.ListenerOnExit(rule.ListenerOnAllowPattern(ast.KindObjectLiteralExpression)):    record("obj:pattern-exit"),
+		rule.ListenerOnExit(rule.ListenerOnNotAllowPattern(ast.KindObjectLiteralExpression)): record("obj:not-pattern-exit"),
+		ast.KindIdentifier: recordIdent(":enter"),
+		rule.ListenerOnAllowPattern(ast.KindIdentifier):                      recordIdent(":pattern-enter"),
+		rule.ListenerOnExit(rule.ListenerOnAllowPattern(ast.KindIdentifier)): recordIdent(":pattern-exit"),
+		rule.ListenerOnExit(ast.KindIdentifier):                              recordIdent(":exit"),
+	})
+
+	want := []string{
+		"obj:pattern-enter",
+		"short:enter",
+		"short:pattern-enter",
+		"ident:a:enter",
+		"ident:a:pattern-enter",
+		"ident:a:pattern-exit",
+		"ident:a:exit",
+		"short:pattern-exit",
+		"short:exit",
+		"short:enter",
+		"short:pattern-enter",
+		"ident:b:enter",
+		"ident:b:pattern-enter",
+		"ident:b:pattern-exit",
+		"ident:b:exit",
+		"eq:enter",
+		"eq:exit",
+		"obj:not-pattern-enter",
+		"ident:fallback:enter",
+		"ident:fallback:exit",
+		"obj:not-pattern-exit",
+		"short:pattern-exit",
+		"short:exit",
+		"obj:pattern-exit",
+		"eq:enter",
+		"eq:exit",
+		"ident:source:enter",
+		"ident:source:exit",
+	}
+	if !reflect.DeepEqual(events, want) {
+		t.Fatalf("listener events = %#v, want %#v", events, want)
+	}
+}
+
+func TestPatternTraversalPropertyRecoveryTokens(t *testing.T) {
+	var events []string
+	record := func(label string) func(*ast.Node) {
+		return func(*ast.Node) {
+			events = append(events, label)
+		}
+	}
+	recordIdent := func(suffix string) func(*ast.Node) {
+		return func(node *ast.Node) {
+			switch name := node.AsIdentifier().Text; name {
+			case "a", "key", "target":
+				events = append(events, "ident:"+name+suffix)
+			}
+		}
+	}
+
+	runPatternTraversalTest(t, `
+({ a! } = obj);
+for ({ a? } of [obj]) {}
+({ readonly a } = obj);
+({ readonly key!: target } = obj);
+`, rule.RuleListeners{
+		ast.KindExclamationToken:                              record("excl:enter"),
+		rule.ListenerOnAllowPattern(ast.KindExclamationToken): record("excl:pattern-enter"),
+		ast.KindQuestionToken:                                 record("quest:enter"),
+		rule.ListenerOnAllowPattern(ast.KindQuestionToken):    record("quest:pattern-enter"),
+		ast.KindReadonlyKeyword:                               record("readonly:enter"),
+		rule.ListenerOnAllowPattern(ast.KindReadonlyKeyword):  record("readonly:pattern-enter"),
+		ast.KindIdentifier:                                    recordIdent(":enter"),
+		rule.ListenerOnAllowPattern(ast.KindIdentifier):       recordIdent(":pattern-enter"),
+	})
+
+	want := []string{
+		"ident:a:enter",
+		"ident:a:pattern-enter",
+		"excl:enter",
+		"ident:a:enter",
+		"ident:a:pattern-enter",
+		"quest:enter",
+		"readonly:enter",
+		"ident:a:enter",
+		"ident:a:pattern-enter",
+		"readonly:enter",
+		"ident:key:enter",
+		"excl:enter",
+		"ident:target:enter",
+		"ident:target:pattern-enter",
+	}
+	if !reflect.DeepEqual(events, want) {
+		t.Fatalf("listener events = %#v, want %#v", events, want)
+	}
+}
+
+func TestPatternTraversalWrappedTargetsAndAssertions(t *testing.T) {
+	t.Run("type order and pattern propagation across wrappers", func(t *testing.T) {
+		var order []string
+		patterns := make(map[string]int)
+		objAllow, objNotAllow := 0, 0
+
+		runPatternTraversalTest(t, `
+(({ parenA }) = src1);
+({ nonNullA }! = src2);
+[{ asTarget } as AsType] = src3;
+[{ satTarget } satisfies SatType] = src4;
+[<AssertionType>{ taTarget }] = src5;
+({ k: (({ deepTarget } as DeepType)!) } = src6);
+`, rule.RuleListeners{
+			ast.KindIdentifier: func(node *ast.Node) {
+				switch text := node.AsIdentifier().Text; text {
+				case "asTarget", "AsType", "satTarget", "SatType", "AssertionType", "taTarget", "deepTarget", "DeepType":
+					order = append(order, text)
+				}
+			},
+			rule.ListenerOnAllowPattern(ast.KindIdentifier): func(node *ast.Node) {
+				patterns[node.AsIdentifier().Text]++
+			},
+			rule.ListenerOnAllowPattern(ast.KindObjectLiteralExpression): func(*ast.Node) {
+				objAllow++
+			},
+			rule.ListenerOnNotAllowPattern(ast.KindObjectLiteralExpression): func(*ast.Node) {
+				objNotAllow++
+			},
+		})
+
+		// AsExpression & SatisfiesExpression visit Expression before Type;
+		// TypeAssertionExpression visits Type before Expression.
+		wantOrder := []string{
+			"asTarget", "AsType",
+			"satTarget", "SatType",
+			"AssertionType", "taTarget",
+			"deepTarget", "DeepType",
+		}
+		if !reflect.DeepEqual(order, wantOrder) {
+			t.Errorf("identifier visit order = %#v, want %#v", order, wantOrder)
+		}
+		if objAllow != 7 || objNotAllow != 0 {
+			t.Errorf("object contexts = (%d allow, %d not-allow), want (7, 0)", objAllow, objNotAllow)
+		}
+		wantPatterns := map[string]int{
+			"parenA":     1,
+			"nonNullA":   1,
+			"asTarget":   1,
+			"satTarget":  1,
+			"taTarget":   1,
+			"deepTarget": 1,
+		}
+		if !reflect.DeepEqual(patterns, wantPatterns) {
+			t.Errorf("pattern identifier visits = %#v, want %#v", patterns, wantPatterns)
+		}
+	})
+
+	t.Run("assertion- and non-null-wrapped targets with defaults", func(t *testing.T) {
+		var order []string
+		patterns := make(map[string]int)
+		objAllow, objNotAllow := 0, 0
+
+		runPatternTraversalTest(t, `
+[({ a } as AsDefaultType) = { asFallback: 1 }] = src1;
+[({ b } satisfies SatDefaultType) = { satFallback: 1 }] = src2;
+[(<TaDefaultType>{ c }) = { taFallback: 1 }] = src3;
+[{ d }! = { nonNullFallback: 1 }] = src4;
+`, rule.RuleListeners{
+			ast.KindIdentifier: func(node *ast.Node) {
+				switch text := node.AsIdentifier().Text; text {
+				case "a", "AsDefaultType", "b", "SatDefaultType", "TaDefaultType", "c", "d":
+					order = append(order, text)
+				}
+			},
+			rule.ListenerOnAllowPattern(ast.KindIdentifier): func(node *ast.Node) {
+				patterns[node.AsIdentifier().Text]++
+			},
+			rule.ListenerOnAllowPattern(ast.KindObjectLiteralExpression): func(*ast.Node) {
+				objAllow++
+			},
+			rule.ListenerOnNotAllowPattern(ast.KindObjectLiteralExpression): func(*ast.Node) {
+				objNotAllow++
+			},
+		})
+
+		wantOrder := []string{"a", "AsDefaultType", "b", "SatDefaultType", "TaDefaultType", "c", "d"}
+		if !reflect.DeepEqual(order, wantOrder) {
+			t.Errorf("identifier visit order = %#v, want %#v", order, wantOrder)
+		}
+		if objAllow != 4 || objNotAllow != 4 {
+			t.Errorf("object contexts = (%d allow, %d not-allow), want (4, 4)", objAllow, objNotAllow)
+		}
+		wantPatterns := map[string]int{
+			"a": 1,
+			"b": 1,
+			"c": 1,
+			"d": 1,
+		}
+		if !reflect.DeepEqual(patterns, wantPatterns) {
+			t.Errorf("pattern identifier visits = %#v, want %#v", patterns, wantPatterns)
+		}
+	})
+
+	t.Run("wrapped member targets drop back to childVisitor", func(t *testing.T) {
+		patterns := make(map[string]int)
+		objAllow, objNotAllow := 0, 0
+
+		runPatternTraversalTest(t, `
+for ((obj[{ loopKey: 1 }]) of loopSrc) {}
+({ a: obj[({ propKey: 1 })] } = propSrc);
+((obj[{ assignKey: 1 }])! = assignSrc);
+`, rule.RuleListeners{
+			rule.ListenerOnAllowPattern(ast.KindIdentifier): func(node *ast.Node) {
+				patterns[node.AsIdentifier().Text]++
+			},
+			rule.ListenerOnAllowPattern(ast.KindObjectLiteralExpression): func(*ast.Node) {
+				objAllow++
+			},
+			rule.ListenerOnNotAllowPattern(ast.KindObjectLiteralExpression): func(*ast.Node) {
+				objNotAllow++
+			},
+		})
+
+		// Only the outer `{ a: ... }` is an assignment pattern; the three
+		// object literals inside index expressions are ordinary expressions.
+		if objAllow != 1 || objNotAllow != 3 {
+			t.Errorf("object contexts = (%d allow, %d not-allow), want (1, 3)", objAllow, objNotAllow)
+		}
+		if len(patterns) != 0 {
+			t.Errorf("pattern identifier visits = %#v, want empty", patterns)
+		}
+	})
+
+	t.Run("JSDoc type casts stay pruned in JS pattern contexts", func(t *testing.T) {
+		patterns := make(map[string]int)
+		objAllow, objNotAllow := 0, 0
+		asSeen, satSeen := 0, 0
+
+		runPatternTraversalTestForFile(t, "input.js", `{"allowJs":true}`, `
+for (/** @type {any} */ ({ jsdocTarget }) of source) {}
+({ defaultTarget = /** @type {any} */ ({}) } = source);
+`, rule.RuleListeners{
+			ast.KindAsExpression:        func(*ast.Node) { asSeen++ },
+			ast.KindSatisfiesExpression: func(*ast.Node) { satSeen++ },
+			rule.ListenerOnAllowPattern(ast.KindIdentifier): func(node *ast.Node) {
+				patterns[node.AsIdentifier().Text]++
+			},
+			rule.ListenerOnAllowPattern(ast.KindObjectLiteralExpression): func(*ast.Node) {
+				objAllow++
+			},
+			rule.ListenerOnNotAllowPattern(ast.KindObjectLiteralExpression): func(*ast.Node) {
+				objNotAllow++
+			},
+		})
+
+		if asSeen != 0 || satSeen != 0 {
+			t.Errorf("JSDoc cast wrappers leaked: as=%d, satisfies=%d", asSeen, satSeen)
+		}
+		if objAllow != 2 || objNotAllow != 1 {
+			t.Errorf("object contexts = (%d allow, %d not-allow), want (2, 1)", objAllow, objNotAllow)
+		}
+		wantPatterns := map[string]int{
+			"jsdocTarget":   1,
+			"defaultTarget": 1,
+		}
+		if !reflect.DeepEqual(patterns, wantPatterns) {
+			t.Errorf("pattern identifier visits = %#v, want %#v", patterns, wantPatterns)
+		}
+	})
+}
+
+func TestPatternTraversalMalformedSyntaxDoesNotPanic(t *testing.T) {
+	tmpDir := t.TempDir()
+	rawPath := filepath.Join(tmpDir, "malformed.ts")
+	source := `
+for ([...] of xs) {}
+for ({ a: } of xs) {}
+for ( of xs) {}
+[{ a: } = ] = x;
+({ a = } = x);
+({ ... } = x);
+`
+	if err := os.WriteFile(rawPath, []byte(source), 0o600); err != nil {
+		t.Fatalf("write malformed fixture: %v", err)
+	}
+	filePath := tspath.NormalizePath(rawPath)
+	fs := bundled.WrapFS(cachedvfs.From(osvfs.FS()))
+	host := hostfs.CreateCompilerHost(tmpDir, fs)
+	program, err := hostfs.CreateProgramFromOptionsLenient(true, &core.CompilerOptions{
+		Target: core.ScriptTargetESNext,
+		Module: core.ModuleKindESNext,
+	}, []string{filePath}, host)
+	if err != nil {
+		t.Fatalf("CreateProgramFromOptionsLenient: %v", err)
+	}
+
+	lintPlan := mustPrepareLintPlan(t, PrepareLintPlanOptions{
+		Programs:         wrapTestPrograms(program),
+		SingleThreaded:   true,
+		TargetsByProgram: [][]string{{filePath}},
+		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+			return []rule.ConfiguredRule{{
+				Name:     "pattern-traversal",
+				Severity: rule.SeverityWarning,
+				Run: func(rule.RuleContext) rule.RuleListeners {
+					return rule.RuleListeners{
+						rule.ListenerOnAllowPattern(ast.KindArrayLiteralExpression):      func(*ast.Node) {},
+						rule.ListenerOnAllowPattern(ast.KindObjectLiteralExpression):     func(*ast.Node) {},
+						rule.ListenerOnAllowPattern(ast.KindPropertyAssignment):          func(*ast.Node) {},
+						rule.ListenerOnAllowPattern(ast.KindShorthandPropertyAssignment): func(*ast.Node) {},
+					}
+				},
+			}}
+		},
+	})
+	if _, err := RunLinter(RunLinterOptions{
+		SingleThreaded: true,
+		LintPlan:       lintPlan,
+	}); err != nil {
+		t.Fatalf("RunLinter error: %v", err)
 	}
 }

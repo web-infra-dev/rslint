@@ -83,3 +83,128 @@ func TestUnboundMethodIgnoreStaticDoesNotIgnoreFunctionFields(t *testing.T) {
 			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "unbound"}},
 		}})
 }
+
+func TestUnboundMethodNestedAssignmentPatternDefaults(t *testing.T) {
+	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &UnboundMethodRule,
+		[]rule_tester.ValidTestCase{
+			{Code: `const service = { bound: () => {} }; let bound; [{ bound } = service] = [];`},
+			{Code: `const service = { method(this: void) {} }; let method; ({ nested: { method } = service } = {});`},
+			// Parenthesized built-in defaults and targets remain recognized as natively bound.
+			{Code: `let floor; [{ floor } = Math] = [];`},
+			{Code: `let floor; [{ floor } = (Math)] = [];`},
+			{Code: `let floor; [{ floor } = ((Math))] = [];`},
+			{Code: `let log; ({ nested: { log } = (console) } = {});`},
+			{Code: `const { floor } = (Math);`},
+			{Code: `const { log } = (console);`},
+			{Code: `let floor; ({ floor } = (Math));`},
+			{Code: `let log; ({ log } = (console));`},
+			{Code: `const x = (console).log; const y = (Math).floor;`},
+			// JS JSDoc @type / @satisfies casts around built-ins remain recognized as natively bound.
+			{
+				Code:     `let floor; [{ floor } = /** @type {Math} */ (Math)] = [];`,
+				FileName: "jsdoc-builtin-math.js",
+				TSConfig: "tsconfig.allowJs.json",
+			},
+			{
+				Code:     `let log; ({ nested: { log } = /** @satisfies {Console} */ (console) } = {});`,
+				FileName: "jsdoc-builtin-console.js",
+				TSConfig: "tsconfig.allowJs.json",
+			},
+			{
+				Code:     `const { floor } = /** @type {Math} */ (Math); const { log } = /** @satisfies {Console} */ (console); void [floor, log];`,
+				FileName: "jsdoc-builtin-decl.js",
+				TSConfig: "tsconfig.allowJs.json",
+			},
+			// Safe arrow-function property in a JS default with a JSDoc method-signature cast must not report.
+			{
+				Code:     "const service = { method: () => 1 };\nlet method;\n[{ method } = /** @type {{method(): number}} */ (service)] = [];",
+				FileName: "jsdoc-arrow-default.js",
+				TSConfig: "tsconfig.allowJs.json",
+			},
+		},
+		[]rule_tester.InvalidTestCase{
+			{
+				Code: `const service = { method() {} }; let method; [{ method } = service] = [];`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unboundWithoutThisAnnotation", Line: 1, Column: 49, EndColumn: 55},
+				},
+			},
+			{
+				Code: `const service = { method() {} }; let method; ({ nested: { method } = service } = {});`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unboundWithoutThisAnnotation", Line: 1, Column: 59, EndColumn: 65},
+				},
+			},
+			{
+				Code: `const service = { method() {} }; let method; for ([{ method } = service] of [[]]) {}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unboundWithoutThisAnnotation", Line: 1, Column: 54, EndColumn: 60},
+				},
+			},
+			{
+				Code: `const service = { method() {} }; let a; ({ a = service.method } = {});`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unboundWithoutThisAnnotation", Line: 1, Column: 48, EndColumn: 62},
+				},
+			},
+			// Shadowed local bindings named Math/console must still report even when parenthesized.
+			{
+				Code: `function f(Math: { floor(): void }) { let floor; [{ floor } = (Math)] = []; }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unboundWithoutThisAnnotation", Line: 1, Column: 53, EndColumn: 58},
+				},
+			},
+			{
+				Code: `function f(console: { log(): void }) { let log; ({ nested: { log } = (console) } = {}); }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unboundWithoutThisAnnotation", Line: 1, Column: 62, EndColumn: 65},
+				},
+			},
+			{
+				Code: `function f(Math: { floor(): void }) { const { floor } = (Math); }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unboundWithoutThisAnnotation", Line: 1, Column: 47, EndColumn: 52},
+				},
+			},
+			{
+				Code: `function f(console: { log(): void }) { return (console).log; }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unboundWithoutThisAnnotation", Line: 1, Column: 47, EndColumn: 60},
+				},
+			},
+			// Built-in default does not mask an unbound method from an annotated binding pattern.
+			{
+				Code: `function f({ floor }: { floor(): void } = (Math)) { return floor; }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unboundWithoutThisAnnotation", Line: 1, Column: 14, EndColumn: 19},
+				},
+			},
+			// Shadowed local bindings in JS with JSDoc casts must still report.
+			{
+				Code:     "export {};\nconst Math = { floor() {} };\nlet floor;\n[{ floor } = /** @type {typeof Math} */ (Math)] = [];",
+				FileName: "jsdoc-shadowed-math.js",
+				TSConfig: "tsconfig.allowJs.json",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unboundWithoutThisAnnotation", Line: 4, Column: 4, EndColumn: 9},
+				},
+			},
+			{
+				Code:     "function f() {\n  const console = { log() {} };\n  let log;\n  ({ nested: { log } = /** @satisfies {{ log(): void }} */ (console) } = {});\n}\nvoid f;",
+				FileName: "jsdoc-shadowed-console.js",
+				TSConfig: "tsconfig.allowJs.json",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unboundWithoutThisAnnotation", Line: 4, Column: 16, EndColumn: 19},
+				},
+			},
+			// JSDoc @type casts on non-global expressions match upstream: destructuring reports on `floor`
+			// (since ESTree exposes `raw` to the built-in check), while direct member accesses stay clean.
+			{
+				Code:     "/** @type {unknown} */ const raw = {};\nconst { floor } = /** @type {Math} */ (raw);\nconst x = /** @type {Math} */ (raw).floor;\nconst y = /** @type {JSON} */ (raw).parse;\nvoid [floor, x, y];",
+				FileName: "jsdoc-cast-builtin-type.js",
+				TSConfig: "tsconfig.allowJs.json",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unboundWithoutThisAnnotation", Line: 2, Column: 9, EndColumn: 14},
+				},
+			},
+		})
+}
