@@ -186,11 +186,12 @@ func reportNull(ctx rule.RuleContext, node *ast.Node, opts options) {
 	parent := utils.ESTreeParent(node)
 	if parent != nil && parent.Kind == ast.KindReturnStatement &&
 		utils.ESTreeRuntimeExpression(parent.AsReturnStatement().Expression) == node {
+		returnExpr := parent.AsReturnStatement().Expression
 		ctx.ReportNodeWithDeferredSuggestions(node, errorMessage, func() []rule.RuleSuggestion {
 			return []rule.RuleSuggestion{
 				{
 					Message:  removeMessage,
-					FixesArr: []rule.RuleFix{rule.RuleFixRemove(ctx.SourceFile, node)},
+					FixesArr: []rule.RuleFix{rule.RuleFixRemove(ctx.SourceFile, returnExpr)},
 				},
 				replacementSuggestion(ctx, node),
 			}
@@ -207,12 +208,13 @@ func reportNull(ctx rule.RuleContext, node *ast.Node, opts options) {
 			utils.ESTreeRuntimeExpression(declaration.Initializer) == node {
 			start := variableIDEnd(ctx, declaration)
 			if start > 0 {
+				initEnd := declaration.Initializer.End()
 				ctx.ReportNodeWithDeferredSuggestions(node, errorMessage, func() []rule.RuleSuggestion {
 					return []rule.RuleSuggestion{
 						{
 							Message: removeMessage,
 							FixesArr: []rule.RuleFix{
-								rule.RuleFixRemoveRange(core.NewTextRange(start, node.End())),
+								rule.RuleFixRemoveRange(core.NewTextRange(start, initEnd)),
 							},
 						},
 						replacementSuggestion(ctx, node),

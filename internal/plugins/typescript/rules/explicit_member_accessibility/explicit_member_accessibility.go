@@ -335,6 +335,7 @@ var ExplicitMemberAccessibilityRule = rule.CreateRule(rule.Rule{
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
 		opts := parseOptions(rawOptions)
 		sf := ctx.SourceFile
+		isJSFile := ast.IsSourceFileJS(sf)
 
 		baseCheck := opts.accessibility
 		ctorCheck := resolveCheck(baseCheck, opts.overrides.constructors)
@@ -345,6 +346,23 @@ var ExplicitMemberAccessibilityRule = rule.CreateRule(rule.Rule{
 		if ctorCheck == levelOff && accessorCheck == levelOff && methodCheck == levelOff &&
 			propCheck == levelOff && paramPropCheck == levelOff {
 			return nil
+		}
+
+		reportMissingAccessibility := func(textRange core.TextRange, nodeType, name string) {
+			msg := buildMissingAccessibilityMessage(nodeType, name)
+			if isJSFile {
+				// TypeScript accessibility modifiers are invalid syntax in JS files
+				// (TS8009), so preserve the diagnostic without TS-only suggestions.
+				ctx.ReportRange(textRange, msg)
+				return
+			}
+			ctx.ReportRangeWithDeferredSuggestions(
+				textRange,
+				msg,
+				func() []rule.RuleSuggestion {
+					return missingAccessibilitySuggestions(textRange.Pos())
+				},
+			)
 		}
 
 		checkMethod := func(node *ast.Node) {
@@ -405,13 +423,7 @@ var ExplicitMemberAccessibilityRule = rule.CreateRule(rule.Rule{
 			}
 			start := memberHeadStart(sf, node)
 			end := methodOrPropertyHeadEnd(sf, node)
-			ctx.ReportRangeWithDeferredSuggestions(
-				core.NewTextRange(start, end),
-				buildMissingAccessibilityMessage(nodeType, methodName),
-				func() []rule.RuleSuggestion {
-					return missingAccessibilitySuggestions(start)
-				},
-			)
+			reportMissingAccessibility(core.NewTextRange(start, end), nodeType, methodName)
 		}
 
 		checkProperty := func(node *ast.Node) {
@@ -458,13 +470,7 @@ var ExplicitMemberAccessibilityRule = rule.CreateRule(rule.Rule{
 			}
 			start := memberHeadStart(sf, node)
 			end := methodOrPropertyHeadEnd(sf, node)
-			ctx.ReportRangeWithDeferredSuggestions(
-				core.NewTextRange(start, end),
-				buildMissingAccessibilityMessage(nodeType, propertyName),
-				func() []rule.RuleSuggestion {
-					return missingAccessibilitySuggestions(start)
-				},
-			)
+			reportMissingAccessibility(core.NewTextRange(start, end), nodeType, propertyName)
 		}
 
 		checkParameterProperty := func(node *ast.Node) {
@@ -490,13 +496,7 @@ var ExplicitMemberAccessibilityRule = rule.CreateRule(rule.Rule{
 				}
 				start := memberHeadStart(sf, node)
 				end := paramName.End()
-				ctx.ReportRangeWithDeferredSuggestions(
-					core.NewTextRange(start, end),
-					buildMissingAccessibilityMessage(nodeType, nodeName),
-					func() []rule.RuleSuggestion {
-						return missingAccessibilitySuggestions(start)
-					},
-				)
+				reportMissingAccessibility(core.NewTextRange(start, end), nodeType, nodeName)
 			case levelNoPublic:
 				// Upstream only flags `public readonly` parameter properties under
 				// no-public. A bare `public x` parameter would lose its parameter-

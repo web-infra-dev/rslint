@@ -43,6 +43,14 @@ The rule follows Unicorn's built-in exceptions for `Object.create(null)`,
 `useRef(null)`, `React.useRef(null)`, and `null` as the second argument of a
 two-argument `insertBefore` call.
 
+## Differences from upstream
+
+- **Parenthesized `return (null)` and `let x = (null)` removal suggestions
+  remove the enclosing parentheses.** Removing only the `null` token leaves
+  broken syntax (`return ();` / `let x);`), so rslint removes the full
+  parenthesized return expression or variable initializer to produce valid
+  `return ;` and `let x;`.
+
 ## Original Documentation
 
 - [eslint-plugin-unicorn: no-null](https://github.com/sindresorhus/eslint-plugin-unicorn/blob/v74.0.0/docs/rules/no-null.md)

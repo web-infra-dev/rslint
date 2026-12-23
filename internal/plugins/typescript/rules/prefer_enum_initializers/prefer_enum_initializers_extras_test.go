@@ -265,12 +265,9 @@ const enum Bits {
 			},
 		},
 
-		// ---- Dimension 4: quoted-string member name — upstream uses
-		//      sourceCode.getText(member) which returns the raw source text
-		//      INCLUDING the surrounding quotes. The replacement therefore
-		//      reproduces the quotes verbatim. This locks in the
-		//      character-fidelity contract; the alternative "strip quotes for
-		//      the suggestion" would diverge from upstream.
+		// ---- Dimension 4: quoted-string and computed enum member names —
+		//      reusing the string literal avoids double-quoting into invalid
+		//      TypeScript such as `'Up' = ''Up''` (TS1357) or `"a'b" = '"a'b"'`.
 		{
 			Code: `
 enum Q {
@@ -297,7 +294,172 @@ enum Q {
 `},
 						{MessageId: "defineInitializerSuggestion", Output: `
 enum Q {
-  'Up' = '` + `'Up'` + `',
+  'Up' = 'Up',
+}
+`},
+					},
+				},
+			},
+		},
+		{
+			Code: `
+enum QDouble {
+  "Down",
+  "a'b",
+}
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "defineInitializer",
+					Line:      3,
+					Column:    3,
+					EndLine:   3,
+					EndColumn: 9,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{MessageId: "defineInitializerSuggestion", Output: `
+enum QDouble {
+  "Down" = 0,
+  "a'b",
+}
+`},
+						{MessageId: "defineInitializerSuggestion", Output: `
+enum QDouble {
+  "Down" = 1,
+  "a'b",
+}
+`},
+						{MessageId: "defineInitializerSuggestion", Output: `
+enum QDouble {
+  "Down" = "Down",
+  "a'b",
+}
+`},
+					},
+				},
+				{
+					MessageId: "defineInitializer",
+					Line:      4,
+					Column:    3,
+					EndLine:   4,
+					EndColumn: 8,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{MessageId: "defineInitializerSuggestion", Output: `
+enum QDouble {
+  "Down",
+  "a'b" = 1,
+}
+`},
+						{MessageId: "defineInitializerSuggestion", Output: `
+enum QDouble {
+  "Down",
+  "a'b" = 2,
+}
+`},
+						{MessageId: "defineInitializerSuggestion", Output: `
+enum QDouble {
+  "Down",
+  "a'b" = "a'b",
+}
+`},
+					},
+				},
+			},
+		},
+		{
+			Code: `
+enum QComputed {
+  ['Up'],
+  ["a'b"],
+  [` + "`Tmpl`" + `],
+}
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "defineInitializer",
+					Line:      3,
+					Column:    3,
+					EndLine:   3,
+					EndColumn: 9,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{MessageId: "defineInitializerSuggestion", Output: `
+enum QComputed {
+  ['Up'] = 0,
+  ["a'b"],
+  [` + "`Tmpl`" + `],
+}
+`},
+						{MessageId: "defineInitializerSuggestion", Output: `
+enum QComputed {
+  ['Up'] = 1,
+  ["a'b"],
+  [` + "`Tmpl`" + `],
+}
+`},
+						{MessageId: "defineInitializerSuggestion", Output: `
+enum QComputed {
+  ['Up'] = 'Up',
+  ["a'b"],
+  [` + "`Tmpl`" + `],
+}
+`},
+					},
+				},
+				{
+					MessageId: "defineInitializer",
+					Line:      4,
+					Column:    3,
+					EndLine:   4,
+					EndColumn: 10,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{MessageId: "defineInitializerSuggestion", Output: `
+enum QComputed {
+  ['Up'],
+  ["a'b"] = 1,
+  [` + "`Tmpl`" + `],
+}
+`},
+						{MessageId: "defineInitializerSuggestion", Output: `
+enum QComputed {
+  ['Up'],
+  ["a'b"] = 2,
+  [` + "`Tmpl`" + `],
+}
+`},
+						{MessageId: "defineInitializerSuggestion", Output: `
+enum QComputed {
+  ['Up'],
+  ["a'b"] = "a'b",
+  [` + "`Tmpl`" + `],
+}
+`},
+					},
+				},
+				{
+					MessageId: "defineInitializer",
+					Line:      5,
+					Column:    3,
+					EndLine:   5,
+					EndColumn: 11,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{MessageId: "defineInitializerSuggestion", Output: `
+enum QComputed {
+  ['Up'],
+  ["a'b"],
+  [` + "`Tmpl`" + `] = 2,
+}
+`},
+						{MessageId: "defineInitializerSuggestion", Output: `
+enum QComputed {
+  ['Up'],
+  ["a'b"],
+  [` + "`Tmpl`" + `] = 3,
+}
+`},
+						{MessageId: "defineInitializerSuggestion", Output: `
+enum QComputed {
+  ['Up'],
+  ["a'b"],
+  [` + "`Tmpl`" + `] = "Tmpl",
 }
 `},
 					},

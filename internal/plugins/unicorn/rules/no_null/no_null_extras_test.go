@@ -72,7 +72,22 @@ func TestNoNullExtras(t *testing.T) {
 			// ---- Dimension 4: parentheses are transparent for reporting and edits ----
 			replacementCase(`const value = (((null)));`, nil, 1),
 			fixedCase(`if (value == (((null)))) {}`),
-			returnCase(`function value() { return (null); }`, nil),
+			{
+				Code:     `function value() { return (null); }`,
+				FileName: "file.js",
+				Errors: []rule_tester.InvalidTestCaseError{noNullError(`function value() { return (null); }`, 1,
+					rule_tester.InvalidTestCaseSuggestion{
+						MessageId: "remove",
+						Output:    `function value() { return ; }`,
+					},
+					rule_tester.InvalidTestCaseSuggestion{
+						MessageId: "replace",
+						Output:    `function value() { return (undefined); }`,
+					},
+				)},
+			},
+			mutableVariableCase(`let value = (null);`, `let value;`),
+			mutableVariableCase(`let value = (((null)));`, `let value;`),
 
 			// ---- Dimension 4: authored TypeScript wrappers remain visible upstream ----
 			typescriptReplacementCase(`fn(null as unknown)`, ignoreArguments, 1),

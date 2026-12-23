@@ -1559,21 +1559,6 @@ func fixImportBinding(ctx rule.RuleContext, definition *ast.Node, ac *analysisCo
 	return rule.RuleFix{}, false
 }
 
-// fixCommaSeparatedName mirrors ESLint core's generic identifier suggestion
-// for TS list bindings such as type parameters and enum members. It removes an
-// adjacent comma with the name when possible, but deliberately leaves any
-// initializer/constraint that follows the identifier untouched.
-func fixCommaSeparatedName(ctx rule.RuleContext, nameNode *ast.Node, ac *analysisContext) rule.RuleFix {
-	nameRange := utils.TrimNodeTextRange(ctx.SourceFile, nameNode)
-	if before, ok := tokenBefore(ac.tokens, nameRange.Pos(), 0); ok && before.Text == "," {
-		return rule.RuleFixRemoveRange(core.NewTextRange(before.Start, nameRange.End()))
-	}
-	if after, ok := tokenAfter(ac.tokens, nameRange.End(), 0); ok && after.Text == "," {
-		return rule.RuleFixRemoveRange(core.NewTextRange(nameRange.Pos(), after.End))
-	}
-	return rule.RuleFixRemoveRange(nameRange)
-}
-
 func getCoreRemoveSuggestion(ctx rule.RuleContext, nameNode *ast.Node, definition *ast.Node, sym *ast.Symbol, ac *analysisContext) (rule.RuleSuggestion, bool) {
 	if sym != nil && len(ac.writeRefs[sym]) > 0 {
 		return rule.RuleSuggestion{}, false
@@ -1595,30 +1580,21 @@ func getCoreRemoveSuggestion(ctx rule.RuleContext, nameNode *ast.Node, definitio
 		fix, ok = fixBindingElement(ctx, definition, ac)
 	case ast.KindParameter:
 		if ast.HasSyntacticModifier(definition, ast.ModifierFlagsParameterPropertyModifier) {
-			// The TS parser exposes only the identifier plus its optional/type
-			// suffix as this core rule's fixable variable range. Preserve that
-			// behavior even though removing it can leave a modifier behind.
-			fixRange, _ := eslintCoreDefinitionNameRange(ctx.SourceFile, nameNode, definition)
-			fix, ok = rule.RuleFixRemoveRange(fixRange), true
-		} else {
-			ac.ensureTokens(ctx.SourceFile)
-			fix, ok = fixFunctionParameter(ctx, definition, ac)
+			return rule.RuleSuggestion{}, false
 		}
+		ac.ensureTokens(ctx.SourceFile)
+		fix, ok = fixFunctionParameter(ctx, definition, ac)
 	case ast.KindFunctionDeclaration:
 		if definition.Body() == nil {
-			// Overload/ambient function definitions use the function identifier
-			// itself as ESLint's removal range, not the whole declaration.
-			fix, ok = removeNodeRange(ctx.SourceFile, nameNode), true
-		} else {
-			fix, ok = fixFunctionOrClassDeclaration(ctx, definition, ac)
+			return rule.RuleSuggestion{}, false
 		}
+		fix, ok = fixFunctionOrClassDeclaration(ctx, definition, ac)
 	case ast.KindClassDeclaration:
 		fix, ok = fixFunctionOrClassDeclaration(ctx, definition, ac)
-	case ast.KindTypeParameter, ast.KindEnumMember:
-		ac.ensureTokens(ctx.SourceFile)
-		fix, ok = fixCommaSeparatedName(ctx, nameNode, ac), true
-	case ast.KindInterfaceDeclaration, ast.KindTypeAliasDeclaration, ast.KindModuleDeclaration, ast.KindEnumDeclaration:
-		fix, ok = removeNodeRange(ctx.SourceFile, nameNode), true
+	case ast.KindTypeParameter, ast.KindEnumMember,
+		ast.KindInterfaceDeclaration, ast.KindTypeAliasDeclaration,
+		ast.KindModuleDeclaration, ast.KindEnumDeclaration:
+		return rule.RuleSuggestion{}, false
 	case ast.KindImportClause, ast.KindImportSpecifier, ast.KindNamespaceImport:
 		ac.ensureTokens(ctx.SourceFile)
 		fix, ok = fixImportBinding(ctx, definition, ac)

@@ -59,6 +59,12 @@ This intentionally differs from eslint-plugin-react v7.37.5. Its
 `rel:  ` for a number or `rel: //` for a RegExp. rslint skips these non-string
 values so suggestions never produce syntactically invalid code.
 
+For empty or whitespace-only string literals inside JSX expression containers
+(such as `<a rel={""} />` or `<a rel={"   "} />`), rslint's
+`suggestRemoveEmpty` suggestion removes the entire `rel={...}` attribute
+(matching `<a rel="" />`) instead of removing only the `{""}` initializer,
+which upstream turns into invalid JSX (`<a rel= />`).
+
 ## Original Documentation
 
 - [eslint-plugin-react: no-invalid-html-attribute](https://github.com/jsx-eslint/eslint-plugin-react/blob/v7.37.5/docs/rules/no-invalid-html-attribute.md)

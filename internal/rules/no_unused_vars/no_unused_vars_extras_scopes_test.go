@@ -158,7 +158,7 @@ func TestNoUnusedVarsExtrasScopes(t *testing.T) {
 					extraUnusedErrorWithSuggestion("overloadArg", false, 1, 21, 40, strings.Replace(overloadsCode, "overloadArg: string", "", 1)),
 					extraUnusedErrorWithSuggestion("implementationArg", false, 2, 21, 46, strings.Replace(overloadsCode, "implementationArg: string", "", 1)),
 					extraUnusedErrorWithSuggestion("this", false, 4, 19, 32, strings.Replace(overloadsCode, "this: unknown", "", 1)),
-					extraUnusedErrorWithSuggestion("propertyArg", false, 6, 47, 67, strings.Replace(overloadsCode, "propertyArg?: string", "", 1)),
+					extraUnusedError("propertyArg", false, 6, 47, 67, ""),
 				},
 			},
 			// A function body's var environment cannot satisfy references from
@@ -174,7 +174,7 @@ func TestNoUnusedVarsExtrasScopes(t *testing.T) {
 				Code: ambientCode,
 				Errors: []rule_tester.InvalidTestCaseError{
 					extraUnusedErrorWithSuggestion("value", false, 1, 29, 42, strings.Replace(ambientCode, "const value: string;", "", 1)),
-					extraUnusedErrorWithSuggestion("f", false, 1, 53, 54, strings.Replace(ambientCode, "function f(", "function (", 1)),
+					extraUnusedError("f", false, 1, 53, 54, ""),
 					extraUnusedErrorWithSuggestion("arg", false, 1, 55, 66, strings.Replace(ambientCode, "arg: number", "", 1)),
 				},
 			},
@@ -217,20 +217,21 @@ func TestNoUnusedVarsExtrasScopes(t *testing.T) {
 			},
 			// Mapped and infer bindings are ordinary scope variables to the core
 			// rule: a reference in the produced type consumes K/U, while P/V stay unused.
+			// TS-only type parameter declarations withhold broken identifier-only suggestions.
 			{
 				Code: mappedAndInferCode,
 				Errors: []rule_tester.InvalidTestCaseError{
-					extraUnusedErrorWithSuggestion("P", false, 1, 54, 55, strings.Replace(mappedAndInferCode, "[P in", "[ in", 1)),
-					extraUnusedErrorWithSuggestion("V", false, 1, 149, 150, strings.Replace(mappedAndInferCode, "infer V", "infer ", 1)),
+					extraUnusedError("P", false, 1, 54, 55, ""),
+					extraUnusedError("V", false, 1, 149, 150, ""),
 				},
 			},
 			// Enum members have their own bindings. A is consumed by B's
-			// initializer; removing B/C follows core's identifier-only suggestion.
+			// initializer; B and C remain unused without identifier-only suggestions.
 			{
 				Code: enumCode,
 				Errors: []rule_tester.InvalidTestCaseError{
-					extraUnusedErrorWithSuggestion("B", false, 1, 24, 25, strings.Replace(enumCode, ", B", "", 1)),
-					extraUnusedErrorWithSuggestion("C", false, 1, 31, 32, strings.Replace(enumCode, ", C", "", 1)),
+					extraUnusedError("B", false, 1, 24, 25, ""),
+					extraUnusedError("C", false, 1, 31, 32, ""),
 				},
 			},
 			// References outside a `declare global` block do not consume the
@@ -239,7 +240,7 @@ func TestNoUnusedVarsExtrasScopes(t *testing.T) {
 				Code: globalAugmentationCode,
 				Errors: []rule_tester.InvalidTestCaseError{
 					extraUnusedErrorWithSuggestion("X", false, 1, 24, 33, strings.Replace(globalAugmentationCode, "const X: string;", "", 1)),
-					extraUnusedErrorWithSuggestion("I", false, 1, 45, 46, strings.Replace(globalAugmentationCode, "interface I", "interface ", 1)),
+					extraUnusedError("I", false, 1, 45, 46, ""),
 				},
 			},
 			// The checker-resolved target, rather than the exported spelling,
@@ -247,7 +248,7 @@ func TestNoUnusedVarsExtrasScopes(t *testing.T) {
 			{
 				Code: `type A = {}; export namespace N { type A = {}; export type { A as B }; }`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					extraUnusedErrorWithSuggestion("A", false, 1, 6, 7, `type  = {}; export namespace N { type A = {}; export type { A as B }; }`),
+					extraUnusedError("A", false, 1, 6, 7, ""),
 				},
 			},
 			// A source-bearing export is a re-export and must not consume a
@@ -255,7 +256,7 @@ func TestNoUnusedVarsExtrasScopes(t *testing.T) {
 			{
 				Code: `type A = {}; export type { A } from "./foo";`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					extraUnusedErrorWithSuggestion("A", false, 1, 6, 7, `type  = {}; export type { A } from "./foo";`),
+					extraUnusedError("A", false, 1, 6, 7, ""),
 				},
 			},
 			{

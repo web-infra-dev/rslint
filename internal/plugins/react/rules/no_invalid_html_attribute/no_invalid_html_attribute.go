@@ -282,20 +282,20 @@ var NoInvalidHtmlAttributeRule = rule.Rule{
 			return rule.RuleListeners{}
 		}
 		scopes := scopeAnalysis.For(ctx)
-		reportLiteral := func(valueNode, nonStringRemoveNode, emptyRemoveNode *ast.Node, element string, decodeJSX bool) {
+		reportLiteral := func(valueNode, attrNode *ast.Node, element string, decodeJSX bool) {
 			value, isString := literalString(valueNode)
 			if decodeJSX {
 				value, isString = reactutil.GetJsxStringLiteralValue(ctx.SourceFile, valueNode)
 			}
 			if !isString {
 				ctx.ReportNodeWithDeferredSuggestions(valueNode, message("onlyStrings", "“rel” attribute only supports strings."), func() []rule.RuleSuggestion {
-					return suggestion("suggestRemoveNonString", "remove non-string value in “rel”", rule.RuleFixRemove(ctx.SourceFile, nonStringRemoveNode))
+					return suggestion("suggestRemoveNonString", "remove non-string value in “rel”", rule.RuleFixRemove(ctx.SourceFile, attrNode))
 				})
 				return
 			}
 			if ecmascript.IsBlank(value) {
 				ctx.ReportNodeWithDeferredSuggestions(valueNode, message("noEmpty", "An empty “rel” attribute is meaningless."), func() []rule.RuleSuggestion {
-					return suggestion("suggestRemoveEmpty", "\"remove empty attribute rel\"", rule.RuleFixRemove(ctx.SourceFile, emptyRemoveNode))
+					return suggestion("suggestRemoveEmpty", "\"remove empty attribute rel\"", rule.RuleFixRemove(ctx.SourceFile, attrNode))
 				})
 				return
 			}
@@ -360,7 +360,7 @@ var NoInvalidHtmlAttributeRule = rule.Rule{
 				return
 			}
 			if init.Kind == ast.KindStringLiteral {
-				reportLiteral(init, node, node, element, true)
+				reportLiteral(init, node, element, true)
 				return
 			}
 			if init.Kind != ast.KindJsxExpression {
@@ -371,7 +371,7 @@ var NoInvalidHtmlAttributeRule = rule.Rule{
 				return
 			}
 			if expr.Kind == ast.KindStringLiteral || expr.Kind == ast.KindNumericLiteral || expr.Kind == ast.KindBigIntLiteral || expr.Kind == ast.KindTrueKeyword || expr.Kind == ast.KindFalseKeyword || expr.Kind == ast.KindNullKeyword || expr.Kind == ast.KindRegularExpressionLiteral {
-				reportLiteral(expr, node, init, element, false)
+				reportLiteral(expr, node, element, false)
 				return
 			}
 			if expr.Kind == ast.KindObjectLiteralExpression || (expr.Kind == ast.KindIdentifier && expr.AsIdentifier().Text == "undefined") {

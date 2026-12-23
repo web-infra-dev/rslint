@@ -161,6 +161,17 @@ defaults to the CommonJS wrapper. TypeScript-flavoured files configured as
 `commonjs` retain a global program scope, so their top-level bindings can be
 marked by the comment.
 
+## Differences from upstream
+
+- **TypeScript-only declarations omit broken `removeVar` suggestions.** Core
+  ESLint's `removeVar` identifier-removal fallback deletes only the binding name
+  on TypeScript-only constructs (`type` aliases, `interface` / `enum` /
+  `namespace` declarations, type parameters, enum members, parameter properties,
+  and bodyless overload/ambient function declarations), which leaves invalid
+  TypeScript such as `type A<>`, `interface  {}`, `[ in keyof U]`, or
+  `function (arg: number): void;`. rslint preserves the `unusedVar` diagnostic
+  and range on these declarations but withholds the `removeVar` suggestion.
+
 ## Original Documentation
 
 - [ESLint: no-unused-vars](https://eslint.org/docs/latest/rules/no-unused-vars)
