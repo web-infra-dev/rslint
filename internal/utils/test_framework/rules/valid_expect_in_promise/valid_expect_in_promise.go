@@ -7,6 +7,9 @@
 package valid_expect_in_promise
 
 import (
+	"cmp"
+	"slices"
+
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	internalUtils "github.com/web-infra-dev/rslint/internal/utils"
@@ -106,10 +109,15 @@ func NewRule(config Config) rule.Rule {
 				groups:    map[*ast.Node]*chainGroup{},
 				message:   buildFloatingPromiseMessage(config.MessageDescription),
 			}
-			for function := range runtime.TestCallbackFunctions {
-				if runtime.IgnoredCallbackFunctions[function] {
+			callbacks := make([]*ast.Node, 0, len(runtime.TestCallbackFunctions))
+			for function, enabled := range runtime.TestCallbackFunctions {
+				if !enabled || function == nil || runtime.IgnoredCallbackFunctions[function] {
 					continue
 				}
+				callbacks = append(callbacks, function)
+			}
+			slices.SortFunc(callbacks, compareNodesByPosition)
+			for _, function := range callbacks {
 				analyzer.collectFunction(function, nil)
 			}
 			analyzer.resolveConsumption()
@@ -117,6 +125,22 @@ func NewRule(config Config) rule.Rule {
 			return rule.RuleListeners{}
 		},
 	}
+}
+
+func compareNodesByPosition(a, b *ast.Node) int {
+	if a == b {
+		return 0
+	}
+	if a == nil {
+		return -1
+	}
+	if b == nil {
+		return 1
+	}
+	if c := cmp.Compare(a.Pos(), b.Pos()); c != 0 {
+		return c
+	}
+	return cmp.Compare(a.End(), b.End())
 }
 
 func (a *analyzer) collectFunction(function *ast.Node, owner *chainGroup) {
@@ -301,11 +325,15 @@ func (a *analyzer) isAssertionCall(node *ast.Node) bool {
 
 func (a *analyzer) resolveConsumption() {
 	groupsByFunction := map[*functionSummary][]*chainGroup{}
+	orderedFunctions := make([]*functionSummary, 0, len(a.functions))
 	for _, group := range a.ordered {
+		if _, ok := groupsByFunction[group.function]; !ok {
+			orderedFunctions = append(orderedFunctions, group.function)
+		}
 		groupsByFunction[group.function] = append(groupsByFunction[group.function], group)
 	}
-	for function, groups := range groupsByFunction {
-		a.resolveFunctionConsumption(function, groups)
+	for _, function := range orderedFunctions {
+		a.resolveFunctionConsumption(function, groupsByFunction[function])
 	}
 }
 
@@ -1104,13 +1132,22 @@ func (a *analyzer) propagateAndReport() {
 		functionQueue = append(functionQueue, group.function)
 	}
 
-	// Every floating chain is reported once. Two chains handed to the same call
-	// share a report node and are two separate floating promises.
-	for index := len(a.ordered) - 1; index >= 0; index-- {
-		group := a.ordered[index]
+	// Every floating chain is reported once in source order. Two chains handed
+	// to the same call share a report node and are two separate floating promises.
+	reportable := make([]*chainGroup, 0, len(a.ordered))
+	for _, group := range a.ordered {
 		if !group.hasAssertion || group.safe {
 			continue
 		}
+		reportable = append(reportable, group)
+	}
+	slices.SortFunc(reportable, func(a, b *chainGroup) int {
+		if c := compareNodesByPosition(a.reportNode, b.reportNode); c != 0 {
+			return c
+		}
+		return compareNodesByPosition(a.root, b.root)
+	})
+	for _, group := range reportable {
 		a.ctx.ReportNode(group.reportNode, a.message)
 	}
 }

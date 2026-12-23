@@ -1,10 +1,18 @@
 package jsx_key
 
 import (
+	"slices"
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/scanner"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/react/rules/fixtures"
+	lintprogram "github.com/web-infra-dev/rslint/internal/program"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestJsxKeyExtras(t *testing.T) {
@@ -428,7 +436,120 @@ const div = (
 				{MessageId: "nonUniqueKeys", Line: 5},
 			},
 		},
+		// Interleaved duplicate key groups emit in deterministic source order.
+		{
+			Code: `
+const spans = [
+  <span key="a" />,
+  <span key="b" />,
+  <span key="c" />,
+  <span key="a" />,
+  <span key="b" />,
+  <span key="c" />,
+];
+`,
+			Tsx:     true,
+			Options: warnOnDuplicates,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "nonUniqueKeys", Line: 3, Column: 9},
+				{MessageId: "nonUniqueKeys", Line: 4, Column: 9},
+				{MessageId: "nonUniqueKeys", Line: 5, Column: 9},
+				{MessageId: "nonUniqueKeys", Line: 6, Column: 9},
+				{MessageId: "nonUniqueKeys", Line: 7, Column: 9},
+				{MessageId: "nonUniqueKeys", Line: 8, Column: 9},
+			},
+		},
+		{
+			Code: `
+const div = (
+  <div>
+    <span key="a" />
+    <span key="b" />
+    <span key="a" />
+    <span key="b" />
+  </div>
+);
+`,
+			Tsx:     true,
+			Options: warnOnDuplicates,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "nonUniqueKeys", Line: 4, Column: 11},
+				{MessageId: "nonUniqueKeys", Line: 5, Column: 11},
+				{MessageId: "nonUniqueKeys", Line: 6, Column: 11},
+				{MessageId: "nonUniqueKeys", Line: 7, Column: 11},
+			},
+		},
 	})
+}
+
+func TestJsxKeyWarnOnDuplicatesDeterministicOrder(t *testing.T) {
+	t.Parallel()
+
+	const code = `const spans = [
+  <span key="a" />,
+  <span key="b" />,
+  <span key="c" />,
+  <span key="a" />,
+  <span key="b" />,
+  <span key="c" />,
+];
+`
+	root := fixtures.GetRootDir()
+	filePath := tspath.ResolvePath(root.Dir, "determinism.tsx")
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{filePath: code})
+	host := hostfs.CreateCompilerHost(root.Dir, fs)
+	compilerProgram, err := hostfs.CreateProgram(true, fs, root.Dir, "tsconfig.json", host)
+	if err != nil {
+		t.Fatalf("CreateProgram failed: %v", err)
+	}
+	prog := lintprogram.NewFromCompiler(compilerProgram)
+	opts := []any{map[string]any{"warnOnDuplicates": true}}
+
+	type diagPos struct {
+		line int
+		col  int
+		id   string
+	}
+	expected := []diagPos{
+		{line: 2, col: 9, id: "nonUniqueKeys"},
+		{line: 3, col: 9, id: "nonUniqueKeys"},
+		{line: 4, col: 9, id: "nonUniqueKeys"},
+		{line: 5, col: 9, id: "nonUniqueKeys"},
+		{line: 6, col: 9, id: "nonUniqueKeys"},
+		{line: 7, col: 9, id: "nonUniqueKeys"},
+	}
+
+	for iter := range 50 {
+		var got []diagPos
+		linter.LintSingleFile(linter.LintSingleFileOptions{
+			Program:     prog,
+			File:        filePath,
+			HasTypeInfo: true,
+			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+				return []rule.ConfiguredRule{{
+					Name:     JsxKeyRule.Name,
+					Severity: rule.SeverityError,
+					Run: func(ctx rule.RuleContext) rule.RuleListeners {
+						return JsxKeyRule.Run(ctx, opts)
+					},
+				}}
+			},
+			Consumer: rule.DiagnosticConsumer{
+				Demand: rule.EditDemandNone,
+				Report: func(d rule.RuleDiagnostic) {
+					lineIdx, colIdx := scanner.GetECMALineAndUTF16CharacterOfPosition(d.SourceFile, d.Range.Pos())
+					got = append(got, diagPos{
+						line: lineIdx + 1,
+						col:  int(colIdx) + 1,
+						id:   d.Message.Id,
+					})
+				},
+			},
+		})
+		if !slices.Equal(got, expected) {
+			t.Fatalf("iteration %d: diagnostics order mismatch\ngot:  %#v\nwant: %#v", iter, got, expected)
+		}
+	}
 }
 
 // Regression coverage for parenthesized siblings and file-local runtime pragmas.

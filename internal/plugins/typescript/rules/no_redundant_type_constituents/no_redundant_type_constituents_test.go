@@ -1,10 +1,18 @@
 package no_redundant_type_constituents
 
 import (
+	"slices"
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/scanner"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	lintprogram "github.com/web-infra-dev/rslint/internal/program"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestNoRedundantTypeConstituentsRule(t *testing.T) {
@@ -834,5 +842,116 @@ func TestNoRedundantTypeConstituentsRule(t *testing.T) {
 				},
 			},
 		},
+		// Multiple overridden literals of the same primitive type emit in source order.
+		{
+			Code: "type T = 1 | 2 | 3 | 4 | number;",
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "literalOverridden",
+					Message:   "1 is overridden by number in this union type.",
+					Line:      1,
+					Column:    10,
+				},
+				{
+					MessageId: "literalOverridden",
+					Message:   "2 is overridden by number in this union type.",
+					Line:      1,
+					Column:    14,
+				},
+				{
+					MessageId: "literalOverridden",
+					Message:   "3 is overridden by number in this union type.",
+					Line:      1,
+					Column:    18,
+				},
+				{
+					MessageId: "literalOverridden",
+					Message:   "4 is overridden by number in this union type.",
+					Line:      1,
+					Column:    22,
+				},
+			},
+		},
+		{
+			Code: "type A = 1 | 2;\ntype B = 3 | 4;\ntype T = A | B | number;",
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "literalOverridden",
+					Message:   "1 | 2 is overridden by number in this union type.",
+					Line:      3,
+					Column:    10,
+				},
+				{
+					MessageId: "literalOverridden",
+					Message:   "3 | 4 is overridden by number in this union type.",
+					Line:      3,
+					Column:    14,
+				},
+			},
+		},
 	})
+}
+
+func TestNoRedundantTypeConstituentsDeterministicOrder(t *testing.T) {
+	t.Parallel()
+
+	const code = "type T = 1 | 2 | 3 | 4 | number;\ntype S = 'a' | 'b' | 'c' | string;\n"
+	root := fixtures.GetRootDir()
+	filePath := tspath.ResolvePath(root.Dir, "determinism.ts")
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{filePath: code})
+	host := hostfs.CreateCompilerHost(root.Dir, fs)
+	compilerProgram, err := hostfs.CreateProgram(true, fs, root.Dir, "tsconfig.json", host)
+	if err != nil {
+		t.Fatalf("CreateProgram failed: %v", err)
+	}
+	prog := lintprogram.NewFromCompiler(compilerProgram)
+
+	type diagSummary struct {
+		line    int
+		col     int
+		id      string
+		message string
+	}
+	expected := []diagSummary{
+		{line: 1, col: 10, id: "literalOverridden", message: "1 is overridden by number in this union type."},
+		{line: 1, col: 14, id: "literalOverridden", message: "2 is overridden by number in this union type."},
+		{line: 1, col: 18, id: "literalOverridden", message: "3 is overridden by number in this union type."},
+		{line: 1, col: 22, id: "literalOverridden", message: "4 is overridden by number in this union type."},
+		{line: 2, col: 10, id: "literalOverridden", message: `"a" is overridden by string in this union type.`},
+		{line: 2, col: 16, id: "literalOverridden", message: `"b" is overridden by string in this union type.`},
+		{line: 2, col: 22, id: "literalOverridden", message: `"c" is overridden by string in this union type.`},
+	}
+
+	for iter := range 50 {
+		var got []diagSummary
+		linter.LintSingleFile(linter.LintSingleFileOptions{
+			Program:     prog,
+			File:        filePath,
+			HasTypeInfo: true,
+			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+				return []rule.ConfiguredRule{{
+					Name:     NoRedundantTypeConstituentsRule.Name,
+					Severity: rule.SeverityError,
+					Run: func(ctx rule.RuleContext) rule.RuleListeners {
+						return NoRedundantTypeConstituentsRule.Run(ctx, nil)
+					},
+				}}
+			},
+			Consumer: rule.DiagnosticConsumer{
+				Demand: rule.EditDemandNone,
+				Report: func(d rule.RuleDiagnostic) {
+					lineIdx, colIdx := scanner.GetECMALineAndUTF16CharacterOfPosition(d.SourceFile, d.Range.Pos())
+					got = append(got, diagSummary{
+						line:    lineIdx + 1,
+						col:     int(colIdx) + 1,
+						id:      d.Message.Id,
+						message: d.Message.Description,
+					})
+				},
+			},
+		})
+		if !slices.Equal(got, expected) {
+			t.Fatalf("iteration %d: diagnostics order mismatch\ngot:  %#v\nwant: %#v", iter, got, expected)
+		}
+	}
 }
