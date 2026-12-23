@@ -1172,3 +1172,88 @@ func TestNoFloatingPromisesCommonJSRequire(t *testing.T) {
 		},
 	)
 }
+
+func TestNoFloatingPromisesParenthesizedSubExpressions(t *testing.T) {
+	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &NoFloatingPromisesRule,
+		[]rule_tester.ValidTestCase{
+			{Code: `
+declare const cond: boolean;
+let x: Promise<void>;
+cond && (x = Promise.resolve());
+`},
+			{Code: `
+declare const cond: boolean;
+cond && (Promise.resolve().catch(() => {}));
+`},
+			{Code: `(Promise.resolve().catch)(() => {});`},
+			{Code: `(Promise.resolve().then)(() => {}, () => {});`},
+			{Code: `
+declare const cond: boolean;
+cond ? (Promise.resolve().catch(() => {})) : (Promise.resolve().then(() => {}, () => {}));
+`},
+			{Code: `
+declare const cond: boolean;
+cond && (Promise.resolve().catch(() => {}), Promise.resolve().catch(() => {}));
+`},
+			{
+				Code:    `((async () => {})());`,
+				Options: map[string]interface{}{"ignoreIIFE": true},
+			},
+		},
+		[]rule_tester.InvalidTestCase{
+			{
+				Code: `(Promise.resolve(), 1), 2;`,
+				Errors: []rule_tester.InvalidTestCaseError{{
+					Line: 1, MessageId: "floatingVoid",
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{MessageId: "floatingFixVoid", Output: `void ((Promise.resolve(), 1), 2);`},
+						{MessageId: "floatingFixAwait", Output: `await ((Promise.resolve(), 1), 2);`},
+					},
+				}},
+			},
+			{
+				Code:    `void (Promise.resolve(), 1);`,
+				Options: map[string]interface{}{"ignoreVoid": false},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					Line: 1, MessageId: "floating",
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{MessageId: "floatingFixAwait", Output: `await (Promise.resolve(), 1);`},
+					},
+				}},
+			},
+			{
+				Code: `(Promise.resolve().catch)(123);`,
+				Errors: []rule_tester.InvalidTestCaseError{{
+					Line: 1, MessageId: "floatingUselessRejectionHandlerVoid",
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{MessageId: "floatingFixVoid", Output: `void (Promise.resolve().catch)(123);`},
+						{MessageId: "floatingFixAwait", Output: `await (Promise.resolve().catch)(123);`},
+					},
+				}},
+			},
+			{
+				Code: `((Promise.resolve()).finally)(() => {});`,
+				Errors: []rule_tester.InvalidTestCaseError{{
+					Line: 1, MessageId: "floatingVoid",
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{MessageId: "floatingFixVoid", Output: `void ((Promise.resolve()).finally)(() => {});`},
+						{MessageId: "floatingFixAwait", Output: `await ((Promise.resolve()).finally)(() => {});`},
+					},
+				}},
+			},
+			{
+				Code: `
+declare const cond: boolean;
+cond && (Promise.resolve().catch(123));
+`,
+				Errors: []rule_tester.InvalidTestCaseError{{
+					Line: 3, MessageId: "floatingUselessRejectionHandlerVoid",
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{MessageId: "floatingFixVoid", Output: "\ndeclare const cond: boolean;\nvoid (cond && (Promise.resolve().catch(123)));\n"},
+						{MessageId: "floatingFixAwait", Output: "\ndeclare const cond: boolean;\nawait (cond && (Promise.resolve().catch(123)));\n"},
+					},
+				}},
+			},
+		},
+	)
+}

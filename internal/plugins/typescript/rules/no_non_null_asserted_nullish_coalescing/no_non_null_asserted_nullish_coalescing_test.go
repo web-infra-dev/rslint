@@ -67,6 +67,46 @@ function foo() {
   return x ?? '';
 }
 `},
+		// Parenthesized unassigned identifier
+		{Code: `
+let x: string;
+(x)! ?? '';
+`},
+		{Code: `
+let x: string;
+((x))! ?? '';
+`},
+		// Switch case clause scope
+		{Code: `
+switch (1) {
+  case 1:
+    let z: string;
+    z! ?? '';
+    break;
+}
+`},
+		// Declaration positioned after the assertion does not count as prior assignment
+		{Code: `
+function g() {
+  return w! ?? '';
+}
+let w: string | undefined = 'a';
+`},
+		// Bare parameters without default values and ambient declarations without initializer
+		{Code: `
+function f(y?: string) {
+  return y! ?? '';
+}
+`},
+		{Code: `
+declare const foo: string | undefined;
+(foo!) ?? 'bar';
+`},
+		{Code: `
+try {} catch (e) {
+  e! ?? '';
+}
+`},
 	}, []rule_tester.InvalidTestCase{
 		{
 			Code: `foo! ?? bar;`,
@@ -341,6 +381,231 @@ function foo() {
 let x!: string;
 function foo() {
   return x ?? '';
+}
+`,
+						},
+					},
+				},
+			},
+		},
+		// Parenthesized non-null expression on left of ??
+		{
+			Code: `
+const foo: string | undefined = undefined;
+(foo!) ?? 'bar';
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "noNonNullAssertedNullishCoalescing",
+					Line:      3,
+					Column:    2,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{
+							MessageId: "suggestRemovingNonNull",
+							Output: `
+const foo: string | undefined = undefined;
+(foo) ?? 'bar';
+`,
+						},
+					},
+				},
+			},
+		},
+		{
+			Code: `
+const foo: string | undefined = undefined;
+((foo!)) ?? 'bar';
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "noNonNullAssertedNullishCoalescing",
+					Line:      3,
+					Column:    3,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{
+							MessageId: "suggestRemovingNonNull",
+							Output: `
+const foo: string | undefined = undefined;
+((foo)) ?? 'bar';
+`,
+						},
+					},
+				},
+			},
+		},
+		// Parenthesized initialized identifier inside non-null assertion: suggestion removes `!`, not `)`
+		{
+			Code: `
+const foo: string | undefined = 'a';
+(foo)! ?? 'bar';
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "noNonNullAssertedNullishCoalescing",
+					Line:      3,
+					Column:    1,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{
+							MessageId: "suggestRemovingNonNull",
+							Output: `
+const foo: string | undefined = 'a';
+(foo) ?? 'bar';
+`,
+						},
+					},
+				},
+			},
+		},
+		// Nested assignment inside if block
+		{
+			Code: `
+let x: string;
+if (Math.random() > 0.5) {
+  x = 'a';
+}
+x! ?? '';
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "noNonNullAssertedNullishCoalescing",
+					Line:      6,
+					Column:    1,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{
+							MessageId: "suggestRemovingNonNull",
+							Output: `
+let x: string;
+if (Math.random() > 0.5) {
+  x = 'a';
+}
+x ?? '';
+`,
+						},
+					},
+				},
+			},
+		},
+		// Destructuring assignments before ??
+		{
+			Code: `
+let x: string;
+({ x } = { x: 'a' });
+x! ?? '';
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "noNonNullAssertedNullishCoalescing",
+					Line:      4,
+					Column:    1,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{
+							MessageId: "suggestRemovingNonNull",
+							Output: `
+let x: string;
+({ x } = { x: 'a' });
+x ?? '';
+`,
+						},
+					},
+				},
+			},
+		},
+		{
+			Code: `
+let x: string;
+[x] = ['a'];
+x! ?? '';
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "noNonNullAssertedNullishCoalescing",
+					Line:      4,
+					Column:    1,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{
+							MessageId: "suggestRemovingNonNull",
+							Output: `
+let x: string;
+[x] = ['a'];
+x ?? '';
+`,
+						},
+					},
+				},
+			},
+		},
+		// For-of shadow does not fall through to outer unassigned let
+		{
+			Code: `
+let y: string;
+for (const y of ['a']) {
+  y! ?? '';
+}
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "noNonNullAssertedNullishCoalescing",
+					Line:      4,
+					Column:    3,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{
+							MessageId: "suggestRemovingNonNull",
+							Output: `
+let y: string;
+for (const y of ['a']) {
+  y ?? '';
+}
+`,
+						},
+					},
+				},
+			},
+		},
+		// Defaulted parameter shadow does not fall through to outer unassigned let
+		{
+			Code: `
+let y: string;
+function f(y = '') {
+  return y! ?? '';
+}
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "noNonNullAssertedNullishCoalescing",
+					Line:      4,
+					Column:    10,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{
+							MessageId: "suggestRemovingNonNull",
+							Output: `
+let y: string;
+function f(y = '') {
+  return y ?? '';
+}
+`,
+						},
+					},
+				},
+			},
+		},
+		// Destructured parameter with default value
+		{
+			Code: `
+function f({ a = '' }: { a?: string }) {
+  return a! ?? '';
+}
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "noNonNullAssertedNullishCoalescing",
+					Line:      3,
+					Column:    10,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{
+							MessageId: "suggestRemovingNonNull",
+							Output: `
+function f({ a = '' }: { a?: string }) {
+  return a ?? '';
 }
 `,
 						},

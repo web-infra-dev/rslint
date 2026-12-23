@@ -28,9 +28,8 @@ func moduleDeclarationRanges(sourceFile *ast.SourceFile, node *ast.Node) (core.T
 		return core.TextRange{}, core.TextRange{}, false
 	}
 	keywordEnd := keywordStart + len(moduleKeywordText)
-	// Nested nodes in `module foo.bar {}` inherit ModuleKeyword from the
-	// outer declaration but do not have their own keyword in the source.
-	if text[keywordStart:keywordEnd] != moduleKeywordText {
+	if text[keywordStart:keywordEnd] != moduleKeywordText ||
+		scanner.ScanTokenAtPosition(sourceFile, keywordStart) != ast.KindModuleKeyword {
 		return core.TextRange{}, core.TextRange{}, false
 	}
 	return node.Loc.WithPos(declarationStart), core.NewTextRange(keywordStart, keywordEnd), true
@@ -44,6 +43,13 @@ var PreferNamespaceKeywordRule = rule.CreateRule(rule.Rule{
 			ast.KindModuleDeclaration: func(node *ast.Node) {
 				moduleDecl := node.AsModuleDeclaration()
 				if moduleDecl == nil {
+					return
+				}
+
+				// Nested nodes in dotted declarations (`module foo.bar {}`) inherit
+				// Keyword = KindModuleKeyword from the outer declaration but do not
+				// have their own keyword in the source.
+				if node.Parent != nil && node.Parent.Kind == ast.KindModuleDeclaration {
 					return
 				}
 

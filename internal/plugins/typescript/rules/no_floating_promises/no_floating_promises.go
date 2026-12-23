@@ -171,10 +171,11 @@ func isHigherPrecedenceThanUnary(node *ast.Node) bool {
 }
 
 func isAsyncIife(node *ast.ExpressionStatement) bool {
-	if !ast.IsCallExpression(node.Expression) {
+	expr := ast.SkipParentheses(node.Expression)
+	if !ast.IsCallExpression(expr) {
 		return false
 	}
-	callee := ast.SkipParentheses(node.Expression.AsCallExpression().Expression)
+	callee := ast.SkipParentheses(expr.AsCallExpression().Expression)
 	return ast.IsArrowFunction(callee) || ast.IsFunctionExpression(callee)
 }
 
@@ -633,6 +634,7 @@ func (s *floatingPromisesState) isUnhandledPromise(
 	bool, // nonFunctionHandler
 	bool, // promiseArray
 ) {
+	node = ast.SkipParentheses(node)
 	switch node.Kind {
 	case ast.KindCallExpression:
 		callee := node.Expression()
@@ -752,7 +754,7 @@ func (s *floatingPromisesState) isUnhandledPromise(
 		// If the outer expression is a call, a `.catch()` or `.then()` with
 		// rejection handler handles the promise.
 		callExpr := node.AsCallExpression()
-		callee := callExpr.Expression
+		callee := ast.SkipParentheses(callExpr.Expression)
 		if ast.IsAccessExpression(callee) {
 			// TODO(port): getStaticMemberAccessValue -> GetAccessedPropertyName is an
 			// enhancement, we should probably add tests for it

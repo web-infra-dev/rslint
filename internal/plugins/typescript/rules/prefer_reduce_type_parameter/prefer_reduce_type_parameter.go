@@ -61,14 +61,16 @@ var PreferReduceTypeParameterRule = rule.CreateRule(rule.Rule{
 					return
 				}
 
+				secondArgRange := utils.TrimNodeTextRange(ctx.SourceFile, secondArg)
+				assertionExprRange := utils.TrimNodeTextRange(ctx.SourceFile, assertionExpr)
 				fixes := make([]rule.RuleFix, 0, 2)
 				if secondArg.Kind == ast.KindAsExpression {
-					fixes = append(fixes, rule.RuleFixRemoveRange(assertionType.Loc.WithPos(assertionExpr.End())))
+					fixes = append(fixes, rule.RuleFixRemoveRange(secondArgRange.WithPos(assertionExprRange.End())))
 				} else {
-					fixes = append(fixes, rule.RuleFixRemoveRange(secondArg.Loc.WithEnd(assertionExpr.Pos())))
+					fixes = append(fixes, rule.RuleFixRemoveRange(secondArgRange.WithEnd(assertionExprRange.Pos())))
 				}
 				if expr.TypeArguments == nil {
-					fixes = append(fixes, rule.RuleFixInsertAfter(callee, "<"+ctx.SourceFile.Text()[assertionType.Pos():assertionType.End()]+">"))
+					fixes = append(fixes, rule.RuleFixInsertAfter(callee, "<"+utils.TrimmedNodeText(ctx.SourceFile, assertionType)+">"))
 				}
 				ctx.ReportNodeWithFixes(secondArg, buildPreferTypeParameterMessage(), fixes...)
 			},

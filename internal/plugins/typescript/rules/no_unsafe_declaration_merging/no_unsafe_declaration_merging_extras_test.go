@@ -507,6 +507,50 @@ interface Foo {}
 				{MessageId: "unsafeMerging", Line: 4, Column: 11},
 			},
 		},
+
+		// Named-export + non-exported declaration merges: tsgo stores the unified
+		// Locals symbol on LocalSymbol() while Symbol() only holds exported declarations.
+		{
+			Code: `
+export class Foo {}
+interface Foo {}
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unsafeMerging", Line: 2, Column: 14},
+				{MessageId: "unsafeMerging", Line: 3, Column: 11},
+			},
+		},
+		{
+			Code: `
+export class Foo {}
+interface Foo<T> {}
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unsafeMerging", Line: 2, Column: 14},
+			},
+		},
+		{
+			Code: `
+export interface Foo {}
+class Foo {}
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unsafeMerging", Line: 2, Column: 18},
+				{MessageId: "unsafeMerging", Line: 3, Column: 7},
+			},
+		},
+		{
+			Code: `
+namespace N {
+  export class Foo {}
+  interface Foo {}
+}
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unsafeMerging", Line: 3, Column: 16},
+				{MessageId: "unsafeMerging", Line: 4, Column: 13},
+			},
+		},
 	})
 }
 

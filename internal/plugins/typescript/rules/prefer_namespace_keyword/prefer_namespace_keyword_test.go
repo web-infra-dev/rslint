@@ -96,6 +96,55 @@ module foo {}`,
 			Output: []string{`/* before declaration */
 namespace foo {}`},
 		},
+		{
+			Code: `module foo.moduleBar {}`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "useNamespace",
+					Line:      1,
+					Column:    1,
+				},
+			},
+			Output: []string{`namespace foo.moduleBar {}`},
+		},
+		{
+			Code: `module foo.module {}`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "useNamespace",
+					Line:      1,
+					Column:    1,
+				},
+			},
+			Output: []string{`namespace foo.module {}`},
+		},
+		{
+			Code: `module foo.moduleBar.moduleBaz {}`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "useNamespace",
+					Line:      1,
+					Column:    1,
+				},
+			},
+			Output: []string{`namespace foo.moduleBar.moduleBaz {}`},
+		},
+		{
+			Code: `module foo.moduleBar { module baz {} }`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "useNamespace",
+					Line:      1,
+					Column:    1,
+				},
+				{
+					MessageId: "useNamespace",
+					Line:      1,
+					Column:    24,
+				},
+			},
+			Output: []string{`namespace foo.moduleBar { namespace baz {} }`},
+		},
 	})
 }
 

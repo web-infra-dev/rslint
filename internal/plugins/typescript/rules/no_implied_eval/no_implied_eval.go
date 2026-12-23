@@ -33,19 +33,24 @@ var NoImpliedEvalRule = rule.CreateRule(rule.Rule{
 	RequiresTypeInfo: true,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		getCalleeName := func(node *ast.Expression) string {
+			node = ast.SkipParentheses(node)
 			if ast.IsIdentifier(node) {
 				return node.AsIdentifier().Text
 			}
 
-			if ast.IsAccessExpression(node) && ast.IsIdentifier(node.Expression()) && slices.Contains(globalCandidates, node.Expression().AsIdentifier().Text) {
-				if ast.IsPropertyAccessExpression(node) {
-					if ast.IsIdentifier(node.Name()) {
-						return node.Name().AsIdentifier().Text
-					}
-				} else if ast.IsElementAccessExpression(node) {
-					expr := node.AsElementAccessExpression()
-					if ast.IsStringLiteral(expr.ArgumentExpression) {
-						return expr.ArgumentExpression.AsStringLiteral().Text
+			if ast.IsAccessExpression(node) {
+				obj := ast.SkipParentheses(node.Expression())
+				if ast.IsIdentifier(obj) && slices.Contains(globalCandidates, obj.AsIdentifier().Text) {
+					if ast.IsPropertyAccessExpression(node) {
+						if ast.IsIdentifier(node.Name()) {
+							return node.Name().AsIdentifier().Text
+						}
+					} else if ast.IsElementAccessExpression(node) {
+						expr := node.AsElementAccessExpression()
+						arg := ast.SkipParentheses(expr.ArgumentExpression)
+						if ast.IsStringLiteral(arg) {
+							return arg.AsStringLiteral().Text
+						}
 					}
 				}
 			}
@@ -69,6 +74,7 @@ var NoImpliedEvalRule = rule.CreateRule(rule.Rule{
 		}
 
 		isBind := func(node *ast.Node) bool {
+			node = ast.SkipParentheses(node)
 			if ast.IsPropertyAccessExpression(node) {
 				node = node.AsPropertyAccessExpression().Name()
 			}
@@ -76,6 +82,7 @@ var NoImpliedEvalRule = rule.CreateRule(rule.Rule{
 		}
 
 		isFunction := func(node *ast.Node) bool {
+			node = ast.SkipParentheses(node)
 			if ast.IsFunctionLike(node) {
 				return true
 			}
@@ -91,13 +98,14 @@ var NoImpliedEvalRule = rule.CreateRule(rule.Rule{
 		checkImpliedEval := func(
 			node *ast.Node,
 		) {
-			calleeName := getCalleeName(node.Expression())
+			callee := ast.SkipParentheses(node.Expression())
+			calleeName := getCalleeName(callee)
 			if calleeName == "" {
 				return
 			}
 
 			if calleeName == "Function" {
-				t := ctx.TypeChecker.GetTypeAtLocation(node.Expression())
+				t := ctx.TypeChecker.GetTypeAtLocation(callee)
 				symbol := checker.Type_symbol(t)
 
 				if symbol != nil {
@@ -107,6 +115,7 @@ var NoImpliedEvalRule = rule.CreateRule(rule.Rule{
 					}
 				} else {
 					ctx.ReportNode(node, buildNoFunctionConstructorMessage())
+					return
 				}
 			}
 
@@ -117,7 +126,7 @@ var NoImpliedEvalRule = rule.CreateRule(rule.Rule{
 			handler := node.Arguments()[0]
 
 			if slices.Contains(evalLikeFunctions, calleeName) && !isFunction(handler) {
-				symbol := ctx.TypeChecker.GetSymbolAtLocation(node.Expression())
+				symbol := ctx.TypeChecker.GetSymbolAtLocation(callee)
 				if symbol == nil || !utils.Some(symbol.Declarations(), func(d *ast.Node) bool {
 					return ast.GetSourceFileOfNode(d) == ctx.SourceFile
 				}) {

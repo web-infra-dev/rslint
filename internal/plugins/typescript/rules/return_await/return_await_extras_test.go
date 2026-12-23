@@ -30,5 +30,64 @@ func TestReturnAwaitWhitespaceAndComments(t *testing.T) {
 			Output: []string{"async function f() { return /*outer*/ (await 1); }", "async function f() { return /*outer*/ (1); }"},
 			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "nonPromiseAwait", Message: "Returning an awaited value that is not a promise is not allowed.", Line: 1, Column: 29, EndLine: 1, EndColumn: 54}},
 		},
+		// Concise arrow functions returning expressions starting with `{` must be parenthesized
+		// when removing `await` so `{ ... }` does not become a block body or syntax error.
+		{
+			Code:   "const f = async () => await { a: 1, b: 2 };",
+			Output: []string{"const f = async () => ({ a: 1, b: 2 });"},
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "nonPromiseAwait", Line: 1, Column: 23}},
+		},
+		{
+			Code:   "const f = async () => await { a: 1 };",
+			Output: []string{"const f = async () => ({ a: 1 });"},
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "nonPromiseAwait", Line: 1, Column: 23}},
+		},
+		{
+			Code:   "const f = async () => await { a: 1 }.a;",
+			Output: []string{"const f = async () => ({ a: 1 }.a);"},
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "nonPromiseAwait", Line: 1, Column: 23}},
+		},
+		{
+			Code:   "const f = async () => await /* keep */ { a: 1 };",
+			Output: []string{"const f = async () => (/* keep */ { a: 1 });"},
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "nonPromiseAwait", Line: 1, Column: 23}},
+		},
+		{
+			Code:   "const f = async () => await ({ a: 1 });",
+			Output: []string{"const f = async () => ({ a: 1 });"},
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "nonPromiseAwait", Line: 1, Column: 23}},
+		},
+		{
+			Code:   "const f = async () => (await { a: 1 });",
+			Output: []string{"const f = async () => ({ a: 1 });"},
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "nonPromiseAwait", Line: 1, Column: 24}},
+		},
+		// Removing `await` before a comment followed by a line terminator inside `return`
+		// must parenthesize to avoid return-ASI terminating the return statement early.
+		{
+			Code:   "async function g() {\n  return await // keep\n    Promise.resolve(1);\n}",
+			Output: []string{"async function g() {\n  return (// keep\n    Promise.resolve(1));\n}"},
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "disallowedPromiseAwait", Line: 2, Column: 10}},
+		},
+		{
+			Code:   "async function g() {\n  return await /* keep */\n    Promise.resolve(1);\n}",
+			Output: []string{"async function g() {\n  return (/* keep */\n    Promise.resolve(1));\n}"},
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "disallowedPromiseAwait", Line: 2, Column: 10}},
+		},
+		{
+			Code:   "async function g() {\n  return await /* keep\n    multiline */ Promise.resolve(1);\n}",
+			Output: []string{"async function g() {\n  return (/* keep\n    multiline */ Promise.resolve(1));\n}"},
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "disallowedPromiseAwait", Line: 2, Column: 10}},
+		},
+		{
+			Code:   "async function g() {\n  return await // keep\n    1;\n}",
+			Output: []string{"async function g() {\n  return (// keep\n    1);\n}"},
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "nonPromiseAwait", Line: 2, Column: 10}},
+		},
+		{
+			Code:   "async function g() {\n  return await\n    /* keep */ Promise.resolve(1);\n}",
+			Output: []string{"async function g() {\n  return /* keep */ Promise.resolve(1);\n}"},
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "disallowedPromiseAwait", Line: 2, Column: 10}},
+		},
 	})
 }

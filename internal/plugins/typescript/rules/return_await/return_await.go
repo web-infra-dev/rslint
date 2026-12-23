@@ -114,9 +114,46 @@ func getWhetherToAwait(affectsErrorHandling bool, option ReturnAwaitOption) whet
 	}
 }
 
+func needsParensWhenRemovingAwait(sourceFile *ast.SourceFile, awaitNode *ast.Node, removeEnd int) bool {
+	parent := awaitNode.Parent
+	if parent == nil {
+		return false
+	}
+	operand := awaitNode.Expression()
+	if operand == nil {
+		return false
+	}
+	operandRange := utils.TrimNodeTextRange(sourceFile, operand)
+	switch parent.Kind {
+	case ast.KindArrowFunction:
+		// Removing `await` from `async () => await { ... }` would expose `{`
+		// directly after `=>`, turning an object literal into a block body
+		// or syntax error.
+		if parent.Body() != awaitNode {
+			return false
+		}
+		firstTok, ok := utils.TokenAtOrAfter(sourceFile, operandRange.Pos())
+		return ok && firstTok.Kind == ast.KindOpenBraceToken
+	case ast.KindReturnStatement:
+		// Removing `await` up to `removeEnd` leaves `sourceText[removeEnd:operandRange.Pos()]`
+		// directly after `return`; if that span crosses a line terminator (e.g. a `//`
+		// comment or multiline `/* */` comment before a newline), ASI would terminate
+		// the `return` statement early.
+		return !utils.IsSameLine(sourceFile, removeEnd, operandRange.Pos())
+	default:
+		return false
+	}
+}
+
 func buildRemoveAwaitFix(sourceFile *ast.SourceFile, node *ast.Node) []rule.RuleFix {
 	token := scanner.GetRangeOfTokenAtPosition(sourceFile, node.Pos())
 	end := scanner.SkipTriviaEx(sourceFile.Text(), token.End(), &scanner.SkipTriviaOptions{StopAtComments: true})
+	if needsParensWhenRemovingAwait(sourceFile, node, end) {
+		return []rule.RuleFix{
+			rule.RuleFixReplaceRange(token.WithEnd(end), "("),
+			rule.RuleFixInsertAfter(node, ")"),
+		}
+	}
 	return []rule.RuleFix{
 		rule.RuleFixRemoveRange(token.WithEnd(end)),
 	}

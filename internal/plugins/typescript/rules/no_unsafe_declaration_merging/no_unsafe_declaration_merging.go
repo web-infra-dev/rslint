@@ -98,18 +98,21 @@ func (s *mergeRuleState) reportIfUnsafeMerge(declNode *ast.Node, name *ast.Node,
 		}
 	}
 
-	symbol := declNode.Symbol()
-	// `export default class Foo {}` binds the class to the synthetic
-	// __default symbol; the module-scope `Foo` local (which is what
-	// merges with `interface Foo {}`) is a separate symbol in the
-	// enclosing LocalsContainer. Prefer the binder's direct link to that
-	// local, with the Locals lookup retained as a defensive fallback.
-	if symbol != nil && symbol.Name() == ast.InternalSymbolNameDefault {
-		if local := declNode.LocalSymbol(); local != nil {
-			symbol = local
-		} else if container := nearestLocalsContainer(declNode); container != nil {
-			if local := ast.GetLocals(container).Get(name.Text()); local != nil {
-				symbol = local
+	// For exported module/namespace members (both named exports like
+	// `export class Foo {}` and default exports like `export default class Foo {}`),
+	// tsgo's binder overwrites `declNode.Symbol()` with the Exports symbol (which
+	// only contains exported declarations) while keeping the Locals symbol (which
+	// merges exported and non-exported declarations in the container) on
+	// `declNode.LocalSymbol()`. Prefer `LocalSymbol()` whenever present, with the
+	// Locals lookup retained as a defensive fallback for synthetic `__default`.
+	symbol := declNode.LocalSymbol()
+	if symbol == nil {
+		symbol = declNode.Symbol()
+		if symbol != nil && symbol.Name() == ast.InternalSymbolNameDefault {
+			if container := nearestLocalsContainer(declNode); container != nil {
+				if local := ast.GetLocals(container).Get(name.Text()); local != nil {
+					symbol = local
+				}
 			}
 		}
 	}

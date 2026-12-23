@@ -13,6 +13,8 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
+	"github.com/web-infra-dev/rslint/internal/utils/scope"
+	"github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
 )
 
 func buildUnnecessaryTypeConversionMessage(violation, typeName string) rule.RuleMessage {
@@ -173,148 +175,22 @@ func isEmptyStringLiteral(node *ast.Node) bool {
 }
 
 // isLocallyShadowed mirrors upstream's `scope.set.get(name).defs.length > 0`
-// check: it asks only the IMMEDIATELY enclosing scope (the nearest block,
-// module body, function-like, or source file) whether it declares a binding
-// with the given name. Unlike rslint's `utils.IsShadowed` it does NOT walk up
-// the scope chain — upstream's ESLint scope.set is local-only, and matching
-// that quirk is required for parity (verified via differential validation
-// against typescript-eslint 8.x on nested function/block/arrow cases).
-//
-// Both value bindings (function/class/enum/var/import/namespace) and type
-// bindings (type alias/interface) shadow, since ESLint's scope manager folds
-// type bindings into the same scope.set.
-func isLocallyShadowed(node *ast.Node, name string) bool {
-	for current := node.Parent; current != nil; current = current.Parent {
-		switch current.Kind {
-		case ast.KindSourceFile:
-			sf := current.AsSourceFile()
-			if sf != nil && sf.Statements != nil {
-				return statementsDeclare(sf.Statements.Nodes, name)
-			}
-			return false
-		case ast.KindModuleBlock:
-			mb := current.AsModuleBlock()
-			if mb != nil && mb.Statements != nil {
-				return statementsDeclare(mb.Statements.Nodes, name)
-			}
-			return false
-		case ast.KindBlock:
-			block := current.AsBlock()
-			if block != nil && block.Statements != nil {
-				if statementsDeclare(block.Statements.Nodes, name) {
-					return true
-				}
-			}
-			// A Block that is a function-like body shares scope with the
-			// function's name + parameters per ESLint's scope manager.
-			parent := current.Parent
-			if parent != nil && ast.IsFunctionLikeDeclaration(parent) {
-				if functionHasOwnNameOrParam(parent, name) {
-					return true
-				}
-			}
-			return false
-		}
-		// Arrow function with expression body (no Block to land on), method
-		// declarations without a separate visit-able body, etc.
-		if ast.IsFunctionLikeDeclaration(current) {
-			return functionHasOwnNameOrParam(current, name)
-		}
+// check: it queries the immediately enclosing ESLint scope (including hoisted
+// `var` bindings, switch scopes, for-loop header scopes, class static blocks,
+// and type bindings) via scopeanalysis.Declarations rather than walking up the
+// entire scope chain.
+func isLocallyShadowed(ctx rule.RuleContext, node *ast.Node, name string) bool {
+	s := scopeanalysis.Declarations(ctx).Acquire(node)
+	if s == nil {
+		return false
 	}
-	return false
-}
-
-func functionHasOwnNameOrParam(fn *ast.Node, name string) bool {
-	if fn.Kind == ast.KindFunctionDeclaration || fn.Kind == ast.KindFunctionExpression {
-		n := fn.Name()
-		if n != nil && n.Kind == ast.KindIdentifier && n.Text() == name {
-			return true
-		}
+	if len(s.Declarations(name)) > 0 {
+		return true
 	}
-	return utils.HasShadowingParameter(fn, name)
-}
-
-// statementsDeclare reports whether any of the given top-level/block-level
-// statements introduces a binding (value or type) with `name`.
-func statementsDeclare(stmts []*ast.Node, name string) bool {
-	for _, stmt := range stmts {
-		if stmt == nil {
-			continue
-		}
-		switch stmt.Kind {
-		case ast.KindFunctionDeclaration,
-			ast.KindClassDeclaration,
-			ast.KindEnumDeclaration,
-			ast.KindTypeAliasDeclaration,
-			ast.KindInterfaceDeclaration:
-			n := stmt.Name()
-			if n != nil && n.Kind == ast.KindIdentifier && n.Text() == name {
-				return true
-			}
-		case ast.KindModuleDeclaration:
-			md := stmt.AsModuleDeclaration()
-			if md != nil && md.Name() != nil &&
-				md.Name().Kind == ast.KindIdentifier && md.Name().Text() == name {
-				return true
-			}
-		case ast.KindVariableStatement:
-			vs := stmt.AsVariableStatement()
-			if vs == nil || vs.DeclarationList == nil {
-				continue
-			}
-			dl := vs.DeclarationList.AsVariableDeclarationList()
-			if dl == nil || dl.Declarations == nil {
-				continue
-			}
-			for _, decl := range dl.Declarations.Nodes {
-				if decl == nil || decl.Kind != ast.KindVariableDeclaration {
-					continue
-				}
-				vd := decl.AsVariableDeclaration()
-				if vd != nil && vd.Name() != nil && utils.HasNameInBindingPattern(vd.Name(), name) {
-					return true
-				}
-			}
-		case ast.KindImportEqualsDeclaration:
-			ie := stmt.AsImportEqualsDeclaration()
-			if ie != nil && ie.Name() != nil && ie.Name().Text() == name {
-				return true
-			}
-		case ast.KindImportDeclaration:
-			id := stmt.AsImportDeclaration()
-			if id == nil || id.ImportClause == nil {
-				continue
-			}
-			ic := id.ImportClause.AsImportClause()
-			if ic == nil {
-				continue
-			}
-			if ic.Name() != nil && ic.Name().Text() == name {
-				return true
-			}
-			if ic.NamedBindings != nil {
-				switch ic.NamedBindings.Kind {
-				case ast.KindNamespaceImport:
-					ni := ic.NamedBindings.AsNamespaceImport()
-					if ni != nil && ni.Name() != nil && ni.Name().Text() == name {
-						return true
-					}
-				case ast.KindNamedImports:
-					nis := ic.NamedBindings.AsNamedImports()
-					if nis != nil && nis.Elements != nil {
-						for _, elem := range nis.Elements.Nodes {
-							if elem == nil {
-								continue
-							}
-							is := elem.AsImportSpecifier()
-							if is != nil && is.Name() != nil && is.Name().Text() == name {
-								return true
-							}
-						}
-					}
-				}
-			}
-		}
+	// Named function expressions bind their own name in a dedicated wrapper
+	// scope immediately enclosing the function scope.
+	if s.Kind == scope.KindFunction && s.Parent != nil && s.Parent.Kind == scope.KindFunctionExprName {
+		return len(s.Parent.Declarations(name)) > 0
 	}
 	return false
 }
@@ -546,7 +422,7 @@ var NoUnnecessaryTypeConversionRule = rule.CreateRule(rule.Rule{
 					if call.Arguments == nil || len(call.Arguments.Nodes) == 0 {
 						return
 					}
-					if isLocallyShadowed(node, name) {
+					if isLocallyShadowed(ctx, node, name) {
 						return
 					}
 					arg0 := call.Arguments.Nodes[0]

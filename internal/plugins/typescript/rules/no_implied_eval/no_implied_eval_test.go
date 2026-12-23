@@ -296,6 +296,17 @@ function setTimeout() {}
   setTimeout("alert('evil!')");
 }
     `},
+		// Parenthesized .bind() handlers and local shadowed parenthesized callees
+		{Code: `
+declare const fn: any;
+setTimeout((fn.bind(null)), 100);
+setTimeout(((fn.bind)(null)), 100);
+setTimeout(((() => {})), 100);
+    `},
+		{Code: `
+function setTimeout(input: string, value: number) {}
+(setTimeout)('alert(1)', 100);
+    `},
 	}, []rule_tester.InvalidTestCase{
 		{
 			Code: `
@@ -905,6 +916,87 @@ setTimeout(foo || bar, 500);
 					MessageId: "noFunctionConstructor",
 					Line:      1,
 					Column:    12,
+				},
+			},
+		},
+		// Parenthesized callees, global objects, element-access keys, and Function constructors
+		{
+			Code: `(setTimeout)("alert(1)", 100);`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "noImpliedEvalError",
+					Line:      1,
+					Column:    14,
+				},
+			},
+		},
+		{
+			Code: `(window).setTimeout("alert(1)", 100);`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "noImpliedEvalError",
+					Line:      1,
+					Column:    21,
+				},
+			},
+		},
+		{
+			Code: `window[('setTimeout')]("alert(1)", 100);`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "noImpliedEvalError",
+					Line:      1,
+					Column:    24,
+				},
+			},
+		},
+		{
+			Code: `((window).setTimeout)("alert(1)", 100);`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "noImpliedEvalError",
+					Line:      1,
+					Column:    23,
+				},
+			},
+		},
+		{
+			Code: `new (Function)("return 1");`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "noFunctionConstructor",
+					Line:      1,
+					Column:    1,
+				},
+			},
+		},
+		{
+			Code: `(Function)("return 1");`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "noFunctionConstructor",
+					Line:      1,
+					Column:    1,
+				},
+			},
+		},
+		{
+			Code: `new (window).Function("return 1");`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "noFunctionConstructor",
+					Line:      1,
+					Column:    1,
+				},
+			},
+		},
+		{
+			Code: `new window[('Function')]("return 1");`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "noFunctionConstructor",
+					Line:      1,
+					Column:    1,
 				},
 			},
 		},

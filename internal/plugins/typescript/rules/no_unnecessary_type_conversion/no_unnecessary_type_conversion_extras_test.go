@@ -252,6 +252,48 @@ namespace String {
 String;
 export {};
 `},
+			// ---- Hoisted var inside if block shadows in enclosing function scope ----
+			{Code: `
+function f() {
+  if (true) {
+    var String = (x: string) => 1;
+  }
+  String('a');
+}
+export {};
+`},
+			// ---- Hoisted var inside if block shadows at module top level ----
+			{Code: `
+if (true) {
+  var Number = (x: number) => 'x';
+}
+Number(1);
+export {};
+`},
+			// ---- Switch scope binding shadows in case clause ----
+			{Code: `
+switch (1) {
+  case 1:
+    const String = (x: string) => 1;
+    String('a');
+}
+export {};
+`},
+			// ---- For-loop header binding shadows in loop condition ----
+			{Code: `
+for (const String = (x: string) => 1; String('a'); ) {}
+export {};
+`},
+			// ---- Class static block binding shadows inside static block ----
+			{Code: `
+class C {
+  static {
+    const String = (x: string) => 1;
+    String('a');
+  }
+}
+export {};
+`},
 		},
 		[]rule_tester.InvalidTestCase{
 			// ---- Dimension 4: parenthesized argument of String() ----

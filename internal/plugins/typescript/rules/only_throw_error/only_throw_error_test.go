@@ -256,6 +256,34 @@ function* foo(): Generator<number, void, Error> {
       `,
 			Options: map[string]interface{}{"allowThrowingAny": false},
 		},
+		// allowRethrowing with parenthesized thrown expression, callback, or promise callee
+		{
+			Code: `
+try {} catch (e) {
+  throw (e);
+}
+try {} catch (e) {
+  throw ((e));
+}
+Promise.reject().catch((e => {
+  throw e;
+}));
+Promise.reject().catch(((e => {
+  throw (e);
+})));
+(Promise.reject().catch)(e => {
+  throw e;
+});
+(Promise.reject().then)(null, (e => {
+  throw (e);
+}));
+      `,
+			Options: map[string]interface{}{
+				"allowRethrowing":      true,
+				"allowThrowingAny":     false,
+				"allowThrowingUnknown": false,
+			},
+		},
 	}, []rule_tester.InvalidTestCase{
 		{
 			Code: "throw undefined;",

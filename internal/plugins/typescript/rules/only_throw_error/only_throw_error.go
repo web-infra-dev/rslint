@@ -63,6 +63,7 @@ func buildUndefMessage() rule.RuleMessage {
 // isRethrownError checks if the thrown expression is a variable caught in a
 // catch clause or as a parameter of a Promise .catch()/.then() rejection handler.
 func isRethrownError(ctx rule.RuleContext, expr *ast.Node) bool {
+	expr = ast.SkipParentheses(expr)
 	if !ast.IsIdentifier(expr) {
 		return false
 	}
@@ -109,15 +110,19 @@ func isRethrownError(ctx rule.RuleContext, expr *ast.Node) bool {
 		return false
 	}
 
-	// The arrow function must be a direct argument to a call expression.
-	// Parent pointers: argument.Parent = CallExpression (set by parser's finishNode).
-	callNode := funcNode.Parent
+	// The arrow function must be a direct argument to a call expression
+	// (unwrapping any surrounding ParenthesizedExpressions, which ESTree elides).
+	argNode := funcNode
+	for argNode.Parent != nil && argNode.Parent.Kind == ast.KindParenthesizedExpression {
+		argNode = argNode.Parent
+	}
+	callNode := argNode.Parent
 	if callNode == nil || callNode.Kind != ast.KindCallExpression {
 		return false
 	}
 
 	callExpr := callNode.AsCallExpression()
-	callee := callExpr.Expression
+	callee := ast.SkipParentheses(callExpr.Expression)
 
 	if !ast.IsAccessExpression(callee) {
 		return false
@@ -152,7 +157,7 @@ func isRethrownError(ctx rule.RuleContext, expr *ast.Node) bool {
 	}
 
 	// The arrow function must be the onRejected handler
-	if onRejected != funcNode {
+	if onRejected != argNode {
 		return false
 	}
 

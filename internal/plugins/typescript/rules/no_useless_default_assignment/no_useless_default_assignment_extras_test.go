@@ -1287,3 +1287,206 @@ function f({ a }: { a: string | null }) {
 		},
 	)
 }
+
+func TestNoUselessDefaultAssignmentVariadicTuplesAndDestructuringAssignments(t *testing.T) {
+	rule_tester.RunRuleTester(
+		fixtures.GetRootDir(),
+		"tsconfig.json",
+		t,
+		&NoUselessDefaultAssignmentRule,
+		[]rule_tester.ValidTestCase{
+			// Variadic tuple element `...T` may expand to 0 elements, so index 1 is optional.
+			{Code: `
+function f<T extends string[]>(x: [...T, number]) {
+  const [a, b = 0] = x;
+  return [a, b];
+}
+`},
+			// Variadic `...T` whose element type can be undefined makes index 0 potentially undefined too.
+			{Code: `
+function f<T extends (string | undefined)[]>(x: [...T, number]) {
+  const [a = 'x', b = 0] = x;
+  return [a, b];
+}
+`},
+			{Code: `
+function f<T extends unknown[]>(x: [...T, number]) {
+  const [a = 'x', b = 0] = x;
+  return [a, b];
+}
+`},
+			{Code: `
+function f<T extends string[]>(x: [...T]) {
+  const [a = 'x'] = x;
+  return a;
+}
+`},
+			{Code: `
+function f<T extends string[]>(x: [number, ...T]) {
+  const [a, b = 'x'] = x;
+  return [a, b];
+}
+`},
+			// Non-destructuring assignments and computed-key / nested RHS assignments are not AssignmentPatterns.
+			{Code: `
+let a: number | undefined;
+const x = (a = undefined);
+`},
+			{Code: `
+let a: any;
+let b: any;
+({ [a = undefined]: b } = {});
+`},
+			{Code: `
+let a: number | undefined;
+let b: number | undefined;
+({ a = (b = undefined) } = {});
+`},
+		},
+		[]rule_tester.InvalidTestCase{
+			// Index 0 of `[...T, number]` where `T extends string[]` is always `string | number`,
+			// while index 1 (`b = 0`) must NOT be reported or stripped.
+			{
+				Code: `
+function f<T extends string[]>(x: [...T, number]) {
+  const [a = 'x', b = 0] = x;
+  return [a, b];
+}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "uselessDefaultAssignment",
+						Line:      3,
+						Column:    14,
+						EndColumn: 17,
+					},
+				},
+				Output: []string{`
+function f<T extends string[]>(x: [...T, number]) {
+  const [a, b = 0] = x;
+  return [a, b];
+}
+`},
+			},
+			// Destructuring assignment defaults with `= undefined`
+			{
+				Code: `
+let a: number | undefined;
+({ a = undefined } = {});
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "uselessUndefined",
+						Line:      3,
+						Column:    8,
+						EndColumn: 17,
+					},
+				},
+				Output: []string{`
+let a: number | undefined;
+({ a } = {});
+`},
+			},
+			{
+				Code: `
+let a: number | undefined;
+[a = undefined] = [];
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "uselessUndefined",
+						Line:      3,
+						Column:    6,
+						EndColumn: 15,
+					},
+				},
+				Output: []string{`
+let a: number | undefined;
+[a] = [];
+`},
+			},
+			{
+				Code: `
+let b: number | undefined;
+({ a: b = undefined } = {});
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "uselessUndefined",
+						Line:      3,
+						Column:    11,
+						EndColumn: 20,
+					},
+				},
+				Output: []string{`
+let b: number | undefined;
+({ a: b } = {});
+`},
+			},
+			{
+				Code: `
+let a: number | undefined;
+([{ a = undefined } = undefined] = []);
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "uselessUndefined",
+						Line:      3,
+						Column:    23,
+						EndColumn: 32,
+					},
+					{
+						MessageId: "uselessUndefined",
+						Line:      3,
+						Column:    9,
+						EndColumn: 18,
+					},
+				},
+				Output: []string{`
+let a: number | undefined;
+([{ a }] = []);
+`},
+			},
+			{
+				Code: `
+declare const arr: { a?: number }[];
+let a: number | undefined;
+for ({ a = undefined } of arr) {}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "uselessUndefined",
+						Line:      4,
+						Column:    12,
+						EndColumn: 21,
+					},
+				},
+				Output: []string{`
+declare const arr: { a?: number }[];
+let a: number | undefined;
+for ({ a } of arr) {}
+`},
+			},
+			{
+				Code: `
+declare const arr: [number?][];
+let a: number | undefined;
+for ([a = undefined] of arr) {}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "uselessUndefined",
+						Line:      4,
+						Column:    11,
+						EndColumn: 20,
+					},
+				},
+				Output: []string{`
+declare const arr: [number?][];
+let a: number | undefined;
+for ([a] of arr) {}
+`},
+			},
+		},
+	)
+}

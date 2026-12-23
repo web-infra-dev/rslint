@@ -165,6 +165,12 @@ var NoUnnecessaryTypeArgumentsRule = rule.CreateRule(rule.Rule{
 
 		return rule.RuleListeners{
 			ast.KindExpressionWithTypeArguments: func(node *ast.Node) {
+				// TypeScript instantiation expressions (e.g. `const Bar = Foo<number>;`)
+				// also parse as KindExpressionWithTypeArguments in tsgo, whereas upstream
+				// skips TSInstantiationExpression and only checks heritage clauses.
+				if !ast.IsHeritageClause(node.Parent) {
+					return
+				}
 				expr := node.AsExpressionWithTypeArguments()
 				checkArgsAndParameters(expr.TypeArguments, getTypeParametersFromType(node, expr.Expression))
 			},

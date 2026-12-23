@@ -105,6 +105,19 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 			}
 			checkAssignmentPattern(ctx, node, initializer)
 		},
+		ast.KindShorthandPropertyAssignment: func(node *ast.Node) {
+			spa := node.AsShorthandPropertyAssignment()
+			if spa == nil || spa.ObjectAssignmentInitializer == nil || !utils.IsInDestructuringAssignment(node) {
+				return
+			}
+			checkAssignmentPattern(ctx, node, spa.ObjectAssignmentInitializer)
+		},
+		ast.KindBinaryExpression: func(node *ast.Node) {
+			if !utils.IsDefaultValueInDestructuringAssignment(node) {
+				return
+			}
+			checkAssignmentPattern(ctx, node, node.AsBinaryExpression().Right)
+		},
 	}
 }
 
@@ -245,23 +258,38 @@ func checkBindingElement(ctx rule.RuleContext, beNode *ast.Node, initializer *as
 			return
 		}
 		target := sourceType.TargetTupleType()
-		// Optional and rest elements do not guarantee a value at this index,
+		elementInfos := target.ElementInfos()
+		// Optional, rest, and variadic elements (`T?`, `...T[]`, `...T`) can
+		// expand to 0 elements and do not guarantee a value at this index,
 		// even when strictNullChecks erases undefined from their types.
 		minLength := 0
-		for _, element := range target.ElementInfos() {
-			if element.TupleElementFlags()&(checker.ElementFlagsRequired|checker.ElementFlagsVariadic) != 0 {
+		for _, element := range elementInfos {
+			if element.TupleElementFlags()&checker.ElementFlagsRequired != 0 {
 				minLength++
 			}
 		}
 		if elementIndex >= minLength {
 			return
 		}
-		elementTypes := tupleArgs[elementIndex : elementIndex+1]
+		startIndex := elementIndex
+		endIndex := elementIndex + 1
 		if elementIndex >= target.FixedLength() {
-			// A rest element can shift any following element into this slot.
-			elementTypes = tupleArgs[target.FixedLength():]
+			// A rest or variadic element can shift any following element into this slot.
+			startIndex = target.FixedLength()
+			endIndex = len(tupleArgs)
 		}
-		for _, elementType := range elementTypes {
+		for idx := startIndex; idx < endIndex; idx++ {
+			elementType := tupleArgs[idx]
+			if idx < len(elementInfos) && elementInfos[idx].TupleElementFlags()&checker.ElementFlagsVariadic != 0 {
+				// For variadic `...T`, tupleArgs[idx] is the tuple/array type `T`
+				// itself rather than its element type; resolve `T[number]` so
+				// `T extends (string | undefined)[]` or `T extends unknown[]` is
+				// not mistaken for a non-undefined element.
+				elementType = checker.Checker_getIndexTypeOfType(ctx.TypeChecker, elementType, checker.Checker_numberType(ctx.TypeChecker))
+				if elementType == nil {
+					return
+				}
+			}
 			if canBeUndefined(elementType) {
 				return
 			}
@@ -525,15 +553,15 @@ func getPropertyName(be *ast.BindingElement) (string, bool) {
 }
 
 // typeLabel reports `'parameter'` for Parameter nodes and `'property'` for
-// BindingElement nodes. Mirrors upstream's
+// BindingElement and destructuring assignment default nodes. Mirrors upstream's
 // `node.parent.type === Property || ArrayPattern ? 'property' : 'parameter'`
 // without re-checking the parent — the listener routing has already
 // established the kind.
 func typeLabel(node *ast.Node) string {
-	if node.Kind == ast.KindBindingElement {
-		return "property"
+	if node.Kind == ast.KindParameter {
+		return "parameter"
 	}
-	return "parameter"
+	return "property"
 }
 
 // isAnonymousFunctionLike mirrors upstream's
@@ -651,6 +679,14 @@ func removeDefaultFix(node *ast.Node, initializer *ast.Node) rule.RuleFix {
 	case ast.KindBindingElement:
 		if name := node.AsBindingElement().Name(); name != nil {
 			leftEnd = name.End()
+		}
+	case ast.KindShorthandPropertyAssignment:
+		if name := node.AsShorthandPropertyAssignment().Name(); name != nil {
+			leftEnd = name.End()
+		}
+	case ast.KindBinaryExpression:
+		if left := node.AsBinaryExpression().Left; left != nil {
+			leftEnd = left.End()
 		}
 	}
 	return rule.RuleFix{
