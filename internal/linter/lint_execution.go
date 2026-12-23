@@ -229,14 +229,15 @@ func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]
 			runProgram(0, e.options.reservation)
 		} else {
 			budget := max(1, runtime.GOMAXPROCS(0))
-			var memBudget, maxPrograms int
-			var estimates, weights []int
+			var limits schedulingLimits
+			var estimates, weights, checkers []int
 			needsAdmission := false
 			if !e.options.SingleThreaded && len(e.programs) > 1 {
-				memBudget, maxPrograms = effectiveSchedulingLimits(budget)
+				limits = effectiveSchedulingLimits(budget)
 				estimates = make([]int, len(e.programs))
 				weights = make([]int, len(e.programs))
-				totalShards, totalWeight := 0, 0
+				checkers = make([]int, len(e.programs))
+				totalShards, totalWeight, totalCheckers := 0, 0, 0
 				for index, task := range e.programs {
 					if index < len(programSlots) && programSlots[index] != nil && programSlots[index].reuseProject {
 						continue
@@ -244,20 +245,24 @@ func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]
 					preceding := e.typeCheckWork(task.program)
 					estimates[index] = max(estimateProgramLintShards(task, budget), preceding)
 					weights[index] = e.estimateProgramMemoryWeight(task)
+					checkers[index] = e.estimateProgramCheckers(task, preceding)
 					totalShards += estimates[index]
 					totalWeight += weights[index]
+					totalCheckers += checkers[index]
 				}
-				needsAdmission = len(e.programs) > maxPrograms ||
+				needsAdmission = len(e.programs) > limits.maxPrograms ||
 					totalShards > budget ||
-					totalWeight > memBudget
+					totalWeight > limits.memBudget ||
+					(limits.maxActiveCheckers > 0 && totalCheckers > limits.maxActiveCheckers)
 			}
 			if !e.options.SingleThreaded && needsAdmission {
-				runWithWeightedProgramAdmission(
+				admission := newProgramAdmission(budget, limits.maxPrograms, limits.memBudget)
+				admission.maxActiveCheckers = limits.maxActiveCheckers
+				admission.runWithThinRootsAndCheckers(
 					estimates,
 					weights,
-					budget,
-					maxPrograms,
-					memBudget,
+					checkers,
+					nil,
 					runProgram,
 				)
 			} else {
@@ -313,26 +318,38 @@ func estimateProgramLintShards(plan *programLintPlan, maxWorkers int) int {
 	if capable == 0 {
 		return max(1, checkerFreeLintWorkerCount(plain, maxWorkers))
 	}
-	shards := min(capable, programCheckerHint(plan.program))
+	shards := min(capable, max(1, programCheckerHint(plan.program)))
 	if plain > 0 {
 		shards++
 	}
 	return shards
 }
 
-// programCheckerHint reads immutable options without creating or locking a
-// checker. The pool's default shape is a scheduling hint, not a contract.
+// programCheckerHint reads immutable pool/option metadata without creating or
+// locking a checker. Returns 0 for source-only or invalid Programs.
 func programCheckerHint(source *program.Program) int {
-	if source.HasReclaimableCheckerPool() {
-		if hint := source.ConfiguredCheckerCount(); hint > 0 {
+	return source.ConfiguredCheckerCount()
+}
+
+// estimateProgramCheckers returns the checker pool size a native lint plan will
+// instantiate once executed. Both tsgo's default pool and reclaimable pools
+// create their full configured checker slice on the first type-checker access,
+// so any plan with type-checking or at least one checker-backed file reserves
+// the full hint, while checker-free plans reserve 0.
+func (e *lintExecution) estimateProgramCheckers(plan *programLintPlan, preceding int) int {
+	if !plan.program.CanProvideProgramDiagnostics() {
+		return 0
+	}
+	hint := programCheckerHint(plan.program)
+	if preceding > 0 {
+		return hint
+	}
+	for _, file := range plan.files {
+		if file.rules != nil && len(file.rules.native) > 0 && file.hasTypeChecker {
 			return hint
 		}
 	}
-	checkers := 4
-	if configured := source.Options().Checkers; configured != nil {
-		checkers = max(1, *configured)
-	}
-	return checkers
+	return 0
 }
 
 const (
@@ -407,6 +424,7 @@ type scheduledProgramTask struct {
 	index    int
 	estimate int
 	weight   int
+	checkers int
 	thinRoot bool
 	skipped  int
 }
@@ -420,27 +438,160 @@ type liveASTRefs struct {
 	retained int32
 }
 
+// checkerBucket groups LPT-ordered task ranks sharing the same (checkers,
+// thinRoot) admission class so selectNextFromQueueLocked can skip ineligible
+// checker/build classes and jump straight to the earliest eligible rank without
+// scanning intervening incompatible tasks.
+type checkerBucket struct {
+	checkers int
+	thinRoot bool
+	ranks    []int // ascending indices into scheduledProgramQueue.tasks (non-increasing weight)
+	next     []int // path-compressed next pending offset in ranks
+	head     int   // smallest offset in ranks not yet passed by headPos or admitted
+}
+
+type scheduledProgramQueue struct {
+	tasks     []scheduledProgramTask
+	admitted  []bool
+	nextRank  []int // path-compressed next pending rank in tasks
+	head      int
+	remaining int
+	buckets   []checkerBucket // sorted by (checkers asc, thinRoot false < true); nil when checker cap disabled
+}
+
+func newScheduledProgramQueue(tasks []scheduledProgramTask, indexByCheckers bool) *scheduledProgramQueue {
+	nextRank := make([]int, len(tasks))
+	for i := range nextRank {
+		nextRank[i] = i
+	}
+	q := &scheduledProgramQueue{
+		tasks:     tasks,
+		admitted:  make([]bool, len(tasks)),
+		nextRank:  nextRank,
+		remaining: len(tasks),
+	}
+	if !indexByCheckers || len(tasks) <= 1 {
+		return q
+	}
+	type bucketKey struct {
+		checkers int
+		thinRoot bool
+	}
+	byKey := make(map[bucketKey]int, 8)
+	for rank, task := range tasks {
+		key := bucketKey{checkers: task.checkers, thinRoot: task.thinRoot}
+		bi, ok := byKey[key]
+		if !ok {
+			bi = len(q.buckets)
+			byKey[key] = bi
+			q.buckets = append(q.buckets, checkerBucket{
+				checkers: task.checkers,
+				thinRoot: task.thinRoot,
+			})
+		}
+		q.buckets[bi].ranks = append(q.buckets[bi].ranks, rank)
+	}
+	slices.SortFunc(q.buckets, func(left, right checkerBucket) int {
+		if c := cmp.Compare(left.checkers, right.checkers); c != 0 {
+			return c
+		}
+		if left.thinRoot == right.thinRoot {
+			return 0
+		}
+		if !left.thinRoot {
+			return -1
+		}
+		return 1
+	})
+	for bi := range q.buckets {
+		next := make([]int, len(q.buckets[bi].ranks))
+		for i := range next {
+			next[i] = i
+		}
+		q.buckets[bi].next = next
+	}
+	return q
+}
+
+func (q *scheduledProgramQueue) nextLiveRank(rank int) int {
+	root := rank
+	for root < len(q.tasks) {
+		if q.nextRank[root] != root {
+			root = q.nextRank[root]
+			continue
+		}
+		if q.admitted[root] {
+			q.nextRank[root] = root + 1
+			root++
+			continue
+		}
+		break
+	}
+	for rank < root {
+		n := q.nextRank[rank]
+		q.nextRank[rank] = root
+		rank = n
+	}
+	return root
+}
+
+func (q *scheduledProgramQueue) nextLiveBucketOffset(b *checkerBucket, offset int) int {
+	root := offset
+	for root < len(b.ranks) {
+		if b.next[root] != root {
+			root = b.next[root]
+			continue
+		}
+		if q.admitted[b.ranks[root]] {
+			b.next[root] = root + 1
+			root++
+			continue
+		}
+		break
+	}
+	for offset < root {
+		n := b.next[offset]
+		b.next[offset] = root
+		offset = n
+	}
+	return root
+}
+
+func (q *scheduledProgramQueue) peekHead() int {
+	q.head = q.nextLiveRank(q.head)
+	return q.head
+}
+
+func (q *scheduledProgramQueue) markAdmitted(rank int) {
+	q.admitted[rank] = true
+	q.nextRank[rank] = rank + 1
+	q.remaining--
+}
+
 type programAdmission struct {
-	mu               sync.Mutex
-	changed          chan struct{}
-	limit            int
-	maxPrograms      int
-	maxBuilding      int
-	memBudget        int
-	shards           int
-	programs         int
-	building         int
-	activeUnits      int
-	privateMemUsed   int
-	programASTCount  int
-	retainedASTCount int
-	liveASTs         map[*ast.SourceFile]liveASTRefs
+	mu                sync.Mutex
+	changed           chan struct{}
+	limit             int
+	maxPrograms       int
+	maxBuilding       int
+	memBudget         int
+	maxActiveCheckers int
+	shards            int
+	programs          int
+	building          int
+	activeUnits       int
+	activeCheckers    int
+	privateMemUsed    int
+	programASTCount   int
+	retainedASTCount  int
+	liveASTs          map[*ast.SourceFile]liveASTRefs
 }
 
 type programReservation struct {
 	admission           *programAdmission
 	remaining           int                          // protected by admission.mu
 	retained            int                          // minimum capacity until close, protected by admission.mu
+	activeCheckers      int                          // active TypeScript checker slots held by this unit, protected by admission.mu
 	memWeight           int                          // private Program or base plugin weight, protected by admission.mu
 	syntaxWeight        int                          // independent detached syntax-session AST weight, protected by admission.mu
 	pluginBaseWeight    int                          // active post-native syntax-plugin floor, protected by admission.mu
@@ -452,6 +603,7 @@ type programReservation struct {
 	syntaxSessionClosed bool                         // protected by admission.mu
 	holdsProgram        bool                         // protected by admission.mu
 	building            bool                         // protected by admission.mu
+	closed              bool                         // protected by admission.mu
 }
 
 func (a *programAdmission) memUsedLocked() int {
@@ -569,6 +721,16 @@ func (a *programAdmission) runWithThinRoots(
 	thinRoots []bool,
 	run func(int, *programReservation),
 ) {
+	a.runWithThinRootsAndCheckers(estimates, weights, nil, thinRoots, run)
+}
+
+func (a *programAdmission) runWithThinRootsAndCheckers(
+	estimates []int,
+	weights []int,
+	checkers []int,
+	thinRoots []bool,
+	run func(int, *programReservation),
+) {
 	if len(estimates) == 0 {
 		return
 	}
@@ -578,11 +740,16 @@ func (a *programAdmission) runWithThinRoots(
 		if index < len(weights) {
 			weight = max(0, weights[index])
 		}
+		checkerCount := 0
+		if index < len(checkers) {
+			checkerCount = max(0, checkers[index])
+		}
 		thinRoot := index < len(thinRoots) && thinRoots[index]
 		pending[index] = scheduledProgramTask{
 			index:    index,
 			estimate: max(0, estimate),
 			weight:   weight,
+			checkers: checkerCount,
 			thinRoot: thinRoot,
 		}
 	}
@@ -595,13 +762,14 @@ func (a *programAdmission) runWithThinRoots(
 			return cmp.Compare(right.weight, left.weight)
 		})
 	}
+	queue := newScheduledProgramQueue(pending, a.maxActiveCheckers > 0)
 	var workers sync.WaitGroup
 	var panics workerPanic
-	for len(pending) > 0 {
+	for queue.remaining > 0 {
 		if panics.aborted.Load() {
 			break
 		}
-		index, reservation := a.acquireNext(&pending)
+		index, reservation := a.acquireNextFromQueue(queue)
 		if panics.aborted.Load() {
 			reservation.close()
 			break
@@ -617,18 +785,20 @@ func (a *programAdmission) runWithThinRoots(
 	panics.rethrow()
 }
 
-func (a *programAdmission) canFitLocked(weight int, thinRoot bool) bool {
+func (a *programAdmission) canFitLocked(weight int, checkers int, thinRoot bool) bool {
 	needsBuildSlot := a.maxBuilding > 0 && thinRoot
 	return a.activeUnits == 0 || (a.shards < a.limit &&
 		a.programs < a.maxPrograms &&
 		(!needsBuildSlot || a.building < a.maxBuilding) &&
 		a.activeUnits < a.maxPrograms+maxDetachedPluginUnits &&
+		(a.maxActiveCheckers <= 0 || checkers <= 0 || a.activeCheckers+checkers <= a.maxActiveCheckers) &&
 		(a.memBudget <= 0 || a.memUsedLocked()+weight <= a.memBudget))
 }
 
-func (a *programAdmission) reserveLocked(estimate int, weight int, thinRoot bool) *programReservation {
+func (a *programAdmission) reserveLocked(estimate int, weight int, checkers int, thinRoot bool) *programReservation {
 	// Always admit at least one unit when completely empty, including one
-	// larger than the shard or memory budget, guaranteeing forward progress.
+	// larger than the shard, checker, or memory budget, guaranteeing forward progress.
+	checkers = max(0, checkers)
 	tracksBuild := a.maxBuilding > 0 && thinRoot
 	a.shards += estimate
 	a.programs++
@@ -636,54 +806,108 @@ func (a *programAdmission) reserveLocked(estimate int, weight int, thinRoot bool
 		a.building++
 	}
 	a.activeUnits++
+	a.activeCheckers += checkers
 	a.privateMemUsed += weight
 	return &programReservation{
-		admission:    a,
-		remaining:    estimate,
-		memWeight:    weight,
-		holdsProgram: true,
-		building:     tracksBuild,
+		admission:      a,
+		remaining:      estimate,
+		activeCheckers: checkers,
+		memWeight:      weight,
+		holdsProgram:   true,
+		building:       tracksBuild,
 	}
 }
 
-func (a *programAdmission) selectNextLocked(pending *[]scheduledProgramTask) (int, *programReservation, bool) {
-	queue := *pending
-	head := queue[0]
-	if a.canFitLocked(head.weight, head.thinRoot) {
-		*pending = queue[1:]
-		return head.index, a.reserveLocked(head.estimate, head.weight, head.thinRoot), true
+func (a *programAdmission) selectNextFromQueueLocked(q *scheduledProgramQueue) (int, *programReservation, bool) {
+	if q.remaining == 0 {
+		return 0, nil, false
+	}
+	headPos := q.peekHead()
+	head := &q.tasks[headPos]
+	if a.canFitLocked(head.weight, head.checkers, head.thinRoot) {
+		q.markAdmitted(headPos)
+		return head.index, a.reserveLocked(head.estimate, head.weight, head.checkers, head.thinRoot), true
 	}
 	// Non-blocking backfill: search for a lighter unit only when shard and
-	// Program slots are open and head is waiting for memory headroom (or when no
-	// active Program remains while an earlier oversized unit finishes its
-	// detached plugin tail) within head's bounded skip limit.
-	headOversized := a.memBudget > 0 && head.weight > a.memBudget
+	// Program slots are open and head is waiting for memory or checker headroom
+	// (or when no active Program remains while an earlier oversized unit
+	// finishes its detached plugin tail) within head's bounded skip limit.
+	headOversized := (a.memBudget > 0 && head.weight > a.memBudget) ||
+		(a.maxActiveCheckers > 0 && head.checkers > a.maxActiveCheckers)
 	if (!headOversized || a.programs == 0) &&
 		head.skipped < min(a.maxPrograms, maxBackfillSkips) &&
 		a.shards < a.limit &&
 		a.programs < a.maxPrograms &&
 		a.activeUnits < a.maxPrograms+maxDetachedPluginUnits &&
-		a.memBudget > 0 {
-		remainingBudget := a.memBudget - a.memUsedLocked()
-		j := 1 + sort.Search(len(queue)-1, func(k int) bool {
-			return queue[1+k].weight <= remainingBudget
-		})
-		for ; j < len(queue); j++ {
-			if a.canFitLocked(queue[j].weight, queue[j].thinRoot) {
-				chosen := queue[j]
-				queue[0].skipped++
-				*pending = slices.Delete(queue, j, j+1)
-				return chosen.index, a.reserveLocked(chosen.estimate, chosen.weight, chosen.thinRoot), true
+		(a.memBudget > 0 || a.maxActiveCheckers > 0) {
+		minRank := headPos + 1
+		if a.memBudget > 0 && minRank < len(q.tasks) {
+			remainingBudget := a.memBudget - a.memUsedLocked()
+			minRank += sort.Search(len(q.tasks)-minRank, func(k int) bool {
+				return q.tasks[minRank+k].weight <= remainingBudget
+			})
+		}
+		if minRank >= len(q.tasks) {
+			return 0, nil, false
+		}
+		if len(q.buckets) > 0 {
+			remainingCheckers := a.maxActiveCheckers - a.activeCheckers
+			buildFull := a.maxBuilding > 0 && a.building >= a.maxBuilding
+			bestRank := len(q.tasks)
+			for bi := range q.buckets {
+				b := &q.buckets[bi]
+				if b.checkers > 0 && b.checkers > remainingCheckers {
+					break
+				}
+				if buildFull && b.thinRoot {
+					continue
+				}
+				for b.head < len(b.ranks) && b.ranks[b.head] <= headPos {
+					b.head++
+				}
+				b.head = q.nextLiveBucketOffset(b, b.head)
+				if b.head >= len(b.ranks) || b.ranks[b.head] >= bestRank {
+					continue
+				}
+				lo := b.head
+				if b.ranks[lo] < minRank {
+					lo += sort.Search(len(b.ranks)-lo, func(k int) bool {
+						return b.ranks[lo+k] >= minRank
+					})
+				}
+				for k := q.nextLiveBucketOffset(b, lo); k < len(b.ranks) && b.ranks[k] < bestRank; k = q.nextLiveBucketOffset(b, k+1) {
+					rank := b.ranks[k]
+					task := q.tasks[rank]
+					if a.canFitLocked(task.weight, task.checkers, task.thinRoot) {
+						bestRank = rank
+						break
+					}
+				}
+			}
+			if bestRank < len(q.tasks) {
+				chosen := q.tasks[bestRank]
+				head.skipped++
+				q.markAdmitted(bestRank)
+				return chosen.index, a.reserveLocked(chosen.estimate, chosen.weight, chosen.checkers, chosen.thinRoot), true
+			}
+			return 0, nil, false
+		}
+		for rank := q.nextLiveRank(minRank); rank < len(q.tasks); rank = q.nextLiveRank(rank + 1) {
+			task := q.tasks[rank]
+			if a.canFitLocked(task.weight, task.checkers, task.thinRoot) {
+				head.skipped++
+				q.markAdmitted(rank)
+				return task.index, a.reserveLocked(task.estimate, task.weight, task.checkers, task.thinRoot), true
 			}
 		}
 	}
 	return 0, nil, false
 }
 
-func (a *programAdmission) acquireNext(pending *[]scheduledProgramTask) (int, *programReservation) {
+func (a *programAdmission) acquireNextFromQueue(q *scheduledProgramQueue) (int, *programReservation) {
 	for {
 		a.mu.Lock()
-		index, res, ok := a.selectNextLocked(pending)
+		index, res, ok := a.selectNextFromQueueLocked(q)
 		a.mu.Unlock()
 		if ok {
 			return index, res
@@ -942,6 +1166,17 @@ func (r *programReservation) finishBuild(actualWeight int) {
 // exact units solo, discounting only ASTs currently co-owned by another live
 // Program and automatically transferring base ownership if the first closes).
 func (r *programReservation) finishBuildWithASTs(actualFullWeight int, asts []*ast.SourceFile) {
+	r.finishBuildWithASTsAndCheckers(actualFullWeight, asts, -1)
+}
+
+// finishBuildWithASTsAndCheckers reconciles both the constructed Program's
+// memory weight and its actual live checker count (when actualCheckers >= 0),
+// releasing unused pre-reserved checker slots immediately without blocking.
+func (r *programReservation) finishBuildWithASTsAndCheckers(
+	actualFullWeight int,
+	asts []*ast.SourceFile,
+	actualCheckers int,
+) {
 	if r == nil {
 		return
 	}
@@ -975,6 +1210,14 @@ func (r *programReservation) finishBuildWithASTs(actualFullWeight int, asts []*a
 		if a.memUsedLocked() < prevTotal {
 			woke = true
 		}
+		if actualCheckers >= 0 && actualCheckers != r.activeCheckers {
+			prevCheckers := r.activeCheckers
+			a.activeCheckers += actualCheckers - r.activeCheckers
+			r.activeCheckers = actualCheckers
+			if actualCheckers < prevCheckers {
+				woke = true
+			}
+		}
 	}
 	if woke {
 		a.notify()
@@ -984,9 +1227,9 @@ func (r *programReservation) finishBuildWithASTs(actualFullWeight int, asts []*a
 // downgradeTypedAfterNative releases the active Program compute slot and excess
 // native shards once pre-native diagnostics and native lint have joined, while
 // keeping the typed Program's shared SourceFile ASTs registered until close,
-// keeping any sibling syntax-only cache additive, and deducting only the weight
-// of checker instances actually reclaimed.
-func (r *programReservation) downgradeTypedAfterNative(retainedShards int, reclaimedCheckerWeight int) {
+// keeping any sibling syntax-only cache additive, and deducting only the count
+// and weight of checker instances actually reclaimed.
+func (r *programReservation) downgradeTypedAfterNative(retainedShards int, reclaimedCheckers int, reclaimedCheckerWeight int) {
 	if r == nil {
 		return
 	}
@@ -1006,6 +1249,11 @@ func (r *programReservation) downgradeTypedAfterNative(retainedShards int, recla
 	a.shards -= r.remaining - retainedShards
 	r.remaining = retainedShards
 	r.retained = retainedShards
+	if reclaimedCheckers > 0 {
+		deductCheckers := min(r.activeCheckers, reclaimedCheckers)
+		a.activeCheckers -= deductCheckers
+		r.activeCheckers -= deductCheckers
+	}
 	if reclaimedCheckerWeight > 0 {
 		deduct := min(r.memWeight, reclaimedCheckerWeight)
 		a.privateMemUsed -= deduct
@@ -1042,6 +1290,10 @@ func (r *programReservation) downgradeAfterNativeWithRetainedASTs(
 	}
 	r.holdsProgram = false
 	a.programs--
+	if r.activeCheckers > 0 {
+		a.activeCheckers -= r.activeCheckers
+		r.activeCheckers = 0
+	}
 	retainedShards = max(0, min(retainedShards, r.remaining))
 	a.shards -= r.remaining - retainedShards
 	r.remaining = retainedShards
@@ -1078,11 +1330,22 @@ func (r *programReservation) downgradeAfterNativeWithRetainedASTs(
 // It returns retained capacity, resident memory weight, and work skipped by an
 // abnormal exit, and only then releases the unit and any active Program slot.
 func (r *programReservation) close() {
+	if r == nil {
+		return
+	}
 	a := r.admission
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if r.closed {
+		return
+	}
+	r.closed = true
 	r.syntaxSessionClosed = true
 	a.shards -= r.remaining
+	r.remaining = 0
+	r.retained = 0
+	a.activeCheckers -= r.activeCheckers
+	r.activeCheckers = 0
 	a.privateMemUsed -= r.memWeight + r.syntaxWeight
 	r.memWeight = 0
 	r.syntaxWeight = 0

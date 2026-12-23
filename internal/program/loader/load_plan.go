@@ -297,10 +297,9 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 		var plannedCheckers int
 		var poolFactory func(*compiler.Program) compiler.CheckerPool
 		if request.OneShot && request.Scope != AllDeclared {
-			plannedCheckers = lintprogram.PlannedCheckerCount(
+			plannedCheckers = lintprogram.PlannedCheckerCountUpperBound(
 				request.SingleThreaded,
 				len(files),
-				rootFileCount,
 				parsed.CompilerOptions(),
 			)
 			poolFactory = lintprogram.NewReclaimableCheckerPoolFactory(len(files), reclaimableTargetPaths(files))

@@ -8,6 +8,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/web-infra-dev/rslint/internal/linter"
+	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	programLoader "github.com/web-infra-dev/rslint/internal/program/loader"
 )
 
@@ -52,7 +53,7 @@ func GenerationLoads(
 		} else if load.Options != nil {
 			checkers = 4 // Preserve the compiler's default pool, including zero-target Programs.
 			if load.Options.Checkers != nil {
-				checkers = max(1, *load.Options.Checkers)
+				checkers = lintprogram.PlannedCheckerCountUpperBound(false, 0, load.Options)
 			}
 		}
 		result[index] = linter.GenerationLoad{

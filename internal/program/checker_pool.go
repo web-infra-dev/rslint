@@ -48,6 +48,27 @@ func PlannedCheckerCount(
 	return max(1, min((max(1, demand)+grain-1)/grain, capCount, effectiveFiles))
 }
 
+// PlannedCheckerCountUpperBound returns an unconditional upper bound on
+// PlannedCheckerCount(singleThreaded, targetCount, actualFileCount, options)
+// across all actualFileCount >= 0. Pre-load admission reserves this upper bound
+// so post-load reconciliation only returns unused checker slots rather than
+// under-reserving when transitive imports or lib.*.d.ts expand the graph, or
+// when deduplicated roots reduce actualFileCount below largeGraphFileThreshold.
+func PlannedCheckerCountUpperBound(
+	singleThreaded bool,
+	targetCount int,
+	options *core.CompilerOptions,
+) int {
+	if singleThreaded {
+		return 1
+	}
+	if options != nil && options.Checkers != nil {
+		return max(1, min(*options.Checkers, maxExplicitCheckers))
+	}
+	demand := max(0, targetCount)
+	return max(1, min((max(1, demand)+minTargetsPerChecker-1)/minTargetsPerChecker, defaultMaxCheckers))
+}
+
 // NewReclaimableCheckerPoolFactory returns a CreateCheckerPool callback for
 // one-shot lint Programs that right-sizes checker count to targetCount,
 // balances multi-checker slots across targetPaths, and supports post-native

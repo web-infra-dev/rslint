@@ -6,6 +6,7 @@ import (
 	"math"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/bundled"
+	"github.com/microsoft/TypeScript/tsc/shim/compiler"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
@@ -1235,7 +1237,7 @@ func TestWeightedProgramAdmissionRespectsMemoryBudgetAndCloseLifetime(t *testing
 					case 0:
 						reservation.retainUntilClose(4)
 						reservation.ready(4)
-						reservation.downgradeTypedAfterNative(1, 0)
+						reservation.downgradeTypedAfterNative(1, 0, 0)
 						close(downgraded)
 						<-releaseFirst
 					case 1:
@@ -1717,39 +1719,39 @@ func TestWeightedProgramAdmissionSkipsBackfillScanWhenSlotsFull(t *testing.T) {
 		admission := newProgramAdmission(16, 4, 1650)
 		var held []*programReservation
 		for range 4 {
-			held = append(held, admission.reserveLocked(1, 300, false))
+			held = append(held, admission.reserveLocked(1, 300, 0, false))
 		}
 		defer func() {
 			for _, res := range held {
 				res.close()
 			}
 		}()
-		pending := []scheduledProgramTask{
+		q := newScheduledProgramQueue([]scheduledProgramTask{
 			{index: 4, estimate: 1, weight: 600},
 			{index: 5, estimate: 1, weight: 10},
+		}, false)
+		if _, res, ok := admission.selectNextFromQueueLocked(q); ok || res != nil {
+			t.Fatal("selectNextFromQueueLocked admitted a backfill task while all Program slots were occupied")
 		}
-		if _, res, ok := admission.selectNextLocked(&pending); ok || res != nil {
-			t.Fatal("selectNextLocked admitted a backfill task while all Program slots were occupied")
-		}
-		if len(pending) != 2 || pending[0].skipped != 0 {
-			t.Fatalf("full Program slots touched queue state: len=%d skipped=%d", len(pending), pending[0].skipped)
+		if q.remaining != 2 || q.tasks[0].skipped != 0 {
+			t.Fatalf("full Program slots touched queue state: remaining=%d skipped=%d", q.remaining, q.tasks[0].skipped)
 		}
 	})
 
 	t.Run("shard-slots-full", func(t *testing.T) {
 		admission := newProgramAdmission(4, 4, 1650)
-		held := admission.reserveLocked(4, 300, false)
+		held := admission.reserveLocked(4, 300, 0, false)
 		defer held.close()
 
-		pending := []scheduledProgramTask{
+		q := newScheduledProgramQueue([]scheduledProgramTask{
 			{index: 1, estimate: 1, weight: 1500},
 			{index: 2, estimate: 1, weight: 10},
+		}, false)
+		if _, res, ok := admission.selectNextFromQueueLocked(q); ok || res != nil {
+			t.Fatal("selectNextFromQueueLocked admitted a backfill task while all shard slots were occupied")
 		}
-		if _, res, ok := admission.selectNextLocked(&pending); ok || res != nil {
-			t.Fatal("selectNextLocked admitted a backfill task while all shard slots were occupied")
-		}
-		if len(pending) != 2 || pending[0].skipped != 0 {
-			t.Fatalf("full shard slots touched queue state: len=%d skipped=%d", len(pending), pending[0].skipped)
+		if q.remaining != 2 || q.tasks[0].skipped != 0 {
+			t.Fatalf("full shard slots touched queue state: remaining=%d skipped=%d", q.remaining, q.tasks[0].skipped)
 		}
 	})
 }
@@ -1758,7 +1760,7 @@ func BenchmarkWeightedProgramAdmissionSlotsFull(b *testing.B) {
 	admission := newProgramAdmission(16, 4, 1650)
 	var held []*programReservation
 	for range 4 {
-		held = append(held, admission.reserveLocked(1, 300, false))
+		held = append(held, admission.reserveLocked(1, 300, 0, false))
 	}
 	defer func() {
 		for _, res := range held {
@@ -1770,11 +1772,12 @@ func BenchmarkWeightedProgramAdmissionSlotsFull(b *testing.B) {
 		pending[i] = scheduledProgramTask{index: i, estimate: 1, weight: 10}
 	}
 	pending[0].weight = 600
+	q := newScheduledProgramQueue(pending, false)
 
 	b.ReportAllocs()
 	b.ResetTimer()
 	for range b.N {
-		if _, _, ok := admission.selectNextLocked(&pending); ok {
+		if _, _, ok := admission.selectNextFromQueueLocked(q); ok {
 			b.Fatal("unexpected admission while slots full")
 		}
 	}
@@ -1809,11 +1812,13 @@ func TestComputeProgramSchedulingLimits(t *testing.T) {
 		{sysmem.MemoryLimit{Bytes: 8 * gib, Known: true}, 8, defaultProgramMemoryBudget, 4},
 		{sysmem.MemoryLimit{Bytes: 12 * gib, Known: true}, 8, 2125, 4},
 		{sysmem.MemoryLimit{Bytes: 16 * gib, Known: true}, 12, 2600, 4},
-		{sysmem.MemoryLimit{Bytes: 24 * gib, Known: true}, 12, 2850, 4},
-		{sysmem.MemoryLimit{Bytes: 32 * gib, Known: true}, 16, 3100, 4},
-		{sysmem.MemoryLimit{Bytes: 48 * gib, Known: true}, 18, 3600, 4},
-		{sysmem.MemoryLimit{Bytes: 64 * gib, Known: true}, 18, 3600, 4},
-		{sysmem.MemoryLimit{Bytes: math.MaxUint64, Known: true}, 18, 3600, 4},
+		{sysmem.MemoryLimit{Bytes: 24 * gib, Known: true}, 12, 3100, 4},
+		{sysmem.MemoryLimit{Bytes: 32 * gib, Known: true}, 16, 3600, 5},
+		{sysmem.MemoryLimit{Bytes: 48 * gib, Known: true}, 18, 4800, 6},
+		{sysmem.MemoryLimit{Bytes: 64 * gib, Known: true}, 4, 2600, 4},
+		{sysmem.MemoryLimit{Bytes: 64 * gib, Known: true}, 18, 6000, 6},
+		{sysmem.MemoryLimit{Bytes: 96 * gib, Known: true}, 18, 7200, 6},
+		{sysmem.MemoryLimit{Bytes: math.MaxUint64, Known: true}, 18, 7200, 6},
 	}
 	for _, tc := range cases {
 		gotBudget, gotProg := computeProgramSchedulingLimits(tc.limit, tc.procs)
@@ -1984,5 +1989,797 @@ func TestSingleThreadedPipelineSkipsMemoryLimitProbe(t *testing.T) {
 	}
 	if got := probes.Load(); got != 0 {
 		t.Fatalf("SingleThreaded pipeline probed hostMemoryLimitBytes %d times, want 0", got)
+	}
+}
+
+func TestComputeSchedulingLimitsSymmetricRAMAndCPUMonotonicity(t *testing.T) {
+	ramTiers := []sysmem.MemoryLimit{
+		{Bytes: 0, Known: true},
+		{Bytes: 2 * gib, Known: true},
+		{Bytes: 4 * gib, Known: true},
+		{Bytes: 8 * gib, Known: true},
+		{Bytes: 16 * gib, Known: true},
+		{Bytes: 32 * gib, Known: true},
+		{Bytes: 48 * gib, Known: true},
+		{Bytes: 64 * gib, Known: true},
+		{Bytes: 96 * gib, Known: true},
+		{Bytes: math.MaxUint64, Known: true},
+	}
+	cpuTiers := []int{-1, 0, 1, 2, 3, 4, 6, 8, 12, 16, 32, math.MaxInt / 2, math.MaxInt}
+
+	for r, ram := range ramTiers {
+		for c, cpu := range cpuTiers {
+			got := computeSchedulingLimits(ram, cpu)
+			if got.memBudget <= 0 || got.maxPrograms <= 0 || got.maxActiveCheckers < 4 {
+				t.Fatalf("computeSchedulingLimits(%+v, cpu=%d) = %+v, invalid non-positive limit", ram, cpu, got)
+			}
+			if r > 0 {
+				prev := computeSchedulingLimits(ramTiers[r-1], cpu)
+				if got.memBudget < prev.memBudget || got.maxPrograms < prev.maxPrograms || got.maxActiveCheckers < prev.maxActiveCheckers {
+					t.Fatalf("RAM monotonicity violated at (%+v, cpu=%d): %+v < %+v", ram, cpu, got, prev)
+				}
+			}
+			if c > 0 {
+				prev := computeSchedulingLimits(ram, cpuTiers[c-1])
+				if got.memBudget < prev.memBudget || got.maxPrograms < prev.maxPrograms || got.maxActiveCheckers < prev.maxActiveCheckers {
+					t.Fatalf("CPU monotonicity violated at (%+v, cpu=%d): %+v < %+v", ram, cpu, got, prev)
+				}
+			}
+		}
+	}
+
+	// Verify 4-core high-RAM container bounds (matches 4-vCPU CI runners on big hosts).
+	p4 := computeSchedulingLimits(sysmem.MemoryLimit{Bytes: 64 * gib, Known: true}, 4)
+	if p4.memBudget != standardProgramMemoryBudget || p4.maxPrograms != 4 || p4.maxActiveCheckers != 8 {
+		t.Fatalf("64 GiB / 4 cores = %+v, want budget=%d maxPrograms=4 maxActiveCheckers=8", p4, standardProgramMemoryBudget)
+	}
+	p8 := computeSchedulingLimits(sysmem.MemoryLimit{Bytes: 64 * gib, Known: true}, 8)
+	if p8.maxActiveCheckers != standardMaxActiveCheckers {
+		t.Fatalf("64 GiB / 8 cores maxActiveCheckers = %d, want %d", p8.maxActiveCheckers, standardMaxActiveCheckers)
+	}
+}
+
+func TestProgramAdmissionActiveCheckersCapReconciliationAndDowngrade(t *testing.T) {
+	t.Run("enforces maxActiveCheckers and backfills checker-free work", func(t *testing.T) {
+		firstStarted := make(chan struct{})
+		syntaxRan := make(chan struct{}, 1)
+		releaseFirst := make(chan struct{})
+		unblockFirst := sync.OnceFunc(func() { close(releaseFirst) })
+		finished := make(chan struct{})
+		t.Cleanup(func() {
+			unblockFirst()
+			joinProgramAdmissionTestWorker(t, finished)
+		})
+
+		admission := newProgramAdmission(16, 4, 4000)
+		admission.maxActiveCheckers = 4
+		var active, peak atomic.Int32
+
+		go func() {
+			defer close(finished)
+			admission.runWithThinRootsAndCheckers(
+				[]int{4, 4, 1},
+				[]int{1000, 900, 100},
+				[]int{4, 4, 0},
+				nil,
+				func(index int, _ *programReservation) {
+					if index == 2 {
+						syntaxRan <- struct{}{}
+						return
+					}
+					cur := active.Add(4)
+					for {
+						prev := peak.Load()
+						if cur <= prev || peak.CompareAndSwap(prev, cur) {
+							break
+						}
+					}
+					defer active.Add(-4)
+					if index == 0 {
+						close(firstStarted)
+						<-releaseFirst
+					}
+				},
+			)
+		}()
+
+		select {
+		case <-firstStarted:
+		case <-time.After(5 * time.Second):
+			t.Fatal("first typed unit did not start")
+		}
+		select {
+		case <-syntaxRan:
+		case <-time.After(5 * time.Second):
+			t.Fatal("checker-free unit should backfill while maxActiveCheckers is full")
+		}
+		unblockFirst()
+		joinProgramAdmissionTestWorker(t, finished)
+		if got := peak.Load(); got != 4 {
+			t.Fatalf("peak concurrent active checkers = %d, want 4", got)
+		}
+	})
+
+	t.Run("finishBuildWithASTsAndCheckers and downgradeTypedAfterNative release reclaimed slots", func(t *testing.T) {
+		secondEntered := make(chan struct{}, 1)
+		thirdEntered := make(chan struct{}, 1)
+		releaseAll := make(chan struct{})
+		unblockAll := sync.OnceFunc(func() { close(releaseAll) })
+		finished := make(chan struct{})
+		t.Cleanup(func() {
+			unblockAll()
+			joinProgramAdmissionTestWorker(t, finished)
+		})
+
+		admission := newProgramAdmission(16, 4, 4000)
+		admission.maxActiveCheckers = 5
+
+		go func() {
+			defer close(finished)
+			admission.runWithThinRootsAndCheckers(
+				[]int{4, 3, 4},
+				[]int{1000, 900, 800},
+				[]int{4, 3, 4},
+				nil,
+				func(index int, reservation *programReservation) {
+					switch index {
+					case 0:
+						// Shrinks 4 -> 2 post-build, waking index 1 (3 checkers -> total 5).
+						reservation.finishBuildWithASTsAndCheckers(1000, nil, 2)
+						<-secondEntered
+						// Reclaim 1 checker on typed-plugin downgrade -> total 4; still blocks index 2 (4+4 > 5).
+						reservation.downgradeTypedAfterNative(1, 1, 0)
+						<-releaseAll
+					case 1:
+						secondEntered <- struct{}{}
+						// Releases all 3 checkers on syntax-only plugin downgrade -> total 1; wakes index 2 (1+4 <= 5).
+						// Without index 0's typed-plugin release (2+4 > 5), index 2 could not enter.
+						reservation.downgradeAfterNative(1, 100)
+						<-releaseAll
+					case 2:
+						thirdEntered <- struct{}{}
+					}
+				},
+			)
+		}()
+
+		select {
+		case <-thirdEntered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("third unit did not start after earlier checker slots were released")
+		}
+		unblockAll()
+		joinProgramAdmissionTestWorker(t, finished)
+		if admission.activeCheckers != 0 {
+			t.Fatalf("admission.activeCheckers after run = %d, want 0", admission.activeCheckers)
+		}
+	})
+
+	t.Run("oversized checker load still makes forward progress when activeUnits == 0", func(t *testing.T) {
+		admission := newProgramAdmission(16, 4, 4000)
+		admission.maxActiveCheckers = 4
+		ran := 0
+		admission.runWithThinRootsAndCheckers(
+			[]int{8},
+			[]int{500},
+			[]int{8},
+			nil,
+			func(_ int, res *programReservation) {
+				ran++
+				// Verify close is idempotent and nil-safe even if called early.
+				res.close()
+				res.close()
+			},
+		)
+		var nilRes *programReservation
+		nilRes.close()
+		if ran != 1 || admission.activeCheckers != 0 || admission.activeUnits != 0 || admission.shards != 0 {
+			t.Fatalf("ran=%d activeCheckers=%d activeUnits=%d shards=%d, want 1/0/0/0",
+				ran, admission.activeCheckers, admission.activeUnits, admission.shards)
+		}
+	})
+}
+
+func createMultithreadedTestProgram(
+	t *testing.T,
+	dir string,
+	sourceFiles map[string]string,
+	compilerOptions string,
+) (*compiler.Program, map[string]string) {
+	t.Helper()
+	overlay := make(map[string]string, len(sourceFiles)+1)
+	filesJSON := make([]string, 0, len(sourceFiles))
+	paths := make(map[string]string, len(sourceFiles))
+	for name, content := range sourceFiles {
+		full := tspath.ResolvePath(dir, name)
+		overlay[full] = content
+		paths[name] = full
+		filesJSON = append(filesJSON, fmt.Sprintf("%q", name))
+	}
+	slices.Sort(filesJSON)
+	overlay[tspath.ResolvePath(dir, "tsconfig.json")] = fmt.Sprintf(
+		`{"compilerOptions":%s,"files":[%s]}`,
+		compilerOptions,
+		strings.Join(filesJSON, ","),
+	)
+	fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), overlay)
+	cp, err := hostfs.CreateProgram(false, fsys, dir, "tsconfig.json", hostfs.CreateCompilerHost(dir, fsys))
+	if err != nil {
+		t.Fatalf("CreateProgram(%s): %v", dir, err)
+	}
+	return cp, paths
+}
+
+func TestRunPipelineEnforcesMaxActiveCheckersOnLowCoreHosts(t *testing.T) {
+	prevLimit := hostMemoryLimit
+	hostMemoryLimit = func() sysmem.MemoryLimit {
+		return sysmem.MemoryLimit{Bytes: 64 * gib, Known: true}
+	}
+	t.Cleanup(func() { hostMemoryLimit = prevLimit })
+
+	// 2 cores => cpuActiveCheckersCap(2) = 4, even on a 64 GiB host.
+	prevProcs := runtime.GOMAXPROCS(2)
+	t.Cleanup(func() { runtime.GOMAXPROCS(prevProcs) })
+
+	firstEntered := make(chan struct{})
+	secondEntered := make(chan struct{}, 1)
+	releaseFirst := make(chan struct{})
+	unblockFirst := sync.OnceFunc(func() { close(releaseFirst) })
+	finished := make(chan struct{})
+	t.Cleanup(func() {
+		unblockFirst()
+		joinProgramAdmissionTestWorker(t, finished)
+	})
+
+	var active, peak atomic.Int32
+	loads := make([]GenerationLoad, 2)
+	for i := range loads {
+		idx := i
+		cp, paths := createMultithreadedTestProgram(
+			t,
+			fmt.Sprintf("/virtual-lowcore-%d", idx),
+			map[string]string{
+				"a.ts": "export const a = 1;",
+				"b.ts": "export const b = 2;",
+				"c.ts": "export const c = 3;",
+				"d.ts": "export const d = 4;",
+			},
+			`{"noLib":true,"types":[]}`,
+		)
+		progs := wrapTestPrograms(cp)
+		if got := progs[0].ConfiguredCheckerCount(); got != 4 {
+			t.Fatalf("4-file multithreaded Program ConfiguredCheckerCount() = %d, want 4", got)
+		}
+		targetPath := paths["a.ts"]
+		loads[i] = GenerationLoad{
+			TargetCount:   1,
+			RootFileCount: 4,
+			CheckerCount:  4,
+			Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
+				// Return a nil ReleaseFunc (matching CLI GenerationLoads) so
+				// ready(1) drops load 0's active shards from 4 -> 1 < limit(2),
+				// leaving maxActiveCheckers == 4 as the sole gate blocking load 1.
+				return Generation{
+					Native: NativeGeneration{
+						Programs:         progs,
+						TargetsByProgram: [][]string{{targetPath}},
+						RulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+							return []rule.ConfiguredRule{{
+								Name: "native/hold",
+								Run: func(rule.RuleContext) rule.RuleListeners {
+									cur := active.Add(1)
+									for {
+										prev := peak.Load()
+										if cur <= prev || peak.CompareAndSwap(prev, cur) {
+											break
+										}
+									}
+									defer active.Add(-1)
+									if idx == 0 {
+										close(firstEntered)
+										<-releaseFirst
+									} else {
+										secondEntered <- struct{}{}
+									}
+									return nil
+								},
+							}}
+						},
+					},
+					Target: TargetProjection{
+						ReadText: func(_ string, source ast.SourceFileLike) (string, error) { return source.Text(), nil },
+					},
+				}, nil, nil
+			},
+		}
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		defer close(finished)
+		_, err := RunPipeline(
+			context.Background(),
+			NewLintRequest(
+				pipelinePlanProvider{plan: GenerationPlan{Loads: loads}},
+				ObservationPolicy{ProgramExecution: ProgramComplete},
+				nil,
+			),
+		)
+		done <- err
+	}()
+
+	select {
+	case <-firstEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first load did not enter")
+	}
+	select {
+	case <-secondEntered:
+		t.Fatal("second 4-checker load admitted concurrently despite GOMAXPROCS=2 maxActiveCheckers=4")
+	case <-time.After(30 * time.Millisecond):
+	}
+	unblockFirst()
+	if err := <-done; err != nil {
+		t.Fatalf("RunPipeline: %v", err)
+	}
+	if got := peak.Load(); got != 1 {
+		t.Fatalf("peak concurrent 4-checker loads on GOMAXPROCS=2 = %d, want 1", got)
+	}
+}
+
+func TestRunLinterPreloadedMultithreadedProgramsRespectFileCountCheckerCap(t *testing.T) {
+	prevLimit := hostMemoryLimit
+	hostMemoryLimit = func() sysmem.MemoryLimit {
+		return sysmem.MemoryLimit{Bytes: 64 * gib, Known: true}
+	}
+	t.Cleanup(func() { hostMemoryLimit = prevLimit })
+
+	// 2 cores => maxActiveCheckers = 4, maxPrograms = 2.
+	prevProcs := runtime.GOMAXPROCS(2)
+	t.Cleanup(func() { runtime.GOMAXPROCS(prevProcs) })
+
+	t.Run("two 1-file multithreaded noLib programs overlap because each pool has 1 checker", func(t *testing.T) {
+		cpA, pathsA := createMultithreadedTestProgram(t, "/virtual-1file-a", map[string]string{"a.ts": "export const a = 1;"}, `{"noLib":true,"types":[]}`)
+		cpB, pathsB := createMultithreadedTestProgram(t, "/virtual-1file-b", map[string]string{"b.ts": "export const b = 2;"}, `{"noLib":true,"types":[]}`)
+		progs := wrapTestPrograms(cpA, cpB)
+		for i, p := range progs {
+			if got := p.ConfiguredCheckerCount(); got != 1 {
+				t.Fatalf("1-file program[%d].ConfiguredCheckerCount() = %d, want 1", i, got)
+			}
+		}
+
+		bothEntered := make(chan struct{})
+		markBoth := sync.OnceFunc(func() { close(bothEntered) })
+		release := make(chan struct{})
+		unblock := sync.OnceFunc(func() { close(release) })
+		finished := make(chan struct{})
+		t.Cleanup(func() {
+			unblock()
+			joinProgramAdmissionTestWorker(t, finished)
+		})
+
+		var active, peak atomic.Int32
+		plan, err := PrepareLintPlan(PrepareLintPlanOptions{
+			Programs:         progs,
+			TargetsByProgram: [][]string{{pathsA["a.ts"]}, {pathsB["b.ts"]}},
+			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+				return []rule.ConfiguredRule{{
+					Name:             "native/typed-hold",
+					RequiresTypeInfo: true,
+					Run: func(rule.RuleContext) rule.RuleListeners {
+						cur := active.Add(1)
+						for {
+							prev := peak.Load()
+							if cur <= prev || peak.CompareAndSwap(prev, cur) {
+								break
+							}
+						}
+						if cur == 2 {
+							markBoth()
+						}
+						<-release
+						active.Add(-1)
+						return nil
+					},
+				}}
+			},
+		})
+		if err != nil {
+			t.Fatalf("PrepareLintPlan: %v", err)
+		}
+
+		done := make(chan error, 1)
+		go func() {
+			defer close(finished)
+			_, runErr := RunLinter(RunLinterOptions{
+				LintPlan: plan,
+				Consumer: rule.DiagnosticConsumer{Report: func(rule.RuleDiagnostic) {}},
+			})
+			done <- runErr
+		}()
+
+		select {
+		case <-bothEntered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("two 1-file multithreaded programs did not run concurrently under maxActiveCheckers=4")
+		}
+		unblock()
+		if err := <-done; err != nil {
+			t.Fatalf("RunLinter: %v", err)
+		}
+		if got := peak.Load(); got != 2 {
+			t.Fatalf("peak concurrent 1-file programs = %d, want 2", got)
+		}
+	})
+
+	t.Run("two 4-file multithreaded programs serialize under maxActiveCheckers=4", func(t *testing.T) {
+		files := map[string]string{
+			"a.ts": "export const a = 1;",
+			"b.ts": "export const b = 2;",
+			"c.ts": "export const c = 3;",
+			"d.ts": "export const d = 4;",
+		}
+		cpA, pathsA := createMultithreadedTestProgram(t, "/virtual-4file-a", files, `{"noLib":true,"types":[]}`)
+		cpB, pathsB := createMultithreadedTestProgram(t, "/virtual-4file-b", files, `{"noLib":true,"types":[]}`)
+		progs := wrapTestPrograms(cpA, cpB)
+		for i, p := range progs {
+			if got := p.ConfiguredCheckerCount(); got != 4 {
+				t.Fatalf("4-file program[%d].ConfiguredCheckerCount() = %d, want 4", i, got)
+			}
+		}
+
+		firstEntered := make(chan struct{})
+		secondEntered := make(chan struct{}, 1)
+		releaseFirst := make(chan struct{})
+		unblockFirst := sync.OnceFunc(func() { close(releaseFirst) })
+		finished := make(chan struct{})
+		t.Cleanup(func() {
+			unblockFirst()
+			joinProgramAdmissionTestWorker(t, finished)
+		})
+
+		var active, peak atomic.Int32
+		plan, err := PrepareLintPlan(PrepareLintPlanOptions{
+			Programs:         progs,
+			TargetsByProgram: [][]string{{pathsA["a.ts"]}, {pathsB["a.ts"]}},
+			GetRulesForFile: func(sf *ast.SourceFile) []rule.ConfiguredRule {
+				isFirst := sf.FileName().AsString() == pathsA["a.ts"]
+				return []rule.ConfiguredRule{{
+					Name:             "native/typed-hold",
+					RequiresTypeInfo: true,
+					Run: func(rule.RuleContext) rule.RuleListeners {
+						cur := active.Add(1)
+						for {
+							prev := peak.Load()
+							if cur <= prev || peak.CompareAndSwap(prev, cur) {
+								break
+							}
+						}
+						defer active.Add(-1)
+						if isFirst {
+							close(firstEntered)
+							<-releaseFirst
+						} else {
+							secondEntered <- struct{}{}
+						}
+						return nil
+					},
+				}}
+			},
+		})
+		if err != nil {
+			t.Fatalf("PrepareLintPlan: %v", err)
+		}
+
+		done := make(chan error, 1)
+		go func() {
+			defer close(finished)
+			_, runErr := RunLinter(RunLinterOptions{
+				LintPlan: plan,
+				Consumer: rule.DiagnosticConsumer{Report: func(rule.RuleDiagnostic) {}},
+			})
+			done <- runErr
+		}()
+
+		select {
+		case <-firstEntered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("first 4-file program did not enter")
+		}
+		select {
+		case <-secondEntered:
+			t.Fatal("second 4-file program admitted concurrently despite maxActiveCheckers=4")
+		case <-time.After(30 * time.Millisecond):
+		}
+		unblockFirst()
+		if err := <-done; err != nil {
+			t.Fatalf("RunLinter: %v", err)
+		}
+		if got := peak.Load(); got != 1 {
+			t.Fatalf("peak concurrent 4-file programs = %d, want 1", got)
+		}
+	})
+}
+
+func TestRunPipelineReconcilesDefaultPoolCheckersForSmallProjects(t *testing.T) {
+	prevLimit := hostMemoryLimit
+	hostMemoryLimit = func() sysmem.MemoryLimit {
+		return sysmem.MemoryLimit{Bytes: 64 * gib, Known: true}
+	}
+	t.Cleanup(func() { hostMemoryLimit = prevLimit })
+
+	// 3 cores => maxActiveCheckers = 5, maxPrograms = 3.
+	// Two 1-file default-pool projects (like streamed --type-check / AllDeclared)
+	// each reserve 4 checkers pre-load, then reconcile to 1 after construction
+	// so 1 + 4 <= 5 allows both to run concurrently.
+	prevProcs := runtime.GOMAXPROCS(3)
+	t.Cleanup(func() { runtime.GOMAXPROCS(prevProcs) })
+
+	bothEntered := make(chan struct{})
+	markBoth := sync.OnceFunc(func() { close(bothEntered) })
+	release := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	finished := make(chan struct{})
+	t.Cleanup(func() {
+		unblock()
+		joinProgramAdmissionTestWorker(t, finished)
+	})
+
+	var active, peak atomic.Int32
+	loads := make([]GenerationLoad, 2)
+	for i := range loads {
+		idx := i
+		cp, paths := createMultithreadedTestProgram(
+			t,
+			fmt.Sprintf("/virtual-alldeclared-%d", idx),
+			map[string]string{"a.ts": "export const a = 1;"},
+			`{"noLib":true,"types":[]}`,
+		)
+		progs := wrapTestPrograms(cp)
+		if got := progs[0].ConfiguredCheckerCount(); got != 1 {
+			t.Fatalf("1-file default-pool Program ConfiguredCheckerCount() = %d, want 1", got)
+		}
+		targetPath := paths["a.ts"]
+		loads[i] = GenerationLoad{
+			TargetCount:   1,
+			RootFileCount: 1,
+			CheckerCount:  4,
+			Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
+				return Generation{
+					Native: NativeGeneration{
+						Programs:         progs,
+						TargetsByProgram: [][]string{{targetPath}},
+						RulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+							return []rule.ConfiguredRule{{
+								Name:             "native/typed-hold",
+								RequiresTypeInfo: true,
+								Run: func(rule.RuleContext) rule.RuleListeners {
+									cur := active.Add(1)
+									for {
+										prev := peak.Load()
+										if cur <= prev || peak.CompareAndSwap(prev, cur) {
+											break
+										}
+									}
+									if cur == 2 {
+										markBoth()
+									}
+									<-release
+									active.Add(-1)
+									return nil
+								},
+							}}
+						},
+					},
+					Target: TargetProjection{
+						ReadText: func(_ string, source ast.SourceFileLike) (string, error) { return source.Text(), nil },
+					},
+				}, nil, nil
+			},
+		}
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		defer close(finished)
+		_, err := RunPipeline(
+			context.Background(),
+			NewLintRequest(
+				pipelinePlanProvider{plan: GenerationPlan{Loads: loads}},
+				ObservationPolicy{ProgramExecution: ProgramComplete},
+				nil,
+			),
+		)
+		done <- err
+	}()
+
+	select {
+	case <-bothEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("two 1-file default-pool loads did not overlap after post-load checker reconciliation")
+	}
+	unblock()
+	if err := <-done; err != nil {
+		t.Fatalf("RunPipeline: %v", err)
+	}
+	if got := peak.Load(); got != 2 {
+		t.Fatalf("peak concurrent 1-file default-pool loads = %d, want 2", got)
+	}
+}
+
+func TestProgramAdmissionQueueBackfillUniformAndMixedQueues(t *testing.T) {
+	t.Run("skips impossible scan when checker slots full and still backfills checker-free", func(t *testing.T) {
+		admission := newProgramAdmission(16, 4, 4000)
+		admission.maxActiveCheckers = 4
+		held := admission.reserveLocked(1, 100, 4, false)
+		defer held.close()
+
+		pending := make([]scheduledProgramTask, 0, 4097)
+		for i := range 4096 {
+			pending = append(pending, scheduledProgramTask{index: i, estimate: 1, weight: 100, checkers: 4})
+		}
+		q := newScheduledProgramQueue(pending, true)
+		if _, res, ok := admission.selectNextFromQueueLocked(q); ok || res != nil {
+			t.Fatal("selectNextFromQueueLocked admitted a 4-checker task while maxActiveCheckers=4 was full")
+		}
+
+		pending = append(pending, scheduledProgramTask{index: 4096, estimate: 1, weight: 100, checkers: 0})
+		q = newScheduledProgramQueue(pending, true)
+		idx, res, ok := admission.selectNextFromQueueLocked(q)
+		if !ok || res == nil || idx != 4096 {
+			t.Fatalf("selectNextFromQueueLocked backfill = (idx=%d, ok=%v), want (4096, true)", idx, ok)
+		}
+		res.close()
+		if _, res2, ok2 := admission.selectNextFromQueueLocked(q); ok2 || res2 != nil {
+			t.Fatal("selectNextFromQueueLocked admitted a 4-checker task after sole 0-checker task ran")
+		}
+	})
+
+	t.Run("mixed 4-checker and 1-checker queue jumps directly to eligible bucket in LPT order", func(t *testing.T) {
+		admission := newProgramAdmission(16, 4, 4000)
+		admission.maxActiveCheckers = 5
+		const half = 2048
+		pending := make([]scheduledProgramTask, 0, 2*half)
+		for i := range half {
+			pending = append(pending, scheduledProgramTask{index: i, estimate: 1, weight: 259, checkers: 4})
+		}
+		for i := range half {
+			pending = append(pending, scheduledProgramTask{index: half + i, estimate: 1, weight: 151, checkers: 1})
+		}
+		q := newScheduledProgramQueue(pending, true)
+		// Drain the entire mixed queue in alternating (4-checker + 1-checker backfill)
+		// pairs, verifying exact LPT backfill selection and bucket cursor advancement.
+		for pair := range half {
+			idx4, res4, ok4 := admission.selectNextFromQueueLocked(q)
+			if !ok4 || idx4 != pair {
+				t.Fatalf("pair %d: heavy head = (idx=%d, ok=%v), want (%d, true)", pair, idx4, ok4, pair)
+			}
+			idx1, res1, ok1 := admission.selectNextFromQueueLocked(q)
+			if !ok1 || idx1 != half+pair {
+				t.Fatalf("pair %d: 1-checker backfill = (idx=%d, ok=%v), want (%d, true)", pair, idx1, ok1, half+pair)
+			}
+			res1.close()
+			res4.close()
+		}
+		if q.remaining != 0 {
+			t.Fatalf("queue remaining = %d, want 0", q.remaining)
+		}
+	})
+
+	t.Run("same-bucket memory-limited backfill skips consumed ranges without dropping heavier heads", func(t *testing.T) {
+		for _, indexed := range []bool{true, false} {
+			name := "unbucketed"
+			if indexed {
+				name = "bucketed"
+			}
+			t.Run(name, func(t *testing.T) {
+				admission := newProgramAdmission(16, 4, 1200)
+				if indexed {
+					admission.maxActiveCheckers = 8
+				}
+				const half = 2048
+				pending := make([]scheduledProgramTask, 0, 2*half)
+				for i := range half {
+					pending = append(pending, scheduledProgramTask{index: i, estimate: 1, weight: 650, checkers: 4})
+				}
+				for i := range half {
+					pending = append(pending, scheduledProgramTask{index: half + i, estimate: 1, weight: 400, checkers: 4})
+				}
+				q := newScheduledProgramQueue(pending, indexed)
+				for pair := range half {
+					idxHeavy, resHeavy, okHeavy := admission.selectNextFromQueueLocked(q)
+					if !okHeavy || idxHeavy != pair {
+						t.Fatalf("pair %d: heavy head = (idx=%d, ok=%v), want (%d, true)", pair, idxHeavy, okHeavy, pair)
+					}
+					idxLight, resLight, okLight := admission.selectNextFromQueueLocked(q)
+					if !okLight || idxLight != half+pair {
+						t.Fatalf("pair %d: light backfill = (idx=%d, ok=%v), want (%d, true)", pair, idxLight, okLight, half+pair)
+					}
+					resLight.close()
+					resHeavy.close()
+				}
+				if q.remaining != 0 {
+					t.Fatalf("queue remaining = %d, want 0", q.remaining)
+				}
+			})
+		}
+	})
+}
+
+func BenchmarkWeightedProgramAdmissionSameBucketMemoryBackfill(b *testing.B) {
+	const half = 2048
+	base := make([]scheduledProgramTask, 0, 2*half)
+	for i := range half {
+		base = append(base, scheduledProgramTask{index: i, estimate: 1, weight: 650, checkers: 4})
+	}
+	for i := range half {
+		base = append(base, scheduledProgramTask{index: half + i, estimate: 1, weight: 400, checkers: 4})
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		admission := newProgramAdmission(16, 4, 1200)
+		admission.maxActiveCheckers = 8
+		tasks := slices.Clone(base)
+		q := newScheduledProgramQueue(tasks, true)
+		for range half {
+			_, resH, okH := admission.selectNextFromQueueLocked(q)
+			_, resL, okL := admission.selectNextFromQueueLocked(q)
+			if !okH || !okL {
+				b.Fatal("expected heavy + light pair admission")
+			}
+			resL.close()
+			resH.close()
+		}
+	}
+}
+
+func BenchmarkWeightedProgramAdmissionCheckerSlotsFull(b *testing.B) {
+	admission := newProgramAdmission(16, 4, 4000)
+	admission.maxActiveCheckers = 4
+	held := admission.reserveLocked(1, 100, 4, false)
+	defer held.close()
+	pending := make([]scheduledProgramTask, 0, 4096)
+	for i := range 4096 {
+		pending = append(pending, scheduledProgramTask{index: i, estimate: 1, weight: 100, checkers: 4})
+	}
+	q := newScheduledProgramQueue(pending, true)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		if _, _, ok := admission.selectNextFromQueueLocked(q); ok {
+			b.Fatal("unexpected admission while checker slots full")
+		}
+	}
+}
+
+func BenchmarkWeightedProgramAdmissionMixedQueueBackfill(b *testing.B) {
+	const half = 2048
+	base := make([]scheduledProgramTask, 0, 2*half)
+	for i := range half {
+		base = append(base, scheduledProgramTask{index: i, estimate: 1, weight: 259, checkers: 4})
+	}
+	for i := range half {
+		base = append(base, scheduledProgramTask{index: half + i, estimate: 1, weight: 151, checkers: 1})
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		admission := newProgramAdmission(16, 4, 4000)
+		admission.maxActiveCheckers = 5
+		tasks := slices.Clone(base)
+		q := newScheduledProgramQueue(tasks, true)
+		for range half {
+			_, res4, ok4 := admission.selectNextFromQueueLocked(q)
+			_, res1, ok1 := admission.selectNextFromQueueLocked(q)
+			if !ok4 || !ok1 {
+				b.Fatal("expected heavy + light pair admission")
+			}
+			res1.close()
+			res4.close()
+		}
 	}
 }

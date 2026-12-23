@@ -42,6 +42,7 @@ type preparedObservation struct {
 	hasLoadedPrograms     bool
 	loadedWeightFiles     int
 	actualCheckerCount    int
+	observedCheckerCount  int
 	perExtraCheckerWeight int
 	loadedASTs            []*ast.SourceFile
 	programRootIdentities []string
@@ -180,20 +181,23 @@ func prepareObservation(
 		loadedWeightFiles = len(loadedASTs)
 	}
 	actualCheckerCount := 0
+	observedCheckerCount := 0
 	allReclaimable := false
+	hasNonReclaimable := false
 	for _, prog := range generation.Native.Programs {
 		if prog == nil {
 			continue
 		}
+		count := prog.ConfiguredCheckerCount()
+		observedCheckerCount += count
 		if !prog.HasReclaimableCheckerPool() {
-			allReclaimable = false
-			actualCheckerCount = 0
-			break
+			hasNonReclaimable = true
+			continue
 		}
 		allReclaimable = true
-		actualCheckerCount += prog.ConfiguredCheckerCount()
+		actualCheckerCount += count
 	}
-	if !allReclaimable {
+	if !allReclaimable || hasNonReclaimable {
 		actualCheckerCount = 0
 	}
 	prepared := preparedObservation{
@@ -205,6 +209,7 @@ func prepareObservation(
 		hasLoadedPrograms:     hasLoadedPrograms,
 		loadedWeightFiles:     loadedWeightFiles,
 		actualCheckerCount:    actualCheckerCount,
+		observedCheckerCount:  observedCheckerCount,
 		loadedASTs:            loadedASTs,
 		programRootIdentities: generation.ProgramRootIdentities,
 	}
@@ -479,7 +484,7 @@ func executeConcurrentObservation(
 			// shared Program ASTs and sibling syntax caches accurately accounted.
 			reclaimedCheckers := pluginTask.shrinkCheckersAfterNative()
 			if reservation != nil {
-				reservation.downgradeTypedAfterNative(1, reclaimedCheckers*perExtraCheckerWeight)
+				reservation.downgradeTypedAfterNative(1, reclaimedCheckers, reclaimedCheckers*perExtraCheckerWeight)
 			}
 		}
 		execution.pluginKind = pluginObservationJoined

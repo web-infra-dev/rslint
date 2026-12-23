@@ -3889,3 +3889,113 @@ func TestContentMapperResolutionForScopedAndProjectReferences(t *testing.T) {
 		t.Fatalf("NewFromBoundSources redirected ContentMapperResolutionFor invalid: %+v", boundLibRes)
 	}
 }
+
+func TestPlannedCheckerCountUpperBoundCoversAllFileCounts(t *testing.T) {
+	explicitZero := 0
+	explicitTwo := 2
+	explicitHuge := 999
+	optionCases := []*core.CompilerOptions{
+		nil,
+		{},
+		{Checkers: &explicitZero},
+		{Checkers: &explicitTwo},
+		{Checkers: &explicitHuge},
+	}
+	targetCounts := []int{-1, 0, 1, 15, 16, 17, 48, 64, 65, 256, 1000}
+	fileCounts := []int{0, 1, 2, 16, 64, 19_999, 20_000, 50_000}
+	for _, singleThreaded := range []bool{false, true} {
+		for _, opts := range optionCases {
+			for _, targets := range targetCounts {
+				bound := lintprogram.PlannedCheckerCountUpperBound(singleThreaded, targets, opts)
+				if bound < 1 {
+					t.Fatalf("PlannedCheckerCountUpperBound(%v, %d, %+v) = %d, want >= 1", singleThreaded, targets, opts, bound)
+				}
+				if singleThreaded && bound != 1 {
+					t.Fatalf("singleThreaded upper bound = %d, want 1", bound)
+				}
+				if !singleThreaded && opts != nil && opts.Checkers != nil && *opts.Checkers == explicitHuge && bound != 256 {
+					t.Fatalf("explicitHuge upper bound = %d, want 256", bound)
+				}
+				for _, files := range fileCounts {
+					actual := lintprogram.PlannedCheckerCount(singleThreaded, targets, files, opts)
+					if actual > bound {
+						t.Fatalf("PlannedCheckerCount(%v, targets=%d, files=%d, opts=%+v) = %d > upper bound %d",
+							singleThreaded, targets, files, opts, actual, bound)
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestConfiguredCheckerCountMatchesCompilerPoolFileCap(t *testing.T) {
+	cases := []struct {
+		name           string
+		singleThreaded bool
+		files          map[string]string
+		tsconfig       string
+		want           int
+	}{
+		{
+			name:           "multithreaded 1-file noLib caps default 4 at 1",
+			singleThreaded: false,
+			files:          map[string]string{"a.ts": "export const a = 1;"},
+			tsconfig:       `{"compilerOptions":{"noLib":true,"types":[]},"files":["a.ts"]}`,
+			want:           1,
+		},
+		{
+			name:           "multithreaded 2-file noLib caps explicit 10 at 2",
+			singleThreaded: false,
+			files: map[string]string{
+				"a.ts": "export const a = 1;",
+				"b.ts": "export const b = 2;",
+			},
+			tsconfig: `{"compilerOptions":{"noLib":true,"types":[],"checkers":10},"files":["a.ts","b.ts"]}`,
+			want:     2,
+		},
+		{
+			name:           "multithreaded 4-file noLib uses default 4",
+			singleThreaded: false,
+			files: map[string]string{
+				"a.ts": "export const a = 1;",
+				"b.ts": "export const b = 2;",
+				"c.ts": "export const c = 3;",
+				"d.ts": "export const d = 4;",
+			},
+			tsconfig: `{"compilerOptions":{"noLib":true,"types":[]},"files":["a.ts","b.ts","c.ts","d.ts"]}`,
+			want:     4,
+		},
+		{
+			name:           "singleThreaded 4-file stays 1",
+			singleThreaded: true,
+			files: map[string]string{
+				"a.ts": "export const a = 1;",
+				"b.ts": "export const b = 2;",
+				"c.ts": "export const c = 3;",
+				"d.ts": "export const d = 4;",
+			},
+			tsconfig: `{"compilerOptions":{"noLib":true,"types":[]},"files":["a.ts","b.ts","c.ts","d.ts"]}`,
+			want:     1,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := "/virtual-checker-cap"
+			overlay := map[string]string{
+				tspath.ResolvePath(dir, "tsconfig.json"): tc.tsconfig,
+			}
+			for name, content := range tc.files {
+				overlay[tspath.ResolvePath(dir, name)] = content
+			}
+			fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), overlay)
+			raw, err := hostfs.CreateProgram(tc.singleThreaded, fsys, dir, "tsconfig.json", hostfs.CreateCompilerHost(dir, fsys))
+			if err != nil {
+				t.Fatalf("CreateProgram: %v", err)
+			}
+			prog := lintprogram.NewFromCompiler(raw)
+			if got := prog.ConfiguredCheckerCount(); got != tc.want {
+				t.Fatalf("ConfiguredCheckerCount() = %d, want %d (len(SourceFiles)=%d)", got, tc.want, len(raw.SourceFiles()))
+			}
+		})
+	}
+}

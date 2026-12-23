@@ -54,7 +54,7 @@ func runTypeCheckAcrossPrograms(req typeCheckRequest) [][]collectedTypeCheckDiag
 	}
 	if !req.SingleThreaded && len(indices) > 1 {
 		budget := max(1, runtime.GOMAXPROCS(0))
-		memBudget, maxPrograms := effectiveSchedulingLimits(budget)
+		limits := effectiveSchedulingLimits(budget)
 		estimates := make([]int, len(indices))
 		weights := make([]int, len(indices))
 		totalShards, totalWeight := 0, 0
@@ -66,13 +66,17 @@ func runTypeCheckAcrossPrograms(req typeCheckRequest) [][]collectedTypeCheckDiag
 			totalShards += estimates[slot]
 			totalWeight += weights[slot]
 		}
-		if len(indices) > maxPrograms || totalShards > budget || totalWeight > memBudget {
-			runWithWeightedProgramAdmission(
+		if len(indices) > limits.maxPrograms ||
+			totalShards > budget ||
+			totalWeight > limits.memBudget ||
+			(limits.maxActiveCheckers > 0 && totalShards > limits.maxActiveCheckers) {
+			admission := newProgramAdmission(budget, limits.maxPrograms, limits.memBudget)
+			admission.maxActiveCheckers = limits.maxActiveCheckers
+			admission.runWithThinRootsAndCheckers(
 				estimates,
 				weights,
-				budget,
-				maxPrograms,
-				memBudget,
+				estimates,
+				nil,
 				func(slot int, _ *programReservation) {
 					progIndex := indices[slot]
 					prog := req.Programs[progIndex]

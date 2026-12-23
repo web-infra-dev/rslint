@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/bundled"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
@@ -307,5 +308,24 @@ func TestGenerationLoadsFiveExplicitRootsSetsThinRoot(t *testing.T) {
 	}
 	if got := len(genA.Native.Programs[0].FirstPartySourceFiles()); got != 6 {
 		t.Fatalf("pkgA FirstPartySourceFiles = %d, want 6", got)
+	}
+}
+
+func TestGenerationLoadsCapsExplicitCheckersAtUpperBound(t *testing.T) {
+	huge := 1000
+	zero := 0
+	loads := []programLoader.ProgramLoad{
+		{Options: &core.CompilerOptions{Checkers: &huge}},
+		{Options: &core.CompilerOptions{Checkers: &zero}},
+		{Options: &core.CompilerOptions{}},
+	}
+	genLoads := GenerationLoads(loads, nil, func(programLoader.LoadResult, vfs.FS) linter.Generation {
+		return linter.Generation{}
+	})
+	want := []int{256, 1, 4}
+	for i, w := range want {
+		if genLoads[i].CheckerCount != w {
+			t.Errorf("genLoads[%d].CheckerCount = %d, want %d", i, genLoads[i].CheckerCount, w)
+		}
 	}
 }

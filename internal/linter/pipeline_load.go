@@ -29,6 +29,14 @@ func streamedSmallCheckerFreeWorkerCount(fileCount int, budget int) int {
 	return max(1, min(capWorkers, fileCount/minStreamedCheckerFreeFilesPerLintShard))
 }
 
+func reconcileActiveCheckers(effective int, prepared preparedObservation) int {
+	if prepared.actualCheckerCount == 0 && !prepared.lease.hasOwnerRelease() &&
+		prepared.observedCheckerCount > 0 && prepared.observedCheckerCount < effective {
+		return prepared.observedCheckerCount
+	}
+	return effective
+}
+
 // executeObservation owns admission, lifetime and the result boundary for all
 // integrations and rule backends. A provider publishes complete disjoint
 // bindings; loading failures never trigger a second execution of rules.
@@ -77,7 +85,7 @@ func executeObservation(
 	checkerFreeCaps := make([]int, len(loads))
 	for i, load := range loads {
 		thinRoots[i] = load.ThinRoot
-		retainedCheckers[i] = load.CheckerCount
+		retainedCheckers[i] = max(0, load.CheckerCount)
 		if load.CheckerCount > 0 {
 			estimates[i] = load.CheckerCount
 		} else if len(loads) > 1 && load.TargetCount <= streamedSmallCheckerFreeTargetCap {
@@ -117,10 +125,11 @@ func executeObservation(
 			if prepared.hasLoadedPrograms {
 				effectiveRootFiles = prepared.loadedWeightFiles
 			}
-			effectiveCheckers := load.CheckerCount
+			effectiveCheckers := max(0, load.CheckerCount)
 			if prepared.actualCheckerCount > 0 {
 				effectiveCheckers = prepared.actualCheckerCount
 			}
+			reconciledCheckers := reconcileActiveCheckers(effectiveCheckers, prepared)
 			typed := load.CheckerCount > 0 || effectiveCheckers > 0
 			if typed {
 				prepared.perExtraCheckerWeight = extraCheckerMemoryWeight(max(effectiveRootFiles, load.TargetCount))
@@ -140,7 +149,7 @@ func executeObservation(
 				weights[i] = actualWeight
 				prepared.loadedASTs = ownedASTs
 			} else {
-				reservation.finishBuildWithASTs(actualWeight, ownedASTs)
+				reservation.finishBuildWithASTsAndCheckers(actualWeight, ownedASTs, reconciledCheckers)
 			}
 		}
 		if prepared.actualCheckerCount > 0 {
@@ -200,7 +209,7 @@ func executeObservation(
 			prepared[i] = preparedObservation{}
 			work.reservation = reservation
 			if reservation != nil {
-				reservation.finishBuildWithASTs(weights[i], work.loadedASTs)
+				reservation.finishBuildWithASTsAndCheckers(weights[i], work.loadedASTs, reconcileActiveCheckers(retainedCheckers[i], work))
 			} else {
 				clear(work.loadedASTs)
 			}
@@ -231,17 +240,19 @@ func executeObservation(
 		runScheduled := func(i int, reservation *programReservation) {
 			runUnit(i, reservation, nil)
 		}
-		memBudget, maxPrograms := effectiveSchedulingLimits(budget)
+		limits := effectiveSchedulingLimits(budget)
 		maxBuilding := 0
 		if prepared == nil {
-			maxBuilding = min(maxPrograms, maxConcurrentProgramBuilds)
+			maxBuilding = min(limits.maxPrograms, maxConcurrentProgramBuilds)
 		}
-		newProgramAdmissionWithBuildCap(
+		admission := newProgramAdmissionWithBuildCap(
 			budget,
-			maxPrograms,
+			limits.maxPrograms,
 			maxBuilding,
-			memBudget,
-		).runWithThinRoots(estimates, weights, thinRoots, runScheduled)
+			limits.memBudget,
+		)
+		admission.maxActiveCheckers = limits.maxActiveCheckers
+		admission.runWithThinRootsAndCheckers(estimates, weights, retainedCheckers, thinRoots, runScheduled)
 	}
 	result, err := mergeObservationUnits(results, index)
 	if err != nil {

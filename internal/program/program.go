@@ -982,10 +982,11 @@ func (b *compilerBackend) configuredCheckerCount() int {
 	if b.raw.SingleThreaded() {
 		return 1
 	}
+	checkers := defaultMaxCheckers
 	if configured := b.raw.Options().Checkers; configured != nil {
-		return max(1, *configured)
+		checkers = *configured
 	}
-	return defaultMaxCheckers
+	return max(1, min(checkers, len(b.raw.SourceFiles()), maxExplicitCheckers))
 }
 func (b *compilerBackend) shrinkCheckersAfterNative(anchor *ast.SourceFile) {
 	if pool, ok := b.raw.GetCheckerPool().(*reclaimableCheckerPool); ok {
