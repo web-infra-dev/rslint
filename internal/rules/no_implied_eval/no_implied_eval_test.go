@@ -271,6 +271,33 @@ func TestNoImpliedEvalRule(t *testing.T) {
 			{Code: `setTimeout(Array.from('x'));`},          // Array.from not in whitelist
 			{Code: "setTimeout(tag`x`);"},                   // unknown tagged template
 
+			// ---- Cyclic / self-referential bindings must not overflow stack ----
+			{Code: `var x = x; setTimeout(x);`},
+			{Code: `let x = x; setTimeout(x);`},
+			{Code: `const x = x; setTimeout(x);`},
+			{Code: `const a = b; const b = a; setTimeout(a);`},
+			{Code: `var o = o; setTimeout(o.x);`},
+			{Code: `const o = p; const p = o; setTimeout(o.x);`},
+			{Code: `const a = { f: b }; const b = a.f; setTimeout(b);`},
+			{Code: `const a = { x: a }; setTimeout(a.x);`},
+			{Code: `const a = { x: a.x }; setTimeout(a.x);`},
+			{Code: `const a = { x: a.x }; setTimeout(a.x.y);`},
+			{Code: `const o = { a: o.b, b: o.a }; setTimeout(o.a);`},
+			{Code: `const o = { [o.x]: 'alert(1)' }; setTimeout(o.x);`},
+			{Code: `const a = { [b]: 'x' }; const b = a.y; setTimeout(b);`},
+			{Code: `const a = a.x; setTimeout(a);`},
+			{Code: `const o = { x: o.x, x: 'alert(1)' }; setTimeout(o.x);`},
+			// Cyclic computed key must abort lookup rather than skipping past the
+			// active key to read later properties or exploring all key permutations.
+			{Code: `var h = { [h?.name ?? 'default']: 'code', name: 'run' }; setTimeout(h.run ?? (() => {}));`},
+			{Code: `var h = {
+				[h?.k0 ?? 'k0']: 0, [h?.k1 ?? 'k1']: 1, [h?.k2 ?? 'k2']: 2,
+				[h?.k3 ?? 'k3']: 3, [h?.k4 ?? 'k4']: 4, [h?.k5 ?? 'k5']: 5,
+				[h?.k6 ?? 'k6']: 6, [h?.k7 ?? 'k7']: 7, [h?.k8 ?? 'k8']: 8,
+				[h?.k9 ?? 'k9']: 9, [h?.k10 ?? 'k10']: 10,
+				run: () => {},
+			}; setTimeout(h.run);`},
+
 			// Environment-absence cases from upstream are exercised separately in
 			// TestNoImpliedEvalGlobalAvailability. This baseline suite supplies the
 			// host globals needed to keep its argument-analysis branches meaningful.
@@ -1155,6 +1182,45 @@ func TestNoImpliedEvalRule(t *testing.T) {
 				Code: `const key = 'x'; const o = { x: 'y' }; setTimeout(o[key]);`,
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "impliedEval", Line: 1, Column: 40},
+				},
+			},
+
+			// ---- DAG reuse (non-cyclic repeated binding references must still fold) ----
+			{
+				Code: `const s = 'a'; setTimeout(s + s);`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "impliedEval", Line: 1, Column: 16},
+				},
+			},
+			{
+				Code: "const s = 'a'; setTimeout(`${s}${s}`);",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "impliedEval", Line: 1, Column: 16},
+				},
+			},
+			{
+				Code: `const a = 'x'; const b = a + a; setTimeout(b + b);`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "impliedEval", Line: 1, Column: 33},
+				},
+			},
+			{
+				Code: `const o = { x: 'a' }; setTimeout(o.x + o.x);`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "impliedEval", Line: 1, Column: 23},
+				},
+			},
+			{
+				Code: `const o = { k: 'x', x: 'alert(1)' }; setTimeout(o[o.k]);`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "impliedEval", Line: 1, Column: 38},
+				},
+			},
+			// Cycle state from an earlier call must not leak into subsequent calls.
+			{
+				Code: `var x = x; setTimeout(x); const s = 'code'; setTimeout(s);`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "impliedEval", Line: 1, Column: 45},
 				},
 			},
 		}),

@@ -113,10 +113,33 @@ type strCtx struct {
 
 	writeRefsComputed bool
 	writeRefsMap      map[*ast.Symbol]bool
+
+	// Active-stack cycle guard for non-structural AST jumps (variable
+	// declarations, object property values, and computed property keys).
+	// Entries are removed on return so DAG reuse (e.g. `s + s`) still folds.
+	// hitCycle is set when any cycle is encountered while folding an argument
+	// so the current fold aborts immediately rather than skipping cyclic keys.
+	visiting map[*ast.Node]bool
+	hitCycle bool
 }
 
 func newStrCtx(ctx rule.RuleContext) *strCtx {
 	return &strCtx{ruleCtx: ctx}
+}
+
+func (s *strCtx) enterNode(node *ast.Node) bool {
+	if s.hitCycle {
+		return false
+	}
+	if s.visiting[node] {
+		s.hitCycle = true
+		return false
+	}
+	if s.visiting == nil {
+		s.visiting = map[*ast.Node]bool{}
+	}
+	s.visiting[node] = true
+	return true
 }
 
 // isString reports whether `node` is known — syntactically or via static
@@ -126,7 +149,12 @@ func (s *strCtx) isString(node *ast.Node) bool {
 	if isEvaluatedString(node) {
 		return true
 	}
-	return s.fold(node).isStringValue()
+	s.hitCycle = false
+	res := s.fold(node)
+	if s.hitCycle {
+		return false
+	}
+	return res.isStringValue()
 }
 
 // isEvaluatedString is a purely syntactic check. Mirrors ESLint's
@@ -169,6 +197,9 @@ func isEvaluatedString(node *ast.Node) bool {
 //
 // Returns foldResult{} (value==nil) when the node can't be statically resolved.
 func (s *strCtx) fold(node *ast.Node) foldResult {
+	if s.hitCycle {
+		return foldResult{}
+	}
 	node = ast.SkipOuterExpressions(node, argOuterKinds)
 	if node == nil {
 		return foldResult{}
@@ -254,7 +285,12 @@ func (s *strCtx) foldIdentifier(node *ast.Node) foldResult {
 	if list.Flags&ast.NodeFlagsConst == 0 && s.hasWrites(sym) {
 		return foldResult{}
 	}
-	return s.fold(varDecl.Initializer)
+	if !s.enterNode(decl) {
+		return foldResult{}
+	}
+	res := s.fold(varDecl.Initializer)
+	delete(s.visiting, decl)
+	return res
 }
 
 // foldTemplate folds a TemplateExpression by concatenating head + each
@@ -640,7 +676,12 @@ func (s *strCtx) foldMemberAccess(node *ast.Node) foldResult {
 	if val == nil {
 		return foldResult{}
 	}
-	return s.fold(val)
+	if !s.enterNode(val) {
+		return foldResult{}
+	}
+	res := s.fold(val)
+	delete(s.visiting, val)
+	return res
 }
 
 // memberAccessKey extracts the static key and receiver expression of a
@@ -678,6 +719,9 @@ func (s *strCtx) memberAccessKey(node *ast.Node) (key string, receiver *ast.Node
 // underlying ObjectLiteralExpression node. Returns nil if the receiver
 // can't be resolved to a single object literal at compile time.
 func (s *strCtx) resolveToObjectLiteral(node *ast.Node) *ast.Node {
+	if s.hitCycle {
+		return nil
+	}
 	node = ast.SkipOuterExpressions(node, argOuterKinds)
 	if node == nil {
 		return nil
@@ -708,7 +752,12 @@ func (s *strCtx) resolveToObjectLiteral(node *ast.Node) *ast.Node {
 		if list.Flags&ast.NodeFlagsConst == 0 && s.hasWrites(sym) {
 			return nil
 		}
-		return s.resolveToObjectLiteral(varDecl.Initializer)
+		if !s.enterNode(decl) {
+			return nil
+		}
+		res := s.resolveToObjectLiteral(varDecl.Initializer)
+		delete(s.visiting, decl)
+		return res
 	case ast.KindPropertyAccessExpression, ast.KindElementAccessExpression:
 		key, recvExpr, ok := s.memberAccessKey(node)
 		if !ok {
@@ -722,7 +771,12 @@ func (s *strCtx) resolveToObjectLiteral(node *ast.Node) *ast.Node {
 		if sub == nil {
 			return nil
 		}
-		return s.resolveToObjectLiteral(sub)
+		if !s.enterNode(sub) {
+			return nil
+		}
+		res := s.resolveToObjectLiteral(sub)
+		delete(s.visiting, sub)
+		return res
 	}
 	return nil
 }
@@ -733,7 +787,7 @@ func (s *strCtx) resolveToObjectLiteral(node *ast.Node) *ast.Node {
 // constant after folding (e.g. `const k = 'x'; {[k]: 'y'}.x`). Skips spread,
 // accessors, and computed keys whose expression can't be resolved.
 func (s *strCtx) findPropertyValueNode(obj *ast.Node, key string) *ast.Node {
-	if obj == nil || obj.Kind != ast.KindObjectLiteralExpression {
+	if s.hitCycle || obj == nil || obj.Kind != ast.KindObjectLiteralExpression {
 		return nil
 	}
 	lit := obj.AsObjectLiteralExpression()
@@ -747,7 +801,11 @@ func (s *strCtx) findPropertyValueNode(obj *ast.Node, key string) *ast.Node {
 			if pa == nil || pa.Name() == nil {
 				continue
 			}
-			if !s.propertyKeyMatches(pa.Name(), key) {
+			matched := s.propertyKeyMatches(pa.Name(), key)
+			if s.hitCycle {
+				return nil
+			}
+			if !matched {
 				continue
 			}
 			return pa.Initializer
@@ -777,10 +835,14 @@ func (s *strCtx) propertyKeyMatches(nameNode *ast.Node, key string) bool {
 	}
 	if nameNode.Kind == ast.KindComputedPropertyName {
 		c := nameNode.AsComputedPropertyName()
-		if c == nil {
+		if c == nil || c.Expression == nil {
+			return false
+		}
+		if !s.enterNode(c.Expression) {
 			return false
 		}
 		r := s.fold(c.Expression)
+		delete(s.visiting, c.Expression)
 		if !r.resolved() {
 			return false
 		}

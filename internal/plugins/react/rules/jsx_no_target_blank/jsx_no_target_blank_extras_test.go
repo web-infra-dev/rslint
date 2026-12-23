@@ -1,12 +1,18 @@
 package jsx_no_target_blank
 
-// cspell:words noreferre NOREFE noopen oreferrer noopenernoreferre
+// cspell:words noreferre NOREFE noopen oreferrer noopenernoreferre eferrer
 
 import (
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/react/rules/fixtures"
+	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
+	"gotest.tools/v3/assert"
 )
 
 func TestJsxNoTargetBlankExtras(t *testing.T) {
@@ -124,6 +130,9 @@ func TestJsxNoTargetBlankExtras(t *testing.T) {
 				"linkComponents": map[string]interface{}{"name": "MultiLink", "linkAttribute": []interface{}{"to", "href"}},
 			},
 		},
+		// A comment between `=` and the quote must not trigger JS backslash
+		// escape decoding in JSX attribute strings.
+		{Code: `<a href="https://example.com" target=/* note */"_\u0062lank" />;`, Tsx: true},
 	}, []rule_tester.InvalidTestCase{
 		// Espree truncates non-BMP numeric entities; preserve the JSX runtime value instead.
 		{Code: `<a href="https://example.com" target="_blank" rel="&#x1006e;oreferrer"/>;`, Tsx: true, Errors: defaultErrors, Output: []string{`<a href="https://example.com" target="_blank" rel="𐁮oreferrer noreferrer"/>;`}},
@@ -296,5 +305,102 @@ func TestJsxNoTargetBlankExtras(t *testing.T) {
 				},
 			},
 		},
+		// Comment between `=` and the attribute quote triggers tsgo's JS string
+		// scanner; reading raw source keeps `\r` and `\u0072` literal so fixes
+		// stay parseable and `\u0072` is not mistaken for `r`.
+		{
+			Code:   `<a href="https://example.com" target="_blank" rel=/* note */"no\referrer" />;`,
+			Tsx:    true,
+			Output: []string{`<a href="https://example.com" target="_blank" rel=/* note */"no\referrer noreferrer" />;`},
+			Errors: defaultErrors,
+		},
+		{
+			Code:   `<a href="https://example.com" target="_blank" rel=/* note */"no\u0072eferrer" />;`,
+			Tsx:    true,
+			Output: []string{`<a href="https://example.com" target="_blank" rel=/* note */"no\u0072eferrer noreferrer" />;`},
+			Errors: defaultErrors,
+		},
 	})
+}
+
+func TestJsxNoTargetBlankUnterminatedAttributeString(t *testing.T) {
+	runDirect := func(code string) []rule.RuleDiagnostic {
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/test.tsx", PathKey: "/test.tsx"}, code, core.ScriptKindTSX)
+		comments := ruleruntime.NewCommentStore(sf)
+		var diagnostics []rule.RuleDiagnostic
+		ctx := rule.RuleContext{
+			SourceFile:     sf,
+			Comments:       comments,
+			DisableManager: ruleruntime.NewDisableManager(sf, comments),
+		}.WithDiagnosticConsumer(JsxNoTargetBlankRule.Name, rule.SeverityError, rule.DiagnosticConsumer{
+			Demand: rule.EditDemandAll,
+			Report: func(d rule.RuleDiagnostic) { diagnostics = append(diagnostics, d) },
+		})
+		listeners := JsxNoTargetBlankRule.Run(ctx, rule_tester.ResolveTestCaseOptions(t, &JsxNoTargetBlankRule, nil))
+		var visit func(*ast.Node) bool
+		visit = func(node *ast.Node) bool {
+			if listener := listeners[node.Kind]; listener != nil {
+				listener(node)
+			}
+			node.ForEachChild(visit)
+			return false
+		}
+		visit(sf.AsNode())
+		return diagnostics
+	}
+
+	for _, tc := range []struct {
+		name            string
+		code            string
+		wantDiagnostics int
+		wantFixes       int
+	}{
+		{name: "unterminated double-quote target at EOF", code: `<a href="https://example.com" target="`, wantDiagnostics: 0},
+		{name: "unterminated single-quote target at EOF", code: `<a href="https://example.com" target='`, wantDiagnostics: 0},
+		{name: "unterminated target after comment at EOF", code: `<a href="https://example.com" target=/* note */"`, wantDiagnostics: 0},
+		{name: "unterminated target value at EOF", code: `<a href="https://example.com" target="_blank`, wantDiagnostics: 0},
+		{name: "unterminated href quote at EOF", code: `<a target="_blank" href="`, wantDiagnostics: 0},
+		{name: "missing target value at EOF", code: `<a href="https://example.com" target=`, wantDiagnostics: 0},
+		{name: "unterminated rel quote at EOF reports without fix", code: `<a href="https://example.com" target="_blank" rel="`, wantDiagnostics: 1, wantFixes: 0},
+		{name: "unterminated rel value at EOF reports without fix", code: `<a href="https://example.com" target="_blank" rel="nofollow`, wantDiagnostics: 1, wantFixes: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			diagnostics := runDirect(tc.code)
+			assert.Equal(t, len(diagnostics), tc.wantDiagnostics)
+			if tc.wantDiagnostics > 0 {
+				assert.Equal(t, diagnostics[0].Message.Id, "noTargetBlankWithoutNoreferrer")
+				assert.Equal(t, len(diagnostics[0].Fixes()), tc.wantFixes)
+			}
+		})
+	}
+
+	// Verify autofixed output after a comment-preceded attribute literal parses
+	// cleanly with zero TypeScript/TSX syntax errors.
+	for _, tc := range []struct {
+		name string
+		code string
+		want string
+	}{
+		{
+			name: "backslash r stays literal after comment",
+			code: `<a href="https://example.com" target="_blank" rel=/* note */"no\referrer" />`,
+			want: `<a href="https://example.com" target="_blank" rel=/* note */"no\referrer noreferrer" />`,
+		},
+		{
+			name: "unicode escape stays literal after comment",
+			code: `<a href="https://example.com" target="_blank" rel=/* note */"no\u0072eferrer" />`,
+			want: `<a href="https://example.com" target="_blank" rel=/* note */"no\u0072eferrer noreferrer" />`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			diagnostics := runDirect(tc.code)
+			assert.Equal(t, len(diagnostics), 1)
+			fixes := diagnostics[0].Fixes()
+			assert.Equal(t, len(fixes), 1)
+			fixed := tc.code[:fixes[0].Range.Pos()] + fixes[0].Text + tc.code[fixes[0].Range.End():]
+			assert.Equal(t, fixed, tc.want)
+			parsed := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/fixed.tsx", PathKey: "/fixed.tsx"}, fixed, core.ScriptKindTSX)
+			assert.Equal(t, len(parsed.Diagnostics()), 0)
+		})
+	}
 }

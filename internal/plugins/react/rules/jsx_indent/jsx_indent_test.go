@@ -1119,6 +1119,12 @@ var x = (
 			Tsx:     true,
 			Options: []interface{}{float64(2)},
 		},
+		// ---- Negative offset with JsxText when expected indent remains >= 0. ----
+		{
+			Code:    "\n    <App>\n  hello\n    </App>\n",
+			Tsx:     true,
+			Options: []interface{}{float64(-2)},
+		},
 	}, []rule_tester.InvalidTestCase{
 		// ---- JsxText + nested element drift. Multi-pass: pass 1 fixes
 		// outer/inner JsxText against the ORIGINAL parent indent (8); pass
@@ -2617,6 +2623,62 @@ text
 				{MessageId: "wrongIndent", Message: "Expected indentation of 4 space characters but found 8."},
 				{MessageId: "wrongIndent", Message: "Expected indentation of 10 space characters but found 6."},
 				{MessageId: "wrongIndent", Message: "Expected indentation of 8 space characters but found 4."},
+			},
+		},
+		// ---- Negative indent option (`[-2]`) with JsxText where expected < 0:
+		// must report without panicking on `strings.Repeat(..., -2)` and omit
+		// the fix (mirroring `reactutil.ReportIndentReplaceLeading`). ----
+		{
+			Code:    "<App>\n  hello\n</App>",
+			Tsx:     true,
+			Options: []interface{}{float64(-2)},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "wrongIndent",
+					Message:   "Expected indentation of -2 space characters but found 2.",
+					Line:      1, Column: 6, EndLine: 3, EndColumn: 1,
+				},
+			},
+		},
+		// ---- Multi-line JsxText with negative expected indent: emits one
+		// diagnostic per content line, no fix, no panic. ----
+		{
+			Code:    "<App>\n  hello\n    world\n</App>",
+			Tsx:     true,
+			Options: []interface{}{float64(-2)},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "wrongIndent",
+					Message:   "Expected indentation of -2 space characters but found 2.",
+					Line:      1, Column: 6, EndLine: 4, EndColumn: 1,
+				},
+				{
+					MessageId: "wrongIndent",
+					Message:   "Expected indentation of -2 space characters but found 4.",
+					Line:      1, Column: 6, EndLine: 4, EndColumn: 1,
+				},
+			},
+		},
+		// ---- Negative indent option with JsxText when expected >= 0 still
+		// autofixes normally. ----
+		{
+			Code:    "    <App>\n    hello\n    </App>",
+			Output:  []string{"    <App>\n  hello\n    </App>"},
+			Tsx:     true,
+			Options: []interface{}{float64(-2)},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "wrongIndent", Message: "Expected indentation of 2 space characters but found 4."},
+			},
+		},
+		// ---- Negative indent option with JsxElement and JsxExpression children
+		// at column 0: consistently reports without fix. ----
+		{
+			Code:    "<App>\n  <Foo />\n  {bar}\n</App>",
+			Tsx:     true,
+			Options: []interface{}{float64(-2)},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "wrongIndent", Message: "Expected indentation of -2 space characters but found 2.", Line: 2, Column: 3},
+				{MessageId: "wrongIndent", Message: "Expected indentation of -2 space characters but found 2.", Line: 3, Column: 3},
 			},
 		},
 	})
