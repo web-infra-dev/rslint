@@ -259,7 +259,7 @@ func isSafeHiddenSkipReference(
 			if declaration.Kind != ast.KindVariableDeclaration ||
 				declaration.Parent == nil ||
 				declaration.Parent.Kind != ast.KindVariableDeclarationList ||
-				declaration.Parent.Flags&ast.NodeFlagsConst == 0 {
+				!ast.IsVarConst(declaration.Parent) {
 				return false
 			}
 			initializer := declaration.AsVariableDeclaration().Initializer
@@ -424,7 +424,7 @@ func isSafeRstestNamespaceAliasDeclaration(
 	}
 	if declaration.Parent == nil ||
 		declaration.Parent.Kind != ast.KindVariableDeclarationList ||
-		declaration.Parent.Flags&ast.NodeFlagsConst == 0 {
+		!ast.IsVarConst(declaration.Parent) {
 		return false
 	}
 
@@ -551,7 +551,7 @@ func isSafeBareAliasDeclaration(
 	}
 	if declaration.Parent == nil ||
 		declaration.Parent.Kind != ast.KindVariableDeclarationList ||
-		declaration.Parent.Flags&ast.NodeFlagsConst == 0 {
+		!ast.IsVarConst(declaration.Parent) {
 		return false
 	}
 
@@ -622,7 +622,7 @@ func isSafeBareBindingElement(
 	}
 	if variable.Parent == nil ||
 		variable.Parent.Kind != ast.KindVariableDeclarationList ||
-		variable.Parent.Flags&ast.NodeFlagsConst == 0 {
+		!ast.IsVarConst(variable.Parent) {
 		return false
 	}
 

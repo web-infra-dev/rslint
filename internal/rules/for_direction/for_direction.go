@@ -471,7 +471,7 @@ func (checker *forDirectionChecker) staticIdentifierValue(node *ast.Node) (stati
 		checker.staticCache[symbol] = staticCacheEntry{resolved: true}
 		return staticNumeric{}, false
 	}
-	if declarationList.Flags&ast.NodeFlagsConst == 0 {
+	if !ast.IsVarConstLike(declarationList) {
 		for _, reference := range checker.ctx.Refs.References(symbol) {
 			if utils.IsWriteReference(reference) {
 				checker.staticCache[symbol] = staticCacheEntry{resolved: true}

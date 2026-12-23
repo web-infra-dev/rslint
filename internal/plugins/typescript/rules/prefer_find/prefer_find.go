@@ -532,7 +532,7 @@ func resolveConstInitializer(ctx rule.RuleContext, idNode *ast.Node, seen map[*a
 		// Only `const` declarations can be statically inlined — `let` and `var`
 		// can be reassigned, so the initializer is not authoritative.
 		parent := decl.Parent
-		if parent == nil || !ast.IsVariableDeclarationList(parent) || parent.Flags&ast.NodeFlagsConst == 0 {
+		if parent == nil || !ast.IsVariableDeclarationList(parent) || !ast.IsVarConst(parent) {
 			continue
 		}
 		init := decl.AsVariableDeclaration().Initializer

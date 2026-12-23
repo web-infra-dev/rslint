@@ -220,8 +220,14 @@ func readsMutableBinding(ctx rule.RuleContext, node *ast.Node) bool {
 }
 
 // isMutableBinding reports whether a resolved symbol was declared in this file
-// with `let` or `var` — the only declarations both reference plugins treat as
-// unsafe.
+// with a non-`const` variable declaration (`let`, `var`, `using`, or
+// `await using`).
+//
+// Mutable bindings (`let`, `var`) can be reassigned before the mock is called,
+// and disposable bindings (`using`, `await using`) mutate state on scope exit
+// (for example, `stack.disposed` flipping after the block ends) or sit in TDZ
+// when declared after mock setup. Both reference plugins restrict safe local
+// variable reads to `const`.
 //
 // Everything else stays fixable, including a parameter and an imported binding.
 // Both can be assigned to in principle, and upstream reports them anyway: a
@@ -244,7 +250,7 @@ func isMutableBinding(symbol *ast.Symbol, sourceFile *ast.SourceFile) bool {
 			continue
 		}
 		if declarationList := enclosingVariableDeclarationList(declaration); declarationList != nil &&
-			declarationList.Flags&ast.NodeFlagsConst == 0 {
+			!ast.IsVarConst(declarationList) {
 			return true
 		}
 	}

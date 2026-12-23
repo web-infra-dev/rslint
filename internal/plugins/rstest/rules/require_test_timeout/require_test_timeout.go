@@ -289,7 +289,7 @@ func constInitializer(ctx rule.RuleContext, node *ast.Node) *ast.Node {
 	list := declaration.Parent
 	if list == nil ||
 		list.Kind != ast.KindVariableDeclarationList ||
-		list.Flags&ast.NodeFlagsConst == 0 {
+		!ast.IsVarConst(list) {
 		return nil
 	}
 	initializer := declaration.AsVariableDeclaration().Initializer

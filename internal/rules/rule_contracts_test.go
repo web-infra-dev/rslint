@@ -201,6 +201,7 @@ func firstMarkdownH1(mdPath string) (string, error) {
 //   - rule.CreateRule is restricted to internal/plugins/typescript
 //   - utils.ForEachComment is not called on SourceFile.AsNode() (use ctx.Comments.All())
 //   - stdlib regexp.MustCompile* requires a compile-time constant string pattern
+//   - raw bitwise operations with ast.NodeFlagsConst are forbidden (ast.NodeFlagsAwaitUsing == NodeFlagsConst|NodeFlagsUsing)
 //   - new/shared rules must use deferred edit reporting (Report*WithDeferredFixes/Suggestions)
 func TestRuleStaticInvariants(t *testing.T) {
 	t.Parallel()
@@ -262,23 +263,16 @@ func TestRuleStaticInvariants(t *testing.T) {
 				return err
 			}
 
-			imports := map[string]string{}
-			for _, spec := range parsed.Imports {
-				impPath := unquoteImportPath(spec)
-				alias := path.Base(impPath)
-				if spec.Name != nil {
-					if spec.Name.Name == "_" || spec.Name.Name == "." {
-						continue
-					}
-					alias = spec.Name.Name
-				}
-				imports[alias] = impPath
-			}
+			imports, hasDotTsgoAST := collectFileImports(parsed)
 
 			inTypeScriptPlugin := strings.HasPrefix(relSlash, "internal/plugins/typescript/")
 			fileUsesEagerEdits := false
 
 			ast.Inspect(parsed, func(n ast.Node) bool {
+				if isUnsafeNodeFlagsConstOp(n, imports, hasDotTsgoAST) {
+					line := fset.Position(n.Pos()).Line
+					violations = append(violations, fmt.Sprintf("%s:%d: do not use ast.NodeFlagsConst in bitwise operations (matches await using); use ast.IsVarConst, ast.IsVarConstLike, ast.NodeFlagsBlockScoped, or exact equality after masking with ast.NodeFlagsBlockScoped", relSlash, line))
+				}
 				call, ok := n.(*ast.CallExpr)
 				if !ok {
 					return true
@@ -698,6 +692,7 @@ func check(node *ast.Node, pkgPattern string, dynamic string) {
 			`utils.ForEachComment(sf.AsNode(), fn)`,
 			`regexp.MustCompile(pattern)`,
 			`regexp.MustCompilePOSIX(pattern)`,
+			`flags & ast.NodeFlagsConst`,
 		} {
 			if !mightContainStaticInvariant([]byte(sample)) {
 				t.Errorf("mightContainStaticInvariant(%q) = false, want true", sample)
@@ -720,6 +715,214 @@ func check(node *ast.Node, pkgPattern string, dynamic string) {
 			t.Errorf("mightContainUnnormalizedVFSPath unexpectedly matched file with no VFS/tsgo target")
 		}
 	})
+
+	t.Run("NodeFlagsConst bitwise contract", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name      string
+			src       string
+			wantLines []int
+		}{
+			{
+				name: "aliased tsgo ast import",
+				src: `package sample
+
+import tsast "github.com/microsoft/TypeScript/tsc/shim/ast"
+
+func check(flags tsast.NodeFlags) {
+	_ = flags&tsast.NodeFlagsConst != 0                              // line 6: violation
+	_ = tsast.NodeFlagsConst&flags == 0                              // line 7: violation
+	_ = flags&(tsast.NodeFlagsLet|tsast.NodeFlagsConst) == 0         // line 8: violation
+	_ = flags &^ tsast.NodeFlagsConst                                // line 9: violation
+	_ = flags & ^tsast.NodeFlagsConst                                // line 10: violation
+	_ = flags ^ tsast.NodeFlagsConst                                 // line 11: violation
+	flags &= tsast.NodeFlagsConst                                    // line 12: violation
+	flags |= tsast.NodeFlagsConst                                    // line 13: violation
+	flags &^= tsast.NodeFlagsConst                                   // line 14: violation
+	flags ^= tsast.NodeFlagsConst                                    // line 15: violation
+	_ = uint32(flags) & uint32(tsast.NodeFlagsConst)                 // line 16: violation
+	_ = flags & tsast.NodeFlags((tsast.NodeFlagsConst))              // line 17: violation
+	_ = (flags) & (tsast.NodeFlagsConst)                             // line 18: violation
+	_ = flags&tsast.NodeFlagsBlockScoped == tsast.NodeFlagsConst     // line 19: ok
+	_ = flags&tsast.NodeFlagsConstant != 0                           // line 20: ok
+	_ = flags&tsast.NodeFlagsBlockScoped != 0                        // line 21: ok
+	seen |= bitForDeclKind(tsast.NodeFlagsConst)                     // line 22: ok (function call, not type conversion)
+	_ = flags & helper.MaskFor(tsast.NodeFlagsConst)                 // line 23: ok (method call, not type conversion)
+	switch flags & tsast.NodeFlagsBlockScoped {
+	case tsast.NodeFlagsConst:                                       // line 25: ok
+	}
+	{
+		tsast := struct{ NodeFlagsConst int }{NodeFlagsConst: 1}
+		_ = 1 & tsast.NodeFlagsConst                                 // line 29: ok (shadowed import)
+	}
+}
+`,
+				wantLines: []int{6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18},
+			},
+			{
+				name: "dot tsgo ast import",
+				src: `package sample
+
+import . "github.com/microsoft/TypeScript/tsc/shim/ast"
+
+func check(flags NodeFlags) {
+	_ = flags&NodeFlagsConst != 0                      // line 6: violation
+	_ = uint32(flags) & uint32((NodeFlagsConst))       // line 7: violation
+	_ = flags & NodeFlags(NodeFlagsConst)              // line 8: violation
+	_ = flags&NodeFlagsBlockScoped == NodeFlagsConst   // line 9: ok
+	seen |= bitForDeclKind(NodeFlagsConst)             // line 10: ok (function call)
+	{
+		NodeFlagsConst := NodeFlags(1)
+		_ = flags & NodeFlagsConst                     // line 13: ok (shadowed local)
+	}
+}
+`,
+				wantLines: []int{6, 7, 8},
+			},
+			{
+				name: "non-tsgo ast import",
+				src: `package sample
+
+import "go/ast"
+
+func check(flags int) {
+	_ = flags & ast.NodeFlagsConst // line 6: ok (not tsgo/ast)
+}
+`,
+				wantLines: nil,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				fset := token.NewFileSet()
+				parsed, err := parser.ParseFile(fset, "sample.go", tc.src, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				imports, hasDotTsgoAST := collectFileImports(parsed)
+				var gotLines []int
+				ast.Inspect(parsed, func(n ast.Node) bool {
+					if isUnsafeNodeFlagsConstOp(n, imports, hasDotTsgoAST) {
+						gotLines = append(gotLines, fset.Position(n.Pos()).Line)
+					}
+					return true
+				})
+				if len(gotLines) != len(tc.wantLines) {
+					t.Fatalf("got violation lines %v, want %v", gotLines, tc.wantLines)
+				}
+				for i := range tc.wantLines {
+					if gotLines[i] != tc.wantLines[i] {
+						t.Errorf("violation[%d] line=%d, want %d", i, gotLines[i], tc.wantLines[i])
+					}
+				}
+			})
+		}
+	})
+}
+
+const tsgoASTImportPath = "github.com/microsoft/TypeScript/tsc/shim/ast"
+
+func collectFileImports(parsed *ast.File) (imports map[string]string, hasDotTsgoAST bool) {
+	imports = make(map[string]string, len(parsed.Imports))
+	for _, spec := range parsed.Imports {
+		impPath := unquoteImportPath(spec)
+		alias := path.Base(impPath)
+		if spec.Name != nil {
+			if spec.Name.Name == "." {
+				if impPath == tsgoASTImportPath {
+					hasDotTsgoAST = true
+				}
+				continue
+			}
+			if spec.Name.Name == "_" {
+				continue
+			}
+			alias = spec.Name.Name
+		}
+		imports[alias] = impPath
+	}
+	return imports, hasDotTsgoAST
+}
+
+func isFlagConversionFun(fun ast.Expr, imports map[string]string, hasDotTsgoAST bool) bool {
+	switch f := unwrapParens(fun).(type) {
+	case *ast.Ident:
+		if f.Obj != nil {
+			return false
+		}
+		if hasDotTsgoAST && f.Name == "NodeFlags" {
+			return true
+		}
+		switch f.Name {
+		case "int", "int8", "int16", "int32", "int64",
+			"uint", "uint8", "uint16", "uint32", "uint64",
+			"uintptr", "byte", "rune":
+			return true
+		}
+		return false
+	case *ast.SelectorExpr:
+		if f.Sel.Name != "NodeFlags" {
+			return false
+		}
+		pkgIdent, ok := unwrapParens(f.X).(*ast.Ident)
+		return ok && pkgIdent.Obj == nil && imports[pkgIdent.Name] == tsgoASTImportPath
+	default:
+		return false
+	}
+}
+
+func unwrapParensAndConversions(expr ast.Expr, imports map[string]string, hasDotTsgoAST bool) ast.Expr {
+	for {
+		expr = unwrapParens(expr)
+		call, ok := expr.(*ast.CallExpr)
+		if !ok || len(call.Args) != 1 || call.Ellipsis.IsValid() || !isFlagConversionFun(call.Fun, imports, hasDotTsgoAST) {
+			return expr
+		}
+		expr = call.Args[0]
+	}
+}
+
+func isNodeFlagsConstRef(expr ast.Expr, imports map[string]string, hasDotTsgoAST bool) bool {
+	switch e := unwrapParensAndConversions(expr, imports, hasDotTsgoAST).(type) {
+	case *ast.SelectorExpr:
+		if e.Sel.Name != "NodeFlagsConst" {
+			return false
+		}
+		pkgIdent, ok := unwrapParens(e.X).(*ast.Ident)
+		if !ok || pkgIdent.Obj != nil {
+			return false
+		}
+		return imports[pkgIdent.Name] == tsgoASTImportPath
+	case *ast.Ident:
+		return hasDotTsgoAST && e.Obj == nil && e.Name == "NodeFlagsConst"
+	default:
+		return false
+	}
+}
+
+func isUnsafeNodeFlagsConstOp(n ast.Node, imports map[string]string, hasDotTsgoAST bool) bool {
+	switch node := n.(type) {
+	case *ast.BinaryExpr:
+		switch node.Op {
+		case token.AND, token.AND_NOT, token.OR, token.XOR:
+			return isNodeFlagsConstRef(node.X, imports, hasDotTsgoAST) ||
+				isNodeFlagsConstRef(node.Y, imports, hasDotTsgoAST)
+		}
+	case *ast.UnaryExpr:
+		if node.Op == token.XOR {
+			return isNodeFlagsConstRef(node.X, imports, hasDotTsgoAST)
+		}
+	case *ast.AssignStmt:
+		switch node.Tok {
+		case token.AND_ASSIGN, token.AND_NOT_ASSIGN, token.OR_ASSIGN, token.XOR_ASSIGN:
+			for _, rhs := range node.Rhs {
+				if isNodeFlagsConstRef(rhs, imports, hasDotTsgoAST) {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 var (
@@ -729,6 +932,7 @@ var (
 		[]byte("CreateRule"),
 		[]byte("ForEachComment"),
 		[]byte("MustCompile"),
+		[]byte("NodeFlagsConst"),
 	}
 	vfsPathImportNeedle = []byte("path/filepath")
 	vfsPathJoinNeedle   = []byte("Join")

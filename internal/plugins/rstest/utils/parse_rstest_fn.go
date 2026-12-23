@@ -515,7 +515,7 @@ func isConstRstestVariableDeclaration(declaration *ast.Node) bool {
 		declaration.Kind == ast.KindVariableDeclaration &&
 		declaration.Parent != nil &&
 		declaration.Parent.Kind == ast.KindVariableDeclarationList &&
-		declaration.Parent.Flags&ast.NodeFlagsConst != 0 &&
+		ast.IsVarConst(declaration.Parent) &&
 		declaration.AsVariableDeclaration().Initializer != nil
 }
 

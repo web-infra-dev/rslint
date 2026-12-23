@@ -485,8 +485,7 @@ func classifyStringClassReference(
 		declarationList := declaration.Parent
 		variable := declaration.AsVariableDeclaration()
 		if declarationList == nil || !ast.IsVariableDeclarationList(declarationList) ||
-			ast.IsVarUsing(declarationList) || ast.IsVarAwaitUsing(declarationList) ||
-			declarationList.Flags&ast.NodeFlagsConst == 0 || variable.Name() == nil ||
+			!ast.IsVarConst(declarationList) || variable.Name() == nil ||
 			!ast.IsIdentifier(variable.Name()) || variable.Initializer == nil {
 			return TypeUnknown
 		}

@@ -100,6 +100,11 @@ it("a", () => {})`},
 			{Code: `const options = { timeout: t }; test("a", options, () => {})`},
 			{Code: `let t = 500; test("a", () => {}, t)`},
 			{Code: `var t = 500; test("a", () => {}, t)`},
+			// Module-scope `await using` is not a plain `const` options binding or
+			// test alias (paired with `const` negative controls in the invalid list
+			// so this does not pass vacuously via `inheritsSuiteTimeout`).
+			{Code: `export {}; await using options = { [Symbol.dispose]() {}, timeout: -1 }; test("a", options, () => {})`},
+			{Code: `export {}; await using t = test; t("a", () => {})`},
 			{Code: `test("a", () => {}, t)`},
 
 			// ---- D. Dimension 4 edge shapes ----
@@ -229,6 +234,11 @@ describe("s", suite)`},
 			),
 			// A plain same-file alias is followed through to the registration.
 			invalidCase(`const t = test; t("a", () => {})`, `t("a", () => {})`),
+			// Negative controls for the module-scope `await using` valid cases above.
+			invalidCase(
+				`export {}; const t = test; t("a", () => {})`,
+				`t("a", () => {})`,
+			),
 
 			// ---- B. Registration shapes ----
 			invalidCase(`test.each([1, 2])("case %i", (n) => {})`, `test.each([1, 2])("case %i", (n) => {})`),
@@ -285,6 +295,10 @@ describe("s", suite)`},
 			invalidCase(
 				`const t = -1; test("a", () => {}, t)`,
 				`test("a", () => {}, t)`,
+			),
+			invalidCase(
+				`export {}; const options = { [Symbol.dispose]() {}, timeout: -1 }; test("a", options, () => {})`,
+				`test("a", options, () => {})`,
 			),
 			// An explicit member after a spread has the last word.
 			invalidCase(

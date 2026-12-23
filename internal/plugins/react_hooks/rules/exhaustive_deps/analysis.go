@@ -111,7 +111,7 @@ func (c *runCaches) computeStableValue(v *scope.Variable) bool {
 	if init == nil {
 		return false
 	}
-	if decl.Parent.Kind == ast.KindVariableDeclarationList && decl.Parent.Flags&ast.NodeFlagsConst != 0 {
+	if decl.Parent != nil && decl.Parent.Kind == ast.KindVariableDeclarationList && ast.IsVarConst(decl.Parent) {
 		switch init.Kind {
 		case ast.KindStringLiteral, ast.KindNumericLiteral, ast.KindNullKeyword:
 			return true

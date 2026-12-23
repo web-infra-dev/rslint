@@ -93,6 +93,8 @@ var staticBlockRows = []classSyntaxRow{
 	{"class { static { class C {} C } }", true},
 	{"class { static { let x = 1; } static y = x }", false},
 	{"class { static { let [a, b] = [1, 2]; a + b } }", true},
+	{"class { static { using x = null; x } }", true},
+	{"class { static { { using y = null } y } }", false},
 }
 
 func TestDynamicImportChunknameClassScopeTables(t *testing.T) {

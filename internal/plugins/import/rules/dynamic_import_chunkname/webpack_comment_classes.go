@@ -185,14 +185,14 @@ func (c *referenceChecker) visitDeclarations(list *ast.Node) bool {
 }
 
 // lexicalNames returns the names that a list of statements binds in its own
-// block scope: let, const, class and function declarations.
+// block scope: let, const, using, await using, class and function declarations.
 func lexicalNames(statements []*ast.Node) []string {
 	var names []string
 	for _, statement := range statements {
 		switch statement.Kind {
 		case ast.KindVariableStatement:
 			list := statement.AsVariableStatement().DeclarationList
-			if list.Flags&(ast.NodeFlagsLet|ast.NodeFlagsConst) == 0 {
+			if list.Flags&ast.NodeFlagsBlockScoped == 0 {
 				continue
 			}
 			for _, declaration := range list.AsVariableDeclarationList().Declarations.Nodes {

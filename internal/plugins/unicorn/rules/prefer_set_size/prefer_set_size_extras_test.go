@@ -35,6 +35,7 @@ func TestPreferSetSizeExtras(t *testing.T) {
 			// source cannot replace the conversion as one member-expression object.
 			{Code: "declare const args: [Set<number>]; Array.from(...args).length", FileName: "file.ts"},
 			{Code: "const set = set; [...set].length", FileName: "file.js"},
+			{Code: "async function f() { await using set = new Set(values); return [...set].length; }", FileName: "file.js"},
 			{Code: "class Values extends Array<string> {} const set = new Values(); Array.from(set).length", FileName: "file.ts"},
 		},
 		[]rule_tester.InvalidTestCase{

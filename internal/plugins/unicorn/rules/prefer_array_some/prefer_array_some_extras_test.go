@@ -76,6 +76,8 @@ func TestPreferArraySomeExtras(t *testing.T) {
 		{Code: `declare const items: object[] | undefined; const found = items.find(fn); if (found) {}`, Tsx: false},
 		// A function's return annotation does not annotate the function binding.
 		{Code: `function items(): object[] { return [] } const found = items.find(fn); if (found) {}`, Tsx: false},
+		// `await using` is not a plain `const` binding and cannot be replaced by a boolean `.some()` result.
+		{Code: `async function check(items: object[]) { await using found = items.find(fn); if (found) {} }`, Tsx: false},
 
 		// ---- Locks in filter().length arm: `$`-prefixed receiver skipped ----
 		{Code: `$foo.filter(fn).length > 0`},

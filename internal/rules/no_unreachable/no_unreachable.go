@@ -66,9 +66,8 @@ func isVarWithoutInitializer(node *ast.Node) bool {
 		return false
 	}
 
-	// If it's let, const, or using, it's not hoisted like var
-	flags := varStmt.DeclarationList.Flags
-	if flags&ast.NodeFlagsLet != 0 || flags&ast.NodeFlagsConst != 0 || flags&ast.NodeFlagsUsing != 0 {
+	// If it's let, const, using, or await using, it's not hoisted like var
+	if varStmt.DeclarationList.Flags&ast.NodeFlagsBlockScoped != 0 {
 		return false
 	}
 

@@ -2091,7 +2091,7 @@ func (analysis *RstestCallAnalysis) collectVariableCandidates(
 	localName := name.AsIdentifier().Text
 	isConst := node.Parent != nil &&
 		node.Parent.Kind == ast.KindVariableDeclarationList &&
-		node.Parent.Flags&ast.NodeFlagsConst != 0
+		ast.IsVarConst(node.Parent)
 	if isRstestRequireCall(initializer) || isImportMetaRstest(initializer) {
 		if isConst {
 			analysis.candidates[localName] |= rstestCandidateAll

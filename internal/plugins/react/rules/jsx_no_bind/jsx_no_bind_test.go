@@ -243,6 +243,16 @@ function C() {
 			Tsx:     true,
 			Options: map[string]interface{}{"allowFunctions": true},
 		},
+		// `await using` must not be misclassified as `const`.
+		{
+			Code: `
+async function C() {
+	await using click = () => 1;
+	return <div onClick={click}>Hello</div>;
+}
+			`,
+			Tsx: true,
+		},
 	}, []rule_tester.InvalidTestCase{
 		// ---------- 10. Direct violations ----------
 		{

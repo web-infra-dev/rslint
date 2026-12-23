@@ -204,7 +204,7 @@ func checkForOfLoop(ctx rule.RuleContext, loop *ast.Node) {
 		return
 	}
 	list := forOf.Initializer.AsVariableDeclarationList()
-	if forOf.Initializer.Flags&(ast.NodeFlagsLet|ast.NodeFlagsConst) == 0 || len(list.Declarations.Nodes) != 1 {
+	if (!ast.IsVarLet(forOf.Initializer) && !ast.IsVarConst(forOf.Initializer)) || len(list.Declarations.Nodes) != 1 {
 		return
 	}
 	pattern := list.Declarations.Nodes[0].Name()

@@ -94,6 +94,9 @@ func TestPreferCalledExactlyOnceWithRule(t *testing.T) {
 			// `var` is hoisted, so unlike `const` and `let` it can rebind a name
 			// the assertions read.
 			{Code: `expect(x).toHaveBeenCalledOnce(); var x = makeMock; expect(x).toHaveBeenCalledWith('a');`},
+			// `using` and `await using` invoke disposal hooks and are not inert.
+			{Code: `function f() { expect(x).toHaveBeenCalledOnce(); using r = resource; expect(x).toHaveBeenCalledWith('a'); }`},
+			{Code: `async function f() { expect(x).toHaveBeenCalledOnce(); await using r = resource; expect(x).toHaveBeenCalledWith('a'); }`},
 			// An intervening assertion that executes what it asserts on, or
 			// awaits it, hands control to code this rule cannot see.
 			{Code: `expect(x).toHaveBeenCalledOnce(); expect(callX).toThrow(); expect(x).toHaveBeenCalledWith('a');`},

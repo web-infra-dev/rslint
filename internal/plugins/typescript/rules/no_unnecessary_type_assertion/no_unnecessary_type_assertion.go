@@ -429,7 +429,7 @@ func assertionIsValidUniqueSymbolDeclaration(node *ast.Node) bool {
 			parent.Type() == nil &&
 			ast.IsIdentifier(parent.Name()) &&
 			ast.IsVariableDeclarationList(parent.Parent) &&
-			parent.Parent.Flags&ast.NodeFlagsConst != 0 &&
+			ast.IsVarConst(parent.Parent) &&
 			ast.IsVariableStatement(parent.Parent.Parent)
 	}
 	if ast.IsPropertyDeclaration(parent) {
@@ -1458,7 +1458,10 @@ var NoUnnecessaryTypeAssertionRule = rule.CreateRule(rule.Rule{
 
 			semanticNode := assertionWalkUpParentheses(node)
 			parent := semanticNode.Parent
-			return (ast.IsVariableDeclaration(parent) && ast.IsVariableDeclarationList(parent.Parent) && parent.Parent.Flags&ast.NodeFlagsConst != 0) ||
+			// TypeScript's getWidenedLiteralTypeForInitializer suppresses widening for
+			// all constant declarations (`const`, `using`, `await using`) and readonly
+			// properties.
+			return (ast.IsVariableDeclaration(parent) && parent.Parent != nil && ast.IsVariableDeclarationList(parent.Parent) && ast.IsVarConstLike(parent.Parent)) ||
 				(ast.IsPropertyDeclaration(parent) && parent.ModifierFlags()&ast.ModifierFlagsReadonly != 0)
 
 		}

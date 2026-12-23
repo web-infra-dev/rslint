@@ -71,6 +71,8 @@ func TestPreferTodoExtras(t *testing.T) {
 			{Code: `test[skip]("case", () => {});`},
 			// ---- `import.meta` at the root of a longer chain is a different object.
 			{Code: `let api = import.meta.rstest; api = other; api.test("case");`},
+			{Code: `async function f() { await using api = import.meta.rstest; api.test("case"); }`},
+			{Code: `async function f() { await using t = test; t("case"); }`},
 			{Code: `import.meta.env.rstest.test("case");`},
 			{Code: `import.meta.glob("x").rstest.test("case");`},
 			// ---- A destructure has to read the namespace's own `test`/`it`.

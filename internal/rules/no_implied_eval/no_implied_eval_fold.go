@@ -281,8 +281,8 @@ func (s *strCtx) foldIdentifier(node *ast.Node) foldResult {
 	if list == nil || list.Kind != ast.KindVariableDeclarationList {
 		return foldResult{}
 	}
-	// const: always resolvable. let/var: require no writes after init.
-	if list.Flags&ast.NodeFlagsConst == 0 && s.hasWrites(sym) {
+	// const / using / await using: always resolvable. let/var: require no writes after init.
+	if !ast.IsVarConstLike(list) && s.hasWrites(sym) {
 		return foldResult{}
 	}
 	if !s.enterNode(decl) {
@@ -749,7 +749,7 @@ func (s *strCtx) resolveToObjectLiteral(node *ast.Node) *ast.Node {
 		if list == nil || list.Kind != ast.KindVariableDeclarationList {
 			return nil
 		}
-		if list.Flags&ast.NodeFlagsConst == 0 && s.hasWrites(sym) {
+		if !ast.IsVarConstLike(list) && s.hasWrites(sym) {
 			return nil
 		}
 		if !s.enterNode(decl) {
