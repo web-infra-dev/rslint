@@ -316,6 +316,8 @@ func TestAnchorIsValidExtras(t *testing.T) {
 		{Code: `<Anchor href="/foo" />`, Tsx: true, Options: map[string]interface{}{
 			"components": []interface{}{"Anchor"},
 		}},
+		// `"map" in []` evaluates to boolean true (not nullish) → valid.
+		{Code: `<a href={"map" in []}>click</a>`, Tsx: true},
 	}, []rule_tester.InvalidTestCase{
 		// ---- Locks in paired-form coverage (KindJsxOpeningElement) ----
 		{Code: `<a>x</a>`, Tsx: true, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "noHref", Message: "The href attribute is required for an anchor to be keyboard accessible. Provide a valid, navigable address as the href value. If you cannot provide an href, but still need the element to resemble a link, use a button and change it with appropriate styles. Learn more: https://github.com/jsx-eslint/eslint-plugin-jsx-a11y/blob/HEAD/docs/rules/anchor-is-valid.md", Line: 1, Column: 1}}},

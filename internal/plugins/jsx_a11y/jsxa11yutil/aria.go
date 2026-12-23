@@ -152,10 +152,10 @@ type AriaLiteralValue struct {
 
 // LiteralPropArrayAsString reports whether the JSX attribute's literal value
 // is an `ArrayLiteralExpression` and, if so, returns its `String(arr)` JS
-// coercion — each element evaluated under the static evaluator (mirroring
-// jsx-ast-utils' `LITERAL_TYPES.ArrayExpression` which delegates to TYPES,
-// the full evaluator path, NOT extractLiteral), null / undefined elements
-// filtered, the rest joined by `,`.
+// coercion — mirroring jsx-ast-utils' `LITERAL_TYPES.ArrayExpression` which
+// evaluates elements via TYPES (recursing into nested arrays), filters ONLY
+// top-level `val !== null` (retaining `undefined` and sparse holes), and joins
+// with `,` per `Array.prototype.join`.
 //
 // Returns `("", false)` for any non-array attribute value (including the
 // boolean attribute form). Returns `("", true)` for an empty `[]` array —
@@ -165,34 +165,275 @@ type AriaLiteralValue struct {
 // without needing to extend the shared `LiteralPropAriaValue` (which keeps
 // arrays as NoLit for callers that don't need element-level evaluation).
 func LiteralPropArrayAsString(attr *ast.Node) (string, bool) {
-	if attr == nil {
-		return "", false
-	}
-	if AttributeIsBooleanForm(attr) {
+	if attr == nil || AttributeIsBooleanForm(attr) {
 		return "", false
 	}
 	inner := attributeInnerExpression(attr)
 	if inner == nil || inner.Kind != ast.KindArrayLiteralExpression {
 		return "", false
 	}
-	arr := inner.AsArrayLiteralExpression()
-	if arr == nil || arr.Elements == nil {
-		return "", true
+	s, trunc := materializeArrayString(inner, true)
+	if !trunc {
+		return s, true
 	}
-	parts := make([]string, 0, len(arr.Elements.Nodes))
+	return collectTruncatedArrayRoleTokens(inner), true
+}
+
+const (
+	maxRoleTokenBytes  = 128
+	maxRoleUniqueCount = 128
+	maxRoleWalkNodes   = 2048
+)
+
+// roleTokenWriter streams Array.prototype.join(',') output into a bounded set
+// of unique ASCII-space-delimited tokens (including `""` for leading, trailing,
+// or consecutive spaces so `strings.Split(result, " ")` preserves exact token
+// validity). Used only when materializeArrayString truncates so role validators
+// never silently drop trailing invalid tokens while keeping memory/work bounded.
+type roleTokenWriter struct {
+	tokens    []string
+	seen      map[string]struct{}
+	cur       strings.Builder
+	curCapped bool
+	nodes     int
+}
+
+func (w *roleTokenWriter) done() bool {
+	return len(w.tokens) >= maxRoleUniqueCount || w.nodes >= maxRoleWalkNodes
+}
+
+func (w *roleTokenWriter) flushToken() {
+	tok := w.cur.String()
+	w.cur.Reset()
+	w.curCapped = false
+	if w.seen == nil {
+		w.seen = make(map[string]struct{})
+	}
+	if _, ok := w.seen[tok]; ok {
+		return
+	}
+	if len(w.tokens) < maxRoleUniqueCount {
+		w.seen[tok] = struct{}{}
+		w.tokens = append(w.tokens, tok)
+	}
+}
+
+func (w *roleTokenWriter) writeByte(b byte) {
+	if w.done() {
+		return
+	}
+	if b == ' ' {
+		w.flushToken()
+		return
+	}
+	if w.curCapped {
+		return
+	}
+	if w.cur.Len() >= maxRoleTokenBytes {
+		w.curCapped = true
+		return
+	}
+	w.cur.WriteByte(b)
+}
+
+func (w *roleTokenWriter) writeString(s string) {
+	for i := range len(s) {
+		if w.done() {
+			return
+		}
+		w.writeByte(s[i])
+	}
+}
+
+func isLeafStringLikeNode(node *ast.Node) bool {
+	if node == nil {
+		return false
+	}
+	node = ast.SkipOuterExpressions(node, skipTransparent|ast.OEKNonNullAssertions|ast.OEKSatisfies)
+	switch node.Kind {
+	case ast.KindStringLiteral,
+		ast.KindNoSubstitutionTemplateLiteral,
+		ast.KindTemplateExpression,
+		ast.KindTaggedTemplateExpression,
+		ast.KindArrayLiteralExpression,
+		ast.KindObjectLiteralExpression,
+		ast.KindCallExpression,
+		ast.KindPropertyAccessExpression,
+		ast.KindElementAccessExpression,
+		ast.KindJsxElement,
+		ast.KindJsxSelfClosingElement,
+		ast.KindJsxFragment:
+		return true
+	}
+	return false
+}
+
+func (w *roleTokenWriter) writeNode(node *ast.Node, depth int) {
+	if node == nil || depth > maxStaticEvalDepth || w.done() {
+		return
+	}
+	w.nodes++
+	if depth == 0 {
+		node = ast.SkipOuterExpressions(node, skipTransparent)
+	} else {
+		node = ast.SkipOuterExpressions(node, skipTransparent|ast.OEKNonNullAssertions|ast.OEKSatisfies)
+	}
+	switch node.Kind {
+	case ast.KindStringLiteral:
+		w.writeString(jsScalarToString(jsxAstUtilsLiteralCoerce(node.AsStringLiteral().Text)))
+		return
+	case ast.KindNoSubstitutionTemplateLiteral:
+		w.writeString(rawTemplateLiteralText(node))
+		return
+	case ast.KindTemplateExpression:
+		w.writeString(staticEvalTemplate(node.AsTemplateExpression()).Str)
+		return
+	case ast.KindTaggedTemplateExpression:
+		if tt := node.AsTaggedTemplateExpression(); tt != nil && tt.Template != nil {
+			w.writeNode(tt.Template, depth+1)
+		}
+		return
+	case ast.KindConditionalExpression:
+		ce := node.AsConditionalExpression()
+		if jsTruthy_(staticEvalDepth(ce.Condition, depth+1, false)) {
+			w.writeNode(ce.WhenTrue, depth+1)
+		} else {
+			w.writeNode(ce.WhenFalse, depth+1)
+		}
+		return
+	case ast.KindBinaryExpression:
+		bin := node.AsBinaryExpression()
+		if bin == nil || bin.OperatorToken == nil {
+			return
+		}
+		switch bin.OperatorToken.Kind {
+		case ast.KindBarBarToken:
+			left := staticEvalDepth(bin.Left, depth+1, false)
+			if jsTruthy_(left) {
+				if left.Kind == jvString && left.Truncated {
+					w.writeNode(bin.Left, depth+1)
+				} else {
+					w.writeValue(left, depth+1)
+				}
+			} else {
+				w.writeNode(bin.Right, depth+1)
+			}
+			return
+		case ast.KindAmpersandAmpersandToken:
+			left := staticEvalDepth(bin.Left, depth+1, false)
+			if !jsTruthy_(left) {
+				if left.Kind == jvString && left.Truncated {
+					w.writeNode(bin.Left, depth+1)
+				} else {
+					w.writeValue(left, depth+1)
+				}
+			} else {
+				w.writeNode(bin.Right, depth+1)
+			}
+			return
+		case ast.KindQuestionQuestionToken:
+			left := staticEvalDepth(bin.Left, depth+1, false)
+			if left.Kind == jvNull || left.Kind == jvUndef {
+				w.writeNode(bin.Right, depth+1)
+			} else if left.Kind == jvString && left.Truncated {
+				w.writeNode(bin.Left, depth+1)
+			} else {
+				w.writeValue(left, depth+1)
+			}
+			return
+		case ast.KindPlusToken:
+			// Fast O(1) check avoids O(D^2) re-evaluation on deep `+` chains.
+			if isLeafStringLikeNode(bin.Left) || isLeafStringLikeNode(bin.Right) {
+				w.writeNode(bin.Left, depth+1)
+				w.writeNode(bin.Right, depth+1)
+				return
+			}
+			lv := staticEvalDepth(bin.Left, depth+1, false)
+			rv := staticEvalDepth(bin.Right, depth+1, false)
+			if isJsStringLike(lv) || isJsStringLike(rv) {
+				if lv.Kind == jvString && lv.Truncated {
+					w.writeNode(bin.Left, depth+1)
+				} else {
+					w.writeValue(lv, depth+1)
+				}
+				if rv.Kind == jvString && rv.Truncated {
+					w.writeNode(bin.Right, depth+1)
+				} else {
+					w.writeValue(rv, depth+1)
+				}
+				return
+			}
+		}
+	}
+	w.writeValue(staticEvalDepth(node, depth, false), depth)
+}
+
+func (w *roleTokenWriter) writeValue(v jsValue, depth int) {
+	if w.done() {
+		return
+	}
+	switch v.Kind {
+	case jvArray:
+		w.writeArray(v.Node, v.Bool, depth+1)
+	case jvExprString:
+		s, _ := materializeExprStringDepth(v.Node, depth+1, false)
+		w.writeString(s)
+	default:
+		w.writeString(jsScalarToString(v))
+	}
+}
+
+func (w *roleTokenWriter) writeArray(node *ast.Node, filterNull bool, depth int) {
+	if node == nil || depth > maxStaticEvalDepth || w.done() {
+		return
+	}
+	arr := node.AsArrayLiteralExpression()
+	if arr == nil || arr.Elements == nil {
+		return
+	}
+	wrote := false
 	for _, el := range arr.Elements.Nodes {
-		v := staticEval(el)
-		// Upstream filters `null` results from `LITERAL_TYPES.ArrayExpression`.
-		// `jvNull` covers explicit `null` literals; `jvUndef` mirrors the
-		// `Identifier === 'undefined'` arm — both stringify to empty in JS's
-		// `String([...])` after the filter (which Array.prototype.join treats
-		// as empty), so dropping them matches observable output.
-		if v.Kind == jvNull || v.Kind == jvUndef {
+		if w.done() {
+			return
+		}
+		if el == nil || el.Kind == ast.KindOmittedExpression {
+			w.nodes++
+			if wrote {
+				w.writeByte(',')
+			}
+			wrote = true
 			continue
 		}
-		parts = append(parts, jsToString(v))
+		if filterNull && ast.SkipParentheses(el).Kind == ast.KindNullKeyword {
+			continue
+		}
+		ev := staticEvalDepth(el, depth+1, false)
+		if ev.Kind == jvNull && filterNull {
+			continue
+		}
+		w.nodes++
+		if wrote {
+			w.writeByte(',')
+		}
+		wrote = true
+		if ev.Kind == jvNull || ev.Kind == jvUndef || ev.Kind == jvUnknown {
+			continue
+		}
+		if ev.Kind == jvString && ev.Truncated {
+			w.writeNode(el, depth+1)
+			continue
+		}
+		w.writeValue(ev, depth+1)
 	}
-	return strings.Join(parts, ","), true
+}
+
+func collectTruncatedArrayRoleTokens(node *ast.Node) string {
+	var w roleTokenWriter
+	w.writeArray(node, true, 0)
+	if !w.done() {
+		w.flushToken()
+	}
+	return strings.Join(w.tokens, " ")
 }
 
 // AriaLiteralValueAsJSString mirrors JS `String(value)` semantics on an
@@ -221,11 +462,9 @@ func AriaLiteralValueAsJSString(v AriaLiteralValue) string {
 // AriaLiteralValue:
 //
 //   - jvNumber: value passes through; NaN → (0, false).
-//   - jvString: trim whitespace, empty → 0, hex (`0x` / `0X`), octal (`0o` /
-//     `0O`), and binary (`0b` / `0B`) unsigned-integer prefixes handled
-//     explicitly (Go's strconv.ParseFloat does not recognize them, JS
-//     Number does), decimal via strconv.ParseFloat otherwise. Failed
-//     parse → (0, false).
+//   - jvString: parsed via `ecmascript.StringToNumber` (ECMA-262 7.1.4.1.1:
+//     ES whitespace trim, empty → 0, `0x`/`0o`/`0b` prefixes, decimal /
+//     `Infinity`). Failed parse → (0, false).
 //   - jvBool: false → 0, true → 1 (mirrors JS `Number(true) = 1`).
 //   - jvBigInt: float64 cast (out-of-range → ±Inf). Mirrors JS `Number(2n) = 2`.
 //   - jvUndef: `Number(undefined) = NaN` → (0, false).
@@ -292,7 +531,7 @@ func ariaLiteralValueToInternal(v AriaLiteralValue) jsValue {
 //	<p={!x}>                    → Bool         (LITERAL_TYPES.UnaryExpression mirrors TYPES for `!`)
 //	<p={-N}> / <p={+N}> / <p={~N}> → Number    (UnaryExpression numeric ops)
 //	<p={<el />}>                → NoLit        (LITERAL_TYPES has no JSX — default noop)
-//	<p={[a, b]}>                → NoLit        (we model arrays as truthy via jvTruthy; not a literal value)
+//	<p={[a, b]}>                → NoLit        (jvArray; not a scalar ARIA literal — callers needing array stringification use LiteralPropArrayAsString)
 //
 // Parentheses are transparently unwrapped on every layer; TS-wrapper kinds
 // (`as`, `!`, `satisfies`, `<T>`) are intentionally NOT stripped — upstream's
@@ -301,21 +540,7 @@ func LiteralPropAriaValue(attr *ast.Node) AriaLiteralValue {
 	if attr == nil {
 		return AriaLiteralValue{Kind: AriaLiteralNoLit}
 	}
-	if AttributeIsBooleanForm(attr) {
-		// `<div aria-hidden />` — upstream's extractValue maps the null
-		// initializer to JS boolean true. The boolean form is the ONLY
-		// path that produces a non-null `getPropValue` AND a non-null
-		// `getLiteralPropValue` without an inner expression.
-		return AriaLiteralValue{Kind: AriaLiteralBool, Bool: true}
-	}
-	inner := attributeInnerExpression(attr)
-	if inner == nil {
-		// `<div aria-hidden={} />` — empty JsxExpression. tsgo synthesizes
-		// this only for malformed source; upstream falls through to noop
-		// → null. Mirror as NoLit.
-		return AriaLiteralValue{Kind: AriaLiteralNoLit}
-	}
-	v := literalPropValue(inner)
+	v := evalAttributeLiteralValue(attr)
 	switch v.Kind {
 	case jvBool:
 		return AriaLiteralValue{Kind: AriaLiteralBool, Bool: v.Bool}

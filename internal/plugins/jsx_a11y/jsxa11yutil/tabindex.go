@@ -2,7 +2,6 @@ package jsxa11yutil
 
 import (
 	"math"
-	"strconv"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/utils"
@@ -177,19 +176,6 @@ func GetTabIndexEx(attr *ast.Node, sourceText string) (val float64, resolved boo
 		return 0, false, true
 	}
 
-	// Template literals — upstream's TemplateLiteral extractor reads
-	// `quasi.value.raw` (literal source between back-ticks), NOT the
-	// cooked `.Text` field. Override here before the literalPropValue
-	// dispatch (which uses cooked text and is shared with other a11y
-	// rules that care about truthiness rather than ToNumber coercion).
-	if inner.Kind == ast.KindNoSubstitutionTemplateLiteral {
-		return classifyTabIndexString(rawTemplateLiteralText(inner, sourceText))
-	}
-	if inner.Kind == ast.KindTemplateExpression {
-		v := templateExpressionRawText(inner.AsTemplateExpression(), sourceText)
-		return classifyTabIndexString(v.Str)
-	}
-
 	// Cluster A: TSNonNullExpression — upstream's TSNonNullExpression
 	// extractor stringifies (`0!` → "0!", `(0)!` → "0!", `x!` → "x!"). The
 	// resulting string always contains `!` and ToNumbers to NaN, so step-1
@@ -201,11 +187,14 @@ func GetTabIndexEx(attr *ast.Node, sourceText string) (val float64, resolved boo
 
 	// Step 1: getLiteralPropValue path — upstream applies the integer
 	// requirement and the empty-string / boolean → undefined short-circuits.
+	// Note: literalPropValue already extracts raw template text
+	// (`quasi.value.raw`) for TemplateLiteral and TaggedTemplateExpression.
 	literalV := literalPropValue(inner)
 	switch literalV.Kind {
 	case jvString:
-		if literalV.Str == "" {
-			// upstream `length === 0` short-circuit → undefined.
+		if literalV.Truncated || literalV.Str == "" {
+			// Truncated string cannot safely coerce to an exact integer;
+			// empty string hits upstream's `length === 0` short-circuit → undefined.
 			return 0, false, false
 		}
 		if v, ok := parseLiteralTabIndexString(literalV.Str); ok {
@@ -237,54 +226,10 @@ func GetTabIndexEx(attr *ast.Node, sourceText string) (val float64, resolved boo
 
 	// Step 2: getPropValue fallback — covers expressions that LITERAL_TYPES
 	// returns null for (BinaryExpression, ConditionalExpression, Logical /
-	// Nullish, MemberExpression, CallExpression, etc.). Upstream returns the
-	// raw getPropValue result and lets downstream `tabIndex >= 0` handle
-	// JS-Number coercion — so we mirror that loose check here without the
-	// step-1 integer requirement.
-	//
-	// Two specializations precede the default staticEval dispatch because
-	// staticEval's coarse sentinels (jsTruthy for ArrayLiteralExpression,
-	// jsNull for unary `+`/`-` on string operand) discard the precision the
-	// downstream `>= 0` coercion needs. They are kept local to GetTabIndex
-	// so the shared staticEval engine is not affected.
-	if inner.Kind == ast.KindArrayLiteralExpression {
-		// Cluster F: route through arrayLiteralPropToTabIndexString (same
-		// engine tabindex-no-positive uses) — it handles nested arrays via
-		// recursion, unary on non-number operands via the TYPES.UnaryExpression
-		// protocol, and ObjectExpression / RegExp / function / JsxElement
-		// via jsToString (which produces non-empty non-numeric strings →
-		// downstream NaN). The pre-Ex inline arrayToTabIndex lost precision
-		// on these by collapsing jsTruthy to "" → 0.
-		arrV := arrayLiteralPropToTabIndexString(inner, sourceText)
-		if n, ok := jsValueToNumber(arrV); ok && !math.IsNaN(n) {
-			return n, true, false
-		}
-		return 0, false, false
-	}
-	if inner.Kind == ast.KindPrefixUnaryExpression {
-		if v, ok, applicable := unaryStringToTabIndex(inner); applicable {
-			if ok {
-				return v, true, false
-			}
-			return 0, false, false
-		}
-		// Cluster E: jsx-ast-utils' UnaryExpression handler ToNumber-coerces
-		// the operand before applying `+` / `-` / `~`. Our staticEvalUnary
-		// only computes when operand is already jvNumber, so `+undefined`,
-		// `-true`, `~null`, etc. fall through to its jsNull return → in
-		// our previous Ex impl that landed on nullLike → REPORT (wrong).
-		// Mirror upstream by running ToNumber on the operand here.
-		un := inner.AsPrefixUnaryExpression()
-		if un.Operator == ast.KindPlusToken || un.Operator == ast.KindMinusToken || un.Operator == ast.KindTildeToken || un.Operator == ast.KindExclamationToken {
-			opV := unaryLiteralPropToTabIndexJsValue(un)
-			if n, ok := jsValueToNumber(opV); ok {
-				if !math.IsNaN(n) {
-					return n, true, false
-				}
-			}
-			return 0, false, false
-		}
-	}
+	// Nullish, MemberExpression, CallExpression, etc.) as well as arrays
+	// (which Step 1 skips because typeof array === 'object'). Upstream returns
+	// the raw getPropValue result (TYPES path — NO null filtering on arrays!)
+	// and lets downstream `tabIndex >= 0` handle JS-Number coercion.
 	staticV := staticEval(inner)
 	if v, ok := staticEvalToTabIndex(staticV); ok {
 		return v, true, false
@@ -358,13 +303,6 @@ func HasUpstreamTabIndexValue(attrs []*ast.Node, sourceText string) bool {
 		return true
 	}
 
-	if inner.Kind == ast.KindNoSubstitutionTemplateLiteral {
-		return tabIndexStringHasUpstreamValue(rawTemplateLiteralText(inner, sourceText))
-	}
-	if inner.Kind == ast.KindTemplateExpression {
-		v := templateExpressionRawText(inner.AsTemplateExpression(), sourceText)
-		return tabIndexStringHasUpstreamValue(v.Str)
-	}
 	if inner.Kind == ast.KindNonNullExpression {
 		// upstream TSNonNullExpression extractor stringifies the operand
 		// with a trailing `!` → ParseFloat fails → step-1 undefined.
@@ -374,6 +312,9 @@ func HasUpstreamTabIndexValue(attrs []*ast.Node, sourceText string) bool {
 	literalV := literalPropValue(inner)
 	switch literalV.Kind {
 	case jvString:
+		if literalV.Truncated {
+			return false
+		}
 		return tabIndexStringHasUpstreamValue(literalV.Str)
 	case jvNumber:
 		if _, ok := parseLiteralTabIndexFloat(literalV.Num); ok {
@@ -434,89 +375,19 @@ func classifyTabIndexString(s string) (float64, bool, bool) {
 	return 0, false, false
 }
 
-// unaryStringToTabIndex models JS unary `+x` / `-x` ToNumber coercion for
-// the case where staticEvalUnary's number-only guard returns null — i.e.
-// when the operand resolves to a string (Identifier / Member access / Call
-// / nested expression). Mirrors jsx-ast-utils' UnaryExpression extractor.
-//
-// Returns (val, ok, true) when the node is `+expr`/`-expr` and the operand
-// resolves to a coercible string. Returns (_, _, false) when the node is
-// not a unary `+`/`-` (caller should fall through to the default staticEval
-// path, which already handles unary on numeric operands).
-func unaryStringToTabIndex(node *ast.Node) (float64, bool, bool) {
-	un := node.AsPrefixUnaryExpression()
-	if un.Operator != ast.KindPlusToken && un.Operator != ast.KindMinusToken {
-		return 0, false, false
-	}
-	operandV := staticEval(un.Operand)
-	if operandV.Kind != jvString {
-		// Numeric / boolean operands are already covered by staticEvalUnary
-		// + staticEvalToTabIndex; only string operands need this hop.
-		return 0, false, false
-	}
-	val, ok := staticEvalToTabIndex(operandV)
-	if !ok {
-		// `+"abc"` → NaN → undefined → not reported.
-		return 0, false, true
-	}
-	if un.Operator == ast.KindMinusToken {
-		return -val, true, true
-	}
-	return val, true, true
-}
-
 // parseLiteralTabIndexString applies upstream's step-1 numeric coercion:
-// JS `Number(string)` (ECMA-262 7.1.4.1.1 StringToNumber) on the trimmed
-// input, then `Number.isInteger` check.
+// JS `Number(string)` (ECMA-262 7.1.4.1.1 StringToNumber), then
+// `Number.isInteger` check.
 //
-// Hex (`0x` / `0X`), octal (`0o` / `0O`), and binary (`0b` / `0B`) prefixes
-// are accepted as unsigned-integer forms — JS `Number("0x10")` is 16. Go's
-// `strconv.ParseFloat` doesn't recognize these prefixes, so they're handled
-// explicitly. JS's StringToNumber rejects signed prefixes for these bases
-// (`Number("-0x10")` is NaN), so we never strip a sign before the prefix
-// dispatch.
+// Important: callers already short-circuit on the *raw* (pre-trim) empty string
+// to mirror upstream's `literalValue.length === 0` early-return. Whitespace-only
+// non-empty strings (`tabIndex="   "`) reach here and coerce to 0.
 func parseLiteralTabIndexString(s string) (float64, bool) {
-	s = ecmascript.StringTrim(s)
-	if s == "" {
-		// ECMA-262 StringToNumber("") → 0, and `0 >= 0` triggers the
-		// rule's report. Important: literalPropValue's caller already
-		// short-circuits on the *raw* (pre-trim) empty case to mirror
-		// upstream's `literalValue.length === 0` early-return. We only
-		// land here when the raw string had non-zero length but trimmed
-		// to empty (`tabIndex="   "`), which upstream coerces to 0.
-		return 0, true
-	}
-	// Hex / octal / binary unsigned-integer literals.
-	if len(s) > 2 && s[0] == '0' {
-		switch s[1] {
-		case 'x', 'X':
-			if n, err := strconv.ParseUint(s[2:], 16, 64); err == nil {
-				return float64(n), true
-			}
-			return 0, false
-		case 'o', 'O':
-			if n, err := strconv.ParseUint(s[2:], 8, 64); err == nil {
-				return float64(n), true
-			}
-			return 0, false
-		case 'b', 'B':
-			if n, err := strconv.ParseUint(s[2:], 2, 64); err == nil {
-				return float64(n), true
-			}
-			return 0, false
-		}
-	}
-	f, err := strconv.ParseFloat(s, 64)
-	if err != nil {
+	f, ok := ecmascript.StringToNumber(s)
+	if !ok {
 		return 0, false
 	}
-	if math.IsNaN(f) || math.IsInf(f, 0) {
-		return 0, false
-	}
-	if f != math.Trunc(f) {
-		return 0, false
-	}
-	return f, true
+	return parseLiteralTabIndexFloat(f)
 }
 
 // parseLiteralTabIndexFloat applies upstream's step-1 integer requirement
@@ -541,13 +412,11 @@ func parseLiteralTabIndexFloat(f float64) (float64, bool) {
 //     `-Infinity>=0` is false → caller skips by comparison).
 //   - jvString  → Trim + Number-coerce (incl. hex/octal/binary prefixes
 //     and JS empty-string → 0). Non-numeric → false.
+//   - jvExprString / jvArray → materialize to string and Number-coerce
+//     (e.g. `[5]` → "5" → 5, `[]` → "" → 0, `[1, 2]` → "1,2" → false).
 //   - jvBool    → false → 0, true → 1 (both ≥ 0 so both trigger report).
-//   - else      → false. Upstream's `>= 0` on null/undefined/object/array
-//     could in principle ToPrimitive-coerce to a numeric string in some
-//     cases (e.g. `[5] >= 0` is true via "5" → 5). Those shapes are not
-//     reachable in real tabIndex usage and supporting them would require
-//     extending staticEval globally, so they are intentionally left
-//     unhandled — see "Known divergences" in the package doc.
+//   - jvBigInt  → float64 cast (out-of-range → ±Inf).
+//   - else      → false (null/undefined/object/function/unknown).
 func staticEvalToTabIndex(v jsValue) (float64, bool) {
 	switch v.Kind {
 	case jvNumber:
@@ -555,38 +424,8 @@ func staticEvalToTabIndex(v jsValue) (float64, bool) {
 			return 0, false
 		}
 		return v.Num, true
-	case jvString:
-		// Mirror JS ToNumber(string): trim whitespace, return 0 for empty
-		// (upstream's `"" >= 0` is true via ToNumber), accept hex / oct /
-		// bin prefixes, parse decimal otherwise.
-		s := ecmascript.StringTrim(v.Str)
-		if s == "" {
-			return 0, true
-		}
-		if len(s) > 2 && s[0] == '0' {
-			switch s[1] {
-			case 'x', 'X':
-				if n, err := strconv.ParseUint(s[2:], 16, 64); err == nil {
-					return float64(n), true
-				}
-				return 0, false
-			case 'o', 'O':
-				if n, err := strconv.ParseUint(s[2:], 8, 64); err == nil {
-					return float64(n), true
-				}
-				return 0, false
-			case 'b', 'B':
-				if n, err := strconv.ParseUint(s[2:], 2, 64); err == nil {
-					return float64(n), true
-				}
-				return 0, false
-			}
-		}
-		f, err := strconv.ParseFloat(s, 64)
-		if err != nil || math.IsNaN(f) {
-			return 0, false
-		}
-		return f, true
+	case jvString, jvExprString, jvArray:
+		return jsValueToNumber(v)
 	case jvBool:
 		// Mirror JS ToNumber(boolean): false → 0, true → 1. Both >= 0 so
 		// both report. Upstream's step-1 boolean arm short-circuits to

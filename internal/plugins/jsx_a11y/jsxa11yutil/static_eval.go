@@ -31,12 +31,29 @@ package jsxa11yutil
 import (
 	"math"
 	"math/big"
-	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/scanner"
+	"github.com/web-infra-dev/rslint/internal/plugins/react/reactutil"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
+)
+
+const (
+	// maxStaticEvalDepth bounds recursion across staticEvalDepth,
+	// exprStringWriter, array materialization, numeric coercion, and equality
+	// checks so pathologically nested ASTs cannot stack-overflow.
+	maxStaticEvalDepth = 64
+	// maxExprStringBytes and maxExprStringNodes cap total work when
+	// materializing lazy jvExprString / jvArray values into a single
+	// strings.Builder.
+	maxExprStringBytes = 4096
+	maxExprStringNodes = 256
+	// maxStaticBigIntBits caps BigInt arithmetic/shift results so shifts like
+	// `1n << 10000000n` cannot cause unbounded memory allocation.
+	maxStaticBigIntBits = 1024
 )
 
 // jsValue is a statically-evaluated JavaScript value, mirroring the shape of
@@ -47,21 +64,26 @@ import (
 //
 // Discriminated by Kind. Only the field corresponding to Kind is meaningful.
 //
-//	Kind == jvString   → Str
-//	Kind == jvNumber   → Num (NaN is allowed)
-//	Kind == jvBigInt   → Big
-//	Kind == jvBool     → Bool
-//	Kind == jvNull     → (no field)
-//	Kind == jvUndef    → (no field)
-//	Kind == jvFunction → (truthy sentinel; arrow / function literal / known global ctor)
-//	Kind == jvTruthy   → (sentinel for "statically truthy but specific value not modelled")
-//	Kind == jvUnknown  → (cannot statically determine; rules should default-truthy)
+//	Kind == jvString     → Str, Truncated (true when capped by exprStringWriter)
+//	Kind == jvExprString → Node (lazy non-empty synthesized string for Call/Member/JSX)
+//	Kind == jvArray      → Node (lazy ArrayLiteralExpression), Bool (filter top-level null per LITERAL_TYPES)
+//	Kind == jvObject     → Node (lazy ObjectLiteralExpression for `in` / `instanceof`)
+//	Kind == jvNumber     → Num (NaN is allowed)
+//	Kind == jvBigInt     → Big
+//	Kind == jvBool       → Bool
+//	Kind == jvNull       → (no field)
+//	Kind == jvUndef      → (no field)
+//	Kind == jvFunction   → Str (optional global constructor name; truthy sentinel)
+//	Kind == jvTruthy     → Str (optional string form e.g. "[object Math]" or RegExp pattern)
+//	Kind == jvUnknown    → (cannot statically determine; rules should default-truthy)
 type jsValue struct {
-	Kind jsKind
-	Str  string
-	Num  float64
-	Big  *big.Int
-	Bool bool
+	Kind      jsKind
+	Str       string
+	Node      *ast.Node
+	Num       float64
+	Big       *big.Int
+	Bool      bool
+	Truncated bool
 }
 
 type jsKind int
@@ -69,6 +91,9 @@ type jsKind int
 const (
 	jvUnknown jsKind = iota
 	jvString
+	jvExprString
+	jvArray
+	jvObject
 	jvNumber
 	jvBigInt
 	jvBool
@@ -105,12 +130,45 @@ var (
 // global constructor identifiers (Array / Date / Math / Number / Object /
 // String) evaluate to their function values (truthy).
 func staticEval(node *ast.Node) jsValue {
-	if node == nil {
+	return staticEvalDepth(node, 0, false)
+}
+
+// staticEvalConstant evaluates only genuinely constant expressions: runtime-
+// dependent nodes (non-reserved identifiers, member accesses, calls, JSX,
+// `this`, tagged templates, template substitutions, assignments, updates)
+// return jsUnknown instead of jsx-ast-utils' synthesized placeholder strings.
+func staticEvalConstant(node *ast.Node) jsValue {
+	return staticEvalDepth(node, 0, true)
+}
+
+func staticEvalDepth(node *ast.Node, depth int, constantOnly bool) jsValue {
+	if node == nil || depth > maxStaticEvalDepth {
 		return jsUnknown
 	}
-	node = ast.SkipOuterExpressions(node, skipTransparent)
+	// Mirror jsx-ast-utils/src/values/expressions/index.js:76-104:
+	// At top level (depth == 0), `extract(JSXExpressionContainer)` unwraps the
+	// container and loops over `TSAsExpression` only — keeping top-level
+	// `TSNonNullExpression` (`"x!"`) and `TSSatisfiesExpression` (`null`).
+	// On recursive operands (depth > 0), `value.expression` is unwrapped for
+	// any wrapper carrying a non-boolean `.expression` property — including
+	// `TSSatisfiesExpression` (`(2 satisfies number) < 1`) and
+	// `TSNonNullExpression` (`(2!) > 1`).
+	if depth == 0 {
+		node = ast.SkipOuterExpressions(node, skipTransparent)
+	} else {
+		node = ast.SkipOuterExpressions(node, skipTransparent|ast.OEKNonNullAssertions|ast.OEKSatisfies)
+	}
 	switch node.Kind {
 	case ast.KindStringLiteral:
+		// In constantOnly mode (used by no-autofocus), keep top-level JSX
+		// attribute `"false"` / `"False"` coercion at depth == 0, while nested
+		// JS string literals (`!!"false"`, `"false" !== false`,
+		// `"FALSE" !== "false"`, `"FALSE" in { FALSE: 1 }`, `"false" && true`)
+		// keep true JS string semantics instead of jsx-ast-utils' boolean
+		// coercion.
+		if constantOnly && depth > 0 {
+			return jsValue{Kind: jvString, Str: node.AsStringLiteral().Text}
+		}
 		// jsx-ast-utils' Literal extractor normalizes case-insensitive
 		// "true" / "false" strings to actual booleans. This is load-bearing —
 		// `<img alt="false" />` upstream evaluates altValue to `false`
@@ -118,17 +176,21 @@ func staticEval(node *ast.Node) jsValue {
 		// normalization the rule would incorrectly accept `alt="false"`.
 		return jsxAstUtilsLiteralCoerce(node.AsStringLiteral().Text)
 	case ast.KindNoSubstitutionTemplateLiteral:
+		if constantOnly {
+			// In constantOnly mode (used by no-autofocus), use the decoded JS
+			// template value so comparisons like `` `\n` === "\n" `` evaluate
+			// with true JS semantics rather than comparing raw `\n` escape
+			// text against a newline.
+			return jsValue{Kind: jvString, Str: node.AsNoSubstitutionTemplateLiteral().Text}
+		}
 		// `` `text` `` parses as a TemplateLiteral with no expressions in
 		// ESTree, so jsx-ast-utils routes it through extractValueFromTemplateLiteral
-		// — which simply joins the quasi text and returns the raw string.
-		// Crucially, the "true" / "false" → boolean coercion in
-		// extractValueFromLiteral applies ONLY to ESTree's `Literal` (string)
-		// type, NOT to `TemplateLiteral`. So `` `false` `` evaluates to the
-		// non-empty string "false" (truthy), not boolean false. Confirmed via
-		// differential against eslint-plugin-jsx-a11y v6.10.2 with
-		// `<div accessKey={`false`} />`: ESLint reports, rslint pre-fix did
-		// not. Do NOT pipe through jsxAstUtilsLiteralCoerce here.
-		return jsValue{Kind: jvString, Str: node.AsNoSubstitutionTemplateLiteral().Text}
+		// — which reads `quasi.value.raw` (escape-preserving source text) and
+		// does NOT apply the "true" / "false" → boolean coercion from Literal.
+		// So `` `false` `` evaluates to "false" (truthy) and `` `\x31` ``
+		// stays raw `\x31` (not cooked "1"). Do NOT pipe through
+		// jsxAstUtilsLiteralCoerce here.
+		return jsValue{Kind: jvString, Str: rawTemplateLiteralText(node)}
 	case ast.KindTrueKeyword:
 		return jsValue{Kind: jvBool, Bool: true}
 	case ast.KindFalseKeyword:
@@ -136,19 +198,7 @@ func staticEval(node *ast.Node) jsValue {
 	case ast.KindNullKeyword:
 		return jsNull
 	case ast.KindNumericLiteral:
-		// utils.NormalizeNumericLiteral returns "Infinity" / "-Infinity" for
-		// overflow and a normalized decimal otherwise — feed both through
-		// strconv.ParseFloat; failures fall to NaN (still a Number).
-		text := utils.NormalizeNumericLiteral(node.AsNumericLiteral().Text)
-		f, err := strconv.ParseFloat(text, 64)
-		if err != nil && text == "Infinity" {
-			f = math.Inf(1)
-		} else if err != nil && text == "-Infinity" {
-			f = math.Inf(-1)
-		} else if err != nil {
-			f = math.NaN()
-		}
-		return jsValue{Kind: jvNumber, Num: f}
+		return parseNumericLiteral(node)
 	case ast.KindBigIntLiteral:
 		text := utils.NormalizeBigIntLiteral(node.AsBigIntLiteral().Text)
 		bi := new(big.Int)
@@ -163,107 +213,120 @@ func staticEval(node *ast.Node) jsValue {
 			return jsUndef
 		case "Infinity":
 			return jsValue{Kind: jvNumber, Num: math.Inf(1)}
-		case "Array", "Date", "Math", "Number", "Object", "String":
-			return jsFn // upstream returns the actual constructor; we only need "truthy"
+		case "Math":
+			// Upstream Identifier.js returns the global `Math` object
+			// (`typeof Math === "object"`, `String(Math) === "[object Math]"`).
+			return jsValue{Kind: jvTruthy, Str: "[object Math]"}
+		case "Array", "Date", "Number", "Object", "String":
+			// Upstream returns the actual global constructor functions.
+			// Preserve the name in Str for instanceof checks and native
+			// function stringification (`function Object() { [native code] }`).
+			return jsValue{Kind: jvFunction, Str: name}
+		}
+		if constantOnly {
+			return jsUnknown
 		}
 		// Other identifiers — upstream returns the bare name string. We mirror
 		// that so consumers see a non-empty truthy string.
 		return jsValue{Kind: jvString, Str: name}
 	case ast.KindThisKeyword:
+		if constantOnly {
+			return jsUnknown
+		}
 		// Upstream's ThisExpression extractor returns the magic string "this"
 		// — non-empty truthy.
 		return jsValue{Kind: jvString, Str: "this"}
 	case ast.KindNonNullExpression:
+		// Only reachable at depth == 0 (recursive operands unwrap above).
 		// Upstream jsx-ast-utils keeps a dedicated `TSNonNullExpression`
 		// entry in TYPES that recurses into the inner expression and
-		// APPENDS `!` to the stringified result. Examples (verbatim
-		// upstream output of `getPropValue`):
-		//
-		//   {x!}        → "x!"
-		//   {true!}     → "true!"          (Number-coerces to NaN)
-		//   {0!}        → "0!"             (Number-coerces to NaN)
-		//   {"foo"!}    → "foo!"
-		//   {x.y!}      → "x.y!"
-		//   {(x as T)!} → "x!"             (TSAsExpression flattened first)
-		//   {(x!)!}     → "(x!)!"          (parenthesized inner gets "(…)!" wrap)
-		//
-		// The result is ALWAYS a non-empty string — never the bare
-		// inner boolean / null / number — so `=== true`, `=== null`,
-		// and integer-only comparisons fail for these inputs while
-		// truthy / non-empty-after-trim checks still pass. We mirror
-		// by converting the inner staticEval result to a string and
-		// appending "!". The parenthesized wrapping variant
-		// (`(x!)!` → "(x!)!")
-		// is not currently distinguished here because `staticEval`
-		// strips parens at the outermost level via `skipTransparent`;
-		// for the inputs the a11y rules actually inspect, the
-		// non-parenthesized form is sufficient.
+		// APPENDS `!` to the stringified result (`{x!}` → `"x!"`,
+		// `{"false"!}` → `"false!"`, `{0!}` → `"0!"`).
+		if constantOnly {
+			return jsUnknown
+		}
 		inner := node.AsNonNullExpression().Expression
 		if inner == nil {
 			// Defensive: malformed source. A bare `!` with no operand
 			// shouldn't reach here; treat as the literal `!` string.
 			return jsValue{Kind: jvString, Str: "!"}
 		}
-		return jsValue{Kind: jvString, Str: jsToString(staticEval(inner)) + "!"}
+		var w exprStringWriter
+		w.writeEval(inner, depth+1)
+		w.writeByte('!')
+		return jsValue{Kind: jvString, Str: w.sb.String(), Truncated: w.truncated}
 	case ast.KindBinaryExpression:
-		return staticEvalBinary(node.AsBinaryExpression())
+		return staticEvalBinary(node.AsBinaryExpression(), depth+1, constantOnly)
 	case ast.KindConditionalExpression:
 		ce := node.AsConditionalExpression()
-		test := staticEval(ce.Condition)
-		if jsTruthy_(test) {
-			return staticEval(ce.WhenTrue)
+		test := staticEvalDepth(ce.Condition, depth+1, constantOnly)
+		if constantOnly && test.Kind == jvUnknown {
+			return jsUnknown
 		}
-		return staticEval(ce.WhenFalse)
+		if jsTruthy_(test) {
+			return staticEvalDepth(ce.WhenTrue, depth+1, constantOnly)
+		}
+		return staticEvalDepth(ce.WhenFalse, depth+1, constantOnly)
 	case ast.KindPrefixUnaryExpression:
-		return staticEvalUnary(node.AsPrefixUnaryExpression())
+		return staticEvalUnary(node.AsPrefixUnaryExpression(), depth+1, constantOnly)
 	case ast.KindTemplateExpression:
+		if constantOnly {
+			return jsUnknown
+		}
 		return staticEvalTemplate(node.AsTemplateExpression())
-	case ast.KindArrowFunction, ast.KindFunctionExpression, ast.KindClassExpression:
-		// Upstream FunctionExpression / ArrowFunctionExpression: returns a
-		// function (truthy). ClassExpression has no upstream extractor →
-		// null → falsy; but realistically `<img alt={class C{}}>` is never
-		// a meaningful alt and we treat class literals like function
-		// literals (truthy) for safer behavior. Documented divergence.
+	case ast.KindArrowFunction, ast.KindFunctionExpression, ast.KindClassExpression,
+		ast.KindMethodDeclaration, ast.KindGetAccessor, ast.KindSetAccessor:
+		// Upstream FunctionExpression / ArrowFunctionExpression (and object
+		// literal methods / getters / setters, which are ESTree Property nodes
+		// whose value is a FunctionExpression): returns a function (truthy).
+		// ClassExpression has no upstream extractor → null → falsy; kept as
+		// truthy for safer behavior. Documented divergence.
 		return jsFn
-	case ast.KindCallExpression:
-		// Upstream's CallExpression / OptionalCallExpression extractor
-		// synthesizes a non-empty string `${callee}${optional?"?.":""}(${args})`.
-		// We model it as a jvString (typeof "string") rather than the
-		// jvTruthy sentinel because rules like iframe-has-title gate on
-		// `typeof === 'string'` and need to distinguish synthesized-string
-		// shapes (Call / Member / JSX / TaggedTemplate) from genuine
-		// non-string truthy values (Object / Array / New / RegExp).
-		// The exact text isn't observed by any rule — only its non-emptiness
-		// — so a stable placeholder suffices.
-		return jsValue{Kind: jvString, Str: "(call)"}
+	case ast.KindCallExpression,
+		ast.KindPropertyAccessExpression,
+		ast.KindElementAccessExpression,
+		ast.KindJsxElement,
+		ast.KindJsxSelfClosingElement,
+		ast.KindJsxFragment:
+		if constantOnly {
+			return jsUnknown
+		}
+		// Upstream jsx-ast-utils synthesizes a non-empty string for Call,
+		// Member, JSXElement, and JSXFragment expressions. Store lazily as
+		// jvExprString so non-comparing predicates (truthiness, typeof-string,
+		// nullish checks) remain O(1) with zero allocations, and materialize
+		// into a single bounded strings.Builder only when contents are needed.
+		return jsValue{Kind: jvExprString, Node: node}
 	case ast.KindNewExpression:
+		if constantOnly {
+			return jsUnknown
+		}
 		// Upstream NewExpression returns `new Object()` → empty object →
 		// truthy but typeof "object". Keep as jvTruthy sentinel so it
 		// classifies as truthy without tripping the typeof-string gate.
 		return jsTruthy
-	case ast.KindPropertyAccessExpression, ast.KindElementAccessExpression:
-		// Upstream's MemberExpression / OptionalMemberExpression extractor
-		// synthesizes a non-empty string ("obj.prop" / "obj?.prop" /
-		// "obj[key]"). Modeled as jvString (typeof "string") for the same
-		// reason as CallExpression above. Optional access (`obj?.prop`)
-		// is the same kind in tsgo with a flag — both forms upstream
-		// return strings.
-		return jsValue{Kind: jvString, Str: "(member)"}
-	case ast.KindObjectLiteralExpression, ast.KindArrayLiteralExpression:
-		// Upstream returns the actual object/array → typeof "object".
-		// Truthy but not string.
-		return jsTruthy
+	case ast.KindObjectLiteralExpression:
+		// Upstream ObjectExpression.js returns the constructed plain object
+		// (typeof "object", always truthy). Store lazily as jvObject so
+		// non-inspecting predicates stay O(1) while `in` / `instanceof` can
+		// inspect own keys cleanly.
+		return jsValue{Kind: jvObject, Node: node}
+	case ast.KindArrayLiteralExpression:
+		// Upstream ArrayExpression.js returns the evaluated elements array
+		// (typeof "object", always truthy). Store lazily as jvArray so
+		// non-inspecting predicates stay O(1) with zero allocations, while
+		// unary/binary/string/number/in/instanceof coercions apply exact
+		// semantics (`+[5]` → 5, `+[]` → 0, `+[1, 2]` → NaN, `[] instanceof Array`).
+		return jsValue{Kind: jvArray, Node: node}
 	case ast.KindRegularExpressionLiteral:
 		// Upstream's Literal extractor returns the RegExp object → typeof
-		// "object". Truthy but not string.
-		return jsTruthy
-	case ast.KindJsxElement, ast.KindJsxSelfClosingElement, ast.KindJsxFragment:
-		// Upstream's JSXElement / JSXFragment extractor synthesizes a
-		// non-empty string like "<Tag />" / "<></>". Modeled as jvString
-		// so iframe-has-title's typeof-string check passes for
-		// `<iframe title={<X />} />`-style inputs.
-		return jsValue{Kind: jvString, Str: "(jsx)"}
+		// "object". Truthy but not string. Preserve pattern text in Str so
+		// stringification inside calls/arrays stays distinct.
+		return jsValue{Kind: jvTruthy, Str: node.AsRegularExpressionLiteral().Text}
 	case ast.KindTaggedTemplateExpression:
+		if constantOnly {
+			return jsUnknown
+		}
 		// Upstream's TaggedTemplateExpression extractor delegates to
 		// TemplateLiteral on the inner quasi. Recurse into the inner
 		// template to preserve the exact extracted text — including the
@@ -273,24 +336,42 @@ func staticEval(node *ast.Node) jsValue {
 		if tt == nil || tt.Template == nil {
 			return jsValue{Kind: jvString, Str: ""}
 		}
-		return staticEval(tt.Template)
+		return staticEvalDepth(tt.Template, depth+1, false)
 	case ast.KindPostfixUnaryExpression:
+		if constantOnly {
+			return jsUnknown
+		}
 		// `x++` / `x--` — UpdateExpression. Upstream computes `val++` /
 		// `val--` after coercing the operand to a number; for non-numeric
 		// operands (the common case `x++` where x is an identifier) the
 		// result is NaN → falsy. We mirror that conservatively.
 		return staticEvalUpdate(node.AsPostfixUnaryExpression().Operator,
-			node.AsPostfixUnaryExpression().Operand)
+			node.AsPostfixUnaryExpression().Operand, depth+1, false)
 	case ast.KindAwaitExpression, ast.KindYieldExpression:
+		if constantOnly {
+			return jsUnknown
+		}
 		// Upstream has no extractor for these → console.error + return
 		// null → falsy. Mirror the falsy classification.
 		return jsNull
-	case ast.KindTypeOfExpression, ast.KindVoidExpression:
-		// Upstream UnaryExpression: typeof / void → undefined → falsy.
+	case ast.KindTypeOfExpression, ast.KindVoidExpression, ast.KindSpreadElement:
+		// Upstream UnaryExpression (typeof / void) and SpreadElement.js both
+		// return `undefined` — importantly distinct from `null` so
+		// LITERAL_TYPES.ArrayExpression's `.filter(val => val !== null)`
+		// retains spread placeholders (`[...arr, 5]` → `",5"` → NaN).
+		if constantOnly && node.Kind != ast.KindVoidExpression {
+			return jsUnknown
+		}
 		return jsUndef
 	case ast.KindDeleteExpression:
+		if constantOnly {
+			return jsUnknown
+		}
 		// Upstream UnaryExpression: delete → true → truthy.
 		return jsValue{Kind: jvBool, Bool: true}
+	}
+	if constantOnly {
+		return jsUnknown
 	}
 	// Default for anything we don't model: align with upstream's "unknown
 	// type" path, which logs a console.error and returns null. A null falsy
@@ -300,13 +381,382 @@ func staticEval(node *ast.Node) jsValue {
 	return jsNull
 }
 
+// parseNumericLiteral parses a tsgo NumericLiteral into a jvNumber via
+// NormalizeNumericLiteral + ecmascript.StringToNumber, handling overflow to
+// +Infinity and underflow to 0 cleanly.
+func parseNumericLiteral(node *ast.Node) jsValue {
+	text := utils.NormalizeNumericLiteral(node.AsNumericLiteral().Text)
+	f, ok := ecmascript.StringToNumber(text)
+	if !ok {
+		f = math.NaN()
+	}
+	return jsValue{Kind: jvNumber, Num: f}
+}
+
+// exprStringWriter materializes lazy jvExprString expressions into a single
+// strings.Builder while enforcing recursion depth, visited-node, and byte
+// caps to prevent quadratic copying or pathological AST blowups.
+type exprStringWriter struct {
+	sb           strings.Builder
+	nodes        int
+	truncated    bool
+	constantOnly bool
+}
+
+func (w *exprStringWriter) checkLimit(depth int) bool {
+	if w.truncated {
+		return true
+	}
+	if depth > maxStaticEvalDepth || w.nodes >= maxExprStringNodes || w.sb.Len() >= maxExprStringBytes {
+		w.truncated = true
+		return true
+	}
+	return false
+}
+
+func (w *exprStringWriter) writeString(s string) {
+	if len(s) == 0 || w.truncated {
+		return
+	}
+	rem := maxExprStringBytes - w.sb.Len()
+	if rem <= 0 {
+		w.truncated = true
+		return
+	}
+	if len(s) > rem {
+		for rem > 0 && !utf8.RuneStart(s[rem]) {
+			rem--
+		}
+		w.sb.WriteString(s[:rem])
+		w.truncated = true
+		return
+	}
+	w.sb.WriteString(s)
+}
+
+func (w *exprStringWriter) writeByte(b byte) {
+	if w.truncated {
+		return
+	}
+	if w.sb.Len() >= maxExprStringBytes {
+		w.truncated = true
+		return
+	}
+	w.sb.WriteByte(b)
+}
+
+func materializeExprStringDepth(node *ast.Node, depth int, constantOnly bool) (string, bool) {
+	w := exprStringWriter{constantOnly: constantOnly}
+	w.writeExprNode(node, depth)
+	return w.sb.String(), w.truncated
+}
+
+func materializeArrayString(node *ast.Node, filterNull bool) (string, bool) {
+	return materializeArrayStringDepth(node, filterNull, 0, false)
+}
+
+func materializeArrayStringDepth(node *ast.Node, filterNull bool, depth int, constantOnly bool) (string, bool) {
+	w := exprStringWriter{constantOnly: constantOnly}
+	w.writeArray(node, filterNull, depth)
+	return w.sb.String(), w.truncated
+}
+
+func (w *exprStringWriter) writeEval(node *ast.Node, depth int) {
+	if node == nil || w.checkLimit(depth) {
+		return
+	}
+	w.nodes++
+	w.writeValue(staticEvalDepth(node, depth, w.constantOnly), depth)
+}
+
+func (w *exprStringWriter) writeValue(v jsValue, depth int) {
+	if w.truncated {
+		return
+	}
+	if w.constantOnly && (v.Kind == jvUnknown || v.Kind == jvObject) {
+		w.truncated = true
+		return
+	}
+	switch v.Kind {
+	case jvExprString:
+		w.writeExprNode(v.Node, depth)
+		return
+	case jvArray:
+		w.writeArray(v.Node, v.Bool, depth)
+		return
+	}
+	w.writeString(jsScalarToString(v))
+	if v.Truncated {
+		w.truncated = true
+	}
+}
+
+// writeArrayJoinValue writes a single value using JS Array.prototype.join
+// element coercion: null and undefined (and unknown) become "", everything
+// else stringifies normally (with nested arrays joining via ",").
+func (w *exprStringWriter) writeArrayJoinValue(v jsValue, depth int) {
+	if w.truncated {
+		return
+	}
+	if v.Kind == jvUnknown {
+		if w.constantOnly {
+			w.truncated = true
+		}
+		return
+	}
+	if v.Kind == jvNull || v.Kind == jvUndef {
+		return
+	}
+	w.writeValue(v, depth)
+}
+
+// writeArray mirrors jsx-ast-utils' ArrayExpression extractor combined with
+// JS `Array.prototype.join(',')`.
+//
+// When filterNull is true (matching LITERAL_TYPES.ArrayExpression), top-level
+// elements whose TYPES evaluation is genuine `null` are dropped (`val !== null`),
+// while `undefined`, sparse array holes (`[, 5]`), and unevaluated expressions
+// (`jvUnknown`) are retained and stringified to `""`. Nested arrays always
+// recurse with filterNull = false because upstream LITERAL_TYPES.ArrayExpression
+// delegates element extraction to TYPES, applying `.filter(val => val !== null)`
+// only to the outermost array.
+func (w *exprStringWriter) writeArray(node *ast.Node, filterNull bool, depth int) {
+	if node == nil || w.checkLimit(depth) {
+		return
+	}
+	arr := node.AsArrayLiteralExpression()
+	if arr == nil || arr.Elements == nil || len(arr.Elements.Nodes) == 0 {
+		return
+	}
+	w.nodes++
+	wrote := false
+	for _, el := range arr.Elements.Nodes {
+		if w.truncated {
+			return
+		}
+		if el == nil || el.Kind == ast.KindOmittedExpression {
+			if w.checkLimit(depth + 1) {
+				return
+			}
+			w.nodes++
+			// Sparse array hole (`[, 5]`) maps to `undefined` in jsx-ast-utils'
+			// ArrayExpression.js — retained by `val !== null`, stringified to ""
+			// by Array.prototype.join.
+			if wrote {
+				w.writeByte(',')
+			}
+			wrote = true
+			continue
+		}
+		if filterNull && ast.SkipParentheses(el).Kind == ast.KindNullKeyword {
+			// Skip bare `null` elements without charging the node budget so
+			// long null-padded arrays (`["button", null×256, "invalid"]`) still
+			// reach trailing elements in O(n) time.
+			continue
+		}
+		if w.checkLimit(depth + 1) {
+			return
+		}
+		ev := staticEvalDepth(el, depth+1, w.constantOnly)
+		if ev.Kind == jvNull && filterNull {
+			continue
+		}
+		w.nodes++
+		if wrote {
+			w.writeByte(',')
+		}
+		wrote = true
+		w.writeArrayJoinValue(ev, depth+1)
+	}
+}
+
+func (w *exprStringWriter) writeExprNode(node *ast.Node, depth int) {
+	if node == nil || w.checkLimit(depth) {
+		return
+	}
+	w.nodes++
+	switch node.Kind {
+	case ast.KindPropertyAccessExpression:
+		w.writePropertyAccess(node.AsPropertyAccessExpression(), depth+1)
+	case ast.KindElementAccessExpression:
+		w.writeElementAccess(node.AsElementAccessExpression(), depth+1)
+	case ast.KindCallExpression:
+		w.writeCall(node.AsCallExpression(), depth+1)
+	case ast.KindJsxElement, ast.KindJsxSelfClosingElement, ast.KindJsxFragment:
+		w.writeJsx(node, depth+1)
+	default:
+		w.writeValue(staticEvalDepth(node, depth+1, w.constantOnly), depth+1)
+	}
+}
+
+// writePropertyAccess synthesizes `${obj}.${prop}` (or `${obj}?.${prop}`
+// for optional chaining), mirroring jsx-ast-utils' MemberExpression.js /
+// OptionalMemberExpression.js.
+func (w *exprStringWriter) writePropertyAccess(pa *ast.PropertyAccessExpression, depth int) {
+	if pa == nil {
+		w.writeByte('.')
+		return
+	}
+	w.writeEval(pa.Expression, depth)
+	if pa.QuestionDotToken != nil {
+		w.writeString("?.")
+	} else {
+		w.writeByte('.')
+	}
+	if name := pa.Name(); name != nil {
+		switch name.Kind {
+		case ast.KindIdentifier:
+			w.writeString(name.AsIdentifier().Text)
+		case ast.KindPrivateIdentifier:
+			w.writeString(name.AsPrivateIdentifier().Text)
+		default:
+			w.writeEval(name, depth)
+		}
+	}
+}
+
+// writeElementAccess synthesizes `${obj}.${key}` (or `${obj}?.${key}`),
+// mirroring jsx-ast-utils' MemberExpression.js / OptionalMemberExpression.js
+// which join computed and non-computed member accesses identically.
+func (w *exprStringWriter) writeElementAccess(ea *ast.ElementAccessExpression, depth int) {
+	if ea == nil {
+		w.writeByte('.')
+		return
+	}
+	w.writeEval(ea.Expression, depth)
+	if ea.QuestionDotToken != nil {
+		w.writeString("?.")
+	} else {
+		w.writeByte('.')
+	}
+	w.writeEval(ea.ArgumentExpression, depth)
+}
+
+// writeCall synthesizes `${callee}${optional ? "?." : ""}(${args})`,
+// mirroring jsx-ast-utils' CallExpression.js / OptionalCallExpression.js
+// (`arguments.map(getValue).join(', ')`, where SpreadElement/null/undefined
+// contribute empty fields per Array.prototype.join).
+func (w *exprStringWriter) writeCall(call *ast.CallExpression, depth int) {
+	if call == nil {
+		w.writeString("()")
+		return
+	}
+	w.writeEval(call.Expression, depth)
+	if call.QuestionDotToken != nil {
+		w.writeString("?.")
+	}
+	w.writeByte('(')
+	if call.Arguments != nil {
+		for i, arg := range call.Arguments.Nodes {
+			if w.truncated {
+				return
+			}
+			if i > 0 {
+				w.writeString(", ")
+			}
+			if arg == nil {
+				continue
+			}
+			if w.checkLimit(depth) {
+				return
+			}
+			w.nodes++
+			w.writeArrayJoinValue(staticEvalDepth(arg, depth, w.constantOnly), depth)
+		}
+	}
+	w.writeByte(')')
+}
+
+// writeJsx synthesizes a deterministic non-empty string representation
+// for JSXElement, JSXSelfClosingElement, and JSXFragment nodes, mirroring
+// jsx-ast-utils' JSXElement.js / JSXFragment.js (tag and children only —
+// attributes are omitted).
+func (w *exprStringWriter) writeJsx(node *ast.Node, depth int) {
+	if node == nil {
+		w.writeString("< />")
+		return
+	}
+	switch node.Kind {
+	case ast.KindJsxSelfClosingElement:
+		tag := reactutil.GetJsxElementTypeString(node)
+		w.writeByte('<')
+		w.writeString(tag)
+		w.writeString(" />")
+	case ast.KindJsxElement:
+		jsx := node.AsJsxElement()
+		var tag string
+		if jsx.OpeningElement != nil {
+			tag = reactutil.GetJsxElementTypeString(jsx.OpeningElement)
+		}
+		w.writeByte('<')
+		w.writeString(tag)
+		w.writeByte('>')
+		if jsx.Children != nil {
+			w.writeJsxChildren(jsx.Children.Nodes, depth)
+		}
+		w.writeString("</")
+		w.writeString(tag)
+		w.writeByte('>')
+	case ast.KindJsxFragment:
+		frag := node.AsJsxFragment()
+		w.writeString("<>")
+		if frag.Children != nil {
+			w.writeJsxChildren(frag.Children.Nodes, depth)
+		}
+		w.writeString("</>")
+	default:
+		w.writeString("< />")
+	}
+}
+
+func (w *exprStringWriter) writeJsxChildren(children []*ast.Node, depth int) {
+	if w.checkLimit(depth) {
+		return
+	}
+	for _, child := range children {
+		if w.truncated {
+			return
+		}
+		if child == nil {
+			continue
+		}
+		switch child.Kind {
+		case ast.KindJsxText, ast.KindJsxTextAllWhiteSpaces:
+			w.writeString(child.AsJsxText().Text)
+		case ast.KindJsxExpression:
+			jsxExpr := child.AsJsxExpression()
+			// Mirror `[].concat(value.children).map(getValue).join('')`:
+			// JSXSpreadChild and JSXEmptyExpression evaluate to null → "".
+			if jsxExpr.DotDotDotToken != nil || jsxExpr.Expression == nil {
+				continue
+			}
+			if w.checkLimit(depth + 1) {
+				return
+			}
+			w.nodes++
+			w.writeArrayJoinValue(staticEvalDepth(jsxExpr.Expression, depth+1, w.constantOnly), depth+1)
+		case ast.KindJsxElement, ast.KindJsxSelfClosingElement, ast.KindJsxFragment:
+			w.writeExprNode(child, depth+1)
+		default:
+			if w.checkLimit(depth + 1) {
+				return
+			}
+			w.nodes++
+			w.writeArrayJoinValue(staticEvalDepth(child, depth+1, w.constantOnly), depth+1)
+		}
+	}
+}
+
 // staticEvalUpdate handles `x++` / `++x` / `x--` / `--x` for both Postfix
 // and Prefix unary nodes. Mirrors jsx-ast-utils UpdateExpression.js: coerces
 // operand to a number (NaN if non-numeric), then increments / decrements.
 // Returns the result; for the prefix case the new value, for postfix the
 // pre-update value (NaN in both branches when operand is non-numeric).
-func staticEvalUpdate(op ast.Kind, operand *ast.Node) jsValue {
-	v := staticEval(operand)
+func staticEvalUpdate(op ast.Kind, operand *ast.Node, depth int, constantOnly bool) jsValue {
+	if constantOnly {
+		return jsUnknown
+	}
+	v := staticEvalDepth(operand, depth, false)
 	if v.Kind != jvNumber {
 		// JS coerces operand to number for ++/--; non-numeric coerces to
 		// NaN, and the result is NaN (falsy).
@@ -321,227 +771,1047 @@ func staticEvalUpdate(op ast.Kind, operand *ast.Node) jsValue {
 	return jsUndef
 }
 
-// staticEvalBinary handles the operators alt-text actually depends on
-// (`&&` / `||` / `??` short-circuits, plus `+` for string concat). Other
-// operators (`-`, `*`, comparisons, …) are computed when both sides are
-// numbers, otherwise fall back to jsUnknown.
-func staticEvalBinary(bin *ast.BinaryExpression) jsValue {
+// staticEvalBinary mirrors jsx-ast-utils' BinaryExpression.js /
+// LogicalExpression.js / AssignmentExpression.js / SequenceExpression.js.
+// Applies JS numeric / BigInt / string / UTF-16 comparison semantics and never
+// falls back to jsNull (upstream BinaryExpression.js returns primitive values
+// or undefined, so LITERAL_TYPES.ArrayExpression's `val !== null` filter never
+// drops binary expression elements).
+func staticEvalBinary(bin *ast.BinaryExpression, depth int, constantOnly bool) jsValue {
 	if bin.OperatorToken == nil {
 		return jsUnknown
 	}
 	op := bin.OperatorToken.Kind
-	left := staticEval(bin.Left)
+	left := staticEvalDepth(bin.Left, depth, constantOnly)
 	switch op {
 	case ast.KindBarBarToken:
 		// `a || b` → a if a truthy, else b
+		if constantOnly && left.Kind == jvUnknown {
+			return jsUnknown
+		}
 		if jsTruthy_(left) {
 			return left
 		}
-		return staticEval(bin.Right)
+		return staticEvalDepth(bin.Right, depth, constantOnly)
 	case ast.KindAmpersandAmpersandToken:
 		// `a && b` → a if a falsy, else b
+		if constantOnly && left.Kind == jvUnknown {
+			return jsUnknown
+		}
 		if !jsTruthy_(left) {
 			return left
 		}
-		return staticEval(bin.Right)
+		return staticEvalDepth(bin.Right, depth, constantOnly)
 	case ast.KindQuestionQuestionToken:
 		// `a ?? b` → a if a is neither null nor undefined, else b
+		if constantOnly && left.Kind == jvUnknown {
+			return jsUnknown
+		}
 		if left.Kind == jvNull || left.Kind == jvUndef {
-			return staticEval(bin.Right)
+			return staticEvalDepth(bin.Right, depth, constantOnly)
 		}
 		return left
 	case ast.KindCommaToken:
+		if constantOnly {
+			return jsUnknown
+		}
 		// In ESTree this becomes SequenceExpression, whose extractor
 		// returns an array of all values (truthy regardless of contents).
 		// Mirror that — `(a, b, false)` is upstream-truthy, not the
 		// rightmost-operand falsy.
 		return jsTruthy
 	}
-	right := staticEval(bin.Right)
+	right := staticEvalDepth(bin.Right, depth, constantOnly)
 	switch op {
 	case ast.KindPlusToken:
-		// String concatenation has priority when EITHER side is a string —
-		// matches JS's `+` rules for our purposes.
-		if left.Kind == jvString || right.Kind == jvString {
-			return jsValue{Kind: jvString, Str: jsToString(left) + jsToString(right)}
+		if left.Kind == jvUnknown || right.Kind == jvUnknown {
+			return jsUnknown
 		}
-		if left.Kind == jvNumber && right.Kind == jvNumber {
-			return jsValue{Kind: jvNumber, Num: left.Num + right.Num}
+		// JS `+` applies ToPrimitive first; if either side is a string (or
+		// object/array/function whose default ToPrimitive yields a string),
+		// concatenate as string while propagating truncation state.
+		if isJsStringLike(left) || isJsStringLike(right) {
+			w := exprStringWriter{constantOnly: constantOnly}
+			w.writeValue(left, depth)
+			w.writeValue(right, depth)
+			if constantOnly && w.truncated {
+				return jsUnknown
+			}
+			return jsValue{Kind: jvString, Str: w.sb.String(), Truncated: w.truncated}
 		}
-	case ast.KindMinusToken:
-		if left.Kind == jvNumber && right.Kind == jvNumber {
-			return jsValue{Kind: jvNumber, Num: left.Num - right.Num}
+		if left.Kind == jvBigInt || right.Kind == jvBigInt {
+			return staticEvalBigIntBinary(op, left, right)
 		}
-	case ast.KindAsteriskToken:
-		if left.Kind == jvNumber && right.Kind == jvNumber {
-			return jsValue{Kind: jvNumber, Num: left.Num * right.Num}
+		l, r, ok := evalBinaryNumbers(left, right, depth, constantOnly)
+		if !ok {
+			return jsUnknown
 		}
-	case ast.KindSlashToken:
-		if left.Kind == jvNumber && right.Kind == jvNumber {
-			return jsValue{Kind: jvNumber, Num: left.Num / right.Num}
+		return jsValue{Kind: jvNumber, Num: l + r}
+	case ast.KindMinusToken,
+		ast.KindAsteriskToken,
+		ast.KindSlashToken,
+		ast.KindPercentToken:
+		if left.Kind == jvUnknown || right.Kind == jvUnknown {
+			return jsUnknown
 		}
-	case ast.KindPercentToken:
-		if left.Kind == jvNumber && right.Kind == jvNumber {
-			return jsValue{Kind: jvNumber, Num: math.Mod(left.Num, right.Num)}
+		if left.Kind == jvBigInt || right.Kind == jvBigInt {
+			return staticEvalBigIntBinary(op, left, right)
 		}
-	case ast.KindAsteriskAsteriskToken:
-		if left.Kind == jvNumber && right.Kind == jvNumber {
-			return jsValue{Kind: jvNumber, Num: math.Pow(left.Num, right.Num)}
+		l, r, ok := evalBinaryNumbers(left, right, depth, constantOnly)
+		if !ok {
+			return jsUnknown
 		}
-	case ast.KindLessThanToken:
-		if l, r, ok := numericBoth(left, right); ok {
-			return jsValue{Kind: jvBool, Bool: l < r}
+		switch op {
+		case ast.KindMinusToken:
+			return jsValue{Kind: jvNumber, Num: l - r}
+		case ast.KindAsteriskToken:
+			return jsValue{Kind: jvNumber, Num: l * r}
+		case ast.KindSlashToken:
+			return jsValue{Kind: jvNumber, Num: l / r}
+		case ast.KindPercentToken:
+			return jsValue{Kind: jvNumber, Num: math.Mod(l, r)}
 		}
-		if left.Kind == jvString && right.Kind == jvString {
-			return jsValue{Kind: jvBool, Bool: left.Str < right.Str}
-		}
-	case ast.KindLessThanEqualsToken:
-		if l, r, ok := numericBoth(left, right); ok {
-			return jsValue{Kind: jvBool, Bool: l <= r}
-		}
-		if left.Kind == jvString && right.Kind == jvString {
-			return jsValue{Kind: jvBool, Bool: left.Str <= right.Str}
-		}
-	case ast.KindGreaterThanToken:
-		if l, r, ok := numericBoth(left, right); ok {
-			return jsValue{Kind: jvBool, Bool: l > r}
-		}
-		if left.Kind == jvString && right.Kind == jvString {
-			return jsValue{Kind: jvBool, Bool: left.Str > right.Str}
-		}
-	case ast.KindGreaterThanEqualsToken:
-		if l, r, ok := numericBoth(left, right); ok {
-			return jsValue{Kind: jvBool, Bool: l >= r}
-		}
-		if left.Kind == jvString && right.Kind == jvString {
-			return jsValue{Kind: jvBool, Bool: left.Str >= right.Str}
-		}
+	case ast.KindLessThanToken,
+		ast.KindLessThanEqualsToken,
+		ast.KindGreaterThanToken,
+		ast.KindGreaterThanEqualsToken:
+		return evalRelational(op, left, right, depth, constantOnly)
 	case ast.KindEqualsEqualsToken:
-		// JS `==` does loose equality (with type coercion). We only model the
-		// strict-equal case where both operands have the same kind — looser
-		// coercions (`1 == "1"`) fall through to unknown, since modeling the
-		// full coercion table isn't worth the complexity for alt-text.
-		return jsValue{Kind: jvBool, Bool: jsLooseEquals(left, right)}
+		eq, known := jsLooseEqualsDepth(left, right, depth, constantOnly)
+		if constantOnly && !known {
+			return jsUnknown
+		}
+		return jsValue{Kind: jvBool, Bool: eq}
 	case ast.KindEqualsEqualsEqualsToken:
-		return jsValue{Kind: jvBool, Bool: jsStrictEquals(left, right)}
+		eq, known := jsStrictEqualsDepth(left, right, depth, constantOnly)
+		if constantOnly && !known {
+			return jsUnknown
+		}
+		return jsValue{Kind: jvBool, Bool: eq}
 	case ast.KindExclamationEqualsToken:
-		return jsValue{Kind: jvBool, Bool: !jsLooseEquals(left, right)}
+		eq, known := jsLooseEqualsDepth(left, right, depth, constantOnly)
+		if constantOnly && !known {
+			return jsUnknown
+		}
+		return jsValue{Kind: jvBool, Bool: !eq}
 	case ast.KindExclamationEqualsEqualsToken:
-		return jsValue{Kind: jvBool, Bool: !jsStrictEquals(left, right)}
-	case ast.KindBarToken:
-		if l, r, ok := numericBoth(left, right); ok {
-			return jsValue{Kind: jvNumber, Num: float64(int32(l) | int32(r))}
+		eq, known := jsStrictEqualsDepth(left, right, depth, constantOnly)
+		if constantOnly && !known {
+			return jsUnknown
 		}
-	case ast.KindAmpersandToken:
-		if l, r, ok := numericBoth(left, right); ok {
-			return jsValue{Kind: jvNumber, Num: float64(int32(l) & int32(r))}
+		return jsValue{Kind: jvBool, Bool: !eq}
+	case ast.KindBarToken,
+		ast.KindAmpersandToken,
+		ast.KindCaretToken,
+		ast.KindLessThanLessThanToken,
+		ast.KindGreaterThanGreaterThanToken,
+		ast.KindGreaterThanGreaterThanGreaterThanToken:
+		if left.Kind == jvUnknown || right.Kind == jvUnknown {
+			return jsUnknown
 		}
-	case ast.KindCaretToken:
-		if l, r, ok := numericBoth(left, right); ok {
-			return jsValue{Kind: jvNumber, Num: float64(int32(l) ^ int32(r))}
+		if left.Kind == jvBigInt || right.Kind == jvBigInt {
+			return staticEvalBigIntBinary(op, left, right)
 		}
-	case ast.KindLessThanLessThanToken:
-		if l, r, ok := numericBoth(left, right); ok {
-			return jsValue{Kind: jvNumber, Num: float64(int32(l) << (uint32(r) & 0x1F))}
+		l, r, ok := evalBinaryNumbers(left, right, depth, constantOnly)
+		if !ok {
+			return jsUnknown
 		}
-	case ast.KindGreaterThanGreaterThanToken:
-		if l, r, ok := numericBoth(left, right); ok {
-			return jsValue{Kind: jvNumber, Num: float64(int32(l) >> (uint32(r) & 0x1F))}
-		}
-	case ast.KindGreaterThanGreaterThanGreaterThanToken:
-		if l, r, ok := numericBoth(left, right); ok {
-			return jsValue{Kind: jvNumber, Num: float64(uint32(l) >> (uint32(r) & 0x1F))}
+		switch op {
+		case ast.KindBarToken:
+			return jsValue{Kind: jvNumber, Num: float64(jsToInt32(l) | jsToInt32(r))}
+		case ast.KindAmpersandToken:
+			return jsValue{Kind: jvNumber, Num: float64(jsToInt32(l) & jsToInt32(r))}
+		case ast.KindCaretToken:
+			return jsValue{Kind: jvNumber, Num: float64(jsToInt32(l) ^ jsToInt32(r))}
+		case ast.KindLessThanLessThanToken:
+			return jsValue{Kind: jvNumber, Num: float64(jsToInt32(l) << (uint32(jsToInt32(r)) & 0x1F))}
+		case ast.KindGreaterThanGreaterThanToken:
+			return jsValue{Kind: jvNumber, Num: float64(jsToInt32(l) >> (uint32(jsToInt32(r)) & 0x1F))}
+		case ast.KindGreaterThanGreaterThanGreaterThanToken:
+			return jsValue{Kind: jvNumber, Num: float64(uint32(jsToInt32(l)) >> (uint32(jsToInt32(r)) & 0x1F))}
 		}
 	}
 	// Assignment expressions (`=`, `+=`, `||=`, etc.). Upstream's
 	// AssignmentExpression extractor returns `${left} ${op} ${right}` — a
-	// non-empty string, hence truthy regardless of contents.
+	// non-empty string, so rules like iframe-has-title (`typeof === 'string'`)
+	// see a valid string value.
+	if opText, ok := assignmentOperatorText(op); ok {
+		if constantOnly {
+			return jsUnknown
+		}
+		var w exprStringWriter
+		w.writeValue(left, depth)
+		w.writeByte(' ')
+		w.writeString(opText)
+		w.writeByte(' ')
+		w.writeValue(right, depth)
+		return jsValue{Kind: jvString, Str: w.sb.String(), Truncated: w.truncated}
+	}
 	switch op {
-	case ast.KindEqualsToken,
-		ast.KindPlusEqualsToken,
-		ast.KindMinusEqualsToken,
-		ast.KindAsteriskEqualsToken,
-		ast.KindSlashEqualsToken,
-		ast.KindPercentEqualsToken,
-		ast.KindAsteriskAsteriskEqualsToken,
-		ast.KindAmpersandAmpersandEqualsToken,
-		ast.KindBarBarEqualsToken,
-		ast.KindQuestionQuestionEqualsToken,
-		ast.KindAmpersandEqualsToken,
-		ast.KindBarEqualsToken,
-		ast.KindCaretEqualsToken,
-		ast.KindLessThanLessThanEqualsToken,
-		ast.KindGreaterThanGreaterThanEqualsToken,
-		ast.KindGreaterThanGreaterThanGreaterThanEqualsToken:
-		return jsTruthy
-	case ast.KindInKeyword, ast.KindInstanceOfKeyword:
-		// Upstream computes these at the runtime level when both sides are
-		// known. We can't know statically; conservatively report falsy
-		// (matches upstream's fallback when the runtime check would throw).
-		return jsNull
+	case ast.KindInKeyword:
+		return evalInOperator(left, right, depth, constantOnly)
+	case ast.KindInstanceOfKeyword:
+		return evalInstanceofOperator(left, right, constantOnly)
 	}
-	// Truly unknown operators — align with upstream's null fallback.
-	return jsNull
+	if constantOnly {
+		// Any binary operator not modeled above (such as `**`) cannot be
+		// proven constant in constantOnly mode; returning jsUnknown prevents
+		// `no-autofocus` from treating `2 ** 3 > 1` or `n ** 2 > 0` as
+		// `undefined > 1` → false.
+		return jsUnknown
+	}
+	// Upstream BinaryExpression.js default branch (including `**`, which has no
+	// case in jsx-ast-utils@3.3.5) returns undefined (never null).
+	return jsUndef
 }
 
-// numericBoth coerces left/right to float64 if both are jvNumber. Returns
-// (0, 0, false) otherwise. Doesn't try to coerce strings → numbers because
-// alt-text never depends on those cases and the JS coercion rules
-// (`"3" - 1`, `null * 2`) are subtle enough that being conservative is
-// better than being slightly wrong.
-func numericBoth(l, r jsValue) (float64, float64, bool) {
-	if l.Kind == jvNumber && r.Kind == jvNumber {
-		return l.Num, r.Num, true
+// evalBinaryNumbers converts both binary operands via JS ToNumber, returning
+// ok=false when constantOnly mode encounters an indeterminate conversion.
+func evalBinaryNumbers(left, right jsValue, depth int, constantOnly bool) (float64, float64, bool) {
+	l, lok, leftUnknown := evalToNumberDepth(left, depth, constantOnly)
+	if leftUnknown {
+		return 0, 0, false
 	}
-	return 0, 0, false
+	if !lok {
+		l = math.NaN()
+	}
+	r, rok, rightUnknown := evalToNumberDepth(right, depth, constantOnly)
+	if rightUnknown {
+		return 0, 0, false
+	}
+	if !rok {
+		r = math.NaN()
+	}
+	return l, r, true
 }
 
-// jsStrictEquals models JS `===` for the kinds we statically evaluate.
-// Different kinds → not strictly equal. Same kind → compare values, with NaN
-// being not-equal-to-NaN per JS spec.
-func jsStrictEquals(l, r jsValue) bool {
-	if l.Kind == jvUnknown || r.Kind == jvUnknown ||
-		l.Kind == jvTruthy || r.Kind == jvTruthy ||
-		l.Kind == jvFunction || r.Kind == jvFunction {
-		return false // can't compare unknowns
+// staticEvalBigIntBinary computes exact BigInt arithmetic, bitwise, and shift
+// operations matching ECMA-262 semantics, returning jsUnknown on mixed
+// BigInt/Number TypeErrors, division/mod by zero, unsigned right shift `>>>`,
+// or results exceeding maxStaticBigIntBits.
+func staticEvalBigIntBinary(op ast.Kind, left, right jsValue) jsValue {
+	if left.Kind != jvBigInt || right.Kind != jvBigInt || left.Big == nil || right.Big == nil {
+		return jsUnknown
 	}
-	if l.Kind != r.Kind {
+	l, r := left.Big, right.Big
+	var res *big.Int
+	switch op {
+	case ast.KindPlusToken:
+		res = new(big.Int).Add(l, r)
+	case ast.KindMinusToken:
+		res = new(big.Int).Sub(l, r)
+	case ast.KindAsteriskToken:
+		if l.Sign() == 0 || r.Sign() == 0 {
+			return jsValue{Kind: jvBigInt, Big: big.NewInt(0)}
+		}
+		if l.BitLen()+r.BitLen() > maxStaticBigIntBits {
+			return jsUnknown
+		}
+		res = new(big.Int).Mul(l, r)
+	case ast.KindSlashToken:
+		if r.Sign() == 0 {
+			return jsUnknown
+		}
+		res = new(big.Int).Quo(l, r)
+	case ast.KindPercentToken:
+		if r.Sign() == 0 {
+			return jsUnknown
+		}
+		res = new(big.Int).Rem(l, r)
+	case ast.KindBarToken:
+		res = new(big.Int).Or(l, r)
+	case ast.KindAmpersandToken:
+		res = new(big.Int).And(l, r)
+	case ast.KindCaretToken:
+		res = new(big.Int).Xor(l, r)
+	case ast.KindLessThanLessThanToken:
+		return evalBigIntShift(l, r)
+	case ast.KindGreaterThanGreaterThanToken:
+		return evalBigIntShift(l, new(big.Int).Neg(r))
+	default:
+		// `>>>` throws TypeError on BigInt in JS.
+		return jsUnknown
+	}
+	if res.BitLen() > maxStaticBigIntBits {
+		return jsUnknown
+	}
+	return jsValue{Kind: jvBigInt, Big: res}
+}
+
+// evalBigIntShift implements ECMA-262 BigInt::leftShift(l, shift), handling
+// negative shifts as arithmetic right shift (`Rsh`) and capping left shifts at
+// maxStaticBigIntBits.
+func evalBigIntShift(l, shift *big.Int) jsValue {
+	switch shift.Sign() {
+	case 0:
+		return jsValue{Kind: jvBigInt, Big: new(big.Int).Set(l)}
+	case 1:
+		if l.Sign() == 0 {
+			return jsValue{Kind: jvBigInt, Big: big.NewInt(0)}
+		}
+		if !shift.IsInt64() {
+			return jsUnknown
+		}
+		n := shift.Int64()
+		if n > maxStaticBigIntBits || l.BitLen()+int(n) > maxStaticBigIntBits {
+			return jsUnknown
+		}
+		return jsValue{Kind: jvBigInt, Big: new(big.Int).Lsh(l, uint(n))}
+	default:
+		// Negative left shift == arithmetic right shift by |shift|.
+		mag := new(big.Int).Neg(shift)
+		if !mag.IsInt64() || mag.Int64() > int64(l.BitLen()) {
+			if l.Sign() < 0 {
+				return jsValue{Kind: jvBigInt, Big: big.NewInt(-1)}
+			}
+			return jsValue{Kind: jvBigInt, Big: big.NewInt(0)}
+		}
+		return jsValue{Kind: jvBigInt, Big: new(big.Int).Rsh(l, uint(mag.Int64()))}
+	}
+}
+
+// objectPrototypeKeys is the fixed ECMA-262 Object.prototype property set
+// inherited by plain object literals (when `__proto__` is not overridden).
+var objectPrototypeKeys = map[string]struct{}{
+	"constructor":          {},
+	"hasOwnProperty":       {},
+	"isPrototypeOf":        {},
+	"propertyIsEnumerable": {},
+	"toLocaleString":       {},
+	"toString":             {},
+	"valueOf":              {},
+	"__proto__":            {},
+	"__defineGetter__":     {},
+	"__defineSetter__":     {},
+	"__lookupGetter__":     {},
+	"__lookupSetter__":     {},
+}
+
+// arrayPrototypeKeys is the fixed ECMA-262 Array.prototype property set
+// inherited by array literals (together with objectPrototypeKeys).
+var arrayPrototypeKeys = map[string]struct{}{
+	"at":             {},
+	"concat":         {},
+	"constructor":    {},
+	"copyWithin":     {},
+	"entries":        {},
+	"every":          {},
+	"fill":           {},
+	"filter":         {},
+	"find":           {},
+	"findIndex":      {},
+	"findLast":       {},
+	"findLastIndex":  {},
+	"flat":           {},
+	"flatMap":        {},
+	"forEach":        {},
+	"includes":       {},
+	"indexOf":        {},
+	"join":           {},
+	"keys":           {},
+	"lastIndexOf":    {},
+	"length":         {},
+	"map":            {},
+	"pop":            {},
+	"push":           {},
+	"reduce":         {},
+	"reduceRight":    {},
+	"reverse":        {},
+	"shift":          {},
+	"slice":          {},
+	"some":           {},
+	"sort":           {},
+	"splice":         {},
+	"toLocaleString": {},
+	"toReversed":     {},
+	"toSorted":       {},
+	"toSpliced":      {},
+	"toString":       {},
+	"unshift":        {},
+	"values":         {},
+	"with":           {},
+}
+
+// functionPrototypeKeys is the fixed ECMA-262 Function.prototype property set
+// inherited by built-in constructors (together with objectPrototypeKeys).
+var functionPrototypeKeys = map[string]struct{}{
+	"apply":       {},
+	"arguments":   {},
+	"bind":        {},
+	"call":        {},
+	"caller":      {},
+	"constructor": {},
+	"length":      {},
+	"name":        {},
+	"toString":    {},
+}
+
+// builtinConstructorKeys lists the fixed ECMA-262 own static property sets for
+// the reserved global constructors modeled by staticEvalDepth.
+var builtinConstructorKeys = map[string]map[string]struct{}{
+	"Array": {
+		"from":      {},
+		"fromAsync": {},
+		"isArray":   {},
+		"length":    {},
+		"name":      {},
+		"of":        {},
+		"prototype": {},
+	},
+	"Date": {
+		"UTC":       {},
+		"length":    {},
+		"name":      {},
+		"now":       {},
+		"parse":     {},
+		"prototype": {},
+	},
+	"Number": {
+		"EPSILON":           {},
+		"MAX_SAFE_INTEGER":  {},
+		"MAX_VALUE":         {},
+		"MIN_SAFE_INTEGER":  {},
+		"MIN_VALUE":         {},
+		"NEGATIVE_INFINITY": {},
+		"NaN":               {},
+		"POSITIVE_INFINITY": {},
+		"isFinite":          {},
+		"isInteger":         {},
+		"isNaN":             {},
+		"isSafeInteger":     {},
+		"length":            {},
+		"name":              {},
+		"parseFloat":        {},
+		"parseInt":          {},
+		"prototype":         {},
+	},
+	"Object": {
+		"assign":                    {},
+		"create":                    {},
+		"defineProperties":          {},
+		"defineProperty":            {},
+		"entries":                   {},
+		"freeze":                    {},
+		"fromEntries":               {},
+		"getOwnPropertyDescriptor":  {},
+		"getOwnPropertyDescriptors": {},
+		"getOwnPropertyNames":       {},
+		"getOwnPropertySymbols":     {},
+		"getPrototypeOf":            {},
+		"groupBy":                   {},
+		"hasOwn":                    {},
+		"is":                        {},
+		"isExtensible":              {},
+		"isFrozen":                  {},
+		"isSealed":                  {},
+		"keys":                      {},
+		"length":                    {},
+		"name":                      {},
+		"preventExtensions":         {},
+		"prototype":                 {},
+		"seal":                      {},
+		"setPrototypeOf":            {},
+		"values":                    {},
+	},
+	"String": {
+		"fromCharCode":  {},
+		"fromCodePoint": {},
+		"length":        {},
+		"name":          {},
+		"prototype":     {},
+		"raw":           {},
+	},
+}
+
+// mathNonBuiltinKeys holds the ECMA-262 own Math properties not covered by
+// ecmascript.LookupMathBuiltin (the numeric constants plus non-deterministic
+// Math.random). Deterministic methods (including ES2025 `f16round`) come from
+// ecmascript.LookupMathBuiltin, and inherited keys come from objectPrototypeKeys.
+var mathNonBuiltinKeys = map[string]struct{}{
+	"E":       {},
+	"LN10":    {},
+	"LN2":     {},
+	"LOG10E":  {},
+	"LOG2E":   {},
+	"PI":      {},
+	"SQRT1_2": {},
+	"SQRT2":   {},
+	"random":  {},
+}
+
+// evalInOperator evaluates JS `left in right` for known static literals and
+// reserved built-ins (ObjectLiteralExpression own/prototype keys,
+// ArrayLiteralExpression own indices + Array.prototype/Object.prototype keys,
+// built-in constructors Array/Date/Number/Object/String, Math, and in
+// non-constantOnly mode NewExpression as `new Object()`), returning false for
+// primitive RHS (matching upstream's try/catch TypeError → false) and
+// jsUnknown when indeterminate.
+func evalInOperator(left, right jsValue, depth int, constantOnly bool) jsValue {
+	if left.Kind == jvUnknown || right.Kind == jvUnknown {
+		return jsUnknown
+	}
+	if !isJsObject(right) {
+		// Primitive RHS throws TypeError in JS; upstream BinaryExpression.js
+		// catches and returns false.
+		return jsValue{Kind: jvBool, Bool: false}
+	}
+	key, trunc := jsToStringCheckedDepth(left, depth+1, constantOnly)
+	if trunc {
+		return jsUnknown
+	}
+	switch right.Kind {
+	case jvArray:
+		return evalInArray(key, right.Node)
+	case jvObject:
+		return evalInObject(key, right.Node, depth+1, constantOnly)
+	case jvFunction:
+		if own, ok := builtinConstructorKeys[right.Str]; ok {
+			_, isOwn := own[key]
+			_, isFnProto := functionPrototypeKeys[key]
+			_, isObjProto := objectPrototypeKeys[key]
+			return jsValue{Kind: jvBool, Bool: isOwn || isFnProto || isObjProto}
+		}
+	case jvTruthy:
+		if right.Str == "[object Math]" {
+			_, isMethod := ecmascript.LookupMathBuiltin(key)
+			_, isNonBuiltin := mathNonBuiltinKeys[key]
+			_, isObjProto := objectPrototypeKeys[key]
+			return jsValue{Kind: jvBool, Bool: isMethod || isNonBuiltin || isObjProto}
+		}
+		if !constantOnly && right.Str == "" {
+			// Upstream NewExpression.js returns `new Object()` (empty plain object).
+			_, isProto := objectPrototypeKeys[key]
+			return jsValue{Kind: jvBool, Bool: isProto}
+		}
+	}
+	return jsUnknown
+}
+
+func evalInArray(key string, node *ast.Node) jsValue {
+	if key == "length" {
+		return jsValue{Kind: jvBool, Bool: true}
+	}
+	idx, isIdx := parseCanonicalArrayIndex(key)
+	if !isIdx {
+		// Array literals always inherit Array.prototype → Object.prototype.
+		if _, ok := arrayPrototypeKeys[key]; ok {
+			return jsValue{Kind: jvBool, Bool: true}
+		}
+		if _, ok := objectPrototypeKeys[key]; ok {
+			return jsValue{Kind: jvBool, Bool: true}
+		}
+		return jsValue{Kind: jvBool, Bool: false}
+	}
+	if node == nil {
+		return jsUnknown
+	}
+	arr := node.AsArrayLiteralExpression()
+	if arr == nil || arr.Elements == nil {
+		return jsValue{Kind: jvBool, Bool: false}
+	}
+	for i, el := range arr.Elements.Nodes {
+		if el != nil && ast.SkipParentheses(el).Kind == ast.KindSpreadElement {
+			// Indices before the first spread are statically positioned; at or
+			// after a spread, length and presence are indeterminate.
+			if idx < i {
+				break
+			}
+			return jsUnknown
+		}
+		if i == idx {
+			return jsValue{Kind: jvBool, Bool: el != nil && el.Kind != ast.KindOmittedExpression}
+		}
+	}
+	return jsValue{Kind: jvBool, Bool: false}
+}
+
+// parseCanonicalArrayIndex parses a JS canonical non-negative integer index
+// string ("0", "1", "42", etc. — rejecting leading zeros like "01", signs, or
+// overflow).
+func parseCanonicalArrayIndex(s string) (int, bool) {
+	if len(s) == 0 || (len(s) > 1 && s[0] == '0') {
+		return 0, false
+	}
+	n := 0
+	for i := range len(s) {
+		c := s[i]
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		if n > (math.MaxInt-9)/10 {
+			return 0, false
+		}
+		n = n*10 + int(c-'0')
+	}
+	return n, true
+}
+
+func evalInObject(key string, node *ast.Node, depth int, constantOnly bool) jsValue {
+	found, hasDynamic := objectLiteralHasKey(node, key, depth, constantOnly)
+	if found {
+		return jsValue{Kind: jvBool, Bool: true}
+	}
+	if hasDynamic {
+		return jsUnknown
+	}
+	if _, isProto := objectPrototypeKeys[key]; isProto {
+		return jsValue{Kind: jvBool, Bool: true}
+	}
+	return jsValue{Kind: jvBool, Bool: false}
+}
+
+func objectLiteralHasKey(node *ast.Node, target string, depth int, constantOnly bool) (found bool, hasDynamic bool) {
+	if node == nil || depth > maxStaticEvalDepth {
+		return false, true
+	}
+	obj := node.AsObjectLiteralExpression()
+	if obj == nil || obj.Properties == nil {
+		return false, false
+	}
+	for _, prop := range obj.Properties.Nodes {
+		if prop == nil {
+			continue
+		}
+		if prop.Kind == ast.KindSpreadAssignment {
+			spreadExpr := prop.AsSpreadAssignment().Expression
+			if spreadExpr != nil {
+				inner := ast.SkipParentheses(spreadExpr)
+				if inner.Kind == ast.KindObjectLiteralExpression {
+					subFound, subDyn := objectLiteralHasKey(inner, target, depth+1, constantOnly)
+					if subFound {
+						return true, false
+					}
+					if subDyn {
+						hasDynamic = true
+					}
+					continue
+				}
+			}
+			hasDynamic = true
+			continue
+		}
+		nameNode := prop.Name()
+		if nameNode == nil {
+			hasDynamic = true
+			continue
+		}
+		propKey, ok := evalObjectPropertyKey(nameNode, depth+1, constantOnly)
+		if !ok {
+			hasDynamic = true
+			continue
+		}
+		// Non-computed `__proto__: ...` alters the prototype chain in JS.
+		if prop.Kind == ast.KindPropertyAssignment && nameNode.Kind != ast.KindComputedPropertyName && propKey == "__proto__" {
+			hasDynamic = true
+			continue
+		}
+		if propKey == target {
+			return true, false
+		}
+	}
+	return false, hasDynamic
+}
+
+func evalObjectPropertyKey(nameNode *ast.Node, depth int, constantOnly bool) (string, bool) {
+	switch nameNode.Kind {
+	case ast.KindIdentifier:
+		return nameNode.AsIdentifier().Text, true
+	case ast.KindStringLiteral:
+		return nameNode.AsStringLiteral().Text, true
+	case ast.KindNumericLiteral:
+		return ecmascript.NumberToString(parseNumericLiteral(nameNode).Num), true
+	case ast.KindNoSubstitutionTemplateLiteral:
+		return rawTemplateLiteralText(nameNode), true
+	case ast.KindComputedPropertyName:
+		kv := staticEvalDepth(nameNode.AsComputedPropertyName().Expression, depth, constantOnly)
+		if kv.Kind == jvUnknown {
+			return "", false
+		}
+		ks, trunc := jsToStringCheckedDepth(kv, depth, constantOnly)
+		if trunc {
+			return "", false
+		}
+		return ks, true
+	}
+	return "", false
+}
+
+// evalInstanceofOperator evaluates JS `left instanceof right` for known static
+// object/array/primitive shapes and built-in global constructors (`Array`,
+// `Object`, `Date`, `Number`, `String`), returning false when RHS is not a
+// function (matching upstream BinaryExpression.js) or is a freshly evaluated
+// anonymous function literal, and jsUnknown otherwise.
+func evalInstanceofOperator(left, right jsValue, constantOnly bool) jsValue {
+	if left.Kind == jvUnknown || right.Kind == jvUnknown {
+		return jsUnknown
+	}
+	if right.Kind != jvFunction {
+		// Upstream BinaryExpression.js: `if (typeof rightVal !== 'function') return false;`
+		return jsValue{Kind: jvBool, Bool: false}
+	}
+	if !isJsObject(left) {
+		// Primitives are never instanceof standard constructors.
+		return jsValue{Kind: jvBool, Bool: false}
+	}
+	if right.Str == "" {
+		// Freshly created anonymous function / arrow literal has no existing
+		// literal or built-in value as an instance.
+		return jsValue{Kind: jvBool, Bool: false}
+	}
+	switch right.Str {
+	case "Array":
+		switch left.Kind {
+		case jvArray:
+			return jsValue{Kind: jvBool, Bool: true}
+		case jvObject, jvFunction:
+			return jsValue{Kind: jvBool, Bool: false}
+		case jvTruthy:
+			if left.Str != "" || !constantOnly {
+				// Math / RegExp literal, or upstream NewExpression (`new Object()`)
+				// when !constantOnly — not an Array.
+				return jsValue{Kind: jvBool, Bool: false}
+			}
+			return jsUnknown
+		}
+	case "Object":
+		if left.Kind == jvObject && objectLiteralHasProtoOverride(left.Node) {
+			return jsUnknown
+		}
+		return jsValue{Kind: jvBool, Bool: true}
+	case "Date", "Number", "String":
+		switch left.Kind {
+		case jvArray, jvObject, jvFunction:
+			return jsValue{Kind: jvBool, Bool: false}
+		case jvTruthy:
+			if left.Str != "" || !constantOnly {
+				return jsValue{Kind: jvBool, Bool: false}
+			}
+			return jsUnknown
+		}
+	}
+	return jsUnknown
+}
+
+func objectLiteralHasProtoOverride(node *ast.Node) bool {
+	if node == nil {
 		return false
 	}
-	switch l.Kind {
-	case jvString:
-		return l.Str == r.Str
-	case jvNumber:
-		// NaN !== NaN per spec.
-		if math.IsNaN(l.Num) || math.IsNaN(r.Num) {
-			return false
+	obj := node.AsObjectLiteralExpression()
+	if obj == nil || obj.Properties == nil {
+		return false
+	}
+	for _, prop := range obj.Properties.Nodes {
+		if prop == nil || prop.Kind != ast.KindPropertyAssignment {
+			continue
 		}
-		return l.Num == r.Num
-	case jvBigInt:
-		if l.Big == nil || r.Big == nil {
-			return l.Big == r.Big
+		nameNode := prop.Name()
+		if nameNode == nil || nameNode.Kind == ast.KindComputedPropertyName {
+			continue
 		}
-		return l.Big.Cmp(r.Big) == 0
-	case jvBool:
-		return l.Bool == r.Bool
-	case jvNull, jvUndef:
+		if k, ok := evalObjectPropertyKey(nameNode, 0, true); ok && k == "__proto__" {
+			return true
+		}
+	}
+	return false
+}
+
+// isJsStringLike reports whether JS default ToPrimitive produces a string for v
+// (strings, lazy expression strings, and object/array/function values whose
+// ToPrimitive falls back to toString).
+func isJsStringLike(v jsValue) bool {
+	switch v.Kind {
+	case jvString, jvExprString, jvArray, jvObject, jvTruthy, jvFunction:
 		return true
 	}
 	return false
 }
 
-// jsLooseEquals models JS `==`. We only handle the two "easy" cases:
-//   - strict-equal kinds → reuse jsStrictEquals
-//   - null == undefined / undefined == null → true
-//
-// Full type coercion (`1 == "1"`, `null == 0`) is not modeled — callers see
-// `false` for those, which is a conservative approximation. Alt-text never
-// depends on `==` semantics; this keeps the surface small.
-func jsLooseEquals(l, r jsValue) bool {
-	if (l.Kind == jvNull && r.Kind == jvUndef) || (l.Kind == jvUndef && r.Kind == jvNull) {
-		return true
+// evalRelational implements JS `<`, `<=`, `>`, `>=` using UTF-16 code-unit
+// ordering (`ecmascript.CompareStrings`) for string-like operands, exact
+// arbitrary-precision comparison for BigInt operands, and numeric coercion
+// otherwise.
+func evalRelational(op ast.Kind, left, right jsValue, depth int, constantOnly bool) jsValue {
+	if left.Kind == jvUnknown || right.Kind == jvUnknown {
+		return jsUnknown
 	}
-	return jsStrictEquals(l, r)
+	if isJsStringLike(left) && isJsStringLike(right) {
+		ls, lTrunc := jsToStringCheckedDepth(left, depth+1, constantOnly)
+		rs, rTrunc := jsToStringCheckedDepth(right, depth+1, constantOnly)
+		if (lTrunc && strings.HasPrefix(rs, ls)) || (rTrunc && strings.HasPrefix(ls, rs)) {
+			if constantOnly {
+				return jsUnknown
+			}
+			return jsValue{Kind: jvBool, Bool: false}
+		}
+		return relationalFromOrder(op, ecmascript.CompareStrings(ls, rs))
+	}
+	if left.Kind == jvBigInt || right.Kind == jvBigInt {
+		return evalRelationalBigInt(op, left, right, depth+1, constantOnly)
+	}
+	l, r, ok := evalBinaryNumbers(left, right, depth+1, constantOnly)
+	if !ok {
+		return jsUnknown
+	}
+	switch op {
+	case ast.KindLessThanToken:
+		return jsValue{Kind: jvBool, Bool: l < r}
+	case ast.KindLessThanEqualsToken:
+		return jsValue{Kind: jvBool, Bool: l <= r}
+	case ast.KindGreaterThanToken:
+		return jsValue{Kind: jvBool, Bool: l > r}
+	case ast.KindGreaterThanEqualsToken:
+		return jsValue{Kind: jvBool, Bool: l >= r}
+	}
+	return jsUndef
+}
+
+func relationalFromOrder(op ast.Kind, cmp int) jsValue {
+	switch op {
+	case ast.KindLessThanToken:
+		return jsValue{Kind: jvBool, Bool: cmp < 0}
+	case ast.KindLessThanEqualsToken:
+		return jsValue{Kind: jvBool, Bool: cmp <= 0}
+	case ast.KindGreaterThanToken:
+		return jsValue{Kind: jvBool, Bool: cmp > 0}
+	case ast.KindGreaterThanEqualsToken:
+		return jsValue{Kind: jvBool, Bool: cmp >= 0}
+	}
+	return jsUndef
+}
+
+// evalRelationalBigInt implements exact ECMA-262 7.2.13 IsLessThan ordering
+// when at least one operand is a BigInt (BigInt↔BigInt, BigInt↔String via
+// StringToBigInt, and BigInt↔Number via exact big.Rat comparison).
+func evalRelationalBigInt(op ast.Kind, left, right jsValue, depth int, constantOnly bool) jsValue {
+	if left.Kind == jvBigInt && right.Kind == jvBigInt {
+		if left.Big == nil || right.Big == nil {
+			return jsUnknown
+		}
+		return relationalFromOrder(op, left.Big.Cmp(right.Big))
+	}
+	if left.Kind == jvBigInt {
+		if left.Big == nil {
+			return jsUnknown
+		}
+		cmp, ordered, known := compareBigIntAgainstValue(left.Big, right, depth, constantOnly)
+		if !known {
+			return jsUnknown
+		}
+		if !ordered {
+			return jsValue{Kind: jvBool, Bool: false}
+		}
+		return relationalFromOrder(op, cmp)
+	}
+	if right.Big == nil {
+		return jsUnknown
+	}
+	cmp, ordered, known := compareBigIntAgainstValue(right.Big, left, depth, constantOnly)
+	if !known {
+		return jsUnknown
+	}
+	if !ordered {
+		return jsValue{Kind: jvBool, Bool: false}
+	}
+	return relationalFromOrder(op, -cmp)
+}
+
+func compareBigIntAgainstValue(bi *big.Int, other jsValue, depth int, constantOnly bool) (order int, ordered bool, known bool) {
+	if isJsStringLike(other) {
+		s, trunc := jsToStringCheckedDepth(other, depth, constantOnly)
+		if trunc {
+			if constantOnly {
+				return 0, false, false
+			}
+			return 0, false, true
+		}
+		ob, ok := ecmascript.StringToBigInt(s)
+		if !ok {
+			return 0, false, true
+		}
+		return bi.Cmp(ob), true, true
+	}
+	f, ok, unknown := evalToNumberDepth(other, depth, constantOnly)
+	if unknown {
+		return 0, false, false
+	}
+	if !ok || math.IsNaN(f) {
+		return 0, false, true
+	}
+	if math.IsInf(f, 1) {
+		return -1, true, true
+	}
+	if math.IsInf(f, -1) {
+		return 1, true, true
+	}
+	return new(big.Rat).SetInt(bi).Cmp(new(big.Rat).SetFloat64(f)), true, true
+}
+
+// jsStrictEqualsDepth models JS `===` for the kinds we statically evaluate.
+// Returns (equal, known); in constantOnly mode, callers treat known=false as
+// jsUnknown rather than proven false.
+func jsStrictEqualsDepth(l, r jsValue, depth int, constantOnly bool) (bool, bool) {
+	if depth > maxStaticEvalDepth {
+		return false, false
+	}
+	if l.Kind == jvUnknown || r.Kind == jvUnknown {
+		return false, false
+	}
+	if isJsObject(l) || isJsObject(r) {
+		// Reserved JS global singletons (`Math`, `Array`, `Date`, `Number`,
+		// `Object`, `String`) refer to the same runtime identity on both sides;
+		// freshly evaluated object/array/RegExp/function literals are distinct.
+		if l.Kind == jvFunction && r.Kind == jvFunction && l.Str != "" && l.Str == r.Str {
+			return true, true
+		}
+		if l.Kind == jvTruthy && r.Kind == jvTruthy && l.Str == "[object Math]" && r.Str == "[object Math]" {
+			return true, true
+		}
+		return false, true
+	}
+	if isJsString(l) && isJsString(r) {
+		if l.Kind == jvExprString && r.Kind == jvExprString && l.Node == r.Node {
+			return true, true
+		}
+		ls, lTrunc := jsToStringCheckedDepth(l, depth+1, constantOnly)
+		rs, rTrunc := jsToStringCheckedDepth(r, depth+1, constantOnly)
+		if lTrunc || rTrunc {
+			return false, false
+		}
+		return ls == rs, true
+	}
+	if l.Kind != r.Kind {
+		return false, true
+	}
+	switch l.Kind {
+	case jvNumber:
+		// NaN !== NaN per spec.
+		if math.IsNaN(l.Num) || math.IsNaN(r.Num) {
+			return false, true
+		}
+		return l.Num == r.Num, true
+	case jvBigInt:
+		if l.Big == nil || r.Big == nil {
+			return l.Big == r.Big, true
+		}
+		return l.Big.Cmp(r.Big) == 0, true
+	case jvBool:
+		return l.Bool == r.Bool, true
+	case jvNull, jvUndef:
+		return true, true
+	}
+	return false, true
+}
+
+func isJsString(v jsValue) bool {
+	return v.Kind == jvString || v.Kind == jvExprString
+}
+
+func isJsObject(v jsValue) bool {
+	return v.Kind == jvArray || v.Kind == jvObject || v.Kind == jvTruthy || v.Kind == jvFunction
+}
+
+func isJsComparablePrimitive(v jsValue) bool {
+	return isJsString(v) || v.Kind == jvNumber || v.Kind == jvBigInt
+}
+
+func jsBoolToNumber(b bool) jsValue {
+	if b {
+		return jsValue{Kind: jvNumber, Num: 1}
+	}
+	return jsValue{Kind: jvNumber, Num: 0}
+}
+
+func jsBigIntEqualsNumber(bi *big.Int, f float64) bool {
+	if bi == nil || math.IsNaN(f) || math.IsInf(f, 0) || f != math.Trunc(f) {
+		return false
+	}
+	fi, acc := new(big.Float).SetFloat64(f).Int(nil)
+	return acc == big.Exact && bi.Cmp(fi) == 0
+}
+
+// jsLooseEqualsDepth implements ECMA-262 7.2.14 IsLooselyEqual (`==`) for the
+// statically evaluated JS value kinds, threading recursion depth throughout.
+// Returns (equal, known); in constantOnly mode, callers treat known=false as
+// jsUnknown rather than proven false.
+func jsLooseEqualsDepth(l, r jsValue, depth int, constantOnly bool) (bool, bool) {
+	if depth > maxStaticEvalDepth {
+		return false, false
+	}
+	if l.Kind == jvUnknown || r.Kind == jvUnknown {
+		return false, false
+	}
+	if l.Kind == r.Kind || (isJsString(l) && isJsString(r)) {
+		return jsStrictEqualsDepth(l, r, depth+1, constantOnly)
+	}
+	if (l.Kind == jvNull && r.Kind == jvUndef) || (l.Kind == jvUndef && r.Kind == jvNull) {
+		return true, true
+	}
+	if l.Kind == jvNull || l.Kind == jvUndef || r.Kind == jvNull || r.Kind == jvUndef {
+		return false, true
+	}
+	if l.Kind == jvBool {
+		return jsLooseEqualsDepth(jsBoolToNumber(l.Bool), r, depth+1, constantOnly)
+	}
+	if r.Kind == jvBool {
+		return jsLooseEqualsDepth(l, jsBoolToNumber(r.Bool), depth+1, constantOnly)
+	}
+	if isJsObject(l) && isJsComparablePrimitive(r) {
+		ls, lTrunc := jsToStringCheckedDepth(l, depth+1, constantOnly)
+		if lTrunc {
+			return false, false
+		}
+		return jsLooseEqualsDepth(jsValue{Kind: jvString, Str: ls}, r, depth+1, constantOnly)
+	}
+	if isJsObject(r) && isJsComparablePrimitive(l) {
+		rs, rTrunc := jsToStringCheckedDepth(r, depth+1, constantOnly)
+		if rTrunc {
+			return false, false
+		}
+		return jsLooseEqualsDepth(l, jsValue{Kind: jvString, Str: rs}, depth+1, constantOnly)
+	}
+	if l.Kind == jvNumber && isJsString(r) {
+		rf, ok, unknown := evalToNumberDepth(r, depth+1, constantOnly)
+		if unknown {
+			return false, false
+		}
+		return ok && !math.IsNaN(l.Num) && l.Num == rf, true
+	}
+	if isJsString(l) && r.Kind == jvNumber {
+		lf, ok, unknown := evalToNumberDepth(l, depth+1, constantOnly)
+		if unknown {
+			return false, false
+		}
+		return ok && !math.IsNaN(r.Num) && lf == r.Num, true
+	}
+	if l.Kind == jvBigInt && isJsString(r) {
+		if l.Big == nil {
+			return false, true
+		}
+		rs, rTrunc := jsToStringCheckedDepth(r, depth+1, constantOnly)
+		if rTrunc {
+			return false, false
+		}
+		rb, ok := ecmascript.StringToBigInt(rs)
+		return ok && l.Big.Cmp(rb) == 0, true
+	}
+	if isJsString(l) && r.Kind == jvBigInt {
+		if r.Big == nil {
+			return false, true
+		}
+		ls, lTrunc := jsToStringCheckedDepth(l, depth+1, constantOnly)
+		if lTrunc {
+			return false, false
+		}
+		lb, ok := ecmascript.StringToBigInt(ls)
+		return ok && lb.Cmp(r.Big) == 0, true
+	}
+	if l.Kind == jvBigInt && r.Kind == jvNumber {
+		return jsBigIntEqualsNumber(l.Big, r.Num), true
+	}
+	if l.Kind == jvNumber && r.Kind == jvBigInt {
+		return jsBigIntEqualsNumber(r.Big, l.Num), true
+	}
+	return false, true
 }
 
 // staticEvalUnary mirrors jsx-ast-utils' UnaryExpression / UpdateExpression
@@ -557,27 +1827,66 @@ func jsLooseEquals(l, r jsValue) bool {
 // Note: `typeof x`, `void x`, `delete x` are NOT PrefixUnary in tsgo —
 // they're separate kinds (KindTypeOfExpression / KindVoidExpression /
 // KindDeleteExpression) handled in staticEval directly.
-func staticEvalUnary(un *ast.PrefixUnaryExpression) jsValue {
+func staticEvalUnary(un *ast.PrefixUnaryExpression, depth int, constantOnly bool) jsValue {
 	switch un.Operator {
 	case ast.KindExclamationToken:
-		return jsValue{Kind: jvBool, Bool: !jsTruthy_(staticEval(un.Operand))}
+		v := staticEvalDepth(un.Operand, depth, constantOnly)
+		if constantOnly && v.Kind == jvUnknown {
+			return jsUnknown
+		}
+		return jsValue{Kind: jvBool, Bool: !jsTruthy_(v)}
 	case ast.KindMinusToken:
-		v := staticEval(un.Operand)
-		if v.Kind == jvNumber {
-			return jsValue{Kind: jvNumber, Num: -v.Num}
+		v := staticEvalDepth(un.Operand, depth, constantOnly)
+		if constantOnly && v.Kind == jvUnknown {
+			return jsUnknown
 		}
+		if v.Kind == jvBigInt && v.Big != nil {
+			return jsValue{Kind: jvBigInt, Big: new(big.Int).Neg(v.Big)}
+		}
+		f, ok, unknown := evalToNumberDepth(v, depth, constantOnly)
+		if unknown {
+			return jsUnknown
+		}
+		if ok {
+			return jsValue{Kind: jvNumber, Num: -f}
+		}
+		return jsValue{Kind: jvNumber, Num: math.NaN()}
 	case ast.KindPlusToken:
-		v := staticEval(un.Operand)
-		if v.Kind == jvNumber {
-			return v
+		v := staticEvalDepth(un.Operand, depth, constantOnly)
+		if constantOnly && v.Kind == jvUnknown {
+			return jsUnknown
 		}
+		if v.Kind == jvBigInt {
+			// JS `+1n` throws TypeError; stay non-crashing and yield NaN.
+			return jsValue{Kind: jvNumber, Num: math.NaN()}
+		}
+		f, ok, unknown := evalToNumberDepth(v, depth, constantOnly)
+		if unknown {
+			return jsUnknown
+		}
+		if ok {
+			return jsValue{Kind: jvNumber, Num: f}
+		}
+		return jsValue{Kind: jvNumber, Num: math.NaN()}
 	case ast.KindTildeToken:
-		v := staticEval(un.Operand)
-		if v.Kind == jvNumber {
-			return jsValue{Kind: jvNumber, Num: float64(^int32(v.Num))}
+		v := staticEvalDepth(un.Operand, depth, constantOnly)
+		if constantOnly && v.Kind == jvUnknown {
+			return jsUnknown
 		}
+		if v.Kind == jvBigInt && v.Big != nil {
+			return jsValue{Kind: jvBigInt, Big: new(big.Int).Not(v.Big)}
+		}
+		// JS Bitwise NOT applies ToInt32: NaN / ±Infinity coerce to 0, so ~NaN === -1.
+		f, ok, unknown := evalToNumberDepth(v, depth, constantOnly)
+		if unknown {
+			return jsUnknown
+		}
+		if !ok {
+			f = math.NaN()
+		}
+		return jsValue{Kind: jvNumber, Num: float64(^jsToInt32(f))}
 	case ast.KindPlusPlusToken, ast.KindMinusMinusToken:
-		return staticEvalUpdate(un.Operator, un.Operand)
+		return staticEvalUpdate(un.Operator, un.Operand, depth, constantOnly)
 	}
 	return jsNull
 }
@@ -606,7 +1915,7 @@ func staticEvalUnary(un *ast.PrefixUnaryExpression) jsValue {
 func staticEvalTemplate(tpl *ast.TemplateExpression) jsValue {
 	var sb strings.Builder
 	if tpl.Head != nil {
-		sb.WriteString(tpl.Head.AsTemplateHead().Text)
+		sb.WriteString(rawTemplateSegmentText(tpl.Head, 1, 2))
 	}
 	if tpl.TemplateSpans != nil {
 		for _, span := range tpl.TemplateSpans.Nodes {
@@ -628,14 +1937,84 @@ func staticEvalTemplate(tpl *ast.TemplateExpression) jsValue {
 			if sp.Literal != nil {
 				switch sp.Literal.Kind {
 				case ast.KindTemplateMiddle:
-					sb.WriteString(sp.Literal.AsTemplateMiddle().Text)
+					sb.WriteString(rawTemplateSegmentText(sp.Literal, 1, 2))
 				case ast.KindTemplateTail:
-					sb.WriteString(sp.Literal.AsTemplateTail().Text)
+					sb.WriteString(rawTemplateSegmentText(sp.Literal, 1, 1))
 				}
 			}
 		}
 	}
 	return jsValue{Kind: jvString, Str: sb.String()}
+}
+
+// rawTemplateLiteralText extracts the raw (escape-preserving) text between the
+// backticks of a NoSubstitutionTemplateLiteral, matching jsx-ast-utils'
+// `quasi.value.raw`.
+func rawTemplateLiteralText(node *ast.Node) string {
+	return rawTemplateSegmentText(node, 1, 1)
+}
+
+// rawTemplateSegmentText extracts raw bytes from the source for a
+// NoSubstitutionTemplateLiteral / TemplateHead / TemplateMiddle / TemplateTail
+// node, skipping leading trivia (whitespace and comments before the backtick
+// or `}`), trimming `headTrim` / `tailTrim` delimiter bytes, and normalizing
+// CR/CRLF line endings to LF per ECMA-262 TRV. Falls back to the node's cooked
+// text only when no parent SourceFile is attached (e.g. synthetic AST nodes).
+func rawTemplateSegmentText(node *ast.Node, headTrim, tailTrim int) string {
+	if node == nil {
+		return ""
+	}
+	sf := ast.GetSourceFileOfNode(node)
+	if sf == nil {
+		switch node.Kind {
+		case ast.KindNoSubstitutionTemplateLiteral:
+			return node.AsNoSubstitutionTemplateLiteral().Text
+		case ast.KindTemplateHead:
+			return node.AsTemplateHead().Text
+		case ast.KindTemplateMiddle:
+			return node.AsTemplateMiddle().Text
+		case ast.KindTemplateTail:
+			return node.AsTemplateTail().Text
+		}
+		return ""
+	}
+	sourceText := sf.Text()
+	if ast.IsUnterminatedLiteral(node) {
+		tailTrim = 0
+	}
+	rawPos := node.Pos()
+	rawEnd := node.End()
+	if rawPos < 0 || rawPos > len(sourceText) || rawEnd < 0 || rawEnd > len(sourceText) {
+		return ""
+	}
+	start := scanner.SkipTrivia(sourceText, rawPos) + headTrim
+	end := rawEnd - tailTrim
+	if start < 0 || start >= end || end > len(sourceText) {
+		return ""
+	}
+	raw := sourceText[start:end]
+	if strings.IndexByte(raw, '\r') >= 0 {
+		raw = normalizeTemplateLineEndings(raw)
+	}
+	return raw
+}
+
+// normalizeTemplateLineEndings implements ECMA-262 template TRV line-ending
+// normalization (`\r\n` and `\r` → `\n`).
+func normalizeTemplateLineEndings(s string) string {
+	var sb strings.Builder
+	sb.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\r' {
+			sb.WriteByte('\n')
+			if i+1 < len(s) && s[i+1] == '\n' {
+				i++
+			}
+		} else {
+			sb.WriteByte(s[i])
+		}
+	}
+	return sb.String()
 }
 
 // extractTemplateSubstitutionPlaceholder mirrors the inline substitution
@@ -726,7 +2105,11 @@ func tsgoKindToESTreeExpressionTypeName(k ast.Kind) string {
 func jsTruthy_(v jsValue) bool {
 	switch v.Kind {
 	case jvString:
-		return v.Str != ""
+		return v.Str != "" || v.Truncated
+	case jvExprString:
+		// Call / Member / JSX synthesized strings always include non-empty
+		// syntactic punctuation (`()`, `.`, `<>`), so they are always truthy.
+		return true
 	case jvNumber:
 		return v.Num != 0 && !math.IsNaN(v.Num)
 	case jvBigInt:
@@ -735,30 +2118,48 @@ func jsTruthy_(v jsValue) bool {
 		return v.Bool
 	case jvNull, jvUndef:
 		return false
-	case jvFunction, jvTruthy:
+	case jvFunction, jvTruthy, jvArray, jvObject:
 		return true
 	}
 	// Unknown — default to truthy ("the developer wrote SOMETHING").
 	return true
 }
 
-// jsToString approximates JS's String() coercion for the few kinds we produce.
-// Used by the `+` operator's string-concat path.
+// jsToString approximates JS's String() coercion for the kinds we produce.
 func jsToString(v jsValue) string {
+	s, _ := jsToStringCheckedDepth(v, 0, false)
+	return s
+}
+
+func jsToStringCheckedDepth(v jsValue, depth int, constantOnly bool) (string, bool) {
+	if depth > maxStaticEvalDepth {
+		return "", true
+	}
+	switch v.Kind {
+	case jvString:
+		return v.Str, v.Truncated
+	case jvExprString:
+		return materializeExprStringDepth(v.Node, depth, constantOnly)
+	case jvArray:
+		return materializeArrayStringDepth(v.Node, v.Bool, depth, constantOnly)
+	case jvObject:
+		if constantOnly {
+			// An object literal may define custom `valueOf` / `toString` /
+			// `[Symbol.toPrimitive]`; treat ToPrimitive as indeterminate in
+			// constantOnly mode.
+			return "", true
+		}
+		return "[object Object]", false
+	}
+	return jsScalarToString(v), false
+}
+
+func jsScalarToString(v jsValue) string {
 	switch v.Kind {
 	case jvString:
 		return v.Str
 	case jvNumber:
-		if math.IsNaN(v.Num) {
-			return "NaN"
-		}
-		if math.IsInf(v.Num, 1) {
-			return "Infinity"
-		}
-		if math.IsInf(v.Num, -1) {
-			return "-Infinity"
-		}
-		return strconv.FormatFloat(v.Num, 'f', -1, 64)
+		return ecmascript.NumberToString(v.Num)
 	case jvBigInt:
 		if v.Big == nil {
 			return "0"
@@ -773,6 +2174,18 @@ func jsToString(v jsValue) string {
 		return "null"
 	case jvUndef:
 		return "undefined"
+	case jvFunction:
+		if v.Str != "" {
+			return "function " + v.Str + "() { [native code] }"
+		}
+		return "function () {}"
+	case jvObject:
+		return "[object Object]"
+	case jvTruthy:
+		if v.Str != "" {
+			return v.Str
+		}
+		return "[object Object]"
 	}
 	return ""
 }
@@ -781,7 +2194,7 @@ func jsToString(v jsValue) string {
 // to be the empty string. Used for the `altValue === ”` branch of the
 // alt-text validity check.
 func jsValueIsExactlyEmptyString(v jsValue) bool {
-	return v.Kind == jvString && v.Str == ""
+	return v.Kind == jvString && v.Str == "" && !v.Truncated
 }
 
 // literalPropValue mirrors jsx-ast-utils' `getLiteralPropValue` engine —
@@ -818,9 +2231,9 @@ func literalPropValue(node *ast.Node) jsValue {
 		return jsxAstUtilsLiteralCoerce(node.AsStringLiteral().Text)
 	case ast.KindNoSubstitutionTemplateLiteral:
 		// See the staticEval comment for the same case: jsx-ast-utils treats
-		// `` `text` `` as a TemplateLiteral and does NOT apply the
-		// "true"/"false" → boolean coercion that the Literal extractor uses.
-		return jsValue{Kind: jvString, Str: node.AsNoSubstitutionTemplateLiteral().Text}
+		// `` `text` `` as a TemplateLiteral (`quasi.value.raw`) and does NOT
+		// apply the "true"/"false" → boolean coercion that Literal uses.
+		return jsValue{Kind: jvString, Str: rawTemplateLiteralText(node)}
 	case ast.KindTrueKeyword:
 		return jsValue{Kind: jvBool, Bool: true}
 	case ast.KindFalseKeyword:
@@ -831,12 +2244,7 @@ func literalPropValue(node *ast.Node) jsValue {
 		// being valid.
 		return jsValue{Kind: jvString, Str: "null"}
 	case ast.KindNumericLiteral:
-		text := utils.NormalizeNumericLiteral(node.AsNumericLiteral().Text)
-		f, err := strconv.ParseFloat(text, 64)
-		if err != nil {
-			f = math.NaN()
-		}
-		return jsValue{Kind: jvNumber, Num: f}
+		return parseNumericLiteral(node)
 	case ast.KindBigIntLiteral:
 		text := utils.NormalizeBigIntLiteral(node.AsBigIntLiteral().Text)
 		bi := new(big.Int)
@@ -868,7 +2276,9 @@ func literalPropValue(node *ast.Node) jsValue {
 		}
 		switch tt.Template.Kind {
 		case ast.KindNoSubstitutionTemplateLiteral:
-			return jsxAstUtilsLiteralCoerce(tt.Template.AsNoSubstitutionTemplateLiteral().Text)
+			// Upstream LITERAL_TYPES.TaggedTemplateExpression delegates to
+			// TemplateLiteral verbatim (`quasi.value.raw`, no boolean coercion).
+			return jsValue{Kind: jvString, Str: rawTemplateLiteralText(tt.Template)}
 		case ast.KindTemplateExpression:
 			return staticEvalTemplate(tt.Template.AsTemplateExpression())
 		}
@@ -885,45 +2295,34 @@ func literalPropValue(node *ast.Node) jsValue {
 		if bin == nil || bin.OperatorToken == nil {
 			return jsNull
 		}
-		switch bin.OperatorToken.Kind {
-		case ast.KindEqualsToken,
-			ast.KindPlusEqualsToken,
-			ast.KindMinusEqualsToken,
-			ast.KindAsteriskEqualsToken,
-			ast.KindSlashEqualsToken,
-			ast.KindPercentEqualsToken,
-			ast.KindAsteriskAsteriskEqualsToken,
-			ast.KindAmpersandAmpersandEqualsToken,
-			ast.KindBarBarEqualsToken,
-			ast.KindQuestionQuestionEqualsToken,
-			ast.KindAmpersandEqualsToken,
-			ast.KindBarEqualsToken,
-			ast.KindCaretEqualsToken,
-			ast.KindLessThanLessThanEqualsToken,
-			ast.KindGreaterThanGreaterThanEqualsToken,
-			ast.KindGreaterThanGreaterThanGreaterThanEqualsToken:
+		if opText, ok := assignmentOperatorText(bin.OperatorToken.Kind); ok {
 			// Format `${getValue(left)} ${operator} ${getValue(right)}`
 			// using staticEval on each side (mirrors jsx-ast-utils'
 			// `require('.').default` which is the TYPES extract, NOT the
 			// literal path). Identifier sides stringify to their name;
 			// literals stringify to their values.
-			leftStr := jsToString(staticEval(bin.Left))
-			rightStr := jsToString(staticEval(bin.Right))
-			return jsValue{Kind: jvString, Str: leftStr + " " + assignmentOperatorText(bin.OperatorToken.Kind) + " " + rightStr}
+			var w exprStringWriter
+			w.writeEval(bin.Left, 1)
+			w.writeByte(' ')
+			w.writeString(opText)
+			w.writeByte(' ')
+			w.writeEval(bin.Right, 1)
+			return jsValue{Kind: jvString, Str: w.sb.String(), Truncated: w.truncated}
 		}
 		return jsNull
 	case ast.KindPrefixUnaryExpression:
 		// LITERAL_TYPES.UnaryExpression: same as TYPES but undefined → null.
-		v := staticEvalUnary(node.AsPrefixUnaryExpression())
+		v := staticEvalUnary(node.AsPrefixUnaryExpression(), 1, false)
 		if v.Kind == jvUndef {
 			return jsNull
 		}
 		return v
 	case ast.KindArrayLiteralExpression:
-		// LITERAL_TYPES.ArrayExpression filters out null entries. We don't
-		// model the actual contents — for our purposes (just truthy?) any
-		// array (empty or not) is truthy in JS, so jsTruthy is enough.
-		return jsTruthy
+		// LITERAL_TYPES.ArrayExpression filters top-level null entries via
+		// `.filter(val => val !== null)`. Store lazily as jvArray with
+		// Bool: true (filterNull) so non-inspecting callers stay O(1) while
+		// number/string coercions apply exact Array.prototype.join semantics.
+		return jsValue{Kind: jvArray, Node: node, Bool: true}
 	case ast.KindDeleteExpression:
 		// LITERAL_TYPES inherits TYPES.UnaryExpression which for `delete x`
 		// returns boolean true (the runtime value of the operator on a
@@ -938,44 +2337,45 @@ func literalPropValue(node *ast.Node) jsValue {
 }
 
 // assignmentOperatorText returns the textual form of an assignment-operator
-// kind. Used by literalPropValue's AssignmentExpression branch to mirror
-// jsx-ast-utils' `${left} ${operator} ${right}` synthesis.
-func assignmentOperatorText(k ast.Kind) string {
+// kind and true when `k` is an assignment operator. Shared by staticEvalBinary
+// and literalPropValue to mirror jsx-ast-utils' `${left} ${operator} ${right}`
+// AssignmentExpression synthesis.
+func assignmentOperatorText(k ast.Kind) (string, bool) {
 	switch k {
 	case ast.KindEqualsToken:
-		return "="
+		return "=", true
 	case ast.KindPlusEqualsToken:
-		return "+="
+		return "+=", true
 	case ast.KindMinusEqualsToken:
-		return "-="
+		return "-=", true
 	case ast.KindAsteriskEqualsToken:
-		return "*="
+		return "*=", true
 	case ast.KindSlashEqualsToken:
-		return "/="
+		return "/=", true
 	case ast.KindPercentEqualsToken:
-		return "%="
+		return "%=", true
 	case ast.KindAsteriskAsteriskEqualsToken:
-		return "**="
+		return "**=", true
 	case ast.KindAmpersandAmpersandEqualsToken:
-		return "&&="
+		return "&&=", true
 	case ast.KindBarBarEqualsToken:
-		return "||="
+		return "||=", true
 	case ast.KindQuestionQuestionEqualsToken:
-		return "??="
+		return "??=", true
 	case ast.KindAmpersandEqualsToken:
-		return "&="
+		return "&=", true
 	case ast.KindBarEqualsToken:
-		return "|="
+		return "|=", true
 	case ast.KindCaretEqualsToken:
-		return "^="
+		return "^=", true
 	case ast.KindLessThanLessThanEqualsToken:
-		return "<<="
+		return "<<=", true
 	case ast.KindGreaterThanGreaterThanEqualsToken:
-		return ">>="
+		return ">>=", true
 	case ast.KindGreaterThanGreaterThanGreaterThanEqualsToken:
-		return ">>>="
+		return ">>>=", true
 	}
-	return "="
+	return "", false
 }
 
 // jsxAstUtilsLiteralCoerce mirrors jsx-ast-utils' string-literal extractor,

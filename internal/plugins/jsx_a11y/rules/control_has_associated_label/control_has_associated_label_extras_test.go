@@ -1,6 +1,7 @@
 package control_has_associated_label
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/web-infra-dev/rslint/internal/plugins/jsx_a11y/rules/fixtures"
@@ -343,6 +344,8 @@ func TestControlHasAssociatedLabelExtras(t *testing.T) {
 			// depth=0: only root inspected. Root has labelling prop → valid.
 			{Code: `<button aria-label="Save" />`, Tsx: true,
 				Options: map[string]interface{}{"depth": float64(0)}},
+			// Truncated >4KB leading whitespace followed by visible label text stays valid.
+			{Code: `<button aria-label={"` + strings.Repeat(" ", 4096) + `" + "Save"} />`, Tsx: true},
 			// depth=0: root has no labelling prop, no children fall within
 			// budget → invalid (tested in the invalid array below).
 			// depth=25 (max): deep enough for 25-level nested text.
@@ -558,6 +561,14 @@ func TestControlHasAssociatedLabelExtras(t *testing.T) {
 				Errors: []rule_tester.InvalidTestCaseError{expectedError}},
 			// aria-label={undefined} → falsy.
 			{Code: `<button aria-label={undefined} />`, Tsx: true,
+				Errors: []rule_tester.InvalidTestCaseError{expectedError}},
+			// Entity-encoded NBSP in aria-label or JsxText trims to empty → invalid.
+			{Code: `<button aria-label="&nbsp;" />`, Tsx: true,
+				Errors: []rule_tester.InvalidTestCaseError{expectedError}},
+			{Code: `<button>&nbsp;</button>`, Tsx: true,
+				Errors: []rule_tester.InvalidTestCaseError{expectedError}},
+			// JSXSpreadChild (`{...children}`) does not match JSXExpressionContainer.
+			{Code: `<button>{...children}</button>`, Tsx: true,
 				Errors: []rule_tester.InvalidTestCaseError{expectedError}},
 
 			// ============================================================
@@ -889,6 +900,17 @@ func TestControlHasAssociatedLabelExtras(t *testing.T) {
 					`>` + "\n" +
 					`</button>`,
 				Tsx: true,
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "controlHasAssociatedLabel",
+					Message:   "A control must be associated with a text label.",
+					Line:      1,
+					Column:    1,
+				}},
+			},
+			// >4KB whitespace-only concatenation still reports missing label.
+			{
+				Code: `<button aria-label={"` + strings.Repeat(" ", 4096) + `" + "` + strings.Repeat(" ", 1000) + `"} />`,
+				Tsx:  true,
 				Errors: []rule_tester.InvalidTestCaseError{{
 					MessageId: "controlHasAssociatedLabel",
 					Message:   "A control must be associated with a text label.",

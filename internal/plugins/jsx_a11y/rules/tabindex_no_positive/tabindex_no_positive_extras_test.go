@@ -3,6 +3,7 @@
 package tabindex_no_positive
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/web-infra-dev/rslint/internal/plugins/jsx_a11y/rules/fixtures"
@@ -335,6 +336,28 @@ func TestTabindexNoPositiveExtras(t *testing.T) {
 		{Code: `<div tabIndex={!1} />`, Tsx: true},
 		// `~0` = -1 → skip; `~-1` = 0 → skip.
 		{Code: `<div tabIndex={~0} />`, Tsx: true},
+		// Non-JS numeric strings rejected by ecmascript.StringToNumber (`1_0`, `+0x1p2`, `inf`).
+		{Code: `<div tabIndex="1_0" />`, Tsx: true},
+		{Code: `<div tabIndex="+0x1p2" />`, Tsx: true},
+		{Code: `<div tabIndex="inf" />`, Tsx: true},
+		// Underflow `1e-1000` → 0 → skip.
+		{Code: `<div tabIndex="1e-1000" />`, Tsx: true},
+		// Template with leading trivia evaluating to 0 → skip.
+		{Code: "<div tabIndex={ `0` } />", Tsx: true},
+		// `[undefined, 5]` retains undefined → `",5"` → NaN → skip.
+		{Code: `<div tabIndex={[undefined, 5]} />`, Tsx: true},
+		// Tagged template `tag`true`` evaluates to string "true" (NaN), not bool true.
+		{Code: "<div tabIndex={tag`true`} />", Tsx: true},
+		// Tagged templates read raw quasi text (`\t1\t` stays raw, NaN → skip).
+		{Code: "<div tabIndex={tag`\\t1\\t`} />", Tsx: true},
+		{Code: "<div tabIndex={tag`\\t1${\"\"}`} />", Tsx: true},
+		{Code: "<div tabIndex={[tag`\\t1\\t`]} />", Tsx: true},
+		// Binary subtraction with numeric coercion yields 1 (`[1, 5]` → NaN, NOT filtered as null).
+		{Code: `<div tabIndex={["2" - 1, 5]} />`, Tsx: true},
+		// BigInt integer division `1n / 2n` yields `0n` (`[0n]` → `"0"` → 0, valid).
+		{Code: `<div tabIndex={[1n / 2n]} />`, Tsx: true},
+		// `~undefined` = -1 → skip.
+		{Code: `<div tabIndex={~undefined} />`, Tsx: true},
 		{Code: `<div tabIndex={~-1} />`, Tsx: true},
 
 		// ============================================================
@@ -404,6 +427,10 @@ func TestTabindexNoPositiveExtras(t *testing.T) {
 		// ============================================================
 		{Code: `<div /* before */ tabIndex={-1} /* after */ />`, Tsx: true},
 		{Code: `<div tabIndex={/* note */ -1} />`, Tsx: true},
+		// Single-element >4KB string literal array with invalid trailing character → NaN → valid.
+		{Code: `<div tabIndex={["` + strings.Repeat("0", 4096) + `x"]} />`, Tsx: true},
+		// Synthesized >4KB concatenation inside conditional remains capped → valid.
+		{Code: `<div tabIndex={[true ? ("1" + "` + strings.Repeat(" ", 4096) + `") : "0"]} />`, Tsx: true},
 	}, []rule_tester.InvalidTestCase{
 		// ============================================================
 		// The prop name is matched by uppercasing it
@@ -461,6 +488,8 @@ func TestTabindexNoPositiveExtras(t *testing.T) {
 		{Code: `<div tabIndex={1_000} />`, Tsx: true, Errors: []rule_tester.InvalidTestCaseError{expectedError}},
 		// `1e1000` overflows to +Infinity; Infinity > 0 → report.
 		{Code: `<div tabIndex={1e1000} />`, Tsx: true, Errors: []rule_tester.InvalidTestCaseError{expectedError}},
+		// `+("map" in [])` → `+(true)` = 1 → positive → report.
+		{Code: `<div tabIndex={+("map" in [])} />`, Tsx: true, Errors: []rule_tester.InvalidTestCaseError{expectedError}},
 		// Parenthesized numeric — parens stripped.
 		{Code: `<div tabIndex={(5)} />`, Tsx: true, Errors: []rule_tester.InvalidTestCaseError{expectedError}},
 		{Code: `<div tabIndex={((5))} />`, Tsx: true, Errors: []rule_tester.InvalidTestCaseError{expectedError}},
@@ -771,5 +800,20 @@ func TestTabindexNoPositiveExtras(t *testing.T) {
 		// Generic JSX — TS-generic tag still matches name
 		// ============================================================
 		{Code: `<Map<string, number> tabIndex={5} />`, Tsx: true, Errors: []rule_tester.InvalidTestCaseError{expectedError}},
+		// Leading trivia before backtick or closing `}` in template literals.
+		{Code: "<div tabIndex={ `1` } />", Tsx: true, Errors: []rule_tester.InvalidTestCaseError{expectedError}},
+		{Code: "<div tabIndex={`1${ \"\" }`} />", Tsx: true, Errors: []rule_tester.InvalidTestCaseError{expectedError}},
+		// Top-level `null` filtered by LITERAL_TYPES.ArrayExpression (`[null, 5]` → `[5]`).
+		{Code: `<div tabIndex={[null, 5]} />`, Tsx: true, Errors: []rule_tester.InvalidTestCaseError{expectedError}},
+		// Overflow and >64-bit hex strings accepted by ecmascript.StringToNumber.
+		{Code: `<div tabIndex="1e1000" />`, Tsx: true, Errors: []rule_tester.InvalidTestCaseError{expectedError}},
+		{Code: `<div tabIndex="0x10000000000000000" />`, Tsx: true, Errors: []rule_tester.InvalidTestCaseError{expectedError}},
+		// Single-element >4KB string literal array preserves full existing string (`1` > 0 → report).
+		{Code: `<div tabIndex={["` + strings.Repeat("0", 4096) + `1"]} />`, Tsx: true, Errors: []rule_tester.InvalidTestCaseError{expectedError}},
+		// Conditional / logical >4KB string literal array preserves full existing string (`1` > 0 → report).
+		{Code: `<div tabIndex={[true ? "1` + strings.Repeat(" ", 4096) + `" : "0"]} />`, Tsx: true, Errors: []rule_tester.InvalidTestCaseError{expectedError}},
+		{Code: `<div tabIndex={[true && "1` + strings.Repeat(" ", 4096) + `"]} />`, Tsx: true, Errors: []rule_tester.InvalidTestCaseError{expectedError}},
+		{Code: `<div tabIndex={[null, true ? "1` + strings.Repeat(" ", 4096) + `" : "0"]} />`, Tsx: true, Errors: []rule_tester.InvalidTestCaseError{expectedError}},
+		{Code: `<div tabIndex={[[true ? "1` + strings.Repeat(" ", 4096) + `" : "0"]]} />`, Tsx: true, Errors: []rule_tester.InvalidTestCaseError{expectedError}},
 	})
 }

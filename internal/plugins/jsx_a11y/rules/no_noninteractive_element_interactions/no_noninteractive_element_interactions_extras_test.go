@@ -137,6 +137,10 @@ func TestNoNoninteractiveElementInteractionsExtras(t *testing.T) {
 			// ---- contentEditable on a div with non-interactive role —
 			//      same bail. ----
 			{Code: `<div role="article" contentEditable="true" onClick={fn} />`, Tsx: true},
+			// ---- contentEditable in a LITERAL spread with double-quoted
+			//      `"true"` — upstream `getProp` converts `Literal` properties
+			//      via `propertyToJSXAttribute` preserving `value.raw === '"true"'`. ----
+			{Code: `<article {...{contentEditable: "true"}} onClick={fn} />`, Tsx: true},
 
 			// ============================================================
 			// Dimension 1 — aria-hidden VALUE shapes that resolve to JS
@@ -512,15 +516,39 @@ func TestNoNoninteractiveElementInteractionsExtras(t *testing.T) {
 			// ---- Entity-encoded: raw text is NOT entity-decoded for the
 			//      `=== '"true"'` compare. ----
 			{Code: `<article contentEditable="&#116;rue" onClick={fn} />`, Tsx: true, Errors: []rule_tester.InvalidTestCaseError{expectedError}},
+			// ---- Single-quoted contentEditable='true' — raw is `'true'`,
+			//      not `"true"`, so IsContentEditable returns false. ----
+			{Code: `<article contentEditable='true' onClick={fn} />`, Tsx: true, Errors: []rule_tester.InvalidTestCaseError{expectedError}},
+			{Code: `<article {...{contentEditable: 'true'}} onClick={fn} />`, Tsx: true, Errors: []rule_tester.InvalidTestCaseError{expectedError}},
 			// ---- contentEditable="false" — explicit non-true. ----
 			{Code: `<article contentEditable="false" onClick={fn} />`, Tsx: true, Errors: []rule_tester.InvalidTestCaseError{expectedError}},
-			// ---- contentEditable in a LITERAL spread — upstream's
-			//      `prop?.value?.raw` looks up the literal JsxAttribute
-			//      shape; a PropertyAssignment inside a spread doesn't
-			//      synthesize a `.value.raw`, so IsContentEditable returns
-			//      false. ----
+			// ---- Earlier literal-object spread shadows later contentEditable="true"
+			//      under upstream `getProp` first-match semantics. ----
 			{
-				Code:   `<article {...{contentEditable: "true"}} onClick={fn} />`,
+				Code:   `<article {...{contentEditable: "false"}} contentEditable="true" onClick={fn} />`,
+				Tsx:    true,
+				Errors: []rule_tester.InvalidTestCaseError{expectedError},
+			},
+			{
+				Code:   `<article {...{contentEditable: true}} onClick={fn} />`,
+				Tsx:    true,
+				Errors: []rule_tester.InvalidTestCaseError{expectedError},
+			},
+			// ---- Method / getter / setter properties inside literal object
+			//      spreads match upstream `getProp` (ESTree Property with
+			//      FunctionExpression value). ----
+			{
+				Code:   `<article {...{onClick() {}}} />`,
+				Tsx:    true,
+				Errors: []rule_tester.InvalidTestCaseError{expectedError},
+			},
+			{
+				Code:   `<article {...{get onClick() { return fn; }}} />`,
+				Tsx:    true,
+				Errors: []rule_tester.InvalidTestCaseError{expectedError},
+			},
+			{
+				Code:   `<article {...{set onClick(v) {}}} />`,
 				Tsx:    true,
 				Errors: []rule_tester.InvalidTestCaseError{expectedError},
 			},

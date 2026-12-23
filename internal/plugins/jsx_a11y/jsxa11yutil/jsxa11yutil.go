@@ -8,7 +8,6 @@
 package jsxa11yutil
 
 import (
-
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	jsxtx "github.com/microsoft/TypeScript/tsc/shim/transformers/jsxtransforms"
 	"github.com/web-infra-dev/rslint/internal/plugins/react/reactutil"
@@ -41,6 +40,83 @@ func directAttributeStringValue(attr *ast.Node) (string, bool) {
 		return "", false
 	}
 	return jsxtx.DecodeEntities(init.AsStringLiteral().Text), true
+}
+
+// evalAttributePropValue evaluates a JSX attribute's value using upstream
+// jsx-ast-utils' `getPropValue` (TYPES) pipeline, applying HTML entity decoding
+// on direct `attr="…"` string literals in one shared place so extractors
+// cannot drift.
+func evalAttributePropValue(attr *ast.Node) jsValue {
+	if attr == nil {
+		return jsUndef
+	}
+	if AttributeIsBooleanForm(attr) {
+		return jsValue{Kind: jvBool, Bool: true}
+	}
+	if decoded, ok := directAttributeStringValue(attr); ok {
+		return jsxAstUtilsLiteralCoerce(decoded)
+	}
+	inner := attributeInnerExpression(attr)
+	if inner == nil {
+		// Empty `{}` JsxExpression — upstream's "type not in TYPES" → null.
+		return jsNull
+	}
+	return staticEval(inner)
+}
+
+// evalAttributePropValueConstant evaluates a JSX attribute's value in constant-
+// only mode (runtime-dependent expressions yield jsUnknown instead of
+// synthesized strings).
+func evalAttributePropValueConstant(attr *ast.Node) jsValue {
+	if attr == nil {
+		return jsUndef
+	}
+	if AttributeIsBooleanForm(attr) {
+		return jsValue{Kind: jvBool, Bool: true}
+	}
+	if decoded, ok := directAttributeStringValue(attr); ok {
+		return jsxAstUtilsLiteralCoerce(decoded)
+	}
+	inner := attributeInnerExpression(attr)
+	if inner == nil {
+		return jsNull
+	}
+	return staticEvalConstant(inner)
+}
+
+// PropIsStaticallyDisabled reports whether the JSX attribute's value is a
+// statically constant boolean `false` (including case-insensitive `"false"`
+// string literals and constant expressions like `1 > 2` or `!("x")`) or the
+// exact constant string `"false"` (e.g. a no-substitution template literal).
+// Unlike [PropStaticBoolValue] / [PropStaticStringValue], runtime-dependent
+// expressions (identifiers, member accesses, calls, JSX, etc.) evaluate to
+// unknown rather than synthesized strings so dynamic comparisons like
+// `items.length > 0` or `row.id === selected.id` never falsely return `false`.
+func PropIsStaticallyDisabled(attr *ast.Node) bool {
+	v := evalAttributePropValueConstant(attr)
+	return (v.Kind == jvBool && !v.Bool) || (v.Kind == jvString && !v.Truncated && v.Str == "false")
+}
+
+// evalAttributeLiteralValue evaluates a JSX attribute's value using upstream
+// jsx-ast-utils' `getLiteralPropValue` (LITERAL_TYPES) pipeline, applying HTML
+// entity decoding on direct `attr="…"` string literals in one shared place so
+// extractors cannot drift.
+func evalAttributeLiteralValue(attr *ast.Node) jsValue {
+	if attr == nil {
+		return jsUndef
+	}
+	if AttributeIsBooleanForm(attr) {
+		return jsValue{Kind: jvBool, Bool: true}
+	}
+	if decoded, ok := directAttributeStringValue(attr); ok {
+		return jsxAstUtilsLiteralCoerce(decoded)
+	}
+	inner := attributeInnerExpression(attr)
+	if inner == nil {
+		// Empty `{}` JsxExpression — upstream's "type not in LITERAL_TYPES" → null.
+		return jsNull
+	}
+	return literalPropValue(inner)
 }
 
 // skipTransparent is the wrapper mask used by `staticEval` (the
@@ -170,6 +246,12 @@ func FindAttributeByName(attrs []*ast.Node, name string) *ast.Node {
 					keyNode = prop.AsPropertyAssignment().Name()
 				case ast.KindShorthandPropertyAssignment:
 					keyNode = prop.AsShorthandPropertyAssignment().Name()
+				case ast.KindMethodDeclaration:
+					keyNode = prop.AsMethodDeclaration().Name()
+				case ast.KindGetAccessor:
+					keyNode = prop.AsGetAccessorDeclaration().Name()
+				case ast.KindSetAccessor:
+					keyNode = prop.AsSetAccessorDeclaration().Name()
 				default:
 					continue
 				}
@@ -262,6 +344,12 @@ func AttributeInitializer(attr *ast.Node) *ast.Node {
 		return attr.AsPropertyAssignment().Initializer
 	case ast.KindShorthandPropertyAssignment:
 		return attr.AsShorthandPropertyAssignment().Name()
+	case ast.KindMethodDeclaration, ast.KindGetAccessor, ast.KindSetAccessor:
+		// In ESTree, object literal methods, getters, and setters are Property
+		// nodes whose `.value` is a FunctionExpression. Returning the node
+		// itself preserves non-nil initializer identity, and staticEval maps
+		// these three kinds to jsFn (while literalPropValue maps them to jsNull).
+		return attr
 	}
 	return nil
 }
@@ -313,7 +401,7 @@ func LiteralStringValue(attr *ast.Node) (string, bool) {
 	case ast.KindStringLiteral:
 		return inner.AsStringLiteral().Text, true
 	case ast.KindNoSubstitutionTemplateLiteral:
-		return inner.AsNoSubstitutionTemplateLiteral().Text, true
+		return rawTemplateLiteralText(inner), true
 	}
 	return "", false
 }
@@ -357,20 +445,22 @@ func attributeInnerExpression(attr *ast.Node) *ast.Node {
 }
 
 // AttributeIsExplicitUndefined reports whether the attribute value is an
-// explicit `undefined` reference — including TS-wrapped variants like
-// `{undefined as any}` and `{(undefined)!}`, and shorthand-spread forms
+// explicit `undefined` reference — including TS type-assertion wrappers like
+// `{undefined as any}` and `{<any>undefined}`, and literal-spread forms
 // `{...{alt: undefined}}` where the initializer isn't wrapped in a
-// JsxExpression. Mirrors jsx-ast-utils' Identifier extractor where the
-// `undefined` reserved name evaluates to the actual `undefined` value,
-// combined with its TSAsExpression unwrap loop. Used by ariaLabelHasValue /
-// alt validity to distinguish `<img alt={undefined} />` from
-// `<img alt={someVar} />`.
+// JsxExpression. TS non-null assertions (`{undefined!}`) are intentionally NOT
+// unwrapped because upstream jsx-ast-utils' `TSNonNullExpression` extractor
+// stringifies them to `"undefined!"`. Mirrors jsx-ast-utils' Identifier
+// extractor combined with its TSAsExpression unwrap loop.
 func AttributeIsExplicitUndefined(attr *ast.Node) bool {
 	inner := attributeInnerExpression(attr)
 	if inner == nil {
 		return false
 	}
-	return utils.IsUndefinedIdentifier(inner)
+	// Strip parentheses and TS type assertions (`as` / `<T>`), matching
+	// jsx-ast-utils' extract while-loop (while keeping TSNonNullExpression
+	// opaque because upstream appends `!` to form `"undefined!"`).
+	return utils.IsUndefinedIdentifier(ast.SkipOuterExpressions(inner, skipTransparent))
 }
 
 // AltAttributeIsValid encodes the alt-text validity rule for a present `alt`
@@ -414,22 +504,10 @@ func AttributeIsExplicitUndefined(attr *ast.Node) bool {
 //     must compute the actual static value via [staticEval].
 //  3. Anything else uses the LHS — truthy after JS coercion.
 func AltAttributeIsValid(attr *ast.Node) bool {
-	if attr == nil {
+	if attr == nil || AttributeIsBooleanForm(attr) {
 		return false
 	}
-	if AttributeIsBooleanForm(attr) {
-		return false
-	}
-	inner := attributeInnerExpression(attr)
-	if inner == nil {
-		// `<img alt={} />` — empty JsxExpression. tsgo synthesizes this only
-		// for malformed input; treat it as "not truthy" → invalid.
-		return false
-	}
-	// Run through staticEval — note this also normalizes string-literal
-	// "true" / "false" to booleans, so `<img alt="false" />` correctly fails
-	// (matches jsx-ast-utils' Literal extractor).
-	v := staticEval(inner)
+	v := evalAttributePropValue(attr)
 	if jsValueIsExactlyEmptyString(v) {
 		return true // matches the `altValue === ''` branch
 	}
@@ -448,13 +526,9 @@ func AltAttributeIsValid(attr *ast.Node) bool {
 // `type={"image" + ""}` (BinaryExpression) and `type={cond ? "image" :
 // "text"}` (ConditionalExpression) get statically resolved when possible.
 func PropStaticStringValue(attr *ast.Node) (string, bool) {
-	inner := attributeInnerExpression(attr)
-	if inner == nil {
-		return "", false
-	}
-	v := staticEval(inner)
-	if v.Kind == jvString {
-		return v.Str, true
+	v := evalAttributePropValue(attr)
+	if isJsString(v) {
+		return jsToString(v), true
 	}
 	return "", false
 }
@@ -477,20 +551,7 @@ func PropStaticStringValue(attr *ast.Node) (string, bool) {
 // distinguishes "exactly the boolean false" from "a different falsy value"
 // — required when the upstream check uses `===` rather than `!`.
 func PropStaticBoolValue(attr *ast.Node) (bool, bool) {
-	if attr == nil {
-		return false, false
-	}
-	if AttributeIsBooleanForm(attr) {
-		// `<div autoFocus />` — extractValue's null-attr-value path returns
-		// JS boolean true. Mirrors upstream `getPropValue(<div autoFocus />)
-		// === true`.
-		return true, true
-	}
-	inner := attributeInnerExpression(attr)
-	if inner == nil {
-		return false, false
-	}
-	v := staticEval(inner)
+	v := evalAttributePropValue(attr)
 	if v.Kind == jvBool {
 		return v.Bool, true
 	}
@@ -527,30 +588,7 @@ func PropStaticBoolValue(attr *ast.Node) (bool, bool) {
 // gates on `typeof === 'string'` (autocomplete-valid, img-redundant-alt) —
 // anything other than a literal-typed string makes the rule return early.
 func LiteralPropStringValue(attr *ast.Node) (string, bool) {
-	if attr == nil {
-		return "", false
-	}
-	if AttributeIsBooleanForm(attr) {
-		return "", false
-	}
-	// Direct attribute form `<attr="…">` — apply HTML entity decoding so
-	// `<X role="&#98;utton" />` is seen as `"button"` (matching upstream's
-	// post-JSX-parser value). jsxAstUtilsLiteralCoerce semantics still apply
-	// downstream when the caller routes through literalPropValue, but for the
-	// direct-string path we short-circuit here because literalPropValue would
-	// only re-read the raw StringLiteral.Text and skip the entity decode.
-	if v, ok := directAttributeStringValue(attr); ok {
-		coerced := jsxAstUtilsLiteralCoerce(v)
-		if coerced.Kind == jvString {
-			return coerced.Str, true
-		}
-		return "", false
-	}
-	inner := attributeInnerExpression(attr)
-	if inner == nil {
-		return "", false
-	}
-	v := literalPropValue(inner)
+	v := evalAttributeLiteralValue(attr)
 	if v.Kind == jvString {
 		return v.Str, true
 	}
@@ -639,24 +677,7 @@ func LiteralPropExtract(attr *ast.Node) (string, LiteralPropExtractState) {
 	if attr == nil {
 		return "", ExtractUnresolvable
 	}
-	if AttributeIsBooleanForm(attr) {
-		// `<x lang />` — upstream's extract null-attribute-value path returns
-		// boolean `true`; classify as ExtractOther so the caller can choose
-		// whether to report (lang) or just treat as truthy (other rules).
-		return "", ExtractOther
-	}
-	// Direct attribute form `<X attr="…">` — entity-decode then route through
-	// jsxAstUtilsLiteralCoerce so case-insensitive "true" / "false" strings
-	// classify as ExtractOther (boolean coercion), not ExtractString.
-	if decoded, ok := directAttributeStringValue(attr); ok {
-		return classifyJsValueForExtract(jsxAstUtilsLiteralCoerce(decoded))
-	}
-	inner := attributeInnerExpression(attr)
-	if inner == nil {
-		// Empty `{}` JsxExpression — upstream's "type not in TYPES" → null.
-		return "", ExtractUnresolvable
-	}
-	return classifyJsValueForExtract(literalPropValue(inner))
+	return classifyJsValueForExtract(evalAttributeLiteralValue(attr))
 }
 
 func classifyJsValueForExtract(v jsValue) (string, LiteralPropExtractState) {
@@ -708,27 +729,18 @@ func classifyJsValueForExtract(v jsValue) (string, LiteralPropExtractState) {
 // Returns (0, false) for:
 //   - nil attr
 //   - empty `{}` JsxExpression
-//   - any literal value that isn't directly numeric, boolean, or a
-//     number-coercible string (Identifier non-undefined, CallExpression,
-//     MemberExpression, Conditional, Logical, Binary, ObjectLiteral,
-//     ArrayLiteral, etc.)
+//   - any literal value that isn't directly numeric, boolean, a
+//     number-coercible string, or a number-coercible array (Identifier
+//     non-undefined, CallExpression, MemberExpression, Conditional, Logical,
+//     Binary, ObjectLiteral, etc.)
 func LiteralPropJSNumber(attr *ast.Node) (float64, bool) {
 	if attr == nil {
-		return 0, false
-	}
-	if AttributeIsBooleanForm(attr) {
-		// Boolean attribute form → extractValue's null-attr-value path
-		// returns JS boolean true → Number(true) = 1.
-		return 1, true
-	}
-	inner := attributeInnerExpression(attr)
-	if inner == nil {
 		return 0, false
 	}
 	// Reuse the tabindex package-internal ToNumber engine — same JS
 	// semantics (trim, hex/oct/bin, empty→0) without the integer-only
 	// filter that step-1 `parseLiteralTabIndex*` would impose.
-	return staticEvalToTabIndex(literalPropValue(inner))
+	return staticEvalToTabIndex(evalAttributeLiteralValue(attr))
 }
 
 // PropValueIsNullish mirrors the upstream `getPropValue(prop) == null` check
@@ -765,22 +777,7 @@ func LiteralPropJSNumber(attr *ast.Node) (float64, bool) {
 //   - any non-nullish static value (string, number, boolean, function,
 //     truthy synthesized strings for member access / calls, etc.).
 func PropValueIsNullish(attr *ast.Node) bool {
-	if attr == nil {
-		return true
-	}
-	if AttributeIsBooleanForm(attr) {
-		return false
-	}
-	inner := attributeInnerExpression(attr)
-	if inner == nil {
-		// Empty `{}` JsxExpression (or expression-container holding only
-		// trivia). jsx-ast-utils routes JSXEmptyExpression through its
-		// "type not in TYPES" fallback → returns null. We mirror that —
-		// `null != null` is false, so the prop contributes nothing to
-		// `hasAnyHref` and the element correctly trips the noHref aspect.
-		return true
-	}
-	v := staticEval(inner)
+	v := evalAttributePropValue(attr)
 	return v.Kind == jvNull || v.Kind == jvUndef || v.Kind == jvUnknown
 }
 
@@ -806,22 +803,7 @@ func PropValueIsNullish(attr *ast.Node) bool {
 // Returns false when `attr` is nil — callers are expected to test for the
 // attribute's existence first; a nil attr has no value to coerce.
 func PropValueIsTruthy(attr *ast.Node) bool {
-	if attr == nil {
-		return false
-	}
-	if AttributeIsBooleanForm(attr) {
-		// `<div accessKey />` — extractValue's null-attr-value path returns
-		// boolean true; `!!true` == true.
-		return true
-	}
-	inner := attributeInnerExpression(attr)
-	if inner == nil {
-		// Empty `{}` JsxExpression. tsgo synthesizes this only for malformed
-		// source; getPropValue would route through "type not in TYPES" → null
-		// → falsy.
-		return false
-	}
-	return jsTruthy_(staticEval(inner))
+	return jsTruthy_(evalAttributePropValue(attr))
 }
 
 // PropValueIsTruthyString mirrors the upstream check
@@ -845,22 +827,8 @@ func PropValueIsTruthy(attr *ast.Node) bool {
 // kinds are modeled as jvString so they classify as string here, matching
 // upstream's synthesized-string output).
 func PropValueIsTruthyString(attr *ast.Node) bool {
-	if attr == nil {
-		return false
-	}
-	if AttributeIsBooleanForm(attr) {
-		// `<iframe title />` — upstream's null-attribute-value path returns
-		// boolean true. typeof "boolean", not "string" → false.
-		return false
-	}
-	inner := attributeInnerExpression(attr)
-	if inner == nil {
-		// Empty JsxExpression `{}` — upstream's "type not in TYPES" → null
-		// → falsy and not a string.
-		return false
-	}
-	v := staticEval(inner)
-	return v.Kind == jvString && v.Str != ""
+	v := evalAttributePropValue(attr)
+	return v.Kind == jvExprString || (v.Kind == jvString && (v.Str != "" || v.Truncated))
 }
 
 // LiteralPropIsExactlyTrue mirrors upstream's `getLiteralPropValue(prop) === true`
@@ -889,27 +857,7 @@ func PropValueIsTruthyString(attr *ast.Node) bool {
 // Returns false when `attr` is nil — callers should test for the attribute's
 // existence first; a nil attr has no literal value to compare.
 func LiteralPropIsExactlyTrue(attr *ast.Node) bool {
-	if attr == nil {
-		return false
-	}
-	if AttributeIsBooleanForm(attr) {
-		// `<X muted />` — extractValue's null-attribute-value path returns
-		// boolean true; true === true → matches.
-		return true
-	}
-	// Direct attribute form `<X muted="true">` — entity-decode before
-	// jsxAstUtilsLiteralCoerce so e.g. `aria-disabled="&#116;rue"` still
-	// coerces to bool true (upstream sees the decoded "true"). The
-	// JsxExpression / spread paths carry JS string literals (no decode).
-	if decoded, ok := directAttributeStringValue(attr); ok {
-		v := jsxAstUtilsLiteralCoerce(decoded)
-		return v.Kind == jvBool && v.Bool
-	}
-	inner := attributeInnerExpression(attr)
-	if inner == nil {
-		return false
-	}
-	v := literalPropValue(inner)
+	v := evalAttributeLiteralValue(attr)
 	return v.Kind == jvBool && v.Bool
 }
 
@@ -929,20 +877,7 @@ func LiteralPropIsExactlyTrue(attr *ast.Node) bool {
 // Used for `<object>` title and `isPresentationRole` role checks where
 // upstream uses `getLiteralPropValue`.
 func LiteralPropTruthy(attr *ast.Node) bool {
-	if attr == nil {
-		return false
-	}
-	if AttributeIsBooleanForm(attr) {
-		// `<… title />` — extractValue's null-attribute-value path returns
-		// `true`, then `!!true` = true.
-		return true
-	}
-	inner := attributeInnerExpression(attr)
-	if inner == nil {
-		return false
-	}
-	v := literalPropValue(inner)
-	return jsTruthy_(v)
+	return jsTruthy_(evalAttributeLiteralValue(attr))
 }
 
 // AriaLabelHasValue mirrors upstream's `ariaLabelHasValue`:
@@ -963,30 +898,16 @@ func AriaLabelHasValue(attr *ast.Node) bool {
 	if attr == nil {
 		return false
 	}
-	if AttributeIsBooleanForm(attr) {
-		// `<img aria-label />` — upstream's extractValue maps the null
-		// initializer to `true`; not undefined, not string of length 0,
-		// therefore "has value".
-		return true
-	}
-	// Direct StringLiteral attribute init — `aria-label=""` or
-	// `aria-label="x"`. Empty string → no value, anything else → has value.
-	if init := AttributeInitializer(attr); init != nil && init.Kind == ast.KindStringLiteral {
-		return init.AsStringLiteral().Text != ""
-	}
-	inner := attributeInnerExpression(attr)
-	if inner == nil {
+	if !AttributeIsBooleanForm(attr) && attributeInnerExpression(attr) == nil {
 		// `<img aria-label={} />` — empty JsxExpression. tsgo synthesizes
-		// this only for malformed source; treat as no-value to match the
-		// stricter interpretation (upstream's getPropValue would also fail
-		// here).
+		// this only for malformed source; treat as no-value.
 		return false
 	}
-	v := staticEval(inner)
+	v := evalAttributePropValue(attr)
 	if jsValueIsExactlyUndefined(v) {
 		return false
 	}
-	if v.Kind == jvString && v.Str == "" {
+	if jsValueIsExactlyEmptyString(v) {
 		return false
 	}
 	// jvUnknown defaults to "has value" because we don't know — same as
@@ -1053,36 +974,19 @@ func polymorphicPropValue(propAttr *ast.Node) (string, bool) {
 	if propAttr == nil {
 		return "", false
 	}
-	if AttributeIsBooleanForm(propAttr) {
-		// `<Foo as />` — upstream's extractValue maps null-attribute-value
-		// to boolean true. polymorphicProp truthy → rawType = true. The
-		// Set.has(true) check downstream fails, so this skips alt-text
-		// entirely. Mirror by returning the string "true".
-		return "true", true
-	}
-	// Direct attribute `<Foo as="button">` — entity-decode + literal coerce.
-	// `<Foo as="&#98;utton">` should resolve to `"button"` so the rawType
-	// matches the HTML element name set downstream.
-	if decoded, ok := directAttributeStringValue(propAttr); ok {
-		v := jsxAstUtilsLiteralCoerce(decoded)
-		if !jsTruthy_(v) {
-			return "", false
-		}
-		if v.Kind == jvString {
-			return v.Str, true
-		}
-		return jsToString(v), true
-	}
-	inner := attributeInnerExpression(propAttr)
-	if inner == nil {
-		return "", false
-	}
-	v := literalPropValue(inner)
+	v := evalAttributeLiteralValue(propAttr)
 	if !jsTruthy_(v) {
 		return "", false
 	}
 	if v.Kind == jvString {
 		return v.Str, true
+	}
+	if v.Kind == jvArray {
+		// Upstream `getElementType` replaces rawType with the JS Array object
+		// (typeof "object", never matching any HTML tag name or components key).
+		// Avoid materializing via jsToString, which would turn `["img"]` into
+		// `"img"` and trigger false positives in rules like alt-text.
+		return "[object Array]", true
 	}
 	return jsToString(v), true
 }
@@ -1220,7 +1124,14 @@ func HasAccessibleChild(node *ast.Node, getElementType func(*ast.Node) string) b
 				return true
 			}
 		case ast.KindJsxExpression:
-			expr := child.AsJsxExpression().Expression
+			jsxExpr := child.AsJsxExpression()
+			if jsxExpr.DotDotDotToken != nil {
+				// JSXSpreadChild (`{...children}`) — upstream's switch only
+				// handles JSXExpressionContainer, so JSXSpreadChild falls
+				// through to `default: return false`.
+				continue
+			}
+			expr := jsxExpr.Expression
 			if expr == nil {
 				// `{}` and `{/* comment */}` — tsgo emits a JsxExpression
 				// with no Expression. ESTree, by contrast, emits a
@@ -1303,21 +1214,10 @@ func IsHiddenFromScreenReader(child *ast.Node, getElementType func(*ast.Node) st
 func IsHiddenFromScreenReaderFromTagAttrs(elementType string, attrs []*ast.Node) bool {
 	tag := ecmascript.StringToUpperCase(elementType)
 	if tag == "INPUT" {
-		typeAttr := FindAttributeByName(attrs, "type")
-		if typeAttr != nil {
-			// Direct attribute string: HTML entities have to be decoded
-			// before the case-insensitive "hidden" compare. `<input type="&#104;idden">`
-			// must match. The JsxExpression / spread path doesn't need decoding
-			// (those carry JS string literals, not JSX attribute text).
-			if decoded, ok := directAttributeStringValue(typeAttr); ok {
-				if ecmascript.EqualsWhenUppercased(decoded, "hidden") {
-					return true
-				}
-			} else if inner := attributeInnerExpression(typeAttr); inner != nil {
-				v := literalPropValue(inner)
-				if v.Kind == jvString && ecmascript.EqualsWhenUppercased(v.Str, "hidden") {
-					return true
-				}
+		if typeAttr := FindAttributeByName(attrs, "type"); typeAttr != nil {
+			v := evalAttributeLiteralValue(typeAttr)
+			if v.Kind == jvString && ecmascript.EqualsWhenUppercased(v.Str, "hidden") {
+				return true
 			}
 		}
 	}
@@ -1349,29 +1249,8 @@ func IsHiddenFromScreenReaderFromTagAttrs(elementType string, attrs []*ast.Node)
 // false. This is upstream's `=== true` (strict) check, not a truthy test.
 func IsAriaHiddenTrue(attrs []*ast.Node) bool {
 	ariaHidden := FindAttributeByName(attrs, "aria-hidden")
-	if ariaHidden == nil {
-		return false
-	}
-	if AttributeIsBooleanForm(ariaHidden) {
-		// Boolean form maps to extractValue's null-attr-value → true; true === true → hidden.
-		return true
-	}
-	// `getPropValue(...) === true` — only the actual boolean true matches.
-	// `<div aria-hidden="true">` works because the Literal extractor maps the
-	// case-insensitive string "true" to boolean true (jsxAstUtilsLiteralCoerce).
-	// For the direct-attribute string form we have to entity-decode before
-	// running the coercion, otherwise `<div aria-hidden="&#116;rue">` slips
-	// through. JsxExpression / spread paths carry JS strings — no decode.
-	if decoded, ok := directAttributeStringValue(ariaHidden); ok {
-		v := jsxAstUtilsLiteralCoerce(decoded)
-		return v.Kind == jvBool && v.Bool
-	}
-	inner := attributeInnerExpression(ariaHidden)
-	if inner == nil {
-		return false
-	}
-	v := staticEval(inner)
-	return v.Kind == jvBool && v.Bool
+	b, ok := PropStaticBoolValue(ariaHidden)
+	return ok && b
 }
 
 func getJsxA11ySettings(settings map[string]interface{}) map[string]interface{} {

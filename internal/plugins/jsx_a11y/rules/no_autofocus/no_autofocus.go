@@ -96,14 +96,12 @@ var NoAutofocusRule = rule.Rule{
 					}
 				}
 				// Intentional extension to upstream's presence-only check: allow
-				// values resolved to boolean false or the string "false" by our
-				// jsx-ast-utils-compatible evaluator. Other falsy values such as
-				// null, undefined, 0 and "" still report; this is not a truthiness
-				// check. Upstream v6.10.2 does not call getPropValue here.
-				if boolVal, ok := jsxa11yutil.PropStaticBoolValue(attr); ok && !boolVal {
-					return
-				}
-				if strVal, ok := jsxa11yutil.PropStaticStringValue(attr); ok && strVal == "false" {
+				// statically constant values resolved to boolean false or the
+				// string "false". Runtime-dependent comparisons (e.g.
+				// `items.length > 0`, `row.id === selected.id`) stay indeterminate
+				// and still report, as do other falsy values (null, undefined, 0,
+				// ""). Upstream v6.10.2 does not inspect attribute values here.
+				if jsxa11yutil.PropIsStaticallyDisabled(attr) {
 					return
 				}
 				ctx.ReportNode(attr, rule.RuleMessage{

@@ -145,6 +145,10 @@ func TestNoAccessKeyExtras(t *testing.T) {
 		// (per reactutil.GetJsxPropName), which is not equal-fold to
 		// "accesskey". The rule does not match.
 		{Code: `<div xml:accesskey="h" />`, Tsx: true},
+		// Upstream jsx-ast-utils@3.3.5 BinaryExpression.js has no `**` case (returns undefined).
+		{Code: `<div accessKey={size ** 0} />`, Tsx: true},
+		// `"foo"` is not on Array.prototype / Object.prototype → false → valid.
+		{Code: `<div accessKey={"foo" in []} />`, Tsx: true},
 	}, []rule_tester.InvalidTestCase{
 		// ---- Exact position on a self-closing element ----
 		// Two-row position assertion (Line/Column/EndLine/EndColumn) — we

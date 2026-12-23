@@ -1,5 +1,4 @@
-// cspell:ignore foobar
-
+//nolint:misspell // cspell:ignore foobar alse
 package aria_proptypes
 
 import (
@@ -152,14 +151,9 @@ func TestAriaProptypesExtras(t *testing.T) {
 			// inspects runtime values.
 			{Code: `<div aria-hidden={someExpression} />`, Tsx: true},
 
-			// CallExpression / NewExpression / TaggedTemplateExpression —
-			// LITERAL_TYPES noop except TaggedTemplate which extracts the
-			// inner quasi. Verify our wiring matches.
+			// CallExpression / NewExpression — LITERAL_TYPES noop → null → step-3 skip.
 			{Code: `<div aria-hidden={fn()} />`, Tsx: true},
 			{Code: `<div aria-hidden={new C()} />`, Tsx: true},
-			// TaggedTemplate with NoSubstitutionTemplate text "true" —
-			// literalPropValue routes to jsxAstUtilsLiteralCoerce → bool true → VALID for boolean.
-			{Code: "<div aria-hidden={tag`true`} />", Tsx: true},
 
 			// ConditionalExpression — LITERAL_TYPES noop → null → step-3
 			// skip regardless of branch values.
@@ -210,13 +204,17 @@ func TestAriaProptypesExtras(t *testing.T) {
 				Tsx:  true,
 			},
 
-			// Tagged template — `tag\`true\`` routes through
-			// literalPropValue's TaggedTemplateExpression arm, which
-			// extracts the inner quasi via jsxAstUtilsLiteralCoerce, so a
-			// "true"/"false" template coerces to boolean. For aria-hidden
-			// (boolean), `tag\`true\`` should pass.
-			{Code: "<div aria-hidden={tag`true`} />", Tsx: true},
-			{Code: "<div aria-hidden={tag`false`} />", Tsx: true},
+			// Entity-encoded direct JSX attributes — decoded before literal
+			// coercion / numeric parsing, matching upstream JSX parsers.
+			{Code: `<div aria-hidden="&#116;rue" />`, Tsx: true},
+			{Code: `<div aria-hidden="&#102;alse" />`, Tsx: true},
+			{Code: `<div aria-valuemax="&#53;" />`, Tsx: true},
+			// Unary ToNumber coercion on non-number operands and ECMAScript
+			// StringToNumber edge cases (`1e1000` → Infinity, `1e-1000` → 0).
+			{Code: `<div aria-valuemax={+"1.5"} />`, Tsx: true},
+			{Code: `<div aria-valuemax={+true} />`, Tsx: true},
+			{Code: `<div aria-valuemax="1e1000" />`, Tsx: true},
+			{Code: `<div aria-valuemax="1e-1000" />`, Tsx: true},
 
 			// Numeric literal forms — hex / oct / bin / exponent. JS Number()
 			// recognizes all; integer / number validity passes.
@@ -234,9 +232,10 @@ func TestAriaProptypesExtras(t *testing.T) {
 			{Code: `<div aria-labelledby="!@#$%^&*()" />`, Tsx: true},
 			{Code: `<div aria-controls="a-b c.d" />`, Tsx: true},
 
-			// PrefixUnary on numeric values for integer/number.
+			// PrefixUnary on numeric values (including single-element numeric arrays) for integer/number.
 			{Code: `<div aria-level={-0} />`, Tsx: true},
 			{Code: `<div aria-valuemin={-1.5} />`, Tsx: true},
+			{Code: `<div aria-valuemax={+[5]} />`, Tsx: true},
 		},
 		[]rule_tester.InvalidTestCase{
 			// Case-insensitive lookup — message uses the ORIGINAL (cased)
@@ -447,6 +446,37 @@ func TestAriaProptypesExtras(t *testing.T) {
 			{
 				Code: `<div aria-activedescendant={true} />`, Tsx: true,
 				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "invalidAriaPropType", Message: "The value for aria-activedescendant must be a string that represents a DOM element ID"}},
+			},
+
+			// Tagged no-substitution templates delegate to TemplateLiteral
+			// verbatim (NO "true"/"false" boolean coercion), so they evaluate
+			// to strings and fail boolean ARIA prop checks.
+			{
+				Code: "<div aria-hidden={tag`true`} />", Tsx: true,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "invalidAriaPropType", Message: "The value for aria-hidden must be a boolean."}},
+			},
+			{
+				Code: "<div aria-hidden={tag`false`} />", Tsx: true,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "invalidAriaPropType", Message: "The value for aria-hidden must be a boolean."}},
+			},
+
+			// Unary ToNumber producing NaN and non-JS numeric strings rejected
+			// by ecmascript.StringToNumber (`1_0`, `+0x1p2`, `inf`).
+			{
+				Code: `<div aria-valuemax={+"abc"} />`, Tsx: true,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "invalidAriaPropType", Message: "The value for aria-valuemax must be a number."}},
+			},
+			{
+				Code: `<div aria-valuemax="1_0" />`, Tsx: true,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "invalidAriaPropType", Message: "The value for aria-valuemax must be a number."}},
+			},
+			{
+				Code: `<div aria-valuemax="+0x1p2" />`, Tsx: true,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "invalidAriaPropType", Message: "The value for aria-valuemax must be a number."}},
+			},
+			{
+				Code: `<div aria-valuemax="inf" />`, Tsx: true,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "invalidAriaPropType", Message: "The value for aria-valuemax must be a number."}},
 			},
 		})
 }
