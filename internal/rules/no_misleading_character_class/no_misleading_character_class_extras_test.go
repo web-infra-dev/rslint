@@ -1,14 +1,20 @@
+// cspell:ignore DDEF
 package no_misleading_character_class
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
+	"github.com/web-infra-dev/rslint/internal/testutil"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestNoMisleadingCharacterClassExtras(t *testing.T) {
@@ -22,6 +28,9 @@ RegExp(patterns[0]);`},
 		// Parameter property shadows the global RegExp binding inside the constructor.
 		{Code: `export class C { constructor(private RegExp: any) { new RegExp("[👍]"); } }`},
 		{Code: `export class C { constructor(private globalThis: any) { new globalThis.RegExp("[👍]"); } }`},
+		// JS line-continuation surrogate pair and regex-escaped pair are valid under `u`.
+		{Code: "const p = \"[\\uD83D\\\n\\uDC4D]\"; new RegExp(p, \"u\");"},
+		{Code: `const p = "[\\uD83D\\uDC4D]"; new RegExp(p, "u");`},
 	}, []rule_tester.InvalidTestCase{
 		// Non-instantiated namespace declarations create lexical variables in
 		// @typescript-eslint/scope-manager, so aliases assigned to them are tracked.
@@ -106,6 +115,167 @@ RegExp(patterns[0]);`},
 				}},
 			}},
 		},
+		// Identifier argument reports on the RegExp call argument node (matching ESLint),
+		// not on the variable declaration's string literal.
+		{
+			Code: "const pattern = \"[👍]\";\nnew RegExp(pattern);",
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "surrogatePairWithoutUFlag",
+				Line:      2,
+				Column:    12,
+				EndLine:   2,
+				EndColumn: 19,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: "suggestUnicodeFlag",
+					Output:    "const pattern = \"[👍]\";\nnew RegExp(pattern, \"u\");",
+				}},
+			}},
+		},
+		// WTF-8 lone high surrogate followed by regex-escaped low surrogate in an
+		// identifier binding must still be detected as surrogatePairWithoutUFlag.
+		{
+			Code: `const p = "[\uD83D\\uDC4D]"; new RegExp(p);`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "surrogatePairWithoutUFlag",
+				Line:      1,
+				Column:    41,
+				EndLine:   1,
+				EndColumn: 42,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: "suggestUnicodeFlag",
+					Output:    `const p = "[\uD83D\\uDC4D]"; new RegExp(p, "u");`,
+				}},
+			}},
+		},
+		// Under `u`/`v` mode, raw high surrogate + regex-escaped low surrogate
+		// stay separate, matching ESLint's surrogatePairWithoutUFlag report,
+		// and must not suggest adding a duplicate `u` flag.
+		{
+			Code: `const p = "[\uD83C\\uDDEF\uD83C\\uDDF5]"; new RegExp(p, "u");`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "surrogatePairWithoutUFlag",
+				Line:      1,
+				Column:    54,
+				EndLine:   1,
+				EndColumn: 55,
+			}},
+		},
+		{
+			Code: `const p = "[\uD83C\\uDDEF\uD83C\\uDDF5]"; new RegExp(p, "v");`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "surrogatePairWithoutUFlag",
+				Line:      1,
+				Column:    54,
+				EndLine:   1,
+				EndColumn: 55,
+			}},
+		},
+		// JS line-continuation splitting raw surrogates combines into astral regional
+		// indicators under `u` mode, triggering regionalIndicatorSymbol.
+		{
+			Code: "const p = \"[\\uD83C\\\n\\uDDEF\\uD83C\\\n\\uDDF5]\"; new RegExp(p, \"u\");",
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "regionalIndicatorSymbol",
+				Line:      3,
+				Column:    22,
+				EndLine:   3,
+				EndColumn: 23,
+			}},
+		},
+	})
+}
+
+func TestNoMisleadingCharacterClassCrossFile(t *testing.T) {
+	rootDir := fixtures.GetRootDir()
+	fileA := tspath.ResolvePath(rootDir.Dir, "pattern_def.ts")
+	fileB := tspath.ResolvePath(rootDir.Dir, "pattern_use.ts")
+	padding := strings.Repeat("// padding comment so pattern_def.ts offsets exceed pattern_use.ts\n", 8)
+	fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{
+		fileA: padding + `const CROSS_PATTERN = "[👍]";
+let CROSS_LET_PATTERN = "[👍]";
+CROSS_LET_PATTERN = "safe";`,
+		fileB: `new RegExp(CROSS_PATTERN);
+new RegExp(CROSS_LET_PATTERN);`,
+	})
+	program, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", hostfs.CreateCompilerHost(rootDir.Dir, fs))
+	if err != nil {
+		t.Fatal(err)
+	}
+	typed := lintprogram.NewFromCompiler(program)
+	sourceB := typed.GetSourceFile(fileB).Text()
+
+	var diagnostics []rule.RuleDiagnostic
+	testutil.LintProgram(t, testutil.LintProgramOptions{
+		Program: typed,
+		Files:   []string{fileB},
+		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+			return []rule.ConfiguredRule{{
+				Name:     NoMisleadingCharacterClassRule.Name,
+				Severity: rule.SeverityError,
+				Run: func(ctx rule.RuleContext) rule.RuleListeners {
+					return NoMisleadingCharacterClassRule.Run(ctx, nil)
+				},
+			}}
+		},
+		OnDiagnostic: func(d rule.RuleDiagnostic) {
+			diagnostics = append(diagnostics, d)
+		},
+	})
+
+	if len(diagnostics) != 1 {
+		t.Fatalf("got %d diagnostics, want 1: %+v", len(diagnostics), diagnostics)
+	}
+	d := diagnostics[0]
+	if d.Message.Id != "surrogatePairWithoutUFlag" {
+		t.Fatalf("messageId = %q, want surrogatePairWithoutUFlag", d.Message.Id)
+	}
+	gotSpan := sourceB[d.Range.Pos():d.Range.End()]
+	if gotSpan != "CROSS_PATTERN" {
+		t.Fatalf("diagnostic span = %q, want %q", gotSpan, "CROSS_PATTERN")
+	}
+	if d.Suggestions == nil || len(*d.Suggestions) != 1 {
+		t.Fatalf("suggestions = %+v, want 1 suggestUnicodeFlag suggestion", d.Suggestions)
+	}
+
+	t.Run("write through foreign alias invalidates local array", func(t *testing.T) {
+		aliasA := tspath.ResolvePath(rootDir.Dir, "alias_a.ts")
+		aliasB := tspath.ResolvePath(rootDir.Dir, "alias_b.ts")
+		aliasFS := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{
+			aliasA: `const patterns = ["[👍]"];
+function build() {
+  alias[0] = "safe";
+  return new RegExp(patterns[slot]);
+}
+`,
+			aliasB: `const alias = patterns;
+const slot = 0;
+build();
+`,
+		})
+		aliasProg, err := hostfs.CreateProgram(true, aliasFS, rootDir.Dir, "tsconfig.json", hostfs.CreateCompilerHost(rootDir.Dir, aliasFS))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var aliasDiags []rule.RuleDiagnostic
+		testutil.LintProgram(t, testutil.LintProgramOptions{
+			Program: lintprogram.NewFromCompiler(aliasProg),
+			Files:   []string{aliasA},
+			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+				return []rule.ConfiguredRule{{
+					Name:     NoMisleadingCharacterClassRule.Name,
+					Severity: rule.SeverityError,
+					Run: func(ctx rule.RuleContext) rule.RuleListeners {
+						return NoMisleadingCharacterClassRule.Run(ctx, nil)
+					},
+				}}
+			},
+			OnDiagnostic: func(d rule.RuleDiagnostic) {
+				aliasDiags = append(aliasDiags, d)
+			},
+		})
+		if len(aliasDiags) != 0 {
+			t.Fatalf("got %d diagnostics for array mutated via foreign alias, want 0: %+v", len(aliasDiags), aliasDiags)
+		}
 	})
 }
 

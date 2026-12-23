@@ -1011,7 +1011,7 @@ export = EqClass;`,
 		scriptPath := tspath.ResolvePath(rootDir.Dir, "global_pat.ts")
 		esmPath := tspath.ResolvePath(rootDir.Dir, "esm_uses_global.ts")
 		crossFS := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{
-			scriptPath: `var crossFileGlobalPat = "\\1(a)";`,
+			scriptPath: `const crossFileGlobalPat = "\\1(a)";`,
 			esmPath: `export {};
 const unrelated = "line1\nline2";
 void unrelated;
@@ -1255,15 +1255,15 @@ new RegExp(` + "`${undefined}`" + `);`,
 		noLibEsmPath := tspath.ResolvePath(rootDir.Dir, "no_lib_esm_off.ts")
 		noLibFS := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{
 			noLibConfig: `{"compilerOptions":{"target":"ESNext","module":"ESNext","strict":false,"noLib":true,"noEmit":true}}`,
-			noLibGlobalPath: `var Number = String;
-var Boolean = String;
-var parseInt = String;
-var parseFloat = String;
-var isNaN = String;
-var isFinite = String;
-var Infinity = "\\1(a)";
-var NaN = "\\1(a)";
-var undefined = "\\1(a)";`,
+			noLibGlobalPath: `const Number = String;
+const Boolean = String;
+const parseInt = String;
+const parseFloat = String;
+const isNaN = String;
+const isFinite = String;
+const Infinity = "\\1(a)";
+const NaN = "\\1(a)";
+const undefined = "\\1(a)";`,
 			noLibEsmPath: `/* globals Number: off, Boolean: off, parseInt: off, parseFloat: off, isNaN: off, isFinite: off, Infinity: off, NaN: off, undefined: off */
 export {};
 new RegExp(Number("\\1(a)"));
@@ -1489,7 +1489,7 @@ export const r11 = new RegExp(` + "`${p1}`" + `);`,
 		jsDocFS := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{
 			jsDocConfig:      `{"compilerOptions":{"allowJs":true,"checkJs":true,"noEmit":true,"target":"ESNext","module":"ESNext"}}`,
 			jsDocTypesPath:   `export type globalPattern = string; export type globalFlags = string;`,
-			jsDocGlobalsPath: `var globalPattern = "\\1(a)"; var globalFlags = "u";`,
+			jsDocGlobalsPath: `const globalPattern = "\\1(a)"; const globalFlags = "u";`,
 			jsDocMainPath: `/** @import { globalPattern, globalFlags } from "./js_doc_types" */
 export const r1 = new RegExp(globalPattern);
 export const r2 = new RegExp("\\1(a){", globalFlags);`,
@@ -1513,11 +1513,11 @@ export const r2 = new RegExp("\\1(a){", globalFlags);`,
 		importTypePath := tspath.ResolvePath(rootDir.Dir, "no_lib_import_type.ts")
 		noLibFS := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{
 			noLibConfig: `{"compilerOptions":{"target":"ESNext","module":"ESNext","strict":false,"noLib":true,"noEmit":true}}`,
-			globalsPath: `var Number = String;
-var Boolean = String;
-var undefined = "\\1(a)";
-var Infinity = "\\1(a)";
-var NaN = "\\1(a)";`,
+			globalsPath: `const Number = String;
+const Boolean = String;
+const undefined = "\\1(a)";
+const Infinity = "\\1(a)";
+const NaN = "\\1(a)";`,
 			typesPath: `export type Infinity = string;
 export type NaN = string;
 export type Number = string;`,

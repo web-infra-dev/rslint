@@ -2,6 +2,7 @@ package prefer_array_index_of_test
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -144,6 +145,82 @@ func TestPreferArrayIndexOfEditDemand(t *testing.T) {
 			if (diagnostic.Suggestions != nil) != wantSuggestion || (wantSuggestion && !reflect.DeepEqual(diagnostic.Suggestions, all[i].Suggestions)) {
 				t.Errorf("demand %d: unexpected suggestions for diagnostic %d", demand, i)
 			}
+		}
+	}
+}
+
+func TestPreferArrayIndexOfCrossFileSparseArray(t *testing.T) {
+	root := fixtures.GetRootDir()
+	fileA := tspath.ResolvePath(root.Dir, "cross_sparse_a.ts")
+	fileB := tspath.ResolvePath(root.Dir, "cross_sparse_b.ts")
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{
+		fileA: `const values = [, 1];
+const ctorValues = new Array(2);
+const dense: (number | undefined)[] = [1, 2];
+`,
+		fileB: `values.findIndex(x => x === undefined);
+values.findLastIndex(x => x === undefined);
+ctorValues.findIndex(x => x === undefined);
+dense.findIndex(x => x === 1);
+dense.findIndex(x => x === undefined);
+`,
+	})
+	tsProgram, err := hostfs.CreateProgram(true, fs, root.Dir, "tsconfig.json", hostfs.CreateCompilerHost(root.Dir, fs))
+	if err != nil {
+		t.Fatal(err)
+	}
+	prog := program.NewFromCompiler(tsProgram)
+	sourceB := prog.GetSourceFile(fileB).Text()
+
+	var diagnostics []rule.RuleDiagnostic
+	linter.LintSingleFile(linter.LintSingleFileOptions{
+		Program: prog,
+		File:    fileB,
+		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+			return []rule.ConfiguredRule{{
+				Name:     prefer_array_index_of.PreferArrayIndexOfRule.Name,
+				Severity: rule.SeverityError,
+				Run: func(ctx rule.RuleContext) rule.RuleListeners {
+					return prefer_array_index_of.PreferArrayIndexOfRule.Run(ctx, nil)
+				},
+			}}
+		},
+		Consumer: rule.DiagnosticConsumer{
+			Demand: rule.EditDemandAll,
+			Report: func(d rule.RuleDiagnostic) {
+				diagnostics = append(diagnostics, d)
+			},
+		},
+	})
+
+	want := []struct {
+		line           string
+		wantFix        bool
+		wantSuggestion bool
+	}{
+		{line: `dense.findIndex(x => x === 1);`, wantFix: true},
+		{line: `dense.findIndex(x => x === undefined);`, wantSuggestion: true},
+	}
+	if len(diagnostics) != len(want) {
+		t.Fatalf("got %d diagnostics, want %d: %+v", len(diagnostics), len(want), diagnostics)
+	}
+	for i, d := range diagnostics {
+		lineStart := strings.LastIndex(sourceB[:d.Range.Pos()], "\n") + 1
+		lineEnd := strings.Index(sourceB[lineStart:], "\n")
+		if lineEnd < 0 {
+			lineEnd = len(sourceB) - lineStart
+		}
+		gotLine := sourceB[lineStart : lineStart+lineEnd]
+		if gotLine != want[i].line {
+			t.Fatalf("diagnostic %d on line %q, want %q", i, gotLine, want[i].line)
+		}
+		hasFix := d.FixesPtr != nil && len(*d.FixesPtr) > 0
+		if hasFix != want[i].wantFix {
+			t.Fatalf("diagnostic %d hasFix = %v, want %v", i, hasFix, want[i].wantFix)
+		}
+		hasSuggestion := d.Suggestions != nil && len(*d.Suggestions) > 0
+		if hasSuggestion != want[i].wantSuggestion {
+			t.Fatalf("diagnostic %d hasSuggestion = %v, want %v", i, hasSuggestion, want[i].wantSuggestion)
 		}
 	}
 }

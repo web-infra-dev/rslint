@@ -139,6 +139,26 @@ func isStaticNaNValue(value any) bool {
 	return isNum && number.IsNaN()
 }
 
+// resolveNaNIdentifierInitializer resolves an identifier for the over-approximate
+// MayBeStaticNaN walk. Same-file bindings still require no writes and no
+// aggregate mutations (matching EvalValue), while cross-file bindings are
+// followed despite the conservative cross-file write/mutation guards so
+// unresolved foreign NaN initializers and aggregates fail closed rather than
+// falsely claiming non-NaN.
+func (staticEvaluator *StaticStringEvaluator) resolveNaNIdentifierInitializer(node *ast.Node) (*ast.Node, *ast.Symbol, bool) {
+	initializer, symbol, isConst, ok := staticEvaluator.resolveIdentifierInitializerUnchecked(node)
+	if !ok {
+		return nil, nil, false
+	}
+	if staticEvaluator.isDeclaredInSourceFile(symbol) {
+		if (!isConst && staticEvaluator.hasWrites(symbol)) ||
+			(isAggregateLiteral(initializer) && staticEvaluator.hasPropertyMutation(symbol)) {
+			return nil, nil, false
+		}
+	}
+	return initializer, symbol, true
+}
+
 func (staticEvaluator *StaticStringEvaluator) mayBeStaticNaN(node *ast.Node, isRoot bool, state *staticNaNWalkState) (mayBeNaN bool) {
 	expr := utils.SkipAssertionsAndParens(node)
 	if expr == nil {
@@ -182,8 +202,8 @@ func (staticEvaluator *StaticStringEvaluator) mayBeStaticNaN(node *ast.Node, isR
 		if !staticEvaluator.resolveIdentifiers {
 			return false
 		}
-		initializer, symbol, ok := staticEvaluator.resolveIdentifierInitializer(expr)
-		if !ok || (isAggregateLiteral(initializer) && staticEvaluator.hasPropertyMutation(symbol)) {
+		initializer, symbol, ok := staticEvaluator.resolveNaNIdentifierInitializer(expr)
+		if !ok {
 			return false
 		}
 		if !state.enterSymbol(symbol) {
@@ -191,6 +211,7 @@ func (staticEvaluator *StaticStringEvaluator) mayBeStaticNaN(node *ast.Node, isR
 			return false
 		}
 		defer delete(state.seen, symbol)
+		defer staticEvaluator.restoreNodeFile(staticEvaluator.enterNodeFile(initializer))
 		return staticEvaluator.mayBeStaticNaN(initializer, false, state)
 	case ast.KindPrefixUnaryExpression:
 		unary := expr.AsPrefixUnaryExpression()
@@ -448,6 +469,7 @@ func (staticEvaluator *StaticStringEvaluator) resolveBuiltinIdentifierName(node 
 		return "", false
 	}
 	defer delete(state.seen, symbol)
+	defer staticEvaluator.restoreNodeFile(staticEvaluator.enterNodeFile(initializer))
 	return staticEvaluator.resolveBuiltinIdentifierName(initializer, state)
 }
 
@@ -520,6 +542,7 @@ func (staticEvaluator *StaticStringEvaluator) mayBePlainObjectExpr(node *ast.Nod
 			return true
 		}
 		defer delete(state.seen, symbol)
+		defer staticEvaluator.restoreNodeFile(staticEvaluator.enterNodeFile(initializer))
 		return staticEvaluator.mayBePlainObjectExpr(initializer, state)
 	}
 	return true
@@ -615,8 +638,8 @@ func (staticEvaluator *StaticStringEvaluator) isClosedStaticExpr(node *ast.Node,
 		if name := expr.Text(); staticBuiltinNames[name] && staticEvaluator.isBuiltinIdentifier(expr, name) {
 			return true
 		}
-		initializer, symbol, ok := staticEvaluator.resolveIdentifierInitializer(expr)
-		if !ok || (isAggregateLiteral(initializer) && staticEvaluator.hasPropertyMutation(symbol)) {
+		initializer, symbol, ok := staticEvaluator.resolveNaNIdentifierInitializer(expr)
+		if !ok {
 			return false
 		}
 		if !state.enterSymbol(symbol) {
@@ -624,6 +647,7 @@ func (staticEvaluator *StaticStringEvaluator) isClosedStaticExpr(node *ast.Node,
 			return false
 		}
 		defer delete(state.seen, symbol)
+		defer staticEvaluator.restoreNodeFile(staticEvaluator.enterNodeFile(initializer))
 		return staticEvaluator.isClosedStaticExpr(initializer, state)
 	case ast.KindTypeOfExpression:
 		return staticEvaluator.isClosedStaticExpr(expr.Expression(), state)
@@ -795,11 +819,12 @@ func (staticEvaluator *StaticStringEvaluator) isClosedStaticCallTarget(node *ast
 		if !staticEvaluator.resolveIdentifiers {
 			return false
 		}
-		initializer, symbol, ok := staticEvaluator.resolveIdentifierInitializer(callee)
+		initializer, symbol, ok := staticEvaluator.resolveNaNIdentifierInitializer(callee)
 		if !ok || !state.enterSymbol(symbol) {
 			return false
 		}
 		defer delete(state.seen, symbol)
+		defer staticEvaluator.restoreNodeFile(staticEvaluator.enterNodeFile(initializer))
 		return staticEvaluator.isClosedStaticCallTarget(initializer, state)
 	}
 	return staticEvaluator.isClosedStaticExpr(callee, state)
@@ -817,11 +842,12 @@ func (staticEvaluator *StaticStringEvaluator) isClosedStaticNewTarget(node *ast.
 		if !staticEvaluator.resolveIdentifiers {
 			return false
 		}
-		initializer, symbol, ok := staticEvaluator.resolveIdentifierInitializer(callee)
+		initializer, symbol, ok := staticEvaluator.resolveNaNIdentifierInitializer(callee)
 		if !ok || !state.enterSymbol(symbol) {
 			return false
 		}
 		defer delete(state.seen, symbol)
+		defer staticEvaluator.restoreNodeFile(staticEvaluator.enterNodeFile(initializer))
 		return staticEvaluator.isClosedStaticNewTarget(initializer, state)
 	}
 	return staticEvaluator.isClosedStaticExpr(callee, state)

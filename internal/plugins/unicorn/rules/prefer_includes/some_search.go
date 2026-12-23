@@ -490,8 +490,10 @@ func isArrayOrTupleType(chk *checker.Checker, t *checker.Type) bool {
 }
 
 func isKnownSparseArray(ctx rule.RuleContext, receiver *ast.Node) bool {
+	evaluator := rulectx.For(ctx)
 	var first *ast.Node
 	var seen map[*ast.Node]bool
+	sameFile := true
 	receiver = utils.SkipAssertionsAndParens(receiver)
 	for receiver != nil && ast.IsIdentifier(receiver) {
 		if first == nil {
@@ -507,10 +509,11 @@ func isKnownSparseArray(ctx rule.RuleContext, receiver *ast.Node) bool {
 			}
 			seen[receiver] = true
 		}
-		initializer, ok := rulectx.For(ctx).ResolveIdentifierInitializer(receiver)
+		initializer, local, ok := evaluator.ResolveInitializerAcrossFiles(receiver)
 		if !ok {
 			return false
 		}
+		sameFile = local
 		receiver = utils.SkipAssertionsAndParens(initializer)
 	}
 	if receiver == nil {
@@ -522,14 +525,29 @@ func isKnownSparseArray(ctx rule.RuleContext, receiver *ast.Node) bool {
 	case ast.KindCallExpression, ast.KindNewExpression:
 		callee := utils.ESTreeRuntimeExpression(receiver.Expression())
 		if callee == nil || !ast.IsIdentifier(callee) || callee.Text() != "Array" ||
-			!ctx.Globals.Access("Array").IsDeclared() || !unicornutil.IsGlobalReference(ctx, callee) {
+			!ctx.Globals.Access("Array").IsDeclared() {
+			return false
+		}
+		if sameFile {
+			if !unicornutil.IsGlobalReference(ctx, callee) {
+				return false
+			}
+		} else if utils.IsShadowed(callee, "Array") {
 			return false
 		}
 		args := receiver.Arguments()
 		if len(args) != 1 || args[0].Kind == ast.KindSpreadElement {
 			return false
 		}
-		value, known := rulectx.For(ctx).EvalValueIfNoSideEffects(args[0])
+		var value any
+		var known bool
+		if sameFile {
+			value, known = evaluator.EvalValueIfNoSideEffects(args[0])
+		} else {
+			evaluator.InNodeFile(receiver, func() {
+				value, known = evaluator.EvalValueIfNoSideEffects(args[0])
+			})
+		}
 		length, numeric := value.(jsnum.Number)
 		return !known || (numeric && length > 0)
 	default:

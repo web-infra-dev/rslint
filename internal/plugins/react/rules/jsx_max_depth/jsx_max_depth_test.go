@@ -1,16 +1,25 @@
 package jsx_max_depth
 
 import (
+	"strings"
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/plugins/react/rules/fixtures"
+	lintprogram "github.com/web-infra-dev/rslint/internal/program"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
+	"github.com/web-infra-dev/rslint/internal/testutil"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestJsxMaxDepthRule(t *testing.T) {
 	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &JsxMaxDepthRule, []rule_tester.ValidTestCase{
 		// ---- Upstream: depth 0 (default max=2) ----
 		{Code: `<App />`, Tsx: true},
+		// Ambient global from lib.d.ts must not traverse foreign files.
+		{Code: `<div>{Object}</div>`, Tsx: true, Options: map[string]interface{}{"max": 1}},
 
 		// ---- Upstream: explicit max=1, depth 1 ----
 		{Code: `
@@ -625,6 +634,61 @@ func TestJsxMaxDepthRule(t *testing.T) {
 		{Code: `
         const [x = <div><span /></div>] = arr;
         <wrap>{x}</wrap>
+      `, Tsx: true, Options: map[string]interface{}{"max": 1}},
+
+		// ====== Inner function block-nested `var` shadowing ======
+		// `var item` nested inside an `if` block in `inner` hoists to `inner`
+		// and shadows `outer`'s `var item`; writes inside `inner` must not
+		// bleed into `outer`'s JSX depth calculation.
+		{Code: `
+        function outer() {
+          if (true) { var item = <div />; }
+          function inner() {
+            if (true) { var item = <div><b /></div>; }
+            return item;
+          }
+          return <div>{item}</div>;
+        }
+      `, Tsx: true, Options: map[string]interface{}{"max": 1}},
+
+		// Default parameter initializer runs in parameter scope (before body
+		// `for (var item of ...)` takes effect), so assigning `<div />` in
+		// the default parameter overwrites outer `item` and keeps depth <= 1.
+		{Code: `
+        function outer() {
+          let item = <div><i /></div>;
+          function inner(arg = (item = <div />)) {
+            for (var item of [arg]) { void item; }
+          }
+          inner();
+          return <div>{item}</div>;
+        }
+      `, Tsx: true, Options: map[string]interface{}{"max": 1}},
+
+		// Parameter `item` shadows outer `item` for subsequent parameter
+		// defaults too, so assigning in `arg`'s default must not bleed out.
+		{Code: `
+        function outer() {
+          let item = <div />;
+          function inner(item, arg = (item = <div><b /></div>)) {
+            void arg;
+          }
+          inner(null);
+          return <div>{item}</div>;
+        }
+      `, Tsx: true, Options: map[string]interface{}{"max": 1}},
+
+		// Method decorator runs in enclosing scope; overwriting `item` with
+		// `<div />` in `@track(item = <div />)` keeps JSX depth <= 1.
+		{Code: `
+        function outer() {
+          let item = <div><i /></div>;
+          class View {
+            @track(item = <div />)
+            render() {}
+          }
+          return <div>{item}</div>;
+        }
       `, Tsx: true, Options: map[string]interface{}{"max": 1}},
 
 		// ====== for-of with destructured pattern ======
@@ -1623,5 +1687,202 @@ func TestJsxMaxDepthRule(t *testing.T) {
 				{MessageId: "wrongDepth", Line: 2, Column: 25},
 			},
 		},
+
+		// Inner function's block-nested `var item` shadows `outer`'s `var item`,
+		// so `outer`'s nested `<i />` must still be reported (not overwritten by
+		// `inner`'s `<div />`).
+		{
+			Code: `function outer() {
+  if (true) { var item = <div><i /></div>; }
+  function inner() {
+    if (true) { var item = <div />; }
+    return item;
+  }
+  return <div>{item}</div>;
+}`,
+			Tsx: true, Options: map[string]interface{}{"max": 1},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "wrongDepth", Line: 2, Column: 31},
+			},
+		},
+
+		// Without an inner `var item`, assignment inside `inner` mutates
+		// `outer`'s hoisted `var item` through the closure and must still report.
+		{
+			Code: `function outer() {
+  if (true) { var item = <div />; }
+  function inner() {
+    item = <div><b /></div>;
+  }
+  return <div>{item}</div>;
+}`,
+			Tsx: true, Options: map[string]interface{}{"max": 1},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "wrongDepth", Line: 4, Column: 17},
+			},
+		},
+
+		// Default parameter initializer executes in parameter scope before
+		// body-level `for (var item of [arg])` shadows `item`, so assigning
+		// `<div><b /></div>` in `arg`'s default updates outer `item` and reports.
+		{
+			Code: `function outer() {
+  let item = <div />;
+  function inner(arg = (item = <div><b /></div>)) {
+    for (var item of [arg]) { void item; }
+  }
+  inner();
+  return <div>{item}</div>;
+}`,
+			Tsx: true, Options: map[string]interface{}{"max": 1},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "wrongDepth", Line: 3, Column: 37},
+			},
+		},
+
+		// Method decorators execute in the enclosing scope (even when the method
+		// has a same-named parameter), so assignments inside `@track(...)` update
+		// outer `item` and report exceeding max depth.
+		{
+			Code: `function outer() {
+  let item = <div />;
+  class View {
+    @track(item = <div><b /></div>)
+    render() {}
+  }
+  return <div>{item}</div>;
+}`,
+			Tsx: true, Options: map[string]interface{}{"max": 1},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "wrongDepth", Line: 4, Column: 24},
+			},
+		},
+		{
+			Code: `function outer() {
+  let item = <div />;
+  class View {
+    @track(item = <div><b /></div>)
+    render(item: any) { void item; }
+  }
+  return <div>{item}</div>;
+}`,
+			Tsx: true, Options: map[string]interface{}{"max": 1},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "wrongDepth", Line: 4, Column: 24},
+			},
+		},
 	})
+}
+
+func TestJsxMaxDepthCrossFile(t *testing.T) {
+	rootDir := fixtures.GetRootDir()
+	scriptDefPath := tspath.ResolvePath(rootDir.Dir, "jsx_shared_def.tsx")
+	scriptUsePath := tspath.ResolvePath(rootDir.Dir, "jsx_shared_use.tsx")
+	scriptMergedPath := tspath.ResolvePath(rootDir.Dir, "jsx_merged_use.tsx")
+	scriptInterfaceMergedPath := tspath.ResolvePath(rootDir.Dir, "jsx_interface_merged_use.tsx")
+	scriptHoistedResetPath := tspath.ResolvePath(rootDir.Dir, "jsx_hoisted_reset_use.tsx")
+	scriptHoistedDeepPath := tspath.ResolvePath(rootDir.Dir, "jsx_hoisted_deep_use.tsx")
+	modDefPath := tspath.ResolvePath(rootDir.Dir, "jsx_mod_def.tsx")
+	modUsePath := tspath.ResolvePath(rootDir.Dir, "jsx_mod_use.tsx")
+	padding := strings.Repeat("// padding comment so foreign TSX offsets exceed consumer length\n", 10)
+	fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{
+		scriptDefPath: padding + `const sharedJsx = <div><span /></div>;
+var mergedJsx = <div><span /></div>;
+var ifaceMergedJsx = <div><span /></div>;
+var hoistedReset = <div />;
+var hoistedDeep = <div />;
+`,
+		scriptUsePath: `<div>{sharedJsx}</div>`,
+		scriptMergedPath: `var mergedJsx = <div><p /></div>;
+<div>{mergedJsx}</div>`,
+		scriptInterfaceMergedPath: `interface ifaceMergedJsx {}
+if (true) {
+	var ifaceMergedJsx = <div><b /></div>;
+}
+<div>{ifaceMergedJsx}</div>`,
+		scriptHoistedResetPath: `if (true) { var hoistedReset = <div><b /></div>; }
+hoistedReset = <div />;
+<div>{hoistedReset}</div>;
+function InFunc() {
+	if (true) { var localHoisted = <div><b /></div>; }
+	localHoisted = <div />;
+	return <div>{localHoisted}</div>;
+}`,
+		scriptHoistedDeepPath: `if (true) { var hoistedDeep = <div />; }
+hoistedDeep = <div><b /></div>;
+<div>{hoistedDeep}</div>;`,
+		modDefPath: padding + `export const exportedJsx = <div><span /></div>;`,
+		modUsePath: `import { exportedJsx } from "./jsx_mod_def";
+<div>{exportedJsx}</div>`,
+	})
+	program, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", hostfs.CreateCompilerHost(rootDir.Dir, fs))
+	if err != nil {
+		t.Fatal(err)
+	}
+	typed := lintprogram.NewFromCompiler(program)
+
+	lintFile := func(filePath string) []rule.RuleDiagnostic {
+		var diags []rule.RuleDiagnostic
+		testutil.LintProgram(t, testutil.LintProgramOptions{
+			Program: typed,
+			Files:   []string{filePath},
+			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+				return []rule.ConfiguredRule{{
+					Name:     JsxMaxDepthRule.Name,
+					Severity: rule.SeverityError,
+					Run: func(ctx rule.RuleContext) rule.RuleListeners {
+						return JsxMaxDepthRule.Run(ctx, []any{map[string]any{"max": 1}})
+					},
+				}}
+			},
+			OnDiagnostic: func(d rule.RuleDiagnostic) {
+				diags = append(diags, d)
+			},
+		})
+		return diags
+	}
+
+	if got := lintFile(scriptUsePath); len(got) != 0 {
+		t.Fatalf("cross-file script JSX reference reported %d diagnostics, want 0: %+v", len(got), got)
+	}
+	if got := lintFile(modUsePath); len(got) != 0 {
+		t.Fatalf("imported JSX reference reported %d diagnostics, want 0: %+v", len(got), got)
+	}
+
+	mergedDiags := lintFile(scriptMergedPath)
+	if len(mergedDiags) != 1 {
+		t.Fatalf("same-file merged var JSX reported %d diagnostics, want 1: %+v", len(mergedDiags), mergedDiags)
+	}
+	sourceMerged := typed.GetSourceFile(scriptMergedPath).Text()
+	gotSpan := sourceMerged[mergedDiags[0].Range.Pos():mergedDiags[0].Range.End()]
+	if gotSpan != "<p />" {
+		t.Fatalf("merged var diagnostic span = %q, want %q", gotSpan, "<p />")
+	}
+
+	// Merged `interface` + hoisted local `var` + foreign script `var`: must not
+	// stop on the non-value `interface` declaration and miss the hoisted local `var`.
+	ifaceMergedDiags := lintFile(scriptInterfaceMergedPath)
+	if len(ifaceMergedDiags) != 1 {
+		t.Fatalf("merged interface + hoisted var JSX reported %d diagnostics, want 1: %+v", len(ifaceMergedDiags), ifaceMergedDiags)
+	}
+	sourceIfaceMerged := typed.GetSourceFile(scriptInterfaceMergedPath).Text()
+	gotIfaceSpan := sourceIfaceMerged[ifaceMergedDiags[0].Range.Pos():ifaceMergedDiags[0].Range.End()]
+	if gotIfaceSpan != "<b />" {
+		t.Fatalf("interface-merged var diagnostic span = %q, want %q", gotIfaceSpan, "<b />")
+	}
+
+	// Hoisted `var` inside an `if` block reassigned in the enclosing script or
+	// function scope: the later assignment wins in both directions.
+	if got := lintFile(scriptHoistedResetPath); len(got) != 0 {
+		t.Fatalf("hoisted var overwritten with shallow JSX reported %d diagnostics, want 0: %+v", len(got), got)
+	}
+	hoistedDeepDiags := lintFile(scriptHoistedDeepPath)
+	if len(hoistedDeepDiags) != 1 {
+		t.Fatalf("hoisted var overwritten with nested JSX reported %d diagnostics, want 1: %+v", len(hoistedDeepDiags), hoistedDeepDiags)
+	}
+	sourceHoistedDeep := typed.GetSourceFile(scriptHoistedDeepPath).Text()
+	gotHoistedSpan := sourceHoistedDeep[hoistedDeepDiags[0].Range.Pos():hoistedDeepDiags[0].Range.End()]
+	if gotHoistedSpan != "<b />" {
+		t.Fatalf("hoisted var deep diagnostic span = %q, want %q", gotHoistedSpan, "<b />")
+	}
 }

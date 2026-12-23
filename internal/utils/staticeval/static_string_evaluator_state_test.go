@@ -290,6 +290,249 @@ func TestStaticEvaluatorCrossFileScriptConstWithRefStore(t *testing.T) {
 	if got, ok := evaluator.Eval(findVariableInitializer(t, sourceB, "copied")); !ok || got != "from-a" {
 		t.Fatalf("cross-file script const Eval(copied) = (%q, %v), want (\"from-a\", true)", got, ok)
 	}
+	if _, ok := evaluator.ResolveIdentifierInitializer(findVariableInitializer(t, sourceB, "copied")); ok {
+		t.Fatal("ResolveIdentifierInitializer must not return an AST node from another source file")
+	}
+}
+
+type crossFileRefStoreMock struct {
+	resolver        binder.NameResolver
+	shadowedGlobals map[string]bool
+}
+
+func (r *crossFileRefStoreMock) Resolve(node *ast.Node) *ast.Symbol {
+	return r.resolver.Resolve(node, node.Text(), ast.SymbolFlagsValue|ast.SymbolFlagsAlias, nil, true, false)
+}
+
+func (r *crossFileRefStoreMock) IsGlobalNameReference(_ *ast.Node, name string, _ ast.SymbolFlags) bool {
+	return !r.shadowedGlobals[name]
+}
+
+func TestStaticEvaluatorCrossFileBoundaries(t *testing.T) {
+	rootDir := fixtures.GetRootDir()
+	fileA := tspath.ResolvePath(rootDir.Dir, "cross_a.ts")
+	fileB := tspath.ResolvePath(rootDir.Dir, "cross_b.ts")
+	fileC := tspath.ResolvePath(rootDir.Dir, "cross_c.ts")
+	padding := strings.Repeat("// padding comment line for larger byte offsets in cross_a.ts\n", 12)
+	fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{
+		fileA: padding + `const CROSS_CONST = "from-a";
+const CROSS_ARR = ["from-a"];
+CROSS_ARR[0] = "mutated-a";
+const CROSS_MUT_OBJ = { key: "from-a" };
+CROSS_MUT_OBJ.key = "mutated-a";
+const CROSS_STR_CALL = String("from-str");
+let CROSS_LET = "initial-a";
+CROSS_LET = "reassigned-a";
+let crossNoop = (arr: string[]) => {};
+crossNoop = (arr: string[]) => { arr.push("mutated"); };
+const crossTarget: any = {};
+const crossAlias = crossTarget;
+const crossObj = { nested: { value: "a" } };
+const CROSS_BRIDGE = LOCAL_BLOCK_FN_CALL;
+let CROSS_NAN = NaN;
+const CROSS_NAN_ARR = [NaN];
+let CROSS_SAFE_STR = "safe";
+const foreignAliasOfLocal = localPatterns;
+const foreignHolderAlias = localHolder;
+const foreignSlot = 0;
+`,
+		fileB: `const localRef = CROSS_CONST;
+const localArrRef = CROSS_ARR;
+const localArrElem = CROSS_ARR[0];
+const localObjProp = CROSS_MUT_OBJ.key;
+const localLetRef = CROSS_LET;
+const localStrCall = CROSS_STR_CALL;
+const localCrossNaN = CROSS_NAN;
+const localCrossNaNArrElem = CROSS_NAN_ARR[0];
+const localCrossSafeStr = CROSS_SAFE_STR;
+const localArr = ["safe"];
+crossNoop(localArr);
+const afterCrossNoop = localArr[0];
+const localEscaped = ["local"];
+crossAlias.stored = localEscaped;
+crossObj.nested.value = "b";
+const localAfterCrossWrite = localEscaped[0];
+const localPatterns = ["[👍]"];
+function mutateThroughForeignAlias() {
+	foreignAliasOfLocal[0] = "safe";
+	const readAfterForeignAliasMutation = localPatterns[foreignSlot];
+	return readAfterForeignAliasMutation;
+}
+void mutateThroughForeignAlias;
+const localHolder: any = {};
+const localStoredThroughForeign = ["secret"];
+declare function foreignEscape(v: unknown): void;
+foreignHolderAlias.stored = localStoredThroughForeign;
+foreignEscape(localHolder);
+const localAfterForeignHolderEscape = localStoredThroughForeign[0];
+if (Math.random() > 0.5) {
+	function String() { return "block-fn"; }
+	void String;
+}
+const LOCAL_BLOCK_FN_CALL = String("from-b");
+const pingPongUse = CROSS_BRIDGE;
+`,
+		fileC: `export {};
+const String = (_x: string) => "shadowed-in-c";
+if (Math.random() > 0.5) {
+	function Number() {}
+	void Number;
+}
+const shadowedCrossRead = CROSS_STR_CALL;
+const shadowedLocalRead = String("from-c");
+void [shadowedCrossRead, shadowedLocalRead];
+`,
+	})
+	program, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", hostfs.CreateCompilerHost(rootDir.Dir, fs))
+	assert.NilError(t, err, "couldn't create program")
+	sourceA := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(fileA))
+	sourceB := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(fileB))
+	sourceC := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(fileC))
+	assert.Assert(t, sourceA != nil && sourceB != nil && sourceC != nil)
+	typeChecker, done := program.GetTypeChecker(t.Context())
+	defer done()
+
+	resolver := &staticEvaluatorTestResolver{resolver: binder.NameResolver{Globals: sourceB.Locals}}
+	evaluator := NewStaticStringEvaluatorWithCallEscapes(typeChecker, sourceB, resolver)
+
+	// Cross-file const primitive value evaluation still works.
+	if got, ok := evaluator.Eval(findVariableInitializer(t, sourceB, "localRef")); !ok || got != "from-a" {
+		t.Fatalf("Eval(localRef) = (%q, %v), want (\"from-a\", true)", got, ok)
+	}
+	if got, ok := evaluator.Eval(findVariableInitializer(t, sourceB, "localStrCall")); !ok || got != "from-str" {
+		t.Fatalf("Eval(localStrCall) = (%q, %v), want (\"from-str\", true)", got, ok)
+	}
+
+	// Cross-file mutable bindings (let/var) and mutated const aggregates must NOT fold
+	// because computeReferenceFlags only scans the current source file.
+	if got, ok := evaluator.Eval(findVariableInitializer(t, sourceB, "localLetRef")); ok {
+		t.Fatalf("Eval(localLetRef) = (%q, true), want (_, false) for cross-file reassigned let", got)
+	}
+	if got, ok := evaluator.Eval(findVariableInitializer(t, sourceB, "localArrElem")); ok {
+		t.Fatalf("Eval(localArrElem) = (%q, true), want (_, false) for cross-file mutated array", got)
+	}
+	if got, ok := evaluator.EvalAtRead(findVariableInitializer(t, sourceB, "localArrElem")); ok {
+		t.Fatalf("EvalAtRead(localArrElem) = (%q, true), want (_, false) for cross-file mutated array", got)
+	}
+	if got, ok := evaluator.Eval(findVariableInitializer(t, sourceB, "localObjProp")); ok {
+		t.Fatalf("Eval(localObjProp) = (%q, true), want (_, false) for cross-file mutated object", got)
+	}
+
+	// Cross-file mutable NaN initializers and aggregates must not fold in
+	// EvalValue, yet MayBeStaticNaN must stay conservative so NaN-sensitive
+	// autofixes (e.g. unicorn/prefer-includes) do not corrupt runtime behavior.
+	localCrossNaNInit := findVariableInitializer(t, sourceB, "localCrossNaN")
+	if got, ok := evaluator.EvalValue(localCrossNaNInit); ok {
+		t.Fatalf("EvalValue(localCrossNaN) = (%v, true), want (_, false)", got)
+	}
+	if !evaluator.MayBeStaticNaN(localCrossNaNInit) {
+		t.Fatal("MayBeStaticNaN(localCrossNaN) = false, want true for cross-file let NaN")
+	}
+	localCrossNaNArrElemInit := findVariableInitializer(t, sourceB, "localCrossNaNArrElem")
+	if got, ok := evaluator.EvalValue(localCrossNaNArrElemInit); ok {
+		t.Fatalf("EvalValue(localCrossNaNArrElem) = (%v, true), want (_, false)", got)
+	}
+	if !evaluator.MayBeStaticNaN(localCrossNaNArrElemInit) {
+		t.Fatal("MayBeStaticNaN(localCrossNaNArrElem) = false, want true for cross-file [NaN][0]")
+	}
+	localCrossSafeStrInit := findVariableInitializer(t, sourceB, "localCrossSafeStr")
+	if got, ok := evaluator.EvalValue(localCrossSafeStrInit); ok {
+		t.Fatalf("EvalValue(localCrossSafeStr) = (%v, true), want (_, false)", got)
+	}
+	if evaluator.MayBeStaticNaN(localCrossSafeStrInit) {
+		t.Fatal("MayBeStaticNaN(localCrossSafeStr) = true, want false for cross-file let string")
+	}
+
+	// AST-node-returning APIs must stay within the current source file, while
+	// ResolveInitializerAcrossFiles explicitly signals foreign ownership and
+	// InNodeFile isolates file-local hooks when inspecting a foreign subtree.
+	localRefInit := findVariableInitializer(t, sourceB, "localRef")
+	if init, ok := evaluator.ResolveIdentifierInitializer(localRefInit); ok {
+		t.Fatalf("ResolveIdentifierInitializer(localRef) unexpectedly returned cross-file node from %v", ast.GetSourceFileOfNode(init).FileName())
+	}
+	if init, sameFile, ok := evaluator.ResolveInitializerAcrossFiles(localRefInit); !ok || sameFile || ast.GetSourceFileOfNode(init) != sourceA {
+		t.Fatalf("ResolveInitializerAcrossFiles(localRef) = (%v, sameFile=%v, ok=%v), want (sourceA node, false, true)", init, sameFile, ok)
+	}
+	if init, ok := evaluator.ResolveContainerInitializer(findVariableInitializer(t, sourceB, "localArrRef")); ok || init != nil {
+		t.Fatalf("ResolveContainerInitializer(localArrRef) = (%v, %v), want (nil, false)", init, ok)
+	}
+	if evaluator.HasBuiltinArrayMethods(findVariableInitializer(t, sourceB, "localArrRef")) {
+		t.Fatal("HasBuiltinArrayMethods(localArrRef) = true, want false for cross-file array")
+	}
+
+	// A cross-file function whose reassignment lives in cross_a.ts must not be
+	// treated as an empty no-op function by escape analysis in cross_b.ts.
+	if got, ok := evaluator.EvalAtRead(findVariableInitializer(t, sourceB, "afterCrossNoop")); ok {
+		t.Fatalf("EvalAtRead(afterCrossNoop) = (%q, true), want (_, false)", got)
+	}
+
+	// Escape/reference scan with cross-file alias stores and larger byte offsets
+	// in cross_a.ts must complete cleanly without comparing offsets across files.
+	if got, ok := evaluator.EvalAtRead(findVariableInitializer(t, sourceB, "localAfterCrossWrite")); !ok || got != "local" {
+		t.Fatalf("EvalAtRead(localAfterCrossWrite) = (%q, %v), want (\"local\", true)", got, ok)
+	}
+
+	// Mutations and property stores performed in sourceB through a foreign alias
+	// declared in cross_a.ts must still invalidate the aliased local symbol.
+	if got, ok := evaluator.EvalAtRead(findVariableInitializer(t, sourceB, "readAfterForeignAliasMutation")); ok {
+		t.Fatalf("EvalAtRead(readAfterForeignAliasMutation) = (%q, true), want (_, false) after write through foreign alias", got)
+	}
+	if got, ok := evaluator.EvalAtRead(findVariableInitializer(t, sourceB, "localAfterForeignHolderEscape")); ok {
+		t.Fatalf("EvalAtRead(localAfterForeignHolderEscape) = (%q, true), want (_, false) after store through foreign holder alias + escape", got)
+	}
+
+	// File-local hooks (RefStore.IsGlobalNameReference and HasBlockFunctionCopy)
+	// configured for sourceC must each be isolated when evaluating foreign AST
+	// nodes from cross_a.ts, while still applying to local expressions in sourceC.
+	mockRefsC := &crossFileRefStoreMock{
+		resolver:        binder.NameResolver{Globals: sourceC.Locals},
+		shadowedGlobals: map[string]bool{"String": true},
+	}
+	evalCRefStore := NewStaticStringEvaluatorWithReferenceResolver(typeChecker, sourceC, mockRefsC)
+	if got, ok := evalCRefStore.Eval(findVariableInitializer(t, sourceC, "shadowedCrossRead")); !ok || got != "from-str" {
+		t.Fatalf("RefStore-isolated Eval(shadowedCrossRead) = (%q, %v), want (\"from-str\", true)", got, ok)
+	}
+	if got, ok := evalCRefStore.Eval(findVariableInitializer(t, sourceC, "shadowedLocalRead")); ok {
+		t.Fatalf("RefStore Eval(shadowedLocalRead) = (%q, true), want (_, false) when shadowed locally", got)
+	}
+
+	evalCBlockFn := NewStaticStringEvaluatorWithSourceFile(typeChecker, sourceC)
+	evalCBlockFn.HasBlockFunctionCopy = func(_ *ast.Node, name string) bool {
+		return name == "String"
+	}
+	if got, ok := evalCBlockFn.Eval(findVariableInitializer(t, sourceC, "shadowedCrossRead")); !ok || got != "from-str" {
+		t.Fatalf("HasBlockFunctionCopy-isolated Eval(shadowedCrossRead) = (%q, %v), want (\"from-str\", true)", got, ok)
+	}
+	foreignCallNode := findVariableInitializer(t, sourceA, "CROSS_STR_CALL")
+	var inNodeFileGot string
+	var inNodeFileOK bool
+	evalCBlockFn.InNodeFile(foreignCallNode, func() {
+		inNodeFileGot, inNodeFileOK = evalCBlockFn.Eval(foreignCallNode)
+	})
+	if !inNodeFileOK || inNodeFileGot != "from-str" {
+		t.Fatalf("InNodeFile Eval(CROSS_STR_CALL) = (%q, %v), want (\"from-str\", true)", inNodeFileGot, inNodeFileOK)
+	}
+	if got, ok := evalCBlockFn.Eval(findVariableInitializer(t, sourceC, "shadowedLocalRead")); ok {
+		t.Fatalf("HasBlockFunctionCopy Eval(shadowedLocalRead) = (%q, true), want (_, false) when copied locally", got)
+	}
+
+	// Ping-pong across files (sourceB -> sourceA -> sourceB): returning to
+	// sourceB must re-enable sourceB's file-local hooks (HasBlockFunctionCopy).
+	evalBPingPong := NewStaticStringEvaluatorWithSourceFile(typeChecker, sourceB)
+	evalBPingPong.HasBlockFunctionCopy = func(_ *ast.Node, name string) bool {
+		return name == "String"
+	}
+	if got, ok := evalBPingPong.Eval(findVariableInitializer(t, sourceB, "pingPongUse")); ok {
+		t.Fatalf("ping-pong Eval(pingPongUse) = (%q, true), want (_, false) when sourceB's HasBlockFunctionCopy applies", got)
+	}
+	if got, ok := evalBPingPong.Eval(findVariableInitializer(t, sourceB, "localStrCall")); !ok || got != "from-str" {
+		t.Fatalf("Eval(localStrCall) = (%q, %v), want (\"from-str\", true) for foreign String call", got, ok)
+	}
+
+	// Direct cross-file byte-offset helper check.
+	if !evaluatedBy(findVariableInitializer(t, sourceA, "CROSS_CONST"), findVariableInitializer(t, sourceB, "localRef")) {
+		t.Fatal("evaluatedBy across different source files must conservatively return true")
+	}
 }
 
 func TestStaticEvaluatorNoSideEffectsHelpers(t *testing.T) {

@@ -649,7 +649,7 @@ func mayCallEvalToBackreference(
 		case "Boolean", "Number", "parseInt", "parseFloat", "isNaN", "isFinite":
 			// Only non-string when not shadowed locally and the global builtin
 			// is declared and unshadowed (otherwise StaticStringEvaluator falls
-			// through to a cross-file global declaration such as `var Number = String`).
+			// through to a cross-file global declaration such as `const Number = String`).
 			return cache.resolveLocalInFile(ctx, callCallee) != nil || !isUnshadowedGlobalBuiltin(ctx, callCallee, name, cache)
 		default:
 			symbol := cache.resolveLocalInFile(ctx, callCallee)

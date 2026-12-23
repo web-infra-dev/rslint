@@ -24,6 +24,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
 	esregexp "github.com/web-infra-dev/rslint/internal/utils/ecmascript/regexp"
 	"github.com/web-infra-dev/rslint/internal/utils/referencetracker"
 	"github.com/web-infra-dev/rslint/internal/utils/regexputil"
@@ -130,10 +131,14 @@ func handleRegexLiteral(ctx rule.RuleContext, node *ast.Node, opts ruleOptions, 
 		return
 	}
 
-	for _, m := range matches {
-		emitMatch(ctx, m, pattern, func() []rule.RuleFix {
+	var makeFixes func() []rule.RuleFix
+	if !rxFlags.UV() {
+		makeFixes = func() []rule.RuleFix {
 			return []rule.RuleFix{rule.RuleFixInsertAfter(node, "u")}
-		})
+		}
+	}
+	for _, m := range matches {
+		emitMatch(ctx, m, pattern, makeFixes)
 	}
 }
 
@@ -146,20 +151,6 @@ func handleRegExpConstructor(ctx rule.RuleContext, callNode *ast.Node, count int
 	patternNode := ast.SkipParentheses(args.Nodes[0])
 	if patternNode == nil {
 		return
-	}
-
-	// Resolve an identifier first-arg to its const initializer literal when a
-	// TypeChecker is available. Files without type info (JS-only, no project)
-	// have TypeChecker == nil; in that case we intentionally skip the
-	// resolution path (same policy as other rules that rely on type info).
-	// Note: identifiers resolving to *regex* literals are NOT followed — this
-	// matches ESLint's `getStaticValueOrRegex`, which returns null for RegExp
-	// objects so that flag-stripping patterns (e.g. `const r = /x/u;
-	// new RegExp(r, "")`) aren't re-analyzed under override flags.
-	if patternNode.Kind == ast.KindIdentifier && ctx.TypeChecker != nil {
-		if resolved := resolveBindingInitializer(patternNode, eval); resolved != nil {
-			patternNode = resolved
-		}
 	}
 
 	// Pattern arg = regex literal with no flags arg → handled by the literal listener.
@@ -189,13 +180,15 @@ func handleRegExpConstructor(ctx rule.RuleContext, callNode *ast.Node, count int
 		trimmed := utils.TrimNodeTextRange(ctx.SourceFile, patternNode)
 		matches = scanPatternForMatches(patternForUFlagCheck, rxFlags, opts, trimmed.Pos()+1)
 	default:
-		// Fallback: try to evaluate to a static string. This covers
+		// Fallback: evaluate to a static string. This covers identifiers with
+		// statically known string bindings (including cross-file script consts),
 		// TemplateExpression with all-constant spans, BinaryExpression `+`
-		// concatenation, `String.raw\`...\`` tagged templates, and non-const
-		// identifiers with no reassignments. Positions are reported at the
-		// whole pattern-node loc (matching ESLint's "no granular reports on
-		// templates with expressions" / "no granular reports on identifiers"
-		// behavior).
+		// concatenation, and `String.raw\`...\`` tagged templates. Identifiers
+		// bound to regex literals return ok = false here, matching ESLint's
+		// `getStaticValueOrRegex` (so `const r = /x/u; new RegExp(r, "")` is not
+		// re-analyzed under override flags). Positions are reported at the whole
+		// `patternNode` argument loc in `ctx.SourceFile` (matching ESLint's
+		// whole-node reporting for identifiers and non-literal expressions).
 		value, ok := eval.Eval(patternNode)
 		if !ok {
 			return
@@ -207,11 +200,15 @@ func handleRegExpConstructor(ctx rule.RuleContext, callNode *ast.Node, count int
 	if len(matches) == 0 {
 		return
 	}
+	var makeFixes func() []rule.RuleFix
+	if !rxFlags.UV() {
+		makeFixes = func() []rule.RuleFix {
+			return buildAddUFlagFixesForCall(ctx.SourceFile, callNode, args, hasFlags)
+		}
+	}
 	for range count {
 		for _, m := range matches {
-			emitMatch(ctx, m, patternForUFlagCheck, func() []rule.RuleFix {
-				return buildAddUFlagFixesForCall(ctx.SourceFile, callNode, args, hasFlags)
-			})
+			emitMatch(ctx, m, patternForUFlagCheck, makeFixes)
 		}
 	}
 }
@@ -222,7 +219,10 @@ func handleRegExpConstructor(ctx rule.RuleContext, callNode *ast.Node, count int
 // full `reportNode` range, matching ESLint's whole-node fallback for the
 // identifier / substituted-template paths.
 func scanStringValueForMatches(ctx rule.RuleContext, reportNode *ast.Node, value string, flags regexputil.RegexFlags, opts ruleOptions) []foundMatch {
-	inner := scanPatternForMatches(value, flags, opts, 0)
+	// Combine adjacent raw WTF-8 surrogates (e.g. split across a JS line
+	// continuation) into astral code points while leaving raw+escaped pairs
+	// (`"\uD83D\\uDC4D"`) distinct, matching ECMAScript u/v regex semantics.
+	inner := scanPatternForMatches(ecmascript.CombineSurrogatePairs(value), flags, opts, 0)
 	if len(inner) == 0 {
 		return nil
 	}
@@ -272,43 +272,6 @@ func isRegexLiteralHandledByConstructor(node *ast.Node, regExpCalls map[*ast.Nod
 		return false
 	}
 	return true
-}
-
-// resolveBindingInitializer attempts to resolve an identifier to its
-// initializer literal when the initializer is a string or no-substitution
-// template literal AND the binding is safely constant — either `const`, or
-// `let`/`var` with no write references elsewhere in the file.
-//
-// Returns nil if no such binding exists. Requires ctx.TypeChecker != nil.
-// For let/var resolution, also requires `eval` so we can consult its
-// write-reference cache.
-func resolveBindingInitializer(ident *ast.Node, eval *staticeval.StaticStringEvaluator) *ast.Node {
-	if eval == nil {
-		return nil
-	}
-	initializer, ok := eval.ResolveIdentifierInitializer(ident)
-	if !ok {
-		return nil
-	}
-	init := utils.SkipAssertionsAndParens(initializer)
-	if init == nil {
-		return nil
-	}
-	// Note: we deliberately do NOT resolve identifiers whose initializer is a
-	// regex literal. ESLint's `getStaticValueOrRegex` (from eslint-utils)
-	// explicitly returns null when `getStaticValue` yields a RegExp object —
-	// so `const r = /x/u; new RegExp(r, "")` is NOT analyzed under the
-	// override flags by ESLint. Resolving here would cause us to over-report
-	// on flag-stripping patterns (e.g., the regex literal may be safe under
-	// its own `u` but "misleading" under `""`). The standalone literal
-	// listener still fires on the var-decl initializer, which is enough to
-	// flag genuinely broken patterns.
-	switch init.Kind {
-	case ast.KindStringLiteral,
-		ast.KindNoSubstitutionTemplateLiteral:
-		return init
-	}
-	return nil
 }
 
 func readFlagsArg(args *ast.NodeList, eval *staticeval.StaticStringEvaluator) (flags string, hasFlags bool, known bool) {
@@ -635,16 +598,16 @@ func runDetectorsOnChars(chars []regexChar, flags regexputil.RegexFlags, opts ru
 func appendDetectorMatches(matches []foundMatch, chars []regexChar, flags regexputil.RegexFlags, allowEscape bool) []foundMatch {
 	uvMode := flags.UV()
 
-	// 1. surrogatePairWithoutUFlag (non-uv only)
-	if !uvMode {
-		for i := 1; i < len(chars); i++ {
-			prev, cur := &chars[i-1], &chars[i]
-			if !detectorCharActive(prev, allowEscape) || !detectorCharActive(cur, allowEscape) {
-				continue
-			}
-			if isSurrogatePair(prev.value, cur.value) && !prev.isUBrace && !cur.isUBrace {
-				matches = append(matches, foundMatch{kind: "surrogatePairWithoutUFlag", srcStart: prev.srcStart, srcEnd: cur.srcEnd})
-			}
+	// 1. surrogatePairWithoutUFlag — any uncombined high+low surrogate pair
+	//    where neither char uses `\u{...}` (includes mixed raw+escaped pairs
+	//    that stay separate even under u/v mode, matching ESLint).
+	for i := 1; i < len(chars); i++ {
+		prev, cur := &chars[i-1], &chars[i]
+		if !detectorCharActive(prev, allowEscape) || !detectorCharActive(cur, allowEscape) {
+			continue
+		}
+		if isSurrogatePair(prev.value, cur.value) && !prev.isUBrace && !cur.isUBrace {
+			matches = append(matches, foundMatch{kind: "surrogatePairWithoutUFlag", srcStart: prev.srcStart, srcEnd: cur.srcEnd})
 		}
 	}
 	// 2. surrogatePair (uv only, with at least one \u{...})
@@ -790,7 +753,7 @@ func isIdentityEscapeForm(raw string) bool {
 func emitMatch(ctx rule.RuleContext, m foundMatch, pattern string, makeFixes func() []rule.RuleFix) {
 	msg := rule.RuleMessage{Id: m.kind, Description: messageDescriptionFor(m.kind)}
 	r := core.NewTextRange(m.srcStart, m.srcEnd)
-	if m.kind != "surrogatePairWithoutUFlag" {
+	if m.kind != "surrogatePairWithoutUFlag" || makeFixes == nil {
 		ctx.ReportRange(r, msg)
 		return
 	}

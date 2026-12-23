@@ -58,11 +58,13 @@ comparison explicitly.
 
 ## Differences from upstream
 
-Checks on locally declared object literals are left unchanged when their
-properties are written to, their methods are called, or the object is passed
-to a function, aliased, or used through nested properties.
-This applies even when the write appears after the check. Upstream can report
-some of these cases when it determines the value after the write:
+Checks on plain object literals are only reported when the object is unmodified
+and unescaped (not written to, called, spread, aliased, passed to a function, or
+accessed through nested properties) and its `.length` or `.size` property is
+statically known to be a non-negative integer cardinality. Getters, methods,
+unresolved spreads, prototypes, and dynamic values on plain object literals are
+left unchanged, even when a mutation appears after the check. Upstream can
+report some of these cases when it does not detect a non-collection value:
 
 ```javascript
 const box = { length: -1 };
@@ -71,10 +73,12 @@ if (box.length) {} // Left unchanged by rslint.
 ```
 
 Use an explicit comparison such as `box.length > 0` for these custom objects.
-An unmodified object initialized with `{ length: 2 }` is still checked.
-Uses such as `typeof box` and boolean checks on `box` do not by themselves
-cause its length checks to be skipped.
-Array, string, and collection checks are unaffected by this restriction.
+An unmodified object initialized with `{ length: 2 }` (or
+`{ length: 2, other: unknown }`) is still checked. Uses such as `typeof box` and
+boolean checks on `box` do not by themselves cause its length checks to be
+skipped. Cross-file non-collection values are conservatively left unchanged,
+while built-in arrays, strings, typed arrays, `Map`, `Set`, and DOM collections
+remain checked across files.
 
 Known non-collection values are ignored even when other object properties
 have unknown values. For example, rslint leaves the following check unchanged,
