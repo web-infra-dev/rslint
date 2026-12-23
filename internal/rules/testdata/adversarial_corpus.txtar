@@ -1,0 +1,719 @@
+Adversarial multi-file corpus for TestAllRulesAdversarialCorpus.
+
+Shared ambient declarations and package metadata live under shared/.
+Each mode subtree (strict/, non-strict-null/, recovery/, utf8-crlf/) is layered
+into an in-memory hostfs.OverlayVFS at test time. Line endings for utf8-crlf/
+and the UTF-8 BOM for utf8_bom_crlf.ts are synthesized in Go so repository
+line-ending normalization can never strip them.
+
+-- shared/package.json --
+{
+  "name": "adversarial-corpus",
+  "version": "1.0.0",
+  "type": "module",
+  "dependencies": {
+    "react": "^18.2.0"
+  }
+}
+-- shared/env.d.ts --
+declare namespace JSX {
+  interface Element {}
+  interface IntrinsicElements {
+    [elemName: string]: any;
+  }
+}
+
+declare module "react" {
+  export interface ReactNode {}
+  export type FC<P = {}> = (props: P) => JSX.Element | null;
+  export class Component<P = {}, S = {}> {
+    props: Readonly<P>;
+    state: Readonly<S>;
+    constructor(props: P);
+    setState(partial: Partial<S> | ((prev: Readonly<S>) => Partial<S>)): void;
+    render(): JSX.Element | null;
+  }
+  export function createElement(type: any, props?: any, ...children: any[]): JSX.Element;
+  export function useState<T>(initial: T | (() => T)): [T, (next: T | ((prev: T) => T)) => void];
+  export function useEffect(effect: () => void | (() => void), deps?: readonly unknown[]): void;
+  export function useMemo<T>(factory: () => T, deps?: readonly unknown[]): T;
+  export function useCallback<T extends (...args: any[]) => any>(cb: T, deps?: readonly unknown[]): T;
+  const React: {
+    Component: typeof Component;
+    createElement: typeof createElement;
+    useState: typeof useState;
+    useEffect: typeof useEffect;
+    useMemo: typeof useMemo;
+    useCallback: typeof useCallback;
+  };
+  export default React;
+}
+
+declare module "fs" {
+  export function readFileSync(path: string, encoding: string): string;
+  const fs: { readFileSync: typeof readFileSync };
+  export default fs;
+}
+
+declare module "node:path" {
+  export function join(...parts: string[]): string;
+  const path: { join: typeof join };
+  export default path;
+}
+
+declare function describe(name: string, fn: () => void): void;
+declare namespace describe {
+  function skip(name: string, fn: () => void): void;
+}
+declare function it(name: string, fn: () => void | Promise<void>): void;
+declare function test(name: string, fn: () => void | Promise<void>): void;
+declare namespace test {
+  function skip(name: string, fn: () => void): void;
+  function each<T>(cases: readonly T[]): (name: string, fn: (arg: T) => void) => void;
+}
+declare function beforeEach(fn: () => void | Promise<void>): void;
+declare function afterEach(fn: () => void | Promise<void>): void;
+interface Matchers {
+  toBe(expected: unknown): void;
+  toEqual(expected: unknown): void;
+  toHaveBeenCalled(): void;
+  toHaveBeenCalledWith(...args: unknown[]): void;
+  toThrow(expected?: string | RegExp): void;
+  readonly not: Matchers;
+  readonly resolves: Matchers;
+  readonly rejects: Matchers;
+}
+declare function expect(actual: unknown): Matchers;
+declare namespace expect {
+  function assertions(count: number): void;
+}
+declare const jest: { fn: () => (...args: unknown[]) => unknown };
+declare const rstest: { fn: () => (...args: unknown[]) => unknown };
+-- strict/tsconfig.json --
+{
+  "compilerOptions": {
+    "jsx": "preserve",
+    "target": "esnext",
+    "module": "esnext",
+    "moduleResolution": "bundler",
+    "strict": true,
+    "strictNullChecks": true,
+    "esModuleInterop": true,
+    "lib": ["es2015", "es2017", "esnext", "DOM"],
+    "experimentalDecorators": true,
+    "types": []
+  },
+  "include": ["./**/*"]
+}
+-- strict/types.ts --
+export type Nullable<T> = T | null | undefined;
+export type DeepReadonly<T> = { readonly [K in keyof T]: T[K] extends object ? DeepReadonly<T[K]> : T[K] };
+export type EventKey<T extends string> = `on${Capitalize<T>}`;
+
+export enum Status {
+  Idle = "idle",
+  Loading = "loading",
+  Ready = "ready",
+}
+
+export const enum BitMask {
+  None = 0,
+  Read = 1 << 0,
+  Write = 1 << 1,
+}
+
+export interface Identifiable<T extends string | number = string> {
+  readonly id: T;
+  label?: string;
+}
+
+export interface DisposableHandle {
+  readonly name: string;
+  [Symbol.dispose](): void;
+}
+
+export interface AsyncDisposableHandle {
+  readonly name: string;
+  [Symbol.asyncDispose](): Promise<void>;
+}
+
+export namespace Domain {
+  export interface RecordItem extends Identifiable<number> {
+    status: Status;
+    tags: readonly string[];
+  }
+  export namespace Nested {
+    export type Filter<T> = (item: T) => boolean;
+    export function createFilter<T extends Identifiable>(target: string): Filter<T> {
+      return (item: T) => String(item.id) === target;
+    }
+  }
+}
+
+export function formatRecord(item: Domain.RecordItem): string {
+  return `${item.id}:${item.status}`;
+}
+
+export namespace formatRecord {
+  export const version = 1;
+}
+-- strict/helpers.ts --
+import fs from "fs";
+import path from "node:path";
+import type { AsyncDisposableHandle, DisposableHandle, Domain, Nullable } from "./types";
+import { BitMask, Status } from "./types";
+
+export { formatRecord as renderRecord } from "./types";
+export * from "./types";
+
+export const DEFAULT_PATTERN = /(?<prefix>[a-z]+)\s+([0-9]+)\k<prefix>/giu;
+export const UNICODE_SET_PATTERN = /[\p{ASCII}--[0-9]]+/v;
+export const DOUBLE_SPACE_PATTERN = /foo  bar/g;
+
+export function buildDynamicRegex(source: string): RegExp {
+  const literal = new RegExp("abc+def", "gi");
+  return source.length > 0 ? new RegExp(source, "u") : literal;
+}
+
+export function tagTemplate(strings: TemplateStringsArray, ...values: unknown[]): string {
+  return strings.reduce((acc, chunk, index) => acc + chunk + String(values[index] ?? ""), "");
+}
+
+export function makeDisposable(name: string): DisposableHandle {
+  return {
+    name,
+    [Symbol.dispose]() {
+      void name;
+    },
+  };
+}
+
+export function makeAsyncDisposable(name: string): AsyncDisposableHandle {
+  return {
+    name,
+    async [Symbol.asyncDispose]() {
+      await Promise.resolve(name);
+    },
+  };
+}
+
+export function runWithUsing(items: readonly DisposableHandle[]): string {
+  using primary = makeDisposable("primary");
+  let summary = primary.name;
+  for (using item of items) {
+    summary = `${summary},${item.name}`;
+  }
+  return summary;
+}
+
+export async function runWithAwaitUsing(items: readonly AsyncDisposableHandle[]): Promise<string> {
+  await using primary = makeAsyncDisposable("async-primary");
+  const joined = path.join("dir", primary.name);
+  let last = joined;
+  for await (await using item of items) {
+    last = tagTemplate`item=${item.name};prev=${last}`;
+  }
+  return last;
+}
+
+export async function promiseShowcase(input: Nullable<string>): Promise<number> {
+  const raw = new Promise<string>((resolve, reject) => {
+    if (input == null) {
+      reject(new Error("missing input"));
+      return;
+    }
+    resolve(fs.readFileSync(input, "utf8"));
+  });
+
+  const chained = raw
+    .then((value) => value.trim())
+    .catch((err: unknown) => {
+      if (err instanceof Error) {
+        return err.message;
+      }
+      return "fallback";
+    })
+    .finally(() => {
+      void BitMask.Read;
+    });
+
+  const [first, second] = await Promise.all([chained, Promise.resolve(Status.Ready)]);
+  return first.length + second.length;
+}
+
+export function buildRecord(id: number): Domain.RecordItem {
+  return { id, status: Status.Idle, tags: ["a", "b"] };
+}
+-- strict/core.ts --
+import * as helpers from "./helpers";
+import type { Domain, Identifiable, Nullable } from "./helpers";
+import { Status, makeDisposable, promiseShowcase, renderRecord } from "./helpers";
+
+function trackClass<T extends new (...args: any[]) => object>(ctor: T): T {
+  return ctor;
+}
+
+function trackMember(
+  _target: object,
+  _propertyKey: string | symbol,
+  descriptor?: PropertyDescriptor,
+): PropertyDescriptor | void {
+  return descriptor;
+}
+
+function trackParam(_target: object, _propertyKey: string | symbol | undefined, _index: number): void {}
+
+export abstract class BaseService<T extends Identifiable<number>> {
+  static readonly instances: number[] = [];
+  static {
+    BaseService.instances.push(0);
+  }
+
+  #secret = 42;
+  #label: string;
+
+  constructor(public readonly serviceId: number, label: string) {
+    this.#label = label;
+  }
+
+  abstract describe(): string;
+
+  inspectSecret(mirror: typeof this.#secret): number {
+    return this.#secret + mirror;
+  }
+
+  get label(): string {
+    return this.#label;
+  }
+
+  set label(next: string) {
+    this.#label = next.trim();
+  }
+}
+
+@trackClass
+export class ConcreteService extends BaseService<Domain.RecordItem> implements Identifiable<number> {
+  readonly id: number;
+  accessor count = 0;
+
+  constructor(id: number, label: string) {
+    super(id, label);
+    this.id = id;
+  }
+
+  @trackMember
+  override describe(): string {
+    return `${this.id}:${this.label}:${this.count}`;
+  }
+
+  @trackMember
+  update(@trackParam delta: number): number {
+    this.count += delta;
+    return this.count;
+  }
+}
+
+export function overloaded<T extends string>(value: T): T;
+export function overloaded<T extends number>(value: T): T[];
+export function overloaded(value: string | number): string | number[] {
+  if (typeof value === "string") {
+    return value;
+  }
+  return [value];
+}
+
+export function expressionsAndAssertions(
+  maybeObj: Nullable<{ nested?: { run?: (n: number) => string }; items?: number[] }>,
+  raw: unknown,
+): string {
+  const fromChain = maybeObj?.nested?.run?.(1) ?? "none";
+  const fromIndex = maybeObj?.items?.[0];
+  const assertedAs = (raw as unknown as string);
+  const assertedAngle = (<string>(raw));
+  const checkedSatisfies = (({ a: 1, b: fromChain }) satisfies Record<string, unknown>);
+  const nonNull = (maybeObj?.nested)!;
+
+  let a = 0;
+  let b = 1;
+  a ||= 2;
+  b &&= 3;
+  let c: number | undefined;
+  c ??= fromIndex ?? 4;
+
+  ([a, b] = [b, a]);
+  const { a: firstVal, ...restObj } = checkedSatisfies;
+  const sparse = [1, , 3];
+  const big = 1_000n;
+
+  let acc = Number(big) + firstVal + a + b + c + sparse.length;
+  outer: for (let i = 0; i < 3; i++) {
+    if (i === 1) {
+      continue outer;
+    }
+    switch (i) {
+      case 0:
+        acc += 1;
+        break;
+      case 2:
+        acc += 2;
+        break;
+      default:
+        acc += 0;
+    }
+  }
+
+  for (const key in restObj) {
+    if (Object.prototype.hasOwnProperty.call(restObj, key)) {
+      acc += key.length;
+    }
+  }
+
+  let tries = 0;
+  while (tries < 2) {
+    tries++;
+  }
+  do {
+    tries--;
+  } while (tries > 0);
+
+  void promiseShowcase(assertedAs);
+  void nonNull;
+  const rec = helpers.buildRecord(acc);
+  return renderRecord(rec) + assertedAngle + String(Status.Ready) + helpers.runWithUsing([makeDisposable("x")]);
+}
+
+export function* syncGen(limit: number): Generator<number, void, unknown> {
+  for (let i = 0; i < limit; i++) {
+    yield i;
+  }
+}
+
+export async function* asyncGen(items: readonly number[]): AsyncGenerator<number, void, unknown> {
+  for (const item of items) {
+    yield await Promise.resolve(item * 2);
+  }
+}
+-- strict/component.tsx --
+import React, { useCallback, useEffect, useMemo, useState } from "react";
+import type { Domain, Nullable } from "./types";
+import { Status } from "./types";
+import { renderRecord } from "./helpers";
+
+export interface PanelProps {
+  readonly item: Domain.RecordItem;
+  readonly subtitle?: Nullable<string>;
+  readonly onSelect: (id: number) => void;
+  readonly htmlSnippet?: string;
+}
+
+function useCounter(initial: number): [number, () => void] {
+  const [count, setCount] = useState(initial);
+  const inc = useCallback(() => {
+    setCount((prev) => prev + 1);
+  }, []);
+  return [count, inc];
+}
+
+export const Panel: React.FC<PanelProps> = ({ item, subtitle, onSelect, htmlSnippet, ...rest }) => {
+  const [count, inc] = useCounter(0);
+  const title = useMemo(() => renderRecord(item), [item]);
+
+  useEffect(() => {
+    if (count > 0) {
+      onSelect(item.id);
+    }
+  }, [count, item.id, onSelect]);
+
+  const dynamicStyle = { color: "navy", fontWeight: 600 };
+  const rawHtml = { __html: htmlSnippet ?? "<b>safe</b>" };
+
+  return (
+    <>
+      {/* Header comment inside JSX */}
+      <section {...rest} aria-label="record panel" style={dynamicStyle}>
+        <h1>{title} &amp; {subtitle ?? "default"} &nbsp; &#39;quoted&#39; &quot;text&quot;</h1>
+        {item.status === Status.Ready && <span data-count={count}>Ready</span>}
+        <img src="/badge.png" alt="status badge" />
+        <a href="https://example.com" rel="noreferrer" target="_blank">
+          Docs
+        </a>
+        <div role="button" tabIndex={0} onClick={inc} onKeyDown={inc}>
+          Increment ({count})
+        </div>
+        <ul>
+          {item.tags.map((tag) => (
+            <li key={tag}>{tag}</li>
+          ))}
+        </ul>
+        <div dangerouslySetInnerHTML={rawHtml} />
+      </section>
+    </>
+  );
+};
+
+export class LegacyWidget extends React.Component<{ name: string }, { active: boolean }> {
+  state = { active: false };
+
+  toggle = (): void => {
+    this.setState((prev) => ({ active: !prev.active }));
+  };
+
+  override render() {
+    return React.createElement(
+      "button",
+      { type: "button", onClick: this.toggle },
+      `${this.props.name}:${String(this.state.active)}`,
+    );
+  }
+}
+-- strict/suite.test.ts --
+import { ConcreteService, expressionsAndAssertions, overloaded } from "./core";
+import { buildRecord, promiseShowcase } from "./helpers";
+
+describe("adversarial service suite", () => {
+  let service: ConcreteService;
+
+  beforeEach(() => {
+    service = new ConcreteService(1, "alpha");
+  });
+
+  afterEach(() => {
+    service.update(0);
+  });
+
+  it("handles overloads and records", async () => {
+    expect.assertions(3);
+    const spy = jest.fn();
+    const rsSpy = rstest.fn();
+    spy(overloaded("hi"));
+    rsSpy(overloaded(7));
+
+    expect(service.describe()).toBe("1:alpha:0");
+    expect(spy).toHaveBeenCalled();
+    await expect(promiseShowcase(null)).rejects.toThrow("missing input");
+  });
+
+  test.each([1, 2, 3])("builds record %i", (id) => {
+    const rec = buildRecord(id);
+    expect(rec.id).toEqual(id);
+  });
+
+  test.skip("placeholder skipped test", () => {
+    expect(expressionsAndAssertions(null, "raw")).toBe("x");
+  });
+});
+-- strict/autofix_stress.ts --
+import { Status as Status } from "./types";
+
+var legacyCount = 1;
+let neverReassigned = "hello";
+const objProp = { legacyCount: legacyCount, method: function () { return neverReassigned; } };
+
+export function autofixPlayground(flag: boolean, items: string[], text: string): unknown {
+  if (!!flag) {
+    const redundantTernary = flag ? true : false;
+    if (0 === legacyCount) {
+      return redundantTernary;
+    } else {
+      return "prefix-" + neverReassigned + "-" + objProp["legacyCount"];
+    }
+  }
+
+  let total = 2;
+  total = total + Math.pow(2, 3);
+  const arr = new Array<string>("a", "b");
+  const plain = new Object();
+  const copied = Object.assign({}, plain, { total });
+  const hasItem = items.indexOf("a") !== -1;
+  const firstMatch = items.filter((item) => { return item.length > 0; })[0];
+  const mapped = items.map(function (item) { return item.trim(); });
+  const sliced = items.slice(0);
+  const negativeSlice = items.slice(0, items.length - 1);
+  const starts = text.slice(0, 3) === "foo";
+  const trimmed = text.trimLeft().trimRight();
+  const isNullish = firstMatch == null;
+  const arrayType: Array<string> = mapped;
+  const recordType: { [key: string]: number } = { a: 1 };
+  const emptyObj: {} = copied;
+
+  if (hasItem) return sliced.length + negativeSlice.length + arr.length;
+  void starts;
+  void trimmed;
+  void isNullish;
+  void arrayType;
+  void recordType;
+  void emptyObj;
+  void Status.Idle;
+  return total;
+}
+-- non-strict-null/tsconfig.json --
+{
+  "compilerOptions": {
+    "jsx": "preserve",
+    "target": "esnext",
+    "module": "esnext",
+    "moduleResolution": "bundler",
+    "strict": true,
+    "strictNullChecks": false,
+    "esModuleInterop": true,
+    "lib": ["es2015", "es2017", "esnext", "DOM"],
+    "experimentalDecorators": true,
+    "types": []
+  },
+  "include": ["./**/*"]
+}
+-- non-strict-null/nullable.ts --
+export interface Profile {
+  id: string;
+  nickname?: string | null;
+  meta?: {
+    score?: number | null;
+    compute?: (n?: number) => string | undefined;
+  } | null;
+}
+
+export function evaluateNullable(profile: Profile | null | undefined, flag?: boolean): string {
+  const uninitialized: string = null;
+  const maybeUndef: number = undefined;
+  const coalesced = profile?.nickname ?? uninitialized ?? "anon";
+  const chained = profile?.meta?.compute?.(maybeUndef);
+  const nonNullScore = profile!.meta!.score!;
+
+  if (profile == null) {
+    return coalesced;
+  }
+  if (profile.nickname) {
+    return profile.nickname + String(nonNullScore);
+  }
+  if (typeof profile.meta === "object" && flag) {
+    return chained || coalesced;
+  }
+  return coalesced;
+}
+
+export class NullableHolder {
+  value: string | null = null;
+  callback: ((x: number) => void) | undefined = undefined;
+
+  async load(input: Promise<string | null> | null): Promise<string> {
+    if (!input) {
+      return this.value ?? "empty";
+    }
+    const resolved = await input;
+    this.value = resolved;
+    this.callback?.(resolved ? resolved.length : 0);
+    return resolved ?? "none";
+  }
+}
+-- non-strict-null/nullable_view.tsx --
+import React from "react";
+import type { Profile } from "./nullable";
+import { evaluateNullable } from "./nullable";
+
+export function NullableView(props: { profile?: Profile | null; emptyLabel?: string | null }) {
+  const label = evaluateNullable(props.profile, Boolean(props.emptyLabel));
+  const fallback: string = null;
+  return (
+    <div title={props.profile?.nickname ?? fallback}>
+      {props.profile?.nickname && <span>{props.profile.nickname}</span>}
+      <p>{label}</p>
+    </div>
+  );
+}
+-- recovery/broken-imports-and-decls.ts --
+import { from "mod";
+const = ;
+let brokenType: = 123;
+export { from "mod";
+export default ;
+type BrokenObj = { a: ; b?: };
+enum BrokenEnum { = 1 }
+namespace BrokenNs { export const }
+function broken(a: , b = ) {
+  return a + ;
+}
+class Broken extends {
+  #x = ;
+  get () { return }
+}
+interface BadHeritage extends (Base<>) {
+  method(arg: ): ;
+}
+-- recovery/broken-exprs-and-control.ts --
+if (a && ) {
+  for (const of ) {
+    switch (x) {
+      case :
+        break;
+    }
+  }
+}
+const arrow = () => ;
+const arr = [1, , ...];
+const obj = { a:, []: 1 };
+const wrapped = ((a as ) satisfies )!;
+async function brokenAwait() {
+  try {
+    await ;
+  } catch (err) {
+    throw ;
+  }
+}
+const unclosed = fn((1 + 2, [3, 4;
+-- recovery/broken-jsx-and-comments.tsx --
+import React from "react";
+export function BrokenComponent({ a, }: { a?: { b?: () => string } }) {
+  return <div className={a><span attr= >{a?.b(</span>/* unclosed comment
+-- utf8-crlf/utf8_crlf.ts --
+// 🚀 顶部注释 — café 日本語 한국어
+/* 多行注释: 👨‍👩‍👧‍👦 𝕏 € — résumé */
+var 遗留标记 = "café 🚀";
+let 不可变中文 = "中文 🎉";
+export const 常量名 = (/* 左 */ ("中文 🎉" /* 中 */ + /* 右 */ "café 🚀") /* 尾 */);
+export const 模板 = `前 ${/* 注释 */ (常量名)} — 日本語 🧪 后`;
+export const 正则 = /café\s+中文🚀+/gu;
+
+export function 计算结果(
+  /* 参数1 */ 输入值: number,
+  /* 参数2 */ 偏置 = (/* 默认 */ (1 + 2)),
+): number {
+  let 临时 = (/* 外层 */ (/* 内层 */ 输入值 + 偏置 /* 内尾 */) /* 外尾 */);
+  const 映射表 = { 不可变中文: 不可变中文, 标签: 遗留标记 };
+  const 列表: Array<string> = ["🚀", "日本語", 映射表["标签"]];
+  const 存在 = 列表.indexOf("🚀") !== -1;
+  const 变换 = 列表.map((项) => { return 项 + "—🎉"; });
+  if /* 条件前 */ (!!(存在 && (0 === 临时))) /* 条件后 */ {
+    // 行内注释: Ω — 🎉
+    return /* 返回注释 🚀 */ (((变换.length * 2)));
+  } else {
+    return (/* 兜底 */ (临时 > 0 ? true : false) ? 临时 : 0);
+  }
+}
+
+export class 数据容器 {
+  readonly 标签 = "标签—🏷️";
+  #内部 = (/* 私有 */ (42));
+
+  读取(/* 注释 */ 系数: number): string {
+    const 值 = (((this.#内部) + (系数)));
+    return `${this.标签}:${值}:🚀`;
+  }
+}
+-- utf8-crlf/utf8_crlf_view.tsx --
+// 🎉 TSX UTF-8 + CRLF 文件
+import React from "react";
+import { 常量名, 计算结果 } from "./utf8_crlf";
+
+export function 视图组件(props: { /* 注释 */ 标题: string; 数量: number }) {
+  const 结果 = (/* 计算 */ (计算结果(/* a */ props.数量 /* b */)));
+  return (
+    /* JSX 注释 🚀 */
+    <div title={/* 属性注释 */ ("中文—" + props.标题 + "🎉")} data-tag="café—Ω">
+      {/* 组件内部注释 日本語 🧪 */}
+      <span>{((常量名))} &amp; {((结果))} 🚀</span>
+    </div>
+  );
+}
+-- utf8-crlf/utf8_bom_crlf.ts --
+// BOM + UTF-8 + CRLF — 🚀 中文
+export const bomValue = (/* keep */ ("café 🎉"));
