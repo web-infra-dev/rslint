@@ -2,10 +2,12 @@ package utils
 
 import (
 	"strings"
+	"unicode/utf8"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	internalUtils "github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
 )
 
 // SpecifierRemovalRange spans the specifier at index together with the comma
@@ -37,6 +39,17 @@ func specifierListEnd(sourceFile *ast.SourceFile, elements []*ast.Node, index in
 	return len(sourceFile.Text())
 }
 
+func lineCommentEnd(rest string) (end int, terminated bool) {
+	for i := 2; i < len(rest); {
+		r, size := utf8.DecodeRuneInString(rest[i:])
+		if ecmascript.IsLineTerminator(r) {
+			return i, true
+		}
+		i += size
+	}
+	return len(rest), false
+}
+
 func commentsEnd(text string, start int, limit int) int {
 	if start < 0 || limit > len(text) || start >= limit {
 		return start
@@ -44,26 +57,26 @@ func commentsEnd(text string, start int, limit int) int {
 	end := start
 	for position := start; position < limit; {
 		rest := text[position:limit]
-		switch {
-		case rest[0] == ' ' || rest[0] == '\t' || rest[0] == '\r' || rest[0] == '\n':
-			position++
-		case strings.HasPrefix(rest, "//"):
-			length := strings.IndexByte(rest, '\n')
-			if length < 0 {
-				length = len(rest)
-			}
+		if strings.HasPrefix(rest, "//") {
+			length, _ := lineCommentEnd(rest)
 			position += length
 			end = position
-		case strings.HasPrefix(rest, "/*"):
-			length := strings.Index(rest, "*/")
+			continue
+		}
+		if strings.HasPrefix(rest, "/*") {
+			length := strings.Index(rest[2:], "*/")
 			if length < 0 {
 				return end
 			}
-			position += length + 2
+			position += length + 4
 			end = position
-		default:
-			return end
+			continue
 		}
+		if r, size := utf8.DecodeRuneInString(rest); ecmascript.IsWhiteSpaceOrLineTerminator(r) {
+			position += size
+			continue
+		}
+		return end
 	}
 	return end
 }
@@ -97,19 +110,21 @@ func separatorComma(text string, start int, end int) int {
 		case rest[0] == ',':
 			return position
 		case strings.HasPrefix(rest, "//"):
-			length := strings.IndexByte(rest, '\n')
-			if length < 0 {
+			length, terminated := lineCommentEnd(rest)
+			if !terminated {
 				return -1
 			}
-			position += length + 1
+			_, size := utf8.DecodeRuneInString(rest[length:])
+			position += length + size
 		case strings.HasPrefix(rest, "/*"):
-			length := strings.Index(rest, "*/")
+			length := strings.Index(rest[2:], "*/")
 			if length < 0 {
 				return -1
 			}
-			position += length + 2
+			position += length + 4
 		default:
-			position++
+			_, size := utf8.DecodeRuneInString(rest)
+			position += size
 		}
 	}
 	return -1

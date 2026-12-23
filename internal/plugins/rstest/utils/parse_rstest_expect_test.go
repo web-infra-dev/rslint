@@ -6,10 +6,12 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/plugins/rstest/fixtures"
 	rstestUtils "github.com/web-infra-dev/rslint/internal/plugins/rstest/utils"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 // describeParsedExpect canonicalizes a parse result so the probe below can
@@ -1405,9 +1407,73 @@ func TestParseRstestFnCallIgnoresMutableRequireNamespace(t *testing.T) {
 		[]rule_tester.ValidTestCase{
 			{Code: `let r = require('@rstest/core'); r = customRunner; r.test.only('case', () => {});`},
 			{Code: `var r = require('@rstest/core'); r = customRunner; r.test('case', () => {});`},
+			{Code: `let r = require('@rstest/core'); r = customRunner; (r as any).test('case', () => {});`},
+			{Code: `var r = require('@rstest/core'); var r = customRunner; r.test('case', () => {});`},
 		},
-		[]rule_tester.InvalidTestCase{},
+		[]rule_tester.InvalidTestCase{
+			{
+				Code:   `let r = require('@rstest/core'); r.test('case', () => {});`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "fnCall", Message: "fn=true"}},
+			},
+			{
+				Code:   `var r = require('@rstest/core'); r.describe('suite', () => {});`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "fnCall", Message: "fn=true"}},
+			},
+			{
+				Code:   `const myTest = test!.extend({}); myTest('case', () => {});`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "fnCall", Message: "fn=true"}},
+			},
+			{
+				Code:   `const cases = (test as typeof test).each([1, 2]); cases('case %i', () => {});`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "fnCall", Message: "fn=true"}},
+			},
+		},
 	)
+}
+
+func TestGlobalExpectAndAssertRecognizedWithAmbientOverloads(t *testing.T) {
+	root := fixtures.GetRootDir()
+	const ambientGlobals = `
+declare function expect<T>(actual: T): { toBe(expected: T): void };
+declare function expect(actual: unknown, message?: string): { toBe(expected: unknown): void };
+declare function assert(value: unknown, message?: string): asserts value;
+declare const assert: {
+  (value: unknown, message?: string): asserts value;
+  equal(actual: unknown, expected: unknown): void;
+};
+`
+	root.FS = hostfs.NewOverlayVFS(root.FS, map[string]string{
+		tspath.ResolvePath(root.Dir, "ambient-globals.d.ts"): ambientGlobals,
+		tspath.ResolvePath(root.Dir, "tsconfig.ambient.json"): `{
+  "extends": "./tsconfig.json",
+  "include": ["*.ts", "*.d.ts"]
+}`,
+	})
+
+	t.Run("expect", func(t *testing.T) {
+		rule_tester.RunRuleTester(
+			root, "tsconfig.ambient.json", t, &expectParseProbe,
+			[]rule_tester.ValidTestCase{},
+			[]rule_tester.InvalidTestCase{
+				{
+					Code:   `expect(1).toBe(1);`,
+					Errors: parsedExpectError("entry=expect head=true modifiers=[] matcher=toBe reason=none static=false"),
+				},
+			},
+		)
+	})
+	t.Run("assert", func(t *testing.T) {
+		rule_tester.RunRuleTester(
+			root, "tsconfig.ambient.json", t, &assertIdentityProbe,
+			[]rule_tester.ValidTestCase{},
+			[]rule_tester.InvalidTestCase{
+				{
+					Code:   `assert.equal(1, 1);`,
+					Errors: []rule_tester.InvalidTestCaseError{{MessageId: "assertCall", Message: "assert=true"}},
+				},
+			},
+		)
+	})
 }
 
 func TestShouldRstestExpectBeAwaited(t *testing.T) {

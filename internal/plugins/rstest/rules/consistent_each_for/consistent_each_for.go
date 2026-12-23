@@ -52,9 +52,9 @@ func parseOptions(rawOptions []any) preferences {
 }
 
 // registrationName returns the option key that governs a parsed registration.
-// A suite is always governed by `describe`, including when it was reached as
-// `test.describe`, where the resolved name stays `test`; a test is governed by
-// whichever of `test` and `it` it was written with.
+// A suite is always governed by `describe`, including Playwright's
+// `test.describe`; a test is governed by whichever of `test` and `it` it was
+// written with.
 func registrationName(parsed *rstestUtils.ParsedRstestFnCall) (string, bool) {
 	switch parsed.Kind {
 	case rstestUtils.RstestFnTypeDescribe:

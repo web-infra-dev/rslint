@@ -13,16 +13,13 @@ import (
 // they live here rather than being copied per rule.
 
 // MatcherCall returns the call expression that directly invokes entry's
-// accessor, or nil when the accessor is not called.
+// member accessor through optional parentheses, or nil when the accessor is
+// not directly called.
 //
-// MemberEntry.Call cannot be used for this. GetMemberEntries marks the last
-// entry of a callee chain as invoked, so each enclosing call overwrites the
-// field: for `expect(fn).toBe(true)()` the matcher entry ends up carrying the
-// outer call, whose parentheses hold no matcher argument list at all. Editing
-// that call's arguments would touch the wrong text. Walking up from the
-// accessor instead always lands on the call the matcher name is the callee of,
-// and stops at it. Parentheses around the callee are transparent, matching how
-// the chain was parsed in the first place.
+// Walking strictly from the accessor through parentheses excludes calls
+// applied to tagged templates or wrapped in erased TypeScript assertions
+// (matching how ordinary matcher edits parse the chain) and guarantees the
+// returned call owns the matcher's argument list.
 func MatcherCall(entry *ParsedRstestFnMemberEntry) *ast.Node {
 	return testFramework.InvokedAccessorCall(entry)
 }

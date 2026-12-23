@@ -34,6 +34,12 @@ func TestNoImportingRstestGlobalsExtras(t *testing.T) {
 			// ---- Real-user: a comma inside a comment is not the separator ----
 			{Code: `import { defineConfig, /* comma, in comment */ expect } from '@rstest/core';`, Output: []string{`import { defineConfig } from '@rstest/core';`}, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "noImportingRstestGlobals", Line: 1, Column: 48}}},
 			{Code: `import { expect /* comma, in comment */, defineConfig } from '@rstest/core';`, Output: []string{`import { defineConfig } from '@rstest/core';`}, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "noImportingRstestGlobals", Line: 1, Column: 10}}},
+			// ECMAScript line terminators (\r, \r\n, \u2028, \u2029) terminate // comments.
+			{Code: "import { defineConfig // note, fake\r, expect } from '@rstest/core';", Output: []string{"import { defineConfig // note, fake\r } from '@rstest/core';"}, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "noImportingRstestGlobals", Line: 2, Column: 3}}},
+			{Code: "import { defineConfig // note, fake\u2028, expect } from '@rstest/core';", Output: []string{"import { defineConfig // note, fake\u2028 } from '@rstest/core';"}, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "noImportingRstestGlobals", Line: 2, Column: 3}}},
+			{Code: "import { defineConfig // note, fake\u2029, expect } from '@rstest/core';", Output: []string{"import { defineConfig // note, fake\u2029 } from '@rstest/core';"}, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "noImportingRstestGlobals", Line: 2, Column: 3}}},
+			{Code: "import { defineConfig, expect // note\r\n} from '@rstest/core';", Output: []string{"import { defineConfig\r\n} from '@rstest/core';"}, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "noImportingRstestGlobals", Line: 1, Column: 24}}},
+			{Code: "import { defineConfig, expect // note\u2028, type Mock } from '@rstest/core';", Output: []string{"import { defineConfig\u2028, type Mock } from '@rstest/core';"}, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "noImportingRstestGlobals", Line: 1, Column: 24}}},
 			// ---- Real-user: a default import survives the named binding removal ----
 			// The removal range ends at the end of the named-bindings node, which
 			// covers the closing brace, so only the default binding is left.

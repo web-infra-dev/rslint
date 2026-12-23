@@ -30,6 +30,10 @@ func TestExpectExpectRule(t *testing.T) {
 			{Code: `it("should pass", myTest); function myTest() { expect(true).toBeDefined() }`},
 			{Code: `function myTest() { expect(true).toBeDefined() } it("should pass", myTest);`},
 			{Code: `const myTest = () => expect(true).toBeDefined(); it("should pass", myTest);`},
+			{Code: `const myTest = (() => { expect(true).toBeDefined(); }) as () => void; it("should pass", myTest);`},
+			{Code: `const myTest = (() => { expect(true).toBeDefined(); }) satisfies () => void; it("should pass", myTest);`},
+			{Code: `const myTest = (() => { expect(true).toBeDefined(); })!; it("should pass", myTest);`},
+			{Code: `const myTest = <() => void>(() => { expect(true).toBeDefined(); }); it("should pass", myTest);`},
 			{
 				Code: `
         it("first passes", sharedAssertion);

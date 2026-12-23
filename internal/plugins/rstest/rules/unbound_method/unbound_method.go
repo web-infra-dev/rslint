@@ -9,6 +9,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
+	testFramework "github.com/web-infra-dev/rslint/internal/utils/test_framework"
 	"github.com/web-infra-dev/rslint/internal/utils/typeutil"
 )
 
@@ -98,11 +99,11 @@ var UnboundMethodRule = rule.Rule{
 					!isNonInvokingMatcher(matcher.Name) {
 					return false
 				}
-				if usesCustomEqualityTesters(matcher.Name) && matcher.Entry.Call != nil {
+				if matcherCall := testFramework.DirectMemberCall(&matcher.Entry); usesCustomEqualityTesters(matcher.Name) && matcherCall != nil {
 					if asymmetricMatchers == nil {
 						asymmetricMatchers = newAsymmetricMatcherAnalysis(ctx, analysis)
 					}
-					if asymmetricMatchers.matcherMayInvokeReceived(matcher.Name, matcher.Entry.Call) {
+					if asymmetricMatchers.matcherMayInvokeReceived(matcher.Name, matcherCall) {
 						return false
 					}
 				}

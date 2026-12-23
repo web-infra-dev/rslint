@@ -15,7 +15,7 @@ var PreferComparisonMatcherRule = shared.NewRule(shared.Config{
 		analysis := jestUtils.GetJestCallAnalysis(ctx)
 		return func(node *ast.Node) *shared.ExpectCall {
 			parsed := analysis.ParseExpectCall(node)
-			if parsed == nil || parsed.MatcherEntry == nil || parsed.MatcherEntry.Call != node {
+			if parsed == nil || parsed.MatcherEntry == nil || testFramework.InvokedAccessorCall(parsed.MatcherEntry) != node {
 				return nil
 			}
 			head := ast.WalkUpParenthesizedExpressions(parsed.Head.Local.Node.Parent)

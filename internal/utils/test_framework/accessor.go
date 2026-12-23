@@ -110,8 +110,9 @@ func AccessorReceiverAndParent(entry *MemberEntry) (*ast.Node, *ast.Node) {
 // DirectMemberCall returns the CallExpression that directly invokes entry's
 // member expression (or identifier, when entry is the root of a call chain),
 // unwrapping parentheses and erased TypeScript assertion wrappers. Unlike
-// MemberEntry.Call, it is not overwritten by subsequent chained calls such as
-// `expect(p).resolves.toBe(1)()` or `expect()(1).toBe(1)`.
+// MemberEntry.Call, it walks directly from entry's AST node and returns nil
+// when the call was applied to a tagged template rather than to the member
+// itself (such as `it.each`table`('name', fn)`).
 func DirectMemberCall(entry *MemberEntry) *ast.Node {
 	if entry == nil || entry.Node == nil {
 		return nil

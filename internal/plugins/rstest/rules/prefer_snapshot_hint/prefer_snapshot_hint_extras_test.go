@@ -82,6 +82,8 @@ func TestPreferSnapshotHintExtras(t *testing.T) {
 		{Code: "expect('x').toBe('x').and.not.toMatchSnapshot();", Options: []any{"always"}},
 		{Code: "expect('x').not.toBe('y').and.toMatchSnapshot();", Options: []any{"always"}},
 		{Code: "expect('x').toBe('x').and.not.toMatchSnapshot().and.toMatchSnapshot();", Options: []any{"always"}},
+		// Chained invocation after a hinted snapshot keeps the matcher's own hint argument.
+		{Code: "expect(value).toMatchSnapshot(\"hint\")();", Options: []any{"always"}},
 	}, []rule_tester.InvalidTestCase{
 		// Locks in missingHint: non-string single argument
 		{Code: "expect(value).toMatchSnapshot({});", Options: []any{"always"}, Errors: []rule_tester.InvalidTestCaseError{
@@ -247,6 +249,10 @@ func TestPreferSnapshotHintExtras(t *testing.T) {
 		}},
 		// A valid snapshot before a later negated one remains independently checked.
 		{Code: "expect(value).toMatchSnapshot().and.not.toMatchSnapshot();", Options: []any{"always"}, Errors: []rule_tester.InvalidTestCaseError{
+			{MessageId: "missingHint", Message: "You should provide a hint for this snapshot", Line: 1, Column: 15, EndLine: 1, EndColumn: 30},
+		}},
+		// Chained invocation after a snapshot without a hint still checks the matcher's own call.
+		{Code: "expect(value).toMatchSnapshot()();", Options: []any{"always"}, Errors: []rule_tester.InvalidTestCaseError{
 			{MessageId: "missingHint", Message: "You should provide a hint for this snapshot", Line: 1, Column: 15, EndLine: 1, EndColumn: 30},
 		}},
 	})

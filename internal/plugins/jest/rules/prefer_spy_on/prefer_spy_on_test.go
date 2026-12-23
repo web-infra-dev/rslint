@@ -160,6 +160,108 @@ func TestPreferSpyOnRule(t *testing.T) {
 					{MessageId: "useJestSpyOn", Line: 1, Column: 1, EndLine: 1, EndColumn: 30},
 				},
 			},
+			{
+				Code:   `(obj.foo) = jest.fn()`,
+				Output: []string{`jest.spyOn(obj, 'foo').mockImplementation()`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "useJestSpyOn", Line: 1, Column: 1, EndLine: 1, EndColumn: 22},
+				},
+			},
+			{
+				Code:   `((obj.foo)) = jest.fn()`,
+				Output: []string{`jest.spyOn(obj, 'foo').mockImplementation()`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "useJestSpyOn", Line: 1, Column: 1, EndLine: 1, EndColumn: 24},
+				},
+			},
+			{
+				Code:   `obj.a = ((jest.fn()).mockReturnValue(1))`,
+				Output: []string{`jest.spyOn(obj, 'a').mockImplementation().mockReturnValue(1)`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "useJestSpyOn", Line: 1, Column: 1, EndLine: 1, EndColumn: 41},
+				},
+			},
+			{
+				Code:   `obj.a = (((jest.fn()).mockReturnValue(1)).mockName('x'))`,
+				Output: []string{`jest.spyOn(obj, 'a').mockImplementation().mockReturnValue(1).mockName('x')`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "useJestSpyOn", Line: 1, Column: 1, EndLine: 1, EndColumn: 57},
+				},
+			},
+			{
+				Code:   `obj.a = (jest.fn()['mockReturnValue'](1))`,
+				Output: []string{`jest.spyOn(obj, 'a').mockImplementation()['mockReturnValue'](1)`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "useJestSpyOn", Line: 1, Column: 1, EndLine: 1, EndColumn: 42},
+				},
+			},
+			{
+				Code:   `(obj.a) = ((jest.fn()).mockReturnValue(1))`,
+				Output: []string{`jest.spyOn(obj, 'a').mockImplementation().mockReturnValue(1)`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "useJestSpyOn", Line: 1, Column: 1, EndLine: 1, EndColumn: 43},
+				},
+			},
+			{
+				Code:   `(obj.a = jest.fn())`,
+				Output: []string{`(jest.spyOn(obj, 'a').mockImplementation())`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "useJestSpyOn", Line: 1, Column: 2, EndLine: 1, EndColumn: 19},
+				},
+			},
+			{
+				Code:   `function f() { return(obj.foo) = jest.fn(); }`,
+				Output: []string{`function f() { return jest.spyOn(obj, 'foo').mockImplementation(); }`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "useJestSpyOn", Line: 1, Column: 22, EndLine: 1, EndColumn: 43},
+				},
+			},
+			{
+				Code:   `function* f() { yield(obj.foo) = jest.fn(); }`,
+				Output: []string{`function* f() { yield jest.spyOn(obj, 'foo').mockImplementation(); }`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "useJestSpyOn", Line: 1, Column: 22, EndLine: 1, EndColumn: 43},
+				},
+			},
+			{
+				Code:   `throw(obj.foo) = jest.fn();`,
+				Output: []string{`throw jest.spyOn(obj, 'foo').mockImplementation();`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "useJestSpyOn", Line: 1, Column: 6, EndLine: 1, EndColumn: 27},
+				},
+			},
+			{
+				Code:   `export default(obj.foo) = jest.fn();`,
+				Output: []string{`export default jest.spyOn(obj, 'foo').mockImplementation();`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "useJestSpyOn", Line: 1, Column: 15, EndLine: 1, EndColumn: 36},
+				},
+			},
+			{
+				Code: `(/* keep */ obj.foo) = jest.fn()`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "useJestSpyOn", Line: 1, Column: 1, EndLine: 1, EndColumn: 33},
+				},
+			},
+			{
+				Code: `obj.a = (/* keep */ jest.fn())`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "useJestSpyOn", Line: 1, Column: 1, EndLine: 1, EndColumn: 31},
+				},
+			},
+			{
+				Code: `obj.a = (jest.fn() /* keep */)`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "useJestSpyOn", Line: 1, Column: 1, EndLine: 1, EndColumn: 31},
+				},
+			},
+			{
+				Code:   `obj.a = jest.fn(() => { /* keep */ return 1; })`,
+				Output: []string{`jest.spyOn(obj, 'a').mockImplementation(() => { /* keep */ return 1; })`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "useJestSpyOn", Line: 1, Column: 1, EndLine: 1, EndColumn: 48},
+				},
+			},
 		},
 	)
 }

@@ -123,6 +123,24 @@ func TestParseRstestFnCallHooks(t *testing.T) {
 				Code:   `import { test } from '@rstest/playwright'; test.extend({}).beforeEach(() => {});`,
 				Errors: parsedHookError("hook", "beforeEach"),
 			},
+			// Playwright test.describe resolves its semantic name to `describe`
+			// and keeps it across suite modifiers and const aliases.
+			{
+				Code:   `import { test } from '@rstest/playwright'; test.describe("suite", () => {});`,
+				Errors: parsedHookError("describe", "describe"),
+			},
+			{
+				Code:   `import { test } from '@rstest/playwright'; test.describe.only("suite", () => {});`,
+				Errors: parsedHookError("describe", "describe"),
+			},
+			{
+				Code:   `import { test } from '@rstest/playwright'; test.extend({}).describe("suite", () => {});`,
+				Errors: parsedHookError("describe", "describe"),
+			},
+			{
+				Code:   `import { test } from '@rstest/playwright'; const suite = test.describe; suite("suite", () => {});`,
+				Errors: parsedHookError("describe", "describe"),
+			},
 			// Test and describe parsing is unchanged.
 			{Code: `test("case", () => {});`, Errors: parsedHookError("test", "test")},
 			{Code: `describe("suite", () => {});`, Errors: parsedHookError("describe", "describe")},

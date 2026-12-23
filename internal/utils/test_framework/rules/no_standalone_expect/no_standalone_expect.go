@@ -29,6 +29,7 @@ package no_standalone_expect
 import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	internalUtils "github.com/web-infra-dev/rslint/internal/utils"
 	testFramework "github.com/web-infra-dev/rslint/internal/utils/test_framework"
 )
 
@@ -132,7 +133,8 @@ func getBlockType(block *ast.Node, isDescribeCall func(*ast.Node) bool) blockTyp
 		return blockTypeFunction
 	}
 
-	if fn.Parent != nil && fn.Parent.Kind == ast.KindVariableDeclaration {
+	parent := internalUtils.OutermostTransparentExpression(fn).Parent
+	if parent != nil && parent.Kind == ast.KindVariableDeclaration {
 		return blockTypeFunction
 	}
 
@@ -141,7 +143,6 @@ func getBlockType(block *ast.Node, isDescribeCall func(*ast.Node) bool) blockTyp
 		return blockTypeFunction
 	}
 
-	parent := fn.Parent
 	if parent != nil && parent.Kind == ast.KindCallExpression &&
 		isDescribeCall != nil && isDescribeCall(parent) {
 		return blockTypeDescribe
@@ -152,19 +153,23 @@ func getBlockType(block *ast.Node, isDescribeCall func(*ast.Node) bool) blockTyp
 
 func calleeIsTaggedTemplateExpression(node *ast.Node) bool {
 	callExpr := node.AsCallExpression()
-	return callExpr != nil &&
-		callExpr.Expression != nil &&
-		callExpr.Expression.Kind == ast.KindTaggedTemplateExpression
+	if callExpr == nil {
+		return false
+	}
+	callee := ast.SkipParentheses(callExpr.Expression)
+	return callee != nil && callee.Kind == ast.KindTaggedTemplateExpression
 }
 
 // isStandaloneArrow reports whether an arrow opens a scope of its own. An arrow
 // passed straight to a call is the callback of whatever that call is, and the
 // call's own handling decides what scope it opens.
 func isStandaloneArrow(node *ast.Node) bool {
-	return node.Parent != nil && node.Parent.Kind != ast.KindCallExpression
+	parent := internalUtils.OutermostTransparentExpression(node).Parent
+	return parent != nil && parent.Kind != ast.KindCallExpression
 }
 
 func getFunctionBodyRange(fn *ast.Node) (int, int, bool) {
+	fn = internalUtils.SkipAssertionsAndParens(fn)
 	if fn == nil {
 		return 0, 0, false
 	}
@@ -230,6 +235,15 @@ func NewRule(config Config) rule.Rule {
 					isCustomTestBlockFunction(node)
 			}
 
+			isDescribeBlockCall := func(node *ast.Node) bool {
+				return runtime.IsDescribeCall != nil && runtime.IsDescribeCall(node)
+			}
+
+			isTemplateFallbackCall := func(node *ast.Node) bool {
+				return !isTestBlockCall(node) && !isDescribeBlockCall(node) &&
+					calleeIsTaggedTemplateExpression(node)
+			}
+
 			currentScopeKind := func() blockType {
 				if len(scopeStack) == 0 {
 					return ""
@@ -291,23 +305,24 @@ func NewRule(config Config) rule.Rule {
 							}
 						}
 						pushScope(blockTypeTest, start, end)
-					}
-
-					if calleeIsTaggedTemplateExpression(node) {
-						// The scope spans the whole call, not just the tagged
-						// template that is its callee: a tagged template returns the
-						// function that registers the cases, so the callback handed
-						// to that call is the part an assertion can sit in.
+					} else if isTemplateFallbackCall(node) {
+						// Only unrecognized tagged-template calls fall back to a
+						// generic template scope spanning the whole call. Recognized
+						// test registrations already govern their own scope above
+						// (keeping ArgumentsOutsideTestScope intact), and recognized
+						// describe suites must never hide assertions in concise
+						// callbacks or template arguments.
 						pushScope(blockTypeTemplate, node.Pos(), node.End())
 					}
 				},
 				rule.ListenerOnExit(ast.KindCallExpression): func(node *ast.Node) {
-					if calleeIsTaggedTemplateExpression(node) {
-						popScope(blockTypeTemplate)
+					if runtime.ClassifyExpectCall != nil && runtime.ClassifyExpectCall(node) != NotExpectCall {
+						return
 					}
-
-					if isTestBlockCall(node) && currentScopeKind() == blockTypeTest {
+					if isTestBlockCall(node) {
 						popScope(blockTypeTest)
+					} else if isTemplateFallbackCall(node) {
+						popScope(blockTypeTemplate)
 					}
 				},
 				ast.KindBlock: func(node *ast.Node) {

@@ -257,8 +257,15 @@ func buildFixes(ctx rule.RuleContext, call *ExpectCall, awaited *ast.Node, conse
 		outer = outer.Parent
 	}
 	parent := outer.Parent
-	if parent.Kind != ast.KindAwaitExpression {
-		fixes = append(fixes, rule.RuleFixInsertBefore(ctx.SourceFile, outer, "await "))
+	if parent == nil || parent.Kind != ast.KindAwaitExpression {
+		insertText := "await "
+		outerStart := utils.TrimNodeTextRange(ctx.SourceFile, outer).Pos()
+		if before, ok := utils.TokenBeforePosition(ctx.SourceFile, outerStart); ok &&
+			before.End == outerStart &&
+			!utils.CanTokenTextsBeAdjacent(before.Text, insertText) {
+			insertText = " " + insertText
+		}
+		fixes = append(fixes, rule.RuleFixInsertBefore(ctx.SourceFile, outer, insertText))
 	}
 	return fixes
 }

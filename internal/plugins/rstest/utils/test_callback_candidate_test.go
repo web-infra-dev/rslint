@@ -20,11 +20,15 @@ func TestRstestCallAnalysisCandidateNames(t *testing.T) {
 const testAlias = importedTest;
 const testCase = testAlias;
 const expectAlias = importedExpect;
-const check = expectAlias;`,
+const check = expectAlias;
+let reqNs = require("@rstest/core");
+var reqNsVar = require("@rstest/core");
+const assertedExtend = importedTest!.extend({});
+const assertedEach = (importedTest as typeof importedTest).each([1, 2]);`,
 		core.ScriptKindTS,
 	)
 	analysis := newRstestCallAnalysis(rule.RuleContext{SourceFile: sourceFile})
-	for _, name := range []string{"importedTest", "testAlias", "testCase"} {
+	for _, name := range []string{"importedTest", "testAlias", "testCase", "reqNs", "reqNsVar", "assertedExtend", "assertedEach"} {
 		if analysis.candidates[name]&rstestCandidateFn == 0 {
 			t.Errorf("registration candidate %q was not propagated", name)
 		}

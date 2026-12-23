@@ -17,7 +17,8 @@ var PreferEqualityMatcherRule = shared.NewRule(shared.Config{
 			Parse: func(node *ast.Node) *shared.ExpectCall {
 				parsed := analysis.ParseExpectCall(node)
 				if parsed == nil ||
-					parsed.MatcherEntry == nil {
+					parsed.MatcherEntry == nil ||
+					testFramework.InvokedAccessorCall(parsed.MatcherEntry) != node {
 					return nil
 				}
 

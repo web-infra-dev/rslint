@@ -29,6 +29,12 @@ const (
 )
 
 // MemberEntry describes one segment in a test API member chain.
+//
+// Call records the first CallExpression applied to this segment — either a
+// direct invocation of the segment itself or, when TaggedTemplate is non-nil,
+// the call applied to that tagged template (e.g. `it.each`table`('name', fn)`).
+// Subsequent chained calls (such as `expect(x).toBe(true)(false)` or
+// `test.each(cases)('name', fn)`) never overwrite an existing Call.
 type MemberEntry struct {
 	Name           string
 	Node           *ast.Node

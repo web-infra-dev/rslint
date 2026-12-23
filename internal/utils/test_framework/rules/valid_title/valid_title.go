@@ -49,6 +49,7 @@ type Runtime struct {
 }
 
 func binaryExprContainsStringLit(n *ast.Node) bool {
+	n = ast.SkipParentheses(n)
 	if n == nil || n.Kind != ast.KindBinaryExpression {
 		return false
 	}
@@ -61,13 +62,15 @@ func binaryExprContainsStringLit(n *ast.Node) bool {
 		be.OperatorToken.Kind == ast.KindCommaToken {
 		return false
 	}
-	if ast.IsStringLiteralLike(be.Left) {
+	left := ast.SkipParentheses(be.Left)
+	right := ast.SkipParentheses(be.Right)
+	if ast.IsStringLiteralLike(left) {
 		return true
 	}
-	if ast.IsStringLiteralLike(be.Right) {
+	if ast.IsStringLiteralLike(right) {
 		return true
 	}
-	return binaryExprContainsStringLit(be.Left)
+	return binaryExprContainsStringLit(left)
 }
 
 // rawTemplateLiteralText returns the contents of a template literal that has no
@@ -92,6 +95,7 @@ func rawTemplateLiteralText(sourceFile *ast.SourceFile, node *ast.Node) string {
 }
 
 func staticTitle(sourceFile *ast.SourceFile, n *ast.Node) (string, bool) {
+	n = ast.SkipParentheses(n)
 	if n == nil {
 		return "", false
 	}
@@ -173,8 +177,8 @@ func emptyFunctionName(kind testFramework.FnKind) string {
 }
 
 // semanticName is the API a registration belongs to. A describe registration is
-// always `describe`: Playwright exposes it as `test.describe`, where the parser
-// keeps the root API name.
+// normalized to `describe` across aliases such as `context`, `suite`,
+// `fdescribe`, and `xdescribe`.
 func (c Config) semanticName(parsed *testFramework.ParsedCall) string {
 	if parsed.Kind == testFramework.FnKindDescribe {
 		return "describe"
@@ -220,7 +224,10 @@ func NewRule(config Config) rule.Rule {
 					if call == nil || call.Arguments == nil || len(call.Arguments.Nodes) == 0 {
 						return
 					}
-					arg := call.Arguments.Nodes[0]
+					arg := ast.SkipParentheses(call.Arguments.Nodes[0])
+					if arg == nil {
+						return
+					}
 
 					title, ok := staticTitle(ctx.SourceFile, arg)
 					if !ok {

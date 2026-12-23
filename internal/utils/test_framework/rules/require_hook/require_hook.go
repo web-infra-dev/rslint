@@ -30,6 +30,10 @@ type Runtime struct {
 type Config struct {
 	Name    string
 	Prepare func(rule.RuleContext) Runtime
+	// AllowOptionsBeforeCallback enables frameworks (such as Rstest) whose
+	// describe overload accepts an options argument before the callback:
+	// `describe(name, options, fn)`.
+	AllowOptionsBeforeCallback bool
 }
 
 type Options struct {
@@ -189,7 +193,7 @@ func hasCallExpressionParent(node *ast.Node) bool {
 // boundary: a callback passed by name is not descended into. A named function
 // can be registered more than once and called from elsewhere, so attributing
 // its body to one suite would report statements that are not suite setup.
-func runsDuringCollection(statement *ast.Node, runtime Runtime) bool {
+func runsDuringCollection(statement *ast.Node, runtime Runtime, allowOptionsBeforeCallback bool) bool {
 	parent := statement.Parent
 	if parent == nil {
 		return false
@@ -208,7 +212,7 @@ func runsDuringCollection(statement *ast.Node, runtime Runtime) bool {
 	// ts-go keeps parentheses and TypeScript's type-only syntax as nodes where
 	// ESTree exposes the function directly, so `describe('s', (() => { … }))`
 	// reaches the call one or more wrappers above the callback.
-	call := outermostTransparentWrapper(callback).Parent
+	call := internalUtils.OutermostTransparentExpression(callback).Parent
 	if call == nil || call.Kind != ast.KindCallExpression {
 		return false
 	}
@@ -218,30 +222,33 @@ func runsDuringCollection(statement *ast.Node, runtime Runtime) bool {
 		return false
 	}
 	args := call.AsCallExpression().Arguments
-	if args == nil || len(args.Nodes) < 2 ||
-		internalUtils.SkipAssertionsAndParens(args.Nodes[1]) != callback {
+	if args == nil || describeCallbackArg(args.Nodes, allowOptionsBeforeCallback) != callback {
 		return false
 	}
 	return runtime.IsDescribe(call)
 }
 
-// outermostTransparentWrapper returns the outermost expression wrapping node
-// that leaves what a surrounding call receives unchanged. It is the upward
-// counterpart of SkipAssertionsAndParens.
-func outermostTransparentWrapper(node *ast.Node) *ast.Node {
-	for node.Parent != nil {
-		switch node.Parent.Kind {
-		case ast.KindParenthesizedExpression,
-			ast.KindAsExpression,
-			ast.KindSatisfiesExpression,
-			ast.KindNonNullExpression,
-			ast.KindTypeAssertionExpression:
-			node = node.Parent
-		default:
-			return node
+// describeCallbackArg returns the unwrapped callback expression of a describe
+// call. When allowOptionsBeforeCallback is set, `(name, options, fn)` is
+// supported in addition to `(name, fn[, timeout])`, preferring args[1] when it
+// is already a function.
+func describeCallbackArg(args []*ast.Node, allowOptionsBeforeCallback bool) *ast.Node {
+	if len(args) < 2 {
+		return nil
+	}
+	second := internalUtils.SkipAssertionsAndParens(args[1])
+	if !allowOptionsBeforeCallback {
+		return second
+	}
+	if second != nil && testFramework.IsFunction(second) {
+		return second
+	}
+	if len(args) >= 3 {
+		if third := internalUtils.SkipAssertionsAndParens(args[2]); third != nil && testFramework.IsFunction(third) {
+			return third
 		}
 	}
-	return node
+	return second
 }
 
 func NewRule(config Config) rule.Rule {
@@ -257,7 +264,7 @@ func NewRule(config Config) rule.Rule {
 			// order even when a suite body sits between two module-level
 			// statements.
 			check := func(statement *ast.Node) {
-				if !runsDuringCollection(statement, runtime) {
+				if !runsDuringCollection(statement, runtime, config.AllowOptionsBeforeCallback) {
 					return
 				}
 				if !shouldBeInHook(statement, runtime, opts.AllowedFunctionCalls) {

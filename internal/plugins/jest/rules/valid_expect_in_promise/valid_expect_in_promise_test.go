@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/linter"
@@ -200,6 +201,29 @@ test("case", async () => {
 			{Code: `declare const handler: () => void; test("case", () => promise.then(handler));`},
 			{Code: `let handler: (value: unknown) => void; beforeEach(() => { handler = value => expect(value).toBe(1); }); test("case", () => promise.then(handler));`},
 			{Code: `test("done", done => { test("nested", () => {}); promise.then(value => { expect(value).toBe(1); done(); }); });`},
+			// Transparent TypeScript assertions around bindings, direct consumption,
+			// Promise wrappers/aggregators, and async expect sinks.
+			{Code: `test("case", async () => { const pending = promise.then(v => expect(v).toBe(1)) as Promise<void>; await pending; });`},
+			{Code: `test("case", async () => { const pending = promise.then(v => expect(v).toBe(1))!; await (pending as Promise<void>); });`},
+			{Code: `test("case", async () => { await (promise.then(v => expect(v).toBe(1)) as Promise<void>); });`},
+			{Code: `test("case", () => promise.then(v => expect(v).toBe(1)) satisfies Promise<unknown>);`},
+			{Code: `test("case", async () => { await (<Promise<void>>promise.then(v => expect(v).toBe(1))); });`},
+			{Code: `test("case", async () => { await expect(promise.then(v => expect(v).toBe(1)) as Promise<void>).resolves.toBeUndefined(); });`},
+			{Code: `test("case", async () => { const pending = promise.then(v => expect(v).toBe(1)); await expect(pending as Promise<void>).resolves.toBeUndefined(); });`},
+			{Code: `test("case", async () => { const pending = promise.then(v => expect(v).toBe(1)); await (Promise.resolve(pending as Promise<void>) as Promise<void>); });`},
+			{Code: `test("case", async () => { await Promise.all([promise.then(v => expect(v).toBe(1))] as const); });`},
+			// Reassigned promise chains and array element consumption.
+			{Code: `test("case", async () => { let p = load().then(x => expect(x).toBe(1)); p = (p as Promise<void>).then(() => {}); await p; });`},
+			{Code: `test("case", async () => { let p = load().then(x => expect(x).toBe(1)); p = p.then().finally(cleanup); await p; });`},
+			{Code: `test("case", async () => { let p = load().then(x => expect(x).toBe(1)); p = (setup(), p).finally(cleanup); await p; });`},
+			{Code: `test("case", async () => { const pending = [promise.then(v => expect(v).toBe(1))]; await pending?.[0]; });`},
+			{Code: `test("case", async () => { const pending = [promise.then(v => expect(v).toBe(1))]; const [i] = [0]; await pending[i]; });`},
+			{Code: `test("case", async () => { const pending = [promise.then(v => expect(v).toBe(1))]; await pending[pending.length - 1]; });`},
+			{Code: `test("case", async () => { const pending = [promise.then(v => expect(v).toBe(1))]; pending.reverse(); await Promise.all(pending); });`},
+			{Code: `test("case", async () => { const pending = [promise.then(v => expect(v).toBe(1))]; pending[0] = pending[0].finally(cleanup); await Promise.all(pending); });`},
+			// Local jumps targeting inner switch/loop/label still reach rethrow or leave finally non-suppressing.
+			{Code: `test("switch", async () => { try { await load().then(x => expect(x).toBe(1)); } catch (e) { switch (e) { case 1: log(e); break; } throw e; } });`},
+			{Code: `test("finally-switch", async () => { try { await load().then(x => expect(x).toBe(1)); } finally { switch (x) { case 1: break; } } });`},
 		},
 		[]rule_tester.InvalidTestCase{
 			// Plain assignment evaluates the RHS before the member store fails.
@@ -655,6 +679,74 @@ test("case", async () => { let p; <div key={(p = promise.then(v => expect(v).toB
 					{MessageId: "expectInFloatingPromise", Line: 3, Column: 3},
 				},
 			},
+			// Reading an arbitrary property or non-chain member does not consume a promise binding.
+			{
+				Code:   `test("case", async () => { const p = promise.then(v => expect(v).toBe(1)); await p.foo; });`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}},
+			},
+			{
+				Code:   `test("case", async () => { const pending = [promise.then(v => expect(v).toBe(1))]; await pending.length; });`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}},
+			},
+			{
+				Code:   `test("case", async () => { const pending = [promise.then(v => expect(v).toBe(1))]; await pending[0].foo; });`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}},
+			},
+			{
+				Code:   `test("case", async () => { const pending = [promise.then(v => expect(v).toBe(1))]; await pending[0]['foo']; });`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}},
+			},
+			{
+				Code:   `test("case", async () => { const pending = [promise.then(v => expect(v).toBe(1))]; await pending[0]['then']; });`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}},
+			},
+			{
+				Code:   `test("case", async () => { const pending = [promise.then(v => expect(v).toBe(1))]; await pending[0].then(() => {})['foo']; });`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}},
+			},
+			{
+				Code:   `test("case", async () => { let p = load().then(x => expect(x).toBe(1)); p = p.foo().then(() => {}); await p; });`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}},
+			},
+			// Chained `.catch` on a binding or passing an indexed element to Promise.all/Promise.resolve does not clear the binding.
+			{
+				Code:   `test("case", async () => { const p = Promise.resolve(2).then(x => expect(x).toBe(1)); await p.catch(() => {}); });`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}},
+			},
+			{
+				Code:   `test("case", async () => { const pending = [Promise.resolve(0), load().then(x => expect(x).toBe(1))]; await Promise.all([pending[0]]); });`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}},
+			},
+			{
+				Code:   `test("case", async () => { const pending = [load().then(x => expect(x).toBe(1))]; pending[0] = Promise.resolve(); await Promise.resolve(pending[0]); });`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}},
+			},
+			{
+				Code:   `test("case", async () => { const pending = [load().then(x => expect(x).toBe(1))]; await Promise.resolve(pending["length"]); });`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}},
+			},
+			{
+				Code:   `test("case", async () => { const p = load().then(x => expect(x).toBe(1)); await expect(p["foo"]).resolves.toBe(1); });`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}},
+			},
+			{
+				Code:   `test("case", async () => { const p = load().then(x => expect(x).toBe(1)); await Promise.all([p["foo"]]); });`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}},
+			},
+			{
+				Code:   `test("case", async () => { const p = load().then(x => expect(x).toBe(1)); await Promise.resolve(p["foo"]); });`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}},
+			},
+			// Early return inside catch suppresses awaited rejection.
+			{
+				Code:   `test("case", async () => { try { await load().then(x => expect(x).toBe(1)); } catch (e) { if (cond) return; throw e; } });`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}},
+			},
+			// Type-only declarations sharing a handler's name do not hide the runtime function.
+			{
+				Code:   `function check(x: number) { expect(x).toBe(1); } type check = (x: number) => void; test("case", () => { Promise.resolve(2).then(check); });`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}},
+			},
 		},
 	)
 }
@@ -720,5 +812,59 @@ test("four", () => { promise.then(shared); });
 		if !slices.Equal(got, expected) {
 			t.Fatalf("iteration %d: diagnostics order mismatch\ngot:  %#v\nwant: %#v", iter, got, expected)
 		}
+	}
+}
+
+func TestValidExpectInPromiseResolvesNamedHandlersInSourceOnlyMode(t *testing.T) {
+	t.Parallel()
+
+	const code = `function checkFn(v: number): void;
+function checkFn(v: number) { expect(v).toBe(1); }
+const checkVar = ((v: number) => expect(v).toBe(1)) as (v: number) => void;
+test("one", () => { promise.then(checkFn); });
+test("two", () => { promise.then(checkVar); });
+test("safe", async () => { await promise.then(checkFn); await promise.then(checkVar); });
+`
+	root := fixtures.GetRootDir()
+	filePath := tspath.ResolvePath(root.Dir, "source-only-handlers.ts")
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{filePath: code})
+	host := hostfs.CreateCompilerHost(root.Dir, fs)
+	prog, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
+		RootFileNames:   []string{filePath},
+		CompilerOptions: &core.CompilerOptions{Module: core.ModuleKindESNext},
+		Host:            host,
+		SingleThreaded:  true,
+	})
+	if err != nil {
+		t.Fatalf("NewFromRoots failed: %v", err)
+	}
+	if prog.CanProvideTypeChecker(prog.SourceFiles()[0]) {
+		t.Fatal("expected a source-only Program with no TypeChecker")
+	}
+
+	var lines []int
+	linter.LintSingleFile(linter.LintSingleFileOptions{
+		Program:     prog,
+		File:        filePath,
+		HasTypeInfo: false,
+		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+			return []rule.ConfiguredRule{{
+				Name:     valid_expect_in_promise.ValidExpectInPromiseRule.Name,
+				Severity: rule.SeverityError,
+				Run: func(ctx rule.RuleContext) rule.RuleListeners {
+					return valid_expect_in_promise.ValidExpectInPromiseRule.Run(ctx, nil)
+				},
+			}}
+		},
+		Consumer: rule.DiagnosticConsumer{
+			Demand: rule.EditDemandNone,
+			Report: func(d rule.RuleDiagnostic) {
+				lineIdx, _ := scanner.GetECMALineAndUTF16CharacterOfPosition(d.SourceFile, d.Range.Pos())
+				lines = append(lines, lineIdx+1)
+			},
+		},
+	})
+	if want := []int{4, 5}; !slices.Equal(lines, want) {
+		t.Fatalf("source-only diagnostics on lines %v, want %v", lines, want)
 	}
 }

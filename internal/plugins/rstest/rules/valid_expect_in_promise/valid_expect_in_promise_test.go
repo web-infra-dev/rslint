@@ -95,6 +95,24 @@ func TestValidExpectInPromiseRule(t *testing.T) {
 			{Code: `test("case", () => { promise.then(value => this.assert(value)); });`},
 			{Code: `test("case", () => { promise.then(value => /a/.assert(value)); });`},
 			{Code: `test("case", () => { promise.then(value => this.expect(value).toBe(1)); });`},
+			// Transparent TypeScript assertions around bindings, direct consumption, and async expect sinks.
+			{Code: `test("case", async () => { const pending = promise.then(v => expect(v).toBe(1)) as Promise<void>; await pending; });`},
+			{Code: `test("case", async () => { const pending = promise.then(v => expect(v).toBe(1))!; await (pending as Promise<void>); });`},
+			{Code: `test("case", () => promise.then(v => expect(v).toBe(1)) satisfies Promise<unknown>);`},
+			{Code: `test("case", async () => { await (<Promise<void>>promise.then(v => expect(v).toBe(1))); });`},
+			{Code: `test("case", async () => { const pending = promise.then(v => expect(v).toBe(1)); await expect(pending as Promise<void>).resolves.toBeUndefined(); });`},
+			// Reassigned promise chains and array element consumption.
+			{Code: `test("case", async () => { let p = load().then(x => expect(x).toBe(1)); p = (p as Promise<void>).then(() => {}); await p; });`},
+			{Code: `test("case", async () => { let p = load().then(x => expect(x).toBe(1)); p = p.then().finally(cleanup); await p; });`},
+			{Code: `test("case", async () => { let p = load().then(x => expect(x).toBe(1)); p = (setup(), p).finally(cleanup); await p; });`},
+			{Code: `test("case", async () => { const pending = [promise.then(v => expect(v).toBe(1))]; await pending?.[0]; });`},
+			{Code: `test("case", async () => { const pending = [promise.then(v => expect(v).toBe(1))]; const [i] = [0]; await pending[i]; });`},
+			{Code: `test("case", async () => { const pending = [promise.then(v => expect(v).toBe(1))]; await pending[pending.length - 1]; });`},
+			{Code: `test("case", async () => { const pending = [promise.then(v => expect(v).toBe(1))]; pending.reverse(); await Promise.all(pending); });`},
+			{Code: `test("case", async () => { const pending = [promise.then(v => expect(v).toBe(1))]; pending[0] = pending[0].finally(cleanup); await Promise.all(pending); });`},
+			// Local jumps targeting inner switch/loop/label still reach rethrow or leave finally non-suppressing.
+			{Code: `test("switch", async () => { try { await load().then(x => expect(x).toBe(1)); } catch (e) { switch (e) { case 1: log(e); break; } throw e; } });`},
+			{Code: `test("finally-switch", async () => { try { await load().then(x => expect(x).toBe(1)); } finally { switch (x) { case 1: break; } } });`},
 		},
 		[]rule_tester.InvalidTestCase{
 			// A key behind parentheses is a chain the identifier table cannot
@@ -420,6 +438,74 @@ func TestValidExpectInPromiseRule(t *testing.T) {
 				Errors: []rule_tester.InvalidTestCaseError{{
 					MessageId: "expectInFloatingPromise",
 				}},
+			},
+			// Reading an arbitrary property or non-chain member does not consume a promise binding.
+			{
+				Code:   `test("case", async () => { const p = promise.then(v => assert.equal(v, 1)); await p.foo; });`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}},
+			},
+			{
+				Code:   `test("case", async () => { const pending = [promise.then(v => expect(v).toBe(1))]; await pending.length; });`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}},
+			},
+			{
+				Code:   `test("case", async () => { const pending = [promise.then(v => expect(v).toBe(1))]; await pending[0].foo; });`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}},
+			},
+			{
+				Code:   `test("case", async () => { const pending = [promise.then(v => expect(v).toBe(1))]; await pending[0]['foo']; });`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}},
+			},
+			{
+				Code:   `test("case", async () => { const pending = [promise.then(v => expect(v).toBe(1))]; await pending[0]['then']; });`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}},
+			},
+			{
+				Code:   `test("case", async () => { const pending = [promise.then(v => expect(v).toBe(1))]; await pending[0].then(() => {})['foo']; });`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}},
+			},
+			{
+				Code:   `test("case", async () => { let p = load().then(x => expect(x).toBe(1)); p = p.foo().then(() => {}); await p; });`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}},
+			},
+			// Chained `.catch` on a binding or passing an indexed element to Promise.all/Promise.resolve does not clear the binding.
+			{
+				Code:   `test("case", async () => { const p = Promise.resolve(2).then(x => expect(x).toBe(1)); await p.catch(() => {}); });`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}},
+			},
+			{
+				Code:   `test("case", async () => { const pending = [Promise.resolve(0), load().then(x => expect(x).toBe(1))]; await Promise.all([pending[0]]); });`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}},
+			},
+			{
+				Code:   `test("case", async () => { const pending = [load().then(x => expect(x).toBe(1))]; pending[0] = Promise.resolve(); await Promise.resolve(pending[0]); });`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}},
+			},
+			{
+				Code:   `test("case", async () => { const pending = [load().then(x => expect(x).toBe(1))]; await Promise.resolve(pending["length"]); });`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}},
+			},
+			{
+				Code:   `test("case", async () => { const p = load().then(x => expect(x).toBe(1)); await expect(p["foo"]).resolves.toBe(1); });`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}},
+			},
+			{
+				Code:   `test("case", async () => { const p = load().then(x => expect(x).toBe(1)); await Promise.all([p["foo"]]); });`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}},
+			},
+			{
+				Code:   `test("case", async () => { const p = load().then(x => expect(x).toBe(1)); await Promise.resolve(p["foo"]); });`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}},
+			},
+			// Early return inside catch suppresses awaited rejection.
+			{
+				Code:   `test("case", async () => { try { await load().then(x => expect(x).toBe(1)); } catch (e) { if (cond) return; throw e; } });`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}},
+			},
+			// Type-only declarations sharing a handler's name do not hide the runtime function.
+			{
+				Code:   `function check(x: number) { expect(x).toBe(1); } type check = (x: number) => void; test("case", () => { Promise.resolve(2).then(check); });`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}},
 			},
 		},
 	)

@@ -34,8 +34,26 @@ func TestPreferLowercaseTitleRstest(t *testing.T) {
 			// imported from rstest
 			{Code: "import { test } from 'rstack/test';\ntest('foo', () => {});"},
 			{Code: "import { describe } from 'rstack/test';\ndescribe('foo', () => {});"},
+			// Playwright test.describe resolves as `describe`, not `test`.
+			{
+				Code:    "import { test } from '@rstest/playwright';\ntest.describe('Suite', () => {});",
+				Options: []any{map[string]interface{}{"ignore": []any{"describe"}}},
+			},
 		},
 		[]rule_tester.InvalidTestCase{
+			{
+				Code:    "import { test } from '@rstest/playwright';\ntest.describe('Suite', () => {});",
+				Output:  []string{"import { test } from '@rstest/playwright';\ntest.describe('suite', () => {});"},
+				Options: []any{map[string]interface{}{"ignore": []any{"test"}}},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "unexpectedCase",
+						Message:   "`describe`s should begin with lowercase",
+						Line:      2,
+						Column:    15,
+					},
+				},
+			},
 			{
 				Code:   `test('Foo', function () {})`,
 				Output: []string{`test('foo', function () {})`},

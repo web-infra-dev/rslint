@@ -135,6 +135,7 @@ func TestUnboundMethodExtras(t *testing.T) {
 		`expect(service.method).toEqual(condition ? { asymmetricMatch(received) { received(); return true; } } : 1);`,
 		`const matcher: { asymmetricMatch(received: () => void): boolean } = other; expect(service.method).toEqual(matcher);`,
 		`expect(service.method).toEqual(expect.toSatisfy(received => { received(); return true; }));`,
+		`expect(service.method).toEqual(expect.toSatisfy(received => { received(); return true; }))();`,
 		`const matcher = expect.toSatisfy(received => { received(); return true; }); expect(service.method).toEqual(matcher);`,
 		`const matcher = expect.toSatisfy(received => { received(); return true; }); (matcher as any).extra = true; expect(service.method).toEqual(matcher);`,
 		`expect(service.method).toEqual(expect.schemaMatching({ '~standard': { version: 1, vendor: 'test', validate(received) { received(); return { value: received }; } } }));`,

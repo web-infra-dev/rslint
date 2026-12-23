@@ -13,17 +13,13 @@ import (
 // and throws, or is lifted out of an expression that no longer parses without
 // it. The wrappers the transform cannot see do not change the position.
 func IsTransformablePosition(node *ast.Node) bool {
-	// Climb while the parent is only a wrapper around what we came from, so
-	// `(rs.mock('./dep'));` is judged by the statement, not by the parentheses.
-	outermost := node
-	for {
-		parent := outermost.Parent
-		if parent == nil {
-			return false
-		}
-		if internalUtils.SkipAssertionsAndParens(parent) != outermost {
-			return parent.Kind == ast.KindExpressionStatement
-		}
-		outermost = parent
+	if node == nil {
+		return false
 	}
+	// Climb past transparent wrappers so `(rs.mock('./dep'));` and
+	// `((rs.mock('./dep') as any)!);` are judged by the enclosing statement.
+	outermost := internalUtils.OutermostTransparentExpression(node)
+	return outermost != nil &&
+		outermost.Parent != nil &&
+		outermost.Parent.Kind == ast.KindExpressionStatement
 }

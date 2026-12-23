@@ -43,6 +43,8 @@ func TestRstestResolvesExtras(t *testing.T) {
 		{"expect(await p!).toBe(1);", "await expect(p!).resolves.toBe(1);"},
 		{"expect(await p, 'result')['toBe'](1);", "await expect(p, 'result').resolves['toBe'](1);"},
 		{"return expect(await p).toBe(1);", "return await expect(p).resolves.toBe(1);"},
+		{"return(expect(await p).toBe(1));", "return await (expect(p).resolves.toBe(1));"},
+		{"return (expect(await p).toBe(1));", "return await (expect(p).resolves.toBe(1));"},
 	} {
 		prefix := "declare const p: Promise<number>; async function run() { "
 		code, output := prefix+pair[0]+" }", prefix+pair[1]+" }"

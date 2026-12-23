@@ -24,6 +24,12 @@ func TestNoStandaloneExpectRule(t *testing.T) {
 			{Code: `describe("suite", () => { function helper() { expect(1).toBe(1); } });`},
 			{Code: `describe("suite", () => { const helper = function() { expect(1).toBe(1); }; });`},
 			{Code: `test("case", () => expect(1).toBe(1));`},
+			// Parenthesized and type-asserted test/helper callbacks preserve their scope.
+			{Code: `test("case", (function () { expect(1).toBe(1); }));`},
+			{Code: `test("case", (() => { expect(1).toBe(1); }));`},
+			{Code: `test("case", (() => expect(1).toBe(1)));`},
+			{Code: `test("case", (() => { expect(1).toBe(1); }) as () => void);`},
+			{Code: `describe("suite", () => { const helper = (function () { expect(1).toBe(1); }); });`},
 			{Code: `const helper = function() { expect(1).toBe(1); };`},
 			{Code: `const helper = () => expect(1).toBe(1);`},
 			{Code: `function helper() { expect(1).toBe(1); }`},
@@ -97,6 +103,10 @@ myEach` + "`" + `
   expect(value).toBe(true);
 });`,
 			},
+			{Code: "(test.each`value\n${1}`)(\"case\", ({ value }) => expect(value).toBe(1));"},
+			{Code: "(myEach`value\n${true}`)(\"case\", ({ value }) => expect(value).toBe(true));"},
+			// Static tagged expect call inside a template scope must not pop the enclosing scope.
+			{Code: "myEach`value\n${true}`(\"case\", () => { expect.any`foo`(); expect(1).toBe(1); });"},
 		},
 		[]rule_tester.InvalidTestCase{
 			{
@@ -115,6 +125,19 @@ myEach` + "`" + `
 			},
 			{
 				Code:   `describe("suite", () => expect(1).toBe(1));`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unexpectedExpect"}},
+			},
+			// Parenthesized describe callbacks still reject standalone expects.
+			{
+				Code:   `describe("suite", (() => { expect(1).toBe(1); }));`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unexpectedExpect"}},
+			},
+			{
+				Code:   `describe("suite", (() => expect(1).toBe(1)));`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unexpectedExpect"}},
+			},
+			{
+				Code:   `test("outer", () => { describe("suite", (function () { expect(1).toBe(1); })); });`,
 				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unexpectedExpect"}},
 			},
 			{
@@ -240,6 +263,29 @@ describe("suite", () => {
 			},
 			{
 				Code:   "expect.soft`hello`.toHaveLength(1);",
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unexpectedExpect"}},
+			},
+			// Recognized tagged describe suites must not fall back to the generic template scope.
+			{
+				Code:   "(describe.each`value\n${1}`)(\"suite\", ({ value }) => expect(value).toBe(1));",
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unexpectedExpect"}},
+			},
+			{
+				Code:   "describe.each`value\n${1}`(\"suite\", ({ value }) => expect(value).toBe(1));",
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unexpectedExpect"}},
+			},
+			// Tagged test registrations keep ArgumentsOutsideTestScope so table
+			// interpolations and titles remain outside the test block.
+			{
+				Code:   "(test.each`value\n${expect(1).toBe(1)}`)(\"case\", () => {});",
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unexpectedExpect"}},
+			},
+			{
+				Code:   "test.each`value\n${expect(1).toBe(1)}`(\"case\", () => {});",
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unexpectedExpect"}},
+			},
+			{
+				Code:   "(test.each`value\n${1}`)(`${expect(1).toBe(1)}`, () => {});",
 				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unexpectedExpect"}},
 			},
 		},

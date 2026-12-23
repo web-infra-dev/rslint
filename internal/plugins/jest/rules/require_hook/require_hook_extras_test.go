@@ -21,6 +21,8 @@ func TestRequireHookExtras(t *testing.T) {
 			{Code: `export let value = setup();`},
 			{Code: `jest['mock']('../api');`},
 			{Code: `describe('a test', () => setup());`},
+			// Jest's describe only accepts `(name, fn)`, not `(name, options, fn)`.
+			{Code: `describe('suite', { concurrent: true }, () => { setup(); });`},
 			{Code: `describe.only('suite', () => {
   beforeEach(() => setup());
 });`},

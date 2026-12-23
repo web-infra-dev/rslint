@@ -191,6 +191,17 @@ expect(value)[toBe](false);`},
 				Output: []string{`expect(value).toBeFalsy();`},
 				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "preferToBeFalsy", Line: 1, Column: 15}},
 			},
+			// Explicit type arguments must be removed with the value argument:
+			// `toBeFalsy()` declares no type parameters (TS2558).
+			{
+				Code:   `expect(value).toEqual<boolean>(false);`,
+				Output: []string{`expect(value).toBeFalsy();`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "preferToBeFalsy", Line: 1, Column: 15}},
+			},
+			{
+				Code:   `expect(value).toBe</* keep */ boolean>(false);`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "preferToBeFalsy", Line: 1, Column: 15}},
+			},
 
 			// ---- Trailing calls on the assertion's result ----
 			// The literal belongs to the matcher's own argument list, not to

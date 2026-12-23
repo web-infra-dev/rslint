@@ -8,6 +8,7 @@ import (
 	rstestUtils "github.com/web-infra-dev/rslint/internal/plugins/rstest/utils"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	internalUtils "github.com/web-infra-dev/rslint/internal/utils"
+	testFramework "github.com/web-infra-dev/rslint/internal/utils/test_framework"
 )
 
 func buildNoInterpolationMessage() rule.RuleMessage {
@@ -160,7 +161,7 @@ var NoInterpolationInSnapshotsRule = rule.Rule{
 					}
 					// Property-style Chai assertions carry no call and hence no
 					// arguments to interpolate into.
-					call := matcher.Entry.Call
+					call := testFramework.DirectMemberCall(&matcher.Entry)
 					if call == nil {
 						continue
 					}

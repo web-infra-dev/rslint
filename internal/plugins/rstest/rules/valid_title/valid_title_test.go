@@ -31,6 +31,11 @@ func TestValidTitleRule(t *testing.T) {
 		{Code: "test(`case`, () => {});"},
 		{Code: "test(`case ${x}`, () => {});"},
 		{Code: `test("a" + b, () => {});`},
+		{Code: `test(("parenthesized"), () => {});`},
+		{Code: "test((`parenthesized ${x}`), () => {});"},
+		{Code: `test(("a" + b), () => {});`},
+		{Code: `test(("a") + b, () => {});`},
+		{Code: `test(a + ("b"), () => {});`},
 		{Code: `test("is" + " a " + " string", () => {});`},
 		{Code: `test("is a string" + suffix, () => {});`},
 		{Code: `test(foo - "bar", () => {});`},
@@ -196,6 +201,16 @@ f("%z", () => {});`},
 	}
 
 	invalid := []rule_tester.InvalidTestCase{
+		{
+			Code:   `test((" spaced"), () => {});`,
+			Output: []string{`test(("spaced"), () => {});`},
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "accidentalSpace"}},
+		},
+		{
+			Code:   `test(("test dup"), () => {});`,
+			Output: []string{`test(("dup"), () => {});`},
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "duplicatePrefix"}},
+		},
 		// invalidPattern short-circuits the whole rule.
 		{
 			Code:    `it("it foo", () => {});`,

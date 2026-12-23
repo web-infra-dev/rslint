@@ -64,6 +64,7 @@ core.rs.mock('./sum', async () => ({ sum: 0 }))`},
 
 			// ---- positions the call cannot be lifted out of ----
 			{Code: `const mocked = rs.mock('./sum', async () => ({ sum: 0 }))`},
+			{Code: `const mocked = ((rs.mock('./sum', async () => ({ sum: 0 })) as any)!)`},
 			{Code: `await rs.mock('./sum', async () => ({ sum: 0 }))`},
 			{Code: `consume(rs.mock('./sum', async () => ({ sum: 0 })))`},
 			{Code: `void rs.mock('./sum', async () => ({ sum: 0 }))`},
@@ -158,6 +159,37 @@ rs.doMock('./sum', factory)`},
 					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
 						MessageId: "suggestRemoveAsync",
 						Output:    `rs.mock('./sum', (() => ({ sum: 0 })) as never)`,
+					}},
+				}},
+			},
+
+			// Nested transparent wrappers around a statement-position call stay
+			// transformable.
+			{
+				Code: `((rs.mock('./sum', async () => ({ sum: 0 }))));`,
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "asyncMockFactory",
+					Line:      1,
+					Column:    20,
+					EndLine:   1,
+					EndColumn: 44,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+						MessageId: "suggestRemoveAsync",
+						Output:    `((rs.mock('./sum', () => ({ sum: 0 }))));`,
+					}},
+				}},
+			},
+			{
+				Code: `(rs.mock('./sum', async () => ({ sum: 0 })) as any)!;`,
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "asyncMockFactory",
+					Line:      1,
+					Column:    19,
+					EndLine:   1,
+					EndColumn: 43,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+						MessageId: "suggestRemoveAsync",
+						Output:    `(rs.mock('./sum', () => ({ sum: 0 })) as any)!;`,
 					}},
 				}},
 			},

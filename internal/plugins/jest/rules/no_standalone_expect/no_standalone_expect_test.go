@@ -37,6 +37,9 @@ func TestNoStandaloneExpectRule(t *testing.T) {
         expect(value).toBe(true);
       });
     `},
+			{Code: "(it.each`value\n${1}`)('case', ({ value }) => expect(value).toBe(1));"},
+			// Static tagged expect call inside a template scope must not pop the enclosing scope.
+			{Code: "myEach`value\n${1}`('case', () => { expect.any`foo`(); expect(1).toBe(1); });"},
 			{Code: `it.only("an only", value => { expect(value).toBe(true); });`},
 			{Code: `it.concurrent("an concurrent", value => { expect(value).toBe(true); });`},
 			{Code: `describe.each([1, true])("trues", value => { it("an it", () => expect(value).toBe(true) ); });`},
@@ -286,6 +289,30 @@ func TestNoStandaloneExpectRule(t *testing.T) {
 				Code: "expect`hello`.toHaveLength(1);",
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "unexpectedExpect", Line: 1, Column: 1, EndColumn: 30},
+				},
+			},
+			{
+				Code: `describe("suite", (() => { expect(1).toBe(1); }));`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedExpect", Line: 1, Column: 28, EndColumn: 45},
+				},
+			},
+			{
+				Code: `describe("suite", (() => expect(1).toBe(1)));`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedExpect", Line: 1, Column: 26, EndColumn: 43},
+				},
+			},
+			{
+				Code: "(describe.each`value\n${1}`)(\"suite\", ({ value }) => expect(value).toBe(1));",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedExpect", Line: 2, Column: 32, EndColumn: 53},
+				},
+			},
+			{
+				Code: "describe.each`value\n${1}`(\"suite\", ({ value }) => expect(value).toBe(1));",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedExpect", Line: 2, Column: 31, EndColumn: 52},
 				},
 			},
 		},

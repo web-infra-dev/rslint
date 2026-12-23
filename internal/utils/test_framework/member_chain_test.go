@@ -113,6 +113,22 @@ func TestGetMemberEntriesTaggedTemplates(t *testing.T) {
 		t.Fatalf("GetMemberEntries(it.each`table`(...)) = %#v", entries)
 	}
 
+	// Chained calls keep the member's direct call rather than overwriting it
+	// with the outer call, while still preserving the full chain for factories
+	// such as `test.each(cases)(...)`.
+	_, chainedOuter := parseFirstCall(t, "expect(a > b).toBe(true)(false)")
+	entries = GetMemberEntries(chainedOuter)
+	if len(entries) != 2 || entries[1].Name != "toBe" || entries[1].Call == nil || entries[1].Call == chainedOuter ||
+		entries[1].Call != chainedOuter.AsCallExpression().Expression {
+		t.Fatalf("GetMemberEntries(expect(a > b).toBe(true)(false)) = %#v", entries)
+	}
+	_, eachOuter := parseFirstCall(t, "test.each(cases)('name', () => {})")
+	entries = GetMemberEntries(eachOuter)
+	if len(entries) != 2 || entries[0].Name != "test" || entries[1].Name != "each" ||
+		entries[1].Call != eachOuter.AsCallExpression().Expression {
+		t.Fatalf("GetMemberEntries(test.each(cases)(...)) = %#v", entries)
+	}
+
 	rejected := []string{
 		"expect(1)`foo`()",
 		"expect(a > b).toBe(true)`foo`()",
