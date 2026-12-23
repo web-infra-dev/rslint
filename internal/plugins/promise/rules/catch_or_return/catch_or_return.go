@@ -60,13 +60,23 @@ func isAllowedPromiseTermination(expression *ast.Node, opts Options) bool {
 	// somePromise.then(a, b) — allowThen / allowThenStrict
 	// somePromise.catch().finally(fn) — allowFinally
 	// somePromise.catch() — matches terminationMethod list
-	if callee != nil && ast.IsPropertyAccessExpression(callee) {
-		prop := callee.AsPropertyAccessExpression()
-		nameNode := prop.Name()
-		if nameNode != nil && ast.IsIdentifier(nameNode) {
-			name := nameNode.AsIdentifier().Text
+	// somePromise['catch']() — upstream explicit string-literal catch termination
+	if callee != nil && (ast.IsPropertyAccessExpression(callee) || ast.IsElementAccessExpression(callee)) {
+		var receiverNode, propNode *ast.Node
+		if ast.IsPropertyAccessExpression(callee) {
+			prop := callee.AsPropertyAccessExpression()
+			receiverNode = prop.Expression
+			propNode = prop.Name()
+		} else {
+			elem := callee.AsElementAccessExpression()
+			receiverNode = elem.Expression
+			propNode = ast.SkipOuterExpressions(elem.ArgumentExpression, skipTransparent)
+		}
 
-			if (opts.AllowThen || opts.AllowThenStrict) && name == "then" && len(call.Arguments.Nodes) == 2 {
+		if propNode != nil && ast.IsIdentifier(propNode) {
+			name := propNode.AsIdentifier().Text
+
+			if (opts.AllowThen || opts.AllowThenStrict) && name == "then" && call.Arguments != nil && len(call.Arguments.Nodes) == 2 {
 				if opts.AllowThen && !opts.AllowThenStrict {
 					return true
 				}
@@ -80,7 +90,7 @@ func isAllowedPromiseTermination(expression *ast.Node, opts Options) bool {
 			// somePromise.catch().finally(fn) — allowFinally falls through to terminationMethod
 			// if the recursive check fails, matching upstream's sequential-if semantics.
 			if opts.AllowFinally && name == "finally" {
-				receiver := ast.SkipOuterExpressions(prop.Expression, skipTransparent)
+				receiver := ast.SkipOuterExpressions(receiverNode, skipTransparent)
 				if receiver != nil && promiseutil.IsPromiseLikeCall(receiver) && isAllowedPromiseTermination(receiver, opts) {
 					return true
 				}
@@ -91,6 +101,12 @@ func isAllowedPromiseTermination(expression *ast.Node, opts Options) bool {
 					return true
 				}
 			}
+		}
+
+		if ast.IsElementAccessExpression(callee) &&
+			propNode != nil && propNode.Kind == ast.KindStringLiteral &&
+			propNode.Text() == "catch" {
+			return true
 		}
 	}
 

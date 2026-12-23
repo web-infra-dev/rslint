@@ -143,11 +143,8 @@ var NoNoninteractiveElementInteractionsRule = rule.Rule{
 			//   attributes.filter(attr =>
 			//     attr.type !== 'JSXSpreadAttribute' &&
 			//     !includes(config[type], propName(attr)))
-			// — drop a non-spread attribute when its propName is in the
-			// element's allow-list. Spread attributes are always retained
-			// (the allow-list cannot prove what they carry), so a literal
-			// spread `{...{onLoad: foo}}` slips past the filter and trips
-			// the trigger downstream. Mirror exactly.
+			// — drop every JSXSpreadAttribute as well as any JsxAttribute whose
+			// propName is in the element's allow-list.
 			//
 			// Upstream's downstream calls — `isContentEditable(type, attrs)`,
 			// `isHiddenFromScreenReader(type, attrs)`,
@@ -162,7 +159,6 @@ var NoNoninteractiveElementInteractionsRule = rule.Rule{
 				filtered := make([]*ast.Node, 0, len(rawAttrs))
 				for _, attr := range rawAttrs {
 					if attr.Kind != ast.KindJsxAttribute {
-						filtered = append(filtered, attr)
 						continue
 					}
 					if slices.Contains(allow, reactutil.GetJsxPropName(attr)) {
@@ -174,14 +170,17 @@ var NoNoninteractiveElementInteractionsRule = rule.Rule{
 			}
 
 			// Upstream `interactiveProps.some(prop => hasProp(attrs, prop)
-			// && getPropValue(getProp(attrs, prop)) != null)`. `hasProp` /
-			// `getProp` default options walk LITERAL ObjectLiteral spreads,
-			// so `<div {...{onClick: foo}} />` counts here — matches
-			// [FindAttributeByName] semantics. `!= null` covers null and
-			// undefined (and the empty `{}` JsxExpression that
+			// && getPropValue(getProp(attrs, prop)) != null)`. `hasProp`
+			// defaults to `spreadStrict: true` (returns false for spreads,
+			// matching [HasAnyJsxPropStrict]), whereas `getProp` walks literal
+			// object spreads (matching [FindAttributeByName]). `!= null` covers
+			// null and undefined (and the empty `{}` JsxExpression that
 			// `getPropValue` resolves to null for).
 			hasInteractiveProps := false
 			for _, prop := range interactiveProps {
+				if !jsxa11yutil.HasAnyJsxPropStrict(attrs, prop) {
+					continue
+				}
 				attr := jsxa11yutil.FindAttributeByName(attrs, prop)
 				if attr == nil {
 					continue

@@ -33,11 +33,16 @@ func TestCatchOrReturnExtras(t *testing.T) {
 			// frank()?.then() is syntactically promise-like; .catch() terminates it.
 			{Code: `frank()?.then(go).catch(doIt)`},
 
-			// ---- Dimension 4: computed element-access ['catch'] ----
-			// IsPromiseLikeCall requires a PropertyAccessExpression callee, so
-			// element-access calls like ["catch"]() are not recognised as promise
-			// statements and are silently ignored — no error reported.
+			// ---- Dimension 4: computed element-access ['catch'] and Cypress chains ----
+			// String-literal ["catch"]() is explicitly allowed by upstream catch-or-return,
+			// including before .finally() when allowFinally is true and regardless of
+			// terminationMethod.
 			{Code: `frank().then(go)["catch"](doIt)`},
+			{Code: `frank().then(go)["catch"](doIt).finally(fn)`, Options: map[string]interface{}{"allowFinally": true}},
+			{Code: `frank().then(go)["catch"](doIt)`, Options: map[string]interface{}{"terminationMethod": "done"}},
+			// Computed Cypress root call is exempt just like dotted cy.get().
+			{Code: `cy["get"](".myClass").then(go)`},
+			{Code: `cy["get"](".myClass")["then"](go)`},
 
 			// ---- Dimension 4: nested function — inner returned promise ----
 			// A returned promise inside a nested function is not a statement, so exempt.
@@ -174,6 +179,26 @@ func TestCatchOrReturnExtras(t *testing.T) {
 			{
 				Code:   `if (cond) { frank().then(go) }`,
 				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "terminationMethod", Message: catchMessage, Line: 1}},
+			},
+
+			// ---- Dimension 4: computed element-access chained on a promise ----
+			{
+				Code:   `frank().then(go)["otherMethod"]()`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "terminationMethod", Message: catchMessage, Line: 1}},
+			},
+			{
+				Code:   `Promise.resolve(x)[fn]()`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "terminationMethod", Message: catchMessage, Line: 1}},
+			},
+			{
+				Code:    `frank().then(go)["otherMethod"]().finally(fn)`,
+				Options: map[string]interface{}{"allowFinally": true},
+				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "terminationMethod", Message: catchMessage, Line: 1}},
+			},
+			{
+				Code:    `frank().then(go)["done"](doIt)`,
+				Options: map[string]interface{}{"terminationMethod": "done"},
+				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "terminationMethod", Message: doneMessage, Line: 1}},
 			},
 		},
 	)

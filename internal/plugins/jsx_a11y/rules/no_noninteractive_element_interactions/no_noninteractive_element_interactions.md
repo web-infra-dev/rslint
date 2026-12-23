@@ -105,10 +105,10 @@ upstream `recommended` and `strict` presets set `body`, `iframe`, and
 
 Any option key other than `handlers` is interpreted as an HTML element
 name → list of handler-prop names that are permitted on that element. The
-rule filters out matching non-spread attributes before the
-interactive-handler scan, so `<iframe onLoad={…} />` with `iframe:
-["onError", "onLoad"]` short-circuits, while `<iframe onClick={…} />`
-still reports.
+rule filters out spread attributes and matching allow-listed attributes
+before the interactive-handler scan, so `<iframe onLoad={…} />` with
+`iframe: ["onError", "onLoad"]` short-circuits, while
+`<iframe onClick={…} />` still reports.
 
 Examples of **correct** code with `{ "iframe": ["onError", "onLoad"] }`:
 

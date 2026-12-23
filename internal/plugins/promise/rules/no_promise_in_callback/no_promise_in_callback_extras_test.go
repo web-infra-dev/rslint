@@ -64,6 +64,11 @@ func TestNoPromiseInCallbackExtras(t *testing.T) {
 
 			// ---- TypeScript ESTree parity: TSParameterProperty is not a plain param ----
 			{Code: `class X { constructor(public err: unknown) { Promise.resolve(err) } }`},
+
+			// ---- Parenthesized optional chain terminates the chain before .then() ----
+			{Code: `doSomething((err) => { return (foo?.bar).then(cb) })`},
+			{Code: `doSomething((err) => { return (foo?.bar()).then(cb) })`},
+			{Code: `doSomething((err) => { return (foo?.bar)!.then(cb) })`},
 		},
 		[]rule_tester.InvalidTestCase{
 			// ---- Branch lock-in: err/error as first parameter are callbacks ----
@@ -125,6 +130,22 @@ func TestNoPromiseInCallbackExtras(t *testing.T) {
 			},
 			{
 				Code:   `a(function(err) { return Promise?.resolve(err) })`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "avoidPromiseInCallback", Message: avoidPromiseInCallbackMessage, Line: 1}},
+			},
+			{
+				Code:   `doSomething((err) => { return (foo?.bar)?.then(cb) })`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "avoidPromiseInCallback", Message: avoidPromiseInCallbackMessage, Line: 1}},
+			},
+			{
+				Code:   `doSomething((err) => { return foo?.bar.then(cb) })`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "avoidPromiseInCallback", Message: avoidPromiseInCallbackMessage, Line: 1}},
+			},
+			{
+				Code:   `doSomething((err) => { return (foo?.bar.then(cb)) })`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "avoidPromiseInCallback", Message: avoidPromiseInCallbackMessage, Line: 1}},
+			},
+			{
+				Code:   `doSomething((err) => { return foo?.bar!.then(cb) })`,
 				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "avoidPromiseInCallback", Message: avoidPromiseInCallbackMessage, Line: 1}},
 			},
 

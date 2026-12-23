@@ -36,33 +36,11 @@ func messageAvoidPromiseInCallback() rule.RuleMessage {
 
 func isReturnExpression(node *ast.Node) bool {
 	current := ast.WalkUpParenthesizedExpressions(node.Parent)
-	return current != nil && current.Kind == ast.KindReturnStatement && !hasOptionalChain(node)
-}
-
-func hasOptionalChain(node *ast.Node) bool {
-	node = ast.SkipOuterExpressions(node, skipTransparent)
-	if node == nil {
-		return false
-	}
-	if ast.IsOptionalChain(node) {
-		return true
-	}
-	switch node.Kind {
-	case ast.KindCallExpression:
-		call := node.AsCallExpression()
-		return call != nil && hasOptionalChain(call.Expression)
-	case ast.KindPropertyAccessExpression:
-		access := node.AsPropertyAccessExpression()
-		return access != nil && hasOptionalChain(access.Expression)
-	case ast.KindElementAccessExpression:
-		access := node.AsElementAccessExpression()
-		return access != nil && hasOptionalChain(access.Expression)
-	case ast.KindNonNullExpression:
-		expression := node.AsNonNullExpression()
-		return expression != nil && hasOptionalChain(expression.Expression)
-	default:
-		return false
-	}
+	// In ESTree, an optional chain wraps the call in a ChainExpression, so
+	// CallExpression.parent is ChainExpression rather than ReturnStatement.
+	// Parentheses around the receiver (`return (foo?.bar).then(cb)`) terminate
+	// the optional chain, leaving node itself non-optional (ast.IsOptionalChain == false).
+	return current != nil && current.Kind == ast.KindReturnStatement && !ast.IsOptionalChain(node)
 }
 
 func isPromiseCallback(node *ast.Node) bool {

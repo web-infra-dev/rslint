@@ -152,6 +152,14 @@ func TestAlwaysReturn(t *testing.T) {
 			{Code: `hey.then(function() { try { return 'a' in {} } catch (e) { log(e) } })`},
 			{Code: `p.then(() => { try { return 1n + 2n; } catch (e) { log(e); } })`},
 			{Code: `hey.then(x => { switch (x) { case 0: try { return () => work(); } catch { break; } default: return () => 2; } })`},
+
+			// ---- Parenthesized promise chains and comma expressions in isLastCallback ----
+			{Code: `(promise.then(() => { globalThis.x = 1; })).catch(handle)`},
+			{Code: `((promise.then(() => { globalThis.x = 1; }))).finally(handle)`},
+			{Code: `(promise.then(() => { doWork(); }).catch)(handle)`, Options: map[string]interface{}{"ignoreLastCallback": true}},
+			{Code: `((promise.then(() => { doWork(); })).finally)(handle)`, Options: map[string]interface{}{"ignoreLastCallback": true}},
+			{Code: `const p = ((promise.then(() => { globalThis.x = 1; })), 0)`},
+			{Code: `(0, (promise.then(() => { globalThis.x = 1; })))`},
 		},
 		[]rule_tester.InvalidTestCase{
 			// ---- ESLint upstream invalid cases ----
@@ -252,6 +260,11 @@ func TestAlwaysReturn(t *testing.T) {
 			{Code: `p.then(async () => { try { return await { then(resolve, reject) { reject(1); } }; } catch (e) { log(e); } })`, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "thenShouldReturnOrThrow", Message: message}}},
 			{Code: `p.then(() => { try { return 'key' in null; } catch (e) { log(e); } })`, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "thenShouldReturnOrThrow", Message: message}}},
 			{Code: `p.then(() => { try { return 0 instanceof 1; } catch (e) { log(e); } })`, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "thenShouldReturnOrThrow", Message: message}}},
+
+			// ---- Parenthesized trailing comma element is NOT discarded; non-callee .catch arg is NOT a chained .catch() ----
+			{Code: `const p = (0, (promise.then(() => { globalThis.x = 1; })))`, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "thenShouldReturnOrThrow", Message: message}}},
+			{Code: `const p = (0, ((promise.then(() => { doWork(); }))))`, Options: map[string]interface{}{"ignoreLastCallback": true}, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "thenShouldReturnOrThrow", Message: message}}},
+			{Code: `foo.catch(promise.then(() => { doWork(); }).bar)`, Options: map[string]interface{}{"ignoreLastCallback": true}, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "thenShouldReturnOrThrow", Message: message}}},
 		},
 	)
 }

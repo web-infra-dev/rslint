@@ -826,6 +826,97 @@ var rulesOfHooksExtrasValid = []rule_tester.ValidTestCase{
 				useState();
 			}
 		`, Tsx: true},
+
+		// ---- Default parameter function initializers (KindParameter) ----
+		{Code: `
+			function Parent(Component = () => {
+				useState(0);
+			}) {
+				return Component;
+			}
+		`, Tsx: true},
+		{Code: `
+			function Parent(useCustom = () => {
+				useState(0);
+			}) {
+				return useCustom;
+			}
+		`, Tsx: true},
+		{Code: `
+			function Parent(Component = (() => {
+				useState(0);
+			})) {
+				return Component;
+			}
+		`, Tsx: true},
+
+		// ---- useEffectEvent non-reference identifier positions ----
+		{Code: `
+			function Button({ onClick: propOnClick }: any) {
+				const onClick = useEffectEvent(() => propOnClick?.());
+				useEffect(() => { onClick(); }, []);
+				return null;
+			}
+		`, Tsx: true},
+		{Code: `
+			function Button(props: any) {
+				const { onClick: handler } = props;
+				const onClick = useEffectEvent(() => handler?.());
+				useEffect(() => { onClick(); }, []);
+				return null;
+			}
+		`, Tsx: true},
+		{Code: `
+			function Component() {
+				const onClick = useEffectEvent(() => {});
+				class C {
+					onClick = 1;
+				}
+				interface I {
+					onClick: () => void;
+				}
+				type onClick = () => void;
+				const fn: onClick = () => {};
+				useEffect(() => { onClick(); }, []);
+				return [C, fn];
+			}
+		`, Tsx: true},
+
+		// ---- Computed keys and decorators execute in enclosing scope ----
+		{Code: `
+			function Component() {
+				const o = { [useState()]() {} };
+				return o;
+			}
+		`, Tsx: true},
+		{Code: `
+			function Component() {
+				const o = {
+					get [useState()]() { return 1; },
+					set [useState()](v) {},
+				};
+				return o;
+			}
+		`, Tsx: true},
+		{Code: `
+			function Component() {
+				class C {
+					[useState()]() {}
+					[useState()] = 1;
+				}
+				return C;
+			}
+		`, Tsx: true},
+		{Code: `
+			function Component() {
+				class C {
+					@dec(useState())
+					m() {}
+					p(@dec(useState()) x: any) {}
+				}
+				return C;
+			}
+		`, Tsx: true},
 }
 
 var rulesOfHooksExtrasInvalid = []rule_tester.InvalidTestCase{
@@ -1573,10 +1664,6 @@ var rulesOfHooksExtrasInvalid = []rule_tester.InvalidTestCase{
 		},
 
 		// #36 ClassStaticBlock — hook directly inside `static {}` block.
-		// Behavior: ClassStaticBlock is NOT a function-like container in
-		// our model → findEnclosingFunction skips up to module → fn=nil →
-		// topLevelError. Upstream's behavior on parser-hermes / standard
-		// ESTree may differ; we lock in our observed behavior here.
 		{
 			Code: `
 				class C {
@@ -1588,6 +1675,248 @@ var rulesOfHooksExtrasInvalid = []rule_tester.InvalidTestCase{
 			Tsx: true,
 			Errors: []rule_tester.InvalidTestCaseError{
 				{Message: `React Hook "useFoo" cannot be called at the top level. React Hooks must be called in a React function component or a custom React Hook function.`},
+			},
+		},
+
+		// ---- Default parameter function initializers (KindParameter) ----
+		{
+			Code: `
+				function wrapper(notAHook = () => {
+					useState(0);
+				}) {
+					return notAHook;
+				}
+			`,
+			Tsx: true,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{Message: `React Hook "useState" is called in function "notAHook" that is neither a React function component nor a custom React Hook function. React component names must start with an uppercase letter. React Hook names must start with the word "use".`},
+			},
+		},
+		{
+			Code: `
+				function Parent(notAHook = () => {
+					useState(0);
+				}) {
+					return notAHook;
+				}
+			`,
+			Tsx: true,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{Message: `React Hook "useState" is called in function "notAHook" that is neither a React function component nor a custom React Hook function. React component names must start with an uppercase letter. React Hook names must start with the word "use".`},
+			},
+		},
+		{
+			Code: `
+				function wrapper(useCustom = () => {
+					if (cond) {
+						useState(0);
+					}
+				}) {
+					return useCustom;
+				}
+			`,
+			Tsx: true,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{Message: `React Hook "useState" is called conditionally. React Hooks must be called in the exact same order in every component render.`},
+			},
+		},
+
+		// ---- useEffectEvent reference in ShorthandPropertyAssignment initializer ----
+		{
+			Code: `
+				function Leak(obj: any) {
+					const onClick = useEffectEvent(() => {});
+					let handler;
+					({ handler = onClick } = obj);
+					return handler;
+				}
+			`,
+			Tsx: true,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{Message: "`onClick` is a function created with React Hook \"useEffectEvent\", and can only be called from Effects and Effect Events in the same component. It cannot be assigned to a variable or passed down."},
+			},
+		},
+		{
+			Code: `
+				function LeakDefault(props: any) {
+					const onClick = useEffectEvent(() => {});
+					const { handler = onClick } = props;
+					return handler;
+				}
+			`,
+			Tsx: true,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{Message: "`onClick` is a function created with React Hook \"useEffectEvent\", and can only be called from Effects and Effect Events in the same component. It cannot be assigned to a variable or passed down."},
+			},
+		},
+		{
+			Code: `
+				function TypeQueryLeak() {
+					const onClick = useEffectEvent(() => {});
+					type Handler = typeof onClick;
+					useEffect(() => { onClick(); }, []);
+					return null;
+				}
+			`,
+			Tsx: true,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{Message: "`onClick` is a function created with React Hook \"useEffectEvent\", and can only be called from Effects and Effect Events in the same component. It cannot be assigned to a variable or passed down."},
+			},
+		},
+
+		// ---- Computed keys and decorators execute in enclosing scope ----
+		{
+			Code: `
+				const obj = { [useState()]() {} };
+			`,
+			Tsx: true,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{Message: `React Hook "useState" cannot be called at the top level. React Hooks must be called in a React function component or a custom React Hook function.`},
+			},
+		},
+		{
+			Code: `
+				function notAComponent() {
+					const o = { [useState()]() {} };
+					return o;
+				}
+			`,
+			Tsx: true,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{Message: `React Hook "useState" is called in function "notAComponent" that is neither a React function component nor a custom React Hook function. React component names must start with an uppercase letter. React Hook names must start with the word "use".`},
+			},
+		},
+		{
+			Code: `
+				function Component(cond) {
+					if (cond) {
+						const o = { [useState()]() {} };
+						return o;
+					}
+				}
+			`,
+			Tsx: true,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{Message: `React Hook "useState" is called conditionally. React Hooks must be called in the exact same order in every component render. Did you accidentally call a React Hook after an early return?`},
+			},
+		},
+		{
+			Code: `
+				class C {
+					@dec(useState())
+					m() {}
+				}
+			`,
+			Tsx: true,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{Message: `React Hook "useState" cannot be called at the top level. React Hooks must be called in a React function component or a custom React Hook function.`},
+			},
+		},
+		{
+			Code: `
+				function notAComponent() {
+					class C {
+						@dec(useState())
+						m() {}
+					}
+					return C;
+				}
+			`,
+			Tsx: true,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{Message: `React Hook "useState" is called in function "notAComponent" that is neither a React function component nor a custom React Hook function. React component names must start with an uppercase letter. React Hook names must start with the word "use".`},
+			},
+		},
+		{
+			Code: `
+				function Component() {
+					try {
+						const o = { [use(promise)]() {} };
+						return o;
+					} catch {}
+				}
+			`,
+			Tsx: true,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{Message: `React Hook "use" cannot be called in a try/catch block.`},
+			},
+		},
+
+		// ---- Class field initializers and static blocks inside components ----
+		{
+			Code: `
+				function Component(cond) {
+					if (cond) {
+						class C {
+							x = useState();
+							static {
+								useEffect(() => {});
+							}
+						}
+						return C;
+					}
+				}
+			`,
+			Tsx: true,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{Message: `React Hook "useState" cannot be called in a class component. React Hooks must be called in a React function component or a custom React Hook function.`},
+				{Message: `React Hook "useEffect" cannot be called inside a callback. React Hooks must be called in a React function component or a custom React Hook function.`},
+			},
+		},
+		{
+			Code: `
+				function Component() {
+					class C {
+						x = useState();
+						static y = useRef(0);
+						static {
+							useEffect(() => {});
+						}
+					}
+					return C;
+				}
+			`,
+			Tsx: true,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{Message: `React Hook "useState" cannot be called in a class component. React Hooks must be called in a React function component or a custom React Hook function.`},
+				{Message: `React Hook "useRef" cannot be called in a class component. React Hooks must be called in a React function component or a custom React Hook function.`},
+				{Message: `React Hook "useEffect" cannot be called inside a callback. React Hooks must be called in a React function component or a custom React Hook function.`},
+			},
+		},
+		{
+			Code: `
+				class C {
+					x = useState();
+				}
+			`,
+			Tsx: true,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{Message: `React Hook "useState" cannot be called in a class component. React Hooks must be called in a React function component or a custom React Hook function.`},
+			},
+		},
+		{
+			Code: `
+				function Component() {
+					class C {
+						x = use(promise);
+					}
+					return C;
+				}
+			`,
+			Tsx: true,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{Message: `React Hook "use" cannot be called in a class component. React Hooks must be called in a React function component or a custom React Hook function.`},
+			},
+		},
+		{
+			Code: `
+				class C {
+					x = (() => { useState(); });
+				}
+			`,
+			Tsx: true,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{Message: `React Hook "useState" cannot be called in a class component. React Hooks must be called in a React function component or a custom React Hook function.`},
 			},
 		},
 }

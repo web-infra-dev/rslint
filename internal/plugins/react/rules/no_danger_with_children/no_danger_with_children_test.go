@@ -3,7 +3,11 @@ package no_danger_with_children
 import (
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/react/rules/fixtures"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -127,6 +131,24 @@ func TestNoDangerWithChildrenRule(t *testing.T) {
 				React.createElement("div", props, "Children");
 			`,
 			Tsx: true,
+		},
+		// JSX comments and empty expression containers render nothing in React
+		// and do not count as children (single-line or multiline).
+		{
+			Code: "<div dangerouslySetInnerHTML={{ __html: \"HTML\" }}>\n  {/* comment */}\n</div>;",
+			Tsx:  true,
+		},
+		{
+			Code: "<div dangerouslySetInnerHTML={{ __html: \"HTML\" }}>\n  {}\n</div>;",
+			Tsx:  true,
+		},
+		{
+			Code: `<div dangerouslySetInnerHTML={{ __html: "HTML" }}>{/* comment */}</div>;`,
+			Tsx:  true,
+		},
+		{
+			Code: `<div dangerouslySetInnerHTML={{ __html: "HTML" }}>{}</div>;`,
+			Tsx:  true,
 		},
 	}, []rule_tester.InvalidTestCase{
 		// ---- Upstream invalid cases ----
@@ -420,5 +442,118 @@ func TestNoDangerWithChildrenRule(t *testing.T) {
 				{MessageId: "dangerWithChildren", Line: 3},
 			},
 		},
+		// Multiline JSX with leading whitespace/newline JsxText (and optional
+		// JSX comments) followed by a nested element or expression must still
+		// count as children.
+		{
+			Code: "<div dangerouslySetInnerHTML={{ __html: \"HTML\" }}>\n  <span>Children</span>\n</div>;",
+			Tsx:  true,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "dangerWithChildren", Line: 1, Column: 1},
+			},
+		},
+		{
+			Code: "<div dangerouslySetInnerHTML={{ __html: \"HTML\" }}>\n  {children}\n</div>;",
+			Tsx:  true,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "dangerWithChildren", Line: 1, Column: 1},
+			},
+		},
+		{
+			Code: "<div dangerouslySetInnerHTML={{ __html: \"HTML\" }}>\n  {/* comment */}\n  {children}\n</div>;",
+			Tsx:  true,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "dangerWithChildren", Line: 1, Column: 1},
+			},
+		},
+		{
+			Code: "<div dangerouslySetInnerHTML={{ __html: \"HTML\" }}>\n  {/* comment */}\n  <span>Children</span>\n</div>;",
+			Tsx:  true,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "dangerWithChildren", Line: 1, Column: 1},
+			},
+		},
 	})
+}
+
+func TestNoDangerWithChildrenNilTypeChecker(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		code string
+		want int
+	}{
+		{
+			name: "jsx spread props",
+			code: `
+const props = { dangerouslySetInnerHTML: { __html: "HTML" } };
+const el = <div {...props}>Children</div>;
+`,
+			want: 1,
+		},
+		{
+			name: "createElement variable props",
+			code: `
+const props = { dangerouslySetInnerHTML: { __html: "HTML" } };
+React.createElement("div", props, "Children");
+`,
+			want: 1,
+		},
+		{
+			name: "chained spreads in source-only mode",
+			code: `
+const inner = { dangerouslySetInnerHTML: { __html: "HTML" } };
+const outer = { ...inner, children: "Children" };
+const el = <div {...outer} />;
+`,
+			want: 1,
+		},
+		{
+			name: "lexical shadowing respected in source-only mode",
+			code: `
+const props = { dangerouslySetInnerHTML: { __html: "HTML" } };
+function Comp() {
+  const props = {};
+  return <div {...props}>Children</div>;
+}
+`,
+			want: 0,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+				FileName: "/source.jsx",
+				PathKey:  "/source.jsx",
+			}, tc.code, core.ScriptKindJSX)
+
+			got := 0
+			ctx := rule.RuleContext{
+				SourceFile:  sf,
+				TypeChecker: nil,
+			}.WithReporter("react/no-danger-with-children", rule.SeverityError, func(rule.RuleDiagnostic) {
+				got++
+			})
+
+			listeners := NoDangerWithChildrenRule.Run(ctx, nil)
+			var walk func(n *ast.Node) bool
+			walk = func(n *ast.Node) bool {
+				if n == nil {
+					return false
+				}
+				if cb, ok := listeners[n.Kind]; ok {
+					cb(n)
+				}
+				n.ForEachChild(walk)
+				return false
+			}
+			walk(sf.AsNode())
+
+			if got != tc.want {
+				t.Fatalf("reported %d diagnostics with nil TypeChecker, want %d", got, tc.want)
+			}
+		})
+	}
 }

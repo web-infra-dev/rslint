@@ -233,6 +233,17 @@ new RuleTester(config).run('no-noninteractive-element-interactions', {
     },
 
     // ============================================================
+    // Spread shapes — upstream `hasProp` defaults to `spreadStrict: true`,
+    // so handlers supplied only via literal spreads do not trigger.
+    // ============================================================
+    {
+      code: '<article {...{onClick: fn}} />',
+    },
+    {
+      code: '<article {...{onClick}} />',
+    },
+
+    // ============================================================
     // Settings: polymorphic / components.
     // ============================================================
     {
@@ -770,38 +781,6 @@ new RuleTester(config).run('no-noninteractive-element-interactions', {
           column: 1,
           endLine: 1,
           endColumn: 45,
-        },
-      ],
-    },
-
-    // ============================================================
-    // Spread shapes — literal-spread of onClick walks the literal.
-    // ============================================================
-    {
-      code: '<article {...{onClick: fn}} />',
-      errors: [
-        {
-          messageId: 'noNoninteractiveElementInteractions',
-          message:
-            'Non-interactive elements should not be assigned mouse or keyboard event listeners.',
-          line: 1,
-          column: 1,
-          endLine: 1,
-          endColumn: 31,
-        },
-      ],
-    },
-    {
-      code: '<article {...{onClick}} />',
-      errors: [
-        {
-          messageId: 'noNoninteractiveElementInteractions',
-          message:
-            'Non-interactive elements should not be assigned mouse or keyboard event listeners.',
-          line: 1,
-          column: 1,
-          endLine: 1,
-          endColumn: 27,
         },
       ],
     },

@@ -66,6 +66,16 @@ func TestNamespaceExtras(t *testing.T) {
 			{Code: `import * as names from "./named-exports"; class names { method() { return names.c; } }`},
 			// ---- Dimension 4: nesting/traversal boundaries, for-loop binding shadowing is ignored ----
 			{Code: `import * as names from "./named-exports"; for (let names of []) { names.c; }`},
+			// ---- Dimension 4: nesting/traversal boundaries, switch CaseBlock shadowing is ignored ----
+			{Code: `import * as names from "./named-exports"; switch (x) { case 1: const names = { missing: 1 }; console.log(names.missing); break; }`},
+			{Code: `import * as names from "./named-exports"; switch (x) { case 1: console.log(names.missing); break; case 2: let names = { missing: 1 }; break; }`},
+			{Code: `import * as names from "./named-exports"; switch (x) { case 1: const names = { missing: 1 }; const { missing } = names; break; }`},
+			// ---- Dimension 4: nesting/traversal boundaries, TS namespace ModuleBlock shadowing is ignored ----
+			{Code: `import * as names from "./named-exports"; namespace Scope { const names = { missing: 1 }; console.log(names.missing); }`},
+			{Code: `import * as names from "./named-exports"; namespace Scope { export const names = { missing: 1 }; console.log(names.missing); }`},
+			{Code: `import * as names from "./named-exports"; namespace Scope { if (cond) { var names = { missing: 1 }; } console.log(names.missing); }`},
+			// ---- Dimension 4: nesting/traversal boundaries, class static block hoisted var shadowing is ignored ----
+			{Code: `import * as names from "./named-exports"; class C { static { if (cond) { var names = { missing: 1 }; } console.log(names.missing); } }`},
 			// ---- Dimension 4: graceful degradation, rest binding is skipped without masking sibling checks ----
 			{Code: `import * as names from "./named-exports"; const { a, ...rest } = names;`},
 			// ---- Dimension 4: graceful degradation, array binding pattern is ignored ----
@@ -243,6 +253,20 @@ func TestNamespaceExtras(t *testing.T) {
 				Code: `import * as Module from './named-exports'; function getItem(name) { return Module[name]; }`,
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "computed", Message: `Unable to validate computed reference to imported namespace 'Module'.`, Line: 1, Column: 83, EndLine: 1, EndColumn: 87},
+				},
+			},
+			// ---- Switch discriminant is outside CaseBlock scope and still validates the imported namespace ----
+			{
+				Code: `import * as names from "./named-exports"; switch (names.c) { case 1: const names = { c: 1 }; break; }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "notFound", Message: notFoundNamesC, Line: 1, Column: 57, EndLine: 1, EndColumn: 58},
+				},
+			},
+			// ---- TS namespace without a shadowing declaration still validates the imported namespace ----
+			{
+				Code: `import * as names from "./named-exports"; namespace Scope { console.log(names.c); }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "notFound", Message: notFoundNamesC, Line: 1, Column: 79, EndLine: 1, EndColumn: 80},
 				},
 			},
 		},
