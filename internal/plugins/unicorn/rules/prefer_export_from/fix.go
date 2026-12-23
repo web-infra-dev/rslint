@@ -258,8 +258,9 @@ func removeDeclaration(file *ast.SourceFile, node *ast.Node) rule.RuleFix {
 	span := utils.TrimNodeTextRange(file, node)
 	replacement := ""
 	// The adjacent declaration may also be removed. Protect the preceding
-	// statement against a continuation token even if it is not yet adjacent.
-	if previous, ok := utils.TokenBeforePosition(file, span.Pos()); ok && unicornutil.NeedsSemicolonAfter(file, previous, "(", false) {
+	// statement against any statement-starting continuation token (including
+	// binary/regex/less-than after postfix ++/-- or `as { ... }`).
+	if previous, ok := utils.TokenBeforePosition(file, span.Pos()); ok && unicornutil.NeedsSemicolonAfter(file, previous, "+", false) {
 		replacement = ";"
 	}
 	return rule.RuleFixReplaceRange(span, replacement)

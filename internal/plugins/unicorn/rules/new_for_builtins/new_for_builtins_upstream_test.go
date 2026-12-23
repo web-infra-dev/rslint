@@ -4,11 +4,12 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
+	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/new_for_builtins"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
-	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
 const (
@@ -671,8 +672,11 @@ func insertBeforeFirst(code string, target string, insertion string) string {
 
 func enforceFixText(code string, target string) string {
 	index := strings.Index(code, target)
-	if utils.NeedsLeadingSpaceForReplacement(code, index, "new ") {
-		return " new "
+	if index > 0 {
+		prevRune, _ := utf8.DecodeLastRuneInString(code[:index])
+		if scanner.IsIdentifierPart(prevRune) {
+			return " new "
+		}
 	}
 	return "new "
 }

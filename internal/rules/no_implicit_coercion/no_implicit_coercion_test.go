@@ -1,9 +1,15 @@
 package no_implicit_coercion
 
 import (
+	"reflect"
+	"strings"
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	lintprogram "github.com/web-infra-dev/rslint/internal/program"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -1315,4 +1321,78 @@ func TestNoImplicitCoercion(t *testing.T) {
 			},
 		},
 	)
+}
+
+func TestNoImplicitCoercionEditDemand(t *testing.T) {
+	// Include spaced, tight-touching suggestion (`typeof+foo`, `return~...`),
+	// and autofix (`!!foo`) cases followed by padding lines to verify deferred
+	// edit builders respect EditDemand and produce identical diagnostics.
+	source := "const found = ~items.indexOf(x);\nfunction f() { return~items.indexOf(x); }\ntypeof+foo;\n!!foo;\n" +
+		strings.Repeat("work();\n", 200)
+	helper := rule_tester.NewProgramHelper(fixtures.GetRootDir())
+	compilerProgram, sourceFile, err := helper.CreateTestProgram(source, "edit-demand.ts", "tsconfig.json")
+	if err != nil || sourceFile == nil {
+		t.Fatalf("CreateTestProgram failed: err=%v, sourceFile=%v", err, sourceFile)
+	}
+	sourceProgram := lintprogram.NewFromCompiler(compilerProgram)
+
+	lintWithDemand := func(demand rule.EditDemand) []rule.RuleDiagnostic {
+		var got []rule.RuleDiagnostic
+		linter.LintSingleFile(linter.LintSingleFileOptions{
+			Program: sourceProgram,
+			File:    sourceFile.FileName().AsString(),
+			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+				return []rule.ConfiguredRule{{
+					Name:     NoImplicitCoercionRule.Name,
+					Severity: rule.SeverityError,
+					Run: func(ctx rule.RuleContext) rule.RuleListeners {
+						return NoImplicitCoercionRule.Run(ctx, nil)
+					},
+				}}
+			},
+			Consumer: rule.DiagnosticConsumer{
+				Demand: demand,
+				Report: func(d rule.RuleDiagnostic) { got = append(got, d) },
+			},
+		})
+		return got
+	}
+
+	all := lintWithDemand(rule.EditDemandAll)
+	if len(all) != 4 {
+		t.Fatalf("EditDemandAll diagnostics = %d, want 4", len(all))
+	}
+	for _, demand := range []rule.EditDemand{
+		rule.EditDemandNone,
+		rule.EditDemandAutofix,
+		rule.EditDemandSuggestion,
+		rule.EditDemandAll,
+	} {
+		got := lintWithDemand(demand)
+		if len(got) != len(all) {
+			t.Fatalf("demand %d: got %d diagnostics, want %d", demand, len(got), len(all))
+		}
+		for i, diag := range got {
+			want := all[i]
+			if diag.Range != want.Range || !reflect.DeepEqual(diag.Message, want.Message) || diag.Severity != want.Severity {
+				t.Errorf("demand %d, diag %d: diagnostic identity changed", demand, i)
+			}
+			wantFix := i == 3 && demand&rule.EditDemandAutofix != 0
+			wantSuggestion := i == 2 && demand&rule.EditDemandSuggestion != 0
+			if (diag.FixesPtr != nil) != wantFix {
+				t.Errorf("demand %d, diag %d: FixesPtr present=%v, want %v", demand, i, diag.FixesPtr != nil, wantFix)
+			}
+			if (diag.Suggestions != nil) != wantSuggestion {
+				t.Errorf("demand %d, diag %d: Suggestions present=%v, want %v", demand, i, diag.Suggestions != nil, wantSuggestion)
+			}
+		}
+	}
+	// Verify tight-touching keyword spacing on `typeof+foo;` suggestion.
+	if all[2].Suggestions == nil || len(*all[2].Suggestions) != 1 {
+		t.Fatalf("expected 1 suggestion for typeof+foo, got %+v", all[2].Suggestions)
+	}
+	out, _, fixed := linter.ApplyRuleFixes(source, (*all[2].Suggestions)[:1])
+	if !fixed || !strings.Contains(out, "typeof Number(foo);") {
+		t.Fatalf("typeof+foo suggestion output missing spaced Number(foo): %q", out[:min(len(out), 120)])
+	}
 }

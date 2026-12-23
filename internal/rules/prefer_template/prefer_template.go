@@ -51,8 +51,7 @@ var PreferTemplateRule = rule.Rule{
 				}
 
 				prefix := ""
-				if utils.IsStartOfExpressionStatement(ctx.SourceFile, top) &&
-					utils.NeedsPrecedingSemicolon(ctx.SourceFile, top) {
+				if utils.NeedsSemicolonBefore(ctx.SourceFile, top, "`") {
 					prefix = ";"
 				}
 				fixed := prefix + toTemplateLiteral(ctx.SourceFile, top, "", "")

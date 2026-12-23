@@ -164,8 +164,7 @@ func (p *arrayConstructorEditPlan) classify() {
 }
 
 func (p *arrayConstructorEditPlan) replacement() (text string, addSemicolon bool) {
-	addSemicolon = utils.IsStartOfExpressionStatement(p.sourceFile, p.node) &&
-		utils.NeedsPrecedingSemicolon(p.sourceFile, p.node)
+	addSemicolon = utils.NeedsSemicolonBefore(p.sourceFile, p.node, "[")
 	if p.argsStart == p.argsEnd {
 		if addSemicolon {
 			return ";[]", true
@@ -289,12 +288,13 @@ var NoArrayConstructorRule = rule.Rule{
 				reportRange: reportRange,
 			}
 
-			// NOTE: Unlike ESLint, utils.NeedsPrecedingSemicolon doesn't model
-			// TypeScript-only node kinds (type positions, ambient/overload
-			// function declarations, import-equals declarations), so it falls
-			// back to the conservative "needs a semicolon" answer there. The
-			// edit plan keeps that existing behavior, but computes it only when
-			// the consumer requests the matching edit category.
+			// NOTE: Unlike ESLint, utils.NeedsSemicolonBefore doesn't model
+			// all TypeScript-only node kinds (e.g. non-generic type aliases,
+			// ambient/overload function declarations, import-equals
+			// declarations), so it falls back to the conservative "needs a
+			// semicolon" answer there. The edit plan keeps that existing
+			// behavior, but computes it only when the consumer requests the
+			// matching edit category.
 			//
 			// The same deferred plan classifies optional calls, risky spreads,
 			// comments, and parser-recovery boundaries. A malformed call keeps

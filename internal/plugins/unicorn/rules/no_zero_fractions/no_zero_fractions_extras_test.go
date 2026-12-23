@@ -179,7 +179,7 @@ func TestNoZeroFractionsStatementBoundaries(t *testing.T) {
 		{Code: "const foo = function() {}\n1.0.toString()", FileName: "probe.js", Output: []string{"const foo = function() {}\n;(1).toString()"}, Errors: []rule_tester.InvalidTestCaseError{
 			{MessageId: "zero-fraction", Message: "Don't use a zero fraction in the number.", Line: 2, Column: 2, EndLine: 2, EndColumn: 4, Suggestions: []rule_tester.InvalidTestCaseSuggestion{}},
 		}},
-		{Code: "const foo = () => {}\n1.0[0]", FileName: "probe.js", Output: []string{"const foo = () => {}\n;(1)[0]"}, Errors: []rule_tester.InvalidTestCaseError{
+		{Code: "const foo = () => {}\n1.0[0]", FileName: "probe.js", Output: []string{"const foo = () => {}\n(1)[0]"}, Errors: []rule_tester.InvalidTestCaseError{
 			{MessageId: "zero-fraction", Message: "Don't use a zero fraction in the number.", Line: 2, Column: 2, EndLine: 2, EndColumn: 4, Suggestions: []rule_tester.InvalidTestCaseSuggestion{}},
 		}},
 		{Code: "const foo = class {}\n1.0?.[0]", FileName: "probe.js", Output: []string{"const foo = class {}\n;(1)?.[0]"}, Errors: []rule_tester.InvalidTestCaseError{
@@ -188,7 +188,7 @@ func TestNoZeroFractionsStatementBoundaries(t *testing.T) {
 		{Code: "foo = function() {}\n.0.toString()", FileName: "probe.js", Output: []string{"foo = function() {}\n;(0).toString()"}, Errors: []rule_tester.InvalidTestCaseError{
 			{MessageId: "zero-fraction", Message: "Don't use a zero fraction in the number.", Line: 2, Column: 2, EndLine: 2, EndColumn: 3, Suggestions: []rule_tester.InvalidTestCaseSuggestion{}},
 		}},
-		{Code: "foo = () => {}\n1.0.toString()", FileName: "probe.js", Output: []string{"foo = () => {}\n;(1).toString()"}, Errors: []rule_tester.InvalidTestCaseError{
+		{Code: "foo = () => {}\n1.0.toString()", FileName: "probe.js", Output: []string{"foo = () => {}\n(1).toString()"}, Errors: []rule_tester.InvalidTestCaseError{
 			{MessageId: "zero-fraction", Message: "Don't use a zero fraction in the number.", Line: 2, Column: 2, EndLine: 2, EndColumn: 4, Suggestions: []rule_tester.InvalidTestCaseSuggestion{}},
 		}},
 		{Code: "foo = class {}\n1.0[0]", FileName: "probe.js", Output: []string{"foo = class {}\n;(1)[0]"}, Errors: []rule_tester.InvalidTestCaseError{

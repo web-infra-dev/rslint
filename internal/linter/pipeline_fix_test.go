@@ -9,10 +9,16 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 
+	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/no_unnecessary_splice"
+	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/no_zero_fractions"
+	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_map_from_entries"
+	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_spread"
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rules/arrow_body_style"
 )
 
 func TestFixSourcesRejectDistinctSourcesForSamePath(t *testing.T) {
@@ -181,4 +187,123 @@ func TestPlanFixesIsPureAndDeterministic(t *testing.T) {
 	if unsortedFixes[0].Range.Pos() != 1 || unsortedFixes[1].Range.Pos() != 0 {
 		t.Fatalf("planner mutated caller-owned fixes: %+v", unsortedFixes)
 	}
+}
+
+type multiRuleFixCase struct {
+	name           string
+	code           string
+	rules          []rule.Rule
+	wantOutput     string
+	wantStatements int
+}
+
+func runMultiRuleFixCases(t *testing.T, tests []multiRuleFixCase) {
+	t.Helper()
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			root := tspath.NormalizePath(t.TempDir())
+			filePath := tspath.ResolvePath(root, "case.js")
+			prog := pipelineTestProgram(t, root, filePath, tt.code)
+
+			var diagnostics []rule.RuleDiagnostic
+			LintSingleFile(LintSingleFileOptions{
+				Program: prog,
+				File:    filePath,
+				GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+					configured := make([]rule.ConfiguredRule, 0, len(tt.rules))
+					for _, r := range tt.rules {
+						configured = append(configured, rule.ConfiguredRule{
+							Name:     r.Name,
+							Severity: rule.SeverityError,
+							Run:      func(ctx rule.RuleContext) rule.RuleListeners { return r.Run(ctx, nil) },
+						})
+					}
+					return configured
+				},
+				Consumer: rule.DiagnosticConsumer{
+					Demand: rule.EditDemandAutofix,
+					Report: func(d rule.RuleDiagnostic) { diagnostics = append(diagnostics, d) },
+				},
+			})
+
+			output, unapplied, fixed := ApplyRuleFixes(tt.code, diagnostics)
+			if !fixed || len(unapplied) != 0 {
+				t.Fatalf("ApplyRuleFixes() fixed=%v unapplied=%d, want fixed=true unapplied=0 (diagnostics=%+v)", fixed, len(unapplied), diagnostics)
+			}
+			if output != tt.wantOutput {
+				t.Fatalf("single-pass output =\n%s\nwant:\n%s", output, tt.wantOutput)
+			}
+
+			reparsed := parser.ParseSourceFile(ast.SourceFileParseOptions{
+				FileName: "/reparsed.js",
+				PathKey:  "/reparsed.js",
+			}, output, core.ScriptKindJS)
+			if len(reparsed.Diagnostics()) != 0 {
+				t.Fatalf("reparsed output has syntax diagnostics: %+v\noutput:\n%s", reparsed.Diagnostics(), output)
+			}
+			if got := len(reparsed.Statements.Nodes); got != tt.wantStatements {
+				t.Fatalf("reparsed statement count = %d, want %d\noutput:\n%s", got, tt.wantStatements, output)
+			}
+		})
+	}
+}
+
+func TestArrowBodyStyleMultiRuleSemicolonSafety(t *testing.T) {
+	runMultiRuleFixCases(t, []multiRuleFixCase{
+		{
+			name: "arrow-body-style with unicorn/no-unnecessary-splice",
+			code: "const items = []\nconst getId = () => { return 1 }\nitems.splice(0, 0);\n[2, 3].forEach(console.log)",
+			rules: []rule.Rule{
+				arrow_body_style.ArrowBodyStyleRule,
+				no_unnecessary_splice.NoUnnecessarySpliceRule,
+			},
+			wantOutput:     "const items = []\nconst getId = () => 1\n;\n[2, 3].forEach(console.log)",
+			wantStatements: 3,
+		},
+		{
+			name: "arrow-body-style with unicorn/prefer-spread",
+			code: "const getId = () => { return 1 }\nArray.from(new Set([1, 2])).forEach(console.log)",
+			rules: []rule.Rule{
+				arrow_body_style.ArrowBodyStyleRule,
+				prefer_spread.PreferSpreadRule,
+			},
+			wantOutput:     "const getId = () => 1\n;[...new Set([1, 2])].forEach(console.log)",
+			wantStatements: 2,
+		},
+	})
+}
+
+func TestPreferMapFromEntriesMultiRuleSemicolonSafety(t *testing.T) {
+	runMultiRuleFixCases(t, []multiRuleFixCase{
+		{
+			name: "unicorn/prefer-map-from-entries with unicorn/prefer-spread",
+			code: "const ids = Object.fromEntries([[\"first\", 0]])\nlet next = 1\nids.second = next++\nArray.from(new Set([1, 2])).forEach(console.log)",
+			rules: []rule.Rule{
+				prefer_map_from_entries.PreferMapFromEntriesRule,
+				prefer_spread.PreferSpreadRule,
+			},
+			wantOutput:     "const ids = new Map([[\"first\", 0]])\nlet next = 1\nids.set('second', next++);\n[...new Set([1, 2])].forEach(console.log)",
+			wantStatements: 4,
+		},
+		{
+			name: "unicorn/prefer-map-from-entries with unicorn/no-zero-fractions",
+			code: "const ids = Object.fromEntries([[\"first\", 0]])\nids.fn = () => {}\n1.0.toString()",
+			rules: []rule.Rule{
+				prefer_map_from_entries.PreferMapFromEntriesRule,
+				no_zero_fractions.NoZeroFractionsRule,
+			},
+			wantOutput:     "const ids = new Map([[\"first\", 0]])\nids.set('fn', () => {});\n(1).toString()",
+			wantStatements: 3,
+		},
+		{
+			name: "unicorn/prefer-map-from-entries with unicorn/no-unnecessary-splice",
+			code: "const ids = Object.fromEntries([[\"first\", 0]])\nconst items = []\nids.fn = () => {}\nitems.splice(0, 0);\n[2, 3].forEach(console.log)",
+			rules: []rule.Rule{
+				prefer_map_from_entries.PreferMapFromEntriesRule,
+				no_unnecessary_splice.NoUnnecessarySpliceRule,
+			},
+			wantOutput:     "const ids = new Map([[\"first\", 0]])\nconst items = []\nids.set('fn', () => {});\n[2, 3].forEach(console.log)",
+			wantStatements: 4,
+		},
+	})
 }

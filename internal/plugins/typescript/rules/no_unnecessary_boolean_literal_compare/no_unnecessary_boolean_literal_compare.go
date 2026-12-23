@@ -11,7 +11,6 @@ import (
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
-	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
 )
 
 //go:embed no_unnecessary_boolean_literal_compare.schema.json
@@ -170,49 +169,6 @@ func needsLeadingTokenParens(sourceFile *ast.SourceFile, mutatedNode *ast.Node, 
 	return false
 }
 
-// needsPrecedingSemicolonForReplacement reports whether placing replacement at
-// the start of an ExpressionStatement could continue the previous unterminated
-// statement across a line break (ASI hazard) and therefore requires a leading `;`.
-func needsPrecedingSemicolonForReplacement(sourceFile *ast.SourceFile, node *ast.Node, replacement string) bool {
-	s := scanner.NewScanner()
-	s.SetText(replacement)
-	isBinaryContinuation := false
-	switch s.Scan() {
-	case ast.KindOpenParenToken,
-		ast.KindOpenBracketToken,
-		ast.KindNoSubstitutionTemplateLiteral,
-		ast.KindTemplateHead:
-	case ast.KindSlashToken,
-		ast.KindSlashEqualsToken,
-		ast.KindRegularExpressionLiteral,
-		ast.KindPlusToken,
-		ast.KindMinusToken,
-		ast.KindLessThanToken:
-		isBinaryContinuation = true
-	default:
-		return false
-	}
-
-	if !utils.IsStartOfExpressionStatement(sourceFile, node) {
-		return false
-	}
-	if utils.NeedsPrecedingSemicolon(sourceFile, node) {
-		return true
-	}
-	if !isBinaryContinuation {
-		return false
-	}
-
-	// utils.NeedsPrecedingSemicolon exempts postfix ++/-- because they cannot
-	// start a call, element access, or tagged template, but they are valid left
-	// operands of binary /, +, -, and <.
-	nodeStart := utils.TrimNodeTextRange(sourceFile, node).Pos()
-	previous, ok := utils.TokenBeforePosition(sourceFile, nodeStart)
-	return ok &&
-		(previous.Kind == ast.KindPlusPlusToken || previous.Kind == ast.KindMinusMinusToken) &&
-		ecmascript.ContainsLineTerminator(sourceFile.Text(), previous.End, nodeStart)
-}
-
 var NoUnnecessaryBooleanLiteralCompareRule = rule.CreateRule(rule.Rule{
 	Name:             "no-unnecessary-boolean-literal-compare",
 	Schema:           rule.NewSchema(schemaJSON),
@@ -365,7 +321,7 @@ var NoUnnecessaryBooleanLiteralCompareRule = rule.CreateRule(rule.Rule{
 					replacement = "(" + replacement + ")"
 				}
 
-				if needsPrecedingSemicolonForReplacement(ctx.SourceFile, mutatedNode, replacement) {
+				if utils.NeedsSemicolonBefore(ctx.SourceFile, mutatedNode, replacement) {
 					replacement = ";" + replacement
 				}
 

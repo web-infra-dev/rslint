@@ -433,7 +433,7 @@ func buildFixes(sf *ast.SourceFile, node *ast.Node) []rule.RuleFix {
 	exponentReplacement := parenthesizeIfShould(exponentText, shouldParenthesizeExponent)
 	replacement := parenthesizeIfShould(baseReplacement+"**"+exponentReplacement, shouldParenthesizeAll)
 
-	if prefix == "" && isStart && len(replacement) > 0 && continuationChars[replacement[0]] && utils.NeedsPrecedingSemicolon(sf, node) {
+	if prefix == "" && len(replacement) > 0 && continuationChars[replacement[0]] && utils.NeedsSemicolonBefore(sf, node, replacement) {
 		prefix = ";"
 	}
 

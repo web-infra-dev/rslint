@@ -706,8 +706,7 @@ func (s *ruleState) checkLogical(node *ast.Node, logical *ast.BinaryExpression, 
 			wrap := !isParenthesised(sourceFile, node) && requiresOuterParenthesis(node)
 			firstAssignmentToken, hasFirstAssignmentToken := utils.TokenAtOrAfter(sourceFile, assignmentRange.Pos())
 			needsLeadingSemicolon := (wrap || (hasFirstAssignmentToken && firstAssignmentToken.Kind == ast.KindOpenParenToken)) &&
-				utils.IsStartOfExpressionStatement(sourceFile, node) &&
-				utils.NeedsPrecedingSemicolon(sourceFile, node)
+				utils.NeedsSemicolonBefore(sourceFile, node, "(")
 
 			fixes := make([]rule.RuleFix, 0, 5)
 			leading := ""

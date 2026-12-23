@@ -1136,23 +1136,26 @@ func TestSpaceAroundKeywordFixesUsesESTreeTokenClasses(t *testing.T) {
 
 func TestNeedsSemicolonBeforeExpressionBoundary(t *testing.T) {
 	for _, test := range []struct {
-		previous string
-		want     bool
+		previous    string
+		replacement string
+		want        bool
 	}{
-		{"const value = function() {}", true},
-		{"const value = () => {}", true},
-		{"const value = class {}", true},
-		{"value = {}", true},
-		{"value++", true},
-		{"value--", true},
-		{"function value() {}", false},
-		{"class Value {}", false},
-		{"{}", false},
+		{"const value = function() {}", "(1)", true},
+		{"const value = () => {}", "(1)", false},
+		{"const value = class {}", "(1)", true},
+		{"value = {}", "(1)", true},
+		{"value++", "(1)", false},
+		{"value--", "(1)", false},
+		{"value++", "+1", true},
+		{"value--", "-1", true},
+		{"function value() {}", "(1)", false},
+		{"class Value {}", "(1)", false},
+		{"{}", "(1)", false},
 	} {
-		t.Run(test.previous, func(t *testing.T) {
+		t.Run(test.previous+"/"+test.replacement, func(t *testing.T) {
 			source := parseTestJavaScript(test.previous + "\n1.0.toString()")
 			node := findTestNode(t, source, "1.0")
-			if got := NeedsSemicolonBefore(source, node, "(1)"); got != test.want {
+			if got := NeedsSemicolonBefore(source, node, test.replacement); got != test.want {
 				t.Fatalf("NeedsSemicolonBefore numeric receiver = %v, want %v", got, test.want)
 			}
 		})
@@ -1170,31 +1173,38 @@ func TestNeedsSemicolonBeforeExpressionBoundary(t *testing.T) {
 
 func TestNeedsSemicolonAfterStatement(t *testing.T) {
 	for _, test := range []struct {
-		code               string
-		want, sameLineWant bool
+		code         string
+		callWant     bool
+		binaryWant   bool
+		sameLineWant bool
 	}{
-		{"value++", true, true},
-		{"var value = {}", true, true},
-		{"export default value", true, true},
-		{"function f() { return", true, true},
-		{"function f() { throw value", true, true},
-		{"do {} while (ready)", true, true},
-		{"while (ready) { break", false, true},
-		{"while (ready) { continue", false, true},
-		{"outer: while (ready) { break outer", true, true},
-		{"debugger", false, true},
-		{"while (ready) {}", false, false},
-		{"function f() {}", false, false},
-		{"value++;", false, false},
+		{"value++", false, true, true},
+		{"var value = {}", true, true, true},
+		{"export default value", true, true, true},
+		{"function f() { return", false, false, true},
+		{"function f() { throw value", true, true, true},
+		{"do {} while (ready)", false, false, true},
+		{"while (ready) { break", false, false, true},
+		{"while (ready) { continue", false, false, true},
+		{"outer: while (ready) { break outer", false, false, true},
+		{"debugger", false, false, true},
+		{"while (ready) {}", false, false, false},
+		{"function f() {}", false, false, false},
+		{"value++;", false, false, false},
 	} {
 		source := parseTestJavaScript(test.code)
 		last, ok := utils.TokenBeforePosition(source, len(test.code))
 		if !ok {
 			t.Fatalf("missing last token in %q", test.code)
 		}
-		for _, following := range []string{"[0]", "(value)", "/regexp/", "`template`", "+1", "-1", "<T>value"} {
-			if got := NeedsSemicolonAfter(source, last, following, false); got != test.want {
-				t.Errorf("NeedsSemicolonAfter(%q, %q) = %t, want %t", test.code, following, got, test.want)
+		for _, following := range []string{"[0]", "(value)", "`template`"} {
+			if got := NeedsSemicolonAfter(source, last, following, false); got != test.callWant {
+				t.Errorf("NeedsSemicolonAfter(%q, %q) = %t, want %t", test.code, following, got, test.callWant)
+			}
+		}
+		for _, following := range []string{"/regexp/", "+1", "-1", "<T>value"} {
+			if got := NeedsSemicolonAfter(source, last, following, false); got != test.binaryWant {
+				t.Errorf("NeedsSemicolonAfter(%q, %q) = %t, want %t", test.code, following, got, test.binaryWant)
 			}
 		}
 		if got := NeedsSemicolonAfter(source, last, "value", true); got != test.sameLineWant {

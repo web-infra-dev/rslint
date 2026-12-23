@@ -756,6 +756,20 @@ export {other} from './setup.js';`},
 				FileName: "case.js",
 				Errors:   []rule_tester.InvalidTestCaseError{reexportError("default", 3, 1, 3, 20)},
 			},
+			{
+				// Removing `export {a}` after postfix `++` keeps `;` so a following `+c` does not merge.
+				Code:     "import {a} from './a.js';\nb++\nexport {a}\n+c",
+				FileName: "case.js",
+				Output:   []string{"\nb++\n;\n+c\nexport {a} from './a.js';"},
+				Errors:   []rule_tester.InvalidTestCaseError{reexportError("a", 3, 9, 3, 10)},
+			},
+			{
+				// Removing `export {a}` after `as { ... }` keeps `;` so a following regex does not merge.
+				Code:     "import {a} from './a.js';\nx as { a: number }\nexport {a}\n/re/.test(s)",
+				FileName: "case.ts",
+				Output:   []string{"\nx as { a: number }\n;\n/re/.test(s)\nexport {a} from './a.js';"},
+				Errors:   []rule_tester.InvalidTestCaseError{reexportError("a", 3, 9, 3, 10)},
+			},
 		})
 }
 

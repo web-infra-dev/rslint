@@ -202,22 +202,54 @@ func PreviousTokenBefore(sourceFile *ast.SourceFile, node *ast.Node, pos int) (S
 	return previous.sourceToken(sourceFile.Text()), true
 }
 
+// NeedsLeadingSpaceBefore reports whether inserting or replacing with
+// replacement at pos in sourceFile would merge with the immediately preceding
+// non-trivia token (when no whitespace or comment separates that token from pos).
+func NeedsLeadingSpaceBefore(sourceFile *ast.SourceFile, pos int, replacement string) bool {
+	if sourceFile == nil || pos <= 0 || replacement == "" {
+		return false
+	}
+	src := sourceFile.Text()
+	if pos > len(src) {
+		return false
+	}
+	// Fast path: when whitespace or a line terminator immediately precedes pos,
+	// no non-trivia token can touch pos, avoiding building the file token index.
+	switch src[pos-1] {
+	case ' ', '\t', '\n', '\r', '\v', '\f':
+		return false
+	default:
+		if src[pos-1] >= utf8.RuneSelf {
+			if prevRune, _ := utf8.DecodeLastRuneInString(src[:pos]); ecmascript.IsWhiteSpaceOrLineTerminator(prevRune) {
+				return false
+			}
+		}
+	}
+	if firstRune, _ := utf8.DecodeRuneInString(replacement); ecmascript.IsWhiteSpaceOrLineTerminator(firstRune) {
+		return false
+	}
+	before, ok := TokenBeforePosition(sourceFile, pos)
+	return ok && before.End == pos && !CanTokenTextsBeAdjacent(before.Text, replacement)
+}
+
 // SafeReplacementText adds a single leading or trailing space when replacing
 // node with replacement would otherwise merge with an adjacent token.
 func SafeReplacementText(sourceFile *ast.SourceFile, node *ast.Node, replacement string) string {
 	nodeRange := TrimNodeTextRange(sourceFile, node)
 	output := replacement
 
-	if before, ok := TokenBeforePosition(sourceFile, nodeRange.Pos()); ok &&
-		before.End == nodeRange.Pos() &&
-		!CanTokenTextsBeAdjacent(before.Text, output) {
+	if NeedsLeadingSpaceBefore(sourceFile, nodeRange.Pos(), output) {
 		output = " " + output
 	}
 
-	if after, ok := TokenAtOrAfter(sourceFile, nodeRange.End()); ok &&
-		after.Start == nodeRange.End() &&
-		!CanTokenTextsBeAdjacent(output, after.Text) {
-		output += " "
+	if output != "" {
+		if lastRune, _ := utf8.DecodeLastRuneInString(output); !ecmascript.IsWhiteSpaceOrLineTerminator(lastRune) {
+			if after, ok := TokenAtOrAfter(sourceFile, nodeRange.End()); ok &&
+				after.Start == nodeRange.End() &&
+				!CanTokenTextsBeAdjacent(output, after.Text) {
+				output += " "
+			}
+		}
 	}
 
 	return output
@@ -239,19 +271,19 @@ func CanTokenTextsBeAdjacent(left string, right string) bool {
 		return true
 	}
 
-	if scanner.IsIdentifierPart(leftRune) && scanner.IsIdentifierPart(rightRune) {
-		return false
-	}
-	if scanner.IsIdentifierPart(leftRune) && startsWithEscapedIdentifier(right) {
+	leftIsIdentPart := scanner.IsIdentifierPart(leftRune) || endsWithEscapedIdentifierPart(left)
+	rightIsIdentPart := scanner.IsIdentifierPart(rightRune) || startsWithEscapedIdentifier(right)
+
+	if leftIsIdentPart && rightIsIdentPart {
 		return false
 	}
 	// Keep a regexp delimiter distinct from a word-like token, and keep a
-	// trailing decimal point from swallowing the following word operator.
-	// These boundaries occur when fixes move regexp and `1.` literals next to
-	// statement keywords or operators such as `in`, `as`, and `satisfies`.
-	if (scanner.IsIdentifierPart(leftRune) && rightRune == '/' && startsWithRegularExpressionLiteral(right)) ||
-		(leftRune == '/' && scanner.IsIdentifierPart(rightRune) && endsWithRegularExpressionLiteral(left)) ||
-		(leftRune == '.' && scanner.IsIdentifierPart(rightRune)) {
+	// trailing decimal point (`1.`) from swallowing a following identifier,
+	// keyword, or digit (while still allowing `.`, `?.`, and `...` before
+	// identifiers).
+	if (leftIsIdentPart && rightRune == '/' && startsWithRegularExpressionLiteral(right)) ||
+		(leftRune == '/' && rightIsIdentPart && endsWithRegularExpressionLiteral(left)) ||
+		(endsWithTrailingDecimalPoint(left) && rightIsIdentPart) {
 		return false
 	}
 	if (leftRune == '+' && rightRune == '+') || (leftRune == '-' && rightRune == '-') {
@@ -261,6 +293,53 @@ func CanTokenTextsBeAdjacent(left string, right string) bool {
 		return false
 	}
 	return true
+}
+
+func endsWithTrailingDecimalPoint(text string) bool {
+	if len(text) < 2 || text[len(text)-1] != '.' {
+		return false
+	}
+	i := len(text) - 2
+	if text[i] < '0' || text[i] > '9' {
+		return false
+	}
+	for i > 0 {
+		if text[i-1] >= '0' && text[i-1] <= '9' {
+			i--
+			continue
+		}
+		if text[i-1] == '_' && i >= 2 && text[i-2] >= '0' && text[i-2] <= '9' {
+			i -= 2
+			continue
+		}
+		break
+	}
+	if i == 0 {
+		return true
+	}
+	prev, _ := utf8.DecodeLastRuneInString(text[:i])
+	return !scanner.IsIdentifierPart(prev) && prev != '.'
+}
+
+func endsWithEscapedIdentifierPart(text string) bool {
+	if len(text) < 5 || text[len(text)-1] != '}' {
+		return false
+	}
+	i := len(text) - 2
+	for i >= 0 && IsHexDigit(text[i]) {
+		i--
+	}
+	if i == len(text)-2 || i < 2 || text[i] != '{' || text[i-1] != 'u' || text[i-2] != '\\' {
+		return false
+	}
+	var cp uint32
+	for _, b := range []byte(text[i+1 : len(text)-1]) {
+		cp = (cp << 4) | parseHexByte(b)
+		if cp > 0x10FFFF {
+			return false
+		}
+	}
+	return scanner.IsIdentifierPart(rune(cp))
 }
 
 func startsWithRegularExpressionLiteral(text string) bool {

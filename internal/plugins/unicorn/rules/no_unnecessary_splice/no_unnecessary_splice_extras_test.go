@@ -77,6 +77,10 @@ func TestNoUnnecessarySpliceExtras(t *testing.T) {
 		spliceCase("input.js", "a.splice(a.length, 0, ...[2, 3], ...'x');", "push", 1, 3, "a.push(...[2, 3], ...'x');"),
 		spliceCase("input.js", "a.splice(a.length, 0, ...[, 3]);", "push", 1, 3),
 		spliceCase("input.js", "Array.prototype[Symbol.iterator] = customIterator;\na.splice(a.length, 0, ...[3]);", "push", 2, 3),
+		// Retaining a semicolon when removing a no-op splice after postfix ++ or TS `as { ... }`
+		// prevents a following unary/regex statement from continuing the prior expression.
+		spliceCase("input.js", "a++\narr.splice(0, 0);\n+b", "no-op", 2, 5, "a++\n;\n+b"),
+		spliceCase("input.ts", "x as { a: number }\narr.splice(0, 0);\n/re/.test(s)", "no-op", 2, 5, "x as { a: number }\n;\n/re/.test(s)"),
 	})
 }
 

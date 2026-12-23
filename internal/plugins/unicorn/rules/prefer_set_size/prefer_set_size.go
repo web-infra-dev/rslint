@@ -359,7 +359,7 @@ func createFixes(ctx rule.RuleContext, member, conversion, set, property *ast.No
 		setText = "(" + setText + ")"
 	}
 	if conversion.Kind == ast.KindArrayLiteralExpression &&
-		utils.NeedsLeadingSpaceForReplacement(ctx.SourceFile.Text(), conversionRange.Pos(), setText) {
+		utils.NeedsLeadingSpaceBefore(ctx.SourceFile, conversionRange.Pos(), setText) {
 		setText = " " + setText
 	}
 

@@ -46,8 +46,11 @@ func TestNoNegationInEqualityCheckExtras(t *testing.T) {
 		{Code: "foo\n!+bar === baz", FileName: "case.js", LanguageOptions: rule.LanguageOptions{SourceType: "module"}, Output: []string{}, Errors: []rule_tester.InvalidTestCaseError{
 			{MessageId: "no-negation-in-equality-check/error", Message: "Negated expression is not allowed in equality check.", Line: 2, Column: 1, EndLine: 2, EndColumn: 2, Suggestions: []rule_tester.InvalidTestCaseSuggestion{{MessageId: "no-negation-in-equality-check/suggestion", Output: "foo\n;+bar !== baz"}}},
 		}},
+		{Code: "foo\n!-bar === baz", FileName: "case.js", LanguageOptions: rule.LanguageOptions{SourceType: "module"}, Output: []string{}, Errors: []rule_tester.InvalidTestCaseError{
+			{MessageId: "no-negation-in-equality-check/error", Message: "Negated expression is not allowed in equality check.", Line: 2, Column: 1, EndLine: 2, EndColumn: 2, Suggestions: []rule_tester.InvalidTestCaseSuggestion{{MessageId: "no-negation-in-equality-check/suggestion", Output: "foo\n;-bar !== baz"}}},
+		}},
 		{Code: "foo\n!--bar === baz", FileName: "case.js", LanguageOptions: rule.LanguageOptions{SourceType: "module"}, Output: []string{}, Errors: []rule_tester.InvalidTestCaseError{
-			{MessageId: "no-negation-in-equality-check/error", Message: "Negated expression is not allowed in equality check.", Line: 2, Column: 1, EndLine: 2, EndColumn: 2, Suggestions: []rule_tester.InvalidTestCaseSuggestion{{MessageId: "no-negation-in-equality-check/suggestion", Output: "foo\n;--bar !== baz"}}},
+			{MessageId: "no-negation-in-equality-check/error", Message: "Negated expression is not allowed in equality check.", Line: 2, Column: 1, EndLine: 2, EndColumn: 2, Suggestions: []rule_tester.InvalidTestCaseSuggestion{{MessageId: "no-negation-in-equality-check/suggestion", Output: "foo\n--bar !== baz"}}},
 		}},
 		{Code: "foo\n!/x/.test(value) === yes", FileName: "case.js", LanguageOptions: rule.LanguageOptions{SourceType: "module"}, Output: []string{}, Errors: []rule_tester.InvalidTestCaseError{
 			{MessageId: "no-negation-in-equality-check/error", Message: "Negated expression is not allowed in equality check.", Line: 2, Column: 1, EndLine: 2, EndColumn: 2, Suggestions: []rule_tester.InvalidTestCaseSuggestion{{MessageId: "no-negation-in-equality-check/suggestion", Output: "foo\n;/x/.test(value) !== yes"}}},
@@ -190,7 +193,7 @@ func TestNoNegationInEqualityCheckStatementBoundaries(t *testing.T) {
 			{MessageId: "no-negation-in-equality-check/error", Message: "Negated expression is not allowed in equality check.", Line: 2, Column: 1, EndLine: 2, EndColumn: 2, Suggestions: []rule_tester.InvalidTestCaseSuggestion{{MessageId: "no-negation-in-equality-check/suggestion", Output: "const foo = function() {}\n;(array) !== expected"}}},
 		}},
 		{Code: "const foo = () => {}\n![1].length === expected", FileName: "probe.js", Output: []string{}, Errors: []rule_tester.InvalidTestCaseError{
-			{MessageId: "no-negation-in-equality-check/error", Message: "Negated expression is not allowed in equality check.", Line: 2, Column: 1, EndLine: 2, EndColumn: 2, Suggestions: []rule_tester.InvalidTestCaseSuggestion{{MessageId: "no-negation-in-equality-check/suggestion", Output: "const foo = () => {}\n;[1].length !== expected"}}},
+			{MessageId: "no-negation-in-equality-check/error", Message: "Negated expression is not allowed in equality check.", Line: 2, Column: 1, EndLine: 2, EndColumn: 2, Suggestions: []rule_tester.InvalidTestCaseSuggestion{{MessageId: "no-negation-in-equality-check/suggestion", Output: "const foo = () => {}\n[1].length !== expected"}}},
 		}},
 		{Code: "const foo = class {}\n!+value === expected", FileName: "probe.js", Output: []string{}, Errors: []rule_tester.InvalidTestCaseError{
 			{MessageId: "no-negation-in-equality-check/error", Message: "Negated expression is not allowed in equality check.", Line: 2, Column: 1, EndLine: 2, EndColumn: 2, Suggestions: []rule_tester.InvalidTestCaseSuggestion{{MessageId: "no-negation-in-equality-check/suggestion", Output: "const foo = class {}\n;+value !== expected"}}},
@@ -199,7 +202,7 @@ func TestNoNegationInEqualityCheckStatementBoundaries(t *testing.T) {
 			{MessageId: "no-negation-in-equality-check/error", Message: "Negated expression is not allowed in equality check.", Line: 2, Column: 1, EndLine: 2, EndColumn: 2, Suggestions: []rule_tester.InvalidTestCaseSuggestion{{MessageId: "no-negation-in-equality-check/suggestion", Output: "foo = function() {}\n;/x/.test(x) !== expected"}}},
 		}},
 		{Code: "foo = () => {}\n!`x` === expected", FileName: "probe.js", Output: []string{}, Errors: []rule_tester.InvalidTestCaseError{
-			{MessageId: "no-negation-in-equality-check/error", Message: "Negated expression is not allowed in equality check.", Line: 2, Column: 1, EndLine: 2, EndColumn: 2, Suggestions: []rule_tester.InvalidTestCaseSuggestion{{MessageId: "no-negation-in-equality-check/suggestion", Output: "foo = () => {}\n;`x` !== expected"}}},
+			{MessageId: "no-negation-in-equality-check/error", Message: "Negated expression is not allowed in equality check.", Line: 2, Column: 1, EndLine: 2, EndColumn: 2, Suggestions: []rule_tester.InvalidTestCaseSuggestion{{MessageId: "no-negation-in-equality-check/suggestion", Output: "foo = () => {}\n`x` !== expected"}}},
 		}},
 		{Code: "foo = class {}\n!(array) === expected", FileName: "probe.js", Output: []string{}, Errors: []rule_tester.InvalidTestCaseError{
 			{MessageId: "no-negation-in-equality-check/error", Message: "Negated expression is not allowed in equality check.", Line: 2, Column: 1, EndLine: 2, EndColumn: 2, Suggestions: []rule_tester.InvalidTestCaseSuggestion{{MessageId: "no-negation-in-equality-check/suggestion", Output: "foo = class {}\n;(array) !== expected"}}},

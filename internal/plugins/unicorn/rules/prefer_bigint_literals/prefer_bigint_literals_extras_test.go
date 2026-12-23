@@ -65,7 +65,7 @@ func TestPreferBigIntLiteralsExtras(t *testing.T) {
 			withStatement,
 			fixed("function f() {return(BigInt)(1)in obj}", "function f() {return 1n in obj}", at(1, 21, 1, 32)),
 			fixed("if (ready) BigInt(-2); use(BigInt(-2));", "if (ready) (-2n); use((-2n));", at(1, 12, 1, 22), at(1, 28, 1, 38)),
-			fixed("function f() { return\nBigInt(-1) }", "function f() { return\n;(-1n) }", at(2, 1, 2, 11)),
+			fixed("function f() { return\nBigInt(-1) }", "function f() { return\n(-1n) }", at(2, 1, 2, 11)),
 			fixed("\"use strict\"\nBigInt(-1)", "\"use strict\"\n;(-1n)", at(2, 1, 2, 11)),
 			fixed("/** @type {bigint} */ (BigInt(-1))", "/** @type {bigint} */ (-1n)", at(1, 24, 1, 34)),
 			fixed("BigInt(1)?.toString()", "1n?.toString()", at(1, 1, 1, 10)),

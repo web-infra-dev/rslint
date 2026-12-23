@@ -60,8 +60,7 @@ func shouldReplaceAsyncWithSemicolon(sourceFile *ast.SourceFile, node *ast.Node,
 	}
 
 	if nextToken.Kind == ast.KindOpenParenToken &&
-		utils.IsStartOfExpressionStatement(sourceFile, node) &&
-		utils.NeedsPrecedingSemicolon(sourceFile, node) {
+		utils.NeedsSemicolonBefore(sourceFile, node, "(") {
 		return true
 	}
 

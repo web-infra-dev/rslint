@@ -256,10 +256,10 @@ func needsParens(previousNode, replacement *ast.Node) bool {
 }
 
 // maybePrefixSpace returns replacement with a single leading space
-// prepended when inserting it at trimStart would merge with the
-// preceding token into a single identifier/keyword.
+// prepended when inserting it at replaceRange.Pos() would merge with the
+// immediately preceding token.
 func maybePrefixSpace(sourceFile *ast.SourceFile, replaceRange core.TextRange, replacement string) string {
-	if utils.NeedsLeadingSpaceForReplacement(sourceFile.Text(), replaceRange.Pos(), replacement) {
+	if utils.NeedsLeadingSpaceBefore(sourceFile, replaceRange.Pos(), replacement) {
 		return " " + replacement
 	}
 	return replacement
