@@ -85,10 +85,19 @@ test('a test', () => {
         ecmaVersion: 2015,
       },
     },
-    // The same local parameter is correctly ignored with type information.
+    // Local parameter shadowing works in both typed and source-only modes.
     {
       name: 'typed shadowing control',
       code: "function f(module) { module.exports = {}; } test('t', () => {});",
+    },
+    {
+      name: 'local module parameter shadowing works in source-only mode',
+      code: "function f(module) { module.exports = {}; } test('t', () => {});",
+      languageOptions: {
+        parserOptions: {
+          project: false,
+        },
+      },
     },
   ],
   invalid: [
@@ -330,25 +339,5 @@ describe('a test', () => {
         },
       ],
     })),
-    // Without a checker, the rule mistakes a local module parameter for CommonJS module.
-    {
-      name: 'known existing source-only shadowing defect',
-      code: "function f(module) { module.exports = {}; } test('t', () => {});",
-      languageOptions: {
-        parserOptions: {
-          project: false,
-        },
-      },
-      errors: [
-        {
-          messageId: 'unexpectedExport',
-          message: 'Do not export from a test file',
-          line: 1,
-          column: 22,
-          endLine: 1,
-          endColumn: 36,
-        },
-      ],
-    },
   ],
 });
