@@ -14,12 +14,34 @@ import (
 
 const defaultExportName = "default"
 
+type exportMetaState uint8
+
+const (
+	exportMetaResolved exportMetaState = iota
+	// exportMetaUnavailable marks an explicit re-export whose target had no
+	// export map (unresolved, ignored, non-ES, or extension-excluded). Like
+	// upstream ExportMap.get returning null, it does not satisfy HasDefault
+	// and stops star-export fallback.
+	exportMetaUnavailable
+	// exportMetaMissing marks an explicit re-export whose inspected target
+	// lacked the requested name. Like upstream ExportMap.get returning
+	// undefined, it retains its declared name for Has/Names/import/export while
+	// still allowing a later star export to supply metadata.
+	exportMetaMissing
+)
+
 type ExportMeta struct {
 	Namespace *ExportMap
 	doc       *exportDocSource
-	// unresolved distinguishes a declared re-export from one whose value is
-	// available. Names must retain missing re-exports for import/export.
-	unresolved bool
+	state     exportMetaState
+}
+
+func (m *ExportMeta) isResolved() bool {
+	return m != nil && m.state == exportMetaResolved
+}
+
+func (m *ExportMeta) isMissing() bool {
+	return m != nil && m.state == exportMetaMissing
 }
 
 // ExportMap records the statically visible exports of an ES module. It does
@@ -34,6 +56,7 @@ type ExportMap struct {
 	exports                     map[string]*ExportMeta
 	names                       []string
 	hasUnknown                  bool
+	hasUnnamedExport            bool
 	hasUnavailableContentMapper bool
 	reexports                   map[string]string
 	implicitDefault             bool
@@ -51,6 +74,9 @@ func (m *ExportMap) Size() int {
 	}
 	size := len(m.exports)
 	if m.hasUnknown {
+		size++
+	}
+	if m.hasUnnamedExport {
 		size++
 	}
 	return size
@@ -81,13 +107,20 @@ func (m *ExportMap) HasDefault() bool {
 		return false
 	}
 	meta := m.Get(defaultExportName)
-	return m.implicitDefault || (meta != nil && !meta.unresolved)
+	return m.implicitDefault || meta.isResolved()
 }
 
 // HasUnavailableContentMapper reports whether a star re-export in this module's
 // closure reached a content-mapper failure stub whose exports are unavailable.
 func (m *ExportMap) HasUnavailableContentMapper() bool {
 	return m != nil && m.hasUnavailableContentMapper
+}
+
+// HasUnnamedExport reports whether this module (or a star dependency) declares
+// a non-default export without a simple identifier name, such as a dotted
+// namespace inside an `export =` or `export as namespace` block.
+func (m *ExportMap) HasUnnamedExport() bool {
+	return m != nil && m.hasUnnamedExport
 }
 
 // ReexportSource returns the resolved file of an explicit `export { … } from`.
@@ -131,18 +164,23 @@ func (m *ExportMap) addUnknown() {
 	}
 }
 
-func (m *ExportMap) mergeFrom(other *ExportMap, includeDefault bool) {
+func (m *ExportMap) mergeFrom(other *ExportMap, includeDefault bool, missingStar *map[string]bool) {
 	if m == nil || other == nil {
 		return
 	}
 	if len(other.names) > 0 {
 		added := 0
+		replaced := false
 		for _, name := range other.names {
 			if !includeDefault && name == defaultExportName {
 				continue
 			}
 			if _, exists := m.exports[name]; !exists {
 				added++
+			} else if missingStar != nil && (*missingStar)[name] {
+				if meta := other.exports[name]; meta != nil && !meta.isMissing() {
+					replaced = true
+				}
 			}
 		}
 		if added > 0 {
@@ -155,15 +193,35 @@ func (m *ExportMap) mergeFrom(other *ExportMap, includeDefault bool) {
 			}
 			m.names = slices.Grow(m.names, added)
 		}
-	}
-	for _, name := range other.names {
-		if !includeDefault && name == defaultExportName {
-			continue
+		if added > 0 || replaced {
+			for _, name := range other.names {
+				if !includeDefault && name == defaultExportName {
+					continue
+				}
+				meta := other.exports[name]
+				if _, exists := m.exports[name]; exists {
+					if missingStar == nil || !(*missingStar)[name] || meta == nil || meta.isMissing() {
+						continue
+					}
+					delete(*missingStar, name)
+					m.exports[name] = meta
+					continue
+				}
+				m.set(name, meta)
+				if missingStar != nil && meta.isMissing() {
+					if *missingStar == nil {
+						*missingStar = make(map[string]bool)
+					}
+					(*missingStar)[name] = true
+				}
+			}
 		}
-		m.set(name, other.exports[name])
 	}
 	if other.hasUnknown {
 		m.addUnknown()
+	}
+	if other.hasUnnamedExport {
+		m.hasUnnamedExport = true
 	}
 	if other.hasUnavailableContentMapper {
 		m.hasUnavailableContentMapper = true
@@ -294,6 +352,7 @@ func (builder *exportBuilder) exportMapOf(sourceFile *ast.SourceFile) *ExportMap
 
 	local := builder.index.localExportsOf(builder.program(), sourceFile)
 	exports.implicitDefault = local.ImplicitDefault
+	exports.hasUnnamedExport = local.HasUnnamedExport
 	exports.docFile = sourceFile
 	exports.defaultDoc = local.DefaultDoc
 	localHint := 0
@@ -304,8 +363,9 @@ func (builder *exportBuilder) exportMapOf(sourceFile *ast.SourceFile) *ExportMap
 		exports.exports = make(map[string]*ExportMeta, localHint)
 		exports.names = make([]string, 0, localHint)
 	}
+	var missingStar map[string]bool
 	for _, step := range local.Steps {
-		builder.applyStep(exports, local, step)
+		builder.applyStep(exports, local, step, &missingStar)
 	}
 
 	delete(builder.onStack, sourceFile)
@@ -318,10 +378,13 @@ func (builder *exportBuilder) exportMapOf(sourceFile *ast.SourceFile) *ExportMap
 	return exports
 }
 
-func (builder *exportBuilder) applyStep(exports *ExportMap, local *localExports, step exportStep) {
+func (builder *exportBuilder) applyStep(exports *ExportMap, local *localExports, step exportStep, missingStar *map[string]bool) {
 	switch step.Kind {
 	case exportStepNames:
 		for _, name := range step.Names {
+			if *missingStar != nil {
+				delete(*missingStar, name)
+			}
 			exports.set(name, &ExportMeta{doc: step.Docs[name]})
 		}
 
@@ -336,13 +399,15 @@ func (builder *exportBuilder) applyStep(exports *ExportMap, local *localExports,
 
 	case exportStepStar:
 		if !step.Link.Resolved {
-			exports.addUnknown()
+			if !step.Link.NoExportMap {
+				exports.addUnknown()
+			}
 			if step.Link.UnavailableContentMapper {
 				exports.hasUnavailableContentMapper = true
 			}
 			return
 		}
-		exports.mergeFrom(builder.exportMapForLink(step.Link), false)
+		exports.mergeFrom(builder.exportMapForLink(step.Link), false, missingStar)
 
 	case exportStepNamed:
 		var dependency *ExportMap
@@ -351,6 +416,9 @@ func (builder *exportBuilder) applyStep(exports *ExportMap, local *localExports,
 		}
 		for _, spec := range step.Specs {
 			if !step.FromModule {
+				if *missingStar != nil {
+					delete(*missingStar, spec.Exported)
+				}
 				if meta, ok := builder.namespaceImportMeta(local, spec.LocalIdent); ok {
 					exports.set(spec.Exported, meta)
 				} else {
@@ -361,8 +429,11 @@ func (builder *exportBuilder) applyStep(exports *ExportMap, local *localExports,
 			if !spec.LocalOK {
 				continue
 			}
+			if *missingStar != nil {
+				delete(*missingStar, spec.Exported)
+			}
 			if dependency == nil {
-				exports.set(spec.Exported, &ExportMeta{unresolved: true})
+				exports.set(spec.Exported, &ExportMeta{state: exportMetaUnavailable})
 				continue
 			}
 			if exports.reexports == nil {
@@ -372,11 +443,11 @@ func (builder *exportBuilder) applyStep(exports *ExportMap, local *localExports,
 			// An explicit re-export declares its public name even when its
 			// target is missing. Resolving the target only supplies metadata.
 			meta := dependency.Get(spec.Local)
-			if spec.Local == defaultExportName && (dependency.implicitDefault || step.Link.NodeDefault) && (meta == nil || meta.unresolved) {
+			if spec.Local == defaultExportName && (dependency.implicitDefault || step.Link.NodeDefault) && !meta.isResolved() {
 				meta = &ExportMeta{doc: dependency.defaultDoc}
 			}
 			if meta == nil {
-				meta = &ExportMeta{unresolved: true}
+				meta = &ExportMeta{state: exportMetaMissing}
 				if spec.Local == defaultExportName {
 					meta.doc = dependency.defaultDoc
 				}

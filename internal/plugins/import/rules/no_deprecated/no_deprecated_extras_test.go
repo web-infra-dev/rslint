@@ -23,6 +23,13 @@ func TestNoDeprecatedExtras(t *testing.T) {
 		{Code: "import {old} from './values'; import {missing} from './absent';", FileName: "consumer.tsx", Tsx: true, Settings: map[string]any{"import/ignore": []any{"values"}}},
 		// extension setting excludes export metadata
 		{Code: "import {old} from './values';", FileName: "consumer.tsx", Tsx: true, Settings: map[string]any{"import/extensions": []any{".ts"}}},
+		// explicit re-export from an excluded extension stops star fallback in barrels
+		{Code: "import {old} from './excluded-barrel'; old;", FileName: "consumer.tsx", Tsx: true, Settings: map[string]any{"import/extensions": []any{".ts"}}},
+		// explicit re-export from a CommonJS-only .cjs file stops star fallback even when .cjs is allowed
+		{Code: "import {old} from './cjs-barrel'; old;", FileName: "consumer.tsx", Tsx: true, Settings: map[string]any{"import/extensions": []any{".ts", ".js", ".cjs"}}},
+		// local and explicit exports before export * are not overwritten by star deprecations
+		{Code: "import {old} from './shadow-local-before-star'; old;", FileName: "consumer.tsx", Tsx: true},
+		{Code: "import {old} from './shadow-explicit-before-star'; old;", FileName: "consumer.tsx", Tsx: true},
 		// bare or empty namespace
 		{Code: "import * as ns from './values'; ns; import * as empty from './empty'; empty.old;", FileName: "consumer.tsx", Tsx: true},
 		// ESTree literal import names have no .name; pinned TS parser cannot parse
@@ -108,6 +115,15 @@ func TestNoDeprecatedExtras(t *testing.T) {
 		// Doctrine stops at the malformed @param before @deprecated. The metadata
 		// reader tolerates unrelated malformed types; see Differences from upstream.
 		{Code: "import {old} from './malformed-doc';", Errors: []rule_tester.InvalidTestCaseError{{MessageId: "deprecated", Message: "Deprecated: tolerated malformed type", Line: 1, Column: 9, EndLine: 1, EndColumn: 12}}},
+		// unshadowed star exports still retain their deprecation when another name is shadowed
+		{Code: "import {dash} from './shadow-local-before-star'; dash;", FileName: "consumer.tsx", Tsx: true, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "deprecated", Message: "Deprecated: use newValue", Line: 1, Column: 9, EndLine: 1, EndColumn: 13}, {MessageId: "deprecated", Message: "Deprecated: use newValue", Line: 1, Column: 50, EndLine: 1, EndColumn: 54}}},
+		{Code: "import {dash} from './shadow-explicit-before-star'; dash;", FileName: "consumer.tsx", Tsx: true, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "deprecated", Message: "Deprecated: use newValue", Line: 1, Column: 9, EndLine: 1, EndColumn: 13}, {MessageId: "deprecated", Message: "Deprecated: use newValue", Line: 1, Column: 53, EndLine: 1, EndColumn: 57}}},
+		// missing re-export in the first star must not hide deprecation metadata from a later star
+		{Code: "import {old} from './star-gap-barrel'; old;", FileName: "consumer.tsx", Tsx: true, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "deprecated", Message: "Deprecated: use fresh", Line: 1, Column: 9, EndLine: 1, EndColumn: 12}, {MessageId: "deprecated", Message: "Deprecated: use fresh", Line: 1, Column: 40, EndLine: 1, EndColumn: 43}}},
+		// allowing .js lets the excluded-barrel re-export follow through to fallback.ts
+		{Code: "import {old} from './excluded-barrel'; old;", FileName: "consumer.tsx", Tsx: true, Settings: map[string]any{"import/extensions": []any{".ts", ".js"}}, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "deprecated", Message: "Deprecated: from fallback", Line: 1, Column: 9, EndLine: 1, EndColumn: 12}, {MessageId: "deprecated", Message: "Deprecated: from fallback", Line: 1, Column: 40, EndLine: 1, EndColumn: 43}}},
+		// dynamic-import-only module still exposes module-level @deprecated JSDoc
+		{Code: "import * as loader from './dynamic-loader.mjs';", FileName: "consumer.tsx", Tsx: true, Settings: map[string]any{"import/extensions": []any{".ts", ".js", ".cjs", ".mjs"}}, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "deprecated", Message: "Deprecated: use next", Line: 1, Column: 1, EndLine: 1, EndColumn: 48}}},
 	})
 }
 

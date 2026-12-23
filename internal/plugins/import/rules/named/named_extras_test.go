@@ -3,8 +3,12 @@ package named_test
 import (
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	"github.com/web-infra-dev/rslint/internal/plugins/import/rules/named"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
+	"github.com/web-infra-dev/rslint/internal/testutil/embedfs"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestNamedExtras(t *testing.T) {
@@ -141,4 +145,50 @@ func TestNamedNodeDefault(t *testing.T) {
 			{Code: `const { default: value } = (require)(('./compiled.cjs'))`, FileName: "consumer.mts", Options: []any{map[string]any{"commonjs": true}}, Errors: []rule_tester.InvalidTestCaseError{{Message: "default not found in './compiled.cjs'", Line: 1, Column: 9, EndLine: 1, EndColumn: 16}}},
 			{Code: `import { missing } from './compiled.cjs'`, FileName: "consumer.mts", Errors: []rule_tester.InvalidTestCaseError{{Message: "missing not found in './compiled.cjs'", Line: 1, Column: 10, EndLine: 1, EndColumn: 17}}},
 		})
+}
+
+func TestNamedExcludedStarAndUMDInterop(t *testing.T) {
+	const dir = "/named-excluded-star-and-umd"
+	root := embedfs.Root{
+		Dir: dir,
+		FS: hostfs.NewOverlayVFS(osvfs.FS(), map[string]string{
+			tspath.ResolvePath(dir, "tsconfig.json"):         `{"compilerOptions":{"allowJs":true,"noLib":true,"module":"esnext","moduleResolution":"bundler"},"include":["**/*"]}`,
+			tspath.ResolvePath(dir, "tsconfig.node18.json"):  `{"compilerOptions":{"noLib":true,"module":"node18","moduleResolution":"node16"},"include":["**/*"]}`,
+			tspath.ResolvePath(dir, "tsconfig.node20.json"):  `{"compilerOptions":{"noLib":true,"module":"node20","moduleResolution":"node16"},"include":["**/*"]}`,
+			tspath.ResolvePath(dir, "tsconfig.interop.json"): `{"compilerOptions":{"noLib":true,"module":"commonjs","esModuleInterop":true},"include":["**/*"]}`,
+			tspath.ResolvePath(dir, "leaf.js"):               `export const real = 1;`,
+			tspath.ResolvePath(dir, "barrel.ts"):             "export const own = 1;\nexport * from \"./leaf.js\";",
+			tspath.ResolvePath(dir, "legacy.cjs"):            `exports.real = 1;`,
+			tspath.ResolvePath(dir, "barrel-legacy-cjs.mjs"): "export const own = 1;\nexport * from \"./legacy.cjs\";",
+			tspath.ResolvePath(dir, "loader.mjs"):            `void import("./leaf.js");`,
+			tspath.ResolvePath(dir, "umd.d.ts"):              `declare namespace Lib { const helper: () => void; } export as namespace Lib; export {};`,
+			tspath.ResolvePath(dir, "index.ts"):              `export {};`,
+		}),
+	}
+	rule_tester.RunRuleTester(root, "tsconfig.json", t, &named.NamedRule,
+		[]rule_tester.ValidTestCase{
+			// hasDeep stays permissive across an extension-excluded or CommonJS star export.
+			{FileName: "index.ts", Code: `import { real } from "./barrel";`, Settings: map[string]any{"import/extensions": []any{".ts"}}},
+			{FileName: "index.ts", Code: `import { real } from "./barrel-legacy-cjs.mjs";`, Settings: map[string]any{"import/extensions": []any{".ts", ".js", ".cjs", ".mjs"}}},
+			// Ambiguous dynamic-import-only module is skipped by import/named.
+			{FileName: "index.ts", Code: `import { anything } from "./loader.mjs";`, Settings: map[string]any{"import/extensions": []any{".ts", ".js", ".cjs", ".mjs"}}},
+			// Explicit esModuleInterop exposes UMD export as namespace members.
+			{FileName: "index.ts", Code: `import { helper } from "./umd";`, TSConfig: "tsconfig.interop.json"},
+		},
+		[]rule_tester.InvalidTestCase{
+			// Inferred Node18/Node20 interop does not expose UMD export as namespace members.
+			{
+				FileName: "index.ts",
+				Code:     `import { helper } from "./umd";`,
+				TSConfig: "tsconfig.node18.json",
+				Errors:   []rule_tester.InvalidTestCaseError{{Message: "helper not found in './umd'", Line: 1, Column: 10, EndLine: 1, EndColumn: 16}},
+			},
+			{
+				FileName: "index.ts",
+				Code:     `import { helper } from "./umd";`,
+				TSConfig: "tsconfig.node20.json",
+				Errors:   []rule_tester.InvalidTestCaseError{{Message: "helper not found in './umd'", Line: 1, Column: 10, EndLine: 1, EndColumn: 16}},
+			},
+		},
+	)
 }

@@ -120,3 +120,47 @@ export = old;
 import * as ns from './values';
 /** @deprecated namespace reason */
 export default ns;
+-- clean-values.js --
+export const old = 1;
+-- shadow-local-before-star.js --
+export const old = 1;
+export * from './values.js';
+-- shadow-explicit-before-star.js --
+export { old } from './clean-values.js';
+export * from './values.js';
+-- first-missing-star.js --
+export { missing as old } from './empty.js';
+-- second-deprecated-star.js --
+/** @deprecated use fresh */
+export const old = 1;
+-- star-gap-barrel.js --
+export * from './first-missing-star.js';
+export * from './second-deprecated-star.js';
+-- excluded-private.js --
+export { old } from './excluded-fallback';
+-- excluded-first.ts --
+export { old } from './excluded-private.js';
+-- excluded-fallback.ts --
+/** @deprecated from fallback */
+export const old = 2;
+-- excluded-last.ts --
+import { old } from './excluded-fallback';
+export { old };
+-- excluded-barrel.ts --
+export * from './excluded-first';
+export * from './excluded-fallback';
+export * from './excluded-last';
+-- cjs-private.cjs --
+module.exports = require('./excluded-fallback');
+-- cjs-first.ts --
+export { old } from './cjs-private.cjs';
+-- cjs-barrel.ts --
+export * from './cjs-first';
+export * from './excluded-fallback';
+export * from './excluded-last';
+-- dynamic-loader.mjs --
+/**
+ * @module loader
+ * @deprecated use next
+ */
+void import('./values.js');

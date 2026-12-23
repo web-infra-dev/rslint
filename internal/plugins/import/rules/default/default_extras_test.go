@@ -13,6 +13,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/import/fixtures"
 	default_rule "github.com/web-infra-dev/rslint/internal/plugins/import/rules/default"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
+	"github.com/web-infra-dev/rslint/internal/testutil/embedfs"
 	"github.com/web-infra-dev/rslint/internal/testutil/txtarfs"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
@@ -317,4 +318,148 @@ func TestDefaultSkippedFooES7ParseErrorIsParsedByTsgo(t *testing.T) {
 	if _, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.allow-js.json", host); err != nil {
 		t.Fatalf("expected tsgo to parse upstream FooES7.js fixture, got %T: %v", err, err)
 	}
+}
+
+func TestDefaultImportUtilsRegressions(t *testing.T) {
+	const dir = "/default-import-utils-regressions"
+	root := embedfs.Root{
+		Dir: dir,
+		FS: hostfs.NewOverlayVFS(osvfs.FS(), map[string]string{
+			tspath.ResolvePath(dir, "tsconfig.json"):               `{"compilerOptions":{"allowJs":true,"noLib":true,"module":"commonjs","esModuleInterop":false,"allowSyntheticDefaultImports":false},"include":["**/*"]}`,
+			tspath.ResolvePath(dir, "tsconfig.interop.json"):       `{"compilerOptions":{"allowJs":true,"noLib":true,"module":"commonjs","esModuleInterop":true},"include":["**/*"]}`,
+			tspath.ResolvePath(dir, "tsconfig.node18.json"):        `{"compilerOptions":{"noLib":true,"module":"node18","moduleResolution":"node16"},"include":["**/*"]}`,
+			tspath.ResolvePath(dir, "tsconfig.node20.json"):        `{"compilerOptions":{"noLib":true,"module":"node20","moduleResolution":"node16"},"include":["**/*"]}`,
+			tspath.ResolvePath(dir, "ns.d.ts"):                     `declare namespace NS { export const Component: () => void; } export = NS;`,
+			tspath.ResolvePath(dir, "ns-component-default.ts"):     `export { Component as default } from "./ns";`,
+			tspath.ResolvePath(dir, "ns-dotted-inner.ts"):          `namespace NS { export const own = 1; namespace Foo.Bar { export const x = 1; } export namespace Simple { export const y = 1; } } export = NS;`,
+			tspath.ResolvePath(dir, "facade-dotted-inner.ts"):      `export { Foo as default } from "./ns-dotted-inner";`,
+			tspath.ResolvePath(dir, "facade-simple-inner.ts"):      `export { Simple as default } from "./ns-dotted-inner";`,
+			tspath.ResolvePath(dir, "facade-own-inner.ts"):         `export { own as default } from "./ns-dotted-inner";`,
+			tspath.ResolvePath(dir, "umd.d.ts"):                    `declare namespace Lib { const helper: () => void; } export as namespace Lib; export {};`,
+			tspath.ResolvePath(dir, "umd-alias.ts"):                `export { helper as default } from "./umd";`,
+			tspath.ResolvePath(dir, "empty.ts"):                    `export const other = 1;`,
+			tspath.ResolvePath(dir, "has-foo.ts"):                  `export const foo = 1;`,
+			tspath.ResolvePath(dir, "shadow-explicit-first.ts"):    `export { missing as foo } from "./empty"; export * from "./has-foo";`,
+			tspath.ResolvePath(dir, "shadow-star-first.ts"):        `export * from "./has-foo"; export { missing as foo } from "./empty";`,
+			tspath.ResolvePath(dir, "shadow-default-a.ts"):         `export { foo as default } from "./shadow-explicit-first";`,
+			tspath.ResolvePath(dir, "shadow-default-b.ts"):         `export { foo as default } from "./shadow-star-first";`,
+			tspath.ResolvePath(dir, "runtime-fn-ns.ts"):            `function foo() { return 1; } namespace foo { export const x = 2; } export = foo;`,
+			tspath.ResolvePath(dir, "overload-fn-ns.ts"):           `namespace foo { export const x = 2; } function foo(x: string): void; function foo(x: any) {} export = foo;`,
+			tspath.ResolvePath(dir, "named-only.js"):               `export const x = 1;`,
+			tspath.ResolvePath(dir, "cjs-leaf.js"):                 `module.exports = { real: 1 };`,
+			tspath.ResolvePath(dir, "barrel-excluded-star.ts"):     "export const own = 1;\nexport * from \"./named-only.js\";",
+			tspath.ResolvePath(dir, "facade-excluded-star.ts"):     `export { typo as default } from "./barrel-excluded-star";`,
+			tspath.ResolvePath(dir, "barrel-cjs-excluded-star.ts"): "export const own = 1;\nexport * from \"./cjs-leaf.js\";",
+			tspath.ResolvePath(dir, "facade-cjs-excluded-star.ts"): `export { typo as default } from "./barrel-cjs-excluded-star";`,
+			tspath.ResolvePath(dir, "index.ts"):                    `export {};`,
+		}),
+	}
+	rule_tester.RunRuleTester(root, "tsconfig.json", t, &default_rule.DefaultRule,
+		[]rule_tester.ValidTestCase{
+			// Bug 1(a): export = Namespace member re-exported as default.
+			{Code: `import Comp from "./ns-component-default";`},
+			{Code: `import simple from "./facade-simple-inner";`},
+			{Code: `import own from "./facade-own-inner";`},
+			// Bug 2: bodyless overload function merged with namespace + export =.
+			{Code: `import foo from "./overload-fn-ns";`},
+			// Bug 2 + Bug 3: runtime function + namespace + export = is valid with inferred Node18/Node20 synthetic defaults.
+			{Code: `import foo from "./runtime-fn-ns";`, TSConfig: "tsconfig.node18.json"},
+			{Code: `import foo from "./runtime-fn-ns";`, TSConfig: "tsconfig.node20.json"},
+			// Bug 3: Node18 and Node20 infer synthetic defaults for export = Namespace.
+			{Code: `import NS from "./ns";`, TSConfig: "tsconfig.node18.json"},
+			{Code: `import NS from "./ns";`, TSConfig: "tsconfig.node20.json"},
+			// Explicit esModuleInterop exposes UMD export as namespace members.
+			{Code: `import value from "./umd-alias";`, TSConfig: "tsconfig.interop.json"},
+			// Bug 4: import/extensions excludes unconfigured extensions from direct default checks.
+			{Code: `import x from "./named-only.js";`, Settings: map[string]any{"import/extensions": []any{".ts"}}},
+		},
+		[]rule_tester.InvalidTestCase{
+			// Private dotted namespace inside export = NS does not expose its first segment.
+			{
+				Code: `import value from "./facade-dotted-inner";`,
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "noDefault",
+					Message:   `No default export found in imported module "./facade-dotted-inner".`,
+					Line:      1, Column: 8, EndLine: 1, EndColumn: 13,
+				}},
+			},
+			// Bug 1(b): missing explicit re-export shadows export * in either order.
+			{
+				Code: `import foo from "./shadow-default-a";`,
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "noDefault",
+					Message:   `No default export found in imported module "./shadow-default-a".`,
+					Line:      1, Column: 8, EndLine: 1, EndColumn: 11,
+				}},
+			},
+			{
+				Code: `import foo from "./shadow-default-b";`,
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "noDefault",
+					Message:   `No default export found in imported module "./shadow-default-b".`,
+					Line:      1, Column: 8, EndLine: 1, EndColumn: 11,
+				}},
+			},
+			// Runtime function + namespace + export = still requires synthetic defaults / interop.
+			{
+				Code: `import x from "./runtime-fn-ns";`,
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "noDefault",
+					Message:   `No default export found in imported module "./runtime-fn-ns".`,
+					Line:      1, Column: 8, EndLine: 1, EndColumn: 9,
+				}},
+			},
+			// Inferred Node18/Node20 interop does not expose UMD export as namespace members.
+			{
+				Code:     `import value from "./umd-alias";`,
+				TSConfig: "tsconfig.node18.json",
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "noDefault",
+					Message:   `No default export found in imported module "./umd-alias".`,
+					Line:      1, Column: 8, EndLine: 1, EndColumn: 13,
+				}},
+			},
+			{
+				Code:     `import value from "./umd-alias";`,
+				TSConfig: "tsconfig.node20.json",
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "noDefault",
+					Message:   `No default export found in imported module "./umd-alias".`,
+					Line:      1, Column: 8, EndLine: 1, EndColumn: 13,
+				}},
+			},
+			// Extension-excluded star export (ESM or CommonJS) inside a barrel does not hide missing names re-exported as default.
+			{
+				Code:     `import value from "./facade-excluded-star";`,
+				Settings: map[string]any{"import/extensions": []any{".ts"}},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "noDefault",
+					Message:   `No default export found in imported module "./facade-excluded-star".`,
+					Line:      1, Column: 8, EndLine: 1, EndColumn: 13,
+				}},
+			},
+			{
+				Code:     `import value from "./facade-cjs-excluded-star";`,
+				Settings: map[string]any{"import/extensions": []any{".ts"}},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "noDefault",
+					Message:   `No default export found in imported module "./facade-cjs-excluded-star".`,
+					Line:      1, Column: 8, EndLine: 1, EndColumn: 13,
+				}},
+			},
+			// Bug 4: import/parsers re-enables checking for .js when import/extensions only lists .ts.
+			{
+				Code: `import x from "./named-only.js";`,
+				Settings: map[string]any{
+					"import/extensions": []any{".ts"},
+					"import/parsers":    map[string]any{"custom": []any{".js"}},
+				},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "noDefault",
+					Message:   `No default export found in imported module "./named-only.js".`,
+					Line:      1, Column: 8, EndLine: 1, EndColumn: 9,
+				}},
+			},
+		},
+	)
 }

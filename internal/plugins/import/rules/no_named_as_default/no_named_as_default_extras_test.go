@@ -35,6 +35,7 @@ func TestNoNamedAsDefaultExtras(t *testing.T) {
 			{Code: `import foo from './chained-missing-default';`},
 			{Code: `import foo from './cycle-a';`},
 			{Code: `import foo from './export-equals';`},
+			{Code: `import x from './runtime-fn-ns';`},
 			{Code: `import foo from './interop-default';`},
 			{Code: `import foo from './namespace-only';`},
 			{Code: `import foo from './namespace-types';`},
@@ -81,6 +82,7 @@ func TestNoNamedAsDefaultExtras(t *testing.T) {
 			{Code: `import foo from './default-namespace';`, Errors: namedDefaultError("foo", 1, 8, 11)},
 			// Interop makes an export assignment available as a default import.
 			{Code: `import foo from './export-equals';`, TSConfig: "tsconfig.interop.json", Errors: namedDefaultError("foo", 1, 8, 11)},
+			{Code: `import x from './runtime-fn-ns';`, TSConfig: "tsconfig.interop.json", Errors: namedDefaultError("x", 1, 8, 9)},
 			{Code: `import foo from './export-equals';`, TSConfig: "tsconfig.nodenext.json", Errors: namedDefaultError("foo", 1, 8, 11)},
 			{Code: `import foo from './quoted-namespace';`, Errors: namedDefaultError("foo", 1, 8, 11)},
 			{Code: `import foo from './local-string';`, Errors: namedDefaultError("foo", 1, 8, 11)},

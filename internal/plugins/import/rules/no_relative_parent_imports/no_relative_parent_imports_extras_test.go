@@ -5,7 +5,12 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	"github.com/microsoft/TypeScript/tsc/shim/vfs"
+	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
+	"github.com/web-infra-dev/rslint/internal/plugins/import/rules/no_relative_parent_imports"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
+	"github.com/web-infra-dev/rslint/internal/testutil/embedfs"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestNoRelativeParentImportsExtras(t *testing.T) {
@@ -78,4 +83,168 @@ func TestNoRelativeParentImportsExtras(t *testing.T) {
 		{Code: "import " + strconv.Quote(absoluteParent) + ";", Errors: parentError("index.js", absoluteParent, 1, 8, 1, 10+len(absoluteParent))},
 		{Code: "import '../plugin.js';\nimport '../../api/service';", Settings: map[string]any{"import/resolver": "missing-resolver"}, Errors: []rule_tester.InvalidTestCaseError{{Message: `Resolve error: unable to load resolver "missing-resolver".`, Line: 1, Column: 1, EndLine: 1, EndColumn: 1}}},
 	})
+}
+
+type caseInsensitiveOverlayVFS struct {
+	vfs.FS
+	files map[string]string
+	dirs  map[string]string
+}
+
+func newCaseInsensitiveOverlayVFS(files map[string]string) vfs.FS {
+	dirs := make(map[string]string)
+	for file := range files {
+		for dir := tspath.GetDirectoryPath(file); dir != ""; {
+			canonical := tspath.CaseInsensitive.Canonicalize(dir)
+			if _, exists := dirs[canonical]; !exists {
+				dirs[canonical] = dir
+			}
+			parent := tspath.GetDirectoryPath(dir)
+			if parent == dir {
+				break
+			}
+			dir = parent
+		}
+	}
+	return &caseInsensitiveOverlayVFS{
+		FS:    hostfs.NewOverlayVFS(osvfs.FS(), files),
+		files: files,
+		dirs:  dirs,
+	}
+}
+
+func (f *caseInsensitiveOverlayVFS) CaseSensitivity() tspath.CaseSensitivity {
+	return tspath.CaseInsensitive
+}
+
+func (f *caseInsensitiveOverlayVFS) lookupFile(path string) (string, bool) {
+	canonical := tspath.CaseInsensitive.Canonicalize(path)
+	for key := range f.files {
+		if tspath.CaseInsensitive.Canonicalize(key) == canonical {
+			return key, true
+		}
+	}
+	return "", false
+}
+
+func (f *caseInsensitiveOverlayVFS) lookupDir(path string) (string, bool) {
+	actual, ok := f.dirs[tspath.CaseInsensitive.Canonicalize(tspath.RemoveTrailingDirectorySeparator(path))]
+	return actual, ok
+}
+
+func (f *caseInsensitiveOverlayVFS) FileExists(path tspath.RootedFilePath) bool {
+	if _, ok := f.lookupFile(path.AsString()); ok {
+		return true
+	}
+	return f.FS.FileExists(path)
+}
+
+func (f *caseInsensitiveOverlayVFS) DirectoryExists(path tspath.RootedDirectoryPath) bool {
+	if _, ok := f.lookupDir(path.AsString()); ok {
+		return true
+	}
+	return f.FS.DirectoryExists(path)
+}
+
+func (f *caseInsensitiveOverlayVFS) ReadFile(path tspath.RootedFilePath) (string, bool) {
+	if actual, ok := f.lookupFile(path.AsString()); ok {
+		return f.files[actual], true
+	}
+	return f.FS.ReadFile(path)
+}
+
+func (f *caseInsensitiveOverlayVFS) GetAccessibleEntries(path tspath.RootedDirectoryPath) vfs.Entries {
+	if actual, ok := f.lookupDir(path.AsString()); ok {
+		return f.FS.GetAccessibleEntries(tspath.RootedDirectoryPathFromAbsolute(actual))
+	}
+	return f.FS.GetAccessibleEntries(path)
+}
+
+func (f *caseInsensitiveOverlayVFS) Stat(path tspath.RootedPath) vfs.FileInfo {
+	if actual, ok := f.lookupFile(path.AsString()); ok {
+		return f.FS.Stat(tspath.RootedPathFromAbsolute(actual))
+	}
+	if actual, ok := f.lookupDir(path.AsString()); ok {
+		return f.FS.Stat(tspath.RootedPathFromAbsolute(actual))
+	}
+	return f.FS.Stat(path)
+}
+
+func (f *caseInsensitiveOverlayVFS) Realpath(path tspath.RootedPath) tspath.RootedPath {
+	return path
+}
+
+func TestNoRelativeParentImportsCaseInsensitiveAlias(t *testing.T) {
+	const dir = "/Case-App"
+	files := map[string]string{
+		tspath.ResolvePath(dir, "package.json"): `{"name":"case-app"}`,
+		tspath.ResolvePath(dir, "tsconfig.json"): `{
+  "compilerOptions": {
+    "noLib": true,
+    "baseUrl": ".",
+    "paths": {
+      "alias-sibling": ["../case-app/src/sibling.ts"],
+      "alias-parent": ["../case-app/parent.ts"]
+    }
+  },
+  "include": ["**/*"]
+}`,
+		tspath.ResolvePath(dir, "parent.ts"):      `export const parent = 1;`,
+		tspath.ResolvePath(dir, "src/sibling.ts"): `export const sibling = 1;`,
+		tspath.ResolvePath(dir, "src/index.ts"):   `export {};`,
+	}
+	root := embedfs.Root{
+		Dir: dir,
+		FS:  newCaseInsensitiveOverlayVFS(files),
+	}
+	tsResolver := map[string]any{"import/resolver": "typescript"}
+	rule_tester.RunRuleTester(root, "tsconfig.json", t, &no_relative_parent_imports.NoRelativeParentImportsRule,
+		[]rule_tester.ValidTestCase{
+			{FileName: "src/index.ts", Code: `import 'alias-sibling';`, Settings: tsResolver},
+		},
+		[]rule_tester.InvalidTestCase{
+			{
+				FileName: "src/index.ts",
+				Code:     `import 'alias-parent';`,
+				Settings: tsResolver,
+				Errors:   parentError("index.ts", "alias-parent", 1, 8, 1, 22),
+			},
+		},
+	)
+}
+
+func TestNoRelativeParentImportsWindowsInternalRegex(t *testing.T) {
+	const dir = "C:/app"
+	files := map[string]string{
+		tspath.ResolvePath(dir, "package.json"):  `{"name":"app"}`,
+		tspath.ResolvePath(dir, "tsconfig.json"): `{"compilerOptions":{"allowJs":true,"noLib":true},"include":["**/*"]}`,
+		tspath.ResolvePath(dir, "parent.js"):     `export const parent = 1;`,
+		tspath.ResolvePath(dir, "src/index.js"):  `export {};`,
+	}
+	root := embedfs.Root{
+		Dir: dir,
+		FS:  newCaseInsensitiveOverlayVFS(files),
+	}
+	rule_tester.RunRuleTester(root, "tsconfig.json", t, &no_relative_parent_imports.NoRelativeParentImportsRule,
+		[]rule_tester.ValidTestCase{
+			{
+				FileName: "src/index.js",
+				Code:     `import '../parent.js';`,
+				Settings: map[string]any{"import/internal-regex": `^\.\.\\`},
+			},
+		},
+		[]rule_tester.InvalidTestCase{
+			{
+				FileName: "src/index.js",
+				Code:     `import '../parent.js';`,
+				Errors:   parentError("index.js", "../parent.js", 1, 8, 1, 22),
+			},
+			{
+				FileName: "src/index.js",
+				Code:     `import '../parent.js';`,
+				Settings: map[string]any{"import/internal-regex": `^\.\./`},
+				Errors:   parentError("index.js", "../parent.js", 1, 8, 1, 22),
+			},
+		},
+	)
 }

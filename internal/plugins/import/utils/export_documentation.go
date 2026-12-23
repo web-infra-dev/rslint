@@ -65,7 +65,7 @@ func (m *ExportMeta) Deprecation(ctx rule.RuleContext) *Deprecation {
 }
 
 func exportDocumentationAvailable(ctx rule.RuleContext, file *ast.SourceFile) bool {
-	return exportExtensionAllowed(ctx.Settings, file.FileName().AsString()) && program.FromContext(&ctx).IsValid() &&
+	return SettingsFor(ctx).isExportExtensionAllowed(file.FileName().AsString()) && program.FromContext(&ctx).IsValid() &&
 		len(program.FromContext(&ctx).SyntacticDiagnostics(context.Background(), file)) == 0
 }
 
@@ -100,8 +100,10 @@ func (local *localExports) captureTypeScriptExportDocs(file *ast.SourceFile, exp
 					matches = true
 				}
 			}
-		case ast.KindClassDeclaration, ast.KindEnumDeclaration, ast.KindTypeAliasDeclaration, ast.KindInterfaceDeclaration, ast.KindModuleDeclaration:
+		case ast.KindClassDeclaration, ast.KindEnumDeclaration, ast.KindTypeAliasDeclaration, ast.KindInterfaceDeclaration:
 			matches = decl.Name() != nil && decl.Name().Text() == name
+		case ast.KindModuleDeclaration:
+			matches = decl.Name() != nil && decl.Name().Kind == ast.KindIdentifier && decl.Name().Text() == name
 		case ast.KindFunctionDeclaration:
 			// Upstream only includes TSDeclareFunction, not runtime functions.
 			matches = decl.Body() == nil && decl.Name() != nil && decl.Name().Text() == name
@@ -135,12 +137,7 @@ func (local *localExports) captureTypeScriptExportDocs(file *ast.SourceFile, exp
 				nodes = []*ast.Node{decl, declaration, member}
 			}
 			doc := &exportDocSource{file: file, nodes: nodes}
-			names := exportedDeclarationNames(member)
-			// Keep docs for the import aliases appendNamespaceAssignment exposes.
-			if member.Kind == ast.KindImportEqualsDeclaration {
-				names = []string{member.Name().Text()}
-			}
-			for _, name := range names {
+			for _, name := range namespaceAssignmentMemberNames(member) {
 				for i := first; i < len(local.Steps); i++ {
 					if local.Steps[i].Docs == nil {
 						local.Steps[i].Docs = make(map[string]*exportDocSource)

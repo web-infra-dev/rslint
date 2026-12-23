@@ -793,6 +793,32 @@ func TestHasDefaultExportRespectsDefaultImportOptions(t *testing.T) {
 			wantDefaultImport: true,
 		},
 		{
+			name:              "node18 enables synthetic defaults for export equals namespaces",
+			source:            "./typescript-export-assign-default-namespace",
+			module:            core.ModuleKindNode18,
+			wantDefaultExport: true,
+			wantDefaultImport: true,
+		},
+		{
+			name:              "node20 enables synthetic defaults for export equals namespaces",
+			source:            "./typescript-export-assign-default-namespace",
+			module:            core.ModuleKindNode20,
+			wantDefaultExport: true,
+			wantDefaultImport: true,
+		},
+		{
+			name:            "explicit interop opt-out overrides the Node18 default",
+			source:          "./typescript-export-assign-default-namespace",
+			module:          core.ModuleKindNode18,
+			esModuleInterop: core.TSFalse,
+		},
+		{
+			name:              "explicit synthetic opt-out overrides inferred Node20 interop",
+			source:            "./typescript-export-assign-default-namespace",
+			module:            core.ModuleKindNode20,
+			syntheticDefaults: core.TSFalse,
+		},
+		{
 			name:              "explicit synthetic opt-out overrides inferred NodeNext interop",
 			source:            "./typescript-export-assign-default-namespace",
 			module:            core.ModuleKindNodeNext,
@@ -957,6 +983,815 @@ func TestHasExportRespectsImportIgnore(t *testing.T) {
 	if gotDefaultExport || gotOK {
 		t.Fatalf("HasDefaultExport for ignored import = (%v, %v), want (false, false)", gotDefaultExport, gotOK)
 	}
+}
+
+func TestHasExportNamespaceAssignmentAndExplicitShadowing(t *testing.T) {
+	t.Parallel()
+
+	rootDir := fixtures.GetRootDir()
+	files := map[string]string{
+		"ns-members.d.ts": `
+declare namespace NS {
+  export const Component: () => void;
+  function createElement(): void;
+  import Alias = Other.Sub;
+}
+declare namespace NS {
+  export const SecondBlock: number;
+}
+export = NS;
+`,
+		"ns-reexport-default.ts":         `export { Component as default } from "./ns-members";`,
+		"ns-reexport-merged-default.ts":  `export { SecondBlock as default } from "./ns-members";`,
+		"ns-reexport-alias-default.ts":   `export { Alias as default } from "./ns-members";`,
+		"ns-reexport-missing-default.ts": `export { Missing as default } from "./ns-members";`,
+		"ns-dotted-inner.ts": `
+namespace NS {
+  export const own = 1;
+  /** @deprecated private dotted must not poison sibling */
+  namespace own.Bar { export const x = 1; }
+  namespace Foo.Bar { export const x = 1; }
+  export namespace DottedExport.Sub { export const y = 1; }
+  export namespace Simple { export const z = 1; }
+}
+export = NS;
+`,
+		"ns-reexport-dotted-private.ts": `export { Foo as default } from "./ns-dotted-inner";`,
+		"ns-reexport-dotted-export.ts":  `export { DottedExport as default } from "./ns-dotted-inner";`,
+		"ns-reexport-simple-inner.ts":   `export { Simple as default } from "./ns-dotted-inner";`,
+		"ns-reexport-own-inner.ts":      `export { own as default } from "./ns-dotted-inner";`,
+		"ns-only-dotted.ts": `
+namespace NS {
+  export namespace Foo.Bar { export const x = 1; }
+}
+export = NS;
+`,
+		"ns-only-dotted-decl.d.ts": `
+declare namespace NS {
+  export namespace Foo.Bar { const x: number; }
+}
+export = NS;
+`,
+		"barrel-only-dotted.ts": `export * from "./ns-only-dotted";`,
+		"umd-global.d.ts": `
+declare namespace Lib {
+  const helper: () => void;
+}
+export as namespace Lib;
+export {};
+`,
+		"umd-reexport-default.ts": `export { helper as default } from "./umd-global";`,
+		"empty-target.ts":         `export const unrelated = 1;`,
+		"has-foo.ts":              `export const foo = 1;`,
+		"shadow-explicit-before-star.ts": `
+export { missing as foo } from "./empty-target";
+export * from "./has-foo";
+`,
+		"shadow-star-before-explicit.ts": `
+export * from "./has-foo";
+export { missing as foo } from "./empty-target";
+`,
+		"shadow-local-after-broken-explicit.ts": `
+export { missing as foo } from "./empty-target";
+export const foo = 2;
+`,
+		"shadow-default-via-explicit-before-star.ts": `export { foo as default } from "./shadow-explicit-before-star";`,
+		"shadow-default-via-star-before-explicit.ts": `export { foo as default } from "./shadow-star-before-explicit";`,
+		"consumer.ts": `
+import a from "./ns-reexport-default";
+import b from "./ns-reexport-merged-default";
+import c from "./ns-reexport-alias-default";
+import d from "./ns-reexport-missing-default";
+import e from "./ns-members";
+import f from "./umd-reexport-default";
+import g from "./shadow-explicit-before-star";
+import h from "./shadow-star-before-explicit";
+import i from "./shadow-local-after-broken-explicit";
+import j from "./shadow-default-via-explicit-before-star";
+import k from "./shadow-default-via-star-before-explicit";
+import l from "./ns-reexport-dotted-private";
+import m from "./ns-reexport-dotted-export";
+import n from "./ns-reexport-simple-inner";
+import o from "./ns-reexport-own-inner";
+import p from "./ns-dotted-inner";
+import q from "./ns-only-dotted";
+import r from "./ns-only-dotted-decl";
+import s from "./barrel-only-dotted";
+`,
+	}
+
+	buildConsumer := func(options *core.CompilerOptions) (rule.RuleContext, []*ast.Node) {
+		t.Helper()
+		overlay := make(map[string]string, len(files))
+		for name, code := range files {
+			overlay[tspath.ResolvePath(rootDir.Dir, name)] = code
+		}
+		fs := hostfs.NewOverlayVFS(rootDir.FS, overlay)
+		consumerPath := tspath.ResolvePath(rootDir.Dir, "consumer.ts")
+		host := hostfs.CreateCompilerHost(rootDir.Dir, fs)
+		raw, err := hostfs.CreateProgramFromOptions(true, options, []string{consumerPath}, host)
+		if err != nil {
+			t.Fatalf("CreateProgramFromOptions: %v", err)
+		}
+		sf := raw.GetSourceFile(tspath.RootedFilePathFromAbsolute(consumerPath))
+		var specs []*ast.Node
+		for _, stmt := range sf.Statements.Nodes {
+			if stmt != nil && stmt.Kind == ast.KindImportDeclaration {
+				specs = append(specs, stmt.AsImportDeclaration().ModuleSpecifier)
+			}
+		}
+		return lintprogram.BindContext(rule.RuleContext{SourceFile: sf}, lintprogram.NewFromCompiler(raw)), specs
+	}
+
+	noInteropCtx, noInteropSpecs := buildConsumer(&core.CompilerOptions{
+		Module:                       core.ModuleKindCommonJS,
+		ESModuleInterop:              core.TSFalse, //nolint:staticcheck
+		AllowSyntheticDefaultImports: core.TSFalse, //nolint:staticcheck
+	})
+
+	// Bug 1(a): export = Namespace member exports resolve through re-exports and direct HasExport.
+	for _, tc := range []struct {
+		index int
+		name  string
+		want  bool
+	}{
+		{0, "default", true},
+		{1, "default", true},
+		{2, "default", true},
+		{3, "default", false},
+		{4, "Component", true},
+		{4, "createElement", true},
+		{4, "Alias", true},
+		{4, "SecondBlock", true},
+		{4, "Missing", false},
+		{5, "default", false}, // UMD global alias requires interop
+		// Bug 1(b): explicit re-exports shadow star exports regardless of statement order.
+		{6, "foo", false},
+		{7, "foo", false},
+		{8, "foo", true},
+		{9, "default", false},
+		{10, "default", false},
+		// Dotted inner namespace members have no simple identifier name upstream;
+		// ordinary inner namespaces and sibling exports stay visible.
+		{11, "default", false},
+		{12, "default", false},
+		{13, "default", true},
+		{14, "default", true},
+		{15, "Foo", false},
+		{15, "DottedExport", false},
+		{15, "Simple", true},
+		{15, "own", true},
+	} {
+		source := modules.SourceFromSpecifier(noInteropSpecs[tc.index])
+		if found, ok := import_utils.HasExport(noInteropCtx, source, tc.name); !ok || found != tc.want {
+			t.Errorf("no-interop HasExport(%s, %q) = (%v, %v), want (%v, true)", noInteropSpecs[tc.index].Text(), tc.name, found, ok, tc.want)
+		}
+		if tc.name == "default" {
+			if found, ok := import_utils.HasDefaultExport(noInteropCtx, source); !ok || found != tc.want {
+				t.Errorf("no-interop HasDefaultExport(%s) = (%v, %v), want (%v, true)", noInteropSpecs[tc.index].Text(), found, ok, tc.want)
+			}
+		}
+	}
+
+	// Verify ExportMap and export docs agree with HasExport on dotted inner namespaces.
+	dottedMap, ok := import_utils.GetExportMap(noInteropCtx, modules.SourceFromSpecifier(noInteropSpecs[15]))
+	if !ok || dottedMap == nil {
+		t.Fatal("GetExportMap(ns-dotted-inner) returned nil")
+	}
+	if dottedMap.Has("Foo") || dottedMap.Has("DottedExport") {
+		t.Errorf("GetExportMap(ns-dotted-inner) unexpectedly exposed dotted inner namespace: Foo=%v, DottedExport=%v", dottedMap.Has("Foo"), dottedMap.Has("DottedExport"))
+	}
+	if !dottedMap.Has("Simple") || !dottedMap.Has("own") {
+		t.Errorf("GetExportMap(ns-dotted-inner) missing expected members: Simple=%v, own=%v", dottedMap.Has("Simple"), dottedMap.Has("own"))
+	}
+	if dep := dottedMap.Get("own").Deprecation(noInteropCtx); dep != nil {
+		t.Errorf("GetExportMap(ns-dotted-inner).Get(own) inherited deprecation %q from dotted inner namespace", dep.Description)
+	}
+
+	// A namespace whose only member is a dotted inner namespace still reports a
+	// non-zero Size (matching upstream's `undefined` map entry) while keeping
+	// named lookups false and Names() free of synthetic keys.
+	for _, tc := range []struct {
+		name  string
+		index int
+	}{
+		{"ns-only-dotted.ts", 16},
+		{"ns-only-dotted-decl.d.ts", 17},
+		{"barrel-only-dotted.ts", 18},
+	} {
+		source := modules.SourceFromSpecifier(noInteropSpecs[tc.index])
+		exports, ok := import_utils.GetExportMap(noInteropCtx, source)
+		if !ok || exports == nil {
+			t.Fatalf("GetExportMap(%s) returned nil", tc.name)
+		}
+		if exports.Size() != 1 {
+			t.Errorf("GetExportMap(%s).Size() = %d, want 1", tc.name, exports.Size())
+		}
+		if exports.Has("Foo") || exports.Has("missing") {
+			t.Errorf("GetExportMap(%s) matched unexpected names: Foo=%v, missing=%v", tc.name, exports.Has("Foo"), exports.Has("missing"))
+		}
+		if gotNames := slices.Collect(exports.Names()); len(gotNames) != 0 {
+			t.Errorf("GetExportMap(%s).Names() = %v, want empty", tc.name, gotNames)
+		}
+		if found, ok := import_utils.HasExport(noInteropCtx, source, "Foo"); !ok || found {
+			t.Errorf("HasExport(%s, Foo) = (%v, %v), want (false, true)", tc.name, found, ok)
+		}
+	}
+
+	// UMD global aliases expose members only with explicit esModuleInterop,
+	// not inferred Node18/Node20 module interop.
+	for _, mod := range []core.ModuleKind{core.ModuleKindNode18, core.ModuleKindNode20} {
+		ctx, specs := buildConsumer(&core.CompilerOptions{Module: mod})
+		source := modules.SourceFromSpecifier(specs[5])
+		if found, ok := import_utils.HasExport(ctx, source, "default"); !ok || found {
+			t.Errorf("module=%v HasExport(umd-reexport-default, default) = (%v, %v), want (false, true)", mod, found, ok)
+		}
+		if found, ok := import_utils.HasDefaultExport(ctx, source); !ok || found {
+			t.Errorf("module=%v HasDefaultExport(umd-reexport-default) = (%v, %v), want (false, true)", mod, found, ok)
+		}
+	}
+	explicitInteropCtx, explicitInteropSpecs := buildConsumer(&core.CompilerOptions{
+		Module:          core.ModuleKindCommonJS,
+		ESModuleInterop: core.TSTrue, //nolint:staticcheck
+	})
+	umdSource := modules.SourceFromSpecifier(explicitInteropSpecs[5])
+	if found, ok := import_utils.HasExport(explicitInteropCtx, umdSource, "default"); !ok || !found {
+		t.Errorf("explicit interop HasExport(umd-reexport-default, default) = (%v, %v), want (true, true)", found, ok)
+	}
+	if found, ok := import_utils.HasDefaultExport(explicitInteropCtx, umdSource); !ok || !found {
+		t.Errorf("explicit interop HasDefaultExport(umd-reexport-default) = (%v, %v), want (true, true)", found, ok)
+	}
+}
+
+func TestExportAssignmentMergedNonAmbientDeclarations(t *testing.T) {
+	t.Parallel()
+
+	rootDir := fixtures.GetRootDir()
+	files := map[string]string{
+		"fn-then-ns.ts": `
+function foo() { return 1; }
+namespace foo { export const bar = 2; }
+export = foo;
+`,
+		"ns-then-fn.ts": `
+namespace foo { export const bar = 2; }
+function foo() { return 1; }
+export = foo;
+`,
+		"ns-then-overloads.ts": `
+namespace foo { export const bar = 2; }
+function foo(x: string): void;
+function foo(x: number): void;
+function foo(x: any) {}
+export = foo;
+`,
+		"class-and-ns.ts": `
+namespace foo { export const bar = 2; }
+class foo {}
+export = foo;
+`,
+		"enum-and-ns.ts": `
+namespace foo { export const bar = 2; }
+enum foo { A }
+export = foo;
+`,
+		"ns-only.ts": `
+namespace foo { export const bar = 2; }
+export = foo;
+`,
+		"consumer.ts": `
+import a from "./fn-then-ns";
+import b from "./ns-then-fn";
+import c from "./ns-then-overloads";
+import d from "./class-and-ns";
+import e from "./enum-and-ns";
+import f from "./ns-only";
+`,
+	}
+
+	overlay := make(map[string]string, len(files))
+	for name, code := range files {
+		overlay[tspath.ResolvePath(rootDir.Dir, name)] = code
+	}
+	fs := hostfs.NewOverlayVFS(rootDir.FS, overlay)
+	consumerPath := tspath.ResolvePath(rootDir.Dir, "consumer.ts")
+	runChecks := func(label string, options *core.CompilerOptions, wants []bool) {
+		t.Helper()
+		raw, err := hostfs.CreateProgramFromOptions(true, options, []string{consumerPath}, hostfs.CreateCompilerHost(rootDir.Dir, fs))
+		if err != nil {
+			t.Fatalf("CreateProgramFromOptions(%s): %v", label, err)
+		}
+		sf := raw.GetSourceFile(tspath.RootedFilePathFromAbsolute(consumerPath))
+		ctx := lintprogram.BindContext(rule.RuleContext{SourceFile: sf}, lintprogram.NewFromCompiler(raw))
+
+		for i, stmt := range sf.Statements.Nodes {
+			spec := stmt.AsImportDeclaration().ModuleSpecifier
+			source := modules.SourceFromSpecifier(spec)
+			if found, ok := import_utils.HasDefaultExport(ctx, source); !ok || found != wants[i] {
+				t.Errorf("%s %s: HasDefaultExport = (%v, %v), want (%v, true)", label, spec.Text(), found, ok, wants[i])
+			}
+			if found, ok := import_utils.HasExport(ctx, source, "default"); !ok || found != wants[i] {
+				t.Errorf("%s %s: HasExport(default) = (%v, %v), want (%v, true)", label, spec.Text(), found, ok, wants[i])
+			}
+			if exports, ok := import_utils.GetExportMap(ctx, source); !ok || exports.HasDefault() != wants[i] {
+				t.Errorf("%s %s: GetExportMap.HasDefault = %v (ok=%v), want %v", label, spec.Text(), exports.HasDefault(), ok, wants[i])
+			}
+			if found, path := import_utils.FindExport(ctx, source, "default"); found != wants[i] || len(path) == 0 {
+				t.Errorf("%s %s: FindExport(default) = (%v, %v), want (%v, nonempty path)", label, spec.Text(), found, path, wants[i])
+			}
+		}
+	}
+
+	// Without synthetic defaults, only bodyless function declarations (ambient
+	// declarations / overload signatures), classes, and enums bypass the
+	// namespace interop check; runtime function implementations require interop.
+	runChecks("no-synthetic", &core.CompilerOptions{
+		Module:                       core.ModuleKindCommonJS,
+		ESModuleInterop:              core.TSFalse, //nolint:staticcheck
+		AllowSyntheticDefaultImports: core.TSFalse, //nolint:staticcheck
+	}, []bool{false, false, true, true, true, false})
+
+	runChecks("synthetic", &core.CompilerOptions{
+		Module:                       core.ModuleKindCommonJS,
+		ESModuleInterop:              core.TSFalse, //nolint:staticcheck
+		AllowSyntheticDefaultImports: core.TSTrue,  //nolint:staticcheck
+	}, []bool{true, true, true, true, true, true})
+}
+
+func TestExportQueriesRespectImportExtensionsAndParsers(t *testing.T) {
+	t.Parallel()
+
+	rootDir := fixtures.GetRootDir()
+	files := map[string]string{
+		"leaf.js":       `export const value = 1;`,
+		"cjs-leaf.js":   `module.exports = { real: 1 };`,
+		"barrel.ts":     "export const own = 1;\nexport * from \"./leaf.js\";",
+		"cjs-barrel.ts": "export const own = 1;\nexport * from \"./cjs-leaf.js\";",
+		"facade.ts":     `export { typo as default } from "./barrel";`,
+		"cjs-facade.ts": `export { typo as default } from "./cjs-barrel";`,
+		"data.json":     `{"a": 1}`,
+		"consumer.ts": `
+import a from "./leaf.js";
+import b from "./barrel";
+import c from "./data.json" with { type: "json" };
+import d from "./facade";
+import e from "./cjs-barrel";
+import f from "./cjs-facade";
+`,
+	}
+	overlay := make(map[string]string, len(files))
+	for name, code := range files {
+		overlay[tspath.ResolvePath(rootDir.Dir, name)] = code
+	}
+	fs := hostfs.NewOverlayVFS(rootDir.FS, overlay)
+	consumerPath := tspath.ResolvePath(rootDir.Dir, "consumer.ts")
+	raw, err := hostfs.CreateProgramFromOptions(true, &core.CompilerOptions{
+		AllowJs:                      core.TSTrue,
+		ResolveJsonModule:            core.TSTrue,
+		Module:                       core.ModuleKindESNext,
+		ModuleResolution:             core.ModuleResolutionKindBundler,
+		ESModuleInterop:              core.TSFalse, //nolint:staticcheck
+		AllowSyntheticDefaultImports: core.TSFalse, //nolint:staticcheck
+	}, []string{consumerPath}, hostfs.CreateCompilerHost(rootDir.Dir, fs))
+	if err != nil {
+		t.Fatalf("CreateProgramFromOptions: %v", err)
+	}
+	sf := raw.GetSourceFile(tspath.RootedFilePathFromAbsolute(consumerPath))
+	sourceProgram := lintprogram.NewFromCompiler(raw)
+	leafSource := modules.SourceFromSpecifier(sf.Statements.Nodes[0].AsImportDeclaration().ModuleSpecifier)
+	barrelSource := modules.SourceFromSpecifier(sf.Statements.Nodes[1].AsImportDeclaration().ModuleSpecifier)
+	jsonSource := modules.SourceFromSpecifier(sf.Statements.Nodes[2].AsImportDeclaration().ModuleSpecifier)
+	facadeSource := modules.SourceFromSpecifier(sf.Statements.Nodes[3].AsImportDeclaration().ModuleSpecifier)
+	cjsBarrelSource := modules.SourceFromSpecifier(sf.Statements.Nodes[4].AsImportDeclaration().ModuleSpecifier)
+	cjsFacadeSource := modules.SourceFromSpecifier(sf.Statements.Nodes[5].AsImportDeclaration().ModuleSpecifier)
+
+	// Warm the unrestricted ModuleIndex first to verify restricted settings do
+	// not reuse cached export maps or local exports from unrestricted queries.
+	unrestrictedCtx := lintprogram.BindContext(rule.RuleContext{SourceFile: sf}, sourceProgram)
+	if exports, ok := import_utils.GetExportMap(unrestrictedCtx, leafSource); !ok || !exports.Has("value") {
+		t.Fatalf("unrestricted GetExportMap(leaf.js) = (%v, %v), want map with value", exports, ok)
+	}
+	if exports, ok := import_utils.GetExportMap(unrestrictedCtx, barrelSource); !ok || !exports.Has("own") || !exports.Has("value") || len(slices.Collect(exports.Names())) != 2 {
+		t.Fatalf("unrestricted GetExportMap(barrel.ts) = (%v, %v), want [own, value]", exports, ok)
+	}
+
+	restrictedCtx := lintprogram.BindContext(rule.RuleContext{
+		SourceFile: sf,
+		Settings:   map[string]interface{}{"import/extensions": []interface{}{".ts"}},
+	}, sourceProgram)
+	if found, ok := import_utils.HasDefaultExport(restrictedCtx, leafSource); found || ok {
+		t.Fatalf("restricted HasDefaultExport(leaf.js) = (%v, %v), want (false, false)", found, ok)
+	}
+	if found, ok := import_utils.HasExport(restrictedCtx, leafSource, "value"); found || ok {
+		t.Fatalf("restricted HasExport(leaf.js, value) = (%v, %v), want (false, false)", found, ok)
+	}
+	if exports, ok := import_utils.GetExportMap(restrictedCtx, leafSource); exports != nil || ok {
+		t.Fatalf("restricted GetExportMap(leaf.js) = (%v, %v), want (nil, false)", exports, ok)
+	}
+	// An extension-excluded star export (ESM or CommonJS) is skipped for
+	// ExportMap.Has/Get and HasExport/HasDefaultExport without hiding missing
+	// names in the barrel, while FindExport (hasDeep) stays permissive for import/named.
+	for _, tc := range []struct {
+		name         string
+		barrelSource modules.Source
+		facadeSource modules.Source
+	}{
+		{"esm-star", barrelSource, facadeSource},
+		{"cjs-star", cjsBarrelSource, cjsFacadeSource},
+	} {
+		if exports, ok := import_utils.GetExportMap(restrictedCtx, tc.barrelSource); !ok || !slices.Equal(slices.Collect(exports.Names()), []string{"own"}) || !exports.Has("own") || exports.Has("value") || exports.Has("typo") {
+			t.Fatalf("%s restricted GetExportMap = (names=%v, hasOwn=%v, hasValue=%v, hasTypo=%v, ok=%v), want only [own]", tc.name, slices.Collect(exports.Names()), exports.Has("own"), exports.Has("value"), exports.Has("typo"), ok)
+		}
+		if found, ok := import_utils.HasExport(restrictedCtx, tc.barrelSource, "typo"); !ok || found {
+			t.Fatalf("%s restricted HasExport(typo) = (%v, %v), want (false, true)", tc.name, found, ok)
+		}
+		if found, ok := import_utils.HasDefaultExport(restrictedCtx, tc.facadeSource); !ok || found {
+			t.Fatalf("%s restricted HasDefaultExport(facade) = (%v, %v), want (false, true)", tc.name, found, ok)
+		}
+		if found, path := import_utils.FindExport(restrictedCtx, tc.barrelSource, "value"); !found || len(path) == 0 {
+			t.Fatalf("%s restricted FindExport(value) = (%v, %v), want (true, nonempty path)", tc.name, found, path)
+		}
+	}
+
+	// Extension exclusion must also apply when a resolved path has no parsed
+	// SourceFile (link.Target == nil, e.g., allowJs: false).
+	t.Run("excluded resolved path without target AST", func(t *testing.T) {
+		t.Parallel()
+		noJSProgram, err := hostfs.CreateProgramFromOptions(true, &core.CompilerOptions{
+			AllowJs:                      core.TSFalse,
+			Module:                       core.ModuleKindESNext,
+			ModuleResolution:             core.ModuleResolutionKindBundler,
+			ESModuleInterop:              core.TSFalse, //nolint:staticcheck
+			AllowSyntheticDefaultImports: core.TSFalse, //nolint:staticcheck
+		}, []string{consumerPath}, hostfs.CreateCompilerHost(rootDir.Dir, fs))
+		if err != nil {
+			t.Fatalf("CreateProgramFromOptions(allowJs=false): %v", err)
+		}
+		noJSProg := lintprogram.NewFromCompiler(noJSProgram)
+		noJSFile := noJSProg.GetSourceFile(consumerPath)
+		noJSLeaf := modules.SourceFromSpecifier(noJSFile.Statements.Nodes[0].AsImportDeclaration().ModuleSpecifier)
+		noJSBarrel := modules.SourceFromSpecifier(noJSFile.Statements.Nodes[1].AsImportDeclaration().ModuleSpecifier)
+		noJSFacade := modules.SourceFromSpecifier(noJSFile.Statements.Nodes[3].AsImportDeclaration().ModuleSpecifier)
+
+		path, target, ok := noJSProg.ResolveModule(noJSFile, noJSLeaf)
+		if !ok || path == "" || target != nil {
+			t.Fatalf("ResolveModule(leaf.js with allowJs=false) = (%q, %v, %v), want nonempty path, nil target, true", path, target, ok)
+		}
+
+		restrictedNoJSCtx := lintprogram.BindContext(rule.RuleContext{
+			SourceFile: noJSFile,
+			Settings:   map[string]interface{}{"import/extensions": []interface{}{".ts"}},
+		}, noJSProg)
+		if exports, ok := import_utils.GetExportMap(restrictedNoJSCtx, noJSBarrel); !ok || !slices.Equal(slices.Collect(exports.Names()), []string{"own"}) || exports.Has("typo") {
+			t.Fatalf("allowJs=false restricted GetExportMap(barrel) = (names=%v, hasTypo=%v, ok=%v), want only [own]", slices.Collect(exports.Names()), exports.Has("typo"), ok)
+		}
+		if found, ok := import_utils.HasExport(restrictedNoJSCtx, noJSBarrel, "typo"); !ok || found {
+			t.Fatalf("allowJs=false restricted HasExport(barrel, typo) = (%v, %v), want (false, true)", found, ok)
+		}
+		if found, ok := import_utils.HasDefaultExport(restrictedNoJSCtx, noJSFacade); !ok || found {
+			t.Fatalf("allowJs=false restricted HasDefaultExport(facade) = (%v, %v), want (false, true)", found, ok)
+		}
+
+		// When the extension is allowed, a missing target AST still leaves the star open.
+		unrestrictedNoJSCtx := lintprogram.BindContext(rule.RuleContext{SourceFile: noJSFile}, noJSProg)
+		if exports, ok := import_utils.GetExportMap(unrestrictedNoJSCtx, noJSBarrel); !ok || !exports.Has("typo") {
+			t.Fatalf("allowJs=false unrestricted GetExportMap(barrel).Has(typo) = %v (ok=%v), want true", exports.Has("typo"), ok)
+		}
+	})
+	// Explicit default-only loader views still succeed even when .json is not in import/extensions.
+	if found, ok := import_utils.HasDefaultExport(restrictedCtx, jsonSource); !found || !ok {
+		t.Fatalf("restricted HasDefaultExport(data.json with type json) = (%v, %v), want (true, true)", found, ok)
+	}
+	if exports, ok := import_utils.GetExportMap(restrictedCtx, jsonSource); !ok || !exports.HasDefault() {
+		t.Fatalf("restricted GetExportMap(data.json with type json) = (%v, %v), want default-only map", exports, ok)
+	}
+
+	// Explicit empty import/extensions excludes everything unless listed in import/parsers.
+	emptyCtx := lintprogram.BindContext(rule.RuleContext{
+		SourceFile: sf,
+		Settings:   map[string]interface{}{"import/extensions": []interface{}{}},
+	}, sourceProgram)
+	if found, ok := import_utils.HasDefaultExport(emptyCtx, leafSource); found || ok {
+		t.Fatalf("empty-extensions HasDefaultExport(leaf.js) = (%v, %v), want (false, false)", found, ok)
+	}
+	if exports, ok := import_utils.GetExportMap(emptyCtx, barrelSource); exports != nil || ok {
+		t.Fatalf("empty-extensions GetExportMap(barrel.ts) = (%v, %v), want (nil, false)", exports, ok)
+	}
+
+	// import/parsers augments import/extensions.
+	parserCtx := lintprogram.BindContext(rule.RuleContext{
+		SourceFile: sf,
+		Settings: map[string]interface{}{
+			"import/extensions": []interface{}{".ts"},
+			"import/parsers":    map[string]interface{}{"custom-parser": []interface{}{".js"}},
+		},
+	}, sourceProgram)
+	if found, ok := import_utils.HasDefaultExport(parserCtx, leafSource); found || !ok {
+		t.Fatalf("parser-allowed HasDefaultExport(leaf.js) = (%v, %v), want (false, true)", found, ok)
+	}
+	if found, ok := import_utils.HasExport(parserCtx, leafSource, "value"); !found || !ok {
+		t.Fatalf("parser-allowed HasExport(leaf.js, value) = (%v, %v), want (true, true)", found, ok)
+	}
+	if exports, ok := import_utils.GetExportMap(parserCtx, leafSource); !ok || !exports.Has("value") {
+		t.Fatalf("parser-allowed GetExportMap(leaf.js) = (%v, %v), want map with value", exports, ok)
+	}
+}
+
+func TestExportMapStarDoesNotOverwriteLocalOrExplicitMetadata(t *testing.T) {
+	t.Parallel()
+
+	ctx := contextsForFiles(t, map[string]string{
+		"entry.ts": `
+import * as localBeforeStar from "./local-before-star";
+import * as starBeforeLocal from "./star-before-local";
+import * as explicitBeforeStar from "./explicit-before-star";
+import * as starBeforeExplicit from "./star-before-explicit";
+import * as brokenExplicitBeforeStar from "./broken-explicit-before-star";
+import * as twoStars from "./two-stars";
+import * as brokenStarThenValidStar from "./broken-star-then-valid-star";
+import * as brokenStarThenExplicitThenValidStar from "./broken-star-then-explicit-then-valid-star";
+`,
+		"leaf-a.ts": `export const onlyA = 1;`,
+		"leaf-b.ts": `export const onlyB = 1;`,
+		"dep-deprecated.ts": `
+import * as nsA from "./leaf-a";
+/** @deprecated from dep */
+export const value = 1;
+/** @deprecated other dep */
+export const onlyDep = 2;
+export { nsA as sub };
+`,
+		"dep-only-value-sub.ts": `
+import * as nsA from "./leaf-a";
+/** @deprecated from second star */
+export const value = 1;
+export { nsA as sub };
+`,
+		"dep-clean.ts": `
+import * as nsB from "./leaf-b";
+export const value = 10;
+export { nsB as sub };
+`,
+		"empty-dep.ts": `export const unrelated = 1;`,
+		"first-broken-star.ts": `
+export { missing as value, missing as sub } from "./empty-dep";
+`,
+		"local-before-star.ts": `
+import * as nsB from "./leaf-b";
+export const value = 2;
+export { nsB as sub };
+export * from "./dep-deprecated";
+`,
+		"star-before-local.ts": `
+import * as nsB from "./leaf-b";
+export * from "./dep-deprecated";
+export const value = 2;
+export { nsB as sub };
+`,
+		"explicit-before-star.ts": `
+export { value, sub } from "./dep-clean";
+export * from "./dep-deprecated";
+`,
+		"star-before-explicit.ts": `
+export * from "./dep-deprecated";
+export { value, sub } from "./dep-clean";
+`,
+		"broken-explicit-before-star.ts": `
+export { missing as value, missing as sub } from "./empty-dep";
+export * from "./dep-deprecated";
+`,
+		"two-stars.ts": `
+export * from "./dep-deprecated";
+export * from "./dep-clean";
+`,
+		"broken-star-then-valid-star.ts": `
+export * from "./first-broken-star";
+export * from "./dep-only-value-sub";
+`,
+		"broken-star-then-explicit-then-valid-star.ts": `
+export * from "./first-broken-star";
+export { missing as value, missing as sub } from "./empty-dep";
+export * from "./dep-only-value-sub";
+`,
+	}, "entry.ts")[0]
+
+	getMap := func(index int) *import_utils.ExportMap {
+		t.Helper()
+		spec := ctx.SourceFile.Statements.Nodes[index].AsImportDeclaration().ModuleSpecifier
+		exports, ok := import_utils.GetExportMap(ctx, modules.SourceFromSpecifier(spec))
+		if !ok || exports == nil {
+			t.Fatalf("GetExportMap(%s) returned nil", spec.Text())
+		}
+		return exports
+	}
+
+	// Local and explicit exports must win over export * regardless of statement order.
+	for _, tc := range []struct {
+		name  string
+		index int
+	}{
+		{"local-before-star", 0},
+		{"star-before-local", 1},
+		{"explicit-before-star", 2},
+		{"star-before-explicit", 3},
+	} {
+		exports := getMap(tc.index)
+		if dep := exports.Get("value").Deprecation(ctx); dep != nil {
+			t.Errorf("%s: value was overwritten with deprecation %q", tc.name, dep.Description)
+		}
+		if dep := exports.Get("onlyDep").Deprecation(ctx); dep == nil || dep.Description != "other dep" {
+			t.Errorf("%s: unshadowed star export lost deprecation: %#v", tc.name, dep)
+		}
+		sub := exports.Get("sub")
+		if sub == nil || sub.Namespace == nil || !sub.Namespace.Has("onlyB") || sub.Namespace.Has("onlyA") {
+			t.Errorf("%s: sub namespace metadata was overwritten by star export", tc.name)
+		}
+	}
+
+	// Missing explicit re-export before export * must keep its unresolved metadata.
+	broken := getMap(4)
+	if dep := broken.Get("value").Deprecation(ctx); dep != nil {
+		t.Errorf("broken-explicit-before-star: missing explicit re-export got star deprecation %q", dep.Description)
+	}
+	if sub := broken.Get("sub"); sub == nil || sub.Namespace != nil {
+		t.Errorf("broken-explicit-before-star: missing explicit re-export got star namespace metadata")
+	}
+
+	// Multiple export * statements preserve first-star metadata (matching upstream ExportMap).
+	twoStars := getMap(5)
+	if dep := twoStars.Get("value").Deprecation(ctx); dep == nil || dep.Description != "from dep" {
+		t.Errorf("two-stars: first star deprecation = %#v, want 'from dep'", dep)
+	}
+	if sub := twoStars.Get("sub"); sub == nil || sub.Namespace == nil || !sub.Namespace.Has("onlyA") || sub.Namespace.Has("onlyB") {
+		t.Errorf("two-stars: first star namespace metadata was overwritten by second star")
+	}
+
+	// A missing re-export in the first star must let a later star fill in valid
+	// metadata, even when the second star introduces no new export names.
+	filled := getMap(6)
+	if dep := filled.Get("value").Deprecation(ctx); dep == nil || dep.Description != "from second star" {
+		t.Errorf("broken-star-then-valid-star: value deprecation = %#v, want 'from second star'", dep)
+	}
+	if sub := filled.Get("sub"); sub == nil || sub.Namespace == nil || !sub.Namespace.Has("onlyA") {
+		t.Errorf("broken-star-then-valid-star: sub namespace metadata was not filled by second star")
+	}
+
+	// An explicit re-export in the current barrel remains authoritative even
+	// after an earlier missing star export of the same name.
+	shadowedAfterBrokenStar := getMap(7)
+	if dep := shadowedAfterBrokenStar.Get("value").Deprecation(ctx); dep != nil {
+		t.Errorf("broken-star-then-explicit-then-valid-star: explicit re-export got star deprecation %q", dep.Description)
+	}
+	if sub := shadowedAfterBrokenStar.Get("sub"); sub == nil || sub.Namespace != nil {
+		t.Errorf("broken-star-then-explicit-then-valid-star: explicit re-export got star namespace metadata")
+	}
+
+	t.Run("excluded explicit re-export stops later star fallback", func(t *testing.T) {
+		t.Parallel()
+		rootDir := fixtures.GetRootDir()
+		overlay := map[string]string{
+			tspath.ResolvePath(rootDir.Dir, "excl-fallback.ts"): `/** @deprecated from fallback */
+export const old = 2;
+`,
+			tspath.ResolvePath(rootDir.Dir, "excl-private.js"): `export { old } from "./excl-fallback";`,
+			tspath.ResolvePath(rootDir.Dir, "excl-first.ts"):   `export { old } from "./excl-private.js";`,
+			tspath.ResolvePath(rootDir.Dir, "excl-mid.ts"):     `export { old } from "./excl-first";`,
+			tspath.ResolvePath(rootDir.Dir, "excl-empty.ts"):   `export {};`,
+			tspath.ResolvePath(rootDir.Dir, "excl-missing.ts"): `export { missing as old } from "./excl-empty";`,
+			tspath.ResolvePath(rootDir.Dir, "excl-last.ts"): `import { old } from "./excl-fallback";
+export { old };
+`,
+			tspath.ResolvePath(rootDir.Dir, "excl-barrel.ts"): `export * from "./excl-first";
+export * from "./excl-fallback";
+export * from "./excl-last";
+`,
+			tspath.ResolvePath(rootDir.Dir, "excl-missing-then-excluded.ts"): `export * from "./excl-missing";
+export * from "./excl-first";
+export * from "./excl-fallback";
+`,
+			tspath.ResolvePath(rootDir.Dir, "excl-transitive-barrel.ts"): `export * from "./excl-mid";
+export * from "./excl-fallback";
+`,
+			tspath.ResolvePath(rootDir.Dir, "cjs-private.cjs"): `module.exports = require("./excl-fallback");`,
+			tspath.ResolvePath(rootDir.Dir, "cjs-first.ts"):    `export { old } from "./cjs-private.cjs";`,
+			tspath.ResolvePath(rootDir.Dir, "cjs-barrel.ts"): `export * from "./cjs-first";
+export * from "./excl-fallback";
+export * from "./excl-last";
+`,
+			tspath.ResolvePath(rootDir.Dir, "cjs-legacy.cjs"): `exports.real = 1;`,
+			tspath.ResolvePath(rootDir.Dir, "cjs-star-barrel.mjs"): `export const own = 1;
+export * from "./cjs-legacy.cjs";
+`,
+			tspath.ResolvePath(rootDir.Dir, "dyn-loader.mjs"): `/**
+ * @module loader
+ * @deprecated use next
+ */
+void import("./excl-empty");
+`,
+			tspath.ResolvePath(rootDir.Dir, "excl-entry.ts"): `import * as barrel from "./excl-barrel";
+import * as missingThenExcluded from "./excl-missing-then-excluded";
+import * as transitive from "./excl-transitive-barrel";
+import * as cjsBarrel from "./cjs-barrel";
+import * as cjsDirect from "./cjs-private.cjs";
+import * as cjsStarBarrel from "./cjs-star-barrel.mjs";
+import * as dynLoader from "./dyn-loader.mjs";
+`,
+		}
+		fs := hostfs.NewOverlayVFS(rootDir.FS, overlay)
+		entryPath := tspath.ResolvePath(rootDir.Dir, "excl-entry.ts")
+		host := hostfs.CreateCompilerHost(rootDir.Dir, fs)
+		raw, err := hostfs.CreateProgramFromOptions(true, &core.CompilerOptions{AllowJs: core.TSTrue}, []string{entryPath}, host)
+		if err != nil {
+			t.Fatalf("CreateProgramFromOptions: %v", err)
+		}
+		sf := raw.GetSourceFile(tspath.RootedFilePathFromAbsolute(entryPath))
+		baseCtx := lintprogram.BindContext(rule.RuleContext{SourceFile: sf}, lintprogram.NewFromCompiler(raw))
+
+		tsOnlyCtx := baseCtx
+		tsOnlyCtx.Settings = map[string]any{"import/extensions": []any{".ts"}}
+		for i, name := range []string{"excl-barrel", "excl-missing-then-excluded", "excl-transitive-barrel"} {
+			spec := sf.Statements.Nodes[i].AsImportDeclaration().ModuleSpecifier
+			exports, ok := import_utils.GetExportMap(tsOnlyCtx, modules.SourceFromSpecifier(spec))
+			if !ok || exports == nil {
+				t.Fatalf("ts-only GetExportMap(%s) returned nil", name)
+			}
+			if !exports.Has("old") {
+				t.Fatalf("ts-only %s missing declared re-export 'old'", name)
+			}
+			if dep := exports.Get("old").Deprecation(tsOnlyCtx); dep != nil {
+				t.Errorf("ts-only %s inherited later star deprecation %q across excluded re-export", name, dep.Description)
+			}
+		}
+
+		tsAndJSCtx := baseCtx
+		tsAndJSCtx.Settings = map[string]any{"import/extensions": []any{".ts", ".js"}}
+		spec := sf.Statements.Nodes[0].AsImportDeclaration().ModuleSpecifier
+		exports, ok := import_utils.GetExportMap(tsAndJSCtx, modules.SourceFromSpecifier(spec))
+		if !ok || exports == nil {
+			t.Fatal("ts+js GetExportMap(excl-barrel) returned nil")
+		}
+		if dep := exports.Get("old").Deprecation(tsAndJSCtx); dep == nil || dep.Description != "from fallback" {
+			t.Errorf("ts+js excl-barrel deprecation = %#v, want 'from fallback'", dep)
+		}
+
+		// CommonJS-only .cjs files have no authored ES module syntax, so
+		// GetExportMap returns unavailable and explicit re-exports from them
+		// stop later stars even when .cjs is in import/extensions.
+		allExtCtx := baseCtx
+		allExtCtx.Settings = map[string]any{"import/extensions": []any{".ts", ".js", ".cjs", ".mjs"}}
+		cjsDirectSpec := sf.Statements.Nodes[4].AsImportDeclaration().ModuleSpecifier
+		if cjsMap, ok := import_utils.GetExportMap(allExtCtx, modules.SourceFromSpecifier(cjsDirectSpec)); ok || cjsMap != nil {
+			t.Errorf("GetExportMap(cjs-private.cjs) = (%v, %v), want (nil, false)", cjsMap, ok)
+		}
+		cjsBarrelSpec := sf.Statements.Nodes[3].AsImportDeclaration().ModuleSpecifier
+		cjsBarrel, ok := import_utils.GetExportMap(allExtCtx, modules.SourceFromSpecifier(cjsBarrelSpec))
+		if !ok || cjsBarrel == nil {
+			t.Fatal("GetExportMap(cjs-barrel) returned nil")
+		}
+		if !cjsBarrel.Has("old") {
+			t.Fatal("cjs-barrel missing declared re-export 'old'")
+		}
+		if dep := cjsBarrel.Get("old").Deprecation(allExtCtx); dep != nil {
+			t.Errorf("cjs-barrel inherited later star deprecation %q across CommonJS re-export", dep.Description)
+		}
+
+		// A CommonJS star re-export must not open ExportMap.Has/HasExport to typos,
+		// while FindExport (hasDeep) stays permissive for import/named.
+		cjsStarSpec := sf.Statements.Nodes[5].AsImportDeclaration().ModuleSpecifier
+		cjsStarSource := modules.SourceFromSpecifier(cjsStarSpec)
+		cjsStarMap, ok := import_utils.GetExportMap(allExtCtx, cjsStarSource)
+		if !ok || cjsStarMap == nil {
+			t.Fatal("GetExportMap(cjs-star-barrel.mjs) returned nil")
+		}
+		if !cjsStarMap.Has("own") || cjsStarMap.Has("typo") || cjsStarMap.Size() != 1 {
+			t.Errorf("cjs-star-barrel.mjs map = (own=%v, typo=%v, size=%d), want (true, false, 1)", cjsStarMap.Has("own"), cjsStarMap.Has("typo"), cjsStarMap.Size())
+		}
+		if found, ok := import_utils.HasExport(allExtCtx, cjsStarSource, "typo"); !ok || found {
+			t.Errorf("HasExport(cjs-star-barrel.mjs, typo) = (%v, %v), want (false, true)", found, ok)
+		}
+		if found, path := import_utils.FindExport(allExtCtx, cjsStarSource, "real"); !found || len(path) == 0 {
+			t.Errorf("FindExport(cjs-star-barrel.mjs, real) = (%v, %v), want (true, nonempty)", found, path)
+		}
+
+		// A module that only uses runtime dynamic import() builds an empty
+		// ExportMap (exposing @module docs and Size()==0) while FindExport
+		// keeps import/named's ambiguous-module skip.
+		dynLoaderSpec := sf.Statements.Nodes[6].AsImportDeclaration().ModuleSpecifier
+		dynLoaderSource := modules.SourceFromSpecifier(dynLoaderSpec)
+		dynLoaderMap, ok := import_utils.GetExportMap(allExtCtx, dynLoaderSource)
+		if !ok || dynLoaderMap == nil {
+			t.Fatal("GetExportMap(dyn-loader.mjs) returned nil")
+		}
+		if dynLoaderMap.Size() != 0 {
+			t.Errorf("dyn-loader.mjs Size() = %d, want 0", dynLoaderMap.Size())
+		}
+		if dep := dynLoaderMap.Deprecation(allExtCtx); dep == nil || dep.Description != "use next" {
+			t.Errorf("dyn-loader.mjs module Deprecation = %#v, want 'use next'", dep)
+		}
+		if found, path := import_utils.FindExport(allExtCtx, dynLoaderSource, "missing"); !found || path != nil {
+			t.Errorf("FindExport(dyn-loader.mjs, missing) = (%v, %v), want (true, nil)", found, path)
+		}
+	})
 }
 
 func TestHasDefaultExportFollowsHostCaseSensitivity(t *testing.T) {

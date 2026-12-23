@@ -2764,7 +2764,7 @@ func TestExportMapMergeFromPreservesPreallocation(t *testing.T) {
 	starDep := newExportMap()
 	starDep.set("fromStar", &ExportMeta{})
 
-	dst.mergeFrom(starDep, false)
+	dst.mergeFrom(starDep, false, nil)
 	if gotPtr := reflect.ValueOf(dst.exports).Pointer(); gotPtr != initialMapPtr {
 		t.Fatalf("mergeFrom replaced preallocated exports map (%#x -> %#x)", initialMapPtr, gotPtr)
 	}
@@ -2790,7 +2790,7 @@ func TestExportMapMergeFromPreservesPreallocation(t *testing.T) {
 	// allowing the names slice to grow independently.
 	trailingStar := newExportMap()
 	trailingStar.set("trailingStar", &ExportMeta{})
-	dst.mergeFrom(trailingStar, false)
+	dst.mergeFrom(trailingStar, false, nil)
 	if gotLen := len(dst.exports); gotLen != localCount+1 {
 		t.Fatalf("exports len after trailing star = %d, want %d", gotLen, localCount+1)
 	}
@@ -2799,5 +2799,365 @@ func TestExportMapMergeFromPreservesPreallocation(t *testing.T) {
 	}
 	if gotPtr := reflect.ValueOf(dst.exports).Pointer(); gotPtr != initialMapPtr {
 		t.Fatalf("trailing 1-entry mergeFrom copied populated exports map (%#x -> %#x)", initialMapPtr, gotPtr)
+	}
+}
+
+func TestModuleSettingsKeySeparatesExportExtensionsAndParsers(t *testing.T) {
+	t.Parallel()
+
+	defaultKey := moduleSettingsKey(nil)
+	nilExtsKey := moduleSettingsKey(map[string]interface{}{"import/extensions": nil})
+	parsersOnlyKey := moduleSettingsKey(map[string]interface{}{
+		"import/parsers": map[string]interface{}{"custom": []interface{}{".js"}},
+	})
+	if defaultKey != nilExtsKey || defaultKey != parsersOnlyKey {
+		t.Fatalf("unrestricted extension settings produced distinct keys: %q vs %q vs %q", defaultKey, nilExtsKey, parsersOnlyKey)
+	}
+
+	emptyKey := moduleSettingsKey(map[string]interface{}{"import/extensions": []interface{}{}})
+	tsOnlyKey := moduleSettingsKey(map[string]interface{}{"import/extensions": []interface{}{".ts"}})
+	tsAndJSKey := moduleSettingsKey(map[string]interface{}{
+		"import/extensions": []interface{}{".ts"},
+		"import/parsers":    map[string]interface{}{"a": []interface{}{".js"}, "b": []interface{}{".jsx"}},
+	})
+	tsAndJSReorderedKey := moduleSettingsKey(map[string]interface{}{
+		"import/extensions": []string{".jsx", ".ts"},
+		"import/parsers":    map[string]interface{}{"other": []string{".js"}},
+	})
+
+	if tsAndJSKey != tsAndJSReorderedKey {
+		t.Fatalf("equivalent allowed extension sets produced different keys: %q vs %q", tsAndJSKey, tsAndJSReorderedKey)
+	}
+	distinct := []string{defaultKey, emptyKey, tsOnlyKey, tsAndJSKey}
+	for i, key := range distinct {
+		for j := range i {
+			if key == distinct[j] {
+				t.Fatalf("distinct extension configs %d and %d collided on key %q", i, j, key)
+			}
+		}
+	}
+}
+
+type fixedCaseFS struct {
+	vfs.FS
+	cs tspath.CaseSensitivity
+}
+
+func (f fixedCaseFS) CaseSensitivity() tspath.CaseSensitivity { return f.cs }
+
+func TestIsExternalResolvedPathInPackagePortable(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name         string
+		settings     map[string]interface{}
+		packagePath  string
+		resolvedPath string
+		cs           tspath.CaseSensitivity
+		want         bool
+	}{
+		{
+			name:         "inside package on POSIX",
+			packagePath:  "/repo/app",
+			resolvedPath: "/repo/app/src/util.ts",
+			cs:           tspath.CaseSensitive,
+			want:         false,
+		},
+		{
+			name:         "inside node_modules on POSIX",
+			packagePath:  "/repo/app",
+			resolvedPath: "/repo/app/node_modules/pkg/index.js",
+			cs:           tspath.CaseSensitive,
+			want:         true,
+		},
+		{
+			name:         "outside package on POSIX",
+			packagePath:  "/repo/packages/app",
+			resolvedPath: "/repo/packages/shared/util.ts",
+			cs:           tspath.CaseSensitive,
+			want:         true,
+		},
+		{
+			name:         "sibling prefix directory is outside package",
+			packagePath:  "/repo/app",
+			resolvedPath: "/repo/application/src/util.ts",
+			cs:           tspath.CaseSensitive,
+			want:         true,
+		},
+		{
+			name:         "leading double-dot filename inside package is internal",
+			packagePath:  "/repo/app",
+			resolvedPath: "/repo/app/..util.ts",
+			cs:           tspath.CaseSensitive,
+			want:         false,
+		},
+		{
+			name:         "Windows cross-drive path is external (case-insensitive)",
+			packagePath:  "C:/App",
+			resolvedPath: "D:/ext/pkg/index.js",
+			cs:           tspath.CaseInsensitive,
+			want:         true,
+		},
+		{
+			name:         "Windows cross-drive path is external (case-sensitive)",
+			packagePath:  "C:/App",
+			resolvedPath: "D:/ext/pkg/index.js",
+			cs:           tspath.CaseSensitive,
+			want:         true,
+		},
+		{
+			name:         "Windows same-package differing case is internal on case-insensitive host",
+			packagePath:  "C:/App",
+			resolvedPath: "C:/app/src/util.ts",
+			cs:           tspath.CaseInsensitive,
+			want:         false,
+		},
+		{
+			name:         "Windows same-package differing case with backslashes is internal on case-insensitive host",
+			packagePath:  `C:\App`,
+			resolvedPath: `c:\app\src\util.ts`,
+			cs:           tspath.CaseInsensitive,
+			want:         false,
+		},
+		{
+			name:         "Windows same-package node_modules differing case is external on case-insensitive host",
+			packagePath:  "C:/App",
+			resolvedPath: "c:/app/NODE_MODULES/pkg/index.js",
+			cs:           tspath.CaseInsensitive,
+			want:         true,
+		},
+		{
+			name:         "Windows drive letter case differs only is internal even on case-sensitive host",
+			packagePath:  "C:/App",
+			resolvedPath: "c:/App/src/util.ts",
+			cs:           tspath.CaseSensitive,
+			want:         false,
+		},
+		{
+			name:         "case-sensitive host treats directory case mismatch as outside",
+			packagePath:  "/App",
+			resolvedPath: "/app/src/util.ts",
+			cs:           tspath.CaseSensitive,
+			want:         true,
+		},
+		{
+			name:         "custom external folder inside package",
+			settings:     map[string]interface{}{"import/external-module-folders": []interface{}{"vendor"}},
+			packagePath:  "C:/App",
+			resolvedPath: "C:/app/Vendor/lib/index.js",
+			cs:           tspath.CaseInsensitive,
+			want:         true,
+		},
+		{
+			name:         "empty external folder classifies all package files as external",
+			settings:     map[string]interface{}{"import/external-module-folders": []interface{}{""}},
+			packagePath:  "/repo/app",
+			resolvedPath: "/repo/app/src/util.ts",
+			cs:           tspath.CaseSensitive,
+			want:         true,
+		},
+		{
+			name:         "explicit empty folder list keeps package node_modules internal",
+			settings:     map[string]interface{}{"import/external-module-folders": []interface{}{}},
+			packagePath:  "/repo/app",
+			resolvedPath: "/repo/app/node_modules/pkg/index.js",
+			cs:           tspath.CaseSensitive,
+			want:         false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			compiled := compileModuleSettings(tc.settings)
+			if got := compiled.isExternalResolvedPathInPackage(tc.packagePath, tc.resolvedPath, tc.cs); got != tc.want {
+				t.Fatalf("isExternalResolvedPathInPackage(%q, %q, %v) = %v, want %v", tc.packagePath, tc.resolvedPath, tc.cs, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestIsExternalResolvedImportUsesProgramCaseSensitivity(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name string
+		cs   tspath.CaseSensitivity
+		want bool
+	}{
+		{"case-insensitive host keeps differing-case package file internal", tspath.CaseInsensitive, false},
+		{"case-sensitive host treats differing-case path as external", tspath.CaseSensitive, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			root := "/App"
+			entry := tspath.ResolvePath(root, "src/index.ts")
+			baseFS := hostfs.NewOverlayVFS(osvfs.FS(), map[string]string{
+				tspath.ResolvePath(root, "package.json"): `{"name":"my-app"}`,
+				entry:                                    `import util from "alias-util";`,
+			})
+			fsys := fixedCaseFS{FS: baseFS, cs: tc.cs}
+			p, err := program.NewFromRoots(program.RootOptions{
+				Host:            hostfs.CreateCompilerHost(root, fsys),
+				CompilerOptions: &core.CompilerOptions{NoLib: core.TSTrue},
+				RootFileNames:   []string{entry},
+				SingleThreaded:  true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx := program.BindContext(rule.RuleContext{SourceFile: p.GetSourceFile(entry)}, p)
+			compiled := compileModuleSettings(nil)
+			if got := compiled.IsExternalResolvedImport(ctx, "alias-util", "/app/src/util.ts"); got != tc.want {
+				t.Fatalf("IsExternalResolvedImport = %v, want %v", got, tc.want)
+			}
+			// Relative and internal-regex specifiers stay internal regardless of resolved path.
+			if compiled.IsExternalResolvedImport(ctx, "./util", "/other/util.ts") {
+				t.Fatal("relative specifier classified as external")
+			}
+			withInternal := compileModuleSettings(map[string]interface{}{"import/internal-regex": "^alias-"})
+			if withInternal.IsExternalResolvedImport(ctx, "alias-util", "/other/util.ts") {
+				t.Fatal("internal-regex specifier classified as external")
+			}
+		})
+	}
+}
+
+func TestRelativePathFromDirectory(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		fromDir string
+		target  string
+		cs      tspath.CaseSensitivity
+		wantRel string
+		wantOK  bool
+	}{
+		{
+			name:    "case-insensitive alias to sibling stays in same directory",
+			fromDir: "/Case-App/src",
+			target:  "/case-app/src/sibling.ts",
+			cs:      tspath.CaseInsensitive,
+			wantRel: "sibling.ts",
+			wantOK:  true,
+		},
+		{
+			name:    "case-insensitive alias to parent still reports parent traversal",
+			fromDir: "/Case-App/src",
+			target:  "/case-app/parent.ts",
+			cs:      tspath.CaseInsensitive,
+			wantRel: "../parent.ts",
+			wantOK:  true,
+		},
+		{
+			name:    "case-sensitive differing directory case traverses up",
+			fromDir: "/Case-App/src",
+			target:  "/case-app/src/sibling.ts",
+			cs:      tspath.CaseSensitive,
+			wantRel: "../../case-app/src/sibling.ts",
+			wantOK:  true,
+		},
+		{
+			name:    "Windows drive letter case differs only is same directory even when case-sensitive",
+			fromDir: "C:/App/src",
+			target:  "c:/App/src/sibling.ts",
+			cs:      tspath.CaseSensitive,
+			wantRel: "sibling.ts",
+			wantOK:  true,
+		},
+		{
+			name:    "Windows backslashes normalize to forward slashes",
+			fromDir: `C:\Case-App\src`,
+			target:  `c:\case-app\parent.ts`,
+			cs:      tspath.CaseInsensitive,
+			wantRel: "../parent.ts",
+			wantOK:  true,
+		},
+		{
+			name:    "Windows cross-drive paths have no relative path",
+			fromDir: "C:/App/src",
+			target:  "D:/App/src/sibling.ts",
+			cs:      tspath.CaseInsensitive,
+			wantRel: "",
+			wantOK:  false,
+		},
+		{
+			name:    "mixed absolute and relative paths return false without panicking",
+			fromDir: "/App/src",
+			target:  "sibling.ts",
+			cs:      tspath.CaseSensitive,
+			wantRel: "",
+			wantOK:  false,
+		},
+		{
+			name:    "empty path returns false",
+			fromDir: "",
+			target:  "/App/src/sibling.ts",
+			cs:      tspath.CaseSensitive,
+			wantRel: "",
+			wantOK:  false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			gotRel, gotOK := relativePathFromDirectory(tc.fromDir, tc.target, tc.cs)
+			if gotRel != tc.wantRel || gotOK != tc.wantOK {
+				t.Fatalf("relativePathFromDirectory(%q, %q, %v) = (%q, %v), want (%q, %v)", tc.fromDir, tc.target, tc.cs, gotRel, gotOK, tc.wantRel, tc.wantOK)
+			}
+		})
+	}
+}
+
+func TestPlatformRelativePath(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name         string
+		basePath     string
+		relativePath string
+		want         string
+	}{
+		{
+			name:         "Windows drive with forward slashes uses backslash separator",
+			basePath:     "C:/app/src",
+			relativePath: "../parent.js",
+			want:         `..\parent.js`,
+		},
+		{
+			name:         "Windows drive with backslashes uses backslash separator",
+			basePath:     `C:\app\src`,
+			relativePath: "../../shared/parent.js",
+			want:         `..\..\shared\parent.js`,
+		},
+		{
+			name:         "Windows UNC root uses backslash separator",
+			basePath:     "//server/share/src",
+			relativePath: "../parent.js",
+			want:         `..\parent.js`,
+		},
+		{
+			name:         "POSIX root keeps forward slashes",
+			basePath:     "/app/src",
+			relativePath: "../parent.js",
+			want:         "../parent.js",
+		},
+		{
+			name:         "relative base follows host separator",
+			basePath:     "app/src",
+			relativePath: "../parent.js",
+			want:         filepath.FromSlash("../parent.js"),
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := PlatformRelativePath(tc.basePath, tc.relativePath); got != tc.want {
+				t.Fatalf("PlatformRelativePath(%q, %q) = %q, want %q", tc.basePath, tc.relativePath, got, tc.want)
+			}
+		})
 	}
 }

@@ -80,5 +80,5 @@ func (index *ModuleIndex) defaultImportInfoOf(sourceProgram *program.Program, fi
 //
 //nolint:staticcheck // Match the explicit option consumed by eslint-plugin-import.
 func explicitESModuleInterop(sourceProgram *program.Program) bool {
-	return sourceProgram.Options() != nil && sourceProgram.Options().ESModuleInterop == core.TSTrue
+	return sourceProgram.IsValid() && sourceProgram.Options() != nil && sourceProgram.Options().ESModuleInterop == core.TSTrue
 }
