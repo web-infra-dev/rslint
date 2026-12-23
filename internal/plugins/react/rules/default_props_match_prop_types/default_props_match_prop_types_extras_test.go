@@ -11,6 +11,7 @@ import (
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
+	"github.com/web-infra-dev/rslint/internal/testutil"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
@@ -229,5 +230,59 @@ func TestDefaultPropsMatchPropTypesSourceOnlyAmbientReact(t *testing.T) {
 	})
 	if len(diagnostics) != 1 || diagnostics[0].Message.Id != "requiredHasDefault" {
 		t.Fatalf("diagnostics = %+v, want one requiredHasDefault", diagnostics)
+	}
+}
+
+func TestDefaultPropsMatchPropTypesDoesNotResolveObjectsAcrossScriptFiles(t *testing.T) {
+	root := fixtures.GetRootDir()
+	sharedFile := tspath.ResolvePath(root.Dir, "shared.ts")
+	appFile := tspath.ResolvePath(root.Dir, "App.tsx")
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{
+		sharedFile: `const SharedDefaults = { foreignProp: 1 };
+const SharedPropTypes = { foreignProp: PropTypes.string.isRequired };`,
+		appFile: `const LocalDefaults = { localProp: 1 };
+function ForeignDefaultsApp() { return <div />; }
+ForeignDefaultsApp.propTypes = { foreignProp: PropTypes.string.isRequired };
+ForeignDefaultsApp.defaultProps = SharedDefaults;
+function ForeignPropTypesApp() { return <div />; }
+ForeignPropTypesApp.propTypes = SharedPropTypes;
+ForeignPropTypesApp.defaultProps = { foreignProp: 1 };
+function LocalApp() { return <div />; }
+LocalApp.propTypes = { localProp: PropTypes.string.isRequired };
+LocalApp.defaultProps = LocalDefaults;`,
+	})
+	host := hostfs.CreateCompilerHost(root.Dir, fs)
+	program, err := hostfs.CreateProgram(true, fs, root.Dir, "tsconfig.json", host)
+	if err != nil {
+		t.Fatalf("create fixture program: %v", err)
+	}
+	if program.GetSourceFile(tspath.RootedFilePathFromAbsolute(sharedFile)) == nil ||
+		program.GetSourceFile(tspath.RootedFilePathFromAbsolute(appFile)) == nil {
+		t.Fatal("expected both shared.ts and App.tsx in program")
+	}
+
+	var diagnostics []rule.RuleDiagnostic
+	testutil.LintProgram(t, testutil.LintProgramOptions{
+		Program: lintprogram.NewFromCompiler(program),
+		Files:   []string{appFile},
+		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+			return []rule.ConfiguredRule{{
+				Name:     DefaultPropsMatchPropTypesRule.Name,
+				Severity: rule.SeverityError,
+				Run: func(ctx rule.RuleContext) rule.RuleListeners {
+					if ctx.TypeChecker == nil {
+						t.Fatal("expected typed linting with TypeChecker")
+					}
+					return DefaultPropsMatchPropTypesRule.Run(ctx, nil)
+				},
+			}}
+		},
+		OnDiagnostic: func(diagnostic rule.RuleDiagnostic) {
+			diagnostics = append(diagnostics, diagnostic)
+		},
+	})
+
+	if len(diagnostics) != 1 || diagnostics[0].Message.Id != "requiredHasDefault" || diagnostics[0].Message.Data["name"] != "localProp" {
+		t.Fatalf("diagnostics = %+v, want single localProp requiredHasDefault diagnostic", diagnostics)
 	}
 }

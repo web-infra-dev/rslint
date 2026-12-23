@@ -95,7 +95,7 @@ func projectLintDiagnostic(diagnostic rule.RuleDiagnostic) api.Diagnostic {
 // linter.ApplyRuleFixes via linter.NormalizeRuleFixes so preview and autofix
 // agree on tie-breaking and invalid/past-EOF edits.
 func projectLintFixes(text string, fixes []rule.RuleFix) []api.Fix {
-	normalized, ok := linter.NormalizeRuleFixes(len(text), fixes)
+	normalized, ok := linter.NormalizeRuleFixes(text, fixes)
 	if !ok {
 		return nil
 	}

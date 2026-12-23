@@ -179,6 +179,67 @@ func TestProjectLintFixesMergesMultiEditFixesAndSuggestions(t *testing.T) {
 		}
 	})
 
+	t.Run("mid-UTF-8-rune fixes and suggestions are dropped while rune-aligned edits project", func(t *testing.T) {
+		const text = "a😀中b" // 0:'a', 1..5:'😀', 5..8:'中', 8:'b'
+		midEmojiFix := []rule.RuleFix{{Text: "X", Range: core.NewTextRange(2, 5)}}
+		midCJKFix := []rule.RuleFix{{Text: "X", Range: core.NewTextRange(5, 6)}}
+		midMultiFix := []rule.RuleFix{
+			{Text: "A", Range: core.NewTextRange(0, 1)},
+			{Text: "B", Range: core.NewTextRange(1, 3)},
+		}
+		suggestions := []rule.RuleSuggestion{
+			{Message: rule.RuleMessage{Id: "bad", Description: "Bad"}, FixesArr: midEmojiFix},
+			{Message: rule.RuleMessage{Id: "good", Description: "Good"}, FixesArr: []rule.RuleFix{{Text: "Y", Range: core.NewTextRange(5, 8)}}},
+		}
+		projection := projectLintDiagnostics([]rule.RuleDiagnostic{
+			{
+				RuleName:    "test/mid-emoji",
+				Message:     rule.RuleMessage{Id: "msg", Description: "msg"},
+				FilePath:    "a.ts",
+				SourceFile:  diagnosticProjectionSource{text: text},
+				Range:       core.NewTextRange(1, 5),
+				Severity:    rule.SeverityError,
+				FixesPtr:    &midEmojiFix,
+				Suggestions: &suggestions,
+			},
+			{
+				RuleName:   "test/mid-cjk",
+				Message:    rule.RuleMessage{Id: "msg", Description: "msg"},
+				FilePath:   "a.ts",
+				SourceFile: diagnosticProjectionSource{text: text},
+				Range:      core.NewTextRange(5, 8),
+				Severity:   rule.SeverityWarning,
+				FixesPtr:   &midCJKFix,
+			},
+			{
+				RuleName:   "test/mid-multi",
+				Message:    rule.RuleMessage{Id: "msg", Description: "msg"},
+				FilePath:   "a.ts",
+				SourceFile: diagnosticProjectionSource{text: text},
+				Range:      core.NewTextRange(0, 5),
+				Severity:   rule.SeverityError,
+				FixesPtr:   &midMultiFix,
+			},
+		})
+		for i, diag := range projection.diagnostics {
+			if len(diag.Fixes) != 0 {
+				t.Fatalf("diagnostic %d expected mid-UTF-8 fix dropped, got %+v", i, diag.Fixes)
+			}
+		}
+		if projection.fixableErrorCount != 0 || projection.fixableWarningCount != 0 {
+			t.Fatalf("fixable counts = (%d, %d), want (0, 0)",
+				projection.fixableErrorCount, projection.fixableWarningCount)
+		}
+		wantSuggestions := []api.Suggestion{{
+			MessageId: "good",
+			Message:   "Good",
+			Fixes:     []api.Fix{{StartPos: 3, EndPos: 4, Text: "Y"}}, // UTF-16: 'a'(1) + '😀'(2) = 3, '中'(1) -> [3, 4)
+		}}
+		if !reflect.DeepEqual(projection.diagnostics[0].Suggestions, wantSuggestions) {
+			t.Fatalf("suggestions = %+v, want %+v", projection.diagnostics[0].Suggestions, wantSuggestions)
+		}
+	})
+
 	t.Run("invalid single or multi-edit fixes and suggestions are dropped", func(t *testing.T) {
 		overlapping := []rule.RuleFix{
 			{Text: "A", Range: core.NewTextRange(0, 4)},

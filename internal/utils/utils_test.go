@@ -1179,3 +1179,134 @@ func TestSliceEnclosingDelimitersInFile(t *testing.T) {
 		})
 	}
 }
+
+func TestTrimNodeTextRange(t *testing.T) {
+	t.Run("missing and omitted zero-width nodes stay non-inverted", func(t *testing.T) {
+		omittedSF := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/omitted.ts",
+			PathKey:  "/omitted.ts",
+		}, "const a = [ , 1];", core.ScriptKindTS)
+		omittedDecl := omittedSF.Statements.Nodes[0].AsVariableStatement().DeclarationList.AsVariableDeclarationList().Declarations.Nodes[0]
+		omitted := omittedDecl.AsVariableDeclaration().Initializer.AsArrayLiteralExpression().Elements.Nodes[0]
+		if omitted.Kind != ast.KindOmittedExpression {
+			t.Fatalf("kind = %s, want OmittedExpression", omitted.Kind)
+		}
+		if r := TrimNodeTextRange(omittedSF, omitted); r.Pos() != r.End() {
+			t.Fatalf("omitted TrimNodeTextRange() = %v, want zero-width range", r)
+		}
+		if text := TrimmedNodeText(omittedSF, omitted); text != "" {
+			t.Fatalf("omitted TrimmedNodeText() = %q, want empty", text)
+		}
+
+		missingSF := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/missing.ts",
+			PathKey:  "/missing.ts",
+		}, "const x =  ;", core.ScriptKindTS)
+		missingDecl := missingSF.Statements.Nodes[0].AsVariableStatement().DeclarationList.AsVariableDeclarationList().Declarations.Nodes[0]
+		missingInit := missingDecl.AsVariableDeclaration().Initializer
+		if !ast.NodeIsMissing(missingInit) {
+			t.Fatalf("expected missing initializer node, got %s %v", missingInit.Kind, missingInit.Loc)
+		}
+		if r := TrimNodeTextRange(missingSF, missingInit); r.Pos() != r.End() {
+			t.Fatalf("missing TrimNodeTextRange() = %v, want zero-width range", r)
+		}
+		if text := TrimmedNodeText(missingSF, missingInit); text != "" {
+			t.Fatalf("missing TrimmedNodeText() = %q, want empty", text)
+		}
+	})
+
+	t.Run("JSDoc comment, tag, lazy TS JSDoc, and conflict-marker JSDocText", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			opts       ast.SourceFileParseOptions
+			code       string
+			scriptKind core.ScriptKind
+		}{
+			{
+				name:       "JS eager JSDoc",
+				opts:       ast.SourceFileParseOptions{FileName: "/jsdoc.js", PathKey: "/jsdoc.js"},
+				code:       "/** @param {number} x */\nfunction f(x) {}",
+				scriptKind: core.ScriptKindJS,
+			},
+			{
+				name:       "TS lazy JSDoc",
+				opts:       ast.SourceFileParseOptions{FileName: "/jsdoc.ts", PathKey: "/jsdoc.ts"},
+				code:       "/** @param {number} x */\nfunction f(x: number) {}",
+				scriptKind: core.ScriptKindTS,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				sf := parser.ParseSourceFile(tc.opts, tc.code, tc.scriptKind)
+				jsdocNodes := sf.Statements.Nodes[0].JSDoc(sf)
+				if len(jsdocNodes) == 0 {
+					t.Fatal("expected JSDoc node")
+				}
+				if got := TrimmedNodeText(sf, jsdocNodes[0]); got != "/** @param {number} x */" {
+					t.Fatalf("JSDoc TrimmedNodeText() = %q, want %q", got, "/** @param {number} x */")
+				}
+				tags := jsdocNodes[0].AsJSDoc().Tags
+				if tags == nil || len(tags.Nodes) == 0 {
+					t.Fatal("expected JSDoc tag")
+				}
+				tagRange := TrimNodeTextRange(sf, tags.Nodes[0])
+				if tagRange.Pos() >= tagRange.End() {
+					t.Fatalf("tag TrimNodeTextRange() = %v, want non-empty non-inverted range", tagRange)
+				}
+			})
+		}
+
+		const conflictDoc = "/**\n * {@link a}\n=======\n */\nfunction f() {}"
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/jsdoc-conflict.js",
+			PathKey:  "/jsdoc-conflict.js",
+		}, conflictDoc, core.ScriptKindJS)
+		jsdocNodes := sf.Statements.Nodes[0].JSDoc(sf)
+		if len(jsdocNodes) == 0 {
+			t.Fatal("expected JSDoc node")
+		}
+		var jsdocText *ast.Node
+		var find func(*ast.Node) bool
+		find = func(n *ast.Node) bool {
+			if n.Kind == ast.KindJSDocText && strings.Contains(conflictDoc[n.Pos():n.End()], "=======") {
+				jsdocText = n
+				return true
+			}
+			return n.ForEachChild(find)
+		}
+		jsdocNodes[0].ForEachChild(find)
+		if jsdocText == nil {
+			t.Fatal("expected JSDocText node containing conflict marker")
+		}
+		r := TrimNodeTextRange(sf, jsdocText)
+		wantStart := strings.Index(conflictDoc, "=======")
+		if r != core.NewTextRange(wantStart, jsdocText.End()) {
+			t.Fatalf("JSDocText TrimNodeTextRange() = %v, want [%d, %d)", r, wantStart, jsdocText.End())
+		}
+		if got := TrimmedNodeText(sf, jsdocText); !strings.HasPrefix(got, "=======") {
+			t.Fatalf("JSDocText TrimmedNodeText() = %q, want prefix %q", got, "=======")
+		}
+	})
+
+	t.Run("JsxText starting with comment-like or merge-conflict tokens", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			code string
+			want string
+		}{
+			{name: "unterminated block comment", code: "const el = <div>/*</div>;", want: "/*"},
+			{name: "conflict marker =======", code: "const el = <div>\n=======\n</div>;", want: "=======\n"},
+			{name: "conflict marker ||||||| foo", code: "const el = <div>\n||||||| foo\n</div>;", want: "||||||| foo\n"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+					FileName: "/jsx.tsx",
+					PathKey:  "/jsx.tsx",
+				}, tc.code, core.ScriptKindTSX)
+				jsxText := findFirstNodeOfKind(t, sf, ast.KindJsxText)
+				if got := TrimmedNodeText(sf, jsxText); got != tc.want {
+					t.Fatalf("JsxText TrimmedNodeText() = %q, want %q", got, tc.want)
+				}
+			})
+		}
+	})
+}

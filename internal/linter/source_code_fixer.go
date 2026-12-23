@@ -4,7 +4,9 @@ import (
 	"cmp"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
+	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
@@ -13,21 +15,46 @@ type LintMessage interface {
 	Fixes() []rule.RuleFix
 }
 
+func isValidRuleFixRange(text string, r core.TextRange) bool {
+	pos, end := r.Pos(), r.End()
+	if pos < -1 || end < 0 || pos > end || end > len(text) {
+		return false
+	}
+	return !splitsUTF8Rune(text, pos) && !splitsUTF8Rune(text, end)
+}
+
+// splitsUTF8Rune reports whether byte offset lands strictly inside a valid
+// multi-byte UTF-8 sequence in text. Standalone non-UTF-8 continuation bytes
+// (e.g. Latin-1 bytes in 0x80..0xBF) decode as 1-byte U+FFFD and do not split
+// a multi-byte rune, so offsets pointing at them return false.
+func splitsUTF8Rune(text string, offset int) bool {
+	if offset <= 0 || offset >= len(text) || utf8.RuneStart(text[offset]) {
+		return false
+	}
+	start := max(0, offset-3)
+	for i := offset - 1; i >= start; i-- {
+		if utf8.RuneStart(text[i]) {
+			_, size := utf8.DecodeRuneInString(text[i:])
+			return i+size > offset
+		}
+	}
+	return false
+}
+
 // NormalizeRuleFixes validates and stably orders a single diagnostic or
-// suggestion's edits against a BOM-free source of length textLen.
+// suggestion's edits against the BOM-free source text.
 //
 // Edits are rejected (returning nil, false) when empty, below the BOM sentinel
 // (-1), negative-end (including core.UndefinedTextRange() = [-1, -1]),
-// inverted (pos > end), past EOF (pos > textLen or end > textLen), or
-// overlapping within the same edit list. Caller slices are never mutated.
-func NormalizeRuleFixes(textLen int, fixes []rule.RuleFix) ([]rule.RuleFix, bool) {
+// inverted (pos > end), past EOF (pos > len(text) or end > len(text)),
+// misaligned with UTF-8 rune boundaries, or overlapping within the same edit
+// list. Caller slices are never mutated.
+func NormalizeRuleFixes(text string, fixes []rule.RuleFix) ([]rule.RuleFix, bool) {
 	if len(fixes) == 0 {
 		return nil, false
 	}
 	if len(fixes) == 1 {
-		fix := fixes[0]
-		pos, end := fix.Range.Pos(), fix.Range.End()
-		if pos < -1 || end < 0 || pos > end || pos > textLen || end > textLen {
+		if !isValidRuleFixRange(text, fixes[0].Range) {
 			return nil, false
 		}
 		return fixes, true
@@ -43,14 +70,13 @@ func NormalizeRuleFixes(textLen int, fixes []rule.RuleFix) ([]rule.RuleFix, bool
 
 	lastEnd := -1
 	for i, fix := range sorted {
-		pos, end := fix.Range.Pos(), fix.Range.End()
-		if pos < -1 || end < 0 || pos > end || pos > textLen || end > textLen {
+		if !isValidRuleFixRange(text, fix.Range) {
 			return nil, false
 		}
-		if i > 0 && pos < lastEnd {
+		if i > 0 && fix.Range.Pos() < lastEnd {
 			return nil, false
 		}
-		lastEnd = end
+		lastEnd = fix.Range.End()
 	}
 	return sorted, true
 }
@@ -82,7 +108,7 @@ func ApplyRuleFixes[M LintMessage](code string, diagnostics []M) (string, []M, b
 	fixed := false
 
 	for _, diagnostic := range diagnostics {
-		if fixes, ok := NormalizeRuleFixes(len(text), diagnostic.Fixes()); ok {
+		if fixes, ok := NormalizeRuleFixes(text, diagnostic.Fixes()); ok {
 			withFixes = append(withFixes, normalizedDiagnostic{
 				diagnostic: diagnostic,
 				fixes:      fixes,

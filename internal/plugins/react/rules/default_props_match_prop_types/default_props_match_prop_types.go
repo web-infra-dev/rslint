@@ -76,7 +76,7 @@ func (a *analysis) initializer(node *ast.Node) *ast.Node {
 	}
 	for i := len(symbol.Declarations()) - 1; i >= 0; i-- {
 		decl := symbol.Declarations()[i]
-		if decl.Kind == ast.KindVariableDeclaration {
+		if decl.Kind == ast.KindVariableDeclaration && ast.GetSourceFileOfNode(decl) == a.ctx.SourceFile {
 			return decl.AsVariableDeclaration().Initializer
 		}
 	}

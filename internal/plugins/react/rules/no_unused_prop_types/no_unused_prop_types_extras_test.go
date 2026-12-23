@@ -6,8 +6,14 @@ package no_unused_prop_types
 import (
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/plugins/react/rules/fixtures"
+	lintprogram "github.com/web-infra-dev/rslint/internal/program"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
+	"github.com/web-infra-dev/rslint/internal/testutil"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestNoUnusedPropTypesExtras(t *testing.T) {
@@ -164,4 +170,52 @@ func TestNoUnusedPropTypesExtras(t *testing.T) {
 			{Code: `type DispatchProps = ReturnType<typeof mapDispatchToProps>; const Component = ({ runtimeOnly }: DispatchProps) => <div>{runtimeOnly}</div>; const mapDispatchToProps = () => ({ ...bindActionCreators<{ typedOnly: () => void }>({ runtimeOnly: fn }, dispatch) });`, Tsx: true, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unusedPropType", Message: "'typedOnly' PropType is defined but prop is never used"}}},
 		},
 	)
+}
+
+func TestNoUnusedPropTypesDoesNotResolveObjectsAcrossScriptFiles(t *testing.T) {
+	root := fixtures.GetRootDir()
+	sharedFile := tspath.ResolvePath(root.Dir, "shared.ts")
+	appFile := tspath.ResolvePath(root.Dir, "App.tsx")
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{
+		sharedFile: `const SharedPropTypes = { foreignUnused: PropTypes.string };`,
+		appFile: `const LocalPropTypes = { localUnused: PropTypes.string };
+function ForeignApp() { return <div />; }
+ForeignApp.propTypes = SharedPropTypes;
+function LocalApp() { return <div />; }
+LocalApp.propTypes = LocalPropTypes;`,
+	})
+	host := hostfs.CreateCompilerHost(root.Dir, fs)
+	program, err := hostfs.CreateProgram(true, fs, root.Dir, "tsconfig.json", host)
+	if err != nil {
+		t.Fatalf("create fixture program: %v", err)
+	}
+	if program.GetSourceFile(tspath.RootedFilePathFromAbsolute(sharedFile)) == nil ||
+		program.GetSourceFile(tspath.RootedFilePathFromAbsolute(appFile)) == nil {
+		t.Fatal("expected both shared.ts and App.tsx in program")
+	}
+
+	var diagnostics []rule.RuleDiagnostic
+	testutil.LintProgram(t, testutil.LintProgramOptions{
+		Program: lintprogram.NewFromCompiler(program),
+		Files:   []string{appFile},
+		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+			return []rule.ConfiguredRule{{
+				Name:     NoUnusedPropTypesRule.Name,
+				Severity: rule.SeverityError,
+				Run: func(ctx rule.RuleContext) rule.RuleListeners {
+					if ctx.TypeChecker == nil {
+						t.Fatal("expected typed linting with TypeChecker")
+					}
+					return NoUnusedPropTypesRule.Run(ctx, nil)
+				},
+			}}
+		},
+		OnDiagnostic: func(diagnostic rule.RuleDiagnostic) {
+			diagnostics = append(diagnostics, diagnostic)
+		},
+	})
+
+	if len(diagnostics) != 1 || diagnostics[0].Message.Id != "unusedPropType" || diagnostics[0].Message.Data["name"] != "localUnused" {
+		t.Fatalf("diagnostics = %+v, want single localUnused unusedPropType diagnostic", diagnostics)
+	}
 }

@@ -1,6 +1,9 @@
 package rule
 
 import (
+	"fmt"
+	"unicode/utf8"
+
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
@@ -215,6 +218,151 @@ func (ctx *RuleContext) requireReporter() {
 	if ctx.reporter.consumer.Report == nil {
 		panic("rule: uninitialized RuleContext reporter")
 	}
+	if ctx.SourceFile == nil {
+		panic("rule: reporter requires a source file")
+	}
+}
+
+const maxDirectParentDepth = 16
+
+// nodeBelongsToSourceFile checks whether node's parent chain terminates at
+// ctx.SourceFile. Shallow chains (<= maxDirectParentDepth) walk parent
+// pointers directly with zero allocations and zero map lookups. Deeper chains
+// lazily memoize verified ancestors in ctx.fileCache (keyed to ctx.SourceFile)
+// so deeply nested expressions stay O(N) overall across repeated reports.
+func (ctx *RuleContext) nodeBelongsToSourceFile(node *ast.Node) (foreignOwner *ast.SourceFile, ok bool) {
+	cur := node
+	for range maxDirectParentDepth {
+		if cur.Kind == ast.KindSourceFile {
+			if cur.AsSourceFile() == ctx.SourceFile {
+				return nil, true
+			}
+			return cur.AsSourceFile(), false
+		}
+		cur = cur.Parent
+		if cur == nil {
+			return nil, false
+		}
+	}
+
+	cache := ctx.fileCache
+	if cache == nil {
+		owner := ast.GetSourceFileOfNode(cur)
+		if owner == ctx.SourceFile {
+			return nil, true
+		}
+		return owner, false
+	}
+
+	var verified map[*ast.Node]struct{}
+	if cache.verifiedOwnerFile == ctx.SourceFile {
+		verified = cache.verifiedNodes
+	}
+
+	// Walk upward from depth maxDirectParentDepth until we hit an
+	// already-verified ancestor or the SourceFile root.
+	start := cur
+	for cur != nil {
+		if _, known := verified[cur]; known {
+			break
+		}
+		if cur.Kind == ast.KindSourceFile {
+			if cur.AsSourceFile() != ctx.SourceFile {
+				return cur.AsSourceFile(), false
+			}
+			break
+		}
+		cur = cur.Parent
+	}
+	if cur == nil {
+		return nil, false
+	}
+	if start == cur {
+		return nil, true
+	}
+
+	// Populate the cache only after ownership by ctx.SourceFile is proven.
+	if cache.verifiedOwnerFile != ctx.SourceFile || cache.verifiedNodes == nil {
+		cache.verifiedOwnerFile = ctx.SourceFile
+		cache.verifiedNodes = make(map[*ast.Node]struct{})
+		verified = cache.verifiedNodes
+	}
+	for n := start; n != cur; n = n.Parent {
+		verified[n] = struct{}{}
+	}
+	return nil, true
+}
+
+// reportNodeRange validates that node belongs to ctx.SourceFile and returns
+// its trimmed text range. Assumes requireReporter has already run.
+func (ctx *RuleContext) reportNodeRange(node *ast.Node) core.TextRange {
+	if node == nil {
+		panic(fmt.Sprintf("rule %q: cannot report nil node", ctx.reporter.ruleName))
+	}
+	if foreignOwner, ok := ctx.nodeBelongsToSourceFile(node); !ok {
+		if foreignOwner == nil {
+			panic(fmt.Sprintf(
+				"rule %q: cannot report detached/synthetic node (kind=%s) not belonging to source file %q",
+				ctx.reporter.ruleName,
+				node.Kind,
+				ctx.SourceFile.FileName().AsString(),
+			))
+		}
+		panic(fmt.Sprintf(
+			"rule %q: cannot report node from foreign source file %q while linting %q",
+			ctx.reporter.ruleName,
+			foreignOwner.FileName().AsString(),
+			ctx.SourceFile.FileName().AsString(),
+		))
+	}
+	ctx.validateReportRange(node.Loc)
+	return trimNodeTextRange(ctx.SourceFile, node)
+}
+
+// validateReportRange verifies that textRange is a valid, in-bounds,
+// UTF-8-aligned byte span within ctx.SourceFile.Text(). Assumes
+// requireReporter has already run.
+func (ctx *RuleContext) validateReportRange(textRange core.TextRange) {
+	text := ctx.SourceFile.Text()
+	pos, end := textRange.Pos(), textRange.End()
+	if pos < 0 || end < pos || end > len(text) {
+		panic(fmt.Sprintf(
+			"rule %q: invalid diagnostic range [%d, %d) for source file %q (len=%d)",
+			ctx.reporter.ruleName,
+			pos,
+			end,
+			ctx.SourceFile.FileName().AsString(),
+			len(text),
+		))
+	}
+	if splitsUTF8Rune(text, pos) || splitsUTF8Rune(text, end) {
+		panic(fmt.Sprintf(
+			"rule %q: diagnostic range [%d, %d) splits a UTF-8 rune in source file %q (len=%d)",
+			ctx.reporter.ruleName,
+			pos,
+			end,
+			ctx.SourceFile.FileName().AsString(),
+			len(text),
+		))
+	}
+}
+
+// splitsUTF8Rune reports whether byte offset lands strictly inside a valid
+// multi-byte UTF-8 sequence in text. Standalone non-UTF-8 continuation bytes
+// (e.g. Latin-1 bytes in 0x80..0xBF) decode as 1-byte U+FFFD and do not split
+// a multi-byte rune, so offsets pointing at them return false.
+func splitsUTF8Rune(text string, offset int) bool {
+	if offset <= 0 || offset >= len(text) || utf8.RuneStart(text[offset]) {
+		return false
+	}
+	start := max(0, offset-3)
+	for i := offset - 1; i >= start; i-- {
+		if utf8.RuneStart(text[i]) {
+			_, size := utf8.DecodeRuneInString(text[i:])
+			return i+size > offset
+		}
+	}
+	return false
 }
 
 // shouldReportRange assumes requireReporter has already run.
@@ -265,6 +413,7 @@ func (ctx *RuleContext) emitRangeWithFixesAndSuggestions(
 // the public methods makes node reports fail consistently before touching a
 // nil SourceFile while paying only one reporter check per diagnostic.
 func (ctx *RuleContext) reportRange(textRange core.TextRange, msg RuleMessage, fixes *[]RuleFix, suggestions *[]RuleSuggestion) {
+	ctx.validateReportRange(textRange)
 	if !ctx.shouldReportRange(textRange) {
 		return
 	}
@@ -278,6 +427,7 @@ func (ctx *RuleContext) reportRange(textRange core.TextRange, msg RuleMessage, f
 }
 
 func (ctx *RuleContext) reportRangeWithDeferredFixes(textRange core.TextRange, msg RuleMessage, build func() []RuleFix) {
+	ctx.validateReportRange(textRange)
 	if !ctx.shouldReportRange(textRange) {
 		return
 	}
@@ -293,6 +443,7 @@ func (ctx *RuleContext) reportRangeWithDeferredFixes(textRange core.TextRange, m
 }
 
 func (ctx *RuleContext) reportRangeWithDeferredSuggestions(textRange core.TextRange, msg RuleMessage, build func() []RuleSuggestion) {
+	ctx.validateReportRange(textRange)
 	if !ctx.shouldReportRange(textRange) {
 		return
 	}
@@ -313,6 +464,7 @@ func (ctx *RuleContext) reportRangeWithDeferredFixesAndSuggestions(
 	buildFixes func() []RuleFix,
 	buildSuggestions func() []RuleSuggestion,
 ) {
+	ctx.validateReportRange(textRange)
 	if !ctx.shouldReportRange(textRange) {
 		return
 	}
@@ -398,17 +550,17 @@ func (ctx *RuleContext) ReportRangeWithDeferredFixesAndSuggestions(
 
 func (ctx *RuleContext) ReportNode(node *ast.Node, msg RuleMessage) {
 	ctx.requireReporter()
-	ctx.reportRange(trimNodeTextRange(ctx.SourceFile, node), msg, nil, nil)
+	ctx.reportRange(ctx.reportNodeRange(node), msg, nil, nil)
 }
 
 func (ctx *RuleContext) ReportNodeWithFixes(node *ast.Node, msg RuleMessage, fixes ...RuleFix) {
 	ctx.requireReporter()
-	ctx.reportRange(trimNodeTextRange(ctx.SourceFile, node), msg, &fixes, nil)
+	ctx.reportRange(ctx.reportNodeRange(node), msg, &fixes, nil)
 }
 
 func (ctx *RuleContext) ReportNodeWithSuggestions(node *ast.Node, msg RuleMessage, suggestions ...RuleSuggestion) {
 	ctx.requireReporter()
-	ctx.reportRange(trimNodeTextRange(ctx.SourceFile, node), msg, nil, &suggestions)
+	ctx.reportRange(ctx.reportNodeRange(node), msg, nil, &suggestions)
 }
 
 // ReportNodeWithDeferredFixes is the node-keyed twin of
@@ -418,7 +570,7 @@ func (ctx *RuleContext) ReportNodeWithDeferredFixes(node *ast.Node, msg RuleMess
 	if build == nil {
 		panic("rule: deferred fixes require a builder")
 	}
-	ctx.reportRangeWithDeferredFixes(trimNodeTextRange(ctx.SourceFile, node), msg, build)
+	ctx.reportRangeWithDeferredFixes(ctx.reportNodeRange(node), msg, build)
 }
 
 // ReportNodeWithDeferredSuggestions is the node-keyed twin of
@@ -428,7 +580,7 @@ func (ctx *RuleContext) ReportNodeWithDeferredSuggestions(node *ast.Node, msg Ru
 	if build == nil {
 		panic("rule: deferred suggestions require a builder")
 	}
-	ctx.reportRangeWithDeferredSuggestions(trimNodeTextRange(ctx.SourceFile, node), msg, build)
+	ctx.reportRangeWithDeferredSuggestions(ctx.reportNodeRange(node), msg, build)
 }
 
 // ReportNodeWithDeferredFixesAndSuggestions is the node-keyed twin of
@@ -447,7 +599,7 @@ func (ctx *RuleContext) ReportNodeWithDeferredFixesAndSuggestions(
 		panic("rule: deferred suggestions require a builder")
 	}
 	ctx.reportRangeWithDeferredFixesAndSuggestions(
-		trimNodeTextRange(ctx.SourceFile, node),
+		ctx.reportNodeRange(node),
 		msg,
 		buildFixes,
 		buildSuggestions,
@@ -459,7 +611,7 @@ func (ctx *RuleContext) ReportNodeWithDeferredFixesAndSuggestions(
 // suggestion to an autofix while keeping the suggestion available.
 func (ctx *RuleContext) ReportNodeWithFixesAndSuggestions(node *ast.Node, msg RuleMessage, fixes []RuleFix, suggestions []RuleSuggestion) {
 	ctx.requireReporter()
-	ctx.reportRange(trimNodeTextRange(ctx.SourceFile, node), msg, &fixes, &suggestions)
+	ctx.reportRange(ctx.reportNodeRange(node), msg, &fixes, &suggestions)
 }
 
 // ReportRangeWithFixesAndSuggestions is the range-keyed twin of
