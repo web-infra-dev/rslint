@@ -256,7 +256,10 @@ func isStringValue(ctx rule.RuleContext, node *ast.Node, evaluator *staticeval.S
 					return true
 				}
 			}
-			if method == "join" && classifyArrayReceiver(ctx, object, indexedCollectionTargets, knownNonIndexedCollectionNames) == arrayClassTarget {
+			if method == "join" && classifyArrayReceiverInner(ctx, object, indexedCollectionTargets, knownNonIndexedCollectionNames, &arrayReceiverWalkState{
+				useTypeInformation: true,
+				options:            ArrayReceiverOptions{ConstOnlyBindings: true},
+			}) == arrayClassTarget {
 				return true
 			}
 			if isStringBuiltinValue(ctx, object, "Date", state.visiting) {

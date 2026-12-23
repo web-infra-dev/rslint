@@ -9,9 +9,9 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
-type unnecessaryLengthReferenceIndexKey struct{}
-type unnecessaryLengthStaticEvaluatorKey struct{}
-type unnecessaryLengthGlobalObjectWritesKey struct{}
+type unnecessaryLengthReferenceIndexKey struct{ hasTypeChecker bool }
+type unnecessaryLengthStaticEvaluatorKey struct{ hasTypeChecker bool }
+type unnecessaryLengthGlobalObjectWritesKey struct{ hasTypeChecker bool }
 
 var unnecessaryLengthGlobalObjectNames = map[string]bool{
 	"global":     true,
@@ -26,11 +26,11 @@ func ReportUnnecessaryLengthArgument(ctx rule.RuleContext, call DotMethodCall, m
 	raw := call.Call.Arguments()[1]
 	argument := utils.ESTreeRuntimeExpression(raw)
 	object := utils.ESTreeRuntimeExpression(call.Object)
-	description := lengthOrInfinityDescription(ctx, argument, object)
+	description, isLength := lengthOrInfinityDescription(ctx, call, argument, object)
 	if description == "" {
 		return
 	}
-	if lengthMember(argument) != nil &&
+	if isLength &&
 		(!isRepeatableReference(ctx, object) || !isSideEffectFreeArgument(call.Call.Arguments()[0])) {
 		return
 	}
@@ -44,35 +44,38 @@ func ReportUnnecessaryLengthArgument(ctx rule.RuleContext, call DotMethodCall, m
 		return []rule.RuleFix{rule.RuleFixRemoveRange(core.NewTextRange(comma.Start, raw.End()))}
 	})
 }
-func lengthOrInfinityDescription(ctx rule.RuleContext, argument, object *ast.Node) string {
+func lengthOrInfinityDescription(ctx rule.RuleContext, call DotMethodCall, argument, object *ast.Node) (string, bool) {
+	allowLaterWrite := isRepeatableReference(ctx, object) &&
+		isSideEffectFreeArgument(call.Call.Arguments()[0]) &&
+		!isDeferredExecution(call.Call)
 	if ast.IsIdentifier(argument) && argument.Text() == "Infinity" &&
-		isPristineGlobalReference(ctx, argument, "Infinity") {
-		return "Infinity"
+		isPristineGlobalReference(ctx, argument, "Infinity", allowLaterWrite) {
+		return "Infinity", false
 	}
-	member := lengthMember(argument)
+	member := dotPropertyAccess(argument)
 	if member == nil {
-		return ""
+		return "", false
 	}
 	receiver := utils.ESTreeRuntimeExpression(member.Expression)
 	if member.Name().Text() == "POSITIVE_INFINITY" && !ast.IsOptionalChain(argument) &&
 		ast.IsIdentifier(receiver) && receiver.Text() == "Number" &&
-		isPristineGlobalReference(ctx, receiver, "Number") {
-		return "Number.POSITIVE_INFINITY"
+		isPristineGlobalReference(ctx, receiver, "Number", allowLaterWrite) {
+		return "Number.POSITIVE_INFINITY", false
 	}
 	if member.Name().Text() != "length" || !sameStaticReference(ctx, object, receiver) {
-		return ""
+		return "", false
 	}
 	name := "…"
 	if ast.IsIdentifier(object) {
 		name = object.Text()
 	}
 	if ast.IsOptionalChain(argument) {
-		return name + "?.length"
+		return name + "?.length", true
 	}
-	return name + ".length"
+	return name + ".length", true
 }
 
-func lengthMember(node *ast.Node) *ast.PropertyAccessExpression {
+func dotPropertyAccess(node *ast.Node) *ast.PropertyAccessExpression {
 	if node == nil || !ast.IsPropertyAccessExpression(node) {
 		return nil
 	}
@@ -83,32 +86,53 @@ func lengthMember(node *ast.Node) *ast.PropertyAccessExpression {
 	return member
 }
 
-func isPristineGlobalReference(ctx rule.RuleContext, node *ast.Node, name string) bool {
-	if node == nil || ctx.Refs == nil || !ctx.Globals.Access(name).IsDeclared() ||
+func isDeferredExecution(node *ast.Node) bool {
+	for child, parent := node, node.Parent; parent != nil; child, parent = parent, parent.Parent {
+		if ast.IsFunctionLike(parent) || ast.IsIterationStatement(parent, false) {
+			return true
+		}
+		if parent.Kind == ast.KindPropertyDeclaration && !ast.HasStaticModifier(parent) &&
+			child == parent.Initializer() {
+			return true
+		}
+	}
+	return false
+}
+
+func isInsideFunction(node *ast.Node) bool {
+	for parent := node.Parent; parent != nil; parent = parent.Parent {
+		if ast.IsFunctionLike(parent) {
+			return true
+		}
+	}
+	return false
+}
+
+func isPristineGlobalReference(ctx rule.RuleContext, node *ast.Node, name string, allowLaterWrite bool) bool {
+	if node == nil || node.Flags&ast.NodeFlagsInWithStatement != 0 ||
+		ctx.Refs == nil || !ctx.Globals.Access(name).IsDeclared() ||
 		!ctx.Refs.IsGlobalReference(node) {
 		return false
 	}
-	index := rule.CachedByFile(ctx, unnecessaryLengthReferenceIndexKey{}, func() *utils.ReferenceIndex {
+	index := rule.CachedByFile(ctx, unnecessaryLengthReferenceIndexKey{hasTypeChecker: ctx.TypeChecker != nil}, func() *utils.ReferenceIndex {
 		return utils.NewReferenceIndex(ctx.SourceFile, ctx.TypeChecker)
 	})
 	pristine := true
 	index.ForEachReferenceByName(name, nil, func(reference *ast.Node) bool {
-		if reference.Pos() >= node.Pos() {
-			return true
-		}
-		if ctx.Refs.IsGlobalReference(reference) && utils.IsWriteReference(reference) {
+		if ctx.Refs.IsGlobalReference(reference) && utils.IsWriteReference(reference) &&
+			(!allowLaterWrite || reference.Pos() < node.Pos() || isInsideFunction(reference)) {
 			pristine = false
 			return true
 		}
 		return false
 	})
-	return pristine && !hasEarlierGlobalObjectPropertyWrite(ctx, name, node.Pos())
+	return pristine && !hasGlobalObjectPropertyWrite(ctx, name, node.Pos(), allowLaterWrite)
 }
 
-func hasEarlierGlobalObjectPropertyWrite(ctx rule.RuleContext, name string, before int) bool {
-	firstWrites := rule.CachedByFile(ctx, unnecessaryLengthGlobalObjectWritesKey{}, func() map[string]int {
+func hasGlobalObjectPropertyWrite(ctx rule.RuleContext, name string, before int, allowLaterWrite bool) bool {
+	firstWrites := rule.CachedByFile(ctx, unnecessaryLengthGlobalObjectWritesKey{hasTypeChecker: ctx.TypeChecker != nil}, func() map[string]int {
 		writes := map[string]int{}
-		evaluator := rule.CachedByFile(ctx, unnecessaryLengthStaticEvaluatorKey{}, func() *staticeval.StaticStringEvaluator {
+		evaluator := rule.CachedByFile(ctx, unnecessaryLengthStaticEvaluatorKey{hasTypeChecker: ctx.TypeChecker != nil}, func() *staticeval.StaticStringEvaluator {
 			return staticeval.NewStaticStringEvaluatorWithReferenceResolver(
 				ctx.TypeChecker, ctx.SourceFile, ctx.Refs,
 			)
@@ -118,8 +142,12 @@ func hasEarlierGlobalObjectPropertyWrite(ctx rule.RuleContext, name string, befo
 			if ast.IsAccessExpression(node) && isGlobalObjectPropertyWrite(ctx, node) {
 				property, ok := evaluator.EvalAccessExpressionName(node)
 				if ok {
-					if previous, exists := writes[property]; !exists || node.Pos() < previous {
-						writes[property] = node.Pos()
+					pos := node.Pos()
+					if isInsideFunction(node) {
+						pos = -1
+					}
+					if previous, exists := writes[property]; !exists || pos < previous {
+						writes[property] = pos
 					}
 				}
 			}
@@ -132,7 +160,10 @@ func hasEarlierGlobalObjectPropertyWrite(ctx rule.RuleContext, name string, befo
 		return writes
 	})
 	position, ok := firstWrites[name]
-	return ok && position < before
+	if !ok {
+		return false
+	}
+	return !allowLaterWrite || position < before
 }
 
 func isGlobalObjectPropertyWrite(ctx rule.RuleContext, node *ast.Node) bool {
@@ -158,7 +189,7 @@ func sameStaticReference(ctx rule.RuleContext, left, right *ast.Node) bool {
 		return left == right
 	}
 	if ast.IsAccessExpression(left) && ast.IsAccessExpression(right) {
-		evaluator := rule.CachedByFile(ctx, unnecessaryLengthStaticEvaluatorKey{}, func() *staticeval.StaticStringEvaluator {
+		evaluator := rule.CachedByFile(ctx, unnecessaryLengthStaticEvaluatorKey{hasTypeChecker: ctx.TypeChecker != nil}, func() *staticeval.StaticStringEvaluator {
 			return staticeval.NewStaticStringEvaluatorWithReferenceResolver(
 				ctx.TypeChecker, ctx.SourceFile, ctx.Refs,
 			)
@@ -183,7 +214,9 @@ func isRepeatableReference(ctx rule.RuleContext, node *ast.Node) bool {
 		return false
 	}
 	switch node.Kind {
-	case ast.KindIdentifier, ast.KindThisKeyword:
+	case ast.KindIdentifier:
+		return node.Flags&ast.NodeFlagsInWithStatement == 0
+	case ast.KindThisKeyword:
 		return true
 	case ast.KindPropertyAccessExpression, ast.KindElementAccessExpression:
 		// Without type information we cannot distinguish a data property from a
@@ -204,18 +237,37 @@ func isSideEffectFreeArgument(node *ast.Node) bool {
 		return false
 	}
 	switch node.Kind {
-	case ast.KindIdentifier, ast.KindThisKeyword,
-		ast.KindStringLiteral, ast.KindNumericLiteral, ast.KindBigIntLiteral,
-		ast.KindNoSubstitutionTemplateLiteral, ast.KindRegularExpressionLiteral,
+	case ast.KindIdentifier:
+		return node.Flags&ast.NodeFlagsInWithStatement == 0
+	case ast.KindThisKeyword, ast.KindRegularExpressionLiteral:
+		return true
+	}
+	return isSideEffectFreePrimitive(node)
+}
+
+// isSideEffectFreePrimitive reports whether node evaluates without side effects
+// to a primitive value, so coercive unary operators (+, -, ~) cannot invoke
+// valueOf/toString on an object operand.
+func isSideEffectFreePrimitive(node *ast.Node) bool {
+	node = utils.SkipAssertionsAndParens(node)
+	if node == nil {
+		return false
+	}
+	switch node.Kind {
+	case ast.KindStringLiteral, ast.KindNumericLiteral, ast.KindBigIntLiteral,
+		ast.KindNoSubstitutionTemplateLiteral,
 		ast.KindNullKeyword, ast.KindTrueKeyword, ast.KindFalseKeyword:
 		return true
 	case ast.KindPrefixUnaryExpression:
 		prefix := node.AsPrefixUnaryExpression()
 		switch prefix.Operator {
-		case ast.KindPlusToken, ast.KindMinusToken, ast.KindExclamationToken,
-			ast.KindTildeToken, ast.KindTypeOfKeyword, ast.KindVoidKeyword:
+		case ast.KindExclamationToken:
 			return isSideEffectFreeArgument(prefix.Operand)
+		case ast.KindPlusToken, ast.KindMinusToken, ast.KindTildeToken:
+			return isSideEffectFreePrimitive(prefix.Operand)
 		}
+	case ast.KindTypeOfExpression, ast.KindVoidExpression:
+		return isSideEffectFreeArgument(node.Expression())
 	}
 	return false
 }

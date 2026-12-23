@@ -25,8 +25,11 @@ This rule has no options. It is enabled at `error` severity in `unicornPlugin.co
 ## Differences from upstream
 
 Locally shadowed, disabled, or previously reassigned `Infinity` and `Number`
-globals are not assumed to be built-ins. When type information proves that the
-receiver is not an array, string, or typed array, the call is also left alone.
+globals (including dynamic `with` bindings and mutations reachable from the
+receiver or start argument) are not assumed to be built-ins. When type
+information or local class/object/type syntax proves that the receiver is not an
+array, string, or typed array—or when type information resolves `.slice` to a
+user-defined override—the call is also left alone.
 For `.length` rewrites, the shared slice/splice safety helper also requires a
 repeatable receiver and a simple side-effect-free first argument; more complex
 first-argument expressions are conservatively left unchanged. These guards avoid

@@ -62,6 +62,10 @@ func TestNoUnnecessaryArrayFlatDepthExtras(t *testing.T) {
 			},
 			{Code: `(() => {}).flat(1)`, FileName: "file.js"},
 			{Code: `(class {}).flat(1)`, FileName: "file.js"},
+			{
+				Code:     `class View { [Symbol.asyncDispose]() {} flat(depth) { return depth; } } async function run() { await using view = new View(); return view.flat(1); }`,
+				FileName: "file.js",
+			},
 
 			// ---- Regression: safe source-only Object pass-through calls retain
 			// their statically known non-array result and remain skipped. ----
@@ -157,6 +161,14 @@ func TestNoUnnecessaryArrayFlatDepthExtras(t *testing.T) {
 				`1`,
 				`const Object = {freeze: value => value}; Object.freeze({}).flat()`,
 				"file.js",
+			),
+			// ---- Regression: disposable Array subclasses keep reporting. ----
+			depthInvalidAt(
+				`class Batch extends Array { [Symbol.dispose]() { this.length = 0; } } function flatten() { using items = new Batch([1, 2], [3]); return items.flat(1); }`,
+				`1`,
+				`class Batch extends Array { [Symbol.dispose]() { this.length = 0; } } function flatten() { using items = new Batch([1, 2], [3]); return items.flat(); }`,
+				"file.js",
+				1,
 			),
 			depthInvalid(
 				`Object["freeze"]({}).flat(1)`,

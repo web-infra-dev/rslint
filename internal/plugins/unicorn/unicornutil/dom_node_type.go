@@ -226,8 +226,8 @@ func (c *domNodeTypeClassifier) typeReference(name *ast.Node) TypeClass {
 		return c.annotation(declaration.AsTypeParameterDeclaration().Constraint)
 	case ast.KindInterfaceDeclaration:
 		return combineDOMTypes(ast.GetHeritageElements(declaration, ast.KindExtendsKeyword), func(base *ast.Node) TypeClass {
-			if reference := base.AsTypeReferenceNode(); reference != nil {
-				return c.typeReference(reference.TypeName)
+			if base != nil && base.Kind == ast.KindTypeReference {
+				return c.typeReference(base.AsTypeReferenceNode().TypeName)
 			}
 			return TypeUnknown
 		}, true)
