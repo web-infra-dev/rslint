@@ -145,6 +145,15 @@ func TestCatchErrorNameExtras(t *testing.T) {
 			// Intentional safety divergence: upstream chooses `error` here and emits
 			// a syntactically invalid fix because the parameter has no references.
 			invalid("try {} catch (bad) { const error = 1 }", "try {} catch (error_) { const error = 1 }", "bad", "error_"),
+			// Parameter referenced only in another parameter's default still collides
+			// with declarations in the function body.
+			invalid("promise.catch((bad, fallback = bad) => { const error = 1; return fallback; });", "promise.catch((error_, fallback = error_) => { const error = 1; return fallback; });", "bad", "error_"),
+			invalid("promise.catch((bad, fallback = bad) => { if (cond) { var error = 1; } return fallback; });", "promise.catch((error_, fallback = error_) => { if (cond) { var error = 1; } return fallback; });", "bad", "error_"),
+			invalid("promise.catch((bad, fallback = bad) => { type error = string; return fallback; });", "promise.catch((error_, fallback = error_) => { type error = string; return fallback; });", "bad", "error_"),
+			invalid("promise.catch(function (bad, fallback = bad) { const error = 1; return fallback; });", "promise.catch(function (error_, fallback = error_) { const error = 1; return fallback; });", "bad", "error_"),
+			invalid("promise.then(ok => ok, (bad, fallback = bad) => { const error = 1; return fallback; });", "promise.then(ok => ok, (error_, fallback = error_) => { const error = 1; return fallback; });", "bad", "error_"),
+			// Nested block declarations do not collide when the parameter is only referenced in a parameter default.
+			invalid("promise.catch((bad, fallback = bad) => { { const error = 1; } return fallback; });", "promise.catch((error, fallback = error) => { { const error = 1; } return fallback; });", "bad", "error"),
 		},
 	)
 }

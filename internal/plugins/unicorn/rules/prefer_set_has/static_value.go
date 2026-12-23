@@ -286,11 +286,11 @@ func setTypeAnnotationText(ctx rule.RuleContext, declaration *ast.VariableDeclar
 
 	// `T[]` → `Set<T>`
 	if typeAnnotation.Kind == ast.KindArrayType {
-		elementType := typeAnnotation.AsArrayTypeNode().ElementType
-		if hasCommentsOutsideNode(ctx, typeAnnotation, elementType) {
+		elementType := unwrapParenthesizedType(typeAnnotation.AsArrayTypeNode().ElementType)
+		if elementType == nil || hasCommentsOutsideNode(ctx, typeAnnotation, elementType) {
 			return "", false
 		}
-		return "Set<" + elementTypeText(ctx, elementType) + ">", true
+		return "Set<" + utils.TrimmedNodeText(ctx.SourceFile, elementType) + ">", true
 	}
 
 	// `readonly T[]` → `ReadonlySet<T>`
@@ -298,11 +298,11 @@ func setTypeAnnotationText(ctx rule.RuleContext, declaration *ast.VariableDeclar
 		operator := typeAnnotation.AsTypeOperatorNode()
 		if operator.Operator == ast.KindReadonlyKeyword &&
 			operator.Type != nil && operator.Type.Kind == ast.KindArrayType {
-			elementType := operator.Type.AsArrayTypeNode().ElementType
-			if hasCommentsOutsideNode(ctx, typeAnnotation, elementType) {
+			elementType := unwrapParenthesizedType(operator.Type.AsArrayTypeNode().ElementType)
+			if elementType == nil || hasCommentsOutsideNode(ctx, typeAnnotation, elementType) {
 				return "", false
 			}
-			return "ReadonlySet<" + elementTypeText(ctx, elementType) + ">", true
+			return "ReadonlySet<" + utils.TrimmedNodeText(ctx.SourceFile, elementType) + ">", true
 		}
 		return "", false
 	}
@@ -343,15 +343,15 @@ func setTypeAnnotationText(ctx rule.RuleContext, declaration *ast.VariableDeclar
 	return "", false
 }
 
-// elementTypeText returns the source text of an array element type. tsgo keeps
-// an explicit ParenthesizedType node (`(string | number)[]`) that ESTree
-// flattens, so unwrap it to match upstream's `sourceCode.getText(elementType)`,
-// which sees the inner type without the wrapping parentheses.
-func elementTypeText(ctx rule.RuleContext, elementType *ast.Node) string {
+// unwrapParenthesizedType strips tsgo's explicit ParenthesizedType wrappers
+// (`(string | number)[]`) that ESTree flattens. Unwrapping before the comment
+// check ensures comments between the parentheses and the inner type are
+// detected as outside the emitted text rather than silently dropped.
+func unwrapParenthesizedType(elementType *ast.Node) *ast.Node {
 	for elementType != nil && elementType.Kind == ast.KindParenthesizedType {
 		elementType = elementType.AsParenthesizedTypeNode().Type
 	}
-	return utils.TrimmedNodeText(ctx.SourceFile, elementType)
+	return elementType
 }
 
 // typeArgumentsRange returns the source range of a type-argument list including

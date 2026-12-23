@@ -194,7 +194,7 @@ func isNumber(node *ast.Node, staticEvaluator *staticeval.StaticStringEvaluator,
 
 func isNumberProperty(node *ast.Node) bool {
 	access := node.AsPropertyAccessExpression()
-	if access == nil || access.QuestionDotToken != nil || ast.IsOptionalChainRoot(node) {
+	if access == nil || access.QuestionDotToken != nil || ast.IsOptionalChain(node) {
 		return false
 	}
 	if access.Name().Text() == "length" {
@@ -222,7 +222,7 @@ func isNumberProperty(node *ast.Node) bool {
 
 func isNumberCall(node *ast.Node, staticEvaluator *staticeval.StaticStringEvaluator, ctx rule.RuleContext) bool {
 	call := node.AsCallExpression()
-	if call == nil || call.QuestionDotToken != nil || ast.IsOptionalChainRoot(node) {
+	if call == nil || call.QuestionDotToken != nil || ast.IsOptionalChain(node) {
 		return false
 	}
 	callee := skipParentheses(call.Expression)
@@ -233,7 +233,7 @@ func isNumberCall(node *ast.Node, staticEvaluator *staticeval.StaticStringEvalua
 		}
 		return false
 	}
-	if !ast.IsPropertyAccessExpression(callee) || ast.IsOptionalChainRoot(callee) {
+	if !ast.IsPropertyAccessExpression(callee) || ast.IsOptionalChain(callee) {
 		return false
 	}
 	access := callee.AsPropertyAccessExpression()
@@ -305,7 +305,16 @@ func hasTypeAnnotation(ctx rule.RuleContext, node *ast.Node, predicate func(*ast
 		return false
 	}
 	for _, declaration := range symbol.Declarations() {
-		if declaration != nil && predicate(declaration.Type()) {
+		if declaration == nil {
+			continue
+		}
+		if declaration.Kind != ast.KindVariableDeclaration && declaration.Kind != ast.KindParameter {
+			continue
+		}
+		if !ast.IsIdentifier(declaration.Name()) {
+			continue
+		}
+		if predicate(utils.ESTreeType(declaration)) {
 			return true
 		}
 	}
@@ -367,14 +376,14 @@ func isString(node *ast.Node, staticEvaluator *staticeval.StaticStringEvaluator,
 
 func isStringConstructorCall(node *ast.Node) bool {
 	call := node.AsCallExpression()
-	if call == nil || call.QuestionDotToken != nil || ast.IsOptionalChainRoot(node) {
+	if call == nil || call.QuestionDotToken != nil || ast.IsOptionalChain(node) {
 		return false
 	}
 	callee := skipParentheses(call.Expression)
 	if ast.IsIdentifier(callee) && callee.Text() == "String" {
 		return true
 	}
-	if !ast.IsPropertyAccessExpression(callee) || ast.IsOptionalChainRoot(callee) {
+	if !ast.IsPropertyAccessExpression(callee) || ast.IsOptionalChain(callee) {
 		return false
 	}
 	access := callee.AsPropertyAccessExpression()

@@ -449,6 +449,11 @@ func checkLetPlusIfProblem(ctx rule.RuleContext, node *ast.Node, isOnlySingleLin
 	if previousNode == nil || previousNode.Kind != ast.KindVariableStatement {
 		return nil, false
 	}
+	// In tsgo, `export let x = 1;` (and `declare let`) is a VariableStatement
+	// with modifiers rather than an ExportNamedDeclaration wrapper as in ESTree.
+	if utils.ESTreeModifierFlags(previousNode) != 0 {
+		return nil, false
+	}
 	declStmt := previousNode.AsVariableStatement()
 	if declStmt == nil {
 		return nil, false
@@ -734,6 +739,11 @@ func rangeContains(outer, inner core.TextRange) bool {
 func firstKeywordRange(ctx rule.RuleContext, stmt *ast.Node) core.TextRange {
 	if stmt == nil {
 		return core.TextRange{}
+	}
+	if stmt.Kind == ast.KindVariableStatement {
+		if vs := stmt.AsVariableStatement(); vs != nil && vs.DeclarationList != nil {
+			stmt = vs.DeclarationList
+		}
 	}
 	declRange := utils.TrimNodeTextRange(ctx.SourceFile, stmt)
 	if declRange.End() <= declRange.Pos() {

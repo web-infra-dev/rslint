@@ -158,12 +158,14 @@ func referenceFromNode(node *ast.Node, name string) globalReference {
 	property := name
 	description := name
 	reportNode := node
-	if name == "Infinity" && isNegative(node) {
-		property = "NEGATIVE_INFINITY"
-		description = "-Infinity"
-		reportNode = node.Parent
-	} else if name == "Infinity" {
-		property = "POSITIVE_INFINITY"
+	if name == "Infinity" {
+		if unary := negativeUnaryParent(node); unary != nil {
+			property = "NEGATIVE_INFINITY"
+			description = "-Infinity"
+			reportNode = unary
+		} else {
+			property = "POSITIVE_INFINITY"
+		}
 	}
 	return globalReference{
 		node:        reportNode,
@@ -196,30 +198,36 @@ func globalMemberReference(ctx *rule.RuleContext, node *ast.Node, opts preferNum
 	return referenceFromNode(node, propertyName), true
 }
 
-func isNegative(node *ast.Node) bool {
+func negativeUnaryParent(node *ast.Node) *ast.Node {
 	// ESTree wraps optional chains in ChainExpression, so upstream treats
 	// `-globalThis?.Infinity` as replacing the positive member only.
 	if ast.IsOptionalChain(node) {
-		return false
+		return nil
 	}
-	parent := node.Parent
+	outer := utils.OutermostParenthesizedExpression(node)
+	parent := outer.Parent
 	if parent == nil || parent.Kind != ast.KindPrefixUnaryExpression {
-		return false
+		return nil
 	}
 	prefix := parent.AsPrefixUnaryExpression()
-	return prefix != nil && prefix.Operator == ast.KindMinusToken && prefix.Operand == node
+	if prefix != nil && prefix.Operator == ast.KindMinusToken && prefix.Operand == outer {
+		return parent
+	}
+	return nil
 }
 
 func isLeftHandSide(node *ast.Node) bool {
 	if utils.IsWriteReference(node) {
 		return true
 	}
-	parent := node.Parent
-	// `delete globalThis.NaN` is filtered as a non-read. Optional chains are
-	// not: upstream sees `delete globalThis?.NaN` through ChainExpression.
+	outer := utils.OutermostParenthesizedExpression(node)
+	parent := outer.Parent
+	// `delete globalThis.NaN` (and `delete (globalThis.NaN)`) is filtered as a
+	// non-read. Optional chains are not: upstream sees `delete globalThis?.NaN`
+	// through ChainExpression.
 	return parent != nil &&
 		parent.Kind == ast.KindDeleteExpression &&
-		parent.Expression() == node &&
+		parent.Expression() == outer &&
 		node.Kind != ast.KindPrefixUnaryExpression &&
 		!ast.IsOptionalChain(node)
 }

@@ -28,6 +28,10 @@ func TestPreferNumberPropertiesExtras(t *testing.T) {
 			{Code: `globalThis.NaN = value;`},
 			{Code: `globalThis["parseFloat"] ??= value;`},
 			{Code: `delete globalThis.NaN;`},
+			{Code: `delete (globalThis.NaN);`},
+			{Code: `delete ((globalThis.NaN));`},
+			{Code: `delete (globalThis["NaN"]);`},
+			{Code: `delete (NaN);`},
 			{Code: `delete (globalThis).NaN;`},
 			{Code: `delete (globalThis as any).NaN;`},
 			{Code: `({foo: globalThis.NaN} = {});`},
@@ -150,6 +154,12 @@ func TestPreferNumberPropertiesExtras(t *testing.T) {
 
 			// Locks in upstream checkProperty() arm 4: negative Infinity reports on the unary expression.
 			fixedWithOptions(`-globalThis.Infinity`, `Number.NEGATIVE_INFINITY`, "-Infinity", "NEGATIVE_INFINITY", map[string]interface{}{"checkInfinity": true}, 1, 1, 1, 21),
+			fixedWithOptions(`const x = -(Infinity);`, `const x = Number.NEGATIVE_INFINITY;`, "-Infinity", "NEGATIVE_INFINITY", map[string]interface{}{"checkInfinity": true}, 1, 11, 1, 22),
+			fixedWithOptions(`const x = -((Infinity));`, `const x = Number.NEGATIVE_INFINITY;`, "-Infinity", "NEGATIVE_INFINITY", map[string]interface{}{"checkInfinity": true}, 1, 11, 1, 24),
+			fixedWithOptions(`const y = -(globalThis.Infinity);`, `const y = Number.NEGATIVE_INFINITY;`, "-Infinity", "NEGATIVE_INFINITY", map[string]interface{}{"checkInfinity": true}, 1, 11, 1, 33),
+			fixedWithOptions(`const y = -(globalThis["Infinity"]);`, `const y = Number.NEGATIVE_INFINITY;`, "-Infinity", "NEGATIVE_INFINITY", map[string]interface{}{"checkInfinity": true}, 1, 11, 1, 36),
+			fixedWithOptions(`delete -(Infinity);`, `delete Number.NEGATIVE_INFINITY;`, "-Infinity", "NEGATIVE_INFINITY", map[string]interface{}{"checkInfinity": true}, 1, 8, 1, 19),
+			fixedWithOptions(`const z = -(globalThis?.Infinity);`, `const z = -(Number.POSITIVE_INFINITY);`, "Infinity", "POSITIVE_INFINITY", map[string]interface{}{"checkInfinity": true}, 1, 13, 1, 33),
 			fixedWithOptions(`(-globalThis.Infinity).toString();`, `(Number.NEGATIVE_INFINITY).toString();`, "-Infinity", "NEGATIVE_INFINITY", map[string]interface{}{"checkInfinity": true}, 1, 2, 1, 22),
 			fixedWithOptions(`function f(){throw-Infinity}`, `function f(){throw Number.NEGATIVE_INFINITY}`, "-Infinity", "NEGATIVE_INFINITY", map[string]interface{}{"checkInfinity": true}, 1, 19, 1, 28),
 

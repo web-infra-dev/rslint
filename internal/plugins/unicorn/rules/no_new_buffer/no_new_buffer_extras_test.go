@@ -89,6 +89,23 @@ func TestNoNewBufferExtras(t *testing.T) {
 			fixedNewBufferCase(`function f(Number) { new Buffer(Number(value)) }`, `new Buffer(Number(value))`, "alloc", `function f(Number) { Buffer.alloc(Number(value)) }`),
 			fixedNewBufferCase(`new Buffer(1 || value)`, `new Buffer(1 || value)`, "alloc", `Buffer.alloc(1 || value)`),
 			suggestedNewBufferCase(`let value = 1; new Buffer(value++)`, `new Buffer(value++)`),
+			// Function return types and merged type aliases do not annotate a variable value.
+			withFileName(suggestedNewBufferCase(`function size(): number { return 10; } new Buffer(size);`, `new Buffer(size)`), "file.ts"),
+			withFileName(suggestedNewBufferCase(`const f = function size(): number { new Buffer(size); return 10; };`, `new Buffer(size)`), "file.ts"),
+			withFileName(suggestedNewBufferCase(`type payload = number; const payload = getStringInput(); new Buffer(payload);`, `new Buffer(payload)`), "file.ts"),
+			withFileName(suggestedNewBufferCase(`function text(): string { return "x"; } new Buffer(text.indexOf("a"));`, `new Buffer(text.indexOf("a"))`), "file.ts"),
+			withFileName(suggestedNewBufferCase(`type text = string; const text = getUnknown(); new Buffer(text.indexOf("a"));`, `new Buffer(text.indexOf("a"))`), "file.ts"),
+			withFileName(fixedNewBufferCase(`type payload = number; const payload: number = getSize(); new Buffer(payload);`, `new Buffer(payload)`, "alloc", `type payload = number; const payload: number = getSize(); Buffer.alloc(payload);`), "file.ts"),
+			// Continued optional-chain links can evaluate to undefined and must not autofix to Buffer.alloc().
+			suggestedNewBufferCase(`new Buffer(foo?.bar.length)`, `new Buffer(foo?.bar.length)`),
+			suggestedNewBufferCase(`new Buffer(foo?.[0].length)`, `new Buffer(foo?.[0].length)`),
+			suggestedNewBufferCase(`new Buffer(foo?.().length)`, `new Buffer(foo?.().length)`),
+			withFileName(suggestedNewBufferCase(`new Buffer(foo?.bar!.length)`, `new Buffer(foo?.bar!.length)`), "file.ts"),
+			suggestedNewBufferCase(`new Buffer(foo?.bar.indexOf("a"))`, `new Buffer(foo?.bar.indexOf("a"))`),
+			suggestedNewBufferCase(`new Buffer(Math?.min(a, b))`, `new Buffer(Math?.min(a, b))`),
+			suggestedNewBufferCase(`new Buffer(String?.fromCharCode(65).indexOf("A"))`, `new Buffer(String?.fromCharCode(65).indexOf("A"))`),
+			// Parentheses terminate the optional chain, so `.length` is a non-optional property access.
+			fixedNewBufferCase(`new Buffer((foo?.bar).length)`, `new Buffer((foo?.bar).length)`, "alloc", `Buffer.alloc((foo?.bar).length)`),
 		},
 	)
 }

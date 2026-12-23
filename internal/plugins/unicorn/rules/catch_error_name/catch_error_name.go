@@ -330,9 +330,11 @@ func availableName(ctx rule.RuleContext, identifier *ast.Node, references []*ast
 		if available && bodyHasExternalReference(ctx, scope, originalSymbol, candidate) {
 			available = false
 		}
-		// NOTE: Unlike ESLint, avoid a known unsafe fix when an unused handler
-		// parameter would collide with a declaration in its body.
-		if available && len(references) == 0 && body != nil && body.Kind == ast.KindBlock {
+		// Check body-level declaration collisions unconditionally: for catch
+		// clauses this prevents SyntaxError redeclarations even when unused, and
+		// for promise callbacks the parameters and body share one function scope
+		// even when references only occur in other parameter initializers.
+		if available && body != nil && body.Kind == ast.KindBlock {
 			if isCatchParameter(identifier) {
 				available = !catchBodyHasUnsafeDeclaration(body, candidate)
 			} else {

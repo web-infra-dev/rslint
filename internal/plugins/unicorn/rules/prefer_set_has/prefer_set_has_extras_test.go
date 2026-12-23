@@ -298,6 +298,58 @@ func TestPreferSetHasExtras(t *testing.T) {
 				FileName: "array-type-trailing-comment.ts",
 				Errors:   []rule_tester.InvalidTestCaseError{errorAt("foo", 1, 7)},
 			},
+			// Comments between ParenthesizedType delimiters and the inner element
+			// type would be dropped by unwrapping `(...)[]`, so downgrade to a
+			// suggestion that leaves the type annotation untouched.
+			{
+				Code:     "const arr: (/* keep */ string | number)[] = ['a', 1];\nconst has = (x: string | number) => arr.includes(x);",
+				FileName: "paren-array-type-leading-comment.ts",
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "error",
+					Message:   "`arr` should be a `Set`, and use `arr.has()` to check existence or non-existence.",
+					Line:      1,
+					Column:    7,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+						MessageId: "suggestion",
+						Output:    "const arr: (/* keep */ string | number)[] = new Set(['a', 1]);\nconst has = (x: string | number) => arr.has(x);",
+					}},
+				}},
+			},
+			{
+				Code:     "const arr: (string | number /* keep */)[] = ['a', 1];\nconst has = (x: string | number) => arr.includes(x);",
+				FileName: "paren-array-type-trailing-comment.ts",
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "error",
+					Message:   "`arr` should be a `Set`, and use `arr.has()` to check existence or non-existence.",
+					Line:      1,
+					Column:    7,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+						MessageId: "suggestion",
+						Output:    "const arr: (string | number /* keep */)[] = new Set(['a', 1]);\nconst has = (x: string | number) => arr.has(x);",
+					}},
+				}},
+			},
+			{
+				Code:     "const arr: readonly (/* keep */ string | number)[] = ['a', 1];\nconst has = (x: string | number) => arr.includes(x);",
+				FileName: "readonly-paren-array-type-leading-comment.ts",
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "error",
+					Message:   "`arr` should be a `Set`, and use `arr.has()` to check existence or non-existence.",
+					Line:      1,
+					Column:    7,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+						MessageId: "suggestion",
+						Output:    "const arr: readonly (/* keep */ string | number)[] = new Set(['a', 1]);\nconst has = (x: string | number) => arr.has(x);",
+					}},
+				}},
+			},
+			// Comments inside the inner type itself are preserved verbatim in Set<...>.
+			{
+				Code:     "const arr: (string /* keep */ | number)[] = ['a', 1];\nconst has = (x: string | number) => arr.includes(x);",
+				Output:   []string{"const arr: Set<string /* keep */ | number> = new Set(['a', 1]);\nconst has = (x: string | number) => arr.has(x);"},
+				FileName: "paren-array-type-inner-comment.ts",
+				Errors:   []rule_tester.InvalidTestCaseError{errorAt("arr", 1, 7)},
+			},
 
 			// ---- Static folding: string concatenation ----
 			// `evaluateStaticBinary` folds `+` when either side is a string, so

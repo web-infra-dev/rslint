@@ -50,6 +50,29 @@ if (test) {
 	x = b;
 }`,
 			},
+			// Exported `let` is an ExportNamedDeclaration in ESTree, not a plain
+			// VariableDeclaration, so it must neither report nor rewrite `export`.
+			{
+				Code: `export let x = 1;
+if (test) {
+	x = 2;
+}`,
+			},
+			{
+				Code: `export let x = 1;
+if (test) {
+	x = 2;
+}`,
+				Options: []interface{}{"only-single-line"},
+			},
+			{
+				Code: `namespace N {
+	export let x = 1;
+	if (test) {
+		x = 2;
+	}
+}`,
+			},
 
 			// ---- Dimension 4: empty consequent / alternate (no body) ----
 			// Upstream's invalid cases include `if (a) {b}` etc. These
