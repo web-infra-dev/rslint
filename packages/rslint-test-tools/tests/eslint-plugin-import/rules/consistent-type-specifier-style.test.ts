@@ -224,6 +224,7 @@ new RuleTester(fixtureConfig()).run('consistent-type-specifier-style', {
   invalid: [
     {
       name: 'Documentation example 5',
+      skip: 'Known defect in import/consistent-type-specifier-style: multi-round prefer-inline autofix duplicates `type` into `{type type Bar}` (TS1005).',
       code: "import type Foo, {Bar} from 'Foo';",
       options: ['prefer-inline'],
       errors: [

@@ -24,8 +24,8 @@ function check(...args: Parameters<typeof checkSuggestions>) {
 
 describe('checkSuggestions', () => {
   test('accepts no suggestions when none are expected', () => {
-    expect(check(code, { message }, undefined)).not.toThrow();
-    expect(check(code, { message }, [])).not.toThrow();
+    expect(checkSuggestions(code, { message }, undefined)).toEqual([]);
+    expect(checkSuggestions(code, { message }, [])).toEqual([]);
   });
 
   test('rejects unexpected suggestions', () => {
@@ -36,10 +36,18 @@ describe('checkSuggestions', () => {
     expect(check(code, diagnostic, [])).toThrow('should have no suggestions');
   });
 
-  test('accepts matching suggestions', () => {
+  test('accepts matching suggestions and returns reparse targets', () => {
     expect(
-      check(code, { message, suggestions: [suggestion] }, [expected]),
-    ).not.toThrow();
+      checkSuggestions(code, { message, suggestions: [suggestion] }, [
+        expected,
+      ]),
+    ).toEqual([
+      {
+        output: 'const a = 1;',
+        label:
+          'Output of suggestion 0 on error with message: "Unexpected let."',
+      },
+    ]);
   });
 
   test('rejects a missing suggestion', () => {

@@ -1,6 +1,6 @@
 import path from 'node:path';
 import { describe, expect, test } from 'rstack/test';
-import { buildLintRequest } from '../src/request.ts';
+import { buildLintRequest, buildParseCheckRequest } from '../src/request.ts';
 
 const root = path.resolve('/fixture');
 const config = {
@@ -103,5 +103,33 @@ describe('buildLintRequest', () => {
     expect(request.config?.[0]).toMatchObject({
       languageOptions: { parserOptions: { projectService: false } },
     });
+  });
+});
+
+describe('buildParseCheckRequest', () => {
+  test('builds a zero-rule request preserving root, filename and languageOptions', () => {
+    const { request, filename } = buildLintRequest(config, 'node/x', root, {
+      code: 'var a = 1;',
+      filename: 'src/a.ts',
+      settings: { node: { version: '20' } },
+    });
+    const parseRequest = buildParseCheckRequest(
+      { ...request, fix: true },
+      filename,
+      'const a = 1;',
+    );
+    expect(parseRequest).toEqual({
+      configDirectory: root,
+      workingDirectory: root,
+      config: [
+        {
+          plugins: [],
+          languageOptions: request.config?.[0].languageOptions,
+          rules: {},
+        },
+      ],
+      fileContents: { [filename]: 'const a = 1;' },
+    });
+    expect(parseRequest).not.toHaveProperty('fix');
   });
 });

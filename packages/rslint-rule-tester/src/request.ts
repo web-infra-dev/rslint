@@ -45,3 +45,29 @@ export function buildLintRequest(
   };
   return { request, filename };
 }
+
+/**
+ * Builds a zero-rule lint request that re-parses `code` with the same
+ * filename, fixture root, and language options to surface tsgo syntax errors.
+ */
+export function buildParseCheckRequest(
+  request: LintOptions,
+  filename: string,
+  code: string,
+): LintOptions {
+  const entry = request.config?.[0];
+  return {
+    configDirectory: request.configDirectory,
+    workingDirectory: request.workingDirectory,
+    config: [
+      {
+        plugins: [],
+        ...(entry?.languageOptions !== undefined
+          ? { languageOptions: entry.languageOptions }
+          : {}),
+        rules: {},
+      },
+    ],
+    fileContents: { [filename]: code },
+  };
+}
