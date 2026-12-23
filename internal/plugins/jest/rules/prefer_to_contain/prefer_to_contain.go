@@ -1,8 +1,6 @@
 package prefer_to_contain
 
 import (
-	"strings"
-
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	jestUtils "github.com/web-infra-dev/rslint/internal/plugins/jest/utils"
@@ -13,22 +11,97 @@ import (
 )
 
 func buildFixes(ctx rule.RuleContext, matched shared.Match) []rule.RuleFix {
-	chain := make([]string, 0, len(matched.Expect.Modifiers)+1)
-	for _, modifier := range matched.Expect.Modifiers {
-		if modifier.Name != "not" {
-			chain = append(chain, modifier.Name)
-		}
+	matcherReceiver, matcherAccessor := testFramework.AccessorReceiverAndParent(&matched.Expect.MatcherEntry)
+	if matcherReceiver == nil || matcherAccessor == nil {
+		return nil
 	}
-	if matched.ShouldHaveNot {
-		chain = append(chain, "not")
-	}
-	chain = append(chain, "toContain")
 
-	return []rule.RuleFix{
+	var comments []*ast.CommentRange
+	if ctx.Comments != nil {
+		comments = ctx.Comments.All()
+	}
+
+	fixes := []rule.RuleFix{
 		rule.RuleFixReplace(ctx.SourceFile, matched.IncludesCall, utils.TrimmedNodeText(ctx.SourceFile, matched.Receiver)),
-		rule.RuleFixReplaceRange(core.NewTextRange(matched.Expect.HeadCall.End(), matched.Expect.MatcherCall.AsCallExpression().Expression.End()), "."+strings.Join(chain, ".")),
 		rule.RuleFixReplace(ctx.SourceFile, matched.MatcherValue, utils.TrimmedNodeText(ctx.SourceFile, matched.Item)),
 	}
+
+	addNot := matched.ShouldHaveNot && matched.NotEntry == nil
+	removedOptionalNot := false
+	if !matched.ShouldHaveNot && matched.NotEntry != nil {
+		if _, notAccessor := testFramework.AccessorReceiverAndParent(matched.NotEntry); notAccessor != nil {
+			removedOptionalNot = testFramework.AccessorQuestionDotToken(notAccessor) != nil
+		}
+		removeFixes, ok := jestUtils.RemoveMemberAccessorFixes(ctx, matched.NotEntry)
+		if !ok {
+			return nil
+		}
+		fixes = append(fixes, removeFixes...)
+	}
+
+	switch matcherAccessor.Kind {
+	case ast.KindPropertyAccessExpression:
+		matcherRange, matcherText, ok := testFramework.AccessorReplacement(
+			ctx.SourceFile,
+			matched.Expect.MatcherEntry.Node,
+			"toContain",
+		)
+		if !ok {
+			return nil
+		}
+		fixes = append(fixes, rule.RuleFixReplaceRange(matcherRange, matcherText))
+		if addNot {
+			span, text, ok := testFramework.InsertMemberBeforeAccessor(&matched.Expect.MatcherEntry, "not")
+			if !ok {
+				return nil
+			}
+			fixes = append(fixes, rule.RuleFixReplaceRange(span, text))
+		}
+	case ast.KindElementAccessExpression:
+		matcherQuestionDot := testFramework.AccessorQuestionDotToken(matcherAccessor)
+		start := matcherReceiver.End()
+		if matcherQuestionDot != nil {
+			start = matcherQuestionDot.End()
+		}
+		openBracket, ok := utils.TokenAtOrAfter(ctx.SourceFile, start)
+		if !ok || openBracket.Kind != ast.KindOpenBracketToken || openBracket.Start >= matcherAccessor.End() {
+			return nil
+		}
+		if utils.HasCommentInSpan(comments, openBracket.Start, matcherAccessor.End()) {
+			matcherRange, matcherText, ok := testFramework.AccessorReplacement(
+				ctx.SourceFile,
+				matched.Expect.MatcherEntry.Node,
+				"toContain",
+			)
+			if !ok {
+				return nil
+			}
+			fixes = append(fixes, rule.RuleFixReplaceRange(matcherRange, matcherText))
+			if addNot {
+				span, text, ok := testFramework.InsertMemberBeforeAccessor(&matched.Expect.MatcherEntry, "not")
+				if !ok {
+					return nil
+				}
+				fixes = append(fixes, rule.RuleFixReplaceRange(span, text))
+			}
+		} else {
+			replacement := "toContain"
+			if addNot {
+				replacement = "not." + replacement
+			}
+			if matcherQuestionDot == nil && !removedOptionalNot {
+				replacement = "." + replacement
+			}
+			fixes = append(fixes, rule.RuleFixReplaceRange(
+				core.NewTextRange(openBracket.Start, matcherAccessor.End()),
+				replacement,
+			))
+		}
+	default:
+		return nil
+	}
+
+	return fixes
 }
 
 var PreferToContainRule = shared.NewRule(shared.Config{
@@ -45,8 +118,8 @@ var PreferToContainRule = shared.NewRule(shared.Config{
 			if matcherCall == nil {
 				return nil
 			}
-			headCall := parsed.Head.Local.Node.Parent
-			if headCall == nil || headCall.Kind != ast.KindCallExpression {
+			headCall := testFramework.DirectMemberCall(&testFramework.MemberEntry{Node: parsed.Head.Local.Node})
+			if headCall == nil {
 				return nil
 			}
 			return &shared.ExpectCall{

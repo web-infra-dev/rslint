@@ -25,6 +25,8 @@ func TestPreferToHaveLengthRule(t *testing.T) {
 			{Code: "expect(user.getUserName(5)).resolves.toEqual('Paul')"},
 			{Code: "expect(user.getUserName(5)).rejects.toEqual('Paul')"},
 			{Code: "expect(a);"},
+			{Code: "expect(files.length).resolves.toBe(1, 2).then(cb);"},
+			{Code: "expect(files.length).toBe(1, 2).then(cb);"},
 		},
 		[]rule_tester.InvalidTestCase{
 			{
@@ -124,6 +126,113 @@ func TestPreferToHaveLengthRule(t *testing.T) {
 				},
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "useToHaveLength", Column: 26, Line: 1},
+				},
+			},
+			// Regression: chained calls after the matcher must not be mistaken
+			// for the matcher call itself.
+			{
+				Code: `expect(files.length).resolves.toBe(1).then(cb);`,
+				Output: []string{
+					`expect(files).resolves.toHaveLength(1).then(cb);`,
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "useToHaveLength", Column: 31, Line: 1},
+				},
+			},
+			{
+				Code: `expect(files.length).toBe(1).then(cb);`,
+				Output: []string{
+					`expect(files).toHaveLength(1).then(cb);`,
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "useToHaveLength", Column: 22, Line: 1},
+				},
+			},
+			// Regression: autofix must preserve aliased expect names, global
+			// aliases, parentheses, and optional chaining.
+			{
+				Code: "import { expect as myExpect } from '@jest/globals';\nmyExpect(files.length).toBe(1);",
+				Output: []string{
+					"import { expect as myExpect } from '@jest/globals';\nmyExpect(files).toHaveLength(1);",
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "useToHaveLength", Column: 24, Line: 2},
+				},
+			},
+			{
+				Code: `check(files.length).toBe(1);`,
+				Settings: map[string]interface{}{
+					"jest": map[string]interface{}{
+						"globalAliases": map[string]interface{}{
+							"expect": []interface{}{"check"},
+						},
+					},
+				},
+				Output: []string{
+					`check(files).toHaveLength(1);`,
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "useToHaveLength", Column: 21, Line: 1},
+				},
+			},
+			{
+				Code: `(expect(files.length).toBe)(1);`,
+				Output: []string{
+					`(expect(files).toHaveLength)(1);`,
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "useToHaveLength", Column: 23, Line: 1},
+				},
+			},
+			{
+				Code: `(expect(files.length)).toBe(1);`,
+				Output: []string{
+					`(expect(files)).toHaveLength(1);`,
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "useToHaveLength", Column: 24, Line: 1},
+				},
+			},
+			{
+				Code: `(expect(files.length)["toBe"])(1);`,
+				Output: []string{
+					`(expect(files).toHaveLength)(1);`,
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "useToHaveLength", Column: 23, Line: 1},
+				},
+			},
+			{
+				Code: `(expect)(files.length).toBe(1);`,
+				Output: []string{
+					`(expect)(files).toHaveLength(1);`,
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "useToHaveLength", Column: 24, Line: 1},
+				},
+			},
+			{
+				Code: `expect(files.length)?.toBe(1);`,
+				Output: []string{
+					`expect(files)?.toHaveLength(1);`,
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "useToHaveLength", Column: 23, Line: 1},
+				},
+			},
+			{
+				Code: `expect(files.length)?.["toBe"](1);`,
+				Output: []string{
+					`expect(files)?.toHaveLength(1);`,
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "useToHaveLength", Column: 24, Line: 1},
+				},
+			},
+			{
+				Code: `expect(files.length)[toBe](1);`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "useToHaveLength", Column: 22, Line: 1},
 				},
 			},
 		},

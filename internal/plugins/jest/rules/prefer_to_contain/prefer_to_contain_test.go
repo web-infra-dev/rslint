@@ -307,6 +307,119 @@ pleaseExpect([{a:1}]).toContain({a:1});
 					{MessageId: "useToContain", Line: 1, Column: 23},
 				},
 			},
+			// Regression: parenthesized receivers, modifiers, or callees must not
+			// lose closing parentheses during autofix.
+			{
+				Code:   `(expect(a.includes(b))).toBe(true);`,
+				Output: []string{`(expect(a)).toContain(b);`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "useToContain", Line: 1, Column: 25},
+				},
+			},
+			{
+				Code:   `(expect(a.includes(b))).toBe(false);`,
+				Output: []string{`(expect(a)).not.toContain(b);`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "useToContain", Line: 1, Column: 25},
+				},
+			},
+			{
+				Code:   `(expect(a.includes(b)).toBe)(true);`,
+				Output: []string{`(expect(a).toContain)(b);`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "useToContain", Line: 1, Column: 24},
+				},
+			},
+			{
+				Code:   `(expect(a.includes(b)).toBe)(false);`,
+				Output: []string{`(expect(a).not.toContain)(b);`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "useToContain", Line: 1, Column: 24},
+				},
+			},
+			{
+				Code:   `(expect(a.includes(b)).not).toBe(false);`,
+				Output: []string{`(expect(a)).toContain(b);`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "useToContain", Line: 1, Column: 29},
+				},
+			},
+			{
+				Code:   `(expect(a.includes(b)).not.toBe)(false);`,
+				Output: []string{`(expect(a).toContain)(b);`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "useToContain", Line: 1, Column: 28},
+				},
+			},
+			{
+				Code:   `(expect(a.includes(b)))['toBe'](true);`,
+				Output: []string{`(expect(a)).toContain(b);`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "useToContain", Line: 1, Column: 25},
+				},
+			},
+			{
+				Code:   `(expect(a.includes(b))['toBe'])(false);`,
+				Output: []string{`(expect(a).not.toContain)(b);`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "useToContain", Line: 1, Column: 24},
+				},
+			},
+			{
+				Code:   `(expect)(a.includes(b)).toBe(true);`,
+				Output: []string{`(expect)(a).toContain(b);`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "useToContain", Line: 1, Column: 25},
+				},
+			},
+			{
+				Code:   `expect(a.includes(b))?.toBe(true);`,
+				Output: []string{`expect(a)?.toContain(b);`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "useToContain", Line: 1, Column: 24},
+				},
+			},
+			{
+				Code:   `expect(a.includes(b))?.not.toBe(false);`,
+				Output: []string{`expect(a)?.toContain(b);`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "useToContain", Line: 1, Column: 28},
+				},
+			},
+			{
+				Code:   `expect(a.includes(b))?.['toBe'](false);`,
+				Output: []string{`expect(a)?.not.toContain(b);`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "useToContain", Line: 1, Column: 25},
+				},
+			},
+			{
+				Code:   `expect(a.includes(b))?.not['toBe'](false);`,
+				Output: []string{`expect(a)?.toContain(b);`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "useToContain", Line: 1, Column: 28},
+				},
+			},
+			{
+				Code:   `expect(a.includes(b))?.not?.['toBe'](false);`,
+				Output: []string{`expect(a)?.toContain(b);`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "useToContain", Line: 1, Column: 30},
+				},
+			},
+			{
+				Code: `(expect(a.includes(b))?.not).toBe(false);`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "useToContain", Line: 1, Column: 30},
+				},
+			},
+			{
+				Code:   `expect(a.includes(b))['toEqual' /* keep */](false);`,
+				Output: []string{`expect(a).not['toContain' /* keep */](b);`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "useToContain", Line: 1, Column: 23},
+				},
+			},
 		},
 	)
 }

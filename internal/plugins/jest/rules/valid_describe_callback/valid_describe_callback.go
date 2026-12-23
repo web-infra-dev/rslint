@@ -65,23 +65,26 @@ var ValidDescribeCallbackRule = rule.Rule{
 					return
 				}
 
-				argumentLength := len(node.AsCallExpression().Arguments.Nodes)
+				args := node.Arguments()
 
-				switch argumentLength {
+				switch len(args) {
 				case 0:
 					ctx.ReportNode(node, buildErrorNameAndCallbackMessage())
 				case 1:
-					ctx.ReportNode(node.AsCallExpression().Arguments.Nodes[0], buildErrorNameAndCallbackMessage())
+					ctx.ReportNode(args[0], buildErrorNameAndCallbackMessage())
 				default:
-					switch node.AsCallExpression().Arguments.Nodes[1].Kind {
+					callback := ast.SkipParentheses(args[1])
+					if callback == nil {
+						return
+					}
+					switch callback.Kind {
 					case ast.KindArrowFunction:
 						{
-							arrowFuncExpression := node.AsCallExpression().Arguments.Nodes[1]
-							if ast.IsAsyncFunction(arrowFuncExpression) {
-								ctx.ReportNode(arrowFuncExpression, buildErrorNoAsyncDescribeCallbackMessage())
+							if ast.IsAsyncFunction(callback) {
+								ctx.ReportNode(callback, buildErrorNoAsyncDescribeCallbackMessage())
 							}
 
-							arrowFn := arrowFuncExpression.AsArrowFunction()
+							arrowFn := callback.AsArrowFunction()
 							if !slices.Contains(jestFnCall.Members, "each") && len(arrowFn.Parameters.Nodes) > 0 {
 								ctx.ReportNode(arrowFn.Parameters.Nodes[0], buildErrorUnexpectedDescribeArgumentMessage())
 							}
@@ -100,16 +103,16 @@ var ValidDescribeCallbackRule = rule.Rule{
 						}
 					case ast.KindFunctionExpression:
 						{
-							funcExpression := node.AsCallExpression().Arguments.Nodes[1]
-							if ast.IsAsyncFunction(funcExpression) {
-								ctx.ReportNode(funcExpression, buildErrorNoAsyncDescribeCallbackMessage())
+							if ast.IsAsyncFunction(callback) {
+								ctx.ReportNode(callback, buildErrorNoAsyncDescribeCallbackMessage())
 							}
 
-							if !slices.Contains(jestFnCall.Members, "each") && len(funcExpression.AsFunctionExpression().Parameters.Nodes) > 0 {
-								ctx.ReportNode(funcExpression.AsFunctionExpression().Parameters.Nodes[0], buildErrorUnexpectedDescribeArgumentMessage())
+							funcFn := callback.AsFunctionExpression()
+							if !slices.Contains(jestFnCall.Members, "each") && len(funcFn.Parameters.Nodes) > 0 {
+								ctx.ReportNode(funcFn.Parameters.Nodes[0], buildErrorUnexpectedDescribeArgumentMessage())
 							}
 
-							body := funcExpression.AsFunctionExpression().Body
+							body := funcFn.Body
 							if body != nil {
 								returnStatement := findFirstReturnStatement(body.AsBlock().Statements.Nodes)
 								if returnStatement != nil {
@@ -118,7 +121,7 @@ var ValidDescribeCallbackRule = rule.Rule{
 							}
 						}
 					default:
-						ctx.ReportNode(node.AsCallExpression().Arguments.Nodes[1], buildErrorSecondArgumentMustBeFunctionMessage())
+						ctx.ReportNode(callback, buildErrorSecondArgumentMustBeFunctionMessage())
 					}
 				}
 			},

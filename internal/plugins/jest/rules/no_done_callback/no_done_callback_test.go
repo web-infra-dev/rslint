@@ -492,6 +492,134 @@ func TestNoDoneCallbackRule(t *testing.T) {
 					},
 				},
 			},
+			{
+				Code: `test('foo', (done ) => { done(); });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "noDoneCallback",
+						Line:      1,
+						Column:    14,
+						Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+							{
+								MessageId: "suggestWrappingInPromise",
+								Output:    `test('foo', () => {return new Promise(done => { done(); })});`,
+							},
+						},
+					},
+				},
+			},
+			{
+				Code: "test('bar', (\n  done\n) => {\n  done();\n});",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "noDoneCallback",
+						Line:      2,
+						Column:    3,
+						Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+							{
+								MessageId: "suggestWrappingInPromise",
+								Output:    "test('bar', () => {return new Promise(done => {\n  done();\n})});",
+							},
+						},
+					},
+				},
+			},
+			{
+				Code: `test('baz', (done /* callback */) => { done(); });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "noDoneCallback",
+						Line:      1,
+						Column:    14,
+						Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+							{
+								MessageId: "suggestWrappingInPromise",
+								Output:    `test('baz', () => {return new Promise(done => { done(); })});`,
+							},
+						},
+					},
+				},
+			},
+			{
+				Code: "test('line-comment', (\n  done // callback\n) => {\n  done();\n});",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "noDoneCallback",
+						Line:      2,
+						Column:    3,
+						Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+							{
+								MessageId: "suggestWrappingInPromise",
+								Output:    "test('line-comment', () => {return new Promise(done => {\n  done();\n})});",
+							},
+						},
+					},
+				},
+			},
+			{
+				Code: `test('trailing-comma-space', ( done , ) => { done(); });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "noDoneCallback",
+						Line:      1,
+						Column:    32,
+						Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+							{
+								MessageId: "suggestWrappingInPromise",
+								Output:    `test('trailing-comma-space', () => {return new Promise(done => { done(); })});`,
+							},
+						},
+					},
+				},
+			},
+			{
+				Code: `test('fn-expr', function (done ) { done(); });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "noDoneCallback",
+						Line:      1,
+						Column:    27,
+						Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+							{
+								MessageId: "suggestWrappingInPromise",
+								Output:    `test('fn-expr', function () {return new Promise(done => { done(); })});`,
+							},
+						},
+					},
+				},
+			},
+			{
+				Code: "test.each``('spaced-each', ({ a, b }, done ) => { done(); });",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "noDoneCallback",
+						Line:      1,
+						Column:    39,
+						Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+							{
+								MessageId: "suggestWrappingInPromise",
+								Output:    "test.each``('spaced-each', () => {return new Promise(done => { done(); })});",
+							},
+						},
+					},
+				},
+			},
+			{
+				Code: `test('bare-comment', done /* callback */ => { done(); });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "noDoneCallback",
+						Line:      1,
+						Column:    22,
+						Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+							{
+								MessageId: "suggestWrappingInPromise",
+								Output:    `test('bare-comment', () /* callback */ => {return new Promise(done => { done(); })});`,
+							},
+						},
+					},
+				},
+			},
 		},
 	)
 }
