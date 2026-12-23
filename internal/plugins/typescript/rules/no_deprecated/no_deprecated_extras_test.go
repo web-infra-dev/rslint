@@ -930,6 +930,79 @@ void view;
 	}
 }
 
+func TestNoDeprecatedImportPhaseMetaProperty(t *testing.T) {
+	t.Parallel()
+
+	t.Run("phase and meta properties do not crash or false-positive", func(t *testing.T) {
+		t.Parallel()
+		const code = `
+/** @deprecated */
+const defer = 1;
+/** @deprecated */
+const source = 1;
+/** @deprecated */
+const meta = 1;
+/** @deprecated */
+const target = 1;
+
+void import.defer('./missing');
+void import.source('./missing');
+void import.meta.url;
+void new.target;
+export {};
+`
+		diagnostics := runNoDeprecatedDiagnosticsForFiles(t, map[string]string{
+			"phase.ts": code,
+		}, "phase.ts", nil)
+		if len(diagnostics) != 0 {
+			t.Fatalf("expected 0 diagnostics for meta-properties, got %d: %#v", len(diagnostics), diagnostics)
+		}
+	})
+
+	t.Run("deprecated arguments inside phase imports still report", func(t *testing.T) {
+		t.Parallel()
+		const code = `
+/** @deprecated */
+const x = './a';
+
+void import.defer(x);
+void import.source(x);
+export {};
+`
+		diagnostics := runNoDeprecatedDiagnosticsForFiles(t, map[string]string{
+			"phase_args.ts": code,
+		}, "phase_args.ts", nil)
+		if len(diagnostics) != 2 {
+			t.Fatalf("expected 2 diagnostics for deprecated arguments inside phase imports, got %d: %#v", len(diagnostics), diagnostics)
+		}
+		for i, d := range diagnostics {
+			if got := code[d.Range.Pos():d.Range.End()]; got != "x" {
+				t.Fatalf("diagnostic %d range = %q, want %q", i, got, "x")
+			}
+		}
+	})
+
+	t.Run("new.target inside deprecated function still reports", func(t *testing.T) {
+		t.Parallel()
+		const code = `
+/** @deprecated */
+function deprecatedCtor() {
+  void new.target;
+}
+export {};
+`
+		diagnostics := runNoDeprecatedDiagnosticsForFiles(t, map[string]string{
+			"new_target.ts": code,
+		}, "new_target.ts", nil)
+		if len(diagnostics) != 1 {
+			t.Fatalf("expected 1 diagnostic for new.target in deprecated function, got %d: %#v", len(diagnostics), diagnostics)
+		}
+		if got := code[diagnostics[0].Range.Pos():diagnostics[0].Range.End()]; got != "target" {
+			t.Fatalf("diagnostic range = %q, want %q", got, "target")
+		}
+	})
+}
+
 func BenchmarkNoDeprecatedCrossFileAndJsx(b *testing.B) {
 	var depBuilder strings.Builder
 	var mainBuilder strings.Builder

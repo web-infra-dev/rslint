@@ -1910,3 +1910,125 @@ declare const kind: 'a' | 'b'; <probe kind={kind as 'a'} a />;`,
 	})
 	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &NoUnnecessaryTypeAssertionRule, valid, nil)
 }
+
+func TestNoUnnecessaryTypeAssertionImportPhaseCalls(t *testing.T) {
+	rule_tester.RunRuleTester(
+		fixtures.GetRootDir(),
+		"tsconfig.json",
+		t,
+		&NoUnnecessaryTypeAssertionRule,
+		[]rule_tester.ValidTestCase{
+			{Code: `import('./a' as string);`},
+			{Code: `import.defer('./a' as string);`},
+			{Code: `import.source('./a' as string);`},
+			{Code: "import.defer(`./a` as string);"},
+			{Code: `import('./a' as unknown as string);`},
+			{Code: `import.defer('./a' as unknown as string);`},
+			{Code: `import.defer('./a' as any as string);`},
+			{Code: `declare const p: './a'; declare function wrap<T>(v: T): T; wrap(import.defer(p as string)); wrap(import.source(p as string));`},
+			{Code: `declare const extra: 'x'; import('./a', undefined, extra as string); import.defer('./a', undefined, extra as string); import.source('./a', undefined, extra as string);`},
+		},
+		[]rule_tester.InvalidTestCase{
+			{
+				Code:   `import(('./plugin' as string));`,
+				Output: []string{`import(('./plugin'));`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "contextuallyUnnecessary"}},
+			},
+			{
+				Code:   `import.defer(('./plugin' as string));`,
+				Output: []string{`import.defer(('./plugin'));`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "contextuallyUnnecessary"}},
+			},
+			{
+				Code:   `import.defer(('./plugin') as string);`,
+				Output: []string{`import.defer(('./plugin'));`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "contextuallyUnnecessary"}},
+			},
+			{
+				Code:   `import('./plugin' as const as string);`,
+				Output: []string{`import('./plugin' as const);`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "contextuallyUnnecessary"}},
+			},
+			{
+				Code:   `import(('./plugin' as unknown) as string);`,
+				Output: []string{`import(('./plugin'));`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "contextuallyUnnecessary"}},
+			},
+			{
+				Code:   `import(('./plugin') as unknown as string);`,
+				Output: []string{`import(('./plugin'));`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "contextuallyUnnecessary"}},
+			},
+			{
+				Code:   `import('./plugin' as const as unknown as string);`,
+				Output: []string{`import('./plugin' as const);`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "contextuallyUnnecessary"}},
+			},
+			{
+				Code:   `declare const p: './a'; import(p as string);`,
+				Output: []string{`declare const p: './a'; import(p);`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "contextuallyUnnecessary"}},
+			},
+			{
+				Code:   `declare const p: './a'; import.defer(p as string);`,
+				Output: []string{`declare const p: './a'; import.defer(p);`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "contextuallyUnnecessary"}},
+			},
+			{
+				Code:   `declare const p: './a'; import.source(p as string);`,
+				Output: []string{`declare const p: './a'; import.source(p);`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "contextuallyUnnecessary"}},
+			},
+			{
+				Code:   `declare function fn(x: unknown): void; declare const p: './a'; fn(import.defer(p as string));`,
+				Output: []string{`declare function fn(x: unknown): void; declare const p: './a'; fn(import.defer(p));`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "contextuallyUnnecessary"}},
+			},
+			{
+				Code:   `declare function fn(x: unknown): void; declare const p: './a'; fn(import.source(p as string));`,
+				Output: []string{`declare function fn(x: unknown): void; declare const p: './a'; fn(import.source(p));`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "contextuallyUnnecessary"}},
+			},
+			{
+				Code:   `declare const opts: { with: { type: string } }; import('./a', opts as ImportCallOptions);`,
+				Output: []string{`declare const opts: { with: { type: string } }; import('./a', opts);`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "contextuallyUnnecessary"}},
+			},
+			{
+				Code:   `declare const opts: { with: { type: string } }; import.defer('./a', opts as ImportCallOptions);`,
+				Output: []string{`declare const opts: { with: { type: string } }; import.defer('./a', opts);`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "contextuallyUnnecessary"}},
+			},
+			{
+				Code:   `declare const p: string; import.defer(p as string);`,
+				Output: []string{`declare const p: string; import.defer(p);`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssertion"}},
+			},
+			{
+				Code:   `declare const p: string; import.source(p as string);`,
+				Output: []string{`declare const p: string; import.source(p);`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssertion"}},
+			},
+			{
+				Code:   `import.defer('./a') as Promise<any>;`,
+				Output: []string{`import.defer('./a');`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssertion"}},
+			},
+			{
+				Code:   `const s = import.source('./a'); import.source('./a') as typeof s;`,
+				Output: []string{`const s = import.source('./a'); import.source('./a');`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssertion"}},
+			},
+			{
+				Code:   `declare function fn(s: string): string; declare const p: './a'; import.defer(fn(p as string));`,
+				Output: []string{`declare function fn(s: string): string; declare const p: './a'; import.defer(fn(p));`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "contextuallyUnnecessary"}},
+			},
+			{
+				Code:   `declare function fn(s: string): string; declare const p: './a'; import.source(fn(p as string));`,
+				Output: []string{`declare function fn(s: string): string; declare const p: './a'; import.source(fn(p));`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "contextuallyUnnecessary"}},
+			},
+		},
+	)
+}

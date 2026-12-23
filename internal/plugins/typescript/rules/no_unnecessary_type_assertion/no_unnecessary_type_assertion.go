@@ -79,7 +79,7 @@ func parseOptions(options []any) NoUnnecessaryTypeAssertionOptions {
 }
 
 func assertionArgumentIndex(callNode, assertion *ast.Node) (int, bool) {
-	if callNode == nil || (!ast.IsCallExpression(callNode) && !ast.IsNewExpression(callNode)) {
+	if callNode == nil || (!ast.IsCallExpression(callNode) && !ast.IsNewExpression(callNode)) || ast.IsImportCall(callNode) {
 		return 0, false
 	}
 	for index, argument := range callNode.Arguments() {
@@ -322,6 +322,9 @@ func assertionCallCallee(call *ast.Node) (*ast.Node, checker.SignatureKind) {
 	case ast.KindNewExpression:
 		return ast.SkipParentheses(call.Expression()), checker.SignatureKindConstruct
 	case ast.KindCallExpression:
+		if ast.IsImportCall(call) {
+			return nil, checker.SignatureKindCall
+		}
 		return ast.SkipParentheses(call.Expression()), checker.SignatureKindCall
 	default:
 		return nil, checker.SignatureKindCall
@@ -386,7 +389,7 @@ func assertionInnermostCall(expression *ast.Node) *ast.Node {
 // parameters. A non-generic overload call cannot take explicit type arguments.
 func assertionShouldSuggestExplicitTypeArguments(ctx rule.RuleContext, expression *ast.Node) bool {
 	call := assertionInnermostCall(expression)
-	if call == nil || len(call.TypeArguments()) > 0 {
+	if call == nil || ast.IsImportCall(call) || len(call.TypeArguments()) > 0 {
 		return false
 	}
 	target := assertionResolvedTargetSignature(ctx.TypeChecker.GetResolvedSignature(call))
@@ -474,11 +477,11 @@ func assertionGenericCall(ctx rule.RuleContext, node *ast.Node) *ast.Node {
 			if current.TypeArguments() != nil {
 				continue
 			}
-			calleeType := ctx.TypeChecker.GetNonNullableType(ctx.TypeChecker.GetTypeAtLocation(current.Expression()))
-			kind := checker.SignatureKindCall
-			if ast.IsNewExpression(current) {
-				kind = checker.SignatureKindConstruct
+			callee, kind := assertionCallCallee(current)
+			if callee == nil {
+				continue
 			}
+			calleeType := ctx.TypeChecker.GetNonNullableType(ctx.TypeChecker.GetTypeAtLocation(callee))
 			if assertionHasGenericSignature(ctx.TypeChecker, calleeType, kind) {
 				return current
 			}
@@ -861,14 +864,11 @@ func assertionContextualType(ctx rule.RuleContext, node *ast.Node) *checker.Type
 
 func assertionIsArgumentToOverloadedFunction(ctx rule.RuleContext, node *ast.Node) bool {
 	parent, argumentIndex, _ := assertionCallArgument(node)
-	if parent == nil {
+	callee, kind := assertionCallCallee(parent)
+	if callee == nil {
 		return false
 	}
-	calleeType := ctx.TypeChecker.GetNonNullableType(ctx.TypeChecker.GetTypeAtLocation(parent.Expression()))
-	kind := checker.SignatureKindCall
-	if ast.IsNewExpression(parent) {
-		kind = checker.SignatureKindConstruct
-	}
+	calleeType := ctx.TypeChecker.GetNonNullableType(ctx.TypeChecker.GetTypeAtLocation(callee))
 	signatures := checker.Checker_getSignaturesOfType(ctx.TypeChecker, calleeType, kind)
 	if len(signatures) <= 1 {
 		return false
@@ -1007,17 +1007,49 @@ func assertionCallArgument(node *ast.Node) (*ast.Node, int, bool) {
 	}
 }
 
-func assertionHasFixedCallContext(ctx rule.RuleContext, node, call *ast.Node, castIsAny bool) bool {
+func assertionExposesBareImportLiteral(ctx rule.RuleContext, node, call *ast.Node) bool {
+	if len(call.Arguments()) == 0 || call.Arguments()[0] != node {
+		return false
+	}
+	expr := node.Expression()
+	if ast.IsStringLiteralLike(expr) {
+		return true
+	}
+	if ast.IsAssertionExpression(expr) && !ast.IsConstAssertion(expr) &&
+		ast.IsStringLiteralLike(expr.Expression()) {
+		intermediateType := ctx.TypeChecker.GetTypeAtLocation(expr)
+		return utils.IsTypeFlagSet(intermediateType, checker.TypeFlagsAny|checker.TypeFlagsUnknown) &&
+			!utils.IsIntrinsicErrorType(intermediateType)
+	}
+	return false
+}
+
+func assertionHasFixedCallContext(ctx rule.RuleContext, node, call *ast.Node, argumentIndex int, castIsAny bool) bool {
 	if genericCall := assertionGenericCall(ctx, node); genericCall != nil && genericCall != call {
 		return false
 	}
-	calleeType := ctx.TypeChecker.GetNonNullableType(ctx.TypeChecker.GetTypeAtLocation(call.Expression()))
-	if utils.IsTypeAnyType(calleeType) {
+	if ast.IsImportCall(call) {
+		// TypeScript only resolves static module specifiers syntactically when
+		// arg 0 is a bare string-literal-like node; skip only when removing the
+		// assertion (or an any/unknown bridge) would expose one directly as
+		// arg 0 without retained parentheses or `as const`. Extra arguments
+		// (index >= 2) receive an implicit `any` contextual type in tsgo,
+		// whereas ESTree models ImportExpression separately from CallExpression.
+		if argumentIndex >= 2 {
+			return false
+		}
+		if argumentIndex == 0 && assertionExposesBareImportLiteral(ctx, node, call) {
+			return false
+		}
 		return true
 	}
-	kind := checker.SignatureKindCall
-	if ast.IsNewExpression(call) {
-		kind = checker.SignatureKindConstruct
+	callee, kind := assertionCallCallee(call)
+	if callee == nil {
+		return false
+	}
+	calleeType := ctx.TypeChecker.GetNonNullableType(ctx.TypeChecker.GetTypeAtLocation(callee))
+	if utils.IsTypeAnyType(calleeType) {
+		return true
 	}
 	signatures := checker.Checker_getSignaturesOfType(ctx.TypeChecker, calleeType, kind)
 	if len(signatures) == 0 {
@@ -1145,9 +1177,9 @@ func assertionHasStableContext(ctx rule.RuleContext, node *ast.Node, castIsAny b
 			function := ast.GetContainingFunction(parent)
 			return function != nil && function.Type() != nil
 		case ast.KindCallExpression, ast.KindNewExpression:
-			for _, argument := range parent.Arguments() {
+			for index, argument := range parent.Arguments() {
 				if argument == current {
-					return assertionHasFixedCallContext(ctx, node, parent, castIsAny)
+					return assertionHasFixedCallContext(ctx, node, parent, index, castIsAny)
 				}
 			}
 			return false

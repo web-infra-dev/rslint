@@ -1372,6 +1372,7 @@ export const jsdocSetter = 1;
 export const afterImport = 1;
 
 const deferred = import.defer("./missing");
+const sourcePhase = import.source("./missing");
 switch (a) {
   default:
     break;
@@ -1693,12 +1694,17 @@ const jsxNs = <svg:path d="M0 0" />;
 	mustQuery(&NodeRequest{Op: "symbol", Node: NodeRef{File: fileName, Index: jsdocImportPropIdx}})
 	mustQuery(&NodeRequest{Op: "type", Node: NodeRef{File: fileName, Index: jsdocImportPropIdx}})
 
-	// import.defer MetaProperty symbol must not hit debug.Assert.
-	importDeferIdx := findFirstNodeIndex(t, sf, func(n *ast.Node) bool {
-		return n.Kind == ast.KindMetaProperty
-	})
-	if h := decodeHandlePacket(t, mustQuery(&NodeRequest{Op: "symbol", Node: NodeRef{File: fileName, Index: importDeferIdx}})); h != 0 {
-		t.Fatalf("expected 0 symbol handle for import.defer, got %d", h)
+	// import.defer and import.source MetaProperty symbols/types must not hit debug.Assert.
+	for _, phase := range []string{"defer", "source"} {
+		phaseIdx := findFirstNodeIndex(t, sf, func(n *ast.Node) bool {
+			return n.Kind == ast.KindMetaProperty && n.AsMetaProperty().Name().Text() == phase
+		})
+		if h := decodeHandlePacket(t, mustQuery(&NodeRequest{Op: "symbol", Node: NodeRef{File: fileName, Index: phaseIdx}})); h != 0 {
+			t.Fatalf("expected 0 symbol handle for import.%s, got %d", phase, h)
+		}
+		if h := decodeHandlePacket(t, mustQuery(&NodeRequest{Op: "type", Node: NodeRef{File: fileName, Index: phaseIdx}})); h == 0 {
+			t.Fatalf("expected error type handle for import.%s, got 0", phase)
+		}
 	}
 
 	// context on SourceFile returns 0; context on JsxNamespacedName (<svg:path />) returns non-zero type.

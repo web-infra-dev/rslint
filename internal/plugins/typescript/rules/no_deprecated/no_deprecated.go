@@ -844,12 +844,24 @@ func nodeNameText(node *ast.Node) string {
 	}
 }
 
+func isImportPhaseCallCallee(node *ast.Node) bool {
+	return node != nil &&
+		node.Kind == ast.KindMetaProperty &&
+		node.AsMetaProperty().Name() != nil &&
+		ast.IsImportPhaseMetaProperty(node) &&
+		node.Parent != nil &&
+		ast.IsCallExpression(node.Parent) &&
+		node.Parent.Expression() == node
+}
+
 func symbolAtLocation(typeChecker *checker.Checker, node *ast.Node) *ast.Symbol {
 	if typeChecker == nil || node == nil {
 		return nil
 	}
-	if symbol := typeChecker.GetSymbolAtLocation(node); symbol != nil {
-		return symbol
+	if !isImportPhaseCallCallee(node) {
+		if symbol := typeChecker.GetSymbolAtLocation(node); symbol != nil {
+			return symbol
+		}
 	}
 	switch node.Kind {
 	case ast.KindPropertyAccessExpression:
@@ -889,6 +901,9 @@ func symbolAtLocation(typeChecker *checker.Checker, node *ast.Node) *ast.Symbol 
 		}
 	}
 	for parent := node.Parent; parent != nil; parent = parent.Parent {
+		if isImportPhaseCallCallee(parent) {
+			continue
+		}
 		if symbol := typeChecker.GetSymbolAtLocation(parent); symbol != nil {
 			return symbol
 		}
@@ -2080,7 +2095,7 @@ func shouldUseDeprecatedVariableSourceFallback(node *ast.Node) bool {
 	case ast.KindPropertyAccessExpression:
 		access := node.Parent.AsPropertyAccessExpression()
 		return access == nil || access.Name() == nil || access.Name().AsNode() != node
-	case ast.KindElementAccessExpression, ast.KindJsxAttribute:
+	case ast.KindElementAccessExpression, ast.KindJsxAttribute, ast.KindMetaProperty:
 		return false
 	default:
 		return true
@@ -2696,6 +2711,9 @@ var NoDeprecatedRule = rule.CreateRule(rule.Rule{
 					return
 				}
 				if node.Parent.Kind == ast.KindExportDeclaration || node.Parent.Kind == ast.KindNamespaceExport {
+					return
+				}
+				if node.Parent.Kind == ast.KindMetaProperty && node.Parent.AsMetaProperty().Name() != nil && ast.IsImportPhaseMetaProperty(node.Parent) {
 					return
 				}
 				if node.Parent.Kind == ast.KindExportSpecifier {
