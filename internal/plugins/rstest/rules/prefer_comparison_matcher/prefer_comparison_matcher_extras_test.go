@@ -20,6 +20,13 @@ func TestPreferComparisonMatcherExtras(t *testing.T) {
 		{Code: `expect(a > b).to.be.true;`}, {Code: `expect(a > b).equal(true);`},
 		{Code: `expect(a > b)!.toBe(true);`}, {Code: `(expect(a > b) as any).toBe(true);`},
 		{Code: `(expect(a > b) satisfies Assertion).toBe(true);`},
+		{Code: "expect(a > b)`foo`.toBe(true);"},
+		{Code: "expect(2 > 1)`foo`.toBe(true);"},
+		{Code: "expect(2 > 1).not`foo`.toBe(true);"},
+		{Code: "expect(a > b).toBe(1)`foo`()(true);"},
+		{Code: "expect`hello`.toBe(true);"},
+		{Code: "expect`foo`().toBe(true);"},
+		{Code: `import { expect } from (foo); expect(a > b).toBe(true);`},
 		{Code: `expect(a > b).not.not.toBe(true);`},
 		// Relational operators always produce booleans, not promises or locators.
 		{Code: `expect(a > b).resolves.toBe(true);`}, {Code: `expect(a > b).rejects.toBe(false);`},
@@ -54,6 +61,7 @@ func TestPreferComparisonMatcherExtras(t *testing.T) {
 		// The original boolean remains the subject of later Chai assertions, so do not rewrite a multi-matcher chain.
 		{`expect(a > b).toBe(true).and.toEqual(true);`, "", "toBeGreaterThan"},
 		{`expect(a > b).toBe(true).toString();`, "", "toBeGreaterThan"},
+		{"expect(a > b).toBe(true)`foo`();", "", "toBeGreaterThan"},
 		// ---- NaN, bigints and negative comparisons ----
 		{`expect(NaN > 1).toBe(false);`, "", "not.toBeGreaterThan"},
 		{`expect(2n <= 1n).not.toStrictEqual(false);`, `expect(2n).toBeLessThanOrEqual(1n);`, "toBeLessThanOrEqual"},

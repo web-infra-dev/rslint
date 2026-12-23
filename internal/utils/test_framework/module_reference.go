@@ -241,6 +241,17 @@ func FindImportDeclaration(node *ast.Node) *ast.ImportDeclaration {
 	return nil
 }
 
+// ImportDeclarationModuleSpecifier returns the string module specifier of decl,
+// or ("", false) when decl is nil or its module specifier is missing or not a
+// string literal (tsgo parses invalid forms like `import x from (foo)` without
+// parse diagnostics, deferring the check to the grammar pass).
+func ImportDeclarationModuleSpecifier(decl *ast.ImportDeclaration) (string, bool) {
+	if decl == nil || decl.ModuleSpecifier == nil || !ast.IsStringLiteral(decl.ModuleSpecifier) {
+		return "", false
+	}
+	return decl.ModuleSpecifier.AsStringLiteral().Text, true
+}
+
 // IsNamedESMImportSymbolModules reports whether symbol is a runtime named ESM
 // import of one of exportNames from one of importModules. CommonJS require
 // bindings deliberately do not match: TypeScript types require() as any, so a
@@ -292,9 +303,8 @@ func IsModuleNamespaceSymbolModules(symbol *ast.Symbol, importModules []string) 
 
 		if declaration.Kind == ast.KindNamespaceImport {
 			importDeclaration := FindImportDeclaration(declaration)
-			if importDeclaration != nil &&
-				importDeclaration.ModuleSpecifier != nil &&
-				matchesModule(importDeclaration.ModuleSpecifier.Text(), importModules) {
+			if specifier, ok := ImportDeclarationModuleSpecifier(importDeclaration); ok &&
+				matchesModule(specifier, importModules) {
 				return true
 			}
 		}
@@ -346,9 +356,8 @@ func resolveModuleImportSpecifier(declaration *ast.Node, importModules []string,
 	}
 
 	importDeclaration := FindImportDeclaration(declaration)
-	if importDeclaration == nil ||
-		importDeclaration.ModuleSpecifier == nil ||
-		!matchesModule(importDeclaration.ModuleSpecifier.Text(), importModules) {
+	specifierText, ok := ImportDeclarationModuleSpecifier(importDeclaration)
+	if !ok || !matchesModule(specifierText, importModules) {
 		return "", nil, false
 	}
 
@@ -1164,11 +1173,11 @@ func isNodeModuleNamespaceIdent(obj *ast.Node, depth int) bool {
 	}
 	switch decl.Kind {
 	case ast.KindNamespaceImport:
-		imp := FindImportDeclaration(decl)
-		return imp != nil && imp.ModuleSpecifier != nil && matchesModule(imp.ModuleSpecifier.Text(), nodeModuleSpecifiers)
+		specifier, ok := ImportDeclarationModuleSpecifier(FindImportDeclaration(decl))
+		return ok && matchesModule(specifier, nodeModuleSpecifiers)
 	case ast.KindImportClause, ast.KindImportDeclaration:
-		imp := FindImportDeclaration(decl)
-		return imp != nil && imp.ModuleSpecifier != nil && matchesModule(imp.ModuleSpecifier.Text(), nodeModuleSpecifiers)
+		specifier, ok := ImportDeclarationModuleSpecifier(FindImportDeclaration(decl))
+		return ok && matchesModule(specifier, nodeModuleSpecifiers)
 	case ast.KindImportSpecifier:
 		imported, _, ok := resolveModuleImportSpecifier(decl, nodeModuleSpecifiers, false)
 		return ok && imported == "default"

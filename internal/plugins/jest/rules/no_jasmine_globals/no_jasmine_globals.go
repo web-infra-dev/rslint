@@ -113,17 +113,6 @@ func jasmineAssignedProperty(node *ast.Node) (jasmineObj *ast.Node, propName str
 	return exp, propName, true
 }
 
-func isEcmaPrimitiveLiteral(kind ast.Kind) bool {
-	switch kind {
-	case ast.KindNumericLiteral, ast.KindStringLiteral,
-		ast.KindTrueKeyword, ast.KindFalseKeyword, ast.KindNullKeyword,
-		ast.KindBigIntLiteral:
-		return true
-	default:
-		return false
-	}
-}
-
 func reportJasmineAssignedProperty(node *ast.Node, ctx rule.RuleContext) {
 	jasmineObj, propName, ok := jasmineAssignedProperty(node)
 	if !ok {
@@ -152,17 +141,19 @@ func reportJasmineAssignedProperty(node *ast.Node, ctx rule.RuleContext) {
 	if propName == "DEFAULT_TIMEOUT_INTERVAL" {
 		if bin.OperatorToken != nil && bin.OperatorToken.Kind == ast.KindEqualsToken {
 			right := ast.SkipParentheses(bin.Right)
-			if right != nil && isEcmaPrimitiveLiteral(right.Kind) {
-				ctx.ReportNodeWithFixes(
-					node,
-					buildIllegalJasmineMessage(),
-					rule.RuleFixReplace(
-						ctx.SourceFile,
-						parent,
-						fmt.Sprintf("jest.setTimeout(%s)", right.Text()),
-					),
-				)
-				return
+			if right != nil && rslintutils.IsESTreeLiteralKind(right.Kind) {
+				if value, ok := rslintutils.GetStaticExpressionValue(right); ok {
+					ctx.ReportNodeWithFixes(
+						node,
+						buildIllegalJasmineMessage(),
+						rule.RuleFixReplace(
+							ctx.SourceFile,
+							parent,
+							fmt.Sprintf("jest.setTimeout(%s)", value),
+						),
+					)
+					return
+				}
 			}
 		}
 	}

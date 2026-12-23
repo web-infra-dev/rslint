@@ -810,6 +810,7 @@ func (analysis *RstestCallAnalysis) checkExpectConfigEscape(node *ast.Node, kind
 	}
 
 	isCallCallee := p.Kind == ast.KindCallExpression && p.AsCallExpression().Expression == outer
+	isTagCallee := p.Kind == ast.KindTaggedTemplateExpression && p.AsTaggedTemplateExpression().Tag == outer
 	isAccessRecv := ast.IsAccessExpression(p) && p.Expression() == outer
 	isVarInit := p.Kind == ast.KindVariableDeclaration && p.AsVariableDeclaration().Initializer == outer
 	isTrackedAssign := p.Kind == ast.KindBinaryExpression && analysis.isTrackedLocalAssignment(p.AsBinaryExpression(), outer)
@@ -830,13 +831,13 @@ func (analysis *RstestCallAnalysis) checkExpectConfigEscape(node *ast.Node, kind
 
 	if kind&expectConfigExpect != 0 {
 		// Safe uses of `expect`:
-		// 1. Direct assertion call: `expect(...)`
+		// 1. Direct assertion invocation: `expect(...)` or ``expect`...` ``
 		// 2. Receiver of member access: `expect.toBe`, `expect.extend`, `expect[k]`
 		// 3. Initializer of a local VariableDeclaration, or an exported
 		//    destructuring declaration whose individual bindings are checked
 		//    in the KindBindingElement visitor
 		// 4. Plain local variable overwrite/assignment: `check = other`, `c = expect`
-		safeExpect := isCallCallee || isAccessRecv || isTrackedAssign ||
+		safeExpect := isCallCallee || isTagCallee || isAccessRecv || isTrackedAssign ||
 			(isVarInit && (!isExportedVariableDeclaration(p) || (p.AsVariableDeclaration().Name() != nil && p.AsVariableDeclaration().Name().Kind != ast.KindIdentifier)))
 		if !safeExpect {
 			escaped |= expectConfigExpect
@@ -851,7 +852,7 @@ func (analysis *RstestCallAnalysis) checkExpectConfigEscape(node *ast.Node, kind
 		//    the KindBindingElement visitor
 		// 3. Plain local variable overwrite/assignment: `core = other`, `c = r`, `c ??= r`
 		safeReceiver := isAccessRecv || isTrackedAssign ||
-			(isCallCallee && kind&expectConfigExpect != 0) ||
+			((isCallCallee || isTagCallee) && kind&expectConfigExpect != 0) ||
 			(isVarInit && (!isExportedVariableDeclaration(p) || (p.AsVariableDeclaration().Name() != nil && p.AsVariableDeclaration().Name().Kind != ast.KindIdentifier)))
 		if !safeReceiver {
 			escaped |= kind & (expectConfigReceiver | expectConfigReceiverArray)
@@ -1083,7 +1084,7 @@ func (analysis *RstestCallAnalysis) evaluateExpectConfigSymbolOnce(symbol *ast.S
 			}
 		case ast.KindImportSpecifier:
 			imp := testFramework.FindImportDeclaration(decl)
-			if imp != nil && imp.ModuleSpecifier != nil && isRstestImportModule(imp.ModuleSpecifier.Text()) &&
+			if specifier, ok := testFramework.ImportDeclarationModuleSpecifier(imp); ok && isRstestImportModule(specifier) &&
 				!ast.IsTypeOnlyImportDeclaration(decl) {
 				if testFramework.ImportedSpecifierName(decl) == "expect" {
 					out |= expectConfigExpect
@@ -1091,7 +1092,7 @@ func (analysis *RstestCallAnalysis) evaluateExpectConfigSymbolOnce(symbol *ast.S
 			}
 		case ast.KindNamespaceImport:
 			imp := testFramework.FindImportDeclaration(decl)
-			if imp != nil && imp.ModuleSpecifier != nil && isRstestImportModule(imp.ModuleSpecifier.Text()) &&
+			if specifier, ok := testFramework.ImportDeclarationModuleSpecifier(imp); ok && isRstestImportModule(specifier) &&
 				!ast.IsTypeOnlyImportDeclaration(decl) {
 				out |= expectConfigReceiver
 			}
@@ -1987,9 +1988,9 @@ func (analysis *RstestCallAnalysis) indexSourceFile() {
 func (analysis *RstestCallAnalysis) collectImportCandidates(
 	declaration *ast.ImportDeclaration,
 ) {
-	if declaration == nil ||
-		declaration.ModuleSpecifier == nil ||
-		!isRstestImportModule(declaration.ModuleSpecifier.Text()) ||
+	specifier, ok := testFramework.ImportDeclarationModuleSpecifier(declaration)
+	if !ok ||
+		!isRstestImportModule(specifier) ||
 		declaration.ImportClause == nil ||
 		declaration.ImportClause.IsTypeOnly() {
 		return

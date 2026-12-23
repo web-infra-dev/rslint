@@ -55,6 +55,8 @@ func TestValidExpectWithPromiseExtras(t *testing.T) {
 		{Code: `expect['element'](locator).resolves.toBeVisible();`},
 		{Code: `declare const modifier: string; expect(Promise.resolve(1))[modifier].toBe(1);`},
 		{Code: `expect(); expect(Promise.resolve()); expect(Promise.resolve()).toBe;`},
+		{Code: "expect`hello`.toHaveLength(1);"},
+		{Code: "expect`hello`.resolves.toHaveLength(1);"},
 		{Code: `class Promise<T> {} declare const x: Promise<number>; expect(x).toBe(1); export {};`},
 		{Code: `declare const x: (() => Promise<never>) & { then(a: () => void): unknown }; expect(x).rejects.toThrow();`, Options: thenables},
 		{Code: `function f(expect: any) { expect(Promise.resolve(1)).toBe(1); }`},

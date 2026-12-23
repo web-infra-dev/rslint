@@ -99,6 +99,7 @@ func TestOnlyInertStatementIntervals(t *testing.T) {
 		{name: "argument shadow", middle: "var expected;"},
 		{name: "matcher shadow", middle: "var toHaveBeenCalledWith;"},
 		{name: "unknown call without checker", middle: "console.log('checkpoint');"},
+		{name: "tagged expect helper", middle: "expect(other).toEqual(expect.any`foo`(String));"},
 		{name: "await", middle: "await expect(other).resolves.toBe(1);"},
 	}
 	for _, tt := range tests {

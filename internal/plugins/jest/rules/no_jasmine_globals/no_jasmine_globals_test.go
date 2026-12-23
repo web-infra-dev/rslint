@@ -344,6 +344,96 @@ func TestNoJasmineGlobalsRule(t *testing.T) {
 					Line:      1,
 				}},
 			},
+			{
+				Code:   `jasmine.DEFAULT_TIMEOUT_INTERVAL = true;`,
+				Output: []string{`jest.setTimeout(true);`},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "illegalJasmine",
+					Message:   "Illegal usage of jasmine global",
+					Column:    1,
+					Line:      1,
+				}},
+			},
+			{
+				Code:   `jasmine.DEFAULT_TIMEOUT_INTERVAL = false;`,
+				Output: []string{`jest.setTimeout(false);`},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "illegalJasmine",
+					Message:   "Illegal usage of jasmine global",
+					Column:    1,
+					Line:      1,
+				}},
+			},
+			{
+				Code:   `jasmine.DEFAULT_TIMEOUT_INTERVAL = null;`,
+				Output: []string{`jest.setTimeout(null);`},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "illegalJasmine",
+					Message:   "Illegal usage of jasmine global",
+					Column:    1,
+					Line:      1,
+				}},
+			},
+			{
+				Code:   `jasmine["DEFAULT_TIMEOUT_INTERVAL"] = null;`,
+				Output: []string{`jest.setTimeout(null);`},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "illegalJasmine",
+					Message:   "Illegal usage of jasmine global",
+					Column:    1,
+					Line:      1,
+				}},
+			},
+			{
+				Code:   `jasmine.DEFAULT_TIMEOUT_INTERVAL = '5000';`,
+				Output: []string{`jest.setTimeout(5000);`},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "illegalJasmine",
+					Message:   "Illegal usage of jasmine global",
+					Column:    1,
+					Line:      1,
+				}},
+			},
+			{
+				Code:   `jasmine.DEFAULT_TIMEOUT_INTERVAL = 10n;`,
+				Output: []string{`jest.setTimeout(10);`},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "illegalJasmine",
+					Message:   "Illegal usage of jasmine global",
+					Column:    1,
+					Line:      1,
+				}},
+			},
+			{
+				Code:   `jasmine.DEFAULT_TIMEOUT_INTERVAL = 1_000;`,
+				Output: []string{`jest.setTimeout(1000);`},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "illegalJasmine",
+					Message:   "Illegal usage of jasmine global",
+					Column:    1,
+					Line:      1,
+				}},
+			},
+			{
+				Code:   `jasmine.DEFAULT_TIMEOUT_INTERVAL = /re/ig;`,
+				Output: []string{`jest.setTimeout(/re/gi);`},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "illegalJasmine",
+					Message:   "Illegal usage of jasmine global",
+					Column:    1,
+					Line:      1,
+				}},
+			},
+			{
+				Code:   "jasmine.DEFAULT_TIMEOUT_INTERVAL = `5000`;",
+				Output: []string{},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "illegalJasmine",
+					Message:   "Illegal usage of jasmine global",
+					Column:    1,
+					Line:      1,
+				}},
+			},
 		},
 	)
 }

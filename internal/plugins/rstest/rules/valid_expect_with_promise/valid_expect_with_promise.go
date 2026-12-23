@@ -27,7 +27,7 @@ var ValidExpectWithPromiseRule = rule.Rule{
 		}
 		return rule.RuleListeners{ast.KindCallExpression: func(node *ast.Node) {
 			parsed := analysis.ParseExpectCallThroughTransparentExpressions(node)
-			if parsed == nil || parsed.Reason != rstestUtils.RstestExpectParseReasonNone ||
+			if parsed == nil || parsed.Head == nil || parsed.Reason != rstestUtils.RstestExpectParseReasonNone ||
 				(parsed.Entry != rstestUtils.RstestExpectEntryCall && parsed.Entry != rstestUtils.RstestExpectEntrySoft) {
 				return
 			}

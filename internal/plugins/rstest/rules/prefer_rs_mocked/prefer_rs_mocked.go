@@ -141,9 +141,9 @@ func (file *fileNamespaces) collectImportDeclarations() {
 			continue
 		}
 		declaration := statement.AsImportDeclaration()
-		if declaration == nil ||
-			declaration.ModuleSpecifier == nil ||
-			!rstestUtils.IsRstestCoreImportModule(declaration.ModuleSpecifier.Text()) ||
+		specifier, ok := testFramework.ImportDeclarationModuleSpecifier(declaration)
+		if !ok ||
+			!rstestUtils.IsRstestCoreImportModule(specifier) ||
 			declaration.ImportClause == nil ||
 			declaration.ImportClause.IsTypeOnly() {
 			continue
@@ -330,8 +330,8 @@ func isRstestUtilitiesImportName(identifier *ast.Node) bool {
 		return false
 	}
 	declaration := testFramework.FindImportDeclaration(identifier.Parent)
-	if declaration == nil || declaration.ModuleSpecifier == nil ||
-		!rstestUtils.IsRstestCoreImportModule(declaration.ModuleSpecifier.Text()) {
+	if specifierText, ok := testFramework.ImportDeclarationModuleSpecifier(declaration); !ok ||
+		!rstestUtils.IsRstestCoreImportModule(specifierText) {
 		return false
 	}
 	name := importedName(specifier)

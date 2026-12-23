@@ -38,7 +38,7 @@ const (
 	// expect.not.arrayContaining([]), and bare modifier chains such as
 	// expect.resolves.toBe(1) whose expect(x) call the author forgot.
 	//
-	// Invariant: Entry == RstestExpectEntryStatic if and only if Head == nil.
+	// Invariant: Entry == RstestExpectEntryStatic if and only if Head == nil && HeadTag == nil.
 	RstestExpectEntryStatic RstestExpectEntry = "static"
 )
 
@@ -95,15 +95,19 @@ type ParsedRstestExpectCall struct {
 	Expression *ast.Node
 	// Head is the assertion factory call: expect(x), expect.soft(x),
 	// expect.poll(fn) or expect.element(loc). It is nil for static member
-	// calls such as expect.assertions(1) and for bare modifier chains such as
-	// expect.resolves.toBe(1) — the same shapes eslint-plugin-vitest reports
-	// with a null expectCall. Consumers that need the factory arguments must
-	// check for nil.
+	// calls such as expect.assertions(1), bare modifier chains such as
+	// expect.resolves.toBe(1), and tagged-template factory invocations such as
+	// expect`hello`.toHaveLength(1) (which populate HeadTag instead).
+	// Consumers that need the factory's call arguments must check for nil.
 	Head *ast.Node
+	// HeadTag is the assertion factory TaggedTemplateExpression when the
+	// factory was invoked as a template tag (e.g. expect`hello`.toHaveLength(1)
+	// or expect.soft`hello`.toHaveLength(1)). Head and HeadTag are mutually
+	// exclusive; Entry == RstestExpectEntryStatic iff both are nil.
+	HeadTag *ast.Node
 	// Entry names the assertion factory, or RstestExpectEntryStatic when none
-	// was invoked. Head is nil exactly when Entry is RstestExpectEntryStatic,
-	// so either field answers "is this a real assertion"; Entry additionally
-	// says which factory.
+	// was invoked. Entry is RstestExpectEntryStatic exactly when both Head and
+	// HeadTag are nil.
 	Entry RstestExpectEntry
 	// Members contains the complete source chain after the resolved expect
 	// root, including assertion factories, Chai language chains, modifiers and
@@ -141,7 +145,8 @@ type ParsedRstestExpectCall struct {
 func (parsed *ParsedRstestExpectCall) PromiseModifierEntry() *ParsedRstestFnMemberEntry {
 	for i := range parsed.MemberEntries {
 		entry := &parsed.MemberEntries[i]
-		if entry.Call == parsed.Head {
+		if (parsed.Head != nil && entry.Call == parsed.Head) ||
+			(parsed.HeadTag != nil && entry.TaggedTemplate == parsed.HeadTag) {
 			continue
 		}
 		if entry.Node == nil || isComputedDynamicMemberName(entry.Node) {
@@ -186,12 +191,15 @@ func isRstestExpectCall(
 }
 
 type rstestExpectEntries struct {
-	first         *ast.Node
-	secondNode    *ast.Node
-	secondName    string
-	count         uint8
-	secondDynamic bool
-	firstInvoked  bool
+	first               *ast.Node
+	secondNode          *ast.Node
+	secondName          string
+	count               uint8
+	secondDynamic       bool
+	firstInvoked        bool
+	invoked             bool
+	lastTagged          bool
+	lastTaggedAndCalled bool
 }
 
 func (entries *rstestExpectEntries) append(name string, node *ast.Node, dynamic bool) {
@@ -232,9 +240,10 @@ func firstRstestExpectEntries(node *ast.Node) rstestExpectEntries {
 	case ast.KindPropertyAccessExpression:
 		property := node.AsPropertyAccessExpression()
 		entries := firstRstestExpectEntries(property.Expression)
-		if entries.count == 0 {
+		if entries.count == 0 || entries.lastTaggedAndCalled {
 			return rstestExpectEntries{}
 		}
+		entries.lastTagged = false
 		name := property.Name()
 		if name == nil {
 			return rstestExpectEntries{}
@@ -255,9 +264,10 @@ func firstRstestExpectEntries(node *ast.Node) rstestExpectEntries {
 	case ast.KindElementAccessExpression:
 		element := node.AsElementAccessExpression()
 		entries := firstRstestExpectEntries(element.Expression)
-		if entries.count == 0 || element.ArgumentExpression == nil {
+		if entries.count == 0 || element.ArgumentExpression == nil || entries.lastTaggedAndCalled {
 			return rstestExpectEntries{}
 		}
+		entries.lastTagged = false
 		name := ast.SkipParentheses(element.ArgumentExpression)
 		if name == nil {
 			return rstestExpectEntries{}
@@ -282,12 +292,24 @@ func firstRstestExpectEntries(node *ast.Node) rstestExpectEntries {
 		return rstestExpectEntries{}
 	case ast.KindCallExpression:
 		entries := firstRstestExpectEntries(node.AsCallExpression().Expression)
+		if entries.count == 0 || entries.lastTaggedAndCalled {
+			return rstestExpectEntries{}
+		}
+		if entries.lastTagged {
+			entries.lastTaggedAndCalled = true
+		}
+		entries.invoked = true
 		if entries.count == 1 {
 			entries.firstInvoked = true
 		}
 		return entries
 	case ast.KindTaggedTemplateExpression:
 		entries := firstRstestExpectEntries(node.AsTaggedTemplateExpression().Tag)
+		if entries.count == 0 || entries.invoked {
+			return rstestExpectEntries{}
+		}
+		entries.invoked = true
+		entries.lastTagged = true
 		if entries.count == 1 {
 			entries.firstInvoked = true
 		}
@@ -551,7 +573,7 @@ func isReceiverEntryInvoked(
 	if len(entries) < 2 {
 		return false
 	}
-	if entries[0].Call != nil {
+	if entries[0].Call != nil || entries[0].TaggedTemplate != nil {
 		return true
 	}
 	receiver, _ := testFramework.AccessorReceiverAndParent(&entries[1])
@@ -703,15 +725,20 @@ func classifyRstestExpectCall(
 ) *ParsedRstestExpectCall {
 	expectEntry := entries[match.index]
 	expectCall := testFramework.DirectMemberCall(&expectEntry)
-	if expectCall == nil {
+	if expectCall == nil && expectEntry.TaggedTemplate == nil {
 		expectCall = expectEntry.Call
+	}
+	var headTag *ast.Node
+	if expectCall == nil {
+		headTag = expectEntry.TaggedTemplate
 	}
 	rest := entries[match.index+1:]
 	parsed := &ParsedRstestExpectCall{
 		Expression:      expression,
 		Entry:           RstestExpectEntryCall,
 		Head:            expectCall,
-		rootInvoked:     expectCall != nil,
+		HeadTag:         headTag,
+		rootInvoked:     expectCall != nil || headTag != nil,
 		trailingMembers: len(rest),
 		FromTestContext: match.fromTestContext,
 	}
@@ -733,17 +760,24 @@ func classifyRstestExpectCall(
 			return nil
 		}
 		factoryCall := testFramework.DirectMemberCall(&rest[0])
-		if factoryCall == nil {
+		if factoryCall == nil && rest[0].TaggedTemplate == nil {
 			factoryCall = rest[0].Call
+		}
+		var factoryTag *ast.Node
+		if factoryCall == nil {
+			factoryTag = rest[0].TaggedTemplate
 		}
 		if entry, ok := rstestExpectFactoryEntries[rest[0].Name]; ok &&
 			!isComputedDynamicMemberName(rest[0].Node) &&
-			factoryCall != nil {
+			(factoryCall != nil || (factoryTag != nil && entry == RstestExpectEntrySoft)) {
 			// expect.soft(x) / expect.poll(fn) / expect.element(loc): the factory
-			// call replaces expect(x) as the assertion head and the chain resumes
-			// after it.
+			// invocation replaces expect(x) as the assertion head and the chain
+			// resumes after it. Tagged templates only form a valid factory
+			// invocation for expect.soft, which accepts an arbitrary value;
+			// expect.poll and expect.element require a callback or locator call.
 			parsed.Entry = entry
 			parsed.Head = factoryCall
+			parsed.HeadTag = factoryTag
 			chain = rest[1:]
 		} else {
 			// Static member access on the expect object. The chain keeps the
@@ -755,7 +789,7 @@ func classifyRstestExpectCall(
 
 	modifierEntries, matchers, reason := findRstestExpectModifiersAndMatchers(
 		chain,
-		!parsed.rootInvoked && parsed.Head == nil,
+		!parsed.rootInvoked && parsed.Head == nil && parsed.HeadTag == nil,
 	)
 	parsed.Reason = reason
 	if reason == RstestExpectParseReasonMatcherNotFound {
@@ -1014,6 +1048,12 @@ func classifyRstestExpectChainEntry(
 	entry ParsedRstestFnMemberEntry,
 	isFirstStaticMember bool,
 ) rstestExpectChainEntry {
+	if entry.TaggedTemplate != nil {
+		return rstestExpectChainEntry{
+			Entry: entry,
+			Kind:  rstestExpectChainUnknown,
+		}
+	}
 	name := entry.Name
 	if entry.Call != nil {
 		if isFirstStaticMember && name == "any" {

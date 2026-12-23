@@ -19,6 +19,12 @@ func TestNoImportingRstestGlobalsExtras(t *testing.T) {
 			// `expect` here is read as a value, not used as the property name.
 			{Code: `const { [expect]: local } = require('@rstest/core');`},
 			{Code: `const { [key]: local } = require('@rstest/core');`},
+			// Non-string module specifiers parse without syntax diagnostics in tsgo.
+			{Code: `import { expect } from (foo);`},
+			{Code: `import { test } from 123;`},
+			{Code: `import { createRequire } from (foo); const require = createRequire(import.meta.url); const { expect } = require('@rstest/core');`},
+			{Code: `import * as mod from (foo); const require = mod.createRequire(import.meta.url); const { expect } = require('@rstest/core');`},
+			{Code: `import mod from (foo); const require = mod.createRequire(import.meta.url); const { expect } = require('@rstest/core');`},
 		},
 		[]rule_tester.InvalidTestCase{
 			// ---- Dimension 4: a parenthesized require initializer ----

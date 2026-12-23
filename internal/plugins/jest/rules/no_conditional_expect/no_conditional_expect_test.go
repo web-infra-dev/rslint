@@ -807,6 +807,12 @@ it("case", cb);`},
 					{MessageId: "conditionalExpect"},
 				},
 			},
+			{
+				Code: "test('tag', () => {\n  if (ok) expect`hello`.toHaveLength(1);\n});",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "conditionalExpect"},
+				},
+			},
 		},
 	)
 }

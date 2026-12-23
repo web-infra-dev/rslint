@@ -19,6 +19,14 @@ func TestPreferComparisonMatcherExtras(t *testing.T) {
 		{Code: `function test(expect: any) { expect(a > b).toBe(true); }`},
 		{Code: `import { expect } from '@rstest/core'; expect(a > b).toBe(true);`},
 		{Code: `(expect(a > b) as any).toBe(true);`}, {Code: `expect(a > b)!.toBe(true);`},
+		{Code: "expect(a > b)`foo`.toBe(true);"},
+		{Code: "expect(a > b)`foo`().toBe(true);"},
+		{Code: "expect(a > b).not`foo`.toBe(true);"},
+		{Code: "expect(a > b)`foo`.not.toBe(true);"},
+		{Code: "expect(a > b).toBe(1)`foo`()(true);"},
+		{Code: "expect`hello`.toBe(true);"},
+		{Code: "expect`foo`().toBe(true);"},
+		{Code: `import { expect } from (foo); expect(a > b).toBe(true);`},
 	}
 	var invalid []rule_tester.InvalidTestCase
 	for _, test := range []struct {
@@ -55,6 +63,8 @@ func TestPreferComparisonMatcherExtras(t *testing.T) {
 		rule_tester.InvalidTestCase{Code: `(expect)(a > b).toBe(true);`, Output: []string{`(expect)(a).toBeGreaterThan(b);`}, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "useToBeComparison"}}},
 		rule_tester.InvalidTestCase{Code: `(expect(a > b)).toBe(true);`, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "useToBeComparison"}}},
 		rule_tester.InvalidTestCase{Code: `((expect(a > b).not)).toBe(false);`, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "useToBeComparison"}}},
+		rule_tester.InvalidTestCase{Code: `expect(a > b)().toBe(true);`, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "useToBeComparison"}}},
+		rule_tester.InvalidTestCase{Code: "expect(a > b).toBe(true)`foo`();", Output: []string{"expect(a).toBeGreaterThan(b)`foo`();"}, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "useToBeComparison"}}},
 	)
 	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &prefer_comparison_matcher.PreferComparisonMatcherRule, valid, invalid)
 }

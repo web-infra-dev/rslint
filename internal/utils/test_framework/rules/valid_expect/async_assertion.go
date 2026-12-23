@@ -3187,7 +3187,7 @@ func (r *AsyncAssertionResolver) isSourceOnlySafeNodeModuleExpr(expr *ast.Node, 
 		switch decl.Kind {
 		case ast.KindNamespaceImport, ast.KindImportClause:
 			imp := testFramework.FindImportDeclaration(decl)
-			if imp != nil && imp.ModuleSpecifier != nil && isNodeModuleSpecifier(imp.ModuleSpecifier.Text()) {
+			if specifier, ok := testFramework.ImportDeclarationModuleSpecifier(imp); ok && isNodeModuleSpecifier(specifier) {
 				matched = true
 			} else {
 				return false
@@ -3255,8 +3255,8 @@ func (r *AsyncAssertionResolver) isSourceOnlySafeCreateRequireExpr(expr *ast.Nod
 		switch decl.Kind {
 		case ast.KindImportSpecifier:
 			imp := testFramework.FindImportDeclaration(decl)
-			if imp != nil && imp.ModuleSpecifier != nil &&
-				isNodeModuleSpecifier(imp.ModuleSpecifier.Text()) &&
+			if specifier, ok := testFramework.ImportDeclarationModuleSpecifier(imp); ok &&
+				isNodeModuleSpecifier(specifier) &&
 				testFramework.ImportedSpecifierName(decl) == "createRequire" {
 				matched = true
 			} else {
@@ -3446,8 +3446,7 @@ func (r *AsyncAssertionResolver) testFrameworkNamespaceModuleSpec(node *ast.Node
 				continue
 			}
 			imp := testFramework.FindImportDeclaration(decl)
-			if imp != nil && imp.ModuleSpecifier != nil {
-				s := imp.ModuleSpecifier.Text()
+			if s, ok := testFramework.ImportDeclarationModuleSpecifier(imp); ok {
 				for _, m := range testFrameworkModuleNames {
 					if s == m {
 						res = cachedFrameworkNamespace{spec: s, ok: true}
@@ -3518,10 +3517,10 @@ func (r *AsyncAssertionResolver) frameworkExportFlags(sym *ast.Symbol) uint8 {
 				continue
 			}
 			imp := testFramework.FindImportDeclaration(decl)
-			if imp == nil || imp.ModuleSpecifier == nil {
+			spec, ok := testFramework.ImportDeclarationModuleSpecifier(imp)
+			if !ok {
 				continue
 			}
-			spec := imp.ModuleSpecifier.Text()
 			importedName := testFramework.ImportedSpecifierName(decl)
 			bit := frameworkExportBitForName(importedName)
 			if bit == 0 || r.isSourceOnlyAugmentedModuleExport(spec, importedName) {

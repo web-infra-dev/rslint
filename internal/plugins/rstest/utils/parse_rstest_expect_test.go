@@ -156,9 +156,10 @@ func parsedExpectError(message string) []rule_tester.InvalidTestCaseError {
 	return []rule_tester.InvalidTestCaseError{{MessageId: "parsedExpect", Message: message}}
 }
 
-// expectEntryInvariantProbe reports only when Entry and Head disagree, so the
-// corpus below passes as valid test cases and any violation surfaces as an
-// unexpected error rather than as a diff a reader has to spot.
+// expectEntryInvariantProbe reports only when Entry disagrees with Head/HeadTag
+// or when both Head and HeadTag are set, so the corpus below passes as valid
+// test cases and any violation surfaces as an unexpected error rather than as a
+// diff a reader has to spot.
 var expectEntryInvariantProbe = rule.Rule{
 	Name: "rstest/probe-expect-entry-invariant",
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
@@ -170,11 +171,13 @@ var expectEntryInvariantProbe = rule.Rule{
 					return
 				}
 				isStatic := parsed.Entry == rstestUtils.RstestExpectEntryStatic
-				if isStatic == (parsed.Head == nil) {
+				hasHead := parsed.Head != nil || parsed.HeadTag != nil
+				mutuallyExclusive := parsed.Head == nil || parsed.HeadTag == nil
+				if isStatic == !hasHead && mutuallyExclusive {
 					return
 				}
 				ctx.ReportNode(node, probeMessage("parsedExpect", fmt.Sprintf(
-					"invariant broken: entry=%s head=%t", parsed.Entry, parsed.Head != nil,
+					"invariant broken: entry=%s head=%t headTag=%t", parsed.Entry, parsed.Head != nil, parsed.HeadTag != nil,
 				)))
 			},
 		}
@@ -183,8 +186,8 @@ var expectEntryInvariantProbe = rule.Rule{
 
 // TestParseRstestExpectCallEntryInvariant pins the contract the entry kinds
 // exist to carry: Entry names a factory that actually ran, so it is static
-// exactly when there is no head. Rules rely on either field alone to decide
-// whether they are looking at a real assertion.
+// exactly when neither Head nor HeadTag is set, and Head and HeadTag are
+// mutually exclusive.
 func TestParseRstestExpectCallEntryInvariant(t *testing.T) {
 	shapes := []string{
 		`expect(x).toBe(1);`,
@@ -196,6 +199,14 @@ func TestParseRstestExpectCallEntryInvariant(t *testing.T) {
 		`expect.soft(x).toBe(1);`,
 		`expect.poll(fn).toBe(1);`,
 		`expect.element(l).toBeVisible();`,
+		"expect`hello`.toHaveLength(1);",
+		"expect.soft`hello`.toHaveLength(1);",
+		"expect.poll`hello`.toHaveLength(1);",
+		"expect.element`hello`.toBeVisible();",
+		"expect`value`();",
+		"expect`hello`.resolves.toHaveLength(1);",
+		"expect`hello`.assertions(1);",
+		"expect`hello`.extend({});",
 		`expect.soft.foo(1);`,
 		`expect.assertions(1);`,
 		`expect.hasAssertions();`,
@@ -219,6 +230,51 @@ func TestParseRstestExpectCallEntryInvariant(t *testing.T) {
 		fixtures.GetRootDir(), "tsconfig.json", t, &expectEntryInvariantProbe,
 		cases,
 		[]rule_tester.InvalidTestCase{},
+	)
+}
+
+var expectPromiseModifierProbe = rule.Rule{
+	Name: "rstest/probe-expect-promise-modifier",
+	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
+		analysis := rstestUtils.GetRstestCallAnalysis(ctx)
+		return rule.RuleListeners{
+			ast.KindCallExpression: func(node *ast.Node) {
+				parsed := analysis.ParseExpectCall(node)
+				if parsed == nil {
+					return
+				}
+				name := "none"
+				if entry := parsed.PromiseModifierEntry(); entry != nil {
+					name = entry.Name
+				}
+				ctx.ReportNode(node, probeMessage("parsedExpect", name))
+			},
+		}
+	},
+}
+
+func TestParseRstestExpectCallPromiseModifierEntry(t *testing.T) {
+	rule_tester.RunRuleTester(
+		fixtures.GetRootDir(), "tsconfig.json", t, &expectPromiseModifierProbe,
+		[]rule_tester.ValidTestCase{},
+		[]rule_tester.InvalidTestCase{
+			{
+				Code:   "expect`hello`.resolves.toHaveLength(1);",
+				Errors: parsedExpectError("resolves"),
+			},
+			{
+				Code:   "expect.soft`hello`.rejects.toThrow();",
+				Errors: parsedExpectError("rejects"),
+			},
+			{
+				Code:   "expect`hello`.toHaveLength(1);",
+				Errors: parsedExpectError("none"),
+			},
+			{
+				Code:   "expect.soft`hello`.toHaveLength(1);",
+				Errors: parsedExpectError("none"),
+			},
+		},
 	)
 }
 
@@ -949,6 +1005,116 @@ func TestParseRstestExpectCallSources(t *testing.T) {
 					"entry=expect head=true modifiers=[] matcher=ok reason=none static=false",
 				),
 			},
+			{
+				Code: "expect(1)`foo`.toBe(1);",
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "parsedExpect",
+					Message:   "entry=expect head=true modifiers=[] matcher= reason=matcher-not-found static=false",
+					Line:      1,
+					Column:    1,
+					EndLine:   1,
+					EndColumn: 10,
+				}},
+			},
+			{
+				Code: "expect(1).not`foo`.toBe(1);",
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "parsedExpect",
+					Message:   "entry=expect head=true modifiers=[] matcher= reason=matcher-not-called static=false",
+					Line:      1,
+					Column:    1,
+					EndLine:   1,
+					EndColumn: 10,
+				}},
+			},
+			{
+				Code: "expect(1)`foo`();",
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "parsedExpect",
+					Message:   "entry=expect head=true modifiers=[] matcher= reason=matcher-not-found static=false",
+					Line:      1,
+					Column:    1,
+					EndLine:   1,
+					EndColumn: 10,
+				}},
+			},
+			{
+				Code: "expect(a > b).toBe(true)`foo`();",
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "parsedExpect",
+					Message:   "entry=expect head=true modifiers=[] matcher=toBe reason=none static=false",
+					Line:      1,
+					Column:    1,
+					EndLine:   1,
+					EndColumn: 25,
+				}},
+			},
+			{
+				Code: "expect`hello`.toHaveLength(1);",
+				Errors: parsedExpectError(
+					"entry=expect head=false modifiers=[] matcher=toHaveLength reason=none static=false",
+				),
+			},
+			{
+				Code: "expect.soft`hello`.toHaveLength(1);",
+				Errors: parsedExpectError(
+					"entry=soft head=false modifiers=[] matcher=toHaveLength reason=none static=false",
+				),
+			},
+			{
+				Code: "expect.poll`hello`.toHaveLength(1);",
+				Errors: parsedExpectError(
+					"entry=static head=false modifiers=[] matcher= reason=modifier-unknown static=false",
+				),
+			},
+			{
+				Code: "expect.element`hello`.toBeVisible();",
+				Errors: parsedExpectError(
+					"entry=static head=false modifiers=[] matcher= reason=modifier-unknown static=false",
+				),
+			},
+			{
+				Code: "expect.poll`hello`[matcherName](1);",
+				Errors: parsedExpectError(
+					"entry=static head=false modifiers=[] matcher= reason=modifier-unknown static=false",
+				),
+			},
+			{
+				Code: "expect`hello`.resolves.toHaveLength(1);",
+				Errors: parsedExpectError(
+					"entry=expect head=false modifiers=[resolves] matcher=toHaveLength reason=none static=false",
+				),
+			},
+			{
+				Code: "expect`hello`.assertions(1);",
+				Errors: parsedExpectError(
+					"entry=expect head=false modifiers=[] matcher=assertions reason=none static=false",
+				),
+			},
+			{
+				Code: "expect`hello`.extend({});",
+				Errors: parsedExpectError(
+					"entry=expect head=false modifiers=[] matcher=extend reason=none static=false",
+				),
+			},
+			{
+				Code: "import.meta.rstest.expect`hello`.toHaveLength(1);",
+				Errors: parsedExpectError(
+					"entry=expect head=false modifiers=[] matcher=toHaveLength reason=none static=false",
+				),
+			},
+			{
+				Code: "test('t', ({ expect }) => { expect`hello`.toHaveLength(1); });",
+				Errors: parsedExpectError(
+					"entry=expect head=false modifiers=[] matcher=toHaveLength reason=none static=false",
+				),
+			},
+			{
+				Code: "expect`value`();",
+				Errors: parsedExpectError(
+					"entry=expect head=false modifiers=[] matcher= reason=matcher-not-found static=false",
+				),
+			},
 		},
 	)
 }
@@ -997,6 +1163,7 @@ func TestParseRstestExpectCallIgnoresForeignExpect(t *testing.T) {
 			{Code: `const { other: { expect } } = import.meta.rstest; expect(1).toBe(1);`},
 			{Code: `const [expect] = import.meta.rstest!; expect(1).toBe(1);`},
 			{Code: `import * as core from '@rstest/core'; const expect = 'other'; core[expect as any](1);`},
+			{Code: `import { expect } from (foo); expect(1).toBe(1);`},
 		},
 		[]rule_tester.InvalidTestCase{},
 	)
@@ -1068,6 +1235,7 @@ func TestIsRstestExpectCallRecognizesChaiPropertyStyleOnce(t *testing.T) {
 			{Code: "(import.meta.rstest!)`tag`.expect(1).toBe(1);"},
 			{Code: `(0, import.meta.rstest.expect)(1).toBe(1);`},
 			{Code: `(import.meta as any).rstest.expect(1).toBe(1);`},
+			{Code: `import { expect } from (foo); expect(1).toBe(1);`},
 		},
 		[]rule_tester.InvalidTestCase{
 			{Code: `expect(value).to.be.ok;`, Errors: expectCall},
@@ -1082,6 +1250,54 @@ func TestIsRstestExpectCallRecognizesChaiPropertyStyleOnce(t *testing.T) {
 			{Code: `import.meta.rstest!.expect(1)!.toBe(1);`, Errors: expectCall},
 			{Code: `import.meta.rstest.expect(1)[matcherName](1);`, Errors: expectCall},
 			{Code: `import.meta.rstest.expect(1).toBe(1)[key]();`, Errors: expectCall},
+			{
+				Code: "expect(1)`foo`.toBe(1);",
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "expectCall",
+					Message:   "expect=true",
+					Line:      1,
+					Column:    1,
+					EndLine:   1,
+					EndColumn: 10,
+				}},
+			},
+			{
+				Code: "expect(1).not`foo`.toBe(1);",
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "expectCall",
+					Message:   "expect=true",
+					Line:      1,
+					Column:    1,
+					EndLine:   1,
+					EndColumn: 10,
+				}},
+			},
+			{
+				Code: "expect(1)`foo`();",
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "expectCall",
+					Message:   "expect=true",
+					Line:      1,
+					Column:    1,
+					EndLine:   1,
+					EndColumn: 10,
+				}},
+			},
+			{
+				Code: "expect(a > b).toBe(true)`foo`();",
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "expectCall",
+					Message:   "expect=true",
+					Line:      1,
+					Column:    1,
+					EndLine:   1,
+					EndColumn: 25,
+				}},
+			},
+			{Code: "expect`hello`.toHaveLength(1);", Errors: expectCall},
+			{Code: "expect.soft`hello`.toHaveLength(1);", Errors: expectCall},
+			{Code: "import.meta.rstest.expect`hello`.toHaveLength(1);", Errors: expectCall},
+			{Code: "expect`value`();", Errors: expectCall},
 		},
 	)
 }

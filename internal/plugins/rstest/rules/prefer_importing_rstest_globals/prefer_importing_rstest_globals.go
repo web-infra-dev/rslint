@@ -310,7 +310,7 @@ func findImport(statements []*ast.Node) *ast.ImportDeclaration {
 			continue
 		}
 		declaration := statement.AsImportDeclaration()
-		if declaration == nil || declaration.ModuleSpecifier == nil || !rstestUtils.IsRstestCoreImportModule(declaration.ModuleSpecifier.Text()) {
+		if specifier, ok := testFramework.ImportDeclarationModuleSpecifier(declaration); !ok || !rstestUtils.IsRstestCoreImportModule(specifier) {
 			continue
 		}
 		if len(rstestUtils.NamedImportElements(declaration)) > 0 {

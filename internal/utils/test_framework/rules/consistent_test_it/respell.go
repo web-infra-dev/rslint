@@ -51,7 +51,7 @@ func RespellFixes(ctx rule.RuleContext, respell Respell) []rule.RuleFix {
 			continue
 		}
 		declaration := statement.AsImportDeclaration()
-		if !respell.IsModule(declaration.ModuleSpecifier.Text()) {
+		if specifier, ok := testFramework.ImportDeclarationModuleSpecifier(declaration); !ok || !respell.IsModule(specifier) {
 			continue
 		}
 		for _, element := range testFramework.NamedImportElements(declaration) {
@@ -91,7 +91,7 @@ func insertionPoint(sourceFile *ast.SourceFile, respell Respell, fallback *ast.N
 			continue
 		}
 		declaration := statement.AsImportDeclaration()
-		if !respell.IsModule(declaration.ModuleSpecifier.Text()) {
+		if specifier, ok := testFramework.ImportDeclarationModuleSpecifier(declaration); !ok || !respell.IsModule(specifier) {
 			continue
 		}
 		for _, element := range testFramework.NamedImportElements(declaration) {

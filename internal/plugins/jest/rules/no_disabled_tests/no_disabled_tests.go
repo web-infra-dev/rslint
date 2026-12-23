@@ -7,6 +7,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/plugins/jest/utils"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	testFramework "github.com/web-infra-dev/rslint/internal/utils/test_framework"
 	shared "github.com/web-infra-dev/rslint/internal/utils/test_framework/rules/no_disabled_tests"
 )
 
@@ -42,12 +43,8 @@ func isPendingCall(node *ast.Node, ctx rule.RuleContext) bool {
 			return false
 		}
 
-		importDecl := utils.FindImportDeclaration(decl)
-		if importDecl == nil || importDecl.ModuleSpecifier == nil {
-			return false
-		}
-
-		return importDecl.ModuleSpecifier.Text() == "@jest/globals"
+		specifier, ok := testFramework.ImportDeclarationModuleSpecifier(utils.FindImportDeclaration(decl))
+		return ok && specifier == "@jest/globals"
 	}
 
 	return true

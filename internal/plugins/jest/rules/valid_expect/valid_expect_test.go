@@ -272,6 +272,12 @@ func TestValidExpectRule(t *testing.T) {
 				},
 			},
 			{
+				Code: "expect(1)`foo`();",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "matcherNotFound", Column: 1, EndColumn: 10},
+				},
+			},
+			{
 				Code: "expect(true).resolves.not.exactly.toBeDefined();",
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "modifierUnknown", Column: 1, EndColumn: 48},

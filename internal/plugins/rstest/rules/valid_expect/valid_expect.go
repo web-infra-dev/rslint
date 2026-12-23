@@ -399,8 +399,11 @@ var ValidExpectRule = rule.Rule{
 					return
 				}
 
-				// Forms with no assertion factory carry no assertion, so argument
-				// and await checks do not apply.
+				// Forms without a call-expression assertion factory carry no
+				// callable factory arguments (and direct tagged-template inputs
+				// pass a template strings array, which throws synchronously on
+				// `.resolves`/`.rejects`), so argument and await checks do not
+				// apply.
 				if parsed.Head == nil || parsed.Head.Kind != ast.KindCallExpression {
 					return
 				}
