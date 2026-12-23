@@ -157,9 +157,14 @@ func isUseStrictDirective(stmt *ast.Node) bool {
 	return rslintUtils.GetStaticStringValue(expr) == "use strict"
 }
 
-func importNameFromSpecifier(spec *ast.ImportSpecifier) string {
+func importNameFromSpecifier(spec *ast.ImportSpecifier, isModule bool) string {
 	if spec == nil {
 		return ""
+	}
+
+	aliasSep := ": "
+	if isModule {
+		aliasSep = " as "
 	}
 
 	local, _ := accessorValue(spec.Name())
@@ -174,17 +179,17 @@ func importNameFromSpecifier(spec *ast.ImportSpecifier) string {
 		if local == "" {
 			return "'" + importedName + "'"
 		}
-		return "'" + importedName + "' as " + local
+		return "'" + importedName + "'" + aliasSep + local
 	default:
 		importName, _ := accessorValue(imported)
 		if local != "" && local != importName {
-			return importName + " as " + local
+			return importName + aliasSep + local
 		}
 		return importName
 	}
 }
 
-func collectExistingImportNames(importDecl *ast.ImportDeclaration, names *nameSet) {
+func collectExistingImportNames(importDecl *ast.ImportDeclaration, isModule bool, names *nameSet) {
 	if importDecl == nil || importDecl.ImportClause == nil {
 		return
 	}
@@ -204,7 +209,7 @@ func collectExistingImportNames(importDecl *ast.ImportDeclaration, names *nameSe
 		if el == nil || el.Kind != ast.KindImportSpecifier {
 			continue
 		}
-		names.add(importNameFromSpecifier(el.AsImportSpecifier()))
+		names.add(importNameFromSpecifier(el.AsImportSpecifier(), isModule))
 	}
 }
 
@@ -228,9 +233,14 @@ func requireAccessorValue(sourceFile *ast.SourceFile, node *ast.Node) (string, b
 	}
 }
 
-func collectExistingRequireNames(sourceFile *ast.SourceFile, binding *ast.Node, names *nameSet) {
+func collectExistingRequireNames(sourceFile *ast.SourceFile, binding *ast.Node, isModule bool, names *nameSet) {
 	if binding == nil || binding.Kind != ast.KindObjectBindingPattern {
 		return
+	}
+
+	aliasSep := ": "
+	if isModule {
+		aliasSep = " as "
 	}
 
 	pattern := binding.AsBindingPattern()
@@ -259,7 +269,7 @@ func collectExistingRequireNames(sourceFile *ast.SourceFile, binding *ast.Node, 
 		if be.Initializer == nil {
 			local, ok := requireAccessorValue(sourceFile, be.Name())
 			if ok && importName != local {
-				importName += ": " + local
+				importName += aliasSep + local
 			}
 		}
 		names.add(importName)
@@ -395,7 +405,7 @@ func buildAutofix(ctx rule.RuleContext, collected []string) []rule.RuleFix {
 	}
 
 	if importNode := findJestGlobalsImport(statements); importNode != nil {
-		collectExistingImportNames(importNode.AsImportDeclaration(), names)
+		collectExistingImportNames(importNode.AsImportDeclaration(), isModule, names)
 		return []rule.RuleFix{
 			rule.RuleFixReplace(ctx.SourceFile, importNode, createFixerImports(isModule, names.sortedJoined())),
 		}
@@ -403,7 +413,7 @@ func buildAutofix(ctx rule.RuleContext, collected []string) []rule.RuleFix {
 
 	if req := findJestGlobalsRequire(ctx.SourceFile, statements); req != nil {
 		if req.decl.Name() != nil && req.decl.Name().Kind == ast.KindObjectBindingPattern {
-			collectExistingRequireNames(ctx.SourceFile, req.decl.Name(), names)
+			collectExistingRequireNames(ctx.SourceFile, req.decl.Name(), isModule, names)
 		}
 		return []rule.RuleFix{
 			rule.RuleFixReplace(ctx.SourceFile, req.stmt, createFixerImports(isModule, names.sortedJoined())),

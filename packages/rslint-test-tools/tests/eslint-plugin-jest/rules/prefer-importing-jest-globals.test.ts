@@ -436,7 +436,6 @@ test("foo");`,
         import { describe, expect, test } from '@jest/globals';
 ` + testSetup,
         ],
-        // Known existing defect: this module-mode autofix emits invalid ESM alias syntax.
         // Original upstream output: "\n        const { describe: context, expect, test } = require('@jest/globals');\n        context(\"suite\", () => {\n          test(\"foo\");\n          expect(true).toBeDefined();\n        })\n      "
         [
           `
@@ -451,15 +450,13 @@ test("foo");`,
           11,
           15,
           `
-        import { describe: context, expect, test } from '@jest/globals';
+        import { describe as context, expect, test } from '@jest/globals';
         context("suite", () => {
           test("foo");
           expect(true).toBeDefined();
         })
      \u0020`,
-          'Known defect in jest/prefer-importing-jest-globals: module-mode autofix emits CJS colon alias `describe: context` inside ESM import (TS1005).',
         ],
-        // Known existing defect: this module-mode autofix emits invalid ESM alias syntax.
         // Original upstream output: "\n        const { describe, describe: context, expect, test } = require('@jest/globals');\n        describe(\"something\", () => {\n          context(\"suite\", () => {\n            test(\"foo\");\n            expect(true).toBeDefined();\n          })\n        })\n      "
         [
           `
@@ -476,7 +473,7 @@ test("foo");`,
           9,
           17,
           `
-        import { describe, describe: context, expect, test } from '@jest/globals';
+        import { describe, describe as context, expect, test } from '@jest/globals';
         describe("something", () => {
           context("suite", () => {
             test("foo");
@@ -484,7 +481,6 @@ test("foo");`,
           })
         })
      \u0020`,
-          'Known defect in jest/prefer-importing-jest-globals: module-mode autofix emits CJS colon alias `describe: context` inside ESM import (TS1005).',
         ],
         // Original upstream output: "\n        const { describe, expect, test } = require('@jest/globals');\n        describe(\"something\", () => {\n          context(\"suite\", () => {\n            test(\"foo\");\n            expect(true).toBeDefined();\n          })\n        })\n      "
         [
@@ -703,22 +699,10 @@ describe("suite", () => {
         })
      \u0020`,
         ],
-      ] as readonly (readonly [
-        string,
-        string,
-        number,
-        number,
-        number,
-        string,
-        string?,
-      ])[]
+      ] as const
     ).map(
-      (
-        [code, message, line, column, endColumn, output, skip],
-        index,
-      ): TestCase => ({
+      ([code, message, line, column, endColumn, output], index): TestCase => ({
         name: `run 0 invalid ${index + 6}`,
-        ...(skip ? { skip } : {}),
         code,
         errors: [
           {

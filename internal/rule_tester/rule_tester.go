@@ -1,6 +1,7 @@
 package rule_tester
 
 import (
+	"fmt"
 	"slices"
 	"strconv"
 	"sync"
@@ -197,13 +198,15 @@ func RunRuleTester(root Root, tsconfigPath string, t *testing.T, r *rule.Rule, v
 		}
 	}
 
-	runLinter := func(t *testing.T, code string, rawOptions any, settings map[string]interface{}, languageOptions rule.LanguageOptions, rawGlobals map[string]any, tsconfigPathOverride string, fileName string) []rule.RuleDiagnostic {
+	type preparedLintRun struct {
+		sourceFile *ast.SourceFile
+		lintPlan   *linter.LintPlan
+	}
+
+	prepareLintRun := func(t *testing.T, code string, rawOptions any, settings map[string]interface{}, languageOptions rule.LanguageOptions, rawGlobals map[string]any, tsconfigPathOverride string, fileName string) preparedLintRun {
 		options := ResolveTestCaseOptions(t, r, rawOptions)
 		globals := resolveTestCaseGlobals(t, rawGlobals)
 		languageOptions = resolveTestCaseLanguageOptions(t, languageOptions)
-
-		var diagnosticsMu sync.Mutex
-		diagnostics := make([]rule.RuleDiagnostic, 0, 3)
 
 		fs := hostfs.NewOverlayVFS(root.FS, map[string]string{tspath.ResolvePath(root.Dir, fileName): code})
 		host := hostfs.CreateCompilerHost(root.Dir, fs)
@@ -250,11 +253,21 @@ func RunRuleTester(root Root, tsconfigPath string, t *testing.T, r *rule.Rule, v
 		})
 		assert.NilError(t, err, "error preparing lint plan. code:\n", code)
 
-		_, err = linter.RunLinter(linter.RunLinterOptions{
+		return preparedLintRun{
+			sourceFile: sourceFile,
+			lintPlan:   lintPlan,
+		}
+	}
+
+	executeLintPlan := func(t *testing.T, lintPlan *linter.LintPlan, code string, demand rule.EditDemand) []rule.RuleDiagnostic {
+		var diagnosticsMu sync.Mutex
+		diagnostics := make([]rule.RuleDiagnostic, 0, 3)
+
+		_, err := linter.RunLinter(linter.RunLinterOptions{
 			SingleThreaded: true,
 			LintPlan:       lintPlan,
 			Consumer: rule.DiagnosticConsumer{
-				Demand: rule.EditDemandAll,
+				Demand: demand,
 				Report: func(diagnostic rule.RuleDiagnostic) {
 					diagnosticsMu.Lock()
 					defer diagnosticsMu.Unlock()
@@ -263,7 +276,6 @@ func RunRuleTester(root Root, tsconfigPath string, t *testing.T, r *rule.Rule, v
 				},
 			},
 		})
-
 		assert.NilError(t, err, "error running linter. code:\n", code)
 
 		return diagnostics
@@ -278,7 +290,13 @@ func RunRuleTester(root Root, tsconfigPath string, t *testing.T, r *rule.Rule, v
 
 			fileName := resolveTestCaseFileName(testCase.FileName, testCase.Tsx)
 
-			diagnostics := runLinter(t, testCase.Code, testCase.Options, testCase.Settings, testCase.LanguageOptions, testCase.Globals, testCase.TSConfig, fileName)
+			run := prepareLintRun(t, testCase.Code, testCase.Options, testCase.Settings, testCase.LanguageOptions, testCase.Globals, testCase.TSConfig, fileName)
+			diagnostics := executeLintPlan(t, run.lintPlan, testCase.Code, rule.EditDemandAll)
+			reportInvariantViolations(t, validateDiagnosticRanges(testCase.Code, diagnostics))
+
+			diagnosticsNone := executeLintPlan(t, run.lintPlan, testCase.Code, rule.EditDemandNone)
+			reportInvariantViolations(t, validateEditDemandInvariance(diagnostics, diagnosticsNone))
+
 			if len(diagnostics) != 0 {
 				// TODO: pretty errors
 				t.Errorf("Expected valid test case not to contain errors. Code:\n%v", testCase.Code)
@@ -298,16 +316,28 @@ func RunRuleTester(root Root, tsconfigPath string, t *testing.T, r *rule.Rule, v
 				t.SkipNow()
 			}
 
+			var initialSourceFile *ast.SourceFile
 			var initialDiagnostics []rule.RuleDiagnostic
 			outputs := make([]string, 0, 1)
 			code := testCase.Code
 
 			fileName := resolveTestCaseFileName(testCase.FileName, testCase.Tsx)
 
-			for i := range 10 {
-				diagnostics := runLinter(t, code, testCase.Options, testCase.Settings, testCase.LanguageOptions, testCase.Globals, testCase.TSConfig, fileName)
-				if i == 0 {
+			for pass := range 10 {
+				run := prepareLintRun(t, code, testCase.Options, testCase.Settings, testCase.LanguageOptions, testCase.Globals, testCase.TSConfig, fileName)
+				diagnostics := executeLintPlan(t, run.lintPlan, code, rule.EditDemandAll)
+				reportInvariantViolations(t, validateDiagnosticRanges(code, diagnostics))
+				if pass == 0 {
+					initialSourceFile = run.sourceFile
 					initialDiagnostics = diagnostics
+
+					diagnosticsNone := executeLintPlan(t, run.lintPlan, code, rule.EditDemandNone)
+					reportInvariantViolations(t, validateEditDemandInvariance(diagnostics, diagnosticsNone))
+
+					if hasAnyEdits(diagnostics) {
+						diagnosticsRepeat := executeLintPlan(t, run.lintPlan, code, rule.EditDemandAll)
+						reportInvariantViolations(t, validateDeterminism(diagnostics, diagnosticsRepeat))
+					}
 				}
 
 				fixedCode, _, fixed := linter.ApplyRuleFixes(code, diagnostics)
@@ -317,6 +347,11 @@ func RunRuleTester(root Root, tsconfigPath string, t *testing.T, r *rule.Rule, v
 				}
 				code = fixedCode
 				outputs = append(outputs, fixedCode)
+
+				if msg := validateReparseOutput(fmt.Sprintf("Autofix pass %d output", pass+1), fixedCode, initialSourceFile); msg != "" {
+					t.Error(msg)
+					break
+				}
 			}
 
 			if len(testCase.Output) == len(outputs) {
@@ -325,6 +360,26 @@ func RunRuleTester(root Root, tsconfigPath string, t *testing.T, r *rule.Rule, v
 				}
 			} else {
 				t.Errorf("Expected to have %v outputs but had %v: %v", len(testCase.Output), len(outputs), outputs)
+			}
+
+			// Validate suggestion outputs re-parse cleanly for every emitted
+			// diagnostic, even if the expected error count or messageId mismatches.
+			verifiedSuggestionOutputs := make(map[string]struct{})
+			for dIdx, diagnostic := range initialDiagnostics {
+				if diagnostic.Suggestions == nil {
+					continue
+				}
+				for sIdx, suggestion := range *diagnostic.Suggestions {
+					output, _, _ := linter.ApplyRuleFixes(testCase.Code, []rule.RuleSuggestion{suggestion})
+					if _, checked := verifiedSuggestionOutputs[output]; checked {
+						continue
+					}
+					label := fmt.Sprintf("Suggestion %d (%s) of diagnostic %d (%s) output", sIdx, suggestion.Message.Id, dIdx, diagnostic.Message.Id)
+					if msg := validateReparseOutput(label, output, initialSourceFile); msg != "" {
+						t.Error(msg)
+					}
+					verifiedSuggestionOutputs[output] = struct{}{}
+				}
 			}
 
 			if len(initialDiagnostics) != len(testCase.Errors) {

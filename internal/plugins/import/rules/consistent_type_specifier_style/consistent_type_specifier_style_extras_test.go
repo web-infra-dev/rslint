@@ -21,6 +21,7 @@ func TestConsistentTypeSpecifierStyleEditDemand(t *testing.T) {
 		noFix              bool
 	}{
 		{"inline", `import type {Foo, Bar} from 'module';`, "prefer-inline", 1, false},
+		{"inline default with named", `import type Foo, {Bar} from 'module';`, "prefer-inline", 1, true},
 		{"all type", `import {type Foo, type Bar} from 'module';`, "prefer-top-level", 1, false},
 		{"mixed", `import {Value, type Foo, type Bar} from 'module';`, "prefer-top-level", 2, false},
 		{"default", `import Value, {type Foo, type Bar} from 'module';`, "prefer-top-level", 2, false},
@@ -429,6 +430,42 @@ import type {Bar} from 'Bar';`},
 				Output:  []string{"import type {\"/*Foo*/\" as Foo} from \"https://m\";"},
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "preferTopLevel", Message: "Prefer using a top-level type-only import instead of inline type specifiers.", Line: 1, Column: 1, EndLine: 1, EndColumn: 51},
+				},
+			},
+			{
+				// combined default and named type-only import has no single-statement inline fix in TypeScript.
+				Code:    "import type Foo, {Bar} from 'Foo';",
+				Options: []any{"prefer-inline"},
+				Output:  nil,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "preferInline", Message: "Prefer using inline type specifiers instead of a top-level type-only import.", Line: 1, Column: 1, EndLine: 1, EndColumn: 35},
+				},
+			},
+			{
+				// combined default and already-inline named specifier also withholds autofix.
+				Code:    "import type Foo, {type Bar} from 'Foo';",
+				Options: []any{"prefer-inline"},
+				Output:  nil,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "preferInline", Message: "Prefer using inline type specifiers instead of a top-level type-only import.", Line: 1, Column: 1, EndLine: 1, EndColumn: 40},
+				},
+			},
+			{
+				// redundant inline `type` inside top-level `import type` must not be duplicated into `type type`.
+				Code:    "import type {type Bar, Foo} from 'Foo';",
+				Options: []any{"prefer-inline"},
+				Output:  []string{"import  {type Bar, type Foo} from 'Foo';"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "preferInline", Message: "Prefer using inline type specifiers instead of a top-level type-only import.", Line: 1, Column: 1, EndLine: 1, EndColumn: 40},
+				},
+			},
+			{
+				// single redundant inline `type` inside top-level `import type` only removes top-level `type`.
+				Code:    "import type {type Bar} from 'Foo';",
+				Options: []any{"prefer-inline"},
+				Output:  []string{"import  {type Bar} from 'Foo';"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "preferInline", Message: "Prefer using inline type specifiers instead of a top-level type-only import.", Line: 1, Column: 1, EndLine: 1, EndColumn: 35},
 				},
 			},
 		},

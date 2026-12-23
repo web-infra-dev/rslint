@@ -135,7 +135,7 @@ func TestPreferModuleExtras(t *testing.T) {
 			Errors: []rule_tester.InvalidTestCaseError{
 				{MessageId: "error/identifier", Message: "Do not use \"__filename\".", Line: 1, Column: 5, EndLine: 1, EndColumn: 15,
 					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
-						{MessageId: "suggestion/import-meta-filename", Output: "new import.meta.filename[__dirname](\"x\");"},
+						{MessageId: "suggestion/import-meta-filename", Output: "new (import.meta.filename)[__dirname](\"x\");"},
 						{MessageId: "suggestion/import-meta-url-to-filename", Output: "new (url.fileURLToPath(import.meta.url))[__dirname](\"x\");"},
 					}},
 				{MessageId: "error/identifier", Message: "Do not use \"__dirname\".", Line: 1, Column: 16, EndLine: 1, EndColumn: 25,
@@ -410,7 +410,7 @@ func TestPreferModuleExtras(t *testing.T) {
 		}},
 		{Code: "new __dirname`text`;", FileName: "review.js", Errors: []rule_tester.InvalidTestCaseError{
 			{MessageId: "error/identifier", Message: "Do not use \"__dirname\".", Line: 1, Column: 5, EndLine: 1, EndColumn: 14, Suggestions: []rule_tester.InvalidTestCaseSuggestion{
-				{MessageId: "suggestion/import-meta-dirname", Output: "new import.meta.dirname`text`;"},
+				{MessageId: "suggestion/import-meta-dirname", Output: "new (import.meta.dirname)`text`;"},
 				{MessageId: "suggestion/import-meta-url-to-dirname", Output: "new (path.dirname(url.fileURLToPath(import.meta.url)))`text`;"},
 			}},
 		}},
@@ -422,8 +422,20 @@ func TestPreferModuleExtras(t *testing.T) {
 		}},
 		{Code: "new __filename.tag`text`;", FileName: "review.js", Errors: []rule_tester.InvalidTestCaseError{
 			{MessageId: "error/identifier", Message: "Do not use \"__filename\".", Line: 1, Column: 5, EndLine: 1, EndColumn: 15, Suggestions: []rule_tester.InvalidTestCaseSuggestion{
-				{MessageId: "suggestion/import-meta-filename", Output: "new import.meta.filename.tag`text`;"},
+				{MessageId: "suggestion/import-meta-filename", Output: "new (import.meta.filename).tag`text`;"},
 				{MessageId: "suggestion/import-meta-url-to-filename", Output: "new (url.fileURLToPath(import.meta.url)).tag`text`;"},
+			}},
+		}},
+		{Code: "new __filename();", FileName: "review.js", Errors: []rule_tester.InvalidTestCaseError{
+			{MessageId: "error/identifier", Message: "Do not use \"__filename\".", Line: 1, Column: 5, EndLine: 1, EndColumn: 15, Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+				{MessageId: "suggestion/import-meta-filename", Output: "new (import.meta.filename)();"},
+				{MessageId: "suggestion/import-meta-url-to-filename", Output: "new (url.fileURLToPath(import.meta.url))();"},
+			}},
+		}},
+		{Code: "new __dirname.constructor(\"text\");", FileName: "review.mjs", Errors: []rule_tester.InvalidTestCaseError{
+			{MessageId: "error/identifier", Message: "Do not use \"__dirname\".", Line: 1, Column: 5, EndLine: 1, EndColumn: 14, Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+				{MessageId: "suggestion/import-meta-dirname", Output: "new (import.meta.dirname).constructor(\"text\");"},
+				{MessageId: "suggestion/import-meta-url-to-dirname", Output: "new (path.dirname(url.fileURLToPath(import.meta.url))).constructor(\"text\");"},
 			}},
 		}},
 		{Code: "new __filename!.constructor();", FileName: "review.ts", Errors: []rule_tester.InvalidTestCaseError{
