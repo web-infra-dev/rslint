@@ -212,11 +212,14 @@ func GetFunctionHeadLoc(sourceFile *ast.SourceFile, node *ast.Node) core.TextRan
 			}
 		}
 		// Start scanning for the parameters `(` after any decorator factory
-		// (e.g. `@dec()`) and after the method name. Nameless constructors
-		// fall back to the first token after the decorators.
+		// (e.g. `@dec()`), after the method name, and after any type parameter
+		// list (so a `(` inside `<T extends () => void>` is not matched).
 		searchFrom := start.Pos()
 		if name := node.Name(); name != nil {
 			searchFrom = name.End()
+		}
+		if tpEnd := typeParametersEnd(node); tpEnd > searchFrom {
+			searchFrom = tpEnd
 		}
 		if parenPos := findOpenParenPosFrom(sourceFile, searchFrom, node.End()); parenPos >= 0 {
 			return start.WithEnd(parenPos)
@@ -934,8 +937,6 @@ func holdsFunctionValue(parent *ast.Node) bool {
 func openingParenOfParamsPos(sourceFile *ast.SourceFile, node *ast.Node) int {
 	af := node.AsArrowFunction()
 	if af.Parameters == nil || len(af.Parameters.Nodes) != 1 {
-		// A type parameter constraint can hold the first `(`, as upstream's
-		// unfiltered token scan does too.
 		if parenPos := findOpenParenPos(sourceFile, node); parenPos >= 0 {
 			return parenPos
 		}
@@ -950,9 +951,28 @@ func openingParenOfParamsPos(sourceFile *ast.SourceFile, node *ast.Node) int {
 	return paramStart
 }
 
-// findOpenParenPos finds the position of the first '(' token in a function node.
+// typeParametersEnd returns the end position of the last source-authored type
+// parameter on node (excluding JSDoc @template nodes), or -1 if none exist.
+func typeParametersEnd(node *ast.Node) int {
+	end := -1
+	for _, tp := range node.TypeParameters() {
+		if tp != nil && !IsJSDocSyntaxNode(tp) && tp.End() > end {
+			end = tp.End()
+		}
+	}
+	return end
+}
+
+// findOpenParenPos finds the position of the parameter-list '(' token in a
+// function node, starting after any source-authored type parameter list so a
+// '(' inside `<T extends () => void>` or `<T = () => void>` is skipped
+// (matching ESLint's astUtils.getOpeningParenOfParams).
 func findOpenParenPos(sourceFile *ast.SourceFile, node *ast.Node) int {
-	return findOpenParenPosFrom(sourceFile, node.Pos(), node.End())
+	start := node.Pos()
+	if tpEnd := typeParametersEnd(node); tpEnd > start {
+		start = tpEnd
+	}
+	return findOpenParenPosFrom(sourceFile, start, node.End())
 }
 
 // findOpenParenPosFrom scans for the first '(' token within [start, end).
@@ -1043,16 +1063,41 @@ func IsArrayMethodCallWithPredicate(
 	typeChecker *checker.Checker,
 	node *ast.CallExpression,
 ) bool {
-	if !ast.IsAccessExpression(node.Expression) {
+	if node == nil {
+		return false
+	}
+	callee := ESTreeCallCallee(node.Expression)
+	if callee == nil || !ast.IsAccessExpression(callee) {
 		return false
 	}
 
-	propertyName, ok := checker.Checker_getAccessedPropertyName(typeChecker, node.Expression)
-	if !ok || !slices.Contains(arrayPredicateFunctions, propertyName) {
+	propertyName, ok := AccessExpressionStaticName(callee)
+	if !ok {
 		return false
 	}
 
-	t := GetConstrainedTypeAtLocation(typeChecker, node.Expression.Expression())
+	return IsArrayMethodCallWithPredicateName(typeChecker, callee, propertyName)
+}
+
+// IsArrayMethodCallWithPredicateName checks whether an already-unwrapped access
+// expression with a statically resolved propertyName invokes an array predicate
+// method (every, filter, find, findIndex, findLast, findLastIndex, some) on an
+// array or tuple receiver. Rules with access to staticeval should resolve
+// computed keys via staticeval and pass the resulting name here (see
+// typescriptutil.IsArrayMethodCallWithPredicate).
+func IsArrayMethodCallWithPredicateName(
+	typeChecker *checker.Checker,
+	callee *ast.Node,
+	propertyName string,
+) bool {
+	if typeChecker == nil || callee == nil || !ast.IsAccessExpression(callee) {
+		return false
+	}
+	if !slices.Contains(arrayPredicateFunctions, propertyName) {
+		return false
+	}
+
+	t := GetConstrainedTypeAtLocation(typeChecker, callee.Expression())
 	return TypeRecurser(t, func(t *checker.Type) bool {
 		return checker.Checker_isArrayOrTupleType(typeChecker, t)
 	})
@@ -1190,11 +1235,17 @@ func isUnsafeAssignmentWorker(
 			return nil, nil, false
 		}
 
-		if senderNode != nil && ast.IsNewExpression(senderNode) && ast.IsIdentifier(senderNode.Expression()) && senderNode.Expression().Text() == "Map" && len(senderNode.Arguments()) == 0 && senderNode.TypeArguments() == nil {
-			// special case to handle `new Map()`
-			// unfortunately Map's default empty constructor is typed to return `Map<any, any>` :(
-			// https://github.com/typescript-eslint/typescript-eslint/issues/2109#issuecomment-634144396
-			return nil, nil, false
+		if senderNode != nil {
+			unwrapped := ast.SkipParentheses(senderNode)
+			if unwrapped != nil && ast.IsNewExpression(unwrapped) && unwrapped.Expression() != nil {
+				callee := ast.SkipParentheses(unwrapped.Expression())
+				if callee != nil && ast.IsIdentifier(callee) && callee.Text() == "Map" && len(unwrapped.Arguments()) == 0 && unwrapped.TypeArguments() == nil {
+					// special case to handle `new Map()`
+					// unfortunately Map's default empty constructor is typed to return `Map<any, any>` :(
+					// https://github.com/typescript-eslint/typescript-eslint/issues/2109#issuecomment-634144396
+					return nil, nil, false
+				}
+			}
 		}
 
 		typeArguments := checker.Checker_getTypeArguments(typeChecker, t)
@@ -1597,25 +1648,49 @@ const (
  * or PropertyDefinition node, with handling for computed property names.
  */
 func GetNameFromMember(sourceFile *ast.SourceFile, member *ast.Node) (string, MemberNameType) {
+	if member == nil {
+		return "", MemberNameTypeExpression
+	}
 	switch member.Kind {
 	case ast.KindIdentifier:
 		return member.AsIdentifier().Text, MemberNameTypeNormal
 	case ast.KindPrivateIdentifier:
 		return member.AsPrivateIdentifier().Text, MemberNameTypePrivate
+	case ast.KindStringLiteral, ast.KindNumericLiteral, ast.KindBigIntLiteral:
+		if text, ok := GetStaticExpressionValue(member); ok {
+			return formatLiteralMemberName(text)
+		}
 	case ast.KindComputedPropertyName:
-		expr := member.AsComputedPropertyName().Expression
-		// TODO(port): support boolean keywords, null keywords, etc
-		if ast.IsLiteralExpression(expr) {
-			text := expr.Text()
-			if !scanner.IsValidIdentifier(text) {
-				return "\"" + text + "\"", MemberNameTypeQuoted
+		expr := ast.SkipParentheses(member.AsComputedPropertyName().Expression)
+		if expr != nil {
+			if IsESTreeLiteralKind(expr.Kind) {
+				if text, ok := GetStaticExpressionValue(expr); ok {
+					return formatLiteralMemberName(text)
+				}
 			}
-			return text, MemberNameTypeNormal
+			// Mirror @typescript-eslint's getNameFromMember, where ESTree's
+			// `member.key` is the inner expression without `[` / `]` or
+			// surrounding whitespace.
+			if sourceFile == nil {
+				return "", MemberNameTypeExpression
+			}
+			r := TrimNodeTextRange(sourceFile, expr)
+			return sourceFile.Text()[r.Pos():r.End()], MemberNameTypeExpression
 		}
 	}
 
+	if sourceFile == nil {
+		return "", MemberNameTypeExpression
+	}
 	r := TrimNodeTextRange(sourceFile, member)
 	return sourceFile.Text()[r.Pos():r.End()], MemberNameTypeExpression
+}
+
+func formatLiteralMemberName(text string) (string, MemberNameType) {
+	if !scanner.IsValidIdentifier(text) {
+		return "\"" + text + "\"", MemberNameTypeQuoted
+	}
+	return text, MemberNameTypeNormal
 }
 
 // GetPropertyDisplayName resolves a property-name node to the diagnostic name
@@ -1946,6 +2021,10 @@ func GetStaticExpressionValue(node *ast.Node) (string, bool) {
 	if node == nil {
 		return "", false
 	}
+	node = ast.SkipParentheses(node)
+	if node == nil {
+		return "", false
+	}
 	switch node.Kind {
 	case ast.KindStringLiteral:
 		return node.AsStringLiteral().Text, true
@@ -2141,11 +2220,56 @@ func IsIntegerElementAccess(node *ast.Node) bool {
 		return false
 	}
 
-	value, err := strconv.ParseFloat(argument.AsNumericLiteral().Text, 64)
-	if err != nil || math.IsInf(value, 0) || math.IsNaN(value) {
+	value, ok := parseNumericLiteralFloat(argument.AsNumericLiteral().Text)
+	if !ok || math.IsInf(value, 0) || math.IsNaN(value) {
 		return false
 	}
 	return value == math.Trunc(value)
+}
+
+func parseNumericLiteralFloat(text string) (float64, bool) {
+	if text == "" || ecmascript.StringTrim(text) != text {
+		return 0, false
+	}
+	// NumericLiteral tokens never carry a leading sign (signs are parsed as
+	// PrefixUnaryExpression) or named values such as "Infinity"/"NaN".
+	first := text[0]
+	if (first < '0' || first > '9') && first != '.' {
+		return 0, false
+	}
+	if strings.ContainsRune(text, '_') {
+		cleaned, ok := stripNumericSeparators(text)
+		if !ok {
+			return 0, false
+		}
+		text = cleaned
+	}
+	return ecmascript.StringToNumber(text)
+}
+
+func stripNumericSeparators(text string) (string, bool) {
+	isHex := len(text) >= 2 && text[0] == '0' && (text[1] == 'x' || text[1] == 'X')
+	var b strings.Builder
+	b.Grow(len(text))
+	for i := range len(text) {
+		if text[i] != '_' {
+			b.WriteByte(text[i])
+			continue
+		}
+		if i == 0 || i == len(text)-1 ||
+			!isNumericSeparatorDigit(text[i-1], isHex) ||
+			!isNumericSeparatorDigit(text[i+1], isHex) {
+			return "", false
+		}
+	}
+	return b.String(), true
+}
+
+func isNumericSeparatorDigit(ch byte, isHex bool) bool {
+	if ch >= '0' && ch <= '9' {
+		return true
+	}
+	return isHex && ((ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F'))
 }
 
 // AccessExpressionObject returns the object expression of an access expression.
@@ -2943,15 +3067,20 @@ func (c *tokenComparator) sameTokensInRange(aStart, aEnd, bStart, bEnd int) bool
 // `Object.defineProperty` / `Reflect.defineProperty`, mutation targets in
 // `Object.assign`, and similar well-known API calls.
 func IsArgumentOfSpecificCall(node *ast.Node, index int, objectName, methodName string) bool {
-	if node == nil || node.Parent == nil || node.Parent.Kind != ast.KindCallExpression {
+	if node == nil || index < 0 {
 		return false
 	}
-	call := node.Parent.AsCallExpression()
+	parent := ESTreeParent(node)
+	if parent == nil || parent.Kind != ast.KindCallExpression {
+		return false
+	}
+	call := parent.AsCallExpression()
 	if call.Arguments == nil {
 		return false
 	}
 	args := call.Arguments.Nodes
-	if index < 0 || index >= len(args) || args[index] != node {
+	unwrapped := ESTreeRuntimeExpression(node)
+	if unwrapped == nil || index >= len(args) || ESTreeRuntimeExpression(args[index]) != unwrapped {
 		return false
 	}
 	return IsSpecificMemberAccess(call.Expression, objectName, methodName)

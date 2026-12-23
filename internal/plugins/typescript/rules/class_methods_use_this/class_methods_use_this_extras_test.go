@@ -547,11 +547,12 @@ class C implements I {
 			},
 
 			// ---- Dimension 4: getOpeningParenOfParams ends the head loc ----
-			// A single-parameter arrow takes the token right before the parameter,
-			// so a type parameter constraint's `(` never ends the range, while a
-			// wrapping `(` does and `async` leaves the parameter as the boundary.
-			// Every other arrow takes the first `(` of the node, which a constraint
-			// can own.
+			// GetFunctionHeadLoc skips the type parameter list (`<T extends (...)>`)
+			// before locating the parameter list's opening `(` per ESLint 10.17.0's
+			// `getOpeningParenOfParams`, so a constraint's `(` never truncates the
+			// range for 0-, 1-, or multi-parameter generic arrows, while a wrapping
+			// `(` on a single-parameter arrow still bounds the head and `async`
+			// leaves the parameter as the boundary.
 			{
 				Code: `class C { f = <T extends (string | number)>(x: T) => { a; } }`,
 				Errors: []rule_tester.InvalidTestCaseError{
@@ -568,7 +569,7 @@ class C implements I {
 					{
 						MessageId: "missingThis",
 						Message:   "Expected 'this' to be used by class method 'f'.",
-						Line:      1, Column: 11, EndLine: 1, EndColumn: 26,
+						Line:      1, Column: 11, EndLine: 1, EndColumn: 44,
 					},
 				},
 			},
@@ -578,7 +579,7 @@ class C implements I {
 					{
 						MessageId: "missingThis",
 						Message:   "Expected 'this' to be used by class method 'f'.",
-						Line:      1, Column: 11, EndLine: 1, EndColumn: 26,
+						Line:      1, Column: 11, EndLine: 1, EndColumn: 44,
 					},
 				},
 			},

@@ -218,8 +218,55 @@ func compoundStatementContainsBooleanIf(node *ast.Node) bool {
 }
 
 type reachabilityState struct {
-	eslintReachable map[*ast.Node]bool
-	cfgRoots        map[*ast.Node]bool
+	eslintReachable    map[*ast.Node]bool
+	cfgRoots           map[*ast.Node]bool
+	handledCatch       map[*ast.Node]bool
+	suppressedSubtrees map[*ast.Node]bool
+	throwCache         utils.BlockThrowCache
+}
+
+func (s *reachabilityState) markCheckedCatch(catchClause *ast.Node) {
+	if catchClause == nil {
+		return
+	}
+	if s.handledCatch == nil {
+		s.handledCatch = make(map[*ast.Node]bool)
+	}
+	s.handledCatch[catchClause] = true
+}
+
+func (s *reachabilityState) suppressSubtree(node *ast.Node) {
+	if node == nil {
+		return
+	}
+	if s.suppressedSubtrees == nil {
+		s.suppressedSubtrees = make(map[*ast.Node]bool)
+	}
+	s.suppressedSubtrees[node] = true
+}
+
+func (s *reachabilityState) markHandledCatch(catchClause *ast.Node, catchBlock *ast.Node) {
+	s.markCheckedCatch(catchClause)
+	s.suppressSubtree(catchBlock)
+}
+
+// inUnreachableSubtree reports whether node sits inside an already-reported
+// unreachable catch block or trailing statement after a clean-terminating try,
+// stopping at nested code-path roots (functions, class static blocks, files)
+// so unreachable statements inside nested function bodies are still reported.
+func (s *reachabilityState) inUnreachableSubtree(node *ast.Node) bool {
+	if len(s.suppressedSubtrees) == 0 {
+		return false
+	}
+	for current := node; current != nil; current = current.Parent {
+		if s.suppressedSubtrees[current] {
+			return true
+		}
+		if isCodePathRoot(current) {
+			return false
+		}
+	}
+	return false
 }
 
 func (s *reachabilityState) ensureCFG(root *ast.Node) {
@@ -279,6 +326,7 @@ var NoUnreachableRule = rule.Rule{
 			var rangeEnd *ast.Node   // last unreachable stmt in current consecutive group
 			synthetic := false
 			syntheticReachable := false
+			afterCleanTry := false
 
 			flush := func() {
 				if rangeStart != nil {
@@ -299,7 +347,7 @@ var NoUnreachableRule = rule.Rule{
 				}
 				normalCompletion := true
 				candidateNeedsCompensation := false
-				if !rootUsesCFG && (!synthetic || syntheticReachable) {
+				if !afterCleanTry && !rootUsesCFG && (!synthetic || syntheticReachable) {
 					needsCFG := false
 					if isBooleanLiteralIf(stmt) {
 						var flat bool
@@ -322,8 +370,8 @@ var NoUnreachableRule = rule.Rule{
 					}
 				}
 
-				reachable := !state.isUnreachable(stmt)
-				if synthetic {
+				reachable := !afterCleanTry && !state.isUnreachable(stmt)
+				if !afterCleanTry && synthetic {
 					reachable = syntheticReachable
 				}
 
@@ -333,6 +381,9 @@ var NoUnreachableRule = rule.Rule{
 						// but are not reported themselves
 						flush()
 					} else {
+						if afterCleanTry {
+							state.suppressSubtree(stmt)
+						}
 						if rangeStart == nil {
 							rangeStart = stmt
 						}
@@ -340,13 +391,40 @@ var NoUnreachableRule = rule.Rule{
 					}
 				} else {
 					flush()
+					// Route an unreachable catch block through this statement
+					// list's consecutive-range tracker so adjacent unreachable
+					// statements after the try/catch merge into one diagnostic
+					// (matching ESLint's no-unreachable ConsecutiveRange).
+					if stmt.Kind == ast.KindTryStatement {
+						if ts := stmt.AsTryStatement(); ts != nil && ts.CatchClause != nil && ts.TryBlock != nil {
+							state.markCheckedCatch(ts.CatchClause)
+							if !state.throwCache.CanBlockThrow(ts.TryBlock) {
+								if cc := ts.CatchClause.AsCatchClause(); cc != nil && cc.Block != nil {
+									state.suppressSubtree(cc.Block)
+									afterCleanTry = true
+									if ts.FinallyBlock == nil {
+										rangeStart = cc.Block
+										rangeEnd = cc.Block
+									} else {
+										startRange := utils.TrimNodeTextRange(ctx.SourceFile, cc.Block)
+										ctx.ReportRange(
+											core.NewTextRange(startRange.Pos(), cc.Block.End()),
+											msg,
+										)
+									}
+								}
+							}
+						}
+					}
 				}
 
-				if !rootUsesCFG && reachable && candidateNeedsCompensation {
-					synthetic = true
-					syntheticReachable = true
-				} else if synthetic && reachable {
-					syntheticReachable = normalCompletion
+				if !afterCleanTry {
+					if !rootUsesCFG && reachable && candidateNeedsCompensation {
+						synthetic = true
+						syntheticReachable = true
+					} else if synthetic && reachable {
+						syntheticReachable = normalCompletion
+					}
 				}
 
 			}
@@ -362,6 +440,9 @@ var NoUnreachableRule = rule.Rule{
 
 		return rule.RuleListeners{
 			ast.KindBlock: func(node *ast.Node) {
+				if state.inUnreachableSubtree(node) {
+					return
+				}
 				block := node.AsBlock()
 				if block == nil || block.Statements == nil {
 					return
@@ -369,6 +450,9 @@ var NoUnreachableRule = rule.Rule{
 				checkStatements(block.Statements.Nodes)
 			},
 			ast.KindCaseClause: func(node *ast.Node) {
+				if state.inUnreachableSubtree(node) {
+					return
+				}
 				clause := node.CaseOrDefaultClauseData()
 				if clause == nil || clause.Statements == nil {
 					return
@@ -376,6 +460,9 @@ var NoUnreachableRule = rule.Rule{
 				checkStatements(clause.Statements.Nodes)
 			},
 			ast.KindDefaultClause: func(node *ast.Node) {
+				if state.inUnreachableSubtree(node) {
+					return
+				}
 				clause := node.CaseOrDefaultClauseData()
 				if clause == nil || clause.Statements == nil {
 					return
@@ -387,25 +474,32 @@ var NoUnreachableRule = rule.Rule{
 				if ts == nil || ts.CatchClause == nil || ts.TryBlock == nil {
 					return
 				}
+				if state.handledCatch[ts.CatchClause] || state.inUnreachableSubtree(node) {
+					return
+				}
 				// If the try block is itself unreachable, skip — the parent
 				// already reported it.
 				if state.isUnreachable(node) {
 					return
 				}
 				// If the try block cannot throw before reaching a terminal,
-				// the catch clause is unreachable.
-				if !utils.CanBlockThrow(ts.TryBlock) {
+				// the catch block is unreachable.
+				if !state.throwCache.CanBlockThrow(ts.TryBlock) {
 					cc := ts.CatchClause.AsCatchClause()
 					if cc != nil && cc.Block != nil {
-						startRange := utils.TrimNodeTextRange(ctx.SourceFile, ts.CatchClause)
+						state.markHandledCatch(ts.CatchClause, cc.Block)
+						startRange := utils.TrimNodeTextRange(ctx.SourceFile, cc.Block)
 						ctx.ReportRange(
-							core.NewTextRange(startRange.Pos(), ts.CatchClause.End()),
+							core.NewTextRange(startRange.Pos(), cc.Block.End()),
 							msg,
 						)
 					}
 				}
 			},
 			ast.KindModuleBlock: func(node *ast.Node) {
+				if state.inUnreachableSubtree(node) {
+					return
+				}
 				mb := node.AsModuleBlock()
 				if mb == nil || mb.Statements == nil {
 					return

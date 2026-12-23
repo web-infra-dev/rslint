@@ -393,7 +393,7 @@ var StrictBooleanExpressionsRule = rule.CreateRule(rule.Rule{
 				}
 				// (2) array predicate: inspect the predicate function's return
 				// type against the same VariantType matrix.
-				if utils.IsArrayMethodCallWithPredicate(tc, callExpr) && len(callExpr.Arguments.Nodes) > 0 {
+				if typescriptutil.IsArrayMethodCallWithPredicate(ctx, callExpr) && len(callExpr.Arguments.Nodes) > 0 {
 					checkArrayMethodPredicate(ctx, sf, tc, callExpr.Arguments.Nodes[0], opts)
 				}
 			},

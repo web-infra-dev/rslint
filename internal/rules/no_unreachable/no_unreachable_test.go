@@ -63,6 +63,11 @@ func TestNoUnreachableRule(t *testing.T) {
 			// --- Try/catch where try can throw (catch is reachable) ---
 			{Code: `function foo() { try { bar(); return; } catch (err) { return err; } }`},
 			{Code: `function foo() { try { a.b.c = 1; return; } catch (err) { return err; } }`},
+			{Code: `function foo() { try { try { work(); } finally { return getValue(); } } catch (err) { log(err); } }`},
+			{Code: `function foo() { try { try {} catch (e) { throw e; } return; } catch (err) { log(err); } }`},
+			{Code: `function foo() { try { return class { static { throw 1; } }; } catch (e) { handle(e); } }`},
+			{Code: `function foo() { try { return { ...{ get value() { throw 1; } } }; } catch (e) { handle(e); } }`},
+			{Code: `function foo() { try { return 1n / 0n; } catch (e) { handle(e); } }`},
 
 			// --- TypeScript: type-only declarations after return (erased) ---
 			{Code: `function foo() { return; type A = string; }`},
@@ -127,6 +132,15 @@ func TestNoUnreachableRule(t *testing.T) {
 
 			// --- Generator try/yield: catch IS reachable (yield can throw) ---
 			{Code: `function* foo() { try { yield 1; return; } catch (err) { return err; } }`},
+
+			// --- Runtime-throwing return expressions: catch and trailing code ARE reachable ---
+			{Code: `async function f() { try { return await { then(resolve, reject) { reject(1); } }; } catch (e) { log(e); } after(); }`},
+			{Code: `function f() { try { return 'key' in null; } catch (e) { log(e); } after(); }`},
+			{Code: `function f() { try { return 0 instanceof 1; } catch (e) { log(e); } after(); }`},
+			{Code: `function f() { try { return 1n / 0n; } catch (e) { log(e); } after(); }`},
+			{Code: `function f() { try { using resource = {}; return 1; } catch (e) { log(e); } after(); }`},
+			{Code: `class C extends Object { constructor() { try { return this; } catch (e) { log(e); super(); } after(); } }`},
+			{Code: `function g() { try { return class { static ['prototype']() {} }; } catch (e) { log(e); } after(); }`},
 
 			// --- TypeScript: enum/class/namespace declarations that are reachable ---
 			{Code: `export enum Foo { A, B }`},
@@ -257,9 +271,109 @@ func TestNoUnreachableRule(t *testing.T) {
 				Code:   `function foo() { try { } finally { return; } x = 2; }`,
 				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unreachableCode"}},
 			},
-			// try/catch where both terminate
+			// try/catch where try returns a non-throwing literal — unreachable catch block and bar() merge into one diagnostic
 			{
-				Code:   "function foo() { try { return 1; } catch(e) { return 2; } bar(); }",
+				Code: "function foo() { try { return 1; } catch(e) { return 2; } bar(); }",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unreachableCode", Line: 1, Column: 45, EndLine: 1, EndColumn: 65},
+				},
+			},
+			// try/catch where try returns a non-throwing literal and catch falls through — catch block and bar() still merge
+			{
+				Code: "function foo() { try { return 1; } catch(e) { log(e); } bar(); }",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unreachableCode", Line: 1, Column: 45, EndLine: 1, EndColumn: 63},
+				},
+			},
+			// try/catch where an unreachable catch block also contains unreachable code — reported once for the catch block
+			{
+				Code: "function foo() { try { return 1; } catch(e) { return 2; a(); } }",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unreachableCode", Line: 1, Column: 45, EndLine: 1, EndColumn: 63},
+				},
+			},
+			// empty statement or finally breaks adjacency between unreachable catch block and following bar()
+			{
+				Code: "function foo() { try { return 1; } catch(e) { return 2; } ; bar(); }",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unreachableCode", Line: 1, Column: 45, EndLine: 1, EndColumn: 58},
+					{MessageId: "unreachableCode", Line: 1, Column: 61, EndLine: 1, EndColumn: 67},
+				},
+			},
+			{
+				Code: "function foo() { try { return 1; } catch(e) { return 2; } finally { cleanup(); } bar(); }",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unreachableCode", Line: 1, Column: 45, EndLine: 1, EndColumn: 58},
+					{MessageId: "unreachableCode", Line: 1, Column: 82, EndLine: 1, EndColumn: 88},
+				},
+			},
+			// clean-terminating try with non-terminating catch and fallthrough finally still makes trailing bar() unreachable
+			{
+				Code: "function foo() { try { return 1; } catch (e) { log(e); } finally { cleanup(); } bar(); }",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unreachableCode", Line: 1, Column: 46, EndLine: 1, EndColumn: 57},
+					{MessageId: "unreachableCode", Line: 1, Column: 81, EndLine: 1, EndColumn: 87},
+				},
+			},
+			{
+				Code: "function foo() { try { return 1; } catch (e) {} finally {} bar(); }",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unreachableCode", Line: 1, Column: 46, EndLine: 1, EndColumn: 48},
+					{MessageId: "unreachableCode", Line: 1, Column: 60, EndLine: 1, EndColumn: 66},
+				},
+			},
+			// finally block itself is still reachable and reports its own internal unreachable code
+			{
+				Code: "function foo() { try { return 1; } catch (e) { log(e); } finally { return 2; dead(); } bar(); }",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unreachableCode", Line: 1, Column: 46, EndLine: 1, EndColumn: 57},
+					{MessageId: "unreachableCode", Line: 1, Column: 88, EndLine: 1, EndColumn: 94},
+					{MessageId: "unreachableCode", Line: 1, Column: 78, EndLine: 1, EndColumn: 85},
+				},
+			},
+			// nested blocks/try inside unreachable catch or trailing statements do not emit duplicate reports
+			{
+				Code: "function foo() { try { return 1; } catch (e) { log(e); } try { return 2; } catch (e2) { log(e2); } }",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unreachableCode", Line: 1, Column: 46, EndLine: 1, EndColumn: 99},
+				},
+			},
+			{
+				Code: "function foo() { try { return 1; } catch (e) { log(e); } { return 2; dead(); } }",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unreachableCode", Line: 1, Column: 46, EndLine: 1, EndColumn: 79},
+				},
+			},
+			{
+				Code: "function foo() { try { return 1; } catch (e) { { return 2; dead(); } } }",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unreachableCode", Line: 1, Column: 46, EndLine: 1, EndColumn: 71},
+				},
+			},
+			{
+				Code: "function foo() { try { return 1; } catch (e) { try { return 2; } catch (e2) { log(e2); } } }",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unreachableCode", Line: 1, Column: 46, EndLine: 1, EndColumn: 91},
+				},
+			},
+			// nested function bodies introduce their own code path and still report internal unreachable code
+			{
+				Code: "function foo() { try { return 1; } catch (e) { function g() { return 2; dead(); } } }",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unreachableCode", Line: 1, Column: 46, EndLine: 1, EndColumn: 84},
+					{MessageId: "unreachableCode", Line: 1, Column: 73, EndLine: 1, EndColumn: 80},
+				},
+			},
+			{
+				Code: "function foo() { try { return 1; } catch (e) { log(e); } const g = () => { return 2; dead(); }; }",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unreachableCode", Line: 1, Column: 46, EndLine: 1, EndColumn: 96},
+					{MessageId: "unreachableCode", Line: 1, Column: 86, EndLine: 1, EndColumn: 93},
+				},
+			},
+			// try/catch where try returns a call expression — catch is reachable, only trailing code is unreachable
+			{
+				Code:   "function foo() { try { return getValue(); } catch(e) { return 2; } bar(); }",
 				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unreachableCode"}},
 			},
 			// try/finally where finally returns
@@ -516,6 +630,20 @@ func TestNoUnreachableRule(t *testing.T) {
 			{
 				Code:   `function foo() { try { foo(); } catch (err) {} finally { return; } bar(); }`,
 				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unreachableCode"}},
+			},
+			// nested try/finally with safe literal return — outer catch block is unreachable
+			{
+				Code: `function f(x) { switch (x) { case 0: try { try { work(); } finally { return 1; } } catch (err) { log(err); } case 1: other(); } }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unreachableCode", Line: 1, Column: 96, EndLine: 1, EndColumn: 109},
+				},
+			},
+			// safe BigInt arithmetic cannot throw — catch block and trailing after() merge into one diagnostic
+			{
+				Code: `function f() { try { return 1n + 2n; } catch (e) { log(e); } after(); }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unreachableCode", Line: 1, Column: 50, EndLine: 1, EndColumn: 70},
+				},
 			},
 		},
 	)

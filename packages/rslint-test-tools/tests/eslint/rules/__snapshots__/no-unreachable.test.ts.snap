@@ -273,7 +273,7 @@ exports[`no-unreachable > invalid 11`] = `
           "line": 1,
         },
         "start": {
-          "column": 59,
+          "column": 45,
           "line": 1,
         },
       },

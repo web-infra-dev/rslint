@@ -61,6 +61,71 @@ value.outside;
 	}
 }
 
+func TestIsNameShadowedBetweenVarHoisting(t *testing.T) {
+	t.Parallel()
+
+	if utils.IsNameShadowedBetween(nil, nil, "a") {
+		t.Fatal("IsNameShadowedBetween(nil, nil, \"a\") = true, want false")
+	}
+
+	// HasShadowingDeclaration preserves `var` detection for block callers such
+	// as import/namespace checking class static blocks.
+	staticBlockFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/static-block.ts",
+		PathKey:  "/static-block.ts",
+	}, `class C { static { var ns = {}; } }`, core.ScriptKindTS)
+	staticBody := findNodeWithText(t, staticBlockFile, `{ var ns = {}; }`)
+	if !utils.HasShadowingDeclaration(staticBody, "ns") {
+		t.Fatal("HasShadowingDeclaration(static block with var ns) = false, want true")
+	}
+
+	tests := []struct {
+		name string
+		code string
+		want bool
+	}{
+		// Hoisted `var` in same function scope does not shadow the function's parameter.
+		{name: "var in function body", code: `function f(a: any) { var a = 1; use(a); }`, want: false},
+		{name: "var in nested block", code: `function f(a: any) { if (cond) { var a = 1; use(a); } }`, want: false},
+		{name: "var in switch case", code: `function f(a: any) { switch (x) { case 1: var a = 1; use(a); } }`, want: false},
+		{name: "var in for initializer", code: `function f(a: any) { for (var a = 0; a < 1; a++) { use(a); } }`, want: false},
+		{name: "var in for-in initializer", code: `function f(a: any) { for (var a in obj) { use(a); } }`, want: false},
+		{name: "var in for-of initializer", code: `function f(a: any) { for (var a of arr) { use(a); } }`, want: false},
+		// Block-scoped declarations shadow the enclosing parameter.
+		{name: "let in nested block", code: `function f(a: any) { if (cond) { let a = 1; use(a); } }`, want: true},
+		{name: "const in nested block", code: `function f(a: any) { if (cond) { const a = 1; use(a); } }`, want: true},
+		{name: "using in nested block", code: `function f(a: any) { if (cond) { using a = get(); use(a); } }`, want: true},
+		{name: "class in nested block", code: `function f(a: any) { if (cond) { class a {} use(a); } }`, want: true},
+		{name: "function in nested block", code: `function f(a: any) { if (cond) { function a() {} use(a); } }`, want: true},
+		{name: "unbraced function in nested block", code: `function f(a: any) { { if (cond) function a() {} use(a); } }`, want: true},
+		{name: "let in switch case", code: `function f(a: any) { switch (x) { case 1: let a = 1; case 2: use(a); } }`, want: true},
+		{name: "unbraced function in switch case", code: `function f(a: any) { switch (x) { case 1: if (cond) function a() {} case 2: use(a); } }`, want: true},
+		{name: "let in for initializer", code: `function f(a: any) { for (let a = 0; a < 1; a++) { use(a); } }`, want: true},
+		{name: "const in for-of initializer", code: `function f(a: any) { for (const a of arr) { use(a); } }`, want: true},
+		// Nested variable environments (function, class static block, namespace) capture hoisted `var`.
+		{name: "var in nested function", code: `function f(a: any) { function g() { if (cond) { var a = 1; } use(a); } }`, want: true},
+		{name: "var in nested arrow", code: `function f(a: any) { const g = () => { for (var a of arr) {} use(a); }; }`, want: true},
+		{name: "var in class static block", code: `function f(a: any) { class C { static { if (cond) { var a = 1; } use(a); } } }`, want: true},
+		{name: "var in namespace block", code: `function f(a: any) { namespace N { if (cond) { var a = 1; } use(a); } }`, want: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
+				FileName: "/test.ts",
+				PathKey:  "/test.ts",
+			}, tt.code, core.ScriptKindTS)
+			fn := sourceFile.Statements.Nodes[0]
+			useCall := findNodeWithText(t, sourceFile, "use(a)")
+			ident := useCall.AsCallExpression().Arguments.Nodes[0]
+			if got := utils.IsNameShadowedBetween(ident, fn, "a"); got != tt.want {
+				t.Errorf("IsNameShadowedBetween() = %v, want %v (code: %s)", got, tt.want, tt.code)
+			}
+		})
+	}
+}
+
 func TestGetConstVariableInitializer(t *testing.T) {
 	rootDir := fixtures.GetRootDir()
 	filePath := tspath.ResolvePath(rootDir.Dir, "const-variable-initializer.ts")
@@ -714,4 +779,100 @@ func findNodeWithText(t *testing.T, sourceFile *ast.SourceFile, text string) *as
 		t.Fatalf("missing node with text %q", text)
 	}
 	return found
+}
+
+func TestIsNameShadowedBetweenAndIsShadowedSignaturePositions(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name           string
+		code           string
+		refName        string
+		wantBetween    bool
+		wantIsShadowed bool
+	}{
+		{
+			name:           "return type annotation is not shadowed by body var",
+			code:           `function outer() { function g(): typeof target { var target = 2; return target; } }`,
+			refName:        "target",
+			wantBetween:    false,
+			wantIsShadowed: false,
+		},
+		{
+			name:           "return type annotation is shadowed by own parameter",
+			code:           `function outer() { function g(target: number): typeof target { return target; } }`,
+			refName:        "target",
+			wantBetween:    true,
+			wantIsShadowed: true,
+		},
+		{
+			name:           "type parameter constraint is not shadowed by body var",
+			code:           `function outer() { function g<T extends typeof target>(): T { var target = 2; return null as any; } }`,
+			refName:        "target",
+			wantBetween:    false,
+			wantIsShadowed: false,
+		},
+		{
+			name:           "type parameter constraint is not shadowed by own parameter",
+			code:           `function outer() { function g<T extends typeof target>(target: number): T { return null as any; } }`,
+			refName:        "target",
+			wantBetween:    false,
+			wantIsShadowed: false,
+		},
+		{
+			name:           "type parameter default is not shadowed by parameter or body var",
+			code:           `function outer() { function g<T = typeof target>(target: number): T { var target = 2; return null as any; } }`,
+			refName:        "target",
+			wantBetween:    false,
+			wantIsShadowed: false,
+		},
+		{
+			name:           "computed method name is not shadowed by method parameter or body var",
+			code:           `function outer() { const o = { [target](target: number) { var target = 2; } }; }`,
+			refName:        "target",
+			wantBetween:    false,
+			wantIsShadowed: false,
+		},
+		{
+			name:           "body reference is still shadowed by body var",
+			code:           `function outer() { function g() { var target = 2; return target; } }`,
+			refName:        "target",
+			wantBetween:    true,
+			wantIsShadowed: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+				FileName: "/sig.ts",
+				PathKey:  "/sig.ts",
+			}, tt.code, core.ScriptKindTS)
+			outerFn := sf.Statements.Nodes[0]
+
+			// Find the FIRST non-declaration reference to target (which sits in the
+			// return type, type parameter, computed key, or return statement).
+			var ref *ast.Node
+			utils.VisitDescendants(outerFn.Body(), func(n *ast.Node) bool {
+				if ref != nil {
+					return false
+				}
+				if n.Kind == ast.KindIdentifier && n.AsIdentifier().Text == tt.refName && !utils.IsNonReferenceIdentifier(n) {
+					ref = n
+					return false
+				}
+				return true
+			})
+			if ref == nil {
+				t.Fatalf("reference %q not found in %s", tt.refName, tt.code)
+			}
+			if got := utils.IsNameShadowedBetween(ref, outerFn.Body(), tt.refName); got != tt.wantBetween {
+				t.Errorf("IsNameShadowedBetween() = %v, want %v", got, tt.wantBetween)
+			}
+			if got := utils.IsShadowed(ref, tt.refName); got != tt.wantIsShadowed {
+				t.Errorf("IsShadowed() = %v, want %v", got, tt.wantIsShadowed)
+			}
+		})
+	}
 }

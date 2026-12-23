@@ -123,3 +123,110 @@ func TestGetFunctionHeadLocTypeAccessorComputedKey(t *testing.T) {
 		})
 	}
 }
+
+func TestGetFunctionHeadLocGenericTypeParameters(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name       string
+		code       string
+		scriptKind core.ScriptKind
+		kind       ast.Kind
+		want       string
+	}{
+		{
+			name:       "function expression with function-type constraint",
+			code:       `new Foo(function<T extends () => void>(cb: T) { cb(); });`,
+			scriptKind: core.ScriptKindTS,
+			kind:       ast.KindFunctionExpression,
+			want:       `function<T extends () => void>`,
+		},
+		{
+			name:       "function expression with function-type default",
+			code:       `new Foo(function<T = () => void>(cb: T) { cb(); });`,
+			scriptKind: core.ScriptKindTS,
+			kind:       ast.KindFunctionExpression,
+			want:       `function<T = () => void>`,
+		},
+		{
+			name:       "property function expression with function-type constraint",
+			code:       `const o = { f: function<T extends () => void>(cb: T) { cb(); } };`,
+			scriptKind: core.ScriptKindTS,
+			kind:       ast.KindFunctionExpression,
+			want:       `f: function<T extends () => void>`,
+		},
+		{
+			name:       "function declaration with function-type constraint",
+			code:       `function f<T extends () => void>(cb: T) { cb(); }`,
+			scriptKind: core.ScriptKindTS,
+			kind:       ast.KindFunctionDeclaration,
+			want:       `function f<T extends () => void>`,
+		},
+		{
+			name:       "method declaration with function-type constraint",
+			code:       `class C { m<T extends () => void>(cb: T) { cb(); } }`,
+			scriptKind: core.ScriptKindTS,
+			kind:       ast.KindMethodDeclaration,
+			want:       `m<T extends () => void>`,
+		},
+		{
+			name:       "function type with function-type constraint",
+			code:       `type F = <T extends () => void>(cb: T) => void;`,
+			scriptKind: core.ScriptKindTS,
+			kind:       ast.KindFunctionType,
+			want:       `<T extends () => void>`,
+		},
+		{
+			name:       "property arrow with multiple params and function-type constraint",
+			code:       `const o = { f: <T extends () => void>(a: T, b: T) => {} };`,
+			scriptKind: core.ScriptKindTS,
+			kind:       ast.KindArrowFunction,
+			want:       `f: <T extends () => void>`,
+		},
+		{
+			name:       "js function with jsdoc template containing parens",
+			code:       `/** @template {() => void} T */ function f(cb) {}`,
+			scriptKind: core.ScriptKindJS,
+			kind:       ast.KindFunctionDeclaration,
+			want:       `function f`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			var opts ast.SourceFileParseOptions
+			if tt.scriptKind == core.ScriptKindJS {
+				opts = ast.SourceFileParseOptions{FileName: "/generic.js", PathKey: "/generic.js"}
+			} else {
+				opts = ast.SourceFileParseOptions{FileName: "/generic.ts", PathKey: "/generic.ts"}
+			}
+			sourceFile := parser.ParseSourceFile(opts, tt.code, tt.scriptKind)
+
+			var fn *ast.Node
+			var walk func(*ast.Node) bool
+			walk = func(node *ast.Node) bool {
+				if node == nil {
+					return false
+				}
+				if node.Kind == tt.kind {
+					fn = node
+					return true
+				}
+				return node.ForEachChild(walk)
+			}
+			walk(sourceFile.AsNode())
+			if fn == nil {
+				t.Fatalf("node of kind %v not found", tt.kind)
+			}
+
+			r := utils.GetFunctionHeadLoc(sourceFile, fn)
+			if r.Pos() > r.End() {
+				t.Fatalf("inverted range: [%d,%d)", r.Pos(), r.End())
+			}
+			if got := sourceFile.Text()[r.Pos():r.End()]; got != tt.want {
+				t.Fatalf("head text = %q (pos=%d end=%d), want %q", got, r.Pos(), r.End(), tt.want)
+			}
+		})
+	}
+}

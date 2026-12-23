@@ -11,6 +11,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval/rulectx"
 )
 
 // IsReferenceToGlobalIdentifier mirrors typescript-eslint's
@@ -294,4 +295,39 @@ func matchesAnyBaseType(tc *checker.Checker, baseTypes []*checker.Type, match fu
 		}
 	}
 	return false
+}
+
+// IsArrayMethodCallWithPredicate reports whether node invokes an array
+// predicate method (`every`, `filter`, `find`, `findIndex`, `findLast`,
+// `findLastIndex`, `some`) on an array or tuple receiver, mirroring
+// @typescript-eslint's `isArrayMethodCallWithPredicate`.
+//
+// Dotted accesses take the zero-allocation syntactic fast path; computed keys
+// are resolved via `staticeval` (`rulectx.ForWithCallEscapes(ctx).EvalAccessExpressionName`),
+// matching upstream's `getStaticMemberAccessValue` (so unmodified constant
+// objects/tuples like `const methods = { pick: 'filter' } as const; xs[methods.pick]`
+// match, while ambient `declare const method: 'filter'` and call-mutated objects
+// do not).
+func IsArrayMethodCallWithPredicate(ctx rule.RuleContext, node *ast.CallExpression) bool {
+	if node == nil || ctx.TypeChecker == nil {
+		return false
+	}
+	callee := utils.ESTreeCallCallee(node.Expression)
+	if callee == nil || !ast.IsAccessExpression(callee) {
+		return false
+	}
+
+	var (
+		propertyName string
+		ok           bool
+	)
+	if callee.Kind == ast.KindElementAccessExpression {
+		propertyName, ok = rulectx.ForWithCallEscapes(ctx).EvalAccessExpressionName(callee)
+	} else {
+		propertyName, ok = utils.AccessExpressionStaticName(callee)
+	}
+	if !ok {
+		return false
+	}
+	return utils.IsArrayMethodCallWithPredicateName(ctx.TypeChecker, callee, propertyName)
 }

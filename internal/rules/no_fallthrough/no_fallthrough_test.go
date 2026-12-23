@@ -89,14 +89,17 @@ func TestNoFallthroughRule(t *testing.T) {
 			{Code: `switch(foo) { case 0: for(;;) {} case 1: b(); }`},
 			// Infinite loop: do {} while(true) — terminal
 			{Code: `switch(foo) { case 0: do {} while(true); case 1: b(); }`},
-			// Nested try/finally — inner finally break swallows exceptions, outer catch unreachable
+			// Nested try/finally — inner finally break/literal return swallows exceptions, outer catch unreachable
 			{Code: `switch(foo) { case 0: try { try { a(); } finally { break; } } catch(e) { b(); } case 1: c(); }`},
+			{Code: `function f(x) { switch (x) { case 0: try { try { work(); } finally { return 1; } } catch (err) { log(err); } case 1: other(); } }`},
 			// Try with only break in try block — catch is unreachable
 			{Code: `switch(foo) { case 0: try { break; } catch(e) { a(); } case 1: b(); }`},
 			// Try with only continue in try block — catch is unreachable
 			{Code: `while(a) { switch(foo) { case 0: try { continue; } catch(e) { a(); } case 1: b(); } }`},
 			// Try with bare return — catch is unreachable
 			{Code: `function f2() { switch(foo) { case 0: try { return; } catch(e) { a(); } case 1: b(); } }`},
+			// Try with safe BigInt addition — catch is unreachable
+			{Code: `function fBigInt() { switch(foo) { case 0: try { return 1n + 2n; } catch(e) { log(e); } case 1: b(); } }`},
 			// while(true) with break in nested switch — still infinite (break captured)
 			{Code: `switch(foo) { case 0: while(true) { switch(bar) { case 1: break; } } case 1: b(); }`},
 			// while(true) with continue — still infinite
@@ -231,6 +234,32 @@ func TestNoFallthroughRule(t *testing.T) {
 			// Try with return expr — expression might throw
 			{
 				Code: "function f3() { switch(foo) { case 0: try { return foo(); } catch(e) { a(); }\ncase 1: b(); } }",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "case", Line: 2, Column: 1},
+				},
+			},
+			// Nested try/finally with throwing return expression — outer catch is reachable
+			{
+				Code: "function f(x) { switch (x) { case 0: try { try { work(); } finally { return getValue(); } } catch (err) { log(err); }\ncase 1: other(); } }",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "case", Line: 2, Column: 1},
+				},
+			},
+			// Awaiting a thenable, `in` on non-object, and `instanceof` can throw — catch is reachable and falls through
+			{
+				Code: "async function f(x) { switch (x) { case 0: try { return await { then(resolve, reject) { reject(1); } }; } catch (e) { log(e); }\ncase 1: b(); } }",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "case", Line: 2, Column: 1},
+				},
+			},
+			{
+				Code: "function f(x) { switch (x) { case 0: try { return 'key' in null; } catch (e) { log(e); }\ncase 1: b(); } }",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "case", Line: 2, Column: 1},
+				},
+			},
+			{
+				Code: "function f(x) { switch (x) { case 0: try { return 0 instanceof 1; } catch (e) { log(e); }\ncase 1: b(); } }",
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "case", Line: 2, Column: 1},
 				},

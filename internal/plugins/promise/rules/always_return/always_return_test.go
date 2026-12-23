@@ -150,6 +150,8 @@ func TestAlwaysReturn(t *testing.T) {
 			{Code: `hey.then(function(x) { switch (x) { case 1: { return 1; break; } default: return 2; } })`},
 			{Code: `hey.then(function(x) { switch (x) { case 1: ; return 1; default: return 2; } })`},
 			{Code: `hey.then(function() { try { return 'a' in {} } catch (e) { log(e) } })`},
+			{Code: `p.then(() => { try { return 1n + 2n; } catch (e) { log(e); } })`},
+			{Code: `hey.then(x => { switch (x) { case 0: try { return () => work(); } catch { break; } default: return () => 2; } })`},
 		},
 		[]rule_tester.InvalidTestCase{
 			// ---- ESLint upstream invalid cases ----
@@ -241,6 +243,15 @@ func TestAlwaysReturn(t *testing.T) {
 			{Code: `hey.then(function(x) { switch (x) { case 1: lbl: if (y) break; return 1; default: return 2; } })`, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "thenShouldReturnOrThrow", Message: message}}},
 			{Code: `hey.then(function() { try { return x instanceof Object } catch (e) { log(e) } })`, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "thenShouldReturnOrThrow", Message: message}}},
 			{Code: `hey.then(function() { try { throw new Error() } catch (e) { log(e) } })`, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "thenShouldReturnOrThrow", Message: message}}},
+			// Local process.exit() / process.abort() must not hide a following break out of an infinite loop.
+			{Code: `p.then(process => { for (;;) { if (process.done) { process.exit(); break; } process.step(); } })`, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "thenShouldReturnOrThrow", Message: message}}},
+			{Code: `p.then(process => { for (;;) { if (process.done) { process.abort(); break; } process.step(); } })`, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "thenShouldReturnOrThrow", Message: message}}},
+			// Call in try return may throw, making catch break reachable.
+			{Code: `p.then(x => { switch (x) { case 0: try { return work(); } catch { break; } default: return () => 2; } })`, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "thenShouldReturnOrThrow", Message: message}}},
+			// Awaiting a thenable, `in` on non-object, and `instanceof` may throw/reject, making catch reachable.
+			{Code: `p.then(async () => { try { return await { then(resolve, reject) { reject(1); } }; } catch (e) { log(e); } })`, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "thenShouldReturnOrThrow", Message: message}}},
+			{Code: `p.then(() => { try { return 'key' in null; } catch (e) { log(e); } })`, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "thenShouldReturnOrThrow", Message: message}}},
+			{Code: `p.then(() => { try { return 0 instanceof 1; } catch (e) { log(e); } })`, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "thenShouldReturnOrThrow", Message: message}}},
 		},
 	)
 }

@@ -33,7 +33,7 @@ var MaxParamsRule = rule.Rule{
 						effective--
 					}
 				case countThisExceptVoid:
-					if utils.IsThisVoidParameter(params[0]) {
+					if utils.IsESTreeThisVoidParameter(params[0]) {
 						effective--
 					}
 				}

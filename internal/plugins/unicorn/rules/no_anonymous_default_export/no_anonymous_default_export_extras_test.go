@@ -49,7 +49,7 @@ func TestNoAnonymousDefaultExportExtras(t *testing.T) {
 			}},
 			// Suggestion safety: documented differences from v76.0.0
 			{Code: "export default function<T extends (() => void)>() {}", FileName: "/path/to/foo.ts", Errors: []rule_tester.InvalidTestCaseError{
-				{MessageId: "no-anonymous-default-export/error", Message: "The function should be named.", Line: 1, Column: 16, EndLine: 1, EndColumn: 35, Suggestions: []rule_tester.InvalidTestCaseSuggestion{{MessageId: "no-anonymous-default-export/suggestion", Output: "export default function foo<T extends (() => void)>() {}"}}},
+				{MessageId: "no-anonymous-default-export/error", Message: "The function should be named.", Line: 1, Column: 16, EndLine: 1, EndColumn: 48, Suggestions: []rule_tester.InvalidTestCaseSuggestion{{MessageId: "no-anonymous-default-export/suggestion", Output: "export default function foo<T extends (() => void)>() {}"}}},
 			}},
 			{Code: "module.exports = async function* /* name */ <T /* > */>(value: T) { yield value; };", FileName: "/path/to/foo.ts", Errors: []rule_tester.InvalidTestCaseError{
 				{MessageId: "no-anonymous-default-export/error", Message: "The async generator function should be named.", Line: 1, Column: 18, EndLine: 1, EndColumn: 56, Suggestions: []rule_tester.InvalidTestCaseSuggestion{{MessageId: "no-anonymous-default-export/suggestion", Output: "module.exports = async function* /* name */ foo<T /* > */>(value: T) { yield value; };"}}},

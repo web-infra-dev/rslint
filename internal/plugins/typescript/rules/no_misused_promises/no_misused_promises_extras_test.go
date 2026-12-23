@@ -1547,3 +1547,53 @@ export function runAll(ev: string, num: number, str: string, flag: boolean) {
 		runNoMisusedPromisesBenchmark(b, "bench_fixed_65.ts", buildFixedParamsCallsFixture(60, 65))
 	})
 }
+
+func TestNoMisusedPromisesComputedArrayPredicates(t *testing.T) {
+	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &NoMisusedPromisesRule,
+		[]rule_tester.ValidTestCase{
+			{Code: `
+export {};
+declare const method: 'filter';
+const xs = [1];
+(xs[method])(async () => false);
+`},
+			{Code: `
+export {};
+const methods: { pick: 'some' | 'map' } = { pick: 'some' };
+function change(m: typeof methods) { m.pick = 'map'; }
+change(methods);
+const xs = [1];
+xs[methods.pick](async () => false);
+`},
+		},
+		[]rule_tester.InvalidTestCase{
+			{
+				Code: `
+export {};
+const methods = { pick: 'filter' } as const;
+const key = methods.pick;
+const xs = [1];
+xs[key](async () => false);
+`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "predicate", Line: 6}},
+			},
+			{
+				Code: `
+export {};
+const methods = ['filter'] as const;
+const xs = [1];
+xs[methods[0]](async () => false);
+`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "predicate", Line: 5}},
+			},
+			{
+				Code: `
+export {};
+const xs = [1];
+(xs.filter)(async () => false);
+`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "predicate", Line: 4}},
+			},
+		},
+	)
+}

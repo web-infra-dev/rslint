@@ -196,3 +196,117 @@ export function f() {}
 		t.Fatalf("missing source-authored TS JSDoc types: nullable=%v nonNullable=%v all=%v", sawNullable, sawNonNullable, sawAll)
 	}
 }
+
+func TestIsNonReferenceIdentifier(t *testing.T) {
+	t.Parallel()
+
+	if IsNonReferenceIdentifier(nil) {
+		t.Fatal("IsNonReferenceIdentifier(nil) = true, want false")
+	}
+
+	source := `
+import data from "./data.json" with { type: "json" };
+export { data } from "./data.json" with { integrity: "sha256" };
+type Alias = TargetType;
+const typed: Record<string, number> = {};
+const el1 = <div className={val} />;
+const el2 = <span><custom-element /></span>;
+const el3 = <parseInt />;
+const el4 = <MyComponent />;
+const el5 = <MemberComp.sub />;
+const el6 = <svg:path xml:lang="en" />;
+const el7 = <this />;
+const el8 = <lowerMember.bar />;
+const el9 = <UpperMember.Bar />;
+const obj = { propKey: refVal, shorthandRef };
+`
+	sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/case.tsx",
+		PathKey:  "/case.tsx",
+	}, source, core.ScriptKindTSX)
+
+	findIdent := func(name string) *ast.Node {
+		t.Helper()
+		var found *ast.Node
+		VisitDescendants(sourceFile.AsNode(), func(node *ast.Node) bool {
+			if found == nil && node.Kind == ast.KindIdentifier && node.AsIdentifier().Text == name {
+				found = node
+			}
+			return found == nil
+		})
+		if found == nil {
+			t.Fatalf("identifier %q not found", name)
+		}
+		return found
+	}
+
+	tests := []struct {
+		name string
+		want bool
+	}{
+		// Import attribute keys are not references.
+		{name: "type", want: true},
+		{name: "integrity", want: true},
+		// Type-position references remain references (false) for rules that track type refs.
+		{name: "TargetType", want: false},
+		{name: "Record", want: false},
+		// Intrinsic JSX tags and JSX attribute names are not references.
+		{name: "div", want: true},
+		{name: "className", want: true},
+		{name: "val", want: false},
+		{name: "span", want: true},
+		{name: "custom-element", want: true},
+		{name: "parseInt", want: true},
+		// Component JSX tags and member roots are references; member properties are not.
+		{name: "MyComponent", want: false},
+		{name: "MemberComp", want: false},
+		{name: "sub", want: true},
+		{name: "lowerMember", want: false},
+		{name: "bar", want: true},
+		{name: "UpperMember", want: false},
+		{name: "Bar", want: true},
+		// JSX namespaced names (both element tags and attributes) are not references.
+		{name: "svg", want: true},
+		{name: "path", want: true},
+		{name: "xml", want: true},
+		{name: "lang", want: true},
+		// Property keys vs value references and shorthand properties.
+		{name: "propKey", want: true},
+		{name: "refVal", want: false},
+		{name: "shorthandRef", want: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			if got := IsNonReferenceIdentifier(findIdent(tt.name)); got != tt.want {
+				t.Errorf("IsNonReferenceIdentifier(%q) = %v, want %v", tt.name, got, tt.want)
+			}
+		})
+	}
+
+	// Non-identifier JSX tag names (`<this />`, `<lowerMember.bar />`, `<UpperMember.Bar />`)
+	// must not panic when passed directly.
+	jsxTagNodes := map[string]*ast.Node{}
+	VisitDescendants(sourceFile.AsNode(), func(node *ast.Node) bool {
+		if node.Kind == ast.KindJsxSelfClosingElement {
+			tag := node.AsJsxSelfClosingElement().TagName
+			if tag != nil {
+				jsxTagNodes[TrimmedNodeText(sourceFile, tag)] = tag
+			}
+		}
+		return true
+	})
+	for _, tagText := range []string{"this", "lowerMember.bar", "UpperMember.Bar"} {
+		t.Run("non-ident jsx tag "+tagText, func(t *testing.T) {
+			t.Parallel()
+			tagNode := jsxTagNodes[tagText]
+			if tagNode == nil {
+				t.Fatalf("missing JSX tag node %q", tagText)
+			}
+			if IsNonReferenceIdentifier(tagNode) {
+				t.Errorf("IsNonReferenceIdentifier(%q) = true, want false", tagText)
+			}
+		})
+	}
+}

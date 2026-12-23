@@ -4,7 +4,10 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestGetFunctionNameWithKindCoreJSDocCasts(t *testing.T) {
@@ -91,4 +94,135 @@ func findFirstNodeOfKind(t *testing.T, sourceFile *ast.SourceFile, kind ast.Kind
 		t.Fatalf("missing node of kind %v", kind)
 	}
 	return found
+}
+
+func TestIsUnsafeAssignmentParenthesizedNewMap(t *testing.T) {
+	t.Parallel()
+
+	rootDir := fixtures.GetRootDir()
+	filePath := tspath.ResolvePath(rootDir.Dir, "unsafe-assignment-new-map.ts")
+	code := `
+declare const raw: Map<any, any>;
+const direct: Map<string, number> = new Map();
+const paren: Map<string, number> = (new Map());
+const doubleParen: Map<string, number> = ((new Map()));
+const parenCallee: Map<string, number> = new (Map)();
+const explicitAny: Map<string, number> = (new Map<any, any>());
+const parenRaw: Map<string, number> = (raw);
+`
+	fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{filePath: code})
+	program, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", hostfs.CreateCompilerHost(rootDir.Dir, fs))
+	if err != nil {
+		t.Fatalf("CreateProgram() error = %v", err)
+	}
+	sourceFile := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath))
+	typeChecker, done := program.GetTypeChecker(t.Context())
+	defer done()
+
+	tests := []struct {
+		varName    string
+		wantUnsafe bool
+	}{
+		{varName: "direct", wantUnsafe: false},
+		{varName: "paren", wantUnsafe: false},
+		{varName: "doubleParen", wantUnsafe: false},
+		{varName: "parenCallee", wantUnsafe: false},
+		{varName: "explicitAny", wantUnsafe: true},
+		{varName: "parenRaw", wantUnsafe: true},
+	}
+
+	decls := map[string]*ast.VariableDeclaration{}
+	utils.VisitDescendants(sourceFile.AsNode(), func(node *ast.Node) bool {
+		if node.Kind == ast.KindVariableDeclaration {
+			vd := node.AsVariableDeclaration()
+			if vd != nil && vd.Name() != nil && ast.IsIdentifier(vd.Name()) {
+				decls[vd.Name().AsIdentifier().Text] = vd
+			}
+		}
+		return true
+	})
+
+	for _, tt := range tests {
+		vd, ok := decls[tt.varName]
+		if !ok {
+			t.Fatalf("missing variable declaration %q", tt.varName)
+		}
+		receiverType := typeChecker.GetTypeAtLocation(vd.AsNode())
+		senderType := typeChecker.GetTypeAtLocation(vd.Initializer)
+		_, _, unsafe := utils.IsUnsafeAssignment(senderType, receiverType, typeChecker, vd.Initializer)
+		if unsafe != tt.wantUnsafe {
+			t.Errorf("IsUnsafeAssignment(%s) unsafe = %v, want %v", tt.varName, unsafe, tt.wantUnsafe)
+		}
+	}
+}
+
+func TestIsArrayMethodCallWithPredicate(t *testing.T) {
+	t.Parallel()
+
+	rootDir := fixtures.GetRootDir()
+	filePath := tspath.ResolvePath(rootDir.Dir, "array-predicate-call.ts")
+	code := `
+declare const arr: number[];
+declare const maybeArr: number[] | undefined;
+declare const declaredMethod: 'filter';
+arr.filter(x => x > 0);
+(arr.filter)(x => x > 0);
+((arr.some))(x => x > 0);
+(arr["every"])(x => x > 0);
+(arr["filter" as const])(x => x > 0);
+(arr.filter)?.(x => x > 0);
+maybeArr?.filter(x => x > 0);
+(maybeArr?.filter)(x => x > 0);
+(arr.map)(x => x + 1);
+(arr[declaredMethod])(x => x > 0);
+arr[declaredMethod](x => x > 0);
+`
+	fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{filePath: code})
+	program, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", hostfs.CreateCompilerHost(rootDir.Dir, fs))
+	if err != nil {
+		t.Fatalf("CreateProgram() error = %v", err)
+	}
+	sourceFile := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath))
+	typeChecker, done := program.GetTypeChecker(t.Context())
+	defer done()
+
+	if utils.IsArrayMethodCallWithPredicate(typeChecker, nil) {
+		t.Fatal("IsArrayMethodCallWithPredicate(tc, nil) = true, want false")
+	}
+	if utils.IsArrayMethodCallWithPredicateName(typeChecker, nil, "filter") {
+		t.Fatal("IsArrayMethodCallWithPredicateName(tc, nil, filter) = true, want false")
+	}
+
+	tests := []struct {
+		callText string
+		want     bool
+	}{
+		{callText: `arr.filter(x => x > 0)`, want: true},
+		{callText: `(arr.filter)(x => x > 0)`, want: true},
+		{callText: `((arr.some))(x => x > 0)`, want: true},
+		{callText: `(arr["every"])(x => x > 0)`, want: true},
+		{callText: `(arr["filter" as const])(x => x > 0)`, want: true},
+		{callText: `(arr.filter)?.(x => x > 0)`, want: true},
+		{callText: `maybeArr?.filter(x => x > 0)`, want: true},
+		{callText: `(maybeArr?.filter)(x => x > 0)`, want: false},
+		{callText: `(arr.map)(x => x + 1)`, want: false},
+		{callText: `(arr[declaredMethod])(x => x > 0)`, want: false},
+		{callText: `arr[declaredMethod](x => x > 0)`, want: false},
+	}
+
+	for _, tt := range tests {
+		call := findNodeWithText(t, sourceFile, tt.callText)
+		if got := utils.IsArrayMethodCallWithPredicate(typeChecker, call.AsCallExpression()); got != tt.want {
+			t.Errorf("IsArrayMethodCallWithPredicate(%s) = %v, want %v", tt.callText, got, tt.want)
+		}
+	}
+
+	// Verify IsArrayMethodCallWithPredicateName accepts externally resolved names (e.g. from staticeval).
+	declCall := findNodeWithText(t, sourceFile, `arr[declaredMethod](x => x > 0)`).AsCallExpression()
+	if !utils.IsArrayMethodCallWithPredicateName(typeChecker, utils.ESTreeCallCallee(declCall.Expression), "filter") {
+		t.Errorf("IsArrayMethodCallWithPredicateName(..., \"filter\") = false, want true")
+	}
+	if utils.IsArrayMethodCallWithPredicateName(typeChecker, utils.ESTreeCallCallee(declCall.Expression), "map") {
+		t.Errorf("IsArrayMethodCallWithPredicateName(..., \"map\") = true, want false")
+	}
 }

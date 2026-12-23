@@ -143,6 +143,7 @@ class SomeClass {
   }
 }
 `},
+			{Code: "class Example {\n  foo(x: string): string;\n  foo(): void;\n  [`foo`](x?: string): string | void { return x; }\n}"},
 			{Code: `
 class SomeClass {
   [Symbol.iterator](): void;

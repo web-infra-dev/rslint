@@ -681,3 +681,19 @@ func TestEdgeCases_AccessorReadType(t *testing.T) {
 		},
 	})
 }
+
+func TestEdgeCases_ComputedArrayPredicates(t *testing.T) {
+	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &NoUnnecessaryConditionRule, []rule_tester.ValidTestCase{
+		{Code: "export {};\ndeclare const method: 'filter';\nconst xs = [1];\n(xs[method])(() => true);\n"},
+		{Code: "export {};\nconst methods: { pick: 'some' | 'map' } = { pick: 'some' };\nfunction change(m: typeof methods) { m.pick = 'map'; }\nchange(methods);\nconst xs = [1];\nxs[methods.pick](() => true);\n"},
+	}, []rule_tester.InvalidTestCase{
+		{
+			Code:   "export {};\nconst methods = { pick: 'filter' } as const;\nconst key = methods.pick;\nconst xs = [1];\nxs[key](() => true);\n",
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "alwaysTruthy", Line: 5, Column: 15}},
+		},
+		{
+			Code:   "export {};\nconst methods = ['filter'] as const;\nconst xs = [1];\nxs[methods[0]](() => true);\n",
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "alwaysTruthy", Line: 4, Column: 22}},
+		},
+	})
+}
