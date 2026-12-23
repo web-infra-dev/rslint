@@ -20,6 +20,34 @@ func TestNoExplicitAnyRule(t *testing.T) {
 			Code:    `function foo(...args: any[]) {}`,
 			Options: []interface{}{map[string]interface{}{"ignoreRestArgs": true}},
 		},
+		{
+			Code:    `function foo(...args: readonly any[]) {}`,
+			Options: []interface{}{map[string]interface{}{"ignoreRestArgs": true}},
+		},
+		{
+			Code:    `function foo(...args: Array<any>) {}`,
+			Options: []interface{}{map[string]interface{}{"ignoreRestArgs": true}},
+		},
+		{
+			Code:    `function foo(...args: ReadonlyArray<any>) {}`,
+			Options: []interface{}{map[string]interface{}{"ignoreRestArgs": true}},
+		},
+		{
+			Code:    `function foo(...args: [any]) {}`,
+			Options: []interface{}{map[string]interface{}{"ignoreRestArgs": true}},
+		},
+		{
+			Code:    `function foo(...args: readonly [any]) {}`,
+			Options: []interface{}{map[string]interface{}{"ignoreRestArgs": true}},
+		},
+		{
+			Code:    `function foo(...args: (any)[]) {}`,
+			Options: []interface{}{map[string]interface{}{"ignoreRestArgs": true}},
+		},
+		{
+			Code:    `type F = (...args: any[]) => void;`,
+			Options: []interface{}{map[string]interface{}{"ignoreRestArgs": true}},
+		},
 	}, []rule_tester.InvalidTestCase{
 		{
 			Code: `const number: any = 1;`,
@@ -108,6 +136,170 @@ func TestNoExplicitAnyRule(t *testing.T) {
 					Column:    16,
 					EndLine:   1,
 					EndColumn: 19,
+				},
+			},
+		},
+		// Deeply nested `any` inside rest parameters must NOT be ignored under ignoreRestArgs
+		{
+			Code:    `function foo(...args: { x: any }[]) {}`,
+			Options: []interface{}{map[string]interface{}{"ignoreRestArgs": true}},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "unexpectedAny",
+					Line:      1,
+					Column:    28,
+					EndLine:   1,
+					EndColumn: 31,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{MessageId: "suggestUnknown", Output: `function foo(...args: { x: unknown }[]) {}`},
+						{MessageId: "suggestNever", Output: `function foo(...args: { x: never }[]) {}`},
+					},
+				},
+			},
+		},
+		{
+			Code:    `function bar(...args: any[][]) {}`,
+			Options: []interface{}{map[string]interface{}{"ignoreRestArgs": true}},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "unexpectedAny",
+					Line:      1,
+					Column:    23,
+					EndLine:   1,
+					EndColumn: 26,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{MessageId: "suggestUnknown", Output: `function bar(...args: unknown[][]) {}`},
+						{MessageId: "suggestNever", Output: `function bar(...args: never[][]) {}`},
+					},
+				},
+			},
+		},
+		{
+			Code:    `function baz(...args: Array<() => any>) {}`,
+			Options: []interface{}{map[string]interface{}{"ignoreRestArgs": true}},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "unexpectedAny",
+					Line:      1,
+					Column:    35,
+					EndLine:   1,
+					EndColumn: 38,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{MessageId: "suggestUnknown", Output: `function baz(...args: Array<() => unknown>) {}`},
+						{MessageId: "suggestNever", Output: `function baz(...args: Array<() => never>) {}`},
+					},
+				},
+			},
+		},
+		{
+			Code:    `function qux(...args: Foo<any>) {}`,
+			Options: []interface{}{map[string]interface{}{"ignoreRestArgs": true}},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "unexpectedAny",
+					Line:      1,
+					Column:    27,
+					EndLine:   1,
+					EndColumn: 30,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{MessageId: "suggestUnknown", Output: `function qux(...args: Foo<unknown>) {}`},
+						{MessageId: "suggestNever", Output: `function qux(...args: Foo<never>) {}`},
+					},
+				},
+			},
+		},
+		{
+			Code:    `function fn(...args: () => any) {}`,
+			Options: []interface{}{map[string]interface{}{"ignoreRestArgs": true}},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "unexpectedAny",
+					Line:      1,
+					Column:    28,
+					EndLine:   1,
+					EndColumn: 31,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{MessageId: "suggestUnknown", Output: `function fn(...args: () => unknown) {}`},
+						{MessageId: "suggestNever", Output: `function fn(...args: () => never) {}`},
+					},
+				},
+			},
+		},
+		{
+			Code:    `function raw(...args: any) {}`,
+			Options: []interface{}{map[string]interface{}{"ignoreRestArgs": true}},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "unexpectedAny",
+					Line:      1,
+					Column:    23,
+					EndLine:   1,
+					EndColumn: 26,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{MessageId: "suggestUnknown", Output: `function raw(...args: unknown) {}`},
+						{MessageId: "suggestNever", Output: `function raw(...args: never) {}`},
+					},
+				},
+			},
+		},
+		// Parenthesized `keyof (any)` suggests and autofixes to `PropertyKey`
+		{
+			Code: `type T = keyof (any);`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "unexpectedAny",
+					Line:      1,
+					Column:    17,
+					EndLine:   1,
+					EndColumn: 20,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{
+							MessageId: "suggestPropertyKey",
+							Output:    `type T = PropertyKey;`,
+						},
+					},
+				},
+			},
+		},
+		{
+			Code:    `type T = keyof (any);`,
+			Options: []interface{}{map[string]interface{}{"fixToUnknown": true}},
+			Output:  []string{`type T = PropertyKey;`},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "unexpectedAny",
+					Line:      1,
+					Column:    17,
+					EndLine:   1,
+					EndColumn: 20,
+				},
+			},
+		},
+		{
+			Code:    `type T = keyof ((any));`,
+			Options: []interface{}{map[string]interface{}{"fixToUnknown": true}},
+			Output:  []string{`type T = PropertyKey;`},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "unexpectedAny",
+					Line:      1,
+					Column:    18,
+					EndLine:   1,
+					EndColumn: 21,
+				},
+			},
+		},
+		{
+			Code:    `type T = (keyof (any));`,
+			Options: []interface{}{map[string]interface{}{"fixToUnknown": true}},
+			Output:  []string{`type T = (PropertyKey);`},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "unexpectedAny",
+					Line:      1,
+					Column:    18,
+					EndLine:   1,
+					EndColumn: 21,
 				},
 			},
 		},

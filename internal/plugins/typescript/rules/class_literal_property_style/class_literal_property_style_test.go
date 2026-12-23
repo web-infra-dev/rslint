@@ -265,6 +265,74 @@ const obj = {
 			`,
 			Options: []interface{}{"getters"},
 		},
+		// Paired private getter/setter should not report in fields mode
+		{Code: `
+class Mx {
+  set #p1(val: string) {}
+  get #p1() {
+    return '';
+  }
+}
+		`},
+		// Constructor-assigned private readonly field should not report in getters mode
+		{
+			Code: `
+class Mx {
+  readonly #foo = 'bar';
+  constructor(foo: string) {
+    this.#foo = foo;
+  }
+}
+			`,
+			Options: []interface{}{"getters"},
+		},
+		// Destructuring, parenthesized, compound, logical, update, delete, and object-destructuring constructor assignments
+		{
+			Code: `
+class A {
+  private readonly foo: string = 'bar';
+  private readonly bar: string = 'baz';
+  private readonly baz: string = 'qux';
+  private readonly qux: string = 'q';
+  private readonly del: string = 'd';
+  private readonly cnt: number = 0;
+  private readonly obj: string = 'o';
+  constructor(arr: [string], o: { a: string }) {
+    [this.foo] = arr;
+    (this.bar) = 'x';
+    this.baz ||= 'y';
+    (this).qux = 'z';
+    delete this.del;
+    this.cnt++;
+    ({ a: this.obj } = o);
+  }
+}
+			`,
+			Options: []interface{}{"getters"},
+		},
+		// Object rest/spread assignment in constructor (direct & nested)
+		{
+			Code: `
+class C {
+  readonly x = 1;
+  constructor(o: any) {
+    ({ ...this.x } = o);
+  }
+}
+			`,
+			Options: []interface{}{"getters"},
+		},
+		{
+			Code: `
+class D {
+  readonly x = 1;
+  constructor(o: any) {
+    ({ a: { ...this.x } } = o);
+  }
+}
+			`,
+			Options: []interface{}{"getters"},
+		},
 	}, []rule_tester.InvalidTestCase{
 		{
 			Code: `
@@ -789,6 +857,349 @@ class A {
     function func() {
       this.foo = 'aa';
     }
+  }
+}
+			`,
+						},
+					},
+				},
+			},
+		},
+		// String-literal property names preserve quotes in suggestions
+		{
+			Code: `
+class Mx {
+  get 'hello-world'() {
+    return 1;
+  }
+}
+			`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "preferFieldStyle",
+					Line:      3,
+					Column:    7,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{
+							MessageId: "preferFieldStyleSuggestion",
+							Output: `
+class Mx {
+  readonly 'hello-world' = 1;
+}
+			`,
+						},
+					},
+				},
+			},
+		},
+		{
+			Code: `
+class Mx {
+  readonly 'hello-world' = 1;
+}
+			`,
+			Options: []interface{}{"getters"},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "preferGetterStyle",
+					Line:      3,
+					Column:    12,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{
+							MessageId: "preferGetterStyleSuggestion",
+							Output: `
+class Mx {
+  get 'hello-world'() { return 1; }
+}
+			`,
+						},
+					},
+				},
+			},
+		},
+		// Private identifier suggestions preserve leading `#`
+		{
+			Code: `
+class Mx {
+  get #foo() {
+    return 1;
+  }
+}
+			`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "preferFieldStyle",
+					Line:      3,
+					Column:    7,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{
+							MessageId: "preferFieldStyleSuggestion",
+							Output: `
+class Mx {
+  readonly #foo = 1;
+}
+			`,
+						},
+					},
+				},
+			},
+		},
+		{
+			Code: `
+class Mx {
+  readonly #foo = 1;
+}
+			`,
+			Options: []interface{}{"getters"},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "preferGetterStyle",
+					Line:      3,
+					Column:    12,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{
+							MessageId: "preferGetterStyleSuggestion",
+							Output: `
+class Mx {
+  get #foo() { return 1; }
+}
+			`,
+						},
+					},
+				},
+			},
+		},
+		// Leading comments before initializers / return values / computed keys must not leak into suggestions
+		{
+			Code: `
+class Mx {
+  readonly foo =
+    // comment
+    1;
+}
+			`,
+			Options: []interface{}{"getters"},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "preferGetterStyle",
+					Line:      3,
+					Column:    12,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{
+							MessageId: "preferGetterStyleSuggestion",
+							Output: `
+class Mx {
+  get foo() { return 1; }
+}
+			`,
+						},
+					},
+				},
+			},
+		},
+		{
+			Code: `
+class Mx {
+  get /* c1 */ [/* c2 */ myValue]() {
+    return /* c3 */ 1;
+  }
+}
+			`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "preferFieldStyle",
+					Line:      3,
+					Column:    26,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{
+							MessageId: "preferFieldStyleSuggestion",
+							Output: `
+class Mx {
+  readonly [myValue] = 1;
+}
+			`,
+						},
+					},
+				},
+			},
+		},
+		{
+			Code: `
+class Mx {
+  readonly /* c1 */ [/* c2 */ myValue] = /* c3 */ 1;
+}
+			`,
+			Options: []interface{}{"getters"},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "preferGetterStyle",
+					Line:      3,
+					Column:    31,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{
+							MessageId: "preferGetterStyleSuggestion",
+							Output: `
+class Mx {
+  get [myValue]() { return 1; }
+}
+			`,
+						},
+					},
+				},
+			},
+		},
+		// Quoted string literal name must not be double-unquoted to collide with `set a`
+		{
+			Code: `
+class Mx {
+  set a(v: string) {}
+  get "'a'"() {
+    return '';
+  }
+}
+			`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "preferFieldStyle",
+					Line:      4,
+					Column:    7,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{
+							MessageId: "preferFieldStyleSuggestion",
+							Output: `
+class Mx {
+  set a(v: string) {}
+  readonly "'a'" = '';
+}
+			`,
+						},
+					},
+				},
+			},
+		},
+		// Private identifier must not collide with quoted string literal setter `'#p1'`
+		{
+			Code: `
+class Mx {
+  set '#p1'(v: string) {}
+  get #p1() {
+    return '';
+  }
+}
+			`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "preferFieldStyle",
+					Line:      4,
+					Column:    7,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{
+							MessageId: "preferFieldStyleSuggestion",
+							Output: `
+class Mx {
+  set '#p1'(v: string) {}
+  readonly #p1 = '';
+}
+			`,
+						},
+					},
+				},
+			},
+		},
+		// Reading `this.foo` in a constructor (not assigning) must still report in getters mode
+		{
+			Code: `
+class A {
+  private readonly foo: string = 'bar';
+  constructor() {
+    console.log(this.foo);
+    const a = [this.foo];
+  }
+}
+			`,
+			Options: []interface{}{"getters"},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "preferGetterStyle",
+					Line:      3,
+					Column:    20,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{
+							MessageId: "preferGetterStyleSuggestion",
+							Output: `
+class A {
+  private get foo() { return 'bar'; }
+  constructor() {
+    console.log(this.foo);
+    const a = [this.foo];
+  }
+}
+			`,
+						},
+					},
+				},
+			},
+		},
+		// Assignment inside arrow function in constructor is not a direct constructor assignment
+		{
+			Code: `
+class A {
+  private readonly foo: string = 'bar';
+  constructor() {
+    const fn = () => {
+      this.foo = 'baz';
+    };
+  }
+}
+			`,
+			Options: []interface{}{"getters"},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "preferGetterStyle",
+					Line:      3,
+					Column:    20,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{
+							MessageId: "preferGetterStyleSuggestion",
+							Output: `
+class A {
+  private get foo() { return 'bar'; }
+  constructor() {
+    const fn = () => {
+      this.foo = 'baz';
+    };
+  }
+}
+			`,
+						},
+					},
+				},
+			},
+		},
+		// Non-assignment object spread in constructor is a read, not a write
+		{
+			Code: `
+class E {
+  readonly x = 1;
+  constructor() {
+    const y = { ...this.x };
+  }
+}
+			`,
+			Options: []interface{}{"getters"},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "preferGetterStyle",
+					Line:      3,
+					Column:    12,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{
+							MessageId: "preferGetterStyleSuggestion",
+							Output: `
+class E {
+  get x() { return 1; }
+  constructor() {
+    const y = { ...this.x };
   }
 }
 			`,

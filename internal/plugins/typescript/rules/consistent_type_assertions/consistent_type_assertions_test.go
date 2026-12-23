@@ -208,6 +208,28 @@ func TestConsistentTypeAssertionsRule(t *testing.T) {
 			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "as"}},
 			Output: []string{`const x = a.b as T;`},
 		},
+		// Concise arrow-function bodies must wrap the resulting `as` expression in
+		// parentheses (matching upstream) so object literals do not become blocks.
+		{
+			Code:   `const f = () => <Foo>{ a: 1 };`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "as"}},
+			Output: []string{`const f = () => ({ a: 1 } as Foo);`},
+		},
+		{
+			Code:   `const f = () => <Foo>x;`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "as"}},
+			Output: []string{`const f = () => (x as Foo);`},
+		},
+		{
+			Code:   `const f = () => (<Foo>{ a: 1 });`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "as"}},
+			Output: []string{`const f = () => ({ a: 1 } as Foo);`},
+		},
+		{
+			Code:   `const f = (x = <Foo>1) => x;`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "as"}},
+			Output: []string{`const f = (x = 1 as Foo) => x;`},
+		},
 
 		// ---- assertionStyle: 'angle-bracket' — `as` used ----
 		{Code: `const x = b as A;`, Options: angleStyle, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "angle-bracket"}}},

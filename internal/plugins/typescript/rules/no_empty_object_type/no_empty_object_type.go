@@ -284,7 +284,12 @@ var NoEmptyObjectTypeRule = rule.CreateRule(rule.Rule{
 				if typeLiteral.Members != nil && len(typeLiteral.Members.Nodes) > 0 {
 					return
 				}
+				// TSESTree omits type parentheses, so unwrap ParenthesizedType before
+				// checking enclosing intersection or type-alias contexts.
 				parent := node.Parent
+				for parent != nil && parent.Kind == ast.KindParenthesizedType {
+					parent = parent.Parent
+				}
 				if parent != nil && parent.Kind == ast.KindIntersectionType {
 					return
 				}
