@@ -257,8 +257,7 @@ func needsLeadingSemicolon(sourceFile *ast.SourceFile, node *ast.Node, asyncInfo
 		)
 	}
 	return (nextToken.Kind == ast.KindOpenBracketToken || nextToken.Kind == ast.KindOpenParenToken) &&
-		utils.IsStartOfExpressionStatement(sourceFile, node) &&
-		utils.NeedsPrecedingSemicolon(sourceFile, node)
+		utils.NeedsSemicolonBefore(sourceFile, node, nextToken.Text)
 }
 
 func mayContainJSDocComment(text string, start int, end int) bool {

@@ -237,40 +237,79 @@ func nodeText(sf *ast.SourceFile, node *ast.Node) string {
 	return sf.Text()[scanner.GetTokenPosOfNode(node, sf, false):node.End()]
 }
 
-func (op mapOperation) replacement(sf *ast.SourceFile, fixRange core.TextRange) string {
+func (op mapOperation) replacement(sf *ast.SourceFile, fixRange core.TextRange, precededBySemicolon bool) (string, int) {
 	switch op.kind {
 	case opObjectHasOwn:
 		text := op.identifier.Text() + ".has(" + unicornutil.QuoteString(op.key, '\'') + ")"
-		if utils.NeedsLeadingSpaceForReplacement(sf.Text(), fixRange.Pos(), text) {
-			return " " + text
+		if utils.NeedsLeadingSpaceBefore(sf, fixRange.Pos(), text) {
+			return " " + text, -1
 		}
-		return text
+		return text, -1
 	case opObjectIterable:
 		text := "[..." + nodeText(sf, op.receiver) + "." + op.method + "()]"
-		if unicornutil.NeedsSemicolonBefore(sf, op.node, text) {
-			return ";" + text
+		if !precededBySemicolon && unicornutil.NeedsSemicolonBefore(sf, op.node, text) {
+			return ";" + text, -1
 		}
-		return text
+		return text, -1
 	case opMemberGet:
-		return nodeText(sf, op.receiver) + ".get(" + unicornutil.QuoteString(op.key, '\'') + ")"
+		return nodeText(sf, op.receiver) + ".get(" + unicornutil.QuoteString(op.key, '\'') + ")", -1
 	case opMemberSet:
 		text := nodeText(sf, op.receiver) + ".set(" + unicornutil.QuoteString(op.key, '\'') + ", " + callArgumentText(sf, op.valueNode) + ")"
-		if utils.NeedsLeadingSpaceForReplacement(sf.Text(), fixRange.Pos(), text) {
+		if utils.NeedsLeadingSpaceBefore(sf, fixRange.Pos(), text) {
 			text = " " + text
 		}
-		if unicornutil.NeedsSemicolonAfterReplacement(sf, op.node) {
-			text += ";"
+		if needsSemi, nextPos := needsTrailingSemicolonForSet(sf, op.node); needsSemi {
+			return text + ";", nextPos
 		}
-		return text
+		return text, -1
 	case opMemberDelete:
 		text := nodeText(sf, op.receiver) + ".delete(" + unicornutil.QuoteString(op.key, '\'') + ")"
-		if unicornutil.NeedsSemicolonBefore(sf, op.node, text) {
-			return ";" + text
+		if !precededBySemicolon && unicornutil.NeedsSemicolonBefore(sf, op.node, text) {
+			return ";" + text, -1
 		}
-		return text
+		return text, -1
 	default:
-		return ""
+		return "", -1
 	}
+}
+
+// needsTrailingSemicolonForSet reports whether rewriting a standalone
+// semicolon-less assignment expression into `.set(...)` needs a trailing
+// semicolon, and when true returns the start offset of the immediately
+// following token so a subsequent operation starting there does not emit a
+// redundant leading semicolon. Besides direct continuation hazards checked by
+// NeedsSemicolonAfterReplacement, rewriting an expression whose original
+// trailing token could not absorb `(`, `[`, or a template literal across lines
+// (such as `next++`, `() => {}`, `yield`, or `as { ... }`) into `.set(...)`
+// (ending in `)`) makes the statement newly able to absorb a following
+// statement that another fix in the same pass rewrites to start with a
+// continuation hazard.
+func needsTrailingSemicolonForSet(sf *ast.SourceFile, node *ast.Node) (bool, int) {
+	stmt := node.Parent
+	if stmt == nil || stmt.Kind != ast.KindExpressionStatement || stmt.End() != node.End() {
+		return false, -1
+	}
+	next, ok := utils.TokenAtOrAfter(sf, node.End())
+	if !ok {
+		return false, -1
+	}
+	if unicornutil.NeedsSemicolonAfterReplacement(sf, node) {
+		return true, next.Start
+	}
+	switch next.Kind {
+	case ast.KindSemicolonToken, ast.KindCloseBraceToken, ast.KindElseKeyword,
+		ast.KindCaseKeyword, ast.KindDefaultKeyword:
+		return false, -1
+	case ast.KindWhileKeyword:
+		if stmt.Parent != nil && stmt.Parent.Kind == ast.KindDoStatement {
+			return false, -1
+		}
+	}
+	last, ok := utils.PreviousTokenBefore(sf, node, node.End())
+	if ok && !utils.NeedsSemicolonAfter(sf, last, "(", false) {
+		return true, next.Start
+	}
+	return false, -1
 }
 
 func buildConversionFixes(ctx rule.RuleContext, rawCallee *ast.Node, operations []mapOperation) []rule.RuleFix {
@@ -291,9 +330,12 @@ func buildConversionFixes(ctx rule.RuleContext, rawCallee *ast.Node, operations 
 
 	fixes := make([]rule.RuleFix, 0, 1+len(operations))
 	fixes = append(fixes, rule.RuleFixReplaceRange(calleeRange, "new Map"))
+	precededBySemicolonPos := -1
 	for _, op := range operations {
 		fixRange := nodeTextRange(sf, op.node)
-		fixes = append(fixes, rule.RuleFixReplaceRange(fixRange, op.replacement(sf, fixRange)))
+		var text string
+		text, precededBySemicolonPos = op.replacement(sf, fixRange, fixRange.Pos() == precededBySemicolonPos)
+		fixes = append(fixes, rule.RuleFixReplaceRange(fixRange, text))
 	}
 	return fixes
 }

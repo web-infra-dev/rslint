@@ -84,8 +84,11 @@ func removeNoOp(ctx rule.RuleContext, call unicornutil.DotMethodCall, effects *s
 		return []rule.RuleFix{rule.RuleFixReplaceRange(span, ";")}
 	}
 	// Retain a boundary even if a separate fix also removes the next statement.
+	// Probe with "+" (worst-case statement-starting continuation hazard) so
+	// postfix ++/-- and TypeScript `as { ... }` / `satisfies { ... }` keep a
+	// boundary before a following unary/regex/less-than statement.
 	if previous, ok := utils.TokenBeforePosition(source, span.Pos()); ok &&
-		unicornutil.NeedsSemicolonAfter(source, previous, "(", false) {
+		unicornutil.NeedsSemicolonAfter(source, previous, "+", false) {
 		return []rule.RuleFix{rule.RuleFixReplaceRange(span, ";")}
 	}
 	return []rule.RuleFix{rule.RuleFixRemoveRange(unicornutil.StatementRemovalRange(source, span))}

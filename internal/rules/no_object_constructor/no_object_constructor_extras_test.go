@@ -363,9 +363,8 @@ func TestNoObjectConstructorExtras(t *testing.T) {
 			// regression test never exercises (it only covers `Object()`) ----
 			asiCase("\n++index\nnew Object\n", "new Object", true, false),
 
-			// ---- Contract: documented divergence — utils.NeedsPrecedingSemicolon
-			// doesn't model TypeScript-only node kinds (see its doc comment and
-			// the NOTE in no_object_constructor.go), so it falls back to the
+			// ---- Contract: documented divergence — utils.NeedsSemicolonBefore
+			// doesn't model all TypeScript-only node kinds (see the NOTE in no_object_constructor.go), so it falls back to the
 			// conservative "needs a semicolon" answer after a type alias. This
 			// mirrors the port-rule/no_array_constructor lock-in for the same
 			// shared-utility gap — upstream's own no-object-constructor test

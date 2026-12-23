@@ -357,6 +357,65 @@ func TestPreferMapFromEntriesExtras(t *testing.T) {
 			Output:   []string{"const ids = new Map([[\"first\", 0]])\nlet next = 1\nif (cond) {} else ids.set('second', next++); // keep\n[...values].forEach(fn)\nids.set('third', 1)\n++next\nconsole.log(ids.get('third'))"},
 			Errors:   []rule_tester.InvalidTestCaseError{expectedError(1, 13, 1, 47)},
 		},
+		// Adjacent batch edits: rewritten `.set()` followed by a rewritten `[...]` or `(...)`
+		// must terminate `.set()` when the original tokens looked ASI-safe.
+		{
+			Code:     "const ids = Object.fromEntries([[\"first\", 0]])\nlet next = 1\nids.second = next++\nObject.keys(ids).forEach(console.log)",
+			FileName: "file.js",
+			Output:   []string{"const ids = new Map([[\"first\", 0]])\nlet next = 1\nids.set('second', next++);\n[...ids.keys()].forEach(console.log)"},
+			Errors:   []rule_tester.InvalidTestCaseError{expectedError(1, 13, 1, 47)},
+		},
+		{
+			Code:     "const ids = Object.fromEntries([[\"first\", 0]])\nids.fn = () => {}\ndelete (ids).first",
+			FileName: "file.js",
+			Output:   []string{"const ids = new Map([[\"first\", 0]])\nids.set('fn', () => {});\n(ids).delete('first')"},
+			Errors:   []rule_tester.InvalidTestCaseError{expectedError(1, 13, 1, 47)},
+		},
+		{
+			Code:     "const ids = Object.fromEntries([[\"first\", 0]])\nlet next = 1\nif (cond) ids.second = next++ // keep\nObject.keys(ids).forEach(console.log)",
+			FileName: "file.js",
+			Output:   []string{"const ids = new Map([[\"first\", 0]])\nlet next = 1\nif (cond) ids.set('second', next++); // keep\n[...ids.keys()].forEach(console.log)"},
+			Errors:   []rule_tester.InvalidTestCaseError{expectedError(1, 13, 1, 47)},
+		},
+		// Already separated by a leading semicolon on the following rewritten op: no duplicate `;`.
+		{
+			Code:     "const ids = Object.fromEntries([[\"first\", 0]])\nids.second = 1\nObject.keys(ids).forEach(console.log)",
+			FileName: "file.js",
+			Output:   []string{"const ids = new Map([[\"first\", 0]])\nids.set('second', 1)\n;[...ids.keys()].forEach(console.log)"},
+			Errors:   []rule_tester.InvalidTestCaseError{expectedError(1, 13, 1, 47)},
+		},
+		// TypeScript `as { ... }` / `satisfies { ... }` followed directly by a rewritten iterable
+		// emits a single trailing `;` on `.set()` without duplicating a leading `;` on `[...]`.
+		{
+			Code:     "const ids = Object.fromEntries([[\"first\", {n: 0}]])\nids.second = {n: 1} as {n: number}\nObject.keys(ids).forEach(console.log)",
+			FileName: "file.ts",
+			Errors: []rule_tester.InvalidTestCaseError{
+				expectedError(1, 13, 1, 52, expectedSuggestion("const ids = new Map([[\"first\", {n: 0}]])\nids.set('second', {n: 1} as {n: number});\n[...ids.keys()].forEach(console.log)")),
+			},
+		},
+		{
+			Code:     "const ids = Object.fromEntries([[\"first\", {n: 0}]])\nids.second = {n: 1} satisfies {n: number}\nObject.keys(ids).forEach(console.log)",
+			FileName: "file.ts",
+			Errors: []rule_tester.InvalidTestCaseError{
+				expectedError(1, 13, 1, 52, expectedSuggestion("const ids = new Map([[\"first\", {n: 0}]])\nids.set('second', {n: 1} satisfies {n: number});\n[...ids.keys()].forEach(console.log)")),
+			},
+		},
+		// An intermediate statement between `as { ... }` and `Object.keys(ids)` does not suppress
+		// the leading `;` needed after `foo()`.
+		{
+			Code:     "const ids = Object.fromEntries([[\"first\", {n: 0}]])\nids.second = {n: 1} as {n: number}\nfoo()\nObject.keys(ids).forEach(console.log)",
+			FileName: "file.ts",
+			Errors: []rule_tester.InvalidTestCaseError{
+				expectedError(1, 13, 1, 52, expectedSuggestion("const ids = new Map([[\"first\", {n: 0}]])\nids.set('second', {n: 1} as {n: number});\nfoo()\n;[...ids.keys()].forEach(console.log)")),
+			},
+		},
+		// Non-statement followers (`while` in `do-while`, `else`, `}`, `case`, EOF) do not get a spurious `;`.
+		{
+			Code:     "const ids = Object.fromEntries([[\"first\", 0]])\nlet next = 1\ndo ids.second = next++\nwhile (false)\nif (cond) ids.fn = () => {}\nelse console.log(1)\n{ ids.last = next++ }",
+			FileName: "file.js",
+			Output:   []string{"const ids = new Map([[\"first\", 0]])\nlet next = 1\ndo ids.set('second', next++)\nwhile (false)\nif (cond) ids.set('fn', () => {})\nelse console.log(1)\n{ ids.set('last', next++) }"},
+			Errors:   []rule_tester.InvalidTestCaseError{expectedError(1, 13, 1, 47)},
+		},
 	}
 
 	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &r, valid, invalid)

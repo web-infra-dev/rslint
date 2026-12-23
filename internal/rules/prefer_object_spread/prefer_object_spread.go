@@ -705,7 +705,7 @@ func buildFixes(ctx rule.RuleContext, node *ast.Node, args []*ast.Node) []rule.R
 	rightReplacement := "}"
 	if wrap {
 		leftReplacement = "("
-		if utils.IsStartOfExpressionStatement(sf, node) && utils.NeedsPrecedingSemicolon(sf, node) {
+		if utils.NeedsSemicolonBefore(sf, node, "(") {
 			leftReplacement = ";("
 		}
 		leftReplacement += "{"

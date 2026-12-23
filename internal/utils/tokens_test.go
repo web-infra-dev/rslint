@@ -81,20 +81,144 @@ func TestCanTokenTextsBeAdjacentFixBoundaries(t *testing.T) {
 		{left: "foo/", right: "bar", want: true},
 		{left: "foo", right: "/bar", want: true},
 		{left: "1.", right: "satisfies", want: false},
+		{left: "1.", right: "0", want: false},
+		{left: "1.", right: `\u0061`, want: false},
+		{left: "1_0.", right: "in", want: false},
+		{left: "_1.", right: "foo", want: true},
+		{left: " _1.", right: "foo", want: true},
+		{left: "1__0.", right: "foo", want: true},
+		{left: "foo_1.", right: "foo", want: true},
+		{left: "...", right: "new Array()", want: true},
+		{left: "...", right: "Number(x)", want: true},
+		{left: ".", right: "foo", want: true},
+		{left: "?.", right: "foo", want: true},
 		{left: "return", right: `"a"`, want: true},
 		{left: `"a"`, right: "instanceof", want: true},
 		{left: "return", right: "`a`", want: true},
+		{left: "return", right: "1", want: false},
 		{left: "else", right: `\u0061()`, want: false},
 		{left: "else", right: `\u0067et()`, want: false},
 		{left: "return", right: `\u{61}sync`, want: false},
+		{left: `\u{61}`, right: "in", want: false},
+		{left: `\u{61}`, right: `\u{62}`, want: false},
+		{left: `\u{20}`, right: "in", want: true},
+		{left: "/a/", right: `\u0069n`, want: false},
 		{left: "do", right: `\u0074ype`, want: false},
 		{left: "else", right: `\u0061s`, want: false},
 		{left: "else", right: `\u0066rom`, want: false},
 		{left: "else", right: `\u0020`, want: true},
+		{left: "+", right: "+x", want: false},
+		{left: "-", right: "-x", want: false},
+		{left: "/", right: "/a/", want: false},
+		{left: "/", right: "*x", want: false},
 	} {
 		if got := CanTokenTextsBeAdjacent(tt.left, tt.right); got != tt.want {
 			t.Errorf("CanTokenTextsBeAdjacent(%q, %q) = %v, want %v", tt.left, tt.right, got, tt.want)
 		}
+	}
+}
+
+func TestNeedsLeadingSpaceBefore(t *testing.T) {
+	tests := []struct {
+		name        string
+		code        string
+		target      string
+		replacement string
+		want        bool
+	}{
+		{name: "keyword touching identifier replacement", code: "typeof+foo", target: "+foo", replacement: "Number(foo)", want: true},
+		{name: "keyword touching numeric replacement", code: "function f(){return!!1}", target: "!!1", replacement: "1", want: true},
+		{name: "keyword touching unicode escape replacement", code: `function f(){return!!\u0061}`, target: `!!\u0061`, replacement: `\u0061`, want: true},
+		{name: "keyword touching regex replacement", code: "function f(){return!!/a/}", target: "!!/a/", replacement: "/a/", want: true},
+		{name: "plus touching unary plus", code: "a+!!+b", target: "!!+b", replacement: "+b", want: true},
+		{name: "minus touching unary minus", code: "a-!!-b", target: "!!-b", replacement: "-b", want: true},
+		{name: "slash touching regex literal", code: "a/!!/b/", target: "!!/b/", replacement: "/b/", want: true},
+		{name: "unicode brace escaped identifier before replacement", code: `const x = \u{61}+b`, target: "+b", replacement: "in c", want: true},
+		{name: "spread operator does not add space", code: "[...Array()]", target: "Array()", replacement: "new Array()", want: false},
+		{name: "comment between keyword and target separates tokens", code: "function f(){return/*c*/+foo}", target: "+foo", replacement: "Number(foo)", want: false},
+		{name: "existing whitespace separates tokens", code: "typeof +foo", target: "+foo", replacement: "Number(foo)", want: false},
+		{name: "replacement already starts with space", code: "typeof+foo", target: "+foo", replacement: " Number(foo)", want: false},
+		{name: "start of file", code: "Date()", target: "Date()", replacement: "String(new Date())", want: false},
+		{name: "empty replacement", code: "typeof+foo", target: "+foo", replacement: "", want: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+				FileName: "/leading-space.ts",
+				PathKey:  "/leading-space.ts",
+			}, tt.code, core.ScriptKindTS)
+			pos := strings.Index(tt.code, tt.target)
+			if pos < 0 {
+				t.Fatalf("target %q not found in %q", tt.target, tt.code)
+			}
+			if got := NeedsLeadingSpaceBefore(sf, pos, tt.replacement); got != tt.want {
+				t.Errorf("NeedsLeadingSpaceBefore(%q, %d, %q) = %v, want %v", tt.code, pos, tt.replacement, got, tt.want)
+			}
+		})
+	}
+
+	if NeedsLeadingSpaceBefore(nil, 1, "foo") {
+		t.Error("NeedsLeadingSpaceBefore(nil, ...) = true, want false")
+	}
+	// Out-of-bounds pos must return false without panicking or indexing tokens.
+	oobSF := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/oob.ts",
+		PathKey:  "/oob.ts",
+	}, "foo", core.ScriptKindTS)
+	if NeedsLeadingSpaceBefore(oobSF, 100, "bar") {
+		t.Error("NeedsLeadingSpaceBefore(oob pos) = true, want false")
+	}
+	if _, ready := peekSourceTokenIndex(oobSF); ready {
+		t.Error("NeedsLeadingSpaceBefore(oob pos) unexpectedly built source token index")
+	}
+}
+
+func TestNeedsLeadingSpaceBeforeSkipsTokenIndexAfterWhitespace(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		code   string
+		target string
+	}{
+		{"space", "const found = ~items.indexOf(x);", "~items.indexOf(x)"},
+		{"tab", "function f(){return\t+foo}", "+foo"},
+		{"newline", "function f(){\n+foo}", "+foo"},
+		{"nbsp", "const found =\u00A0~items.indexOf(x);", "~items.indexOf(x)"},
+		{"line separator", "const found =\u2028~items.indexOf(x);", "~items.indexOf(x)"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+				FileName: "/ws-fast-path.ts",
+				PathKey:  "/ws-fast-path.ts",
+			}, tt.code+strings.Repeat("\nwork();", 500), core.ScriptKindTS)
+			pos := strings.Index(tt.code, tt.target)
+			if pos < 0 {
+				t.Fatalf("target %q not found in %q", tt.target, tt.code)
+			}
+			if NeedsLeadingSpaceBefore(sf, pos, "Number(foo)") {
+				t.Fatalf("NeedsLeadingSpaceBefore(%q) = true, want false", tt.code)
+			}
+			if _, ready := peekSourceTokenIndex(sf); ready {
+				t.Fatalf("NeedsLeadingSpaceBefore(%q) unexpectedly built whole-file token index", tt.code)
+			}
+		})
+	}
+}
+
+func TestSafeReplacementTextPreservesExistingBoundaryWhitespace(t *testing.T) {
+	code := "function f(){return+foo}"
+	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/safe-replacement.ts",
+		PathKey:  "/safe-replacement.ts",
+	}, code, core.ScriptKindTS)
+	ret := sf.Statements.Nodes[0].Body().AsBlock().Statements.Nodes[0].AsReturnStatement()
+	expr := ret.Expression
+
+	if got := SafeReplacementText(sf, expr, "Number(foo)"); got != " Number(foo)" {
+		t.Fatalf("SafeReplacementText() = %q, want %q", got, " Number(foo)")
+	}
+	if got := SafeReplacementText(sf, expr, " Number(foo)"); got != " Number(foo)" {
+		t.Fatalf("SafeReplacementText() with leading space = %q, want %q", got, " Number(foo)")
 	}
 }
 

@@ -67,25 +67,32 @@ var NoImplicitCoercionRule = rule.Rule{
 				Id:          "implicitCoercion",
 				Description: "Unexpected implicit coercion encountered. Use `" + recommendation + "` instead.",
 			}
-			replacement := recommendation
-			// Guard `typeof+foo` → `typeof Number(foo)`: without a space, the fix
-			// would lex as a single `typeofNumber` identifier.
-			start := utils.TrimNodeTextRange(ctx.SourceFile, node).Pos()
-			if utils.NeedsLeadingSpaceForReplacement(ctx.SourceFile.Text(), start, recommendation) {
-				replacement = " " + recommendation
+			buildFix := func() rule.RuleFix {
+				replacement := recommendation
+				// Guard `typeof+foo` → `typeof Number(foo)`: without a space, the fix
+				// would lex as a single `typeofNumber` identifier.
+				start := utils.TrimNodeTextRange(ctx.SourceFile, node).Pos()
+				if utils.NeedsLeadingSpaceBefore(ctx.SourceFile, start, recommendation) {
+					replacement = " " + recommendation
+				}
+				return rule.RuleFixReplace(ctx.SourceFile, node, replacement)
 			}
 
 			if shouldFix {
-				ctx.ReportNodeWithFixes(node, msg, rule.RuleFixReplace(ctx.SourceFile, node, replacement))
+				ctx.ReportNodeWithDeferredFixes(node, msg, func() []rule.RuleFix {
+					return []rule.RuleFix{buildFix()}
+				})
 				return
 			}
 			if shouldSuggest {
-				ctx.ReportNodeWithSuggestions(node, msg, rule.RuleSuggestion{
-					Message: rule.RuleMessage{
-						Id:          "useRecommendation",
-						Description: "Use `" + recommendation + "` instead.",
-					},
-					FixesArr: []rule.RuleFix{rule.RuleFixReplace(ctx.SourceFile, node, replacement)},
+				ctx.ReportNodeWithDeferredSuggestions(node, msg, func() []rule.RuleSuggestion {
+					return []rule.RuleSuggestion{{
+						Message: rule.RuleMessage{
+							Id:          "useRecommendation",
+							Description: "Use `" + recommendation + "` instead.",
+						},
+						FixesArr: []rule.RuleFix{buildFix()},
+					}}
 				})
 				return
 			}

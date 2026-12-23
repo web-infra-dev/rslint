@@ -1,15 +1,11 @@
 package unicornutil
 
 import (
-	"regexp"
-
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
-
-var decimalIntegerPattern = regexp.MustCompile(`^(?:0|0[0-7]*[89][0-9]*|[1-9](?:_?[0-9])*)$`)
 
 func symbolHasGetter(symbol *ast.Symbol) bool {
 	if symbol == nil {
@@ -175,28 +171,10 @@ func IsReferenceTarget(node *ast.Node) bool {
 	return node.Parent != nil && (ast.IsAssignmentTarget(node) || node.Parent.Kind == ast.KindDeleteExpression)
 }
 
-// IsInUnparenthesizedConstructorCallee reports whether introducing a call at
-// node would turn its argument list into the arguments to an enclosing new.
+// IsInUnparenthesizedConstructorCallee delegates to
+// [utils.IsInUnparenthesizedConstructorCallee].
 func IsInUnparenthesizedConstructorCallee(node *ast.Node) bool {
-	for node.Parent != nil {
-		parent := node.Parent
-		switch {
-		case ast.IsNewExpression(parent):
-			return ast.IsNewExpressionTarget(node, false, false)
-		case ast.IsTaggedTemplateExpression(parent):
-			if !ast.IsTaggedTemplateTag(node, false, false) {
-				return false
-			}
-		case ast.IsAccessExpression(parent), ast.IsOuterExpression(parent, ast.OEKAssertions|ast.OEKExpressionsWithTypeArguments):
-			if parent.Expression() != node {
-				return false
-			}
-		default:
-			return false
-		}
-		node = parent
-	}
-	return false
+	return utils.IsInUnparenthesizedConstructorCallee(node)
 }
 
 // IsReferenceContext reports whether replacing a value with a member access
@@ -224,122 +202,23 @@ func IsReferenceContext(node *ast.Node) bool {
 	return false
 }
 
-// ShouldAddParenthesesToMemberExpressionObject mirrors Unicorn's conservative
-// helper for turning node into the object of a member expression. This is not
-// a general precedence check: decimal integers need parentheses for lexical
-// validity (`1.flat()`), and uncommon expression kinds default to parentheses.
+// ShouldAddParenthesesToMemberExpressionObject delegates to
+// [utils.ShouldAddParenthesesToMemberExpressionObject].
 func ShouldAddParenthesesToMemberExpressionObject(
 	sourceFile *ast.SourceFile,
 	node *ast.Node,
 ) bool {
-	node = ast.SkipParentheses(node)
-	if node == nil {
-		return false
-	}
-
-	switch node.Kind {
-	case ast.KindIdentifier,
-		ast.KindPropertyAccessExpression,
-		ast.KindElementAccessExpression,
-		ast.KindNoSubstitutionTemplateLiteral,
-		ast.KindTemplateExpression,
-		ast.KindThisKeyword,
-		ast.KindArrayLiteralExpression,
-		ast.KindFunctionExpression,
-		ast.KindStringLiteral,
-		ast.KindBigIntLiteral,
-		ast.KindRegularExpressionLiteral,
-		ast.KindTrueKeyword,
-		ast.KindFalseKeyword,
-		ast.KindNullKeyword:
-		return false
-	case ast.KindCallExpression:
-		// ESTree represents dynamic import as ImportExpression, which falls
-		// through to the conservative parenthesized form upstream. tsgo
-		// represents it as a CallExpression whose callee is `import`.
-		callee := ast.SkipParentheses(node.AsCallExpression().Expression)
-		return callee != nil && callee.Kind == ast.KindImportKeyword
-	case ast.KindNewExpression:
-		return node.AsNewExpression().Arguments == nil
-	case ast.KindNumericLiteral:
-		return sourceFile == nil ||
-			decimalIntegerPattern.MatchString(utils.TrimmedNodeText(sourceFile, node))
-	default:
-		return true
-	}
+	return utils.ShouldAddParenthesesToMemberExpressionObject(sourceFile, node)
 }
 
-// ShouldAddParenthesesToMemberExpressionObjectAt also accounts for the source
-// position an expression will occupy, including statement and arrow-body starts.
+// ShouldAddParenthesesToMemberExpressionObjectAt delegates to
+// [utils.ShouldAddParenthesesToMemberExpressionObjectAt].
 func ShouldAddParenthesesToMemberExpressionObjectAt(source *ast.SourceFile, node, replacement *ast.Node) bool {
-	prefix := declarationLikePrefix(source, node)
-	if prefix != ast.KindUnknown {
-		for current := replacement; current.Parent != nil; current = current.Parent {
-			parent := current.Parent
-			if ast.IsParenthesizedExpression(parent) {
-				break
-			}
-			if parent.Kind == ast.KindExpressionStatement ||
-				(parent.Kind == ast.KindArrowFunction && parent.Body() == current && prefix == ast.KindOpenBraceToken) ||
-				(parent.Kind == ast.KindForStatement && parent.Initializer() == current && prefix == ast.KindLetKeyword) ||
-				(parent.Kind == ast.KindExportAssignment && !parent.AsExportAssignment().IsExportEquals && parent.Expression() == current &&
-					(prefix == ast.KindFunctionKeyword || prefix == ast.KindClassKeyword)) {
-				return true
-			}
-			if utils.TrimNodeTextRange(source, parent).Pos() != utils.TrimNodeTextRange(source, current).Pos() {
-				break
-			}
-		}
-	}
-	switch node.Kind {
-	case ast.KindFunctionExpression, ast.KindObjectLiteralExpression:
-		return true
-	case ast.KindTaggedTemplateExpression, ast.KindNonNullExpression, ast.KindMetaProperty, ast.KindSuperKeyword:
-		return false
-	case ast.KindCallExpression:
-		return false
-	default:
-		return ShouldAddParenthesesToMemberExpressionObject(source, node)
-	}
+	return utils.ShouldAddParenthesesToMemberExpressionObjectAt(source, node, replacement)
 }
 
-// StartsWithDeclarationLikeToken reports whether the raw expression text
-// needs parentheses to start a standalone expression statement.
+// StartsWithDeclarationLikeToken delegates to
+// [utils.StartsWithDeclarationLikeToken].
 func StartsWithDeclarationLikeToken(source *ast.SourceFile, node *ast.Node) bool {
-	return declarationLikePrefix(source, node) != ast.KindUnknown
-}
-
-func declarationLikePrefix(source *ast.SourceFile, node *ast.Node) ast.Kind {
-	if node == nil {
-		return ast.KindUnknown
-	}
-	switch node.Kind {
-	case ast.KindIdentifier:
-		text := node.Text()
-		if text != "let" && text != "async" {
-			return ast.KindUnknown
-		}
-	case ast.KindStringLiteral, ast.KindNumericLiteral, ast.KindBigIntLiteral,
-		ast.KindRegularExpressionLiteral, ast.KindNoSubstitutionTemplateLiteral,
-		ast.KindTemplateExpression, ast.KindArrayLiteralExpression,
-		ast.KindThisKeyword, ast.KindSuperKeyword, ast.KindTrueKeyword,
-		ast.KindFalseKeyword, ast.KindNullKeyword:
-		return ast.KindUnknown
-	}
-	first, _ := utils.TokenAtOrAfter(source, utils.TrimNodeTextRange(source, node).Pos())
-	switch first.Kind {
-	case ast.KindOpenBraceToken, ast.KindClassKeyword, ast.KindFunctionKeyword:
-		return first.Kind
-	}
-	switch first.Text {
-	case "async":
-		if next, _ := utils.TokenAtOrAfter(source, first.End); next.Kind == ast.KindFunctionKeyword {
-			return ast.KindFunctionKeyword
-		}
-	case "let":
-		if next, _ := utils.TokenAtOrAfter(source, first.End); next.Kind == ast.KindOpenBracketToken {
-			return ast.KindLetKeyword
-		}
-	}
-	return ast.KindUnknown
+	return utils.StartsWithDeclarationLikeToken(source, node)
 }

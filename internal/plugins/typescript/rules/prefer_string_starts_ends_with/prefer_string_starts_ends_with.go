@@ -1289,43 +1289,6 @@ func needsLeadingTokenParens(sourceFile *ast.SourceFile, node *ast.Node, replace
 	return false
 }
 
-func needsPrecedingSemicolonForReplacement(sourceFile *ast.SourceFile, node *ast.Node, replacement string) bool {
-	s := scanner.NewScanner()
-	s.SetText(replacement)
-	isBinaryContinuation := false
-	switch s.Scan() {
-	case ast.KindOpenParenToken,
-		ast.KindOpenBracketToken,
-		ast.KindNoSubstitutionTemplateLiteral,
-		ast.KindTemplateHead:
-	case ast.KindSlashToken,
-		ast.KindSlashEqualsToken,
-		ast.KindRegularExpressionLiteral,
-		ast.KindPlusToken,
-		ast.KindMinusToken,
-		ast.KindLessThanToken:
-		isBinaryContinuation = true
-	default:
-		return false
-	}
-
-	if !utils.IsStartOfExpressionStatement(sourceFile, node) {
-		return false
-	}
-	if utils.NeedsPrecedingSemicolon(sourceFile, node) {
-		return true
-	}
-	if !isBinaryContinuation {
-		return false
-	}
-
-	nodeStart := utils.TrimNodeTextRange(sourceFile, node).Pos()
-	previous, ok := utils.TokenBeforePosition(sourceFile, nodeStart)
-	return ok &&
-		(previous.Kind == ast.KindPlusPlusToken || previous.Kind == ast.KindMinusMinusToken) &&
-		ecmascript.ContainsLineTerminator(sourceFile.Text(), previous.End, nodeStart)
-}
-
 var PreferStringStartsEndsWithRule = rule.CreateRule(rule.Rule{
 	Name:             "prefer-string-starts-ends-with",
 	Schema:           rule.NewSchema(schemaJSON),
@@ -1711,7 +1674,7 @@ func (h *ruleHelper) checkRegExpTest(node *ast.Node) {
 	}
 
 	fixText := fmt.Sprintf("%s%s.%s(%s)", argText, optChain, method, escapeStringForJs(info.text))
-	if needsPrecedingSemicolonForReplacement(h.ctx.SourceFile, node, fixText) {
+	if utils.NeedsSemicolonBefore(h.ctx.SourceFile, node, fixText) {
 		fixText = ";" + fixText
 	}
 	fixText = utils.SafeReplacementText(h.ctx.SourceFile, node, fixText)

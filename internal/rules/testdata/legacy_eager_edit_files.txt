@@ -67,7 +67,6 @@ internal/rules/eqeqeq/eqeqeq.go
 internal/rules/no_empty_static_block/no_empty_static_block.go
 internal/rules/no_extra_bind/no_extra_bind.go
 internal/rules/no_extra_label/no_extra_label.go
-internal/rules/no_implicit_coercion/no_implicit_coercion.go
 internal/rules/no_prototype_builtins/no_prototype_builtins.go
 internal/rules/no_regex_spaces/no_regex_spaces.go
 internal/rules/no_undef_init/no_undef_init.go

@@ -94,13 +94,13 @@ func asiCase(code, pattern string, needsSemicolon bool) rule_tester.InvalidTestC
 // leaves an ASI hazard behind it, followed by `Array(0, 1)` on the next line.
 //
 // weAddSemicolon locks in a documented, safe divergence from upstream: our
-// utils.NeedsPrecedingSemicolon (see its doc comment) omits ESLint's
-// TypeScript-only exemptions for type positions, ambient/overload function
-// declarations, and import-equals declarations, so it falls back to the
-// conservative "needs a semicolon" answer for the token kinds these prefixes
-// end with — upstream needs none. The extra `;` never changes behavior, only
-// adds a redundant character, so it's a documented difference (see the rule's
-// "Differences from ESLint" section) rather than a bug.
+// utils.NeedsSemicolonBefore omits some TypeScript-only exemptions (such as
+// non-generic type aliases, ambient/overload function declarations, and
+// import-equals declarations), so it falls back to the conservative "needs a
+// semicolon" answer for the token kinds those prefixes end with — upstream
+// needs none. The extra `;` never changes behavior, only adds a redundant
+// character, so it's a documented difference (see the rule's "Differences from
+// ESLint" section) rather than a bug.
 func tsAsiCase(prefix string, weAddSemicolon bool) rule_tester.InvalidTestCase {
 	code := prefix + "\nArray(0, 1)"
 	fix := "[0, 1]"
@@ -308,14 +308,15 @@ Array()`, "Array()", false),
 			suggestCase(`Array?./*a*/();`, `Array?./*a*/()`, "useLiteral", `[];`),
 
 			// ---- No semicolon required after TypeScript syntax ----
-			// The five `type T = ...` cases, the six function-overload/ambient
-			// cases, and the three `import ... =` cases each lock in the
-			// documented divergence described on tsAsiCase: rslint adds a
-			// redundant `;` that upstream omits. The uninitialized-declarator
-			// cases (`const foo`, `declare const foo`, `let foo: bar`) match
-			// upstream exactly since that path is fully implemented.
+			// The four non-generic `type T = ...` cases, the six
+			// function-overload/ambient cases, and the three `import ... =`
+			// cases each lock in the documented divergence described on
+			// tsAsiCase: rslint adds a redundant `;` that upstream omits.
+			// `type T = Foo<Bar>` and the uninitialized-declarator cases
+			// (`const foo`, `declare const foo`, `let foo: bar`) match upstream
+			// exactly since those paths are handled.
 			tsAsiCase("type T = Foo", true),
-			tsAsiCase("type T = Foo<Bar>", true),
+			tsAsiCase("type T = Foo<Bar>", false),
 			tsAsiCase("type T = (A | B)", true),
 			tsAsiCase("type T = -1", true),
 			tsAsiCase("type T = 'foo'", true),

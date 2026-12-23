@@ -65,6 +65,8 @@ func TestNoLonelyIfFixSafety(t *testing.T) {
 		{"while (ready) { if (a) { if (b) break }foo() }", "while (ready) { if (a && b) break;foo() }", 26, 38},
 		{"while (ready) { if (a) { if (b) continue }foo() }", "while (ready) { if (a && b) continue;foo() }", 26, 41},
 		{"function f() { if (a) { if (b) return }foo() }", "function f() { if (a && b) return;foo() }", 25, 38},
+		{"if (a) { if (b) var x: { k: number } } bar()", "if (a && b) var x: { k: number };bar()", 10, 37},
+		{"if (a) { if (b) var x: Foo<Bar> } bar()", "if (a && b) var x: Foo<Bar>;bar()", 10, 32},
 		{"if (a) { if (b) foo() };bar()", "if (a && b) foo();bar()", 10, 22},
 	} {
 		t.Run(test.code, func(t *testing.T) {
@@ -268,10 +270,17 @@ func TestNoLonelyIfExtras(t *testing.T) {
 					{MessageId: "no-lonely-if", Message: lonelyIfMessage, Line: 1, Column: 10, EndLine: 1, EndColumn: 22},
 				},
 			},
-			// postfix expression ASI
+			// postfix expression before index (ASI fires) and before binary operator (needs semicolon)
 			{
 				Code:   "if (a) { if (b) value++ }\n[0].map(bar)",
-				Output: []string{"if (a && b) value++;\n[0].map(bar)"},
+				Output: []string{"if (a && b) value++\n[0].map(bar)"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "no-lonely-if", Message: lonelyIfMessage, Line: 1, Column: 10, EndLine: 1, EndColumn: 24},
+				},
+			},
+			{
+				Code:   "if (a) { if (b) value++ }\n+bar",
+				Output: []string{"if (a && b) value++;\n+bar"},
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "no-lonely-if", Message: lonelyIfMessage, Line: 1, Column: 10, EndLine: 1, EndColumn: 24},
 				},
@@ -300,10 +309,10 @@ func TestNoLonelyIfExtras(t *testing.T) {
 					{MessageId: "no-lonely-if", Message: lonelyIfMessage, Line: 1, Column: 25, EndLine: 1, EndColumn: 44},
 				},
 			},
-			// bare return ASI
+			// bare return ASI (no LineTerminator here forces ASI)
 			{
 				Code:   "function f() { if (a) { if (b) return }\n[0].map(bar) }",
-				Output: []string{"function f() { if (a && b) return;\n[0].map(bar) }"},
+				Output: []string{"function f() { if (a && b) return\n[0].map(bar) }"},
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "no-lonely-if", Message: lonelyIfMessage, Line: 1, Column: 25, EndLine: 1, EndColumn: 38},
 				},
@@ -324,10 +333,10 @@ func TestNoLonelyIfExtras(t *testing.T) {
 					{MessageId: "no-lonely-if", Message: lonelyIfMessage, Line: 1, Column: 10, EndLine: 1, EndColumn: 31},
 				},
 			},
-			// labeled break ASI
+			// labeled break ASI (always terminated across line breaks)
 			{
 				Code:   "outer: while (ready) { if (a) { if (b) break outer }\n[0].map(bar) }",
-				Output: []string{"outer: while (ready) { if (a && b) break outer;\n[0].map(bar) }"},
+				Output: []string{"outer: while (ready) { if (a && b) break outer\n[0].map(bar) }"},
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "no-lonely-if", Message: lonelyIfMessage, Line: 1, Column: 33, EndLine: 1, EndColumn: 51},
 				},
@@ -340,10 +349,10 @@ func TestNoLonelyIfExtras(t *testing.T) {
 					{MessageId: "no-lonely-if", Message: lonelyIfMessage, Line: 1, Column: 26, EndLine: 1, EndColumn: 38},
 				},
 			},
-			// do while ASI
+			// do while ASI (ES2015 always inserts semicolon after do-while)
 			{
 				Code:   "if (a) { if (b) do {} while (c) }\n[0].map(bar)",
-				Output: []string{"if (a && b) do {} while (c);\n[0].map(bar)"},
+				Output: []string{"if (a && b) do {} while (c)\n[0].map(bar)"},
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "no-lonely-if", Message: lonelyIfMessage, Line: 1, Column: 10, EndLine: 1, EndColumn: 32},
 				},

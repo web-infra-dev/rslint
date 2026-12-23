@@ -160,7 +160,7 @@ var PreferObjectHasOwnRule = rule.Rule{
 					// identifier or a keyword, so that character decides it on
 					// its own.
 					replacement := hasOwnReplacement
-					if utils.NeedsLeadingSpaceForReplacement(ctx.SourceFile.Text(), calleeRange.Pos(), replacement) {
+					if utils.NeedsLeadingSpaceBefore(ctx.SourceFile, calleeRange.Pos(), replacement) {
 						replacement = " " + replacement
 					}
 					return []rule.RuleFix{rule.RuleFixReplaceRange(calleeRange, replacement)}

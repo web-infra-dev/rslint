@@ -567,7 +567,7 @@ func (r *builtinReporter) reportDateCall(node *ast.Node, call *ast.CallExpressio
 
 func dateFix(sourceFile *ast.SourceFile, nodeRange core.TextRange) rule.RuleFix {
 	replacement := replacementStringNewDateCall
-	if utils.NeedsLeadingSpaceForReplacement(sourceFile.Text(), nodeRange.Pos(), replacement) {
+	if utils.NeedsLeadingSpaceBefore(sourceFile, nodeRange.Pos(), replacement) {
 		replacement = " " + replacement
 	}
 	return rule.RuleFixReplaceRange(nodeRange, replacement)
@@ -575,7 +575,7 @@ func dateFix(sourceFile *ast.SourceFile, nodeRange core.TextRange) rule.RuleFix 
 
 func enforceNewFix(sourceFile *ast.SourceFile, nodeRange core.TextRange) rule.RuleFix {
 	text := "new "
-	if utils.NeedsLeadingSpaceForReplacement(sourceFile.Text(), nodeRange.Pos(), text) {
+	if utils.NeedsLeadingSpaceBefore(sourceFile, nodeRange.Pos(), text) {
 		text = " " + text
 	}
 	return rule.RuleFixReplaceRange(core.NewTextRange(nodeRange.Pos(), nodeRange.Pos()), text)

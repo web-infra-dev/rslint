@@ -413,46 +413,6 @@ func canContinueExpression(token utils.SourceToken) bool {
 	return false
 }
 
-// isBinaryContinuationToken reports whether kind is `+`, `-`, or `/regex/`,
-// which can continue certain preceding expressions (postfix `++`/`--` and
-// TypeScript `as { ... }` / `satisfies { ... }` type literals) as a binary
-// operator across a line break.
-func isBinaryContinuationToken(kind ast.Kind) bool {
-	return kind == ast.KindRegularExpressionLiteral ||
-		kind == ast.KindPlusToken ||
-		kind == ast.KindMinusToken
-}
-
-// continuesPostfixUpdate reports whether firstRight would continue a preceding
-// postfix `++` or `--` expression. Postfix `++`/`--` terminates before `(` or
-// `[`, but `+`, `-`, and `/regex/` continue it.
-func continuesPostfixUpdate(firstRight utils.SourceToken, tokenBefore utils.SourceToken, hasTokenBefore bool) bool {
-	return hasTokenBefore &&
-		(tokenBefore.Kind == ast.KindPlusPlusToken || tokenBefore.Kind == ast.KindMinusMinusToken) &&
-		isBinaryContinuationToken(firstRight.Kind)
-}
-
-// continuesTypeAssertionObject reports whether firstRight would continue a
-// preceding TypeScript `as { ... }` or `satisfies { ... }` type literal across
-// a line break (`+`, `-`, or `/regex/`).
-func continuesTypeAssertionObject(sf *ast.SourceFile, nodeStart int, firstRight utils.SourceToken, tokenBefore utils.SourceToken, hasTokenBefore bool) bool {
-	if !hasTokenBefore || tokenBefore.Kind != ast.KindCloseBraceToken || !isBinaryContinuationToken(firstRight.Kind) {
-		return false
-	}
-	if !ecmascript.ContainsLineTerminator(sf.Text(), tokenBefore.End, nodeStart) {
-		return false
-	}
-	for current := ast.GetNodeAtPosition(sf, tokenBefore.Start, false); current != nil; current = current.Parent {
-		if current.Kind == ast.KindAsExpression || current.Kind == ast.KindSatisfiesExpression {
-			return true
-		}
-		if !ast.IsTypeNode(current) {
-			return false
-		}
-	}
-	return false
-}
-
 // buildFlippedText returns node's source text with Left/Right swapped and
 // the operator flipped, preserving whitespace/comments around the operator,
 // guarding against adjacent token fusion, parenthesizing statement/arrow/
@@ -509,11 +469,8 @@ func buildFlippedText(sf *ast.SourceFile, node *ast.Node) string {
 			}
 
 			if prefix == "" &&
-				isStart &&
 				(needsParens || canContinueExpression(firstRightToken)) &&
-				(utils.NeedsPrecedingSemicolon(sf, node) ||
-					continuesPostfixUpdate(firstRightToken, tokenBefore, hasTokenBefore) ||
-					continuesTypeAssertionObject(sf, nodeRange.Pos(), firstRightToken, tokenBefore, hasTokenBefore)) {
+				utils.NeedsSemicolonBefore(sf, node, flipped) {
 				prefix = ";"
 			}
 		}

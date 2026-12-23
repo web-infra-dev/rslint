@@ -256,19 +256,7 @@ func semicolonBefore(ctx rule.RuleContext, assignment *ast.Node, first byte) str
 	if first != '(' && first != '[' && first != '`' && first != '<' {
 		return ""
 	}
-	start := utils.TrimNodeTextRange(ctx.SourceFile, assignment).Pos()
-	node := assignment
-	for node.Parent != nil && node.Parent.Kind != ast.KindExpressionStatement {
-		if utils.TrimNodeTextRange(ctx.SourceFile, node.Parent).Pos() != start {
-			return ""
-		}
-		node = node.Parent
-	}
-	statement := node.Parent
-	if statement == nil || utils.TrimNodeTextRange(ctx.SourceFile, statement).Pos() != start {
-		return ""
-	}
-	if !utils.NeedsPrecedingSemicolon(ctx.SourceFile, statement) {
+	if !utils.NeedsSemicolonBefore(ctx.SourceFile, assignment, string(first)) {
 		return ""
 	}
 	return ";"
