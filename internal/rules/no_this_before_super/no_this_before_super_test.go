@@ -263,6 +263,48 @@ func TestNoThisBeforeSuperRule(t *testing.T) {
 			{Code: "class A extends B {\n  constructor() {\n    (super() ? this.a : this.b);\n  }\n}"},
 			// super() ?? this.fallback (left always evaluated, right conditional)
 			{Code: "class A extends B {\n  constructor() {\n    super() ?? this.fallback;\n  }\n}"},
+			// ElementAccessExpression ArgumentExpression tracks super()
+			{Code: "class C extends B {\n  constructor() {\n    a[super()];\n    this.b = 1;\n  }\n}"},
+			// Short-circuit RHS: super() before this on RHS is valid
+			{Code: "class A extends B {\n  constructor() {\n    cond && (super(), this.a);\n  }\n}"},
+			// if-without-else preserves superCalled from condition
+			{Code: "class A extends B {\n  constructor() {\n    if (super()) {}\n    this.a = 1;\n  }\n}"},
+			// try/finally preserves try's normal superCalled after finally completes
+			{Code: "class C extends B {\n  constructor() {\n    try { super(); } finally { foo(); }\n    this.a = 1;\n  }\n}"},
+			// while(true) where break only occurs after super()
+			{Code: "class D extends B {\n  constructor() {\n    while (true) { super(); if (a) break; }\n    this.a = 1;\n  }\n}"},
+			// switch case test calls super()
+			{Code: "class A extends B {\n  constructor() {\n    switch (x) {\n      case super(): this.a = 1; break;\n      case this.b: break;\n    }\n  }\n}"},
+			{Code: "class A extends B {\n  constructor() {\n    switch (x) {\n      default: this.a = 1; break;\n      case super(): break;\n    }\n  }\n}"},
+			// TS assertion / non-null wrappers and extends (null) / undefined / void 0
+			{Code: "class C extends B {\n  constructor() {\n    (super() as any);\n    this.a = 1;\n  }\n}"},
+			{Code: "class C extends B {\n  constructor() {\n    super()!;\n    this.a = 1;\n  }\n}"},
+			{Code: "class C extends B {\n  constructor() {\n    (super() satisfies any);\n    this.a = 1;\n  }\n}"},
+			{Code: "class F extends (null) {\n  constructor() {\n    this.a = 1;\n  }\n}"},
+			{Code: "class F extends undefined {\n  constructor() {\n    this.a = 1;\n  }\n}"},
+			// Assignment LHS super() tracking
+			{Code: "class D extends B {\n  constructor() {\n    super().a = this.b;\n  }\n}"},
+			// TaggedTemplateExpression tracks super() in template spans
+			{Code: "class E extends B {\n  constructor() {\n    tag`${super()}`;\n    this.a = 1;\n  }\n}"},
+			// Computed method key calls super()
+			{Code: "class G extends B {\n  constructor() {\n    const o = { [super()]() {} };\n    this.a = 1;\n  }\n}"},
+			// Nested class field initializer has its own scope
+			{Code: "class G extends B {\n  constructor() {\n    class H { static x = this.b; }\n    super();\n  }\n}"},
+			// Multi-link optional chains keep superCalled across continuing links
+			{Code: "class A extends B { constructor() { a?.[super()][this.x]; } }"},
+			{Code: "class A extends B { constructor() { a?.[super()].b(this.x); } }"},
+			{Code: "class A extends B { constructor() { a?.(super()).b(this.x); } }"},
+			{Code: "class A extends B { constructor() { a?.b(super()).c(this.x); } }"},
+			{Code: "class A extends B { constructor() { a?.[super()]?.b(this.x); } }"},
+			{Code: "class A extends B { constructor() { a?.b(super())?.[this.x]; } }"},
+			{Code: "class A extends B { constructor() { a?.b(super())!.c(this.x); } }"},
+			// Truthy literal loop conditions always enter / only exit via break
+			{Code: "class A extends B { constructor() { while (1) { super(); break; } this.a = 1; } }"},
+			{Code: "class A extends B { constructor() { for (; 1; ) { super(); break; } this.a = 1; } }"},
+			{Code: "class A extends B { constructor() { do { if (x) { super(); break; } } while (1); this.a = 1; } }"},
+			{Code: "class A extends B { constructor() { while (\"x\") { super(); break; } this.a = 1; } }"},
+			{Code: "class A extends B { constructor() { while (/a/) { super(); break; } this.a = 1; } }"},
+			{Code: "class A extends B { constructor() { while (1n) { super(); break; } this.a = 1; } }"},
 		},
 		// Invalid cases
 		[]rule_tester.InvalidTestCase{
@@ -807,6 +849,166 @@ func TestNoThisBeforeSuperRule(t *testing.T) {
 				Code: "class A extends B {\n  constructor(cond) {\n    for (; cond; super()) { this.a = 0; break; }\n  }\n}",
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "noBeforeSuper", Line: 3, Column: 29},
+				},
+			},
+			// ElementAccessExpression ArgumentExpression violation
+			{
+				Code: "class A extends B {\n  constructor() {\n    a[this.b];\n    super();\n  }\n}",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "noBeforeSuper", Line: 3, Column: 7},
+				},
+			},
+			// Optional ElementAccessExpression with super() may short-circuit
+			{
+				Code: "class A extends B {\n  constructor() {\n    a?.[super()];\n    this.b = 1;\n  }\n}",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "noBeforeSuper", Line: 4, Column: 5},
+				},
+			},
+			// Short-circuit RHS containing super() must still check violations
+			{
+				Code: "class A extends B {\n  constructor() {\n    cond && super(this.a);\n  }\n}",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "noBeforeSuper", Line: 3, Column: 19},
+				},
+			},
+			{
+				Code: "class C extends B {\n  constructor() {\n    cond && (this.a, super());\n  }\n}",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "noBeforeSuper", Line: 3, Column: 14},
+				},
+			},
+			// Switch case test expression violation
+			{
+				Code: "class A extends B {\n  constructor() {\n    switch (x) {\n      case this.a:\n        super();\n    }\n  }\n}",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "noBeforeSuper", Line: 4, Column: 12},
+				},
+			},
+			// Switch fallthrough must report once (no duplicate diagnostics)
+			{
+				Code: "class C extends B {\n  constructor() {\n    switch (x) {\n      case 1:\n      case 2:\n        this.a = 1;\n        break;\n    }\n  }\n}",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "noBeforeSuper", Line: 6, Column: 9},
+				},
+			},
+			// Switch case falling through after super() into a case reachable directly
+			{
+				Code: "class C extends B {\n  constructor() {\n    switch (x) {\n      case 1: super();\n      case 2: this.a = 1; break;\n    }\n  }\n}",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "noBeforeSuper", Line: 5, Column: 15},
+				},
+			},
+			// Loop break before super() leaves loop without super()
+			{
+				Code: "class D extends B {\n  constructor() {\n    while (true) { if (a) break; super(); }\n    this.a = 1;\n  }\n}",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "noBeforeSuper", Line: 4, Column: 5},
+				},
+			},
+			// Loop continue before super() reaches condition/incrementor without super()
+			{
+				Code: "class D extends B {\n  constructor() {\n    do { if (a) continue; super(); } while (this.x);\n  }\n}",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "noBeforeSuper", Line: 3, Column: 45},
+				},
+			},
+			{
+				Code: "class D extends B {\n  constructor() {\n    for (let i = 0; i < 3; this.inc()) { if (a) continue; super(); }\n  }\n}",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "noBeforeSuper", Line: 3, Column: 28},
+				},
+			},
+			// Labeled block break before super()
+			{
+				Code: "class D extends B {\n  constructor() {\n    outer: { if (a) break outer; super(); }\n    this.a = 1;\n  }\n}",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "noBeforeSuper", Line: 4, Column: 5},
+				},
+			},
+			// Computed method key and nested class extends/computed key violations
+			{
+				Code: "class G extends B {\n  constructor() {\n    const o = { [this.a]() {} };\n    class H extends this.Foo {}\n    super();\n  }\n}",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "noBeforeSuper", Line: 3, Column: 18},
+					{MessageId: "noBeforeSuper", Line: 4, Column: 21},
+				},
+			},
+			{
+				Code: "class G extends B {\n  constructor() {\n    class H { [this.a]() {} }\n    super();\n  }\n}",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "noBeforeSuper", Line: 3, Column: 16},
+				},
+			},
+			// Destructuring default calling super() is conditional
+			{
+				Code: "class G extends B {\n  constructor() {\n    ({ a = super() } = foo);\n    this.b = 1;\n  }\n}",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "noBeforeSuper", Line: 4, Column: 5},
+				},
+			},
+			// Optional chain short-circuits after chain ends, not inside continuing links
+			{
+				Code: "class A extends B { constructor() { a?.[super()]?.(this.x); this.y; } }",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "noBeforeSuper", Line: 1, Column: 61},
+				},
+			},
+			// Parentheses terminate the optional chain so subsequent links see short-circuit state
+			{
+				Code: "class A extends B { constructor() { (a?.[super()]).b(this.x); } }",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "noBeforeSuper", Line: 1, Column: 54},
+				},
+			},
+			{
+				Code: "class A extends B { constructor() { (a?.[super()])?.b(this.x); } }",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "noBeforeSuper", Line: 1, Column: 55},
+				},
+			},
+			// Nested optional chain inside an index/argument terminates independently
+			{
+				Code: "class A extends B { constructor() { a?.[b?.(super())].c(this.x); } }",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "noBeforeSuper", Line: 1, Column: 57},
+				},
+			},
+			// Falsy literal loop conditions may execute 0 iterations (super() not guaranteed)
+			{
+				Code: "class A extends B { constructor() { while (0) { super(); break; } this.a = 1; } }",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "noBeforeSuper", Line: 1, Column: 67},
+				},
+			},
+			{
+				Code: "class A extends B { constructor() { while (0n) { super(); break; } this.a = 1; } }",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "noBeforeSuper", Line: 1, Column: 68},
+				},
+			},
+			{
+				Code: "class A extends B { constructor() { while (0x0) { super(); break; } this.a = 1; } }",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "noBeforeSuper", Line: 1, Column: 69},
+				},
+			},
+			{
+				Code: "class A extends B { constructor() { while (\"\") { super(); break; } this.a = 1; } }",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "noBeforeSuper", Line: 1, Column: 68},
+				},
+			},
+			{
+				Code: "class A extends B { constructor() { while (false) { super(); break; } this.a = 1; } }",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "noBeforeSuper", Line: 1, Column: 71},
+				},
+			},
+			{
+				Code: "class A extends B { constructor() { while (null) { super(); break; } this.a = 1; } }",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "noBeforeSuper", Line: 1, Column: 70},
 				},
 			},
 		},

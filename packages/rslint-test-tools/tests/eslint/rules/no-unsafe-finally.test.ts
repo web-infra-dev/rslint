@@ -87,14 +87,8 @@ ruleTester.run('no-unsafe-finally', {
     // Label on plain block
     'var foo = function() { try {} finally { label: { break label; } } }',
 
-    // ====================================================================
-    // Labeled continue with intermediate loop (all 5 loop types)
-    // ====================================================================
-    'label: while (true) { try {} finally { while (true) { continue label; } } }',
-    'label: while (true) { try {} finally { for (var i = 0; i < 10; i++) { continue label; } } }',
-    'label: while (true) { try {} finally { for (var x in obj) { continue label; } } }',
-    'label: while (true) { try {} finally { for (var x of arr) { continue label; } } }',
-    'label: while (true) { try {} finally { do { continue label; } while (true); } }',
+    // Labeled continue targeting a nested loop INSIDE finally (safe)
+    'outer: while (true) { try {} finally { inner: while (true) { while (true) { continue inner; } } } }',
 
     // ====================================================================
     // No finally block at all / control flow in try-catch only
@@ -316,6 +310,30 @@ ruleTester.run('no-unsafe-finally', {
     // Labeled break across nested switches (outer switch label)
     {
       code: 'var foo = function() { a: switch (true) { case true: try {} finally { switch (true) { case true: break a; } } } }',
+      errors: [{ messageId: 'unsafeUsage' }],
+    },
+
+    // ====================================================================
+    // Labeled continue — label OUTSIDE finally across inner loops
+    // ====================================================================
+    {
+      code: 'label: while (true) { try {} finally { while (true) { continue label; } } }',
+      errors: [{ messageId: 'unsafeUsage' }],
+    },
+    {
+      code: 'label: while (true) { try {} finally { for (var i = 0; i < 10; i++) { continue label; } } }',
+      errors: [{ messageId: 'unsafeUsage' }],
+    },
+    {
+      code: 'label: while (true) { try {} finally { for (var x in obj) { continue label; } } }',
+      errors: [{ messageId: 'unsafeUsage' }],
+    },
+    {
+      code: 'label: while (true) { try {} finally { for (var x of arr) { continue label; } } }',
+      errors: [{ messageId: 'unsafeUsage' }],
+    },
+    {
+      code: 'label: while (true) { try {} finally { do { continue label; } while (true); } }',
       errors: [{ messageId: 'unsafeUsage' }],
     },
   ],

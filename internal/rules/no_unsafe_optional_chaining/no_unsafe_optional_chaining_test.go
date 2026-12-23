@@ -94,10 +94,19 @@ func TestNoUnsafeOptionalChainingRule(t *testing.T) {
 			{Code: `function f({x = obj?.foo}: any) {}`},
 			{Code: `const [a = obj?.foo] = arr;`},
 
-			// Non-null assertion — developer explicitly asserts
+			// Non-null assertion — developer explicitly asserts on parenthesized chain
 			{Code: `(obj?.foo)!.bar;`},
 			{Code: `(obj?.foo)!();`},
 			{Code: `new (obj?.foo)!();`},
+			{Code: `const { a } = (obj?.foo)!;`},
+			{Code: `const { a } = (obj?.foo!)!;`},
+			// Continued optional chain after non-null assertion short-circuits safely
+			{Code: `obj?.foo!.bar;`},
+			{Code: `obj?.foo!!.bar;`},
+			// Parameter defaults that are non-destructuring or have fallback
+			{Code: `function f(a = obj?.foo) {}`},
+			{Code: `function f({ a } = obj?.foo ?? {}) {}`},
+			{Code: `const g = ([a] = obj?.foo || []) => {};`},
 
 			// && left is chain but consumed by ||/?? fallback
 			{Code: `((obj?.foo && bar) ?? fallback)();`},
@@ -270,6 +279,51 @@ func TestNoUnsafeOptionalChainingRule(t *testing.T) {
 				Code: `const g = ({x: [y] = obj?.foo}: any) => {};`,
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "unsafeOptionalChain", Line: 1, Column: 22},
+				},
+			},
+			// Top-level destructuring parameter defaults (KindParameter)
+			{
+				Code: `function f({ a } = obj?.foo) {}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unsafeOptionalChain", Line: 1, Column: 20},
+				},
+			},
+			{
+				Code: `const g = ([a] = obj?.foo) => {};`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unsafeOptionalChain", Line: 1, Column: 18},
+				},
+			},
+			// Trailing non-null assertion directly inside an optional chain (`obj?.foo!`)
+			{
+				Code: `(obj?.foo!).bar;`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unsafeOptionalChain", Line: 1, Column: 2, EndLine: 1, EndColumn: 11},
+				},
+			},
+			{
+				Code: `(obj?.foo!)();`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unsafeOptionalChain", Line: 1, Column: 2, EndLine: 1, EndColumn: 11},
+				},
+			},
+			{
+				Code: `const { a } = obj?.foo!;`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unsafeOptionalChain", Line: 1, Column: 15, EndLine: 1, EndColumn: 24},
+				},
+			},
+			{
+				Code: `(obj?.foo!!).bar;`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unsafeOptionalChain", Line: 1, Column: 2, EndLine: 1, EndColumn: 12},
+				},
+			},
+			{
+				Code:    `obj?.foo! + 1;`,
+				Options: []interface{}{map[string]interface{}{"disallowArithmeticOperators": true}},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unsafeArithmetic", Line: 1, Column: 1, EndLine: 1, EndColumn: 10},
 				},
 			},
 

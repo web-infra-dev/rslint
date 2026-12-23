@@ -124,7 +124,9 @@ var NoPrototypeBuiltinsRule = rule.Rule{
 				}
 
 				unwrappedObj := ast.SkipParentheses(obj)
-				if unwrappedObj == nil {
+				// `super` is not a standalone expression and cannot be passed
+				// as an argument to `.call(...)`.
+				if unwrappedObj == nil || unwrappedObj.Kind == ast.KindSuperKeyword {
 					ctx.ReportNode(reportNode, msg)
 					return
 				}

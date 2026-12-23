@@ -105,6 +105,15 @@ func TestNoInvalidRegexpRule(t *testing.T) {
 				Code:    `new RegExp('.', 'g')`,
 				Options: []any{map[string]interface{}{"allowConstructorFlags": []interface{}{}}},
 			},
+			// Locally shadowed RegExp or disabled global must not be reported
+			{Code: `function f(RegExp) { return RegExp("["); }`},
+			{Code: `const RegExp = myRegExp; new RegExp("[");`},
+			{Code: `class RegExp {} new RegExp("[");`},
+			{Code: `/* global RegExp: off */ RegExp("[");`},
+			{
+				Code:    `new RegExp("[");`,
+				Globals: map[string]any{"RegExp": "off"},
+			},
 			// === Skipped: regexp2 engine limitations (FP — valid in ESLint but regexp2 rejects) ===
 			// Unicode property long names
 			{Code: `new RegExp('\\p{Letter}', 'u')`, Skip: true},
@@ -557,6 +566,20 @@ func TestNoInvalidRegexpRule(t *testing.T) {
 				Skip: true,
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "regexMessage", Line: 1, Column: 1},
+				},
+			},
+			// Shadowing in a sibling block does not shadow the global RegExp outside it
+			{
+				Code: `function f() { { const RegExp = myRegExp; } return RegExp('['); }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "regexMessage", Line: 1, Column: 52},
+				},
+			},
+			// Explicitly declared readonly global RegExp is still checked
+			{
+				Code: `/* global RegExp: readonly */ RegExp('[');`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "regexMessage", Line: 1, Column: 31},
 				},
 			},
 		},

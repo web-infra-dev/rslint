@@ -233,6 +233,25 @@ func isLogicalIdentity(node *ast.Node, operator ast.Kind) bool {
 
 // --- Main analysis functions ---
 
+// nonOptionalIdentifierCallee extracts the CallExpression and its unwrapped
+// Identifier callee if node is a non-optional call. Optional calls (`Foo?.()`)
+// short-circuit to undefined (ESTree wraps them in ChainExpression), so they
+// are never constant-value builtin calls.
+func nonOptionalIdentifierCallee(node *ast.Node) (*ast.CallExpression, *ast.Node, bool) {
+	if ast.IsOptionalChain(node) {
+		return nil, nil, false
+	}
+	call := node.AsCallExpression()
+	if call == nil {
+		return nil, nil, false
+	}
+	callee := ast.SkipParentheses(call.Expression)
+	if callee == nil || callee.Kind != ast.KindIdentifier {
+		return nil, nil, false
+	}
+	return call, callee, true
+}
+
 // isConstant checks if a node represents a constant value.
 // inBooleanPosition indicates whether the value is used in a boolean context (e.g., left side of && or ||).
 func isConstant(ctx *rule.RuleContext, node *ast.Node, inBooleanPosition bool) bool {
@@ -432,18 +451,8 @@ func isConstant(ctx *rule.RuleContext, node *ast.Node, inBooleanPosition bool) b
 		}
 
 	case ast.KindCallExpression:
-		callExpr := node.AsCallExpression()
-		if callExpr == nil || callExpr.Expression == nil {
-			return false
-		}
-		if callExpr.Expression.Kind != ast.KindIdentifier {
-			return false
-		}
-		name := callExpr.Expression.Text()
-		if name != "Boolean" {
-			return false
-		}
-		if !isGlobalBuiltin(ctx, callExpr.Expression) {
+		callExpr, callee, ok := nonOptionalIdentifierCallee(node)
+		if !ok || callee.Text() != "Boolean" || !isGlobalBuiltin(ctx, callee) {
 			return false
 		}
 		if callExpr.Arguments == nil || len(callExpr.Arguments.Nodes) == 0 {
@@ -473,14 +482,8 @@ func isStaticBoolean(ctx *rule.RuleContext, node *ast.Node) bool {
 			return isConstant(ctx, prefix.Operand, true)
 		}
 	case ast.KindCallExpression:
-		call := node.AsCallExpression()
-		if call == nil || call.Expression == nil || call.Expression.Kind != ast.KindIdentifier {
-			return false
-		}
-		if call.Expression.Text() != "Boolean" {
-			return false
-		}
-		if !isGlobalBuiltin(ctx, call.Expression) {
+		call, callee, ok := nonOptionalIdentifierCallee(node)
+		if !ok || callee.Text() != "Boolean" || !isGlobalBuiltin(ctx, callee) {
 			return false
 		}
 		if call.Arguments == nil || len(call.Arguments.Nodes) == 0 {
@@ -507,13 +510,14 @@ func isAlwaysNew(ctx *rule.RuleContext, node *ast.Node) bool {
 		// Only built-in constructors are guaranteed to always return new objects.
 		// User-defined constructors could return a sentinel object.
 		newExpr := node.AsNewExpression()
-		if newExpr == nil || newExpr.Expression == nil {
+		if newExpr == nil {
 			return false
 		}
-		if newExpr.Expression.Kind != ast.KindIdentifier {
+		callee := ast.SkipParentheses(newExpr.Expression)
+		if callee == nil || callee.Kind != ast.KindIdentifier {
 			return false
 		}
-		return isGlobalBuiltin(ctx, newExpr.Expression)
+		return isGlobalBuiltin(ctx, callee)
 
 	case ast.KindParenthesizedExpression:
 		paren := node.AsParenthesizedExpression()
@@ -641,14 +645,14 @@ func hasConstantNullishness(ctx *rule.RuleContext, node *ast.Node, nonNullish bo
 		return true
 
 	case ast.KindCallExpression:
-		call := node.AsCallExpression()
-		if call == nil || call.Expression == nil || call.Expression.Kind != ast.KindIdentifier {
+		_, callee, ok := nonOptionalIdentifierCallee(node)
+		if !ok {
 			return false
 		}
-		name := call.Expression.Text()
-		// Boolean(), String(), Number() always return non-nullish values
-		if name == "Boolean" || name == "String" || name == "Number" {
-			return isGlobalBuiltin(ctx, call.Expression)
+		switch callee.Text() {
+		case "Boolean", "String", "Number", "Symbol", "BigInt":
+			// Always return non-nullish values
+			return isGlobalBuiltin(ctx, callee)
 		}
 	}
 
@@ -725,14 +729,8 @@ func hasConstantLooseBooleanComparison(ctx *rule.RuleContext, node *ast.Node) bo
 		return false
 
 	case ast.KindCallExpression:
-		call := node.AsCallExpression()
-		if call == nil || call.Expression == nil || call.Expression.Kind != ast.KindIdentifier {
-			return false
-		}
-		if call.Expression.Text() != "Boolean" {
-			return false
-		}
-		if !isGlobalBuiltin(ctx, call.Expression) {
+		call, callee, ok := nonOptionalIdentifierCallee(node)
+		if !ok || callee.Text() != "Boolean" || !isGlobalBuiltin(ctx, callee) {
 			return false
 		}
 		if call.Arguments == nil || len(call.Arguments.Nodes) == 0 {
@@ -846,18 +844,17 @@ func hasConstantStrictBooleanComparison(ctx *rule.RuleContext, node *ast.Node) b
 		}
 
 	case ast.KindCallExpression:
-		call := node.AsCallExpression()
-		if call == nil || call.Expression == nil || call.Expression.Kind != ast.KindIdentifier {
+		call, callee, ok := nonOptionalIdentifierCallee(node)
+		if !ok {
 			return false
 		}
-		name := call.Expression.Text()
-		// String() and Number() always return non-boolean types
-		if name == "String" || name == "Number" {
-			return isGlobalBuiltin(ctx, call.Expression)
-		}
-		// Boolean() returns a boolean — constant only if argument is constant
-		if name == "Boolean" {
-			if !isGlobalBuiltin(ctx, call.Expression) {
+		switch callee.Text() {
+		case "String", "Number", "Symbol", "BigInt":
+			// Always return non-boolean types
+			return isGlobalBuiltin(ctx, callee)
+		case "Boolean":
+			// Boolean() returns a boolean — constant only if argument is constant
+			if !isGlobalBuiltin(ctx, callee) {
 				return false
 			}
 			if call.Arguments == nil || len(call.Arguments.Nodes) == 0 {

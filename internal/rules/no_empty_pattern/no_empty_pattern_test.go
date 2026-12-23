@@ -41,6 +41,13 @@ func TestNoEmptyPatternRule(t *testing.T) {
 				Code:    `({} = {}) => {}`,
 				Options: []any{map[string]interface{}{"allowObjectPatternsAsParameters": true}},
 			},
+			// Plain object/array literals and defaults in destructuring assignments
+			{Code: `const x = {}; const y = [];`},
+			{Code: `({ a = {} } = foo);`},
+			{Code: `({ a: b = [] } = foo);`},
+			{Code: `([,] = foo);`},
+			{Code: `for (const a of [{}]) {}`},
+			{Code: `({ [{}]: a } = foo);`},
 		},
 		[]rule_tester.InvalidTestCase{
 			{
@@ -106,6 +113,55 @@ func TestNoEmptyPatternRule(t *testing.T) {
 				Options: []any{map[string]interface{}{"allowObjectPatternsAsParameters": true}},
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "unexpected", Line: 1, Column: 14},
+				},
+			},
+			// Destructuring assignments and for-in/for-of targets
+			{
+				Code: `({} = foo);`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpected", Message: "Unexpected empty object pattern.", Line: 1, Column: 2},
+				},
+			},
+			{
+				Code: `([] = bar);`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpected", Message: "Unexpected empty array pattern.", Line: 1, Column: 2},
+				},
+			},
+			{
+				Code: `({ a: {} } = baz);`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpected", Message: "Unexpected empty object pattern.", Line: 1, Column: 7},
+				},
+			},
+			{
+				Code: `({ a: [] } = baz);`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpected", Message: "Unexpected empty array pattern.", Line: 1, Column: 7},
+				},
+			},
+			{
+				Code: `for ({} of items) {}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpected", Message: "Unexpected empty object pattern.", Line: 1, Column: 6},
+				},
+			},
+			{
+				Code: `for ([] in obj) {}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpected", Message: "Unexpected empty array pattern.", Line: 1, Column: 6},
+				},
+			},
+			{
+				Code: `({ a: {} = {} } = foo);`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpected", Message: "Unexpected empty object pattern.", Line: 1, Column: 7},
+				},
+			},
+			{
+				Code: `([...[]] = foo);`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpected", Message: "Unexpected empty array pattern.", Line: 1, Column: 6},
 				},
 			},
 		},

@@ -5,6 +5,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
 //go:embed no_empty_pattern.schema.json
@@ -51,6 +52,34 @@ var NoEmptyPatternRule = rule.Rule{
 					return
 				}
 
+				ctx.ReportNode(node, rule.RuleMessage{
+					Id:          "unexpected",
+					Description: "Unexpected empty array pattern.",
+				})
+			},
+
+			ast.KindObjectLiteralExpression: func(node *ast.Node) {
+				objLit := node.AsObjectLiteralExpression()
+				if objLit == nil || (objLit.Properties != nil && len(objLit.Properties.Nodes) > 0) {
+					return
+				}
+				if !utils.IsInDestructuringAssignment(node) {
+					return
+				}
+				ctx.ReportNode(node, rule.RuleMessage{
+					Id:          "unexpected",
+					Description: "Unexpected empty object pattern.",
+				})
+			},
+
+			ast.KindArrayLiteralExpression: func(node *ast.Node) {
+				arrLit := node.AsArrayLiteralExpression()
+				if arrLit == nil || (arrLit.Elements != nil && len(arrLit.Elements.Nodes) > 0) {
+					return
+				}
+				if !utils.IsInDestructuringAssignment(node) {
+					return
+				}
 				ctx.ReportNode(node, rule.RuleMessage{
 					Id:          "unexpected",
 					Description: "Unexpected empty array pattern.",

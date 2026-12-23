@@ -37,6 +37,30 @@ func TestPreferRestParamsRule(t *testing.T) {
 			// function expression named "arguments" — name does NOT shadow implicit arguments
 			// (function name is in FunctionNameScope, not function body scope)
 			{Code: `var foo = function arguments() { };`},
+			// Parenthesized non-computed member access
+			{Code: `function foo() { (arguments).length; }`},
+			{Code: `function foo() { ((arguments)).callee; }`},
+			{Code: `function foo() { (arguments)?.length; }`},
+			// Labels named "arguments" are not variable references
+			{Code: "function foo() {\n  arguments: while (true) {\n    break arguments;\n  }\n}"},
+			{Code: "function foo() {\n  arguments: while (true) {\n    continue arguments;\n  }\n}"},
+			// TypeScript types, interfaces, enums, classes, and type references named "arguments"
+			{Code: "function bar() {\n  type arguments = number;\n  let x: arguments = 1;\n}"},
+			{Code: "function bar() {\n  interface arguments { a: number }\n  let x: arguments;\n}"},
+			{Code: "function bar() {\n  enum arguments { A }\n  return arguments;\n}"},
+			{Code: "function bar() {\n  class arguments {}\n  return arguments;\n}"},
+			{Code: "function bar() {\n  const C = class arguments {};\n  return C;\n}"},
+			{Code: "function bar() {\n  function inner<arguments>(x: arguments) { return x; }\n  return inner;\n}"},
+			// Named ClassExpression shadows `arguments` inside class body and computed keys
+			{Code: `function f() { const C = class arguments { x = arguments; }; }`},
+			{Code: `function f() { const C = class arguments { [arguments]() {} }; }`},
+			{Code: `function f() { const C = class arguments { static { arguments; } }; }`},
+			// Switch CaseBlock lexical declarations shadow `arguments` inside the switch
+			{Code: `function f(x) { switch (x) { case 1: class arguments {} arguments; } }`},
+			{Code: `function f(x) { switch (x) { case 1: function arguments() {} arguments; } }`},
+			{Code: `function f(x) { switch (x) { case 1: let arguments = 1; arguments; } }`},
+			// Destructuring parameter binding `arguments` shadows implicit `arguments`
+			{Code: `function f({ arguments }: any) { arguments; }`},
 		},
 		// Invalid cases - ported from ESLint
 		[]rule_tester.InvalidTestCase{
@@ -168,6 +192,52 @@ func TestPreferRestParamsRule(t *testing.T) {
 				Code: `function foo() { bar(...arguments); }`,
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "preferRestParams", Line: 1, Column: 25},
+				},
+			},
+			// Parenthesized computed access and TS type assertion on member access still report
+			{
+				Code: `function foo() { (arguments)[0]; }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "preferRestParams", Line: 1, Column: 19},
+				},
+			},
+			{
+				Code: `function foo() { (arguments as any).length; }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "preferRestParams", Line: 1, Column: 19},
+				},
+			},
+			// typeof arguments in a type query references runtime arguments
+			{
+				Code: `function bar() { type X = typeof arguments; }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "preferRestParams", Line: 1, Column: 34},
+				},
+			},
+			// Type-only declarations do NOT shadow runtime `arguments`
+			{
+				Code: `function f() { type arguments = number; arguments; }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "preferRestParams", Line: 1, Column: 41},
+				},
+			},
+			{
+				Code: `function f() { { type arguments = number; arguments; } }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "preferRestParams", Line: 1, Column: 43},
+				},
+			},
+			// Switch block declarations do not leak outside switch or into discriminant
+			{
+				Code: `function f(x) { switch (x) { case 1: let arguments = 1; } arguments; }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "preferRestParams", Line: 1, Column: 59},
+				},
+			},
+			{
+				Code: `function f() { switch (arguments) { case 1: let arguments = 1; } }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "preferRestParams", Line: 1, Column: 24},
 				},
 			},
 		},

@@ -2,6 +2,7 @@ package no_fallthrough
 
 import (
 	_ "embed"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -9,6 +10,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
 	esregexp "github.com/web-infra-dev/rslint/internal/utils/ecmascript/regexp"
 )
 
@@ -17,6 +19,14 @@ var schemaJSON []byte
 
 // defaultFallthroughPattern matches ESLint's default /falls?\s?through/iu
 var defaultFallthroughPattern = esregexp.MustCompile(`falls?\s?through`, "iu")
+
+// directivesPattern mirrors ESLint's shared directivesPattern (plus rslint
+// disable/enable directives) so lint directive comments never satisfy a
+// fallthrough commentPattern (e.g. `.*`).
+var directivesPattern = esregexp.MustCompile(
+	`^(?:eslint(?:-env|-enable|-disable(?:(?:-next)?-line)?)?|rslint(?:-enable|-disable(?:(?:-next)?-line)?)?|exported|globals?)(?:\s|$)`,
+	"u",
+)
 
 type noFallthroughOptions struct {
 	commentPattern                 *esregexp.RegExp
@@ -77,6 +87,8 @@ var NoFallthroughRule = rule.Rule{
 
 				clauses := caseBlock.Clauses.Nodes
 				sourceText := ctx.SourceFile.Text()
+				var comments []*ast.CommentRange
+				commentsLoaded := false
 
 				for i := range len(clauses) - 1 {
 					currentClause := clauses[i].CaseOrDefaultClauseData()
@@ -111,11 +123,13 @@ var NoFallthroughRule = rule.Rule{
 						isFallthrough = false
 					}
 
+					if !commentsLoaded {
+						comments = ctx.Comments.All()
+						commentsLoaded = true
+					}
+
 					nextClause := clauses[i+1]
-					lastStmt := statements.Nodes[len(statements.Nodes)-1]
-					commentStart := lastStmt.End()
-					nextKeywordPos := scanner.GetRangeOfTokenAtPosition(ctx.SourceFile, nextClause.Pos()).Pos()
-					hasComment := hasFallthroughComment(sourceText, commentStart, nextKeywordPos, opts.commentPattern)
+					hasComment := hasFallthroughComment(ctx.SourceFile, sourceText, comments, statements.Nodes, nextClause, opts.commentPattern)
 
 					if !isFallthrough {
 						if opts.reportUnusedFallthroughComment && hasComment {
@@ -326,11 +340,73 @@ func forEachDescendant(node *ast.Node, fn func(*ast.Node) bool) {
 	})
 }
 
-// hasFallthroughComment checks if there is a fallthrough comment matching the
-// given pattern between start and end positions in the source text.
-func hasFallthroughComment(sourceText string, start, end int, pattern *esregexp.RegExp) bool {
-	if start < 0 || end > len(sourceText) || start >= end {
+// hasFallthroughComment mirrors ESLint's getFallthroughComment:
+//  1. When the case body is a single BlockStatement, inspect the last comment
+//     immediately before its closing `}` first.
+//  2. Otherwise (or if that comment did not match), inspect the last comment
+//     immediately before the next case/default keyword.
+//
+// Each candidate is tested on its extracted comment value (without delimiters)
+// and rejected if it is an ESLint/rslint directive comment.
+func hasFallthroughComment(
+	sourceFile *ast.SourceFile,
+	sourceText string,
+	comments []*ast.CommentRange,
+	statements []*ast.Node,
+	nextClause *ast.Node,
+	pattern *esregexp.RegExp,
+) bool {
+	if len(comments) == 0 || len(statements) == 0 {
 		return false
 	}
-	return pattern.TestOrTimeout(sourceText[start:end])
+
+	if len(statements) == 1 && statements[0].Kind == ast.KindBlock {
+		block := statements[0]
+		closeBracePos := block.End() - 1
+		if closeBracePos >= 0 && closeBracePos < len(sourceText) && sourceText[closeBracePos] == '}' {
+			var innerStart int
+			if blockStmts := block.Statements(); len(blockStmts) > 0 {
+				innerStart = blockStmts[len(blockStmts)-1].End()
+			} else {
+				innerStart = scanner.GetRangeOfTokenAtPosition(sourceFile, block.Pos()).End()
+			}
+			if isFallthroughComment(sourceText, lastCommentInSpan(comments, innerStart, closeBracePos), pattern) {
+				return true
+			}
+		}
+	}
+
+	lastStmt := statements[len(statements)-1]
+	nextKeywordPos := scanner.GetRangeOfTokenAtPosition(sourceFile, nextClause.Pos()).Pos()
+	return isFallthroughComment(sourceText, lastCommentInSpan(comments, lastStmt.End(), nextKeywordPos), pattern)
+}
+
+func isFallthroughComment(sourceText string, comment *ast.CommentRange, pattern *esregexp.RegExp) bool {
+	if comment == nil {
+		return false
+	}
+	value := utils.CommentValue(sourceText, comment)
+	if directivesPattern.TestOrTimeout(ecmascript.StringTrim(value)) {
+		return false
+	}
+	return pattern.TestOrTimeout(value)
+}
+
+// lastCommentInSpan returns the last comment wholly contained in [start, end),
+// or nil if none exists. comments must be sorted by Pos().
+func lastCommentInSpan(comments []*ast.CommentRange, start, end int) *ast.CommentRange {
+	if start >= end || len(comments) == 0 {
+		return nil
+	}
+	idx := sort.Search(len(comments), func(i int) bool {
+		return comments[i].Pos() >= end
+	})
+	if idx == 0 {
+		return nil
+	}
+	last := comments[idx-1]
+	if last.Pos() >= start && last.End() <= end {
+		return last
+	}
+	return nil
 }

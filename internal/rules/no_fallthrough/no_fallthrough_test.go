@@ -124,6 +124,19 @@ func TestNoFallthroughRule(t *testing.T) {
 			{Code: `switch(a) { case 0: while(true) { inner: { break inner; } } case 1: b(); }`},
 			// Inner switch with breaks + outer break — terminal due to outer break
 			{Code: `switch(a) { case 0: switch(b) { case 1: break; default: break; } break; case 1: x(); }`},
+			// Fallthrough comment inside a single trailing BlockStatement
+			{Code: `switch (foo) { case 1: { a(); /* falls through */ } case 2: b(); }`},
+			{Code: `switch (foo) { case 1: { /* falls through */ } case 2: b(); }`},
+			{Code: `switch (foo) { case 1: { a(); /* other */ } /* falls through */ case 2: b(); }`},
+			// Anchored commentPattern matches comment body without delimiters
+			{
+				Code:    `switch (foo) { case 1: a(); /* no break */ case 2: b(); }`,
+				Options: []any{map[string]any{"commentPattern": `^\s*no break\s*$`}},
+			},
+			{
+				Code:    "switch (foo) { case 1: a(); // no break\ncase 2: b(); }",
+				Options: []any{map[string]any{"commentPattern": `^\s*no break\s*$`}},
+			},
 		},
 		[]rule_tester.InvalidTestCase{
 			// Fallthrough from case to case
@@ -389,6 +402,44 @@ func TestNoFallthroughRule(t *testing.T) {
 				Options: []any{map[string]any{"reportUnusedFallthroughComment": true}},
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "unusedFallthroughComment", Line: 2, Column: 1},
+				},
+			},
+			// reportUnusedFallthroughComment — terminal case with comment inside single block
+			{
+				Code:    "switch(foo) { case 0: { a(); break; /* falls through */ }\ncase 1: b(); }",
+				Options: []any{map[string]any{"reportUnusedFallthroughComment": true}},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unusedFallthroughComment", Line: 2, Column: 1},
+				},
+			},
+			// Pattern `.*` must not match plain whitespace when no comment exists
+			{
+				Code:    `switch (foo) { case 1: a(); case 2: b(); }`,
+				Options: []any{map[string]any{"commentPattern": `.*`}},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "case", Line: 1, Column: 29},
+				},
+			},
+			// Directive comments do not satisfy commentPattern
+			{
+				Code:    `switch (foo) { case 1: a(); /* eslint-disable-next-line some-rule */ case 2: b(); }`,
+				Options: []any{map[string]any{"commentPattern": `.*`}},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "case", Line: 1, Column: 70},
+				},
+			},
+			// Only the last comment before the next case counts
+			{
+				Code: `switch (foo) { case 1: a(); /* falls through */ /* other */ case 2: b(); }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "case", Line: 1, Column: 61},
+				},
+			},
+			// Block comment only counts when the block is the sole statement in the case
+			{
+				Code: `switch (foo) { case 1: a(); { b(); /* falls through */ } case 2: c(); }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "case", Line: 1, Column: 58},
 				},
 			},
 		},

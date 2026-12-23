@@ -980,3 +980,133 @@ exports[`no-unsafe-finally > invalid 36`] = `
   "ruleCount": 1,
 }
 `;
+
+exports[`no-unsafe-finally > invalid 37`] = `
+{
+  "code": "label: while (true) { try {} finally { while (true) { continue label; } } }",
+  "diagnostics": [
+    {
+      "message": "Unsafe usage of ContinueStatement.",
+      "messageId": "unsafeUsage",
+      "range": {
+        "end": {
+          "column": 70,
+          "line": 1,
+        },
+        "start": {
+          "column": 55,
+          "line": 1,
+        },
+      },
+      "ruleName": "no-unsafe-finally",
+    },
+  ],
+  "errorCount": 1,
+  "fileCount": 1,
+  "ruleCount": 1,
+}
+`;
+
+exports[`no-unsafe-finally > invalid 38`] = `
+{
+  "code": "label: while (true) { try {} finally { for (var i = 0; i < 10; i++) { continue label; } } }",
+  "diagnostics": [
+    {
+      "message": "Unsafe usage of ContinueStatement.",
+      "messageId": "unsafeUsage",
+      "range": {
+        "end": {
+          "column": 86,
+          "line": 1,
+        },
+        "start": {
+          "column": 71,
+          "line": 1,
+        },
+      },
+      "ruleName": "no-unsafe-finally",
+    },
+  ],
+  "errorCount": 1,
+  "fileCount": 1,
+  "ruleCount": 1,
+}
+`;
+
+exports[`no-unsafe-finally > invalid 39`] = `
+{
+  "code": "label: while (true) { try {} finally { for (var x in obj) { continue label; } } }",
+  "diagnostics": [
+    {
+      "message": "Unsafe usage of ContinueStatement.",
+      "messageId": "unsafeUsage",
+      "range": {
+        "end": {
+          "column": 76,
+          "line": 1,
+        },
+        "start": {
+          "column": 61,
+          "line": 1,
+        },
+      },
+      "ruleName": "no-unsafe-finally",
+    },
+  ],
+  "errorCount": 1,
+  "fileCount": 1,
+  "ruleCount": 1,
+}
+`;
+
+exports[`no-unsafe-finally > invalid 40`] = `
+{
+  "code": "label: while (true) { try {} finally { for (var x of arr) { continue label; } } }",
+  "diagnostics": [
+    {
+      "message": "Unsafe usage of ContinueStatement.",
+      "messageId": "unsafeUsage",
+      "range": {
+        "end": {
+          "column": 76,
+          "line": 1,
+        },
+        "start": {
+          "column": 61,
+          "line": 1,
+        },
+      },
+      "ruleName": "no-unsafe-finally",
+    },
+  ],
+  "errorCount": 1,
+  "fileCount": 1,
+  "ruleCount": 1,
+}
+`;
+
+exports[`no-unsafe-finally > invalid 41`] = `
+{
+  "code": "label: while (true) { try {} finally { do { continue label; } while (true); } }",
+  "diagnostics": [
+    {
+      "message": "Unsafe usage of ContinueStatement.",
+      "messageId": "unsafeUsage",
+      "range": {
+        "end": {
+          "column": 60,
+          "line": 1,
+        },
+        "start": {
+          "column": 45,
+          "line": 1,
+        },
+      },
+      "ruleName": "no-unsafe-finally",
+    },
+  ],
+  "errorCount": 1,
+  "fileCount": 1,
+  "ruleCount": 1,
+}
+`;
