@@ -235,13 +235,56 @@ func TestMethodSignatureStyleRule(t *testing.T) {
 				{MessageId: "errorProperty", Line: 1, Column: 15},
 			},
 		},
-		// Readonly property with function type → method
+		// Readonly property with function type → method (suggestion only; strips readonly)
 		{
 			Code:    `type Test = { readonly f: (a: string) => number };`,
 			Options: []interface{}{"method"},
-			Output:  []string{`type Test = { readonly f(a: string): number };`},
 			Errors: []rule_tester.InvalidTestCaseError{
-				{MessageId: "errorProperty", Line: 1, Column: 15},
+				{
+					MessageId: "errorProperty",
+					Line:      1,
+					Column:    15,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{
+							MessageId: "convertToMethodSignature",
+							Output:    `type Test = { f(a: string): number };`,
+						},
+					},
+				},
+			},
+		},
+		{
+			Code:    `interface Test { readonly f?: <T>(a?: T) => T; }`,
+			Options: []interface{}{"method"},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "errorProperty",
+					Line:      1,
+					Column:    18,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{
+							MessageId: "convertToMethodSignature",
+							Output:    `interface Test { f?<T>(a?: T): T; }`,
+						},
+					},
+				},
+			},
+		},
+		{
+			Code:    "type Test = { readonly ['f']?: <T>(a: T, b: T) => T };",
+			Options: []interface{}{"method"},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "errorProperty",
+					Line:      1,
+					Column:    15,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{
+							MessageId: "convertToMethodSignature",
+							Output:    "type Test = { ['f']?<T>(a: T, b: T): T };",
+						},
+					},
+				},
 			},
 		},
 		// Delimiter preservation in method mode
@@ -815,6 +858,119 @@ func TestMethodSignatureStyleRule(t *testing.T) {
 				{MessageId: "errorMethod", Line: 1},
 			},
 		},
+
+		// =============================================
+		// Method mode: property named `new` must be quoted so it stays a MethodSignature
+		// (not a ConstructSignature)
+		// =============================================
+		{
+			Code:    `interface Factory { readonly new: () => string; }`,
+			Options: []interface{}{"method"},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "errorProperty",
+					Line:      1,
+					Column:    21,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{
+							MessageId: "convertToMethodSignature",
+							Output:    `interface Factory { 'new'(): string; }`,
+						},
+					},
+				},
+			},
+		},
+		{
+			Code:    `interface Factory { new: () => string; }`,
+			Options: []interface{}{"method"},
+			Output:  []string{`interface Factory { 'new'(): string; }`},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "errorProperty", Line: 1, Column: 21},
+			},
+		},
+		{
+			Code:    `interface Factory { readonly new: <T>() => T; }`,
+			Options: []interface{}{"method"},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "errorProperty",
+					Line:      1,
+					Column:    21,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{
+							MessageId: "convertToMethodSignature",
+							Output:    `interface Factory { 'new'<T>(): T; }`,
+						},
+					},
+				},
+			},
+		},
+		{
+			Code:    `interface Factory { new: <T>() => T; }`,
+			Options: []interface{}{"method"},
+			Output:  []string{`interface Factory { 'new'<T>(): T; }`},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "errorProperty", Line: 1, Column: 21},
+			},
+		},
+		{
+			Code:    `interface Factory { readonly new?: () => string; }`,
+			Options: []interface{}{"method"},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "errorProperty",
+					Line:      1,
+					Column:    21,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{
+							MessageId: "convertToMethodSignature",
+							Output:    `interface Factory { new?(): string; }`,
+						},
+					},
+				},
+			},
+		},
+		{
+			Code:    `interface Factory { 'new': () => string; }`,
+			Options: []interface{}{"method"},
+			Output:  []string{`interface Factory { 'new'(): string; }`},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "errorProperty", Line: 1, Column: 21},
+			},
+		},
+		{
+			Code:    `interface Factory { ['new']: () => string; }`,
+			Options: []interface{}{"method"},
+			Output:  []string{`interface Factory { ['new'](): string; }`},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "errorProperty", Line: 1, Column: 21},
+			},
+		},
+		{
+			Code:    `interface Factory { \u006eew: () => string; }`,
+			Options: []interface{}{"method"},
+			Output:  []string{`interface Factory { 'new'(): string; }`},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "errorProperty", Line: 1, Column: 21},
+			},
+		},
+		{
+			Code:    `interface Factory { readonly \u006eew: () => string; }`,
+			Options: []interface{}{"method"},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "errorProperty",
+					Line:      1,
+					Column:    21,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{
+							MessageId: "convertToMethodSignature",
+							Output:    `interface Factory { 'new'(): string; }`,
+						},
+					},
+				},
+			},
+		},
 	})
 }
 
@@ -822,10 +978,11 @@ func TestMethodSignatureStyleEditDemand(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name         string
-		code         string
-		options      []any
-		wantFixCount []int
+		name                string
+		code                string
+		options             []any
+		wantFixCount        []int
+		wantSuggestionCount []int
 	}{
 		{
 			name: "method to property",
@@ -840,13 +997,18 @@ declare namespace External {
     ambient(): void;
   }
 }`,
-			wantFixCount: []int{1, 2, 0, 0, 0},
+			wantFixCount:        []int{1, 2, 0, 0, 0},
+			wantSuggestionCount: []int{0, 0, 0, 0, 0},
 		},
 		{
-			name:         "property to method",
-			code:         `interface Test { readonly method?: <T>(value: T) => Promise<T>; }`,
-			options:      []any{"method"},
-			wantFixCount: []int{1},
+			name: "property to method",
+			code: `interface Test {
+  mutable?: <T>(value: T) => Promise<T>;
+  readonly locked?: <T>(value: T) => Promise<T>;
+}`,
+			options:             []any{"method"},
+			wantFixCount:        []int{1, 0},
+			wantSuggestionCount: []int{0, 1},
 		},
 	}
 
@@ -931,11 +1093,8 @@ declare namespace External {
 				if diagnosticsOnly[index].FixesPtr != nil || suggestionOnly[index].FixesPtr != nil {
 					t.Fatalf("diagnostic %d: non-autofix demand materialized fixes", index)
 				}
-				if diagnosticsOnly[index].Suggestions != nil ||
-					autofixOnly[index].Suggestions != nil ||
-					suggestionOnly[index].Suggestions != nil ||
-					allEdits[index].Suggestions != nil {
-					t.Fatalf("diagnostic %d: autofix-only rule materialized suggestions", index)
+				if diagnosticsOnly[index].Suggestions != nil || autofixOnly[index].Suggestions != nil {
+					t.Fatalf("diagnostic %d: non-suggestion demand materialized suggestions", index)
 				}
 
 				for demand, diagnostics := range map[rule.EditDemand][]rule.RuleDiagnostic{
@@ -960,8 +1119,42 @@ declare namespace External {
 					}
 				}
 
+				wantSuggestionCount := test.wantSuggestionCount[index]
+				for demand, diagnostics := range map[rule.EditDemand][]rule.RuleDiagnostic{
+					rule.EditDemandSuggestion: suggestionOnly,
+					rule.EditDemandAll:        allEdits,
+				} {
+					suggestions := diagnostics[index].Suggestions
+					if wantSuggestionCount == 0 {
+						if suggestions != nil {
+							t.Fatalf("demand %d diagnostic %d: unexpected suggestions %#v", demand, index, *suggestions)
+						}
+						continue
+					}
+					if suggestions == nil || len(*suggestions) != wantSuggestionCount {
+						gotCount := 0
+						if suggestions != nil {
+							gotCount = len(*suggestions)
+						}
+						t.Fatalf(
+							"demand %d diagnostic %d: suggestion count = %d, want %d",
+							demand,
+							index,
+							gotCount,
+							wantSuggestionCount,
+						)
+					}
+					if (*suggestions)[0].Message.Id != "convertToMethodSignature" ||
+						(*suggestions)[0].Message.Description != "Convert to a method signature. This removes the `readonly` modifier, allowing the member to be reassigned." {
+						t.Fatalf("demand %d diagnostic %d: unexpected suggestion message %#v", demand, index, (*suggestions)[0].Message)
+					}
+				}
+
 				if !reflect.DeepEqual(autofixOnly[index].FixesPtr, allEdits[index].FixesPtr) {
 					t.Fatalf("diagnostic %d: autofix and all-edits demands produced different fixes", index)
+				}
+				if !reflect.DeepEqual(suggestionOnly[index].Suggestions, allEdits[index].Suggestions) {
+					t.Fatalf("diagnostic %d: suggestion and all-edits demands produced different suggestions", index)
 				}
 			}
 		})

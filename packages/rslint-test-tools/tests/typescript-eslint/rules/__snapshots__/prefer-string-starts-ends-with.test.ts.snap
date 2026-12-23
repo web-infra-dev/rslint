@@ -2219,11 +2219,7 @@ exports[`prefer-string-starts-ends-with > invalid 64`] = `
   ],
   "errorCount": 1,
   "fileCount": 1,
-  "output": "
-        function f(s: string) {
-          (a + b).startsWith("bar");
-        }
-      ",
+  "output": null,
   "ruleCount": 1,
 }
 `;

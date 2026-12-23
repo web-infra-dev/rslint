@@ -230,11 +230,23 @@ var NoRestrictedTypesRule = rule.CreateRule(rule.Rule{
 		// traversal cost proportional to the configured set rather than
 		// firing on every primitive annotation in the file.
 		for kind, name := range keywordTypeNames {
-			if _, banned := bannedTypes[name]; !banned {
+			if cfg, banned := bannedTypes[name]; !banned || cfg.Disabled {
 				continue
 			}
 			kw := name
 			kindCopy := kind
+			if kindCopy == ast.KindNullKeyword {
+				// Unlike TSESTree (which separates TSNullKeyword from runtime null
+				// literals), tsgo uses KindNullKeyword for both; type-position `null`
+				// is always wrapped in a LiteralType node.
+				listeners[ast.KindNullKeyword] = func(node *ast.Node) {
+					if node.Parent == nil || !ast.IsLiteralTypeNode(node.Parent) {
+						return
+					}
+					checkBannedTypes(node, kw)
+				}
+				continue
+			}
 			listeners[kindCopy] = func(node *ast.Node) {
 				checkBannedTypes(node, kw)
 			}

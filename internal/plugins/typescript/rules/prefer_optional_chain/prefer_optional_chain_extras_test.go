@@ -83,7 +83,10 @@ func baselineCompareNodes(nodeA *ast.Node, nodeB *ast.Node) NodeComparisonResult
 		}
 		exprResult := baselineCompareNodes(elemA.Expression, elemB.Expression)
 		if exprResult != NodeComparisonEqual {
-			return exprResult
+			if baselineIsChainPrefix(a, b) {
+				return NodeComparisonSubset
+			}
+			return NodeComparisonInvalid
 		}
 		return NodeComparisonEqual
 
@@ -137,7 +140,10 @@ func baselineCompareNodes(nodeA *ast.Node, nodeB *ast.Node) NodeComparisonResult
 		}
 		exprResult := baselineCompareNodes(callA.Expression, callB.Expression)
 		if exprResult != NodeComparisonEqual {
-			return exprResult
+			if baselineIsChainPrefix(a, b) {
+				return NodeComparisonSubset
+			}
+			return NodeComparisonInvalid
 		}
 		return NodeComparisonEqual
 
@@ -382,6 +388,14 @@ func TestCompareNodesDifferentialFuzz(t *testing.T) {
 		"q.where(x)",
 		"q.where(x).where(x)",
 		"q.where(x).where(y)",
+		"foo()",
+		"foo.bar()",
+		"foo().bar()",
+		"foo()()",
+		"obj['k']",
+		"obj.nested['k']",
+		"obj['k'].nested['k']",
+		"obj['k']['k']",
 	}
 	for range 70 {
 		exprs = append(exprs, generateRandomChainExpr(rng, 5))
@@ -583,6 +597,12 @@ func TestPreferOptionalChainDeepBuilderWhere12(t *testing.T) {
 		&PreferOptionalChainRule,
 		[]rule_tester.ValidTestCase{
 			{Code: validChain.String()},
+			// Receiver prefix inside same-argument call or element access is NOT a chain prefix.
+			{Code: `declare const foo: any; foo() && foo.bar();`},
+			{Code: `declare const foo: any; foo(1) && foo.bar(1);`},
+			{Code: `declare const foo: any; foo<string>() && foo.bar<string>();`},
+			{Code: `declare const obj: any; obj['k'] && obj.nested['k'];`},
+			{Code: `declare const obj: any, k: string; obj[k] && obj.nested[k];`},
 		},
 		[]rule_tester.InvalidTestCase{
 			{
@@ -591,6 +611,37 @@ func TestPreferOptionalChainDeepBuilderWhere12(t *testing.T) {
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "preferOptionalChain"},
 				},
+			},
+			// Actual chain prefixes through call and element access still fold cleanly.
+			{
+				Code:   `declare const foo: any; foo() && foo().bar;`,
+				Output: []string{`declare const foo: any; foo()?.bar;`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "preferOptionalChain"}},
+			},
+			{
+				Code:   `declare const foo: any; foo() && foo()();`,
+				Output: []string{`declare const foo: any; foo()?.();`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "preferOptionalChain"}},
+			},
+			{
+				Code:   `declare const foo: any; foo() && foo().bar();`,
+				Output: []string{`declare const foo: any; foo()?.bar();`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "preferOptionalChain"}},
+			},
+			{
+				Code:   `declare const obj: any; obj['k'] && obj['k'].bar;`,
+				Output: []string{`declare const obj: any; obj['k']?.bar;`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "preferOptionalChain"}},
+			},
+			{
+				Code:   `declare const obj: any; obj['k'] && obj['k'].nested['k'];`,
+				Output: []string{`declare const obj: any; obj['k']?.nested['k'];`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "preferOptionalChain"}},
+			},
+			{
+				Code:   `declare const a: any; a && a.b() && a.b.c();`,
+				Output: []string{`declare const a: any; a?.b() && a.b.c();`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "preferOptionalChain"}},
 			},
 		},
 	)

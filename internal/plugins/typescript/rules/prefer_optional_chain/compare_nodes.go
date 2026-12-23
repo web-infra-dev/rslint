@@ -21,7 +21,7 @@ func skipDownwards(node *ast.Node) *ast.Node {
 }
 
 // Only comparisons whose result propagates to the caller may look for a
-// prefix. Keys, arguments and named property receivers require
+// prefix. Keys, arguments, and chain-link receivers require
 // equality. Recursing into prefix searches there repeats the same subtrees.
 func compareNodes(a, b *ast.Node) NodeComparisonResult {
 	return compareExpressions(a, b, true)
@@ -80,12 +80,10 @@ func compareExpressions(nodeA, nodeB *ast.Node, allowPrefix bool) NodeComparison
 		if isParenthesizedOptionalChain(a.Expression()) != isParenthesizedOptionalChain(b.Expression()) {
 			return NodeComparisonInvalid
 		}
-		if !sameArguments(a, b) {
-			return comparePrefix(a, b, allowPrefix)
+		if sameArguments(a, b) && nodesEqual(a.Expression(), b.Expression()) {
+			return NodeComparisonEqual
 		}
-		// Preserve the receiver result, including Subset, for equal
-		// computed accesses and calls.
-		return compareExpressions(a.Expression(), b.Expression(), allowPrefix)
+		return comparePrefix(a, b, allowPrefix)
 
 	case ast.KindMetaProperty:
 		// MetaProperty: new.target, import.meta

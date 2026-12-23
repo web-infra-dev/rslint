@@ -3,8 +3,10 @@ package prefer_promise_reject_errors
 import (
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 // Binding identity must include duplicate parameters and var redeclarations,
@@ -70,6 +72,263 @@ func TestPreferPromiseRejectErrorsBindings(t *testing.T) {
 				EndLine:   1,
 				EndColumn: 54,
 			}},
+		},
+	})
+}
+
+func TestPreferPromiseRejectErrorsAllow(t *testing.T) {
+	root := fixtures.GetRootDir()
+	root.FS = hostfs.NewOverlayVFS(root.FS, map[string]string{
+		tspath.ResolvePath(root.Dir, "custom-error.ts"): `export class CustomFileError { code = 1; }`,
+		tspath.ResolvePath(root.Dir, "other-error.ts"):  `export class CustomFileError { code = 2; }`,
+		tspath.ResolvePath(root.Dir, "node_modules/my-pkg/package.json"): `{
+  "name": "my-pkg",
+  "version": "1.0.0",
+  "types": "index.d.ts"
+}`,
+		tspath.ResolvePath(root.Dir, "node_modules/my-pkg/index.d.ts"): `export declare class PkgError { code: number; }`,
+		tspath.ResolvePath(root.Dir, "node_modules/other-pkg/package.json"): `{
+  "name": "other-pkg",
+  "version": "1.0.0",
+  "types": "index.d.ts"
+}`,
+		tspath.ResolvePath(root.Dir, "node_modules/other-pkg/index.d.ts"): `export declare class PkgError { code: number; }`,
+		tspath.ResolvePath(root.Dir, "ambient-pkg.d.ts"):                  `declare module 'ambient-pkg' { export class AmbientError { code: number; } }`,
+	})
+
+	rule_tester.RunRuleTester(root, "tsconfig.json", t, &PreferPromiseRejectErrorsRule, []rule_tester.ValidTestCase{
+		// String shorthand specifier (class name)
+		{
+			Code: `
+class CustomError {}
+Promise.reject(new CustomError());
+`,
+			Options: map[string]interface{}{"allow": []interface{}{"CustomError"}},
+		},
+		// String shorthand specifier in executor reject()
+		{
+			Code: `
+class CustomError {}
+new Promise((_resolve, reject) => reject(new CustomError()));
+`,
+			Options: map[string]interface{}{"allow": []interface{}{"CustomError"}},
+		},
+		// String shorthand specifier (intrinsic type)
+		{
+			Code: `
+declare const msg: string;
+Promise.reject(msg);
+`,
+			Options: map[string]interface{}{"allow": []interface{}{"string"}},
+		},
+		// Object specifier: from "file" without path
+		{
+			Code: `
+class LocalError {}
+Promise.reject(new LocalError());
+`,
+			Options: map[string]interface{}{
+				"allow": []interface{}{map[string]interface{}{"from": "file", "name": "LocalError"}},
+			},
+		},
+		// Object specifier: from "file" with explicit path and array of names
+		{
+			Code: `
+import { CustomFileError } from './custom-error';
+Promise.reject(new CustomFileError());
+`,
+			Options: map[string]interface{}{
+				"allow": []interface{}{map[string]interface{}{
+					"from": "file",
+					"name": []interface{}{"CustomFileError", "AnotherError"},
+					"path": "custom-error.ts",
+				}},
+			},
+		},
+		// Object specifier: from "lib"
+		{
+			Code: `Promise.reject(new Map());`,
+			Options: map[string]interface{}{
+				"allow": []interface{}{map[string]interface{}{"from": "lib", "name": "Map"}},
+			},
+		},
+		{
+			Code: `Promise.reject(undefined);`,
+			Options: map[string]interface{}{
+				"allow": []interface{}{map[string]interface{}{"from": "lib", "name": "undefined"}},
+			},
+		},
+		// Object specifier: from "package" (node_modules and declare module)
+		{
+			Code: `
+import { PkgError } from 'my-pkg';
+Promise.reject(new PkgError());
+`,
+			Options: map[string]interface{}{
+				"allow": []interface{}{map[string]interface{}{
+					"from":    "package",
+					"name":    "PkgError",
+					"package": "my-pkg",
+				}},
+			},
+		},
+		{
+			Code: `
+import { AmbientError } from 'ambient-pkg';
+Promise.reject(new AmbientError());
+`,
+			Options: map[string]interface{}{
+				"allow": []interface{}{map[string]interface{}{
+					"from":    "package",
+					"name":    "AmbientError",
+					"package": "ambient-pkg",
+				}},
+			},
+		},
+		// Union where a single allow specifier covers every constituent
+		{
+			Code: `
+class ErrorA {}
+class ErrorB {}
+declare const err: ErrorA | ErrorB;
+Promise.reject(err);
+`,
+			Options: map[string]interface{}{
+				"allow": []interface{}{map[string]interface{}{
+					"from": "file",
+					"name": []interface{}{"ErrorA", "ErrorB"},
+				}},
+			},
+		},
+	}, []rule_tester.InvalidTestCase{
+		// Non-matching type still reports
+		{
+			Code: `
+class OtherError {}
+Promise.reject(new OtherError());
+`,
+			Options: map[string]interface{}{
+				"allow": []interface{}{map[string]interface{}{"from": "file", "name": "LocalError"}},
+			},
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "rejectAnError", Line: 3, Column: 1}},
+		},
+		// Mismatched file path does not match
+		{
+			Code: `
+import { CustomFileError } from './other-error';
+Promise.reject(new CustomFileError());
+`,
+			Options: map[string]interface{}{
+				"allow": []interface{}{map[string]interface{}{
+					"from": "file",
+					"name": "CustomFileError",
+					"path": "custom-error.ts",
+				}},
+			},
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "rejectAnError", Line: 3, Column: 1}},
+		},
+		// Mismatched package name does not match
+		{
+			Code: `
+import { PkgError } from 'other-pkg';
+Promise.reject(new PkgError());
+`,
+			Options: map[string]interface{}{
+				"allow": []interface{}{map[string]interface{}{
+					"from":    "package",
+					"name":    "PkgError",
+					"package": "my-pkg",
+				}},
+			},
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "rejectAnError", Line: 3, Column: 1}},
+		},
+		// Union with disallowed constituent still reports
+		{
+			Code: `
+class ErrorA {}
+declare const err: ErrorA | number;
+Promise.reject(err);
+`,
+			Options: map[string]interface{}{"allow": []interface{}{"ErrorA"}},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "rejectAnError", Line: 4, Column: 1}},
+		},
+		{
+			Code: `
+class CustomError {}
+declare const err: CustomError | string;
+Promise.reject(err);
+`,
+			Options: map[string]interface{}{"allow": []interface{}{"CustomError"}},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "rejectAnError", Line: 4, Column: 1}},
+		},
+		{
+			Code: `
+class CustomError {}
+declare const err: Error | CustomError | undefined;
+Promise.reject(err);
+`,
+			Options: map[string]interface{}{"allow": []interface{}{"CustomError"}},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "rejectAnError", Line: 4, Column: 1}},
+		},
+		{
+			Code: `
+declare const err: never;
+Promise.reject(err);
+`,
+			Options: map[string]interface{}{"allow": []interface{}{"CustomError"}},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "rejectAnError", Line: 3, Column: 1}},
+		},
+		// Upstream parity: each exemption applies to the full union type rather than
+		// combining separate exemptions across union constituents.
+		{
+			Code: `
+declare const err: Error | Readonly<Error>;
+Promise.reject(err);
+`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "rejectAnError", Line: 3, Column: 1}},
+		},
+		{
+			Code: `
+class CustomError { code = 1; }
+declare const err: Error | CustomError;
+Promise.reject(err);
+`,
+			Options: map[string]interface{}{"allow": []interface{}{"CustomError"}},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "rejectAnError", Line: 4, Column: 1}},
+		},
+		{
+			Code: `
+class CustomError { code = 1; }
+declare const err: Readonly<Error> | CustomError;
+Promise.reject(err);
+`,
+			Options: map[string]interface{}{"allow": []interface{}{"CustomError"}},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "rejectAnError", Line: 4, Column: 1}},
+		},
+		{
+			Code: `
+class ErrorA { a = 1; }
+class ErrorB { b = 2; }
+declare const err: ErrorA | ErrorB;
+Promise.reject(err);
+`,
+			Options: map[string]interface{}{"allow": []interface{}{"ErrorA", "ErrorB"}},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "rejectAnError", Line: 5, Column: 1}},
+		},
+		{
+			Code: `
+import { PkgError } from 'my-pkg';
+class ErrorA { a = 1; }
+declare const err: ErrorA | PkgError;
+Promise.reject(err);
+`,
+			Options: map[string]interface{}{
+				"allow": []interface{}{
+					map[string]interface{}{"from": "file", "name": "ErrorA"},
+					map[string]interface{}{"from": "package", "name": "PkgError", "package": "my-pkg"},
+				},
+			},
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "rejectAnError", Line: 5, Column: 1}},
 		},
 	})
 }

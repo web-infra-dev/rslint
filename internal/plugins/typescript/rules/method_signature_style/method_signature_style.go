@@ -34,6 +34,13 @@ func messageErrorProperty() rule.RuleMessage {
 	}
 }
 
+func messageConvertToMethodSignature() rule.RuleMessage {
+	return rule.RuleMessage{
+		Id:          "convertToMethodSignature",
+		Description: "Convert to a method signature. This removes the `readonly` modifier, allowing the member to be reassigned.",
+	}
+}
+
 var MethodSignatureStyleRule = rule.CreateRule(rule.Rule{
 	Name:   "method-signature-style",
 	Schema: rule.NewSchema(schemaJSON),
@@ -65,7 +72,7 @@ type methodSignatureFixer struct {
 }
 
 // getMethodKey returns the key text for a method or property signature,
-// including optional marker and readonly prefix.
+// including optional marker.
 func (f *methodSignatureFixer) getMethodKey(node *ast.Node) string {
 	var nameNode *ast.Node
 	switch node.Kind {
@@ -83,9 +90,10 @@ func (f *methodSignatureFixer) getMethodKey(node *ast.Node) string {
 
 	if ast.HasQuestionToken(node) {
 		key += "?"
-	}
-	if ast.HasSyntacticModifier(node, ast.ModifierFlagsReadonly) {
-		key = "readonly " + key
+	} else if node.Kind == ast.KindPropertySignature && nameNode.Kind == ast.KindIdentifier && nameNode.Text() == "new" {
+		// An unquoted `new` followed directly by `(` or `<` parses as a
+		// ConstructSignature instead of a MethodSignature.
+		key = "'new'"
 	}
 	return key
 }
@@ -274,6 +282,19 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		listeners[ast.KindPropertySignature] = func(node *ast.Node) {
 			propSig := node.AsPropertySignatureDeclaration()
 			if propSig == nil || propSig.Type == nil || propSig.Type.Kind != ast.KindFunctionType {
+				return
+			}
+
+			// Converting a `readonly` function-typed property drops the `readonly`
+			// modifier (method signatures cannot be `readonly` in TypeScript and
+			// allow reassignment), so offer a suggestion instead of an autofix.
+			if ast.HasSyntacticModifier(node, ast.ModifierFlagsReadonly) {
+				ctx.ReportNodeWithDeferredSuggestions(node, messageErrorProperty(), func() []rule.RuleSuggestion {
+					return []rule.RuleSuggestion{{
+						Message:  messageConvertToMethodSignature(),
+						FixesArr: fixer.buildPropertyFixes(node, propSig.Type),
+					}}
+				})
 				return
 			}
 

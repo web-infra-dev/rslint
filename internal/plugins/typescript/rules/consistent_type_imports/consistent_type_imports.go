@@ -575,7 +575,7 @@ func fixesToTypeImport(ctx rule.RuleContext, fixStyle string, report *reportValu
 	if namespaceSpecifier != nil && containsSpecifier(report.typeSpecifiers, namespaceSpecifier) {
 		before, ok := utils.TokenBeforePosition(ctx.SourceFile, utils.TrimNodeTextRange(ctx.SourceFile, namespaceSpecifier.node).Pos())
 		if ok && before.Kind == ast.KindCommaToken {
-			fixes = append(fixes, rule.RuleFixRemoveRange(core.NewTextRange(before.Start, utils.TrimNodeTextRange(ctx.SourceFile, namespaceSpecifier.node).End())))
+			fixes = append(fixes, removeClauseFix(ctx, core.NewTextRange(before.Start, utils.TrimNodeTextRange(ctx.SourceFile, namespaceSpecifier.node).End())))
 		}
 		sourceText := utils.TrimmedNodeText(ctx.SourceFile, report.node.AsImportDeclaration().ModuleSpecifier)
 		position := utils.TrimNodeTextRange(ctx.SourceFile, report.node).Pos()
@@ -664,6 +664,23 @@ func insertTypeAfterImportFix(ctx rule.RuleContext, node *ast.Node) rule.RuleFix
 	return rule.RuleFixReplaceRange(core.NewTextRange(first.End, first.End), " type")
 }
 
+func isWordTokenKind(kind ast.Kind) bool {
+	return kind == ast.KindIdentifier || ast.IsKeywordKind(kind)
+}
+
+func removeClauseFix(ctx rule.RuleContext, removeRange core.TextRange) rule.RuleFix {
+	before, hasBefore := utils.TokenBeforePosition(ctx.SourceFile, removeRange.Pos())
+	after, hasAfter := utils.TokenAtOrAfter(ctx.SourceFile, removeRange.End())
+	if hasBefore && hasAfter &&
+		before.End == removeRange.Pos() &&
+		after.Start == removeRange.End() &&
+		((isWordTokenKind(before.Kind) && isWordTokenKind(after.Kind)) ||
+			!utils.CanTokenTextsBeAdjacent(before.Text, after.Text)) {
+		return rule.RuleFixReplaceRange(removeRange, " ")
+	}
+	return rule.RuleFixRemoveRange(removeRange)
+}
+
 func insertTopLevelTypeFixes(ctx rule.RuleContext, node *ast.Node, isDefault bool) []rule.RuleFix {
 	fixes := []rule.RuleFix{insertTypeAfterImportFix(ctx, node)}
 	declaration := node.AsImportDeclaration()
@@ -675,7 +692,7 @@ func insertTopLevelTypeFixes(ctx rule.RuleContext, node *ast.Node, isDefault boo
 			if len(tokens) >= 2 {
 				comma, ok := utils.TokenBeforePosition(ctx.SourceFile, tokens[0].Start)
 				if ok && comma.Kind == ast.KindCommaToken {
-					fixes = append(fixes, rule.RuleFixRemoveRange(core.NewTextRange(comma.Start, tokens[len(tokens)-1].End)))
+					fixes = append(fixes, removeClauseFix(ctx, core.NewTextRange(comma.Start, tokens[len(tokens)-1].End)))
 				}
 			}
 		}
@@ -705,11 +722,21 @@ func namedSpecifierFixes(ctx rule.RuleContext, subset, all []*importSpecifier) (
 	if len(subset) == len(all) {
 		firstRange := utils.TrimNodeTextRange(ctx.SourceFile, subset[0].node)
 		lastRange := utils.TrimNodeTextRange(ctx.SourceFile, subset[len(subset)-1].node)
-		opening, _ := utils.TokenBeforePosition(ctx.SourceFile, firstRange.Pos())
-		closing, _ := utils.TokenAtOrAfter(ctx.SourceFile, lastRange.End())
-		comma, _ := utils.TokenBeforePosition(ctx.SourceFile, opening.Start)
-		if opening.Kind == ast.KindOpenBraceToken && closing.Kind == ast.KindCloseBraceToken && comma.Kind == ast.KindCommaToken {
-			return []rule.RuleFix{rule.RuleFixRemoveRange(core.NewTextRange(comma.Start, closing.End))}, text[opening.End:closing.Start]
+		opening, hasOpening := utils.TokenBeforePosition(ctx.SourceFile, firstRange.Pos())
+		closing, hasClosing := utils.TokenAtOrAfter(ctx.SourceFile, lastRange.End())
+		if hasClosing && closing.Kind == ast.KindCommaToken {
+			closing, hasClosing = utils.TokenAtOrAfter(ctx.SourceFile, closing.End)
+		}
+		var comma utils.SourceToken
+		hasComma := false
+		if hasOpening {
+			comma, hasComma = utils.TokenBeforePosition(ctx.SourceFile, opening.Start)
+		}
+		if hasOpening && hasClosing && hasComma &&
+			opening.Kind == ast.KindOpenBraceToken &&
+			closing.Kind == ast.KindCloseBraceToken &&
+			comma.Kind == ast.KindCommaToken {
+			return []rule.RuleFix{removeClauseFix(ctx, core.NewTextRange(comma.Start, closing.End))}, text[opening.End:closing.Start]
 		}
 	}
 
