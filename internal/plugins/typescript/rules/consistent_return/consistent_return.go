@@ -57,7 +57,11 @@ func returnsVoid(typeChecker *checker.Checker, node *ast.Node) bool {
 	for _, signature := range utils.GetCallSignatures(typeChecker, functionType) {
 		returnType := checker.Checker_getReturnTypeOfSignature(typeChecker, signature)
 		if ast.HasSyntacticModifier(node, ast.ModifierFlagsAsync) {
-			if isPromiseVoid(typeChecker, node, returnType) {
+			// Skip bare returns both when the awaited chain resolves to `void`
+			// and when the unwrap budget is exhausted before confirming non-void,
+			// avoiding false positives on deep finite thenable chains while
+			// still terminating fast on unbounded generic expansion.
+			if classifyPromiseVoid(typeChecker, node, returnType) != promiseVoidConfirmedNonVoid {
 				return true
 			}
 		} else if utils.IsTypeFlagSetWithUnion(returnType, checker.TypeFlagsVoid) {
@@ -67,17 +71,46 @@ func returnsVoid(typeChecker *checker.Checker, node *ast.Node) bool {
 	return false
 }
 
-func isPromiseVoid(typeChecker *checker.Checker, node *ast.Node, t *checker.Type) bool {
-	if !utils.IsTypeReference(t) || !utils.IsThenableType(typeChecker, node, t) {
-		return false
+type promiseVoidResult uint8
+
+const (
+	promiseVoidConfirmedNonVoid promiseVoidResult = iota
+	promiseVoidResolvedVoid
+	promiseVoidBudgetExhausted
+)
+
+const maxPromiseUnwrapDepth = 100
+
+func classifyPromiseVoid(typeChecker *checker.Checker, node *ast.Node, t *checker.Type) promiseVoidResult {
+	var first *checker.Type
+	var visited map[*checker.Type]bool
+	for depth := 0; t != nil; depth++ {
+		if t == first || visited[t] {
+			return promiseVoidConfirmedNonVoid
+		}
+		if !utils.IsTypeReference(t) || !utils.IsThenableType(typeChecker, node, t) {
+			return promiseVoidConfirmedNonVoid
+		}
+		if depth >= maxPromiseUnwrapDepth {
+			return promiseVoidBudgetExhausted
+		}
+		arguments := checker.Checker_getTypeArguments(typeChecker, t)
+		if len(arguments) == 0 || arguments[0] == nil {
+			return promiseVoidConfirmedNonVoid
+		}
+		awaited := arguments[0]
+		if utils.IsTypeFlagSetWithUnion(awaited, checker.TypeFlagsVoid) {
+			return promiseVoidResolvedVoid
+		}
+		if first == nil {
+			first = t
+		} else {
+			if visited == nil {
+				visited = make(map[*checker.Type]bool)
+			}
+			visited[t] = true
+		}
+		t = awaited
 	}
-	arguments := checker.Checker_getTypeArguments(typeChecker, t)
-	if len(arguments) == 0 {
-		return false
-	}
-	awaited := arguments[0]
-	if utils.IsTypeFlagSetWithUnion(awaited, checker.TypeFlagsVoid) {
-		return true
-	}
-	return isPromiseVoid(typeChecker, node, awaited)
+	return promiseVoidConfirmedNonVoid
 }

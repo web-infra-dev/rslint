@@ -1775,3 +1775,174 @@ func TestNoUnnecessaryTypeParametersHeritage(t *testing.T) {
 		{Code: `class C<T> extends ReadonlyArray<T> {}`},
 	}, nil)
 }
+
+func TestNoUnnecessaryTypeParametersParenlessNew(t *testing.T) {
+	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.default-strictness.json", t, &NoUnnecessaryTypeParametersRule, []rule_tester.ValidTestCase{
+		// Non-subsuming sibling branches retain T in the inferred union return type.
+		{Code: `declare const flag: boolean; class TaggedBox { tag = 1; } function f<T>(x?: T) { if (flag) return { ...x }; return new TaggedBox; }`},
+		{Code: `declare const flag: boolean; function f<T>(x?: T) { if (flag) return { ...x }; return { tag: 1 }; }`},
+		{Code: `declare const flag: boolean; function f<T>(x?: T) { if (flag) return { ...x }; return ({} as object); }`},
+		{Code: `declare const flag: boolean; function f<T, U>(x?: T, y?: U) { if (flag) return { ...x }; return { ...y }; }`},
+		{Code: `declare const flag: boolean; function f<T>(x?: T) { if (flag) return { a: 1, b: { ...x } }; return { a: 1 }; }`},
+		{Code: `declare const flag: boolean; function f<T>(x?: T) { if (flag) return { nested: { ...x } }; return {}; }`},
+		// Nested spread containers must not be subsumed by `object` or all-optional targets.
+		{Code: `declare const flag: boolean; function f<T>(x?: T) { if (flag) return { nested: { ...x } }; return { nested: {} as object }; }`},
+		{Code: `declare const flag: boolean; interface Base { a?: number; } declare const base: Base; function f<T>(x?: T) { if (flag) return { nested: { ...x } }; return { nested: base }; }`},
+		{Code: `declare const flag: boolean; function f<T>(x?: T) { if (flag) return [{ ...x }]; return [{} as object]; }`},
+		{Code: `declare const flag: boolean; function f<T>(x?: T) { if (flag) return { a: 1, b: { ...x } }; return { a: 1, b: {} as object }; }`},
+		// Intersection return groups (`A & B`) retain T rather than union-subsuming it.
+		{Code: `declare function merge<A, B>(a: A, b: B): A & B; class Box {} function f<T>(x?: T) { return merge({ ...x }, new Box); }`},
+		{Code: `declare function merge<A, B>(a: A, b: B): A & B; function f<T>(x?: T) { return merge({ ...x }, {} as unknown); }`},
+		// Multi-spread object literals whose tsgo type collapses to `{}` must not
+		// be falsely subsumed by `object` or all-optional targets.
+		{Code: `declare const flag: boolean; function f<T, U>(x?: T, y?: U) { if (flag) return { ...x, ...y }; return ({} as object); }`},
+		{Code: `declare const flag: boolean; interface Base { a?: number; } declare const base: Base; function f<T, U>(x?: T, y?: U) { if (flag) return { ...x, ...y }; return base; }`},
+		{Code: `declare const flag: boolean; declare const emptyObj: {}; function f<T>(x?: T) { if (flag) return { ...x, ...emptyObj }; return ({} as object); }`},
+	}, []rule_tester.InvalidTestCase{
+		{
+			Code: `class Box {} function f<T>(x?: T) { return new Box; }`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "sole",
+				Message:   "Type parameter T is used only once in the function signature.",
+				Line:      1,
+				Column:    25,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: "replaceUsagesWithConstraint",
+					Output:    `class Box {} function f(x?: unknown) { return new Box; }`,
+				}},
+			}},
+		},
+		{
+			Code: `class Box {} function f<T>(x?: T) { const y = { ...x }; return new Box; }`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "sole",
+				Message:   "Type parameter T is used only once in the function signature.",
+				Line:      1,
+				Column:    25,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: "replaceUsagesWithConstraint",
+					Output:    `class Box {} function f(x?: unknown) { const y = { ...x }; return new Box; }`,
+				}},
+			}},
+		},
+		{
+			Code: `class Box {} function f<T>(x?: T, box = new Box) {}`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "sole",
+				Message:   "Type parameter T is used only once in the function signature.",
+				Line:      1,
+				Column:    25,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: "replaceUsagesWithConstraint",
+					Output:    `class Box {} function f(x?: unknown, box = new Box) {}`,
+				}},
+			}},
+		},
+		// Empty class Box / `{}` / supertype sibling branches subsume `{ ...x }`,
+		// so the combined return type drops T and T remains sole-use.
+		{
+			Code: `declare const flag: boolean; class Box {} function f<T>(x?: T) { if (flag) return { ...x }; return new Box; }`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "sole",
+				Message:   "Type parameter T is used only once in the function signature.",
+				Line:      1,
+				Column:    54,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: "replaceUsagesWithConstraint",
+					Output:    `declare const flag: boolean; class Box {} function f(x?: unknown) { if (flag) return { ...x }; return new Box; }`,
+				}},
+			}},
+		},
+		{
+			Code: `declare const flag: boolean; class Box {} const f = <T>(x?: T) => flag ? { ...x } : new Box;`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "sole",
+				Message:   "Type parameter T is used only once in the function signature.",
+				Line:      1,
+				Column:    54,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: "replaceUsagesWithConstraint",
+					Output:    `declare const flag: boolean; class Box {} const f = (x?: unknown) => flag ? { ...x } : new Box;`,
+				}},
+			}},
+		},
+		{
+			Code: `declare const flag: boolean; function f<T>(x?: T) { if (flag) return { ...x }; return {}; }`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "sole",
+				Message:   "Type parameter T is used only once in the function signature.",
+				Line:      1,
+				Column:    41,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: "replaceUsagesWithConstraint",
+					Output:    `declare const flag: boolean; function f(x?: unknown) { if (flag) return { ...x }; return {}; }`,
+				}},
+			}},
+		},
+		{
+			Code: `declare const flag: boolean; function f<T extends object>(x?: T) { if (flag) return { ...x }; return ({} as object); }`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "sole",
+				Message:   "Type parameter T is used only once in the function signature.",
+				Line:      1,
+				Column:    41,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: "replaceUsagesWithConstraint",
+					Output:    `declare const flag: boolean; function f(x?: object) { if (flag) return { ...x }; return ({} as object); }`,
+				}},
+			}},
+		},
+		{
+			Code: `declare const flag: boolean; function f<T extends { a: number }>(x?: T) { if (flag) return { ...x }; return { a: 1 }; }`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "sole",
+				Message:   "Type parameter T is used only once in the function signature.",
+				Line:      1,
+				Column:    41,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: "replaceUsagesWithConstraint",
+					Output:    `declare const flag: boolean; function f(x?: { a: number }) { if (flag) return { ...x }; return { a: 1 }; }`,
+				}},
+			}},
+		},
+		{
+			Code: `declare const flag: boolean; class Box {} function f<T>(x?: T) { if (flag) return { nested: { ...x } }; return new Box; }`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "sole",
+				Message:   "Type parameter T is used only once in the function signature.",
+				Line:      1,
+				Column:    54,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: "replaceUsagesWithConstraint",
+					Output:    `declare const flag: boolean; class Box {} function f(x?: unknown) { if (flag) return { nested: { ...x } }; return new Box; }`,
+				}},
+			}},
+		},
+		{
+			Code: `declare const flag: boolean; function f<T>(x?: T) { if (flag) return { ...x, a: 1 }; return { a: 1 }; }`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "sole",
+				Message:   "Type parameter T is used only once in the function signature.",
+				Line:      1,
+				Column:    41,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: "replaceUsagesWithConstraint",
+					Output:    `declare const flag: boolean; function f(x?: unknown) { if (flag) return { ...x, a: 1 }; return { a: 1 }; }`,
+				}},
+			}},
+		},
+		{
+			Code: `declare const flag: boolean; class Box {} declare const maybeBox: Box | undefined; function f<T>(x?: T) { if (flag) return { ...x }; return maybeBox; }`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "sole",
+				Message:   "Type parameter T is used only once in the function signature.",
+				Line:      1,
+				Column:    95,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: "replaceUsagesWithConstraint",
+					Output:    `declare const flag: boolean; class Box {} declare const maybeBox: Box | undefined; function f(x?: unknown) { if (flag) return { ...x }; return maybeBox; }`,
+				}},
+			}},
+		},
+	})
+}

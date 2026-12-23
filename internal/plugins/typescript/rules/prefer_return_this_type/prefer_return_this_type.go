@@ -44,7 +44,14 @@ var PreferReturnThisTypeRule = rule.CreateRule(rule.Rule{
 			if returnType == nil || body == nil {
 				return
 			}
-			className := originalClass.Name().Text()
+			nameNode := originalClass.Name()
+			if nameNode == nil {
+				return
+			}
+			className := nameNode.Text()
+			if className == "" {
+				return
+			}
 
 			node := tryGetNameInTypeNode(className, returnType)
 			if node == nil {
@@ -54,12 +61,19 @@ var PreferReturnThisTypeRule = rule.CreateRule(rule.Rule{
 			params := fn.Parameters()
 			if len(params) >= 1 {
 				firstArg := params[0].Name()
-				if ast.IsIdentifier(firstArg) && firstArg.AsIdentifier().Text == "this" {
+				if firstArg != nil && ast.IsIdentifier(firstArg) && firstArg.AsIdentifier().Text == "this" {
 					return
 				}
 			}
 
-			classType := ctx.TypeChecker.GetTypeAtLocation(originalClass.AsNode()).AsInterfaceType()
+			classTypeObj := ctx.TypeChecker.GetTypeAtLocation(originalClass.AsNode())
+			if classTypeObj == nil {
+				return
+			}
+			classType := classTypeObj.AsInterfaceType()
+			if classType == nil {
+				return
+			}
 
 			if ast.IsBlock(body) {
 				hasReturnThis := false

@@ -93,6 +93,25 @@ class Foo {
   f?: string;
 }
     `},
+		{Code: `
+export default class {
+  foo(): number {
+    return 1;
+  }
+}
+    `},
+		{Code: `
+export default class {
+  foo(): this {
+    return this;
+  }
+  bar = (): number => 1;
+  baz = function (): number {
+    return 1;
+  };
+  accessor qux = (): number => 1;
+}
+    `},
 	}, []rule_tester.InvalidTestCase{
 		{
 			Code: `

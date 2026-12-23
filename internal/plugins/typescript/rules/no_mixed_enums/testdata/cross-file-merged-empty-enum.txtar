@@ -1,0 +1,23 @@
+-- tsconfig.json --
+{
+  "compilerOptions": {
+    "strict": true,
+    "target": "esnext",
+    "module": "commonjs",
+    "lib": ["es2015", "es2017", "esnext"]
+  },
+  "include": ["lib.ts", "main.ts"]
+}
+-- lib.ts --
+export enum E {}
+export enum E {
+  A = 'a',
+}
+-- main.ts --
+import { E } from './lib';
+
+declare module './lib' {
+  enum E {
+    B = 1,
+  }
+}

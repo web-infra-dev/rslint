@@ -50,27 +50,35 @@ var NoMixedEnumsRule = rule.CreateRule(rule.Rule{
 				return allowedTypeUnknown
 			}
 		}
-		getDesiredTypeForDefinition := func(node *ast.Node) allowedType {
-			symbol := ctx.TypeChecker.GetSymbolAtLocation(node.Name())
+		getDesiredTypeForDefinition := func(node *ast.Node, firstMember *ast.Node) allowedType {
+			if name := node.Name(); name != nil {
+				if symbol := ctx.TypeChecker.GetSymbolAtLocation(name); symbol != nil {
+					for _, declaration := range symbol.Declarations() {
+						if !ast.IsEnumDeclaration(declaration) {
+							continue
+						}
+						if members := declaration.Members(); len(members) > 0 {
+							return getMemberType(members[0])
+						}
+					}
+				}
+			}
 
-			declaration := symbol.Declarations()[0]
-
-			return getMemberType(declaration.Members()[0])
+			return getMemberType(firstMember)
 		}
 		return rule.RuleListeners{
 			ast.KindEnumDeclaration: func(node *ast.Node) {
-				enum := node.AsEnumDeclaration()
-
-				if len(enum.Members.Nodes) == 0 {
+				members := node.Members()
+				if len(members) == 0 {
 					return
 				}
 
-				desiredType := getDesiredTypeForDefinition(node)
+				desiredType := getDesiredTypeForDefinition(node, members[0])
 				if desiredType == allowedTypeUnknown {
 					return
 				}
 
-				for _, member := range enum.Members.Nodes {
+				for _, member := range members {
 					currentType := getMemberType(member)
 					if currentType == allowedTypeUnknown {
 						return
