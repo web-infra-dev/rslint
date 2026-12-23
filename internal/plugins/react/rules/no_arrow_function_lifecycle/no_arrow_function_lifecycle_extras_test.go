@@ -170,6 +170,140 @@ func TestNoArrowFunctionLifecycleRuleExtras(t *testing.T) {
 			Output: []string{"class Hello extends React.Component { render() {} }"},
 			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "lifecycle", Message: "render" + upstreamLifecycleMessage}},
 		},
+		// ---- P0-29 regressions: single-line & multi-line comments around expression bodies ----
+		{
+			Code:   "class Hello extends React.Component {\n  render = () =>\n    // comment\n    <div />;\n}",
+			Tsx:    true,
+			Output: []string{"class Hello extends React.Component {\n  render() { // comment\nreturn <div />; }\n}"},
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "lifecycle", Message: "render" + upstreamLifecycleMessage}},
+		},
+		{
+			Code:   "class Hello extends React.Component {\n  render = () => <div /> // comment\n  ;\n}",
+			Tsx:    true,
+			Output: []string{"class Hello extends React.Component {\n  render() { return <div />; // comment\n}\n}"},
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "lifecycle", Message: "render" + upstreamLifecycleMessage}},
+		},
+		{
+			// Field without a trailing semicolon and a trailing `//` comment
+			// leaves the comment outside `}` so directives like
+			// `// @ts-expect-error` stay attached to the following line.
+			Code:   "class Card extends React.Component {\n  render = () => (null) // @ts-expect-error\n  label: string = 42\n}",
+			Tsx:    true,
+			Output: []string{"class Card extends React.Component {\n  render() { return null; } // @ts-expect-error\n  label: string = 42\n}"},
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "lifecycle", Message: "render" + upstreamLifecycleMessage}},
+		},
+		{
+			Code:   "class Hello extends React.Component {\n  render = () => <div /> // comment\n}",
+			Tsx:    true,
+			Output: []string{"class Hello extends React.Component {\n  render() { return <div />; } // comment\n}"},
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "lifecycle", Message: "render" + upstreamLifecycleMessage}},
+		},
+		{
+			// Both leading and trailing single-line comments, including multiple lines.
+			Code:   "class Hello extends React.Component {\n  render = () =>\n    // line 1\n    // line 2\n    <div /> // trailing\n  ;\n}",
+			Tsx:    true,
+			Output: []string{"class Hello extends React.Component {\n  render() { // line 1\n// line 2\nreturn <div />; // trailing\n}\n}"},
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "lifecycle", Message: "render" + upstreamLifecycleMessage}},
+		},
+		{
+			// Multi-line block comment before expression body must not trigger ASI after `return`.
+			Code:   "class Hello extends React.Component {\n  render = () =>\n    /* multi\n       line */\n    <div />;\n}",
+			Tsx:    true,
+			Output: []string{"class Hello extends React.Component {\n  render() { /* multi\n       line */ return <div />; }\n}"},
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "lifecycle", Message: "render" + upstreamLifecycleMessage}},
+		},
+		{
+			// Multi-line block comment after expression body.
+			Code:   "class Hello extends React.Component {\n  render = () => <div /> /* multi\n    line */;\n}",
+			Tsx:    true,
+			Output: []string{"class Hello extends React.Component {\n  render() { return <div />; /* multi\n    line */ }\n}"},
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "lifecycle", Message: "render" + upstreamLifecycleMessage}},
+		},
+		{
+			// Parenthesized expression body with single-line comments inside parens.
+			Code:   "class Hello extends React.Component {\n  render = () => (\n    // before\n    <div />\n    // after\n  );\n}",
+			Tsx:    true,
+			Output: []string{"class Hello extends React.Component {\n  render() { // before\nreturn <div />; // after\n}\n}"},
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "lifecycle", Message: "render" + upstreamLifecycleMessage}},
+		},
+		{
+			// CRLF, CR, U+2028, and U+2029 line terminators are preserved.
+			Code:   "class Hello extends React.Component {\r\n  render = () =>\r\n    // before\r\n    <div /> // after\r\n  ;\r\n}",
+			Tsx:    true,
+			Output: []string{"class Hello extends React.Component {\r\n  render() { // before\r\nreturn <div />; // after\r\n}\r\n}"},
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "lifecycle", Message: "render" + upstreamLifecycleMessage}},
+		},
+		{
+			Code:   "class Hello extends React.Component {\r  render = () =>\r    // before\r    <div /> // after\r  ;\r}",
+			Tsx:    true,
+			Output: []string{"class Hello extends React.Component {\r  render() { // before\rreturn <div />; // after\r}\r}"},
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "lifecycle", Message: "render" + upstreamLifecycleMessage}},
+		},
+		{
+			Code:   "class Hello extends React.Component {\u2028  render = () =>\u2028    // before\u2028    <div /> // after\u2028  ;\u2028}",
+			Tsx:    true,
+			Output: []string{"class Hello extends React.Component {\u2028  render() { // before\u2028return <div />; // after\u2028}\u2028}"},
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "lifecycle", Message: "render" + upstreamLifecycleMessage}},
+		},
+		{
+			Code:   "class Hello extends React.Component {\u2029  render = () =>\u2029    // before\u2029    <div /> // after\u2029  ;\u2029}",
+			Tsx:    true,
+			Output: []string{"class Hello extends React.Component {\u2029  render() { // before\u2029return <div />; // after\u2029}\u2029}"},
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "lifecycle", Message: "render" + upstreamLifecycleMessage}},
+		},
+		{
+			// Object-literal expression body with trailing block comment must not eat following `}`.
+			Code:   "class Hello extends React.Component { getInitialState = () => ({}) /* comment */}",
+			Tsx:    true,
+			Output: []string{"class Hello extends React.Component { getInitialState() { return {}/* comment */; }}"},
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "lifecycle", Message: "getInitialState" + upstreamLifecycleMessage}},
+		},
+		{
+			// createReactClass property assignment with single-line comments.
+			Code:   "var Hello = createReactClass({\n  render: () =>\n    // before\n    <div /> // after\n  ,\n  other: 1,\n});",
+			Tsx:    true,
+			Output: []string{"var Hello = createReactClass({\n  render: function() { // before\nreturn <div />; } // after\n  ,\n  other: 1,\n});"},
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "lifecycle", Message: "render" + upstreamLifecycleMessage}},
+		},
+		{
+			// Leading comment on a subsequent class member stays outside the fixed method.
+			Code:   "class Hello extends React.Component {\n  render = () => <div />\n  // next method\n  componentDidMount() {}\n}",
+			Tsx:    true,
+			Output: []string{"class Hello extends React.Component {\n  render() { return <div />; }\n  // next method\n  componentDidMount() {}\n}"},
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "lifecycle", Message: "render" + upstreamLifecycleMessage}},
+		},
+		// ---- Parenthesized block-body arrow functions ----
+		{
+			Code:   "class Hello extends React.Component { render = (() => { return <div />; }); }",
+			Tsx:    true,
+			Output: []string{"class Hello extends React.Component { render() { return <div />; } }"},
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "lifecycle", Message: "render" + upstreamLifecycleMessage}},
+		},
+		{
+			Code:   "class Hello extends React.Component { render = ((() => { return <div />; })) }",
+			Tsx:    true,
+			Output: []string{"class Hello extends React.Component { render() { return <div />; } }"},
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "lifecycle", Message: "render" + upstreamLifecycleMessage}},
+		},
+		{
+			Code:   "class Hello extends React.Component { render = (() => { return <div />; }) /* keep */; }",
+			Tsx:    true,
+			Output: []string{"class Hello extends React.Component { render() { return <div />; } /* keep */; }"},
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "lifecycle", Message: "render" + upstreamLifecycleMessage}},
+		},
+		{
+			// Comment between `}` and closing `)` suppresses autofix so comment is not deleted.
+			Code:   "class Hello extends React.Component { render = (() => { return <div />; } /* keep */); }",
+			Tsx:    true,
+			Output: []string{},
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "lifecycle", Message: "render" + upstreamLifecycleMessage}},
+		},
+		{
+			Code:   "var Hello = createReactClass({ render: (() => { return <div />; }) });",
+			Tsx:    true,
+			Output: []string{"var Hello = createReactClass({ render: function() { return <div />; } });"},
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "lifecycle", Message: "render" + upstreamLifecycleMessage}},
+		},
 	}
 
 	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &NoArrowFunctionLifecycleRule, valid, invalid)

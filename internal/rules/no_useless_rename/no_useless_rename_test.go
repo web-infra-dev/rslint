@@ -1086,15 +1086,160 @@ const {foo: foo} = value;
 					{MessageId: "unnecessarilyRenamed", Message: "Import foo unnecessarily renamed.", Line: 1, Column: 14},
 				},
 			},
-			// TS: inline `type` modifier on an individual import specifier.
-			// Matches ESLint's behavior: the fix replaces the entire
-			// ImportSpecifier range with the local name, so the `type`
-			// modifier is dropped from the output.
+			// TS: inline `type` modifier on individual import/export specifiers
+			// must be preserved in autofix (matching ESLint PR #21527).
 			{
 				Code:   `import {type foo as foo} from 'foo';`,
-				Output: []string{`import {foo} from 'foo';`},
+				Output: []string{`import {type foo} from 'foo';`},
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "unnecessarilyRenamed", Message: "Import foo unnecessarily renamed.", Line: 1, Column: 9},
+					{MessageId: "unnecessarilyRenamed", Message: "Import foo unnecessarily renamed.", Line: 1, Column: 9, EndLine: 1, EndColumn: 24},
+				},
+			},
+			{
+				Code:   `import { type foo as foo, type bar as baz } from 'foo';`,
+				Output: []string{`import { type foo, type bar as baz } from 'foo';`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessarilyRenamed", Message: "Import foo unnecessarily renamed.", Line: 1, Column: 10},
+				},
+			},
+			{
+				Code:   `import { type "foo" as foo } from 'foo';`,
+				Output: []string{`import { type foo } from 'foo';`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessarilyRenamed", Message: "Import foo unnecessarily renamed.", Line: 1, Column: 10},
+				},
+			},
+			{
+				// Without whitespace between `type` and string literal, keeping
+				// the identifier must insert a space so `type` and `foo` do not
+				// merge into a single identifier.
+				Code:   `import { type"foo" as foo } from 'foo';`,
+				Output: []string{`import { type foo } from 'foo';`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessarilyRenamed", Message: "Import foo unnecessarily renamed.", Line: 1, Column: 10},
+				},
+			},
+			{
+				Code:   `import { type'foo' as \u0066oo } from 'foo';`,
+				Output: []string{`import { type \u0066oo } from 'foo';`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessarilyRenamed", Message: "Import foo unnecessarily renamed.", Line: 1, Column: 10},
+				},
+			},
+			{
+				// Comments between `type` and PropertyName sit before the fix
+				// range and are preserved cleanly.
+				Code:   `import { type /* comment */ foo as foo } from 'foo';`,
+				Output: []string{`import { type /* comment */ foo } from 'foo';`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessarilyRenamed", Message: "Import foo unnecessarily renamed.", Line: 1, Column: 10},
+				},
+			},
+			{
+				Code:   "import {\n  type // comment\n  foo as foo\n} from 'foo';",
+				Output: []string{"import {\n  type // comment\n  foo\n} from 'foo';"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessarilyRenamed", Message: "Import foo unnecessarily renamed.", Line: 2, Column: 3},
+				},
+			},
+			{
+				Code:   `import { type/* comment */"foo" as foo } from 'foo';`,
+				Output: []string{`import { type/* comment */foo } from 'foo';`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessarilyRenamed", Message: "Import foo unnecessarily renamed.", Line: 1, Column: 10},
+				},
+			},
+			{
+				// Comments between PropertyName and `as`/local would be lost,
+				// so the fix is suppressed while the diagnostic still reports.
+				Code: `import { type foo /* comment */ as foo } from 'foo';`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessarilyRenamed", Message: "Import foo unnecessarily renamed.", Line: 1, Column: 10},
+				},
+			},
+			{
+				Code:   `import { type as as as } from 'foo';`,
+				Output: []string{`import { type as } from 'foo';`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessarilyRenamed", Message: "Import as unnecessarily renamed.", Line: 1, Column: 10},
+				},
+			},
+			{
+				Code:   `import { type type as type } from 'foo';`,
+				Output: []string{`import { type type } from 'foo';`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessarilyRenamed", Message: "Import type unnecessarily renamed.", Line: 1, Column: 10},
+				},
+			},
+			{
+				Code:   `type Foo = string; export { type Foo as Foo };`,
+				Output: []string{`type Foo = string; export { type Foo };`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessarilyRenamed", Message: "Export Foo unnecessarily renamed.", Line: 1, Column: 29, EndLine: 1, EndColumn: 44},
+				},
+			},
+			{
+				Code:   `export { type foo as foo } from 'foo';`,
+				Output: []string{`export { type foo } from 'foo';`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessarilyRenamed", Message: "Export foo unnecessarily renamed.", Line: 1, Column: 10},
+				},
+			},
+			{
+				Code:   `type foo = string; export { type foo as "foo" };`,
+				Output: []string{`type foo = string; export { type foo };`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessarilyRenamed", Message: "Export foo unnecessarily renamed.", Line: 1, Column: 29},
+				},
+			},
+			{
+				Code:   `export { type "foo" as foo } from 'foo';`,
+				Output: []string{`export { type "foo" } from 'foo';`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessarilyRenamed", Message: "Export foo unnecessarily renamed.", Line: 1, Column: 10},
+				},
+			},
+			{
+				Code:   `export { type "foo" as "foo" } from 'foo';`,
+				Output: []string{`export { type "foo" } from 'foo';`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessarilyRenamed", Message: "Export foo unnecessarily renamed.", Line: 1, Column: 10},
+				},
+			},
+			{
+				Code:   `export { type /* comment */ foo as foo } from 'foo';`,
+				Output: []string{`export { type /* comment */ foo } from 'foo';`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessarilyRenamed", Message: "Export foo unnecessarily renamed.", Line: 1, Column: 10},
+				},
+			},
+			{
+				Code: `export { type foo as /* comment */ foo } from 'foo';`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessarilyRenamed", Message: "Export foo unnecessarily renamed.", Line: 1, Column: 10},
+				},
+			},
+			{
+				Code:   `export { type as as as } from 'foo';`,
+				Output: []string{`export { type as } from 'foo';`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessarilyRenamed", Message: "Export as unnecessarily renamed.", Line: 1, Column: 10},
+				},
+			},
+			{
+				// Comment-like text inside string-literal export names must not
+				// be mistaken for real comments.
+				Code:   `export { '/*' as '/*' } from 'foo';`,
+				Output: []string{`export { '/*' } from 'foo';`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessarilyRenamed", Message: "Export /* unnecessarily renamed.", Line: 1, Column: 10},
+				},
+			},
+			{
+				Code:   `export { type '/*' as '/*' } from 'foo';`,
+				Output: []string{`export { type '/*' } from 'foo';`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessarilyRenamed", Message: "Export /* unnecessarily renamed.", Line: 1, Column: 10},
 				},
 			},
 			// TS: type-only export with useless rename.

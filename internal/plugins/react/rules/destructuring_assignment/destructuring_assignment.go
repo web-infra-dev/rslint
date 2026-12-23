@@ -4,10 +4,13 @@ import (
 	_ "embed"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/binder"
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/web-infra-dev/rslint/internal/plugins/react/reactutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/scope"
 	scopeAnalysis "github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
 )
 
@@ -257,123 +260,543 @@ func findEnclosingTypeQuery(node *ast.Node) bool {
 	return false
 }
 
-// countPropsRefsExcludingDecl approximates upstream's
-// `getScope(context, node).set.get('props').references.length` for the
-// `destructureInSignature: 'always'` gate.
+func isTypeOnlyDecl(decl *ast.Node) bool {
+	if decl == nil {
+		return true
+	}
+	switch decl.Kind {
+	case ast.KindTypeParameter,
+		ast.KindInterfaceDeclaration,
+		ast.KindTypeAliasDeclaration,
+		ast.KindJSTypeAliasDeclaration:
+		return true
+	}
+	return false
+}
+
+// isSoleValueDeclaration reports whether `target` is the only value-space
+// declaration on `sym` (ignoring merged type-only declarations such as a
+// same-named `<props>` type parameter or local `type props = ...` alias).
+func isSoleValueDeclaration(sym *ast.Symbol, target *ast.Node) bool {
+	if sym == nil {
+		return false
+	}
+	foundTarget := false
+	for _, decl := range sym.Declarations() {
+		if isTypeOnlyDecl(decl) {
+			continue
+		}
+		if decl != target {
+			return false
+		}
+		foundTarget = true
+	}
+	return foundTarget
+}
+
+// isOnlyPropsRef reports whether `init` (the unwrapped `props` identifier in
+// `const { ... } = props`) is the sole value-meaning reference to the SFC's
+// `props` parameter across the entire function scope — including sibling
+// parameter defaults, destructuring defaults, type queries (`typeof props.x`),
+// return types, and the function body — and that `props` is not redeclared as
+// a value in the body (e.g. `var props = other` or a variable-scope
+// `function props() {}`). Pure type-space merges and references (such as
+// `function Card<props>(props: props)`) do not count against the parameter.
 //
-// One up-front decision selects the counting strategy:
-//
-//   - **Symbol path** (RefStore or TypeChecker + parameter Symbol resolved):
-//     count Identifiers whose Symbol matches the SFC parameter. Inner
-//     `let props = …` shadows have a different Symbol and are excluded —
-//     scope-aware, matching ESLint's scopeManager exactly. Prefer RefStore's
-//     binder-only local resolution to avoid repeated checker queries.
-//
-//   - **Name path** (anything required for the Symbol path missing):
-//     count every `props` Identifier that isn't an obvious binding /
-//     property name. Over-counts on shadows → conservative no-report.
-//
-// The decision happens once below; the walker calls `shouldCount` directly
-// without re-selecting a resolver on each Identifier.
-func countPropsRefsExcludingDecl(
+// Prefer RefStore.References(paramSymbol), which resolves every reference in
+// the file against the binder symbol without walking the AST and accurately
+// excludes inner `let props = …` shadows (and rejects when `init` itself
+// resolves to an inner shadow instead of `param`). Fall back to walking the
+// function's type parameters, parameters, return type, and body when RefStore
+// or the binder symbol is unavailable.
+func isOnlyPropsRef(
+	ctx rule.RuleContext,
 	fn *ast.Node,
-	exclude *ast.Node,
-	refs *rule.RefStore,
-	tc *checker.Checker,
+	param *ast.Node,
 	paramName *ast.Node,
-) int {
-	body := reactutil.FunctionBody(fn)
-	if body == nil {
-		return 0
+	init *ast.Node,
+) bool {
+	refs := ctx.Refs
+	tc := ctx.TypeChecker
+
+	if refs != nil && param != nil {
+		if paramSymbol := param.Symbol(); paramSymbol != nil {
+			if !isSoleValueDeclaration(paramSymbol, param) {
+				return false
+			}
+			if body := reactutil.FunctionBody(fn); body != nil &&
+				hasBodyFunctionDeclNamed(ctx, body, map[string]struct{}{"props": {}}) {
+				return false
+			}
+			var valueRef *ast.Node
+			for _, ref := range refs.References(paramSymbol) {
+				if scope.TypeScriptReferenceMeaning(ref)&ast.SemanticMeaningValue == 0 {
+					continue
+				}
+				if valueRef != nil {
+					return false
+				}
+				valueRef = ref
+			}
+			return valueRef == init
+		}
 	}
 
 	var shouldCount func(n *ast.Node) bool
-	if refs != nil && paramName != nil && paramName.Parent != nil {
-		if paramSymbol := paramName.Parent.Symbol(); paramSymbol != nil {
-			shouldCount = func(n *ast.Node) bool {
-				return refs.Resolve(n) == paramSymbol
+	if tc != nil && paramName != nil && paramName.Kind == ast.KindIdentifier {
+		if paramSymbol := tc.GetSymbolAtLocation(paramName); paramSymbol != nil {
+			if !isSoleValueDeclaration(paramSymbol, param) {
+				return false
 			}
-		}
-	}
-	if shouldCount == nil && tc != nil && paramName != nil && paramName.Kind == ast.KindIdentifier {
-		paramSymbol := tc.GetSymbolAtLocation(paramName)
-		if paramSymbol != nil {
-			// Symbol path — `tc` is guaranteed non-nil because paramSymbol was
-			// only assigned when `tc != nil`.
+			if body := reactutil.FunctionBody(fn); body != nil &&
+				hasBodyFunctionDeclNamed(ctx, body, map[string]struct{}{"props": {}}) {
+				return false
+			}
+			if tc.GetSymbolAtLocation(init) != paramSymbol {
+				return false
+			}
 			shouldCount = func(n *ast.Node) bool {
+				if scope.TypeScriptReferenceMeaning(n)&ast.SemanticMeaningValue == 0 {
+					return false
+				}
 				sym := tc.GetSymbolAtLocation(n)
 				return sym != nil && sym == paramSymbol
 			}
 		}
 	}
 	if shouldCount == nil {
-		shouldCount = isPropsReference
+		shouldCount = func(n *ast.Node) bool {
+			return scope.IsReferenceIdentifier(n) &&
+				scope.TypeScriptReferenceMeaning(n)&ast.SemanticMeaningValue != 0
+		}
 	}
 
-	count := 0
+	foundOther := false
 	var walk func(n *ast.Node) bool
 	walk = func(n *ast.Node) bool {
-		if n == nil || n == exclude {
+		if foundOther || n == nil || n == init || n == paramName {
 			return false
 		}
 		if n.Kind == ast.KindIdentifier && n.AsIdentifier().Text == "props" && shouldCount(n) {
-			count++
+			foundOther = true
+			return true
 		}
 		n.ForEachChild(walk)
-		return false
+		return foundOther
 	}
-	body.ForEachChild(walk)
-	return count
+
+	if typeParams := fn.TypeParameterList(); typeParams != nil {
+		for _, tp := range typeParams.Nodes {
+			walk(tp)
+			if foundOther {
+				return false
+			}
+		}
+	}
+	for _, p := range reactutil.FunctionParameters(fn) {
+		walk(p)
+		if foundOther {
+			return false
+		}
+	}
+	if retType := fn.Type(); retType != nil {
+		walk(retType)
+		if foundOther {
+			return false
+		}
+	}
+	if body := reactutil.FunctionBody(fn); body != nil {
+		body.ForEachChild(walk)
+	}
+	return !foundOther
 }
 
-// isPropsReference is the no-checker fallback predicate for
-// `countPropsRefsExcludingDecl`. Returns true when the Identifier `n` is
-// *probably* a value reference (not a binding name, member key, label, etc.).
-// Without a TypeChecker we can't tell whether the reference resolves to the
-// outer SFC's `props` or an inner shadow — we conservatively count every
-// suspect occurrence so the rule errs on "don't autofix" in ambiguous cases.
-func isPropsReference(n *ast.Node) bool {
-	parent := n.Parent
-	if parent == nil {
-		return true
+func commentsForContext(ctx rule.RuleContext) []*ast.CommentRange {
+	if ctx.Comments != nil {
+		return ctx.Comments.All()
 	}
-	switch parent.Kind {
-	case ast.KindParameter:
-		if parent.AsParameterDeclaration().Name() == n {
-			return false
+	return utils.CollectSourceFileComments(ctx.SourceFile)
+}
+
+// canSafelyHoistBindingPattern reports whether moving `pattern` from the
+// function body into the first parameter position preserves both syntax and
+// runtime/scope semantics:
+//   - No duplicate parameter names exist across `pattern` and all sibling
+//     parameters (a binding pattern makes the parameter list non-simple,
+//     forbidding duplicate parameter names even in sloppy mode).
+//   - For `var` destructuring, no bound name is redeclared elsewhere in the
+//     function (e.g. `var a` or `function a() {}`), and no default expression
+//     self- or forward-references a binding in `pattern` (which would change
+//     from `undefined` to a TDZ ReferenceError in parameter scope).
+//   - No value reference in the signature (first param initializer/type,
+//     sibling params, return type, type parameters) shares a name bound by
+//     `pattern` (hoisting would capture an outer reference or introduce TDZ /
+//     TS7022).
+//   - No default initializer, computed property key, or method/accessor
+//     decorator inside `pattern` uses `await` / `yield` directly.
+//   - No reference identifier inside `pattern` resolves to a declaration inside
+//     `body` outside `pattern` itself (parameter scope cannot see body locals).
+//     Fails closed when `refs` is nil and `pattern` contains any reference.
+func canSafelyHoistBindingPattern(
+	ctx rule.RuleContext,
+	sfcComp *ast.Node,
+	pd *ast.ParameterDeclaration,
+	otherParams []*ast.Node,
+	pattern *ast.Node,
+	body *ast.Node,
+	isVar bool,
+) bool {
+	refs := ctx.Refs
+	seen := make(map[string]struct{})
+	patternNames := make(map[string]struct{})
+	hasConflict := false
+	utils.CollectBindingNames(pattern, func(bindingNode *ast.Node, name string) {
+		if _, exists := seen[name]; exists {
+			hasConflict = true
 		}
-	case ast.KindBindingElement:
-		if parent.AsBindingElement().Name() == n {
-			return false
+		seen[name] = struct{}{}
+		patternNames[name] = struct{}{}
+		if isVar && bindingNode != nil && bindingNode.Parent != nil {
+			if sym := bindingNode.Parent.Symbol(); sym != nil && !isSoleValueDeclaration(sym, bindingNode.Parent) {
+				hasConflict = true
+			}
 		}
-	case ast.KindVariableDeclaration:
-		if parent.AsVariableDeclaration().Name() == n {
-			return false
+	})
+	for _, p := range otherParams {
+		if p != nil && p.Kind == ast.KindParameter {
+			utils.CollectBindingNames(p.AsParameterDeclaration().Name(), func(_ *ast.Node, name string) {
+				if _, exists := seen[name]; exists {
+					hasConflict = true
+				}
+				seen[name] = struct{}{}
+			})
 		}
-	case ast.KindPropertyAccessExpression:
-		if parent.AsPropertyAccessExpression().Name() == n {
-			return false
-		}
-	case ast.KindQualifiedName:
-		if parent.AsQualifiedName().Right == n {
-			return false
-		}
-	case ast.KindPropertyAssignment:
-		if parent.Name() == n {
-			return false
-		}
-	case ast.KindMethodDeclaration, ast.KindGetAccessor, ast.KindSetAccessor, ast.KindPropertyDeclaration:
-		if parent.Name() == n {
-			return false
-		}
-	case ast.KindFunctionDeclaration, ast.KindFunctionExpression, ast.KindClassDeclaration, ast.KindClassExpression:
-		if parent.Name() == n {
-			return false
-		}
-	case ast.KindLabeledStatement, ast.KindBreakStatement, ast.KindContinueStatement:
+	}
+	if hasConflict {
 		return false
 	}
-	return true
+	// TypeScript's binder creates a separate symbol when a `function`
+	// declaration conflicts with a `var` binding, so `sym.Declarations()`
+	// alone misses `var { a } = props; function a() {}`.
+	if isVar && len(patternNames) > 0 && hasBodyFunctionDeclNamed(ctx, body, patternNames) {
+		return false
+	}
+
+	if len(patternNames) > 0 && signatureReferencesAnyName(sfcComp, pd, otherParams, patternNames, refs) {
+		return false
+	}
+
+	unsafe := false
+	var walk func(n *ast.Node) bool
+	walk = func(n *ast.Node) bool {
+		if unsafe || n == nil {
+			return false
+		}
+		// Nested functions create their own await/yield boundary, except
+		// computed property keys and method/accessor decorators which evaluate
+		// in the enclosing parameter scope.
+		if ast.IsFunctionLike(n) {
+			computedKey := n.Name()
+			n.ForEachChild(func(child *ast.Node) bool {
+				if unsafe {
+					return true
+				}
+				if child.Kind == ast.KindDecorator ||
+					(child == computedKey && child.Kind == ast.KindComputedPropertyName) {
+					walk(child)
+					return unsafe
+				}
+				checkBodyRefsInNode(child, body, pattern, refs, isVar, &unsafe)
+				return unsafe
+			})
+			return unsafe
+		}
+		if n.Kind == ast.KindAwaitExpression || n.Kind == ast.KindYieldExpression {
+			unsafe = true
+			return true
+		}
+		if scope.IsReferenceIdentifier(n) {
+			if refs == nil || resolvesToUnsafeBodyLocal(n, body, pattern, refs, isVar) {
+				unsafe = true
+				return true
+			}
+		}
+		n.ForEachChild(walk)
+		return unsafe
+	}
+	pattern.ForEachChild(walk)
+	return !unsafe
+}
+
+// isLocallyBoundInside reports whether `id` resolves strictly to value
+// declarations nested inside `subRoot` (e.g. a callback parameter or local
+// inside `format = (title: string) => title.trim()`). Such references are
+// already shadowed inside `subRoot` and cannot be captured by hoisting a
+// binding into the enclosing component's parameter list. Fails closed when
+// `refs` is nil or `id` does not resolve strictly inside `subRoot`.
+func isLocallyBoundInside(id, subRoot *ast.Node, refs *rule.RefStore) bool {
+	if refs == nil || subRoot == nil {
+		return false
+	}
+	sym := refs.ResolveInFile(id)
+	if sym == nil {
+		return false
+	}
+	foundValueDecl := false
+	for _, decl := range sym.Declarations() {
+		if isTypeOnlyDecl(decl) {
+			continue
+		}
+		if decl == subRoot || decl.Pos() < subRoot.Pos() || decl.End() > subRoot.End() {
+			return false
+		}
+		foundValueDecl = true
+	}
+	return foundValueDecl
+}
+
+func signatureReferencesAnyName(
+	sfcComp *ast.Node,
+	pd *ast.ParameterDeclaration,
+	otherParams []*ast.Node,
+	names map[string]struct{},
+	refs *rule.RefStore,
+) bool {
+	captured := false
+	walkSubRoot := func(subRoot *ast.Node) {
+		if captured || subRoot == nil {
+			return
+		}
+		var walk func(n *ast.Node) bool
+		walk = func(n *ast.Node) bool {
+			if captured || n == nil {
+				return false
+			}
+			if scope.IsReferenceIdentifier(n) &&
+				scope.TypeScriptReferenceMeaning(n)&ast.SemanticMeaningValue != 0 {
+				if _, ok := names[n.AsIdentifier().Text]; ok && !isLocallyBoundInside(n, subRoot, refs) {
+					captured = true
+					return true
+				}
+			}
+			n.ForEachChild(walk)
+			return captured
+		}
+		walk(subRoot)
+	}
+
+	walkSubRoot(pd.Initializer)
+	walkSubRoot(pd.Type)
+	for _, p := range otherParams {
+		walkSubRoot(p)
+	}
+	walkSubRoot(sfcComp.Type())
+	if typeParams := sfcComp.TypeParameterList(); typeParams != nil {
+		for _, tp := range typeParams.Nodes {
+			walkSubRoot(tp)
+		}
+	}
+	return captured
+}
+
+func checkBodyRefsInNode(node, body, pattern *ast.Node, refs *rule.RefStore, isVar bool, unsafe *bool) {
+	var walk func(n *ast.Node) bool
+	walk = func(n *ast.Node) bool {
+		if *unsafe || n == nil {
+			return false
+		}
+		if scope.IsReferenceIdentifier(n) {
+			if refs == nil || resolvesToUnsafeBodyLocal(n, body, pattern, refs, isVar) {
+				*unsafe = true
+				return true
+			}
+		}
+		n.ForEachChild(walk)
+		return *unsafe
+	}
+	walk(node)
+}
+
+// hasBodyFunctionDeclNamed reports whether `body` declares a function named in
+// `names` that can bind in the enclosing function's variable scope. In strict
+// mode (ESM modules, class bodies, `"use strict"`), only direct top-level
+// `FunctionDeclaration` statements in `body.Statements()` bind in variable
+// scope; nested blocks are only descended in sloppy mode for Annex B block
+// functions.
+func hasBodyFunctionDeclNamed(ctx rule.RuleContext, body *ast.Node, names map[string]struct{}) bool {
+	if body == nil {
+		return false
+	}
+	if ctx.SourceFile != nil &&
+		utils.IsInStrictModeWithSourceType(body, ctx.SourceFile, ctx.LanguageOptions.EffectiveSourceType()) {
+		for _, stmt := range body.Statements() {
+			if stmt != nil && stmt.Kind == ast.KindFunctionDeclaration {
+				if name := stmt.Name(); name != nil && name.Kind == ast.KindIdentifier {
+					if _, ok := names[name.AsIdentifier().Text]; ok {
+						return true
+					}
+				}
+			}
+		}
+		return false
+	}
+
+	found := false
+	var walk func(n *ast.Node) bool
+	walk = func(n *ast.Node) bool {
+		if found || n == nil {
+			return false
+		}
+		if n.Kind == ast.KindFunctionDeclaration {
+			if name := n.Name(); name != nil && name.Kind == ast.KindIdentifier {
+				if _, ok := names[name.AsIdentifier().Text]; ok {
+					found = true
+					return true
+				}
+			}
+			return false
+		}
+		if ast.IsFunctionLike(n) || ast.IsClassLike(n) {
+			return false
+		}
+		n.ForEachChild(walk)
+		return found
+	}
+	body.ForEachChild(walk)
+	return found
+}
+
+func resolvesToUnsafeBodyLocal(id, body, pattern *ast.Node, refs *rule.RefStore, isVar bool) bool {
+	sym := refs.ResolveInFile(id)
+	if sym == nil {
+		return false
+	}
+	for _, decl := range sym.Declarations() {
+		if decl == nil {
+			continue
+		}
+		if decl.Pos() >= body.Pos() && decl.End() <= body.End() {
+			if decl.Pos() < pattern.Pos() || decl.End() > pattern.End() {
+				return true
+			}
+			// For `var` destructuring, self-references (`var { a = a }`) and
+			// forward-references (`var { a = b, b = 1 }`) evaluate to
+			// `undefined` in the body but throw TDZ ReferenceError once hoisted
+			// into a parameter list. Backward-references (`var { a, b = a }`)
+			// have `decl.End() < id.Pos()` and remain valid.
+			if isVar && decl.End() >= id.Pos() {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func buildDestructureInSignatureFixes(
+	ctx rule.RuleContext,
+	sfcComp *ast.Node,
+	params []*ast.Node,
+	pd *ast.ParameterDeclaration,
+	paramName *ast.Node,
+	varDecl *ast.Node,
+	vd *ast.VariableDeclaration,
+	pattern *ast.Node,
+) []rule.RuleFix {
+	// Optional parameters (`props?: T` / `props?`) cannot use a binding
+	// pattern without removing `?`, which changes the function's TypeScript
+	// call arity (TS2554 / TS2322).
+	if pd.QuestionToken != nil {
+		return nil
+	}
+	if pd.Modifiers() != nil && len(pd.Modifiers().Nodes) > 0 {
+		return nil
+	}
+	if vd.Type != nil {
+		return nil
+	}
+	if varDecl.Parent == nil || varDecl.Parent.Kind != ast.KindVariableDeclarationList {
+		return nil
+	}
+	list := varDecl.Parent
+	if ast.IsVarUsing(list) || ast.IsVarAwaitUsing(list) {
+		return nil
+	}
+	if list.Parent == nil || list.Parent.Kind != ast.KindVariableStatement {
+		return nil
+	}
+	stmt := list.Parent
+	if stmt.Modifiers() != nil && len(stmt.Modifiers().Nodes) > 0 {
+		return nil
+	}
+	body := reactutil.FunctionBody(sfcComp)
+	if body == nil || body.Kind != ast.KindBlock || stmt.Parent != body {
+		return nil
+	}
+	// Only hoist when the destructuring statement is the very first statement
+	// in the function body and the very first declarator in its declaration
+	// list. This guarantees evaluation order is preserved (no hoisting past
+	// early returns, guards, side effects, `var` pre-reads, or `"use strict"`
+	// prologues) and eliminates all ASI-merge hazards with preceding statements.
+	bodyStmts := body.Statements()
+	if len(bodyStmts) == 0 || bodyStmts[0] != stmt {
+		return nil
+	}
+	decls := list.AsVariableDeclarationList().Declarations.Nodes
+	if len(decls) == 0 || decls[0] != varDecl {
+		return nil
+	}
+
+	sf := ctx.SourceFile
+	// Removing the sole first statement promotes `bodyStmts[1:]` to the start
+	// of the function body; reject if that promotes a `"use strict"` directive
+	// into a function with a non-simple parameter list (TS1347 / ES2015).
+	if len(decls) == 1 && binder.FindUseStrictPrologue(sf, bodyStmts[1:]) != nil {
+		return nil
+	}
+	isVar := list.Flags&ast.NodeFlagsBlockScoped == 0
+	if !canSafelyHoistBindingPattern(ctx, sfcComp, pd, params[1:], pattern, body, isVar) {
+		return nil
+	}
+
+	comments := commentsForContext(ctx)
+	replaceRange := utils.TrimNodeTextRange(sf, paramName)
+	patternText := utils.TrimmedNodeText(sf, pattern)
+	if utils.IsParenlessArrowFunction(sfcComp) {
+		patternText = "(" + patternText + ")"
+	}
+
+	patternRange := utils.TrimNodeTextRange(sf, pattern)
+
+	var removeFix rule.RuleFix
+	if len(decls) == 1 {
+		removeRange := utils.TrimNodeTextRange(sf, stmt)
+		if utils.HasCommentInSpan(comments, removeRange.Pos(), patternRange.Pos()) ||
+			utils.HasCommentInSpan(comments, patternRange.End(), removeRange.End()) {
+			return nil
+		}
+		removeFix = rule.RuleFixRemoveRange(removeRange)
+	} else {
+		nodeStart := utils.TrimNodeTextRange(sf, varDecl).Pos()
+		nextStart := utils.TrimNodeTextRange(sf, decls[1]).Pos()
+		removeRange := core.NewTextRange(nodeStart, nextStart)
+		if utils.HasCommentInSpan(comments, removeRange.Pos(), patternRange.Pos()) ||
+			utils.HasCommentInSpan(comments, patternRange.End(), removeRange.End()) {
+			return nil
+		}
+		replacement := ""
+		if prevTok, hasPrev := utils.PreviousTokenBefore(sf, list, nodeStart); hasPrev && prevTok.End == nodeStart {
+			if nextTok, hasNext := utils.TokenAtOrAfter(sf, nextStart); hasNext &&
+				!utils.CanTokenTextsBeAdjacent(prevTok.Text, nextTok.Text) {
+				replacement = " "
+			}
+		}
+		removeFix = rule.RuleFixReplaceRange(removeRange, replacement)
+	}
+
+	return []rule.RuleFix{
+		rule.RuleFixReplaceRange(replaceRange, patternText),
+		removeFix,
+	}
 }
 
 type ruleOptions struct {
@@ -755,6 +1178,9 @@ var DestructuringAssignmentRule = rule.Rule{
 						return
 					}
 					pd := param.AsParameterDeclaration()
+					if pd.DotDotDotToken != nil {
+						return
+					}
 					paramName := pd.Name()
 					// SFC's first parameter must be an Identifier literally
 					// named `props` for this gate to apply. Mirrors upstream's
@@ -769,11 +1195,10 @@ var DestructuringAssignmentRule = rule.Rule{
 						paramName.AsIdentifier().Text != "props" {
 						return
 					}
-					// Prefer binder-backed Symbol comparison so inner
-					// `let props = …` shadows are correctly excluded without
-					// repeated checker queries; preserve the checker and
-					// name+parent-shape fallbacks.
-					if countPropsRefsExcludingDecl(sfcComp, vd.Initializer, ctx.Refs, ctx.TypeChecker, paramName) > 0 {
+					// Verify `init` is the sole reference to the `props`
+					// parameter across the entire function scope (parameters,
+					// return type, and body), excluding inner shadows.
+					if !isOnlyPropsRef(ctx, sfcComp, param, paramName, init) {
 						return
 					}
 
@@ -781,24 +1206,7 @@ var DestructuringAssignmentRule = rule.Rule{
 						Id:          "destructureInSignature",
 						Description: "Must destructure props in the function signature.",
 					}, func() []rule.RuleFix {
-						// Replace the parameter binding name span with the
-						// destructure pattern while preserving its annotation.
-						replaceRange := utils.TrimNodeTextRange(ctx.SourceFile, paramName)
-						patternText := utils.TrimmedNodeText(ctx.SourceFile, name)
-
-						// Remove the surrounding VariableStatement so the body
-						// loses the `const {a} = props;` line.
-						removeTarget := node
-						if node.Parent != nil && node.Parent.Kind == ast.KindVariableDeclarationList {
-							list := node.Parent
-							if list.Parent != nil && list.Parent.Kind == ast.KindVariableStatement {
-								removeTarget = list.Parent
-							}
-						}
-						return []rule.RuleFix{
-							rule.RuleFixReplaceRange(replaceRange, patternText),
-							rule.RuleFixRemove(ctx.SourceFile, removeTarget),
-						}
+						return buildDestructureInSignatureFixes(ctx, sfcComp, params, pd, paramName, node, vd, name)
 					})
 				}
 			},

@@ -300,6 +300,41 @@ func sourceSlice(sf *ast.SourceFile, start, end int) string {
 	return text[start:end]
 }
 
+func lineTerminatorAfter(sourceText string, pos int) string {
+	if seq := ecmascript.LineTerminatorSequenceAt(sourceText, pos); seq != "" {
+		return seq
+	}
+	return "\n"
+}
+
+// formatComments serializes a sequence of comments while terminating every
+// single-line `//` comment with its original ECMAScript line terminator
+// (`\r\n`, `\n`, `\r`, `\u2028`, or `\u2029`; defaulting to `\n` at EOF).
+// hasLineTerminator reports whether any single-line comment or multi-line
+// block comment containing a line terminator is present (both introduce a
+// LineTerminator for ASI purposes), and endsWithLineTerminator reports whether
+// the serialized string already ends with a line terminator.
+func formatComments(sourceText string, comments []*ast.CommentRange) (text string, hasLineTerminator bool, endsWithLineTerminator bool) {
+	if len(comments) == 0 {
+		return "", false, false
+	}
+	var b strings.Builder
+	for _, comment := range comments {
+		b.WriteString(sourceText[comment.Pos():comment.End()])
+		if comment.Kind == ast.KindSingleLineCommentTrivia {
+			b.WriteString(lineTerminatorAfter(sourceText, comment.End()))
+			hasLineTerminator = true
+			endsWithLineTerminator = true
+			continue
+		}
+		if ecmascript.ContainsLineTerminator(sourceText, comment.Pos(), comment.End()) {
+			hasLineTerminator = true
+		}
+		endsWithLineTerminator = false
+	}
+	return b.String(), hasLineTerminator, endsWithLineTerminator
+}
+
 // buildFixes mirrors eslint-plugin-react's two-part fix. Source text and
 // comment/range work stay in this deferred builder so diagnostics-only runs
 // do not pay for autofix construction.
@@ -316,21 +351,55 @@ func buildFixes(ctx rule.RuleContext, member, fn, rawValue *ast.Node) []rule.Rul
 	if member.Kind == ast.KindPropertyDeclaration && ast.HasSyntacticModifier(member, ast.ModifierFlagsReadonly|ast.ModifierFlagsAccessor) {
 		return nil
 	}
-	bodyRange := utils.TrimNodeTextRange(ctx.SourceFile, body)
+	arrow := fn.AsArrowFunction()
+	if arrow == nil || arrow.EqualsGreaterThanToken == nil {
+		return nil
+	}
+
+	sf := ctx.SourceFile
+	sourceText := sf.Text()
+	bodyRange := utils.TrimNodeTextRange(sf, body)
 	bodyStart, bodyEnd := bodyRange.Pos(), bodyRange.End()
-	previousToken, hasPreviousToken := utils.TokenBeforePosition(ctx.SourceFile, bodyStart)
-	commentsBefore := make([]*ast.CommentRange, 0)
-	commentsAfter := make([]*ast.CommentRange, 0)
+	rawValueEnd := bodyEnd
+	if rawValue != nil {
+		rawValueEnd = utils.TrimNodeTextRange(sf, rawValue).End()
+	}
+	hasSemi := member.Kind == ast.KindPropertyDeclaration &&
+		member.End() > rawValueEnd &&
+		sourceText[member.End()-1] == ';'
+
+	var commentsBefore []*ast.CommentRange
+	var commentsAfter []*ast.CommentRange
 	if body.Kind != ast.KindBlock {
-		for _, comment := range ctx.Comments.All() {
-			if comment == nil {
+		allComments := ctx.Comments.All()
+		commentsBefore = utils.CommentsInSpan(allComments, arrow.EqualsGreaterThanToken.End(), bodyStart)
+
+		var afterLimit int
+		if hasSemi {
+			afterLimit = member.End() - 1
+		} else if nextToken, ok := utils.TokenAtOrAfter(sf, rawValueEnd); ok {
+			afterLimit = nextToken.Start
+		} else {
+			afterLimit = len(sourceText)
+		}
+		for _, comment := range utils.CommentsInSpan(allComments, bodyRange.End(), afterLimit) {
+			if hasSemi || comment.Pos() < rawValueEnd {
+				commentsAfter = append(commentsAfter, comment)
 				continue
 			}
-			if hasPreviousToken && comment.Pos() >= previousToken.End && comment.End() <= bodyStart {
-				commentsBefore = append(commentsBefore, comment)
-			} else if nextToken, ok := utils.TokenAtOrAfter(ctx.SourceFile, bodyEnd); ok && comment.Pos() >= bodyEnd && comment.End() <= nextToken.Start {
+			// After an initializer without a trailing semicolon, only pull
+			// inline single-line block comments on the same line (preserving
+			// upstream's `render = () => /*first*/<div />/*second*/` output).
+			// Leave `//` comments (such as `// @ts-expect-error`) and
+			// multi-line comments outside `}` so they stay attached to the
+			// following line.
+			if comment.Kind == ast.KindMultiLineCommentTrivia &&
+				utils.IsSameLine(sf, rawValueEnd, comment.Pos()) &&
+				!ecmascript.ContainsLineTerminator(sourceText, comment.Pos(), comment.End()) {
 				commentsAfter = append(commentsAfter, comment)
+				continue
 			}
+			break
 		}
 	}
 
@@ -339,26 +408,23 @@ func buildFixes(ctx rule.RuleContext, member, fn, rawValue *ast.Node) []rule.Rul
 		headEnd = commentsBefore[0].Pos()
 		bodyStart = commentsBefore[0].Pos()
 	}
-	if len(commentsAfter) != 0 {
-		bodyEnd = commentsAfter[len(commentsAfter)-1].End()
-	}
-	if body.Kind == ast.KindObjectLiteralExpression {
-		// Arrow functions returning object literals have a wrapping `)` outside
-		// the ObjectLiteralExpression node: `() => ({})`.
-		bodyEnd++
-	}
-	// ESTree removes parentheses around the arrow function itself. tsgo keeps
-	// them as ParenthesizedExpression nodes, so consume their closing suffix
-	// together with an expression body when converting the member.
-	if rawValue != nil {
-		rawValueEnd := utils.TrimNodeTextRange(ctx.SourceFile, rawValue).End()
+	if hasSemi {
+		bodyEnd = member.End()
+	} else {
+		// ESTree removes parentheses around the arrow function and parenthesized
+		// object-literal bodies. tsgo keeps them as ParenthesizedExpression
+		// nodes, so consume through rawValueEnd (and any same-line trailing
+		// comments) when converting an expression body.
 		if rawValueEnd > bodyEnd {
 			bodyEnd = rawValueEnd
 		}
+		if len(commentsAfter) != 0 && commentsAfter[len(commentsAfter)-1].End() > bodyEnd {
+			bodyEnd = commentsAfter[len(commentsAfter)-1].End()
+		}
 	}
 
-	params := parameterText(ctx.SourceFile, fn)
-	typeParams := typeParameterText(ctx.SourceFile, fn)
+	params := parameterText(sf, fn)
+	typeParams := typeParameterText(sf, fn)
 	methodText := "(" + params + ") "
 	if member.Kind == ast.KindPropertyAssignment {
 		methodText = ": "
@@ -374,27 +440,63 @@ func buildFixes(ctx rule.RuleContext, member, fn, rawValue *ast.Node) []rule.Rul
 	// JavaScript for keys such as `[render]`.
 	fixes := make([]rule.RuleFix, 0, 2)
 	if member.Kind != ast.KindPropertyAssignment && ast.HasSyntacticModifier(fn, ast.ModifierFlagsAsync) {
-		fixes = append(fixes, rule.RuleFixInsertBefore(ctx.SourceFile, name, "async "))
+		fixes = append(fixes, rule.RuleFixInsertBefore(sf, name, "async "))
 	}
 	fixes = append(fixes, rule.RuleFixReplaceRange(core.NewTextRange(name.End(), headEnd), methodText))
 	if body.Kind == ast.KindBlock {
+		// Parenthesized block-body arrows (`render = (() => { ... });`) have
+		// closing `)` tokens between `bodyRange.End()` and `rawValueEnd` whose
+		// matching `(` was consumed by the head fix above.
+		if rawValueEnd > bodyRange.End() {
+			allComments := ctx.Comments.All()
+			if utils.HasCommentInSpan(allComments, bodyRange.End(), rawValueEnd) {
+				return nil
+			}
+			removeEnd := rawValueEnd
+			if hasSemi && !utils.HasCommentInSpan(allComments, rawValueEnd, member.End()) {
+				removeEnd = member.End()
+			}
+			fixes = append(fixes, rule.RuleFixRemoveRange(core.NewTextRange(bodyRange.End(), removeEnd)))
+		}
 		return fixes
 	}
 
-	hasSemi := sourceSlice(ctx.SourceFile, utils.TrimNodeTextRange(ctx.SourceFile, rawValue).End(), member.End()) == ";"
-	if hasSemi {
-		bodyEnd++
+	beforeText, beforeHasLineTerm, beforeEndsWithLineTerm := formatComments(sourceText, commentsBefore)
+	afterText, afterHasLineTerm, afterEndsWithLineTerm := formatComments(sourceText, commentsAfter)
+	bodyText := sourceText[bodyRange.Pos():bodyRange.End()]
+
+	var replacement strings.Builder
+	replacement.WriteString("{ ")
+	if beforeHasLineTerm {
+		// Place comments containing a line terminator before `return` so ASI
+		// cannot turn `return` into `return;` and single-line `//` comments
+		// cannot comment out the returned expression.
+		replacement.WriteString(beforeText)
+		if !beforeEndsWithLineTerm {
+			replacement.WriteByte(' ')
+		}
+		replacement.WriteString("return ")
+	} else {
+		replacement.WriteString("return ")
+		replacement.WriteString(beforeText)
 	}
-	var beforeText strings.Builder
-	for _, comment := range commentsBefore {
-		beforeText.WriteString(sourceSlice(ctx.SourceFile, comment.Pos(), comment.End()))
+	replacement.WriteString(bodyText)
+	if afterHasLineTerm {
+		// Emit `;` before trailing comments that contain a line terminator so
+		// single-line `//` comments cannot comment out `; }` and multi-line
+		// block comments do not leave an extra empty statement after ASI.
+		replacement.WriteString("; ")
+		replacement.WriteString(afterText)
+		if !afterEndsWithLineTerm {
+			replacement.WriteByte(' ')
+		}
+		replacement.WriteByte('}')
+	} else {
+		replacement.WriteString(afterText)
+		replacement.WriteString("; }")
 	}
-	var afterText strings.Builder
-	for _, comment := range commentsAfter {
-		afterText.WriteString(sourceSlice(ctx.SourceFile, comment.Pos(), comment.End()))
-	}
-	replacement := "{ return " + beforeText.String() + sourceSlice(ctx.SourceFile, utils.TrimNodeTextRange(ctx.SourceFile, body).Pos(), utils.TrimNodeTextRange(ctx.SourceFile, body).End()) + afterText.String() + "; }"
-	fixes = append(fixes, rule.RuleFixReplaceRange(core.NewTextRange(bodyStart, bodyEnd), replacement))
+
+	fixes = append(fixes, rule.RuleFixReplaceRange(core.NewTextRange(bodyStart, bodyEnd), replacement.String()))
 	return fixes
 }
 
