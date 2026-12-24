@@ -495,6 +495,66 @@ class C {
 			`,
 			Options: []interface{}{"getters"},
 		},
+		// Per-iteration `let` inside a loop gets a fresh lexical binding per iteration
+		{
+			Code: `
+const classes = [];
+for (const name of ['first', 'last']) {
+  let key = name;
+  if (key === 'last') continue;
+  classes.push(class {
+    [prop: string]: number;
+    readonly [key]: number = 1;
+    constructor() { this[key] = 2; }
+  });
+}
+			`,
+			Options: []interface{}{"getters"},
+		},
+		// `var` inside a function declared in a loop has a fresh variable scope per call
+		{
+			Code: `
+const classes = [];
+for (const name of ['first', 'last']) {
+  function make() {
+    var key = name;
+    return class {
+      [prop: string]: number;
+      readonly [key]: number = 1;
+      constructor() { this[key] = 2; }
+    };
+  }
+  classes.push(make());
+}
+			`,
+			Options: []interface{}{"getters"},
+		},
+		// Non-loop top-level `var` with no reassignments stays stable
+		{
+			Code: `
+var key = Object.values({ name: 'slot' } as const)[0];
+class C {
+  readonly [key]: number = 1;
+  constructor() {
+    this[key] = 2;
+  }
+}
+			`,
+			Options: []interface{}{"getters"},
+		},
+		// In "fields" mode, getter and setter computed keys evaluate synchronously on the same loop iteration
+		{
+			Code: `
+const classes = [];
+for (const name of ['first', 'last']) {
+  var key = name;
+  classes.push(class {
+    get [key]() { return 1; }
+    set [key](v: number) {}
+  });
+}
+			`,
+		},
 	}, []rule_tester.InvalidTestCase{
 		{
 			Code: `
@@ -1651,6 +1711,132 @@ class C {
 				},
 			},
 		},
+		// Loop-initialized `var` mutates the same binding across iterations before deferred constructor runs
+		{
+			Code: `
+const classes = [];
+for (const name of ['first', 'last']) {
+  var key = name;
+  if (key === 'last') continue;
+  classes.push(class {
+    [prop: string]: number;
+    readonly [key]: number = 1;
+    constructor() { this[key] = 2; }
+  });
+}
+const instance = new classes[0]();
+			`,
+			Options: []interface{}{"getters"},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "preferGetterStyle",
+					Line:      8,
+					Column:    15,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{
+							MessageId: "preferGetterStyleSuggestion",
+							Output: `
+const classes = [];
+for (const name of ['first', 'last']) {
+  var key = name;
+  if (key === 'last') continue;
+  classes.push(class {
+    [prop: string]: number;
+    get [key]() { return 1; }
+    constructor() { this[key] = 2; }
+  });
+}
+const instance = new classes[0]();
+			`,
+						},
+					},
+				},
+			},
+		},
+		// Control: `var` declared before loop and assigned inside loop also reports
+		{
+			Code: `
+const classes = [];
+var key: string;
+for (const name of ['first', 'last']) {
+  key = name;
+  if (key === 'last') continue;
+  classes.push(class {
+    [prop: string]: number;
+    readonly [key]: number = 1;
+    constructor() { this[key] = 2; }
+  });
+}
+			`,
+			Options: []interface{}{"getters"},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "preferGetterStyle",
+					Line:      9,
+					Column:    15,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{
+							MessageId: "preferGetterStyleSuggestion",
+							Output: `
+const classes = [];
+var key: string;
+for (const name of ['first', 'last']) {
+  key = name;
+  if (key === 'last') continue;
+  classes.push(class {
+    [prop: string]: number;
+    get [key]() { return 1; }
+    constructor() { this[key] = 2; }
+  });
+}
+			`,
+						},
+					},
+				},
+			},
+		},
+		// `var` initialized inside a `while` loop also mutates across iterations
+		{
+			Code: `
+const names = ['first', 'last'];
+const classes = [];
+let i = 0;
+while (i < names.length) {
+  var key = names[i++];
+  classes.push(class {
+    [prop: string]: number;
+    readonly [key]: number = 1;
+    constructor() { this[key] = 2; }
+  });
+}
+			`,
+			Options: []interface{}{"getters"},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "preferGetterStyle",
+					Line:      9,
+					Column:    15,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{
+							MessageId: "preferGetterStyleSuggestion",
+							Output: `
+const names = ['first', 'last'];
+const classes = [];
+let i = 0;
+while (i < names.length) {
+  var key = names[i++];
+  classes.push(class {
+    [prop: string]: number;
+    get [key]() { return 1; }
+    constructor() { this[key] = 2; }
+  });
+}
+			`,
+						},
+					},
+				},
+			},
+		},
 	})
 }
 
@@ -1775,5 +1961,54 @@ class C {
 `)
 	if len(reassignedLet) != 1 || reassignedLet[0].Message.Id != "preferGetterStyle" {
 		t.Fatalf("reassigned let source-only diagnostics = %+v, want 1 preferGetterStyle", reassignedLet)
+	}
+
+	loopVar := runSourceOnly(t, "loop-var.ts", `
+const classes = [];
+for (const name of ['first', 'last']) {
+  var key = name;
+  if (key === 'last') continue;
+  classes.push(class {
+    [prop: string]: number;
+    readonly [key]: number = 1;
+    constructor() { this[key] = 2; }
+  });
+}
+`)
+	if len(loopVar) != 1 || loopVar[0].Message.Id != "preferGetterStyle" {
+		t.Fatalf("loop var source-only diagnostics = %+v, want 1 preferGetterStyle", loopVar)
+	}
+
+	loopVarReassigned := runSourceOnly(t, "loop-var-reassigned.ts", `
+const classes = [];
+var key: string;
+for (const name of ['first', 'last']) {
+  key = name;
+  if (key === 'last') continue;
+  classes.push(class {
+    [prop: string]: number;
+    readonly [key]: number = 1;
+    constructor() { this[key] = 2; }
+  });
+}
+`)
+	if len(loopVarReassigned) != 1 || loopVarReassigned[0].Message.Id != "preferGetterStyle" {
+		t.Fatalf("loop var reassigned source-only diagnostics = %+v, want 1 preferGetterStyle", loopVarReassigned)
+	}
+
+	loopLet := runSourceOnly(t, "loop-let.ts", `
+const classes = [];
+for (const name of ['first', 'last']) {
+  let key = name;
+  if (key === 'last') continue;
+  classes.push(class {
+    [prop: string]: number;
+    readonly [key]: number = 1;
+    constructor() { this[key] = 2; }
+  });
+}
+`)
+	if len(loopLet) != 0 {
+		t.Fatalf("loop let source-only diagnostics = %+v, want 0", loopLet)
 	}
 }

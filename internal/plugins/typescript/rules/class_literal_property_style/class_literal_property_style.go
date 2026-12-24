@@ -193,6 +193,37 @@ func extractPropertyName(ctx rule.RuleContext, nameNode *ast.Node) memberNameKey
 	return memberNameKey{}
 }
 
+// isVarDeclaredInLoop reports whether decl is a `var` VariableDeclaration
+// nested inside an iteration statement within its enclosing variable scope.
+// Because `var` is function/module/static-block scoped rather than
+// per-iteration block scoped, re-executing its initializer across iterations
+// mutates the same binding before deferred code (such as a class constructor)
+// runs.
+func isVarDeclaredInLoop(decl *ast.Node) bool {
+	if decl == nil || decl.Kind != ast.KindVariableDeclaration {
+		return false
+	}
+	declList := decl.Parent
+	if declList == nil || declList.Kind != ast.KindVariableDeclarationList {
+		return false
+	}
+	if ast.IsVarConst(declList) || ast.IsVarLet(declList) || ast.IsVarUsing(declList) || ast.IsVarAwaitUsing(declList) {
+		return false
+	}
+	for cur := declList.Parent; cur != nil; cur = cur.Parent {
+		if ast.IsIterationStatement(cur, false) {
+			return true
+		}
+		if ast.IsFunctionLike(cur) ||
+			cur.Kind == ast.KindClassStaticBlockDeclaration ||
+			cur.Kind == ast.KindModuleBlock ||
+			cur.Kind == ast.KindSourceFile {
+			return false
+		}
+	}
+	return false
+}
+
 // resolveConstBindingDecl returns the unique lexical `const` declaration node
 // bound to expr (either a VariableDeclaration or a destructured BindingElement
 // owned by a `const` VariableDeclarationList), or nil if expr is not a
@@ -585,6 +616,10 @@ var ClassLiteralPropertyStyleRule = rule.CreateRule(rule.Rule{
 
 				info := propertiesInfoStack[len(propertiesInfoStack)-1]
 				if info.classNode != parent.Parent {
+					return
+				}
+
+				if propKey.kind == memberNameStableBinding && isVarDeclaredInLoop(propKey.decl) {
 					return
 				}
 
