@@ -145,17 +145,55 @@ func (st *tokenSearchState) lastTokenInGap(
 	}, true
 }
 
-func (st *tokenSearchState) previousTokenInChildSlice(
+type childSegment struct {
+	single *ast.Node
+	list   []*ast.Node
+}
+
+func singleSegment(n *ast.Node) childSegment {
+	return childSegment{single: n}
+}
+
+func listSegment(list *ast.NodeList) childSegment {
+	if list == nil {
+		return childSegment{}
+	}
+	return childSegment{list: list.Nodes}
+}
+
+func modifierSegment(mods *ast.ModifierList) childSegment {
+	if mods == nil {
+		return childSegment{}
+	}
+	return childSegment{list: mods.Nodes}
+}
+
+// previousTokenInList searches a NodeList slice in reverse order starting from
+// searchPos, checking the trailing gap up to nextPos and all intra-list gaps,
+// while leaving the leading gap before the first non-reparsed element to the
+// caller via the returned nextPos.
+func (st *tokenSearchState) previousTokenInList(
 	sourceFile *ast.SourceFile,
 	children []*ast.Node,
-	containerStart int,
-	containerEnd int,
+	nextPos int,
 	searchPos int,
-) (SourceToken, bool) {
-	// Binary search for the split index where every non-reparsed node before
-	// idx has Pos() < searchPos and every non-reparsed node at/after idx has
-	// Pos() >= searchPos.
-	lo, hi := 0, len(children)
+) (SourceToken, bool, int) {
+	firstIdx := 0
+	for firstIdx < len(children) && children[firstIdx].Flags&ast.NodeFlagsReparsed != 0 {
+		firstIdx++
+	}
+	if firstIdx == len(children) {
+		return SourceToken{}, false, nextPos
+	}
+	firstPos := children[firstIdx].Pos()
+	if firstPos >= searchPos {
+		return SourceToken{}, false, firstPos
+	}
+
+	// Binary search children[firstIdx:] for the split index where every
+	// non-reparsed node before idx has Pos() < searchPos and every non-reparsed
+	// node at/after idx has Pos() >= searchPos.
+	lo, hi := firstIdx, len(children)
 	for lo < hi {
 		mid := int(uint(lo+hi) >> 1)
 		r := mid
@@ -170,52 +208,121 @@ func (st *tokenSearchState) previousTokenInChildSlice(
 	}
 	idx := lo
 
-	nextPos := containerEnd
+	gapEnd := nextPos
 	for j := idx; j < len(children); j++ {
 		if children[j].Flags&ast.NodeFlagsReparsed == 0 {
-			nextPos = children[j].Pos()
+			gapEnd = children[j].Pos()
 			break
 		}
 	}
 
 	i := idx - 1
-	for i >= 0 && children[i].Flags&ast.NodeFlagsReparsed != 0 {
+	for i >= firstIdx && children[i].Flags&ast.NodeFlagsReparsed != 0 {
 		i--
 	}
 
-	gapStart := containerStart
-	if i >= 0 {
-		gapStart = children[i].End()
-	}
-	if gapStart < nextPos && gapStart < searchPos {
-		if tok, ok := st.lastTokenInGap(sourceFile, gapStart, nextPos, searchPos); ok {
-			return tok, true
+	if i >= firstIdx {
+		gapStart := children[i].End()
+		if gapStart < gapEnd && gapStart < searchPos {
+			if tok, ok := st.lastTokenInGap(sourceFile, gapStart, gapEnd, searchPos); ok {
+				return tok, true, firstPos
+			}
 		}
 	}
 
-	for i >= 0 {
+	for i >= firstIdx {
 		child := children[i]
 		if child.Pos() < child.End() {
 			if tok, ok := st.previousTokenBeforeNode(sourceFile, child, searchPos); ok {
-				return tok, true
+				return tok, true, firstPos
 			}
 		}
 		prev := i - 1
-		for prev >= 0 && children[prev].Flags&ast.NodeFlagsReparsed != 0 {
+		for prev >= firstIdx && children[prev].Flags&ast.NodeFlagsReparsed != 0 {
 			prev--
 		}
-		prevEnd := containerStart
-		if prev >= 0 {
-			prevEnd = children[prev].End()
-		}
-		if prevEnd < child.Pos() && prevEnd < searchPos {
-			if tok, ok := st.lastTokenInGap(sourceFile, prevEnd, child.Pos(), searchPos); ok {
-				return tok, true
+		if prev >= firstIdx {
+			prevEnd := children[prev].End()
+			if prevEnd < child.Pos() && prevEnd < searchPos {
+				if tok, ok := st.lastTokenInGap(sourceFile, prevEnd, child.Pos(), searchPos); ok {
+					return tok, true, firstPos
+				}
 			}
 		}
 		i = prev
 	}
 
+	return SourceToken{}, false, firstPos
+}
+
+func (st *tokenSearchState) previousTokenInNodeList(
+	sourceFile *ast.SourceFile,
+	list *ast.NodeList,
+	containerStart int,
+	containerEnd int,
+	searchPos int,
+) (SourceToken, bool) {
+	var children []*ast.Node
+	if list != nil {
+		children = list.Nodes
+	}
+	tok, ok, nextPos := st.previousTokenInList(sourceFile, children, containerEnd, searchPos)
+	if ok {
+		return tok, true
+	}
+	if containerStart < nextPos && containerStart < searchPos {
+		return st.lastTokenInGap(sourceFile, containerStart, nextPos, searchPos)
+	}
+	return SourceToken{}, false
+}
+
+// previousTokenInSegments walks an ordered sequence of child segments (matching
+// the node's ForEachChild order) in reverse, binary-searching each NodeList
+// segment and scanning each inter-segment and leading gap at most once.
+func (st *tokenSearchState) previousTokenInSegments(
+	sourceFile *ast.SourceFile,
+	segments []childSegment,
+	containerStart int,
+	containerEnd int,
+	searchPos int,
+) (SourceToken, bool) {
+	nextPos := containerEnd
+	for p := len(segments) - 1; p >= 0; p-- {
+		seg := segments[p]
+		if seg.single != nil {
+			child := seg.single
+			if child.Flags&ast.NodeFlagsReparsed != 0 {
+				continue
+			}
+			if child.Pos() >= searchPos {
+				nextPos = child.Pos()
+				continue
+			}
+			if child.End() < nextPos && child.End() < searchPos {
+				if tok, ok := st.lastTokenInGap(sourceFile, child.End(), nextPos, searchPos); ok {
+					return tok, true
+				}
+			}
+			if child.Pos() < child.End() {
+				if tok, ok := st.previousTokenBeforeNode(sourceFile, child, searchPos); ok {
+					return tok, true
+				}
+			}
+			nextPos = child.Pos()
+			continue
+		}
+		if len(seg.list) == 0 {
+			continue
+		}
+		tok, ok, updatedNextPos := st.previousTokenInList(sourceFile, seg.list, nextPos, searchPos)
+		if ok {
+			return tok, true
+		}
+		nextPos = updatedNextPos
+	}
+	if containerStart < nextPos && containerStart < searchPos {
+		return st.lastTokenInGap(sourceFile, containerStart, nextPos, searchPos)
+	}
 	return SourceToken{}, false
 }
 
@@ -238,57 +345,131 @@ func (st *tokenSearchState) previousTokenBeforeNode(
 	}
 
 	switch node.Kind {
+	// Single-NodeList containers (exact ForEachChild match).
+	case ast.KindBlock:
+		return st.previousTokenInNodeList(sourceFile, node.AsBlock().Statements, node.Pos(), node.End(), searchPos)
+	case ast.KindModuleBlock:
+		return st.previousTokenInNodeList(sourceFile, node.AsModuleBlock().Statements, node.Pos(), node.End(), searchPos)
+	case ast.KindCaseBlock:
+		return st.previousTokenInNodeList(sourceFile, node.AsCaseBlock().Clauses, node.Pos(), node.End(), searchPos)
+	case ast.KindDefaultClause:
+		return st.previousTokenInNodeList(sourceFile, node.AsDefaultClause().Statements, node.Pos(), node.End(), searchPos)
+	case ast.KindArrayLiteralExpression:
+		return st.previousTokenInNodeList(sourceFile, node.AsArrayLiteralExpression().Elements, node.Pos(), node.End(), searchPos)
+	case ast.KindObjectLiteralExpression:
+		return st.previousTokenInNodeList(sourceFile, node.AsObjectLiteralExpression().Properties, node.Pos(), node.End(), searchPos)
+	case ast.KindJsxAttributes:
+		return st.previousTokenInNodeList(sourceFile, node.AsJsxAttributes().Properties, node.Pos(), node.End(), searchPos)
+	case ast.KindTypeLiteral:
+		return st.previousTokenInNodeList(sourceFile, node.AsTypeLiteralNode().Members, node.Pos(), node.End(), searchPos)
+	case ast.KindUnionType:
+		return st.previousTokenInNodeList(sourceFile, node.AsUnionTypeNode().Types, node.Pos(), node.End(), searchPos)
+	case ast.KindIntersectionType:
+		return st.previousTokenInNodeList(sourceFile, node.AsIntersectionTypeNode().Types, node.Pos(), node.End(), searchPos)
+	case ast.KindTupleType:
+		return st.previousTokenInNodeList(sourceFile, node.AsTupleTypeNode().Elements, node.Pos(), node.End(), searchPos)
+	case ast.KindNamedImports:
+		return st.previousTokenInNodeList(sourceFile, node.AsNamedImports().Elements, node.Pos(), node.End(), searchPos)
+	case ast.KindNamedExports:
+		return st.previousTokenInNodeList(sourceFile, node.AsNamedExports().Elements, node.Pos(), node.End(), searchPos)
+	case ast.KindObjectBindingPattern, ast.KindArrayBindingPattern:
+		return st.previousTokenInNodeList(sourceFile, node.AsBindingPattern().Elements, node.Pos(), node.End(), searchPos)
+	case ast.KindVariableDeclarationList:
+		return st.previousTokenInNodeList(sourceFile, node.AsVariableDeclarationList().Declarations, node.Pos(), node.End(), searchPos)
+
+	// Composite wide-NodeList containers (exact ForEachChild segment order).
 	case ast.KindSourceFile:
 		sf := node.AsSourceFile()
-		containerEnd := node.End()
-		if eof := sf.EndOfFileToken; eof != nil && eof.Flags&ast.NodeFlagsReparsed == 0 {
-			if eof.End() < containerEnd && eof.End() < searchPos {
-				if tok, ok := st.lastTokenInGap(sourceFile, eof.End(), containerEnd, searchPos); ok {
-					return tok, true
-				}
-			}
-			if eof.Pos() < searchPos && eof.Pos() < eof.End() {
-				if tok, ok := st.previousTokenBeforeNode(sourceFile, eof, searchPos); ok {
-					return tok, true
-				}
-			}
-			containerEnd = eof.Pos()
+		segs := [2]childSegment{
+			listSegment(sf.Statements),
+			singleSegment(sf.EndOfFileToken),
 		}
-		var stmts []*ast.Node
-		if sf.Statements != nil {
-			stmts = sf.Statements.Nodes
+		return st.previousTokenInSegments(sourceFile, segs[:], node.Pos(), node.End(), searchPos)
+	case ast.KindJsxElement:
+		el := node.AsJsxElement()
+		segs := [3]childSegment{
+			singleSegment(el.OpeningElement),
+			listSegment(el.Children),
+			singleSegment(el.ClosingElement),
 		}
-		return st.previousTokenInChildSlice(sourceFile, stmts, node.Pos(), containerEnd, searchPos)
-	case ast.KindBlock:
-		var stmts []*ast.Node
-		if list := node.AsBlock().Statements; list != nil {
-			stmts = list.Nodes
+		return st.previousTokenInSegments(sourceFile, segs[:], node.Pos(), node.End(), searchPos)
+	case ast.KindJsxFragment:
+		frag := node.AsJsxFragment()
+		segs := [3]childSegment{
+			singleSegment(frag.OpeningFragment),
+			listSegment(frag.Children),
+			singleSegment(frag.ClosingFragment),
 		}
-		return st.previousTokenInChildSlice(sourceFile, stmts, node.Pos(), node.End(), searchPos)
-	case ast.KindModuleBlock:
-		var stmts []*ast.Node
-		if list := node.AsModuleBlock().Statements; list != nil {
-			stmts = list.Nodes
+		return st.previousTokenInSegments(sourceFile, segs[:], node.Pos(), node.End(), searchPos)
+	case ast.KindCaseClause:
+		cc := node.AsCaseClause()
+		segs := [2]childSegment{
+			singleSegment(cc.Expression),
+			listSegment(cc.Statements),
 		}
-		return st.previousTokenInChildSlice(sourceFile, stmts, node.Pos(), node.End(), searchPos)
-	case ast.KindCaseBlock:
-		var clauses []*ast.Node
-		if list := node.AsCaseBlock().Clauses; list != nil {
-			clauses = list.Nodes
+		return st.previousTokenInSegments(sourceFile, segs[:], node.Pos(), node.End(), searchPos)
+	case ast.KindTemplateExpression:
+		te := node.AsTemplateExpression()
+		segs := [2]childSegment{
+			singleSegment(te.Head),
+			listSegment(te.TemplateSpans),
 		}
-		return st.previousTokenInChildSlice(sourceFile, clauses, node.Pos(), node.End(), searchPos)
-	case ast.KindArrayLiteralExpression:
-		var elements []*ast.Node
-		if list := node.AsArrayLiteralExpression().Elements; list != nil {
-			elements = list.Nodes
+		return st.previousTokenInSegments(sourceFile, segs[:], node.Pos(), node.End(), searchPos)
+	case ast.KindCallExpression:
+		ce := node.AsCallExpression()
+		segs := [4]childSegment{
+			singleSegment(ce.Expression),
+			singleSegment(ce.QuestionDotToken),
+			listSegment(ce.TypeArguments),
+			listSegment(ce.Arguments),
 		}
-		return st.previousTokenInChildSlice(sourceFile, elements, node.Pos(), node.End(), searchPos)
-	case ast.KindObjectLiteralExpression:
-		var properties []*ast.Node
-		if list := node.AsObjectLiteralExpression().Properties; list != nil {
-			properties = list.Nodes
+		return st.previousTokenInSegments(sourceFile, segs[:], node.Pos(), node.End(), searchPos)
+	case ast.KindNewExpression:
+		ne := node.AsNewExpression()
+		segs := [3]childSegment{
+			singleSegment(ne.Expression),
+			listSegment(ne.TypeArguments),
+			listSegment(ne.Arguments),
 		}
-		return st.previousTokenInChildSlice(sourceFile, properties, node.Pos(), node.End(), searchPos)
+		return st.previousTokenInSegments(sourceFile, segs[:], node.Pos(), node.End(), searchPos)
+	case ast.KindClassDeclaration:
+		cd := node.AsClassDeclaration()
+		segs := [5]childSegment{
+			modifierSegment(cd.Modifiers()),
+			singleSegment(cd.Name()),
+			listSegment(cd.TypeParameters),
+			listSegment(cd.HeritageClauses),
+			listSegment(cd.Members),
+		}
+		return st.previousTokenInSegments(sourceFile, segs[:], node.Pos(), node.End(), searchPos)
+	case ast.KindClassExpression:
+		ce := node.AsClassExpression()
+		segs := [5]childSegment{
+			modifierSegment(ce.Modifiers()),
+			singleSegment(ce.Name()),
+			listSegment(ce.TypeParameters),
+			listSegment(ce.HeritageClauses),
+			listSegment(ce.Members),
+		}
+		return st.previousTokenInSegments(sourceFile, segs[:], node.Pos(), node.End(), searchPos)
+	case ast.KindInterfaceDeclaration:
+		id := node.AsInterfaceDeclaration()
+		segs := [5]childSegment{
+			modifierSegment(id.Modifiers()),
+			singleSegment(id.Name()),
+			listSegment(id.TypeParameters),
+			listSegment(id.HeritageClauses),
+			listSegment(id.Members),
+		}
+		return st.previousTokenInSegments(sourceFile, segs[:], node.Pos(), node.End(), searchPos)
+	case ast.KindEnumDeclaration:
+		ed := node.AsEnumDeclaration()
+		segs := [3]childSegment{
+			modifierSegment(ed.Modifiers()),
+			singleSegment(ed.Name()),
+			listSegment(ed.Members),
+		}
+		return st.previousTokenInSegments(sourceFile, segs[:], node.Pos(), node.End(), searchPos)
 	}
 
 	base := len(st.children)

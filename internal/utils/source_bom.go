@@ -36,12 +36,17 @@ func SourceHasBOM(fileSystem vfs.FS, path string) bool {
 }
 
 // SourceFileHasBOM reports whether file's original source began with a Unicode
-// byte order mark. When fileSystem implements [BOMSource], it queries that
-// layer directly without touching disk or scanning file.Text(). Otherwise, it
-// avoids reopening unchanged, unmarked ASCII disk files whose VFS and disk
-// identity and metadata agree with the decoded text length before falling back
-// to [SourceHasBOM].
+// byte order mark. Explicit BOM providers ([BOMSource] and legacy
+// SourceHasBOM(string) bool) always take precedence without touching disk or
+// scanning file.Text(). For filesystems exposing neither provider, it avoids
+// reopening unchanged, unmarked ASCII disk files whose VFS and disk identity
+// and metadata agree with the decoded text length before falling back to
+// reading the file header from disk.
 func SourceFileHasBOM(fileSystem vfs.FS, file *ast.SourceFile) bool {
+	return sourceFileHasBOM(fileSystem, file, os.Open)
+}
+
+func sourceFileHasBOM(fileSystem vfs.FS, file *ast.SourceFile, openFile func(string) (*os.File, error)) bool {
 	if fileSystem == nil || file == nil {
 		return false
 	}
@@ -51,10 +56,14 @@ func SourceFileHasBOM(fileSystem vfs.FS, file *ast.SourceFile) bool {
 		has, err := source.ReadSourceBOM(path)
 		return err == nil && has
 	}
+	if source, ok := fileSystem.(interface{ SourceHasBOM(path string) bool }); ok {
+		return source.SourceHasBOM(path)
+	}
 	if canSkipDiskBOMRead(fileSystem, name.AsPath(), path, file.Text()) {
 		return false
 	}
-	return SourceHasBOM(fileSystem, path)
+	has, err := readDiskBOM(path, openFile)
+	return err == nil && has
 }
 
 func canSkipDiskBOMRead(fileSystem vfs.FS, rootedPath tspath.RootedPath, path string, text string) bool {

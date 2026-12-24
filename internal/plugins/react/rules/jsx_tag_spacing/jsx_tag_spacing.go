@@ -145,7 +145,7 @@ var JsxTagSpacingRule = rule.Rule{
 			} else {
 				option = config["beforeClosing"]
 				if option != "allow" && option != "proportional-always" {
-					previous, ok := utils.TokenBeforePosition(sf, last.Pos())
+					previous, ok := utils.PreviousTokenBefore(sf, node, last.Pos())
 					if !ok {
 						return
 					}

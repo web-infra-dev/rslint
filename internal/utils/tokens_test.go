@@ -2,6 +2,7 @@ package utils
 
 import (
 	"fmt"
+	"runtime"
 	"runtime/debug"
 	"strings"
 	"sync"
@@ -321,6 +322,38 @@ func TestPreviousTokenBeforeMatchesTokensOfNodeExhaustive(t *testing.T) {
 				">>>>>>> branch\n" +
 				"const c = 4;\n",
 		},
+		{
+			name:     "specialized-wide-containers-ts",
+			fileName: "/specialized.ts",
+			kind:     core.ScriptKindTS,
+			code: "import { a, b as c, type d } from \"m\";\n" +
+				"import {} from \"empty\";\n" +
+				"export { a, b as c };\n" +
+				"export {};\n" +
+				"const x = 1, y = 2, { p, q: [r, , s] } = obj, [t, , u] = arr, {} = e1, [] = e2;\n" +
+				"const r1 = fn?.<number, string>(a, /* mid */ b), r2 = fn(), r3 = new C<number>(1, 2), r4 = new C;\n" +
+				"const tpl = `a${1}b${2}c`;\n" +
+				"type U = A | B | C; type I = A & B & C; type Tup = [string, number?]; type EmptyTup = [];\n" +
+				"type TL = { a: number; b?: string }; type EmptyTL = {};\n" +
+				"@dec export class CD<T> extends Base implements IF { x = 1; m() {} }\n" +
+				"export default class {}\n" +
+				"const CE = class K<T> extends Base { y = 2; }, Anon = class {};\n" +
+				"export interface IF<T> extends B, C { a: number; b(): void; }\n" +
+				"interface EmptyIF {}\n" +
+				"export const enum E { A = 1, B }\n" +
+				"enum EmptyE {}\n" +
+				"switch (x) { case 0: case 1: a(); b(); break; default: c(); }\n" +
+				"switch (y) { default: }\n",
+		},
+		{
+			name:     "specialized-jsx-containers-tsx",
+			fileName: "/specialized.tsx",
+			kind:     core.ScriptKindTSX,
+			code: "const a = <Box<number> id=\"1\" /* c */ {...props} flag>text{1}<i></i><>frag{2}<span /></></Box>;\n" +
+				"const b = <Empty></Empty>;\n" +
+				"const c = <Self />;\n" +
+				"const d = <></>;\n",
+		},
 	}
 
 	for _, file := range files {
@@ -461,45 +494,46 @@ func TestTokenBeforePositionLargeMultiStatementFile(t *testing.T) {
 }
 
 func TestTokenSearchStateOverflowClearsAllPointersAndCapsPool(t *testing.T) {
+	// Exercise the default ForEachChild fallback path via an unspecialized wide
+	// node (FunctionDeclaration with >64 and >1024 parameters).
 	for _, tc := range []struct {
 		name           string
-		argCount       int
+		paramCount     int
 		expectResetNil bool
 	}{
-		{name: "exceeds-default-64", argCount: 80, expectResetNil: false},
-		{name: "exceeds-max-pooled-1024", argCount: 1100, expectResetNil: true},
+		{name: "exceeds-default-64", paramCount: 80, expectResetNil: false},
+		{name: "exceeds-max-pooled-1024", paramCount: 1100, expectResetNil: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var b strings.Builder
-			b.WriteString("call(")
-			for i := range tc.argCount {
+			b.WriteString("function wide(")
+			for i := range tc.paramCount {
 				if i > 0 {
 					b.WriteString(", ")
 				}
-				fmt.Fprintf(&b, "a%d", i)
+				fmt.Fprintf(&b, "p%d", i)
 			}
-			b.WriteString(");\n")
+			b.WriteString(") {}\n")
 			code := b.String()
 			sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
 				FileName: "/overflow.ts",
 				PathKey:  "/overflow.ts",
 			}, code, core.ScriptKindTS)
-			callExpr := sf.Statements.Nodes[0].AsExpressionStatement().Expression
+			fnDecl := sf.Statements.Nodes[0]
 
-			oracleTokens := TokensOfNode(sf, callExpr)
+			oracleTokens := TokensOfNode(sf, fnDecl)
 			if len(oracleTokens) == 0 {
-				t.Fatal("expected tokens in CallExpression")
+				t.Fatal("expected tokens in FunctionDeclaration")
 			}
 
-			// Verify parity with TokensOfNode across start, middle, and end of the wide CallExpression.
 			probePositions := []int{
-				callExpr.Pos(),
+				fnDecl.Pos(),
 				oracleTokens[0].End,
 				oracleTokens[len(oracleTokens)/2].Start,
 				oracleTokens[len(oracleTokens)/2].End,
 				oracleTokens[len(oracleTokens)-1].Start,
 				oracleTokens[len(oracleTokens)-1].End,
-				callExpr.End() + 1,
+				fnDecl.End() + 1,
 			}
 			oracleAt := func(pos int) (SourceToken, bool) {
 				var prev SourceToken
@@ -516,7 +550,7 @@ func TestTokenSearchStateOverflowClearsAllPointersAndCapsPool(t *testing.T) {
 				return prev, found
 			}
 			for _, pos := range probePositions {
-				got, gotOK := PreviousTokenBefore(sf, callExpr, pos)
+				got, gotOK := PreviousTokenBefore(sf, fnDecl, pos)
 				want, wantOK := oracleAt(pos)
 				if gotOK != wantOK || got != want {
 					t.Fatalf("PreviousTokenBefore(pos=%d) = (%#v, %v), want (%#v, %v)", pos, got, gotOK, want, wantOK)
@@ -526,7 +560,7 @@ func TestTokenSearchStateOverflowClearsAllPointersAndCapsPool(t *testing.T) {
 			// Directly exercise tokenSearchState through an overflow + release cycle
 			// and verify zero retained AST pointers and bounded pooled capacity.
 			st := acquireTokenSearchState()
-			got, ok := st.previousTokenBeforeNode(sf, callExpr, callExpr.End())
+			got, ok := st.previousTokenBeforeNode(sf, fnDecl, fnDecl.End())
 			want := oracleTokens[len(oracleTokens)-1]
 			if !ok || got != want {
 				t.Fatalf("previousTokenBeforeNode(end) = (%#v, %v), want (%#v, true)", got, ok, want)
@@ -550,6 +584,80 @@ func TestTokenSearchStateOverflowClearsAllPointersAndCapsPool(t *testing.T) {
 				t.Fatalf("state not reset after release: len=%d maxChildren=%d", len(st.children), st.maxChildren)
 			}
 		})
+	}
+
+	// Verify specialized CallExpression with 1,100 arguments never touches st.children.
+	t.Run("specialized-wide-call-uses-zero-scratch-children", func(t *testing.T) {
+		var b strings.Builder
+		b.WriteString("call(")
+		for i := range 1100 {
+			if i > 0 {
+				b.WriteString(", ")
+			}
+			fmt.Fprintf(&b, "a%d", i)
+		}
+		b.WriteString(");\n")
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/wide-call.ts",
+			PathKey:  "/wide-call.ts",
+		}, b.String(), core.ScriptKindTS)
+		callExpr := sf.Statements.Nodes[0].AsExpressionStatement().Expression
+
+		st := acquireTokenSearchState()
+		got, ok := st.previousTokenBeforeNode(sf, callExpr, callExpr.End()-1)
+		if !ok || got.Text != "a1099" {
+			t.Fatalf("previousTokenBeforeNode(wide call) = (%#v, %v), want a1099", got, ok)
+		}
+		if st.maxChildren != 0 {
+			t.Fatalf("specialized wide CallExpression used st.maxChildren=%d, want 0", st.maxChildren)
+		}
+		releaseTokenSearchState(st)
+	})
+}
+
+func TestTokenBeforePositionWideJSXLinear(t *testing.T) {
+	const siblingCount = 4096
+	code := "const x = <div>" + strings.Repeat("<i></i>", siblingCount) + "</div>;"
+	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/wide-jsx.tsx",
+		PathKey:  "/wide-jsx.tsx",
+	}, code, core.ScriptKindTSX)
+
+	// Collect the `>` positions of every opening and closing `<i>` / `</i>` tag
+	// to exercise TokenBeforePosition directly from SourceFile root.
+	gtPositions := make([]int, 0, siblingCount*2)
+	prefix := len("const x = <div>")
+	for i := range siblingCount {
+		base := prefix + i*len("<i></i>")
+		gtPositions = append(gtPositions, base+2, base+6)
+	}
+
+	// Run GC before warming the pool so the measured loop tests steady-state
+	// lookups without cold pool creation noise.
+	runtime.GC()
+	if tok, ok := TokenBeforePosition(sf, gtPositions[0]); !ok || tok.Text != "i" {
+		t.Fatalf("warmup TokenBeforePosition = (%#v, %v), want 'i'", tok, ok)
+	}
+
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	for _, pos := range gtPositions {
+		tok, ok := TokenBeforePosition(sf, pos)
+		if !ok || tok.Kind != ast.KindIdentifier || tok.Text != "i" || tok.End != pos {
+			t.Fatalf("TokenBeforePosition(%d) = (%#v, %v), want identifier 'i' ending at %d", pos, tok, ok, pos)
+		}
+	}
+	runtime.ReadMemStats(&after)
+	delta := after.TotalAlloc - before.TotalAlloc
+	t.Logf("4096-sibling wide JSX (%d TokenBeforePosition lookups): TotalAlloc delta=%d B", len(gtPositions), delta)
+	// Without binary search on JsxElement.Children this allocated ~420 MiB;
+	// with O(log W) binary search steady-state lookups allocate 0 B (and stay
+	// linear even under -race where sync.Pool drops ~25% of Puts).
+	if !isRaceBuild() && delta > 16*1024 {
+		t.Fatalf("wide JSX TokenBeforePosition allocated %d B, want <= 16 KiB", delta)
+	}
+	if delta > 16*1024*1024 {
+		t.Fatalf("wide JSX TokenBeforePosition allocated %d B under -race, want <= 16 MiB", delta)
 	}
 }
 

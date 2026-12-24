@@ -37,12 +37,29 @@ func (f *countingBOMSourceFS) Stat(path tspath.RootedPath) vfs.FileInfo {
 
 type legacySourceHasBOMFileSystem struct {
 	vfs.FS
-	calls atomic.Int64
+	hasBOM    bool
+	calls     atomic.Int64
+	statCalls atomic.Int64
 }
 
-func (f *legacySourceHasBOMFileSystem) SourceHasBOM(path string) bool {
+func (f *legacySourceHasBOMFileSystem) SourceHasBOM(string) bool {
 	f.calls.Add(1)
-	return utils.SourceHasBOM(f.FS, path)
+	return f.hasBOM
+}
+
+func (f *legacySourceHasBOMFileSystem) Stat(path tspath.RootedPath) vfs.FileInfo {
+	f.statCalls.Add(1)
+	return f.FS.Stat(path)
+}
+
+type statCountingPlainFS struct {
+	vfs.FS
+	statCalls atomic.Int64
+}
+
+func (f *statCountingPlainFS) Stat(path tspath.RootedPath) vfs.FileInfo {
+	f.statCalls.Add(1)
+	return f.FS.Stat(path)
 }
 
 func parseDiskSourceFile(t *testing.T, path string, decodedText string) *ast.SourceFile {
@@ -88,6 +105,34 @@ func TestSourceBOMPrefersBOMSourceWithoutStat(t *testing.T) {
 	}
 }
 
+func TestSourceBOMPrefersLegacySourceHasBOMWithoutStat(t *testing.T) {
+	t.Parallel()
+
+	filePath := tspath.NormalizePath(filepath.Join(t.TempDir(), "clean.ts"))
+	const text = "export const a = 1;\n"
+	if err := os.WriteFile(filePath, []byte(text), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sf := parseDiskSourceFile(t, filePath, text)
+
+	for _, want := range []bool{false, true} {
+		fs := &legacySourceHasBOMFileSystem{FS: osvfs.FS(), hasBOM: want}
+		bom := NewSourceBOMForFile(fs, sf)
+		if got := bom.Value(); got != want {
+			t.Fatalf("Value() = %v, want %v", got, want)
+		}
+		if !bom.Observed() {
+			t.Fatal("Observed() = false after Value()")
+		}
+		if fs.calls.Load() != 1 {
+			t.Fatalf("SourceHasBOM calls = %d, want 1", fs.calls.Load())
+		}
+		if fs.statCalls.Load() != 0 {
+			t.Fatalf("Stat calls = %d, want 0 when fs implements legacy SourceHasBOM", fs.statCalls.Load())
+		}
+	}
+}
+
 func TestSourceBOMDiskASCIIFastPathRecordsObserved(t *testing.T) {
 	t.Parallel()
 
@@ -97,7 +142,7 @@ func TestSourceBOMDiskASCIIFastPathRecordsObserved(t *testing.T) {
 		t.Fatal(err)
 	}
 	sf := parseDiskSourceFile(t, filePath, text)
-	fs := &legacySourceHasBOMFileSystem{FS: cachedvfs.From(osvfs.FS())}
+	fs := &statCountingPlainFS{FS: cachedvfs.From(osvfs.FS())}
 
 	bom := NewSourceBOMForFile(fs, sf)
 	if bom.Observed() {
@@ -109,8 +154,8 @@ func TestSourceBOMDiskASCIIFastPathRecordsObserved(t *testing.T) {
 	if !bom.Observed() {
 		t.Fatal("Observed() = false after ASCII fast path")
 	}
-	if fs.calls.Load() != 0 {
-		t.Fatalf("SourceHasBOM calls = %d, want 0 on unchanged unmarked ASCII file", fs.calls.Load())
+	if fs.statCalls.Load() == 0 {
+		t.Fatal("expected plain non-BOM-provider FS to consult Stat on ASCII fast path")
 	}
 }
 

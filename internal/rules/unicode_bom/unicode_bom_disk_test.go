@@ -82,16 +82,30 @@ func TestUnicodeBomOnDisk(t *testing.T) {
 }
 
 // TestUnicodeBomUnmarkedDiskFastPath proves that an unchanged, unmarked ASCII
-// disk file is decided from metadata without asking the BOM source to reopen
-// the file. The ordinary diagnostics tests continue to lock in the result.
+// disk file on a plain (non-BOM-provider) VFS uses the metadata fast path
+// cleanly, while an explicit legacy SourceHasBOM provider takes precedence over
+// the disk size check.
 func TestUnicodeBomUnmarkedDiskFastPath(t *testing.T) {
 	t.Parallel()
 
-	filePath := writeFixture(t, "var a = 123;\n")
-	fs := &countingBOMFileSystem{FS: bundled.WrapFS(cachedvfs.From(osvfs.FS()))}
+	const source = "var a = 123;\n"
+	filePath := writeFixture(t, source)
 
-	assert.Equal(t, 0, len(lintFile(t, filePath, fs)))
-	assert.Equal(t, int64(0), fs.calls.Load(), "the fast path must not reread the file header")
+	t.Run("plain-disk-vfs", func(t *testing.T) {
+		t.Parallel()
+		fs := &statCountingPlainFS{FS: bundled.WrapFS(cachedvfs.From(osvfs.FS()))}
+		assert.Equal(t, 0, len(lintFile(t, filePath, fs)))
+		assert.Assert(t, fs.statCalls.Load() > 0, "plain VFS should use the metadata fast path")
+	})
+
+	t.Run("legacy-source-has-bom-overrides-disk-size-match", func(t *testing.T) {
+		t.Parallel()
+		fs := &legacyBOMOverrideFS{FS: bundled.WrapFS(cachedvfs.From(osvfs.FS())), hasBOM: true}
+		diagnostics := lintFile(t, filePath, fs)
+		assert.Equal(t, 1, len(diagnostics))
+		assert.Equal(t, "unexpected", diagnostics[0].Message.Id)
+		assert.Equal(t, int64(1), fs.calls.Load())
+	})
 }
 
 // TestUnicodeBomFastPathDefersToOverlay ensures a virtual source remains
@@ -401,14 +415,25 @@ func lintFile(t *testing.T, filePath string, fs vfs.FS) []rule.RuleDiagnostic {
 	return diagnostics
 }
 
-type countingBOMFileSystem struct {
+type statCountingPlainFS struct {
 	vfs.FS
-	calls atomic.Int64
+	statCalls atomic.Int64
 }
 
-func (fs *countingBOMFileSystem) SourceHasBOM(path string) bool {
+func (fs *statCountingPlainFS) Stat(path tspath.RootedPath) vfs.FileInfo {
+	fs.statCalls.Add(1)
+	return fs.FS.Stat(path)
+}
+
+type legacyBOMOverrideFS struct {
+	vfs.FS
+	hasBOM bool
+	calls  atomic.Int64
+}
+
+func (fs *legacyBOMOverrideFS) SourceHasBOM(string) bool {
 	fs.calls.Add(1)
-	return utils.SourceHasBOM(fs.FS, path)
+	return fs.hasBOM
 }
 
 // utf16LE encodes BMP source as little-endian UTF-16, without a mark — the
