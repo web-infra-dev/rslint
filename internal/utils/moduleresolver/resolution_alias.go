@@ -38,6 +38,9 @@ func (resolver *nodeResolver) filesystem() vfs.FS {
 }
 
 func (resolver *nodeResolver) resolve(name string) (result Result) {
+	if fast, ok := resolver.tryResolvePlainRelativeFile(name); ok {
+		return fast
+	}
 	// A target independently overrides query and fragment. Keep both separate
 	// from the filesystem path used by dependency and existence checks.
 	if index := strings.IndexAny(name, "?#"); index > 0 && !resolver.mainTarget && !resolver.options.LiteralPaths {

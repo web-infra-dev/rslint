@@ -1,7 +1,6 @@
 package utils
 
 import (
-	"encoding/json"
 	"strconv"
 	"strings"
 
@@ -329,39 +328,52 @@ func jestVersionFromSettings(settings map[string]interface{}) (string, bool) {
 	return ver, true
 }
 
-// jestVersionFromPackageJSONText reads the "jest" dependency from JSON text.
-func jestVersionFromPackageJSONText(data string) string {
-	var m struct {
-		Dependencies    map[string]string `json:"dependencies"`
-		DevDependencies map[string]string `json:"devDependencies"`
-		PeerDeps        map[string]string `json:"peerDependencies"`
-		OptDependencies map[string]string `json:"optionalDependencies"`
-	}
-	if err := json.Unmarshal([]byte(data), &m); err != nil {
+var jestDependencySections = [4]string{
+	"dependencies",
+	"devDependencies",
+	"peerDependencies",
+	"optionalDependencies",
+}
+
+type jestVersionKey string
+
+// jestVersionFromPackage reads the "jest" dependency from an already-decoded
+// package.json while preserving the strict validation of the prior struct
+// unmarshal: any non-object dependency section or non-string/non-null version
+// value invalidates the lookup.
+func jestVersionFromPackage(pkg *packagejson.Package) string {
+	if pkg == nil {
 		return ""
 	}
-	// Aligned with packagejson.HasDependency: dependencies, then dev, then peer, then optional
-	if m.Dependencies != nil {
-		if v, ok := m.Dependencies["jest"]; ok {
-			return v
+	version := ""
+	found := false
+	for _, section := range jestDependencySections {
+		raw := pkg.Field(section)
+		if raw == nil {
+			continue
+		}
+		deps, ok := raw.(map[string]any)
+		if !ok {
+			return ""
+		}
+		for name, val := range deps {
+			if val == nil {
+				if !found && name == "jest" {
+					found = true
+				}
+				continue
+			}
+			str, ok := val.(string)
+			if !ok {
+				return ""
+			}
+			if !found && name == "jest" {
+				version = str
+				found = true
+			}
 		}
 	}
-	if m.DevDependencies != nil {
-		if v, ok := m.DevDependencies["jest"]; ok {
-			return v
-		}
-	}
-	if m.PeerDeps != nil {
-		if v, ok := m.PeerDeps["jest"]; ok {
-			return v
-		}
-	}
-	if m.OptDependencies != nil {
-		if v, ok := m.OptDependencies["jest"]; ok {
-			return v
-		}
-	}
-	return ""
+	return version
 }
 
 // readJestVersionFromPackageJson resolves the jest version from the nearest package.json (same package
@@ -370,14 +382,17 @@ func readJestVersionFromPackageJson(ctx rule.RuleContext) string {
 	if ctx.SourceFile == nil {
 		return ""
 	}
-	if !program.FromContext(&ctx).IsValid() {
+	p := program.FromContext(&ctx)
+	if !p.IsValid() {
 		return ""
 	}
-	pkg := packagejson.FindNearest(program.FromContext(&ctx), ctx.SourceFile.FileName().AsString())
+	pkg := packagejson.FindNearest(p, ctx.SourceFile.FileName().AsString())
 	if pkg == nil {
 		return ""
 	}
-	return jestVersionFromPackageJSONText(pkg.Text())
+	return program.Cached(p, jestVersionKey(pkg.Directory()), func() string {
+		return jestVersionFromPackage(pkg)
+	})
 }
 
 // GetJestVersion returns the effective Jest version: explicit settings, then the nearest package.json,

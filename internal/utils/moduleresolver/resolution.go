@@ -1,7 +1,6 @@
 package moduleresolver
 
 import (
-	"encoding/json"
 	"net/url"
 	"path"
 	"regexp"
@@ -69,7 +68,10 @@ type Options struct {
 // DefaultExtensions returns the runtime lookup defaults in search order.
 func DefaultExtensions() []string { return []string{".js", ".json", ".node", ".mjs", ".cjs"} }
 
-type resolutionKey struct{ name, file, options string }
+type resolutionKey struct {
+	name, file string
+	options    optionsDigest
+}
 
 // Result separates the filesystem path from resource suffixes and failures.
 // Empty Path and Error can represent a builtin or an explicitly ignored alias.
@@ -104,27 +106,143 @@ func Resolve(p *program.Program, name, containingFile string, options Options) R
 	if p.FS() == nil {
 		return Result{}
 	}
-	encoded, err := json.Marshal(options)
-	if err != nil {
-		return Result{}
-	}
-	return resolveWithOptions(p, name, containingFile, options, string(encoded))
+	return resolveWithOptions(p, name, containingFile, options, encodeOptionsDigest(options))
 }
 
-func resolveWithOptions(p *program.Program, name, containingFile string, options Options, optionsKey string) Result {
+func isDirectoryInvariant(options Options) bool {
+	return len(options.Aliases) == 0 && len(options.Fallbacks) == 0 && len(options.AliasFields) == 0
+}
+
+func resolveWithOptions(p *program.Program, name, containingFile string, options Options, optionsKey optionsDigest) Result {
 	cacheFile := containingFile
-	// Recursive aliases and package entry fields can expose the original file
-	// in cycle diagnostics. Only the non-recursive path is directory-invariant.
-	if len(options.Aliases) == 0 && len(options.Fallbacks) == 0 &&
-		len(options.AliasFields) == 0 && len(options.MainFields) == 0 {
+	dirInvariant := isDirectoryInvariant(options)
+	// Recursive aliases and aliasFields can expose the original importer file
+	// in cycle diagnostics. Without them (including when MainFields is set),
+	// resolution is directory-invariant; normalizing resolver.fileName keeps
+	// cyclic MainFields diagnostics identical across sibling files.
+	if dirInvariant {
 		cacheFile = tspath.GetDirectoryPath(containingFile)
 	}
 	result := program.Cached(p, resolutionKey{name, cacheFile, optionsKey}, func() Result {
 		options = defaultOptions(options)
-		resolver := nodeResolver{program: p, fileName: containingFile, options: options}
+		resolverFile := containingFile
+		if dirInvariant && len(options.MainFields) != 0 {
+			dir := tspath.ResolvePath(p.CurrentDirectory(), cacheFile)
+			resolverFile = tspath.ResolvePath(dir, "__import__.js")
+		}
+		resolver := nodeResolver{program: p, fileName: resolverFile, options: options}
 		return resolver.resolve(name)
 	})
 	return result
+}
+
+func hasASCIIUpper(s string) bool {
+	for i := range len(s) {
+		if s[i] >= 'A' && s[i] <= 'Z' {
+			return true
+		}
+	}
+	return false
+}
+
+// containsNodeModulesSegment reports whether p contains a "/node_modules/"
+// segment (ASCII case-insensitively) so relative imports inside node_modules
+// fall through to tsgo's package.json lookup and validation.
+func containsNodeModulesSegment(p string) bool {
+	const needleLen = len("/node_modules/")
+	if len(p) < needleLen {
+		return false
+	}
+	for i := 0; i <= len(p)-needleLen; i++ {
+		if p[i] != '/' || p[i+needleLen-1] != '/' || p[i+5] != '_' {
+			continue
+		}
+		if p[i+1]|0x20 == 'n' && p[i+2]|0x20 == 'o' && p[i+3]|0x20 == 'd' && p[i+4]|0x20 == 'e' &&
+			p[i+6]|0x20 == 'm' && p[i+7]|0x20 == 'o' && p[i+8]|0x20 == 'd' && p[i+9]|0x20 == 'u' &&
+			p[i+10]|0x20 == 'l' && p[i+11]|0x20 == 'e' && p[i+12]|0x20 == 's' {
+			return true
+		}
+	}
+	return false
+}
+
+// tryResolvePlainRelativeFile resolves common relative file imports directly
+// against vfs.FS when a concrete file matches without consulting package.json,
+// directory main/index lookup, aliases, or tsgo's DefaultResolver. Any miss or
+// edge case returns ok=false and falls through to resolveRequest.
+func (resolver *nodeResolver) tryResolvePlainRelativeFile(name string) (Result, bool) {
+	options := resolver.options
+	if resolver.mainTarget || len(options.Aliases) != 0 || len(options.Fallbacks) != 0 ||
+		len(options.AliasFields) != 0 || len(options.Paths) != 0 {
+		return Result{}, false
+	}
+	if (!strings.HasPrefix(name, "./") && !strings.HasPrefix(name, "../")) ||
+		strings.HasSuffix(name, "/") ||
+		strings.ContainsAny(name, "?#\\") ||
+		!utf8.ValidString(name) {
+		return Result{}, false
+	}
+	lastSlash := strings.LastIndexByte(name, '/')
+	lastPart := name[lastSlash+1:]
+	if lastPart == "" || lastPart == "." || lastPart == ".." || lastPart[0] == '.' || lastPart == "package.json" {
+		return Result{}, false
+	}
+	base := tspath.ResolvePath(resolver.program.CurrentDirectory(), tspath.GetDirectoryPath(resolver.fileName))
+	candidate := tspath.ResolvePath(base, name)
+	if tspath.HasTrailingDirectorySeparator(candidate) || !utf8.ValidString(candidate) ||
+		containsNodeModulesSegment(candidate) || tspath.IsDeclarationFileName(candidate) {
+		return Result{}, false
+	}
+	explicitExt := path.Ext(lastPart)
+	if hasASCIIUpper(explicitExt) {
+		return Result{}, false
+	}
+	fsys := resolver.filesystem()
+	parentDir := tspath.GetDirectoryPath(candidate)
+	rootedParent, ok := tspath.TryRootedPathFromAbsolute(parentDir)
+	if !ok || !fsys.DirectoryExists(tspath.RootedDirectoryPathFromPath(rootedParent)) {
+		return Result{}, false
+	}
+	fileExists := func(p string) bool {
+		rooted, ok := tspath.TryRootedFilePathFromAbsolute(p)
+		return ok && fsys.FileExists(rooted)
+	}
+	var matched string
+	if explicitExt != "" {
+		if aliases, ok := options.ExtensionAliases[explicitExt]; ok {
+			stem := candidate[:len(candidate)-len(explicitExt)]
+			for _, ext := range aliases {
+				if target := stem + ext; fileExists(target) {
+					matched = target
+					break
+				}
+			}
+			if matched == "" && !options.AliasPackageTargets {
+				return Result{}, false
+			}
+		} else if fileExists(candidate) {
+			matched = candidate
+		}
+	} else if fileExists(candidate) {
+		matched = candidate
+	}
+	if matched == "" && !options.FullySpecified {
+		for _, ext := range options.Extensions {
+			if target := candidate + ext; fileExists(target) {
+				matched = target
+				break
+			}
+		}
+	}
+	if matched == "" || containsNodeModulesSegment(matched) {
+		return Result{}, false
+	}
+	if !options.PreserveSymlinks {
+		if rooted, ok := tspath.TryRootedPathFromAbsolute(matched); ok {
+			matched = fsys.Realpath(rooted).AsString()
+		}
+	}
+	return Result{Path: matched}, true
 }
 
 // resolveRequest keeps package traversal and file probes in tsgo.

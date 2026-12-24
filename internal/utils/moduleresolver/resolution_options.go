@@ -1,20 +1,24 @@
 package moduleresolver
 
 import (
-	"encoding/json"
+	"crypto/sha256"
+	"encoding/binary"
 	"maps"
 	"slices"
 
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/web-infra-dev/rslint/internal/program"
 )
+
+type optionsDigest [32]byte
 
 // PreparedOptions is an immutable snapshot of runtime resolution options. It
 // owns its lists and maps and can be shared across requests and goroutines.
 // It retains no Program or filesystem state.
 type PreparedOptions struct {
 	options Options
-	key     string
+	key     optionsDigest
 }
 
 // PrepareOptions copies options and encodes their cache identity once. Nil
@@ -40,12 +44,157 @@ func PrepareOptions(options Options) *PreparedOptions {
 	for i := range options.AliasFields {
 		options.AliasFields[i] = slices.Clone(options.AliasFields[i])
 	}
-	// Options contains only JSON-compatible value types.
-	encoded, err := json.Marshal(options)
-	if err != nil {
-		return nil
+	key := encodeOptionsDigest(options)
+	return &PreparedOptions{options: defaultOptions(options), key: key}
+}
+
+// encodeOptionsDigest hashes every field of Options canonically without
+// encoding/json reflection, preserving nil-vs-empty distinctions.
+func encodeOptionsDigest(options Options) optionsDigest {
+	var stackBuf [512]byte
+	buf := stackBuf[:0]
+	buf = appendStringSlice(buf, options.Extensions)
+	buf = appendStringSlice(buf, options.Modules)
+	buf = appendStringSlice(buf, options.Paths)
+	buf = appendStringSlice(buf, options.Conditions)
+	buf = appendStringSliceMap(buf, options.ExtensionAliases)
+	buf = appendAliases(buf, options.Aliases)
+	buf = appendAliases(buf, options.Fallbacks)
+	buf = appendMainFields(buf, options.MainFields)
+	buf = appendStringSlice(buf, options.MainFiles)
+	buf = appendStringSliceSlice(buf, options.AliasFields)
+
+	var flags uint16
+	if options.FullySpecified {
+		flags |= 1 << 0
 	}
-	return &PreparedOptions{options: defaultOptions(options), key: string(encoded)}
+	if options.IgnoreExports {
+		flags |= 1 << 1
+	}
+	if options.LiteralPaths {
+		flags |= 1 << 2
+	}
+	if options.PreserveSymlinks {
+		flags |= 1 << 3
+	}
+	if options.NoDirectory {
+		flags |= 1 << 4
+	}
+	if options.NodeMain {
+		flags |= 1 << 5
+	}
+	if options.NodeExports {
+		flags |= 1 << 6
+	}
+	if options.AliasPackageTargets {
+		flags |= 1 << 7
+	}
+	if options.NoSelfReference {
+		flags |= 1 << 8
+	}
+	buf = binary.LittleEndian.AppendUint16(buf, flags)
+	return sha256.Sum256(buf)
+}
+
+func appendLenString(buf []byte, s string) []byte {
+	buf = binary.LittleEndian.AppendUint32(buf, uint32(len(s)))
+	return append(buf, s...)
+}
+
+func appendStringSlice(buf []byte, ss []string) []byte {
+	if ss == nil {
+		return append(buf, 0)
+	}
+	buf = append(buf, 1)
+	buf = binary.LittleEndian.AppendUint32(buf, uint32(len(ss)))
+	for _, s := range ss {
+		buf = appendLenString(buf, s)
+	}
+	return buf
+}
+
+func appendStringSliceSlice(buf []byte, sss [][]string) []byte {
+	if sss == nil {
+		return append(buf, 0)
+	}
+	buf = append(buf, 1)
+	buf = binary.LittleEndian.AppendUint32(buf, uint32(len(sss)))
+	for _, ss := range sss {
+		buf = appendStringSlice(buf, ss)
+	}
+	return buf
+}
+
+func appendStringSliceMap(buf []byte, m map[string][]string) []byte {
+	if m == nil {
+		return append(buf, 0)
+	}
+	buf = append(buf, 1)
+	buf = binary.LittleEndian.AppendUint32(buf, uint32(len(m)))
+	if len(m) == 0 {
+		return buf
+	}
+	if len(m) == 1 {
+		for k, v := range m {
+			buf = appendLenString(buf, k)
+			buf = appendStringSlice(buf, v)
+		}
+		return buf
+	}
+	var stackKeys [16]string
+	var keys []string
+	if len(m) <= len(stackKeys) {
+		keys = stackKeys[:0]
+	} else {
+		keys = make([]string, 0, len(m))
+	}
+	for k := range m {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	for _, k := range keys {
+		buf = appendLenString(buf, k)
+		buf = appendStringSlice(buf, m[k])
+	}
+	return buf
+}
+
+func appendAliases(buf []byte, aliases []Alias) []byte {
+	if aliases == nil {
+		return append(buf, 0)
+	}
+	buf = append(buf, 1)
+	buf = binary.LittleEndian.AppendUint32(buf, uint32(len(aliases)))
+	for _, alias := range aliases {
+		buf = appendLenString(buf, alias.Name)
+		buf = appendStringSlice(buf, alias.Targets)
+		var flags byte
+		if alias.OnlyModule {
+			flags |= 1 << 0
+		}
+		if alias.Ignore {
+			flags |= 1 << 1
+		}
+		buf = append(buf, flags)
+	}
+	return buf
+}
+
+func appendMainFields(buf []byte, fields []MainField) []byte {
+	if fields == nil {
+		return append(buf, 0)
+	}
+	buf = append(buf, 1)
+	buf = binary.LittleEndian.AppendUint32(buf, uint32(len(fields)))
+	for _, field := range fields {
+		buf = appendStringSlice(buf, field.Name)
+		if field.ForceRelative {
+			buf = append(buf, 1)
+		} else {
+			buf = append(buf, 0)
+		}
+	}
+	return buf
 }
 
 func cloneAliases(aliases []Alias) []Alias {
@@ -89,6 +238,11 @@ func (options *PreparedOptions) ResolveWithFS(p *program.Program, fsys vfs.FS, n
 	if options == nil || p == nil || fsys == nil {
 		return Result{}
 	}
-	resolver := nodeResolver{program: p, fs: fsys, fileName: containingFile, options: defaultOptions(options.options)}
+	resolverFile := containingFile
+	if isDirectoryInvariant(options.options) && len(options.options.MainFields) != 0 {
+		dir := tspath.ResolvePath(p.CurrentDirectory(), tspath.GetDirectoryPath(containingFile))
+		resolverFile = tspath.ResolvePath(dir, "__import__.js")
+	}
+	resolver := nodeResolver{program: p, fs: fsys, fileName: resolverFile, options: options.options}
 	return resolver.resolve(name)
 }

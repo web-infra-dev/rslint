@@ -3,6 +3,11 @@ package moduleresolver
 import (
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
+	"reflect"
+	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"testing/fstest"
@@ -11,6 +16,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/iovfs"
+	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
@@ -401,4 +407,476 @@ func BenchmarkPackageJSONPositiveCacheCrossDirectory(b *testing.B) {
 			}
 		}
 	}
+}
+
+func TestMainFieldsDirectoryCachingAndCycleDiagnostics(t *testing.T) {
+	t.Parallel()
+
+	const root = "/main-fields-cache"
+	initial := map[string]string{
+		root + "/src/a.js":               "export {};",
+		root + "/src/b.js":               "export {};",
+		root + "/src/__import__.js":      "export {};",
+		root + "/lib/package.json":       `{"module":"./esm.js","main":"./cjs.js"}`,
+		root + "/lib/esm.js":             "export {};",
+		root + "/cycle-a/package.json":   `{"main":"../cycle-b"}`,
+		root + "/cycle-a/a.js":           "export {};",
+		root + "/cycle-a/b.js":           "export {};",
+		root + "/cycle-a/__import__.js":  "export {};",
+		root + "/cycle-b/package.json":   `{"main":"../cycle-a"}`,
+		root + "/cycle-b/index.js":       "export {};",
+		root + "/node_modules/dep/index": "export {};",
+	}
+
+	fsys := newCountingOverlayFS(initial)
+	var fileExistsCalls int
+	fsys.onFileExists = func(string) {
+		fileExistsCalls++
+	}
+	p := programForCountingFS(t, fsys, root, root+"/src/a.js")
+	fsys.mu.Lock()
+	clear(fsys.reads)
+	fileExistsCalls = 0
+	fsys.mu.Unlock()
+
+	opts := Options{
+		MainFields: []MainField{
+			{Name: []string{"module"}, ForceRelative: true},
+			{Name: []string{"main"}, ForceRelative: true},
+		},
+	}
+	prepared := PrepareOptions(opts)
+
+	// 1. Sibling files share directory cache entries even when MainFields is set.
+	first := prepared.Resolve(p, "../lib", root+"/src/a.js")
+	if first.Error != "" || first.Path != root+"/lib/esm.js" {
+		t.Fatalf("first resolve = %+v, want %s/lib/esm.js", first, root)
+	}
+	fsys.mu.Lock()
+	callsAfterFirst := fileExistsCalls
+	readsAfterFirst := fsys.reads[root+"/lib/package.json"]
+	fsys.mu.Unlock()
+	if callsAfterFirst == 0 || readsAfterFirst == 0 {
+		t.Fatalf("expected initial resolution probes: fileExists=%d reads=%d", callsAfterFirst, readsAfterFirst)
+	}
+
+	for _, sibling := range []string{root + "/src/b.js", root + "/src/__import__.js"} {
+		got := prepared.Resolve(p, "../lib", sibling)
+		if got != first {
+			t.Fatalf("sibling %s resolve = %+v, want %+v", sibling, got, first)
+		}
+		// Raw Resolve with identical Options shares the exact same cache entry.
+		rawGot := Resolve(p, "../lib", sibling, opts)
+		if rawGot != first {
+			t.Fatalf("raw Resolve sibling %s = %+v, want %+v", sibling, rawGot, first)
+		}
+	}
+	fsys.mu.Lock()
+	callsAfterSiblings := fileExistsCalls
+	readsAfterSiblings := fsys.reads[root+"/lib/package.json"]
+	fsys.mu.Unlock()
+	if callsAfterSiblings != callsAfterFirst || readsAfterSiblings != readsAfterFirst {
+		t.Fatalf("sibling MainFields lookups missed directory cache: fileExists %d->%d, reads %d->%d",
+			callsAfterFirst, callsAfterSiblings, readsAfterFirst, readsAfterSiblings)
+	}
+
+	// 2. Cyclic MainFields diagnostics are identical across a.js, b.js, and
+	// __import__.js on both shared cache, fresh cold Programs, and ResolveWithFS.
+	cycleOpts := Options{
+		MainFields: []MainField{{Name: []string{"main"}, ForceRelative: true}},
+	}
+	cyclePrepared := PrepareOptions(cycleOpts)
+	cycleImporters := []string{
+		root + "/cycle-a/a.js",
+		root + "/cycle-a/b.js",
+		root + "/cycle-a/__import__.js",
+	}
+	for _, req := range []string{root + "/cycle-a", "../cycle-b"} {
+		var want Result
+		for i, importer := range cycleImporters {
+			coldProg := programForCountingFS(t, fsys, root, importer)
+			cold := cyclePrepared.Resolve(coldProg, req, importer)
+			if cold.Path != "" || !cold.recursive || cold.Error == "" {
+				t.Fatalf("cold cyclic resolve(%q from %s) = %+v, want recursive error", req, importer, cold)
+			}
+			withFS := cyclePrepared.ResolveWithFS(coldProg, fsys, req, importer)
+			if withFS != cold {
+				t.Fatalf("ResolveWithFS(%q from %s) = %+v, want %+v", req, importer, withFS, cold)
+			}
+			shared := cyclePrepared.Resolve(p, req, importer)
+			if shared != cold {
+				t.Fatalf("shared cyclic resolve(%q from %s) = %+v, want %+v", req, importer, shared, cold)
+			}
+			if i == 0 {
+				want = cold
+			} else if cold != want {
+				t.Fatalf("cyclic MainFields diagnostic diverged for %q: %s got %+v, %s got %+v",
+					req, importer, cold, cycleImporters[0], want)
+			}
+		}
+	}
+}
+
+func TestOptionsDigestCoversAllFields(t *testing.T) {
+	t.Parallel()
+
+	// Guard against adding a field to Options, Alias, or MainField without updating encodeOptionsDigest.
+	if got := reflect.TypeFor[Options]().NumField(); got != 19 {
+		t.Fatalf("Options has %d fields, update encodeOptionsDigest and this test", got)
+	}
+	if got := reflect.TypeFor[Alias]().NumField(); got != 4 {
+		t.Fatalf("Alias has %d fields, update encodeOptionsDigest and this test", got)
+	}
+	if got := reflect.TypeFor[MainField]().NumField(); got != 2 {
+		t.Fatalf("MainField has %d fields, update encodeOptionsDigest and this test", got)
+	}
+
+	base := Options{}
+	baseDigest := encodeOptionsDigest(base)
+
+	mutations := []struct {
+		name string
+		opts Options
+	}{
+		{"Extensions empty vs nil", Options{Extensions: []string{}}},
+		{"Extensions non-empty", Options{Extensions: []string{".ts"}}},
+		{"Modules empty vs nil", Options{Modules: []string{}}},
+		{"Modules non-empty", Options{Modules: []string{"vendor"}}},
+		{"Paths empty vs nil", Options{Paths: []string{}}},
+		{"Paths non-empty", Options{Paths: []string{"/a"}}},
+		{"Conditions empty vs nil", Options{Conditions: []string{}}},
+		{"Conditions non-empty", Options{Conditions: []string{"import"}}},
+		{"ExtensionAliases empty vs nil", Options{ExtensionAliases: map[string][]string{}}},
+		{"ExtensionAliases key nil slice", Options{ExtensionAliases: map[string][]string{".js": nil}}},
+		{"ExtensionAliases key empty slice", Options{ExtensionAliases: map[string][]string{".js": {}}}},
+		{"ExtensionAliases non-empty", Options{ExtensionAliases: map[string][]string{".js": {".ts"}}}},
+		{"Aliases empty vs nil", Options{Aliases: []Alias{}}},
+		{"Aliases Targets nil", Options{Aliases: []Alias{{Name: "a", Targets: nil}}}},
+		{"Aliases Targets empty", Options{Aliases: []Alias{{Name: "a", Targets: []string{}}}}},
+		{"Aliases non-empty", Options{Aliases: []Alias{{Name: "a", Targets: []string{"b"}}}}},
+		{"Aliases OnlyModule", Options{Aliases: []Alias{{Name: "a", Targets: []string{"b"}, OnlyModule: true}}}},
+		{"Aliases Ignore", Options{Aliases: []Alias{{Name: "a", Targets: []string{"b"}, Ignore: true}}}},
+		{"Fallbacks empty vs nil", Options{Fallbacks: []Alias{}}},
+		{"Fallbacks non-empty", Options{Fallbacks: []Alias{{Name: "a", Targets: []string{"b"}}}}},
+		{"MainFields empty vs nil", Options{MainFields: []MainField{}}},
+		{"MainFields Name nil", Options{MainFields: []MainField{{Name: nil}}}},
+		{"MainFields Name empty", Options{MainFields: []MainField{{Name: []string{}}}}},
+		{"MainFields non-empty", Options{MainFields: []MainField{{Name: []string{"main"}}}}},
+		{"MainFields ForceRelative", Options{MainFields: []MainField{{Name: []string{"main"}, ForceRelative: true}}}},
+		{"MainFiles empty vs nil", Options{MainFiles: []string{}}},
+		{"MainFiles non-empty", Options{MainFiles: []string{"index"}}},
+		{"AliasFields empty vs nil", Options{AliasFields: [][]string{}}},
+		{"AliasFields nested nil", Options{AliasFields: [][]string{nil}}},
+		{"AliasFields nested empty", Options{AliasFields: [][]string{{}}}},
+		{"AliasFields non-empty", Options{AliasFields: [][]string{{"browser"}}}},
+		{"FullySpecified", Options{FullySpecified: true}},
+		{"IgnoreExports", Options{IgnoreExports: true}},
+		{"LiteralPaths", Options{LiteralPaths: true}},
+		{"PreserveSymlinks", Options{PreserveSymlinks: true}},
+		{"NoDirectory", Options{NoDirectory: true}},
+		{"NodeMain", Options{NodeMain: true}},
+		{"NodeExports", Options{NodeExports: true}},
+		{"AliasPackageTargets", Options{AliasPackageTargets: true}},
+		{"NoSelfReference", Options{NoSelfReference: true}},
+	}
+
+	seen := map[optionsDigest]string{baseDigest: "base"}
+	for _, tc := range mutations {
+		d := encodeOptionsDigest(tc.opts)
+		if prev, dup := seen[d]; dup {
+			t.Errorf("digest collision between %q and %q", prev, tc.name)
+		}
+		seen[d] = tc.name
+	}
+
+	// Map iteration order independence for ExtensionAliases.
+	m1 := Options{ExtensionAliases: map[string][]string{".js": {".ts", ".js"}, ".cjs": {".cts"}, ".mjs": {".mts"}}}
+	m2 := Options{ExtensionAliases: map[string][]string{".mjs": {".mts"}, ".js": {".ts", ".js"}, ".cjs": {".cts"}}}
+	if encodeOptionsDigest(m1) != encodeOptionsDigest(m2) {
+		t.Fatal("ExtensionAliases digest depended on map order")
+	}
+}
+
+func TestPlainRelativeFileFastPathParity(t *testing.T) {
+	t.Parallel()
+
+	const root = "/rel-fast-path"
+	initial := map[string]string{
+		root + "/package.json":                          `{"name":"app","exports":{".":"./src/a.ts"}}`,
+		root + "/src/a.ts":                              "export {};",
+		root + "/src/package.json":                      `{"name":"nested"}`,
+		root + "/src/package.ts":                        "export const pkg = 1;",
+		root + "/src/util.ts":                           "export {};",
+		root + "/src/util.js":                           "export {};",
+		root + "/src/only-ts.ts":                        "export {};",
+		root + "/src/only-js.js":                        "export {};",
+		root + "/src/exact-no-ext":                      "export {};",
+		root + "/src/style.css":                         "body {}",
+		root + "/src/types.d.ts":                        "export type T = 1;",
+		root + "/src/types.ts":                          "export const t = 1;",
+		root + "/src/multi.test.ts":                     "export {};",
+		root + "/src/double.ts.js":                      "export {};",
+		root + "/src/dir-only/package.json":             `{"main":"./entry.js"}`,
+		root + "/src/dir-only/entry.js":                 "export {};",
+		root + "/src/dir-and-file.js":                   "export {};",
+		root + "/src/dir-and-file/package.json":         `{"main":"./inner.js"}`,
+		root + "/src/dir-and-file/inner.js":             "export {};",
+		root + "/src/index.js":                          "export {};",
+		root + "/shared/helper.tsx":                     "export {};",
+		root + "/node_modules/bad-pkg/package.json":     `{invalid`,
+		root + "/node_modules/bad-pkg/ok.js":            "export {};",
+		root + "/node_modules/bad-pkg/importer.js":      "export {};",
+	}
+
+	fsys := newCountingOverlayFS(initial)
+	p := programForCountingFS(t, fsys, root, root+"/src/a.ts")
+
+	optionSets := []struct {
+		name string
+		opts Options
+	}{
+		{
+			name: "default",
+			opts: Options{},
+		},
+		{
+			name: "ts-fallback",
+			opts: Options{
+				Extensions: []string{".ts", ".tsx", ".d.ts", ".js", ".jsx", ".json", ".node"},
+				ExtensionAliases: map[string][]string{
+					".js": {".ts", ".tsx", ".d.ts", ".js"},
+					".ts": {".ts", ".d.ts", ".js"},
+				},
+				MainFields:          []MainField{{Name: []string{"types"}, ForceRelative: true}, {Name: []string{"main"}, ForceRelative: true}},
+				LiteralPaths:        true,
+				PreserveSymlinks:    true,
+				NodeMain:            true,
+				AliasPackageTargets: true,
+			},
+		},
+		{
+			name: "fully-specified",
+			opts: Options{
+				Extensions:       []string{".ts", ".js"},
+				ExtensionAliases: map[string][]string{".js": {".ts", ".js"}},
+				FullySpecified:   true,
+			},
+		},
+		{
+			name: "no-directory",
+			opts: Options{
+				Extensions:  []string{".js"},
+				NoDirectory: true,
+			},
+		},
+		{
+			name: "empty-extensions",
+			opts: Options{
+				Extensions: []string{},
+			},
+		},
+		{
+			name: "ts-alias-without-self",
+			opts: Options{
+				Extensions:          []string{".ts", ".js"},
+				ExtensionAliases:    map[string][]string{".ts": {".tsx"}},
+				AliasPackageTargets: true,
+			},
+		},
+		{
+			name: "non-alias-pkg-targets-js-alias",
+			opts: Options{
+				Extensions:          []string{".ts", ".js"},
+				ExtensionAliases:    map[string][]string{".js": {".ts"}},
+				AliasPackageTargets: false,
+			},
+		},
+		{
+			name: "json-extension-alias-package-json",
+			opts: Options{
+				Extensions:       []string{".ts", ".json", ".js"},
+				ExtensionAliases: map[string][]string{".json": {".ts", ".json"}},
+			},
+		},
+	}
+
+	requests := []struct {
+		importer string
+		spec     string
+	}{
+		{root + "/src/a.ts", "./util"},
+		{root + "/src/a.ts", "./util.ts"},
+		{root + "/src/a.ts", "./util.js"},
+		{root + "/src/a.ts", "./package.json"},
+		{root + "/src/a.ts", "./only-ts.js"},
+		{root + "/src/a.ts", "./only-ts"},
+		{root + "/src/a.ts", "./only-js.js"},
+		{root + "/src/a.ts", "./only-js"},
+		{root + "/src/a.ts", "./exact-no-ext"},
+		{root + "/src/a.ts", "./style.css"},
+		{root + "/src/a.ts", "./types.d.ts"},
+		{root + "/src/a.ts", "./multi.test.ts"},
+		{root + "/src/a.ts", "./double.ts"},
+		{root + "/src/a.ts", "./dir-only"},
+		{root + "/src/a.ts", "./dir-only/"},
+		{root + "/src/a.ts", "./dir-and-file"},
+		{root + "/src/a.ts", "./dir-and-file/"},
+		{root + "/src/a.ts", "./index"},
+		{root + "/src/a.ts", "./index.js"},
+		{root + "/src/a.ts", "."},
+		{root + "/src/a.ts", ".."},
+		{root + "/src/a.ts", "../shared/helper"},
+		{root + "/src/a.ts", "../shared/helper.tsx"},
+		{root + "/src/a.ts", "./util.js?raw#frag"},
+		{root + "/src/a.ts", "./missing"},
+		{root + "/src/a.ts", "./missing.ts"},
+		{root + "/node_modules/bad-pkg/importer.js", "./ok.js"},
+	}
+
+	for _, optSet := range optionSets {
+		opts := defaultOptions(optSet.opts)
+		for _, req := range requests {
+			// Compare full resolver.resolve (which takes the plain relative fast path
+			// when eligible) against direct resolver.resolveRequest (slow DefaultResolver).
+			fastResolver := nodeResolver{program: p, fileName: req.importer, options: opts}
+			gotFast := fastResolver.resolve(req.spec)
+
+			slowResolver := nodeResolver{program: p, fileName: req.importer, options: opts}
+			gotSlow := slowResolver.resolveRequest(req.spec)
+			if idx := strings.IndexAny(req.spec, "?#"); idx > 0 && !opts.LiteralPaths && gotSlow.Path != "" {
+				gotSlow.ResourceSuffix = req.spec[idx:]
+			}
+			if gotFast != gotSlow {
+				t.Errorf("[%s] %q from %s:\n  fast=%+v\n  slow=%+v", optSet.name, req.spec, req.importer, gotFast, gotSlow)
+			}
+		}
+	}
+
+	// Verify fast path does NOT read ancestor package.json on a direct relative hit.
+	fsys.mu.Lock()
+	clear(fsys.reads)
+	fsys.mu.Unlock()
+	tsOpts := PrepareOptions(optionSets[1].opts)
+	got := tsOpts.Resolve(p, "./only-ts.js", root+"/src/a.ts")
+	if got.Error != "" || got.Path != root+"/src/only-ts.ts" {
+		t.Fatalf("fast path Resolve(./only-ts.js) = %+v, want %s/src/only-ts.ts", got, root)
+	}
+	if reads := fsys.readCount(root + "/package.json"); reads != 0 {
+		t.Fatalf("plain relative fast path read ancestor package.json %d times, want 0", reads)
+	}
+
+	// Verify Realpath vs PreserveSymlinks on real disk symlinks.
+	t.Run("symlink realpath parity", func(t *testing.T) {
+		t.Parallel()
+		tmpDir := t.TempDir()
+		realFile := filepath.Join(tmpDir, "real.js")
+		linkFile := filepath.Join(tmpDir, "link.js")
+		importer := filepath.Join(tmpDir, "importer.js")
+		if err := os.WriteFile(realFile, []byte("export {};"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(importer, []byte("export {};"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(realFile, linkFile); err != nil {
+			if runtime.GOOS == "windows" {
+				t.Skipf("symlink unavailable: %v", err)
+			}
+			t.Fatal(err)
+		}
+		normDir := tspath.NormalizePath(tmpDir)
+		normImporter := tspath.NormalizePath(importer)
+		normLink := tspath.NormalizePath(linkFile)
+		diskFS := osvfs.FS()
+		diskProg := programForCountingFS(t, diskFS, normDir, normImporter)
+		wantReal := diskFS.Realpath(tspath.RootedPathFromAbsolute(normLink)).AsString()
+
+		gotResolved := Resolve(diskProg, "./link.js", normImporter, Options{PreserveSymlinks: false})
+		if gotResolved.Error != "" || gotResolved.Path != wantReal {
+			t.Fatalf("PreserveSymlinks=false: got %+v, want %q", gotResolved, wantReal)
+		}
+		gotPreserved := Resolve(diskProg, "./link.js", normImporter, Options{PreserveSymlinks: true})
+		if gotPreserved.Error != "" || gotPreserved.Path != normLink {
+			t.Fatalf("PreserveSymlinks=true: got %+v, want %q", gotPreserved, normLink)
+		}
+	})
+}
+
+func BenchmarkResolvePlainRelativeFile(b *testing.B) {
+	const root = "/rel-bench"
+	initial := map[string]string{
+		root + "/entry.ts":      "export {};",
+		root + "/src/a.ts":      "export {};",
+		root + "/src/target.ts": "export {};",
+		root + "/package.json":  `{"name":"app","main":"./entry.ts"}`,
+	}
+	fsys := newCountingOverlayFS(initial)
+	p := programForCountingFS(b, fsys, root, root+"/entry.ts")
+	opts := PrepareOptions(Options{
+		Extensions: []string{".ts", ".tsx", ".d.ts", ".js", ".jsx", ".json", ".node"},
+		ExtensionAliases: map[string][]string{
+			".js": {".ts", ".tsx", ".d.ts", ".js"},
+			".ts": {".ts", ".d.ts", ".js"},
+		},
+		MainFields:          []MainField{{Name: []string{"types"}, ForceRelative: true}, {Name: []string{"main"}, ForceRelative: true}},
+		LiteralPaths:        true,
+		PreserveSymlinks:    true,
+		NodeMain:            true,
+		AliasPackageTargets: true,
+	})
+
+	b.Run("cold-fast-path", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			got := opts.ResolveWithFS(p, fsys, "./target.js", root+"/src/a.ts")
+			if got.Error != "" {
+				b.Fatal(got.Error)
+			}
+		}
+	})
+
+	b.Run("cold-slow-path-baseline", func(b *testing.B) {
+		rawOpts := opts.options
+		b.ReportAllocs()
+		for b.Loop() {
+			r := nodeResolver{program: p, fs: fsys, fileName: root + "/src/__import__.js", options: rawOpts}
+			got := r.resolveRequest("./target.js")
+			if got.Error != "" {
+				b.Fatal(got.Error)
+			}
+		}
+	})
+
+	b.Run("prepared-cache-hit-sibling", func(b *testing.B) {
+		if got := opts.Resolve(p, "./target.js", root+"/src/a.ts"); got.Error != "" {
+			b.Fatal(got.Error)
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			got := opts.Resolve(p, "./target.js", root+"/src/b.ts")
+			if got.Error != "" {
+				b.Fatal(got.Error)
+			}
+		}
+	})
+
+	b.Run("raw-options-cache-hit", func(b *testing.B) {
+		rawOpts := Options{
+			Extensions:       []string{".ts", ".tsx", ".d.ts", ".js", ".jsx", ".json", ".node"},
+			ExtensionAliases: map[string][]string{".js": {".ts", ".tsx", ".d.ts", ".js"}},
+			MainFields:       []MainField{{Name: []string{"main"}, ForceRelative: true}},
+		}
+		if got := Resolve(p, "./target.js", root+"/src/a.ts", rawOpts); got.Error != "" {
+			b.Fatal(got.Error)
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			got := Resolve(p, "./target.js", root+"/src/b.ts", rawOpts)
+			if got.Error != "" {
+				b.Fatal(got.Error)
+			}
+		}
+	})
 }
