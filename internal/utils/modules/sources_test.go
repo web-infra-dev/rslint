@@ -4,6 +4,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"unsafe"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/binder"
@@ -407,5 +408,85 @@ func TestImportAttributesCanonicalizeLineContinuedSurrogatePairs(t *testing.T) {
 	}
 	if got := sources[3].Attributes().State; got != AttributesInvalid {
 		t.Errorf("duplicate surrogate-split attribute state = %v, want AttributesInvalid", got)
+	}
+}
+
+func stringAliasesBuffer(s, backing string) bool {
+	if s == "" || backing == "" {
+		return false
+	}
+	base := uintptr(unsafe.Pointer(unsafe.StringData(backing)))
+	end := base + uintptr(len(backing))
+	ptr := uintptr(unsafe.Pointer(unsafe.StringData(s)))
+	return ptr >= base && ptr < end
+}
+
+func TestImportAttributesDetached(t *testing.T) {
+	t.Parallel()
+
+	file := parseModuleSpecifierCacheFile(`
+		import none from "./a";
+		import empty from "./a" with {};
+		import staticAttrs from "./a" with { type: "json", mode: "strict" };
+		import("./a", options);
+		import invalid from "./a" with { type: "json", type: "text" };
+	`)
+	text := file.Text()
+	sources := Collect(file, ESModuleReferences)
+	if len(sources) != 5 {
+		t.Fatalf("collected %d sources, want 5", len(sources))
+	}
+
+	var arenaBuf []byte
+	intern := func(s string) string {
+		if s == "" {
+			return ""
+		}
+		if len(arenaBuf)+len(s) > cap(arenaBuf) {
+			next := make([]byte, 0, max(256, len(s)))
+			arenaBuf = next
+		}
+		start := len(arenaBuf)
+		arenaBuf = append(arenaBuf, s...)
+		return unsafe.String(&arenaBuf[start], len(s))
+	}
+
+	for i, src := range sources {
+		orig := src.Attributes()
+		for _, mode := range []struct {
+			name   string
+			intern func(string) string
+		}{
+			{name: "arena", intern: intern},
+			{name: "nil-clone", intern: nil},
+		} {
+			detached := orig.Detached(mode.intern)
+			if detached.Node != nil {
+				t.Errorf("source %d (%s): Detached retained Node != nil", i, mode.name)
+			}
+			if detached.State != orig.State {
+				t.Errorf("source %d (%s): State = %v, want %v", i, mode.name, detached.State, orig.State)
+			}
+			if detached.Key() != orig.Key() {
+				t.Errorf("source %d (%s): Key() = %q, want %q", i, mode.name, detached.Key(), orig.Key())
+			}
+			if stringAliasesBuffer(detached.Key(), text) {
+				t.Errorf("source %d (%s): Key() aliases file.Text()", i, mode.name)
+			}
+			if !reflect.DeepEqual(detached.Entries(), orig.Entries()) {
+				t.Errorf("source %d (%s): Entries() = %+v, want %+v", i, mode.name, detached.Entries(), orig.Entries())
+			}
+			for _, entry := range detached.Entries() {
+				if stringAliasesBuffer(entry.Name, text) {
+					t.Errorf("source %d (%s): entry Name %q aliases file.Text()", i, mode.name, entry.Name)
+				}
+				if stringAliasesBuffer(entry.Value, text) {
+					t.Errorf("source %d (%s): entry Value %q aliases file.Text()", i, mode.name, entry.Value)
+				}
+				if val, ok := detached.Value(entry.Name); !ok || val != entry.Value {
+					t.Errorf("source %d (%s): Value(%q) = (%q, %v), want (%q, true)", i, mode.name, entry.Name, val, ok, entry.Value)
+				}
+			}
+		}
 	}
 }
