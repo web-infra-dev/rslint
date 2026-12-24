@@ -54,6 +54,10 @@ class A extends B {
 }
 ```
 
+## Differences from upstream
+
+For left-associated `||` chains feeding into `??` (for example `((a || b) || super()) ?? this`), rslint tracks truthy, falsy, and nullish short-circuit outcomes uniformly and does not report `this` (a truthy `a || b` skips `this`, and otherwise `super()` runs first). ESLint's code-path analysis reports `this` for `((a || b) || super()) ?? this` even though it accepts `(a || (b || super())) ?? this`.
+
 ## Original Documentation
 
 - [ESLint: no-this-before-super](https://eslint.org/docs/latest/rules/no-this-before-super)
