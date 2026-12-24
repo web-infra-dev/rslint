@@ -23,6 +23,13 @@ func TestNoNonNullAssertedOptionalChainRule(t *testing.T) {
 		{Code: `foo?.bar!.baz;`},
 		{Code: `foo?.bar!();`},
 		{Code: `foo?.['bar']!.baz;`},
+		// Non-null assertion continued by `?.` or chained `!` before continuation
+		{Code: `foo?.bar!?.baz;`},
+		{Code: `foo?.bar!?.();`},
+		{Code: `foo?.bar!?.[0];`},
+		{Code: `foo?.bar!!.baz;`},
+		{Code: `foo?.bar!!?.baz;`},
+		{Code: `foo?.bar!?.baz!?.qux;`},
 	}, []rule_tester.InvalidTestCase{
 		// End of chain: foo?.bar!
 		{
@@ -189,6 +196,109 @@ func TestNoNonNullAssertedOptionalChainRule(t *testing.T) {
 						{
 							MessageId: "suggestRemovingNonNull",
 							Output:    `(foo?.bar)()`,
+						},
+					},
+				},
+			},
+		},
+		// Chained non-null assertions at end of optional chain report only the outer assertion
+		{
+			Code: `foo?.bar!!;`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "noNonNullOptionalChain",
+					Line:      1,
+					Column:    1,
+					EndColumn: 11,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{
+							MessageId: "suggestRemovingNonNull",
+							Output:    `foo?.bar!;`,
+						},
+					},
+				},
+			},
+		},
+		{
+			Code: `foo?.bar!!!;`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "noNonNullOptionalChain",
+					Line:      1,
+					Column:    1,
+					EndColumn: 12,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{
+							MessageId: "suggestRemovingNonNull",
+							Output:    `foo?.bar!!;`,
+						},
+					},
+				},
+			},
+		},
+		{
+			Code: `foo?.bar!.baz!;`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "noNonNullOptionalChain",
+					Line:      1,
+					Column:    1,
+					EndColumn: 15,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{
+							MessageId: "suggestRemovingNonNull",
+							Output:    `foo?.bar!.baz;`,
+						},
+					},
+				},
+			},
+		},
+		{
+			Code: `foo?.bar!?.baz!;`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "noNonNullOptionalChain",
+					Line:      1,
+					Column:    1,
+					EndColumn: 16,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{
+							MessageId: "suggestRemovingNonNull",
+							Output:    `foo?.bar!?.baz;`,
+						},
+					},
+				},
+			},
+		},
+		{
+			Code: `(foo?.bar)!?.baz;`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "noNonNullOptionalChain",
+					Line:      1,
+					Column:    1,
+					EndColumn: 12,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{
+							MessageId: "suggestRemovingNonNull",
+							Output:    `(foo?.bar)?.baz;`,
+						},
+					},
+				},
+			},
+		},
+		{
+			Code: `(foo?.bar)!!;`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "noNonNullOptionalChain",
+					Line:      1,
+					Column:    1,
+					EndColumn: 12,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{
+							MessageId: "suggestRemovingNonNull",
+							Output:    `(foo?.bar)!;`,
 						},
 					},
 				},

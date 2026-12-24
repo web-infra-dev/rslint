@@ -256,6 +256,40 @@ function* foo(): Generator<number, void, Error> {
       `,
 			Options: map[string]interface{}{"allowThrowingAny": false},
 		},
+		// allowRethrowing with parenthesized thrown expression, callback, or promise callee
+		{
+			Code: `
+try {} catch (e) {
+  throw (e);
+}
+try {} catch (e) {
+  throw ((e));
+}
+Promise.reject().catch((e => {
+  throw e;
+}));
+Promise.reject().catch(((e => {
+  throw (e);
+})));
+(Promise.reject().catch)(e => {
+  throw e;
+});
+(Promise.reject().then)(null, (e => {
+  throw (e);
+}));
+Promise.reject().catch((e: unknown) => {
+  throw (e);
+});
+Promise.reject().then(null, (e: unknown) => {
+  throw (e);
+});
+      `,
+			Options: map[string]interface{}{
+				"allowRethrowing":      true,
+				"allowThrowingAny":     false,
+				"allowThrowingUnknown": false,
+			},
+		},
 	}, []rule_tester.InvalidTestCase{
 		{
 			Code: "throw undefined;",
@@ -803,6 +837,75 @@ async function foo() {
 }
       `,
 			Options: map[string]interface{}{"allowThrowingAny": false},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "object",
+				},
+			},
+		},
+		// Defaulted or destructured rejection handler parameters are not simple rethrows
+		{
+			Code: `
+Promise.reject().catch((e: string = 'fallback') => {
+  throw (e);
+});
+      `,
+			Options: map[string]interface{}{
+				"allowRethrowing":      true,
+				"allowThrowingAny":     false,
+				"allowThrowingUnknown": false,
+			},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "object",
+				},
+			},
+		},
+		{
+			Code: `
+Promise.reject().then(null, (e: string = 'fallback') => {
+  throw (e);
+});
+      `,
+			Options: map[string]interface{}{
+				"allowRethrowing":      true,
+				"allowThrowingAny":     false,
+				"allowThrowingUnknown": false,
+			},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "object",
+				},
+			},
+		},
+		{
+			Code: `
+Promise.reject().catch((e: unknown = 'fallback') => {
+  throw e;
+});
+      `,
+			Options: map[string]interface{}{
+				"allowRethrowing":      true,
+				"allowThrowingAny":     false,
+				"allowThrowingUnknown": false,
+			},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "object",
+				},
+			},
+		},
+		{
+			Code: `
+Promise.reject().catch(({ e }: { e: string }) => {
+  throw e;
+});
+      `,
+			Options: map[string]interface{}{
+				"allowRethrowing":      true,
+				"allowThrowingAny":     false,
+				"allowThrowingUnknown": false,
+			},
 			Errors: []rule_tester.InvalidTestCaseError{
 				{
 					MessageId: "object",

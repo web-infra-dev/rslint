@@ -1287,3 +1287,908 @@ function f({ a }: { a: string | null }) {
 		},
 	)
 }
+
+func TestNoUselessDefaultAssignmentVariadicTuplesAndDestructuringAssignments(t *testing.T) {
+	rule_tester.RunRuleTester(
+		fixtures.GetRootDir(),
+		"tsconfig.json",
+		t,
+		&NoUselessDefaultAssignmentRule,
+		[]rule_tester.ValidTestCase{
+			// Variadic tuple element `...T` may expand to 0 elements, so index 1 is optional.
+			{Code: `
+function f<T extends string[]>(x: [...T, number]) {
+  const [a, b = 0] = x;
+  return [a, b];
+}
+`},
+			// Variadic `...T` whose element type can be undefined makes index 0 potentially undefined too.
+			{Code: `
+function f<T extends (string | undefined)[]>(x: [...T, number]) {
+  const [a = 'x', b = 0] = x;
+  return [a, b];
+}
+`},
+			{Code: `
+function f<T extends unknown[]>(x: [...T, number]) {
+  const [a = 'x', b = 0] = x;
+  return [a, b];
+}
+`},
+			{Code: `
+function f<T extends string[]>(x: [...T]) {
+  const [a = 'x'] = x;
+  return a;
+}
+`},
+			{Code: `
+function f<T extends string[]>(x: [number, ...T]) {
+  const [a, b = 'x'] = x;
+  return [a, b];
+}
+`},
+			// Generic variadic spreads (`...T`) can always be instantiated with an intersection
+			// subtype (e.g. `[number] & { tag?: string }`), which TypeScript's TupleNormalizer
+			// degrades to a 0-length rest array (`tsc --strict` accepts `['key']`).
+			{Code: `
+function f<T extends number[]>(xs: [string, ...T]) {
+  const [, x = 42] = xs;
+  return x;
+}
+`},
+			{Code: `
+function f<T extends [number]>(xs: [string, ...T]) {
+  const [, x = 42] = xs;
+  return x;
+}
+`},
+			{Code: `
+function f<T extends [number, string]>(xs: [string, ...T]) {
+  const [, x = 42, y = 'a'] = xs;
+  return [x, y];
+}
+`},
+			{Code: `
+function f<T extends [number?]>(xs: [string, ...T]) {
+  const [, x = 42] = xs;
+  return x;
+}
+`},
+			{Code: `
+function f<T extends [number | undefined]>(xs: [string, ...T]) {
+  const [, x = 42] = xs;
+  return x;
+}
+`},
+			{Code: `
+function f<T extends [number] | [string, boolean]>(xs: [string, ...T]) {
+  const [, x = 42, y = true] = xs;
+  return [x, y];
+}
+`},
+			{Code: `
+function f<T extends [number, string | undefined]>(xs: [string, ...T]) {
+  const [, x = 42, y = 'a'] = xs;
+  return [x, y];
+}
+`},
+			{Code: `
+function f<T extends [number] | number[]>(xs: [string, ...T]) {
+  const [, x = 42] = xs;
+  return x;
+}
+`},
+			{Code: `
+function f<T extends [string?]>(xs: [...T, number]) {
+  const [a = 'x'] = xs;
+  return a;
+}
+`},
+			// Required elements sandwiched between two variadic spreads collapse into a single
+			// rest element when both spreads instantiate to intersection subtypes (`['key']` compiles).
+			{Code: `
+function f<T extends [number], U extends [number]>(xs: [string, ...T, boolean, ...U]) {
+  const [, x = 42] = xs;
+  return x;
+}
+`},
+			// Intersection tuple spreads and double variadic spreads also degrade to rest arrays.
+			{Code: `
+function f<T extends [number] & { tag?: string }>(xs: [string, ...T]) {
+  const [, x = 42] = xs;
+  return x;
+}
+`},
+			{Code: `
+type Pair = [number, number] & { tag?: string };
+function f<T extends Pair>(xs: [string, ...T]) {
+  const [, , x = 42] = xs;
+  return x;
+}
+`},
+			{Code: `
+type Segment = [number, ...number[], number];
+function f<T extends Segment>(xs: [...T, ...T]) {
+  const [x = 42, y = 43, z = 44] = xs;
+  return [x, y, z];
+}
+`},
+			// Two variadic spreads before a trailing required element guarantee only length 1 (`[true]` compiles).
+			{Code: `
+function f<A extends [] | [0], B extends [undefined, number, number]>(xs: [...A, ...B, boolean]) {
+  const [, , x = 42] = xs;
+  return x;
+}
+`},
+			{Code: `
+function f<A extends [] | [0], B extends [number, undefined, number]>(xs: [...A, ...B, boolean]) {
+  const [, , x = 42] = xs;
+  return x;
+}
+`},
+			{Code: `
+function f<A extends [] | [0], B extends [undefined] | [number, number]>(xs: [...A, ...B, boolean]) {
+  const [, x = 42] = xs;
+  return x;
+}
+`},
+			// Trailing required after variadic spread whose element type can be `undefined` stays valid.
+			{Code: `
+function f<T extends [number, undefined]>(xs: [string, ...T, boolean]) {
+  const [, x = 42] = xs;
+  return x;
+}
+`},
+			{Code: `
+function f<U, T extends [Partial<U>]>(xs: [string, ...T, boolean]) {
+  const [, x = {}] = xs;
+  return x;
+}
+`},
+			{Code: `
+function f<U extends string, T extends [number, U]>(xs: [string, ...T]) {
+  const [, , x = 'fallback'] = xs;
+  return x;
+}
+`},
+			{Code: `
+function f<O extends { a: string }, T extends [number, O['a']]>(xs: [string, ...T]) {
+  const [, , x = 'fallback'] = xs;
+  return x;
+}
+`},
+			// Concrete tuples with generic / constrained / indexed-access / void / any / unknown elements
+			// can evaluate to undefined at runtime and must NOT have defaults stripped.
+			{Code: `
+function f<U extends string | undefined>(xs: [number, U]) {
+  const [, x = 'fallback'] = xs;
+  return x;
+}
+`},
+			{Code: `
+function f<U>(xs: [number, U]) {
+  const [, x = 'fallback'] = xs;
+  return x;
+}
+`},
+			{Code: `
+function f<O extends { a?: string }>(xs: [number, O['a']]) {
+  const [, x = 'fallback'] = xs;
+  return x;
+}
+`},
+			{Code: `
+function f(xs: [number, void]) {
+  const [, x = 'fallback'] = xs;
+  return x;
+}
+`},
+			{Code: `
+function f(xs: [number, any]) {
+  const [, x = 'fallback'] = xs;
+  return x;
+}
+`},
+			{Code: `
+function f(xs: [number, unknown]) {
+  const [, x = 'fallback'] = xs;
+  return x;
+}
+`},
+			// Deferred `keyof` mapped types preserve `undefined` when their target can be `undefined`.
+			{Code: `
+function f<T>(xs: [Partial<T>]) {
+  const [a = {}] = xs;
+  return a;
+}
+`},
+			{Code: `
+function f<T>(xs: [Readonly<T>]) {
+  const [a = {}] = xs;
+  return a;
+}
+`},
+			{Code: `
+function f<T>(xs: [Required<T>]) {
+  const [a = {}] = xs;
+  return a;
+}
+`},
+			{Code: `
+function g<T extends object | undefined>(xs: [Partial<T>]) {
+  const [a = {}] = xs;
+  return a;
+}
+`},
+			{Code: `
+function h<T extends { a?: object }>(xs: [Partial<T['a']>]) {
+  const [a = {}] = xs;
+  return a;
+}
+`},
+			{Code: `
+function k<U, T extends Partial<U>[]>(xs: [...T, number]) {
+  const [a = {}] = xs;
+  return a;
+}
+`},
+			// Trailing `undefined` IS reachable at index 1 of `[...number[], number, undefined]`
+			{Code: `
+function f(xs: [...number[], number, undefined]) {
+  const [, b = 1] = xs;
+  return b;
+}
+`},
+			// Nested destructuring at or past optional, rest, or variadic tuple elements
+			// must NOT resolve `tupleArgs[elementIndex]` as a fixed required element.
+			{Code: `
+function f1(xs: [...[number][], [number?]]) {
+  const [[a = 0]] = xs;
+  return a;
+}
+`},
+			{Code: `
+function f2(xs: [...{ a: number }[], { a?: number }]) {
+  const [{ a = 0 }] = xs;
+  return a;
+}
+`},
+			{Code: `
+function f3(xs: [[number], ...[string][]]) {
+  const [, [a = 'x'] = []] = xs;
+  return a;
+}
+`},
+			{Code: `
+function f4(xs: [{ a: number }, ...{ b: string }[]]) {
+  const [, { b = 'x' } = {}] = xs;
+  return b;
+}
+`},
+			{Code: `
+function f5(xs: [string, ...{ a: number }[], { a?: number }]) {
+  const [, { a = 0 }] = xs;
+  return a;
+}
+`},
+			{Code: `
+function f6<T extends [[string]]>(xs: [[number], ...T]) {
+  const [, [a = 'x'] = []] = xs;
+  return a;
+}
+`},
+			// Rest bindings (`...[...]` / `...{...}`) represent the tail slice, not a single element.
+			{Code: `
+type Row = [...number[], number, number, string | undefined];
+function f(xs: [string, Row, number?]) {
+  const [key, ...[row, limit = 42]] = xs;
+  return limit;
+}
+`},
+			{Code: `
+function f(xs: [string, { id: number }]) {
+  const [key, ...{ 0: item = { id: 0 } }] = xs;
+  return item;
+}
+`},
+			// Nested destructuring at index 1 of `[...Item[], Item, Other]` mixes Item and Other.
+			{Code: `
+type Item = { id: number };
+type Other = { name: string };
+function f(xs: [...Item[], Item, Other]) {
+  const [, { id = 42 }] = xs;
+  return id;
+}
+`},
+			// Generic / nullable object property types inside destructuring can evaluate to undefined.
+			{Code: `
+type Item<U> = { id: U };
+function f<U extends number | undefined, T extends Item<U>[]>(xs: [...T, Item<U>]) {
+  const [{ id = 42 }] = xs;
+  return id;
+}
+`},
+			{Code: `
+function f<U extends number | undefined>({ id = 42 }: { id: U }) {
+  return id;
+}
+`},
+			{Code: `
+function f<U>({ id = 42 }: { id: U }) {
+  return id;
+}
+`},
+			// Array/nullable-object element with fallback initializer (`= {}` / `= []`) activates fallback when absent/empty.
+			{Code: `
+type Group = { id: number }[];
+function f<T extends Group[]>(xs: [...T, Group]) {
+  const [[{ id = 42 } = {}]] = xs;
+  return id;
+}
+`},
+			{Code: `
+function f(xs: { id: number }[]) {
+  const [{ id = 42 } = {}] = xs;
+  return id;
+}
+`},
+			{Code: `
+function f(xs: [string][]) {
+  const [[a = 'x'] = []] = xs;
+  return a;
+}
+`},
+			// Non-destructuring assignments and computed-key / nested RHS assignments are not AssignmentPatterns.
+			{Code: `
+let a: number | undefined;
+const x = (a = undefined);
+`},
+			{Code: `
+let a: any;
+let b: any;
+({ [a = undefined]: b } = {});
+`},
+			{Code: `
+let a: number | undefined;
+let b: number | undefined;
+({ a = (b = undefined) } = {});
+`},
+		},
+		[]rule_tester.InvalidTestCase{
+			// Index 0 of `[...T, number]` where `T extends string[]` is always `string | number`,
+			// while index 1 (`b = 0`) must NOT be reported or stripped.
+			{
+				Code: `
+function f<T extends string[]>(x: [...T, number]) {
+  const [a = 'x', b = 0] = x;
+  return [a, b];
+}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "uselessDefaultAssignment",
+						Line:      3,
+						Column:    14,
+						EndColumn: 17,
+					},
+				},
+				Output: []string{`
+function f<T extends string[]>(x: [...T, number]) {
+  const [a, b = 0] = x;
+  return [a, b];
+}
+`},
+			},
+			// Leading and trailing required elements around a non-undefined variadic spread ARE guaranteed
+			{
+				Code: `
+function f<T extends [number]>(xs: [string, ...T, boolean]) {
+  const [a = 'x', b = 42, c = true] = xs;
+  return [a, b, c];
+}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "uselessDefaultAssignment",
+						Line:      3,
+						Column:    14,
+						EndColumn: 17,
+					},
+					{
+						MessageId: "uselessDefaultAssignment",
+						Line:      3,
+						Column:    23,
+						EndColumn: 25,
+					},
+				},
+				Output: []string{`
+function f<T extends [number]>(xs: [string, ...T, boolean]) {
+  const [a, b, c = true] = xs;
+  return [a, b, c];
+}
+`},
+			},
+			{
+				Code: `
+function f<T extends string[]>(xs: [string, ...T, boolean]) {
+  const [a = 'x', b = 'y', c = true] = xs;
+  return [a, b, c];
+}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "uselessDefaultAssignment",
+						Line:      3,
+						Column:    14,
+						EndColumn: 17,
+					},
+					{
+						MessageId: "uselessDefaultAssignment",
+						Line:      3,
+						Column:    23,
+						EndColumn: 26,
+					},
+				},
+				Output: []string{`
+function f<T extends string[]>(xs: [string, ...T, boolean]) {
+  const [a, b, c = true] = xs;
+  return [a, b, c];
+}
+`},
+			},
+			// Leading required element before a variadic/intersection spread is still guaranteed non-undefined
+			{
+				Code: `
+type Pair = [number, number] & { tag?: string };
+function f<T extends Pair>(xs: [string, ...T]) {
+  const [x = 'a'] = xs;
+  return x;
+}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "uselessDefaultAssignment",
+						Line:      4,
+						Column:    14,
+						EndColumn: 17,
+					},
+				},
+				Output: []string{`
+type Pair = [number, number] & { tag?: string };
+function f<T extends Pair>(xs: [string, ...T]) {
+  const [x] = xs;
+  return x;
+}
+`},
+			},
+			// Trailing `undefined` is unreachable at index 0 of `[...number[], number, undefined]`
+			{
+				Code: `
+function f(xs: [...number[], number, undefined]) {
+  const [a = 1] = xs;
+  return a;
+}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "uselessDefaultAssignment",
+						Line:      3,
+						Column:    14,
+						EndColumn: 15,
+					},
+				},
+				Output: []string{`
+function f(xs: [...number[], number, undefined]) {
+  const [a] = xs;
+  return a;
+}
+`},
+			},
+			// Nested destructuring inside a leading required tuple element still reports
+			{
+				Code: `
+function f(xs: [[number], ...[string][]]) {
+  const [[a = 0]] = xs;
+  return a;
+}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "uselessDefaultAssignment",
+						Line:      3,
+						Column:    15,
+						EndColumn: 16,
+					},
+				},
+				Output: []string{`
+function f(xs: [[number], ...[string][]]) {
+  const [[a]] = xs;
+  return a;
+}
+`},
+			},
+			// Nested destructuring where every reachable element type at the slot is identical still reports
+			{
+				Code: `
+type Item = { id: number };
+function f(xs: [...Item[], Item]) {
+  const [{ id = 42 }] = xs;
+  return id;
+}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "uselessDefaultAssignment",
+						Line:      4,
+						Column:    17,
+						EndColumn: 19,
+					},
+				},
+				Output: []string{`
+type Item = { id: number };
+function f(xs: [...Item[], Item]) {
+  const [{ id }] = xs;
+  return id;
+}
+`},
+			},
+			{
+				Code: `
+function f(xs: [...{ id: number }[], { id: number }]) {
+  const [{ id = 42 }] = xs;
+  return id;
+}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "uselessDefaultAssignment",
+						Line:      3,
+						Column:    17,
+						EndColumn: 19,
+					},
+				},
+				Output: []string{`
+function f(xs: [...{ id: number }[], { id: number }]) {
+  const [{ id }] = xs;
+  return id;
+}
+`},
+			},
+			{
+				Code: `
+function f(xs: [...[number][], [number]]) {
+  const [[a = 0]] = xs;
+  return a;
+}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "uselessDefaultAssignment",
+						Line:      3,
+						Column:    15,
+						EndColumn: 16,
+					},
+				},
+				Output: []string{`
+function f(xs: [...[number][], [number]]) {
+  const [[a]] = xs;
+  return a;
+}
+`},
+			},
+			{
+				Code: `
+type Item = { id: number };
+type Other = { name: string };
+function f(xs: [...Item[], Item, Other]) {
+  const [{ id = 42 }] = xs;
+  return id;
+}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "uselessDefaultAssignment",
+						Line:      5,
+						Column:    17,
+						EndColumn: 19,
+					},
+				},
+				Output: []string{`
+type Item = { id: number };
+type Other = { name: string };
+function f(xs: [...Item[], Item, Other]) {
+  const [{ id }] = xs;
+  return id;
+}
+`},
+			},
+			// Non-nullable generic property inside tuple spread still reports
+			{
+				Code: `
+type Item<U> = { id: U };
+function f<U extends number, T extends Item<U>[]>(xs: [...T, Item<U>]) {
+  const [{ id = 42 }] = xs;
+  return id;
+}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "uselessDefaultAssignment",
+						Line:      4,
+						Column:    17,
+						EndColumn: 19,
+					},
+				},
+				Output: []string{`
+type Item<U> = { id: U };
+function f<U extends number, T extends Item<U>[]>(xs: [...T, Item<U>]) {
+  const [{ id }] = xs;
+  return id;
+}
+`},
+			},
+			// Non-empty tuple with useless outer fallback still reports both outer and inner defaults
+			{
+				Code: `
+type Item = { id: number };
+function f(xs: [...Item[], Item]) {
+  const [{ id = 42 } = {}] = xs;
+  return id;
+}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "uselessDefaultAssignment",
+						Line:      4,
+						Column:    24,
+						EndColumn: 26,
+					},
+					{
+						MessageId: "uselessDefaultAssignment",
+						Line:      4,
+						Column:    17,
+						EndColumn: 19,
+					},
+				},
+				Output: []string{`
+type Item = { id: number };
+function f(xs: [...Item[], Item]) {
+  const [{ id }] = xs;
+  return id;
+}
+`},
+			},
+			// Concrete tuples with non-undefined constrained generic and non-optional indexed-access elements still report
+			{
+				Code: `
+function f<U extends string>(xs: [number, U]) {
+  const [, x = 'fallback'] = xs;
+  return x;
+}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "uselessDefaultAssignment",
+						Line:      3,
+						Column:    16,
+						EndColumn: 26,
+					},
+				},
+				Output: []string{`
+function f<U extends string>(xs: [number, U]) {
+  const [, x] = xs;
+  return x;
+}
+`},
+			},
+			{
+				Code: `
+function f<O extends { a: string }>(xs: [number, O['a']]) {
+  const [, x = 'fallback'] = xs;
+  return x;
+}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "uselessDefaultAssignment",
+						Line:      3,
+						Column:    16,
+						EndColumn: 26,
+					},
+				},
+				Output: []string{`
+function f<O extends { a: string }>(xs: [number, O['a']]) {
+  const [, x] = xs;
+  return x;
+}
+`},
+			},
+			// Mapped types whose target cannot be `undefined` (object-constrained, concrete, or fixed-key) still report
+			{
+				Code: `
+function f<T extends object>(xs: [Partial<T>]) {
+  const [a = {}] = xs;
+  return a;
+}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "uselessDefaultAssignment",
+						Line:      3,
+						Column:    14,
+						EndColumn: 16,
+					},
+				},
+				Output: []string{`
+function f<T extends object>(xs: [Partial<T>]) {
+  const [a] = xs;
+  return a;
+}
+`},
+			},
+			{
+				Code: `
+function f(xs: [Partial<{ a: number }>]) {
+  const [a = {}] = xs;
+  return a;
+}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "uselessDefaultAssignment",
+						Line:      3,
+						Column:    14,
+						EndColumn: 16,
+					},
+				},
+				Output: []string{`
+function f(xs: [Partial<{ a: number }>]) {
+  const [a] = xs;
+  return a;
+}
+`},
+			},
+			{
+				Code: `
+function f<T>(xs: [{ [K in 'a']: T }]) {
+  const [a = {}] = xs;
+  return a;
+}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "uselessDefaultAssignment",
+						Line:      3,
+						Column:    14,
+						EndColumn: 16,
+					},
+				},
+				Output: []string{`
+function f<T>(xs: [{ [K in 'a']: T }]) {
+  const [a] = xs;
+  return a;
+}
+`},
+			},
+			// Destructuring assignment defaults with `= undefined`
+			{
+				Code: `
+let a: number | undefined;
+({ a = undefined } = {});
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "uselessUndefined",
+						Line:      3,
+						Column:    8,
+						EndColumn: 17,
+					},
+				},
+				Output: []string{`
+let a: number | undefined;
+({ a } = {});
+`},
+			},
+			{
+				Code: `
+let a: number | undefined;
+[a = undefined] = [];
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "uselessUndefined",
+						Line:      3,
+						Column:    6,
+						EndColumn: 15,
+					},
+				},
+				Output: []string{`
+let a: number | undefined;
+[a] = [];
+`},
+			},
+			{
+				Code: `
+let b: number | undefined;
+({ a: b = undefined } = {});
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "uselessUndefined",
+						Line:      3,
+						Column:    11,
+						EndColumn: 20,
+					},
+				},
+				Output: []string{`
+let b: number | undefined;
+({ a: b } = {});
+`},
+			},
+			{
+				Code: `
+let a: number | undefined;
+([{ a = undefined } = undefined] = []);
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "uselessUndefined",
+						Line:      3,
+						Column:    23,
+						EndColumn: 32,
+					},
+					{
+						MessageId: "uselessUndefined",
+						Line:      3,
+						Column:    9,
+						EndColumn: 18,
+					},
+				},
+				Output: []string{`
+let a: number | undefined;
+([{ a }] = []);
+`},
+			},
+			{
+				Code: `
+declare const arr: { a?: number }[];
+let a: number | undefined;
+for ({ a = undefined } of arr) {}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "uselessUndefined",
+						Line:      4,
+						Column:    12,
+						EndColumn: 21,
+					},
+				},
+				Output: []string{`
+declare const arr: { a?: number }[];
+let a: number | undefined;
+for ({ a } of arr) {}
+`},
+			},
+			{
+				Code: `
+declare const arr: [number?][];
+let a: number | undefined;
+for ([a = undefined] of arr) {}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "uselessUndefined",
+						Line:      4,
+						Column:    11,
+						EndColumn: 20,
+					},
+				},
+				Output: []string{`
+declare const arr: [number?][];
+let a: number | undefined;
+for ([a] of arr) {}
+`},
+			},
+		},
+	)
+}

@@ -119,16 +119,17 @@ func (f preferFunctionTypeFixer) interfaceHeader(
 	}
 	parameters := declaration.TypeParameters.Nodes
 	lastParameter := parameters[len(parameters)-1]
-	lastParameterEnd := utils.TrimNodeTextRange(f.sourceFile, lastParameter).End()
-	greaterThanPosition := lastParameterEnd
-	for greaterThanPosition < len(f.sourceText) && f.sourceText[greaterThanPosition] != '>' {
-		greaterThanPosition++
-	}
-	if greaterThanPosition < len(f.sourceText) {
-		greaterThanPosition++
+	greaterThanEnd := lastParameter.End()
+	sourceScanner := scanner.GetScannerForSourceFile(f.sourceFile, lastParameter.End())
+	for sourceScanner.Token() != ast.KindEndOfFile && sourceScanner.TokenStart() < declaration.End() {
+		if sourceScanner.Token() == ast.KindGreaterThanToken {
+			greaterThanEnd = sourceScanner.TokenEnd()
+			break
+		}
+		sourceScanner.Scan()
 	}
 	nameStart := utils.TrimNodeTextRange(f.sourceFile, declaration.Name()).Pos()
-	return f.sourceText[nameStart:greaterThanPosition]
+	return f.sourceText[nameStart:greaterThanEnd]
 }
 
 func (f preferFunctionTypeFixer) fixes(member *ast.Node, node *ast.Node) []rule.RuleFix {
@@ -152,14 +153,11 @@ func (f preferFunctionTypeFixer) fixes(member *ast.Node, node *ast.Node) []rule.
 	text := f.sourceText[memberStart:memberEnd]
 
 	returnTypeStart := utils.TrimNodeTextRange(f.sourceFile, returnType).Pos()
-	colonPosition := returnTypeStart - 1
-	for colonPosition >= memberStart && f.sourceText[colonPosition] != ':' {
-		colonPosition--
-	}
-	if colonPosition < memberStart {
+	colonToken, ok := utils.PreviousTokenBefore(f.sourceFile, member, returnTypeStart)
+	if !ok || colonToken.Kind != ast.KindColonToken || colonToken.Start < memberStart {
 		return nil
 	}
-	colonOffset := colonPosition - memberStart
+	colonOffset := colonToken.Start - memberStart
 
 	suggestion := text[:colonOffset] + " =>" + text[colonOffset+1:]
 	lastCharacter := ""

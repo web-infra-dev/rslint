@@ -1213,6 +1213,94 @@ type Foo = () => void;
 				},
 			},
 		},
+
+		// ---- Comments containing `>` in type parameter list or `:` before return type
+		//      must not confuse token lookup during autofix.
+		{
+			Code: `
+interface Foo<T /* a => b */> {
+  (): void;
+}
+      `,
+			Output: []string{`
+type Foo<T /* a => b */> = () => void;
+      `},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "functionTypeOverCallableType",
+					Line:      3,
+					Column:    3,
+				},
+			},
+		},
+		{
+			Code: `
+interface Foo<T, /* a > b */> {
+  (): void;
+}
+      `,
+			Output: []string{`
+type Foo<T, /* a > b */> = () => void;
+      `},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "functionTypeOverCallableType",
+					Line:      3,
+					Column:    3,
+				},
+			},
+		},
+		{
+			Code: `
+interface Bar {
+  (): /* return: value */ void;
+}
+      `,
+			Output: []string{`
+type Bar = () => /* return: value */ void;
+      `},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "functionTypeOverCallableType",
+					Line:      3,
+					Column:    3,
+				},
+			},
+		},
+		{
+			Code: `
+interface Baz {
+  () /* a: b */ : /* return: value */ void;
+}
+      `,
+			Output: []string{`
+type Baz = () /* a: b */  => /* return: value */ void;
+      `},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "functionTypeOverCallableType",
+					Line:      3,
+					Column:    3,
+				},
+			},
+		},
+		{
+			Code: `
+type Qux = {
+  (a: string): /* return: value */ number;
+};
+      `,
+			Output: []string{`
+type Qux = (a: string) => /* return: value */ number;
+      `},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "functionTypeOverCallableType",
+					Line:      3,
+					Column:    3,
+				},
+			},
+		},
 	})
 }
 

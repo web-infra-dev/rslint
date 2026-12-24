@@ -114,7 +114,7 @@ arr.reduce<string | undefined>(acc => acc, arr.shift());
 		},
 		{
 			Code:   "[1, 2, 3].reduce((a, s) => a.concat(s * 2), [] as number[]);",
-			Output: []string{"[1, 2, 3].reduce< number[]>((a, s) => a.concat(s * 2), []);"},
+			Output: []string{"[1, 2, 3].reduce<number[]>((a, s) => a.concat(s * 2), []);"},
 			Errors: []rule_tester.InvalidTestCaseError{
 				{
 					MessageId: "preferTypeParameter",
@@ -125,7 +125,7 @@ arr.reduce<string | undefined>(acc => acc, arr.shift());
 		},
 		{
 			Code:   "[1, 2, 3].reduce((a, s) => a.concat(s * 2), <number[]>[]);",
-			Output: []string{"[1, 2, 3].reduce<number[]>((a, s) => a.concat(s * 2),[]);"},
+			Output: []string{"[1, 2, 3].reduce<number[]>((a, s) => a.concat(s * 2), []);"},
 			Errors: []rule_tester.InvalidTestCaseError{
 				{
 					MessageId: "preferTypeParameter",
@@ -136,7 +136,7 @@ arr.reduce<string | undefined>(acc => acc, arr.shift());
 		},
 		{
 			Code:   "[1, 2, 3]?.reduce((a, s) => a.concat(s * 2), [] as number[]);",
-			Output: []string{"[1, 2, 3]?.reduce< number[]>((a, s) => a.concat(s * 2), []);"},
+			Output: []string{"[1, 2, 3]?.reduce<number[]>((a, s) => a.concat(s * 2), []);"},
 			Errors: []rule_tester.InvalidTestCaseError{
 				{
 					MessageId: "preferTypeParameter",
@@ -147,7 +147,7 @@ arr.reduce<string | undefined>(acc => acc, arr.shift());
 		},
 		{
 			Code:   "[1, 2, 3]?.reduce((a, s) => a.concat(s * 2), <number[]>[]);",
-			Output: []string{"[1, 2, 3]?.reduce<number[]>((a, s) => a.concat(s * 2),[]);"},
+			Output: []string{"[1, 2, 3]?.reduce<number[]>((a, s) => a.concat(s * 2), []);"},
 			Errors: []rule_tester.InvalidTestCaseError{
 				{
 					MessageId: "preferTypeParameter",
@@ -171,7 +171,7 @@ names.reduce(
 			Output: []string{`
 const names = ['a', 'b', 'c'];
 
-names.reduce< Record<string, boolean>>(
+names.reduce<Record<string, boolean>>(
   (accum, name) => ({
     ...accum,
     [name]: true,
@@ -203,7 +203,8 @@ names.reduce< Record<string, boolean>>(
   (accum, name) => ({
     ...accum,
     [name]: true,
-  }),{},
+  }),
+  {},
 );
       `,
 			},
@@ -226,7 +227,7 @@ names.reduce< Record<string, boolean>>(
 );
       `,
 			Output: []string{`
-['a', 'b']['reduce']< Record<string, boolean>>(
+['a', 'b']['reduce']<Record<string, boolean>>(
   (accum, name) => ({
     ...accum,
     [name]: true,
@@ -251,7 +252,7 @@ function f<T, U extends T[]>(a: U) {
       `,
 			Output: []string{`
 function f<T, U extends T[]>(a: U) {
-  return a.reduce< Record<string, boolean>>(() => {}, {});
+  return a.reduce<Record<string, boolean>>(() => {}, {});
 }
       `,
 			},
@@ -270,7 +271,7 @@ tuple.reduce((a, s) => a.concat(s * 2), [] as number[]);
       `,
 			Output: []string{`
 declare const tuple: [number, number, number];
-tuple.reduce< number[]>((a, s) => a.concat(s * 2), []);
+tuple.reduce<number[]>((a, s) => a.concat(s * 2), []);
       `,
 			},
 			Errors: []rule_tester.InvalidTestCaseError{
@@ -288,7 +289,7 @@ tupleOrArray.reduce((a, s) => a.concat(s * 2), [] as number[]);
       `,
 			Output: []string{`
 declare const tupleOrArray: [number, number, number] | number[];
-tupleOrArray.reduce< number[]>((a, s) => a.concat(s * 2), []);
+tupleOrArray.reduce<number[]>((a, s) => a.concat(s * 2), []);
       `,
 			},
 			Errors: []rule_tester.InvalidTestCaseError{
@@ -306,7 +307,7 @@ tuple.reduce((a, s) => a.concat(s * 2), [] as number[]);
       `,
 			Output: []string{`
 declare const tuple: [number, number, number] & number[];
-tuple.reduce< number[]>((a, s) => a.concat(s * 2), []);
+tuple.reduce<number[]>((a, s) => a.concat(s * 2), []);
       `,
 			},
 			Errors: []rule_tester.InvalidTestCaseError{
@@ -328,7 +329,7 @@ tuple.reduce< number[]>((a, s) => a.concat(s * 2), []);
 );
       `,
 			Output: []string{`
-['a', 'b'].reduce< Record<string, boolean>>(
+['a', 'b'].reduce<Record<string, boolean>>(
   (accum, name) => ({
     ...accum,
     [name]: true,
@@ -359,7 +360,7 @@ function f<T extends Record<string, boolean>>(t: T) {
       `,
 			Output: []string{`
 function f<T extends Record<string, boolean>>(t: T) {
-  ['a', 'b'].reduce< Record<string, boolean | number>>(
+  ['a', 'b'].reduce<Record<string, boolean | number>>(
     (accum, name) => ({
       ...accum,
       [name]: true,
@@ -374,6 +375,29 @@ function f<T extends Record<string, boolean>>(t: T) {
 					MessageId: "preferTypeParameter",
 					Line:      8,
 					Column:    5,
+				},
+			},
+		},
+		// Preserve leading whitespace and comments before `<T>expr` and do not inject comments after `as` into `<T>`.
+		{
+			Code:   "[1, 2, 3].reduce((a, s) => a, /* keep */ <number[]>[]);",
+			Output: []string{"[1, 2, 3].reduce<number[]>((a, s) => a, /* keep */ []);"},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "preferTypeParameter",
+					Line:      1,
+					Column:    42,
+				},
+			},
+		},
+		{
+			Code:   "[1, 2, 3].reduce((a, s) => a, [] as /* comment */ number[]);",
+			Output: []string{"[1, 2, 3].reduce<number[]>((a, s) => a, []);"},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "preferTypeParameter",
+					Line:      1,
+					Column:    31,
 				},
 			},
 		},

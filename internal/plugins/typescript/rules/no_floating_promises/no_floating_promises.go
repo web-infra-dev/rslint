@@ -171,10 +171,11 @@ func isHigherPrecedenceThanUnary(node *ast.Node) bool {
 }
 
 func isAsyncIife(node *ast.ExpressionStatement) bool {
-	if !ast.IsCallExpression(node.Expression) {
+	expr := ast.SkipParentheses(node.Expression)
+	if !ast.IsCallExpression(expr) {
 		return false
 	}
-	callee := ast.SkipParentheses(node.Expression.AsCallExpression().Expression)
+	callee := ast.SkipParentheses(expr.AsCallExpression().Expression)
 	return ast.IsArrowFunction(callee) || ast.IsFunctionExpression(callee)
 }
 
@@ -633,6 +634,7 @@ func (s *floatingPromisesState) isUnhandledPromise(
 	bool, // nonFunctionHandler
 	bool, // promiseArray
 ) {
+	node = ast.SkipParentheses(node)
 	switch node.Kind {
 	case ast.KindCallExpression:
 		callee := node.Expression()
@@ -752,21 +754,25 @@ func (s *floatingPromisesState) isUnhandledPromise(
 		// If the outer expression is a call, a `.catch()` or `.then()` with
 		// rejection handler handles the promise.
 		callExpr := node.AsCallExpression()
-		callee := callExpr.Expression
+		callee := ast.SkipParentheses(callExpr.Expression)
 		if ast.IsAccessExpression(callee) {
 			// TODO(port): getStaticMemberAccessValue -> GetAccessedPropertyName is an
 			// enhancement, we should probably add tests for it
 			// const methodName = getStaticMemberAccessValue(callee, context);
 			methodName, _ := checker.Checker_getAccessedPropertyName(s.ctx.TypeChecker, callee)
 
-			if methodName == "catch" && len(callExpr.Arguments.Nodes) >= 1 {
-				if s.isValidRejectionHandler(callExpr.Arguments.Nodes[0]) {
+			var args []*ast.Node
+			if callExpr.Arguments != nil {
+				args = callExpr.Arguments.Nodes
+			}
+			if methodName == "catch" && len(args) >= 1 && !ast.IsSpreadElement(args[0]) {
+				if s.isValidRejectionHandler(args[0]) {
 					return false, false, false
 				}
 				return true, true, false
 			}
-			if methodName == "then" && len(callExpr.Arguments.Nodes) >= 2 {
-				if s.isValidRejectionHandler(callExpr.Arguments.Nodes[1]) {
+			if methodName == "then" && len(args) >= 2 && !ast.IsSpreadElement(args[0]) && !ast.IsSpreadElement(args[1]) {
+				if s.isValidRejectionHandler(args[1]) {
 					return false, false, false
 				}
 				return true, true, false

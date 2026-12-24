@@ -222,6 +222,20 @@ f<Bar>();
 function f<T, U>(): void {}
 f<number, string, boolean>();
     `},
+		{
+			// Instantiation expressions must not be reported or stripped, even
+			// when the explicit type argument matches the parameter default.
+			Code: `
+class Foo<T = number> {}
+const Bar = Foo<number>;
+    `},
+		{
+			Code: `
+function fn<T = string>(x: T): T {
+  return x;
+}
+const strFn = fn<string>;
+    `},
 	}, []rule_tester.InvalidTestCase{
 		{
 			Code: `
