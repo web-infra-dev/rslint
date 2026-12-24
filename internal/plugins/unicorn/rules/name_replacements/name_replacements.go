@@ -1180,7 +1180,9 @@ func propertyIdentifier(node *ast.Node) (property bool, exported bool) {
 	}
 	switch parent.Kind {
 	case ast.KindPropertyAssignment:
-		return parent.Parent != nil && parent.Parent.Kind == ast.KindObjectLiteralExpression, false
+		return parent.Parent != nil &&
+			parent.Parent.Kind == ast.KindObjectLiteralExpression &&
+			!utils.IsInDestructuringAssignment(parent.Parent), false
 	case ast.KindMethodDeclaration, ast.KindGetAccessor, ast.KindSetAccessor,
 		ast.KindPropertyDeclaration, ast.KindPropertySignature, ast.KindMethodSignature:
 		return true, false

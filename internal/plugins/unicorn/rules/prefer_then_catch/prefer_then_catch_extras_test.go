@@ -111,11 +111,105 @@ func TestPreferThenCatchExtras(t *testing.T) {
 			),
 
 			// ---- Dimension 4: shadowed `undefined` parameter is NOT global ----
-			// Locks in isGlobalUndefined using IsSymbolDeclaredInFile to detect a
-			// local shadow that defeats the nullish-handler short-circuit.
+			// Locks in isGlobalUndefined detecting a local shadow that defeats the
+			// nullish-handler short-circuit.
 			extrasInvalid(`function handlePromise(undefined) { promise.then(onFulfilled, undefined); }`),
+
+			// ---- Adjacent / line comments between comma and rejection handler suppress suggestion ----
+			extrasInvalidNoFix("const a = 1,\n  b = promise.then(onFulfilled, /*a*//*b*/ onRejected);"),
+			extrasInvalidNoFix("const a = 1,\n  b = promise.then(onFulfilled, // comment\n onRejected);"),
+			extrasInvalidNoFix(`promise.then(onFulfilled, /* comment */ (onRejected));`),
+			extrasInvalidNoFix(`promise.then(onFulfilled, onRejected /* comment */,);`),
+
+			// ---- Comments before the comma or inside parenthesized handler are preserved ----
+			extrasInvalidWithCode(
+				`promise.then(onFulfilled /* keep */, onRejected);`,
+				`promise.then(onFulfilled /* keep */).catch(onRejected);`,
+			),
+			extrasInvalidWithCode(
+				`promise.then(onFulfilled, (/* keep */ onRejected));`,
+				`promise.then(onFulfilled).catch((/* keep */ onRejected));`,
+			),
 		},
 	)
+}
+
+// TestPreferThenCatchSourceOnlyGlobalUndefined verifies that global `undefined`
+// is recognized as nullish even when linted without a TypeChecker (source-only
+// mode), while locally shadowed `undefined` bindings still report.
+func TestPreferThenCatchSourceOnlyGlobalUndefined(t *testing.T) {
+	t.Parallel()
+
+	helper := rule_tester.NewProgramHelper(fixtures.GetRootDir())
+	for _, tc := range []struct {
+		name     string
+		fileName string
+		code     string
+		want     int
+	}{
+		{
+			name:     "global undefined fulfillment handler",
+			fileName: "source-only-1.js",
+			code:     "promise.then(undefined, onRejected);\n",
+			want:     0,
+		},
+		{
+			name:     "global undefined rejection handler",
+			fileName: "source-only-2.js",
+			code:     "promise.then(onFulfilled, undefined);\n",
+			want:     0,
+		},
+		{
+			name:     "parenthesized global undefined",
+			fileName: "source-only-3.js",
+			code:     "promise.then(onFulfilled, (undefined));\n",
+			want:     0,
+		},
+		{
+			name:     "shadowed undefined parameter",
+			fileName: "source-only-4.js",
+			code:     "function handlePromise(undefined) { promise.then(onFulfilled, undefined); }\n",
+			want:     1,
+		},
+		{
+			name:     "shadowed undefined const",
+			fileName: "source-only-5.js",
+			code:     "const undefined = handler; promise.then(onFulfilled, undefined);\n",
+			want:     1,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			program, sourceFile, err := helper.CreateTestProgram(tc.code, tc.fileName, "tsconfig.json")
+			if err != nil {
+				t.Fatalf("failed to create program: %v", err)
+			}
+			var got []rule.RuleDiagnostic
+			linter.LintSingleFile(linter.LintSingleFileOptions{
+				Program:     lintprogram.NewSourceOnlyFromCompiler(program),
+				File:        sourceFile.FileName().AsString(),
+				HasTypeInfo: false,
+				GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+					return []rule.ConfiguredRule{{
+						Name:     prefer_then_catch.PreferThenCatchRule.Name,
+						Severity: rule.SeverityError,
+						Run: func(ctx rule.RuleContext) rule.RuleListeners {
+							return prefer_then_catch.PreferThenCatchRule.Run(ctx, nil)
+						},
+					}}
+				},
+				Consumer: rule.DiagnosticConsumer{
+					Demand: rule.EditDemandAll,
+					Report: func(diagnostic rule.RuleDiagnostic) {
+						got = append(got, diagnostic)
+					},
+				},
+			})
+			if len(got) != tc.want {
+				t.Fatalf("diagnostics = %d, want %d (code=%q)", len(got), tc.want, tc.code)
+			}
+		})
+	}
 }
 
 // TestPreferThenCatchEditDemand verifies that suggestions are built only when

@@ -50,6 +50,11 @@ func TestPreferArrayFlatMapExtras(t *testing.T) {
 			{Code: `const bar = (foo.bar?.map)(callback).flat()`},
 			{Code: `const bar = (foo.map)?.(callback).flat()`},
 			{Code: `const bar = foo?.map?.(callback).flat()`},
+			// Parentheses terminate the optional chain (ESTree ChainExpression boundary).
+			{Code: `const bar = (foo?.map(i => [i])).flat()`},
+			{Code: `const bar = ((foo?.map(i => [i]))).flat()`},
+			{Code: `const bar = (foo?.bar.map(i => [i])).flat()`},
+			{Code: `const bar = (foo?.bar?.map(i => [i])).flat()`},
 
 			// ---- Dimension 4: TS wrappers between map() and flat() are not transparent upstream ----
 			{Code: `const bar = (foo.map(i => [i]) as any).flat()`},
@@ -122,6 +127,18 @@ func TestPreferArrayFlatMapExtras(t *testing.T) {
 				Code:   `const bar = foo?.bar?.map(callback).flat()`,
 				Output: []string{`const bar = foo?.bar?.flatMap(callback)`},
 				Errors: []rule_tester.InvalidTestCaseError{{MessageId: messageID, Line: 1, Column: 23}},
+			},
+			// Parentheses around the receiver before .map() terminate that chain before .map(),
+			// so .map() itself is not an optional chain and still flattens.
+			{
+				Code:   `const bar = (foo?.bar).map(i => [i]).flat()`,
+				Output: []string{`const bar = (foo?.bar).flatMap(i => [i])`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: messageID, Line: 1, Column: 24}},
+			},
+			{
+				Code:   `const bar = ((foo?.bar).map(i => [i])).flat()`,
+				Output: []string{`const bar = ((foo?.bar).flatMap(i => [i]))`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: messageID, Line: 1, Column: 25}},
 			},
 
 			// ---- Dimension 4: parenthesized raw depth 1 matches ESTree's paren-flattened literal ----

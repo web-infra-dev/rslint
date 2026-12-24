@@ -87,6 +87,15 @@ const second = {[names[0]]: 1};`},
 			// ---- Upstream final implementation only checks array-entry pairs in fromEntries ----
 			tsValid(`Object.fromEntries(["then", 1])`),
 
+			// ---- Assignment destructuring targets are ObjectPatterns in ESTree ----
+			tsValid(`let a; ({ then: a } = obj);`),
+			tsValid(`let then; ({ then } = obj);`),
+			tsValid(`let then; for ({ then } of items) {}`),
+			tsValid(`let a; for ({ then: a } in items) {}`),
+			tsValid(`let a; ([{ then: a }] = items);`),
+			tsValid(`let a; ({ outer: { then: a } = {} } = obj);`),
+			tsValid(`const key = "then"; let a; ({ [key]: a } = obj);`),
+
 			// N/A: autofix boundaries do not apply; this rule has no fix.
 			// N/A: call/new declaration container variants do not apply beyond object, class, assignment, call, and export nodes.
 		},
@@ -222,6 +231,10 @@ const mySchema = yup.object({
 
 			// Locks in upstream exported variable arm: nested binding identifiers are collected.
 			tsExportInvalid(`export const {foo: [{bar: then}]} = value`, `then`),
+
+			// Real object literals on the RHS or in destructuring default values still report.
+			tsObjectInvalid(`let a; ({ then: a } = { then: 1 });`, `then`, 2),
+			tsObjectInvalid(`let target; ({ outer: target = { then: 1 } } = obj);`, `then`),
 		},
 	)
 }

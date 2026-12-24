@@ -33,6 +33,13 @@ func TestNameReplacementsExtras(t *testing.T) {
 			{Code: "!object.err", Options: map[string]any{"checkProperties": true}},
 			{Code: `object["err"] = value`, Options: map[string]any{"checkProperties": true}},
 			{Code: "class Example { #err = 1 }", Options: map[string]any{"checkProperties": true}},
+			// Assignment destructuring targets are ObjectPatterns in ESTree, not ObjectExpressions.
+			{Code: "let error; ({ err: error } = obj);", Options: map[string]any{"checkProperties": true}},
+			{Code: "let result; ({ res: result } = obj);", Options: map[string]any{"checkProperties": true}},
+			{Code: "let error; for ({ err: error } of list) {}", Options: map[string]any{"checkProperties": true}},
+			{Code: "let error; for ({ err: error } in obj) {}", Options: map[string]any{"checkProperties": true}},
+			{Code: "let error; ([{ err: error }] = list);", Options: map[string]any{"checkProperties": true}},
+			{Code: "let error; ({ outer: { err: error } = {} } = obj);", Options: map[string]any{"checkProperties": true}},
 		},
 		[]rule_tester.InvalidTestCase{
 			{
@@ -100,6 +107,21 @@ func TestNameReplacementsExtras(t *testing.T) {
 				Output: []string{"const error = () => null; const element = <err />"},
 				Errors: []rule_tester.InvalidTestCaseError{{
 					MessageId: "replace", Line: 1, Column: 7, EndLine: 1, EndColumn: 10,
+				}},
+			},
+			// Real object literals on the RHS or inside destructuring defaults still report.
+			{
+				Code:    "let error; ({ err: error } = { err: 1 });",
+				Options: map[string]any{"checkProperties": true},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "replace", Line: 1, Column: 32, EndLine: 1, EndColumn: 35,
+				}},
+			},
+			{
+				Code:    "let target; ({ outer: target = { err: 1 } } = obj);",
+				Options: map[string]any{"checkProperties": true},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "replace", Line: 1, Column: 34, EndLine: 1, EndColumn: 37,
 				}},
 			},
 		},

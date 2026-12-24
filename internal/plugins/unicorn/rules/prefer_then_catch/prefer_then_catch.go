@@ -7,12 +7,9 @@
 package prefer_then_catch
 
 import (
-	"strings"
-
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
-	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/unicornutil"
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -105,16 +102,7 @@ func isNullish(node *ast.Node, ctx rule.RuleContext) bool {
 // isGlobalUndefined reports whether the identifier resolves to the global
 // `undefined`, matching upstream's `isGlobalIdentifier` check.
 func isGlobalUndefined(ctx rule.RuleContext, node *ast.Node) bool {
-	if ctx.Refs == nil {
-		return false
-	}
-	symbol := ctx.Refs.Resolve(node)
-	if symbol == nil {
-		return false
-	}
-	// A locally-declared `undefined` (parameter, var) shadows the global; only
-	// an out-of-file resolution (lib / ambient) counts as global.
-	return !utils.IsSymbolDeclaredInFile(symbol, ctx.SourceFile)
+	return unicornutil.IsGlobalReference(ctx, node)
 }
 
 // canThenResultCatch mirrors upstream's canThenResultCatch. Without a
@@ -190,92 +178,18 @@ func isRejectionHandlerSafeToMove(node *ast.Node) bool {
 // getArgumentRemovalRange + getRejectionHandlerRemovalRange: the range starts
 // at the comma BEFORE the rejection handler and ends just after the trailing
 // comma (or just after the handler if no trailing comma).
-func argumentRemovalRange(sourceFile *ast.SourceFile, rejectionHandler *ast.Node) (core.TextRange, bool) {
-	handlerStart := scanner.SkipTrivia(sourceFile.Text(), rejectionHandler.Pos())
-	start := previousComma(sourceFile, handlerStart)
-	if start < 0 {
+func argumentRemovalRange(sourceFile *ast.SourceFile, callExpression *ast.Node, handlerRange core.TextRange) (core.TextRange, bool) {
+	prevToken, ok := utils.PreviousTokenBefore(sourceFile, callExpression, handlerRange.Pos())
+	if !ok || prevToken.Kind != ast.KindCommaToken {
 		return core.TextRange{}, false
 	}
 
-	end := trailingCommaEnd(sourceFile, rejectionHandler.End())
-
-	return core.NewTextRange(start, end), true
-}
-
-// trailingCommaEnd returns rejectionHandlerEnd extended to just past a trailing
-// comma if one is present before the next non-trivia token. Mirrors upstream's
-// `getTokenAfter(lastToken)` followed by an `isCommaToken` check.
-func trailingCommaEnd(sourceFile *ast.SourceFile, rejectionHandlerEnd int) int {
-	text := sourceFile.Text()
-	end := rejectionHandlerEnd
-	for end < len(text) {
-		ch := text[end]
-		if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' {
-			end++
-			continue
-		}
-		if ch == ',' {
-			return end + 1
-		}
-		break
+	end := handlerRange.End()
+	if nextToken, ok := utils.TokenAtOrAfter(sourceFile, handlerRange.End()); ok && nextToken.Kind == ast.KindCommaToken {
+		end = nextToken.End
 	}
-	return rejectionHandlerEnd
-}
 
-// previousComma walks backward from pos through trivia and returns the byte
-// offset of the nearest preceding `,`, or -1 if none is found before any other
-// non-trivia token. Mirrors the upstream `getTokenBefore(firstToken)` lookup
-// without using a backwards scanner.
-func previousComma(sourceFile *ast.SourceFile, pos int) int {
-	text := sourceFile.Text()
-	i := pos - 1
-	for i >= 0 {
-		ch := text[i]
-		switch {
-		case ch == ',':
-			return i
-		case ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r':
-			i--
-		case ch == '/' && i > 0 && text[i-1] == '/':
-			// line comment — find its start
-			j := i - 2
-			for j >= 0 && text[j] != '\n' {
-				j--
-			}
-			i = j
-		case ch == '/' && i > 0 && text[i-1] == '*':
-			// block comment — find its start
-			j := i - 2
-			for j >= 1 && (text[j] != '*' || text[j-1] != '/') {
-				j--
-			}
-			i = j - 1
-			if i < 0 {
-				return -1
-			}
-		default:
-			return -1
-		}
-	}
-	return -1
-}
-
-// hasTrailingArgumentComment reports whether the rejection handler is followed
-// by an inline or block comment before the closing paren. Upstream's
-// `getParentheses` walks the paren chain, which our reparser already flattens
-// at parse time; matching the same observable behavior only requires checking
-// from the handler's last token up to the closing paren.
-func hasTrailingArgumentComment(comments []*ast.CommentRange, rejectionHandler *ast.Node, argsCloseParen int) bool {
-	for _, comment := range comments {
-		if comment.Pos() < rejectionHandler.End() {
-			continue
-		}
-		if comment.Pos() >= argsCloseParen {
-			break
-		}
-		return true
-	}
-	return false
+	return core.NewTextRange(prevToken.Start, end), true
 }
 
 // buildSuggestion constructs the `.then(...).catch(...)` rewrite, or returns
@@ -288,27 +202,29 @@ func buildSuggestion(ctx rule.RuleContext, callExpression *ast.Node, rejectionHa
 	}
 
 	sourceFile := ctx.SourceFile
-	removalRange, ok := argumentRemovalRange(sourceFile, rejectionHandler)
+	handlerRange := utils.TrimNodeTextRange(sourceFile, rejectionHandler)
+	removalRange, ok := argumentRemovalRange(sourceFile, callExpression, handlerRange)
 	if !ok {
 		return nil
 	}
 
 	argsCloseParen := callExpression.End() - 1
-	if sourceFile.Text()[argsCloseParen] != ')' {
+	if argsCloseParen < 0 || sourceFile.Text()[argsCloseParen] != ')' {
 		argsCloseParen = callExpression.End()
 	}
 
 	comments := ctx.Comments.All()
 	// The removal range also covers the handler, whose source is inserted into
-	// `.catch(...)`. Only comments in the separator before it are discarded.
-	if utils.HasCommentInSpan(comments, removalRange.Pos(), rejectionHandler.Pos()) {
+	// `.catch(...)`. Only comments in the separator before it or trailing
+	// between the handler and the closing paren would be discarded.
+	if utils.HasCommentInSpan(comments, removalRange.Pos(), handlerRange.Pos()) {
 		return nil
 	}
-	if hasTrailingArgumentComment(comments, rejectionHandler, argsCloseParen) {
+	if utils.HasCommentInSpan(comments, handlerRange.End(), argsCloseParen) {
 		return nil
 	}
 
-	rejectionHandlerText := strings.TrimLeft(sourceFile.Text()[rejectionHandler.Pos():rejectionHandler.End()], " \t\n\r")
+	rejectionHandlerText := sourceFile.Text()[handlerRange.Pos():handlerRange.End()]
 	insertRange := core.NewTextRange(callExpression.End(), callExpression.End())
 
 	return []rule.RuleSuggestion{{

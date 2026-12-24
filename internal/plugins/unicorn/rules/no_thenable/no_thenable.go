@@ -66,6 +66,9 @@ type staticStringCacheEntry struct {
 }
 
 func (state *ruleState) checkObjectExpression(node *ast.Node) {
+	if utils.IsInDestructuringAssignment(node) {
+		return
+	}
 	objectExpression := node.AsObjectLiteralExpression()
 	if objectExpression == nil || objectExpression.Properties == nil {
 		return

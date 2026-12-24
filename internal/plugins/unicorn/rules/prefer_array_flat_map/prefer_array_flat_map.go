@@ -69,7 +69,10 @@ var PreferArrayFlatMapRule = rule.Rule{
 					return
 				}
 
-				mapCallObject := ast.SkipParentheses(flatCall.Object)
+				mapCallObject := utils.ESTreeRuntimeExpression(flatCall.Object)
+				if mapCallObject == nil || (flatCall.Object != mapCallObject && ast.IsOptionalChain(mapCallObject)) {
+					return
+				}
 				mapCall, ok := matchDotMethodCall(mapCallObject, "map", true, false)
 				if !ok || isIgnoredMapObject(mapCall.Object) {
 					return
