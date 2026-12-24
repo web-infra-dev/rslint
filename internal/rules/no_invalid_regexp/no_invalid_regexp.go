@@ -101,11 +101,8 @@ var NoInvalidRegexpRule = rule.Rule{
 			} else {
 				// Unknown flags: only report if pattern is invalid in ALL
 				// flag combinations (unicode, unicodeSets, neither)
-				msg1 := validatePattern(pattern, "u")
-				msg2 := validatePattern(pattern, "v")
-				msg3 := validatePattern(pattern, "")
-				if msg1 != "" && msg2 != "" && msg3 != "" {
-					report(node, msg3)
+				if msg := validatePatternUnknownFlags(pattern); msg != "" {
+					report(node, msg)
 				}
 			}
 		}
@@ -167,27 +164,68 @@ func validateFlags(flags string, allowConstructorFlags map[byte]bool) string {
 	return ""
 }
 
+// normalizeCompileFlags filters flags to the subset that affects pattern
+// compilation. Flags are validated separately by validateFlags, which also
+// honors allowConstructorFlags. `v` extends `u` rather than replacing it, and
+// the set syntax it adds is not supported, so it is read as the `u` it builds
+// on.
+func normalizeCompileFlags(flags string) string {
+	var buf [4]byte
+	n := 0
+	hasU := false
+	for _, flag := range "imsu" { // cspell:ignore imsu
+		if strings.ContainsRune(flags, flag) {
+			buf[n] = byte(flag)
+			n++
+			if flag == 'u' {
+				hasU = true
+			}
+		}
+	}
+	if !hasU && strings.ContainsRune(flags, 'v') {
+		buf[n] = 'u'
+		n++
+	}
+	if n == 0 {
+		return ""
+	}
+	if n == 1 && buf[0] == 'u' {
+		return "u"
+	}
+	return string(buf[:n])
+}
+
 // validatePattern reports whether the pattern compiles as a JavaScript
 // RegExp, returning an error message or the empty string when it does.
 // See no_invalid_regexp.md "Known Limitations" for the misalignments that
 // remain against ESLint.
 func validatePattern(pattern string, flags string) string {
-	// Flags are validated separately by validateFlags, which also honors
-	// allowConstructorFlags, so only the ones that change what the pattern
-	// means are passed on here. `v` extends `u` rather than replacing it, and
-	// the set syntax it adds is not supported, so it is read as the `u` it
-	// builds on.
-	var builder strings.Builder
-	for _, flag := range "imsu" { // cspell:ignore imsu
-		if strings.ContainsRune(flags, flag) {
-			builder.WriteRune(flag)
-		}
-	}
-	compileFlags := builder.String()
-	if !strings.Contains(compileFlags, "u") && strings.Contains(flags, "v") {
-		compileFlags += "u"
-	}
+	return validateWithCompileFlags(pattern, normalizeCompileFlags(flags))
+}
 
+func validatePatternUnknownFlags(pattern string) string {
+	return validatePatternUnknownFlagsWith(pattern, validateWithCompileFlags)
+}
+
+func validatePatternUnknownFlagsWith(pattern string, validate func(pattern, compileFlags string) string) string {
+	// Check non-unicode first: most patterns pass on the first check, and when
+	// all modes fail ESLint reports the non-unicode diagnostic.
+	nonUnicodeMsg := validate(pattern, normalizeCompileFlags(""))
+	if nonUnicodeMsg == "" {
+		return ""
+	}
+	uCompileFlags := normalizeCompileFlags("u")
+	if validate(pattern, uCompileFlags) == "" {
+		return ""
+	}
+	vCompileFlags := normalizeCompileFlags("v")
+	if vCompileFlags != uCompileFlags && validate(pattern, vCompileFlags) == "" {
+		return ""
+	}
+	return nonUnicodeMsg
+}
+
+func validateWithCompileFlags(pattern string, compileFlags string) string {
 	err := esregexp.Validate(pattern, compileFlags)
 	if err != nil {
 		errMsg := err.Error()

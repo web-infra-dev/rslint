@@ -2,6 +2,7 @@
 package no_invalid_regexp
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
@@ -105,6 +106,13 @@ func TestNoInvalidRegexpRule(t *testing.T) {
 				Code:    `new RegExp('.', 'g')`,
 				Options: []any{map[string]interface{}{"allowConstructorFlags": []interface{}{}}},
 			},
+			// Dynamic flags: valid in at least one flag mode
+			{Code: `new RegExp('abc', flags)`},
+			{Code: `new RegExp('\\a', flags)`},               // valid in non-u mode only
+			{Code: `new RegExp('(?=a)*', flags)`},            // Annex B valid in non-u mode only
+			{Code: `new RegExp('[\\q{a}]', flags)`},          // valid in non-u/v mode
+			{Code: `new RegExp('[\\u{0}-\\u{1}]', flags)`},   // valid in u/v mode only
+			{Code: `new RegExp('[\\u{0}-\\u{1}]', 'u')`},     // confirm u-mode validity
 			// Locally shadowed RegExp or disabled global must not be reported
 			{Code: `function f(RegExp) { return RegExp("["); }`},
 			{Code: `const RegExp = myRegExp; new RegExp("[");`},
@@ -575,6 +583,13 @@ func TestNoInvalidRegexpRule(t *testing.T) {
 					{MessageId: "regexMessage", Line: 1, Column: 52},
 				},
 			},
+			// Confirm [\u{0}-\u{1}] is invalid in non-u mode (out-of-order range `}-\u`).
+			{
+				Code: `new RegExp('[\\u{0}-\\u{1}]', '');`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "regexMessage", Line: 1, Column: 1},
+				},
+			},
 			// Explicitly declared readonly global RegExp is still checked
 			{
 				Code: `/* global RegExp: readonly */ RegExp('[');`,
@@ -584,4 +599,61 @@ func TestNoInvalidRegexpRule(t *testing.T) {
 			},
 		},
 	)
+}
+
+func TestValidatePatternUnknownFlagsShortCircuitAndDedup(t *testing.T) {
+	tests := []struct {
+		name      string
+		pattern   string
+		wantCalls []string
+		wantError bool
+	}{
+		{
+			name:      "valid in all modes short-circuits after non-unicode",
+			pattern:   `abc`,
+			wantCalls: []string{""},
+		},
+		{
+			name:      "non-u-only escape short-circuits after non-unicode",
+			pattern:   `\a`,
+			wantCalls: []string{""},
+		},
+		{
+			name:      "v-style q escape valid in non-u short-circuits after non-unicode",
+			pattern:   `[\q{a}]`,
+			wantCalls: []string{""},
+		},
+		{
+			name:      "u-only unicode escape range falls through to u and succeeds",
+			pattern:   `[\u{0}-\u{1}]`,
+			wantCalls: []string{"", "u"},
+		},
+		{
+			name:      "invalid in all modes deduplicates v against u and returns non-unicode error",
+			pattern:   `[`,
+			wantCalls: []string{"", "u"},
+			wantError: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls []string
+			got := validatePatternUnknownFlagsWith(tc.pattern, func(pattern, compileFlags string) string {
+				calls = append(calls, compileFlags)
+				return validateWithCompileFlags(pattern, compileFlags)
+			})
+			if !slices.Equal(calls, tc.wantCalls) {
+				t.Fatalf("compileFlags calls = %q, want %q", calls, tc.wantCalls)
+			}
+			if tc.wantError {
+				want := validatePattern(tc.pattern, "")
+				if got == "" || got != want {
+					t.Fatalf("got error %q, want %q", got, want)
+				}
+			} else if got != "" {
+				t.Fatalf("unexpected error: %q", got)
+			}
+		})
+	}
 }

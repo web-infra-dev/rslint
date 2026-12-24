@@ -170,6 +170,78 @@ RegExp(patterns[0]);`},
 				EndColumn: 55,
 			}},
 		},
+		// Multiple surrogate pairs in a single regex literal or RegExp call share
+		// one lazy u-flag validity check across all emitted diagnostics.
+		{
+			Code: `/[👍👎🚀]/`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "surrogatePairWithoutUFlag",
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+						MessageId: "suggestUnicodeFlag",
+						Output:    `/[👍👎🚀]/u`,
+					}},
+				},
+				{
+					MessageId: "surrogatePairWithoutUFlag",
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+						MessageId: "suggestUnicodeFlag",
+						Output:    `/[👍👎🚀]/u`,
+					}},
+				},
+				{
+					MessageId: "surrogatePairWithoutUFlag",
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+						MessageId: "suggestUnicodeFlag",
+						Output:    `/[👍👎🚀]/u`,
+					}},
+				},
+			},
+		},
+		{
+			Code: `new RegExp("[👍👎🚀]")`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "surrogatePairWithoutUFlag",
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+						MessageId: "suggestUnicodeFlag",
+						Output:    `new RegExp("[👍👎🚀]", "u")`,
+					}},
+				},
+				{
+					MessageId: "surrogatePairWithoutUFlag",
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+						MessageId: "suggestUnicodeFlag",
+						Output:    `new RegExp("[👍👎🚀]", "u")`,
+					}},
+				},
+				{
+					MessageId: "surrogatePairWithoutUFlag",
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+						MessageId: "suggestUnicodeFlag",
+						Output:    `new RegExp("[👍👎🚀]", "u")`,
+					}},
+				},
+			},
+		},
+		// Multi-pair patterns that become invalid under `u` (identity escape or
+		// quantified lookahead) suppress suggestions on every emitted diagnostic.
+		{
+			Code: `/\a[👍👎🚀]/`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "surrogatePairWithoutUFlag"},
+				{MessageId: "surrogatePairWithoutUFlag"},
+				{MessageId: "surrogatePairWithoutUFlag"},
+			},
+		},
+		{
+			Code: `new RegExp("[👍👎🚀](?=a)*")`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "surrogatePairWithoutUFlag"},
+				{MessageId: "surrogatePairWithoutUFlag"},
+				{MessageId: "surrogatePairWithoutUFlag"},
+			},
+		},
 		// JS line-continuation splitting raw surrogates combines into astral regional
 		// indicators under `u` mode, triggering regionalIndicatorSymbol.
 		{
@@ -310,5 +382,79 @@ func TestSourceMayUseDeclaredRegExp(t *testing.T) {
 				t.Fatalf("sourceMayUseDeclaredRegExp(%q) = %v, want %v", testCase.code, got, testCase.want)
 			}
 		})
+	}
+}
+
+func TestUFlagValidityCheckCachesLazilyAcrossMatches(t *testing.T) {
+	sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/u-flag-cache.ts",
+		PathKey:  "/u-flag-cache.ts",
+	}, `/[👍👎]/`, core.ScriptKindTS)
+	makeFixes := func() []rule.RuleFix {
+		return []rule.RuleFix{{Range: core.NewTextRange(len(sourceFile.Text()), len(sourceFile.Text())), Text: "u"}}
+	}
+	match := foundMatch{kind: "surrogatePairWithoutUFlag", srcStart: 2, srcEnd: 6}
+
+	// EditDemandNone must never trigger u-flag validation.
+	noDemandCheck := uFlagValidityCheck{pattern: `[👍👎]`}
+	var noDemandDiags []rule.RuleDiagnostic
+	noDemandCtx := (rule.RuleContext{SourceFile: sourceFile}).WithDiagnosticConsumer(
+		NoMisleadingCharacterClassRule.Name,
+		rule.SeverityError,
+		rule.DiagnosticConsumer{
+			Demand: rule.EditDemandNone,
+			Report: func(d rule.RuleDiagnostic) { noDemandDiags = append(noDemandDiags, d) },
+		},
+	)
+	emitMatch(noDemandCtx, match, &noDemandCheck, makeFixes)
+	if noDemandCheck.checked {
+		t.Fatal("EditDemandNone unexpectedly evaluated patternValidWithUFlag")
+	}
+	if len(noDemandDiags) != 1 || noDemandDiags[0].Suggestions != nil {
+		t.Fatalf("EditDemandNone diagnostics = %+v, want 1 diagnostic with no suggestions", noDemandDiags)
+	}
+
+	// Valid outcome is cached after the first suggestion builder call.
+	validCheck := uFlagValidityCheck{pattern: `[👍👎]`}
+	var validDiags []rule.RuleDiagnostic
+	validCtx := (rule.RuleContext{SourceFile: sourceFile}).WithDiagnosticConsumer(
+		NoMisleadingCharacterClassRule.Name,
+		rule.SeverityError,
+		rule.DiagnosticConsumer{
+			Demand: rule.EditDemandSuggestion,
+			Report: func(d rule.RuleDiagnostic) { validDiags = append(validDiags, d) },
+		},
+	)
+	emitMatch(validCtx, match, &validCheck, makeFixes)
+	if !validCheck.checked || !validCheck.valid {
+		t.Fatalf("after first valid emit: checked=%v valid=%v, want true/true", validCheck.checked, validCheck.valid)
+	}
+	// Mutating pattern proves subsequent emits reuse the cached true result
+	// without re-running esregexp.Validate.
+	validCheck.pattern = `[unclosed`
+	emitMatch(validCtx, match, &validCheck, makeFixes)
+	if len(validDiags) != 2 || validDiags[0].Suggestions == nil || validDiags[1].Suggestions == nil {
+		t.Fatalf("valid multi-emit suggestions missing: %+v", validDiags)
+	}
+
+	// Invalid outcome is also cached after the first suggestion builder call.
+	invalidCheck := uFlagValidityCheck{pattern: `[👍👎](?=a)*`}
+	var invalidDiags []rule.RuleDiagnostic
+	invalidCtx := (rule.RuleContext{SourceFile: sourceFile}).WithDiagnosticConsumer(
+		NoMisleadingCharacterClassRule.Name,
+		rule.SeverityError,
+		rule.DiagnosticConsumer{
+			Demand: rule.EditDemandSuggestion,
+			Report: func(d rule.RuleDiagnostic) { invalidDiags = append(invalidDiags, d) },
+		},
+	)
+	emitMatch(invalidCtx, match, &invalidCheck, makeFixes)
+	if !invalidCheck.checked || invalidCheck.valid {
+		t.Fatalf("after first invalid emit: checked=%v valid=%v, want true/false", invalidCheck.checked, invalidCheck.valid)
+	}
+	invalidCheck.pattern = `[👍👎]`
+	emitMatch(invalidCtx, match, &invalidCheck, makeFixes)
+	if len(invalidDiags) != 2 || invalidDiags[0].Suggestions != nil || invalidDiags[1].Suggestions != nil {
+		t.Fatalf("invalid multi-emit unexpectedly attached suggestions: %+v", invalidDiags)
 	}
 }
