@@ -356,6 +356,95 @@ func TestNoUnusedVarsExtrasScopes(t *testing.T) {
 					extraUnusedErrorWithSuggestion("V", false, 1, 18, 19, `const f = <T, U>(x: T, y: U) => [x, y]; f(1, 2);`),
 				},
 			},
+			// In .mts/.cts files, TypeScript reserves single-parameter generic
+			// arrow functions without a trailing comma or explicit constraint
+			// (TS7060; a default type alone does not satisfy TS7060).
+			{
+				Code:     `const f = <T, U>(x: T) => x; f(1);`,
+				FileName: "arrow.mts",
+				Errors: []rule_tester.InvalidTestCaseError{
+					extraUnusedError("U", false, 1, 15, 16, ""),
+				},
+			},
+			{
+				Code:     `const f = <T, U>(x: U) => x; f(1);`,
+				FileName: "arrow.mts",
+				Errors: []rule_tester.InvalidTestCaseError{
+					extraUnusedError("T", false, 1, 12, 13, ""),
+				},
+			},
+			{
+				Code:     `const f = <T = string, U>(x: T) => x; f("a");`,
+				FileName: "arrow.mts",
+				Errors: []rule_tester.InvalidTestCaseError{
+					extraUnusedError("U", false, 1, 24, 25, ""),
+				},
+			},
+			{
+				Code:     `const f = <T, U>(x: T) => x; f(1);`,
+				FileName: "arrow.cts",
+				Errors: []rule_tester.InvalidTestCaseError{
+					extraUnusedError("U", false, 1, 15, 16, ""),
+				},
+			},
+			{
+				Code:     `const f = <T, U>(x: U) => x; f(1);`,
+				FileName: "arrow.cts",
+				Errors: []rule_tester.InvalidTestCaseError{
+					extraUnusedError("T", false, 1, 12, 13, ""),
+				},
+			},
+			{
+				Code:     `const f = <T = string, U>(x: T) => x; f("a");`,
+				FileName: "arrow.cts",
+				Errors: []rule_tester.InvalidTestCaseError{
+					extraUnusedError("U", false, 1, 24, 25, ""),
+				},
+			},
+			// In .mts/.cts files, a trailing comma, explicit constraint, or 3+
+			// parameters satisfies TS7060 and retains removeVar.
+			{
+				Code:     `const f = <T, U,>(x: T) => x; f(1);`,
+				FileName: "arrow.mts",
+				Errors: []rule_tester.InvalidTestCaseError{
+					extraUnusedErrorWithSuggestion("U", false, 1, 15, 16, `const f = <T,>(x: T) => x; f(1);`),
+				},
+			},
+			{
+				Code:     `const f = <T extends string, U>(x: T) => x; f("a");`,
+				FileName: "arrow.mts",
+				Errors: []rule_tester.InvalidTestCaseError{
+					extraUnusedErrorWithSuggestion("U", false, 1, 30, 31, `const f = <T extends string>(x: T) => x; f("a");`),
+				},
+			},
+			{
+				Code:     `const f = <T, U, V>(x: T, y: U) => [x, y]; f(1, 2);`,
+				FileName: "arrow.mts",
+				Errors: []rule_tester.InvalidTestCaseError{
+					extraUnusedErrorWithSuggestion("V", false, 1, 18, 19, `const f = <T, U>(x: T, y: U) => [x, y]; f(1, 2);`),
+				},
+			},
+			{
+				Code:     `const f = <T, U,>(x: T) => x; f(1);`,
+				FileName: "arrow.cts",
+				Errors: []rule_tester.InvalidTestCaseError{
+					extraUnusedErrorWithSuggestion("U", false, 1, 15, 16, `const f = <T,>(x: T) => x; f(1);`),
+				},
+			},
+			{
+				Code:     `const f = <T extends string, U>(x: T) => x; f("a");`,
+				FileName: "arrow.cts",
+				Errors: []rule_tester.InvalidTestCaseError{
+					extraUnusedErrorWithSuggestion("U", false, 1, 30, 31, `const f = <T extends string>(x: T) => x; f("a");`),
+				},
+			},
+			{
+				Code:     `const f = <T, U, V>(x: T, y: U) => [x, y]; f(1, 2);`,
+				FileName: "arrow.cts",
+				Errors: []rule_tester.InvalidTestCaseError{
+					extraUnusedErrorWithSuggestion("V", false, 1, 18, 19, `const f = <T, U>(x: T, y: U) => [x, y]; f(1, 2);`),
+				},
+			},
 			// References outside a `declare global` block do not consume the
 			// augmentation block's local definitions in ESLint core's scope graph.
 			{

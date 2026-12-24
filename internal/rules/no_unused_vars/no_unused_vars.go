@@ -8,6 +8,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	esregexp "github.com/web-infra-dev/rslint/internal/utils/ecmascript/regexp"
@@ -1607,16 +1608,28 @@ func canRemoveTypeParameter(sourceFile *ast.SourceFile, definition *ast.Node) bo
 	// In TSX, reducing a 2-parameter arrow function `<T, U>(...) => ...` to a
 	// single bare `<T>(...) => ...` is parsed as an unclosed JSX tag (TS17008)
 	// unless a trailing comma or remaining constraint/default disambiguates it.
-	if sourceFile != nil && sourceFile.ScriptKind == core.ScriptKindTSX &&
-		parent.Kind == ast.KindArrowFunction && len(typeParams.Nodes) == 2 &&
-		!typeParams.HasTrailingComma() {
-		other := typeParams.Nodes[0]
-		if definition == typeParams.Nodes[0] {
-			other = typeParams.Nodes[1]
-		}
-		otherParam := other.AsTypeParameterDeclaration()
-		if otherParam == nil || (otherParam.Constraint == nil && otherParam.DefaultType == nil) {
-			return false
+	// In .mts/.cts files, TypeScript reserves single-parameter generic arrows
+	// without a trailing comma or explicit constraint (TS7060; a default type
+	// alone does not satisfy TS7060).
+	if sourceFile != nil && parent.Kind == ast.KindArrowFunction &&
+		len(typeParams.Nodes) == 2 && !typeParams.HasTrailingComma() {
+		isTSX := sourceFile.ScriptKind == core.ScriptKindTSX
+		isMtsOrCts := sourceFile.FileName().ExtensionIsOneOf([]string{tspath.ExtensionMts, tspath.ExtensionCts})
+		if isTSX || isMtsOrCts {
+			other := typeParams.Nodes[0]
+			if definition == typeParams.Nodes[0] {
+				other = typeParams.Nodes[1]
+			}
+			otherParam := other.AsTypeParameterDeclaration()
+			if otherParam == nil {
+				return false
+			}
+			if isTSX && otherParam.Constraint == nil && otherParam.DefaultType == nil {
+				return false
+			}
+			if isMtsOrCts && otherParam.Constraint == nil {
+				return false
+			}
 		}
 	}
 	return true

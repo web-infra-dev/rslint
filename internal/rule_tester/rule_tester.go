@@ -330,21 +330,19 @@ func RunRuleTester(root Root, tsconfigPath string, t *testing.T, r *rule.Rule, v
 
 			for pass := range 10 {
 				run := prepareLintRun(t, code, testCase.Options, testCase.Settings, testCase.LanguageOptions, testCase.Globals, testCase.TSConfig, fileName)
-				diagnostics := executeLintPlan(t, run.lintPlan, code, rule.EditDemandAll)
+				// Deep-snapshot before repeating on the same LintPlan so a rule
+				// reusing a shared backing slice/map cannot mutate run 1's view.
+				diagnostics := cloneRuleDiagnostics(executeLintPlan(t, run.lintPlan, code, rule.EditDemandAll))
 				reportInvariantViolations(t, validateDiagnosticRanges(code, diagnostics))
+
+				diagnosticsNone := executeLintPlan(t, run.lintPlan, code, rule.EditDemandNone)
+				reportInvariantViolations(t, validateEditDemandInvariance(diagnostics, diagnosticsNone))
+
+				diagnosticsRepeat := executeLintPlan(t, run.lintPlan, code, rule.EditDemandAll)
+				reportInvariantViolations(t, validateDeterminism(diagnostics, diagnosticsRepeat))
+
 				if pass == 0 {
-					// Deep-snapshot before repeating on the same LintPlan so a rule
-					// reusing a shared backing slice/map cannot mutate run 1's view.
-					snapshot := cloneRuleDiagnostics(diagnostics)
-					initialDiagnostics = snapshot
-
-					diagnosticsNone := executeLintPlan(t, run.lintPlan, code, rule.EditDemandNone)
-					reportInvariantViolations(t, validateEditDemandInvariance(snapshot, diagnosticsNone))
-
-					diagnosticsRepeat := executeLintPlan(t, run.lintPlan, code, rule.EditDemandAll)
-					reportInvariantViolations(t, validateDeterminism(snapshot, diagnosticsRepeat))
-
-					diagnostics = snapshot
+					initialDiagnostics = diagnostics
 				}
 
 				// Validate every emitted suggestion on this pass (including pass 2+)

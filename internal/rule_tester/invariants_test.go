@@ -492,7 +492,9 @@ func TestRunRuleTesterEnforcesInvariants(t *testing.T) {
 		{mode: "invalid-suggestion-syntax-pass2", want: "Pass 2 suggestion 0 (badPass2) of diagnostic 0 (bad2) output produced invalid syntax"},
 		{mode: "edit-demand-mismatch", want: "EditDemand invariance violated"},
 		{mode: "edit-demand-mismatch-valid", want: "EditDemand invariance violated"},
+		{mode: "edit-demand-mismatch-pass2", want: "EditDemand invariance violated"},
 		{mode: "nondeterministic-fix", want: "Determinism invariant violated"},
+		{mode: "nondeterministic-fix-pass2", want: "Determinism invariant violated"},
 		{mode: "nondeterministic-zero-to-one-fix", want: "Determinism invariant violated"},
 		{mode: "nondeterministic-shared-fix-slice", want: "Determinism invariant violated"},
 	}
@@ -806,6 +808,60 @@ func TestRunRuleTesterInvariantSubprocess(t *testing.T) {
 			Code:   `const foo = 1;`,
 			Output: []string{`const bar = 1;`},
 			Errors: []InvalidTestCaseError{{MessageId: "bad1"}},
+		}}
+
+	case "edit-demand-mismatch-pass2":
+		probe = rule.Rule{
+			Name: "demand-mismatch-pass2-probe",
+			Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
+				return rule.RuleListeners{
+					ast.KindIdentifier: func(node *ast.Node) {
+						switch node.Text() {
+						case "foo":
+							ctx.ReportNodeWithFixes(node, rule.RuleMessage{Id: "step1", Description: "rename foo"},
+								rule.RuleFixReplace(ctx.SourceFile, node, "bar"))
+						case "bar":
+							if !ctx.WantsEdits() {
+								return
+							}
+							ctx.ReportNode(node, rule.RuleMessage{Id: "step2", Description: "report bar only when edits wanted"})
+						}
+					},
+				}
+			},
+		}
+		invalid = []InvalidTestCase{{
+			Code:   `const foo = 1;`,
+			Output: []string{`const bar = 1;`},
+			Errors: []InvalidTestCaseError{{MessageId: "step1"}},
+		}}
+
+	case "nondeterministic-fix-pass2":
+		probe = rule.Rule{
+			Name: "nondeterministic-pass2-probe",
+			Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
+				return rule.RuleListeners{
+					ast.KindIdentifier: func(node *ast.Node) {
+						switch node.Text() {
+						case "foo":
+							ctx.ReportNodeWithFixes(node, rule.RuleMessage{Id: "step1", Description: "rename foo"},
+								rule.RuleFixReplace(ctx.SourceFile, node, "bar"))
+						case "bar":
+							ctx.ReportNodeWithDeferredFixes(node, rule.RuleMessage{Id: "step2", Description: "rename bar"}, func() []rule.RuleFix {
+								if calls.Add(1)%2 == 1 {
+									return []rule.RuleFix{rule.RuleFixReplace(ctx.SourceFile, node, "baz")}
+								}
+								return []rule.RuleFix{rule.RuleFixReplace(ctx.SourceFile, node, "qux")}
+							})
+						}
+					},
+				}
+			},
+		}
+		invalid = []InvalidTestCase{{
+			Code:   `const foo = 1;`,
+			Output: []string{`const bar = 1;`, `const baz = 1;`},
+			Errors: []InvalidTestCaseError{{MessageId: "step1"}},
 		}}
 
 	default:
