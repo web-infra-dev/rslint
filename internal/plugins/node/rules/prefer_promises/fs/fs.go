@@ -7,7 +7,27 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/plugins/node/nodeutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils/referencetracker"
 )
+
+var fsModuleSpec = func() *nodeutil.ModuleTraceSpec[string] {
+	properties := make(map[string]*referencetracker.TraceSpec[string], 30)
+	for _, name := range []string{
+		"access", "copyFile", "open", "rename", "truncate", "rmdir", "mkdir",
+		"readdir", "readlink", "symlink", "lstat", "stat", "link", "unlink",
+		"chmod", "lchmod", "lchown", "chown", "utimes", "realpath", "mkdtemp",
+		"writeFile", "appendFile", "readFile", "cp", "glob", "lutimes", "opendir",
+		"rm", "statfs",
+	} {
+		properties[name] = &referencetracker.TraceSpec[string]{
+			Events: referencetracker.EventCall,
+			Value:  name,
+		}
+	}
+	return nodeutil.NewModuleTraceSpec(map[string]*referencetracker.TraceSpec[string]{
+		"fs": {Properties: properties},
+	})
+}()
 
 // https://github.com/eslint-community/eslint-plugin-n/blob/v18.3.0/lib/rules/prefer-promises/fs.js
 var PreferPromisesFSRule = rule.Rule{
@@ -20,20 +40,8 @@ var PreferPromisesFSRule = rule.Rule{
 				name string
 			}
 			var diagnostics []diagnostic
-			properties := make(map[string]*nodeutil.ReferenceTrace, 30)
-			for _, name := range []string{
-				"access", "copyFile", "open", "rename", "truncate", "rmdir", "mkdir",
-				"readdir", "readlink", "symlink", "lstat", "stat", "link", "unlink",
-				"chmod", "lchmod", "lchown", "chown", "utimes", "realpath", "mkdtemp",
-				"writeFile", "appendFile", "readFile", "cp", "glob", "lutimes", "opendir",
-				"rm", "statfs",
-			} {
-				properties[name] = &nodeutil.ReferenceTrace{Call: func(node *ast.Node) {
-					diagnostics = append(diagnostics, diagnostic{node, name})
-				}}
-			}
-			nodeutil.NewReferenceTracker(ctx).TrackModules(map[string]*nodeutil.ReferenceTrace{
-				"fs": {Properties: properties},
+			nodeutil.TrackModuleSpecs(ctx, nil, fsModuleSpec, func(ev referencetracker.Event[string]) {
+				diagnostics = append(diagnostics, diagnostic{ev.Node, ev.Value})
 			})
 			// Module loaders and ESM imports are traced in separate passes.
 			slices.SortStableFunc(diagnostics, func(a, b diagnostic) int {

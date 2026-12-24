@@ -1,10 +1,9 @@
-package es_builtins_test
+package es_builtins
 
 import (
 	"maps"
 	"testing"
 
-	"github.com/web-infra-dev/rslint/internal/plugins/node/rules/no_unsupported_features/es_builtins"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
@@ -19,7 +18,7 @@ func unsupportedError(name, supported, version string, line, column, endLine, en
 
 func runESBuiltinsTests(t *testing.T, valid []rule_tester.ValidTestCase, invalid []rule_tester.InvalidTestCase) {
 	t.Helper()
-	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &es_builtins.ESBuiltinsRule, valid, invalid)
+	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &ESBuiltinsRule, valid, invalid)
 }
 
 // All 63 groups (161 valid, 92 invalid and 92 ignore variants) from:
