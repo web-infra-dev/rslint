@@ -168,13 +168,15 @@ func TestSourceMayUseHooks(t *testing.T) {
 		want bool
 	}{
 		{name: "ordinary call", code: `service.render(value)`, want: false},
-		{name: "string only", code: `const marker = "useState()"`, want: false},
+		{name: "string with hook text is conservative", code: `const marker = "useState()"`, want: true},
 		{name: "lowercase suffix", code: `useful()`, want: false},
+		{name: "underscore suffix", code: `use_state()`, want: false},
+		{name: "dollar suffix", code: `use$()`, want: false},
 		{name: "english words containing use", code: `const user = reuse(house, because, users, used, "line1\nline2");`, want: false},
 		{name: "computed property is conservative", code: `React["useState"]()`, want: true},
-		{name: "computed hex escape", code: `React["u\x73eState"]()`, want: true},
-		{name: "computed identity escape", code: `React["u\seState"]()`, want: true},
-		{name: "computed line continuation", code: "React[\"u\\\nseState\"]()", want: true},
+		{name: "computed hex escape is not an identifier hook", code: `React["u\x73eState"]()`, want: false},
+		{name: "computed identity escape is not an identifier hook", code: `React["u\seState"]()`, want: false},
+		{name: "computed line continuation is not an identifier hook", code: "React[\"u\\\nseState\"]()", want: false},
 		{name: "bare use", code: `use(value)`, want: true},
 		{name: "bare use with space", code: `use (value)`, want: true},
 		{name: "identifier hook", code: `useState(value)`, want: true},
@@ -182,6 +184,9 @@ func TestSourceMayUseHooks(t *testing.T) {
 		{name: "digit suffix", code: `use1(value)`, want: true},
 		{name: "escaped identifier", code: `u\u0073eState(value)`, want: true},
 		{name: "escaped leading u", code: `\u0075seState(value)`, want: true},
+		{name: "escaped trailing e", code: `us\u0065(value)`, want: true},
+		{name: "escaped hook suffix", code: `use\u0053tate(value)`, want: true},
+		{name: "escaped code point", code: `\u{75}seState(value)`, want: true},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
 			sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
@@ -263,7 +268,36 @@ function MyComponent() {
 `,
 			Tsx: true,
 		}},
-		nil,
+		[]rule_tester.InvalidTestCase{
+			{
+				Code: `\u0075seState();`,
+				Tsx:  true,
+				Errors: []rule_tester.InvalidTestCaseError{{
+					Message: `React Hook "useState" cannot be called at the top level. React Hooks must be called in a React function component or a custom React Hook function.`,
+				}},
+			},
+			{
+				Code: `u\u0073eState();`,
+				Tsx:  true,
+				Errors: []rule_tester.InvalidTestCaseError{{
+					Message: `React Hook "useState" cannot be called at the top level. React Hooks must be called in a React function component or a custom React Hook function.`,
+				}},
+			},
+			{
+				Code: `use\u0053tate();`,
+				Tsx:  true,
+				Errors: []rule_tester.InvalidTestCaseError{{
+					Message: `React Hook "useState" cannot be called at the top level. React Hooks must be called in a React function component or a custom React Hook function.`,
+				}},
+			},
+			{
+				Code: `\u{75}se(p);`,
+				Tsx:  true,
+				Errors: []rule_tester.InvalidTestCaseError{{
+					Message: `React Hook "use" cannot be called at the top level. React Hooks must be called in a React function component or a custom React Hook function.`,
+				}},
+			},
+		},
 	)
 }
 

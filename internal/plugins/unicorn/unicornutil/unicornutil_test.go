@@ -1501,3 +1501,81 @@ func TestShouldSkipKnownNonArrayReceiverWithOptions(t *testing.T) {
 		t.Fatal("IIFE receiver with nil SourceFile should not be skipped")
 	}
 }
+
+func TestHasGlobalObjectPropertyWriteCachesNegativeScan(t *testing.T) {
+	t.Run("caches empty result when no global object names appear", func(t *testing.T) {
+		var ran int
+		testRule := rule.Rule{
+			Name: "test/global-object-write-cache",
+			Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
+				calls := 0
+				return rule.RuleListeners{
+					ast.KindCallExpression: func(node *ast.Node) {
+						calls++
+						if hasGlobalObjectPropertyWrite(ctx, "Infinity", node.Pos(), true) {
+							ctx.ReportNode(node, rule.RuleMessage{Id: "unexpected", Description: "unexpected global property write"})
+						}
+						// Verify the negative scan was stored in the per-file cache so
+						// subsequent slice/splice calls hit the cache instead of rescanning.
+						rebuilt := false
+						cached := rule.CachedByFile(ctx, unnecessaryLengthGlobalObjectWritesKey{hasTypeChecker: ctx.TypeChecker != nil}, func() globalObjectPropertyWrites {
+							rebuilt = true
+							return globalObjectPropertyWrites{hasUnresolved: true}
+						})
+						if rebuilt {
+							ctx.ReportNode(node, rule.RuleMessage{Id: "cache-miss", Description: "negative global-object scan was not cached"})
+						}
+						if cached.hasUnresolved || len(cached.byName) != 0 {
+							ctx.ReportNode(node, rule.RuleMessage{Id: "non-empty-cache", Description: "cached global-object writes were not empty"})
+						}
+					},
+					ast.KindEndOfFile: func(node *ast.Node) {
+						ran = calls
+						if calls != 2 {
+							ctx.ReportNode(node, rule.RuleMessage{Id: "call-count", Description: "expected 2 call expressions"})
+						}
+					},
+				}
+			},
+		}
+		rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &testRule,
+			[]rule_tester.ValidTestCase{{Code: `[0, 1].slice(0, Infinity); [2, 3].slice(0, Infinity);`, FileName: "no-global.js"}}, nil)
+		t.Cleanup(func() {
+			if ran != 2 {
+				t.Fatalf("expected 2 call expressions, saw %d", ran)
+			}
+		})
+	})
+
+	t.Run("detects escaped global object write", func(t *testing.T) {
+		var ran int
+		testRule := rule.Rule{
+			Name: "test/global-object-write-escaped",
+			Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
+				calls := 0
+				return rule.RuleListeners{
+					ast.KindCallExpression: func(node *ast.Node) {
+						calls++
+						if !hasGlobalObjectPropertyWrite(ctx, "Infinity", node.Pos(), true) {
+							ctx.ReportNode(node, rule.RuleMessage{Id: "missed", Description: "expected escaped globalThis.Infinity write to be detected"})
+						}
+					},
+					ast.KindEndOfFile: func(node *ast.Node) {
+						ran = calls
+						if calls != 1 {
+							ctx.ReportNode(node, rule.RuleMessage{Id: "call-count", Description: "expected 1 call expression"})
+						}
+					},
+				}
+			},
+		}
+		// cspell:ignore fbal
+		rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &testRule,
+			[]rule_tester.ValidTestCase{{Code: `gl\u006fbalThis.Infinity = 1; [0, 1, 2].slice(0, Infinity);`, FileName: "escaped-global.js"}}, nil)
+		t.Cleanup(func() {
+			if ran != 1 {
+				t.Fatalf("expected 1 call expression, saw %d", ran)
+			}
+		})
+	})
+}

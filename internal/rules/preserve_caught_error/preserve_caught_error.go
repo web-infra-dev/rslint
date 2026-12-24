@@ -444,12 +444,23 @@ func suggestIncludeCause(fixes []rule.RuleFix) []rule.RuleSuggestion {
 	return []rule.RuleSuggestion{{Message: messageIncludeCause(), FixesArr: fixes}}
 }
 
+var defaultOptions Options
+
+func getOptions(ctx rule.RuleContext, options []any) Options {
+	if len(options) == 0 {
+		return defaultOptions
+	}
+	return rule.CachedByOptions(ctx, options, func() Options {
+		return parseOptions(options)
+	})
+}
+
 // https://eslint.org/docs/latest/rules/preserve-caught-error
 var PreserveCaughtErrorRule = rule.Rule{
 	Name:   "preserve-caught-error",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		opts := parseOptions(options)
+		opts := getOptions(ctx, options)
 
 		return rule.RuleListeners{
 			ast.KindThrowStatement: func(node *ast.Node) {

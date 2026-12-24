@@ -456,5 +456,16 @@ func TestNoJasmineGlobalsTypes(t *testing.T) {
 			Code:   `class C implements Base { value = jasmine; }`,
 			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "illegalJasmine"}},
 		},
+		// Escaped identifiers must not be bypassed by SourceFileMayHaveAnyIdentifier guard.
+		// cspell:ignore aasmine
+		{
+			Code:   `\u006aasmine.any(String);`,
+			Output: []string{`expect.any(String);`},
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "illegalMethod"}},
+		},
+		{
+			Code:   `spy\u004fn(obj, 'method');`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "illegalGlobal"}},
+		},
 	})
 }

@@ -12,6 +12,13 @@ import (
 type unnecessaryLengthReferenceIndexKey struct{ hasTypeChecker bool }
 type unnecessaryLengthGlobalObjectWritesKey struct{ hasTypeChecker bool }
 
+var unnecessaryLengthGlobalObjectNameList = []string{
+	"global",
+	"globalThis",
+	"self",
+	"window",
+}
+
 var unnecessaryLengthGlobalObjectNames = map[string]bool{
 	"global":     true,
 	"globalThis": true,
@@ -137,6 +144,9 @@ type globalObjectPropertyWrites struct {
 func hasGlobalObjectPropertyWrite(ctx rule.RuleContext, name string, before int, allowLaterWrite bool) bool {
 	firstWrites := rule.CachedByFile(ctx, unnecessaryLengthGlobalObjectWritesKey{hasTypeChecker: ctx.TypeChecker != nil}, func() globalObjectPropertyWrites {
 		var writes globalObjectPropertyWrites
+		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, unnecessaryLengthGlobalObjectNameList...) {
+			return writes
+		}
 		evaluator := rulectx.For(ctx)
 		var visit func(*ast.Node)
 		visit = func(node *ast.Node) {

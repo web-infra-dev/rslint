@@ -571,22 +571,41 @@ func isValidHTMLTagInJSX(parent *ast.Node) bool {
 	return !hasIsAttribute(parent)
 }
 
-// runRule is the rule entrypoint. Registers a single JsxAttribute listener
-// and walks the decision tree from upstream's `JSXAttribute(node)` handler.
-func runRule(ctx rule.RuleContext, options []any) rule.RuleListeners {
-	ignore := map[string]bool{}
-	requireDataLowercase := false
-	if len(options) > 0 {
+type parsedOptions struct {
+	ignore               map[string]bool
+	requireDataLowercase bool
+}
+
+var defaultOptions parsedOptions
+
+func getOptions(ctx rule.RuleContext, options []any) parsedOptions {
+	if len(options) == 0 {
+		return defaultOptions
+	}
+	return rule.CachedByOptions(ctx, options, func() parsedOptions {
+		var parsed parsedOptions
 		optsMap, _ := options[0].(map[string]interface{})
-		if raw, ok := optsMap["ignore"].([]interface{}); ok {
+		if raw, ok := optsMap["ignore"].([]interface{}); ok && len(raw) > 0 {
+			parsed.ignore = make(map[string]bool, len(raw))
 			for _, v := range raw {
 				if s, ok := v.(string); ok {
-					ignore[s] = true
+					parsed.ignore[s] = true
 				}
 			}
 		}
-		requireDataLowercase, _ = optsMap["requireDataLowercase"].(bool)
-	}
+		parsed.requireDataLowercase, _ = optsMap["requireDataLowercase"].(bool)
+		return parsed
+	})
+}
+
+// runRule is the rule entrypoint. Registers a single JsxAttribute listener
+// and walks the decision tree from upstream's `JSXAttribute(node)` handler.
+func runRule(ctx rule.RuleContext, options []any) rule.RuleListeners {
+	opts := getOptions(ctx, options)
+	ignore := opts.ignore
+	requireDataLowercase := opts.requireDataLowercase
+	// Keep ctx.Settings outside CachedByOptions because options cache keys
+	// solely on rule options, not settings.
 	domPropertyLookup := preparedDOMPropertyLookup(ctx.Settings)
 
 	return rule.RuleListeners{

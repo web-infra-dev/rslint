@@ -38,7 +38,19 @@ func TestDisplayNameRuleWithoutSemanticContext(t *testing.T) {
 		diagnostics = append(diagnostics, diagnostic)
 	})
 
-	DisplayNameRule.Run(ctx, []any{map[string]interface{}{"ignoreTranspilerName": true}})
+	listeners := DisplayNameRule.Run(ctx, []any{map[string]interface{}{"ignoreTranspilerName": true}})
+	var walk ast.Visitor
+	walk = func(n *ast.Node) bool {
+		if n == nil {
+			return false
+		}
+		if cb, ok := listeners[n.Kind]; ok {
+			cb(n)
+		}
+		n.ForEachChild(walk)
+		return false
+	}
+	sourceFile.Node.ForEachChild(walk)
 
 	if len(diagnostics) != 1 || diagnostics[0].Message.Id != noDisplayName {
 		t.Fatalf("expected only the unnamed component diagnostic, got %#v", diagnostics)

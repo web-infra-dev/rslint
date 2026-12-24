@@ -178,20 +178,39 @@ func parseOptions(raw []any) options {
 	return opts
 }
 
+type parsedOptions struct {
+	inputTypes map[string]struct{}
+}
+
+var defaultParsedOptions = parsedOptions{
+	inputTypes: map[string]struct{}{"input": {}},
+}
+
+func getParsedOptions(ctx rule.RuleContext, rawOptions []any) parsedOptions {
+	if len(rawOptions) == 0 {
+		return defaultParsedOptions
+	}
+	return rule.CachedByOptions(ctx, rawOptions, func() parsedOptions {
+		opts := parseOptions(rawOptions)
+		if len(opts.inputComponents) == 0 {
+			return defaultParsedOptions
+		}
+		// inputTypes is the union of `["input"]` and the user-provided
+		// inputComponents.
+		inputTypes := make(map[string]struct{}, 1+len(opts.inputComponents))
+		inputTypes["input"] = struct{}{}
+		for _, c := range opts.inputComponents {
+			inputTypes[c] = struct{}{}
+		}
+		return parsedOptions{inputTypes: inputTypes}
+	})
+}
+
 var AutocompleteValidRule = rule.Rule{
 	Name:   "jsx-a11y/autocomplete-valid",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
-		opts := parseOptions(rawOptions)
-
-		// inputTypes is the union of `["input"]` and the user-provided
-		// inputComponents. Upstream builds this fresh inside the listener;
-		// hoisting it here is a no-op semantically because options can't
-		// change during a single run.
-		inputTypes := map[string]struct{}{"input": {}}
-		for _, c := range opts.inputComponents {
-			inputTypes[c] = struct{}{}
-		}
+		inputTypes := getParsedOptions(ctx, rawOptions).inputTypes
 
 		check := func(node *ast.Node) {
 			elType := jsxa11yutil.GetElementType(node, ctx.Settings)

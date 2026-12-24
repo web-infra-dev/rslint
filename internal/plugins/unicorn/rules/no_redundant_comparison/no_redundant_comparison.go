@@ -47,6 +47,10 @@ var NoRedundantComparisonRule = rule.Rule{
 			message := rule.RuleMessage{
 				Id: "no-redundant-comparison", Description: "This comparison is redundant because it is already implied by the other conditions.",
 			}
+			if !ctx.WantsEdits() {
+				ctx.ReportNode(redundant, message)
+				return
+			}
 			buildFixes := func() []rule.RuleFix {
 				if !canRemoveComparison(ctx, node, operands, redundant, evaluator) {
 					return nil
@@ -71,9 +75,31 @@ var NoRedundantComparisonRule = rule.Rule{
 			}
 			// Retain upstream's suggestion category for ordering comparisons.
 			// The builder applies the same safety checks to both edit categories.
-			operator := ast.SkipOuterExpressions(redundant, expressionWrappers).AsBinaryExpression().OperatorToken.Kind
-			if isOrdering(operator) || evaluator.HasSideEffect(redundant, true) {
-				ctx.ReportNodeWithDeferredSuggestions(redundant, message, func() []rule.RuleSuggestion {
+			var (
+				checked      bool
+				isSuggestion bool
+			)
+			shouldSuggest := func() bool {
+				if !checked {
+					checked = true
+					operator := ast.SkipOuterExpressions(redundant, expressionWrappers).AsBinaryExpression().OperatorToken.Kind
+					isSuggestion = isOrdering(operator) || evaluator.HasSideEffect(redundant, true)
+				}
+				return isSuggestion
+			}
+			ctx.ReportNodeWithDeferredFixesAndSuggestions(
+				redundant,
+				message,
+				func() []rule.RuleFix {
+					if shouldSuggest() {
+						return nil
+					}
+					return buildFixes()
+				},
+				func() []rule.RuleSuggestion {
+					if !shouldSuggest() {
+						return nil
+					}
 					fixes := buildFixes()
 					if len(fixes) == 0 {
 						return nil
@@ -82,10 +108,8 @@ var NoRedundantComparisonRule = rule.Rule{
 						Message:  rule.RuleMessage{Id: "no-redundant-comparison/suggestion", Description: "Remove this redundant comparison."},
 						FixesArr: fixes,
 					}}
-				})
-			} else {
-				ctx.ReportNodeWithDeferredFixes(redundant, message, buildFixes)
-			}
+				},
+			)
 		}}
 	},
 }

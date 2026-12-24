@@ -44,21 +44,47 @@ var NoForEachRule = rule.Rule{
 		var calls []unicornutil.DotMethodCall
 
 		reportCall := func(call unicornutil.DotMethodCall) {
-			optionalObject := ast.IsOptionalChainRoot(call.Callee)
-			if optionalObject && rulectx.For(ctx).HasSideEffect(call.Object, false) {
-				ctx.ReportNodeWithDeferredSuggestions(call.Property, messageError, func() []rule.RuleSuggestion {
+			if !ctx.WantsEdits() {
+				ctx.ReportNode(call.Property, messageError)
+				return
+			}
+			if !ast.IsOptionalChainRoot(call.Callee) {
+				ctx.ReportNodeWithDeferredFixes(call.Property, messageError, func() []rule.RuleFix {
+					return buildFixes(ctx, call)
+				})
+				return
+			}
+			var (
+				checked       bool
+				hasSideEffect bool
+			)
+			checkSideEffect := func() bool {
+				if !checked {
+					checked = true
+					hasSideEffect = rulectx.For(ctx).HasSideEffect(call.Object, false)
+				}
+				return hasSideEffect
+			}
+			ctx.ReportNodeWithDeferredFixesAndSuggestions(
+				call.Property,
+				messageError,
+				func() []rule.RuleFix {
+					if checkSideEffect() {
+						return nil
+					}
+					return buildFixes(ctx, call)
+				},
+				func() []rule.RuleSuggestion {
+					if !checkSideEffect() {
+						return nil
+					}
 					fixes := buildFixes(ctx, call)
 					if len(fixes) == 0 {
 						return nil
 					}
 					return []rule.RuleSuggestion{{Message: messageSuggestion, FixesArr: fixes}}
-				})
-				return
-			}
-
-			ctx.ReportNodeWithDeferredFixes(call.Property, messageError, func() []rule.RuleFix {
-				return buildFixes(ctx, call)
-			})
+				},
+			)
 		}
 
 		return rule.RuleListeners{

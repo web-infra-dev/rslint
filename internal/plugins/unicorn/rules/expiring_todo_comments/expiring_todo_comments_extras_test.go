@@ -668,3 +668,95 @@ func TestExpiringTodoCommentsDateOptions(t *testing.T) {
 		})
 	}
 }
+
+func TestExpiringTodoCommentsUnicodeAndFastPaths(t *testing.T) {
+	rule_tester.RunRuleTester(upstreamRoot(t), "tsconfig.json", t, &ExpiringTodoCommentsRule,
+		[]rule_tester.ValidTestCase{
+			{
+				// Empty terms skip Comments.All completely.
+				Code:    "// TODO [2000-01-01]: skipped\n// TODO bare",
+				Options: map[string]any{"terms": []any{}, "allowWarningComments": false, "checkDates": true, "date": "2026-09-30"},
+			},
+			{
+				// Reversed brackets without a `[` before `]` cannot match argumentsPattern when allowWarningComments is true.
+				Code:    "// TODO ]2000-01-01[: reversed",
+				Options: map[string]any{"allowWarningComments": true, "checkDates": true, "date": "2026-09-30"},
+			},
+			{
+				// Lazy time.Now() with no explicit date option keeps future dates valid.
+				Code:    "// TODO [2999-01-01]: far future",
+				Options: map[string]any{"checkDates": true},
+			},
+			{
+				// Pure ASCII file with brackets but no matching term skips Comments.All.
+				Code:    "const items = [1, 2, 3]; // regular comment [2000-01-01]",
+				Options: map[string]any{"checkDates": true, "date": "2026-09-30"},
+			},
+		},
+		[]rule_tester.InvalidTestCase{
+			{
+				// U+017F (ſ) folds to ASCII 's' under /iu warning regex: non-ASCII file must fall back conservatively.
+				Code:    "// ſ bare",
+				Options: map[string]any{"terms": []any{"s"}, "allowWarningComments": false},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "unexpectedComment",
+					Message:   "Unexpected 's': 'ſ bare'.",
+				}},
+			},
+			{
+				// U+212A (K) folds to ASCII 'k' under both /iu and StringToLowerCase.
+				Code:    "// K bare",
+				Options: map[string]any{"terms": []any{"k"}, "allowWarningComments": false},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "unexpectedComment",
+					Message:   "Unexpected 'k': 'K bare'.",
+				}},
+			},
+			{
+				// U+212A (K) with expiration brackets must not be skipped by ASCII pre-filter.
+				Code:    "// K [2000-01-01]: kelvin",
+				Options: map[string]any{"terms": []any{"k"}, "checkDates": true, "date": "2026-09-30"},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "unicorn/expiredTodo",
+					Message:   "Past due date: 2000-01-01. kelvin",
+				}},
+			},
+			{
+				// Non-ASCII term against pure-ASCII file text must fall back conservatively.
+				Code:    "// k [2000-01-01]: ascii file non-ascii term",
+				Options: map[string]any{"terms": []any{"K"}, "checkDates": true, "date": "2026-09-30"},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "unicorn/expiredTodo",
+					Message:   "Past due date: 2000-01-01. ascii file non-ascii term",
+				}},
+			},
+			{
+				// Non-ASCII term 'ſ' against pure-ASCII file text under warning mode.
+				Code:    "// s bare",
+				Options: map[string]any{"terms": []any{"ſ"}, "allowWarningComments": false},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "unexpectedComment",
+					Message:   "Unexpected 'ſ': 's bare'.",
+				}},
+			},
+			{
+				// Empty string term matches every comment and must never be skipped.
+				Code:    "// [2000-01-01]: empty term",
+				Options: map[string]any{"terms": []any{""}, "checkDates": true, "date": "2026-09-30"},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "unicorn/expiredTodo",
+					Message:   "Past due date: 2000-01-01. empty term",
+				}},
+			},
+			{
+				// Lazy time.Now() with no explicit date option still flags expired past dates.
+				Code:    "// TODO [2000-01-01]: past date without explicit date option",
+				Options: map[string]any{"checkDates": true},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "unicorn/expiredTodo",
+					Message:   "Past due date: 2000-01-01. past date without explicit date option",
+				}},
+			},
+		},
+	)
+}

@@ -29,6 +29,15 @@ var NamespaceRule = rule.Rule{
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		opts := parseOptions(options)
 		namespaces := collectNamespaces(ctx)
+		if len(namespaces) == 0 {
+			// Always retain KindNamespaceExport so `export * as ns from '...'`
+			// is checked even when the file has no namespace imports.
+			return rule.RuleListeners{
+				ast.KindNamespaceExport: func(node *ast.Node) {
+					checkNamespaceExport(ctx, node)
+				},
+			}
+		}
 
 		checkAccess := func(node *ast.Node) {
 			checkNamespaceAccess(ctx, namespaces, opts, node)
@@ -59,24 +68,24 @@ func parseOptions(options []any) ruleOptions {
 }
 
 func collectNamespaces(ctx rule.RuleContext) map[string]*import_utils.ExportMap {
-	namespaces := make(map[string]*import_utils.ExportMap)
 	if ctx.SourceFile == nil || ctx.SourceFile.Statements == nil {
-		return namespaces
+		return nil
 	}
 
+	var namespaces map[string]*import_utils.ExportMap
 	// SourceFile listeners are not fired by the linter, so seed namespace
 	// imports up front. This also preserves ESLint's import-hoisting behavior.
 	for _, stmt := range ctx.SourceFile.Statements.Nodes {
 		if stmt == nil || stmt.Kind != ast.KindImportDeclaration {
 			continue
 		}
-		processImportDeclaration(ctx, namespaces, stmt.AsImportDeclaration())
+		processImportDeclaration(ctx, &namespaces, stmt.AsImportDeclaration())
 	}
 
 	return namespaces
 }
 
-func processImportDeclaration(ctx rule.RuleContext, namespaces map[string]*import_utils.ExportMap, importDecl *ast.ImportDeclaration) {
+func processImportDeclaration(ctx rule.RuleContext, namespaces *map[string]*import_utils.ExportMap, importDecl *ast.ImportDeclaration) {
 	if importDecl == nil || importDecl.ImportClause == nil {
 		return
 	}
@@ -94,9 +103,16 @@ func processImportDeclaration(ctx rule.RuleContext, namespaces map[string]*impor
 		return
 	}
 
+	setNamespace := func(name string, exportMap *import_utils.ExportMap) {
+		if *namespaces == nil {
+			*namespaces = make(map[string]*import_utils.ExportMap)
+		}
+		(*namespaces)[name] = exportMap
+	}
+
 	if defaultImport := importClause.Name(); defaultImport != nil {
 		if meta := imports.Get(defaultExportName); meta != nil && meta.Namespace != nil {
-			namespaces[defaultImport.Text()] = meta.Namespace
+			setNamespace(defaultImport.Text(), meta.Namespace)
 		}
 	}
 
@@ -113,7 +129,7 @@ func processImportDeclaration(ctx rule.RuleContext, namespaces map[string]*impor
 		if imports.Size() == 0 {
 			ctx.ReportNode(namespaceImport.Name(), messageNoExports(importDecl.ModuleSpecifier.Text()))
 		}
-		namespaces[namespaceImport.Name().Text()] = imports
+		setNamespace(namespaceImport.Name().Text(), imports)
 	case ast.KindNamedImports:
 		namedImports := importClause.NamedBindings.AsNamedImports()
 		if namedImports == nil || namedImports.Elements == nil {
@@ -129,7 +145,7 @@ func processImportDeclaration(ctx rule.RuleContext, namespaces map[string]*impor
 				continue
 			}
 			if meta := imports.Get(importedName); meta != nil && meta.Namespace != nil {
-				namespaces[specifier.Name().Text()] = meta.Namespace
+				setNamespace(specifier.Name().Text(), meta.Namespace)
 			}
 		}
 	}

@@ -510,6 +510,29 @@ func TestParamNames(t *testing.T) {
 					},
 				},
 			},
+			// ---- Unicode-escaped Promise identifier must not be bypassed by pre-filter ----
+			// cspell:ignore romise
+			{
+				Code: `new \u0050romise((ok, fail) => {})`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "resolveParamNames",
+						Message:   msgForResolve,
+						Line:      1,
+						Column:    19,
+						EndLine:   1,
+						EndColumn: 21,
+					},
+					{
+						MessageId: "rejectParamNames",
+						Message:   msgForReject,
+						Line:      1,
+						Column:    23,
+						EndLine:   1,
+						EndColumn: 27,
+					},
+				},
+			},
 		},
 	)
 }

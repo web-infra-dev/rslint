@@ -37,6 +37,9 @@ func TestPreferFlatMathMinMaxExtras(t *testing.T) {
 			// Unshadowed `undefined` is a static primitive whose numeric coercion cannot invoke user code.
 			{Code: "Math.max(Math.max(undefined, 1), 2);", Output: []string{"Math.max(undefined, 1, 2);"}, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "prefer-flat-math-min-max", Message: "Prefer a flat `Math.max()` call instead of nested calls."}}},
 			{Code: "function f(undefined) { return Math.max(Math.max(undefined, 1), 2); }", Output: []string{}, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "prefer-flat-math-min-max", Message: "Prefer a flat `Math.max()` call instead of nested calls."}}},
+			// Unicode-escaped Math identifier must not be bypassed by pre-filter.
+			// cspell:ignore dath
+			{Code: `\u004dath.max(\u004dath.max(1, 2), 3);`, Output: []string{`\u004dath.max(1, 2, 3);`}, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "prefer-flat-math-min-max", Message: "Prefer a flat `Math.max()` call instead of nested calls."}}},
 		},
 	)
 }

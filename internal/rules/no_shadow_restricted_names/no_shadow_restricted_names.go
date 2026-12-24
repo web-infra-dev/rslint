@@ -15,6 +15,27 @@ type ruleOptions struct {
 	ReportGlobalThis bool
 }
 
+var defaultOptions = ruleOptions{ReportGlobalThis: true}
+
+func getOptions(ctx rule.RuleContext, options []any) ruleOptions {
+	if len(options) == 0 {
+		return defaultOptions
+	}
+	return rule.CachedByOptions(ctx, options, func() ruleOptions {
+		return parseOptions(options)
+	})
+}
+
+func isRestrictedName(name string, reportGlobalThis bool) bool {
+	switch name {
+	case "undefined", "NaN", "Infinity", "arguments", "eval":
+		return true
+	case "globalThis":
+		return reportGlobalThis
+	}
+	return false
+}
+
 func parseOptions(options []any) ruleOptions {
 	o := ruleOptions{ReportGlobalThis: true}
 	if len(options) == 0 {
@@ -168,17 +189,7 @@ var NoShadowRestrictedNamesRule = rule.Rule{
 	Name:   "no-shadow-restricted-names",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		opts := parseOptions(options)
-		restricted := map[string]bool{
-			"undefined": true,
-			"NaN":       true,
-			"Infinity":  true,
-			"arguments": true,
-			"eval":      true,
-		}
-		if opts.ReportGlobalThis {
-			restricted["globalThis"] = true
-		}
+		opts := getOptions(ctx, options)
 
 		var analysis undefinedAnalysis
 		undefinedComputed := false
@@ -190,10 +201,13 @@ var NoShadowRestrictedNamesRule = rule.Rule{
 			analysis = analyzeUndefinedDeclarations(ctx)
 		}
 
-		reported := map[*ast.Node]bool{}
+		var reported map[*ast.Node]bool
 		report := func(ident *ast.Node, name string) {
 			if ident == nil || reported[ident] {
 				return
+			}
+			if reported == nil {
+				reported = map[*ast.Node]bool{}
 			}
 			reported[ident] = true
 			ctx.ReportNode(ident, buildMessage(name))
@@ -203,7 +217,7 @@ var NoShadowRestrictedNamesRule = rule.Rule{
 		// is true (plain `var/let/const undefined;` without initializer), skip the
 		// report if the symbol has no write references anywhere in the file.
 		checkIdent := func(ident *ast.Node, name string, allowSafeUndefined bool) {
-			if !restricted[name] {
+			if !isRestrictedName(name, opts.ReportGlobalThis) {
 				return
 			}
 			if name == "undefined" && allowSafeUndefined {

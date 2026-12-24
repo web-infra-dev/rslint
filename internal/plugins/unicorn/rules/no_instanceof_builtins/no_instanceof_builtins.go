@@ -79,12 +79,23 @@ type options struct {
 	exclude         *utils.Set[string]
 }
 
+var defaultOptions = parseOptions(nil)
+
+func getOptions(ctx rule.RuleContext, rawOptions []any) options {
+	if len(rawOptions) == 0 {
+		return defaultOptions
+	}
+	return rule.CachedByOptions(ctx, rawOptions, func() options {
+		return parseOptions(rawOptions)
+	})
+}
+
 // https://github.com/sindresorhus/eslint-plugin-unicorn/blob/v64.0.0/docs/rules/no-instanceof-builtins.md
 var NoInstanceofBuiltinsRule = rule.Rule{
 	Name:   "unicorn/no-instanceof-builtins",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
-		opts := parseOptions(rawOptions)
+		opts := getOptions(ctx, rawOptions)
 
 		return rule.RuleListeners{
 			ast.KindBinaryExpression: func(node *ast.Node) {

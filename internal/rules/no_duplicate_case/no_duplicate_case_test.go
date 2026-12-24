@@ -27,6 +27,11 @@ func TestNoDuplicateCaseRule(t *testing.T) {
 			// Regex literals should not be confused with comments
 			{Code: `switch (a) { case /foo/: break; case /bar/: break; }`},
 			{Code: `switch (a) { case /foo/i: break; case /bar/g: break; }`},
+			// Token fast path must preserve exact source token text (quotes, numeric format, escapes, keywords)
+			{Code: `switch (a) { case "1": break; case '1': break; }`},
+			{Code: `switch (a) { case 1: break; case 0x1: break; }`},
+			{Code: `switch (a) { case a: break; case \u0061: break; }`},
+			{Code: `switch (a) { case true: break; case false: break; case null: break; case this: break; }`},
 		},
 		[]rule_tester.InvalidTestCase{
 			{
@@ -65,6 +70,15 @@ func TestNoDuplicateCaseRule(t *testing.T) {
 				Code: `switch (a) { case /*a*/ 1: break; case 1: break; }`,
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "unexpected", Line: 1, Column: 35},
+				},
+			},
+			// Token fast path on keywords and trimmed comments must not panic or miss duplicates
+			{
+				Code: `switch (a) { case /* c */ true: break; case true: break; case null: break; case null: break; case this: break; case this: break; }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpected", Line: 1, Column: 40},
+					{MessageId: "unexpected", Line: 1, Column: 76},
+					{MessageId: "unexpected", Line: 1, Column: 112},
 				},
 			},
 		},

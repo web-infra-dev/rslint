@@ -85,25 +85,50 @@ func parseOptions(raw []any) options {
 	return opts
 }
 
+type parsedOptions struct {
+	options
+	typesToValidate map[string]struct{}
+}
+
+var defaultParsedOptions = buildParsedOptions(options{elements: defaultElements})
+
+func buildParsedOptions(opts options) parsedOptions {
+	// Precompute the set of nodeType strings that should trigger a check.
+	// Upstream's `typesToValidate` is the union of customComponents and
+	// elementOptions, with `input[type="image"]` translated to `input`
+	// because the listener matches by raw tag-name (`<input>`).
+	typesToValidate := make(map[string]struct{}, len(opts.elements))
+	for _, element := range opts.elements {
+		typesToValidate[domToTagName(element)] = struct{}{}
+	}
+	for _, components := range opts.customComponents {
+		for _, c := range components {
+			typesToValidate[c] = struct{}{}
+		}
+	}
+	return parsedOptions{
+		options:         opts,
+		typesToValidate: typesToValidate,
+	}
+}
+
+func getParsedOptions(ctx rule.RuleContext, rawOptions []any) *parsedOptions {
+	if len(rawOptions) == 0 {
+		return &defaultParsedOptions
+	}
+	return rule.CachedByOptions(ctx, rawOptions, func() *parsedOptions {
+		parsed := buildParsedOptions(parseOptions(rawOptions))
+		return &parsed
+	})
+}
+
 var AltTextRule = rule.Rule{
 	Name:   "jsx-a11y/alt-text",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
-		opts := parseOptions(rawOptions)
-
-		// Precompute the set of nodeType strings that should trigger a check.
-		// Upstream's `typesToValidate` is the union of customComponents and
-		// elementOptions, with `input[type="image"]` translated to `input`
-		// because the listener matches by raw tag-name (`<input>`).
-		typesToValidate := make(map[string]struct{})
-		for _, element := range opts.elements {
-			typesToValidate[domToTagName(element)] = struct{}{}
-		}
-		for _, components := range opts.customComponents {
-			for _, c := range components {
-				typesToValidate[c] = struct{}{}
-			}
-		}
+		parsed := getParsedOptions(ctx, rawOptions)
+		opts := parsed.options
+		typesToValidate := parsed.typesToValidate
 
 		// elementType resolves the effective HTML name for a JSX node, applying
 		// jsx-a11y's polymorphicPropName / componentMap transformations.

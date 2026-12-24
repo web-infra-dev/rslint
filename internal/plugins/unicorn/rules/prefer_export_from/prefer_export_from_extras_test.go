@@ -796,6 +796,10 @@ func TestPreferExportFromEditDemand(t *testing.T) {
 			name: "comment",
 			code: "import {value} from 'm';\nexport {/* keep */ value};",
 		},
+		{
+			name: "direct eval keeps diagnostic without edits",
+			code: "import {value} from 'm';\nexport {value};\neval('value');",
+		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			helper := rule_tester.NewProgramHelper(fixtures.GetRootDir())
@@ -856,6 +860,53 @@ func TestPreferExportFromEditDemand(t *testing.T) {
 					baseline = diagnostic
 				} else if !reflect.DeepEqual(diagnostic, baseline) {
 					t.Fatalf("demand %d changed the diagnostic", demand)
+				}
+			}
+		})
+	}
+
+	// Verify detection-critical gates (hasAttachedJSDoc and jsxNodes) remain
+	// active under EditDemandNone so EditDemandNone never creates false positives.
+	for _, test := range []struct {
+		name     string
+		fileName string
+		code     string
+		options  any
+	}{
+		{
+			name:     "attached jsdoc still suppresses diagnostic under EditDemandNone",
+			fileName: "jsdoc.ts",
+			code:     "import {foo} from 'm';\n/** docs */\nexport const alias = foo;",
+		},
+		{
+			name:     "jsx factory usage still suppresses diagnostic under EditDemandNone",
+			fileName: "jsx.tsx",
+			code:     "import React from 'react';\nexport const view = <div />;\nexport {React};",
+			options:  map[string]any{"checkUsedVariables": false},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			helper := rule_tester.NewProgramHelper(fixtures.GetRootDir())
+			compilerProgram, sourceFile, err := helper.CreateTestProgram(test.code, test.fileName, "tsconfig.json")
+			if err != nil {
+				t.Fatal(err)
+			}
+			lintRule := &prefer_export_from.PreferExportFromRule
+			options := rule_tester.ResolveTestCaseOptions(t, lintRule, test.options)
+			for _, demand := range []rule.EditDemand{rule.EditDemandNone, rule.EditDemandAll} {
+				var diagnostics []rule.RuleDiagnostic
+				linter.LintSingleFile(linter.LintSingleFileOptions{
+					Program: program.NewFromCompiler(compilerProgram), File: sourceFile.FileName().AsString(),
+					GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+						return []rule.ConfiguredRule{{
+							Name: lintRule.Name, Severity: rule.SeverityError,
+							Run: func(ctx rule.RuleContext) rule.RuleListeners { return lintRule.Run(ctx, options) },
+						}}
+					},
+					Consumer: rule.DiagnosticConsumer{Demand: demand, Report: func(d rule.RuleDiagnostic) { diagnostics = append(diagnostics, d) }},
+				})
+				if len(diagnostics) != 0 {
+					t.Fatalf("demand %d: got %d diagnostics, want 0: %+v", demand, len(diagnostics), diagnostics)
 				}
 			}
 		})

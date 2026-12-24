@@ -20,6 +20,13 @@ var NoDupeElseIfRule = rule.Rule{
 				if ifStmt == nil || ifStmt.Expression == nil {
 					return
 				}
+				if node.Parent == nil || node.Parent.Kind != ast.KindIfStatement {
+					return
+				}
+				parentIf := node.Parent.AsIfStatement()
+				if parentIf == nil || parentIf.ElseStatement != node {
+					return
+				}
 				test := ifStmt.Expression
 
 				// ESLint: when the current test is a top-level `&&`, each AND
@@ -178,8 +185,15 @@ func andSetIsSubset(sub, super []*ast.Node, sf *ast.SourceFile) bool {
 // for structural equality of leaf expressions. Matches ESLint's equalTokens
 // approach of comparing token streams, ignoring trivia.
 func tokenSignature(sf *ast.SourceFile, expr *ast.Node) string {
-	var b strings.Builder
 	src := sf.Text()
+	if ast.IsTokenKind(expr.Kind) {
+		r := utils.TrimNodeTextRange(sf, expr)
+		if r.Pos() < r.End() {
+			return src[r.Pos():r.End()]
+		}
+		return ""
+	}
+	var b strings.Builder
 	first := true
 	utils.ForEachToken(expr, func(token *ast.Node) {
 		r := utils.TrimNodeTextRange(sf, token)

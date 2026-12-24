@@ -56,8 +56,15 @@ var NoDuplicateCaseRule = rule.Rule{
 // getExpressionTokenSignature produces a canonical string from an expression's
 // tokens (skipping comments and whitespace), matching ESLint's equalTokens approach.
 func getExpressionTokenSignature(sourceFile *ast.SourceFile, expr *ast.Node) string {
-	var result strings.Builder
 	sourceText := sourceFile.Text()
+	if ast.IsTokenKind(expr.Kind) {
+		trimmedRange := utils.TrimNodeTextRange(sourceFile, expr)
+		if trimmedRange.Pos() < trimmedRange.End() {
+			return sourceText[trimmedRange.Pos():trimmedRange.End()]
+		}
+		return ""
+	}
+	var result strings.Builder
 	first := true
 	utils.ForEachToken(expr, func(token *ast.Node) {
 		trimmedRange := utils.TrimNodeTextRange(sourceFile, token)

@@ -31,7 +31,11 @@ package label_has_associated_control
 import (
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/jsx_a11y/rules/fixtures"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -994,4 +998,63 @@ func TestLabelHasAssociatedControlRuleMinimatchPatterns(t *testing.T) {
 			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "accessibleLabel"}},
 		},
 	})
+}
+
+func TestLabelHasAssociatedControlSettingsIsolation(t *testing.T) {
+	sharedCache := &rule.FileCache{Options: new(rule.OptionCache)}
+	sharedOpts := []any{map[string]any{"assert": "htmlFor"}}
+
+	run := func(code string, settings map[string]any) int {
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/test.tsx",
+			PathKey:  "/test.tsx",
+		}, code, core.ScriptKindTSX)
+		count := 0
+		ctx := (rule.RuleContext{
+			SourceFile: sf,
+			Settings:   settings,
+		}).WithFileCache(sharedCache).WithReporter(LabelHasAssociatedControlRule.Name, rule.SeverityError, func(rule.RuleDiagnostic) {
+			count++
+		})
+		listeners := LabelHasAssociatedControlRule.Run(ctx, sharedOpts)
+		var walk func(*ast.Node) bool
+		walk = func(n *ast.Node) bool {
+			if fn := listeners[n.Kind]; fn != nil {
+				fn(n)
+			}
+			return n.ForEachChild(walk)
+		}
+		walk(sf.AsNode())
+		return count
+	}
+
+	// First run maps attributes.for -> ["forId"] and components CustomLabel -> label.
+	settingsA := map[string]any{
+		"jsx-a11y": map[string]any{
+			"attributes": map[string]any{"for": []any{"forId"}},
+			"components": map[string]any{"CustomLabel": "label"},
+		},
+	}
+	if got := run(`<CustomLabel forId="x">Name</CustomLabel>`, settingsA); got != 0 {
+		t.Fatalf("settingsA valid case got %d diagnostics, want 0", got)
+	}
+	if got := run(`<CustomLabel htmlFor="x">Name</CustomLabel>`, settingsA); got != 1 {
+		t.Fatalf("settingsA invalid case got %d diagnostics, want 1", got)
+	}
+
+	// Second run reuses the exact same OptionCache and options slice with DIFFERENT settings.
+	settingsB := map[string]any{
+		"jsx-a11y": map[string]any{
+			"polymorphicPropName": "as",
+		},
+	}
+	if got := run(`<CustomLabel htmlFor="x">Name</CustomLabel>`, settingsB); got != 0 {
+		t.Fatalf("settingsB should not inherit settingsA component map, got %d diagnostics", got)
+	}
+	if got := run(`<Box as="label">Name</Box>`, settingsB); got != 1 {
+		t.Fatalf("settingsB polymorphicPropName got %d diagnostics, want 1", got)
+	}
+	if got := run(`<label htmlFor="x">Name</label>`, settingsB); got != 0 {
+		t.Fatalf("settingsB default htmlFor got %d diagnostics, want 0", got)
+	}
 }

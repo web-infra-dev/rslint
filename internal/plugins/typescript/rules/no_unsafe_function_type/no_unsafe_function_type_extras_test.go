@@ -478,5 +478,12 @@ func TestNoUnsafeFunctionTypeExtras(t *testing.T) {
 				{MessageId: "bannedFunctionType", Line: 1, Column: 36},
 			},
 		},
+		// ---- Escaped identifier must not be bypassed by SourceFileMayHaveAnyIdentifier guard ----
+		{
+			Code: `let value: \u0046unction;`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "bannedFunctionType", Line: 1, Column: 12},
+			},
+		},
 	})
 }

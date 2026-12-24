@@ -3,10 +3,14 @@ package namespace_test
 import (
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	"github.com/web-infra-dev/rslint/internal/plugins/import/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/import/rules/namespace"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/testutil/embedfs"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
@@ -461,4 +465,16 @@ func TestNamespaceImportExtensionsAndStarShadowing(t *testing.T) {
 			},
 		},
 	)
+}
+
+func TestNamespaceSkipsExpressionListenersWithoutNamespaces(t *testing.T) {
+	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/no-namespaces.ts",
+		PathKey:  "/no-namespaces.ts",
+	}, `const obj = { a: 1 }; console.log(obj.a); export * as ns from "./empty-module";`, core.ScriptKindTS)
+
+	listeners := namespace.NamespaceRule.Run(rule.RuleContext{SourceFile: sf}, nil)
+	if len(listeners) != 1 || listeners[ast.KindNamespaceExport] == nil {
+		t.Fatalf("expected only KindNamespaceExport listener when no namespaces are imported, got %d listeners", len(listeners))
+	}
 }

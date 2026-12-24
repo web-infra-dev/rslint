@@ -13,10 +13,17 @@ import (
 
 const messageID = "prefer-flat-math-min-max"
 
+var mathMinMaxCallOptions = unicornutil.DotMethodCallOptions{
+	Methods: []string{"min", "max"},
+}
+
 var PreferFlatMathMinMaxRule = rule.Rule{
 	Name:   "unicorn/prefer-flat-math-min-max",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "Math") {
+			return nil
+		}
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
 				method, call, ok := mathMinMaxCall(ctx, node, "")
@@ -25,11 +32,16 @@ var PreferFlatMathMinMaxRule = rule.Rule{
 					return
 				}
 
-				ctx.ReportNodeWithDeferredFixes(node, rule.RuleMessage{
+				message := rule.RuleMessage{
 					Id:          messageID,
 					Description: "Prefer a flat `Math." + method + "()` call instead of nested calls.",
 					Data:        map[string]string{"method": method},
-				}, func() []rule.RuleFix {
+				}
+				if !ctx.WantsEdits() {
+					ctx.ReportNode(node, message)
+					return
+				}
+				ctx.ReportNodeWithDeferredFixes(node, message, func() []rule.RuleFix {
 					callRange := utils.TrimNodeTextRange(ctx.SourceFile, node)
 					if utils.HasCommentInSpan(ctx.Comments.All(), callRange.Pos(), callRange.End()) ||
 						!nestedArgumentsHaveSafeCoercion(ctx, rulectx.For(ctx), call, method) {
@@ -52,9 +64,7 @@ var PreferFlatMathMinMaxRule = rule.Rule{
 
 func mathMinMaxCall(ctx rule.RuleContext, node *ast.Node, expectedMethod string) (string, unicornutil.DotMethodCall, bool) {
 	node = utils.ESTreeRuntimeExpression(node)
-	call, ok := unicornutil.MatchDotMethodCall(node, unicornutil.DotMethodCallOptions{
-		Methods: []string{"min", "max"},
-	})
+	call, ok := unicornutil.MatchDotMethodCall(node, mathMinMaxCallOptions)
 	if !ok {
 		return "", unicornutil.DotMethodCall{}, false
 	}

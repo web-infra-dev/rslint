@@ -6,6 +6,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils"
 	esregexp "github.com/web-infra-dev/rslint/internal/utils/ecmascript/regexp"
 )
 
@@ -86,22 +87,62 @@ func paramName(param *ast.Node) string {
 	return name.AsIdentifier().Text
 }
 
+type compiledOptions struct {
+	Options
+	resolveRe *esregexp.RegExp
+	rejectRe  *esregexp.RegExp
+	valid     bool
+}
+
+var defaultCompiledOptions = compileOptions(Options{
+	ResolvePattern: defaultResolvePattern,
+	RejectPattern:  defaultRejectPattern,
+})
+
+func compileOptions(opts Options) compiledOptions {
+	// ECMAScript + Unicode flags mirror ESLint's `new RegExp(pattern, 'u')`
+	// so user patterns using lookaround, backreferences, or `\p{...}` work
+	// identically to the original rule (Go's standard `regexp` / RE2 does not).
+	resolveRe, err := esregexp.Compile(opts.ResolvePattern, "u")
+	if err != nil {
+		return compiledOptions{Options: opts}
+	}
+	rejectRe, err := esregexp.Compile(opts.RejectPattern, "u")
+	if err != nil {
+		return compiledOptions{Options: opts}
+	}
+	return compiledOptions{
+		Options:   opts,
+		resolveRe: resolveRe,
+		rejectRe:  rejectRe,
+		valid:     true,
+	}
+}
+
+func getCompiledOptions(ctx rule.RuleContext, options []any) *compiledOptions {
+	if len(options) == 0 {
+		return &defaultCompiledOptions
+	}
+	return rule.CachedByOptions(ctx, options, func() *compiledOptions {
+		compiled := compileOptions(parseOptions(options))
+		return &compiled
+	})
+}
+
 var ParamNamesRule = rule.Rule{
 	Name:   "promise/param-names",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		opts := parseOptions(options)
-		// ECMAScript + Unicode flags mirror ESLint's `new RegExp(pattern, 'u')`
-		// so user patterns using lookaround, backreferences, or `\p{...}` work
-		// identically to the original rule (Go's standard `regexp` / RE2 does not).
-		resolveRe, err := esregexp.Compile(opts.ResolvePattern, "u")
-		if err != nil {
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "Promise") {
+			return nil
+		}
+		compiled := getCompiledOptions(ctx, options)
+		if !compiled.valid {
 			return rule.RuleListeners{}
 		}
-		rejectRe, err := esregexp.Compile(opts.RejectPattern, "u")
-		if err != nil {
-			return rule.RuleListeners{}
-		}
+		opts := compiled.Options
+		resolveRe := compiled.resolveRe
+		rejectRe := compiled.rejectRe
 
 		return rule.RuleListeners{
 			ast.KindNewExpression: func(node *ast.Node) {

@@ -96,6 +96,17 @@ type componentKey struct {
 	scope   *ast.Node
 }
 
+var defaultOptions options
+
+func getOptions(ctx rule.RuleContext, raw []any) options {
+	if len(raw) == 0 {
+		return defaultOptions
+	}
+	return rule.CachedByOptions(ctx, raw, func() options {
+		return parseOptions(raw)
+	})
+}
+
 func parseOptions(raw []any) options {
 	o := options{}
 	if len(raw) == 0 {
@@ -1182,7 +1193,7 @@ func isObjectPrototypeProperty(name string) bool {
 var PropTypesRule = rule.Rule{
 	Name: "react/prop-types", Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, raw []any) rule.RuleListeners {
-		o := parseOptions(raw)
+		o := getOptions(ctx, raw)
 		pragma := reactutil.GetReactPragmaFromContext(ctx)
 		scopes := scopeAnalysis.For(ctx)
 		createClass := reactutil.GetReactCreateClass(ctx.Settings)
@@ -1211,12 +1222,12 @@ var PropTypesRule = rule.Rule{
 			initializer := reactutil.ResolveIdentifierInitializer(identifier, ctx.TypeChecker, scopes)
 			return initializer, initializer != nil
 		}
-		typeAliases := map[string][]*ast.Node{}
-		typeAliasesBySymbol := map[*ast.Symbol]*ast.Node{}
+		var typeAliases map[string][]*ast.Node
+		var typeAliasesBySymbol map[*ast.Symbol]*ast.Node
 		var comps []*component
-		byNode := map[*ast.Node]*component{}
-		byComponentKey := map[componentKey]*component{}
-		aliases := map[*ast.Symbol]propAlias{}
+		var byNode map[*ast.Node]*component
+		var byComponentKey map[componentKey]*component
+		var aliases map[*ast.Symbol]propAlias
 		var declarationEvents []componentDeclarationEvent
 		queueDeclaration := func(source *ast.Node, c *component, declaration propDeclaration, replaceOpacity, final bool) {
 			if source != nil && c != nil {
@@ -1236,6 +1247,9 @@ var PropTypesRule = rule.Rule{
 			if name == "" {
 				return
 			}
+			if byComponentKey == nil {
+				byComponentKey = map[componentKey]*component{}
+			}
 			if c.binding != nil {
 				byComponentKey[componentKey{name: name, binding: c.binding}] = c
 			} else {
@@ -1243,7 +1257,7 @@ var PropTypesRule = rule.Rule{
 			}
 		}
 		lookupComponent := func(root *ast.Node, name string) *component {
-			if root == nil || root.Kind != ast.KindIdentifier {
+			if root == nil || root.Kind != ast.KindIdentifier || len(byComponentKey) == 0 {
 				return nil
 			}
 			if symbol := resolveSymbol(root); symbol != nil {
@@ -1279,6 +1293,12 @@ var PropTypesRule = rule.Rule{
 			}
 		}
 		newComponent := func(node *ast.Node) *component {
+			if byNode == nil {
+				byNode = map[*ast.Node]*component{}
+			}
+			if aliases == nil {
+				aliases = map[*ast.Symbol]propAlias{}
+			}
 			c := &component{node: node, declared: map[string]propType{}}
 			comps = append(comps, c)
 			byNode[node] = c
@@ -1289,6 +1309,9 @@ var PropTypesRule = rule.Rule{
 			if node.Kind == ast.KindFunctionExpression || node.Kind == ast.KindClassExpression {
 				if name := node.Name(); name != nil && name.Kind == ast.KindIdentifier {
 					if symbol := utils.BindingNameSymbol(name); symbol != nil {
+						if byComponentKey == nil {
+							byComponentKey = map[componentKey]*component{}
+						}
 						innerName := name.AsIdentifier().Text
 						byComponentKey[componentKey{name: innerName, binding: symbol}] = c
 						// Keep the historical text fallback for an unresolved reference to
@@ -1306,98 +1329,139 @@ var PropTypesRule = rule.Rule{
 			}
 			return usageComponent(node, byNode, pragma, createClass)
 		}
-		var walk ast.Visitor
-		walk = func(n *ast.Node) bool {
-			if n == nil {
-				return false
+		visitTypeDeclaration := func(n *ast.Node) {
+			if typeAliases == nil {
+				typeAliases = map[string][]*ast.Node{}
+				typeAliasesBySymbol = map[*ast.Symbol]*ast.Node{}
 			}
-			switch n.Kind {
-			case ast.KindTypeAliasDeclaration, ast.KindInterfaceDeclaration:
-				collectComponentTypeDeclaration(n, typeAliases, typeAliasesBySymbol)
-			case ast.KindClassDeclaration, ast.KindClassExpression:
-				if reactutil.ExtendsReactComponent(n, pragma) || extendsComponent(n) {
-					c := newComponent(n)
-					propsType := reactutil.ClassPropsType(n)
-					if propsType != nil {
+			collectComponentTypeDeclaration(n, typeAliases, typeAliasesBySymbol)
+		}
+		visitClass := func(n *ast.Node) {
+			if reactutil.ExtendsReactComponent(n, pragma) || extendsComponent(n) {
+				c := newComponent(n)
+				propsType := reactutil.ClassPropsType(n)
+				if propsType != nil {
+					declarationEvents = append(declarationEvents, componentDeclarationEvent{
+						source: propsType, typeNode: propsType, component: c,
+						final: n.Kind == ast.KindClassExpression,
+					})
+				}
+			}
+		}
+		visitFunctionLike := func(n *ast.Node) {
+			isAccessor := n.Kind == ast.KindGetAccessor || n.Kind == ast.KindSetAccessor
+			if !isAccessor && !isGeneratorFunction(n) && reactutil.IsStatelessReactComponentWithWrappers(n, pragma, ctx.TypeChecker, wrappers, scopes) {
+				c := newComponent(n)
+				ps := n.Parameters()
+				if len(ps) > 0 && ps[0].Kind == ast.KindParameter {
+					parameter := ps[0].AsParameterDeclaration()
+					name := parameter.Name()
+					if name != nil && name.Kind == ast.KindObjectBindingPattern {
+						addDestructured(findUsageComponent(name), name, nil, aliases, true)
+					}
+					propsType, isForwardRef, typedForwardRef := reactutil.FunctionComponentTypeDetails(n, resolveSymbol)
+					if typedForwardRef {
+						if propsType == nil {
+							queueDeclaration(n, c, concreteDeclaration(map[string]propType{}), true, false)
+						} else {
+							declarationEvents = append(declarationEvents, componentDeclarationEvent{
+								source: n, typeNode: propsType, component: c,
+								declaration: propDeclaration{opaque: true},
+							})
+						}
+					} else if parameter.Type != nil {
+						propsType := parameter.Type.AsNode()
 						declarationEvents = append(declarationEvents, componentDeclarationEvent{
 							source: propsType, typeNode: propsType, component: c,
-							final: n.Kind == ast.KindClassExpression,
 						})
+					} else if !isForwardRef {
+						componentType := reactutil.ComponentTypeAnnotation(n)
+						if reactutil.ReactFunctionComponentArgument(componentType, resolveSymbol) != nil {
+							declarationEvents = append(declarationEvents, componentDeclarationEvent{
+								source: componentType, typeNode: componentType, component: c,
+							})
+						}
 					}
 				}
-			case ast.KindObjectLiteralExpression:
+			}
+			if c := findUsageComponent(n); c != nil {
+				params := reactutil.FunctionParameters(n)
+				if len(params) > 0 && params[0] != nil && params[0].Kind == ast.KindParameter {
+					if pattern := params[0].AsParameterDeclaration().Name(); pattern != nil && pattern.Kind == ast.KindObjectBindingPattern && isLifecycleFunction(n, checkAsyncSafe) {
+						addDestructured(c, pattern, nil, aliases, true)
+					}
+				}
+				// The second parameter of the first callback passed to any
+				// `.setState` member is the current props object upstream.
+				if len(params) >= 2 && params[1] != nil && params[1].Kind == ast.KindParameter && isSetStateCallback(n) {
+					if pattern := params[1].AsParameterDeclaration().Name(); pattern != nil && pattern.Kind == ast.KindObjectBindingPattern {
+						addDestructured(c, pattern, nil, aliases, true)
+					}
+				}
+			}
+			if n.Kind == ast.KindGetAccessor && len(byNode) > 0 {
+				ga := n.AsGetAccessorDeclaration()
+				if ast.HasSyntacticModifier(n, ast.ModifierFlagsStatic) && reactutil.StaticPropertyName(ga.Name()) == "propTypes" {
+					if c := componentFor(n.Parent, byNode); c != nil {
+						if expression, found := reactutil.LastDirectReturnedExpression(ga.Body); found {
+							queueRuntimeDeclaration(n, c, expression)
+						}
+					}
+				}
+			}
+		}
+		visitMemberAccess := func(n *ast.Node) {
+			if len(comps) == 0 || isAssignmentTarget(n) {
+				return
+			}
+			root, names, ok := reactutil.PropMemberNames(n)
+			if !ok || root == nil || len(names) == 0 {
+				return
+			}
+			c := findUsageComponent(n)
+			if path, ok := propsPath(root, names, c, aliases, resolveSymbol, checkAsyncSafe); ok {
+				// The dynamic element itself is not a prop use; a surrounding
+				// static member still retains the full path for declaration-time
+				// computed-key handling.
+				if n.Kind == ast.KindElementAccessExpression && len(path) > 0 && path[len(path)-1] == "__COMPUTED_PROP__" {
+					return
+				}
+				appendUse(c, memberReportNode(n), path)
+			}
+		}
+
+		return rule.RuleListeners{
+			ast.KindTypeAliasDeclaration: visitTypeDeclaration,
+			ast.KindInterfaceDeclaration: visitTypeDeclaration,
+			ast.KindClassDeclaration:     visitClass,
+			ast.KindClassExpression:      visitClass,
+			ast.KindObjectLiteralExpression: func(n *ast.Node) {
 				if reactutil.IsCreateReactClassObjectArg(n, pragma, createClass) {
 					newComponent(n)
 				}
-			case ast.KindFunctionDeclaration, ast.KindFunctionExpression, ast.KindArrowFunction, ast.KindMethodDeclaration, ast.KindConstructor, ast.KindGetAccessor, ast.KindSetAccessor:
-				isAccessor := n.Kind == ast.KindGetAccessor || n.Kind == ast.KindSetAccessor
-				if !isAccessor && !isGeneratorFunction(n) && reactutil.IsStatelessReactComponentWithWrappers(n, pragma, ctx.TypeChecker, wrappers, scopes) {
-					c := newComponent(n)
-					ps := n.Parameters()
-					if len(ps) > 0 && ps[0].Kind == ast.KindParameter {
-						parameter := ps[0].AsParameterDeclaration()
-						name := parameter.Name()
-						if name != nil && name.Kind == ast.KindObjectBindingPattern {
-							addDestructured(findUsageComponent(name), name, nil, aliases, true)
-						}
-						propsType, isForwardRef, typedForwardRef := reactutil.FunctionComponentTypeDetails(n, resolveSymbol)
-						if typedForwardRef {
-							if propsType == nil {
-								queueDeclaration(n, c, concreteDeclaration(map[string]propType{}), true, false)
-							} else {
-								declarationEvents = append(declarationEvents, componentDeclarationEvent{
-									source: n, typeNode: propsType, component: c,
-									declaration: propDeclaration{opaque: true},
-								})
-							}
-						} else if parameter.Type != nil {
-							propsType := parameter.Type.AsNode()
-							declarationEvents = append(declarationEvents, componentDeclarationEvent{
-								source: propsType, typeNode: propsType, component: c,
-							})
-						} else if !isForwardRef {
-							componentType := reactutil.ComponentTypeAnnotation(n)
-							if reactutil.ReactFunctionComponentArgument(componentType, resolveSymbol) != nil {
-								declarationEvents = append(declarationEvents, componentDeclarationEvent{
-									source: componentType, typeNode: componentType, component: c,
-								})
-							}
-						}
-					}
+			},
+			ast.KindFunctionDeclaration: visitFunctionLike,
+			ast.KindFunctionExpression:  visitFunctionLike,
+			ast.KindArrowFunction:       visitFunctionLike,
+			ast.KindMethodDeclaration:   visitFunctionLike,
+			ast.KindConstructor:         visitFunctionLike,
+			ast.KindGetAccessor:         visitFunctionLike,
+			ast.KindSetAccessor:         visitFunctionLike,
+			ast.KindPropertyAssignment: func(n *ast.Node) {
+				if len(byNode) == 0 {
+					return
 				}
-				if c := findUsageComponent(n); c != nil {
-					params := reactutil.FunctionParameters(n)
-					if len(params) > 0 && params[0] != nil && params[0].Kind == ast.KindParameter {
-						if pattern := params[0].AsParameterDeclaration().Name(); pattern != nil && pattern.Kind == ast.KindObjectBindingPattern && isLifecycleFunction(n, checkAsyncSafe) {
-							addDestructured(c, pattern, nil, aliases, true)
-						}
-					}
-					// The second parameter of the first callback passed to any
-					// `.setState` member is the current props object upstream.
-					if len(params) >= 2 && params[1] != nil && params[1].Kind == ast.KindParameter && isSetStateCallback(n) {
-						if pattern := params[1].AsParameterDeclaration().Name(); pattern != nil && pattern.Kind == ast.KindObjectBindingPattern {
-							addDestructured(c, pattern, nil, aliases, true)
-						}
-					}
-				}
-				if n.Kind == ast.KindGetAccessor {
-					ga := n.AsGetAccessorDeclaration()
-					if ast.HasSyntacticModifier(n, ast.ModifierFlagsStatic) && reactutil.StaticPropertyName(ga.Name()) == "propTypes" {
-						if c := componentFor(n.Parent, byNode); c != nil {
-							if expression, found := reactutil.LastDirectReturnedExpression(ga.Body); found {
-								queueRuntimeDeclaration(n, c, expression)
-							}
-						}
-					}
-				}
-			case ast.KindPropertyAssignment:
 				pa := n.AsPropertyAssignment()
 				if reactutil.StaticPropertyName(pa.Name()) == "propTypes" {
 					if c := componentFor(n.Parent, byNode); c != nil {
 						queueRuntimeDeclaration(n, c, pa.Initializer)
 					}
 				}
-			case ast.KindPropertyDeclaration:
+			},
+			ast.KindPropertyDeclaration: func(n *ast.Node) {
+				if len(byNode) == 0 {
+					return
+				}
 				pd := n.AsPropertyDeclaration()
 				if reactutil.StaticPropertyName(pd.Name()) == "props" && !ast.HasSyntacticModifier(n, ast.ModifierFlagsStatic) {
 					if c := componentFor(n.Parent, byNode); c != nil && pd.Type != nil {
@@ -1412,36 +1476,42 @@ var PropTypesRule = rule.Rule{
 						queueRuntimeDeclaration(n, c, pd.Initializer)
 					}
 				}
-			case ast.KindVariableDeclaration:
+			},
+			ast.KindVariableDeclaration: func(n *ast.Node) {
+				if len(comps) == 0 {
+					return
+				}
 				vd := n.AsVariableDeclaration()
-				if vd.Name() != nil {
-					if root, names, ok := reactutil.PropMemberNames(vd.Initializer); ok && root != nil {
-						if c := findUsageComponent(n); c != nil {
-							if root.Kind == ast.KindThisKeyword && len(names) == 0 && vd.Name().Kind == ast.KindObjectBindingPattern {
-								addThisPropsDestructured(c, vd.Name(), aliases)
-							}
-							handledLifecycleDestructuring := false
-							if crossesNonReactClass(n, c) && len(names) == 0 && vd.Name().Kind == ast.KindObjectBindingPattern && root.Kind == ast.KindIdentifier && commonPropsName(root.AsIdentifier().Text) && isInsideLifecycle(root, c, checkAsyncSafe) {
-								addDestructured(c, vd.Name(), nil, aliases, true)
-								handledLifecycleDestructuring = true
-							}
-							if path, ok := propsPath(root, names, c, aliases, resolveSymbol, checkAsyncSafe); ok && !handledLifecycleDestructuring {
-								switch vd.Name().Kind {
-								case ast.KindObjectBindingPattern:
-									addDestructured(c, vd.Name(), path, aliases, true)
-								case ast.KindIdentifier:
-									if len(path) > 0 || componentUsesClassProps(c) {
-										if symbol := utils.BindingNameSymbol(vd.Name()); symbol != nil {
-											crossClassSafe := len(names) > 0
-											aliases[symbol] = propAlias{path: path, crossClassSafe: crossClassSafe}
-										}
+				if vd.Name() == nil {
+					return
+				}
+				if root, names, ok := reactutil.PropMemberNames(vd.Initializer); ok && root != nil {
+					if c := findUsageComponent(n); c != nil {
+						if root.Kind == ast.KindThisKeyword && len(names) == 0 && vd.Name().Kind == ast.KindObjectBindingPattern {
+							addThisPropsDestructured(c, vd.Name(), aliases)
+						}
+						handledLifecycleDestructuring := false
+						if crossesNonReactClass(n, c) && len(names) == 0 && vd.Name().Kind == ast.KindObjectBindingPattern && root.Kind == ast.KindIdentifier && commonPropsName(root.AsIdentifier().Text) && isInsideLifecycle(root, c, checkAsyncSafe) {
+							addDestructured(c, vd.Name(), nil, aliases, true)
+							handledLifecycleDestructuring = true
+						}
+						if path, ok := propsPath(root, names, c, aliases, resolveSymbol, checkAsyncSafe); ok && !handledLifecycleDestructuring {
+							switch vd.Name().Kind {
+							case ast.KindObjectBindingPattern:
+								addDestructured(c, vd.Name(), path, aliases, true)
+							case ast.KindIdentifier:
+								if len(path) > 0 || componentUsesClassProps(c) {
+									if symbol := utils.BindingNameSymbol(vd.Name()); symbol != nil {
+										crossClassSafe := len(names) > 0
+										aliases[symbol] = propAlias{path: path, crossClassSafe: crossClassSafe}
 									}
 								}
 							}
 						}
 					}
 				}
-			case ast.KindBinaryExpression:
+			},
+			ast.KindBinaryExpression: func(n *ast.Node) {
 				b := n.AsBinaryExpression()
 				left := unwrap(b.Left)
 				if b.OperatorToken != nil && b.OperatorToken.Kind == ast.KindEqualsToken && left != nil && (left.Kind == ast.KindPropertyAccessExpression || left.Kind == ast.KindElementAccessExpression) {
@@ -1449,113 +1519,95 @@ var PropTypesRule = rule.Rule{
 					if ok && root != nil && root.Kind == ast.KindIdentifier {
 						propTypesIndex := slices.Index(names, "propTypes")
 						if propTypesIndex < 0 {
-							break
+							return
 						}
 						propTypeAssignments = append(propTypeAssignments, n)
 					}
 				}
-			case ast.KindPropertyAccessExpression, ast.KindElementAccessExpression:
-				if isAssignmentTarget(n) {
-					break
+			},
+			ast.KindPropertyAccessExpression: visitMemberAccess,
+			ast.KindElementAccessExpression:  visitMemberAccess,
+			ast.KindEndOfFile: func(_ *ast.Node) {
+				if len(comps) == 0 {
+					return
 				}
-				root, names, ok := reactutil.PropMemberNames(n)
-				if !ok || root == nil {
-					break
-				}
-				if len(names) == 0 {
-					break
-				}
-				c := findUsageComponent(n)
-				if path, ok := propsPath(root, names, c, aliases, resolveSymbol, checkAsyncSafe); ok {
-					// The dynamic element itself is not a prop use; a surrounding
-					// static member still retains the full path for declaration-time
-					// computed-key handling.
-					if n.Kind == ast.KindElementAccessExpression && len(path) > 0 && path[len(path)-1] == "__COMPUTED_PROP__" {
-						break
+				// Resolve component types only after the linter walk has collected all
+				// declarations. This preserves support for declarations after components
+				// without a second full-file traversal.
+				resolvedEvents := declarationEvents[:0]
+				for _, event := range declarationEvents {
+					if event.typeNode != nil {
+						declaration, ok := declaredType(event.typeNode, typeAliases, typeAliasesBySymbol, map[*ast.Node]bool{}, resolveInitializer)
+						if !ok {
+							if !event.declaration.opaque {
+								continue
+							}
+							declaration = opaqueDeclaration()
+						}
+						event.declaration = declaration
+						event.typeNode = nil
+						event.replaceOpacity = true
 					}
-					appendUse(c, memberReportNode(n), path)
+					resolvedEvents = append(resolvedEvents, event)
 				}
-			}
-			n.ForEachChild(walk)
-			return false
-		}
-		ctx.SourceFile.Node.ForEachChild(walk)
-		// Resolve component types only after the existing walk has collected all
-		// declarations. This preserves support for declarations after components
-		// without a second full-file traversal.
-		resolvedEvents := declarationEvents[:0]
-		for _, event := range declarationEvents {
-			if event.typeNode != nil {
-				declaration, ok := declaredType(event.typeNode, typeAliases, typeAliasesBySymbol, map[*ast.Node]bool{}, resolveInitializer)
-				if !ok {
-					if !event.declaration.opaque {
+				declarationEvents = resolvedEvents
+				// Components and their bindings are now complete, so every assignment can
+				// be associated exactly once, including assignments before a declaration.
+				for _, assignmentNode := range propTypeAssignments {
+					queuePropTypeAssignment(assignmentNode)
+				}
+				slices.SortStableFunc(declarationEvents, func(a, b componentDeclarationEvent) int {
+					if a.final != b.final {
+						if a.final {
+							return 1
+						}
+						return -1
+					}
+					return a.source.Pos() - b.source.Pos()
+				})
+				for _, event := range declarationEvents {
+					if len(event.propNames) > 0 {
+						if !setDeclaredExisting(event.component.declared, event.propNames, event.validator) {
+							// A nested propTypes assignment would itself fail at runtime when
+							// its parent validator has not been declared. Upstream abandons
+							// validation for the component rather than inventing that path.
+							event.component.ignoreValidation = true
+						}
+					} else {
+						applyDeclared(event.component, event.declaration, event.replaceOpacity)
+					}
+					event.component.declaredBlock = true
+				}
+				isDeclaredInComponentChain := func(c *component, names []string) bool {
+					for current := c.node; current != nil; current = current.Parent {
+						if owner := byNode[current]; owner != nil && isDeclared(owner.declared, names) {
+							return true
+						}
+					}
+					return false
+				}
+				for _, c := range comps {
+					if len(c.used) == 0 || c.ignoreValidation || !c.declaredBlock && o.skipUndeclared {
 						continue
 					}
-					declaration = opaqueDeclaration()
+					slices.SortFunc(c.used, func(a, b use) int {
+						if position := a.node.Pos() - b.node.Pos(); position != 0 {
+							return position
+						}
+						return len(a.names) - len(b.names)
+					})
+					for _, u := range c.used {
+						name := u.names[0]
+						if isObjectPrototypeProperty(u.names[len(u.names)-1]) || slices.Contains(o.ignore, name) {
+							continue
+						}
+						if !isDeclaredInComponentChain(c, u.names) {
+							displayName := reportName(u.names)
+							ctx.ReportNode(u.node, rule.RuleMessage{Id: "missingPropType", Description: fmt.Sprintf("'%s' is missing in props validation", displayName), Data: map[string]string{"name": displayName}})
+						}
+					}
 				}
-				event.declaration = declaration
-				event.typeNode = nil
-				event.replaceOpacity = true
-			}
-			resolvedEvents = append(resolvedEvents, event)
+			},
 		}
-		declarationEvents = resolvedEvents
-		// Components and their bindings are now complete, so every assignment can
-		// be associated exactly once, including assignments before a declaration.
-		for _, assignmentNode := range propTypeAssignments {
-			queuePropTypeAssignment(assignmentNode)
-		}
-		slices.SortStableFunc(declarationEvents, func(a, b componentDeclarationEvent) int {
-			if a.final != b.final {
-				if a.final {
-					return 1
-				}
-				return -1
-			}
-			return a.source.Pos() - b.source.Pos()
-		})
-		for _, event := range declarationEvents {
-			if len(event.propNames) > 0 {
-				if !setDeclaredExisting(event.component.declared, event.propNames, event.validator) {
-					// A nested propTypes assignment would itself fail at runtime when
-					// its parent validator has not been declared. Upstream abandons
-					// validation for the component rather than inventing that path.
-					event.component.ignoreValidation = true
-				}
-			} else {
-				applyDeclared(event.component, event.declaration, event.replaceOpacity)
-			}
-			event.component.declaredBlock = true
-		}
-		isDeclaredInComponentChain := func(c *component, names []string) bool {
-			for current := c.node; current != nil; current = current.Parent {
-				if owner := byNode[current]; owner != nil && isDeclared(owner.declared, names) {
-					return true
-				}
-			}
-			return false
-		}
-		for _, c := range comps {
-			if len(c.used) == 0 || c.ignoreValidation || !c.declaredBlock && o.skipUndeclared {
-				continue
-			}
-			slices.SortFunc(c.used, func(a, b use) int {
-				if position := a.node.Pos() - b.node.Pos(); position != 0 {
-					return position
-				}
-				return len(a.names) - len(b.names)
-			})
-			for _, u := range c.used {
-				name := u.names[0]
-				if isObjectPrototypeProperty(u.names[len(u.names)-1]) || slices.Contains(o.ignore, name) {
-					continue
-				}
-				if !isDeclaredInComponentChain(c, u.names) {
-					displayName := reportName(u.names)
-					ctx.ReportNode(u.node, rule.RuleMessage{Id: "missingPropType", Description: fmt.Sprintf("'%s' is missing in props validation", displayName), Data: map[string]string{"name": displayName}})
-				}
-			}
-		}
-		return rule.RuleListeners{}
 	},
 }

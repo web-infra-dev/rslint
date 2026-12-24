@@ -96,6 +96,13 @@ type preferFunctionTypeFixer struct {
 	lineStarts []core.TextPos
 }
 
+func (f *preferFunctionTypeFixer) getLineStarts() []core.TextPos {
+	if f.lineStarts == nil {
+		f.lineStarts = f.sourceFile.ECMALineMap()
+	}
+	return f.lineStarts
+}
+
 func shouldWrapFunctionTypeSuggestion(parent *ast.Node) bool {
 	if parent == nil {
 		return false
@@ -132,7 +139,7 @@ func (f preferFunctionTypeFixer) interfaceHeader(
 	return f.sourceText[nameStart:greaterThanEnd]
 }
 
-func (f preferFunctionTypeFixer) fixes(member *ast.Node, node *ast.Node) []rule.RuleFix {
+func (f *preferFunctionTypeFixer) fixes(member *ast.Node, node *ast.Node) []rule.RuleFix {
 	var returnType *ast.Node
 	switch member.Kind {
 	case ast.KindCallSignature:
@@ -180,7 +187,6 @@ func (f preferFunctionTypeFixer) fixes(member *ast.Node, node *ast.Node) []rule.
 		collectCommentsForward(f.sourceText, member.Pos(), memberStart),
 		collectCommentsForward(f.sourceText, memberEnd, nodeRange.End())...,
 	)
-	memberLine := scanner.ComputeLineOfPosition(f.lineStarts, memberStart)
 
 	var fixes []rule.RuleFix
 	if isInterface && hasExport {
@@ -195,10 +201,12 @@ func (f preferFunctionTypeFixer) fixes(member *ast.Node, node *ast.Node) []rule.
 				Range: core.NewTextRange(nodeRange.Pos(), nodeRange.Pos()),
 			})
 		}
-	} else {
+	} else if len(comments) > 0 {
+		lineStarts := f.getLineStarts()
+		memberLine := scanner.ComputeLineOfPosition(lineStarts, memberStart)
 		for _, comment := range comments {
 			commentText := f.sourceText[comment.Pos():comment.End()]
-			if scanner.ComputeLineOfPosition(f.lineStarts, comment.Pos()) == memberLine {
+			if scanner.ComputeLineOfPosition(lineStarts, comment.Pos()) == memberLine {
 				commentText += " "
 			} else {
 				commentText += "\n"
@@ -234,10 +242,15 @@ func (f preferFunctionTypeFixer) fixes(member *ast.Node, node *ast.Node) []rule.
 }
 
 func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
-	fixer := preferFunctionTypeFixer{
-		sourceFile: ctx.SourceFile,
-		sourceText: ctx.SourceFile.Text(),
-		lineStarts: ctx.SourceFile.ECMALineMap(),
+	var fixer *preferFunctionTypeFixer
+	getFixer := func() *preferFunctionTypeFixer {
+		if fixer == nil {
+			fixer = &preferFunctionTypeFixer{
+				sourceFile: ctx.SourceFile,
+				sourceText: ctx.SourceFile.Text(),
+			}
+		}
+		return fixer
 	}
 
 	// hasOneNonFunctionSupertype mirrors upstream's hasOneSupertype(): an
@@ -303,7 +316,7 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		return result
 	}
 
-	checkMember := func(member *ast.Node, node *ast.Node, tsThisTypes []*ast.Node) {
+	checkMember := func(member *ast.Node, node *ast.Node) {
 		var returnType *ast.Node
 		switch member.Kind {
 		case ast.KindCallSignature:
@@ -319,13 +332,19 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 
 		isInterface := node.Kind == ast.KindInterfaceDeclaration
 
-		if isInterface && len(tsThisTypes) > 0 {
-			interfaceName := node.AsInterfaceDeclaration().Name().AsIdentifier().Text
-			ctx.ReportNode(tsThisTypes[0], unexpectedThisMessage(interfaceName))
-			return
+		if isInterface {
+			if tsThisTypes := collectThisTypes(member); len(tsThisTypes) > 0 {
+				interfaceName := node.AsInterfaceDeclaration().Name().AsIdentifier().Text
+				ctx.ReportNode(tsThisTypes[0], unexpectedThisMessage(interfaceName))
+				return
+			}
 		}
 
 		msg := functionTypeOverCallableTypeMessage(phrase(node.Kind))
+		if !ctx.WantsEdits() {
+			ctx.ReportNode(member, msg)
+			return
+		}
 
 		hasExport := isInterface && ast.HasSyntacticModifier(node, ast.ModifierFlagsExport)
 		hasDefault := isInterface && ast.HasSyntacticModifier(node, ast.ModifierFlagsDefault)
@@ -339,7 +358,7 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		}
 
 		ctx.ReportNodeWithDeferredFixes(member, msg, func() []rule.RuleFix {
-			return fixer.fixes(member, node)
+			return getFixer().fixes(member, node)
 		})
 	}
 
@@ -352,16 +371,14 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 			if iface.Members == nil || len(iface.Members.Nodes) != 1 {
 				return
 			}
-			member := iface.Members.Nodes[0]
-			tsThisTypes := collectThisTypes(member)
-			checkMember(member, node, tsThisTypes)
+			checkMember(iface.Members.Nodes[0], node)
 		},
 		ast.KindTypeLiteral: func(node *ast.Node) {
 			typeLit := node.AsTypeLiteralNode()
 			if typeLit.Members == nil || len(typeLit.Members.Nodes) != 1 {
 				return
 			}
-			checkMember(typeLit.Members.Nodes[0], node, nil)
+			checkMember(typeLit.Members.Nodes[0], node)
 		},
 	}
 }

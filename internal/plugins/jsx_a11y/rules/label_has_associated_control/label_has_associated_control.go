@@ -47,6 +47,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/react/reactutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
+	"github.com/web-infra-dev/rslint/internal/utils/minimatch3"
 )
 
 //go:embed label_has_associated_control.schema.json
@@ -155,6 +156,53 @@ func parseOptions(raw []any) options {
 	return opts
 }
 
+type parsedOptions struct {
+	options
+	labelPatterns   []*minimatch3.Matcher
+	controlPatterns []*minimatch3.Matcher
+}
+
+var defaultParsedOptions = buildParsedOptions(options{
+	assert: defaultAssert,
+	depth:  defaultDepth,
+})
+
+func buildParsedOptions(opts options) parsedOptions {
+	// `labelComponentNames = ['label'].concat(labelComponents)` upstream.
+	// The order matters only for which name is reported first on a
+	// debugging trace; for `.some(minimatch)` the result is identical.
+	labelComponentNames := make([]string, 0, 1+len(opts.labelComponents))
+	labelComponentNames = append(labelComponentNames, "label")
+	labelComponentNames = append(labelComponentNames, opts.labelComponents...)
+
+	// `controlComponents = [].concat('input', 'meter', 'output',
+	// 'progress', 'select', 'textarea', options.controlComponents || [])`.
+	// Builtin form-control tags are always present; the user list is
+	// appended, NOT substituted. Used in two places: the
+	// `hasNestedControl` minimatch loop AND `mayHaveAccessibleLabel`'s
+	// empty-React-component fallback (where it filters out controls that
+	// shouldn't classify as labels).
+	controlComponents := make([]string, 0, len(builtinControlComponents)+len(opts.controlComponents))
+	controlComponents = append(controlComponents, builtinControlComponents...)
+	controlComponents = append(controlComponents, opts.controlComponents...)
+
+	return parsedOptions{
+		options:         opts,
+		labelPatterns:   jsxa11yutil.CompileMinimatchPatterns(labelComponentNames),
+		controlPatterns: jsxa11yutil.CompileMinimatchPatterns(controlComponents),
+	}
+}
+
+func getParsedOptions(ctx rule.RuleContext, rawOptions []any) *parsedOptions {
+	if len(rawOptions) == 0 {
+		return &defaultParsedOptions
+	}
+	return rule.CachedByOptions(ctx, rawOptions, func() *parsedOptions {
+		parsed := buildParsedOptions(parseOptions(rawOptions))
+		return &parsed
+	})
+}
+
 // LabelHasAssociatedControlRule is the rule definition exported to the
 // plugin registry. The Name matches the rslint convention — the
 // `jsx-a11y/` prefix is part of the registered key.
@@ -162,33 +210,14 @@ var LabelHasAssociatedControlRule = rule.Rule{
 	Name:   "jsx-a11y/label-has-associated-control",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
-		opts := parseOptions(rawOptions)
-
-		// `labelComponentNames = ['label'].concat(labelComponents)` upstream.
-		// The order matters only for which name is reported first on a
-		// debugging trace; for `.some(minimatch)` the result is identical.
-		labelComponentNames := make([]string, 0, 1+len(opts.labelComponents))
-		labelComponentNames = append(labelComponentNames, "label")
-		labelComponentNames = append(labelComponentNames, opts.labelComponents...)
-
-		// `controlComponents = [].concat('input', 'meter', 'output',
-		// 'progress', 'select', 'textarea', options.controlComponents || [])`.
-		// Builtin form-control tags are always present; the user list is
-		// appended, NOT substituted. Used in two places: the
-		// `hasNestedControl` minimatch loop AND `mayHaveAccessibleLabel`'s
-		// empty-React-component fallback (where it filters out controls that
-		// shouldn't classify as labels).
-		controlComponents := make([]string, 0, len(builtinControlComponents)+len(opts.controlComponents))
-		controlComponents = append(controlComponents, builtinControlComponents...)
-		controlComponents = append(controlComponents, opts.controlComponents...)
-		labelPatterns := jsxa11yutil.CompileMinimatchPatterns(labelComponentNames)
-		controlPatterns := jsxa11yutil.CompileMinimatchPatterns(controlComponents)
+		parsed := getParsedOptions(ctx, rawOptions)
+		opts := parsed.options
+		labelPatterns := parsed.labelPatterns
+		controlPatterns := parsed.controlPatterns
 
 		// `htmlForAttributes = settings['jsx-a11y']?.attributes?.for ?? ['htmlFor']`.
-		// The user list REPLACES the default when set — upstream's `??`
-		// short-circuits at the first non-nullish value, so a user list
-		// that omits `htmlFor` will disable detection of the `htmlFor`
-		// attribute entirely. Mirror that.
+		// Keep settings outside CachedByOptions because options cache is keyed
+		// solely on rule options, not ctx.Settings.
 		htmlForAttributes := resolveHtmlForAttributes(ctx.Settings)
 
 		getElementType := func(node *ast.Node) string {

@@ -148,7 +148,6 @@ func compilePatterns(config Config) Config {
 	return config
 }
 
-
 // isDirectArrayDestructuredDef recreates ESTree's `def.name.parent.type ===
 // ArrayPattern` test for declaration bindings. tsgo stores defaults and rest
 // markers on the BindingElement, so exclude those wrappers explicitly.
@@ -849,17 +848,17 @@ func reportUnusedImport(
 	binding *ast.Node,
 	message rule.RuleMessage,
 	enableAutofix bool,
-	mayBeJSXFactory bool,
+	mayBeJSXFactory func() bool,
 	removals *importRemovals,
 	directives *commentDirectiveIndex,
-	jsdocRefs *scopeanalysis.JSDocBindingIndex,
+	getJSDocRefs func() *scopeanalysis.JSDocBindingIndex,
 ) {
 	// Deferred builders execute synchronously when their artifact category is
 	// requested, so they observe the same incremental removals as the eager
 	// path while skipping directive/fix work when only diagnostics are needed.
 	if !enableAutofix {
 		ctx.ReportNodeWithDeferredSuggestions(reportNode, message, func() []rule.RuleSuggestion {
-			if !mayBeJSXFactory && !jsdocRefs.Has(bindingID) {
+			if !mayBeJSXFactory() && !getJSDocRefs().Has(bindingID) {
 				removals.add(binding)
 			}
 			fixes, suggestionMessage, removedDecl := getImportRemoveFix(ctx, binding, removals)
@@ -906,8 +905,8 @@ func reportUnusedImport(
 		if binding.Kind == ast.KindImportClause && binding.Name() != nil {
 			bindingNode = binding.Name()
 		}
-		withheld = mayBeJSXFactory ||
-			jsdocRefs.Has(bindingID) ||
+		withheld = mayBeJSXFactory() ||
+			getJSDocRefs().Has(bindingID) ||
 			directives.overlapsRange(file, utils.TrimNodeTextRange(file, bindingNode)) ||
 			importHeaderProtectedByDirective(file, binding, directives)
 		if !withheld {
@@ -1007,11 +1006,20 @@ func analyzeSourceFile(ctx rule.RuleContext, opts *Config) {
 	trackInlineGlobals := len(inlineGlobals) > 0
 
 	collected := collectFileVariables(ctx, manager, hasNonGlobalScope, inlineGlobals, trackInlineGlobals)
+	wantsEdits := ctx.WantsEdits()
 	var (
-		removals   importRemovals
-		directives commentDirectiveIndex
-		jsdocRefs  = scopeanalysis.NewJSDocImportIndex(ctx, manager)
+		removals        importRemovals
+		directives      commentDirectiveIndex
+		jsdocRefsLoaded bool
+		jsdocRefs       scopeanalysis.JSDocBindingIndex
 	)
+	getJSDocRefs := func() *scopeanalysis.JSDocBindingIndex {
+		if !jsdocRefsLoaded {
+			jsdocRefsLoaded = true
+			jsdocRefs = scopeanalysis.NewJSDocImportIndex(ctx, manager)
+		}
+		return &jsdocRefs
+	}
 
 	var (
 		libGlobalsLoaded bool
@@ -1151,9 +1159,8 @@ func analyzeSourceFile(ctx rule.RuleContext, opts *Config) {
 		}
 
 		msg := buildUnusedVarMessage(lv.Name, assigned, additional)
-		if len(lv.Defs) == 1 && def.Kind == scope.DefImport {
+		if wantsEdits && len(lv.Defs) == 1 && def.Kind == scope.DefImport {
 			if importNode := importBindingNode(def); importNode != nil {
-				mayBeJSXFactory := lv.KeepJSXImport || collected.mayBeCompilerJSXBinding(ctx, lv.Name)
 				reportUnusedImport(
 					ctx,
 					reportNode,
@@ -1161,10 +1168,12 @@ func analyzeSourceFile(ctx rule.RuleContext, opts *Config) {
 					importNode,
 					msg,
 					opts.EnableAutofixRemoval.Imports,
-					mayBeJSXFactory,
+					func() bool {
+						return lv.KeepJSXImport || collected.mayBeCompilerJSXBinding(ctx, lv.Name)
+					},
 					&removals,
 					&directives,
-					&jsdocRefs,
+					getJSDocRefs,
 				)
 				continue
 			}
