@@ -278,6 +278,21 @@ const Foo = class Bar {
   foo(sn: string | number): void {}
 };
 		`},
+		// Stray semicolons (SemicolonClassElement) do not break overload adjacency
+		{Code: `
+const C = class {
+  [Symbol()]() {};
+  [Symbol()]() {}
+};
+		`},
+		{Code: `
+class C {
+  foo(s: string): void;
+  ;
+  foo(n: number): void;
+  foo(sn: string | number): void {}
+}
+		`},
 	}, []rule_tester.InvalidTestCase{
 		{
 			Code: `
@@ -949,6 +964,23 @@ const Foo = class {
   name: string;
   constructor(n: number);
   constructor(sn: string | number) {}
+};
+			`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "adjacentSignature",
+					Line:      5,
+					Column:    3,
+				},
+			},
+		},
+		// Intervening method still breaks overload adjacency even alongside stray semicolons
+		{
+			Code: `
+const C = class {
+  [Symbol()]() {};
+  other() {}
+  [Symbol()]() {}
 };
 			`,
 			Errors: []rule_tester.InvalidTestCaseError{

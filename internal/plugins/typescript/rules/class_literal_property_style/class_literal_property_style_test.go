@@ -3,8 +3,15 @@ package class_literal_property_style
 import (
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
+	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	lintprogram "github.com/web-infra-dev/rslint/internal/program"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestClassLiteralPropertyStyleRule(t *testing.T) {
@@ -328,6 +335,69 @@ class D {
   readonly x = 1;
   constructor(o: any) {
     ({ a: { ...this.x } } = o);
+  }
+}
+			`,
+			Options: []interface{}{"getters"},
+		},
+		// Unshadowed const computed key matches constructor assignment
+		{
+			Code: `
+const key = 'foo';
+class C {
+  readonly [key] = 1;
+  constructor() {
+    this[key] = 2;
+  }
+}
+			`,
+			Options: []interface{}{"getters"},
+		},
+		// Two distinct const bindings with the same static string value match
+		{
+			Code: `
+const k1 = 'foo';
+const k2 = 'foo';
+class C {
+  readonly [k1] = 1;
+  constructor() {
+    this[k2] = 2;
+  }
+}
+			`,
+			Options: []interface{}{"getters"},
+		},
+		// Static const computed key matches non-computed property of the same name
+		{
+			Code: `
+const key = 'foo';
+class C {
+  readonly foo = 1;
+  constructor() {
+    this[key] = 2;
+  }
+}
+			`,
+			Options: []interface{}{"getters"},
+		},
+		// Well-known and registry Symbol keys match
+		{
+			Code: `
+class C {
+  readonly [Symbol.toStringTag] = 'X';
+  constructor() {
+    this[Symbol.toStringTag] = 'Y';
+  }
+}
+			`,
+			Options: []interface{}{"getters"},
+		},
+		{
+			Code: `
+class C {
+  readonly [Symbol.for('a')] = 1;
+  constructor() {
+    this[Symbol.for('a')] = 2;
   }
 }
 			`,
@@ -1208,5 +1278,182 @@ class E {
 				},
 			},
 		},
+		// Shadowed computed identifier key in constructor must not exclude outer readonly field
+		{
+			Code: `
+const key = 'foo';
+class C {
+  readonly [key] = 1;
+  bar = 0;
+
+  constructor() {
+    const key = 'bar';
+    this[key] = 2;
+  }
+}
+			`,
+			Options: []interface{}{"getters"},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "preferGetterStyle",
+					Line:      4,
+					Column:    13,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{
+							MessageId: "preferGetterStyleSuggestion",
+							Output: `
+const key = 'foo';
+class C {
+  get [key]() { return 1; }
+  bar = 0;
+
+  constructor() {
+    const key = 'bar';
+    this[key] = 2;
+  }
+}
+			`,
+						},
+					},
+				},
+			},
+		},
+		// Constructor parameter shadowing outer computed key must not exclude outer readonly field
+		{
+			Code: `
+const key = 'foo';
+class C {
+  readonly [key] = 1;
+  constructor(key: string) {
+    this[key] = 2;
+  }
+}
+			`,
+			Options: []interface{}{"getters"},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "preferGetterStyle",
+					Line:      4,
+					Column:    13,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{
+							MessageId: "preferGetterStyleSuggestion",
+							Output: `
+const key = 'foo';
+class C {
+  get [key]() { return 1; }
+  constructor(key: string) {
+    this[key] = 2;
+  }
+}
+			`,
+						},
+					},
+				},
+			},
+		},
+		// Reassigned `let` key is not statically constant, so getter/setter do not match
+		{
+			Code: `
+let p1 = 'p1';
+p1 = 'p2';
+class Mx {
+  set [p1](val: string) {}
+  get [p1]() {
+    return '';
+  }
+}
+			`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "preferFieldStyle",
+					Line:      6,
+					Column:    8,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{
+							MessageId: "preferFieldStyleSuggestion",
+							Output: `
+let p1 = 'p1';
+p1 = 'p2';
+class Mx {
+  set [p1](val: string) {}
+  readonly [p1] = '';
+}
+			`,
+						},
+					},
+				},
+			},
+		},
 	})
+}
+
+func TestClassLiteralPropertyStyleSourceOnlyComputedKeys(t *testing.T) {
+	runSourceOnly := func(t *testing.T, name, code string) []rule.RuleDiagnostic {
+		t.Helper()
+		rootDir := "/virtual-class-literal-property-style-source-only"
+		fileName := tspath.ResolvePath(rootDir, name)
+		fs := hostfs.NewOverlayVFS(osvfs.FS(), map[string]string{fileName: code})
+		prog, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
+			RootFileNames:   []string{fileName},
+			Host:            hostfs.CreateCompilerHost(rootDir, fs),
+			CompilerOptions: lintprogram.SourceOnlyCompilerOptions(),
+			SingleThreaded:  true,
+		})
+		if err != nil {
+			t.Fatalf("NewFromRoots: %v", err)
+		}
+
+		var diagnostics []rule.RuleDiagnostic
+		linter.LintSingleFile(linter.LintSingleFileOptions{
+			Program: prog,
+			File:    fileName,
+			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+				return []rule.ConfiguredRule{{
+					Name:     ClassLiteralPropertyStyleRule.Name,
+					Severity: rule.SeverityError,
+					Run: func(ctx rule.RuleContext) rule.RuleListeners {
+						if ctx.TypeChecker != nil {
+							t.Fatal("expected nil TypeChecker in source-only mode")
+						}
+						return ClassLiteralPropertyStyleRule.Run(ctx, []any{"getters"})
+					},
+				}}
+			},
+			Consumer: rule.DiagnosticConsumer{
+				Demand: rule.EditDemandAll,
+				Report: func(d rule.RuleDiagnostic) { diagnostics = append(diagnostics, d) },
+			},
+		})
+		return diagnostics
+	}
+
+	shadowed := runSourceOnly(t, "shadowed.ts", `
+const key = 'foo';
+class C {
+  readonly [key] = 1;
+  bar = 0;
+
+  constructor() {
+    const key = 'bar';
+    this[key] = 2;
+  }
+}
+`)
+	if len(shadowed) != 1 || shadowed[0].Message.Id != "preferGetterStyle" {
+		t.Fatalf("shadowed source-only diagnostics = %+v, want 1 preferGetterStyle", shadowed)
+	}
+
+	unshadowed := runSourceOnly(t, "unshadowed.ts", `
+const key = 'foo';
+class C {
+  readonly [key] = 1;
+  constructor() {
+    this[key] = 2;
+  }
+}
+`)
+	if len(unshadowed) != 0 {
+		t.Fatalf("unshadowed source-only diagnostics = %+v, want 0", unshadowed)
+	}
 }

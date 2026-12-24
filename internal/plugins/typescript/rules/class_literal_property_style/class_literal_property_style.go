@@ -8,6 +8,8 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval/rulectx"
 )
 
 //go:embed class_literal_property_style.schema.json
@@ -19,16 +21,24 @@ const (
 	memberNameNone memberNameKind = iota
 	memberNameStatic
 	memberNamePrivate
-	memberNameDynamicIdentifier
+	memberNameSymbol
 )
 
 type memberNameKey struct {
-	kind memberNameKind
-	name string
+	kind   memberNameKind
+	name   string
+	symbol any
 }
 
 func (k memberNameKey) valid() bool {
-	return k.kind != memberNameNone && k.name != ""
+	switch k.kind {
+	case memberNameStatic, memberNamePrivate:
+		return k.name != ""
+	case memberNameSymbol:
+		return k.symbol != nil
+	default:
+		return false
+	}
 }
 
 type propertiesInfo struct {
@@ -122,7 +132,7 @@ func isSupportedLiteral(node *ast.Node) bool {
 	}
 }
 
-func getStaticMemberAccessValue(node *ast.Node) memberNameKey {
+func getStaticMemberAccessValue(ctx rule.RuleContext, node *ast.Node) memberNameKey {
 	// Get the name of a class member
 	var nameNode *ast.Node
 
@@ -142,10 +152,10 @@ func getStaticMemberAccessValue(node *ast.Node) memberNameKey {
 		return memberNameKey{}
 	}
 
-	return extractPropertyName(nameNode)
+	return extractPropertyName(ctx, nameNode)
 }
 
-func extractPropertyName(nameNode *ast.Node) memberNameKey {
+func extractPropertyName(ctx rule.RuleContext, nameNode *ast.Node) memberNameKey {
 	if nameNode == nil {
 		return memberNameKey{}
 	}
@@ -156,7 +166,7 @@ func extractPropertyName(nameNode *ast.Node) memberNameKey {
 		if computed == nil {
 			return memberNameKey{}
 		}
-		return extractPropertyNameFromExpression(computed.Expression)
+		return extractPropertyNameFromExpression(ctx, computed.Expression)
 	case ast.KindPrivateIdentifier:
 		return memberNameKey{
 			kind: memberNamePrivate,
@@ -179,7 +189,12 @@ func extractPropertyName(nameNode *ast.Node) memberNameKey {
 	return memberNameKey{}
 }
 
-func extractPropertyNameFromExpression(expr *ast.Node) memberNameKey {
+// extractPropertyNameFromExpression mirrors upstream's getStaticMemberAccessValue
+// for computed keys: literal expressions fast-path directly, and general
+// expressions (including lexically-scoped identifier references and well-known
+// / registry Symbols) are resolved via staticeval so shadowed bindings never
+// collide by spelling alone.
+func extractPropertyNameFromExpression(ctx rule.RuleContext, expr *ast.Node) memberNameKey {
 	expr = ast.SkipParentheses(expr)
 	if expr == nil {
 		return memberNameKey{}
@@ -192,19 +207,29 @@ func extractPropertyNameFromExpression(expr *ast.Node) memberNameKey {
 		}
 	}
 
-	// Handle identifiers (like variable references)
-	if expr.Kind == ast.KindIdentifier {
+	evaluator := rulectx.For(ctx)
+	if name, ok := evaluator.EvalToString(expr); ok {
 		return memberNameKey{
-			kind: memberNameDynamicIdentifier,
-			name: expr.AsIdentifier().Text,
+			kind: memberNameStatic,
+			name: name,
+		}
+	}
+	if val, ok := evaluator.EvalValue(expr); ok &&
+		staticeval.IsPrimitiveStaticValue(val) &&
+		!staticeval.IsStringCoerciblePrimitive(val) {
+		if key, ok := staticeval.StaticValueSameValueZeroKey(val); ok {
+			return memberNameKey{
+				kind:   memberNameSymbol,
+				symbol: key,
+			}
 		}
 	}
 
 	return memberNameKey{}
 }
 
-func isStaticMemberAccessOfValue(node *ast.Node, name memberNameKey) bool {
-	return getStaticMemberAccessValue(node) == name
+func isStaticMemberAccessOfValue(ctx rule.RuleContext, node *ast.Node, name memberNameKey) bool {
+	return getStaticMemberAccessValue(ctx, node) == name
 }
 
 func formatMemberNameText(sourceFile *ast.SourceFile, nameNode *ast.Node) string {
@@ -339,13 +364,13 @@ var ClassLiteralPropertyStyleRule = rule.CreateRule(rule.Rule{
 					return
 				}
 
-				name := getStaticMemberAccessValue(node)
+				name := getStaticMemberAccessValue(ctx, node)
 
 				// Check if there's a corresponding setter
 				if name.valid() && node.Parent != nil {
 					members := node.Parent.Members()
 					for _, member := range members {
-						if ast.IsSetAccessorDeclaration(member) && isStaticMemberAccessOfValue(member, name) {
+						if ast.IsSetAccessorDeclaration(member) && isStaticMemberAccessOfValue(ctx, member, name) {
 							return // Skip if there's a setter with the same name
 						}
 					}
@@ -404,7 +429,7 @@ var ClassLiteralPropertyStyleRule = rule.CreateRule(rule.Rule{
 						continue
 					}
 
-					name := getStaticMemberAccessValue(node)
+					name := getStaticMemberAccessValue(ctx, node)
 					if name.valid() && info.excludeSet[name] {
 						continue
 					}
@@ -470,13 +495,13 @@ var ClassLiteralPropertyStyleRule = rule.CreateRule(rule.Rule{
 					if propAccess == nil || propAccess.Expression != outerThis {
 						return
 					}
-					propKey = extractPropertyName(propAccess.Name())
+					propKey = extractPropertyName(ctx, propAccess.Name())
 				} else if ast.IsElementAccessExpression(memberExpr) {
 					elemAccess := memberExpr.AsElementAccessExpression()
 					if elemAccess == nil || elemAccess.Expression != outerThis {
 						return
 					}
-					propKey = extractPropertyNameFromExpression(elemAccess.ArgumentExpression)
+					propKey = extractPropertyNameFromExpression(ctx, elemAccess.ArgumentExpression)
 				} else {
 					return
 				}
