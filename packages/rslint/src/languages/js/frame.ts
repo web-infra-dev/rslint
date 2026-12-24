@@ -82,7 +82,6 @@ function constructorFor(
   typeID: number,
   view: DataView,
   base: number,
-  parentSlot: boolean,
 ): NodeConstructor {
   const schema = FRAME_SCHEMAS[typeID];
   const type = schema[0],
@@ -102,8 +101,7 @@ function constructorFor(
       view.getInt32(base + fields.indexOf('$regexFlags') * 4, true) >>> 29 ===
         3) ||
     type === 'TemplateElement';
-  if (parentSlot) mask |= 1 << fields.length;
-  if (extra) mask |= 1 << (fields.length + 1);
+  if (extra) mask |= 1 << fields.length;
   const variants = NODE_VARIANTS[typeID];
   const cached = variants.get(mask);
   if (cached) return cached;
@@ -113,7 +111,7 @@ function constructorFor(
     if (mask & (1 << index)) keys.push(fields[index]);
   }
   if (extra) keys.push(type === 'Literal' ? 'regex' : 'value');
-  if (parentSlot) keys.push('parent');
+  keys.push('parent');
   const constructor = makeNodeConstructor(type, keys, true);
   variants.set(mask, constructor);
   return constructor;
@@ -342,7 +340,7 @@ export function decodeFrame(
     const start = u32(starts + (id - 1) * 4),
       end = u32(ends + (id - 1) * 4);
     const base = values + u32(valueStarts + (id - 1) * 4) * 4;
-    const Constructor = constructorFor(typeAt(id - 1), view, base, id !== root);
+    const Constructor = constructorFor(typeAt(id - 1), view, base);
     nodes[id] = new Constructor(
       start,
       end,
@@ -420,7 +418,9 @@ export function decodeFrame(
       node.value = { cooked, raw };
     }
   }
-  // Link complete nodes in the canonical visitor order.
+  // Link complete nodes in the canonical visitor order. ESLint sets
+  // `Program.parent = null` (Traverser starts at `_traverse(ast, null)`).
+  nodes[root].parent = null;
   const stack = [root];
   let visited = 0;
   while (stack.length) {

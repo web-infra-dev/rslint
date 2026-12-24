@@ -778,7 +778,7 @@ describe('visit — no-ESQuery fast path', () => {
 // ─────────────────────────────────────────────────────────────────────
 
 function linkParents(root: ESTreeNode): ESTreeNode {
-  const walk = (node: ESTreeNode, parent?: ESTreeNode): void => {
+  const walk = (node: ESTreeNode, parent: ESTreeNode | null = null): void => {
     node.parent = parent;
     const keys = VISITOR_KEYS[node.type] ?? getVisitorKeys(node);
     for (const k of keys) {
