@@ -22,7 +22,7 @@ const (
 	memberNameStatic
 	memberNamePrivate
 	memberNameSymbol
-	memberNameConstBinding
+	memberNameStableBinding
 )
 
 type memberNameKey struct {
@@ -38,7 +38,7 @@ func (k memberNameKey) valid() bool {
 		return k.name != ""
 	case memberNameSymbol:
 		return k.symbol != nil
-	case memberNameConstBinding:
+	case memberNameStableBinding:
 		return k.decl != nil
 	default:
 		return false
@@ -235,11 +235,12 @@ func resolveConstBindingDecl(ctx rule.RuleContext, expr *ast.Node) *ast.Node {
 // extractPropertyNameFromExpression mirrors upstream's getStaticMemberAccessValue
 // for computed keys: literal expressions fast-path directly, general
 // expressions (including lexically-scoped identifier references and well-known
-// / registry Symbols) are resolved via staticeval, and un-foldable references
-// to the same lexical `const` declaration fall back to declaration identity so
-// paired getters/setters and constructor-assigned readonly fields never emit
-// compile-breaking TS2300/TS2540 suggestions while shadowed bindings remain
-// distinct.
+// / registry Symbols) are resolved via staticeval, and references to a same-file
+// stable binding (`const`, or `let`/`var` with no write references) that
+// staticeval cannot fold fall back to declaration identity so paired
+// getters/setters and constructor-assigned readonly fields never emit
+// compile-breaking TS2300/TS2540 suggestions while shadowed or reassigned
+// bindings remain distinct.
 func extractPropertyNameFromExpression(ctx rule.RuleContext, expr *ast.Node) memberNameKey {
 	expr = ast.SkipParentheses(expr)
 	if expr == nil {
@@ -270,10 +271,18 @@ func extractPropertyNameFromExpression(ctx rule.RuleContext, expr *ast.Node) mem
 			}
 		}
 	}
-	if decl := resolveConstBindingDecl(ctx, expr); decl != nil {
-		return memberNameKey{
-			kind: memberNameConstBinding,
-			decl: decl,
+	if expr.Kind == ast.KindIdentifier {
+		if init, ok := evaluator.ResolveIdentifierInitializer(expr); ok && init != nil && init.Parent != nil {
+			return memberNameKey{
+				kind: memberNameStableBinding,
+				decl: init.Parent,
+			}
+		}
+		if decl := resolveConstBindingDecl(ctx, expr); decl != nil {
+			return memberNameKey{
+				kind: memberNameStableBinding,
+				decl: decl,
+			}
 		}
 	}
 

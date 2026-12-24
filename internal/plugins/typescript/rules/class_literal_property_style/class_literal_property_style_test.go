@@ -473,6 +473,28 @@ class C {
 			`,
 			Options: []interface{}{"getters"},
 		},
+		// Never-reassigned `let` keys match by stable binding identity (fields & getters)
+		{
+			Code: `
+let key = Object.values({ name: 'slot' } as const)[0];
+class C {
+  get [key]() { return 1; }
+  set [key](v: number) {}
+}
+			`,
+		},
+		{
+			Code: `
+let key = Object.values({ name: 'slot' } as const)[0];
+class C {
+  readonly [key]: number = 1;
+  constructor() {
+    this[key] = 2;
+  }
+}
+			`,
+			Options: []interface{}{"getters"},
+		},
 	}, []rule_tester.InvalidTestCase{
 		{
 			Code: `
@@ -1491,13 +1513,116 @@ class C {
 				},
 			},
 		},
-		// Non-`const` (`let`) un-foldable key does not match by binding identity
+		// Reassigned `let` key is mutable and must NOT match by binding identity (getters & fields)
 		{
 			Code: `
-let key = Symbol.for('slot'.normalize());
+let key = Object.values({ name: 'slot', other: 'other' } as const)[0];
+key = 'other';
 class C {
   readonly [key]: number = 1;
   constructor() {
+    this[key] = 2;
+  }
+}
+			`,
+			Options: []interface{}{"getters"},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "preferGetterStyle",
+					Line:      5,
+					Column:    13,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{
+							MessageId: "preferGetterStyleSuggestion",
+							Output: `
+let key = Object.values({ name: 'slot', other: 'other' } as const)[0];
+key = 'other';
+class C {
+  get [key]() { return 1; }
+  constructor() {
+    this[key] = 2;
+  }
+}
+			`,
+						},
+					},
+				},
+			},
+		},
+		{
+			Code: `
+let key = Object.values({ name: 'slot', other: 'other' } as const)[0];
+key = 'other';
+class C {
+  get [key]() { return 1; }
+  set [key](v: number) {}
+}
+			`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "preferFieldStyle",
+					Line:      5,
+					Column:    8,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{
+							MessageId: "preferFieldStyleSuggestion",
+							Output: `
+let key = Object.values({ name: 'slot', other: 'other' } as const)[0];
+key = 'other';
+class C {
+  readonly [key] = 1;
+  set [key](v: number) {}
+}
+			`,
+						},
+					},
+				},
+			},
+		},
+		// Mutable `for (let key of ...)` loop binding has no stable initializer
+		{
+			Code: `
+for (let key of ['a', 'b']) {
+  class C {
+    readonly [key]: number = 1;
+    constructor() {
+      this[key] = 2;
+    }
+  }
+}
+			`,
+			Options: []interface{}{"getters"},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "preferGetterStyle",
+					Line:      4,
+					Column:    15,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{
+							MessageId: "preferGetterStyleSuggestion",
+							Output: `
+for (let key of ['a', 'b']) {
+  class C {
+    get [key]() { return 1; }
+    constructor() {
+      this[key] = 2;
+    }
+  }
+}
+			`,
+						},
+					},
+				},
+			},
+		},
+		// Shadowed never-reassigned `let` key resolves to a different declaration
+		{
+			Code: `
+let key = Object.values({ name: 'slot' } as const)[0];
+class C {
+  readonly [key]: number = 1;
+  constructor() {
+    let key = Object.values({ name: 'other' } as const)[0];
     this[key] = 2;
   }
 }
@@ -1512,10 +1637,11 @@ class C {
 						{
 							MessageId: "preferGetterStyleSuggestion",
 							Output: `
-let key = Symbol.for('slot'.normalize());
+let key = Object.values({ name: 'slot' } as const)[0];
 class C {
   get [key]() { return 1; }
   constructor() {
+    let key = Object.values({ name: 'other' } as const)[0];
     this[key] = 2;
   }
 }
@@ -1622,5 +1748,32 @@ class C {
 `)
 	if len(shadowedDynamic) != 1 || shadowedDynamic[0].Message.Id != "preferGetterStyle" {
 		t.Fatalf("shadowed dynamic source-only diagnostics = %+v, want 1 preferGetterStyle", shadowedDynamic)
+	}
+
+	stableLet := runSourceOnly(t, "stable-let.ts", `
+let key = Object.values({ name: 'slot' } as const)[0];
+class C {
+  readonly [key]: number = 1;
+  constructor() {
+    this[key] = 2;
+  }
+}
+`)
+	if len(stableLet) != 0 {
+		t.Fatalf("stable let source-only diagnostics = %+v, want 0", stableLet)
+	}
+
+	reassignedLet := runSourceOnly(t, "reassigned-let.ts", `
+let key = Object.values({ name: 'slot', other: 'other' } as const)[0];
+key = 'other';
+class C {
+  readonly [key]: number = 1;
+  constructor() {
+    this[key] = 2;
+  }
+}
+`)
+	if len(reassignedLet) != 1 || reassignedLet[0].Message.Id != "preferGetterStyle" {
+		t.Fatalf("reassigned let source-only diagnostics = %+v, want 1 preferGetterStyle", reassignedLet)
 	}
 }
