@@ -78,9 +78,11 @@ func isUseEffectEventCallee(node *ast.Node) bool {
 
 // isInsideTryCatchOfFunction reports whether `node` is inside a TryStatement
 // or CatchClause within `fn` (the enclosing function-like container, or nil
-// at top level). Mirrors upstream's `isInsideTryCatch(hook)`, which stops at
-// function boundaries rather than class static blocks or class field
-// initializers.
+// at top level). Stopping at `fn` scopes `try/catch` detection to the
+// enclosing function — reaching through class static blocks and field
+// initializers without crossing into nested functions or class methods
+// (unlike upstream `eslint-plugin-react-hooks@7.1.1`, which walks past
+// enclosing functions to the program root).
 func isInsideTryCatchOfFunction(node *ast.Node, fn *ast.Node) bool {
 	if node == nil {
 		return false

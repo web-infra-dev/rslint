@@ -48,7 +48,11 @@ func isPromiseCallback(node *ast.Node) bool {
 		return false
 	}
 	parent := ast.WalkUpParenthesizedExpressions(node.Parent)
-	return promiseutil.IsMemberCall(parent, "then") || promiseutil.IsMemberCall(parent, "catch")
+	if parent == nil || !ast.IsCallExpression(parent) {
+		return false
+	}
+	name := promiseutil.MemberPropertyName(promiseutil.UnwrapParensPreservingChain(parent.AsCallExpression().Expression))
+	return name == "then" || name == "catch"
 }
 
 func firstParameterName(node *ast.Node) string {

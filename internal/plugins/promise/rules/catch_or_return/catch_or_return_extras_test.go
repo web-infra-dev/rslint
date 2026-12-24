@@ -88,6 +88,17 @@ func TestCatchOrReturnExtras(t *testing.T) {
 			// IsPromiseLikeCall returns false → not reported (matches ESLint behavior).
 			{Code: `frank()["then"](go)`},
 
+			// ---- Dimension 4: private termination methods (ESTree PrivateIdentifier.name omits '#') ----
+			{Code: `class Task { then(fn) { return this; } #catch(fn) {} run(work, recover) { this.then(work).#catch(recover); } }`},
+			{
+				Code:    `class Task { then(fn) { return this; } #finish(fn) {} run(work, recover) { this.then(work).#finish(recover); } }`,
+				Options: map[string]interface{}{"terminationMethod": "finish"},
+			},
+			{
+				Code:    `class Task { then(fn) { return this; } #catch(fn) { return this; } #finally(fn) {} run(work, recover, cleanup) { this.then(work).#catch(recover).#finally(cleanup); } }`,
+				Options: map[string]interface{}{"allowFinally": true},
+			},
+
 			// ---- N/A: TS type-expression wrappers (X as any).then() ----
 			// The outer property access name is still "then" regardless of the cast;
 			// behavior is identical to uncast — not a distinct Dimension 4 case.
@@ -224,6 +235,16 @@ func TestCatchOrReturnExtras(t *testing.T) {
 				Code:    `frank().then(go)["done"](doIt)`,
 				Options: map[string]interface{}{"terminationMethod": "done"},
 				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "terminationMethod", Message: doneMessage, Line: 1}},
+			},
+
+			// ---- Dimension 4: private non-terminating methods still require termination ----
+			{
+				Code:   `class Task { then(fn) { return this; } #finish(fn) {} run(work, recover) { this.then(work).#finish(recover); } }`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "terminationMethod", Message: catchMessage, Line: 1}},
+			},
+			{
+				Code:   `class Task { #then(fn) { return this; } run(work) { this.#then(work); } }`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "terminationMethod", Message: catchMessage, Line: 1}},
 			},
 		},
 	)

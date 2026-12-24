@@ -1,6 +1,10 @@
 package promiseutil
 
-import "github.com/microsoft/TypeScript/tsc/shim/ast"
+import (
+	"strings"
+
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+)
 
 const skipTransparent = ast.OEKParentheses
 
@@ -38,6 +42,37 @@ func IsMemberCall(node *ast.Node, memberName string) bool {
 	return name != nil && ast.IsIdentifier(name) && name.AsIdentifier().Text == memberName
 }
 
+// MemberPropertyName returns the ESTree `member.property.name` for a
+// PropertyAccessExpression or ElementAccessExpression:
+//   - Identifier property (dotted `a.then` or identifier-computed `a[then]`): its text.
+//   - PrivateIdentifier property (dotted `a.#catch`): its name without the leading `#`,
+//     matching ESTree PrivateIdentifier.name.
+//   - Otherwise (string-literal `a["then"]`, complex computed expression, etc.): "".
+func MemberPropertyName(node *ast.Node) string {
+	if node == nil {
+		return ""
+	}
+	switch node.Kind {
+	case ast.KindPropertyAccessExpression:
+		name := node.AsPropertyAccessExpression().Name()
+		if name == nil {
+			return ""
+		}
+		switch name.Kind {
+		case ast.KindIdentifier:
+			return name.AsIdentifier().Text
+		case ast.KindPrivateIdentifier:
+			return strings.TrimPrefix(name.AsPrivateIdentifier().Text, "#")
+		}
+	case ast.KindElementAccessExpression:
+		arg := UnwrapParensPreservingChain(node.AsElementAccessExpression().ArgumentExpression)
+		if arg != nil && ast.IsIdentifier(arg) {
+			return arg.AsIdentifier().Text
+		}
+	}
+	return ""
+}
+
 // memberAccessParts returns the receiver object and property node for a
 // PropertyAccessExpression or ElementAccessExpression, mirroring ESTree's
 // unified MemberExpression (both dotted and bracket access).
@@ -59,21 +94,18 @@ func memberAccessParts(node *ast.Node) (object *ast.Node, property *ast.Node, ok
 
 // IsPromiseLikeCall mirrors eslint-plugin-promise's lib/is-promise helper.
 // It recognizes .then/.catch/.finally chains, chained calls on a promise
-// (including computed element-access calls), and Promise static calls, except
-// Promise.withResolvers, which upstream intentionally excludes.
+// (including computed element-access and private-member calls), and Promise
+// static calls, except Promise.withResolvers, which upstream intentionally excludes.
 func IsPromiseLikeCall(node *ast.Node) bool {
 	if node == nil || !ast.IsCallExpression(node) {
 		return false
 	}
 	callee := UnwrapParensPreservingChain(node.AsCallExpression().Expression)
-	rawObj, propNode, ok := memberAccessParts(callee)
+	rawObj, _, ok := memberAccessParts(callee)
 	if !ok {
 		return false
 	}
-	name := ""
-	if propNode != nil && ast.IsIdentifier(propNode) {
-		name = propNode.AsIdentifier().Text
-	}
+	name := MemberPropertyName(callee)
 	if name == "then" || name == "catch" || name == "finally" {
 		return true
 	}

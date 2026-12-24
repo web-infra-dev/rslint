@@ -62,20 +62,16 @@ func isAllowedPromiseTermination(expression *ast.Node, opts Options) bool {
 	// somePromise.catch() — matches terminationMethod list
 	// somePromise['catch']() — upstream explicit string-literal catch termination
 	if callee != nil && (ast.IsPropertyAccessExpression(callee) || ast.IsElementAccessExpression(callee)) {
-		var receiverNode, propNode *ast.Node
+		var receiverNode, elemArgNode *ast.Node
 		if ast.IsPropertyAccessExpression(callee) {
-			prop := callee.AsPropertyAccessExpression()
-			receiverNode = prop.Expression
-			propNode = prop.Name()
+			receiverNode = callee.AsPropertyAccessExpression().Expression
 		} else {
 			elem := callee.AsElementAccessExpression()
 			receiverNode = elem.Expression
-			propNode = ast.SkipOuterExpressions(elem.ArgumentExpression, skipTransparent)
+			elemArgNode = ast.SkipOuterExpressions(elem.ArgumentExpression, skipTransparent)
 		}
 
-		if propNode != nil && ast.IsIdentifier(propNode) {
-			name := propNode.AsIdentifier().Text
-
+		if name := promiseutil.MemberPropertyName(callee); name != "" {
 			if (opts.AllowThen || opts.AllowThenStrict) && name == "then" && call.Arguments != nil && len(call.Arguments.Nodes) == 2 {
 				if opts.AllowThen && !opts.AllowThenStrict {
 					return true
@@ -103,9 +99,8 @@ func isAllowedPromiseTermination(expression *ast.Node, opts Options) bool {
 			}
 		}
 
-		if ast.IsElementAccessExpression(callee) &&
-			propNode != nil && propNode.Kind == ast.KindStringLiteral &&
-			propNode.Text() == "catch" {
+		if elemArgNode != nil && elemArgNode.Kind == ast.KindStringLiteral &&
+			elemArgNode.Text() == "catch" {
 			return true
 		}
 	}
