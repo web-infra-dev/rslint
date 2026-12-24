@@ -7,6 +7,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/web-infra-dev/rslint/internal/plugins/jest/utils"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	rslintUtils "github.com/web-infra-dev/rslint/internal/utils"
 	testFramework "github.com/web-infra-dev/rslint/internal/utils/test_framework"
 	"slices"
 )
@@ -115,14 +116,15 @@ var NoDoneCallbackRule = rule.Rule{
 					return
 				}
 
-				text := ctx.SourceFile.Text()
-				// Parser-recorded ParameterList.Loc spans the inside of the
-				// `(...)` when the parameters are parenthesized; for
-				// paren-less simple arrows (`x => ...`) it equals the lone
-				// parameter's own Loc. So `text[Loc.End()] == ')'` is enough
-				// to detect parens — no need to scan trivia ourselves.
+				// Parser-recorded ParameterList.Loc spans from immediately
+				// after `(` to before any trailing trivia preceding `)` when
+				// parenthesized; for paren-less simple arrows (`x => ...`) it
+				// equals the lone parameter's own Loc and is followed by `=>`.
+				// Skipping trivia via TokenAtOrAfter detects parentheses even
+				// when whitespace, newlines, or comments precede `)`.
 				paramListLoc := callback.FunctionLikeData().Parameters.Loc
-				hasParens := paramListLoc.End() < len(text) && text[paramListLoc.End()] == ')'
+				nextToken, hasNextToken := rslintUtils.TokenAtOrAfter(ctx.SourceFile, paramListLoc.End())
+				hasParens := hasNextToken && nextToken.Kind == ast.KindCloseParenToken
 
 				bodyStart := scanner.GetTokenPosOfNode(body, ctx.SourceFile, false)
 				bodyEnd := body.End()
@@ -131,7 +133,9 @@ var NoDoneCallbackRule = rule.Rule{
 
 				var fixes []rule.RuleFix
 				if hasParens {
-					fixes = append(fixes, rule.RuleFixRemoveRange(paramListLoc))
+					fixes = append(fixes, rule.RuleFixRemoveRange(
+						core.NewTextRange(paramListLoc.Pos(), nextToken.Start),
+					))
 				} else {
 					firstParam := params[0]
 					firstParamStart := scanner.GetTokenPosOfNode(firstParam, ctx.SourceFile, false)

@@ -3,9 +3,16 @@ package no_export_test
 import (
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/jest/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/jest/rules/no_export"
+	lintprogram "github.com/web-infra-dev/rslint/internal/program"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestNoExportRule(t *testing.T) {
@@ -28,6 +35,8 @@ func TestNoExportRule(t *testing.T) {
 			{Code: `const run = (module: { exports: object }) => { module.exports.foo = "valid" }; test("a test", () => {});`},
 			{Code: `const exports = { foo: "" }; exports.foo = "valid"; test("a test", () => {});`},
 			{Code: `const run = (exports: { foo: string }) => { exports.foo = "valid" }; test("a test", () => {});`},
+			{Code: `const { module } = { module: { exports: {} } }; module.exports = {}; test("a test", () => {});`},
+			{Code: `namespace module { const x = 1; } module.exports = {}; test("a test", () => {});`},
 		},
 		[]rule_tester.InvalidTestCase{
 			{
@@ -144,6 +153,258 @@ test.only.each` + "`" + "`('my code', () => {\n  expect(1).toBe(1);\n});\n",
 					{MessageId: "unexpectedExport", Line: 1, Column: 1, EndColumn: 34},
 				},
 			},
+			{
+				Code: `type module = { exports: object }; module.exports = {}; test("a test", () => {});`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedExport", Line: 1, Column: 36, EndColumn: 50},
+				},
+			},
+			{
+				Code: `import type { module } from "./m"; module.exports = {}; test("a test", () => {});`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedExport", Line: 1, Column: 36, EndColumn: 50},
+				},
+			},
+			{
+				Code: `declare var module: any; module.exports = {}; test("a test", () => {});`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedExport", Line: 1, Column: 26, EndColumn: 40},
+				},
+			},
+			{
+				Code: `declare const exports: any; exports.foo = 1; test("a test", () => {});`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedExport", Line: 1, Column: 29, EndColumn: 40},
+				},
+			},
+			{
+				Code: `declare const { module }: any; module.exports = {}; test("a test", () => {});`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedExport", Line: 1, Column: 32, EndColumn: 46},
+				},
+			},
+			{
+				Code: `declare function module(): void; module.exports = {}; test("a test", () => {});`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedExport", Line: 1, Column: 34, EndColumn: 48},
+				},
+			},
+			{
+				Code: `declare class module {} module.exports = {}; test("a test", () => {});`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedExport", Line: 1, Column: 25, EndColumn: 39},
+				},
+			},
+			{
+				Code: `declare enum module {} module.exports = {}; test("a test", () => {});`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedExport", Line: 1, Column: 24, EndColumn: 38},
+				},
+			},
+			{
+				Code: `declare namespace module { const x: number; } module.exports = {}; test("a test", () => {});`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedExport", Line: 1, Column: 47, EndColumn: 61},
+				},
+			},
+			{
+				Code: `namespace module { type T = number; } module.exports = {}; test("a test", () => {});`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedExport", Line: 1, Column: 39, EndColumn: 53},
+				},
+			},
+			{
+				Code: `import type module = require("./m"); module.exports = {}; test("a test", () => {});`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedExport", Line: 1, Column: 38, EndColumn: 52},
+				},
+			},
 		},
 	)
+}
+
+func runNoExportWithProgram(t *testing.T, fileName string, code string, typed bool) []rule.RuleDiagnostic {
+	t.Helper()
+	root := fixtures.GetRootDir()
+	fullPath := tspath.ResolvePath(root.Dir, fileName)
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{fullPath: code})
+	host := hostfs.CreateCompilerHost(root.Dir, fs)
+	compilerOptions := &core.CompilerOptions{
+		AllowJs: core.TSTrue,
+		Jsx:     core.JsxEmitPreserve,
+		Module:  core.ModuleKindCommonJS,
+		NoLib:   core.TSTrue,
+	}
+
+	var prog *lintprogram.Program
+	if typed {
+		raw, err := hostfs.CreateProgramFromOptions(true, compilerOptions, []string{fullPath}, host)
+		if err != nil {
+			t.Fatalf("CreateProgramFromOptions: %v", err)
+		}
+		prog = lintprogram.NewFromCompiler(raw)
+		if !prog.CanProvideTypeChecker(prog.SourceFiles()[0]) {
+			t.Fatal("expected a typed Program with a TypeChecker")
+		}
+	} else {
+		var err error
+		prog, err = lintprogram.NewFromRoots(lintprogram.RootOptions{
+			RootFileNames:   []string{fullPath},
+			Host:            host,
+			CompilerOptions: compilerOptions,
+			SingleThreaded:  true,
+		})
+		if err != nil {
+			t.Fatalf("NewFromRoots: %v", err)
+		}
+		if prog.CanProvideTypeChecker(prog.SourceFiles()[0]) {
+			t.Fatal("expected a source-only Program with no TypeChecker")
+		}
+	}
+
+	lintPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
+		Programs:         []*lintprogram.Program{prog},
+		TargetsByProgram: [][]string{{fullPath}},
+		SingleThreaded:   true,
+		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+			return []rule.ConfiguredRule{{
+				Name:     no_export.NoExportRule.Name,
+				Severity: rule.SeverityError,
+				Run: func(ctx rule.RuleContext) rule.RuleListeners {
+					return no_export.NoExportRule.Run(ctx, nil)
+				},
+			}}
+		},
+	})
+	if err != nil {
+		t.Fatalf("PrepareLintPlan: %v", err)
+	}
+	var diagnostics []rule.RuleDiagnostic
+	if _, err := linter.RunLinter(linter.RunLinterOptions{
+		SingleThreaded: true,
+		LintPlan:       lintPlan,
+		Consumer: rule.DiagnosticConsumer{
+			Report: func(diagnostic rule.RuleDiagnostic) {
+				diagnostics = append(diagnostics, diagnostic)
+			},
+		},
+	}); err != nil {
+		t.Fatalf("RunLinter: %v", err)
+	}
+	return diagnostics
+}
+
+func TestNoExportSourceOnlyLocalShadowing(t *testing.T) {
+	if no_export.NoExportRule.RequiresTypeInfo {
+		t.Fatal("jest/no-export must not require type information")
+	}
+
+	t.Run("shadowed module and exports are allowed in source-only mode", func(t *testing.T) {
+		code := `
+function f(module) { module.exports = {}; }
+const exports = { foo: '' };
+exports.foo = 'ok';
+function g() {
+  var module = { exports: {} };
+  module.exports.bar = 1;
+}
+try {} catch (exports) { exports.baz = 2; }
+const h = function module() { module.exports = {}; };
+test('t', () => {});
+`
+		if diags := runNoExportWithProgram(t, "no-export-shadowed-source-only.ts", code, false); len(diags) != 0 {
+			t.Fatalf("expected 0 diagnostics for locally shadowed module/exports, got %d: %+v", len(diags), diags)
+		}
+	})
+
+	t.Run("unshadowed module.exports and exports still report in source-only mode", func(t *testing.T) {
+		code := `
+type module = { exports: object };
+interface exports { foo: string }
+module.exports = {};
+exports.foo = 'bad';
+test('t', () => {});
+`
+		diags := runNoExportWithProgram(t, "no-export-unshadowed-source-only.ts", code, false)
+		if len(diags) != 2 {
+			t.Fatalf("expected 2 diagnostics for unshadowed CommonJS exports, got %d: %+v", len(diags), diags)
+		}
+		for _, diag := range diags {
+			if diag.Message.Id != "unexpectedExport" {
+				t.Errorf("unexpected message id %q, want unexpectedExport", diag.Message.Id)
+			}
+		}
+	})
+
+	t.Run("ambient declarations do not shadow CommonJS exports in source-only mode", func(t *testing.T) {
+		cases := []struct {
+			name string
+			code string
+		}{
+			{"declare var module", `declare var module: any; module.exports = {}; test('t', () => {});`},
+			{"declare const exports", `declare const exports: any; exports.foo = 1; test('t', () => {});`},
+			{"declare destructured module", `declare const { module }: any; module.exports = {}; test('t', () => {});`},
+			{"declare function module", `declare function module(): void; module.exports = {}; test('t', () => {});`},
+			{"declare class module", `declare class module {} module.exports = {}; test('t', () => {});`},
+			{"declare enum module", `declare enum module {} module.exports = {}; test('t', () => {});`},
+			{"declare namespace module", `declare namespace module { const x: number; } module.exports = {}; test('t', () => {});`},
+			{"non-instantiated namespace", `namespace module { type T = number; } module.exports = {}; test('t', () => {});`},
+			{"import type equals", `import type module = require('./m'); module.exports = {}; test('t', () => {});`},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				diags := runNoExportWithProgram(t, "ambient-source-only.ts", tc.code, false)
+				if len(diags) != 1 || diags[0].Message.Id != "unexpectedExport" {
+					t.Fatalf("expected 1 unexpectedExport diagnostic, got %d: %+v", len(diags), diags)
+				}
+			})
+		}
+	})
+
+	t.Run("CommonJS exports in JS extensions are reported when unshadowed and allowed when shadowed", func(t *testing.T) {
+		extensions := []string{".js", ".cjs", ".mjs", ".jsx"}
+		for _, mode := range []struct {
+			name  string
+			typed bool
+		}{
+			{"source-only", false},
+			{"typed-allowJs", true},
+		} {
+			for _, ext := range extensions {
+				t.Run(mode.name+"/"+ext+"/unshadowed", func(t *testing.T) {
+					code := `
+module.exports = {};
+exports.foo = 'bad';
+test('t', () => {});
+`
+					diags := runNoExportWithProgram(t, "unshadowed"+ext, code, mode.typed)
+					if len(diags) != 2 {
+						t.Fatalf("expected 2 diagnostics in %s (%s), got %d: %+v", ext, mode.name, len(diags), diags)
+					}
+					for _, diag := range diags {
+						if diag.Message.Id != "unexpectedExport" {
+							t.Errorf("unexpected message id %q, want unexpectedExport", diag.Message.Id)
+						}
+					}
+				})
+
+				t.Run(mode.name+"/"+ext+"/shadowed", func(t *testing.T) {
+					code := `
+function f(module) { module.exports = {}; }
+const exports = { foo: '' };
+exports.foo = 'ok';
+function g() {
+  const { module } = { module: { exports: {} } };
+  module.exports.bar = 1;
+}
+test('t', () => {});
+`
+					diags := runNoExportWithProgram(t, "shadowed"+ext, code, mode.typed)
+					if len(diags) != 0 {
+						t.Fatalf("expected 0 diagnostics in %s (%s), got %d: %+v", ext, mode.name, len(diags), diags)
+					}
+				})
+			}
+		}
+	})
 }

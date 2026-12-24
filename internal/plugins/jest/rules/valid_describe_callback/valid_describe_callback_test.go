@@ -39,6 +39,9 @@ func TestValidDescribeCallbackRule(t *testing.T) {
 			`},
 			{Code: "if (hasOwnProperty(obj, key)) {}"},
 			{Code: "describe.each`\n                    foo  | foe\n                    ${'1'} | ${'2'}\n                `('$something', ({ foo, foe }) => {});"},
+			{Code: "describe('suite', (() => {}));"},
+			{Code: "describe('suite', ((function() {})));"},
+			{Code: "describe.each([1, 2])('suite', ((a) => {}));"},
 		},
 		[]rule_tester.InvalidTestCase{
 			{
@@ -250,6 +253,42 @@ func TestValidDescribeCallbackRule(t *testing.T) {
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "noAsyncDescribeCallback", Line: 1, Column: 17},
 					{MessageId: "unexpectedDescribeArgument", Line: 1, Column: 33},
+				},
+			},
+			{
+				Code: "describe('suite', (async () => {}));",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "noAsyncDescribeCallback", Line: 1, Column: 20},
+				},
+			},
+			{
+				Code: "describe('suite', (async function () {}));",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "noAsyncDescribeCallback", Line: 1, Column: 20},
+				},
+			},
+			{
+				Code: "describe('suite', (done => {}));",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedDescribeArgument", Line: 1, Column: 20},
+				},
+			},
+			{
+				Code: "describe('suite', (() => { return 1; }));",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedReturnInDescribe", Line: 1, Column: 28},
+				},
+			},
+			{
+				Code: "describe('suite', (() => test('x', () => {})));",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedReturnInDescribe", Line: 1, Column: 26},
+				},
+			},
+			{
+				Code: "describe('suite', ('not a fn'));",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "secondArgumentMustBeFunction", Line: 1, Column: 20},
 				},
 			},
 		},

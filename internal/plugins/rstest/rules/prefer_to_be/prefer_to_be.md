@@ -33,4 +33,4 @@ The rule recognizes Rstest globals, imports from Rstest packages, namespace and 
 
 ## Autofix
 
-The autofix renames the matcher, removes arguments from dedicated no-argument matchers, and removes `.not` when a negated undefined check is rewritten to its positive complement. The authored accessor style is retained, so `["toEqual"]` becomes `["toBe"]`. If removing arguments would delete a comment, the diagnostic is emitted without a fix.
+The autofix renames the matcher, removes arguments from dedicated no-argument matchers, and removes `.not` when a negated undefined check is rewritten to its positive complement. The authored accessor style is retained, so `["toEqual"]` becomes `["toBe"]`. If removing arguments would delete a comment, or if `.not` is shared with chained matchers, the diagnostic is emitted without a fix.

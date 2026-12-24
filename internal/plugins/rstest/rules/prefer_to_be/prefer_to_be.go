@@ -95,6 +95,12 @@ func buildFixes(ctx rule.RuleContext, match shared.Match) []rule.RuleFix {
 	}
 
 	if match.NotEntry != nil {
+		// Chai's `.not` flag persists across subsequent matchers in the same
+		// chain, so stripping `.not` when another member is chained after this
+		// matcher would invert later assertions.
+		if hasChainedMemberAfterCall(match.Expect.MatcherCall) {
+			return nil
+		}
 		ranges, ok := testFramework.RemoveAccessorEntryRanges(
 			ctx.SourceFile,
 			ctx.Comments.All(),
@@ -108,6 +114,34 @@ func buildFixes(ctx rule.RuleContext, match shared.Match) []rule.RuleFix {
 		}
 	}
 	return fixes
+}
+
+func hasChainedMemberAfterCall(call *ast.Node) bool {
+	if call == nil {
+		return false
+	}
+	current := call
+	for parent := current.Parent; parent != nil; current, parent = parent, parent.Parent {
+		if parent.Kind == ast.KindParenthesizedExpression {
+			continue
+		}
+		if expr, ok := internalUtils.TransparentExpression(parent); ok && expr == current {
+			continue
+		}
+		switch parent.Kind {
+		case ast.KindCallExpression:
+			if parent.AsCallExpression().Expression != current {
+				return false
+			}
+		case ast.KindPropertyAccessExpression:
+			return parent.AsPropertyAccessExpression().Expression == current
+		case ast.KindElementAccessExpression:
+			return parent.AsElementAccessExpression().Expression == current
+		default:
+			return false
+		}
+	}
+	return false
 }
 
 func isUnshadowedSpecialIdentifier(ctx rule.RuleContext, node *ast.Node, _ string) bool {

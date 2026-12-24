@@ -310,6 +310,53 @@ expect(value).toBe(true);`},
 				Output: []string{`expect(value).not.toBeNaN();`},
 				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "useToBeNaN", Message: "Use `toBeNaN()` instead", Line: 1, Column: 19, EndLine: 1, EndColumn: 26}},
 			},
+			// Regression: Chai's `.not` persists across chained matchers, so
+			// removing `.not` must be withheld when another member is chained.
+			{
+				Code:   `expect(value).not.toBeUndefined().and.toBe(1);`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "useToBeDefined", Line: 1, Column: 19}},
+			},
+			{
+				Code:   `expect(value).not.toEqual(undefined).and.toBe(1);`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "useToBeDefined", Line: 1, Column: 19}},
+			},
+			{
+				Code:   `expect(value).not.toBeDefined().and.toBe(1);`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "useToBeUndefined", Line: 1, Column: 19}},
+			},
+			{
+				Code:   `expect(value).not.toBeUndefined().and.ok;`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "useToBeDefined", Line: 1, Column: 19}},
+			},
+			{
+				Code:   `expect(value).not.toBeUndefined().and[matcher](1);`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "useToBeDefined", Line: 1, Column: 19}},
+			},
+			{
+				Code:   `(expect(value).not.toBeUndefined()).and.toBe(1);`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "useToBeDefined", Line: 1, Column: 20}},
+			},
+			{
+				Code:   `expect(value).not.toEqual(undefined)['to' + 'Be'](1);`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "useToBeDefined", Line: 1, Column: 19}},
+			},
+			// Chained matchers that keep `.not` intact (or have no `.not`) still
+			// autofix safely.
+			{
+				Code:   `expect(value).not.toEqual(1).and.toBe(2);`,
+				Output: []string{`expect(value).not.toBe(1).and.toBe(2);`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "useToBe", Line: 1, Column: 19}},
+			},
+			{
+				Code:   `expect(value).not.toEqual(null).and.toBe(2);`,
+				Output: []string{`expect(value).not.toBeNull().and.toBe(2);`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "useToBeNull", Line: 1, Column: 19}},
+			},
+			{
+				Code:   `expect(value).toEqual(undefined).and.toBe(1);`,
+				Output: []string{`expect(value).toBeUndefined().and.toBe(1);`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "useToBeUndefined", Line: 1, Column: 15}},
+			},
 		},
 	)
 }

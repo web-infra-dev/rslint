@@ -1,8 +1,6 @@
 package prefer_to_have_length
 
 import (
-	"fmt"
-
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	jestUtils "github.com/web-infra-dev/rslint/internal/plugins/jest/utils"
@@ -43,25 +41,72 @@ func buildFixes(ctx rule.RuleContext, match shared.Match) []rule.RuleFix {
 	if !parsed.CanFix || len(parsed.MatcherCall.Arguments()) != 1 {
 		return nil
 	}
-	beforeMatcher := jestUtils.ReceiverBeforeInvocation(parsed.MatcherCall)
-	if beforeMatcher == nil {
+	matcherReceiver, matcherAccessor := testFramework.AccessorReceiverAndParent(&parsed.MatcherEntry)
+	if matcherReceiver == nil || matcherAccessor == nil ||
+		testFramework.IsComputedIdentifierAccessor(parsed.MatcherEntry.Node) {
 		return nil
 	}
 
-	argList := parsed.MatcherCall.AsCallExpression().Arguments
-	if argList == nil {
+	var comments []*ast.CommentRange
+	if ctx.Comments != nil {
+		comments = ctx.Comments.All()
+	}
+
+	lengthRanges, ok := testFramework.RemoveAccessorEntryRanges(ctx.SourceFile, comments, &match.LengthEntry)
+	if !ok {
 		return nil
 	}
-	fileText := ctx.SourceFile.Text()
-	innerText := utils.TrimmedNodeText(ctx.SourceFile, match.Receiver)
-	expectedText := fileText[argList.Pos():argList.End()]
-	middleText := fileText[parsed.HeadCall.End():beforeMatcher.End()]
-	newText := fmt.Sprintf("expect(%s)%s.toHaveLength(%s)", innerText, middleText, expectedText)
-	trimmedExpectCall := utils.TrimNodeTextRange(ctx.SourceFile, parsed.HeadCall)
-	return []rule.RuleFix{rule.RuleFixReplaceRange(
-		core.NewTextRange(trimmedExpectCall.Pos(), parsed.MatcherCall.End()),
-		newText,
-	)}
+	fixes := make([]rule.RuleFix, 0, len(lengthRanges)+1)
+	for _, textRange := range lengthRanges {
+		fixes = append(fixes, rule.RuleFixRemoveRange(textRange))
+	}
+
+	switch matcherAccessor.Kind {
+	case ast.KindPropertyAccessExpression:
+		matcherRange, matcherText, ok := testFramework.AccessorReplacement(
+			ctx.SourceFile,
+			parsed.MatcherEntry.Node,
+			"toHaveLength",
+		)
+		if !ok {
+			return nil
+		}
+		fixes = append(fixes, rule.RuleFixReplaceRange(matcherRange, matcherText))
+	case ast.KindElementAccessExpression:
+		matcherQuestionDot := testFramework.AccessorQuestionDotToken(matcherAccessor)
+		start := matcherReceiver.End()
+		if matcherQuestionDot != nil {
+			start = matcherQuestionDot.End()
+		}
+		openBracket, ok := utils.TokenAtOrAfter(ctx.SourceFile, start)
+		if !ok || openBracket.Kind != ast.KindOpenBracketToken || openBracket.Start >= matcherAccessor.End() {
+			return nil
+		}
+		if utils.HasCommentInSpan(comments, openBracket.Start, matcherAccessor.End()) {
+			matcherRange, matcherText, ok := testFramework.AccessorReplacement(
+				ctx.SourceFile,
+				parsed.MatcherEntry.Node,
+				"toHaveLength",
+			)
+			if !ok {
+				return nil
+			}
+			fixes = append(fixes, rule.RuleFixReplaceRange(matcherRange, matcherText))
+		} else {
+			replacement := ".toHaveLength"
+			if matcherQuestionDot != nil {
+				replacement = "toHaveLength"
+			}
+			fixes = append(fixes, rule.RuleFixReplaceRange(
+				core.NewTextRange(openBracket.Start, matcherAccessor.End()),
+				replacement,
+			))
+		}
+	default:
+		return nil
+	}
+
+	return fixes
 }
 
 var PreferToHaveLengthRule = shared.NewRule(shared.Config{
@@ -72,17 +117,20 @@ var PreferToHaveLengthRule = shared.NewRule(shared.Config{
 		analysis := jestUtils.GetJestCallAnalysis(ctx)
 		return shared.Runtime{Parse: func(node *ast.Node) []*shared.ExpectCall {
 			parsed := analysis.ParseExpectCall(node)
-			if parsed == nil || parsed.MatcherEntry == nil ||
-				len(node.Arguments()) != 1 {
+			if parsed == nil || parsed.MatcherEntry == nil {
 				return nil
 			}
-			headCall := parsed.Head.Local.Node.Parent
-			if headCall == nil || headCall.Kind != ast.KindCallExpression || jestUtils.ReceiverBeforeInvocation(node) == nil {
+			matcherCall := testFramework.InvokedAccessorCall(parsed.MatcherEntry)
+			if matcherCall == nil || matcherCall != node || len(matcherCall.Arguments()) != 1 {
+				return nil
+			}
+			headCall := testFramework.DirectMemberCall(&testFramework.MemberEntry{Node: parsed.Head.Local.Node})
+			if headCall == nil {
 				return nil
 			}
 			return []*shared.ExpectCall{{
 				HeadCall:     headCall,
-				MatcherCall:  node,
+				MatcherCall:  matcherCall,
 				MatcherEntry: *parsed.MatcherEntry,
 				Matcher:      parsed.Matcher,
 				CanFix:       true,
