@@ -29,6 +29,12 @@ func TestNoDuplicateTypeConstituentsExtras(t *testing.T) {
 		{Code: "type T = [a: string] | [b: string];"},
 		// Distinct instantiated TypeQuery constituents
 		{Code: "declare function id<T>(x: T): T; type T = typeof id<string> | typeof id<number>;"},
+		// Non-duplicate anonymous/structural type constituents differing in modifiers, optionality, or operator
+		{Code: "type T = { a: string } | { a?: string };"},
+		{Code: "type T = { readonly a: string } | { a: string };"},
+		{Code: "type T = (<T extends string>() => T) | (<T = string>() => T);"},
+		{Code: "type T = { +readonly [K in 'a']: number } | { [K in 'a']+?: number };"},
+		{Code: "type T = (readonly string[]) | (keyof string[]);"},
 	}, []rule_tester.InvalidTestCase{
 		// Duplicate anonymous types containing template literal types
 		{
@@ -234,6 +240,57 @@ func TestNoDuplicateTypeConstituentsExtras(t *testing.T) {
 				{
 					MessageId: "duplicate",
 					Message:   "Union type constituent is duplicated with typeof Base<string>.",
+				},
+			},
+		},
+		// Duplicate anonymous intersection, function type, parenthesized type, and leading-trivia message trimming
+		{
+			Code:   "type U = { a: string; b: number } & { a: string; b: number };",
+			Output: []string{"type U = { a: string; b: number }  ;"},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "duplicate",
+					Message:   "Intersection type constituent is duplicated with { a: string; b: number }.",
+				},
+			},
+		},
+		{
+			Code:   "type F = (() => void) | (() => void);",
+			Output: []string{"type F = (() => void)  ;"},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "duplicate",
+					Message:   "Union type constituent is duplicated with () => void.",
+				},
+			},
+		},
+		{
+			Code:   "type T = ({ a: string }) | { a: string };",
+			Output: []string{"type T = ({ a: string })  ;"},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "duplicate",
+					Message:   "Union type constituent is duplicated with { a: string }.",
+				},
+			},
+		},
+		{
+			Code:   "type T = string | string;",
+			Output: []string{"type T = string  ;"},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "duplicate",
+					Message:   "Union type constituent is duplicated with string.",
+				},
+			},
+		},
+		{
+			Code:   "type U = /* keep */ string | string;",
+			Output: []string{"type U = /* keep */ string  ;"},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "duplicate",
+					Message:   "Union type constituent is duplicated with string.",
 				},
 			},
 		},

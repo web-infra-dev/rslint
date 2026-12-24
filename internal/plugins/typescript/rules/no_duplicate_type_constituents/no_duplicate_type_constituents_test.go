@@ -148,21 +148,6 @@ type T = Record<string, A | B>;
 		{
 			Code: "(a: string | undefined) => {};",
 		},
-		{
-			Code: "type T = { a: string } | { a?: string };",
-		},
-		{
-			Code: "type T = { readonly a: string } | { a: string };",
-		},
-		{
-			Code: "type T = (<T extends string>() => T) | (<T = string>() => T);",
-		},
-		{
-			Code: "type T = { +readonly [K in 'a']: number } | { [K in 'a']+?: number };",
-		},
-		{
-			Code: "type T = (readonly string[]) | (keyof string[]);",
-		},
 	}, []rule_tester.InvalidTestCase{
 		{
 			Code:   "type T = 1 | 1;",
@@ -798,56 +783,6 @@ type T = Record<string, A  >;
 			Errors: []rule_tester.InvalidTestCaseError{
 				{
 					MessageId: "unnecessary",
-				},
-			},
-		},
-		{
-			Code:   "type U = { a: string; b: number } & { a: string; b: number };",
-			Output: []string{"type U = { a: string; b: number }  ;"},
-			Errors: []rule_tester.InvalidTestCaseError{
-				{
-					MessageId: "duplicate",
-					Message:   "Intersection type constituent is duplicated with { a: string; b: number }.",
-				},
-			},
-		},
-		{
-			Code:   "type F = (() => void) | (() => void);",
-			Output: []string{"type F = (() => void)  ;"},
-			Errors: []rule_tester.InvalidTestCaseError{
-				{
-					MessageId: "duplicate",
-					Message:   "Union type constituent is duplicated with () => void.",
-				},
-			},
-		},
-		{
-			Code:   "type T = ({ a: string }) | { a: string };",
-			Output: []string{"type T = ({ a: string })  ;"},
-			Errors: []rule_tester.InvalidTestCaseError{
-				{
-					MessageId: "duplicate",
-					Message:   "Union type constituent is duplicated with { a: string }.",
-				},
-			},
-		},
-		{
-			Code:   "type T = string | string;",
-			Output: []string{"type T = string  ;"},
-			Errors: []rule_tester.InvalidTestCaseError{
-				{
-					MessageId: "duplicate",
-					Message:   "Union type constituent is duplicated with string.",
-				},
-			},
-		},
-		{
-			Code:   "type U = /* keep */ string | string;",
-			Output: []string{"type U = /* keep */ string  ;"},
-			Errors: []rule_tester.InvalidTestCaseError{
-				{
-					MessageId: "duplicate",
-					Message:   "Union type constituent is duplicated with string.",
 				},
 			},
 		},
