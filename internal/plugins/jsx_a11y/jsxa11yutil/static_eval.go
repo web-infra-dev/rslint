@@ -2317,6 +2317,16 @@ func literalPropValue(node *ast.Node) jsValue {
 			return jsNull
 		}
 		return v
+	case ast.KindPostfixUnaryExpression:
+		// LITERAL_TYPES inherits TYPES.UpdateExpression (`x++` / `x--`), matching
+		// prefix `++x` / `--x` above so non-numeric operands evaluate to NaN in
+		// step 1 rather than falling through to step 2.
+		post := node.AsPostfixUnaryExpression()
+		v := staticEvalUpdate(post.Operator, post.Operand, 1, false)
+		if v.Kind == jvUndef {
+			return jsNull
+		}
+		return v
 	case ast.KindArrayLiteralExpression:
 		// LITERAL_TYPES.ArrayExpression filters top-level null entries via
 		// `.filter(val => val !== null)`. Store lazily as jvArray with

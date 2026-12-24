@@ -217,6 +217,11 @@ func TestAriaActivedescendantHasTabindexExtras(t *testing.T) {
 		{Code: `<input aria-activedescendant={someID} tabIndex="" />;`, Tsx: true},
 		{Code: `<input aria-activedescendant={someID} tabIndex="abc" />;`, Tsx: true},
 		{Code: `<input aria-activedescendant={someID} tabIndex={0 satisfies number} />;`, Tsx: true},
+		// UpdateExpression (`next++` / `next--` / `++next`) yields NaN in step-1
+		// getLiteralPropValue -> getTabIndex returns undefined -> interactive element skips.
+		{Code: `let next = 0; <input aria-activedescendant="opt" tabIndex={next++} />;`, Tsx: true},
+		{Code: `let next = 0; <input aria-activedescendant="opt" tabIndex={next--} />;`, Tsx: true},
+		{Code: `let next = 0; <input aria-activedescendant="opt" tabIndex={++next} />;`, Tsx: true},
 	}, []rule_tester.InvalidTestCase{
 		// TSNonNullExpression on tabIndex — jsx-ast-utils' TSNonNullExpression
 		// extractor stringifies (`0!` → "0!", `(0)!` → "0!", `(5)!` → "5!").
@@ -261,6 +266,8 @@ func TestAriaActivedescendantHasTabindexExtras(t *testing.T) {
 		{Code: `<input aria-activedescendant={someID} tabIndex={getTabIndex()} />;`, Tsx: true, Errors: []rule_tester.InvalidTestCaseError{expectedError}},
 		{Code: `<button aria-activedescendant={someID} tabIndex={{}} />;`, Tsx: true, Errors: []rule_tester.InvalidTestCaseError{expectedError}},
 		{Code: `<input aria-activedescendant={someID} tabIndex={() => 0} />;`, Tsx: true, Errors: []rule_tester.InvalidTestCaseError{expectedError}},
+		// Non-interactive element with postfix UpdateExpression still reports (undefined >= -1 is false).
+		{Code: `let next = 0; <div aria-activedescendant="opt" tabIndex={next++} />;`, Tsx: true, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "tabIndexRequired", Message: "An element that manages focus with `aria-activedescendant` must have a tabindex", Line: 1, Column: 15}}},
 
 		// ---- a without href is NOT interactive ----
 		// interactiveElementRoleSchemas requires `href` on `a`; absent it,

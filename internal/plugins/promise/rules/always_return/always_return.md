@@ -88,9 +88,9 @@ promise.then((value) => {
 })
 ```
 
-## Differences from ESLint
+## Differences from upstream
 
-None known.
+- Under `ignoreLastCallback`, verifies that the `.then()` call is actually the receiver of `.catch()` / `.finally()` rather than an argument passed to an unrelated `foo.catch(p.then(fn).bar)` call (fixing a missing callee check in `eslint-plugin-promise@7.3.0`).
 
 ## Original Documentation
 

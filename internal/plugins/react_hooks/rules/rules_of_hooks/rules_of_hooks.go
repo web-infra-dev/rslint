@@ -77,14 +77,16 @@ func isUseEffectEventCallee(node *ast.Node) bool {
 }
 
 // isInsideTryCatchOfFunction reports whether `node` is inside a TryStatement
-// or CatchClause within `root` (the enclosing code path root). Mirrors
-// upstream's `isInsideTryCatch(hook)`.
-func isInsideTryCatchOfFunction(node *ast.Node, root *ast.Node) bool {
+// or CatchClause within `fn` (the enclosing function-like container, or nil
+// at top level). Mirrors upstream's `isInsideTryCatch(hook)`, which stops at
+// function boundaries rather than class static blocks or class field
+// initializers.
+func isInsideTryCatchOfFunction(node *ast.Node, fn *ast.Node) bool {
 	if node == nil {
 		return false
 	}
 	cur := node.Parent
-	for cur != nil && cur != root {
+	for cur != nil && cur != fn {
 		switch cur.Kind {
 		case ast.KindTryStatement, ast.KindCatchClause:
 			return true
@@ -624,7 +626,7 @@ func runRulesOfHooks(ctx rule.RuleContext, options []any) rule.RuleListeners {
 			}
 
 			// Try/catch + use(): hard error, distinct from any other.
-			if isUse && isInsideTryCatchOfFunction(node, codePathRoot) {
+			if isUse && isInsideTryCatchOfFunction(node, findEnclosingFunction(node)) {
 				report(callee, fmt.Sprintf(`React Hook "%s" cannot be called in a try/catch block.`, makeHookText(callee, sf)))
 			}
 

@@ -29,9 +29,16 @@ func TestCatchOrReturnExtras(t *testing.T) {
 			// Parens around the base call do not affect promise recognition.
 			{Code: `(frank()).then(go).catch(doIt)`},
 
-			// ---- Dimension 4: optional chain on receiver ----
-			// frank()?.then() is syntactically promise-like; .catch() terminates it.
+			// ---- Dimension 4: optional chains at ExpressionStatement level ----
+			// In ESTree, an optional chain statement expression is a ChainExpression
+			// (not a CallExpression), so upstream catch-or-return ignores it.
 			{Code: `frank()?.then(go).catch(doIt)`},
+			{Code: `frank()?.then(go)`},
+			{Code: `p.then(fn)?.catch(cb)`},
+			{Code: `p.catch(recover)["finally"]?.(cleanup)`, Options: map[string]interface{}{"allowFinally": true}},
+			{Code: `const then = "map"; tasks?.[then](fn);`},
+			{Code: `(frank()?.then(go)).other()`},
+			{Code: `(frank()?.then(go)).catch(doIt)`},
 
 			// ---- Dimension 4: computed element-access ['catch'] and Cypress chains ----
 			// String-literal ["catch"]() is explicitly allowed by upstream catch-or-return,
@@ -105,9 +112,27 @@ func TestCatchOrReturnExtras(t *testing.T) {
 				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "terminationMethod", Message: catchMessage, Line: 1}},
 			},
 
-			// ---- Dimension 4: optional chain — no catch, still reported ----
+			// ---- Dimension 4: non-optional controls and ChainExpression receiver boundaries ----
 			{
-				Code:   `frank()?.then(go)`,
+				Code:    `p.catch(recover)["finally"](cleanup)`,
+				Options: map[string]interface{}{"allowFinally": true},
+				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "terminationMethod", Message: catchMessage, Line: 1}},
+			},
+			{
+				Code:   `const then = "map"; tasks[then](fn);`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "terminationMethod", Message: catchMessage, Line: 1}},
+			},
+			{
+				Code:   `(frank()?.then(go)).then(cb)`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "terminationMethod", Message: catchMessage, Line: 1}},
+			},
+			{
+				Code:    `(p?.catch(recover)).finally(fn)`,
+				Options: map[string]interface{}{"allowFinally": true},
+				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "terminationMethod", Message: catchMessage, Line: 1}},
+			},
+			{
+				Code:   `(cy?.get(".myClass")).then(go)`,
 				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "terminationMethod", Message: catchMessage, Line: 1}},
 			},
 

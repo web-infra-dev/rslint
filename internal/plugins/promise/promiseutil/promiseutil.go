@@ -4,6 +4,25 @@ import "github.com/microsoft/TypeScript/tsc/shim/ast"
 
 const skipTransparent = ast.OEKParentheses
 
+// UnwrapParensPreservingChain peels ParenthesizedExpression wrappers unless
+// doing so would cross a parenthesized optional chain (e.g. `(p?.then(ok))`),
+// which ESTree exposes as a ChainExpression rather than the inner
+// CallExpression or MemberExpression.
+func UnwrapParensPreservingChain(node *ast.Node) *ast.Node {
+	if node == nil {
+		return nil
+	}
+	hadParens := false
+	for node != nil && node.Kind == ast.KindParenthesizedExpression {
+		hadParens = true
+		node = node.AsParenthesizedExpression().Expression
+	}
+	if node != nil && hadParens && ast.IsOptionalChain(node) {
+		return nil
+	}
+	return node
+}
+
 // IsMemberCall reports whether node is a call expression whose callee is a
 // non-computed dotted member with the given name, mirroring the simple
 // MemberExpression checks in eslint-plugin-promise.
@@ -11,7 +30,7 @@ func IsMemberCall(node *ast.Node, memberName string) bool {
 	if node == nil || !ast.IsCallExpression(node) {
 		return false
 	}
-	callee := ast.SkipOuterExpressions(node.AsCallExpression().Expression, skipTransparent)
+	callee := UnwrapParensPreservingChain(node.AsCallExpression().Expression)
 	if callee == nil || !ast.IsPropertyAccessExpression(callee) {
 		return false
 	}
@@ -46,7 +65,7 @@ func IsPromiseLikeCall(node *ast.Node) bool {
 	if node == nil || !ast.IsCallExpression(node) {
 		return false
 	}
-	callee := ast.SkipOuterExpressions(node.AsCallExpression().Expression, skipTransparent)
+	callee := UnwrapParensPreservingChain(node.AsCallExpression().Expression)
 	rawObj, propNode, ok := memberAccessParts(callee)
 	if !ok {
 		return false
@@ -58,7 +77,7 @@ func IsPromiseLikeCall(node *ast.Node) bool {
 	if name == "then" || name == "catch" || name == "finally" {
 		return true
 	}
-	object := ast.SkipOuterExpressions(rawObj, skipTransparent)
+	object := UnwrapParensPreservingChain(rawObj)
 	if IsPromiseLikeCall(object) {
 		return true
 	}
@@ -81,12 +100,12 @@ func IsMemberCallWithObjectName(objectName string, node *ast.Node) bool {
 	if node == nil || !ast.IsCallExpression(node) {
 		return false
 	}
-	callee := ast.SkipOuterExpressions(node.AsCallExpression().Expression, skipTransparent)
+	callee := UnwrapParensPreservingChain(node.AsCallExpression().Expression)
 	rawObj, _, ok := memberAccessParts(callee)
 	if !ok {
 		return false
 	}
-	obj := ast.SkipOuterExpressions(rawObj, skipTransparent)
+	obj := UnwrapParensPreservingChain(rawObj)
 	if obj == nil {
 		return false
 	}

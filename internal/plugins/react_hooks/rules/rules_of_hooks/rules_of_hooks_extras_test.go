@@ -1919,6 +1919,76 @@ var rulesOfHooksExtrasInvalid = []rule_tester.InvalidTestCase{
 				{Message: `React Hook "useState" cannot be called in a class component. React Hooks must be called in a React function component or a custom React Hook function.`},
 			},
 		},
+
+		// ---- try/catch + use() inside class static blocks, static fields, and instance fields ----
+		{
+			Code: `
+				function App() {
+					try {
+						class C {
+							static {
+								use(promise);
+							}
+						}
+					} catch {}
+				}
+			`,
+			Tsx: true,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{Message: `React Hook "use" cannot be called in a try/catch block.`},
+			},
+		},
+		{
+			Code: `
+				function App() {
+					try {
+						class C {
+							static x = use(promise);
+						}
+					} catch {}
+				}
+			`,
+			Tsx: true,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{Message: `React Hook "use" cannot be called in a try/catch block.`},
+				{Message: `React Hook "use" cannot be called in a class component. React Hooks must be called in a React function component or a custom React Hook function.`},
+			},
+		},
+		{
+			Code: `
+				function App() {
+					try {
+						class C {
+							x = use(promise);
+						}
+					} catch {}
+				}
+			`,
+			Tsx: true,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{Message: `React Hook "use" cannot be called in a try/catch block.`},
+				{Message: `React Hook "use" cannot be called in a class component. React Hooks must be called in a React function component or a custom React Hook function.`},
+			},
+		},
+		// Methods and arrow callbacks inside try/catch still stop at the function boundary
+		// (only class-component violation, no try/catch violation).
+		{
+			Code: `
+				function App() {
+					try {
+						class C {
+							m() {
+								use(promise);
+							}
+						}
+					} catch {}
+				}
+			`,
+			Tsx: true,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{Message: `React Hook "use" cannot be called in a class component. React Hooks must be called in a React function component or a custom React Hook function.`},
+			},
+		},
 }
 
 func TestRulesOfHooksRule_Extras(t *testing.T) {

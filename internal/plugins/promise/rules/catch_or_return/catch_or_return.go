@@ -55,7 +55,7 @@ func isAllowedPromiseTermination(expression *ast.Node, opts Options) bool {
 		return false
 	}
 	call := expression.AsCallExpression()
-	callee := ast.SkipOuterExpressions(call.Expression, skipTransparent)
+	callee := promiseutil.UnwrapParensPreservingChain(call.Expression)
 
 	// somePromise.then(a, b) — allowThen / allowThenStrict
 	// somePromise.catch().finally(fn) — allowFinally
@@ -90,7 +90,7 @@ func isAllowedPromiseTermination(expression *ast.Node, opts Options) bool {
 			// somePromise.catch().finally(fn) — allowFinally falls through to terminationMethod
 			// if the recursive check fails, matching upstream's sequential-if semantics.
 			if opts.AllowFinally && name == "finally" {
-				receiver := ast.SkipOuterExpressions(receiverNode, skipTransparent)
+				receiver := promiseutil.UnwrapParensPreservingChain(receiverNode)
 				if receiver != nil && promiseutil.IsPromiseLikeCall(receiver) && isAllowedPromiseTermination(receiver, opts) {
 					return true
 				}
@@ -122,7 +122,10 @@ var CatchOrReturnRule = rule.Rule{
 		return rule.RuleListeners{
 			ast.KindExpressionStatement: func(node *ast.Node) {
 				expr := ast.SkipOuterExpressions(node.AsExpressionStatement().Expression, skipTransparent)
-				if expr == nil || !promiseutil.IsPromiseLikeCall(expr) {
+				// In ESTree, an optional chain at the ExpressionStatement level is a
+				// ChainExpression rather than a CallExpression, so upstream's
+				// isPromise(node.expression) rejects it.
+				if expr == nil || ast.IsOptionalChain(expr) || !promiseutil.IsPromiseLikeCall(expr) {
 					return
 				}
 				if isAllowedPromiseTermination(expr, opts) {
