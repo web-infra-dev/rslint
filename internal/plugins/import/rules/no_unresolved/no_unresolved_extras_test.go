@@ -467,3 +467,33 @@ func TestNoUnresolvedScopedContentMappers(t *testing.T) {
 		},
 	)
 }
+
+func TestNoUnresolvedTypeScriptRootAliasSelfMain(t *testing.T) {
+	const dir = "/no-unresolved-ts-root-alias-self-main"
+	files := map[string]string{
+		tspath.ResolvePath(dir, "tsconfig.json"): `{"compilerOptions":{"baseUrl":".","paths":{"app-root":["."]}}}`,
+		tspath.ResolvePath(dir, "package.json"):  `{"main":"./."}`,
+		tspath.ResolvePath(dir, "index.json"):    `{}`,
+		tspath.ResolvePath(dir, "file.ts"):       `import "app-root";`,
+	}
+	root := embedfs.Root{
+		Dir: dir,
+		FS:  hostfs.NewOverlayVFS(osvfs.FS(), files),
+	}
+	typescript := map[string]any{"import/resolver": "typescript"}
+	rule_tester.RunRuleTester(root, "tsconfig.json", t, &no_unresolved.NoUnresolvedRule,
+		[]rule_tester.ValidTestCase{
+			{FileName: "file.ts", Code: `import "app-root";`, Settings: typescript},
+			// Default resolver chain must also resolve app-root cleanly.
+			{FileName: "file.ts", Code: `import "app-root";`},
+		},
+		[]rule_tester.InvalidTestCase{
+			{
+				FileName: "file.ts",
+				Code:     `import "app-root"; import './missing';`,
+				Settings: typescript,
+				Errors:   unresolvedErrors(`import "app-root"; import './missing';`, "./missing"),
+			},
+		},
+	)
+}

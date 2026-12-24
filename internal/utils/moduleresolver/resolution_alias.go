@@ -19,7 +19,10 @@ type Alias struct {
 	Ignore     bool     `json:"ignore"`
 }
 
-type nodeResolutionRequest struct{ name, fileName string }
+type nodeResolutionRequest struct {
+	name, fileName string
+	mainTarget     bool
+}
 
 type nodeResolver struct {
 	program    *program.Program
@@ -38,6 +41,9 @@ func (resolver *nodeResolver) filesystem() vfs.FS {
 }
 
 func (resolver *nodeResolver) resolve(name string) (result Result) {
+	if fast, ok := resolver.tryResolvePlainRelativeFile(name); ok {
+		return fast
+	}
 	// A target independently overrides query and fragment. Keep both separate
 	// from the filesystem path used by dependency and existence checks.
 	if index := strings.IndexAny(name, "?#"); index > 0 && !resolver.mainTarget && !resolver.options.LiteralPaths {
@@ -64,7 +70,7 @@ func (resolver *nodeResolver) resolve(name string) (result Result) {
 		}
 		return resolver.resolveRequest(name)
 	}
-	key := nodeResolutionRequest{name, resolver.fileName}
+	key := nodeResolutionRequest{name, resolver.fileName, resolver.mainTarget}
 	if resolver.active[key] || len(resolver.active) >= 100 {
 		return Result{Error: "Recursive alias while resolving '" + name + "'", recursive: true}
 	}
