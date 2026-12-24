@@ -15,6 +15,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestValidateDiagnosticRanges(t *testing.T) {
@@ -192,6 +193,20 @@ func TestValidateDiagnosticRanges(t *testing.T) {
 				asSuggestion: true,
 				want:         "overlapping fix ranges [6, 10) and [7, 9)",
 			},
+			{
+				name:         "suggestion with zero fixes (nil)",
+				code:         "const a = 1;",
+				fixes:        nil,
+				asSuggestion: true,
+				want:         "emitted with zero fixes",
+			},
+			{
+				name:         "suggestion with zero fixes (empty slice)",
+				code:         "const a = 1;",
+				fixes:        []rule.RuleFix{},
+				asSuggestion: true,
+				want:         "emitted with zero fixes",
+			},
 		}
 
 		for _, tc := range cases {
@@ -252,63 +267,78 @@ func TestValidateReparseOutput(t *testing.T) {
 			t.Run(tc.fileName, func(t *testing.T) {
 				t.Parallel()
 				sf := parse(tc.fileName, tc.input, tc.scriptKind)
-				if msg := validateReparseOutput("test output", tc.output, sf); msg != "" {
+				if msg := validateReparseOutput("test output", tc.output, sf, &core.CompilerOptions{}); msg != "" {
 					t.Fatalf("unexpected re-parse failure:\n%s", msg)
 				}
 			})
 		}
 	})
 
-	t.Run("rejects invalid syntax in TS, JS, JSX, and TSX outputs", func(t *testing.T) {
+	t.Run("rejects invalid syntax in TS, JS, JSX, TSX, and unchecked JS outputs", func(t *testing.T) {
 		t.Parallel()
 
 		cases := []struct {
-			name       string
-			fileName   string
-			scriptKind core.ScriptKind
-			input      string
-			output     string
-			want       string
+			name         string
+			fileName     string
+			scriptKind   core.ScriptKind
+			compilerOpts *core.CompilerOptions
+			input        string
+			output       string
+			want         string
 		}{
 			{
-				name:       "duplicate type modifier in TS",
-				fileName:   "a.ts",
-				scriptKind: core.ScriptKindTS,
-				input:      "import type {Bar} from 'Foo';",
-				output:     "import   type Foo, {type type Bar} from 'Foo';",
-				want:       "TypeScript(TS1005)",
+				name:         "duplicate type modifier in TS",
+				fileName:     "a.ts",
+				scriptKind:   core.ScriptKindTS,
+				compilerOpts: &core.CompilerOptions{},
+				input:        "import type {Bar} from 'Foo';",
+				output:       "import   type Foo, {type type Bar} from 'Foo';",
+				want:         "TypeScript(TS1005)",
 			},
 			{
-				name:       "CJS colon alias in ESM import",
-				fileName:   "a.ts",
-				scriptKind: core.ScriptKindTS,
-				input:      "const {describe: context} = require('@jest/globals');",
-				output:     "import { describe: context } from '@jest/globals';",
-				want:       "TypeScript(TS1005)",
+				name:         "CJS colon alias in ESM import",
+				fileName:     "a.ts",
+				scriptKind:   core.ScriptKindTS,
+				compilerOpts: &core.CompilerOptions{},
+				input:        "const {describe: context} = require('@jest/globals');",
+				output:       "import { describe: context } from '@jest/globals';",
+				want:         "TypeScript(TS1005)",
 			},
 			{
-				name:       "unparenthesized new import.meta in JS",
-				fileName:   "a.js",
-				scriptKind: core.ScriptKindJS,
-				input:      "new __filename.constructor('text');",
-				output:     "new import.meta.filename.constructor('text');",
-				want:       "TypeScript(TS1109)",
+				name:         "unparenthesized new import.meta in JS",
+				fileName:     "a.js",
+				scriptKind:   core.ScriptKindJS,
+				compilerOpts: &core.CompilerOptions{AllowJs: core.TSTrue},
+				input:        "new __filename.constructor('text');",
+				output:       "new import.meta.filename.constructor('text');",
+				want:         "TypeScript(TS1109)",
 			},
 			{
-				name:       "TS type annotation injected into JS file",
-				fileName:   "a.js",
-				scriptKind: core.ScriptKindJS,
-				input:      "const x = 1;",
-				output:     "const x: number = 1;",
-				want:       "TypeScript(TS8010)",
+				name:         "TS type annotation injected into JS file",
+				fileName:     "a.js",
+				scriptKind:   core.ScriptKindJS,
+				compilerOpts: &core.CompilerOptions{AllowJs: core.TSTrue},
+				input:        "const x = 1;",
+				output:       "const x: number = 1;",
+				want:         "TypeScript(TS8010)",
 			},
 			{
-				name:       "broken JSX tag in TSX file",
-				fileName:   "a.tsx",
-				scriptKind: core.ScriptKindTSX,
-				input:      "const el = <div />;",
-				output:     "const el = <div></span>;",
-				want:       "produced invalid syntax",
+				name:         "parameter decorator injected into unchecked JS file",
+				fileName:     "a.js",
+				scriptKind:   core.ScriptKindJS,
+				compilerOpts: &core.CompilerOptions{AllowJs: core.TSTrue, CheckJs: core.TSFalse},
+				input:        "class C { f(x) {} }",
+				output:       "class C { f(@dec x) {} }",
+				want:         "TypeScript(TS1206)",
+			},
+			{
+				name:         "broken JSX tag in TSX file",
+				fileName:     "a.tsx",
+				scriptKind:   core.ScriptKindTSX,
+				compilerOpts: &core.CompilerOptions{},
+				input:        "const el = <div />;",
+				output:       "const el = <div></span>;",
+				want:         "produced invalid syntax",
 			},
 		}
 
@@ -316,7 +346,7 @@ func TestValidateReparseOutput(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				t.Parallel()
 				sf := parse(tc.fileName, tc.input, tc.scriptKind)
-				msg := validateReparseOutput("Output", tc.output, sf)
+				msg := validateReparseOutput("Output", tc.output, sf, tc.compilerOpts)
 				if !strings.Contains(msg, tc.want) {
 					t.Fatalf("validateReparseOutput() = %q, want substring %q", msg, tc.want)
 				}
@@ -324,14 +354,28 @@ func TestValidateReparseOutput(t *testing.T) {
 		}
 	})
 
+	t.Run("respects experimentalDecorators compiler option in unchecked JS", func(t *testing.T) {
+		t.Parallel()
+
+		sf := parse("a.js", "class C { f(x) {} }", core.ScriptKindJS)
+		opts := &core.CompilerOptions{
+			AllowJs:                core.TSTrue,
+			CheckJs:                core.TSFalse,
+			ExperimentalDecorators: core.TSTrue,
+		}
+		if msg := validateReparseOutput("Output", "class C { f(@dec x) {} }", sf, opts); msg != "" {
+			t.Fatalf("expected experimentalDecorators to allow parameter decorator, got:\n%s", msg)
+		}
+	})
+
 	t.Run("skips re-parse when original input already has parse diagnostics", func(t *testing.T) {
 		t.Parallel()
 
 		brokenInput := parse("broken.ts", "const x = ;", core.ScriptKindTS)
-		if len(collectSourceFileSyntaxDiagnostics(brokenInput)) == 0 {
+		if len(collectSourceFileSyntaxDiagnostics(brokenInput, &core.CompilerOptions{})) == 0 {
 			t.Fatal("expected brokenInput to have parse diagnostics")
 		}
-		if msg := validateReparseOutput("Output", "const y = ;", brokenInput); msg != "" {
+		if msg := validateReparseOutput("Output", "const y = ;", brokenInput, &core.CompilerOptions{}); msg != "" {
 			t.Fatalf("expected syntax-recovery input to skip re-parse, got:\n%s", msg)
 		}
 	})
@@ -347,7 +391,7 @@ func TestValidateReparseOutput(t *testing.T) {
 		largeOutput := strings.Join(lines, "\n")
 
 		sf := parse("large.ts", "const x = 1;", core.ScriptKindTS)
-		msg := validateReparseOutput("Autofix pass 1 output", largeOutput, sf)
+		msg := validateReparseOutput("Autofix pass 1 output", largeOutput, sf, &core.CompilerOptions{})
 		if !strings.Contains(msg, "produced invalid syntax:") || !strings.Contains(msg, "...") {
 			t.Fatalf("expected truncated snippet, got:\n%s", msg)
 		}
@@ -413,6 +457,21 @@ func TestValidateEditDemandAndDeterminism(t *testing.T) {
 	if len(violations) < 2 {
 		t.Fatalf("expected autofix and suggestion determinism violations, got %v", violations)
 	}
+
+	// Deep snapshot must isolate run 1 from subsequent in-place slice/map mutations.
+	snapshot := cloneRuleDiagnostics(baseAll)
+	baseAll[0].Message.Data["name"] = "mutated"
+	(*baseAll[0].FixesPtr)[0].Text = "mutated"
+	(*baseAll[0].Suggestions)[0].FixesArr[0].Text = "mutated"
+	if got := snapshot[0].Message.Data["name"]; got != "x" {
+		t.Fatalf("snapshot message data mutated to %q", got)
+	}
+	if got := snapshot[0].Fixes()[0].Text; got != "let" {
+		t.Fatalf("snapshot autofix mutated to %q", got)
+	}
+	if got := (*snapshot[0].Suggestions)[0].Fixes()[0].Text; got != "let" {
+		t.Fatalf("snapshot suggestion fix mutated to %q", got)
+	}
 }
 
 // TestRunRuleTesterEnforcesInvariants verifies end-to-end that RunRuleTester
@@ -426,11 +485,16 @@ func TestRunRuleTesterEnforcesInvariants(t *testing.T) {
 	}{
 		{mode: "utf8-split-fix", want: "splits a multi-byte UTF-8 rune"},
 		{mode: "overlapping-fix", want: "overlapping fix ranges"},
+		{mode: "empty-suggestion-fixes", want: "emitted with zero fixes"},
 		{mode: "invalid-autofix-syntax", want: "Autofix pass 1 output produced invalid syntax"},
 		{mode: "invalid-suggestion-syntax-js", want: "Suggestion 0 (badSuggest) of diagnostic 0 (bad) output produced invalid syntax"},
+		{mode: "invalid-suggestion-syntax-js-param-decorator", want: "TypeScript(TS1206)"},
+		{mode: "invalid-suggestion-syntax-pass2", want: "Pass 2 suggestion 0 (badPass2) of diagnostic 0 (bad2) output produced invalid syntax"},
 		{mode: "edit-demand-mismatch", want: "EditDemand invariance violated"},
 		{mode: "edit-demand-mismatch-valid", want: "EditDemand invariance violated"},
 		{mode: "nondeterministic-fix", want: "Determinism invariant violated"},
+		{mode: "nondeterministic-zero-to-one-fix", want: "Determinism invariant violated"},
+		{mode: "nondeterministic-shared-fix-slice", want: "Determinism invariant violated"},
 	}
 
 	for _, tc := range cases {
@@ -460,6 +524,7 @@ func TestRunRuleTesterInvariantSubprocess(t *testing.T) {
 	var probe rule.Rule
 	var valid []ValidTestCase
 	var invalid []InvalidTestCase
+	root := fixtures.GetRootDir()
 
 	switch mode {
 	case "utf8-split-fix":
@@ -611,9 +676,141 @@ func TestRunRuleTesterInvariantSubprocess(t *testing.T) {
 			Errors: []InvalidTestCaseError{{MessageId: "bad"}},
 		}}
 
+	case "nondeterministic-zero-to-one-fix":
+		probe = rule.Rule{
+			Name: "nondeterministic-zero-to-one-probe",
+			Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
+				return rule.RuleListeners{
+					ast.KindIdentifier: func(node *ast.Node) {
+						if node.Text() != "foo" {
+							return
+						}
+						ctx.ReportNodeWithDeferredFixes(node, rule.RuleMessage{Id: "bad", Description: "bad"}, func() []rule.RuleFix {
+							if calls.Add(1) == 1 {
+								return nil
+							}
+							return []rule.RuleFix{rule.RuleFixReplace(ctx.SourceFile, node, "bar")}
+						})
+					},
+				}
+			},
+		}
+		invalid = []InvalidTestCase{{
+			Code:   `const foo = 1;`,
+			Errors: []InvalidTestCaseError{{MessageId: "bad"}},
+		}}
+
+	case "nondeterministic-shared-fix-slice":
+		sharedFixes := make([]rule.RuleFix, 1)
+		probe = rule.Rule{
+			Name: "nondeterministic-shared-slice-probe",
+			Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
+				return rule.RuleListeners{
+					ast.KindIdentifier: func(node *ast.Node) {
+						if node.Text() != "foo" {
+							return
+						}
+						ctx.ReportNodeWithDeferredFixes(node, rule.RuleMessage{Id: "bad", Description: "bad"}, func() []rule.RuleFix {
+							if calls.Add(1) == 1 {
+								sharedFixes[0] = rule.RuleFixReplace(ctx.SourceFile, node, "bar")
+							} else {
+								sharedFixes[0] = rule.RuleFixReplace(ctx.SourceFile, node, "baz")
+							}
+							return sharedFixes
+						})
+					},
+				}
+			},
+		}
+		invalid = []InvalidTestCase{{
+			Code:   `const foo = 1;`,
+			Output: []string{`const bar = 1;`},
+			Errors: []InvalidTestCaseError{{MessageId: "bad"}},
+		}}
+
+	case "empty-suggestion-fixes":
+		probe = rule.Rule{
+			Name: "empty-suggestion-probe",
+			Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
+				return rule.RuleListeners{
+					ast.KindIdentifier: func(node *ast.Node) {
+						ctx.ReportNodeWithSuggestions(node, rule.RuleMessage{Id: "bad", Description: "bad"},
+							rule.RuleSuggestion{
+								Message: rule.RuleMessage{Id: "empty", Description: "does nothing"},
+							})
+					},
+				}
+			},
+		}
+		invalid = []InvalidTestCase{{
+			Code:   `const a = 1;`,
+			Errors: []InvalidTestCaseError{{MessageId: "bad", Suggestions: []InvalidTestCaseSuggestion{{MessageId: "empty", Output: `const a = 1;`}}}},
+		}}
+
+	case "invalid-suggestion-syntax-js-param-decorator":
+		root = Root{
+			Dir: root.Dir,
+			FS: hostfs.NewOverlayVFS(root.FS, map[string]string{
+				tspath.ResolvePath(root.Dir, "tsconfig.allow-js-no-decorators.json"): `{"extends":"./tsconfig.json","compilerOptions":{"allowJs":true,"checkJs":false,"experimentalDecorators":false}}`,
+			}),
+		}
+		probe = rule.Rule{
+			Name: "bad-js-param-decorator-probe",
+			Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
+				return rule.RuleListeners{
+					ast.KindParameter: func(node *ast.Node) {
+						ctx.ReportNodeWithSuggestions(node, rule.RuleMessage{Id: "bad", Description: "bad"},
+							rule.RuleSuggestion{
+								Message:  rule.RuleMessage{Id: "addDec", Description: "add parameter decorator"},
+								FixesArr: []rule.RuleFix{rule.RuleFixInsertBefore(ctx.SourceFile, node, "@dec ")},
+							})
+					},
+				}
+			},
+		}
+		invalid = []InvalidTestCase{{
+			FileName: "unchecked.js",
+			TSConfig: "tsconfig.allow-js-no-decorators.json",
+			Code:     `class C { f(x) {} }`,
+			Errors: []InvalidTestCaseError{{
+				MessageId: "bad",
+				Suggestions: []InvalidTestCaseSuggestion{{
+					MessageId: "addDec",
+					Output:    `class C { f(@dec x) {} }`,
+				}},
+			}},
+		}}
+
+	case "invalid-suggestion-syntax-pass2":
+		probe = rule.Rule{
+			Name: "bad-pass2-suggestion-probe",
+			Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
+				return rule.RuleListeners{
+					ast.KindIdentifier: func(node *ast.Node) {
+						switch node.Text() {
+						case "foo":
+							ctx.ReportNodeWithFixes(node, rule.RuleMessage{Id: "bad1", Description: "rename foo"},
+								rule.RuleFixReplace(ctx.SourceFile, node, "bar"))
+						case "bar":
+							ctx.ReportNodeWithSuggestions(node, rule.RuleMessage{Id: "bad2", Description: "corrupt bar"},
+								rule.RuleSuggestion{
+									Message:  rule.RuleMessage{Id: "badPass2", Description: "delete bar identifier"},
+									FixesArr: []rule.RuleFix{rule.RuleFixRemove(ctx.SourceFile, node)},
+								})
+						}
+					},
+				}
+			},
+		}
+		invalid = []InvalidTestCase{{
+			Code:   `const foo = 1;`,
+			Output: []string{`const bar = 1;`},
+			Errors: []InvalidTestCaseError{{MessageId: "bad1"}},
+		}}
+
 	default:
 		t.Fatalf("unexpected invariant mode %q", mode)
 	}
 
-	RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &probe, valid, invalid)
+	RunRuleTester(root, "tsconfig.json", t, &probe, valid, invalid)
 }

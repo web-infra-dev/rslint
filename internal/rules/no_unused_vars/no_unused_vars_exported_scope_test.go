@@ -124,7 +124,11 @@ consume(null as A<number>);`,
 enum A { T }
 consume(A);`,
 				LanguageOptions: script,
-				Errors:          []rule_tester.InvalidTestCaseError{unusedT(2, 10)},
+				Errors: []rule_tester.InvalidTestCaseError{
+					extraUnusedErrorWithSuggestion("T", false, 2, 10, 11, `/* exported T */
+enum A {  }
+consume(A);`),
+				},
 			},
 			{
 				Code: `/* exported T */

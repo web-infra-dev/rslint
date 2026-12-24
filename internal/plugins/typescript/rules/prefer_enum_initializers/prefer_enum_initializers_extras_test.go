@@ -466,6 +466,25 @@ enum QComputed {
 				},
 			},
 		},
+		// Control characters in computed template enum names must use JS/TS
+		// escapes (`\u{7}`), never Go-only escapes like `\a` which JS decodes as "a".
+		{
+			Code: "enum ControlChar {\n  [`\\u0007`],\n}\n",
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "defineInitializer",
+					Line:      2,
+					Column:    3,
+					EndLine:   2,
+					EndColumn: 13,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{MessageId: "defineInitializerSuggestion", Output: "enum ControlChar {\n  [`\\u0007`] = 0,\n}\n"},
+						{MessageId: "defineInitializerSuggestion", Output: "enum ControlChar {\n  [`\\u0007`] = 1,\n}\n"},
+						{MessageId: "defineInitializerSuggestion", Output: "enum ControlChar {\n  [`\\u0007`] = \"\\u{7}\",\n}\n"},
+					},
+				},
+			},
+		},
 
 		// ---- Dimension 2: enum inside a namespace — listener should still fire
 		//      and report the uninitialized inner member, untouched by outer
@@ -1479,5 +1498,40 @@ func TestPreferEnumInitializersSuggestionDemand(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestPreferEnumInitializersControlCharDecodedValue(t *testing.T) {
+	t.Parallel()
+
+	const source = "enum ControlChar { [`\\u0007`] }"
+	sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/control-char.ts",
+		PathKey:  "/control-char.ts",
+	}, source, core.ScriptKindTS)
+	enumDecl := sourceFile.Statements.Nodes[0]
+
+	var diagnostics []rule.RuleDiagnostic
+	ctx := rule.RuleContext{SourceFile: sourceFile}.WithDiagnosticConsumer(
+		PreferEnumInitializersRule.Name,
+		rule.SeverityError,
+		rule.DiagnosticConsumer{
+			Demand: rule.EditDemandAll,
+			Report: func(d rule.RuleDiagnostic) { diagnostics = append(diagnostics, d) },
+		},
+	)
+	PreferEnumInitializersRule.Run(ctx, nil)[ast.KindEnumDeclaration](enumDecl)
+	if len(diagnostics) != 1 || diagnostics[0].Suggestions == nil || len(*diagnostics[0].Suggestions) != 3 {
+		t.Fatalf("unexpected diagnostics: %#v", diagnostics)
+	}
+	fix := (*diagnostics[0].Suggestions)[2].Fixes()[0]
+	fixed := source[:fix.Range.Pos()] + fix.Text + source[fix.Range.End():]
+	reparsed := parser.ParseSourceFile(sourceFile.ParseOptions(), fixed, core.ScriptKindTS)
+	if len(reparsed.Diagnostics()) != 0 {
+		t.Fatalf("fixed output %q has parse diagnostics: %v", fixed, reparsed.Diagnostics())
+	}
+	init := reparsed.Statements.Nodes[0].AsEnumDeclaration().Members.Nodes[0].AsEnumMember().Initializer
+	if init == nil || init.Kind != ast.KindStringLiteral || init.AsStringLiteral().Text != "\u0007" {
+		t.Fatalf("decoded initializer = %#v (text=%q), want U+0007", init, init.AsStringLiteral().Text)
 	}
 }

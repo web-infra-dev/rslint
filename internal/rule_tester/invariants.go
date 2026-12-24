@@ -11,6 +11,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/compiler"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/web-infra-dev/rslint/internal/linter"
@@ -76,10 +78,8 @@ func validateDiagnosticRanges(code string, diagnostics []rule.RuleDiagnostic) []
 
 		if d.Suggestions != nil {
 			for sIdx, suggestion := range *d.Suggestions {
-				if fixes := suggestion.Fixes(); len(fixes) > 0 {
-					sLabel := fmt.Sprintf("%s suggestion %d (%s)", label, sIdx, suggestion.Message.Id)
-					violations = append(violations, validateFixRanges(sLabel, text, fixes)...)
-				}
+				sLabel := fmt.Sprintf("%s suggestion %d (%s)", label, sIdx, suggestion.Message.Id)
+				violations = append(violations, validateFixRanges(sLabel, text, suggestion.Fixes())...)
 			}
 		}
 	}
@@ -88,6 +88,9 @@ func validateDiagnosticRanges(code string, diagnostics []rule.RuleDiagnostic) []
 }
 
 func validateFixRanges(label string, text string, fixes []rule.RuleFix) []string {
+	if len(fixes) == 0 {
+		return []string{label + ": emitted with zero fixes"}
+	}
 	var violations []string
 	for j, fix := range fixes {
 		pos, end := fix.Range.Pos(), fix.Range.End()
@@ -138,22 +141,26 @@ func validateFixRanges(label string, text string, fixes []rule.RuleFix) []string
 	return violations
 }
 
-func collectSourceFileSyntaxDiagnostics(sourceFile *ast.SourceFile) []*ast.Diagnostic {
+func collectSourceFileSyntaxDiagnostics(sourceFile *ast.SourceFile, compilerOpts *core.CompilerOptions) []*ast.Diagnostic {
 	if sourceFile == nil {
 		return nil
 	}
-	return slices.Concat(sourceFile.Diagnostics(), sourceFile.JSDiagnostics())
+	diags := slices.Concat(sourceFile.Diagnostics(), sourceFile.JSDiagnostics())
+	if compilerOpts != nil && ast.IsSourceFileJS(sourceFile) && !ast.IsCheckJSEnabledForFile(sourceFile, compilerOpts) {
+		diags = append(diags, compiler.GetAdditionalJSSyntacticDiagnostics(sourceFile, compilerOpts)...)
+	}
+	return compiler.SortAndDeduplicateDiagnostics(diags)
 }
 
 // validateReparseOutput re-parses an autofix or suggestion output with tsgo
-// using the original test case's ParseOptions and ScriptKind. When the input
-// file itself had zero tsgo syntactic diagnostics, the output must also parse
-// cleanly with zero syntactic diagnostics.
-func validateReparseOutput(label string, output string, originalSourceFile *ast.SourceFile) string {
+// using the original test case's ParseOptions, ScriptKind, and CompilerOptions.
+// When the input file itself had zero tsgo syntactic diagnostics, the output
+// must also parse cleanly with zero syntactic diagnostics.
+func validateReparseOutput(label string, output string, originalSourceFile *ast.SourceFile, compilerOpts *core.CompilerOptions) string {
 	if originalSourceFile == nil {
 		return ""
 	}
-	if len(collectSourceFileSyntaxDiagnostics(originalSourceFile)) > 0 {
+	if len(collectSourceFileSyntaxDiagnostics(originalSourceFile, compilerOpts)) > 0 {
 		return ""
 	}
 	reparsed := parser.ParseSourceFile(
@@ -161,7 +168,7 @@ func validateReparseOutput(label string, output string, originalSourceFile *ast.
 		strings.TrimPrefix(output, utils.BOM),
 		originalSourceFile.ScriptKind,
 	)
-	syntaxDiags := collectSourceFileSyntaxDiagnostics(reparsed)
+	syntaxDiags := collectSourceFileSyntaxDiagnostics(reparsed, compilerOpts)
 	if len(syntaxDiags) == 0 {
 		return ""
 	}
@@ -307,16 +314,39 @@ func validateDeterminism(first, second []rule.RuleDiagnostic) []string {
 	return violations
 }
 
-func hasAnyEdits(diagnostics []rule.RuleDiagnostic) bool {
-	for _, d := range diagnostics {
-		if len(d.Fixes()) > 0 {
-			return true
-		}
-		if d.Suggestions != nil && len(*d.Suggestions) > 0 {
-			return true
-		}
+func cloneRuleMessage(msg rule.RuleMessage) rule.RuleMessage {
+	if msg.Data != nil {
+		msg.Data = maps.Clone(msg.Data)
 	}
-	return false
+	return msg
+}
+
+// cloneRuleDiagnostics deep-copies diagnostics, Message.Data maps, autofix
+// slices, and suggestion slices so a rule that reuses a shared backing slice
+// or map across repeated runs cannot mutate an earlier run's snapshot.
+func cloneRuleDiagnostics(diagnostics []rule.RuleDiagnostic) []rule.RuleDiagnostic {
+	if len(diagnostics) == 0 {
+		return nil
+	}
+	cloned := make([]rule.RuleDiagnostic, len(diagnostics))
+	for i, d := range diagnostics {
+		d.Message = cloneRuleMessage(d.Message)
+		if d.FixesPtr != nil {
+			fixes := slices.Clone(*d.FixesPtr)
+			d.FixesPtr = &fixes
+		}
+		if d.Suggestions != nil {
+			suggestions := make([]rule.RuleSuggestion, len(*d.Suggestions))
+			for sIdx, s := range *d.Suggestions {
+				s.Message = cloneRuleMessage(s.Message)
+				s.FixesArr = slices.Clone(s.FixesArr)
+				suggestions[sIdx] = s
+			}
+			d.Suggestions = &suggestions
+		}
+		cloned[i] = d
+	}
+	return cloned
 }
 
 func reportInvariantViolations(t *testing.T, violations []string) {

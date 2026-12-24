@@ -38,10 +38,10 @@ func stringInitializerForMember(sourceFile *ast.SourceFile, member *ast.EnumMemb
 				return utils.TrimmedNodeText(sourceFile, expr)
 			}
 			if expr.Kind == ast.KindNoSubstitutionTemplateLiteral {
-				return strconv.Quote(expr.AsNoSubstitutionTemplateLiteral().Text)
+				return utils.QuoteString(expr.AsNoSubstitutionTemplateLiteral().Text, '"')
 			}
 		}
-		return strconv.Quote(rawMemberText)
+		return utils.QuoteString(rawMemberText, '"')
 	default:
 		return "'" + rawMemberText + "'"
 	}

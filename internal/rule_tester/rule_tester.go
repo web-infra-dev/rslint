@@ -10,6 +10,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/compiler"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/linter"
@@ -199,8 +200,9 @@ func RunRuleTester(root Root, tsconfigPath string, t *testing.T, r *rule.Rule, v
 	}
 
 	type preparedLintRun struct {
-		sourceFile *ast.SourceFile
-		lintPlan   *linter.LintPlan
+		sourceFile      *ast.SourceFile
+		compilerOptions *core.CompilerOptions
+		lintPlan        *linter.LintPlan
 	}
 
 	prepareLintRun := func(t *testing.T, code string, rawOptions any, settings map[string]interface{}, languageOptions rule.LanguageOptions, rawGlobals map[string]any, tsconfigPathOverride string, fileName string) preparedLintRun {
@@ -254,8 +256,9 @@ func RunRuleTester(root Root, tsconfigPath string, t *testing.T, r *rule.Rule, v
 		assert.NilError(t, err, "error preparing lint plan. code:\n", code)
 
 		return preparedLintRun{
-			sourceFile: sourceFile,
-			lintPlan:   lintPlan,
+			sourceFile:      sourceFile,
+			compilerOptions: program.Options(),
+			lintPlan:        lintPlan,
 		}
 	}
 
@@ -291,11 +294,14 @@ func RunRuleTester(root Root, tsconfigPath string, t *testing.T, r *rule.Rule, v
 			fileName := resolveTestCaseFileName(testCase.FileName, testCase.Tsx)
 
 			run := prepareLintRun(t, testCase.Code, testCase.Options, testCase.Settings, testCase.LanguageOptions, testCase.Globals, testCase.TSConfig, fileName)
-			diagnostics := executeLintPlan(t, run.lintPlan, testCase.Code, rule.EditDemandAll)
+			diagnostics := cloneRuleDiagnostics(executeLintPlan(t, run.lintPlan, testCase.Code, rule.EditDemandAll))
 			reportInvariantViolations(t, validateDiagnosticRanges(testCase.Code, diagnostics))
 
 			diagnosticsNone := executeLintPlan(t, run.lintPlan, testCase.Code, rule.EditDemandNone)
 			reportInvariantViolations(t, validateEditDemandInvariance(diagnostics, diagnosticsNone))
+
+			diagnosticsRepeat := executeLintPlan(t, run.lintPlan, testCase.Code, rule.EditDemandAll)
+			reportInvariantViolations(t, validateDeterminism(diagnostics, diagnosticsRepeat))
 
 			if len(diagnostics) != 0 {
 				// TODO: pretty errors
@@ -316,7 +322,6 @@ func RunRuleTester(root Root, tsconfigPath string, t *testing.T, r *rule.Rule, v
 				t.SkipNow()
 			}
 
-			var initialSourceFile *ast.SourceFile
 			var initialDiagnostics []rule.RuleDiagnostic
 			outputs := make([]string, 0, 1)
 			code := testCase.Code
@@ -328,15 +333,40 @@ func RunRuleTester(root Root, tsconfigPath string, t *testing.T, r *rule.Rule, v
 				diagnostics := executeLintPlan(t, run.lintPlan, code, rule.EditDemandAll)
 				reportInvariantViolations(t, validateDiagnosticRanges(code, diagnostics))
 				if pass == 0 {
-					initialSourceFile = run.sourceFile
-					initialDiagnostics = diagnostics
+					// Deep-snapshot before repeating on the same LintPlan so a rule
+					// reusing a shared backing slice/map cannot mutate run 1's view.
+					snapshot := cloneRuleDiagnostics(diagnostics)
+					initialDiagnostics = snapshot
 
 					diagnosticsNone := executeLintPlan(t, run.lintPlan, code, rule.EditDemandNone)
-					reportInvariantViolations(t, validateEditDemandInvariance(diagnostics, diagnosticsNone))
+					reportInvariantViolations(t, validateEditDemandInvariance(snapshot, diagnosticsNone))
 
-					if hasAnyEdits(diagnostics) {
-						diagnosticsRepeat := executeLintPlan(t, run.lintPlan, code, rule.EditDemandAll)
-						reportInvariantViolations(t, validateDeterminism(diagnostics, diagnosticsRepeat))
+					diagnosticsRepeat := executeLintPlan(t, run.lintPlan, code, rule.EditDemandAll)
+					reportInvariantViolations(t, validateDeterminism(snapshot, diagnosticsRepeat))
+
+					diagnostics = snapshot
+				}
+
+				// Validate every emitted suggestion on this pass (including pass 2+)
+				// against this pass's source text before stopping or advancing.
+				verifiedSuggestionOutputs := make(map[string]struct{})
+				for dIdx, diagnostic := range diagnostics {
+					if diagnostic.Suggestions == nil {
+						continue
+					}
+					for sIdx, suggestion := range *diagnostic.Suggestions {
+						output, _, _ := linter.ApplyRuleFixes(code, []rule.RuleSuggestion{suggestion})
+						if _, checked := verifiedSuggestionOutputs[output]; checked {
+							continue
+						}
+						label := fmt.Sprintf("Suggestion %d (%s) of diagnostic %d (%s) output", sIdx, suggestion.Message.Id, dIdx, diagnostic.Message.Id)
+						if pass > 0 {
+							label = fmt.Sprintf("Pass %d suggestion %d (%s) of diagnostic %d (%s) output", pass+1, sIdx, suggestion.Message.Id, dIdx, diagnostic.Message.Id)
+						}
+						if msg := validateReparseOutput(label, output, run.sourceFile, run.compilerOptions); msg != "" {
+							t.Error(msg)
+						}
+						verifiedSuggestionOutputs[output] = struct{}{}
 					}
 				}
 
@@ -348,7 +378,7 @@ func RunRuleTester(root Root, tsconfigPath string, t *testing.T, r *rule.Rule, v
 				code = fixedCode
 				outputs = append(outputs, fixedCode)
 
-				if msg := validateReparseOutput(fmt.Sprintf("Autofix pass %d output", pass+1), fixedCode, initialSourceFile); msg != "" {
+				if msg := validateReparseOutput(fmt.Sprintf("Autofix pass %d output", pass+1), fixedCode, run.sourceFile, run.compilerOptions); msg != "" {
 					t.Error(msg)
 					break
 				}
@@ -360,26 +390,6 @@ func RunRuleTester(root Root, tsconfigPath string, t *testing.T, r *rule.Rule, v
 				}
 			} else {
 				t.Errorf("Expected to have %v outputs but had %v: %v", len(testCase.Output), len(outputs), outputs)
-			}
-
-			// Validate suggestion outputs re-parse cleanly for every emitted
-			// diagnostic, even if the expected error count or messageId mismatches.
-			verifiedSuggestionOutputs := make(map[string]struct{})
-			for dIdx, diagnostic := range initialDiagnostics {
-				if diagnostic.Suggestions == nil {
-					continue
-				}
-				for sIdx, suggestion := range *diagnostic.Suggestions {
-					output, _, _ := linter.ApplyRuleFixes(testCase.Code, []rule.RuleSuggestion{suggestion})
-					if _, checked := verifiedSuggestionOutputs[output]; checked {
-						continue
-					}
-					label := fmt.Sprintf("Suggestion %d (%s) of diagnostic %d (%s) output", sIdx, suggestion.Message.Id, dIdx, diagnostic.Message.Id)
-					if msg := validateReparseOutput(label, output, initialSourceFile); msg != "" {
-						t.Error(msg)
-					}
-					verifiedSuggestionOutputs[output] = struct{}{}
-				}
 			}
 
 			if len(initialDiagnostics) != len(testCase.Errors) {

@@ -226,12 +226,134 @@ func TestNoUnusedVarsExtrasScopes(t *testing.T) {
 				},
 			},
 			// Enum members have their own bindings. A is consumed by B's
-			// initializer; B and C remain unused without identifier-only suggestions.
+			// initializer; initialized B and C withhold broken identifier-only suggestions.
 			{
 				Code: enumCode,
 				Errors: []rule_tester.InvalidTestCaseError{
 					extraUnusedError("B", false, 1, 24, 25, ""),
 					extraUnusedError("C", false, 1, 31, 32, ""),
+				},
+			},
+			// Uninitialized enum members and plain multi-parameter type parameters
+			// keep valid comma-aware removeVar suggestions matching ESLint core.
+			{
+				Code: `enum E { Unused } void E;`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					extraUnusedErrorWithSuggestion("Unused", false, 1, 10, 16, `enum E {  } void E;`),
+				},
+			},
+			{
+				Code: `enum E { A = 1, Unused } void E;`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					extraUnusedError("A", false, 1, 10, 11, ""),
+					extraUnusedErrorWithSuggestion("Unused", false, 1, 17, 23, `enum E { A = 1 } void E;`),
+				},
+			},
+			{
+				Code: `function id<T, U>(x: T) { return x; } id(1);`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					extraUnusedErrorWithSuggestion("U", false, 1, 16, 17, `function id<T>(x: T) { return x; } id(1);`),
+				},
+			},
+			{
+				Code: `function id<T, U>(x: U) { return x; } id(1);`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					extraUnusedErrorWithSuggestion("T", false, 1, 13, 14, `function id< U>(x: U) { return x; } id(1);`),
+				},
+			},
+			// Constrained, defaulted, or variance-modified type parameters withhold
+			// name-only removal so constraints/defaults/modifiers are not corrupted.
+			{
+				Code: `function id<T, U extends string>(x: T) { return x; } id(1);`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					extraUnusedError("U", false, 1, 16, 17, ""),
+				},
+			},
+			{
+				Code: `function id<T, U = number>(x: T) { return x; } id(1);`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					extraUnusedError("U", false, 1, 16, 17, ""),
+				},
+			},
+			{
+				Code: `interface Box<T, out U> { v: T } consume(null as Box<number, string>);`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					extraUnusedError("U", false, 1, 22, 23, ""),
+				},
+			},
+			// In TSX, removing one parameter from a 2-parameter generic arrow
+			// function without a trailing comma or remaining constraint/default
+			// would produce an unclosed JSX element (`<T>`), so withhold removeVar.
+			{
+				Code: `const f = <T, U>(x: T) => x; f(1);`,
+				Tsx:  true,
+				Errors: []rule_tester.InvalidTestCaseError{
+					extraUnusedError("U", false, 1, 15, 16, ""),
+				},
+			},
+			{
+				Code: `const f = <T, U>(x: U) => x; f(1);`,
+				Tsx:  true,
+				Errors: []rule_tester.InvalidTestCaseError{
+					extraUnusedError("T", false, 1, 12, 13, ""),
+				},
+			},
+			{
+				Code: `const f = async <T, U>(x: T) => x; f(1);`,
+				Tsx:  true,
+				Errors: []rule_tester.InvalidTestCaseError{
+					extraUnusedError("U", false, 1, 21, 22, ""),
+				},
+			},
+			{
+				Code: `const f = <const T, U>(x: T) => x; f(1);`,
+				Tsx:  true,
+				Errors: []rule_tester.InvalidTestCaseError{
+					extraUnusedError("U", false, 1, 21, 22, ""),
+				},
+			},
+			{
+				Code: `const f = <T, const U>(x: U) => x; f(1);`,
+				Tsx:  true,
+				Errors: []rule_tester.InvalidTestCaseError{
+					extraUnusedError("T", false, 1, 12, 13, ""),
+				},
+			},
+			// In TSX, a trailing comma, remaining constraint/default, or 3+
+			// parameters keeps the remaining arrow type-parameter list unambiguous.
+			{
+				Code: `const f = <T, U,>(x: T) => x; f(1);`,
+				Tsx:  true,
+				Errors: []rule_tester.InvalidTestCaseError{
+					extraUnusedErrorWithSuggestion("U", false, 1, 15, 16, `const f = <T,>(x: T) => x; f(1);`),
+				},
+			},
+			{
+				Code: `const f = <T, U,>(x: U) => x; f(1);`,
+				Tsx:  true,
+				Errors: []rule_tester.InvalidTestCaseError{
+					extraUnusedErrorWithSuggestion("T", false, 1, 12, 13, `const f = < U,>(x: U) => x; f(1);`),
+				},
+			},
+			{
+				Code: `const f = <T extends string, U>(x: T) => x; f("a");`,
+				Tsx:  true,
+				Errors: []rule_tester.InvalidTestCaseError{
+					extraUnusedErrorWithSuggestion("U", false, 1, 30, 31, `const f = <T extends string>(x: T) => x; f("a");`),
+				},
+			},
+			{
+				Code: `const f = <T = string, U>(x: T) => x; f("a");`,
+				Tsx:  true,
+				Errors: []rule_tester.InvalidTestCaseError{
+					extraUnusedErrorWithSuggestion("U", false, 1, 24, 25, `const f = <T = string>(x: T) => x; f("a");`),
+				},
+			},
+			{
+				Code: `const f = <T, U, V>(x: T, y: U) => [x, y]; f(1, 2);`,
+				Tsx:  true,
+				Errors: []rule_tester.InvalidTestCaseError{
+					extraUnusedErrorWithSuggestion("V", false, 1, 18, 19, `const f = <T, U>(x: T, y: U) => [x, y]; f(1, 2);`),
 				},
 			},
 			// References outside a `declare global` block do not consume the
