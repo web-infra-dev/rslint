@@ -10,8 +10,8 @@ import (
 
 func TestNoUnusedVarsExportedInternalBindings(t *testing.T) {
 	script := rule.LanguageOptions{SourceType: "script"}
-	unusedT := func(line, column int, suggestionOutput string) rule_tester.InvalidTestCaseError {
-		return extraUnusedErrorWithSuggestion("T", false, line, column, column+1, suggestionOutput)
+	unusedT := func(line, column int) rule_tester.InvalidTestCaseError {
+		return extraUnusedError("T", false, line, column, column+1, "")
 	}
 
 	rule_tester.RunRuleTester(
@@ -54,99 +54,81 @@ export {};`,
 type A<T> = string;
 consume(null as A<number>);`,
 				LanguageOptions: script,
-				Errors: []rule_tester.InvalidTestCaseError{unusedT(2, 8, `/* exported T */
-type A<> = string;
-consume(null as A<number>);`)},
+				Errors:          []rule_tester.InvalidTestCaseError{unusedT(2, 8)},
 			},
 			{
 				Code: `/* exported T */
 interface A<T> { value: string }
 consume(null as A<number>);`,
 				LanguageOptions: script,
-				Errors: []rule_tester.InvalidTestCaseError{unusedT(2, 13, `/* exported T */
-interface A<> { value: string }
-consume(null as A<number>);`)},
+				Errors:          []rule_tester.InvalidTestCaseError{unusedT(2, 13)},
 			},
 			{
 				Code: `/* exported T */
 class A<T> {}
 consume(A);`,
 				LanguageOptions: script,
-				Errors: []rule_tester.InvalidTestCaseError{unusedT(2, 9, `/* exported T */
-class A<> {}
-consume(A);`)},
+				Errors:          []rule_tester.InvalidTestCaseError{unusedT(2, 9)},
 			},
 			{
 				Code: `/* exported T */
 function f<T>() {}
 f();`,
 				LanguageOptions: script,
-				Errors: []rule_tester.InvalidTestCaseError{unusedT(2, 12, `/* exported T */
-function f<>() {}
-f();`)},
+				Errors:          []rule_tester.InvalidTestCaseError{unusedT(2, 12)},
 			},
 			{
 				Code: `/* exported T */
 type A = <T>() => void;
 consume(null as A);`,
 				LanguageOptions: script,
-				Errors: []rule_tester.InvalidTestCaseError{unusedT(2, 11, `/* exported T */
-type A = <>() => void;
-consume(null as A);`)},
+				Errors:          []rule_tester.InvalidTestCaseError{unusedT(2, 11)},
 			},
 			{
 				Code: `/* exported T */
 interface A { <T>(): void }
 consume(null as A);`,
 				LanguageOptions: script,
-				Errors: []rule_tester.InvalidTestCaseError{unusedT(2, 16, `/* exported T */
-interface A { <>(): void }
-consume(null as A);`)},
+				Errors:          []rule_tester.InvalidTestCaseError{unusedT(2, 16)},
 			},
 			{
 				Code: `/* exported T */
 interface A { new <T>(): object }
 consume(null as A);`,
 				LanguageOptions: script,
-				Errors: []rule_tester.InvalidTestCaseError{unusedT(2, 20, `/* exported T */
-interface A { new <>(): object }
-consume(null as A);`)},
+				Errors:          []rule_tester.InvalidTestCaseError{unusedT(2, 20)},
 			},
 			{
 				Code: `/* exported T */
 interface A { f<T>(): void }
 consume(null as A);`,
 				LanguageOptions: script,
-				Errors: []rule_tester.InvalidTestCaseError{unusedT(2, 17, `/* exported T */
-interface A { f<>(): void }
-consume(null as A);`)},
+				Errors:          []rule_tester.InvalidTestCaseError{unusedT(2, 17)},
 			},
 			{
 				Code: `/* exported T */
 type A<U> = { [T in keyof U]: string };
 consume(null as A<{ x: 1 }>);`,
 				LanguageOptions: script,
-				Errors: []rule_tester.InvalidTestCaseError{unusedT(2, 16, `/* exported T */
-type A<U> = { [ in keyof U]: string };
-consume(null as A<{ x: 1 }>);`)},
+				Errors:          []rule_tester.InvalidTestCaseError{unusedT(2, 16)},
 			},
 			{
 				Code: `/* exported T */
 type A<U> = U extends infer T ? U : never;
 consume(null as A<number>);`,
 				LanguageOptions: script,
-				Errors: []rule_tester.InvalidTestCaseError{unusedT(2, 29, `/* exported T */
-type A<U> = U extends infer  ? U : never;
-consume(null as A<number>);`)},
+				Errors:          []rule_tester.InvalidTestCaseError{unusedT(2, 29)},
 			},
 			{
 				Code: `/* exported T */
 enum A { T }
 consume(A);`,
 				LanguageOptions: script,
-				Errors: []rule_tester.InvalidTestCaseError{unusedT(2, 10, `/* exported T */
+				Errors: []rule_tester.InvalidTestCaseError{
+					extraUnusedErrorWithSuggestion("T", false, 2, 10, 11, `/* exported T */
 enum A {  }
-consume(A);`)},
+consume(A);`),
+				},
 			},
 			{
 				Code: `/* exported T */
@@ -166,17 +148,13 @@ type T = number;
 type A<T> = string;
 consume(null as A<number>);`,
 				LanguageOptions: script,
-				Errors: []rule_tester.InvalidTestCaseError{unusedT(3, 8, `/* exported T */
-type T = number;
-type A<> = string;
-consume(null as A<number>);`)},
+				Errors:          []rule_tester.InvalidTestCaseError{unusedT(3, 8)},
 			},
 			// Flat-config defaults make a .ts file a module even with no module syntax.
 			{
 				Code: `/* exported T */
 type T = string;`,
-				Errors: []rule_tester.InvalidTestCaseError{unusedT(2, 6, `/* exported T */
-type  = string;`)},
+				Errors: []rule_tester.InvalidTestCaseError{unusedT(2, 6)},
 			},
 			// A JavaScript CommonJS file has a wrapper scope, not a global program scope.
 			{
@@ -193,8 +171,7 @@ type  = string;`)},
 consume(null as A<number>);`,
 				LanguageOptions: script,
 				Options:         map[string]interface{}{"vars": "local"},
-				Errors: []rule_tester.InvalidTestCaseError{unusedT(1, 8, `type A<> = string;
-consume(null as A<number>);`)},
+				Errors:          []rule_tester.InvalidTestCaseError{unusedT(1, 8)},
 			},
 		},
 	)

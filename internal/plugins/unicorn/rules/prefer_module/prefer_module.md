@@ -84,6 +84,9 @@ withholds edits that would produce invalid syntax or remove comments.
   converting the file to ESM.
 - Assignments and updates such as `__filename++` offer only the `import.meta`
   replacement. The alternative using `url.fileURLToPath()` cannot be assigned to.
+- In `new` constructor callees (such as `new __filename.constructor("text")`),
+  rslint also parenthesizes `import.meta.filename` and `import.meta.dirname` in
+  JavaScript files so TypeScript/tsgo parses the suggestion cleanly.
 
 ## Original documentation
 

@@ -8,6 +8,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	esregexp "github.com/web-infra-dev/rslint/internal/utils/ecmascript/regexp"
@@ -1559,10 +1560,9 @@ func fixImportBinding(ctx rule.RuleContext, definition *ast.Node, ac *analysisCo
 	return rule.RuleFix{}, false
 }
 
-// fixCommaSeparatedName mirrors ESLint core's generic identifier suggestion
-// for TS list bindings such as type parameters and enum members. It removes an
-// adjacent comma with the name when possible, but deliberately leaves any
-// initializer/constraint that follows the identifier untouched.
+// fixCommaSeparatedName removes an identifier together with an adjacent comma
+// when present in a comma-separated list (used for plain multi-parameter
+// TypeParameter and uninitialized EnumMember suggestions matching ESLint core).
 func fixCommaSeparatedName(ctx rule.RuleContext, nameNode *ast.Node, ac *analysisContext) rule.RuleFix {
 	nameRange := utils.TrimNodeTextRange(ctx.SourceFile, nameNode)
 	if before, ok := tokenBefore(ac.tokens, nameRange.Pos(), 0); ok && before.Text == "," {
@@ -1572,6 +1572,67 @@ func fixCommaSeparatedName(ctx rule.RuleContext, nameNode *ast.Node, ac *analysi
 		return rule.RuleFixRemoveRange(core.NewTextRange(nameRange.Pos(), after.End))
 	}
 	return rule.RuleFixRemoveRange(nameRange)
+}
+
+// canRemoveTypeParameter reports whether definition is a plain TypeParameter
+// inside a declaration's type-parameter list of at least two parameters (not a
+// sole `<T>`, mapped-type `[T in ...]`, `infer T`, or modified/constrained/
+// defaulted parameter whose name-only removal would produce invalid syntax).
+func canRemoveTypeParameter(sourceFile *ast.SourceFile, definition *ast.Node) bool {
+	typeParam := definition.AsTypeParameterDeclaration()
+	if typeParam == nil || definition.Parent == nil {
+		return false
+	}
+	if typeParam.Constraint != nil || typeParam.DefaultType != nil || typeParam.Expression != nil {
+		return false
+	}
+	if mods := typeParam.Modifiers(); mods != nil && len(mods.Nodes) > 0 {
+		return false
+	}
+	parent := definition.Parent
+	if parent.Kind == ast.KindMappedType || parent.Kind == ast.KindInferType || parent.Kind == ast.KindJSDocTemplateTag {
+		return false
+	}
+	switch parent.Kind {
+	case ast.KindClassDeclaration, ast.KindClassExpression, ast.KindInterfaceDeclaration,
+		ast.KindTypeAliasDeclaration, ast.KindJSTypeAliasDeclaration:
+	default:
+		if parent.FunctionLikeData() == nil {
+			return false
+		}
+	}
+	typeParams := parent.TypeParameterList()
+	if typeParams == nil || len(typeParams.Nodes) < 2 {
+		return false
+	}
+	// In TSX, reducing a 2-parameter arrow function `<T, U>(...) => ...` to a
+	// single bare `<T>(...) => ...` is parsed as an unclosed JSX tag (TS17008)
+	// unless a trailing comma or remaining constraint/default disambiguates it.
+	// In .mts/.cts files, TypeScript reserves single-parameter generic arrows
+	// without a trailing comma or explicit constraint (TS7060; a default type
+	// alone does not satisfy TS7060).
+	if sourceFile != nil && parent.Kind == ast.KindArrowFunction &&
+		len(typeParams.Nodes) == 2 && !typeParams.HasTrailingComma() {
+		isTSX := sourceFile.ScriptKind == core.ScriptKindTSX
+		isMtsOrCts := sourceFile.FileName().ExtensionIsOneOf([]string{tspath.ExtensionMts, tspath.ExtensionCts})
+		if isTSX || isMtsOrCts {
+			other := typeParams.Nodes[0]
+			if definition == typeParams.Nodes[0] {
+				other = typeParams.Nodes[1]
+			}
+			otherParam := other.AsTypeParameterDeclaration()
+			if otherParam == nil {
+				return false
+			}
+			if isTSX && otherParam.Constraint == nil && otherParam.DefaultType == nil {
+				return false
+			}
+			if isMtsOrCts && otherParam.Constraint == nil {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func getCoreRemoveSuggestion(ctx rule.RuleContext, nameNode *ast.Node, definition *ast.Node, sym *ast.Symbol, ac *analysisContext) (rule.RuleSuggestion, bool) {
@@ -1595,30 +1656,33 @@ func getCoreRemoveSuggestion(ctx rule.RuleContext, nameNode *ast.Node, definitio
 		fix, ok = fixBindingElement(ctx, definition, ac)
 	case ast.KindParameter:
 		if ast.HasSyntacticModifier(definition, ast.ModifierFlagsParameterPropertyModifier) {
-			// The TS parser exposes only the identifier plus its optional/type
-			// suffix as this core rule's fixable variable range. Preserve that
-			// behavior even though removing it can leave a modifier behind.
-			fixRange, _ := eslintCoreDefinitionNameRange(ctx.SourceFile, nameNode, definition)
-			fix, ok = rule.RuleFixRemoveRange(fixRange), true
-		} else {
-			ac.ensureTokens(ctx.SourceFile)
-			fix, ok = fixFunctionParameter(ctx, definition, ac)
+			return rule.RuleSuggestion{}, false
 		}
+		ac.ensureTokens(ctx.SourceFile)
+		fix, ok = fixFunctionParameter(ctx, definition, ac)
 	case ast.KindFunctionDeclaration:
 		if definition.Body() == nil {
-			// Overload/ambient function definitions use the function identifier
-			// itself as ESLint's removal range, not the whole declaration.
-			fix, ok = removeNodeRange(ctx.SourceFile, nameNode), true
-		} else {
-			fix, ok = fixFunctionOrClassDeclaration(ctx, definition, ac)
+			return rule.RuleSuggestion{}, false
 		}
+		fix, ok = fixFunctionOrClassDeclaration(ctx, definition, ac)
 	case ast.KindClassDeclaration:
 		fix, ok = fixFunctionOrClassDeclaration(ctx, definition, ac)
-	case ast.KindTypeParameter, ast.KindEnumMember:
+	case ast.KindTypeParameter:
+		if !canRemoveTypeParameter(ctx.SourceFile, definition) {
+			return rule.RuleSuggestion{}, false
+		}
 		ac.ensureTokens(ctx.SourceFile)
 		fix, ok = fixCommaSeparatedName(ctx, nameNode, ac), true
-	case ast.KindInterfaceDeclaration, ast.KindTypeAliasDeclaration, ast.KindModuleDeclaration, ast.KindEnumDeclaration:
-		fix, ok = removeNodeRange(ctx.SourceFile, nameNode), true
+	case ast.KindEnumMember:
+		member := definition.AsEnumMember()
+		if member == nil || member.Initializer != nil {
+			return rule.RuleSuggestion{}, false
+		}
+		ac.ensureTokens(ctx.SourceFile)
+		fix, ok = fixCommaSeparatedName(ctx, nameNode, ac), true
+	case ast.KindInterfaceDeclaration, ast.KindTypeAliasDeclaration,
+		ast.KindModuleDeclaration, ast.KindEnumDeclaration:
+		return rule.RuleSuggestion{}, false
 	case ast.KindImportClause, ast.KindImportSpecifier, ast.KindNamespaceImport:
 		ac.ensureTokens(ctx.SourceFile)
 		fix, ok = fixImportBinding(ctx, definition, ac)

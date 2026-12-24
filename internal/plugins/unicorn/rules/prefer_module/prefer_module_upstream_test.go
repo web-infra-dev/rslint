@@ -829,7 +829,7 @@ func TestPreferModuleUpstream(t *testing.T) {
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "error/identifier", Message: "Do not use \"__filename\".", Line: 1, Column: 5, EndLine: 1, EndColumn: 15,
 						Suggestions: []rule_tester.InvalidTestCaseSuggestion{
-							{MessageId: "suggestion/import-meta-filename", Output: "new import.meta.filename.constructor(\"text\");"},
+							{MessageId: "suggestion/import-meta-filename", Output: "new (import.meta.filename).constructor(\"text\");"},
 							{MessageId: "suggestion/import-meta-url-to-filename", Output: "new (url.fileURLToPath(import.meta.url)).constructor(\"text\");"},
 						}},
 				}},
@@ -861,7 +861,7 @@ func TestPreferModuleUpstream(t *testing.T) {
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "error/identifier", Message: "Do not use \"__dirname\".", Line: 1, Column: 5, EndLine: 1, EndColumn: 14,
 						Suggestions: []rule_tester.InvalidTestCaseSuggestion{
-							{MessageId: "suggestion/import-meta-dirname", Output: "new import.meta.dirname.constructor(\"text\");"},
+							{MessageId: "suggestion/import-meta-dirname", Output: "new (import.meta.dirname).constructor(\"text\");"},
 							{MessageId: "suggestion/import-meta-url-to-dirname", Output: "new (path.dirname(url.fileURLToPath(import.meta.url))).constructor(\"text\");"},
 						}},
 				}},

@@ -36,6 +36,15 @@ enum Status {
 enum Empty {}
 ```
 
+## Differences from upstream
+
+- **Quoted and computed string enum member names produce valid string initializers.**
+  For string-literal member names such as `'Up'` or `"a'b"` (and computed
+  string-literal names such as `['Up']`), rslint reuses the string literal
+  (`'Up' = 'Up'`, `"a'b" = "a'b"`, `['Up'] = 'Up'`) instead of blindly wrapping
+  the raw member text in single quotes, which upstream turns into invalid
+  TypeScript (`'Up' = ''Up''`, `TS1357`).
+
 ## Original Documentation
 
 - [typescript-eslint: prefer-enum-initializers](https://typescript-eslint.io/rules/prefer-enum-initializers)

@@ -265,12 +265,9 @@ const enum Bits {
 			},
 		},
 
-		// ---- Dimension 4: quoted-string member name — upstream uses
-		//      sourceCode.getText(member) which returns the raw source text
-		//      INCLUDING the surrounding quotes. The replacement therefore
-		//      reproduces the quotes verbatim. This locks in the
-		//      character-fidelity contract; the alternative "strip quotes for
-		//      the suggestion" would diverge from upstream.
+		// ---- Dimension 4: quoted-string and computed enum member names —
+		//      reusing the string literal avoids double-quoting into invalid
+		//      TypeScript such as `'Up' = ''Up''` (TS1357) or `"a'b" = '"a'b"'`.
 		{
 			Code: `
 enum Q {
@@ -297,9 +294,193 @@ enum Q {
 `},
 						{MessageId: "defineInitializerSuggestion", Output: `
 enum Q {
-  'Up' = '` + `'Up'` + `',
+  'Up' = 'Up',
 }
 `},
+					},
+				},
+			},
+		},
+		{
+			Code: `
+enum QDouble {
+  "Down",
+  "a'b",
+}
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "defineInitializer",
+					Line:      3,
+					Column:    3,
+					EndLine:   3,
+					EndColumn: 9,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{MessageId: "defineInitializerSuggestion", Output: `
+enum QDouble {
+  "Down" = 0,
+  "a'b",
+}
+`},
+						{MessageId: "defineInitializerSuggestion", Output: `
+enum QDouble {
+  "Down" = 1,
+  "a'b",
+}
+`},
+						{MessageId: "defineInitializerSuggestion", Output: `
+enum QDouble {
+  "Down" = "Down",
+  "a'b",
+}
+`},
+					},
+				},
+				{
+					MessageId: "defineInitializer",
+					Line:      4,
+					Column:    3,
+					EndLine:   4,
+					EndColumn: 8,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{MessageId: "defineInitializerSuggestion", Output: `
+enum QDouble {
+  "Down",
+  "a'b" = 1,
+}
+`},
+						{MessageId: "defineInitializerSuggestion", Output: `
+enum QDouble {
+  "Down",
+  "a'b" = 2,
+}
+`},
+						{MessageId: "defineInitializerSuggestion", Output: `
+enum QDouble {
+  "Down",
+  "a'b" = "a'b",
+}
+`},
+					},
+				},
+			},
+		},
+		{
+			Code: `
+enum QComputed {
+  ['Up'],
+  ["a'b"],
+  [` + "`Tmpl`" + `],
+}
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "defineInitializer",
+					Line:      3,
+					Column:    3,
+					EndLine:   3,
+					EndColumn: 9,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{MessageId: "defineInitializerSuggestion", Output: `
+enum QComputed {
+  ['Up'] = 0,
+  ["a'b"],
+  [` + "`Tmpl`" + `],
+}
+`},
+						{MessageId: "defineInitializerSuggestion", Output: `
+enum QComputed {
+  ['Up'] = 1,
+  ["a'b"],
+  [` + "`Tmpl`" + `],
+}
+`},
+						{MessageId: "defineInitializerSuggestion", Output: `
+enum QComputed {
+  ['Up'] = 'Up',
+  ["a'b"],
+  [` + "`Tmpl`" + `],
+}
+`},
+					},
+				},
+				{
+					MessageId: "defineInitializer",
+					Line:      4,
+					Column:    3,
+					EndLine:   4,
+					EndColumn: 10,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{MessageId: "defineInitializerSuggestion", Output: `
+enum QComputed {
+  ['Up'],
+  ["a'b"] = 1,
+  [` + "`Tmpl`" + `],
+}
+`},
+						{MessageId: "defineInitializerSuggestion", Output: `
+enum QComputed {
+  ['Up'],
+  ["a'b"] = 2,
+  [` + "`Tmpl`" + `],
+}
+`},
+						{MessageId: "defineInitializerSuggestion", Output: `
+enum QComputed {
+  ['Up'],
+  ["a'b"] = "a'b",
+  [` + "`Tmpl`" + `],
+}
+`},
+					},
+				},
+				{
+					MessageId: "defineInitializer",
+					Line:      5,
+					Column:    3,
+					EndLine:   5,
+					EndColumn: 11,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{MessageId: "defineInitializerSuggestion", Output: `
+enum QComputed {
+  ['Up'],
+  ["a'b"],
+  [` + "`Tmpl`" + `] = 2,
+}
+`},
+						{MessageId: "defineInitializerSuggestion", Output: `
+enum QComputed {
+  ['Up'],
+  ["a'b"],
+  [` + "`Tmpl`" + `] = 3,
+}
+`},
+						{MessageId: "defineInitializerSuggestion", Output: `
+enum QComputed {
+  ['Up'],
+  ["a'b"],
+  [` + "`Tmpl`" + `] = "Tmpl",
+}
+`},
+					},
+				},
+			},
+		},
+		// Control characters in computed template enum names must use JS/TS
+		// escapes (`\u{7}`), never Go-only escapes like `\a` which JS decodes as "a".
+		{
+			Code: "enum ControlChar {\n  [`\\u0007`],\n}\n",
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "defineInitializer",
+					Line:      2,
+					Column:    3,
+					EndLine:   2,
+					EndColumn: 13,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{MessageId: "defineInitializerSuggestion", Output: "enum ControlChar {\n  [`\\u0007`] = 0,\n}\n"},
+						{MessageId: "defineInitializerSuggestion", Output: "enum ControlChar {\n  [`\\u0007`] = 1,\n}\n"},
+						{MessageId: "defineInitializerSuggestion", Output: "enum ControlChar {\n  [`\\u0007`] = \"\\u{7}\",\n}\n"},
 					},
 				},
 			},
@@ -1317,5 +1498,40 @@ func TestPreferEnumInitializersSuggestionDemand(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestPreferEnumInitializersControlCharDecodedValue(t *testing.T) {
+	t.Parallel()
+
+	const source = "enum ControlChar { [`\\u0007`] }"
+	sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/control-char.ts",
+		PathKey:  "/control-char.ts",
+	}, source, core.ScriptKindTS)
+	enumDecl := sourceFile.Statements.Nodes[0]
+
+	var diagnostics []rule.RuleDiagnostic
+	ctx := rule.RuleContext{SourceFile: sourceFile}.WithDiagnosticConsumer(
+		PreferEnumInitializersRule.Name,
+		rule.SeverityError,
+		rule.DiagnosticConsumer{
+			Demand: rule.EditDemandAll,
+			Report: func(d rule.RuleDiagnostic) { diagnostics = append(diagnostics, d) },
+		},
+	)
+	PreferEnumInitializersRule.Run(ctx, nil)[ast.KindEnumDeclaration](enumDecl)
+	if len(diagnostics) != 1 || diagnostics[0].Suggestions == nil || len(*diagnostics[0].Suggestions) != 3 {
+		t.Fatalf("unexpected diagnostics: %#v", diagnostics)
+	}
+	fix := (*diagnostics[0].Suggestions)[2].Fixes()[0]
+	fixed := source[:fix.Range.Pos()] + fix.Text + source[fix.Range.End():]
+	reparsed := parser.ParseSourceFile(sourceFile.ParseOptions(), fixed, core.ScriptKindTS)
+	if len(reparsed.Diagnostics()) != 0 {
+		t.Fatalf("fixed output %q has parse diagnostics: %v", fixed, reparsed.Diagnostics())
+	}
+	init := reparsed.Statements.Nodes[0].AsEnumDeclaration().Members.Nodes[0].AsEnumMember().Initializer
+	if init == nil || init.Kind != ast.KindStringLiteral || init.AsStringLiteral().Text != "\u0007" {
+		t.Fatalf("decoded initializer = %#v (text=%q), want U+0007", init, init.AsStringLiteral().Text)
 	}
 }

@@ -24,6 +24,29 @@ func buildDefineInitializerSuggestionMessage(name, suggested string) rule.RuleMe
 	}
 }
 
+func stringInitializerForMember(sourceFile *ast.SourceFile, member *ast.EnumMember, rawMemberText string) string {
+	memberName := member.Name()
+	if memberName == nil {
+		return "'" + rawMemberText + "'"
+	}
+	switch memberName.Kind {
+	case ast.KindStringLiteral:
+		return utils.TrimmedNodeText(sourceFile, memberName)
+	case ast.KindComputedPropertyName:
+		if expr := ast.SkipParentheses(memberName.AsComputedPropertyName().Expression); expr != nil {
+			if expr.Kind == ast.KindStringLiteral {
+				return utils.TrimmedNodeText(sourceFile, expr)
+			}
+			if expr.Kind == ast.KindNoSubstitutionTemplateLiteral {
+				return utils.QuoteString(expr.AsNoSubstitutionTemplateLiteral().Text, '"')
+			}
+		}
+		return utils.QuoteString(rawMemberText, '"')
+	default:
+		return "'" + rawMemberText + "'"
+	}
+}
+
 var PreferEnumInitializersRule = rule.CreateRule(rule.Rule{
 	Name:   "prefer-enum-initializers",
 	Schema: rule.EmptyArraySchema,
@@ -48,7 +71,7 @@ var PreferEnumInitializersRule = rule.CreateRule(rule.Rule{
 					ctx.ReportRangeWithDeferredSuggestions(memberRange, buildDefineInitializerMessage(name), func() []rule.RuleSuggestion {
 						indexStr := strconv.Itoa(index)
 						nextStr := strconv.Itoa(index + 1)
-						stringSuggested := "'" + name + "'"
+						stringSuggested := stringInitializerForMember(ctx.SourceFile, member, name)
 						// Keep the three single-fix suggestions in one backing array.
 						fixes := [...]rule.RuleFix{
 							rule.RuleFixReplaceRange(memberRange, name+" = "+indexStr),

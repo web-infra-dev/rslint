@@ -127,6 +127,14 @@ class Test {
 }
 ```
 
+## Differences from upstream
+
+- **JavaScript files omit TypeScript accessibility suggestions.** When linting
+  JavaScript files (`.js`, `.jsx`, `.mjs`, `.cjs`), rslint preserves
+  `missingAccessibility` diagnostics but withholds the `public` / `private` /
+  `protected` insertion suggestions because TypeScript accessibility modifiers
+  are syntax errors (`TS8009`) in JavaScript files.
+
 ## Original Documentation
 
 - [typescript-eslint: explicit-member-accessibility](https://typescript-eslint.io/rules/explicit-member-accessibility)

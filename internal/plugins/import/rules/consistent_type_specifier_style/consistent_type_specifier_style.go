@@ -54,7 +54,10 @@ var ConsistentTypeSpecifierStyleRule = rule.Rule{
 					if clause.IsTypeOnly() {
 						ctx.ReportNodeWithDeferredFixes(node, preferInlineMessage(), func() []rule.RuleFix {
 							// Type import attributes such as resolution-mode require import type.
-							if declaration.Attributes != nil {
+							// Combined default + named type-only imports (`import type Foo, { Bar }`)
+							// cannot be converted inline by inserting `type` before the default name
+							// because TypeScript re-parses `import type Foo, ...` as top-level `import type`.
+							if declaration.Attributes != nil || clause.Name() != nil {
 								return nil
 							}
 							return inlineFixes(ctx.SourceFile, clause, specifiers)
@@ -103,15 +106,14 @@ var ConsistentTypeSpecifierStyleRule = rule.Rule{
 }
 
 func inlineFixes(sourceFile *ast.SourceFile, clause *ast.ImportClause, specifiers []*ast.Node) []rule.RuleFix {
-	fixes := make([]rule.RuleFix, 0, len(specifiers)+2)
+	fixes := make([]rule.RuleFix, 0, len(specifiers)+1)
 	if token, ok := utils.TokenAtOrAfter(sourceFile, clause.Pos()); ok && token.Kind == ast.KindTypeKeyword {
 		fixes = append(fixes, rule.RuleFixRemoveRange(token.Range()))
 	}
-	if clause.Name() != nil {
-		fixes = append(fixes, rule.RuleFixInsertBefore(sourceFile, clause.Name(), "type "))
-	}
 	for _, specifier := range specifiers {
-		fixes = append(fixes, rule.RuleFixInsertBefore(sourceFile, specifier, "type "))
+		if !specifier.AsImportSpecifier().IsTypeOnly {
+			fixes = append(fixes, rule.RuleFixInsertBefore(sourceFile, specifier, "type "))
+		}
 	}
 	return fixes
 }

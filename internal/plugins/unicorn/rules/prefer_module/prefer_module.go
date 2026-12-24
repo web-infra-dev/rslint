@@ -151,7 +151,9 @@ func pathSuggestions(ctx rule.RuleContext, node *ast.Node) []rule.RuleSuggestion
 			id = "suggestion/import-meta-url-to-" + kind
 			description = "Replace `" + node.Text() + "` with `…(import.meta.url)`."
 		}
-		if (index == 1 || !ast.IsInJSFile(node)) && inConstructorCallee(node) {
+		// TypeScript/tsgo rejects unparenthesized `new import.meta...` in both
+		// JS and TS files, and `new call()...` likewise requires parentheses.
+		if inConstructorCallee(node) {
 			replacement = "(" + replacement + ")"
 		}
 		parent := node.Parent

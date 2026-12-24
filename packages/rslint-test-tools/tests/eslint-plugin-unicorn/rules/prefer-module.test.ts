@@ -2157,7 +2157,6 @@ describe('Constructor callees', () => {
     valid: [],
     invalid: [
       {
-        skip: 'Known defect in unicorn/prefer-module: unparenthesized `new import.meta.filename.constructor(...)` suggestion in JS files fails tsgo re-parse (TS1109).',
         code: 'new __filename.constructor("text");',
         languageOptions: {
           globals: {
@@ -2176,7 +2175,7 @@ describe('Constructor callees', () => {
               {
                 messageId: 'suggestion/import-meta-filename',
                 desc: 'Replace `__filename` with `import.meta.filename`.',
-                output: 'new import.meta.filename.constructor("text");',
+                output: 'new (import.meta.filename).constructor("text");',
               },
               {
                 messageId: 'suggestion/import-meta-url-to-filename',
@@ -2284,7 +2283,6 @@ describe('Constructor callees', () => {
         ],
       },
       {
-        skip: 'Known defect in unicorn/prefer-module: unparenthesized `new import.meta.dirname.constructor(...)` suggestion in JS files fails tsgo re-parse (TS1109).',
         code: 'new __dirname.constructor("text");',
         languageOptions: {
           globals: {
@@ -2303,7 +2301,7 @@ describe('Constructor callees', () => {
               {
                 messageId: 'suggestion/import-meta-dirname',
                 desc: 'Replace `__dirname` with `import.meta.dirname`.',
-                output: 'new import.meta.dirname.constructor("text");',
+                output: 'new (import.meta.dirname).constructor("text");',
               },
               {
                 messageId: 'suggestion/import-meta-url-to-dirname',

@@ -390,6 +390,92 @@ func TestPreferImportingJestGlobalsExtras(t *testing.T) {
 					{MessageId: `preferImportingJestGlobal`, Line: 3, Column: 9, EndColumn: 17},
 				},
 			},
+			// ---- Module-mode autofix converts CJS colon aliases to ESM `as` aliases ----
+			{
+				Code: `
+        const {describe: context} = require('@jest/globals');
+        context("suite", () => {
+          test("foo");
+          expect(true).toBeDefined();
+        })
+      `,
+				Output: []string{`
+        import { describe as context, expect, test } from '@jest/globals';
+        context("suite", () => {
+          test("foo");
+          expect(true).toBeDefined();
+        })
+      `},
+				LanguageOptions: rule.LanguageOptions{SourceType: `module`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: `preferImportingJestGlobal`, Line: 4, Column: 11, EndColumn: 15},
+				},
+			},
+			{
+				Code: `
+        const {describe: context} = require('@jest/globals');
+        describe("something", () => {
+          context("suite", () => {
+            test("foo");
+            expect(true).toBeDefined();
+          })
+        })
+      `,
+				Output: []string{`
+        import { describe, describe as context, expect, test } from '@jest/globals';
+        describe("something", () => {
+          context("suite", () => {
+            test("foo");
+            expect(true).toBeDefined();
+          })
+        })
+      `},
+				LanguageOptions: rule.LanguageOptions{SourceType: `module`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: `preferImportingJestGlobal`, Line: 3, Column: 9, EndColumn: 17},
+				},
+			},
+			// ---- CommonJS-mode autofix converts ESM `as` aliases to CJS colon aliases ----
+			{
+				Code: `
+        import { describe as context } from '@jest/globals';
+        context("suite", () => {
+          test("foo");
+          expect(true).toBeDefined();
+        })
+      `,
+				Output: []string{`
+        const { describe: context, expect, test } = require('@jest/globals');
+        context("suite", () => {
+          test("foo");
+          expect(true).toBeDefined();
+        })
+      `},
+				LanguageOptions: rule.LanguageOptions{SourceType: `commonjs`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: `preferImportingJestGlobal`, Line: 4, Column: 11, EndColumn: 15},
+				},
+			},
+			{
+				Code: `
+        import { 'describe' as context } from '@jest/globals';
+        context("suite", () => {
+          test("foo");
+          expect(true).toBeDefined();
+        })
+      `,
+				Output: []string{`
+        const { 'describe': context, expect, test } = require('@jest/globals');
+        context("suite", () => {
+          test("foo");
+          expect(true).toBeDefined();
+        })
+      `},
+				LanguageOptions: rule.LanguageOptions{SourceType: `commonjs`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: `preferImportingJestGlobal`, Line: 4, Column: 11, EndColumn: 15},
+				},
+			},
 		},
 	)
 }
