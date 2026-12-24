@@ -54,8 +54,7 @@ func validateRegexPattern(pattern string, flags RegexFlags, ecmaVersion int) reg
 		return regexPatternValidation{}
 	}
 	if !flags.UV() && !hasRegexNamedCapture(pattern, flags) {
-		_, err := esregexp.Compile(pattern, "")
-		return regexPatternValidation{valid: err == nil}
+		return regexPatternValidation{valid: esregexp.Validate(pattern, "") == nil}
 	}
 	// JavaScript strings are sequences of UTF-16 code units. The compiler keeps
 	// lone surrogates in WTF-8, so join an adjacent pair before identifier-name
@@ -71,8 +70,7 @@ func validateRegexPattern(pattern string, flags RegexFlags, ecmaVersion int) reg
 	}
 	valid := false
 	if !flags.UV() {
-		_, err := esregexp.Compile(normalized, "")
-		valid = err == nil
+		valid = esregexp.Validate(normalized, "") == nil
 	} else {
 		literal, literalOK := regexPatternLiteral(normalized, flags)
 		valid = literalOK && ecmascript.IsValidRegexLiteralForVersion(literal, ecmaVersion)

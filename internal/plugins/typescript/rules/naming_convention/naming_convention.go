@@ -326,13 +326,6 @@ type normalizedSelector struct {
 	hasTypes           bool
 }
 
-type namingOptionsCacheKey struct {
-	// A Go pointer in the map key keeps the slice backing array alive, so the
-	// allocator cannot reuse this identity for another config.
-	first  *any
-	length int
-}
-
 const individualSelectorCount = 19
 
 type parsedNamingOptions struct {
@@ -343,55 +336,24 @@ type parsedNamingOptions struct {
 	allModifiers    modifierKind
 }
 
-const maxCachedNamingOptions = 64
-
-var namingOptionsCache = struct {
-	sync.RWMutex
-	entries map[namingOptionsCacheKey]*parsedNamingOptions
-	keys    [maxCachedNamingOptions]namingOptionsCacheKey
-	next    int
-}{
-	entries: make(map[namingOptionsCacheKey]*parsedNamingOptions),
-}
-
 var (
 	defaultNamingOptionsOnce sync.Once
 	defaultNamingOptions     *parsedNamingOptions
 )
 
-// getParsedNamingOptions parses each immutable config-resolver option slice once.
-// Files with the same matched config shape share that exact slice, so a project
-// normally has only a handful of entries even when the rule runs on thousands
-// of files. The bounded cache also prevents repeated regexp compilation.
-func getParsedNamingOptions(options []any) *parsedNamingOptions {
+// getParsedNamingOptions parses each immutable config-resolver option slice
+// once per prepared OptionCache. Files with the same matched config shape
+// share that exact slice without global lock contention.
+func getParsedNamingOptions(ctx rule.RuleContext, options []any) *parsedNamingOptions {
 	if len(options) == 0 {
 		defaultNamingOptionsOnce.Do(func() {
 			defaultNamingOptions = buildParsedNamingOptions(options)
 		})
 		return defaultNamingOptions
 	}
-
-	key := namingOptionsCacheKey{first: &options[0], length: len(options)}
-	namingOptionsCache.RLock()
-	parsed, ok := namingOptionsCache.entries[key]
-	namingOptionsCache.RUnlock()
-	if ok {
-		return parsed
-	}
-
-	parsed = buildParsedNamingOptions(options)
-	namingOptionsCache.Lock()
-	defer namingOptionsCache.Unlock()
-	if existing, ok := namingOptionsCache.entries[key]; ok {
-		return existing
-	}
-	if len(namingOptionsCache.entries) == maxCachedNamingOptions {
-		delete(namingOptionsCache.entries, namingOptionsCache.keys[namingOptionsCache.next])
-	}
-	namingOptionsCache.entries[key] = parsed
-	namingOptionsCache.keys[namingOptionsCache.next] = key
-	namingOptionsCache.next = (namingOptionsCache.next + 1) % maxCachedNamingOptions
-	return parsed
+	return rule.CachedByOptions(ctx, options, func() *parsedNamingOptions {
+		return buildParsedNamingOptions(options)
+	})
 }
 
 const quotingSelectors = selectorProperty | selectorMethod | selectorAccessor | selectorEnumMember
@@ -2534,7 +2496,7 @@ var namingListenerBindings = [...]struct {
 }
 
 func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
-	parsed := getParsedNamingOptions(options)
+	parsed := getParsedNamingOptions(ctx, options)
 
 	if parsed.activeSelectors == 0 {
 		return nil

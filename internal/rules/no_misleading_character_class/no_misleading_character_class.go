@@ -137,8 +137,9 @@ func handleRegexLiteral(ctx rule.RuleContext, node *ast.Node, opts ruleOptions, 
 			return []rule.RuleFix{rule.RuleFixInsertAfter(node, "u")}
 		}
 	}
+	uFlagValid := uFlagValidityCheck{pattern: pattern}
 	for _, m := range matches {
-		emitMatch(ctx, m, pattern, makeFixes)
+		emitMatch(ctx, m, &uFlagValid, makeFixes)
 	}
 }
 
@@ -206,9 +207,10 @@ func handleRegExpConstructor(ctx rule.RuleContext, callNode *ast.Node, count int
 			return buildAddUFlagFixesForCall(ctx.SourceFile, callNode, args, hasFlags)
 		}
 	}
+	uFlagValid := uFlagValidityCheck{pattern: patternForUFlagCheck}
 	for range count {
 		for _, m := range matches {
-			emitMatch(ctx, m, patternForUFlagCheck, makeFixes)
+			emitMatch(ctx, m, &uFlagValid, makeFixes)
 		}
 	}
 }
@@ -750,7 +752,21 @@ func isIdentityEscapeForm(raw string) bool {
 // Reporting
 // ---------------------------------------------------------------------------
 
-func emitMatch(ctx rule.RuleContext, m foundMatch, pattern string, makeFixes func() []rule.RuleFix) {
+type uFlagValidityCheck struct {
+	pattern string
+	checked bool
+	valid   bool
+}
+
+func (c *uFlagValidityCheck) isValid() bool {
+	if !c.checked {
+		c.valid = patternValidWithUFlag(c.pattern)
+		c.checked = true
+	}
+	return c.valid
+}
+
+func emitMatch(ctx rule.RuleContext, m foundMatch, uFlagValid *uFlagValidityCheck, makeFixes func() []rule.RuleFix) {
 	msg := rule.RuleMessage{Id: m.kind, Description: messageDescriptionFor(m.kind)}
 	r := core.NewTextRange(m.srcStart, m.srcEnd)
 	if m.kind != "surrogatePairWithoutUFlag" || makeFixes == nil {
@@ -758,7 +774,7 @@ func emitMatch(ctx rule.RuleContext, m foundMatch, pattern string, makeFixes fun
 		return
 	}
 	ctx.ReportRangeWithDeferredSuggestions(r, msg, func() []rule.RuleSuggestion {
-		if !patternValidWithUFlag(pattern) {
+		if !uFlagValid.isValid() {
 			return nil
 		}
 		fixes := makeFixes()
@@ -810,10 +826,10 @@ func messageDescriptionFor(kind string) string {
 // This combination catches all the cases in ESLint's test suite that should
 // suppress the suggestion without special-casing.
 func patternValidWithUFlag(pattern string) bool {
-	if _, err := esregexp.Compile(pattern, "u"); err != nil {
+	if hasInvalidIdentityEscapeForUFlag(pattern) {
 		return false
 	}
-	return !hasInvalidIdentityEscapeForUFlag(pattern)
+	return esregexp.Validate(pattern, "u") == nil
 }
 
 // hasInvalidIdentityEscapeForUFlag reports whether the pattern contains an

@@ -137,16 +137,35 @@ func Compile(source string, flags string) (*RegExp, error) {
 	return &RegExp{pattern: pattern}, nil
 }
 
+// Validate reports whether source compiles under the given JavaScript flags,
+// matching Compile's error behavior without consulting or populating the
+// shared pattern cache. Use it for validation-only checks on source patterns
+// so they neither contend on the cache mutex nor evict reused rule patterns.
+func Validate(source string, flags string) error {
+	_, _, _, _, err := compileBackend(source, flags)
+	return err
+}
+
 func compilePattern(key patternKey) (*compiledPattern, error) {
-	source, flags := key.source, key.flags
-	set, err := parseFlags(flags)
+	rewritten, options, captures, re, err := compileBackend(key.source, key.flags)
 	if err != nil {
 		return nil, err
+	}
+	re.MatchTimeout = MatchTimeout
+	pattern := &compiledPattern{key: key, rewritten: rewritten, options: options, captures: captures}
+	pattern.backends.Put(re)
+	return pattern, nil
+}
+
+func compileBackend(source string, flags string) (string, regexp2.RegexOptions, captureLayout, *regexp2.Regexp, error) {
+	set, err := parseFlags(flags)
+	if err != nil {
+		return "", 0, captureLayout{}, nil, err
 	}
 
 	captures, err := parseCaptureLayout(source)
 	if err != nil {
-		return nil, err
+		return "", 0, captureLayout{}, nil, err
 	}
 	rewritten, exact, err := rewrite(source, rewriteOptions{
 		multiline:  set.multiline,
@@ -155,7 +174,7 @@ func compilePattern(key patternKey) (*compiledPattern, error) {
 		unicode:    set.unicode,
 	}, captures)
 	if err != nil {
-		return nil, err
+		return "", 0, captureLayout{}, nil, err
 	}
 	if set.sticky {
 		// A sticky regexp matches only at `lastIndex`, which is 0 for one just
@@ -180,20 +199,17 @@ func compilePattern(key patternKey) (*compiledPattern, error) {
 		// regexp2 quotes back the pattern it was handed, which is the
 		// rewritten one. A message naming `[Oo][Kk]` where its author wrote
 		// `ok` is no help, so the source goes back in as written.
-		return nil, errors.New(strings.ReplaceAll(err.Error(), rewritten, source))
+		return "", 0, captureLayout{}, nil, errors.New(strings.ReplaceAll(err.Error(), rewritten, source))
 	}
-	re.MatchTimeout = MatchTimeout
 	for name, index := range captures.names {
 		if re.GroupNumberFromName(name) != captures.number(index) {
 			// Reject backend-only capture syntax (numeric slot names or
 			// balancing groups) that would invalidate the lexical mapping.
-			return nil, fmt.Errorf("%w: capture name %q", ErrUnsupportedSyntax, name)
+			return "", 0, captureLayout{}, nil, fmt.Errorf("%w: capture name %q", ErrUnsupportedSyntax, name)
 		}
 	}
 
-	pattern := &compiledPattern{key: key, rewritten: rewritten, options: options, captures: captures}
-	pattern.backends.Put(re)
-	return pattern, nil
+	return rewritten, options, captures, re, nil
 }
 
 // MustCompile is Compile for a pattern written in this repository rather than

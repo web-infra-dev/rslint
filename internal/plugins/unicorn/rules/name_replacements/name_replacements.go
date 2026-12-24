@@ -2,20 +2,19 @@ package name_replacements
 
 import (
 	_ "embed"
-	"encoding/json"
 	"fmt"
 	"path"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode"
 	"unicode/utf8"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
-	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
@@ -72,7 +71,22 @@ type nameReplacements struct {
 	mayHaveJSDocParameter  bool
 }
 
-type preparedOptionsCacheKey struct{ encoded string }
+var (
+	defaultOptionsOnce sync.Once
+	defaultOptions     options
+)
+
+func getOptions(ctx rule.RuleContext, rawOptions []any) options {
+	if len(rawOptions) == 0 {
+		defaultOptionsOnce.Do(func() {
+			defaultOptions = parseOptions(nil)
+		})
+		return defaultOptions
+	}
+	return rule.CachedByOptions(ctx, rawOptions, func() options {
+		return parseOptions(rawOptions)
+	})
+}
 
 // NameReplacementsRule enforces descriptive replacements for variable,
 // property, and filename names.
@@ -81,14 +95,7 @@ var NameReplacementsRule = rule.Rule{
 	Name:   "unicorn/name-replacements",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
-		var opts options
-		if encoded, err := json.Marshal(rawOptions); err == nil {
-			opts = program.CachedByProgram(ctx, preparedOptionsCacheKey{encoded: string(encoded)}, func() options {
-				return parseOptions(rawOptions)
-			})
-		} else {
-			opts = parseOptions(rawOptions)
-		}
+		opts := getOptions(ctx, rawOptions)
 		state := &nameReplacements{
 			ctx:                    ctx,
 			opts:                   opts,

@@ -16,7 +16,8 @@ import (
 )
 
 func TestNamingConventionOptionsSliceCacheZeroAlloc(t *testing.T) {
-	opts := []any{
+	ctx := (rule.RuleContext{}).WithFileCache(&rule.FileCache{Options: &rule.OptionCache{}})
+	singleOpts := []any{
 		map[string]any{
 			"selector": "variable",
 			"format":   []any{"camelCase"},
@@ -26,23 +27,63 @@ func TestNamingConventionOptionsSliceCacheZeroAlloc(t *testing.T) {
 			},
 		},
 	}
+	multiOpts := []any{
+		map[string]any{
+			"selector": "default",
+			"format":   []any{"camelCase"},
+		},
+		map[string]any{
+			"selector": "variable",
+			"format":   []any{"camelCase", "UPPER_CASE"},
+		},
+		map[string]any{
+			"selector": "typeLike",
+			"format":   []any{"PascalCase"},
+		},
+	}
 
-	first := getParsedNamingOptions(opts)
-	second := getParsedNamingOptions(opts)
+	first := getParsedNamingOptions(ctx, singleOpts)
+	second := getParsedNamingOptions(ctx, singleOpts)
 	if first == nil || first != second {
 		t.Fatal("same immutable option slice should reuse parsedNamingOptions")
 	}
+	otherCtx := (rule.RuleContext{}).WithFileCache(&rule.FileCache{Options: &rule.OptionCache{}})
+	if getParsedNamingOptions(otherCtx, singleOpts) == first {
+		t.Fatal("different OptionCaches must not share parsedNamingOptions")
+	}
 	if allocs := testing.AllocsPerRun(100, func() {
-		if getParsedNamingOptions(opts) != first {
+		if getParsedNamingOptions(ctx, singleOpts) != first {
 			t.Fatal("expected cached parsedNamingOptions")
 		}
 	}); allocs != 0 {
-		t.Fatalf("expected 0 B / 0 allocs on warm naming-convention option lookup, got %v", allocs)
+		t.Fatalf("expected 0 B / 0 allocs on warm single-option naming-convention lookup, got %v", allocs)
+	}
+
+	multiFirst := getParsedNamingOptions(ctx, multiOpts)
+	if multiFirst == nil || getParsedNamingOptions(ctx, multiOpts) != multiFirst {
+		t.Fatal("variadic option slice should reuse parsedNamingOptions")
+	}
+	if allocs := testing.AllocsPerRun(100, func() {
+		if getParsedNamingOptions(ctx, multiOpts) != multiFirst {
+			t.Fatal("expected cached multi-option parsedNamingOptions")
+		}
+	}); allocs != 0 {
+		t.Fatalf("expected 0 B / 0 allocs on warm multi-option naming-convention lookup, got %v", allocs)
+	}
+
+	defaultFirst := getParsedNamingOptions(ctx, nil)
+	if allocs := testing.AllocsPerRun(100, func() {
+		if getParsedNamingOptions(ctx, nil) != defaultFirst {
+			t.Fatal("expected singleton default parsedNamingOptions")
+		}
+	}); allocs != 0 {
+		t.Fatalf("expected 0 B / 0 allocs on default naming-convention lookup, got %v", allocs)
 	}
 }
 
 func BenchmarkNamingConventionOptionsReuse(b *testing.B) {
-	opts := []any{
+	ctx := (rule.RuleContext{}).WithFileCache(&rule.FileCache{Options: &rule.OptionCache{}})
+	singleOpts := []any{
 		map[string]any{
 			"selector": "variable",
 			"format":   []any{"camelCase"},
@@ -56,13 +97,38 @@ func BenchmarkNamingConventionOptionsReuse(b *testing.B) {
 			},
 		},
 	}
-	_ = getParsedNamingOptions(opts)
+	multiOpts := []any{
+		map[string]any{
+			"selector": "default",
+			"format":   []any{"camelCase"},
+		},
+		map[string]any{
+			"selector": "variable",
+			"format":   []any{"camelCase", "UPPER_CASE"},
+		},
+		map[string]any{
+			"selector": "typeLike",
+			"format":   []any{"PascalCase"},
+		},
+	}
+	_ = getParsedNamingOptions(ctx, singleOpts)
+	_ = getParsedNamingOptions(ctx, multiOpts)
 
 	b.Run("one", func(b *testing.B) {
 		b.ReportAllocs()
 		b.ResetTimer()
 		for b.Loop() {
-			if getParsedNamingOptions(opts) == nil {
+			if getParsedNamingOptions(ctx, singleOpts) == nil {
+				b.Fatal("nil options")
+			}
+		}
+	})
+
+	b.Run("multi", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			if getParsedNamingOptions(ctx, multiOpts) == nil {
 				b.Fatal("nil options")
 			}
 		}
@@ -73,7 +139,7 @@ func BenchmarkNamingConventionOptionsReuse(b *testing.B) {
 		b.ResetTimer()
 		b.RunParallel(func(pb *testing.PB) {
 			for pb.Next() {
-				if getParsedNamingOptions(opts) == nil {
+				if getParsedNamingOptions(ctx, multiOpts) == nil {
 					b.Fatal("nil options")
 				}
 			}

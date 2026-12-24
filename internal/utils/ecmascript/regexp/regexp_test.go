@@ -811,3 +811,119 @@ func BenchmarkRegExpDistinctPatterns(b *testing.B) {
 		}
 	}
 }
+
+func TestValidateMatchesCompileAndDoesNotEvictCache(t *testing.T) {
+	sentinelKey := patternKey{source: `^(?<sentinel>keep_me_cached)$`, flags: "i"}
+	sentinel, err := Compile(sentinelKey.source, sentinelKey.flags)
+	if err != nil {
+		t.Fatalf("Compile sentinel: %v", err)
+	}
+
+	patterns.mu.RLock()
+	beforeEntry, ok := patterns.entries[sentinelKey]
+	beforeLen := len(patterns.entries)
+	beforeNext := patterns.next
+	patterns.mu.RUnlock()
+	if !ok || beforeEntry.pattern != sentinel.pattern {
+		t.Fatal("sentinel pattern was not cached by Compile")
+	}
+
+	// Validate more than patternCacheCapacity distinct valid and invalid
+	// patterns, serially and concurrently; none may enter or evict from cache.
+	for i := range patternCacheCapacity + 32 {
+		if err := Validate(fmt.Sprintf(`^validate_only_%d$`, i), "u"); err != nil {
+			t.Fatalf("Validate valid pattern %d: %v", i, err)
+		}
+		if err := Validate(fmt.Sprintf(`(unclosed_%d`, i), ""); err == nil {
+			t.Fatalf("Validate invalid pattern %d: expected error", i)
+		}
+	}
+	var wg sync.WaitGroup
+	for worker := range 8 {
+		wg.Go(func() {
+			for i := range 64 {
+				if err := Validate(fmt.Sprintf(`^concurrent_validate_%d_%d$`, worker, i), "im"); err != nil {
+					t.Errorf("concurrent Validate failed: %v", err)
+				}
+			}
+		})
+	}
+	wg.Wait()
+
+	patterns.mu.RLock()
+	afterEntry, stillCached := patterns.entries[sentinelKey]
+	afterLen := len(patterns.entries)
+	afterNext := patterns.next
+	_, leakedValid := patterns.entries[patternKey{source: `^validate_only_0$`, flags: "u"}]
+	_, leakedInvalid := patterns.entries[patternKey{source: `(unclosed_0`, flags: ""}]
+	patterns.mu.RUnlock()
+
+	if !stillCached || afterEntry.pattern != beforeEntry.pattern {
+		t.Fatal("Validate evicted or replaced sentinel pattern from shared cache")
+	}
+	if afterLen != beforeLen || afterNext != beforeNext || leakedValid || leakedInvalid {
+		t.Fatalf("Validate mutated shared pattern cache: len %d->%d next %d->%d leaked=(%v,%v)",
+			beforeLen, afterLen, beforeNext, afterNext, leakedValid, leakedInvalid)
+	}
+
+	// Verify exact error parity with Compile across valid and invalid inputs.
+	cases := []patternKey{
+		{source: "", flags: ""},
+		{source: `^foo$`, flags: "imsu"}, // cspell:ignore imsu
+		{source: `(?<name>a)\k<name>`, flags: "u"},
+		{source: `foo|bar`, flags: "y"},
+		{source: `ok`, flags: "gd"},
+		{source: `ok`, flags: "ii"},
+		{source: `ok`, flags: "v"},
+		{source: `ok`, flags: "z"},
+		{source: `(?<0>a)`, flags: ""},
+		{source: `(?<a>a)(?<a>b)`, flags: ""},
+		{source: `(?<a>a)(?<b-a>b)`, flags: ""},
+		{source: `(`, flags: "i"},
+		{source: `ok(`, flags: "i"},
+		{source: `[a-`, flags: "u"},
+		{source: `*`, flags: ""},
+		{source: `\k<missing>`, flags: "u"},
+	}
+	for _, tc := range cases {
+		var isolated patternCache
+		_, compileErr := isolated.compile(tc)
+		validateErr := Validate(tc.source, tc.flags)
+		if (compileErr == nil) != (validateErr == nil) {
+			t.Errorf("Validate(%q, %q) err=%v, Compile err=%v", tc.source, tc.flags, validateErr, compileErr)
+			continue
+		}
+		if compileErr == nil {
+			continue
+		}
+		if validateErr.Error() != compileErr.Error() ||
+			errors.Is(validateErr, ErrUnsupportedFlag) != errors.Is(compileErr, ErrUnsupportedFlag) ||
+			errors.Is(validateErr, ErrUnsupportedSyntax) != errors.Is(compileErr, ErrUnsupportedSyntax) {
+			t.Errorf("Validate(%q, %q) err=%q (flag=%v syntax=%v), Compile err=%q (flag=%v syntax=%v)",
+				tc.source, tc.flags,
+				validateErr.Error(), errors.Is(validateErr, ErrUnsupportedFlag), errors.Is(validateErr, ErrUnsupportedSyntax),
+				compileErr.Error(), errors.Is(compileErr, ErrUnsupportedFlag), errors.Is(compileErr, ErrUnsupportedSyntax))
+		}
+	}
+}
+
+func BenchmarkValidateDistinctPatterns(b *testing.B) {
+	b.Run("serial", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; b.Loop(); i++ {
+			if err := Validate(fmt.Sprintf(`^pattern%d$`, i), "u"); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("parallel", func(b *testing.B) {
+		b.ReportAllocs()
+		b.RunParallel(func(pb *testing.PB) {
+			for i := 0; pb.Next(); i++ {
+				if err := Validate(fmt.Sprintf(`^pattern%d$`, i), "u"); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	})
+}

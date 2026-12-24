@@ -1442,7 +1442,7 @@ func TestNoMisleadingCharacterClassDefersSuggestions(t *testing.T) {
 				kind:     "surrogatePairWithoutUFlag",
 				srcStart: 2,
 				srcEnd:   14,
-			}, `[\uD83D\uDC4D]`, func() []rule.RuleFix {
+			}, &uFlagValidityCheck{pattern: `[\uD83D\uDC4D]`}, func() []rule.RuleFix {
 				builds++
 				return []rule.RuleFix{rule.RuleFixReplaceRange(core.NewTextRange(0, 0), "u")}
 			})

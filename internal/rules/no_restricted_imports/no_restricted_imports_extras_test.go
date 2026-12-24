@@ -120,30 +120,50 @@ func TestNoRestrictedImportsExtras(t *testing.T) {
 	)
 }
 
-func TestEngineCachedByEnvironment(t *testing.T) {
+func TestEngineCachedByOptionsWithoutObservingProgram(t *testing.T) {
 	raw, _, err := rule_tester.NewProgramHelper(fixtures.GetRootDir()).CreateTestProgram(`import x from 'shared/lib/internal';`, "file.ts", "tsconfig.json")
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := program.NewFromCompiler(raw)
-	env := &rule.RuleEnvironment{}
-	ctx := program.BindContext(rule.RuleContext{}, p).WithFileCache(rule.NewFileCacheWithEnvironment("/", env))
+	var reads program.ExternalReadTracker
+	p := program.NewFromCompiler(raw).WithExternalReadTracker(&reads)
+	cache := &rule.OptionCache{}
+	ctx := program.BindContext(rule.RuleContext{}, p).WithFileCache(&rule.FileCache{Options: cache})
 	opts := groupOption("shared/lib/**")
+
+	if empty := NewEngineForContext(ctx, "no-restricted-imports", nil); empty != emptyEngine || empty.IsActive() {
+		t.Fatal("empty options should return shared inactive emptyEngine")
+	}
 
 	first := NewEngineForContext(ctx, "no-restricted-imports", opts)
 	second := NewEngineForContext(ctx, "no-restricted-imports", opts)
 	if first != second {
-		t.Fatal("same environment and options should reuse compiled Engine")
+		t.Fatal("same OptionCache and options should reuse compiled Engine")
 	}
 
 	otherRule := NewEngineForContext(ctx, "@typescript-eslint/no-restricted-imports", opts)
 	if otherRule == first {
-		t.Fatal("different rule names in the same environment must not collide")
+		t.Fatal("different rule names in the same OptionCache must not collide")
 	}
 
-	otherEnvCtx := program.BindContext(rule.RuleContext{}, p).WithFileCache(rule.NewFileCacheWithEnvironment("/", &rule.RuleEnvironment{}))
-	if NewEngineForContext(otherEnvCtx, "no-restricted-imports", opts) == first {
-		t.Fatal("different environments must not share compiled Engine")
+	otherCacheCtx := program.BindContext(rule.RuleContext{}, p).WithFileCache(&rule.FileCache{Options: &rule.OptionCache{}})
+	if NewEngineForContext(otherCacheCtx, "no-restricted-imports", opts) == first {
+		t.Fatal("different OptionCaches must not share compiled Engine")
+	}
+
+	multiOpts := []any{"fs", "path"}
+	multiFirst := NewEngineForContext(ctx, "no-restricted-imports", multiOpts)
+	if allocs := testing.AllocsPerRun(100, func() {
+		if NewEngineForContext(ctx, "no-restricted-imports", multiOpts) != multiFirst {
+			t.Fatal("expected cached multi-option Engine")
+		}
+	}); allocs != 0 {
+		t.Fatalf("warm multi-option Engine lookup allocated %v times, want 0", allocs)
+	}
+
+	if reads.ObservedProgram() || reads.ObservedExternalFS() {
+		t.Fatalf("NewEngineForContext observed Program=%v ExternalFS=%v, want false/false",
+			reads.ObservedProgram(), reads.ObservedExternalFS())
 	}
 }
 
@@ -171,19 +191,26 @@ func BenchmarkNoRestrictedImportsInit10Patterns(b *testing.B) {
 		}
 	})
 
-	b.Run("shared_environment", func(b *testing.B) {
-		raw, _, err := rule_tester.NewProgramHelper(fixtures.GetRootDir()).CreateTestProgram(`import x from 'ok';`, "file.ts", "tsconfig.json")
-		if err != nil {
-			b.Fatal(err)
-		}
-		p := program.NewFromCompiler(raw)
-		env := &rule.RuleEnvironment{}
-		ctx := program.BindContext(rule.RuleContext{}, p).WithFileCache(rule.NewFileCacheWithEnvironment("/", env))
+	b.Run("shared_options", func(b *testing.B) {
+		ctx := (rule.RuleContext{}).WithFileCache(&rule.FileCache{Options: &rule.OptionCache{}})
 		_ = NoRestrictedImportsRule.Run(ctx, opts)
 		b.ReportAllocs()
 		b.ResetTimer()
 		for b.Loop() {
 			_ = NoRestrictedImportsRule.Run(ctx, opts)
+		}
+	})
+
+	b.Run("multi_option_engine_lookup", func(b *testing.B) {
+		multiOpts := []any{"fs", "path", "child_process"}
+		ctx := (rule.RuleContext{}).WithFileCache(&rule.FileCache{Options: &rule.OptionCache{}})
+		first := NewEngineForContext(ctx, "no-restricted-imports", multiOpts)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			if NewEngineForContext(ctx, "no-restricted-imports", multiOpts) != first {
+				b.Fatal("expected cached Engine")
+			}
 		}
 	})
 }
