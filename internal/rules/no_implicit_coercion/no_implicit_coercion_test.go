@@ -1,11 +1,15 @@
 package no_implicit_coercion
 
 import (
+	"fmt"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -1394,5 +1398,100 @@ func TestNoImplicitCoercionEditDemand(t *testing.T) {
 	out, _, fixed := linter.ApplyRuleFixes(source, (*all[2].Suggestions)[:1])
 	if !fixed || !strings.Contains(out, "typeof Number(foo);") {
 		t.Fatalf("typeof+foo suggestion output missing spaced Number(foo): %q", out[:min(len(out), 120)])
+	}
+}
+
+func TestNoImplicitCoercionTightLogicalChainLinear(t *testing.T) {
+	helper := rule_tester.NewProgramHelper(fixtures.GetRootDir())
+
+	var alloc4096, alloc8192 uint64
+	for _, terms := range []int{4096, 8192} {
+		var b strings.Builder
+		b.WriteString("const selected=")
+		starts := make([]int, terms)
+		ends := make([]int, terms)
+		for i := range terms {
+			if i > 0 {
+				b.WriteString("||")
+			}
+			starts[i] = b.Len()
+			fmt.Fprintf(&b, "+v%d", i)
+			ends[i] = b.Len()
+		}
+		b.WriteString(";typeof+foo;")
+		code := b.String()
+
+		rawProgram, sourceFile, err := helper.CreateTestProgram(code, "tight_chain.ts", "tsconfig.json")
+		if err != nil {
+			t.Fatalf("CreateTestProgram(%d): %v", terms, err)
+		}
+		prog := lintprogram.NewFromCompiler(rawProgram)
+
+		var diags []rule.RuleDiagnostic
+		runtime.GC()
+		var memBefore, memAfter runtime.MemStats
+		runtime.ReadMemStats(&memBefore)
+		startTime := time.Now()
+		linter.LintSingleFile(linter.LintSingleFileOptions{
+			Program: prog,
+			File:    sourceFile.FileName().AsString(),
+			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+				return []rule.ConfiguredRule{{
+					Name:     NoImplicitCoercionRule.Name,
+					Severity: rule.SeverityError,
+					Run: func(ctx rule.RuleContext) rule.RuleListeners {
+						return NoImplicitCoercionRule.Run(ctx, nil)
+					},
+				}}
+			},
+			Consumer: rule.DiagnosticConsumer{
+				Demand: rule.EditDemandAll,
+				Report: func(d rule.RuleDiagnostic) { diags = append(diags, d) },
+			},
+		})
+		elapsed := time.Since(startTime)
+		runtime.ReadMemStats(&memAfter)
+		delta := memAfter.TotalAlloc - memBefore.TotalAlloc
+
+		if len(diags) != terms+1 {
+			t.Fatalf("terms=%d: got %d diagnostics, want %d", terms, len(diags), terms+1)
+		}
+		for i := range terms {
+			d := diags[i]
+			wantRange := core.NewTextRange(starts[i], ends[i])
+			if d.Range != wantRange {
+				t.Fatalf("terms=%d diag %d range = %v, want %v", terms, i, d.Range, wantRange)
+			}
+			if d.FixesPtr != nil {
+				t.Fatalf("terms=%d diag %d unexpectedly attached autofix", terms, i)
+			}
+			if d.Suggestions == nil || len(*d.Suggestions) != 1 || len((*d.Suggestions)[0].FixesArr) != 1 {
+				t.Fatalf("terms=%d diag %d unexpected suggestions: %+v", terms, i, d.Suggestions)
+			}
+			fix := (*d.Suggestions)[0].FixesArr[0]
+			wantText := fmt.Sprintf("Number(v%d)", i)
+			if fix.Range != wantRange || fix.Text != wantText {
+				t.Fatalf("terms=%d diag %d suggestion fix = (%v, %q), want (%v, %q)", terms, i, fix.Range, fix.Text, wantRange, wantText)
+			}
+		}
+		// Verify `typeof+foo;` at the end still prepends a leading space.
+		last := diags[terms]
+		if last.Suggestions == nil || len(*last.Suggestions) != 1 || len((*last.Suggestions)[0].FixesArr) != 1 ||
+			(*last.Suggestions)[0].FixesArr[0].Text != " Number(foo)" {
+			t.Fatalf("terms=%d typeof+foo suggestion = %+v, want %q", terms, last.Suggestions, " Number(foo)")
+		}
+
+		t.Logf("terms=%d input=%d B elapsed=%v TotalAlloc=%.2f MiB",
+			terms, len(code), elapsed, float64(delta)/(1<<20))
+		if terms == 4096 {
+			alloc4096 = delta
+		} else {
+			alloc8192 = delta
+		}
+	}
+
+	if alloc4096 > 0 && alloc8192 > alloc4096*3 {
+		t.Fatalf("tight logical chain allocations grew faster than linearly: 4096=%.2f MiB, 8192=%.2f MiB",
+			float64(alloc4096)/(1<<20), float64(alloc8192)/(1<<20))
 	}
 }

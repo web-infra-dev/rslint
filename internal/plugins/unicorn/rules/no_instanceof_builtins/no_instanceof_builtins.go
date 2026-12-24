@@ -188,7 +188,7 @@ func parseStringSet(value any) *utils.Set[string] {
 func replaceWithFunctionCall(sourceFile *ast.SourceFile, binary *ast.BinaryExpression, functionName string) []rule.RuleFix {
 	leftRange := utils.TrimNodeTextRange(sourceFile, binary.Left)
 	insertBefore := functionName + "("
-	if utils.NeedsLeadingSpaceBefore(sourceFile, leftRange.Pos(), insertBefore) {
+	if utils.NeedsLeadingSpaceBeforeNode(sourceFile, binary.Left, insertBefore) {
 		insertBefore = " " + insertBefore
 	}
 
@@ -204,7 +204,7 @@ func replaceWithFunctionCall(sourceFile *ast.SourceFile, binary *ast.BinaryExpre
 func replaceWithTypeOfExpression(sourceFile *ast.SourceFile, binary *ast.BinaryExpression, constructorName string) []rule.RuleFix {
 	leftRange := utils.TrimNodeTextRange(sourceFile, binary.Left)
 	insertBefore := "typeof "
-	if utils.NeedsLeadingSpaceBefore(sourceFile, leftRange.Pos(), insertBefore) {
+	if utils.NeedsLeadingSpaceBeforeNode(sourceFile, binary.Left, insertBefore) {
 		insertBefore = " " + insertBefore
 	}
 

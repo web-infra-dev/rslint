@@ -112,7 +112,7 @@ func (st *tokenSearchState) lastTokenInGap(
 	var bestKind ast.Kind
 	var bestStart, bestEnd int
 	found := false
-	for pos := gapStart; pos < gapEnd; {
+	for pos := gapStart; pos < gapEnd && pos < searchPos; {
 		kind := s.Token()
 		tokenStart := s.TokenStart()
 		tokenEnd := s.TokenEnd()
@@ -961,18 +961,31 @@ func NeedsLeadingSpaceBefore(sourceFile *ast.SourceFile, pos int, replacement st
 	return ok && before.End == pos && !CanTokenTextsBeAdjacent(before.Text, replacement)
 }
 
+// NeedsLeadingSpaceBeforeNode reports whether inserting or replacing node with
+// replacement would merge with the immediately preceding non-trivia token. It
+// matches NeedsLeadingSpaceBefore(sourceFile, TrimNodeTextRange(sourceFile, node).Pos(), replacement)
+// while climbing from node.Parent via TokenBeforeNode instead of descending
+// from the SourceFile root.
+func NeedsLeadingSpaceBeforeNode(sourceFile *ast.SourceFile, node *ast.Node, replacement string) bool {
+	if sourceFile == nil || node == nil {
+		return false
+	}
+	pos := TrimNodeTextRange(sourceFile, node).Pos()
+	if canSkipLeadingSpaceCheck(sourceFile.Text(), pos, replacement) {
+		return false
+	}
+	before, ok := TokenBeforeNode(sourceFile, node)
+	return ok && before.End == pos && !CanTokenTextsBeAdjacent(before.Text, replacement)
+}
+
 // SafeReplacementText adds a single leading or trailing space when replacing
 // node with replacement would otherwise merge with an adjacent token.
 func SafeReplacementText(sourceFile *ast.SourceFile, node *ast.Node, replacement string) string {
 	nodeRange := TrimNodeTextRange(sourceFile, node)
 	output := replacement
 
-	if sourceFile != nil && !canSkipLeadingSpaceCheck(sourceFile.Text(), nodeRange.Pos(), output) {
-		if before, ok := TokenBeforeNode(sourceFile, node); ok &&
-			before.End == nodeRange.Pos() &&
-			!CanTokenTextsBeAdjacent(before.Text, output) {
-			output = " " + output
-		}
+	if NeedsLeadingSpaceBeforeNode(sourceFile, node, output) {
+		output = " " + output
 	}
 
 	if output != "" {

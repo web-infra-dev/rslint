@@ -71,8 +71,7 @@ var NoImplicitCoercionRule = rule.Rule{
 				replacement := recommendation
 				// Guard `typeof+foo` → `typeof Number(foo)`: without a space, the fix
 				// would lex as a single `typeofNumber` identifier.
-				start := utils.TrimNodeTextRange(ctx.SourceFile, node).Pos()
-				if utils.NeedsLeadingSpaceBefore(ctx.SourceFile, start, recommendation) {
+				if utils.NeedsLeadingSpaceBeforeNode(ctx.SourceFile, node, recommendation) {
 					replacement = " " + recommendation
 				}
 				return rule.RuleFixReplace(ctx.SourceFile, node, replacement)

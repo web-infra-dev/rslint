@@ -174,6 +174,61 @@ func TestNeedsLeadingSpaceBefore(t *testing.T) {
 	}
 }
 
+func TestNeedsLeadingSpaceBeforeNode(t *testing.T) {
+	if NeedsLeadingSpaceBeforeNode(nil, nil, "Number(foo)") {
+		t.Fatal("NeedsLeadingSpaceBeforeNode(nil, nil, ...) = true, want false")
+	}
+
+	cases := []struct {
+		name        string
+		code        string
+		kind        core.ScriptKind
+		replacement string
+	}{
+		{name: "typeof-plus", code: "typeof+foo", kind: core.ScriptKindTS, replacement: "Number(foo)"},
+		{name: "return-plus", code: "function f(){return+foo}", kind: core.ScriptKindTS, replacement: "Number(foo)"},
+		{name: "return-comment-plus", code: "function f(){return/*c*/+foo}", kind: core.ScriptKindTS, replacement: "Number(foo)"},
+		{name: "typeof-space-plus", code: "typeof +foo", kind: core.ScriptKindTS, replacement: "Number(foo)"},
+		{name: "tight-logical-chain", code: "const selected=+v0||+v1||+v2;", kind: core.ScriptKindTS, replacement: "Number(v)"},
+		{name: "leading-space-replacement", code: "typeof+foo", kind: core.ScriptKindTS, replacement: " Number(foo)"},
+		{name: "empty-replacement", code: "typeof+foo", kind: core.ScriptKindTS, replacement: ""},
+		{name: "jsdoc-reparsed", code: "/** @type {number} */ const x = +v0;", kind: core.ScriptKindJS, replacement: "Number(v0)"},
+	}
+
+	for _, tc := range cases {
+		for _, bind := range []bool{true, false} {
+			mode := "unbound"
+			if bind {
+				mode = "bound"
+			}
+			t.Run(tc.name+"/"+mode, func(t *testing.T) {
+				sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+					FileName: "/leading-space-node.js",
+					PathKey:  "/leading-space-node.js",
+				}, tc.code, tc.kind)
+				if bind {
+					binder.BindSourceFile(sf)
+				}
+				if NeedsLeadingSpaceBeforeNode(sf, nil, tc.replacement) {
+					t.Fatal("NeedsLeadingSpaceBeforeNode(sf, nil, ...) = true, want false")
+				}
+				var visit func(*ast.Node) bool
+				visit = func(node *ast.Node) bool {
+					got := NeedsLeadingSpaceBeforeNode(sf, node, tc.replacement)
+					want := NeedsLeadingSpaceBefore(sf, TrimNodeTextRange(sf, node).Pos(), tc.replacement)
+					if got != want {
+						t.Fatalf("%s NeedsLeadingSpaceBeforeNode(kind=%v [%d,%d), %q) = %v, want %v",
+							mode, node.Kind, node.Pos(), node.End(), tc.replacement, got, want)
+					}
+					node.ForEachChild(visit)
+					return false
+				}
+				visit(sf.AsNode())
+			})
+		}
+	}
+}
+
 func TestNeedsLeadingSpaceBeforeZeroAllocsAfterWhitespace(t *testing.T) {
 	for _, tt := range []struct {
 		name   string

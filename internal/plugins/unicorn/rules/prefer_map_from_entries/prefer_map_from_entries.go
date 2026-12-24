@@ -237,11 +237,11 @@ func nodeText(sf *ast.SourceFile, node *ast.Node) string {
 	return sf.Text()[scanner.GetTokenPosOfNode(node, sf, false):node.End()]
 }
 
-func (op mapOperation) replacement(sf *ast.SourceFile, fixRange core.TextRange, precededBySemicolon bool) (string, int) {
+func (op mapOperation) replacement(sf *ast.SourceFile, precededBySemicolon bool) (string, int) {
 	switch op.kind {
 	case opObjectHasOwn:
 		text := op.identifier.Text() + ".has(" + unicornutil.QuoteString(op.key, '\'') + ")"
-		if utils.NeedsLeadingSpaceBefore(sf, fixRange.Pos(), text) {
+		if utils.NeedsLeadingSpaceBeforeNode(sf, op.node, text) {
 			return " " + text, -1
 		}
 		return text, -1
@@ -255,7 +255,7 @@ func (op mapOperation) replacement(sf *ast.SourceFile, fixRange core.TextRange, 
 		return nodeText(sf, op.receiver) + ".get(" + unicornutil.QuoteString(op.key, '\'') + ")", -1
 	case opMemberSet:
 		text := nodeText(sf, op.receiver) + ".set(" + unicornutil.QuoteString(op.key, '\'') + ", " + callArgumentText(sf, op.valueNode) + ")"
-		if utils.NeedsLeadingSpaceBefore(sf, fixRange.Pos(), text) {
+		if utils.NeedsLeadingSpaceBeforeNode(sf, op.node, text) {
 			text = " " + text
 		}
 		if needsSemi, nextPos := needsTrailingSemicolonForSet(sf, op.node); needsSemi {
@@ -334,7 +334,7 @@ func buildConversionFixes(ctx rule.RuleContext, rawCallee *ast.Node, operations 
 	for _, op := range operations {
 		fixRange := nodeTextRange(sf, op.node)
 		var text string
-		text, precededBySemicolonPos = op.replacement(sf, fixRange, fixRange.Pos() == precededBySemicolonPos)
+		text, precededBySemicolonPos = op.replacement(sf, fixRange.Pos() == precededBySemicolonPos)
 		fixes = append(fixes, rule.RuleFixReplaceRange(fixRange, text))
 	}
 	return fixes
