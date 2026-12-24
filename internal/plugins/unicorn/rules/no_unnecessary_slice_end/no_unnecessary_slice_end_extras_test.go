@@ -356,6 +356,19 @@ func TestNoUnnecessarySliceEndReviewRegressions(t *testing.T) {
 			Code:     "function run() { return a.slice(0, Number.POSITIVE_INFINITY); } globalThis.Number = { POSITIVE_INFINITY: 1 }; run();",
 			FileName: "review.js",
 		},
+		// Unresolved computed global-object writes (dynamic keys or disabled globals) conservatively protect watched globals.
+		{
+			Code:     "/* global String:off */ globalThis[String(\"Number\")] = { POSITIVE_INFINITY: 1 }; const a = [0, 1, 2]; a.slice(1, Number.POSITIVE_INFINITY);",
+			FileName: "review.js",
+		},
+		{
+			Code:     "globalThis[dynamicKey] = { POSITIVE_INFINITY: 1 }; const a = [0, 1, 2]; a.slice(1, Number.POSITIVE_INFINITY);",
+			FileName: "review.js",
+		},
+		{
+			Code:     "function run() { return a.slice(0, Number.POSITIVE_INFINITY); } globalThis[dynamicKey] = { POSITIVE_INFINITY: 1 }; run();",
+			FileName: "review.js",
+		},
 	}, []rule_tester.InvalidTestCase{
 		{
 			Code:     "foo[-0].slice(1, foo[0].length)",
@@ -579,6 +592,15 @@ func TestNoUnnecessarySliceEndReviewRegressions(t *testing.T) {
 			Code:     "const a = [1, 2, 3]; a.slice(0, Number.POSITIVE_INFINITY); globalThis.Number = { POSITIVE_INFINITY: 1 };",
 			FileName: "review.js",
 			Output:   []string{"const a = [1, 2, 3]; a.slice(0); globalThis.Number = { POSITIVE_INFINITY: 1 };"},
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "no-unnecessary-slice-end",
+				Message:   "Passing `Number.POSITIVE_INFINITY` as the `end` argument is unnecessary.",
+			}},
+		},
+		{
+			Code:     "const a = [1, 2, 3]; a.slice(0, Number.POSITIVE_INFINITY); globalThis[dynamicKey] = { POSITIVE_INFINITY: 1 };",
+			FileName: "review.js",
+			Output:   []string{"const a = [1, 2, 3]; a.slice(0); globalThis[dynamicKey] = { POSITIVE_INFINITY: 1 };"},
 			Errors: []rule_tester.InvalidTestCaseError{{
 				MessageId: "no-unnecessary-slice-end",
 				Message:   "Passing `Number.POSITIVE_INFINITY` as the `end` argument is unnecessary.",

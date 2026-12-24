@@ -128,22 +128,36 @@ func isPristineGlobalReference(ctx rule.RuleContext, node *ast.Node, name string
 	return pristine && !hasGlobalObjectPropertyWrite(ctx, name, node.Pos(), allowLaterWrite)
 }
 
+type globalObjectPropertyWrites struct {
+	byName        map[string]int
+	hasUnresolved bool
+	firstUnknown  int
+}
+
 func hasGlobalObjectPropertyWrite(ctx rule.RuleContext, name string, before int, allowLaterWrite bool) bool {
-	firstWrites := rule.CachedByFile(ctx, unnecessaryLengthGlobalObjectWritesKey{hasTypeChecker: ctx.TypeChecker != nil}, func() map[string]int {
-		writes := map[string]int{}
+	firstWrites := rule.CachedByFile(ctx, unnecessaryLengthGlobalObjectWritesKey{hasTypeChecker: ctx.TypeChecker != nil}, func() globalObjectPropertyWrites {
+		var writes globalObjectPropertyWrites
 		evaluator := rulectx.For(ctx)
 		var visit func(*ast.Node)
 		visit = func(node *ast.Node) {
 			if ast.IsAccessExpression(node) && isGlobalObjectPropertyWrite(ctx, node) {
-				property, ok := evaluator.EvalAccessExpressionName(node)
-				if ok {
-					pos := node.Pos()
-					if isInsideFunction(node) {
-						pos = -1
+				pos := node.Pos()
+				if isInsideFunction(node) {
+					pos = -1
+				}
+				if property, ok := evaluator.EvalAccessExpressionName(node); ok {
+					if writes.byName == nil {
+						writes.byName = map[string]int{}
 					}
-					if previous, exists := writes[property]; !exists || pos < previous {
-						writes[property] = pos
+					if previous, exists := writes.byName[property]; !exists || pos < previous {
+						writes.byName[property] = pos
 					}
+				} else if !writes.hasUnresolved || pos < writes.firstUnknown {
+					// A dynamic or non-resolvable global-object write (e.g.
+					// `globalThis[key] = ...` or `globalThis[String("Number")] = ...`
+					// with `String:off`) may overwrite any global property.
+					writes.hasUnresolved = true
+					writes.firstUnknown = pos
 				}
 			}
 			node.ForEachChild(func(child *ast.Node) bool {
@@ -154,7 +168,10 @@ func hasGlobalObjectPropertyWrite(ctx rule.RuleContext, name string, before int,
 		visit(ctx.SourceFile.AsNode())
 		return writes
 	})
-	position, ok := firstWrites[name]
+	if firstWrites.hasUnresolved && (!allowLaterWrite || firstWrites.firstUnknown < before) {
+		return true
+	}
+	position, ok := firstWrites.byName[name]
 	if !ok {
 		return false
 	}

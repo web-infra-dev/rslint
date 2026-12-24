@@ -292,6 +292,55 @@ func TestSpecTrackerIgnoredCallsAndCallLimit(t *testing.T) {
 			t.Fatalf("calls = %v, want %v", got, want)
 		}
 	})
+
+	t.Run("shared spec leaf under distinct paths keeps call limit and alias state isolated", func(t *testing.T) {
+		var code strings.Builder
+		code.WriteString("const a0 = api.a;")
+		for i := 1; i <= 7; i++ {
+			fmt.Fprintf(&code, "const a%d = flag ? a%d : a%d;", i, i-1, i-1)
+		}
+		code.WriteString("const target = flag ? a7 : api.b; target();")
+		ctx := trackerContext(code.String())
+		sharedLeaf := &TraceSpec[string]{Events: EventCall, Value: "shared"}
+		globals := NewGlobalTraceSpec(map[string]*TraceSpec[string]{
+			"api": {
+				Properties: map[string]*TraceSpec[string]{
+					"a": sharedLeaf,
+					"b": sharedLeaf,
+				},
+			},
+		})
+		counts := make(map[string]int)
+		NewSpecTracker(NewForReports(ctx), func(ev Event[string]) {
+			counts[strings.Join(ev.Path, ".")]++
+		}).TrackGlobals(globals)
+		want := map[string]int{"api.a": maxCallPaths, "api.b": 1}
+		if !reflect.DeepEqual(counts, want) {
+			t.Fatalf("counts = %v, want %v", counts, want)
+		}
+	})
+
+	t.Run("SetIgnoreCall invalidates cached negative alias walks", func(t *testing.T) {
+		ctx := trackerContext(`const f = api; f(); api();`)
+		spec := &TraceSpec[string]{Events: EventCall, Value: "api"}
+		var emitted []string
+		st := NewSpecTracker(NewForReports(ctx), func(ev Event[string]) {
+			emitted = append(emitted, utils.TrimmedNodeText(ctx.SourceFile, ev.Node))
+		})
+		st.SetIgnoreCall(func(*ast.Node, string) bool { return true })
+		st.TrackGlobal("api", spec)
+		if len(emitted) != 0 {
+			t.Fatalf("expected 0 events while ignored, got %q", emitted)
+		}
+
+		// Clearing ignoreCall must invalidate f's negative alias memo so f() is reported.
+		st.SetIgnoreCall(nil)
+		st.TrackGlobal("api", spec)
+		want := []string{"f()", "api()"}
+		if !reflect.DeepEqual(emitted, want) {
+			t.Fatalf("emitted after clearing ignoreCall = %q, want %q", emitted, want)
+		}
+	})
 }
 
 func TestSpecTrackerConcurrentReadOnlySharing(t *testing.T) {

@@ -293,6 +293,10 @@ func (at *aliasTracker[S]) markProductive() {
 	}
 }
 
+func (at *aliasTracker[S]) clearMemo() {
+	clear(at.memo)
+}
+
 func (at *aliasTracker[S]) trackVariable(
 	key variableKey,
 	spec S,

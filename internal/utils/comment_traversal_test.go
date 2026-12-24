@@ -291,6 +291,27 @@ func TestForEachCommentSubtreeTrailingAndNoSlash(t *testing.T) {
 		})
 	})
 
+	t.Run("subtree without internal slash yields long-padded trailing comment", func(t *testing.T) {
+		const source = "const a = 1;            /* padded trailing */\nconst b = 2;\n"
+		sourceFile := parseCommentTraversalSource(source, core.ScriptKindTS)
+		firstStmt := sourceFile.Statements.Nodes[0]
+		assertTraversalComments(t, sourceFile, firstStmt, []traversalCommentExpectation{
+			{"/* padded trailing */", ast.KindMultiLineCommentTrivia, false},
+		})
+	})
+
+	t.Run("slash-free subtree inside large file with comments elsewhere", func(t *testing.T) {
+		source := "// top file comment\n" +
+			"const first = 0;\n" +
+			"const target = 1 + 2;\n" +
+			strings.Repeat("const pad = 1; /* elsewhere */\n", 128)
+		sourceFile := parseCommentTraversalSource(source, core.ScriptKindTS)
+		// Statements[0] owns the leading "// top file comment"; Statements[1]
+		// is `const target = 1 + 2;` with no internal slash and no trailing comment.
+		targetStmt := sourceFile.Statements.Nodes[1]
+		assertTraversalComments(t, sourceFile, targetStmt, nil)
+	})
+
 	t.Run("no-slash file yields no comments", func(t *testing.T) {
 		const source = "const a = 1;\nfunction add(x: number, y: number) { return x + y; }\n"
 		sourceFile := parseCommentTraversalSource(source, core.ScriptKindTS)

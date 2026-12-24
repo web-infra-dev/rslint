@@ -594,3 +594,65 @@ func TestPreferStringStartsEndsWithTypeAliases(t *testing.T) {
 		})
 	}
 }
+
+func TestPreferStringStartsEndsWithSyntacticNonStringWithholdsAutofix(t *testing.T) {
+	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t,
+		&prefer_string_starts_ends_with.PreferStringStartsEndsWithRule, nil,
+		[]rule_tester.InvalidTestCase{
+			{
+				Code:     "/* global NaN:off */ /^a/.test(!NaN);",
+				FileName: "file.js",
+				Output:   []string{},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "prefer-starts-with",
+					Message:   "Prefer `String#startsWith()` over a regex with `^`.",
+					Line:      1,
+					Column:    22,
+					EndLine:   1,
+					EndColumn: 37,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{MessageId: "useStringCasting", Output: "/* global NaN:off */ String(!NaN).startsWith('a');"},
+						{MessageId: "useOptionalChaining", Output: "/* global NaN:off */ (!NaN)?.startsWith('a');"},
+						{MessageId: "useNullishCoalescing", Output: "/* global NaN:off */ (!NaN ?? '').startsWith('a');"},
+					},
+				}},
+			},
+			{
+				Code:     "/^a/.test(a === b);",
+				FileName: "file.js",
+				Output:   []string{},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "prefer-starts-with",
+					Message:   "Prefer `String#startsWith()` over a regex with `^`.",
+					Line:      1,
+					Column:    1,
+					EndLine:   1,
+					EndColumn: 19,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{MessageId: "useStringCasting", Output: "String(a === b).startsWith('a');"},
+						{MessageId: "useOptionalChaining", Output: "(a === b)?.startsWith('a');"},
+						{MessageId: "useNullishCoalescing", Output: "((a === b) ?? '').startsWith('a');"},
+					},
+				}},
+			},
+			{
+				Code:     "/^a/.test(void foo);",
+				FileName: "file.js",
+				Output:   []string{},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "prefer-starts-with",
+					Message:   "Prefer `String#startsWith()` over a regex with `^`.",
+					Line:      1,
+					Column:    1,
+					EndLine:   1,
+					EndColumn: 20,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{MessageId: "useStringCasting", Output: "String(void foo).startsWith('a');"},
+						{MessageId: "useOptionalChaining", Output: "(void foo)?.startsWith('a');"},
+						{MessageId: "useNullishCoalescing", Output: "(void foo ?? '').startsWith('a');"},
+					},
+				}},
+			},
+		},
+	)
+}

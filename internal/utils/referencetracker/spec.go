@@ -86,6 +86,16 @@ func NewGlobalTraceSpec[T any](globals map[string]*TraceSpec[T]) *GlobalTraceSpe
 	}
 }
 
+type pathEdge struct {
+	parent uint32
+	name   string
+}
+
+type specStateKey[T any] struct {
+	spec   *TraceSpec[T]
+	pathID uint32
+}
+
 // SpecTracker traverses immutable TraceSpec graphs using a file-scoped Tracker
 // and delivers matched events to a single per-file callback. A SpecTracker is
 // private to one file/rule run and must not be shared across goroutines, while
@@ -94,10 +104,11 @@ type SpecTracker[T any] struct {
 	tracker    *Tracker
 	onEvent    func(Event[T])
 	ignoreCall func(*ast.Node, T) bool
-	aliasState aliasTracker[*TraceSpec[T]]
-	limiter    callLimiter[*TraceSpec[T]]
+	aliasState aliasTracker[specStateKey[T]]
+	limiter    callLimiter[specStateKey[T]]
 	path       []string
 	pathBuf    [8]string
+	pathIDs    map[pathEdge]uint32
 }
 
 // NewSpecTracker creates a per-file spec runner backed by tracker.
@@ -111,11 +122,34 @@ func NewSpecTracker[T any](tracker *Tracker, onEvent func(Event[T])) *SpecTracke
 }
 
 // SetIgnoreCall configures a predicate that excludes calls before they become
-// ordered events or count toward the underlying tracker's call limit.
+// ordered events or count toward the underlying tracker's call limit. Changing
+// the predicate clears cached alias-walk memoization so previously ignored
+// aliases are re-evaluated under the new filter.
 func (st *SpecTracker[T]) SetIgnoreCall(ignore func(*ast.Node, T) bool) {
 	if st != nil {
 		st.ignoreCall = ignore
+		st.aliasState.clearMemo()
 	}
+}
+
+func (st *SpecTracker[T]) currentPathID() uint32 {
+	if len(st.path) == 0 {
+		return 0
+	}
+	if st.pathIDs == nil {
+		st.pathIDs = make(map[pathEdge]uint32)
+	}
+	var id uint32
+	for _, seg := range st.path {
+		edge := pathEdge{parent: id, name: seg}
+		next, ok := st.pathIDs[edge]
+		if !ok {
+			next = uint32(len(st.pathIDs)) + 1
+			st.pathIDs[edge] = next
+		}
+		id = next
+	}
+	return id
 }
 
 // beginPathFrame starts an empty path frame sliced from the tail of st.path's
@@ -259,7 +293,7 @@ func (st *SpecTracker[T]) invoke(node *ast.Node, spec *TraceSpec[T]) {
 	if kind == EventCall && st.ignoreCall != nil && st.ignoreCall(node, spec.Value) {
 		return
 	}
-	if !st.limiter.allow(st.tracker.callLimit, node, spec) {
+	if st.tracker.callLimit != 0 && !st.limiter.allow(st.tracker.callLimit, node, specStateKey[T]{spec: spec, pathID: st.currentPathID()}) {
 		return
 	}
 	st.emit(kind, node, spec)
@@ -382,7 +416,7 @@ func (st *SpecTracker[T]) trackIdentifier(identifier *ast.Node, spec *TraceSpec[
 	}
 	st.aliasState.trackVariable(
 		key,
-		spec,
+		specStateKey[T]{spec: spec, pathID: st.currentPathID()},
 		func() []*ast.Node { return st.tracker.references(key, identifier, nil) },
 		func(reference *ast.Node) { st.trackExpression(reference, spec) },
 	)

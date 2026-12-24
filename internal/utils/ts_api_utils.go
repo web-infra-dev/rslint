@@ -387,9 +387,16 @@ func forEachToken(node *ast.Node, callback func(token *ast.Node) bool, sourceFil
 //	   console.log(`Found comment at position ${comment.pos}: '${fullText}'.`);
 //	});
 func ForEachComment(node *ast.Node, callback func(comment *ast.CommentRange), sourceFile *ast.SourceFile) {
-	// Whole-file slash check is sound for both full-file and subtree calls;
-	// checking only node's own range would miss trailing comments after node.End().
-	if strings.IndexByte(sourceFile.Text(), '/') < 0 {
+	fullText := sourceFile.Text()
+	if node == sourceFile.AsNode() {
+		if strings.IndexByte(fullText, '/') < 0 {
+			return
+		}
+	} else if node.Pos() < node.End() &&
+		!rangeMayHaveCommentStart(fullText, core.NewTextRange(node.Pos(), node.End())) &&
+		!mayStartCommentTrivia(fullText, node.End(), true) {
+		// O(subtree) fast exit: any comment owned by a non-empty subtree starts
+		// with '/' inside [node.Pos(), node.End()) or in trailing trivia at node.End().
 		return
 	}
 	forEachComment(node, func(comment *ast.CommentRange) bool {
@@ -400,8 +407,8 @@ func ForEachComment(node *ast.Node, callback func(comment *ast.CommentRange), so
 
 // forEachComment is the short-circuiting core used when a caller only needs
 // the first matching comment. Returning true from callback stops the traversal.
-// Callers must pre-check that sourceFile.Text() may contain a '/' byte before
-// invoking this helper.
+// Callers pre-check whether node (and its trailing trivia, if applicable) may
+// contain a '/' comment start before invoking this helper.
 func forEachComment(node *ast.Node, callback func(comment *ast.CommentRange) bool, sourceFile *ast.SourceFile) bool {
 	fullText := sourceFile.Text()
 	notJsx := sourceFile.LanguageVariant != core.LanguageVariantJSX

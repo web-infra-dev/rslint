@@ -68,6 +68,8 @@ var PreferStringStartsEndsWithRule = rule.Rule{
 					if value, known := rulectx.For(ctx).EvalValueIfNoSideEffects(target); known {
 						_, knownString = value.(string)
 						knownNonString = !knownString
+					} else {
+						knownNonString = isSyntacticNonStringExpression(target)
 					}
 				}
 				method := "startsWith"
@@ -230,6 +232,45 @@ var PreferStringStartsEndsWithRule = rule.Rule{
 			},
 		}
 	},
+}
+
+// isSyntacticNonStringExpression reports whether node is guaranteed by JS
+// syntax to evaluate to a non-string value even when its operands cannot be
+// statically folded (for example `!NaN` under `/* global NaN:off */` or `!foo`).
+// Callers use this to withhold unsafe `.startsWith()`/`.endsWith()` autofixes
+// while still reporting the diagnostic with safe suggestions.
+func isSyntacticNonStringExpression(node *ast.Node) bool {
+	node = utils.ESTreeRuntimeExpression(node)
+	if node == nil {
+		return false
+	}
+	switch node.Kind {
+	case ast.KindNumericLiteral, ast.KindBigIntLiteral,
+		ast.KindTrueKeyword, ast.KindFalseKeyword, ast.KindNullKeyword,
+		ast.KindRegularExpressionLiteral, ast.KindArrayLiteralExpression,
+		ast.KindObjectLiteralExpression, ast.KindFunctionExpression,
+		ast.KindArrowFunction, ast.KindClassExpression,
+		ast.KindPrefixUnaryExpression, ast.KindPostfixUnaryExpression,
+		ast.KindVoidExpression, ast.KindDeleteExpression:
+		return true
+	case ast.KindBinaryExpression:
+		binary := node.AsBinaryExpression()
+		switch binary.OperatorToken.Kind {
+		case ast.KindCommaToken, ast.KindEqualsToken:
+			return isSyntacticNonStringExpression(binary.Right)
+		case ast.KindPlusToken, ast.KindPlusEqualsToken:
+			return false
+		case ast.KindAmpersandAmpersandToken, ast.KindBarBarToken, ast.KindQuestionQuestionToken,
+			ast.KindAmpersandAmpersandEqualsToken, ast.KindBarBarEqualsToken, ast.KindQuestionQuestionEqualsToken:
+			return isSyntacticNonStringExpression(binary.Left) && isSyntacticNonStringExpression(binary.Right)
+		default:
+			return true
+		}
+	case ast.KindConditionalExpression:
+		conditional := node.AsConditionalExpression()
+		return isSyntacticNonStringExpression(conditional.WhenTrue) && isSyntacticNonStringExpression(conditional.WhenFalse)
+	}
+	return false
 }
 
 func regexProblem(literal string) (string, string) {

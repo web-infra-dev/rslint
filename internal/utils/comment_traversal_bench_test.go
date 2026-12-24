@@ -24,6 +24,24 @@ func BenchmarkForEachComment(b *testing.B) {
 		}
 	})
 
+	b.Run("subtree_no_slash_in_large_file", func(b *testing.B) {
+		source := strings.Repeat("const pad = 1;\n", 1024) +
+			"const target = 1 + 2;\n" +
+			"// comment at end of file\n"
+		sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/subtree.ts", PathKey: "/subtree.ts",
+		}, source, core.ScriptKindTS)
+		target := sourceFile.Statements.Nodes[1024]
+		b.ReportAllocs()
+		for b.Loop() {
+			comments := 0
+			ForEachComment(target, func(*ast.CommentRange) { comments++ }, sourceFile)
+			if comments != 0 {
+				b.Fatalf("comments = %d, want 0", comments)
+			}
+		}
+	})
+
 	for _, fixture := range []struct {
 		name, source string
 		comments     int
