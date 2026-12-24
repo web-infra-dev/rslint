@@ -92,6 +92,7 @@ declare const rstest: { fn: () => (...args: unknown[]) => unknown };
 -- strict/tsconfig.json --
 {
   "compilerOptions": {
+    "allowJs": true,
     "jsx": "preserve",
     "target": "esnext",
     "module": "esnext",
@@ -544,6 +545,64 @@ export function autofixPlayground(flag: boolean, items: string[], text: string):
   void recordType;
   void emptyObj;
   void Status.Idle;
+  return total;
+}
+-- strict/script.js --
+var jsCount = 1;
+let jsLabel = "plain-js";
+const jsObj = { jsCount: jsCount, run: function () { return jsLabel; } };
+
+/**
+ * Plain JavaScript module exercised under allowJs: true to verify that
+ * autofixes and suggestions never emit TypeScript-only syntax into .js files.
+ * @param {boolean} flag
+ * @param {string[]} items
+ * @param {string} text
+ */
+export function jsPlayground(flag, items, text) {
+  if (!!flag) {
+    const redundant = flag ? true : false;
+    if (0 === jsCount) {
+      return redundant;
+    } else {
+      return "js-" + jsLabel + "-" + jsObj["jsCount"];
+    }
+  }
+
+  let total = 2;
+  total = total + Math.pow(2, 3);
+  const arr = new Array("a", "b");
+  const plain = new Object();
+  const copied = Object.assign({}, plain, { total });
+  const hasItem = items.indexOf("a") !== -1;
+  const firstMatch = items.filter((item) => { return item.length > 0; })[0];
+  const mapped = items.map(function (item) { return item.trim(); });
+  const sliced = items.slice(0);
+  const trimmed = text.trimLeft().trimRight();
+  const unusedLocal = 42;
+  const re = new RegExp("abc+def", "g");
+
+  if (hasItem) {
+    switch (total) {
+      case 10:
+        return mapped.length + sliced.length + arr.length;
+      default:
+        break;
+    }
+  }
+
+  try {
+    if (firstMatch == null) {
+      return Promise.resolve(trimmed + re.source);
+    }
+  } catch (err) {
+    if (err instanceof Error) {
+      return err.message;
+    }
+  }
+
+  void copied;
+  void unusedLocal;
   return total;
 }
 -- non-strict-null/tsconfig.json --

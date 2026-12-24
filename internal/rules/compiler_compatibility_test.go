@@ -90,14 +90,17 @@ type fixSnapshot struct {
 type suggestionSnapshot struct {
 	MessageID   string
 	Description string
+	Data        map[string]string
 	Fixes       []fixSnapshot
 }
 
 type diagCoreSnapshot struct {
 	FilePath    string
 	RuleName    string
+	Severity    rule.DiagnosticSeverity
 	MessageID   string
 	Description string
+	Data        map[string]string
 	Pos         int
 	End         int
 }
@@ -128,8 +131,10 @@ func snapshotDiagnostic(d rule.RuleDiagnostic) diagFullSnapshot {
 		Core: diagCoreSnapshot{
 			FilePath:    d.FilePath,
 			RuleName:    d.RuleName,
+			Severity:    d.Severity,
 			MessageID:   d.Message.Id,
 			Description: d.Message.Description,
+			Data:        maps.Clone(d.Message.Data),
 			Pos:         d.Range.Pos(),
 			End:         d.Range.End(),
 		},
@@ -141,6 +146,7 @@ func snapshotDiagnostic(d rule.RuleDiagnostic) diagFullSnapshot {
 			snap.Suggestions[i] = suggestionSnapshot{
 				MessageID:   sug.Message.Id,
 				Description: sug.Message.Description,
+				Data:        maps.Clone(sug.Message.Data),
 				Fixes:       snapshotFixes(sug.FixesArr),
 			}
 		}
@@ -148,13 +154,25 @@ func snapshotDiagnostic(d rule.RuleDiagnostic) diagFullSnapshot {
 	return snap
 }
 
+func coreSnapshotsEqual(a, b diagCoreSnapshot) bool {
+	return a.FilePath == b.FilePath &&
+		a.RuleName == b.RuleName &&
+		a.Severity == b.Severity &&
+		a.MessageID == b.MessageID &&
+		a.Description == b.Description &&
+		a.Pos == b.Pos &&
+		a.End == b.End &&
+		maps.Equal(a.Data, b.Data)
+}
+
 func snapshotsEqual(a, b diagFullSnapshot) bool {
-	if a.Core != b.Core || !slices.Equal(a.Fixes, b.Fixes) || len(a.Suggestions) != len(b.Suggestions) {
+	if !coreSnapshotsEqual(a.Core, b.Core) || !slices.Equal(a.Fixes, b.Fixes) || len(a.Suggestions) != len(b.Suggestions) {
 		return false
 	}
 	for i := range a.Suggestions {
 		if a.Suggestions[i].MessageID != b.Suggestions[i].MessageID ||
 			a.Suggestions[i].Description != b.Suggestions[i].Description ||
+			!maps.Equal(a.Suggestions[i].Data, b.Suggestions[i].Data) ||
 			!slices.Equal(a.Suggestions[i].Fixes, b.Suggestions[i].Fixes) {
 			return false
 		}
@@ -239,24 +257,41 @@ func assertValidDiagnosticRanges(t *testing.T, rawFiles map[string]string, diagn
 	}
 }
 
-func assertReparseClean(t *testing.T, filePath, ruleName, label, fixedCode string) {
-	t.Helper()
+func collectReparseSyntacticDiagnostics(reparsed *ast.SourceFile, compilerOpts *core.CompilerOptions) []*ast.Diagnostic {
+	diagnostics := append([]*ast.Diagnostic(nil), reparsed.Diagnostics()...)
+	diagnostics = append(diagnostics, reparsed.JSDiagnostics()...)
+	if ast.IsSourceFileJS(reparsed) && !ast.IsCheckJSEnabledForFile(reparsed, compilerOpts) {
+		diagnostics = append(diagnostics, compiler.GetAdditionalJSSyntacticDiagnostics(reparsed, compilerOpts)...)
+	}
+	return compiler.SortAndDeduplicateDiagnostics(diagnostics)
+}
+
+func reparseSyntacticDiagnostics(filePath string, compilerOpts *core.CompilerOptions, fixedCode string) []*ast.Diagnostic {
 	rooted := tspath.RootedFilePathFromAbsolute(filePath)
 	reparsed := tsparser.ParseSourceFile(ast.SourceFileParseOptions{
 		FileName: rooted,
 		PathKey:  tspath.PathKey(tspath.NormalizePath(filePath)),
 	}, strings.TrimPrefix(fixedCode, utils.BOM), core.GetScriptKindFromFileName(rooted))
-	if diags := reparsed.Diagnostics(); len(diags) > 0 {
-		msgs := make([]string, 0, len(diags))
-		for _, sd := range diags {
-			msgs = append(msgs, fmt.Sprintf("TS%d@[%d,%d]: %s", sd.Code(), sd.Pos(), sd.End(), sd.String()))
-		}
+	return collectReparseSyntacticDiagnostics(reparsed, compilerOpts)
+}
+
+func formatSyntacticDiagnostics(diags []*ast.Diagnostic) string {
+	msgs := make([]string, 0, len(diags))
+	for _, sd := range diags {
+		msgs = append(msgs, fmt.Sprintf("TS%d@[%d,%d]: %s", sd.Code(), sd.Pos(), sd.End(), sd.String()))
+	}
+	return strings.Join(msgs, "; ")
+}
+
+func assertReparseClean(t *testing.T, filePath string, compilerOpts *core.CompilerOptions, ruleName, label, fixedCode string) {
+	t.Helper()
+	if diags := reparseSyntacticDiagnostics(filePath, compilerOpts, fixedCode); len(diags) > 0 {
 		t.Errorf("rule %q (%s) on %s produced syntax errors after edit:\n  diagnostics: %s\n  edited code:\n%s",
-			ruleName, label, filePath, strings.Join(msgs, "; "), fixedCode)
+			ruleName, label, filePath, formatSyntacticDiagnostics(diags), fixedCode)
 	}
 }
 
-func assertAutofixesReparseCleanly(t *testing.T, rawFiles map[string]string, diagnostics []rule.RuleDiagnostic) int {
+func assertAutofixesReparseCleanly(t *testing.T, rawFiles map[string]string, compilerOpts *core.CompilerOptions, diagnostics []rule.RuleDiagnostic) int {
 	t.Helper()
 	type fileRuleKey struct {
 		filePath string
@@ -281,6 +316,20 @@ func assertAutofixesReparseCleanly(t *testing.T, rawFiles map[string]string, dia
 		return strings.Compare(a.ruleName, b.ruleName)
 	})
 
+	type reparseKey struct {
+		filePath string
+		code     string
+	}
+	checked := make(map[reparseKey]struct{})
+	checkOutput := func(filePath, ruleName, label, fixedCode string) {
+		rk := reparseKey{filePath: filePath, code: fixedCode}
+		if _, seen := checked[rk]; seen {
+			return
+		}
+		checked[rk] = struct{}{}
+		assertReparseClean(t, filePath, compilerOpts, ruleName, label, fixedCode)
+	}
+
 	for _, key := range keys {
 		rawCode, ok := rawFiles[key.filePath]
 		if !ok {
@@ -288,30 +337,53 @@ func assertAutofixesReparseCleanly(t *testing.T, rawFiles map[string]string, dia
 			continue
 		}
 		ruleDiags := byFileRule[key]
-		fixedCode, unapplied, applied := linter.ApplyRuleFixes(rawCode, ruleDiags)
+		fixedCode, _, applied := linter.ApplyRuleFixes(rawCode, ruleDiags)
 		if !applied {
 			t.Errorf("rule %q on %s emitted %d fixable diagnostic(s) but ApplyRuleFixes applied none",
 				key.ruleName, key.filePath, len(ruleDiags))
 			continue
 		}
-		assertReparseClean(t, key.filePath, key.ruleName, "autofix/combined-rule-pass", fixedCode)
+		checkOutput(key.filePath, key.ruleName, "autofix/combined-rule-pass", fixedCode)
 
-		// Also verify any overlapping same-rule diagnostics that were deferred
-		// in the combined pass individually so no broken fix is masked.
-		for i, deferred := range unapplied {
-			singleFixed, _, singleApplied := linter.ApplyRuleFixes(rawCode, []rule.RuleDiagnostic{deferred})
+		// Also apply every individual diagnostic's fixes directly against the
+		// original source (matching LSP per-diagnostic code actions) so paired
+		// diagnostics cannot mask each other's syntax errors.
+		for i, diag := range ruleDiags {
+			singleFixed, _, singleApplied := linter.ApplyRuleFixes(rawCode, []rule.RuleDiagnostic{diag})
 			if !singleApplied {
-				t.Errorf("rule %q on %s deferred diagnostic[%d] failed to apply individually", key.ruleName, key.filePath, i)
+				t.Errorf("rule %q on %s diagnostic[%d] (%q) failed to apply individually",
+					key.ruleName, key.filePath, i, diag.Message.Id)
 				continue
 			}
-			assertReparseClean(t, key.filePath, key.ruleName, fmt.Sprintf("autofix/deferred[%d]", i), singleFixed)
+			checkOutput(key.filePath, key.ruleName, fmt.Sprintf("autofix/single[%d]:%s", i, diag.Message.Id), singleFixed)
 		}
 	}
 	return len(keys)
 }
 
-func assertSuggestionsReparseCleanly(t *testing.T, rawFiles map[string]string, diagnostics []rule.RuleDiagnostic) int {
+type knownBrokenSuggestionKey struct {
+	file        string
+	ruleName    string
+	messageID   string
+	description string
+	pos         int
+	end         int
+	fixText     string
+}
+
+func assertSuggestionsReparseCleanly(
+	t *testing.T,
+	rawFiles map[string]string,
+	compilerOpts *core.CompilerOptions,
+	diagnostics []rule.RuleDiagnostic,
+	knownBroken []knownBrokenSuggestionKey,
+) int {
 	t.Helper()
+	allowed := make(map[knownBrokenSuggestionKey]bool, len(knownBroken))
+	for _, entry := range knownBroken {
+		allowed[entry] = false
+	}
+
 	verified := 0
 	for idx, d := range diagnostics {
 		if d.Suggestions == nil || len(*d.Suggestions) == 0 {
@@ -322,21 +394,47 @@ func assertSuggestionsReparseCleanly(t *testing.T, rawFiles map[string]string, d
 			t.Errorf("missing raw source for %q", d.FilePath)
 			continue
 		}
+		baseFile := tspath.GetBaseFileName(d.FilePath)
 		for sugIdx, sug := range *d.Suggestions {
-			// JS-core no-unused-vars's upstream removeVar suggestion performs an
-			// identifier-only removal that can leave incomplete syntax on TS-only
-			// declarations (TypeParameter, EnumMember, InterfaceDeclaration).
-			if d.RuleName == "no-unused-vars" && sug.Message.Id == "removeVar" {
-				continue
-			}
 			editedCode, _, applied := linter.ApplyRuleFixes(rawCode, []rule.RuleSuggestion{sug})
 			if !applied {
 				t.Errorf("diagnostic[%d] (%s @ %s) suggestion[%d] (%q) failed to apply",
 					idx, d.RuleName, d.FilePath, sugIdx, sug.Message.Id)
 				continue
 			}
-			assertReparseClean(t, d.FilePath, d.RuleName, fmt.Sprintf("suggestion[%d]:%s", sugIdx, sug.Message.Id), editedCode)
-			verified++
+			var key knownBrokenSuggestionKey
+			canMatchKnown := len(sug.FixesArr) == 1
+			if canMatchKnown {
+				key = knownBrokenSuggestionKey{
+					file:        baseFile,
+					ruleName:    d.RuleName,
+					messageID:   sug.Message.Id,
+					description: sug.Message.Description,
+					pos:         sug.FixesArr[0].Range.Pos(),
+					end:         sug.FixesArr[0].Range.End(),
+					fixText:     sug.FixesArr[0].Text,
+				}
+			}
+			_, isKnown := allowed[key]
+			diags := reparseSyntacticDiagnostics(d.FilePath, compilerOpts, editedCode)
+			if len(diags) == 0 {
+				if canMatchKnown && isKnown {
+					t.Errorf("known broken suggestion %+v now re-parses cleanly; remove it from the allowlist", key)
+				}
+				verified++
+				continue
+			}
+			if canMatchKnown && isKnown {
+				allowed[key] = true
+				continue
+			}
+			t.Errorf("rule %q (suggestion[%d]:%s desc=%q fixes=%+v) on %s produced syntax errors after edit:\n  diagnostics: %s\n  edited code:\n%s",
+				d.RuleName, sugIdx, sug.Message.Id, sug.Message.Description, sug.FixesArr, d.FilePath, formatSyntacticDiagnostics(diags), editedCode)
+		}
+	}
+	for entry, hit := range allowed {
+		if !hit {
+			t.Errorf("stale knownBrokenSuggestionKey was never hit: %+v", entry)
 		}
 	}
 	return verified
@@ -365,7 +463,7 @@ func assertEditDemandInvariance(t *testing.T, label string, demandAll, demandNon
 	for i := range demandAll {
 		cAll := snapshotDiagnostic(demandAll[i]).Core
 		cNone := snapshotDiagnostic(demandNone[i]).Core
-		if cAll != cNone {
+		if !coreSnapshotsEqual(cAll, cNone) {
 			t.Fatalf("%s: EditDemand changed diagnostic at index %d:\n  EditDemandAll =%+v\n  EditDemandNone=%+v",
 				label, i, cAll, cNone)
 		}
@@ -485,9 +583,9 @@ func buildVirtualProgram(
 				t.Fatalf("LSP syntax-recovery fixture %q unexpectedly parsed with 0 diagnostics", target)
 			}
 		} else {
-			if len(sf.Diagnostics()) != 0 {
-				t.Fatalf("valid-syntax fixture %q has %d parse diagnostics and would bypass rule execution: %+v",
-					target, len(sf.Diagnostics()), sf.Diagnostics())
+			if diags := collectReparseSyntacticDiagnostics(sf, compilerProgram.Options()); len(diags) != 0 {
+				t.Fatalf("valid-syntax fixture %q has %d syntactic diagnostics and would bypass rule execution: %s",
+					target, len(diags), formatSyntacticDiagnostics(diags))
 			}
 		}
 	}
@@ -625,10 +723,18 @@ function unreachableForOf() { for (const value of (() => { throw 1; })()) { cons
 	}
 
 	assertValidDiagnosticRanges(t, rawFiles, diagsAll)
-	if fixedPairs := assertAutofixesReparseCleanly(t, rawFiles, diagsAll); fixedPairs == 0 {
+	if fixedPairs := assertAutofixesReparseCleanly(t, rawFiles, compilerProgram.Options(), diagsAll); fixedPairs == 0 {
 		t.Fatal("compiler_compatibility fixture unexpectedly produced 0 autofixes")
 	}
-	if verifiedSuggestions := assertSuggestionsReparseCleanly(t, rawFiles, diagsAll); verifiedSuggestions == 0 {
+	// Exact pre-existing JS-core no-unused-vars removeVar edits on TS-only
+	// InterfaceDeclaration names (tracked for removal once no-unused-vars is fixed).
+	compatKnownBrokenSuggestions := []knownBrokenSuggestionKey{
+		{file: "compiler-compatibility.tsx", ruleName: "no-unused-vars", messageID: "removeVar", description: "Remove unused variable 'Normal'.", pos: 53, end: 59, fixText: ""},
+		{file: "compiler-compatibility.tsx", ruleName: "no-unused-vars", messageID: "removeVar", description: "Remove unused variable 'Called'.", pos: 159, end: 165, fixText: ""},
+		{file: "compiler-compatibility.tsx", ruleName: "no-unused-vars", messageID: "removeVar", description: "Remove unused variable 'Parenthesized'.", pos: 205, end: 218, fixText: ""},
+		{file: "compiler-compatibility.tsx", ruleName: "no-unused-vars", messageID: "removeVar", description: "Remove unused variable 'Indexed'.", pos: 258, end: 265, fixText: ""},
+	}
+	if verifiedSuggestions := assertSuggestionsReparseCleanly(t, rawFiles, compilerProgram.Options(), diagsAll, compatKnownBrokenSuggestions); verifiedSuggestions == 0 {
 		t.Fatal("compiler_compatibility fixture unexpectedly produced 0 verifiable suggestions")
 	}
 
@@ -659,10 +765,38 @@ func TestAllRulesAdversarialCorpus(t *testing.T) {
 		false,
 	)
 
+	// Exact pre-existing JS-core no-unused-vars removeVar edits on TS-only
+	// TypeParameter / EnumMember names (remove once no-unused-vars is fixed).
+	strictKnownBrokenRemoveVar := []knownBrokenSuggestionKey{
+		{file: "core.ts", ruleName: "no-unused-vars", messageID: "removeVar", description: "Remove unused variable 'T'.", pos: 585, end: 586, fixText: ""},
+		{file: "types.ts", ruleName: "no-unused-vars", messageID: "removeVar", description: "Remove unused variable 'Idle'.", pos: 243, end: 247, fixText: ""},
+		{file: "types.ts", ruleName: "no-unused-vars", messageID: "removeVar", description: "Remove unused variable 'None'.", pos: 333, end: 337, fixText: ""},
+		{file: "types.ts", ruleName: "no-unused-vars", messageID: "removeVar", description: "Remove unused variable 'Write'.", pos: 358, end: 367, fixText: ""},
+	}
+	// Upstream @typescript-eslint/no-unnecessary-type-conversion unconditionally
+	// offers a TS-only `satisfies` suggestion even when run on an allowJs .js file.
+	strictTypedKnownBrokenSuggestions := append(
+		slices.Clone(strictKnownBrokenRemoveVar),
+		knownBrokenSuggestionKey{
+			file:        "script.js",
+			ruleName:    "@typescript-eslint/no-unnecessary-type-conversion",
+			messageID:   "suggestSatisfies",
+			description: "Instead, assert that the value satisfies the boolean type.",
+			pos:         409,
+			end:         415,
+			fixText:     "flag satisfies boolean",
+		},
+	)
+
 	t.Run("typed_strict_multifile", func(t *testing.T) {
-		if strictCompilerProg.Options().Strict != core.TSTrue || strictCompilerProg.Options().StrictNullChecks != core.TSTrue {
-			t.Fatalf("expected strict=true and strictNullChecks=true, got strict=%v strictNullChecks=%v",
-				strictCompilerProg.Options().Strict, strictCompilerProg.Options().StrictNullChecks)
+		if strictCompilerProg.Options().Strict != core.TSTrue ||
+			strictCompilerProg.Options().StrictNullChecks != core.TSTrue ||
+			strictCompilerProg.Options().AllowJs != core.TSTrue {
+			t.Fatalf("expected strict=true, strictNullChecks=true, allowJs=true, got strict=%v strictNullChecks=%v allowJs=%v",
+				strictCompilerProg.Options().Strict, strictCompilerProg.Options().StrictNullChecks, strictCompilerProg.Options().AllowJs)
+		}
+		if !slices.ContainsFunc(strictTargets, func(target string) bool { return strings.HasSuffix(target, ".js") }) {
+			t.Fatalf("expected at least one .js target file in strict corpus, got %v", strictTargets)
 		}
 		initialized := make(map[string]int, len(harness.names))
 		lintProg := program.NewFromCompiler(strictCompilerProg)
@@ -678,12 +812,17 @@ func TestAllRulesAdversarialCorpus(t *testing.T) {
 				t.Errorf("rule %q initialized %d times, want %d", name, initialized[name], len(strictTargets))
 			}
 		}
+		if !slices.ContainsFunc(diagsAll, func(d rule.RuleDiagnostic) bool {
+			return strings.HasSuffix(d.FilePath, ".js") && len(d.Fixes()) > 0
+		}) {
+			t.Fatal("expected at least one autofixable diagnostic on a .js target in typed_strict_multifile")
+		}
 
 		assertValidDiagnosticRanges(t, strictRawFiles, diagsAll)
-		if fixedPairs := assertAutofixesReparseCleanly(t, strictRawFiles, diagsAll); fixedPairs == 0 {
+		if fixedPairs := assertAutofixesReparseCleanly(t, strictRawFiles, strictCompilerProg.Options(), diagsAll); fixedPairs == 0 {
 			t.Fatal("typed_strict_multifile fixture unexpectedly produced 0 autofixes")
 		}
-		if verifiedSuggestions := assertSuggestionsReparseCleanly(t, strictRawFiles, diagsAll); verifiedSuggestions == 0 {
+		if verifiedSuggestions := assertSuggestionsReparseCleanly(t, strictRawFiles, strictCompilerProg.Options(), diagsAll, strictTypedKnownBrokenSuggestions); verifiedSuggestions == 0 {
 			t.Fatal("typed_strict_multifile fixture unexpectedly produced 0 verifiable suggestions")
 		}
 
@@ -722,10 +861,10 @@ func TestAllRulesAdversarialCorpus(t *testing.T) {
 		}
 
 		assertValidDiagnosticRanges(t, nonStrictRawFiles, diagsAll)
-		if fixedPairs := assertAutofixesReparseCleanly(t, nonStrictRawFiles, diagsAll); fixedPairs == 0 {
+		if fixedPairs := assertAutofixesReparseCleanly(t, nonStrictRawFiles, nonStrictProg.Options(), diagsAll); fixedPairs == 0 {
 			t.Fatal("strict_null_checks_off fixture unexpectedly produced 0 autofixes")
 		}
-		if verifiedSuggestions := assertSuggestionsReparseCleanly(t, nonStrictRawFiles, diagsAll); verifiedSuggestions == 0 {
+		if verifiedSuggestions := assertSuggestionsReparseCleanly(t, nonStrictRawFiles, nonStrictProg.Options(), diagsAll, nil); verifiedSuggestions == 0 {
 			t.Fatal("strict_null_checks_off fixture unexpectedly produced 0 verifiable suggestions")
 		}
 
@@ -737,6 +876,9 @@ func TestAllRulesAdversarialCorpus(t *testing.T) {
 	})
 
 	t.Run("source_only_nil_checker", func(t *testing.T) {
+		if !slices.ContainsFunc(strictTargets, func(target string) bool { return strings.HasSuffix(target, ".js") }) {
+			t.Fatalf("expected at least one .js target file in source-only corpus, got %v", strictTargets)
+		}
 		sourceOnlyProg := program.NewSourceOnlyFromCompiler(strictCompilerProg)
 		initialized := make(map[string]int, len(harness.names))
 		probe, verifyProbe := newNilCheckerProbe(strictTargets)
@@ -758,12 +900,17 @@ func TestAllRulesAdversarialCorpus(t *testing.T) {
 				t.Errorf("non-type-aware rule %q initialized %d times in source-only mode, want %d", name, initialized[name], len(strictTargets))
 			}
 		}
+		if !slices.ContainsFunc(diagsAll, func(d rule.RuleDiagnostic) bool {
+			return strings.HasSuffix(d.FilePath, ".js") && len(d.Fixes()) > 0
+		}) {
+			t.Fatal("expected at least one autofixable diagnostic on a .js target in source_only_nil_checker")
+		}
 
 		assertValidDiagnosticRanges(t, strictRawFiles, diagsAll)
-		if fixedPairs := assertAutofixesReparseCleanly(t, strictRawFiles, diagsAll); fixedPairs == 0 {
+		if fixedPairs := assertAutofixesReparseCleanly(t, strictRawFiles, strictCompilerProg.Options(), diagsAll); fixedPairs == 0 {
 			t.Fatal("source_only_nil_checker fixture unexpectedly produced 0 autofixes")
 		}
-		if verifiedSuggestions := assertSuggestionsReparseCleanly(t, strictRawFiles, diagsAll); verifiedSuggestions == 0 {
+		if verifiedSuggestions := assertSuggestionsReparseCleanly(t, strictRawFiles, strictCompilerProg.Options(), diagsAll, strictKnownBrokenRemoveVar); verifiedSuggestions == 0 {
 			t.Fatal("source_only_nil_checker fixture unexpectedly produced 0 verifiable suggestions")
 		}
 
@@ -898,10 +1045,10 @@ func TestAllRulesAdversarialCorpus(t *testing.T) {
 		}
 
 		assertValidDiagnosticRanges(t, utf8RawFiles, diagsAll)
-		if fixedPairs := assertAutofixesReparseCleanly(t, utf8RawFiles, diagsAll); fixedPairs == 0 {
+		if fixedPairs := assertAutofixesReparseCleanly(t, utf8RawFiles, utf8Prog.Options(), diagsAll); fixedPairs == 0 {
 			t.Fatal("non_ascii_crlf_comments_parens fixture unexpectedly produced 0 autofixes")
 		}
-		if verifiedSuggestions := assertSuggestionsReparseCleanly(t, utf8RawFiles, diagsAll); verifiedSuggestions == 0 {
+		if verifiedSuggestions := assertSuggestionsReparseCleanly(t, utf8RawFiles, utf8Prog.Options(), diagsAll, nil); verifiedSuggestions == 0 {
 			t.Fatal("non_ascii_crlf_comments_parens fixture unexpectedly produced 0 verifiable suggestions")
 		}
 
