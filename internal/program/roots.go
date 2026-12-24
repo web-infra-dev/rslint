@@ -5,9 +5,11 @@ import (
 	"fmt"
 	"reflect"
 	"runtime"
+	"sync"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/binder"
+	"github.com/microsoft/TypeScript/tsc/shim/collections"
 	"github.com/microsoft/TypeScript/tsc/shim/compiler"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/module"
@@ -29,6 +31,14 @@ type RootOptions struct {
 	// relative path fallback resolution across batch boundaries without loading
 	// sibling ASTs.
 	KnownRootPaths map[tspath.PathKey]string
+	// LazyImports defers direct-import resolution per file until queried
+	// instead of resolving imports during NewFromRoots. The default (false)
+	// resolves direct imports eagerly so the returned Program remains strictly
+	// immutable even if disk files change or filesystem caches are invalidated
+	// later. Enable LazyImports only when the underlying filesystem view stays
+	// valid and is not invalidated during the Program's lifetime (for example
+	// OneShot streaming CLI loads or immutable in-memory filesystems).
+	LazyImports bool
 }
 
 type parsedResolutionHost struct {
@@ -91,6 +101,11 @@ type parsedRedirect struct {
 	sourcePath string
 }
 
+type lazyResolvedModules struct {
+	once    sync.Once
+	modules module.ModeAwareCache[*module.ResolvedModule]
+}
+
 type parsedBackend struct {
 	host                       compiler.CompilerHost
 	fs                         vfs.FS
@@ -104,7 +119,9 @@ type parsedBackend struct {
 	knownRootPaths             map[tspath.PathKey]string
 	defaultLibPaths            map[tspath.PathKey]struct{}
 	redirectsByPath            map[tspath.PathKey]parsedRedirect
+	lazyImports                bool
 	resolvedModules            map[tspath.PathKey]module.ModeAwareCache[*module.ResolvedModule]
+	lazyResolvedModules        collections.SyncMap[tspath.PathKey, *lazyResolvedModules]
 	syntacticDiagnosticsByPath map[tspath.PathKey][]*ast.Diagnostic
 }
 
@@ -116,9 +133,10 @@ type parsedResult struct {
 	err                  error
 }
 
-// NewFromRoots parses, resolves direct imports for, and binds one immutable
-// source universe. The returned Program owns its source-file slice
-// and AST generation; callers must build a new Program after source changes.
+// NewFromRoots parses, resolves direct imports for (eagerly by default, or
+// lazily per file when opts.LazyImports is true), and binds one immutable
+// source universe. The returned Program owns its source-file slice and AST
+// generation; callers must build a new Program after source changes.
 func NewFromRoots(opts RootOptions) (*Program, error) {
 	if isNilInterface(opts.Host) {
 		return nil, errors.New("program: root construction requires a compiler host")
@@ -136,6 +154,10 @@ func NewFromRoots(opts RootOptions) (*Program, error) {
 		return nil, err
 	}
 
+	var resolvedModules map[tspath.PathKey]module.ModeAwareCache[*module.ResolvedModule]
+	if !opts.LazyImports {
+		resolvedModules = make(map[tspath.PathKey]module.ModeAwareCache[*module.ResolvedModule], len(rootFileNames))
+	}
 	backend := &parsedBackend{
 		host:             opts.Host,
 		fs:               fs,
@@ -148,7 +170,8 @@ func NewFromRoots(opts RootOptions) (*Program, error) {
 		metadataByPath:  make(map[tspath.PathKey]ast.SourceFileMetaData, len(rootFileNames)),
 		sourcesByPath:   make(map[tspath.PathKey]*ast.SourceFile, len(rootFileNames)),
 		knownRootPaths:  opts.KnownRootPaths,
-		resolvedModules: make(map[tspath.PathKey]module.ModeAwareCache[*module.ResolvedModule], len(rootFileNames)),
+		lazyImports:     opts.LazyImports,
+		resolvedModules: resolvedModules,
 	}
 	results := make([]parsedResult, len(rootFileNames))
 
@@ -160,12 +183,15 @@ func NewFromRoots(opts RootOptions) (*Program, error) {
 			return
 		}
 		syntacticDiagnostics := backend.computeSyntacticDiagnostics(file)
-		resolvedModules := backend.resolveImports(file, metadata, nil, "")
+		var fileResolved module.ModeAwareCache[*module.ResolvedModule]
+		if !opts.LazyImports {
+			fileResolved = backend.resolveImports(file, metadata, nil, "")
+		}
 		binder.BindSourceFile(file)
 		results[index] = parsedResult{
 			file:                 file,
 			metadata:             metadata,
-			resolvedModules:      resolvedModules,
+			resolvedModules:      fileResolved,
 			syntacticDiagnostics: syntacticDiagnostics,
 		}
 	}
@@ -396,6 +422,42 @@ func (p *parsedBackend) parse(fileName tspath.RootedFilePath) (*ast.SourceFile, 
 		ExternalModuleIndicatorOptions: ast.GetExternalModuleIndicatorOptions(fileName, p.options, metadata),
 	})
 	return file, metadata
+}
+
+func hasResolvableImports(file *ast.SourceFile) bool {
+	if len(file.Imports()) > 0 {
+		return true
+	}
+	for _, augmentation := range file.ModuleAugmentations {
+		if augmentation.Kind == ast.KindStringLiteral {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *parsedBackend) resolvedModulesForPath(pathKey tspath.PathKey) module.ModeAwareCache[*module.ResolvedModule] {
+	if !p.lazyImports {
+		return p.resolvedModules[pathKey]
+	}
+	file := p.sourcesByPath[pathKey]
+	if file == nil || !hasResolvableImports(file) {
+		return nil
+	}
+	entry, ok := p.lazyResolvedModules.Load(pathKey)
+	if !ok {
+		entry, _ = p.lazyResolvedModules.LoadOrStore(pathKey, &lazyResolvedModules{})
+	}
+	entry.once.Do(func() {
+		var redirect module.ResolvedProjectReference
+		var sourcePath string
+		if redirected, hasRedirect := p.redirectsByPath[pathKey]; hasRedirect {
+			redirect = redirected.redirect
+			sourcePath = redirected.sourcePath
+		}
+		entry.modules = p.resolveImports(file, p.metadataByPath[pathKey], redirect, sourcePath)
+	})
+	return entry.modules
 }
 
 func (p *parsedBackend) resolveImports(

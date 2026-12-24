@@ -5992,6 +5992,377 @@ func TestPureSourceOnlyStreamedBatchesReclaimSourceTextPerBatch(t *testing.T) {
 	}
 }
 
+type fileProbeCountingFS struct {
+	vfs.FS
+	mu              sync.Mutex
+	fileExistsCalls map[string]int
+}
+
+func (f *fileProbeCountingFS) FileExists(path tspath.RootedFilePath) bool {
+	norm := tspath.NormalizePath(path.AsString())
+	f.mu.Lock()
+	if f.fileExistsCalls == nil {
+		f.fileExistsCalls = make(map[string]int)
+	}
+	f.fileExistsCalls[norm]++
+	f.mu.Unlock()
+	return f.FS.FileExists(path)
+}
+
+func (f *fileProbeCountingFS) fileExistsCount(path string) int {
+	norm := tspath.NormalizePath(path)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.fileExistsCalls[norm]
+}
+
+type failManifestOnceFS struct {
+	vfs.FS
+	path  string
+	reads int
+}
+
+func (f *failManifestOnceFS) ReadFile(path tspath.RootedFilePath) (string, bool) {
+	if path.AsString() == f.path {
+		f.reads++
+		if f.reads == 1 {
+			return "", false
+		}
+	}
+	return f.FS.ReadFile(path)
+}
+
+func TestRetainedSourceOnlyProgramPreservesImportsAcrossManifestEdits(t *testing.T) {
+	for _, mode := range []string{"cli", "api", "reusable-plan-loads"} {
+		for _, warm := range []bool{false, true} {
+			t.Run(fmt.Sprintf("mode=%s/warm=%v", mode, warm), func(t *testing.T) {
+				dir := tspath.NormalizePath(t.TempDir())
+				diskFiles := map[string]string{
+					"node_modules/pkg/package.json": `{"name":"pkg","version":"1.0.0","types":"v1.d.ts"}`,
+					"node_modules/pkg/v1.d.ts":      "export declare const v1: 1;",
+					"node_modules/pkg/v2.d.ts":      "export declare const v2: 2;",
+				}
+				targets := []string{"main.ts"}
+				diskFiles["main.ts"] = `import "pkg";`
+				if mode == "reusable-plan-loads" {
+					for i := 1; i <= unboundRootBatchSize; i++ {
+						name := fmt.Sprintf("extra_%03d.ts", i)
+						targets = append(targets, name)
+						diskFiles[name] = fmt.Sprintf("export const v%d = %d;", i, i)
+					}
+				}
+				writeProgramTestFiles(t, dir, diskFiles)
+
+				s := NewSession(hostfs.NewCachedDiskFS())
+				plan := rootProgramTestPlan(dir, targets...)
+				policies := make(map[target.File]rslintconfig.ProjectPolicy, len(plan.Files))
+				for _, f := range plan.Files {
+					policies[f] = rslintconfig.ProjectPolicy{}
+				}
+				mainPath := tspath.ResolvePath(dir, "main.ts")
+				build := func() *lintprogram.Program {
+					switch mode {
+					case "cli":
+						b, err := s.LoadCLI(ProjectSet{}, plan, dir, true)
+						if err != nil {
+							t.Fatal(err)
+						}
+						s.ReleaseBuildCache()
+						return b.Programs[0]
+					case "api":
+						b, err := s.LoadAPI(ProjectSet{}, plan, dir, true)
+						if err != nil {
+							t.Fatal(err)
+						}
+						s.ReleaseBuildCache()
+						return b.Programs[0]
+					default:
+						loads, err := s.PlanLoads(ProjectBuildRequest{
+							Scope:          ActiveOwners,
+							Targets:        plan,
+							Policies:       policies,
+							SingleThreaded: true,
+							OneShot:        false,
+						}, dir, false)
+						if err != nil || len(loads) != 2 {
+							t.Fatalf("PlanLoads loads=%d (want 2), err=%v", len(loads), err)
+						}
+						var mainProg *lintprogram.Program
+						for _, load := range loads {
+							b, loadErr := load.Load()
+							if loadErr != nil {
+								t.Fatal(loadErr)
+							}
+							if b.Programs[0].GetSourceFile(mainPath) != nil {
+								mainProg = b.Programs[0]
+							}
+						}
+						if mainProg == nil {
+							t.Fatal("main.ts missing from PlanLoads batches")
+						}
+						return mainProg
+					}
+				}
+				query := func(p *lintprogram.Program) string {
+					sf := p.GetSourceFile(mainPath)
+					r := p.GetResolvedModuleFromModuleSpecifier(sf, sf.Imports()[0])
+					if r == nil || !r.IsResolved() {
+						t.Fatal("module resolution failed")
+					}
+					return tspath.GetBaseFileName(r.ResolvedFileName.AsString())
+				}
+
+				retained := build()
+				if warm && query(retained) != "v1.d.ts" {
+					t.Fatal("initial version missing")
+				}
+				if err := os.WriteFile(
+					tspath.ResolvePath(dir, "node_modules/pkg/package.json"),
+					[]byte(`{"name":"pkg","version":"2.0.0","types":"v2.d.ts"}`),
+					0o644,
+				); err != nil {
+					t.Fatal(err)
+				}
+				s.InvalidateSourceSnapshots()
+				next := build()
+				fresh := query(next)
+				old := query(retained)
+				if fresh != "v2.d.ts" || old != "v1.d.ts" {
+					t.Fatalf("retained Program resolved %q, fresh Program resolved %q; want v1.d.ts and v2.d.ts", old, fresh)
+				}
+			})
+		}
+	}
+}
+
+func TestStreamedUnboundBatchesIsolateFoldedDirectoryManifests(t *testing.T) {
+	for _, disable := range []string{"", "1"} {
+		for _, reverse := range []bool{false, true} {
+			t.Run(fmt.Sprintf("disable=%s/reverse=%v", disable, reverse), func(t *testing.T) {
+				t.Setenv("RSLINT_DISABLE_PROGRAM_METADATA_CACHE", disable)
+				const dir = "/rslint-folded-dir-batch-test"
+				const upper = dir + "/App"
+				const lower = dir + "/app"
+				fs := &mixedCaseVolumeFS{
+					FS:   bundled.WrapFS(osvfs.FS()),
+					dirs: map[string]struct{}{dir: {}, upper: {}, lower: {}},
+					files: map[string]string{
+						upper + "/package.json": `{"name":"upper","imports":{"#entry":"./upper.ts"}}`,
+						lower + "/package.json": `{"name":"lower","imports":{"#entry":"./lower.ts"}}`,
+						upper + "/upper.ts":     "export const up = true;",
+						lower + "/lower.ts":     "export const down = true;",
+					},
+				}
+				plan := target.Plan{}
+				policies := map[target.File]rslintconfig.ProjectPolicy{}
+				for i := 0; i <= unboundRootBatchSize; i++ {
+					path := tspath.ResolvePath(upper, fmt.Sprintf("f%03d.ts", i))
+					if i == unboundRootBatchSize {
+						path = tspath.ResolvePath(lower, "last.ts")
+					}
+					fs.files[path] = `import "#entry";`
+					targetFile := testLintTarget(fs, dir, path)
+					plan.Files = append(plan.Files, targetFile)
+					policies[targetFile] = rslintconfig.ProjectPolicy{}
+				}
+				spaces := rslintconfig.NewPathSpaceSnapshot(nil, nil,
+					rslintconfig.DirectoryIdentity{LexicalPath: dir, CanonicalPath: dir},
+					rslintconfig.DirectoryIdentity{LexicalPath: upper, CanonicalPath: upper},
+					rslintconfig.DirectoryIdentity{LexicalPath: lower, CanonicalPath: lower})
+				frozen, err := WithFrozenIO(fs, spaces, plan.Files)
+				if err != nil {
+					t.Fatal(err)
+				}
+				s := NewSession(frozen)
+				loads, err := s.PlanLoads(ProjectBuildRequest{
+					Scope:          ActiveOwners,
+					Targets:        plan,
+					Policies:       policies,
+					OneShot:        true,
+					SingleThreaded: true,
+				}, dir, false)
+				if err != nil || len(loads) != 2 {
+					t.Fatalf("PlanLoads loads=%d (want 2), err=%v", len(loads), err)
+				}
+				if reverse {
+					slices.Reverse(loads)
+				}
+				for _, load := range loads {
+					b, err := load.Load()
+					if err != nil {
+						t.Fatal(err)
+					}
+					p := b.Programs[0]
+					sf := p.SourceFiles()[0]
+					want := upper + "/upper.ts"
+					if sf.FileName().Directory().AsString() == lower {
+						want = lower + "/lower.ts"
+					}
+					got, _, ok := p.ResolveModule(sf, modules.SourceFromSpecifier(sf.Imports()[0]))
+					if !ok || got != want {
+						t.Errorf("import in %q: resolved %q ok=%v, want %q", sf.FileName(), got, ok, want)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestStreamedUnboundBatchesRecoverFromTransientManifestReadFailure(t *testing.T) {
+	for _, disabled := range []string{"", "1"} {
+		t.Run("disable="+disabled, func(t *testing.T) {
+			t.Setenv("RSLINT_DISABLE_PROGRAM_METADATA_CACHE", disabled)
+			root := tspath.NormalizePath(t.TempDir())
+			fs := &failManifestOnceFS{
+				FS:   bundled.WrapFS(osvfs.FS()),
+				path: tspath.ResolvePath(root, "package.json"),
+			}
+			files := map[string]string{
+				"package.json": `{"name":"local","imports":{"#util":"./util.ts"}}`,
+				"util.ts":      "export const util = true;",
+			}
+			targets := make([]string, 0, unboundRootBatchSize+1)
+			for i := 0; i <= unboundRootBatchSize; i++ {
+				name := fmt.Sprintf("f%03d.ts", i)
+				targets = append(targets, name)
+				files[name] = `import "#util";`
+			}
+			writeProgramTestFiles(t, root, files)
+			plan := rootProgramTestPlan(root, targets...)
+			policies := make(map[target.File]rslintconfig.ProjectPolicy, len(plan.Files))
+			for _, f := range plan.Files {
+				policies[f] = rslintconfig.ProjectPolicy{}
+			}
+			s := NewSession(fs)
+			loads, err := s.PlanLoads(ProjectBuildRequest{
+				Scope:          ActiveOwners,
+				Targets:        plan,
+				Policies:       policies,
+				OneShot:        true,
+				SingleThreaded: true,
+			}, root, false)
+			if err != nil || len(loads) != 2 {
+				t.Fatalf("PlanLoads loads=%d (want 2), err=%v", len(loads), err)
+			}
+			for i, load := range loads {
+				b, err := load.Load()
+				if err != nil {
+					t.Fatal(err)
+				}
+				p := b.Programs[0]
+				sf := p.SourceFiles()[0]
+				got, _, ok := p.ResolveModule(sf, modules.SourceFromSpecifier(sf.Imports()[0]))
+				if i == 1 && (!ok || got != tspath.ResolvePath(root, "util.ts")) {
+					t.Fatalf("batch 1 did not retry manifest read: resolved %q ok=%v (reads=%d)", got, ok, fs.reads)
+				}
+			}
+		})
+	}
+}
+
+func TestPlanLoadsOneShotDefersUnboundRootImportResolution(t *testing.T) {
+	t.Run("streamed-unbound-batches", func(t *testing.T) {
+		const totalFiles = unboundRootBatchSize + 1
+		dir := tspath.NormalizePath(t.TempDir())
+		diskFiles := map[string]string{
+			"dep.ts": "export const dep = 1;\n",
+		}
+		for i := range totalFiles {
+			diskFiles[fmt.Sprintf("file_%03d.ts", i)] = `import "./dep"; export const v = 1;`
+		}
+		writeProgramTestFiles(t, dir, diskFiles)
+		depPath := tspath.ResolvePath(dir, "dep.ts")
+
+		countingFS := &fileProbeCountingFS{FS: bundled.WrapFS(osvfs.FS())}
+		targets := make([]target.File, 0, totalFiles)
+		policies := make(map[target.File]rslintconfig.ProjectPolicy, totalFiles)
+		for i := range totalFiles {
+			file := testLintTarget(countingFS, dir, tspath.ResolvePath(dir, fmt.Sprintf("file_%03d.ts", i)))
+			targets = append(targets, file)
+			policies[file] = rslintconfig.ProjectPolicy{}
+		}
+		s := NewSession(countingFS)
+		loads, err := s.PlanLoads(ProjectBuildRequest{
+			Scope:          ActiveOwners,
+			Targets:        target.Plan{Files: targets},
+			Policies:       policies,
+			SingleThreaded: true,
+			OneShot:        true,
+		}, dir, false)
+		if err != nil || len(loads) != 2 {
+			t.Fatalf("PlanLoads loads=%d (want 2), err=%v", len(loads), err)
+		}
+		first, err := loads[0].Load()
+		if err != nil || len(first.Programs) != 1 {
+			t.Fatalf("batch 0 Load: %+v, err=%v", first, err)
+		}
+		if existsCount := countingFS.fileExistsCount(depPath); existsCount != 0 {
+			t.Fatalf("OneShot streamed batch eagerly probed dep.ts %d times, want 0", existsCount)
+		}
+		sf := first.Programs[0].SourceFiles()[0]
+		got, _, ok := first.Programs[0].ResolveModule(sf, modules.SourceFromSpecifier(sf.Imports()[0]))
+		if !ok || got != depPath {
+			t.Fatalf("lazy ResolveModule = (%q, %v), want (%q, true)", got, ok, depPath)
+		}
+		if _, err := loads[1].Load(); err != nil {
+			t.Fatalf("batch 1 Load: %v", err)
+		}
+	})
+
+	t.Run("single-unmatched-group-with-multiple-projects", func(t *testing.T) {
+		dir := tspath.NormalizePath(t.TempDir())
+		writeProgramTestFiles(t, dir, map[string]string{
+			"a.json":     `{"files":["a.ts"],"compilerOptions":{"noLib":true}}`,
+			"b.json":     `{"files":["b.ts"],"compilerOptions":{"noLib":true}}`,
+			"a.ts":       "export const a = 1;",
+			"b.ts":       "export const b = 2;",
+			"unbound.ts": `import "./dep"; export const u = 3;`,
+			"dep.ts":     "export const dep = 4;",
+		})
+		depPath := tspath.ResolvePath(dir, "dep.ts")
+		countingFS := &fileProbeCountingFS{FS: bundled.WrapFS(osvfs.FS())}
+		targetA := testLintTarget(countingFS, dir, tspath.ResolvePath(dir, "a.ts"))
+		targetB := testLintTarget(countingFS, dir, tspath.ResolvePath(dir, "b.ts"))
+		targetU := testLintTarget(countingFS, dir, tspath.ResolvePath(dir, "unbound.ts"))
+		decl := &rslintconfig.ProjectDeclaration{
+			Patterns:      rslintconfig.ProjectPaths{"a.json", "b.json"},
+			BaseDirectory: dir,
+		}
+		s := NewSession(countingFS)
+		loads, err := s.PlanLoads(ProjectBuildRequest{
+			Scope:   ActiveOwners,
+			Targets: target.Plan{Files: []target.File{targetA, targetB, targetU}},
+			Policies: map[target.File]rslintconfig.ProjectPolicy{
+				targetA: {ExplicitProject: decl},
+				targetB: {ExplicitProject: decl},
+				targetU: {},
+			},
+			SingleThreaded: true,
+			OneShot:        true,
+		}, dir, false)
+		if err != nil || len(loads) != 3 {
+			t.Fatalf("PlanLoads loads=%d (want 3), err=%v", len(loads), err)
+		}
+		unboundBinding, err := loads[2].Load()
+		if err != nil || len(unboundBinding.Programs) != 1 {
+			t.Fatalf("unbound Load: %+v, err=%v", unboundBinding, err)
+		}
+		if existsCount := countingFS.fileExistsCount(depPath); existsCount != 0 {
+			t.Fatalf("OneShot unmatched-root load eagerly probed dep.ts %d times, want 0", existsCount)
+		}
+		sf := unboundBinding.Programs[0].SourceFiles()[0]
+		got, _, ok := unboundBinding.Programs[0].ResolveModule(sf, modules.SourceFromSpecifier(sf.Imports()[0]))
+		if !ok || got != depPath {
+			t.Fatalf("lazy ResolveModule = (%q, %v), want (%q, true)", got, ok, depPath)
+		}
+		for _, idx := range []int{0, 1} {
+			if _, loadErr := loads[idx].Load(); loadErr != nil {
+				t.Fatalf("project load %d failed: %v", idx, loadErr)
+			}
+		}
+	})
+}
+
 func TestReusableSessionPreservesSourceVersionAcrossUnboundBatchThreshold(t *testing.T) {
 	const (
 		v1Text = "export const version = 'v1';\n"

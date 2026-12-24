@@ -1043,7 +1043,7 @@ func (s *parsedBackend) resolvedModule(file ast.HasFileName, name string, mode c
 	if file == nil {
 		return nil
 	}
-	return s.resolvedModules[file.PathKey()][module.ModeAwareCacheKey{Name: name, Mode: mode}]
+	return s.resolvedModulesForPath(file.PathKey())[module.ModeAwareCacheKey{Name: name, Mode: mode}]
 }
 func (s *parsedBackend) resolveModuleName(name string, containingFile string, mode core.ResolutionMode, redirect module.ResolvedProjectReference) *module.ResolvedModule {
 	file, ok := tryToRootedFilePath(containingFile, s.currentDirectory)
@@ -1117,10 +1117,22 @@ func (s *parsedBackend) contentMapperResolution(redirect module.ResolvedProjectR
 	return s.contentMappers
 }
 func (s *parsedBackend) packageNamesBySourceFile(getSourceFile func(string) *ast.SourceFile) map[tspath.PathKey][]string {
-	return packageNamesFromResolutions(getSourceFile, s.resolvedModules, nil, nil, nil)
+	if !s.lazyImports {
+		return packageNamesFromResolutions(getSourceFile, s.resolvedModules, nil, nil, nil)
+	}
+	var allResolved map[tspath.PathKey]module.ModeAwareCache[*module.ResolvedModule]
+	for _, file := range s.files {
+		if mods := s.resolvedModulesForPath(file.PathKey()); len(mods) > 0 {
+			if allResolved == nil {
+				allResolved = make(map[tspath.PathKey]module.ModeAwareCache[*module.ResolvedModule], len(s.files))
+			}
+			allResolved[file.PathKey()] = mods
+		}
+	}
+	return packageNamesFromResolutions(getSourceFile, allResolved, nil, nil, nil)
 }
 func (s *parsedBackend) sourceFilePackageNames() []PackageNameEntry {
-	if len(s.resolvedModules) == 0 {
+	if len(s.files) == 0 || (!s.lazyImports && len(s.resolvedModules) == 0) {
 		return nil
 	}
 	cs := tspath.CaseInsensitive
@@ -1128,9 +1140,13 @@ func (s *parsedBackend) sourceFilePackageNames() []PackageNameEntry {
 		cs = s.fs.CaseSensitivity()
 	}
 	var entries []PackageNameEntry
-	seen := make(map[tspath.PathKey]bool)
+	var seen map[tspath.PathKey]bool
 	for _, file := range s.files {
-		for _, imp := range file.Imports() {
+		imports := file.Imports()
+		if len(imports) == 0 {
+			continue
+		}
+		for _, imp := range imports {
 			mode := s.modeForUsageLocation(file, imp)
 			res := s.resolvedModule(file, imp.Text(), mode)
 			if res == nil || !res.IsResolved() || res.PackageId.Name == "" {
@@ -1138,6 +1154,9 @@ func (s *parsedBackend) sourceFilePackageNames() []PackageNameEntry {
 			}
 			path := cs.PathKey(res.ResolvedFileName.AsPath())
 			if !seen[path] {
+				if seen == nil {
+					seen = make(map[tspath.PathKey]bool)
+				}
 				seen[path] = true
 				entries = append(entries, PackageNameEntry{
 					Path: path,

@@ -45,10 +45,13 @@ type ProjectBuildRequest struct {
 	// OneShot opts into ephemeral per-batch source reads when PlanLoads streams
 	// a purely source-only plan (zero configured projects), allowing completed
 	// batches to release their source text as well as ASTs when the Session will
-	// not be reused for later builds. Leave false (the default) for reusable
-	// Sessions so every file count populates the Session's source-snapshot
-	// generation until InvalidateSourceSnapshots. Mixed plans with configured
-	// projects still share Session source snapshots within the run.
+	// not be reused for later builds, and enables on-demand per-file direct
+	// import resolution for source-only root loads within that one-shot
+	// generation. Leave false (the default) for reusable Sessions so every file
+	// count populates the Session's source-snapshot generation and captures
+	// direct import resolutions eagerly until InvalidateSourceSnapshots. Mixed
+	// plans with configured projects still share Session source snapshots within
+	// the run.
 	OneShot bool
 }
 

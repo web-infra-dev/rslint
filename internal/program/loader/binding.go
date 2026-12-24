@@ -523,12 +523,22 @@ func (s *Session) appendRootPrograms(
 	currentDirectory string,
 	singleThreaded bool,
 ) error {
+	return s.appendRootProgramsWithLazyImports(binding, groups, currentDirectory, singleThreaded, false)
+}
+
+func (s *Session) appendRootProgramsWithLazyImports(
+	binding *LoadResult,
+	groups [][]target.File,
+	currentDirectory string,
+	singleThreaded bool,
+	lazyImports bool,
+) error {
 	cacheASTs := s.reuseASTsEnabled()
 	for _, group := range groups {
 		sort.Slice(group, func(left, right int) bool {
 			return group[left].Path < group[right].Path
 		})
-		if err := s.appendSortedRootGroupWithCache(binding, group, nil, currentDirectory, singleThreaded, true, cacheASTs); err != nil {
+		if err := s.appendSortedRootGroupWithCache(binding, group, nil, currentDirectory, singleThreaded, true, cacheASTs, lazyImports); err != nil {
 			return err
 		}
 	}
@@ -542,7 +552,8 @@ func (s *Session) appendRootPrograms(
 // bound ASTs, whereas OneShot purely source-only streamed batches leave
 // cacheSnapshots false so each batch releases its source text upon completion.
 // knownRootPaths preserves relative path fallback resolution across the full
-// unbound target universe and metadataFS shares package.json reads.
+// unbound target universe, metadataFS shares exact-path package.json reads, and
+// lazyImports defers direct import resolution per file for OneShot loads.
 func (s *Session) appendSortedRootGroup(
 	binding *LoadResult,
 	group []target.File,
@@ -550,6 +561,7 @@ func (s *Session) appendSortedRootGroup(
 	currentDirectory string,
 	singleThreaded bool,
 	cacheSnapshots bool,
+	lazyImports bool,
 ) error {
 	return s.appendSortedRootGroupWithCache(
 		binding,
@@ -559,6 +571,7 @@ func (s *Session) appendSortedRootGroup(
 		singleThreaded,
 		cacheSnapshots,
 		false,
+		lazyImports,
 	)
 }
 
@@ -570,6 +583,7 @@ func (s *Session) appendSortedRootGroupWithCache(
 	singleThreaded bool,
 	cacheSnapshots bool,
 	cacheASTs bool,
+	lazyImports bool,
 ) error {
 	rootFileNames := make([]string, len(group))
 	for index, target := range group {
@@ -587,6 +601,7 @@ func (s *Session) appendSortedRootGroupWithCache(
 		CompilerOptions: lintprogram.SourceOnlyCompilerOptions(),
 		SingleThreaded:  singleThreaded,
 		KnownRootPaths:  knownRootPaths,
+		LazyImports:     lazyImports,
 	})
 	if err != nil {
 		return err

@@ -48,7 +48,8 @@ type ProgramLoad struct {
 // Config validation and root identity ranking are shared with BuildProjects.
 // By default, planned units reuse and populate immutable metadata and source
 // snapshots across the Session's source generation without retaining completed
-// Programs or ASTs; when request.OneShot is true on a purely source-only plan,
+// Programs or ASTs; when request.OneShot is true, source-only root loads
+// resolve direct imports lazily per file, and on a purely source-only plan
 // streamed batches read directly from the compiler filesystem view so each
 // batch also releases its source text upon completion. AST construction caches
 // are released once the final planned unit finishes loading.
@@ -234,6 +235,7 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 								cwd,
 								request.SingleThreaded,
 								cacheBatchSnapshots,
+								request.OneShot,
 							)
 							finalizeResult(&binding)
 							return binding, err
@@ -260,7 +262,7 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 						storeSourceTargetMapping(binding.LintTargetBySourcePath, file.Path, file.CanonicalPath, file)
 					}
 					if !compilerRoots && allRootsSupportedByParser(files, hostfs.VFSCaseSensitivity(s.FS())) {
-						err = s.appendRootPrograms(&binding, groupUnboundTargets(files, cwd, hostfs.VFSCaseSensitivity(s.FS())), cwd, request.SingleThreaded)
+						err = s.appendRootProgramsWithLazyImports(&binding, groupUnboundTargets(files, cwd, hostfs.VFSCaseSensitivity(s.FS())), cwd, request.SingleThreaded, request.OneShot)
 					} else {
 						err = s.appendCompatibilityPrograms(&binding, files, cwd, request.SingleThreaded)
 					}

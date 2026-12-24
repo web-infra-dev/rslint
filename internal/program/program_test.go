@@ -3889,3 +3889,198 @@ func TestContentMapperResolutionForScopedAndProjectReferences(t *testing.T) {
 		t.Fatalf("NewFromBoundSources redirected ContentMapperResolutionFor invalid: %+v", boundLibRes)
 	}
 }
+
+type probeCountingFS struct {
+	vfs.FS
+	mu              sync.Mutex
+	fileExistsCalls map[string]int
+}
+
+func (f *probeCountingFS) FileExists(path tspath.RootedFilePath) bool {
+	f.mu.Lock()
+	if f.fileExistsCalls == nil {
+		f.fileExistsCalls = make(map[string]int)
+	}
+	f.fileExistsCalls[path.AsString()]++
+	f.mu.Unlock()
+	return f.FS.FileExists(path)
+}
+
+func (f *probeCountingFS) fileExistsCount(path string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.fileExistsCalls[path]
+}
+
+func TestRootProgramLazyImportsOptInAndConcurrency(t *testing.T) {
+	t.Parallel()
+
+	t.Run("default-eager-immutable-across-manifest-edit", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		if realDir, err := filepath.EvalSymlinks(dir); err == nil {
+			dir = realDir
+		}
+		write := func(rel, content string) string {
+			full := filepath.Join(dir, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			return full
+		}
+		normDir := tspath.NormalizePath(dir)
+		mainPath := tspath.NormalizePath(write("main.ts", `import "pkg";`))
+		manifestPath := write("node_modules/pkg/package.json", `{"name":"pkg","version":"1.0.0","types":"v1.d.ts"}`)
+		v1Path := tspath.NormalizePath(write("node_modules/pkg/v1.d.ts", `export declare const v1: number;`))
+		write("node_modules/pkg/v2.d.ts", `export declare const v2: number;`)
+
+		fs := &probeCountingFS{FS: bundled.WrapFS(osvfs.FS())}
+		prog, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
+			RootFileNames:   []string{mainPath},
+			Host:            hostfs.CreateCompilerHost(normDir, fs),
+			CompilerOptions: lintprogram.SourceOnlyCompilerOptions(),
+		})
+		if err != nil {
+			t.Fatalf("NewFromRoots: %v", err)
+		}
+		if got := fs.fileExistsCount(v1Path); got == 0 {
+			t.Fatalf("default eager NewFromRoots did not resolve imports during construction (v1.d.ts probes = %d)", got)
+		}
+
+		// Mutate the on-disk manifest before the first query on prog.
+		if err := os.WriteFile(manifestPath, []byte(`{"name":"pkg","version":"2.0.0","types":"v2.d.ts"}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		sf := prog.GetSourceFile(mainPath)
+		if sf == nil {
+			t.Fatal("missing main.ts in root Program")
+		}
+		resolved := prog.GetResolvedModuleFromModuleSpecifier(sf, sf.Imports()[0])
+		if resolved == nil || !resolved.IsResolved() || resolved.ResolvedFileName.AsString() != v1Path {
+			t.Fatalf("default eager Program resolved %+v after disk edit, want %q", resolved, v1Path)
+		}
+		packages := prog.SourceFilePackageNames()
+		if len(packages) != 1 || packages[0].Name != "pkg/v1.d.ts" {
+			t.Fatalf("default eager SourceFilePackageNames = %+v, want [pkg/v1.d.ts]", packages)
+		}
+	})
+
+	t.Run("opt-in-lazy-per-file-parity-and-concurrency", func(t *testing.T) {
+		t.Parallel()
+
+		const root = "/lazy-imports-test"
+		fileA := tspath.ResolvePath(root, "src/a.ts")
+		fileB := tspath.ResolvePath(root, "src/b.ts")
+		filePlain := tspath.ResolvePath(root, "src/plain.ts")
+		fileAug := tspath.ResolvePath(root, "src/aug.ts")
+		depA := tspath.ResolvePath(root, "src/dep_a.ts")
+		depB := tspath.ResolvePath(root, "src/dep_b.ts")
+		pkgJSON := tspath.ResolvePath(root, "node_modules/pkg/package.json")
+		pkgIndex := tspath.ResolvePath(root, "node_modules/pkg/index.d.ts")
+
+		overlay := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
+			fileA:     `import "./dep_a"; import "pkg"; export const a = 1;`,
+			fileB:     `import "./dep_b"; export const b = 2;`,
+			filePlain: `export const plain = 3;`,
+			fileAug:   `export {}; declare module "pkg" { export const extra: number; }`,
+			depA:      `export const da = 1;`,
+			depB:      `export const db = 2;`,
+			pkgJSON:   `{"name":"pkg","version":"1.0.0","types":"index.d.ts"}`,
+			pkgIndex:  `export declare const p: number;`,
+		})
+		fs := &probeCountingFS{FS: overlay}
+
+		prog, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
+			RootFileNames:   []string{fileA, fileB, filePlain, fileAug},
+			Host:            hostfs.CreateCompilerHost(root, fs),
+			CompilerOptions: lintprogram.SourceOnlyCompilerOptions(),
+			LazyImports:     true,
+		})
+		if err != nil {
+			t.Fatalf("NewFromRoots(LazyImports=true): %v", err)
+		}
+
+		// Opt-in lazy construction must not resolve imports eagerly.
+		if got := fs.fileExistsCount(depA); got != 0 {
+			t.Fatalf("LazyImports NewFromRoots eagerly probed dep_a.ts %d times, want 0", got)
+		}
+		if got := fs.fileExistsCount(depB); got != 0 {
+			t.Fatalf("LazyImports NewFromRoots eagerly probed dep_b.ts %d times, want 0", got)
+		}
+		if got := fs.fileExistsCount(pkgIndex); got != 0 {
+			t.Fatalf("LazyImports NewFromRoots eagerly probed pkg/index.d.ts %d times, want 0", got)
+		}
+
+		sfA := prog.GetSourceFile(fileA)
+		sfB := prog.GetSourceFile(fileB)
+		sfPlain := prog.GetSourceFile(filePlain)
+		sfAug := prog.GetSourceFile(fileAug)
+		if sfA == nil || sfB == nil || sfPlain == nil || sfAug == nil {
+			t.Fatal("missing source files in root Program")
+		}
+
+		// Querying a.ts resolves only a.ts, leaving b.ts untouched.
+		modeA := prog.GetModeForUsageLocation(sfA, sfA.Imports()[0])
+		resA := prog.GetResolvedModule(sfA, "./dep_a", modeA)
+		if resA == nil || !resA.IsResolved() || resA.ResolvedFileName.AsString() != depA {
+			t.Fatalf("GetResolvedModule(a.ts, ./dep_a) = %+v, want %q", resA, depA)
+		}
+		if got := fs.fileExistsCount(depB); got != 0 {
+			t.Fatalf("querying a.ts resolved b.ts imports (%d probes for dep_b.ts), want 0", got)
+		}
+		if got := prog.GetResolvedModule(sfPlain, "./nonexistent", core.ResolutionModeNone); got != nil {
+			t.Fatalf("import-free file unexpectedly resolved ./nonexistent: %+v", got)
+		}
+
+		// Module augmentation string literals resolve lazily on demand.
+		augMode := prog.GetModeForUsageLocation(sfAug, sfAug.ModuleAugmentations[0])
+		resAug := prog.GetResolvedModule(sfAug, "pkg", augMode)
+		if resAug == nil || !resAug.IsResolved() || resAug.ResolvedFileName.AsString() != pkgIndex {
+			t.Fatalf("GetResolvedModule(aug.ts, pkg) = %+v, want %q", resAug, pkgIndex)
+		}
+
+		// Concurrent queries on the same Program (resolved modules + package names)
+		// must be race-free and match eager Program answers.
+		eagerProg, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
+			RootFileNames:   []string{fileA, fileB, filePlain, fileAug},
+			Host:            hostfs.CreateCompilerHost(root, overlay),
+			CompilerOptions: lintprogram.SourceOnlyCompilerOptions(),
+		})
+		if err != nil {
+			t.Fatalf("NewFromRoots(eager): %v", err)
+		}
+		wantPkgEntries := eagerProg.SourceFilePackageNames()
+
+		const workers = 8
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		errs := make(chan error, workers)
+		for range workers {
+			go func() {
+				defer wg.Done()
+				modeB := prog.GetModeForUsageLocation(sfB, sfB.Imports()[0])
+				resB := prog.GetResolvedModule(sfB, "./dep_b", modeB)
+				if resB == nil || !resB.IsResolved() || resB.ResolvedFileName.AsString() != depB {
+					errs <- fmt.Errorf("concurrent GetResolvedModule(b.ts) = %+v, want %q", resB, depB)
+					return
+				}
+				pkgEntries := prog.SourceFilePackageNames()
+				if !slices.Equal(pkgEntries, wantPkgEntries) {
+					errs <- fmt.Errorf("SourceFilePackageNames = %+v, want %+v", pkgEntries, wantPkgEntries)
+					return
+				}
+				_ = prog.PackageNamesForSourceFile(sfA)
+			}()
+		}
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			t.Fatal(err)
+		}
+	})
+}
