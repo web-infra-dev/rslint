@@ -752,8 +752,9 @@ func openingParenOfParamsPos(sourceFile *ast.SourceFile, node *ast.Node) int {
 		return af.EqualsGreaterThanToken.Pos()
 	}
 
-	paramStart := TrimNodeTextRange(sourceFile, af.Parameters.Nodes[0]).Pos()
-	if before, ok := TokenBeforePosition(sourceFile, paramStart); ok &&
+	param := af.Parameters.Nodes[0]
+	paramStart := TrimNodeTextRange(sourceFile, param).Pos()
+	if before, ok := TokenBeforeNode(sourceFile, param); ok &&
 		before.Kind == ast.KindOpenParenToken {
 		return before.Start
 	}

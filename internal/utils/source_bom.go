@@ -8,6 +8,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 )
 
@@ -31,6 +33,64 @@ type BOMSource interface {
 func SourceHasBOM(fileSystem vfs.FS, path string) bool {
 	has, err := ReadSourceBOM(fileSystem, path)
 	return err == nil && has
+}
+
+// SourceFileHasBOM reports whether file's original source began with a Unicode
+// byte order mark. Explicit BOM providers ([BOMSource] and legacy
+// SourceHasBOM(string) bool) always take precedence without touching disk or
+// scanning file.Text(). For filesystems exposing neither provider, it avoids
+// reopening unchanged, unmarked ASCII disk files whose VFS and disk identity
+// and metadata agree with the decoded text length before falling back to
+// reading the file header from disk.
+func SourceFileHasBOM(fileSystem vfs.FS, file *ast.SourceFile) bool {
+	return sourceFileHasBOM(fileSystem, file, os.Open)
+}
+
+func sourceFileHasBOM(fileSystem vfs.FS, file *ast.SourceFile, openFile func(string) (*os.File, error)) bool {
+	if fileSystem == nil || file == nil {
+		return false
+	}
+	name := file.FileName()
+	path := name.AsString()
+	if source, ok := fileSystem.(BOMSource); ok {
+		has, err := source.ReadSourceBOM(path)
+		return err == nil && has
+	}
+	if source, ok := fileSystem.(interface{ SourceHasBOM(path string) bool }); ok {
+		return source.SourceHasBOM(path)
+	}
+	if canSkipDiskBOMRead(fileSystem, name.AsPath(), path, file.Text()) {
+		return false
+	}
+	has, err := readDiskBOM(path, openFile)
+	return err == nil && has
+}
+
+func canSkipDiskBOMRead(fileSystem vfs.FS, rootedPath tspath.RootedPath, path string, text string) bool {
+	if rootedPath == "" {
+		return false
+	}
+	vfsInfo := fileSystem.Stat(rootedPath)
+	if vfsInfo == nil || vfsInfo.Sys() == nil || vfsInfo.Size() != int64(len(text)) {
+		return false
+	}
+	if !sourceIsASCII(text) {
+		return false
+	}
+	diskInfo, err := os.Stat(path)
+	return err == nil &&
+		os.SameFile(vfsInfo, diskInfo) &&
+		vfsInfo.Size() == diskInfo.Size() &&
+		vfsInfo.ModTime().Equal(diskInfo.ModTime())
+}
+
+func sourceIsASCII(text string) bool {
+	for i := range len(text) {
+		if text[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
 }
 
 // ReadSourceBOM asks the VFS layer that supplied the text, or probes the

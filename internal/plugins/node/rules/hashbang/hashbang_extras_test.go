@@ -1,19 +1,25 @@
 package hashbang
 
 import (
+	"os"
 	"reflect"
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/bundled"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
+	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	"github.com/web-infra-dev/rslint/internal/plugins/node/nodeutil"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
+	"github.com/web-infra-dev/rslint/internal/testutil"
 	"github.com/web-infra-dev/rslint/internal/testutil/txtarfs"
+	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 	"github.com/web-infra-dev/rslint/internal/utils/packagejson"
 )
@@ -344,4 +350,94 @@ func TestHashbangEditDemand(t *testing.T) {
 	}
 	// A context without source services does not attempt host filesystem IO.
 	HashbangRule.Run(rule.RuleContext{}, nil)
+}
+
+type legacyEditorBOMFileSystem struct {
+	vfs.FS
+	overlay vfs.FS
+}
+
+func (f legacyEditorBOMFileSystem) ReadFile(path tspath.RootedFilePath) (string, bool) {
+	return f.overlay.ReadFile(path)
+}
+
+func (f legacyEditorBOMFileSystem) SourceHasBOM(path string) bool {
+	return utils.SourceHasBOM(f.overlay, path)
+}
+
+func TestHashbangBOMProvidersOverrideDiskFastPath(t *testing.T) {
+	t.Parallel()
+
+	dir := tspath.NormalizePath(t.TempDir())
+	name := tspath.ResolvePath(dir, "cli.js")
+	const text = "#!/usr/bin/env node\nhello();"
+	if err := os.WriteFile(name, []byte(text), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tspath.ResolvePath(dir, "package.json"), []byte(`{"name":"cli","bin":"cli.js"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	disk := bundled.WrapFS(osvfs.FS())
+	overlay := hostfs.NewOverlayVFS(disk, map[string]string{name: utils.BOM + text})
+	for _, tc := range []struct {
+		label string
+		fs    vfs.FS
+	}{
+		{label: "BOMSource", fs: overlay},
+		{label: "legacy-SourceHasBOM", fs: legacyEditorBOMFileSystem{FS: disk, overlay: overlay}},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			t.Parallel()
+			raw, err := hostfs.CreateProgramFromOptionsLenient(
+				true,
+				&core.CompilerOptions{AllowJs: core.TSTrue, NoEmit: core.TSTrue},
+				[]string{name},
+				hostfs.CreateCompilerHost(dir, tc.fs),
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+			p := lintprogram.NewFromCompiler(raw)
+			sf := p.GetSourceFile(name)
+			if sf == nil || sf.Text() != text {
+				t.Fatalf("unexpected source file text: %v", sf)
+			}
+			orig, err := utils.RestoreSourceBOM(p.FS(), name, sf.Text())
+			if err != nil || orig != utils.BOM+text {
+				t.Fatalf("RestoreSourceBOM = (%q, %v), want (%q, nil)", orig, err, utils.BOM+text)
+			}
+			if !ruleruntime.NewSourceBOMForFile(p.FS(), sf).Value() {
+				t.Fatal("NewSourceBOMForFile().Value() = false, want true")
+			}
+
+			var diags []rule.RuleDiagnostic
+			ran := false
+			testutil.LintProgram(t, testutil.LintProgramOptions{
+				Program: p,
+				Files:   []string{name},
+				GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+					return []rule.ConfiguredRule{{
+						Name:     HashbangRule.Name,
+						Severity: rule.SeverityError,
+						Run: func(ctx rule.RuleContext) rule.RuleListeners {
+							ran = true
+							return HashbangRule.Run(ctx, nil)
+						},
+					}}
+				},
+				OnDiagnostic: func(d rule.RuleDiagnostic) { diags = append(diags, d) },
+			})
+			if !ran {
+				t.Fatal("hashbang rule did not run")
+			}
+			if len(diags) != 1 || diags[0].Message.Id != "unexpectedBOM" {
+				t.Fatalf("diagnostics = %+v, want single unexpectedBOM", diags)
+			}
+			fixes := diags[0].Fixes()
+			if len(fixes) != 1 || fixes[0].Range != core.NewTextRange(-1, 0) || fixes[0].Text != "" {
+				t.Fatalf("unexpectedBOM fixes = %+v, want remove [-1, 0)", fixes)
+			}
+		})
+	}
 }

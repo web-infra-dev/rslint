@@ -51,6 +51,7 @@ type programRunOptions struct {
 	Timing               *TimingCollector
 	reservation          *programReservation
 	checkerFreeWorkers   int
+	diagnosticCollector  *diagnosticCollector
 }
 
 // Keep checker-free lint shards large enough to amortize their goroutine,
@@ -221,6 +222,17 @@ func isAssignmentPatternBinary(expr *ast.BinaryExpression) bool {
 	return false
 }
 
+// wrapTimedListener attributes one listener's wall time to *duration. Keeping
+// closure creation out of the rule-registration loop avoids Go 1.22+ per-iteration
+// loop-variable heap allocation when timing is disabled.
+func wrapTimedListener(listener func(node *ast.Node), duration *time.Duration) func(node *ast.Node) {
+	return func(node *ast.Node) {
+		start := time.Now()
+		listener(node)
+		*duration += time.Since(start)
+	}
+}
+
 // runLintRulesInProgram executes the files and rules already frozen for one
 // Program. It does not perform target discovery, filtering, or rule resolution.
 //
@@ -262,15 +274,20 @@ func runLintRulesInProgramWithAutofix(
 	// comments, DisableManager, and rule contexts are per-file. The listener
 	// registry belongs to the calling checker-shard task and is empty on entry;
 	// reset clears all captured per-file state before the next serial file.
-	lintFile := func(fileIndex int, chk *checker.Checker, registeredListeners *listenerRegistry) {
+	lintFile := func(
+		fileIndex int,
+		chk *checker.Checker,
+		registeredListeners *listenerRegistry,
+		shardConsumer rule.DiagnosticConsumer,
+	) {
 		filePlan := &filesToLint[fileIndex]
 		file := filePlan.file
 		rules := filePlan.rules.native
-		fileConsumer := consumer
+		fileConsumer := shardConsumer
 		fileProgram := sourceProgram
 		var tracker *program.ExternalReadTracker
 		if slot.shouldRecord(fileIndex) {
-			fileConsumer, fileProgram, tracker = slot.record.files[fileIndex].begin(consumer, sourceProgram, file)
+			fileConsumer, fileProgram, tracker = slot.record.files[fileIndex].begin(shardConsumer, sourceProgram, file)
 		}
 
 		// Per-rule durations for this file, parallel to rules. Listeners are
@@ -316,7 +333,7 @@ func runLintRulesInProgramWithAutofix(
 		// The mark is gone from the text by the time the file is parsed, so
 		// answering means going back to whatever produced that text; a file no
 		// rule asks about never does.
-		sourceBOM := ruleruntime.NewSourceBOM(sourceProgram.FS(), file.FileName().AsString())
+		sourceBOM := ruleruntime.NewSourceBOMForFile(sourceProgram.FS(), file)
 		fileCache := rule.NewFileCacheWithEnvironment(opts.Cwd, filePlan.rules.environment)
 		fileCache.Options = &filePlan.rules.options
 		baseContext := program.BindContext(rule.RuleContext{
@@ -352,12 +369,7 @@ func runLintRulesInProgramWithAutofix(
 
 			for kind, listener := range ruleListeners {
 				if ruleDurations != nil {
-					inner := listener
-					listener = func(node *ast.Node) {
-						start := time.Now()
-						inner(node)
-						ruleDurations[ruleIndex] += time.Since(start)
-					}
+					listener = wrapTimedListener(listener, &ruleDurations[ruleIndex])
 				}
 				registeredListeners.add(kind, listener)
 			}
@@ -563,6 +575,7 @@ func runLintRulesInProgramWithAutofix(
 	ctx := context.Background()
 	checkerGroups := make(map[*checker.Checker][]int)
 	checkerFreeGeneration := true
+	reusedBuf := shardDiagnosticBuffer{collector: opts.diagnosticCollector}
 	for fileIndex := range filesToLint {
 		filePlan := &filesToLint[fileIndex]
 		file := filePlan.file
@@ -586,8 +599,14 @@ func runLintRulesInProgramWithAutofix(
 		}
 		if slot != nil && fileIndex < len(slot.reusableFiles) {
 			if reusable := slot.reusableFiles[fileIndex]; reusable != nil {
-				for _, cached := range reusable.diagnostics {
-					consumer.Report(cached.materialize(file))
+				if reusedBuf.collector != nil {
+					for _, cached := range reusable.diagnostics {
+						reusedBuf.add(cached.materialize(file))
+					}
+				} else {
+					for _, cached := range reusable.diagnostics {
+						consumer.Report(cached.materialize(file))
+					}
 				}
 				rec := &slot.record.files[fileIndex]
 				rec.bomObserved = reusable.bomObserved
@@ -604,6 +623,7 @@ func runLintRulesInProgramWithAutofix(
 		release()
 		checkerGroups[chk] = append(checkerGroups[chk], fileIndex)
 	}
+	reusedBuf.flush()
 
 	shards := make([]lintShard, 0, len(checkerGroups))
 	for chk, tasks := range checkerGroups {
@@ -636,6 +656,13 @@ func runLintRulesInProgramWithAutofix(
 	for _, shard := range shards {
 		wg.Queue(func() {
 			defer opts.reservation.done()
+			shardConsumer := consumer
+			var shardBuf shardDiagnosticBuffer
+			if opts.diagnosticCollector != nil {
+				shardBuf.collector = opts.diagnosticCollector
+				shardConsumer = shardBuf.consumer(consumer.Demand)
+				defer shardBuf.flush()
+			}
 			registeredListeners := newListenerRegistry()
 			chk := shard.checker
 			if chk != nil {
@@ -644,7 +671,7 @@ func runLintRulesInProgramWithAutofix(
 				defer done()
 			}
 			for _, fileIndex := range shard.files {
-				lintFile(fileIndex, chk, registeredListeners)
+				lintFile(fileIndex, chk, registeredListeners, shardConsumer)
 			}
 		})
 	}

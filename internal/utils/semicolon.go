@@ -119,7 +119,7 @@ func NeedsSemicolonBefore(
 	if !ok || isEmbeddedStatement(stmt) {
 		return false
 	}
-	previous, ok := TokenBeforePosition(sourceFile, nodeStart)
+	previous, ok := TokenBeforeNode(sourceFile, stmt)
 	if !ok || !ecmascript.ContainsLineTerminator(sourceFile.Text(), previous.End, nodeStart) {
 		return false
 	}

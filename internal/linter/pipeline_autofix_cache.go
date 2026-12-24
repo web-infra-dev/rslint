@@ -233,7 +233,7 @@ func (c *autofixNativeCache) matchProject(
 		}
 		path := fp.file.FileName().AsString()
 		if projectTargetPath(targetPath, path) != cached.targetPath || c.isChangedPath(cached.targetPath) ||
-			(cached.bomObserved && ruleruntime.NewSourceBOM(plan.program.FS(), path).Value() != cached.hadBOM) {
+			(cached.bomObserved && ruleruntime.NewSourceBOMForFile(plan.program.FS(), fp.file).Value() != cached.hadBOM) {
 			return nil
 		}
 	}
@@ -243,6 +243,7 @@ func (c *autofixNativeCache) matchProject(
 func (c *autofixNativeCache) matchPureSyntaxFile(
 	prog *program.Program,
 	file *autofixFileRecord,
+	sourceFile *ast.SourceFile,
 	rawPath string,
 ) *autofixPureFileRecord {
 	if len(c.prev.pureFiles) == 0 || c.isChangedPath(file.targetPath) || c.isChangedPath(rawPath) {
@@ -260,7 +261,7 @@ func (c *autofixNativeCache) matchPureSyntaxFile(
 		entry.metadata != file.metadata {
 		return nil
 	}
-	if entry.bomObserved && ruleruntime.NewSourceBOM(prog.FS(), rawPath).Value() != entry.hadBOM {
+	if entry.bomObserved && ruleruntime.NewSourceBOMForFile(prog.FS(), sourceFile).Value() != entry.hadBOM {
 		return nil
 	}
 	return entry
@@ -405,7 +406,7 @@ func (c *autofixNativeCache) beginObservation(
 			file.pureCandidate = true
 			file.metadata = prog.SourceFileMetadata(fp.file)
 			if canReuse {
-				if matched := c.matchPureSyntaxFile(prog, file, path); matched != nil {
+				if matched := c.matchPureSyntaxFile(prog, file, fp.file, path); matched != nil {
 					if slot.reusableFiles == nil {
 						slot.reusableFiles = make([]*autofixPureFileRecord, len(progPlan.files))
 					}

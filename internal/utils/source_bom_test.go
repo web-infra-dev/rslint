@@ -9,13 +9,19 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"testing/iotest"
 	"testing/synctest"
 	"time"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	"github.com/microsoft/TypeScript/tsc/shim/vfs"
+	"github.com/microsoft/TypeScript/tsc/shim/vfs/cachedvfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 )
 
@@ -273,6 +279,114 @@ func TestDiskBOMRetryStopsWhileAnotherOpenIsBlocked(t *testing.T) {
 			}
 		default:
 			t.Fatal("descriptor recovery waited indefinitely for an unrelated open")
+		}
+	})
+}
+
+type testBOMSourceFS struct {
+	vfs.FS
+	hasBOM    bool
+	bomCalls  atomic.Int64
+	statCalls atomic.Int64
+}
+
+func (f *testBOMSourceFS) ReadSourceBOM(string) (bool, error) {
+	f.bomCalls.Add(1)
+	return f.hasBOM, nil
+}
+
+func (f *testBOMSourceFS) Stat(path tspath.RootedPath) vfs.FileInfo {
+	f.statCalls.Add(1)
+	return f.FS.Stat(path)
+}
+
+type testLegacyBOMFileSystem struct {
+	vfs.FS
+	hasBOM    bool
+	bomCalls  atomic.Int64
+	statCalls atomic.Int64
+}
+
+func (f *testLegacyBOMFileSystem) SourceHasBOM(string) bool {
+	f.bomCalls.Add(1)
+	return f.hasBOM
+}
+
+func (f *testLegacyBOMFileSystem) Stat(path tspath.RootedPath) vfs.FileInfo {
+	f.statCalls.Add(1)
+	return f.FS.Stat(path)
+}
+
+func TestSourceFileHasBOMPrecedenceAndFastPath(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	const text = "export const value = 1;\n"
+	cleanPath := writeTestFile(t, dir, "clean.ts", []byte(text))
+	markedPath := writeTestFile(t, dir, "marked.ts", []byte(BOM+text))
+	utf16EqualPath := writeTestFile(t, dir, "utf16-equal.ts", []byte{0xFF, 0xFE, 0xE5, 0x65, 0x2C, 0x67}) // UTF-16LE BOM + "日本" (6 bytes == len("日本"))
+
+	parse := func(path string, decoded string) *ast.SourceFile {
+		return parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: tspath.RootedFilePathFromAbsolute(path),
+			PathKey:  tspath.PathKey(path),
+		}, decoded, core.ScriptKindTS)
+	}
+
+	t.Run("BOMSource takes precedence over disk size match", func(t *testing.T) {
+		t.Parallel()
+		fs := &testBOMSourceFS{FS: osvfs.FS(), hasBOM: true}
+		var opens atomic.Int64
+		got := sourceFileHasBOM(fs, parse(cleanPath, text), func(p string) (*os.File, error) {
+			opens.Add(1)
+			return os.Open(p)
+		})
+		if !got || fs.bomCalls.Load() != 1 || fs.statCalls.Load() != 0 || opens.Load() != 0 {
+			t.Fatalf("got=%v bomCalls=%d statCalls=%d opens=%d, want true/1/0/0",
+				got, fs.bomCalls.Load(), fs.statCalls.Load(), opens.Load())
+		}
+	})
+
+	t.Run("legacy SourceHasBOM takes precedence over disk size match", func(t *testing.T) {
+		t.Parallel()
+		fs := &testLegacyBOMFileSystem{FS: osvfs.FS(), hasBOM: true}
+		var opens atomic.Int64
+		got := sourceFileHasBOM(fs, parse(cleanPath, text), func(p string) (*os.File, error) {
+			opens.Add(1)
+			return os.Open(p)
+		})
+		if !got || fs.bomCalls.Load() != 1 || fs.statCalls.Load() != 0 || opens.Load() != 0 {
+			t.Fatalf("got=%v bomCalls=%d statCalls=%d opens=%d, want true/1/0/0",
+				got, fs.bomCalls.Load(), fs.statCalls.Load(), opens.Load())
+		}
+	})
+
+	t.Run("plain disk FS skips open on unchanged unmarked ASCII file", func(t *testing.T) {
+		t.Parallel()
+		fs := cachedvfs.From(osvfs.FS())
+		var opens atomic.Int64
+		got := sourceFileHasBOM(fs, parse(cleanPath, text), func(p string) (*os.File, error) {
+			opens.Add(1)
+			return os.Open(p)
+		})
+		if got || opens.Load() != 0 {
+			t.Fatalf("got=%v opens=%d, want false/0", got, opens.Load())
+		}
+	})
+
+	t.Run("plain disk FS opens marked and equal-length non-ASCII UTF-16 files", func(t *testing.T) {
+		t.Parallel()
+		fs := cachedvfs.From(osvfs.FS())
+		var opens atomic.Int64
+		openSpy := func(p string) (*os.File, error) {
+			opens.Add(1)
+			return os.Open(p)
+		}
+		if !sourceFileHasBOM(fs, parse(markedPath, text), openSpy) || opens.Load() != 1 {
+			t.Fatalf("marked file expected true with 1 open, got opens=%d", opens.Load())
+		}
+		if !sourceFileHasBOM(fs, parse(utf16EqualPath, "日本"), openSpy) || opens.Load() != 2 {
+			t.Fatalf("equal-length UTF-16 file expected true with 2 opens, got opens=%d", opens.Load())
 		}
 	})
 }

@@ -1,7 +1,9 @@
 package jsx_tag_spacing
 
 import (
+	"runtime"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -258,5 +260,34 @@ func TestJsxTagSpacingSchema(t *testing.T) {
 		{map[string]any{}, map[string]any{}},
 	} {
 		assert.Assert(t, ruleschema.Validate(JsxTagSpacingRule.Schema, options) != nil, "options: %#v", options)
+	}
+}
+
+func TestJsxTagSpacingWideJSX(t *testing.T) {
+	var alloc2048, alloc4096 uint64
+	for _, count := range []int{2048, 4096} {
+		code := "const x = <div>" + strings.Repeat("<i></i>", count) + "</div>;"
+		runtime.GC()
+		var start, end runtime.MemStats
+		runtime.ReadMemStats(&start)
+		got := collectDiagnostics(t, code, map[string]any{"beforeClosing": "never"}, rule.EditDemandNone)
+		runtime.ReadMemStats(&end)
+		delta := end.TotalAlloc - start.TotalAlloc
+		t.Logf("siblings=%d input=%d diagnostics=%d TotalAlloc delta=%d (%.2f MiB)", count, len(code), len(got), delta, float64(delta)/1048576)
+		assert.Equal(t, len(got), 0)
+		if count == 2048 {
+			alloc2048 = delta
+		} else {
+			alloc4096 = delta
+		}
+	}
+	// Allocations must scale linearly rather than quadratically (previous
+	// quadratic regression reached ~80 MiB at 2048 and ~420 MiB at 4096).
+	if alloc4096 > 64*1024*1024 {
+		t.Fatalf("4096-sibling lint allocated %.2f MiB, want bounded linear allocations (<= 64 MiB)", float64(alloc4096)/1048576)
+	}
+	if alloc2048 > 0 && alloc4096 > alloc2048*3 {
+		t.Fatalf("wide JSX allocations grew faster than linearly: 2048=%.2f MiB, 4096=%.2f MiB",
+			float64(alloc2048)/1048576, float64(alloc4096)/1048576)
 	}
 }

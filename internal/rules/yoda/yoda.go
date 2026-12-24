@@ -330,7 +330,7 @@ func isAscendingRange(lowNode, highNode *ast.Node) bool {
 // optional wrapper, so they never produce one.
 func isParenWrapped(sf *ast.SourceFile, node *ast.Node) bool {
 	nodeRange := utils.TrimNodeTextRange(sf, node)
-	before, ok := utils.TokenBeforePosition(sf, nodeRange.Pos())
+	before, ok := utils.TokenBeforeNode(sf, node)
 	if !ok || before.Text != "(" {
 		return false
 	}
@@ -435,7 +435,7 @@ func buildFlippedText(sf *ast.SourceFile, node *ast.Node) string {
 
 	flipped := rightText + textBeforeOperator + flippedOperator + textAfterOperator + leftText
 
-	tokenBefore, hasTokenBefore := utils.TokenBeforePosition(sf, nodeRange.Pos())
+	tokenBefore, hasTokenBefore := utils.TokenBeforeNode(sf, node)
 	tokenAfter, hasTokenAfter := utils.TokenAtOrAfter(sf, nodeRange.End())
 
 	prefix := ""

@@ -507,7 +507,7 @@ func (r *builtinReporter) reportEnforceNew(node *ast.Node, name string) {
 		if !r.canReplace(node, name) {
 			return nil
 		}
-		return []rule.RuleFix{enforceNewFix(r.ctx.SourceFile, nodeRange)}
+		return []rule.RuleFix{enforceNewFix(r.ctx.SourceFile, node, nodeRange)}
 	})
 }
 
@@ -549,7 +549,7 @@ func (r *builtinReporter) reportDateCall(node *ast.Node, call *ast.CallExpressio
 			if !r.canReplace(node, "Date") {
 				return nil
 			}
-			return []rule.RuleFix{dateFix(r.ctx.SourceFile, nodeRange)}
+			return []rule.RuleFix{dateFix(r.ctx.SourceFile, node, nodeRange)}
 		})
 		return
 	}
@@ -560,22 +560,22 @@ func (r *builtinReporter) reportDateCall(node *ast.Node, call *ast.CallExpressio
 		}
 		return []rule.RuleSuggestion{{
 			Message:  rule.RuleMessage{Id: messageIDSuggestionDate, Description: messageDateSuggestion},
-			FixesArr: []rule.RuleFix{dateFix(r.ctx.SourceFile, nodeRange)},
+			FixesArr: []rule.RuleFix{dateFix(r.ctx.SourceFile, node, nodeRange)},
 		}}
 	})
 }
 
-func dateFix(sourceFile *ast.SourceFile, nodeRange core.TextRange) rule.RuleFix {
+func dateFix(sourceFile *ast.SourceFile, node *ast.Node, nodeRange core.TextRange) rule.RuleFix {
 	replacement := replacementStringNewDateCall
-	if utils.NeedsLeadingSpaceBefore(sourceFile, nodeRange.Pos(), replacement) {
+	if utils.NeedsLeadingSpaceBeforeNode(sourceFile, node, replacement) {
 		replacement = " " + replacement
 	}
 	return rule.RuleFixReplaceRange(nodeRange, replacement)
 }
 
-func enforceNewFix(sourceFile *ast.SourceFile, nodeRange core.TextRange) rule.RuleFix {
+func enforceNewFix(sourceFile *ast.SourceFile, node *ast.Node, nodeRange core.TextRange) rule.RuleFix {
 	text := "new "
-	if utils.NeedsLeadingSpaceBefore(sourceFile, nodeRange.Pos(), text) {
+	if utils.NeedsLeadingSpaceBeforeNode(sourceFile, node, text) {
 		text = " " + text
 	}
 	return rule.RuleFixReplaceRange(core.NewTextRange(nodeRange.Pos(), nodeRange.Pos()), text)

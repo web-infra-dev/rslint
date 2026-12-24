@@ -4,7 +4,6 @@ import (
 	_ "embed"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
@@ -256,10 +255,10 @@ func needsParens(previousNode, replacement *ast.Node) bool {
 }
 
 // maybePrefixSpace returns replacement with a single leading space
-// prepended when inserting it at replaceRange.Pos() would merge with the
+// prepended when replacing node with replacement would merge with the
 // immediately preceding token.
-func maybePrefixSpace(sourceFile *ast.SourceFile, replaceRange core.TextRange, replacement string) string {
-	if utils.NeedsLeadingSpaceBefore(sourceFile, replaceRange.Pos(), replacement) {
+func maybePrefixSpace(sourceFile *ast.SourceFile, node *ast.Node, replacement string) string {
+	if utils.NeedsLeadingSpaceBeforeNode(sourceFile, node, replacement) {
 		return " " + replacement
 	}
 	return replacement
@@ -293,7 +292,7 @@ func buildNegationFix(ctx rule.RuleContext, outerUnary *ast.Node) []rule.RuleFix
 		return []rule.RuleFix{rule.RuleFixReplace(ctx.SourceFile, outerUnary, "("+argText+")")}
 	}
 
-	return []rule.RuleFix{rule.RuleFixReplace(ctx.SourceFile, outerUnary, maybePrefixSpace(ctx.SourceFile, replaceRange, argText))}
+	return []rule.RuleFix{rule.RuleFixReplace(ctx.SourceFile, outerUnary, maybePrefixSpace(ctx.SourceFile, outerUnary, argText))}
 }
 
 // buildCallFix returns the fix for a redundant `Boolean(...)` call.
@@ -319,13 +318,13 @@ func buildCallFix(ctx rule.RuleContext, callNode *ast.Node) []rule.RuleFix {
 			if utils.HasCommentInSpan(ctx.Comments.All(), parentRange.Pos(), parentRange.End()) {
 				return nil
 			}
-			return []rule.RuleFix{rule.RuleFixReplace(ctx.SourceFile, parent, maybePrefixSpace(ctx.SourceFile, parentRange, "true"))}
+			return []rule.RuleFix{rule.RuleFixReplace(ctx.SourceFile, parent, maybePrefixSpace(ctx.SourceFile, parent, "true"))}
 		}
 
 		if utils.HasCommentInSpan(ctx.Comments.All(), callRange.Pos(), callRange.End()) {
 			return nil
 		}
-		return []rule.RuleFix{rule.RuleFixReplace(ctx.SourceFile, callNode, maybePrefixSpace(ctx.SourceFile, callRange, "false"))}
+		return []rule.RuleFix{rule.RuleFixReplace(ctx.SourceFile, callNode, maybePrefixSpace(ctx.SourceFile, callNode, "false"))}
 	}
 
 	if argCount == 1 {
@@ -342,7 +341,7 @@ func buildCallFix(ctx rule.RuleContext, callNode *ast.Node) []rule.RuleFix {
 		if needsParens(callNode, inner) {
 			return []rule.RuleFix{rule.RuleFixReplace(ctx.SourceFile, callNode, "("+argText+")")}
 		}
-		return []rule.RuleFix{rule.RuleFixReplace(ctx.SourceFile, callNode, maybePrefixSpace(ctx.SourceFile, callRange, argText))}
+		return []rule.RuleFix{rule.RuleFixReplace(ctx.SourceFile, callNode, maybePrefixSpace(ctx.SourceFile, callNode, argText))}
 	}
 
 	// Two or more arguments: unsafe to drop, skip the fix.

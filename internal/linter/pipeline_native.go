@@ -97,8 +97,98 @@ func prepareNativeObservation(
 	return work, nil
 }
 
-// runNativeObservation projects sources before the result channel can become
-// an AST owner. Fix planning keeps exact source identity until text freezing.
+// diagnosticCollector gathers diagnostics from concurrent lint shards with
+// zero per-diagnostic synchronization. Each shard accumulates into a private
+// shardDiagnosticBuffer and hands its slice off once under a brief mutex lock
+// on exit.
+type diagnosticCollector struct {
+	mu           sync.Mutex
+	batches      [][]rule.RuleDiagnostic
+	total        int
+	detachSource bool
+}
+
+func (c *diagnosticCollector) appendBatch(batch []rule.RuleDiagnostic) {
+	if len(batch) == 0 {
+		return
+	}
+	c.mu.Lock()
+	c.batches = append(c.batches, batch)
+	c.total += len(batch)
+	c.mu.Unlock()
+}
+
+func (c *diagnosticCollector) reportSingle(diagnostic rule.RuleDiagnostic) {
+	if c.detachSource {
+		diagnostic.SourceFile = diagnosticTextSource(diagnostic.SourceFile)
+	}
+	c.appendBatch([]rule.RuleDiagnostic{diagnostic})
+}
+
+func (c *diagnosticCollector) take() []rule.RuleDiagnostic {
+	batches := c.batches
+	total := c.total
+	c.batches = nil
+	c.total = 0
+	switch len(batches) {
+	case 0:
+		return nil
+	case 1:
+		return batches[0]
+	default:
+		merged := make([]rule.RuleDiagnostic, 0, total)
+		for _, batch := range batches {
+			merged = append(merged, batch...)
+		}
+		return merged
+	}
+}
+
+// shardDiagnosticBuffer is owned exclusively by one serial shard or replay
+// loop and flushes its accumulated diagnostics to collector once on exit.
+type shardDiagnosticBuffer struct {
+	collector *diagnosticCollector
+	batch     []rule.RuleDiagnostic
+}
+
+func (b *shardDiagnosticBuffer) add(diagnostic rule.RuleDiagnostic) {
+	if b.collector.detachSource {
+		diagnostic.SourceFile = diagnosticTextSource(diagnostic.SourceFile)
+	}
+	b.batch = append(b.batch, diagnostic)
+}
+
+func (b *shardDiagnosticBuffer) report(diagnostic rule.RuleDiagnostic) {
+	b.batch = append(b.batch, diagnostic)
+}
+
+func (b *shardDiagnosticBuffer) reportDetached(diagnostic rule.RuleDiagnostic) {
+	diagnostic.SourceFile = diagnosticTextSource(diagnostic.SourceFile)
+	b.batch = append(b.batch, diagnostic)
+}
+
+func (b *shardDiagnosticBuffer) consumer(demand rule.EditDemand) rule.DiagnosticConsumer {
+	report := b.report
+	if b.collector.detachSource {
+		report = b.reportDetached
+	}
+	return rule.DiagnosticConsumer{
+		Demand: demand,
+		Report: report,
+	}
+}
+
+func (b *shardDiagnosticBuffer) flush() {
+	if b.collector == nil || len(b.batch) == 0 {
+		return
+	}
+	b.collector.appendBatch(b.batch)
+	b.batch = nil
+}
+
+// runNativeObservation projects sources at report time inside each shard so
+// completed Programs never stay reachable through buffered diagnostics. Fix
+// planning keeps exact source identity until text freezing.
 func runNativeObservation(ctx context.Context, work *nativeObservationWork) (nativeObservationUnit, error) {
 	if err := ctx.Err(); err != nil {
 		return nativeObservationUnit{}, err
@@ -106,42 +196,28 @@ func runNativeObservation(ctx context.Context, work *nativeObservationWork) (nat
 	syntacticDiagnostics := work.diagnostics
 	work.diagnostics = nil
 	var diagnostics []rule.RuleDiagnostic
+	var collector *diagnosticCollector
 	consumer := rule.DiagnosticConsumer{Demand: work.demand}
-	var diagnosticsWait sync.WaitGroup
-	finishDiagnostics := func() {}
 	if work.execution.options.SingleThreaded {
-		consumer.Report = func(diagnostic rule.RuleDiagnostic) {
-			diagnostics = append(diagnostics, diagnostic)
-		}
-	} else {
-		diagnosticsChannel := make(chan rule.RuleDiagnostic, 4096)
-		diagnosticsWait.Add(1)
-		go func() {
-			defer diagnosticsWait.Done()
-			for diagnostic := range diagnosticsChannel {
+		if work.preserveSourceIdentity {
+			consumer.Report = func(diagnostic rule.RuleDiagnostic) {
 				diagnostics = append(diagnostics, diagnostic)
 			}
-		}()
-		consumer.Report = func(diagnostic rule.RuleDiagnostic) {
-			diagnosticsChannel <- diagnostic
+		} else {
+			consumer.Report = func(diagnostic rule.RuleDiagnostic) {
+				diagnostic.SourceFile = diagnosticTextSource(diagnostic.SourceFile)
+				diagnostics = append(diagnostics, diagnostic)
+			}
 		}
-		finishDiagnostics = func() {
-			close(diagnosticsChannel)
-			diagnosticsWait.Wait()
-		}
+	} else {
+		collector = &diagnosticCollector{detachSource: !work.preserveSourceIdentity}
+		work.execution.options.diagnosticCollector = collector
+		consumer.Report = collector.reportSingle
 	}
-	if !work.preserveSourceIdentity {
-		report := consumer.Report
-		consumer.Report = func(diagnostic rule.RuleDiagnostic) {
-			diagnostic.SourceFile = diagnosticTextSource(diagnostic.SourceFile)
-			report(diagnostic)
-		}
-	}
-	var finishOnce sync.Once
-	finish := func() { finishOnce.Do(finishDiagnostics) }
-	defer finish()
 	lintResult, typeDiagnostics := work.execution.run(consumer)
-	finish()
+	if collector != nil {
+		diagnostics = collector.take()
+	}
 
 	for _, group := range [][]rule.RuleDiagnostic{syntacticDiagnostics, diagnostics} {
 		for index := range group {
