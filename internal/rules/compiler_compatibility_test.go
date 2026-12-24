@@ -726,15 +726,7 @@ function unreachableForOf() { for (const value of (() => { throw 1; })()) { cons
 	if fixedPairs := assertAutofixesReparseCleanly(t, rawFiles, compilerProgram.Options(), diagsAll); fixedPairs == 0 {
 		t.Fatal("compiler_compatibility fixture unexpectedly produced 0 autofixes")
 	}
-	// Exact pre-existing JS-core no-unused-vars removeVar edits on TS-only
-	// InterfaceDeclaration names (tracked for removal once no-unused-vars is fixed).
-	compatKnownBrokenSuggestions := []knownBrokenSuggestionKey{
-		{file: "compiler-compatibility.tsx", ruleName: "no-unused-vars", messageID: "removeVar", description: "Remove unused variable 'Normal'.", pos: 53, end: 59, fixText: ""},
-		{file: "compiler-compatibility.tsx", ruleName: "no-unused-vars", messageID: "removeVar", description: "Remove unused variable 'Called'.", pos: 159, end: 165, fixText: ""},
-		{file: "compiler-compatibility.tsx", ruleName: "no-unused-vars", messageID: "removeVar", description: "Remove unused variable 'Parenthesized'.", pos: 205, end: 218, fixText: ""},
-		{file: "compiler-compatibility.tsx", ruleName: "no-unused-vars", messageID: "removeVar", description: "Remove unused variable 'Indexed'.", pos: 258, end: 265, fixText: ""},
-	}
-	if verifiedSuggestions := assertSuggestionsReparseCleanly(t, rawFiles, compilerProgram.Options(), diagsAll, compatKnownBrokenSuggestions); verifiedSuggestions == 0 {
+	if verifiedSuggestions := assertSuggestionsReparseCleanly(t, rawFiles, compilerProgram.Options(), diagsAll, nil); verifiedSuggestions == 0 {
 		t.Fatal("compiler_compatibility fixture unexpectedly produced 0 verifiable suggestions")
 	}
 
@@ -765,19 +757,10 @@ func TestAllRulesAdversarialCorpus(t *testing.T) {
 		false,
 	)
 
-	// Exact pre-existing JS-core no-unused-vars removeVar edits on TS-only
-	// TypeParameter / EnumMember names (remove once no-unused-vars is fixed).
-	strictKnownBrokenRemoveVar := []knownBrokenSuggestionKey{
-		{file: "core.ts", ruleName: "no-unused-vars", messageID: "removeVar", description: "Remove unused variable 'T'.", pos: 585, end: 586, fixText: ""},
-		{file: "types.ts", ruleName: "no-unused-vars", messageID: "removeVar", description: "Remove unused variable 'Idle'.", pos: 243, end: 247, fixText: ""},
-		{file: "types.ts", ruleName: "no-unused-vars", messageID: "removeVar", description: "Remove unused variable 'None'.", pos: 333, end: 337, fixText: ""},
-		{file: "types.ts", ruleName: "no-unused-vars", messageID: "removeVar", description: "Remove unused variable 'Write'.", pos: 358, end: 367, fixText: ""},
-	}
 	// Upstream @typescript-eslint/no-unnecessary-type-conversion unconditionally
 	// offers a TS-only `satisfies` suggestion even when run on an allowJs .js file.
-	strictTypedKnownBrokenSuggestions := append(
-		slices.Clone(strictKnownBrokenRemoveVar),
-		knownBrokenSuggestionKey{
+	strictTypedKnownBrokenSuggestions := []knownBrokenSuggestionKey{
+		{
 			file:        "script.js",
 			ruleName:    "@typescript-eslint/no-unnecessary-type-conversion",
 			messageID:   "suggestSatisfies",
@@ -786,7 +769,7 @@ func TestAllRulesAdversarialCorpus(t *testing.T) {
 			end:         415,
 			fixText:     "flag satisfies boolean",
 		},
-	)
+	}
 
 	t.Run("typed_strict_multifile", func(t *testing.T) {
 		if strictCompilerProg.Options().Strict != core.TSTrue ||
@@ -910,7 +893,7 @@ func TestAllRulesAdversarialCorpus(t *testing.T) {
 		if fixedPairs := assertAutofixesReparseCleanly(t, strictRawFiles, strictCompilerProg.Options(), diagsAll); fixedPairs == 0 {
 			t.Fatal("source_only_nil_checker fixture unexpectedly produced 0 autofixes")
 		}
-		if verifiedSuggestions := assertSuggestionsReparseCleanly(t, strictRawFiles, strictCompilerProg.Options(), diagsAll, strictKnownBrokenRemoveVar); verifiedSuggestions == 0 {
+		if verifiedSuggestions := assertSuggestionsReparseCleanly(t, strictRawFiles, strictCompilerProg.Options(), diagsAll, nil); verifiedSuggestions == 0 {
 			t.Fatal("source_only_nil_checker fixture unexpectedly produced 0 verifiable suggestions")
 		}
 
