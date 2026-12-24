@@ -44,7 +44,10 @@ var NoEmptyRule = rule.Rule{
 				}
 
 				text := ctx.SourceFile.Text()
-				blockRange := core.NewTextRange(scanner.SkipTrivia(text, node.Pos()), node.End())
+				blockRange, ok := bracedEmptyRange(text, node)
+				if !ok {
+					return
+				}
 				innerRange := bracedInnerRange(blockRange)
 				// An empty Block cannot contain strings, templates, regex literals,
 				// or JSX, so a comment opener in its inner source is a real comment.
@@ -71,7 +74,10 @@ var NoEmptyRule = rule.Rule{
 				}
 
 				text := ctx.SourceFile.Text()
-				caseBlockRange := core.NewTextRange(scanner.SkipTrivia(text, switchStmt.CaseBlock.Pos()), switchStmt.CaseBlock.End())
+				caseBlockRange, ok := bracedEmptyRange(text, switchStmt.CaseBlock)
+				if !ok {
+					return
+				}
 				innerRange := bracedInnerRange(caseBlockRange)
 				if hasCommentInside(text, innerRange.Pos(), innerRange.End()) {
 					return
@@ -81,6 +87,25 @@ var NoEmptyRule = rule.Rule{
 			},
 		}
 	},
+}
+
+// bracedEmptyRange returns the trimmed `{...}` range for a complete braced
+// Block or CaseBlock node. During parser recovery, tsgo can synthesize a
+// missing or unclosed block (for example `try {} catch (`, `if (x) {`, or
+// `switch (x)`) where SkipTrivia overshoots End or no closing brace exists.
+func bracedEmptyRange(text string, node *ast.Node) (core.TextRange, bool) {
+	if node == nil || ast.NodeIsMissing(node) {
+		return core.TextRange{}, false
+	}
+	end := node.End()
+	if end > len(text) {
+		return core.TextRange{}, false
+	}
+	start := scanner.SkipTrivia(text, node.Pos())
+	if end-start < 2 || text[start] != '{' || text[end-1] != '}' {
+		return core.TextRange{}, false
+	}
+	return core.NewTextRange(start, end), true
 }
 
 func reportEmptyStatement(ctx rule.RuleContext, statementRange, innerRange core.TextRange, statementType string) {

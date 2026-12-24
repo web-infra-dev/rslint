@@ -195,7 +195,7 @@ func (m *moduleRequests) crosses(file *ast.SourceFile, imported *ast.ImportDecla
 			source.Kind() == modules.ModuleReferenceDynamicImport || ast.IsExclusivelyTypeOnlyImportOrExport(decl) {
 			continue
 		}
-		if source.Specifier().Text() != imported.ModuleSpecifier.Text() || source.Attributes().Key() != attributes.Key() {
+		if !ast.IsStringLiteral(source.Specifier()) || source.Specifier().Text() != imported.ModuleSpecifier.Text() || source.Attributes().Key() != attributes.Key() {
 			return true
 		}
 	}

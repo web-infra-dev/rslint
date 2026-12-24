@@ -1410,3 +1410,40 @@ func TestConsistentTypeExportsIgnoresContentMapperFailureStubs(t *testing.T) {
 		})
 	})
 }
+
+func TestConsistentTypeExportsSyntaxRecovery(t *testing.T) {
+	t.Parallel()
+	root := fixtures.GetRootDir()
+	filePath := tspath.ResolvePath(root.Dir, "recovery-consistent-type-exports.ts")
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{
+		filePath: "export * from a.b;\nexport { x } from a.b;",
+	})
+	host := hostfs.CreateCompilerHost(root.Dir, fs)
+	compilerProg, err := hostfs.CreateProgramLenient(true, fs, root.Dir, "tsconfig.json", host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var diagnostics []rule.RuleDiagnostic
+	linter.LintSingleFile(linter.LintSingleFileOptions{
+		Program:     lintprogram.NewFromCompiler(compilerProg),
+		File:        filePath,
+		HasTypeInfo: true,
+		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+			return []rule.ConfiguredRule{{
+				Name:             ConsistentTypeExportsRule.Name,
+				Severity:         rule.SeverityError,
+				RequiresTypeInfo: true,
+				Run: func(ctx rule.RuleContext) rule.RuleListeners {
+					return ConsistentTypeExportsRule.Run(ctx, nil)
+				},
+			}}
+		},
+		Consumer: rule.DiagnosticConsumer{
+			Demand: rule.EditDemandAll,
+			Report: func(d rule.RuleDiagnostic) { diagnostics = append(diagnostics, d) },
+		},
+	})
+	if len(diagnostics) != 0 {
+		t.Fatalf("got %d diagnostics for non-string export specifier, want 0: %+v", len(diagnostics), diagnostics)
+	}
+}

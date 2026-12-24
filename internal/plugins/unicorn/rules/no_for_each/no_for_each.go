@@ -115,6 +115,7 @@ func isStrictCallbagBasicsNamespace(ctx rule.RuleContext, node *ast.Node) bool {
 		}
 		importDeclaration := declaration.Parent.Parent.AsImportDeclaration()
 		if importDeclaration.ModuleSpecifier != nil &&
+			ast.IsStringLiteral(importDeclaration.ModuleSpecifier) &&
 			importDeclaration.ModuleSpecifier.Text() == "strict-callbag-basics" {
 			return true
 		}

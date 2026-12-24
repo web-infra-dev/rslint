@@ -5,9 +5,13 @@ import (
 	"strconv"
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/plugins/import/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/import/rules/no_unassigned_import"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -234,5 +238,31 @@ func TestNoUnassignedImportExtras(t *testing.T) {
 				},
 			)
 		})
+	}
+}
+
+func TestNoUnassignedImportSyntaxRecovery(t *testing.T) {
+	t.Parallel()
+	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/recovery.ts",
+		PathKey:  "/recovery.ts",
+	}, "import {} from a.b;\nimport a.b;", core.ScriptKindTS)
+	var diagnostics []rule.RuleDiagnostic
+	ctx := rule.RuleContext{SourceFile: sf}.WithReporter(
+		no_unassigned_import.NoUnassignedImportRule.Name,
+		rule.SeverityError,
+		func(d rule.RuleDiagnostic) { diagnostics = append(diagnostics, d) },
+	)
+	listeners := no_unassigned_import.NoUnassignedImportRule.Run(ctx, nil)
+	var walk func(*ast.Node) bool
+	walk = func(n *ast.Node) bool {
+		if fn := listeners[n.Kind]; fn != nil {
+			fn(n)
+		}
+		return n.ForEachChild(walk)
+	}
+	walk(sf.AsNode())
+	if len(diagnostics) != 0 {
+		t.Fatalf("got %d diagnostics for non-string module specifier, want 0: %+v", len(diagnostics), diagnostics)
 	}
 }

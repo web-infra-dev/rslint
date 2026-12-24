@@ -66,6 +66,9 @@ var GroupExportsRule = rule.Rule{
 				}
 				key := group{typeOnly: declaration.IsTypeOnly}
 				if declaration.ModuleSpecifier != nil {
+					if !ast.IsStringLiteral(declaration.ModuleSpecifier) {
+						return
+					}
 					key.hasSource = true
 					key.source = declaration.ModuleSpecifier.Text()
 					key.attributes = modules.SourceFromSpecifier(declaration.ModuleSpecifier).Attributes().Key()

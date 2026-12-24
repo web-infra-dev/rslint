@@ -25,7 +25,10 @@ var ConsistentTemplateLiteralEscapeRule = rule.Rule{
 				return
 			}
 
-			raw, contentRange := templateElementRaw(ctx.SourceFile, node)
+			raw, contentRange, ok := templateElementRaw(ctx.SourceFile, node)
+			if !ok {
+				return
+			}
 			fixed, changed := normalizeTemplateEscape(raw)
 			if !changed {
 				return
@@ -45,17 +48,25 @@ var ConsistentTemplateLiteralEscapeRule = rule.Rule{
 	},
 }
 
-func templateElementRaw(sourceFile *ast.SourceFile, node *ast.Node) (string, core.TextRange) {
+func templateElementRaw(sourceFile *ast.SourceFile, node *ast.Node) (string, core.TextRange, bool) {
+	if ast.NodeIsMissing(node) || ast.IsUnterminatedLiteral(node) {
+		return "", core.TextRange{}, false
+	}
+
 	nodeRange := utils.TrimNodeTextRange(sourceFile, node)
 	endOffset := 1
 	if node.Kind == ast.KindTemplateHead || node.Kind == ast.KindTemplateMiddle {
 		endOffset = 2
 	}
 
+	text := sourceFile.Text()
 	start := nodeRange.Pos() + 1
 	end := nodeRange.End() - endOffset
+	if start < 0 || end > len(text) || start > end {
+		return "", core.TextRange{}, false
+	}
 	contentRange := core.NewTextRange(start, end)
-	return sourceFile.Text()[start:end], contentRange
+	return text[start:end], contentRange, true
 }
 
 func normalizeTemplateEscape(raw string) (string, bool) {

@@ -6,3 +6,4 @@ packages/tsgo/bin/tsgo.cjs text eol=lf
 
 # Autofix tests assert exact edit ranges and final bytes.
 **/testdata/autofix.txtar text eol=lf
+internal/rules/testdata/adversarial_corpus.txtar text eol=lf

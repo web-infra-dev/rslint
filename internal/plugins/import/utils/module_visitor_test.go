@@ -59,3 +59,28 @@ func TestVisitModulesInvalidIgnore(t *testing.T) {
 		t.Fatalf("sources = %v, want %v", sources, want)
 	}
 }
+
+func TestVisitModulesIgnoresNonStringRecoverySpecifiers(t *testing.T) {
+	file := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/recovery.ts", PathKey: "/recovery.ts"}, `
+import { x } from a.b;
+import * as ns from a.b;
+export * from a.b;
+export { x } from a.b;
+import "ok";
+`, core.ScriptKindTS)
+	var sources []string
+	listeners := import_utils.VisitModules(func(source modules.Source) {
+		sources = append(sources, source.Specifier().Text())
+	}, import_utils.VisitModulesOptions{ESModule: true, Commonjs: true, AMD: true})
+	var visit func(*ast.Node)
+	visit = func(node *ast.Node) {
+		if listener := listeners[node.Kind]; listener != nil {
+			listener(node)
+		}
+		node.ForEachChild(func(child *ast.Node) bool { visit(child); return false })
+	}
+	visit(file.AsNode())
+	if want := []string{"ok"}; !reflect.DeepEqual(sources, want) {
+		t.Fatalf("sources = %v, want %v", sources, want)
+	}
+}

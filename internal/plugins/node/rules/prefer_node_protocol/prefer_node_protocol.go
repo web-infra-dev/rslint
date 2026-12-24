@@ -212,7 +212,7 @@ func isBuiltinImport(ctx rule.RuleContext, node *ast.Node, moduleName, exportNam
 		return false
 	}
 	source := ast.GetExternalModuleName(ast.FindAncestorKind(declaration, ast.KindImportDeclaration))
-	return source != nil && (source.Text() == moduleName || source.Text() == "node:"+moduleName)
+	return source != nil && ast.IsStringLiteral(source) && (source.Text() == moduleName || source.Text() == "node:"+moduleName)
 }
 
 func shouldPrefix(name string) bool {

@@ -71,7 +71,8 @@ var ConsistentAssertRule = rule.Rule{
 		return rule.RuleListeners{
 			ast.KindImportDeclaration: func(node *ast.Node) {
 				declaration := node.AsImportDeclaration()
-				if declaration.ImportClause == nil || declaration.ImportClause.IsTypeOnly() {
+				if declaration.ImportClause == nil || declaration.ImportClause.IsTypeOnly() ||
+					declaration.ModuleSpecifier == nil || !ast.IsStringLiteral(declaration.ModuleSpecifier) {
 					return
 				}
 
