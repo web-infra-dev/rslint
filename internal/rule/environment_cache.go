@@ -15,31 +15,39 @@ type optionSpan[T any] struct {
 }
 
 type optionEntry[T any] struct {
-	once  sync.Once
-	value T
+	length int
+	once   sync.Once
+	value  T
 }
 
 // CachedByOptions shares values derived solely from immutable rule options.
 // The lookup is independent of the Program and its autofix dependencies.
 // T must be a distinct configuration type owned by the caller.
 //
-// A pointer keeps the backing array live and lets the common single-option
-// lookup avoid boxing a slice key. Slices with the same start may differ
-// in length. Callers can handle constant defaults before this lookup.
+// A pointer keeps the backing array live and lets every option slice length
+// avoid boxing a slice key in the common case where one backing array is only
+// used with one length. Slices sharing &options[0] with a different length
+// deterministically fall back to optionSpan. Callers can handle constant
+// defaults before this lookup.
 func CachedByOptions[T any](ctx RuleContext, options []any, build func() T) T {
 	if len(options) == 0 || ctx.fileCache == nil || ctx.fileCache.Options == nil {
 		return build()
 	}
-	var key any = optionSlot[T](&options[0])
-	if len(options) > 1 {
-		key = optionSpan[T]{&options[0], len(options)}
-	}
 	cache := &ctx.fileCache.Options.entries
-	stored, ok := cache.Load(key)
+	slot := optionSlot[T](&options[0])
+	stored, ok := cache.Load(slot)
 	if !ok {
-		stored, _ = cache.LoadOrStore(key, &optionEntry[T]{})
+		stored, _ = cache.LoadOrStore(slot, &optionEntry[T]{length: len(options)})
 	}
 	entry := stored.(*optionEntry[T]) //nolint:forcetypeassert // Both private key types include T.
+	if entry.length != len(options) {
+		span := optionSpan[T]{first: &options[0], length: len(options)}
+		stored, ok = cache.Load(span)
+		if !ok {
+			stored, _ = cache.LoadOrStore(span, &optionEntry[T]{length: len(options)})
+		}
+		entry = stored.(*optionEntry[T]) //nolint:forcetypeassert // Both private key types include T.
+	}
 	entry.once.Do(func() { entry.value = build() })
 	return entry.value
 }

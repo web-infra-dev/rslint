@@ -606,21 +606,6 @@ func (ctx *RuleContext) ReportNodeWithDeferredFixesAndSuggestions(
 	)
 }
 
-// ReportNodeWithFixesAndSuggestions emits a single diagnostic carrying both
-// an autofix and one or more suggestions. It is used by rules that promote a
-// suggestion to an autofix while keeping the suggestion available.
-func (ctx *RuleContext) ReportNodeWithFixesAndSuggestions(node *ast.Node, msg RuleMessage, fixes []RuleFix, suggestions []RuleSuggestion) {
-	ctx.requireReporter()
-	ctx.reportRange(ctx.reportNodeRange(node), msg, &fixes, &suggestions)
-}
-
-// ReportRangeWithFixesAndSuggestions is the range-keyed twin of
-// ReportNodeWithFixesAndSuggestions.
-func (ctx *RuleContext) ReportRangeWithFixesAndSuggestions(textRange core.TextRange, msg RuleMessage, fixes []RuleFix, suggestions []RuleSuggestion) {
-	ctx.requireReporter()
-	ctx.reportRange(textRange, msg, &fixes, &suggestions)
-}
-
 func ReportNodeWithFixesOrSuggestions(ctx RuleContext, node *ast.Node, fix bool, msg RuleMessage, suggestionMsg RuleMessage, fixes ...RuleFix) {
 	if fix {
 		ctx.ReportNodeWithFixes(node, msg, fixes...)

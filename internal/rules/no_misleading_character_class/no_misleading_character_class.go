@@ -810,7 +810,7 @@ func messageDescriptionFor(kind string) string {
 // This combination catches all the cases in ESLint's test suite that should
 // suppress the suggestion without special-casing.
 func patternValidWithUFlag(pattern string) bool {
-	if _, err := esregexp.Compile(pattern, "u"); err != nil {
+	if err := esregexp.Validate(pattern, "u"); err != nil {
 		return false
 	}
 	return !hasInvalidIdentityEscapeForUFlag(pattern)

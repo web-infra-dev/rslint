@@ -188,7 +188,7 @@ func validatePattern(pattern string, flags string) string {
 		compileFlags += "u"
 	}
 
-	_, err := esregexp.Compile(pattern, compileFlags)
+	err := esregexp.Validate(pattern, compileFlags)
 	if err != nil {
 		errMsg := err.Error()
 		// A regexp2 message opens with "error parsing regexp: ", which says

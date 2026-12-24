@@ -790,12 +790,27 @@ func TestRuleContextReporterPreservesDiagnosticSemantics(t *testing.T) {
 					ctx.ReportRange(explicitRange, message("range"))
 					ctx.ReportRangeWithFixes(explicitRange, message("range-fixes"), fix)
 					ctx.ReportRangeWithSuggestions(explicitRange, message("range-suggestions"), suggestion)
-					ctx.ReportRangeWithFixesAndSuggestions(explicitRange, message("range-combined"), []rule.RuleFix{fix}, []rule.RuleSuggestion{suggestion})
-					ctx.ReportRangeWithFixesAndSuggestions(explicitRange, message("range-empty-combined"), emptyFixes, emptySuggestions)
+					ctx.ReportRangeWithDeferredFixesAndSuggestions(
+						explicitRange,
+						message("range-combined"),
+						func() []rule.RuleFix { return []rule.RuleFix{fix} },
+						func() []rule.RuleSuggestion { return []rule.RuleSuggestion{suggestion} },
+					)
+					ctx.ReportRangeWithDeferredFixesAndSuggestions(
+						explicitRange,
+						message("range-empty-combined"),
+						func() []rule.RuleFix { return emptyFixes },
+						func() []rule.RuleSuggestion { return emptySuggestions },
+					)
 					ctx.ReportNode(targetNode, message("node"))
 					ctx.ReportNodeWithFixes(targetNode, message("node-empty-fixes"))
 					ctx.ReportNodeWithSuggestions(targetNode, message("node-empty-suggestions"))
-					ctx.ReportNodeWithFixesAndSuggestions(targetNode, message("node-empty-combined"), nil, nil)
+					ctx.ReportNodeWithDeferredFixesAndSuggestions(
+						targetNode,
+						message("node-empty-combined"),
+						func() []rule.RuleFix { return nil },
+						func() []rule.RuleSuggestion { return nil },
+					)
 					return nil
 				},
 			}}
@@ -831,11 +846,11 @@ func TestRuleContextReporterPreservesDiagnosticSemantics(t *testing.T) {
 		{id: "range-fixes", textRange: explicitRange, hasFixes: true, fixes: []rule.RuleFix{fix}},
 		{id: "range-suggestions", textRange: explicitRange, hasSuggestions: true, suggestions: []rule.RuleSuggestion{suggestion}},
 		{id: "range-combined", textRange: explicitRange, hasFixes: true, fixes: []rule.RuleFix{fix}, hasSuggestions: true, suggestions: []rule.RuleSuggestion{suggestion}},
-		{id: "range-empty-combined", textRange: explicitRange, hasFixes: true, fixes: []rule.RuleFix{}, hasSuggestions: true, suggestions: []rule.RuleSuggestion{}},
+		{id: "range-empty-combined", textRange: explicitRange},
 		{id: "node", textRange: nodeRange},
 		{id: "node-empty-fixes", textRange: nodeRange, hasFixes: true},
 		{id: "node-empty-suggestions", textRange: nodeRange, hasSuggestions: true},
-		{id: "node-empty-combined", textRange: nodeRange, hasFixes: true, hasSuggestions: true},
+		{id: "node-empty-combined", textRange: nodeRange},
 	}
 	if len(diagnostics) != len(expected) {
 		t.Fatalf("got %d diagnostics, want %d (disabled report must be suppressed)", len(diagnostics), len(expected))

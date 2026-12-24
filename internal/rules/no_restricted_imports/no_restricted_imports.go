@@ -8,7 +8,6 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
-	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
@@ -118,11 +117,10 @@ type Engine struct {
 	allowTypeImportSourceFilter func(source string) bool
 }
 
-type engineEnvironmentKey struct {
-	ruleName string
-	first    *any
-	length   int
-}
+var emptyEngine = &Engine{}
+
+type coreEngine struct{ engine *Engine }
+type tsEngine struct{ engine *Engine }
 
 // NewEngine parses options and returns an Engine.
 func NewEngine(options []any) *Engine {
@@ -135,21 +133,25 @@ func NewEngine(options []any) *Engine {
 }
 
 // NewEngineForContext returns an Engine for options, reusing the parsed engine
-// across files that share an immutable RuleEnvironment and Program generation.
-// Contexts without a bound environment parse options directly while still
-// hitting the bounded glob and regexp caches.
+// across files that share an OptionCache without observing the Program.
+// Contexts without an OptionCache parse options directly while still hitting
+// the bounded glob and regexp caches.
 func NewEngineForContext(ctx rule.RuleContext, ruleName string, options []any) *Engine {
 	if len(options) == 0 {
-		return &Engine{}
+		return emptyEngine
 	}
-	key := engineEnvironmentKey{
-		ruleName: ruleName,
-		first:    &options[0],
-		length:   len(options),
-	}
-	return program.CachedByEnvironment(ctx, key, func() *Engine {
+	switch ruleName {
+	case "no-restricted-imports":
+		return rule.CachedByOptions(ctx, options, func() coreEngine {
+			return coreEngine{engine: NewEngine(options)}
+		}).engine
+	case "@typescript-eslint/no-restricted-imports":
+		return rule.CachedByOptions(ctx, options, func() tsEngine {
+			return tsEngine{engine: NewEngine(options)}
+		}).engine
+	default:
 		return NewEngine(options)
-	})
+	}
 }
 
 // AllowTypeImportSourceFilter returns the source-level short-circuit predicate

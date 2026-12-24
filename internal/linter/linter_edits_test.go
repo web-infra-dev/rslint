@@ -311,11 +311,21 @@ func TestRunLinterLegacyReportsRespectEditDemand(t *testing.T) {
 						Name:     "legacy-report",
 						Severity: rule.SeverityWarning,
 						Run: func(ctx rule.RuleContext) rule.RuleListeners {
-							ctx.ReportNodeWithFixesAndSuggestions(
+							ctx.ReportNodeWithFixes(
 								node,
-								rule.RuleMessage{Id: "legacy", Description: "legacy"},
-								[]rule.RuleFix{fix},
-								[]rule.RuleSuggestion{suggestion},
+								rule.RuleMessage{Id: "legacy-fix", Description: "legacy fix"},
+								fix,
+							)
+							ctx.ReportNodeWithSuggestions(
+								node,
+								rule.RuleMessage{Id: "legacy-suggestion", Description: "legacy suggestion"},
+								suggestion,
+							)
+							ctx.ReportNodeWithDeferredFixesAndSuggestions(
+								node,
+								rule.RuleMessage{Id: "deferred-combined", Description: "deferred combined"},
+								func() []rule.RuleFix { return []rule.RuleFix{fix} },
+								func() []rule.RuleSuggestion { return []rule.RuleSuggestion{suggestion} },
 							)
 							return nil
 						},
@@ -333,14 +343,20 @@ func TestRunLinterLegacyReportsRespectEditDemand(t *testing.T) {
 			if err != nil {
 				t.Fatalf("RunLinter error: %v", err)
 			}
-			if len(got) != 1 {
-				t.Fatalf("diagnostics = %d, want 1", len(got))
+			if len(got) != 3 {
+				t.Fatalf("diagnostics = %d, want 3", len(got))
 			}
-			if (got[0].FixesPtr != nil) != testCase.wantFixes {
-				t.Errorf("fix presence = %v, want %v", got[0].FixesPtr != nil, testCase.wantFixes)
+			if (got[0].FixesPtr != nil) != testCase.wantFixes || got[0].Suggestions != nil {
+				t.Errorf("legacy fix edit presence = (%v, %v), want (%v, false)", got[0].FixesPtr != nil, got[0].Suggestions != nil, testCase.wantFixes)
 			}
-			if (got[0].Suggestions != nil) != testCase.wantSuggestions {
-				t.Errorf("suggestion presence = %v, want %v", got[0].Suggestions != nil, testCase.wantSuggestions)
+			if got[1].FixesPtr != nil || (got[1].Suggestions != nil) != testCase.wantSuggestions {
+				t.Errorf("legacy suggestion edit presence = (%v, %v), want (false, %v)", got[1].FixesPtr != nil, got[1].Suggestions != nil, testCase.wantSuggestions)
+			}
+			if (got[2].FixesPtr != nil) != testCase.wantFixes {
+				t.Errorf("combined fix presence = %v, want %v", got[2].FixesPtr != nil, testCase.wantFixes)
+			}
+			if (got[2].Suggestions != nil) != testCase.wantSuggestions {
+				t.Errorf("combined suggestion presence = %v, want %v", got[2].Suggestions != nil, testCase.wantSuggestions)
 			}
 		})
 	}

@@ -4,7 +4,6 @@ import (
 	_ "embed"
 	"fmt"
 	"strings"
-	"sync"
 	"unicode/utf8"
 
 	"github.com/microsoft/TypeScript/tsc/shim/core"
@@ -79,9 +78,25 @@ type options struct {
 	checkDirectories       bool
 }
 
+var defaultOptions = options{
+	cases:                  [caseStyleCount]caseStyle{allCases[2]}, // kebabCase
+	caseCount:              1,
+	multipleFileExtensions: true,
+	checkDirectories:       true,
+}
+
+func getOptions(ctx rule.RuleContext, rawOpts []any) *options {
+	if len(rawOpts) == 0 {
+		return &defaultOptions
+	}
+	return rule.CachedByOptions(ctx, rawOpts, func() *options {
+		parsed := parseOptions(rawOpts)
+		return &parsed
+	})
+}
+
 func parseOptions(rawOpts []any) options {
-	opts := options{caseCount: 1, multipleFileExtensions: true, checkDirectories: true}
-	opts.cases[0] = allCases[2] // kebabCase
+	opts := defaultOptions
 	if len(rawOpts) == 0 {
 		return opts
 	}
@@ -113,7 +128,7 @@ func parseOptions(rawOpts []any) options {
 			if !ok {
 				continue
 			}
-			if re, err := compileIgnoreRegexp(s); err == nil {
+			if re, err := esregexp.Compile(s, "u"); err == nil {
 				opts.ignores = append(opts.ignores, re)
 			} else {
 				opts.invalidIgnores = append(opts.invalidIgnores, invalidIgnore{pattern: s, err: err})
@@ -133,49 +148,6 @@ func parseOptions(rawOpts []any) options {
 
 func (o *options) selectedCases() []caseStyle {
 	return o.cases[:o.caseCount]
-}
-
-// Compiling is considerably more expensive than matching, while a
-// configured ignore list is shared by every file. Cache compiled patterns at
-// rule scope so parallel files reuse them. The fixed-size FIFO bound prevents
-// long-lived API/LSP processes from retaining an unbounded stream of config
-// values; a compiled pattern is safe for concurrent use.
-const ignoreRegexpCacheCapacity = 128
-
-type compiledIgnoreRegexp struct {
-	regexp *esregexp.RegExp
-	err    error
-}
-
-var ignoreRegexpCache = struct {
-	sync.Mutex
-	entries map[string]compiledIgnoreRegexp
-	order   [ignoreRegexpCacheCapacity]string
-	count   int
-	next    int
-}{}
-
-func compileIgnoreRegexp(pattern string) (*esregexp.RegExp, error) {
-	ignoreRegexpCache.Lock()
-	defer ignoreRegexpCache.Unlock()
-
-	if cached, ok := ignoreRegexpCache.entries[pattern]; ok {
-		return cached.regexp, cached.err
-	}
-
-	re, err := esregexp.Compile(pattern, "u")
-	if ignoreRegexpCache.entries == nil {
-		ignoreRegexpCache.entries = make(map[string]compiledIgnoreRegexp, ignoreRegexpCacheCapacity)
-	}
-	if ignoreRegexpCache.count == ignoreRegexpCacheCapacity {
-		delete(ignoreRegexpCache.entries, ignoreRegexpCache.order[ignoreRegexpCache.next])
-	} else {
-		ignoreRegexpCache.count++
-	}
-	ignoreRegexpCache.order[ignoreRegexpCache.next] = pattern
-	ignoreRegexpCache.next = (ignoreRegexpCache.next + 1) % ignoreRegexpCacheCapacity
-	ignoreRegexpCache.entries[pattern] = compiledIgnoreRegexp{regexp: re, err: err}
-	return re, err
 }
 
 // nodeExtname mirrors Node.js `path.extname`. Returns the suffix from the
@@ -693,7 +665,7 @@ var FilenameCaseRule = rule.Rule{
 			return nil
 		}
 
-		opts := parseOptions(options)
+		opts := getOptions(ctx, options)
 		reportRange := core.NewTextRange(0, 0)
 
 		// Configuration error: any malformed `ignore` pattern aborts

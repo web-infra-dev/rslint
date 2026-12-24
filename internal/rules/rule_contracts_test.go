@@ -968,7 +968,6 @@ func isEagerEditReportCall(fnName string) bool {
 	switch fnName {
 	case "ReportNodeWithFixes", "ReportRangeWithFixes",
 		"ReportNodeWithSuggestions", "ReportRangeWithSuggestions",
-		"ReportNodeWithFixesAndSuggestions", "ReportRangeWithFixesAndSuggestions",
 		"ReportNodeWithFixesOrSuggestions":
 		return true
 	default:
