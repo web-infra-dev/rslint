@@ -22,12 +22,14 @@ const (
 	memberNameStatic
 	memberNamePrivate
 	memberNameSymbol
+	memberNameConstBinding
 )
 
 type memberNameKey struct {
 	kind   memberNameKind
 	name   string
 	symbol any
+	decl   *ast.Node
 }
 
 func (k memberNameKey) valid() bool {
@@ -36,6 +38,8 @@ func (k memberNameKey) valid() bool {
 		return k.name != ""
 	case memberNameSymbol:
 		return k.symbol != nil
+	case memberNameConstBinding:
+		return k.decl != nil
 	default:
 		return false
 	}
@@ -189,11 +193,53 @@ func extractPropertyName(ctx rule.RuleContext, nameNode *ast.Node) memberNameKey
 	return memberNameKey{}
 }
 
+// resolveConstBindingDecl returns the unique lexical `const` declaration node
+// bound to expr (either a VariableDeclaration or a destructured BindingElement
+// owned by a `const` VariableDeclarationList), or nil if expr is not a
+// reference to a same-file `const` binding (or crosses a `with` scope).
+func resolveConstBindingDecl(ctx rule.RuleContext, expr *ast.Node) *ast.Node {
+	if expr == nil || expr.Kind != ast.KindIdentifier {
+		return nil
+	}
+	sym := ctx.Refs.ResolveInFile(expr)
+	if sym == nil || utils.CrossesWithScope(expr, sym) {
+		return nil
+	}
+	decls := sym.Declarations()
+	if len(decls) != 1 {
+		return nil
+	}
+	decl := decls[0]
+	if decl == nil {
+		return nil
+	}
+	varDecl := decl
+	for varDecl != nil && (varDecl.Kind == ast.KindBindingElement ||
+		varDecl.Kind == ast.KindObjectBindingPattern ||
+		varDecl.Kind == ast.KindArrayBindingPattern) {
+		varDecl = varDecl.Parent
+	}
+	if varDecl == nil || varDecl.Kind != ast.KindVariableDeclaration {
+		return nil
+	}
+	declList := varDecl.Parent
+	if declList == nil || declList.Kind != ast.KindVariableDeclarationList {
+		return nil
+	}
+	if !ast.IsVarConst(declList) || ast.IsVarUsing(declList) || ast.IsVarAwaitUsing(declList) {
+		return nil
+	}
+	return decl
+}
+
 // extractPropertyNameFromExpression mirrors upstream's getStaticMemberAccessValue
-// for computed keys: literal expressions fast-path directly, and general
+// for computed keys: literal expressions fast-path directly, general
 // expressions (including lexically-scoped identifier references and well-known
-// / registry Symbols) are resolved via staticeval so shadowed bindings never
-// collide by spelling alone.
+// / registry Symbols) are resolved via staticeval, and un-foldable references
+// to the same lexical `const` declaration fall back to declaration identity so
+// paired getters/setters and constructor-assigned readonly fields never emit
+// compile-breaking TS2300/TS2540 suggestions while shadowed bindings remain
+// distinct.
 func extractPropertyNameFromExpression(ctx rule.RuleContext, expr *ast.Node) memberNameKey {
 	expr = ast.SkipParentheses(expr)
 	if expr == nil {
@@ -222,6 +268,12 @@ func extractPropertyNameFromExpression(ctx rule.RuleContext, expr *ast.Node) mem
 				kind:   memberNameSymbol,
 				symbol: key,
 			}
+		}
+	}
+	if decl := resolveConstBindingDecl(ctx, expr); decl != nil {
+		return memberNameKey{
+			kind: memberNameConstBinding,
+			decl: decl,
 		}
 	}
 

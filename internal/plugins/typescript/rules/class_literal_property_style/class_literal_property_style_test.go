@@ -403,6 +403,76 @@ class C {
 			`,
 			Options: []interface{}{"getters"},
 		},
+		// Shared computed `const` keys that staticeval cannot fold match by lexical const binding
+		{
+			Code: `
+const key = Symbol.for('slot'.normalize());
+class C {
+  get [key]() { return 1; }
+  set [key](v: number) {}
+}
+			`,
+		},
+		{
+			Code: `
+const key = Symbol.for('slot'.normalize());
+class C {
+  readonly [key]: number = 1;
+  constructor() { this[key] = 2; }
+}
+			`,
+			Options: []interface{}{"getters"},
+		},
+		{
+			Code: `
+const key = Symbol.for(Object.keys({ foo: true })[0]);
+class C {
+  get [key]() { return 1; }
+  set [key](v: number) {}
+}
+			`,
+		},
+		{
+			Code: `
+const key = Symbol.for(Object.keys({ foo: true })[0]);
+class C {
+  readonly [key]: number = 1;
+  constructor() { this[key] = 2; }
+}
+			`,
+			Options: []interface{}{"getters"},
+		},
+		// Unique symbol `const` binding also matches to avoid TS2300/TS2540 suggestions
+		{
+			Code: `
+const sym = Symbol('slot');
+class C {
+  get [sym]() { return 1; }
+  set [sym](v: number) {}
+}
+			`,
+		},
+		{
+			Code: `
+const sym = Symbol('slot');
+class C {
+  readonly [sym]: number = 1;
+  constructor() { this[sym] = 2; }
+}
+			`,
+			Options: []interface{}{"getters"},
+		},
+		// Destructured `const` binding matches
+		{
+			Code: `
+const { key } = { key: Symbol.for('slot'.normalize()) };
+class C {
+  readonly [key]: number = 1;
+  constructor() { this[key] = 2; }
+}
+			`,
+			Options: []interface{}{"getters"},
+		},
 	}, []rule_tester.InvalidTestCase{
 		{
 			Code: `
@@ -1385,6 +1455,76 @@ class Mx {
 				},
 			},
 		},
+		// Shadowed un-foldable `const` key in constructor resolves to a different declaration
+		{
+			Code: `
+const key = Symbol.for('slot'.normalize());
+class C {
+  readonly [key]: number = 1;
+  constructor() {
+    const key = Symbol.for('other'.normalize());
+    this[key] = 2;
+  }
+}
+			`,
+			Options: []interface{}{"getters"},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "preferGetterStyle",
+					Line:      4,
+					Column:    13,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{
+							MessageId: "preferGetterStyleSuggestion",
+							Output: `
+const key = Symbol.for('slot'.normalize());
+class C {
+  get [key]() { return 1; }
+  constructor() {
+    const key = Symbol.for('other'.normalize());
+    this[key] = 2;
+  }
+}
+			`,
+						},
+					},
+				},
+			},
+		},
+		// Non-`const` (`let`) un-foldable key does not match by binding identity
+		{
+			Code: `
+let key = Symbol.for('slot'.normalize());
+class C {
+  readonly [key]: number = 1;
+  constructor() {
+    this[key] = 2;
+  }
+}
+			`,
+			Options: []interface{}{"getters"},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "preferGetterStyle",
+					Line:      4,
+					Column:    13,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{
+							MessageId: "preferGetterStyleSuggestion",
+							Output: `
+let key = Symbol.for('slot'.normalize());
+class C {
+  get [key]() { return 1; }
+  constructor() {
+    this[key] = 2;
+  }
+}
+			`,
+						},
+					},
+				},
+			},
+		},
 	})
 }
 
@@ -1455,5 +1595,32 @@ class C {
 `)
 	if len(unshadowed) != 0 {
 		t.Fatalf("unshadowed source-only diagnostics = %+v, want 0", unshadowed)
+	}
+
+	dynamicConst := runSourceOnly(t, "dynamic-const.ts", `
+const key = Symbol.for('slot'.normalize());
+class C {
+  readonly [key]: number = 1;
+  constructor() {
+    this[key] = 2;
+  }
+}
+`)
+	if len(dynamicConst) != 0 {
+		t.Fatalf("dynamic const source-only diagnostics = %+v, want 0", dynamicConst)
+	}
+
+	shadowedDynamic := runSourceOnly(t, "shadowed-dynamic.ts", `
+const key = Symbol.for('slot'.normalize());
+class C {
+  readonly [key]: number = 1;
+  constructor() {
+    const key = Symbol.for('other'.normalize());
+    this[key] = 2;
+  }
+}
+`)
+	if len(shadowedDynamic) != 1 || shadowedDynamic[0].Message.Id != "preferGetterStyle" {
+		t.Fatalf("shadowed dynamic source-only diagnostics = %+v, want 1 preferGetterStyle", shadowedDynamic)
 	}
 }
