@@ -11,7 +11,7 @@ This rule checks:
 - ES module exports (`export const`, `export default`, `export =`, and other `export` forms)
 - CommonJS-style assignments rooted at `module.exports` (including `module["exports"]` and deeply nested properties)
 
-Locally declared variables or parameters named `module` are not treated as the CommonJS global. Files that export but contain no Jest tests or suites are allowed.
+A local variable, parameter, or import that provides a runtime value for `module` or `exports` suppresses the CommonJS warning. Type aliases, interfaces, type-only imports, non-instantiated namespaces, and ambient `declare` declarations do not suppress it. Files that export but contain no Jest tests or suites are allowed.
 
 Examples of **incorrect** code for this rule:
 
@@ -46,6 +46,10 @@ describe('a test', () => {
 ## When Not To Use It
 
 Do not enable this rule on files that are not Jest test files. For shared test utilities that must export helpers, either disable the rule for those files or keep helpers in a dedicated module that does not define tests.
+
+## Differences from upstream
+
+- Shadowing checks for CommonJS `module` and `exports` require a same-file runtime value binding. Type aliases, interfaces, type-only imports, non-instantiated namespaces, and ambient `declare` declarations do not suppress `unexpectedExport`, whereas upstream `eslint-plugin-jest` treats any scope variable named `module` or `exports` as shadowed.
 
 ## Original Documentation
 
