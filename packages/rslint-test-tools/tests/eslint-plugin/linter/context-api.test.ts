@@ -20,7 +20,10 @@ import { builtinRules } from 'eslint/use-at-your-own-risk';
 
 import { lintFile } from '../project-frame.js';
 import type { LoadedPlugins } from '../../../../rslint/src/eslint-plugin/plugin/plugin-loader.js';
-import type { RuleContext } from '../../../../rslint/src/eslint-plugin/linter/context.js';
+import type {
+  ListenerFn,
+  RuleContext,
+} from '../../../../rslint/src/eslint-plugin/linter/context.js';
 import type { ESTreeNode } from '../../../../rslint/src/languages/js/types.js';
 import { CONFORMANCE_CASES } from '../../languages/js/conformance-cases.js';
 import { referenceParser } from '../../languages/js/conformance-oracle.js';
@@ -223,7 +226,9 @@ test('shared frozen fixes keep plugin metadata outside the wire result', () => {
   expect(pluginFix?.range).toEqual([start, start + 5]);
 });
 
-function loadWithRule(create: (ctx: RuleContext) => unknown): LoadedPlugins {
+function loadWithRule(
+  create: (ctx: RuleContext) => Record<string, ListenerFn | ListenerFn[]>,
+): LoadedPlugins {
   return {
     plugins: [],
     rules: new Map<string, unknown>([
