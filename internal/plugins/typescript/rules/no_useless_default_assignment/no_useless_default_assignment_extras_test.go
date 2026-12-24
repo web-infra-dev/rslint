@@ -1364,6 +1364,95 @@ function f<T extends [string?]>(xs: [...T, number]) {
   return a;
 }
 `},
+			// Generic / constrained / indexed-access / void / any / unknown elements inside tuple spreads
+			// can evaluate to undefined at runtime and must NOT have defaults stripped.
+			{Code: `
+function f<U extends string | undefined, T extends [number, U]>(xs: [string, ...T]) {
+  const [, , x = 'fallback'] = xs;
+  return x;
+}
+`},
+			{Code: `
+function f<U, T extends [number, U]>(xs: [string, ...T]) {
+  const [, , x = 'fallback'] = xs;
+  return x;
+}
+`},
+			{Code: `
+function f<O extends { a?: string }, T extends [number, O['a']]>(xs: [string, ...T]) {
+  const [, , x = 'fallback'] = xs;
+  return x;
+}
+`},
+			{Code: `
+function f<T extends [number, void]>(xs: [string, ...T]) {
+  const [, , x = 'fallback'] = xs;
+  return x;
+}
+`},
+			{Code: `
+function f<T extends [number, any]>(xs: [string, ...T]) {
+  const [, , x = 'fallback'] = xs;
+  return x;
+}
+`},
+			{Code: `
+function f<T extends [number, unknown]>(xs: [string, ...T]) {
+  const [, , x = 'fallback'] = xs;
+  return x;
+}
+`},
+			// Bounded prefix spread where B[1] (undefined) IS reachable at index 2
+			{Code: `
+function f<A extends [] | [0], B extends [number, undefined, number]>(xs: [...A, ...B, boolean]) {
+  const [, , x = 42] = xs;
+  return x;
+}
+`},
+			// Bounded prefix spread where union branch [undefined] IS reachable at index 1
+			{Code: `
+function f<A extends [] | [0], B extends [undefined] | [number, number]>(xs: [...A, ...B, boolean]) {
+  const [, x = 42] = xs;
+  return x;
+}
+`},
+			// Deferred `keyof` mapped types preserve `undefined` when their target can be `undefined`.
+			{Code: `
+function f<T>(xs: [Partial<T>]) {
+  const [a = {}] = xs;
+  return a;
+}
+`},
+			{Code: `
+function f<T>(xs: [Readonly<T>]) {
+  const [a = {}] = xs;
+  return a;
+}
+`},
+			{Code: `
+function f<T>(xs: [Required<T>]) {
+  const [a = {}] = xs;
+  return a;
+}
+`},
+			{Code: `
+function g<T extends object | undefined>(xs: [Partial<T>]) {
+  const [a = {}] = xs;
+  return a;
+}
+`},
+			{Code: `
+function h<T extends { a?: object }>(xs: [Partial<T['a']>]) {
+  const [a = {}] = xs;
+  return a;
+}
+`},
+			{Code: `
+function k<U, T extends Partial<U>[]>(xs: [...T, number]) {
+  const [a = {}] = xs;
+  return a;
+}
+`},
 			// Non-destructuring assignments and computed-key / nested RHS assignments are not AssignmentPatterns.
 			{Code: `
 let a: number | undefined;
@@ -1497,6 +1586,164 @@ function f<T extends [number, string | undefined]>(xs: [string, ...T]) {
 function f<T extends [number, string | undefined]>(xs: [string, ...T]) {
   const [, x, y = 'a'] = xs;
   return [x, y];
+}
+`},
+			},
+			// Intersection constraint retains tuple minimum length and non-undefined element types
+			{
+				Code: `
+function f<T extends [number] & { tag?: string }>(xs: [string, ...T]) {
+  const [, x = 42] = xs;
+  return x;
+}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "uselessDefaultAssignment",
+						Line:      3,
+						Column:    16,
+						EndColumn: 18,
+					},
+				},
+				Output: []string{`
+function f<T extends [number] & { tag?: string }>(xs: [string, ...T]) {
+  const [, x] = xs;
+  return x;
+}
+`},
+			},
+			// Two spreads with a bounded prefix skip unreachable earlier elements (B[0] cannot land at index 2)
+			{
+				Code: `
+function f<A extends [] | [0], B extends [undefined, number, number]>(xs: [...A, ...B, boolean]) {
+  const [, , x = 42] = xs;
+  return x;
+}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "uselessDefaultAssignment",
+						Line:      3,
+						Column:    18,
+						EndColumn: 20,
+					},
+				},
+				Output: []string{`
+function f<A extends [] | [0], B extends [undefined, number, number]>(xs: [...A, ...B, boolean]) {
+  const [, , x] = xs;
+  return x;
+}
+`},
+			},
+			// Non-undefined constrained generic and non-optional indexed-access elements are still reported
+			{
+				Code: `
+function f<U extends string, T extends [number, U]>(xs: [string, ...T]) {
+  const [, , x = 'fallback'] = xs;
+  return x;
+}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "uselessDefaultAssignment",
+						Line:      3,
+						Column:    18,
+						EndColumn: 28,
+					},
+				},
+				Output: []string{`
+function f<U extends string, T extends [number, U]>(xs: [string, ...T]) {
+  const [, , x] = xs;
+  return x;
+}
+`},
+			},
+			{
+				Code: `
+function f<O extends { a: string }, T extends [number, O['a']]>(xs: [string, ...T]) {
+  const [, , x = 'fallback'] = xs;
+  return x;
+}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "uselessDefaultAssignment",
+						Line:      3,
+						Column:    18,
+						EndColumn: 28,
+					},
+				},
+				Output: []string{`
+function f<O extends { a: string }, T extends [number, O['a']]>(xs: [string, ...T]) {
+  const [, , x] = xs;
+  return x;
+}
+`},
+			},
+			// Mapped types whose target cannot be `undefined` (object-constrained, concrete, or fixed-key) still report
+			{
+				Code: `
+function f<T extends object>(xs: [Partial<T>]) {
+  const [a = {}] = xs;
+  return a;
+}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "uselessDefaultAssignment",
+						Line:      3,
+						Column:    14,
+						EndColumn: 16,
+					},
+				},
+				Output: []string{`
+function f<T extends object>(xs: [Partial<T>]) {
+  const [a] = xs;
+  return a;
+}
+`},
+			},
+			{
+				Code: `
+function f(xs: [Partial<{ a: number }>]) {
+  const [a = {}] = xs;
+  return a;
+}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "uselessDefaultAssignment",
+						Line:      3,
+						Column:    14,
+						EndColumn: 16,
+					},
+				},
+				Output: []string{`
+function f(xs: [Partial<{ a: number }>]) {
+  const [a] = xs;
+  return a;
+}
+`},
+			},
+			{
+				Code: `
+function f<T>(xs: [{ [K in 'a']: T }]) {
+  const [a = {}] = xs;
+  return a;
+}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "uselessDefaultAssignment",
+						Line:      3,
+						Column:    14,
+						EndColumn: 16,
+					},
+				},
+				Output: []string{`
+function f<T>(xs: [{ [K in 'a']: T }]) {
+  const [a] = xs;
+  return a;
 }
 `},
 			},

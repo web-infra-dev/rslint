@@ -261,17 +261,86 @@ func checkBindingElement(ctx rule.RuleContext, beNode *ast.Node, initializer *as
 		if elementIndex >= minLength {
 			return
 		}
-		if tupleElementCanBeUndefined(ctx.TypeChecker, sourceType, elementIndex, true, visited) {
+		if tupleElementCanBeUndefined(ctx.TypeChecker, sourceType, elementIndex, elementIndex, visited) {
 			return
 		}
 		reportUselessDefaultAssignment(ctx, beNode, initializer, "property")
 	}
 }
 
+// typeCanBeUndefined conservatively reports whether a runtime value of type `t`
+// can evaluate to `undefined`. Unlike `canBeUndefined`, it resolves base
+// constraints for type parameters, indexed accesses, conditional types,
+// substitutions, and string-mapping types, treats `void` and unconstrained
+// instantiable types as potentially `undefined`, and checks intersections so
+// that an intersection rules out `undefined` if any constituent does.
+func typeCanBeUndefined(tc *checker.Checker, t *checker.Type, visited map[*checker.Type]bool) bool {
+	if t == nil {
+		return true
+	}
+	flags := checker.Type_flags(t)
+	if flags&(checker.TypeFlagsAny|checker.TypeFlagsUnknown|checker.TypeFlagsUndefined|checker.TypeFlagsVoid) != 0 {
+		return true
+	}
+	isMappedObject := flags&checker.TypeFlagsObject != 0 && checker.Type_objectFlags(t)&checker.ObjectFlagsMapped != 0
+	if !isMappedObject && flags&(checker.TypeFlagsUnion|
+		checker.TypeFlagsIntersection|
+		checker.TypeFlagsTypeParameter|
+		checker.TypeFlagsIndexedAccess|
+		checker.TypeFlagsConditional|
+		checker.TypeFlagsSubstitution|
+		checker.TypeFlagsStringMapping) == 0 {
+		return false
+	}
+	if visited == nil {
+		visited = make(map[*checker.Type]bool)
+	} else if visited[t] {
+		return true
+	}
+	visited[t] = true
+	defer delete(visited, t)
+
+	if flags&checker.TypeFlagsUnion != 0 {
+		for _, part := range t.Types() {
+			if typeCanBeUndefined(tc, part, visited) {
+				return true
+			}
+		}
+		return false
+	}
+	if flags&checker.TypeFlagsIntersection != 0 {
+		parts := t.Types()
+		if len(parts) == 0 {
+			return true
+		}
+		for _, part := range parts {
+			if !typeCanBeUndefined(tc, part, visited) {
+				return false
+			}
+		}
+		return true
+	}
+	// Deferred `keyof` mapped types (`Partial<T>`, `Readonly<T>`, `Required<T>`,
+	// `{ [K in keyof T]: ... }`, `Partial<T['a']>`) preserve `undefined` when their
+	// mapped target instantiates to `undefined`.
+	if isMappedObject {
+		constraintType := checker.Checker_getConstraintTypeFromMappedType(tc, t)
+		if constraintType != nil && checker.Type_flags(constraintType)&checker.TypeFlagsIndex != 0 {
+			return typeCanBeUndefined(tc, constraintType.AsIndexType().Target(), visited)
+		}
+		return false
+	}
+	constraint := checker.Checker_getBaseConstraintOfType(tc, t)
+	if constraint == nil || constraint == t {
+		return true
+	}
+	return typeCanBeUndefined(tc, constraint, visited)
+}
+
 // tupleLengthBounds computes the guaranteed minimum runtime length and maximum
-// runtime length (or -1 if unbounded) of a tuple type, union of tuple types, or
-// type parameter constrained to one. Non-tuple arrays and unconstrained types
-// return (0, -1).
+// runtime length (or -1 if unbounded) of a tuple type, union/intersection of
+// tuple types, or type parameter constrained to one. Non-tuple arrays and
+// unconstrained types return (0, -1).
 func tupleLengthBounds(tc *checker.Checker, t *checker.Type, visited map[*checker.Type]bool) (int, int) {
 	if t == nil || visited[t] {
 		return 0, -1
@@ -279,10 +348,11 @@ func tupleLengthBounds(tc *checker.Checker, t *checker.Type, visited map[*checke
 	visited[t] = true
 	defer delete(visited, t)
 
-	if parts := utils.UnionTypeParts(t); len(parts) > 1 {
+	flags := checker.Type_flags(t)
+	if flags&checker.TypeFlagsUnion != 0 {
 		minLen := -1
 		maxLen := 0
-		for _, part := range parts {
+		for _, part := range t.Types() {
 			pMin, pMax := tupleLengthBounds(tc, part, visited)
 			if minLen < 0 || pMin < minLen {
 				minLen = pMin
@@ -301,6 +371,24 @@ func tupleLengthBounds(tc *checker.Checker, t *checker.Type, visited map[*checke
 		return minLen, maxLen
 	}
 
+	if flags&checker.TypeFlagsIntersection != 0 {
+		minLen := 0
+		maxLen := -1
+		for _, part := range t.Types() {
+			pMin, pMax := tupleLengthBounds(tc, part, visited)
+			if pMin > minLen {
+				minLen = pMin
+			}
+			if pMax >= 0 && (maxLen < 0 || pMax < maxLen) {
+				maxLen = pMax
+			}
+		}
+		if maxLen >= 0 && minLen > maxLen {
+			return 0, -1
+		}
+		return minLen, maxLen
+	}
+
 	if checker.IsTupleType(t) {
 		target := t.TargetTupleType()
 		infos := target.ElementInfos()
@@ -308,20 +396,20 @@ func tupleLengthBounds(tc *checker.Checker, t *checker.Type, visited map[*checke
 		minLen := 0
 		maxLen := 0
 		for i, info := range infos {
-			flags := info.TupleElementFlags()
+			elFlags := info.TupleElementFlags()
 			switch {
-			case flags&checker.ElementFlagsRequired != 0:
+			case elFlags&checker.ElementFlagsRequired != 0:
 				minLen++
 				if maxLen >= 0 {
 					maxLen++
 				}
-			case flags&checker.ElementFlagsOptional != 0:
+			case elFlags&checker.ElementFlagsOptional != 0:
 				if maxLen >= 0 {
 					maxLen++
 				}
-			case flags&checker.ElementFlagsRest != 0:
+			case elFlags&checker.ElementFlagsRest != 0:
 				maxLen = -1
-			case flags&checker.ElementFlagsVariadic != 0:
+			case elFlags&checker.ElementFlagsVariadic != 0:
 				if i < len(args) {
 					vMin, vMax := tupleLengthBounds(tc, args[i], visited)
 					minLen += vMin
@@ -346,30 +434,73 @@ func tupleLengthBounds(tc *checker.Checker, t *checker.Type, visited map[*checke
 	return 0, -1
 }
 
-// tupleElementCanBeUndefined reports whether an element landing at runtime slot
-// `index` of `t` (assuming `t` has length > `index`) can evaluate to `undefined`.
-// When `exactOffset` is true, only position `index` inside `t` is reachable;
-// when false, any position in `0..index` inside `t` may shift into the slot.
-func tupleElementCanBeUndefined(tc *checker.Checker, t *checker.Type, index int, exactOffset bool, visited map[*checker.Type]bool) bool {
-	if t == nil || index < 0 || visited[t] {
+// tupleElementCanBeUndefined reports whether an element landing at any runtime
+// offset in `[minIdx, maxIdx]` (where `maxIdx < 0` means unbounded above) of
+// `t` can evaluate to `undefined`.
+func tupleElementCanBeUndefined(tc *checker.Checker, t *checker.Type, minIdx int, maxIdx int, visited map[*checker.Type]bool) bool {
+	if t == nil || minIdx < 0 || (maxIdx >= 0 && minIdx > maxIdx) || visited[t] {
 		return true
 	}
 	visited[t] = true
 	defer delete(visited, t)
 
-	if parts := utils.UnionTypeParts(t); len(parts) > 1 {
-		for _, part := range parts {
-			if exactOffset {
-				_, maxLen := tupleLengthBounds(tc, part, visited)
-				if maxLen >= 0 && index >= maxLen {
-					continue
-				}
+	flags := checker.Type_flags(t)
+	if flags&checker.TypeFlagsUnion != 0 {
+		for _, part := range t.Types() {
+			_, pMax := tupleLengthBounds(tc, part, visited)
+			if pMax >= 0 && pMax <= minIdx {
+				// This union branch can never be long enough to supply an offset >= minIdx.
+				continue
 			}
-			if tupleElementCanBeUndefined(tc, part, index, exactOffset, visited) {
+			partMaxIdx := maxIdx
+			if pMax >= 0 && (partMaxIdx < 0 || partMaxIdx >= pMax) {
+				partMaxIdx = pMax - 1
+			}
+			if tupleElementCanBeUndefined(tc, part, minIdx, partMaxIdx, visited) {
 				return true
 			}
 		}
 		return false
+	}
+
+	if flags&checker.TypeFlagsIntersection != 0 {
+		parts := t.Types()
+		if len(parts) == 0 {
+			return true
+		}
+		partMaxLens := make([]int, len(parts))
+		minLen := 0
+		tMax := -1
+		for i, part := range parts {
+			pMin, pMax := tupleLengthBounds(tc, part, visited)
+			partMaxLens[i] = pMax
+			if pMin > minLen {
+				minLen = pMin
+			}
+			if pMax >= 0 && (tMax < 0 || pMax < tMax) {
+				tMax = pMax
+			}
+		}
+		if tMax >= 0 && minLen > tMax {
+			tMax = -1
+		}
+		if tMax >= 0 && tMax <= minIdx {
+			return false
+		}
+		effMaxIdx := maxIdx
+		if tMax >= 0 && (effMaxIdx < 0 || effMaxIdx >= tMax) {
+			effMaxIdx = tMax - 1
+		}
+		for i, part := range parts {
+			pMax := partMaxLens[i]
+			if pMax >= 0 && (effMaxIdx < 0 || effMaxIdx >= pMax) {
+				continue
+			}
+			if !tupleElementCanBeUndefined(tc, part, minIdx, effMaxIdx, visited) {
+				return false
+			}
+		}
+		return true
 	}
 
 	if checker.IsTupleType(t) {
@@ -379,16 +510,16 @@ func tupleElementCanBeUndefined(tc *checker.Checker, t *checker.Type, index int,
 		cumMin := 0
 		cumMax := 0
 		for i, info := range infos {
-			flags := info.TupleElementFlags()
+			elFlags := info.TupleElementFlags()
 			var eMin, eMax int
 			switch {
-			case flags&checker.ElementFlagsRequired != 0:
+			case elFlags&checker.ElementFlagsRequired != 0:
 				eMin, eMax = 1, 1
-			case flags&checker.ElementFlagsOptional != 0:
+			case elFlags&checker.ElementFlagsOptional != 0:
 				eMin, eMax = 0, 1
-			case flags&checker.ElementFlagsRest != 0:
+			case elFlags&checker.ElementFlagsRest != 0:
 				eMin, eMax = 0, -1
-			case flags&checker.ElementFlagsVariadic != 0:
+			case elFlags&checker.ElementFlagsVariadic != 0:
 				if i < len(args) {
 					eMin, eMax = tupleLengthBounds(tc, args[i], visited)
 				} else {
@@ -396,32 +527,33 @@ func tupleElementCanBeUndefined(tc *checker.Checker, t *checker.Type, index int,
 				}
 			}
 
-			canLand := cumMin <= index
-			if exactOffset {
-				canLand = canLand && (cumMax < 0 || eMax < 0 || index < cumMax+eMax)
-			}
-			if canLand {
+			if eMax != 0 && (maxIdx < 0 || cumMin <= maxIdx) && (cumMax < 0 || eMax < 0 || cumMax+eMax-1 >= minIdx) {
 				switch {
-				case flags&checker.ElementFlagsOptional != 0:
+				case elFlags&checker.ElementFlagsOptional != 0:
 					// Optional elements may be omitted/undefined even when
 					// strictNullChecks is disabled.
 					return true
-				case flags&(checker.ElementFlagsRequired|checker.ElementFlagsRest) != 0:
-					if i >= len(args) || canBeUndefined(args[i]) {
+				case elFlags&(checker.ElementFlagsRequired|checker.ElementFlagsRest) != 0:
+					if i >= len(args) || typeCanBeUndefined(tc, args[i], nil) {
 						return true
 					}
-				case flags&checker.ElementFlagsVariadic != 0:
+				case elFlags&checker.ElementFlagsVariadic != 0:
 					if i >= len(args) {
 						return true
 					}
-					if exactOffset && cumMin == cumMax {
-						if tupleElementCanBeUndefined(tc, args[i], index-cumMin, true, visited) {
-							return true
-						}
-					} else {
-						if tupleElementCanBeUndefined(tc, args[i], index-cumMin, false, visited) {
-							return true
-						}
+					localMin := 0
+					if cumMax >= 0 && minIdx > cumMax {
+						localMin = minIdx - cumMax
+					}
+					localMax := -1
+					if maxIdx >= 0 {
+						localMax = maxIdx - cumMin
+					}
+					if eMax >= 0 && (localMax < 0 || localMax > eMax-1) {
+						localMax = eMax - 1
+					}
+					if tupleElementCanBeUndefined(tc, args[i], localMin, localMax, visited) {
+						return true
 					}
 				}
 			}
@@ -439,11 +571,11 @@ func tupleElementCanBeUndefined(tc *checker.Checker, t *checker.Type, index int,
 	}
 
 	if constraint := checker.Checker_getBaseConstraintOfType(tc, t); constraint != nil && constraint != t {
-		return tupleElementCanBeUndefined(tc, constraint, index, exactOffset, visited)
+		return tupleElementCanBeUndefined(tc, constraint, minIdx, maxIdx, visited)
 	}
 
 	elemType := checker.Checker_getIndexTypeOfType(tc, t, checker.Checker_numberType(tc))
-	return elemType == nil || canBeUndefined(elemType)
+	return elemType == nil || typeCanBeUndefined(tc, elemType, nil)
 }
 
 // getTypeOfBindingElementProperty is the tsgo equivalent of upstream's
