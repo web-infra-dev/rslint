@@ -5,6 +5,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
 //go:embed no_extraneous_class.schema.json
@@ -49,174 +50,101 @@ var NoExtraneousClassRule = rule.CreateRule(rule.Rule{
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		opts := parseOptions(options)
 
+		checkClass := func(node *ast.Node) {
+			// Skip classes that extend another class
+			if clauses := utils.GetHeritageClauses(node); clauses != nil {
+				for _, clause := range clauses.Nodes {
+					if hc := clause.AsHeritageClause(); hc != nil && hc.Token == ast.KindExtendsKeyword {
+						return
+					}
+				}
+			}
+
+			// Skip decorated classes when allowWithDecorator is enabled
+			if opts.AllowWithDecorator && ast.HasDecorators(node) {
+				return
+			}
+
+			// Report on the identifier for named class declarations, and on the class node
+			// itself for anonymous declarations and all class expressions (matching upstream).
+			reportNode := node
+			if node.Kind == ast.KindClassDeclaration && node.Name() != nil {
+				reportNode = node.Name()
+			}
+
+			// Exclude SemicolonClassElement nodes, which ESTree omits from ClassBody.body.
+			members := utils.ESTreeMembers(node.Members())
+			if len(members) == 0 {
+				if !opts.AllowEmpty {
+					ctx.ReportNode(reportNode, rule.RuleMessage{
+						Id:          "empty",
+						Description: "Unexpected empty class.",
+					})
+				}
+				return
+			}
+
+			onlyStatic := true
+			onlyConstructor := true
+
+			for _, member := range members {
+				isStatic := ast.HasSyntacticModifier(member, ast.ModifierFlagsStatic)
+				if member.Kind == ast.KindConstructor && !isStatic {
+					constructor := member.AsConstructorDeclaration()
+					if constructor != nil && constructor.Parameters != nil {
+						for _, param := range constructor.Parameters.Nodes {
+							if ast.HasSyntacticModifier(param, ast.ModifierFlagsParameterPropertyModifier) {
+								onlyConstructor = false
+								onlyStatic = false
+								break
+							}
+						}
+					}
+				} else {
+					onlyConstructor = false
+					switch member.Kind {
+					case ast.KindPropertyDeclaration,
+						ast.KindMethodDeclaration,
+						ast.KindGetAccessor,
+						ast.KindSetAccessor:
+						if !isStatic || ast.HasSyntacticModifier(member, ast.ModifierFlagsAbstract) {
+							onlyStatic = false
+						}
+					case ast.KindIndexSignature:
+						onlyStatic = false
+					case ast.KindClassStaticBlockDeclaration, ast.KindConstructor:
+						// Static blocks and `static constructor()` remain static-only.
+					default:
+						onlyStatic = false
+					}
+				}
+
+				if !onlyStatic && !onlyConstructor {
+					break
+				}
+			}
+
+			if onlyConstructor {
+				if !opts.AllowConstructorOnly {
+					ctx.ReportNode(reportNode, rule.RuleMessage{
+						Id:          "onlyConstructor",
+						Description: "Unexpected class with only a constructor.",
+					})
+				}
+				return
+			}
+
+			if onlyStatic && !opts.AllowStaticOnly {
+				ctx.ReportNode(reportNode, rule.RuleMessage{
+					Id:          "onlyStatic",
+					Description: "Unexpected class with only static properties.",
+				})
+			}
+		}
+
 		return rule.RuleListeners{
-			ast.KindClassDeclaration: func(node *ast.Node) {
-				classDecl := node.AsClassDeclaration()
-				if classDecl == nil {
-					return
-				}
-
-				// Get the node to report on (prefer name, fallback to class node)
-				reportNode := classDecl.Name()
-				if reportNode == nil {
-					reportNode = node
-				}
-
-				// Skip classes that extend another class
-				if classDecl.HeritageClauses != nil {
-					for _, clause := range classDecl.HeritageClauses.Nodes {
-						if hc := clause.AsHeritageClause(); hc != nil && hc.Token == ast.KindExtendsKeyword {
-							return
-						}
-					}
-				}
-
-				// Check for decorators
-				hasDecorators := false
-				if classDecl.Modifiers() != nil {
-					for _, modifier := range classDecl.Modifiers().Nodes {
-						if modifier.Kind == ast.KindDecorator {
-							hasDecorators = true
-							break
-						}
-					}
-				}
-
-				if hasDecorators && opts.AllowWithDecorator {
-					return
-				}
-
-				// Check class members
-				hasNonStaticMember := false
-				hasConstructor := false
-				hasStaticMember := false
-				isEmpty := true
-
-				if classDecl.Members != nil {
-					isEmpty = len(classDecl.Members.Nodes) == 0
-
-					for _, member := range classDecl.Members.Nodes {
-						// Check if it's a constructor
-						if member.Kind == ast.KindConstructor {
-							hasConstructor = true
-							isEmpty = false
-
-							// Check if constructor has parameter properties (public, private, protected params)
-							// These act as class members
-							constructor := member.AsConstructorDeclaration()
-							if constructor != nil && constructor.Parameters != nil {
-								for _, param := range constructor.Parameters.Nodes {
-									if param.Kind == ast.KindParameter {
-										paramDecl := param.AsParameterDeclaration()
-										if paramDecl != nil && paramDecl.Modifiers() != nil {
-											for _, mod := range paramDecl.Modifiers().Nodes {
-												if mod.Kind == ast.KindPublicKeyword ||
-													mod.Kind == ast.KindPrivateKeyword ||
-													mod.Kind == ast.KindProtectedKeyword ||
-													mod.Kind == ast.KindReadonlyKeyword {
-													// This is a parameter property, counts as a non-static member
-													hasNonStaticMember = true
-													break
-												}
-											}
-										}
-									}
-								}
-							}
-							continue
-						}
-
-						// Check for static members
-						isStatic := false
-						if member.Kind == ast.KindPropertyDeclaration {
-							prop := member.AsPropertyDeclaration()
-							if prop.Modifiers() != nil {
-								for _, mod := range prop.Modifiers().Nodes {
-									if mod.Kind == ast.KindStaticKeyword {
-										isStatic = true
-										break
-									}
-								}
-							}
-						} else if member.Kind == ast.KindMethodDeclaration {
-							method := member.AsMethodDeclaration()
-							if method.Modifiers() != nil {
-								for _, mod := range method.Modifiers().Nodes {
-									if mod.Kind == ast.KindStaticKeyword {
-										isStatic = true
-										break
-									}
-								}
-							}
-						}
-
-						if isStatic {
-							hasStaticMember = true
-							isEmpty = false
-						} else {
-							hasNonStaticMember = true
-							isEmpty = false
-						}
-					}
-				}
-
-				// Check for abstract class with abstract members
-				isAbstract := false
-				if classDecl.Modifiers() != nil {
-					for _, modifier := range classDecl.Modifiers().Nodes {
-						if modifier.Kind == ast.KindAbstractKeyword {
-							isAbstract = true
-							break
-						}
-					}
-				}
-
-				if isAbstract && classDecl.Members != nil {
-					for _, member := range classDecl.Members.Nodes {
-						if member.Modifiers() != nil {
-							for _, mod := range member.Modifiers().Nodes {
-								if mod.Kind == ast.KindAbstractKeyword {
-									// Has abstract member, so it's a valid abstract class
-									return
-								}
-							}
-						}
-					}
-				}
-
-				// Report empty class
-				if isEmpty {
-					if !opts.AllowEmpty {
-						ctx.ReportNode(reportNode, rule.RuleMessage{
-							Id:          "empty",
-							Description: "Unexpected empty class.",
-						})
-					}
-					return
-				}
-
-				// Report constructor-only class
-				if hasConstructor && !hasNonStaticMember && !hasStaticMember {
-					if !opts.AllowConstructorOnly {
-						ctx.ReportNode(reportNode, rule.RuleMessage{
-							Id:          "onlyConstructor",
-							Description: "Unexpected class with only a constructor.",
-						})
-					}
-					return
-				}
-
-				// Report static-only class
-				if hasStaticMember && !hasNonStaticMember {
-					if !opts.AllowStaticOnly {
-						ctx.ReportNode(reportNode, rule.RuleMessage{
-							Id:          "onlyStatic",
-							Description: "Unexpected class with only static properties.",
-						})
-					}
-					return
-				}
-			},
+			ast.KindClassDeclaration: checkClass,
+			ast.KindClassExpression:  checkClass,
 		}
 	},
 })

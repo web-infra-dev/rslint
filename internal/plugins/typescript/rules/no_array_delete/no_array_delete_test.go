@@ -44,6 +44,18 @@ func TestNoArrayDeleteRule(t *testing.T) {
 		{Code: `
       delete console.log();
     `},
+		{Code: `
+      declare const arr: number[];
+      delete arr?.[0];
+    `},
+		{Code: `
+      declare const arr: number[];
+      delete (arr?.[0]);
+    `},
+		{Code: `
+      declare const obj: { arr: number[] };
+      delete obj?.arr[0];
+    `},
 	}, []rule_tester.InvalidTestCase{
 		{
 			Code: `
@@ -577,6 +589,54 @@ func TestNoArrayDeleteRule(t *testing.T) {
 							Output: `
         declare const arr: string & Array<number>;
          arr.splice(0, 1);
+      `,
+						},
+					},
+				},
+			},
+		},
+		{
+			Code: `
+        declare const arr: number[];
+        declare function doWork(): void;
+        delete arr[doWork(), 1];
+      `,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "noArrayDelete",
+					Line:      4,
+					Column:    9,
+					EndColumn: 32,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{
+							MessageId: "useSplice",
+							Output: `
+        declare const arr: number[];
+        declare function doWork(): void;
+         arr.splice((doWork(), 1), 1);
+      `,
+						},
+					},
+				},
+			},
+		},
+		{
+			Code: `
+        declare const obj: { arr: number[] };
+        delete (obj?.arr)[0];
+      `,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "noArrayDelete",
+					Line:      3,
+					Column:    9,
+					EndColumn: 29,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{
+							MessageId: "useSplice",
+							Output: `
+        declare const obj: { arr: number[] };
+         (obj?.arr).splice(0, 1);
       `,
 						},
 					},

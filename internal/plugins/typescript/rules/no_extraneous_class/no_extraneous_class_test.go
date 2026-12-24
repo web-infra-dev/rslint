@@ -53,6 +53,35 @@ func TestNoExtraneousClassRule(t *testing.T) {
 			{Code: `class Foo {
   prop: string;
 }`},
+			{Code: `const Foo = class {
+  prop = 1;
+};`},
+			{Code: `const Foo = class extends Base {
+  static helper() {}
+};`},
+			{Code: `class A {
+  get foo() {
+    return 1;
+  }
+}`},
+			{Code: `class B {
+  set foo(v: number) {}
+}`},
+			{Code: `class C {
+  [key: string]: number;
+}`},
+			{Code: `class D {
+  static {
+    console.log(1);
+  }
+  prop = 1;
+}`},
+			{Code: `class E {
+  accessor x = 1;
+}`},
+			{Code: `abstract class F {
+  abstract get foo(): number;
+}`},
 		},
 		// Invalid cases
 		[]rule_tester.InvalidTestCase{
@@ -109,6 +138,100 @@ func TestNoExtraneousClassRule(t *testing.T) {
 }`,
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "onlyConstructor"},
+				},
+			},
+			{
+				Code: `const Empty = class {};`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "empty", Line: 1, Column: 15, EndColumn: 23},
+				},
+			},
+			{
+				Code: `const NamedEmpty = class Foo {};`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "empty", Line: 1, Column: 20, EndColumn: 32},
+				},
+			},
+			{
+				Code: `const StaticOnly = class { static foo() {} };`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "onlyStatic", Line: 1, Column: 20, EndColumn: 45},
+				},
+			},
+			{
+				Code: `const CtorOnly = class { constructor() {} };`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "onlyConstructor", Line: 1, Column: 18, EndColumn: 44},
+				},
+			},
+			{
+				Code: `class A {
+  static get foo() {
+    return 1;
+  }
+}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "onlyStatic"},
+				},
+			},
+			{
+				Code: `class A {
+  static set foo(v: number) {}
+}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "onlyStatic"},
+				},
+			},
+			{
+				Code: `class B {
+  static {
+    console.log(1);
+  }
+}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "onlyStatic"},
+				},
+			},
+			{
+				Code: `class C {
+  ;
+}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "empty"},
+				},
+			},
+			{
+				Code: `class D {
+  static foo() {}
+  ;
+}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "onlyStatic"},
+				},
+			},
+			{
+				Code: `class E {
+  constructor() {}
+  ;
+}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "onlyConstructor"},
+				},
+			},
+			{
+				Code: `class F {
+  static accessor x = 1;
+}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "onlyStatic"},
+				},
+			},
+			{
+				Code: `class G {
+  static constructor() {}
+}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "onlyStatic"},
 				},
 			},
 		},

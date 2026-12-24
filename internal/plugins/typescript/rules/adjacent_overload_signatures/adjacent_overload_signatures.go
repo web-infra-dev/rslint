@@ -102,7 +102,13 @@ func getMembers(node *ast.Node) []*ast.Node {
 		if classDecl == nil || classDecl.Members == nil {
 			return nil
 		}
-		return classDecl.Members.Nodes
+		return utils.ESTreeMembers(classDecl.Members.Nodes)
+	case ast.KindClassExpression:
+		classExpr := node.AsClassExpression()
+		if classExpr == nil || classExpr.Members == nil {
+			return nil
+		}
+		return utils.ESTreeMembers(classExpr.Members.Nodes)
 	case ast.KindSourceFile:
 		sourceFile := node.AsSourceFile()
 		if sourceFile == nil || sourceFile.Statements == nil {
@@ -192,6 +198,9 @@ var AdjacentOverloadSignaturesRule = rule.CreateRule(rule.Rule{
 				checkBodyForOverloadMethods(ctx, node)
 			},
 			ast.KindClassDeclaration: func(node *ast.Node) {
+				checkBodyForOverloadMethods(ctx, node)
+			},
+			ast.KindClassExpression: func(node *ast.Node) {
 				checkBodyForOverloadMethods(ctx, node)
 			},
 			ast.KindInterfaceDeclaration: func(node *ast.Node) {

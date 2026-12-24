@@ -197,20 +197,20 @@ type T = Record<string, A | B>;
 		{
 			Code:   "type T = { a: string } | { a: string };",
 			Output: []string{"type T = { a: string }  ;"},
-			Skip:   true,
 			Errors: []rule_tester.InvalidTestCaseError{
 				{
 					MessageId: "duplicate",
+					Message:   "Union type constituent is duplicated with { a: string }.",
 				},
 			},
 		},
 		{
 			Code:   "type T = { a: string; b: number } | { a: string; b: number };",
 			Output: []string{"type T = { a: string; b: number }  ;"},
-			Skip:   true,
 			Errors: []rule_tester.InvalidTestCaseError{
 				{
 					MessageId: "duplicate",
+					Message:   "Union type constituent is duplicated with { a: string; b: number }.",
 				},
 			},
 		},

@@ -145,6 +145,21 @@ interface Both extends A, B {}
 			Code:    `interface BaseProps {}`,
 			Options: []interface{}{map[string]interface{}{"allowWithName": "Props$"}},
 		},
+
+		// ---- Parenthesized `{}` in intersection and `allowWithName` alias ----
+		// TSESTree drops type parentheses, so upstream sees TSIntersectionType /
+		// TSTypeAliasDeclaration as the direct parent of `{}` and allows these.
+		{Code: `type T = string & ({});`},
+		{Code: `type T = ({}) & string;`},
+		{Code: `type T = (({})) & string;`},
+		{
+			Code:    `type Foo = ({});`,
+			Options: map[string]interface{}{"allowWithName": "Foo"},
+		},
+		{
+			Code:    `type Foo = (({}));`,
+			Options: map[string]interface{}{"allowWithName": "Foo"},
+		},
 	}, []rule_tester.InvalidTestCase{
 		// ---- PR review feedback lock-ins ----
 		// These lock in three behaviors that gemini-code-assist[bot] raised
@@ -211,23 +226,21 @@ namespace N {
 			},
 		},
 
-		// (3) `string & ({})` — the parenthesized `{}`'s immediate parent is
-		// `ParenthesizedType`, not `IntersectionType`. Upstream's
-		// `node.parent.type === 'TSIntersectionType'` is an immediate-parent
-		// check, so this case is REPORTED upstream — and so must we be. Lock
-		// in the no-paren-unwrapping behavior.
+		// (3) Parenthesized `{}` in a union is still reported even with
+		// `allowWithName` (unwrapping parens lands on UnionType, not TypeAlias).
 		{
-			Code: `type T = string & ({});`,
+			Code:    `type Foo = ({}) | string;`,
+			Options: map[string]interface{}{"allowWithName": "Foo"},
 			Errors: []rule_tester.InvalidTestCaseError{
 				{
 					MessageId: "noEmptyObject",
 					Line:      1,
-					Column:    20,
+					Column:    13,
 					EndLine:   1,
-					EndColumn: 22,
+					EndColumn: 15,
 					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
-						{MessageId: "replaceEmptyObjectType", Output: `type T = string & (object);`},
-						{MessageId: "replaceEmptyObjectType", Output: `type T = string & (unknown);`},
+						{MessageId: "replaceEmptyObjectType", Output: `type Foo = (object) | string;`},
+						{MessageId: "replaceEmptyObjectType", Output: `type Foo = (unknown) | string;`},
 					},
 				},
 			},
@@ -798,12 +811,10 @@ namespace N {
 			},
 		},
 
-		// ---- Dimension 4: parenthesized type alias — allowWithName only checks
-		// the IMMEDIATE parent (TSTypeAliasDeclaration), so a ParenthesizedType
-		// wrapper makes the option ineffective ----
+		// ---- Dimension 4: parenthesized `{}` without matching `allowWithName`
+		// still reports and replaces only `{}` ----
 		{
-			Code:    `type Foo = ({});`,
-			Options: map[string]interface{}{"allowWithName": "Foo"},
+			Code: `type Foo = ({});`,
 			Errors: []rule_tester.InvalidTestCaseError{
 				{
 					MessageId: "noEmptyObject",

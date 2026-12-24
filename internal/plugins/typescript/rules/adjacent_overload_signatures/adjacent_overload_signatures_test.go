@@ -260,6 +260,39 @@ if (true) {
   function foo(sn: string | number) {}
 }
 		`},
+		{Code: `
+const Foo = class {
+  foo(s: string): void;
+  foo(n: number): void;
+  foo(sn: string | number): void {}
+};
+		`},
+		{Code: `
+const Foo = class Bar {
+  static foo(s: string): void;
+  static foo(n: number): void;
+  static foo(sn: string | number): void {}
+  bar(): void {}
+  foo(s: string): void;
+  foo(n: number): void;
+  foo(sn: string | number): void {}
+};
+		`},
+		// Stray semicolons (SemicolonClassElement) do not break overload adjacency
+		{Code: `
+const C = class {
+  [Symbol()]() {};
+  [Symbol()]() {}
+};
+		`},
+		{Code: `
+class C {
+  foo(s: string): void;
+  ;
+  foo(n: number): void;
+  foo(sn: string | number): void {}
+}
+		`},
 	}, []rule_tester.InvalidTestCase{
 		{
 			Code: `
@@ -886,6 +919,74 @@ class Test {
 				{
 					MessageId: "adjacentSignature",
 					Line:      4,
+					Column:    3,
+				},
+			},
+		},
+		{
+			Code: `
+const Foo = class {
+  foo(s: string): void;
+  bar(): void {}
+  foo(n: number): void;
+  foo(sn: string | number): void {}
+};
+			`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "adjacentSignature",
+					Line:      5,
+					Column:    3,
+				},
+			},
+		},
+		{
+			Code: `
+const Foo = class Bar {
+  static foo(s: string): void;
+  name: string;
+  static foo(n: number): void;
+  static foo(sn: string | number): void {}
+};
+			`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "adjacentSignature",
+					Line:      5,
+					Column:    3,
+				},
+			},
+		},
+		{
+			Code: `
+const Foo = class {
+  constructor(s: string);
+  name: string;
+  constructor(n: number);
+  constructor(sn: string | number) {}
+};
+			`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "adjacentSignature",
+					Line:      5,
+					Column:    3,
+				},
+			},
+		},
+		// Intervening method still breaks overload adjacency even alongside stray semicolons
+		{
+			Code: `
+const C = class {
+  [Symbol()]() {};
+  other() {}
+  [Symbol()]() {}
+};
+			`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "adjacentSignature",
+					Line:      5,
 					Column:    3,
 				},
 			},

@@ -7,14 +7,47 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/rule"
-	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
+	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval/rulectx"
 )
 
 //go:embed class_literal_property_style.schema.json
 var schemaJSON []byte
 
+type memberNameKind uint8
+
+const (
+	memberNameNone memberNameKind = iota
+	memberNameStatic
+	memberNamePrivate
+	memberNameSymbol
+	memberNameStableBinding
+)
+
+type memberNameKey struct {
+	kind   memberNameKind
+	name   string
+	symbol any
+	decl   *ast.Node
+}
+
+func (k memberNameKey) valid() bool {
+	switch k.kind {
+	case memberNameStatic, memberNamePrivate:
+		return k.name != ""
+	case memberNameSymbol:
+		return k.symbol != nil
+	case memberNameStableBinding:
+		return k.decl != nil
+	default:
+		return false
+	}
+}
+
 type propertiesInfo struct {
-	excludeSet map[string]bool
+	classNode  *ast.Node
+	excludeSet map[memberNameKey]bool
 	properties []*ast.Node
 }
 
@@ -103,7 +136,7 @@ func isSupportedLiteral(node *ast.Node) bool {
 	}
 }
 
-func getStaticMemberAccessValue(ctx rule.RuleContext, node *ast.Node) string {
+func getStaticMemberAccessValue(ctx rule.RuleContext, node *ast.Node) memberNameKey {
 	// Get the name of a class member
 	var nameNode *ast.Node
 
@@ -116,65 +149,207 @@ func getStaticMemberAccessValue(ctx rule.RuleContext, node *ast.Node) string {
 	} else if ast.IsSetAccessorDeclaration(node) {
 		nameNode = node.AsSetAccessorDeclaration().Name()
 	} else {
-		return ""
+		return memberNameKey{}
 	}
 
 	if nameNode == nil {
-		return ""
+		return memberNameKey{}
 	}
 
 	return extractPropertyName(ctx, nameNode)
 }
 
-func extractPropertyName(ctx rule.RuleContext, nameNode *ast.Node) string {
-	// Handle computed property names
-	if nameNode.Kind == ast.KindComputedPropertyName {
+func extractPropertyName(ctx rule.RuleContext, nameNode *ast.Node) memberNameKey {
+	if nameNode == nil {
+		return memberNameKey{}
+	}
+
+	switch nameNode.Kind {
+	case ast.KindComputedPropertyName:
 		computed := nameNode.AsComputedPropertyName()
-		// For computed properties, get the name from the expression itself
+		if computed == nil {
+			return memberNameKey{}
+		}
 		return extractPropertyNameFromExpression(ctx, computed.Expression)
-	}
-
-	// Handle regular identifiers
-	if nameNode.Kind == ast.KindIdentifier {
-		return nameNode.AsIdentifier().Text
-	}
-
-	// Handle string literals as property names
-	if ast.IsLiteralExpression(nameNode) {
-		text := nameNode.Text()
-		// Remove quotes for string literals to normalize the name
-		if len(text) >= 2 && ((text[0] == '"' && text[len(text)-1] == '"') || (text[0] == '\'' && text[len(text)-1] == '\'')) {
-			return text[1 : len(text)-1]
+	case ast.KindPrivateIdentifier:
+		return memberNameKey{
+			kind: memberNamePrivate,
+			name: nameNode.AsPrivateIdentifier().Text,
 		}
-		return text
+	case ast.KindIdentifier:
+		return memberNameKey{
+			kind: memberNameStatic,
+			name: nameNode.AsIdentifier().Text,
+		}
+	default:
+		if name, ok := utils.GetStaticPropertyName(nameNode); ok {
+			return memberNameKey{
+				kind: memberNameStatic,
+				name: name,
+			}
+		}
 	}
 
-	return ""
+	return memberNameKey{}
 }
 
-func extractPropertyNameFromExpression(ctx rule.RuleContext, expr *ast.Node) string {
-	// Handle string/numeric literals
-	if ast.IsLiteralExpression(expr) {
-		text := expr.Text()
-		// Remove quotes for string literals to normalize the name
-		if len(text) >= 2 && ((text[0] == '"' && text[len(text)-1] == '"') || (text[0] == '\'' && text[len(text)-1] == '\'')) {
-			return text[1 : len(text)-1]
-		}
-		return text
+// resolveConstBindingDecl returns the unique lexical `const` declaration node
+// bound to expr (either a VariableDeclaration or a destructured BindingElement
+// owned by a `const` VariableDeclarationList), or nil if expr is not a
+// reference to a same-file `const` binding (or crosses a `with` scope).
+func resolveConstBindingDecl(ctx rule.RuleContext, expr *ast.Node) *ast.Node {
+	if expr == nil || expr.Kind != ast.KindIdentifier {
+		return nil
+	}
+	sym := ctx.Refs.ResolveInFile(expr)
+	if sym == nil || utils.CrossesWithScope(expr, sym) {
+		return nil
+	}
+	decls := sym.Declarations()
+	if len(decls) != 1 {
+		return nil
+	}
+	decl := decls[0]
+	if decl == nil {
+		return nil
+	}
+	varDecl := decl
+	for varDecl != nil && (varDecl.Kind == ast.KindBindingElement ||
+		varDecl.Kind == ast.KindObjectBindingPattern ||
+		varDecl.Kind == ast.KindArrayBindingPattern) {
+		varDecl = varDecl.Parent
+	}
+	if varDecl == nil || varDecl.Kind != ast.KindVariableDeclaration {
+		return nil
+	}
+	declList := varDecl.Parent
+	if declList == nil || declList.Kind != ast.KindVariableDeclarationList {
+		return nil
+	}
+	if !ast.IsVarConst(declList) || ast.IsVarUsing(declList) || ast.IsVarAwaitUsing(declList) {
+		return nil
+	}
+	return decl
+}
+
+// extractPropertyNameFromExpression mirrors upstream's getStaticMemberAccessValue
+// for computed keys: literal expressions fast-path directly, general
+// expressions (including lexically-scoped identifier references and well-known
+// / registry Symbols) are resolved via staticeval, and references to a same-file
+// stable binding (`const`, or `let`/`var` with no write references) that
+// staticeval cannot fold fall back to declaration identity so paired
+// getters/setters and constructor-assigned readonly fields never emit
+// compile-breaking TS2300/TS2540 suggestions while shadowed or reassigned
+// bindings remain distinct.
+func extractPropertyNameFromExpression(ctx rule.RuleContext, expr *ast.Node) memberNameKey {
+	expr = ast.SkipParentheses(expr)
+	if expr == nil {
+		return memberNameKey{}
 	}
 
-	// Handle identifiers (like variable references)
+	if name, ok := utils.GetStaticExpressionValue(expr); ok {
+		return memberNameKey{
+			kind: memberNameStatic,
+			name: name,
+		}
+	}
+
+	evaluator := rulectx.For(ctx)
+	if name, ok := evaluator.EvalToString(expr); ok {
+		return memberNameKey{
+			kind: memberNameStatic,
+			name: name,
+		}
+	}
+	if val, ok := evaluator.EvalValue(expr); ok &&
+		staticeval.IsPrimitiveStaticValue(val) &&
+		!staticeval.IsStringCoerciblePrimitive(val) {
+		if key, ok := staticeval.StaticValueSameValueZeroKey(val); ok {
+			return memberNameKey{
+				kind:   memberNameSymbol,
+				symbol: key,
+			}
+		}
+	}
 	if expr.Kind == ast.KindIdentifier {
-		// For identifiers in computed properties, we return a special marker
-		// to indicate this is a dynamic property name
-		return "[" + expr.AsIdentifier().Text + "]"
+		if init, ok := evaluator.ResolveIdentifierInitializer(expr); ok && init != nil && init.Parent != nil {
+			return memberNameKey{
+				kind: memberNameStableBinding,
+				decl: init.Parent,
+			}
+		}
+		if decl := resolveConstBindingDecl(ctx, expr); decl != nil {
+			return memberNameKey{
+				kind: memberNameStableBinding,
+				decl: decl,
+			}
+		}
 	}
 
-	return ""
+	return memberNameKey{}
 }
 
-func isStaticMemberAccessOfValue(ctx rule.RuleContext, node *ast.Node, name string) bool {
+func isStaticMemberAccessOfValue(ctx rule.RuleContext, node *ast.Node, name memberNameKey) bool {
 	return getStaticMemberAccessValue(ctx, node) == name
+}
+
+func formatMemberNameText(sourceFile *ast.SourceFile, nameNode *ast.Node) string {
+	if nameNode.Kind == ast.KindComputedPropertyName {
+		if computed := nameNode.AsComputedPropertyName(); computed != nil && computed.Expression != nil {
+			return "[" + utils.TrimmedNodeText(sourceFile, computed.Expression) + "]"
+		}
+	}
+	return utils.TrimmedNodeText(sourceFile, nameNode)
+}
+
+// isAssignee mirrors upstream's util/isAssignee, accounting for tsgo's explicit
+// ParenthesizedExpression wrappers and array/object literal destructuring
+// assignment targets.
+func isAssignee(node *ast.Node) bool {
+	if node == nil {
+		return false
+	}
+	node = utils.OutermostParenthesizedExpression(node)
+	parent := node.Parent
+	if parent == nil {
+		return false
+	}
+
+	switch parent.Kind {
+	case ast.KindBinaryExpression:
+		bin := parent.AsBinaryExpression()
+		return bin != nil && bin.OperatorToken != nil &&
+			ast.IsAssignmentOperator(bin.OperatorToken.Kind) &&
+			bin.Left == node
+	case ast.KindDeleteExpression:
+		return parent.AsDeleteExpression().Expression == node
+	case ast.KindPostfixUnaryExpression:
+		postfix := parent.AsPostfixUnaryExpression()
+		return postfix != nil &&
+			(postfix.Operator == ast.KindPlusPlusToken || postfix.Operator == ast.KindMinusMinusToken) &&
+			postfix.Operand == node
+	case ast.KindPrefixUnaryExpression:
+		prefix := parent.AsPrefixUnaryExpression()
+		return prefix != nil &&
+			(prefix.Operator == ast.KindPlusPlusToken || prefix.Operator == ast.KindMinusMinusToken) &&
+			prefix.Operand == node
+	case ast.KindArrayLiteralExpression, ast.KindSpreadElement:
+		return isAssignee(parent)
+	case ast.KindPropertyAssignment:
+		prop := parent.AsPropertyAssignment()
+		return prop != nil && prop.Initializer == node &&
+			parent.Parent != nil && parent.Parent.Kind == ast.KindObjectLiteralExpression &&
+			isAssignee(parent.Parent)
+	case ast.KindSpreadAssignment:
+		spread := parent.AsSpreadAssignment()
+		return spread != nil && spread.Expression == node &&
+			parent.Parent != nil && parent.Parent.Kind == ast.KindObjectLiteralExpression &&
+			isAssignee(parent.Parent)
+	case ast.KindNonNullExpression, ast.KindAsExpression, ast.KindTypeAssertionExpression, ast.KindSatisfiesExpression:
+		return parent.Expression() == node && isAssignee(parent)
+	}
+
+	return false
 }
 
 func isFunction(node *ast.Node) bool {
@@ -253,7 +428,7 @@ var ClassLiteralPropertyStyleRule = rule.CreateRule(rule.Rule{
 				name := getStaticMemberAccessValue(ctx, node)
 
 				// Check if there's a corresponding setter
-				if name != "" && node.Parent != nil {
+				if name.valid() && node.Parent != nil {
 					members := node.Parent.Members()
 					for _, member := range members {
 						if ast.IsSetAccessorDeclaration(member) && isStaticMemberAccessOfValue(ctx, member, name) {
@@ -265,16 +440,8 @@ var ClassLiteralPropertyStyleRule = rule.CreateRule(rule.Rule{
 				// Report with suggestion to convert to readonly field
 				// For the fix text, we need to get the actual text of the name and value
 				nameNode := getter.Name()
-				var nameText string
-				if nameNode.Kind == ast.KindComputedPropertyName {
-					// For computed properties, get the full text including brackets
-					nameText = ecmascript.StringTrim(ctx.SourceFile.Text()[nameNode.Pos():nameNode.End()])
-				} else {
-					// For regular identifiers, just get the text
-					nameText = nameNode.Text()
-				}
-
-				valueText := ecmascript.StringTrim(ctx.SourceFile.Text()[returnStmt.Expression.Pos():returnStmt.Expression.End()])
+				nameText := formatMemberNameText(ctx.SourceFile, nameNode)
+				valueText := utils.TrimmedNodeText(ctx.SourceFile, returnStmt.Expression)
 
 				var fixText string
 				fixText += printNodeModifiers(node, "readonly")
@@ -301,9 +468,10 @@ var ClassLiteralPropertyStyleRule = rule.CreateRule(rule.Rule{
 		}
 
 		if style == "getters" {
-			enterClassBody := func() {
+			enterClassBody := func(classNode *ast.Node) {
 				propertiesInfoStack = append(propertiesInfoStack, &propertiesInfo{
-					excludeSet: make(map[string]bool),
+					classNode:  classNode,
+					excludeSet: make(map[memberNameKey]bool),
 					properties: []*ast.Node{},
 				})
 			}
@@ -323,23 +491,15 @@ var ClassLiteralPropertyStyleRule = rule.CreateRule(rule.Rule{
 					}
 
 					name := getStaticMemberAccessValue(ctx, node)
-					if name != "" && info.excludeSet[name] {
+					if name.valid() && info.excludeSet[name] {
 						continue
 					}
 
 					// Report with suggestion to convert to getter
 					// Get the name and value text for the fix
 					nameNode := property.Name()
-					var nameText string
-					if nameNode.Kind == ast.KindComputedPropertyName {
-						// For computed properties, get the full text including brackets
-						nameText = ecmascript.StringTrim(ctx.SourceFile.Text()[nameNode.Pos():nameNode.End()])
-					} else {
-						// For regular identifiers, just get the text
-						nameText = nameNode.Text()
-					}
-
-					valueText := ecmascript.StringTrim(ctx.SourceFile.Text()[property.Initializer.Pos():property.Initializer.End()])
+					nameText := formatMemberNameText(ctx.SourceFile, nameNode)
+					valueText := utils.TrimmedNodeText(ctx.SourceFile, property.Initializer)
 
 					var fixText string
 					fixText += printNodeModifiers(node, "get")
@@ -369,120 +529,67 @@ var ClassLiteralPropertyStyleRule = rule.CreateRule(rule.Rule{
 			// Track class declarations and expressions to match TypeScript-ESLint ClassBody behavior
 			// Since Go AST doesn't have a separate ClassBody node, use the class nodes themselves
 			listeners[ast.KindClassDeclaration] = func(node *ast.Node) {
-				enterClassBody()
+				enterClassBody(node)
 			}
 			listeners[rule.ListenerOnExit(ast.KindClassDeclaration)] = func(node *ast.Node) {
 				exitClassBody()
 			}
 			listeners[ast.KindClassExpression] = func(node *ast.Node) {
-				enterClassBody()
+				enterClassBody(node)
 			}
 			listeners[rule.ListenerOnExit(ast.KindClassExpression)] = func(node *ast.Node) {
 				exitClassBody()
 			}
 
-			// ThisExpression pattern matching for constructor exclusions
-			// This matches the TypeScript-ESLint pattern: 'MethodDefinition[kind="constructor"] ThisExpression'
+			// ThisExpression pattern matching for constructor exclusions.
+			// Matches TypeScript-ESLint: 'MethodDefinition[kind="constructor"] ThisExpression'
 			listeners[ast.KindThisKeyword] = func(node *ast.Node) {
-				// Check if this is inside a member expression (this.property or this['property'])
-				if node.Parent == nil || (!ast.IsPropertyAccessExpression(node.Parent) && !ast.IsElementAccessExpression(node.Parent)) {
+				outerThis := utils.OutermostParenthesizedExpression(node)
+				memberExpr := outerThis.Parent
+				if memberExpr == nil {
 					return
 				}
 
-				memberExpr := node.Parent
-				var propName string
-
+				var propKey memberNameKey
 				if ast.IsPropertyAccessExpression(memberExpr) {
 					propAccess := memberExpr.AsPropertyAccessExpression()
-					propName = extractPropertyName(ctx, propAccess.Name())
+					if propAccess == nil || propAccess.Expression != outerThis {
+						return
+					}
+					propKey = extractPropertyName(ctx, propAccess.Name())
 				} else if ast.IsElementAccessExpression(memberExpr) {
 					elemAccess := memberExpr.AsElementAccessExpression()
-					if ast.IsLiteralExpression(elemAccess.ArgumentExpression) {
-						propName = extractPropertyName(ctx, elemAccess.ArgumentExpression)
+					if elemAccess == nil || elemAccess.Expression != outerThis {
+						return
 					}
-				}
-
-				if propName == "" {
+					propKey = extractPropertyNameFromExpression(ctx, elemAccess.ArgumentExpression)
+				} else {
 					return
 				}
 
-				// Walk up to find the containing function
+				if !propKey.valid() {
+					return
+				}
+
+				// Walk up to find the nearest containing function or class scope boundary.
+				// In tsgo, KindConstructor is itself the function node (unlike ESTree's
+				// FunctionExpression inside MethodDefinition[kind="constructor"]).
 				parent := memberExpr.Parent
-				for parent != nil && !isFunction(parent) {
+				for parent != nil && !isFunction(parent) && !ast.IsClassLike(parent) && !ast.IsClassStaticBlockDeclaration(parent) {
 					parent = parent.Parent
 				}
 
-				// Check if this function is a constructor by checking its parent
-				if parent != nil && parent.Parent != nil {
-					if ast.IsMethodDeclaration(parent.Parent) {
-						method := parent.Parent.AsMethodDeclaration()
-						if method != nil && method.Kind == ast.KindConstructorKeyword {
-							// We're in a constructor - exclude this property
-							if len(propertiesInfoStack) > 0 {
-								info := propertiesInfoStack[len(propertiesInfoStack)-1]
-								info.excludeSet[propName] = true
-							}
-						}
-					} else if ast.IsConstructorDeclaration(parent.Parent) {
-						// Direct constructor declaration
-						if len(propertiesInfoStack) > 0 {
-							info := propertiesInfoStack[len(propertiesInfoStack)-1]
-							info.excludeSet[propName] = true
-						}
-					}
-				}
-			}
-
-			// Track property assignments in constructors (keeping existing logic as fallback)
-			listeners[ast.KindBinaryExpression] = func(node *ast.Node) {
-				binary := node.AsBinaryExpression()
-				if binary.OperatorToken.Kind != ast.KindEqualsToken {
+				if parent == nil || !ast.IsConstructorDeclaration(parent) || len(propertiesInfoStack) == 0 {
 					return
 				}
 
-				// Check if left side is a this.property or this['property'] access
-				left := binary.Left
-				if !ast.IsPropertyAccessExpression(left) && !ast.IsElementAccessExpression(left) {
+				info := propertiesInfoStack[len(propertiesInfoStack)-1]
+				if info.classNode != parent.Parent {
 					return
 				}
 
-				var thisExpr *ast.Node
-				var propName string
-
-				if ast.IsPropertyAccessExpression(left) {
-					propAccess := left.AsPropertyAccessExpression()
-					if propAccess.Expression.Kind == ast.KindThisKeyword {
-						thisExpr = propAccess.Expression
-						propName = extractPropertyName(ctx, propAccess.Name())
-					}
-				} else if ast.IsElementAccessExpression(left) {
-					elemAccess := left.AsElementAccessExpression()
-					if elemAccess.Expression.Kind == ast.KindThisKeyword {
-						thisExpr = elemAccess.Expression
-						if ast.IsLiteralExpression(elemAccess.ArgumentExpression) {
-							propName = extractPropertyName(ctx, elemAccess.ArgumentExpression)
-						}
-					}
-				}
-
-				if thisExpr == nil || propName == "" {
-					return
-				}
-
-				// Find the constructor by walking up the tree, but stop if we encounter another function
-				current := node.Parent
-				for current != nil && !ast.IsConstructorDeclaration(current) {
-					// If we encounter another function declaration before reaching the constructor,
-					// then this assignment is inside a nested function, not directly in the constructor
-					if isFunction(current) && !ast.IsConstructorDeclaration(current) {
-						return
-					}
-					current = current.Parent
-				}
-
-				if current != nil && len(propertiesInfoStack) > 0 {
-					info := propertiesInfoStack[len(propertiesInfoStack)-1]
-					info.excludeSet[propName] = true
+				if isAssignee(memberExpr) {
+					info.excludeSet[propKey] = true
 				}
 			}
 

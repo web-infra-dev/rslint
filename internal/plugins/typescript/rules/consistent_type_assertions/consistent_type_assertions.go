@@ -259,6 +259,13 @@ func (e consistentTypeAssertionsEdits) angleToAsFix(
 		}
 	}
 	parentPrecedence := ast.GetOperatorPrecedence(parentKind, operatorKind, flags)
+	// tsgo's GetOperatorPrecedence deliberately returns OperatorPrecedenceAssignment
+	// for KindArrowFunction (unlike legacy TS / upstream typescript-eslint's
+	// OperatorPrecedencePrimary), which would omit parentheses around arrow-body
+	// object literals such as `() => <Foo>{ a: 1 }`.
+	if parentKind == ast.KindArrowFunction {
+		parentPrecedence = ast.OperatorPrecedencePrimary
+	}
 	return []rule.RuleFix{
 		rule.RuleFixReplace(
 			e.sourceFile,

@@ -55,7 +55,10 @@ var NoArrayDeleteRule = rule.CreateRule(rule.Rule{
 				}
 				deleteExpression := ast.SkipParentheses(node.AsDeleteExpression().Expression)
 
-				if !ast.IsElementAccessExpression(deleteExpression) {
+				// Upstream ignores ChainExpression (e.g. `delete arr?.[0]`, `delete obj?.arr[0]`).
+				// In tsgo, optional chains are represented on the access node itself rather than
+				// via a ChainExpression wrapper, so reject them explicitly.
+				if !ast.IsElementAccessExpression(deleteExpression) || ast.IsOptionalChain(deleteExpression) {
 					return
 				}
 
@@ -74,12 +77,19 @@ var NoArrayDeleteRule = rule.CreateRule(rule.Rule{
 				leftBracketTokenRange := scanner.GetRangeOfTokenAtPosition(ctx.SourceFile, expressionRange.End())
 				rightBracketTokenRange := scanner.GetRangeOfTokenAtPosition(ctx.SourceFile, argumentRange.End())
 
+				openReplacement := ".splice("
+				closeReplacement := ", 1)"
+				if utils.IsCommaOperator(expression.ArgumentExpression) {
+					openReplacement = ".splice(("
+					closeReplacement = "), 1)"
+				}
+
 				ctx.ReportNodeWithSuggestions(node, buildNoArrayDeleteMessage(), rule.RuleSuggestion{
 					Message: buildUseSpliceMessage(),
 					FixesArr: []rule.RuleFix{
 						rule.RuleFixRemoveRange(deleteTokenRange),
-						rule.RuleFixReplaceRange(leftBracketTokenRange, ".splice("),
-						rule.RuleFixReplaceRange(rightBracketTokenRange, ", 1)"),
+						rule.RuleFixReplaceRange(leftBracketTokenRange, openReplacement),
+						rule.RuleFixReplaceRange(rightBracketTokenRange, closeReplacement),
 					},
 				})
 			},

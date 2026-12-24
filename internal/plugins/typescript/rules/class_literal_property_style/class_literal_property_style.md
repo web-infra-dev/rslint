@@ -34,6 +34,10 @@ class Bar {
 }
 ```
 
+## Differences from upstream
+
+- For computed property names and constructor `this[key]` assignments whose key expression is an identifier bound to a same-file `const` or never-reassigned `let`/`var` declaration that cannot be statically folded (such as `const sym = Symbol('slot')`), rslint also matches references that resolve to the same lexical declaration so paired getters/setters and constructor-assigned readonly fields do not produce compile-breaking (`TS2300`/`TS2540`) suggestions. This also withholds `preferGetterStyle` for never-reassigned `var` bindings initialized inside a loop (even if a class escapes and is instantiated on a later iteration) so constructor writes in the same iteration or with constant values never trigger `TS2540` or a runtime `TypeError`.
+
 ## Original Documentation
 
 - [typescript-eslint: class-literal-property-style](https://typescript-eslint.io/rules/class-literal-property-style)

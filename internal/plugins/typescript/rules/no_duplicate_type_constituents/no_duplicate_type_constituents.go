@@ -64,6 +64,367 @@ func parseOptions(options []any) NoDuplicateTypeConstituentsOptions {
 	return opts
 }
 
+func skipTypeAndExprParens(node *ast.Node) *ast.Node {
+	for node != nil {
+		switch node.Kind {
+		case ast.KindParenthesizedType:
+			node = node.AsParenthesizedTypeNode().Type
+		case ast.KindParenthesizedExpression:
+			node = node.AsParenthesizedExpression().Expression
+		default:
+			return node
+		}
+	}
+	return nil
+}
+
+func isSameNodeList(sourceFile *ast.SourceFile, a, b *ast.NodeList) bool {
+	var aNodes, bNodes []*ast.Node
+	if a != nil {
+		aNodes = a.Nodes
+	}
+	if b != nil {
+		bNodes = b.Nodes
+	}
+	if len(aNodes) != len(bNodes) {
+		return false
+	}
+	for i := range aNodes {
+		if !isSameTypeAstNode(sourceFile, aNodes[i], bNodes[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func isSameModifierList(sourceFile *ast.SourceFile, a, b *ast.ModifierList) bool {
+	var aNodes, bNodes []*ast.Node
+	if a != nil {
+		aNodes = a.Nodes
+	}
+	if b != nil {
+		bNodes = b.Nodes
+	}
+	if len(aNodes) != len(bNodes) {
+		return false
+	}
+	for i := range aNodes {
+		if !isSameTypeAstNode(sourceFile, aNodes[i], bNodes[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// needsAstStructuralDedup reports whether node (or a nested type argument /
+// element) contains an anonymous or non-interned type construct for which tsgo
+// allocates distinct *checker.Type instances per AST node (e.g. `{ a: 1 }`,
+// `() => void`, `{ a: 1 }[]`, `Set<{ a: 1 }>`).
+//
+// Primitive keywords, literal types, and resolved named TypeReferences without
+// anonymous type arguments are canonicalized by tsgo's checker in O(1), so
+// skipping structural AST comparison for them avoids O(N²) work on large
+// unions such as 2,000-element string literal unions.
+func needsAstStructuralDedup(node *ast.Node) bool {
+	node = ast.SkipTypeParentheses(node)
+	if node == nil {
+		return false
+	}
+
+	switch node.Kind {
+	case ast.KindLiteralType,
+		ast.KindAnyKeyword, ast.KindUnknownKeyword, ast.KindNumberKeyword,
+		ast.KindBigIntKeyword, ast.KindObjectKeyword, ast.KindBooleanKeyword,
+		ast.KindStringKeyword, ast.KindSymbolKeyword, ast.KindVoidKeyword,
+		ast.KindUndefinedKeyword, ast.KindNullKeyword, ast.KindNeverKeyword,
+		ast.KindIntrinsicKeyword, ast.KindThisType:
+		return false
+
+	case ast.KindTypeQuery:
+		q := node.AsTypeQueryNode()
+		return q != nil && q.TypeArguments != nil && len(q.TypeArguments.Nodes) > 0
+
+	case ast.KindTypeLiteral,
+		ast.KindFunctionType,
+		ast.KindConstructorType,
+		ast.KindMappedType,
+		ast.KindConditionalType,
+		ast.KindIndexedAccessType,
+		ast.KindTypePredicate,
+		ast.KindImportType,
+		ast.KindTemplateLiteralType,
+		ast.KindNamedTupleMember,
+		ast.KindRestType,
+		ast.KindOptionalType:
+		return true
+
+	case ast.KindTypeReference:
+		ref := node.AsTypeReferenceNode()
+		if ref == nil || ref.TypeArguments == nil {
+			return false
+		}
+		for _, arg := range ref.TypeArguments.Nodes {
+			if needsAstStructuralDedup(arg) {
+				return true
+			}
+		}
+		return false
+
+	case ast.KindArrayType:
+		arr := node.AsArrayTypeNode()
+		return arr != nil && needsAstStructuralDedup(arr.ElementType)
+
+	case ast.KindTupleType:
+		tup := node.AsTupleTypeNode()
+		if tup == nil || tup.Elements == nil {
+			return false
+		}
+		for _, el := range tup.Elements.Nodes {
+			if needsAstStructuralDedup(el) {
+				return true
+			}
+		}
+		return false
+
+	case ast.KindTypeOperator:
+		op := node.AsTypeOperatorNode()
+		if op == nil {
+			return false
+		}
+		if op.Operator == ast.KindUniqueKeyword {
+			return true
+		}
+		return needsAstStructuralDedup(op.Type)
+
+	case ast.KindUnionType:
+		u := node.AsUnionTypeNode()
+		if u == nil || u.Types == nil {
+			return false
+		}
+		for _, member := range u.Types.Nodes {
+			if needsAstStructuralDedup(member) {
+				return true
+			}
+		}
+		return false
+
+	case ast.KindIntersectionType:
+		inter := node.AsIntersectionTypeNode()
+		if inter == nil || inter.Types == nil {
+			return false
+		}
+		for _, member := range inter.Types.Nodes {
+			if needsAstStructuralDedup(member) {
+				return true
+			}
+		}
+		return false
+	}
+
+	return true
+}
+
+// isSameTypeAstNode mirrors upstream's isSameAstNode for type constituents,
+// unwrapping tsgo's ParenthesizedType/ParenthesizedExpression nodes and
+// comparing fields that tsgo's ForEachChild either omits (e.g. TypeOperator,
+// ImportType.IsTypeOf, unary operators) or flattens across optional slots
+// (e.g. TypeParameter Constraint vs Default, MappedType Readonly vs Question).
+func isSameTypeAstNode(sourceFile *ast.SourceFile, a, b *ast.Node) bool {
+	a = skipTypeAndExprParens(a)
+	b = skipTypeAndExprParens(b)
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil || a.Kind != b.Kind {
+		return false
+	}
+
+	switch a.Kind {
+	case ast.KindAnyKeyword, ast.KindUnknownKeyword, ast.KindNumberKeyword,
+		ast.KindBigIntKeyword, ast.KindObjectKeyword, ast.KindBooleanKeyword,
+		ast.KindStringKeyword, ast.KindSymbolKeyword, ast.KindVoidKeyword,
+		ast.KindUndefinedKeyword, ast.KindNullKeyword, ast.KindNeverKeyword,
+		ast.KindIntrinsicKeyword, ast.KindThisType, ast.KindTrueKeyword,
+		ast.KindFalseKeyword, ast.KindReadonlyKeyword, ast.KindPlusToken,
+		ast.KindMinusToken, ast.KindQuestionToken, ast.KindDotDotDotToken,
+		ast.KindAssertsKeyword:
+		return true
+	case ast.KindIdentifier:
+		return a.AsIdentifier().Text == b.AsIdentifier().Text
+	case ast.KindPrivateIdentifier:
+		return a.AsPrivateIdentifier().Text == b.AsPrivateIdentifier().Text
+	case ast.KindStringLiteral, ast.KindNumericLiteral, ast.KindBigIntLiteral,
+		ast.KindRegularExpressionLiteral, ast.KindNoSubstitutionTemplateLiteral,
+		ast.KindTemplateHead, ast.KindTemplateMiddle, ast.KindTemplateTail:
+		if a.Text() != b.Text() {
+			return false
+		}
+		return utils.TrimmedNodeText(sourceFile, a) == utils.TrimmedNodeText(sourceFile, b)
+	case ast.KindLiteralType:
+		return isSameTypeAstNode(sourceFile, a.AsLiteralTypeNode().Literal, b.AsLiteralTypeNode().Literal)
+	case ast.KindTypeLiteral:
+		return isSameNodeList(sourceFile, a.AsTypeLiteralNode().Members, b.AsTypeLiteralNode().Members)
+	case ast.KindArrayType:
+		return isSameTypeAstNode(sourceFile, a.AsArrayTypeNode().ElementType, b.AsArrayTypeNode().ElementType)
+	case ast.KindTupleType:
+		return isSameNodeList(sourceFile, a.AsTupleTypeNode().Elements, b.AsTupleTypeNode().Elements)
+	case ast.KindUnionType:
+		return isSameNodeList(sourceFile, a.AsUnionTypeNode().Types, b.AsUnionTypeNode().Types)
+	case ast.KindIntersectionType:
+		return isSameNodeList(sourceFile, a.AsIntersectionTypeNode().Types, b.AsIntersectionTypeNode().Types)
+	case ast.KindTypeReference:
+		ar, br := a.AsTypeReferenceNode(), b.AsTypeReferenceNode()
+		return isSameTypeAstNode(sourceFile, ar.TypeName, br.TypeName) &&
+			isSameNodeList(sourceFile, ar.TypeArguments, br.TypeArguments)
+	case ast.KindQualifiedName:
+		aq, bq := a.AsQualifiedName(), b.AsQualifiedName()
+		return isSameTypeAstNode(sourceFile, aq.Left, bq.Left) &&
+			isSameTypeAstNode(sourceFile, aq.Right, bq.Right)
+	case ast.KindFunctionType:
+		af, bf := a.AsFunctionTypeNode(), b.AsFunctionTypeNode()
+		return isSameNodeList(sourceFile, af.TypeParameters, bf.TypeParameters) &&
+			isSameNodeList(sourceFile, af.Parameters, bf.Parameters) &&
+			isSameTypeAstNode(sourceFile, af.Type, bf.Type)
+	case ast.KindConstructorType:
+		ac, bc := a.AsConstructorTypeNode(), b.AsConstructorTypeNode()
+		return isSameModifierList(sourceFile, ac.Modifiers(), bc.Modifiers()) &&
+			isSameNodeList(sourceFile, ac.TypeParameters, bc.TypeParameters) &&
+			isSameNodeList(sourceFile, ac.Parameters, bc.Parameters) &&
+			isSameTypeAstNode(sourceFile, ac.Type, bc.Type)
+	case ast.KindIndexedAccessType:
+		ai, bi := a.AsIndexedAccessTypeNode(), b.AsIndexedAccessTypeNode()
+		return isSameTypeAstNode(sourceFile, ai.ObjectType, bi.ObjectType) &&
+			isSameTypeAstNode(sourceFile, ai.IndexType, bi.IndexType)
+	case ast.KindConditionalType:
+		ac, bc := a.AsConditionalTypeNode(), b.AsConditionalTypeNode()
+		return isSameTypeAstNode(sourceFile, ac.CheckType, bc.CheckType) &&
+			isSameTypeAstNode(sourceFile, ac.ExtendsType, bc.ExtendsType) &&
+			isSameTypeAstNode(sourceFile, ac.TrueType, bc.TrueType) &&
+			isSameTypeAstNode(sourceFile, ac.FalseType, bc.FalseType)
+	case ast.KindOptionalType:
+		return isSameTypeAstNode(sourceFile, a.AsOptionalTypeNode().Type, b.AsOptionalTypeNode().Type)
+	case ast.KindRestType:
+		return isSameTypeAstNode(sourceFile, a.AsRestTypeNode().Type, b.AsRestTypeNode().Type)
+	case ast.KindInferType:
+		return isSameTypeAstNode(sourceFile, a.AsInferTypeNode().TypeParameter, b.AsInferTypeNode().TypeParameter)
+	case ast.KindTypeQuery:
+		aq, bq := a.AsTypeQueryNode(), b.AsTypeQueryNode()
+		return isSameTypeAstNode(sourceFile, aq.ExprName, bq.ExprName) &&
+			isSameNodeList(sourceFile, aq.TypeArguments, bq.TypeArguments)
+	case ast.KindIndexSignature:
+		ai, bi := a.AsIndexSignatureDeclaration(), b.AsIndexSignatureDeclaration()
+		return isSameModifierList(sourceFile, ai.Modifiers(), bi.Modifiers()) &&
+			isSameNodeList(sourceFile, ai.Parameters, bi.Parameters) &&
+			isSameTypeAstNode(sourceFile, ai.Type, bi.Type)
+	case ast.KindCallSignature:
+		ac, bc := a.AsCallSignatureDeclaration(), b.AsCallSignatureDeclaration()
+		return isSameNodeList(sourceFile, ac.TypeParameters, bc.TypeParameters) &&
+			isSameNodeList(sourceFile, ac.Parameters, bc.Parameters) &&
+			isSameTypeAstNode(sourceFile, ac.Type, bc.Type)
+	case ast.KindConstructSignature:
+		ac, bc := a.AsConstructSignatureDeclaration(), b.AsConstructSignatureDeclaration()
+		return isSameNodeList(sourceFile, ac.TypeParameters, bc.TypeParameters) &&
+			isSameNodeList(sourceFile, ac.Parameters, bc.Parameters) &&
+			isSameTypeAstNode(sourceFile, ac.Type, bc.Type)
+	case ast.KindTemplateLiteralType:
+		at, bt := a.AsTemplateLiteralTypeNode(), b.AsTemplateLiteralTypeNode()
+		return isSameTypeAstNode(sourceFile, at.Head, bt.Head) &&
+			isSameNodeList(sourceFile, at.TemplateSpans, bt.TemplateSpans)
+	case ast.KindTemplateLiteralTypeSpan:
+		at, bt := a.AsTemplateLiteralTypeSpan(), b.AsTemplateLiteralTypeSpan()
+		return isSameTypeAstNode(sourceFile, at.Type, bt.Type) &&
+			isSameTypeAstNode(sourceFile, at.Literal, bt.Literal)
+	case ast.KindTypeOperator:
+		ao, bo := a.AsTypeOperatorNode(), b.AsTypeOperatorNode()
+		return ao.Operator == bo.Operator && isSameTypeAstNode(sourceFile, ao.Type, bo.Type)
+	case ast.KindTypeParameter:
+		atp, btp := a.AsTypeParameterDeclaration(), b.AsTypeParameterDeclaration()
+		return isSameModifierList(sourceFile, atp.Modifiers(), btp.Modifiers()) &&
+			isSameTypeAstNode(sourceFile, atp.Name(), btp.Name()) &&
+			isSameTypeAstNode(sourceFile, atp.Constraint, btp.Constraint) &&
+			isSameTypeAstNode(sourceFile, atp.DefaultType, btp.DefaultType)
+	case ast.KindMappedType:
+		am, bm := a.AsMappedTypeNode(), b.AsMappedTypeNode()
+		return isSameTypeAstNode(sourceFile, am.ReadonlyToken, bm.ReadonlyToken) &&
+			isSameTypeAstNode(sourceFile, am.TypeParameter, bm.TypeParameter) &&
+			isSameTypeAstNode(sourceFile, am.NameType, bm.NameType) &&
+			isSameTypeAstNode(sourceFile, am.QuestionToken, bm.QuestionToken) &&
+			isSameTypeAstNode(sourceFile, am.Type, bm.Type) &&
+			isSameNodeList(sourceFile, am.Members, bm.Members)
+	case ast.KindImportType:
+		ai, bi := a.AsImportTypeNode(), b.AsImportTypeNode()
+		return ai.IsTypeOf == bi.IsTypeOf &&
+			isSameTypeAstNode(sourceFile, ai.Argument, bi.Argument) &&
+			isSameTypeAstNode(sourceFile, ai.Attributes, bi.Attributes) &&
+			isSameTypeAstNode(sourceFile, ai.Qualifier, bi.Qualifier) &&
+			isSameNodeList(sourceFile, ai.TypeArguments, bi.TypeArguments)
+	case ast.KindPropertySignature:
+		ap, bp := a.AsPropertySignatureDeclaration(), b.AsPropertySignatureDeclaration()
+		return isSameModifierList(sourceFile, ap.Modifiers(), bp.Modifiers()) &&
+			isSameTypeAstNode(sourceFile, ap.Name(), bp.Name()) &&
+			isSameTypeAstNode(sourceFile, ap.PostfixToken, bp.PostfixToken) &&
+			isSameTypeAstNode(sourceFile, ap.Type, bp.Type) &&
+			isSameTypeAstNode(sourceFile, ap.Initializer, bp.Initializer)
+	case ast.KindMethodSignature:
+		am, bm := a.AsMethodSignatureDeclaration(), b.AsMethodSignatureDeclaration()
+		return isSameModifierList(sourceFile, am.Modifiers(), bm.Modifiers()) &&
+			isSameTypeAstNode(sourceFile, am.Name(), bm.Name()) &&
+			isSameTypeAstNode(sourceFile, am.PostfixToken, bm.PostfixToken) &&
+			isSameNodeList(sourceFile, am.TypeParameters, bm.TypeParameters) &&
+			isSameNodeList(sourceFile, am.Parameters, bm.Parameters) &&
+			isSameTypeAstNode(sourceFile, am.Type, bm.Type)
+	case ast.KindParameter:
+		ap, bp := a.AsParameterDeclaration(), b.AsParameterDeclaration()
+		return isSameModifierList(sourceFile, ap.Modifiers(), bp.Modifiers()) &&
+			isSameTypeAstNode(sourceFile, ap.DotDotDotToken, bp.DotDotDotToken) &&
+			isSameTypeAstNode(sourceFile, ap.Name(), bp.Name()) &&
+			isSameTypeAstNode(sourceFile, ap.QuestionToken, bp.QuestionToken) &&
+			isSameTypeAstNode(sourceFile, ap.Type, bp.Type) &&
+			isSameTypeAstNode(sourceFile, ap.Initializer, bp.Initializer)
+	case ast.KindNamedTupleMember:
+		an, bn := a.AsNamedTupleMember(), b.AsNamedTupleMember()
+		return isSameTypeAstNode(sourceFile, an.DotDotDotToken, bn.DotDotDotToken) &&
+			isSameTypeAstNode(sourceFile, an.Name(), bn.Name()) &&
+			isSameTypeAstNode(sourceFile, an.QuestionToken, bn.QuestionToken) &&
+			isSameTypeAstNode(sourceFile, an.Type, bn.Type)
+	case ast.KindTypePredicate:
+		ap, bp := a.AsTypePredicateNode(), b.AsTypePredicateNode()
+		return isSameTypeAstNode(sourceFile, ap.AssertsModifier, bp.AssertsModifier) &&
+			isSameTypeAstNode(sourceFile, ap.ParameterName, bp.ParameterName) &&
+			isSameTypeAstNode(sourceFile, ap.Type, bp.Type)
+	case ast.KindPrefixUnaryExpression:
+		ap, bp := a.AsPrefixUnaryExpression(), b.AsPrefixUnaryExpression()
+		return ap.Operator == bp.Operator && isSameTypeAstNode(sourceFile, ap.Operand, bp.Operand)
+	case ast.KindPostfixUnaryExpression:
+		ap, bp := a.AsPostfixUnaryExpression(), b.AsPostfixUnaryExpression()
+		return ap.Operator == bp.Operator && isSameTypeAstNode(sourceFile, ap.Operand, bp.Operand)
+	case ast.KindMetaProperty:
+		am, bm := a.AsMetaProperty(), b.AsMetaProperty()
+		return am.KeywordToken == bm.KeywordToken && isSameTypeAstNode(sourceFile, am.Name(), bm.Name())
+	}
+
+	var aBuf, bBuf [8]*ast.Node
+	aKids := aBuf[:0]
+	bKids := bBuf[:0]
+	a.ForEachChild(func(c *ast.Node) bool {
+		aKids = append(aKids, c)
+		return false
+	})
+	b.ForEachChild(func(c *ast.Node) bool {
+		bKids = append(bKids, c)
+		return false
+	})
+	if len(aKids) != len(bKids) {
+		return false
+	}
+	for i := range aKids {
+		if !isSameTypeAstNode(sourceFile, aKids[i], bKids[i]) {
+			return false
+		}
+	}
+	return true
+}
+
 var NoDuplicateTypeConstituentsRule = rule.CreateRule(rule.Rule{
 	Name:             "no-duplicate-type-constituents",
 	Schema:           rule.NewSchema(schemaJSON),
@@ -88,6 +449,20 @@ var NoDuplicateTypeConstituentsRule = rule.CreateRule(rule.Rule{
 			}
 		}
 
+		getConstituentTypes := func(node *ast.Node) []*ast.Node {
+			switch node.Kind {
+			case ast.KindUnionType:
+				if u := node.AsUnionTypeNode(); u != nil && u.Types != nil {
+					return u.Types.Nodes
+				}
+			case ast.KindIntersectionType:
+				if i := node.AsIntersectionTypeNode(); i != nil && i.Types != nil {
+					return i.Types.Nodes
+				}
+			}
+			return nil
+		}
+
 		report := func(
 			withFix bool,
 			unionOrIntersection unionOrIntersection,
@@ -104,27 +479,60 @@ var NoDuplicateTypeConstituentsRule = rule.CreateRule(rule.Rule{
 			}
 
 			parent := unwindedParentType(constituentNode, kind)
-			s := scanner.GetScannerForSourceFile(ctx.SourceFile, parent.Pos())
+			if parent == nil {
+				ctx.ReportNode(constituentNode, message)
+				return
+			}
+
+			types := getConstituentTypes(parent)
+			directChild := constituentNode
+			for directChild.Parent != nil && directChild.Parent != parent {
+				directChild = directChild.Parent
+			}
+			idx := -1
+			for i, t := range types {
+				if t == directChild {
+					idx = i
+					break
+				}
+			}
+			if idx < 0 {
+				ctx.ReportNode(constituentNode, message)
+				return
+			}
+
+			// Start scanning from the end of the preceding constituent (when present)
+			// rather than parent.Pos() so we only inspect trivia, parentheses, and
+			// the adjacent '|'/'&' separator and never scan through arbitrary prior
+			// constituent bodies (such as template literal types).
+			scanBeforeStart := parent.Pos()
+			if idx > 0 {
+				scanBeforeStart = types[idx-1].End()
+			}
+			constituentRange := utils.TrimNodeTextRange(ctx.SourceFile, constituentNode)
+			constituentStart := constituentRange.Pos()
+
+			s := scanner.GetScannerForSourceFile(ctx.SourceFile, scanBeforeStart)
 			foundBefore := false
-			prevStart := 0
-			bracketBeforeTokens := []core.TextRange{}
+			var prevOpRange core.TextRange
+			var bracketBeforeTokens []core.TextRange
 
-			for s.TokenStart() < constituentNode.Pos() {
-
+			for s.Token() != ast.KindEndOfFile && s.TokenStart() < constituentStart {
 				if s.Token() == ast.KindAmpersandToken || s.Token() == ast.KindBarToken {
 					foundBefore = true
-					prevStart = s.TokenStart()
+					prevOpRange = s.TokenRange()
 					bracketBeforeTokens = bracketBeforeTokens[:0]
 				} else if s.Token() == ast.KindOpenParenToken {
 					bracketBeforeTokens = append(bracketBeforeTokens, s.TokenRange())
 				}
 				s.Scan()
 			}
+
 			fixes := []rule.RuleFix{
-				rule.RuleFixRemoveRange(utils.TrimNodeTextRange(ctx.SourceFile, constituentNode)),
+				rule.RuleFixRemoveRange(constituentRange),
 			}
 			if foundBefore {
-				fixes = append(fixes, rule.RuleFixRemoveRange(core.NewTextRange(prevStart, prevStart+1)))
+				fixes = append(fixes, rule.RuleFixRemoveRange(prevOpRange))
 				for _, before := range bracketBeforeTokens {
 					fixes = append(fixes, rule.RuleFixRemoveRange(before))
 				}
@@ -132,52 +540,60 @@ var NoDuplicateTypeConstituentsRule = rule.CreateRule(rule.Rule{
 				for range bracketBeforeTokens {
 					s.Scan()
 					if s.Token() != ast.KindCloseParenToken {
-						panic(fmt.Sprintf("expected next scanned token to be ')', got '%v'", s.Token()))
+						ctx.ReportNode(constituentNode, message)
+						return
 					}
 					fixes = append(fixes, rule.RuleFixRemoveRange(s.TokenRange()))
 				}
 			} else {
+				scanAfterEnd := parent.End()
+				if idx+1 < len(types) {
+					scanAfterEnd = utils.TrimNodeTextRange(ctx.SourceFile, types[idx+1]).Pos()
+				}
 				s.ResetPos(constituentNode.End())
 
+				foundAfter := false
 				closingParensCount := 0
 				for {
 					s.Scan()
-
-					if s.TokenStart() >= parent.End() {
-						panic("couldn't find '&' or '|' token")
+					if s.Token() == ast.KindEndOfFile || s.TokenStart() >= scanAfterEnd {
+						break
 					}
-
 					if s.Token() == ast.KindAmpersandToken || s.Token() == ast.KindBarToken {
 						fixes = append(fixes, rule.RuleFixRemoveRange(s.TokenRange()))
+						foundAfter = true
 						break
 					}
 					if s.Token() != ast.KindCloseParenToken {
-						panic(fmt.Sprintf("expected next scanned token to be ')', got '%v'", s.Token()))
+						break
 					}
 					closingParensCount++
 					fixes = append(fixes, rule.RuleFixRemoveRange(s.TokenRange()))
 				}
+				if !foundAfter {
+					ctx.ReportNode(constituentNode, message)
+					return
+				}
 
-				openingParens := make([]core.TextRange, 0, closingParensCount)
-				s.ResetPos(parent.Pos())
-				for range closingParensCount {
-					s.Scan()
-					if s.Token() == ast.KindOpenParenToken {
-						if len(openingParens) < closingParensCount {
+				if closingParensCount > 0 {
+					var openingParens []core.TextRange
+					s.ResetPos(scanBeforeStart)
+					for {
+						s.Scan()
+						if s.Token() == ast.KindEndOfFile || s.TokenStart() >= constituentStart {
+							break
+						}
+						if s.Token() == ast.KindOpenParenToken {
 							openingParens = append(openingParens, s.TokenRange())
+						} else {
+							openingParens = openingParens[:0]
 						}
-					} else {
-						openingParens = openingParens[:0]
 					}
-
-					if s.TokenStart() == constituentNode.Pos() {
-						if len(openingParens) != closingParensCount {
-							panic(fmt.Sprintf("expected to find %v opening parens, found only %v", closingParensCount, len(openingParens)))
-						}
-						break
+					if len(openingParens) < closingParensCount {
+						ctx.ReportNode(constituentNode, message)
+						return
 					}
-
-					for _, openingParenRange := range openingParens {
+					for _, openingParenRange := range openingParens[len(openingParens)-closingParensCount:] {
 						fixes = append(fixes, rule.RuleFixRemoveRange(openingParenRange))
 					}
 				}
@@ -189,6 +605,7 @@ var NoDuplicateTypeConstituentsRule = rule.CreateRule(rule.Rule{
 			withFix bool,
 			unionOrIntersection unionOrIntersection,
 			constituentNode *ast.Node,
+			structuralByKind *map[ast.Kind][]*ast.Node,
 			cachedTypeMap map[*checker.Type]*ast.Node,
 			forEachNodeType func(t *checker.Type, node *ast.Node),
 		) bool
@@ -196,6 +613,7 @@ var NoDuplicateTypeConstituentsRule = rule.CreateRule(rule.Rule{
 			withFix bool,
 			unionOrIntersection unionOrIntersection,
 			constituentNode *ast.Node,
+			structuralByKind *map[ast.Kind][]*ast.Node,
 			cachedTypeMap map[*checker.Type]*ast.Node,
 			forEachNodeType func(t *checker.Type, node *ast.Node),
 		) bool {
@@ -204,12 +622,24 @@ var NoDuplicateTypeConstituentsRule = rule.CreateRule(rule.Rule{
 				return false
 			}
 
-			// TODO(port): isSameAstNode just recursively compares two objects to match { a: 1 } | { a: 1 }
-			// uniqueConstituents.find(ele => isSameAstNode(ele, constituentNode)) ??
-			duplicatedPreviousNode, duplicatedPrevious := cachedTypeMap[t]
+			duplicatedPreviousNode := cachedTypeMap[t]
+			withoutParens := ast.SkipTypeParentheses(constituentNode)
+			structural := false
+			if duplicatedPreviousNode == nil {
+				structural = needsAstStructuralDedup(withoutParens)
+				if structural && *structuralByKind != nil {
+					for _, prev := range (*structuralByKind)[withoutParens.Kind] {
+						if isSameTypeAstNode(ctx.SourceFile, prev, constituentNode) {
+							duplicatedPreviousNode = prev
+							break
+						}
+					}
+				}
+			}
 
-			if duplicatedPrevious {
-				report(withFix, unionOrIntersection, buildDuplicateMessage(unionOrIntersection, ctx.SourceFile.Text()[duplicatedPreviousNode.Pos():duplicatedPreviousNode.End()]), constituentNode)
+			if duplicatedPreviousNode != nil {
+				prevText := utils.TrimmedNodeText(ctx.SourceFile, ast.SkipTypeParentheses(duplicatedPreviousNode))
+				report(withFix, unionOrIntersection, buildDuplicateMessage(unionOrIntersection, prevText), constituentNode)
 				return true
 			}
 
@@ -217,9 +647,14 @@ var NoDuplicateTypeConstituentsRule = rule.CreateRule(rule.Rule{
 				forEachNodeType(t, constituentNode)
 			}
 			cachedTypeMap[t] = constituentNode
+			if structural {
+				if *structuralByKind == nil {
+					*structuralByKind = make(map[ast.Kind][]*ast.Node, 2)
+				}
+				(*structuralByKind)[withoutParens.Kind] = append((*structuralByKind)[withoutParens.Kind], constituentNode)
+			}
 
 			var types []*ast.Node
-			withoutParens := ast.SkipTypeParentheses(constituentNode)
 			if unionOrIntersection == unionOrIntersection_Union && withoutParens.Kind == ast.KindUnionType {
 				types = withoutParens.AsUnionTypeNode().Types.Nodes
 			} else if unionOrIntersection == unionOrIntersection_Intersection && withoutParens.Kind == ast.KindIntersectionType {
@@ -234,6 +669,7 @@ var NoDuplicateTypeConstituentsRule = rule.CreateRule(rule.Rule{
 					i < len(types)-1 || !allPrevRemoved,
 					unionOrIntersection,
 					constituent,
+					structuralByKind,
 					cachedTypeMap,
 					forEachNodeType,
 				) {
@@ -250,8 +686,6 @@ var NoDuplicateTypeConstituentsRule = rule.CreateRule(rule.Rule{
 				constituentNode *ast.Node,
 			),
 		) {
-			cachedTypeMap := map[*checker.Type]*ast.Node{}
-
 			var unionOrIntersection unionOrIntersection
 			var types []*ast.Node
 			switch node.Kind {
@@ -265,11 +699,15 @@ var NoDuplicateTypeConstituentsRule = rule.CreateRule(rule.Rule{
 				panic(fmt.Sprintf("expected union or intersection, got %v", node.Kind))
 			}
 
+			cachedTypeMap := make(map[*checker.Type]*ast.Node, len(types))
+			var structuralByKind map[ast.Kind][]*ast.Node
+
 			for _, t := range types {
 				checkDuplicateRecursively(
 					true,
 					unionOrIntersection,
 					t,
+					&structuralByKind,
 					cachedTypeMap,
 					forEachNodeType,
 				)

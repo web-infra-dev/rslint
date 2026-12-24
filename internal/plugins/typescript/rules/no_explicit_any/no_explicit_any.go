@@ -60,50 +60,77 @@ func parseOptions(options []any) NoExplicitAnyOptions {
 	return opts
 }
 
-func isAnyInRestParameter(node *ast.Node) bool {
-	// Check if the any keyword is inside a rest parameter with array type
-	// We need to check if the any is part of an array type in a rest parameter
-	// Valid patterns to ignore: ...args: any[], ...args: readonly any[], ...args: Array<any>, ...args: ReadonlyArray<any>
-
-	// First check if we're inside an ArrayType
-	inArrayType := false
-	for p := node.Parent; p != nil; p = p.Parent {
-		if p.Kind == ast.KindArrayType {
-			inArrayType = true
-			break
-		}
-		if p.Kind == ast.KindTypeReference {
-			typeRef := p.AsTypeReferenceNode()
-			if typeRef != nil && ast.IsIdentifier(typeRef.TypeName) {
-				identifier := typeRef.TypeName.AsIdentifier()
-				if identifier != nil && (identifier.Text == "Array" || identifier.Text == "ReadonlyArray") {
-					inArrayType = true
-					break
-				}
-			}
-		}
+func parentSkippingTypeParens(node *ast.Node) *ast.Node {
+	parent := node.Parent
+	for parent != nil && parent.Kind == ast.KindParenthesizedType {
+		parent = parent.Parent
 	}
+	return parent
+}
 
-	if !inArrayType {
+func isRestParameterTypeOfFunction(param *ast.Node, typeNode *ast.Node) bool {
+	if param == nil || param.Kind != ast.KindParameter || param.Parent == nil {
+		return false
+	}
+	p := param.AsParameterDeclaration()
+	if p == nil || p.DotDotDotToken == nil || p.Type == nil {
+		return false
+	}
+	if ast.SkipTypeParentheses(p.Type) != typeNode {
+		return false
+	}
+	return ast.IsFunctionLike(param.Parent) && param.Parent.Kind != ast.KindIndexSignature
+}
+
+// isAnyInRestParameter mirrors upstream's isNodeDescendantOfRestElementInFunction,
+// exempting only direct rest-parameter array/tuple annotations:
+// `...args: any[]`, `...args: readonly any[]`, `...args: [any]`,
+// `...args: readonly [any]`, `...args: Array<any>`, `...args: ReadonlyArray<any>`.
+func isAnyInRestParameter(node *ast.Node) bool {
+	p1 := parentSkippingTypeParens(node)
+	if p1 == nil {
 		return false
 	}
 
-	// Then check if we're in a rest parameter
-	for p := node.Parent; p != nil; p = p.Parent {
-		if p.Kind == ast.KindParameter {
-			param := p.AsParameterDeclaration()
-			return param.DotDotDotToken != nil
+	switch p1.Kind {
+	case ast.KindTypeReference:
+		typeRef := p1.AsTypeReferenceNode()
+		if typeRef == nil || !ast.IsIdentifier(typeRef.TypeName) {
+			return false
 		}
+		name := typeRef.TypeName.AsIdentifier().Text
+		if name != "Array" && name != "ReadonlyArray" {
+			return false
+		}
+		return isRestParameterTypeOfFunction(parentSkippingTypeParens(p1), p1)
+
+	case ast.KindArrayType, ast.KindTupleType:
+		p2 := parentSkippingTypeParens(p1)
+		if isRestParameterTypeOfFunction(p2, p1) {
+			return true
+		}
+		if p2 != nil && p2.Kind == ast.KindTypeOperator {
+			typeOp := p2.AsTypeOperatorNode()
+			if typeOp != nil && typeOp.Operator == ast.KindReadonlyKeyword {
+				return isRestParameterTypeOfFunction(parentSkippingTypeParens(p2), p2)
+			}
+		}
+		return false
 	}
+
 	return false
 }
 
-func isWithinKeyofAny(node *ast.Node) bool {
-	if node.Parent == nil || node.Parent.Kind != ast.KindTypeOperator {
-		return false
+func enclosingKeyofOperator(node *ast.Node) *ast.Node {
+	parent := parentSkippingTypeParens(node)
+	if parent == nil || parent.Kind != ast.KindTypeOperator {
+		return nil
 	}
-	typeOp := node.Parent.AsTypeOperatorNode()
-	return typeOp != nil && typeOp.Operator == ast.KindKeyOfKeyword
+	typeOp := parent.AsTypeOperatorNode()
+	if typeOp == nil || typeOp.Operator != ast.KindKeyOfKeyword {
+		return nil
+	}
+	return parent
 }
 
 func anyKeywordRange(sourceFile *ast.SourceFile, node *ast.Node) core.TextRange {
@@ -133,11 +160,11 @@ var NoExplicitAnyRule = rule.CreateRule(rule.Rule{
 				}
 
 				reportRange := anyKeywordRange(ctx.SourceFile, node)
-				isKeyofAny := isWithinKeyofAny(node)
+				keyofNode := enclosingKeyofOperator(node)
 				if opts.FixToUnknown {
-					if isKeyofAny {
+					if keyofNode != nil {
 						ctx.ReportRangeWithDeferredFixes(reportRange, buildUnexpectedAnyMessage(), func() []rule.RuleFix {
-							return []rule.RuleFix{rule.RuleFixReplace(ctx.SourceFile, node.Parent, "PropertyKey")}
+							return []rule.RuleFix{rule.RuleFixReplace(ctx.SourceFile, keyofNode, "PropertyKey")}
 						})
 						return
 					}
@@ -147,11 +174,11 @@ var NoExplicitAnyRule = rule.CreateRule(rule.Rule{
 					return
 				}
 
-				if isKeyofAny {
+				if keyofNode != nil {
 					ctx.ReportRangeWithDeferredSuggestions(reportRange, buildUnexpectedAnyMessage(), func() []rule.RuleSuggestion {
 						return []rule.RuleSuggestion{{
 							Message:  buildSuggestPropertyKeyMessage(),
-							FixesArr: []rule.RuleFix{rule.RuleFixReplace(ctx.SourceFile, node.Parent, "PropertyKey")},
+							FixesArr: []rule.RuleFix{rule.RuleFixReplace(ctx.SourceFile, keyofNode, "PropertyKey")},
 						}}
 					})
 					return
