@@ -948,59 +948,52 @@ func (c *superChecker) checkOptionalChain(expr *ast.Node, state flowState) flowS
 	return mergeFlow(chainState, shortCircuitState)
 }
 
-// checkCondition evaluates a branching condition expression and returns the
-// (trueState, falseState) flow states along its truthy and falsy outcomes.
-// Mirrors ESLint's code-path test-forking semantics: parentheses are
-// transparent, `&&` threads the truthy outcome into its RHS and merges falsy
-// outcomes, and `||` threads the falsy outcome into its RHS and merges truthy
-// outcomes.
-func (c *superChecker) checkCondition(expr *ast.Node, state flowState) (flowState, flowState) {
+// checkLogical evaluates a logical or logical-assignment expression and returns
+// the (trueState, falseState, nullishState) flow states along its truthy,
+// falsy, and nullish outcomes:
+//   - `&&` / `&&=`: RHS executes only along LHS's truthy outcome; falsy and
+//     nullish outcomes merge LHS's short-circuit with RHS's corresponding outcome.
+//   - `||` / `||=`: RHS executes only along LHS's falsy outcome; truthy merges
+//     LHS's truthy outcome with RHS's truthy outcome, while falsy and nullish
+//     come only from RHS (a truthy LHS is never nullish).
+//   - `??` / `??=`: RHS executes only along LHS's nullish outcome; truthy and
+//     falsy merge LHS's non-nullish outcomes with RHS's outcomes, while nullish
+//     comes only from RHS.
+func (c *superChecker) checkLogical(expr *ast.Node, state flowState) (flowState, flowState, flowState) {
 	if expr == nil || !state.reachable {
-		return state, state
+		return state, state, state
 	}
 	expr = ast.SkipParentheses(expr)
 	if expr == nil {
-		return state, state
+		return state, state, state
 	}
 	if expr.Kind == ast.KindBinaryExpression {
 		if bin := expr.AsBinaryExpression(); bin != nil && bin.OperatorToken != nil {
 			switch bin.OperatorToken.Kind {
-			case ast.KindAmpersandAmpersandToken:
-				aTrue, aFalse := c.checkCondition(bin.Left, state)
-				bTrue, bFalse := c.checkCondition(bin.Right, aTrue)
-				return bTrue, mergeFlow(aFalse, bFalse)
-			case ast.KindBarBarToken:
-				aTrue, aFalse := c.checkCondition(bin.Left, state)
-				bTrue, bFalse := c.checkCondition(bin.Right, aFalse)
-				return mergeFlow(aTrue, bTrue), bFalse
+			case ast.KindAmpersandAmpersandToken, ast.KindAmpersandAmpersandEqualsToken:
+				aTrue, aFalse, aNull := c.checkLogical(bin.Left, state)
+				bTrue, bFalse, bNull := c.checkLogical(bin.Right, aTrue)
+				return bTrue, mergeFlow(aFalse, bFalse), mergeFlow(aNull, bNull)
+			case ast.KindBarBarToken, ast.KindBarBarEqualsToken:
+				aTrue, aFalse, _ := c.checkLogical(bin.Left, state)
+				bTrue, bFalse, bNull := c.checkLogical(bin.Right, aFalse)
+				return mergeFlow(aTrue, bTrue), bFalse, bNull
+			case ast.KindQuestionQuestionToken, ast.KindQuestionQuestionEqualsToken:
+				aTrue, aFalse, aNull := c.checkLogical(bin.Left, state)
+				bTrue, bFalse, bNull := c.checkLogical(bin.Right, aNull)
+				return mergeFlow(aTrue, bTrue), mergeFlow(aFalse, bFalse), bNull
 			}
 		}
 	}
 	after := c.checkExpr(expr, state)
-	return after, after
+	return after, after, after
 }
 
-// checkNullishChain evaluates a `??` chain and returns (nonNullish, nullish) —
-// the flow states when the expression short-circuits with a non-nullish value
-// vs when it falls through as nullish into a subsequent `??` operand.
-func (c *superChecker) checkNullishChain(expr *ast.Node, state flowState) (flowState, flowState) {
-	if expr == nil || !state.reachable {
-		return state, state
-	}
-	expr = ast.SkipParentheses(expr)
-	if expr == nil {
-		return state, state
-	}
-	if expr.Kind == ast.KindBinaryExpression {
-		if bin := expr.AsBinaryExpression(); bin != nil && bin.OperatorToken != nil &&
-			bin.OperatorToken.Kind == ast.KindQuestionQuestionToken {
-			aNonNull, aNull := c.checkNullishChain(bin.Left, state)
-			bNonNull, bNull := c.checkNullishChain(bin.Right, aNull)
-			return mergeFlow(aNonNull, bNonNull), bNull
-		}
-	}
-	after := c.checkExpr(expr, state)
-	return after, after
+// checkCondition evaluates a branching condition expression and returns the
+// (trueState, falseState) flow states along its truthy and falsy outcomes.
+func (c *superChecker) checkCondition(expr *ast.Node, state flowState) (flowState, flowState) {
+	t, f, _ := c.checkLogical(expr, state)
+	return t, f
 }
 
 func (c *superChecker) checkBinaryExpr(expr *ast.Node, state flowState) flowState {
@@ -1010,19 +1003,10 @@ func (c *superChecker) checkBinaryExpr(expr *ast.Node, state flowState) flowStat
 	}
 
 	switch bin.OperatorToken.Kind {
-	case ast.KindAmpersandAmpersandToken, ast.KindBarBarToken:
-		t, f := c.checkCondition(expr, state)
+	case ast.KindAmpersandAmpersandToken, ast.KindBarBarToken, ast.KindQuestionQuestionToken,
+		ast.KindAmpersandAmpersandEqualsToken, ast.KindBarBarEqualsToken, ast.KindQuestionQuestionEqualsToken:
+		t, f, _ := c.checkLogical(expr, state)
 		return mergeFlow(t, f)
-
-	case ast.KindQuestionQuestionToken:
-		nonNull, nullish := c.checkNullishChain(expr, state)
-		return mergeFlow(nonNull, nullish)
-
-	case ast.KindAmpersandAmpersandEqualsToken, ast.KindBarBarEqualsToken, ast.KindQuestionQuestionEqualsToken:
-		// Short-circuit assignment: left always evaluates; right is conditional.
-		leftState := c.checkExpr(bin.Left, state)
-		rightState := c.checkExpr(bin.Right, leftState)
-		return mergeFlow(leftState, rightState)
 
 	case ast.KindEqualsToken:
 		leftState := c.checkExpr(bin.Left, state)

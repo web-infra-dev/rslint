@@ -60,26 +60,37 @@ var PreferRestParamsRule = rule.Rule{
 // reference by scope.Build when JSDoc pruning is enabled, so we resolve it in
 // value space explicitly to match @typescript-eslint/scope-manager.
 func isImplicitArgumentsRef(mgr *scope.Manager, ref *scope.Reference) bool {
+	owner := enclosingNonArrowFunctionScope(ref.From)
+	if owner == nil {
+		return false
+	}
+	// References inside a non-arrow function's own header (parameter defaults,
+	// parameter/return type annotations) precede its body and cannot be
+	// refactored to rest parameters (rest bindings are in TDZ in defaults);
+	// ESLint does not report them as references to the function's own
+	// `arguments`.
+	if ref.Identifier.Pos() < owner.Block.Body().Pos() {
+		return false
+	}
 	if ref.IsImplicitBinding() {
 		return true
 	}
 	if ast.IsPartOfTypeQuery(ref.Identifier) {
-		return mgr.ResolveValueFromScope(ref.From, ref.Identifier.Pos(), "arguments") == nil &&
-			hasEnclosingNonArrowFunction(ref.From)
+		return mgr.ResolveValueFromScope(ref.From, ref.Identifier.Pos(), "arguments") == nil
 	}
 	return false
 }
 
-func hasEnclosingNonArrowFunction(s *scope.Scope) bool {
+func enclosingNonArrowFunctionScope(s *scope.Scope) *scope.Scope {
 	for current := s; current != nil; current = current.Parent {
 		if current.Kind == scope.KindFunction &&
 			current.Block != nil &&
 			current.Block.Kind != ast.KindArrowFunction &&
 			current.Block.Body() != nil {
-			return true
+			return current
 		}
 	}
-	return false
+	return nil
 }
 
 // isNonComputedMemberAccess checks if the node is the object of a property

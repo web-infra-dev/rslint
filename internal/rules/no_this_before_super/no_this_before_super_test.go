@@ -324,6 +324,23 @@ func TestNoThisBeforeSuperRule(t *testing.T) {
 			{Code: "class A extends B { constructor() { ((a || super()) && (b || super())) || this.a; } }"},
 			{Code: "class A extends B { constructor() { a ?? super() ?? this.a; } }"},
 			{Code: "class A extends B { constructor() { a ?? b ?? super() ?? this.a; } }"},
+			// Logical assignment (&&=, ||=, ??=) forking in conditions and chains
+			{Code: "class Derived extends Base {\n  constructor(cached, ready) {\n    return cached ?? ((ready &&= super().ready) ? this : {});\n  }\n}"},
+			{Code: "class Derived extends Base {\n  constructor(cached, ready) {\n    return cached ?? ((ready ||= super().ready) ? {} : this);\n  }\n}"},
+			{Code: "class A extends B { constructor(ready) { (ready &&= super()) && this.a; } }"},
+			{Code: "class A extends B { constructor(ready) { (ready ||= super()) || this.a; } }"},
+			{Code: "class A extends B { constructor(a) { (a ??= super()) ?? this.a; } }"},
+			{Code: "class A extends B { constructor(a) { if (a &&= super()) { this.x; } } }"},
+			{Code: "class A extends B { constructor(a) { if (a ||= super()) {} else { this.x; } } }"},
+			{Code: "class A extends B { constructor(a) { a[super()] &&= this.x; } }"},
+			// Truthy || / ||= results are non-nullish, so only RHS nullish reaches ?? RHS
+			{Code: "class Derived extends Base {\n  constructor(cached, fallback) {\n    return cached ?? ((fallback || super().replacement) ?? this);\n  }\n}"},
+			{Code: "class Derived extends Base {\n  constructor(cached, fallback) {\n    return cached ?? ((fallback ||= super().replacement) ?? this);\n  }\n}"},
+			{Code: "class A extends B { constructor(a, b) { ((a || b) || super()) ?? this; } }"},
+			{Code: "class A extends B { constructor(a, b) { (a || (b || super())) ?? this; } }"},
+			{Code: "class A extends B { constructor(a, b) { (a || super() || b) ?? this; } }"},
+			{Code: "class A extends B { constructor(a, b) { ((a || super()) && (b || super())) ?? this; } }"},
+			{Code: "class A extends B { constructor(a) { ((a ?? super()) && super()) ?? this; } }"},
 			// Enum member initializers after super() (or calling super() earlier in enum)
 			{Code: "class A extends B { constructor() { super(); enum State { Start = this.getStart() } } }"},
 			{Code: "class A extends B { constructor() { super(); enum State { Start = super.getStart() } } }"},
@@ -1102,6 +1119,61 @@ func TestNoThisBeforeSuperRule(t *testing.T) {
 				Code: "class A extends B { constructor() { (a && super()) ?? this.a; } }",
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "noBeforeSuper", Line: 1, Column: 55},
+				},
+			},
+			// Logical assignment controls and opposite branches still report
+			{
+				Code: "class Derived extends Base {\n  constructor(cached, ready) {\n    return cached ?? ((ready &&= super(this.x).ready) ? this : {});\n  }\n}",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "noBeforeSuper", Line: 3, Column: 40},
+				},
+			},
+			{
+				Code: "class Derived extends Base {\n  constructor(cached, ready) {\n    return cached ?? ((ready ||= super().ready) ? this : {});\n  }\n}",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "noBeforeSuper", Line: 3, Column: 51},
+				},
+			},
+			{
+				Code: "class A extends B { constructor() { this.x &&= super(); } }",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "noBeforeSuper", Line: 1, Column: 37},
+				},
+			},
+			{
+				Code: "class A extends B { constructor(a) { a[this.x] &&= super(); } }",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "noBeforeSuper", Line: 1, Column: 40},
+				},
+			},
+			{
+				Code: "class Derived extends Base {\n  constructor(cached, fallback) {\n    return cached ?? ((fallback && super().replacement) ?? this);\n  }\n}",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "noBeforeSuper", Line: 3, Column: 60},
+				},
+			},
+			{
+				Code: "class Derived extends Base {\n  constructor(cached, fallback) {\n    return cached ?? ((fallback &&= super().replacement) ?? this);\n  }\n}",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "noBeforeSuper", Line: 3, Column: 61},
+				},
+			},
+			{
+				Code: "class A extends B { constructor(a) { (a ??= super()) && this.a; } }",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "noBeforeSuper", Line: 1, Column: 57},
+				},
+			},
+			{
+				Code: "class A extends B { constructor(a) { (a ??= super()) || this.a; } }",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "noBeforeSuper", Line: 1, Column: 57},
+				},
+			},
+			{
+				Code: "class A extends B { constructor(a) { (a || super()) ?? this; this.y; } }",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "noBeforeSuper", Line: 1, Column: 62},
 				},
 			},
 			// TypeScript enum member initializers before super()

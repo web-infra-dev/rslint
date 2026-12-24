@@ -72,6 +72,18 @@ func TestPreferRestParamsRule(t *testing.T) {
 				Code:            "function outer() {\n  const read = (x = (arguments).length) => {\n    const arguments = [1];\n    return x;\n  };\n  return read();\n}",
 				LanguageOptions: rule.LanguageOptions{SourceType: "script"},
 			},
+			// Non-arrow function's own parameter defaults / header annotations
+			{
+				Code:            "function read(x = arguments[0]) { var arguments = [1]; return x + arguments[0]; }",
+				LanguageOptions: rule.LanguageOptions{SourceType: "script"},
+			},
+			{Code: "function read(x = arguments[0]) { return x; }"},
+			{Code: "function read(x = () => arguments[0]) { return x(); }"},
+			{Code: "function read({ a = arguments[0] } = {}) { return a; }"},
+			{Code: "function outer() { function inner(x = arguments[0]) { return x; } return inner(); }"},
+			{Code: "class C { m(x = arguments[0]) { return x; } }"},
+			{Code: "function foo(): typeof arguments { return null as any; }"},
+			{Code: "function foo(x: typeof arguments) { return x; }"},
 		},
 		// Invalid cases - ported from ESLint
 		[]rule_tester.InvalidTestCase{
@@ -265,6 +277,33 @@ func TestPreferRestParamsRule(t *testing.T) {
 				LanguageOptions: rule.LanguageOptions{SourceType: "script"},
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "preferRestParams", Line: 2, Column: 21},
+				},
+			},
+			// Own parameter default is skipped, but body `arguments` still reports
+			{
+				Code: "function read(x = arguments[0]) { return arguments[1]; }",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "preferRestParams", Line: 1, Column: 42},
+				},
+			},
+			// Inner non-arrow function body inside a parameter default still reports
+			{
+				Code: "function read(x = function() { return arguments[0]; }) { return x(); }",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "preferRestParams", Line: 1, Column: 39},
+				},
+			},
+			// Computed method keys evaluate in enclosing function scope, not method header
+			{
+				Code: "function outer() { const obj = { [arguments[0]](x) { return x; } }; return obj; }",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "preferRestParams", Line: 1, Column: 35},
+				},
+			},
+			{
+				Code: "function outer() { class C { [arguments[0]](x) { return x; } } return C; }",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "preferRestParams", Line: 1, Column: 31},
 				},
 			},
 		},
