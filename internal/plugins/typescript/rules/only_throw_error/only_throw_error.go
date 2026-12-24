@@ -93,8 +93,13 @@ func isRethrownError(ctx rule.RuleContext, expr *ast.Node) bool {
 	}
 
 	paramDecl := decl.AsParameterDeclaration()
-	// Rest parameters are not simple rethrows: (...e) => { throw e; }
-	if paramDecl.DotDotDotToken != nil {
+	// Only a plain identifier parameter (not rest, defaulted, or destructured)
+	// directly rethrows the caught rejection reason (matching upstream's
+	// `def.node.params[0] === def.name`).
+	if paramDecl.DotDotDotToken != nil ||
+		paramDecl.Initializer != nil ||
+		paramDecl.Name() == nil ||
+		paramDecl.Name().Kind != ast.KindIdentifier {
 		return false
 	}
 

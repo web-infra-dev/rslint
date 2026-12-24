@@ -1195,6 +1195,15 @@ cond ? (Promise.resolve().catch(() => {})) : (Promise.resolve().then(() => {}, (
 declare const cond: boolean;
 cond && (Promise.resolve().catch(() => {}), Promise.resolve().catch(() => {}));
 `},
+			{Code: `
+declare const p: Promise<number>;
+(p.then)(undefined, () => {});
+`},
+			{Code: `
+declare const p: Promise<number>;
+const a: [] = [];
+p.catch(() => {}).finally(...a);
+`},
 			{
 				Code:    `((async () => {})());`,
 				Options: map[string]interface{}{"ignoreIIFE": true},
@@ -1251,6 +1260,62 @@ cond && (Promise.resolve().catch(123));
 					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
 						{MessageId: "floatingFixVoid", Output: "\ndeclare const cond: boolean;\nvoid (cond && (Promise.resolve().catch(123)));\n"},
 						{MessageId: "floatingFixAwait", Output: "\ndeclare const cond: boolean;\nawait (cond && (Promise.resolve().catch(123)));\n"},
+					},
+				}},
+			},
+			{
+				Code: `
+declare const p: Promise<number>;
+const a: [] = [];
+(p.then)(...a, () => {});
+`,
+				Errors: []rule_tester.InvalidTestCaseError{{
+					Line: 4, MessageId: "floatingVoid",
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{MessageId: "floatingFixVoid", Output: "\ndeclare const p: Promise<number>;\nconst a: [] = [];\nvoid (p.then)(...a, () => {});\n"},
+						{MessageId: "floatingFixAwait", Output: "\ndeclare const p: Promise<number>;\nconst a: [] = [];\nawait (p.then)(...a, () => {});\n"},
+					},
+				}},
+			},
+			{
+				Code: `
+declare const p: Promise<number>;
+const a: [] = [];
+p.then(...a, () => {});
+`,
+				Errors: []rule_tester.InvalidTestCaseError{{
+					Line: 4, MessageId: "floatingVoid",
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{MessageId: "floatingFixVoid", Output: "\ndeclare const p: Promise<number>;\nconst a: [] = [];\nvoid p.then(...a, () => {});\n"},
+						{MessageId: "floatingFixAwait", Output: "\ndeclare const p: Promise<number>;\nconst a: [] = [];\nawait p.then(...a, () => {});\n"},
+					},
+				}},
+			},
+			{
+				Code: `
+declare const p: Promise<number>;
+const a: [] = [];
+p.then(() => {}, ...a);
+`,
+				Errors: []rule_tester.InvalidTestCaseError{{
+					Line: 4, MessageId: "floatingVoid",
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{MessageId: "floatingFixVoid", Output: "\ndeclare const p: Promise<number>;\nconst a: [] = [];\nvoid p.then(() => {}, ...a);\n"},
+						{MessageId: "floatingFixAwait", Output: "\ndeclare const p: Promise<number>;\nconst a: [] = [];\nawait p.then(() => {}, ...a);\n"},
+					},
+				}},
+			},
+			{
+				Code: `
+declare const p: Promise<number>;
+const a: [] = [];
+p.catch(...a);
+`,
+				Errors: []rule_tester.InvalidTestCaseError{{
+					Line: 4, MessageId: "floatingVoid",
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{MessageId: "floatingFixVoid", Output: "\ndeclare const p: Promise<number>;\nconst a: [] = [];\nvoid p.catch(...a);\n"},
+						{MessageId: "floatingFixAwait", Output: "\ndeclare const p: Promise<number>;\nconst a: [] = [];\nawait p.catch(...a);\n"},
 					},
 				}},
 			},

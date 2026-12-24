@@ -761,14 +761,18 @@ func (s *floatingPromisesState) isUnhandledPromise(
 			// const methodName = getStaticMemberAccessValue(callee, context);
 			methodName, _ := checker.Checker_getAccessedPropertyName(s.ctx.TypeChecker, callee)
 
-			if methodName == "catch" && len(callExpr.Arguments.Nodes) >= 1 {
-				if s.isValidRejectionHandler(callExpr.Arguments.Nodes[0]) {
+			var args []*ast.Node
+			if callExpr.Arguments != nil {
+				args = callExpr.Arguments.Nodes
+			}
+			if methodName == "catch" && len(args) >= 1 && !ast.IsSpreadElement(args[0]) {
+				if s.isValidRejectionHandler(args[0]) {
 					return false, false, false
 				}
 				return true, true, false
 			}
-			if methodName == "then" && len(callExpr.Arguments.Nodes) >= 2 {
-				if s.isValidRejectionHandler(callExpr.Arguments.Nodes[1]) {
+			if methodName == "then" && len(args) >= 2 && !ast.IsSpreadElement(args[0]) && !ast.IsSpreadElement(args[1]) {
+				if s.isValidRejectionHandler(args[1]) {
 					return false, false, false
 				}
 				return true, true, false

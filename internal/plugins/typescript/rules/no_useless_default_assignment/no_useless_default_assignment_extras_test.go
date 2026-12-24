@@ -1327,6 +1327,43 @@ function f<T extends string[]>(x: [number, ...T]) {
   return [a, b];
 }
 `},
+			// Constrained variadic tuple spreads that still allow undefined at the destructured slot
+			{Code: `
+function f<T extends number[]>(xs: [string, ...T]) {
+  const [, x = 42] = xs;
+  return x;
+}
+`},
+			{Code: `
+function f<T extends [number?]>(xs: [string, ...T]) {
+  const [, x = 42] = xs;
+  return x;
+}
+`},
+			{Code: `
+function f<T extends [number | undefined]>(xs: [string, ...T]) {
+  const [, x = 42] = xs;
+  return x;
+}
+`},
+			{Code: `
+function f<T extends [number] | [string, boolean]>(xs: [string, ...T]) {
+  const [, , y = true] = xs;
+  return y;
+}
+`},
+			{Code: `
+function f<T extends [number] | number[]>(xs: [string, ...T]) {
+  const [, x = 42] = xs;
+  return x;
+}
+`},
+			{Code: `
+function f<T extends [string?]>(xs: [...T, number]) {
+  const [a = 'x'] = xs;
+  return a;
+}
+`},
 			// Non-destructuring assignments and computed-key / nested RHS assignments are not AssignmentPatterns.
 			{Code: `
 let a: number | undefined;
@@ -1365,6 +1402,101 @@ function f<T extends string[]>(x: [...T, number]) {
 function f<T extends string[]>(x: [...T, number]) {
   const [a, b = 0] = x;
   return [a, b];
+}
+`},
+			},
+			// Constrained tuple spreads guarantee required elements at the corresponding offsets
+			{
+				Code: `
+function f<T extends [number]>(xs: [string, ...T]) {
+  const [, x = 42] = xs;
+  return x;
+}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "uselessDefaultAssignment",
+						Line:      3,
+						Column:    16,
+						EndColumn: 18,
+					},
+				},
+				Output: []string{`
+function f<T extends [number]>(xs: [string, ...T]) {
+  const [, x] = xs;
+  return x;
+}
+`},
+			},
+			{
+				Code: `
+function f<T extends [number, string]>(xs: [string, ...T]) {
+  const [, x = 42, y = 'a'] = xs;
+  return [x, y];
+}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "uselessDefaultAssignment",
+						Line:      3,
+						Column:    16,
+						EndColumn: 18,
+					},
+					{
+						MessageId: "uselessDefaultAssignment",
+						Line:      3,
+						Column:    24,
+						EndColumn: 27,
+					},
+				},
+				Output: []string{`
+function f<T extends [number, string]>(xs: [string, ...T]) {
+  const [, x, y] = xs;
+  return [x, y];
+}
+`},
+			},
+			{
+				Code: `
+function f<T extends [number] | [string, boolean]>(xs: [string, ...T]) {
+  const [, x = 42] = xs;
+  return x;
+}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "uselessDefaultAssignment",
+						Line:      3,
+						Column:    16,
+						EndColumn: 18,
+					},
+				},
+				Output: []string{`
+function f<T extends [number] | [string, boolean]>(xs: [string, ...T]) {
+  const [, x] = xs;
+  return x;
+}
+`},
+			},
+			{
+				Code: `
+function f<T extends [number, string | undefined]>(xs: [string, ...T]) {
+  const [, x = 42, y = 'a'] = xs;
+  return [x, y];
+}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "uselessDefaultAssignment",
+						Line:      3,
+						Column:    16,
+						EndColumn: 18,
+					},
+				},
+				Output: []string{`
+function f<T extends [number, string | undefined]>(xs: [string, ...T]) {
+  const [, x, y = 'a'] = xs;
+  return [x, y];
 }
 `},
 			},

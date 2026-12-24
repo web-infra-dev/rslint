@@ -252,50 +252,198 @@ func checkBindingElement(ctx rule.RuleContext, beNode *ast.Node, initializer *as
 		if !checker.IsTupleType(sourceType) {
 			return
 		}
-		tupleArgs := checker.Checker_getTypeArguments(ctx.TypeChecker, sourceType)
 		elementIndex := indexOfBindingElement(parent, beNode)
-		if elementIndex < 0 || elementIndex >= len(tupleArgs) {
+		if elementIndex < 0 {
 			return
 		}
-		target := sourceType.TargetTupleType()
-		elementInfos := target.ElementInfos()
-		// Optional, rest, and variadic elements (`T?`, `...T[]`, `...T`) can
-		// expand to 0 elements and do not guarantee a value at this index,
-		// even when strictNullChecks erases undefined from their types.
-		minLength := 0
-		for _, element := range elementInfos {
-			if element.TupleElementFlags()&checker.ElementFlagsRequired != 0 {
-				minLength++
-			}
-		}
+		visited := make(map[*checker.Type]bool)
+		minLength, _ := tupleLengthBounds(ctx.TypeChecker, sourceType, visited)
 		if elementIndex >= minLength {
 			return
 		}
-		startIndex := elementIndex
-		endIndex := elementIndex + 1
-		if elementIndex >= target.FixedLength() {
-			// A rest or variadic element can shift any following element into this slot.
-			startIndex = target.FixedLength()
-			endIndex = len(tupleArgs)
-		}
-		for idx := startIndex; idx < endIndex; idx++ {
-			elementType := tupleArgs[idx]
-			if idx < len(elementInfos) && elementInfos[idx].TupleElementFlags()&checker.ElementFlagsVariadic != 0 {
-				// For variadic `...T`, tupleArgs[idx] is the tuple/array type `T`
-				// itself rather than its element type; resolve `T[number]` so
-				// `T extends (string | undefined)[]` or `T extends unknown[]` is
-				// not mistaken for a non-undefined element.
-				elementType = checker.Checker_getIndexTypeOfType(ctx.TypeChecker, elementType, checker.Checker_numberType(ctx.TypeChecker))
-				if elementType == nil {
-					return
-				}
-			}
-			if canBeUndefined(elementType) {
-				return
-			}
+		if tupleElementCanBeUndefined(ctx.TypeChecker, sourceType, elementIndex, true, visited) {
+			return
 		}
 		reportUselessDefaultAssignment(ctx, beNode, initializer, "property")
 	}
+}
+
+// tupleLengthBounds computes the guaranteed minimum runtime length and maximum
+// runtime length (or -1 if unbounded) of a tuple type, union of tuple types, or
+// type parameter constrained to one. Non-tuple arrays and unconstrained types
+// return (0, -1).
+func tupleLengthBounds(tc *checker.Checker, t *checker.Type, visited map[*checker.Type]bool) (int, int) {
+	if t == nil || visited[t] {
+		return 0, -1
+	}
+	visited[t] = true
+	defer delete(visited, t)
+
+	if parts := utils.UnionTypeParts(t); len(parts) > 1 {
+		minLen := -1
+		maxLen := 0
+		for _, part := range parts {
+			pMin, pMax := tupleLengthBounds(tc, part, visited)
+			if minLen < 0 || pMin < minLen {
+				minLen = pMin
+			}
+			if maxLen >= 0 {
+				if pMax < 0 {
+					maxLen = -1
+				} else if pMax > maxLen {
+					maxLen = pMax
+				}
+			}
+		}
+		if minLen < 0 {
+			return 0, -1
+		}
+		return minLen, maxLen
+	}
+
+	if checker.IsTupleType(t) {
+		target := t.TargetTupleType()
+		infos := target.ElementInfos()
+		args := checker.Checker_getTypeArguments(tc, t)
+		minLen := 0
+		maxLen := 0
+		for i, info := range infos {
+			flags := info.TupleElementFlags()
+			switch {
+			case flags&checker.ElementFlagsRequired != 0:
+				minLen++
+				if maxLen >= 0 {
+					maxLen++
+				}
+			case flags&checker.ElementFlagsOptional != 0:
+				if maxLen >= 0 {
+					maxLen++
+				}
+			case flags&checker.ElementFlagsRest != 0:
+				maxLen = -1
+			case flags&checker.ElementFlagsVariadic != 0:
+				if i < len(args) {
+					vMin, vMax := tupleLengthBounds(tc, args[i], visited)
+					minLen += vMin
+					if maxLen >= 0 {
+						if vMax < 0 {
+							maxLen = -1
+						} else {
+							maxLen += vMax
+						}
+					}
+				} else {
+					maxLen = -1
+				}
+			}
+		}
+		return minLen, maxLen
+	}
+
+	if constraint := checker.Checker_getBaseConstraintOfType(tc, t); constraint != nil && constraint != t {
+		return tupleLengthBounds(tc, constraint, visited)
+	}
+	return 0, -1
+}
+
+// tupleElementCanBeUndefined reports whether an element landing at runtime slot
+// `index` of `t` (assuming `t` has length > `index`) can evaluate to `undefined`.
+// When `exactOffset` is true, only position `index` inside `t` is reachable;
+// when false, any position in `0..index` inside `t` may shift into the slot.
+func tupleElementCanBeUndefined(tc *checker.Checker, t *checker.Type, index int, exactOffset bool, visited map[*checker.Type]bool) bool {
+	if t == nil || index < 0 || visited[t] {
+		return true
+	}
+	visited[t] = true
+	defer delete(visited, t)
+
+	if parts := utils.UnionTypeParts(t); len(parts) > 1 {
+		for _, part := range parts {
+			if exactOffset {
+				_, maxLen := tupleLengthBounds(tc, part, visited)
+				if maxLen >= 0 && index >= maxLen {
+					continue
+				}
+			}
+			if tupleElementCanBeUndefined(tc, part, index, exactOffset, visited) {
+				return true
+			}
+		}
+		return false
+	}
+
+	if checker.IsTupleType(t) {
+		target := t.TargetTupleType()
+		infos := target.ElementInfos()
+		args := checker.Checker_getTypeArguments(tc, t)
+		cumMin := 0
+		cumMax := 0
+		for i, info := range infos {
+			flags := info.TupleElementFlags()
+			var eMin, eMax int
+			switch {
+			case flags&checker.ElementFlagsRequired != 0:
+				eMin, eMax = 1, 1
+			case flags&checker.ElementFlagsOptional != 0:
+				eMin, eMax = 0, 1
+			case flags&checker.ElementFlagsRest != 0:
+				eMin, eMax = 0, -1
+			case flags&checker.ElementFlagsVariadic != 0:
+				if i < len(args) {
+					eMin, eMax = tupleLengthBounds(tc, args[i], visited)
+				} else {
+					eMin, eMax = 0, -1
+				}
+			}
+
+			canLand := cumMin <= index
+			if exactOffset {
+				canLand = canLand && (cumMax < 0 || eMax < 0 || index < cumMax+eMax)
+			}
+			if canLand {
+				switch {
+				case flags&checker.ElementFlagsOptional != 0:
+					// Optional elements may be omitted/undefined even when
+					// strictNullChecks is disabled.
+					return true
+				case flags&(checker.ElementFlagsRequired|checker.ElementFlagsRest) != 0:
+					if i >= len(args) || canBeUndefined(args[i]) {
+						return true
+					}
+				case flags&checker.ElementFlagsVariadic != 0:
+					if i >= len(args) {
+						return true
+					}
+					if exactOffset && cumMin == cumMax {
+						if tupleElementCanBeUndefined(tc, args[i], index-cumMin, true, visited) {
+							return true
+						}
+					} else {
+						if tupleElementCanBeUndefined(tc, args[i], index-cumMin, false, visited) {
+							return true
+						}
+					}
+				}
+			}
+
+			cumMin += eMin
+			if cumMax >= 0 {
+				if eMax < 0 {
+					cumMax = -1
+				} else {
+					cumMax += eMax
+				}
+			}
+		}
+		return false
+	}
+
+	if constraint := checker.Checker_getBaseConstraintOfType(tc, t); constraint != nil && constraint != t {
+		return tupleElementCanBeUndefined(tc, constraint, index, exactOffset, visited)
+	}
+
+	elemType := checker.Checker_getIndexTypeOfType(tc, t, checker.Checker_numberType(tc))
+	return elemType == nil || canBeUndefined(elemType)
 }
 
 // getTypeOfBindingElementProperty is the tsgo equivalent of upstream's
