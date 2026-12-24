@@ -1577,6 +1577,29 @@ function f6<T extends [[string]]>(xs: [[number], ...T]) {
   return a;
 }
 `},
+			// Rest bindings (`...[...]` / `...{...}`) represent the tail slice, not a single element.
+			{Code: `
+type Row = [...number[], number, number, string | undefined];
+function f(xs: [string, Row, number?]) {
+  const [key, ...[row, limit = 42]] = xs;
+  return limit;
+}
+`},
+			{Code: `
+function f(xs: [string, { id: number }]) {
+  const [key, ...{ 0: item = { id: 0 } }] = xs;
+  return item;
+}
+`},
+			// Nested destructuring at index 1 of `[...Item[], Item, Other]` mixes Item and Other.
+			{Code: `
+type Item = { id: number };
+type Other = { name: string };
+function f(xs: [...Item[], Item, Other]) {
+  const [, { id = 42 }] = xs;
+  return id;
+}
+`},
 			// Non-destructuring assignments and computed-key / nested RHS assignments are not AssignmentPatterns.
 			{Code: `
 let a: number | undefined;
@@ -1743,6 +1766,101 @@ function f(xs: [[number], ...[string][]]) {
 function f(xs: [[number], ...[string][]]) {
   const [[a]] = xs;
   return a;
+}
+`},
+			},
+			// Nested destructuring where every reachable element type at the slot is identical still reports
+			{
+				Code: `
+type Item = { id: number };
+function f(xs: [...Item[], Item]) {
+  const [{ id = 42 }] = xs;
+  return id;
+}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "uselessDefaultAssignment",
+						Line:      4,
+						Column:    17,
+						EndColumn: 19,
+					},
+				},
+				Output: []string{`
+type Item = { id: number };
+function f(xs: [...Item[], Item]) {
+  const [{ id }] = xs;
+  return id;
+}
+`},
+			},
+			{
+				Code: `
+function f(xs: [...{ id: number }[], { id: number }]) {
+  const [{ id = 42 }] = xs;
+  return id;
+}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "uselessDefaultAssignment",
+						Line:      3,
+						Column:    17,
+						EndColumn: 19,
+					},
+				},
+				Output: []string{`
+function f(xs: [...{ id: number }[], { id: number }]) {
+  const [{ id }] = xs;
+  return id;
+}
+`},
+			},
+			{
+				Code: `
+function f(xs: [...[number][], [number]]) {
+  const [[a = 0]] = xs;
+  return a;
+}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "uselessDefaultAssignment",
+						Line:      3,
+						Column:    15,
+						EndColumn: 16,
+					},
+				},
+				Output: []string{`
+function f(xs: [...[number][], [number]]) {
+  const [[a]] = xs;
+  return a;
+}
+`},
+			},
+			{
+				Code: `
+type Item = { id: number };
+type Other = { name: string };
+function f(xs: [...Item[], Item, Other]) {
+  const [{ id = 42 }] = xs;
+  return id;
+}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "uselessDefaultAssignment",
+						Line:      5,
+						Column:    17,
+						EndColumn: 19,
+					},
+				},
+				Output: []string{`
+type Item = { id: number };
+type Other = { name: string };
+function f(xs: [...Item[], Item, Other]) {
+  const [{ id }] = xs;
+  return id;
 }
 `},
 			},

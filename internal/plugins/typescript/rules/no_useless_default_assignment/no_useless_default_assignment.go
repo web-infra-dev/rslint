@@ -230,6 +230,9 @@ func checkParameterContextualType(ctx rule.RuleContext, paramNode *ast.Node, ini
 // for an object-pattern element we look up the property in the source type;
 // for an array-pattern element we resolve the tuple slot.
 func checkBindingElement(ctx rule.RuleContext, beNode *ast.Node, initializer *ast.Node) {
+	if be := beNode.AsBindingElement(); be == nil || be.DotDotDotToken != nil {
+		return
+	}
 	parent := beNode.Parent
 	if parent == nil {
 		return
@@ -263,9 +266,10 @@ func checkBindingElement(ctx rule.RuleContext, beNode *ast.Node, initializer *as
 	}
 }
 
-// tupleSlotGuaranteedNonUndefined reports whether runtime slot `elementIndex`
-// of tuple `sourceType` is guaranteed to exist and cannot evaluate to
-// `undefined` across all valid TypeScript instantiations.
+// visitTupleSlotReachableTypes visits every element type that can land at
+// runtime slot `elementIndex` of tuple `tupleType` across all valid TypeScript
+// instantiations. It returns false if `elementIndex` is not guaranteed to exist
+// or if any reachable element is optional, unresolvable, or rejected by `visit`.
 //
 // In TypeScript's TupleNormalizer, any generic variadic spread `...T` can be
 // instantiated with an intersection subtype (e.g. `T = [number] & { tag?: 1 }`)
@@ -274,17 +278,20 @@ func checkBindingElement(ctx rule.RuleContext, beNode *ast.Node, initializer *as
 // element can collapse into a single rest element. Therefore only the leading
 // required prefix (`0 .. leadingRequired-1`) and trailing required suffix
 // (`lastNonRequired+1 .. len(infos)-1`) guarantee runtime length.
-func tupleSlotGuaranteedNonUndefined(tc *checker.Checker, sourceType *checker.Type, elementIndex int) bool {
-	target := sourceType.TargetTupleType()
+func visitTupleSlotReachableTypes(tc *checker.Checker, tupleType *checker.Type, elementIndex int, visit func(*checker.Type) bool) bool {
+	if elementIndex < 0 {
+		return false
+	}
+	target := tupleType.TargetTupleType()
 	infos := target.ElementInfos()
-	args := checker.Checker_getTypeArguments(tc, sourceType)
+	args := checker.Checker_getTypeArguments(tc, tupleType)
 
 	leadingRequired := 0
 	for leadingRequired < len(infos) && infos[leadingRequired].TupleElementFlags()&checker.ElementFlagsRequired != 0 {
 		leadingRequired++
 	}
 	if leadingRequired == len(infos) {
-		return elementIndex < len(infos) && elementIndex < len(args) && !typeCanBeUndefined(tc, args[elementIndex], nil)
+		return elementIndex < len(infos) && elementIndex < len(args) && args[elementIndex] != nil && visit(args[elementIndex])
 	}
 
 	lastNonRequired := len(infos) - 1
@@ -298,7 +305,7 @@ func tupleSlotGuaranteedNonUndefined(tc *checker.Checker, sourceType *checker.Ty
 		return false
 	}
 	if elementIndex < leadingRequired {
-		return elementIndex < len(args) && !typeCanBeUndefined(tc, args[elementIndex], nil)
+		return elementIndex < len(args) && args[elementIndex] != nil && visit(args[elementIndex])
 	}
 
 	// `leadingRequired <= elementIndex < guaranteedMinLen`: any middle element
@@ -313,23 +320,33 @@ func tupleSlotGuaranteedNonUndefined(tc *checker.Checker, sourceType *checker.Ty
 		if elFlags&checker.ElementFlagsOptional != 0 {
 			return false
 		}
+		var elemType *checker.Type
 		if elFlags&checker.ElementFlagsVariadic != 0 {
-			elemType := checker.Checker_getIndexTypeOfType(tc, args[i], checker.Checker_numberType(tc))
-			if elemType == nil || typeCanBeUndefined(tc, elemType, nil) {
-				return false
-			}
-		} else if typeCanBeUndefined(tc, args[i], nil) {
+			elemType = checker.Checker_getIndexTypeOfType(tc, args[i], checker.Checker_numberType(tc))
+		} else {
+			elemType = args[i]
+		}
+		if elemType == nil || !visit(elemType) {
 			return false
 		}
 	}
 
 	maxTrailingIdx := trailingStart + (elementIndex - leadingRequired)
 	for i := trailingStart; i <= maxTrailingIdx; i++ {
-		if i >= len(args) || typeCanBeUndefined(tc, args[i], nil) {
+		if i >= len(args) || args[i] == nil || !visit(args[i]) {
 			return false
 		}
 	}
 	return true
+}
+
+// tupleSlotGuaranteedNonUndefined reports whether runtime slot `elementIndex`
+// of tuple `sourceType` is guaranteed to exist and cannot evaluate to
+// `undefined` across all valid TypeScript instantiations.
+func tupleSlotGuaranteedNonUndefined(tc *checker.Checker, sourceType *checker.Type, elementIndex int) bool {
+	return visitTupleSlotReachableTypes(tc, sourceType, elementIndex, func(elemType *checker.Type) bool {
+		return !typeCanBeUndefined(tc, elemType, nil)
+	})
 }
 
 // typeCanBeUndefined conservatively reports whether a runtime value of type `t`
@@ -467,6 +484,12 @@ func getSourceTypeForPattern(ctx rule.RuleContext, pattern *ast.Node) *checker.T
 	case ast.KindParameter:
 		return getParameterType(ctx, parent)
 	case ast.KindBindingElement:
+		// In ESTree a rest binding (`...[a, b]`) is a RestElement, which upstream's
+		// getSourceTypeForPattern returns null for; in tsgo it is a BindingElement
+		// with DotDotDotToken != nil and must not be resolved as a single slot.
+		if be := parent.AsBindingElement(); be == nil || be.DotDotDotToken != nil {
+			return nil
+		}
 		beParent := parent.Parent
 		if beParent == nil {
 			return nil
@@ -516,26 +539,26 @@ func getParameterType(ctx rule.RuleContext, paramNode *ast.Node) *checker.Type {
 }
 
 // getArrayElementType mirrors upstream's helper of the same name: tuple slots
-// resolve to a fixed required element type (returning nil at or past any
-// optional, rest, or variadic element so nested destructuring cannot mistake a
-// shifted or optional slot for a fixed element); non-tuple arrays fall back to
-// the number index signature (so `Array<string>` reads as `string`).
+// resolve to a guaranteed element type only when every reachable type at
+// `elementIndex` is identical; non-tuple arrays fall back to the number index
+// signature (so `Array<string>` reads as `string`).
 func getArrayElementType(ctx rule.RuleContext, arrayType *checker.Type, elementIndex int) *checker.Type {
 	if elementIndex < 0 {
 		return nil
 	}
 	if checker.IsTupleType(arrayType) {
-		infos := arrayType.TargetTupleType().ElementInfos()
-		tupleArgs := checker.Checker_getTypeArguments(ctx.TypeChecker, arrayType)
-		if elementIndex >= len(infos) || elementIndex >= len(tupleArgs) {
+		var commonType *checker.Type
+		ok := visitTupleSlotReachableTypes(ctx.TypeChecker, arrayType, elementIndex, func(elemType *checker.Type) bool {
+			if commonType == nil {
+				commonType = elemType
+				return true
+			}
+			return elemType == commonType || checker.Checker_isTypeIdenticalTo(ctx.TypeChecker, elemType, commonType)
+		})
+		if !ok {
 			return nil
 		}
-		for i := 0; i <= elementIndex; i++ {
-			if infos[i].TupleElementFlags()&checker.ElementFlagsRequired == 0 {
-				return nil
-			}
-		}
-		return tupleArgs[elementIndex]
+		return commonType
 	}
 	numberType := checker.Checker_numberType(ctx.TypeChecker)
 	return checker.Checker_getIndexTypeOfType(ctx.TypeChecker, arrayType, numberType)
