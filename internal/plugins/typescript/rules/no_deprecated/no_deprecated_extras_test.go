@@ -471,8 +471,41 @@ export const keys = Object.keys(catalog);
 	if dep, reason := state.lookup(sourceDeprecationVariable, "Object", 0, false); dep || reason != "" {
 		t.Fatalf("unexpected Object deprecation: (%v, %q)", dep, reason)
 	}
-	if !state.indexed || state.declsByName != nil || state.sourceDeprecationCache != nil || state.deprecatedDecls != nil {
-		t.Fatal("expected file without @deprecated tags to leave declsByName, sourceDeprecationCache, and deprecatedDecls nil")
+	if state.indexed || state.declsByName != nil || state.sourceDeprecationCache != nil || state.deprecatedDecls != nil {
+		t.Fatal("expected file without @deprecated text to skip indexing and leave caches nil")
+	}
+
+	// When the file mentions "@deprecated" in non-JSDoc text (e.g. a string literal),
+	// the second lookup builds the index, yet still leaves all negative caches nil.
+	codeWithMention := code + "export const note = '@deprecated';\n"
+	virtualFilesWithMention := map[string]string{
+		tspath.ResolvePath(rootDir.Dir, "main.ts"): codeWithMention,
+	}
+	fsMention := hostfs.NewOverlayVFS(cachedvfs.From(rootDir.FS), virtualFilesWithMention)
+	hostMention := hostfs.CreateCompilerHost(rootDir.Dir, fsMention)
+	programMention, err := hostfs.CreateProgram(true, fsMention, rootDir.Dir, "tsconfig.json", hostMention)
+	if err != nil {
+		t.Fatalf("failed to create mention program: %v", err)
+	}
+	sfMention := programMention.GetSourceFile(tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(rootDir.Dir, "main.ts")))
+	tcMention, releaseMention := programMention.GetTypeCheckerForFile(t.Context(), sfMention)
+	defer releaseMention()
+
+	stateMention := newSourceDeprecationState(tcMention, sfMention)
+	if !stateMention.hasDeprecatedText {
+		t.Fatal("expected file containing '@deprecated' literal to pass pre-check")
+	}
+	if dep, reason := stateMention.lookup(sourceDeprecationVariable, "JSON", 0, false); dep || reason != "" {
+		t.Fatalf("unexpected JSON deprecation: (%v, %q)", dep, reason)
+	}
+	if stateMention.indexed || stateMention.declsByName != nil || stateMention.sourceDeprecationCache != nil {
+		t.Fatal("expected first lookup not to build index")
+	}
+	if dep, reason := stateMention.lookup(sourceDeprecationVariable, "Object", 0, false); dep || reason != "" {
+		t.Fatalf("unexpected Object deprecation: (%v, %q)", dep, reason)
+	}
+	if !stateMention.indexed || stateMention.declsByName != nil || stateMention.sourceDeprecationCache != nil || stateMention.deprecatedDecls != nil {
+		t.Fatal("expected file without @deprecated tags to leave declsByName, sourceDeprecationCache, and deprecatedDecls nil after indexing")
 	}
 }
 
@@ -772,13 +805,54 @@ func buildInterfaceHeaderCatalogSource(headerComment string, fieldCount int) str
 func TestSourceDeprecationIndexInterfaceHeaderScansAndEntries(t *testing.T) {
 	t.Parallel()
 
-	t.Run("interface-header-scanned-once-as-field-count-grows", func(t *testing.T) {
+	t.Run("interface-header-skipped-without-deprecated-text", func(t *testing.T) {
 		t.Parallel()
 		header := "/** " + strings.Repeat("Usage examples. ", 256) + "*/"
 		for _, fieldCount := range []int{1, 10, 1000} {
 			rootDir := fixtures.GetRootDir()
 			virtualFiles := map[string]string{
 				tspath.ResolvePath(rootDir.Dir, "main.ts"): buildInterfaceHeaderCatalogSource(header, fieldCount),
+			}
+			fs := hostfs.NewOverlayVFS(cachedvfs.From(rootDir.FS), virtualFiles)
+			host := hostfs.CreateCompilerHost(rootDir.Dir, fs)
+			compilerProgram, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", host)
+			if err != nil {
+				t.Fatalf("fieldCount=%d: failed to create program: %v", fieldCount, err)
+			}
+			sf := compilerProgram.GetSourceFile(tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(rootDir.Dir, "main.ts")))
+			if sf == nil {
+				t.Fatalf("fieldCount=%d: failed to resolve main.ts", fieldCount)
+			}
+			tc, release := compilerProgram.GetTypeCheckerForFile(t.Context(), sf)
+			state := newSourceDeprecationState(tc, sf)
+			scans := 0
+			state.ensureIndexedWithObserver(func(_ *ast.Node) {
+				scans++
+			})
+			release()
+
+			if scans != 0 {
+				t.Fatalf("fieldCount=%d: expected 0 trivia scans without @deprecated text, got %d scans", fieldCount, scans)
+			}
+			if len(state.declsByName) != 0 {
+				t.Fatalf("fieldCount=%d: expected 0 indexed names for non-deprecated header, got %d", fieldCount, len(state.declsByName))
+			}
+			if parsed := countEagerJSDoc(sf); parsed != 0 {
+				t.Fatalf("fieldCount=%d: expected 0 JSDoc comments parsed, got %d", fieldCount, parsed)
+			}
+		}
+	})
+
+	t.Run("interface-header-scanned-once-as-field-count-grows", func(t *testing.T) {
+		t.Parallel()
+		header := "/** " + strings.Repeat("Usage examples. ", 256) + "*/"
+		for _, fieldCount := range []int{1, 10, 1000} {
+			rootDir := fixtures.GetRootDir()
+			// Include an unrelated "@deprecated" string literal so the file passes
+			// hasDeprecatedText and exercises the single-pass AST index walk.
+			src := buildInterfaceHeaderCatalogSource(header, fieldCount) + "export const marker = '@deprecated';\n"
+			virtualFiles := map[string]string{
+				tspath.ResolvePath(rootDir.Dir, "main.ts"): src,
 			}
 			fs := hostfs.NewOverlayVFS(cachedvfs.From(rootDir.FS), virtualFiles)
 			host := hostfs.CreateCompilerHost(rootDir.Dir, fs)
@@ -999,6 +1073,607 @@ export {};
 		}
 		if got := code[diagnostics[0].Range.Pos():diagnostics[0].Range.End()]; got != "target" {
 			t.Fatalf("diagnostic range = %q, want %q", got, "target")
+		}
+	})
+}
+
+func TestNoDeprecatedHasDeprecatedTextAndUnifiedPropertyAccess(t *testing.T) {
+	t.Parallel()
+
+	t.Run("cross-file-deprecated-symbols-in-file-with-zero-local-deprecated-text", func(t *testing.T) {
+		t.Parallel()
+		const depCode = `
+/** @deprecated Use modernFn instead. */
+export function legacyFn(): number { return 1; }
+
+/** @deprecated Use modernVal instead. */
+export const legacyVal = 42;
+
+export class LegacyBox {
+  /** @deprecated Use modernProp instead. */
+  oldProp = 'x';
+
+  /** @deprecated Use modernMethod instead. */
+  oldMethod(): void {}
+
+  /** @deprecated Pass a number instead. */
+  overloaded(x: string): void;
+  overloaded(x: number): void;
+  overloaded(_x: string | number): void {}
+
+  /** @deprecated Use newCallable instead. */
+  legacyAnyCallable: any = () => {};
+}
+
+export interface LegacyShape {
+  /** @deprecated Use nextField instead. */
+  legacyField: string;
+}
+
+export interface CompProps {
+  /** @deprecated Use newAttr instead. */
+  oldAttr?: number;
+}
+`
+		const globalsDts = `
+/** @deprecated Use modernGlobal instead. */
+declare function ambientLegacyGlobal(): void;
+`
+		const mainCode = `
+declare namespace JSX {
+  interface Element {}
+}
+import { legacyFn, legacyVal, LegacyBox, LegacyShape, CompProps } from './dep';
+declare function Comp(props: CompProps): JSX.Element;
+
+const box = new LegacyBox();
+declare const shape: LegacyShape;
+
+export function run(): JSX.Element {
+  legacyFn();
+  void legacyVal;
+  void box.oldProp;
+  box.oldMethod();
+  box.overloaded('str');
+  box.overloaded(123);
+  box.legacyAnyCallable();
+  void shape.legacyField;
+  void shape['legacyField'];
+  ambientLegacyGlobal();
+  return <Comp oldAttr={1} />;
+}
+`
+		if hasDeprecatedText(mainCode) {
+			t.Fatal("test fixture mainCode must not contain any @deprecated text")
+		}
+
+		diagnostics := runNoDeprecatedDiagnosticsForFiles(t, map[string]string{
+			"dep.ts":       depCode,
+			"globals.d.ts": globalsDts,
+			"main.tsx":     mainCode,
+		}, "main.tsx", nil)
+
+		gotTargets := map[string]int{}
+		gotReasons := map[string]string{}
+		for _, d := range diagnostics {
+			target := mainCode[d.Range.Pos():d.Range.End()]
+			gotTargets[target]++
+			gotReasons[target] = d.Message.Description
+		}
+
+		wantCounts := map[string]int{
+			"legacyFn":            1,
+			"legacyVal":           1,
+			"oldProp":             1,
+			"oldMethod":           1,
+			"overloaded":          1, // string overload only; number overload must not report
+			"legacyAnyCallable":   1,
+			"legacyField":         1,
+			"'legacyField'":       1,
+			"ambientLegacyGlobal": 1,
+			"oldAttr":             1,
+		}
+		if len(diagnostics) != len(wantCounts) {
+			t.Fatalf("expected %d diagnostics, got %d: %#v (targets=%#v)", len(wantCounts), len(diagnostics), diagnostics, gotTargets)
+		}
+		for target, wantCount := range wantCounts {
+			if gotTargets[target] != wantCount {
+				t.Errorf("target %q count = %d, want %d (all=%#v)", target, gotTargets[target], wantCount, gotTargets)
+			}
+		}
+		if gotReasons["oldProp"] != "`oldProp` is deprecated. Use modernProp instead." {
+			t.Errorf("unexpected oldProp message: %q", gotReasons["oldProp"])
+		}
+		if gotReasons["legacyAnyCallable"] != "`legacyAnyCallable` is deprecated. Use newCallable instead." {
+			t.Errorf("unexpected legacyAnyCallable message: %q", gotReasons["legacyAnyCallable"])
+		}
+		if gotReasons["ambientLegacyGlobal"] != "`ambientLegacyGlobal` is deprecated. Use modernGlobal instead." {
+			t.Errorf("unexpected ambientLegacyGlobal message: %q", gotReasons["ambientLegacyGlobal"])
+		}
+	})
+
+	t.Run("escaped-unicode-jsdoc-deprecated-tag", func(t *testing.T) {
+		t.Parallel()
+		if hasDeprecatedText(`const plain = "\u0064";`) {
+			t.Fatal("plain string literal with \\u must not trigger hasDeprecatedText")
+		}
+		// cspell:disable
+		const code = `
+/** @d\u0065precated Use nextEscapedFn instead. */
+function escapedFn(): void {}
+
+/** @depre\u0063ated Use nextEscapedVal instead. */
+const escapedVal = 1;
+
+interface EscapedHolder {
+  /** @deprecate\u{64} Use nextEscapedProp instead. */
+  escapedProp: string;
+}
+declare const holder: EscapedHolder;
+
+escapedFn();
+void escapedVal;
+void holder.escapedProp;
+`
+		// cspell:enable
+		if strings.Contains(code, "@deprecated") {
+			t.Fatal("test fixture must not contain literal @deprecated")
+		}
+		if !hasDeprecatedText(code) {
+			t.Fatal("expected escaped \\u JSDoc @deprecated tag to pass hasDeprecatedText")
+		}
+		diagnostics := runNoDeprecatedDiagnosticsForFiles(t, map[string]string{
+			"escaped.ts": code,
+		}, "escaped.ts", nil)
+		if len(diagnostics) != 3 {
+			t.Fatalf("expected 3 diagnostics for unicode-escaped @deprecated tags, got %d: %#v", len(diagnostics), diagnostics)
+		}
+		byTarget := map[string]rule.RuleMessage{}
+		for _, d := range diagnostics {
+			byTarget[code[d.Range.Pos():d.Range.End()]] = d.Message
+		}
+		if msg := byTarget["escapedFn"]; msg.Id != "deprecatedWithReason" || msg.Description != "`escapedFn` is deprecated. Use nextEscapedFn instead." {
+			t.Errorf("unexpected escapedFn message: %#v", msg)
+		}
+		if msg := byTarget["escapedVal"]; msg.Id != "deprecatedWithReason" || msg.Description != "`escapedVal` is deprecated. Use nextEscapedVal instead." {
+			t.Errorf("unexpected escapedVal message: %#v", msg)
+		}
+		if msg := byTarget["escapedProp"]; msg.Id != "deprecatedWithReason" || msg.Description != "`escapedProp` is deprecated. Use nextEscapedProp instead." {
+			t.Errorf("unexpected escapedProp message: %#v", msg)
+		}
+
+		// Also verify sourceDeprecationState indexing discovers the escaped JSDoc tags.
+		rootDir := fixtures.GetRootDir()
+		virtualFiles := map[string]string{
+			tspath.ResolvePath(rootDir.Dir, "escaped.ts"): code,
+		}
+		fs := hostfs.NewOverlayVFS(cachedvfs.From(rootDir.FS), virtualFiles)
+		host := hostfs.CreateCompilerHost(rootDir.Dir, fs)
+		compilerProgram, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", host)
+		if err != nil {
+			t.Fatalf("CreateProgram: %v", err)
+		}
+		sf := compilerProgram.GetSourceFile(tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(rootDir.Dir, "escaped.ts")))
+		tc, release := compilerProgram.GetTypeCheckerForFile(t.Context(), sf)
+		defer release()
+
+		state := newSourceDeprecationState(tc, sf)
+		_, _ = state.lookup(sourceDeprecationVariable, "Object", 0, false)
+		_, _ = state.lookup(sourceDeprecationVariable, "JSON", 0, false)
+		if dep, reason := state.lookup(sourceDeprecationFunction, "escapedFn", 0, true); !dep || reason != "Use nextEscapedFn instead." {
+			t.Errorf("indexed escapedFn lookup = (%v, %q), want (true, %q)", dep, reason, "Use nextEscapedFn instead.")
+		}
+		if dep, reason := state.lookup(sourceDeprecationStructuralProperty, "escapedProp", 0, false); !dep || reason != "Use nextEscapedProp instead." {
+			t.Errorf("indexed escapedProp lookup = (%v, %q), want (true, %q)", dep, reason, "Use nextEscapedProp instead.")
+		}
+	})
+
+	t.Run("private-identifier-and-symbol-fallback-in-property-access", func(t *testing.T) {
+		t.Parallel()
+		const code = `
+interface UnrelatedDeprecated {
+  /** @deprecated Unrelated public property. */
+  clean: number;
+}
+
+class SecretBox {
+  /** @deprecated Use #newSecret instead. */
+  #oldSecret = 1;
+
+  #clean = 2;
+
+  /** @deprecated Use #newMethod instead. */
+  #oldMethod(): void {}
+
+  /** @deprecated Pass a number. */
+  #overloaded(x: string): void;
+  #overloaded(x: number): void;
+  #overloaded(_x: string | number): void {}
+
+  /** @deprecated Use newAnyFn instead. */
+  #oldAnyFn: any = () => {};
+
+  run() {
+    void this.#oldSecret;
+    void this.#clean;
+    this.#oldMethod();
+    this.#overloaded('a');
+    this.#overloaded(1);
+    this.#oldAnyFn();
+  }
+}
+
+export const box = new SecretBox();
+export type Keep = UnrelatedDeprecated;
+`
+		diagnostics := runNoDeprecatedDiagnosticsForFiles(t, map[string]string{
+			"priv.ts": code,
+		}, "priv.ts", nil)
+
+		gotCounts := map[string]int{}
+		gotMessages := map[string]string{}
+		for _, d := range diagnostics {
+			target := code[d.Range.Pos():d.Range.End()]
+			gotCounts[target]++
+			gotMessages[target] = d.Message.Description
+		}
+		if len(diagnostics) != 4 {
+			t.Fatalf("expected 4 diagnostics, got %d: %#v (counts=%#v)", len(diagnostics), diagnostics, gotCounts)
+		}
+		if gotCounts["#oldSecret"] != 1 || gotMessages["#oldSecret"] != "`#oldSecret` is deprecated. Use #newSecret instead." {
+			t.Errorf("unexpected #oldSecret diagnostic: count=%d msg=%q", gotCounts["#oldSecret"], gotMessages["#oldSecret"])
+		}
+		if gotCounts["#oldMethod"] != 1 || gotMessages["#oldMethod"] != "`#oldMethod` is deprecated. Use #newMethod instead." {
+			t.Errorf("unexpected #oldMethod diagnostic: count=%d msg=%q", gotCounts["#oldMethod"], gotMessages["#oldMethod"])
+		}
+		if gotCounts["#overloaded"] != 1 || gotMessages["#overloaded"] != "`#overloaded` is deprecated. Pass a number." {
+			t.Errorf("unexpected #overloaded diagnostic: count=%d msg=%q", gotCounts["#overloaded"], gotMessages["#overloaded"])
+		}
+		if gotCounts["#oldAnyFn"] != 1 || gotMessages["#oldAnyFn"] != "`#oldAnyFn` is deprecated. Use newAnyFn instead." {
+			t.Errorf("unexpected #oldAnyFn diagnostic: count=%d msg=%q", gotCounts["#oldAnyFn"], gotMessages["#oldAnyFn"])
+		}
+		if gotCounts["#clean"] != 0 {
+			t.Errorf("non-deprecated #clean must not false-positive from unrelated public property")
+		}
+	})
+}
+
+func TestNoDeprecatedIndexSignatureResolution(t *testing.T) {
+	t.Parallel()
+
+	t.Run("escaped-jsdoc-and-record-dictionary-keys", func(t *testing.T) {
+		t.Parallel()
+		// cspell:disable
+		const code = `
+interface Legacy {
+  /** @d\u0065precated Use fresh instead. */
+  old: string;
+}
+declare const record: Record<string, string>;
+declare const legacy: Legacy;
+record.old;
+record['old'];
+legacy.old;
+`
+		// cspell:enable
+		diagnostics := runNoDeprecatedDiagnosticsForFiles(t, map[string]string{
+			"main.ts": code,
+		}, "main.ts", nil)
+		if len(diagnostics) != 1 {
+			t.Fatalf("expected 1 diagnostic (only legacy.old), got %d: %#v", len(diagnostics), diagnostics)
+		}
+		legacyOffset := strings.Index(code, "legacy.old;")
+		wantStart := legacyOffset + len("legacy.")
+		wantEnd := wantStart + len("old")
+		if diagnostics[0].Range.Pos() != wantStart || diagnostics[0].Range.End() != wantEnd {
+			t.Fatalf("diagnostic range = [%d, %d) (%q), want [%d, %d) on legacy.old",
+				diagnostics[0].Range.Pos(), diagnostics[0].Range.End(),
+				code[diagnostics[0].Range.Pos():diagnostics[0].Range.End()],
+				wantStart, wantEnd)
+		}
+		if diagnostics[0].Message.Description != "`old` is deprecated. Use fresh instead." {
+			t.Fatalf("unexpected message: %#v", diagnostics[0].Message)
+		}
+	})
+
+	t.Run("plain-jsdoc-and-non-deprecated-index-signatures", func(t *testing.T) {
+		t.Parallel()
+		const code = `
+interface Legacy {
+  /** @deprecated Use fresh instead. */
+  old: string;
+  /** @deprecated Use newZero instead. */
+  0: string;
+  /** @deprecated Use newCall instead. */
+  oldCall(): void;
+}
+declare const record: Record<string, string>;
+declare const nullableRecord: Record<string, string> | undefined;
+declare const intersected: { tag: number } & Record<string, string>;
+declare const unionRecord: Record<string, string> | Record<string, number>;
+declare const fnRecord: Record<string, () => void>;
+declare const list: string[];
+declare const prefixed: { [k: ` + "`pre_${string}`" + `]: string };
+declare const legacy: Legacy;
+
+record.old;
+record['old'];
+nullableRecord?.old;
+nullableRecord?.['old'];
+intersected.old;
+intersected['old'];
+unionRecord.old;
+unionRecord['old'];
+fnRecord.oldCall();
+const { old } = record;
+void old;
+list[0];
+list['0'];
+prefixed.pre_old;
+prefixed['pre_old'];
+legacy.old;
+`
+		diagnostics := runNoDeprecatedDiagnosticsForFiles(t, map[string]string{
+			"main.ts": code,
+		}, "main.ts", nil)
+		if len(diagnostics) != 1 {
+			t.Fatalf("expected 1 diagnostic (only legacy.old), got %d: %#v", len(diagnostics), diagnostics)
+		}
+		legacyOffset := strings.Index(code, "legacy.old;")
+		wantStart := legacyOffset + len("legacy.")
+		wantEnd := wantStart + len("old")
+		if diagnostics[0].Range.Pos() != wantStart || diagnostics[0].Range.End() != wantEnd {
+			t.Fatalf("diagnostic range = [%d, %d), want [%d, %d) on legacy.old",
+				diagnostics[0].Range.Pos(), diagnostics[0].Range.End(), wantStart, wantEnd)
+		}
+	})
+
+	t.Run("deprecated-index-signature-matches-upstream-and-ignores-rest", func(t *testing.T) {
+		t.Parallel()
+		const code = `
+interface UnrelatedLegacy {
+  /** @deprecated Use unrelatedFresh instead. */
+  foo: string;
+}
+interface Dict {
+  fresh: string;
+  /** @deprecated Use other instead. */
+  [key: string]: string;
+}
+interface DictNoReason {
+  /** @deprecated */
+  [key: string]: string;
+}
+declare const dict: Dict;
+declare const dictNoReason: DictNoReason;
+declare const union: Dict | Record<string, string>;
+declare const intersection: Dict & Record<string, string>;
+declare const cleanDict: { [key: string]: string };
+
+cleanDict.foo;
+cleanDict['foo'];
+dict.fresh;
+dict['fresh'];
+
+dict.foo;
+dict['foo'];
+const { foo, ...rest } = dict;
+void foo;
+void rest;
+union.foo;
+intersection.foo;
+dictNoReason.foo;
+export type Keep = UnrelatedLegacy;
+`
+		diagnostics := runNoDeprecatedDiagnosticsForFiles(t, map[string]string{
+			"main.ts": code,
+		}, "main.ts", nil)
+
+		type diagExpect struct {
+			snippet string
+			desc    string
+		}
+		want := []diagExpect{
+			{snippet: "dict.foo;", desc: "`foo` is deprecated. Use other instead."},
+			{snippet: "dictNoReason.foo;", desc: "`foo` is deprecated."},
+		}
+		if len(diagnostics) != len(want) {
+			t.Fatalf("expected %d diagnostics (dict.foo and dictNoReason.foo only), got %d: %#v", len(want), len(diagnostics), diagnostics)
+		}
+		byLine := make(map[string]string, len(diagnostics))
+		for _, d := range diagnostics {
+			pos := d.Range.Pos()
+			lineStart := strings.LastIndex(code[:pos], "\n") + 1
+			lineEndRel := strings.Index(code[pos:], "\n")
+			lineEnd := len(code)
+			if lineEndRel >= 0 {
+				lineEnd = pos + lineEndRel
+			}
+			line := strings.TrimSpace(code[lineStart:lineEnd])
+			byLine[line] = d.Message.Description
+		}
+		for _, w := range want {
+			got, ok := byLine[w.snippet]
+			if !ok {
+				t.Errorf("missing expected diagnostic on %q (got lines: %#v)", w.snippet, byLine)
+				continue
+			}
+			if got != w.desc {
+				t.Errorf("diagnostic on %q = %q, want %q", w.snippet, got, w.desc)
+			}
+		}
+	})
+
+	t.Run("optional-bracket-access-on-nullable-imported-type-matches-upstream", func(t *testing.T) {
+		t.Parallel()
+		const depCode = `
+export interface Old {
+  /** @deprecated Use other instead. */
+  foo: string;
+}
+`
+		const mainCode = `
+import { Old } from './dep';
+declare const obj: Old | undefined;
+obj?.foo;
+obj?.['foo'];
+`
+		diagnostics := runNoDeprecatedDiagnosticsForFiles(t, map[string]string{
+			"dep.ts":  depCode,
+			"main.ts": mainCode,
+		}, "main.ts", nil)
+		if len(diagnostics) != 1 {
+			t.Fatalf("expected 1 diagnostic (only obj?.foo), got %d: %#v", len(diagnostics), diagnostics)
+		}
+		fooOffset := strings.Index(mainCode, "obj?.foo;")
+		wantStart := fooOffset + len("obj?.")
+		wantEnd := wantStart + len("foo")
+		if diagnostics[0].Range.Pos() != wantStart || diagnostics[0].Range.End() != wantEnd {
+			t.Fatalf("diagnostic range = [%d, %d), want [%d, %d) on obj?.foo",
+				diagnostics[0].Range.Pos(), diagnostics[0].Range.End(), wantStart, wantEnd)
+		}
+		if diagnostics[0].Message.Description != "`foo` is deprecated. Use other instead." {
+			t.Fatalf("unexpected message: %#v", diagnostics[0].Message)
+		}
+	})
+
+	t.Run("any-and-unknown-receivers-do-not-inherit-unrelated-class-deprecation", func(t *testing.T) {
+		t.Parallel()
+		// cspell:disable
+		const code = `
+class Legacy {
+  /** @d\u0065precated Use fresh instead. */
+  old() {}
+  /** @deprecated Use freshProp instead. */
+  oldProp = 1;
+}
+declare const payload: any;
+declare const unk: unknown;
+payload.old();
+payload.oldProp;
+(unk as any).old();
+new Legacy().old();
+`
+		// cspell:enable
+		diagnostics := runNoDeprecatedDiagnosticsForFiles(t, map[string]string{
+			"main.ts": code,
+		}, "main.ts", nil)
+		if len(diagnostics) != 1 {
+			t.Fatalf("expected 1 diagnostic (only new Legacy().old()), got %d: %#v", len(diagnostics), diagnostics)
+		}
+		legacyOffset := strings.Index(code, "new Legacy().old();")
+		wantStart := legacyOffset + len("new Legacy().")
+		wantEnd := wantStart + len("old")
+		if diagnostics[0].Range.Pos() != wantStart || diagnostics[0].Range.End() != wantEnd {
+			t.Fatalf("diagnostic range = [%d, %d), want [%d, %d) on new Legacy().old()",
+				diagnostics[0].Range.Pos(), diagnostics[0].Range.End(), wantStart, wantEnd)
+		}
+		if diagnostics[0].Message.Description != "`old` is deprecated. Use fresh instead." {
+			t.Fatalf("unexpected message: %#v", diagnostics[0].Message)
+		}
+	})
+
+	t.Run("renamed-and-rest-destructuring-on-record-and-deprecated-props", func(t *testing.T) {
+		t.Parallel()
+		const code = `
+interface UnrelatedLegacy {
+  /** @deprecated Use unrelatedFresh instead. */
+  old: string;
+  /** @deprecated Use unrelatedRest instead. */
+  rest: string;
+}
+declare const record: Record<string, string>;
+declare const legacy: UnrelatedLegacy;
+
+{
+  const { old } = record;
+  const { old: local, ...rest } = record;
+  void old;
+  void local;
+  void rest;
+}
+{
+  const { old: localLegacy, ...rest } = legacy;
+  void localLegacy;
+  void rest;
+}
+`
+		diagnostics := runNoDeprecatedDiagnosticsForFiles(t, map[string]string{
+			"main.ts": code,
+		}, "main.ts", nil)
+		if len(diagnostics) != 1 {
+			t.Fatalf("expected 1 diagnostic (only old in legacy destructuring), got %d: %#v", len(diagnostics), diagnostics)
+		}
+		legacyOffset := strings.Index(code, "const { old: localLegacy, ...rest } = legacy;")
+		wantStart := legacyOffset + len("const { ")
+		wantEnd := wantStart + len("old")
+		if diagnostics[0].Range.Pos() != wantStart || diagnostics[0].Range.End() != wantEnd {
+			t.Fatalf("diagnostic range = [%d, %d), want [%d, %d) on old in legacy destructuring",
+				diagnostics[0].Range.Pos(), diagnostics[0].Range.End(), wantStart, wantEnd)
+		}
+		if diagnostics[0].Message.Description != "`old` is deprecated. Use unrelatedFresh instead." {
+			t.Fatalf("unexpected message: %#v", diagnostics[0].Message)
+		}
+	})
+
+	t.Run("rest-binding-usages-shadowing-outer-deprecated-variable", func(t *testing.T) {
+		t.Parallel()
+		const code = `
+/** @deprecated Use freshRestVar instead. */
+const rest = 'outer';
+declare const record: Record<string, string>;
+{
+  const { old, ...rest } = record;
+  void old;
+  void rest;
+}
+{
+  const [first, ...rest] = ['a', 'b'];
+  void first;
+  void rest;
+}
+void rest;
+`
+		diagnostics := runNoDeprecatedDiagnosticsForFiles(t, map[string]string{
+			"main.ts": code,
+		}, "main.ts", nil)
+		if len(diagnostics) != 1 {
+			t.Fatalf("expected 1 diagnostic (only outer void rest;), got %d: %#v", len(diagnostics), diagnostics)
+		}
+		outerOffset := strings.LastIndex(code, "void rest;")
+		wantStart := outerOffset + len("void ")
+		wantEnd := wantStart + len("rest")
+		if diagnostics[0].Range.Pos() != wantStart || diagnostics[0].Range.End() != wantEnd {
+			t.Fatalf("diagnostic range = [%d, %d), want [%d, %d) on outer void rest;",
+				diagnostics[0].Range.Pos(), diagnostics[0].Range.End(), wantStart, wantEnd)
+		}
+		if diagnostics[0].Message.Description != "`rest` is deprecated. Use freshRestVar instead." {
+			t.Fatalf("unexpected message: %#v", diagnostics[0].Message)
+		}
+	})
+
+	t.Run("nullable-reasonless-deprecated-index-signature-in-script-file", func(t *testing.T) {
+		t.Parallel()
+		const code = `
+interface UnrelatedLegacy5 {
+  /** @deprecated Use unrelatedFresh5 instead. */
+  foo5: string;
+}
+interface DictNoReason5 {
+  /** @deprecated */
+  [key: string]: string;
+}
+declare const nullableDictNoReason5: DictNoReason5 | undefined;
+nullableDictNoReason5?.foo5;
+`
+		diagnostics := runNoDeprecatedDiagnosticsForFiles(t, map[string]string{
+			"script.ts": code,
+		}, "script.ts", nil)
+		if len(diagnostics) != 1 {
+			t.Fatalf("expected 1 diagnostic on nullableDictNoReason5?.foo5, got %d: %#v", len(diagnostics), diagnostics)
+		}
+		if diagnostics[0].Message.Id != "deprecated" || diagnostics[0].Message.Description != "`foo5` is deprecated." {
+			t.Fatalf("unexpected message (must not leak UnrelatedLegacy5 reason): %#v", diagnostics[0].Message)
 		}
 	})
 }

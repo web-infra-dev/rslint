@@ -777,3 +777,115 @@ func BenchmarkCompareNodesOperandLadder12(b *testing.B) {
 		}
 	}
 }
+
+func TestPreferOptionalChainDeferredBooleanCheckInvariants(t *testing.T) {
+	rule_tester.RunRuleTester(
+		fixtures.GetRootDir(),
+		"tsconfig.json",
+		t,
+		&PreferOptionalChainRule,
+		[]rule_tester.ValidTestCase{
+			// Failing middle boolean-check operand in a 3-chain splits into two length-1 runs (0 reports).
+			{Code: `declare const a: { b?: false | { c?: number } } | undefined; a && a.b && a.b.c;`},
+			{Code: `declare const a: { b?: '' | { c?: number } } | undefined; a && a.b && a.b.c;`},
+			{Code: `declare const a: { b?: 0 | { c?: number } } | undefined; a && a.b && a.b.c;`},
+			{Code: `declare const a: { b?: 0n | { c?: number } } | undefined; a && a.b && a.b.c;`},
+			// DeMorgan || 3-chain with failing middle operand.
+			{Code: `declare const a: { b?: false | { c?: number } } | undefined; !a || !a.b || !a.b.c;`},
+			// Middle operand is NOT the last operand of the logical expression (`a && a.b && c`).
+			{Code: `declare const a: { b?: false | number } | undefined; declare const c: boolean; a && a.b && c;`},
+			// Non-last operand before an invalid trailing expression (`a && a.b && (x + y)`).
+			{Code: `declare const a: { b?: false | number } | undefined; declare const x: number, y: number; a && a.b && (x + y);`},
+			// Trailing OperandLast comparison preceded by a failing boolean-check guard.
+			{Code: `declare const a: false | { b: number }; a && a.b === 1;`},
+			// checkString: false with failing middle string operand in a 3-chain.
+			{
+				Code:    `declare const a: { b?: string | { c?: number } } | undefined; a && a.b && a.b.c;`,
+				Options: map[string]any{"checkString": false},
+			},
+			// checkNumber: false with failing middle number operand in a 3-chain.
+			{
+				Code:    `declare const a: { b?: number | { c?: number } } | undefined; a && a.b && a.b.c;`,
+				Options: map[string]any{"checkNumber": false},
+			},
+			// Intersection containing a falsy literal inside a union must fail isValidBooleanCheckType.
+			{Code: `declare const a: (false & { tag: string }) | { b: number } | undefined; a && a.b;`},
+		},
+		[]rule_tester.InvalidTestCase{
+			// 4-chain with failing 2nd operand splits into [a] and [a.b.c, a.b.c.d], reporting ONLY `a.b.c?.d`.
+			{
+				Code:   `declare const a: { b?: false | { c?: { d?: number } } } | undefined; a && a.b && a.b.c && a.b.c.d;`,
+				Output: []string{`declare const a: { b?: false | { c?: { d?: number } } } | undefined; a && a.b && a.b.c?.d;`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "preferOptionalChain"}},
+			},
+			// 5-chain with failing middle unrelated operand splits cleanly into TWO reported chains.
+			{
+				Code:   `declare const a: { b?: number } | undefined; declare const mid: false | number; declare const c: { d?: number } | undefined; a && a.b && mid && c && c.d;`,
+				Output: []string{`declare const a: { b?: number } | undefined; declare const mid: false | number; declare const c: { d?: number } | undefined; a?.b && mid && c?.d;`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "preferOptionalChain"},
+					{MessageId: "preferOptionalChain"},
+				},
+			},
+			// 2-chain where last operand has a falsy literal in its type is STILL reported (last operand is target, not guard).
+			{
+				Code:   `declare const a: { b?: false | number } | undefined; a && a.b;`,
+				Output: []string{`declare const a: { b?: false | number } | undefined; a?.b;`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "preferOptionalChain"}},
+			},
+			// Union of object intersections passes zero-alloc constituent check.
+			{
+				Code:   `declare const a: ({ b?: number } & { k: string }) | undefined; a && a.b;`,
+				Output: []string{`declare const a: ({ b?: number } & { k: string }) | undefined; a?.b;`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "preferOptionalChain"}},
+			},
+			// Trailing OperandLast comparison with valid guard still reports (suggestion).
+			{
+				Code: `declare const a: { b: number } | undefined; a && a.b === 1;`,
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "preferOptionalChain",
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+						MessageId: "optionalChainSuggest",
+						Output:    `declare const a: { b: number } | undefined; a?.b === 1;`,
+					}},
+				}},
+			},
+		},
+	)
+}
+
+func TestIsValidBooleanCheckTypeZeroAllocs(t *testing.T) {
+	const code = `declare const u: ({ a: string } & { b: number }) | null | undefined; void u;`
+	rawProg, sf, err := rule_tester.NewProgramHelper(fixtures.GetRootDir()).CreateTestProgram(code, "allocs.ts", "tsconfig.json")
+	if err != nil {
+		t.Fatalf("CreateTestProgram: %v", err)
+	}
+	tc, done := rawProg.GetTypeChecker(context.Background())
+	defer done()
+
+	var ident *ast.Node
+	var find func(*ast.Node) bool
+	find = func(n *ast.Node) bool {
+		if n.Kind == ast.KindVoidExpression {
+			ident = n.Expression()
+			return true
+		}
+		return n.ForEachChild(find)
+	}
+	sf.AsNode().ForEachChild(find)
+	if ident == nil {
+		t.Fatal("failed to locate identifier u")
+	}
+
+	allowed := buildAllowedBooleanCheckFlags(parseOptions(nil))
+	if !isValidBooleanCheckType(tc, ident, allowed) {
+		t.Fatal("expected union-of-intersections to be a valid boolean check type")
+	}
+	if allocs := testing.AllocsPerRun(100, func() {
+		if !isValidBooleanCheckType(tc, ident, allowed) {
+			t.Fatal("expected true")
+		}
+	}); allocs != 0 {
+		t.Fatalf("isValidBooleanCheckType allocated %v allocs/op, want 0", allocs)
+	}
+}

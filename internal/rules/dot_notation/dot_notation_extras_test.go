@@ -7,6 +7,7 @@ package dot_notation
 
 import (
 	"reflect"
+	"regexp"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -333,6 +334,34 @@ const fourth = object. /* keep */ while;`,
 			if diagnostic.Suggestions != nil {
 				t.Errorf("autofix-only diagnostic %d materialized suggestions", index)
 			}
+		}
+	}
+}
+
+func TestIsValidIdentifierMatchesASCIIPattern(t *testing.T) {
+	t.Parallel()
+	re := regexp.MustCompile(`^[A-Za-z_$][A-Za-z0-9_$]*$`)
+	cases := []string{
+		"",
+		"a",
+		"Z",
+		"_",
+		"$",
+		"$foo_123",
+		"0",
+		"1abc",
+		"foo-bar",
+		"foo bar",
+		"foo\nbar",
+		"foo\x00bar",
+		"ñ",
+		"中文",
+		"café",
+		"a.b",
+	}
+	for _, input := range cases {
+		if got, want := isValidIdentifier(input), re.MatchString(input); got != want {
+			t.Errorf("isValidIdentifier(%q) = %v, want %v", input, got, want)
 		}
 	}
 }

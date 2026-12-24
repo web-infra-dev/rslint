@@ -105,3 +105,107 @@ func TestNoConfusingVoidExpressionDifferential(t *testing.T) {
 		{Code: "const f = () => (console.log());", Options: map[string]any{"ignoreVoidOperator": true}, Output: []string{"const f = () => (void console.log());"}, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "invalidVoidExprArrowWrapVoid", Message: "Void expressions returned from an arrow function shorthand must be marked explicitly with the `void` operator.", Line: 1, Column: 18, EndLine: 1, EndColumn: 31}}},
 		{Code: "function f() { return (console.log()); }", Options: map[string]any{"ignoreVoidOperator": true}, Output: []string{"function f() { return (void console.log()); }"}, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "invalidVoidExprReturnWrapVoid", Message: "Void expressions returned from a function must be marked explicitly with the `void` operator.", Line: 1, Column: 24, EndLine: 1, EndColumn: 37}}}})
 }
+
+func TestNoConfusingVoidExpressionOptionsAndFastPathParity(t *testing.T) {
+	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &NoConfusingVoidExpressionRule, []rule_tester.ValidTestCase{
+		// Statement-level and valid logical/conditional/comma positions skip checker queries.
+		{Code: "console.log('a');"},
+		{Code: "declare const ok: boolean; ok && console.log('a');"},
+		{Code: "declare const ok: boolean; ok || console.log('a');"},
+		{Code: "declare const x: unknown; x ?? console.log('a');"},
+		{Code: "declare const ok: boolean; ok ? console.log('a') : console.log('b');"},
+		{Code: "const v = (console.log('a'), 1);"},
+		{Code: "const v = (1, console.log('a'), 2);"},
+		// ignoreArrowShorthand
+		{
+			Code:    "const f = () => (console.log('a'));",
+			Options: map[string]any{"ignoreArrowShorthand": true},
+		},
+		// ignoreVoidOperator
+		{
+			Code:    "const v = void console.log('a');",
+			Options: map[string]any{"ignoreVoidOperator": true},
+		},
+		{
+			Code:    "const f = () => void console.log('a');",
+			Options: map[string]any{"ignoreVoidOperator": true},
+		},
+		// ignoreVoidReturningFunctions with explicit `: void`, union `void | number`, and contextual `() => void`
+		{
+			Code:    "const f = (): void => console.log('a');",
+			Options: map[string]any{"ignoreVoidReturningFunctions": true},
+		},
+		{
+			Code:    "function f(): void { return console.log('a'); }",
+			Options: map[string]any{"ignoreVoidReturningFunctions": true},
+		},
+		{
+			Code:    "function f(): void | number { return console.log('a'); }",
+			Options: map[string]any{"ignoreVoidReturningFunctions": true},
+		},
+		{
+			Code:    "const f: () => void = () => console.log('a');",
+			Options: map[string]any{"ignoreVoidReturningFunctions": true},
+		},
+		// Combined options: valid arrow shorthand + explicit void return
+		{
+			Code:    "function f(): void { const g = () => console.log('a'); return console.log('b'); }",
+			Options: map[string]any{"ignoreArrowShorthand": true, "ignoreVoidReturningFunctions": true},
+		},
+	}, []rule_tester.InvalidTestCase{
+		// ignoreArrowShorthand must NOT suppress return statements, assignments, or default parameters.
+		{
+			Code:    "function f() { return console.log('a'); }",
+			Output:  []string{"function f() { console.log('a'); }"},
+			Options: map[string]any{"ignoreArrowShorthand": true},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "invalidVoidExprReturnLast"}},
+		},
+		{
+			Code:    "const f = (x = console.log('a')) => x;",
+			Options: map[string]any{"ignoreArrowShorthand": true},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "invalidVoidExpr"}},
+		},
+		// ignoreVoidReturningFunctions must NOT leak from an outer `: void` function to an inner function.
+		{
+			Code:    "function outer(): void { const inner = () => console.log('a'); }",
+			Output:  []string{"function outer(): void { const inner = () => { console.log('a'); }; }"},
+			Options: map[string]any{"ignoreVoidReturningFunctions": true},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "invalidVoidExprArrow"}},
+		},
+		{
+			Code:    "function outer(): void { function inner() { return console.log('a'); } }",
+			Output:  []string{"function outer(): void { function inner() { console.log('a'); } }"},
+			Options: map[string]any{"ignoreVoidReturningFunctions": true},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "invalidVoidExprReturnLast"}},
+		},
+		// Explicit `: undefined` and `: Promise<void>` are NOT intrinsic `void`.
+		{
+			Code:    "function f(): undefined { return console.log('a'); }",
+			Output:  []string{"function f(): undefined { console.log('a'); }"},
+			Options: map[string]any{"ignoreVoidReturningFunctions": true},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "invalidVoidExprReturnLast"}},
+		},
+		{
+			Code:    "async function f(): Promise<void> { return console.log('a'); }",
+			Output:  []string{"async function f(): Promise<void> { console.log('a'); }"},
+			Options: map[string]any{"ignoreVoidReturningFunctions": true},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "invalidVoidExprReturnLast"}},
+		},
+		// Combined ignoreVoidOperator + ignoreVoidReturningFunctions still reports non-void-returning functions with void wrap fix.
+		{
+			Code:    "function f(): undefined { return console.log('a'); }",
+			Output:  []string{"function f(): undefined { return void console.log('a'); }"},
+			Options: map[string]any{"ignoreVoidOperator": true, "ignoreVoidReturningFunctions": true},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "invalidVoidExprReturnWrapVoid"}},
+		},
+		// Non-void sibling branch in arrow/return must suppress value-discarding autofix (canFix(body/expr) is false).
+		{
+			Code:   "declare const ok: boolean; const f = () => (ok ? console.log('a') : 1);",
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "invalidVoidExprArrow"}},
+		},
+		{
+			Code:   "declare const ok: boolean; function f() { return ok ? console.log('a') : 1; }",
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "invalidVoidExprReturnLast"}},
+		},
+	})
+}

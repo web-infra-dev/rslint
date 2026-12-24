@@ -12,16 +12,18 @@ import (
 )
 
 type ChainAnalyzer struct {
-	ctx        rule.RuleContext
-	opts       PreferOptionalChainOptions
-	subChain   []Operand
-	chainParts []chainPart
+	ctx                      rule.RuleContext
+	opts                     PreferOptionalChainOptions
+	allowedBooleanCheckFlags checker.TypeFlags
+	subChain                 []Operand
+	chainParts               []chainPart
 }
 
 func NewChainAnalyzer(ctx rule.RuleContext, opts PreferOptionalChainOptions) *ChainAnalyzer {
 	return &ChainAnalyzer{
-		ctx:  ctx,
-		opts: opts,
+		ctx:                      ctx,
+		opts:                     opts,
+		allowedBooleanCheckFlags: buildAllowedBooleanCheckFlags(opts),
 	}
 }
 
@@ -98,18 +100,67 @@ func (ca *ChainAnalyzer) AnalyzeChain(
 	runStart := 0
 	for i := 0; i <= len(operands); i++ {
 		if i == len(operands) {
-			ca.analyzeRun(operands[runStart:i], nil, operator, parentNode)
+			ca.analyzeSyntacticRun(operands[runStart:i], nil, operator, parentNode)
 			break
 		}
 		switch operands[i].Validity {
 		case OperandInvalid:
-			ca.analyzeRun(operands[runStart:i], nil, operator, parentNode)
+			ca.analyzeSyntacticRun(operands[runStart:i], nil, operator, parentNode)
 			runStart = i + 1
 		case OperandLast:
-			ca.analyzeRun(operands[runStart:i], &operands[i], operator, parentNode)
+			ca.analyzeSyntacticRun(operands[runStart:i], &operands[i], operator, parentNode)
 			runStart = i + 1
 		}
 	}
+}
+
+// hasSubsetPairInRun reports whether a syntactic run contains at least one
+// adjacent subset pair (or a final guard matching lastChainOperand). Because
+// analyzeRun resets on non-equal/non-subset transitions and preserves equality
+// transitivity across equal guards, a run without any adjacent subset pair can
+// never fold into an optional chain.
+func hasSubsetPairInRun(chain []Operand, lastChainOperand *Operand) bool {
+	for i := range len(chain) - 1 {
+		if compareNodes(chain[i].ComparedNode, chain[i+1].ComparedNode) == NodeComparisonSubset {
+			return true
+		}
+	}
+	if lastChainOperand != nil && len(chain) > 0 &&
+		lastChainOperand.ComparedNode != nil && lastChainOperand.ComparisonValue != nil {
+		if _, _, _, ok := resolveOperandSubset(chain[len(chain)-1], *lastChainOperand); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// analyzeSyntacticRun defers TypeChecker boolean-check queries until a
+// syntactic run is known to contain at least one subset pair. Once a subset
+// pair is present, every non-last boolean-check operand in the run is validated
+// so any failing intermediate operand splits the run at the exact same boundary
+// as eager operand classification.
+func (ca *ChainAnalyzer) analyzeSyntacticRun(
+	chain []Operand,
+	lastChainOperand *Operand,
+	operator ast.Kind,
+	parentNode *ast.Node,
+) {
+	if len(chain)+boolToInt(lastChainOperand != nil) <= 1 {
+		return
+	}
+	if !hasSubsetPairInRun(chain, lastChainOperand) {
+		return
+	}
+
+	subStart := 0
+	for i := range chain {
+		if chain[i].NeedsBooleanTypeCheck &&
+			!isValidBooleanCheckType(ca.ctx.TypeChecker, chain[i].ComparedNode, ca.allowedBooleanCheckFlags) {
+			ca.analyzeRun(chain[subStart:i], nil, operator, parentNode)
+			subStart = i + 1
+		}
+	}
+	ca.analyzeRun(chain[subStart:], lastChainOperand, operator, parentNode)
 }
 
 // analyzeRun walks a run of guards, growing the longest chain of subset
@@ -318,6 +369,36 @@ func resolveOperandSubset(prev, last Operand) (comparedNode, comparisonValue *as
 	return nil, nil, false, false
 }
 
+func unionSomeHasFlags(t *checker.Type, flags checker.TypeFlags) bool {
+	if t == nil {
+		return false
+	}
+	if utils.IsUnionType(t) {
+		for _, part := range t.AsUnionType().Types() {
+			if checker.Type_flags(part)&flags != 0 {
+				return true
+			}
+		}
+		return false
+	}
+	return checker.Type_flags(t)&flags != 0
+}
+
+func unionEveryHasFlags(t *checker.Type, flags checker.TypeFlags) bool {
+	if t == nil {
+		return false
+	}
+	if utils.IsUnionType(t) {
+		for _, part := range t.AsUnionType().Types() {
+			if checker.Type_flags(part)&flags == 0 {
+				return false
+			}
+		}
+		return true
+	}
+	return checker.Type_flags(t)&flags != 0
+}
+
 // isValidLastChainComparison reports whether folding the chain leaves the
 // trailing comparison's result unchanged. An optional chain yields `undefined`
 // where the original expression short-circuited, so the compared value decides:
@@ -335,24 +416,6 @@ func (ca *ChainAnalyzer) isValidLastChainComparison(
 	if t == nil {
 		return false
 	}
-	parts := utils.UnionTypeParts(t)
-
-	someHasFlags := func(flags checker.TypeFlags) bool {
-		for _, part := range parts {
-			if checker.Type_flags(part)&flags != 0 {
-				return true
-			}
-		}
-		return false
-	}
-	everyHasFlags := func(flags checker.TypeFlags) bool {
-		for _, part := range parts {
-			if checker.Type_flags(part)&flags == 0 {
-				return false
-			}
-		}
-		return true
-	}
 
 	const anyOrUnknown = checker.TypeFlagsAny | checker.TypeFlagsUnknown
 	loose := comparison == LastComparisonEqual || comparison == LastComparisonNotEqual
@@ -362,14 +425,14 @@ func (ca *ChainAnalyzer) isValidLastChainComparison(
 	// nullish value; the opposite one must always match it.
 	if negated == (operator == ast.KindBarBarToken) {
 		if loose {
-			return !someHasFlags(anyOrUnknown | checker.TypeFlagsNull | checker.TypeFlagsUndefined)
+			return !unionSomeHasFlags(t, anyOrUnknown|checker.TypeFlagsNull|checker.TypeFlagsUndefined)
 		}
-		return !someHasFlags(anyOrUnknown | checker.TypeFlagsUndefined)
+		return !unionSomeHasFlags(t, anyOrUnknown|checker.TypeFlagsUndefined)
 	}
 	if loose {
-		return everyHasFlags(checker.TypeFlagsNull | checker.TypeFlagsUndefined)
+		return unionEveryHasFlags(t, checker.TypeFlagsNull|checker.TypeFlagsUndefined)
 	}
-	return everyHasFlags(checker.TypeFlagsUndefined)
+	return unionEveryHasFlags(t, checker.TypeFlagsUndefined)
 }
 
 // reportChain reports one folded chain: the guards in subChain plus, when
@@ -537,7 +600,7 @@ func (ca *ChainAnalyzer) shouldSkipForRequireNullish(operands []Operand) bool {
 		if t == nil {
 			continue
 		}
-		if utils.IsTypeFlagSetWithUnion(t, checker.TypeFlagsNull|checker.TypeFlagsUndefined) {
+		if unionSomeHasFlags(t, checker.TypeFlagsNull|checker.TypeFlagsUndefined) {
 			return false // has nullish -> don't skip
 		}
 	}
@@ -554,7 +617,7 @@ func (ca *ChainAnalyzer) nodeTypeHasFlags(node *ast.Node, flags checker.TypeFlag
 	if t == nil {
 		return false
 	}
-	return utils.IsTypeFlagSetWithUnion(t, flags)
+	return unionSomeHasFlags(t, flags)
 }
 
 func (ca *ChainAnalyzer) buildOptionalChainCode(operands []Operand) string {
@@ -861,7 +924,7 @@ func (ca *ChainAnalyzer) CheckNullishAndReport(node *ast.Node) bool {
 		return false
 	}
 
-	if utils.IsTypeFlagSetWithUnion(t, checker.TypeFlagsNull|checker.TypeFlagsUndefined|checker.TypeFlagsVoid) {
+	if unionSomeHasFlags(t, checker.TypeFlagsNull|checker.TypeFlagsUndefined|checker.TypeFlagsVoid) {
 		return false // has nullish -> don't skip
 	}
 
