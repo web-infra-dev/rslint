@@ -352,11 +352,35 @@ func SliceEnclosingDelimiters(text string, start, end int, open byte, closeCh by
 	return text[start:end], true
 }
 
+// commentNodeFactory is shared across comment-range scans. tsgo's scanner only
+// calls NewCommentRange on it, which constructs a CommentRange value without
+// reading or mutating factory state.
+var commentNodeFactory = &ast.NodeFactory{}
+
+func emptyCommentRangeSeq(func(ast.CommentRange) bool) {}
+
+func rangeMayHaveCommentStart(text string, inRange core.TextRange) bool {
+	start := inRange.Pos()
+	end := inRange.End()
+	if start < 0 || start >= len(text) || start >= end {
+		return false
+	}
+	if end > len(text) {
+		end = len(text)
+	}
+	// Check single byte '/', not "//" or "/*": a comment starting at end-1 has
+	// its second delimiter byte at end yet still satisfies commentRange.Pos() < end.
+	return strings.IndexByte(text[start:end], '/') >= 0
+}
+
 func GetCommentsInRange(sourceFile *ast.SourceFile, inRange core.TextRange) iter.Seq[ast.CommentRange] {
-	nodeFactory := ast.NewNodeFactory(ast.NodeFactoryHooks{})
+	text := sourceFile.Text()
+	if !rangeMayHaveCommentStart(text, inRange) {
+		return emptyCommentRangeSeq
+	}
 
 	return func(yield func(ast.CommentRange) bool) {
-		for commentRange := range scanner.GetTrailingCommentRanges(nodeFactory, sourceFile.Text(), inRange.Pos()) {
+		for commentRange := range scanner.GetTrailingCommentRanges(commentNodeFactory, text, inRange.Pos()) {
 			if commentRange.Pos() >= inRange.End() {
 				break
 			}
@@ -365,7 +389,7 @@ func GetCommentsInRange(sourceFile *ast.SourceFile, inRange core.TextRange) iter
 			}
 		}
 
-		for commentRange := range scanner.GetLeadingCommentRanges(nodeFactory, sourceFile.Text(), inRange.Pos()) {
+		for commentRange := range scanner.GetLeadingCommentRanges(commentNodeFactory, text, inRange.Pos()) {
 			if commentRange.Pos() >= inRange.End() {
 				break
 			}
@@ -377,10 +401,24 @@ func GetCommentsInRange(sourceFile *ast.SourceFile, inRange core.TextRange) iter
 }
 
 func HasCommentsInRange(sourceFile *ast.SourceFile, inRange core.TextRange) bool {
-	for range GetCommentsInRange(sourceFile, inRange) {
+	text := sourceFile.Text()
+	if !rangeMayHaveCommentStart(text, inRange) {
+		return false
+	}
+	found := false
+	end := inRange.End()
+	check := func(commentRange ast.CommentRange) bool {
+		if commentRange.Pos() < end {
+			found = true
+		}
+		return false
+	}
+	scanner.GetTrailingCommentRanges(commentNodeFactory, text, inRange.Pos())(check)
+	if found {
 		return true
 	}
-	return false
+	scanner.GetLeadingCommentRanges(commentNodeFactory, text, inRange.Pos())(check)
+	return found
 }
 
 // HasCommentInsideNode reports whether node contains a real line or block
@@ -391,13 +429,12 @@ func HasCommentInsideNode(sourceFile *ast.SourceFile, node *ast.Node) bool {
 		return false
 	}
 	nodeRange := TrimNodeTextRange(sourceFile, node)
-	hasComment := false
-	ForEachComment(node, func(comment *ast.CommentRange) {
-		if comment.Pos() >= nodeRange.Pos() && comment.End() <= nodeRange.End() {
-			hasComment = true
-		}
+	if !rangeMayHaveCommentStart(sourceFile.Text(), nodeRange) {
+		return false
+	}
+	return forEachComment(node, func(comment *ast.CommentRange) bool {
+		return comment.Pos() >= nodeRange.Pos() && comment.End() <= nodeRange.End()
 	}, sourceFile)
-	return hasComment
 }
 
 // CommentsInSpan returns a read-only view of the comments that overlap the

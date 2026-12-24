@@ -13,6 +13,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
 	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval/rulectx"
 )
 
 var messages = map[string]string{
@@ -33,8 +34,18 @@ var PreferStringStartsEndsWithRule = rule.Rule{
 	Name:   "unicorn/prefer-string-starts-ends-with",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		evaluator := staticeval.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
 		one, two := 1, 2
+		var autofixVetoEvaluator *staticeval.StaticStringEvaluator
+		getAutofixVetoEvaluator := func() *staticeval.StaticStringEvaluator {
+			if autofixVetoEvaluator == nil {
+				var refResolver staticeval.StaticReferenceResolver
+				if ctx.Refs != nil {
+					refResolver = ctx.Refs
+				}
+				autofixVetoEvaluator = staticeval.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, refResolver)
+			}
+			return autofixVetoEvaluator
+		}
 		match := func(node *ast.Node, method string, minimum, maximum *int) (unicornutil.DotMethodCall, bool) {
 			return unicornutil.MatchDotMethodCall(utils.ESTreeRuntimeExpression(node), unicornutil.DotMethodCallOptions{
 				Method: method, MinimumArguments: minimum, MaximumArguments: maximum, RejectSpreadElement: true,
@@ -58,21 +69,32 @@ var PreferStringStartsEndsWithRule = rule.Rule{
 				if unicornutil.IsKnownNonStringSyntax(ctx, target) {
 					return
 				}
-				knownString := target.Kind == ast.KindTemplateExpression || target.Kind == ast.KindNoSubstitutionTemplateLiteral
-				if ast.IsCallExpression(target) {
-					callee := utils.ESTreeCallCallee(target.Expression())
-					knownString = callee != nil && ast.IsIdentifier(callee) && callee.Text() == "String" && unicornutil.IsGlobalReference(ctx, callee)
-				}
-				knownNonString := false
-				if !knownString {
-					if value, known := evaluator.EvalValueIfNoSideEffects(target); known {
-						_, knownString = value.(string)
-						knownNonString = !knownString
-					}
-				}
 				method := "startsWith"
 				if id == "prefer-ends-with" {
 					method = "endsWith"
+				}
+				evaluated := false
+				knownString := false
+				knownNonString := false
+				rulectxUnknown := false
+				evalTarget := func() {
+					if evaluated {
+						return
+					}
+					evaluated = true
+					knownString = target.Kind == ast.KindTemplateExpression || target.Kind == ast.KindNoSubstitutionTemplateLiteral
+					if ast.IsCallExpression(target) {
+						callee := utils.ESTreeCallCallee(target.Expression())
+						knownString = callee != nil && ast.IsIdentifier(callee) && callee.Text() == "String" && unicornutil.IsGlobalReference(ctx, callee)
+					}
+					if !knownString {
+						if value, known := rulectx.For(ctx).EvalValueIfNoSideEffects(target); known {
+							_, knownString = value.(string)
+							knownNonString = !knownString
+						} else {
+							rulectxUnknown = true
+						}
+					}
 				}
 				fix := func(kind string) []rule.RuleFix {
 					text := utils.TrimmedNodeText(ctx.SourceFile, utils.OutermostParenthesizedExpression(target))
@@ -106,11 +128,24 @@ var PreferStringStartsEndsWithRule = rule.Rule{
 					return edits
 				}
 				ctx.ReportNodeWithDeferredFixesAndSuggestions(node, message(id), func() []rule.RuleFix {
+					evalTarget()
+					if !knownString && !knownNonString && rulectxUnknown {
+						// When lint globals (e.g. `/* global NaN:off */`) prevent the
+						// shared evaluator from folding a constant non-string, use a
+						// lazy evaluator with GlobalAccess == nil solely to veto unsafe
+						// direct autofixes (never to mark knownString or drop suggestions).
+						if value, ok := getAutofixVetoEvaluator().EvalValueIfNoSideEffects(target); ok {
+							if _, isStr := value.(string); !isStr {
+								knownNonString = true
+							}
+						}
+					}
 					if knownNonString {
 						return nil
 					}
 					return fix("")
 				}, func() []rule.RuleSuggestion {
+					evalTarget()
 					if knownString {
 						return nil
 					}
@@ -157,8 +192,10 @@ var PreferStringStartsEndsWithRule = rule.Rule{
 				var search *ast.Node
 				var removedEvaluation *ast.Node
 				reversed := false
+				var evaluator *staticeval.StaticStringEvaluator
 				if indexOf {
 					search = call.Call.Arguments()[0]
+					evaluator = rulectx.For(ctx)
 				} else {
 					var ok bool
 					call, ok = match(left, "slice", &one, &two)
@@ -167,7 +204,11 @@ var PreferStringStartsEndsWithRule = rule.Rule{
 						call, ok = match(right, "slice", &one, &two)
 						search, reversed = left, true
 					}
-					if !ok || !unicornutil.IsString(ctx, search, evaluator) {
+					if !ok {
+						return
+					}
+					evaluator = rulectx.For(ctx)
+					if !unicornutil.IsString(ctx, search, evaluator) {
 						return
 					}
 					method, removedEvaluation = sliceMethod(call.Call.Arguments(), search, evaluator)

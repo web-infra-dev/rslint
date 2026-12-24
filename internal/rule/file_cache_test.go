@@ -1,6 +1,11 @@
 package rule
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/checker"
+)
 
 type fileCacheTestKey struct{}
 
@@ -64,5 +69,75 @@ func TestRuleContextProcessCurrentDirectoryUsesFileSharedState(t *testing.T) {
 	}
 	if got := (&RuleContext{}).ProcessCurrentDirectory(); got != "" {
 		t.Fatalf("empty ProcessCurrentDirectory() = %q, want empty", got)
+	}
+}
+
+func TestRuleContextFileScopedPreservesFileStateAndDropsReporter(t *testing.T) {
+	sf := &ast.SourceFile{}
+	cache := NewFileCacheWithProcessCurrentDirectory("/repo")
+	globals := NewGlobals(LanguageOptions{SourceType: "script"}, GlobalsInit{}, map[string]GlobalAccess{"String": GlobalAccessOff}, nil, nil)
+	exported := NewExported(map[string]bool{"sharedGlobal": true}, nil)
+	comments := &CommentStore{}
+	refs := &RefStore{}
+	bom := &SourceBOM{}
+	prog := &stubProgramBinding{valid: true, owned: sf}
+	tc := new(checker.Checker)
+	ctx := RuleContext{
+		SourceFile:          sf,
+		Settings:            map[string]any{"k": "v"},
+		LanguageOptions:     LanguageOptions{SourceType: "script"},
+		Globals:             globals,
+		Exported:            exported,
+		Comments:            comments,
+		Refs:                refs,
+		BOM:                 bom,
+		program:             prog,
+		TypeChecker:         tc,
+		DisableManager:      &DisableManager{},
+		TypeServicesEnabled: true,
+	}.WithFileCache(cache).WithReporter("test-rule", SeverityWarning, func(RuleDiagnostic) {})
+
+	scoped := ctx.FileScoped()
+	if scoped.SourceFile != sf {
+		t.Fatal("FileScoped dropped SourceFile")
+	}
+	if scoped.LanguageOptions.EffectiveSourceType() != "script" {
+		t.Fatalf("FileScoped LanguageOptions = %q, want script", scoped.LanguageOptions.EffectiveSourceType())
+	}
+	if scoped.fileCache != cache {
+		t.Fatal("FileScoped dropped FileCache")
+	}
+	if scoped.Globals.Access("String").IsDeclared() {
+		t.Fatal("FileScoped dropped Globals")
+	}
+	if !scoped.Exported.Has("sharedGlobal") {
+		t.Fatal("FileScoped dropped Exported")
+	}
+	if scoped.Comments != comments {
+		t.Fatal("FileScoped dropped Comments")
+	}
+	if scoped.Refs != refs {
+		t.Fatal("FileScoped dropped Refs")
+	}
+	if scoped.BOM != bom {
+		t.Fatal("FileScoped dropped BOM")
+	}
+	if scoped.program != prog {
+		t.Fatal("FileScoped dropped program")
+	}
+	if scoped.TypeChecker != tc {
+		t.Fatal("FileScoped dropped TypeChecker")
+	}
+	if !scoped.TypeServicesEnabled {
+		t.Fatal("FileScoped dropped TypeServicesEnabled")
+	}
+	if scoped.Settings != nil {
+		t.Fatal("FileScoped retained Settings")
+	}
+	if scoped.DisableManager != nil {
+		t.Fatal("FileScoped retained DisableManager")
+	}
+	if scoped.reporter.consumer.Report != nil || scoped.reporter.ruleName != "" {
+		t.Fatal("FileScoped retained reporter state")
 	}
 }

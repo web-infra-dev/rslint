@@ -5,7 +5,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/unicornutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
-	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval/rulectx"
 )
 
 const messageID = "no-global-object-property-assignment"
@@ -26,13 +26,6 @@ var NoGlobalObjectPropertyAssignmentRule = rule.Rule{
 	Name:   "unicorn/no-global-object-property-assignment",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		propertyNames := staticeval.NewStaticStringEvaluatorWithReferenceResolver(
-			ctx.TypeChecker,
-			ctx.SourceFile,
-			ctx.Refs,
-		)
-		propertyNames.GlobalAccess = ctx.Globals.Access
-
 		check := func(node *ast.Node) {
 			object := utils.SkipAssertionsAndParens(utils.AccessExpressionObject(node))
 			if !ast.IsIdentifier(object) {
@@ -50,7 +43,7 @@ var NoGlobalObjectPropertyAssignmentRule = rule.Rule{
 			}
 			knownStringKey := node.Kind == ast.KindElementAccessExpression &&
 				ast.IsStringLiteralLike(node.AsElementAccessExpression().ArgumentExpression)
-			if !knownStringKey && !propertyNames.HasStaticAccessExpressionKey(node) {
+			if !knownStringKey && !rulectx.For(ctx).HasStaticAccessExpressionKey(node) {
 				return
 			}
 

@@ -29,6 +29,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	internalUtils "github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval/rulectx"
 	testFramework "github.com/web-infra-dev/rslint/internal/utils/test_framework"
 )
 
@@ -217,6 +218,7 @@ type emittedTypeFingerprint struct {
 // AsyncAssertionResolver caches per-file lookup state for resolving whether an
 // async assertion is awaited/returned and whether an autofix is safe.
 type AsyncAssertionResolver struct {
+	ctx                                   rule.RuleContext
 	sourceFile                            *ast.SourceFile
 	typeChecker                           *checker.Checker
 	compilerOptions                       *core.CompilerOptions
@@ -301,6 +303,7 @@ func NewAsyncAssertionResolver(ctx rule.RuleContext) *AsyncAssertionResolver {
 		compilerOptions = prog.Options()
 	}
 	return &AsyncAssertionResolver{
+		ctx:             ctx.FileScoped(),
 		sourceFile:      ctx.SourceFile,
 		typeChecker:     ctx.TypeChecker,
 		compilerOptions: compilerOptions,
@@ -321,15 +324,7 @@ func (r *AsyncAssertionResolver) staticStringEvaluator() *staticeval.StaticStrin
 		return nil
 	}
 	if r.staticStrings == nil {
-		var refResolver staticeval.StaticReferenceResolver
-		if r.refs != nil {
-			refResolver = r.refs
-		}
-		r.staticStrings = staticeval.NewStaticStringEvaluatorWithCallEscapes(
-			r.typeChecker,
-			r.sourceFile,
-			refResolver,
-		)
+		r.staticStrings = rulectx.ForWithCallEscapes(r.ctx)
 	}
 	return r.staticStrings
 }

@@ -14,6 +14,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/scope"
 	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval/rulectx"
 )
 
 //go:embed explicit_length_check.schema.json
@@ -34,8 +35,7 @@ var ExplicitLengthCheckRule = rule.Rule{
 		var unsafeObjects map[*ast.Node]bool
 		evalInitial := func() *staticeval.StaticStringEvaluator {
 			if initialEvaluator == nil {
-				initialEvaluator = staticeval.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
-				initialEvaluator.GlobalAccess = ctx.Globals.Access
+				initialEvaluator = rulectx.For(ctx)
 			}
 			return initialEvaluator
 		}
@@ -74,8 +74,7 @@ var ExplicitLengthCheckRule = rule.Rule{
 					return
 				}
 				if evaluator == nil {
-					evaluator = staticeval.NewStaticStringEvaluatorWithCallEscapes(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
-					evaluator.GlobalAccess = ctx.Globals.Access
+					evaluator = rulectx.ForWithCallEscapes(ctx)
 					unsafeObjects = make(map[*ast.Node]bool)
 				}
 				if shouldSkipLengthCheck(ctx, evaluator, evalInitial, unsafeObjects, length) {

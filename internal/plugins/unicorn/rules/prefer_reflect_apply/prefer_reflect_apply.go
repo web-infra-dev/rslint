@@ -5,6 +5,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval/rulectx"
 )
 
 var message = rule.RuleMessage{
@@ -20,7 +21,12 @@ var PreferReflectApplyRule = rule.Rule{
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		// Upstream deliberately does not resolve variables in computed keys.
-		evaluator := staticeval.NewStaticStringEvaluatorWithoutScope()
+		accessName := func(node *ast.Node) (string, bool) {
+			if node.Kind == ast.KindElementAccessExpression {
+				return rulectx.WithoutScope(ctx).EvalAccessExpressionName(node)
+			}
+			return utils.AccessExpressionStaticName(node)
+		}
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
 				if ast.IsOptionalChainRoot(node) {
@@ -41,7 +47,7 @@ var PreferReflectApplyRule = rule.Rule{
 					return
 				}
 
-				name, _ := evaluator.EvalAccessExpressionName(callee)
+				name, _ := accessName(callee)
 				args := node.Arguments()
 				var target, receiver, argumentsList *ast.Node
 				discardedMembers := [3]*ast.Node{callee}
@@ -50,11 +56,11 @@ var PreferReflectApplyRule = rule.Rule{
 					target, receiver, argumentsList = object, args[0], args[1]
 				case name == "call" && len(args) == 3:
 					apply := utils.ESTreeCallCallee(callee.Expression())
-					if !isMemberNamed(evaluator, apply, "apply") {
+					if !isMemberNamed(accessName, apply, "apply") {
 						return
 					}
 					prototype := utils.ESTreeCallCallee(apply.Expression())
-					if !isMemberNamed(evaluator, prototype, "prototype") {
+					if !isMemberNamed(accessName, prototype, "prototype") {
 						return
 					}
 					constructor := utils.ESTreeRuntimeExpression(prototype.Expression())
@@ -85,6 +91,7 @@ var PreferReflectApplyRule = rule.Rule{
 					// are retained by the replacement.
 					for _, member := range discardedMembers {
 						if member != nil && member.Kind == ast.KindElementAccessExpression {
+							evaluator := rulectx.WithoutScope(ctx)
 							key := member.AsElementAccessExpression().ArgumentExpression
 							if hasImplicitKeyEffects(evaluator, key) {
 								return nil
@@ -142,10 +149,10 @@ func isMember(node *ast.Node) bool {
 	return node != nil && (node.Kind == ast.KindPropertyAccessExpression || node.Kind == ast.KindElementAccessExpression)
 }
 
-func isMemberNamed(evaluator *staticeval.StaticStringEvaluator, node *ast.Node, name string) bool {
+func isMemberNamed(accessName func(*ast.Node) (string, bool), node *ast.Node, name string) bool {
 	if !isMember(node) {
 		return false
 	}
-	actual, ok := evaluator.EvalAccessExpressionName(node)
+	actual, ok := accessName(node)
 	return ok && actual == name
 }

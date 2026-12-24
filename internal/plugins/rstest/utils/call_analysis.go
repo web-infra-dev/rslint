@@ -6,6 +6,7 @@ import (
 	internalUtils "github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/scope"
 	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval/rulectx"
 	testFramework "github.com/web-infra-dev/rslint/internal/utils/test_framework"
 )
 
@@ -92,14 +93,10 @@ type rstestCallAnalysisFileCacheKey struct{}
 // lints the same file. Manually-constructed contexts without a file cache keep
 // the standalone behavior used by rule and parser tests.
 func GetRstestCallAnalysis(ctx rule.RuleContext) *RstestCallAnalysis {
-	// Refs travels with SourceFile and TypeChecker because it is file-scoped
-	// like both: the parser uses it to resolve a registration's root binding
-	// when no checker is available (see resolveRstestRootSymbol).
-	analysisCtx := rule.RuleContext{
-		SourceFile:  ctx.SourceFile,
-		TypeChecker: ctx.TypeChecker,
-		Refs:        ctx.Refs,
-	}
+	// Retain file-scoped state (including FileCache, Globals, LanguageOptions,
+	// SourceFile, TypeChecker, and Refs) so shared helpers such as rulectx
+	// reuse the file's cache without pinning rule-specific reporting state.
+	analysisCtx := ctx.FileScoped()
 	return rule.CachedByFile(
 		ctx,
 		rstestCallAnalysisFileCacheKey{},
@@ -268,18 +265,7 @@ func (analysis *RstestCallAnalysis) HasCustomEqualityTesters() bool {
 
 func (analysis *RstestCallAnalysis) staticStringEvaluator() *staticeval.StaticStringEvaluator {
 	if analysis.staticStrings == nil {
-		// Avoid passing a typed-nil `*rule.RefStore` into the interface
-		// parameter, which would disable StaticStringEvaluator's nil-resolver
-		// fallbacks when ctx.Refs is nil.
-		var refResolver staticeval.StaticReferenceResolver
-		if analysis.ctx.Refs != nil {
-			refResolver = analysis.ctx.Refs
-		}
-		analysis.staticStrings = staticeval.NewStaticStringEvaluatorWithCallEscapes(
-			analysis.ctx.TypeChecker,
-			analysis.ctx.SourceFile,
-			refResolver,
-		)
+		analysis.staticStrings = rulectx.ForWithCallEscapes(analysis.ctx)
 	}
 	return analysis.staticStrings
 }

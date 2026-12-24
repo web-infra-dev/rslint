@@ -541,6 +541,33 @@ func TestSelectiveGlobalIndexAndPreload(t *testing.T) {
 		}
 	})
 
+	t.Run("large batch switches directly to full index in one pass", func(t *testing.T) {
+		var code strings.Builder
+		globals := make(map[string]utils.GlobalAccess, maxSelectiveBatchNames+2)
+		names := make([]string, 0, maxSelectiveBatchNames+2)
+		for i := range maxSelectiveBatchNames + 2 {
+			name := fmt.Sprintf("b%d", i)
+			globals[name] = utils.GlobalAccessReadonly
+			names = append(names, name)
+			fmt.Fprintf(&code, "%s(); ", name)
+		}
+		ctx := trackerContext(code.String())
+		ctx.Globals = rule.NewGlobals(ctx.LanguageOptions, rule.GlobalsInit{}, globals, nil, nil)
+		tracker := New(ctx)
+		tracker.PreloadGlobals(names...)
+		if !tracker.names.allIndexed {
+			t.Fatal("expected large batch PreloadGlobals to index all remaining names directly")
+		}
+		if tracker.names.scans != 0 {
+			t.Fatalf("selective scans = %d, want 0 when large batch indexes all directly", tracker.names.scans)
+		}
+		for _, name := range names {
+			if !tracker.HasGlobalReferenceCandidates(name) {
+				t.Fatalf("missing indexed candidate for %s", name)
+			}
+		}
+	})
+
 	t.Run("heritage qualified name is not ignored when parent has no Read callback", func(t *testing.T) {
 		ctx := trackerContext(`interface I extends api.fn {}`)
 		var reads []string
