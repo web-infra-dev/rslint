@@ -552,7 +552,7 @@ func (b *Builder[E]) coercionThrow(node *ast.Node, operands ...*ast.Node) {
 	}
 	// The scope-free evaluator cannot resolve even built-in identifiers.
 	if !hasIdentifier {
-		if _, known := staticeval.NewStaticStringEvaluatorWithoutScope().EvalControlFlowValue(node); known {
+		if _, known := b.withoutScopeEvaluator().EvalControlFlowValue(node); known {
 			return
 		}
 	}

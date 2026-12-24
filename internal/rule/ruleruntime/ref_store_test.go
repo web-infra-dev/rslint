@@ -1,7 +1,9 @@
 package ruleruntime
 
 import (
+	"fmt"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -2557,4 +2559,269 @@ func TestRefStoreJSDocImportBeforeAuthoredImportResolvesToAuthoredSymbol(t *test
 			}
 		})
 	}
+}
+
+func TestRefStoreConfinedLocalAutoScoping(t *testing.T) {
+	findFirstKind := func(root *ast.Node, kind ast.Kind) *ast.Node {
+		var found *ast.Node
+		var visit func(*ast.Node) bool
+		visit = func(n *ast.Node) bool {
+			if n.Kind == kind {
+				found = n
+				return true
+			}
+			return n.ForEachChild(visit)
+		}
+		root.ForEachChild(visit)
+		return found
+	}
+
+	t.Run("catch binding avoids full-file walk and matches full index", func(t *testing.T) {
+		source := `
+const e = 1;
+const a = e + 1;
+const b = e + 2;
+function helper(e: number) { return e + 3; }
+function run() {
+  try { work(); } catch (e) { log(e); e = 2; }
+}
+`
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/catch-subtree.ts",
+			PathKey:  "/catch-subtree.ts",
+		}, source, core.ScriptKindTS)
+		binder.BindSourceFile(sf)
+		_, refsInit, _ := ResolveLanguageDefaults("/catch-subtree.ts", rule.LanguageOptions{})
+		store := &RefStore{
+			sourceFile: sf,
+			resolver:   binder.NameResolver{CompilerOptions: &core.CompilerOptions{}},
+			init:       refsInit,
+		}
+		catchNode := findFirstKind(sf.AsNode(), ast.KindCatchClause)
+		if catchNode == nil {
+			t.Fatal("missing CatchClause")
+		}
+		catchSym := catchNode.AsCatchClause().VariableDeclaration.Symbol()
+
+		// Cold path: References auto-scopes to CatchClause without walking the file.
+		coldRefs := store.References(catchSym)
+		if store.walked {
+			t.Fatal("confined catch binding should not trigger full-file walk")
+		}
+		if len(coldRefs) != 2 {
+			t.Fatalf("cold References = %d refs, want 2", len(coldRefs))
+		}
+		// Trigger full-file index via top-level `e`, then verify warm path matches exactly.
+		topDecl := findFirstKind(sf.AsNode(), ast.KindVariableDeclaration)
+		_ = store.References(topDecl.Symbol())
+		if !store.walked {
+			t.Fatal("top-level binding should trigger full-file walk")
+		}
+		warmRefs := store.References(catchSym)
+		if !slices.Equal(coldRefs, warmRefs) {
+			t.Fatalf("cold=%v != warm=%v", coldRefs, warmRefs)
+		}
+	})
+
+	t.Run("Annex B var redeclaration inside catch keeps outer write on hoisted var symbol", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			source string
+		}{
+			{
+				name:   "function scope",
+				source: `function f() { try {} catch (e) { var e = 1; e = 2; } e = 3; }`,
+			},
+			{
+				name:   "script top level",
+				source: `try {} catch (e) { var e = 1; e = 2; } e = 3;`,
+			},
+			{
+				name:   "module top level",
+				source: `export {}; try {} catch (e) { var e = 1; e = 2; } e = 3;`,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				sf, refs := newBoundRefStore(t, "/annex-b.js", core.ScriptKindJS, tc.source)
+				catchNode := findFirstKind(sf.AsNode(), ast.KindCatchClause)
+				catchSym := catchNode.AsCatchClause().VariableDeclaration.Symbol()
+				es := identifiers(sf.AsNode(), "e")
+				// es: [0]=catch(e), [1]=var e, [2]=e=2 (inside catch), [3]=e=3 (outside catch)
+				if len(es) != 4 {
+					t.Fatalf("expected 4 e identifiers, got %d", len(es))
+				}
+				varSym := es[1].Parent.Symbol()
+				if catchSym == varSym {
+					t.Fatal("expected distinct symbols for catch binding and hoisted var")
+				}
+				gotCatch := refs.References(catchSym)
+				if !slices.Equal(gotCatch, []*ast.Node{es[2]}) {
+					t.Fatalf("References(catchSym) = %v, want [%v]", gotCatch, es[2])
+				}
+				gotVar := refs.References(varSym)
+				if !slices.Equal(gotVar, []*ast.Node{es[3]}) {
+					t.Fatalf("References(varSym) = %v, want [%v]", gotVar, es[3])
+				}
+			})
+		}
+	})
+
+	t.Run("Annex B with TypeChecker agrees between cold auto-scope and warm full index", func(t *testing.T) {
+		sf, refs, done := newCheckedRefStore(t, `export const top = 1; export function f() { try {} catch (e) { var e: any = 1; e = 2; } e = 3; }`)
+		defer done()
+		catchNode := findFirstKind(sf.AsNode(), ast.KindCatchClause)
+		catchSym := catchNode.AsCatchClause().VariableDeclaration.Symbol()
+		es := identifiers(sf.AsNode(), "e")
+		if len(es) != 4 {
+			t.Fatalf("expected 4 e identifiers, got %d", len(es))
+		}
+		cold := refs.References(catchSym)
+		if !slices.Equal(cold, []*ast.Node{es[2]}) {
+			t.Fatalf("checked cold References(catchSym) = %v, want [%v]", cold, es[2])
+		}
+		// Force full-file walk via top-level export and compare.
+		topSym := identifiers(sf.AsNode(), "top")[0].Parent.Symbol()
+		_ = refs.References(topSym)
+		varSym := es[1].Parent.Symbol()
+		if gotVar := refs.References(varSym); !slices.Equal(gotVar, []*ast.Node{es[3]}) {
+			t.Fatalf("checked References(varSym) = %v, want [%v]", gotVar, es[3])
+		}
+		warm := refs.References(catchSym)
+		if !slices.Equal(cold, warm) {
+			t.Fatalf("checked cold=%v != warm=%v", cold, warm)
+		}
+	})
+
+	t.Run("destructured catch default references sibling inside CatchClause", func(t *testing.T) {
+		sf, refs := newBoundRefStore(t, "/catch-default.ts", core.ScriptKindTS, `const a = 0; try {} catch ({ a, b = (a = 1) }) { void b; }`)
+		as := identifiers(sf.AsNode(), "a")
+		if len(as) != 3 {
+			t.Fatalf("expected 3 a identifiers, got %d", len(as))
+		}
+		catchASym := as[1].Parent.Symbol()
+		got := refs.References(catchASym)
+		if !slices.Equal(got, []*ast.Node{as[2]}) {
+			t.Fatalf("References(catch a) = %v, want [%v]", got, as[2])
+		}
+	})
+
+	t.Run("budget cap transitions repeated confined queries to full index", func(t *testing.T) {
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/budget.ts",
+			PathKey:  "/budget.ts",
+		}, `export function f() { let a; let b; let c; a = 1; b = 2; c = 3; return a + b + c; }`, core.ScriptKindTS)
+		binder.BindSourceFile(sf)
+		_, refsInit, _ := ResolveLanguageDefaults("/budget.ts", rule.LanguageOptions{})
+		store := &RefStore{
+			sourceFile: sf,
+			resolver:   binder.NameResolver{CompilerOptions: &core.CompilerOptions{}},
+			init:       refsInit,
+		}
+		aSym := identifiers(sf.AsNode(), "a")[0].Parent.Symbol()
+		bSym := identifiers(sf.AsNode(), "b")[0].Parent.Symbol()
+		cSym := identifiers(sf.AsNode(), "c")[0].Parent.Symbol()
+
+		gotA := store.References(aSym)
+		if store.walked {
+			t.Fatal("first subtree walk within file budget should not materialize full index")
+		}
+		gotB := store.References(bSym)
+		if !store.walked {
+			t.Fatal("second full-function subtree walk exceeding file budget should transition to full index")
+		}
+		gotC := store.References(cSym)
+		if len(gotA) != 2 || len(gotB) != 2 || len(gotC) != 2 {
+			t.Fatalf("ref counts = (%d, %d, %d), want (2, 2, 2)", len(gotA), len(gotB), len(gotC))
+		}
+	})
+
+	t.Run("auto-scoping avoids full-file walk for confined local bindings", func(t *testing.T) {
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/auto-scope.ts",
+			PathKey:  "/auto-scope.ts",
+		}, `
+const top = 1;
+const filler1 = top + 1;
+const filler2 = top + 2;
+export function run() {
+  if (filler1 > 0) {
+    let local = 0;
+    local = 1;
+    console.log(local);
+  }
+  if (filler2 > 0) {
+    var hoisted = 0;
+  }
+  return hoisted;
+}
+`, core.ScriptKindTS)
+		binder.BindSourceFile(sf)
+		_, refsInit, _ := ResolveLanguageDefaults("/auto-scope.ts", rule.LanguageOptions{})
+		store := &RefStore{
+			sourceFile: sf,
+			resolver:   binder.NameResolver{CompilerOptions: &core.CompilerOptions{}},
+			init:       refsInit,
+		}
+		localIDs := identifiers(sf.AsNode(), "local")
+		localSym := localIDs[0].Parent.Symbol()
+		gotLocal := store.References(localSym)
+		if store.walked {
+			t.Fatal("confined block-scoped let should not trigger full-file walk")
+		}
+		if !slices.Equal(gotLocal, []*ast.Node{localIDs[1], localIDs[2]}) {
+			t.Fatalf("References(local) = %v, want [%v, %v]", gotLocal, localIDs[1], localIDs[2])
+		}
+		hoistedIDs := identifiers(sf.AsNode(), "hoisted")
+		hoistedSym := hoistedIDs[0].Parent.Symbol()
+		gotHoisted := store.References(hoistedSym)
+		if store.walked {
+			t.Fatal("confined function-scoped var should not trigger full-file walk")
+		}
+		if !slices.Equal(gotHoisted, []*ast.Node{hoistedIDs[1]}) {
+			t.Fatalf("References(hoisted) = %v, want [%v]", gotHoisted, hoistedIDs[1])
+		}
+	})
+}
+
+func BenchmarkRefStoreCatchSubtree(b *testing.B) {
+	var sb strings.Builder
+	for i := range 250 {
+		fmt.Fprintf(&sb, "export function fn%d(e: number, x: number) { const v = e + x; return v * 2 + e; }\n", i)
+	}
+	sb.WriteString("export function target() { try { fn0(1, 2); } catch (e) { console.error(e); } }\n")
+	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/bench-catch.ts",
+		PathKey:  "/bench-catch.ts",
+	}, sb.String(), core.ScriptKindTS)
+	binder.BindSourceFile(sf)
+	_, refsInit, _ := ResolveLanguageDefaults("/bench-catch.ts", rule.LanguageOptions{})
+	var catchNode *ast.Node
+	var findCatch func(*ast.Node) bool
+	findCatch = func(n *ast.Node) bool {
+		if n.Kind == ast.KindCatchClause {
+			catchNode = n
+			return true
+		}
+		return n.ForEachChild(findCatch)
+	}
+	sf.AsNode().ForEachChild(findCatch)
+	catchSym := catchNode.AsCatchClause().VariableDeclaration.Symbol()
+
+	b.Run("References_auto_scoped_cold", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			refs := NewRefStore(sf, &core.CompilerOptions{}, nil, refsInit)
+			_ = refs.References(catchSym)
+		}
+	})
+
+	b.Run("References_full_index_warm", func(b *testing.B) {
+		topSym := sf.Statements.Nodes[0].Symbol()
+		b.ReportAllocs()
+		for b.Loop() {
+			refs := NewRefStore(sf, &core.CompilerOptions{}, nil, refsInit)
+			_ = refs.References(topSym)
+			_ = refs.References(catchSym)
+		}
+	})
 }

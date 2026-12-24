@@ -93,12 +93,18 @@ func enclosingStatementBlock(node *ast.Node) *ast.Node {
 }
 
 func reportAssignments(ctx *rule.RuleContext, collector *assignments) {
+	reportAssignmentsWithFastPath(ctx, collector, true)
+}
+
+func reportAssignmentsWithFastPath(ctx *rule.RuleContext, collector *assignments, useFastPath bool) {
 	if len(collector.bySymbol) == 0 {
 		return
 	}
-	walker := fastLivenessWalker{bySymbol: collector.bySymbol}
-	for block := range collector.blocks.Values() {
-		walker.run(block)
+	if useFastPath {
+		walker := fastLivenessWalker{bySymbol: collector.bySymbol}
+		for block := range collector.blocks.Values() {
+			walker.run(block)
+		}
 	}
 	isModule := ast.IsExternalModule(ctx.SourceFile)
 	var exportedSymbols map[*ast.Symbol]bool

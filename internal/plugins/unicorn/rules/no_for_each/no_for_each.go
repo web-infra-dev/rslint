@@ -376,12 +376,12 @@ func parametersSafeForFix(
 	// mode `var` redeclaration of a parameter). A callback-local `var` is also
 	// unsafe: removing the function boundary hoists it into the surrounding
 	// scope, where it can conflict with lexical declarations or leak state.
-	for _, declarations := range callbackScope.ByName {
-		if len(declarations) != 1 {
+	for _, v := range callbackScope.Vars {
+		if len(callbackScope.Declarations(v.Name)) != 1 {
 			return false
 		}
-		if declarations[0].Kind == scope.DefVariable {
-			declarationList := ast.FindAncestorKind(declarations[0].DefNode, ast.KindVariableDeclarationList)
+		if v.Kind == scope.DefVariable {
+			declarationList := ast.FindAncestorKind(v.DefNode, ast.KindVariableDeclarationList)
 			if declarationList != nil && utils.IsVarKeyword(declarationList) {
 				return false
 			}

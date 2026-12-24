@@ -98,6 +98,8 @@ const (
 	KindWith                       // the body environment of a with statement
 )
 
+const smallScopeMapThreshold = 8
+
 // Scope is one node of the scope tree.
 type Scope struct {
 	Kind   Kind
@@ -106,8 +108,11 @@ type Scope struct {
 
 	// Vars lists every declaration in this scope in declaration order.
 	Vars []*Variable
-	// ByName groups Vars by binding name, preserving declaration order.
-	ByName map[string][]*Variable
+	// byName groups Vars by binding name, preserving declaration order.
+	// Populated only when a scope exceeds smallScopeMapThreshold declarations
+	// or contains duplicate binding names; smaller unique-name scopes resolve
+	// directly over Vars without allocating a map.
+	byName map[string][]*Variable
 	// References holds the identifier references that appear directly in this
 	// scope. Populated only when [Options.CollectReferences] is set.
 	References []*Reference
@@ -123,16 +128,50 @@ type Scope struct {
 func (s *Scope) Add(v *Variable) {
 	v.Scope = s
 	s.Vars = append(s.Vars, v)
-	if s.ByName == nil {
-		s.ByName = make(map[string][]*Variable)
+	if s.byName != nil {
+		s.byName[v.Name] = append(s.byName[v.Name], v)
+		return
 	}
-	s.ByName[v.Name] = append(s.ByName[v.Name], v)
+	if len(s.Vars) > smallScopeMapThreshold {
+		s.buildByName()
+		return
+	}
+	for _, existing := range s.Vars[:len(s.Vars)-1] {
+		if existing.Name == v.Name {
+			s.buildByName()
+			return
+		}
+	}
+}
+
+func (s *Scope) buildByName() {
+	byName := make(map[string][]*Variable, len(s.Vars))
+	for i, v := range s.Vars {
+		if existing := byName[v.Name]; len(existing) == 0 {
+			byName[v.Name] = s.Vars[i : i+1 : i+1]
+		} else {
+			byName[v.Name] = append(existing, v)
+		}
+	}
+	s.byName = byName
 }
 
 // Declarations returns every declaration of `name` in this scope, in
-// declaration order — eslint-scope's `Variable#defs` for that name.
+// declaration order — eslint-scope's `Variable#defs` for that name. Treat the
+// returned slice as read-only.
 func (s *Scope) Declarations(name string) []*Variable {
-	return s.ByName[name]
+	if s == nil || len(s.Vars) == 0 {
+		return nil
+	}
+	if s.byName != nil {
+		return s.byName[name]
+	}
+	for i, v := range s.Vars {
+		if v.Name == name {
+			return s.Vars[i : i+1 : i+1]
+		}
+	}
+	return nil
 }
 
 // VariableScope returns the nearest ancestor (or self) that acts as a `var`
@@ -336,11 +375,8 @@ func (m *Manager) ResolveFromScope(start *Scope, pos int, name string, space Ref
 
 func (m *Manager) resolveName(start *Scope, pos int, name string, isValue, isType bool) ([]*Variable, bool) {
 	for current := start; current != nil; current = current.Parent {
-		if current.ByName != nil {
-			declarations := current.ByName[name]
-			if len(declarations) > 0 && current.bindsAt(pos, isValue, isType, declarations) {
-				return declarations, false
-			}
+		if declarations := current.Declarations(name); len(declarations) > 0 && current.bindsAt(pos, isValue, isType, declarations) {
+			return declarations, false
 		}
 		if isValue && name == "arguments" && current.hasImplicitArguments() {
 			return nil, true

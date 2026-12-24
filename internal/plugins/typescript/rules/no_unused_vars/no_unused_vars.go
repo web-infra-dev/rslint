@@ -1215,7 +1215,7 @@ func analyzeSourceFile(ctx rule.RuleContext, opts *Config) {
 				isImplicitLibName(inlineGlobal.Name) {
 				continue
 			}
-			if !hasNonGlobalScope && manager.Global.ByName[inlineGlobal.Name] != nil {
+			if !hasNonGlobalScope && len(manager.Global.Declarations(inlineGlobal.Name)) > 0 {
 				continue
 			}
 			if typescriptutil.HasInlineGlobalReadUse(collected.unresolvedByName[inlineGlobal.Name], globalVarScope) {

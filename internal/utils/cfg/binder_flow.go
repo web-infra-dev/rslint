@@ -16,8 +16,7 @@ func deadWritesFromBinder(
 	reads map[*ast.Node]int,
 	writes []VariableWrite,
 ) ([]*ast.Node, bool) {
-	if root.Kind != ast.KindFunctionDeclaration || root.AsFunctionDeclaration().AsteriskToken != nil ||
-		ast.HasSyntacticModifier(root, ast.ModifierFlagsAsync) || root.ForEachChild(unsupportedBinderFlow) {
+	if !supportedBinderFlowRoot(root) || root.ForEachChild(unsupportedBinderFlow) {
 		return nil, false
 	}
 	for _, write := range writes {
@@ -97,6 +96,37 @@ func deadWritesFromBinder(
 		}
 	}
 	return dead, true
+}
+
+// supportedBinderFlowRoot reports whether tsgo's binder constructs a standalone
+// control-flow graph for root that matches CFG's root entry. Non-async,
+// non-generator IIFEs are excluded because the binder links them into the
+// enclosing control flow instead of starting at FlowFlagsStart; methods with
+// computed names are excluded because the binder visits the key inside the
+// method's flow container while CFG evaluates it in the enclosing code path.
+func supportedBinderFlowRoot(root *ast.Node) bool {
+	if root == nil || root.Body() == nil || ast.HasSyntacticModifier(root, ast.ModifierFlagsAsync) {
+		return false
+	}
+	switch root.Kind {
+	case ast.KindFunctionDeclaration:
+		return root.AsFunctionDeclaration().AsteriskToken == nil
+	case ast.KindMethodDeclaration:
+		if root.AsMethodDeclaration().AsteriskToken != nil {
+			return false
+		}
+		if name := root.Name(); name != nil && name.Kind == ast.KindComputedPropertyName {
+			return false
+		}
+		return true
+	case ast.KindFunctionExpression:
+		return root.AsFunctionExpression().AsteriskToken == nil &&
+			ast.GetImmediatelyInvokedFunctionExpression(root) == nil
+	case ast.KindArrowFunction:
+		return ast.GetImmediatelyInvokedFunctionExpression(root) == nil
+	default:
+		return false
+	}
 }
 
 // Admit only syntax whose reads, writes and reachable paths agree with CFG.

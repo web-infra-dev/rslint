@@ -43,17 +43,62 @@ func (s *assignedSymbol) allWritesInTryBlock() bool {
 	return true
 }
 
+const maxChildScanDepth = 4
+
 // A write is live if a read follows it on a straight-line path before the next write.
-// Scan each statement list independently. A nested block (including a
-// catch or finally body) never sees the enclosing block's active writes.
-// Leave all uses that require proving a path across a join to cfg.DeadWrites.
+// Scan each statement list independently. Single-write bindings (len(extraWrites) == 0)
+// cannot be overwritten by another write in the root, so reads inside guaranteed-reachable
+// structured child statements (with block/loop shadowing tracked on the shadow stack) also
+// prove them live without invoking the full CFG. Leave all multi-write joins and complex
+// syntax (try, switch bodies, loop fallthrough) to cfg.DeadWrites.
 type fastLivenessWalker struct {
-	bySymbol  map[*ast.Symbol]*assignedSymbol
-	locals    ast.SymbolTable
-	shadowed  ast.SymbolTable
-	segment   *ast.Node
-	active    int
-	exprReads []*assignedSymbol
+	bySymbol     map[*ast.Symbol]*assignedSymbol
+	locals       ast.SymbolTable
+	shadow0      ast.SymbolTable
+	shadowed     []ast.SymbolTable
+	segment      *ast.Node
+	active       int
+	singleActive int
+	singleOnly   bool
+	exprReads    []*assignedSymbol
+}
+
+func (w *fastLivenessWalker) pushShadow(locals ast.SymbolTable) bool {
+	if locals == nil {
+		return false
+	}
+	if w.shadow0 == nil {
+		w.shadow0 = locals
+		return true
+	}
+	w.shadowed = append(w.shadowed, locals)
+	return true
+}
+
+func (w *fastLivenessWalker) popShadow(pushed bool) {
+	if !pushed {
+		return
+	}
+	if len(w.shadowed) > 0 {
+		w.shadowed = w.shadowed[:len(w.shadowed)-1]
+		return
+	}
+	w.shadow0 = nil
+}
+
+func (w *fastLivenessWalker) isShadowed(name string) bool {
+	if w.shadow0 == nil {
+		return false
+	}
+	if w.shadow0.Get(name) != nil {
+		return true
+	}
+	for _, table := range w.shadowed {
+		if table.Get(name) != nil {
+			return true
+		}
+	}
+	return false
 }
 
 func (w *fastLivenessWalker) run(block *ast.Node) {
@@ -66,10 +111,14 @@ func (w *fastLivenessWalker) run(block *ast.Node) {
 	if w.locals == nil {
 		return
 	}
+	w.shadow0 = nil
+	w.shadowed = w.shadowed[:0]
 	w.active = 0
+	w.singleActive = 0
 	for _, stmt := range statements {
-		if !w.walkStmt(stmt) {
+		if !w.walkStmt(stmt, 0) {
 			w.active = 0
+			w.singleActive = 0
 		}
 	}
 }
@@ -86,10 +135,31 @@ func (w *fastLivenessWalker) activate(id *ast.Node) {
 	}
 	s.segment = w.segment
 	w.active++
+	if len(s.extraWrites) == 0 {
+		w.singleActive++
+	}
 }
 
-// walkStmt returns whether an active write can reach the next statement.
-func (w *fastLivenessWalker) walkStmt(stmt *ast.Node) bool {
+func (w *fastLivenessWalker) evalExpr(node *ast.Node, nested bool) bool {
+	if nested {
+		return w.walkExprSingle(node)
+	}
+	return w.walkExpr(node)
+}
+
+// walkStmt walks a statement at nesting depth (0 = current block, >0 = child
+// statement whose entry is guaranteed reachable in cfg.DeadWrites) and returns
+// whether active writes can reach the statement immediately following stmt.
+// Nested walks (depth > 0) only prove single-write bindings and never activate
+// new writes.
+func (w *fastLivenessWalker) walkStmt(stmt *ast.Node, depth int) bool {
+	if stmt == nil {
+		return true
+	}
+	nested := depth > 0
+	if nested && (w.singleActive == 0 || depth > maxChildScanDepth) {
+		return false
+	}
 	switch stmt.Kind {
 	case ast.KindVariableStatement:
 		list := stmt.AsVariableStatement().DeclarationList.AsVariableDeclarationList()
@@ -100,7 +170,14 @@ func (w *fastLivenessWalker) walkStmt(stmt *ast.Node) bool {
 				}
 				continue
 			}
-			if !w.walkExpr(decl.Initializer()) || !walkTargetIdentifiers(decl.Name(), plainBinding, w.activate) {
+			if !w.evalExpr(decl.Initializer(), nested) {
+				return false
+			}
+			if !nested {
+				if !walkTargetIdentifiers(decl.Name(), plainBinding, w.activate) {
+					return false
+				}
+			} else if !walkTargetIdentifiers(decl.Name(), plainBinding, nil) {
 				return false
 			}
 		}
@@ -108,66 +185,90 @@ func (w *fastLivenessWalker) walkStmt(stmt *ast.Node) bool {
 	case ast.KindExpressionStatement:
 		expr := ast.SkipParentheses(stmt.Expression())
 		// A compound assignment reads its target before it writes it.
-		if !w.walkExpr(expr) {
+		if !w.evalExpr(expr, nested) {
 			return false
 		}
-		if ast.IsAssignmentExpression(expr, false) && !ast.IsLogicalOrCoalescingAssignmentExpression(expr) {
+		if !nested && ast.IsAssignmentExpression(expr, false) && !ast.IsLogicalOrCoalescingAssignmentExpression(expr) {
 			if target := ast.SkipParentheses(expr.AsBinaryExpression().Left); ast.IsIdentifier(target) {
 				w.activate(target)
 			}
 		}
 		return true
 	case ast.KindReturnStatement, ast.KindThrowStatement:
-		w.walkExpr(stmt.Expression())
+		w.evalExpr(stmt.Expression(), nested)
 		return false
+	case ast.KindBlock:
+		if w.singleActive == 0 {
+			return false
+		}
+		pushed := w.pushShadow(stmt.Locals())
+		falls := true
+		if blk := stmt.AsBlock(); blk != nil && blk.Statements != nil {
+			for _, child := range blk.Statements.Nodes {
+				if !w.walkStmt(child, depth+1) {
+					falls = false
+					break
+				}
+			}
+		}
+		w.popShadow(pushed)
+		if !nested {
+			return w.active == w.singleActive && falls
+		}
+		return falls
 	case ast.KindIfStatement:
-		// The false edge reaches the next statement without entering the body.
 		branch := stmt.AsIfStatement()
-		return w.walkExpr(branch.Expression) && branch.ElseStatement == nil
+		if !w.evalExpr(branch.Expression, nested) {
+			return false
+		}
+		if w.singleActive > 0 {
+			thenFalls := w.walkStmt(branch.ThenStatement, depth+1)
+			if branch.ElseStatement == nil {
+				return !nested || w.singleActive > 0
+			}
+			elseFalls := w.walkStmt(branch.ElseStatement, depth+1)
+			if !nested {
+				return w.active == w.singleActive && (thenFalls || elseFalls)
+			}
+			return thenFalls || elseFalls
+		}
+		// The false edge reaches the next statement without entering the body.
+		return !nested && branch.ElseStatement == nil
 	case ast.KindWhileStatement:
-		w.walkExpr(stmt.AsWhileStatement().Expression)
+		ws := stmt.AsWhileStatement()
+		if w.evalExpr(ws.Expression, nested) && w.singleActive > 0 {
+			w.walkStmt(ws.Statement, depth+1)
+		}
 		return false
 	case ast.KindSwitchStatement:
-		w.walkExpr(stmt.AsSwitchStatement().Expression)
+		w.evalExpr(stmt.AsSwitchStatement().Expression, nested)
 		return false
 	case ast.KindForInStatement, ast.KindForOfStatement:
 		if w.active != 0 {
-			w.shadowed = stmt.Locals()
-			w.walkExpr(stmt.AsForInOrOfStatement().Expression)
-			w.shadowed = nil
+			fs := stmt.AsForInOrOfStatement()
+			pushed := w.pushShadow(stmt.Locals())
+			ok := w.evalExpr(fs.Expression, nested)
+			if ok && w.singleActive > 0 && isSafeBlockScopedForInOfInit(fs.Initializer) {
+				w.walkStmt(fs.Statement, depth+1)
+			}
+			w.popShadow(pushed)
 		}
 		return false
 	case ast.KindForStatement:
 		if w.active != 0 {
 			forStmt := stmt.AsForStatement()
-			w.shadowed = stmt.Locals()
-			ok := true
-			if init := forStmt.Initializer; init != nil {
-				if init.Kind == ast.KindVariableDeclarationList {
-					if list := init.AsVariableDeclarationList(); list != nil && list.Declarations != nil {
-						for _, decl := range list.Declarations.Nodes {
-							if decl.Initializer() != nil && !w.walkExpr(decl.Initializer()) {
-								ok = false
-								break
-							}
-							if !walkTargetIdentifiers(decl.Name(), plainBinding, nil) {
-								ok = false
-								break
-							}
-						}
-					}
-				} else {
-					ok = w.walkExpr(init)
+			pushed := w.pushShadow(stmt.Locals())
+			ok := w.walkForInit(forStmt.Initializer, nested) && w.evalExpr(forStmt.Condition, nested)
+			if ok && w.singleActive > 0 {
+				if w.walkStmt(forStmt.Statement, depth+1) && w.singleActive > 0 && forStmt.Incrementor != nil {
+					w.walkExprSingle(forStmt.Incrementor)
 				}
 			}
-			if ok {
-				w.walkExpr(forStmt.Condition)
-			}
-			w.shadowed = nil
+			w.popShadow(pushed)
 		}
 		return false
 	case ast.KindExportAssignment:
-		return w.walkExpr(stmt.Expression())
+		return w.evalExpr(stmt.Expression(), nested)
 	case ast.KindFunctionDeclaration, ast.KindEmptyStatement, ast.KindDebuggerStatement,
 		ast.KindImportDeclaration, ast.KindImportEqualsDeclaration, ast.KindExportDeclaration,
 		ast.KindTypeAliasDeclaration, ast.KindInterfaceDeclaration:
@@ -175,6 +276,44 @@ func (w *fastLivenessWalker) walkStmt(stmt *ast.Node) bool {
 	default:
 		return false
 	}
+}
+
+func (w *fastLivenessWalker) walkForInit(init *ast.Node, nested bool) bool {
+	if init == nil {
+		return true
+	}
+	if init.Kind == ast.KindVariableDeclarationList {
+		list := init.AsVariableDeclarationList()
+		if list == nil || list.Declarations == nil {
+			return true
+		}
+		for _, decl := range list.Declarations.Nodes {
+			if decl.Initializer() != nil && !w.evalExpr(decl.Initializer(), nested) {
+				return false
+			}
+			if !walkTargetIdentifiers(decl.Name(), plainBinding, nil) {
+				return false
+			}
+		}
+		return true
+	}
+	return w.evalExpr(init, nested)
+}
+
+func isSafeBlockScopedForInOfInit(init *ast.Node) bool {
+	if init == nil || init.Kind != ast.KindVariableDeclarationList || init.Flags&ast.NodeFlagsBlockScoped == 0 {
+		return false
+	}
+	list := init.AsVariableDeclarationList()
+	if list == nil || list.Declarations == nil {
+		return false
+	}
+	for _, decl := range list.Declarations.Nodes {
+		if !walkTargetIdentifiers(decl.Name(), plainBinding, nil) {
+			return false
+		}
+	}
+	return true
 }
 
 // A computed key or non-literal default can execute code between writes even in
@@ -206,7 +345,22 @@ func (w *fastLivenessWalker) walkExpr(node *ast.Node) bool {
 	if node == nil || w.active == 0 {
 		return true
 	}
+	return w.walkExprWithMode(node, false)
+}
+
+func (w *fastLivenessWalker) walkExprSingle(node *ast.Node) bool {
+	if node == nil {
+		return true
+	}
+	if w.singleActive == 0 {
+		return false
+	}
+	return w.walkExprWithMode(node, true)
+}
+
+func (w *fastLivenessWalker) walkExprWithMode(node *ast.Node, singleOnly bool) bool {
 	w.exprReads = w.exprReads[:0]
+	w.singleOnly = singleOnly
 	if w.visitExpr(node) {
 		return false
 	}
@@ -216,6 +370,9 @@ func (w *fastLivenessWalker) walkExpr(node *ast.Node) bool {
 		}
 		s.segment = nil
 		w.active--
+		if len(s.extraWrites) == 0 {
+			w.singleActive--
+		}
 		s.proven++
 		if s.proven == 1+len(s.extraWrites) {
 			delete(w.bySymbol, s.sym)
@@ -230,11 +387,12 @@ func (w *fastLivenessWalker) visitExpr(node *ast.Node) bool {
 		// Only prove a use when the nearest block's own locals bind the
 		// identifier. Leave all outer-scope lookup to reference collection.
 		name := node.Text()
-		if w.shadowed != nil && w.shadowed.Get(name) != nil {
+		if w.isShadowed(name) {
 			return false
 		}
 		s := w.bySymbol[w.locals.Get(name)]
-		if s != nil && s.segment == w.segment && scope.IsReferenceIdentifier(node) && isRead(node) {
+		if s != nil && s.segment == w.segment && (!w.singleOnly || len(s.extraWrites) == 0) &&
+			scope.IsReferenceIdentifier(node) && isRead(node) {
 			w.exprReads = append(w.exprReads, s)
 		}
 		return false

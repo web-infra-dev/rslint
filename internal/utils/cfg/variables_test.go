@@ -132,7 +132,28 @@ func TestBinderVariableLiveness(t *testing.T) {
 		{"class static", `function f(g){let v=0;class C{static x=g(v);}v=1;}`, false},
 		{"generator", `function* f(g){let v=0;yield v;v=1;g(v);}`, false},
 		{"async", `async function f(g){let v=0;await g(v);v=1;}`, false},
-		{"arrow", `const f=g=>{let v=0;g(v);v=1;};`, false},
+		{"arrow", `const f=g=>{let v=0;g(v);v=1;};`, true},
+		{"arrow async", `const f=async g=>{let v=0;await g(v);v=1;};`, false},
+		{"arrow iife", `(()=>{let v=0;g(v);v=1;})();`, false},
+		{"arrow parenthesized iife", `((()=>{let v=0;g(v);v=1;}))();`, false},
+		{"arrow optional iife", `(()=>{let v=0;g(v);v=1;})?.();`, false},
+		{"arrow in unreachable code", `function outer(){return;const f=g=>{let v=0;v=1;g(v);};}`, true},
+		{"arrow block branch", `const f=(g,c)=>{let v=0;if(c){v=1;}g(v);v=2;};`, true},
+		{"function expression", `const f=function(g){let v=0;v=1;g(v);};`, true},
+		{"named function expression", `const f=function named(g){let v=0;v=1;g(v);};`, true},
+		{"generator function expression", `const f=function*(g){let v=0;yield v;v=1;g(v);};`, false},
+		{"async function expression", `const f=async function(g){let v=0;await g(v);v=1;};`, false},
+		{"function expression iife", `(function(g){let v=0;v=1;g(v);})(h);`, false},
+		{"class method", `class C{m(g){let v=0;v=1;g(v);}}`, true},
+		{"static method", `class C{static m(g){let v=0;v=1;g(v);}}`, true},
+		{"private method", `class C{#m(g){let v=0;v=1;g(v);}}`, true},
+		{"object literal method", `const o={m(g){let v=0;v=1;g(v);}};`, true},
+		{"class expression method", `const C=class{m(g){let v=0;v=1;g(v);}};`, true},
+		{"generator method", `class C{*m(g){let v=0;yield v;v=1;g(v);}}`, false},
+		{"async method", `class C{async m(g){let v=0;await g(v);v=1;}}`, false},
+		{"computed name method", `class C{[k()](g){let v=0;v=1;g(v);}}`, false},
+		{"decorated method", `class C{@dec m(g){let v=0;v=1;g(v);}}`, false},
+		{"decorated method param", `class C{m(@dec g){let v=0;v=1;g(v);}}`, false},
 		{"source", `let v=0;g(v);v=1;`, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -140,6 +161,37 @@ func TestBinderVariableLiveness(t *testing.T) {
 			checkVariableQuery(t, root, reads, writes, tc.supported, tc.source)
 		})
 	}
+}
+
+func TestBinderVariableLivenessArrowExpressionBody(t *testing.T) {
+	const source = `const f = (x: number) => (x = 1, x = 2, x);`
+	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/arrow_expr.ts", PathKey: "/arrow_expr.ts"}, source, core.ScriptKindTS)
+	binder.BindSourceFile(sf)
+
+	var arrow *ast.Node
+	var writes []VariableWrite
+	reads := make(map[*ast.Node]int)
+	var walk func(*ast.Node)
+	walk = func(n *ast.Node) {
+		switch n.Kind {
+		case ast.KindArrowFunction:
+			arrow = n
+		case ast.KindIdentifier:
+			if n.Text() == "x" && n.Parent.Kind != ast.KindParameter {
+				if n.Parent.Kind == ast.KindBinaryExpression && n.Parent.AsBinaryExpression().Left == n {
+					writes = append(writes, VariableWrite{Node: n, Variable: 0})
+				} else {
+					reads[n] = 0
+				}
+			}
+		}
+		n.ForEachChild(func(c *ast.Node) bool { walk(c); return false })
+	}
+	walk(sf.AsNode())
+	if arrow == nil || len(writes) != 2 || len(reads) != 1 {
+		t.Fatalf("unexpected fixture shape: arrow=%v writes=%d reads=%d", arrow != nil, len(writes), len(reads))
+	}
+	checkVariableQuery(t, arrow, reads, writes, true, source)
 }
 
 func TestBinderVariableLivenessMissingFlow(t *testing.T) {
@@ -208,10 +260,20 @@ func TestBinderVariableLivenessGenerated(t *testing.T) {
 			return statements[random.IntN(len(statements))]
 		}
 	}
+	wrappers := []struct {
+		name           string
+		prefix, suffix string
+	}{
+		{"fn", "function f(c,g,o){let v=0;", "g(v);v=3;}"},
+		{"arrow", "const f=(c,g,o)=>{let v=0;", "g(v);v=3;};"},
+		{"fn-expr", "const f=function(c,g,o){let v=0;", "g(v);v=3;};"},
+		{"method", "class C{m(c,g,o){let v=0;", "g(v);v=3;}}"},
+	}
 	for trial := range 1200 {
-		source := "function f(c,g,o){let v=0;" + program(3) + "g(v);v=3;}"
+		w := wrappers[trial%len(wrappers)]
+		source := w.prefix + program(3) + w.suffix
 		root, reads, writes := variableQueryFixture(t, source)
-		t.Run(strconv.Itoa(trial), func(t *testing.T) { checkVariableQuery(t, root, reads, writes, true, source) })
+		t.Run(w.name+"/"+strconv.Itoa(trial), func(t *testing.T) { checkVariableQuery(t, root, reads, writes, true, source) })
 	}
 }
 
@@ -1421,5 +1483,31 @@ func TestDeadWritesBinderAlwaysTruthyLoopParity(t *testing.T) {
 				t.Fatalf("DeadWrites count = %d, CFG count = %d, want %d", len(dead), len(cfgDead), len(writes))
 			}
 		})
+	}
+}
+
+func TestBuilderReusesWithoutScopeEvaluator(t *testing.T) {
+	// Exercise both coercionThrow (expressions.go: BigInt division requires
+	// folding) and bindingFacts (patterns.go: object destructuring requires
+	// EvalBinding) within one Builder so lazy withoutScope reuse is covered.
+	const source = `function f(use: (v: unknown) => void) {
+  let x = 0;
+  try {
+    const a = 4n / 2n;
+    const { c } = { c: 1 };
+    x = Number(a) + c;
+  } catch {
+    use(x);
+  }
+}`
+	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/without_scope.ts", PathKey: "/without_scope.ts"}, source, core.ScriptKindTS)
+	binder.BindSourceFile(sf)
+	fn := sf.Statements.Nodes[0]
+
+	b := newBuilder(Hooks[struct{}]{}, nil)
+	b.safeRead = func(*ast.Node) bool { return true }
+	b.build(fn)
+	if b.withoutScope == nil {
+		t.Fatal("expected lazy withoutScope evaluator to be initialized during try coercion/binding analysis")
 	}
 }

@@ -276,7 +276,7 @@ func WalkJSXFactoryBindings(
 	pos := node.Pos()
 	seenAmbient := false
 	for current := manager.EvaluationScope(node); current != nil; current = current.Parent {
-		decls := current.ByName[name]
+		decls := current.Declarations(name)
 		hasEmitted, hasAmbient := classifyJSXValueBindingsAt(current, pos, decls, preserveConstEnums)
 		if hasEmitted {
 			if visit != nil {

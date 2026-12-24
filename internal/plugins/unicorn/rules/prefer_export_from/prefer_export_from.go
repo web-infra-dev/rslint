@@ -407,7 +407,7 @@ func addJSXFactoryUses(ctx rule.RuleContext, manager *scope.Manager, nodes []*as
 	}
 	var idToVar map[*ast.Node]*scope.Variable
 	for _, lexicalScope := range manager.Scopes {
-		for _, binding := range lexicalScope.ByName[typeNS] {
+		for _, binding := range lexicalScope.Declarations(typeNS) {
 			if binding.Kind != scope.DefImport || binding.ID == nil || jsxUses[binding] != noJSXUse {
 				continue
 			}

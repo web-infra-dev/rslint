@@ -6,10 +6,9 @@ import (
 )
 
 const (
-	maxScopeChunkSize  = 32
-	maxVarChunkSize    = 32
-	maxVarPtrChunkSize = 32
-	maxRefChunkSize    = 64
+	maxScopeChunkSize = 32
+	maxVarChunkSize   = 32
+	maxRefChunkSize   = 64
 )
 
 // builder walks the AST twice per scope: a hoisting pass that records the
@@ -26,7 +25,6 @@ type builder struct {
 	varChunk      []Variable
 	firstVarChunk []Variable
 	varChunks     [][]Variable
-	varPtrChunk   []*Variable
 	refChunk      []Reference
 	totalVars     int
 }
@@ -69,20 +67,18 @@ func (b *builder) addVar(s *Scope, v Variable) {
 	slot.Scope = s
 	s.varCount++
 	b.totalVars++
-	if s.ByName == nil {
-		s.ByName = make(map[string][]*Variable)
-	}
-	if existing := s.ByName[slot.Name]; len(existing) == 0 {
-		if len(b.varPtrChunk) == 0 {
-			b.varPtrChunk = make([]*Variable, min(max(b.totalVars, 2), maxVarPtrChunkSize))
+}
+
+func hasDuplicateVarNames(vars []*Variable) bool {
+	for i := 1; i < len(vars); i++ {
+		name := vars[i].Name
+		for j := range i {
+			if vars[j].Name == name {
+				return true
+			}
 		}
-		entry := b.varPtrChunk[:1:1]
-		b.varPtrChunk = b.varPtrChunk[1:]
-		entry[0] = slot
-		s.ByName[slot.Name] = entry
-	} else {
-		s.ByName[slot.Name] = append(existing, slot)
 	}
+	return false
 }
 
 func (b *builder) finalizeVars() {
@@ -109,6 +105,11 @@ func (b *builder) finalizeVars() {
 	appendChunk(b.firstVarChunk)
 	for _, chunk := range b.varChunks {
 		appendChunk(chunk)
+	}
+	for _, s := range b.manager.Scopes {
+		if len(s.Vars) > smallScopeMapThreshold || hasDuplicateVarNames(s.Vars) {
+			s.buildByName()
+		}
 	}
 }
 

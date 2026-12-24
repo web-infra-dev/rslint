@@ -143,8 +143,8 @@ func suggestionName(ctx rule.RuleContext, node *ast.Node) string {
 	root := manager.Acquire(node)
 	used := map[string]bool{}
 	for current := root; current != nil; current = current.Parent {
-		for name := range current.ByName {
-			used[name] = true
+		for _, v := range current.Vars {
+			used[v.Name] = true
 		}
 	}
 	// Only the exported value's descendants participate; sibling scopes do not.
@@ -154,8 +154,8 @@ func suggestionName(ctx rule.RuleContext, node *ast.Node) string {
 			continue
 		}
 		inside[current] = true
-		for name := range current.ByName {
-			used[name] = true
+		for _, v := range current.Vars {
+			used[v.Name] = true
 		}
 		for _, reference := range current.References {
 			if reference.Resolved() == nil {

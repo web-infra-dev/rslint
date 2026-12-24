@@ -448,6 +448,11 @@ func TestNoUnassignedVarsRefStoreEdges(t *testing.T) {
 			{Code: `for (var value in object) {} var value; consume(value);`},
 			{Code: `export var value; for (var value in object) {} consume(value);`},
 			{Code: `namespace Runtime { export var value; var value = 1; consume(value); }`},
+			// Multiple block-scoped unassigned declarations force auto-scoped
+			// References lookups before the later assignments are visited.
+			{Code: `function f() { let a; let b; a = 1; b = 2; return a + b; }`},
+			{Code: `function f(flag: boolean) { if (flag) { let a; let b; ({ a } = get()); b += 1; return a + b; } }`},
+			{Code: `function f(flag: boolean) { if (flag) { var a; var b; } a = 1; b = 2; return a + b; }`},
 			{Code: `namespace Runtime { var value; export var value = 1; consume(value); }`},
 			{Code: `export var value; var value; value = 1; consume(value);`},
 			{Code: `var value; var value; value = 1; var value; consume(value);`},
@@ -601,6 +606,18 @@ func TestNoUnassignedVarsRefStoreEdges(t *testing.T) {
 				Code: `namespace Runtime { let value; export { value as alias }; }`,
 				Errors: []rule_tester.InvalidTestCaseError{
 					unassignedError("value", 1, 25, 1, 30),
+				},
+			},
+			{
+				Code: `function f() { let a; let b; b = 1; return a + b; }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					unassignedError("a", 1, 20, 1, 21),
+				},
+			},
+			{
+				Code: `function f(k: number) { switch (k) { case 1: let a; let b; b = 1; consume(a, b); break; } }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					unassignedError("a", 1, 50, 1, 51),
 				},
 			},
 		},

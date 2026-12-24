@@ -46,11 +46,12 @@ var _ rule.RefStoreBackend = (*RefStore)(nil)
 // identifiers. A RefStore belongs to one lintFile invocation and is therefore
 // used serially by that file's rule initializers and listeners.
 type RefStore struct {
-	sourceFile *ast.SourceFile
-	resolver   binder.NameResolver
-	tc         *checker.Checker
-	init       RefStoreInit
-	walked     bool
+	sourceFile    *ast.SourceFile
+	resolver      binder.NameResolver
+	tc            *checker.Checker
+	init          RefStoreInit
+	walked        bool
+	subtreeWalked int
 	// candidates maps identifier text to the reference-position identifiers
 	// still awaiting resolution; entries move into refs on first query.
 	candidates map[string][]*ast.Node
@@ -102,6 +103,14 @@ func (s *RefStore) References(sym *ast.Symbol) []*ast.Node {
 		return nil
 	}
 	if !s.walked {
+		if container := s.confinedContainer(sym); container != nil {
+			if span := container.End() - container.Pos(); span <= 0 {
+				return nil
+			} else if fileSpan := s.sourceFile.End(); fileSpan <= 0 || s.subtreeWalked+span <= fileSpan {
+				s.subtreeWalked += span
+				return s.referencesInConfinedContainer(sym, container)
+			}
+		}
 		s.walked = true
 		s.collectCandidates()
 	}
@@ -122,6 +131,94 @@ func (s *RefStore) References(sym *ast.Symbol) []*ast.Node {
 	return s.refs[sym]
 }
 
+func (s *RefStore) resolveCandidateSymbol(id *ast.Node) *ast.Symbol {
+	meaning := referenceMeaning(id)
+	target, skippedBarrier := s.binderReferenceSymbol(id, meaning)
+	if target == nil {
+		return s.checkerReferenceSymbol(id, meaning, skippedBarrier)
+	}
+	return s.mergedSymbol(target, meaning)
+}
+
+func (s *RefStore) referencesInConfinedContainer(sym *ast.Symbol, container *ast.Node) []*ast.Node {
+	name := sym.Name()
+	var result []*ast.Node
+	var visit func(n *ast.Node) bool
+	visit = func(n *ast.Node) bool {
+		if n.Kind == ast.KindIdentifier {
+			if n.Text() == name && scope.IsReferenceIdentifier(n) && s.resolveCandidateSymbol(n) == sym {
+				result = append(result, n)
+			}
+			return false
+		}
+		n.ForEachChild(visit)
+		return false
+	}
+	visit(container)
+	return result
+}
+
+// confinedContainer returns the non-program AST container whose Locals table
+// exclusively owns sym when every declaration of sym is authored inside it,
+// guaranteeing no identifier outside that subtree can reference sym. Returns
+// nil for file-level, exported, namespace, member, ambient, merged, or
+// checker-synthesized symbols.
+func (s *RefStore) confinedContainer(sym *ast.Symbol) *ast.Node {
+	if s.sourceFile == nil || sym == nil || sym.ExportSymbol() != nil || sym.Parent() != nil {
+		return nil
+	}
+	const nonLocalFlags = ast.SymbolFlagsModule | ast.SymbolFlagsExportValue |
+		ast.SymbolFlagsProperty | ast.SymbolFlagsMethod | ast.SymbolFlagsAccessor |
+		ast.SymbolFlagsEnumMember | ast.SymbolFlagsSignature |
+		ast.SymbolFlagsConstructor | ast.SymbolFlagsTransient
+	if sym.Flags()&nonLocalFlags != 0 {
+		return nil
+	}
+	if s.resolver.Globals != nil && s.resolver.Globals.Get(sym.Name()) == sym {
+		return nil
+	}
+	decls := sym.Declarations()
+	if len(decls) == 0 {
+		return nil
+	}
+	first := decls[0]
+	if !isAuthoredDeclarationNode(first) || ast.GetSourceFileOfNode(first) != s.sourceFile {
+		return nil
+	}
+	name := sym.Name()
+	var container *ast.Node
+	for cur := first.Parent; cur != nil; cur = cur.Parent {
+		if locals := cur.Locals(); locals != nil && locals.Get(name) == sym {
+			container = cur
+			break
+		}
+	}
+	if container == nil || !isConfinedLocalContainer(container) {
+		return nil
+	}
+	for _, decl := range decls[1:] {
+		if !isAuthoredDeclarationNode(decl) || ast.GetSourceFileOfNode(decl) != s.sourceFile ||
+			!ast.IsNodeDescendantOf(decl, container) {
+			return nil
+		}
+	}
+	return container
+}
+
+func isConfinedLocalContainer(node *ast.Node) bool {
+	switch node.Kind {
+	case ast.KindBlock, ast.KindCatchClause,
+		ast.KindForStatement, ast.KindForInStatement, ast.KindForOfStatement,
+		ast.KindCaseBlock,
+		ast.KindFunctionDeclaration, ast.KindFunctionExpression, ast.KindArrowFunction,
+		ast.KindMethodDeclaration, ast.KindConstructor,
+		ast.KindGetAccessor, ast.KindSetAccessor,
+		ast.KindClassStaticBlockDeclaration:
+		return true
+	}
+	return false
+}
+
 // resolvePending resolves every not-yet-resolved candidate identifier spelled
 // name and files each one under the symbol it references. Candidates the
 // binder scope walk can't place fall back to the TypeChecker when one is
@@ -133,14 +230,7 @@ func (s *RefStore) resolvePending(name string) {
 	}
 	delete(s.candidates, name)
 	for _, id := range pending {
-		meaning := referenceMeaning(id)
-		target, skippedBarrier := s.binderReferenceSymbol(id, meaning)
-		if target == nil {
-			target = s.checkerReferenceSymbol(id, meaning, skippedBarrier)
-		} else {
-			target = s.mergedSymbol(target, meaning)
-		}
-		if target != nil {
+		if target := s.resolveCandidateSymbol(id); target != nil {
 			s.refs[target] = append(s.refs[target], id)
 		}
 	}
