@@ -17,10 +17,15 @@
 package yoda
 
 import (
+	"fmt"
 	"reflect"
+	"runtime"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/binder"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
@@ -28,6 +33,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
+	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
 func TestYodaExtras(t *testing.T) {
@@ -910,5 +916,101 @@ func TestYodaExtrasEditDemand(t *testing.T) {
 	}
 	if len(all.Fixes()) != 1 || all.Fixes()[0].Text != "a > 1" {
 		t.Fatalf("all-edits fix = %#v, want a single fix replacing with %q", all.Fixes(), "a > 1")
+	}
+}
+
+func TestYodaRepeatedTokenSearchLinear(t *testing.T) {
+	for _, shape := range []string{"logical chain", "parameter defaults"} {
+		var rule2048, rule4096 uint64
+		for _, count := range []int{2048, 4096} {
+			var b strings.Builder
+			if shape == "logical chain" {
+				b.WriteString("const ok = ")
+				for i := range count {
+					if i > 0 {
+						b.WriteString(" || ")
+					}
+					fmt.Fprintf(&b, "%d === x", i)
+				}
+				b.WriteString(";")
+			} else {
+				b.WriteString("function f(")
+				for i := range count {
+					if i > 0 {
+						b.WriteString(", ")
+					}
+					fmt.Fprintf(&b, "p%d = %d === x", i, i)
+				}
+				b.WriteString(") {}")
+			}
+			code := b.String()
+			sf := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/example.js", PathKey: "/example.js"}, code, core.ScriptKindJS)
+			if len(sf.Diagnostics()) != 0 {
+				t.Fatal("parse error", sf.Diagnostics())
+			}
+			binder.BindSourceFile(sf)
+			comments := ruleruntime.NewCommentStore(sf)
+			fixes := 0
+			var positions []int
+			ctx := rule.RuleContext{SourceFile: sf, Comments: comments, DisableManager: ruleruntime.NewDisableManager(sf, comments)}.
+				WithFileCache(rule.NewFileCacheWithEnvironment("/", nil)).
+				WithDiagnosticConsumer(YodaRule.Name, rule.SeverityError, rule.DiagnosticConsumer{
+					Demand: rule.EditDemandAutofix,
+					Report: func(d rule.RuleDiagnostic) {
+						if len(d.Fixes()) != 1 || d.Fixes()[0].Text != "x === "+strconv.Itoa(fixes) {
+							t.Fatalf("unexpected fix %d %v", fixes, d.Fixes())
+						}
+						positions = append(positions, d.Range.Pos())
+						fixes++
+					},
+				})
+			listeners := YodaRule.Run(ctx, nil)
+			var visit func(*ast.Node) bool
+			visit = func(n *ast.Node) bool {
+				if f := listeners[n.Kind]; f != nil {
+					f(n)
+				}
+				n.ForEachChild(visit)
+				return false
+			}
+			runtime.GC()
+			var start, afterRule, afterLookups runtime.MemStats
+			runtime.ReadMemStats(&start)
+			visit(sf.AsNode())
+			runtime.ReadMemStats(&afterRule)
+			if fixes != count {
+				t.Fatalf("want %d fixes, got %d", count, fixes)
+			}
+			// Isolate root TokenBeforePosition lookups from rule work.
+			for _, pos := range positions {
+				if _, ok := utils.TokenBeforePosition(sf, pos); !ok {
+					t.Fatalf("no token before %d", pos)
+				}
+			}
+			runtime.ReadMemStats(&afterLookups)
+			ruleDelta := afterRule.TotalAlloc - start.TotalAlloc
+			lookupDelta := afterLookups.TotalAlloc - afterRule.TotalAlloc
+			t.Logf("%s, %d bytes, %d fixes, rule pass %.2f MiB, token lookups alone %.2f MiB",
+				shape, len(code), count, float64(ruleDelta)/(1<<20), float64(lookupDelta)/(1<<20))
+			if lookupDelta > 16*1024*1024 {
+				t.Fatalf("%s (%d): isolated TokenBeforePosition allocated %.2f MiB, want <= 16 MiB",
+					shape, count, float64(lookupDelta)/(1<<20))
+			}
+			if count == 2048 {
+				rule2048 = ruleDelta
+			} else {
+				rule4096 = ruleDelta
+			}
+		}
+		// Previous quadratic regression reached ~209 MiB at 4,096 comparisons;
+		// allocations must now stay bounded and linear.
+		if rule4096 > 32*1024*1024 {
+			t.Fatalf("%s: 4096-comparison rule pass allocated %.2f MiB, want <= 32 MiB",
+				shape, float64(rule4096)/(1<<20))
+		}
+		if rule2048 > 0 && rule4096 > rule2048*3 {
+			t.Fatalf("%s: rule pass allocations grew faster than linearly: 2048=%.2f MiB, 4096=%.2f MiB",
+				shape, float64(rule2048)/(1<<20), float64(rule4096)/(1<<20))
+		}
 	}
 }

@@ -132,7 +132,9 @@ func (st *tokenSearchState) lastTokenInGap(
 			break
 		}
 		pos = tokenEnd
-		s.Scan()
+		if pos < gapEnd && pos < searchPos {
+			s.Scan()
+		}
 	}
 	if !found {
 		return SourceToken{}, false
@@ -326,6 +328,105 @@ func (st *tokenSearchState) previousTokenInSegments(
 	return SourceToken{}, false
 }
 
+func hasNonReparsedNode(nodes []*ast.Node) bool {
+	for _, n := range nodes {
+		if n.Flags&ast.NodeFlagsReparsed == 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// previousTokenInBinaryExpression handles BinaryExpression without touching
+// st.children and iteratively tail-loops through left-associated chains (such
+// as long `||`, `&&`, `+`, or `,` expressions) in O(1) stack depth and 0 B
+// heap allocations.
+func (st *tokenSearchState) previousTokenInBinaryExpression(
+	sourceFile *ast.SourceFile,
+	node *ast.Node,
+	searchPos int,
+) (SourceToken, bool) {
+	cur := node
+	for {
+		bin := cur.AsBinaryExpression()
+		if (bin.Modifiers() != nil && hasNonReparsedNode(bin.Modifiers().Nodes)) ||
+			(bin.Type != nil && bin.Type.Flags&ast.NodeFlagsReparsed == 0) {
+			segs := [5]childSegment{
+				modifierSegment(bin.Modifiers()),
+				singleSegment(bin.Left),
+				singleSegment(bin.Type),
+				singleSegment(bin.OperatorToken),
+				singleSegment(bin.Right),
+			}
+			return st.previousTokenInSegments(sourceFile, segs[:], cur.Pos(), cur.End(), searchPos)
+		}
+
+		nextPos := cur.End()
+		if right := bin.Right; right != nil && right.Flags&ast.NodeFlagsReparsed == 0 {
+			if right.Pos() >= searchPos {
+				nextPos = right.Pos()
+			} else {
+				if right.End() < nextPos && right.End() < searchPos {
+					if tok, ok := st.lastTokenInGap(sourceFile, right.End(), nextPos, searchPos); ok {
+						return tok, true
+					}
+				}
+				if right.Pos() < right.End() {
+					if tok, ok := st.previousTokenBeforeNode(sourceFile, right, searchPos); ok {
+						return tok, true
+					}
+				}
+				nextPos = right.Pos()
+			}
+		}
+
+		if op := bin.OperatorToken; op != nil && op.Flags&ast.NodeFlagsReparsed == 0 {
+			if op.Pos() >= searchPos {
+				nextPos = op.Pos()
+			} else {
+				if op.End() < nextPos && op.End() < searchPos {
+					if tok, ok := st.lastTokenInGap(sourceFile, op.End(), nextPos, searchPos); ok {
+						return tok, true
+					}
+				}
+				if op.Pos() < op.End() {
+					if tok, ok := st.previousTokenBeforeNode(sourceFile, op, searchPos); ok {
+						return tok, true
+					}
+				}
+				nextPos = op.Pos()
+			}
+		}
+
+		if left := bin.Left; left != nil && left.Flags&ast.NodeFlagsReparsed == 0 {
+			if left.Pos() >= searchPos {
+				nextPos = left.Pos()
+			} else {
+				if left.End() < nextPos && left.End() < searchPos {
+					if tok, ok := st.lastTokenInGap(sourceFile, left.End(), nextPos, searchPos); ok {
+						return tok, true
+					}
+				}
+				if left.Pos() < left.End() {
+					if left.Kind == ast.KindBinaryExpression && cur.Pos() == left.Pos() {
+						cur = left
+						continue
+					}
+					if tok, ok := st.previousTokenBeforeNode(sourceFile, left, searchPos); ok {
+						return tok, true
+					}
+				}
+				nextPos = left.Pos()
+			}
+		}
+
+		if cur.Pos() < nextPos && cur.Pos() < searchPos {
+			return st.lastTokenInGap(sourceFile, cur.Pos(), nextPos, searchPos)
+		}
+		return SourceToken{}, false
+	}
+}
+
 func (st *tokenSearchState) previousTokenBeforeNode(
 	sourceFile *ast.SourceFile,
 	node *ast.Node,
@@ -470,6 +571,177 @@ func (st *tokenSearchState) previousTokenBeforeNode(
 			listSegment(ed.Members),
 		}
 		return st.previousTokenInSegments(sourceFile, segs[:], node.Pos(), node.End(), searchPos)
+
+	// Iterative binary-expression chain handling (O(1) stack, 0 allocs).
+	case ast.KindBinaryExpression:
+		return st.previousTokenInBinaryExpression(sourceFile, node, searchPos)
+
+	// Parameters-bearing function & signature nodes (exact ForEachChild order).
+	case ast.KindFunctionDeclaration:
+		fn := node.AsFunctionDeclaration()
+		segs := [8]childSegment{
+			modifierSegment(fn.Modifiers()),
+			singleSegment(fn.AsteriskToken),
+			singleSegment(fn.Name()),
+			listSegment(fn.TypeParameters),
+			listSegment(fn.Parameters),
+			singleSegment(fn.Type),
+			singleSegment(fn.FullSignature),
+			singleSegment(fn.Body),
+		}
+		return st.previousTokenInSegments(sourceFile, segs[:], node.Pos(), node.End(), searchPos)
+	case ast.KindFunctionExpression:
+		fn := node.AsFunctionExpression()
+		segs := [8]childSegment{
+			modifierSegment(fn.Modifiers()),
+			singleSegment(fn.AsteriskToken),
+			singleSegment(fn.Name()),
+			listSegment(fn.TypeParameters),
+			listSegment(fn.Parameters),
+			singleSegment(fn.Type),
+			singleSegment(fn.FullSignature),
+			singleSegment(fn.Body),
+		}
+		return st.previousTokenInSegments(sourceFile, segs[:], node.Pos(), node.End(), searchPos)
+	case ast.KindArrowFunction:
+		fn := node.AsArrowFunction()
+		segs := [7]childSegment{
+			modifierSegment(fn.Modifiers()),
+			listSegment(fn.TypeParameters),
+			listSegment(fn.Parameters),
+			singleSegment(fn.Type),
+			singleSegment(fn.FullSignature),
+			singleSegment(fn.EqualsGreaterThanToken),
+			singleSegment(fn.Body),
+		}
+		return st.previousTokenInSegments(sourceFile, segs[:], node.Pos(), node.End(), searchPos)
+	case ast.KindMethodDeclaration:
+		fn := node.AsMethodDeclaration()
+		segs := [9]childSegment{
+			modifierSegment(fn.Modifiers()),
+			singleSegment(fn.AsteriskToken),
+			singleSegment(fn.Name()),
+			singleSegment(fn.PostfixToken),
+			listSegment(fn.TypeParameters),
+			listSegment(fn.Parameters),
+			singleSegment(fn.Type),
+			singleSegment(fn.FullSignature),
+			singleSegment(fn.Body),
+		}
+		return st.previousTokenInSegments(sourceFile, segs[:], node.Pos(), node.End(), searchPos)
+	case ast.KindConstructor:
+		fn := node.AsConstructorDeclaration()
+		segs := [6]childSegment{
+			modifierSegment(fn.Modifiers()),
+			listSegment(fn.TypeParameters),
+			listSegment(fn.Parameters),
+			singleSegment(fn.Type),
+			singleSegment(fn.FullSignature),
+			singleSegment(fn.Body),
+		}
+		return st.previousTokenInSegments(sourceFile, segs[:], node.Pos(), node.End(), searchPos)
+	case ast.KindGetAccessor:
+		fn := node.AsGetAccessorDeclaration()
+		segs := [7]childSegment{
+			modifierSegment(fn.Modifiers()),
+			singleSegment(fn.Name()),
+			listSegment(fn.TypeParameters),
+			listSegment(fn.Parameters),
+			singleSegment(fn.Type),
+			singleSegment(fn.FullSignature),
+			singleSegment(fn.Body),
+		}
+		return st.previousTokenInSegments(sourceFile, segs[:], node.Pos(), node.End(), searchPos)
+	case ast.KindSetAccessor:
+		fn := node.AsSetAccessorDeclaration()
+		segs := [7]childSegment{
+			modifierSegment(fn.Modifiers()),
+			singleSegment(fn.Name()),
+			listSegment(fn.TypeParameters),
+			listSegment(fn.Parameters),
+			singleSegment(fn.Type),
+			singleSegment(fn.FullSignature),
+			singleSegment(fn.Body),
+		}
+		return st.previousTokenInSegments(sourceFile, segs[:], node.Pos(), node.End(), searchPos)
+	case ast.KindCallSignature:
+		sig := node.AsCallSignatureDeclaration()
+		segs := [3]childSegment{
+			listSegment(sig.TypeParameters),
+			listSegment(sig.Parameters),
+			singleSegment(sig.Type),
+		}
+		return st.previousTokenInSegments(sourceFile, segs[:], node.Pos(), node.End(), searchPos)
+	case ast.KindConstructSignature:
+		sig := node.AsConstructSignatureDeclaration()
+		segs := [3]childSegment{
+			listSegment(sig.TypeParameters),
+			listSegment(sig.Parameters),
+			singleSegment(sig.Type),
+		}
+		return st.previousTokenInSegments(sourceFile, segs[:], node.Pos(), node.End(), searchPos)
+	case ast.KindMethodSignature:
+		sig := node.AsMethodSignatureDeclaration()
+		segs := [6]childSegment{
+			modifierSegment(sig.Modifiers()),
+			singleSegment(sig.Name()),
+			singleSegment(sig.PostfixToken),
+			listSegment(sig.TypeParameters),
+			listSegment(sig.Parameters),
+			singleSegment(sig.Type),
+		}
+		return st.previousTokenInSegments(sourceFile, segs[:], node.Pos(), node.End(), searchPos)
+	case ast.KindFunctionType:
+		sig := node.AsFunctionTypeNode()
+		segs := [3]childSegment{
+			listSegment(sig.TypeParameters),
+			listSegment(sig.Parameters),
+			singleSegment(sig.Type),
+		}
+		return st.previousTokenInSegments(sourceFile, segs[:], node.Pos(), node.End(), searchPos)
+	case ast.KindConstructorType:
+		sig := node.AsConstructorTypeNode()
+		segs := [4]childSegment{
+			modifierSegment(sig.Modifiers()),
+			listSegment(sig.TypeParameters),
+			listSegment(sig.Parameters),
+			singleSegment(sig.Type),
+		}
+		return st.previousTokenInSegments(sourceFile, segs[:], node.Pos(), node.End(), searchPos)
+
+	// Common fixed-child expression wrappers (avoid st.children churn in deep chains).
+	case ast.KindParenthesizedExpression:
+		segs := [1]childSegment{singleSegment(node.AsParenthesizedExpression().Expression)}
+		return st.previousTokenInSegments(sourceFile, segs[:], node.Pos(), node.End(), searchPos)
+	case ast.KindPrefixUnaryExpression:
+		segs := [1]childSegment{singleSegment(node.AsPrefixUnaryExpression().Operand)}
+		return st.previousTokenInSegments(sourceFile, segs[:], node.Pos(), node.End(), searchPos)
+	case ast.KindPropertyAccessExpression:
+		pa := node.AsPropertyAccessExpression()
+		segs := [3]childSegment{
+			singleSegment(pa.Expression),
+			singleSegment(pa.QuestionDotToken),
+			singleSegment(pa.Name()),
+		}
+		return st.previousTokenInSegments(sourceFile, segs[:], node.Pos(), node.End(), searchPos)
+	case ast.KindElementAccessExpression:
+		ea := node.AsElementAccessExpression()
+		segs := [3]childSegment{
+			singleSegment(ea.Expression),
+			singleSegment(ea.QuestionDotToken),
+			singleSegment(ea.ArgumentExpression),
+		}
+		return st.previousTokenInSegments(sourceFile, segs[:], node.Pos(), node.End(), searchPos)
+	case ast.KindConditionalExpression:
+		ce := node.AsConditionalExpression()
+		segs := [5]childSegment{
+			singleSegment(ce.Condition),
+			singleSegment(ce.QuestionToken),
+			singleSegment(ce.WhenTrue),
+			singleSegment(ce.ColonToken),
+			singleSegment(ce.WhenFalse),
+		}
+		return st.previousTokenInSegments(sourceFile, segs[:], node.Pos(), node.End(), searchPos)
 	}
 
 	base := len(st.children)
@@ -579,6 +851,54 @@ func TokenBeforePosition(sourceFile *ast.SourceFile, pos int) (SourceToken, bool
 	return PreviousTokenBefore(sourceFile, sourceFile.AsNode(), pos)
 }
 
+// TokenBeforeNode returns the last non-trivia parser token before node,
+// matching TokenBeforePosition(sourceFile, TrimNodeTextRange(sourceFile, node).Pos())
+// while climbing from node.Parent upward instead of descending from the file
+// root. Falls back to TokenBeforePosition for reparsed, JSDoc, or detached
+// nodes whose parent chain does not reach sourceFile.
+func TokenBeforeNode(sourceFile *ast.SourceFile, node *ast.Node) (SourceToken, bool) {
+	if sourceFile == nil || node == nil {
+		return SourceToken{}, false
+	}
+	if node.Flags&(ast.NodeFlagsReparsed|ast.NodeFlagsJSDoc) != 0 {
+		return TokenBeforePosition(sourceFile, TrimNodeTextRange(sourceFile, node).Pos())
+	}
+	limit := node.Pos()
+	if limit <= 0 {
+		return SourceToken{}, false
+	}
+
+	var st *tokenSearchState
+	cur := node
+	for cur.Parent != nil {
+		parent := cur.Parent
+		if parent.Flags&(ast.NodeFlagsReparsed|ast.NodeFlagsJSDoc) != 0 {
+			if st != nil {
+				releaseTokenSearchState(st)
+			}
+			return TokenBeforePosition(sourceFile, TrimNodeTextRange(sourceFile, node).Pos())
+		}
+		if parent.Pos() < limit {
+			if st == nil {
+				st = acquireTokenSearchState()
+			}
+			if tok, ok := st.previousTokenBeforeNode(sourceFile, parent, limit); ok {
+				releaseTokenSearchState(st)
+				return tok, true
+			}
+			limit = parent.Pos()
+		}
+		cur = parent
+	}
+	if st != nil {
+		releaseTokenSearchState(st)
+	}
+	if cur != sourceFile.AsNode() {
+		return TokenBeforePosition(sourceFile, TrimNodeTextRange(sourceFile, node).Pos())
+	}
+	return SourceToken{}, false
+}
+
 // PreviousTokenBefore returns the last token in node whose end is not after pos.
 // It walks the parsed tree in reverse order using a pooled scanner for
 // inter-child gaps, achieving O(log W + depth) without calling
@@ -610,30 +930,31 @@ func PreviousTokenBefore(sourceFile *ast.SourceFile, node *ast.Node, pos int) (S
 	return tok, ok
 }
 
-// NeedsLeadingSpaceBefore reports whether inserting or replacing with
-// replacement at pos in sourceFile would merge with the immediately preceding
-// non-trivia token (when no whitespace or comment separates that token from pos).
-func NeedsLeadingSpaceBefore(sourceFile *ast.SourceFile, pos int, replacement string) bool {
-	if sourceFile == nil || pos <= 0 || replacement == "" {
-		return false
-	}
-	src := sourceFile.Text()
-	if pos > len(src) {
-		return false
+func canSkipLeadingSpaceCheck(src string, pos int, replacement string) bool {
+	if pos <= 0 || replacement == "" || pos > len(src) {
+		return true
 	}
 	// Fast path: when whitespace or a line terminator immediately precedes pos,
 	// no non-trivia token can touch pos, avoiding an AST/token lookup.
 	switch src[pos-1] {
 	case ' ', '\t', '\n', '\r', '\v', '\f':
-		return false
+		return true
 	default:
 		if src[pos-1] >= utf8.RuneSelf {
 			if prevRune, _ := utf8.DecodeLastRuneInString(src[:pos]); ecmascript.IsWhiteSpaceOrLineTerminator(prevRune) {
-				return false
+				return true
 			}
 		}
 	}
-	if firstRune, _ := utf8.DecodeRuneInString(replacement); ecmascript.IsWhiteSpaceOrLineTerminator(firstRune) {
+	firstRune, _ := utf8.DecodeRuneInString(replacement)
+	return ecmascript.IsWhiteSpaceOrLineTerminator(firstRune)
+}
+
+// NeedsLeadingSpaceBefore reports whether inserting or replacing with
+// replacement at pos in sourceFile would merge with the immediately preceding
+// non-trivia token (when no whitespace or comment separates that token from pos).
+func NeedsLeadingSpaceBefore(sourceFile *ast.SourceFile, pos int, replacement string) bool {
+	if sourceFile == nil || canSkipLeadingSpaceCheck(sourceFile.Text(), pos, replacement) {
 		return false
 	}
 	before, ok := TokenBeforePosition(sourceFile, pos)
@@ -646,8 +967,12 @@ func SafeReplacementText(sourceFile *ast.SourceFile, node *ast.Node, replacement
 	nodeRange := TrimNodeTextRange(sourceFile, node)
 	output := replacement
 
-	if NeedsLeadingSpaceBefore(sourceFile, nodeRange.Pos(), output) {
-		output = " " + output
+	if sourceFile != nil && !canSkipLeadingSpaceCheck(sourceFile.Text(), nodeRange.Pos(), output) {
+		if before, ok := TokenBeforeNode(sourceFile, node); ok &&
+			before.End == nodeRange.Pos() &&
+			!CanTokenTextsBeAdjacent(before.Text, output) {
+			output = " " + output
+		}
 	}
 
 	if output != "" {

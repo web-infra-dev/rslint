@@ -49,7 +49,7 @@ func SpaceAroundKeywordFixes(sourceFile *ast.SourceFile, node *ast.Node) []rule.
 	// Problematic keyword tokens are lowercase ASCII words; skip token scanning
 	// unless the adjacent byte can end/start one.
 	if textRange.Pos() > 0 && textRange.Pos() <= len(sourceText) && isASCIILower(sourceText[textRange.Pos()-1]) {
-		if before, ok := TokenBeforePosition(sourceFile, textRange.Pos()); ok &&
+		if before, ok := TokenBeforeNode(sourceFile, outer); ok &&
 			before.End == textRange.Pos() && isProblematicKeywordToken(before) {
 			fixes = append(fixes, rule.RuleFixReplaceRange(
 				core.NewTextRange(textRange.Pos(), textRange.Pos()),
@@ -88,7 +88,7 @@ func ReturnOrThrowParenthesesFixes(sourceFile *ast.SourceFile, node *ast.Node, o
 	if !ok || IsSameLine(sourceFile, keyword.Start, operandStart) {
 		return nil
 	}
-	last, ok := TokenBeforePosition(sourceFile, parent.End())
+	last, ok := PreviousTokenBefore(sourceFile, parent, parent.End())
 	end := parent.End()
 	if ok && last.Kind == ast.KindSemicolonToken {
 		end = last.Start
