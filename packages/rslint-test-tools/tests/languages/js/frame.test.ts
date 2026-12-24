@@ -789,7 +789,14 @@ describe('decoded data ownership', () => {
       }
     };
     visit(ast);
-    expect(Object.hasOwn(ast, 'parent')).toBe(false);
+    expect(Object.hasOwn(ast, 'parent')).toBe(true);
+    expect(ast.parent).toBeNull();
+    expect(Object.getOwnPropertyDescriptor(ast, 'parent')).toEqual({
+      value: null,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
     bytes.fill(0);
     expect(ast.type).toBe('Program');
     const program = ast as ESTreeNode & {

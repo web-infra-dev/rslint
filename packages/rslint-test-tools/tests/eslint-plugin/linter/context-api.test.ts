@@ -519,6 +519,85 @@ describe('N4-b: sourceCode.getAncestors via node.parent chain', () => {
     );
     expect(obs.value).toBe('undefined');
   });
+
+  test('Program.parent is null (aligned with ESLint Traverser)', () => {
+    let astParentInCreate: unknown = 'unset';
+    let astHasOwnParentInCreate = false;
+    let programParent: unknown = 'unset';
+    let programHasOwnParent = false;
+    let programParentDescriptor: PropertyDescriptor | undefined;
+    let programAncestors: unknown[] | undefined;
+    let walkedRootType: string | undefined;
+    const selectorHits: string[] = [];
+
+    const loaded = loadWithRule((ctx) => {
+      astParentInCreate = ctx.sourceCode.ast.parent;
+      astHasOwnParentInCreate = Object.hasOwn(ctx.sourceCode.ast, 'parent');
+      return {
+        Program(node) {
+          programParent = node.parent;
+          programHasOwnParent = Object.hasOwn(node, 'parent');
+          programParentDescriptor = Object.getOwnPropertyDescriptor(
+            node,
+            'parent',
+          );
+          programAncestors = ctx.sourceCode.getAncestors(node);
+        },
+        Literal(node) {
+          let cur = node;
+          while (cur.parent !== null) {
+            cur = cur.parent!;
+          }
+          walkedRootType = cur.type;
+        },
+        'Program[parent=null]'() {
+          selectorHits.push('Program[parent=null]');
+        },
+        'Program[parent!=null]'() {
+          selectorHits.push('Program[parent!=null]');
+        },
+        '[parent=null]'(node) {
+          selectorHits.push(`[parent=null]:${node.type}`);
+        },
+        '[parent!=null]'(node) {
+          selectorHits.push(`[parent!=null]:${node.type}`);
+        },
+      };
+    });
+
+    const result = lintFile(
+      {
+        filePath: 'program-parent.js',
+        text: 'let a = 1;',
+        rules: { 'stub/probe': { options: [] } },
+        collectFixes: false,
+        suggestionsMode: 'off',
+      },
+      loaded,
+    );
+
+    expect(result.ruleErrors).toBeUndefined();
+    expect(astHasOwnParentInCreate).toBe(true);
+    expect(astParentInCreate).toBeNull();
+    expect(programHasOwnParent).toBe(true);
+    expect(programParent).toBeNull();
+    expect(programParentDescriptor).toEqual({
+      value: null,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+    expect(programAncestors).toEqual([]);
+    expect(walkedRootType).toBe('Program');
+    expect(selectorHits).toEqual([
+      '[parent=null]:Program',
+      'Program[parent=null]',
+      '[parent!=null]:VariableDeclaration',
+      '[parent!=null]:VariableDeclarator',
+      '[parent!=null]:Identifier',
+      '[parent!=null]:Literal',
+    ]);
+  });
 });
 
 // ────────────────────────────────────────────────────────────────

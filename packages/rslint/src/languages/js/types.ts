@@ -5,7 +5,7 @@ export interface ESTreeNode {
   type: string;
   range: [number, number];
   loc: SourceLocation;
-  parent?: ESTreeNode;
+  parent?: ESTreeNode | null;
   [key: string]: unknown;
 }
 
