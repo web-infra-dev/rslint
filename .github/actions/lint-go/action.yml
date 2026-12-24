@@ -25,12 +25,15 @@ runs:
         go-version: ${{ inputs.go-version }}
         cache-name: ci-go-lint
 
+    - name: Test Go package selector
+      shell: bash
+      run: go test -count=1 ./.github/actions/select-go-packages
+
     - name: Select Go lint packages
       id: selection
       shell: bash
       env:
         GO_LINT_MODE: ${{ inputs.mode }}
-        ACTION_PATH: ${{ github.action_path }}
       run: |
         targets="$RUNNER_TEMP/go-lint-packages.txt"
         changed="$RUNNER_TEMP/go-lint-changed-inputs.txt"
@@ -41,15 +44,16 @@ runs:
         GO_CHANGED_FILES
         mode=full
         if [[ "$GO_LINT_MODE" == affected ]] && [[ -n $(cat "$changed") ]]; then
-          if go list -json ./cmd/... ./internal/... > "$metadata" &&
-             go run "$ACTION_PATH/select_lint_packages.go" "$changed" "$metadata" > "$targets"; then
+          # Use -test so Go resolves TestEmbedFiles / XTestEmbedFiles outside testdata/.
+          if go list -test -json ./cmd/... ./internal/... > "$metadata" &&
+             go run ./.github/actions/select-go-packages -mode=lint "$changed" "$metadata" > "$targets"; then
             if [[ ! -s "$targets" ]]; then
               mode=skip
             else
-              total_packages=$(jq -s 'length' "$metadata")
+              total_packages=$(jq -s '[.[] | select(.ForTest == null and ((.Match // []) | length > 0))] | length' "$metadata")
               selected_packages=$(wc -l < "$targets" | tr -d ' ')
               args_bytes=$(wc -c < "$targets" | tr -d ' ')
-              if [[ "$selected_packages" -lt 500 && $((selected_packages * 2)) -lt "$total_packages" && "$args_bytes" -le 32768 ]]; then
+              if [[ $((selected_packages * 2)) -lt "$total_packages" && "$args_bytes" -le 32768 ]]; then
                 mode=affected
               else
                 echo "Affected package set is broad (${selected_packages}/${total_packages}); running full Go lint."
@@ -60,7 +64,7 @@ runs:
           fi
         fi
         if [[ "$mode" == full ]]; then
-          printf '%s\n' './cmd/...' './internal/...' > "$targets"
+          printf '%s\n' './cmd/...' './internal/...' './.github/actions/select-go-packages' > "$targets"
         fi
         if [[ "$mode" == skip ]]; then
           args=''
