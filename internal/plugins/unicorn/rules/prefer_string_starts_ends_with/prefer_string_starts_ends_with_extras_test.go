@@ -7,11 +7,13 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/binder"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_string_starts_ends_with"
+	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/unicornutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
@@ -595,10 +597,12 @@ func TestPreferStringStartsEndsWithTypeAliases(t *testing.T) {
 	}
 }
 
-func TestPreferStringStartsEndsWithSyntacticNonStringWithholdsAutofix(t *testing.T) {
+func TestPreferStringStartsEndsWithAutofixVetoSafety(t *testing.T) {
 	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t,
 		&prefer_string_starts_ends_with.PreferStringStartsEndsWithRule, nil,
 		[]rule_tester.InvalidTestCase{
+			// Disabled ES5 immutable globals still evaluate to non-string values
+			// via the lazy autofix-veto evaluator and must withhold unsafe autofixes.
 			{
 				Code:     "/* global NaN:off */ /^a/.test(!NaN);",
 				FileName: "file.js",
@@ -618,41 +622,505 @@ func TestPreferStringStartsEndsWithSyntacticNonStringWithholdsAutofix(t *testing
 				}},
 			},
 			{
-				Code:     "/^a/.test(a === b);",
+				Code:     "/* global NaN:off */ const flag = !NaN; /^a/.test(flag);",
 				FileName: "file.js",
 				Output:   []string{},
 				Errors: []rule_tester.InvalidTestCaseError{{
 					MessageId: "prefer-starts-with",
 					Message:   "Prefer `String#startsWith()` over a regex with `^`.",
 					Line:      1,
-					Column:    1,
+					Column:    41,
 					EndLine:   1,
-					EndColumn: 19,
+					EndColumn: 56,
 					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
-						{MessageId: "useStringCasting", Output: "String(a === b).startsWith('a');"},
-						{MessageId: "useOptionalChaining", Output: "(a === b)?.startsWith('a');"},
-						{MessageId: "useNullishCoalescing", Output: "((a === b) ?? '').startsWith('a');"},
+						{MessageId: "useStringCasting", Output: "/* global NaN:off */ const flag = !NaN; String(flag).startsWith('a');"},
+						{MessageId: "useOptionalChaining", Output: "/* global NaN:off */ const flag = !NaN; flag?.startsWith('a');"},
+						{MessageId: "useNullishCoalescing", Output: "/* global NaN:off */ const flag = !NaN; (flag ?? '').startsWith('a');"},
 					},
 				}},
 			},
 			{
-				Code:     "/^a/.test(void foo);",
+				Code:     "/* global NaN:off */ const flag = !NaN; /a$/.test(flag);",
+				FileName: "file.js",
+				Output:   []string{},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "prefer-ends-with",
+					Message:   "Prefer `String#endsWith()` over a regex with `$`.",
+					Line:      1,
+					Column:    41,
+					EndLine:   1,
+					EndColumn: 56,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{MessageId: "useStringCasting", Output: "/* global NaN:off */ const flag = !NaN; String(flag).endsWith('a');"},
+						{MessageId: "useOptionalChaining", Output: "/* global NaN:off */ const flag = !NaN; flag?.endsWith('a');"},
+						{MessageId: "useNullishCoalescing", Output: "/* global NaN:off */ const flag = !NaN; (flag ?? '').endsWith('a');"},
+					},
+				}},
+			},
+			{
+				Code:     "/* global NaN:off */ /^a/.test(NaN + 0);",
 				FileName: "file.js",
 				Output:   []string{},
 				Errors: []rule_tester.InvalidTestCaseError{{
 					MessageId: "prefer-starts-with",
 					Message:   "Prefer `String#startsWith()` over a regex with `^`.",
 					Line:      1,
-					Column:    1,
+					Column:    22,
 					EndLine:   1,
-					EndColumn: 20,
+					EndColumn: 40,
 					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
-						{MessageId: "useStringCasting", Output: "String(void foo).startsWith('a');"},
-						{MessageId: "useOptionalChaining", Output: "(void foo)?.startsWith('a');"},
-						{MessageId: "useNullishCoalescing", Output: "(void foo ?? '').startsWith('a');"},
+						{MessageId: "useStringCasting", Output: "/* global NaN:off */ String(NaN + 0).startsWith('a');"},
+						{MessageId: "useOptionalChaining", Output: "/* global NaN:off */ (NaN + 0)?.startsWith('a');"},
+						{MessageId: "useNullishCoalescing", Output: "/* global NaN:off */ ((NaN + 0) ?? '').startsWith('a');"},
+					},
+				}},
+			},
+			{
+				Code:     "/* global NaN:off */ /a$/.test([NaN][0]);",
+				FileName: "file.js",
+				Output:   []string{},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "prefer-ends-with",
+					Message:   "Prefer `String#endsWith()` over a regex with `$`.",
+					Line:      1,
+					Column:    22,
+					EndLine:   1,
+					EndColumn: 41,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{MessageId: "useStringCasting", Output: "/* global NaN:off */ String([NaN][0]).endsWith('a');"},
+						{MessageId: "useOptionalChaining", Output: "/* global NaN:off */ [NaN][0]?.endsWith('a');"},
+						{MessageId: "useNullishCoalescing", Output: "/* global NaN:off */ ([NaN][0] ?? '').endsWith('a');"},
+					},
+				}},
+			},
+			{
+				Code:     "/* global undefined:off */ /^a/.test(undefined);",
+				FileName: "file.js",
+				Output:   []string{},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "prefer-starts-with",
+					Message:   "Prefer `String#startsWith()` over a regex with `^`.",
+					Line:      1,
+					Column:    28,
+					EndLine:   1,
+					EndColumn: 48,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{MessageId: "useStringCasting", Output: "/* global undefined:off */ String(undefined).startsWith('a');"},
+						{MessageId: "useOptionalChaining", Output: "/* global undefined:off */ undefined?.startsWith('a');"},
+						{MessageId: "useNullishCoalescing", Output: "/* global undefined:off */ (undefined ?? '').startsWith('a');"},
+					},
+				}},
+			},
+			{
+				Code:     "/* global undefined:off */ const u = undefined; /^a/.test(u);",
+				FileName: "file.js",
+				Output:   []string{},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "prefer-starts-with",
+					Message:   "Prefer `String#startsWith()` over a regex with `^`.",
+					Line:      1,
+					Column:    49,
+					EndLine:   1,
+					EndColumn: 61,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{MessageId: "useStringCasting", Output: "/* global undefined:off */ const u = undefined; String(u).startsWith('a');"},
+						{MessageId: "useOptionalChaining", Output: "/* global undefined:off */ const u = undefined; u?.startsWith('a');"},
+						{MessageId: "useNullishCoalescing", Output: "/* global undefined:off */ const u = undefined; (u ?? '').startsWith('a');"},
+					},
+				}},
+			},
+			{
+				Code:     "/* global undefined:off */ /^a/.test(undefined + 1);",
+				FileName: "file.js",
+				Output:   []string{},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "prefer-starts-with",
+					Message:   "Prefer `String#startsWith()` over a regex with `^`.",
+					Line:      1,
+					Column:    28,
+					EndLine:   1,
+					EndColumn: 52,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{MessageId: "useStringCasting", Output: "/* global undefined:off */ String(undefined + 1).startsWith('a');"},
+						{MessageId: "useOptionalChaining", Output: "/* global undefined:off */ (undefined + 1)?.startsWith('a');"},
+						{MessageId: "useNullishCoalescing", Output: "/* global undefined:off */ ((undefined + 1) ?? '').startsWith('a');"},
+					},
+				}},
+			},
+			{
+				Code:     "/* global Infinity:off */ /^a/.test(Infinity + 1);",
+				FileName: "file.js",
+				Output:   []string{},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "prefer-starts-with",
+					Message:   "Prefer `String#startsWith()` over a regex with `^`.",
+					Line:      1,
+					Column:    27,
+					EndLine:   1,
+					EndColumn: 50,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{MessageId: "useStringCasting", Output: "/* global Infinity:off */ String(Infinity + 1).startsWith('a');"},
+						{MessageId: "useOptionalChaining", Output: "/* global Infinity:off */ (Infinity + 1)?.startsWith('a');"},
+						{MessageId: "useNullishCoalescing", Output: "/* global Infinity:off */ ((Infinity + 1) ?? '').startsWith('a');"},
+					},
+				}},
+			},
+			// Autofix veto evaluator must NEVER set knownString (so safe suggestions
+			// remain available when `/* global String:off */` disables folding) and
+			// must NOT suppress autofix for strings.
+			{
+				Code:     "/* global String:off */ const s = String(123); /^a/.test(s);",
+				FileName: "file.js",
+				Output:   []string{"/* global String:off */ const s = String(123); s.startsWith('a');"},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "prefer-starts-with",
+					Message:   "Prefer `String#startsWith()` over a regex with `^`.",
+					Line:      1,
+					Column:    48,
+					EndLine:   1,
+					EndColumn: 60,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{MessageId: "useStringCasting", Output: "/* global String:off */ const s = String(123); String(s).startsWith('a');"},
+						{MessageId: "useOptionalChaining", Output: "/* global String:off */ const s = String(123); s?.startsWith('a');"},
+						{MessageId: "useNullishCoalescing", Output: "/* global String:off */ const s = String(123); (s ?? '').startsWith('a');"},
+					},
+				}},
+			},
+			{
+				Code:     "/* global String:off */ /^a/.test(String.fromCharCode(65));",
+				FileName: "file.js",
+				Output:   []string{"/* global String:off */ String.fromCharCode(65).startsWith('a');"},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "prefer-starts-with",
+					Message:   "Prefer `String#startsWith()` over a regex with `^`.",
+					Line:      1,
+					Column:    25,
+					EndLine:   1,
+					EndColumn: 59,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{MessageId: "useStringCasting", Output: "/* global String:off */ String(String.fromCharCode(65)).startsWith('a');"},
+						{MessageId: "useOptionalChaining", Output: "/* global String:off */ String.fromCharCode(65)?.startsWith('a');"},
+						{MessageId: "useNullishCoalescing", Output: "/* global String:off */ (String.fromCharCode(65) ?? '').startsWith('a');"},
+					},
+				}},
+			},
+			// Annex B `for (var x = 0 in ...)` and derived expressions withhold unsafe
+			// direct autofixes while preserving diagnostics and safe suggestions.
+			{
+				Code:            "for (var x = 0 in {apple: 1}) { /^a/.test(+x); }",
+				FileName:        "file.js",
+				LanguageOptions: rule.LanguageOptions{SourceType: "script"},
+				Output:          []string{},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "prefer-starts-with",
+					Message:   "Prefer `String#startsWith()` over a regex with `^`.",
+					Line:      1,
+					Column:    33,
+					EndLine:   1,
+					EndColumn: 46,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{MessageId: "useStringCasting", Output: "for (var x = 0 in {apple: 1}) { String(+x).startsWith('a'); }"},
+						{MessageId: "useOptionalChaining", Output: "for (var x = 0 in {apple: 1}) { (+x)?.startsWith('a'); }"},
+						{MessageId: "useNullishCoalescing", Output: "for (var x = 0 in {apple: 1}) { (+x ?? '').startsWith('a'); }"},
+					},
+				}},
+			},
+			{
+				Code:            "for (var x = 0 in {}) {} const flag = x === 0; /a$/.test(flag);",
+				FileName:        "file.js",
+				LanguageOptions: rule.LanguageOptions{SourceType: "script"},
+				Output:          []string{},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "prefer-ends-with",
+					Message:   "Prefer `String#endsWith()` over a regex with `$`.",
+					Line:      1,
+					Column:    48,
+					EndLine:   1,
+					EndColumn: 63,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{MessageId: "useStringCasting", Output: "for (var x = 0 in {}) {} const flag = x === 0; String(flag).endsWith('a');"},
+						{MessageId: "useOptionalChaining", Output: "for (var x = 0 in {}) {} const flag = x === 0; flag?.endsWith('a');"},
+						{MessageId: "useNullishCoalescing", Output: "for (var x = 0 in {}) {} const flag = x === 0; (flag ?? '').endsWith('a');"},
+					},
+				}},
+			},
+			{
+				Code:            "for (var x = 0 in {}) {} /^a/.test(x);",
+				FileName:        "file.js",
+				LanguageOptions: rule.LanguageOptions{SourceType: "script"},
+				Output:          []string{},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "prefer-starts-with",
+					Message:   "Prefer `String#startsWith()` over a regex with `^`.",
+					Line:      1,
+					Column:    26,
+					EndLine:   1,
+					EndColumn: 38,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{MessageId: "useStringCasting", Output: "for (var x = 0 in {}) {} String(x).startsWith('a');"},
+						{MessageId: "useOptionalChaining", Output: "for (var x = 0 in {}) {} x?.startsWith('a');"},
+						{MessageId: "useNullishCoalescing", Output: "for (var x = 0 in {}) {} (x ?? '').startsWith('a');"},
+					},
+				}},
+			},
+			{
+				Code:            "for (var x = 0 in {}) {} const y = x; /^a/.test(y);",
+				FileName:        "file.js",
+				LanguageOptions: rule.LanguageOptions{SourceType: "script"},
+				Output:          []string{},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "prefer-starts-with",
+					Message:   "Prefer `String#startsWith()` over a regex with `^`.",
+					Line:      1,
+					Column:    39,
+					EndLine:   1,
+					EndColumn: 51,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{MessageId: "useStringCasting", Output: "for (var x = 0 in {}) {} const y = x; String(y).startsWith('a');"},
+						{MessageId: "useOptionalChaining", Output: "for (var x = 0 in {}) {} const y = x; y?.startsWith('a');"},
+						{MessageId: "useNullishCoalescing", Output: "for (var x = 0 in {}) {} const y = x; (y ?? '').startsWith('a');"},
+					},
+				}},
+			},
+			// Reassigned after the `for-in` loop — autofix preserved.
+			{
+				Code:            "for (var x = 0 in {}) {} x = \"abc\"; /^a/.test(x);",
+				FileName:        "file.js",
+				LanguageOptions: rule.LanguageOptions{SourceType: "script"},
+				Output:          []string{"for (var x = 0 in {}) {} x = \"abc\"; x.startsWith('a');"},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "prefer-starts-with",
+					Message:   "Prefer `String#startsWith()` over a regex with `^`.",
+					Line:      1,
+					Column:    37,
+					EndLine:   1,
+					EndColumn: 49,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{MessageId: "useStringCasting", Output: "for (var x = 0 in {}) {} x = \"abc\"; String(x).startsWith('a');"},
+						{MessageId: "useOptionalChaining", Output: "for (var x = 0 in {}) {} x = \"abc\"; x?.startsWith('a');"},
+						{MessageId: "useNullishCoalescing", Output: "for (var x = 0 in {}) {} x = \"abc\"; (x ?? '').startsWith('a');"},
+					},
+				}},
+			},
+			// String initializer on `for-in` — autofix preserved.
+			{
+				Code:            "for (var x = \"a\" in {}) {} /^a/.test(x);",
+				FileName:        "file.js",
+				LanguageOptions: rule.LanguageOptions{SourceType: "script"},
+				Output:          []string{"for (var x = \"a\" in {}) {} x.startsWith('a');"},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "prefer-starts-with",
+					Message:   "Prefer `String#startsWith()` over a regex with `^`.",
+					Line:      1,
+					Column:    28,
+					EndLine:   1,
+					EndColumn: 40,
+				}},
+			},
+			// Reassigned `let` binding can hold a string — must NOT withhold autofix.
+			{
+				Code:     "let flag = !NaN; flag = 'abc'; /^a/.test(flag);",
+				FileName: "file.js",
+				Output:   []string{"let flag = !NaN; flag = 'abc'; flag.startsWith('a');"},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "prefer-starts-with",
+					Message:   "Prefer `String#startsWith()` over a regex with `^`.",
+					Line:      1,
+					Column:    32,
+					EndLine:   1,
+					EndColumn: 47,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{MessageId: "useStringCasting", Output: "let flag = !NaN; flag = 'abc'; String(flag).startsWith('a');"},
+						{MessageId: "useOptionalChaining", Output: "let flag = !NaN; flag = 'abc'; flag?.startsWith('a');"},
+						{MessageId: "useNullishCoalescing", Output: "let flag = !NaN; flag = 'abc'; (flag ?? '').startsWith('a');"},
+					},
+				}},
+			},
+			// Shadowed `undefined` parameter may hold a string — must NOT withhold autofix.
+			{
+				Code:     "function f(undefined) { /^a/.test(undefined); }",
+				FileName: "file.js",
+				Output:   []string{"function f(undefined) { undefined.startsWith('a'); }"},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "prefer-starts-with",
+					Message:   "Prefer `String#startsWith()` over a regex with `^`.",
+					Line:      1,
+					Column:    25,
+					EndLine:   1,
+					EndColumn: 45,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{MessageId: "useStringCasting", Output: "function f(undefined) { String(undefined).startsWith('a'); }"},
+						{MessageId: "useOptionalChaining", Output: "function f(undefined) { undefined?.startsWith('a'); }"},
+						{MessageId: "useNullishCoalescing", Output: "function f(undefined) { (undefined ?? '').startsWith('a'); }"},
+					},
+				}},
+			},
+			// `with` statement can shadow `undefined` — must NOT withhold autofix.
+			{
+				Code:            "with (obj) { /^a/.test(undefined); }",
+				FileName:        "file.js",
+				LanguageOptions: rule.LanguageOptions{SourceType: "script"},
+				Output:          []string{"with (obj) { undefined.startsWith('a'); }"},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "prefer-starts-with",
+					Message:   "Prefer `String#startsWith()` over a regex with `^`.",
+					Line:      1,
+					Column:    14,
+					EndLine:   1,
+					EndColumn: 34,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{MessageId: "useStringCasting", Output: "with (obj) { String(undefined).startsWith('a'); }"},
+						{MessageId: "useOptionalChaining", Output: "with (obj) { undefined?.startsWith('a'); }"},
+						{MessageId: "useNullishCoalescing", Output: "with (obj) { (undefined ?? '').startsWith('a'); }"},
+					},
+				}},
+			},
+			// Cyclic aliases must terminate without infinite recursion or panic.
+			{
+				Code:     "const a = b; const b = a; /^a/.test(a);",
+				FileName: "file.js",
+				Output:   []string{"const a = b; const b = a; a.startsWith('a');"},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "prefer-starts-with",
+					Message:   "Prefer `String#startsWith()` over a regex with `^`.",
+					Line:      1,
+					Column:    27,
+					EndLine:   1,
+					EndColumn: 39,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{MessageId: "useStringCasting", Output: "const a = b; const b = a; String(a).startsWith('a');"},
+						{MessageId: "useOptionalChaining", Output: "const a = b; const b = a; a?.startsWith('a');"},
+						{MessageId: "useNullishCoalescing", Output: "const a = b; const b = a; (a ?? '').startsWith('a');"},
 					},
 				}},
 			},
 		},
 	)
+}
+
+type countingRefStore struct {
+	*rule.RefStore
+	resolveCalls       int
+	resolveInFileCalls int
+	referencesCalls    int
+}
+
+func (r *countingRefStore) Resolve(node *ast.Node) *ast.Symbol {
+	r.resolveCalls++
+	return r.RefStore.Resolve(node)
+}
+
+func (r *countingRefStore) ResolveInFile(node *ast.Node) *ast.Symbol {
+	r.resolveInFileCalls++
+	return r.RefStore.ResolveInFile(node)
+}
+
+func (r *countingRefStore) References(symbol *ast.Symbol) []*ast.Node {
+	r.referencesCalls++
+	return r.RefStore.References(symbol)
+}
+
+func TestPreferStringStartsEndsWithEditDemandNoneSkipsStaticEval(t *testing.T) {
+	const count = 128
+
+	var forInCode strings.Builder
+	forInCode.WriteString("for (var key = 0 in {}) {}\n")
+	for range count {
+		forInCode.WriteString("/^a/.test(key);\n")
+	}
+
+	var chainCode strings.Builder
+	chainCode.WriteString("const c0 = unknown;\n")
+	for i := 1; i < count; i++ {
+		fmt.Fprintf(&chainCode, "const c%d = c%d;\n", i, i-1)
+	}
+	for range count {
+		fmt.Fprintf(&chainCode, "/^a/.test(c%d);\n", count-1)
+	}
+
+	for _, tc := range []struct {
+		name string
+		code string
+	}{
+		{name: "for-in repeated calls", code: forInCode.String()},
+		{name: "constant alias chain repeated calls", code: chainCode.String()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			source := parser.ParseSourceFile(ast.SourceFileParseOptions{
+				FileName: "/demand-none.js",
+				PathKey:  "/demand-none.js",
+			}, tc.code, core.ScriptKindJS)
+			binder.BindSourceFile(source)
+			comments := ruleruntime.NewCommentStore(source)
+
+			// Measure the exact baseline from syntactic diagnostic filtering alone.
+			baselineRefs := &countingRefStore{
+				RefStore: ruleruntime.NewRefStore(source, &core.CompilerOptions{}, nil, ruleruntime.RefStoreInit{}),
+			}
+			baselineCtx := rule.RuleContext{
+				SourceFile: source,
+				Comments:   comments,
+				Refs:       rule.WrapRefStore(baselineRefs),
+			}
+			var visitBaseline ast.Visitor
+			visitBaseline = func(node *ast.Node) bool {
+				if node.Kind == ast.KindCallExpression && len(node.Arguments()) == 1 {
+					unicornutil.IsKnownNonStringSyntax(baselineCtx, node.Arguments()[0])
+				}
+				return node.ForEachChild(visitBaseline)
+			}
+			source.AsNode().ForEachChild(visitBaseline)
+
+			runWithDemand := func(demand rule.EditDemand) ([]rule.RuleDiagnostic, *countingRefStore) {
+				refs := &countingRefStore{
+					RefStore: ruleruntime.NewRefStore(source, &core.CompilerOptions{}, nil, ruleruntime.RefStoreInit{}),
+				}
+				var diagnostics []rule.RuleDiagnostic
+				ctx := rule.RuleContext{
+					SourceFile:     source,
+					Comments:       comments,
+					DisableManager: ruleruntime.NewDisableManager(source, comments),
+					Refs:           rule.WrapRefStore(refs),
+				}.WithFileCache(rule.NewFileCache()).WithDiagnosticConsumer(
+					prefer_string_starts_ends_with.PreferStringStartsEndsWithRule.Name,
+					rule.SeverityError,
+					rule.DiagnosticConsumer{
+						Demand: demand,
+						Report: func(d rule.RuleDiagnostic) { diagnostics = append(diagnostics, d) },
+					},
+				)
+				listeners := prefer_string_starts_ends_with.PreferStringStartsEndsWithRule.Run(ctx, nil)
+				var visit ast.Visitor
+				visit = func(node *ast.Node) bool {
+					if listener := listeners[node.Kind]; listener != nil {
+						listener(node)
+					}
+					return node.ForEachChild(visit)
+				}
+				source.AsNode().ForEachChild(visit)
+				return diagnostics, refs
+			}
+
+			diagnostics, noneRefs := runWithDemand(rule.EditDemandNone)
+			if len(diagnostics) != count {
+				t.Fatalf("diagnostics = %d, want %d", len(diagnostics), count)
+			}
+			// Under EditDemandNone, deferred static evaluation and autofix veto
+			// callbacks must not run at all: zero Resolve / References calls from
+			// staticeval and ResolveInFile traffic identical to IsKnownNonStringSyntax.
+			if noneRefs.resolveCalls != 0 {
+				t.Fatalf("Resolve calls under EditDemandNone = %d, want 0", noneRefs.resolveCalls)
+			}
+			if noneRefs.referencesCalls != 0 {
+				t.Fatalf("References calls under EditDemandNone = %d, want 0", noneRefs.referencesCalls)
+			}
+			if noneRefs.resolveInFileCalls != baselineRefs.resolveInFileCalls {
+				t.Fatalf("ResolveInFile calls under EditDemandNone = %d, want baseline %d", noneRefs.resolveInFileCalls, baselineRefs.resolveInFileCalls)
+			}
+			_, autofixRefs := runWithDemand(rule.EditDemandAutofix)
+			if autofixRefs.resolveCalls == 0 {
+				t.Fatalf("Resolve calls under EditDemandAutofix = 0, expected staticeval to run")
+			}
+		})
+	}
 }

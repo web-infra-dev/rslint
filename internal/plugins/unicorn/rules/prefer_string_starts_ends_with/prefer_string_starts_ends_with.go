@@ -35,6 +35,17 @@ var PreferStringStartsEndsWithRule = rule.Rule{
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
 		one, two := 1, 2
+		var autofixVetoEvaluator *staticeval.StaticStringEvaluator
+		getAutofixVetoEvaluator := func() *staticeval.StaticStringEvaluator {
+			if autofixVetoEvaluator == nil {
+				var refResolver staticeval.StaticReferenceResolver
+				if ctx.Refs != nil {
+					refResolver = ctx.Refs
+				}
+				autofixVetoEvaluator = staticeval.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, refResolver)
+			}
+			return autofixVetoEvaluator
+		}
 		match := func(node *ast.Node, method string, minimum, maximum *int) (unicornutil.DotMethodCall, bool) {
 			return unicornutil.MatchDotMethodCall(utils.ESTreeRuntimeExpression(node), unicornutil.DotMethodCallOptions{
 				Method: method, MinimumArguments: minimum, MaximumArguments: maximum, RejectSpreadElement: true,
@@ -58,23 +69,32 @@ var PreferStringStartsEndsWithRule = rule.Rule{
 				if unicornutil.IsKnownNonStringSyntax(ctx, target) {
 					return
 				}
-				knownString := target.Kind == ast.KindTemplateExpression || target.Kind == ast.KindNoSubstitutionTemplateLiteral
-				if ast.IsCallExpression(target) {
-					callee := utils.ESTreeCallCallee(target.Expression())
-					knownString = callee != nil && ast.IsIdentifier(callee) && callee.Text() == "String" && unicornutil.IsGlobalReference(ctx, callee)
-				}
-				knownNonString := false
-				if !knownString {
-					if value, known := rulectx.For(ctx).EvalValueIfNoSideEffects(target); known {
-						_, knownString = value.(string)
-						knownNonString = !knownString
-					} else {
-						knownNonString = isSyntacticNonStringExpression(target)
-					}
-				}
 				method := "startsWith"
 				if id == "prefer-ends-with" {
 					method = "endsWith"
+				}
+				evaluated := false
+				knownString := false
+				knownNonString := false
+				rulectxUnknown := false
+				evalTarget := func() {
+					if evaluated {
+						return
+					}
+					evaluated = true
+					knownString = target.Kind == ast.KindTemplateExpression || target.Kind == ast.KindNoSubstitutionTemplateLiteral
+					if ast.IsCallExpression(target) {
+						callee := utils.ESTreeCallCallee(target.Expression())
+						knownString = callee != nil && ast.IsIdentifier(callee) && callee.Text() == "String" && unicornutil.IsGlobalReference(ctx, callee)
+					}
+					if !knownString {
+						if value, known := rulectx.For(ctx).EvalValueIfNoSideEffects(target); known {
+							_, knownString = value.(string)
+							knownNonString = !knownString
+						} else {
+							rulectxUnknown = true
+						}
+					}
 				}
 				fix := func(kind string) []rule.RuleFix {
 					text := utils.TrimmedNodeText(ctx.SourceFile, utils.OutermostParenthesizedExpression(target))
@@ -108,11 +128,24 @@ var PreferStringStartsEndsWithRule = rule.Rule{
 					return edits
 				}
 				ctx.ReportNodeWithDeferredFixesAndSuggestions(node, message(id), func() []rule.RuleFix {
+					evalTarget()
+					if !knownString && !knownNonString && rulectxUnknown {
+						// When lint globals (e.g. `/* global NaN:off */`) prevent the
+						// shared evaluator from folding a constant non-string, use a
+						// lazy evaluator with GlobalAccess == nil solely to veto unsafe
+						// direct autofixes (never to mark knownString or drop suggestions).
+						if value, ok := getAutofixVetoEvaluator().EvalValueIfNoSideEffects(target); ok {
+							if _, isStr := value.(string); !isStr {
+								knownNonString = true
+							}
+						}
+					}
 					if knownNonString {
 						return nil
 					}
 					return fix("")
 				}, func() []rule.RuleSuggestion {
+					evalTarget()
 					if knownString {
 						return nil
 					}
@@ -232,45 +265,6 @@ var PreferStringStartsEndsWithRule = rule.Rule{
 			},
 		}
 	},
-}
-
-// isSyntacticNonStringExpression reports whether node is guaranteed by JS
-// syntax to evaluate to a non-string value even when its operands cannot be
-// statically folded (for example `!NaN` under `/* global NaN:off */` or `!foo`).
-// Callers use this to withhold unsafe `.startsWith()`/`.endsWith()` autofixes
-// while still reporting the diagnostic with safe suggestions.
-func isSyntacticNonStringExpression(node *ast.Node) bool {
-	node = utils.ESTreeRuntimeExpression(node)
-	if node == nil {
-		return false
-	}
-	switch node.Kind {
-	case ast.KindNumericLiteral, ast.KindBigIntLiteral,
-		ast.KindTrueKeyword, ast.KindFalseKeyword, ast.KindNullKeyword,
-		ast.KindRegularExpressionLiteral, ast.KindArrayLiteralExpression,
-		ast.KindObjectLiteralExpression, ast.KindFunctionExpression,
-		ast.KindArrowFunction, ast.KindClassExpression,
-		ast.KindPrefixUnaryExpression, ast.KindPostfixUnaryExpression,
-		ast.KindVoidExpression, ast.KindDeleteExpression:
-		return true
-	case ast.KindBinaryExpression:
-		binary := node.AsBinaryExpression()
-		switch binary.OperatorToken.Kind {
-		case ast.KindCommaToken, ast.KindEqualsToken:
-			return isSyntacticNonStringExpression(binary.Right)
-		case ast.KindPlusToken, ast.KindPlusEqualsToken:
-			return false
-		case ast.KindAmpersandAmpersandToken, ast.KindBarBarToken, ast.KindQuestionQuestionToken,
-			ast.KindAmpersandAmpersandEqualsToken, ast.KindBarBarEqualsToken, ast.KindQuestionQuestionEqualsToken:
-			return isSyntacticNonStringExpression(binary.Left) && isSyntacticNonStringExpression(binary.Right)
-		default:
-			return true
-		}
-	case ast.KindConditionalExpression:
-		conditional := node.AsConditionalExpression()
-		return isSyntacticNonStringExpression(conditional.WhenTrue) && isSyntacticNonStringExpression(conditional.WhenFalse)
-	}
-	return false
 }
 
 func regexProblem(literal string) (string, string) {

@@ -247,31 +247,53 @@ type aliasTrace[S comparable] struct {
 
 // An alias stays blocked after a walk with no remaining events. A path cut
 // short by a cycle can become productive again when its successor unblocks.
+// For path-aware call limits, a walk that produced no events only because its
+// path hit the call limit records that path in blockedPaths rather than
+// marking the binding universally blocked for all paths.
 type aliasWalk[S comparable] struct {
-	spec          S
-	references    []*ast.Node
-	blocked       bool
-	waiting       []*aliasWalk[S]
-	receiverCycle bool
+	spec            S
+	references      []*ast.Node
+	active          bool
+	blocked         bool
+	blockedPaths    map[uint32]struct{}
+	limitSuppressed bool
+	waiting         []*aliasWalk[S]
+	receiverCycle   bool
+}
+
+func (walk *aliasWalk[S]) addWaiter(caller *aliasWalk[S]) {
+	if caller != nil && (len(walk.waiting) == 0 || walk.waiting[len(walk.waiting)-1] != caller) {
+		walk.waiting = append(walk.waiting, caller)
+	}
 }
 
 // Reopen callers that could not finish while this binding was active.
-// A productive path releases all its dependents. If only the receiver
-// changed, keep its own result and the dependencies on other active cycles.
-func (walk *aliasWalk[S]) releaseCallers() {
+// A productive path releases all its dependents. If only the receiver changed
+// or a path-scoped limit suppressed this walk, keep its own result, do not
+// mutate callers still active on the stack, and keep dependencies on other
+// active cycles.
+func (walk *aliasWalk[S]) releaseCallers(productive bool) {
 	var seen map[*aliasWalk[S]]bool
-	if walk.blocked {
+	if !productive {
 		seen = map[*aliasWalk[S]]bool{walk: true}
 	}
 	pending := walk.waiting
-	walk.waiting = walk.waiting[:0]
+	walk.waiting = nil
 	for len(pending) > 0 {
 		caller := pending[len(pending)-1]
 		pending = pending[:len(pending)-1]
-		if seen[caller] {
+		if caller == walk || seen[caller] {
+			continue
+		}
+		if !productive && caller.active {
+			seen[caller] = true
+			walk.addWaiter(caller)
+			pending = append(pending, caller.waiting...)
 			continue
 		}
 		caller.blocked = false
+		clear(caller.blockedPaths)
+		caller.limitSuppressed = false
 		pending = append(pending, caller.waiting...)
 		if seen != nil {
 			seen[caller] = true
@@ -284,12 +306,20 @@ func (walk *aliasWalk[S]) releaseCallers() {
 type aliasTracker[S comparable] struct {
 	variableStack map[variableKey]*aliasWalk[S]
 	memo          map[aliasTrace[S]]*aliasWalk[S]
+	refs          map[variableKey][]*ast.Node
 	current       *aliasWalk[S]
 }
 
 func (at *aliasTracker[S]) markProductive() {
 	if at.current != nil {
 		at.current.blocked = false
+		at.current.limitSuppressed = false
+	}
+}
+
+func (at *aliasTracker[S]) markLimitSuppressed() {
+	if at.current != nil {
+		at.current.limitSuppressed = true
 	}
 }
 
@@ -300,13 +330,15 @@ func (at *aliasTracker[S]) clearMemo() {
 func (at *aliasTracker[S]) trackVariable(
 	key variableKey,
 	spec S,
+	pathID func() uint32,
+	cacheRefsByKey bool,
 	loadRefs func() []*ast.Node,
 	visit func(*ast.Node),
 ) {
 	parent := at.current
 	if active := at.variableStack[key]; active != nil {
 		if active != parent {
-			active.waiting = append(active.waiting, parent)
+			active.addWaiter(parent)
 			// A property can lead back to its receiver (e.g. g.RegExp).
 			// This blocks the other trace only until the receiver returns.
 			if active.spec != spec {
@@ -322,28 +354,82 @@ func (at *aliasTracker[S]) trackVariable(
 	pair := aliasTrace[S]{key, spec}
 	walk := at.memo[pair]
 	if walk == nil {
-		walk = &aliasWalk[S]{spec: spec, references: loadRefs()}
+		var refs []*ast.Node
+		if cacheRefsByKey {
+			var cached bool
+			refs, cached = at.refs[key]
+			if !cached {
+				refs = loadRefs()
+				if at.refs == nil {
+					at.refs = make(map[variableKey][]*ast.Node)
+				}
+				at.refs[key] = refs
+			}
+		} else {
+			refs = loadRefs()
+		}
+		walk = &aliasWalk[S]{spec: spec, references: refs}
 		at.memo[pair] = walk
 	}
-	if !walk.blocked {
-		walk.blocked = true
-		at.variableStack[key] = walk
-		at.current = walk
-		for _, reference := range walk.references {
-			visit(reference)
+	if walk.blocked {
+		if parent != nil && parent.blocked {
+			walk.addWaiter(parent)
 		}
-		at.current = parent
-		delete(at.variableStack, key)
-		if !walk.blocked || walk.receiverCycle {
-			walk.releaseCallers()
-			walk.receiverCycle = false
+		return
+	}
+	var pid uint32
+	hasPID := false
+	if pathID != nil && len(walk.blockedPaths) > 0 {
+		pid = pathID()
+		hasPID = true
+		if _, deadForPath := walk.blockedPaths[pid]; deadForPath {
+			if parent != nil && parent.blocked {
+				parent.limitSuppressed = true
+				walk.addWaiter(parent)
+			}
+			return
 		}
 	}
+
+	walk.active = true
+	walk.blocked = true
+	walk.limitSuppressed = false
+	at.variableStack[key] = walk
+	at.current = walk
+	for _, reference := range walk.references {
+		visit(reference)
+	}
+	at.current = parent
+	delete(at.variableStack, key)
+	walk.active = false
+
+	productive := !walk.blocked
+	suppressed := walk.limitSuppressed
+	walk.limitSuppressed = false
+	pathScopedSuppress := !productive && suppressed && pathID != nil
+	if pathScopedSuppress {
+		// Dead only for this path's exhausted call-limit quota; keep other paths open.
+		walk.blocked = false
+		if !hasPID {
+			pid = pathID()
+		}
+		if walk.blockedPaths == nil {
+			walk.blockedPaths = make(map[uint32]struct{}, 1)
+		}
+		walk.blockedPaths[pid] = struct{}{}
+	}
+	if productive || walk.receiverCycle || pathScopedSuppress {
+		walk.releaseCallers(productive)
+		walk.receiverCycle = false
+	}
 	if parent != nil && parent.blocked {
-		if walk.blocked {
-			walk.waiting = append(walk.waiting, parent)
-		} else {
+		if productive {
 			parent.blocked = false
+		} else {
+			if suppressed {
+				parent.limitSuppressed = true
+			}
+			walk.addWaiter(parent)
 		}
 	}
 }
@@ -1111,6 +1197,8 @@ func (tracker *Tracker) trackVariable(key variableKey, identifier *ast.Node, val
 	tracker.aliasState.trackVariable(
 		key,
 		value,
+		nil,
+		tracker.writes == nil,
 		func() []*ast.Node { return tracker.referencesForTrace(key, identifier, value) },
 		func(reference *ast.Node) { tracker.TrackExpression(reference, value) },
 	)

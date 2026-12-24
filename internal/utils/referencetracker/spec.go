@@ -104,7 +104,7 @@ type SpecTracker[T any] struct {
 	tracker    *Tracker
 	onEvent    func(Event[T])
 	ignoreCall func(*ast.Node, T) bool
-	aliasState aliasTracker[specStateKey[T]]
+	aliasState aliasTracker[*TraceSpec[T]]
 	limiter    callLimiter[specStateKey[T]]
 	path       []string
 	pathBuf    [8]string
@@ -294,6 +294,7 @@ func (st *SpecTracker[T]) invoke(node *ast.Node, spec *TraceSpec[T]) {
 		return
 	}
 	if st.tracker.callLimit != 0 && !st.limiter.allow(st.tracker.callLimit, node, specStateKey[T]{spec: spec, pathID: st.currentPathID()}) {
+		st.aliasState.markLimitSuppressed()
 		return
 	}
 	st.emit(kind, node, spec)
@@ -414,9 +415,15 @@ func (st *SpecTracker[T]) trackIdentifier(identifier *ast.Node, spec *TraceSpec[
 	if !ok || key == (variableKey{}) {
 		return
 	}
+	var pathID func() uint32
+	if st.tracker.callLimit != 0 {
+		pathID = st.currentPathID
+	}
 	st.aliasState.trackVariable(
 		key,
-		specStateKey[T]{spec: spec, pathID: st.currentPathID()},
+		spec,
+		pathID,
+		true,
 		func() []*ast.Node { return st.tracker.references(key, identifier, nil) },
 		func(reference *ast.Node) { st.trackExpression(reference, spec) },
 	)

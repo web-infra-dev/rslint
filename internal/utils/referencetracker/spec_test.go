@@ -341,6 +341,293 @@ func TestSpecTrackerIgnoredCallsAndCallLimit(t *testing.T) {
 			t.Fatalf("emitted after clearing ignoreCall = %q, want %q", emitted, want)
 		}
 	})
+
+	t.Run("shared DAG without calls stays linear in levels instead of exponential in paths", func(t *testing.T) {
+		const levels = 20
+		var code strings.Builder
+		code.WriteString("const v0 = api;")
+		for i := 1; i <= levels; i++ {
+			fmt.Fprintf(&code, "const v%d = flag ? v%d.a : v%d.b;", i, i-1, i-1)
+		}
+		fmt.Fprintf(&code, "consume(v%d);", levels)
+
+		// Build a 20-level shared-child DAG ending in an EventCall leaf.
+		cur := &TraceSpec[string]{Events: EventCall, Value: "leaf"}
+		for range levels {
+			cur = &TraceSpec[string]{
+				Properties: map[string]*TraceSpec[string]{
+					"a": cur,
+					"b": cur,
+				},
+			}
+		}
+		globals := NewGlobalTraceSpec(map[string]*TraceSpec[string]{"api": cur})
+
+		ctx := trackerContext(code.String())
+		refs := &countingRefs{RefStore: ctx.Refs}
+		ctx.Refs = rule.WrapRefStore(refs)
+
+		events := 0
+		st := NewSpecTracker(NewForReports(ctx), func(Event[string]) { events++ })
+		st.TrackGlobals(globals)
+		if events != 0 {
+			t.Fatalf("events = %d, want 0", events)
+		}
+		if refs.lookups > levels+1 {
+			t.Fatalf("reference lookups = %d, want at most %d", refs.lookups, levels+1)
+		}
+		if len(st.aliasState.memo) > levels+1 {
+			t.Fatalf("alias memo entries = %d, want at most %d", len(st.aliasState.memo), levels+1)
+		}
+		if len(st.pathIDs) != 0 {
+			t.Fatalf("pathIDs allocated %d entries on dead DAG, want 0", len(st.pathIDs))
+		}
+	})
+
+	t.Run("callLimit exhaustion on path1 still emits on path2 and stays linear on path1 DAG", func(t *testing.T) {
+		const levels = 14
+		var code strings.Builder
+		// Exhaust callLimit=1 for path api.a on target(), then reach target()
+		// through a 14-level diamond under api.a AND once under api.b.
+		code.WriteString("const direct = api.a; const d0 = api.a;")
+		for i := 1; i <= levels; i++ {
+			fmt.Fprintf(&code, "const d%d = flag ? d%d : d%d;", i, i-1, i-1)
+		}
+		fmt.Fprintf(&code, "const target = flag ? (flag2 ? direct : d%d) : api.b; target();", levels)
+
+		sharedLeaf := &TraceSpec[string]{Events: EventCall, Value: "shared"}
+		globals := NewGlobalTraceSpec(map[string]*TraceSpec[string]{
+			"api": {
+				Properties: map[string]*TraceSpec[string]{
+					"a": sharedLeaf,
+					"b": sharedLeaf,
+				},
+			},
+		})
+		ctx := trackerContext(code.String())
+		refs := &countingRefs{RefStore: ctx.Refs}
+		ctx.Refs = rule.WrapRefStore(refs)
+
+		tracker := New(ctx)
+		tracker.callLimit = 1
+		counts := make(map[string]int)
+		ignoreChecks := 0
+		st := NewSpecTracker(tracker, func(ev Event[string]) {
+			counts[strings.Join(ev.Path, ".")]++
+		})
+		st.SetIgnoreCall(func(*ast.Node, string) bool {
+			ignoreChecks++
+			return false
+		})
+		st.TrackGlobals(globals)
+		want := map[string]int{"api.a": 1, "api.b": 1}
+		if !reflect.DeepEqual(counts, want) {
+			t.Fatalf("counts = %v, want %v", counts, want)
+		}
+		// direct + d0..d14 + target = 17 bindings total; each looked up once.
+		if refs.lookups > levels+3 {
+			t.Fatalf("reference lookups = %d, want at most %d", refs.lookups, levels+3)
+		}
+		// Without path-scoped suppression caching, the 14-level diamond would
+		// reach target() 2^14 times under api.a.
+		if ignoreChecks > 4 {
+			t.Fatalf("ignoreChecks = %d, want at most 4 (exponential blowup?)", ignoreChecks)
+		}
+	})
+
+	t.Run("cycle blocked by callLimit on path1 still emits when entered via path2", func(t *testing.T) {
+		// First api.a exhausts callLimit=1 on a() via `a0 = api.a; a = a0`.
+		// Then entering the cycle `a <-> b` under api.a visits b (which hits
+		// active cycle a) before a() is limit-suppressed. When api.b later
+		// enters b, b must NOT remain universally blocked and must emit a().
+		code := `
+			let a = api.a;
+			let b = a;
+			a = b;
+			a();
+			b = api.b;
+		`
+		sharedLeaf := &TraceSpec[string]{Events: EventCall, Value: "shared"}
+		globals := NewGlobalTraceSpec(map[string]*TraceSpec[string]{
+			"api": {
+				Properties: map[string]*TraceSpec[string]{
+					"a": sharedLeaf,
+					"b": sharedLeaf,
+				},
+			},
+		})
+		ctx := trackerContext(code)
+		tracker := New(ctx)
+		tracker.callLimit = 1
+		counts := make(map[string]int)
+		NewSpecTracker(tracker, func(ev Event[string]) {
+			counts[strings.Join(ev.Path, ".")]++
+		}).TrackGlobals(globals)
+		want := map[string]int{"api.a": 1, "api.b": 1}
+		if !reflect.DeepEqual(counts, want) {
+			t.Fatalf("counts = %v, want %v", counts, want)
+		}
+
+		// Also verify when api.a ALREADY exhausted a() on a prior entry before
+		// entering the cycle `a <-> b`.
+		code2 := `
+			let a = api.a;
+			a = api.a;
+			let b = a;
+			a = b;
+			a();
+			b = api.b;
+		`
+		ctx2 := trackerContext(code2)
+		tracker2 := New(ctx2)
+		tracker2.callLimit = 1
+		counts2 := make(map[string]int)
+		NewSpecTracker(tracker2, func(ev Event[string]) {
+			counts2[strings.Join(ev.Path, ".")]++
+		}).TrackGlobals(globals)
+		if !reflect.DeepEqual(counts2, want) {
+			t.Fatalf("counts2 = %v, want %v", counts2, want)
+		}
+	})
+
+	t.Run("two-path exhausted diamond does not corrupt active caller or blow up exponentially", func(t *testing.T) {
+		const levels = 14
+		var code strings.Builder
+		// `globalThis.api.*` runs after direct `api.*`, so `e1` and `e2` both
+		// exhaust `q()` first; `p = globalThis.api.a` then leaves `walk_p` in
+		// `walk_q.waiting` right before `d0..d14 = globalThis.api.b` enters
+		// `walk_p -> walk_q` with `walk_p` active on the stack.
+		code.WriteString("const e1 = api.a; const e2 = api.b; let q = flag ? e1 : e2; q(); let p = globalThis.api.a; q = p; const d0 = globalThis.api.b;")
+		for i := 1; i <= levels; i++ {
+			fmt.Fprintf(&code, "const d%d = flag ? d%d : d%d;", i, i-1, i-1)
+		}
+		fmt.Fprintf(&code, "p = d%d;", levels)
+
+		sharedLeaf := &TraceSpec[string]{Events: EventCall, Value: "shared"}
+		globals := NewGlobalTraceSpec(map[string]*TraceSpec[string]{
+			"api": {
+				Properties: map[string]*TraceSpec[string]{
+					"a": sharedLeaf,
+					"b": sharedLeaf,
+				},
+			},
+		})
+		ctx := trackerContext(code.String())
+		refs := &countingRefs{RefStore: ctx.Refs}
+		ctx.Refs = rule.WrapRefStore(refs)
+
+		tracker := New(ctx)
+		tracker.callLimit = 1
+		counts := make(map[string]int)
+		ignoreChecks := 0
+		st := NewSpecTracker(tracker, func(ev Event[string]) {
+			counts[strings.Join(ev.Path, ".")]++
+		})
+		st.SetIgnoreCall(func(*ast.Node, string) bool {
+			ignoreChecks++
+			return false
+		})
+		st.TrackGlobals(globals)
+		want := map[string]int{"api.a": 1, "api.b": 1}
+		if !reflect.DeepEqual(counts, want) {
+			t.Fatalf("counts = %v, want %v", counts, want)
+		}
+		// e1, e2, q, p, d0..d14 = 19 bindings total.
+		if refs.lookups > levels+5 {
+			t.Fatalf("reference lookups = %d, want at most %d", refs.lookups, levels+5)
+		}
+		if len(st.aliasState.memo) > levels+5 {
+			t.Fatalf("alias memo entries = %d, want at most %d", len(st.aliasState.memo), levels+5)
+		}
+		// Without active-caller protection, q's releaseCallers(false) would
+		// clobber active walk_p.blocked and re-walk q() 2^14 times.
+		if ignoreChecks > 5 {
+			t.Fatalf("ignoreChecks = %d, want at most 5 (active caller corrupted?)", ignoreChecks)
+		}
+	})
+
+	t.Run("transitive cycle waiters unblock when outer becomes productive alongside exhausted call", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			code string
+		}{
+			{
+				// Repro 1: outer -> p -> w -> outer (w hits exhausted c1() and
+				// active cycle outer before outer() becomes productive).
+				name: "outer -> p -> w -> outer",
+				code: `
+					let c1 = api.a;
+					c1 = api.a;
+					c1();
+					let outer = api.a;
+					let p = outer;
+					let w = p;
+					c1 = w;
+					outer = w;
+					outer();
+					p = api.a;
+				`,
+			},
+			{
+				// Repro 2: outer -> w; outer -> p -> w; w -> outer (p hits
+				// deadForPath on w while outer is still active).
+				name: "outer -> w and outer -> p -> w -> outer",
+				code: `
+					let c1 = api.a;
+					c1 = api.a;
+					c1();
+					let outer = api.a;
+					let w = outer;
+					let p = outer;
+					w = p;
+					c1 = w;
+					outer = w;
+					outer();
+					p = api.a;
+				`,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				sharedLeaf := &TraceSpec[string]{Events: EventCall, Value: "shared"}
+				globals := NewGlobalTraceSpec(map[string]*TraceSpec[string]{
+					"api": {
+						Properties: map[string]*TraceSpec[string]{
+							"a": sharedLeaf,
+						},
+					},
+				})
+				ctx := trackerContext(tc.code)
+
+				specTracker := New(ctx)
+				specTracker.callLimit = 2
+				specCounts := make(map[string]int)
+				NewSpecTracker(specTracker, func(ev Event[string]) {
+					specCounts[utils.TrimmedNodeText(ctx.SourceFile, ev.Node)]++
+				}).TrackGlobals(globals)
+
+				legacyTracker := New(ctx)
+				legacyTracker.callLimit = 2
+				legacyCounts := make(map[string]int)
+				legacyTracker.TrackGlobals(map[string]*Trace{
+					"api": {
+						Properties: map[string]*Trace{
+							"a": {Call: func(node *ast.Node) {
+								legacyCounts[utils.TrimmedNodeText(ctx.SourceFile, node)]++
+							}},
+						},
+					},
+				})
+
+				want := map[string]int{"c1()": 2, "outer()": 2}
+				if !reflect.DeepEqual(specCounts, want) {
+					t.Fatalf("specCounts = %v, want %v (legacy = %v)", specCounts, want, legacyCounts)
+				}
+				if !reflect.DeepEqual(specCounts, legacyCounts) {
+					t.Fatalf("specCounts = %v != legacyCounts = %v", specCounts, legacyCounts)
+				}
+			})
+		}
+	})
 }
 
 func TestSpecTrackerConcurrentReadOnlySharing(t *testing.T) {
