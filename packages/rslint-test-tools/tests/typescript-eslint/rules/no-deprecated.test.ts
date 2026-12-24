@@ -1579,7 +1579,7 @@ try {
     },
     {
       code: `
-        type A = () => {
+        export type A = () => {
           /** @deprecated */
           b: string;
         };

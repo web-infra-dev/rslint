@@ -290,14 +290,30 @@ var NoConfusingVoidExpressionRule = rule.CreateRule(rule.Rule{
 		}
 
 		checkExpression := func(node *ast.Node) {
-			t := utils.GetConstrainedTypeAtLocation(ctx.TypeChecker, node)
-			if !utils.IsTypeFlagSet(t, checker.TypeFlagsVoidLike) {
-				return
-			}
-
 			invalidAncestor := findInvalidAncestor(node)
 			if invalidAncestor == nil {
 				// void expression is in valid position
+				return
+			}
+
+			var parentFunction *ast.Node
+			if opts.IgnoreVoidReturningFunctions {
+				if ast.IsArrowFunction(invalidAncestor) {
+					if retType := invalidAncestor.Type(); retType != nil && retType.Kind == ast.KindVoidKeyword {
+						return
+					}
+				} else if ast.IsReturnStatement(invalidAncestor) {
+					parentFunction = utils.GetParentFunctionNode(invalidAncestor)
+					if parentFunction != nil {
+						if retType := parentFunction.Type(); retType != nil && retType.Kind == ast.KindVoidKeyword {
+							return
+						}
+					}
+				}
+			}
+
+			t := utils.GetConstrainedTypeAtLocation(ctx.TypeChecker, node)
+			if !utils.IsTypeFlagSet(t, checker.TypeFlagsVoidLike) {
 				return
 			}
 
@@ -317,7 +333,7 @@ var NoConfusingVoidExpressionRule = rule.CreateRule(rule.Rule{
 
 				var fixes []rule.RuleFix
 				body := invalidAncestor.Body()
-				if !ast.IsBlock(body) && canFix(body) {
+				if !ast.IsBlock(body) && (ast.SkipParentheses(body) == node || canFix(body)) {
 					bodyText, _ := statementExpression(ctx.SourceFile, body)
 					fixes = []rule.RuleFix{rule.RuleFixReplace(ctx.SourceFile, body,
 						"{ "+bodyText+"; }")}
@@ -329,9 +345,7 @@ var NoConfusingVoidExpressionRule = rule.CreateRule(rule.Rule{
 
 			if ast.IsReturnStatement(invalidAncestor) {
 				if opts.IgnoreVoidReturningFunctions {
-					functionNode := utils.GetParentFunctionNode(invalidAncestor)
-
-					if functionNode != nil && isVoidReturningFunction(functionNode) {
+					if parentFunction != nil && isVoidReturningFunction(parentFunction) {
 						return
 					}
 				}
@@ -346,7 +360,7 @@ var NoConfusingVoidExpressionRule = rule.CreateRule(rule.Rule{
 				var fixes []rule.RuleFix
 				// Every value-discarding rewrite needs this guard, including
 				// early returns whose other branch may return a non-void value.
-				if canFix(expr) {
+				if ast.SkipParentheses(expr) == node || canFix(expr) {
 					replacement := returnStatementText(ctx.SourceFile, invalidAncestor)
 					if !finalReturn {
 						replacement += " return;"
