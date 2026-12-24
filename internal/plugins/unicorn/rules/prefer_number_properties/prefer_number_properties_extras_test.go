@@ -41,6 +41,14 @@ func TestPreferNumberPropertiesExtras(t *testing.T) {
 			{Code: `delete -globalThis.Infinity;`, Options: map[string]interface{}{"checkInfinity": true}},
 			{Code: `delete -(globalThis.Infinity);`, Options: map[string]interface{}{"checkInfinity": true}},
 			{Code: `delete (-globalThis.Infinity);`, Options: map[string]interface{}{"checkInfinity": true}},
+			// JavaScript JSDoc casts synthesize AsExpression/SatisfiesExpression wrappers in tsgo,
+			// but ESTree treats them as comments, so `delete` must see through them.
+			{Code: `delete /** @type {number} */ (-(Infinity));`, FileName: "file.js", Options: map[string]interface{}{"checkInfinity": true}},
+			{Code: `delete /** @satisfies {number} */ (-(Infinity));`, FileName: "file.js", Options: map[string]interface{}{"checkInfinity": true}},
+			{Code: `delete /** @type {number} */ (-(globalThis.Infinity));`, FileName: "file.js", Options: map[string]interface{}{"checkInfinity": true}},
+			{Code: `delete /** @type {number} */ (-Infinity);`, FileName: "file.js", Options: map[string]interface{}{"checkInfinity": true}},
+			{Code: `delete -/** @type {number} */ (Infinity);`, FileName: "file.js", Options: map[string]interface{}{"checkInfinity": true}},
+			{Code: `delete /** @type {number} */ (globalThis.NaN);`, FileName: "file.js"},
 			{Code: `delete (globalThis).NaN;`},
 			{Code: `delete (globalThis as any).NaN;`},
 			{Code: `({foo: globalThis.NaN} = {});`},
@@ -151,6 +159,11 @@ func TestPreferNumberPropertiesExtras(t *testing.T) {
 			// Non-negated or double-negated operands under `delete` keep a non-reference unary result.
 			fixedWithOptions(`delete +Infinity;`, `delete +Number.POSITIVE_INFINITY;`, "Infinity", "POSITIVE_INFINITY", map[string]interface{}{"checkInfinity": true}, 1, 9, 1, 17),
 			fixedWithOptions(`delete +(Infinity);`, `delete +(Number.POSITIVE_INFINITY);`, "Infinity", "POSITIVE_INFINITY", map[string]interface{}{"checkInfinity": true}, 1, 10, 1, 18),
+			func() rule_tester.InvalidTestCase {
+				tc := fixedWithOptions(`delete /** @type {number} */ (+Infinity);`, `delete /** @type {number} */ (+Number.POSITIVE_INFINITY);`, "Infinity", "POSITIVE_INFINITY", map[string]interface{}{"checkInfinity": true}, 1, 32, 1, 40)
+				tc.FileName = "file.js"
+				return tc
+			}(),
 			fixedWithOptions(`delete -(-Infinity);`, `delete -(Number.NEGATIVE_INFINITY);`, "-Infinity", "NEGATIVE_INFINITY", map[string]interface{}{"checkInfinity": true}, 1, 10, 1, 19),
 
 			// Locks in upstream checkProperty() arm 1: shorthand property values expand to key/value pairs.

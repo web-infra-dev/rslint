@@ -204,13 +204,13 @@ func negativeUnaryParent(node *ast.Node) *ast.Node {
 	if ast.IsOptionalChain(node) {
 		return nil
 	}
-	outer := utils.OutermostParenthesizedExpression(node)
-	parent := outer.Parent
+	parent := utils.ESTreeParent(node)
 	if parent == nil || parent.Kind != ast.KindPrefixUnaryExpression {
 		return nil
 	}
 	prefix := parent.AsPrefixUnaryExpression()
-	if prefix != nil && prefix.Operator == ast.KindMinusToken && prefix.Operand == outer {
+	if prefix != nil && prefix.Operator == ast.KindMinusToken &&
+		utils.ESTreeRuntimeExpression(prefix.Operand) == node {
 		return parent
 	}
 	return nil
@@ -220,17 +220,17 @@ func isLeftHandSide(node *ast.Node) bool {
 	if utils.IsWriteReference(node) {
 		return true
 	}
-	outer := utils.OutermostParenthesizedExpression(node)
-	parent := outer.Parent
+	parent := utils.ESTreeParent(node)
 	// `delete globalThis.NaN` (and `delete (globalThis.NaN)`) is filtered as a
 	// non-read, and `delete -Infinity` / `delete -(Infinity)` / `delete (-Infinity)`
-	// must also be skipped because replacing the negated operand with
-	// `Number.NEGATIVE_INFINITY` changes `delete` from `true` to a strict-mode
-	// TypeError (or sloppy-mode `false`). Optional chains are not filtered:
-	// upstream sees `delete globalThis?.NaN` through ChainExpression.
+	// (including through JavaScript JSDoc casts) must also be skipped because
+	// replacing the negated operand with `Number.NEGATIVE_INFINITY` changes
+	// `delete` from `true` to a strict-mode TypeError (or sloppy-mode `false`).
+	// Optional chains are not filtered: upstream sees `delete globalThis?.NaN`
+	// through ChainExpression.
 	return parent != nil &&
 		parent.Kind == ast.KindDeleteExpression &&
-		parent.Expression() == outer &&
+		utils.ESTreeRuntimeExpression(parent.Expression()) == node &&
 		!ast.IsOptionalChain(node)
 }
 
