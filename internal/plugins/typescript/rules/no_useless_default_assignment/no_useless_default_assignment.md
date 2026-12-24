@@ -66,14 +66,15 @@ Examples of code for this rule with `{ "allowRuleToRunWithoutStrictNullChecksIKn
 
 If you use default values defensively against runtime values that bypass type checking, or for documentation purposes, you may want to disable this rule.
 
-## Differences from ESLint
+## Differences from upstream
 
-rslint reports a strict superset of what upstream `@typescript-eslint/no-useless-default-assignment` reports — every upstream diagnostic is still emitted, plus the following:
+rslint differs from upstream `@typescript-eslint/no-useless-default-assignment` in the following narrow edge cases:
 
 - `const`/`let`/`var` destructuring whose source is a variable reference and whose property is non-optional. Example: `declare const obj: { foo: string }; const { foo = 'd' } = obj;` — rslint reports `foo = 'd'`; upstream is silent on most property names.
 - Numeric-key destructuring whose source is a variable reference. Example: `declare const obj: { 1: string }; const { 1: x = 'd' } = obj;` — rslint reports; upstream is silent.
+- Tuple destructuring with optional, rest, or generic variadic (`...T`) elements, or elements typed as `void`, unconstrained/nullable generics, indexed accesses, or deferred `keyof` mapped types (`Partial<T>`). rslint only reports defaults at slots within the guaranteed minimum length from leading required elements (before any optional, rest, or variadic element) plus trailing required elements (after the last optional, rest, or variadic element) whose element types cannot evaluate to `undefined`, avoiding unsafe autofixes that upstream emits when indexing tuple type arguments past a rest or variadic spread.
 
-If you only want to match upstream's behavior exactly, ignore these additional reports with an inline disable comment.
+If you want to suppress the additional object-destructuring reports above, use an inline disable comment.
 
 ## Original Documentation
 
