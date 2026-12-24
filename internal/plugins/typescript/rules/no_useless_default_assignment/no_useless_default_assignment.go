@@ -243,7 +243,7 @@ func checkBindingElement(ctx rule.RuleContext, beNode *ast.Node, initializer *as
 		if propType == nil {
 			return
 		}
-		if canBeUndefined(propType) {
+		if typeCanBeUndefined(ctx.TypeChecker, propType, nil) {
 			return
 		}
 		reportUselessDefaultAssignment(ctx, beNode, initializer, "property")
@@ -487,7 +487,8 @@ func getSourceTypeForPattern(ctx rule.RuleContext, pattern *ast.Node) *checker.T
 		// In ESTree a rest binding (`...[a, b]`) is a RestElement, which upstream's
 		// getSourceTypeForPattern returns null for; in tsgo it is a BindingElement
 		// with DotDotDotToken != nil and must not be resolved as a single slot.
-		if be := parent.AsBindingElement(); be == nil || be.DotDotDotToken != nil {
+		be := parent.AsBindingElement()
+		if be == nil || be.DotDotDotToken != nil {
 			return nil
 		}
 		beParent := parent.Parent
@@ -496,13 +497,20 @@ func getSourceTypeForPattern(ctx rule.RuleContext, pattern *ast.Node) *checker.T
 		}
 		switch beParent.Kind {
 		case ast.KindObjectBindingPattern:
-			return getTypeOfBindingElementProperty(ctx, parent)
+			propType := getTypeOfBindingElementProperty(ctx, parent)
+			if be.Initializer != nil && typeCanBeUndefined(ctx.TypeChecker, propType, nil) {
+				return nil
+			}
+			return propType
 		case ast.KindArrayBindingPattern:
 			arrayType := getSourceTypeForPattern(ctx, beParent)
 			if arrayType == nil {
 				return nil
 			}
 			elementIndex := indexOfBindingElement(beParent, parent)
+			if be.Initializer != nil && (!checker.IsTupleType(arrayType) || !tupleSlotGuaranteedNonUndefined(ctx.TypeChecker, arrayType, elementIndex)) {
+				return nil
+			}
 			return getArrayElementType(ctx, arrayType, elementIndex)
 		}
 	}

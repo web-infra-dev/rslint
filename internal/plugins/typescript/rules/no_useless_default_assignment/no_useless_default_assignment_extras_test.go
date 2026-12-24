@@ -1600,6 +1600,44 @@ function f(xs: [...Item[], Item, Other]) {
   return id;
 }
 `},
+			// Generic / nullable object property types inside destructuring can evaluate to undefined.
+			{Code: `
+type Item<U> = { id: U };
+function f<U extends number | undefined, T extends Item<U>[]>(xs: [...T, Item<U>]) {
+  const [{ id = 42 }] = xs;
+  return id;
+}
+`},
+			{Code: `
+function f<U extends number | undefined>({ id = 42 }: { id: U }) {
+  return id;
+}
+`},
+			{Code: `
+function f<U>({ id = 42 }: { id: U }) {
+  return id;
+}
+`},
+			// Array/nullable-object element with fallback initializer (`= {}` / `= []`) activates fallback when absent/empty.
+			{Code: `
+type Group = { id: number }[];
+function f<T extends Group[]>(xs: [...T, Group]) {
+  const [[{ id = 42 } = {}]] = xs;
+  return id;
+}
+`},
+			{Code: `
+function f(xs: { id: number }[]) {
+  const [{ id = 42 } = {}] = xs;
+  return id;
+}
+`},
+			{Code: `
+function f(xs: [string][]) {
+  const [[a = 'x'] = []] = xs;
+  return a;
+}
+`},
 			// Non-destructuring assignments and computed-key / nested RHS assignments are not AssignmentPatterns.
 			{Code: `
 let a: number | undefined;
@@ -1859,6 +1897,62 @@ function f(xs: [...Item[], Item, Other]) {
 type Item = { id: number };
 type Other = { name: string };
 function f(xs: [...Item[], Item, Other]) {
+  const [{ id }] = xs;
+  return id;
+}
+`},
+			},
+			// Non-nullable generic property inside tuple spread still reports
+			{
+				Code: `
+type Item<U> = { id: U };
+function f<U extends number, T extends Item<U>[]>(xs: [...T, Item<U>]) {
+  const [{ id = 42 }] = xs;
+  return id;
+}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "uselessDefaultAssignment",
+						Line:      4,
+						Column:    17,
+						EndColumn: 19,
+					},
+				},
+				Output: []string{`
+type Item<U> = { id: U };
+function f<U extends number, T extends Item<U>[]>(xs: [...T, Item<U>]) {
+  const [{ id }] = xs;
+  return id;
+}
+`},
+			},
+			// Non-empty tuple with useless outer fallback still reports both outer and inner defaults
+			{
+				Code: `
+type Item = { id: number };
+function f(xs: [...Item[], Item]) {
+  const [{ id = 42 } = {}] = xs;
+  return id;
+}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "uselessDefaultAssignment",
+						Line:      4,
+						Column:    24,
+						EndColumn: 26,
+					},
+					{
+						MessageId: "uselessDefaultAssignment",
+						Line:      4,
+						Column:    17,
+						EndColumn: 19,
+					},
+				},
+				Output: []string{`
+type Item = { id: number };
+function f(xs: [...Item[], Item]) {
   const [{ id }] = xs;
   return id;
 }
