@@ -555,6 +555,65 @@ for (const name of ['first', 'last']) {
 }
 			`,
 		},
+		// Loop-header `var` initializer executes once — withholding getter avoids TS2540 / runtime TypeError
+		{
+			Code: `
+for (var key = Object.values({ name: 'slot' } as const)[0], i = 0; i < 2; i++) {
+  class C {
+    readonly [key]: number = 1;
+    constructor() { this[key] = 2; }
+  }
+  new C();
+}
+			`,
+			Options: []interface{}{"getters"},
+		},
+		// Never-reassigned loop-body `var` also withholds unsafe getter suggestions (avoids TS2540 / runtime TypeError)
+		{
+			Code: `
+for (let i = 0; i < 2; i++) {
+  var key = Object.values({ name: 'slot' } as const)[0];
+  class C {
+    readonly [key]: number = 1;
+    constructor() { this[key] = 2; }
+  }
+  new C();
+}
+			`,
+			Options: []interface{}{"getters"},
+		},
+		{
+			Code: `
+const classes = [];
+for (const name of ['first', 'last']) {
+  var key = name;
+  if (key === 'last') continue;
+  classes.push(class {
+    [prop: string]: number;
+    readonly [key]: number = 1;
+    constructor() { this[key] = 2; }
+  });
+}
+const instance = new classes[0]();
+			`,
+			Options: []interface{}{"getters"},
+		},
+		{
+			Code: `
+const names = ['first', 'last'];
+const classes = [];
+let i = 0;
+while (i < names.length) {
+  var key = names[i++];
+  classes.push(class {
+    [prop: string]: number;
+    readonly [key]: number = 1;
+    constructor() { this[key] = 2; }
+  });
+}
+			`,
+			Options: []interface{}{"getters"},
+		},
 	}, []rule_tester.InvalidTestCase{
 		{
 			Code: `
@@ -1711,49 +1770,7 @@ class C {
 				},
 			},
 		},
-		// Loop-initialized `var` mutates the same binding across iterations before deferred constructor runs
-		{
-			Code: `
-const classes = [];
-for (const name of ['first', 'last']) {
-  var key = name;
-  if (key === 'last') continue;
-  classes.push(class {
-    [prop: string]: number;
-    readonly [key]: number = 1;
-    constructor() { this[key] = 2; }
-  });
-}
-const instance = new classes[0]();
-			`,
-			Options: []interface{}{"getters"},
-			Errors: []rule_tester.InvalidTestCaseError{
-				{
-					MessageId: "preferGetterStyle",
-					Line:      8,
-					Column:    15,
-					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
-						{
-							MessageId: "preferGetterStyleSuggestion",
-							Output: `
-const classes = [];
-for (const name of ['first', 'last']) {
-  var key = name;
-  if (key === 'last') continue;
-  classes.push(class {
-    [prop: string]: number;
-    get [key]() { return 1; }
-    constructor() { this[key] = 2; }
-  });
-}
-const instance = new classes[0]();
-			`,
-						},
-					},
-				},
-			},
-		},
-		// Control: `var` declared before loop and assigned inside loop also reports
+		// Control: `var` declared before loop and reassigned inside loop still reports
 		{
 			Code: `
 const classes = [];
@@ -1783,48 +1800,6 @@ var key: string;
 for (const name of ['first', 'last']) {
   key = name;
   if (key === 'last') continue;
-  classes.push(class {
-    [prop: string]: number;
-    get [key]() { return 1; }
-    constructor() { this[key] = 2; }
-  });
-}
-			`,
-						},
-					},
-				},
-			},
-		},
-		// `var` initialized inside a `while` loop also mutates across iterations
-		{
-			Code: `
-const names = ['first', 'last'];
-const classes = [];
-let i = 0;
-while (i < names.length) {
-  var key = names[i++];
-  classes.push(class {
-    [prop: string]: number;
-    readonly [key]: number = 1;
-    constructor() { this[key] = 2; }
-  });
-}
-			`,
-			Options: []interface{}{"getters"},
-			Errors: []rule_tester.InvalidTestCaseError{
-				{
-					MessageId: "preferGetterStyle",
-					Line:      9,
-					Column:    15,
-					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
-						{
-							MessageId: "preferGetterStyleSuggestion",
-							Output: `
-const names = ['first', 'last'];
-const classes = [];
-let i = 0;
-while (i < names.length) {
-  var key = names[i++];
   classes.push(class {
     [prop: string]: number;
     get [key]() { return 1; }
@@ -1963,20 +1938,31 @@ class C {
 		t.Fatalf("reassigned let source-only diagnostics = %+v, want 1 preferGetterStyle", reassignedLet)
 	}
 
-	loopVar := runSourceOnly(t, "loop-var.ts", `
-const classes = [];
-for (const name of ['first', 'last']) {
-  var key = name;
-  if (key === 'last') continue;
-  classes.push(class {
-    [prop: string]: number;
+	loopHeaderVar := runSourceOnly(t, "loop-header-var.ts", `
+for (var key = Object.values({ name: 'slot' } as const)[0], i = 0; i < 2; i++) {
+  class C {
     readonly [key]: number = 1;
     constructor() { this[key] = 2; }
-  });
+  }
+  new C();
 }
 `)
-	if len(loopVar) != 1 || loopVar[0].Message.Id != "preferGetterStyle" {
-		t.Fatalf("loop var source-only diagnostics = %+v, want 1 preferGetterStyle", loopVar)
+	if len(loopHeaderVar) != 0 {
+		t.Fatalf("loop header var source-only diagnostics = %+v, want 0", loopHeaderVar)
+	}
+
+	loopBodyVar := runSourceOnly(t, "loop-body-var.ts", `
+for (let i = 0; i < 2; i++) {
+  var key = Object.values({ name: 'slot' } as const)[0];
+  class C {
+    readonly [key]: number = 1;
+    constructor() { this[key] = 2; }
+  }
+  new C();
+}
+`)
+	if len(loopBodyVar) != 0 {
+		t.Fatalf("loop body var source-only diagnostics = %+v, want 0", loopBodyVar)
 	}
 
 	loopVarReassigned := runSourceOnly(t, "loop-var-reassigned.ts", `
