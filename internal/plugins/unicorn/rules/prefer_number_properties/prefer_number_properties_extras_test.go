@@ -32,6 +32,15 @@ func TestPreferNumberPropertiesExtras(t *testing.T) {
 			{Code: `delete ((globalThis.NaN));`},
 			{Code: `delete (globalThis["NaN"]);`},
 			{Code: `delete (NaN);`},
+			{Code: `delete Infinity;`, Options: map[string]interface{}{"checkInfinity": true}},
+			{Code: `delete (Infinity);`, Options: map[string]interface{}{"checkInfinity": true}},
+			{Code: `delete -Infinity;`, Options: map[string]interface{}{"checkInfinity": true}},
+			{Code: `delete -(Infinity);`, Options: map[string]interface{}{"checkInfinity": true}},
+			{Code: `delete (-Infinity);`, Options: map[string]interface{}{"checkInfinity": true}},
+			{Code: `delete (-(Infinity));`, Options: map[string]interface{}{"checkInfinity": true}},
+			{Code: `delete -globalThis.Infinity;`, Options: map[string]interface{}{"checkInfinity": true}},
+			{Code: `delete -(globalThis.Infinity);`, Options: map[string]interface{}{"checkInfinity": true}},
+			{Code: `delete (-globalThis.Infinity);`, Options: map[string]interface{}{"checkInfinity": true}},
 			{Code: `delete (globalThis).NaN;`},
 			{Code: `delete (globalThis as any).NaN;`},
 			{Code: `({foo: globalThis.NaN} = {});`},
@@ -139,8 +148,10 @@ func TestPreferNumberPropertiesExtras(t *testing.T) {
 			// ---- Real-user: #2192 v64 still offers a suggestion for known-number arguments ----
 			suggested(`isNaN(foo - 1);`, "isNaN", "isNaN", `Number.isNaN(foo - 1);`, 1, 1, 1, 6),
 
-			// ---- Real-user: #863 checkInfinity enables negative Infinity fixes ----
-			fixedWithOptions(`delete -Infinity;`, `delete Number.NEGATIVE_INFINITY;`, "-Infinity", "NEGATIVE_INFINITY", map[string]interface{}{"checkInfinity": true}, 1, 8, 1, 17),
+			// Non-negated or double-negated operands under `delete` keep a non-reference unary result.
+			fixedWithOptions(`delete +Infinity;`, `delete +Number.POSITIVE_INFINITY;`, "Infinity", "POSITIVE_INFINITY", map[string]interface{}{"checkInfinity": true}, 1, 9, 1, 17),
+			fixedWithOptions(`delete +(Infinity);`, `delete +(Number.POSITIVE_INFINITY);`, "Infinity", "POSITIVE_INFINITY", map[string]interface{}{"checkInfinity": true}, 1, 10, 1, 18),
+			fixedWithOptions(`delete -(-Infinity);`, `delete -(Number.NEGATIVE_INFINITY);`, "-Infinity", "NEGATIVE_INFINITY", map[string]interface{}{"checkInfinity": true}, 1, 10, 1, 19),
 
 			// Locks in upstream checkProperty() arm 1: shorthand property values expand to key/value pairs.
 			fixed(`const foo = {NaN};`, `const foo = {NaN: Number.NaN};`, "NaN", "NaN", 1, 14, 1, 17),
@@ -158,7 +169,6 @@ func TestPreferNumberPropertiesExtras(t *testing.T) {
 			fixedWithOptions(`const x = -((Infinity));`, `const x = Number.NEGATIVE_INFINITY;`, "-Infinity", "NEGATIVE_INFINITY", map[string]interface{}{"checkInfinity": true}, 1, 11, 1, 24),
 			fixedWithOptions(`const y = -(globalThis.Infinity);`, `const y = Number.NEGATIVE_INFINITY;`, "-Infinity", "NEGATIVE_INFINITY", map[string]interface{}{"checkInfinity": true}, 1, 11, 1, 33),
 			fixedWithOptions(`const y = -(globalThis["Infinity"]);`, `const y = Number.NEGATIVE_INFINITY;`, "-Infinity", "NEGATIVE_INFINITY", map[string]interface{}{"checkInfinity": true}, 1, 11, 1, 36),
-			fixedWithOptions(`delete -(Infinity);`, `delete Number.NEGATIVE_INFINITY;`, "-Infinity", "NEGATIVE_INFINITY", map[string]interface{}{"checkInfinity": true}, 1, 8, 1, 19),
 			fixedWithOptions(`const z = -(globalThis?.Infinity);`, `const z = -(Number.POSITIVE_INFINITY);`, "Infinity", "POSITIVE_INFINITY", map[string]interface{}{"checkInfinity": true}, 1, 13, 1, 33),
 			fixedWithOptions(`(-globalThis.Infinity).toString();`, `(Number.NEGATIVE_INFINITY).toString();`, "-Infinity", "NEGATIVE_INFINITY", map[string]interface{}{"checkInfinity": true}, 1, 2, 1, 22),
 			fixedWithOptions(`function f(){throw-Infinity}`, `function f(){throw Number.NEGATIVE_INFINITY}`, "-Infinity", "NEGATIVE_INFINITY", map[string]interface{}{"checkInfinity": true}, 1, 19, 1, 28),
