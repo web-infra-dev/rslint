@@ -225,7 +225,7 @@ func (c *topLevelWriteChecker) checkDestructuringTarget(target *ast.Node) {
 // scope graph is loaded, it checks scopes.Global directly.
 func (c *topLevelWriteChecker) mayBeTopLevel(name string) bool {
 	if c.scopes != nil {
-		return c.hasTopLevelValue && len(c.scopes.Global.ByName[name]) > 0
+		return c.hasTopLevelValue && len(c.scopes.Global.Declarations(name)) > 0
 	}
 	if c.locals == nil && c.exports == nil {
 		return true
@@ -251,7 +251,7 @@ func (c *topLevelWriteChecker) checkIdentifierWrite(id *ast.Node, deferReport bo
 		return
 	}
 	name := id.Text()
-	if len(c.scopes.Global.ByName[name]) == 0 {
+	if len(c.scopes.Global.Declarations(name)) == 0 {
 		return
 	}
 	decls := c.scopes.ResolveValueAt(id, name)

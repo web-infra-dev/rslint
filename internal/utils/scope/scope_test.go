@@ -1159,7 +1159,7 @@ func TestCatchTypeAnnotationAndComputedEnumMemberReferences(t *testing.T) {
 
 		mCond := build(t, `type T<X> = X extends infer React ? React : "probe";`)
 		condProbe := findProbe(mCond.SourceFile)
-		if s := mCond.EvaluationScope(condProbe); s != nil && s.ByName["React"] != nil {
+		if s := mCond.EvaluationScope(condProbe); s != nil && len(s.Declarations("React")) > 0 {
 			t.Fatalf("expected ConditionalType.FalseType EvaluationScope to skip infer scope, got %#v", s)
 		}
 
@@ -1177,10 +1177,10 @@ func TestCatchTypeAnnotationAndComputedEnumMemberReferences(t *testing.T) {
 		// key, but scope-manager evaluates that key in the enclosing scope.
 		mSig := build(t, `type Shape = { ["probe"]<React>(): void };`)
 		sigProbe := findProbe(mSig.SourceFile)
-		if s := mSig.Acquire(sigProbe); s == nil || s.ByName["React"] == nil {
+		if s := mSig.Acquire(sigProbe); s == nil || len(s.Declarations("React")) == 0 {
 			t.Fatalf("expected Acquire on a computed signature key to return the signature scope, got %#v", s)
 		}
-		if s := mSig.EvaluationScope(sigProbe); s == nil || s.ByName["React"] != nil {
+		if s := mSig.EvaluationScope(sigProbe); s == nil || len(s.Declarations("React")) > 0 {
 			t.Fatalf("expected EvaluationScope on a computed signature key to skip the signature scope, got %#v", s)
 		}
 	})
@@ -1198,7 +1198,7 @@ func TestBuildPrunesJSDocCommentSyntaxInJSFiles(t *testing.T) {
 
 	hasDecl := func(m *Manager, name string) bool {
 		for _, s := range m.Scopes {
-			if len(s.ByName[name]) > 0 {
+			if len(s.Declarations(name)) > 0 {
 				return true
 			}
 		}
@@ -1319,6 +1319,114 @@ export default val;
 	})
 }
 
+func TestSmallScopeInlineAndMapPromotion(t *testing.T) {
+	t.Run("unique small scope avoids map and returns capped single-element slice", func(t *testing.T) {
+		m := build(t, `function f(a, b, c) { const d = 1; const e = 2; return a + b + c + d + e; }`)
+		fnScope := m.Scopes[1]
+		if fnScope.byName != nil {
+			t.Fatalf("expected small unique-name scope (%d vars) to defer byName map", len(fnScope.Vars))
+		}
+		decls := fnScope.Declarations("b")
+		if len(decls) != 1 || decls[0].Name != "b" {
+			t.Fatalf("Declarations(b) = %#v, want [b]", decls)
+		}
+		if cap(decls) != 1 {
+			t.Fatalf("cap(Declarations(b)) = %d, want 1 so append cannot overwrite Vars", cap(decls))
+		}
+		// Appending to the returned slice must not clobber adjacent entries in Vars.
+		_ = append(decls, &Variable{Name: "mutated"})
+		if fnScope.Vars[2].Name != "c" {
+			t.Fatalf("Vars[2] corrupted after append: got %q, want %q", fnScope.Vars[2].Name, "c")
+		}
+		if got := fnScope.Declarations("missing"); got != nil {
+			t.Fatalf("Declarations(missing) = %#v, want nil", got)
+		}
+	})
+
+	t.Run("small scope with duplicate names materializes map in declaration order", func(t *testing.T) {
+		m := build(t, `function f() { var x = 1; var x = 2; }`)
+		fnScope := m.Scopes[1]
+		if fnScope.byName == nil {
+			t.Fatal("expected duplicate-name small scope to materialize byName map")
+		}
+		decls := fnScope.Declarations("x")
+		if len(decls) != 2 || decls[0].ID.Pos() >= decls[1].ID.Pos() {
+			t.Fatalf("Declarations(x) = %#v, want 2 declarations in order", decls)
+		}
+	})
+
+	t.Run("large scope promotes to map and preserves all lookups", func(t *testing.T) {
+		m := build(t, `function f(v0, v1, v2, v3, v4, v5, v6, v7, v8) { return v0 + v8; }`)
+		fnScope := m.Scopes[1]
+		if fnScope.byName == nil {
+			t.Fatalf("expected scope with %d vars (> %d) to build byName map", len(fnScope.Vars), smallScopeMapThreshold)
+		}
+		for _, name := range []string{"v0", "v4", "v8"} {
+			if decls := fnScope.Declarations(name); len(decls) != 1 || decls[0].Name != name {
+				t.Fatalf("Declarations(%q) = %#v, want single match", name, decls)
+			}
+		}
+	})
+
+	t.Run("manual Scope.Add transitions cleanly across duplicates and threshold", func(t *testing.T) {
+		s := &Scope{Kind: KindBlock}
+		for i := range smallScopeMapThreshold {
+			name := string(rune('a' + i))
+			s.Add(&Variable{Name: name})
+			if s.byName != nil {
+				t.Fatalf("unexpected map allocation at %d unique vars", i+1)
+			}
+			if got := s.Declarations(name); len(got) != 1 || got[0].Name != name {
+				t.Fatalf("Declarations(%q) = %#v", name, got)
+			}
+		}
+		s.Add(&Variable{Name: "overflow"})
+		if s.byName == nil {
+			t.Fatal("expected map allocation after exceeding smallScopeMapThreshold")
+		}
+		if got := s.Declarations("overflow"); len(got) != 1 {
+			t.Fatalf("Declarations(overflow) = %#v", got)
+		}
+
+		dup := &Scope{Kind: KindBlock}
+		dup.Add(&Variable{Name: "x"})
+		if dup.byName != nil {
+			t.Fatal("unexpected map allocation at 1 var")
+		}
+		dup.Add(&Variable{Name: "x"})
+		if dup.byName == nil || len(dup.Declarations("x")) != 2 {
+			t.Fatalf("expected map promotion on duplicate Add, got byName=%v decls=%v", dup.byName, dup.Declarations("x"))
+		}
+	})
+
+	t.Run("nested expression scopes resolve outer and inner bindings", func(t *testing.T) {
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/nested.ts",
+			PathKey:  "/nested.ts",
+		}, `
+const outer = 1;
+type M<A> = { [K in keyof A]: (x: K) => [A, K, typeof outer] };
+const f = (a: number) => [outer, (b: number) => a + b + outer, a];
+`, core.ScriptKindTS)
+		m := Build(sf, Options{CollectReferences: true})
+		outerVar := m.Global.Declarations("outer")[0]
+		resolvedOuter := 0
+		for _, ref := range m.References {
+			if ref.Identifier.Text() == "outer" && ref.Resolved() == outerVar {
+				resolvedOuter++
+			}
+			if ref.Identifier.Text() == "a" {
+				if ref.Resolved() == nil || ref.Resolved().Scope.Kind != KindFunction {
+					t.Fatalf("reference to a resolved to %#v, want arrow parameter", ref.Resolved())
+				}
+			}
+		}
+		if resolvedOuter != 3 {
+			t.Fatalf("resolved outer refs = %d, want 3", resolvedOuter)
+		}
+	})
+}
+
 func BenchmarkBuild(b *testing.B) {
 	var large strings.Builder
 	large.WriteString("import { depA, depB, depC } from './deps';\n")
@@ -1337,6 +1445,22 @@ func BenchmarkBuild(b *testing.B) {
 		large.WriteString("}\n")
 	}
 
+	var smallScopes strings.Builder
+	smallScopes.WriteString("import { helper, logger } from './util';\n")
+	for i := range 80 {
+		smallScopes.WriteString("export const fn")
+		smallScopes.WriteRune(rune('A' + i%26))
+		smallScopes.WriteRune(rune('0' + i/26))
+		smallScopes.WriteString(" = (item: { id: string; count: number }) => {\n")
+		smallScopes.WriteString("  const key = item.id;\n")
+		smallScopes.WriteString("  if (item.count > 0) {\n")
+		smallScopes.WriteString("    const next = helper(key, item.count + 1);\n")
+		smallScopes.WriteString("    try { return next.value; } catch (err) { logger(err, key); }\n")
+		smallScopes.WriteString("  }\n")
+		smallScopes.WriteString("  return key;\n")
+		smallScopes.WriteString("};\n")
+	}
+
 	cases := []struct {
 		name string
 		code string
@@ -1344,6 +1468,7 @@ func BenchmarkBuild(b *testing.B) {
 		{name: "reexport", code: `export { x, y } from './example';`},
 		{name: "identity", code: `export const id = x => x;`},
 		{name: "classes", code: large.String()},
+		{name: "small_scopes", code: smallScopes.String()},
 	}
 
 	for _, tc := range cases {

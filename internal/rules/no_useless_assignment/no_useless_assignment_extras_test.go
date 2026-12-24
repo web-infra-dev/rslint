@@ -2,6 +2,8 @@ package no_useless_assignment
 
 import (
 	"fmt"
+	"math/rand/v2"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -4211,6 +4213,20 @@ function f(mk: () => any) {
 		// Deferred local export collection still preserves `export { ... }` and `export let`.
 		{Code: `let x = 1; export { x };`},
 		{Code: `export let x = 1;`},
+		// Fast-path structured child statements for single-write bindings.
+		{Code: `function f(flag: boolean) { const a = 1; if (flag) { return a; } else { return 0; } }`},
+		{Code: `function f(flag: boolean) { const a = 1; if (flag) { console.log("a"); } else { console.log("b"); } return a; }`},
+		{Code: `function f(items: number[]) { const a = 1; for (const item of items) { console.log(item, a); } }`},
+		{Code: `function f(items: number[]) { const a = 1; for (const item of items) { console.log(item); } return a; }`},
+		{Code: `function f(n: number) { const a = 1; for (let i = 0; i < n; i++) { console.log(i); } return a; }`},
+		{Code: `function f(hasNext: () => boolean) { const a = 1; while (hasNext()) { console.log(a); } }`},
+		{Code: `function f(hasNext: () => boolean) { const a = 1; while (hasNext()) { work(); } return a; }`},
+		{Code: `function f(hasNext: () => boolean) { const a = 1; do { console.log(a); } while (hasNext()); }`},
+		{Code: `function f(k: number) { const a = 1; switch (k) { case 1: return a; case 2: return 0; } }`},
+		{Code: `function f() { const a = 1; try { console.log(a); } catch (e) { console.error(e); } }`},
+		{Code: `function f() { const a = 1; try { work(); } catch (e) { console.error(e, a); } }`},
+		{Code: `function f() { const a = 1; try { work(); } finally { console.log(a); } }`},
+		{Code: `function f() { const a = 1; try { work(); } catch (e) { console.error(e); return; } return a; }`},
 	}
 
 	invalid := []rule_tester.InvalidTestCase{
@@ -4949,6 +4965,113 @@ console.log(dead);
 dead = 3;`,
 			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 5, Column: 1}},
 		},
+		// Adversarial structured child-statement cases that fastLivenessWalker MUST NOT falsely mark live.
+		{
+			Code: `function f(c: boolean) {
+  const x = 1;
+  if (c) {
+    return 1;
+  } else {
+    return 2;
+  }
+  console.log(x);
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 2, Column: 9}},
+		},
+		{
+			Code: `function f() {
+  const x = 1;
+  try {
+    return 1;
+  } catch {
+    console.log(x);
+  }
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 2, Column: 9}},
+		},
+		{
+			Code: `function f() {
+  const x = 1;
+  try {
+    while (true) {}
+  } finally {
+    console.log(x);
+  }
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 2, Column: 9}},
+		},
+		{
+			Code: `function f() {
+  const x = 1;
+  try {
+    work();
+  } finally {
+    return;
+  }
+  console.log(x);
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 2, Column: 9}},
+		},
+		{
+			Code: `function f(k: number) {
+  const x = 1;
+  switch (k) {
+    default:
+      console.log(x);
+      break;
+    case (class { static { throw 1; } }, 1):
+      break;
+  }
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 2, Column: 9}},
+		},
+		{
+			Code: `function f(c: boolean) {
+  const x = 1;
+  if (c) {
+    console.log(x);
+    const x = 2;
+    console.log(x);
+  }
+  return;
+  console.log(x);
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 2, Column: 9}},
+		},
+		{
+			Code: `function f(c: boolean) {
+  let x = 1;
+  if (c) {
+    x = 2;
+    console.log(x);
+  }
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 2, Column: 7}},
+		},
+		{
+			Code: `function f(c: boolean, obj: any) {
+  const x = 1;
+  if (c) {
+    const { [class { static { throw 1; } }.name]: a } = obj;
+    void a;
+    console.log(x);
+  }
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 2, Column: 9}},
+		},
+		{
+			Code: `function f() {
+  const x = 1;
+  try {
+    work();
+  } catch (x) {
+    console.log(x);
+  }
+  return;
+  console.log(x);
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 2, Column: 9}},
+		},
 	}
 
 	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &NoUselessAssignmentRule, valid, invalid)
@@ -5140,5 +5263,195 @@ func BenchmarkNoUselessAssignmentIsolatedHandlers(b *testing.B) {
 			source.WriteString("}")
 			runNoUselessAssignmentBenchmark(b, "/handlers.ts", source.String(), core.ScriptKindTS, false)
 		})
+	}
+}
+
+func BenchmarkNoUselessAssignmentStructuredAndArrows(b *testing.B) {
+	var structured strings.Builder
+	for i := range 30 {
+		fmt.Fprintf(&structured, `export function handle%d(items: number[], kind: number, flag: boolean) {
+  const prefix = 'p' + kind;
+  const fallback = kind + 1;
+  if (flag) {
+    return prefix;
+  } else {
+    for (const item of items) {
+      consume(item, prefix);
+    }
+  }
+  switch (kind) {
+    case 1:
+      return fallback;
+    default:
+      try { return compute(fallback); } catch (err) { log(err); }
+  }
+}
+`, i)
+	}
+	b.Run("StructuredSingleWrite", func(b *testing.B) {
+		runNoUselessAssignmentBenchmark(b, "/structured.ts", structured.String(), core.ScriptKindTS, false)
+	})
+
+	var arrows strings.Builder
+	arrows.WriteString("export class Service {\n")
+	for i := range 30 {
+		fmt.Fprintf(&arrows, `  compute%d(flag: boolean, x: number) {
+    let acc = x;
+    if (flag) {
+      acc = x + 1;
+    } else {
+      acc = x + 2;
+    }
+    return acc;
+  }
+  arrow%d = (flag: boolean, x: number) => {
+    let acc = x;
+    if (flag) {
+      acc = x * 2;
+    }
+    return acc;
+  };
+`, i, i)
+	}
+	arrows.WriteString("}\n")
+	b.Run("MethodsAndArrowsBinderFlow", func(b *testing.B) {
+		runNoUselessAssignmentBenchmark(b, "/arrows.ts", arrows.String(), core.ScriptKindTS, false)
+	})
+}
+
+// TestFastLivenessWalkerDifferentialParity compares the full fast-path + CFG
+// pipeline against CFG-only across hundreds of randomly generated programs
+// combining structured control flow, shadowing, destructuring, throwing static
+// blocks, and multi-write/single-write bindings.
+func TestFastLivenessWalkerDifferentialParity(t *testing.T) {
+	rng := rand.New(rand.NewPCG(2026, 42))
+	vars := []string{"a", "b", "c", "d"}
+	conditions := []string{"flag", "cond()", "flag && cond()", "a > 0", "b > 0", "true", "false", "1"}
+	exprs := []string{
+		"a", "b", "c", "d", "a + b", "use(a)", "use(b, c)", "use(d)",
+		"() => a", "({ x: b })", "(class { static { throw 1; } }, a)",
+		"c ? a : b", "a = 2", "b += 1", "c++", "({ [a]: dest } = obj)",
+	}
+
+	var genStmt func(depth int) string
+	genStmt = func(depth int) string {
+		if depth == 0 {
+			switch rng.IntN(7) {
+			case 0:
+				return fmt.Sprintf("use(%s);", vars[rng.IntN(len(vars))])
+			case 1:
+				return fmt.Sprintf("const %s = %s;", vars[rng.IntN(len(vars))], exprs[rng.IntN(len(exprs))])
+			case 2:
+				return fmt.Sprintf("let %s = %s;", vars[rng.IntN(len(vars))], exprs[rng.IntN(len(exprs))])
+			case 3:
+				return fmt.Sprintf("%s = %s;", vars[rng.IntN(len(vars))], exprs[rng.IntN(len(exprs))])
+			case 4:
+				return fmt.Sprintf("return %s;", exprs[rng.IntN(len(exprs))])
+			case 5:
+				return "throw new Error();"
+			default:
+				return fmt.Sprintf("const { x = %s } = obj; void x;", exprs[rng.IntN(len(exprs))])
+			}
+		}
+		cond := conditions[rng.IntN(len(conditions))]
+		v := vars[rng.IntN(len(vars))]
+		switch rng.IntN(10) {
+		case 0:
+			return genStmt(depth-1) + "\n" + genStmt(depth-1)
+		case 1:
+			return fmt.Sprintf("{ %s\n%s }", genStmt(depth-1), genStmt(depth-1))
+		case 2:
+			return fmt.Sprintf("if (%s) { %s }", cond, genStmt(depth-1))
+		case 3:
+			return fmt.Sprintf("if (%s) { %s } else { %s }", cond, genStmt(depth-1), genStmt(depth-1))
+		case 4:
+			return fmt.Sprintf("while (%s) { %s break; }", cond, genStmt(depth-1))
+		case 5:
+			return fmt.Sprintf("for (let i = 0; %s; use(%s)) { %s }", cond, v, genStmt(depth-1))
+		case 6:
+			switch rng.IntN(4) {
+			case 0:
+				return fmt.Sprintf("for (const item of items) { void item; %s }", genStmt(depth-1))
+			case 1:
+				return fmt.Sprintf("for (const %s of %s) { use(%s); }", v, v, v)
+			case 2:
+				return fmt.Sprintf("for (var %s of items) { use(%s); }", v, v)
+			default:
+				return fmt.Sprintf("for (%s of items) { use(%s); }", v, v)
+			}
+		case 7:
+			return fmt.Sprintf("for (const k in obj) { void k; %s }", genStmt(depth-1))
+		case 8:
+			return fmt.Sprintf("switch (k) { case %s: const %s = 9; use(%s); break; default: %s }", v, v, v, genStmt(depth-1))
+		default:
+			return fmt.Sprintf("try { %s } catch (%s) { use(%s); } finally { %s }", genStmt(depth-1), v, v, genStmt(depth-1))
+		}
+	}
+
+	runMode := func(sf *ast.SourceFile, useFastPath bool) []int {
+		_, init, _ := ruleruntime.ResolveLanguageDefaults("/parity.ts", rule.LanguageOptions{})
+		refs := ruleruntime.NewRefStore(sf, &core.CompilerOptions{}, nil, init)
+		comments := ruleruntime.NewCommentStore(sf)
+		disableMgr := ruleruntime.NewDisableManager(sf, comments)
+		var positions []int
+		ctx := rule.RuleContext{
+			SourceFile:     sf,
+			Refs:           refs,
+			DisableManager: disableMgr,
+		}
+		ctx = ctx.WithDiagnosticConsumer(NoUselessAssignmentRule.Name, rule.SeverityWarning, rule.DiagnosticConsumer{
+			Demand: rule.EditDemandNone,
+			Report: func(d rule.RuleDiagnostic) {
+				positions = append(positions, d.Range.Pos())
+			},
+		})
+		var collector assignments
+		var walk func(*ast.Node)
+		walk = func(n *ast.Node) {
+			switch n.Kind {
+			case ast.KindVariableDeclaration, ast.KindBinaryExpression,
+				ast.KindPrefixUnaryExpression, ast.KindPostfixUnaryExpression:
+				collectAssignmentNode(&ctx, n, &collector)
+			}
+			n.ForEachChild(func(child *ast.Node) bool {
+				walk(child)
+				return false
+			})
+		}
+		walk(sf.AsNode())
+		reportAssignmentsWithFastPath(&ctx, &collector, useFastPath)
+		return positions
+	}
+
+	for trial := range 400 {
+		var sb strings.Builder
+		sb.WriteString("export function f(flag: boolean, cond: () => boolean, use: (...xs: any[]) => void, items: any[], obj: any, k: any, dest: any) {\n")
+		sb.WriteString("  const a = 1;\n")
+		if rng.IntN(2) == 0 {
+			sb.WriteString("  const b = 2;\n")
+		} else {
+			sb.WriteString("  let b = 2;\n")
+		}
+		sb.WriteString("  let c = 3;\n")
+		sb.WriteString("  var d = 4;\n")
+		sb.WriteString(genStmt(2))
+		sb.WriteString("\n")
+		if rng.IntN(2) == 0 {
+			sb.WriteString("  return [a, b, c, d];\n")
+		}
+		sb.WriteString("}\n")
+		source := sb.String()
+
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/parity.ts",
+			PathKey:  "/parity.ts",
+		}, source, core.ScriptKindTS)
+		binder.BindSourceFile(sf)
+
+		gotFast := runMode(sf, true)
+		gotCFG := runMode(sf, false)
+		if !slices.Equal(gotFast, gotCFG) {
+			t.Fatalf("trial %d mismatch: fast=%v cfg=%v\n%s", trial, gotFast, gotCFG, source)
+		}
 	}
 }

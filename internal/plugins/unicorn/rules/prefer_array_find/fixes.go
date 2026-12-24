@@ -1256,9 +1256,9 @@ func collectPrefixNamesInSubtree(root *scope.Scope, children map[*scope.Scope][]
 	used := make(map[string]bool)
 	var walk func(*scope.Scope)
 	walk = func(current *scope.Scope) {
-		for name := range current.ByName {
-			if isSuffixedVariant(name, base) {
-				used[name] = true
+		for _, v := range current.Vars {
+			if isSuffixedVariant(v.Name, base) {
+				used[v.Name] = true
 			}
 		}
 		for _, ref := range current.References {

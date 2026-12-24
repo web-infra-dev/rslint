@@ -159,7 +159,7 @@ func (b *Builder[E]) bindingFacts(target *ast.Node, value expressionValue, sourc
 		}
 		evaluator = b.dataflow.Values
 	} else {
-		evaluator = staticeval.NewStaticStringEvaluatorWithoutScope()
+		evaluator = b.withoutScopeEvaluator()
 	}
 	facts := evaluator.EvalBinding(pattern, source, forOf)
 	// A built-in iterator only proves array binding safe. Object

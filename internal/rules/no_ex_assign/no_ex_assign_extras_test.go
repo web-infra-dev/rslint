@@ -31,6 +31,10 @@ func TestNoExAssignExtras(t *testing.T) {
 			{Code: "try { } catch (e) { let x: typeof e; }"},
 			// Dimension: rest element in a destructured catch binding, read only.
 			{Code: "try { } catch ({...rest}) { log(rest); }"},
+			// Annex B: `var e` inside catch hoists to the enclosing scope; assigning
+			// `e` outside catch targets the hoisted var, not the catch binding.
+			{Code: "function f() { try { } catch (e) { var e = 1; } e = 2; }"},
+			{Code: "try { } catch (e) { var e = 1; } e = 2;"},
 		},
 		[]rule_tester.InvalidTestCase{
 			// Real-user shape: assignment from a nested function still targets the
@@ -78,6 +82,14 @@ func TestNoExAssignExtras(t *testing.T) {
 				Code: "try { } catch (e) { (e) = 10; }",
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "unexpected", Line: 1, Column: 22},
+				},
+			},
+			// Annex B: write inside catch still targets the catch binding even when
+			// `var e` hoists a same-named variable; write outside catch is ignored.
+			{
+				Code: "function f() { try { } catch (e) { var e = 1; e = 2; } e = 3; }",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpected", Line: 1, Column: 47},
 				},
 			},
 		},

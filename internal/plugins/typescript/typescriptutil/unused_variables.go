@@ -55,7 +55,7 @@ func (c *CollectedVariables) Lookup(s *scope.Scope, name string) *LogicalVariabl
 	if c == nil || s == nil {
 		return nil
 	}
-	defs := s.ByName[name]
+	defs := s.Declarations(name)
 	if len(defs) == 0 {
 		return nil
 	}
@@ -165,7 +165,7 @@ func (u *UnusedVariablesIndex) lookupUnusedStatus(name string, initialScope *sco
 		return 0
 	}
 	for cur := initialScope; cur != nil; cur = cur.Parent {
-		defs := cur.ByName[name]
+		defs := cur.Declarations(name)
 		if len(defs) > 0 {
 			return u.unusedByFirstDecl[defs[0]]
 		}
@@ -211,7 +211,7 @@ func CollectBaseUnusedVariables(
 			continue
 		}
 		for _, v := range s.Vars {
-			defs := s.ByName[v.Name]
+			defs := s.Declarations(v.Name)
 			if len(defs) == 0 || defs[0] != v {
 				continue
 			}
@@ -557,7 +557,7 @@ func isBodylessFunctionLike(node *ast.Node) bool {
 
 func markVariableByNameFromScope(start *scope.Scope, name string, collected *CollectedVariables) {
 	for current := start; current != nil; current = current.Parent {
-		defs := current.ByName[name]
+		defs := current.Declarations(name)
 		if len(defs) == 0 {
 			continue
 		}

@@ -251,6 +251,7 @@ type catchFinallyTracker[E any] struct {
 // Current and Emit are the operations that matter.
 type Builder[E any] struct {
 	dataflow            *DataflowOptions
+	withoutScope        *staticeval.StaticStringEvaluator
 	safeRead, safeWrite func(*ast.Node) bool
 	hooks               Hooks[E]
 	branches            *BranchAnalysis
@@ -319,6 +320,13 @@ func BuildDataflow[E any](root *ast.Node, hooks Hooks[E], options DataflowOption
 	b.emit = options.Emit
 	graph := b.build(root)
 	return DataflowGraph[E]{Blocks: graph.Blocks, Finalizers: graph.Finalizers}
+}
+
+func (b *Builder[E]) withoutScopeEvaluator() *staticeval.StaticStringEvaluator {
+	if b.withoutScope == nil {
+		b.withoutScope = staticeval.NewStaticStringEvaluatorWithoutScope()
+	}
+	return b.withoutScope
 }
 
 func (b *Builder[E]) build(root *ast.Node) *Graph[E] {

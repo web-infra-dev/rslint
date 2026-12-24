@@ -69,7 +69,7 @@ func (c *runCaches) referenceAt(id *ast.Node) *scope.Reference {
 }
 
 func firstVariable(s *scope.Scope, name string) *scope.Variable {
-	if vars := s.ByName[name]; len(vars) > 0 {
+	if vars := s.Declarations(name); len(vars) > 0 {
 		return vars[0]
 	}
 	return nil

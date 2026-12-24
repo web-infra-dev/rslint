@@ -154,7 +154,7 @@ func hasTrackableUnusedInlineGlobal(
 	if collected.unresolvedByName == nil || name == "" {
 		return false
 	}
-	if !hasNonGlobalScope && manager.Global.ByName[name] != nil {
+	if !hasNonGlobalScope && len(manager.Global.Declarations(name)) > 0 {
 		return false
 	}
 	_, tracked := collected.unresolvedByName[name]

@@ -119,8 +119,8 @@ func namesInScope(ctx rule.RuleContext, body *ast.Node) (map[string]bool, *scope
 	used := map[string]bool{"Iterator": true}
 	var collect func(*scope.Scope)
 	collect = func(current *scope.Scope) {
-		for name := range current.ByName {
-			used[name] = true
+		for _, v := range current.Vars {
+			used[v.Name] = true
 		}
 		for _, ref := range current.References {
 			if ref.Resolved() == nil {
