@@ -98,6 +98,65 @@ function MyComponent({ theme }: { theme: string }) {
 	}
 }
 
+func TestRulesOfHooksNilTypeCheckerUseEffectEventNonReferences(t *testing.T) {
+	t.Parallel()
+	// Exercise parser-only mode (both TypeChecker and Refs are nil) so
+	// isReferenceIdentifier must filter non-reference positions on its own
+	// while still catching leaked references in destructuring defaults.
+	code := `
+function Button({ onClick: propOnClick }: any) {
+  const onClick = useEffectEvent(() => propOnClick?.());
+  class C {
+    onClick = 1;
+  }
+  interface I {
+    onClick: () => void;
+  }
+  const fn: onClick = () => {};
+  useEffect(() => {
+    onClick();
+  }, []);
+  return [C, fn];
+}
+function Leak(obj: any) {
+  const onClick = useEffectEvent(() => {});
+  let handler;
+  ({ handler = onClick } = obj);
+  return handler;
+}
+`
+	sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/source.tsx",
+		PathKey:  "/source.tsx",
+	}, code, core.ScriptKindTSX)
+
+	var messages []string
+	ctx := rule.RuleContext{
+		SourceFile: sourceFile,
+	}.WithReporter("test/rules-of-hooks", rule.SeverityWarning, func(d rule.RuleDiagnostic) {
+		messages = append(messages, d.Message.Description)
+	})
+
+	listeners := RulesOfHooksRule.Run(ctx, nil)
+	var walk func(n *ast.Node) bool
+	walk = func(n *ast.Node) bool {
+		if n == nil {
+			return false
+		}
+		if cb, ok := listeners[n.Kind]; ok {
+			cb(n)
+		}
+		n.ForEachChild(walk)
+		return false
+	}
+	walk(sourceFile.AsNode())
+
+	want := "`onClick` is a function created with React Hook \"useEffectEvent\", and can only be called from Effects and Effect Events in the same component. It cannot be assigned to a variable or passed down."
+	if len(messages) != 1 || messages[0] != want {
+		t.Fatalf("got diagnostics %q, want [%q]", messages, want)
+	}
+}
+
 func TestSourceMayUseHooks(t *testing.T) {
 	if !sourceMayUseHooks(nil) || !sourceMayUseHooks(&ast.SourceFile{}) {
 		t.Fatal("missing parser identifier metadata must conservatively keep listeners")

@@ -117,6 +117,11 @@ When set, the rule-level option takes precedence over the
 hooks for which `useEffectEvent`-bound identifiers may be referenced as
 callbacks. Defaults to none.
 
+## Differences from upstream
+
+- Treats TypeScript parameter decorators on class methods the same as method decorators (executing synchronously at class definition time in the enclosing component or hook), whereas `eslint-plugin-react-hooks@7.1.1` reports hooks inside parameter decorators as class-component violations.
+- `try` / `catch` detection for `use()` stops at enclosing function and method boundaries (while still reaching through class static blocks and field initializers), whereas `eslint-plugin-react-hooks@7.1.1` walks past enclosing functions to the program root.
+
 ## Original Documentation
 
 - [react.dev — Rules of Hooks](https://react.dev/reference/rules/rules-of-hooks)

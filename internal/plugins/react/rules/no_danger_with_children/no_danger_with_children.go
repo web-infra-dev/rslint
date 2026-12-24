@@ -6,8 +6,8 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/plugins/react/reactutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
-	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
+	scopeAnalysis "github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
 )
 
 // isCreateElementCallee reports whether a CallExpression callee is
@@ -44,27 +44,16 @@ var NoDangerWithChildrenRule = rule.Rule{
 	Name:   "react/no-danger-with-children",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		scopes := scopeAnalysis.For(ctx)
+
 		// resolveObjectLiteralInit walks an Identifier back to its
-		// VariableDeclaration via the TypeChecker and returns the initializer
-		// when it is an object literal. Mirrors upstream's
+		// VariableDeclaration (via the TypeChecker when available, falling back
+		// to lexical scope analysis in source-only mode) and returns the
+		// initializer when it is an object literal. Mirrors upstream's
 		// `variable.defs[0].node.init` lookup. Parentheses are transparent
 		// on the initializer (tsgo preserves them; ESTree flattens them).
 		resolveObjectLiteralInit := func(ident *ast.Node) *ast.ObjectLiteralExpression {
-			if ident == nil || ident.Kind != ast.KindIdentifier {
-				return nil
-			}
-			// TypeChecker is nil when this Program cannot provide semantic
-			// services. Without it we cannot resolve an identifier to
-			// its declaration — skip spread/identifier lookups and fall back to
-			// structural checks only, rather than panic in GetDeclaration.
-			if ctx.TypeChecker == nil {
-				return nil
-			}
-			decl := utils.GetDeclaration(ctx.TypeChecker, ident)
-			if decl == nil || decl.Kind != ast.KindVariableDeclaration {
-				return nil
-			}
-			init := decl.AsVariableDeclaration().Initializer
+			init := reactutil.ResolveIdentifierInitializer(ident, ctx.TypeChecker, scopes)
 			if init == nil {
 				return nil
 			}
@@ -205,15 +194,28 @@ var NoDangerWithChildrenRule = rule.Rule{
 			return strings.Contains(text, "\n")
 		}
 
+		// isEmptyExpressionContainer reports whether a JSX child is an empty
+		// expression container (`{}` or `{/* comment */}`), which renders
+		// nothing in React and does not count as children.
+		isEmptyExpressionContainer := func(child *ast.Node) bool {
+			return child != nil &&
+				child.Kind == ast.KindJsxExpression &&
+				child.AsJsxExpression().Expression == nil
+		}
+
 		// checkJsx is shared between JsxElement and JsxSelfClosingElement.
 		// elementForAttrs carries the attributes (opening element or the
 		// self-closing element itself); reportNode is the node the diagnostic
 		// is attached to (the full JsxElement / JsxSelfClosingElement).
-		checkJsx := func(elementForAttrs, reportNode *ast.Node, firstChild *ast.Node) {
+		checkJsx := func(elementForAttrs, reportNode *ast.Node, children []*ast.Node) {
 			hasChildren := false
-			if firstChild != nil && !isLineBreak(firstChild) {
-				hasChildren = true
-			} else if findJsxAttr(elementForAttrs, "children") {
+			for _, child := range children {
+				if !isLineBreak(child) && !isEmptyExpressionContainer(child) {
+					hasChildren = true
+					break
+				}
+			}
+			if !hasChildren && findJsxAttr(elementForAttrs, "children") {
 				hasChildren = true
 			}
 			if !hasChildren {
@@ -230,11 +232,11 @@ var NoDangerWithChildrenRule = rule.Rule{
 		return rule.RuleListeners{
 			ast.KindJsxElement: func(node *ast.Node) {
 				jsx := node.AsJsxElement()
-				var firstChild *ast.Node
-				if jsx.Children != nil && len(jsx.Children.Nodes) > 0 {
-					firstChild = jsx.Children.Nodes[0]
+				var children []*ast.Node
+				if jsx.Children != nil {
+					children = jsx.Children.Nodes
 				}
-				checkJsx(jsx.OpeningElement, node, firstChild)
+				checkJsx(jsx.OpeningElement, node, children)
 			},
 			ast.KindJsxSelfClosingElement: func(node *ast.Node) {
 				checkJsx(node, node, nil)

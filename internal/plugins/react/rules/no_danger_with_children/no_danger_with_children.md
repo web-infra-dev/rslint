@@ -41,6 +41,10 @@ React.createElement("div", { dangerouslySetInnerHTML: { __html: "HTML" } });
 React.createElement("div", {}, "Children");
 ```
 
+## Differences from upstream
+
+- Ignores JSX comments (`{/* comment */}`) and empty expression containers (`{}`), and inspects all children in multiline JSX elements (matching `eslint-plugin-react@master` and React's runtime behavior, improving on `v7.37.5`'s first-child-only check).
+
 ## Original Documentation
 
 - [eslint-plugin-react: no-danger-with-children](https://github.com/jsx-eslint/eslint-plugin-react/blob/v7.37.5/docs/rules/no-danger-with-children.md)

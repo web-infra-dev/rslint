@@ -14,6 +14,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/cfg"
 	esregexp "github.com/web-infra-dev/rslint/internal/utils/ecmascript/regexp"
+	"github.com/web-infra-dev/rslint/internal/utils/scope"
 )
 
 // The schema declares `additionalHooks` exactly as upstream does. Since
@@ -76,8 +77,12 @@ func isUseEffectEventCallee(node *ast.Node) bool {
 }
 
 // isInsideTryCatchOfFunction reports whether `node` is inside a TryStatement
-// or CatchClause within `fn` (the enclosing function-like). Mirrors
-// upstream's `isInsideTryCatch(hook)`.
+// or CatchClause within `fn` (the enclosing function-like container, or nil
+// at top level). Stopping at `fn` scopes `try/catch` detection to the
+// enclosing function — reaching through class static blocks and field
+// initializers without crossing into nested functions or class methods
+// (unlike upstream `eslint-plugin-react-hooks@7.1.1`, which walks past
+// enclosing functions to the program root).
 func isInsideTryCatchOfFunction(node *ast.Node, fn *ast.Node) bool {
 	if node == nil {
 		return false
@@ -87,9 +92,6 @@ func isInsideTryCatchOfFunction(node *ast.Node, fn *ast.Node) bool {
 		switch cur.Kind {
 		case ast.KindTryStatement, ast.KindCatchClause:
 			return true
-		}
-		if isFunctionLikeContainer(cur) {
-			return false
 		}
 		cur = cur.Parent
 	}
@@ -121,49 +123,12 @@ func nameText(node *ast.Node, sf *ast.SourceFile) string {
 
 // isReferenceIdentifier reports whether the Identifier `id` is being used
 // as a value reference (as opposed to a declaration name, property key, JSX
-// attribute name, etc). Used by the useEffectEvent tracker to ignore the
-// declaration site and member-name positions.
+// attribute name, pure type reference, etc). Used by the useEffectEvent
+// tracker to ignore non-value positions while retaining value references such
+// as destructuring assignment defaults and `typeof` type queries.
 func isReferenceIdentifier(id *ast.Node) bool {
-	p := id.Parent
-	if p == nil {
-		return true
-	}
-	switch p.Kind {
-	case ast.KindPropertyAccessExpression:
-		// In `obj.prop`, only `obj` is a reference; `prop` is a name.
-		return p.AsPropertyAccessExpression().Expression == id
-	case ast.KindPropertyAssignment:
-		// `{ key: value }` — key is not a reference.
-		pa := p.AsPropertyAssignment()
-		return pa.Initializer == id
-	case ast.KindShorthandPropertyAssignment:
-		// `{ x }` — the identifier IS a reference (it stands for both name and value).
-		return p.Name() == id
-	case ast.KindMethodDeclaration, ast.KindGetAccessor, ast.KindSetAccessor:
-		return p.Name() != id
-	case ast.KindJsxAttribute:
-		// Attribute name (`<Foo bar={...} />`) is not a reference.
-		return false
-	case ast.KindVariableDeclaration:
-		return p.AsVariableDeclaration().Name() != id
-	case ast.KindBindingElement:
-		return p.AsBindingElement().Name() != id
-	case ast.KindParameter:
-		return p.AsParameterDeclaration().Name() != id
-	case ast.KindFunctionDeclaration, ast.KindFunctionExpression,
-		ast.KindClassDeclaration, ast.KindClassExpression:
-		return p.Name() != id
-	case ast.KindLabeledStatement:
-		return p.AsLabeledStatement().Label != id
-	case ast.KindBreakStatement, ast.KindContinueStatement:
-		// Label position; not a reference.
-		return false
-	case ast.KindImportSpecifier, ast.KindImportClause, ast.KindNamespaceImport,
-		ast.KindExportSpecifier:
-		// Import / export declarations — not value references.
-		return false
-	}
-	return true
+	return scope.IsReferenceIdentifier(id) &&
+		scope.TypeScriptReferenceMeaning(id)&ast.SemanticMeaningValue != 0
 }
 
 // isInsideEffectArgument walks up from `idNode` through CallExpression
@@ -442,7 +407,7 @@ func resolveBinding(ctx rule.RuleContext, idNode *ast.Node) (*ast.Node, bool) {
 		sym = ctx.Refs.Resolve(idNode)
 	}
 	if sym == nil && ctx.TypeChecker != nil {
-		sym = ctx.TypeChecker.GetSymbolAtLocation(idNode)
+		sym = utils.GetReferenceSymbol(idNode, ctx.TypeChecker)
 	}
 	if sym == nil {
 		return nil, false
@@ -653,7 +618,6 @@ func runRulesOfHooks(ctx rule.RuleContext, options []any) rule.RuleListeners {
 				}
 			}
 
-			fn := findEnclosingFunction(node)
 			isUse := isUseIdentifier(callee)
 			pathState, codePathRoot := pathStateFor(node)
 
@@ -664,7 +628,7 @@ func runRulesOfHooks(ctx rule.RuleContext, options []any) rule.RuleListeners {
 			}
 
 			// Try/catch + use(): hard error, distinct from any other.
-			if isUse && isInsideTryCatchOfFunction(node, fn) {
+			if isUse && isInsideTryCatchOfFunction(node, findEnclosingFunction(node)) {
 				report(callee, fmt.Sprintf(`React Hook "%s" cannot be called in a try/catch block.`, makeHookText(callee, sf)))
 			}
 
@@ -681,8 +645,11 @@ func runRulesOfHooks(ctx rule.RuleContext, options []any) rule.RuleListeners {
 				}
 			}
 
-			// Container classification.
-			if fn == nil {
+			// Container classification uses codePathRoot (= cfg.RootOf(node))
+			// so path analysis and container checks agree on the exact same
+			// code path root (including computed keys, decorators, class field
+			// initializers, and static blocks).
+			if codePathRoot == nil || codePathRoot.Kind == ast.KindSourceFile {
 				report(callee, fmt.Sprintf(
 					`React Hook "%s" cannot be called at the top level. React Hooks must be called in a React function component or a custom React Hook function.`,
 					makeHookText(callee, sf),
@@ -690,8 +657,8 @@ func runRulesOfHooks(ctx rule.RuleContext, options []any) rule.RuleListeners {
 				return
 			}
 
-			if isComponentOrHookFn(fn) {
-				if hasAsyncModifier(fn) {
+			if isComponentOrHookFn(codePathRoot) {
+				if hasAsyncModifier(codePathRoot) {
 					report(callee, fmt.Sprintf(`React Hook "%s" cannot be called in an async function.`, makeHookText(callee, sf)))
 					return
 				}
@@ -711,8 +678,9 @@ func runRulesOfHooks(ctx rule.RuleContext, options []any) rule.RuleListeners {
 				return
 			}
 
-			// Class member.
-			if isClassMember(fn) {
+			// Class member (methods, accessors, constructors, class-field
+			// arrows, and class field initializers).
+			if isClassMember(codePathRoot) {
 				report(callee, fmt.Sprintf(
 					`React Hook "%s" cannot be called in a class component. React Hooks must be called in a React function component or a custom React Hook function.`,
 					makeHookText(callee, sf),
@@ -721,7 +689,7 @@ func runRulesOfHooks(ctx rule.RuleContext, options []any) rule.RuleListeners {
 			}
 
 			// Named function (non-component, non-hook).
-			if name := getFunctionName(fn); name != nil {
+			if name := getFunctionName(codePathRoot); name != nil {
 				report(callee, fmt.Sprintf(
 					`React Hook "%s" is called in function "%s" that is neither a React function component nor a custom React Hook function. React component names must start with an uppercase letter. React Hook names must start with the word "use".`,
 					makeHookText(callee, sf), nameText(name, sf),
@@ -729,10 +697,20 @@ func runRulesOfHooks(ctx rule.RuleContext, options []any) rule.RuleListeners {
 				return
 			}
 
-			// Anonymous callback inside (somewhere) a component or hook.
+			// Anonymous callback (or class static block) inside (somewhere) a
+			// component or hook.
 			if !isUse && isInsideComponentOrHook(node) {
 				report(callee, fmt.Sprintf(
 					`React Hook "%s" cannot be called inside a callback. React Hooks must be called in a React function component or a custom React Hook function.`,
+					makeHookText(callee, sf),
+				))
+				return
+			}
+
+			// Top-level class static block (not inside any function).
+			if codePathRoot.Kind == ast.KindClassStaticBlockDeclaration && findEnclosingFunction(codePathRoot) == nil {
+				report(callee, fmt.Sprintf(
+					`React Hook "%s" cannot be called at the top level. React Hooks must be called in a React function component or a custom React Hook function.`,
 					makeHookText(callee, sf),
 				))
 			}

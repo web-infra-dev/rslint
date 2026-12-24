@@ -606,19 +606,36 @@ func IsFunctionLikeContainer(node *ast.Node) bool {
 }
 
 // FindEnclosingFunction walks up from `node` and returns the nearest
-// function-like ancestor, or nil when `node` is at top level.
+// function-like ancestor that `node` executes inside, or nil when `node` is at
+// top level. Computed property keys (`[expr]() {}`) and decorators on methods,
+// accessors, constructors, or their parameters execute in the enclosing scope
+// rather than inside the member itself, matching ESTree and `cfg.RootOf`.
 func FindEnclosingFunction(node *ast.Node) *ast.Node {
 	if node == nil {
 		return nil
 	}
-	p := node.Parent
-	for p != nil {
-		if IsFunctionLikeContainer(p) {
+	previous := node
+	var decorator *ast.Node
+	for p := node.Parent; p != nil; p = p.Parent {
+		if p.Kind == ast.KindDecorator {
+			decorator = p
+		}
+		if IsFunctionLikeContainer(p) && runsInsideFunction(p, previous, decorator) {
 			return p
 		}
-		p = p.Parent
+		previous = p
 	}
 	return nil
+}
+
+func runsInsideFunction(fn *ast.Node, child *ast.Node, decorator *ast.Node) bool {
+	if fn.Name() == child {
+		return false
+	}
+	if decorator != nil && (decorator.Parent == fn || (child.Kind == ast.KindParameter && decorator.Parent == child)) {
+		return false
+	}
+	return true
 }
 
 // GetFunctionBody returns the body of a function-like node — Block
@@ -662,8 +679,8 @@ func HasAsyncModifier(fn *ast.Node) bool {
 //     ObjectLiteralExpression: the method's own name.
 //   - For ArrowFunction / anonymous FunctionExpression: the assignment
 //     target — VariableDeclaration name, BinaryExpression LHS,
-//     PropertyAssignment name, BindingElement name, or
-//     ShorthandPropertyAssignment name.
+//     PropertyAssignment name, BindingElement name,
+//     ShorthandPropertyAssignment name, or ParameterDeclaration name.
 //   - nil otherwise.
 //
 // MethodDeclaration / GetAccessor / SetAccessor inside a class body
@@ -735,6 +752,11 @@ func GetFunctionName(fn *ast.Node) *ast.Node {
 		if spa.ObjectAssignmentInitializer == child {
 			return p.Name()
 		}
+	case ast.KindParameter:
+		param := p.AsParameterDeclaration()
+		if param.Initializer == child {
+			return param.Name()
+		}
 	}
 	return nil
 }
@@ -790,20 +812,22 @@ func IsForwardRefOrMemoCallback(fn *ast.Node, name string) bool {
 	return GetForwardRefOrMemoCallbackCall(fn, name) != nil
 }
 
-// IsClassMember reports whether `fn` is a member of a class — either
-// a MethodDeclaration / GetAccessor / SetAccessor / Constructor whose
-// direct parent is a class, or an ArrowFunction / FunctionExpression
-// that initializes a class PropertyDeclaration (class-field arrow).
+// IsClassMember reports whether `fn` is a member of a class — a
+// MethodDeclaration / GetAccessor / SetAccessor / Constructor /
+// PropertyDeclaration whose direct parent is a class, or an ArrowFunction /
+// FunctionExpression that initializes a class PropertyDeclaration (class-field
+// arrow).
 func IsClassMember(fn *ast.Node) bool {
 	if fn == nil || fn.Parent == nil {
 		return false
 	}
-	p := fn.Parent
 	switch fn.Kind {
-	case ast.KindMethodDeclaration, ast.KindGetAccessor, ast.KindSetAccessor, ast.KindConstructor:
-		return ast.IsClassLike(p)
+	case ast.KindMethodDeclaration, ast.KindGetAccessor, ast.KindSetAccessor, ast.KindConstructor,
+		ast.KindPropertyDeclaration:
+		return ast.IsClassLike(fn.Parent)
 	case ast.KindArrowFunction, ast.KindFunctionExpression:
-		if p.Kind == ast.KindPropertyDeclaration {
+		p := ast.WalkUpParenthesizedExpressions(fn.Parent)
+		if p != nil && p.Kind == ast.KindPropertyDeclaration {
 			gp := p.Parent
 			if gp != nil && ast.IsClassLike(gp) {
 				return true
@@ -833,14 +857,18 @@ func IsComponentOrHookFn(fn *ast.Node) bool {
 }
 
 // IsInsideComponentOrHook walks up from `node` and returns true once
-// any ancestor function-like classifies as a component or hook.
+// any enclosing function-like classifies as a component or hook.
 func IsInsideComponentOrHook(node *ast.Node) bool {
-	cur := node
-	for cur != nil {
-		if IsFunctionLikeContainer(cur) && IsComponentOrHookFn(cur) {
+	if node == nil {
+		return false
+	}
+	if IsFunctionLikeContainer(node) && IsComponentOrHookFn(node) {
+		return true
+	}
+	for cur := FindEnclosingFunction(node); cur != nil; cur = FindEnclosingFunction(cur) {
+		if IsComponentOrHookFn(cur) {
 			return true
 		}
-		cur = cur.Parent
 	}
 	return false
 }

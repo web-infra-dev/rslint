@@ -389,6 +389,24 @@ func TestNoNoninteractiveElementInteractionsExtras(t *testing.T) {
 				Tsx:     true,
 				Options: map[string]interface{}{"article": []interface{}{"onClick"}},
 			},
+			// ---- Upstream `hasProp` defaults to `spreadStrict: true`, so
+			//      handlers supplied only through literal object spreads do not
+			//      satisfy `hasProp(attrs, prop)`. ----
+			{Code: `<article {...{onClick: () => {}}} />`, Tsx: true},
+			{Code: `<article {...{onClick: fn}} />`, Tsx: true},
+			{Code: `<article {...{onClick}} />`, Tsx: true},
+			{Code: `<article {...{onClick() {}}} />`, Tsx: true},
+			{Code: `<article {...{get onClick() { return fn; }}} />`, Tsx: true},
+			{Code: `<article {...{set onClick(v) {}}} />`, Tsx: true},
+			// ---- Direct onClick satisfies hasProp (spreadStrict: true), then
+			//      getProp walks the preceding literal spread and finds null. ----
+			{Code: `<article {...{onClick: null}} onClick={fn} />`, Tsx: true},
+			// ---- Per-element allow-list drops spreads and filters onLoad. ----
+			{
+				Code:    `<iframe {...{onClick: () => {}}} onLoad={() => {}} />`,
+				Tsx:     true,
+				Options: map[string]interface{}{"iframe": []interface{}{"onError", "onLoad"}},
+			},
 			// ---- Allow-list does NOT touch a different element. The body
 			//      key only affects <body>, not <article>; the rule reports
 			//      <article onClick> normally — covered in invalid below. ----
@@ -534,41 +552,10 @@ func TestNoNoninteractiveElementInteractionsExtras(t *testing.T) {
 				Tsx:    true,
 				Errors: []rule_tester.InvalidTestCaseError{expectedError},
 			},
-			// ---- Method / getter / setter properties inside literal object
-			//      spreads match upstream `getProp` (ESTree Property with
-			//      FunctionExpression value). ----
+			// ---- Direct onClick satisfies hasProp and precedes the literal
+			//      spread, so getProp returns the direct non-null handler. ----
 			{
-				Code:   `<article {...{onClick() {}}} />`,
-				Tsx:    true,
-				Errors: []rule_tester.InvalidTestCaseError{expectedError},
-			},
-			{
-				Code:   `<article {...{get onClick() { return fn; }}} />`,
-				Tsx:    true,
-				Errors: []rule_tester.InvalidTestCaseError{expectedError},
-			},
-			{
-				Code:   `<article {...{set onClick(v) {}}} />`,
-				Tsx:    true,
-				Errors: []rule_tester.InvalidTestCaseError{expectedError},
-			},
-
-			// ============================================================
-			// Dimension 1 — spread shapes. Literal-spread of an event
-			// handler IS walked by FindAttributeByName (upstream `getProp`
-			// default).
-			// ============================================================
-
-			{
-				Code:   `<article {...{onClick: fn}} />`,
-				Tsx:    true,
-				Errors: []rule_tester.InvalidTestCaseError{expectedError},
-			},
-			// ---- ShorthandPropertyAssignment `{onClick}` — getProp walks
-			//      it (the value is the bound Identifier, but PROPERTY KEY
-			//      `onClick` matches name). ----
-			{
-				Code:   `<article {...{onClick}} />`,
+				Code:   `<article onClick={fn} {...{onClick: null}} />`,
 				Tsx:    true,
 				Errors: []rule_tester.InvalidTestCaseError{expectedError},
 			},
@@ -869,6 +856,28 @@ func TestNoNoninteractiveElementInteractionsExtras(t *testing.T) {
 				Code:    `<article contentEditable="true" onClick={fn} />`,
 				Tsx:     true,
 				Options: map[string]interface{}{"article": []interface{}{"contentEditable"}},
+				Errors:  []rule_tester.InvalidTestCaseError{expectedError},
+			},
+			// ---- Per-element allow-list DROPS JSXSpreadAttribute nodes, so
+			//      spread-provided suppression props (role, contentEditable,
+			//      aria-hidden) do not silence a direct handler on allow-listed
+			//      elements like `<iframe>`. ----
+			{
+				Code:    `<iframe {...{ role: "presentation" }} onClick={() => {}} />`,
+				Tsx:     true,
+				Options: map[string]interface{}{"iframe": []interface{}{"onError", "onLoad"}},
+				Errors:  []rule_tester.InvalidTestCaseError{expectedError},
+			},
+			{
+				Code:    `<iframe {...{ contentEditable: "true" }} onClick={() => {}} />`,
+				Tsx:     true,
+				Options: map[string]interface{}{"iframe": []interface{}{"onError", "onLoad"}},
+				Errors:  []rule_tester.InvalidTestCaseError{expectedError},
+			},
+			{
+				Code:    `<iframe {...{ "aria-hidden": true }} onClick={() => {}} />`,
+				Tsx:     true,
+				Options: map[string]interface{}{"iframe": []interface{}{"onError", "onLoad"}},
 				Errors:  []rule_tester.InvalidTestCaseError{expectedError},
 			},
 		},

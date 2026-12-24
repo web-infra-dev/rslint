@@ -75,9 +75,9 @@ func isLastCallback(node *ast.Node) bool {
 	if node == nil || node.Parent == nil {
 		return false
 	}
-	target := node.Parent
-	for target != nil && ast.IsOuterExpression(target, skipTransparent) {
-		target = target.Parent
+	target := ast.WalkUpParenthesizedExpressions(node.Parent)
+	if target == nil {
+		return false
 	}
 	parent := target.Parent
 	for parent != nil {
@@ -100,7 +100,7 @@ func isLastCallback(node *ast.Node) bool {
 			if bin == nil || bin.OperatorToken == nil || bin.OperatorToken.Kind != ast.KindCommaToken {
 				return false
 			}
-			if ast.SkipOuterExpressions(bin.Right, skipTransparent) != target {
+			if bin.Right != target {
 				return true
 			}
 			target = parent
@@ -108,11 +108,13 @@ func isLastCallback(node *ast.Node) bool {
 			continue
 		case ast.KindPropertyAccessExpression:
 			prop := parent.AsPropertyAccessExpression()
-			if prop == nil || ast.SkipOuterExpressions(prop.Expression, skipTransparent) != target {
+			if prop == nil || prop.Expression != target {
 				return false
 			}
-			call := parent.Parent
-			if call != nil && ast.IsCallExpression(call) && (promiseutil.IsMemberCall(call, "catch") || promiseutil.IsMemberCall(call, "finally")) {
+			call := ast.WalkUpParenthesizedExpressions(parent.Parent)
+			if call != nil && ast.IsCallExpression(call) &&
+				ast.SkipOuterExpressions(call.AsCallExpression().Expression, skipTransparent) == parent &&
+				(promiseutil.IsMemberCall(call, "catch") || promiseutil.IsMemberCall(call, "finally")) {
 				target = call
 				parent = target.Parent
 				continue

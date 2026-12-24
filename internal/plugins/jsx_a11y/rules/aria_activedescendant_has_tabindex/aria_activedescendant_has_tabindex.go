@@ -71,14 +71,19 @@ var AriaActivedescendantHasTabindexRule = rule.Rule{
 
 			// gate-3: `isInteractiveElement(type, attributes) && tabIndex === undefined`.
 			// upstream's `tabIndex === undefined` is strict equality, so it
-			// matches only when getTabIndex's step-1 short-circuited (boolean
-			// form, empty string, NaN, missing prop). The step-2 fallback
-			// returns `null` for unrecognized expression types, and `null
-			// === undefined` is false, so gate-3 must NOT skip in that case.
-			// GetTabIndexEx surfaces the distinction via nullLike.
+			// matches only when getTabIndex returns undefined (missing prop,
+			// boolean form, empty string, NaN literal, boolean literal,
+			// explicit undefined/void/typeof). Non-numeric resolved values such
+			// as Identifiers (`tabIndex={foo}`), MemberExpressions, Calls,
+			// Objects, or Functions yield a non-undefined value in upstream
+			// (for which both `=== undefined` and `>= -1` are false), and
+			// GetTabIndexEx collapses them with undefined into `(0, false, false)`.
+			// HasUpstreamTabIndexValue mirrors `getTabIndex(...) !== undefined`
+			// to disambiguate them, matching no-aria-hidden-on-focusable.
 			tabIndexProp := jsxa11yutil.FindAttributeByName(attrs, "tabIndex")
 			tabIndex, hasTabIndex, nullLike := jsxa11yutil.GetTabIndexEx(tabIndexProp, sourceText)
-			if !hasTabIndex && !nullLike && jsxa11yutil.IsInteractiveElement(elementType, attrs) {
+			if !jsxa11yutil.HasUpstreamTabIndexValue(attrs, sourceText) &&
+				jsxa11yutil.IsInteractiveElement(elementType, attrs) {
 				return
 			}
 

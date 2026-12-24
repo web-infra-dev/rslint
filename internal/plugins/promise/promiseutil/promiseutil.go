@@ -1,8 +1,31 @@
 package promiseutil
 
-import "github.com/microsoft/TypeScript/tsc/shim/ast"
+import (
+	"strings"
+
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+)
 
 const skipTransparent = ast.OEKParentheses
+
+// UnwrapParensPreservingChain peels ParenthesizedExpression wrappers unless
+// doing so would cross a parenthesized optional chain (e.g. `(p?.then(ok))`),
+// which ESTree exposes as a ChainExpression rather than the inner
+// CallExpression or MemberExpression.
+func UnwrapParensPreservingChain(node *ast.Node) *ast.Node {
+	if node == nil {
+		return nil
+	}
+	hadParens := false
+	for node != nil && node.Kind == ast.KindParenthesizedExpression {
+		hadParens = true
+		node = node.AsParenthesizedExpression().Expression
+	}
+	if node != nil && hadParens && ast.IsOptionalChain(node) {
+		return nil
+	}
+	return node
+}
 
 // IsMemberCall reports whether node is a call expression whose callee is a
 // non-computed dotted member with the given name, mirroring the simple
@@ -11,7 +34,7 @@ func IsMemberCall(node *ast.Node, memberName string) bool {
 	if node == nil || !ast.IsCallExpression(node) {
 		return false
 	}
-	callee := ast.SkipOuterExpressions(node.AsCallExpression().Expression, skipTransparent)
+	callee := UnwrapParensPreservingChain(node.AsCallExpression().Expression)
 	if callee == nil || !ast.IsPropertyAccessExpression(callee) {
 		return false
 	}
@@ -19,27 +42,74 @@ func IsMemberCall(node *ast.Node, memberName string) bool {
 	return name != nil && ast.IsIdentifier(name) && name.AsIdentifier().Text == memberName
 }
 
+// MemberPropertyName returns the ESTree `member.property.name` for a
+// PropertyAccessExpression or ElementAccessExpression:
+//   - Identifier property (dotted `a.then` or identifier-computed `a[then]`): its text.
+//   - PrivateIdentifier property (dotted `a.#catch`): its name without the leading `#`,
+//     matching ESTree PrivateIdentifier.name.
+//   - Otherwise (string-literal `a["then"]`, complex computed expression, etc.): "".
+func MemberPropertyName(node *ast.Node) string {
+	if node == nil {
+		return ""
+	}
+	switch node.Kind {
+	case ast.KindPropertyAccessExpression:
+		name := node.AsPropertyAccessExpression().Name()
+		if name == nil {
+			return ""
+		}
+		switch name.Kind {
+		case ast.KindIdentifier:
+			return name.AsIdentifier().Text
+		case ast.KindPrivateIdentifier:
+			return strings.TrimPrefix(name.AsPrivateIdentifier().Text, "#")
+		}
+	case ast.KindElementAccessExpression:
+		arg := UnwrapParensPreservingChain(node.AsElementAccessExpression().ArgumentExpression)
+		if arg != nil && ast.IsIdentifier(arg) {
+			return arg.AsIdentifier().Text
+		}
+	}
+	return ""
+}
+
+// memberAccessParts returns the receiver object and property node for a
+// PropertyAccessExpression or ElementAccessExpression, mirroring ESTree's
+// unified MemberExpression (both dotted and bracket access).
+func memberAccessParts(node *ast.Node) (object *ast.Node, property *ast.Node, ok bool) {
+	if node == nil {
+		return nil, nil, false
+	}
+	switch node.Kind {
+	case ast.KindPropertyAccessExpression:
+		prop := node.AsPropertyAccessExpression()
+		return prop.Expression, prop.Name(), true
+	case ast.KindElementAccessExpression:
+		elem := node.AsElementAccessExpression()
+		return elem.Expression, ast.SkipOuterExpressions(elem.ArgumentExpression, skipTransparent), true
+	default:
+		return nil, nil, false
+	}
+}
+
 // IsPromiseLikeCall mirrors eslint-plugin-promise's lib/is-promise helper.
-// It recognizes .then/.catch/.finally chains and Promise static calls, except
-// Promise.withResolvers, which upstream intentionally excludes.
+// It recognizes .then/.catch/.finally chains, chained calls on a promise
+// (including computed element-access and private-member calls), and Promise
+// static calls, except Promise.withResolvers, which upstream intentionally excludes.
 func IsPromiseLikeCall(node *ast.Node) bool {
 	if node == nil || !ast.IsCallExpression(node) {
 		return false
 	}
-	callee := ast.SkipOuterExpressions(node.AsCallExpression().Expression, skipTransparent)
-	if callee == nil || !ast.IsPropertyAccessExpression(callee) {
+	callee := UnwrapParensPreservingChain(node.AsCallExpression().Expression)
+	rawObj, _, ok := memberAccessParts(callee)
+	if !ok {
 		return false
 	}
-	prop := callee.AsPropertyAccessExpression()
-	nameNode := prop.Name()
-	if nameNode == nil || !ast.IsIdentifier(nameNode) {
-		return false
-	}
-	name := nameNode.AsIdentifier().Text
+	name := MemberPropertyName(callee)
 	if name == "then" || name == "catch" || name == "finally" {
 		return true
 	}
-	object := ast.SkipOuterExpressions(prop.Expression, skipTransparent)
+	object := UnwrapParensPreservingChain(rawObj)
 	if IsPromiseLikeCall(object) {
 		return true
 	}
@@ -57,16 +127,17 @@ func IsPromiseStatic(name string) bool {
 
 // IsMemberCallWithObjectName mirrors eslint-plugin-promise's lib/is-member-call-with-object-name.
 // It reports whether node is a call expression whose callee's root object is an identifier
-// named objectName, following the member chain recursively.
+// named objectName, following both dotted and computed member chains recursively.
 func IsMemberCallWithObjectName(objectName string, node *ast.Node) bool {
 	if node == nil || !ast.IsCallExpression(node) {
 		return false
 	}
-	callee := ast.SkipOuterExpressions(node.AsCallExpression().Expression, skipTransparent)
-	if callee == nil || !ast.IsPropertyAccessExpression(callee) {
+	callee := UnwrapParensPreservingChain(node.AsCallExpression().Expression)
+	rawObj, _, ok := memberAccessParts(callee)
+	if !ok {
 		return false
 	}
-	obj := ast.SkipOuterExpressions(callee.AsPropertyAccessExpression().Expression, skipTransparent)
+	obj := UnwrapParensPreservingChain(rawObj)
 	if obj == nil {
 		return false
 	}

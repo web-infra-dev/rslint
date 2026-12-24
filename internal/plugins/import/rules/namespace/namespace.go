@@ -385,6 +385,23 @@ func isShadowedBeforeModule(identifier *ast.Node, name string) bool {
 			if rslint_utils.HasShadowingDeclaration(current, name) {
 				return true
 			}
+		case ast.KindCaseBlock:
+			if rslint_utils.HasShadowingDeclarationInCaseBlock(current, name) {
+				return true
+			}
+		case ast.KindModuleBlock:
+			if block := current.AsModuleBlock(); block != nil && block.Statements != nil &&
+				rslint_utils.HasLocalDeclarationInStatements(block.Statements.Nodes, name) {
+				return true
+			}
+			if rslint_utils.HasHoistedVarDeclaration(current, name) {
+				return true
+			}
+		case ast.KindClassStaticBlockDeclaration:
+			if body := current.AsClassStaticBlockDeclaration().Body; body != nil &&
+				rslint_utils.HasHoistedVarDeclaration(body, name) {
+				return true
+			}
 		case ast.KindCatchClause:
 			cc := current.AsCatchClause()
 			if cc != nil && cc.VariableDeclaration != nil {

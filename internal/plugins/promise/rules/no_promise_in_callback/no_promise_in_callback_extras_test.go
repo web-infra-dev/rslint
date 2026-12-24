@@ -64,6 +64,17 @@ func TestNoPromiseInCallbackExtras(t *testing.T) {
 
 			// ---- TypeScript ESTree parity: TSParameterProperty is not a plain param ----
 			{Code: `class X { constructor(public err: unknown) { Promise.resolve(err) } }`},
+
+			// ---- Parenthesized optional chain terminates the chain before .then() ----
+			{Code: `doSomething((err) => { return (foo?.bar).then(cb) })`},
+			{Code: `doSomething((err) => { return (foo?.bar()).then(cb) })`},
+			{Code: `doSomething((err) => { return (foo?.bar)!.then(cb) })`},
+			// Parenthesized optional-chain callee is a ChainExpression (not MemberExpression) in ESTree.
+			{Code: `function read(err) { (p?.then)(ok); }`},
+			// Identifier-computed and private-member promise callbacks match upstream is-inside-promise.js.
+			{Code: `const then = "then"; function run(p, q) { p[then](err => { q[then](console.log); }); }`},
+			{Code: `class C { #then(fn) {} run(q) { this.#then(err => { q.then(console.log); }); } }`},
+			{Code: `class C { #catch(fn) {} run(q) { this.#catch(err => { q.then(console.log); }); } }`},
 		},
 		[]rule_tester.InvalidTestCase{
 			// ---- Branch lock-in: err/error as first parameter are callbacks ----
@@ -125,6 +136,49 @@ func TestNoPromiseInCallbackExtras(t *testing.T) {
 			},
 			{
 				Code:   `a(function(err) { return Promise?.resolve(err) })`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "avoidPromiseInCallback", Message: avoidPromiseInCallbackMessage, Line: 1}},
+			},
+			{
+				Code:   `doSomething((err) => { return (foo?.bar)?.then(cb) })`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "avoidPromiseInCallback", Message: avoidPromiseInCallbackMessage, Line: 1}},
+			},
+			{
+				Code:   `doSomething((err) => { return foo?.bar.then(cb) })`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "avoidPromiseInCallback", Message: avoidPromiseInCallbackMessage, Line: 1}},
+			},
+			{
+				Code:   `doSomething((err) => { return (foo?.bar.then(cb)) })`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "avoidPromiseInCallback", Message: avoidPromiseInCallbackMessage, Line: 1}},
+			},
+			{
+				Code:   `doSomething((err) => { return foo?.bar!.then(cb) })`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "avoidPromiseInCallback", Message: avoidPromiseInCallbackMessage, Line: 1}},
+			},
+			// Parenthesized optional chain terminates the inner ChainExpression so the outer
+			// computed call's receiver is a ChainExpression, reporting only the inner `p?.then`.
+			{
+				Code:   `function read(err) { (p?.then(ok))?.["catch"](fail); }`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "avoidPromiseInCallback", Message: avoidPromiseInCallbackMessage, Line: 1, Column: 23}},
+			},
+			{
+				Code:   `function read(err) { (p?.then(ok)).other(); }`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "avoidPromiseInCallback", Message: avoidPromiseInCallbackMessage, Line: 1, Column: 23}},
+			},
+			// Without parentheses, both calls share one ChainExpression so both report.
+			{
+				Code: `function read(err) { p?.then(ok)?.["catch"](fail); }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "avoidPromiseInCallback", Message: avoidPromiseInCallbackMessage, Line: 1, Column: 22},
+					{MessageId: "avoidPromiseInCallback", Message: avoidPromiseInCallbackMessage, Line: 1, Column: 22},
+				},
+			},
+			// String-literal bracket access and ordinary methods are not promise callbacks in upstream.
+			{
+				Code:   `const then = "then"; function run(p, q) { p["then"](err => { q[then](console.log); }); }`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "avoidPromiseInCallback", Message: avoidPromiseInCallbackMessage, Line: 1}},
+			},
+			{
+				Code:   `const then = "then"; function run(p, q) { p.read(err => { q[then](console.log); }); }`,
 				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "avoidPromiseInCallback", Message: avoidPromiseInCallbackMessage, Line: 1}},
 			},
 
