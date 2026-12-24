@@ -83,6 +83,7 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Checkout typescript-go
+        if: needs.changes.outputs.go-mode != 'skip'
         uses: ./.github/actions/checkout-typescript-go
 
       - name: Setup Node.js
@@ -91,23 +92,14 @@ jobs:
       - name: Format
         run: pnpm format:check
 
-      - name: Setup Go
-        if: needs.changes.outputs.changed == 'true'
-        uses: ./.github/actions/setup-go
+      - name: Lint Go
+        if: needs.changes.outputs.go-mode != 'skip'
+        uses: ./.github/actions/lint-go
         with:
-          go-version: 1.27.0
-          cache-name: ci-go-lint
-
-      - name: golangci-lint
-        if: needs.changes.outputs.changed == 'true'
-        uses: golangci/golangci-lint-action@4afd733a84b1f43292c63897423277bb7f4313a9 # v8
-        with:
-          version: v2.13.2
-          args: --timeout=20m ./cmd/... ./internal/...
-
-      - name: go fmt
-        if: needs.changes.outputs.changed == 'true'
-        run: npm run format:go
+          go-version: '1.27.0'
+          golangci-lint-version: v2.13.2
+          mode: ${{ needs.changes.outputs.go-mode }}
+          changed-files: ${{ needs.changes.outputs.go-changed-files }}
 
       - name: Check Spell
         run: pnpm check-spell

@@ -30,7 +30,6 @@ runs:
       shell: bash
       env:
         GO_TEST_MODE: ${{ inputs.mode }}
-        ACTION_PATH: ${{ github.action_path }}
       run: |
         targets="$RUNNER_TEMP/go-test-packages.txt"
         changed="$RUNNER_TEMP/go-changed-inputs.txt"
@@ -43,7 +42,7 @@ runs:
         if [[ "$GO_TEST_MODE" == affected ]] && [[ -n $(cat "$changed") ]]; then
           # Keep Go's native package, test dependency and embed metadata intact.
           if go list -test -json ./cmd/... ./internal/... > "$metadata" &&
-             go run "$ACTION_PATH/select_packages.go" "$changed" "$metadata" > "$targets"; then
+             go run ./.github/actions/select-go-packages -mode=test "$changed" "$metadata" > "$targets"; then
             if [[ -s "$targets" ]]; then mode=affected; else mode=skip; fi
           else
             echo 'Changed files could not be mapped to the suite; running the full Go suite.'
