@@ -14,7 +14,7 @@ func buildUnsafeUsageMessage(nodeType string) rule.RuleMessage {
 }
 
 // isReturnThrowSentinel checks if a node is a sentinel for return/throw statements
-// and labeled break statements. These are only stopped by function and class boundaries.
+// and labeled break/continue statements. These are only stopped by function and class boundaries.
 func isReturnThrowSentinel(node *ast.Node) bool {
 	return ast.IsFunctionLikeDeclaration(node) || ast.IsClassLike(node)
 }
@@ -26,8 +26,8 @@ func isBreakSentinel(node *ast.Node) bool {
 		ast.IsIterationStatement(node, false) || ast.IsSwitchStatement(node)
 }
 
-// isContinueSentinel checks if a node is a sentinel for continue statements (labeled or not).
-// Continue is stopped by function boundaries, class boundaries, and loops (NOT switch).
+// isContinueSentinel checks if a node is a sentinel for unlabeled continue statements.
+// Unlabeled continue is stopped by function boundaries, class boundaries, and loops (NOT switch).
 func isContinueSentinel(node *ast.Node) bool {
 	return ast.IsFunctionLikeDeclaration(node) || ast.IsClassLike(node) ||
 		ast.IsIterationStatement(node, false)
@@ -94,7 +94,7 @@ var NoUnsafeFinallyRule = rule.Rule{
 			ast.KindContinueStatement: func(node *ast.Node) {
 				continueStmt := node.AsContinueStatement()
 				if continueStmt.Label != nil {
-					if isInFinally(node, isContinueSentinel, continueStmt.Label) {
+					if isInFinally(node, isReturnThrowSentinel, continueStmt.Label) {
 						ctx.ReportNode(node, buildUnsafeUsageMessage("ContinueStatement"))
 					}
 				} else {

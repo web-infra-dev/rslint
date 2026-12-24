@@ -12,6 +12,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	esregexp "github.com/web-infra-dev/rslint/internal/utils/ecmascript/regexp"
+	"github.com/web-infra-dev/rslint/internal/utils/scope"
 	"github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
 )
 
@@ -462,7 +463,16 @@ func hasAssignment(definition *ast.Node, sym *ast.Symbol, writeRefs map[*ast.Sym
 		bindingAncestors:
 			for current := definition.Parent; current != nil; current = current.Parent {
 				switch current.Kind {
-				case ast.KindParameter, ast.KindCatchClause:
+				case ast.KindBindingElement:
+					if elem := current.AsBindingElement(); elem != nil && elem.Initializer != nil {
+						return true
+					}
+				case ast.KindParameter:
+					if param := current.AsParameterDeclaration(); param != nil && param.Initializer != nil {
+						return true
+					}
+					break bindingAncestors
+				case ast.KindCatchClause:
 					break bindingAncestors
 				case ast.KindVariableDeclaration:
 					variable := current.AsVariableDeclaration()
@@ -740,16 +750,28 @@ func isStorableFunction(function *ast.Node, rhs *ast.Node) bool {
 	return false
 }
 
-// isParamUsed checks if a parameter name (Identifier or binding pattern) has any usage.
-// Recursively checks destructured binding elements.
-func isParamUsed(nameNode *ast.Node, allUsages map[*ast.Symbol][]*ast.Node) bool {
+// hasParamReference checks if a parameter name (Identifier or binding pattern)
+// has any reference (read, write-only, or default initializer) in the function.
+// Mirrors ESLint's `v.references.length > 0` check for `args: "after-used"`.
+func hasParamReference(
+	nameNode *ast.Node,
+	hasEnclosingDefault bool,
+	allUsages map[*ast.Symbol][]*ast.Node,
+	writeRefs map[*ast.Symbol][]*ast.Node,
+) bool {
 	if nameNode == nil {
 		return false
 	}
 	if ast.IsIdentifier(nameNode) {
+		if hasEnclosingDefault {
+			return true
+		}
 		sym := binderDeclarationSymbol(nameNode, nameNode.Parent)
 		if sym == nil {
 			return false
+		}
+		if len(writeRefs[sym]) > 0 {
+			return true
 		}
 		if usageNodes, exists := allUsages[sym]; exists {
 			for _, usage := range usageNodes {
@@ -760,13 +782,15 @@ func isParamUsed(nameNode *ast.Node, allUsages map[*ast.Symbol][]*ast.Node) bool
 		}
 		return false
 	}
-	// Binding pattern: recursively check each element
+	// Binding pattern: recursively check each element, propagating default
+	// initializers because eslint-scope records an init write reference for
+	// every binding inside a default pattern (e.g. `{ b = 1 }`).
 	if nameNode.Kind == ast.KindObjectBindingPattern || nameNode.Kind == ast.KindArrayBindingPattern {
 		found := false
 		nameNode.ForEachChild(func(child *ast.Node) bool {
 			if child.Kind == ast.KindBindingElement {
 				elem := child.AsBindingElement()
-				if elem != nil && isParamUsed(elem.Name(), allUsages) {
+				if elem != nil && hasParamReference(elem.Name(), hasEnclosingDefault || elem.Initializer != nil, allUsages, writeRefs) {
 					found = true
 					return true
 				}
@@ -1059,10 +1083,14 @@ func definitionVariableType(definition *ast.Node, opts *Config) variableType {
 }
 
 // isBeforeLastUsedParam checks if an unused parameter appears before a later
-// parameter that is used (or has a default value). Used for the "after-used"
-// args option: unused parameters before the last used one are allowed because
-// they serve as positional placeholders.
-func isBeforeLastUsedParam(paramNode *ast.Node, allUsages map[*ast.Symbol][]*ast.Node) bool {
+// parameter that has any reference (read, write-only, or default initializer).
+// Used for the "after-used" args option: unused parameters before the last
+// referenced parameter are allowed because they serve as positional placeholders.
+func isBeforeLastUsedParam(
+	paramNode *ast.Node,
+	allUsages map[*ast.Symbol][]*ast.Node,
+	writeRefs map[*ast.Symbol][]*ast.Node,
+) bool {
 	if paramNode == nil || paramNode.Parent == nil {
 		return false
 	}
@@ -1086,15 +1114,7 @@ func isBeforeLastUsedParam(paramNode *ast.Node, allUsages map[*ast.Symbol][]*ast
 
 	for i := paramIndex + 1; i < len(params); i++ {
 		sibling := params[i]
-
-		// A parameter with a default value (initializer) counts as a
-		// meaningful position marker. ESLint's after-used skips params
-		// before a later param that has a default value.
-		if sibling.AsNode().Initializer() != nil {
-			return true
-		}
-
-		if isParamUsed(sibling.Name(), allUsages) {
+		if hasParamReference(sibling.Name(), sibling.AsNode().Initializer() != nil, allUsages, writeRefs) {
 			return true
 		}
 	}
@@ -1406,62 +1426,79 @@ func fixFunctionOrClassDeclaration(ctx rule.RuleContext, declaration *ast.Node, 
 	return rule.RuleFixRemoveRange(declarationRange), true
 }
 
-func fixFunctionParameter(ctx rule.RuleContext, parameter *ast.Node, ac *analysisContext) (rule.RuleFix, bool) {
+func removeParameterAndComma(ctx rule.RuleContext, parameterRange core.TextRange, comma utils.SourceToken) []rule.RuleFix {
+	if utils.HasCommentInSpan(ctx.Comments.All(), parameterRange.End(), comma.Start) {
+		return []rule.RuleFix{
+			rule.RuleFixRemoveRange(parameterRange),
+			rule.RuleFixRemoveRange(core.NewTextRange(comma.Start, comma.End)),
+		}
+	}
+	return []rule.RuleFix{rule.RuleFixRemoveRange(core.NewTextRange(parameterRange.Pos(), comma.End))}
+}
+
+func fixFunctionParameter(ctx rule.RuleContext, parameter *ast.Node, ac *analysisContext) ([]rule.RuleFix, bool) {
 	if parameter == nil || parameter.Kind != ast.KindParameter || parameter.Parent == nil || !ast.IsFunctionLike(parameter.Parent) {
-		return rule.RuleFix{}, false
+		return nil, false
 	}
 	functionNode := parameter.Parent
 	parameters := functionNode.Parameters()
 	if len(parameters) == 0 {
-		return rule.RuleFix{}, false
+		return nil, false
 	}
 
 	parameterRange := utils.TrimNodeTextRange(ctx.SourceFile, parameter)
 	if len(parameters) == 1 {
-		if functionNode.Kind == ast.KindArrowFunction {
-			after, hasAfter := tokenAfter(ac.tokens, parameterRange.End(), 0)
-			functionRange := utils.TrimNodeTextRange(ctx.SourceFile, functionNode)
-			if hasAfter && after.Text == "=>" && functionRange.Pos() == parameterRange.Pos() {
-				return rule.RuleFixReplaceRange(parameterRange, "()"), true
-			}
+		after, hasAfter := tokenAfter(ac.tokens, parameterRange.End(), 0)
+		// An unparenthesized sole arrow parameter (including `async a => {}`)
+		// is immediately followed by `=>` and must be replaced with `()`.
+		if functionNode.Kind == ast.KindArrowFunction && hasAfter && after.Text == "=>" {
+			return []rule.RuleFix{rule.RuleFixReplaceRange(parameterRange, "()")}, true
 		}
-		return rule.RuleFixRemoveRange(parameterRange), true
+		// Remove a trailing comma alongside the sole parameter so `(a,)` becomes `()`, not `(,)`.
+		if hasAfter && after.Text == "," {
+			return removeParameterAndComma(ctx, parameterRange, after), true
+		}
+		return []rule.RuleFix{rule.RuleFixRemoveRange(parameterRange)}, true
 	}
 
 	before, hasBefore := tokenBefore(ac.tokens, parameterRange.Pos(), 0)
 	after, hasAfter := tokenAfter(ac.tokens, parameterRange.End(), 0)
 	if hasBefore && before.Text == "(" && hasAfter && after.Text == "," {
-		return rule.RuleFixRemoveRange(core.NewTextRange(parameterRange.Pos(), after.End)), true
+		return removeParameterAndComma(ctx, parameterRange, after), true
 	}
 	if hasBefore && before.Text == "," {
-		return rule.RuleFixRemoveRange(core.NewTextRange(before.Start, parameterRange.End())), true
+		return []rule.RuleFix{rule.RuleFixRemoveRange(core.NewTextRange(before.Start, parameterRange.End()))}, true
 	}
-	return rule.RuleFix{}, false
+	return nil, false
 }
 
-func fixCollapsedBindingPattern(ctx rule.RuleContext, pattern *ast.Node, ac *analysisContext) (rule.RuleFix, bool) {
+func fixCollapsedBindingPattern(ctx rule.RuleContext, pattern *ast.Node, ac *analysisContext) ([]rule.RuleFix, bool) {
 	if pattern == nil || pattern.Parent == nil {
-		return rule.RuleFix{}, false
+		return nil, false
 	}
 	switch pattern.Parent.Kind {
 	case ast.KindBindingElement:
 		return fixBindingElement(ctx, pattern.Parent, ac)
 	case ast.KindVariableDeclaration:
-		return fixVariableDeclaration(ctx, pattern.Parent, ac)
+		fix, ok := fixVariableDeclaration(ctx, pattern.Parent, ac)
+		if !ok {
+			return nil, false
+		}
+		return []rule.RuleFix{fix}, true
 	case ast.KindParameter:
 		return fixFunctionParameter(ctx, pattern.Parent, ac)
 	default:
-		return rule.RuleFix{}, false
+		return nil, false
 	}
 }
 
-func fixBindingElement(ctx rule.RuleContext, element *ast.Node, ac *analysisContext) (rule.RuleFix, bool) {
+func fixBindingElement(ctx rule.RuleContext, element *ast.Node, ac *analysisContext) ([]rule.RuleFix, bool) {
 	if element == nil || element.Kind != ast.KindBindingElement || element.Parent == nil {
-		return rule.RuleFix{}, false
+		return nil, false
 	}
 	pattern := element.Parent
 	if pattern.Kind != ast.KindObjectBindingPattern && pattern.Kind != ast.KindArrayBindingPattern {
-		return rule.RuleFix{}, false
+		return nil, false
 	}
 	if bindingElementCount(pattern) == 1 {
 		return fixCollapsedBindingPattern(ctx, pattern, ac)
@@ -1473,18 +1510,18 @@ func fixBindingElement(ctx rule.RuleContext, element *ast.Node, ac *analysisCont
 
 	if pattern.Kind == ast.KindArrayBindingPattern {
 		if hasBefore && before.Text == "," && hasAfter && after.Text == "]" {
-			return rule.RuleFixRemoveRange(core.NewTextRange(before.Start, elementRange.End())), true
+			return []rule.RuleFix{rule.RuleFixRemoveRange(core.NewTextRange(before.Start, elementRange.End()))}, true
 		}
-		return rule.RuleFixRemoveRange(elementRange), true
+		return []rule.RuleFix{rule.RuleFixRemoveRange(elementRange)}, true
 	}
 
 	if hasBefore && before.Text == "{" && hasAfter && after.Text == "," {
-		return rule.RuleFixRemoveRange(core.NewTextRange(elementRange.Pos(), after.End)), true
+		return []rule.RuleFix{rule.RuleFixRemoveRange(core.NewTextRange(elementRange.Pos(), after.End))}, true
 	}
 	if hasBefore && before.Text == "," {
-		return rule.RuleFixRemoveRange(core.NewTextRange(before.Start, elementRange.End())), true
+		return []rule.RuleFix{rule.RuleFixRemoveRange(core.NewTextRange(before.Start, elementRange.End()))}, true
 	}
-	return rule.RuleFix{}, false
+	return nil, false
 }
 
 func fixImportBinding(ctx rule.RuleContext, definition *ast.Node, ac *analysisContext) (rule.RuleFix, bool) {
@@ -1644,48 +1681,56 @@ func getCoreRemoveSuggestion(ctx rule.RuleContext, nameNode *ast.Node, definitio
 	}
 
 	var (
-		fix rule.RuleFix
-		ok  bool
+		fixes []rule.RuleFix
+		ok    bool
 	)
 	switch definition.Kind {
 	case ast.KindVariableDeclaration:
 		ac.ensureTokens(ctx.SourceFile)
-		fix, ok = fixVariableDeclaration(ctx, definition, ac)
+		if fix, fixOK := fixVariableDeclaration(ctx, definition, ac); fixOK {
+			fixes, ok = []rule.RuleFix{fix}, true
+		}
 	case ast.KindBindingElement:
 		ac.ensureTokens(ctx.SourceFile)
-		fix, ok = fixBindingElement(ctx, definition, ac)
+		fixes, ok = fixBindingElement(ctx, definition, ac)
 	case ast.KindParameter:
 		if ast.HasSyntacticModifier(definition, ast.ModifierFlagsParameterPropertyModifier) {
 			return rule.RuleSuggestion{}, false
 		}
 		ac.ensureTokens(ctx.SourceFile)
-		fix, ok = fixFunctionParameter(ctx, definition, ac)
+		fixes, ok = fixFunctionParameter(ctx, definition, ac)
 	case ast.KindFunctionDeclaration:
 		if definition.Body() == nil {
 			return rule.RuleSuggestion{}, false
 		}
-		fix, ok = fixFunctionOrClassDeclaration(ctx, definition, ac)
+		if fix, fixOK := fixFunctionOrClassDeclaration(ctx, definition, ac); fixOK {
+			fixes, ok = []rule.RuleFix{fix}, true
+		}
 	case ast.KindClassDeclaration:
-		fix, ok = fixFunctionOrClassDeclaration(ctx, definition, ac)
+		if fix, fixOK := fixFunctionOrClassDeclaration(ctx, definition, ac); fixOK {
+			fixes, ok = []rule.RuleFix{fix}, true
+		}
 	case ast.KindTypeParameter:
 		if !canRemoveTypeParameter(ctx.SourceFile, definition) {
 			return rule.RuleSuggestion{}, false
 		}
 		ac.ensureTokens(ctx.SourceFile)
-		fix, ok = fixCommaSeparatedName(ctx, nameNode, ac), true
+		fixes, ok = []rule.RuleFix{fixCommaSeparatedName(ctx, nameNode, ac)}, true
 	case ast.KindEnumMember:
 		member := definition.AsEnumMember()
 		if member == nil || member.Initializer != nil {
 			return rule.RuleSuggestion{}, false
 		}
 		ac.ensureTokens(ctx.SourceFile)
-		fix, ok = fixCommaSeparatedName(ctx, nameNode, ac), true
+		fixes, ok = []rule.RuleFix{fixCommaSeparatedName(ctx, nameNode, ac)}, true
 	case ast.KindInterfaceDeclaration, ast.KindTypeAliasDeclaration,
 		ast.KindModuleDeclaration, ast.KindEnumDeclaration:
 		return rule.RuleSuggestion{}, false
 	case ast.KindImportClause, ast.KindImportSpecifier, ast.KindNamespaceImport:
 		ac.ensureTokens(ctx.SourceFile)
-		fix, ok = fixImportBinding(ctx, definition, ac)
+		if fix, fixOK := fixImportBinding(ctx, definition, ac); fixOK {
+			fixes, ok = []rule.RuleFix{fix}, true
+		}
 	}
 	if !ok {
 		return rule.RuleSuggestion{}, false
@@ -1697,7 +1742,7 @@ func getCoreRemoveSuggestion(ctx rule.RuleContext, nameNode *ast.Node, definitio
 	}
 	return rule.RuleSuggestion{
 		Message:  buildRemoveVarMessage(name),
-		FixesArr: []rule.RuleFix{fix},
+		FixesArr: fixes,
 	}, true
 }
 
@@ -1868,52 +1913,34 @@ func enumMemberSymbol(node *ast.Node, name string) *ast.Symbol {
 	return nil
 }
 
+// referenceMeaning returns the declaration-space flags that node can resolve
+// against, keeping runtime value references (and `typeof` type queries) from
+// resolving to type-only bindings such as `<T>`, `interface`, or `type`, and
+// keeping type references from resolving to value-only bindings.
+func referenceMeaning(node *ast.Node) ast.SymbolFlags {
+	if ast.IsPartOfTypeQuery(node) {
+		return ast.SymbolFlagsValue | ast.SymbolFlagsNamespace | ast.SymbolFlagsAlias
+	}
+	return scope.ESLintReferenceSpace(node).DeclarationMeaning()
+}
+
 // binderReferenceSymbol resolves an identifier from binder-owned Locals tables.
 // Core no-unused-vars uses this lexical path for both project and gap files.
 func binderReferenceSymbol(node *ast.Node) *ast.Symbol {
 	if node == nil || !ast.IsIdentifier(node) {
 		return nil
 	}
-	name := node.Text()
-	for child, current := node, node.Parent; current != nil; child, current = current, current.Parent {
-		if referenceIsOutsideFunctionScope(node, child, current) {
-			continue
-		}
-		if symbol := enumMemberSymbol(current, name); symbol != nil {
-			return symbol
-		}
-		if symbol := typeParameterSymbol(current, name); symbol != nil {
-			return symbol
-		}
-		if ast.IsLocalsContainer(current) {
-			symbol := ast.GetLocals(current).Get(name)
-			if symbol != nil {
-				if ast.IsFunctionLike(current) && referenceIsInFunctionSignature(node, current) &&
-					!symbolIsVisibleInFunctionSignature(symbol, current) {
-					// Body declarations are outside the function signature's
-					// parameter/type environment. Keep searching outward.
-				} else {
-					return symbol
-				}
-			}
-		}
-		if symbol := namedExpressionSymbol(current, name); symbol != nil {
-			return symbol
-		}
-	}
-	return nil
+	return binderSymbolByName(node, node.Text(), referenceMeaning(node))
 }
 
 // binderReferenceSymbolWithMeaning is the declaration-space-aware fallback
-// used only when a RuleContext has no RefStore. Unlike the hot-path
-// binderReferenceSymbol above, it keeps walking when a same-named symbol
-// exists only in another declaration space.
+// used only when a RuleContext has no RefStore.
 func binderReferenceSymbolWithMeaning(node *ast.Node, meaning ast.SymbolFlags) *ast.Symbol {
-	if meaning == ast.SymbolFlagsNone {
-		return binderReferenceSymbol(node)
-	}
 	if node == nil || !ast.IsIdentifier(node) {
 		return nil
+	}
+	if meaning == ast.SymbolFlagsNone {
+		return binderSymbolByName(node, node.Text(), ast.SymbolFlagsAll)
 	}
 	return binderSymbolByName(node, node.Text(), meaning)
 }
@@ -2296,7 +2323,7 @@ func processVariable(ctx rule.RuleContext, nameNode *ast.Node, name string, defi
 	if !varInfo.Used && !coreTypeOnlyParameter && !coreParameterProperty &&
 		definition != nil && definition.Kind == ast.KindParameter && opts.Args == "after-used" {
 		param := definition.AsParameterDeclaration()
-		if param != nil && param.Initializer == nil && isBeforeLastUsedParam(definition, ac.allUsages) {
+		if param != nil && param.Initializer == nil && isBeforeLastUsedParam(definition, ac.allUsages, ac.writeRefs) {
 			return
 		}
 	}

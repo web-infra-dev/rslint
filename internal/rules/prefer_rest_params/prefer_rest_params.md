@@ -42,6 +42,11 @@ function foo() {
 }
 ```
 
+## Differences from upstream
+
+- References to `arguments` in a nested non-arrow function's own header (for example `function outer() { function inner(x = arguments[0]) { return x; } }`) are treated as belonging to `inner`'s header and are not reported. This matches ECMAScript runtime semantics (`inner` has its own `arguments`, and a rest parameter cannot be read in its own default initializer because it is in the temporal dead zone), whereas ESLint's scope analysis attributes those references to `outer`'s `arguments`.
+- Type-only declarations (such as `type arguments = number;` or `interface arguments {}`) do not shadow runtime `arguments`, so value references to implicit `arguments` in the same function are still reported.
+
 ## Original Documentation
 
 - [ESLint: prefer-rest-params](https://eslint.org/docs/latest/rules/prefer-rest-params)

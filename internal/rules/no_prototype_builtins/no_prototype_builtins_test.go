@@ -318,6 +318,39 @@ func TestNoPrototypeBuiltinsRule(t *testing.T) {
 					{MessageId: "prototypeBuildIn"},
 				},
 			},
+			// `super` cannot be passed to Object.prototype.<prop>.call(...), so
+			// report the error without offering a suggestion.
+			{
+				Code: `class A extends B { foo() { super.hasOwnProperty('bar'); } }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "prototypeBuildIn", Line: 1, Column: 35, EndLine: 1, EndColumn: 49},
+				},
+			},
+			{
+				Code: `class A extends B { foo() { super['isPrototypeOf']('bar'); } }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "prototypeBuildIn", Line: 1, Column: 35, EndLine: 1, EndColumn: 50},
+				},
+			},
+			// Member access on `super` IS a valid expression and keeps the suggestion.
+			{
+				Code: `class A extends B { foo() { super.foo.hasOwnProperty('bar'); } }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "prototypeBuildIn",
+						Line:      1,
+						Column:    39,
+						EndLine:   1,
+						EndColumn: 53,
+						Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+							{
+								MessageId: "callObjectPrototype",
+								Output:    `class A extends B { foo() { Object.prototype.hasOwnProperty.call(super.foo, 'bar'); } }`,
+							},
+						},
+					},
+				},
+			},
 		},
 	)
 }

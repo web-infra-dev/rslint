@@ -49,7 +49,7 @@ var NoUnsafeOptionalChainingRule = rule.Rule{
 			})
 		}
 
-		listeners := make(rule.RuleListeners, 14)
+		listeners := make(rule.RuleListeners, 15)
 
 		// CallExpression: (obj?.foo)()
 		listeners[ast.KindCallExpression] = func(node *ast.Node) {
@@ -159,6 +159,17 @@ var NoUnsafeOptionalChainingRule = rule.Rule{
 			}
 		}
 
+		// Parameter: function f({ a } = obj?.foo) {}, ([a] = obj?.foo) => {}
+		listeners[ast.KindParameter] = func(node *ast.Node) {
+			p := node.AsParameterDeclaration()
+			if p == nil {
+				return
+			}
+			if name := p.Name(); name != nil && ast.IsBindingPattern(name) {
+				checkUnsafeUsage(p.Initializer)
+			}
+		}
+
 		// WithStatement: with (obj?.foo) {}
 		listeners[ast.KindWithStatement] = func(node *ast.Node) {
 			checkUnsafeUsage(node.AsWithStatement().Expression)
@@ -198,6 +209,20 @@ func checkUndefinedShortCircuit(node *ast.Node, report func(chainNode *ast.Node)
 		ast.KindElementAccessExpression,
 		ast.KindCallExpression:
 		if ast.IsOptionalChain(node) {
+			report(node)
+		}
+
+	case ast.KindNonNullExpression:
+		// Trailing `!` directly attached to an optional chain (`obj?.foo!`,
+		// `obj?.foo!!`) sits inside ESTree's ChainExpression and still
+		// short-circuits to undefined when `obj` is nullish. A parenthesized
+		// chain `(obj?.foo)!` terminates the chain before `!`, so do not skip
+		// parentheses here (mirroring tsgo's Parser.tryReparseOptionalChain).
+		inner := node.AsNonNullExpression().Expression
+		for inner != nil && inner.Kind == ast.KindNonNullExpression {
+			inner = inner.AsNonNullExpression().Expression
+		}
+		if inner != nil && ast.IsOptionalChain(inner) {
 			report(node)
 		}
 

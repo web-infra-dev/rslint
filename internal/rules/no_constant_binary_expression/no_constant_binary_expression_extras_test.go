@@ -178,3 +178,93 @@ func TestNoConstantBinaryExpressionExtrasDefaultParameterScope(t *testing.T) {
 		},
 	)
 }
+
+func TestNoConstantBinaryExpressionExtrasCallsAndBuiltins(t *testing.T) {
+	rule_tester.RunRuleTester(
+		fixtures.GetRootDir(),
+		"tsconfig.json",
+		t,
+		&NoConstantBinaryExpressionRule,
+		[]rule_tester.ValidTestCase{
+			// Optional calls can short-circuit to undefined (ChainExpression in ESTree).
+			{Code: `String?.(x) ?? y;`},
+			{Code: `Boolean?.(1) && x;`},
+			{Code: `Number?.(x) === true;`},
+			{Code: `true == Boolean?.(1);`},
+			{Code: `Boolean?.(true) == {};`},
+			{Code: `Symbol?.("x") ?? y;`},
+			{Code: `BigInt?.(x) === false;`},
+			// Shadowed or disabled Symbol/BigInt globals must not trigger.
+			{Code: `function f(Symbol: any, BigInt: any) { return (Symbol("x") ?? y) && (BigInt(x) === false); }`},
+			{
+				Code:    `Symbol("x") ?? y; BigInt(x) === false;`,
+				Globals: map[string]any{"Symbol": "off", "BigInt": "off"},
+			},
+		},
+		[]rule_tester.InvalidTestCase{
+			// Parenthesized callees in CallExpression and NewExpression.
+			{
+				Code: `(Boolean)(1) && x;`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "constantShortCircuit", Line: 1, Column: 1, EndLine: 1, EndColumn: 13},
+				},
+			},
+			{
+				Code: `(String)(x) ?? y;`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "constantShortCircuit", Line: 1, Column: 1, EndLine: 1, EndColumn: 12},
+				},
+			},
+			{
+				Code: `x === new (Object)();`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "alwaysNew", Line: 1, Column: 7, EndLine: 1, EndColumn: 21},
+				},
+			},
+			{
+				Code: `true == (Boolean)(1);`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "constantBinaryOperand", Line: 1, Column: 9, EndLine: 1, EndColumn: 21},
+				},
+			},
+			{
+				Code: `(Boolean)(true) == {};`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "constantBinaryOperand", Line: 1, Column: 20, EndLine: 1, EndColumn: 22},
+				},
+			},
+			{
+				Code: `(Number)(x) === true;`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "constantBinaryOperand", Line: 1, Column: 1, EndLine: 1, EndColumn: 12},
+				},
+			},
+			// Global Symbol() and BigInt() calls have constant nullishness and
+			// constant strict boolean comparison.
+			{
+				Code: `Symbol("x") ?? y;`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "constantShortCircuit", Line: 1, Column: 1, EndLine: 1, EndColumn: 12},
+				},
+			},
+			{
+				Code: `BigInt(x) ?? y;`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "constantShortCircuit", Line: 1, Column: 1, EndLine: 1, EndColumn: 10},
+				},
+			},
+			{
+				Code: `Symbol("x") === true;`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "constantBinaryOperand", Line: 1, Column: 1, EndLine: 1, EndColumn: 12},
+				},
+			},
+			{
+				Code: `BigInt(x) === false;`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "constantBinaryOperand", Line: 1, Column: 1, EndLine: 1, EndColumn: 10},
+				},
+			},
+		},
+	)
+}

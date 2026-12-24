@@ -8,6 +8,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils"
 	esregexp "github.com/web-infra-dev/rslint/internal/utils/ecmascript/regexp"
 )
 
@@ -46,6 +47,16 @@ var NoInvalidRegexpRule = rule.Rule{
 				return
 			}
 			if callee.AsIdentifier().Text != "RegExp" {
+				return
+			}
+			if !ctx.Globals.Access("RegExp").IsDeclared() {
+				return
+			}
+			if ctx.Refs != nil {
+				if !ctx.Refs.IsGlobalReference(callee) {
+					return
+				}
+			} else if utils.IsShadowed(callee, "RegExp") {
 				return
 			}
 

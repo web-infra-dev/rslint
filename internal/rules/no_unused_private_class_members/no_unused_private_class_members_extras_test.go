@@ -235,6 +235,29 @@ class C {
         this.value = 2;
     }
 }`},
+			// Nested class extends/decorator accesses outer private name while inner uses its own
+			{Code: `
+class Outer {
+    static #Base = class {};
+    static m() {
+        return class Inner extends this.#Base {
+            static #Base = 1;
+            static read() { return this.#Base; }
+        };
+    }
+}`},
+			// Member decorator and computed key are inside Inner's ClassBody scope
+			{Code: `
+class Outer {
+    static #key = "a";
+    static m() {
+        class Inner {
+            static #key = "b";
+            [Inner.#key]() {}
+        }
+        return [this.#key, Inner];
+    }
+}`},
 		},
 		[]rule_tester.InvalidTestCase{
 			// ---- Dimension 4: class expressions are inspected ----
@@ -421,6 +444,48 @@ class C {
     }
 }`,
 				unusedPrivateError("#x", 2, 5, 2, 7),
+			),
+
+			// Nested class `extends` clause resolves against enclosing class, not inner class body.
+			invalidUnusedPrivateCase(
+				`class Outer {
+    static #Base = class {};
+    static m() {
+        return class Inner extends this.#Base {
+            static #Base = 1;
+        };
+    }
+}`,
+				unusedPrivateError("#Base", 5, 20, 5, 25, `class Outer {
+    static #Base = class {};
+    static m() {
+        return class Inner extends this.#Base {
+        };
+    }
+}`),
+			),
+
+			// Nested class decorator resolves against enclosing class, not inner class body.
+			invalidUnusedPrivateCase(
+				`class Outer {
+    static #dec(c: any) { return c; }
+    static m() {
+        @this.#dec
+        class Inner {
+            static #dec = 1;
+        }
+        return Inner;
+    }
+}`,
+				unusedPrivateError("#dec", 6, 20, 6, 24, `class Outer {
+    static #dec(c: any) { return c; }
+    static m() {
+        @this.#dec
+        class Inner {
+        }
+        return Inner;
+    }
+}`),
 			),
 		},
 	)

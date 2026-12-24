@@ -94,6 +94,13 @@ func TestNoUnusedVarsExtras(t *testing.T) {
 			{Code: `/* exported PublicClass */ class PublicClass {}`, LanguageOptions: rule.LanguageOptions{SourceType: "script"}},
 			{Code: `/* exported destructured */ var { destructured } = source;`, LanguageOptions: rule.LanguageOptions{SourceType: "script"}},
 			{Code: `/* exported hoisted */ { var hoisted = 1; }`, LanguageOptions: rule.LanguageOptions{SourceType: "script"}},
+
+			// Type parameters and value bindings live in separate declaration spaces:
+			// a runtime value reference resolves to the outer value, while a type
+			// reference resolves to the inner type parameter.
+			{Code: `const T = 1; export function bar<T>(x: T) { return [T, x]; }`},
+			{Code: `export function foo<T>(T: number) { return T; }`},
+			{Code: `type T = number; export function f() { const T = 1; const x: T = 1; return [T, x]; }`},
 		},
 		[]rule_tester.InvalidTestCase{
 			// A dot-property name is not a reference to the local binding.
@@ -533,6 +540,100 @@ func TestNoUnusedVarsUsedFastPath(t *testing.T) {
 				},
 				Errors: []rule_tester.InvalidTestCaseError{
 					extraUsedIgnoredError("_arg", ". Used args must not match /^_/u", 1, 14, 18),
+				},
+			},
+
+			// Sole unparenthesized async arrow parameter must be replaced with `()`.
+			{
+				Code: `export const f = async a => {};`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					extraUnusedErrorWithSuggestion("a", false, 1, 24, 25, `export const f = async () => {};`),
+				},
+			},
+			{
+				Code: `foo(1, async a => {});`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					extraUnusedErrorWithSuggestion("a", false, 1, 14, 15, `foo(1, async () => {});`),
+				},
+			},
+
+			// Sole parameter with trailing comma must remove the comma too (not produce `(,)`).
+			{
+				Code: `export function foo(a,) {}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					extraUnusedErrorWithSuggestion("a", false, 1, 21, 22, `export function foo() {}`),
+				},
+			},
+			{
+				Code: `export const f = (a,) => {};`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					extraUnusedErrorWithSuggestion("a", false, 1, 19, 20, `export const f = () => {};`),
+				},
+			},
+			{
+				Code: `export const f = ({ a },) => {};`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					extraUnusedErrorWithSuggestion("a", false, 1, 21, 22, `export const f = () => {};`),
+				},
+			},
+			{
+				Code: `export function foo(a /* keep */,) {}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					extraUnusedErrorWithSuggestion("a", false, 1, 21, 22, `export function foo( /* keep */) {}`),
+				},
+			},
+
+			// Runtime value reference resolves to outer `const T = 1`, leaving `<T>` unused.
+			{
+				Code: "const T = 1;\nexport function bar<T>() {\n  return T;\n}",
+				Errors: []rule_tester.InvalidTestCaseError{
+					extraUnusedError("T", false, 2, 21, 22, ""),
+				},
+			},
+			{
+				Code: `const T = 1; export type Foo<T> = typeof T;`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					extraUnusedError("T", false, 1, 30, 31, ""),
+				},
+			},
+			{
+				Code: `const Foo = 1; export function bar() { interface Foo {} return Foo; }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					extraUnusedError("Foo", false, 1, 50, 53, ""),
+				},
+			},
+
+			// Under default args: "after-used", later write-only references and
+			// destructured parameter defaults skip earlier unused parameters.
+			{
+				Code: `export function foo(a, b) { b = 1; }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					extraUnusedError("b", true, 1, 29, 30, ""),
+				},
+			},
+			{
+				Code: `export function bar(a, { b = 1 }) {}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					extraUnusedErrorWithSuggestion("b", true, 1, 26, 27, `export function bar(a) {}`),
+				},
+			},
+			{
+				Code: `export function baz(a, [b = 1]) {}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					extraUnusedErrorWithSuggestion("b", true, 1, 25, 26, `export function baz(a) {}`),
+				},
+			},
+			{
+				Code: `export function qux(a, { b: { c } = {} }) {}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					extraUnusedErrorWithSuggestion("c", true, 1, 31, 32, `export function qux(a) {}`),
+				},
+			},
+			// Empty destructuring default declares no bindings, so `a` is still reported.
+			{
+				Code: `export function empty(a, {} = {}) {}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					extraUnusedErrorWithSuggestion("a", false, 1, 23, 24, `export function empty( {} = {}) {}`),
 				},
 			},
 		},

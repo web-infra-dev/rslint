@@ -144,9 +144,23 @@ func isPrivateMemberDeclarationName(node *ast.Node) bool {
 }
 
 func findTrackedPrivateMember(stack []*classMembers, node *ast.Node) *privateMember {
+	if len(stack) == 0 {
+		return nil
+	}
 	name := node.AsPrivateIdentifier().Text
-	for i := len(stack) - 1; i >= 0; i-- {
-		if member, ok := stack[i].members[name]; ok {
+	stackIdx := len(stack) - 1
+	for child, parent := node, node.Parent; parent != nil && stackIdx >= 0; child, parent = parent, parent.Parent {
+		if parent != stack[stackIdx].classNode {
+			continue
+		}
+		classInfo := stack[stackIdx]
+		stackIdx--
+		// Private members are scoped to the class body (ClassElement children),
+		// not to decorators, type parameters, or heritage clauses (`extends`).
+		if !ast.IsClassElement(child) {
+			continue
+		}
+		if member, ok := classInfo.members[name]; ok {
 			return member
 		}
 	}

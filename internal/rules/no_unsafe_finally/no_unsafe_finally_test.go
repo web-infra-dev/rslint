@@ -106,15 +106,8 @@ func TestNoUnsafeFinallyRule(t *testing.T) {
 			// Label on plain block (break only, continue on block is invalid syntax)
 			{Code: `var foo = function() { try {} finally { label: { break label; } } }`},
 
-			// ====================================================================
-			// Labeled continue with intermediate loop in finally
-			// (loop is sentinel per ESLint behavior — all 5 loop types)
-			// ====================================================================
-			{Code: `label: while (true) { try {} finally { while (true) { continue label; } } }`},
-			{Code: `label: while (true) { try {} finally { for (var i = 0; i < 10; i++) { continue label; } } }`},
-			{Code: `label: while (true) { try {} finally { for (var x in obj) { continue label; } } }`},
-			{Code: `label: while (true) { try {} finally { for (var x of arr) { continue label; } } }`},
-			{Code: `label: while (true) { try {} finally { do { continue label; } while (true); } }`},
+			// Labeled continue targeting a nested loop INSIDE finally (safe)
+			{Code: `outer: while (true) { try {} finally { inner: while (true) { while (true) { continue inner; } } } }`},
 
 			// ====================================================================
 			// No finally block at all
@@ -243,7 +236,7 @@ func TestNoUnsafeFinallyRule(t *testing.T) {
 			},
 
 			// ====================================================================
-			// Labeled continue — label OUTSIDE finally (no intermediate loop)
+			// Labeled continue — label OUTSIDE finally (including across inner loops)
 			// ====================================================================
 			{
 				Code: `label: while (true) try {} finally { continue label; }`,
@@ -255,6 +248,42 @@ func TestNoUnsafeFinallyRule(t *testing.T) {
 				Code: `label: for (;;) try {} finally { continue label; }`,
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "unsafeUsage", Line: 1},
+				},
+			},
+			{
+				Code: `label: while (true) { try {} finally { while (true) { continue label; } } }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unsafeUsage", Line: 1, Column: 55},
+				},
+			},
+			{
+				Code: `label: while (true) { try {} finally { for (var i = 0; i < 10; i++) { continue label; } } }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unsafeUsage", Line: 1, Column: 71},
+				},
+			},
+			{
+				Code: `label: while (true) { try {} finally { for (var x in obj) { continue label; } } }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unsafeUsage", Line: 1, Column: 61},
+				},
+			},
+			{
+				Code: `label: while (true) { try {} finally { for (var x of arr) { continue label; } } }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unsafeUsage", Line: 1, Column: 61},
+				},
+			},
+			{
+				Code: `label: while (true) { try {} finally { do { continue label; } while (true); } }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unsafeUsage", Line: 1, Column: 45},
+				},
+			},
+			{
+				Code: "function f() {\n  outer: while (a) {\n    try {\n      return 1;\n    } finally {\n      while (b) {\n        continue outer;\n      }\n    }\n  }\n}",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unsafeUsage", Line: 7, Column: 9},
 				},
 			},
 
