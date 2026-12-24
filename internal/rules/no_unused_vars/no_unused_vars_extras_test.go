@@ -587,19 +587,19 @@ func TestNoUnusedVarsUsedFastPath(t *testing.T) {
 			{
 				Code: "const T = 1;\nexport function bar<T>() {\n  return T;\n}",
 				Errors: []rule_tester.InvalidTestCaseError{
-					extraUnusedErrorWithSuggestion("T", false, 2, 21, 22, "const T = 1;\nexport function bar<>() {\n  return T;\n}"),
+					extraUnusedError("T", false, 2, 21, 22, ""),
 				},
 			},
 			{
 				Code: `const T = 1; export type Foo<T> = typeof T;`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					extraUnusedErrorWithSuggestion("T", false, 1, 30, 31, `const T = 1; export type Foo<> = typeof T;`),
+					extraUnusedError("T", false, 1, 30, 31, ""),
 				},
 			},
 			{
 				Code: `const Foo = 1; export function bar() { interface Foo {} return Foo; }`,
 				Errors: []rule_tester.InvalidTestCaseError{
-					extraUnusedErrorWithSuggestion("Foo", false, 1, 50, 53, `const Foo = 1; export function bar() { interface  {} return Foo; }`),
+					extraUnusedError("Foo", false, 1, 50, 53, ""),
 				},
 			},
 
