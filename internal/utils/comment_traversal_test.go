@@ -277,3 +277,160 @@ func TestCommentTraversalMissingTokenHasNoFileFallback(t *testing.T) {
 	}
 	assertTraversalComments(t, sourceFile, missing, nil)
 }
+
+func TestForEachCommentSubtreeTrailingAndNoSlash(t *testing.T) {
+	t.Run("subtree without internal slash still yields trailing comment", func(t *testing.T) {
+		const source = "const a = 1; // trailing after first\nconst b = 2;\n"
+		sourceFile := parseCommentTraversalSource(source, core.ScriptKindTS)
+		firstStmt := sourceFile.Statements.Nodes[0]
+		if strings.IndexByte(source[firstStmt.Pos():firstStmt.End()], '/') >= 0 {
+			t.Fatalf("fixture precondition failed: statement range %q contains '/'", source[firstStmt.Pos():firstStmt.End()])
+		}
+		assertTraversalComments(t, sourceFile, firstStmt, []traversalCommentExpectation{
+			{"// trailing after first", ast.KindSingleLineCommentTrivia, true},
+		})
+	})
+
+	t.Run("no-slash file yields no comments", func(t *testing.T) {
+		const source = "const a = 1;\nfunction add(x: number, y: number) { return x + y; }\n"
+		sourceFile := parseCommentTraversalSource(source, core.ScriptKindTS)
+		assertTraversalComments(t, sourceFile, sourceFile.AsNode(), nil)
+		assertTraversalComments(t, sourceFile, sourceFile.Statements.Nodes[0], nil)
+	})
+}
+
+func TestGetAndHasCommentsInRangeBoundaries(t *testing.T) {
+	collect := func(sf *ast.SourceFile, r core.TextRange) []string {
+		var out []string
+		for c := range GetCommentsInRange(sf, r) {
+			out = append(out, sf.Text()[c.Pos():c.End()])
+		}
+		return out
+	}
+
+	t.Run("line comment starting at end-1", func(t *testing.T) {
+		const source = "const a = 1;  // trailing\nconst b = 2;"
+		sf := parseCommentTraversalSource(source, core.ScriptKindTS)
+		semiEnd := strings.IndexByte(source, ';') + 1
+		slashPos := strings.Index(source, "//")
+		// end = slashPos+1 puts '/' at end-1 and the second '/' at end.
+		r := core.NewTextRange(semiEnd, slashPos+1)
+		want := []string{"// trailing"}
+		if got := collect(sf, r); !reflect.DeepEqual(got, want) {
+			t.Fatalf("GetCommentsInRange(%v) = %#v, want %#v", r, got, want)
+		}
+		if !HasCommentsInRange(sf, r) {
+			t.Fatalf("HasCommentsInRange(%v) = false, want true", r)
+		}
+		// One byte earlier excludes the comment start.
+		before := core.NewTextRange(semiEnd, slashPos)
+		if got := collect(sf, before); len(got) != 0 {
+			t.Fatalf("GetCommentsInRange(%v) = %#v, want empty", before, got)
+		}
+		if HasCommentsInRange(sf, before) {
+			t.Fatalf("HasCommentsInRange(%v) = true, want false", before)
+		}
+	})
+
+	t.Run("block comment starting at end-1", func(t *testing.T) {
+		const source = "const a = 1;\n  /* leading */\nconst b = 2;"
+		sf := parseCommentTraversalSource(source, core.ScriptKindTS)
+		semiEnd := strings.IndexByte(source, ';') + 1
+		slashPos := strings.Index(source, "/*")
+		r := core.NewTextRange(semiEnd, slashPos+1)
+		want := []string{"/* leading */"}
+		if got := collect(sf, r); !reflect.DeepEqual(got, want) {
+			t.Fatalf("GetCommentsInRange(%v) = %#v, want %#v", r, got, want)
+		}
+		if !HasCommentsInRange(sf, r) {
+			t.Fatalf("HasCommentsInRange(%v) = false, want true", r)
+		}
+	})
+
+	t.Run("out of bounds empty and inverted ranges", func(t *testing.T) {
+		const source = "const a = 1; /* c */"
+		sf := parseCommentTraversalSource(source, core.ScriptKindTS)
+		for _, r := range []core.TextRange{
+			core.NewTextRange(-5, 10),
+			core.NewTextRange(-1, -1),
+			core.NewTextRange(len(source), len(source)+5),
+			core.NewTextRange(5, 5),
+			core.NewTextRange(10, 5),
+		} {
+			if got := collect(sf, r); len(got) != 0 {
+				t.Fatalf("GetCommentsInRange(%v) = %#v, want empty", r, got)
+			}
+			if HasCommentsInRange(sf, r) {
+				t.Fatalf("HasCommentsInRange(%v) = true, want false", r)
+			}
+		}
+		// End past len(source) clamps cleanly and still finds the comment.
+		overEnd := core.NewTextRange(strings.IndexByte(source, ';')+1, len(source)+100)
+		if got := collect(sf, overEnd); !reflect.DeepEqual(got, []string{"/* c */"}) {
+			t.Fatalf("GetCommentsInRange(%v) = %#v, want [/* c */]", overEnd, got)
+		}
+		if !HasCommentsInRange(sf, overEnd) {
+			t.Fatalf("HasCommentsInRange(%v) = false, want true", overEnd)
+		}
+	})
+
+	t.Run("slash without comment in range", func(t *testing.T) {
+		const source = "const a = 6 / 2;"
+		sf := parseCommentTraversalSource(source, core.ScriptKindTS)
+		r := core.NewTextRange(strings.IndexByte(source, '6')+1, len(source))
+		if got := collect(sf, r); len(got) != 0 {
+			t.Fatalf("GetCommentsInRange(%v) = %#v, want empty", r, got)
+		}
+		if HasCommentsInRange(sf, r) {
+			t.Fatalf("HasCommentsInRange(%v) = true, want false", r)
+		}
+	})
+}
+
+func TestHasCommentInsideNodeEdgeCases(t *testing.T) {
+	t.Run("regex template and JSX non-comments vs real comments", func(t *testing.T) {
+		const source = "const r = /\\/\\* fake \\*\\//;\n" +
+			"const t = `/* fake */ ${1 + 2} // fake`;\n" +
+			"const j = <A>/* fake */</A>;\n" +
+			"const jReal = <A>{1 /* real */}</A>;\n" +
+			"/* leading */ const outer = 1 + 2; // trailing\n" +
+			"const plain = 1 + 2;\n"
+		sf := parseCommentTraversalSource(source, core.ScriptKindTSX)
+		stmts := sf.Statements.Nodes
+		if len(stmts) != 6 {
+			t.Fatalf("got %d statements, want 6", len(stmts))
+		}
+		want := []struct {
+			name string
+			node *ast.Node
+			want bool
+		}{
+			{"regex fake comment", stmts[0], false},
+			{"template fake comment", stmts[1], false},
+			{"JSX text fake comment", stmts[2], false},
+			{"JSX expression real comment", stmts[3], true},
+			{"only leading and trailing comments outside node", stmts[4], false},
+			{"no slash at all", stmts[5], false},
+		}
+		for _, tc := range want {
+			if got := HasCommentInsideNode(sf, tc.node); got != tc.want {
+				t.Errorf("%s: HasCommentInsideNode() = %v, want %v", tc.name, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("short-circuits on early comment inside large node", func(t *testing.T) {
+		source := "const arr = [/* first */ 0" + strings.Repeat(", 1", 2048) + "];"
+		sf := parseCommentTraversalSource(source, core.ScriptKindTS)
+		if !HasCommentInsideNode(sf, sf.Statements.Nodes[0]) {
+			t.Fatal("expected HasCommentInsideNode to detect early comment")
+		}
+	})
+
+	t.Run("nil inputs return false", func(t *testing.T) {
+		sf := parseCommentTraversalSource("const a = 1;", core.ScriptKindTS)
+		if HasCommentInsideNode(nil, sf.Statements.Nodes[0]) || HasCommentInsideNode(sf, nil) {
+			t.Fatal("nil sourceFile or node must return false")
+		}
+	})
+}

@@ -3042,7 +3042,7 @@ func (staticEvaluator *StaticStringEvaluator) inSameLocalFile(node, ref *ast.Nod
 // when a cross-file chain returns to staticEvaluator.sourceFile.
 func (staticEvaluator *StaticStringEvaluator) enterNodeFile(node *ast.Node) bool {
 	prev := staticEvaluator.inForeignFile
-	if staticEvaluator.typeChecker == nil || staticEvaluator.sourceFile == nil ||
+	if staticEvaluator.sourceFile == nil ||
 		(staticEvaluator.referenceResolver == nil && staticEvaluator.HasBlockFunctionCopy == nil) ||
 		node == nil {
 		return prev

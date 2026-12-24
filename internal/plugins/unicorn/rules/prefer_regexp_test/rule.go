@@ -10,6 +10,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval/rulectx"
 )
 
 var messages = map[string]string{
@@ -29,9 +30,7 @@ var PreferRegexpTestRule = rule.Rule{
 	Name:   "unicorn/prefer-regexp-test",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		evaluator := staticeval.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
-		evaluator.GlobalAccess = ctx.Globals.Access
-		autofix := regexpAutofix{evaluator: evaluator, refs: ctx.Refs}
+		autofix := regexpAutofix{refs: ctx.Refs}
 		var types *expressionTypes
 		return rule.RuleListeners{ast.KindCallExpression: func(node *ast.Node) {
 			one := 1
@@ -60,6 +59,8 @@ var PreferRegexpTestRule = rule.Rule{
 				return
 			}
 			if types == nil {
+				evaluator := rulectx.For(ctx)
+				autofix.evaluator = evaluator
 				types = &expressionTypes{ctx: ctx, evaluator: evaluator, visiting: make(map[*ast.Symbol]bool)}
 			}
 			stringType, regexpType := types.expression(stringNode), types.expression(regexpNode)

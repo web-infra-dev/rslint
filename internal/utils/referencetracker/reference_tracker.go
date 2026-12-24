@@ -31,12 +31,17 @@ func (value *Trace) followsValue() bool {
 	return value != nil && (value.Call != nil || value.Construct != nil || len(value.Properties) != 0)
 }
 
-const maxSelectiveNameScans = 8
+const (
+	maxSelectiveNameScans  = 2
+	maxSelectiveBatchNames = 16
+)
 
 // globalNameIndex selectively collects reference-position identifiers for only
 // the identifier names rules ask about, instead of indexing every identifier
-// in a file. After maxSelectiveNameScans distinct passes it finishes indexing
-// the remaining names in one sweep so long chains of distinct names stay linear.
+// in a file. After maxSelectiveNameScans distinct passes, or when a single
+// batch requests at least maxSelectiveBatchNames missing names, it finishes
+// indexing the remaining names in one sweep so preset runs avoid repeated
+// full-AST walks.
 type globalNameIndex struct {
 	sourceFile      *ast.SourceFile
 	refsByName      map[string][]*ast.Node
@@ -104,6 +109,10 @@ func (idx *globalNameIndex) ensureNames(names []string) {
 				continue
 			}
 		}
+		if idx.scans >= maxSelectiveNameScans {
+			idx.indexAllRemaining()
+			return
+		}
 		if firstMissing == "" {
 			firstMissing = name
 		} else if name != firstMissing {
@@ -111,13 +120,13 @@ func (idx *globalNameIndex) ensureNames(names []string) {
 				missingSet = map[string]struct{}{firstMissing: {}}
 			}
 			missingSet[name] = struct{}{}
+			if len(missingSet) >= maxSelectiveBatchNames {
+				idx.indexAllRemaining()
+				return
+			}
 		}
 	}
 	if firstMissing == "" {
-		return
-	}
-	if idx.scans >= maxSelectiveNameScans {
-		idx.indexAllRemaining()
 		return
 	}
 	idx.scans++
@@ -179,12 +188,18 @@ func (idx *globalNameIndex) indexAllRemaining() {
 	for k, v := range alreadyScanned {
 		all[k] = v
 	}
+	hasAlreadyScanned := len(alreadyScanned) > 0
 	var walk ast.Visitor
 	walk = func(n *ast.Node) bool {
 		switch n.Kind {
 		case ast.KindIdentifier:
-			text := n.Text()
-			if _, done := alreadyScanned[text]; !done && !utils.IsNonReferenceIdentifier(n) {
+			if !utils.IsNonReferenceIdentifier(n) {
+				text := n.Text()
+				if hasAlreadyScanned {
+					if _, done := alreadyScanned[text]; done {
+						break
+					}
+				}
 				all[text] = append(all[text], n)
 			}
 		case ast.KindModuleDeclaration:
@@ -225,28 +240,28 @@ type variableKey struct {
 	name   string
 }
 
-type aliasTrace struct {
+type aliasTrace[S comparable] struct {
 	variableKey
-	trace *Trace
+	spec S
 }
 
 // An alias stays blocked after a walk with no remaining events. A path cut
 // short by a cycle can become productive again when its successor unblocks.
-type aliasWalk struct {
-	trace         *Trace
+type aliasWalk[S comparable] struct {
+	spec          S
 	references    []*ast.Node
 	blocked       bool
-	waiting       []*aliasWalk
+	waiting       []*aliasWalk[S]
 	receiverCycle bool
 }
 
 // Reopen callers that could not finish while this binding was active.
 // A productive path releases all its dependents. If only the receiver
 // changed, keep its own result and the dependencies on other active cycles.
-func (walk *aliasWalk) releaseCallers() {
-	var seen map[*aliasWalk]bool
+func (walk *aliasWalk[S]) releaseCallers() {
+	var seen map[*aliasWalk[S]]bool
 	if walk.blocked {
-		seen = map[*aliasWalk]bool{walk: true}
+		seen = map[*aliasWalk[S]]bool{walk: true}
 	}
 	pending := walk.waiting
 	walk.waiting = walk.waiting[:0]
@@ -266,6 +281,93 @@ func (walk *aliasWalk) releaseCallers() {
 	}
 }
 
+type aliasTracker[S comparable] struct {
+	variableStack map[variableKey]*aliasWalk[S]
+	memo          map[aliasTrace[S]]*aliasWalk[S]
+	current       *aliasWalk[S]
+}
+
+func (at *aliasTracker[S]) markProductive() {
+	if at.current != nil {
+		at.current.blocked = false
+	}
+}
+
+func (at *aliasTracker[S]) trackVariable(
+	key variableKey,
+	spec S,
+	loadRefs func() []*ast.Node,
+	visit func(*ast.Node),
+) {
+	parent := at.current
+	if active := at.variableStack[key]; active != nil {
+		if active != parent {
+			active.waiting = append(active.waiting, parent)
+			// A property can lead back to its receiver (e.g. g.RegExp).
+			// This blocks the other trace only until the receiver returns.
+			if active.spec != spec {
+				active.receiverCycle = true
+			}
+		}
+		return
+	}
+	if at.variableStack == nil {
+		at.variableStack = make(map[variableKey]*aliasWalk[S])
+		at.memo = make(map[aliasTrace[S]]*aliasWalk[S])
+	}
+	pair := aliasTrace[S]{key, spec}
+	walk := at.memo[pair]
+	if walk == nil {
+		walk = &aliasWalk[S]{spec: spec, references: loadRefs()}
+		at.memo[pair] = walk
+	}
+	if !walk.blocked {
+		walk.blocked = true
+		at.variableStack[key] = walk
+		at.current = walk
+		for _, reference := range walk.references {
+			visit(reference)
+		}
+		at.current = parent
+		delete(at.variableStack, key)
+		if !walk.blocked || walk.receiverCycle {
+			walk.releaseCallers()
+			walk.receiverCycle = false
+		}
+	}
+	if parent != nil && parent.blocked {
+		if walk.blocked {
+			walk.waiting = append(walk.waiting, parent)
+		} else {
+			parent.blocked = false
+		}
+	}
+}
+
+type callSite[S comparable] struct {
+	node *ast.Node
+	spec S
+}
+
+type callLimiter[S comparable] struct {
+	reports map[callSite[S]]int
+}
+
+func (l *callLimiter[S]) allow(limit int, node *ast.Node, spec S) bool {
+	if limit == 0 {
+		return true
+	}
+	if l.reports == nil {
+		l.reports = make(map[callSite[S]]int)
+	}
+	site := callSite[S]{node, spec}
+	if l.reports[site] == limit {
+		return false
+	}
+	l.reports[site]++
+	return true
+}
+
 type aliasPolicy uint8
 
 const (
@@ -281,11 +383,9 @@ type Tracker struct {
 	ctx               rule.RuleContext
 	names             *globalNameIndex
 	propertyEvaluator *staticeval.StaticStringEvaluator
-	variableStack     map[variableKey]*aliasWalk
-	memo              map[aliasTrace]*aliasWalk
-	current           *aliasWalk
+	aliasState        aliasTracker[*Trace]
 	callLimit         int
-	reports           map[callSite]int
+	limiter           callLimiter[*Trace]
 	writes            *writeTracker
 	aliases           aliasPolicy
 	blockCopies       scopeanalysis.BlockFunctionCopies
@@ -295,11 +395,6 @@ type Tracker struct {
 // Preserve ordinary upstream duplicates without expanding exponentially many
 // alias paths into identical diagnostics at a single call site.
 const maxCallPaths = 64
-
-type callSite struct {
-	node  *ast.Node
-	trace *Trace
-}
 
 func (tracker *Tracker) invoke(node *ast.Node, value *Trace) {
 	callback := value.Construct
@@ -312,24 +407,15 @@ func (tracker *Tracker) invoke(node *ast.Node, value *Trace) {
 	if callback == nil {
 		return
 	}
-	if tracker.callLimit != 0 {
-		if tracker.reports == nil {
-			tracker.reports = make(map[callSite]int)
-		}
-		site := callSite{node, value}
-		if tracker.reports[site] == tracker.callLimit {
-			return
-		}
-		tracker.reports[site]++
+	if !tracker.limiter.allow(tracker.callLimit, node, value) {
+		return
 	}
 	tracker.emit(callback, node)
 }
 
 func (tracker *Tracker) emit(callback func(*ast.Node), node *ast.Node) {
 	if callback != nil {
-		if tracker.current != nil {
-			tracker.current.blocked = false
-		}
+		tracker.aliasState.markProductive()
 		callback(node)
 	}
 }
@@ -534,7 +620,7 @@ func (tracker *Tracker) TrackGlobal(name string, value *Trace) {
 			(reference.Flags&ast.NodeFlagsInWithStatement != 0 || tracker.blockCopies.Affects(reference, name)) {
 			continue
 		}
-		if traceCanIgnoreReference(reference, value) {
+		if canIgnoreRef(reference, value.Properties, value.Read != nil, value.Call != nil, value.Construct != nil, value.Write != nil) {
 			continue
 		}
 		if !tracker.isGlobalReference(reference) {
@@ -557,13 +643,14 @@ func (tracker *Tracker) TrackGlobal(name string, value *Trace) {
 	}
 }
 
-// traceCanIgnoreReference reports whether a non-write reference cannot produce
-// any callback or alias flow under value, allowing TrackGlobal to skip scope
-// resolution for common non-matching shapes such as `Math.max(...)`,
-// `window.setTimeout(...)`, `new Error(...)`, `String(x)`, or `x: Array<T>`.
-func traceCanIgnoreReference(ref *ast.Node, value *Trace) bool {
+// canIgnoreRef reports whether a non-write reference cannot produce any
+// callback or alias flow under the watched property map and event flags,
+// allowing TrackGlobal to skip scope resolution for common non-matching shapes
+// such as `Math.max(...)`, `window.setTimeout(...)`, `new Error(...)`,
+// `String(x)`, or `x: Array<T>`.
+func canIgnoreRef[V comparable](ref *ast.Node, props map[string]V, hasRead, hasCall, hasConstruct, hasWrite bool) bool {
 	// An unlisted property can hold a method installed on this receiver.
-	if value.Read != nil || value.Write != nil && len(value.Properties) != 0 {
+	if hasRead || hasWrite && len(props) != 0 {
 		return false
 	}
 	parent := ref.Parent
@@ -574,31 +661,68 @@ func traceCanIgnoreReference(ref *ast.Node, value *Trace) bool {
 	case ast.KindPropertyAccessExpression:
 		pae := parent.AsPropertyAccessExpression()
 		if pae != nil && pae.Expression == ref {
-			if len(value.Properties) == 0 {
+			if len(props) == 0 {
 				return true
 			}
 			name := pae.Name()
-			return name == nil || name.Kind != ast.KindIdentifier || value.Properties[name.Text()] == nil
+			var zero V
+			return name == nil || name.Kind != ast.KindIdentifier || props[name.Text()] == zero
 		}
 	case ast.KindElementAccessExpression:
 		eae := parent.AsElementAccessExpression()
-		if eae != nil && eae.Expression == ref && len(value.Properties) == 0 {
+		if eae != nil && eae.Expression == ref && len(props) == 0 {
 			return true
 		}
 	case ast.KindCallExpression:
-		if parent.AsCallExpression().Expression == ref && value.Call == nil {
+		if parent.AsCallExpression().Expression == ref && !hasCall {
 			return true
 		}
 	case ast.KindNewExpression:
-		if parent.AsNewExpression().Expression == ref && value.Construct == nil {
+		if parent.AsNewExpression().Expression == ref && !hasConstruct {
 			return true
 		}
 	case ast.KindTypeReference, ast.KindTypeQuery:
 		return true
 	case ast.KindQualifiedName:
-		return len(value.Properties) == 0 || !utils.IsHeritageQualifiedName(parent)
+		return len(props) == 0 || !utils.IsHeritageQualifiedName(parent)
 	}
 	return false
+}
+
+// advancePassThrough walks upward through expression wrappers that preserve a
+// reference value. Returns false when the tracker's alias policy forbids
+// traversing through an encountered wrapper.
+func (tracker *Tracker) advancePassThrough(node *ast.Node) (*ast.Node, bool) {
+	for node.Parent != nil && referenceValuePassesThrough(node, node.Parent) {
+		if tracker.aliases != possibleAliases &&
+			!ast.IsOuterExpression(node.Parent, ast.OEKParentheses|ast.OEKAssertions|ast.OEKExpressionsWithTypeArguments) {
+			return nil, false
+		}
+		node = node.Parent
+	}
+	return node, true
+}
+
+func (tracker *Tracker) resolveMemberPropertyName(parent, property *ast.Node) (string, bool) {
+	if parent.Kind == ast.KindElementAccessExpression {
+		return tracker.propertyNames().EvalAccessExpressionName(parent)
+	}
+	if property != nil {
+		return utils.GetStaticPropertyName(property)
+	}
+	return "", false
+}
+
+func (tracker *Tracker) resolveBindingKey(identifier *ast.Node) (variableKey, bool) {
+	if utils.IsDeclarationIdentifier(identifier) {
+		return variableKey{symbol: utils.BindingNameSymbol(identifier)}, true
+	}
+	if tracker.aliases != possibleAliases {
+		return variableKey{}, false
+	}
+	// Upstream looks up the nearest lexical variable for an assignment
+	// target, including a type parameter. Reads use value resolution.
+	return tracker.resolveVariableKey(identifier, bindingResolutionMeaning|ast.SymbolFlagsType), true
 }
 
 // TrackExpression follows a known value from an expression. It does not emit
@@ -607,11 +731,10 @@ func (tracker *Tracker) TrackExpression(node *ast.Node, value *Trace) {
 	if node == nil || !value.followsValue() {
 		return
 	}
-	for node.Parent != nil && referenceValuePassesThrough(node, node.Parent) {
-		if tracker.aliases != possibleAliases && !ast.IsOuterExpression(node.Parent, ast.OEKParentheses|ast.OEKAssertions|ast.OEKExpressionsWithTypeArguments) {
-			return
-		}
-		node = node.Parent
+	var ok bool
+	node, ok = tracker.advancePassThrough(node)
+	if !ok {
+		return
 	}
 	parent := node.Parent
 	if parent == nil {
@@ -632,13 +755,7 @@ func (tracker *Tracker) TrackExpression(node *ast.Node, value *Trace) {
 		if utils.IsInJsxTagName(parent) {
 			return
 		}
-		var name string
-		var ok bool
-		if parent.Kind == ast.KindElementAccessExpression {
-			name, ok = tracker.propertyNames().EvalAccessExpressionName(parent)
-		} else if property != nil {
-			name, ok = utils.GetStaticPropertyName(property)
-		}
+		name, ok := tracker.resolveMemberPropertyName(parent, property)
 		if value.Write != nil {
 			switch {
 			case utils.IsWriteReference(parent) || isDeleteTarget(parent):
@@ -765,16 +882,9 @@ func (tracker *Tracker) trackBinding(node *ast.Node, value *Trace, kind valueUse
 }
 
 func (tracker *Tracker) trackIdentifier(identifier *ast.Node, value *Trace, kind valueUse) {
-	var key variableKey
-	if utils.IsDeclarationIdentifier(identifier) {
-		key.symbol = utils.BindingNameSymbol(identifier)
-	} else {
-		if tracker.aliases != possibleAliases {
-			return
-		}
-		// Upstream looks up the nearest lexical variable for an assignment
-		// target, including a type parameter. Reads use value resolution.
-		key = tracker.resolveVariableKey(identifier, bindingResolutionMeaning|ast.SymbolFlagsType)
+	key, ok := tracker.resolveBindingKey(identifier)
+	if !ok {
+		return
 	}
 	if tracker.writes != nil && tracker.aliases == possibleAliases {
 		tracker.followBinding(key, identifier, value, kind)
@@ -834,7 +944,7 @@ func (tracker *Tracker) resolveVariableKey(identifier *ast.Node, meaning ast.Sym
 
 // replacementScope returns the region where the alias initializer is definite.
 // The caller has already verified that identifier is a declaration name.
-func (tracker *Tracker) replacementScope(identifier *ast.Node, key variableKey, value *Trace, refs []*ast.Node) *ast.Node {
+func (tracker *Tracker) replacementScope(identifier *ast.Node, key variableKey, allowWrite func(*ast.Node) bool, refs []*ast.Node) *ast.Node {
 	// A script var can be reassigned through a property of the global
 	// object without a single write reference to its identifier.
 	if tracker.aliases == replacementAliases && tracker.isScriptProperty(key.symbol) {
@@ -863,7 +973,7 @@ func (tracker *Tracker) replacementScope(identifier *ast.Node, key variableKey, 
 		if tracker.resolveVariableKey(ref, bindingResolutionMeaning) != key {
 			continue
 		}
-		if ref.Pos() < declaration.End() || !tracker.trackBoundSources(ref, value) {
+		if ref.Pos() < declaration.End() || allowWrite == nil || !allowWrite(ref) {
 			return nil
 		}
 	}
@@ -994,52 +1104,23 @@ func (tracker *Tracker) localFunctionReferences(fn *ast.Node) []*ast.Node {
 }
 
 func (tracker *Tracker) trackVariable(key variableKey, identifier *ast.Node, value *Trace) {
-	parent := tracker.current
-	if active := tracker.variableStack[key]; active != nil {
-		if active != parent {
-			active.waiting = append(active.waiting, parent)
-			// A property can lead back to its receiver (e.g. g.RegExp).
-			// This blocks the other trace only until the receiver returns.
-			if active.trace != value {
-				active.receiverCycle = true
-			}
-		}
-		return
-	}
-	if tracker.variableStack == nil {
-		tracker.variableStack = make(map[variableKey]*aliasWalk)
-		tracker.memo = make(map[aliasTrace]*aliasWalk)
-	}
-	pair := aliasTrace{key, value}
-	walk := tracker.memo[pair]
-	if walk == nil {
-		walk = &aliasWalk{trace: value, references: tracker.references(key, identifier, value)}
-		tracker.memo[pair] = walk
-	}
-	if !walk.blocked {
-		walk.blocked = true
-		tracker.variableStack[key] = walk
-		tracker.current = walk
-		for _, reference := range walk.references {
-			tracker.TrackExpression(reference, value)
-		}
-		tracker.current = parent
-		delete(tracker.variableStack, key)
-		if !walk.blocked || walk.receiverCycle {
-			walk.releaseCallers()
-			walk.receiverCycle = false
-		}
-	}
-	if parent != nil && parent.blocked {
-		if walk.blocked {
-			walk.waiting = append(walk.waiting, parent)
-		} else {
-			parent.blocked = false
-		}
-	}
+	tracker.aliasState.trackVariable(
+		key,
+		value,
+		func() []*ast.Node { return tracker.referencesForTrace(key, identifier, value) },
+		func(reference *ast.Node) { tracker.TrackExpression(reference, value) },
+	)
 }
 
-func (tracker *Tracker) references(key variableKey, identifier *ast.Node, value *Trace) []*ast.Node {
+func (tracker *Tracker) referencesForTrace(key variableKey, identifier *ast.Node, value *Trace) []*ast.Node {
+	var allowWrite func(*ast.Node) bool
+	if tracker.writes != nil {
+		allowWrite = func(ref *ast.Node) bool { return tracker.trackBoundSources(ref, value) }
+	}
+	return tracker.references(key, identifier, allowWrite)
+}
+
+func (tracker *Tracker) references(key variableKey, identifier *ast.Node, allowWrite func(*ast.Node) bool) []*ast.Node {
 	// Non-instantiated namespaces lack SymbolFlagsValue (so RefStore.References
 	// does not index expression reads for them), and block-nested namespaces
 	// hoisted or detached by tsgo's binder are not cleanly indexed under one
@@ -1055,7 +1136,7 @@ func (tracker *Tracker) references(key variableKey, identifier *ast.Node, value 
 	// Check the original references before filtering out writes for traversal.
 	var scope, decl *ast.Node
 	if tracker.aliases != possibleAliases {
-		scope = tracker.replacementScope(identifier, key, value, references)
+		scope = tracker.replacementScope(identifier, key, allowWrite, references)
 		if scope == nil {
 			return nil
 		}

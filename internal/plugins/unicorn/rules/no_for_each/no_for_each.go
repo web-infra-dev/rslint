@@ -11,7 +11,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/scope"
 	"github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
-	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval/rulectx"
 )
 
 const (
@@ -42,15 +42,10 @@ var NoForEachRule = rule.Rule{
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
 		var calls []unicornutil.DotMethodCall
-		staticEvaluator := staticeval.NewStaticStringEvaluatorWithReferenceResolver(
-			ctx.TypeChecker,
-			ctx.SourceFile,
-			ctx.Refs,
-		)
 
 		reportCall := func(call unicornutil.DotMethodCall) {
 			optionalObject := ast.IsOptionalChainRoot(call.Callee)
-			if optionalObject && staticEvaluator.HasSideEffect(call.Object, false) {
+			if optionalObject && rulectx.For(ctx).HasSideEffect(call.Object, false) {
 				ctx.ReportNodeWithDeferredSuggestions(call.Property, messageError, func() []rule.RuleSuggestion {
 					fixes := buildFixes(ctx, call)
 					if len(fixes) == 0 {

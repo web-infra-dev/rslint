@@ -21,6 +21,9 @@ type blockFunctionsKey struct{}
 // BlockFunctions shares the copies across rules. The binder's container list
 // lets ordinary scripts skip building a scope graph when there are no candidates.
 func BlockFunctions(ctx rule.RuleContext) BlockFunctionCopies {
+	if ctx.SourceFile == nil {
+		return BlockFunctionCopies{}
+	}
 	sourceType := ctx.LanguageOptions.EffectiveSourceType()
 	if sourceType == "module" {
 		return BlockFunctionCopies{}

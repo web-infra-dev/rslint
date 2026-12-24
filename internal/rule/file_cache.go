@@ -48,6 +48,30 @@ func (ctx RuleContext) WithFileCache(cache *FileCache) RuleContext {
 	return ctx
 }
 
+// FileScoped returns a copy of ctx retaining only file-scoped analysis state:
+// SourceFile, LanguageOptions, fileCache, Globals, Exported, Comments, Refs,
+// BOM, program, TypeChecker, and TypeServicesEnabled. Rule-specific reporting
+// state (reporter), Settings, and DisableManager are cleared so per-file
+// cached analyzers can retain this context without pinning any single rule's
+// diagnostic callback.
+//
+// Keep this field list in sync with RuleContext when adding file-scoped fields.
+func (ctx RuleContext) FileScoped() RuleContext {
+	return RuleContext{
+		SourceFile:          ctx.SourceFile,
+		LanguageOptions:     ctx.LanguageOptions,
+		fileCache:           ctx.fileCache,
+		Globals:             ctx.Globals,
+		Exported:            ctx.Exported,
+		Comments:            ctx.Comments,
+		Refs:                ctx.Refs,
+		BOM:                 ctx.BOM,
+		program:             ctx.program,
+		TypeChecker:         ctx.TypeChecker,
+		TypeServicesEnabled: ctx.TypeServicesEnabled,
+	}
+}
+
 // Environment returns the immutable rule environment attached to this context's
 // FileCache, or nil when the context has no bound environment.
 func (ctx RuleContext) Environment() *RuleEnvironment {

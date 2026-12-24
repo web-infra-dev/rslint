@@ -533,6 +533,32 @@ void [shadowedCrossRead, shadowedLocalRead];
 	if !evaluatedBy(findVariableInitializer(t, sourceA, "CROSS_CONST"), findVariableInitializer(t, sourceB, "localRef")) {
 		t.Fatal("evaluatedBy across different source files must conservatively return true")
 	}
+
+	// Even when typeChecker == nil (source-only mode), stepping into a foreign
+	// AST node must still isolate file-local hooks (referenceResolver and
+	// HasBlockFunctionCopy) so foreign nodes never query local-file state.
+	evalUntypedRefStore := NewStaticStringEvaluatorWithReferenceResolver(nil, sourceC, mockRefsC)
+	evalUntypedRefStore.InNodeFile(foreignCallNode, func() {
+		if got, ok := evalUntypedRefStore.Eval(foreignCallNode); !ok || got != "from-str" {
+			t.Fatalf("untyped RefStore-isolated InNodeFile Eval(CROSS_STR_CALL) = (%q, %v), want (\"from-str\", true)", got, ok)
+		}
+	})
+	if got, ok := evalUntypedRefStore.Eval(findVariableInitializer(t, sourceC, "shadowedLocalRead")); ok {
+		t.Fatalf("untyped RefStore Eval(shadowedLocalRead) = (%q, true), want (_, false) when shadowed locally", got)
+	}
+
+	evalUntypedBlockFn := NewStaticStringEvaluatorWithSourceFile(nil, sourceC)
+	evalUntypedBlockFn.HasBlockFunctionCopy = func(_ *ast.Node, name string) bool {
+		return name == "String"
+	}
+	evalUntypedBlockFn.InNodeFile(foreignCallNode, func() {
+		if got, ok := evalUntypedBlockFn.Eval(foreignCallNode); !ok || got != "from-str" {
+			t.Fatalf("untyped HasBlockFunctionCopy-isolated InNodeFile Eval(CROSS_STR_CALL) = (%q, %v), want (\"from-str\", true)", got, ok)
+		}
+	})
+	if got, ok := evalUntypedBlockFn.Eval(findVariableInitializer(t, sourceC, "shadowedLocalRead")); ok {
+		t.Fatalf("untyped HasBlockFunctionCopy Eval(shadowedLocalRead) = (%q, true), want (_, false) when copied locally", got)
+	}
 }
 
 func TestStaticEvaluatorNoSideEffectsHelpers(t *testing.T) {

@@ -13,7 +13,7 @@ import (
 )
 
 type writeTracker struct {
-	projected  collections.Set[callSite]
+	projected  collections.Set[callSite[*Trace]]
 	global     *Trace
 	prototype  *Trace
 	containers *staticeval.StaticStringEvaluator
@@ -377,7 +377,7 @@ func (tracker *Tracker) argumentLinks(arg, fallback *ast.Node) prototypeLinks {
 // Multiple possible keys can reach the same expression. Writes
 // are idempotent, so only expand a particular result once.
 func (tracker *Tracker) trackProjection(node *ast.Node, value *Trace) {
-	if tracker.writes == nil || tracker.writes.projected.AddIfAbsent(callSite{node, value}) {
+	if tracker.writes == nil || tracker.writes.projected.AddIfAbsent(callSite[*Trace]{node, value}) {
 		tracker.TrackExpression(node, value)
 	}
 }
@@ -462,7 +462,7 @@ func (tracker *Tracker) escapesReceiver(node *ast.Node, value *Trace) bool {
 			return true
 		}
 		// All returns of this value have the same set of consumers.
-		if !tracker.writes.projected.AddIfAbsent(callSite{fn, value}) {
+		if !tracker.writes.projected.AddIfAbsent(callSite[*Trace]{fn, value}) {
 			return false
 		}
 		return !tracker.everyLocalCall(fn, func(call *ast.Node) bool {
@@ -560,7 +560,7 @@ func (tracker *Tracker) followBinding(key variableKey, identifier *ast.Node, val
 		value.Write()
 		return
 	}
-	for _, ref := range tracker.references(key, identifier, value) {
+	for _, ref := range tracker.referencesForTrace(key, identifier, value) {
 		tracker.followUse(ref, value, kind)
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval/rulectx"
 )
 
 const (
@@ -70,8 +71,6 @@ var ErrorMessageRule = rule.Rule{
 	Name:   "unicorn/error-message",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		staticStrings := staticeval.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
-
 		checkExpression := func(node *ast.Node) {
 			if ast.IsOptionalChain(node) {
 				return
@@ -147,7 +146,7 @@ var ErrorMessageRule = rule.Rule{
 				return
 			}
 
-			strVal, valueKind := staticStrings.EvalStringValue(argNode)
+			strVal, valueKind := rulectx.For(ctx).EvalStringValue(argNode)
 			if valueKind == staticeval.StaticEvalUnknown {
 				return
 			}

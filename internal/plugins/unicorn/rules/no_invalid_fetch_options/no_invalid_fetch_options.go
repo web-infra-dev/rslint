@@ -5,6 +5,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
 	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval/rulectx"
 )
 
 const messageID = "no-invalid-fetch-options"
@@ -120,7 +121,7 @@ func secondArgumentOfDirectCall(node *ast.Node, calleeName string, rejectOptiona
 	return arguments[1]
 }
 
-func checkFetchOptions(ctx rule.RuleContext, staticStrings *staticeval.StaticStringEvaluator, node *ast.Node) {
+func checkFetchOptions(ctx rule.RuleContext, node *ast.Node) {
 	node = ast.SkipParentheses(node)
 	if node == nil || node.Kind != ast.KindObjectLiteralExpression {
 		return
@@ -149,7 +150,7 @@ func checkFetchOptions(ctx rule.RuleContext, staticStrings *staticeval.StaticStr
 		return
 	}
 
-	method, valueKind := staticStrings.EvalStringValue(propertyValue(methodProperty))
+	method, valueKind := rulectx.For(ctx).EvalStringValue(propertyValue(methodProperty))
 	if valueKind != staticeval.StaticEvalString {
 		return
 	}
@@ -167,19 +168,17 @@ var NoInvalidFetchOptionsRule = rule.Rule{
 	Name:   "unicorn/no-invalid-fetch-options",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		staticStrings := staticeval.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
-
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
 				options := secondArgumentOfDirectCall(node, "fetch", true)
 				if options != nil {
-					checkFetchOptions(ctx, staticStrings, options)
+					checkFetchOptions(ctx, options)
 				}
 			},
 			ast.KindNewExpression: func(node *ast.Node) {
 				options := secondArgumentOfDirectCall(node, "Request", false)
 				if options != nil {
-					checkFetchOptions(ctx, staticStrings, options)
+					checkFetchOptions(ctx, options)
 				}
 			},
 		}

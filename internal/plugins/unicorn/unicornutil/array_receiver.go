@@ -11,6 +11,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
 	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval/rulectx"
 )
 
 // IsKnownNonArray reports whether node is definitely not an Array or
@@ -155,9 +156,6 @@ func IsTypedArrayName(name string) bool {
 	return slices.Contains(typedArrayNames, name)
 }
 
-type arrayReceiverStaticEvaluatorFileCacheKey struct {
-	hasTypeChecker bool
-}
 type arrayReceiverCacheKey struct {
 	targetNames, nonTargetNames *utils.Set[string]
 	options                     ArrayReceiverOptions
@@ -364,7 +362,7 @@ func classifyArrayReceiverInner(
 		// be both more permissive than eslint-utils and quadratic in practice.
 		if state.useTypeInformation ||
 			(!containsInvocationExpression(node) && isBoundedSourceStaticExpression(ctx, node)) {
-			staticEvaluator := arrayReceiverStaticEvaluator(ctx)
+			staticEvaluator := rulectx.For(ctx)
 			if isArray, known := staticEvaluator.EvalArrayValue(node); known {
 				if isArray {
 					return arrayClassTarget
@@ -537,16 +535,6 @@ func isFalsyStaticValue(value any) bool {
 	return false
 }
 
-func arrayReceiverStaticEvaluator(ctx rule.RuleContext) *staticeval.StaticStringEvaluator {
-	return rule.CachedByFile(ctx, arrayReceiverStaticEvaluatorFileCacheKey{hasTypeChecker: ctx.TypeChecker != nil}, func() *staticeval.StaticStringEvaluator {
-		evaluator := staticeval.NewStaticStringEvaluatorWithReferenceResolver(
-			ctx.TypeChecker, ctx.SourceFile, ctx.Refs,
-		)
-		evaluator.GlobalAccess = ctx.Globals.Access
-		return evaluator
-	})
-}
-
 const staticCallGlobalMeaning = ast.SymbolFlagsValue | ast.SymbolFlagsNamespace | ast.SymbolFlagsAlias
 const maxSourceStaticNodeCount = 256
 
@@ -561,7 +549,7 @@ func classifySourceOnlyStaticCall(
 	if call == nil {
 		return arrayClassUnknown
 	}
-	evaluator := arrayReceiverStaticEvaluator(ctx)
+	evaluator := rulectx.For(ctx)
 	if isArray, known := evaluator.EvalControlFlowArrayValue(node); known {
 		if isArray {
 			return arrayClassTarget

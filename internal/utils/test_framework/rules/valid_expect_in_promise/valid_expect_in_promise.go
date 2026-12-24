@@ -16,6 +16,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils/cfg"
 	"github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
 	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval/rulectx"
 	testFramework "github.com/web-infra-dev/rslint/internal/utils/test_framework"
 )
 
@@ -393,7 +394,7 @@ func (a *analyzer) resolveFunctionConsumption(
 	}
 
 	if a.values == nil {
-		a.values = staticeval.NewStaticStringEvaluatorWithPrimitiveConstants(a.ctx.TypeChecker, a.ctx.SourceFile, a.ctx.Refs)
+		a.values = rulectx.ForPrimitiveConstants(a.ctx)
 	}
 	safety := scopeanalysis.NewIdentifierSafety(&a.ctx, function.function)
 	graph := cfg.BuildDataflow(function.function, cfg.Hooks[flowEvent]{

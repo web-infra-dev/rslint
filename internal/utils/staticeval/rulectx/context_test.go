@@ -1,10 +1,12 @@
 package rulectx
 
 import (
+	"sync"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/binder"
+	"github.com/microsoft/TypeScript/tsc/shim/checker"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
@@ -102,4 +104,102 @@ func TestPerFileEvaluatorSharingAndIsolation(t *testing.T) {
 	if got, ok := ForWithCallEscapes(disabledStringCtx).Eval(builtinExpr); ok {
 		t.Fatalf("ForWithCallEscapes() ignored Globals.Access(String=off): got %q", got)
 	}
+}
+
+func TestPerFileEvaluatorKeysIsolateTypeCheckerAndRefs(t *testing.T) {
+	sf, refs := newBoundRefStore(t, "/isolated.ts", core.ScriptKindTS, `const x = "ok"; const y = x;`)
+	cache := rule.NewFileCache()
+	typedCtx := rule.RuleContext{
+		SourceFile:  sf,
+		TypeChecker: new(checker.Checker),
+		Refs:        refs,
+	}.WithFileCache(cache)
+	untypedCtx := typedCtx
+	untypedCtx.TypeChecker = nil
+	noRefsCtx := untypedCtx
+	noRefsCtx.Refs = nil
+
+	if For(typedCtx) == For(untypedCtx) {
+		t.Fatal("For() shared cached evaluator across TypeChecker != nil and TypeChecker == nil")
+	}
+	if For(untypedCtx) == For(noRefsCtx) {
+		t.Fatal("For() shared cached evaluator across Refs != nil and Refs == nil")
+	}
+	if ForPrimitiveConstants(typedCtx) == ForPrimitiveConstants(untypedCtx) {
+		t.Fatal("ForPrimitiveConstants() shared cached evaluator across TypeChecker != nil and TypeChecker == nil")
+	}
+	if ForPrimitiveConstants(untypedCtx) == ForPrimitiveConstants(noRefsCtx) {
+		t.Fatal("ForPrimitiveConstants() shared cached evaluator across Refs != nil and Refs == nil")
+	}
+	if ForWithCallEscapes(typedCtx) == ForWithCallEscapes(untypedCtx) {
+		t.Fatal("ForWithCallEscapes() shared cached evaluator across TypeChecker != nil and TypeChecker == nil")
+	}
+	if ForWithCallEscapes(untypedCtx) == ForWithCallEscapes(noRefsCtx) {
+		t.Fatal("ForWithCallEscapes() shared cached evaluator across Refs != nil and Refs == nil")
+	}
+
+	// Ensure repeated calls with matching flags reuse their slot.
+	if first, second := For(untypedCtx), For(untypedCtx); first != second {
+		t.Fatal("For() did not reuse matching untyped cache slot")
+	}
+	if first, second := ForPrimitiveConstants(untypedCtx), ForPrimitiveConstants(untypedCtx); first != second {
+		t.Fatal("ForPrimitiveConstants() did not reuse matching untyped cache slot")
+	}
+	if first, second := ForWithCallEscapes(untypedCtx), ForWithCallEscapes(untypedCtx); first != second {
+		t.Fatal("ForWithCallEscapes() did not reuse matching untyped cache slot")
+	}
+
+	// Verify the untyped evaluator works without touching the dummy checker.
+	yExpr := sf.Statements.Nodes[1].AsVariableStatement().DeclarationList.AsVariableDeclarationList().Declarations.Nodes[0].AsVariableDeclaration().Initializer
+	if got, ok := For(untypedCtx).Eval(yExpr); !ok || got != "ok" {
+		t.Fatalf("untyped For().Eval(x) = %q, %v; want \"ok\", true", got, ok)
+	}
+}
+
+func TestWithoutScopePerFileCachingAndConcurrency(t *testing.T) {
+	sf, refs := newBoundRefStore(t, "/no-scope.ts", core.ScriptKindTS, `const local = "a"; const lit = "b" + "c"; const ref = local;`)
+	cache := rule.NewFileCache()
+	ctxA := rule.RuleContext{SourceFile: sf, Refs: refs}.WithFileCache(cache)
+	ctxB := ctxA.WithReporter("rule-b", rule.SeverityWarning, func(rule.RuleDiagnostic) {})
+
+	if WithoutScope(ctxA) != WithoutScope(ctxB) {
+		t.Fatal("rules on the same file did not share WithoutScope evaluator")
+	}
+	if WithoutScope(ctxA) == For(ctxA) {
+		t.Fatal("WithoutScope must not share slot with scoped For evaluator")
+	}
+	uncached := rule.RuleContext{SourceFile: sf}
+	if first, second := WithoutScope(uncached), WithoutScope(uncached); first == second {
+		t.Fatal("nil FileCache unexpectedly retained WithoutScope evaluator")
+	}
+
+	litExpr := sf.Statements.Nodes[1].AsVariableStatement().DeclarationList.AsVariableDeclarationList().Declarations.Nodes[0].AsVariableDeclaration().Initializer
+	refExpr := sf.Statements.Nodes[2].AsVariableStatement().DeclarationList.AsVariableDeclarationList().Declarations.Nodes[0].AsVariableDeclaration().Initializer
+	if got, ok := WithoutScope(ctxA).Eval(litExpr); !ok || got != "bc" {
+		t.Fatalf("WithoutScope().Eval(\"b\" + \"c\") = %q, %v; want \"bc\", true", got, ok)
+	}
+	if got, ok := WithoutScope(ctxA).Eval(refExpr); ok {
+		t.Fatalf("WithoutScope().Eval(local) = %q, true; want unresolved", got)
+	}
+
+	// Concurrent per-file runs must remain race-free under -race because
+	// WithoutScope caches per FileCache, never globally.
+	const workers = 16
+	const iters = 50
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			fileCtx := rule.RuleContext{SourceFile: sf}.WithFileCache(rule.NewFileCache())
+			for range iters {
+				got, ok := WithoutScope(fileCtx).Eval(litExpr)
+				if !ok || got != "bc" {
+					t.Errorf("concurrent WithoutScope().Eval() = %q, %v; want \"bc\", true", got, ok)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
 }

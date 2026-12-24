@@ -6,11 +6,10 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
-	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval/rulectx"
 )
 
 type unnecessaryLengthReferenceIndexKey struct{ hasTypeChecker bool }
-type unnecessaryLengthStaticEvaluatorKey struct{ hasTypeChecker bool }
 type unnecessaryLengthGlobalObjectWritesKey struct{ hasTypeChecker bool }
 
 var unnecessaryLengthGlobalObjectNames = map[string]bool{
@@ -132,11 +131,7 @@ func isPristineGlobalReference(ctx rule.RuleContext, node *ast.Node, name string
 func hasGlobalObjectPropertyWrite(ctx rule.RuleContext, name string, before int, allowLaterWrite bool) bool {
 	firstWrites := rule.CachedByFile(ctx, unnecessaryLengthGlobalObjectWritesKey{hasTypeChecker: ctx.TypeChecker != nil}, func() map[string]int {
 		writes := map[string]int{}
-		evaluator := rule.CachedByFile(ctx, unnecessaryLengthStaticEvaluatorKey{hasTypeChecker: ctx.TypeChecker != nil}, func() *staticeval.StaticStringEvaluator {
-			return staticeval.NewStaticStringEvaluatorWithReferenceResolver(
-				ctx.TypeChecker, ctx.SourceFile, ctx.Refs,
-			)
-		})
+		evaluator := rulectx.For(ctx)
 		var visit func(*ast.Node)
 		visit = func(node *ast.Node) {
 			if ast.IsAccessExpression(node) && isGlobalObjectPropertyWrite(ctx, node) {
@@ -189,11 +184,7 @@ func sameStaticReference(ctx rule.RuleContext, left, right *ast.Node) bool {
 		return left == right
 	}
 	if ast.IsAccessExpression(left) && ast.IsAccessExpression(right) {
-		evaluator := rule.CachedByFile(ctx, unnecessaryLengthStaticEvaluatorKey{hasTypeChecker: ctx.TypeChecker != nil}, func() *staticeval.StaticStringEvaluator {
-			return staticeval.NewStaticStringEvaluatorWithReferenceResolver(
-				ctx.TypeChecker, ctx.SourceFile, ctx.Refs,
-			)
-		})
+		evaluator := rulectx.For(ctx)
 		leftName, leftOK := evaluator.EvalAccessExpressionName(left)
 		rightName, rightOK := evaluator.EvalAccessExpressionName(right)
 		if !leftOK || !rightOK || leftName != rightName {

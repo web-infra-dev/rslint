@@ -6,6 +6,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval/rulectx"
 )
 
 // BooleanAnalyzer proves primitive boolean values using source syntax and, if
@@ -22,7 +23,7 @@ func NewBooleanAnalyzer(ctx *rule.RuleContext) *BooleanAnalyzer {
 
 func (a *BooleanAnalyzer) StaticEvaluator() *staticeval.StaticStringEvaluator {
 	if a.evaluator == nil {
-		a.evaluator = staticeval.NewStaticStringEvaluatorWithReferenceResolver(a.ctx.TypeChecker, a.ctx.SourceFile, a.ctx.Refs)
+		a.evaluator = rulectx.For(*a.ctx)
 	}
 	return a.evaluator
 }

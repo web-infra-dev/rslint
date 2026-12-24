@@ -8,6 +8,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval/rulectx"
 )
 
 const (
@@ -20,7 +21,6 @@ var NoNewBufferRule = rule.Rule{
 	Name:   "unicorn/no-new-buffer",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		staticEvaluator := staticeval.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
 		return rule.RuleListeners{
 			ast.KindNewExpression: func(node *ast.Node) {
 				newExpression := node.AsNewExpression()
@@ -33,7 +33,7 @@ var NoNewBufferRule = rule.Rule{
 					return
 				}
 
-				method := inferMethod(newExpression.Arguments, staticEvaluator, ctx)
+				method := inferMethod(newExpression.Arguments, rulectx.For(ctx), ctx)
 				if method == "" {
 					ctx.ReportNodeWithDeferredSuggestions(node, messageUnknown(), func() []rule.RuleSuggestion {
 						return suggestions(ctx, node, newExpression, callee)

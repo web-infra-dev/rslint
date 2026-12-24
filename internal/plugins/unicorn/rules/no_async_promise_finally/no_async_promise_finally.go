@@ -5,7 +5,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
-	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval/rulectx"
 )
 
 const messageID = "no-async-promise-finally"
@@ -22,12 +22,6 @@ var NoAsyncPromiseFinallyRule = rule.Rule{
 	Name:   "unicorn/no-async-promise-finally",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		propertyNames := staticeval.NewStaticStringEvaluatorWithReferenceResolver(
-			ctx.TypeChecker,
-			ctx.SourceFile,
-			ctx.Refs,
-		)
-
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
 				call := node.AsCallExpression()
@@ -36,7 +30,13 @@ var NoAsyncPromiseFinallyRule = rule.Rule{
 					return
 				}
 
-				propertyName, ok := propertyNames.EvalAccessExpressionName(callee)
+				var propertyName string
+				var ok bool
+				if callee.Kind == ast.KindElementAccessExpression {
+					propertyName, ok = rulectx.For(ctx).EvalAccessExpressionName(callee)
+				} else {
+					propertyName, ok = utils.AccessExpressionStaticName(callee)
+				}
 				if !ok || propertyName != "finally" {
 					return
 				}

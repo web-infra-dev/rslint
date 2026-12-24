@@ -7,9 +7,10 @@ import (
 )
 
 type (
-	evaluatorFileKey            struct{}
-	evaluatorCallEscapesFileKey struct{}
-	primitiveConstantsFileKey   struct{}
+	evaluatorFileKey            struct{ hasTypeChecker, hasRefs bool }
+	evaluatorCallEscapesFileKey struct{ hasTypeChecker, hasRefs bool }
+	primitiveConstantsFileKey   struct{ hasTypeChecker, hasRefs bool }
+	withoutScopeFileKey         struct{}
 )
 
 func referenceResolver(ctx rule.RuleContext) staticeval.StaticReferenceResolver {
@@ -23,7 +24,8 @@ func referenceResolver(ctx rule.RuleContext) staticeval.StaticReferenceResolver 
 // SourceFile, Refs, and Globals.Access. Contexts without a FileCache construct
 // a fresh evaluator.
 func For(ctx rule.RuleContext) *staticeval.StaticStringEvaluator {
-	return rule.CachedByFile(ctx, evaluatorFileKey{}, func() *staticeval.StaticStringEvaluator {
+	key := evaluatorFileKey{hasTypeChecker: ctx.TypeChecker != nil, hasRefs: ctx.Refs != nil}
+	return rule.CachedByFile(ctx, key, func() *staticeval.StaticStringEvaluator {
 		evaluator := staticeval.NewStaticStringEvaluatorWithReferenceResolver(
 			ctx.TypeChecker,
 			ctx.SourceFile,
@@ -37,7 +39,8 @@ func For(ctx rule.RuleContext) *staticeval.StaticStringEvaluator {
 // ForPrimitiveConstants resolves only primitive constants for edits that
 // depend on a computed property key or a constructor argument.
 func ForPrimitiveConstants(ctx rule.RuleContext) *staticeval.StaticStringEvaluator {
-	return rule.CachedByFile(ctx, primitiveConstantsFileKey{}, func() *staticeval.StaticStringEvaluator {
+	key := primitiveConstantsFileKey{hasTypeChecker: ctx.TypeChecker != nil, hasRefs: ctx.Refs != nil}
+	return rule.CachedByFile(ctx, key, func() *staticeval.StaticStringEvaluator {
 		evaluator := staticeval.NewStaticStringEvaluatorWithPrimitiveConstants(
 			ctx.TypeChecker,
 			ctx.SourceFile,
@@ -54,7 +57,8 @@ func ForPrimitiveConstants(ctx rule.RuleContext) *staticeval.StaticStringEvaluat
 // SourceFile, Refs, and Globals.Access. Contexts without a FileCache construct
 // a fresh evaluator.
 func ForWithCallEscapes(ctx rule.RuleContext) *staticeval.StaticStringEvaluator {
-	return rule.CachedByFile(ctx, evaluatorCallEscapesFileKey{}, func() *staticeval.StaticStringEvaluator {
+	key := evaluatorCallEscapesFileKey{hasTypeChecker: ctx.TypeChecker != nil, hasRefs: ctx.Refs != nil}
+	return rule.CachedByFile(ctx, key, func() *staticeval.StaticStringEvaluator {
 		evaluator := staticeval.NewStaticStringEvaluatorWithCallEscapes(
 			ctx.TypeChecker,
 			ctx.SourceFile,
@@ -63,5 +67,16 @@ func ForWithCallEscapes(ctx rule.RuleContext) *staticeval.StaticStringEvaluator 
 		evaluator.GlobalAccess = ctx.Globals.Access
 		evaluator.HasBlockFunctionCopy = scopeanalysis.BlockFunctions(ctx).Affects
 		return evaluator
+	})
+}
+
+// WithoutScope returns the per-file literal-only static expression evaluator
+// without binding or scope resolution. It is cached per file via FileCache
+// (never globally) because StaticStringEvaluator mutates internal evaluation
+// buffers while folding expressions. Contexts without a FileCache construct a
+// fresh evaluator.
+func WithoutScope(ctx rule.RuleContext) *staticeval.StaticStringEvaluator {
+	return rule.CachedByFile(ctx, withoutScopeFileKey{}, func() *staticeval.StaticStringEvaluator {
+		return staticeval.NewStaticStringEvaluatorWithoutScope()
 	})
 }

@@ -358,6 +358,21 @@ func TestProductionCodeUsesScopeAnalysisFacade(t *testing.T) {
 	}
 }
 
+func TestBlockFunctionsNilSourceFileReturnsEmpty(t *testing.T) {
+	for _, cached := range []bool{false, true} {
+		ctx := rule.RuleContext{
+			LanguageOptions: rule.LanguageOptions{SourceType: "script"},
+		}
+		if cached {
+			ctx = ctx.WithFileCache(rule.NewFileCache())
+		}
+		copies := BlockFunctions(ctx)
+		if copies.Has(nil, "f") {
+			t.Fatalf("cached=%v: expected empty BlockFunctionCopies for nil SourceFile", cached)
+		}
+	}
+}
+
 func BenchmarkGet(b *testing.B) {
 	ctx := rule.RuleContext{SourceFile: tsParser.ParseSourceFile(ast.SourceFileParseOptions{
 		FileName: "/scope.ts", PathKey: "/scope.ts",

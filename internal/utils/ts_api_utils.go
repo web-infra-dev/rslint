@@ -3,6 +3,7 @@ package utils
 import (
 	"math"
 	"strconv"
+	"strings"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
@@ -386,22 +387,39 @@ func forEachToken(node *ast.Node, callback func(token *ast.Node) bool, sourceFil
 //	   console.log(`Found comment at position ${comment.pos}: '${fullText}'.`);
 //	});
 func ForEachComment(node *ast.Node, callback func(comment *ast.CommentRange), sourceFile *ast.SourceFile) {
+	// Whole-file slash check is sound for both full-file and subtree calls;
+	// checking only node's own range would miss trailing comments after node.End().
+	if strings.IndexByte(sourceFile.Text(), '/') < 0 {
+		return
+	}
+	forEachComment(node, func(comment *ast.CommentRange) bool {
+		callback(comment)
+		return false
+	}, sourceFile)
+}
+
+// forEachComment is the short-circuiting core used when a caller only needs
+// the first matching comment. Returning true from callback stops the traversal.
+// Callers must pre-check that sourceFile.Text() may contain a '/' byte before
+// invoking this helper.
+func forEachComment(node *ast.Node, callback func(comment *ast.CommentRange) bool, sourceFile *ast.SourceFile) bool {
 	fullText := sourceFile.Text()
 	notJsx := sourceFile.LanguageVariant != core.LanguageVariantJSX
-	// The scanner only uses NewCommentRange, which creates a value without
-	// mutating the factory. Both the factory and visitor are local to this call.
-	commentFactory := &ast.NodeFactory{}
+	stopped := false
 	yieldComment := func(comment ast.CommentRange) bool {
-		callback(&comment)
+		if callback(&comment) {
+			stopped = true
+			return false
+		}
 		return true
 	}
 	sawToken := false
 
 	forEachCommentTokenRange(
 		node,
-		func(kind ast.Kind, pos, end int, parent *ast.Node) {
+		func(kind ast.Kind, pos, end int, parent *ast.Node) bool {
 			if pos == end {
-				return
+				return false
 			}
 			sawToken = true
 
@@ -412,18 +430,28 @@ func ForEachComment(node *ast.Node, callback func(comment *ast.CommentRange), so
 				}
 
 				if mayStartCommentTrivia(fullText, commentPos, false) {
-					scanner.GetLeadingCommentRanges(commentFactory, fullText, commentPos)(yieldComment)
+					scanner.GetLeadingCommentRanges(commentNodeFactory, fullText, commentPos)(yieldComment)
+					if stopped {
+						return true
+					}
 				}
 			}
 
 			if notJsx || canHaveTrailingTriviaRange(kind, end, parent) {
 				if mayStartCommentTrivia(fullText, end, true) {
-					scanner.GetTrailingCommentRanges(commentFactory, fullText, end)(yieldComment)
+					scanner.GetTrailingCommentRanges(commentNodeFactory, fullText, end)(yieldComment)
+					if stopped {
+						return true
+					}
 				}
 			}
+			return false
 		},
 		sourceFile,
 	)
+	if stopped {
+		return true
+	}
 
 	// A source file containing only comments has no non-empty token to own its
 	// leading trivia. Ask the TypeScript scanner for that leading trivia once;
@@ -431,10 +459,9 @@ func ForEachComment(node *ast.Node, callback func(comment *ast.CommentRange), so
 	// their node. Files with syntax stay on the normal token-owned path above.
 	if !sawToken && node == &sourceFile.Node {
 		pos := len(scanner.GetShebang(fullText))
-		for comment := range scanner.GetLeadingCommentRanges(commentFactory, fullText, pos) {
-			callback(&comment)
-		}
+		scanner.GetLeadingCommentRanges(commentNodeFactory, fullText, pos)(yieldComment)
 	}
+	return stopped
 }
 
 // Port https://github.com/JoshuaKGoldberg/ts-api-utils/blob/491c0374725a5dd64632405efea101f20ed5451f/src/comments.ts#L84
@@ -628,7 +655,8 @@ func mayStartCommentTrivia(text string, pos int, trailing bool) bool {
 
 // A comment visitor needs token ranges and their AST owners, not token nodes.
 // Gap scans reset lexical state. The explicit stack preserves deep-tree safety.
-func forEachCommentTokenRange(root *ast.Node, callback func(ast.Kind, int, int, *ast.Node), sourceFile *ast.SourceFile) {
+// Returning true from callback stops the traversal immediately.
+func forEachCommentTokenRange(root *ast.Node, callback func(ast.Kind, int, int, *ast.Node) bool, sourceFile *ast.SourceFile) {
 	type item struct {
 		node, parent *ast.Node
 		kind         ast.Kind
@@ -663,12 +691,16 @@ func forEachCommentTokenRange(root *ast.Node, callback func(ast.Kind, int, int, 
 		queue[len(queue)-1] = item{}
 		queue = queue[:len(queue)-1]
 		if next.node == nil {
-			callback(next.kind, next.pos, next.end, next.parent)
+			if callback(next.kind, next.pos, next.end, next.parent) {
+				return
+			}
 			continue
 		}
 		node := next.node
 		if ast.IsTokenKind(node.Kind) {
-			callback(node.Kind, node.Pos(), node.End(), node.Parent)
+			if callback(node.Kind, node.Pos(), node.End(), node.Parent) {
+				return
+			}
 			continue
 		}
 		parent, pos = node, node.Pos()

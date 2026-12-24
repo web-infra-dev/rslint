@@ -9,6 +9,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval/rulectx"
 )
 
 func parseAnalysisCacheFixture() *ast.SourceFile {
@@ -159,5 +160,32 @@ mutableNs.test('four', () => {});
 	}
 	if !analysis.symbolIsRebound(mutableSym) {
 		t.Fatal("cached mutableSym should remain true")
+	}
+}
+
+func TestGetRstestCallAnalysisSharesFileScopedStaticEvaluator(t *testing.T) {
+	sourceFile := parseAnalysisCacheFixture()
+	cache := rule.NewFileCache()
+	ctx := rule.RuleContext{
+		SourceFile:      sourceFile,
+		LanguageOptions: rule.LanguageOptions{SourceType: "script"},
+		Globals: rule.NewGlobals(
+			rule.LanguageOptions{SourceType: "script"},
+			rule.GlobalsInit{},
+			map[string]rule.GlobalAccess{"String": rule.GlobalAccessOff},
+			nil,
+			nil,
+		),
+	}.WithFileCache(cache).WithReporter("owner-rule", rule.SeverityError, func(rule.RuleDiagnostic) {})
+
+	analysis := GetRstestCallAnalysis(ctx)
+	if analysis.staticStringEvaluator() != rulectx.ForWithCallEscapes(ctx) {
+		t.Fatal("RstestCallAnalysis did not share per-file rulectx.ForWithCallEscapes evaluator")
+	}
+	if analysis.ctx.LanguageOptions.EffectiveSourceType() != "script" {
+		t.Fatalf("analysis LanguageOptions = %q, want script", analysis.ctx.LanguageOptions.EffectiveSourceType())
+	}
+	if analysis.ctx.Globals.Access("String").IsDeclared() {
+		t.Fatal("analysis dropped configured Globals")
 	}
 }

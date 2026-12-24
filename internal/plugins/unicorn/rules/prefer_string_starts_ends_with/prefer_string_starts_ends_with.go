@@ -13,6 +13,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
 	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval/rulectx"
 )
 
 var messages = map[string]string{
@@ -33,7 +34,6 @@ var PreferStringStartsEndsWithRule = rule.Rule{
 	Name:   "unicorn/prefer-string-starts-ends-with",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		evaluator := staticeval.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
 		one, two := 1, 2
 		match := func(node *ast.Node, method string, minimum, maximum *int) (unicornutil.DotMethodCall, bool) {
 			return unicornutil.MatchDotMethodCall(utils.ESTreeRuntimeExpression(node), unicornutil.DotMethodCallOptions{
@@ -65,7 +65,7 @@ var PreferStringStartsEndsWithRule = rule.Rule{
 				}
 				knownNonString := false
 				if !knownString {
-					if value, known := evaluator.EvalValueIfNoSideEffects(target); known {
+					if value, known := rulectx.For(ctx).EvalValueIfNoSideEffects(target); known {
 						_, knownString = value.(string)
 						knownNonString = !knownString
 					}
@@ -157,8 +157,10 @@ var PreferStringStartsEndsWithRule = rule.Rule{
 				var search *ast.Node
 				var removedEvaluation *ast.Node
 				reversed := false
+				var evaluator *staticeval.StaticStringEvaluator
 				if indexOf {
 					search = call.Call.Arguments()[0]
+					evaluator = rulectx.For(ctx)
 				} else {
 					var ok bool
 					call, ok = match(left, "slice", &one, &two)
@@ -167,7 +169,11 @@ var PreferStringStartsEndsWithRule = rule.Rule{
 						call, ok = match(right, "slice", &one, &two)
 						search, reversed = left, true
 					}
-					if !ok || !unicornutil.IsString(ctx, search, evaluator) {
+					if !ok {
+						return
+					}
+					evaluator = rulectx.For(ctx)
+					if !unicornutil.IsString(ctx, search, evaluator) {
 						return
 					}
 					method, removedEvaluation = sliceMethod(call.Call.Arguments(), search, evaluator)

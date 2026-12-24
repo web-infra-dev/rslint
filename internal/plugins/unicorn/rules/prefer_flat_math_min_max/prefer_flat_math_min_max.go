@@ -8,6 +8,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval/rulectx"
 )
 
 const messageID = "prefer-flat-math-min-max"
@@ -16,9 +17,6 @@ var PreferFlatMathMinMaxRule = rule.Rule{
 	Name:   "unicorn/prefer-flat-math-min-max",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		primitiveValues := staticeval.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
-		primitiveValues.GlobalAccess = ctx.Globals.Access
-
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
 				method, call, ok := mathMinMaxCall(ctx, node, "")
@@ -34,7 +32,7 @@ var PreferFlatMathMinMaxRule = rule.Rule{
 				}, func() []rule.RuleFix {
 					callRange := utils.TrimNodeTextRange(ctx.SourceFile, node)
 					if utils.HasCommentInSpan(ctx.Comments.All(), callRange.Pos(), callRange.End()) ||
-						!nestedArgumentsHaveSafeCoercion(ctx, primitiveValues, call, method) {
+						!nestedArgumentsHaveSafeCoercion(ctx, rulectx.For(ctx), call, method) {
 						return nil
 					}
 
