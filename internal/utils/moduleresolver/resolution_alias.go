@@ -19,7 +19,10 @@ type Alias struct {
 	Ignore     bool     `json:"ignore"`
 }
 
-type nodeResolutionRequest struct{ name, fileName string }
+type nodeResolutionRequest struct {
+	name, fileName string
+	mainTarget     bool
+}
 
 type nodeResolver struct {
 	program    *program.Program
@@ -67,7 +70,7 @@ func (resolver *nodeResolver) resolve(name string) (result Result) {
 		}
 		return resolver.resolveRequest(name)
 	}
-	key := nodeResolutionRequest{name, resolver.fileName}
+	key := nodeResolutionRequest{name, resolver.fileName, resolver.mainTarget}
 	if resolver.active[key] || len(resolver.active) >= 100 {
 		return Result{Error: "Recursive alias while resolving '" + name + "'", recursive: true}
 	}

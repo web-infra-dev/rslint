@@ -515,6 +515,68 @@ func TestMainFieldsDirectoryCachingAndCycleDiagnostics(t *testing.T) {
 			}
 		}
 	}
+
+	// 3. A package-root request whose "main" normalizes back to the package root
+	// (e.g. "./.") must NOT false-cycle under NodeMain=true (mainTarget=true
+	// suppresses re-reading package.json and resolves index.json), while
+	// NodeMain=false must still detect the cycle and terminate cleanly.
+	t.Run("self-referencing main with NodeMain vs non-NodeMain", func(t *testing.T) {
+		t.Parallel()
+		const selfRoot = "/main-self-root"
+		selfFiles := map[string]string{
+			selfRoot + "/package.json":  `{"main":"./."}`,
+			selfRoot + "/index.json":    `{}`,
+			selfRoot + "/file.ts":       `export {};`,
+			selfRoot + "/sibling.ts":    `export {};`,
+			selfRoot + "/__import__.js": `export {};`,
+		}
+		selfFS := newCountingOverlayFS(selfFiles)
+		selfProg := programForCountingFS(t, selfFS, selfRoot, selfRoot+"/file.ts")
+		importers := []string{
+			selfRoot + "/file.ts",
+			selfRoot + "/sibling.ts",
+			selfRoot + "/__import__.js",
+		}
+
+		nodeMainOpts := PrepareOptions(Options{
+			Extensions:       []string{".ts", ".js", ".json"},
+			MainFields:       []MainField{{Name: []string{"main"}, ForceRelative: true}},
+			NodeMain:         true,
+			PreserveSymlinks: true,
+		})
+		for _, importer := range importers {
+			coldProg := programForCountingFS(t, selfFS, selfRoot, importer)
+			for _, got := range []Result{
+				nodeMainOpts.Resolve(coldProg, selfRoot, importer),
+				nodeMainOpts.ResolveWithFS(coldProg, selfFS, selfRoot, importer),
+				nodeMainOpts.Resolve(selfProg, selfRoot, importer),
+			} {
+				if got.Error != "" || got.Path != selfRoot+"/index.json" {
+					t.Fatalf("NodeMain=true resolve(%q from %s) = %+v, want %s/index.json", selfRoot, importer, got, selfRoot)
+				}
+			}
+		}
+
+		nonNodeMainOpts := PrepareOptions(Options{
+			Extensions:       []string{".ts", ".js", ".json"},
+			MainFields:       []MainField{{Name: []string{"main"}, ForceRelative: true}},
+			NodeMain:         false,
+			PreserveSymlinks: true,
+		})
+		var wantCycle Result
+		for i, importer := range importers {
+			coldProg := programForCountingFS(t, selfFS, selfRoot, importer)
+			got := nonNodeMainOpts.Resolve(coldProg, selfRoot, importer)
+			if got.Path != "" || !got.recursive || got.Error == "" {
+				t.Fatalf("NodeMain=false resolve(%q from %s) = %+v, want recursive error", selfRoot, importer, got)
+			}
+			if i == 0 {
+				wantCycle = got
+			} else if got != wantCycle {
+				t.Fatalf("NodeMain=false cycle diagnostic diverged: %s got %+v, %s got %+v", importer, got, importers[0], wantCycle)
+			}
+		}
+	})
 }
 
 func TestOptionsDigestCoversAllFields(t *testing.T) {
