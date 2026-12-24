@@ -1,6 +1,7 @@
 package unicode_bom
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"sync/atomic"
@@ -16,6 +17,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/linter"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/testutil"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
@@ -150,6 +152,197 @@ func TestUnicodeBomFixRewritesFile(t *testing.T) {
 
 	assert.Equal(t, 0, len(lintOnDisk(t, filePath)),
 		"the file must be clean once its own fix has been written back")
+}
+
+// TestUnicodeBomDoesNotObserveProgramOrExternalFS locks in framework layering:
+// unicode-bom must read BOM state exclusively through ctx.HasBOM so it never
+// poisons autofix caching with ObservedProgram/ObservedExternalFS and always
+// records sourceBOM.Observed() for BOM-only invalidation.
+func TestUnicodeBomDoesNotObserveProgramOrExternalFS(t *testing.T) {
+	t.Parallel()
+
+	const source = "var a = 123;\n"
+	cases := []struct {
+		name    string
+		content string
+		makeFS  func(filePath string) vfs.FS
+		wantBOM bool
+	}{
+		{
+			name:    "bom-source-disk-clean",
+			content: source,
+			makeFS:  func(string) vfs.FS { return hostfs.NewCachedDiskFS() },
+			wantBOM: false,
+		},
+		{
+			name:    "bom-source-disk-marked",
+			content: utils.BOM + source,
+			makeFS:  func(string) vfs.FS { return hostfs.NewCachedDiskFS() },
+			wantBOM: true,
+		},
+		{
+			name:    "non-bom-source-disk-ascii-fast-path",
+			content: source,
+			makeFS:  func(string) vfs.FS { return bundled.WrapFS(cachedvfs.From(osvfs.FS())) },
+			wantBOM: false,
+		},
+		{
+			name:    "overlay-marked",
+			content: source,
+			makeFS: func(filePath string) vfs.FS {
+				return hostfs.NewOverlayVFS(
+					bundled.WrapFS(cachedvfs.From(osvfs.FS())),
+					map[string]string{filePath: utils.BOM + source},
+				)
+			},
+			wantBOM: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			filePath := writeFixture(t, tc.content)
+			fs := tc.makeFS(filePath)
+			host := hostfs.CreateCompilerHost(tspath.GetDirectoryPath(filePath), fs)
+			rawProg, err := hostfs.CreateProgramFromOptionsLenient(true, &core.CompilerOptions{
+				Module:       core.ModuleKindESNext,
+				SkipLibCheck: core.TSTrue,
+				Target:       core.ScriptTargetESNext,
+			}, []string{filePath}, host)
+			assert.NilError(t, err)
+
+			prog := lintprogram.NewFromCompiler(rawProg)
+			sf := prog.GetSourceFile(filePath)
+			assert.Assert(t, sf != nil)
+
+			tracker := &lintprogram.ExternalReadTracker{}
+			sourceBOM := ruleruntime.NewSourceBOMForFile(prog.FS(), sf)
+			var diagnostics []rule.RuleDiagnostic
+			ctx := lintprogram.BindContext(rule.RuleContext{
+				SourceFile: sf,
+				BOM:        sourceBOM,
+			}, prog.WithExternalReadTracker(tracker)).WithDiagnosticConsumer(
+				UnicodeBomRule.Name,
+				rule.SeverityError,
+				rule.DiagnosticConsumer{
+					Demand: rule.EditDemandAll,
+					Report: func(d rule.RuleDiagnostic) { diagnostics = append(diagnostics, d) },
+				},
+			)
+
+			UnicodeBomRule.Run(ctx, []any{"never"})
+
+			assert.Assert(t, !tracker.ObservedProgram(), "unicode-bom must not call program.FromContext")
+			assert.Assert(t, !tracker.ObservedExternalFS(), "unicode-bom must not perform external FS reads via Program")
+			assert.Assert(t, sourceBOM.Observed(), "unicode-bom must observe sourceBOM via ctx.HasBOM")
+			if tc.wantBOM {
+				assert.Equal(t, 1, len(diagnostics))
+			} else {
+				assert.Equal(t, 0, len(diagnostics))
+			}
+		})
+	}
+}
+
+// TestUnicodeBomAllowsAutofixCacheReplay verifies end-to-end that running the
+// real unicode-bom rule on an unmodified sibling file replays from the autofix
+// cache across subsequent fix rounds instead of poisoning the cache.
+func TestUnicodeBomAllowsAutofixCacheReplay(t *testing.T) {
+	t.Parallel()
+
+	root := tspath.NormalizePath(t.TempDir())
+	cleanPath := tspath.ResolvePath(root, "clean.js")
+	fixPath := tspath.ResolvePath(root, "fix.js")
+	assert.NilError(t, os.WriteFile(cleanPath, []byte("export const clean = 1;\n"), 0o644))
+	assert.NilError(t, os.WriteFile(fixPath, []byte("step0"), 0o644))
+
+	parseCache := hostfs.NewParseCache()
+	var cleanRuns atomic.Int32
+	rules := []rule.ConfiguredRule{
+		{
+			Name:     UnicodeBomRule.Name,
+			Severity: rule.SeverityError,
+			Run: func(ctx rule.RuleContext) rule.RuleListeners {
+				if tspath.NormalizePath(ctx.SourceFile.FileName().AsString()) == cleanPath {
+					cleanRuns.Add(1)
+				}
+				return UnicodeBomRule.Run(ctx, []any{"never"})
+			},
+		},
+		{
+			Name:     "test/two-rounds",
+			Severity: rule.SeverityError,
+			Run: func(ctx rule.RuleContext) rule.RuleListeners {
+				if tspath.NormalizePath(ctx.SourceFile.FileName().AsString()) != fixPath {
+					return nil
+				}
+				next := map[string]string{"step0": "step1", "step1": "export const done = 1;\n"}
+				if repl, ok := next[ctx.SourceFile.Text()]; ok {
+					r := core.NewTextRange(0, len(ctx.SourceFile.Text()))
+					ctx.ReportRangeWithFixes(r, rule.RuleMessage{Id: "step", Description: "step"}, rule.RuleFix{
+						Range: r,
+						Text:  repl,
+					})
+				}
+				return nil
+			},
+		},
+	}
+
+	paths := []string{cleanPath, fixPath}
+	provider := linter.GenerationProviderFunc(func(_ context.Context, snapshot linter.SourceSnapshot) (linter.Generation, linter.ReleaseFunc, error) {
+		baseFS := hostfs.NewCachedDiskFS()
+		fsys := baseFS
+		snapshotFiles := snapshot.Files()
+		overrides := make(map[string]string, len(snapshotFiles))
+		for _, f := range snapshotFiles {
+			overrides[tspath.NormalizePath(f.Path)] = f.Text
+		}
+		baseHost := hostfs.CreateCompilerHost(root, fsys)
+		host := hostfs.WithParseCache(baseHost, parseCache)
+		if len(overrides) > 0 {
+			ov := hostfs.NewTypedOverlayVFS(baseFS, overrides)
+			fsys = ov
+			baseHost = hostfs.CreateCompilerHost(root, fsys)
+			host = hostfs.WithCompilerCaches(baseHost, parseCache, parseCache.OverlaySources(ov))
+		}
+		prog, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
+			RootFileNames:   paths,
+			Host:            host,
+			CompilerOptions: &core.CompilerOptions{},
+			SingleThreaded:  true,
+		})
+		if err != nil {
+			return linter.Generation{}, nil, err
+		}
+		parseCache.RetainOnlyFileGroups([][]*ast.SourceFile{prog.SourceFiles()})
+		return linter.Generation{
+			Native: linter.NativeGeneration{
+				Programs:         []*lintprogram.Program{prog},
+				TargetsByProgram: [][]string{paths},
+				SingleThreaded:   true,
+				Cwd:              root,
+				RulesForFile:     func(*ast.SourceFile) []rule.ConfiguredRule { return rules },
+			},
+			Target: linter.TargetProjection{
+				ReadText: func(path string, source ast.SourceFileLike) (string, error) {
+					return utils.RestoreSourceBOM(fsys, path, source.Text())
+				},
+			},
+		}, nil, nil
+	})
+
+	_, err := linter.RunPipeline(context.Background(), linter.NewAutofixRequest(
+		provider,
+		linter.ObservationPolicy{Demand: linter.ArtifactDemand{Native: rule.EditDemandAutofix}},
+		linter.AutofixPolicy{StableRuleSets: true, VerifyAfterLastRound: true},
+		nil,
+	))
+	assert.NilError(t, err)
+	assert.Equal(t, int32(1), cleanRuns.Load(),
+		"clean sibling with unicode-bom must run once and replay from autofix cache on later rounds")
 }
 
 // writeFixture puts bytes on disk verbatim, byte order mark included, and

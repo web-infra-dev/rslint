@@ -8,6 +8,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 )
 
@@ -31,6 +33,55 @@ type BOMSource interface {
 func SourceHasBOM(fileSystem vfs.FS, path string) bool {
 	has, err := ReadSourceBOM(fileSystem, path)
 	return err == nil && has
+}
+
+// SourceFileHasBOM reports whether file's original source began with a Unicode
+// byte order mark. When fileSystem implements [BOMSource], it queries that
+// layer directly without touching disk or scanning file.Text(). Otherwise, it
+// avoids reopening unchanged, unmarked ASCII disk files whose VFS and disk
+// identity and metadata agree with the decoded text length before falling back
+// to [SourceHasBOM].
+func SourceFileHasBOM(fileSystem vfs.FS, file *ast.SourceFile) bool {
+	if fileSystem == nil || file == nil {
+		return false
+	}
+	name := file.FileName()
+	path := name.AsString()
+	if source, ok := fileSystem.(BOMSource); ok {
+		has, err := source.ReadSourceBOM(path)
+		return err == nil && has
+	}
+	if canSkipDiskBOMRead(fileSystem, name.AsPath(), path, file.Text()) {
+		return false
+	}
+	return SourceHasBOM(fileSystem, path)
+}
+
+func canSkipDiskBOMRead(fileSystem vfs.FS, rootedPath tspath.RootedPath, path string, text string) bool {
+	if rootedPath == "" {
+		return false
+	}
+	vfsInfo := fileSystem.Stat(rootedPath)
+	if vfsInfo == nil || vfsInfo.Sys() == nil || vfsInfo.Size() != int64(len(text)) {
+		return false
+	}
+	if !sourceIsASCII(text) {
+		return false
+	}
+	diskInfo, err := os.Stat(path)
+	return err == nil &&
+		os.SameFile(vfsInfo, diskInfo) &&
+		vfsInfo.Size() == diskInfo.Size() &&
+		vfsInfo.ModTime().Equal(diskInfo.ModTime())
+}
+
+func sourceIsASCII(text string) bool {
+	for i := range len(text) {
+		if text[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
 }
 
 // ReadSourceBOM asks the VFS layer that supplied the text, or probes the

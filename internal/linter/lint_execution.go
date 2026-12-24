@@ -127,6 +127,7 @@ func (e *lintExecution) close() {
 	e.programs = nil
 	clear(e.typeCheckPrograms)
 	e.typeCheckPrograms = nil
+	e.options.diagnosticCollector = nil
 	if e.autofixRecorder != nil {
 		clear(e.autofixRecorder.programSlots)
 		e.autofixRecorder.programSlots = nil
@@ -197,10 +198,21 @@ func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]
 			defer func() { *task = programLintPlan{} }()
 			if slot != nil && slot.reuseProject {
 				reservation.ready(0)
-				for fileIdx := range task.files {
-					currFile := task.files[fileIdx].file
-					for _, cached := range slot.record.files[fileIdx].diagnostics {
-						consumer.Report(cached.materialize(currFile))
+				if e.options.diagnosticCollector != nil {
+					buf := shardDiagnosticBuffer{collector: e.options.diagnosticCollector}
+					for fileIdx := range task.files {
+						currFile := task.files[fileIdx].file
+						for _, cached := range slot.record.files[fileIdx].diagnostics {
+							buf.add(cached.materialize(currFile))
+						}
+					}
+					buf.flush()
+				} else {
+					for fileIdx := range task.files {
+						currFile := task.files[fileIdx].file
+						for _, cached := range slot.record.files[fileIdx].diagnostics {
+							consumer.Report(cached.materialize(currFile))
+						}
 					}
 				}
 				programResults[index] = programLintResult{

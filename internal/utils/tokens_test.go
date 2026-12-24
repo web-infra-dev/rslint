@@ -2,14 +2,15 @@ package utils
 
 import (
 	"fmt"
-	"reflect"
+	"runtime/debug"
 	"strings"
+	"sync"
 	"testing"
-	"unsafe"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 )
 
 func TestSourceTokenRange(t *testing.T) {
@@ -161,7 +162,7 @@ func TestNeedsLeadingSpaceBefore(t *testing.T) {
 	if NeedsLeadingSpaceBefore(nil, 1, "foo") {
 		t.Error("NeedsLeadingSpaceBefore(nil, ...) = true, want false")
 	}
-	// Out-of-bounds pos must return false without panicking or indexing tokens.
+	// Out-of-bounds pos must return false without panicking.
 	oobSF := parser.ParseSourceFile(ast.SourceFileParseOptions{
 		FileName: "/oob.ts",
 		PathKey:  "/oob.ts",
@@ -169,12 +170,9 @@ func TestNeedsLeadingSpaceBefore(t *testing.T) {
 	if NeedsLeadingSpaceBefore(oobSF, 100, "bar") {
 		t.Error("NeedsLeadingSpaceBefore(oob pos) = true, want false")
 	}
-	if _, ready := peekSourceTokenIndex(oobSF); ready {
-		t.Error("NeedsLeadingSpaceBefore(oob pos) unexpectedly built source token index")
-	}
 }
 
-func TestNeedsLeadingSpaceBeforeSkipsTokenIndexAfterWhitespace(t *testing.T) {
+func TestNeedsLeadingSpaceBeforeZeroAllocsAfterWhitespace(t *testing.T) {
 	for _, tt := range []struct {
 		name   string
 		code   string
@@ -195,11 +193,13 @@ func TestNeedsLeadingSpaceBeforeSkipsTokenIndexAfterWhitespace(t *testing.T) {
 			if pos < 0 {
 				t.Fatalf("target %q not found in %q", tt.target, tt.code)
 			}
-			if NeedsLeadingSpaceBefore(sf, pos, "Number(foo)") {
-				t.Fatalf("NeedsLeadingSpaceBefore(%q) = true, want false", tt.code)
-			}
-			if _, ready := peekSourceTokenIndex(sf); ready {
-				t.Fatalf("NeedsLeadingSpaceBefore(%q) unexpectedly built whole-file token index", tt.code)
+			allocs := testing.AllocsPerRun(50, func() {
+				if NeedsLeadingSpaceBefore(sf, pos, "Number(foo)") {
+					panic("unexpected leading space")
+				}
+			})
+			if allocs != 0 {
+				t.Fatalf("NeedsLeadingSpaceBefore(%q) allocated %.2f objects/op, want 0", tt.code, allocs)
 			}
 		})
 	}
@@ -219,20 +219,6 @@ func TestSafeReplacementTextPreservesExistingBoundaryWhitespace(t *testing.T) {
 	}
 	if got := SafeReplacementText(sf, expr, " Number(foo)"); got != " Number(foo)" {
 		t.Fatalf("SafeReplacementText() with leading space = %q, want %q", got, " Number(foo)")
-	}
-}
-
-func TestTokenSpanLayoutIsCompactAndPointerFree(t *testing.T) {
-	if got := unsafe.Sizeof(tokenSpan{}); got != 12 {
-		t.Fatalf("unsafe.Sizeof(tokenSpan{}) = %d, want 12", got)
-	}
-	typ := reflect.TypeFor[tokenSpan]()
-	for i := range typ.NumField() {
-		switch typ.Field(i).Type.Kind() {
-		case reflect.Int16, reflect.Int32:
-		default:
-			t.Fatalf("field %s has kind %v, want pointer-free integer scalar", typ.Field(i).Name, typ.Field(i).Type.Kind())
-		}
 	}
 }
 
@@ -256,13 +242,15 @@ func previousTokenBeforeOracle(sourceFile *ast.SourceFile, node *ast.Node, pos i
 
 func TestPreviousTokenBeforeMatchesTokensOfNodeExhaustive(t *testing.T) {
 	files := []struct {
-		name string
-		kind core.ScriptKind
-		code string
+		name     string
+		fileName string
+		kind     core.ScriptKind
+		code     string
 	}{
 		{
-			name: "ts-regex-template-trivia-generics",
-			kind: core.ScriptKindTS,
+			name:     "ts-regex-template-trivia-generics",
+			fileName: "/test.ts",
+			kind:     core.ScriptKindTS,
 			code: "/* lead */ const rx = /a+b/giu;\n" +
 				"const tpl = `head ${left /* mid */ + right} mid ${`inner ${seed /* end */ }`} tail`;\n" +
 				"const holes = [ , /* empty */ , rx ];\n" +
@@ -270,26 +258,83 @@ func TestPreviousTokenBeforeMatchesTokensOfNodeExhaustive(t *testing.T) {
 				"if (cond) { return call(tpl, holes); } else ; // trailing\n",
 		},
 		{
-			name: "tsx-jsx-and-unicode",
-			kind: core.ScriptKindTSX,
-			code: "const view = <div title=\"hi\">/* comment-like */<span>{αβγ + 1}</span><>frag</></div>;\n",
+			name:     "tsx-jsx-and-unicode",
+			fileName: "/test.tsx",
+			kind:     core.ScriptKindTSX,
+			code:     "const view = <div title=\"hi\">/* comment-like */<span>{αβγ + 1}</span>   <>frag</></div>;\n",
 		},
 		{
-			name: "trivia-only",
-			kind: core.ScriptKindTS,
-			code: "   /* only trivia */   \n",
+			name:     "decorators-and-containers",
+			fileName: "/decorators.ts",
+			kind:     core.ScriptKindTS,
+			code:     "@dec(1)\nclass C {\n  @methodDec()\n  m(@paramDec x: number) {\n    switch (x) {\n      case 1: return { a: 1, b: [2, , 3] };\n      default: break;\n    }\n  }\n}\nnamespace N { export const v = 1; }\n",
+		},
+		{
+			name:     "js-jsdoc-reparsed",
+			fileName: "/jsdoc.js",
+			kind:     core.ScriptKindJS,
+			code: "/** @typedef {{ a: number }} T */\n" +
+				"/** @overload\n * @param {string} x\n * @returns {string}\n */\n" +
+				"/** @param {T} x */\n" +
+				"function f(x) { /** @type {number[]} */ const arr = [1, 2]; return arr; }\n" +
+				"/** @satisfies {Record<string, number>} */ const obj = { a: 1 };\n",
+		},
+		{
+			name:     "syntax-recovery-missing-tokens",
+			fileName: "/recovery.ts",
+			kind:     core.ScriptKindTS,
+			code:     "function broken( { const x = ; if (a) else return /re/g; const arr = [ , , ]; }\n",
+		},
+		{
+			name:     "trivia-only",
+			fileName: "/trivia.ts",
+			kind:     core.ScriptKindTS,
+			code:     "   /* only trivia */   \n",
+		},
+		{
+			name:     "empty",
+			fileName: "/empty.ts",
+			kind:     core.ScriptKindTS,
+			code:     "",
+		},
+		{
+			name:     "shebang-and-arrows",
+			fileName: "/arrows.js",
+			kind:     core.ScriptKindJS,
+			code:     "#!/usr/bin/env node\nfoo(x => x + 1); bar((y) => y); async z => await z;\n",
+		},
+		{
+			name:     "triple-nested-generics-and-empty-containers",
+			fileName: "/generics-empty.ts",
+			kind:     core.ScriptKindTS,
+			code:     "type F<T = A<B<number>>>=1;\nconst e1 = {};\nconst e2 = [];\nswitch (x) {}\nnamespace Empty {}\n",
+		},
+		{
+			name:     "merge-conflict-markers",
+			fileName: "/conflict.ts",
+			kind:     core.ScriptKindTS,
+			code: "const a = 1;\n" +
+				"<<<<<<< HEAD\n" +
+				"const b = 2;\n" +
+				"=======\n" +
+				"const b = 3;\n" +
+				">>>>>>> branch\n" +
+				"const c = 4;\n",
 		},
 	}
 
 	for _, file := range files {
 		t.Run(file.name, func(t *testing.T) {
 			sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
-				FileName: "/test.tsx",
-				PathKey:  "/test.tsx",
+				FileName: tspath.RootedFilePathFromAbsolute(file.fileName),
+				PathKey:  tspath.PathKey(file.fileName),
 			}, file.code, file.kind)
 
 			if tok, ok := PreviousTokenBefore(sourceFile, nil, 0); ok || tok != (SourceToken{}) {
 				t.Fatalf("PreviousTokenBefore(nil) = %#v, %v, want zero, false", tok, ok)
+			}
+			if tok, ok := TokenBeforePosition(nil, 0); ok || tok != (SourceToken{}) {
+				t.Fatalf("TokenBeforePosition(nil) = %#v, %v, want zero, false", tok, ok)
 			}
 
 			var nodes []*ast.Node
@@ -304,59 +349,254 @@ func TestPreviousTokenBeforeMatchesTokensOfNodeExhaustive(t *testing.T) {
 			}
 			collect(sourceFile.AsNode())
 
-			checkAllNodes := func(mode string) {
-				for _, node := range nodes {
-					oracleTokens := TokensOfNode(sourceFile, node)
-					oracleAt := func(pos int) (SourceToken, bool) {
-						var prev SourceToken
-						found := false
-						for _, token := range oracleTokens {
-							if token.Start >= pos {
-								break
-							}
-							if token.End <= pos {
-								prev = token
-								found = true
-							}
-						}
-						return prev, found
-					}
-					for pos := -1; pos <= len(file.code)+1; pos++ {
-						got, gotOK := PreviousTokenBefore(sourceFile, node, pos)
-						want, wantOK := oracleAt(pos)
-						if gotOK != wantOK || got != want {
-							t.Fatalf("%s PreviousTokenBefore(kind=%v [%d,%d), pos=%d) = (%#v, %v), want (%#v, %v)",
-								mode, node.Kind, node.Pos(), node.End(), pos, got, gotOK, want, wantOK)
-						}
-					}
-				}
-			}
-
-			// Verify non-root nodes on a cold file token index first (local node walk).
-			nodes = nodes[1:]
-			checkAllNodes("cold")
-			if _, ready := peekSourceTokenIndex(sourceFile); ready {
-				t.Fatal("non-root PreviousTokenBefore lookups unexpectedly built the whole-file token index")
-			}
-
-			// Warm the whole-file token index via TokenBeforePosition and verify the
-			// binary-search path agrees on every node (including root) and position.
-			nodes = append([]*ast.Node{sourceFile.AsNode()}, nodes...)
-			rootOracle := previousTokenBeforeOracle
 			for pos := -1; pos <= len(file.code)+1; pos++ {
 				got, gotOK := TokenBeforePosition(sourceFile, pos)
-				want, wantOK := rootOracle(sourceFile, sourceFile.AsNode(), pos)
+				want, wantOK := previousTokenBeforeOracle(sourceFile, sourceFile.AsNode(), pos)
 				if gotOK != wantOK || got != want {
 					t.Fatalf("TokenBeforePosition(pos=%d) = (%#v, %v), want (%#v, %v)",
 						pos, got, gotOK, want, wantOK)
 				}
 			}
-			checkAllNodes("warm")
+
+			for _, node := range nodes {
+				oracleTokens := TokensOfNode(sourceFile, node)
+				oracleAt := func(pos int) (SourceToken, bool) {
+					var prev SourceToken
+					found := false
+					for _, token := range oracleTokens {
+						if token.Start >= pos {
+							break
+						}
+						if token.End <= pos {
+							prev = token
+							found = true
+						}
+					}
+					return prev, found
+				}
+				for pos := -1; pos <= len(file.code)+1; pos++ {
+					got, gotOK := PreviousTokenBefore(sourceFile, node, pos)
+					want, wantOK := oracleAt(pos)
+					if gotOK != wantOK || got != want {
+						t.Fatalf("PreviousTokenBefore(kind=%v [%d,%d), pos=%d) = (%#v, %v), want (%#v, %v)",
+							node.Kind, node.Pos(), node.End(), pos, got, gotOK, want, wantOK)
+					}
+				}
+			}
 		})
 	}
 }
 
-func TestTokenLookupsZeroAllocsWhenIndexed(t *testing.T) {
+func TestTokenBeforePositionLargeMultiStatementFile(t *testing.T) {
+	var b strings.Builder
+	b.WriteString("/** @typedef {number} Num */\n")
+	for i := range 200 {
+		fmt.Fprintf(&b, "const v%d = f(%d, /re%d/g, `t${%d}`);\n", i, i, i, i)
+	}
+	b.WriteString("function wide() {\n")
+	for i := range 100 {
+		fmt.Fprintf(&b, "  g(%d);\n", i)
+	}
+	b.WriteString("  const arr = [")
+	for i := range 60 {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		if i%5 == 0 {
+			continue
+		}
+		fmt.Fprintf(&b, "%d", i)
+	}
+	b.WriteString("];\n  const obj = {")
+	for i := range 60 {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		fmt.Fprintf(&b, "k%d: %d", i, i)
+	}
+	b.WriteString("};\n  return [arr, obj];\n}\n")
+	code := b.String()
+	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/large.js",
+		PathKey:  "/large.js",
+	}, code, core.ScriptKindJS)
+
+	oracleTokens := TokensOfNode(sf, sf.AsNode())
+	oracleAt := func(pos int) (SourceToken, bool) {
+		var prev SourceToken
+		found := false
+		for _, tok := range oracleTokens {
+			if tok.Start >= pos {
+				break
+			}
+			if tok.End <= pos {
+				prev = tok
+				found = true
+			}
+		}
+		return prev, found
+	}
+
+	// Probe around every token boundary (before start, inside, at end, after end)
+	// plus file endpoints.
+	probe := func(pos int) {
+		got, gotOK := TokenBeforePosition(sf, pos)
+		want, wantOK := oracleAt(pos)
+		if gotOK != wantOK || got != want {
+			t.Fatalf("TokenBeforePosition(pos=%d) = (%#v, %v), want (%#v, %v)", pos, got, gotOK, want, wantOK)
+		}
+	}
+	probe(-1)
+	probe(0)
+	for _, tok := range oracleTokens {
+		probe(tok.Start - 1)
+		probe(tok.Start)
+		if tok.Start+1 < tok.End {
+			probe(tok.Start + 1)
+		}
+		probe(tok.End)
+	}
+	probe(len(code))
+	probe(len(code) + 1)
+}
+
+func TestTokenSearchStateOverflowClearsAllPointersAndCapsPool(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		argCount       int
+		expectResetNil bool
+	}{
+		{name: "exceeds-default-64", argCount: 80, expectResetNil: false},
+		{name: "exceeds-max-pooled-1024", argCount: 1100, expectResetNil: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var b strings.Builder
+			b.WriteString("call(")
+			for i := range tc.argCount {
+				if i > 0 {
+					b.WriteString(", ")
+				}
+				fmt.Fprintf(&b, "a%d", i)
+			}
+			b.WriteString(");\n")
+			code := b.String()
+			sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+				FileName: "/overflow.ts",
+				PathKey:  "/overflow.ts",
+			}, code, core.ScriptKindTS)
+			callExpr := sf.Statements.Nodes[0].AsExpressionStatement().Expression
+
+			oracleTokens := TokensOfNode(sf, callExpr)
+			if len(oracleTokens) == 0 {
+				t.Fatal("expected tokens in CallExpression")
+			}
+
+			// Verify parity with TokensOfNode across start, middle, and end of the wide CallExpression.
+			probePositions := []int{
+				callExpr.Pos(),
+				oracleTokens[0].End,
+				oracleTokens[len(oracleTokens)/2].Start,
+				oracleTokens[len(oracleTokens)/2].End,
+				oracleTokens[len(oracleTokens)-1].Start,
+				oracleTokens[len(oracleTokens)-1].End,
+				callExpr.End() + 1,
+			}
+			oracleAt := func(pos int) (SourceToken, bool) {
+				var prev SourceToken
+				found := false
+				for _, tok := range oracleTokens {
+					if tok.Start >= pos {
+						break
+					}
+					if tok.End <= pos {
+						prev = tok
+						found = true
+					}
+				}
+				return prev, found
+			}
+			for _, pos := range probePositions {
+				got, gotOK := PreviousTokenBefore(sf, callExpr, pos)
+				want, wantOK := oracleAt(pos)
+				if gotOK != wantOK || got != want {
+					t.Fatalf("PreviousTokenBefore(pos=%d) = (%#v, %v), want (%#v, %v)", pos, got, gotOK, want, wantOK)
+				}
+			}
+
+			// Directly exercise tokenSearchState through an overflow + release cycle
+			// and verify zero retained AST pointers and bounded pooled capacity.
+			st := acquireTokenSearchState()
+			got, ok := st.previousTokenBeforeNode(sf, callExpr, callExpr.End())
+			want := oracleTokens[len(oracleTokens)-1]
+			if !ok || got != want {
+				t.Fatalf("previousTokenBeforeNode(end) = (%#v, %v), want (%#v, true)", got, ok, want)
+			}
+			backingBeforeRelease := st.children[:cap(st.children)]
+			releaseTokenSearchState(st)
+
+			for idx, ptr := range backingBeforeRelease {
+				if ptr != nil {
+					t.Fatalf("slot %d retained non-nil *ast.Node pointer after release", idx)
+				}
+			}
+			if tc.expectResetNil {
+				if st.children != nil {
+					t.Fatalf("expected oversized children slice (cap=%d) to be reset to nil", cap(st.children))
+				}
+			} else if cap(st.children) > maxPooledTokenSearchChildren {
+				t.Fatalf("pooled children cap = %d, want <= %d", cap(st.children), maxPooledTokenSearchChildren)
+			}
+			if len(st.children) != 0 || st.maxChildren != 0 {
+				t.Fatalf("state not reset after release: len=%d maxChildren=%d", len(st.children), st.maxChildren)
+			}
+		})
+	}
+}
+
+func TestTokenLookupsConcurrent(t *testing.T) {
+	code := strings.Repeat("if (cond) { return compute(a + b, /re/g, `${x}`); }\n", 40)
+	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/concurrent.ts",
+		PathKey:  "/concurrent.ts",
+	}, code, core.ScriptKindTS)
+	oracleTokens := TokensOfNode(sf, sf.AsNode())
+
+	var wg sync.WaitGroup
+	for worker := range 8 {
+		wg.Add(1)
+		go func(offset int) {
+			defer wg.Done()
+			for i := offset; i < len(oracleTokens); i += 8 {
+				pos := oracleTokens[i].End
+				got, ok := TokenBeforePosition(sf, pos)
+				if !ok || got != oracleTokens[i] {
+					t.Errorf("TokenBeforePosition(%d) = (%#v, %v), want (%#v, true)", pos, got, ok, oracleTokens[i])
+					return
+				}
+			}
+		}(worker)
+	}
+	wg.Wait()
+}
+
+// isRaceBuild reports whether this test binary was built with -race. Under
+// -race, Go's sync.Pool deliberately discards ~25% of Put calls, which causes
+// occasional pool-miss allocations even when the steady-state lookup itself
+// performs zero allocations.
+func isRaceBuild() bool {
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		return false
+	}
+	for _, setting := range info.Settings {
+		if setting.Key == "-race" && setting.Value == "true" {
+			return true
+		}
+	}
+	return false
+}
+
+func TestTokenLookupsZeroAllocs(t *testing.T) {
 	code := strings.Repeat("if (cond) { return compute(a + b, /re/g, `${x}`); }\n", 20)
 	sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
 		FileName: "/allocs.ts",
@@ -364,7 +604,7 @@ func TestTokenLookupsZeroAllocsWhenIndexed(t *testing.T) {
 	}, code, core.ScriptKindTS)
 	stmt := sourceFile.Statements.Nodes[len(sourceFile.Statements.Nodes)/2]
 
-	// Warm the per-file token index once.
+	// Warm the shared scanner/search pool once.
 	_, _ = TokenBeforePosition(sourceFile, stmt.End())
 
 	allocs := testing.AllocsPerRun(100, func() {
@@ -377,12 +617,15 @@ func TestTokenLookupsZeroAllocsWhenIndexed(t *testing.T) {
 			panic("expected preceding token")
 		}
 	})
-	if allocs != 0 {
+	if !isRaceBuild() && allocs != 0 {
 		t.Fatalf("warm token lookups allocated %.2f objects/op, want 0", allocs)
+	}
+	if allocs > 8 {
+		t.Fatalf("warm token lookups under -race allocated %.2f objects/op, want <= 8", allocs)
 	}
 }
 
-func TestPreviousTokenBeforeColdSingleLookupDoesNotIndexWholeFile(t *testing.T) {
+func TestPreviousTokenBeforeFreshLargeFileZeroAllocs(t *testing.T) {
 	var src strings.Builder
 	src.WriteString("function f(ok) { if (ok) return 1; else return 2; }\n")
 	for i := range 1000 {
@@ -396,15 +639,6 @@ func TestPreviousTokenBeforeColdSingleLookupDoesNotIndexWholeFile(t *testing.T) 
 			PathKey:  "/cold.js",
 		}, code, core.ScriptKindJS)
 		return sf, sf.Statements.Nodes[0].Body().AsBlock().Statements.Nodes[0]
-	}
-
-	sourceFile, ifStmt := parseFresh()
-	tok, ok := PreviousTokenBefore(sourceFile, ifStmt, elseStart)
-	if !ok || tok.Text != ";" {
-		t.Fatalf("PreviousTokenBefore() = %#v, %v; want ';', true", tok, ok)
-	}
-	if _, ready := peekSourceTokenIndex(sourceFile); ready {
-		t.Fatal("single local PreviousTokenBefore lookup should not build the whole-file token index")
 	}
 
 	const runs = 10
@@ -425,14 +659,21 @@ func TestPreviousTokenBeforeColdSingleLookupDoesNotIndexWholeFile(t *testing.T) 
 		if !gotOK || got.Text != ";" {
 			panic("unexpected PreviousTokenBefore result")
 		}
+		got2, gotOK2 := TokenBeforePosition(target.sf, len(code))
+		if !gotOK2 || got2.Text != ";" {
+			panic("unexpected TokenBeforePosition result")
+		}
 	})
-	if allocs > 64 {
-		t.Fatalf("cold single lookup on fresh 1,000-call file allocated %.1f objects/op, want <= 64", allocs)
+	if !isRaceBuild() && allocs != 0 {
+		t.Fatalf("fresh 1,000-call file lookup allocated %.1f objects/op, want 0", allocs)
+	}
+	if allocs > 16 {
+		t.Fatalf("fresh 1,000-call file lookup under -race allocated %.1f objects/op, want <= 16", allocs)
 	}
 }
 
 func BenchmarkPreviousTokenBefore(b *testing.B) {
-	b.Run("warm-index", func(b *testing.B) {
+	b.Run("block-mid-lookup", func(b *testing.B) {
 		code := "function large() {\n" +
 			strings.Repeat("  if (alpha && beta) { return gamma(delta + epsilon, [1, 2, 3], { k: `v${n}` }); }\n", 200) +
 			"}\n"
@@ -444,13 +685,32 @@ func BenchmarkPreviousTokenBefore(b *testing.B) {
 		midStmt := fnBody.AsBlock().Statements.Nodes[100]
 		queryPos := midStmt.End()
 
-		// Warm the file-wide token index via TokenBeforePosition.
-		_, _ = TokenBeforePosition(sourceFile, queryPos)
-
 		b.ReportAllocs()
 		b.ResetTimer()
 		for range b.N {
 			if _, ok := PreviousTokenBefore(sourceFile, fnBody, queryPos); !ok {
+				b.Fatal("expected token")
+			}
+		}
+	})
+
+	b.Run("token-before-position-1000-stmts", func(b *testing.B) {
+		var src strings.Builder
+		for i := range 1000 {
+			fmt.Fprintf(&src, "const item_%d = compute(a + b, /re%d/g, `v${%d}`);\n", i, i, i)
+		}
+		code := src.String()
+		sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/bench-root.ts",
+			PathKey:  "/bench-root.ts",
+		}, code, core.ScriptKindTS)
+		midStmt := sourceFile.Statements.Nodes[500]
+		queryPos := midStmt.Pos()
+
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			if _, ok := TokenBeforePosition(sourceFile, queryPos); !ok {
 				b.Fatal("expected token")
 			}
 		}

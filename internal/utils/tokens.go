@@ -1,9 +1,7 @@
 package utils
 
 import (
-	"sort"
 	"sync"
-	"sync/atomic"
 	"unicode/utf8"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -20,62 +18,322 @@ type SourceToken struct {
 	Text       string
 }
 
-type tokenSpan struct {
-	start int32
-	end   int32
-	kind  ast.Kind
+const (
+	defaultTokenSearchChildrenCap = 64
+	maxPooledTokenSearchChildren  = 1024
+)
+
+type tokenSearchState struct {
+	scanner     *scanner.Scanner
+	children    []*ast.Node
+	maxChildren int
+	searchPos   int
+	nextPos     int
+	collectFunc func(*ast.Node) bool
 }
 
-func (s tokenSpan) sourceToken(sourceText string) SourceToken {
-	return SourceToken{
-		Kind:  s.kind,
-		Start: int(s.start),
-		End:   int(s.end),
-		Text:  sourceText[s.start:s.end],
+var tokenSearchStatePool sync.Pool
+
+func acquireTokenSearchState() *tokenSearchState {
+	if st, ok := tokenSearchStatePool.Get().(*tokenSearchState); ok {
+		if st.children == nil {
+			st.children = make([]*ast.Node, 0, defaultTokenSearchChildrenCap)
+		}
+		return st
 	}
+	st := &tokenSearchState{
+		children: make([]*ast.Node, 0, defaultTokenSearchChildrenCap),
+	}
+	st.collectFunc = st.collectChild
+	return st
 }
 
-type tokenSpanCache struct {
-	once  sync.Once
-	ready atomic.Bool
-	spans []tokenSpan
+func releaseTokenSearchState(st *tokenSearchState) {
+	if st.maxChildren > 0 {
+		clear(st.children[:st.maxChildren])
+		st.maxChildren = 0
+	}
+	if cap(st.children) > maxPooledTokenSearchChildren {
+		st.children = nil
+	} else {
+		st.children = st.children[:0]
+	}
+	if st.scanner != nil {
+		st.scanner.Reset()
+	}
+	st.searchPos = 0
+	st.nextPos = 0
+	tokenSearchStatePool.Put(st)
 }
 
-var sourceTokenIndexKey = ast.NewSourceFileDataKey[*tokenSpanCache]()
-
-func tokenSpanCacheForFile(sourceFile *ast.SourceFile) *tokenSpanCache {
-	return sourceFile.GetOrComputeData(sourceTokenIndexKey, func(*ast.SourceFile) *tokenSpanCache {
-		return &tokenSpanCache{}
-	})
+func (st *tokenSearchState) collectChild(child *ast.Node) bool {
+	if child.Flags&ast.NodeFlagsReparsed != 0 {
+		return false
+	}
+	if child.Pos() >= st.searchPos {
+		st.nextPos = child.Pos()
+		return true
+	}
+	st.children = append(st.children, child)
+	return false
 }
 
-func sourceTokenIndex(sourceFile *ast.SourceFile) []tokenSpan {
-	cache := tokenSpanCacheForFile(sourceFile)
-	cache.once.Do(func() {
-		spans := []tokenSpan{}
-		ForEachToken(sourceFile.AsNode(), func(token *ast.Node) {
-			trimmed := TrimNodeTextRange(sourceFile, token)
-			if trimmed.Pos() >= trimmed.End() {
-				return
+func (st *tokenSearchState) resetScanner(sourceFile *ast.SourceFile, pos int) *scanner.Scanner {
+	if st.scanner == nil {
+		st.scanner = scanner.NewScanner()
+	} else {
+		st.scanner.Reset()
+	}
+	s := st.scanner
+	s.SetText(sourceFile.Text())
+	s.SetLanguageVariant(sourceFile.LanguageVariant)
+	s.ResetPos(pos)
+	s.Scan()
+	return s
+}
+
+func (st *tokenSearchState) lastTokenInGap(
+	sourceFile *ast.SourceFile,
+	gapStart int,
+	gapEnd int,
+	searchPos int,
+) (SourceToken, bool) {
+	if gapStart < 0 {
+		gapStart = 0
+	}
+	sourceText := sourceFile.Text()
+	if gapEnd > len(sourceText) {
+		gapEnd = len(sourceText)
+	}
+	if gapStart >= gapEnd || gapStart >= searchPos {
+		return SourceToken{}, false
+	}
+	s := st.resetScanner(sourceFile, gapStart)
+	var bestKind ast.Kind
+	var bestStart, bestEnd int
+	found := false
+	for pos := gapStart; pos < gapEnd; {
+		kind := s.Token()
+		tokenStart := s.TokenStart()
+		tokenEnd := s.TokenEnd()
+		if tokenStart >= searchPos {
+			break
+		}
+		if tokenStart < tokenEnd {
+			if tokenEnd > searchPos {
+				break
 			}
-			spans = append(spans, tokenSpan{
-				start: int32(trimmed.Pos()),
-				end:   int32(trimmed.End()),
-				kind:  token.Kind,
-			})
-		}, sourceFile)
-		cache.spans = spans
-		cache.ready.Store(true)
-	})
-	return cache.spans
+			bestKind = kind
+			bestStart = tokenStart
+			bestEnd = tokenEnd
+			found = true
+		}
+		if tokenEnd <= pos {
+			break
+		}
+		pos = tokenEnd
+		s.Scan()
+	}
+	if !found {
+		return SourceToken{}, false
+	}
+	return SourceToken{
+		Kind:  bestKind,
+		Start: bestStart,
+		End:   bestEnd,
+		Text:  sourceText[bestStart:bestEnd],
+	}, true
 }
 
-func peekSourceTokenIndex(sourceFile *ast.SourceFile) ([]tokenSpan, bool) {
-	cache := tokenSpanCacheForFile(sourceFile)
-	if !cache.ready.Load() {
-		return nil, false
+func (st *tokenSearchState) previousTokenInChildSlice(
+	sourceFile *ast.SourceFile,
+	children []*ast.Node,
+	containerStart int,
+	containerEnd int,
+	searchPos int,
+) (SourceToken, bool) {
+	// Binary search for the split index where every non-reparsed node before
+	// idx has Pos() < searchPos and every non-reparsed node at/after idx has
+	// Pos() >= searchPos.
+	lo, hi := 0, len(children)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		r := mid
+		for r < hi && children[r].Flags&ast.NodeFlagsReparsed != 0 {
+			r++
+		}
+		if r == hi || children[r].Pos() >= searchPos {
+			hi = mid
+		} else {
+			lo = r + 1
+		}
 	}
-	return cache.spans, true
+	idx := lo
+
+	nextPos := containerEnd
+	for j := idx; j < len(children); j++ {
+		if children[j].Flags&ast.NodeFlagsReparsed == 0 {
+			nextPos = children[j].Pos()
+			break
+		}
+	}
+
+	i := idx - 1
+	for i >= 0 && children[i].Flags&ast.NodeFlagsReparsed != 0 {
+		i--
+	}
+
+	gapStart := containerStart
+	if i >= 0 {
+		gapStart = children[i].End()
+	}
+	if gapStart < nextPos && gapStart < searchPos {
+		if tok, ok := st.lastTokenInGap(sourceFile, gapStart, nextPos, searchPos); ok {
+			return tok, true
+		}
+	}
+
+	for i >= 0 {
+		child := children[i]
+		if child.Pos() < child.End() {
+			if tok, ok := st.previousTokenBeforeNode(sourceFile, child, searchPos); ok {
+				return tok, true
+			}
+		}
+		prev := i - 1
+		for prev >= 0 && children[prev].Flags&ast.NodeFlagsReparsed != 0 {
+			prev--
+		}
+		prevEnd := containerStart
+		if prev >= 0 {
+			prevEnd = children[prev].End()
+		}
+		if prevEnd < child.Pos() && prevEnd < searchPos {
+			if tok, ok := st.lastTokenInGap(sourceFile, prevEnd, child.Pos(), searchPos); ok {
+				return tok, true
+			}
+		}
+		i = prev
+	}
+
+	return SourceToken{}, false
+}
+
+func (st *tokenSearchState) previousTokenBeforeNode(
+	sourceFile *ast.SourceFile,
+	node *ast.Node,
+	searchPos int,
+) (SourceToken, bool) {
+	if ast.IsTokenKind(node.Kind) {
+		trimmed := TrimNodeTextRange(sourceFile, node)
+		if trimmed.Pos() < trimmed.End() && trimmed.End() <= searchPos {
+			return SourceToken{
+				Kind:  node.Kind,
+				Start: trimmed.Pos(),
+				End:   trimmed.End(),
+				Text:  sourceFile.Text()[trimmed.Pos():trimmed.End()],
+			}, true
+		}
+		return SourceToken{}, false
+	}
+
+	switch node.Kind {
+	case ast.KindSourceFile:
+		sf := node.AsSourceFile()
+		containerEnd := node.End()
+		if eof := sf.EndOfFileToken; eof != nil && eof.Flags&ast.NodeFlagsReparsed == 0 {
+			if eof.End() < containerEnd && eof.End() < searchPos {
+				if tok, ok := st.lastTokenInGap(sourceFile, eof.End(), containerEnd, searchPos); ok {
+					return tok, true
+				}
+			}
+			if eof.Pos() < searchPos && eof.Pos() < eof.End() {
+				if tok, ok := st.previousTokenBeforeNode(sourceFile, eof, searchPos); ok {
+					return tok, true
+				}
+			}
+			containerEnd = eof.Pos()
+		}
+		var stmts []*ast.Node
+		if sf.Statements != nil {
+			stmts = sf.Statements.Nodes
+		}
+		return st.previousTokenInChildSlice(sourceFile, stmts, node.Pos(), containerEnd, searchPos)
+	case ast.KindBlock:
+		var stmts []*ast.Node
+		if list := node.AsBlock().Statements; list != nil {
+			stmts = list.Nodes
+		}
+		return st.previousTokenInChildSlice(sourceFile, stmts, node.Pos(), node.End(), searchPos)
+	case ast.KindModuleBlock:
+		var stmts []*ast.Node
+		if list := node.AsModuleBlock().Statements; list != nil {
+			stmts = list.Nodes
+		}
+		return st.previousTokenInChildSlice(sourceFile, stmts, node.Pos(), node.End(), searchPos)
+	case ast.KindCaseBlock:
+		var clauses []*ast.Node
+		if list := node.AsCaseBlock().Clauses; list != nil {
+			clauses = list.Nodes
+		}
+		return st.previousTokenInChildSlice(sourceFile, clauses, node.Pos(), node.End(), searchPos)
+	case ast.KindArrayLiteralExpression:
+		var elements []*ast.Node
+		if list := node.AsArrayLiteralExpression().Elements; list != nil {
+			elements = list.Nodes
+		}
+		return st.previousTokenInChildSlice(sourceFile, elements, node.Pos(), node.End(), searchPos)
+	case ast.KindObjectLiteralExpression:
+		var properties []*ast.Node
+		if list := node.AsObjectLiteralExpression().Properties; list != nil {
+			properties = list.Nodes
+		}
+		return st.previousTokenInChildSlice(sourceFile, properties, node.Pos(), node.End(), searchPos)
+	}
+
+	base := len(st.children)
+	st.searchPos = searchPos
+	st.nextPos = node.End()
+	node.ForEachChild(st.collectFunc)
+	end := len(st.children)
+	if end > st.maxChildren {
+		st.maxChildren = end
+	}
+	nextPos := st.nextPos
+
+	gapStart := node.Pos()
+	if end > base {
+		gapStart = st.children[end-1].End()
+	}
+	if gapStart < nextPos && gapStart < searchPos {
+		if tok, ok := st.lastTokenInGap(sourceFile, gapStart, nextPos, searchPos); ok {
+			st.children = st.children[:base]
+			return tok, true
+		}
+	}
+
+	for i := end - 1; i >= base; i-- {
+		child := st.children[i]
+		if child.Pos() < child.End() {
+			if tok, ok := st.previousTokenBeforeNode(sourceFile, child, searchPos); ok {
+				st.children = st.children[:base]
+				return tok, true
+			}
+		}
+		prevEnd := node.Pos()
+		if i > base {
+			prevEnd = st.children[i-1].End()
+		}
+		if prevEnd < child.Pos() && prevEnd < searchPos {
+			if tok, ok := st.lastTokenInGap(sourceFile, prevEnd, child.Pos(), searchPos); ok {
+				st.children = st.children[:base]
+				return tok, true
+			}
+		}
+	}
+
+	st.children = st.children[:base]
+	return SourceToken{}, false
 }
 
 // Range returns the token's source span.
@@ -129,77 +387,46 @@ func TokenAtOrAfter(sourceFile *ast.SourceFile, pos int) (SourceToken, bool) {
 	}, true
 }
 
-func searchTokenSpanBefore(spans []tokenSpan, minStart int, searchPos int, sourceText string) (SourceToken, bool) {
-	index := sort.Search(len(spans), func(index int) bool {
-		return int(spans[index].end) > searchPos
-	})
-	if index == 0 {
-		return SourceToken{}, false
-	}
-	span := spans[index-1]
-	if int(span.start) < minStart {
-		return SourceToken{}, false
-	}
-	return span.sourceToken(sourceText), true
-}
-
 // TokenBeforePosition returns the last non-trivia parser token whose end is
 // not after pos. Reading the parsed tree preserves lexical context across
-// templates and recognizes regular-expression literals as single tokens.
+// templates and recognizes regular-expression literals as single tokens without
+// populating a per-file token cache.
 func TokenBeforePosition(sourceFile *ast.SourceFile, pos int) (SourceToken, bool) {
-	return searchTokenSpanBefore(sourceTokenIndex(sourceFile), 0, pos, sourceFile.Text())
+	if sourceFile == nil {
+		return SourceToken{}, false
+	}
+	return PreviousTokenBefore(sourceFile, sourceFile.AsNode(), pos)
 }
 
 // PreviousTokenBefore returns the last token in node whose end is not after pos.
-// It reuses the compact file token index in O(log N) when already built, and
-// otherwise scans only within node up to pos so a single local lookup does not
-// index the whole file.
+// It walks the parsed tree in reverse order using a pooled scanner for
+// inter-child gaps, achieving O(log W + depth) without calling
+// SourceFile.GetOrCreateToken or retaining per-file token caches.
 func PreviousTokenBefore(sourceFile *ast.SourceFile, node *ast.Node, pos int) (SourceToken, bool) {
-	if node == nil {
+	if sourceFile == nil || node == nil {
 		return SourceToken{}, false
 	}
 	nodeStart := node.Pos()
 	nodeEnd := node.End()
-	if nodeStart >= nodeEnd {
+	if nodeStart < 0 || nodeStart >= nodeEnd || pos <= nodeStart {
 		return SourceToken{}, false
 	}
-	searchPos := min(pos, nodeEnd)
-	if searchPos <= nodeStart {
+	if ast.IsTokenKind(node.Kind) {
+		trimmed := TrimNodeTextRange(sourceFile, node)
+		if trimmed.Pos() < trimmed.End() && trimmed.End() <= pos {
+			return SourceToken{
+				Kind:  node.Kind,
+				Start: trimmed.Pos(),
+				End:   trimmed.End(),
+				Text:  sourceFile.Text()[trimmed.Pos():trimmed.End()],
+			}, true
+		}
 		return SourceToken{}, false
 	}
-	if node == sourceFile.AsNode() {
-		return searchTokenSpanBefore(sourceTokenIndex(sourceFile), nodeStart, searchPos, sourceFile.Text())
-	}
-	if spans, ok := peekSourceTokenIndex(sourceFile); ok {
-		return searchTokenSpanBefore(spans, nodeStart, searchPos, sourceFile.Text())
-	}
-	var previous tokenSpan
-	found := false
-	forEachToken(node, func(token *ast.Node) bool {
-		if token.Pos() >= searchPos {
-			return true
-		}
-		trimmed := TrimNodeTextRange(sourceFile, token)
-		if trimmed.Pos() >= trimmed.End() {
-			return false
-		}
-		if trimmed.Pos() >= searchPos {
-			return true
-		}
-		if trimmed.End() <= searchPos {
-			previous = tokenSpan{
-				start: int32(trimmed.Pos()),
-				end:   int32(trimmed.End()),
-				kind:  token.Kind,
-			}
-			found = true
-		}
-		return false
-	}, sourceFile)
-	if !found {
-		return SourceToken{}, false
-	}
-	return previous.sourceToken(sourceFile.Text()), true
+	st := acquireTokenSearchState()
+	tok, ok := st.previousTokenBeforeNode(sourceFile, node, pos)
+	releaseTokenSearchState(st)
+	return tok, ok
 }
 
 // NeedsLeadingSpaceBefore reports whether inserting or replacing with
@@ -214,7 +441,7 @@ func NeedsLeadingSpaceBefore(sourceFile *ast.SourceFile, pos int, replacement st
 		return false
 	}
 	// Fast path: when whitespace or a line terminator immediately precedes pos,
-	// no non-trivia token can touch pos, avoiding building the file token index.
+	// no non-trivia token can touch pos, avoiding an AST/token lookup.
 	switch src[pos-1] {
 	case ' ', '\t', '\n', '\r', '\v', '\f':
 		return false
