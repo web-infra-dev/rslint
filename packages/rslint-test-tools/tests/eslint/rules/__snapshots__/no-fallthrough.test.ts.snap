@@ -850,11 +850,11 @@ exports[`no-fallthrough > invalid 32`] = `
       "messageId": "unusedFallthroughComment",
       "range": {
         "end": {
-          "column": 67,
+          "column": 54,
           "line": 1,
         },
         "start": {
-          "column": 55,
+          "column": 35,
           "line": 1,
         },
       },

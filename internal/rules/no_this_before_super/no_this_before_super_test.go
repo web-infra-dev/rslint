@@ -305,6 +305,29 @@ func TestNoThisBeforeSuperRule(t *testing.T) {
 			{Code: "class A extends B { constructor() { while (\"x\") { super(); break; } this.a = 1; } }"},
 			{Code: "class A extends B { constructor() { while (/a/) { super(); break; } this.a = 1; } }"},
 			{Code: "class A extends B { constructor() { while (1n) { super(); break; } this.a = 1; } }"},
+			// Logical && / || in branching conditions preserve super() along the guaranteed branch
+			{Code: "class A extends B {\n  constructor(cached, ready) {\n    return cached ?? (ready && super() ? this : {});\n  }\n}"},
+			{Code: "class A extends B { constructor(ready) { return ready && super() ? this : {}; } }"},
+			{Code: "class A extends B { constructor(ready) { return ready || super() ? {} : this; } }"},
+			{Code: "class A extends B { constructor(ready) { if (ready && super()) { this.a; } } }"},
+			{Code: "class A extends B { constructor(ready) { if (ready || super()) {} else { this.a; } } }"},
+			{Code: "class A extends B { constructor(ready) { while (ready && super()) { this.a; break; } } }"},
+			{Code: "class A extends B { constructor(ready) { for (; ready && super(); this.inc()) { this.a = 1; } } }"},
+			{Code: "class A extends B { constructor(ready) { do { } while (ready || super()); this.a = 1; } }"},
+			{Code: "class A extends B { constructor(a, b) { if ((a || b) && super()) { this.x; } } }"},
+			// Left-associative &&, ||, and ?? chains preserve super() along the continuing path
+			{Code: "class A extends B { constructor() { ready && super() && this.a; } }"},
+			{Code: "class A extends B { constructor() { (ready && super()) && this.a; } }"},
+			{Code: "class A extends B { constructor() { ready || super() || this.a; } }"},
+			{Code: "class A extends B { constructor() { return cached ?? (ready && super() && this.a); } }"},
+			{Code: "class A extends B { constructor() { ((a && super()) || (b && super())) && this.a; } }"},
+			{Code: "class A extends B { constructor() { ((a || super()) && (b || super())) || this.a; } }"},
+			{Code: "class A extends B { constructor() { a ?? super() ?? this.a; } }"},
+			{Code: "class A extends B { constructor() { a ?? b ?? super() ?? this.a; } }"},
+			// Enum member initializers after super() (or calling super() earlier in enum)
+			{Code: "class A extends B { constructor() { super(); enum State { Start = this.getStart() } } }"},
+			{Code: "class A extends B { constructor() { super(); enum State { Start = super.getStart() } } }"},
+			{Code: "class A extends B { constructor() { enum State { A = super(), B = this.x } this.y = 1; } }"},
 		},
 		// Invalid cases
 		[]rule_tester.InvalidTestCase{
@@ -1009,6 +1032,95 @@ func TestNoThisBeforeSuperRule(t *testing.T) {
 				Code: "class A extends B { constructor() { while (null) { super(); break; } this.a = 1; } }",
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "noBeforeSuper", Line: 1, Column: 70},
+				},
+			},
+			// Control: super(this.x) in logical-condition ternary reports only this.x (not the safe true branch `this`)
+			{
+				Code: "class A extends B {\n  constructor(cached, ready) {\n    return cached ?? (ready && super(this.x) ? this : {});\n  }\n}",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "noBeforeSuper", Line: 3, Column: 38},
+				},
+			},
+			// Opposite branches of && / || and non-branching wrappers (!, ??) still report
+			{
+				Code: "class A extends B { constructor(ready) { if (ready && super()) {} else { this.a; } } }",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "noBeforeSuper", Line: 1, Column: 74},
+				},
+			},
+			{
+				Code: "class A extends B { constructor(ready) { if (ready || super()) { this.a; } } }",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "noBeforeSuper", Line: 1, Column: 66},
+				},
+			},
+			{
+				Code: "class A extends B { constructor(ready) { return !(ready && super()) ? {} : this; } }",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "noBeforeSuper", Line: 1, Column: 76},
+				},
+			},
+			{
+				Code: "class A extends B { constructor(ready) { if (ready ?? super()) { this.a; } } }",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "noBeforeSuper", Line: 1, Column: 66},
+				},
+			},
+			{
+				Code: "class A extends B { constructor(ready) { while (ready || super()) { this.a = 1; } this.b = 1; } }",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "noBeforeSuper", Line: 1, Column: 69},
+				},
+			},
+			// Logical/nullish chain post-chain violation (only post-chain this.b reports)
+			{
+				Code: "class A extends B { constructor() { ready && super() && this.a; this.b; } }",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "noBeforeSuper", Line: 1, Column: 65},
+				},
+			},
+			// Mixing ?? with && / || does not propagate super() because non-nullish LHS can be truthy or falsy
+			{
+				Code: "class A extends B { constructor() { (a ?? super()) && this.a; } }",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "noBeforeSuper", Line: 1, Column: 55},
+				},
+			},
+			{
+				Code: "class A extends B { constructor() { (a ?? super()) || this.a; } }",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "noBeforeSuper", Line: 1, Column: 55},
+				},
+			},
+			{
+				Code: "class A extends B { constructor() { if (a ?? (b && super())) { this.a; } } }",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "noBeforeSuper", Line: 1, Column: 64},
+				},
+			},
+			{
+				Code: "class A extends B { constructor() { (a && super()) ?? this.a; } }",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "noBeforeSuper", Line: 1, Column: 55},
+				},
+			},
+			// TypeScript enum member initializers before super()
+			{
+				Code: "class A extends B {\n  constructor() {\n    enum State { Start = this.getStart() }\n    super();\n  }\n}",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "noBeforeSuper", Line: 3, Column: 26},
+				},
+			},
+			{
+				Code: "class A extends B {\n  constructor() {\n    enum State { Start = super.getStart() }\n    super();\n  }\n}",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "noBeforeSuper", Line: 3, Column: 26},
+				},
+			},
+			{
+				Code: "class A extends B {\n  constructor() {\n    const enum State { Start = this.getStart() }\n    super();\n  }\n}",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "noBeforeSuper", Line: 3, Column: 32},
 				},
 			},
 		},

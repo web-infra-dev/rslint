@@ -1,6 +1,8 @@
 package prefer_rest_params
 
 import (
+	"strings"
+
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
@@ -8,65 +10,68 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
 )
 
+var argumentsNameSet = map[string]struct{}{
+	"arguments": {},
+}
+
 // https://eslint.org/docs/latest/rules/prefer-rest-params
 var PreferRestParamsRule = rule.Rule{
 	Name:   "prefer-rest-params",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		var declarations *scope.Manager
-
-		return rule.RuleListeners{
-			ast.KindIdentifier: func(node *ast.Node) {
-				if node.Text() != "arguments" {
-					return
-				}
-
-				// Skip non-reference identifiers (property keys, labels, declaration
-				// names like functions/classes/types/interfaces/enums/vars/params)
-				// and TypeScript type-position references (`let x: arguments`).
-				if utils.IsNonReferenceIdentifier(node) || scope.InTypePosition(node) {
-					return
-				}
-
-				// Allow non-computed member access: arguments.length, (arguments).length
-				if isNonComputedMemberAccess(node) {
-					return
-				}
-
-				if declarations == nil {
-					declarations = scopeanalysis.Declarations(ctx)
-				}
-				if !isImplicitArgumentsReference(declarations, node) {
-					return
-				}
-
-				ctx.ReportNode(node, rule.RuleMessage{
-					Id:          "preferRestParams",
-					Description: "Use the rest parameters instead of 'arguments'.",
-				})
-			},
+		if ctx.SourceFile == nil {
+			return nil
 		}
+		text := ctx.SourceFile.Text()
+		if !strings.Contains(text, "arguments") && !strings.Contains(text, `\u`) {
+			return nil
+		}
+
+		mgr := scopeanalysis.References(ctx, argumentsNameSet)
+		if mgr == nil {
+			return nil
+		}
+		for _, ref := range mgr.References {
+			id := ref.Identifier
+			if id == nil || id.Text() != "arguments" {
+				continue
+			}
+			if !isImplicitArgumentsRef(mgr, ref) {
+				continue
+			}
+			// Allow non-computed member access: arguments.length, (arguments).length
+			if isNonComputedMemberAccess(id) {
+				continue
+			}
+			ctx.ReportNode(id, rule.RuleMessage{
+				Id:          "preferRestParams",
+				Description: "Use the rest parameters instead of 'arguments'.",
+			})
+		}
+		return nil
 	},
 }
 
-// isImplicitArgumentsReference walks lexically from node's evaluation scope to
-// find whether `arguments` binds to a non-arrow function's implicit `arguments`
-// object rather than an explicit value binding (parameter, var, let/const/using,
-// catch, class/function/enum/namespace declaration, named ClassExpression, or
-// switch CaseBlock declaration). Type-only declarations (`type`/`interface`) do
-// not shadow runtime `arguments`.
-func isImplicitArgumentsReference(mgr *scope.Manager, node *ast.Node) bool {
-	if mgr == nil {
-		return false
+// isImplicitArgumentsRef reports whether ref resolves to a non-arrow function's
+// implicit `arguments` binding. Ordinary value references are resolved directly
+// by scope.Manager (respecting parameter-default vs body scoping, named
+// FunctionExpression vs ClassExpression, switch CaseBlock, catch, and type-only
+// declarations). `typeof arguments` (KindTypeQuery) is classified as a type
+// reference by scope.Build when JSDoc pruning is enabled, so we resolve it in
+// value space explicitly to match @typescript-eslint/scope-manager.
+func isImplicitArgumentsRef(mgr *scope.Manager, ref *scope.Reference) bool {
+	if ref.IsImplicitBinding() {
+		return true
 	}
-	for current := mgr.EvaluationScope(node); current != nil; current = current.Parent {
-		if decls := current.ByName["arguments"]; len(decls) > 0 {
-			for _, decl := range decls {
-				if decl.IsValueBinding {
-					return false
-				}
-			}
-		}
+	if ast.IsPartOfTypeQuery(ref.Identifier) {
+		return mgr.ResolveValueFromScope(ref.From, ref.Identifier.Pos(), "arguments") == nil &&
+			hasEnclosingNonArrowFunction(ref.From)
+	}
+	return false
+}
+
+func hasEnclosingNonArrowFunction(s *scope.Scope) bool {
+	for current := s; current != nil; current = current.Parent {
 		if current.Kind == scope.KindFunction &&
 			current.Block != nil &&
 			current.Block.Kind != ast.KindArrowFunction &&

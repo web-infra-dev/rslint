@@ -137,6 +137,12 @@ func TestNoFallthroughRule(t *testing.T) {
 				Code:    "switch (foo) { case 1: a(); // no break\ncase 2: b(); }",
 				Options: []any{map[string]any{"commentPattern": `^\s*no break\s*$`}},
 			},
+			// eslint-disable-next-line directly above an unused fallthrough comment
+			// inside a block suppresses it (rule_tester registers the rule as "test").
+			{
+				Code:    "switch (key) {\n  case 1: {\n    break;\n    // eslint-disable-next-line test\n    /* falls through */\n  }\n  case 2:\n    run();\n}",
+				Options: []any{map[string]any{"reportUnusedFallthroughComment": true}},
+			},
 		},
 		[]rule_tester.InvalidTestCase{
 			// Fallthrough from case to case
@@ -396,20 +402,27 @@ func TestNoFallthroughRule(t *testing.T) {
 					{MessageId: "case", Line: 3, Column: 1},
 				},
 			},
-			// reportUnusedFallthroughComment — terminal case with comment
+			// reportUnusedFallthroughComment — terminal case with comment (reported on comment range)
 			{
 				Code:    "switch(foo) { case 0: a(); break; /* falls through */\ncase 1: b(); }",
 				Options: []any{map[string]any{"reportUnusedFallthroughComment": true}},
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "unusedFallthroughComment", Line: 2, Column: 1},
+					{MessageId: "unusedFallthroughComment", Line: 1, Column: 35, EndLine: 1, EndColumn: 54},
 				},
 			},
-			// reportUnusedFallthroughComment — terminal case with comment inside single block
+			// reportUnusedFallthroughComment — terminal case with comment inside single block (reported on comment range)
 			{
 				Code:    "switch(foo) { case 0: { a(); break; /* falls through */ }\ncase 1: b(); }",
 				Options: []any{map[string]any{"reportUnusedFallthroughComment": true}},
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "unusedFallthroughComment", Line: 2, Column: 1},
+					{MessageId: "unusedFallthroughComment", Line: 1, Column: 37, EndLine: 1, EndColumn: 56},
+				},
+			},
+			{
+				Code:    "switch (key) {\n  case 1: {\n    break;\n    /* falls through */\n  }\n  case 2:\n    run();\n}",
+				Options: []any{map[string]any{"reportUnusedFallthroughComment": true}},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unusedFallthroughComment", Line: 4, Column: 5, EndLine: 4, EndColumn: 24},
 				},
 			},
 			// Pattern `.*` must not match plain whitespace when no comment exists

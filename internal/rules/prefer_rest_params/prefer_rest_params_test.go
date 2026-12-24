@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -61,6 +62,16 @@ func TestPreferRestParamsRule(t *testing.T) {
 			{Code: `function f(x) { switch (x) { case 1: let arguments = 1; arguments; } }`},
 			// Destructuring parameter binding `arguments` shadows implicit `arguments`
 			{Code: `function f({ arguments }: any) { arguments; }`},
+			// Explicit arrow parameter named `arguments` shadows outer `arguments`
+			{
+				Code:            "function outer() {\n  const read = (arguments = 1) => {\n    return arguments;\n  };\n  return read();\n}",
+				LanguageOptions: rule.LanguageOptions{SourceType: "script"},
+			},
+			// Parenthesized member access in arrow parameter default is allowed
+			{
+				Code:            "function outer() {\n  const read = (x = (arguments).length) => {\n    const arguments = [1];\n    return x;\n  };\n  return read();\n}",
+				LanguageOptions: rule.LanguageOptions{SourceType: "script"},
+			},
 		},
 		// Invalid cases - ported from ESLint
 		[]rule_tester.InvalidTestCase{
@@ -238,6 +249,22 @@ func TestPreferRestParamsRule(t *testing.T) {
 				Code: `function f() { switch (arguments) { case 1: let arguments = 1; } }`,
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "preferRestParams", Line: 1, Column: 24},
+				},
+			},
+			// Arrow parameter default evaluates outside arrow body's lexical scope,
+			// so body `const`/`var arguments` does not shadow outer `arguments`.
+			{
+				Code:            "function outer() {\n  const read = (x = arguments[0]) => {\n    const arguments = [1];\n    return x + arguments[0];\n  };\n  return read();\n}",
+				LanguageOptions: rule.LanguageOptions{SourceType: "script"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "preferRestParams", Line: 2, Column: 21},
+				},
+			},
+			{
+				Code:            "function outer() {\n  const read = (x = arguments[0]) => {\n    var arguments = [1];\n    return x + arguments[0];\n  };\n  return read();\n}",
+				LanguageOptions: rule.LanguageOptions{SourceType: "script"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "preferRestParams", Line: 2, Column: 21},
 				},
 			},
 		},

@@ -338,6 +338,20 @@ func (c *superChecker) checkStatement(stmt *ast.Node, state flowState, labels []
 	case ast.KindClassDeclaration:
 		return c.checkClassLike(stmt, state)
 
+	case ast.KindEnumDeclaration:
+		enumDecl := stmt.AsEnumDeclaration()
+		if enumDecl != nil && enumDecl.Members != nil {
+			for _, member := range enumDecl.Members.Nodes {
+				if member == nil || !state.reachable {
+					break
+				}
+				if em := member.AsEnumMember(); em != nil && em.Initializer != nil {
+					state = c.checkExpr(em.Initializer, state)
+				}
+			}
+		}
+		return state
+
 	case ast.KindWithStatement:
 		ws := stmt.AsWithStatement()
 		if ws == nil {
@@ -361,18 +375,14 @@ func (c *superChecker) checkIfStatement(stmt *ast.Node, state flowState) flowSta
 		return state
 	}
 
-	condState := state
-	if ifStmt.Expression != nil {
-		condState = c.checkExpr(ifStmt.Expression, state)
-	}
-
-	thenState := c.checkStatement(ifStmt.ThenStatement, condState, nil)
+	thenIn, elseIn := c.checkCondition(ifStmt.Expression, state)
+	thenState := c.checkStatement(ifStmt.ThenStatement, thenIn, nil)
 	if ifStmt.ElseStatement != nil {
-		elseState := c.checkStatement(ifStmt.ElseStatement, condState, nil)
+		elseState := c.checkStatement(ifStmt.ElseStatement, elseIn, nil)
 		return mergeFlow(thenState, elseState)
 	}
-	// No else branch: skipping the then-branch continues with condState.
-	return mergeFlow(thenState, condState)
+	// No else branch: skipping the then-branch continues with elseIn.
+	return mergeFlow(thenState, elseIn)
 }
 
 func (c *superChecker) checkWhileStatement(stmt *ast.Node, state flowState, labels []string) flowState {
@@ -381,24 +391,21 @@ func (c *superChecker) checkWhileStatement(stmt *ast.Node, state flowState, labe
 		return state
 	}
 
-	condState := state
-	if whileStmt.Expression != nil {
-		condState = c.checkExpr(whileStmt.Expression, state)
-	}
+	condTrue, condFalse := c.checkCondition(whileStmt.Expression, state)
 
 	c.jumps = append(c.jumps, jumpTarget{
 		labels:      labels,
 		breakable:   true,
 		continuable: true,
 	})
-	c.checkStatement(whileStmt.Statement, condState, nil)
+	c.checkStatement(whileStmt.Statement, condTrue, nil)
 	target := c.jumps[len(c.jumps)-1]
 	c.jumps = c.jumps[:len(c.jumps)-1]
 
 	if isAlwaysTruthyLiteral(whileStmt.Expression) {
 		return target.breakFlow
 	}
-	return mergeFlow(condState, target.breakFlow)
+	return mergeFlow(condFalse, target.breakFlow)
 }
 
 func (c *superChecker) checkDoStatement(stmt *ast.Node, state flowState, labels []string) flowState {
@@ -417,15 +424,15 @@ func (c *superChecker) checkDoStatement(stmt *ast.Node, state flowState, labels 
 	c.jumps = c.jumps[:len(c.jumps)-1]
 
 	condIn := mergeFlow(bodyEnd, target.contFlow)
-	condOut := condIn
+	condFalse := condIn
 	if condIn.reachable && doStmt.Expression != nil {
-		condOut = c.checkExpr(doStmt.Expression, condIn)
+		_, condFalse = c.checkCondition(doStmt.Expression, condIn)
 	}
 
 	if isAlwaysTruthyLiteral(doStmt.Expression) {
 		return target.breakFlow
 	}
-	return mergeFlow(condOut, target.breakFlow)
+	return mergeFlow(condFalse, target.breakFlow)
 }
 
 func (c *superChecker) checkForStatement(stmt *ast.Node, state flowState, labels []string) flowState {
@@ -439,9 +446,9 @@ func (c *superChecker) checkForStatement(stmt *ast.Node, state flowState, labels
 		initState = c.checkExpr(forStmt.Initializer, state)
 	}
 
-	condState := initState
+	condTrue, condFalse := initState, initState
 	if forStmt.Condition != nil {
-		condState = c.checkExpr(forStmt.Condition, initState)
+		condTrue, condFalse = c.checkCondition(forStmt.Condition, initState)
 	}
 
 	c.jumps = append(c.jumps, jumpTarget{
@@ -449,7 +456,7 @@ func (c *superChecker) checkForStatement(stmt *ast.Node, state flowState, labels
 		breakable:   true,
 		continuable: true,
 	})
-	bodyEnd := c.checkStatement(forStmt.Statement, condState, nil)
+	bodyEnd := c.checkStatement(forStmt.Statement, condTrue, nil)
 	target := c.jumps[len(c.jumps)-1]
 	c.jumps = c.jumps[:len(c.jumps)-1]
 
@@ -461,7 +468,7 @@ func (c *superChecker) checkForStatement(stmt *ast.Node, state flowState, labels
 	if forStmt.Condition == nil || isAlwaysTruthyLiteral(forStmt.Condition) {
 		return target.breakFlow
 	}
-	return mergeFlow(condState, target.breakFlow)
+	return mergeFlow(condFalse, target.breakFlow)
 }
 
 func (c *superChecker) checkForInOrOfStatement(stmt *ast.Node, state flowState, labels []string) flowState {
@@ -764,9 +771,9 @@ func (c *superChecker) checkExpr(expr *ast.Node, state flowState) flowState {
 		if cond == nil {
 			return state
 		}
-		condState := c.checkExpr(cond.Condition, state)
-		thenState := c.checkExpr(cond.WhenTrue, condState)
-		elseState := c.checkExpr(cond.WhenFalse, condState)
+		thenIn, elseIn := c.checkCondition(cond.Condition, state)
+		thenState := c.checkExpr(cond.WhenTrue, thenIn)
+		elseState := c.checkExpr(cond.WhenFalse, elseIn)
 		return mergeFlow(thenState, elseState)
 
 	case ast.KindBinaryExpression:
@@ -941,6 +948,61 @@ func (c *superChecker) checkOptionalChain(expr *ast.Node, state flowState) flowS
 	return mergeFlow(chainState, shortCircuitState)
 }
 
+// checkCondition evaluates a branching condition expression and returns the
+// (trueState, falseState) flow states along its truthy and falsy outcomes.
+// Mirrors ESLint's code-path test-forking semantics: parentheses are
+// transparent, `&&` threads the truthy outcome into its RHS and merges falsy
+// outcomes, and `||` threads the falsy outcome into its RHS and merges truthy
+// outcomes.
+func (c *superChecker) checkCondition(expr *ast.Node, state flowState) (flowState, flowState) {
+	if expr == nil || !state.reachable {
+		return state, state
+	}
+	expr = ast.SkipParentheses(expr)
+	if expr == nil {
+		return state, state
+	}
+	if expr.Kind == ast.KindBinaryExpression {
+		if bin := expr.AsBinaryExpression(); bin != nil && bin.OperatorToken != nil {
+			switch bin.OperatorToken.Kind {
+			case ast.KindAmpersandAmpersandToken:
+				aTrue, aFalse := c.checkCondition(bin.Left, state)
+				bTrue, bFalse := c.checkCondition(bin.Right, aTrue)
+				return bTrue, mergeFlow(aFalse, bFalse)
+			case ast.KindBarBarToken:
+				aTrue, aFalse := c.checkCondition(bin.Left, state)
+				bTrue, bFalse := c.checkCondition(bin.Right, aFalse)
+				return mergeFlow(aTrue, bTrue), bFalse
+			}
+		}
+	}
+	after := c.checkExpr(expr, state)
+	return after, after
+}
+
+// checkNullishChain evaluates a `??` chain and returns (nonNullish, nullish) —
+// the flow states when the expression short-circuits with a non-nullish value
+// vs when it falls through as nullish into a subsequent `??` operand.
+func (c *superChecker) checkNullishChain(expr *ast.Node, state flowState) (flowState, flowState) {
+	if expr == nil || !state.reachable {
+		return state, state
+	}
+	expr = ast.SkipParentheses(expr)
+	if expr == nil {
+		return state, state
+	}
+	if expr.Kind == ast.KindBinaryExpression {
+		if bin := expr.AsBinaryExpression(); bin != nil && bin.OperatorToken != nil &&
+			bin.OperatorToken.Kind == ast.KindQuestionQuestionToken {
+			aNonNull, aNull := c.checkNullishChain(bin.Left, state)
+			bNonNull, bNull := c.checkNullishChain(bin.Right, aNull)
+			return mergeFlow(aNonNull, bNonNull), bNull
+		}
+	}
+	after := c.checkExpr(expr, state)
+	return after, after
+}
+
 func (c *superChecker) checkBinaryExpr(expr *ast.Node, state flowState) flowState {
 	bin := expr.AsBinaryExpression()
 	if bin == nil || bin.OperatorToken == nil {
@@ -948,9 +1010,16 @@ func (c *superChecker) checkBinaryExpr(expr *ast.Node, state flowState) flowStat
 	}
 
 	switch bin.OperatorToken.Kind {
-	case ast.KindAmpersandAmpersandToken, ast.KindBarBarToken, ast.KindQuestionQuestionToken,
-		ast.KindAmpersandAmpersandEqualsToken, ast.KindBarBarEqualsToken, ast.KindQuestionQuestionEqualsToken:
-		// Short-circuit: left always evaluates; right is conditional.
+	case ast.KindAmpersandAmpersandToken, ast.KindBarBarToken:
+		t, f := c.checkCondition(expr, state)
+		return mergeFlow(t, f)
+
+	case ast.KindQuestionQuestionToken:
+		nonNull, nullish := c.checkNullishChain(expr, state)
+		return mergeFlow(nonNull, nullish)
+
+	case ast.KindAmpersandAmpersandEqualsToken, ast.KindBarBarEqualsToken, ast.KindQuestionQuestionEqualsToken:
+		// Short-circuit assignment: left always evaluates; right is conditional.
 		leftState := c.checkExpr(bin.Left, state)
 		rightState := c.checkExpr(bin.Right, leftState)
 		return mergeFlow(leftState, rightState)

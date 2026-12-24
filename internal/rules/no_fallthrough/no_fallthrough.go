@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
@@ -129,11 +130,11 @@ var NoFallthroughRule = rule.Rule{
 					}
 
 					nextClause := clauses[i+1]
-					hasComment := hasFallthroughComment(ctx.SourceFile, sourceText, comments, statements.Nodes, nextClause, opts.commentPattern)
+					commentRange, hasComment := findFallthroughComment(ctx.SourceFile, sourceText, comments, statements.Nodes, nextClause, opts.commentPattern)
 
 					if !isFallthrough {
 						if opts.reportUnusedFallthroughComment && hasComment {
-							ctx.ReportNode(nextClause, rule.RuleMessage{
+							ctx.ReportRange(commentRange, rule.RuleMessage{
 								Id:          "unusedFallthroughComment",
 								Description: "Found a comment that would permit fallthrough, but case cannot fall through.",
 							})
@@ -340,24 +341,25 @@ func forEachDescendant(node *ast.Node, fn func(*ast.Node) bool) {
 	})
 }
 
-// hasFallthroughComment mirrors ESLint's getFallthroughComment:
+// findFallthroughComment mirrors ESLint's getFallthroughComment:
 //  1. When the case body is a single BlockStatement, inspect the last comment
 //     immediately before its closing `}` first.
 //  2. Otherwise (or if that comment did not match), inspect the last comment
 //     immediately before the next case/default keyword.
 //
 // Each candidate is tested on its extracted comment value (without delimiters)
-// and rejected if it is an ESLint/rslint directive comment.
-func hasFallthroughComment(
+// and rejected if it is an ESLint/rslint directive comment. Returns the matched
+// comment's source range so unusedFallthroughComment reports on the comment itself.
+func findFallthroughComment(
 	sourceFile *ast.SourceFile,
 	sourceText string,
 	comments []*ast.CommentRange,
 	statements []*ast.Node,
 	nextClause *ast.Node,
 	pattern *esregexp.RegExp,
-) bool {
+) (core.TextRange, bool) {
 	if len(comments) == 0 || len(statements) == 0 {
-		return false
+		return core.TextRange{}, false
 	}
 
 	if len(statements) == 1 && statements[0].Kind == ast.KindBlock {
@@ -370,15 +372,18 @@ func hasFallthroughComment(
 			} else {
 				innerStart = scanner.GetRangeOfTokenAtPosition(sourceFile, block.Pos()).End()
 			}
-			if isFallthroughComment(sourceText, lastCommentInSpan(comments, innerStart, closeBracePos), pattern) {
-				return true
+			if comment := lastCommentInSpan(comments, innerStart, closeBracePos); isFallthroughComment(sourceText, comment, pattern) {
+				return comment.TextRange, true
 			}
 		}
 	}
 
 	lastStmt := statements[len(statements)-1]
 	nextKeywordPos := scanner.GetRangeOfTokenAtPosition(sourceFile, nextClause.Pos()).Pos()
-	return isFallthroughComment(sourceText, lastCommentInSpan(comments, lastStmt.End(), nextKeywordPos), pattern)
+	if comment := lastCommentInSpan(comments, lastStmt.End(), nextKeywordPos); isFallthroughComment(sourceText, comment, pattern) {
+		return comment.TextRange, true
+	}
+	return core.TextRange{}, false
 }
 
 func isFallthroughComment(sourceText string, comment *ast.CommentRange, pattern *esregexp.RegExp) bool {
