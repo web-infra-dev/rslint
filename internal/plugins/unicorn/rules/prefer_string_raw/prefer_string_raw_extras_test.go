@@ -19,6 +19,7 @@ func TestPreferStringRawExtras(t *testing.T) {
 			{Code: "const x = (String?.raw)`a`;", FileName: "case.js"},
 			{Code: "class C { #raw; use() { return this.#raw`a`; } }", FileName: "case.js"},
 			{Code: `expect(x).toMatchInlineSnapshot(('a\\b'));`, FileName: "case.js"},
+			{Code: `expect(fn).toThrowErrorMatchingInlineSnapshot('a\\b');`, FileName: "case.js"},
 			{
 				Code:            "with (scope) String.raw`plain`;",
 				FileName:        "case.js",

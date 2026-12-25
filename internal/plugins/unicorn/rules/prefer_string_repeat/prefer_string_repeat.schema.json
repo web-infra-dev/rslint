@@ -1,0 +1,18 @@
+{
+  "type": "array",
+  "items": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "minimumRepetitions": {
+          "type": "integer",
+          "minimum": 2,
+          "description": "Minimum number of identical whitespace characters to report."
+        }
+      }
+    }
+  ],
+  "minItems": 0,
+  "maxItems": 1
+}
