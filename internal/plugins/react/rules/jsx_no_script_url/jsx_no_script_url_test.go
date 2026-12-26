@@ -1,9 +1,13 @@
 package jsx_no_script_url
 
 import (
+	"slices"
+	"sync"
 	"testing"
 
+	"github.com/web-infra-dev/rslint/internal/plugins/react/reactutil"
 	"github.com/web-infra-dev/rslint/internal/plugins/react/rules/fixtures"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -405,4 +409,58 @@ func TestJsxNoScriptUrl(t *testing.T) {
 			Tsx:    true,
 		},
 	})
+}
+
+func TestJsxNoScriptUrlConcurrentDefaultComponentMapImmutable(t *testing.T) {
+	t.Parallel()
+
+	legacyOverrideA := []any{
+		[]interface{}{
+			map[string]interface{}{"name": "a", "props": []interface{}{"to"}},
+			map[string]interface{}{"name": "Foo", "props": []interface{}{"url"}},
+		},
+	}
+	legacyWithSettings := []any{
+		[]interface{}{
+			map[string]interface{}{"name": "Bar", "props": []interface{}{"link"}},
+		},
+		map[string]interface{}{"includeFromSettings": true},
+	}
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 200 {
+				// Default config read path.
+				defCfg := parseConfig(nil, nil)
+				if !slices.Equal(defCfg["a"], []string{"href"}) || len(defCfg) != 1 {
+					t.Errorf("default config corrupted: %#v", defCfg)
+					return
+				}
+				// Legacy options overriding "a" and adding "Foo" must copy-on-write.
+				overrideCfg := parseConfig(legacyOverrideA, nil)
+				if !slices.Equal(overrideCfg["a"], []string{"to"}) || !slices.Equal(overrideCfg["Foo"], []string{"url"}) {
+					t.Errorf("override config unexpected: %#v", overrideCfg)
+					return
+				}
+				// Legacy options + includeFromSettings with nil settings (base returned directly by ReadComponentsFromSettings).
+				settingsCfg := parseConfig(legacyWithSettings, nil)
+				if !slices.Equal(settingsCfg["a"], []string{"href"}) || !slices.Equal(settingsCfg["Bar"], []string{"link"}) {
+					t.Errorf("legacy+nil settings config unexpected: %#v", settingsCfg)
+					return
+				}
+				// Exercise rule Run initialization concurrently.
+				_ = JsxNoScriptUrlRule.Run(rule.RuleContext{}, legacyOverrideA)
+				_ = JsxNoScriptUrlRule.Run(rule.RuleContext{}, nil)
+			}
+		}()
+	}
+	wg.Wait()
+
+	defaults := reactutil.DefaultLinkComponents()
+	if len(defaults) != 1 || !slices.Equal(defaults["a"], []string{"href"}) {
+		t.Fatalf("reactutil.DefaultLinkComponents() was mutated: %#v", defaults)
+	}
 }
