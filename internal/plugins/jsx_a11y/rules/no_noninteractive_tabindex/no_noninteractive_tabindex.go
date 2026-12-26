@@ -70,11 +70,22 @@ func parseOptions(raw []any) options {
 	return opts
 }
 
+var defaultOptions options
+
+func getOptions(ctx rule.RuleContext, rawOptions []any) options {
+	if len(rawOptions) == 0 {
+		return defaultOptions
+	}
+	return rule.CachedByOptions(ctx, rawOptions, func() options {
+		return parseOptions(rawOptions)
+	})
+}
+
 var NoNoninteractiveTabindexRule = rule.Rule{
 	Name:   "jsx-a11y/no-noninteractive-tabindex",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
-		opts := parseOptions(rawOptions)
+		opts := getOptions(ctx, rawOptions)
 		// sourceText is required by GetTabIndexEx for raw-text template
 		// literal extraction (NoSubstitutionTemplate has no RawText field).
 		sourceText := ctx.SourceFile.Text()

@@ -356,11 +356,22 @@ func report(ctx rule.RuleContext, opts options, node *ast.Node, moduleName strin
 	}
 }
 
+var defaultOptions = parseOptions(nil)
+
+func getOptions(ctx rule.RuleContext, rawOptions []any) options {
+	if len(rawOptions) == 0 {
+		return defaultOptions
+	}
+	return rule.CachedByOptions(ctx, rawOptions, func() options {
+		return parseOptions(rawOptions)
+	})
+}
+
 var ImportStyleRule = rule.Rule{
 	Name:   "unicorn/import-style",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
-		opts := parseOptions(rawOptions)
+		opts := getOptions(ctx, rawOptions)
 		evaluate := func(node *ast.Node) (string, bool) {
 			if node != nil && ast.IsStringLiteral(node) {
 				return node.Text(), true

@@ -45,6 +45,9 @@ func TestNoDupeElseIfRule(t *testing.T) {
 			// not equal tokens
 			{Code: `if (a) {} else if (!!a) {}`},
 			{Code: `if (a === 1) {} else if (a === (1)) {}`},
+			{Code: `if ("a") {} else if ('a') {}`},
+			{Code: `if (a) {} else if (\u0061) {}`},
+			{Code: `if (null) {} else if (this) {}`},
 
 			// more complex valid chains
 			{Code: `if (a || b) {} else if (c || d) {}`},
@@ -380,6 +383,19 @@ func TestNoDupeElseIfRule(t *testing.T) {
 				Code: `if (a && a) {} else if (a) {}`,
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "unexpected", Line: 1, Column: 25},
+				},
+			},
+			// Token fast path on keywords and trimmed comments must preserve exact token equality
+			{
+				Code: `if (/* c */ false) {} else if (false) {}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpected", Line: 1, Column: 32},
+				},
+			},
+			{
+				Code: `if (this) {} else if (/* c */ this) {}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpected", Line: 1, Column: 31},
 				},
 			},
 		},

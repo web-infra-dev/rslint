@@ -5,7 +5,11 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/jsx_a11y/rules/fixtures"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -1255,4 +1259,45 @@ func TestAltTextExtras(t *testing.T) {
 			},
 		},
 	})
+}
+
+func TestAltTextSettingsIsolation(t *testing.T) {
+	sharedCache := &rule.FileCache{Options: new(rule.OptionCache)}
+	sharedOpts := []any{map[string]any{"elements": []any{"img"}}}
+
+	run := func(code string, settings map[string]any) int {
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/test.tsx",
+			PathKey:  "/test.tsx",
+		}, code, core.ScriptKindTSX)
+		count := 0
+		ctx := (rule.RuleContext{
+			SourceFile: sf,
+			Settings:   settings,
+		}).WithFileCache(sharedCache).WithReporter(AltTextRule.Name, rule.SeverityError, func(rule.RuleDiagnostic) {
+			count++
+		})
+		listeners := AltTextRule.Run(ctx, sharedOpts)
+		var walk func(*ast.Node) bool
+		walk = func(n *ast.Node) bool {
+			if fn := listeners[n.Kind]; fn != nil {
+				fn(n)
+			}
+			return n.ForEachChild(walk)
+		}
+		walk(sf.AsNode())
+		return count
+	}
+
+	settingsWithMap := map[string]any{
+		"jsx-a11y": map[string]any{
+			"components": map[string]any{"Picture": "img"},
+		},
+	}
+	if got := run(`<Picture />`, settingsWithMap); got != 1 {
+		t.Fatalf("settingsWithMap got %d diagnostics, want 1", got)
+	}
+	if got := run(`<Picture />`, nil); got != 0 {
+		t.Fatalf("nil settings must not inherit cached component map, got %d diagnostics", got)
+	}
 }

@@ -4,6 +4,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/typescriptutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
 func buildBannedFunctionTypeMessage() rule.RuleMessage {
@@ -18,6 +19,9 @@ var NoUnsafeFunctionTypeRule = rule.CreateRule(rule.Rule{
 	Schema:           rule.EmptyArraySchema,
 	RequiresTypeInfo: true,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "Function") {
+			return nil
+		}
 		checkBannedType := func(ident *ast.Node) {
 			if ident == nil || ident.Kind != ast.KindIdentifier {
 				return

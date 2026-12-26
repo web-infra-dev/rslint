@@ -161,10 +161,15 @@ func reportJasmineAssignedProperty(node *ast.Node, ctx rule.RuleContext) {
 	ctx.ReportNode(node, buildIllegalJasmineMessage())
 }
 
+var jasmineGlobalNames = []string{"jasmine", "spyOn", "spyOnProperty", "fail", "pending"}
+
 var NoJasmineGlobalsRule = rule.Rule{
 	Name:   "jest/no-jasmine-globals",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !rslintutils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, jasmineGlobalNames...) {
+			return nil
+		}
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
 				callExpr := node.AsCallExpression()

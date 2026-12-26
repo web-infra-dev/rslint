@@ -38,28 +38,55 @@ func parseOptions(raw []any) options {
 	return opts
 }
 
+type parsedOptions struct {
+	typesToValidate map[string]struct{}
+	redundantWords  []string
+}
+
+var defaultParsedOptions = parsedOptions{
+	typesToValidate: map[string]struct{}{"img": {}},
+	redundantWords:  defaultRedundantWords,
+}
+
+func getParsedOptions(ctx rule.RuleContext, rawOptions []any) parsedOptions {
+	if len(rawOptions) == 0 {
+		return defaultParsedOptions
+	}
+	return rule.CachedByOptions(ctx, rawOptions, func() parsedOptions {
+		opts := parseOptions(rawOptions)
+		typesToValidate := defaultParsedOptions.typesToValidate
+		if len(opts.components) > 0 {
+			// Upstream: `typesToValidate = ['img'].concat(componentOptions)`.
+			typesToValidate = make(map[string]struct{}, 1+len(opts.components))
+			typesToValidate["img"] = struct{}{}
+			for _, c := range opts.components {
+				typesToValidate[c] = struct{}{}
+			}
+		}
+
+		redundantWords := defaultRedundantWords
+		if len(opts.words) > 0 {
+			// Precompute the lowercased redundant-word list once.
+			redundantWords = make([]string, 0, len(defaultRedundantWords)+len(opts.words))
+			redundantWords = append(redundantWords, defaultRedundantWords...)
+			for _, w := range opts.words {
+				redundantWords = append(redundantWords, ecmascript.StringToLowerCase(w))
+			}
+		}
+		return parsedOptions{
+			typesToValidate: typesToValidate,
+			redundantWords:  redundantWords,
+		}
+	})
+}
+
 var ImgRedundantAltRule = rule.Rule{
 	Name:   "jsx-a11y/img-redundant-alt",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
-		opts := parseOptions(rawOptions)
-
-		// Upstream: `typesToValidate = ['img'].concat(componentOptions)`.
-		typesToValidate := make(map[string]struct{}, 1+len(opts.components))
-		typesToValidate["img"] = struct{}{}
-		for _, c := range opts.components {
-			typesToValidate[c] = struct{}{}
-		}
-
-		// Precompute the lowercased redundant-word list once. Upstream lowercases
-		// the words on every call; we hoist that here since the list never
-		// changes after options parsing.
-		redundantWords := make([]string, 0, len(defaultRedundantWords)+len(opts.words))
-		redundantWords = append(redundantWords, defaultRedundantWords...)
-		redundantWords = append(redundantWords, opts.words...)
-		for i := range redundantWords {
-			redundantWords[i] = ecmascript.StringToLowerCase(redundantWords[i])
-		}
+		parsed := getParsedOptions(ctx, rawOptions)
+		typesToValidate := parsed.typesToValidate
+		redundantWords := parsed.redundantWords
 
 		elementType := func(node *ast.Node) string {
 			return jsxa11yutil.GetElementType(node, ctx.Settings)

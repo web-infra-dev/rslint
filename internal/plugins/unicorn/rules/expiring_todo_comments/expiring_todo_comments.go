@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
@@ -28,11 +29,24 @@ var ExpiringTodoCommentsRule = rule.Rule{
 	Name:   "unicorn/expiring-todo-comments",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		opts := getOptions(ctx, options)
+		if len(opts.terms) == 0 {
+			return rule.RuleListeners{}
+		}
+		sourceText := ctx.SourceFile.Text()
+		if opts.allowWarningComments {
+			lbrack := strings.IndexByte(sourceText, '[')
+			if lbrack < 0 || strings.IndexByte(sourceText[lbrack+1:], ']') < 0 {
+				return rule.RuleListeners{}
+			}
+		}
+		if !textMayContainAnyTerm(sourceText, opts) {
+			return rule.RuleListeners{}
+		}
 		comments := ctx.Comments.All()
 		if len(comments) == 0 {
 			return rule.RuleListeners{}
 		}
-		opts := parseOptions(options)
 		pkg := packagejson.FindNearest(program.FromContext(&ctx), ctx.SourceFile.FileName().AsString())
 		// Upstream parseArgument checks package availability from cwd, while
 		// comparisons read the package nearest the linted file.
@@ -41,15 +55,18 @@ var ExpiringTodoCommentsRule = rule.Rule{
 			cwd = program.FromContext(&ctx).CurrentDirectory()
 		}
 		hasPackage := packagejson.FindNearest(program.FromContext(&ctx), tspath.ResolvePath(cwd, "__rslint__.js")) != nil
-		var patterns []*esregexp.RegExp
-		if !opts.allowWarningComments {
-			for _, term := range opts.terms {
-				// Unicorn passes no location to the core rule, which selects anywhere.
-				patterns = append(patterns, warningcomments.Pattern(term, "anywhere", ""))
+		var cachedNowDate string
+		currentDate := func() string {
+			if opts.hasExplicitDate {
+				return opts.date
 			}
+			if cachedNowDate == "" {
+				cachedNowDate = time.Now().UTC().Format(time.DateOnly)
+			}
+			return cachedNowDate
 		}
 		for _, comment := range comments {
-			value := utils.CommentValue(ctx.SourceFile.Text(), comment)
+			value := utils.CommentValue(sourceText, comment)
 			trimmed := ecmascript.StringTrim(value)
 			if utils.IsDirectiveComment(comment.Kind, trimmed) {
 				pattern := disableDirective
@@ -77,7 +94,7 @@ var ExpiringTodoCommentsRule = rule.Rule{
 				report := func(id, message string) {
 					ctx.ReportRange(core.NewTextRange(comment.Pos(), comment.End()), rule.RuleMessage{Id: id, Description: message})
 				}
-				if processComment(line, opts, hasPackage, pkg, report) || opts.allowWarningComments {
+				if processComment(line, opts, currentDate, hasPackage, pkg, report) || opts.allowWarningComments {
 					continue
 				}
 				if utils.IsDirectiveComment(comment.Kind, ecmascript.StringTrim(line)) && selfConfig.Test(line) {
@@ -88,8 +105,8 @@ var ExpiringTodoCommentsRule = rule.Rule{
 			// Upstream checks expiration conditions before its warning fallback.
 			// Several lines of a block share one diagnostic range.
 			for _, line := range unused {
-				for i, pattern := range patterns {
-					if pattern.Test(line) {
+				for i, pattern := range opts.patterns {
+					if pattern != nil && pattern.Test(line) {
 						ctx.ReportRange(core.NewTextRange(comment.Pos(), comment.End()), rule.RuleMessage{
 							Id:          "unexpectedComment",
 							Description: fmt.Sprintf("Unexpected '%s': '%s'.", opts.terms[i], warningcomments.Display(line)),
@@ -103,41 +120,157 @@ var ExpiringTodoCommentsRule = rule.Rule{
 }
 
 type ruleOptions struct {
-	terms                            []string
-	ignore                           []*esregexp.RegExp
-	date                             string
-	checkDates, allowWarningComments bool
+	terms                []string
+	lowerTerms           []string
+	asciiFirstByteMask   [128]bool
+	allTermsASCII        bool
+	hasEmptyTerm         bool
+	ignore               []*esregexp.RegExp
+	patterns             []*esregexp.RegExp
+	date                 string
+	hasExplicitDate      bool
+	checkDates           bool
+	allowWarningComments bool
 }
 
-func parseOptions(options []any) ruleOptions {
-	opts := ruleOptions{terms: []string{"todo", "fixme", "xxx"}, date: time.Now().UTC().Format(time.DateOnly), allowWarningComments: true}
+var defaultOptions = buildRuleOptions(
+	[]string{"todo", "fixme", "xxx"},
+	nil,
+	"",
+	false,
+	false,
+	true,
+)
+
+func getOptions(ctx rule.RuleContext, options []any) *ruleOptions {
 	if len(options) == 0 {
-		return opts
+		return &defaultOptions
 	}
-	object, _ := options[0].(map[string]any)
-	if terms, ok := object["terms"].([]any); ok {
-		opts.terms = nil
-		for _, term := range terms {
-			if text, ok := term.(string); ok {
-				opts.terms = append(opts.terms, text)
+	return rule.CachedByOptions(ctx, options, func() *ruleOptions {
+		parsed := parseOptions(options)
+		return &parsed
+	})
+}
+
+func buildRuleOptions(terms []string, ignore []*esregexp.RegExp, date string, hasExplicitDate, checkDates, allowWarningComments bool) ruleOptions {
+	opts := ruleOptions{
+		terms:                terms,
+		lowerTerms:           make([]string, len(terms)),
+		allTermsASCII:        true,
+		ignore:               ignore,
+		date:                 date,
+		hasExplicitDate:      hasExplicitDate,
+		checkDates:           checkDates,
+		allowWarningComments: allowWarningComments,
+	}
+	for i, term := range terms {
+		lower := ecmascript.StringToLowerCase(term)
+		opts.lowerTerms[i] = lower
+		if len(term) == 0 {
+			opts.hasEmptyTerm = true
+			continue
+		}
+		termASCII := true
+		for j := range len(term) {
+			if term[j] >= utf8.RuneSelf {
+				termASCII = false
+				break
+			}
+		}
+		if !termASCII {
+			opts.allTermsASCII = false
+		} else {
+			first := lower[0]
+			opts.asciiFirstByteMask[first] = true
+			if first >= 'a' && first <= 'z' {
+				opts.asciiFirstByteMask[first-('a'-'A')] = true
 			}
 		}
 	}
-	if date, ok := object["date"].(string); ok {
-		opts.date = date
+	if !allowWarningComments && len(terms) > 0 {
+		opts.patterns = make([]*esregexp.RegExp, len(terms))
+		for i, term := range terms {
+			// Unicorn passes no location to the core rule, which selects anywhere.
+			opts.patterns[i] = warningcomments.Pattern(term, "anywhere", "")
+		}
+	}
+	return opts
+}
+
+func parseOptions(options []any) ruleOptions {
+	if len(options) == 0 {
+		return defaultOptions
+	}
+	terms := defaultOptions.terms
+	var ignore []*esregexp.RegExp
+	date := ""
+	hasExplicitDate := false
+	allowWarningComments := true
+	checkDates := false
+	object, _ := options[0].(map[string]any)
+	if rawTerms, ok := object["terms"].([]any); ok {
+		terms = nil
+		for _, term := range rawTerms {
+			if text, ok := term.(string); ok {
+				terms = append(terms, text)
+			}
+		}
+	}
+	if rawDate, ok := object["date"].(string); ok {
+		date = rawDate
+		hasExplicitDate = true
 	}
 	if value, ok := object["allowWarningComments"].(bool); ok {
-		opts.allowWarningComments = value
+		allowWarningComments = value
 	}
-	opts.checkDates, _ = object["checkDates"].(bool)
+	checkDates, _ = object["checkDates"].(bool)
 	patterns, _ := object["ignore"].([]any)
 	for _, value := range patterns {
 		pattern := ecmascript.JSONValueToString(value)
 		if compiled, err := esregexp.Compile(pattern, "u"); err == nil {
-			opts.ignore = append(opts.ignore, compiled)
+			ignore = append(ignore, compiled)
 		}
 	}
-	return opts
+	return buildRuleOptions(terms, ignore, date, hasExplicitDate, checkDates, allowWarningComments)
+}
+
+func textMayContainAnyTerm(text string, opts *ruleOptions) bool {
+	if !opts.allTermsASCII || opts.hasEmptyTerm {
+		return true
+	}
+	for i := range len(text) {
+		b := text[i]
+		if b >= utf8.RuneSelf {
+			// Non-ASCII bytes can participate in Unicode case folding (e.g.
+			// U+017F 'ſ' -> 's', U+212A 'K' -> 'k'); fall back conservatively.
+			return true
+		}
+		if !opts.asciiFirstByteMask[b] {
+			continue
+		}
+		for _, term := range opts.lowerTerms {
+			if matchASCIILowerAt(text, i, term) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func matchASCIILowerAt(text string, start int, lowerTerm string) bool {
+	if start+len(lowerTerm) > len(text) {
+		return false
+	}
+	for j := range len(lowerTerm) {
+		b := text[start+j]
+		if b >= 'A' && b <= 'Z' {
+			b += 'a' - 'A'
+		}
+		if b != lowerTerm[j] {
+			return false
+		}
+	}
+	return true
 }
 
 var (
@@ -196,14 +329,14 @@ func parseArgument(text string, hasPackage bool) argument {
 	return argument{kind: "unknowns", name: text}
 }
 
-func processComment(text string, opts ruleOptions, hasPackage bool, pkg *packagejson.Package, report func(string, string)) bool {
+func processComment(text string, opts *ruleOptions, currentDate func() string, hasPackage bool, pkg *packagejson.Package, report func(string, string)) bool {
 	if !strings.Contains(text, "[") {
 		return false
 	}
 	lower := ecmascript.StringToLowerCase(text)
 	hasTerm := false
-	for _, term := range opts.terms {
-		if strings.Contains(lower, ecmascript.StringToLowerCase(term)) {
+	for _, term := range opts.lowerTerms {
+		if strings.Contains(lower, term) {
 			hasTerm = true
 			break
 		}
@@ -236,7 +369,7 @@ func processComment(text string, opts ruleOptions, hasPackage bool, pkg *package
 			values[i] = date.version
 		}
 		emit("avoidMultipleDates", "Avoid using multiple expiration dates: "+strings.Join(values, ", "))
-	} else if len(dates) == 1 && opts.checkDates && reachedDate(dates[0].version, opts.date) {
+	} else if len(dates) == 1 && opts.checkDates && reachedDate(dates[0].version, currentDate()) {
 		emit("expiredTodo", "Past due date: "+dates[0].version)
 	}
 	if versions := groups["packageVersions"]; len(versions) > 1 {

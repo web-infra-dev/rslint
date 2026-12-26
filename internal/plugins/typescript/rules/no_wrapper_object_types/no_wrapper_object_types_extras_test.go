@@ -796,5 +796,14 @@ func TestNoWrapperObjectTypesExtras(t *testing.T) {
 				{MessageId: "bannedClassType", Line: 2, Column: 20},
 			},
 		},
+		// ---- Escaped identifier must not be bypassed by SourceFileMayHaveAnyIdentifier guard ----
+		// cspell:ignore tring
+		{
+			Code:   `let value: \u0053tring;`,
+			Output: []string{`let value: string;`},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "bannedClassType", Line: 1, Column: 12},
+			},
+		},
 	})
 }

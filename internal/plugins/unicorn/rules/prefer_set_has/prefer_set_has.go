@@ -168,25 +168,55 @@ func checkIdentifier(ctx rule.RuleContext, opts options, node *ast.Node) {
 		return
 	}
 
-	typeText, hasRewritableType := setTypeAnnotationText(ctx, declaration)
-
-	buildFixes := func() []rule.RuleFix {
-		return buildSetFixes(ctx, node, declaration, groups, typeText)
+	name := node.AsIdentifier().Text
+	msg := messageError(name)
+	if !ctx.WantsEdits() {
+		ctx.ReportNode(node, msg)
+		return
 	}
 
-	// A type annotation that can't be safely rewritten downgrades the fix to a
-	// manual suggestion, matching upstream.
-	if declaration.Type != nil && !hasRewritableType {
-		ctx.ReportNodeWithDeferredSuggestions(node, messageError(node.AsIdentifier().Text), func() []rule.RuleSuggestion {
-			return []rule.RuleSuggestion{{
-				Message:  messageSuggestion(node.AsIdentifier().Text),
-				FixesArr: buildFixes(),
-			}}
+	if declaration.Type == nil {
+		ctx.ReportNodeWithDeferredFixes(node, msg, func() []rule.RuleFix {
+			return buildSetFixes(ctx, node, declaration, groups, "")
 		})
 		return
 	}
 
-	ctx.ReportNodeWithDeferredFixes(node, messageError(node.AsIdentifier().Text), buildFixes)
+	var (
+		computed          bool
+		typeText          string
+		hasRewritableType bool
+	)
+	computeType := func() {
+		if !computed {
+			computed = true
+			typeText, hasRewritableType = setTypeAnnotationText(ctx, declaration)
+		}
+	}
+
+	// A type annotation that can't be safely rewritten downgrades the fix to a
+	// manual suggestion, matching upstream.
+	ctx.ReportNodeWithDeferredFixesAndSuggestions(
+		node,
+		msg,
+		func() []rule.RuleFix {
+			computeType()
+			if !hasRewritableType {
+				return nil
+			}
+			return buildSetFixes(ctx, node, declaration, groups, typeText)
+		},
+		func() []rule.RuleSuggestion {
+			computeType()
+			if hasRewritableType {
+				return nil
+			}
+			return []rule.RuleSuggestion{{
+				Message:  messageSuggestion(name),
+				FixesArr: buildSetFixes(ctx, node, declaration, groups, typeText),
+			}}
+		},
+	)
 }
 
 // buildSetFixes assembles the edits shared by the autofix and suggestion paths:

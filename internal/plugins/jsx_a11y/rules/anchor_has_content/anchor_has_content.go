@@ -38,15 +38,34 @@ func parseOptions(raw []any) options {
 	return opts
 }
 
+type parsedOptions struct {
+	typeCheck []string
+}
+
+var defaultParsedOptions = parsedOptions{typeCheck: []string{"a"}}
+
+func getParsedOptions(ctx rule.RuleContext, rawOptions []any) parsedOptions {
+	if len(rawOptions) == 0 {
+		return defaultParsedOptions
+	}
+	return rule.CachedByOptions(ctx, rawOptions, func() parsedOptions {
+		opts := parseOptions(rawOptions)
+		if len(opts.components) == 0 {
+			return defaultParsedOptions
+		}
+		// Mirrors upstream `typeCheck = ['a'].concat(componentOptions)`.
+		typeCheck := make([]string, 0, 1+len(opts.components))
+		typeCheck = append(typeCheck, "a")
+		typeCheck = append(typeCheck, opts.components...)
+		return parsedOptions{typeCheck: typeCheck}
+	})
+}
+
 var AnchorHasContentRule = rule.Rule{
 	Name:   "jsx-a11y/anchor-has-content",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
-		opts := parseOptions(rawOptions)
-
-		// Mirrors upstream `typeCheck = ['a'].concat(componentOptions)`.
-		// The default anchor tag plus any rule-option-provided custom names.
-		typeCheck := append([]string{"a"}, opts.components...)
+		typeCheck := getParsedOptions(ctx, rawOptions).typeCheck
 
 		elementType := func(node *ast.Node) string {
 			return jsxa11yutil.GetElementType(node, ctx.Settings)

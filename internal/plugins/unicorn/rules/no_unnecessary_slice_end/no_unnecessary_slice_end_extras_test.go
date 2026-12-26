@@ -668,6 +668,12 @@ func TestNoUnnecessarySliceEndReviewRegressions(t *testing.T) {
 				Code:     "declare function base(): any; interface Items extends base() { slice(start: number, end: number): number[]; } declare const items: Items; items.slice(0, 2);",
 				FileName: "source-only.ts",
 			},
+			// Escaped global object write must still suppress Infinity rewrite.
+			// cspell:ignore fbal
+			{
+				Code:     `gl\u006fbalThis.Infinity = 1; [0, 1, 2].slice(0, Infinity);`,
+				FileName: "source-only.js",
+			},
 		}, []rule_tester.InvalidTestCase{
 			{
 				Code:     "class SubArray extends Array<number> {} new SubArray().slice(0, Number.POSITIVE_INFINITY);",

@@ -81,11 +81,22 @@ func parseOptions(raw []any) options {
 	return opts
 }
 
+var defaultOptions options
+
+func getOptions(ctx rule.RuleContext, rawOptions []any) options {
+	if len(rawOptions) == 0 {
+		return defaultOptions
+	}
+	return rule.CachedByOptions(ctx, rawOptions, func() options {
+		return parseOptions(rawOptions)
+	})
+}
+
 var InteractiveSupportsFocusRule = rule.Rule{
 	Name:   "jsx-a11y/interactive-supports-focus",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
-		opts := parseOptions(rawOptions)
+		opts := getOptions(ctx, rawOptions)
 		sourceText := ctx.SourceFile.Text()
 
 		check := func(node *ast.Node) {

@@ -26,12 +26,16 @@ func buildNoImpliedEvalErrorMessage() rule.RuleMessage {
 
 var globalCandidates = []string{"global", "globalThis", "window"}
 var evalLikeFunctions = []string{"execScript", "setImmediate", "setInterval", "setTimeout"}
+var impliedEvalNames = []string{"Function", "execScript", "setImmediate", "setInterval", "setTimeout"}
 
 var NoImpliedEvalRule = rule.CreateRule(rule.Rule{
 	Name:             "no-implied-eval",
 	Schema:           rule.EmptyArraySchema,
 	RequiresTypeInfo: true,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, impliedEvalNames...) {
+			return nil
+		}
 		getCalleeName := func(node *ast.Expression) string {
 			node = ast.SkipParentheses(node)
 			if ast.IsIdentifier(node) {

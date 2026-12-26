@@ -11,7 +11,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
 )
 
-func reexportFixes(ctx rule.RuleContext, match reexport, requests *moduleRequests, exportedText string, jsdocRefs *scopeanalysis.JSDocBindingIndex) []rule.RuleFix {
+func reexportFixes(ctx rule.RuleContext, match reexport, requests *moduleRequests, exportedText string, getJSDocRefs func() *scopeanalysis.JSDocBindingIndex) []rule.RuleFix {
 	file := ctx.SourceFile
 	importDecl := match.imported.DefNode.AsImportDeclaration()
 	exportStmt := match.statement()
@@ -44,10 +44,10 @@ func reexportFixes(ctx rule.RuleContext, match reexport, requests *moduleRequest
 	//   `export ... from` can introduce `TS6133` under `noUnusedLocals` or
 	//   duplicate the module specifier under `checkUsedVariables: false`.
 	// Report the diagnostic without an automatic edit in both cases.
-	if match.node.Kind == ast.KindVariableStatement && jsdocRefs.Has(match.name) {
+	if match.node.Kind == ast.KindVariableStatement && getJSDocRefs().Has(match.name) {
 		return nil
 	}
-	if match.removeImport && jsdocRefs.Has(match.imported.ID) {
+	if match.removeImport && getJSDocRefs().Has(match.imported.ID) {
 		return nil
 	}
 

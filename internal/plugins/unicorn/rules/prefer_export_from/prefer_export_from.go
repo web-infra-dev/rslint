@@ -32,6 +32,7 @@ var PreferExportFromRule = rule.Rule{
 			}
 		}
 
+		wantsEdits := ctx.WantsEdits()
 		var imports []*ast.ImportClause
 		var requests moduleRequests
 		var localExports map[*ast.Node]localExport
@@ -61,7 +62,7 @@ var PreferExportFromRule = rule.Rule{
 					return
 				}
 				if decl.ModuleSpecifier != nil {
-					if ast.IsStringLiteral(decl.ModuleSpecifier) {
+					if wantsEdits && ast.IsStringLiteral(decl.ModuleSpecifier) {
 						requests.directExports = append(requests.directExports, decl)
 					}
 					return
@@ -89,12 +90,57 @@ var PreferExportFromRule = rule.Rule{
 					}
 				}
 			},
-			ast.KindImportEqualsDeclaration: func(node *ast.Node) {
+			// The linter traverses the source file's children, ending at EOF.
+			ast.KindEndOfFile: func(_ *ast.Node) {
+				if len(imports) == 0 || len(localExports) == 0 {
+					return
+				}
+				if names := reexportNames(imports, localExports); names != nil {
+					matches := findReexports(ctx, localExports, jsxNodes, names, checkUsedVariables, wantsEdits)
+					if len(matches) == 0 {
+						return
+					}
+					var compilerJSX *scopeanalysis.JSXRuntime
+					var getJSDocRefs func() *scopeanalysis.JSDocBindingIndex
+					if wantsEdits {
+						file, opts := ctx.SourceFile, program.FromContext(&ctx).Options()
+						requests.commonJS = opts != nil && ast.GetEmitModuleFormatOfFileWorker(file.FileName(), opts, program.FromContext(&ctx).SourceFileMetadata(file)) == core.ModuleKindCommonJS
+						var jsdocRefsLoaded bool
+						var jsdocRefs *scopeanalysis.JSDocBindingIndex
+						getJSDocRefs = func() *scopeanalysis.JSDocBindingIndex {
+							if !jsdocRefsLoaded {
+								jsdocRefsLoaded = true
+								if ast.IsInJSFile(ctx.SourceFile.AsNode()) && strings.Contains(ctx.SourceFile.Text(), "/**") {
+									index := scopeanalysis.NewJSDocBindingIndex(ctx)
+									for _, match := range matches {
+										index.Add(match.imported.ID)
+										if match.node.Kind == ast.KindVariableStatement {
+											index.Add(match.name)
+										}
+									}
+									jsdocRefs = &index
+								}
+							}
+							return jsdocRefs
+						}
+						if len(jsxNodes) > 0 {
+							runtime := scopeanalysis.CompilerJSXRuntimeFor(ctx)
+							compilerJSX = &runtime
+						}
+					}
+					for _, match := range matches {
+						reportReexport(ctx, match, &requests, hasDirectEval, compilerJSX, hasJSXFragment, getJSDocRefs)
+					}
+				}
+			},
+		}
+		if wantsEdits {
+			listeners[ast.KindImportEqualsDeclaration] = func(node *ast.Node) {
 				if ast.IsExternalModuleImportEqualsDeclaration(node) && !node.IsTypeOnly() {
 					requests.requires = append(requests.requires, node)
 				}
-			},
-			ast.KindCallExpression: func(node *ast.Node) {
+			}
+			listeners[ast.KindCallExpression] = func(node *ast.Node) {
 				// TypeScript erases assertions around the callee before emit.
 				callee := ast.SkipOuterExpressions(node.Expression(), ast.OEKAll)
 				if !ast.IsIdentifier(callee) {
@@ -106,40 +152,7 @@ var PreferExportFromRule = rule.Rule{
 				case "eval":
 					hasDirectEval = hasDirectEval || node.AsCallExpression().QuestionDotToken == nil
 				}
-			},
-			// The linter traverses the source file's children, ending at EOF.
-			ast.KindEndOfFile: func(_ *ast.Node) {
-				if len(imports) == 0 || len(localExports) == 0 {
-					return
-				}
-				if names := reexportNames(imports, localExports); names != nil {
-					matches := findReexports(ctx, localExports, jsxNodes, names, checkUsedVariables)
-					if len(matches) == 0 {
-						return
-					}
-					file, opts := ctx.SourceFile, program.FromContext(&ctx).Options()
-					requests.commonJS = opts != nil && ast.GetEmitModuleFormatOfFileWorker(file.FileName(), opts, program.FromContext(&ctx).SourceFileMetadata(file)) == core.ModuleKindCommonJS
-					var jsdocRefs *scopeanalysis.JSDocBindingIndex
-					if ast.IsInJSFile(ctx.SourceFile.AsNode()) && strings.Contains(ctx.SourceFile.Text(), "/**") {
-						index := scopeanalysis.NewJSDocBindingIndex(ctx)
-						for _, match := range matches {
-							index.Add(match.imported.ID)
-							if match.node.Kind == ast.KindVariableStatement {
-								index.Add(match.name)
-							}
-						}
-						jsdocRefs = &index
-					}
-					var compilerJSX *scopeanalysis.JSXRuntime
-					if len(jsxNodes) > 0 {
-						runtime := scopeanalysis.CompilerJSXRuntimeFor(ctx)
-						compilerJSX = &runtime
-					}
-					for _, match := range matches {
-						reportReexport(ctx, match, &requests, hasDirectEval, compilerJSX, hasJSXFragment, jsdocRefs)
-					}
-				}
-			},
+			}
 		}
 		if ctx.SourceFile.LanguageVariant == core.LanguageVariantJSX {
 			collectJSX := func(node *ast.Node) { jsxNodes = append(jsxNodes, node) }
@@ -228,7 +241,7 @@ func reexportNames(imports []*ast.ImportClause, localExports map[*ast.Node]local
 	return names
 }
 
-func findReexports(ctx rule.RuleContext, localExports map[*ast.Node]localExport, jsxNodes []*ast.Node, names map[string]struct{}, checkUsedVariables bool) []reexport {
+func findReexports(ctx rule.RuleContext, localExports map[*ast.Node]localExport, jsxNodes []*ast.Node, names map[string]struct{}, checkUsedVariables, wantsEdits bool) []reexport {
 	manager := scopeanalysis.References(ctx, names)
 	references := make(map[*scope.Variable][]*ast.Node)
 	for _, reference := range manager.References {
@@ -261,7 +274,7 @@ func findReexports(ctx rule.RuleContext, localExports map[*ast.Node]localExport,
 			}
 			source := first.DefNode.AsImportDeclaration().ModuleSpecifier
 			if source != nil && ast.IsStringLiteral(source) {
-				matches = appendReexports(&ctx, matches, bindings[:end], localExports, manager, references, jsxUses, checkUsedVariables)
+				matches = appendReexports(&ctx, matches, bindings[:end], localExports, manager, references, jsxUses, checkUsedVariables, wantsEdits)
 			}
 			bindings = bindings[end:]
 		}
@@ -296,7 +309,7 @@ func keepsRuntimeAlias(ctx *rule.RuleContext, use *ast.Node) bool {
 	return true
 }
 
-func appendReexports(ctx *rule.RuleContext, matches []reexport, bindings []*scope.Variable, localExports map[*ast.Node]localExport, manager *scope.Manager, references map[*scope.Variable][]*ast.Node, jsxUses map[*scope.Variable]jsxUse, checkUsedVariables bool) []reexport {
+func appendReexports(ctx *rule.RuleContext, matches []reexport, bindings []*scope.Variable, localExports map[*ast.Node]localExport, manager *scope.Manager, references map[*scope.Variable][]*ast.Node, jsxUses map[*scope.Variable]jsxUse, checkUsedVariables, wantsEdits bool) []reexport {
 	start := len(matches)
 	var referenceCount int
 	var hasUnusedBinding, keepsImport bool
@@ -312,7 +325,7 @@ func appendReexports(ctx *rule.RuleContext, matches []reexport, bindings []*scop
 		}
 		hasUnusedBinding = hasUnusedBinding || (len(uses) == 0 && !usedInJSX)
 		soleJSXUse := jsxUses[imported]
-		if (usedInJSX || !keepsImport) && !imported.IsTypeOnlyImport && slices.ContainsFunc(uses, func(use *ast.Node) bool {
+		if wantsEdits && (usedInJSX || !keepsImport) && !imported.IsTypeOnlyImport && slices.ContainsFunc(uses, func(use *ast.Node) bool {
 			_, exported := localExports[use]
 			return !exported && keepsRuntimeAlias(ctx, use)
 		}) {
@@ -458,7 +471,7 @@ func reportReexport(
 	hasDirectEval bool,
 	compilerJSX *scopeanalysis.JSXRuntime,
 	hasJSXFragment bool,
-	jsdocRefs *scopeanalysis.JSDocBindingIndex,
+	getJSDocRefs func() *scopeanalysis.JSDocBindingIndex,
 ) {
 	if match.node.Kind == ast.KindVariableStatement && hasAttachedJSDoc(ctx, match.node) {
 		return
@@ -468,6 +481,10 @@ func reportReexport(
 		Id:          "error",
 		Description: "Use `export…from` to re-export `" + name + "`.",
 		Data:        map[string]string{"exported": name},
+	}
+	if !ctx.WantsEdits() {
+		ctx.ReportNode(match.node, message)
+		return
 	}
 	// Direct eval may read a local binding without an identifier reference in
 	// the source. It can also observe the CommonJS exports object directly.
@@ -499,7 +516,7 @@ func reportReexport(
 	}
 	if match.suggest {
 		ctx.ReportNodeWithDeferredSuggestions(match.node, message, func() []rule.RuleSuggestion {
-			fixes := reexportFixes(ctx, match, requests, name, jsdocRefs)
+			fixes := reexportFixes(ctx, match, requests, name, getJSDocRefs)
 			if len(fixes) == 0 {
 				return nil
 			}
@@ -511,7 +528,7 @@ func reportReexport(
 		return
 	}
 	ctx.ReportNodeWithDeferredFixes(match.node, message, func() []rule.RuleFix {
-		return reexportFixes(ctx, match, requests, name, jsdocRefs)
+		return reexportFixes(ctx, match, requests, name, getJSDocRefs)
 	})
 }
 

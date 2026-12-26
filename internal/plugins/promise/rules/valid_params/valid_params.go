@@ -87,11 +87,22 @@ func calledMemberName(node *ast.Node) string {
 	return name.AsIdentifier().Text
 }
 
+var defaultOptions Options
+
+func getOptions(ctx rule.RuleContext, options []any) Options {
+	if len(options) == 0 {
+		return defaultOptions
+	}
+	return rule.CachedByOptions(ctx, options, func() Options {
+		return parseOptions(options)
+	})
+}
+
 var ValidParamsRule = rule.Rule{
 	Name:   "promise/valid-params",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		opts := parseOptions(options)
+		opts := getOptions(ctx, options)
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
 				if !promiseutil.IsPromiseLikeCall(node) {

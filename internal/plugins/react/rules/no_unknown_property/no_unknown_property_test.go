@@ -6,7 +6,11 @@ package no_unknown_property
 import (
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/react/rules/fixtures"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -620,4 +624,43 @@ func TestNoUnknownPropertyRule(t *testing.T) {
 			},
 		},
 	})
+}
+
+func TestNoUnknownPropertySettingsIsolation(t *testing.T) {
+	sharedCache := &rule.FileCache{Options: new(rule.OptionCache)}
+	sharedOpts := []any{map[string]any{"ignore": []any{"customProp"}}}
+
+	run := func(code string, settings map[string]any) int {
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/test.tsx",
+			PathKey:  "/test.tsx",
+		}, code, core.ScriptKindTSX)
+		count := 0
+		ctx := (rule.RuleContext{
+			SourceFile: sf,
+			Settings:   settings,
+		}).WithFileCache(sharedCache).WithReporter(NoUnknownPropertyRule.Name, rule.SeverityError, func(rule.RuleDiagnostic) {
+			count++
+		})
+		listeners := NoUnknownPropertyRule.Run(ctx, sharedOpts)
+		var walk func(*ast.Node) bool
+		walk = func(n *ast.Node) bool {
+			if fn := listeners[n.Kind]; fn != nil {
+				fn(n)
+			}
+			return n.ForEachChild(walk)
+		}
+		walk(sf.AsNode())
+		return count
+	}
+
+	// `precedence` is valid in React 19+ and unknown in React 18.
+	react18 := map[string]any{"react": map[string]any{"version": "18.2.0"}}
+	react19 := map[string]any{"react": map[string]any{"version": "19.0.0"}}
+	if got := run(`<link precedence="default" customProp="ok" />;`, react18); got != 1 {
+		t.Fatalf("react 18 got %d diagnostics, want 1", got)
+	}
+	if got := run(`<link precedence="default" customProp="ok" />;`, react19); got != 0 {
+		t.Fatalf("react 19 must not inherit react 18 settings via OptionCache, got %d diagnostics", got)
+	}
 }

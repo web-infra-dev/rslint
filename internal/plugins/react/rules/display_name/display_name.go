@@ -133,11 +133,12 @@ type nodeWalker struct {
 	nameToComponent map[string]*detectedComponent
 
 	// Top-level binding map: identifier name → its initializer (the RHS of
-	// `var X = ...`, `let X = ...`, `const X = ...`). Used as the fallback
-	// for deep `Mixins.Greetings.Hello.displayName` resolution when the
-	// TypeChecker isn't available; with TC, the resolver prefers
+	// `var X = ...`, `let X = ...`, `const X = ...`). Populated lazily only
+	// when deep `Mixins.Greetings.Hello.displayName` resolution needs the
+	// fallback; with TC, the resolver prefers
 	// `reactutil.ResolveIdentifierInitializer` which works in any scope.
-	topBindings map[string]*ast.Node
+	topBindings        map[string]*ast.Node
+	topBindingsIndexed bool
 
 	// contextObjects mirrors upstream's `contextObjects` Map keyed by the
 	// binding identifier of the createContext target.
@@ -173,6 +174,9 @@ func (w *nodeWalker) addComponent(node *ast.Node, bindingName string) *detectedC
 	}
 	if existing, ok := w.byNode[node]; ok {
 		if bindingName != "" {
+			if w.nameToComponent == nil {
+				w.nameToComponent = make(map[string]*detectedComponent)
+			}
 			if _, exists := w.nameToComponent[bindingName]; !exists {
 				w.nameToComponent[bindingName] = existing
 			}
@@ -181,9 +185,15 @@ func (w *nodeWalker) addComponent(node *ast.Node, bindingName string) *detectedC
 	}
 	trimmed := utils.TrimNodeTextRange(w.ctx.SourceFile, node)
 	entry := &detectedComponent{node: node, pos: trimmed.Pos()}
+	if w.byNode == nil {
+		w.byNode = make(map[*ast.Node]*detectedComponent)
+	}
 	w.byNode[node] = entry
 	w.order = append(w.order, entry)
 	if bindingName != "" {
+		if w.nameToComponent == nil {
+			w.nameToComponent = make(map[string]*detectedComponent)
+		}
 		if _, exists := w.nameToComponent[bindingName]; !exists {
 			w.nameToComponent[bindingName] = entry
 		}
@@ -686,8 +696,53 @@ func (w *nodeWalker) recordTopBinding(name string, init *ast.Node) {
 	if name == "" || init == nil {
 		return
 	}
+	if w.topBindings == nil {
+		w.topBindings = make(map[string]*ast.Node)
+	}
 	if _, exists := w.topBindings[name]; !exists {
 		w.topBindings[name] = init
+	}
+}
+
+func (w *nodeWalker) ensureTopBindings() {
+	if w.topBindingsIndexed {
+		return
+	}
+	w.topBindingsIndexed = true
+	sf := w.ctx.SourceFile
+	if sf == nil || sf.Statements == nil {
+		return
+	}
+	for _, stmt := range sf.Statements.Nodes {
+		switch stmt.Kind {
+		case ast.KindVariableStatement:
+			vs := stmt.AsVariableStatement()
+			if vs.DeclarationList == nil {
+				continue
+			}
+			for _, decl := range vs.DeclarationList.AsVariableDeclarationList().Declarations.Nodes {
+				vd := decl.AsVariableDeclaration()
+				name := vd.Name()
+				if name == nil || name.Kind != ast.KindIdentifier {
+					continue
+				}
+				if vd.Initializer != nil {
+					w.recordTopBinding(name.AsIdentifier().Text, vd.Initializer)
+				}
+			}
+		case ast.KindFunctionDeclaration:
+			fd := stmt.AsFunctionDeclaration()
+			name := fd.Name()
+			if name != nil && name.Kind == ast.KindIdentifier {
+				w.recordTopBinding(name.AsIdentifier().Text, stmt)
+			}
+		case ast.KindClassDeclaration:
+			cd := stmt.AsClassDeclaration()
+			name := cd.Name()
+			if name != nil && name.Kind == ast.KindIdentifier {
+				w.recordTopBinding(name.AsIdentifier().Text, stmt)
+			}
+		}
 	}
 }
 
@@ -719,8 +774,7 @@ func (w *nodeWalker) resolveAndMarkComponentRef(obj *ast.Node) bool {
 	var symbol *ast.Symbol
 	if w.ctx.Refs != nil {
 		symbol = w.ctx.Refs.Resolve(obj)
-	}
-	if symbol == nil && w.tc != nil {
+	} else if w.tc != nil {
 		symbol = w.tc.GetSymbolAtLocation(obj)
 	}
 	if symbol == nil {
@@ -809,6 +863,7 @@ func (w *nodeWalker) resolveDeepRelatedComponent(member *ast.Node) *ast.Node {
 	// just call through. When even that fails, drop to `topBindings`.
 	init := reactutil.ResolveIdentifierInitializer(cur, w.tc, w.scopes)
 	if init == nil {
+		w.ensureTopBindings()
 		root := cur.AsIdentifier().Text
 		if v, ok := w.topBindings[root]; ok {
 			init = v
@@ -932,70 +987,130 @@ func (w *nodeWalker) classifyAndRegisterCallExpression(n *ast.Node) {
 	w.addComponent(n, bindingNameForCallExpression(n))
 }
 
-// collect walks the source file once and registers every component node /
-// context object, plus indexes top-level bindings for later
-// MemberExpression resolution. Mirrors the per-listener semantics of
-// upstream's `Components.detect` plus `display-name`'s context-tracking
-// listeners.
-func (w *nodeWalker) collect() {
-	sf := w.ctx.SourceFile
-
-	// First pass — top-level binding index. Used to resolve
-	// `Mixins.Greetings.Hello.displayName = ...`-style deep references.
-	for _, stmt := range sf.Statements.Nodes {
-		switch stmt.Kind {
-		case ast.KindVariableStatement:
-			vs := stmt.AsVariableStatement()
-			if vs.DeclarationList == nil {
-				continue
-			}
-			for _, decl := range vs.DeclarationList.AsVariableDeclarationList().Declarations.Nodes {
-				vd := decl.AsVariableDeclaration()
-				name := vd.Name()
-				if name == nil || name.Kind != ast.KindIdentifier {
-					continue
+// listeners returns RuleListeners that piggyback on the linter's single
+// pre-order AST walk instead of traversing the SourceFile eagerly in Run.
+// Top-level bindings are indexed lazily only when deep member resolution needs
+// them, and VariableDeclaration/BinaryExpression listeners are omitted unless
+// checkContextObjects is active.
+func (w *nodeWalker) listeners() rule.RuleListeners {
+	visitClass := func(n *ast.Node) {
+		if reactutil.ExtendsReactComponent(n, w.pragma) {
+			entry := w.addComponent(n, bindingNameForClass(n))
+			if entry != nil {
+				if !w.opts.IgnoreTranspilerName && hasTranspilerNameForClass(n) {
+					entry.hasDisplayName = true
 				}
-				if vd.Initializer != nil {
-					w.recordTopBinding(name.AsIdentifier().Text, vd.Initializer)
+				if findClassMemberDisplayName(n) {
+					entry.hasDisplayName = true
 				}
-			}
-		case ast.KindFunctionDeclaration:
-			fd := stmt.AsFunctionDeclaration()
-			name := fd.Name()
-			if name != nil && name.Kind == ast.KindIdentifier {
-				w.recordTopBinding(name.AsIdentifier().Text, stmt)
-			}
-		case ast.KindClassDeclaration:
-			cd := stmt.AsClassDeclaration()
-			name := cd.Name()
-			if name != nil && name.Kind == ast.KindIdentifier {
-				w.recordTopBinding(name.AsIdentifier().Text, stmt)
 			}
 		}
 	}
 
-	// Second pass — visit every node, register components and contexts,
-	// and apply the various display-name-marker listeners.
-	var visit ast.Visitor
-	visit = func(n *ast.Node) bool {
-		if n == nil {
-			return false
+	visitMethodLike := func(n *ast.Node) {
+		// Object-literal shorthand-method classification — when the
+		// shorthand method itself classifies as a stateless React
+		// component (capitalized owner key, returns JSX, not in a
+		// disqualifying position). Excludes class-body members
+		// (handled by the ClassDeclaration / ClassExpression arm).
+		if n.Parent != nil && n.Parent.Kind != ast.KindObjectLiteralExpression {
+			return
 		}
-		switch n.Kind {
-		case ast.KindClassDeclaration, ast.KindClassExpression:
-			if reactutil.ExtendsReactComponent(n, w.pragma) {
-				entry := w.addComponent(n, bindingNameForClass(n))
-				if entry != nil {
-					if !w.opts.IgnoreTranspilerName && hasTranspilerNameForClass(n) {
-						entry.hasDisplayName = true
-					}
-					if findClassMemberDisplayName(n) {
-						entry.hasDisplayName = true
-					}
+		w.classifyAndRegisterFunctionLike(n)
+		// A registered shorthand method carries its own transpiler-
+		// derivable name. Its object, rather than the method itself,
+		// would be the argument of a component wrapper.
+		if !w.opts.IgnoreTranspilerName {
+			if entry, ok := w.byNode[n]; ok {
+				entry.hasDisplayName = true
+			}
+		}
+	}
+
+	visitFunctionLike := func(n *ast.Node) {
+		w.classifyAndRegisterFunctionLike(n)
+		// Mark the FunctionLike's component when its transpiler-derivable
+		// name is in scope. Upstream's listener does
+		// `if (components.get(node)) markDisplayNameAsDeclared(node)` —
+		// `components.get(fn)` only resolves when `fn` itself was the
+		// registered component. When `getStatelessComponent(fn)`
+		// redirected to an outer pragma-wrapper, `components.get(fn)`
+		// returns undefined and no mark happens. Mirror that: only mark
+		// when the FunctionLike was registered without a wrapper redirect
+		// (i.e. `outermostWrapperCall` returned nil for this FN).
+		if !w.opts.IgnoreTranspilerName && w.hasTranspilerNameForFunctionLike(n) {
+			if w.outermostWrapperCall(n) == nil {
+				if entry, ok := w.byNode[n]; ok {
+					entry.hasDisplayName = true
 				}
 			}
+		}
+	}
 
-		case ast.KindObjectLiteralExpression:
+	visitMemberAccess := func(n *ast.Node) {
+		// `foo.displayName` and `foo["displayName"]` references — mark
+		// the related component. Both AST kinds carry an Identifier
+		// (or string-literal) "name"; upstream's listener fires on
+		// ESTree's unified `MemberExpression` for both.
+		var memberKey *ast.Node
+		var memberObject *ast.Node
+		if n.Kind == ast.KindPropertyAccessExpression {
+			pa := n.AsPropertyAccessExpression()
+			memberKey = pa.Name()
+			memberObject = ast.SkipParentheses(pa.Expression)
+		} else {
+			ea := n.AsElementAccessExpression()
+			memberKey = ea.ArgumentExpression
+			memberObject = ast.SkipParentheses(ea.Expression)
+		}
+		if !isDisplayNameKey(memberKey) {
+			return
+		}
+		if len(w.byNode) == 0 && len(w.contextObjects) == 0 {
+			return
+		}
+		obj := memberObject
+		// Context-object case: `Hello.displayName = "..."` where
+		// `Hello = createContext(...)`.
+		if w.checkContextObjects && obj.Kind == ast.KindIdentifier {
+			if ctxEntry, ok := w.contextObjects[obj.AsIdentifier().Text]; ok {
+				ctxEntry.hasDisplayName = true
+			}
+		}
+		// Component case: `Foo.displayName = ...`. Try TC-aware
+		// resolution first (handles cross-scope bindings precisely);
+		// fall back to the syntactic indexes when TC is unavailable
+		// or doesn't resolve. The TC path mirrors upstream's
+		// `getRelatedComponent` ↔ ESLint scope manager interaction.
+		if w.resolveAndMarkComponentRef(obj) {
+			return
+		}
+		// Fallback 1 (syntactic): `nameToComponent` first-discovered
+		// match. Coarse but works without a TypeChecker.
+		if obj.Kind == ast.KindIdentifier {
+			if entry, ok := w.nameToComponent[obj.AsIdentifier().Text]; ok {
+				entry.hasDisplayName = true
+				return
+			}
+		}
+		// Fallback 2: deep path case (`Mixins.Greetings.Hello.displayName = ...`).
+		// Only the dot-access form is supported (mirrors upstream's
+		// `getRelatedComponent` MemberExpression walk through `.object`
+		// chains; bracket-access shapes don't appear in real-world
+		// React APIs and upstream doesn't probe them).
+		if n.Kind == ast.KindPropertyAccessExpression {
+			if leaf := w.resolveDeepRelatedComponent(n); leaf != nil {
+				if entry, ok := w.byNode[leaf]; ok {
+					entry.hasDisplayName = true
+				}
+			}
+		}
+	}
+
+	listeners := rule.RuleListeners{
+		ast.KindClassDeclaration: visitClass,
+		ast.KindClassExpression:  visitClass,
+		ast.KindObjectLiteralExpression: func(n *ast.Node) {
 			if reactutil.IsCreateReactClassObjectArg(n, w.pragma, w.createClass) {
 				entry := w.addComponent(n, bindingNameForObjectExpression(n))
 				if entry != nil {
@@ -1007,50 +1122,14 @@ func (w *nodeWalker) collect() {
 					}
 				}
 			}
-
-		case ast.KindMethodDeclaration,
-			ast.KindGetAccessor,
-			ast.KindSetAccessor:
-			// Object-literal shorthand-method classification — when the
-			// shorthand method itself classifies as a stateless React
-			// component (capitalized owner key, returns JSX, not in a
-			// disqualifying position). Excludes class-body members
-			// (handled by the ClassDeclaration / ClassExpression arm).
-			if n.Parent != nil && n.Parent.Kind != ast.KindObjectLiteralExpression {
-				break
-			}
-			w.classifyAndRegisterFunctionLike(n)
-			// A registered shorthand method carries its own transpiler-
-			// derivable name. Its object, rather than the method itself,
-			// would be the argument of a component wrapper.
-			if !w.opts.IgnoreTranspilerName {
-				if entry, ok := w.byNode[n]; ok {
-					entry.hasDisplayName = true
-				}
-			}
-
-		case ast.KindFunctionDeclaration,
-			ast.KindFunctionExpression,
-			ast.KindArrowFunction:
-			w.classifyAndRegisterFunctionLike(n)
-			// Mark the FunctionLike's component when its transpiler-derivable
-			// name is in scope. Upstream's listener does
-			// `if (components.get(node)) markDisplayNameAsDeclared(node)` —
-			// `components.get(fn)` only resolves when `fn` itself was the
-			// registered component. When `getStatelessComponent(fn)`
-			// redirected to an outer pragma-wrapper, `components.get(fn)`
-			// returns undefined and no mark happens. Mirror that: only mark
-			// when the FunctionLike was registered without a wrapper redirect
-			// (i.e. `outermostWrapperCall` returned nil for this FN).
-			if !w.opts.IgnoreTranspilerName && w.hasTranspilerNameForFunctionLike(n) {
-				if w.outermostWrapperCall(n) == nil {
-					if entry, ok := w.byNode[n]; ok {
-						entry.hasDisplayName = true
-					}
-				}
-			}
-
-		case ast.KindCallExpression:
+		},
+		ast.KindMethodDeclaration:   visitMethodLike,
+		ast.KindGetAccessor:         visitMethodLike,
+		ast.KindSetAccessor:         visitMethodLike,
+		ast.KindFunctionDeclaration: visitFunctionLike,
+		ast.KindFunctionExpression:  visitFunctionLike,
+		ast.KindArrowFunction:       visitFunctionLike,
+		ast.KindCallExpression: func(n *ast.Node) {
 			w.classifyAndRegisterCallExpression(n)
 			// Upstream CallExpression listener: when the wrapper's first
 			// argument is a FunctionLike, register the wrapper call as a
@@ -1064,17 +1143,17 @@ func (w *nodeWalker) collect() {
 			// is the one that needs the transpiler-name check).
 			call := n.AsCallExpression()
 			if call.Arguments == nil || len(call.Arguments.Nodes) == 0 {
-				break
+				return
 			}
 			inner := reactutil.SkipExpressionWrappers(call.Arguments.Nodes[0])
 			if inner == nil {
-				break
+				return
 			}
 			if inner.Kind != ast.KindFunctionExpression && inner.Kind != ast.KindArrowFunction {
-				break
+				return
 			}
 			if !w.matchesComponentWrapper(n, inner) {
-				break
+				return
 			}
 			isWrappedInAnother := false
 			if outer := reactutil.SkipExpressionWrappersUp(n); outer != nil && outer.Kind == ast.KindCallExpression {
@@ -1087,107 +1166,79 @@ func (w *nodeWalker) collect() {
 					entry.hasDisplayName = true
 				}
 			}
+		},
+		ast.KindPropertyAccessExpression: visitMemberAccess,
+		ast.KindElementAccessExpression:  visitMemberAccess,
+		ast.KindEndOfFile: func(_ *ast.Node) {
+			// Report missing displayNames in source order — mirrors upstream's
+			// `values(list).filter(...).forEach(reportMissingDisplayName)`.
+			for _, comp := range w.order {
+				if comp.hasDisplayName {
+					continue
+				}
+				if w.nestedMemoSupported && w.isNestedMemo(comp.node) {
+					continue
+				}
+				if w.isShadowedComponent(comp.node) {
+					continue
+				}
+				w.ctx.ReportRange(reportRangeFor(w.ctx, comp.node), rule.RuleMessage{
+					Id:          "noDisplayName",
+					Description: "Component definition is missing display name",
+				})
+			}
+			// Report missing displayNames for context objects — preserve
+			// declaration order via a stable sort by source position.
+			if w.checkContextObjects && len(w.contextObjects) > 0 {
+				reportContextObjects(w.ctx, w)
+			}
+		},
+	}
 
-		case ast.KindPropertyAccessExpression, ast.KindElementAccessExpression:
-			// `foo.displayName` and `foo["displayName"]` references — mark
-			// the related component. Both AST kinds carry an Identifier
-			// (or string-literal) "name"; upstream's listener fires on
-			// ESTree's unified `MemberExpression` for both.
-			var memberKey *ast.Node
-			var memberObject *ast.Node
-			if n.Kind == ast.KindPropertyAccessExpression {
-				pa := n.AsPropertyAccessExpression()
-				memberKey = pa.Name()
-				memberObject = ast.SkipParentheses(pa.Expression)
-			} else {
-				ea := n.AsElementAccessExpression()
-				memberKey = ea.ArgumentExpression
-				memberObject = ast.SkipParentheses(ea.Expression)
-			}
-			if !isDisplayNameKey(memberKey) {
-				break
-			}
-			obj := memberObject
-			// Context-object case: `Hello.displayName = "..."` where
-			// `Hello = createContext(...)`.
-			if w.checkContextObjects && obj.Kind == ast.KindIdentifier {
-				if ctxEntry, ok := w.contextObjects[obj.AsIdentifier().Text]; ok {
-					ctxEntry.hasDisplayName = true
-				}
-			}
-			// Component case: `Foo.displayName = ...`. Try TC-aware
-			// resolution first (handles cross-scope bindings precisely);
-			// fall back to the syntactic indexes when TC is unavailable
-			// or doesn't resolve. The TC path mirrors upstream's
-			// `getRelatedComponent` ↔ ESLint scope manager interaction.
-			if w.resolveAndMarkComponentRef(obj) {
-				break
-			}
-			// Fallback 1 (syntactic): `nameToComponent` first-discovered
-			// match. Coarse but works without a TypeChecker.
-			if obj.Kind == ast.KindIdentifier {
-				if entry, ok := w.nameToComponent[obj.AsIdentifier().Text]; ok {
-					entry.hasDisplayName = true
-					break
-				}
-			}
-			// Fallback 2: deep path case (`Mixins.Greetings.Hello.displayName = ...`).
-			// Only the dot-access form is supported (mirrors upstream's
-			// `getRelatedComponent` MemberExpression walk through `.object`
-			// chains; bracket-access shapes don't appear in real-world
-			// React APIs and upstream doesn't probe them).
-			if n.Kind == ast.KindPropertyAccessExpression {
-				if leaf := w.resolveDeepRelatedComponent(n); leaf != nil {
-					if entry, ok := w.byNode[leaf]; ok {
-						entry.hasDisplayName = true
-					}
-				}
-			}
-
-		case ast.KindVariableDeclaration:
-			if !w.checkContextObjects {
-				break
-			}
+	if w.checkContextObjects {
+		listeners[ast.KindVariableDeclaration] = func(n *ast.Node) {
 			vd := n.AsVariableDeclaration()
 			if vd.Initializer == nil {
-				break
+				return
 			}
 			name := vd.Name()
 			if name == nil || name.Kind != ast.KindIdentifier {
-				break
+				return
 			}
 			if resolveCreateContextCall(vd.Initializer) {
+				if w.contextObjects == nil {
+					w.contextObjects = make(map[string]*contextEntry)
+				}
 				w.contextObjects[name.AsIdentifier().Text] = &contextEntry{node: n}
 			}
-
-		case ast.KindBinaryExpression:
-			if !w.checkContextObjects {
-				break
-			}
+		}
+		listeners[ast.KindBinaryExpression] = func(n *ast.Node) {
 			bin := n.AsBinaryExpression()
 			if bin.OperatorToken == nil || bin.OperatorToken.Kind != ast.KindEqualsToken {
-				break
+				return
 			}
 			left := ast.SkipParentheses(bin.Left)
 			if left.Kind != ast.KindIdentifier {
-				break
+				return
 			}
 			if !resolveCreateContextCall(bin.Right) {
-				break
+				return
 			}
 			// Record only when the assignment is a top-level expression
 			// statement, mirroring upstream's `ExpressionStatement`
 			// listener entry point.
 			parent := n.Parent
 			if parent == nil || parent.Kind != ast.KindExpressionStatement {
-				break
+				return
+			}
+			if w.contextObjects == nil {
+				w.contextObjects = make(map[string]*contextEntry)
 			}
 			w.contextObjects[left.AsIdentifier().Text] = &contextEntry{node: parent}
 		}
-		n.ForEachChild(visit)
-		return false
 	}
-	sf.Node.ForEachChild(visit)
+
+	return listeners
 }
 
 // isShadowedComponent reports whether the wrapper identifier (`React`,
@@ -1484,39 +1535,8 @@ var DisplayNameRule = rule.Rule{
 			scopes:              scopeAnalysis.For(ctx),
 			checkContextObjects: checkContextObjects,
 			nestedMemoSupported: nestedMemoSupported,
-			byNode:              map[*ast.Node]*detectedComponent{},
-			nameToComponent:     map[string]*detectedComponent{},
-			topBindings:         map[string]*ast.Node{},
-			contextObjects:      map[string]*contextEntry{},
 		}
-		w.collect()
-
-		// Report missing displayNames in source order — mirrors upstream's
-		// `values(list).filter(...).forEach(reportMissingDisplayName)`.
-		for _, comp := range w.order {
-			if comp.hasDisplayName {
-				continue
-			}
-			if w.nestedMemoSupported && w.isNestedMemo(comp.node) {
-				continue
-			}
-			if w.isShadowedComponent(comp.node) {
-				continue
-			}
-			ctx.ReportRange(reportRangeFor(ctx, comp.node), rule.RuleMessage{
-				Id:          "noDisplayName",
-				Description: "Component definition is missing display name",
-			})
-		}
-		// Report missing displayNames for context objects — preserve
-		// declaration order via a stable iteration (Go's `range` over map
-		// is intentionally randomized; we recover order by replaying the
-		// source-file walk).
-		if checkContextObjects {
-			reportContextObjects(ctx, w)
-		}
-
-		return rule.RuleListeners{}
+		return w.listeners()
 	},
 }
 

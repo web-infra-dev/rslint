@@ -99,8 +99,19 @@ var EmptyBraceSpacesRule = rule.Rule{
 	Name:   "unicorn/empty-brace-spaces",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		sourceText := ctx.SourceFile.Text()
 		check := func(node *ast.Node) {
 			if isStaticBlockBody(node) || hasChildren(node) {
+				return
+			}
+
+			end := node.End()
+			if end <= 0 || end > len(sourceText) || sourceText[end-1] != '}' {
+				return
+			}
+			// 2-byte `{}` fast path: no characters exist between `{` and `}`,
+			// so skip scanning tokens for the common formatted empty-braces case.
+			if end >= 2 && end-2 >= node.Pos() && sourceText[end-2] == '{' {
 				return
 			}
 
@@ -108,7 +119,7 @@ var EmptyBraceSpacesRule = rule.Rule{
 			if !ok {
 				return
 			}
-			if !isWhitespaceOnly(ctx.SourceFile.Text()[inner.Pos():inner.End()]) {
+			if !isWhitespaceOnly(sourceText[inner.Pos():inner.End()]) {
 				return
 			}
 

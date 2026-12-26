@@ -186,26 +186,42 @@ func parseAdditionalHooks(options []any, settings map[string]interface{}) *esreg
 }
 
 func sourceMayUseHooks(sourceFile *ast.SourceFile) bool {
-	// Hook names have an open-ended prefix, so the compiler's exact-name
-	// HasIdentifier lookup cannot answer this gate. Stop at the first matching
-	// identifier, including normalized escapes and property-access names.
+	// Hook names have an open-ended prefix (`use` or `use[A-Z0-9]...`), so the
+	// compiler's exact-name lookup cannot answer this gate. Scan source text
+	// without allocating or walking the AST: reject words like `user`/`reuse`
+	// at ASCII boundaries and fall back conservatively on Unicode `\u` escapes
+	// or syntax diagnostics.
 	if sourceFile == nil || sourceFile.AsNode().Kind != ast.KindSourceFile {
 		return true
 	}
-	var visit func(*ast.Node) bool
-	visit = func(node *ast.Node) bool {
-		if node.Kind == ast.KindIdentifier && hasHookNameShape(node.AsIdentifier().Text) {
-			return true
+	if len(sourceFile.Diagnostics()) != 0 {
+		return true
+	}
+	text := sourceFile.Text()
+	offset := 0
+	for {
+		rel := strings.Index(text[offset:], "use")
+		if rel < 0 {
+			break
 		}
-		if ast.IsElementAccessExpression(node) {
-			key := ast.SkipParentheses(node.AsElementAccessExpression().ArgumentExpression)
-			if key != nil && ast.IsStringLiteralLike(key) && hasHookNameShape(key.Text()) {
+		idx := offset + rel
+		end := idx + 3
+		if idx == 0 || !isASCIIIdentPart(text[idx-1]) {
+			if end == len(text) {
+				return true
+			}
+			next := text[end]
+			if (next < 'a' || next > 'z') && next != '_' && next != '$' {
 				return true
 			}
 		}
-		return node.ForEachChild(visit)
+		offset = idx + 1
 	}
-	return visit(sourceFile.AsNode())
+	return strings.Contains(text, `\u`)
+}
+
+func isASCIIIdentPart(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '$'
 }
 
 func hasHookNameShape(name string) bool {
@@ -405,8 +421,7 @@ func resolveBinding(ctx rule.RuleContext, idNode *ast.Node) (*ast.Node, bool) {
 	var sym *ast.Symbol
 	if ctx.Refs != nil {
 		sym = ctx.Refs.Resolve(idNode)
-	}
-	if sym == nil && ctx.TypeChecker != nil {
+	} else if ctx.TypeChecker != nil {
 		sym = utils.GetReferenceSymbol(idNode, ctx.TypeChecker)
 	}
 	if sym == nil {

@@ -78,7 +78,15 @@ func TestPropTypesRuleExtras(t *testing.T) {
 			{Code: "import React from 'react'; const Hello: React.FC = props => <div />;", Tsx: true},
 			// Computed element-access reads (template, boolean, null, regex) are skipped upstream.
 			{Code: "function Hello(props) { return <div>{props[`foo`]}{props[true]}{props[false]}{props[null]}{props[/a/gi]}</div>; }", Tsx: true},
+			// TypeAlias / Interface declared AFTER component and BEFORE component both resolve at EndOfFile.
+			{Code: `function Hello(props: LaterProps) { return <div>{props.name}</div>; } type LaterProps = { name: string };`, Tsx: true},
+			{Code: `function Hello(props: LaterInterface) { return <div>{props.name}</div>; } interface LaterInterface { name: string }`, Tsx: true},
 		}, []rule_tester.InvalidTestCase{
+			// Hoisted propTypes BinaryExpression BEFORE component declaration still binds and reports missing sibling props.
+			{Code: `Hello.propTypes = { name: PropTypes.string }; function Hello(props) { return <div>{props.name}{props.missing}</div>; }`, Tsx: true, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "missingPropType", Message: `'missing' is missing in props validation`}}},
+			// TypeAlias / Interface declared BEFORE component is never skipped when len(comps) == 0.
+			{Code: `type EarlyProps = { name: string }; function Hello(props: EarlyProps) { return <div>{props.name}{props.missing}</div>; }`, Tsx: true, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "missingPropType", Message: `'missing' is missing in props validation`}}},
+			{Code: `interface EarlyInterface { name: string } function Hello(props: EarlyInterface) { return <div>{props.name}{props.missing}</div>; }`, Tsx: true, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "missingPropType", Message: `'missing' is missing in props validation`}}},
 			{Code: `function Hello(props) { return <div>{props[0]}</div>; }`, Tsx: true, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "missingPropType", Message: `'0' is missing in props validation`}}},
 			{Code: `function Hello({ user }) { return <div>{user.name}</div>; } Hello.propTypes = { user: PropTypes.shape({}) };`, Tsx: true, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "missingPropType"}}},
 			{Code: `function Hello(props) { return <div>{props.missing}</div>; }`, Tsx: true, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "missingPropType"}}},

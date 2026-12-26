@@ -1000,5 +1000,37 @@ setTimeout(foo || bar, 500);
 				},
 			},
 		},
+		// Escaped identifiers and string keys must not be bypassed by SourceFileMayHaveAnyIdentifier guard.
+		// cspell:ignore imeout
+		{
+			Code: `set\u0054imeout('x = 1', 0);`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "noImpliedEvalError",
+					Line:      1,
+					Column:    17,
+				},
+			},
+		},
+		{
+			Code: `window['set\x54imeout']('x = 1', 0);`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "noImpliedEvalError",
+					Line:      1,
+					Column:    25,
+				},
+			},
+		},
+		{
+			Code: `globalThis['\u0046unction']('return 1');`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "noFunctionConstructor",
+					Line:      1,
+					Column:    1,
+				},
+			},
+		},
 	})
 }
