@@ -3,6 +3,8 @@ package program_test
 import (
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -388,4 +390,191 @@ func programForImport(t *testing.T, files map[string]string, fileName string) (*
 	}
 	t.Fatalf("%s has no import declaration", fileName)
 	return nil, nil, nil
+}
+
+func TestResolveModuleTargetAndFromPath(t *testing.T) {
+	t.Parallel()
+
+	files := map[string]string{
+		"/entry.ts":  `import { value } from "./target";`,
+		"/target.ts": `export const value = 1;`,
+	}
+	p, entry, spec := programForImport(t, files, "/entry.ts")
+	targetFile := p.GetSourceFile("/target.ts")
+	if targetFile == nil {
+		t.Fatal("missing /target.ts")
+	}
+
+	// Tracked ResolveModuleTarget records external FS read and returns full metadata.
+	var targetTracker lintprogram.ExternalReadTracker
+	tracked := p.WithExternalReadTracker(&targetTracker)
+	resolved := tracked.ResolveModuleTarget(entry, modules.SourceFromSpecifier(spec))
+	if !resolved.Resolved || !resolved.InUniverse || resolved.ContentMapperStub {
+		t.Fatalf("ResolveModuleTarget = %+v, want resolved in-universe non-stub", resolved)
+	}
+	if resolved.TargetPathKey != targetFile.PathKey() || resolved.TargetFileName != targetFile.FileName().AsString() {
+		t.Fatalf("ResolveModuleTarget identity = (%q, %q), want (%q, %q)", resolved.TargetPathKey, resolved.TargetFileName, targetFile.PathKey(), targetFile.FileName().AsString())
+	}
+	if !targetTracker.ObservedExternalFS() {
+		t.Fatal("ResolveModuleTarget did not notify ExternalReadTracker")
+	}
+
+	// Foreign origin must be rejected without mutating the tracker.
+	_, foreignEntry, foreignSpec := programForImport(t, files, "/entry.ts")
+	var foreignTracker lintprogram.ExternalReadTracker
+	foreignTracked := p.WithExternalReadTracker(&foreignTracker)
+	if got := foreignTracked.ResolveModuleTarget(foreignEntry, modules.SourceFromSpecifier(foreignSpec)); got.Resolved {
+		t.Fatalf("foreign origin resolved unexpectedly: %+v", got)
+	}
+	if foreignTracker.ObservedExternalFS() {
+		t.Fatal("rejected foreign origin must not notify ExternalReadTracker")
+	}
+
+	// ResolveModuleFromPath matches ResolveModuleTarget and notifies tracker.
+	var fromPathTracker lintprogram.ExternalReadTracker
+	fromPathTracked := p.WithExternalReadTracker(&fromPathTracker)
+	mode := p.ResolutionMode(entry, spec)
+	byPath := fromPathTracked.ResolveModuleFromPath(entry.PathKey(), entry.FileName().AsString(), "./target", mode)
+	if byPath != resolved {
+		t.Fatalf("ResolveModuleFromPath = %+v, want %+v", byPath, resolved)
+	}
+	if !fromPathTracker.ObservedExternalFS() {
+		t.Fatal("ResolveModuleFromPath did not notify ExternalReadTracker")
+	}
+
+	// Fallback when originPath is not in universe but originFileName is provided.
+	byFallbackOrigin := p.ResolveModuleFromPath("", "/virtual-sibling.ts", "./target", mode)
+	if !byFallbackOrigin.Resolved || !byFallbackOrigin.InUniverse || byFallbackOrigin.TargetPathKey != targetFile.PathKey() {
+		t.Fatalf("ResolveModuleFromPath fallback origin = %+v, want resolved target", byFallbackOrigin)
+	}
+}
+
+func TestCachedUniverseFileAndCachedByUniverse(t *testing.T) {
+	t.Parallel()
+
+	files := map[string]string{
+		"/entry.ts":  `import { value } from "./target";`,
+		"/target.ts": `export const value = 1;`,
+		"/broken.ts": `export const = ;`,
+	}
+	fs := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), files)
+	p, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
+		RootFileNames: []string{"/entry.ts", "/target.ts", "/broken.ts"},
+		Host:          hostfs.CreateCompilerHost("/", fs),
+		CompilerOptions: &core.CompilerOptions{
+			NoLib:            core.TSTrue,
+			Module:           core.ModuleKindESNext,
+			ModuleResolution: core.ModuleResolutionKindBundler,
+		},
+		SingleThreaded: true,
+	})
+	if err != nil {
+		t.Fatalf("NewFromRoots: %v", err)
+	}
+	entry := p.GetSourceFile("/entry.ts")
+	broken := p.GetSourceFile("/broken.ts")
+	if entry == nil || broken == nil {
+		t.Fatal("missing /entry.ts or /broken.ts")
+	}
+
+	type testKind struct{}
+	type summary struct {
+		pathKey tspath.PathKey
+		broken  bool
+		mode    core.ResolutionMode
+	}
+
+	var calls atomic.Int32
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			got, ok := lintprogram.CachedUniverseFile(p, testKind{}, entry.PathKey(), func(view lintprogram.UniverseFileView) summary {
+				calls.Add(1)
+				var mode core.ResolutionMode
+				if view.File.Statements != nil && len(view.File.Statements.Nodes) > 0 {
+					mode = view.ResolutionMode(view.File.Statements.Nodes[0].AsImportDeclaration().ModuleSpecifier)
+				}
+				return summary{
+					pathKey: view.PathKey,
+					broken:  view.HasSyntacticDiagnostics,
+					mode:    mode,
+				}
+			})
+			if !ok || got.pathKey != entry.PathKey() || got.broken {
+				t.Errorf("CachedUniverseFile(entry) = (%+v, %v)", got, ok)
+			}
+		})
+	}
+	wg.Wait()
+	if calls.Load() != 1 {
+		t.Fatalf("extract ran %d times, want 1", calls.Load())
+	}
+
+	brokenSummary, ok := lintprogram.CachedUniverseFile(p, testKind{}, broken.PathKey(), func(view lintprogram.UniverseFileView) summary {
+		return summary{pathKey: view.PathKey, broken: view.HasSyntacticDiagnostics}
+	})
+	if !ok || !brokenSummary.broken {
+		t.Fatalf("CachedUniverseFile(broken) = (%+v, %v), want broken=true", brokenSummary, ok)
+	}
+
+	if _, ok := lintprogram.CachedUniverseFile(p, testKind{}, tspath.PathKey("/missing.ts"), func(lintprogram.UniverseFileView) summary {
+		t.Error("extract must not run for missing pathKey")
+		return summary{}
+	}); ok {
+		t.Fatal("missing pathKey must return ok=false")
+	}
+
+	var nilProgram *lintprogram.Program
+	if _, ok := lintprogram.CachedUniverseFile(nilProgram, testKind{}, entry.PathKey(), func(lintprogram.UniverseFileView) summary {
+		t.Error("extract must not run for nil Program")
+		return summary{}
+	}); ok {
+		t.Fatal("nil Program must return ok=false")
+	}
+
+	type universeKey struct{}
+	var universeCalls atomic.Int32
+	for range 4 {
+		val := lintprogram.CachedByUniverse(p, universeKey{}, func() int {
+			return int(universeCalls.Add(1))
+		})
+		if val != 1 {
+			t.Fatalf("CachedByUniverse returned %d, want 1", val)
+		}
+	}
+	if universeCalls.Load() != 1 {
+		t.Fatalf("CachedByUniverse build ran %d times, want 1", universeCalls.Load())
+	}
+
+	// Verify ExternalReadTracker propagation on lock-free universeFiles hits:
+	// a pure extractor does not mark external FS reads, while one that reads FS
+	// propagates ObservedExternalFS to subsequent tracked cache-hit readers.
+	type pureKind struct{}
+	var pureTracker1, pureTracker2 lintprogram.ExternalReadTracker
+	if _, ok := lintprogram.CachedUniverseFile(p.WithExternalReadTracker(&pureTracker1), pureKind{}, entry.PathKey(), func(view lintprogram.UniverseFileView) tspath.PathKey {
+		return view.PathKey
+	}); !ok || pureTracker1.ObservedExternalFS() {
+		t.Fatalf("pure CachedUniverseFile unexpectedly marked external FS read")
+	}
+	if _, ok := lintprogram.CachedUniverseFile(p.WithExternalReadTracker(&pureTracker2), pureKind{}, entry.PathKey(), func(lintprogram.UniverseFileView) tspath.PathKey {
+		t.Error("cached pure entry should not rebuild")
+		return ""
+	}); !ok || pureTracker2.ObservedExternalFS() {
+		t.Fatalf("pure CachedUniverseFile hit unexpectedly marked external FS read")
+	}
+
+	type externalKind struct{}
+	var extTracker1, extTracker2 lintprogram.ExternalReadTracker
+	tracked1 := p.WithExternalReadTracker(&extTracker1)
+	if _, ok := lintprogram.CachedUniverseFile(tracked1, externalKind{}, entry.PathKey(), func(view lintprogram.UniverseFileView) bool {
+		return tracked1.FileExists(view.File.FileName().AsString())
+	}); !ok || !extTracker1.ObservedExternalFS() {
+		t.Fatalf("external CachedUniverseFile did not record external FS read")
+	}
+	if _, ok := lintprogram.CachedUniverseFile(p.WithExternalReadTracker(&extTracker2), externalKind{}, entry.PathKey(), func(lintprogram.UniverseFileView) bool {
+		t.Error("cached external entry should not rebuild")
+		return false
+	}); !ok || !extTracker2.ObservedExternalFS() {
+		t.Fatalf("external CachedUniverseFile hit did not propagate external FS read")
+	}
 }

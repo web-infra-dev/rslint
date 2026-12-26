@@ -7,6 +7,18 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils/modules"
 )
 
+// ResolvedModuleTarget describes the result of resolving a module specifier
+// without exposing or retaining the target's *ast.SourceFile.
+type ResolvedModuleTarget struct {
+	ResolvedPath      string
+	TargetFileName    string
+	TargetPathKey     tspath.PathKey
+	TargetMetadata    ast.SourceFileMetaData
+	InUniverse        bool
+	ContentMapperStub bool
+	Resolved          bool
+}
+
 // ResolveModule resolves a module specifier under this Program's compiler
 // options. It returns the resolved path and, when the resolved source belongs
 // to the Program universe, its exact AST generation. A resolved path outside
@@ -32,6 +44,105 @@ func (p *Program) ResolveModule(sourceFile *ast.SourceFile, source modules.Sourc
 		return "", nil, false
 	}
 	return p.resolveModuleNameAt(sourceFile, moduleSpecifier.Text(), moduleSpecifier)
+}
+
+// ResolveModuleTarget resolves source from origin without returning an
+// *ast.SourceFile handle, preserving target identity, metadata, and content-
+// mapper stub status for AST-free cross-file summaries.
+func (p *Program) ResolveModuleTarget(origin *ast.SourceFile, source modules.Source) ResolvedModuleTarget {
+	moduleSpecifier := source.Specifier()
+	if !p.IsValid() || !p.OwnsSourceFile(origin) || moduleSpecifier == nil || !ast.IsStringLiteralLike(moduleSpecifier) {
+		return ResolvedModuleTarget{}
+	}
+	return p.resolveOwnedModuleTarget(origin, moduleSpecifier.Text(), resolutionMode(p, origin, moduleSpecifier))
+}
+
+// ResolveModuleFromPath resolves specifier from an origin file identified by
+// path and explicit resolution mode without requiring an *ast.SourceFile handle.
+func (p *Program) ResolveModuleFromPath(originPath tspath.PathKey, originFileName, specifier string, mode core.ResolutionMode) ResolvedModuleTarget {
+	if !p.IsValid() {
+		return ResolvedModuleTarget{}
+	}
+	var origin *ast.SourceFile
+	if originPath != "" {
+		origin = p.source.sourceFileByPath(originPath)
+	}
+	if origin == nil && originFileName != "" {
+		origin = p.lookupSourceFileRaw(originFileName)
+	}
+	if origin != nil {
+		return p.resolveOwnedModuleTarget(origin, specifier, mode)
+	}
+	if originFileName == "" {
+		return ResolvedModuleTarget{}
+	}
+	p.noteExternalFSRead()
+	resolvedPath := ""
+	if resolved := p.source.resolveModuleName(specifier, originFileName, mode, nil); resolved != nil && resolved.IsResolved() {
+		resolvedPath = resolved.ResolvedFileName.AsString()
+	}
+	if resolvedPath != "" {
+		return p.resolvedTargetForPath(resolvedPath)
+	}
+	if fallbackPath, target := resolveRelativeFromDirectory(p, tspath.GetDirectoryPath(tspath.NormalizePath(originFileName)), specifier); fallbackPath != "" {
+		if target != nil {
+			return p.resolvedTargetForSourceFile(fallbackPath, target)
+		}
+		return ResolvedModuleTarget{
+			ResolvedPath: fallbackPath,
+			Resolved:     true,
+		}
+	}
+	return ResolvedModuleTarget{}
+}
+
+func (p *Program) resolveOwnedModuleTarget(origin *ast.SourceFile, specifier string, mode core.ResolutionMode) ResolvedModuleTarget {
+	p.noteExternalFSRead()
+
+	resolvedPath := ""
+	if cached := p.source.resolvedModule(origin, specifier, mode); cached != nil {
+		resolvedPath = cached.ResolvedFileName.AsString()
+	} else {
+		resolvedPath = resolveWithModuleResolver(p, origin, specifier, mode)
+	}
+
+	if resolvedPath != "" {
+		return p.resolvedTargetForPath(resolvedPath)
+	}
+
+	if fallbackPath, target := resolveRelativeFromLoadedFiles(p, origin, specifier); fallbackPath != "" {
+		if target != nil {
+			return p.resolvedTargetForSourceFile(fallbackPath, target)
+		}
+		return ResolvedModuleTarget{
+			ResolvedPath: fallbackPath,
+			Resolved:     true,
+		}
+	}
+
+	return ResolvedModuleTarget{}
+}
+
+func (p *Program) resolvedTargetForPath(resolvedPath string) ResolvedModuleTarget {
+	if target := p.GetSourceFileForResolvedModule(resolvedPath); target != nil {
+		return p.resolvedTargetForSourceFile(resolvedPath, target)
+	}
+	return ResolvedModuleTarget{
+		ResolvedPath: resolvedPath,
+		Resolved:     true,
+	}
+}
+
+func (p *Program) resolvedTargetForSourceFile(resolvedPath string, target *ast.SourceFile) ResolvedModuleTarget {
+	return ResolvedModuleTarget{
+		ResolvedPath:      resolvedPath,
+		TargetFileName:    target.FileName().AsString(),
+		TargetPathKey:     target.PathKey(),
+		TargetMetadata:    p.source.sourceFileMetadata(target),
+		InUniverse:        true,
+		ContentMapperStub: target.IsContentMapperFailureStub(),
+		Resolved:          true,
+	}
 }
 
 // ResolveModuleNameAt resolves a candidate name with an existing reference's
@@ -168,6 +279,10 @@ func resolveWithModuleResolver(sourceProgram *Program, sourceFile *ast.SourceFil
 // files in the Program universe (returning target=nil when the matched file
 // belongs to another streamed source-only batch).
 func resolveRelativeFromLoadedFiles(sourceProgram *Program, sourceFile *ast.SourceFile, specifier string) (string, *ast.SourceFile) {
+	return resolveRelativeFromDirectory(sourceProgram, sourceFile.FileName().Directory().AsString(), specifier)
+}
+
+func resolveRelativeFromDirectory(sourceProgram *Program, originDir string, specifier string) (string, *ast.SourceFile) {
 	if specifier == "" || !tspath.IsExternalModuleNameRelative(specifier) {
 		return "", nil
 	}
@@ -176,7 +291,7 @@ func resolveRelativeFromLoadedFiles(sourceProgram *Program, sourceFile *ast.Sour
 	if tspath.PathIsAbsolute(basePath) {
 		basePath = tspath.NormalizePath(basePath)
 	} else {
-		basePath = tspath.ResolvePath(sourceFile.FileName().Directory().AsString(), specifier)
+		basePath = tspath.ResolvePath(originDir, specifier)
 	}
 
 	for _, candidate := range moduleResolutionFallbackCandidates(basePath) {

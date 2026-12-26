@@ -4,23 +4,22 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/microsoft/TypeScript/tsc/shim/scanner"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	import_utils "github.com/web-infra-dev/rslint/internal/plugins/import/utils"
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 )
 
 // This file owns the rule's dependency graph: how one is built from the
-// effective source set's module references, and every question the rule asks of it —
-// including the search, which is a property of the graph rather than of the
-// file that started it. no_cycle.go holds what is left: option parsing, the
-// per-file entry point, and the message.
+// effective source set's detached module edges, and every question the rule
+// asks of it — including the search, which is a property of the graph rather
+// than of the file that started it. no_cycle.go holds what is left: option
+// parsing, the per-file entry point, and the message.
 
-// graphKey identifies one shape of the dependency graph. The references
-// themselves come from Program's generic module graph, so only what turns a
-// reference into a graph edge belongs here. For searches using this graph,
-// maxDepth bounds the search rather than changing its edges.
+// graphKey identifies one shape of the dependency graph. The edges themselves
+// come from Program's generic module graph, so only what turns an edge into a
+// graph edge belongs here. For searches using this graph, maxDepth bounds the
+// search rather than changing its edges.
 type graphKey struct {
 	settings           string
 	referenceKinds     program.ModuleReferenceKinds
@@ -28,14 +27,14 @@ type graphKey struct {
 	allowUnsafeDynamic bool
 }
 
-// moduleNode holds one file's references together with the edges they resolve
-// to. Both are derived from the file's syntax, so the whole node is a property
-// of the Program generation and is computed once per configuration-complete
-// cache key.
+// moduleNode holds one file's detached edges together with the dense targets
+// they resolve to. Both are derived from the file's syntax and resolution, so
+// the whole node is a property of the universe generation and retains zero
+// *ast.SourceFile or *ast.Node pointers.
 type moduleNode struct {
-	refs []program.ModuleReference
-	// edge[i] is the node that reference i points at, or -1 when the
-	// reference is type-only, unresolved, or excluded by ignoreExternal.
+	edges []program.ModuleEdge
+	// edge[i] is the node that edges[i] points at, or -1 when the reference is
+	// type-only, unresolved, or excluded by ignoreExternal.
 	edge []int32
 	// expand[i] is edge[i] with the targets allowUnsafeDynamicCyclicDependency
 	// withholds cleared. It is the edge set detectCycle walks; when the option
@@ -45,7 +44,7 @@ type moduleNode struct {
 
 type moduleGraph struct {
 	nodes []moduleNode
-	index map[*ast.SourceFile]int32
+	index map[tspath.PathKey]int32
 	// group[i] is i's strongly connected component over edge — over the whole
 	// edge set, never over the smaller expand. A reference can only close a
 	// cycle when its target reaches the importer again, which puts the two in
@@ -174,20 +173,22 @@ func releaseTarjanScratch(s *tarjanScratch) {
 }
 
 type directTargetsKey struct {
-	file  *ast.SourceFile
-	kinds program.ModuleReferenceKinds
+	pathKey tspath.PathKey
+	kinds   program.ModuleReferenceKinds
 }
 
 type directCyclesKey struct {
-	file           *ast.SourceFile
+	pathKey        tspath.PathKey
 	kinds          program.ModuleReferenceKinds
 	settings       string
 	ignoreExternal bool
 }
 
 type directCycle struct {
-	reference   program.ModuleReference
-	dynamicBack bool
+	refIndex      int
+	targetPathKey tspath.PathKey
+	dynamic       bool
+	dynamicBack   bool
 }
 
 // directCyclesFor answers maxDepth: 1 without constructing the whole graph.
@@ -195,33 +196,45 @@ type directCycle struct {
 // a direct edge back to self, which also proves the two share a component.
 // Cache both positive and empty answers to avoid rescanning a high-degree
 // file on later lint passes. Keep source order and duplicates for reporting.
-func directCyclesFor(ctx rule.RuleContext, sourceGraph program.ModuleGraph, settings *import_utils.ModuleSettings, opts ruleOptions, refs []program.ModuleReference) []directCycle {
-	self := ctx.SourceFile
-	key := directCyclesKey{file: self, kinds: opts.referenceKinds, settings: settings.Key(), ignoreExternal: opts.ignoreExternal}
-	return program.CachedByProgram(ctx, key, func() []directCycle {
-		if fileIsExcluded(settings, opts, self) {
+func directCyclesFor(
+	ctx rule.RuleContext,
+	sourceGraph program.ModuleGraph,
+	settings *import_utils.ModuleSettings,
+	opts ruleOptions,
+	edges []program.ModuleEdge,
+) []directCycle {
+	self := ctx.SourceFile.PathKey()
+	selfFileName := ctx.SourceFile.FileName().AsString()
+	key := directCyclesKey{pathKey: self, kinds: opts.referenceKinds, settings: settings.Key(), ignoreExternal: opts.ignoreExternal}
+	return program.CachedByUniverse(program.FromContext(&ctx), key, func() []directCycle {
+		if fileIsExcluded(settings, opts, selfFileName) {
 			return nil
 		}
 		var cycles []directCycle
 		type backEdge struct{ dynamic, found bool }
-		checked := make(map[*ast.SourceFile]backEdge)
-		for i := range refs {
-			ref := &refs[i]
-			if ref.TypeOnly || ref.Target == nil || ref.Target == self || !import_utils.HasAuthoredModuleView(ref.Source()) {
+		checked := make(map[tspath.PathKey]backEdge)
+		for i := range edges {
+			edge := &edges[i]
+			if edge.TypeOnly || edge.TargetPathKey == "" || edge.TargetPathKey == self || !import_utils.HasAuthoredModuleAttributes(edge.Attributes) {
 				continue
 			}
-			back, known := checked[ref.Target]
+			back, known := checked[edge.TargetPathKey]
 			if !known {
 				// An excluded target cannot close a cycle. Avoid collecting its
 				// references, especially for large external export files.
-				if !fileIsExcluded(settings, opts, ref.Target) {
-					targets := directTargetsFor(ctx, sourceGraph, ref.Target, opts.referenceKinds)
+				if !fileIsExcluded(settings, opts, edge.ResolvedPath) {
+					targets := directTargetsFor(ctx, sourceGraph, edge.TargetPathKey, opts.referenceKinds)
 					back.dynamic, back.found = targets[self]
 				}
-				checked[ref.Target] = back
+				checked[edge.TargetPathKey] = back
 			}
 			if back.found {
-				cycles = append(cycles, directCycle{reference: *ref, dynamicBack: back.dynamic})
+				cycles = append(cycles, directCycle{
+					refIndex:      i,
+					targetPathKey: edge.TargetPathKey,
+					dynamic:       edge.Dynamic(),
+					dynamicBack:   back.dynamic,
+				})
 			}
 		}
 		return cycles
@@ -233,27 +246,32 @@ func directCyclesFor(ctx rule.RuleContext, sourceGraph program.ModuleGraph, sett
 // of its importers. The value records whether any runtime reference to a
 // target is dynamic: the unsafe option withholds that target's static edges
 // too. This set does not apply settings or unsafe, so its key only needs the
-// selected syntax kinds. Neither cache retains a Program through its value.
-func directTargetsFor(ctx rule.RuleContext, sourceGraph program.ModuleGraph, file *ast.SourceFile, kinds program.ModuleReferenceKinds) map[*ast.SourceFile]bool {
-	return program.CachedByProgram(ctx, directTargetsKey{file: file, kinds: kinds}, func() map[*ast.SourceFile]bool {
-		var targets map[*ast.SourceFile]bool
-		refs := sourceGraph.References(file, kinds)
-		for i := range refs {
-			ref := &refs[i]
-			if ref.TypeOnly || ref.Target == nil || !import_utils.HasAuthoredModuleView(ref.Source()) {
+// selected syntax kinds. Neither cache retains a Program or SourceFile.
+func directTargetsFor(
+	ctx rule.RuleContext,
+	sourceGraph program.ModuleGraph,
+	pathKey tspath.PathKey,
+	kinds program.ModuleReferenceKinds,
+) map[tspath.PathKey]bool {
+	return program.CachedByUniverse(program.FromContext(&ctx), directTargetsKey{pathKey: pathKey, kinds: kinds}, func() map[tspath.PathKey]bool {
+		var targets map[tspath.PathKey]bool
+		edges := sourceGraph.FileReferences(pathKey, kinds)
+		for i := range edges {
+			edge := &edges[i]
+			if edge.TypeOnly || edge.TargetPathKey == "" || !import_utils.HasAuthoredModuleAttributes(edge.Attributes) {
 				continue
 			}
 			if targets == nil {
-				targets = make(map[*ast.SourceFile]bool)
+				targets = make(map[tspath.PathKey]bool)
 			}
-			targets[ref.Target] = targets[ref.Target] || ref.Dynamic()
+			targets[edge.TargetPathKey] = targets[edge.TargetPathKey] || edge.Dynamic()
 		}
 		return targets
 	})
 }
 
-// moduleGraphFor returns the Program generation's dependency graph for these
-// options, initializing its file index on the first file that asks for it.
+// moduleGraphFor returns the universe's dependency graph for these options,
+// initializing its file index on the first file that asks for it.
 // Individual nodes and their strongly connected components are populated
 // on demand by ensureExplored.
 func moduleGraphFor(ctx rule.RuleContext, sourceGraph program.ModuleGraph, settings *import_utils.ModuleSettings, opts ruleOptions) *moduleGraph {
@@ -263,17 +281,17 @@ func moduleGraphFor(ctx rule.RuleContext, sourceGraph program.ModuleGraph, setti
 		ignoreExternal:     opts.ignoreExternal,
 		allowUnsafeDynamic: opts.allowUnsafeDynamicCyclicDependency,
 	}
-	return program.CachedByProgram(ctx, key, func() *moduleGraph {
+	return program.CachedByUniverse(program.FromContext(&ctx), key, func() *moduleGraph {
 		return newModuleGraph(sourceGraph, settings, opts)
 	})
 }
 
 func newModuleGraph(sourceGraph program.ModuleGraph, settings *import_utils.ModuleSettings, opts ruleOptions) *moduleGraph {
-	files := sourceGraph.Files()
+	files := sourceGraph.UniverseFiles()
 	count := len(files)
 	graph := &moduleGraph{
 		nodes:              make([]moduleNode, count),
-		index:              make(map[*ast.SourceFile]int32, count),
+		index:              make(map[tspath.PathKey]int32, count),
 		group:              make([]int32, count),
 		explored:           make([]atomic.Bool, count),
 		referenceKinds:     opts.referenceKinds,
@@ -281,10 +299,10 @@ func newModuleGraph(sourceGraph program.ModuleGraph, settings *import_utils.Modu
 		nextGroup:          1,
 	}
 	for i, file := range files {
-		if fileIsExcluded(settings, opts, file) {
+		if fileIsExcluded(settings, opts, file.FileName) {
 			continue
 		}
-		graph.index[file] = int32(i)
+		graph.index[file.PathKey] = int32(i)
 	}
 	return graph
 }
@@ -304,28 +322,28 @@ func (graph *moduleGraph) ensureExplored(sourceGraph program.ModuleGraph, self i
 	if graph.explored[self].Load() {
 		return
 	}
-	files := sourceGraph.Files()
+	files := sourceGraph.UniverseFiles()
 	graph.tarjanVisit(self, func(nodeIdx int32) {
-		graph.populateNode(sourceGraph, nodeIdx, files[nodeIdx])
+		graph.populateNode(sourceGraph, nodeIdx, files[nodeIdx].PathKey)
 	})
 }
 
-func (graph *moduleGraph) populateNode(sourceGraph program.ModuleGraph, nodeIdx int32, file *ast.SourceFile) {
-	refs := sourceGraph.References(file, graph.referenceKinds)
-	if len(refs) == 0 {
+func (graph *moduleGraph) populateNode(sourceGraph program.ModuleGraph, nodeIdx int32, pathKey tspath.PathKey) {
+	edges := sourceGraph.FileReferences(pathKey, graph.referenceKinds)
+	if len(edges) == 0 {
 		return
 	}
 	var edge []int32
-	for r := range refs {
-		if refs[r].TypeOnly || refs[r].Target == nil || !import_utils.HasAuthoredModuleView(refs[r].Source()) {
+	for r := range edges {
+		if edges[r].TypeOnly || edges[r].TargetPathKey == "" || !import_utils.HasAuthoredModuleAttributes(edges[r].Attributes) {
 			continue
 		}
-		target, ok := graph.index[refs[r].Target]
+		target, ok := graph.index[edges[r].TargetPathKey]
 		if !ok {
 			continue
 		}
 		if edge == nil {
-			edge = make([]int32, len(refs))
+			edge = make([]int32, len(edges))
 			for j := range edge {
 				edge[j] = -1
 			}
@@ -336,7 +354,7 @@ func (graph *moduleGraph) populateNode(sourceGraph program.ModuleGraph, nodeIdx 
 		return
 	}
 	node := &graph.nodes[nodeIdx]
-	node.refs = refs
+	node.edges = edges
 	node.edge = edge
 	node.expand = edge
 	if graph.allowUnsafeDynamic {
@@ -344,13 +362,10 @@ func (graph *moduleGraph) populateNode(sourceGraph program.ModuleGraph, nodeIdx 
 	}
 }
 
-// fileIsExcluded reports whether every edge into file is dropped: its path is
-// covered by `import/ignore`, or ignoreExternal is set and the path is external.
-// A resolved reference's Path is its target's FileName, which tsgo requires to
-// be absolute and nonempty. IsExternalPath only consults the specifier for an
-// empty path, so every reference resolving to this file has the same answer.
-func fileIsExcluded(settings *import_utils.ModuleSettings, opts ruleOptions, file *ast.SourceFile) bool {
-	fileName := file.FileName().AsString()
+// fileIsExcluded reports whether every edge into fileName is dropped: its path
+// is covered by `import/ignore`, or ignoreExternal is set and the path is
+// external.
+func fileIsExcluded(settings *import_utils.ModuleSettings, opts ruleOptions, fileName string) bool {
 	if settings.IsIgnoredPath(fileName) {
 		return true
 	}
@@ -363,7 +378,7 @@ func fileIsExcluded(settings *import_utils.ModuleSettings, opts ruleOptions, fil
 func withheldDynamicEdges(node *moduleNode) []int32 {
 	var withheld map[int32]bool
 	for r, target := range node.edge {
-		if target < 0 || !node.refs[r].Dynamic() {
+		if target < 0 || !node.edges[r].Dynamic() {
 			continue
 		}
 		if withheld == nil {
@@ -499,7 +514,7 @@ func (graph *moduleGraph) isReportCandidate(opts ruleOptions, self int32, r int)
 	if target < 0 || target == self {
 		return false
 	}
-	if opts.allowUnsafeDynamicCyclicDependency && node.refs[r].Dynamic() {
+	if opts.allowUnsafeDynamicCyclicDependency && node.edges[r].Dynamic() {
 		return false
 	}
 	return graph.group[target] == graph.group[self]
@@ -509,7 +524,7 @@ func (graph *moduleGraph) isReportCandidate(opts ruleOptions, self int32, r int)
 // which answers nearly every file in a healthy project from the group numbers
 // alone, without walking the graph or allocating a traversal set.
 func (graph *moduleGraph) hasCyclicCandidate(opts ruleOptions, self int32) bool {
-	for r := range graph.nodes[self].refs {
+	for r := range graph.nodes[self].edges {
 		if graph.isReportCandidate(opts, self, r) {
 			return true
 		}
@@ -584,26 +599,18 @@ func (graph *moduleGraph) detectCycle(opts ruleOptions, self int32, traversed ma
 }
 
 // routeTo follows the parent links back from a queue entry, materializing the
-// specifier and source line of every reference the search passed through.
+// specifier and 1-based source line of every edge the search passed through.
 func (graph *moduleGraph) routeTo(queue []queuedModule, index int) []routeStep {
 	depth := int(queue[index].depth)
 	route := make([]routeStep, depth)
 	for routeIndex := depth - 1; routeIndex >= 0; routeIndex-- {
 		next := queue[index]
-		edge := &graph.nodes[next.viaNode].refs[next.viaRef]
+		edge := &graph.nodes[next.viaNode].edges[next.viaRef]
 		route[routeIndex] = routeStep{
-			value: edge.Text(),
-			line:  sourceLine(edge.From, edge.Specifier),
+			value: edge.SpecifierText,
+			line:  int(edge.Line),
 		}
 		index = int(next.parent)
 	}
 	return route
-}
-
-func sourceLine(sourceFile *ast.SourceFile, source *ast.Node) int {
-	if sourceFile == nil || source == nil {
-		return 1
-	}
-	line, _ := scanner.GetECMALineAndUTF16CharacterOfPosition(sourceFile, source.Pos())
-	return line + 1
 }

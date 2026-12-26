@@ -51,7 +51,13 @@ func moduleViewFor(attributes modules.ImportAttributes) moduleViewKind {
 // authored dependency and export graph. Attribute-selected data/text views and
 // unknown host loaders do not expose that graph.
 func HasAuthoredModuleView(source modules.Source) bool {
-	return moduleViewFor(source.Attributes()) == moduleViewAuthored
+	return HasAuthoredModuleAttributes(source.Attributes())
+}
+
+// HasAuthoredModuleAttributes reports whether detached import attributes select
+// the target module's authored dependency and export graph.
+func HasAuthoredModuleAttributes(attributes modules.ImportAttributes) bool {
+	return moduleViewFor(attributes) == moduleViewAuthored
 }
 
 // HasDefaultOnlyModuleView reports the built-in data loaders whose request is

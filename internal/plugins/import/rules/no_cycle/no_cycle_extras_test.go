@@ -772,3 +772,37 @@ func TestNoCycleConcurrentFullGraphQueries(t *testing.T) {
 		})
 	}
 }
+
+func TestNoCycleLineNumbersDynamicImportsAndMaxDepth(t *testing.T) {
+	t.Parallel()
+
+	root, roots := noCycleDepthOneRoot(t, map[string]string{
+		"a.ts": "export const a = 1;\nimport './b';\n",
+		"b.ts": "export const b1 = 1;\nexport const b2 = 2;\nimport './c';\n",
+		"c.ts": "export const c1 = 1;\nexport const c2 = 2;\nexport const c3 = 3;\nexport const load = () => import('./d');\n",
+		"d.ts": "export const d1 = 1;\nimport './a';\n",
+	})
+	p := noCycleDepthOneProgram(t, root, roots)
+
+	// Unlimited depth reports exact 1-based lines across static + dynamic edges.
+	fullReports := noCycleDepthOneReports(t, p, root, "a.ts", map[string]interface{}{}, nil, rule.EditDemandNone)
+	if len(fullReports) != 1 || fullReports[0].Message.Description != "Dependency cycle via ./c:3=>./d:4" {
+		t.Fatalf("unlimited depth reports = %+v, want [Dependency cycle via ./c:3=>./d:4]", fullReports)
+	}
+
+	// maxDepth: 1 and maxDepth: 2 stop before reaching the 4-file cycle; maxDepth: 3 detects it.
+	for _, depth := range []int{1, 2} {
+		if reports := noCycleDepthOneReports(t, p, root, "a.ts", map[string]interface{}{"maxDepth": depth}, nil, rule.EditDemandNone); len(reports) != 0 {
+			t.Fatalf("maxDepth=%d unexpectedly reported cycle: %+v", depth, reports)
+		}
+	}
+	depthThree := noCycleDepthOneReports(t, p, root, "a.ts", map[string]interface{}{"maxDepth": 3}, nil, rule.EditDemandNone)
+	if len(depthThree) != 1 || depthThree[0].Message.Description != "Dependency cycle via ./c:3=>./d:4" {
+		t.Fatalf("maxDepth=3 reports = %+v, want [Dependency cycle via ./c:3=>./d:4]", depthThree)
+	}
+
+	// allowUnsafeDynamicCyclicDependency suppresses the cycle passing through import('./d').
+	if reports := noCycleDepthOneReports(t, p, root, "a.ts", map[string]interface{}{"allowUnsafeDynamicCyclicDependency": true}, nil, rule.EditDemandNone); len(reports) != 0 {
+		t.Fatalf("allowUnsafeDynamicCyclicDependency=true unexpectedly reported cycle: %+v", reports)
+	}
+}

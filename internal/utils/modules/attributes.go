@@ -51,6 +51,34 @@ func (attributes ImportAttributes) Entries() []ImportAttribute {
 	return slices.Clone(attributes.entries)
 }
 
+// Detached returns a copy of attributes with Node cleared and all entry and
+// key strings cloned through intern (or strings.Clone when intern is nil) so
+// cached summaries never retain AST nodes or slice a SourceFile's text buffer.
+func (attributes ImportAttributes) Detached(intern func(string) string) ImportAttributes {
+	if intern == nil {
+		intern = strings.Clone
+	}
+	var entries []ImportAttribute
+	if len(attributes.entries) > 0 {
+		entries = make([]ImportAttribute, len(attributes.entries))
+		for i, entry := range attributes.entries {
+			entries[i] = ImportAttribute{
+				Name:  intern(entry.Name),
+				Value: intern(entry.Value),
+			}
+		}
+	}
+	key := ""
+	if attributes.key != "" {
+		key = intern(attributes.key)
+	}
+	return ImportAttributes{
+		State:   attributes.State,
+		entries: entries,
+		key:     key,
+	}
+}
+
 // Value returns one unambiguous static attribute value. Duplicate names are
 // invalid for interpretation even when the parser recovered an AST for them.
 func (attributes ImportAttributes) Value(name string) (string, bool) {

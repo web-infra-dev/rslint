@@ -2,10 +2,16 @@ package no_cycle
 
 import (
 	"reflect"
+	"runtime"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
+	"unsafe"
+	"weak"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/bundled"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
@@ -223,13 +229,13 @@ func TestComputeGroupsHandlesADeepChain(t *testing.T) {
 func TestWithheldDynamicEdges(t *testing.T) {
 	t.Parallel()
 
-	dynamic := program.ModuleReference{Kind: program.ModuleReferenceDynamicImport}
-	static := program.ModuleReference{Kind: program.ModuleReferenceImport}
+	dynamic := program.ModuleEdge{Kind: program.ModuleReferenceDynamicImport}
+	static := program.ModuleEdge{Kind: program.ModuleReferenceImport}
 
 	t.Run("a file with no dynamic import keeps its own edges", func(t *testing.T) {
 		t.Parallel()
 
-		node := &moduleNode{refs: []program.ModuleReference{static, static}, edge: []int32{1, 2}}
+		node := &moduleNode{edges: []program.ModuleEdge{static, static}, edge: []int32{1, 2}}
 		expand := withheldDynamicEdges(node)
 		if &expand[0] != &node.edge[0] {
 			t.Fatal("expected the edge slice itself, not a copy")
@@ -239,7 +245,7 @@ func TestWithheldDynamicEdges(t *testing.T) {
 	t.Run("a dynamically imported target is withheld", func(t *testing.T) {
 		t.Parallel()
 
-		node := &moduleNode{refs: []program.ModuleReference{dynamic, static}, edge: []int32{1, 2}}
+		node := &moduleNode{edges: []program.ModuleEdge{dynamic, static}, edge: []int32{1, 2}}
 		if got := withheldDynamicEdges(node); !reflect.DeepEqual(got, []int32{-1, 2}) {
 			t.Fatalf("expand = %v, want [-1 2]", got)
 		}
@@ -248,7 +254,7 @@ func TestWithheldDynamicEdges(t *testing.T) {
 	t.Run("a static reference to a withheld target is withheld too", func(t *testing.T) {
 		t.Parallel()
 
-		node := &moduleNode{refs: []program.ModuleReference{static, dynamic, static}, edge: []int32{1, 1, 2}}
+		node := &moduleNode{edges: []program.ModuleEdge{static, dynamic, static}, edge: []int32{1, 1, 2}}
 		if got := withheldDynamicEdges(node); !reflect.DeepEqual(got, []int32{-1, -1, 2}) {
 			t.Fatalf("expand = %v, want [-1 -1 2]", got)
 		}
@@ -257,7 +263,7 @@ func TestWithheldDynamicEdges(t *testing.T) {
 	t.Run("an unfollowed dynamic reference withholds nothing", func(t *testing.T) {
 		t.Parallel()
 
-		node := &moduleNode{refs: []program.ModuleReference{dynamic, static}, edge: []int32{-1, 2}}
+		node := &moduleNode{edges: []program.ModuleEdge{dynamic, static}, edge: []int32{-1, 2}}
 		if got := withheldDynamicEdges(node); !reflect.DeepEqual(got, []int32{-1, 2}) {
 			t.Fatalf("expand = %v, want [-1 2]", got)
 		}
@@ -472,9 +478,9 @@ func TestEnsureExploredHandlesUnreferencedFilesWithoutRetainingScratch(t *testin
 	if len(graph.index) != 3 {
 		t.Fatalf("included node count = %d, want 3", len(graph.index))
 	}
-	idxA := graph.index[p.GetSourceFile(fileA)]
-	idxB := graph.index[p.GetSourceFile(fileB)]
-	idxGlobals := graph.index[p.GetSourceFile(fileGlobals)]
+	idxA := graph.index[p.GetSourceFile(fileA).PathKey()]
+	idxB := graph.index[p.GetSourceFile(fileB).PathKey()]
+	idxGlobals := graph.index[p.GetSourceFile(fileGlobals).PathKey()]
 
 	// Exploring component {a, b} leaves unreferenced globals.d.ts unexplored,
 	// yet moduleGraph stores only finalized component IDs (zero Tarjan buffers).
@@ -498,4 +504,125 @@ func TestEnsureExploredHandlesUnreferencedFilesWithoutRetainingScratch(t *testin
 		graph.ensureExplored(sourceGraph, idx)
 		graph.tarjanVisit(idx, nil)
 	}
+}
+
+func TestModuleGraphDetachesSourceFilesAndText(t *testing.T) {
+	type textSpan struct {
+		base uintptr
+		end  uintptr
+	}
+
+	var (
+		weakFiles     []weak.Pointer[ast.SourceFile]
+		spans         []textSpan
+		retainedGraph *moduleGraph
+		idxA          int32
+		idxB          int32
+		opts          ruleOptions
+	)
+
+	func() {
+		const root = "/no-cycle-detach"
+		fileA := tspath.ResolvePath(root, "a.ts")
+		fileB := tspath.ResolvePath(root, "b.ts")
+		fileC := tspath.ResolvePath(root, "c.ts")
+
+		fs := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
+			fileA: strings.Join([]string{
+				`export const a = 1;`,
+				`import "./b";`,
+			}, "\n"),
+			fileB: strings.Join([]string{
+				`export const b = 1;`,
+				``,
+				`import "./c";`,
+			}, "\n"),
+			fileC: strings.Join([]string{
+				`export const c = 1;`,
+				`export const c2 = 2;`,
+				`export const c3 = 3;`,
+				`import("./a");`,
+			}, "\n"),
+		})
+		p, err := program.NewFromRoots(program.RootOptions{
+			RootFileNames: []string{fileA, fileB, fileC},
+			Host:          hostfs.CreateCompilerHost(root, fs),
+			CompilerOptions: &core.CompilerOptions{
+				NoLib:            core.TSTrue,
+				Module:           core.ModuleKindESNext,
+				ModuleResolution: core.ModuleResolutionKindBundler,
+			},
+			SingleThreaded: true,
+		})
+		if err != nil {
+			t.Fatalf("NewFromRoots: %v", err)
+		}
+
+		for _, sf := range p.SourceFiles() {
+			weakFiles = append(weakFiles, weak.Make(sf))
+			txt := sf.Text()
+			if len(txt) > 0 {
+				base := uintptr(unsafe.Pointer(unsafe.StringData(txt)))
+				spans = append(spans, textSpan{base: base, end: base + uintptr(len(txt))})
+			}
+		}
+
+		settings := import_utils.SettingsFor(program.BindContext(rule.RuleContext{}, p))
+		opts = ruleOptions{
+			maxDepth:       unlimitedDepth,
+			referenceKinds: program.ESModuleReferences,
+		}
+		sourceGraph := p.ModuleGraph()
+		retainedGraph = newModuleGraph(sourceGraph, settings, opts)
+		idxA = retainedGraph.index[p.GetSourceFile(fileA).PathKey()]
+		idxB = retainedGraph.index[p.GetSourceFile(fileB).PathKey()]
+		retainedGraph.ensureExplored(sourceGraph, idxA)
+	}()
+
+	for _, node := range retainedGraph.nodes {
+		for _, edge := range node.edges {
+			if edge.Attributes.Node != nil {
+				t.Errorf("edge %q retained Attributes.Node != nil", edge.SpecifierText)
+			}
+			for _, s := range []string{edge.SpecifierText, edge.ResolvedPath, edge.TargetPathKey.AsString(), edge.Attributes.Key()} {
+				if s == "" {
+					continue
+				}
+				ptr := uintptr(unsafe.Pointer(unsafe.StringData(s)))
+				for _, span := range spans {
+					if ptr >= span.base && ptr < span.end {
+						t.Errorf("moduleGraph edge string %q aliases SourceFile.Text()", s)
+					}
+				}
+			}
+		}
+	}
+
+	deadline := time.Now().Add(10 * time.Second)
+	collected := false
+	for time.Now().Before(deadline) {
+		alive := 0
+		for _, wp := range weakFiles {
+			if wp.Value() != nil {
+				alive++
+			}
+		}
+		if alive == 0 {
+			collected = true
+			break
+		}
+		runtime.GC()
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !collected {
+		t.Fatal("no_cycle moduleGraph pinned *ast.SourceFile across GC")
+	}
+
+	// Verify route materialization still produces exact 1-based lines after GC.
+	route, found := retainedGraph.detectCycle(opts, idxA, make(map[int32]bool), idxB)
+	want := []routeStep{{value: "./c", line: 3}}
+	if !found || !reflect.DeepEqual(route, want) {
+		t.Fatalf("detectCycle after GC = (%+v, %v), want (%+v, true)", route, found, want)
+	}
+	runtime.KeepAlive(retainedGraph)
 }

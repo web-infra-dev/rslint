@@ -1,7 +1,11 @@
 package program
 
 import (
+	"unsafe"
+
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/scanner"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/utils/modules"
 )
 
@@ -75,6 +79,31 @@ func (reference ModuleReference) Source() modules.Source {
 	return reference.source
 }
 
+// ModuleFileIdentity identifies one file in the source universe without
+// exposing or retaining its *ast.SourceFile.
+type ModuleFileIdentity struct {
+	PathKey  tspath.PathKey
+	FileName string
+}
+
+// ModuleEdge is one resolved module reference detached from AST nodes and
+// source text buffers so cross-file dependency graphs never pin SourceFiles.
+type ModuleEdge struct {
+	TargetPathKey tspath.PathKey
+	ResolvedPath  string
+	SpecifierText string
+	// Line is the 1-based ECMAScript line number of the specifier node.
+	Line       int32
+	Kind       ModuleReferenceKind
+	TypeOnly   bool
+	Attributes modules.ImportAttributes
+}
+
+// Dynamic reports whether the edge is an `import()` call.
+func (edge ModuleEdge) Dynamic() bool {
+	return edge.Kind == ModuleReferenceDynamicImport
+}
+
 // ModuleGraph answers which modules each file of one Program references and
 // what they resolve to. Resolved edges are derived once per immutable Program
 // generation however many rules, files, or lint passes ask for them. Their
@@ -92,6 +121,12 @@ type ModuleGraph struct {
 // is what decides the answer.
 type moduleReferencesCacheKey struct {
 	file  *ast.SourceFile
+	kinds ModuleReferenceKinds
+}
+
+type universeFilesCacheKey struct{}
+
+type moduleEdgesCacheKey struct {
 	kinds ModuleReferenceKinds
 }
 
@@ -115,6 +150,48 @@ func (graph ModuleGraph) Files() []*ast.SourceFile {
 	return graph.program.SourceFiles()
 }
 
+// UniverseFiles returns the path identity and normalized file name of every
+// file in the source universe in stable input order without exposing or
+// retaining *ast.SourceFile handles. The result is read-only.
+func (graph ModuleGraph) UniverseFiles() []ModuleFileIdentity {
+	if graph.program == nil {
+		return nil
+	}
+	return CachedByUniverse(graph.program, universeFilesCacheKey{}, func() []ModuleFileIdentity {
+		files := graph.program.SourceFiles()
+		if len(files) == 0 {
+			return nil
+		}
+		identities := make([]ModuleFileIdentity, len(files))
+		for i, file := range files {
+			if file == nil {
+				continue
+			}
+			identities[i] = ModuleFileIdentity{
+				PathKey:  file.PathKey(),
+				FileName: file.FileName().AsString(),
+			}
+		}
+		return identities
+	})
+}
+
+// FileReferences returns the detached module edges written by pathKey in the
+// selected syntaxes, in source order. Every string and import attribute is
+// detached from the file's AST and source text. The result is read-only.
+func (graph ModuleGraph) FileReferences(pathKey tspath.PathKey, kinds ModuleReferenceKinds) []ModuleEdge {
+	if graph.program == nil || pathKey == "" || kinds == 0 {
+		return nil
+	}
+	edges, ok := CachedUniverseFile(graph.program, moduleEdgesCacheKey{kinds: kinds}, pathKey, func(view UniverseFileView) []ModuleEdge {
+		return graph.resolveEdges(view.File, modules.Collect(view.File, kinds))
+	})
+	if !ok {
+		return nil
+	}
+	return edges
+}
+
 // References returns the module references file writes in the selected
 // syntaxes, in source order. The result is shared with every other caller and
 // must not be modified.
@@ -127,6 +204,76 @@ func (graph ModuleGraph) References(file *ast.SourceFile, kinds ModuleReferenceK
 	return Cached(graph.program, key, func() []ModuleReference {
 		return graph.resolveAll(file, modules.Collect(file, kinds))
 	})
+}
+
+type moduleStringArena struct {
+	buf []byte
+}
+
+func newModuleStringArena(size int) moduleStringArena {
+	if size <= 0 {
+		return moduleStringArena{}
+	}
+	return moduleStringArena{buf: make([]byte, 0, size)}
+}
+
+func (a *moduleStringArena) intern(s string) string {
+	if s == "" {
+		return ""
+	}
+	if len(a.buf)+len(s) > cap(a.buf) {
+		a.buf = make([]byte, 0, max(cap(a.buf)*2, len(s)))
+	}
+	start := len(a.buf)
+	a.buf = append(a.buf, s...)
+	return unsafe.String(&a.buf[start], len(s))
+}
+
+func (graph ModuleGraph) resolveEdges(file *ast.SourceFile, specifiers []modules.Source) []ModuleEdge {
+	count := 0
+	for i := range specifiers {
+		specifier := ast.SkipParentheses(specifiers[i].Specifier())
+		if specifier != nil && ast.IsStringLiteralLike(specifier) {
+			count++
+		}
+	}
+	if count == 0 {
+		return nil
+	}
+	edges := make([]ModuleEdge, 0, count)
+	arenaBytes := 0
+	for i := range specifiers {
+		source := &specifiers[i]
+		specifier := ast.SkipParentheses(source.Specifier())
+		if specifier == nil || !ast.IsStringLiteralLike(specifier) {
+			continue
+		}
+		specText := specifier.Text()
+		target := graph.program.resolveOwnedModuleTarget(file, specText, resolutionMode(graph.program, file, specifier))
+		resolvedPath := target.ResolvedPath
+		if target.TargetFileName != "" {
+			resolvedPath = target.TargetFileName
+		}
+		line := scanner.GetECMALineOfPosition(file, specifier.Pos())
+		attrs := source.Attributes()
+		arenaBytes += len(specText) + len(resolvedPath) + len(attrs.Key())*2
+		edges = append(edges, ModuleEdge{
+			TargetPathKey: target.TargetPathKey,
+			ResolvedPath:  resolvedPath,
+			SpecifierText: specText,
+			Line:          int32(line + 1),
+			Kind:          source.Kind(),
+			TypeOnly:      source.TypeOnly(),
+			Attributes:    attrs,
+		})
+	}
+	arena := newModuleStringArena(arenaBytes)
+	for i := range edges {
+		edges[i].SpecifierText = arena.intern(edges[i].SpecifierText)
+		edges[i].ResolvedPath = arena.intern(edges[i].ResolvedPath)
+		edges[i].Attributes = edges[i].Attributes.Detached(arena.intern)
+	}
+	return edges
 }
 
 // resolveAll turns what a file writes into what it references, which is the

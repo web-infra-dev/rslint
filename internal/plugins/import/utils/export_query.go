@@ -25,22 +25,23 @@ func MayHaveNamespaceExport(ctx rule.RuleContext, source modules.Source, name st
 }
 
 func mayHaveExport(ctx rule.RuleContext, source modules.Source, name string, namespaceOnly bool) bool {
+	sourceProgram := program.FromContext(&ctx)
 	index := IndexFor(ctx)
-	link := resolveExportLink(program.FromContext(&ctx), ctx.SourceFile, index.settings, source)
+	link := resolveExportLink(sourceProgram, ctx.SourceFile, index.settings, source)
 	if !link.Resolved {
 		return true
 	}
 	if link.View == moduleViewDefaultOnly {
 		return !namespaceOnly && name == defaultExportName
 	}
-	if link.Target == nil {
+	if !link.TargetInUniverse {
 		return true
 	}
-	if index.cachedExportMap(link.Target) != nil {
+	if index.cachedExportMap(link.TargetPathKey) != nil {
 		return true
 	}
-	possible := index.possibilities.Get(link.Target, func() exportPossibilities {
-		return localExportPossibilities(index.localExportsOf(program.FromContext(&ctx), link.Target))
+	possible := index.possibilities.Get(link.TargetPathKey, func() exportPossibilities {
+		return localExportPossibilities(index.localExportsOf(sourceProgram, link.TargetPathKey))
 	})
 	namespace, exists := possible.names[name]
 	return possible.star && name != defaultExportName || exists && (!namespaceOnly || namespace)

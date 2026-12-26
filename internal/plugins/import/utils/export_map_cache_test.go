@@ -777,14 +777,14 @@ func TestMixedNamespaceReexportResolvesEachImportOnce(t *testing.T) {
 			var barrelResolutions atomic.Int64
 			var mu sync.Mutex
 			perSpecifier := make(map[string]int, tc.namespaceCount+1)
-			import_utils.ObserveModuleResolutionsForTest(t, lintprogram.FromContext(&ctx), func(origin *ast.SourceFile, source modules.Source) {
-				if origin != barrel {
+			import_utils.ObserveModuleResolutionsForTest(t, lintprogram.FromContext(&ctx), func(originPath tspath.PathKey, specifier string) {
+				if originPath != barrel.PathKey() {
 					return
 				}
 				barrelResolutions.Add(1)
-				if spec := source.Specifier(); spec != nil {
+				if specifier != "" {
 					mu.Lock()
-					perSpecifier[spec.Text()]++
+					perSpecifier[specifier]++
 					mu.Unlock()
 				}
 			})
@@ -876,8 +876,8 @@ func TestCollectLocalExportsPrivateNamespace(t *testing.T) {
 			}
 
 			var barrelResolutions atomic.Int64
-			import_utils.ObserveModuleResolutionsForTest(t, lintprogram.FromContext(&ctx), func(origin *ast.SourceFile, _ modules.Source) {
-				if origin == barrel {
+			import_utils.ObserveModuleResolutionsForTest(t, lintprogram.FromContext(&ctx), func(originPath tspath.PathKey, _ string) {
+				if originPath == barrel.PathKey() {
 					barrelResolutions.Add(1)
 				}
 			})
@@ -960,5 +960,100 @@ func BenchmarkCollectLocalExportsPrivateNamespace(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+func TestSourceFileHasExportRecordParity(t *testing.T) {
+	t.Parallel()
+
+	root := fixtures.GetRootDir()
+	build := func(syntheticDefault bool) (rule.RuleContext, []*ast.Node) {
+		entryPath := tspath.ResolvePath(root.Dir, "has-export-entry.ts")
+		nsOnlyPath := tspath.ResolvePath(root.Dir, "has-export-ns.ts")
+		declFnPath := tspath.ResolvePath(root.Dir, "has-export-decl-fn.ts")
+		sideEffectPath := tspath.ResolvePath(root.Dir, "has-export-side-effect.ts")
+		cjsPath := tspath.ResolvePath(root.Dir, "has-export-cjs.js")
+		reexportCjsPath := tspath.ResolvePath(root.Dir, "has-export-reexport-cjs.ts")
+		starCjsPath := tspath.ResolvePath(root.Dir, "has-export-star-cjs.ts")
+		leafPath := tspath.ResolvePath(root.Dir, "has-export-leaf.ts")
+
+		overlay := map[string]string{
+			entryPath: strings.Join([]string{
+				`import a from "./has-export-ns";`,
+				`import b from "./has-export-decl-fn";`,
+				`import c from "./has-export-side-effect";`,
+				`import d from "./has-export-reexport-cjs";`,
+				`import e from "./has-export-star-cjs";`,
+				`void [a, b, c, d, e];`,
+			}, "\n"),
+			nsOnlyPath:      `declare namespace ns { export const member: number; } export = ns;`,
+			declFnPath:      `declare function fn(): void; declare namespace fn { export const member: number; } export = fn;`,
+			sideEffectPath:  `import "./has-export-leaf";`,
+			cjsPath:         `module.exports = { ok: 1 };`,
+			reexportCjsPath: `export { default } from "./has-export-cjs.js";`,
+			starCjsPath:     `export * from "./has-export-cjs.js"; export const localOnly = 1;`,
+			leafPath:        `export const leaf = 1;`,
+		}
+		fs := hostfs.NewOverlayVFS(root.FS, overlay)
+		synthFlag := core.TSFalse
+		if syntheticDefault {
+			synthFlag = core.TSTrue
+		}
+		p, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
+			RootFileNames: []string{entryPath, nsOnlyPath, declFnPath, sideEffectPath, cjsPath, reexportCjsPath, starCjsPath, leafPath},
+			Host:          hostfs.CreateCompilerHost(root.Dir, fs),
+			CompilerOptions: &core.CompilerOptions{
+				NoLib:                        core.TSTrue,
+				AllowJs:                      core.TSTrue,
+				Module:                       core.ModuleKindCommonJS,
+				AllowSyntheticDefaultImports: synthFlag, //nolint:staticcheck // Test explicit synthetic default option parity.
+			},
+			SingleThreaded: true,
+		})
+		if err != nil {
+			t.Fatalf("NewFromRoots: %v", err)
+		}
+		entry := p.GetSourceFile(entryPath)
+		var specs []*ast.Node
+		for _, stmt := range entry.Statements.Nodes {
+			if stmt != nil && stmt.Kind == ast.KindImportDeclaration {
+				specs = append(specs, stmt.AsImportDeclaration().ModuleSpecifier)
+			}
+		}
+		return lintprogram.BindContext(rule.RuleContext{SourceFile: entry}, p), specs
+	}
+
+	ctxNoSynth, specsNoSynth := build(false)
+	// export = ns (namespace-only) has no default without allowSyntheticDefaultImports, but exports member.
+	if found, ok := import_utils.HasDefaultExport(ctxNoSynth, modules.SourceFromSpecifier(specsNoSynth[0])); !ok || found {
+		t.Fatalf("export = ns without syntheticDefault: HasDefaultExport = (%v, %v), want (false, true)", found, ok)
+	}
+	if found, ok := import_utils.HasExport(ctxNoSynth, modules.SourceFromSpecifier(specsNoSynth[0]), "member"); !ok || !found {
+		t.Fatalf("export = ns: HasExport(member) = (%v, %v), want (true, true)", found, ok)
+	}
+	// TSDeclareFunction merged with namespace exposes default even without syntheticDefault.
+	if found, ok := import_utils.HasDefaultExport(ctxNoSynth, modules.SourceFromSpecifier(specsNoSynth[1])); !ok || !found {
+		t.Fatalf("export = TSDeclareFunction: HasDefaultExport = (%v, %v), want (true, true)", found, ok)
+	}
+	// Bare side-effect import fails defaultImportModulePattern -> unavailable for HasDefaultExport.
+	if found, ok := import_utils.HasDefaultExport(ctxNoSynth, modules.SourceFromSpecifier(specsNoSynth[2])); ok || found {
+		t.Fatalf("side-effect import: HasDefaultExport = (%v, %v), want (false, false)", found, ok)
+	}
+	// export { default } from './cjs' treats non-ES target (exportLookupNoExportMap) as satisfying default.
+	if found, ok := import_utils.HasDefaultExport(ctxNoSynth, modules.SourceFromSpecifier(specsNoSynth[3])); !ok || !found {
+		t.Fatalf("export { default } from cjs: HasDefaultExport = (%v, %v), want (true, true)", found, ok)
+	}
+	// export * from './cjs' skips CJS star (exportLookupNoExportMap) rather than returning true for absent names.
+	if found, ok := import_utils.HasExport(ctxNoSynth, modules.SourceFromSpecifier(specsNoSynth[4]), "missing"); !ok || found {
+		t.Fatalf("export * from cjs: HasExport(missing) = (%v, %v), want (false, true)", found, ok)
+	}
+	if found, ok := import_utils.HasExport(ctxNoSynth, modules.SourceFromSpecifier(specsNoSynth[4]), "localOnly"); !ok || !found {
+		t.Fatalf("export * from cjs: HasExport(localOnly) = (%v, %v), want (true, true)", found, ok)
+	}
+
+	ctxWithSynth, specsWithSynth := build(true)
+	// With allowSyntheticDefaultImports: true, export = ns exposes default.
+	if found, ok := import_utils.HasDefaultExport(ctxWithSynth, modules.SourceFromSpecifier(specsWithSynth[0])); !ok || !found {
+		t.Fatalf("export = ns with syntheticDefault: HasDefaultExport = (%v, %v), want (true, true)", found, ok)
 	}
 }

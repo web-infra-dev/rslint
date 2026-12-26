@@ -6,6 +6,7 @@ import (
 	"slices"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	rslint_utils "github.com/web-infra-dev/rslint/internal/utils"
@@ -32,7 +33,7 @@ const (
 
 type ExportMeta struct {
 	Namespace *ExportMap
-	doc       *exportDocSource
+	doc       exportDocRef
 	state     exportMetaState
 }
 
@@ -60,8 +61,8 @@ type ExportMap struct {
 	hasUnavailableContentMapper bool
 	reexports                   map[string]string
 	implicitDefault             bool
-	docFile                     *ast.SourceFile
-	defaultDoc                  *exportDocSource
+	docPathKey                  tspath.PathKey
+	defaultDoc                  exportDocRef
 }
 
 func newExportMap() *ExportMap {
@@ -256,22 +257,21 @@ func GetExportMap(ctx rule.RuleContext, source modules.Source) (*ExportMap, bool
 type exportBuilder struct {
 	index *ModuleIndex
 	// sourceProgram is the source environment every file this builder reaches
-	// belongs to. It is
-	// held here, on a value that lasts one query, rather than on the index,
-	// which can last as long as the Program cache entry and must not keep a
-	// Program alive.
+	// belongs to. It is held here, on a value that lasts one query, rather
+	// than on the index, which can last as long as the Program cache entry and
+	// must not keep a Program alive.
 	sourceProgram *program.Program
-	building      map[*ast.SourceFile]*ExportMap
+	building      map[tspath.PathKey]*ExportMap
 	seen          map[exportKey]bool
 	// defaultImport selects eslint-plugin-import/default's text filtering and
 	// explicit interop behavior without changing the authored export index.
 	defaultImport bool
 	// onStack holds the files whose maps are still being filled, so that
 	// reaching one again is recognized as a cycle rather than as reuse.
-	onStack map[*ast.SourceFile]bool
+	onStack map[tspath.PathKey]bool
 	// unstable holds the files this query finished but found to be in or
 	// below a cycle, so that reusing one keeps its dependents unstable too.
-	unstable map[*ast.SourceFile]bool
+	unstable map[tspath.PathKey]bool
 	// sawCycle reports whether the file currently being built has reached a
 	// cycle so far. It is saved and restored around each nested build.
 	sawCycle bool
@@ -304,7 +304,7 @@ func getExportMap(origin *ast.SourceFile, source modules.Source, builder *export
 	if link.View == moduleViewDefaultOnly {
 		return defaultOnlyExportMap(), true
 	}
-	exports := builder.exportMapOf(link.Target)
+	exports := builder.exportMapOf(link.TargetPathKey)
 	if link.NodeDefault && !exports.implicitDefault {
 		// The cached map describes the module. This edge's default must not
 		// leak into a CommonJS consumer querying the same module later.
@@ -324,36 +324,36 @@ func getExportMap(origin *ast.SourceFile, source modules.Source, builder *export
 // afterwards, because its map cannot depend on where the query started: a
 // dependency can only be half-built when it is also waiting on this file,
 // which is exactly the case a cycle-free closure rules out.
-func (builder *exportBuilder) exportMapOf(sourceFile *ast.SourceFile) *ExportMap {
-	if sourceFile == nil {
+func (builder *exportBuilder) exportMapOf(pathKey tspath.PathKey) *ExportMap {
+	if pathKey == "" {
 		return newExportMap()
 	}
-	if existing := builder.building[sourceFile]; existing != nil {
-		if builder.onStack[sourceFile] || builder.unstable[sourceFile] {
+	if existing := builder.building[pathKey]; existing != nil {
+		if builder.onStack[pathKey] || builder.unstable[pathKey] {
 			builder.sawCycle = true
 		}
 		return existing
 	}
-	if cached := builder.index.cachedExportMap(sourceFile); cached != nil {
+	if cached := builder.index.cachedExportMap(pathKey); cached != nil {
 		return cached
 	}
 	// Cached queries need no traversal state.
 	if builder.building == nil {
-		builder.building = make(map[*ast.SourceFile]*ExportMap)
-		builder.onStack = make(map[*ast.SourceFile]bool)
-		builder.unstable = make(map[*ast.SourceFile]bool)
+		builder.building = make(map[tspath.PathKey]*ExportMap)
+		builder.onStack = make(map[tspath.PathKey]bool)
+		builder.unstable = make(map[tspath.PathKey]bool)
 	}
 
 	exports := newExportMap()
-	builder.building[sourceFile] = exports
-	builder.onStack[sourceFile] = true
+	builder.building[pathKey] = exports
+	builder.onStack[pathKey] = true
 	enclosing := builder.sawCycle
 	builder.sawCycle = false
 
-	local := builder.index.localExportsOf(builder.program(), sourceFile)
+	local := builder.index.localExportsOf(builder.program(), pathKey)
 	exports.implicitDefault = local.ImplicitDefault
 	exports.hasUnnamedExport = local.HasUnnamedExport
-	exports.docFile = sourceFile
+	exports.docPathKey = local.pathKey
 	exports.defaultDoc = local.DefaultDoc
 	localHint := 0
 	for _, step := range local.Steps {
@@ -368,11 +368,11 @@ func (builder *exportBuilder) exportMapOf(sourceFile *ast.SourceFile) *ExportMap
 		builder.applyStep(exports, local, step, &missingStar)
 	}
 
-	delete(builder.onStack, sourceFile)
+	delete(builder.onStack, pathKey)
 	if builder.sawCycle {
-		builder.unstable[sourceFile] = true
+		builder.unstable[pathKey] = true
 	} else {
-		builder.index.storeExportMap(sourceFile, exports)
+		builder.index.storeExportMap(pathKey, exports)
 	}
 	builder.sawCycle = enclosing || builder.sawCycle
 	return exports
@@ -385,16 +385,24 @@ func (builder *exportBuilder) applyStep(exports *ExportMap, local *localExports,
 			if *missingStar != nil {
 				delete(*missingStar, name)
 			}
-			exports.set(name, &ExportMeta{doc: step.Docs[name]})
+			var doc exportDocRef
+			if step.DocStmtIdx >= 0 {
+				doc = exportDocRef{pathKey: local.pathKey, name: name, stmtIdx: step.DocStmtIdx}
+			}
+			exports.set(name, &ExportMeta{doc: doc})
 		}
 
 	case exportStepLocalDefault:
+		var doc exportDocRef
+		if step.DocStmtIdx >= 0 {
+			doc = exportDocRef{pathKey: local.pathKey, name: defaultExportName, stmtIdx: step.DocStmtIdx}
+		}
 		if meta, ok := builder.namespaceImportMeta(local, step.Local); ok {
 			defaultMeta := *meta
-			defaultMeta.doc = step.Docs[defaultExportName]
+			defaultMeta.doc = doc
 			exports.set(defaultExportName, &defaultMeta)
 		} else {
-			exports.set(defaultExportName, &ExportMeta{doc: step.Docs[defaultExportName]})
+			exports.set(defaultExportName, &ExportMeta{doc: doc})
 		}
 
 	case exportStepStar:
@@ -482,7 +490,7 @@ func (builder *exportBuilder) exportMapForLink(link exportLink) *ExportMap {
 	if link.View == moduleViewDefaultOnly {
 		return defaultOnlyExportMap()
 	}
-	return builder.exportMapOf(link.Target)
+	return builder.exportMapOf(link.TargetPathKey)
 }
 
 func moduleExportName(node *ast.Node) (string, bool) {

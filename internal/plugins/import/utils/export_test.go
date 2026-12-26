@@ -6,8 +6,8 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/collections"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/program"
-	"github.com/web-infra-dev/rslint/internal/utils/modules"
 )
 
 // CompileModuleSettings gives external tests the compiled form of raw
@@ -17,7 +17,8 @@ var CompileModuleSettings = compileModuleSettings
 // CollectLocalExportsForTest exercises collectLocalExports directly in
 // benchmarks without growing the Program-scoped ModuleIndex cache.
 func CollectLocalExportsForTest(sourceProgram *program.Program, sourceFile *ast.SourceFile, settings *ModuleSettings) int {
-	return len(collectLocalExports(sourceProgram, sourceFile, settings).Imports)
+	rec := fileExportRecordFor(sourceProgram, sourceFile.PathKey())
+	return len(collectLocalExports(sourceProgram, rec, settings).Imports)
 }
 
 // ExportLookupRootLocalForTest returns lookup's cached root *localExports (or
@@ -31,20 +32,20 @@ func ExportLookupRootLocalForTest(lookup ExportLookup) any {
 
 var (
 	resolveObserversOnce sync.Once
-	resolveObservers     collections.SyncMap[*program.Program, func(*ast.SourceFile, modules.Source)]
+	resolveObservers     collections.SyncMap[*program.Program, func(tspath.PathKey, string)]
 )
 
-// ObserveModuleResolutionsForTest invokes fn for every Program.ResolveModule
-// call made by import/utils against sourceProgram during t.
+// ObserveModuleResolutionsForTest invokes fn for every module resolution
+// performed by import/utils against sourceProgram during t.
 func ObserveModuleResolutionsForTest(
 	t testing.TB,
 	sourceProgram *program.Program,
-	fn func(origin *ast.SourceFile, source modules.Source),
+	fn func(originPath tspath.PathKey, specifier string),
 ) {
 	resolveObserversOnce.Do(func() {
-		dispatch := func(prog *program.Program, origin *ast.SourceFile, source modules.Source) {
+		dispatch := func(prog *program.Program, originPath tspath.PathKey, specifier string) {
 			if observer, ok := resolveObservers.Load(prog); ok && observer != nil {
-				observer(origin, source)
+				observer(originPath, specifier)
 			}
 		}
 		resolveModuleObserver.Store(&dispatch)
