@@ -1427,6 +1427,193 @@ const f = (a: number) => [outer, (b: number) => a + b + outer, a];
 	})
 }
 
+func TestBuildDirectExpressionAndLeafTraversal(t *testing.T) {
+	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/direct.tsx",
+		PathKey:  "/direct.tsx",
+	}, `
+import { Base, Comp, Dec, Key, Tag, TypeArg, Val } from './deps';
+
+interface Sub extends Base<TypeArg> {
+  plainProp: string | number | boolean | bigint | symbol | null | undefined | void | unknown | never | any | object;
+  [Key]: (arg: TypeArg) => this;
+  [idx: string]: Val;
+}
+
+type TupleAndPred = [label: TypeArg, ...Val[], TypeArg?];
+type Guard = (input: unknown) => input is TypeArg;
+type Lit = "a" | 1 | -2 | true | false | null;
+type Q = typeof Val;
+
+@Dec
+class Impl extends Base {
+  #priv = 1;
+  method(@Dec param = Val) {
+    const num = 1 + 2n;
+    const str = "s" + `+"`plain`"+` + `+"`a${Val}b`"+`;
+    const tagged = Tag<TypeArg>`+"`x${Val}y`"+`;
+    const re = /abc/gi;
+    const arr = [, ...[Val], this.#priv, new.target, import.meta];
+    const obj = { plain: Val, [Key]: () => param, Val };
+    const asserted = (Val as TypeArg) satisfies TypeArg;
+    const cond = true ? arr[0] : (false ? null : obj.plain);
+    loop: for (let i = 0; i < 1; i++) {
+      if (i === 0) { continue loop; }
+      break loop;
+      debugger;
+      ;
+    }
+    return <>
+      <Comp<TypeArg> attr="lit" flag ns:attr="v" {...obj} onClick={() => tagged}>
+        plain text {cond} {str} {num} {re} {asserted}
+      </Comp>
+    </>;
+  }
+}
+export type { Sub, TupleAndPred, Guard, Lit, Q };
+export { Impl };
+`, core.ScriptKindTSX)
+	m := Build(sf, Options{CollectReferences: true})
+
+	counts := make(map[string]int)
+	for _, ref := range m.References {
+		if ref.Resolved() == nil {
+			continue
+		}
+		counts[ref.Identifier.Text()]++
+	}
+	for name, minCount := range map[string]int{
+		"Base":    2,
+		"Comp":    2, // opening and closing tags in TSX
+		"Dec":     2, // class decorator + parameter decorator
+		"Key":     2, // computed property signature + computed property assignment
+		"Tag":     1,
+		"TypeArg": 8,
+		"Val":     8,
+		"param":   1,
+	} {
+		if counts[name] < minCount {
+			t.Errorf("resolved references to %q = %d, want at least %d (all=%v)", name, counts[name], minCount, counts)
+		}
+	}
+	for _, nonRef := range []string{"plainProp", "label", "plain", "attr", "flag", "loop", "target", "meta"} {
+		for _, ref := range m.References {
+			if ref.Identifier.Text() == nonRef {
+				t.Errorf("unexpected reference recorded for non-binding identifier %q", nonRef)
+			}
+		}
+	}
+	// Ensure nested arrow scopes inside computed properties and JSX attributes were created.
+	arrowScopes := 0
+	for _, s := range m.Scopes {
+		if s.Kind == KindFunction && s.Block != nil && s.Block.Kind == ast.KindArrowFunction {
+			arrowScopes++
+		}
+	}
+	if arrowScopes != 2 {
+		t.Fatalf("arrow scopes = %d, want 2", arrowScopes)
+	}
+
+	// Verify angle-bracket TypeAssertionExpression preserves Type-before-Expression order in TS files.
+	tsSF := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/assert.ts",
+		PathKey:  "/assert.ts",
+	}, `type T = number; const v = 1; export const out = <T>v;`, core.ScriptKindTS)
+	tsMgr := Build(tsSF, Options{CollectReferences: true})
+	if len(tsMgr.References) != 2 || tsMgr.References[0].Identifier.Text() != "T" || tsMgr.References[1].Identifier.Text() != "v" {
+		t.Fatalf("angle-bracket assertion refs = %v, want [T, v]", tsMgr.References)
+	}
+}
+
+func TestScopeBodyPosCacheAndFallback(t *testing.T) {
+	t.Run("body at offset zero encodes as non-zero cache entry", func(t *testing.T) {
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/zero.ts",
+			PathKey:  "/zero.ts",
+		}, `function f(a = x) { const x = 1; return a + x; }`, core.ScriptKindTS)
+		fnDecl := sf.Statements.Nodes[0]
+		body := fnDecl.Body()
+		body.Loc = core.NewTextRange(0, body.End())
+		m := Build(sf, Options{CollectReferences: true})
+		fnScope := m.Scopes[1]
+		if fnScope.bodyPos != 1 {
+			t.Fatalf("bodyPos = %d, want 1 for body.Pos()==0", fnScope.bodyPos)
+		}
+		if !fnScope.hasImplicitArguments() {
+			t.Fatal("expected function with body at offset 0 to have implicit arguments")
+		}
+		xDecls := fnScope.Declarations("x")
+		if len(xDecls) != 1 {
+			t.Fatalf("expected 1 x declaration in function scope, got %d", len(xDecls))
+		}
+		if !fnScope.bindsAt(0, true, false, xDecls) {
+			t.Fatal("expected pos 0 (at body start) to bind body declaration x")
+		}
+		if fnScope.bindsAt(-1, true, false, xDecls) {
+			t.Fatal("expected pos -1 (before body start) not to bind body declaration x")
+		}
+	})
+
+	t.Run("bodyless overload sets scopeNoBody and disables implicit arguments", func(t *testing.T) {
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/overload.ts",
+			PathKey:  "/overload.ts",
+		}, `function f(a: number): void; function f(a: number) { return arguments[0] + a; }`, core.ScriptKindTS)
+		m := Build(sf, Options{CollectReferences: true})
+		overloadScope := m.Scopes[1]
+		implScope := m.Scopes[2]
+		if overloadScope.bodyPos != scopeNoBody {
+			t.Fatalf("overload bodyPos = %d, want %d", overloadScope.bodyPos, scopeNoBody)
+		}
+		if overloadScope.hasImplicitArguments() {
+			t.Fatal("bodyless overload must not provide implicit arguments")
+		}
+		if !overloadScope.bindsAt(0, true, false, overloadScope.Declarations("a")) {
+			t.Fatal("overload scope should bind its parameter")
+		}
+		if implScope.bodyPos <= 0 || !implScope.hasImplicitArguments() {
+			t.Fatalf("implementation scope bodyPos = %d, hasImplicitArguments = %v", implScope.bodyPos, implScope.hasImplicitArguments())
+		}
+	})
+
+	t.Run("manual zero-value Scope falls back to Block.Body()", func(t *testing.T) {
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/manual.ts",
+			PathKey:  "/manual.ts",
+		}, `function f(a = x) { const x = 1; } function g(a: number): void; const h = () => {};`, core.ScriptKindTS)
+		fnWithBody := sf.Statements.Nodes[0]
+		fnBodyless := sf.Statements.Nodes[1]
+		arrowFn := sf.Statements.Nodes[2].AsVariableStatement().DeclarationList.AsVariableDeclarationList().Declarations.Nodes[0].AsVariableDeclaration().Initializer
+
+		built := Build(sf, Options{})
+		manualWithBody := &Scope{Kind: KindFunction, Block: fnWithBody, Vars: built.Scopes[1].Vars}
+		if manualWithBody.bodyPos != 0 {
+			t.Fatalf("manual scope bodyPos = %d, want 0", manualWithBody.bodyPos)
+		}
+		if !manualWithBody.hasImplicitArguments() {
+			t.Fatal("manual function scope with body should report implicit arguments")
+		}
+		xDecls := manualWithBody.Declarations("x")
+		headerPos := fnWithBody.Parameters()[0].Initializer().Pos()
+		if manualWithBody.bindsAt(headerPos, true, false, xDecls) {
+			t.Fatal("manual scope fallback must not bind body var inside parameter initializer")
+		}
+		if !manualWithBody.bindsAt(fnWithBody.Body().Pos(), true, false, xDecls) {
+			t.Fatal("manual scope fallback should bind body var inside body")
+		}
+
+		manualBodyless := &Scope{Kind: KindFunction, Block: fnBodyless}
+		if manualBodyless.hasImplicitArguments() {
+			t.Fatal("manual bodyless function scope must not report implicit arguments")
+		}
+
+		manualArrow := &Scope{Kind: KindFunction, Block: arrowFn}
+		if manualArrow.hasImplicitArguments() {
+			t.Fatal("manual arrow function scope must not report implicit arguments")
+		}
+	})
+}
+
 func BenchmarkBuild(b *testing.B) {
 	var large strings.Builder
 	large.WriteString("import { depA, depB, depC } from './deps';\n")
@@ -1461,26 +1648,82 @@ func BenchmarkBuild(b *testing.B) {
 		smallScopes.WriteString("};\n")
 	}
 
+	var largeTSX strings.Builder
+	largeTSX.WriteString("import React, { useCallback, useEffect, useMemo, useState } from 'react';\n")
+	largeTSX.WriteString("import { formatValue, trackEvent, type BaseProps } from './shared';\n")
+	largeTSX.WriteString("type PrimitiveMap = { a: string; b: number; c: boolean; d: bigint; e: symbol; f: null; g: undefined; h: void; i: unknown; j: never; k: object };\n")
+	for i := range 30 {
+		suffix := string([]rune{rune('A' + i%26), rune('0' + i/26)})
+		largeTSX.WriteString("export interface CardProps" + suffix + " extends BaseProps {\n")
+		largeTSX.WriteString("  title: string;\n")
+		largeTSX.WriteString("  count: number;\n")
+		largeTSX.WriteString("  active?: boolean;\n")
+		largeTSX.WriteString("  meta?: Record<string, string | number | boolean | null | undefined>;\n")
+		largeTSX.WriteString("  onSelect: (id: string, index: number) => void;\n")
+		largeTSX.WriteString("}\n")
+		largeTSX.WriteString("export const Card" + suffix + " = (props: CardProps" + suffix + ") => {\n")
+		largeTSX.WriteString("  const { title, count = 0, active = false, meta, onSelect } = props;\n")
+		largeTSX.WriteString("  const [open, setOpen] = useState<boolean>(false);\n")
+		largeTSX.WriteString("  const label = useMemo(() => {\n")
+		largeTSX.WriteString("    const total = count * 2 + 10 - 1;\n")
+		largeTSX.WriteString("    const flag = active && total > 0 && title !== '';\n")
+		largeTSX.WriteString("    const tag = flag ? `item-${title}-${total}` : 'empty';\n")
+		largeTSX.WriteString("    const matched = /^[a-z0-9-]+$/i.test(tag);\n")
+		largeTSX.WriteString("    return matched ? formatValue(tag, 1, 2, true, false, null) : 'fallback';\n")
+		largeTSX.WriteString("  }, [title, count, active]);\n")
+		largeTSX.WriteString("  const handleClick = useCallback((idx: number) => {\n")
+		largeTSX.WriteString("    setOpen((prev) => !prev);\n")
+		largeTSX.WriteString("    onSelect(label, idx + 1);\n")
+		largeTSX.WriteString("    trackEvent('click', { id: label, open: !open, ratio: 0.5, extra: meta?.key ?? 'none' });\n")
+		largeTSX.WriteString("  }, [label, open, meta, onSelect]);\n")
+		largeTSX.WriteString("  useEffect(() => {\n")
+		largeTSX.WriteString("    if (!active) { return; }\n")
+		largeTSX.WriteString("    for (let k = 0; k < 4; k++) {\n")
+		largeTSX.WriteString("      if (k === 2) { continue; }\n")
+		largeTSX.WriteString("      if (k > 3) { break; }\n")
+		largeTSX.WriteString("      trackEvent('view', { step: k, label });\n")
+		largeTSX.WriteString("    }\n")
+		largeTSX.WriteString("  }, [active, label]);\n")
+		largeTSX.WriteString("  return (\n")
+		largeTSX.WriteString("    <>\n")
+		largeTSX.WriteString("      <section className=\"card\" data-active=\"true\" aria-label=\"card-section\">\n")
+		largeTSX.WriteString("        <h2 className=\"card-title\">{title} ({count})</h2>\n")
+		largeTSX.WriteString("        <p className=\"card-body\">Summary text: {label}</p>\n")
+		largeTSX.WriteString("        <button type=\"button\" disabled={!active} onClick={() => handleClick(0)}>Select</button>\n")
+		largeTSX.WriteString("      </section>\n")
+		largeTSX.WriteString("    </>\n")
+		largeTSX.WriteString("  );\n")
+		largeTSX.WriteString("};\n")
+	}
+
 	cases := []struct {
 		name string
 		code string
+		kind core.ScriptKind
+		opts Options
 	}{
-		{name: "reexport", code: `export { x, y } from './example';`},
-		{name: "identity", code: `export const id = x => x;`},
-		{name: "classes", code: large.String()},
-		{name: "small_scopes", code: smallScopes.String()},
+		{name: "reexport", code: `export { x, y } from './example';`, kind: core.ScriptKindTS, opts: Options{CollectReferences: true}},
+		{name: "identity", code: `export const id = x => x;`, kind: core.ScriptKindTS, opts: Options{CollectReferences: true}},
+		{name: "classes", code: large.String(), kind: core.ScriptKindTS, opts: Options{CollectReferences: true}},
+		{name: "small_scopes", code: smallScopes.String(), kind: core.ScriptKindTS, opts: Options{CollectReferences: true}},
+		{name: "large_tsx", code: largeTSX.String(), kind: core.ScriptKindTSX, opts: Options{CollectReferences: true}},
+		{name: "large_tsx_decls_only", code: largeTSX.String(), kind: core.ScriptKindTSX, opts: Options{CollectReferences: false}},
 	}
 
 	for _, tc := range cases {
 		b.Run(tc.name, func(b *testing.B) {
+			fileName := "/bench.ts"
+			if tc.kind == core.ScriptKindTSX {
+				fileName = "/bench.tsx"
+			}
 			sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
-				FileName: "/bench.ts",
-				PathKey:  "/bench.ts",
-			}, tc.code, core.ScriptKindTS)
+				FileName: tspath.RootedFilePath(fileName),
+				PathKey:  tspath.PathKey(fileName),
+			}, tc.code, tc.kind)
 			b.ReportAllocs()
 			b.ResetTimer()
 			for b.Loop() {
-				Build(sf, Options{CollectReferences: true})
+				Build(sf, tc.opts)
 			}
 		})
 	}

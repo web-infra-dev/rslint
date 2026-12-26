@@ -25,23 +25,42 @@ func IsReferenceIdentifier(id *ast.Node) bool {
 
 	// The argument, attributes, and qualifier of `import('m').a` are module
 	// syntax rather than bindings in this file. Type arguments remain normal
-	// references.
-	if utils.IsImportTypeSyntax(id) {
-		return false
-	}
-	// eslint-scope's JSXElement visitor only visits the opening tag. The
-	// typescript-eslint visitor deliberately visits both opening and closing
-	// tags, so preserve the parser split for every direct, member, and
-	// namespaced JSX name shape.
-	if ast.IsInJSFile(id) && isPartOfJsxClosingTagName(id) {
+	// references. An identifier can only sit inside ImportType through a type
+	// node, qualified name, or import attribute, so guard the cross-package
+	// ancestor walk for ordinary expressions.
+	if (parent.Kind >= ast.KindFirstTypeNode && parent.Kind <= ast.KindLastTypeNode ||
+		parent.Kind == ast.KindQualifiedName ||
+		parent.Kind == ast.KindImportAttribute ||
+		parent.Kind == ast.KindImportAttributes) && utils.IsImportTypeSyntax(id) {
 		return false
 	}
 
 	switch parent.Kind {
+	// Hot expression/statement positions that are never declaration names or
+	// JSX closing tags — avoids ast.IsDeclarationName's DeclarationData/Name
+	// dispatch on the dominant value-reference path.
+	case ast.KindBinaryExpression, ast.KindCallExpression, ast.KindElementAccessExpression,
+		ast.KindParenthesizedExpression, ast.KindPrefixUnaryExpression, ast.KindPostfixUnaryExpression,
+		ast.KindConditionalExpression, ast.KindArrayLiteralExpression,
+		ast.KindReturnStatement, ast.KindIfStatement, ast.KindExpressionStatement,
+		ast.KindJsxExpression, ast.KindTemplateSpan, ast.KindTypeReference,
+		ast.KindShorthandPropertyAssignment, ast.KindTypePredicate,
+		ast.KindNamespaceExportDeclaration:
+		return true
+
+	case ast.KindVariableDeclaration:
+		return parent.AsVariableDeclaration().Name() != id
+
+	case ast.KindParameter:
+		return parent.AsParameterDeclaration().Name() != id
+
 	case ast.KindPropertyAccessExpression:
 		// Only the object is a binding: `a.b` references `a`, not `b`.
 		pae := parent.AsPropertyAccessExpression()
-		return pae != nil && pae.Expression == id
+		if pae == nil || pae.Expression != id {
+			return false
+		}
+		return !ast.IsInJSFile(id) || !isPartOfJsxClosingTagName(id)
 
 	case ast.KindQualifiedName:
 		// Same shape in type position: `A.B.C` references `A`.
@@ -51,11 +70,7 @@ func IsReferenceIdentifier(id *ast.Node) bool {
 		}
 		// TSESTree represents the root of `typeof this.member` as a
 		// TSThisType, which its type visitor deliberately does not reference.
-		return id.Text() != "this" || !ast.IsPartOfTypeQuery(id)
-
-	case ast.KindShorthandPropertyAssignment:
-		// `{ a }` and `({ a = b } = c)` — the name is the value.
-		return true
+		return id.AsIdentifier().Text != "this" || !ast.IsPartOfTypeQuery(id)
 
 	case ast.KindExportSpecifier:
 		// The local binding is `local` in `export { local as exported }`, and
@@ -75,9 +90,9 @@ func IsReferenceIdentifier(id *ast.Node) bool {
 		return local == id
 
 	case ast.KindImportSpecifier, ast.KindNamespaceImport,
-		ast.KindImportClause, ast.KindNamespaceExport:
-		// Import bindings and namespace-export labels do not read a local
-		// binding.
+		ast.KindImportClause, ast.KindNamespaceExport,
+		ast.KindLabeledStatement, ast.KindBreakStatement, ast.KindContinueStatement,
+		ast.KindMetaProperty, ast.KindJsxAttribute:
 		return false
 
 	case ast.KindPropertyAssignment:
@@ -92,31 +107,10 @@ func IsReferenceIdentifier(id *ast.Node) bool {
 	case ast.KindImportAttribute:
 		return parent.AsImportAttribute().Name() != id
 
-	case ast.KindLabeledStatement, ast.KindBreakStatement, ast.KindContinueStatement:
-		return false
-
-	case ast.KindMetaProperty:
-		// `new.target`, `import.meta`.
-		return false
-
-	case ast.KindTypePredicate:
-		// `x is T` / `asserts x is T` references the value binding named by
-		// the predicate. `this is T` uses a ThisType node, not an Identifier.
-		return true
-
 	case ast.KindTypeQuery:
 		// TSESTree exposes bare `typeof this` as TSThisType rather than an
 		// Identifier, so scope-manager creates no reference for it.
-		return id.Text() != "this"
-
-	case ast.KindNamespaceExportDeclaration:
-		// `export as namespace Name` references the exported value. This is
-		// distinct from `export * as Name from`, whose NamespaceExport is only
-		// an external export label.
-		return true
-
-	case ast.KindJsxAttribute:
-		return false
+		return id.AsIdentifier().Text != "this"
 
 	case ast.KindJsxNamespacedName:
 		// typescript-eslint visits both pieces of a namespaced TSX tag as
@@ -124,11 +118,22 @@ func IsReferenceIdentifier(id *ast.Node) bool {
 		// attribute names are excluded above by their JsxAttribute owner.
 		return !ast.IsInJSFile(id) && ast.IsJsxTagName(parent)
 
-	case ast.KindJsxOpeningElement, ast.KindJsxSelfClosingElement, ast.KindJsxClosingElement:
-		if ast.IsInJSFile(id) && id.Text() == "this" {
+	case ast.KindJsxOpeningElement, ast.KindJsxSelfClosingElement:
+		name := id.AsIdentifier().Text
+		if ast.IsInJSFile(id) && name == "this" {
 			return false
 		}
-		return IsJsxComponentName(id.Text())
+		return IsJsxComponentName(name)
+
+	case ast.KindJsxClosingElement:
+		// eslint-scope's JSXElement visitor only visits the opening tag. The
+		// typescript-eslint visitor deliberately visits both opening and closing
+		// tags, so preserve the parser split for every direct, member, and
+		// namespaced JSX name shape.
+		if ast.IsInJSFile(id) {
+			return false
+		}
+		return IsJsxComponentName(id.AsIdentifier().Text)
 	}
 
 	return !ast.IsDeclarationName(id)
@@ -249,8 +254,9 @@ func ESLintReferenceSpace(id *ast.Node) ReferenceSpace {
 				return ReferenceDual
 			}
 		}
-	}
-	switch parent.Kind {
+		if id.Kind == ast.KindIdentifier {
+			return ReferenceValue
+		}
 	case ast.KindExportSpecifier:
 		// `export type { T }` and `export { type T }` export types only.
 		if spec := parent.AsExportSpecifier(); spec != nil && spec.IsTypeOnly {
@@ -266,6 +272,30 @@ func ESLintReferenceSpace(id *ast.Node) ReferenceSpace {
 		// The parameter name is a value reference even though the surrounding
 		// predicate is a type node.
 		return ReferenceValue
+	// Hot value-only expression/statement positions — avoids climbing into
+	// ast.IsPartOfTypeNode on the dominant identifier path.
+	case ast.KindBinaryExpression, ast.KindElementAccessExpression,
+		ast.KindPrefixUnaryExpression, ast.KindPostfixUnaryExpression,
+		ast.KindConditionalExpression, ast.KindArrayLiteralExpression,
+		ast.KindReturnStatement, ast.KindIfStatement, ast.KindExpressionStatement,
+		ast.KindPropertyAssignment, ast.KindShorthandPropertyAssignment,
+		ast.KindJsxExpression, ast.KindJsxOpeningElement, ast.KindJsxSelfClosingElement,
+		ast.KindJsxClosingElement, ast.KindTemplateSpan:
+		if id.Kind == ast.KindIdentifier {
+			return ReferenceValue
+		}
+	case ast.KindCallExpression:
+		if id.Kind == ast.KindIdentifier && parent.AsCallExpression().TypeArguments == nil {
+			return ReferenceValue
+		}
+	case ast.KindVariableDeclaration:
+		if id.Kind == ast.KindIdentifier && parent.AsVariableDeclaration().Type != id {
+			return ReferenceValue
+		}
+	case ast.KindTypeReference:
+		if id.Kind == ast.KindIdentifier {
+			return ReferenceType
+		}
 	}
 
 	if InTypePosition(id) {

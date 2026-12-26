@@ -98,7 +98,12 @@ const (
 	KindWith                       // the body environment of a with statement
 )
 
-const smallScopeMapThreshold = 8
+const (
+	smallScopeMapThreshold = 8
+	// scopeNoBody marks a KindFunction scope whose AST node has no body
+	// (overload / ambient signature), distinct from 0 (not precomputed).
+	scopeNoBody int32 = -1
+)
 
 // Scope is one node of the scope tree.
 type Scope struct {
@@ -122,6 +127,10 @@ type Scope struct {
 
 	varCount uint32
 	refCount uint32
+	// bodyPos caches Block.Body().Pos()+1 for KindFunction scopes built by
+	// [Build] (or scopeNoBody when bodyless), avoiding per-reference Body()
+	// dispatch in bindsAt. Fits in existing struct tail padding.
+	bodyPos int32
 }
 
 // Add records a declaration in this scope.
@@ -337,7 +346,7 @@ func (m *Manager) resolveReferences() {
 		ref.Declarations, ref.implicitBinding = m.resolveName(
 			ref.From,
 			ref.Identifier.Pos(),
-			ref.Identifier.Text(),
+			ref.Identifier.AsIdentifier().Text,
 			ref.isValueReference,
 			ref.isTypeReference,
 		)
@@ -390,10 +399,13 @@ func (m *Manager) resolveName(start *Scope, pos int, name string, isValue, isTyp
 // bodyless signatures, class field initializers, and static blocks inherit
 // `arguments` lexically instead.
 func (s *Scope) hasImplicitArguments() bool {
-	return s.Kind == KindFunction &&
-		s.Block != nil &&
-		s.Block.Kind != ast.KindArrowFunction &&
-		s.Block.Body() != nil
+	if s.Kind != KindFunction || s.Block == nil || s.Block.Kind == ast.KindArrowFunction {
+		return false
+	}
+	if s.bodyPos != 0 {
+		return s.bodyPos > 0
+	}
+	return s.Block.Body() != nil
 }
 
 // bindsAt reports whether `declarations` — every declaration of a name in this
@@ -406,9 +418,15 @@ func (s *Scope) hasImplicitArguments() bool {
 // `pos` and value/type space compatibility must hold for the same declaration.
 func (s *Scope) bindsAt(pos int, isValue, isType bool, declarations []*Variable) bool {
 	bodyPos := -1
-	if s.Kind == KindFunction && s.Block != nil {
-		if body := s.Block.Body(); body != nil && pos < body.Pos() {
-			bodyPos = body.Pos()
+	if s.Kind == KindFunction {
+		if s.bodyPos > 0 {
+			if bp := int(s.bodyPos - 1); pos < bp {
+				bodyPos = bp
+			}
+		} else if s.bodyPos == 0 && s.Block != nil {
+			if body := s.Block.Body(); body != nil && pos < body.Pos() {
+				bodyPos = body.Pos()
+			}
 		}
 	}
 	for _, declaration := range declarations {

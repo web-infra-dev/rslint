@@ -1,6 +1,8 @@
 package scope
 
 import (
+	"math"
+
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
@@ -113,6 +115,12 @@ func (b *builder) finalizeVars() {
 	}
 }
 
+func (b *builder) visitExpressionList(nodes []*ast.Node, parent *Scope) {
+	for _, child := range nodes {
+		b.visitExpression(child, parent)
+	}
+}
+
 func (b *builder) visitExpressionChildren(node *ast.Node, parent *Scope) {
 	node.ForEachChild(func(child *ast.Node) bool {
 		b.visitExpression(child, parent)
@@ -144,7 +152,7 @@ func (b *builder) addReference(id *ast.Node, s *Scope, space ReferenceSpace, pat
 		return
 	}
 	if b.referenceNames != nil {
-		if _, relevant := b.referenceNames[id.Text()]; !relevant {
+		if _, relevant := b.referenceNames[id.AsIdentifier().Text]; !relevant {
 			return
 		}
 	}
@@ -208,7 +216,7 @@ func (b *builder) addNamedDecl(stmt *ast.Node, s *Scope, kind DefKind, isValue b
 	// modifier is present.
 	isAmbient := ast.HasSyntacticModifier(stmt, ast.ModifierFlagsAmbient) || utils.IsInAmbientContext(stmt)
 	b.addVar(s, Variable{
-		Name:            n.Text(),
+		Name:            n.AsIdentifier().Text,
 		ID:              n,
 		DefNode:         stmt,
 		Parent:          stmt.Parent,
@@ -240,14 +248,19 @@ func (b *builder) hoistStatement(stmt *ast.Node, s *Scope, blockScope bool) {
 		}
 		declareMod := ast.HasSyntacticModifier(stmt, ast.ModifierFlagsAmbient)
 		b.collectVariableDeclarations(vs.DeclarationList, s, declareMod)
+		return
 	case ast.KindFunctionDeclaration:
 		b.addNamedDecl(stmt, s, DefFunctionName, true)
+		return
 	case ast.KindClassDeclaration:
 		b.addNamedDecl(stmt, s, DefClassName, true)
+		return
 	case ast.KindInterfaceDeclaration, ast.KindTypeAliasDeclaration, ast.KindJSTypeAliasDeclaration:
 		b.addNamedDecl(stmt, s, DefType, false)
+		return
 	case ast.KindEnumDeclaration:
 		b.addNamedDecl(stmt, s, DefEnumName, true)
+		return
 	case ast.KindModuleDeclaration:
 		// `declare global { ... }` reopens the global scope rather than binding
 		// a namespace called `global`. Ambient `declare module 'str' { ... }`
@@ -256,14 +269,22 @@ func (b *builder) hoistStatement(stmt *ast.Node, s *Scope, blockScope bool) {
 		if !ast.IsGlobalScopeAugmentation(stmt) && !utils.IsQualifiedNamespaceSegment(stmt) {
 			b.addNamedDecl(stmt, s, DefNamespaceName, true)
 		}
+		return
 	case ast.KindImportDeclaration:
 		if !blockScope {
 			b.collectImport(stmt, s)
 		}
+		return
 	case ast.KindImportEqualsDeclaration:
 		if !blockScope {
 			b.addNamedDecl(stmt, s, DefImport, true)
 		}
+		return
+	case ast.KindExpressionStatement, ast.KindReturnStatement, ast.KindThrowStatement,
+		ast.KindExportAssignment, ast.KindExportDeclaration, ast.KindNamespaceExportDeclaration,
+		ast.KindEmptyStatement, ast.KindDebuggerStatement,
+		ast.KindBreakStatement, ast.KindContinueStatement, ast.KindJSImportDeclaration:
+		return
 	case ast.KindForStatement:
 		fs := stmt.AsForStatement()
 		if !blockScope && fs != nil && fs.Initializer != nil && fs.Initializer.Kind == ast.KindVariableDeclarationList && utils.IsVarKeyword(fs.Initializer) {
@@ -489,7 +510,7 @@ func (b *builder) collectImport(node *ast.Node, s *Scope) {
 	// Default import.
 	if clause.Name() != nil && clause.Name().Kind == ast.KindIdentifier {
 		b.addVar(s, Variable{
-			Name:             clause.Name().Text(),
+			Name:             clause.Name().AsIdentifier().Text,
 			ID:               clause.Name(),
 			DefNode:          node,
 			Parent:           node.Parent,
@@ -506,7 +527,7 @@ func (b *builder) collectImport(node *ast.Node, s *Scope) {
 		ns := clause.NamedBindings.AsNamespaceImport()
 		if ns != nil && ns.Name() != nil && ns.Name().Kind == ast.KindIdentifier {
 			b.addVar(s, Variable{
-				Name:             ns.Name().Text(),
+				Name:             ns.Name().AsIdentifier().Text,
 				ID:               ns.Name(),
 				DefNode:          node,
 				Parent:           node.Parent,
@@ -530,7 +551,7 @@ func (b *builder) collectImport(node *ast.Node, s *Scope) {
 			}
 			specTypeOnly := spec.IsTypeOnly || isTypeImport
 			b.addVar(s, Variable{
-				Name:             spec.Name().Text(),
+				Name:             spec.Name().AsIdentifier().Text,
 				ID:               spec.Name(),
 				DefNode:          node,
 				Parent:           node.Parent,
@@ -637,6 +658,11 @@ func (b *builder) visitStatement(stmt *ast.Node, parent *Scope) {
 		// scope-manager view consistent with IsReferenceIdentifier instead of
 		// letting the generic statement walk discard its identifier child.
 		b.reference(stmt.Name(), parent)
+	case ast.KindEmptyStatement, ast.KindDebuggerStatement,
+		ast.KindBreakStatement, ast.KindContinueStatement:
+		// Leaf statements with no nested scopes or binding references
+		// (break/continue labels are not lexical bindings).
+		return
 	case ast.KindImportDeclaration, ast.KindJSImportDeclaration:
 		// Bindings only; nothing to reference and no new scopes.
 	case ast.KindImportEqualsDeclaration:
@@ -753,77 +779,188 @@ func (b *builder) visitBindingPattern(pattern *ast.Node, parent *Scope) {
 // expressions and other scope-creating constructs, recording every identifier
 // that reads a binding along the way.
 func (b *builder) visitExpression(expr *ast.Node, parent *Scope) {
-	if expr == nil {
-		return
-	}
-	if b.isJSFile && b.pruneJSDoc {
-		for expr.Kind == ast.KindParenthesizedExpression ||
-			expr.Kind == ast.KindAsExpression ||
-			expr.Kind == ast.KindSatisfiesExpression {
-			unwrapped := utils.JSDocTypeCastExpression(expr)
-			if unwrapped == nil {
-				break
+	for expr != nil {
+		// All tokens (<= KindLastToken) are AST leaves with zero children in
+		// tsgo's ForEachChild; only Identifier can record a binding reference.
+		if expr.Kind <= ast.KindLastToken {
+			if expr.Kind == ast.KindIdentifier && b.collectReferences && !b.skipJSDoc(expr) {
+				b.reference(expr, parent)
 			}
-			expr = unwrapped
+			return
 		}
-	}
-	if b.skipJSDoc(expr) {
-		return
-	}
-	switch expr.Kind {
-	case ast.KindIdentifier:
-		b.reference(expr, parent)
-		return
-	case ast.KindFunctionExpression, ast.KindArrowFunction:
-		b.visitFunctionLike(expr, parent)
-		return
-	case ast.KindMethodDeclaration, ast.KindConstructor,
-		ast.KindGetAccessor, ast.KindSetAccessor:
-		// Object-literal shorthand methods (and accessors) also need their
-		// own function scope. Class-body members are already processed by
-		// visitClass, so we only get here for the object-literal case.
-		b.visitFunctionLike(expr, parent)
-		return
-	case ast.KindClassExpression:
-		b.visitClass(expr, parent, true)
-		return
-	case ast.KindMappedType:
-		b.visitMappedType(expr, parent)
-		return
-	case ast.KindInferType:
-		b.visitInferType(expr, parent)
-		return
-	case ast.KindAsExpression, ast.KindTypeAssertionExpression, ast.KindSatisfiesExpression:
-		// A top-level assignment assertion visits its annotation as a type.
-		// Inside a destructuring pattern, scope-manager's PatternVisitor instead
-		// treats identifiers in that annotation as assignment targets. When
-		// IncludeJSDoc retains JavaScript JSDoc cast wrappers, keep their
-		// annotations in type space rather than treating them as TS assertions.
-		if !b.pruneJSDoc && utils.IsJSDocTypeCastWrapper(expr) {
-			break
+		if b.isJSFile && b.pruneJSDoc {
+			if expr.Kind == ast.KindParenthesizedExpression ||
+				expr.Kind == ast.KindAsExpression ||
+				expr.Kind == ast.KindSatisfiesExpression {
+				if unwrapped := utils.JSDocTypeCastExpression(expr); unwrapped != nil {
+					expr = unwrapped
+					continue
+				}
+			}
 		}
-		outer := expr
-		for outer.Parent != nil && ast.IsOuterExpression(outer.Parent, ast.OEKParentheses|ast.OEKAssertions) && outer.Parent.Expression() == outer {
-			outer = outer.Parent
+		if b.skipJSDoc(expr) {
+			return
 		}
-		if target := ast.GetAssignmentTarget(outer); target != nil &&
-			(ast.IsDestructuringAssignment(target) || ast.IsForInOrOfStatement(target) || utils.IsDefaultValueInDestructuringAssignment(target)) {
-			b.visitExpression(expr.Expression(), parent)
-			b.visitAssignmentPatternType(expr.Type(), parent, expr)
+		switch expr.Kind {
+		// Reachable non-token AST leaves with zero children in tsgo's
+		// ForEachChild, plus MetaProperty (`new.target`, `import.meta`) whose
+		// only child is a non-reference identifier.
+		case ast.KindThisType, ast.KindOmittedExpression,
+			ast.KindJSDocAllType, ast.KindJSDocText,
+			ast.KindMetaProperty:
+			return
+
+		// Scope-creating constructs.
+		case ast.KindFunctionExpression, ast.KindArrowFunction:
+			b.visitFunctionLike(expr, parent)
+			return
+		case ast.KindMethodDeclaration, ast.KindConstructor,
+			ast.KindGetAccessor, ast.KindSetAccessor:
+			// Object-literal shorthand methods (and accessors) also need their
+			// own function scope. Class-body members are already processed by
+			// visitClass, so we only get here for the object-literal case.
+			b.visitFunctionLike(expr, parent)
+			return
+		case ast.KindClassExpression:
+			b.visitClass(expr, parent, true)
+			return
+		case ast.KindMappedType:
+			b.visitMappedType(expr, parent)
+			return
+		case ast.KindInferType:
+			b.visitInferType(expr, parent)
+			return
+		case ast.KindFunctionType, ast.KindConstructorType,
+			ast.KindCallSignature, ast.KindConstructSignature,
+			ast.KindMethodSignature:
+			b.visitFunctionType(expr, parent)
+			return
+		case ast.KindConditionalType:
+			b.visitConditionalType(expr, parent)
+			return
+		case ast.KindAsExpression, ast.KindTypeAssertionExpression, ast.KindSatisfiesExpression:
+			// A top-level assignment assertion visits its annotation as a type.
+			// Inside a destructuring pattern, scope-manager's PatternVisitor instead
+			// treats identifiers in that annotation as assignment targets. When
+			// IncludeJSDoc retains JavaScript JSDoc cast wrappers, keep their
+			// annotations in type space rather than treating them as TS assertions.
+			if b.pruneJSDoc || !utils.IsJSDocTypeCastWrapper(expr) {
+				outer := expr
+				for outer.Parent != nil && ast.IsOuterExpression(outer.Parent, ast.OEKParentheses|ast.OEKAssertions) && outer.Parent.Expression() == outer {
+					outer = outer.Parent
+				}
+				if target := ast.GetAssignmentTarget(outer); target != nil &&
+					(ast.IsDestructuringAssignment(target) || ast.IsForInOrOfStatement(target) || utils.IsDefaultValueInDestructuringAssignment(target)) {
+					b.visitExpression(expr.Expression(), parent)
+					b.visitAssignmentPatternType(expr.Type(), parent, expr)
+					return
+				}
+			}
+			b.visitExpressionChildren(expr, parent)
+			return
+
+		// Hot single-child wrappers and non-reference member projections —
+		// tail-loop directly without ForEachChild dispatch.
+		case ast.KindParenthesizedExpression:
+			expr = expr.AsParenthesizedExpression().Expression
+		case ast.KindPropertyAccessExpression:
+			expr = expr.AsPropertyAccessExpression().Expression
+		case ast.KindQualifiedName:
+			expr = expr.AsQualifiedName().Left
+		case ast.KindJsxAttribute:
+			// JsxAttribute names (Identifier or JsxNamespacedName) never bind or
+			// reference lexical variables; only the initializer can.
+			expr = expr.AsJsxAttribute().Initializer
+		case ast.KindJsxExpression:
+			expr = expr.AsJsxExpression().Expression
+
+		// Hot composite expression, type, and JSX nodes — preserve exact
+		// ForEachChild order while bypassing ForEachChild dispatch and
+		// punctuation tokens.
+		case ast.KindBinaryExpression:
+			be := expr.AsBinaryExpression()
+			if mods := be.Modifiers(); mods != nil {
+				b.visitExpressionList(mods.Nodes, parent)
+			}
+			b.visitExpression(be.Left, parent)
+			if be.Type != nil {
+				b.visitExpression(be.Type, parent)
+			}
+			expr = be.Right
+		case ast.KindCallExpression:
+			ce := expr.AsCallExpression()
+			b.visitExpression(ce.Expression, parent)
+			if ce.TypeArguments != nil {
+				b.visitExpressionList(ce.TypeArguments.Nodes, parent)
+			}
+			if ce.Arguments != nil {
+				b.visitExpressionList(ce.Arguments.Nodes, parent)
+			}
+			return
+		case ast.KindElementAccessExpression:
+			eae := expr.AsElementAccessExpression()
+			b.visitExpression(eae.Expression, parent)
+			expr = eae.ArgumentExpression
+		case ast.KindArrayLiteralExpression:
+			if ale := expr.AsArrayLiteralExpression(); ale.Elements != nil {
+				b.visitExpressionList(ale.Elements.Nodes, parent)
+			}
+			return
+		case ast.KindObjectLiteralExpression:
+			if ole := expr.AsObjectLiteralExpression(); ole.Properties != nil {
+				b.visitExpressionList(ole.Properties.Nodes, parent)
+			}
+			return
+		case ast.KindPropertyAssignment:
+			pa := expr.AsPropertyAssignment()
+			if mods := pa.Modifiers(); mods != nil {
+				b.visitExpressionList(mods.Nodes, parent)
+			}
+			if name := pa.Name(); name != nil && name.Kind > ast.KindLastToken {
+				b.visitExpression(name, parent)
+			}
+			if pa.Type != nil {
+				b.visitExpression(pa.Type, parent)
+			}
+			expr = pa.Initializer
+		case ast.KindTypeReference:
+			tr := expr.AsTypeReferenceNode()
+			b.visitExpression(tr.TypeName, parent)
+			if tr.TypeArguments != nil {
+				b.visitExpressionList(tr.TypeArguments.Nodes, parent)
+			}
+			return
+		case ast.KindJsxElement:
+			je := expr.AsJsxElement()
+			b.visitExpression(je.OpeningElement, parent)
+			if je.Children != nil {
+				b.visitExpressionList(je.Children.Nodes, parent)
+			}
+			expr = je.ClosingElement
+		case ast.KindJsxOpeningElement:
+			jo := expr.AsJsxOpeningElement()
+			b.visitExpression(jo.TagName, parent)
+			if jo.TypeArguments != nil {
+				b.visitExpressionList(jo.TypeArguments.Nodes, parent)
+			}
+			expr = jo.Attributes
+		case ast.KindJsxSelfClosingElement:
+			js := expr.AsJsxSelfClosingElement()
+			b.visitExpression(js.TagName, parent)
+			if js.TypeArguments != nil {
+				b.visitExpressionList(js.TypeArguments.Nodes, parent)
+			}
+			expr = js.Attributes
+		case ast.KindJsxAttributes:
+			if ja := expr.AsJsxAttributes(); ja.Properties != nil {
+				b.visitExpressionList(ja.Properties.Nodes, parent)
+			}
+			return
+		default:
+			b.visitExpressionChildren(expr, parent)
 			return
 		}
 	}
-	if ast.IsFunctionTypeNode(expr) || ast.IsConstructorTypeNode(expr) ||
-		ast.IsCallSignatureDeclaration(expr) || ast.IsConstructSignatureDeclaration(expr) ||
-		ast.IsMethodSignatureDeclaration(expr) {
-		b.visitFunctionType(expr, parent)
-		return
-	}
-	if expr.Kind == ast.KindConditionalType {
-		b.visitConditionalType(expr, parent)
-		return
-	}
-	b.visitExpressionChildren(expr, parent)
 }
 
 // visitAssignmentPatternType preserves PatternVisitor's value-space traversal
@@ -834,8 +971,10 @@ func (b *builder) visitAssignmentPatternType(node *ast.Node, s *Scope, target *a
 	if node == nil {
 		return
 	}
-	if node.Kind == ast.KindIdentifier {
-		b.addReference(node, s, ReferenceValue, target)
+	if node.Kind <= ast.KindLastToken {
+		if node.Kind == ast.KindIdentifier {
+			b.addReference(node, s, ReferenceValue, target)
+		}
 		return
 	}
 	var annotation *ast.Node
@@ -878,7 +1017,7 @@ func (b *builder) visitMappedType(node *ast.Node, outer *Scope) {
 		if tp := mapped.TypeParameter.AsTypeParameterDeclaration(); tp != nil &&
 			tp.Name() != nil && tp.Name().Kind == ast.KindIdentifier {
 			b.addVar(mappedScope, Variable{
-				Name:           tp.Name().Text(),
+				Name:           tp.Name().AsIdentifier().Text,
 				ID:             tp.Name(),
 				DefNode:        mapped.TypeParameter,
 				Parent:         mapped.TypeParameter.Parent,
@@ -982,7 +1121,7 @@ func (b *builder) addTypeParameters(node *ast.Node, s *Scope) {
 			continue
 		}
 		b.addVar(s, Variable{
-			Name:           tpDecl.Name().Text(),
+			Name:           tpDecl.Name().AsIdentifier().Text,
 			ID:             tpDecl.Name(),
 			DefNode:        tp,
 			Parent:         tp.Parent,
@@ -1005,24 +1144,31 @@ func (b *builder) addParameters(node *ast.Node, s *Scope, recurseAnnotations boo
 		// The `this` pseudo-parameter declares no binding, but its type
 		// annotation is a real type reference and still has to be walked.
 		pn := param.Name()
-		isThisParameter := pn != nil && pn.Kind == ast.KindIdentifier && pn.Text() == "this"
+		isThisParameter := pn != nil && pn.Kind == ast.KindIdentifier && pn.AsIdentifier().Text == "this"
 		if recurseAnnotations {
-			// Parameter decorators (`@dec x: T`) run at class-definition time,
-			// in the enclosing class scope (s.Parent for methods). Fall back
-			// to `s` for standalone functions (decorators there are illegal
-			// in TS but shouldn't crash).
-			decScope := s
-			if s.Parent != nil {
-				decScope = s.Parent
-			}
-			for _, dec := range param.Decorators() {
-				b.visitExpression(dec, decScope)
-			}
-			if paramDecl := param.AsParameterDeclaration(); paramDecl != nil && paramDecl.Type != nil {
-				b.visitExpression(paramDecl.Type, s)
-			}
-			if init := param.Initializer(); init != nil {
-				b.visitExpression(init, s)
+			paramDecl := param.AsParameterDeclaration()
+			if paramDecl != nil {
+				if mods := paramDecl.Modifiers(); mods != nil {
+					// Parameter decorators (`@dec x: T`) run at class-definition time,
+					// in the enclosing class scope (s.Parent for methods). Fall back
+					// to `s` for standalone functions (decorators there are illegal
+					// in TS but shouldn't crash).
+					decScope := s
+					if s.Parent != nil {
+						decScope = s.Parent
+					}
+					for _, mod := range mods.Nodes {
+						if mod.Kind == ast.KindDecorator {
+							b.visitExpression(mod, decScope)
+						}
+					}
+				}
+				if paramDecl.Type != nil {
+					b.visitExpression(paramDecl.Type, s)
+				}
+				if paramDecl.Initializer != nil {
+					b.visitExpression(paramDecl.Initializer, s)
+				}
 			}
 		}
 		if isThisParameter || pn == nil {
@@ -1064,7 +1210,7 @@ func (b *builder) visitFunctionLike(node *ast.Node, outer *Scope) {
 		if n := node.Name(); n != nil && n.Kind == ast.KindIdentifier {
 			innerFnName := b.push(KindFunctionExprName, node, outer)
 			b.addVar(innerFnName, Variable{
-				Name:           n.Text(),
+				Name:           n.AsIdentifier().Text,
 				ID:             n,
 				DefNode:        node,
 				Parent:         node.Parent,
@@ -1098,7 +1244,11 @@ func (b *builder) visitFunctionLike(node *ast.Node, outer *Scope) {
 	// Body.
 	body := node.Body()
 	if body == nil {
+		fnScope.bodyPos = scopeNoBody
 		return
+	}
+	if pos := body.Pos(); pos >= 0 && pos < math.MaxInt32 {
+		fnScope.bodyPos = int32(pos) + 1
 	}
 	if body.Kind == ast.KindBlock {
 		block := body.AsBlock()
@@ -1114,13 +1264,22 @@ func (b *builder) visitFunctionLike(node *ast.Node, outer *Scope) {
 	}
 }
 
+func (b *builder) visitDecorators(mods *ast.ModifierList, s *Scope) {
+	if mods == nil {
+		return
+	}
+	for _, mod := range mods.Nodes {
+		if mod.Kind == ast.KindDecorator {
+			b.visitExpression(mod, s)
+		}
+	}
+}
+
 func (b *builder) visitClass(node *ast.Node, outer *Scope, isExpression bool) {
 	// Class-level decorators run BEFORE the class is defined — in the outer
 	// scope. Any references inside them (e.g. `@((t) => { const x = 1; })`)
 	// must resolve against outer bindings.
-	for _, dec := range node.Decorators() {
-		b.visitExpression(dec, outer)
-	}
+	b.visitDecorators(node.Modifiers(), outer)
 
 	classScope := b.push(KindClass, node, outer)
 	// Inner scope always holds the class name (for both declarations and
@@ -1128,7 +1287,7 @@ func (b *builder) visitClass(node *ast.Node, outer *Scope, isExpression bool) {
 	if n := node.Name(); n != nil && n.Kind == ast.KindIdentifier {
 		_ = isExpression
 		b.addVar(classScope, Variable{
-			Name:           n.Text(),
+			Name:           n.AsIdentifier().Text,
 			ID:             n,
 			DefNode:        node,
 			Parent:         node.Parent,
@@ -1161,9 +1320,7 @@ func (b *builder) visitClass(node *ast.Node, outer *Scope, isExpression bool) {
 		}
 		// Member decorators evaluate when the class is defined; use classScope
 		// so that class type parameters remain visible.
-		for _, dec := range member.Decorators() {
-			b.visitExpression(dec, classScope)
-		}
+		b.visitDecorators(member.Modifiers(), classScope)
 		switch member.Kind {
 		case ast.KindMethodDeclaration, ast.KindConstructor,
 			ast.KindGetAccessor, ast.KindSetAccessor:
