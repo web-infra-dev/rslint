@@ -77,7 +77,6 @@ var DotNotationRule = rule.CreateRule(rule.Rule{
 	RequiresTypeInfo: true,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		opts := parseOptions(options)
-		baseListeners := coreDotNotation.DotNotationRule.Run(ctx, options)
 
 		allowIndexAccess := opts.AllowIndexSignaturePropertyAccess
 		if program := lintprogram.FromContext(&ctx); program != nil {
@@ -90,19 +89,15 @@ var DotNotationRule = rule.CreateRule(rule.Rule{
 			opts.AllowProtectedClassPropertyAccess ||
 			allowIndexAccess
 		if !hasTypeAwareAllowance {
-			// The core property-access listener cannot report when keywords are
-			// allowed. Omitting it avoids a callback for every ordinary dot access.
-			if opts.AllowKeywords {
-				delete(baseListeners, ast.KindPropertyAccessExpression)
-			}
-			return baseListeners
+			return coreDotNotation.DotNotationRule.Run(ctx, options)
 		}
 
-		baseElementListener := baseListeners[ast.KindElementAccessExpression]
+		matcher := coreDotNotation.NewComputedPropertyMatcher(opts.AllowKeywords, opts.AllowPattern)
 		listeners := rule.RuleListeners{
 			ast.KindElementAccessExpression: func(node *ast.Node) {
 				elem := node.AsElementAccessExpression()
-				if elem == nil || elem.ArgumentExpression == nil {
+				eligible, ok := matcher.MatchElementAccess(elem)
+				if !ok {
 					return
 				}
 
@@ -111,9 +106,8 @@ var DotNotationRule = rule.CreateRule(rule.Rule{
 				var objectType *checker.Type
 				if propertySymbol == nil {
 					objectType = tc.GetNonNullableType(tc.GetTypeAtLocation(elem.Expression))
-					keyNode := ast.SkipParentheses(elem.ArgumentExpression)
-					if ast.IsStringLiteral(keyNode) {
-						propertyName := keyNode.Text()
+					if ast.IsStringLiteral(eligible.KeyNode) {
+						propertyName := eligible.Value
 						apparentType := checker.Checker_getApparentType(tc, objectType)
 						propertySymbol = checker.Checker_getPropertyOfType(tc, apparentType, propertyName)
 						if propertySymbol == nil {
@@ -144,12 +138,12 @@ var DotNotationRule = rule.CreateRule(rule.Rule{
 					}
 				}
 
-				baseElementListener(node)
+				coreDotNotation.ReportEligibleComputedKey(ctx, node, elem, eligible)
 			},
 		}
 
 		if !opts.AllowKeywords {
-			listeners[ast.KindPropertyAccessExpression] = baseListeners[ast.KindPropertyAccessExpression]
+			listeners[ast.KindPropertyAccessExpression] = coreDotNotation.NewPropertyAccessListener(ctx)
 		}
 		return listeners
 	},
