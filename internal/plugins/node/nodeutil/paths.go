@@ -164,7 +164,7 @@ func IsUnpublished(p *program.Program, pkg *packagejson.Package, absolute string
 		return true
 	}
 	relative := tspath.GetRelativePathFromDirectory(pkg.Directory(), absolute, cs)
-	published := program.Cached(p, publicationKey(pkg.Directory()), func() *publication {
+	published := program.CachedByUniverse(p, publicationKey(pkg.Directory()), func() *publication {
 		return compilePublication(p, pkg)
 	})
 	if main, ok := pkg.Field("main").(string); ok {
@@ -203,7 +203,7 @@ func publicationIgnored(p *program.Program, packageDirectory, relative string, p
 	if directory == "" {
 		return published.ignore.Match(relative)
 	}
-	matcher := program.Cached(p, publicationIgnoreKey{packageDirectory, directory}, func() *gitignore.Matcher {
+	matcher := program.CachedByUniverse(p, publicationIgnoreKey{packageDirectory, directory}, func() *gitignore.Matcher {
 		sources := []gitignore.TextSource{{Text: published.ignoreText}}
 		base := ""
 		for _, part := range strings.Split(directory, "/") {
@@ -297,7 +297,7 @@ func MatchIgnorePatterns(p *program.Program, patterns []string, relative string)
 		key.WriteByte(':')
 		key.WriteString(pattern)
 	}
-	matcher := program.Cached(p, ignorePatternsKey(key.String()), func() *gitignore.Matcher {
+	matcher := program.CachedByUniverse(p, ignorePatternsKey(key.String()), func() *gitignore.Matcher {
 		return gitignore.NewMatcher(patterns, false)
 	})
 	return matcher.Match(relative)

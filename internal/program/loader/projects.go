@@ -42,13 +42,17 @@ type ProjectBuildRequest struct {
 	// IncludeProgramRootIdentities freezes physical roots of diagnostic-capable
 	// Programs into the returned metadata without retaining their ASTs.
 	IncludeProgramRootIdentities bool
-	// OneShot opts into ephemeral per-batch source reads when PlanLoads streams
-	// a purely source-only plan (zero configured projects), allowing completed
-	// batches to release their source text as well as ASTs when the Session will
-	// not be reused for later builds. Leave false (the default) for reusable
-	// Sessions so every file count populates the Session's source-snapshot
-	// generation until InvalidateSourceSnapshots. Mixed plans with configured
-	// projects still share Session source snapshots within the run.
+	// OneShot opts into ephemeral per-batch source handling when PlanLoads
+	// streams a purely source-only plan (zero configured projects) and the
+	// Session will not be reused for later builds. Without RequiresCrossFileAST
+	// rules, completed batches release both ASTs and raw source text between
+	// batches; with RequiresCrossFileAST rules, completed batches release
+	// parsed+bound ASTs between batches while sharing a RootUniverse raw-text
+	// snapshot that is released once the final batch completes. Leave false
+	// (the default) for reusable Sessions so every file count populates the
+	// Session's source-snapshot generation until InvalidateSourceSnapshots.
+	// Mixed plans with configured projects still share Session source snapshots
+	// within the run.
 	OneShot bool
 }
 

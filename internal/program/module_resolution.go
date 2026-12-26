@@ -73,6 +73,9 @@ func (p *Program) ResolveModuleFromPath(originPath tspath.PathKey, originFileNam
 	if origin != nil {
 		return p.resolveOwnedModuleTarget(origin, specifier, mode)
 	}
+	if originFileName == "" && originPath != "" {
+		originFileName = p.source.universeFileNameByPath(originPath)
+	}
 	if originFileName == "" {
 		return ResolvedModuleTarget{}
 	}
@@ -87,6 +90,9 @@ func (p *Program) ResolveModuleFromPath(originPath tspath.PathKey, originFileNam
 	if fallbackPath, target := resolveRelativeFromDirectory(p, tspath.GetDirectoryPath(tspath.NormalizePath(originFileName)), specifier); fallbackPath != "" {
 		if target != nil {
 			return p.resolvedTargetForSourceFile(fallbackPath, target)
+		}
+		if resolved, ok := p.source.universeTargetForPath(fallbackPath); ok {
+			return resolved
 		}
 		return ResolvedModuleTarget{
 			ResolvedPath: fallbackPath,
@@ -114,6 +120,9 @@ func (p *Program) resolveOwnedModuleTarget(origin *ast.SourceFile, specifier str
 		if target != nil {
 			return p.resolvedTargetForSourceFile(fallbackPath, target)
 		}
+		if resolved, ok := p.source.universeTargetForPath(fallbackPath); ok {
+			return resolved
+		}
 		return ResolvedModuleTarget{
 			ResolvedPath: fallbackPath,
 			Resolved:     true,
@@ -126,6 +135,9 @@ func (p *Program) resolveOwnedModuleTarget(origin *ast.SourceFile, specifier str
 func (p *Program) resolvedTargetForPath(resolvedPath string) ResolvedModuleTarget {
 	if target := p.GetSourceFileForResolvedModule(resolvedPath); target != nil {
 		return p.resolvedTargetForSourceFile(resolvedPath, target)
+	}
+	if resolved, ok := p.source.universeTargetForPath(resolvedPath); ok {
+		return resolved
 	}
 	return ResolvedModuleTarget{
 		ResolvedPath: resolvedPath,
@@ -224,6 +236,10 @@ func (p *Program) ResolutionMode(sourceFile *ast.SourceFile, specifier *ast.Stri
 // so a package's `require` condition stays selected for every spelling.
 func resolutionMode(sourceProgram *Program, sourceFile *ast.SourceFile, moduleSpecifier *ast.StringLiteralLike) core.ResolutionMode {
 	mode := sourceProgram.source.modeForUsageLocation(sourceFile, moduleSpecifier)
+	return resolutionModeFor(moduleSpecifier, mode)
+}
+
+func resolutionModeFor(moduleSpecifier *ast.StringLiteralLike, mode core.ResolutionMode) core.ResolutionMode {
 	if mode != core.ResolutionModeESM {
 		return mode
 	}

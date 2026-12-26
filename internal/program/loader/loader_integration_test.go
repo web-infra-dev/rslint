@@ -5522,7 +5522,7 @@ func waitWeakSourceReclaimed(t *testing.T, ref weak.Pointer[ast.SourceFile], lab
 	}
 }
 
-func TestProgramLoadsStreamUnboundRootsUnlessCrossFileRuleEnabled(t *testing.T) {
+func TestProgramLoadsStreamUnboundRootsWithSharedUniverse(t *testing.T) {
 	dir := tspath.NormalizePath(t.TempDir())
 	const unboundCount = unboundRootBatchSize*2 + 16
 	diskFiles := map[string]string{
@@ -5558,7 +5558,7 @@ func TestProgramLoadsStreamUnboundRootsUnlessCrossFileRuleEnabled(t *testing.T) 
 
 	// 1. Pure source-only (>192 unbound roots, 0 tsconfigs, no cross-file rules)
 	// streams into 3 bounded batches with identical cross-batch ResolveModule
-	// fallback behavior to monolithic LoadCLI.
+	// and ResolveModuleTarget fallback behavior to monolithic LoadCLI.
 	pureSession := NewSession(fsys)
 	loads, err := pureSession.PlanLoads(ProjectBuildRequest{
 		Scope:    ActiveOwners,
@@ -5596,14 +5596,10 @@ func TestProgramLoadsStreamUnboundRootsUnlessCrossFileRuleEnabled(t *testing.T) 
 	wantCrossBatchTarget := tspath.ResolvePath(dir, fmt.Sprintf("unbound_%03d.ts", unboundCount-1))
 	streamSF := firstBatchProgram.SourceFiles()[0]
 	monoSF := materialized.Programs[0].SourceFiles()[0]
-	streamResolved, _, streamOK := firstBatchProgram.ResolveModule(
-		streamSF,
-		modules.SourceFromSpecifier(streamSF.Statements.Nodes[0].AsImportDeclaration().ModuleSpecifier),
-	)
-	monoResolved, _, monoOK := materialized.Programs[0].ResolveModule(
-		monoSF,
-		modules.SourceFromSpecifier(monoSF.Statements.Nodes[0].AsImportDeclaration().ModuleSpecifier),
-	)
+	firstSpec := modules.SourceFromSpecifier(streamSF.Statements.Nodes[0].AsImportDeclaration().ModuleSpecifier)
+	monoSpec := modules.SourceFromSpecifier(monoSF.Statements.Nodes[0].AsImportDeclaration().ModuleSpecifier)
+	streamResolved, _, streamOK := firstBatchProgram.ResolveModule(streamSF, firstSpec)
+	monoResolved, _, monoOK := materialized.Programs[0].ResolveModule(monoSF, monoSpec)
 	if !streamOK || !monoOK || streamResolved != wantCrossBatchTarget || monoResolved != wantCrossBatchTarget {
 		t.Fatalf("cross-batch .mjs->.ts resolution mismatch: streamed=(%q,%t) mono=(%q,%t) want=%q",
 			streamResolved, streamOK, monoResolved, monoOK, wantCrossBatchTarget)
@@ -5620,20 +5616,38 @@ func TestProgramLoadsStreamUnboundRootsUnlessCrossFileRuleEnabled(t *testing.T) 
 		t.Fatalf("unlisted/ignored .mts resolution diverged: streamed=%t mono=%t", streamIgnoredOK, monoIgnoredOK)
 	}
 
-	// 2. Enabling a cross-file AST rule on even a single unbound file keeps one
-	// coherent Program universe (PlanLoads returns nil when projectCount == 0).
+	// 2. Enabling a cross-file AST rule on unbound files still streams into
+	// 3 bounded batches backed by a shared RootUniverse with identical
+	// ResolveModuleTarget and UniverseFiles to monolithic LoadCLI.
 	crossFilePolicies := make(map[target.File]rslintconfig.ProjectPolicy, len(basePolicies))
 	for k, v := range basePolicies {
 		crossFilePolicies[k] = v
 	}
 	crossFilePolicies[unboundTargets[len(unboundTargets)-1]] = rslintconfig.ProjectPolicy{RequiresCrossFileAST: true}
-	blockedLoads, err := NewSession(fsys).PlanLoads(ProjectBuildRequest{
+	crossFileLoads, err := NewSession(fsys).PlanLoads(ProjectBuildRequest{
 		Scope:    ActiveOwners,
 		Targets:  target.Plan{Files: unboundTargets},
 		Policies: crossFilePolicies,
 	}, dir, false)
-	if err != nil || len(blockedLoads) != 0 {
-		t.Fatalf("cross-file rule did not keep single Program: loads=%d err=%v", len(blockedLoads), err)
+	if err != nil || len(crossFileLoads) != 3 {
+		t.Fatalf("cross-file unbound streaming loads=%d (want 3), err=%v", len(crossFileLoads), err)
+	}
+	if crossFileLoads[0].TargetCount != unboundRootBatchSize || crossFileLoads[1].TargetCount != unboundRootBatchSize || crossFileLoads[2].TargetCount != 16 {
+		t.Fatalf("unexpected cross-file batch sizes: %d, %d, %d", crossFileLoads[0].TargetCount, crossFileLoads[1].TargetCount, crossFileLoads[2].TargetCount)
+	}
+	crossBatch0, err := crossFileLoads[0].Load()
+	if err != nil || len(crossBatch0.Programs) != 1 {
+		t.Fatalf("crossFileLoads[0].Load: %v", err)
+	}
+	crossSF := crossBatch0.Programs[0].SourceFiles()[0]
+	crossSpec := modules.SourceFromSpecifier(crossSF.Statements.Nodes[0].AsImportDeclaration().ModuleSpecifier)
+	streamTarget := crossBatch0.Programs[0].ResolveModuleTarget(crossSF, crossSpec)
+	monoTarget := materialized.Programs[0].ResolveModuleTarget(monoSF, monoSpec)
+	if streamTarget != monoTarget || !streamTarget.InUniverse {
+		t.Fatalf("cross-batch .mjs->.ts ResolveModuleTarget mismatch: streamed=%+v mono=%+v", streamTarget, monoTarget)
+	}
+	if !slices.Equal(crossBatch0.Programs[0].ModuleGraph().UniverseFiles(), materialized.Programs[0].ModuleGraph().UniverseFiles()) {
+		t.Fatalf("streamed UniverseFiles diverged from monolithic LoadCLI")
 	}
 
 	// 3. API compiler-backed roots (compilerRoots=true) never shard into root batches.
@@ -5646,8 +5660,8 @@ func TestProgramLoadsStreamUnboundRootsUnlessCrossFileRuleEnabled(t *testing.T) 
 		t.Fatalf("compilerRoots=true unexpectedly sharded unbound roots: loads=%d err=%v", len(apiLoads), err)
 	}
 
-	// 4. Single-project (1 tsconfig + >192 unbound roots): 1 + 3 = 4 loads when
-	// independent, vs nil (whole-binding fallback) when RequiresCrossFileAST is set.
+	// 4. Single-project (1 tsconfig + >192 unbound roots): 1 + 3 = 4 loads both
+	// without and with RequiresCrossFileAST enabled on unbound targets.
 	projA := testLintTarget(fsys, dir, tspath.ResolvePath(dir, "proj_a.ts"))
 	singleDecl := &rslintconfig.ProjectDeclaration{
 		Patterns:      rslintconfig.ProjectPaths{"a.json"},
@@ -5669,17 +5683,17 @@ func TestProgramLoadsStreamUnboundRootsUnlessCrossFileRuleEnabled(t *testing.T) 
 		t.Fatalf("1-project + unbound streamed loads=%d (want 4), err=%v", len(singleStreamed), err)
 	}
 	singleMixedPolicies[unboundTargets[0]] = rslintconfig.ProjectPolicy{RequiresCrossFileAST: true}
-	singleBlocked, err := NewSession(fsys).PlanLoads(ProjectBuildRequest{
+	singleCrossFile, err := NewSession(fsys).PlanLoads(ProjectBuildRequest{
 		Scope:    ActiveOwners,
 		Targets:  target.Plan{Files: singleMixedTargets},
 		Policies: singleMixedPolicies,
 	}, dir, false)
-	if err != nil || len(singleBlocked) != 0 {
-		t.Fatalf("1-project + cross-file unbound loads=%d (want 0), err=%v", len(singleBlocked), err)
+	if err != nil || len(singleCrossFile) != 4 {
+		t.Fatalf("1-project + cross-file unbound loads=%d (want 4), err=%v", len(singleCrossFile), err)
 	}
 
-	// 5. Multi-project (2 tsconfigs + >192 unbound roots): 2 + 3 = 5 loads when
-	// independent, vs 2 + 1 = 3 loads when RequiresCrossFileAST is set.
+	// 5. Multi-project (2 tsconfigs + >192 unbound roots): 2 + 3 = 5 loads both
+	// without and with RequiresCrossFileAST enabled on unbound targets.
 	projB := testLintTarget(fsys, dir, tspath.ResolvePath(dir, "proj_b.ts"))
 	decl := &rslintconfig.ProjectDeclaration{
 		Patterns:      rslintconfig.ProjectPaths{"a.json", "b.json"},
@@ -5703,13 +5717,16 @@ func TestProgramLoadsStreamUnboundRootsUnlessCrossFileRuleEnabled(t *testing.T) 
 	}
 
 	mixedPolicies[unboundTargets[0]] = rslintconfig.ProjectPolicy{RequiresCrossFileAST: true}
-	mixedCoherent, err := NewSession(fsys).PlanLoads(ProjectBuildRequest{
+	mixedCrossFile, err := NewSession(fsys).PlanLoads(ProjectBuildRequest{
 		Scope:    ActiveOwners,
 		Targets:  target.Plan{Files: mixedTargets},
 		Policies: mixedPolicies,
 	}, dir, false)
-	if err != nil || len(mixedCoherent) != 3 || mixedCoherent[2].TargetCount != unboundCount {
-		t.Fatalf("mixed cross-file loads=%d (want 3 with coherent unbound group), err=%v", len(mixedCoherent), err)
+	if err != nil || len(mixedCrossFile) != 5 ||
+		mixedCrossFile[2].TargetCount != unboundRootBatchSize ||
+		mixedCrossFile[3].TargetCount != unboundRootBatchSize ||
+		mixedCrossFile[4].TargetCount != 16 {
+		t.Fatalf("mixed cross-file loads=%d (want 5 with 3 streamed unbound batches), err=%v", len(mixedCrossFile), err)
 	}
 }
 
@@ -6771,8 +6788,9 @@ func TestCrossFileImportNamedOnlyOnImporterReachesExporterBeyondBatchBoundary(t 
 		}
 	}
 
-	// 1. Pure source-only (0 tsconfigs, 195 unbound targets): PlanLoads falls back
-	// to whole-binding LoadCLI and import/named inspects z_exporter.ts across all 195 files.
+	// 1. Pure source-only (0 tsconfigs, 195 unbound targets): PlanLoads streams
+	// into 2 bounded batches (192 + 3) sharing one RootUniverse, and import/named
+	// in batch 0 inspects z_exporter.ts in batch 1 before batch 1 even loads.
 	pureSession := NewSession(fsys)
 	pureReq := ProjectBuildRequest{
 		Configs:  configs,
@@ -6781,21 +6799,21 @@ func TestCrossFileImportNamedOnlyOnImporterReachesExporterBeyondBatchBoundary(t 
 		Scope:    ActiveOwners,
 	}
 	loads, err := pureSession.PlanLoads(pureReq, dir, false)
-	if err != nil || len(loads) != 0 {
-		t.Fatalf("PlanLoads unexpectedly partitioned unbound roots when importer enabled import/named: loads=%d err=%v", len(loads), err)
+	if err != nil || len(loads) != 2 || loads[0].TargetCount != unboundRootBatchSize || loads[1].TargetCount != len(filePaths)-unboundRootBatchSize {
+		t.Fatalf("PlanLoads expected 2 streamed unbound batches (192 + %d), got loads=%d err=%v", len(filePaths)-unboundRootBatchSize, len(loads), err)
 	}
-	set, err := pureSession.BuildProjects(pureReq)
+	batch0Binding, err := loads[0].Load()
 	if err != nil {
-		t.Fatalf("BuildProjects: %v", err)
+		t.Fatalf("loads[0].Load: %v", err)
 	}
-	pureBinding, err := pureSession.LoadCLI(set, plan, dir, false)
-	if err != nil {
-		t.Fatalf("LoadCLI: %v", err)
+	assertMissingExportReported(t, resolver, pureSession, batch0Binding)
+	if _, err := loads[1].Load(); err != nil {
+		t.Fatalf("loads[1].Load: %v", err)
 	}
-	assertMissingExportReported(t, resolver, pureSession, pureBinding)
 
-	// 2. Multi-project (2 tsconfigs + 195 unbound targets): PlanLoads emits 3 units
-	// where unit 2 keeps all 195 unbound files in one coherent Program.
+	// 2. Multi-project (2 tsconfigs + 195 unbound targets): PlanLoads emits 4
+	// units (2 configured projects + 2 streamed unbound batches) and batch 0
+	// still inspects z_exporter.ts across the batch boundary.
 	mixedConfig := append(slices.Clone(baseConfig), rslintconfig.ConfigEntry{
 		Files: []string{"proj_*.ts"},
 		LanguageOptions: &rslintconfig.LanguageOptions{
@@ -6836,14 +6854,17 @@ func TestCrossFileImportNamedOnlyOnImporterReachesExporterBeyondBatchBoundary(t 
 		Policies: mixedPolicies,
 		Scope:    ActiveOwners,
 	}, dir, false)
-	if err != nil || len(mixedLoads) != 3 || mixedLoads[2].TargetCount != len(filePaths) {
-		t.Fatalf("mixedLoads=%d (want 3 with %d unbound targets), err=%v", len(mixedLoads), len(filePaths), err)
+	if err != nil || len(mixedLoads) != 4 || mixedLoads[2].TargetCount != unboundRootBatchSize || mixedLoads[3].TargetCount != len(filePaths)-unboundRootBatchSize {
+		t.Fatalf("mixedLoads=%d (want 4 with streamed unbound batches 192 + %d), err=%v", len(mixedLoads), len(filePaths)-unboundRootBatchSize, err)
 	}
-	unboundBinding, err := mixedLoads[2].Load()
+	unboundBatch0Binding, err := mixedLoads[2].Load()
 	if err != nil {
 		t.Fatalf("mixedLoads[2].Load: %v", err)
 	}
-	assertMissingExportReported(t, mixedResolver, mixedSession, unboundBinding)
+	assertMissingExportReported(t, mixedResolver, mixedSession, unboundBatch0Binding)
+	if _, err := mixedLoads[3].Load(); err != nil {
+		t.Fatalf("mixedLoads[3].Load: %v", err)
+	}
 }
 
 func TestProgramLoadsRootFileCountAndSnapshotRelease(t *testing.T) {

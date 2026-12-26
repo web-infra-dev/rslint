@@ -4,6 +4,7 @@ package packagejson
 
 import (
 	"encoding/json"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -34,8 +35,8 @@ func readEntry(p *program.Program, directory string) *packageEntry {
 	if p.FS() == nil {
 		return nil
 	}
-	directory = tspath.ResolvePath(p.CurrentDirectory(), directory)
-	return program.Cached(p, packageEntryKey(directory), func() *packageEntry {
+	directory = strings.Clone(tspath.ResolvePath(p.CurrentDirectory(), directory))
+	return program.CachedByUniverse(p, packageEntryKey(directory), func() *packageEntry {
 		pkgPath, ok := tspath.TryRootedFilePathFromAbsolute(tspath.ResolvePath(directory, "package.json"))
 		if !ok {
 			return &packageEntry{directory: directory}

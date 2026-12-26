@@ -1,10 +1,12 @@
 package loader
 
 import (
+	"errors"
 	"fmt"
 	"runtime"
 	"slices"
 	"sort"
+	"sync"
 	"sync/atomic"
 
 	"github.com/microsoft/TypeScript/tsc/shim/compiler"
@@ -17,9 +19,10 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
-// unboundRootBatchSize bounds each streamed source-only Program when no target
-// enables a cross-file AST rule, keeping peak AST/binder memory O(batchSize)
-// instead of O(totalUnboundFiles) while amortizing per-batch setup.
+// unboundRootBatchSize bounds each streamed source-only Program, keeping peak
+// AST/binder memory O(batchSize) instead of O(totalUnboundFiles) while sharing
+// one immutable RootUniverse across batches for cross-file summaries and module
+// resolution.
 const unboundRootBatchSize = 192
 
 // ProgramLoad constructs and binds a complete Program, never a subset of
@@ -48,10 +51,13 @@ type ProgramLoad struct {
 // Config validation and root identity ranking are shared with BuildProjects.
 // By default, planned units reuse and populate immutable metadata and source
 // snapshots across the Session's source generation without retaining completed
-// Programs or ASTs; when request.OneShot is true on a purely source-only plan,
-// streamed batches read directly from the compiler filesystem view so each
-// batch also releases its source text upon completion. AST construction caches
-// are released once the final planned unit finishes loading.
+// Programs or ASTs. When request.OneShot is true on a purely source-only plan,
+// streamed batches without RequiresCrossFileAST rules read directly from the
+// compiler filesystem view so each batch releases both ASTs and raw source text
+// upon completion, while streamed batches with RequiresCrossFileAST rules
+// release parsed+bound ASTs between batches and share one RootUniverse raw-text
+// snapshot that is released once the final batch completes. AST construction
+// caches are released once the final planned unit finishes loading.
 func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoots bool) ([]ProgramLoad, error) {
 	s.refreshSnapshots()
 	if s != nil {
@@ -89,9 +95,9 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 	}
 	cs := hostfs.VFSCaseSensitivity(s.FS())
 	var unboundBatches [][]target.File
-	var knownUnboundPaths map[tspath.PathKey]string
+	var unboundAllSorted []target.File
 	if !compilerRoots && !request.SkipLintBinding {
-		unboundBatches, knownUnboundPaths = partitionUnboundRootBatches(
+		unboundBatches, unboundAllSorted = partitionUnboundRootBatches(
 			filesByProject[-1],
 			request.Policies,
 			cwd,
@@ -210,6 +216,26 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 		files := filesByProject[owner]
 		if owner < 0 {
 			if len(unboundBatches) >= 2 {
+				hasCrossFilePolicy := slices.ContainsFunc(unboundAllSorted, func(file target.File) bool {
+					return request.Policies[file].RequiresCrossFileAST
+				})
+				var (
+					knownUnboundPaths map[tspath.PathKey]string
+					universeOnce      sync.Once
+					universePtr       atomic.Pointer[lintprogram.RootUniverse]
+					universeErr       error
+					remainingUnbound  atomic.Int32
+				)
+				var allRootNames []string
+				if hasCrossFilePolicy {
+					allRootNames = make([]string, len(unboundAllSorted))
+					for i, file := range unboundAllSorted {
+						allRootNames[i] = file.Path
+					}
+					remainingUnbound.Store(int32(len(unboundBatches)))
+				} else {
+					knownUnboundPaths = buildKnownRootPaths(unboundAllSorted, cwd, cs)
+				}
 				for _, batch := range unboundBatches {
 					var released atomic.Bool
 					loads = append(loads, ProgramLoad{
@@ -218,6 +244,9 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 						Load: func() (LoadResult, error) {
 							defer func() {
 								if !released.Swap(true) {
+									if hasCrossFilePolicy && remainingUnbound.Add(-1) == 0 {
+										universePtr.Store(nil)
+									}
 									releaseWhenComplete()
 								}
 							}()
@@ -227,9 +256,37 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 							for _, file := range batch {
 								storeSourceTargetMapping(binding.LintTargetBySourcePath, file.Path, file.CanonicalPath, file)
 							}
+							var universe *lintprogram.RootUniverse
+							if hasCrossFilePolicy {
+								universeOnce.Do(func() {
+									var universeHost compiler.CompilerHost
+									if cacheBatchSnapshots {
+										universeHost = s.context.newTransientCompilerHost(cwd)
+									} else {
+										universeHost = s.context.newCompilerHost(cwd)
+									}
+									var built *lintprogram.RootUniverse
+									built, universeErr = lintprogram.NewRootUniverse(lintprogram.RootUniverseOptions{
+										RootFileNames:    allRootNames,
+										Host:             universeHost,
+										CurrentDirectory: cwd,
+										CompilerOptions:  lintprogram.SourceOnlyCompilerOptions(),
+										SingleThreaded:   request.SingleThreaded,
+									})
+									universePtr.Store(built)
+								})
+								if universeErr != nil {
+									return binding, universeErr
+								}
+								universe = universePtr.Load()
+								if universe == nil {
+									return binding, errors.New("loader: shared root universe is no longer available")
+								}
+							}
 							err := s.appendSortedRootGroup(
 								&binding,
 								batch,
+								universe,
 								knownUnboundPaths,
 								cwd,
 								request.SingleThreaded,
@@ -242,8 +299,8 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 				}
 				continue
 			}
-			// Keep all unmatched roots together when cross-file AST rules,
-			// compiler-backed API roots, or case-collision partitions apply.
+			// Keep all unmatched roots together when compiler-backed API roots
+			// or case-collision partitions apply.
 			var released atomic.Bool
 			loads = append(loads, ProgramLoad{
 				TargetCount:   len(files),
@@ -631,8 +688,7 @@ func mayHaveUnboundRootBatches(
 	}
 	eligible := 0
 	for _, file := range files {
-		policy, ok := policies[file]
-		if !ok || policy.RequiresCrossFileAST {
+		if _, ok := policies[file]; !ok {
 			continue
 		}
 		eligible++
@@ -645,13 +701,12 @@ func partitionUnboundRootBatches(
 	policies map[target.File]rslintconfig.ProjectPolicy,
 	cwd string,
 	cs tspath.CaseSensitivity,
-) ([][]target.File, map[tspath.PathKey]string) {
+) ([][]target.File, []target.File) {
 	if len(files) <= unboundRootBatchSize || policies == nil {
 		return nil, nil
 	}
 	for _, file := range files {
-		policy, ok := policies[file]
-		if !ok || policy.RequiresCrossFileAST {
+		if _, ok := policies[file]; !ok {
 			return nil, nil
 		}
 	}
@@ -666,6 +721,16 @@ func partitionUnboundRootBatches(
 	sort.Slice(sorted, func(left, right int) bool {
 		return sorted[left].Path < sorted[right].Path
 	})
+	batchCount := (len(sorted) + unboundRootBatchSize - 1) / unboundRootBatchSize
+	batches := make([][]target.File, 0, batchCount)
+	for start := 0; start < len(sorted); start += unboundRootBatchSize {
+		end := min(start+unboundRootBatchSize, len(sorted))
+		batches = append(batches, sorted[start:end:end])
+	}
+	return batches, sorted
+}
+
+func buildKnownRootPaths(sorted []target.File, cwd string, cs tspath.CaseSensitivity) map[tspath.PathKey]string {
 	var cwdDir tspath.RootedDirectoryPath
 	if rootedCwd, ok := tspath.TryRootedPathFromAbsolute(cwd); ok {
 		cwdDir = tspath.RootedDirectoryPathFromPath(rootedCwd)
@@ -680,13 +745,7 @@ func partitionUnboundRootBatches(
 		}
 		knownPaths[hostfs.PathKey(normalized, cwd, cs)] = normalized
 	}
-	batchCount := (len(sorted) + unboundRootBatchSize - 1) / unboundRootBatchSize
-	batches := make([][]target.File, 0, batchCount)
-	for start := 0; start < len(sorted); start += unboundRootBatchSize {
-		end := min(start+unboundRootBatchSize, len(sorted))
-		batches = append(batches, sorted[start:end:end])
-	}
-	return batches, knownPaths
+	return knownPaths
 }
 
 func (execution *targetedProjectExecution) loadTargetsByProject(

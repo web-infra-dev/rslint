@@ -157,6 +157,9 @@ func (graph ModuleGraph) UniverseFiles() []ModuleFileIdentity {
 	if graph.program == nil {
 		return nil
 	}
+	if files := graph.program.source.universeFiles(); files != nil {
+		return files
+	}
 	return CachedByUniverse(graph.program, universeFilesCacheKey{}, func() []ModuleFileIdentity {
 		files := graph.program.SourceFiles()
 		if len(files) == 0 {
@@ -184,7 +187,10 @@ func (graph ModuleGraph) FileReferences(pathKey tspath.PathKey, kinds ModuleRefe
 		return nil
 	}
 	edges, ok := CachedUniverseFile(graph.program, moduleEdgesCacheKey{kinds: kinds}, pathKey, func(view UniverseFileView) []ModuleEdge {
-		return graph.resolveEdges(view.File, modules.Collect(view.File, kinds))
+		if kinds&(1<<ModuleReferenceDynamicImport) != 0 && view.File.Flags&ast.NodeFlagsPossiblyContainsDynamicImport != 0 {
+			view.EnsureBound()
+		}
+		return graph.resolveEdges(view, modules.Collect(view.File, kinds))
 	})
 	if !ok {
 		return nil
@@ -229,7 +235,8 @@ func (a *moduleStringArena) intern(s string) string {
 	return unsafe.String(&a.buf[start], len(s))
 }
 
-func (graph ModuleGraph) resolveEdges(file *ast.SourceFile, specifiers []modules.Source) []ModuleEdge {
+func (graph ModuleGraph) resolveEdges(view UniverseFileView, specifiers []modules.Source) []ModuleEdge {
+	file := view.File
 	count := 0
 	for i := range specifiers {
 		specifier := ast.SkipParentheses(specifiers[i].Specifier())
@@ -249,7 +256,7 @@ func (graph ModuleGraph) resolveEdges(file *ast.SourceFile, specifiers []modules
 			continue
 		}
 		specText := specifier.Text()
-		target := graph.program.resolveOwnedModuleTarget(file, specText, resolutionMode(graph.program, file, specifier))
+		target := graph.program.resolveOwnedModuleTarget(file, specText, view.ResolutionMode(specifier))
 		resolvedPath := target.ResolvedPath
 		if target.TargetFileName != "" {
 			resolvedPath = target.TargetFileName

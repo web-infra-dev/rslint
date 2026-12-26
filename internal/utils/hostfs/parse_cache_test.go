@@ -1328,3 +1328,45 @@ func TestOverlayParseCache_SharesUnchangedDiskSnapshotsAndEvictsSupersededASTs(t
 		}
 	}
 }
+
+func TestCachingHost_ReadSourceTextSharesSourceSnapshot(t *testing.T) {
+	t.Setenv("RSLINT_DISABLE_PARSE_CACHE", "")
+	fileName := "/virtual/shared-text.ts"
+	rooted := tspath.RootedFilePathFromAbsolute(fileName)
+	baseFS := newMemoryReadFS(map[string]string{
+		fileName: "export const v = 1;\n",
+	})
+	cache := NewParseCache()
+	snapshotHost := WithSourceSnapshots(CreateCompilerHost("/virtual", baseFS), cache)
+	type sourceTextReader interface {
+		ReadSourceText(path tspath.RootedFilePath) (string, bool)
+	}
+	reader, ok := snapshotHost.(sourceTextReader)
+	if !ok {
+		t.Fatal("WithSourceSnapshots host does not implement ReadSourceText")
+	}
+	text, ok := reader.ReadSourceText(rooted)
+	if !ok || text != "export const v = 1;\n" {
+		t.Fatalf("ReadSourceText = (%q, %v), want initial text", text, ok)
+	}
+	// Mutate underlying FS; both ReadSourceText and GetSourceFile must reuse
+	// the bound source generation snapshot with zero extra VFS reads.
+	baseFS.set(fileName, "export const v = 2;\n")
+	if got, ok := reader.ReadSourceText(rooted); !ok || got != "export const v = 1;\n" {
+		t.Fatalf("second ReadSourceText = (%q, %v), want cached snapshot", got, ok)
+	}
+	sf := snapshotHost.GetSourceFile(testParseOpts(fileName, ast.ExternalModuleIndicatorOptions{}))
+	if sf == nil || sf.Text() != "export const v = 1;\n" {
+		t.Fatalf("GetSourceFile after ReadSourceText = %v, want cached snapshot", sf)
+	}
+	if got := baseFS.readCount(fileName); got != 1 {
+		t.Fatalf("expected 1 total VFS read across ReadSourceText and GetSourceFile, got %d", got)
+	}
+
+	// AST-only host (sources == nil) falls back directly to FS().ReadFile.
+	astOnlyHost := WithASTCache(CreateCompilerHost("/virtual", baseFS), cache)
+	astReader := astOnlyHost.(sourceTextReader)
+	if got, ok := astReader.ReadSourceText(rooted); !ok || got != "export const v = 2;\n" {
+		t.Fatalf("WithASTCache ReadSourceText = (%q, %v), want updated disk text", got, ok)
+	}
+}
