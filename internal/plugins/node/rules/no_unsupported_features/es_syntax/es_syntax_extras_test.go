@@ -1,4 +1,4 @@
-// cspell:ignore arraybuffers codepointat copywithin datetimeformat defineproperties defineproperty displaynames duvy endswith
+// cspell:ignore arraybuffers codepointat copywithin datetimeformat defineproperties defineproperty displaynames dsuvy duvy endswith
 // cspell:ignore findindex findlast findlastindex fontcolor fontsize formatrange formatrangetoparts formattoparts
 // cspell:ignore fromcodepoint fromentries getcanonicallocales getownpropertydescriptor getownpropertydescriptors
 // cspell:ignore getownpropertynames getownpropertysymbols getprototypeof getyear groupby hasown indexof isextensible
@@ -11,8 +11,13 @@
 package es_syntax
 
 import (
+	"fmt"
+	"sync"
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/web-infra-dev/rslint/internal/linter"
+	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
@@ -734,5 +739,339 @@ func TestESSyntaxStaticBindingLookup(t *testing.T) {
 			Options:         []any{map[string]any{"version": "16"}},
 			LanguageOptions: rule.LanguageOptions{SourceType: "module"},
 			Errors:          []rule_tester.InvalidTestCaseError{{MessageId: "not-supported-yet", Message: "'regexp-unicode-property-escapes-2023' is not supported in Node.js. The configured version range is '16'.", Line: 1, Column: 23, EndLine: 1, EndColumn: 66}}},
+	})
+}
+
+func TestESSyntaxConditionalListeners(t *testing.T) {
+	raw, sf, err := rule_tester.NewProgramHelper(syntaxRoot(t)).CreateTestProgram("export const x = 1;\n", "listeners.ts", "tsconfig.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := lintprogram.NewFromCompiler(raw)
+
+	getListeners := func(opts map[string]any) rule.RuleListeners {
+		ctx := lintprogram.BindContext(rule.RuleContext{SourceFile: sf}, p)
+		var rawOpts []any
+		if opts != nil {
+			rawOpts = []any{opts}
+		}
+		return ESSyntaxRule.Run(ctx, rawOpts)
+	}
+
+	assertHas := func(t *testing.T, listeners rule.RuleListeners, kinds ...ast.Kind) {
+		t.Helper()
+		for _, kind := range kinds {
+			if listeners[kind] == nil {
+				t.Errorf("expected listener for %v to be registered", kind)
+			}
+		}
+	}
+	assertLacks := func(t *testing.T, listeners rule.RuleListeners, kinds ...ast.Kind) {
+		t.Helper()
+		for _, kind := range kinds {
+			if listeners[kind] != nil {
+				t.Errorf("expected listener for %v NOT to be registered", kind)
+			}
+		}
+	}
+
+	allModuleKinds := []ast.Kind{
+		ast.KindImportDeclaration,
+		ast.KindExportDeclaration,
+		ast.KindExportAssignment,
+		ast.KindFunctionDeclaration,
+		ast.KindClassDeclaration,
+		ast.KindVariableStatement,
+		ast.KindInterfaceDeclaration,
+		ast.KindTypeAliasDeclaration,
+		ast.KindEnumDeclaration,
+		ast.KindModuleDeclaration,
+		ast.KindImportEqualsDeclaration,
+	}
+
+	t.Run("older Node 8 registers hot syntax and all 11 module kinds", func(t *testing.T) {
+		l := getListeners(map[string]any{"version": "8.0.0"})
+		assertHas(t, l, allModuleKinds...)
+		assertHas(t, l,
+			ast.KindStringLiteral, ast.KindRegularExpressionLiteral, ast.KindPrivateIdentifier,
+			ast.KindPropertyDeclaration, ast.KindCallExpression, ast.KindBinaryExpression,
+			ast.KindPropertyAccessExpression, ast.KindElementAccessExpression,
+		)
+		// trailing-commas (>=0.10.0) and trailing-function-commas (>=8.0.0) and
+		// unicode-codepoint-escapes (>=4.0.0) and legacy-accessors (>=0.10.0) are supported in 8.0.0.
+		assertLacks(t, l, ast.KindIdentifier, ast.KindObjectBindingPattern, ast.KindArrayBindingPattern)
+	})
+
+	t.Run("Node 12 registers all 11 module kinds and skips supported legacy kinds", func(t *testing.T) {
+		l := getListeners(map[string]any{"version": "12.0.0"})
+		assertHas(t, l, allModuleKinds...)
+		assertHas(t, l,
+			ast.KindNumericLiteral, ast.KindBigIntLiteral, ast.KindBinaryExpression,
+			ast.KindCallExpression, ast.KindPropertyAccessExpression, ast.KindElementAccessExpression,
+			ast.KindRegularExpressionLiteral, ast.KindPrivateIdentifier, ast.KindClassStaticBlockDeclaration,
+		)
+		assertLacks(t, l,
+			ast.KindStringLiteral, ast.KindIdentifier, ast.KindArrowFunction,
+			ast.KindObjectLiteralExpression, ast.KindArrayLiteralExpression, ast.KindPropertyDeclaration,
+		)
+	})
+
+	t.Run("Node 12 with ignores modules drops export-only kinds while preserving export-ns-from/arbitrary-names", func(t *testing.T) {
+		l := getListeners(map[string]any{"version": "12.0.0", "ignores": []any{"modules"}})
+		assertLacks(t, l,
+			ast.KindExportAssignment, ast.KindFunctionDeclaration, ast.KindClassDeclaration,
+			ast.KindVariableStatement, ast.KindInterfaceDeclaration, ast.KindTypeAliasDeclaration,
+			ast.KindEnumDeclaration, ast.KindModuleDeclaration, ast.KindImportEqualsDeclaration,
+		)
+		assertHas(t, l, ast.KindImportDeclaration, ast.KindExportDeclaration)
+	})
+
+	t.Run("default Node >=16.0.0 skips hot syntax and module kinds", func(t *testing.T) {
+		l := getListeners(map[string]any{"version": ">=16.0.0"})
+		assertHas(t, l,
+			ast.KindClassStaticBlockDeclaration, ast.KindPrivateIdentifier,
+			ast.KindRegularExpressionLiteral, ast.KindPropertyAccessExpression, ast.KindElementAccessExpression,
+		)
+		assertLacks(t, l, allModuleKinds...)
+		assertLacks(t, l,
+			ast.KindStringLiteral, ast.KindIdentifier, ast.KindNumericLiteral, ast.KindBigIntLiteral,
+			ast.KindCallExpression, ast.KindNewExpression, ast.KindBinaryExpression,
+			ast.KindArrowFunction, ast.KindObjectLiteralExpression, ast.KindArrayLiteralExpression,
+			ast.KindPropertyDeclaration, ast.KindTemplateExpression, ast.KindNoSubstitutionTemplateLiteral,
+		)
+	})
+
+	t.Run("Node >=20.0.0 only registers regexp literal and EndOfFile", func(t *testing.T) {
+		l := getListeners(map[string]any{"version": ">=20.0.0"})
+		assertHas(t, l, ast.KindRegularExpressionLiteral, rule.ListenerOnExit(ast.KindEndOfFile))
+		assertLacks(t, l,
+			ast.KindClassStaticBlockDeclaration, ast.KindPrivateIdentifier,
+			ast.KindPropertyAccessExpression, ast.KindElementAccessExpression,
+			ast.KindStringLiteral, ast.KindIdentifier, ast.KindCallExpression,
+		)
+	})
+
+	t.Run("Node >=22.0.0 with ignores drops regexp listener and returns nil when all features ignored", func(t *testing.T) {
+		l := getListeners(map[string]any{
+			"version": ">=22.0.0",
+			"ignores": []any{"regexp-unicode-property-escapes-2023"},
+		})
+		assertLacks(t, l, ast.KindRegularExpressionLiteral)
+		assertHas(t, l, rule.ListenerOnExit(ast.KindEndOfFile))
+
+		allIgnored := getListeners(map[string]any{
+			"version": ">=22.11.0",
+			"ignores": []any{"regexp-unicode-property-escapes-2023"},
+		})
+		if allIgnored != nil {
+			t.Fatalf("expected nil listeners when all features are supported or ignored, got %d", len(allIgnored))
+		}
+	})
+
+	t.Run("ignores disables StringLiteral escapes and class-fields listeners cleanly", func(t *testing.T) {
+		l := getListeners(map[string]any{
+			"version": "0.0.0",
+			"ignores": []any{"unicode-codepoint-escapes", "json-superset"},
+		})
+		assertLacks(t, l, ast.KindStringLiteral, ast.KindTemplateHead, ast.KindTemplateMiddle, ast.KindTemplateTail)
+
+		lClass := getListeners(map[string]any{
+			"version": "10.0.0",
+			"ignores": []any{"class-fields"},
+		})
+		assertLacks(t, lClass, ast.KindPropertyDeclaration)
+		assertHas(t, lClass, ast.KindPrivateIdentifier)
+	})
+}
+
+func TestESSyntaxAllModuleKindsAndGatedFeatures(t *testing.T) {
+	// Verify all 11 exportable declaration kinds report "modules" on Node 12.0.0
+	// and pass cleanly on Node >=16.0.0 or when "modules" is ignored.
+	all11Code := `
+import x from "a";
+export { x };
+export default 1;
+export function f() {}
+export class C {}
+export const v = 1;
+export interface I {}
+export type T = number;
+export enum E { A }
+export namespace N {}
+export import z = require("z");
+`
+	runSyntaxTests(t, []rule_tester.ValidTestCase{
+		{Code: all11Code, FileName: "mods.ts", Options: []any{map[string]any{"version": ">=16.0.0"}}, LanguageOptions: rule.LanguageOptions{SourceType: "module"}},
+		{Code: all11Code, FileName: "mods.ts", Options: []any{map[string]any{"version": ">=20.0.0"}}, LanguageOptions: rule.LanguageOptions{SourceType: "module"}},
+		{Code: all11Code, FileName: "mods.ts", Options: []any{map[string]any{"version": ">=22.0.0"}}, LanguageOptions: rule.LanguageOptions{SourceType: "module"}},
+		{Code: all11Code, FileName: "mods.ts", Options: []any{map[string]any{"version": "12.0.0", "ignores": []any{"modules"}}}, LanguageOptions: rule.LanguageOptions{SourceType: "module"}},
+		// All 13 regexp features ignored on Node 0.0.0
+		{
+			Code: "/(?<g>a)(?<=b)\\p{Script=Kawi}/dsuvy; new RegExp('(?<g>a)(?<=b)\\\\p{Script=Kawi}', 'dsuvy');",
+			Options: []any{map[string]any{
+				"version": "0.0.0",
+				"ignores": []any{
+					"regexp-d-flag", "regexp-lookbehind-assertions", "regexp-named-capture-groups",
+					"regexp-s-flag", "regexp-u-flag", "regexp-v-flag", "regexp-y-flag",
+					"regexp-unicode-property-escapes", "regexp-unicode-property-escapes-2019",
+					"regexp-unicode-property-escapes-2020", "regexp-unicode-property-escapes-2021",
+					"regexp-unicode-property-escapes-2022", "regexp-unicode-property-escapes-2023",
+				},
+			}},
+		},
+		// Hashbang, trailing commas, escapes, legacy accessors clean at modern versions
+		{Code: "#!/usr/bin/env node\nconst a = [1,]; function fn(x,) { return \"\\u{1F600}\u2028\"; } fn(1,); obj.__defineGetter__;", Options: []any{map[string]any{"version": ">=16.0.0"}}},
+	}, []rule_tester.InvalidTestCase{
+		{
+			Code:            all11Code,
+			FileName:        "mods.ts",
+			Options:         []any{map[string]any{"version": "12.0.0"}},
+			LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "not-supported-till", Message: "'modules' is not supported until Node.js ^12.17.0 || >=13.2.0. The configured version range is '12.0.0'.", Line: 2, Column: 1, EndLine: 2, EndColumn: 19},
+				{MessageId: "not-supported-till", Message: "'modules' is not supported until Node.js ^12.17.0 || >=13.2.0. The configured version range is '12.0.0'.", Line: 3, Column: 1, EndLine: 3, EndColumn: 14},
+				{MessageId: "not-supported-till", Message: "'modules' is not supported until Node.js ^12.17.0 || >=13.2.0. The configured version range is '12.0.0'.", Line: 4, Column: 1, EndLine: 4, EndColumn: 18},
+				{MessageId: "not-supported-till", Message: "'modules' is not supported until Node.js ^12.17.0 || >=13.2.0. The configured version range is '12.0.0'.", Line: 5, Column: 1, EndLine: 5, EndColumn: 23},
+				{MessageId: "not-supported-till", Message: "'modules' is not supported until Node.js ^12.17.0 || >=13.2.0. The configured version range is '12.0.0'.", Line: 6, Column: 1, EndLine: 6, EndColumn: 18},
+				{MessageId: "not-supported-till", Message: "'modules' is not supported until Node.js ^12.17.0 || >=13.2.0. The configured version range is '12.0.0'.", Line: 7, Column: 1, EndLine: 7, EndColumn: 20},
+				{MessageId: "not-supported-till", Message: "'modules' is not supported until Node.js ^12.17.0 || >=13.2.0. The configured version range is '12.0.0'.", Line: 8, Column: 1, EndLine: 8, EndColumn: 22},
+				{MessageId: "not-supported-till", Message: "'modules' is not supported until Node.js ^12.17.0 || >=13.2.0. The configured version range is '12.0.0'.", Line: 9, Column: 1, EndLine: 9, EndColumn: 24},
+				{MessageId: "not-supported-till", Message: "'modules' is not supported until Node.js ^12.17.0 || >=13.2.0. The configured version range is '12.0.0'.", Line: 10, Column: 1, EndLine: 10, EndColumn: 20},
+				{MessageId: "not-supported-till", Message: "'modules' is not supported until Node.js ^12.17.0 || >=13.2.0. The configured version range is '12.0.0'.", Line: 11, Column: 1, EndLine: 11, EndColumn: 22},
+				{MessageId: "not-supported-till", Message: "'modules' is not supported until Node.js ^12.17.0 || >=13.2.0. The configured version range is '12.0.0'.", Line: 12, Column: 1, EndLine: 12, EndColumn: 32},
+			},
+		},
+	})
+}
+
+func TestESSyntaxConcurrentPlanSharing(t *testing.T) {
+	code := `
+class C {
+	#x = 1;
+	static { this.ready = true; }
+	check(o: any) { return #x in o; }
+}
+const arr = [1, 2, 3];
+arr.toSorted();
+Object.hasOwn({}, "a");
+new Error("boom", { cause: 1 });
+/\p{Script=Kawi}/u;
+/a/v;
+`
+	raw, sf, err := rule_tester.NewProgramHelper(syntaxRoot(t)).CreateTestProgram(code, "concurrent.ts", "tsconfig.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := lintprogram.NewFromCompiler(raw)
+	fileName := sf.FileName().AsString()
+	versions := []struct {
+		version string
+		want    int
+	}{
+		{"8.0.0", 10},
+		{"12.0.0", 7},
+		{">=16.0.0", 7},
+		{">=20.0.0", 1},
+		{">=22.0.0", 1},
+	}
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 32)
+	for i := range 15 {
+		v := versions[i%len(versions)]
+		wg.Add(1)
+		go func(ver string, wantCount int) {
+			defer wg.Done()
+			opts := []any{map[string]any{"version": ver}}
+			env := &rule.RuleEnvironment{
+				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+			}
+			for range 5 {
+				count := 0
+				linter.LintSingleFile(linter.LintSingleFileOptions{
+					Program: p,
+					File:    fileName,
+					Cwd:     p.CurrentDirectory(),
+					GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+						return []rule.ConfiguredRule{{
+							Name:        ESSyntaxRule.Name,
+							Environment: env,
+							Severity:    rule.SeverityError,
+							Options:     opts,
+							Run:         func(ctx rule.RuleContext) rule.RuleListeners { return ESSyntaxRule.Run(ctx, opts) },
+						}}
+					},
+					Consumer: rule.DiagnosticConsumer{
+						Demand: rule.EditDemandNone,
+						Report: func(rule.RuleDiagnostic) { count++ },
+					},
+				})
+				if count != wantCount {
+					errCh <- fmt.Errorf("version %q: got %d diagnostics, want %d", ver, count, wantCount)
+					return
+				}
+			}
+		}(v.version, v.want)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+}
+
+func TestESSyntaxEqualStartPositionOrdering(t *testing.T) {
+	// Equal start positions must preserve upstream feature order (and syntax
+	// before builtin checks), matching main's per-feature TrackGlobals passes.
+	runSyntaxTests(t, nil, []rule_tester.InvalidTestCase{
+		{
+			Code:    "Atomics.waitAsync;",
+			Options: []any{map[string]any{"version": "8.0.0"}},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "not-supported-till", Message: "'atomics-waitasync' is not supported until Node.js >=16.0.0. The configured version range is '8.0.0'.", Line: 1, Column: 1, EndLine: 1, EndColumn: 18},
+				{MessageId: "not-supported-till", Message: "'atomics' is not supported until Node.js >=8.10.0. The configured version range is '8.0.0'.", Line: 1, Column: 1, EndLine: 1, EndColumn: 8},
+			},
+		},
+		{
+			Code:    "globalThis.BigInt(1);",
+			Options: []any{map[string]any{"version": "8.0.0"}},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "not-supported-till", Message: "'bigint' is not supported until Node.js >=10.4.0. The configured version range is '8.0.0'.", Line: 1, Column: 1, EndLine: 1, EndColumn: 18},
+				{MessageId: "not-supported-till", Message: "'global-this' is not supported until Node.js >=12.0.0. The configured version range is '8.0.0'.", Line: 1, Column: 1, EndLine: 1, EndColumn: 11},
+			},
+		},
+		{
+			Code:    "globalThis.Atomics.waitAsync;",
+			Options: []any{map[string]any{"version": "8.0.0"}},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "not-supported-till", Message: "'atomics-waitasync' is not supported until Node.js >=16.0.0. The configured version range is '8.0.0'.", Line: 1, Column: 1, EndLine: 1, EndColumn: 29},
+				{MessageId: "not-supported-till", Message: "'atomics' is not supported until Node.js >=8.10.0. The configured version range is '8.0.0'.", Line: 1, Column: 1, EndLine: 1, EndColumn: 19},
+				{MessageId: "not-supported-till", Message: "'global-this' is not supported until Node.js >=12.0.0. The configured version range is '8.0.0'.", Line: 1, Column: 1, EndLine: 1, EndColumn: 11},
+			},
+		},
+		{
+			Code:    "globalThis.Promise.any(xs);",
+			Options: []any{map[string]any{"version": "11.0.0"}},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "not-supported-till", Message: "'global-this' is not supported until Node.js >=12.0.0. The configured version range is '11.0.0'.", Line: 1, Column: 1, EndLine: 1, EndColumn: 11},
+				{MessageId: "not-supported-till", Message: "'promise-any' is not supported until Node.js >=15.0.0. The configured version range is '11.0.0'.", Line: 1, Column: 1, EndLine: 1, EndColumn: 23},
+			},
+		},
+		{
+			Code:    `globalThis.RegExp("(?<=x)a", "u");`,
+			Options: []any{map[string]any{"version": "7.0.0"}},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "not-supported-till", Message: "'global-this' is not supported until Node.js >=12.0.0. The configured version range is '7.0.0'.", Line: 1, Column: 1, EndLine: 1, EndColumn: 11},
+				{MessageId: "not-supported-till", Message: "'regexp-lookbehind-assertions' is not supported until Node.js >=8.10.0. The configured version range is '7.0.0'.", Line: 1, Column: 1, EndLine: 1, EndColumn: 34},
+			},
+		},
+		{
+			Code:    "String.raw`x`;",
+			Options: []any{map[string]any{"version": "3.0.0"}},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "not-supported-till", Message: "'template-literals' is not supported until Node.js >=4.0.0. The configured version range is '3.0.0'.", Line: 1, Column: 1, EndLine: 1, EndColumn: 14},
+				{MessageId: "not-supported-till", Message: "'string-raw' is not supported until Node.js >=4.0.0. The configured version range is '3.0.0'.", Line: 1, Column: 1, EndLine: 1, EndColumn: 11},
+			},
+		},
 	})
 }

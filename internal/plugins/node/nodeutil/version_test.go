@@ -1,15 +1,22 @@
 package nodeutil
 
 import (
+	"fmt"
 	"reflect"
+	"strings"
+	"sync"
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
+	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 	"github.com/web-infra-dev/rslint/internal/utils/npmsemver"
+	"github.com/web-infra-dev/rslint/internal/utils/referencetracker"
 )
 
 func TestConfiguredNodeVersion(t *testing.T) {
@@ -59,5 +66,238 @@ func TestConfiguredNodeVersion(t *testing.T) {
 				t.Fatalf("configured range differs from %q", test.expected)
 			}
 		})
+	}
+}
+
+func TestConfiguredNodeVersionPrecedenceLazinessAndGenerationIsolation(t *testing.T) {
+	t.Run("options and settings skip Program and package.json reads", func(t *testing.T) {
+		root := packageRoot(t)
+		root.FS = hostfs.NewOverlayVFS(root.FS, map[string]string{
+			tspath.ResolvePath(root.Dir, "package.json"): `{"engines":{"node":"^14.0.0"}}`,
+		})
+		raw, file, err := rule_tester.NewProgramHelper(root).CreateTestProgram(`export const x = 1;`, "src/input.js", "tsconfig.json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := lintprogram.NewFromCompiler(raw)
+
+		for _, tc := range []struct {
+			name     string
+			options  map[string]any
+			settings map[string]any
+			expected string
+		}{
+			{name: "option string", options: map[string]any{"version": "^20.0.0"}, expected: "^20.0.0"},
+			{name: "option default range", options: map[string]any{"version": ">=16.0.0"}, expected: ">=16.0.0"},
+			{name: "option empty array", options: map[string]any{"version": []any{}}, expected: ""},
+			{name: "settings.n string", settings: map[string]any{"n": map[string]any{"version": "^18.0.0"}}, expected: "^18.0.0"},
+			{name: "settings.n empty array", settings: map[string]any{"n": map[string]any{"version": []any{}}}, expected: ""},
+			{name: "settings.node string", settings: map[string]any{"node": map[string]any{"version": "^22.0.0"}}, expected: "^22.0.0"},
+			{name: "settings.node empty array", settings: map[string]any{"node": map[string]any{"version": []any{}}}, expected: ""},
+			{name: "option overrides settings.n and settings.node", options: map[string]any{"version": "18"}, settings: map[string]any{"n": map[string]any{"version": "14"}, "node": map[string]any{"version": "12"}}, expected: "18"},
+			{name: "settings.n overrides settings.node", settings: map[string]any{"n": map[string]any{"version": "14"}, "node": map[string]any{"version": "20"}}, expected: "14"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var reads lintprogram.ExternalReadTracker
+				tracked := p.WithExternalReadTracker(&reads)
+				ctx := lintprogram.BindContext(rule.RuleContext{SourceFile: file, Settings: tc.settings}, tracked)
+				got := ConfiguredNodeVersion(ctx, tc.options)
+				want, ok := npmsemver.Parse(tc.expected)
+				if !ok {
+					t.Fatalf("invalid expected range %q", tc.expected)
+				}
+				if !reflect.DeepEqual(got, want) {
+					t.Fatalf("got %q, want %q", got.Raw(), want.Raw())
+				}
+				if reads.ObservedProgram() || reads.ObservedExternalFS() {
+					t.Fatalf("expected Program/package.json not to be touched, observedProgram=%v observedFS=%v", reads.ObservedProgram(), reads.ObservedExternalFS())
+				}
+			})
+		}
+	})
+
+	t.Run("program.Cached isolates package.json across generations", func(t *testing.T) {
+		buildGen := func(metadata string) (*lintprogram.Program, rule.RuleContext) {
+			root := packageRoot(t)
+			root.FS = hostfs.NewOverlayVFS(root.FS, map[string]string{
+				tspath.ResolvePath(root.Dir, "package.json"): metadata,
+			})
+			raw, file, err := rule_tester.NewProgramHelper(root).CreateTestProgram(`export const x = 1;`, "src/a.js", "tsconfig.json")
+			if err != nil {
+				t.Fatal(err)
+			}
+			p := lintprogram.NewFromCompiler(raw)
+			return p, lintprogram.BindContext(rule.RuleContext{SourceFile: file}, p)
+		}
+
+		for _, tc := range []struct {
+			name, metadata, expected string
+		}{
+			{"gen1 engines.node", `{"engines":{"node":"^14.0.0"}}`, "^14.0.0"},
+			{"gen2 updated engines.node at same dir", `{"engines":{"node":">=20.11.0"}}`, ">=20.11.0"},
+			{"gen3 devEngines.runtime at same dir", `{"devEngines":{"runtime":[{"name":"bun","version":"1"},{"name":"node","version":"^18.12.0"}]}}`, "^18.12.0"},
+			{"gen4 fallback default at same dir", `{}`, ">=16.0.0"},
+		} {
+			_, ctx := buildGen(tc.metadata)
+			got := ConfiguredNodeVersion(ctx, nil)
+			want, ok := npmsemver.Parse(tc.expected)
+			if !ok {
+				t.Fatalf("invalid expected range %q", tc.expected)
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("%s: got %q, want %q", tc.name, got.Raw(), want.Raw())
+			}
+		}
+	})
+
+	t.Run("concurrent ConfiguredNodeVersion calls are race-free", func(t *testing.T) {
+		root := packageRoot(t)
+		root.FS = hostfs.NewOverlayVFS(root.FS, map[string]string{
+			tspath.ResolvePath(root.Dir, "package.json"): `{"engines":{"node":"^18.19.0"}}`,
+		})
+		raw, file, err := rule_tester.NewProgramHelper(root).CreateTestProgram(`export const x = 1;`, "src/a.js", "tsconfig.json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := lintprogram.NewFromCompiler(raw)
+
+		var wg sync.WaitGroup
+		errCh := make(chan error, 64)
+		for i := range 16 {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				for iter := range 20 {
+					var opts, settings map[string]any
+					var wantText string
+					switch (id + iter) % 5 {
+					case 0:
+						wantText = "^18.19.0"
+					case 1:
+						opts = map[string]any{"version": ">=20.0.0"}
+						wantText = ">=20.0.0"
+					case 2:
+						settings = map[string]any{"n": map[string]any{"version": "^12.20.0"}}
+						wantText = "^12.20.0"
+					case 3:
+						settings = map[string]any{"node": map[string]any{"version": []any{}}}
+						wantText = ""
+					case 4:
+						opts = map[string]any{"version": ">=16.0.0"}
+						wantText = ">=16.0.0"
+					}
+					ctx := lintprogram.BindContext(rule.RuleContext{SourceFile: file, Settings: settings}, p)
+					got := ConfiguredNodeVersion(ctx, opts)
+					if got.Raw() != wantText {
+						errCh <- fmt.Errorf("worker %d iter %d: got %q, want %q", id, iter, got.Raw(), wantText)
+						return
+					}
+				}
+			}(i)
+		}
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestModuleTraceSpecParityAndConcurrency(t *testing.T) {
+	// Build an immutable cyclic ModuleTraceSpec (mirroring node_builtins'
+	// module.Module cycle and ESM namespace default alias) and share it across
+	// concurrent goroutines.
+	createRequire := &referencetracker.TraceSpec[string]{Events: referencetracker.EventRead | referencetracker.EventCall, Value: "createRequire"}
+	moduleClass := &referencetracker.TraceSpec[string]{
+		Events: referencetracker.EventRead,
+		Value:  "Module",
+		Properties: map[string]*referencetracker.TraceSpec[string]{
+			"createRequire": createRequire,
+		},
+	}
+	moduleClass.Properties["Module"] = moduleClass
+
+	modSpec := NewModuleTraceSpec(map[string]*referencetracker.TraceSpec[string]{
+		"module": {
+			Properties: map[string]*referencetracker.TraceSpec[string]{
+				"Module":        moduleClass,
+				"createRequire": createRequire,
+			},
+		},
+	})
+	exactSpec := NewExactModuleTraceSpec(map[string]*referencetracker.TraceSpec[string]{
+		"constants": {Events: referencetracker.EventRead, Value: "constants"},
+	})
+
+	root := packageRoot(t)
+	code := `
+import * as m from "node:module";
+m.default.Module.Module.createRequire();
+const r = require("module");
+r.Module.createRequire();
+let p = require;
+p = p("module");
+p.createRequire();
+require("node:constants");
+`
+	raw, file, err := rule_tester.NewProgramHelper(root).CreateTestProgram(code, "src/mod.js", "tsconfig.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := lintprogram.NewFromCompiler(raw)
+	globalsInit, refsInit, lang := ruleruntime.ResolveLanguageDefaults(file.FileName().AsString(), rule.LanguageOptions{SourceType: "module"})
+	globals := rule.NewGlobals(lang, globalsInit, map[string]utils.GlobalAccess{
+		"require":    utils.GlobalAccessReadonly,
+		"process":    utils.GlobalAccessReadonly,
+		"globalThis": utils.GlobalAccessReadonly,
+	}, nil, nil)
+
+	want := []string{
+		"read:module.Module:Module",
+		"read:module.Module.createRequire:createRequire",
+		"call:module.Module.createRequire:createRequire",
+		"read:module.Module:Module",
+		"read:module.Module.Module:Module",
+		"read:module.Module.Module.createRequire:createRequire",
+		"call:module.Module.Module.createRequire:createRequire",
+	}
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 16)
+	for range 12 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ctx := lintprogram.BindContext(rule.RuleContext{
+				SourceFile:      file,
+				LanguageOptions: lang,
+				Globals:         globals,
+				Refs:            ruleruntime.NewRefStore(file, &core.CompilerOptions{}, nil, refsInit),
+			}, p).WithFileCache(rule.NewFileCache())
+			var got []string
+			TrackModuleSpecs(ctx, nil, modSpec, func(ev referencetracker.Event[string]) {
+				kind := "read"
+				if ev.Kind == referencetracker.EventCall {
+					kind = "call"
+				}
+				got = append(got, kind+":"+strings.Join(ev.Path, ".")+":"+ev.Value)
+			})
+			if !reflect.DeepEqual(got, want) {
+				errCh <- fmt.Errorf("got %q, want %q", got, want)
+				return
+			}
+			var exactHits int
+			TrackModuleSpecs(ctx, nil, exactSpec, func(referencetracker.Event[string]) {
+				exactHits++
+			})
+			if exactHits != 0 {
+				errCh <- fmt.Errorf("exact spec unexpectedly matched node:constants (%d hits)", exactHits)
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
 	}
 }

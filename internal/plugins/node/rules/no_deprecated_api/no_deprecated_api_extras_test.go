@@ -4,15 +4,26 @@
 package no_deprecated_api
 
 import (
+	"fmt"
+	"strings"
+	"sync"
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/plugins/node/nodeutil"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/testutil/txtarfs"
+	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
+	"github.com/web-infra-dev/rslint/internal/utils/referencetracker"
 )
 
 func TestNoDeprecatedAPIExtras(t *testing.T) {
@@ -767,4 +778,269 @@ func TestNoDeprecatedAPIExportAllOrder(t *testing.T) {
 			{MessageId: "deprecated", Message: "'crypto.rng' was deprecated since v11.0.0. Use 'crypto.randomBytes()' instead.", Line: 1, Column: 1, EndLine: 1, EndColumn: 24},
 		},
 	}})
+}
+
+func TestNoDeprecatedAPILazyVersionAndConcurrency(t *testing.T) {
+	t.Run("does not touch Program when no alternative-bearing API matches", func(t *testing.T) {
+		base := fixtures.GetRootDir()
+		dir := tspath.ResolvePath(base.Dir, "deprecated-lazy-version")
+		root := rule_tester.Root{Dir: dir, FS: hostfs.NewOverlayVFS(base.FS, map[string]string{
+			tspath.ResolvePath(dir, "tsconfig.json"): `{"compilerOptions":{"allowJs":true,"noEmit":true},"include":["**/*"]}`,
+			tspath.ResolvePath(dir, "package.json"):  `{"engines":{"node":"^4.0.0"}}`,
+		})}
+		env := &rule.RuleEnvironment{
+			LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+			Globals: map[string]rule.GlobalAccess{
+				"Buffer":     rule.GlobalAccessReadonly,
+				"process":    rule.GlobalAccessReadonly,
+				"require":    rule.GlobalAccessReadonly,
+				"globalThis": rule.GlobalAccessReadonly,
+			},
+		}
+
+		for _, tc := range []struct {
+			name         string
+			code         string
+			wantObserved bool
+			wantReports  int
+		}{
+			{"clean file", "export const x = 1;", false, 0},
+			{"static deprecated API without alternatives", "process.binding('fs');", false, 1},
+			{"deprecated API with alternatives", "new Buffer(1);", true, 1},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				raw, sf, err := rule_tester.NewProgramHelper(root).CreateTestProgram(tc.code, "input.js", "tsconfig.json")
+				if err != nil {
+					t.Fatal(err)
+				}
+				var reads lintprogram.ExternalReadTracker
+				p := lintprogram.NewFromCompiler(raw).WithExternalReadTracker(&reads)
+				reports := 0
+				linter.LintSingleFile(linter.LintSingleFileOptions{
+					Program: p,
+					File:    sf.FileName().AsString(),
+					Cwd:     p.CurrentDirectory(),
+					GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+						return []rule.ConfiguredRule{{
+							Name:        NoDeprecatedAPIRule.Name,
+							Environment: env,
+							Severity:    rule.SeverityError,
+							Run:         func(ctx rule.RuleContext) rule.RuleListeners { return NoDeprecatedAPIRule.Run(ctx, nil) },
+						}}
+					},
+					Consumer: rule.DiagnosticConsumer{
+						Demand: rule.EditDemandNone,
+						Report: func(rule.RuleDiagnostic) { reports++ },
+					},
+				})
+				if reports != tc.wantReports {
+					t.Fatalf("reports = %d, want %d", reports, tc.wantReports)
+				}
+				if reads.ObservedProgram() != tc.wantObserved {
+					t.Fatalf("ObservedProgram = %v, want %v", reads.ObservedProgram(), tc.wantObserved)
+				}
+			})
+		}
+	})
+
+	t.Run("concurrent SpecTracker sharing across options and ignores", func(t *testing.T) {
+		code := `
+Buffer(1);
+new Buffer(2);
+process.binding("fs");
+require("fs").exists("x");
+export * from "crypto";
+`
+		raw, sf, err := rule_tester.NewProgramHelper(fixtures.GetRootDir()).CreateTestProgram(code, "concurrent_deprecated.ts", "tsconfig.json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := lintprogram.NewFromCompiler(raw)
+		fileName := sf.FileName().AsString()
+		env := &rule.RuleEnvironment{
+			LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+			Globals: map[string]rule.GlobalAccess{
+				"Buffer":     rule.GlobalAccessReadonly,
+				"process":    rule.GlobalAccessReadonly,
+				"require":    rule.GlobalAccessReadonly,
+				"globalThis": rule.GlobalAccessReadonly,
+			},
+		}
+		configs := []struct {
+			opts      []any
+			wantCount int
+		}{
+			{nil, 14},
+			{[]any{map[string]any{"ignoreGlobalItems": []any{"Buffer()", "process.binding"}}}, 12},
+			{[]any{map[string]any{"ignoreModuleItems": []any{"fs.exists"}}}, 13},
+			{[]any{map[string]any{"version": "4.0.0", "ignoreGlobalItems": []any{"new Buffer()"}}}, 13},
+		}
+
+		var wg sync.WaitGroup
+		errCh := make(chan error, 32)
+		for i := range 16 {
+			cfg := configs[i%len(configs)]
+			wg.Add(1)
+			go func(opts []any, want int) {
+				defer wg.Done()
+				for range 5 {
+					count := 0
+					linter.LintSingleFile(linter.LintSingleFileOptions{
+						Program: p,
+						File:    fileName,
+						Cwd:     p.CurrentDirectory(),
+						GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+							return []rule.ConfiguredRule{{
+								Name:        NoDeprecatedAPIRule.Name,
+								Environment: env,
+								Severity:    rule.SeverityError,
+								Options:     opts,
+								Run:         func(ctx rule.RuleContext) rule.RuleListeners { return NoDeprecatedAPIRule.Run(ctx, opts) },
+							}}
+						},
+						Consumer: rule.DiagnosticConsumer{
+							Demand: rule.EditDemandNone,
+							Report: func(rule.RuleDiagnostic) { count++ },
+						},
+					})
+					if count != want {
+						errCh <- fmt.Errorf("opts %v: got %d diagnostics, want %d", opts, count, want)
+						return
+					}
+				}
+			}(cfg.opts, cfg.wantCount)
+		}
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			t.Fatal(err)
+		}
+	})
+}
+
+type deprecatedCountingRefs struct {
+	*rule.RefStore
+	lookups int
+}
+
+func (r *deprecatedCountingRefs) References(symbol *ast.Symbol) []*ast.Node {
+	r.lookups++
+	return r.RefStore.References(symbol)
+}
+
+func TestNoDeprecatedAPIIgnoredConvergingAliasesZeroCallbacks(t *testing.T) {
+	const depth = 20
+	buildChain := func(initExpr, leafAccess string) string {
+		var b strings.Builder
+		fmt.Fprintf(&b, "const a0 = %s;\n", initExpr)
+		for i := 1; i <= depth; i++ {
+			fmt.Fprintf(&b, "const a%d = flag ? a%d : a%d;\n", i, i-1, i-1)
+		}
+		fmt.Fprintf(&b, "a%d%s;\n", depth, leafAccess)
+		return b.String()
+	}
+
+	t.Run("ignored module property emits 0 callbacks through 20-level converging aliases", func(t *testing.T) {
+		code := buildChain("require('fs')", ".exists('x')")
+		raw, sf, err := rule_tester.NewProgramHelper(fixtures.GetRootDir()).CreateTestProgram(code, "converging_mod.ts", "tsconfig.json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := lintprogram.NewFromCompiler(raw)
+		globalsInit, refsInit, lang := ruleruntime.ResolveLanguageDefaults(sf.FileName().AsString(), rule.LanguageOptions{SourceType: "module"})
+		counting := &deprecatedCountingRefs{RefStore: ruleruntime.NewRefStore(sf, &core.CompilerOptions{}, nil, refsInit)}
+		ctx := lintprogram.BindContext(rule.RuleContext{
+			SourceFile:      sf,
+			LanguageOptions: lang,
+			Globals: rule.NewGlobals(lang, globalsInit, map[string]utils.GlobalAccess{
+				"require": utils.GlobalAccessReadonly,
+				"process": utils.GlobalAccessReadonly,
+			}, nil, nil),
+			Refs: rule.WrapRefStore(counting),
+		}, p).WithFileCache(rule.NewFileCache())
+
+		compiled := getCompiledDeprecatedSpecs(nil, []any{"fs.exists"})
+		callbacks := 0
+		nodeutil.TrackModuleSpecs(ctx, nil, compiled.modules, func(referencetracker.Event[deprecatedSpecValue]) {
+			callbacks++
+		})
+		if callbacks != 0 {
+			t.Fatalf("callbacks = %d, want 0", callbacks)
+		}
+		if counting.lookups > depth+1 {
+			t.Fatalf("lookups = %d, want <= %d", counting.lookups, depth+1)
+		}
+	})
+
+	t.Run("ignored global call emits 0 callbacks while construct stays active", func(t *testing.T) {
+		code := buildChain("Buffer", "(1)")
+		raw, sf, err := rule_tester.NewProgramHelper(fixtures.GetRootDir()).CreateTestProgram(code, "converging_global.ts", "tsconfig.json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := lintprogram.NewFromCompiler(raw)
+		globalsInit, refsInit, lang := ruleruntime.ResolveLanguageDefaults(sf.FileName().AsString(), rule.LanguageOptions{SourceType: "module"})
+		counting := &deprecatedCountingRefs{RefStore: ruleruntime.NewRefStore(sf, &core.CompilerOptions{}, nil, refsInit)}
+		ctx := lintprogram.BindContext(rule.RuleContext{
+			SourceFile:      sf,
+			LanguageOptions: lang,
+			Globals: rule.NewGlobals(lang, globalsInit, map[string]utils.GlobalAccess{
+				"Buffer": utils.GlobalAccessReadonly,
+			}, nil, nil),
+			Refs: rule.WrapRefStore(counting),
+		}, p).WithFileCache(rule.NewFileCache())
+
+		compiled := getCompiledDeprecatedSpecs([]any{"Buffer()"}, nil)
+		callbacks := 0
+		referencetracker.NewSpecTracker(referencetracker.New(ctx), func(referencetracker.Event[deprecatedSpecValue]) {
+			callbacks++
+		}).TrackGlobals(compiled.globals)
+		if callbacks != 0 {
+			t.Fatalf("callbacks = %d, want 0", callbacks)
+		}
+		if counting.lookups > depth+1 {
+			t.Fatalf("lookups = %d, want <= %d", counting.lookups, depth+1)
+		}
+	})
+
+	t.Run("sibling properties and enabled duplicate paths stay intact", func(t *testing.T) {
+		rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &NoDeprecatedAPIRule,
+			[]rule_tester.ValidTestCase{
+				{
+					Code:    buildChain("require('fs')", ".exists('x')"),
+					Globals: deprecatedTestGlobals(nil),
+					Options: []any{map[string]any{"ignoreModuleItems": []any{"fs.exists"}}},
+				},
+			},
+			[]rule_tester.InvalidTestCase{
+				{
+					Code:    "const b0 = Buffer; const b1 = flag ? b0 : b0; b1(1); new b1(2);",
+					Globals: deprecatedTestGlobals(nil),
+					Options: []any{map[string]any{"ignoreGlobalItems": []any{"Buffer()"}}},
+					Errors: []rule_tester.InvalidTestCaseError{
+						{MessageId: "deprecated", Message: "'new Buffer()' was deprecated since v6.0.0. Use 'Buffer.alloc()' or 'Buffer.from()' instead.", Line: 1, Column: 54, EndLine: 1, EndColumn: 63},
+						{MessageId: "deprecated", Message: "'new Buffer()' was deprecated since v6.0.0. Use 'Buffer.alloc()' or 'Buffer.from()' instead.", Line: 1, Column: 54, EndLine: 1, EndColumn: 63},
+					},
+				},
+				{
+					Code:    "const a0 = require('fs'); const a1 = flag ? a0 : a0; a1.exists('x'); a0.lchmod;",
+					Globals: deprecatedTestGlobals(nil),
+					Options: []any{map[string]any{"ignoreModuleItems": []any{"fs.exists"}}},
+					Errors: []rule_tester.InvalidTestCaseError{
+						{MessageId: "deprecated", Message: "'fs.lchmod' was deprecated since v0.4.0.", Line: 1, Column: 70, EndLine: 1, EndColumn: 79},
+					},
+				},
+				{
+					Code:    "const a0 = require('fs'); const a1 = flag ? a0 : a0; const a2 = flag ? a1 : a1; a2.exists('x');",
+					Globals: deprecatedTestGlobals(nil),
+					Errors: []rule_tester.InvalidTestCaseError{
+						{MessageId: "deprecated", Message: "'fs.exists' was deprecated since v4.0.0. Use 'fs.stat()' or 'fs.access()' instead.", Line: 1, Column: 81, EndLine: 1, EndColumn: 90},
+						{MessageId: "deprecated", Message: "'fs.exists' was deprecated since v4.0.0. Use 'fs.stat()' or 'fs.access()' instead.", Line: 1, Column: 81, EndLine: 1, EndColumn: 90},
+						{MessageId: "deprecated", Message: "'fs.exists' was deprecated since v4.0.0. Use 'fs.stat()' or 'fs.access()' instead.", Line: 1, Column: 81, EndLine: 1, EndColumn: 90},
+						{MessageId: "deprecated", Message: "'fs.exists' was deprecated since v4.0.0. Use 'fs.stat()' or 'fs.access()' instead.", Line: 1, Column: 81, EndLine: 1, EndColumn: 90},
+					},
+				},
+			},
+		)
+	})
 }

@@ -9,10 +9,22 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/node/nodeutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/referencetracker"
 )
 
 //go:embed url.schema.json
 var schemaJSON []byte
+
+var (
+	urlGlobalSpec = referencetracker.NewGlobalTraceSpec(map[string]*referencetracker.TraceSpec[struct{}]{
+		"URL": {Events: referencetracker.EventRead},
+	})
+	urlModuleSpec = nodeutil.NewModuleTraceSpec(map[string]*referencetracker.TraceSpec[struct{}]{
+		"url": {Properties: map[string]*referencetracker.TraceSpec[struct{}]{
+			"URL": {Events: referencetracker.EventRead},
+		}},
+	})
+)
 
 // https://github.com/eslint-community/eslint-plugin-n/blob/v18.3.0/lib/rules/prefer-global/url.js
 var PreferGlobalURLRule = rule.Rule{
@@ -32,19 +44,19 @@ var PreferGlobalURLRule = rule.Rule{
 		}
 		return rule.RuleListeners{rule.ListenerOnExit(ast.KindEndOfFile): func(*ast.Node) {
 			var references []*ast.Node
-			url := &nodeutil.ReferenceTrace{Read: func(node *ast.Node) {
+			collect := func(ev referencetracker.Event[struct{}]) {
 				// JSDoc types are comments in ESLint, not global reads.
-				if !utils.IsJSDocSyntaxNode(node) {
-					references = append(references, node)
+				if !utils.IsJSDocSyntaxNode(ev.Node) {
+					references = append(references, ev.Node)
 				}
-			}}
-			tracker := nodeutil.NewReferenceTracker(ctx)
+			}
 			if preferModule {
-				tracker.TrackGlobals(map[string]*nodeutil.ReferenceTrace{"URL": url})
+				if !referencetracker.SourceMayUseGlobal(ctx, "URL") {
+					return
+				}
+				referencetracker.NewSpecTracker(referencetracker.New(ctx), collect).TrackGlobals(urlGlobalSpec)
 			} else {
-				tracker.TrackModules(map[string]*nodeutil.ReferenceTrace{
-					"url": {Properties: map[string]*nodeutil.ReferenceTrace{"URL": url}},
-				})
+				nodeutil.TrackModuleSpecs(ctx, nil, urlModuleSpec, collect)
 			}
 			slices.SortStableFunc(references, func(a, b *ast.Node) int { return cmp.Compare(a.Pos(), b.Pos()) })
 			for _, node := range references {

@@ -6,85 +6,70 @@ import (
 	"strings"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/web-infra-dev/rslint/internal/plugins/node/nodeutil"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/referencetracker"
 )
 
 func (c *syntaxChecker) checkBuiltins() {
-	tracker := referencetracker.New(c.ctx)
-	for _, f := range features {
-		if _, ok := c.enabled[f.name]; !ok || len(f.reads) == 0 {
-			continue
-		}
-		traces := map[string]*referencetracker.Trace{}
-		for _, path := range f.reads {
-			properties := traces
-			var trace *referencetracker.Trace
-			for _, part := range strings.Split(path, ".") {
-				trace = properties[part]
-				if trace == nil {
-					trace = &referencetracker.Trace{Properties: map[string]*referencetracker.Trace{}}
-					properties[part] = trace
-				}
-				properties = trace.Properties
-			}
-			trace.Read = func(node *ast.Node) {
-				if f.name != "subclassing-builtins" || extendingClass(node) != nil {
-					c.report(f.name, node)
+	if c.plan.builtinsSpec == nil || !nodeutil.MayHaveAnyDeclaredGlobal(c.ctx, c.plan.builtinsPreFilter) {
+		return
+	}
+	referencetracker.NewSpecTracker(referencetracker.New(c.ctx), func(ev referencetracker.Event[builtinSpecVal]) {
+		switch ev.Kind {
+		case referencetracker.EventRead:
+			for _, idx := range ev.Value.readFeatures {
+				if idx != featSubclassingBuiltins || extendingClass(ev.Node) != nil {
+					c.reportOrdered(idx, ev.Node, idx)
 				}
 			}
-		}
-		tracker.TrackGlobals(traces)
-	}
-	// RegExp constructors are tracked through aliases and global-object access,
-	// just like es-x. A shadowed constructor is not a builtin.
-	tracker.TrackGlobals(map[string]*referencetracker.Trace{"RegExp": {Call: c.regexpCall, Construct: c.regexpCall}})
-	if _, ok := c.enabled["resizable-and-growable-arraybuffers"]; ok {
-		check := func(node *ast.Node) {
-			args := node.Arguments()
-			if len(args) > 1 && args[0].Kind != ast.KindSpreadElement && args[1].Kind != ast.KindSpreadElement {
-				c.report("resizable-and-growable-arraybuffers", args[1])
+			if ev.Value.errorCauseIdx > 0 {
+				class := extendingClass(ev.Node)
+				if class == nil {
+					return
+				}
+				// Only the first matching super call is reported for each superclass
+				// reference by the pinned upstream rule.
+				var visit func(*ast.Node) bool
+				visit = func(child *ast.Node) bool {
+					if child != class && ast.IsClassLike(child) {
+						return false
+					}
+					if child.Kind == ast.KindCallExpression && child.Expression().Kind == ast.KindSuperKeyword && c.hasCause(child, ev.Value.errorCauseIdx) {
+						c.reportOrdered(featErrorCause, child, len(features)+2)
+						return true
+					}
+					return child.ForEachChild(visit)
+				}
+				class.ForEachChild(visit)
+			}
+		case referencetracker.EventCall:
+			if ev.Value.regexpCall {
+				prevOrder := c.reportOrder
+				c.reportOrder = len(features)
+				c.regexpCall(ev.Node)
+				c.reportOrder = prevOrder
+			}
+		case referencetracker.EventConstruct:
+			if ev.Value.regexpCall {
+				prevOrder := c.reportOrder
+				c.reportOrder = len(features)
+				c.regexpCall(ev.Node)
+				c.reportOrder = prevOrder
+			}
+			if ev.Value.resizableAB {
+				args := ev.Node.Arguments()
+				if len(args) > 1 && args[0].Kind != ast.KindSpreadElement && args[1].Kind != ast.KindSpreadElement {
+					c.reportOrdered(featResizableAndGrowableArrayBuffers, args[1], len(features)+1)
+				}
+			}
+			if ev.Value.errorCauseIdx > 0 {
+				if c.hasCause(ev.Node, ev.Value.errorCauseIdx) {
+					c.reportOrdered(featErrorCause, ev.Node, len(features)+2)
+				}
 			}
 		}
-		tracker.TrackGlobals(map[string]*referencetracker.Trace{"ArrayBuffer": {Construct: check}, "SharedArrayBuffer": {Construct: check}})
-	}
-	if _, ok := c.enabled["error-cause"]; ok {
-		traces := map[string]*referencetracker.Trace{}
-		for _, name := range []string{"Error", "EvalError", "RangeError", "ReferenceError", "SyntaxError", "TypeError", "URIError", "AggregateError"} {
-			index := 1
-			if name == "AggregateError" {
-				index = 2
-			}
-			traces[name] = &referencetracker.Trace{
-				Construct: func(node *ast.Node) {
-					if c.hasCause(node, index) {
-						c.report("error-cause", node)
-					}
-				},
-				Read: func(node *ast.Node) {
-					class := extendingClass(node)
-					if class == nil {
-						return
-					}
-					// Only the first matching super call is reported for each superclass
-					// reference by the pinned upstream rule.
-					var visit func(*ast.Node) bool
-					visit = func(child *ast.Node) bool {
-						if child != class && ast.IsClassLike(child) {
-							return false
-						}
-						if child.Kind == ast.KindCallExpression && child.Expression().Kind == ast.KindSuperKeyword && c.hasCause(child, index) {
-							c.report("error-cause", child)
-							return true
-						}
-						return child.ForEachChild(visit)
-					}
-					class.ForEachChild(visit)
-				},
-			}
-		}
-		tracker.TrackGlobals(traces)
-	}
+	}).TrackGlobals(c.plan.builtinsSpec)
 }
 
 func extendingClass(node *ast.Node) *ast.Node {
@@ -98,6 +83,7 @@ func extendingClass(node *ast.Node) *ast.Node {
 	}
 	return nil
 }
+
 func (c *syntaxChecker) hasCause(node *ast.Node, index int) bool {
 	args := node.Arguments()
 	if len(args) <= index {
@@ -123,14 +109,28 @@ func (c *syntaxChecker) hasCause(node *ast.Node, index int) bool {
 }
 
 func (c *syntaxChecker) checkPrototype(node *ast.Node) {
-	if len(c.prototypes) == 0 {
+	if len(c.plan.prototypes) == 0 {
 		return
 	}
-	name, ok := c.static().EvalAccessExpressionName(node)
+	var name string
+	var ok bool
+	if node.Kind == ast.KindPropertyAccessExpression {
+		name, ok = utils.AccessExpressionStaticName(node)
+	} else {
+		arg := node.AsElementAccessExpression().ArgumentExpression
+		if arg == nil || arg.Kind == ast.KindNumericLiteral {
+			return
+		}
+		if arg.Kind == ast.KindStringLiteral {
+			name, ok = arg.Text(), true
+		} else {
+			name, ok = c.static().EvalAccessExpressionName(node)
+		}
+	}
 	if !ok {
 		return
 	}
-	indices := c.prototypes[name]
+	indices := c.plan.prototypes[name]
 	if len(indices) == 0 {
 		return
 	}
@@ -150,7 +150,7 @@ func (c *syntaxChecker) checkPrototype(node *ast.Node) {
 				resolved = true
 			}
 			if c.matchesPrototype(node, object, objectType, prototype.class, aggressive) {
-				c.report(f.name, node)
+				c.report(index, node)
 				break
 			}
 		}
@@ -175,6 +175,7 @@ func (c *syntaxChecker) expressionType(node *ast.Node) string {
 	c.expressionTypes[node] = value
 	return value
 }
+
 func (c *syntaxChecker) inferExpressionType(node *ast.Node) string {
 	switch node.Kind {
 	case ast.KindArrayLiteralExpression:
@@ -299,16 +300,23 @@ func (c *syntaxChecker) inferExpressionType(node *ast.Node) string {
 	}
 	return ""
 }
+
 func builtinConstructor(name string) bool {
 	return strings.Contains(" String Number Boolean Symbol BigInt Object Function Array RegExp Date Promise Int8Array Uint8Array Uint8ClampedArray Int16Array Uint16Array Int32Array Uint32Array Float32Array Float64Array BigInt64Array BigUint64Array ArrayBuffer SharedArrayBuffer ", " "+name+" ")
 }
+
 func (c *syntaxChecker) globalIdentifier(node *ast.Node) bool {
 	return node != nil && node.Kind == ast.KindIdentifier && c.ctx.Globals.Access(node.Text()).IsDeclared() && c.ctx.Refs.IsGlobalNameReference(node, node.Text(), ast.SymbolFlagsAll)
 }
+
 func isLegacyAccessor(name string) bool {
 	return name == "__defineGetter__" || name == "__defineSetter__" || name == "__lookupGetter__" || name == "__lookupSetter__"
 }
+
 func (c *syntaxChecker) legacyAccessorIdentifier(node *ast.Node) {
+	if !c.has(featLegacyObjectPrototypeAccessorMethods) {
+		return
+	}
 	if !isLegacyAccessor(node.Text()) || !c.ctx.Refs.IsGlobalReference(node) {
 		return
 	}
@@ -322,10 +330,11 @@ func (c *syntaxChecker) legacyAccessorIdentifier(node *ast.Node) {
 			return
 		}
 	}
-	c.report("legacy-object-prototype-accessor-methods", node)
+	c.report(featLegacyObjectPrototypeAccessorMethods, node)
 }
+
 func (c *syntaxChecker) shadowCatchParameter(node *ast.Node) {
-	if _, ok := c.enabled["shadow-catch-param"]; !ok {
+	if !c.has(featShadowCatchParam) {
 		return
 	}
 	clause := node.AsCatchClause()
@@ -342,7 +351,7 @@ func (c *syntaxChecker) shadowCatchParameter(node *ast.Node) {
 			matches := false
 			utils.CollectBindingNames(child.Name(), func(_ *ast.Node, binding string) { matches = matches || binding == name.Text() })
 			if matches {
-				c.report("shadow-catch-param", child)
+				c.report(featShadowCatchParam, child)
 			}
 		}
 		return child.ForEachChild(visit)

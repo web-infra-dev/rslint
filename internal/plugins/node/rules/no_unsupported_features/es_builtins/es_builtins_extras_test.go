@@ -1,16 +1,25 @@
-package es_builtins_test
+package es_builtins
 
 import (
+	"fmt"
+	"strings"
+	"sync"
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
-	"github.com/web-infra-dev/rslint/internal/plugins/node/rules/no_unsupported_features/es_builtins"
+	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/testutil/txtarfs"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
+	"github.com/web-infra-dev/rslint/internal/utils/npmsemver"
+	"github.com/web-infra-dev/rslint/internal/utils/referencetracker"
 )
 
 // Expected diagnostics were checked with eslint-plugin-n v18.3.0, ESLint 9.39.5
@@ -443,7 +452,7 @@ func TestESBuiltinsPackageVersions(t *testing.T) {
 		files[tspath.ResolvePath(directory, name)] = string(content)
 	}
 	root := rule_tester.Root{Dir: directory, FS: hostfs.NewOverlayVFS(base.FS, files)}
-	rule_tester.RunRuleTester(root, "tsconfig.json", t, &es_builtins.ESBuiltinsRule,
+	rule_tester.RunRuleTester(root, "tsconfig.json", t, &ESBuiltinsRule,
 		[]rule_tester.ValidTestCase{
 			{Code: "Promise.any(xs)", FileName: "engines/nested/input.ts"},
 			{Code: "Promise.any(xs)", FileName: "engines/input.ts", Options: map[string]any{"version": ">=18"}},
@@ -461,7 +470,7 @@ func TestESBuiltinsSchema(t *testing.T) {
 		nil, {map[string]any{}},
 		{map[string]any{"version": "invalid", "ignores": []any{"Map.groupBy", "Atomics.add"}}},
 	} {
-		if err := ruleschema.Validate(es_builtins.ESBuiltinsRule.Schema, options); err != nil {
+		if err := ruleschema.Validate(ESBuiltinsRule.Schema, options); err != nil {
 			t.Errorf("valid options %v: %v", options, err)
 		}
 	}
@@ -474,8 +483,174 @@ func TestESBuiltinsSchema(t *testing.T) {
 		{map[string]any{"allowExperimental": true}},
 		{map[string]any{}, map[string]any{}},
 	} {
-		if err := ruleschema.Validate(es_builtins.ESBuiltinsRule.Schema, options); err == nil {
+		if err := ruleschema.Validate(ESBuiltinsRule.Schema, options); err == nil {
 			t.Errorf("accepted invalid options %v", options)
 		}
 	}
+}
+
+func TestESBuiltinsConcurrentSpecSharing(t *testing.T) {
+	code := `
+Promise.any([]);
+Object.hasOwn({}, "a");
+Map.groupBy([], x => x);
+Intl.supportedValuesOf("calendar");
+`
+	raw, sf, err := rule_tester.NewProgramHelper(fixtures.GetRootDir()).CreateTestProgram(code, "concurrent_es_builtins.ts", "tsconfig.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := lintprogram.NewFromCompiler(raw)
+	fileName := sf.FileName().AsString()
+	env := &rule.RuleEnvironment{
+		LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+	}
+
+	configs := []struct {
+		opts      []any
+		wantCount int
+	}{
+		{[]any{map[string]any{"version": "14.0.0"}}, 4},
+		{[]any{map[string]any{"version": ">=16.0.0"}}, 3},
+		{[]any{map[string]any{"version": ">=16.0.0", "ignores": []any{"Object.hasOwn"}}}, 2},
+		{[]any{map[string]any{"version": ">=22.0.0"}}, 0},
+	}
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 32)
+	for i := range 16 {
+		cfg := configs[i%len(configs)]
+		wg.Add(1)
+		go func(opts []any, want int) {
+			defer wg.Done()
+			for range 5 {
+				count := 0
+				linter.LintSingleFile(linter.LintSingleFileOptions{
+					Program: p,
+					File:    fileName,
+					Cwd:     p.CurrentDirectory(),
+					GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+						return []rule.ConfiguredRule{{
+							Name:        ESBuiltinsRule.Name,
+							Environment: env,
+							Severity:    rule.SeverityError,
+							Options:     opts,
+							Run:         func(ctx rule.RuleContext) rule.RuleListeners { return ESBuiltinsRule.Run(ctx, opts) },
+						}}
+					},
+					Consumer: rule.DiagnosticConsumer{
+						Demand: rule.EditDemandNone,
+						Report: func(rule.RuleDiagnostic) { count++ },
+					},
+				})
+				if count != want {
+					errCh <- fmt.Errorf("opts %v: got %d diagnostics, want %d", opts, count, want)
+					return
+				}
+			}
+		}(cfg.opts, cfg.wantCount)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+}
+
+type esBuiltinsCountingRefs struct {
+	*rule.RefStore
+	lookups int
+}
+
+func (r *esBuiltinsCountingRefs) References(symbol *ast.Symbol) []*ast.Node {
+	r.lookups++
+	return r.RefStore.References(symbol)
+}
+
+func buildConvergingAliasChain(initExpr, leafAccess string, depth int) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "const a0 = %s;\n", initExpr)
+	for i := 1; i <= depth; i++ {
+		fmt.Fprintf(&b, "const a%d = flag ? a%d : a%d;\n", i, i-1, i-1)
+	}
+	fmt.Fprintf(&b, "a%d%s;\n", depth, leafAccess)
+	return b.String()
+}
+
+func TestESBuiltinsIgnoredConvergingAliasesStayLinear(t *testing.T) {
+	// With Object.hasOwn ignored at >=16.0.0 (while Object.groupBy remains active
+	// on the Object TraceSpec), a 20-level converging alias DAG must stay O(depth)
+	// with zero reports instead of triggering 2^20 SpecTracker callbacks.
+	const depth = 20
+	code := buildConvergingAliasChain("Object", ".hasOwn({}, 'k')", depth)
+	raw, sf, err := rule_tester.NewProgramHelper(fixtures.GetRootDir()).CreateTestProgram(code, "converging_es_builtins.ts", "tsconfig.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := lintprogram.NewFromCompiler(raw)
+	globalsInit, refsInit, lang := ruleruntime.ResolveLanguageDefaults(sf.FileName().AsString(), rule.LanguageOptions{SourceType: "module"})
+	baseRefs := ruleruntime.NewRefStore(sf, &core.CompilerOptions{}, nil, refsInit)
+	counting := &esBuiltinsCountingRefs{RefStore: baseRefs}
+
+	ctx := lintprogram.BindContext(rule.RuleContext{
+		SourceFile:      sf,
+		LanguageOptions: lang,
+		Globals:         rule.NewGlobals(lang, globalsInit, nil, nil, nil),
+		Refs:            rule.WrapRefStore(counting),
+	}, p).WithFileCache(rule.NewFileCache())
+
+	v16, ok := npmsemver.Parse(">=16.0.0")
+	if !ok {
+		t.Fatal("failed to parse version >=16.0.0")
+	}
+	compiled := getCompiledESBuiltins(v16, []any{"Object.hasOwn"})
+	if compiled.globals == nil {
+		t.Fatal("expected non-empty compiled globals for >=16.0.0 with only Object.hasOwn ignored")
+	}
+	callbacks := 0
+	referencetracker.NewSpecTracker(referencetracker.New(ctx), func(referencetracker.Event[*esBuiltinInfo]) {
+		callbacks++
+	}).TrackGlobals(compiled.globals)
+	if callbacks != 0 {
+		t.Fatalf("callbacks = %d, want 0", callbacks)
+	}
+	if counting.lookups > depth+1 {
+		t.Fatalf("expected linear alias lookups (<= %d), got %d", depth+1, counting.lookups)
+	}
+
+	// Verify parent ignore preserves child reports and enabled APIs retain duplicate paths.
+	runESBuiltinsTests(t,
+		[]rule_tester.ValidTestCase{
+			{
+				Code:            code,
+				FileName:        "converging_valid.ts",
+				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+				Options:         map[string]any{"version": ">=16.0.0", "ignores": []any{"Object.hasOwn"}},
+			},
+		},
+		[]rule_tester.InvalidTestCase{
+			{
+				Code:            "const a0 = Atomics; const a1 = flag ? a0 : a0; a1.add(arr, 0, 1);",
+				FileName:        "parent_ignore.ts",
+				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+				Options:         map[string]any{"version": "8.0.0", "ignores": []any{"Atomics"}},
+				Errors: []rule_tester.InvalidTestCaseError{
+					unsupportedError("Atomics.add", "8.10.0", "8.0.0", 1, 48, 1, 54),
+					unsupportedError("Atomics.add", "8.10.0", "8.0.0", 1, 48, 1, 54),
+				},
+			},
+			{
+				Code:            "const a0 = Object; const a1 = flag ? a0 : a0; const a2 = flag ? a1 : a1; a2.hasOwn({}, 'k');",
+				FileName:        "enabled_duplicates.ts",
+				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+				Options:         map[string]any{"version": ">=16.0.0"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					unsupportedError("Object.hasOwn", "16.9.0", ">=16.0.0", 1, 74, 1, 83),
+					unsupportedError("Object.hasOwn", "16.9.0", ">=16.0.0", 1, 74, 1, 83),
+					unsupportedError("Object.hasOwn", "16.9.0", ">=16.0.0", 1, 74, 1, 83),
+					unsupportedError("Object.hasOwn", "16.9.0", ">=16.0.0", 1, 74, 1, 83),
+				},
+			},
+		},
+	)
 }
