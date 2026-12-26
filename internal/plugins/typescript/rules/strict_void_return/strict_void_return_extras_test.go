@@ -6,10 +6,18 @@
 package strict_void_return
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	lintprogram "github.com/web-infra-dev/rslint/internal/program"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestStrictVoidReturnExtras(t *testing.T) {
@@ -660,5 +668,138 @@ const obj: { cb: () => void } = {
 `, Errors: []rule_tester.InvalidTestCaseError{
 			{MessageId: "nonVoidReturn", Line: 4, Column: 5},
 		}},
+		// ---- Edge lock-ins: super() call and generic callable expecting void callback ----
+		{Code: `
+class Base { constructor(cb: () => void) {} }
+class Derived extends Base {
+  constructor() {
+    super(() => 1);
+  }
+}
+`, Errors: []rule_tester.InvalidTestCaseError{
+			{MessageId: "nonVoidReturn", Line: 5, Column: 17},
+		}},
+		{Code: `
+function invoke<F extends (cb: () => void) => void>(f: F) {
+  f(() => 1);
+}
+`, Errors: []rule_tester.InvalidTestCaseError{
+			{MessageId: "nonVoidReturn", Line: 3, Column: 11},
+		}},
+		// ---- Edge lock-in: shadowed `undefined` holding a non-void function ----
+		{Code: `
+function test(cb: () => void) { cb(); }
+{
+  const undefined = () => 1;
+  test(undefined);
+}
+`, Errors: []rule_tester.InvalidTestCaseError{
+			{MessageId: "nonVoidFunc", Line: 5, Column: 8},
+		}},
+		// ---- Edge lock-in: global Number augmented with call signature ----
+		{Code: `
+export {};
+declare global {
+  interface Number {
+    (): number;
+  }
+}
+const f: () => void = 1;
+`, Errors: []rule_tester.InvalidTestCaseError{
+			{MessageId: "nonVoidFunc", Line: 8, Column: 23},
+		}},
+		// ---- Edge lock-in: logical assignment ??= expecting void callback ----
+		{Code: `
+let cb: (() => void) | undefined;
+cb ??= () => 1;
+`, Errors: []rule_tester.InvalidTestCaseError{
+			{MessageId: "nonVoidReturn", Line: 3, Column: 14},
+		}},
+		// ---- Edge lock-in: comma expression ending in callable ----
+		{Code: `
+declare function run(cb: () => void): void;
+run((0, () => 1));
+`, Errors: []rule_tester.InvalidTestCaseError{
+			{MessageId: "nonVoidFunc", Line: 3, Column: 6},
+		}},
 	})
+}
+
+func BenchmarkStrictVoidReturn(b *testing.B) {
+	var sb strings.Builder
+	sb.WriteString(`
+interface WidgetProps {
+  id: string;
+  count: number;
+  active: boolean;
+  meta: { tag: string };
+  onClick?: () => void;
+}
+declare function Widget(props: WidgetProps): any;
+declare function log(msg: string, count?: number, flag?: boolean): void;
+class Standalone {
+  a = 1;
+  b = 'hello';
+  c = [1, 2, 3];
+  d = { x: 1, y: 2 };
+  m1(x: number) { return x + 1; }
+  m2(s: string) { return s.length; }
+  get prop() { return this.a; }
+  set prop(v: number) { this.a = v; }
+}
+export function exercise(items: number[], s: string, n: number, flag: boolean) {
+  const inst = new Standalone();
+  let total = 0;
+  const untypedArr = [inst, items, s, n, flag, inst.m1, inst.m2];
+  const untypedObj = { a: inst, b: items, c: s, d: n, e: flag, m() { return 1; } };
+  const mapped = items.map(x => x + 1).filter(x => x > 0);
+`)
+	for i := range 60 {
+		fmt.Fprintf(&sb, "  const v%d = %d;\n", i, i)
+		fmt.Fprintf(&sb, "  total += v%d;\n", i)
+		fmt.Fprintf(&sb, "  log('msg', %d, %v);\n", i, i%2 == 0)
+		fmt.Fprintf(&sb, "  const el%d = <Widget id={'w-%d'} count={%d} active={%v} meta={{ tag: 't' }} />;\n", i, i, i, i%2 == 0)
+		fmt.Fprintf(&sb, "  if (el%d) { total += inst.m1(%d); }\n", i, i)
+	}
+	sb.WriteString("  return [total, mapped, untypedArr, untypedObj];\n}\n")
+
+	root := fixtures.GetRootDir()
+	filePath := tspath.ResolvePath(root.Dir, "bench_strict_void_return.tsx")
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{filePath: sb.String()})
+	host := hostfs.CreateCompilerHost(root.Dir, fs)
+	compilerProgram, err := hostfs.CreateProgram(true, fs, root.Dir, "tsconfig.json", host)
+	if err != nil {
+		b.Fatal(err)
+	}
+	sourceFile := compilerProgram.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath))
+	lintPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
+		Programs:         []*lintprogram.Program{lintprogram.NewFromCompiler(compilerProgram)},
+		TargetsByProgram: [][]string{{sourceFile.FileName().AsString()}},
+		SingleThreaded:   true,
+		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+			return []rule.ConfiguredRule{{
+				Name:             StrictVoidReturnRule.Name,
+				Severity:         rule.SeverityError,
+				RequiresTypeInfo: true,
+				Run: func(ctx rule.RuleContext) rule.RuleListeners {
+					return StrictVoidReturnRule.Run(ctx, nil)
+				},
+			}}
+		},
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if _, err := linter.RunLinter(linter.RunLinterOptions{
+			SingleThreaded: true,
+			LintPlan:       lintPlan,
+			Consumer:       rule.DiagnosticConsumer{Demand: rule.EditDemandNone, Report: func(rule.RuleDiagnostic) {}},
+		}); err != nil {
+			b.Fatal(err)
+		}
+	}
 }

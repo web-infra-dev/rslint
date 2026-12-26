@@ -159,10 +159,70 @@ func IsClassImplementsOrInterfaceExtends(node *ast.Node) bool {
 	return false
 }
 
-// CallPredicateArgument resolves an identifier predicate once and maps
-// its parameter to the call argument. A spread at or before the parameter
-// makes the correspondence ambiguous.
-func CallPredicateArgument(tc *checker.Checker, callExpr *ast.CallExpression) (*ast.Node, *checker.TypePredicate) {
+const possiblyNullableCalleeFlags = checker.TypeFlagsUnionOrIntersection |
+	checker.TypeFlagsNullable |
+	checker.TypeFlagsVoid |
+	checker.TypeFlagsInstantiable
+
+func hasPredicateCandidateArg(callExpr *ast.CallExpression) bool {
+	if callExpr == nil || callExpr.Arguments == nil || len(callExpr.Arguments.Nodes) == 0 {
+		return false
+	}
+	if ast.IsSpreadElement(callExpr.Arguments.Nodes[0]) {
+		return false
+	}
+	return callExpr.Expression != nil && callExpr.Expression.Kind != ast.KindImportKeyword
+}
+
+// calleeCallSignatures returns the candidate call signatures of callExpr's
+// callee expression, matching checker.resolveCallExpression's non-null and
+// apparent-type unwrapping. Returns checked=false for super(...) calls and
+// calls inside `with` statements, where GetTypeAtLocation returns errorType
+// even when Checker_getResolvedSignature still resolves the callee signature.
+func calleeCallSignatures(tc *checker.Checker, callExpr *ast.CallExpression) (sigs []*checker.Signature, checked bool) {
+	if callExpr.Expression.Kind == ast.KindSuperKeyword || callExpr.Expression.Flags&ast.NodeFlagsInWithStatement != 0 {
+		return nil, false
+	}
+	calleeType := tc.GetTypeAtLocation(callExpr.Expression)
+	if calleeType == nil || utils.IsTypeAnyType(calleeType) || utils.IsTypeUnknownType(calleeType) {
+		return nil, true
+	}
+	if checker.Type_flags(calleeType)&possiblyNullableCalleeFlags != 0 {
+		calleeType = tc.GetNonNullableType(calleeType)
+	}
+	apparent := tc.GetApparentType(calleeType)
+	return utils.GetCallSignatures(tc, apparent), true
+}
+
+func declMayAssertTruthiness(decl *ast.Node) bool {
+	if decl == nil {
+		return false
+	}
+	// In JS/checkJs files, a JSDoc `@type` / `@typedef` / `@callback` signature
+	// is attached via FunctionLikeData().FullSignature while decl.Type() stays nil.
+	if data := decl.FunctionLikeData(); data != nil && data.FullSignature != nil {
+		return true
+	}
+	typeNode := decl.Type()
+	if typeNode == nil || !ast.IsTypePredicateNode(typeNode) {
+		return false
+	}
+	tp := typeNode.AsTypePredicateNode()
+	return tp.AssertsModifier != nil && tp.Type == nil && !ast.IsThisTypeNode(tp.ParameterName)
+}
+
+// signatureMayAssertTruthiness reports whether sig's declaration carries an
+// explicit `asserts x` (untyped identifier assertion) return type predicate,
+// or a JSDoc FullSignature that may supply one. In TypeScript, assertion
+// predicates are never inferred from function bodies and never synthesized by
+// composite union/intersection signatures, so this AST check is an exact
+// necessary condition that avoids resolving signatures or running TS 5.5 body
+// inference on ordinary calls.
+func signatureMayAssertTruthiness(sig *checker.Signature) bool {
+	return declMayAssertTruthiness(checker.Signature_declaration(sig))
+}
+
+func resolveCallPredicateArgument(tc *checker.Checker, callExpr *ast.CallExpression) (*ast.Node, *checker.TypePredicate) {
 	sig := checker.Checker_getResolvedSignature(tc, callExpr.AsNode(), nil, checker.CheckModeNormal)
 	if sig == nil {
 		return nil, nil
@@ -181,10 +241,43 @@ func CallPredicateArgument(tc *checker.Checker, callExpr *ast.CallExpression) (*
 	return callExpr.Arguments.Nodes[index], pred
 }
 
+// CallPredicateArgument resolves an identifier predicate once and maps
+// its parameter to the call argument. A spread at or before the parameter
+// makes the correspondence ambiguous.
+func CallPredicateArgument(tc *checker.Checker, callExpr *ast.CallExpression) (*ast.Node, *checker.TypePredicate) {
+	if !hasPredicateCandidateArg(callExpr) {
+		return nil, nil
+	}
+	return resolveCallPredicateArgument(tc, callExpr)
+}
+
 // FindTruthinessAssertedArgument returns the argument of an 'asserts x'
 // call. Typed predicates such as 'asserts x is T' assert a different fact.
 func FindTruthinessAssertedArgument(tc *checker.Checker, callExpr *ast.CallExpression) *ast.Node {
-	arg, pred := CallPredicateArgument(tc, callExpr)
+	if !hasPredicateCandidateArg(callExpr) {
+		return nil
+	}
+	// Pure function declarations (`function f(...)`) can only assert truthiness
+	// if one of their declarations carries an explicit `asserts x` return type
+	// (or a JSDoc FullSignature). Checking symbol declarations avoids full
+	// identifier type checking and call-signature resolution on direct calls.
+	// Calls inside `with` bypass both shortcuts because GetTypeAtLocation returns
+	// errorType while Checker_getResolvedSignature still resolves the signature.
+	if callExpr.Expression.Flags&ast.NodeFlagsInWithStatement == 0 {
+		if callExpr.Expression.Kind == ast.KindIdentifier {
+			if sym := tc.GetSymbolAtLocation(callExpr.Expression); sym != nil && sym.Flags() == ast.SymbolFlagsFunction {
+				if decls := sym.Declarations(); len(decls) > 0 && !slices.ContainsFunc(decls, declMayAssertTruthiness) {
+					return nil
+				}
+			}
+		}
+		if sigs, checked := calleeCallSignatures(tc, callExpr); checked {
+			if !slices.ContainsFunc(sigs, signatureMayAssertTruthiness) {
+				return nil
+			}
+		}
+	}
+	arg, pred := resolveCallPredicateArgument(tc, callExpr)
 	if pred != nil && pred.Kind() == checker.TypePredicateKindAssertsIdentifier && pred.Type() == nil {
 		return arg
 	}
