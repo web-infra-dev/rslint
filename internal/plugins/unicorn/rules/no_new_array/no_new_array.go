@@ -6,14 +6,13 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/unicornutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
-	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval/rulectx"
 )
 
 var NoNewArrayRule = rule.Rule{
 	Name:   "unicorn/no-new-array",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		var evaluator *staticeval.StaticStringEvaluator
 		return rule.RuleListeners{
 			ast.KindNewExpression: func(node *ast.Node) {
 				construction := node.AsNewExpression()
@@ -38,11 +37,7 @@ var NoNewArrayRule = rule.Rule{
 						return nil
 					}
 					if argument.Kind != ast.KindSpreadElement {
-						if evaluator == nil {
-							evaluator = staticeval.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
-							evaluator.GlobalAccess = ctx.Globals.Access
-						}
-						value, known := evaluator.EvalControlFlowValue(argument)
+						value, known := rulectx.For(ctx).EvalControlFlowValue(argument)
 						_, number := value.(jsnum.Number)
 						// A number creates holes; an unknown value may be a number.
 						// Built-in values and typeof results that the shared evaluator

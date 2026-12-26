@@ -9,6 +9,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval/rulectx"
 )
 
 // https://github.com/sindresorhus/eslint-plugin-unicorn/blob/v79.0.0/rules/prefer-math-abs.js
@@ -16,13 +17,8 @@ var PreferMathAbsRule = rule.Rule{
 	Name:   "unicorn/prefer-math-abs",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		var evaluator *staticeval.StaticStringEvaluator
 		isBigInt := func(node *ast.Node) bool {
-			if evaluator == nil {
-				evaluator = staticeval.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
-				evaluator.GlobalAccess = ctx.Globals.Access
-			}
-			return canBeBigInt(&ctx, evaluator, node)
+			return canBeBigInt(&ctx, rulectx.For(ctx), node)
 		}
 		return rule.RuleListeners{
 			ast.KindConditionalExpression: func(node *ast.Node) {

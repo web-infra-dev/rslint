@@ -13,13 +13,13 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
 	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval/rulectx"
 )
 
 var NoUselessLengthCheckRule = rule.Rule{
 	Name:   "unicorn/no-useless-length-check",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		var evaluator *staticeval.StaticStringEvaluator
 		return rule.RuleListeners{
 			ast.KindBinaryExpression: func(node *ast.Node) {
 				if !unicornutil.IsLogicalExpression(node) {
@@ -65,10 +65,7 @@ var NoUselessLengthCheckRule = rule.Rule{
 							return
 						}
 						checked = true
-						if evaluator == nil {
-							evaluator = staticeval.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
-							evaluator.GlobalAccess = ctx.Globals.Access
-						}
+						evaluator := rulectx.For(ctx)
 						if leading {
 							safe = true
 							for _, argument := range next.Arguments() {

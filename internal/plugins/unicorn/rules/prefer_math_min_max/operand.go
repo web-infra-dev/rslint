@@ -11,6 +11,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval/rulectx"
 	"github.com/web-infra-dev/rslint/internal/utils/typeutil"
 )
 
@@ -63,8 +64,7 @@ type operandAnalyzer struct {
 
 func (a *operandAnalyzer) evaluator() *staticeval.StaticStringEvaluator {
 	if a.staticEvaluator == nil {
-		a.staticEvaluator = staticeval.NewStaticStringEvaluatorWithReferenceResolver(a.ctx.TypeChecker, a.ctx.SourceFile, a.ctx.Refs)
-		a.staticEvaluator.GlobalAccess = a.ctx.Globals.Access
+		a.staticEvaluator = rulectx.For(*a.ctx)
 	}
 	return a.staticEvaluator
 }

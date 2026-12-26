@@ -8,7 +8,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/scope"
 	"github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
-	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval/rulectx"
 )
 
 // A declaration directly in a function body can share its name with a
@@ -57,7 +57,6 @@ func analyzeFunctionBindings(ctx rule.RuleContext) *functionBindings {
 		}
 	}
 
-	var propertyNames *staticeval.StaticStringEvaluator
 	for _, reference := range manager.References {
 		if !reference.IsValueReference() {
 			continue
@@ -78,11 +77,7 @@ func analyzeFunctionBindings(ctx rule.RuleContext) *functionBindings {
 		if access == nil || !ctx.Refs.IsGlobalReference(id) || bindings.blockCopies.Shadows(reference, manager.Global) {
 			continue
 		}
-		if propertyNames == nil {
-			propertyNames = staticeval.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
-			propertyNames.GlobalAccess = ctx.Globals.Access
-		}
-		if name, ok := propertyNames.EvalAccessExpressionName(access); ok {
+		if name, ok := rulectx.For(ctx).EvalAccessExpressionName(access); ok {
 			bindings.markReassigned(manager.Global.Declarations(name))
 		}
 	}

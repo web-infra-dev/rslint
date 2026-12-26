@@ -9,6 +9,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval/rulectx"
 	testFramework "github.com/web-infra-dev/rslint/internal/utils/test_framework"
 	"github.com/web-infra-dev/rslint/internal/utils/typeutil"
 )
@@ -133,7 +134,7 @@ func newAsymmetricMatcherAnalysis(ctx rule.RuleContext, expect *rstestUtils.Rste
 	return &asymmetricMatcherAnalysis{
 		ctx:                ctx,
 		expect:             expect,
-		stableInitializers: staticeval.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs),
+		stableInitializers: rulectx.For(ctx),
 		callResults:        map[*ast.Node]bool{},
 		visitingValues:     map[*ast.Node]bool{},
 		visitingTypes:      map[*checker.Type]bool{},

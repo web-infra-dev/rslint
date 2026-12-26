@@ -11,6 +11,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval/rulectx"
 )
 
 const expressionWrappers = ast.OEKParentheses | ast.OEKAssertions | ast.OEKExpressionsWithTypeArguments
@@ -19,7 +20,6 @@ var NoRedundantComparisonRule = rule.Rule{
 	Name:   "unicorn/no-redundant-comparison",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		var evaluator *staticeval.StaticStringEvaluator
 		return rule.RuleListeners{ast.KindBinaryExpression: func(node *ast.Node) {
 			if !isLogicalAnd(node) || isLogicalAnd(utils.ESTreeParent(node)) {
 				return
@@ -30,10 +30,7 @@ var NoRedundantComparisonRule = rule.Rule{
 			if len(conditions.comparisons) == 0 || (len(conditions.equalities) == 0 && len(conditions.inequalities) == 0) {
 				return
 			}
-			if evaluator == nil {
-				evaluator = staticeval.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
-				evaluator.GlobalAccess = ctx.Globals.Access
-			}
+			evaluator := rulectx.For(ctx)
 			for _, operand := range conditions.analyzedOperands {
 				if evaluator.HasSideEffect(operand, false) || containsTaggedTemplate(operand) {
 					return

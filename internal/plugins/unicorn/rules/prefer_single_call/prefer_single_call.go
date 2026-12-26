@@ -10,6 +10,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval/rulectx"
 )
 
 //go:embed prefer_single_call.schema.json
@@ -29,7 +30,6 @@ var PreferSingleCallRule = rule.Rule{
 				}
 			}
 		}
-		var evaluator *staticeval.StaticStringEvaluator
 
 		return rule.RuleListeners{ast.KindCallExpression: func(node *ast.Node) {
 			second, ok := matchCall(node)
@@ -73,11 +73,7 @@ var PreferSingleCallRule = rule.Rule{
 				if blocked {
 					return
 				}
-				if evaluator == nil {
-					evaluator = staticeval.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
-					evaluator.GlobalAccess = ctx.Globals.Access
-				}
-				suggest = needsSuggestion(ctx, evaluator, first, second)
+				suggest = needsSuggestion(ctx, rulectx.For(ctx), first, second)
 			}
 
 			buildFixes := func() []rule.RuleFix {

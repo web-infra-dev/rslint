@@ -11,6 +11,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/regexputil"
 	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval/rulectx"
 )
 
 // https://eslint.org/docs/latest/rules/prefer-named-capture-group
@@ -46,18 +47,14 @@ var PreferNamedCaptureGroupRule = rule.Rule{
 		var eval *staticeval.StaticStringEvaluator
 		getEval := func() *staticeval.StaticStringEvaluator {
 			if eval == nil {
-				eval = staticeval.NewStaticStringEvaluatorWithoutScope()
+				eval = rulectx.WithoutScope(ctx)
 			}
 			return eval
 		}
 		var aliasEval *staticeval.StaticStringEvaluator
 		getAliasEval := func() *staticeval.StaticStringEvaluator {
 			if aliasEval == nil {
-				aliasEval = staticeval.NewStaticStringEvaluatorWithReferenceResolver(
-					ctx.TypeChecker,
-					ctx.SourceFile,
-					ctx.Refs,
-				)
+				aliasEval = rulectx.For(ctx)
 			}
 			return aliasEval
 		}

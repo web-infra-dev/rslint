@@ -9,6 +9,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
 	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval/rulectx"
 )
 
 const messageID = "no-unnecessary-string-trim"
@@ -38,7 +39,6 @@ var NoUnnecessaryStringTrimRule = rule.Rule{
 			Methods: []string{"startsWith", "endsWith"}, MaximumArguments: &one, RejectSpreadElement: true,
 		}
 		trimOptions := unicornutil.DotMethodCallOptions{Method: "trim", ArgumentsLength: &zero}
-		var evaluator *staticeval.StaticStringEvaluator
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
 				search, ok := unicornutil.MatchDotMethodCall(node, searchOptions)
@@ -54,13 +54,6 @@ var NoUnnecessaryStringTrimRule = rule.Rule{
 					return
 				}
 
-				getEvaluator := func() *staticeval.StaticStringEvaluator {
-					if evaluator == nil {
-						evaluator = staticeval.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
-						evaluator.GlobalAccess = ctx.Globals.Access
-					}
-					return evaluator
-				}
 				replacement, message, trimOpposite := "trimStart", trimStartMessage, strings.TrimRightFunc
 				if search.Property.Text() == "endsWith" {
 					replacement, message, trimOpposite = "trimEnd", trimEndMessage, strings.TrimLeftFunc
@@ -69,15 +62,18 @@ var NoUnnecessaryStringTrimRule = rule.Rule{
 					argument := ast.SkipOuterExpressions(args[0], ast.OEKAll)
 					text, known := utils.GetStaticStringLiteralValue(argument)
 					if !known {
-						text, known = staticSearchString(getEvaluator(), argument)
+						text, known = staticSearchString(rulectx.For(ctx), argument)
 					}
 					if !known || text != trimOpposite(text, ecmascript.IsWhiteSpaceOrLineTerminator) {
 						return
 					}
 				}
-				if unicornutil.IsKnownNonStringWithAnnotations(ctx, trim.Object) ||
-					isStaticNonString(ctx.SourceFile, getEvaluator(), receiver) ||
-					hasNonStringReceiver(ctx, getEvaluator(), receiver) {
+				if unicornutil.IsKnownNonStringWithAnnotations(ctx, trim.Object) {
+					return
+				}
+				evaluator := rulectx.For(ctx)
+				if isStaticNonString(ctx.SourceFile, evaluator, receiver) ||
+					hasNonStringReceiver(ctx, evaluator, receiver) {
 					return
 				}
 				ctx.ReportNodeWithDeferredFixes(trim.Property, message, func() []rule.RuleFix {

@@ -9,13 +9,13 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval/rulectx"
 )
 
 var NoConstantZeroExpressionRule = rule.Rule{
 	Name:   "unicorn/no-constant-zero-expression",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		var evaluator *staticeval.StaticStringEvaluator
 		return rule.RuleListeners{ast.KindBinaryExpression: func(node *ast.Node) {
 			binary := node.AsBinaryExpression()
 			switch binary.OperatorToken.Kind {
@@ -39,10 +39,7 @@ var NoConstantZeroExpressionRule = rule.Rule{
 				if utils.HasCommentInSpan(ctx.Comments.All(), span.Pos(), span.End()) || !withinEvaluationBudget(ctx, node) {
 					return nil
 				}
-				if evaluator == nil {
-					evaluator = staticeval.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
-					evaluator.GlobalAccess = ctx.Globals.Access
-				}
+				evaluator := rulectx.For(ctx)
 				value, known := evaluator.EvalControlFlowValue(node)
 				number, numeric := value.(jsnum.Number)
 				// Object.is(value, 0) rejects negative zero as well as NaN.

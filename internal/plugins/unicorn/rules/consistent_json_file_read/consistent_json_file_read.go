@@ -10,6 +10,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
 	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval/rulectx"
 )
 
 //go:embed consistent_json_file_read.schema.json
@@ -37,13 +38,8 @@ var ConsistentJSONFileReadRule = rule.Rule{
 		preferBuffer := len(options) != 0 && options[0] == "buffer"
 		one := 1
 		parseOptions := unicornutil.DotMethodCallOptions{Method: "parse", ArgumentsLength: &one, RejectSpreadElement: true}
-		var evaluator *staticeval.StaticStringEvaluator
 		getEvaluator := func() *staticeval.StaticStringEvaluator {
-			if evaluator == nil {
-				evaluator = staticeval.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
-				evaluator.GlobalAccess = ctx.Globals.Access
-			}
-			return evaluator
+			return rulectx.For(ctx)
 		}
 
 		return rule.RuleListeners{
@@ -88,7 +84,7 @@ var ConsistentJSONFileReadRule = rule.Rule{
 				ctx.ReportNodeWithDeferredFixes(encoding, message, func() []rule.RuleFix {
 					// Folding can treat Object.freeze and similar calls as pass-through.
 					// Their effects still matter when the argument itself is removed.
-					if evaluator.HasSideEffect(encoding, false) {
+					if getEvaluator().HasSideEffect(encoding, false) {
 						return nil
 					}
 					if preferBuffer {

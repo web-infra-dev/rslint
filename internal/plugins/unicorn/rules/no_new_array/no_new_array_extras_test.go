@@ -109,6 +109,13 @@ func TestNoNewArrayExpressions(t *testing.T) {
 			arrayCase("const view = <div>{new Array('x')}</div>;", "file.tsx", 1, 20, 1, 34, "const view = <div>{['x']}</div>;", ""),
 			arrayCase("new Array(/** @type {string} */ ('x'));", "file.js", 1, 1, 1, 39, "", ""),
 			arrayCase("new (/** @type {ArrayConstructor} */ (Array))('x');", "file.js", 1, 1, 1, 51, "", ""),
+			// Computed class member names evaluate before static blocks, so
+			// sizes[ops[0]](3) mutates sizes before alias[pop]() mutates ops;
+			// +sizes is 3 (a number), so new Array(+sizes || 'empty') must not autofix.
+			arrayCase(
+				"const ops = ['push'];\nconst alias = ops;\nconst pop = 'pop';\nconst sizes = [];\nclass C {\n  static { alias[pop](); }\n  [sizes[ops[0]](3)]() {}\n}\nnew Array(+sizes || 'empty');",
+				"file.js", 9, 1, 9, 29, "", "",
+			),
 			{
 				Code: "new Array(new Array('x'));", FileName: "file.js",
 				Errors: []rule_tester.InvalidTestCaseError{

@@ -11,6 +11,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
 	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval/rulectx"
 )
 
 var (
@@ -24,7 +25,6 @@ var PreferStringSliceRule = rule.Rule{
 	Name:   "unicorn/prefer-string-slice",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		var evaluator *staticeval.StaticStringEvaluator
 		return rule.RuleListeners{ast.KindCallExpression: func(node *ast.Node) {
 			call, ok := unicornutil.MatchDotMethodCall(node, unicornutil.DotMethodCallOptions{
 				Methods: []string{"substr", "substring"}, AllowOptionalCall: true, AllowOptionalMember: true,
@@ -54,10 +54,7 @@ var PreferStringSliceRule = rule.Rule{
 						return nil
 					}
 				}
-				if evaluator == nil {
-					evaluator = staticeval.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
-					evaluator.GlobalAccess = ctx.Globals.Access
-				}
+				evaluator := rulectx.For(ctx)
 
 				// Replacing an argument includes its parentheses; abort the whole
 				// fix if that replacement would discard a comment.

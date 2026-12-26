@@ -7,7 +7,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
-	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval/rulectx"
 	"github.com/web-infra-dev/rslint/internal/utils/typeutil"
 )
 
@@ -58,7 +58,6 @@ var AwaitThenableRule = rule.CreateRule(rule.Rule{
 	Schema:           rule.EmptyArraySchema,
 	RequiresTypeInfo: true,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		var evaluator *staticeval.StaticStringEvaluator
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
 				call := node.AsCallExpression()
@@ -68,11 +67,7 @@ var AwaitThenableRule = rule.CreateRule(rule.Rule{
 				}
 				method, known := utils.AccessExpressionStaticName(callee)
 				if !known {
-					if evaluator == nil {
-						evaluator = staticeval.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
-						evaluator.GlobalAccess = ctx.Globals.Access
-					}
-					method, _ = evaluator.EvalAccessExpressionName(callee)
+					method, _ = rulectx.For(ctx).EvalAccessExpressionName(callee)
 				}
 				switch method {
 				case "all", "allSettled", "any", "race":
