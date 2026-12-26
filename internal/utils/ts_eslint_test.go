@@ -1253,3 +1253,351 @@ type TUnion = { a: number; b: boolean; c: Date } | { d: RegExp; e: Map<string, n
 		}
 	})
 }
+
+func TestIsUnsafeAssignment(t *testing.T) {
+	t.Parallel()
+
+	code := `
+interface Box<T> { value: T }
+interface OtherBox<T> { value: T }
+interface Pair<A, B> { first: A; second: B }
+
+type TAny = any;
+type TUnknown = unknown;
+type TString = string;
+type TNumber = number;
+type TStringOrNumber = string | number;
+
+type BoxAny = Box<any>;
+type BoxString = Box<string>;
+type BoxNumber = Box<number>;
+type BoxStringOrNumber = Box<string | number>;
+type OtherBoxString = OtherBox<string>;
+type NestedBoxAny = Box<Box<any>>;
+type NestedBoxString = Box<Box<string>>;
+type NestedBoxNumber = Box<Box<number>>;
+
+type SelfFirst = Box<SelfFirst>;
+type SelfSecond = Box<SelfSecond>;
+
+type MutualFirstA = Box<MutualFirstB>;
+type MutualFirstB = Box<MutualFirstA>;
+type MutualSecondA = Box<MutualSecondB>;
+type MutualSecondB = Box<MutualSecondA>;
+
+type TripleFirstA = Box<TripleFirstB>;
+type TripleFirstB = Box<TripleFirstC>;
+type TripleFirstC = Box<TripleFirstA>;
+type TripleSecondA = Box<TripleSecondB>;
+type TripleSecondB = Box<TripleSecondC>;
+type TripleSecondC = Box<TripleSecondA>;
+
+type CycleUnsafe = Pair<CycleUnsafe, any>;
+type CycleSafe = Pair<CycleSafe, number>;
+type CycleTarget = Pair<CycleTarget, string>;
+type CycleWideTarget = Pair<CycleWideTarget, string | number>;
+
+type SharedDagSource = Pair<Box<Box<string>>, Box<Box<string>>>;
+type SharedDagTarget = Pair<Box<Box<number>>, Box<Box<number>>>;
+
+type MapAnyAny = Map<any, any>;
+type MapStringNumber = Map<string, number>;
+const emptyMap = new Map();
+`
+	sf, tc, done := compileTestProgramForTypes(t, code)
+	defer done()
+
+	types := make(map[string]*checker.Type)
+	var newMapExpr *ast.Node
+	for _, stmt := range sf.Statements.Nodes {
+		switch stmt.Kind {
+		case ast.KindTypeAliasDeclaration:
+			d := stmt.AsTypeAliasDeclaration()
+			types[d.Name().Text()] = tc.GetTypeFromTypeNode(d.Type)
+		case ast.KindVariableStatement:
+			for _, decl := range stmt.AsVariableStatement().DeclarationList.AsVariableDeclarationList().Declarations.Nodes {
+				vd := decl.AsVariableDeclaration()
+				if vd.Name().Text() == "emptyMap" {
+					newMapExpr = vd.Initializer
+				}
+			}
+		}
+	}
+	if newMapExpr == nil {
+		t.Fatal("failed to locate emptyMap initializer")
+	}
+
+	tests := []struct {
+		name       string
+		sender     string
+		receiver   string
+		senderNode *ast.Node
+		wantUnsafe bool
+	}{
+		{name: "identical", sender: "TString", receiver: "TString", wantUnsafe: false},
+		{name: "any_to_string", sender: "TAny", receiver: "TString", wantUnsafe: true},
+		{name: "any_to_unknown", sender: "TAny", receiver: "TUnknown", wantUnsafe: false},
+		{name: "any_to_any", sender: "TAny", receiver: "TAny", wantUnsafe: false},
+		{name: "non_reference_safe", sender: "TNumber", receiver: "TStringOrNumber", wantUnsafe: false},
+		{name: "different_target", sender: "BoxString", receiver: "OtherBoxString", wantUnsafe: false},
+		{name: "one_level_safe", sender: "BoxString", receiver: "BoxStringOrNumber", wantUnsafe: false},
+		{name: "one_level_unsafe", sender: "BoxAny", receiver: "BoxString", wantUnsafe: true},
+		{name: "nested_unsafe", sender: "NestedBoxAny", receiver: "NestedBoxString", wantUnsafe: true},
+		{name: "nested_safe", sender: "NestedBoxString", receiver: "NestedBoxNumber", wantUnsafe: false},
+		{name: "self_recursive_generic", sender: "SelfFirst", receiver: "SelfSecond", wantUnsafe: false},
+		{name: "mutual_recursive_generic", sender: "MutualFirstA", receiver: "MutualSecondA", wantUnsafe: false},
+		{name: "triple_recursive_generic", sender: "TripleFirstA", receiver: "TripleSecondA", wantUnsafe: false},
+		{name: "recursive_with_unsafe_sibling", sender: "CycleUnsafe", receiver: "CycleTarget", wantUnsafe: true},
+		{name: "recursive_with_safe_sibling", sender: "CycleSafe", receiver: "CycleWideTarget", wantUnsafe: false},
+		{name: "shared_dag_siblings", sender: "SharedDagSource", receiver: "SharedDagTarget", wantUnsafe: false},
+		{name: "empty_new_map_special_case", sender: "MapAnyAny", receiver: "MapStringNumber", senderNode: newMapExpr, wantUnsafe: false},
+		{name: "map_any_without_new_map_node", sender: "MapAnyAny", receiver: "MapStringNumber", wantUnsafe: true},
+	}
+
+	for _, tt := range tests {
+		s := types[tt.sender]
+		r := types[tt.receiver]
+		if s == nil || r == nil {
+			t.Fatalf("%s: missing types for %s -> %s", tt.name, tt.sender, tt.receiver)
+		}
+		gotR, gotS, gotUnsafe := IsUnsafeAssignment(s, r, tc, tt.senderNode)
+		if gotUnsafe != tt.wantUnsafe {
+			t.Errorf("%s: IsUnsafeAssignment(%s, %s) unsafe = %v, want %v", tt.name, tt.sender, tt.receiver, gotUnsafe, tt.wantUnsafe)
+			continue
+		}
+		if tt.wantUnsafe {
+			if gotR != r || gotS != s {
+				t.Errorf("%s: IsUnsafeAssignment(%s, %s) returned (%v, %v), want outer (%v, %v)", tt.name, tt.sender, tt.receiver, gotR, gotS, r, s)
+			}
+		} else if gotR != nil || gotS != nil {
+			t.Errorf("%s: IsUnsafeAssignment(%s, %s) returned non-nil types on safe result", tt.name, tt.sender, tt.receiver)
+		}
+	}
+}
+
+func TestDiscriminateAnyType(t *testing.T) {
+	t.Parallel()
+
+	code := `
+interface SelfThenable {
+	then(onFulfilled: (value: SelfThenable) => void): void;
+}
+interface MutualFirst {
+	then(onFulfilled: (value: MutualSecond) => void): void;
+}
+interface MutualSecond {
+	then(onFulfilled: (value: MutualFirst) => void): void;
+}
+interface TripleFirst {
+	then(onFulfilled: (value: TripleSecond) => void): void;
+}
+interface TripleSecond {
+	then(onFulfilled: (value: TripleThird) => void): void;
+}
+interface TripleThird {
+	then(onFulfilled: (value: TripleFirst) => void): void;
+}
+interface AnyThenable {
+	then(onFulfilled: (value: any) => void): void;
+}
+interface StringThenable {
+	then(onFulfilled: (value: string) => void): void;
+}
+interface NestedAnyThenable {
+	then(onFulfilled: (value: AnyThenable) => void): void;
+}
+interface UnionSelfThenable {
+	then(onFulfilled: (value: UnionSelfThenable | string) => void): void;
+}
+type Payload = Promise<any> & { then: any };
+
+declare const vAny: any;
+declare const vAnyArray: any[];
+declare const vReadonlyAnyArray: readonly any[];
+declare const vString: string;
+declare const vNumber: number;
+declare const vObject: { a: number };
+declare const vUnion: string | number;
+declare const vPromiseAny: Promise<any>;
+declare const vPromiseLikeAny: PromiseLike<any>;
+declare const vPromiseAnyOrPromiseLikeAny: Promise<any> | PromiseLike<any>;
+declare const vPromiseAnyOrAny: Promise<any> | any;
+declare const vSharedAnyUnion: Promise<Payload> | PromiseLike<any>;
+declare const vPromiseString: Promise<string>;
+declare const vPromiseNestedAny: Promise<Promise<any>>;
+declare const vPromiseAnyArray: Promise<any[]>;
+declare const vPromiseUnionAny: Promise<string> | Promise<any>;
+declare const vPromiseUnionSafe: Promise<string> | Promise<number>;
+declare const vSelfThenable: SelfThenable;
+declare const vMutualThenable: MutualFirst;
+declare const vTripleThenable: TripleFirst;
+declare const vAnyThenable: AnyThenable;
+declare const vStringThenable: StringThenable;
+declare const vNestedAnyThenable: NestedAnyThenable;
+declare const vUnionSelfThenable: UnionSelfThenable;
+`
+	sf, tc, done := compileTestProgramForTypes(t, code)
+	defer done()
+
+	nodes := make(map[string]*ast.Node)
+	types := make(map[string]*checker.Type)
+	for _, stmt := range sf.Statements.Nodes {
+		if stmt.Kind != ast.KindVariableStatement {
+			continue
+		}
+		for _, decl := range stmt.AsVariableStatement().DeclarationList.AsVariableDeclarationList().Declarations.Nodes {
+			vd := decl.AsVariableDeclaration()
+			name := vd.Name().Text()
+			nodes[name] = vd.Name()
+			types[name] = tc.GetTypeAtLocation(vd.Name())
+		}
+	}
+
+	// Verify exact expected classification on non-circular cases and parity
+	// with an eager-visited reference on all cases (including recursive thenables).
+	var refDiscriminate func(*checker.Type, *ast.Node, *Set[*checker.Type]) DiscriminatedAnyType
+	refDiscriminate = func(typ *checker.Type, node *ast.Node, visited *Set[*checker.Type]) DiscriminatedAnyType {
+		if visited.Has(typ) {
+			return DiscriminatedAnyTypeSafe
+		}
+		visited.Add(typ)
+		if IsTypeAnyType(typ) {
+			return DiscriminatedAnyTypeAny
+		}
+		if IsTypeAnyArrayType(typ, tc) {
+			return DiscriminatedAnyTypeAnyArray
+		}
+		if TypeRecurser(typ, func(part *checker.Type) bool {
+			if !IsThenableType(tc, node, part) {
+				return false
+			}
+			awaited := checker.Checker_getAwaitedType(tc, part)
+			if awaited == nil {
+				return false
+			}
+			return refDiscriminate(awaited, node, visited) == DiscriminatedAnyTypeAny
+		}) {
+			return DiscriminatedAnyTypePromiseAny
+		}
+		return DiscriminatedAnyTypeSafe
+	}
+
+	expected := map[string]DiscriminatedAnyType{
+		"vAny":               DiscriminatedAnyTypeAny,
+		"vAnyArray":          DiscriminatedAnyTypeAnyArray,
+		"vReadonlyAnyArray":  DiscriminatedAnyTypeAnyArray,
+		"vString":            DiscriminatedAnyTypeSafe,
+		"vNumber":            DiscriminatedAnyTypeSafe,
+		"vObject":            DiscriminatedAnyTypeSafe,
+		"vUnion":                      DiscriminatedAnyTypeSafe,
+		"vPromiseAny":                 DiscriminatedAnyTypePromiseAny,
+		"vPromiseLikeAny":             DiscriminatedAnyTypePromiseAny,
+		"vPromiseAnyOrPromiseLikeAny": DiscriminatedAnyTypePromiseAny,
+		"vPromiseAnyOrAny":            DiscriminatedAnyTypeAny,
+		"vSharedAnyUnion":             DiscriminatedAnyTypeSafe,
+		"vPromiseString":              DiscriminatedAnyTypeSafe,
+		"vPromiseNestedAny":  DiscriminatedAnyTypePromiseAny,
+		"vPromiseAnyArray":   DiscriminatedAnyTypeSafe,
+		"vPromiseUnionAny":   DiscriminatedAnyTypePromiseAny,
+		"vPromiseUnionSafe":  DiscriminatedAnyTypeSafe,
+		"vAnyThenable":       DiscriminatedAnyTypePromiseAny,
+		"vStringThenable":    DiscriminatedAnyTypeSafe,
+		"vNestedAnyThenable": DiscriminatedAnyTypePromiseAny,
+	}
+
+	for name, typ := range types {
+		node := nodes[name]
+		got := DiscriminateAnyType(typ, tc, node)
+		ref := refDiscriminate(typ, node, NewSetFromItems[*checker.Type]())
+		if got != ref {
+			t.Errorf("DiscriminateAnyType(%s) = %v, reference = %v", name, got, ref)
+		}
+		if want, ok := expected[name]; ok && got != want {
+			t.Errorf("DiscriminateAnyType(%s) = %v, want %v", name, got, want)
+		}
+	}
+}
+
+func BenchmarkIsUnsafeAssignment(b *testing.B) {
+	code := `
+interface Box<T> { value: T }
+interface OtherBox<T> { value: T }
+type TAny = any;
+type TString = string;
+type TNumber = number;
+type TStringOrNumber = string | number;
+type BoxString = Box<string>;
+type BoxStringOrNumber = Box<string | number>;
+type OtherBoxString = OtherBox<string>;
+`
+	sf, tc, done := compileTestProgramForTypes(b, code)
+	defer done()
+
+	types := make(map[string]*checker.Type)
+	for _, stmt := range sf.Statements.Nodes {
+		if stmt.Kind == ast.KindTypeAliasDeclaration {
+			d := stmt.AsTypeAliasDeclaration()
+			types[d.Name().Text()] = tc.GetTypeFromTypeNode(d.Type)
+		}
+	}
+
+	cases := []struct {
+		name     string
+		sender   string
+		receiver string
+	}{
+		{"non_reference", "TNumber", "TStringOrNumber"},
+		{"any_to_string", "TAny", "TString"},
+		{"different_target", "BoxString", "OtherBoxString"},
+		{"one_level_generic", "BoxString", "BoxStringOrNumber"},
+	}
+	for _, tcCase := range cases {
+		s, r := types[tcCase.sender], types[tcCase.receiver]
+		b.Run(tcCase.name, func(b *testing.B) {
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				_, _, _ = IsUnsafeAssignment(s, r, tc, nil)
+			}
+		})
+	}
+}
+
+func BenchmarkDiscriminateAnyType(b *testing.B) {
+	code := `
+declare const vAny: any;
+declare const vAnyArray: any[];
+declare const vNumber: number;
+declare const vObject: { a: number; b: string };
+declare const vPromiseString: Promise<string>;
+declare const vPromiseAny: Promise<any>;
+`
+	sf, tc, done := compileTestProgramForTypes(b, code)
+	defer done()
+
+	nodes := make(map[string]*ast.Node)
+	types := make(map[string]*checker.Type)
+	for _, stmt := range sf.Statements.Nodes {
+		if stmt.Kind != ast.KindVariableStatement {
+			continue
+		}
+		for _, decl := range stmt.AsVariableStatement().DeclarationList.AsVariableDeclarationList().Declarations.Nodes {
+			vd := decl.AsVariableDeclaration()
+			name := vd.Name().Text()
+			nodes[name] = vd.Name()
+			types[name] = tc.GetTypeAtLocation(vd.Name())
+		}
+	}
+
+	cases := []string{"vAny", "vAnyArray", "vNumber", "vObject", "vPromiseString", "vPromiseAny"}
+	for _, name := range cases {
+		typ, node := types[name], nodes[name]
+		b.Run(name, func(b *testing.B) {
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				_ = DiscriminateAnyType(typ, tc, node)
+			}
+		})
+	}
+}
