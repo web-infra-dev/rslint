@@ -96,6 +96,78 @@ func GetConstrainedTypeAtLocation(typeChecker *checker.Checker, node *ast.Node) 
 	return nodeType
 }
 
+const (
+	stringTypeTrue           = -1
+	stringTypeFalsePerm      = -2
+	stringTypeVisiting       = -3
+	recursiveStringTypeFlags = checker.TypeFlagsTypeParameter | checker.TypeFlagsUnion | checker.TypeFlagsIntersection
+)
+
+// stringTypeMemo tracks cycle detection and memoization for recursive
+// IsStringTypeName evaluations. entries maps each visited recursive type to:
+//   - stringTypeTrue (-1): finalized true
+//   - stringTypeFalsePerm (-2): finalized false (independent of active cycles)
+//   - stringTypeVisiting (-3): active on the current recursion stack
+//   - >= 0: tentatively false at that epoch; valid while equal to epoch, and
+//     invalidated in O(1) whenever any cycle target resolves to true and
+//     increments epoch.
+type stringTypeMemo struct {
+	entries      map[*checker.Type]int
+	cycleTargets map[*checker.Type]struct{}
+	epoch        int
+}
+
+func fastPrimitiveTypeName(typeChecker *checker.Checker, t *checker.Type, flags checker.TypeFlags) (string, bool) {
+	// Fast-path verified primitive/intrinsic flags whose TypeToString output is
+	// fixed in tsgo's nodebuilder before any alias check. TypeFlagsAny is
+	// deliberately excluded because it covers aliased `any`, `unresolved`, and
+	// `intrinsic` marker types that serialize differently.
+	switch flags {
+	case checker.TypeFlagsUnknown:
+		return "unknown", true
+	case checker.TypeFlagsNumber:
+		return "number", true
+	case checker.TypeFlagsBigInt:
+		return "bigint", true
+	case checker.TypeFlagsVoid:
+		return "void", true
+	case checker.TypeFlagsUndefined:
+		return "undefined", true
+	case checker.TypeFlagsNull:
+		return "null", true
+	case checker.TypeFlagsNever:
+		return "never", true
+	case checker.TypeFlagsESSymbol:
+		return "symbol", true
+	case checker.TypeFlagsNonPrimitive:
+		return "object", true
+	case checker.TypeFlagsBoolean | checker.TypeFlagsUnion:
+		if checker.Type_alias(t) == nil {
+			return "boolean", true
+		}
+		return typeChecker.TypeToString(t), true
+	}
+	return "", false
+}
+
+func typeParameterConstraintType(typeChecker *checker.Checker, t *checker.Type) *checker.Type {
+	// `type.getConstraint()` method doesn't return the constraint type of
+	// the type parameter for some reason. So this gets the constraint type
+	// via AST.
+	symbol := checker.Type_symbol(t)
+	if symbol == nil {
+		return nil
+	}
+	decls := symbol.Declarations()
+	if len(decls) > 0 && ast.IsTypeParameterDeclaration(decls[0]) {
+		typeParamDecl := decls[0].AsTypeParameterDeclaration()
+		if typeParamDecl.Constraint != nil {
+			return checker.Checker_getTypeFromTypeNode(typeChecker, typeParamDecl.Constraint)
+		}
+	}
+	return nil
+}
+
 /**
  * Get the type name of a given type.
  * @param typeChecker The context sensitive TypeScript TypeChecker.
@@ -105,26 +177,51 @@ func GetTypeName(
 	typeChecker *checker.Checker,
 	t *checker.Type,
 ) string {
+	if t == nil {
+		return typeChecker.TypeToString(t)
+	}
+	flags := checker.Type_flags(t)
+
 	// It handles `string` and string literal types as string.
-	if checker.Type_flags(t)&checker.TypeFlagsStringLike != 0 {
+	if flags&checker.TypeFlagsStringLike != 0 {
 		return "string"
 	}
 
+	if name, ok := fastPrimitiveTypeName(typeChecker, t, flags); ok {
+		return name
+	}
+
 	// If the type is a type parameter which extends primitive string types,
-	// but it was not recognized as a string like. So check the constraint
-	// type of the type parameter.
-	if IsTypeParameter(t) {
-		// `type.getConstraint()` method doesn't return the constraint type of
-		// the type parameter for some reason. So this gets the constraint type
-		// via AST.
-		symbol := checker.Type_symbol(t)
-		decls := symbol.Declarations()
-		if len(decls) > 0 {
-			if ast.IsTypeParameterDeclaration(decls[0]) {
-				typeParamDecl := decls[0].AsTypeParameterDeclaration()
-				if typeParamDecl.Constraint != nil {
-					return GetTypeName(typeChecker, checker.Checker_getTypeFromTypeNode(typeChecker, typeParamDecl.Constraint))
+	// follow its constraint chain iteratively while guarding against circular
+	// constraints (`T extends T`, `T extends U, U extends T`).
+	if flags&checker.TypeFlagsTypeParameter != 0 {
+		orig := t
+		var seen map[*checker.Type]struct{}
+		for hops := 0; flags&checker.TypeFlagsTypeParameter != 0; hops++ {
+			constraint := typeParameterConstraintType(typeChecker, t)
+			if constraint == nil {
+				return typeChecker.TypeToString(t)
+			}
+			if constraint == t {
+				return typeChecker.TypeToString(orig)
+			}
+			if hops > 0 {
+				if seen == nil {
+					seen = make(map[*checker.Type]struct{}, 4)
+					seen[orig] = struct{}{}
 				}
+				if _, dup := seen[constraint]; dup {
+					return typeChecker.TypeToString(orig)
+				}
+				seen[t] = struct{}{}
+			}
+			t = constraint
+			flags = checker.Type_flags(t)
+			if flags&checker.TypeFlagsStringLike != 0 {
+				return "string"
+			}
+			if name, ok := fastPrimitiveTypeName(typeChecker, t, flags); ok {
+				return name
 			}
 		}
 	}
@@ -133,21 +230,257 @@ func GetTypeName(
 	// return `string`. For example:
 	// - `"a" | "b"` is string.
 	// - `string | string[]` is not string.
-	if IsUnionType(t) && Every(UnionTypeParts(t), func(t *checker.Type) bool {
-		return GetTypeName(typeChecker, t) == "string"
-	}) {
-		return "string"
+	if flags&checker.TypeFlagsUnion != 0 {
+		var memo stringTypeMemo
+		if allUnionPartsStringTypeName(typeChecker, UnionTypeParts(t), &memo) {
+			return "string"
+		}
 	}
 
 	// If the type is an intersection and a type in the intersection is string
 	// like, return `string`. For example: `string & {__htmlEscaped: void}`
-	if IsIntersectionType(t) && Some(IntersectionTypeParts(t), func(t *checker.Type) bool {
-		return GetTypeName(typeChecker, t) == "string"
-	}) {
-		return "string"
+	if flags&checker.TypeFlagsIntersection != 0 {
+		var memo stringTypeMemo
+		if someIntersectionPartStringTypeName(typeChecker, IntersectionTypeParts(t), &memo) {
+			return "string"
+		}
 	}
 
 	return typeChecker.TypeToString(t)
+}
+
+func allUnionPartsStringTypeName(typeChecker *checker.Checker, parts []*checker.Type, memo *stringTypeMemo) bool {
+	for _, part := range parts {
+		if ok, _ := isStringTypeNameRec(typeChecker, part, memo); !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func someIntersectionPartStringTypeName(typeChecker *checker.Checker, parts []*checker.Type, memo *stringTypeMemo) bool {
+	for _, part := range parts {
+		if ok, _ := isStringTypeNameRec(typeChecker, part, memo); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// symbolMayPrintAsString reports whether a symbol can serialize to `"string"`
+// in TypeToString — either directly named `string`, or an anonymous class
+// expression (`InternalSymbolNameClass`) or default export
+// (`InternalSymbolNameDefault`) whose display name is derived from its binding
+// or declaration name.
+func symbolMayPrintAsString(sym *ast.Symbol) bool {
+	if sym == nil {
+		return false
+	}
+	name := sym.Name()
+	return name == "string" || name == ast.InternalSymbolNameClass || name == ast.InternalSymbolNameDefault
+}
+
+// IsStringTypeName reports whether GetTypeName(typeChecker, t) == "string"
+// without serializing unrelated non-string types via TypeToString.
+//
+// Cycle and diamond tracking state is allocated lazily only when descending
+// into nested type parameters, unions, or intersections so flat primitive and
+// object-union queries remain allocation-free.
+func IsStringTypeName(
+	typeChecker *checker.Checker,
+	t *checker.Type,
+) bool {
+	var memo stringTypeMemo
+	ok, _ := isStringTypeNameRec(typeChecker, t, &memo)
+	return ok
+}
+
+func isNonRecursiveStringTypeName(typeChecker *checker.Checker, t *checker.Type, flags checker.TypeFlags) bool {
+	// Only deferred/instantiable types that can serialize to `"string"` via
+	// TypeToString need the printer fallback; other non-string types can only
+	// print `"string"` when their alias, symbol, or parent enum symbol may
+	// serialize as `"string"`.
+	if flags&(checker.TypeFlagsConditional|checker.TypeFlagsIndexedAccess|checker.TypeFlagsIndex|checker.TypeFlagsSubstitution) != 0 {
+		return typeChecker.TypeToString(t) == "string"
+	}
+	if alias := checker.Type_alias(t); alias != nil && symbolMayPrintAsString(alias.Symbol()) {
+		return typeChecker.TypeToString(t) == "string"
+	}
+	if sym := checker.Type_symbol(t); sym != nil {
+		if symbolMayPrintAsString(sym) || (flags&checker.TypeFlagsEnumLike != 0 && symbolMayPrintAsString(sym.Parent())) {
+			return typeChecker.TypeToString(t) == "string"
+		}
+	}
+	return false
+}
+
+// isStringTypeNameRec evaluates IsStringTypeName with lazy cycle detection and
+// epoch-tagged tentative-false memoization. Returns (result, hitCycle), where
+// hitCycle indicates that a false result depended on an active cycle or a
+// tentative-false cache entry and must remain tentative until invalidated or
+// discarded.
+func isStringTypeNameRec(
+	typeChecker *checker.Checker,
+	t *checker.Type,
+	memo *stringTypeMemo,
+) (bool, bool) {
+	if t == nil {
+		return false, false
+	}
+	flags := checker.Type_flags(t)
+	if flags&checker.TypeFlagsStringLike != 0 {
+		return true, false
+	}
+	if flags&recursiveStringTypeFlags == 0 {
+		return isNonRecursiveStringTypeName(typeChecker, t, flags), false
+	}
+
+	if memo.entries != nil {
+		if val, ok := memo.entries[t]; ok {
+			switch {
+			case val == stringTypeVisiting:
+				if memo.cycleTargets == nil {
+					memo.cycleTargets = make(map[*checker.Type]struct{}, 4)
+				}
+				memo.cycleTargets[t] = struct{}{}
+				return false, true
+			case val == stringTypeTrue:
+				return true, false
+			case val == stringTypeFalsePerm:
+				return false, false
+			case val >= 0 && val == memo.epoch:
+				return false, true
+			}
+			// Stale tentative-false entry (val < memo.epoch): re-evaluate t.
+		}
+		memo.entries[t] = stringTypeVisiting
+	}
+
+	entryEpoch := memo.epoch
+
+	ensureTracked := func() {
+		if memo.entries == nil {
+			memo.entries = make(map[*checker.Type]int, 8)
+			memo.entries[t] = stringTypeVisiting
+		}
+	}
+
+	finish := func(res bool, hitCycle bool) (bool, bool) {
+		if memo.entries == nil {
+			return res, hitCycle
+		}
+		if res {
+			memo.entries[t] = stringTypeTrue
+			if _, wasTarget := memo.cycleTargets[t]; wasTarget {
+				delete(memo.cycleTargets, t)
+				memo.epoch++
+			}
+			return true, false
+		}
+		if hitCycle {
+			delete(memo.cycleTargets, t)
+			// Tag with entryEpoch so any mid-subtree cycle flip (which bumped
+			// memo.epoch) automatically marks this tentative result stale.
+			memo.entries[t] = entryEpoch
+			return false, true
+		}
+		memo.entries[t] = stringTypeFalsePerm
+		return false, false
+	}
+
+	if flags&checker.TypeFlagsTypeParameter != 0 {
+		if constraint := typeParameterConstraintType(typeChecker, t); constraint != nil {
+			if constraint == t {
+				res := symbolMayPrintAsString(checker.Type_symbol(t)) && typeChecker.TypeToString(t) == "string"
+				return finish(res, false)
+			}
+			if checker.Type_flags(constraint)&recursiveStringTypeFlags != 0 {
+				ensureTracked()
+			}
+			res, hitCycle := isStringTypeNameRec(typeChecker, constraint, memo)
+			if !res && hitCycle &&
+				checker.Type_flags(constraint)&checker.TypeFlagsTypeParameter != 0 &&
+				symbolMayPrintAsString(checker.Type_symbol(t)) {
+				// Pure TypeParameter cycle (`<string extends U, U extends string>`):
+				// GetTypeName falls back to TypeToString(orig).
+				res = typeChecker.TypeToString(t) == "string"
+			}
+			return finish(res, hitCycle)
+		}
+		if symbolMayPrintAsString(checker.Type_symbol(t)) {
+			return finish(typeChecker.TypeToString(t) == "string", false)
+		}
+		return finish(false, false)
+	}
+
+	if flags&checker.TypeFlagsUnion != 0 {
+		if flags&checker.TypeFlagsBoolean != 0 {
+			if alias := checker.Type_alias(t); alias != nil && symbolMayPrintAsString(alias.Symbol()) {
+				return finish(typeChecker.TypeToString(t) == "string", false)
+			}
+			return finish(false, false)
+		}
+		parts := UnionTypeParts(t)
+		allString := true
+		hitCycle := false
+		for _, part := range parts {
+			if checker.Type_flags(part)&recursiveStringTypeFlags != 0 {
+				ensureTracked()
+			}
+			ok, partCycle := isStringTypeNameRec(typeChecker, part, memo)
+			if partCycle {
+				hitCycle = true
+			}
+			if !ok {
+				allString = false
+				break
+			}
+		}
+		if allString {
+			return finish(true, false)
+		}
+		// A union containing an intersection that reduces to `never` (e.g.
+		// `({ a: 1 } & { a: 2 }) | string`) simplifies inside TypeToString via
+		// getReducedType and can serialize to `"string"`.
+		if checker.Type_objectFlags(t)&checker.ObjectFlagsContainsIntersections != 0 {
+			if typeChecker.TypeToString(t) == "string" {
+				return finish(true, false)
+			}
+		}
+		// A member union covering every member of a numeric enum named `string`
+		// (e.g. `string.A | string.B`) collapses back to `"string"` inside
+		// TypeToString's formatUnionTypes.
+		for _, part := range parts {
+			if checker.Type_flags(part)&checker.TypeFlagsEnumLike != 0 {
+				if partSym := checker.Type_symbol(part); partSym != nil && symbolMayPrintAsString(partSym.Parent()) {
+					if typeChecker.TypeToString(t) == "string" {
+						return finish(true, false)
+					}
+					break
+				}
+			}
+		}
+		return finish(isNonRecursiveStringTypeName(typeChecker, t, flags), hitCycle)
+	}
+
+	if flags&checker.TypeFlagsIntersection != 0 {
+		hitCycle := false
+		for _, part := range IntersectionTypeParts(t) {
+			if checker.Type_flags(part)&recursiveStringTypeFlags != 0 {
+				ensureTracked()
+			}
+			ok, partCycle := isStringTypeNameRec(typeChecker, part, memo)
+			if ok {
+				return finish(true, false)
+			}
+			if partCycle {
+				hitCycle = true
+			}
+		}
+		return finish(isNonRecursiveStringTypeName(typeChecker, t, flags), hitCycle)
+	}
+
+	return finish(isNonRecursiveStringTypeName(typeChecker, t, flags), false)
 }
 
 /**

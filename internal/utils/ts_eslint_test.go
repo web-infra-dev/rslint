@@ -1,11 +1,20 @@
 package utils
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/bundled"
+	"github.com/microsoft/TypeScript/tsc/shim/checker"
+	"github.com/microsoft/TypeScript/tsc/shim/compiler"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
+	"github.com/microsoft/TypeScript/tsc/shim/tsoptions"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	"github.com/microsoft/TypeScript/tsc/shim/vfs/cachedvfs"
+	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
 )
 
@@ -610,4 +619,637 @@ other.defineProperty(obj, "g", ({ set(v) {} }));
 	if !IsArgumentOfSpecificCall(jsObj, 2, "Object", "defineProperty") {
 		t.Fatal("expected JSDoc-cast parenthesized argument to match IsArgumentOfSpecificCall")
 	}
+}
+
+// referenceGetTypeName preserves the unoptimized baseline logic (with nil-symbol
+// safety) so TestGetTypeNameAndIsStringTypeName can assert exact parity across
+// every TypeFlags category.
+func referenceGetTypeName(tc *checker.Checker, t *checker.Type) string {
+	if t == nil {
+		return tc.TypeToString(t)
+	}
+	if checker.Type_flags(t)&checker.TypeFlagsStringLike != 0 {
+		return "string"
+	}
+	if IsTypeParameter(t) {
+		if symbol := checker.Type_symbol(t); symbol != nil {
+			decls := symbol.Declarations()
+			if len(decls) > 0 && ast.IsTypeParameterDeclaration(decls[0]) {
+				typeParamDecl := decls[0].AsTypeParameterDeclaration()
+				if typeParamDecl.Constraint != nil {
+					return referenceGetTypeName(tc, checker.Checker_getTypeFromTypeNode(tc, typeParamDecl.Constraint))
+				}
+			}
+		}
+	}
+	if IsUnionType(t) && Every(UnionTypeParts(t), func(part *checker.Type) bool {
+		return referenceGetTypeName(tc, part) == "string"
+	}) {
+		return "string"
+	}
+	if IsIntersectionType(t) && Some(IntersectionTypeParts(t), func(part *checker.Type) bool {
+		return referenceGetTypeName(tc, part) == "string"
+	}) {
+		return "string"
+	}
+	return tc.TypeToString(t)
+}
+
+func compileTestProgramForTypes(tb testing.TB, code string) (*ast.SourceFile, *checker.Checker, func()) {
+	tb.Helper()
+	tmpDir := tb.TempDir()
+	normalizedDir := tspath.NormalizePath(tmpDir)
+	normalizedFile := tspath.NormalizePath(filepath.Join(tmpDir, "types.ts"))
+	if err := os.WriteFile(filepath.Join(tmpDir, "types.ts"), []byte(code), 0o600); err != nil {
+		tb.Fatalf("write types.ts: %v", err)
+	}
+	fs := bundled.WrapFS(cachedvfs.From(osvfs.FS()))
+	host := compiler.NewCompilerHost(fs, bundled.LibPath(), nil, nil, nil)
+	opts := &core.CompilerOptions{
+		Strict: core.TSTrue,
+		Target: core.ScriptTargetESNext,
+		Lib:    []string{"lib.esnext.d.ts"},
+	}
+	rootedDir := tspath.RootedDirectoryPathFromAbsolute(normalizedDir)
+	rootedFile := tspath.RootedFilePathFromAbsolute(normalizedFile)
+	parsed := tsoptions.NewParsedCommandLine(opts, []tspath.RootedFilePath{rootedFile}, nil, rootedDir, fs.CaseSensitivity())
+	prog, err := compiler.NewProgram(tb.Context(), compiler.ProgramOptions{
+		Config:         parsed,
+		Host:           host,
+		SingleThreaded: core.TSTrue,
+	})
+	if err != nil {
+		tb.Fatalf("NewProgram: %v", err)
+	}
+	prog.BindSourceFiles()
+	sf := prog.GetSourceFile(rootedFile)
+	if sf == nil {
+		tb.Fatalf("GetSourceFile(%q) returned nil", normalizedFile)
+	}
+	tc, done := prog.GetTypeChecker(tb.Context())
+	return sf, tc, done
+}
+
+func TestGetTypeNameAndIsStringTypeName(t *testing.T) {
+	t.Parallel()
+
+	code := `
+type TAny = any;
+type MyAny = any;
+type TIntrinsic = intrinsic;
+type TError = DoesNotExistType;
+type TUnknown = unknown;
+type TString = string;
+type TStringLit = "hello";
+type TTemplateLit = ` + "`prefix_${number}`" + `;
+type TNumber = number;
+type TNumberLit = 42;
+type TNegNumberLit = -7;
+type TBigInt = bigint;
+type TBigIntLit = 10n;
+type TBoolean = boolean;
+type MyBoolUnion = true | false;
+type TTrue = true;
+type TFalse = false;
+type TVoid = void;
+type TUndefined = undefined;
+type TNull = null;
+type TNever = never;
+type TSymbol = symbol;
+declare const uniqueSym: unique symbol;
+type TUniqueSymbol = typeof uniqueSym;
+type TNonPrimitive = object;
+
+enum NumEnum { A, B }
+type TNumEnum = NumEnum;
+type TNumEnumMember = NumEnum.A;
+enum StrEnum { A = "a", B = "b" }
+type TStrEnum = StrEnum;
+type TStrEnumMember = StrEnum.A;
+
+type TStringUnion = "a" | "b" | ` + "`c_${number}`" + `;
+type TMixedUnion = string | number;
+type TNullableString = string | undefined;
+type TNeverIntersectionUnion = ({ a: 1 } & { a: 2 }) | string;
+type TNeverIntersection = { a: 1 } & { a: 2 };
+type TStringIntersection = string & { __brand: void };
+type TObjectIntersection = { a: number } & { b: boolean };
+type TRegExp = RegExp;
+type TTuple = [string, number];
+type TNoInferString = NoInfer<string>;
+type TNoInferNumber = NoInfer<number>;
+
+declare const vMixedUnion: string | number;
+declare const vNullableString: string | undefined;
+declare const vArray: string[];
+declare const vNeverIntersectionUnion: ({ a: 1 } & { a: 2 }) | string;
+declare const vNeverIntersection: { a: 1 } & { a: 2 };
+declare const vObjectIntersection: { a: number } & { b: boolean };
+
+function generics<
+	TUnconstrained,
+	TChain extends TUnconstrained,
+	TStringParam extends string,
+	TStringLitParam extends "x" | "y",
+	TNumberParam extends number,
+	TKey extends keyof { a: string; b: number },
+>(
+	u: TUnconstrained,
+	c: TChain,
+	s: TStringParam,
+	sl: TStringLitParam,
+	n: TNumberParam,
+	k: TKey,
+	mapStr: Uppercase<TStringParam>,
+	cond: TUnconstrained extends string ? string : number,
+	idx: { a: string; b: number }[TKey],
+	keyofT: keyof TUnconstrained,
+	subst: TUnconstrained extends string ? TUnconstrained : never,
+) {
+	return [u, c, s, sl, n, k, mapStr, cond, idx, keyofT, subst];
+}
+
+class ThisHolder {
+	self(): this {
+		return this;
+	}
+}
+`
+	sf, tc, done := compileTestProgramForTypes(t, code)
+	t.Cleanup(done)
+
+	typesByName := make(map[string]*checker.Type)
+	var visit func(*ast.Node) bool
+	visit = func(node *ast.Node) bool {
+		switch node.Kind {
+		case ast.KindTypeAliasDeclaration:
+			decl := node.AsTypeAliasDeclaration()
+			if decl != nil && decl.Name() != nil && decl.Type != nil {
+				name := decl.Name().Text()
+				if name == "MyAny" || name == "MyBoolUnion" {
+					// Preserve the alias type by resolving via symbol / reference.
+					typesByName[name] = tc.GetDeclaredTypeOfSymbol(tc.GetSymbolAtLocation(decl.Name()))
+				} else {
+					typesByName[name] = tc.GetTypeFromTypeNode(decl.Type)
+				}
+			}
+		case ast.KindVariableDeclaration:
+			vd := node.AsVariableDeclaration()
+			if vd != nil && vd.Name() != nil && vd.Type != nil {
+				typesByName[vd.Name().Text()] = tc.GetTypeFromTypeNode(vd.Type)
+			}
+		case ast.KindParameter:
+			param := node.AsParameterDeclaration()
+			if param != nil && param.Name() != nil && param.Type != nil {
+				typesByName["param:"+param.Name().Text()] = tc.GetTypeFromTypeNode(param.Type)
+			}
+		case ast.KindMethodDeclaration:
+			m := node.AsMethodDeclaration()
+			if m != nil && m.Name() != nil && m.Name().Text() == "self" && m.Type != nil {
+				typesByName["thisParam"] = tc.GetTypeFromTypeNode(m.Type)
+			}
+		}
+		return node.ForEachChild(visit)
+	}
+	sf.AsNode().ForEachChild(visit)
+
+	// Synthesized tuple target type parameter has TypeFlagsTypeParameter with
+	// symbol == nil; verify neither GetTypeName nor IsStringTypeName panics.
+	tupleType := typesByName["TTuple"]
+	if tupleType == nil || tupleType.Target() == nil {
+		t.Fatal("failed to resolve TTuple target")
+	}
+	tupleParams := tupleType.Target().AsInterfaceType().TypeParameters()
+	if len(tupleParams) == 0 || checker.Type_symbol(tupleParams[0]) != nil {
+		t.Fatalf("expected nil-symbol tuple TypeParameter, got %#v", tupleParams)
+	}
+	typesByName["nilSymbolTypeParam"] = tupleParams[0]
+
+	expectedExact := map[string]string{
+		"TAny":                    "any",
+		"MyAny":                   "any",
+		"TIntrinsic":              "intrinsic",
+		"TError":                  "DoesNotExistType",
+		"TUnknown":                "unknown",
+		"TString":                 "string",
+		"TStringLit":              "string",
+		"TTemplateLit":            "string",
+		"TNumber":                 "number",
+		"TNumberLit":              "42",
+		"TNegNumberLit":           "-7",
+		"TBigInt":                 "bigint",
+		"TBigIntLit":              "10n",
+		"TBoolean":                "boolean",
+		"MyBoolUnion":             "MyBoolUnion",
+		"TTrue":                   "true",
+		"TFalse":                  "false",
+		"TVoid":                   "void",
+		"TUndefined":              "undefined",
+		"TNull":                   "null",
+		"TNever":                  "never",
+		"TSymbol":                 "symbol",
+		"TUniqueSymbol":           "unique symbol",
+		"TNonPrimitive":           "object",
+		"TNumEnum":                "NumEnum",
+		"TNumEnumMember":          "NumEnum.A",
+		"TStrEnum":                "string",
+		"TStrEnumMember":          "string",
+		"TStringUnion":            "string",
+		"TMixedUnion":             "TMixedUnion",
+		"vMixedUnion":             "string | number",
+		"TNullableString":         "TNullableString",
+		"vNullableString":         "string | undefined",
+		"vNeverIntersectionUnion": "string",
+		"vNeverIntersection":      "never",
+		"TStringIntersection":     "string",
+		"TRegExp":                 "RegExp",
+		"vArray":                  "string[]",
+		"TNoInferString":          "string",
+		"TNoInferNumber":          "number",
+		"param:u":                 "TUnconstrained",
+		"param:c":                 "TUnconstrained",
+		"param:s":                 "string",
+		"param:sl":                "string",
+		"param:n":                 "number",
+		"param:mapStr":            "string",
+		"thisParam":               "this",
+		"nilSymbolTypeParam":      "?",
+	}
+
+	// Verify exact expected strings and 100% parity with referenceGetTypeName
+	// and IsStringTypeName across every collected type.
+	for name, typ := range typesByName {
+		got := GetTypeName(tc, typ)
+		ref := referenceGetTypeName(tc, typ)
+		if got != ref {
+			t.Errorf("GetTypeName(%s) = %q, reference = %q (flags=%v)", name, got, ref, checker.FormatTypeFlags(checker.Type_flags(typ)))
+		}
+		if want, ok := expectedExact[name]; ok && got != want {
+			t.Errorf("GetTypeName(%s) = %q, want %q (flags=%v)", name, got, want, checker.FormatTypeFlags(checker.Type_flags(typ)))
+		}
+		if gotStr, wantStr := IsStringTypeName(tc, typ), ref == "string"; gotStr != wantStr {
+			t.Errorf("IsStringTypeName(%s) = %v, want %v (ref=%q, flags=%v)", name, gotStr, wantStr, ref, checker.FormatTypeFlags(checker.Type_flags(typ)))
+		}
+	}
+
+	// Verify nil type safety.
+	if got := GetTypeName(tc, nil); got != "any" {
+		t.Errorf("GetTypeName(nil) = %q, want %q", got, "any")
+	}
+	if IsStringTypeName(tc, nil) {
+		t.Error("IsStringTypeName(nil) = true, want false")
+	}
+
+	// Regression cases where TypeToString serializes to "string" even though
+	// symbol.Name() != "string" (anonymous class expressions, default exports,
+	// single-member numeric/computed enums, and multi-member enum unions).
+	stringNamedModules := []struct {
+		name string
+		code string
+	}{
+		{
+			name: "anonymous class expression bound to string",
+			code: `
+export const string = class { a = 1 };
+export const obj = { string: class { a = 1 } };
+const vDirect = new string();
+const vDirectInter = vDirect as typeof vDirect & { b: 2 };
+const vDirectUnion = vDirect as typeof vDirect | "lit";
+const vProp = new obj.string();
+const vPropInter = vProp as typeof vProp & { b: 2 };
+const vPropUnion = vProp as typeof vProp | "lit";
+`,
+		},
+		{
+			name: "default-exported class named string",
+			code: `
+export default class string { a = 1 }
+const vDefault = new string();
+const vDefaultInter = vDefault as typeof vDefault & { b: 2 };
+const vDefaultUnion = vDefault as typeof vDefault | "lit";
+`,
+		},
+		{
+			name: "default-exported abstract class named string",
+			code: `
+export default abstract class string { abstract a: number; }
+declare function inst<T>(ctor: abstract new () => T): T;
+const vAbstract = inst(string);
+const vAbstractInter = vAbstract as typeof vAbstract & { b: 2 };
+const vAbstractUnion = vAbstract as typeof vAbstract | "lit";
+`,
+		},
+		{
+			name: "default-exported interface named string",
+			code: `
+export default interface string { a: number }
+`,
+		},
+		{
+			name: "single-member numeric and computed enums named string",
+			code: `
+enum string { A = 1 }
+declare const vSingleMember: string.A;
+declare const vSingleInter: string.A & { b: 2 };
+declare const vSingleUnion: string.A | "lit";
+declare function f(): number;
+namespace N {
+	export enum string { A = 1 }
+}
+namespace M {
+	export enum string { A = f() }
+}
+declare const vNsMember: N.string.A;
+declare const vNsInter: N.string.A & { b: 2 };
+declare const vNsUnion: N.string.A | "lit";
+declare const vComputedMember: M.string.A;
+declare const vComputedInter: M.string.A & { b: 2 };
+declare const vComputedUnion: M.string.A | "lit";
+`,
+		},
+		{
+			name: "multi-member numeric enum named string written as member union",
+			code: `
+enum string { A = 1, B = 2 }
+declare const vAllMembers: string.A | string.B;
+declare const vAllMembersInter: (string.A | string.B) & { b: 2 };
+declare const vAllMembersUnion: string.A | string.B | "lit";
+declare const vPartial: string.A;
+declare const vWithNumber: string.A | number;
+`,
+		},
+	}
+
+	for _, mod := range stringNamedModules {
+		t.Run(mod.name, func(t *testing.T) {
+			t.Parallel()
+			modSF, modTC, modDone := compileTestProgramForTypes(t, mod.code)
+			defer modDone()
+
+			checked := 0
+			sawNonStringLikeAsString := false
+			checkType := func(name string, typ *checker.Type) {
+				got := GetTypeName(modTC, typ)
+				ref := referenceGetTypeName(modTC, typ)
+				if got != ref {
+					t.Errorf("GetTypeName(%s) = %q, reference = %q (flags=%v)", name, got, ref, checker.FormatTypeFlags(checker.Type_flags(typ)))
+				}
+				if gotStr, wantStr := IsStringTypeName(modTC, typ), ref == "string"; gotStr != wantStr {
+					t.Errorf("IsStringTypeName(%s) = %v, want %v (ref=%q, flags=%v)", name, gotStr, wantStr, ref, checker.FormatTypeFlags(checker.Type_flags(typ)))
+				}
+				if ref == "string" && checker.Type_flags(typ)&checker.TypeFlagsStringLike == 0 {
+					sawNonStringLikeAsString = true
+				}
+				checked++
+			}
+
+			var walk func(*ast.Node) bool
+			walk = func(node *ast.Node) bool {
+				switch node.Kind {
+				case ast.KindVariableDeclaration:
+					vd := node.AsVariableDeclaration()
+					if vd != nil && vd.Name() != nil && vd.Name().Kind == ast.KindIdentifier && vd.Name().Text() != "string" && vd.Name().Text() != "obj" {
+						checkType(vd.Name().Text(), modTC.GetTypeAtLocation(vd.Name()))
+					}
+				case ast.KindInterfaceDeclaration:
+					id := node.AsInterfaceDeclaration()
+					if id != nil && id.Name() != nil {
+						if sym := modTC.GetSymbolAtLocation(id.Name()); sym != nil {
+							checkType("iface:"+id.Name().Text(), modTC.GetDeclaredTypeOfSymbol(sym))
+						}
+					}
+				}
+				return node.ForEachChild(walk)
+			}
+			modSF.AsNode().ForEachChild(walk)
+			if checked == 0 {
+				t.Fatal("expected at least one declaration to test")
+			}
+			if !sawNonStringLikeAsString {
+				t.Fatal("expected at least one non-StringLike type whose GetTypeName is \"string\"")
+			}
+		})
+	}
+}
+
+func TestGetTypeNameAndIsStringTypeNameCircularAndDiamondConstraints(t *testing.T) {
+	t.Parallel()
+
+	code := `
+function fSelf<T extends T>(v: T) { return v; }
+function fMutual<T extends U, U extends T>(v: T, w: U) { return [v, w]; }
+function fNumCycle<T extends number | T>(v: T) { return v; }
+function fStrCycle<T extends string | T>(v: T) { return v; }
+function fCycleNum<T extends T | number>(v: T) { return v; }
+function fStrInterCycle<T extends string & T>(v: T) { return v; }
+function fMutualStrInter<A extends B & string, B extends A>(v: A, w: B, u: A | B) { return [v, w, u]; }
+function fCycleFlip<S extends string, M extends B & S, B extends M | S>(v: M, w: B, u: M | B) { return [v, w, u]; }
+function fStaleTentativeDepth<
+	W extends Y,
+	Y extends W & A,
+	R extends W,
+	B extends Y & R,
+	A extends B & S,
+	S extends string,
+>(u: A | R, r: R) { return [u, r]; }
+function fMutualNumUnion<A extends B | number, B extends A>(v: A, w: B) { return [v, w]; }
+
+function fRootCyclicIntersectionDiamond<
+	T0 extends T30,
+	T1 extends T0,
+	T2 extends T0 & T1,
+	T3 extends T1 & T2,
+	T4 extends T2 & T3,
+	T5 extends T3 & T4,
+	T6 extends T4 & T5,
+	T7 extends T5 & T6,
+	T8 extends T6 & T7,
+	T9 extends T7 & T8,
+	T10 extends T8 & T9,
+	T11 extends T9 & T10,
+	T12 extends T10 & T11,
+	T13 extends T11 & T12,
+	T14 extends T12 & T13,
+	T15 extends T13 & T14,
+	T16 extends T14 & T15,
+	T17 extends T15 & T16,
+	T18 extends T16 & T17,
+	T19 extends T17 & T18,
+	T20 extends T18 & T19,
+	T21 extends T19 & T20,
+	T22 extends T20 & T21,
+	T23 extends T21 & T22,
+	T24 extends T22 & T23,
+	T25 extends T23 & T24,
+	T26 extends T24 & T25,
+	T27 extends T25 & T26,
+	T28 extends T26 & T27,
+	T29 extends T27 & T28,
+	T30 extends T28 & T29,
+>(v: T30) { return v; }
+
+function fNumDiamond<
+	T0 extends number,
+	T1 extends number,
+	T2 extends T1 | T0,
+	T3 extends T2 | T1,
+	T4 extends T3 | T2,
+	T5 extends T4 | T3,
+	T6 extends T5 | T4,
+	T7 extends T6 | T5,
+	T8 extends T7 | T6,
+	T9 extends T8 | T7,
+	T10 extends T9 | T8,
+	T11 extends T10 | T9,
+	T12 extends T11 | T10,
+	T13 extends T12 | T11,
+	T14 extends T13 | T12,
+	T15 extends T14 | T13,
+	T16 extends T15 | T14,
+	T17 extends T16 | T15,
+	T18 extends T17 | T16,
+>(v: T18) { return v; }
+
+function fStrDiamond<
+	S0 extends string,
+	S1 extends string,
+	S2 extends S1 | S0,
+	S3 extends S2 | S1,
+	S4 extends S3 | S2,
+	S5 extends S4 | S3,
+	S6 extends S5 | S4,
+	S7 extends S6 | S5,
+	S8 extends S7 | S6,
+	S9 extends S8 | S7,
+	S10 extends S9 | S8,
+	S11 extends S10 | S9,
+	S12 extends S11 | S10,
+	S13 extends S12 | S11,
+	S14 extends S13 | S12,
+	S15 extends S14 | S13,
+	S16 extends S15 | S14,
+	S17 extends S16 | S15,
+	S18 extends S17 | S16,
+>(v: S18) { return v; }
+
+function fCycleDiamond<
+	C0 extends string | C0,
+	C1 extends number | C1,
+	C2 extends C1 | C0,
+	C3 extends C2 | C1,
+	C4 extends C3 | C2,
+	C5 extends C4 | C3,
+	C6 extends C5 | C4,
+	C7 extends C6 | C5,
+	C8 extends C7 | C6,
+	C9 extends C8 | C7,
+	C10 extends C9 | C8,
+	C11 extends C10 | C9,
+	C12 extends C11 | C10,
+	C13 extends C12 | C11,
+	C14 extends C13 | C12,
+	C15 extends C14 | C13,
+	C16 extends C15 | C14,
+	C17 extends C16 | C15,
+	C18 extends C17 | C16,
+>(v: C18) { return v; }
+`
+	sf, tc, done := compileTestProgramForTypes(t, code)
+	defer done()
+
+	paramTypes := make(map[string]*checker.Type)
+	for _, stmt := range sf.Statements.Nodes {
+		if stmt.Kind != ast.KindFunctionDeclaration {
+			continue
+		}
+		fn := stmt.AsFunctionDeclaration()
+		fnName := fn.Name().Text()
+		for _, param := range fn.Parameters.Nodes {
+			pd := param.AsParameterDeclaration()
+			paramTypes[fnName+":"+pd.Name().Text()] = tc.GetTypeFromTypeNode(pd.Type)
+		}
+	}
+
+	wantString := map[string]bool{
+		"fSelf:v":           false,
+		"fMutual:v":         false,
+		"fMutual:w":         false,
+		"fNumCycle:v":       false,
+		"fStrCycle:v":       false,
+		"fCycleNum:v":       false,
+		"fStrInterCycle:v":  true,
+		"fMutualStrInter:v":                true,
+		"fMutualStrInter:w":                true,
+		"fMutualStrInter:u":                true,
+		"fCycleFlip:v":                     true,
+		"fCycleFlip:w":                     true,
+		"fCycleFlip:u":                     true,
+		"fStaleTentativeDepth:u":           true,
+		"fStaleTentativeDepth:r":           true,
+		"fMutualNumUnion:v":                false,
+		"fMutualNumUnion:w":                false,
+		"fRootCyclicIntersectionDiamond:v": false,
+		"fNumDiamond:v":                    false,
+		"fStrDiamond:v":                    true,
+		"fCycleDiamond:v":                  false,
+	}
+
+	if len(paramTypes) != len(wantString) {
+		t.Fatalf("collected %d param types, want %d", len(paramTypes), len(wantString))
+	}
+
+	for key, want := range wantString {
+		typ := paramTypes[key]
+		if typ == nil {
+			t.Fatalf("missing type for %s", key)
+		}
+		gotStr := IsStringTypeName(tc, typ)
+		gotName := GetTypeName(tc, typ)
+		if gotStr != want {
+			t.Errorf("IsStringTypeName(%s) = %v, want %v (GetTypeName=%q)", key, gotStr, want, gotName)
+		}
+		if (gotName == "string") != want {
+			t.Errorf("GetTypeName(%s) = %q, want (== \"string\") == %v", key, gotName, want)
+		}
+	}
+}
+
+func BenchmarkGetTypeName(b *testing.B) {
+	code := `
+type TNum = number;
+type TBool = boolean;
+type TNull = null;
+type TUndef = undefined;
+type TUnk = unknown;
+type TUnion = { a: number; b: boolean; c: Date } | { d: RegExp; e: Map<string, number> };
+`
+	sf, tc, done := compileTestProgramForTypes(b, code)
+	defer done()
+
+	types := make(map[string]*checker.Type)
+	for _, stmt := range sf.Statements.Nodes {
+		if stmt.Kind == ast.KindTypeAliasDeclaration {
+			d := stmt.AsTypeAliasDeclaration()
+			types[d.Name().Text()] = tc.GetTypeFromTypeNode(d.Type)
+		}
+	}
+
+	b.Run("primitives", func(b *testing.B) {
+		prims := []*checker.Type{types["TNum"], types["TBool"], types["TNull"], types["TUndef"], types["TUnk"]}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			for _, typ := range prims {
+				_ = GetTypeName(tc, typ)
+			}
+		}
+	})
+	b.Run("IsStringTypeName_object_union", func(b *testing.B) {
+		u := types["TUnion"]
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			_ = IsStringTypeName(tc, u)
+		}
+	})
 }

@@ -31,13 +31,24 @@ type ComponentWrapperEntry struct {
 	IsUserConfigured bool
 }
 
+var defaultReactComponentWrappers = [...]ComponentWrapperEntry{
+	{Object: DefaultReactPragma, Property: "memo"},
+	{Object: DefaultReactPragma, Property: "forwardRef"},
+	{Property: "memo"},
+	{Property: "forwardRef"},
+}
+
 // DefaultComponentWrappers is the always-on wrapper list every React rule
 // uses regardless of `settings.componentWrapperFunctions`. Mirrors upstream:
 // `{property: 'memo', object: pragma}`, `{property: 'forwardRef', object: pragma}`,
 // plus the bare `memo` / `forwardRef` aliases.
+//
+// For the default pragma, returns a shared read-only slice clipped with
+// `[:len:len]` so appending allocates a fresh backing array rather than
+// mutating the shared defaults. Callers must not overwrite elements in place.
 func DefaultComponentWrappers(pragma string) []ComponentWrapperEntry {
-	if pragma == "" {
-		pragma = DefaultReactPragma
+	if pragma == "" || pragma == DefaultReactPragma {
+		return defaultReactComponentWrappers[:len(defaultReactComponentWrappers):len(defaultReactComponentWrappers)]
 	}
 	return []ComponentWrapperEntry{
 		{Object: pragma, Property: "memo"},

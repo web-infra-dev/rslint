@@ -144,7 +144,10 @@ func parseConfig(options []any, settings map[string]interface{}) reactutil.Compo
 
 	// Merge legacy option components. Upstream uses config.set(name, props)
 	// which REPLACES the entry — if a legacy option redefines "a", the
-	// default ["href"] is dropped entirely.
+	// default ["href"] is dropped entirely. Copy-on-write before the first
+	// mutation because DefaultLinkComponents / ReadComponentsFromSettings
+	// may return a shared immutable map.
+	cloned := false
 	for _, opt := range legacyOptions {
 		item, ok := opt.(map[string]interface{})
 		if !ok {
@@ -163,6 +166,14 @@ func parseConfig(options []any, settings map[string]interface{}) reactutil.Compo
 			if s, ok := p.(string); ok {
 				props = append(props, s)
 			}
+		}
+		if !cloned {
+			next := make(reactutil.ComponentMap, len(config)+len(legacyOptions))
+			for k, v := range config {
+				next[k] = v
+			}
+			config = next
+			cloned = true
 		}
 		config[name] = props
 	}

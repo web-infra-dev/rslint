@@ -3,6 +3,7 @@ package typescriptutil
 import (
 	"cmp"
 	"slices"
+	"strings"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
@@ -316,7 +317,7 @@ func markClassicJSXFactoryUses(
 	hasTrackableUnresolved func(name string) bool,
 	markUnresolved func(name string),
 ) {
-	if ctx.SourceFile == nil {
+	if !sourceFileMayContainJSX(ctx.SourceFile) {
 		return
 	}
 	factoryName, fragmentName := jsx.Factory, jsx.Fragment
@@ -405,6 +406,9 @@ func markClassicJSXFactoryUses(
 			if remainingFragment > 0 {
 				remainingFragment -= markInScope(node, fragmentName)
 			}
+			return remainingFactory == 0 && remainingFragment == 0
+		case ast.KindJsxClosingFragment, ast.KindJsxClosingElement, ast.KindJsxText:
+			return false
 		}
 		if remainingFactory == 0 && remainingFragment == 0 {
 			return true
@@ -412,6 +416,14 @@ func markClassicJSXFactoryUses(
 		return node.ForEachChild(visit)
 	}
 	ctx.SourceFile.AsNode().ForEachChild(visit)
+}
+
+// sourceFileMayContainJSX reports whether sf can contain any JSX element or
+// fragment without triggering tsgo's lazy SubtreeFacts AST walk. Every JSX
+// element or fragment requires a '<' byte (including inside erasable
+// TypeScript syntax), so a byte scan is both O(n) SIMD-fast and sound.
+func sourceFileMayContainJSX(sf *ast.SourceFile) bool {
+	return sf != nil && strings.IndexByte(sf.Text(), '<') >= 0
 }
 
 // SortClassifiedReferences orders classified references by AST position.
