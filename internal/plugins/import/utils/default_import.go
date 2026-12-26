@@ -5,6 +5,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/program"
 	esregexp "github.com/web-infra-dev/rslint/internal/utils/ecmascript/regexp"
 )
@@ -14,6 +15,32 @@ import (
 // pass this text check. JavaScript whitespace and multiline anchors matter.
 var defaultImportModulePattern = esregexp.MustCompile(`(^|[;})])\s*(export|import)((\s+\w)|(\s*[{*=]))|import\(`, "m")
 
+type defaultImportAvailableKind struct{}
+
+func defaultImportAvailableFor(sourceProgram *program.Program, pathKey tspath.PathKey) bool {
+	available, ok := program.CachedUniverseFile(sourceProgram, defaultImportAvailableKind{}, pathKey, extractDefaultImportAvailable)
+	return ok && available
+}
+
+func extractDefaultImportAvailable(view program.UniverseFileView) bool {
+	file := view.File
+	if !defaultImportModulePattern.Test(file.Text()) {
+		return false
+	}
+	if isDefaultImportModuleDeclaration(file.ExternalModuleIndicator) {
+		return true
+	}
+	if file.Statements != nil && slices.ContainsFunc(file.Statements.Nodes, isDefaultImportModuleDeclaration) {
+		return true
+	}
+	return hasRuntimeDynamicImport(file)
+}
+
+func isDefaultImportModuleDeclaration(stmt *ast.Node) bool {
+	return stmt != nil && (stmt.Kind == ast.KindImportDeclaration || stmt.Kind == ast.KindExportDeclaration ||
+		stmt.Kind == ast.KindExportAssignment || ast.HasSyntacticModifier(stmt, ast.ModifierFlagsExport))
+}
+
 type defaultImportInfo struct {
 	available        bool
 	syntheticDefault bool
@@ -21,18 +48,13 @@ type defaultImportInfo struct {
 
 // Default-import compatibility is separate from the authored export index:
 // an interop default must not become a named export for other import rules.
-func (index *ModuleIndex) defaultImportInfoOf(sourceProgram *program.Program, file *ast.SourceFile) defaultImportInfo {
-	return index.defaultImports.Get(file, func() defaultImportInfo {
-		if !defaultImportModulePattern.Test(file.Text()) {
+func (index *ModuleIndex) defaultImportInfoOf(sourceProgram *program.Program, pathKey tspath.PathKey) defaultImportInfo {
+	return index.defaultImports.Get(pathKey, func() defaultImportInfo {
+		if !defaultImportAvailableFor(sourceProgram, pathKey) {
 			return defaultImportInfo{}
 		}
-		isModuleDeclaration := func(stmt *ast.Node) bool {
-			return stmt != nil && (stmt.Kind == ast.KindImportDeclaration || stmt.Kind == ast.KindExportDeclaration ||
-				stmt.Kind == ast.KindExportAssignment || ast.HasSyntacticModifier(stmt, ast.ModifierFlagsExport))
-		}
-		if !isModuleDeclaration(file.ExternalModuleIndicator) &&
-			(file.Statements == nil || !slices.ContainsFunc(file.Statements.Nodes, isModuleDeclaration)) &&
-			(file.AsNode().Flags&ast.NodeFlagsPossiblyContainsDynamicImport == 0 || file.SubtreeFacts()&ast.SubtreeContainsDynamicImport == 0) {
+		rec := fileExportRecordFor(sourceProgram, pathKey)
+		if rec == nil {
 			return defaultImportInfo{}
 		}
 		info := defaultImportInfo{available: true}
@@ -40,21 +62,19 @@ func (index *ModuleIndex) defaultImportInfoOf(sourceProgram *program.Program, fi
 		syntheticDefault := compilerOptionsAllowSyntheticDefaultImports(sourceProgram)
 		// Only declarations use the implicit-default fallback below.
 		// Export assignments are checked during the subsequent name lookup.
-		if !interop && (!syntheticDefault || !file.IsDeclarationFile) {
+		if !interop && (!syntheticDefault || !rec.syntax.isDeclarationFile) {
 			return info
 		}
 		if !syntheticDefault {
 			// Do not let upstream's local-namespace fallback override an
 			// explicit synthetic-default opt-out for CommonJS declarations
 			// or export assignments. Authored defaults are still checked.
-			if isCommonJSDeclaration(sourceProgram, file) || file.Statements != nil && slices.ContainsFunc(file.Statements.Nodes, func(stmt *ast.Node) bool {
-				return stmt != nil && stmt.Kind == ast.KindExportAssignment && stmt.AsExportAssignment().IsExportEquals
-			}) {
+			if isCommonJSDeclarationRecord(sourceProgram, rec) || rec.syntax.hasExportEquals {
 				return info
 			}
 		}
-		local := index.localExportsOf(sourceProgram, file)
-		if syntheticDefault && file.IsDeclarationFile && local.ImplicitDefault {
+		local := index.localExportsOf(sourceProgram, pathKey)
+		if syntheticDefault && rec.syntax.isDeclarationFile && local.ImplicitDefault {
 			info.syntheticDefault = true
 			return info
 		}
