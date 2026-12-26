@@ -2,14 +2,27 @@
 package node_builtins
 
 import (
+	"fmt"
+	"strings"
+	"sync"
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	"github.com/web-infra-dev/rslint/internal/linter"
+	"github.com/web-infra-dev/rslint/internal/plugins/node/nodeutil"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	lintprogram "github.com/web-infra-dev/rslint/internal/program"
+	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/testutil/txtarfs"
+	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
+	"github.com/web-infra-dev/rslint/internal/utils/npmsemver"
+	"github.com/web-infra-dev/rslint/internal/utils/referencetracker"
 )
 
 // Additional reference-tracking and option cases checked against eslint-plugin-n v18.3.0.
@@ -664,4 +677,248 @@ func TestNodeBuiltinsPrefixedReleaseVersions(t *testing.T) {
 			},
 		},
 	)
+}
+
+func TestNodeBuiltinsConcurrentSpecSharing(t *testing.T) {
+	code := `
+const { Module: m } = require("module");
+m.Module.Module.createRequire();
+require("node:sea").sea.sea.getAsset();
+fetch("https://example.com");
+import.meta.dirname;
+export * from "dns";
+`
+	raw, sf, err := rule_tester.NewProgramHelper(fixtures.GetRootDir()).CreateTestProgram(code, "concurrent_builtins.ts", "tsconfig.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := lintprogram.NewFromCompiler(raw)
+	fileName := sf.FileName().AsString()
+	env := &rule.RuleEnvironment{
+		LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+		Globals: map[string]rule.GlobalAccess{
+			"require":    rule.GlobalAccessReadonly,
+			"process":    rule.GlobalAccessReadonly,
+			"fetch":      rule.GlobalAccessReadonly,
+			"globalThis": rule.GlobalAccessReadonly,
+		},
+	}
+
+	configs := []struct {
+		opts      map[string]any
+		wantCount int
+	}{
+		{map[string]any{"version": "8.0.0"}, 11},
+		{map[string]any{"version": "16.0.0"}, 7},
+		{map[string]any{"version": "20.12.0", "allowExperimental": true}, 1},
+		{map[string]any{"version": "16.0.0", "ignores": []any{"fetch", "import.meta.dirname"}}, 5},
+	}
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 32)
+	for i := range 16 {
+		cfg := configs[i%len(configs)]
+		wg.Add(1)
+		go func(optsMap map[string]any, want int) {
+			defer wg.Done()
+			opts := []any{optsMap}
+			for range 5 {
+				var got []string
+				linter.LintSingleFile(linter.LintSingleFileOptions{
+					Program: p,
+					File:    fileName,
+					Cwd:     p.CurrentDirectory(),
+					GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+						return []rule.ConfiguredRule{{
+							Name:        NodeBuiltinsRule.Name,
+							Environment: env,
+							Severity:    rule.SeverityError,
+							Options:     opts,
+							Run:         func(ctx rule.RuleContext) rule.RuleListeners { return NodeBuiltinsRule.Run(ctx, opts) },
+						}}
+					},
+					Consumer: rule.DiagnosticConsumer{
+						Demand: rule.EditDemandNone,
+						Report: func(d rule.RuleDiagnostic) { got = append(got, d.Message.Description) },
+					},
+				})
+				if len(got) != want {
+					errCh <- fmt.Errorf("opts %v: got %d diagnostics (%v), want %d", optsMap, len(got), got, want)
+					return
+				}
+			}
+		}(cfg.opts, cfg.wantCount)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+}
+
+type nodeBuiltinsCountingRefs struct {
+	*rule.RefStore
+	lookups int
+}
+
+func (r *nodeBuiltinsCountingRefs) References(symbol *ast.Symbol) []*ast.Node {
+	r.lookups++
+	return r.RefStore.References(symbol)
+}
+
+func TestNodeBuiltinsIgnoredConvergingAliasesZeroCallbacks(t *testing.T) {
+	const depth = 20
+	buildChain := func(initExpr, leafAccess string) string {
+		var b strings.Builder
+		fmt.Fprintf(&b, "const a0 = %s;\n", initExpr)
+		for i := 1; i <= depth; i++ {
+			fmt.Fprintf(&b, "const a%d = flag ? a%d : a%d;\n", i, i-1, i-1)
+		}
+		fmt.Fprintf(&b, "a%d%s;\n", depth, leafAccess)
+		return b.String()
+	}
+
+	v8, ok := npmsemver.Parse("8.0.0")
+	if !ok {
+		t.Fatal("failed to parse version 8.0.0")
+	}
+	v012, ok := npmsemver.Parse("0.12.0")
+	if !ok {
+		t.Fatal("failed to parse version 0.12.0")
+	}
+
+	t.Run("ignored module property emits 0 callbacks through 20-level converging aliases", func(t *testing.T) {
+		code := buildChain("require('fs')", ".rm('x')")
+		raw, sf, err := rule_tester.NewProgramHelper(fixtures.GetRootDir()).CreateTestProgram(code, "converging_nb_mod.ts", "tsconfig.json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := lintprogram.NewFromCompiler(raw)
+		globalsInit, refsInit, lang := ruleruntime.ResolveLanguageDefaults(sf.FileName().AsString(), rule.LanguageOptions{SourceType: "module"})
+		counting := &nodeBuiltinsCountingRefs{RefStore: ruleruntime.NewRefStore(sf, &core.CompilerOptions{}, nil, refsInit)}
+		ctx := lintprogram.BindContext(rule.RuleContext{
+			SourceFile:      sf,
+			LanguageOptions: lang,
+			Globals: rule.NewGlobals(lang, globalsInit, map[string]utils.GlobalAccess{
+				"require": utils.GlobalAccessReadonly,
+				"process": utils.GlobalAccessReadonly,
+			}, nil, nil),
+			Refs: rule.WrapRefStore(counting),
+		}, p).WithFileCache(rule.NewFileCache())
+
+		compiled := getCompiledBuiltinSpecs(v8, false, []any{"fs.rm"})
+		callbacks := 0
+		nodeutil.TrackModuleSpecs(ctx, nil, compiled.modules, func(referencetracker.Event[builtinSpecValue]) {
+			callbacks++
+		})
+		if callbacks != 0 {
+			t.Fatalf("callbacks = %d, want 0", callbacks)
+		}
+		if counting.lookups > depth+1 {
+			t.Fatalf("lookups = %d, want <= %d", counting.lookups, depth+1)
+		}
+	})
+
+	t.Run("ignored global property emits 0 callbacks through 20-level converging aliases", func(t *testing.T) {
+		code := buildChain("Buffer", ".alloc(1)")
+		raw, sf, err := rule_tester.NewProgramHelper(fixtures.GetRootDir()).CreateTestProgram(code, "converging_nb_global.ts", "tsconfig.json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := lintprogram.NewFromCompiler(raw)
+		globalsInit, refsInit, lang := ruleruntime.ResolveLanguageDefaults(sf.FileName().AsString(), rule.LanguageOptions{SourceType: "module"})
+		counting := &nodeBuiltinsCountingRefs{RefStore: ruleruntime.NewRefStore(sf, &core.CompilerOptions{}, nil, refsInit)}
+		ctx := lintprogram.BindContext(rule.RuleContext{
+			SourceFile:      sf,
+			LanguageOptions: lang,
+			Globals: rule.NewGlobals(lang, globalsInit, map[string]utils.GlobalAccess{
+				"Buffer": utils.GlobalAccessReadonly,
+			}, nil, nil),
+			Refs: rule.WrapRefStore(counting),
+		}, p).WithFileCache(rule.NewFileCache())
+
+		compiled := getCompiledBuiltinSpecs(v012, false, []any{"Buffer.alloc"})
+		callbacks := 0
+		referencetracker.NewSpecTracker(referencetracker.New(ctx), func(referencetracker.Event[builtinSpecValue]) {
+			callbacks++
+		}).TrackGlobals(compiled.globals)
+		if callbacks != 0 {
+			t.Fatalf("callbacks = %d, want 0", callbacks)
+		}
+		if counting.lookups > depth+1 {
+			t.Fatalf("lookups = %d, want <= %d", counting.lookups, depth+1)
+		}
+	})
+
+	t.Run("ignored depth-1 cyclic property emits 0 callbacks while depth-2 remains reported", func(t *testing.T) {
+		code := buildChain("require('module').Module", ".createRequire")
+		raw, sf, err := rule_tester.NewProgramHelper(fixtures.GetRootDir()).CreateTestProgram(code, "converging_nb_cycle.ts", "tsconfig.json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := lintprogram.NewFromCompiler(raw)
+		globalsInit, refsInit, lang := ruleruntime.ResolveLanguageDefaults(sf.FileName().AsString(), rule.LanguageOptions{SourceType: "module"})
+		counting := &nodeBuiltinsCountingRefs{RefStore: ruleruntime.NewRefStore(sf, &core.CompilerOptions{}, nil, refsInit)}
+		ctx := lintprogram.BindContext(rule.RuleContext{
+			SourceFile:      sf,
+			LanguageOptions: lang,
+			Globals: rule.NewGlobals(lang, globalsInit, map[string]utils.GlobalAccess{
+				"require": utils.GlobalAccessReadonly,
+			}, nil, nil),
+			Refs: rule.WrapRefStore(counting),
+		}, p).WithFileCache(rule.NewFileCache())
+
+		compiled := getCompiledBuiltinSpecs(v8, false, []any{"module.Module.createRequire"})
+		callbacks := 0
+		nodeutil.TrackModuleSpecs(ctx, nil, compiled.modules, func(referencetracker.Event[builtinSpecValue]) {
+			callbacks++
+		})
+		if callbacks != 0 {
+			t.Fatalf("callbacks = %d, want 0", callbacks)
+		}
+		if counting.lookups > depth+1 {
+			t.Fatalf("lookups = %d, want <= %d", counting.lookups, depth+1)
+		}
+	})
+
+	t.Run("parent ignore preserves child reports, cyclic depth-2 reports, and enabled duplicates stay intact", func(t *testing.T) {
+		runBuiltinTests(t,
+			[]rule_tester.ValidTestCase{
+				{
+					Code:    buildChain("require('fs')", ".rm('x')"),
+					Options: []any{map[string]any{"version": "8.0.0", "ignores": []any{"fs.rm"}}},
+				},
+				{
+					Code:    "require('module').Module.createRequire;",
+					Options: []any{map[string]any{"version": "8.0.0", "ignores": []any{"module.Module.createRequire"}}},
+				},
+			},
+			[]rule_tester.InvalidTestCase{
+				{
+					Code:    "require('node:fs').rm('x');",
+					Options: []any{map[string]any{"version": "8.0.0", "ignores": []any{"fs"}}},
+					Errors: []rule_tester.InvalidTestCaseError{
+						{MessageId: "not-supported-till", Message: "The 'fs.rm' is still an experimental feature and is not supported until Node.js 14.14.0. The configured version range is '8.0.0'.", Line: 1, Column: 1, EndLine: 1, EndColumn: 22},
+					},
+				},
+				{
+					Code:    "require('module').Module.Module.createRequire;",
+					Options: []any{map[string]any{"version": "8.0.0", "ignores": []any{"module.Module.createRequire"}}},
+					Errors: []rule_tester.InvalidTestCaseError{
+						{MessageId: "not-supported-till", Message: "The 'module.Module.Module.createRequire' is still an experimental feature and is not supported until Node.js 12.2.0. The configured version range is '8.0.0'.", Line: 1, Column: 1, EndLine: 1, EndColumn: 46},
+					},
+				},
+				{
+					Code:    "const a0 = require('fs'); const a1 = flag ? a0 : a0; const a2 = flag ? a1 : a1; a2.rm('x');",
+					Options: []any{map[string]any{"version": "8.0.0"}},
+					Errors: []rule_tester.InvalidTestCaseError{
+						{MessageId: "not-supported-till", Message: "The 'fs.rm' is still an experimental feature and is not supported until Node.js 14.14.0. The configured version range is '8.0.0'.", Line: 1, Column: 81, EndLine: 1, EndColumn: 86},
+						{MessageId: "not-supported-till", Message: "The 'fs.rm' is still an experimental feature and is not supported until Node.js 14.14.0. The configured version range is '8.0.0'.", Line: 1, Column: 81, EndLine: 1, EndColumn: 86},
+						{MessageId: "not-supported-till", Message: "The 'fs.rm' is still an experimental feature and is not supported until Node.js 14.14.0. The configured version range is '8.0.0'.", Line: 1, Column: 81, EndLine: 1, EndColumn: 86},
+						{MessageId: "not-supported-till", Message: "The 'fs.rm' is still an experimental feature and is not supported until Node.js 14.14.0. The configured version range is '8.0.0'.", Line: 1, Column: 81, EndLine: 1, EndColumn: 86},
+					},
+				},
+			},
+		)
+	})
 }

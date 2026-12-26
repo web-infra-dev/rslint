@@ -9,10 +9,20 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/node/nodeutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/referencetracker"
 )
 
 //go:embed console.schema.json
 var schemaJSON []byte
+
+var (
+	consoleGlobalSpec = referencetracker.NewGlobalTraceSpec(map[string]*referencetracker.TraceSpec[struct{}]{
+		"console": {Events: referencetracker.EventRead},
+	})
+	consoleModuleSpec = nodeutil.NewModuleTraceSpec(map[string]*referencetracker.TraceSpec[struct{}]{
+		"console": {Events: referencetracker.EventRead},
+	})
+)
 
 // https://github.com/eslint-community/eslint-plugin-n/blob/v18.3.0/lib/rules/prefer-global/console.js
 var PreferGlobalConsoleRule = rule.Rule{
@@ -32,19 +42,19 @@ var PreferGlobalConsoleRule = rule.Rule{
 		}
 		return rule.RuleListeners{rule.ListenerOnExit(ast.KindEndOfFile): func(*ast.Node) {
 			var references []*ast.Node
-			trace := map[string]*nodeutil.ReferenceTrace{
-				"console": {Read: func(node *ast.Node) {
-					// JSDoc types are comments in ESLint, not global reads.
-					if !utils.IsJSDocSyntaxNode(node) {
-						references = append(references, node)
-					}
-				}},
+			collect := func(ev referencetracker.Event[struct{}]) {
+				// JSDoc types are comments in ESLint, not global reads.
+				if !utils.IsJSDocSyntaxNode(ev.Node) {
+					references = append(references, ev.Node)
+				}
 			}
-			tracker := nodeutil.NewReferenceTracker(ctx)
 			if preferModule {
-				tracker.TrackGlobals(trace)
+				if !referencetracker.SourceMayUseGlobal(ctx, "console") {
+					return
+				}
+				referencetracker.NewSpecTracker(referencetracker.New(ctx), collect).TrackGlobals(consoleGlobalSpec)
 			} else {
-				tracker.TrackModules(trace)
+				nodeutil.TrackModuleSpecs(ctx, nil, consoleModuleSpec, collect)
 			}
 			slices.SortStableFunc(references, func(a, b *ast.Node) int { return cmp.Compare(a.Pos(), b.Pos()) })
 			for _, node := range references {

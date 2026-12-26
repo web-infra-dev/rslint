@@ -8,7 +8,22 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
-	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
+	"github.com/web-infra-dev/rslint/internal/utils/referencetracker"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval/rulectx"
+)
+
+var (
+	requireCallsSpec = referencetracker.NewGlobalTraceSpec(map[string]*referencetracker.TraceSpec[struct{}]{
+		"require": {
+			Events: referencetracker.EventCall,
+			Properties: map[string]*referencetracker.TraceSpec[struct{}]{
+				"resolve": {Events: referencetracker.EventCall},
+			},
+		},
+	})
+	requireOnlyLoaderSpec = referencetracker.NewGlobalTraceSpec(map[string]*referencetracker.TraceSpec[bool]{
+		"require": {Events: referencetracker.EventCall},
+	})
 )
 
 // MayHaveRequire uses a zero-alloc identifier pre-filter to skip files that cannot
@@ -20,13 +35,13 @@ func MayHaveRequire(file *ast.SourceFile) bool {
 // CollectRequireCalls returns require() and require.resolve() calls, following
 // aliases and destructuring. Separate alias paths can return duplicate calls.
 func CollectRequireCalls(ctx rule.RuleContext) []*ast.Node {
+	if !MayHaveRequire(ctx.SourceFile) {
+		return nil
+	}
 	var calls []*ast.Node
-	collect := func(node *ast.Node) { calls = append(calls, node) }
-	NewReferenceTracker(ctx).TrackGlobals(map[string]*ReferenceTrace{
-		"require": {Call: collect, Properties: map[string]*ReferenceTrace{
-			"resolve": {Call: collect},
-		}},
-	})
+	referencetracker.NewSpecTracker(referencetracker.New(ctx), func(ev referencetracker.Event[struct{}]) {
+		calls = append(calls, ev.Node)
+	}).TrackGlobals(requireCallsSpec)
 	return calls
 }
 
@@ -42,7 +57,6 @@ func CollectRequireTargets(ctx rule.RuleContext) []RequireTarget {
 	calls := CollectRequireCalls(ctx)
 	slices.SortStableFunc(calls, func(a, b *ast.Node) int { return cmp.Compare(a.Pos(), b.Pos()) })
 	var targets []RequireTarget
-	var evaluator *staticeval.StaticStringEvaluator
 	for _, call := range calls {
 		args := call.Arguments()
 		if len(args) == 0 {
@@ -51,10 +65,7 @@ func CollectRequireTargets(ctx rule.RuleContext) []RequireTarget {
 		source := utils.ESTreeRuntimeExpression(args[0])
 		name, ok := utils.GetStaticExpressionValue(utils.SkipAssertionsAndParens(source))
 		if !ok {
-			if evaluator == nil {
-				evaluator = staticeval.NewStaticStringEvaluatorWithoutScope()
-			}
-			name, ok = evaluator.EvalToString(source)
+			name, ok = rulectx.WithoutScope(ctx).EvalToString(source)
 		}
 		if ok {
 			name, _, _ = strings.Cut(name, "!")
@@ -70,24 +81,41 @@ func CollectRequireTargets(ctx rule.RuleContext) []RequireTarget {
 // match exactly, and destructuring/property-value aliases are not read reports.
 func CollectModulePropertyReads(ctx rule.RuleContext, moduleName, propertyName string) map[*ast.Node]bool {
 	reads := make(map[*ast.Node]bool)
-	moduleValue := &ReferenceTrace{Properties: map[string]*ReferenceTrace{
-		propertyName: {Read: func(node *ast.Node) {
-			if ast.IsAccessExpression(node) {
-				reads[node] = true
-			}
-		}},
-	}}
-	tracker := NewReferenceTracker(ctx)
-	tracker.TrackGlobals(map[string]*ReferenceTrace{"require": {Call: func(call *ast.Node) {
-		args := call.Arguments()
-		if len(args) > 0 {
-			if name, ok := tracker.constantString(args[0]); ok && name == moduleName {
-				// Recurse while require aliases remain on the cycle guard stack.
-				tracker.TrackExpression(call, moduleValue)
-			}
+	moduleValue := &referencetracker.TraceSpec[bool]{
+		Properties: map[string]*referencetracker.TraceSpec[bool]{
+			propertyName: {Events: referencetracker.EventRead, Value: true},
+		},
+	}
+	var st *referencetracker.SpecTracker[bool]
+	inModuleExpr := 0
+	ensureSpecTracker := func() *referencetracker.SpecTracker[bool] {
+		if st != nil {
+			return st
 		}
-	}}})
-	namespace := &ReferenceTrace{Properties: map[string]*ReferenceTrace{"default": moduleValue}}
+		st = referencetracker.NewSpecTracker(referencetracker.New(ctx), func(ev referencetracker.Event[bool]) {
+			if inModuleExpr > 0 {
+				if ev.Value && ast.IsAccessExpression(ev.Node) {
+					reads[ev.Node] = true
+				}
+				return
+			}
+			args := ev.Node.Arguments()
+			if len(args) > 0 {
+				if name, ok := constantStringArg(ctx, args[0]); ok && name == moduleName {
+					// Recurse while require aliases remain on the cycle guard stack.
+					inModuleExpr++
+					st.TrackExpression(ev.Node, moduleValue)
+					inModuleExpr--
+				}
+			}
+		})
+		return st
+	}
+	if MayHaveRequire(ctx.SourceFile) {
+		ensureSpecTracker().TrackGlobals(requireOnlyLoaderSpec)
+	}
+	inModuleExpr = 1
+	var namespace *referencetracker.TraceSpec[bool]
 	for _, statement := range ctx.SourceFile.Statements.Nodes {
 		if statement.Kind != ast.KindImportDeclaration {
 			continue
@@ -100,6 +128,11 @@ func CollectModulePropertyReads(ctx rule.RuleContext, moduleName, propertyName s
 			value := moduleValue
 			switch binding.Parent.Kind {
 			case ast.KindNamespaceImport:
+				if namespace == nil {
+					namespace = &referencetracker.TraceSpec[bool]{
+						Properties: map[string]*referencetracker.TraceSpec[bool]{"default": moduleValue},
+					}
+				}
 				value = namespace
 			case ast.KindImportSpecifier:
 				name := binding.Parent.PropertyName()
@@ -110,7 +143,7 @@ func CollectModulePropertyReads(ctx rule.RuleContext, moduleName, propertyName s
 					continue
 				}
 			}
-			tracker.TrackBinding(binding, value)
+			ensureSpecTracker().TrackBinding(binding, value)
 		}
 	}
 	return reads

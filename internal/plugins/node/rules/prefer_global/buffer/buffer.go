@@ -14,6 +14,17 @@ import (
 //go:embed buffer.schema.json
 var schemaJSON []byte
 
+var (
+	bufferGlobalSpec = referencetracker.NewGlobalTraceSpec(map[string]*referencetracker.TraceSpec[struct{}]{
+		"Buffer": {Events: referencetracker.EventRead},
+	})
+	bufferModuleSpec = nodeutil.NewModuleTraceSpec(map[string]*referencetracker.TraceSpec[struct{}]{
+		"buffer": {Properties: map[string]*referencetracker.TraceSpec[struct{}]{
+			"Buffer": {Events: referencetracker.EventRead},
+		}},
+	})
+)
+
 // https://github.com/eslint-community/eslint-plugin-n/blob/v18.3.0/lib/rules/prefer-global/buffer.js
 var PreferGlobalBufferRule = rule.Rule{
 	Name:   "node/prefer-global/buffer",
@@ -32,17 +43,16 @@ var PreferGlobalBufferRule = rule.Rule{
 		}
 		return rule.RuleListeners{rule.ListenerOnExit(ast.KindEndOfFile): func(*ast.Node) {
 			var references []*ast.Node
-			trace := map[string]*nodeutil.ReferenceTrace{
-				"Buffer": {Read: func(node *ast.Node) {
-					references = append(references, node)
-				}},
+			collect := func(ev referencetracker.Event[struct{}]) {
+				references = append(references, ev.Node)
 			}
 			if preferModule {
-				referencetracker.New(ctx).TrackGlobals(trace)
+				if !referencetracker.SourceMayUseGlobal(ctx, "Buffer") {
+					return
+				}
+				referencetracker.NewSpecTracker(referencetracker.New(ctx), collect).TrackGlobals(bufferGlobalSpec)
 			} else {
-				nodeutil.NewReferenceTracker(ctx).TrackModules(map[string]*nodeutil.ReferenceTrace{
-					"buffer": {Properties: trace},
-				})
+				nodeutil.TrackModuleSpecs(ctx, nil, bufferModuleSpec, collect)
 			}
 			// Tracking visits entry points separately; diagnostics follow source order.
 			slices.SortStableFunc(references, func(a, b *ast.Node) int {

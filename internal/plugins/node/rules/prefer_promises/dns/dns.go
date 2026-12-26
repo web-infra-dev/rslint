@@ -8,7 +8,29 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/plugins/node/nodeutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils/referencetracker"
 )
+
+var dnsModuleSpec = func() *nodeutil.ModuleTraceSpec[string] {
+	properties := make(map[string]*referencetracker.TraceSpec[string], 18)
+	for _, name := range []string{
+		"lookup", "lookupService", "getServers", "resolve", "resolve4", "resolve6",
+		"resolveAny", "resolveCname", "resolveMx", "resolveNaptr", "resolveNs",
+		"resolvePtr", "resolveSoa", "resolveSrv", "resolveTxt", "reverse", "setServers",
+	} {
+		properties[name] = &referencetracker.TraceSpec[string]{
+			Events: referencetracker.EventCall,
+			Value:  name,
+		}
+	}
+	properties["Resolver"] = &referencetracker.TraceSpec[string]{
+		Events: referencetracker.EventConstruct,
+		Value:  "Resolver",
+	}
+	return nodeutil.NewModuleTraceSpec(map[string]*referencetracker.TraceSpec[string]{
+		"dns": {Properties: properties},
+	})
+}()
 
 // https://github.com/eslint-community/eslint-plugin-n/blob/v18.3.0/lib/rules/prefer-promises/dns.js
 var PreferPromisesDNSRule = rule.Rule{
@@ -21,21 +43,8 @@ var PreferPromisesDNSRule = rule.Rule{
 				name string
 			}
 			var diagnostics []diagnostic
-			properties := make(map[string]*nodeutil.ReferenceTrace, 18)
-			for _, name := range []string{
-				"lookup", "lookupService", "getServers", "resolve", "resolve4", "resolve6",
-				"resolveAny", "resolveCname", "resolveMx", "resolveNaptr", "resolveNs",
-				"resolvePtr", "resolveSoa", "resolveSrv", "resolveTxt", "reverse", "setServers",
-			} {
-				properties[name] = &nodeutil.ReferenceTrace{Call: func(node *ast.Node) {
-					diagnostics = append(diagnostics, diagnostic{node, name})
-				}}
-			}
-			properties["Resolver"] = &nodeutil.ReferenceTrace{Construct: func(node *ast.Node) {
-				diagnostics = append(diagnostics, diagnostic{node, "Resolver"})
-			}}
-			nodeutil.NewReferenceTracker(ctx).TrackModules(map[string]*nodeutil.ReferenceTrace{
-				"dns": {Properties: properties},
+			nodeutil.TrackModuleSpecs(ctx, nil, dnsModuleSpec, func(ev referencetracker.Event[string]) {
+				diagnostics = append(diagnostics, diagnostic{ev.Node, ev.Value})
 			})
 			// Module loaders and ESM imports are traced in separate passes.
 			slices.SortStableFunc(diagnostics, func(a, b diagnostic) int {

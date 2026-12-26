@@ -8,10 +8,22 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/plugins/node/nodeutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils/referencetracker"
 )
 
 //go:embed text_decoder.schema.json
 var schemaJSON []byte
+
+var (
+	textDecoderGlobalSpec = referencetracker.NewGlobalTraceSpec(map[string]*referencetracker.TraceSpec[struct{}]{
+		"TextDecoder": {Events: referencetracker.EventRead},
+	})
+	textDecoderModuleSpec = nodeutil.NewModuleTraceSpec(map[string]*referencetracker.TraceSpec[struct{}]{
+		"util": {Properties: map[string]*referencetracker.TraceSpec[struct{}]{
+			"TextDecoder": {Events: referencetracker.EventRead},
+		}},
+	})
+)
 
 // https://github.com/eslint-community/eslint-plugin-n/blob/v18.3.0/lib/rules/prefer-global/text-decoder.js
 var TextDecoderRule = rule.Rule{
@@ -31,16 +43,16 @@ var TextDecoderRule = rule.Rule{
 				}
 			}
 			var nodes []*ast.Node
-			trace := &nodeutil.ReferenceTrace{Read: func(node *ast.Node) {
-				nodes = append(nodes, node)
-			}}
-			tracker := nodeutil.NewReferenceTracker(ctx)
+			collect := func(ev referencetracker.Event[struct{}]) {
+				nodes = append(nodes, ev.Node)
+			}
 			if preferModule {
-				tracker.TrackGlobals(map[string]*nodeutil.ReferenceTrace{"TextDecoder": trace})
+				if !referencetracker.SourceMayUseGlobal(ctx, "TextDecoder") {
+					return
+				}
+				referencetracker.NewSpecTracker(referencetracker.New(ctx), collect).TrackGlobals(textDecoderGlobalSpec)
 			} else {
-				tracker.TrackModules(map[string]*nodeutil.ReferenceTrace{
-					"util": {Properties: map[string]*nodeutil.ReferenceTrace{"TextDecoder": trace}},
-				})
+				nodeutil.TrackModuleSpecs(ctx, nil, textDecoderModuleSpec, collect)
 			}
 			slices.SortStableFunc(nodes, func(a, b *ast.Node) int { return cmp.Compare(a.Pos(), b.Pos()) })
 			for _, node := range nodes {

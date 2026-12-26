@@ -8,11 +8,25 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/node/nodeutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
-	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
+	"github.com/web-infra-dev/rslint/internal/utils/npmsemver"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval/rulectx"
 )
 
 //go:embed prefer_node_protocol.schema.json
 var schemaJSON []byte
+
+var (
+	esmProtocolRange = mustParseRange("^12.20.0 || >=14.13.1")
+	cjsProtocolRange = mustParseRange("^14.18.0 || >=16.0.0")
+)
+
+func mustParseRange(raw string) npmsemver.Range {
+	r, ok := npmsemver.Parse(raw)
+	if !ok {
+		panic("invalid node protocol range: " + raw)
+	}
+	return r
+}
 
 // https://github.com/eslint-community/eslint-plugin-n/blob/v18.3.0/lib/rules/prefer-node-protocol.js
 var PreferNodeProtocolRule = rule.Rule{
@@ -51,8 +65,8 @@ var PreferNodeProtocolRule = rule.Rule{
 			if style != "getBuiltinModule" {
 				if !versionChecked {
 					version := nodeutil.ConfiguredNodeVersion(ctx, option)
-					esmEnabled = version.IsSubsetOf("^12.20.0 || >=14.13.1")
-					cjsEnabled = esmEnabled && version.IsSubsetOf("^14.18.0 || >=16.0.0")
+					esmEnabled = version.IsSubsetOfRange(esmProtocolRange)
+					cjsEnabled = esmEnabled && version.IsSubsetOfRange(cjsProtocolRange)
 					versionChecked = true
 				}
 				if !esmEnabled || style == "require" && !cjsEnabled {
@@ -72,16 +86,12 @@ var PreferNodeProtocolRule = rule.Rule{
 		checkModule := func(node *ast.Node) {
 			check(ast.GetExternalModuleName(node), "import")
 		}
-		var propertyEvaluator *staticeval.StaticStringEvaluator
 		propertyName := func(node *ast.Node) string {
 			if name, ok := utils.AccessExpressionStaticName(node); ok {
 				return name
 			}
 			if node.Kind == ast.KindElementAccessExpression {
-				if propertyEvaluator == nil {
-					propertyEvaluator = staticeval.NewStaticStringEvaluatorWithoutScope()
-				}
-				name, _ := propertyEvaluator.EvalToString(node.AsElementAccessExpression().ArgumentExpression)
+				name, _ := rulectx.WithoutScope(ctx).EvalToString(node.AsElementAccessExpression().ArgumentExpression)
 				return name
 			}
 			return ""
