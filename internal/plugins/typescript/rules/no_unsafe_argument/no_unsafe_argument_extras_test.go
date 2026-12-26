@@ -542,6 +542,17 @@ fixedOnly(...varTuple, 1 as any);
 
 declare const anyFn: any;
 anyFn(1, 1 as any, new Set<any>(), ...(1 as any), ...([] as any[]), ...([1 as any] as const));
+anyFn(...(1 as any));
+anyFn(...([] as any[]));
+anyFn('safe', ...(1 as any));
+anyFn('safe', ...([] as any[]));
+anyFn('safe', ...(['ok', 1 as any] as [string, any]));
+new anyFn(...([] as any[]), 1 as any);
+anyFn` + "`${'safe'}${1 as any}`" + `;
+
+declare function acceptReadonly(x: ReadonlyArray<string>): void;
+declare const anyArr: any[];
+acceptReadonly(anyArr);
 
 declare const logger: any;
 logger({ a: 1, b: 'ok' });
@@ -1013,6 +1024,73 @@ takeOverloaded(...[1, anyValue]);
 					Column:    16,
 					EndLine:   5,
 					EndColumn: 32,
+				}},
+			},
+			{
+				// Skipping safe primitives/tuples before lazy callee/signature lookup must
+				// still advance argIndex and hasConsumedArguments identically.
+				Code: `
+declare function takeTyped(a: string, b: number, ...rest: boolean[]): void;
+declare const safeStr: string;
+declare const safeTuple: [string, number];
+declare const restTuple: [string, ...number[]];
+declare const anyVal: any;
+takeTyped('lit', 1, anyVal);
+takeTyped(safeStr, 1, anyVal);
+takeTyped(...safeTuple, anyVal);
+takeTyped(...restTuple, anyVal);
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "unsafeArgument",
+						Message:   "Unsafe argument of type `any` assigned to a parameter of type `boolean`.",
+						Line:      7,
+						Column:    21,
+						EndLine:   7,
+						EndColumn: 27,
+					},
+					{
+						MessageId: "unsafeArgument",
+						Message:   "Unsafe argument of type `any` assigned to a parameter of type `boolean`.",
+						Line:      8,
+						Column:    23,
+						EndLine:   8,
+						EndColumn: 29,
+					},
+					{
+						MessageId: "unsafeArgument",
+						Message:   "Unsafe argument of type `any` assigned to a parameter of type `boolean`.",
+						Line:      9,
+						Column:    25,
+						EndLine:   9,
+						EndColumn: 31,
+					},
+					{
+						MessageId: "unsafeArgument",
+						Message:   "Unsafe argument of type `any` assigned to a parameter of type `boolean`.",
+						Line:      10,
+						Column:    25,
+						EndLine:   10,
+						EndColumn: 31,
+					},
+				},
+			},
+			{
+				// Tagged template expression skips safe primitive spans while advancing
+				// argIndex past TemplateStringsArray and safe expressions.
+				Code: `
+declare function tag(parts: TemplateStringsArray, a: string, b: boolean): void;
+declare const safeStr: string;
+declare const anyVal: any;
+tag` + "`${safeStr}-${anyVal}`" + `;
+`,
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "unsafeArgument",
+					Message:   "Unsafe argument of type `any` assigned to a parameter of type `boolean`.",
+					Line:      5,
+					Column:    18,
+					EndLine:   5,
+					EndColumn: 24,
 				}},
 			},
 		},
@@ -1725,5 +1803,59 @@ const mustBeNumber: number = "bad";
 				t.Fatalf("GetSemanticDiagnostics = %+v, want %+v", gotSemantic, tc.want)
 			}
 		})
+	}
+}
+
+func BenchmarkNoUnsafeArgument(b *testing.B) {
+	var sb strings.Builder
+	sb.WriteString(`
+interface Item { id: number; label: string; }
+function process(a: string, b: number, c: Item): number { return a.length + b + c.id; }
+export function exercise(s: string, n: number, item: Item): number {
+  let total = 0;
+`)
+	for range 250 {
+		sb.WriteString("  total += process(s, n, item);\n")
+	}
+	sb.WriteString("  return total;\n}\n")
+
+	root := fixtures.GetRootDir()
+	filePath := tspath.ResolvePath(root.Dir, "bench_no_unsafe_argument.ts")
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{filePath: sb.String()})
+	host := hostfs.CreateCompilerHost(root.Dir, fs)
+	compilerProgram, err := hostfs.CreateProgram(true, fs, root.Dir, "tsconfig.json", host)
+	if err != nil {
+		b.Fatal(err)
+	}
+	sourceFile := compilerProgram.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath))
+	lintPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
+		Programs:         []*lintprogram.Program{lintprogram.NewFromCompiler(compilerProgram)},
+		TargetsByProgram: [][]string{{sourceFile.FileName().AsString()}},
+		SingleThreaded:   true,
+		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+			return []rule.ConfiguredRule{{
+				Name:             NoUnsafeArgumentRule.Name,
+				Severity:         rule.SeverityError,
+				RequiresTypeInfo: true,
+				Run: func(ctx rule.RuleContext) rule.RuleListeners {
+					return NoUnsafeArgumentRule.Run(ctx, nil)
+				},
+			}}
+		},
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if _, err := linter.RunLinter(linter.RunLinterOptions{
+			SingleThreaded: true,
+			LintPlan:       lintPlan,
+			Consumer:       rule.DiagnosticConsumer{Demand: rule.EditDemandNone, Report: func(rule.RuleDiagnostic) {}},
+		}); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

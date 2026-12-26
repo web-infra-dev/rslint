@@ -196,21 +196,15 @@ var NoUnsafeArgumentRule = rule.CreateRule(rule.Rule{
 				return
 			}
 
-			firstCheckable := -1
-			for i, argument := range args {
-				if argument.Kind == ast.KindSpreadElement || !utils.IsGuaranteedSafeLiteral(ast.SkipParentheses(argument)) {
-					firstCheckable = i
-					break
+			calleeChecked := false
+			calleeIsAny := false
+			isCalleeAny := func() bool {
+				if !calleeChecked {
+					// ignore any-typed calls as these are caught by no-unsafe-call
+					calleeIsAny = utils.IsTypeAnyType(ctx.TypeChecker.GetTypeAtLocation(callee))
+					calleeChecked = true
 				}
-			}
-			if firstCheckable < 0 {
-				return
-			}
-
-			// ignore any-typed calls as these are caught by no-unsafe-call
-			calleeType := ctx.TypeChecker.GetTypeAtLocation(callee)
-			if utils.IsTypeAnyType(calleeType) {
-				return
+				return calleeIsAny
 			}
 
 			var signature functionSignature
@@ -227,11 +221,11 @@ var NoUnsafeArgumentRule = rule.CreateRule(rule.Rule{
 				}
 			}
 
-			argIndex := firstCheckable
+			argIndex := 0
 			hasConsumedArguments := false
 			if ast.IsTaggedTemplateExpression(node) {
 				// Consumes the first parameter (TemplateStringsArray) of the function called with TaggedTemplateExpression.
-				argIndex += 1
+				argIndex = 1
 			}
 
 			getParameterType := func(index int, consumed bool) *checker.Type {
@@ -239,7 +233,7 @@ var NoUnsafeArgumentRule = rule.CreateRule(rule.Rule{
 				return signature.getParameterType(ctx.TypeChecker, node, index, consumed)
 			}
 
-			for _, argument := range args[firstCheckable:] {
+			for _, argument := range args {
 				switch argument.Kind {
 				// spreads consume
 				case ast.KindSpreadElement:
@@ -248,9 +242,15 @@ var NoUnsafeArgumentRule = rule.CreateRule(rule.Rule{
 					// Match upstream: check any, any[] and concrete tuples only. Other
 					// iterable spreads are ignored without advancing the parameter cursor.
 					if utils.IsTypeAnyType(spreadArgType) {
+						if isCalleeAny() {
+							return
+						}
 						// foo(...any)
 						ctx.ReportNode(argument, buildUnsafeSpreadMessage(describeType(spreadArgType)))
 					} else if utils.IsTypeAnyArrayType(spreadArgType, ctx.TypeChecker) {
+						if isCalleeAny() {
+							return
+						}
 						// foo(...any[])
 
 						// TODO - we could break down the spread and compare the array type against each argument
@@ -261,11 +261,17 @@ var NoUnsafeArgumentRule = rule.CreateRule(rule.Rule{
 						for _, tupleType := range spreadTypeArguments {
 							index := argIndex
 							argIndex += 1
+							if !utils.IsTypeAnyType(tupleType) && !utils.IsTypeReference(tupleType) {
+								continue
+							}
+							if isCalleeAny() {
+								return
+							}
 							parameterType := getParameterType(index, hasConsumedArguments)
 							if parameterType == nil || utils.IsTypeFlagSet(parameterType, checker.TypeFlagsAny|checker.TypeFlagsUnknown) {
 								continue
 							}
-							if !utils.IsTypeAnyType(tupleType) && (!utils.IsTypeReference(tupleType) || !utils.IsTypeReference(parameterType) || tupleType.Target() != parameterType.Target()) {
+							if !utils.IsTypeAnyType(tupleType) && (!utils.IsTypeReference(parameterType) || tupleType.Target() != parameterType.Target()) {
 								continue
 							}
 							_, _, unsafe := utils.IsUnsafeAssignment(
@@ -295,13 +301,18 @@ var NoUnsafeArgumentRule = rule.CreateRule(rule.Rule{
 					if utils.IsGuaranteedSafeLiteral(reportNode) {
 						continue
 					}
+					argumentType := ctx.TypeChecker.GetTypeAtLocation(reportNode)
+					if !utils.IsTypeAnyType(argumentType) && !utils.IsTypeReference(argumentType) {
+						continue
+					}
+					if isCalleeAny() {
+						return
+					}
 					parameterType := getParameterType(index, hasConsumedArguments)
 					if parameterType == nil || utils.IsTypeFlagSet(parameterType, checker.TypeFlagsAny|checker.TypeFlagsUnknown) {
 						continue
 					}
-					argumentType := ctx.TypeChecker.GetTypeAtLocation(reportNode)
-
-					if !utils.IsTypeAnyType(argumentType) && (!utils.IsTypeReference(argumentType) || !utils.IsTypeReference(parameterType) || argumentType.Target() != parameterType.Target()) {
+					if !utils.IsTypeAnyType(argumentType) && (!utils.IsTypeReference(parameterType) || argumentType.Target() != parameterType.Target()) {
 						continue
 					}
 

@@ -1,12 +1,17 @@
 package unbound_method
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestUnboundMethodComputedMembers(t *testing.T) {
@@ -121,6 +126,14 @@ func TestUnboundMethodNestedAssignmentPatternDefaults(t *testing.T) {
 				FileName: "jsdoc-arrow-default.js",
 				TSConfig: "tsconfig.allowJs.json",
 			},
+			// Binding-property truth-table cells where nativelyBound=true and parentIsAssignmentPatternLike=false
+			// must suppress pattern-type reporting even when init property is not itself a method (cell 5,
+			// Intl.DateTimeFormat is a var declaration in lib) or is a natively bound method (cell 7).
+			{Code: `const { DateTimeFormat }: { DateTimeFormat(): void } = Intl; void DateTimeFormat;`},
+			{Code: `const { floor }: { floor(): void } = Math; void floor;`},
+			// Multi-property destructuring with only safe fields remains valid.
+			{Code: `const obj = { a: 1, b: 'x', c: () => {}, d(this: void) {} }; const { a, b, c, d } = obj; void [a, b, c, d];`},
+			{Code: `const obj = { a: 1, b: 'x', c: () => {} }; let a, b, c; ({ a, b, c } = obj); void [a, b, c];`},
 		},
 		[]rule_tester.InvalidTestCase{
 			{
@@ -206,5 +219,95 @@ func TestUnboundMethodNestedAssignmentPatternDefaults(t *testing.T) {
 					{MessageId: "unboundWithoutThisAnnotation", Line: 2, Column: 9, EndColumn: 14},
 				},
 			},
+			// Binding-property truth-table cells with assignment-pattern-like parents:
+			// cell 8 (nativelyBound=true, initDangerous=true, assignPatLike=true) and
+			// cell 6 (nativelyBound=true, initDangerous=false, assignPatLike=true) still
+			// fall through to check the pattern type.
+			{
+				Code: `function f({ floor } = Math) { return floor; }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unboundWithoutThisAnnotation", Line: 1, Column: 14, EndColumn: 19},
+				},
+			},
+			{
+				Code: `function f({ DateTimeFormat }: { DateTimeFormat(): void } = Intl) { return DateTimeFormat; }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unboundWithoutThisAnnotation", Line: 1, Column: 14, EndColumn: 28},
+				},
+			},
+			// Cell 1 (nativelyBound=false, initDangerous=false, assignPatLike=false):
+			// safe arrow initializer with method-typed pattern annotation reports via pattern.
+			{
+				Code: `const { a, method }: { a: number; method(): void } = { a: 1, method: () => {} }; void [a, method];`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unboundWithoutThisAnnotation", Line: 1, Column: 12, EndColumn: 18},
+				},
+			},
+			// Multi-property destructuring reports only the unbound method while hoisting init/pattern types.
+			{
+				Code: `const svc = { a: 1, b: 'x', method() {}, c: true }; const { a, b, method, c } = svc; void [a, b, method, c];`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unboundWithoutThisAnnotation", Line: 1, Column: 67, EndColumn: 73},
+				},
+			},
+			{
+				Code: `const svc = { a: 1, b: 'x', method() {}, c: true }; let a, b, method, c; ({ a, b, method, c } = svc); void [a, b, method, c];`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unboundWithoutThisAnnotation", Line: 1, Column: 83, EndColumn: 89},
+				},
+			},
 		})
+}
+
+func BenchmarkUnboundMethod(b *testing.B) {
+	var sb strings.Builder
+	sb.WriteString(`
+interface Config { a: number; b: string; c: boolean; d: number; e: string; }
+export function exercise(cfg: Config, arr: number[]): number {
+  let sum = 0;
+`)
+	for range 120 {
+		sb.WriteString("  { const { a, b, c, d, e } = cfg; sum += a + b.length + (c ? d : e.length) + arr.length; }\n")
+	}
+	sb.WriteString("  return sum;\n}\n")
+
+	root := fixtures.GetRootDir()
+	filePath := tspath.ResolvePath(root.Dir, "bench_unbound_method.ts")
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{filePath: sb.String()})
+	host := hostfs.CreateCompilerHost(root.Dir, fs)
+	compilerProgram, err := hostfs.CreateProgram(true, fs, root.Dir, "tsconfig.json", host)
+	if err != nil {
+		b.Fatal(err)
+	}
+	sourceFile := compilerProgram.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath))
+	lintPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
+		Programs:         []*lintprogram.Program{lintprogram.NewFromCompiler(compilerProgram)},
+		TargetsByProgram: [][]string{{sourceFile.FileName().AsString()}},
+		SingleThreaded:   true,
+		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+			return []rule.ConfiguredRule{{
+				Name:             UnboundMethodRule.Name,
+				Severity:         rule.SeverityError,
+				RequiresTypeInfo: true,
+				Run: func(ctx rule.RuleContext) rule.RuleListeners {
+					return UnboundMethodRule.Run(ctx, nil)
+				},
+			}}
+		},
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if _, err := linter.RunLinter(linter.RunLinterOptions{
+			SingleThreaded: true,
+			LintPlan:       lintPlan,
+			Consumer:       rule.DiagnosticConsumer{Demand: rule.EditDemandNone, Report: func(rule.RuleDiagnostic) {}},
+		}); err != nil {
+			b.Fatal(err)
+		}
+	}
 }

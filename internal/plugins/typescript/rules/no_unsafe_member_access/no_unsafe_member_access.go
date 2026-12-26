@@ -90,14 +90,20 @@ var NoUnsafeMemberAccessRule = rule.CreateRule(rule.Rule{
 		compilerOptions := program.FromContext(&ctx).Options()
 		isNoImplicitThis := compilerOptions.GetStrictOptionValue(compilerOptions.NoImplicitThis)
 
-		stateCache := map[*ast.Node]state{}
+		var stateCache map[*ast.Node]state
+		setCachedState := func(node *ast.Node, s state) {
+			if stateCache == nil {
+				stateCache = make(map[*ast.Node]state)
+			}
+			stateCache[node] = s
+		}
 		// Traversal is source ordered, so the latest ignored heritage range is
 		// enough to classify all of its descendants without an exit listener.
 		ignoredHeritageStart := 0
 		ignoredHeritageEnd := 0
 
-		var checkMemberExpression func(node *ast.Node) state
-		checkMemberExpression = func(node *ast.Node) state {
+		var checkMemberExpression func(node *ast.Node, depth int) state
+		checkMemberExpression = func(node *ast.Node, depth int) state {
 			if ignoredHeritageEnd != 0 && node.Pos() >= ignoredHeritageStart && node.End() <= ignoredHeritageEnd {
 				return stateSafe
 			}
@@ -109,20 +115,26 @@ var NoUnsafeMemberAccessRule = rule.CreateRule(rule.Rule{
 				if ast.IsAccessExpression(object) {
 					// Reuse checked chains before recursing, without adding a cache
 					// lookup for optional accesses with no member receiver.
-					if cachedState, ok := stateCache[node]; ok {
-						return cachedState
+					if stateCache != nil {
+						if cachedState, ok := stateCache[node]; ok {
+							return cachedState
+						}
 					}
 					// ESLint sorts diagnostics by source position. Checking the optional
 					// link's receiver first preserves that order in rslint's
 					// streaming reporter without changing the cached state.
-					checkMemberExpression(object)
+					checkMemberExpression(object, depth+1)
 				}
-				stateCache[node] = stateChained
+				if depth > 0 {
+					setCachedState(node, stateChained)
+				}
 				return stateChained
 			}
 
-			if cachedState, ok := stateCache[node]; ok {
-				return cachedState
+			if stateCache != nil {
+				if cachedState, ok := stateCache[node]; ok {
+					return cachedState
+				}
 			}
 
 			expression := node.Expression()
@@ -130,12 +142,14 @@ var NoUnsafeMemberAccessRule = rule.CreateRule(rule.Rule{
 			// Parentheses are erased in ESTree for ordinary accesses, but an optional
 			// chain is represented by a ChainExpression boundary and must not recurse.
 			if ast.IsAccessExpression(unwrappedExpression) {
-				objectState := checkMemberExpression(unwrappedExpression)
+				objectState := checkMemberExpression(unwrappedExpression, depth+1)
 				if expression == unwrappedExpression || !ast.IsOptionalChain(unwrappedExpression) {
 					if objectState == stateUnsafe {
 						// The inner access was already reported, so suppress the rest of
 						// the same ordinary member chain.
-						stateCache[node] = objectState
+						if depth > 0 {
+							setCachedState(node, objectState)
+						}
 						return objectState
 					}
 				}
@@ -145,7 +159,7 @@ var NoUnsafeMemberAccessRule = rule.CreateRule(rule.Rule{
 				if ast.IsAccessExpression(callee) {
 					// Calls end member-chain suppression. Check the unsafe callee first
 					// so rslint's streaming output retains ESLint's source order.
-					checkMemberExpression(callee)
+					checkMemberExpression(callee, depth+1)
 				}
 			}
 
@@ -154,7 +168,9 @@ var NoUnsafeMemberAccessRule = rule.CreateRule(rule.Rule{
 			if utils.IsTypeAnyType(t) {
 				currentState = stateUnsafe
 			}
-			stateCache[node] = currentState
+			if depth > 0 {
+				setCachedState(node, currentState)
+			}
 
 			if currentState == stateUnsafe {
 				property, propertyName := utils.GetPropertyInfo(ctx.SourceFile, node)
@@ -192,22 +208,23 @@ var NoUnsafeMemberAccessRule = rule.CreateRule(rule.Rule{
 			ast.KindPropertyAccessExpression: func(node *ast.Node) {
 				if ast.IsJsxTagName(node) {
 					// tsgo represents JSXMemberExpression names as property accesses.
-					// Cache the whole tag before traversal reaches its inner links;
-					// runtime expressions in attributes and children remain separate.
-					for member := node; ast.IsPropertyAccessExpression(member); member = member.Expression() {
-						stateCache[member] = stateSafe
+					// Cache inner links before traversal reaches them; the outer tag
+					// itself is never revisited, and runtime expressions in attributes
+					// and children remain separate.
+					for member := node.Expression(); ast.IsPropertyAccessExpression(member); member = member.Expression() {
+						setCachedState(member, stateSafe)
 					}
 					return
 				}
-				checkMemberExpression(node)
+				checkMemberExpression(node, 0)
 			},
 			ast.KindElementAccessExpression: func(node *ast.Node) {
 				if opts.allowOptionalChaining && ast.IsOptionalChainRoot(node) {
-					checkMemberExpression(node)
+					checkMemberExpression(node, 0)
 					return
 				}
 
-				checkMemberExpression(node)
+				checkMemberExpression(node, 0)
 
 				arg := ast.SkipParentheses(node.AsElementAccessExpression().ArgumentExpression)
 				// ESTree represents all of these as Literal nodes.

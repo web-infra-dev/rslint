@@ -69,23 +69,77 @@ func isTypeLike(t *checker.Type, flags checker.TypeFlags) bool {
 	return true
 }
 
+func hasEnumLiteral(t *checker.Type) bool {
+	if t == nil {
+		return false
+	}
+	flags := checker.Type_flags(t)
+	if flags&checker.TypeFlagsUnion != 0 {
+		for _, subType := range t.AsUnionType().Types() {
+			if checker.Type_flags(subType)&checker.TypeFlagsEnumLiteral != 0 {
+				return true
+			}
+		}
+		return false
+	}
+	return flags&checker.TypeFlagsEnumLiteral != 0
+}
+
+// isGuaranteedNonEnumExpression reports whether node is an unparenthesized
+// expression whose TypeScript type can never contain an enum literal.
+// Callers must NOT unwrap parentheses beforehand: JS JSDoc casts like
+// `/** @type {E} */ (0)` wrap their operand in a ParenthesizedExpression.
+func isGuaranteedNonEnumExpression(node *ast.Node) bool {
+	if node == nil {
+		return false
+	}
+	switch node.Kind {
+	case ast.KindNumericLiteral,
+		ast.KindStringLiteral,
+		ast.KindBigIntLiteral,
+		ast.KindNoSubstitutionTemplateLiteral,
+		ast.KindTemplateExpression,
+		ast.KindRegularExpressionLiteral,
+		ast.KindTrueKeyword,
+		ast.KindFalseKeyword,
+		ast.KindNullKeyword,
+		ast.KindArrayLiteralExpression,
+		ast.KindObjectLiteralExpression,
+		ast.KindFunctionExpression,
+		ast.KindArrowFunction,
+		ast.KindClassExpression,
+		ast.KindTypeOfExpression,
+		ast.KindVoidExpression,
+		ast.KindDeleteExpression:
+		return true
+	}
+	return false
+}
+
+type cachedSwitchDiscriminant struct {
+	t       *checker.Type
+	hasEnum bool
+}
+
 var NoUnsafeEnumComparisonRule = rule.CreateRule(rule.Rule{
 	Name:             "no-unsafe-enum-comparison",
 	Schema:           rule.EmptyArraySchema,
 	RequiresTypeInfo: true,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		var switchDiscriminants map[*ast.Node]cachedSwitchDiscriminant
+
 		isMismatchedComparison := func(
 			leftType *checker.Type,
+			leftHasEnum bool,
 			rightType *checker.Type,
+			rightHasEnum bool,
 		) bool {
 			// Allow comparisons that don't have anything to do with enums:
 			//
 			// ```ts
 			// 1 === 2;
 			// ```
-			leftEnumTypes := utils.GetEnumTypes(ctx.TypeChecker, leftType)
-			rightEnumTypes := utils.NewSetFromItems(utils.GetEnumTypes(ctx.TypeChecker, rightType)...)
-			if len(leftEnumTypes) == 0 && rightEnumTypes.Len() == 0 {
+			if !leftHasEnum && !rightHasEnum {
 				return false
 			}
 
@@ -94,9 +148,22 @@ var NoUnsafeEnumComparisonRule = rule.CreateRule(rule.Rule{
 			// ```ts
 			// Fruit.Apple === Fruit.Banana;
 			// ```
-			for _, leftEnumType := range leftEnumTypes {
-				if rightEnumTypes.Has(leftEnumType) {
-					return false
+			if leftHasEnum && rightHasEnum {
+				leftEnumTypes := utils.GetEnumTypes(ctx.TypeChecker, leftType)
+				rightEnumTypes := utils.GetEnumTypes(ctx.TypeChecker, rightType)
+				if len(rightEnumTypes) <= 4 {
+					for _, leftEnumType := range leftEnumTypes {
+						if slices.Contains(rightEnumTypes, leftEnumType) {
+							return false
+						}
+					}
+				} else {
+					rightEnumSet := utils.NewSetFromItems(rightEnumTypes...)
+					for _, leftEnumType := range leftEnumTypes {
+						if rightEnumSet.Has(leftEnumType) {
+							return false
+						}
+					}
 				}
 			}
 
@@ -135,10 +202,36 @@ var NoUnsafeEnumComparisonRule = rule.CreateRule(rule.Rule{
 					return
 				}
 
-				leftType := ctx.TypeChecker.GetTypeAtLocation(expr.Left)
-				rightType := ctx.TypeChecker.GetTypeAtLocation(expr.Right)
+				leftNonEnum := isGuaranteedNonEnumExpression(expr.Left)
+				rightNonEnum := isGuaranteedNonEnumExpression(expr.Right)
+				if leftNonEnum && rightNonEnum {
+					return
+				}
 
-				if isMismatchedComparison(leftType, rightType) {
+				var leftType, rightType *checker.Type
+				var leftHasEnum, rightHasEnum bool
+				if leftNonEnum {
+					rightType = ctx.TypeChecker.GetTypeAtLocation(expr.Right)
+					rightHasEnum = hasEnumLiteral(rightType)
+					if !rightHasEnum {
+						return
+					}
+					leftType = ctx.TypeChecker.GetTypeAtLocation(expr.Left)
+				} else if rightNonEnum {
+					leftType = ctx.TypeChecker.GetTypeAtLocation(expr.Left)
+					leftHasEnum = hasEnumLiteral(leftType)
+					if !leftHasEnum {
+						return
+					}
+					rightType = ctx.TypeChecker.GetTypeAtLocation(expr.Right)
+				} else {
+					leftType = ctx.TypeChecker.GetTypeAtLocation(expr.Left)
+					rightType = ctx.TypeChecker.GetTypeAtLocation(expr.Right)
+					leftHasEnum = hasEnumLiteral(leftType)
+					rightHasEnum = hasEnumLiteral(rightType)
+				}
+
+				if isMismatchedComparison(leftType, leftHasEnum, rightType, rightHasEnum) {
 					// Even apparently direct enum member reads can observe mutation,
 					// initialization order, or import elision at runtime.
 					ctx.ReportNode(node, buildMismatchedConditionMessage())
@@ -146,10 +239,27 @@ var NoUnsafeEnumComparisonRule = rule.CreateRule(rule.Rule{
 			},
 
 			ast.KindCaseClause: func(node *ast.Node) {
-				leftType := ctx.TypeChecker.GetTypeAtLocation(node.Parent.Parent.Expression())
-				rightType := ctx.TypeChecker.GetTypeAtLocation(node.Expression())
+				caseBlock := node.Parent
+				discriminant, ok := switchDiscriminants[caseBlock]
+				if !ok {
+					leftType := ctx.TypeChecker.GetTypeAtLocation(caseBlock.Parent.Expression())
+					discriminant = cachedSwitchDiscriminant{
+						t:       leftType,
+						hasEnum: hasEnumLiteral(leftType),
+					}
+					if switchDiscriminants == nil {
+						switchDiscriminants = make(map[*ast.Node]cachedSwitchDiscriminant)
+					}
+					switchDiscriminants[caseBlock] = discriminant
+				}
 
-				if isMismatchedComparison(leftType, rightType) {
+				caseExpr := node.Expression()
+				if !discriminant.hasEnum && isGuaranteedNonEnumExpression(caseExpr) {
+					return
+				}
+
+				rightType := ctx.TypeChecker.GetTypeAtLocation(caseExpr)
+				if isMismatchedComparison(discriminant.t, discriminant.hasEnum, rightType, hasEnumLiteral(rightType)) {
 					ctx.ReportNode(node, buildMismatchedCaseMessage())
 				}
 			},
