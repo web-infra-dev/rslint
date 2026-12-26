@@ -3,10 +3,17 @@ package no_unsafe_member_access
 // cspell:ignore splitted
 
 import (
+	"strings"
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	lintprogram "github.com/web-infra-dev/rslint/internal/program"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 // TestNoUnsafeMemberAccessExtras locks in branches and edge shapes that the
@@ -95,6 +102,16 @@ function empty() {}
 		// unresolved computed key.
 		{
 			Code:    `declare const safe: { value: number }; declare const key: NotKnown; safe?.[key];`,
+			Options: map[string]any{"allowOptionalChaining": true},
+		},
+		// Deep safe member chains and single/multi-link JSX tags stay valid under
+		// lazy recursive-only caching.
+		{
+			Code: `
+declare const root: { a: { b: { c: { d: { e: number } } } } };
+root.a.b.c.d.e;
+root.a.b?.c.d.e;
+`,
 			Options: map[string]any{"allowOptionalChaining": true},
 		},
 	}
@@ -456,6 +473,41 @@ value.second;`,
 				MessageId: "unsafeMemberExpression", Line: 4, Column: 7, EndLine: 4, EndColumn: 13,
 			}},
 		},
+		// Deep unsafe chains, call-interrupted chains, optional chains, and computed
+		// key chains must memoize inner links cleanly and report in exact source order.
+		{
+			Code: `declare const value: any;
+value.a.b.c.d.e.f;
+value.a.b().c.d().e.f;`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unsafeMemberExpression", Line: 2, Column: 7, EndLine: 2, EndColumn: 8},
+				{MessageId: "unsafeMemberExpression", Line: 3, Column: 7, EndLine: 3, EndColumn: 8},
+				{MessageId: "unsafeMemberExpression", Line: 3, Column: 13, EndLine: 3, EndColumn: 14},
+				{MessageId: "unsafeMemberExpression", Line: 3, Column: 19, EndLine: 3, EndColumn: 20},
+			},
+		},
+		{
+			Code: `declare const value: any;
+value.a.b?.c?.d.e.f;
+(value.a?.b).c.d;`,
+			Options: map[string]any{"allowOptionalChaining": true},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unsafeMemberExpression", Line: 2, Column: 7, EndLine: 2, EndColumn: 8},
+				{MessageId: "unsafeMemberExpression", Line: 2, Column: 17, EndLine: 2, EndColumn: 18},
+				{MessageId: "unsafeMemberExpression", Line: 3, Column: 8, EndLine: 3, EndColumn: 9},
+				{MessageId: "unsafeMemberExpression", Line: 3, Column: 14, EndLine: 3, EndColumn: 15},
+			},
+		},
+		{
+			Code: `declare const value: any;
+declare const key: any;
+value.a[key.x.y].b.c;`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unsafeMemberExpression", Line: 3, Column: 7, EndLine: 3, EndColumn: 8},
+				{MessageId: "unsafeComputedMemberAccess", Line: 3, Column: 9, EndLine: 3, EndColumn: 16},
+				{MessageId: "unsafeMemberExpression", Line: 3, Column: 13, EndLine: 3, EndColumn: 14},
+			},
+		},
 	}
 
 	rule_tester.RunRuleTester(
@@ -466,4 +518,57 @@ value.second;`,
 		valid,
 		invalid,
 	)
+}
+
+func BenchmarkNoUnsafeMemberAccess(b *testing.B) {
+	var sb strings.Builder
+	sb.WriteString(`
+interface Leaf { value: number; next: { count: number }; }
+export function exercise(a: Leaf, b: Leaf): number {
+  let sum = 0;
+`)
+	for range 250 {
+		sb.WriteString("  sum += a.value + b.value + a.next.count;\n")
+	}
+	sb.WriteString("  return sum;\n}\n")
+
+	root := fixtures.GetRootDir()
+	filePath := tspath.ResolvePath(root.Dir, "bench_no_unsafe_member_access.ts")
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{filePath: sb.String()})
+	host := hostfs.CreateCompilerHost(root.Dir, fs)
+	compilerProgram, err := hostfs.CreateProgram(true, fs, root.Dir, "tsconfig.json", host)
+	if err != nil {
+		b.Fatal(err)
+	}
+	sourceFile := compilerProgram.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath))
+	lintPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
+		Programs:         []*lintprogram.Program{lintprogram.NewFromCompiler(compilerProgram)},
+		TargetsByProgram: [][]string{{sourceFile.FileName().AsString()}},
+		SingleThreaded:   true,
+		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+			return []rule.ConfiguredRule{{
+				Name:             NoUnsafeMemberAccessRule.Name,
+				Severity:         rule.SeverityError,
+				RequiresTypeInfo: true,
+				Run: func(ctx rule.RuleContext) rule.RuleListeners {
+					return NoUnsafeMemberAccessRule.Run(ctx, nil)
+				},
+			}}
+		},
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if _, err := linter.RunLinter(linter.RunLinterOptions{
+			SingleThreaded: true,
+			LintPlan:       lintPlan,
+			Consumer:       rule.DiagnosticConsumer{Demand: rule.EditDemandNone, Report: func(rule.RuleDiagnostic) {}},
+		}); err != nil {
+			b.Fatal(err)
+		}
+	}
 }

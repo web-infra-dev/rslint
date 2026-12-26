@@ -63,7 +63,8 @@ func errorTypeAliasName(typePart typeFlagsWithNodeOrType) (string, bool) {
 
 type typeFlagsWithNodeOrType struct {
 	flags checker.TypeFlags
-	// either node or t must be non-nil
+	// For watched flags (flags != TypeFlagsNone), either node or t is non-nil;
+	// the nonWatchedTypePart sentinel leaves both nil.
 	node *ast.Node
 	t    *checker.Type
 }
@@ -109,6 +110,33 @@ func (t *typeFlagsWithNodeOrType) ToString(typeChecker *checker.Checker) string 
 	return typeChecker.TypeToString(t.t)
 }
 
+// nonWatchedTypePart is a non-empty sentinel representing a single non-union
+// constituent whose flags are none of the bottom/top/primitive/literal flags
+// tracked by this rule. Returning len == 1 (never nil) preserves union-length
+// detection in intersection checks such as `('a' | null) & string`.
+var nonWatchedTypePart = []typeFlagsWithNodeOrType{{flags: checker.TypeFlagsNone}}
+
+func isRestFreeTupleType(node *ast.Node) bool {
+	if node == nil || node.Kind != ast.KindTupleType {
+		return false
+	}
+	elements := node.AsTupleTypeNode().Elements
+	if elements == nil {
+		return true
+	}
+	for _, elem := range elements.Nodes {
+		switch elem.Kind {
+		case ast.KindRestType:
+			return false
+		case ast.KindNamedTupleMember:
+			if elem.AsNamedTupleMember().DotDotDotToken != nil {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 var NoRedundantTypeConstituentsRule = rule.CreateRule(rule.Rule{
 	Name:             "no-redundant-type-constituents",
 	Schema:           rule.EmptyArraySchema,
@@ -134,6 +162,31 @@ var NoRedundantTypeConstituentsRule = rule.CreateRule(rule.Rule{
 				flags = checker.TypeFlagsString
 			case ast.KindUnknownKeyword:
 				flags = checker.TypeFlagsUnknown
+			case ast.KindUndefinedKeyword,
+				ast.KindVoidKeyword,
+				ast.KindSymbolKeyword,
+				ast.KindObjectKeyword,
+				ast.KindTypeLiteral,
+				ast.KindFunctionType,
+				ast.KindConstructorType,
+				ast.KindArrayType:
+				return nonWatchedTypePart
+			case ast.KindTupleType:
+				if isRestFreeTupleType(node) {
+					return nonWatchedTypePart
+				}
+			case ast.KindTypeOperator:
+				op := node.AsTypeOperatorNode()
+				switch op.Operator {
+				case ast.KindUniqueKeyword:
+					if op.Type != nil && op.Type.Kind == ast.KindSymbolKeyword {
+						return nonWatchedTypePart
+					}
+				case ast.KindReadonlyKeyword:
+					if op.Type != nil && (op.Type.Kind == ast.KindArrayType || isRestFreeTupleType(op.Type)) {
+						return nonWatchedTypePart
+					}
+				}
 			}
 
 			if flags != checker.TypeFlagsNone {
@@ -153,6 +206,8 @@ var NoRedundantTypeConstituentsRule = rule.CreateRule(rule.Rule{
 					flags = checker.TypeFlagsNumberLiteral
 				case ast.KindStringLiteral:
 					flags = checker.TypeFlagsStringLiteral
+				case ast.KindNullKeyword:
+					return nonWatchedTypePart
 				}
 
 				if flags != checker.TypeFlagsNone {
@@ -318,7 +373,7 @@ var NoRedundantTypeConstituentsRule = rule.CreateRule(rule.Rule{
 				}
 
 				checkLiteralTypeOverridesPrimitive := func(literalTypes []typeFlagsWithNodeOrType, primitiveTypes []*ast.Node, primitiveName string) {
-					if len(literalTypes) == 0 {
+					if len(literalTypes) == 0 || len(primitiveTypes) == 0 {
 						return
 					}
 					typeValuesLiteral := strings.Join(utils.Map(literalTypes, func(t typeFlagsWithNodeOrType) string {
