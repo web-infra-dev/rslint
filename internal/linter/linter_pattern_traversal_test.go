@@ -851,3 +851,76 @@ for ( of xs) {}
 		t.Fatalf("RunLinter error: %v", err)
 	}
 }
+
+func TestPatternTraversalNotAllowPatternSpreads(t *testing.T) {
+	source := `
+const arr = [...exprArr, [...nestedArr]];
+const obj = { ...exprObj, nested: { ...nestedObj } };
+fn(...callArg);
+fn(...callLhs).prop = 1;
+([...restArr] = arr);
+({ ...restObj } = obj);
+({ ...wrappedNonNull }! = obj);
+[({ ...wrappedAs } as any)] = [obj];
+[([...wrappedSatisfies] satisfies any[])] = [arr];
+[(<any[]>[...wrappedAssertion])] = [arr];
+for ([...forOfRest] of [...forOfIterable]) {}
+for ({ ...forInRest } in { ...forInTarget }) {}
+[[...defaultRest] = [...defaultRhs]] = [arr];
+({ a = { ...shorthandDefault }, [[...computedKey][0]]: { ...nestedPatternRest } } = obj);
+`
+
+	var spreadElemEnter, spreadElemExit []string
+	var spreadAssignEnter, spreadAssignExit []string
+
+	exprName := func(node *ast.Node) string {
+		expr := ast.SkipParentheses(node.Expression())
+		if expr != nil && expr.Kind == ast.KindIdentifier {
+			return expr.AsIdentifier().Text
+		}
+		return "<other>"
+	}
+
+	runPatternTraversalTest(t, source, rule.RuleListeners{
+		rule.ListenerOnNotAllowPattern(ast.KindSpreadElement): func(node *ast.Node) {
+			spreadElemEnter = append(spreadElemEnter, exprName(node))
+		},
+		rule.ListenerOnExit(rule.ListenerOnNotAllowPattern(ast.KindSpreadElement)): func(node *ast.Node) {
+			spreadElemExit = append(spreadElemExit, exprName(node))
+		},
+		rule.ListenerOnNotAllowPattern(ast.KindSpreadAssignment): func(node *ast.Node) {
+			spreadAssignEnter = append(spreadAssignEnter, exprName(node))
+		},
+		rule.ListenerOnExit(rule.ListenerOnNotAllowPattern(ast.KindSpreadAssignment)): func(node *ast.Node) {
+			spreadAssignExit = append(spreadAssignExit, exprName(node))
+		},
+	})
+
+	wantElem := []string{
+		"exprArr",
+		"nestedArr",
+		"callArg",
+		"callLhs",
+		"forOfIterable",
+		"defaultRhs",
+		"computedKey",
+	}
+	wantAssign := []string{
+		"exprObj",
+		"nestedObj",
+		"forInTarget",
+		"shorthandDefault",
+	}
+	if !reflect.DeepEqual(spreadElemEnter, wantElem) {
+		t.Errorf("not-allow-pattern SpreadElement enter = %#v, want %#v", spreadElemEnter, wantElem)
+	}
+	if !reflect.DeepEqual(spreadElemExit, wantElem) {
+		t.Errorf("not-allow-pattern SpreadElement exit = %#v, want %#v", spreadElemExit, wantElem)
+	}
+	if !reflect.DeepEqual(spreadAssignEnter, wantAssign) {
+		t.Errorf("not-allow-pattern SpreadAssignment enter = %#v, want %#v", spreadAssignEnter, wantAssign)
+	}
+	if !reflect.DeepEqual(spreadAssignExit, wantAssign) {
+		t.Errorf("not-allow-pattern SpreadAssignment exit = %#v, want %#v", spreadAssignExit, wantAssign)
+	}
+}

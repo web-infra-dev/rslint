@@ -1,7 +1,9 @@
 package prefer_nullish_coalescing
 
 import (
+	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -7007,5 +7009,274 @@ if (!foo) {
 		if replacement != wantSuggestions[i] {
 			t.Errorf("diagnostic %d: replacement = %q, want %q", i, replacement, wantSuggestions[i])
 		}
+	}
+}
+
+func TestPreferNullishCoalescingOptionGuardsAndShadowing(t *testing.T) {
+	valid := []rule_tester.ValidTestCase{
+		// ignoreConditionalTests: true (default) skips conditional tests before type checks.
+		{Code: `declare let a: string | null, b: string; if (a || b) {}`},
+		{Code: `declare let a: string | null, b: string; while (a || b) {}`},
+		{Code: `declare let a: string | null, b: string; const x = (a || b) ? 1 : 2;`},
+		{Code: `declare let a: string | null, b: string; if (a ? a : b) {}`},
+		// ignoreBooleanCoercion skips logical OR and nested ternaries inside global Boolean(...).
+		{
+			Code:    `declare let a: string | null, b: string; Boolean(a || b);`,
+			Options: map[string]any{"ignoreBooleanCoercion": true},
+		},
+		{
+			Code:    `declare let a: string | null, b: string; Boolean((a || b));`,
+			Options: map[string]any{"ignoreBooleanCoercion": true},
+		},
+		{
+			Code:    `declare let a: string | null, b: string, c: string | null; Boolean(c || (a ? a : b));`,
+			Options: map[string]any{"ignoreBooleanCoercion": true},
+		},
+		// ignoreMixedLogicalExpressions skips chains connected to && across parens and multiple ||.
+		{
+			Code:    `declare let a: string | null, b: string | null, c: string, d: boolean; c && (a || (b || d));`,
+			Options: map[string]any{"ignoreMixedLogicalExpressions": true},
+		},
+		// ignoreTernaryTests + ignoreIfStatements skip conditional/if listeners entirely.
+		{
+			Code: `declare let a: string | null, b: string;
+const x = a !== null ? a : b;
+if (a === null) { a = b; }`,
+			Options: map[string]any{"ignoreTernaryTests": true, "ignoreIfStatements": true},
+		},
+		// Combined ignorePrimitives + ignoreConditionalTests: false.
+		{
+			Code:    `declare let a: string | null, b: string; if (a || b) {}`,
+			Options: map[string]any{"ignoreConditionalTests": false, "ignorePrimitives": map[string]any{"string": true}},
+		},
+		{
+			Code:    `declare let a: number | undefined, b: number; Boolean(a || b);`,
+			Options: map[string]any{"ignoreBooleanCoercion": false, "ignorePrimitives": true},
+		},
+	}
+
+	invalid := []rule_tester.InvalidTestCase{
+		// ignoreConditionalTests: false reports inside conditional tests.
+		{
+			Code:    `declare let a: string | null, b: string; if (a || b) {}`,
+			Options: map[string]any{"ignoreConditionalTests": false},
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "preferNullishOverOr", Line: 1, Column: 48, EndColumn: 50,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: "suggestNullish",
+					Output:    `declare let a: string | null, b: string; if (a ?? b) {}`,
+				}},
+			}},
+		},
+		// Direct ConditionalExpression argument of Boolean(...) carve-out still reports (with or without parens).
+		{
+			Code: `declare let a: string | null, b: string;
+Boolean(a ? a : b);
+Boolean((a ? a : b));`,
+			Options: map[string]any{"ignoreBooleanCoercion": true},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "preferNullishOverTernary", Line: 2, Column: 9, EndColumn: 18,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+						MessageId: "suggestNullish",
+						Output: `declare let a: string | null, b: string;
+Boolean(a ?? b);
+Boolean((a ? a : b));`,
+					}},
+				},
+				{
+					MessageId: "preferNullishOverTernary", Line: 3, Column: 10, EndColumn: 19,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+						MessageId: "suggestNullish",
+						Output: `declare let a: string | null, b: string;
+Boolean(a ? a : b);
+Boolean((a ?? b));`,
+					}},
+				},
+			},
+		},
+		// Shadowed Boolean in one scope must report, while unshadowed Boolean in a sibling scope stays ignored.
+		{
+			Code: `declare let a: string | null, b: string;
+function shadowed(Boolean: (v: unknown) => boolean) {
+  return Boolean(a || b);
+}
+function unshadowed() {
+  return Boolean(a || b);
+}`,
+			Options: map[string]any{"ignoreBooleanCoercion": true},
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "preferNullishOverOr", Line: 3, Column: 20, EndColumn: 22,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: "suggestNullish",
+					Output: `declare let a: string | null, b: string;
+function shadowed(Boolean: (v: unknown) => boolean) {
+  return Boolean(a ?? b);
+}
+function unshadowed() {
+  return Boolean(a || b);
+}`,
+				}},
+			}},
+		},
+		// Shadowed undefined in one scope vs unshadowed undefined in a sibling scope.
+		{
+			Code: `declare let a: number | undefined;
+function shadowed(undefined: number) {
+  return a === undefined ? 10 : a;
+}
+function unshadowed() {
+  return a === undefined ? 10 : a;
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "preferNullishOverTernary", Line: 6, Column: 10, EndColumn: 34,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: "suggestNullish",
+					Output: `declare let a: number | undefined;
+function shadowed(undefined: number) {
+  return a === undefined ? 10 : a;
+}
+function unshadowed() {
+  return a ?? 10;
+}`,
+				}},
+			}},
+		},
+		// Pure || chain with ignoreMixedLogicalExpressions: true still reports (BFS finds no &&).
+		{
+			Code:    `declare let a: string | null, b: string | null, c: string; a || b || c;`,
+			Options: map[string]any{"ignoreMixedLogicalExpressions": true},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "preferNullishOverOr", Line: 1, Column: 62, EndColumn: 64,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+						MessageId: "suggestNullish",
+						Output:    `declare let a: string | null, b: string | null, c: string; (a ?? b) || c;`,
+					}},
+				},
+				{
+					MessageId: "preferNullishOverOr", Line: 1, Column: 67, EndColumn: 69,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+						MessageId: "suggestNullish",
+						Output:    `declare let a: string | null, b: string | null, c: string; (a || b) ?? c;`,
+					}},
+				},
+			},
+		},
+		// ignoreTernaryTests + ignoreIfStatements still report || and ||=.
+		{
+			Code: `declare let a: string | null, a2: string | null, b: string;
+const x = a !== null ? a : b;
+if (a === null) { a = b; }
+const y = a2 || b;
+a2 ||= b;`,
+			Options: map[string]any{"ignoreTernaryTests": true, "ignoreIfStatements": true},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "preferNullishOverOr", Line: 4, Column: 14, EndColumn: 16,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+						MessageId: "suggestNullish",
+						Output: `declare let a: string | null, a2: string | null, b: string;
+const x = a !== null ? a : b;
+if (a === null) { a = b; }
+const y = a2 ?? b;
+a2 ||= b;`,
+					}},
+				},
+				{
+					MessageId: "preferNullishOverOr", Line: 5, Column: 4, EndColumn: 7,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+						MessageId: "suggestNullish",
+						Output: `declare let a: string | null, a2: string | null, b: string;
+const x = a !== null ? a : b;
+if (a === null) { a = b; }
+const y = a2 || b;
+a2 ??= b;`,
+					}},
+				},
+			},
+		},
+	}
+
+	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &PreferNullishCoalescingRule, valid, invalid)
+}
+
+func TestPreferNullishCoalescingLongOrChains(t *testing.T) {
+	buildChain := func(arrName string, n int) string {
+		var sb strings.Builder
+		for i := range n {
+			if i > 0 {
+				sb.WriteString(" || ")
+			}
+			fmt.Fprintf(&sb, "%s[%d]", arrName, i)
+		}
+		return sb.String()
+	}
+
+	const chainLen = 256
+	boolChain := "declare const flags: boolean[];\nconst result = " + buildChain("flags", chainLen) + ";\n"
+	nullableChain := buildChain("values", chainLen)
+
+	valid := []rule_tester.ValidTestCase{
+		// Long non-nullable boolean OR chain across default and mixed-logical options.
+		{Code: boolChain},
+		{Code: boolChain, Options: map[string]any{"ignoreConditionalTests": false}},
+		{Code: boolChain, Options: map[string]any{"ignoreBooleanCoercion": true}},
+		{Code: boolChain, Options: map[string]any{"ignoreMixedLogicalExpressions": true}},
+		// Long nullable OR chains ignored by conditional test, Boolean coercion, and mixed logical &&.
+		{
+			Code: "declare const values: (string | null)[];\nif (" + nullableChain + ") {}\n",
+		},
+		{
+			Code:    "declare const values: (string | null)[];\nBoolean(" + nullableChain + ");\n",
+			Options: map[string]any{"ignoreBooleanCoercion": true},
+		},
+		{
+			Code:    "declare const values: (string | null)[];\ndeclare const ok: boolean;\nconst result = (" + nullableChain + ") && ok;\n",
+			Options: map[string]any{"ignoreMixedLogicalExpressions": true},
+		},
+	}
+
+	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &PreferNullishCoalescingRule, valid, nil)
+
+	// Verify a 256-term nullable chain with ignoreMixedLogicalExpressions: true
+	// reports all 255 `||` operators cleanly in linear time.
+	code := "declare const values: (string | null)[];\nconst result = " + nullableChain + ";\n"
+	root := fixtures.GetRootDir()
+	filePath := tspath.ResolvePath(root.Dir, "long_or_chain.ts")
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{filePath: code})
+	host := hostfs.CreateCompilerHost(root.Dir, fs)
+	program, err := hostfs.CreateProgram(true, fs, root.Dir, "tsconfig.json", host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sourceFile := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath))
+
+	var diagCount int
+	linter.LintSingleFile(linter.LintSingleFileOptions{
+		Program:     lintprogram.NewFromCompiler(program),
+		File:        sourceFile.FileName().AsString(),
+		HasTypeInfo: true,
+		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+			return []rule.ConfiguredRule{{
+				Name:     PreferNullishCoalescingRule.Name,
+				Severity: rule.SeverityError,
+				Run: func(ctx rule.RuleContext) rule.RuleListeners {
+					return PreferNullishCoalescingRule.Run(ctx, []any{map[string]any{"ignoreMixedLogicalExpressions": true}})
+				},
+			}}
+		},
+		Consumer: rule.DiagnosticConsumer{
+			Demand: rule.EditDemandNone,
+			Report: func(d rule.RuleDiagnostic) {
+				if d.Message.Id != "preferNullishOverOr" {
+					t.Errorf("unexpected message id %q", d.Message.Id)
+				}
+				diagCount++
+			},
+		},
+	})
+	if diagCount != chainLen-1 {
+		t.Fatalf("diagnostics = %d, want %d", diagCount, chainLen-1)
 	}
 }

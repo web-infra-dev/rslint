@@ -385,6 +385,104 @@ fn();`,
 	)
 }
 
+func TestNoUnsafeCallConstructAndMemoization(t *testing.T) {
+	valid := []rule_tester.ValidTestCase{
+		// `Function` constructor has type `FunctionConstructor` with construct/call signatures.
+		{Code: `
+new Function('return 1');
+new Function('a', 'return a');
+Function('return 1');
+`},
+		// Deep class hierarchy extending Function: constructors are safe, instances checked below.
+		{Code: `
+class SubFunction extends Function {}
+class DeepSubFunction extends SubFunction {}
+new SubFunction();
+new DeepSubFunction();
+new DeepSubFunction();
+SubFunction();
+DeepSubFunction();
+`},
+		// Extending callable interface and repeated safe constructions/calls.
+		{Code: `
+interface Base { id: number; }
+interface CallableSub extends Base { (x: number): number; }
+declare const c: CallableSub;
+c(1);
+c(2);
+class Widget { constructor(public x: number) {} }
+new Widget(1);
+new Widget(2);
+interface SubStr extends Function { (): string; }
+interface SubCtor extends Function { new (): object; }
+declare const sStr: SubStr;
+declare const sCtor: SubCtor;
+sStr();
+new sStr();
+new sStr();
+sCtor();
+new sCtor();
+`},
+	}
+
+	invalid := []rule_tester.InvalidTestCase{
+		// Same `*checker.Type` called via both call and `new` in both orders:
+		// per-file memoization must keep call vs construct results distinct.
+		{
+			Code: `interface SubVoid extends Function { (): void; }
+interface SubVoid2 extends Function { (): void; }
+declare const s1: SubVoid;
+declare const s2: SubVoid2;
+s1();
+new s1();
+s1();
+new s1();
+new s2();
+s2();
+new s2();
+s2();`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unsafeNew", Message: "Unsafe construction of a `Function` typed value.", Line: 6, Column: 1, EndLine: 6, EndColumn: 9},
+				{MessageId: "unsafeNew", Message: "Unsafe construction of a `Function` typed value.", Line: 8, Column: 1, EndLine: 8, EndColumn: 9},
+				{MessageId: "unsafeNew", Message: "Unsafe construction of a `Function` typed value.", Line: 9, Column: 1, EndLine: 9, EndColumn: 9},
+				{MessageId: "unsafeNew", Message: "Unsafe construction of a `Function` typed value.", Line: 11, Column: 1, EndLine: 11, EndColumn: 9},
+			},
+		},
+		// Instances of subclasses extending Function and repeated calls/constructions/template tags.
+		{
+			Code: `class SubFunction extends Function {}
+class DeepSubFunction extends SubFunction {}
+declare const f: Function;
+declare const dsf: DeepSubFunction;
+new f();
+new f();
+f();
+f` + "`a`" + `;
+new dsf();
+dsf();
+dsf` + "`b`" + `;`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unsafeNew", Message: "Unsafe construction of a `Function` typed value.", Line: 5, Column: 1, EndLine: 5, EndColumn: 8},
+				{MessageId: "unsafeNew", Message: "Unsafe construction of a `Function` typed value.", Line: 6, Column: 1, EndLine: 6, EndColumn: 8},
+				{MessageId: "unsafeCall", Message: "Unsafe call of a `Function` typed value.", Line: 7, Column: 1, EndLine: 7, EndColumn: 2},
+				{MessageId: "unsafeTemplateTag", Message: "Unsafe use of a `Function` typed template tag.", Line: 8, Column: 1, EndLine: 8, EndColumn: 2},
+				{MessageId: "unsafeNew", Message: "Unsafe construction of a `Function` typed value.", Line: 9, Column: 1, EndLine: 9, EndColumn: 10},
+				{MessageId: "unsafeCall", Message: "Unsafe call of a `Function` typed value.", Line: 10, Column: 1, EndLine: 10, EndColumn: 4},
+				{MessageId: "unsafeTemplateTag", Message: "Unsafe use of a `Function` typed template tag.", Line: 11, Column: 1, EndLine: 11, EndColumn: 4},
+			},
+		},
+	}
+
+	rule_tester.RunRuleTester(
+		fixtures.GetRootDir(),
+		"tsconfig.json",
+		t,
+		&NoUnsafeCallRule,
+		valid,
+		invalid,
+	)
+}
+
 func BenchmarkNoUnsafeCall(b *testing.B) {
 	var sb strings.Builder
 	sb.WriteString(`

@@ -73,6 +73,13 @@ var (
 	}
 )
 
+const (
+	functionCacheCallChecked uint8 = 1 << iota
+	functionCacheCallUnsafe
+	functionCacheNewChecked
+	functionCacheNewUnsafe
+)
+
 var NoUnsafeCallRule = rule.CreateRule(rule.Rule{
 	Name:             "no-unsafe-call",
 	Schema:           rule.EmptyArraySchema,
@@ -84,6 +91,69 @@ var NoUnsafeCallRule = rule.CreateRule(rule.Rule{
 			compilerOptions,
 			compilerOptions.NoImplicitThis,
 		)
+		// Per-file memoization for non-trivial callee types (classes, extending
+		// interfaces, unions/intersections/type parameters, and `Function`).
+		// Strictly local to this Run (single file + single checker).
+		var functionTypeCache map[*checker.Type]uint8
+
+		isUnsafeFunctionType := func(t *checker.Type, isNew bool) bool {
+			// Fast-path: a non-compound type without a `Function` symbol or any
+			// possible base types (plain functions, methods, arrow functions)
+			// cannot match `Function` or its subtypes.
+			if checker.Type_flags(t)&(checker.TypeFlagsUnion|checker.TypeFlagsIntersection|checker.TypeFlagsTypeParameter) == 0 {
+				symbol := checker.Type_symbol(t)
+				if symbol == nil || (symbol.Name() != "Function" && !typeutil.SymbolMayHaveBaseTypes(symbol)) {
+					return false
+				}
+			}
+
+			checkedBit := functionCacheCallChecked
+			unsafeBit := functionCacheCallUnsafe
+			if isNew {
+				checkedBit = functionCacheNewChecked
+				unsafeBit = functionCacheNewUnsafe
+			}
+			if cached := functionTypeCache[t]; cached&checkedBit != 0 {
+				return cached&unsafeBit != 0
+			}
+
+			var unsafe bool
+			if isNew {
+				// Check construct signatures BEFORE walking base types in
+				// IsBuiltinSymbolLike: constructible classes (including
+				// `new Function(...)` whose type is `FunctionConstructor` and
+				// `class Sub extends Function {}`) are always safe to construct.
+				if len(utils.GetConstructSignatures(ctx.TypeChecker, t)) == 0 &&
+					typeutil.IsBuiltinSymbolLike(program, ctx.TypeChecker, t, functionSymbolNames...) {
+					// Safe to construct if there is at least one non-void call signature.
+					unsafe = true
+					for _, signature := range utils.GetCallSignatures(ctx.TypeChecker, t) {
+						if !utils.IsIntrinsicVoidType(checker.Checker_getReturnTypeOfSignature(ctx.TypeChecker, signature)) {
+							unsafe = false
+							break
+						}
+					}
+				}
+			} else {
+				// Safe to call (including as template tag) if there is at least
+				// one call signature or construct signature.
+				if len(utils.GetCallSignatures(ctx.TypeChecker, t)) == 0 &&
+					len(utils.GetConstructSignatures(ctx.TypeChecker, t)) == 0 &&
+					typeutil.IsBuiltinSymbolLike(program, ctx.TypeChecker, t, functionSymbolNames...) {
+					unsafe = true
+				}
+			}
+
+			if functionTypeCache == nil {
+				functionTypeCache = make(map[*checker.Type]uint8)
+			}
+			entry := functionTypeCache[t] | checkedBit
+			if unsafe {
+				entry |= unsafeBit
+			}
+			functionTypeCache[t] = entry
+			return unsafe
+		}
 
 		checkCall := func(
 			node *ast.Node,
@@ -124,34 +194,7 @@ var NoUnsafeCallRule = rule.CreateRule(rule.Rule{
 				return
 			}
 
-			if typeutil.IsBuiltinSymbolLike(program, ctx.TypeChecker, t, functionSymbolNames...) {
-				// this also matches subtypes of `Function`, like `interface Foo extends Function {}`.
-				//
-				// For weird TS reasons that I don't understand, these are
-				//
-				// safe to construct if:
-				// - they have at least one call signature _that is not void-returning_,
-				// - OR they have at least one construct signature.
-				//
-				// safe to call (including as template) if:
-				// - they have at least one call signature
-				// - OR they have at least one construct signature.
-
-				if len(utils.GetConstructSignatures(ctx.TypeChecker, t)) > 0 {
-					return
-				}
-
-				callSignatures := utils.GetCallSignatures(ctx.TypeChecker, t)
-				if messages.isNew {
-					for _, signature := range callSignatures {
-						if !utils.IsIntrinsicVoidType(checker.Checker_getReturnTypeOfSignature(ctx.TypeChecker, signature)) {
-							return
-						}
-					}
-				} else if len(callSignatures) > 0 {
-					return
-				}
-
+			if isUnsafeFunctionType(t, messages.isNew) {
 				ctx.ReportNode(reportingNode, messages.unsafeFunction)
 			}
 		}

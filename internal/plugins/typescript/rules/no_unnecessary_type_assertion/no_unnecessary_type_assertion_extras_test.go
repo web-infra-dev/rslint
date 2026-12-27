@@ -2077,3 +2077,63 @@ func TestNoUnnecessaryTypeAssertionUsingDeclarations(t *testing.T) {
 		},
 	)
 }
+
+func TestNoUnnecessaryTypeAssertionNonNullConstrainedGenerics(t *testing.T) {
+	rule_tester.RunRuleTester(
+		fixtures.GetRootDir(),
+		"tsconfig.json",
+		t,
+		&NoUnnecessaryTypeAssertionRule,
+		[]rule_tester.ValidTestCase{
+			// Nullable generic constraints (including `unknown`): actualType is T (non-nullable),
+			// constrainedType is nullable, so the non-null assertion is necessary.
+			{Code: `function f<T extends unknown>(x: T) { return x!; }`},
+			{Code: `function f<T extends unknown>(x: { v: T }) { return x.v!; }`},
+			{Code: `function f<T extends unknown>(x: { v: T }) { const y: unknown = x.v!; return y; }`},
+			{Code: `function f<T extends string | undefined>(x: T) { return x!; }`},
+			{Code: `function f<T extends string | undefined>(x: { v: T }) { return x.v!; }`},
+			{Code: `function f<T extends string | null>(x: T) { const y: string = x!; return y; }`},
+			// Nullable property whose contextual type misses null.
+			{Code: `function f(x: { v: string | null | undefined }) { const y: string | undefined = x.v!; return y; }`},
+			// Intersection cast T as T & {} is necessary when T is unconstrained or nullable.
+			{Code: `function f<T>(x: T) { return x as T & {}; }`},
+			{Code: `function f<T extends string | null>(x: T) { return x as T & {}; }`},
+		},
+		[]rule_tester.InvalidTestCase{
+			// Non-nullable generic constraint on identifier and non-identifier property access.
+			{
+				Code:   `function f<T extends string>(x: T) { return x!; }`,
+				Output: []string{`function f<T extends string>(x: T) { return x; }`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssertion"}},
+			},
+			{
+				Code:   `function f<T extends string>(x: { v: T }) { return x.v!; }`,
+				Output: []string{`function f<T extends string>(x: { v: T }) { return x.v; }`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssertion"}},
+			},
+			// Narrowed generic union inside truthy branch has non-nullable constraint.
+			{
+				Code:   `function f<T extends string>(x: T | undefined) { if (x) { return x!; } return ''; }`,
+				Output: []string{`function f<T extends string>(x: T | undefined) { if (x) { return x; } return ''; }`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssertion"}},
+			},
+			// Nullable property and constrained union generic in matching nullable contextual positions.
+			{
+				Code:   `function f(x: { v: string | undefined }) { const y: string | undefined = x.v!; return y; }`,
+				Output: []string{`function f(x: { v: string | undefined }) { const y: string | undefined = x.v; return y; }`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "contextuallyUnnecessary"}},
+			},
+			{
+				Code:   `function f<T extends string | null>(x: T) { const y: string | null = x!; return y; }`,
+				Output: []string{`function f<T extends string | null>(x: T) { const y: string | null = x; return y; }`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "contextuallyUnnecessary"}},
+			},
+			// Intersection cast T as T & {} is unnecessary when T has a non-nullable constraint.
+			{
+				Code:   `function f<T extends string>(x: T) { return x as T & {}; }`,
+				Output: []string{`function f<T extends string>(x: T) { return x; }`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssertion"}},
+			},
+		},
+	)
+}

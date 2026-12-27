@@ -71,12 +71,22 @@ type Options struct {
 	ignorePrimitivesAll                                    bool
 	ignorePrimitives                                       ignorePrimitivesObj
 	ignoreTernaryTests                                     bool
+	ignoredPrimitiveFlags                                  checker.TypeFlags
 }
 
 func defaultOptions() Options {
 	return Options{
 		ignoreConditionalTests: true,
 	}
+}
+
+func resolveOptions(ctx rule.RuleContext, options []any) Options {
+	if len(options) == 0 {
+		return defaultOptions()
+	}
+	return rule.CachedByOptions(ctx, options, func() Options {
+		return parseOptions(options)
+	})
 }
 
 func parseOptions(options []any) Options {
@@ -124,7 +134,20 @@ func parseOptions(options []any) Options {
 			}
 		}
 	}
+	opts.ignoredPrimitiveFlags = opts.typeFlagsToIgnore()
 	return opts
+}
+
+type shadowLookup struct {
+	ctx   rule.RuleContext
+	cache *utils.ShadowCache
+}
+
+func (s *shadowLookup) isShadowed(node *ast.Node, name string) bool {
+	if s.cache == nil {
+		s.cache = utils.ShadowCacheFor(s.ctx)
+	}
+	return s.cache.IsShadowed(node, name)
 }
 
 // nullishCheckOperator: '!', '!=', '!==', ”, '==', '==='
@@ -178,55 +201,33 @@ func isMemberAccessLike(node *ast.Node) bool {
 	return false
 }
 
-func isNullLiteralOrUndefinedIdentifier(node *ast.Node) bool {
-	return utils.IsNullLiteral(node) || isGlobalUndefined(node)
+func isNullLiteralOrUndefinedIdentifier(node *ast.Node, shadows *shadowLookup) bool {
+	return utils.IsNullLiteral(node) || isGlobalUndefined(node, shadows)
 }
 
 // A local binding named undefined is not a nullish value.
-func isGlobalUndefined(node *ast.Node) bool {
-	return utils.IsUndefinedIdentifier(node) && !utils.IsShadowed(node, "undefined")
+func isGlobalUndefined(node *ast.Node, shadows *shadowLookup) bool {
+	return utils.IsUndefinedIdentifier(node) && !shadows.isShadowed(node, "undefined")
 }
 
-func isNodeNullishComparisonBinary(bin *ast.BinaryExpression) bool {
-	return isNullLiteralOrUndefinedIdentifier(bin.Left) && isNullLiteralOrUndefinedIdentifier(bin.Right)
+func isNodeNullishComparisonBinary(bin *ast.BinaryExpression, shadows *shadowLookup) bool {
+	return isNullLiteralOrUndefinedIdentifier(bin.Left, shadows) && isNullLiteralOrUndefinedIdentifier(bin.Right, shadows)
+}
+
+type evalCaches struct {
+	shadows      *shadowLookup
+	condTest     map[*ast.Node]bool
+	boolCtx      map[*ast.Node]bool
+	mixedLogical map[*ast.Node]bool
 }
 
 // isConditionalTest walks parents to see if the expression's value is used as
-// the test of a conditional/loop construct.
-func isConditionalTest(node *ast.Node) bool {
+// the test of a conditional/loop construct. Transparent parent chains are
+// memoized per file so long logical chains take O(N) total work instead of O(N²).
+func (c *evalCaches) isConditionalTest(node *ast.Node) bool {
 	parent := node.Parent
 	if parent == nil {
 		return false
-	}
-	if parent.Kind == ast.KindParenthesizedExpression {
-		return isConditionalTest(parent)
-	}
-	if parent.Kind == ast.KindBinaryExpression {
-		bin := parent.AsBinaryExpression()
-		if isLogicalLikeOperator(bin.OperatorToken.Kind) {
-			return isConditionalTest(parent)
-		}
-		// SequenceExpression (`,`): only the trailing element flows up.
-		if bin.OperatorToken.Kind == ast.KindCommaToken {
-			if bin.Right == node {
-				return isConditionalTest(parent)
-			}
-			return false
-		}
-	}
-	if parent.Kind == ast.KindConditionalExpression {
-		ce := parent.AsConditionalExpression()
-		if ce.WhenTrue == node || ce.WhenFalse == node {
-			return isConditionalTest(parent)
-		}
-		if ce.Condition == node {
-			return true
-		}
-	}
-	if parent.Kind == ast.KindPrefixUnaryExpression {
-		if parent.AsPrefixUnaryExpression().Operator == ast.KindExclamationToken {
-			return isConditionalTest(parent)
-		}
 	}
 	switch parent.Kind {
 	case ast.KindIfStatement:
@@ -237,45 +238,87 @@ func isConditionalTest(node *ast.Node) bool {
 		return parent.AsDoStatement().Expression == node
 	case ast.KindForStatement:
 		return parent.AsForStatement().Condition == node
+	case ast.KindConditionalExpression:
+		ce := parent.AsConditionalExpression()
+		if ce.Condition == node {
+			return true
+		}
+		if ce.WhenTrue != node && ce.WhenFalse != node {
+			return false
+		}
+	case ast.KindParenthesizedExpression:
+	case ast.KindBinaryExpression:
+		bin := parent.AsBinaryExpression()
+		op := bin.OperatorToken.Kind
+		if !isLogicalLikeOperator(op) {
+			// SequenceExpression (`,`): only the trailing element flows up.
+			if op != ast.KindCommaToken || bin.Right != node {
+				return false
+			}
+		}
+	case ast.KindPrefixUnaryExpression:
+		if parent.AsPrefixUnaryExpression().Operator != ast.KindExclamationToken {
+			return false
+		}
+	default:
+		return false
 	}
-	return false
+	if c.condTest != nil {
+		if res, ok := c.condTest[parent]; ok {
+			return res
+		}
+	}
+	res := c.isConditionalTest(parent)
+	if c.condTest == nil {
+		c.condTest = make(map[*ast.Node]bool)
+	}
+	c.condTest[parent] = res
+	return res
 }
 
 // isBooleanConstructorContext walks parents to see if this expression is used
-// as the first argument of a global Boolean(...) call.
-func isBooleanConstructorContext(node *ast.Node) bool {
+// as an argument of a global Boolean(...) call, memoizing transparent chains
+// per file so long logical chains stay O(N).
+func (c *evalCaches) isBooleanConstructorContext(node *ast.Node) bool {
 	parent := node.Parent
 	if parent == nil {
 		return false
 	}
-	if parent.Kind == ast.KindParenthesizedExpression {
-		return isBooleanConstructorContext(parent)
-	}
-	if parent.Kind == ast.KindBinaryExpression {
+	switch parent.Kind {
+	case ast.KindParenthesizedExpression:
+	case ast.KindBinaryExpression:
 		bin := parent.AsBinaryExpression()
-		if isLogicalLikeOperator(bin.OperatorToken.Kind) {
-			return isBooleanConstructorContext(parent)
-		}
-		if bin.OperatorToken.Kind == ast.KindCommaToken {
-			if bin.Right == node {
-				return isBooleanConstructorContext(parent)
+		op := bin.OperatorToken.Kind
+		if !isLogicalLikeOperator(op) {
+			if op != ast.KindCommaToken || bin.Right != node {
+				return false
 			}
+		}
+	case ast.KindConditionalExpression:
+		ce := parent.AsConditionalExpression()
+		if ce.WhenTrue != node && ce.WhenFalse != node {
 			return false
 		}
+	default:
+		return isBuiltInBooleanCall(parent, c.shadows)
 	}
-	if parent.Kind == ast.KindConditionalExpression {
-		ce := parent.AsConditionalExpression()
-		if ce.WhenTrue == node || ce.WhenFalse == node {
-			return isBooleanConstructorContext(parent)
+	if c.boolCtx != nil {
+		if res, ok := c.boolCtx[parent]; ok {
+			return res
 		}
 	}
-	return isBuiltInBooleanCall(parent)
+	res := c.isBooleanConstructorContext(parent)
+	if c.boolCtx == nil {
+		c.boolCtx = make(map[*ast.Node]bool)
+	}
+	c.boolCtx[parent] = res
+	return res
 }
 
 // isBuiltInBooleanCall reports whether `callNode` is a call to the global
 // Boolean(...) with at least one argument. Like upstream, the expression may be
 // any of its arguments.
-func isBuiltInBooleanCall(callNode *ast.Node) bool {
+func isBuiltInBooleanCall(callNode *ast.Node, shadows *shadowLookup) bool {
 	if callNode.Kind != ast.KindCallExpression {
 		return false
 	}
@@ -290,7 +333,7 @@ func isBuiltInBooleanCall(callNode *ast.Node) bool {
 	if call.Arguments == nil || len(call.Arguments.Nodes) == 0 {
 		return false
 	}
-	return !utils.IsShadowed(callNode, "Boolean")
+	return !shadows.isShadowed(callNode, "Boolean")
 }
 
 // logicalExpression returns the BinaryExpression when `node` is what ESTree
@@ -306,17 +349,62 @@ func logicalExpression(node *ast.Node) *ast.BinaryExpression {
 	return bin
 }
 
-// isMixedLogicalExpression mirrors upstream's BFS over parent + left + right
-// looking for an `&&` operator. Parentheses are transparent, and only
-// `LogicalExpression` nodes are expanded; `||=` is not one.
-func isMixedLogicalExpression(node *ast.Node) bool {
-	seen := map[*ast.Node]bool{}
+// isBarBarMixedFast performs an O(1) cache / direct-neighbor check for a `||`
+// node. When decided is false, the node belongs to an uncached multi-node `||`
+// chain with no direct `&&` neighbor, so the full component walk can be
+// deferred until after type eligibility passes.
+func (c *evalCaches) isBarBarMixedFast(node *ast.Node) (isMixed, decided bool) {
+	if c.mixedLogical != nil {
+		if res, ok := c.mixedLogical[node]; ok {
+			return res, true
+		}
+	}
+	bin := node.AsBinaryExpression()
+	parent := utils.ESTreeParent(node)
+	left := utils.ESTreeRuntimeExpression(bin.Left)
+	right := utils.ESTreeRuntimeExpression(bin.Right)
+	hasBarBar := false
+	for _, neighbor := range [3]*ast.Node{parent, left, right} {
+		cb := logicalExpression(neighbor)
+		if cb == nil {
+			continue
+		}
+		switch cb.OperatorToken.Kind {
+		case ast.KindAmpersandAmpersandToken:
+			return true, true
+		case ast.KindBarBarToken:
+			if c.mixedLogical != nil {
+				if res, ok := c.mixedLogical[neighbor]; ok {
+					return res, true
+				}
+			}
+			hasBarBar = true
+		}
+	}
+	if !hasBarBar {
+		return false, true
+	}
+	return false, false
+}
+
+// isBarBarMixedFull walks the entire connected component of `||` nodes once
+// and caches the shared mixed-logical result for every `||` member so long
+// chains stay O(N) total.
+func (c *evalCaches) isBarBarMixedFull(node *ast.Node) bool {
+	if c.mixedLogical != nil {
+		if res, ok := c.mixedLogical[node]; ok {
+			return res
+		}
+	}
+	seen := map[*ast.Node]bool{node: true}
+	component := []*ast.Node{node}
 	bin := node.AsBinaryExpression()
 	queue := []*ast.Node{
 		utils.ESTreeParent(node),
 		utils.ESTreeRuntimeExpression(bin.Left),
 		utils.ESTreeRuntimeExpression(bin.Right),
 	}
+	hasAnd := false
 	for len(queue) > 0 {
 		current := queue[0]
 		queue = queue[1:]
@@ -330,13 +418,87 @@ func isMixedLogicalExpression(node *ast.Node) bool {
 		}
 		switch cb.OperatorToken.Kind {
 		case ast.KindAmpersandAmpersandToken:
-			return true
+			hasAnd = true
 		case ast.KindBarBarToken:
+			component = append(component, current)
 			queue = append(queue,
 				utils.ESTreeParent(current),
 				utils.ESTreeRuntimeExpression(cb.Left),
 				utils.ESTreeRuntimeExpression(cb.Right),
 			)
+		}
+	}
+	if c.mixedLogical == nil {
+		c.mixedLogical = make(map[*ast.Node]bool, len(component))
+	}
+	for _, member := range component {
+		c.mixedLogical[member] = hasAnd
+	}
+	return hasAnd
+}
+
+// mixedLogicalFast performs the O(1) fast check for `||` and `||=`.
+func (c *evalCaches) mixedLogicalFast(node *ast.Node) (isMixed, decided bool) {
+	bin := node.AsBinaryExpression()
+	if bin.OperatorToken.Kind == ast.KindBarBarToken {
+		return c.isBarBarMixedFast(node)
+	}
+	// `||=` is an AssignmentExpression in ESTree (never expanded by BFS from
+	// neighbors), so check whether any of its 3 adjacent expressions is `&&`
+	// or a `||` component connected to `&&`.
+	hasUndecided := false
+	for _, neighbor := range [3]*ast.Node{
+		utils.ESTreeParent(node),
+		utils.ESTreeRuntimeExpression(bin.Left),
+		utils.ESTreeRuntimeExpression(bin.Right),
+	} {
+		cb := logicalExpression(neighbor)
+		if cb == nil {
+			continue
+		}
+		switch cb.OperatorToken.Kind {
+		case ast.KindAmpersandAmpersandToken:
+			return true, true
+		case ast.KindBarBarToken:
+			mixed, ok := c.isBarBarMixedFast(neighbor)
+			if ok {
+				if mixed {
+					return true, true
+				}
+			} else {
+				hasUndecided = true
+			}
+		}
+	}
+	if !hasUndecided {
+		return false, true
+	}
+	return false, false
+}
+
+// isMixedLogicalFull finishes the mixed-logical check when mixedLogicalFast
+// deferred an uncached multi-node `||` chain until after type eligibility.
+func (c *evalCaches) isMixedLogicalFull(node *ast.Node) bool {
+	bin := node.AsBinaryExpression()
+	if bin.OperatorToken.Kind == ast.KindBarBarToken {
+		return c.isBarBarMixedFull(node)
+	}
+	for _, neighbor := range [3]*ast.Node{
+		utils.ESTreeParent(node),
+		utils.ESTreeRuntimeExpression(bin.Left),
+		utils.ESTreeRuntimeExpression(bin.Right),
+	} {
+		cb := logicalExpression(neighbor)
+		if cb == nil {
+			continue
+		}
+		switch cb.OperatorToken.Kind {
+		case ast.KindAmpersandAmpersandToken:
+			return true
+		case ast.KindBarBarToken:
+			if c.isBarBarMixedFull(neighbor) {
+				return true
+			}
 		}
 	}
 	return false
@@ -432,7 +594,7 @@ func isNodeEqual(a, b *ast.Node) bool {
 	return false
 }
 
-func getOperatorAndNodesInsideTestExpression(test *ast.Node) (operator nullishCheckOperator, nodes []*ast.Node, ok bool) {
+func getOperatorAndNodesInsideTestExpression(test *ast.Node, shadows *shadowLookup) (operator nullishCheckOperator, nodes []*ast.Node, ok bool) {
 	test = ast.SkipParentheses(test)
 	if test == nil {
 		return "", nil, false
@@ -479,7 +641,7 @@ func getOperatorAndNodesInsideTestExpression(test *ast.Node) (operator nullishCh
 	}
 	leftBin := leftRaw.AsBinaryExpression()
 	rightBin := rightRaw.AsBinaryExpression()
-	if isNodeNullishComparisonBinary(leftBin) || isNodeNullishComparisonBinary(rightBin) {
+	if isNodeNullishComparisonBinary(leftBin, shadows) || isNodeNullishComparisonBinary(rightBin, shadows) {
 		return "", nil, false
 	}
 	lo := leftBin.OperatorToken.Kind
@@ -541,7 +703,7 @@ func isTypeEligibleForPreferNullish(t *checker.Type, opts *Options) bool {
 	if !utils.IsNullableType(t) {
 		return false
 	}
-	ignorable := opts.typeFlagsToIgnore()
+	ignorable := opts.ignoredPrimitiveFlags
 	if ignorable == 0 {
 		return true
 	}
@@ -559,18 +721,15 @@ func isTypeEligibleForPreferNullish(t *checker.Type, opts *Options) bool {
 	return true
 }
 
-// isTruthinessCheckEligible mirrors upstream — note the carve-out: when the
-// node is a ConditionalExpression that is the direct argument of a
-// CallExpression, the ignoreBooleanCoercion early-return does NOT fire.
-func isTruthinessCheckEligible(ctx rule.RuleContext, opts *Options, node *ast.Node, testNode *ast.Node) bool {
-	t := ctx.TypeChecker.GetTypeAtLocation(ast.SkipParentheses(testNode))
-	if !isTypeEligibleForPreferNullish(t, opts) {
-		return false
+// isTruthinessCheckContextIgnored evaluates the syntactic context guards before
+// querying the type checker. Note the carve-out: when the node is a
+// ConditionalExpression that is the direct argument of a CallExpression, the
+// ignoreBooleanCoercion early-return does NOT fire.
+func isTruthinessCheckContextIgnored(opts *Options, caches *evalCaches, node *ast.Node) bool {
+	if opts.ignoreConditionalTests && caches.isConditionalTest(node) {
+		return true
 	}
-	if opts.ignoreConditionalTests && isConditionalTest(node) {
-		return false
-	}
-	if opts.ignoreBooleanCoercion && isBooleanConstructorContext(node) {
+	if opts.ignoreBooleanCoercion && caches.isBooleanConstructorContext(node) {
 		// Carve-out: a ConditionalExpression whose direct parent is a
 		// CallExpression should still report.
 		//
@@ -586,10 +745,20 @@ func isTruthinessCheckEligible(ctx rule.RuleContext, opts *Options, node *ast.No
 		if node.Kind != ast.KindConditionalExpression ||
 			p == nil ||
 			p.Kind != ast.KindCallExpression {
-			return false
+			return true
 		}
 	}
-	return true
+	return false
+}
+
+// isTruthinessCheckEligible mirrors upstream, running syntactic guards before
+// querying the type checker.
+func isTruthinessCheckEligible(ctx rule.RuleContext, opts *Options, caches *evalCaches, node *ast.Node, testNode *ast.Node) bool {
+	if isTruthinessCheckContextIgnored(opts, caches, node) {
+		return false
+	}
+	t := ctx.TypeChecker.GetTypeAtLocation(ast.SkipParentheses(testNode))
+	return isTypeEligibleForPreferNullish(t, opts)
 }
 
 // pendingReports buffers the rule's reports so they are emitted in source
@@ -611,6 +780,9 @@ func (p *pendingReports) add(pos int, emit func()) {
 }
 
 func (p *pendingReports) flush() {
+	if len(p.reports) == 0 {
+		return
+	}
 	slices.SortStableFunc(p.reports, func(a, b pendingReport) int {
 		return cmp.Compare(a.pos, b.pos)
 	})
@@ -622,12 +794,24 @@ func (p *pendingReports) flush() {
 
 // reportPreferNullishOverOr handles `x || y` and `x ||= y`. They share one
 // BinaryExpression listener in tsgo.
-func reportPreferNullishOverOr(ctx rule.RuleContext, opts *Options, pending *pendingReports, node *ast.Node, description, equals string) {
-	bin := node.AsBinaryExpression()
-	if !isTruthinessCheckEligible(ctx, opts, node, bin.Left) {
+func reportPreferNullishOverOr(ctx rule.RuleContext, opts *Options, caches *evalCaches, pending *pendingReports, node *ast.Node, description, equals string) {
+	if isTruthinessCheckContextIgnored(opts, caches, node) {
 		return
 	}
-	if opts.ignoreMixedLogicalExpressions && isMixedLogicalExpression(node) {
+	mixedDecided := !opts.ignoreMixedLogicalExpressions
+	if !mixedDecided {
+		var isMixed bool
+		isMixed, mixedDecided = caches.mixedLogicalFast(node)
+		if isMixed {
+			return
+		}
+	}
+	bin := node.AsBinaryExpression()
+	t := ctx.TypeChecker.GetTypeAtLocation(ast.SkipParentheses(bin.Left))
+	if !isTypeEligibleForPreferNullish(t, opts) {
+		return
+	}
+	if !mixedDecided && caches.isMixedLogicalFull(node) {
 		return
 	}
 
@@ -675,17 +859,14 @@ func addOrParenFixes(sf *ast.SourceFile, node *ast.Node, fixes *[]rule.RuleFix) 
 
 // reportPreferNullishOverTernary reports on a ConditionalExpression whose test
 // can be replaced by ?? on the corresponding branches.
-func reportPreferNullishOverTernary(ctx rule.RuleContext, opts *Options, pending *pendingReports, node *ast.Node) {
-	if opts.ignoreTernaryTests {
-		return
-	}
+func reportPreferNullishOverTernary(ctx rule.RuleContext, opts *Options, caches *evalCaches, pending *pendingReports, node *ast.Node) {
 	ce := node.AsConditionalExpression()
-	op, nodesInsideTest, ok := getOperatorAndNodesInsideTestExpression(ce.Condition)
+	op, nodesInsideTest, ok := getOperatorAndNodesInsideTestExpression(ce.Condition, caches.shadows)
 	if !ok {
 		return
 	}
 	nonNullishBranch, nullishBranch := getBranchNodes(ce, op)
-	leftNode, fixable := getNullishCoalescingParams(ctx, opts, node, nonNullishBranch, nodesInsideTest, op)
+	leftNode, fixable := getNullishCoalescingParams(ctx, opts, caches, node, nonNullishBranch, nodesInsideTest, op)
 	if !fixable {
 		return
 	}
@@ -795,10 +976,7 @@ func needsParensAsCoalesceRight(node *ast.Node) bool {
 	return false
 }
 
-func reportPreferNullishOverIf(ctx rule.RuleContext, opts *Options, pending *pendingReports, node *ast.Node) {
-	if opts.ignoreIfStatements {
-		return
-	}
+func reportPreferNullishOverIf(ctx rule.RuleContext, opts *Options, caches *evalCaches, pending *pendingReports, node *ast.Node) {
 	is := node.AsIfStatement()
 	if is.ElseStatement != nil {
 		return
@@ -837,14 +1015,14 @@ func reportPreferNullishOverIf(ctx rule.RuleContext, opts *Options, pending *pen
 	leftAssignment := bin.Left
 	rightAssignment := bin.Right
 
-	op, nodesInsideTest, ok := getOperatorAndNodesInsideTestExpression(is.Expression)
+	op, nodesInsideTest, ok := getOperatorAndNodesInsideTestExpression(is.Expression, caches.shadows)
 	if !ok {
 		return
 	}
 	if op != opNotTruth && op != opEqEq && op != opEqEqEq {
 		return
 	}
-	_, fixable := getNullishCoalescingParams(ctx, opts, node, leftAssignment, nodesInsideTest, op)
+	_, fixable := getNullishCoalescingParams(ctx, opts, caches, node, leftAssignment, nodesInsideTest, op)
 	if !fixable {
 		return
 	}
@@ -929,6 +1107,7 @@ func formatComments(sf *ast.SourceFile, comments []*ast.CommentRange, start, end
 func getNullishCoalescingParams(
 	ctx rule.RuleContext,
 	opts *Options,
+	caches *evalCaches,
 	node *ast.Node,
 	nonNullishNode *ast.Node,
 	nodesInsideTestExpression []*ast.Node,
@@ -966,7 +1145,7 @@ func getNullishCoalescingParams(
 			tnSkipped := ast.SkipParentheses(tn)
 			if utils.IsNullLiteral(tnSkipped) {
 				hasNullCheck = true
-			} else if isGlobalUndefined(tnSkipped) {
+			} else if isGlobalUndefined(tnSkipped, caches.shadows) {
 				hasUndefinedCheck = true
 			} else if areNodesSimilarMemberAccess(tn, nonNullishNode) {
 				if nullishCoalescingLeftNode == nil {
@@ -983,7 +1162,7 @@ func getNullishCoalescingParams(
 	}
 
 	if hasTruthinessCheck {
-		if !isTruthinessCheckEligible(ctx, opts, node, nullishCoalescingLeftNode) {
+		if !isTruthinessCheckEligible(ctx, opts, caches, node, nullishCoalescingLeftNode) {
 			return nil, false
 		}
 		return nullishCoalescingLeftNode, true
@@ -1046,15 +1225,16 @@ var PreferNullishCoalescingRule = rule.CreateRule(rule.Rule{
 	Schema:           rule.NewSchema(schemaJSON),
 	RequiresTypeInfo: true,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		opts := parseOptions(options)
+		opts := resolveOptions(ctx, options)
 		compilerOptions := program.FromContext(&ctx).Options()
 		isStrictNullChecks := utils.IsStrictCompilerOptionEnabled(compilerOptions, compilerOptions.StrictNullChecks)
 		if !isStrictNullChecks && !opts.allowRuleToRunWithoutStrictNullChecksIKnowWhatIAmDoing {
 			ctx.ReportRange(core.NewTextRange(0, 0), buildNoStrictNullCheckMessage())
 		}
 
+		caches := &evalCaches{shadows: &shadowLookup{ctx: ctx}}
 		pending := &pendingReports{}
-		return rule.RuleListeners{
+		listeners := rule.RuleListeners{
 			rule.ListenerOnExit(ast.KindBinaryExpression): func(node *ast.Node) {
 				bin := node.AsBinaryExpression()
 				op := bin.OperatorToken.Kind
@@ -1062,20 +1242,25 @@ var PreferNullishCoalescingRule = rule.CreateRule(rule.Rule{
 					return
 				}
 				if op == ast.KindBarBarToken {
-					reportPreferNullishOverOr(ctx, &opts, pending, node, "or", "")
+					reportPreferNullishOverOr(ctx, &opts, caches, pending, node, "or", "")
 				} else {
-					reportPreferNullishOverOr(ctx, &opts, pending, node, "assignment", "=")
+					reportPreferNullishOverOr(ctx, &opts, caches, pending, node, "assignment", "=")
 				}
-			},
-			ast.KindConditionalExpression: func(node *ast.Node) {
-				reportPreferNullishOverTernary(ctx, &opts, pending, node)
-			},
-			ast.KindIfStatement: func(node *ast.Node) {
-				reportPreferNullishOverIf(ctx, &opts, pending, node)
 			},
 			rule.ListenerOnExit(ast.KindEndOfFile): func(*ast.Node) {
 				pending.flush()
 			},
 		}
+		if !opts.ignoreTernaryTests {
+			listeners[ast.KindConditionalExpression] = func(node *ast.Node) {
+				reportPreferNullishOverTernary(ctx, &opts, caches, pending, node)
+			}
+		}
+		if !opts.ignoreIfStatements {
+			listeners[ast.KindIfStatement] = func(node *ast.Node) {
+				reportPreferNullishOverIf(ctx, &opts, caches, pending, node)
+			}
+		}
+		return listeners
 	},
 })

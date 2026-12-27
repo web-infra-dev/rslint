@@ -86,10 +86,17 @@ type NoMisusedSpreadOptions struct {
 	Allow []typeutil.TypeOrValueSpecifier
 }
 
-func parseOptions(options []any) NoMisusedSpreadOptions {
-	opts := NoMisusedSpreadOptions{
-		Allow: []typeutil.TypeOrValueSpecifier{},
+func resolveOptions(ctx rule.RuleContext, options []any) NoMisusedSpreadOptions {
+	if len(options) == 0 {
+		return NoMisusedSpreadOptions{}
 	}
+	return rule.CachedByOptions(ctx, options, func() NoMisusedSpreadOptions {
+		return parseOptions(options)
+	})
+}
+
+func parseOptions(options []any) NoMisusedSpreadOptions {
+	opts := NoMisusedSpreadOptions{}
 	if len(options) == 0 {
 		return opts
 	}
@@ -106,69 +113,381 @@ func isString(t *checker.Type) bool {
 	})
 }
 
-func isPromise(program *program.Program, typeChecker *checker.Checker, t *checker.Type) bool {
-	return utils.TypeRecurser(t, func(t *checker.Type) bool {
-		return typeutil.IsPromiseLike(program, typeChecker, t)
-	})
+type builtinSpreadKind uint8
+
+const (
+	builtinSpreadPromise builtinSpreadKind = 1 << iota
+	builtinSpreadMap
+)
+
+func isClassConstructorType(t *checker.Type) bool {
+	symbol := checker.Type_symbol(t)
+	return symbol != nil && checker.Type_flags(t)&checker.TypeFlagsObject != 0 &&
+		checker.Type_objectFlags(t)&checker.ObjectFlagsAnonymous != 0 &&
+		symbol.Flags()&ast.SymbolFlagsClass != 0
 }
 
-func isFunctionWithoutProps(typeChecker *checker.Checker, t *checker.Type) bool {
-	return utils.TypeRecurser(t, func(t *checker.Type) bool {
-		return len(utils.GetCallSignatures(typeChecker, t)) != 0 && len(checker.Checker_getPropertiesOfType(typeChecker, t)) == 0
-	})
-}
+// classifyBuiltinPromiseOrMap checks any requested subset of Promise-like
+// (matching typeutil.IsPromiseLike, which excludes class constructors) and
+// Map-like (matching typeutil.IsBuiltinSymbolLike for Map/ReadonlyMap/WeakMap)
+// in a single base-type hierarchy walk per leaf.
+func classifyBuiltinPromiseOrMap(
+	prog *program.Program,
+	typeChecker *checker.Checker,
+	t *checker.Type,
+	wanted builtinSpreadKind,
+) builtinSpreadKind {
+	if t == nil || wanted == 0 {
+		return 0
+	}
 
-func isMap(program *program.Program, typeChecker *checker.Checker, t *checker.Type) bool {
-	return utils.TypeRecurser(t, func(t *checker.Type) bool {
-		return typeutil.IsBuiltinSymbolLike(program, typeChecker, t, "Map", "ReadonlyMap", "WeakMap")
-	})
-}
+	classifyBases := func(root *checker.Type, memoWanted builtinSpreadKind) builtinSpreadKind {
+		const singleBranchMemoThreshold = 16
+		var memo map[*checker.Type]builtinSpreadKind
+		var visit func(*checker.Type, builtinSpreadKind, int) builtinSpreadKind
 
-func isArray(typeChecker *checker.Checker, t *checker.Type) bool {
-	return utils.TypeRecurser(t, func(t *checker.Type) bool {
-		return checker.Checker_isArrayOrTupleType(typeChecker, t)
-	})
-}
-
-func isIterable(typeChecker *checker.Checker, t *checker.Type) bool {
-	return utils.TypeRecurser(t, func(t *checker.Type) bool {
-		e := utils.GetWellKnownSymbolPropertyOfType(t, "iterator", typeChecker)
-
-		return e != nil
-	})
-}
-
-func isClassInstance(typeChecker *checker.Checker, t *checker.Type) bool {
-	return utils.TypeRecurser(t, func(t *checker.Type) bool {
-		// If the type itself has a construct signature, it's a class(-like)
-		if len(utils.GetConstructSignatures(typeChecker, t)) != 0 {
-			return false
+		visitMemo := func(part *checker.Type, depth int) builtinSpreadKind {
+			if memo == nil {
+				memo = make(map[*checker.Type]builtinSpreadKind)
+			}
+			if partKind, ok := memo[part]; ok {
+				return partKind
+			}
+			// Guard against cyclic types before recursing, and always query
+			// with the full entry wanted mask (`memoWanted`), never a narrowed
+			// `remaining` mask, so shared bases/intersections are never cached
+			// with partial bits.
+			memo[part] = 0
+			partKind := visit(part, memoWanted, depth)
+			memo[part] = partKind
+			return partKind
 		}
 
-		symbol := checker.Type_symbol(t)
-		if symbol == nil || symbol.Declarations() == nil {
-			return false
+		visit = func(cur *checker.Type, curWanted builtinSpreadKind, depth int) builtinSpreadKind {
+			if cur == nil || curWanted == 0 {
+				return 0
+			}
+			flags := checker.Type_flags(cur)
+			switch {
+			case flags&checker.TypeFlagsUnion != 0:
+				parts := cur.Types()
+				if len(parts) == 1 && memo == nil && depth < singleBranchMemoThreshold {
+					return visit(parts[0], curWanted, depth+1)
+				}
+				res := curWanted
+				for _, part := range parts {
+					res &= visitMemo(part, depth+1)
+					if res == 0 {
+						return 0
+					}
+				}
+				return res
+			case flags&checker.TypeFlagsIntersection != 0:
+				parts := cur.Types()
+				if len(parts) == 1 && memo == nil && depth < singleBranchMemoThreshold {
+					return visit(parts[0], curWanted, depth+1)
+				}
+				var res builtinSpreadKind
+				remaining := curWanted
+				for _, part := range parts {
+					res |= visitMemo(part, depth+1) & remaining
+					remaining = curWanted &^ res
+					if remaining == 0 {
+						return res
+					}
+				}
+				return res
+			case flags&checker.TypeFlagsTypeParameter != 0:
+				// Always memoize base-constraint hops so single-branch cycles
+				// through generic heritage clauses (`interface A<T extends B> extends Id<T>`)
+				// terminate cleanly.
+				constraint := checker.Checker_getBaseConstraintOfType(typeChecker, cur)
+				if constraint == nil {
+					return 0
+				}
+				return visitMemo(constraint, depth+1) & curWanted
+			}
+
+			symbol := checker.Type_symbol(cur)
+			if symbol == nil {
+				return 0
+			}
+			var matched builtinSpreadKind
+			switch symbol.Name() {
+			case "Promise":
+				if curWanted&builtinSpreadPromise != 0 && typeutil.IsSymbolFromDefaultLibrary(prog, symbol) {
+					matched |= builtinSpreadPromise
+				}
+			case "Map", "ReadonlyMap", "WeakMap":
+				if curWanted&builtinSpreadMap != 0 && typeutil.IsSymbolFromDefaultLibrary(prog, symbol) {
+					matched |= builtinSpreadMap
+				}
+			}
+			remaining := curWanted &^ matched
+			if remaining == 0 || !typeutil.SymbolMayHaveBaseTypes(symbol) {
+				return matched
+			}
+			declared := checker.Checker_getDeclaredTypeOfSymbol(typeChecker, symbol)
+			candidates := checker.Checker_getBaseTypes(typeChecker, declared)
+			if len(candidates) == 0 {
+				return matched
+			}
+			if len(candidates) == 1 && memo == nil && depth < singleBranchMemoThreshold {
+				return matched | visit(candidates[0], remaining, depth+1)
+			}
+			for _, part := range candidates {
+				matched |= visitMemo(part, depth+1) & remaining
+				remaining = curWanted &^ matched
+				if remaining == 0 {
+					return matched
+				}
+			}
+			return matched
 		}
 
-		// If the type's symbol has a construct signature, the type is an instance
-		for _, decl := range symbol.Declarations() {
-			if len(utils.GetConstructSignatures(typeChecker, typeChecker.GetTypeOfSymbolAtLocation(symbol, decl))) != 0 {
-				return true
+		return visit(root, memoWanted, 0)
+	}
+
+	var visitType func(*checker.Type, builtinSpreadKind) builtinSpreadKind
+	visitType = func(cur *checker.Type, curWanted builtinSpreadKind) builtinSpreadKind {
+		if cur == nil || curWanted == 0 {
+			return 0
+		}
+		flags := checker.Type_flags(cur)
+		switch {
+		case flags&checker.TypeFlagsUnion != 0:
+			res := curWanted
+			for _, part := range cur.Types() {
+				res &= visitType(part, res)
+				if res == 0 {
+					return 0
+				}
+			}
+			return res
+		case flags&checker.TypeFlagsIntersection != 0:
+			var res builtinSpreadKind
+			for _, part := range cur.Types() {
+				res |= visitType(part, curWanted&^res)
+				if res == curWanted {
+					return res
+				}
+			}
+			return res
+		case flags&checker.TypeFlagsTypeParameter != 0:
+			return visitType(checker.Checker_getBaseConstraintOfType(typeChecker, cur), curWanted)
+		}
+		if curWanted&builtinSpreadPromise != 0 && isClassConstructorType(cur) {
+			curWanted &^= builtinSpreadPromise
+			if curWanted == 0 {
+				return 0
 			}
 		}
-		return false
+		return classifyBases(cur, curWanted)
+	}
+
+	return visitType(t, wanted)
+}
+
+func isMap(prog *program.Program, typeChecker *checker.Checker, t *checker.Type) bool {
+	return utils.TypeRecurser(t, func(leaf *checker.Type) bool {
+		return classifyBuiltinPromiseOrMap(prog, typeChecker, leaf, builtinSpreadMap) != 0
 	})
 }
 
-func isClassDeclaration(t *checker.Type) bool {
-	return utils.TypeRecurser(t, func(t *checker.Type) bool {
-		if utils.IsObjectType(t) && checker.Type_objectFlags(t)&checker.ObjectFlagsInstantiationExpressionType != 0 {
+func isFunctionWithoutPropsLeaf(typeChecker *checker.Checker, t *checker.Type) bool {
+	return len(utils.GetCallSignatures(typeChecker, t)) != 0 && len(checker.Checker_getPropertiesOfType(typeChecker, t)) == 0
+}
+
+func isClassInstanceLeaf(typeChecker *checker.Checker, t *checker.Type) bool {
+	symbol := checker.Type_symbol(t)
+	if symbol == nil {
+		return false
+	}
+	decls := symbol.Declarations()
+	if len(decls) == 0 {
+		return false
+	}
+	// Pure anonymous object/type literals never merge with value declarations
+	// and never yield construct signatures from GetTypeOfSymbolAtLocation.
+	if symbol.CheckFlags() == 0 && (symbol.Flags() == ast.SymbolFlagsTypeLiteral || symbol.Flags() == ast.SymbolFlagsObjectLiteral) {
+		return false
+	}
+
+	// If the type itself has a construct signature, it's a class(-like)
+	if len(utils.GetConstructSignatures(typeChecker, t)) != 0 {
+		return false
+	}
+
+	// If the type's symbol has a construct signature, the type is an instance.
+	// Non-identifier declarations all resolve to the same symbol type in
+	// GetTypeOfSymbolAtLocation, so avoid repeating the lookup across merged
+	// interface declarations.
+	checkedPlainDecl := false
+	for _, decl := range decls {
+		isPlainDecl := !ast.IsIdentifier(decl) && !ast.IsPrivateIdentifier(decl)
+		if isPlainDecl {
+			if checkedPlainDecl {
+				continue
+			}
+			checkedPlainDecl = true
+		}
+		if len(utils.GetConstructSignatures(typeChecker, typeChecker.GetTypeOfSymbolAtLocation(symbol, decl))) != 0 {
 			return true
 		}
+	}
+	return false
+}
 
-		symbol := checker.Type_symbol(t)
-		return symbol != nil && symbol.ValueDeclaration() != nil && (ast.IsClassExpression(symbol.ValueDeclaration()) || ast.IsClassDeclaration(symbol.ValueDeclaration()))
-	})
+func isClassDeclarationLeaf(t *checker.Type) bool {
+	if utils.IsObjectType(t) && checker.Type_objectFlags(t)&checker.ObjectFlagsInstantiationExpressionType != 0 {
+		return true
+	}
+
+	symbol := checker.Type_symbol(t)
+	return symbol != nil && symbol.ValueDeclaration() != nil && (ast.IsClassExpression(symbol.ValueDeclaration()) || ast.IsClassDeclaration(symbol.ValueDeclaration()))
+}
+
+type objectSpreadViolation uint8
+
+const (
+	objectSpreadPromise objectSpreadViolation = iota + 1
+	objectSpreadFunction
+	objectSpreadMap
+	objectSpreadArray
+	objectSpreadIterable
+	objectSpreadClassInstance
+	objectSpreadClassDeclaration
+	objectSpreadNone objectSpreadViolation = 255
+)
+
+const nonObjectIntrinsicFlags = checker.TypeFlagsAny |
+	checker.TypeFlagsUnknown |
+	checker.TypeFlagsNever |
+	checker.TypeFlagsNull |
+	checker.TypeFlagsUndefined |
+	checker.TypeFlagsVoid
+
+// classifyObjectSpread evaluates all object-spread checks in a single traversal
+// over t's union/intersection leaves while preserving exact diagnostic
+// precedence:
+// Promise > FunctionWithoutProps > Map > Array > (Iterable && !String) > ClassInstance > ClassDeclaration.
+func classifyObjectSpread(
+	prog *program.Program,
+	typeChecker *checker.Checker,
+	t *checker.Type,
+	getIteratorPropName func() string,
+) objectSpreadViolation {
+	if !utils.IsTypeFlagSet(t, checker.TypeFlagsUnionOrIntersection) {
+		if utils.IsTypeFlagSet(t, nonObjectIntrinsicFlags|checker.TypeFlagsStringLike) {
+			return objectSpreadNone
+		}
+		builtin := classifyBuiltinPromiseOrMap(prog, typeChecker, t, builtinSpreadPromise|builtinSpreadMap)
+		if builtin&builtinSpreadPromise != 0 {
+			return objectSpreadPromise
+		}
+		if isFunctionWithoutPropsLeaf(typeChecker, t) {
+			return objectSpreadFunction
+		}
+		if builtin&builtinSpreadMap != 0 {
+			return objectSpreadMap
+		}
+		if checker.Checker_isArrayOrTupleType(typeChecker, t) {
+			return objectSpreadArray
+		}
+		if checker.Checker_getPropertyOfType(typeChecker, t, getIteratorPropName()) != nil {
+			return objectSpreadIterable
+		}
+		if isClassInstanceLeaf(typeChecker, t) {
+			return objectSpreadClassInstance
+		}
+		if isClassDeclarationLeaf(t) {
+			return objectSpreadClassDeclaration
+		}
+		return objectSpreadNone
+	}
+
+	best := objectSpreadNone
+	hasString := false
+	hasIterable := false
+
+	var visit func(*checker.Type)
+	visit = func(cur *checker.Type) {
+		if best == objectSpreadPromise {
+			return
+		}
+		if utils.IsTypeFlagSet(cur, checker.TypeFlagsUnionOrIntersection) {
+			for _, sub := range cur.Types() {
+				visit(sub)
+				if best == objectSpreadPromise {
+					return
+				}
+			}
+			return
+		}
+		if utils.IsTypeFlagSet(cur, nonObjectIntrinsicFlags) {
+			return
+		}
+		if utils.IsTypeFlagSet(cur, checker.TypeFlagsStringLike) {
+			hasString = true
+			return
+		}
+		// Only Promise (priority 1) can beat Function (priority 2).
+		if best == objectSpreadFunction {
+			if classifyBuiltinPromiseOrMap(prog, typeChecker, cur, builtinSpreadPromise) != 0 {
+				best = objectSpreadPromise
+			}
+			return
+		}
+		// Only Promise (priority 1) or Function (priority 2) can beat Map (priority 3).
+		if best == objectSpreadMap {
+			if classifyBuiltinPromiseOrMap(prog, typeChecker, cur, builtinSpreadPromise) != 0 {
+				best = objectSpreadPromise
+				return
+			}
+			if isFunctionWithoutPropsLeaf(typeChecker, cur) {
+				best = objectSpreadFunction
+			}
+			return
+		}
+		builtin := classifyBuiltinPromiseOrMap(prog, typeChecker, cur, builtinSpreadPromise|builtinSpreadMap)
+		if builtin&builtinSpreadPromise != 0 {
+			best = objectSpreadPromise
+			return
+		}
+		if isFunctionWithoutPropsLeaf(typeChecker, cur) {
+			best = objectSpreadFunction
+			return
+		}
+		if builtin&builtinSpreadMap != 0 {
+			best = objectSpreadMap
+			return
+		}
+		if best == objectSpreadArray {
+			return
+		}
+		if checker.Checker_isArrayOrTupleType(typeChecker, cur) {
+			best = objectSpreadArray
+			return
+		}
+		if !hasIterable && !hasString && checker.Checker_getPropertyOfType(typeChecker, cur, getIteratorPropName()) != nil {
+			hasIterable = true
+		}
+		// Keep checking class instance/declaration even when hasIterable is true,
+		// because a later string leaf in the union/intersection cancels Iterable.
+		if best > objectSpreadClassInstance && isClassInstanceLeaf(typeChecker, cur) {
+			best = objectSpreadClassInstance
+			return
+		}
+		if best > objectSpreadClassDeclaration && isClassDeclarationLeaf(cur) {
+			best = objectSpreadClassDeclaration
+		}
+	}
+
+	visit(t)
+	if hasIterable && !hasString && objectSpreadIterable < best {
+		return objectSpreadIterable
+	}
+	return best
 }
 
 // Rebuilding a sole-spread object from only its inner expression would drop
@@ -211,11 +530,21 @@ var NoMisusedSpreadRule = rule.CreateRule(rule.Rule{
 	Schema:           rule.NewSchema(schemaJSON),
 	RequiresTypeInfo: true,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		opts := parseOptions(options)
+		opts := resolveOptions(ctx, options)
+		prog := program.FromContext(&ctx)
+		var iteratorPropName string
+		hasIteratorPropName := false
+		getIteratorPropName := func() string {
+			if !hasIteratorPropName {
+				iteratorPropName = checker.Checker_getPropertyNameForKnownSymbolName(ctx.TypeChecker, "iterator")
+				hasIteratorPropName = true
+			}
+			return iteratorPropName
+		}
 
 		checkArrayOrCallSpread := func(node *ast.Node) {
 			t := utils.GetConstrainedTypeAtLocation(ctx.TypeChecker, node.AsSpreadElement().Expression)
-			if !typeutil.TypeMatchesSomeSpecifier(t, opts.Allow, nil, program.FromContext(&ctx)) && isString(t) {
+			if isString(t) && (len(opts.Allow) == 0 || !typeutil.TypeMatchesSomeSpecifier(t, opts.Allow, nil, prog)) {
 				ctx.ReportNode(node, buildNoStringSpreadMessage())
 			}
 		}
@@ -234,9 +563,9 @@ var NoMisusedSpreadRule = rule.CreateRule(rule.Rule{
 
 		getMapSpreadSuggestions := func(node *ast.Node, argument *ast.Node, t *checker.Type) []rule.RuleSuggestion {
 			// TODO(port): do we need this loop?
-			for _, t := range utils.UnionTypeParts(t) {
-				if !isMap(program.FromContext(&ctx), ctx.TypeChecker, t) {
-					return []rule.RuleSuggestion{}
+			for _, part := range utils.UnionTypeParts(t) {
+				if !isMap(prog, ctx.TypeChecker, part) {
+					return nil
 				}
 			}
 
@@ -276,81 +605,63 @@ var NoMisusedSpreadRule = rule.CreateRule(rule.Rule{
 		checkObjectSpread := func(node *ast.Node, argument *ast.Node) {
 			t := utils.GetConstrainedTypeAtLocation(ctx.TypeChecker, argument)
 
-			if typeutil.TypeMatchesSomeSpecifier(t, opts.Allow, nil, program.FromContext(&ctx)) {
+			if len(opts.Allow) > 0 && typeutil.TypeMatchesSomeSpecifier(t, opts.Allow, nil, prog) {
 				return
 			}
 
-			if isPromise(program.FromContext(&ctx), ctx.TypeChecker, t) {
-				ctx.ReportNodeWithSuggestions(node, buildNoPromiseSpreadInObjectMessage(), rule.RuleSuggestion{
-					Message:  buildAddAwaitMessage(),
-					FixesArr: insertAwaitFix(ast.SkipParentheses(argument)),
+			violation := classifyObjectSpread(prog, ctx.TypeChecker, t, getIteratorPropName)
+			if violation == objectSpreadNone {
+				return
+			}
+
+			switch violation {
+			case objectSpreadPromise:
+				ctx.ReportNodeWithDeferredSuggestions(node, buildNoPromiseSpreadInObjectMessage(), func() []rule.RuleSuggestion {
+					return []rule.RuleSuggestion{{
+						Message:  buildAddAwaitMessage(),
+						FixesArr: insertAwaitFix(ast.SkipParentheses(argument)),
+					}}
 				})
-
-				return
-			}
-
-			if isFunctionWithoutProps(ctx.TypeChecker, t) {
+			case objectSpreadFunction:
 				ctx.ReportNode(node, buildNoFunctionSpreadInObjectMessage())
-
-				return
-			}
-
-			if isMap(program.FromContext(&ctx), ctx.TypeChecker, t) {
-				ctx.ReportNodeWithSuggestions(node, buildNoMapSpreadInObjectMessage(), getMapSpreadSuggestions(node, argument, t)...)
-
-				return
-			}
-
-			if isArray(ctx.TypeChecker, t) {
+			case objectSpreadMap:
+				ctx.ReportNodeWithDeferredSuggestions(node, buildNoMapSpreadInObjectMessage(), func() []rule.RuleSuggestion {
+					return getMapSpreadSuggestions(node, argument, t)
+				})
+			case objectSpreadArray:
 				ctx.ReportNode(node, buildNoArraySpreadInObjectMessage())
-
-				return
-			}
-
-			// Don't report when the type is string, since TS will flag it already
-			if isIterable(ctx.TypeChecker, t) && !isString(t) {
+			case objectSpreadIterable:
 				ctx.ReportNode(node, buildNoIterableSpreadInObjectMessage())
-
-				return
-			}
-
-			if isClassInstance(ctx.TypeChecker, t) {
+			case objectSpreadClassInstance:
 				ctx.ReportNode(node, buildNoClassInstanceSpreadInObjectMessage())
-
-				return
-			}
-
-			if isClassDeclaration(t) {
+			case objectSpreadClassDeclaration:
 				ctx.ReportNode(node, buildNoClassDeclarationSpreadInObjectMessage())
-
-				return
 			}
 		}
 
 		return rule.RuleListeners{
-			rule.ListenerOnNotAllowPattern(ast.KindArrayLiteralExpression): func(node *ast.Node) {
-				for _, element := range node.AsArrayLiteralExpression().Elements.Nodes {
-					if ast.IsSpreadElement(element) {
-						checkArrayOrCallSpread(element)
+			rule.ListenerOnNotAllowPattern(ast.KindSpreadElement): func(node *ast.Node) {
+				parent := node.Parent
+				if parent == nil {
+					return
+				}
+				switch parent.Kind {
+				case ast.KindArrayLiteralExpression:
+					checkArrayOrCallSpread(node)
+				case ast.KindCallExpression:
+					if node != parent.Expression() {
+						checkArrayOrCallSpread(node)
 					}
 				}
 			},
-			ast.KindCallExpression: func(node *ast.Node) {
-				for _, element := range node.AsCallExpression().Arguments.Nodes {
-					if ast.IsSpreadElement(element) {
-						checkArrayOrCallSpread(element)
-					}
+			rule.ListenerOnNotAllowPattern(ast.KindSpreadAssignment): func(node *ast.Node) {
+				parent := node.Parent
+				if parent != nil && parent.Kind == ast.KindObjectLiteralExpression {
+					checkObjectSpread(node, node.AsSpreadAssignment().Expression)
 				}
 			},
 			ast.KindJsxSpreadAttribute: func(node *ast.Node) {
 				checkObjectSpread(node, node.AsJsxSpreadAttribute().Expression)
-			},
-			rule.ListenerOnNotAllowPattern(ast.KindObjectLiteralExpression): func(node *ast.Node) {
-				for _, element := range node.AsObjectLiteralExpression().Properties.Nodes {
-					if ast.IsSpreadAssignment(element) {
-						checkObjectSpread(element, element.AsSpreadAssignment().Expression)
-					}
-				}
 			},
 		}
 	},

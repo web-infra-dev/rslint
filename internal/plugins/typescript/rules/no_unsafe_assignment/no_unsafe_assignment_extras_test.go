@@ -873,6 +873,18 @@ func TestNoUnsafeAssignmentPatternContexts(t *testing.T) {
 		{Code: `declare let a: any; ([({ a })] = [{ a: 1 }]);`},
 		{Code: `declare let a: any; ([({ a })!] = [{ a: 1 }]);`},
 		{Code: `declare let a: any; ([({ a } as { a: number })] = [{ a: 1 }]);`},
+		// Wrapped array rest targets remain in pattern context for direct SpreadElement listener.
+		{Code: `declare let rest: any[]; ([...rest] = [1, 2]);`},
+		{Code: `declare let rest: any[]; (([...rest]) = [1, 2]);`},
+		{Code: `declare let rest: any[]; ([...rest]! = [1, 2]);`},
+		{Code: `declare let rest: any[]; [([...rest] as any[])] = [[1, 2]];`},
+		{Code: `declare let rest: any[]; [([...rest] satisfies any[])] = [[1, 2]];`},
+		{Code: `declare let rest: any[]; [(<any[]>[...rest])] = [[1, 2]];`},
+		{Code: `declare let rest: any[]; for (([...rest]) of [[1, 2]]) {}`},
+		{Code: `declare let rest: any[]; [[...rest] = []] = [[1]];`},
+		// Call/new argument spreads are outside no-unsafe-assignment's array-spread check.
+		{Code: `declare function fn(...args: number[]): void; declare const anyArr: any[]; fn(...anyArr);`},
+		{Code: `declare class C { constructor(...args: number[]); } declare const anyArr: any[]; new C(...anyArr);`},
 	}
 	invalid := []rule_tester.InvalidTestCase{
 		// Shorthand default initializers and nested default expressions stay ordinary expressions.
@@ -899,6 +911,34 @@ func TestNoUnsafeAssignmentPatternContexts(t *testing.T) {
 			Errors: []rule_tester.InvalidTestCaseError{
 				{MessageId: "unsafeArrayPattern", Line: 1, Column: 56, EndColumn: 65},
 				{MessageId: "unsafeArraySpread", Line: 1, Column: 69, EndColumn: 78},
+			},
+		},
+		// Nested array spreads report in source order; destructuring computed keys and for-of iterables still report.
+		{
+			Code: `declare const anyVal: any; declare const anyArr: any[]; const xs = [...anyVal, [...anyArr], ...anyVal];`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unsafeArraySpread", Line: 1, Column: 69, EndColumn: 78},
+				{MessageId: "unsafeArraySpread", Line: 1, Column: 81, EndColumn: 90},
+				{MessageId: "unsafeArraySpread", Line: 1, Column: 93, EndColumn: 102},
+			},
+		},
+		{
+			Code: `declare const anyVal: any; let a: number; ({ [[...anyVal][0]]: a } = { x: 1 });`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unsafeArraySpread", Line: 1, Column: 48, EndColumn: 57},
+			},
+		},
+		{
+			Code: `declare const anyArr: any[]; declare let rest: any[]; for ([...rest] of [...anyArr]) {}`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unsafeArraySpread", Line: 1, Column: 74, EndColumn: 83},
+			},
+		},
+		{
+			Code: `declare const anyVal: any; let a: number[]; ({ a = [...anyVal] } = { a: [] });`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unsafeAssignment", Line: 1, Column: 48, EndColumn: 63},
+				{MessageId: "unsafeArraySpread", Line: 1, Column: 53, EndColumn: 62},
 			},
 		},
 	}
