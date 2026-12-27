@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"runtime"
 	"strings"
 
 	"github.com/microsoft/TypeScript/tsc/shim/lsp/lsproto"
@@ -108,38 +107,112 @@ func (s *Server) invalidateDocumentDiagnostics(uri lsproto.DocumentUri) {
 // Invalidation is immediate; dependent observations share the typing debounce
 // so opening and closing transient overlays does not repeatedly lint consumers.
 func (s *Server) invalidateDocumentInputs(uri lsproto.DocumentUri, owners []lsproto.DocumentUri) {
+	s.invalidateDocumentInputsWithMode(uri, owners, false)
+}
+
+func (s *Server) invalidateDocumentInputsImmediate(uri lsproto.DocumentUri, owners []lsproto.DocumentUri) {
+	s.invalidateDocumentInputsWithMode(uri, owners, true)
+}
+
+func (s *Server) invalidateDocumentInputsWithMode(
+	uri lsproto.DocumentUri,
+	owners []lsproto.DocumentUri,
+	immediate bool,
+) {
 	s.invalidateDocumentDiagnostics(uri)
-	if !s.initialized {
+	if !s.initialized || !isDiskDocumentURI(uri) {
 		return
 	}
+	invalidated := make(map[lsproto.DocumentUri]struct{}, len(owners)+1)
+	invalidated[uri] = struct{}{}
 	invalidateDependent := func(dependent lsproto.DocumentUri) {
-		if dependent == uri {
+		if _, done := invalidated[dependent]; done {
 			return
 		}
+		if _, open := s.documents[dependent]; !open {
+			return
+		}
+		invalidated[dependent] = struct{}{}
 		s.invalidateDocumentDiagnostics(dependent)
-		if _, pending := s.lintSchedule.pending[dependent]; !pending {
+		if immediate {
+			s.queueDiagnostics(dependent)
+		} else if _, pending := s.lintSchedule.pending[dependent]; !pending {
 			s.scheduleLint(dependent)
 		}
 	}
 	for _, owner := range owners {
 		invalidateDependent(owner)
 	}
+	var identity config.PathIdentity
+	identityResolved := false
 	for document := range s.documents {
-		if document == uri || !isLintableScriptFile(document) {
+		if _, done := invalidated[document]; done || !isLintableScriptFile(document) {
 			continue
 		}
-		if s.lintPrograms != nil {
-			if _, owned := s.lintPrograms.documentPrograms[document]; owned {
-				continue
-			}
+		if s.lintPrograms != nil && s.lintPrograms.hasTrackedProgram(document) {
+			continue
 		}
 		if inputs, known := s.diagnosticInputs[document]; known {
-			identity := config.FreezeFileIdentity(uriToPath(uri), s.fs)
+			if !identityResolved {
+				identity = config.FreezeFileIdentity(uriToPath(uri), s.fs)
+				identityResolved = true
+			}
 			if !inputs.containsPath(identity.Path, s.fs) && !inputs.containsPath(identity.CanonicalPath, s.fs) {
 				continue
 			}
 		}
 		invalidateDependent(document)
+	}
+}
+
+func (s *Server) refreshWatchedDiagnostics(update watchedFilesUpdate) {
+	if !s.initialized {
+		return
+	}
+	invalidated := make(map[lsproto.DocumentUri]struct{}, len(update.affectedOwners))
+	for _, owner := range update.affectedOwners {
+		if _, done := invalidated[owner]; done {
+			continue
+		}
+		if _, open := s.documents[owner]; !open {
+			continue
+		}
+		invalidated[owner] = struct{}{}
+		s.invalidateDocumentDiagnostics(owner)
+		s.queueDiagnostics(owner)
+	}
+	if len(update.changedPaths) == 0 {
+		return
+	}
+	var identities []config.PathIdentity
+	for document := range s.documents {
+		if _, done := invalidated[document]; done || !isLintableScriptFile(document) {
+			continue
+		}
+		if s.lintPrograms != nil && s.lintPrograms.hasTrackedProgram(document) {
+			continue
+		}
+		if inputs, known := s.diagnosticInputs[document]; known {
+			if identities == nil {
+				identities = make([]config.PathIdentity, 0, len(update.changedPaths))
+				for _, changedURI := range update.changedPaths {
+					identities = append(identities, config.FreezeFileIdentity(uriToPath(changedURI), s.fs))
+				}
+			}
+			matched := false
+			for _, identity := range identities {
+				if inputs.containsPath(identity.Path, s.fs) || inputs.containsPath(identity.CanonicalPath, s.fs) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				continue
+			}
+		}
+		invalidated[document] = struct{}{}
+		s.invalidateDocumentDiagnostics(document)
+		s.queueDiagnostics(document)
 	}
 }
 
@@ -254,7 +327,5 @@ func (s *Server) prepareDiagnostics(ctx context.Context, uri lsproto.DocumentUri
 		}
 		s.diagnosticInputs[uri] = lookups
 	}
-	// The pacer cannot see that the lint just dropped what it derived.
-	go runtime.GC()
 	return presentation
 }

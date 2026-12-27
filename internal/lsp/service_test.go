@@ -966,6 +966,7 @@ func TestSavedDependencyRefreshesOpenConsumers(t *testing.T) {
 				case <-s.refreshCh:
 				default:
 				}
+				delete(s.lintSchedule.pending, fixture.sourceURI)
 				var err error
 				if event == "save" {
 					err = s.handleDidSave(context.Background(), &lsproto.DidSaveTextDocumentParams{
@@ -979,9 +980,8 @@ func TestSavedDependencyRefreshesOpenConsumers(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				select {
-				case <-s.refreshCh:
-				default:
+				scheduled, queued := s.lintSchedule.pending[fixture.sourceURI]
+				if !queued || !scheduled.due.IsZero() {
 					t.Fatal("saved dependency did not schedule consumer diagnostics")
 				}
 				if err := s.pushDiagnostics(context.Background(), fixture.sourceURI); err != nil {
@@ -995,6 +995,426 @@ func TestSavedDependencyRefreshesOpenConsumers(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestHandleDidSaveScopesRefreshToAffectedProjects(t *testing.T) {
+	f := newMultiProjectStoreFixture(t)
+	s := f.server
+	s.initialized = true
+	s.backgroundCtx = context.Background()
+	s.outgoingQueue = make(chan *lsproto.Message, 64)
+
+	const consumerText = "import { value } from './dependency';\nexport const result = value.member;\n"
+	const typedDep = "export const value = { member: 1 };\n"
+	const unsafeDep = "export const value: any = {};\n"
+	const unrelatedText = "export const ok = 1;\n"
+	const plainText = "export const plain = 1;\n"
+
+	cfgA := f.writeFile(t, "pkg-a/tsconfig.json", `{"compilerOptions":{"noLib":true},"include":["src/**/*.ts"]}`)
+	consumerPath := f.writeFile(t, "pkg-a/src/consumer.ts", consumerText)
+	depPath := f.writeFile(t, "pkg-a/src/dependency.ts", typedDep)
+	f.writeFile(t, "pkg-b/tsconfig.json", `{"compilerOptions":{"noLib":true},"include":["src/**/*.ts"]}`)
+	unrelatedPath := f.writeFile(t, "pkg-b/src/unrelated.ts", unrelatedText)
+	plainPath := f.writeFile(t, "plain/index.ts", plainText)
+
+	consumerURI := documentURIFromPath(consumerPath)
+	depURI := documentURIFromPath(depPath)
+	unrelatedURI := documentURIFromPath(unrelatedPath)
+	plainURI := documentURIFromPath(plainPath)
+
+	s.documents[consumerURI] = consumerText
+	s.documents[depURI] = typedDep
+	s.documents[unrelatedURI] = unrelatedText
+	s.documents[plainURI] = plainText
+
+	installJSConfigsForTest(s, map[string]config.RslintConfig{
+		s.cwd: {
+			{
+				Files:           []string{"pkg-a/**/*.ts"},
+				Plugins:         []string{"@typescript-eslint"},
+				LanguageOptions: &config.LanguageOptions{ParserOptions: &config.ParserOptions{Project: config.ProjectPaths{"./pkg-a/tsconfig.json"}}},
+				Rules:           config.Rules{"@typescript-eslint/no-unsafe-member-access": "error"},
+			},
+			{
+				Files:           []string{"pkg-b/**/*.ts"},
+				Plugins:         []string{"@typescript-eslint"},
+				LanguageOptions: &config.LanguageOptions{ParserOptions: &config.ParserOptions{Project: config.ProjectPaths{"./pkg-b/tsconfig.json"}}},
+				Rules:           config.Rules{"@typescript-eslint/no-unsafe-member-access": "error"},
+			},
+			{
+				Files: []string{"plain/**/*.ts"},
+				Rules: config.Rules{"no-debugger": "error"},
+			},
+		},
+	})
+	select {
+	case <-s.refreshCh:
+	default:
+	}
+
+	for _, uri := range []lsproto.DocumentUri{consumerURI, depURI, unrelatedURI, plainURI} {
+		if err := s.pushDiagnostics(context.Background(), uri); err != nil {
+			t.Fatalf("initial pushDiagnostics(%s): %v", uri, err)
+		}
+	}
+	if len(s.diagnostics[consumerURI]) != 0 || len(s.diagnostics[unrelatedURI]) != 0 {
+		t.Fatalf("unexpected initial diagnostics: consumer=%d unrelated=%d", len(s.diagnostics[consumerURI]), len(s.diagnostics[unrelatedURI]))
+	}
+	genUnrelated := s.docGeneration[unrelatedURI]
+	genPlain := s.docGeneration[plainURI]
+
+	// Edit dependency in pkg-a, push its own diagnostics (updating shared Program),
+	// write to disk, and save.
+	if err := s.handleDidChange(context.Background(), makeDidChangeParams(depURI, 2, unsafeDep)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.pushDiagnostics(context.Background(), depURI); err != nil {
+		t.Fatal(err)
+	}
+	f.writeFile(t, "pkg-a/src/dependency.ts", unsafeDep)
+	delete(s.lintSchedule.pending, consumerURI)
+	delete(s.lintSchedule.pending, unrelatedURI)
+	delete(s.lintSchedule.pending, plainURI)
+
+	saved := unsafeDep
+	if err := s.handleDidSave(context.Background(), &lsproto.DidSaveTextDocumentParams{
+		TextDocument: lsproto.TextDocumentIdentifier{Uri: depURI},
+		Text:         &saved,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Affected consumer and saved doc must be invalidated and immediately queued.
+	for _, uri := range []lsproto.DocumentUri{consumerURI, depURI} {
+		if _, stale := s.diagnostics[uri]; stale {
+			t.Fatalf("didSave retained stale diagnostics for %s", uri)
+		}
+		if scheduled, queued := s.lintSchedule.pending[uri]; !queued || !scheduled.due.IsZero() {
+			t.Fatalf("didSave did not queue immediate refresh for %s: queued=%v due=%v", uri, queued, scheduled.due)
+		}
+	}
+	// Unrelated project and unrelated source-only document must stay untouched.
+	if s.docGeneration[unrelatedURI] != genUnrelated {
+		t.Fatalf("didSave in pkg-a invalidated unrelated pkg-b document generation: %d -> %d", genUnrelated, s.docGeneration[unrelatedURI])
+	}
+	if _, ok := s.diagnostics[unrelatedURI]; !ok {
+		t.Fatal("didSave in pkg-a cleared diagnostics for unrelated pkg-b document")
+	}
+	if _, queued := s.lintSchedule.pending[unrelatedURI]; queued {
+		t.Fatal("didSave in pkg-a queued refresh for unrelated pkg-b document")
+	}
+	if s.docGeneration[plainURI] != genPlain {
+		t.Fatalf("didSave in pkg-a invalidated unrelated source-only document: %d -> %d", genPlain, s.docGeneration[plainURI])
+	}
+	if _, queued := s.lintSchedule.pending[plainURI]; queued {
+		t.Fatal("didSave in pkg-a queued refresh for unrelated source-only document")
+	}
+	select {
+	case <-s.refreshCh:
+		t.Fatal("scoped didSave unexpectedly triggered workspace-wide refreshCh")
+	default:
+	}
+
+	if err := s.pushDiagnostics(context.Background(), consumerURI); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(s.diagnostics[consumerURI]); got != 1 {
+		t.Fatalf("refreshed consumer diagnostics = %d, want 1", got)
+	}
+
+	// An open document with unknown project membership must still be conservatively refreshed.
+	unknownPath := f.writeFile(t, "pkg-a/src/unknown.ts", "export const u = 1;\n")
+	unknownURI := documentURIFromPath(unknownPath)
+	s.documents[unknownURI] = "export const u = 1;\n"
+	if err := s.handleDidSave(context.Background(), &lsproto.DidSaveTextDocumentParams{
+		TextDocument: lsproto.TextDocumentIdentifier{Uri: depURI},
+		Text:         &saved,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if scheduled, queued := s.lintSchedule.pending[unknownURI]; !queued || !scheduled.due.IsZero() {
+		t.Fatalf("didSave did not conservatively queue unowned document: queued=%v due=%v", queued, scheduled.due)
+	}
+	if _, queued := s.lintSchedule.pending[unrelatedURI]; queued {
+		t.Fatal("didSave queued unrelated pkg-b document alongside unknown document")
+	}
+
+	// Saving an open .json, .jsonc, .gitignore, or closed file must trigger a full workspace refresh.
+	fullRefreshCases := []struct {
+		name string
+		path string
+		open bool
+		text string
+	}{
+		{
+			name: "tsconfig.json",
+			path: cfgA,
+			open: true,
+			text: `{"compilerOptions":{"noLib":true,"strict":true},"include":["src/**/*.ts"]}`,
+		},
+		{
+			name: "tsconfig.base.jsonc",
+			path: f.writeFile(t, "pkg-a/tsconfig.base.jsonc", `{"compilerOptions":{"strict":true}}`),
+			open: true,
+			text: `{"compilerOptions":{"strict":true}}`,
+		},
+		{
+			name: ".gitignore",
+			path: f.writeFile(t, ".gitignore", "dist/\n"),
+			open: true,
+			text: "dist/\n",
+		},
+		{
+			name: "closed script",
+			path: f.writeFile(t, "pkg-a/src/closed.ts", "export const closed = 1;\n"),
+			open: false,
+			text: "export const closed = 1;\n",
+		},
+	}
+	for _, tc := range fullRefreshCases {
+		if err := s.pushDiagnostics(context.Background(), unrelatedURI); err != nil {
+			t.Fatal(err)
+		}
+		saveURI := documentURIFromPath(tc.path)
+		if tc.open {
+			s.documents[saveURI] = tc.text
+		} else {
+			delete(s.documents, saveURI)
+		}
+		text := tc.text
+		if err := s.handleDidSave(context.Background(), &lsproto.DidSaveTextDocumentParams{
+			TextDocument: lsproto.TextDocumentIdentifier{Uri: saveURI},
+			Text:         &text,
+		}); err != nil {
+			t.Fatalf("handleDidSave(%s): %v", tc.name, err)
+		}
+		select {
+		case <-s.refreshCh:
+		default:
+			t.Fatalf("saving %s did not trigger full workspace refresh", tc.name)
+		}
+		if _, stale := s.diagnostics[unrelatedURI]; stale {
+			t.Fatalf("saving %s did not invalidate open diagnostics", tc.name)
+		}
+	}
+}
+
+func TestHandleDidChangeWatchedFilesScopesOpenSaveEchoToAffectedProject(t *testing.T) {
+	f := newMultiProjectStoreFixture(t)
+	s := f.server
+	s.initialized = true
+	s.backgroundCtx = context.Background()
+	s.outgoingQueue = make(chan *lsproto.Message, 64)
+
+	const consumerText = "import { value } from './dependency';\nexport const result = value.member;\n"
+	const typedDep = "export const value = { member: 1 };\n"
+	const unsafeDep = "export const value: any = {};\n"
+	const unrelatedText = "export const ok = 1;\n"
+
+	f.writeFile(t, "pkg-a/tsconfig.json", `{"compilerOptions":{"noLib":true},"include":["src/**/*.ts"]}`)
+	consumerPath := f.writeFile(t, "pkg-a/src/consumer.ts", consumerText)
+	depPath := f.writeFile(t, "pkg-a/src/dependency.ts", typedDep)
+	f.writeFile(t, "pkg-b/tsconfig.json", `{"compilerOptions":{"noLib":true},"include":["src/**/*.ts"]}`)
+	unrelatedPath := f.writeFile(t, "pkg-b/src/unrelated.ts", unrelatedText)
+
+	consumerURI := documentURIFromPath(consumerPath)
+	depURI := documentURIFromPath(depPath)
+	unrelatedURI := documentURIFromPath(unrelatedPath)
+	s.documents[consumerURI] = consumerText
+	s.documents[depURI] = typedDep
+	s.documents[unrelatedURI] = unrelatedText
+
+	installJSConfigsForTest(s, map[string]config.RslintConfig{
+		s.cwd: {
+			{
+				Files:           []string{"pkg-a/**/*.ts"},
+				Plugins:         []string{"@typescript-eslint"},
+				LanguageOptions: &config.LanguageOptions{ParserOptions: &config.ParserOptions{Project: config.ProjectPaths{"./pkg-a/tsconfig.json"}}},
+				Rules:           config.Rules{"@typescript-eslint/no-unsafe-member-access": "error"},
+			},
+			{
+				Files:           []string{"pkg-b/**/*.ts"},
+				Plugins:         []string{"@typescript-eslint"},
+				LanguageOptions: &config.LanguageOptions{ParserOptions: &config.ParserOptions{Project: config.ProjectPaths{"./pkg-b/tsconfig.json"}}},
+				Rules:           config.Rules{"@typescript-eslint/no-unsafe-member-access": "error"},
+			},
+		},
+	})
+	select {
+	case <-s.refreshCh:
+	default:
+	}
+
+	for _, uri := range []lsproto.DocumentUri{consumerURI, depURI, unrelatedURI} {
+		if err := s.pushDiagnostics(context.Background(), uri); err != nil {
+			t.Fatal(err)
+		}
+	}
+	genUnrelated := s.docGeneration[unrelatedURI]
+	keyB := s.lintPrograms.documentPrograms[unrelatedURI]
+	programB := s.lintPrograms.programs[keyB].program
+
+	// Edit open dependency in pkg-a, save to disk, and deliver the open-file
+	// watcher Changed echo (Ctrl+S): must refresh pkg-a without touching pkg-b.
+	s.documents[depURI] = unsafeDep
+	f.writeFile(t, "pkg-a/src/dependency.ts", unsafeDep)
+	clear(s.lintSchedule.pending)
+	if err := s.handleDidChangeWatchedFiles(context.Background(), &lsproto.DidChangeWatchedFilesParams{
+		Changes: []*lsproto.FileEvent{{
+			Uri:  depURI,
+			Type: lsproto.FileChangeTypeChanged,
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if scheduled, queued := s.lintSchedule.pending[consumerURI]; !queued || !scheduled.due.IsZero() {
+		t.Fatalf("open save watcher echo did not queue consumer: queued=%v due=%v", queued, scheduled.due)
+	}
+	if s.docGeneration[unrelatedURI] != genUnrelated {
+		t.Fatal("open save watcher echo in pkg-a invalidated unrelated pkg-b document")
+	}
+	if _, queued := s.lintSchedule.pending[unrelatedURI]; queued {
+		t.Fatal("open save watcher echo in pkg-a queued unrelated pkg-b document")
+	}
+	if s.lintPrograms.programs[keyB] == nil || s.lintPrograms.programs[keyB].program != programB {
+		t.Fatal("open save watcher echo in pkg-a disrupted pkg-b resident Program")
+	}
+	select {
+	case <-s.refreshCh:
+		t.Fatal("scoped open save watcher echo triggered workspace-wide refreshCh")
+	default:
+	}
+
+	if err := s.pushDiagnostics(context.Background(), consumerURI); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(s.diagnostics[consumerURI]); got != 1 {
+		t.Fatalf("consumer diagnostics after open save watcher echo = %d, want 1", got)
+	}
+
+	// Any non-open external file change conservatively triggers full invalidation.
+	externalPath := f.writeFile(t, "pkg-a/src/closed.ts", "export const closed = 1;\n")
+	if err := s.handleDidChangeWatchedFiles(context.Background(), &lsproto.DidChangeWatchedFilesParams{
+		Changes: []*lsproto.FileEvent{{
+			Uri:  documentURIFromPath(externalPath),
+			Type: lsproto.FileChangeTypeChanged,
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-s.refreshCh:
+	default:
+		t.Fatal("non-open watched change did not trigger RefreshDiagnostics")
+	}
+	if len(s.lintPrograms.programs) != 0 {
+		t.Fatal("non-open watched change retained stale resident Programs")
+	}
+}
+
+func TestHandleDidChangeWatchedFilesRefreshesSourceOnlyOnWatchedDirectoryCreateDelete(t *testing.T) {
+	f := newMultiProjectStoreFixture(t)
+	s := f.server
+	s.initialized = true
+	s.backgroundCtx = context.Background()
+	s.outgoingQueue = make(chan *lsproto.Message, 64)
+
+	const indexText = "import { helper } from './utils/helper.js';\nexport const out = helper;\n"
+	const unrelatedText = "export const other = 1;\n"
+
+	indexPath := f.writeFile(t, "src/index.js", indexText)
+	utilsDir := tspath.ResolvePath(f.root, "src/utils")
+	f.writeFile(t, "src/utils/helper.js", "export const helper = 1;\n")
+	unrelatedPath := f.writeFile(t, "other/unrelated.js", unrelatedText)
+
+	indexURI := documentURIFromPath(indexPath)
+	unrelatedURI := documentURIFromPath(unrelatedPath)
+	s.documents[indexURI] = indexText
+	s.documents[unrelatedURI] = unrelatedText
+
+	installJSConfigsForTest(s, map[string]config.RslintConfig{
+		s.cwd: {{
+			Files:   []string{"**/*.js"},
+			Plugins: []string{"import"},
+			Rules:   config.Rules{"import/no-unresolved": "error"},
+		}},
+	})
+	select {
+	case <-s.refreshCh:
+	default:
+	}
+
+	if err := s.pushDiagnostics(context.Background(), indexURI); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.pushDiagnostics(context.Background(), unrelatedURI); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(s.diagnostics[indexURI]); got != 0 {
+		t.Fatalf("initial source-only diagnostics = %d, want 0", got)
+	}
+	genIndex := s.docGeneration[indexURI]
+
+	// Deleting directory src/utils must refresh src/index.js so unresolved
+	// import diagnostics appear accurately.
+	if err := os.RemoveAll(utilsDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.handleDidChangeWatchedFiles(context.Background(), &lsproto.DidChangeWatchedFilesParams{
+		Changes: []*lsproto.FileEvent{{
+			Uri:  documentURIFromPath(utilsDir),
+			Type: lsproto.FileChangeTypeDeleted,
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-s.refreshCh:
+	default:
+		t.Fatal("deleting dependency dir did not trigger RefreshDiagnostics")
+	}
+	if s.docGeneration[indexURI] <= genIndex {
+		t.Fatalf("source-only importer generation = %d, want > %d", s.docGeneration[indexURI], genIndex)
+	}
+
+	if err := s.pushDiagnostics(context.Background(), indexURI); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(s.diagnostics[indexURI]); got != 1 {
+		t.Fatalf("source-only diagnostics after deleting utils dir = %d, want 1", got)
+	}
+	genIndex = s.docGeneration[indexURI]
+
+	// Moving/creating directory src/utils back into place must refresh src/index.js
+	// and clear the unresolved import.
+	stagedDir := tspath.ResolvePath(f.root, "staged-utils")
+	f.writeFile(t, "staged-utils/helper.js", "export const helper = 2;\n")
+	if err := os.Rename(stagedDir, utilsDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.handleDidChangeWatchedFiles(context.Background(), &lsproto.DidChangeWatchedFilesParams{
+		Changes: []*lsproto.FileEvent{{
+			Uri:  documentURIFromPath(utilsDir),
+			Type: lsproto.FileChangeTypeCreated,
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-s.refreshCh:
+	default:
+		t.Fatal("creating dependency dir did not trigger RefreshDiagnostics")
+	}
+	if s.docGeneration[indexURI] <= genIndex {
+		t.Fatalf("source-only importer generation = %d, want > %d", s.docGeneration[indexURI], genIndex)
+	}
+	if err := s.pushDiagnostics(context.Background(), indexURI); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(s.diagnostics[indexURI]); got != 0 {
+		t.Fatalf("source-only diagnostics after recreating utils dir = %d, want 0", got)
 	}
 }
 
@@ -3355,5 +3775,1377 @@ func TestEditorOverlayAliasEntriesDoNotMutateSharedBacking(t *testing.T) {
 		if files[index] != wantFile || directories[index] != wantDirectory {
 			t.Fatalf("shared backing changed at %d: files=%v directories=%v", index, files, directories)
 		}
+	}
+}
+
+func TestWatchedProjectGlobHigherPriorityDirectorySwitchesProject(t *testing.T) {
+	f := newMultiProjectStoreFixture(t)
+	s := f.server
+	s.initialized = true
+	s.backgroundCtx = context.Background()
+	s.outgoingQueue = make(chan *lsproto.Message, 64)
+
+	const indexText = "export const result = SHARED.member;\n"
+	cfgB := f.writeFile(t, "configs/b/tsconfig.json", `{"compilerOptions":{"noLib":true},"include":["../../app/src/**/*.ts","../../types-b/**/*.d.ts"]}`)
+	f.writeFile(t, "types-b/env.d.ts", "declare const SHARED: { member: string };\n")
+	f.writeFile(t, "types-a/env.d.ts", "declare const SHARED: any;\n")
+	indexPath := f.writeFile(t, "app/src/index.ts", indexText)
+	indexURI := documentURIFromPath(indexPath)
+	s.documents[indexURI] = indexText
+
+	installJSConfigsForTest(s, map[string]config.RslintConfig{
+		s.cwd: {
+			{
+				Files:           []string{"app/**/*.ts"},
+				Plugins:         []string{"@typescript-eslint"},
+				LanguageOptions: &config.LanguageOptions{ParserOptions: &config.ParserOptions{Project: config.ProjectPaths{"./configs/*/tsconfig.json"}}},
+				Rules:           config.Rules{"@typescript-eslint/no-unsafe-member-access": "error"},
+			},
+		},
+	})
+	select {
+	case <-s.refreshCh:
+	default:
+	}
+
+	if err := s.pushDiagnostics(context.Background(), indexURI); err != nil {
+		t.Fatalf("initial pushDiagnostics: %v", err)
+	}
+	if len(s.diagnostics[indexURI]) != 0 {
+		t.Fatalf("initial diagnostics under configs/b = %+v, want 0", s.diagnostics[indexURI])
+	}
+	keyB := lintProgramLexicalPathID(cfgB, s.fs)
+	if s.lintPrograms.programs[keyB] == nil {
+		t.Fatal("expected configs/b resident before configs/a arrives")
+	}
+
+	// Move in higher-priority configs/a containing configs/a/tsconfig.json and
+	// deliver only the directory Created event.
+	stagedA := tspath.ResolvePath(f.root, "staged-a")
+	f.writeFile(t, "staged-a/tsconfig.json", `{"compilerOptions":{"noLib":true},"include":["../../app/src/**/*.ts","../../types-a/**/*.d.ts"]}`)
+	destA := tspath.ResolvePath(f.root, "configs/a")
+	if err := os.Rename(stagedA, destA); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.handleDidChangeWatchedFiles(context.Background(), &lsproto.DidChangeWatchedFilesParams{
+		Changes: []*lsproto.FileEvent{{
+			Uri:  documentURIFromPath(destA),
+			Type: lsproto.FileChangeTypeCreated,
+		}},
+	}); err != nil {
+		t.Fatalf("configs/a dir watch event: %v", err)
+	}
+
+	select {
+	case <-s.refreshCh:
+	default:
+		t.Fatal("moving in higher-priority project glob directory did not trigger RefreshDiagnostics")
+	}
+	if len(s.lintPrograms.programs) != 0 {
+		t.Fatal("moving in higher-priority project glob directory did not invalidate cached Programs")
+	}
+
+	if err := s.pushDiagnostics(context.Background(), indexURI); err != nil {
+		t.Fatalf("refreshed pushDiagnostics: %v", err)
+	}
+	if len(s.diagnostics[indexURI]) != 1 || s.diagnostics[indexURI][0].RuleName != "@typescript-eslint/no-unsafe-member-access" {
+		t.Fatalf("expected @typescript-eslint/no-unsafe-member-access after switching to configs/a, got %+v", s.diagnostics[indexURI])
+	}
+}
+
+func TestWatchedProjectServiceSolutionReferenceDirectorySwitchesProject(t *testing.T) {
+	f := newMultiProjectStoreFixture(t)
+	s := f.server
+	s.initialized = true
+	s.backgroundCtx = context.Background()
+	s.outgoingQueue = make(chan *lsproto.Message, 64)
+
+	const indexText = "export const result = SHARED.member;\n"
+	f.writeFile(t, "tsconfig.json", `{"files":[],"references":[{"path":"./configs/a"},{"path":"./configs/b"}]}`)
+	cfgB := f.writeFile(t, "configs/b/tsconfig.json", `{"compilerOptions":{"noLib":true},"include":["../../app/src/**/*.ts","../../types-b/**/*.d.ts"]}`)
+	f.writeFile(t, "types-b/env.d.ts", "declare const SHARED: { member: string };\n")
+	f.writeFile(t, "types-a/env.d.ts", "declare const SHARED: any;\n")
+	indexPath := f.writeFile(t, "app/src/index.ts", indexText)
+	indexURI := documentURIFromPath(indexPath)
+	s.documents[indexURI] = indexText
+
+	projectService := true
+	installJSConfigsForTest(s, map[string]config.RslintConfig{
+		s.cwd: {
+			{
+				Files:           []string{"app/**/*.ts"},
+				Plugins:         []string{"@typescript-eslint"},
+				LanguageOptions: &config.LanguageOptions{ParserOptions: &config.ParserOptions{ProjectService: &projectService}},
+				Rules:           config.Rules{"@typescript-eslint/no-unsafe-member-access": "error"},
+			},
+		},
+	})
+	select {
+	case <-s.refreshCh:
+	default:
+	}
+
+	// First pass registers discovery watches and triggers refresh; second pass
+	// settles with steady watcher coverage and records missing discovery probes.
+	for range 2 {
+		if err := s.pushDiagnostics(context.Background(), indexURI); err != nil {
+			t.Fatalf("initial pushDiagnostics: %v", err)
+		}
+	}
+	select {
+	case <-s.refreshCh:
+	default:
+	}
+	if len(s.diagnostics[indexURI]) != 0 {
+		t.Fatalf("initial diagnostics under configs/b = %+v, want 0", s.diagnostics[indexURI])
+	}
+	keyB := lintProgramLexicalPathID(cfgB, s.fs)
+	if s.lintPrograms.programs[keyB] == nil {
+		t.Fatal("expected configs/b resident before configs/a arrives")
+	}
+
+	// Move in higher-priority solution reference configs/a and deliver only
+	// the directory Created event.
+	stagedA := tspath.ResolvePath(f.root, "staged-a")
+	f.writeFile(t, "staged-a/tsconfig.json", `{"compilerOptions":{"noLib":true},"include":["../../app/src/**/*.ts","../../types-a/**/*.d.ts"]}`)
+	destA := tspath.ResolvePath(f.root, "configs/a")
+	if err := os.Rename(stagedA, destA); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.handleDidChangeWatchedFiles(context.Background(), &lsproto.DidChangeWatchedFilesParams{
+		Changes: []*lsproto.FileEvent{{
+			Uri:  documentURIFromPath(destA),
+			Type: lsproto.FileChangeTypeCreated,
+		}},
+	}); err != nil {
+		t.Fatalf("configs/a dir watch event: %v", err)
+	}
+
+	select {
+	case <-s.refreshCh:
+	default:
+		t.Fatal("moving in higher-priority solution reference directory did not trigger RefreshDiagnostics")
+	}
+	if len(s.lintPrograms.programs) != 0 {
+		t.Fatal("moving in higher-priority solution reference directory did not invalidate cached Programs")
+	}
+
+	if err := s.pushDiagnostics(context.Background(), indexURI); err != nil {
+		t.Fatalf("refreshed pushDiagnostics: %v", err)
+	}
+	if len(s.diagnostics[indexURI]) != 1 || s.diagnostics[indexURI][0].RuleName != "@typescript-eslint/no-unsafe-member-access" {
+		t.Fatalf("expected @typescript-eslint/no-unsafe-member-access after switching to configs/a, got %+v", s.diagnostics[indexURI])
+	}
+}
+
+func TestWatchedDeletingSiblingTypeScriptFileSwitchesProjectOwnership(t *testing.T) {
+	for _, ext := range []string{"js", "tsx"} {
+		t.Run(ext, func(t *testing.T) {
+			f := newMultiProjectStoreFixture(t)
+			s := f.server
+			s.initialized = true
+			s.backgroundCtx = context.Background()
+			s.outgoingQueue = make(chan *lsproto.Message, 64)
+
+			const targetText = "export const result = SHARED.member;\n"
+			const unrelatedText = "export const ok = 1;\n"
+			f.writeFile(t, "configs/a/tsconfig.json", `{"compilerOptions":{"noLib":true,"allowJs":true,"checkJs":true,"jsx":"preserve"},"include":["../../app/**/*","../../types-a/**/*.d.ts"]}`)
+			f.writeFile(t, "configs/b/tsconfig.json", `{"compilerOptions":{"noLib":true,"allowJs":true,"checkJs":true,"jsx":"preserve"},"files":["../../app/index.`+ext+`","../../types-b/env.d.ts"]}`)
+			f.writeFile(t, "types-a/env.d.ts", "declare const SHARED: any;\n")
+			f.writeFile(t, "types-b/env.d.ts", "declare const SHARED: { member: string };\n")
+			siblingTS := f.writeFile(t, "app/index.ts", "export const sibling = 1;\n")
+			targetPath := f.writeFile(t, "app/index."+ext, targetText)
+			f.writeFile(t, "pkg-c/tsconfig.json", `{"compilerOptions":{"noLib":true},"include":["src/**/*.ts"]}`)
+			unrelatedPath := f.writeFile(t, "pkg-c/src/index.ts", unrelatedText)
+
+			targetURI := documentURIFromPath(targetPath)
+			unrelatedURI := documentURIFromPath(unrelatedPath)
+			s.documents[targetURI] = targetText
+			s.documents[unrelatedURI] = unrelatedText
+
+			installJSConfigsForTest(s, map[string]config.RslintConfig{
+				s.cwd: {
+					{
+						Files:           []string{"app/**/*"},
+						Plugins:         []string{"@typescript-eslint"},
+						LanguageOptions: &config.LanguageOptions{ParserOptions: &config.ParserOptions{Project: config.ProjectPaths{"./configs/a/tsconfig.json", "./configs/b/tsconfig.json"}}},
+						Rules:           config.Rules{"@typescript-eslint/no-unsafe-member-access": "error"},
+					},
+					{
+						Files:           []string{"pkg-c/**/*.ts"},
+						Plugins:         []string{"@typescript-eslint"},
+						LanguageOptions: &config.LanguageOptions{ParserOptions: &config.ParserOptions{Project: config.ProjectPaths{"./pkg-c/tsconfig.json"}}},
+						Rules:           config.Rules{"@typescript-eslint/no-unsafe-member-access": "error"},
+					},
+				},
+			})
+			select {
+			case <-s.refreshCh:
+			default:
+			}
+
+			for _, uri := range []lsproto.DocumentUri{targetURI, unrelatedURI} {
+				if err := s.pushDiagnostics(context.Background(), uri); err != nil {
+					t.Fatalf("initial pushDiagnostics(%s): %v", uri, err)
+				}
+			}
+			if len(s.diagnostics[targetURI]) != 0 {
+				t.Fatalf("initial diagnostics under configs/b = %+v, want 0", s.diagnostics[targetURI])
+			}
+			targetGenBefore := s.docGeneration[targetURI]
+
+			// Delete sibling app/index.ts: TypeScript now includes app/index.<ext>
+			// in higher-priority project A.
+			if err := os.Remove(siblingTS); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.handleDidChangeWatchedFiles(context.Background(), &lsproto.DidChangeWatchedFilesParams{
+				Changes: []*lsproto.FileEvent{{
+					Uri:  documentURIFromPath(siblingTS),
+					Type: lsproto.FileChangeTypeDeleted,
+				}},
+			}); err != nil {
+				t.Fatalf("handleDidChangeWatchedFiles(delete index.ts): %v", err)
+			}
+
+			if s.docGeneration[targetURI] == targetGenBefore {
+				t.Fatalf("deleting sibling app/index.ts did not invalidate open app/index.%s", ext)
+			}
+
+			if err := s.pushDiagnostics(context.Background(), targetURI); err != nil {
+				t.Fatalf("refreshed pushDiagnostics: %v", err)
+			}
+			if len(s.diagnostics[targetURI]) != 1 || s.diagnostics[targetURI][0].RuleName != "@typescript-eslint/no-unsafe-member-access" {
+				t.Fatalf("expected @typescript-eslint/no-unsafe-member-access after switching app/index.%s to configs/a, got %+v", ext, s.diagnostics[targetURI])
+			}
+		})
+	}
+}
+
+func TestWatchedProjectGlobSymlinkedDirBelowSearchRootSwitchesProject(t *testing.T) {
+	f := newMultiProjectStoreFixture(t)
+	s := f.server
+	s.initialized = true
+	s.backgroundCtx = context.Background()
+	s.outgoingQueue = make(chan *lsproto.Message, 64)
+
+	const indexText = "export const result = SHARED.member;\n"
+	realA := tspath.ResolvePath(f.root, "real/a")
+	if err := os.MkdirAll(realA, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	configsDir := tspath.ResolvePath(f.root, "configs")
+	if err := os.MkdirAll(configsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(realA, tspath.ResolvePath(configsDir, "a")); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	cfgB := f.writeFile(t, "configs/b/build/tsconfig.json", `{"compilerOptions":{"noLib":true},"include":["../../../app/src/**/*.ts","../../../types-b/**/*.d.ts"]}`)
+	f.writeFile(t, "types-b/env.d.ts", "declare const SHARED: { member: string };\n")
+	f.writeFile(t, "types-a/env.d.ts", "declare const SHARED: any;\n")
+	indexPath := f.writeFile(t, "app/src/index.ts", indexText)
+	indexURI := documentURIFromPath(indexPath)
+	s.documents[indexURI] = indexText
+
+	installJSConfigsForTest(s, map[string]config.RslintConfig{
+		s.cwd: {
+			{
+				Files:           []string{"app/**/*.ts"},
+				Plugins:         []string{"@typescript-eslint"},
+				LanguageOptions: &config.LanguageOptions{ParserOptions: &config.ParserOptions{Project: config.ProjectPaths{"./configs/*/build/tsconfig.json"}}},
+				Rules:           config.Rules{"@typescript-eslint/no-unsafe-member-access": "error"},
+			},
+		},
+	})
+	select {
+	case <-s.refreshCh:
+	default:
+	}
+
+	if err := s.pushDiagnostics(context.Background(), indexURI); err != nil {
+		t.Fatalf("initial pushDiagnostics: %v", err)
+	}
+	if len(s.diagnostics[indexURI]) != 0 {
+		t.Fatalf("initial diagnostics under configs/b = %+v, want 0", s.diagnostics[indexURI])
+	}
+	keyB := lintProgramLexicalPathID(cfgB, s.fs)
+	if s.lintPrograms.programs[keyB] == nil {
+		t.Fatal("expected configs/b/build resident before real/a/build arrives")
+	}
+
+	// Move build/ (containing tsconfig.json) into real/a/build and deliver only
+	// the real-path directory Created event.
+	stagedBuild := tspath.ResolvePath(f.root, "staged-build")
+	f.writeFile(t, "staged-build/tsconfig.json", `{"compilerOptions":{"noLib":true},"include":["../../../app/src/**/*.ts","../../../types-a/**/*.d.ts"]}`)
+	destBuild := tspath.ResolvePath(realA, "build")
+	if err := os.Rename(stagedBuild, destBuild); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.handleDidChangeWatchedFiles(context.Background(), &lsproto.DidChangeWatchedFilesParams{
+		Changes: []*lsproto.FileEvent{{
+			Uri:  documentURIFromPath(destBuild),
+			Type: lsproto.FileChangeTypeCreated,
+		}},
+	}); err != nil {
+		t.Fatalf("real/a/build dir watch event: %v", err)
+	}
+
+	select {
+	case <-s.refreshCh:
+	default:
+		t.Fatal("moving build/ into symlink target real/a did not trigger RefreshDiagnostics")
+	}
+	if len(s.lintPrograms.programs) != 0 {
+		t.Fatal("moving build/ into symlink target real/a did not invalidate cached Programs")
+	}
+
+	if err := s.pushDiagnostics(context.Background(), indexURI); err != nil {
+		t.Fatalf("refreshed pushDiagnostics: %v", err)
+	}
+	if len(s.diagnostics[indexURI]) != 1 || s.diagnostics[indexURI][0].RuleName != "@typescript-eslint/no-unsafe-member-access" {
+		t.Fatalf("expected @typescript-eslint/no-unsafe-member-access after switching to configs/a/build, got %+v", s.diagnostics[indexURI])
+	}
+}
+
+func TestEvictedProjectContentEventsOnlyQueueDirectOwner(t *testing.T) {
+	f := newMultiProjectStoreFixture(t)
+	s := f.server
+	s.initialized = true
+	s.backgroundCtx = context.Background()
+	s.outgoingQueue = make(chan *lsproto.Message, 128)
+	s.lintPrograms.maxPrograms = 6
+
+	const numProjects = 7
+	cfgPaths := make([]string, numProjects)
+	indexURIs := make([]lsproto.DocumentUri, numProjects)
+	indexTexts := make([]string, numProjects)
+	for i := range numProjects {
+		pkg := fmt.Sprintf("packages/p%d", i)
+		cfgPaths[i] = f.writeFile(t, pkg+"/tsconfig.json", `{"compilerOptions":{"noLib":true},"include":["src/**/*.ts"]}`)
+		f.writeFile(t, pkg+"/src/dep.ts", fmt.Sprintf("export const value = { member: %d };\n", i))
+		indexTexts[i] = "import { value } from './dep';\nexport const result = value.member;\n"
+		indexPath := f.writeFile(t, pkg+"/src/index.ts", indexTexts[i])
+		indexURIs[i] = documentURIFromPath(indexPath)
+		s.documents[indexURIs[i]] = indexTexts[i]
+	}
+
+	installJSConfigsForTest(s, map[string]config.RslintConfig{
+		s.cwd: {
+			{
+				Files:           []string{"packages/**/*.ts"},
+				Plugins:         []string{"@typescript-eslint"},
+				LanguageOptions: &config.LanguageOptions{ParserOptions: &config.ParserOptions{Project: config.ProjectPaths{"./packages/*/tsconfig.json"}}},
+				Rules:           config.Rules{"@typescript-eslint/no-unsafe-member-access": "error"},
+			},
+		},
+	})
+	select {
+	case <-s.refreshCh:
+	default:
+	}
+
+	evictP0 := func() {
+		t.Helper()
+		for i := range numProjects {
+			if err := s.pushDiagnostics(context.Background(), indexURIs[i]); err != nil {
+				t.Fatalf("pushDiagnostics(p%d): %v", i, err)
+			}
+		}
+		key0 := lintProgramLexicalPathID(cfgPaths[0], s.fs)
+		if s.lintPrograms.programs[key0] != nil || s.lintPrograms.evictedPrograms[key0] == nil {
+			t.Fatal("expected p0 evicted into evictedPrograms after linting p0..p6 with cap 6")
+		}
+		// Drain any pending schedule state before measuring affected documents.
+		clear(s.lintSchedule.pending)
+	}
+
+	snapshotGenerations := func() []uint64 {
+		gens := make([]uint64, numProjects)
+		for i := range numProjects {
+			gens[i] = s.docGeneration[indexURIs[i]]
+		}
+		return gens
+	}
+
+	assertOnlyP0Affected := func(label string, before []uint64) {
+		t.Helper()
+		if s.docGeneration[indexURIs[0]] == before[0] {
+			t.Fatalf("%s did not invalidate p0/src/index.ts", label)
+		}
+		if _, pending := s.lintSchedule.pending[indexURIs[0]]; !pending {
+			t.Fatalf("%s did not schedule p0/src/index.ts", label)
+		}
+		if len(s.lintSchedule.pending) != 1 {
+			t.Fatalf("%s queued %d documents (%v), want exactly 1 (p0)", label, len(s.lintSchedule.pending), s.lintSchedule.pending)
+		}
+		for i := 1; i < numProjects; i++ {
+			if s.docGeneration[indexURIs[i]] != before[i] {
+				t.Fatalf("%s spuriously invalidated unrelated p%d/src/index.ts", label, i)
+			}
+		}
+	}
+
+	// 1. DidChange on evicted p0/src/index.ts must only affect p0.
+	evictP0()
+	before := snapshotGenerations()
+	edited := indexTexts[0] + "// edit\n"
+	if err := s.handleDidChange(context.Background(), &lsproto.DidChangeTextDocumentParams{
+		TextDocument: lsproto.VersionedTextDocumentIdentifier{Uri: indexURIs[0], Version: 2},
+		ContentChanges: []lsproto.TextDocumentContentChangePartialOrWholeDocument{
+			{WholeDocument: &lsproto.TextDocumentContentChangeWholeDocument{Text: edited}},
+		},
+	}); err != nil {
+		t.Fatalf("handleDidChange(p0): %v", err)
+	}
+	assertOnlyP0Affected("DidChange(evicted p0)", before)
+
+	// 2. Unchanged DidSave on evicted p0/src/index.ts must only affect p0.
+	indexTexts[0] = edited
+	evictP0()
+	before = snapshotGenerations()
+	if err := s.handleDidSave(context.Background(), &lsproto.DidSaveTextDocumentParams{
+		TextDocument: lsproto.TextDocumentIdentifier{Uri: indexURIs[0]},
+	}); err != nil {
+		t.Fatalf("handleDidSave(p0): %v", err)
+	}
+	assertOnlyP0Affected("DidSave(evicted p0)", before)
+
+	// 3. Open-file save watcher echo on evicted p0/src/index.ts must only affect p0.
+	evictP0()
+	before = snapshotGenerations()
+	if err := s.handleDidChangeWatchedFiles(context.Background(), &lsproto.DidChangeWatchedFilesParams{
+		Changes: []*lsproto.FileEvent{{
+			Uri:  indexURIs[0],
+			Type: lsproto.FileChangeTypeChanged,
+		}},
+	}); err != nil {
+		t.Fatalf("handleDidChangeWatchedFiles(open p0/index.ts): %v", err)
+	}
+	assertOnlyP0Affected("WatchedOpenSaveEcho(evicted p0/index.ts)", before)
+}
+
+func TestWatchedRestoringDeletedSymlinkTargetAfterBrokenLintClearsDiagnostics(t *testing.T) {
+	for _, kind := range []string{"file-symlink", "dir-symlink"} {
+		t.Run(kind, func(t *testing.T) {
+			f := newMultiProjectStoreFixture(t)
+			s := f.server
+			s.initialized = true
+			s.backgroundCtx = context.Background()
+			s.outgoingQueue = make(chan *lsproto.Message, 64)
+
+			const indexText = "import { value } from './generated/dep';\nexport const result = value.member;\n"
+			const depText = "export const value = { member: 'ok' };\n"
+
+			sharedDir := tspath.ResolvePath(f.root, "shared")
+			sharedDep := f.writeFile(t, "shared/dep.ts", depText)
+			f.writeFile(t, "app/tsconfig.json", `{"compilerOptions":{"noLib":true,"module":"esnext","moduleResolution":"bundler"},"files":["index.ts"]}`)
+			indexPath := f.writeFile(t, "app/index.ts", indexText)
+			if kind == "file-symlink" {
+				genDir := tspath.ResolvePath(f.root, "app/generated")
+				if err := os.MkdirAll(genDir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(sharedDep, tspath.ResolvePath(genDir, "dep.ts")); err != nil {
+					t.Skipf("symlink unavailable: %v", err)
+				}
+			} else {
+				if err := os.Symlink(sharedDir, tspath.ResolvePath(f.root, "app/generated")); err != nil {
+					t.Skipf("symlink unavailable: %v", err)
+				}
+			}
+
+			indexURI := documentURIFromPath(indexPath)
+			s.documents[indexURI] = indexText
+			installJSConfigsForTest(s, map[string]config.RslintConfig{
+				s.cwd: {
+					{
+						Files:           []string{"app/**/*.ts"},
+						Plugins:         []string{"@typescript-eslint"},
+						LanguageOptions: &config.LanguageOptions{ParserOptions: &config.ParserOptions{Project: config.ProjectPaths{"./app/tsconfig.json"}}},
+						Rules:           config.Rules{"@typescript-eslint/no-unsafe-member-access": "error"},
+					},
+				},
+			})
+			select {
+			case <-s.refreshCh:
+			default:
+			}
+
+			// 1. Initial lint succeeds cleanly with 0 diagnostics.
+			if err := s.pushDiagnostics(context.Background(), indexURI); err != nil {
+				t.Fatalf("initial pushDiagnostics: %v", err)
+			}
+			if len(s.diagnostics[indexURI]) != 0 {
+				t.Fatalf("initial diagnostics = %+v, want 0", s.diagnostics[indexURI])
+			}
+
+			// 2. Delete the physical target, leaving the symlink dangling, and let
+			// diagnostics finish while the link is broken.
+			deletedPath := sharedDep
+			if kind == "file-symlink" {
+				if err := os.Remove(sharedDep); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				deletedPath = sharedDir
+				if err := os.RemoveAll(sharedDir); err != nil {
+					t.Fatal(err)
+				}
+			}
+			genBeforeDelete := s.docGeneration[indexURI]
+			if err := s.handleDidChangeWatchedFiles(context.Background(), &lsproto.DidChangeWatchedFilesParams{
+				Changes: []*lsproto.FileEvent{{
+					Uri:  documentURIFromPath(deletedPath),
+					Type: lsproto.FileChangeTypeDeleted,
+				}},
+			}); err != nil {
+				t.Fatalf("delete target event: %v", err)
+			}
+			if s.docGeneration[indexURI] == genBeforeDelete {
+				t.Fatalf("%s: deleting physical target did not invalidate app/index.ts", kind)
+			}
+			if err := s.pushDiagnostics(context.Background(), indexURI); err != nil {
+				t.Fatalf("broken-link pushDiagnostics: %v", err)
+			}
+			if len(s.diagnostics[indexURI]) != 1 || s.diagnostics[indexURI][0].RuleName != "@typescript-eslint/no-unsafe-member-access" {
+				t.Fatalf("%s: expected 1 diagnostic while link is broken, got %+v", kind, s.diagnostics[indexURI])
+			}
+
+			// 3. Restore the physical target and send Created for the physical path.
+			restoredPath := sharedDep
+			if kind == "file-symlink" {
+				f.writeFile(t, "shared/dep.ts", depText)
+			} else {
+				f.writeFile(t, "shared/dep.ts", depText)
+				restoredPath = sharedDir
+			}
+			genBeforeRestore := s.docGeneration[indexURI]
+			if err := s.handleDidChangeWatchedFiles(context.Background(), &lsproto.DidChangeWatchedFilesParams{
+				Changes: []*lsproto.FileEvent{{
+					Uri:  documentURIFromPath(restoredPath),
+					Type: lsproto.FileChangeTypeCreated,
+				}},
+			}); err != nil {
+				t.Fatalf("restore target event: %v", err)
+			}
+			if s.docGeneration[indexURI] == genBeforeRestore {
+				t.Fatalf("%s: restoring physical target after broken lint did not invalidate app/index.ts", kind)
+			}
+			if err := s.pushDiagnostics(context.Background(), indexURI); err != nil {
+				t.Fatalf("restored pushDiagnostics: %v", err)
+			}
+			if len(s.diagnostics[indexURI]) != 0 {
+				t.Fatalf("%s: expected 0 diagnostics after restoring physical target, got %+v", kind, s.diagnostics[indexURI])
+			}
+		})
+	}
+}
+
+func TestOpeningExistingFileInEvictedProjectOnlyQueuesOwnProject(t *testing.T) {
+	f := newMultiProjectStoreFixture(t)
+	s := f.server
+	s.initialized = true
+	s.backgroundCtx = context.Background()
+	s.outgoingQueue = make(chan *lsproto.Message, 128)
+	s.lintPrograms.maxPrograms = 6
+
+	const numProjects = 8
+	cfgPaths := make([]string, numProjects)
+	indexURIs := make([]lsproto.DocumentUri, numProjects)
+	depPaths := make([]string, numProjects)
+	depTexts := make([]string, numProjects)
+	for i := range numProjects {
+		pkg := fmt.Sprintf("packages/p%d", i)
+		cfgPaths[i] = f.writeFile(t, pkg+"/tsconfig.json", `{"compilerOptions":{"noLib":true},"include":["src/**/*.ts"]}`)
+		depTexts[i] = fmt.Sprintf("export const value = { member: %d };\n", i)
+		depPaths[i] = f.writeFile(t, pkg+"/src/dep.ts", depTexts[i])
+		indexText := "import { value } from './dep';\nexport const result = value.member;\n"
+		indexPath := f.writeFile(t, pkg+"/src/index.ts", indexText)
+		indexURIs[i] = documentURIFromPath(indexPath)
+		s.documents[indexURIs[i]] = indexText
+	}
+
+	installJSConfigsForTest(s, map[string]config.RslintConfig{
+		s.cwd: {
+			{
+				Files:           []string{"packages/**/*.ts"},
+				Plugins:         []string{"@typescript-eslint"},
+				LanguageOptions: &config.LanguageOptions{ParserOptions: &config.ParserOptions{Project: config.ProjectPaths{"./packages/*/tsconfig.json"}}},
+				Rules:           config.Rules{"@typescript-eslint/no-unsafe-member-access": "error"},
+			},
+		},
+	})
+	select {
+	case <-s.refreshCh:
+	default:
+	}
+
+	for i := range numProjects {
+		if err := s.pushDiagnostics(context.Background(), indexURIs[i]); err != nil {
+			t.Fatalf("pushDiagnostics(p%d): %v", i, err)
+		}
+	}
+	key0 := lintProgramLexicalPathID(cfgPaths[0], s.fs)
+	if s.lintPrograms.programs[key0] != nil || s.lintPrograms.evictedPrograms[key0] == nil {
+		t.Fatal("expected p0 evicted into evictedPrograms after linting p0..p7 with cap 6")
+	}
+	clear(s.lintSchedule.pending)
+
+	before := make([]uint64, numProjects)
+	for i := range numProjects {
+		before[i] = s.docGeneration[indexURIs[i]]
+	}
+
+	// Open existing on-disk p0/src/dep.ts: must queue ONLY p0/src/index.ts and
+	// p0/src/dep.ts (2 documents, never p1..p7).
+	dep0URI := documentURIFromPath(depPaths[0])
+	if err := s.handleDidOpen(context.Background(), &lsproto.DidOpenTextDocumentParams{
+		TextDocument: &lsproto.TextDocumentItem{
+			Uri:     dep0URI,
+			Version: 1,
+			Text:    depTexts[0],
+		},
+	}); err != nil {
+		t.Fatalf("handleDidOpen(p0/dep.ts): %v", err)
+	}
+
+	if len(s.lintSchedule.pending) != 2 {
+		t.Fatalf("opening existing p0/src/dep.ts queued %d documents (%v), want exactly 2 (p0/index.ts + p0/dep.ts)", len(s.lintSchedule.pending), s.lintSchedule.pending)
+	}
+	if _, ok := s.lintSchedule.pending[indexURIs[0]]; !ok {
+		t.Fatal("opening existing p0/src/dep.ts did not schedule p0/src/index.ts")
+	}
+	if _, ok := s.lintSchedule.pending[dep0URI]; !ok {
+		t.Fatal("opening existing p0/src/dep.ts did not queue p0/src/dep.ts")
+	}
+	for i := 1; i < numProjects; i++ {
+		if s.docGeneration[indexURIs[i]] != before[i] {
+			t.Fatalf("opening existing p0/src/dep.ts spuriously invalidated unrelated p%d/src/index.ts", i)
+		}
+	}
+}
+
+func TestWatchedBrokenSymlinkOnFirstLintResolvesOnTargetCreated(t *testing.T) {
+	for _, kind := range []string{"file-symlink", "dir-symlink", "wildcard-dir-symlink"} {
+		t.Run(kind, func(t *testing.T) {
+			f := newMultiProjectStoreFixture(t)
+			s := f.server
+			s.initialized = true
+			s.backgroundCtx = context.Background()
+			s.outgoingQueue = make(chan *lsproto.Message, 64)
+
+			sharedDir := tspath.ResolvePath(f.root, "shared")
+			sharedDep := tspath.ResolvePath(sharedDir, "dep.ts")
+			var indexText, indexPath string
+			switch kind {
+			case "file-symlink":
+				indexText = "import { value } from './generated/dep';\nexport const result = value.member;\n"
+				f.writeFile(t, "app/tsconfig.json", `{"compilerOptions":{"noLib":true,"module":"esnext","moduleResolution":"bundler"},"files":["index.ts"]}`)
+				indexPath = f.writeFile(t, "app/index.ts", indexText)
+				genDir := tspath.ResolvePath(f.root, "app/generated")
+				if err := os.MkdirAll(genDir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(sharedDep, tspath.ResolvePath(genDir, "dep.ts")); err != nil {
+					t.Skipf("symlink unavailable: %v", err)
+				}
+			case "dir-symlink":
+				indexText = "import { value } from './generated/dep';\nexport const result = value.member;\n"
+				f.writeFile(t, "app/tsconfig.json", `{"compilerOptions":{"noLib":true,"module":"esnext","moduleResolution":"bundler"},"files":["index.ts"]}`)
+				indexPath = f.writeFile(t, "app/index.ts", indexText)
+				// Create sharedDir before os.Symlink so Windows sets
+				// SYMBOLIC_LINK_FLAG_DIRECTORY, then remove it before first lint.
+				if err := os.MkdirAll(sharedDir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(sharedDir, tspath.ResolvePath(f.root, "app/generated")); err != nil {
+					t.Skipf("symlink unavailable: %v", err)
+				}
+				if err := os.Remove(sharedDir); err != nil {
+					t.Fatal(err)
+				}
+			case "wildcard-dir-symlink":
+				indexText = "export const result = GENERATED_GLOBAL.member;\n"
+				f.writeFile(t, "app/tsconfig.json", `{"compilerOptions":{"noLib":true},"include":["src/**/*.ts"]}`)
+				indexPath = f.writeFile(t, "app/src/index.ts", indexText)
+				if err := os.MkdirAll(sharedDir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(sharedDir, tspath.ResolvePath(f.root, "app/src/gen")); err != nil {
+					t.Skipf("symlink unavailable: %v", err)
+				}
+				if err := os.Remove(sharedDir); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			indexURI := documentURIFromPath(indexPath)
+			s.documents[indexURI] = indexText
+			installJSConfigsForTest(s, map[string]config.RslintConfig{
+				s.cwd: {
+					{
+						Files:           []string{"app/**/*.ts"},
+						Plugins:         []string{"@typescript-eslint"},
+						LanguageOptions: &config.LanguageOptions{ParserOptions: &config.ParserOptions{Project: config.ProjectPaths{"./app/tsconfig.json"}}},
+						Rules:           config.Rules{"@typescript-eslint/no-unsafe-member-access": "error"},
+					},
+				},
+			})
+			select {
+			case <-s.refreshCh:
+			default:
+			}
+
+			// First lint happens while symlink is ALREADY broken (never previously observed live).
+			if err := s.pushDiagnostics(context.Background(), indexURI); err != nil {
+				t.Fatalf("first broken pushDiagnostics: %v", err)
+			}
+			if len(s.diagnostics[indexURI]) != 1 || s.diagnostics[indexURI][0].RuleName != "@typescript-eslint/no-unsafe-member-access" {
+				t.Fatalf("%s: expected 1 diagnostic on first broken lint, got %+v", kind, s.diagnostics[indexURI])
+			}
+
+			// Create physical target and send only its Created event.
+			var createdPath string
+			switch kind {
+			case "file-symlink":
+				f.writeFile(t, "shared/dep.ts", "export const value = { member: 'ok' };\n")
+				createdPath = sharedDep
+			case "dir-symlink":
+				f.writeFile(t, "shared/dep.ts", "export const value = { member: 'ok' };\n")
+				createdPath = sharedDir
+			case "wildcard-dir-symlink":
+				f.writeFile(t, "shared/globals.d.ts", "declare const GENERATED_GLOBAL: { member: string };\n")
+				createdPath = sharedDir
+			}
+			if err := s.handleDidChangeWatchedFiles(context.Background(), &lsproto.DidChangeWatchedFilesParams{
+				Changes: []*lsproto.FileEvent{{
+					Uri:  documentURIFromPath(createdPath),
+					Type: lsproto.FileChangeTypeCreated,
+				}},
+			}); err != nil {
+				t.Fatalf("handleDidChangeWatchedFiles(Created %s): %v", createdPath, err)
+			}
+			select {
+			case <-s.refreshCh:
+			default:
+				t.Fatalf("%s: creating target of initially-broken symlink did not trigger RefreshDiagnostics", kind)
+			}
+			if err := s.pushDiagnostics(context.Background(), indexURI); err != nil {
+				t.Fatalf("refreshed pushDiagnostics: %v", err)
+			}
+			if len(s.diagnostics[indexURI]) != 0 {
+				t.Fatalf("%s: expected 0 diagnostics after creating target, got %+v", kind, s.diagnostics[indexURI])
+			}
+		})
+	}
+}
+
+func TestWatchedRestoringDeletedNodeModulesSymlinkTargetClearsDiagnostics(t *testing.T) {
+	f := newMultiProjectStoreFixture(t)
+	s := f.server
+	s.initialized = true
+	s.backgroundCtx = context.Background()
+	s.outgoingQueue = make(chan *lsproto.Message, 64)
+
+	const indexText = "import { value } from 'my-pkg';\nexport const result = value.member;\n"
+	const pkgJSON = `{"name":"my-pkg","types":"./index.d.ts"}`
+	const pkgTypes = "export declare const value: { member: string };\n"
+
+	pkgDir := tspath.ResolvePath(f.root, "packages/my-pkg")
+	f.writeFile(t, "packages/my-pkg/package.json", pkgJSON)
+	f.writeFile(t, "packages/my-pkg/index.d.ts", pkgTypes)
+	f.writeFile(t, "app/tsconfig.json", `{"compilerOptions":{"noLib":true,"module":"esnext","moduleResolution":"bundler"},"files":["index.ts"]}`)
+	indexPath := f.writeFile(t, "app/index.ts", indexText)
+	nodeModulesDir := tspath.ResolvePath(f.root, "app/node_modules")
+	if err := os.MkdirAll(nodeModulesDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(pkgDir, tspath.ResolvePath(nodeModulesDir, "my-pkg")); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+
+	indexURI := documentURIFromPath(indexPath)
+	s.documents[indexURI] = indexText
+	installJSConfigsForTest(s, map[string]config.RslintConfig{
+		s.cwd: {
+			{
+				Files:           []string{"app/**/*.ts"},
+				Plugins:         []string{"@typescript-eslint"},
+				LanguageOptions: &config.LanguageOptions{ParserOptions: &config.ParserOptions{Project: config.ProjectPaths{"./app/tsconfig.json"}}},
+				Rules:           config.Rules{"@typescript-eslint/no-unsafe-member-access": "error"},
+			},
+		},
+	})
+	select {
+	case <-s.refreshCh:
+	default:
+	}
+
+	// 1. Initial lint succeeds cleanly with 0 diagnostics.
+	if err := s.pushDiagnostics(context.Background(), indexURI); err != nil {
+		t.Fatalf("initial pushDiagnostics: %v", err)
+	}
+	if len(s.diagnostics[indexURI]) != 0 {
+		t.Fatalf("initial diagnostics = %+v, want 0", s.diagnostics[indexURI])
+	}
+
+	// 2. Delete physical package directory, leaving node_modules/my-pkg dangling,
+	// and let diagnostics finish while the link is broken.
+	if err := os.RemoveAll(pkgDir); err != nil {
+		t.Fatal(err)
+	}
+	genBeforeDelete := s.docGeneration[indexURI]
+	if err := s.handleDidChangeWatchedFiles(context.Background(), &lsproto.DidChangeWatchedFilesParams{
+		Changes: []*lsproto.FileEvent{{
+			Uri:  documentURIFromPath(pkgDir),
+			Type: lsproto.FileChangeTypeDeleted,
+		}},
+	}); err != nil {
+		t.Fatalf("delete packages/my-pkg event: %v", err)
+	}
+	if s.docGeneration[indexURI] == genBeforeDelete {
+		t.Fatal("deleting packages/my-pkg did not invalidate app/index.ts")
+	}
+	if err := s.pushDiagnostics(context.Background(), indexURI); err != nil {
+		t.Fatalf("broken-link pushDiagnostics: %v", err)
+	}
+	if len(s.diagnostics[indexURI]) != 1 || s.diagnostics[indexURI][0].RuleName != "@typescript-eslint/no-unsafe-member-access" {
+		t.Fatalf("expected 1 diagnostic while node_modules/my-pkg is broken, got %+v", s.diagnostics[indexURI])
+	}
+
+	// 3. Restore packages/my-pkg and send only Created for packages/my-pkg.
+	f.writeFile(t, "packages/my-pkg/package.json", pkgJSON)
+	f.writeFile(t, "packages/my-pkg/index.d.ts", pkgTypes)
+	genBeforeRestore := s.docGeneration[indexURI]
+	if err := s.handleDidChangeWatchedFiles(context.Background(), &lsproto.DidChangeWatchedFilesParams{
+		Changes: []*lsproto.FileEvent{{
+			Uri:  documentURIFromPath(pkgDir),
+			Type: lsproto.FileChangeTypeCreated,
+		}},
+	}); err != nil {
+		t.Fatalf("restore packages/my-pkg event: %v", err)
+	}
+	if s.docGeneration[indexURI] == genBeforeRestore {
+		t.Fatal("restoring packages/my-pkg after broken lint did not invalidate app/index.ts")
+	}
+	if err := s.pushDiagnostics(context.Background(), indexURI); err != nil {
+		t.Fatalf("restored pushDiagnostics: %v", err)
+	}
+	if len(s.diagnostics[indexURI]) != 0 {
+		t.Fatalf("expected 0 diagnostics after restoring packages/my-pkg, got %+v", s.diagnostics[indexURI])
+	}
+}
+
+func TestPlanARound5Regressions(t *testing.T) {
+	t.Run("linked-declaration-backed-by-generated-file", func(t *testing.T) {
+		f := newMultiProjectStoreFixture(t)
+		s := f.server
+		s.initialized = true
+		s.backgroundCtx = context.Background()
+		s.outgoingQueue = make(chan *lsproto.Message, 64)
+
+		const indexText = "export const result = SHARED.member;\n"
+		genPath := f.writeFile(t, "shared/env.d.ts.generated", "declare const SHARED: { member: string };\n")
+		f.writeFile(t, "app/tsconfig.json", `{"compilerOptions":{"noLib":true},"include":["*.ts","*.d.ts"]}`)
+		indexPath := f.writeFile(t, "app/index.ts", indexText)
+		if err := os.Symlink(genPath, tspath.ResolvePath(f.root, "app/env.d.ts")); err != nil {
+			t.Skipf("symlink unavailable: %v", err)
+		}
+
+		indexURI := documentURIFromPath(indexPath)
+		s.documents[indexURI] = indexText
+		installJSConfigsForTest(s, map[string]config.RslintConfig{
+			s.cwd: {{
+				Files:           []string{"app/**/*.ts"},
+				Plugins:         []string{"@typescript-eslint"},
+				LanguageOptions: &config.LanguageOptions{ParserOptions: &config.ParserOptions{Project: config.ProjectPaths{"./app/tsconfig.json"}}},
+				Rules:           config.Rules{"@typescript-eslint/no-unsafe-member-access": "error"},
+			}},
+		})
+		select {
+		case <-s.refreshCh:
+		default:
+		}
+
+		if err := s.pushDiagnostics(context.Background(), indexURI); err != nil {
+			t.Fatal(err)
+		}
+		if len(s.diagnostics[indexURI]) != 0 {
+			t.Fatalf("initial diagnostics = %+v, want 0", s.diagnostics[indexURI])
+		}
+
+		f.writeFile(t, "shared/env.d.ts.generated", "declare const SHARED: any;\n")
+		if err := s.handleDidChangeWatchedFiles(context.Background(), &lsproto.DidChangeWatchedFilesParams{
+			Changes: []*lsproto.FileEvent{{
+				Uri:  documentURIFromPath(genPath),
+				Type: lsproto.FileChangeTypeChanged,
+			}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-s.refreshCh:
+		default:
+			t.Fatal("changing .generated symlink target did not trigger RefreshDiagnostics")
+		}
+		if err := s.pushDiagnostics(context.Background(), indexURI); err != nil {
+			t.Fatal(err)
+		}
+		if len(s.diagnostics[indexURI]) != 1 || s.diagnostics[indexURI][0].RuleName != "@typescript-eslint/no-unsafe-member-access" {
+			t.Fatalf("expected @typescript-eslint/no-unsafe-member-access after .generated change, got %+v", s.diagnostics[indexURI])
+		}
+	})
+
+	for _, mode := range []string{"watched-changed", "did-open-resident", "did-open-evicted"} {
+		t.Run("missing-import-under-linked-directory/"+mode, func(t *testing.T) {
+			f := newMultiProjectStoreFixture(t)
+			s := f.server
+			s.initialized = true
+			s.backgroundCtx = context.Background()
+			s.outgoingQueue = make(chan *lsproto.Message, 64)
+			if mode == "did-open-evicted" {
+				s.lintPrograms.maxPrograms = 1
+			}
+
+			const indexText = "import { value } from './generated/dep';\nexport const result = value.member;\n"
+			sharedDir := tspath.ResolvePath(f.root, "shared")
+			if err := os.MkdirAll(sharedDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			f.writeFile(t, "app/tsconfig.json", `{"compilerOptions":{"noLib":true,"module":"esnext","moduleResolution":"bundler"},"files":["index.ts"]}`)
+			indexPath := f.writeFile(t, "app/index.ts", indexText)
+			if err := os.Symlink(sharedDir, tspath.ResolvePath(f.root, "app/generated")); err != nil {
+				t.Skipf("symlink unavailable: %v", err)
+			}
+			f.writeFile(t, "pkg-b/tsconfig.json", `{"compilerOptions":{"noLib":true},"include":["src/**/*.ts"]}`)
+			unrelatedPath := f.writeFile(t, "pkg-b/src/index.ts", "export const ok = 1;\n")
+
+			indexURI := documentURIFromPath(indexPath)
+			unrelatedURI := documentURIFromPath(unrelatedPath)
+			s.documents[indexURI] = indexText
+			s.documents[unrelatedURI] = "export const ok = 1;\n"
+			installJSConfigsForTest(s, map[string]config.RslintConfig{
+				s.cwd: {
+					{
+						Files:           []string{"app/**/*.ts"},
+						Plugins:         []string{"@typescript-eslint"},
+						LanguageOptions: &config.LanguageOptions{ParserOptions: &config.ParserOptions{Project: config.ProjectPaths{"./app/tsconfig.json"}}},
+						Rules:           config.Rules{"@typescript-eslint/no-unsafe-member-access": "error"},
+					},
+					{
+						Files:           []string{"pkg-b/**/*.ts"},
+						Plugins:         []string{"@typescript-eslint"},
+						LanguageOptions: &config.LanguageOptions{ParserOptions: &config.ParserOptions{Project: config.ProjectPaths{"./pkg-b/tsconfig.json"}}},
+						Rules:           config.Rules{"@typescript-eslint/no-unsafe-member-access": "error"},
+					},
+				},
+			})
+			select {
+			case <-s.refreshCh:
+			default:
+			}
+
+			if err := s.pushDiagnostics(context.Background(), indexURI); err != nil {
+				t.Fatal(err)
+			}
+			if len(s.diagnostics[indexURI]) != 1 {
+				t.Fatalf("expected 1 initial diagnostic while shared/dep.ts is missing, got %+v", s.diagnostics[indexURI])
+			}
+			if err := s.pushDiagnostics(context.Background(), unrelatedURI); err != nil {
+				t.Fatal(err)
+			}
+			genUnrelated := s.docGeneration[unrelatedURI]
+
+			const depText = "export const value = { member: 'ok' };\n"
+			depPath := f.writeFile(t, "shared/dep.ts", depText)
+			depURI := documentURIFromPath(depPath)
+			if mode == "watched-changed" {
+				if err := s.handleDidChangeWatchedFiles(context.Background(), &lsproto.DidChangeWatchedFilesParams{
+					Changes: []*lsproto.FileEvent{{Uri: depURI, Type: lsproto.FileChangeTypeChanged}},
+				}); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				clear(s.lintSchedule.pending)
+				if err := s.handleDidOpen(context.Background(), &lsproto.DidOpenTextDocumentParams{
+					TextDocument: &lsproto.TextDocumentItem{Uri: depURI, Version: 1, Text: depText},
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if _, ok := s.lintSchedule.pending[indexURI]; !ok {
+					t.Fatalf("%s: opening shared/dep.ts did not schedule app/index.ts", mode)
+				}
+				if s.docGeneration[unrelatedURI] != genUnrelated {
+					t.Fatalf("%s: opening shared/dep.ts invalidated unrelated pkg-b", mode)
+				}
+			}
+			if err := s.pushDiagnostics(context.Background(), indexURI); err != nil {
+				t.Fatal(err)
+			}
+			if len(s.diagnostics[indexURI]) != 0 {
+				t.Fatalf("%s: expected 0 diagnostics after shared/dep.ts appeared, got %+v", mode, s.diagnostics[indexURI])
+			}
+		})
+	}
+
+	t.Run("higher-priority-jsonc-project", func(t *testing.T) {
+		f := newMultiProjectStoreFixture(t)
+		s := f.server
+		s.initialized = true
+		s.backgroundCtx = context.Background()
+		s.outgoingQueue = make(chan *lsproto.Message, 64)
+
+		const indexText = "export const result = SHARED.member;\n"
+		f.writeFile(t, "configs/b/tsconfig.jsonc", `{"compilerOptions":{"noLib":true},"include":["../../app/src/**/*.ts","../../types-b/**/*.d.ts"]}`)
+		f.writeFile(t, "types-b/env.d.ts", "declare const SHARED: { member: string };\n")
+		f.writeFile(t, "types-a/env.d.ts", "declare const SHARED: any;\n")
+		indexPath := f.writeFile(t, "app/src/index.ts", indexText)
+		indexURI := documentURIFromPath(indexPath)
+		s.documents[indexURI] = indexText
+
+		installJSConfigsForTest(s, map[string]config.RslintConfig{
+			s.cwd: {{
+				Files:           []string{"app/**/*.ts"},
+				Plugins:         []string{"@typescript-eslint"},
+				LanguageOptions: &config.LanguageOptions{ParserOptions: &config.ParserOptions{Project: config.ProjectPaths{"./configs/*/tsconfig.jsonc"}}},
+				Rules:           config.Rules{"@typescript-eslint/no-unsafe-member-access": "error"},
+			}},
+		})
+		select {
+		case <-s.refreshCh:
+		default:
+		}
+
+		if err := s.pushDiagnostics(context.Background(), indexURI); err != nil {
+			t.Fatal(err)
+		}
+		if len(s.diagnostics[indexURI]) != 0 {
+			t.Fatalf("initial diagnostics under configs/b/tsconfig.jsonc = %+v, want 0", s.diagnostics[indexURI])
+		}
+
+		cfgA := f.writeFile(t, "configs/a/tsconfig.jsonc", `{"compilerOptions":{"noLib":true},"include":["../../app/src/**/*.ts","../../types-a/**/*.d.ts"]}`)
+		if err := s.handleDidChangeWatchedFiles(context.Background(), &lsproto.DidChangeWatchedFilesParams{
+			Changes: []*lsproto.FileEvent{{Uri: documentURIFromPath(cfgA), Type: lsproto.FileChangeTypeCreated}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-s.refreshCh:
+		default:
+			t.Fatal("creating higher-priority configs/a/tsconfig.jsonc did not trigger RefreshDiagnostics")
+		}
+		if err := s.pushDiagnostics(context.Background(), indexURI); err != nil {
+			t.Fatal(err)
+		}
+		if len(s.diagnostics[indexURI]) != 1 || s.diagnostics[indexURI][0].RuleName != "@typescript-eslint/no-unsafe-member-access" {
+			t.Fatalf("expected @typescript-eslint/no-unsafe-member-access after configs/a/tsconfig.jsonc appeared, got %+v", s.diagnostics[indexURI])
+		}
+	})
+
+	for _, mode := range []string{"watched-changed", "did-open"} {
+		t.Run("missing-literal-include-after-eviction/"+mode, func(t *testing.T) {
+			f := newMultiProjectStoreFixture(t)
+			s := f.server
+			s.initialized = true
+			s.backgroundCtx = context.Background()
+			s.outgoingQueue = make(chan *lsproto.Message, 64)
+			s.lintPrograms.maxPrograms = 1
+
+			const indexText = "export const result = LITERAL_GLOBAL.member;\n"
+			cfgA := f.writeFile(t, "p0/tsconfig.json", `{"compilerOptions":{"noLib":true},"include":["src/index.ts","src/env.d.ts"]}`)
+			indexPath := f.writeFile(t, "p0/src/index.ts", indexText)
+			f.writeFile(t, "pkg-b/tsconfig.json", `{"compilerOptions":{"noLib":true},"include":["src/**/*.ts"]}`)
+			unrelatedPath := f.writeFile(t, "pkg-b/src/index.ts", "export const ok = 1;\n")
+
+			indexURI := documentURIFromPath(indexPath)
+			unrelatedURI := documentURIFromPath(unrelatedPath)
+			s.documents[indexURI] = indexText
+			s.documents[unrelatedURI] = "export const ok = 1;\n"
+
+			installJSConfigsForTest(s, map[string]config.RslintConfig{
+				s.cwd: {
+					{
+						Files:           []string{"p0/**/*.ts"},
+						Plugins:         []string{"@typescript-eslint"},
+						LanguageOptions: &config.LanguageOptions{ParserOptions: &config.ParserOptions{Project: config.ProjectPaths{"./p0/tsconfig.json"}}},
+						Rules:           config.Rules{"@typescript-eslint/no-unsafe-member-access": "error"},
+					},
+					{
+						Files:           []string{"pkg-b/**/*.ts"},
+						Plugins:         []string{"@typescript-eslint"},
+						LanguageOptions: &config.LanguageOptions{ParserOptions: &config.ParserOptions{Project: config.ProjectPaths{"./pkg-b/tsconfig.json"}}},
+						Rules:           config.Rules{"@typescript-eslint/no-unsafe-member-access": "error"},
+					},
+				},
+			})
+			select {
+			case <-s.refreshCh:
+			default:
+			}
+
+			if err := s.pushDiagnostics(context.Background(), indexURI); err != nil {
+				t.Fatal(err)
+			}
+			if len(s.diagnostics[indexURI]) != 1 {
+				t.Fatalf("expected 1 initial diagnostic before p0/src/env.d.ts exists, got %+v", s.diagnostics[indexURI])
+			}
+			if err := s.pushDiagnostics(context.Background(), unrelatedURI); err != nil {
+				t.Fatal(err)
+			}
+			keyA := lintProgramLexicalPathID(cfgA, s.fs)
+			if s.lintPrograms.programs[keyA] != nil || s.lintPrograms.evictedPrograms[keyA] == nil {
+				t.Fatal("expected p0 evicted into evictedPrograms")
+			}
+			genUnrelated := s.docGeneration[unrelatedURI]
+
+			const envText = "declare const LITERAL_GLOBAL: { member: string };\n"
+			envPath := f.writeFile(t, "p0/src/env.d.ts", envText)
+			envURI := documentURIFromPath(envPath)
+			if mode == "watched-changed" {
+				if err := s.handleDidChangeWatchedFiles(context.Background(), &lsproto.DidChangeWatchedFilesParams{
+					Changes: []*lsproto.FileEvent{{Uri: envURI, Type: lsproto.FileChangeTypeChanged}},
+				}); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				clear(s.lintSchedule.pending)
+				if err := s.handleDidOpen(context.Background(), &lsproto.DidOpenTextDocumentParams{
+					TextDocument: &lsproto.TextDocumentItem{Uri: envURI, Version: 1, Text: envText},
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if _, ok := s.lintSchedule.pending[indexURI]; !ok {
+					t.Fatal("did-open on literal include p0/src/env.d.ts did not schedule evicted p0/src/index.ts")
+				}
+				if s.docGeneration[unrelatedURI] != genUnrelated {
+					t.Fatal("did-open on literal include p0/src/env.d.ts invalidated unrelated pkg-b")
+				}
+			}
+			if err := s.pushDiagnostics(context.Background(), indexURI); err != nil {
+				t.Fatal(err)
+			}
+			if len(s.diagnostics[indexURI]) != 0 {
+				t.Fatalf("%s: expected 0 diagnostics after p0/src/env.d.ts appeared, got %+v", mode, s.diagnostics[indexURI])
+			}
+		})
+	}
+}
+
+func TestServerUntitledDraftsDoNotInvalidateOrConflictWithResidentPrograms(t *testing.T) {
+	f := newMultiProjectStoreFixture(t)
+	s := f.server
+	s.initialized = true
+	s.backgroundCtx = context.Background()
+	s.outgoingQueue = make(chan *lsproto.Message, 128)
+
+	cfgA := f.writeFile(t, "pkg-a/tsconfig.json", `{"compilerOptions":{"noLib":true},"include":["src/**/*.ts"]}`)
+	indexAPath := f.writeFile(t, "pkg-a/src/index.ts", "export const a: number = 1;\n")
+	cfgB := f.writeFile(t, "pkg-b/tsconfig.json", `{"compilerOptions":{"noLib":true},"include":["src/**/*.ts"]}`)
+	indexBPath := f.writeFile(t, "pkg-b/src/index.ts", "export const b: number = 1;\n")
+
+	indexAURI := documentURIFromPath(indexAPath)
+	indexBURI := documentURIFromPath(indexBPath)
+	s.documents[indexAURI] = "export const a: number = 1;\n"
+	s.documents[indexBURI] = "export const b: number = 1;\n"
+
+	installJSConfigsForTest(s, map[string]config.RslintConfig{
+		s.cwd: {
+			{
+				Files:           []string{"pkg-a/**/*.ts"},
+				Plugins:         []string{"@typescript-eslint"},
+				LanguageOptions: &config.LanguageOptions{ParserOptions: &config.ParserOptions{Project: config.ProjectPaths{"./pkg-a/tsconfig.json"}}},
+				Rules:           config.Rules{"@typescript-eslint/no-unsafe-member-access": "error"},
+			},
+			{
+				Files:           []string{"pkg-b/**/*.ts"},
+				Plugins:         []string{"@typescript-eslint"},
+				LanguageOptions: &config.LanguageOptions{ParserOptions: &config.ParserOptions{Project: config.ProjectPaths{"./pkg-b/tsconfig.json"}}},
+				Rules:           config.Rules{"@typescript-eslint/no-unsafe-member-access": "error"},
+			},
+		},
+	})
+	select {
+	case <-s.refreshCh:
+	default:
+	}
+
+	for _, uri := range []lsproto.DocumentUri{indexAURI, indexBURI} {
+		if err := s.pushDiagnostics(context.Background(), uri); err != nil {
+			t.Fatalf("initial pushDiagnostics(%s): %v", uri, err)
+		}
+	}
+	keyA := lintProgramLexicalPathID(cfgA, s.fs)
+	keyB := lintProgramLexicalPathID(cfgB, s.fs)
+	hostA := s.lintPrograms.programs[keyA].program.Host()
+	progB := s.lintPrograms.programs[keyB].program
+	storeGen := s.lintPrograms.generation
+	docGenB := s.docGeneration[indexBURI]
+
+	assertRealFileEditsReuseResidentHost := func(label string, versionStart int32) {
+		t.Helper()
+		for i := range int32(2) {
+			nextText := fmt.Sprintf("export const a: number = %d;\n", versionStart+i)
+			if err := s.handleDidChange(context.Background(), makeDidChangeParams(indexAURI, versionStart+i, nextText)); err != nil {
+				t.Fatalf("%s handleDidChange(pkg-a): %v", label, err)
+			}
+			if err := s.pushDiagnostics(context.Background(), indexAURI); err != nil {
+				t.Fatalf("%s pushDiagnostics(pkg-a): %v", label, err)
+			}
+			if s.lintPrograms.generation != storeGen {
+				t.Fatalf("%s: real-file edit incremented store generation %d -> %d (aliasesConflict or invalidation)", label, storeGen, s.lintPrograms.generation)
+			}
+			if s.lintPrograms.programs[keyA] == nil || s.lintPrograms.programs[keyA].program.Host() != hostA {
+				t.Fatalf("%s: real-file edit did not reuse resident pkg-a host", label)
+			}
+			if s.lintPrograms.programs[keyB] == nil || s.lintPrograms.programs[keyB].program != progB {
+				t.Fatalf("%s: disrupted unrelated pkg-b resident Program", label)
+			}
+			if s.docGeneration[indexBURI] != docGenB {
+				t.Fatalf("%s: invalidated unrelated pkg-b document generation", label)
+			}
+		}
+	}
+
+	openUntitled := func(uri lsproto.DocumentUri, text string) {
+		t.Helper()
+		clear(s.lintSchedule.pending)
+		if err := s.handleDidOpen(context.Background(), &lsproto.DidOpenTextDocumentParams{
+			TextDocument: &lsproto.TextDocumentItem{Uri: uri, Version: 1, Text: text},
+		}); err != nil {
+			t.Fatalf("handleDidOpen(%s): %v", uri, err)
+		}
+		if s.lintPrograms.generation != storeGen {
+			t.Fatalf("handleDidOpen(%s) invalidated lintProgramStore", uri)
+		}
+		if s.docGeneration[indexBURI] != docGenB {
+			t.Fatalf("handleDidOpen(%s) invalidated unrelated pkg-b", uri)
+		}
+		if _, queuedB := s.lintSchedule.pending[indexBURI]; queuedB {
+			t.Fatalf("handleDidOpen(%s) queued unrelated pkg-b", uri)
+		}
+	}
+
+	// 1. Single opaque untitled draft.
+	const draft1 = lsproto.DocumentUri("untitled:Untitled-1")
+	const draft2 = lsproto.DocumentUri("untitled:Untitled-2")
+	openUntitled(draft1, "export const d = 1;\n")
+	assertRealFileEditsReuseResidentHost("single-opaque-draft", 2)
+
+	// 2. Two opaque untitled drafts with identical text.
+	openUntitled(draft2, "export const d = 1;\n")
+	assertRealFileEditsReuseResidentHost("two-opaque-drafts-same-text", 4)
+
+	// 3. Two opaque untitled drafts with DIFFERENT text (must NOT trigger aliasesConflict).
+	if err := s.handleDidChange(context.Background(), makeDidChangeParams(draft2, 2, "export const d = 999;\n")); err != nil {
+		t.Fatalf("handleDidChange(draft2): %v", err)
+	}
+	assertRealFileEditsReuseResidentHost("two-opaque-drafts-different-text", 6)
+
+	// 4. Absolute-path untitled draft (untitled:/workspace/notes/draft.ts).
+	absUntitled := lsproto.DocumentUri("untitled:" + tspath.ResolvePath(f.root, "notes/draft.ts"))
+	openUntitled(absUntitled, "export const notes = 1;\n")
+	if err := s.handleDidChange(context.Background(), makeDidChangeParams(absUntitled, 2, "export const notes = 2;\n")); err != nil {
+		t.Fatalf("handleDidChange(absUntitled): %v", err)
+	}
+	if err := s.handleDidSave(context.Background(), &lsproto.DidSaveTextDocumentParams{
+		TextDocument: lsproto.TextDocumentIdentifier{Uri: absUntitled},
+	}); err != nil {
+		t.Fatalf("handleDidSave(absUntitled): %v", err)
+	}
+	assertRealFileEditsReuseResidentHost("absolute-path-untitled-draft", 8)
+	for _, u := range []lsproto.DocumentUri{draft1, draft2, absUntitled} {
+		if err := s.handleDidClose(context.Background(), &lsproto.DidCloseTextDocumentParams{
+			TextDocument: lsproto.TextDocumentIdentifier{Uri: u},
+		}); err != nil {
+			t.Fatalf("handleDidClose(%s): %v", u, err)
+		}
+	}
+	if s.lintPrograms.generation != storeGen || s.docGeneration[indexBURI] != docGenB {
+		t.Fatal("closing untitled drafts invalidated resident Programs or unrelated pkg-b")
+	}
+
+	// 5. Linting an untitled URI colliding with an open resident file must not
+	// trigger aliasesConflict or invalidate resident Programs.
+	collidingUntitled := lsproto.DocumentUri("untitled:" + indexAPath)
+	openUntitled(collidingUntitled, "export const a: string = 'virtual';\n")
+	if err := s.pushDiagnostics(context.Background(), collidingUntitled); err != nil {
+		t.Fatalf("pushDiagnostics(collidingUntitled): %v", err)
+	}
+	if s.lintPrograms.generation != storeGen {
+		t.Fatalf("pushDiagnostics(collidingUntitled) invalidated lintProgramStore: %d -> %d", storeGen, s.lintPrograms.generation)
+	}
+	if s.lintPrograms.programs[keyA] == nil || s.lintPrograms.programs[keyA].program.Host() != hostA {
+		t.Fatal("pushDiagnostics(collidingUntitled) disrupted resident pkg-a")
+	}
+	if s.lintPrograms.programs[keyB] == nil || s.lintPrograms.programs[keyB].program != progB {
+		t.Fatal("pushDiagnostics(collidingUntitled) disrupted resident pkg-b")
+	}
+	if _, owned := s.lintPrograms.documentPrograms[collidingUntitled]; owned {
+		t.Fatal("pushDiagnostics(collidingUntitled) registered untitled URI in documentPrograms")
+	}
+	if err := s.handleDidClose(context.Background(), &lsproto.DidCloseTextDocumentParams{
+		TextDocument: lsproto.TextDocumentIdentifier{Uri: collidingUntitled},
+	}); err != nil {
+		t.Fatalf("handleDidClose(collidingUntitled): %v", err)
+	}
+
+	// 6. Linting an untitled draft inside an evicted project must not build or
+	// poison that project's resident Program.
+	s.lintPrograms.maxPrograms = 1
+	if err := s.pushDiagnostics(context.Background(), indexBURI); err != nil {
+		t.Fatalf("pushDiagnostics(pkg-b) to evict pkg-a: %v", err)
+	}
+	if s.lintPrograms.programs[keyA] != nil {
+		t.Fatal("expected pkg-a evicted before linting phantom untitled draft")
+	}
+	phantomUntitled := lsproto.DocumentUri("untitled:" + tspath.ResolvePath(f.root, "pkg-a/src/draft.ts"))
+	if err := s.handleDidOpen(context.Background(), &lsproto.DidOpenTextDocumentParams{
+		TextDocument: &lsproto.TextDocumentItem{
+			Uri:     phantomUntitled,
+			Version: 1,
+			Text:    "declare const PHANTOM_GLOBAL: { member: string };\n",
+		},
+	}); err != nil {
+		t.Fatalf("handleDidOpen(phantomUntitled): %v", err)
+	}
+	if err := s.pushDiagnostics(context.Background(), phantomUntitled); err != nil {
+		t.Fatalf("pushDiagnostics(phantomUntitled): %v", err)
+	}
+	if s.lintPrograms.programs[keyA] != nil {
+		t.Fatal("pushDiagnostics(phantomUntitled) materialized a resident Program for pkg-a")
+	}
+	if _, owned := s.lintPrograms.documentPrograms[phantomUntitled]; owned {
+		t.Fatal("pushDiagnostics(phantomUntitled) registered untitled URI in documentPrograms")
+	}
+	if err := s.handleDidChange(context.Background(), makeDidChangeParams(phantomUntitled, 2, "declare const PHANTOM_GLOBAL: { member: number };\n")); err != nil {
+		t.Fatalf("handleDidChange(phantomUntitled): %v", err)
+	}
+	if err := s.handleDidClose(context.Background(), &lsproto.DidCloseTextDocumentParams{
+		TextDocument: lsproto.TextDocumentIdentifier{Uri: phantomUntitled},
+	}); err != nil {
+		t.Fatalf("handleDidClose(phantomUntitled): %v", err)
+	}
+	if err := s.handleDidChange(context.Background(), makeDidChangeParams(indexAURI, 10, "export const result = PHANTOM_GLOBAL.member;\n")); err != nil {
+		t.Fatalf("handleDidChange(pkg-a PHANTOM_GLOBAL): %v", err)
+	}
+	if err := s.pushDiagnostics(context.Background(), indexAURI); err != nil {
+		t.Fatalf("pushDiagnostics(pkg-a PHANTOM_GLOBAL): %v", err)
+	}
+	if len(s.diagnostics[indexAURI]) != 1 || s.diagnostics[indexAURI][0].RuleName != "@typescript-eslint/no-unsafe-member-access" {
+		t.Fatalf("pkg-a was poisoned by closed phantom untitled draft; got diagnostics %+v", s.diagnostics[indexAURI])
+	}
+
+	// 7. Unsaved file:// URI (existedOnDisk == false) MUST still invalidate.
+	s.lintPrograms.maxPrograms = defaultMaxResidentPrograms
+	storeGen = s.lintPrograms.generation
+	unsavedFileURI := documentURIFromPath(tspath.ResolvePath(f.root, "pkg-a/src/draft.ts"))
+	if err := s.handleDidOpen(context.Background(), &lsproto.DidOpenTextDocumentParams{
+		TextDocument: &lsproto.TextDocumentItem{Uri: unsavedFileURI, Version: 1, Text: "export const unsaved = 1;\n"},
+	}); err != nil {
+		t.Fatalf("handleDidOpen(unsaved file://): %v", err)
+	}
+	if s.lintPrograms.generation == storeGen || len(s.lintPrograms.programs) != 0 {
+		t.Fatal("unsaved file:// URI did not invalidate resident Programs")
 	}
 }
