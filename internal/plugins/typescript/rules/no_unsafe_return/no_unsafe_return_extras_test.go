@@ -143,6 +143,18 @@ function id2Inferred() {
 }
 `,
 		},
+		{
+			// Two union branches reaching the same `any` via depth-2 thenable recursion:
+			// matches upstream visited semantics (first branch visits `any` and returns
+			// PromiseAny != Any, so the second branch treats `any` as already visited -> Safe).
+			Code: `
+type Payload = Promise<any> & { then: any };
+
+async function read(value: Promise<Payload> | PromiseLike<any>) {
+  return value;
+}
+`,
+		},
 	}, []rule_tester.InvalidTestCase{
 		{
 			// Deeply nested and recursive TypeReferences containing `any` must still report.
@@ -250,6 +262,17 @@ function syncPromiseSetAny(): Promise<Set<string>> {
 `,
 			Errors: []rule_tester.InvalidTestCaseError{
 				{MessageId: "unsafeReturnAssignment", Line: 4, Column: 3},
+			},
+		},
+		{
+			// Standalone PromiseLike<any> still reports unsafeReturn in an async function.
+			Code: `
+async function readPromiseLikeAny(value: PromiseLike<any>) {
+  return value;
+}
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unsafeReturn", Line: 3, Column: 3},
 			},
 		},
 	})

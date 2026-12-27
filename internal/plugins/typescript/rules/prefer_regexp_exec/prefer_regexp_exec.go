@@ -296,7 +296,7 @@ func isStringLikeReceiver(ctx rule.RuleContext, receiver *ast.Node) bool {
 		return false
 	}
 	receiverType := utils.GetConstrainedTypeAtLocation(ctx.TypeChecker, receiver)
-	return utils.GetTypeName(ctx.TypeChecker, receiverType) == "string"
+	return utils.IsStringTypeName(ctx.TypeChecker, receiverType)
 }
 
 func buildRegexLiteralFromString(pattern string) (string, bool) {

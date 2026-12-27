@@ -71,11 +71,7 @@ var RequireArraySortCompareRule = rule.CreateRule(rule.Rule{
 
 				if opts.IgnoreStringArrays && isArray {
 					if utils.Every(checker.Checker_getTypeArguments(ctx.TypeChecker, calleeObjType), func(t *checker.Type) bool {
-						// Numeric types cannot be strings; avoid printing their type names.
-						if utils.IsTypeFlagSet(t, checker.TypeFlagsNumberLike) {
-							return false
-						}
-						return utils.GetTypeName(ctx.TypeChecker, t) == "string"
+						return utils.IsStringTypeName(ctx.TypeChecker, t)
 					}) {
 						return
 					}

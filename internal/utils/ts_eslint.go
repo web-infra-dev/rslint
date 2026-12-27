@@ -97,10 +97,11 @@ func GetConstrainedTypeAtLocation(typeChecker *checker.Checker, node *ast.Node) 
 }
 
 const (
-	stringTypeTrue           = -1
-	stringTypeFalsePerm      = -2
-	stringTypeVisiting       = -3
-	recursiveStringTypeFlags = checker.TypeFlagsTypeParameter | checker.TypeFlagsUnion | checker.TypeFlagsIntersection
+	stringTypeTrue                      = -1
+	stringTypeFalsePerm                 = -2
+	stringTypeVisiting                  = -3
+	recursiveStringTypeFlags            = checker.TypeFlagsTypeParameter | checker.TypeFlagsUnion | checker.TypeFlagsIntersection
+	nonRecursiveFallbackStringTypeFlags = checker.TypeFlagsConditional | checker.TypeFlagsIndexedAccess | checker.TypeFlagsIndex | checker.TypeFlagsSubstitution
 )
 
 // stringTypeMemo tracks cycle detection and memoization for recursive
@@ -290,6 +291,21 @@ func IsStringTypeName(
 	typeChecker *checker.Checker,
 	t *checker.Type,
 ) bool {
+	if t == nil {
+		return false
+	}
+	flags := checker.Type_flags(t)
+	if flags&checker.TypeFlagsStringLike != 0 {
+		return true
+	}
+	if flags&recursiveStringTypeFlags == 0 {
+		if flags&nonRecursiveFallbackStringTypeFlags == 0 &&
+			checker.Type_alias(t) == nil &&
+			checker.Type_symbol(t) == nil {
+			return false
+		}
+		return isNonRecursiveStringTypeName(typeChecker, t, flags)
+	}
 	var memo stringTypeMemo
 	ok, _ := isStringTypeNameRec(typeChecker, t, &memo)
 	return ok
@@ -300,7 +316,7 @@ func isNonRecursiveStringTypeName(typeChecker *checker.Checker, t *checker.Type,
 	// TypeToString need the printer fallback; other non-string types can only
 	// print `"string"` when their alias, symbol, or parent enum symbol may
 	// serialize as `"string"`.
-	if flags&(checker.TypeFlagsConditional|checker.TypeFlagsIndexedAccess|checker.TypeFlagsIndex|checker.TypeFlagsSubstitution) != 0 {
+	if flags&nonRecursiveFallbackStringTypeFlags != 0 {
 		return typeChecker.TypeToString(t) == "string"
 	}
 	if alias := checker.Type_alias(t); alias != nil && symbolMayPrintAsString(alias.Symbol()) {
@@ -1298,6 +1314,11 @@ func IsTypeUnknownArrayType(
 		IsTypeUnknownType(checker.Checker_getTypeArguments(typeChecker, t)[0])
 }
 
+type unsafeAssignmentPair struct {
+	t        *checker.Type
+	receiver *checker.Type
+}
+
 /**
  * Does a simple check to see if there is an any being assigned to a non-any type.
  *
@@ -1317,12 +1338,14 @@ func IsUnsafeAssignment(
 	if t == receiverT {
 		return nil, nil, false
 	}
+	var visited map[unsafeAssignmentPair]struct{}
 	return isUnsafeAssignmentWorker(
 		t,
 		receiverT,
 		typeChecker,
 		senderNode,
-		map[*checker.Type]*Set[*checker.Type]{},
+		unsafeAssignmentPair{},
+		&visited,
 	)
 }
 
@@ -1331,7 +1354,8 @@ func isUnsafeAssignmentWorker(
 	receiver *checker.Type,
 	typeChecker *checker.Checker,
 	senderNode *ast.Node,
-	visited map[*checker.Type]*Set[*checker.Type],
+	root unsafeAssignmentPair,
+	visited *map[unsafeAssignmentPair]struct{},
 ) (*checker.Type, *checker.Type, bool) {
 	if t == receiver {
 		return nil, nil, false
@@ -1345,71 +1369,79 @@ func isUnsafeAssignmentWorker(
 		if !IsTypeAnyType(receiver) {
 			return receiver, t, true
 		}
-	}
-
-	typeAlreadyVisited, ok := visited[t]
-
-	if ok {
-		if typeAlreadyVisited.Has(receiver) {
-			return nil, nil, false
-		}
-		typeAlreadyVisited.Add(receiver)
-	} else {
-		visited[t] = NewSetFromItems(receiver)
-	}
-
-	if IsTypeReference(t) && IsTypeReference(receiver) {
-		// TODO - figure out how to handle cases like this,
-		// where the types are assignable, but not the same type
-		/*
-		   function foo(): ReadonlySet<number> { return new Set<any>(); }
-
-		   // and
-
-		   type Test<T> = { prop: T }
-		   type Test2 = { prop: string }
-		   declare const a: Test<any>;
-		   const b: Test2 = a;
-		*/
-
-		if t.Target() != receiver.Target() {
-			// if the type references are different, assume safe, as we won't know how to compare the two types
-			// the generic positions might not be equivalent for both types
-			return nil, nil, false
-		}
-
-		if senderNode != nil {
-			unwrapped := ast.SkipParentheses(senderNode)
-			if unwrapped != nil && ast.IsNewExpression(unwrapped) && unwrapped.Expression() != nil {
-				callee := ast.SkipParentheses(unwrapped.Expression())
-				if callee != nil && ast.IsIdentifier(callee) && callee.Text() == "Map" && len(unwrapped.Arguments()) == 0 && unwrapped.TypeArguments() == nil {
-					// special case to handle `new Map()`
-					// unfortunately Map's default empty constructor is typed to return `Map<any, any>` :(
-					// https://github.com/typescript-eslint/typescript-eslint/issues/2109#issuecomment-634144396
-					return nil, nil, false
-				}
-			}
-		}
-
-		typeArguments := checker.Checker_getTypeArguments(typeChecker, t)
-		if typeArguments == nil {
-			return nil, nil, false
-		}
-		receiverTypeArguments := checker.Checker_getTypeArguments(typeChecker, receiver)
-		if receiverTypeArguments == nil {
-			return nil, nil, false
-		}
-
-		for i, arg := range typeArguments {
-			receiverArg := receiverTypeArguments[i]
-
-			_, _, unsafe := isUnsafeAssignmentWorker(arg, receiverArg, typeChecker, senderNode, visited)
-			if unsafe {
-				return receiver, t, true
-			}
-		}
-
 		return nil, nil, false
+	}
+
+	if !IsTypeReference(t) || !IsTypeReference(receiver) {
+		return nil, nil, false
+	}
+
+	// TODO - figure out how to handle cases like this,
+	// where the types are assignable, but not the same type
+	/*
+	   function foo(): ReadonlySet<number> { return new Set<any>(); }
+
+	   // and
+
+	   type Test<T> = { prop: T }
+	   type Test2 = { prop: string }
+	   declare const a: Test<any>;
+	   const b: Test2 = a;
+	*/
+
+	if t.Target() != receiver.Target() {
+		// if the type references are different, assume safe, as we won't know how to compare the two types
+		// the generic positions might not be equivalent for both types
+		return nil, nil, false
+	}
+
+	if senderNode != nil {
+		unwrapped := ast.SkipParentheses(senderNode)
+		if unwrapped != nil && ast.IsNewExpression(unwrapped) && unwrapped.Expression() != nil {
+			callee := ast.SkipParentheses(unwrapped.Expression())
+			if callee != nil && ast.IsIdentifier(callee) && callee.Text() == "Map" && len(unwrapped.Arguments()) == 0 && unwrapped.TypeArguments() == nil {
+				// special case to handle `new Map()`
+				// unfortunately Map's default empty constructor is typed to return `Map<any, any>` :(
+				// https://github.com/typescript-eslint/typescript-eslint/issues/2109#issuecomment-634144396
+				return nil, nil, false
+			}
+		}
+	}
+
+	typeArguments := checker.Checker_getTypeArguments(typeChecker, t)
+	if len(typeArguments) == 0 {
+		return nil, nil, false
+	}
+	receiverTypeArguments := checker.Checker_getTypeArguments(typeChecker, receiver)
+	if len(receiverTypeArguments) < len(typeArguments) {
+		return nil, nil, false
+	}
+
+	pair := unsafeAssignmentPair{t: t, receiver: receiver}
+	if *visited != nil {
+		if _, seen := (*visited)[pair]; seen {
+			return nil, nil, false
+		}
+		(*visited)[pair] = struct{}{}
+	} else if root.t == nil {
+		root = pair
+	} else {
+		if pair == root {
+			return nil, nil, false
+		}
+		m := make(map[unsafeAssignmentPair]struct{}, 4)
+		m[root] = struct{}{}
+		m[pair] = struct{}{}
+		*visited = m
+	}
+
+	for i, arg := range typeArguments {
+		receiverArg := receiverTypeArguments[i]
+
+		_, _, unsafe := isUnsafeAssignmentWorker(arg, receiverArg, typeChecker, senderNode, root, visited)
+		if unsafe {
+			return receiver, t, true
+		}
 	}
 
 	return nil, nil, false
@@ -1575,20 +1607,28 @@ func DiscriminateAnyType(
 	typeChecker *checker.Checker,
 	node *ast.Node,
 ) DiscriminatedAnyType {
-	return discriminateAnyTypeWorker(t, typeChecker, node, NewSetFromItems[*checker.Type]())
+	var visited map[*checker.Type]struct{}
+	return discriminateAnyTypeWorker(t, typeChecker, node, nil, &visited)
 }
 
 func discriminateAnyTypeWorker(
 	t *checker.Type,
 	typeChecker *checker.Checker,
 	node *ast.Node,
-	// TODO(port): do we really need visited here?
-	visited *Set[*checker.Type],
+	root *checker.Type,
+	visited *map[*checker.Type]struct{},
 ) DiscriminatedAnyType {
-	if visited.Has(t) {
+	if *visited != nil {
+		if _, seen := (*visited)[t]; seen {
+			return DiscriminatedAnyTypeSafe
+		}
+		// Match upstream's pre-check `visited.add(t)` once the visited map is
+		// allocated (depth >= 2), so a later union branch reaching the same
+		// `any` type sees it as already visited and returns Safe.
+		(*visited)[t] = struct{}{}
+	} else if root != nil && root == t {
 		return DiscriminatedAnyTypeSafe
 	}
-	visited.Add(t)
 	if IsTypeAnyType(t) {
 		return DiscriminatedAnyTypeAny
 	}
@@ -1596,23 +1636,48 @@ func discriminateAnyTypeWorker(
 		return DiscriminatedAnyTypeAnyArray
 	}
 
-	foundPromiseAny := TypeRecurser(t, func(t *checker.Type) bool {
-		if !IsThenableType(typeChecker, node, t) {
-			return false
-		}
-		awaitedType := checker.Checker_getAwaitedType(typeChecker, t)
-		if awaitedType == nil {
-			return false
-		}
-		awaitedAnyType := discriminateAnyTypeWorker(awaitedType, typeChecker, node, visited)
-		return awaitedAnyType == DiscriminatedAnyTypeAny
-	})
-
-	if foundPromiseAny {
+	if discriminateAnyTypeParts(t, t, typeChecker, node, root, visited) {
 		return DiscriminatedAnyTypePromiseAny
 	}
 
 	return DiscriminatedAnyTypeSafe
+}
+
+func discriminateAnyTypeParts(
+	part *checker.Type,
+	outer *checker.Type,
+	typeChecker *checker.Checker,
+	node *ast.Node,
+	root *checker.Type,
+	visited *map[*checker.Type]struct{},
+) bool {
+	if IsTypeFlagSet(part, checker.TypeFlagsUnionOrIntersection) {
+		for _, subtype := range part.Types() {
+			if discriminateAnyTypeParts(subtype, outer, typeChecker, node, root, visited) {
+				return true
+			}
+		}
+		return false
+	}
+	if !IsThenableType(typeChecker, node, part) {
+		return false
+	}
+	awaitedType := checker.Checker_getAwaitedType(typeChecker, part)
+	if awaitedType == nil || awaitedType == outer || awaitedType == root {
+		return false
+	}
+	nextRoot := root
+	if *visited != nil {
+		(*visited)[outer] = struct{}{}
+	} else if root == nil {
+		nextRoot = outer
+	} else {
+		m := make(map[*checker.Type]struct{}, 4)
+		m[root] = struct{}{}
+		m[outer] = struct{}{}
+		*visited = m
+	}
+	return discriminateAnyTypeWorker(awaitedType, typeChecker, node, nextRoot, visited) == DiscriminatedAnyTypeAny
 }
 
 func GetParentFunctionNode(

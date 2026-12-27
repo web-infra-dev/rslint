@@ -93,7 +93,7 @@ type ruleHelper struct {
 
 func (h *ruleHelper) isStringType(node *ast.Node) bool {
 	t := utils.GetConstrainedTypeAtLocation(h.ctx.TypeChecker, node)
-	return utils.GetTypeName(h.ctx.TypeChecker, t) == "string"
+	return utils.IsStringTypeName(h.ctx.TypeChecker, t)
 }
 
 func (h *ruleHelper) getNodeText(node *ast.Node) string {
