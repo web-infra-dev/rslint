@@ -1597,3 +1597,61 @@ const xs = [1];
 		},
 	)
 }
+
+func TestNoMisusedPromisesMalformedArrayRestDoesNotPanic(t *testing.T) {
+	rootDir := fixtures.GetRootDir()
+	filePath := tspath.ResolvePath(rootDir.Dir, "no_lib_malformed_array.ts")
+	tsconfigPath := tspath.ResolvePath(rootDir.Dir, "tsconfig.no-lib.json")
+	code := `
+interface Array { self(): this; }
+interface Function {}
+interface Object {}
+interface Boolean {}
+interface Number {}
+interface String {}
+interface RegExp {}
+interface IArguments {}
+interface PromiseLike<T> { then<TResult1 = T>(onfulfilled?: ((value: T) => TResult1) | null): PromiseLike<TResult1>; }
+interface Promise<T> extends PromiseLike<T> {}
+
+declare function takeRaw(...args: Array): void;
+declare function takeElem(...args: (() => void)[]): void;
+declare const asyncCb: () => Promise<void>;
+takeRaw(asyncCb);
+takeElem(asyncCb);
+`
+	fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{
+		tsconfigPath: `{"compilerOptions":{"noLib":true,"strict":true,"types":[]},"files":["no_lib_malformed_array.ts"]}`,
+		filePath:     code,
+	})
+	compilerProgram, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.no-lib.json", hostfs.CreateCompilerHost(rootDir.Dir, fs))
+	if err != nil {
+		t.Fatalf("CreateProgram failed: %v", err)
+	}
+
+	var diagnostics []rule.RuleDiagnostic
+	linter.LintSingleFile(linter.LintSingleFileOptions{
+		Program:     lintprogram.NewFromCompiler(compilerProgram),
+		File:        filePath,
+		HasTypeInfo: true,
+		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+			return []rule.ConfiguredRule{{
+				Name:             NoMisusedPromisesRule.Name,
+				Severity:         rule.SeverityError,
+				RequiresTypeInfo: NoMisusedPromisesRule.RequiresTypeInfo,
+				Run: func(ctx rule.RuleContext) rule.RuleListeners {
+					return NoMisusedPromisesRule.Run(ctx, nil)
+				},
+			}}
+		},
+		Consumer: rule.DiagnosticConsumer{
+			Demand: rule.EditDemandNone,
+			Report: func(d rule.RuleDiagnostic) {
+				diagnostics = append(diagnostics, d)
+			},
+		},
+	})
+	if len(diagnostics) != 0 {
+		t.Fatalf("expected 0 diagnostics, got %d: %#v", len(diagnostics), diagnostics)
+	}
+}

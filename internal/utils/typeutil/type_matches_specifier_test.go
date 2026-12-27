@@ -1,7 +1,9 @@
 package typeutil
 
 import (
+	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"testing/fstest"
 
@@ -16,6 +18,7 @@ import (
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 	"gotest.tools/v3/assert"
+	"gotest.tools/v3/assert/cmp"
 )
 
 // fixtureRoot resolves paths against the shared fixtures directory, which is
@@ -644,4 +647,181 @@ func TestTypeMatchesSomeSpecifierDistinguishesOmittedAndEmptyFilePath(t *testing
 	assert.Equal(t, TypeMatchesSomeSpecifier(demo, []TypeOrValueSpecifier{
 		decode(map[string]any{"from": "file", "name": "Demo", "path": ""}),
 	}, nil, lintprogram.NewFromCompiler(program)), false)
+}
+
+func TestContainsCanonicalNormalizedPathParity(t *testing.T) {
+	cases := []struct {
+		parent, child string
+		cs            tspath.CaseSensitivity
+	}{
+		{"/", "/a.ts", tspath.CaseSensitive},
+		{"/", "/", tspath.CaseSensitive},
+		{"/repo", "/repo", tspath.CaseSensitive},
+		{"/repo/", "/repo", tspath.CaseSensitive},
+		{"/repo", "/repo/a.ts", tspath.CaseSensitive},
+		{"/repo/", "/repo/a.ts", tspath.CaseSensitive},
+		{"/repo", "/repo-extra/a.ts", tspath.CaseSensitive},
+		{"/Repo/Project", "/Repo/Project/src/a.ts", tspath.CaseSensitive},
+		{"/Repo/Project", "/repo/project/src/a.ts", tspath.CaseSensitive},
+		{"/Repo/Project", "/repo/project/src/a.ts", tspath.CaseInsensitive},
+		{"/repo/Kit", "/repo/kit/a.ts", tspath.CaseInsensitive},
+		{"/repo/Kit", "/repo/Kit/a.ts", tspath.CaseInsensitive},
+		{"/repo/İ", "/repo/i/a.ts", tspath.CaseInsensitive},
+		{"C:/Repo/Project", "c:/repo/project/src/a.ts", tspath.CaseInsensitive},
+		{"C:/Repo/Project", "C:/Repo/Project/src/a.ts", tspath.CaseSensitive},
+		{"C:/Repo/Project", "c:/repo/project/src/a.ts", tspath.CaseSensitive},
+		{"//server/share/project", "//server/share/project/a.ts", tspath.CaseInsensitive},
+		{"//server/share/project", "//server/other/project/a.ts", tspath.CaseInsensitive},
+		{"", "/repo/a.ts", tspath.CaseSensitive},
+		{"/repo", "", tspath.CaseSensitive},
+	}
+	for _, tc := range cases {
+		parent := tc.cs.Canonicalize(tspath.NormalizePath(tc.parent))
+		child := tc.cs.Canonicalize(tspath.NormalizePath(tc.child))
+		want := tspath.ContainsPath(parent, child, tc.cs)
+		got := containsCanonicalNormalizedPath(parent, child, tc.cs)
+		assert.Equal(t, got, want, "parent=%q child=%q cs=%v", parent, child, tc.cs)
+	}
+}
+
+func TestTypeMatchesSpecifierCachingAndConcurrency(t *testing.T) {
+	rootDir, resolve, baseFS := fixtureRoot()
+	filePath := resolve("file.ts")
+	fs := hostfs.NewOverlayVFS(baseFS, map[string]string{
+		filePath: `import type { External } from "demo-pkg";
+interface Merged { a: number; }
+interface Merged { b: string; }
+type UnionLocal = Merged | string;
+type InterLocal = Merged & { extra: true };
+type Ext = External;
+const val: External = new (class {} as any)();
+`,
+		resolve("tsconfig.json"):                      `{"compilerOptions":{"strict":true,"typeRoots":["./types"]}}`,
+		resolve("node_modules/demo-pkg/package.json"): `{"name":"demo-pkg","version":"1.0.0","types":"index.d.ts"}`,
+		resolve("node_modules/demo-pkg/index.d.ts"):   `export declare class External {}`,
+		resolve("types/custom.d.ts"):                  `interface Custom { value: string }`,
+	})
+	program, err := hostfs.CreateProgram(true, fs, rootDir, "tsconfig.json", hostfs.CreateCompilerHost(rootDir, fs))
+	assert.NilError(t, err)
+	c, done := program.GetTypeChecker(t.Context())
+	defer done()
+	lp := lintprogram.NewFromCompiler(program)
+	sf := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath))
+
+	types := map[string]*checker.Type{}
+	for _, node := range sf.Statements.Nodes {
+		if ast.IsTypeAliasDeclaration(node) {
+			types[node.Name().Text()] = c.GetTypeAtLocation(node.Name())
+		}
+		if ast.IsInterfaceDeclaration(node) {
+			types[node.Name().Text()] = c.GetTypeAtLocation(node.Name())
+		}
+	}
+
+	assert.Equal(t, TypeMatchesSomeSpecifier(nil, []TypeOrValueSpecifier{{From: TypeOrValueSpecifierFromString, Name: NameList{"Merged"}}}, []string{"Merged"}, lp), false)
+	assert.Equal(t, TypeMatchesDeclarationSpecifier(nil, TypeOrValueSpecifier{From: TypeOrValueSpecifierFromFile}, lp), false)
+
+	// String shorthand specifier matches without needing declarations.
+	assert.Equal(t, TypeMatchesSomeSpecifier(types["Merged"], []TypeOrValueSpecifier{{From: TypeOrValueSpecifierFromString, Name: NameList{"Merged"}}}, nil, lp), true)
+	// Empty inlineSpecifiers short-circuits cleanly on unions and intersections.
+	assert.Equal(t, TypeMatchesSomeSpecifier(types["UnionLocal"], nil, nil, lp), false)
+	assert.Equal(t, TypeMatchesSomeSpecifier(types["InterLocal"], nil, []string{}, lp), false)
+	// Non-empty inlineSpecifiers still matches intersections.
+	assert.Equal(t, TypeMatchesSomeSpecifier(types["InterLocal"], nil, []string{"Merged"}, lp), true)
+
+	fileSpec, ok := ParseTypeOrValueSpecifier(map[string]any{"from": "file", "name": "Merged", "path": "./file.ts"})
+	assert.Assert(t, ok)
+	globSpec, ok := ParseTypeOrValueSpecifier(map[string]any{"from": "file", "path": "**/file.ts"})
+	assert.Assert(t, ok)
+	pkgSpec, ok := ParseTypeOrValueSpecifier(map[string]any{"from": "package", "name": "External", "package": "demo-pkg"})
+	assert.Assert(t, ok)
+
+	// Verify ExternalReadTracker records ObservedExternalFS on both cold build
+	// and cached hits across distinct tracked Program views.
+	var firstTracker lintprogram.ExternalReadTracker
+	firstView := lp.WithExternalReadTracker(&firstTracker)
+	assert.Equal(t, TypeMatchesSomeSpecifier(types["Merged"], []TypeOrValueSpecifier{fileSpec}, nil, firstView), true)
+	assert.Assert(t, firstTracker.ObservedExternalFS(), "expected cold file specifier match to record ExternalFS read")
+
+	var secondTracker lintprogram.ExternalReadTracker
+	secondView := lp.WithExternalReadTracker(&secondTracker)
+	assert.Equal(t, TypeMatchesSomeSpecifier(types["Merged"], []TypeOrValueSpecifier{fileSpec}, nil, secondView), true)
+	assert.Assert(t, secondTracker.ObservedExternalFS(), "expected cached file specifier hit to propagate ExternalFS read")
+
+	var thirdTracker lintprogram.ExternalReadTracker
+	thirdView := lp.WithExternalReadTracker(&thirdTracker)
+	assert.Equal(t, TypeMatchesDeclarationSpecifier(types["Merged"], globSpec, thirdView), true)
+	assert.Assert(t, thirdTracker.ObservedExternalFS(), "expected cached declaration specifier hit to propagate ExternalFS read")
+
+	// Concurrent queries on the same Program must remain race-free and deterministic.
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 50 {
+				assert.Check(t, cmp.Equal(TypeMatchesSomeSpecifier(types["Merged"], []TypeOrValueSpecifier{fileSpec}, nil, lp), true))
+				assert.Check(t, cmp.Equal(TypeMatchesSomeSpecifier(types["Ext"], []TypeOrValueSpecifier{pkgSpec}, nil, lp), true))
+				assert.Check(t, cmp.Equal(TypeMatchesDeclarationSpecifier(types["Merged"], globSpec, lp), true))
+				assert.Check(t, cmp.Equal(TypeMatchesDeclarationSpecifier(types["Ext"], globSpec, lp), false))
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func TestFileGlobCacheHitsAndBoundedCapacity(t *testing.T) {
+	var cache fileGlobCache
+
+	first := cache.get("**/src/*.ts")
+	second := cache.get("**/src/*.ts")
+	assert.Assert(t, first == second, "expected cached hit to reuse compiled matcher")
+	assert.Equal(t, first.Match("/repo/src/file.ts"), true)
+
+	// Small brace globs remain cached.
+	smallBraceFirst := cache.get("**/*.{ts,tsx}")
+	smallBraceSecond := cache.get("**/*.{ts,tsx}")
+	assert.Assert(t, smallBraceFirst == smallBraceSecond, "expected small brace glob to be cached")
+	assert.Equal(t, smallBraceFirst.Match("/repo/src/app.tsx"), true)
+
+	// Combinatorial brace expansions still compile and match accurately, but are not retained.
+	combinatorial := "**/generated/{0..9}{0..9}{0..9}{0..9}/*.[jt]s"
+	combinatorialMatcher := cache.get(combinatorial)
+	assert.Equal(t, combinatorialMatcher.Match("generated/2026/task.ts"), true)
+	assert.Equal(t, combinatorialMatcher.Match("generated/other/task.ts"), false)
+	cache.mu.RLock()
+	_, combinatorialCached := cache.entries[combinatorial]
+	cache.mu.RUnlock()
+	assert.Assert(t, !combinatorialCached, "expected combinatorial brace expansion not to be retained in cache")
+
+	// Patterns exceeding the compiled-part cap (even with few expansion rows) are not retained.
+	manyParts := strings.Repeat("a/", maxCachedFileGlobParts/2+1) + "{x,y}"
+	manyPartsMatcher := cache.get(manyParts)
+	assert.Equal(t, manyPartsMatcher.Match(strings.Repeat("a/", maxCachedFileGlobParts/2+1)+"x"), true)
+	cache.mu.RLock()
+	_, manyPartsCached := cache.entries[manyParts]
+	cache.mu.RUnlock()
+	assert.Assert(t, !manyPartsCached, "expected pattern exceeding compiled part cap not to be retained in cache")
+
+	// Patterns larger than maxCachedFileGlobBytes still compile and match, but are not retained.
+	oversized := strings.Repeat("a/", maxCachedFileGlobBytes/2+1) + "*.ts"
+	oversizedMatcher := cache.get(oversized)
+	assert.Equal(t, oversizedMatcher.Match(strings.Repeat("a/", maxCachedFileGlobBytes/2+1)+"x.ts"), true)
+	cache.mu.RLock()
+	_, oversizedCached := cache.entries[oversized]
+	cache.mu.RUnlock()
+	assert.Assert(t, !oversizedCached, "expected oversized pattern not to be retained in cache")
+
+	// Filling past capacity must keep len(entries) bounded at fileGlobCacheCapacity.
+	for i := range fileGlobCacheCapacity + 50 {
+		pattern := fmt.Sprintf("**/pkg-%d/*.ts", i)
+		m := cache.get(pattern)
+		assert.Equal(t, m.Match(fmt.Sprintf("/repo/pkg-%d/a.ts", i)), true)
+	}
+	cache.mu.RLock()
+	size := len(cache.entries)
+	_, oldestStillPresent := cache.entries["**/src/*.ts"]
+	cache.mu.RUnlock()
+	assert.Equal(t, size, fileGlobCacheCapacity)
+	assert.Assert(t, !oldestStillPresent, "expected oldest pattern to be evicted once cache wraps")
 }

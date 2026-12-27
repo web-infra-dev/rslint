@@ -149,6 +149,9 @@ func specifierNameMatchesWithCalleeNames(
 	names []string,
 	calleeNames []string,
 ) bool {
+	if len(names) == 0 {
+		return false
+	}
 	alias := checker.Type_alias(t)
 	var symbol *ast.Symbol
 	if alias == nil {
@@ -181,10 +184,18 @@ func typeMatchesInlineSpecifierWithCalleeNames(
 	names []string,
 	calleeNames []string,
 ) bool {
-	if parts := utils.UnionTypeParts(t); len(parts) > 1 {
-		return utils.Every(parts, func(part *checker.Type) bool {
-			return typeMatchesInlineSpecifierWithCalleeNames(part, names, calleeNames)
-		})
+	if len(names) == 0 {
+		return false
+	}
+	if utils.IsUnionType(t) {
+		if parts := t.AsUnionType().Types(); len(parts) > 1 {
+			for _, part := range parts {
+				if !typeMatchesInlineSpecifierWithCalleeNames(part, names, calleeNames) {
+					return false
+				}
+			}
+			return true
+		}
 	}
 	if utils.IsIntrinsicErrorType(t) {
 		return false
@@ -192,84 +203,233 @@ func typeMatchesInlineSpecifierWithCalleeNames(
 	if specifierNameMatchesWithCalleeNames(t, names, calleeNames) {
 		return true
 	}
-	if parts := utils.IntersectionTypeParts(t); len(parts) > 1 {
-		return utils.Some(parts, func(part *checker.Type) bool {
-			return typeMatchesInlineSpecifierWithCalleeNames(part, names, calleeNames)
-		})
+	if utils.IsIntersectionType(t) {
+		if parts := t.Types(); len(parts) > 1 {
+			for _, part := range parts {
+				if typeMatchesInlineSpecifierWithCalleeNames(part, names, calleeNames) {
+					return true
+				}
+			}
+		}
 	}
 	return false
+}
+
+type fileMatchProgramInfo struct {
+	caseSensitivity tspath.CaseSensitivity
+	rootedCwd       tspath.RootedDirectoryPath
+	canonicalCwd    string // caseSensitivity.Canonicalize(cwd)
+	normalizedCwd   string // caseSensitivity.Canonicalize(tspath.NormalizePath(cwd))
+	resolvedPaths   sync.Map // relativePath string -> canonical absPath string
+
+	typeRootsOnce      sync.Once
+	canonicalTypeRoots []string
+}
+
+type fileMatchProgramInfoKey struct{}
+
+func getFileMatchProgramInfo(p *program.Program) *fileMatchProgramInfo {
+	return program.Cached(p, fileMatchProgramInfoKey{}, func() *fileMatchProgramInfo {
+		cwd := p.CurrentDirectory()
+		caseSensitivity := p.FS().CaseSensitivity()
+		var rootedCwd tspath.RootedDirectoryPath
+		if dir, ok := tspath.TryRootedPathFromAbsolute(cwd); ok {
+			rootedCwd = tspath.RootedDirectoryPathFromPath(dir)
+		}
+		return &fileMatchProgramInfo{
+			caseSensitivity: caseSensitivity,
+			rootedCwd:       rootedCwd,
+			canonicalCwd:    caseSensitivity.Canonicalize(cwd),
+			normalizedCwd:   caseSensitivity.Canonicalize(tspath.NormalizePath(cwd)),
+		}
+	})
+}
+
+func (info *fileMatchProgramInfo) resolvedAbsolutePath(relativePath string) string {
+	if cached, ok := info.resolvedPaths.Load(relativePath); ok {
+		if absPath, ok := cached.(string); ok {
+			return absPath
+		}
+	}
+	absPath := info.caseSensitivity.Canonicalize(tspath.GetNormalizedAbsolutePath(relativePath, info.rootedCwd))
+	if actual, loaded := info.resolvedPaths.LoadOrStore(relativePath, absPath); loaded {
+		if stored, ok := actual.(string); ok {
+			return stored
+		}
+	}
+	return absPath
+}
+
+func (info *fileMatchProgramInfo) getCanonicalTypeRoots(p *program.Program) []string {
+	info.typeRootsOnce.Do(func() {
+		typeRoots, _ := p.Options().GetEffectiveTypeRoots(info.rootedCwd)
+		roots := make([]string, len(typeRoots))
+		for i, root := range typeRoots {
+			roots[i] = info.caseSensitivity.Canonicalize(tspath.NormalizePath(root.AsString()))
+		}
+		info.canonicalTypeRoots = roots
+	})
+	return info.canonicalTypeRoots
+}
+
+// Bound process-wide retention for long-lived API and LSP hosts, mirroring
+// ecmascript/regexp and gitignore pattern caches. Patterns whose brace
+// expansions exceed the compiled limits still match normally, but are not
+// retained in the global cache.
+const (
+	fileGlobCacheCapacity       = 256
+	maxCachedFileGlobBytes      = 4 << 10
+	maxCachedFileGlobExpansions = 64
+	maxCachedFileGlobParts      = 512
+)
+
+type fileGlobCache struct {
+	mu      sync.RWMutex
+	entries map[string]*minimatch3.Matcher
+	order   [fileGlobCacheCapacity]string
+	next    int
+}
+
+// fileGlobMatchers caches compiled minimatch3 matchers keyed by pattern for
+// PreserveWhitespace: true (matching picomatch's literal whitespace behavior).
+var fileGlobMatchers fileGlobCache
+
+func (c *fileGlobCache) get(pattern string) *minimatch3.Matcher {
+	if len(pattern) > maxCachedFileGlobBytes {
+		return minimatch3.New(pattern, minimatch3.Options{PreserveWhitespace: true})
+	}
+	c.mu.RLock()
+	matcher, ok := c.entries[pattern]
+	c.mu.RUnlock()
+	if ok {
+		return matcher
+	}
+
+	cloned := strings.Clone(pattern)
+	matcher = minimatch3.New(cloned, minimatch3.Options{PreserveWhitespace: true})
+	if matcher.ExpansionCount() > maxCachedFileGlobExpansions || matcher.CompiledPartCount() > maxCachedFileGlobParts {
+		return matcher
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if existing, ok := c.entries[cloned]; ok {
+		return existing
+	}
+	if c.entries == nil {
+		c.entries = make(map[string]*minimatch3.Matcher, fileGlobCacheCapacity)
+	}
+	if len(c.entries) == fileGlobCacheCapacity {
+		delete(c.entries, c.order[c.next])
+	}
+	c.entries[cloned] = matcher
+	c.order[c.next] = cloned
+	c.next = (c.next + 1) % fileGlobCacheCapacity
+	return matcher
+}
+
+func fileGlobMatcher(pattern string) *minimatch3.Matcher {
+	return fileGlobMatchers.get(pattern)
 }
 
 func typeDeclaredInFile(
 	relativePath string,
 	pathProvided bool,
-	declarationFiles []*ast.SourceFile,
+	declarations []*ast.Node,
 	program *program.Program,
 ) bool {
-	cwd := program.CurrentDirectory()
-	caseSensitivity := program.FS().CaseSensitivity()
-	canonical := func(fileName string) string {
-		return caseSensitivity.Canonicalize(fileName)
+	if len(declarations) == 0 {
+		return false
 	}
+	info := getFileMatchProgramInfo(program)
 	if !pathProvided {
-		return utils.Some(declarationFiles, func(f *ast.SourceFile) bool {
-			return strings.HasPrefix(canonical(f.FileName().AsString()), canonical(cwd))
-		})
+		var lastFile *ast.SourceFile
+		for _, d := range declarations {
+			sf := ast.GetSourceFileOfNode(d)
+			if sf == nil || sf == lastFile {
+				continue
+			}
+			lastFile = sf
+			if strings.HasPrefix(info.caseSensitivity.Canonicalize(sf.FileName().AsString()), info.canonicalCwd) {
+				return true
+			}
+		}
+		return false
 	}
-	var rootedCwd tspath.RootedDirectoryPath
-	if dir, ok := tspath.TryRootedPathFromAbsolute(cwd); ok {
-		rootedCwd = tspath.RootedDirectoryPathFromPath(dir)
+	absPath := info.resolvedAbsolutePath(relativePath)
+	var lastFile *ast.SourceFile
+	for _, d := range declarations {
+		sf := ast.GetSourceFileOfNode(d)
+		if sf == nil || sf == lastFile {
+			continue
+		}
+		lastFile = sf
+		if info.caseSensitivity.Canonicalize(sf.FileName().AsString()) == absPath {
+			return true
+		}
 	}
-	absPath := canonical(tspath.GetNormalizedAbsolutePath(relativePath, rootedCwd))
-	return utils.Some(declarationFiles, func(f *ast.SourceFile) bool {
-		return canonical(f.FileName().AsString()) == absPath
-	})
+	return false
 }
 
 func typeDeclaredInLib(
-	declarationFiles []*ast.SourceFile,
+	declarations []*ast.Node,
 	program *program.Program,
 ) bool {
 	// Assertion: The type is not an error type.
 
 	// Intrinsic type (i.e. string, number, boolean, etc) - Treat it as if it's from lib.
-	if len(declarationFiles) == 0 {
+	if len(declarations) == 0 {
 		return true
 	}
-	return utils.Some(declarationFiles, func(d *ast.SourceFile) bool {
-		return program.IsSourceFileDefaultLibrary(d)
-	})
+	var lastFile *ast.SourceFile
+	for _, d := range declarations {
+		sf := ast.GetSourceFileOfNode(d)
+		if sf == nil || sf == lastFile {
+			continue
+		}
+		lastFile = sf
+		if sf.IsDeclarationFile && program.IsSourceFileDefaultLibrary(sf) {
+			return true
+		}
+	}
+	return false
 }
 
 func findParentModuleDeclaration(
 	node *ast.Node,
 	skipNamespaces bool,
 ) *ast.ModuleDeclaration {
-	switch node.Kind {
-	case ast.KindModuleDeclaration:
-		decl := node.AsModuleDeclaration()
-		// TypeScript-ESLint treats namespaces as transparent; declaration-location
-		// matching instead stops at the nearest module or namespace.
-		if !skipNamespaces || decl.Keyword != ast.KindNamespaceKeyword {
-			if ast.IsStringLiteral(decl.Name()) {
-				return decl
+	for node != nil {
+		switch node.Kind {
+		case ast.KindModuleDeclaration:
+			decl := node.AsModuleDeclaration()
+			// TypeScript-ESLint treats namespaces as transparent; declaration-location
+			// matching instead stops at the nearest module or namespace.
+			if !skipNamespaces || decl.Keyword != ast.KindNamespaceKeyword {
+				if ast.IsStringLiteral(decl.Name()) {
+					return decl
+				}
+				return nil
 			}
+		case ast.KindSourceFile:
 			return nil
 		}
-	case ast.KindSourceFile:
-		return nil
+		node = node.Parent
 	}
-	return findParentModuleDeclaration(node.Parent, skipNamespaces)
+	return nil
 }
 
 func typeDeclaredInDeclareModule(
 	packageName string,
 	declarations []*ast.Node,
 ) bool {
-	return utils.Some(declarations, func(d *ast.Node) bool {
+	for _, d := range declarations {
 		parentModule := findParentModuleDeclaration(d, true)
-		return parentModule != nil && parentModule.Name().Text() == packageName
-	})
+		if parentModule != nil && parentModule.Name().Text() == packageName {
+			return true
+		}
+	}
+	return false
 }
 
 // packageMatchers caches the compiled matcher per package pattern and flags.
@@ -293,18 +453,39 @@ func packageMatcher(packageName, flags string) *esregexp.RegExp {
 
 func typeDeclaredInDeclarationFile(
 	packageName, flags string,
-	declarationFiles []*ast.SourceFile,
+	declarations []*ast.Node,
 	program *program.Program,
 ) bool {
-	matcher := packageMatcher(packageName, flags)
-	if matcher == nil {
+	if len(declarations) == 0 {
 		return false
 	}
-	for _, file := range declarationFiles {
-		if file == nil || !program.IsSourceFileFromExternalLibrary(file) {
+	var matcher *esregexp.RegExp
+	matcherLoaded := false
+	var lastFile *ast.SourceFile
+	for _, d := range declarations {
+		file := ast.GetSourceFileOfNode(d)
+		if file == nil || file == lastFile {
 			continue
 		}
-		for _, name := range program.PackageNamesForSourceFile(file) {
+		lastFile = file
+		if !program.IsSourceFileFromExternalLibrary(file) {
+			continue
+		}
+		pkgNames := program.PackageNamesForSourceFile(file)
+		if len(pkgNames) == 0 {
+			continue
+		}
+		if packageName == "" {
+			return true
+		}
+		if !matcherLoaded {
+			matcherLoaded = true
+			matcher = packageMatcher(packageName, flags)
+			if matcher == nil {
+				return false
+			}
+		}
+		for _, name := range pkgNames {
 			if matcher.TestOrTimeout(name) {
 				return true
 			}
@@ -316,11 +497,10 @@ func typeDeclaredInDeclarationFile(
 func typeDeclaredInPackageDeclarationFile(
 	packageName string,
 	declarations []*ast.Node,
-	declarationFiles []*ast.SourceFile,
 	program *program.Program,
 ) bool {
 	return typeDeclaredInDeclareModule(packageName, declarations) ||
-		typeDeclaredInDeclarationFile(packageName, "", declarationFiles, program)
+		typeDeclaredInDeclarationFile(packageName, "", declarations, program)
 }
 
 func typeMatchesSpecifier(
@@ -329,11 +509,19 @@ func typeMatchesSpecifier(
 	program *program.Program,
 	calleeNames []string,
 ) bool {
+	if len(specifier.Name) == 0 {
+		return false
+	}
 	// Handle union types: all constituents must match the specifier
-	if parts := utils.UnionTypeParts(t); len(parts) > 1 {
-		return utils.Every(parts, func(part *checker.Type) bool {
-			return typeMatchesSpecifier(part, specifier, program, calleeNames)
-		})
+	if utils.IsUnionType(t) {
+		if parts := t.AsUnionType().Types(); len(parts) > 1 {
+			for _, part := range parts {
+				if !typeMatchesSpecifier(part, specifier, program, calleeNames) {
+					return false
+				}
+			}
+			return true
+		}
 	}
 	if utils.IsIntrinsicErrorType(t) {
 		return false
@@ -341,10 +529,12 @@ func typeMatchesSpecifier(
 
 	wholeTypeMatches := false
 	if specifierNameMatchesWithCalleeNames(t, specifier.Name, calleeNames) {
+		if specifier.From == TypeOrValueSpecifierFromString {
+			return true
+		}
 		symbol := checker.Type_symbol(t)
 		if symbol == nil {
-			alias := checker.Type_alias(t)
-			if alias != nil {
+			if alias := checker.Type_alias(t); alias != nil {
 				symbol = alias.Symbol()
 			}
 		}
@@ -352,24 +542,19 @@ func typeMatchesSpecifier(
 		if symbol != nil {
 			declarations = symbol.Declarations()
 		}
-		declarationFiles := utils.Map(declarations, func(d *ast.Node) *ast.SourceFile {
-			return ast.GetSourceFileOfNode(d)
-		})
 
 		switch specifier.From {
-		case TypeOrValueSpecifierFromString:
-			wholeTypeMatches = true
 		case TypeOrValueSpecifierFromFile:
 			wholeTypeMatches = typeDeclaredInFile(
 				specifier.Path,
 				specifier.pathProvided || specifier.Path != "",
-				declarationFiles,
+				declarations,
 				program,
 			)
 		case TypeOrValueSpecifierFromLib:
-			wholeTypeMatches = typeDeclaredInLib(declarationFiles, program)
+			wholeTypeMatches = typeDeclaredInLib(declarations, program)
 		case TypeOrValueSpecifierFromPackage:
-			wholeTypeMatches = typeDeclaredInPackageDeclarationFile(specifier.Package, declarations, declarationFiles, program)
+			wholeTypeMatches = typeDeclaredInPackageDeclarationFile(specifier.Package, declarations, program)
 		default:
 			panic(fmt.Sprintf("unknown type specifier from: %v", specifier.From))
 		}
@@ -377,10 +562,14 @@ func typeMatchesSpecifier(
 	if wholeTypeMatches {
 		return true
 	}
-	if parts := utils.IntersectionTypeParts(t); len(parts) > 1 {
-		return utils.Some(parts, func(part *checker.Type) bool {
-			return typeMatchesSpecifier(part, specifier, program, calleeNames)
-		})
+	if utils.IsIntersectionType(t) {
+		if parts := t.Types(); len(parts) > 1 {
+			for _, part := range parts {
+				if typeMatchesSpecifier(part, specifier, program, calleeNames) {
+					return true
+				}
+			}
+		}
 	}
 	return false
 }
@@ -389,12 +578,14 @@ func typeMatchesSpecifier(
 // Unlike TypeMatchesSomeSpecifier, it does not inspect names, aliases, or union
 // constituents. File specifiers accept globs and exclude libraries/packages.
 func TypeMatchesDeclarationSpecifier(t *checker.Type, specifier TypeOrValueSpecifier, program *program.Program) bool {
+	if t == nil {
+		return false
+	}
 	var declarations []*ast.Node
 	if symbol := checker.Type_symbol(t); symbol != nil {
 		declarations = symbol.Declarations()
 	}
-	files := utils.Map(declarations, ast.GetSourceFileOfNode)
-	isLib := typeDeclaredInLib(files, program)
+	isLib := typeDeclaredInLib(declarations, program)
 	if specifier.From == TypeOrValueSpecifierFromLib {
 		return isLib
 	}
@@ -407,27 +598,102 @@ func TypeMatchesDeclarationSpecifier(t *checker.Type, specifier TypeOrValueSpeci
 	if specifier.From == TypeOrValueSpecifierFromPackage {
 		packageName = specifier.Package
 	}
-	isPackage := typeDeclaredInDeclarationFile(packageName, "u", files, program) || utils.Some(declarations, func(declaration *ast.Node) bool {
-		module := findParentModuleDeclaration(declaration, false)
-		return module != nil && (specifier.From != TypeOrValueSpecifierFromPackage || !specifier.packageProvided && specifier.Package == "" || module.Name().Text() == packageName)
-	})
+	isPackage := typeDeclaredInDeclarationFile(packageName, "u", declarations, program)
+	if !isPackage {
+		for _, declaration := range declarations {
+			mod := findParentModuleDeclaration(declaration, false)
+			if mod != nil && (specifier.From != TypeOrValueSpecifierFromPackage || !specifier.packageProvided && specifier.Package == "" || mod.Name().Text() == packageName) {
+				isPackage = true
+				break
+			}
+		}
+	}
 	if specifier.From == TypeOrValueSpecifierFromPackage {
 		return isPackage
 	}
 	if specifier.From != TypeOrValueSpecifierFromFile || isPackage {
 		return false
 	}
-	caseSensitivity := program.FS().CaseSensitivity()
-	var rootedCwd tspath.RootedDirectoryPath
-	if dir, ok := tspath.TryRootedPathFromAbsolute(program.CurrentDirectory()); ok {
-		rootedCwd = tspath.RootedDirectoryPathFromPath(dir)
+	info := getFileMatchProgramInfo(program)
+	canonicalTypeRoots := info.getCanonicalTypeRoots(program)
+	var globMatcher *minimatch3.Matcher
+	var lastFile *ast.SourceFile
+	for _, d := range declarations {
+		sf := ast.GetSourceFileOfNode(d)
+		if sf == nil || sf == lastFile {
+			continue
+		}
+		lastFile = sf
+		if declarationFileMatchesFileSpecifier(sf.FileName().AsString(), info.normalizedCwd, canonicalTypeRoots, info.caseSensitivity, specifier, &globMatcher) {
+			return true
+		}
 	}
-	typeRoots, _ := program.Options().GetEffectiveTypeRoots(rootedCwd)
-	fileNames := make([]string, len(files))
-	for i, file := range files {
-		fileNames[i] = file.FileName().AsString()
+	return false
+}
+
+func isSimplePOSIXAbsolutePath(p string) bool {
+	return len(p) > 0 && p[0] == '/' && (len(p) == 1 || p[1] != '/')
+}
+
+func isPureASCII(s string) bool {
+	for i := range len(s) {
+		if s[i] >= 0x80 {
+			return false
+		}
 	}
-	return declarationFilesMatchFileSpecifier(fileNames, program.CurrentDirectory(), typeRoots, caseSensitivity, specifier)
+	return true
+}
+
+// containsCanonicalNormalizedPath matches tspath.ContainsPath for inputs that
+// have already passed through caseSensitivity.Canonicalize(tspath.NormalizePath(...)).
+func containsCanonicalNormalizedPath(parent, child string, caseSensitivity tspath.CaseSensitivity) bool {
+	if isSimplePOSIXAbsolutePath(parent) && isSimplePOSIXAbsolutePath(child) &&
+		(caseSensitivity.IsCaseSensitive() || (isPureASCII(parent) && isPureASCII(child))) {
+		if len(parent) > 1 && parent[len(parent)-1] == '/' {
+			parent = parent[:len(parent)-1]
+		}
+		if len(child) > 1 && child[len(child)-1] == '/' {
+			child = child[:len(child)-1]
+		}
+		if parent == "/" {
+			return true
+		}
+		if len(child) < len(parent) || !strings.HasPrefix(child, parent) {
+			return false
+		}
+		return len(child) == len(parent) || child[len(parent)] == '/'
+	}
+	return tspath.ContainsPath(parent, child, caseSensitivity)
+}
+
+func declarationFileMatchesFileSpecifier(
+	fileName string,
+	canonicalCwd string,
+	canonicalTypeRoots []string,
+	caseSensitivity tspath.CaseSensitivity,
+	specifier TypeOrValueSpecifier,
+	globMatcher **minimatch3.Matcher,
+) bool {
+	name := caseSensitivity.Canonicalize(tspath.NormalizePath(fileName))
+	for _, root := range canonicalTypeRoots {
+		if containsCanonicalNormalizedPath(root, name, caseSensitivity) {
+			return false
+		}
+	}
+	if !specifier.pathProvided && specifier.Path == "" {
+		return !strings.Contains(name, "/node_modules/")
+	}
+	if !containsCanonicalNormalizedPath(canonicalCwd, name, caseSensitivity) {
+		return false
+	}
+	if *globMatcher == nil {
+		*globMatcher = fileGlobMatcher(specifier.Path)
+	}
+	if (*globMatcher).Match(name) {
+		return true
+	}
+	relative := tspath.GetRelativePathFromDirectory(canonicalCwd, name, caseSensitivity)
+	return (*globMatcher).Match("./" + relative)
 }
 
 func declarationFilesMatchFileSpecifier(
@@ -437,30 +703,14 @@ func declarationFilesMatchFileSpecifier(
 	caseSensitivity tspath.CaseSensitivity,
 	specifier TypeOrValueSpecifier,
 ) bool {
-	canonical := func(name string) string {
-		return caseSensitivity.Canonicalize(tspath.NormalizePath(name))
+	cwd := caseSensitivity.Canonicalize(tspath.NormalizePath(currentDirectory))
+	canonicalRoots := make([]string, len(typeRoots))
+	for i, root := range typeRoots {
+		canonicalRoots[i] = caseSensitivity.Canonicalize(tspath.NormalizePath(root.AsString()))
 	}
-	cwd := canonical(currentDirectory)
-	// Picomatch treats whitespace in a configured pattern literally.
-	globOptions := minimatch3.Options{PreserveWhitespace: true}
+	var globMatcher *minimatch3.Matcher
 	for _, fileName := range fileNames {
-		name := canonical(fileName)
-		if utils.Some(typeRoots, func(root tspath.RootedDirectoryPath) bool {
-			return tspath.ContainsPath(canonical(root.AsString()), name, caseSensitivity)
-		}) {
-			continue
-		}
-		if !specifier.pathProvided && specifier.Path == "" {
-			if !strings.Contains(name, "/node_modules/") {
-				return true
-			}
-			continue
-		}
-		if !tspath.ContainsPath(cwd, name, caseSensitivity) {
-			continue
-		}
-		relative := tspath.GetRelativePathFromDirectory(cwd, name, caseSensitivity)
-		if minimatch3.Match(specifier.Path, name, globOptions) || minimatch3.Match(specifier.Path, "./"+relative, globOptions) {
+		if declarationFileMatchesFileSpecifier(fileName, cwd, canonicalRoots, caseSensitivity, specifier, &globMatcher) {
 			return true
 		}
 	}
@@ -486,9 +736,18 @@ func TypeMatchesSomeSpecifierWithCalleeNames(
 	program *program.Program,
 	calleeNames []string,
 ) bool {
-	return utils.Some(specifiers, func(s TypeOrValueSpecifier) bool {
-		return typeMatchesSpecifier(t, s, program, calleeNames)
-	}) || typeMatchesInlineSpecifierWithCalleeNames(t, inlineSpecifiers, calleeNames)
+	if t == nil {
+		return false
+	}
+	for _, s := range specifiers {
+		if typeMatchesSpecifier(t, s, program, calleeNames) {
+			return true
+		}
+	}
+	if len(inlineSpecifiers) == 0 {
+		return false
+	}
+	return typeMatchesInlineSpecifierWithCalleeNames(t, inlineSpecifiers, calleeNames)
 }
 
 // specifierStaticName is the name a specifier compares against when it matches
@@ -508,17 +767,19 @@ func specifierStaticName(node *ast.Node) string {
 }
 
 func valueMatchesSpecifier(
-	node *ast.Node,
+	staticName string,
 	specifier TypeOrValueSpecifier,
 	program *program.Program,
 	t *checker.Type,
 ) bool {
-	staticName := specifierStaticName(node)
-	if staticName == "" || !slices.Contains(specifier.Name, staticName) {
+	if !slices.Contains(specifier.Name, staticName) {
 		return false
 	}
 	if specifier.From != TypeOrValueSpecifierFromPackage {
 		return true
+	}
+	if t == nil {
+		return false
 	}
 
 	symbol := checker.Type_symbol(t)
@@ -531,10 +792,7 @@ func valueMatchesSpecifier(
 	if symbol != nil {
 		declarations = symbol.Declarations()
 	}
-	declarationFiles := utils.Map(declarations, func(d *ast.Node) *ast.SourceFile {
-		return ast.GetSourceFileOfNode(d)
-	})
-	return typeDeclaredInPackageDeclarationFile(specifier.Package, declarations, declarationFiles, program)
+	return typeDeclaredInPackageDeclarationFile(specifier.Package, declarations, program)
 }
 
 // ValueMatchesSomeSpecifier matches the value a node references instead of its
@@ -547,7 +805,17 @@ func ValueMatchesSomeSpecifier(
 	program *program.Program,
 	t *checker.Type,
 ) bool {
-	return utils.Some(specifiers, func(s TypeOrValueSpecifier) bool {
-		return valueMatchesSpecifier(node, s, program, t)
-	})
+	if len(specifiers) == 0 {
+		return false
+	}
+	staticName := specifierStaticName(node)
+	if staticName == "" {
+		return false
+	}
+	for _, s := range specifiers {
+		if valueMatchesSpecifier(staticName, s, program, t) {
+			return true
+		}
+	}
+	return false
 }

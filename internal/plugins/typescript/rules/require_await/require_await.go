@@ -387,75 +387,6 @@ type scopeInfo struct {
 	functionFlags ast.FunctionFlags
 }
 
-func hasCallSignature(typeChecker *checker.Checker, t *checker.Type) bool {
-	if utils.IsUnionType(t) {
-		for _, typePart := range t.Types() {
-			if len(utils.GetCallSignatures(typeChecker, typePart)) != 0 {
-				return true
-			}
-		}
-		return false
-	}
-	return len(utils.GetCallSignatures(typeChecker, t)) != 0
-}
-
-func isCallbackParameter(typeChecker *checker.Checker, param *ast.Symbol, node *ast.Node) bool {
-	t := checker.Checker_getApparentType(typeChecker, typeChecker.GetTypeOfSymbolAtLocation(param, node))
-	if param.ValueDeclaration() != nil &&
-		ast.IsParameterDeclaration(param.ValueDeclaration()) &&
-		param.ValueDeclaration().AsParameterDeclaration().DotDotDotToken != nil {
-		t = checker.Checker_getIndexTypeOfType(typeChecker, t, checker.Checker_numberType(typeChecker))
-		if t == nil {
-			return false
-		}
-	}
-	return hasCallSignature(typeChecker, t)
-}
-
-func hasThenCallbackSignature(typeChecker *checker.Checker, node *ast.Node, t *checker.Type) bool {
-	if utils.IsUnionType(t) {
-		for _, typePart := range t.Types() {
-			if hasThenCallbackSignature(typeChecker, node, typePart) {
-				return true
-			}
-		}
-		return false
-	}
-	for _, signature := range utils.GetCallSignatures(typeChecker, t) {
-		parameters := checker.Signature_parameters(signature)
-		if len(parameters) != 0 && isCallbackParameter(typeChecker, parameters[0], node) {
-			return true
-		}
-	}
-	return false
-}
-
-func isThenableTypePart(typeChecker *checker.Checker, node *ast.Node, t *checker.Type) bool {
-	then := checker.Checker_getPropertyOfType(typeChecker, t, "then")
-	if then == nil {
-		return false
-	}
-	return hasThenCallbackSignature(typeChecker, node, typeChecker.GetTypeOfSymbolAtLocation(then, node))
-}
-
-// isThenableType mirrors utils.IsThenableType without materializing singleton
-// slices for the overwhelmingly common non-union path.
-func isThenableType(typeChecker *checker.Checker, node *ast.Node, t *checker.Type) bool {
-	if t == nil {
-		t = typeChecker.GetTypeAtLocation(node)
-	}
-	t = checker.Checker_getApparentType(typeChecker, t)
-	if utils.IsUnionType(t) {
-		for _, typePart := range t.Types() {
-			if isThenableTypePart(typeChecker, node, typePart) {
-				return true
-			}
-		}
-		return false
-	}
-	return isThenableTypePart(typeChecker, node, t)
-}
-
 func hasAsyncIterator(typeChecker *checker.Checker, t *checker.Type) bool {
 	if utils.IsTypeFlagSet(t, checker.TypeFlagsUnionOrIntersection) {
 		for _, typePart := range t.Types() {
@@ -515,7 +446,7 @@ var RequireAwaitRule = rule.CreateRule(rule.Rule{
 				body := ast.SkipParentheses(node.Body())
 				if !ast.IsBlock(body) &&
 					!ast.IsAwaitExpression(body) &&
-					isThenableType(ctx.TypeChecker, body, ctx.TypeChecker.GetTypeAtLocation(body)) {
+					utils.IsThenableType(ctx.TypeChecker, body, ctx.TypeChecker.GetTypeAtLocation(body)) {
 					scope.hasAwait = true
 				}
 			}
@@ -576,7 +507,7 @@ var RequireAwaitRule = rule.CreateRule(rule.Rule{
 				}
 
 				if node.AsYieldExpression().AsteriskToken == nil {
-					if isThenableType(ctx.TypeChecker, argument, ctx.TypeChecker.GetTypeAtLocation(argument)) {
+					if utils.IsThenableType(ctx.TypeChecker, argument, ctx.TypeChecker.GetTypeAtLocation(argument)) {
 						scope.isAsyncYield = true
 					}
 					return
@@ -597,7 +528,7 @@ var RequireAwaitRule = rule.CreateRule(rule.Rule{
 				}
 
 				expr := node.Expression()
-				if expr != nil && isThenableType(ctx.TypeChecker, expr, ctx.TypeChecker.GetTypeAtLocation(expr)) {
+				if expr != nil && utils.IsThenableType(ctx.TypeChecker, expr, ctx.TypeChecker.GetTypeAtLocation(expr)) {
 					scope.hasAwait = true
 				}
 			},

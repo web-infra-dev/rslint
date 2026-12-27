@@ -1601,3 +1601,122 @@ declare const vPromiseAny: Promise<any>;
 		})
 	}
 }
+
+func TestCheckThenableTypeAndHasCallableConstituent(t *testing.T) {
+	t.Parallel()
+
+	code := `
+interface GoodThenable {
+  then(onfulfilled: (value: number) => unknown): unknown;
+}
+interface RestThenable {
+  then(...callbacks: Array<(value: number) => unknown>): unknown;
+}
+interface UnionCallbackThenable {
+  then(onfulfilled: ((value: number) => unknown) | { tag: string }): unknown;
+}
+interface UnionThenProperty {
+  then: (() => void) | ((cb: (v: number) => void) => void);
+}
+interface FakeThenable {
+  then(value: number): unknown;
+}
+interface NonCallableThen {
+  then: number;
+}
+interface PlainObj {
+  a: number;
+}
+
+declare const vNum: number;
+declare const vPlain: PlainObj;
+declare const vPromise: Promise<number>;
+declare const vGood: GoodThenable;
+declare const vRest: RestThenable;
+declare const vUnionCb: UnionCallbackThenable;
+declare const vUnionThenProp: UnionThenProperty;
+declare const vFake: FakeThenable;
+declare const vNonCallableThen: NonCallableThen;
+declare const vUnionGood: number | GoodThenable;
+declare const vUnionFakeGood: FakeThenable | GoodThenable;
+declare const vUnionPlain: number | string | PlainObj;
+declare const vUnionFakeFirst: FakeThenable | number;
+declare const vUnionFakeLast: number | FakeThenable;
+declare const vCallable: () => void;
+declare const vOptCallable: (() => void) | undefined;
+declare const vNonCallableUnion: number | string;
+`
+	sf, tc, done := compileTestProgramForTypes(t, code)
+	t.Cleanup(done)
+
+	nodes := map[string]*ast.Node{}
+	types := map[string]*checker.Type{}
+	for _, stmt := range sf.Statements.Nodes {
+		if stmt.Kind != ast.KindVariableStatement {
+			continue
+		}
+		for _, decl := range stmt.AsVariableStatement().DeclarationList.AsVariableDeclarationList().Declarations.Nodes {
+			vd := decl.AsVariableDeclaration()
+			name := vd.Name().Text()
+			nodes[name] = vd.Name()
+			types[name] = tc.GetTypeAtLocation(vd.Name())
+		}
+	}
+
+	thenableCases := []struct {
+		name             string
+		passNilType      bool
+		wantThenable     bool
+		wantUsedLocation bool
+	}{
+		{"vNum", false, false, false},
+		{"vNum", true, false, true},
+		{"vPlain", false, false, false},
+		{"vPromise", false, true, true},
+		{"vPromise", true, true, true},
+		{"vGood", false, true, true},
+		{"vRest", false, true, true},
+		{"vUnionCb", false, true, true},
+		{"vUnionThenProp", false, true, true},
+		{"vFake", false, false, true},
+		{"vNonCallableThen", false, false, true},
+		{"vUnionGood", false, true, true},
+		{"vUnionFakeGood", false, true, true},
+		{"vUnionPlain", false, false, false},
+		{"vUnionPlain", true, false, true},
+		{"vUnionFakeFirst", false, false, true},
+		{"vUnionFakeLast", false, false, true},
+	}
+
+	for _, tcCase := range thenableCases {
+		var passedType *checker.Type
+		if !tcCase.passNilType {
+			passedType = types[tcCase.name]
+		}
+		gotThenable, gotUsedLoc := CheckThenableType(tc, nodes[tcCase.name], passedType)
+		if gotThenable != tcCase.wantThenable || gotUsedLoc != tcCase.wantUsedLocation {
+			t.Errorf("CheckThenableType(%s, nilType=%v) = (%v, %v), want (%v, %v)",
+				tcCase.name, tcCase.passNilType, gotThenable, gotUsedLoc, tcCase.wantThenable, tcCase.wantUsedLocation)
+		}
+		if got := IsThenableType(tc, nodes[tcCase.name], passedType); got != tcCase.wantThenable {
+			t.Errorf("IsThenableType(%s, nilType=%v) = %v, want %v",
+				tcCase.name, tcCase.passNilType, got, tcCase.wantThenable)
+		}
+	}
+
+	callableCases := []struct {
+		name string
+		want bool
+	}{
+		{"vCallable", true},
+		{"vOptCallable", true},
+		{"vNum", false},
+		{"vPlain", false},
+		{"vNonCallableUnion", false},
+	}
+	for _, tcCase := range callableCases {
+		if got := HasCallableConstituent(tc, types[tcCase.name]); got != tcCase.want {
+			t.Errorf("HasCallableConstituent(%s) = %v, want %v", tcCase.name, got, tcCase.want)
+		}
+	}
+}
