@@ -48,13 +48,14 @@ var NoAriaHiddenOnFocusableRule = rule.Rule{
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
 		sourceText := ctx.SourceFile.Text()
+		elemSettings := jsxa11yutil.GetElementTypeSettings(ctx)
 
 		check := func(node *ast.Node) {
 			attrs := reactutil.GetJsxElementAttributes(node)
 			if !jsxa11yutil.IsAriaHiddenTrue(attrs) {
 				return
 			}
-			elementType := jsxa11yutil.GetElementType(node, ctx.Settings)
+			elementType := elemSettings.ElementType(node)
 			if !isFocusable(elementType, attrs, sourceText) {
 				return
 			}

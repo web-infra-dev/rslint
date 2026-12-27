@@ -102,13 +102,17 @@ var NoRedundantRolesRule = rule.Rule{
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
 		opts := parseOptions(rawOptions)
+		elemSettings := jsxa11yutil.GetElementTypeSettings(ctx)
 
 		check := func(node *ast.Node) {
-			elementType := jsxa11yutil.GetElementType(node, ctx.Settings)
+			attrs := reactutil.GetJsxElementAttributes(node)
+			if len(attrs) == 0 {
+				return
+			}
+			elementType := elemSettings.ElementType(node)
 			if elementType == "" {
 				return
 			}
-			attrs := reactutil.GetJsxElementAttributes(node)
 
 			implicitRole, ok := jsxa11yutil.GetImplicitRole(elementType, attrs)
 			if !ok {

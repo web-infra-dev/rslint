@@ -42,6 +42,7 @@ var AriaActivedescendantHasTabindexRule = rule.Rule{
 		// sourceText is required by GetTabIndexEx for raw-text template
 		// literal extraction (NoSubstitutionTemplate has no RawText field).
 		sourceText := ctx.SourceFile.Text()
+		elemSettings := jsxa11yutil.GetElementTypeSettings(ctx)
 		check := func(node *ast.Node) {
 			attrs := reactutil.GetJsxElementAttributes(node)
 
@@ -64,7 +65,7 @@ var AriaActivedescendantHasTabindexRule = rule.Rule{
 			// rule). Custom components, dotted-namespace tags (`Foo.Bar`),
 			// and SVG-namespaced tags (`svg:path`) all fall outside the
 			// aria-query DOM set and skip silently.
-			elementType := jsxa11yutil.GetElementType(node, ctx.Settings)
+			elementType := elemSettings.ElementType(node)
 			if !jsxa11yutil.IsDOMElement(elementType) {
 				return
 			}

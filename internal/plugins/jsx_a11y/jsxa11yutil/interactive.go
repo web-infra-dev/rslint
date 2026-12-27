@@ -321,6 +321,113 @@ func schemaMatchesAttrs(schema elementSchema, attrs []*ast.Node) bool {
 	return true
 }
 
+// elementSchemaRule holds the pre-indexed, per-tag schemas derived at package
+// init from the upstream role / AX-object tables.
+type elementSchemaRule struct {
+	alwaysTrue bool
+	first      []elementSchema // any match → true
+	exclude    []elementSchema // any match → false
+	second     []elementSchema // any match → true
+}
+
+func hasUnconditionalSchema(schemas []elementSchema) bool {
+	for _, s := range schemas {
+		if len(s.Attributes) == 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// buildElementSchemaRules pre-indexes the three upstream schema slices by DOM
+// element name so IsInteractiveElement and IsNonInteractiveElement resolve in
+// O(1) map lookup + at most a few tag-local attribute checks instead of
+// scanning ~130 entries on every JSX element.
+//
+// `skipTag` excludes a tag unconditionally (e.g. "header" in
+// IsNonInteractiveElement); `skipRoleTag` excludes a tag from the first two
+// role-schema tables while still checking `secondSchemas` (e.g. "td" in
+// IsNonInteractiveElement).
+func buildElementSchemaRules(
+	skipTag string,
+	skipRoleTag string,
+	firstSchemas []elementSchema,
+	excludeSchemas []elementSchema,
+	secondSchemas []elementSchema,
+) map[string]elementSchemaRule {
+	firstByTag := make(map[string][]elementSchema)
+	for _, s := range firstSchemas {
+		firstByTag[s.Name] = append(firstByTag[s.Name], s)
+	}
+	excludeByTag := make(map[string][]elementSchema)
+	for _, s := range excludeSchemas {
+		excludeByTag[s.Name] = append(excludeByTag[s.Name], s)
+	}
+	secondByTag := make(map[string][]elementSchema)
+	for _, s := range secondSchemas {
+		secondByTag[s.Name] = append(secondByTag[s.Name], s)
+	}
+
+	rules := make(map[string]elementSchemaRule)
+	for _, tag := range DomElements {
+		if tag == skipTag {
+			continue
+		}
+		var first, exclude []elementSchema
+		if tag != skipRoleTag {
+			first = firstByTag[tag]
+			exclude = excludeByTag[tag]
+		}
+		second := secondByTag[tag]
+		if len(first) == 0 && len(second) == 0 {
+			continue
+		}
+		if hasUnconditionalSchema(first) || (len(exclude) == 0 && hasUnconditionalSchema(second)) {
+			rules[tag] = elementSchemaRule{alwaysTrue: true}
+			continue
+		}
+		if len(first) == 0 && hasUnconditionalSchema(exclude) {
+			continue
+		}
+		rules[tag] = elementSchemaRule{
+			first:   first,
+			exclude: exclude,
+			second:  second,
+		}
+	}
+	return rules
+}
+
+func (r elementSchemaRule) matches(attrs []*ast.Node) bool {
+	if r.alwaysTrue {
+		return true
+	}
+	for _, s := range r.first {
+		if schemaMatchesAttrs(s, attrs) {
+			return true
+		}
+	}
+	for _, s := range r.exclude {
+		if schemaMatchesAttrs(s, attrs) {
+			return false
+		}
+	}
+	for _, s := range r.second {
+		if schemaMatchesAttrs(s, attrs) {
+			return true
+		}
+	}
+	return false
+}
+
+var interactiveElementRules = buildElementSchemaRules(
+	"",
+	"",
+	interactiveElementRoleSchemas,
+	nonInteractiveElementRoleSchemas,
+	interactiveElementAXSchemas,
+)
+
 // IsInteractiveElement reports whether `(tagName, attrs)` denotes an
 // interactive HTML element by ARIA semantics. Mirrors upstream's
 // `isInteractiveElement(tagName, attributes)`:
@@ -334,25 +441,57 @@ func schemaMatchesAttrs(schema elementSchema, attrs []*ast.Node) bool {
 //
 // Schema-level constraints are not modeled (see file-level note).
 func IsInteractiveElement(tagName string, attrs []*ast.Node) bool {
-	if !IsDOMElement(tagName) {
+	r, ok := interactiveElementRules[tagName]
+	if !ok {
 		return false
 	}
-	for _, s := range interactiveElementRoleSchemas {
-		if s.Name == tagName && schemaMatchesAttrs(s, attrs) {
-			return true
+	return r.matches(attrs)
+}
+
+// firstValidRole returns the first ASCII-space-delimited token in
+// ecmascript.StringToLowerCase(value) that appears in allRolesSet. Mirrors
+// upstream's `String(value).toLowerCase().split(' ').filter(r => roles.has(r))[0]`
+// without allocating a slice for the split tokens.
+func firstValidRole(value string) (string, bool) {
+	lower := ecmascript.StringToLowerCase(value)
+	for {
+		var part string
+		idx := strings.IndexByte(lower, ' ')
+		if idx < 0 {
+			part = lower
+		} else {
+			part = lower[:idx]
 		}
-	}
-	for _, s := range nonInteractiveElementRoleSchemas {
-		if s.Name == tagName && schemaMatchesAttrs(s, attrs) {
-			return false
+		if _, isRole := allRolesSet[part]; isRole {
+			return part, true
 		}
-	}
-	for _, s := range interactiveElementAXSchemas {
-		if s.Name == tagName && schemaMatchesAttrs(s, attrs) {
-			return true
+		if idx < 0 {
+			return "", false
 		}
+		lower = lower[idx+1:]
 	}
-	return false
+}
+
+// RoleIsInteractive reports whether the literal role string's first valid
+// space-separated role token is in [interactiveRolesSet].
+func RoleIsInteractive(value string) bool {
+	role, ok := firstValidRole(value)
+	if !ok {
+		return false
+	}
+	_, isInteractive := interactiveRolesSet[role]
+	return isInteractive
+}
+
+// RoleIsNonInteractive reports whether the literal role string's first valid
+// space-separated role token is in [nonInteractiveRolesSet].
+func RoleIsNonInteractive(value string) bool {
+	role, ok := firstValidRole(value)
+	if !ok {
+		return false
+	}
+	_, isNonInteractive := nonInteractiveRolesSet[role]
+	return isNonInteractive
 }
 
 // IsInteractiveRole mirrors upstream's `isInteractiveRole(_, attributes)` —
@@ -380,19 +519,7 @@ func IsInteractiveRole(_ string, attrs []*ast.Node) bool {
 	if !ok {
 		return false
 	}
-	// `String(value).toLowerCase().split(' ')` — single-space split, so
-	// double-space input produces an empty entry that filters out at the
-	// `allRolesSet` check below. Use raw Split rather than Fields so the
-	// boundary cases match upstream byte-for-byte.
-	for _, part := range strings.Split(ecmascript.StringToLowerCase(value), " ") {
-		if _, isRole := allRolesSet[part]; !isRole {
-			continue
-		}
-		// First valid role wins per upstream's `validRoles[0]`.
-		_, isInteractive := interactiveRolesSet[part]
-		return isInteractive
-	}
-	return false
+	return RoleIsInteractive(value)
 }
 
 // nonInteractiveRolesSet mirrors upstream's `isNonInteractiveRole`
@@ -449,14 +576,7 @@ func IsNonInteractiveRole(tagName string, attrs []*ast.Node) bool {
 	if !ok {
 		return false
 	}
-	for _, part := range strings.Split(ecmascript.StringToLowerCase(value), " ") {
-		if _, isRole := allRolesSet[part]; !isRole {
-			continue
-		}
-		_, isNonInteractive := nonInteractiveRolesSet[part]
-		return isNonInteractive
-	}
-	return false
+	return RoleIsNonInteractive(value)
 }
 
 // abstractRolesSet mirrors upstream's `isAbstractRole.js` -
@@ -658,6 +778,14 @@ var nonInteractiveElementAXSchemas = []elementSchema{
 	{Name: "time"},
 }
 
+var nonInteractiveElementRules = buildElementSchemaRules(
+	"header",
+	"td",
+	strictNonInteractiveElementRoleSchemas,
+	interactiveElementRoleSchemas,
+	nonInteractiveElementAXSchemas,
+)
+
 // IsNonInteractiveElement reports whether `(tagName, attrs)` denotes a
 // non-interactive HTML element by ARIA semantics. Mirrors upstream's
 // `isNonInteractiveElement(tagName, attributes)`:
@@ -680,28 +808,9 @@ var nonInteractiveElementAXSchemas = []elementSchema{
 // without the guard the matchers would both fire. Upstream documents this
 // as a TODO; we mirror byte-for-byte.
 func IsNonInteractiveElement(tagName string, attrs []*ast.Node) bool {
-	if !IsDOMElement(tagName) {
+	r, ok := nonInteractiveElementRules[tagName]
+	if !ok {
 		return false
 	}
-	if tagName == "header" {
-		return false
-	}
-	if tagName != "td" {
-		for _, s := range strictNonInteractiveElementRoleSchemas {
-			if s.Name == tagName && schemaMatchesAttrs(s, attrs) {
-				return true
-			}
-		}
-		for _, s := range interactiveElementRoleSchemas {
-			if s.Name == tagName && schemaMatchesAttrs(s, attrs) {
-				return false
-			}
-		}
-	}
-	for _, s := range nonInteractiveElementAXSchemas {
-		if s.Name == tagName && schemaMatchesAttrs(s, attrs) {
-			return true
-		}
-	}
-	return false
+	return r.matches(attrs)
 }

@@ -41,12 +41,22 @@ var ClickEventsHaveKeyEventsRule = rule.Rule{
 	Name:   "jsx-a11y/click-events-have-key-events",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		getElementType := func(node *ast.Node) string {
-			return jsxa11yutil.GetElementType(node, ctx.Settings)
-		}
+		elemSettings := jsxa11yutil.GetElementTypeSettings(ctx)
 
 		check := func(node *ast.Node) {
 			attrs := reactutil.GetJsxElementAttributes(node)
+			if len(attrs) == 0 {
+				return
+			}
+
+			elementType := elemSettings.ElementType(node)
+			if !jsxa11yutil.IsDOMElement(elementType) {
+				return
+			}
+
+			if jsxa11yutil.IsInteractiveElement(elementType, attrs) {
+				return
+			}
 
 			// Upstream `getProp(props, 'onclick')` — case-insensitive, walks
 			// literal-spread (default `spreadStrict: false`). Our
@@ -55,17 +65,8 @@ var ClickEventsHaveKeyEventsRule = rule.Rule{
 				return
 			}
 
-			elementType := getElementType(node)
-			if !jsxa11yutil.IsDOMElement(elementType) {
-				return
-			}
-
-			if jsxa11yutil.IsHiddenFromScreenReader(node, getElementType) ||
+			if jsxa11yutil.IsHiddenFromScreenReaderFromTagAttrs(elementType, attrs) ||
 				jsxa11yutil.IsPresentationRole(attrs) {
-				return
-			}
-
-			if jsxa11yutil.IsInteractiveElement(elementType, attrs) {
 				return
 			}
 

@@ -137,15 +137,7 @@ var AnchorIsValidRule = rule.Rule{
 		isTargetType := func(elementType string) bool {
 			return elementType == "a" || slices.Contains(opts.components, elementType)
 		}
-		// With no element-type settings, the raw tag name is already the
-		// effective name. This is the overwhelmingly common configuration and
-		// avoids re-reading nested settings maps for every JSX element.
-		hasElementTypeSettings := false
-		if a11y, ok := ctx.Settings["jsx-a11y"].(map[string]interface{}); ok {
-			polymorphicPropName, _ := a11y["polymorphicPropName"].(string)
-			components, _ := a11y["components"].(map[string]interface{})
-			hasElementTypeSettings = polymorphicPropName != "" || len(components) != 0
-		}
+		elemSettings := jsxa11yutil.GetElementTypeSettings(ctx)
 		// propsToValidate = ['href'].concat(propOptions). Each prop is
 		// looked up case-insensitively via FindAttributeByName and walked
 		// through any literal-spread, mirroring `getProp(attrs, name)`.
@@ -160,12 +152,7 @@ var AnchorIsValidRule = rule.Rule{
 		}
 
 		check := func(node *ast.Node) {
-			var nodeType string
-			if hasElementTypeSettings {
-				nodeType = jsxa11yutil.GetElementType(node, ctx.Settings)
-			} else {
-				nodeType = reactutil.GetJsxElementTypeString(node)
-			}
+			nodeType := elemSettings.ElementType(node)
 			if !isTargetType(nodeType) {
 				return
 			}

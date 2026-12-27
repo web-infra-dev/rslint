@@ -47,6 +47,7 @@ var ScopeRule = rule.Rule{
 	Name:   "jsx-a11y/scope",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
+		elemSettings := jsxa11yutil.GetElementTypeSettings(ctx)
 		return rule.RuleListeners{
 			ast.KindJsxAttribute: func(attr *ast.Node) {
 				// Upstream: `if (name && name.toUpperCase() !== 'SCOPE') return;`
@@ -72,7 +73,7 @@ var ScopeRule = rule.Rule{
 				// (`<Foo.Bar>`), and namespaced tags (`<svg:circle>`) all
 				// resolve to non-DOM strings and skip via the IsDOMElement
 				// gate below.
-				tagName := jsxa11yutil.GetElementType(parent, ctx.Settings)
+				tagName := elemSettings.ElementType(parent)
 				// Mirror upstream's `if (!dom.has(tagName)) return;` —
 				// aria-query's `dom` map is keyed by lowercase HTML element
 				// names, so the lookup is case-sensitive. `<TH scope />`

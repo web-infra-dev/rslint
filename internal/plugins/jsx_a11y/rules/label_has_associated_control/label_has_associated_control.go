@@ -220,9 +220,7 @@ var LabelHasAssociatedControlRule = rule.Rule{
 		// solely on rule options, not ctx.Settings.
 		htmlForAttributes := resolveHtmlForAttributes(ctx.Settings)
 
-		getElementType := func(node *ast.Node) string {
-			return jsxa11yutil.GetElementType(node, ctx.Settings)
-		}
+		getElementType := jsxa11yutil.GetElementTypeSettings(ctx).ElementType
 
 		check := func(elementNode *ast.Node) {
 			opening, openingAttrs := jsxa11yutil.OpeningElementOf(elementNode)

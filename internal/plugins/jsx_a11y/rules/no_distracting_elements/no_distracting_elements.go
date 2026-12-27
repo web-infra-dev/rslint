@@ -79,8 +79,10 @@ var NoDistractingElementsRule = rule.Rule{
 			return rule.RuleListeners{}
 		}
 
+		elemSettings := jsxa11yutil.GetElementTypeSettings(ctx)
+
 		check := func(node *ast.Node) {
-			elementType := jsxa11yutil.GetElementType(node, ctx.Settings)
+			elementType := elemSettings.ElementType(node)
 			// Upstream uses Array.prototype.find — first matching element
 			// wins. We mirror by short-circuiting on the first hit. Strict
 			// equality (`===`) is preserved by Go's `==` on string values.

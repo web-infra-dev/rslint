@@ -104,29 +104,30 @@ var AriaRoleRule = rule.Rule{
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
 		opts := parseOptions(rawOptions)
+		var elemSettings jsxa11yutil.ElementTypeSettings
+		if opts.ignoreNonDOM {
+			elemSettings = jsxa11yutil.GetElementTypeSettings(ctx)
+		}
 		return rule.RuleListeners{
 			ast.KindJsxAttribute: func(attr *ast.Node) {
-				// Step 1: ignoreNonDOM. Upstream gates this BEFORE the
-				// name === 'ROLE' check; mirror order even though the
-				// observable result is identical, to keep the diff against
-				// `src/rules/aria-role.js` mechanical.
+				// Step 1: `propName(attribute).toUpperCase() !== 'ROLE'`.
+				// Checked before `ignoreNonDOM` parent resolution: both guards
+				// are pure early returns, so rejecting non-role attributes
+				// first skips parent/settings lookup on ~98% of JSX attributes
+				// with identical observable behavior.
+				if !ecmascript.EqualsWhenUppercased(reactutil.GetJsxPropName(attr), "role") {
+					return
+				}
+
 				if opts.ignoreNonDOM {
 					parent := reactutil.GetJsxParentElement(attr)
 					if parent == nil {
 						return
 					}
-					elType := jsxa11yutil.GetElementType(parent, ctx.Settings)
+					elType := elemSettings.ElementType(parent)
 					if !jsxa11yutil.IsDOMElement(elType) {
 						return
 					}
-				}
-
-				// Step 2: `propName(attribute).toUpperCase() !== 'ROLE'`.
-				// Upstream uses a case-INSENSITIVE compare here even though
-				// JSX is case-sensitive at runtime — `<div ROLE="datepicker">`
-				// still triggers the rule.
-				if !ecmascript.EqualsWhenUppercased(reactutil.GetJsxPropName(attr), "role") {
-					return
 				}
 
 				// Step 3: ArrayLiteralExpression — upstream's LITERAL_TYPES

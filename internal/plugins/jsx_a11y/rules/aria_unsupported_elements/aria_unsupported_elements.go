@@ -53,8 +53,9 @@ var AriaUnsupportedElementsRule = rule.Rule{
 	Name:   "jsx-a11y/aria-unsupported-elements",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
+		elemSettings := jsxa11yutil.GetElementTypeSettings(ctx)
 		check := func(node *ast.Node) {
-			nodeType := jsxa11yutil.GetElementType(node, ctx.Settings)
+			nodeType := elemSettings.ElementType(node)
 			if _, reserved := reservedElements[nodeType]; !reserved {
 				return
 			}

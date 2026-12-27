@@ -88,12 +88,10 @@ var ImgRedundantAltRule = rule.Rule{
 		typesToValidate := parsed.typesToValidate
 		redundantWords := parsed.redundantWords
 
-		elementType := func(node *ast.Node) string {
-			return jsxa11yutil.GetElementType(node, ctx.Settings)
-		}
+		elemSettings := jsxa11yutil.GetElementTypeSettings(ctx)
 
 		check := func(node *ast.Node) {
-			nodeType := elementType(node)
+			nodeType := elemSettings.ElementType(node)
 			if _, ok := typesToValidate[nodeType]; !ok {
 				return
 			}
@@ -118,7 +116,7 @@ var ImgRedundantAltRule = rule.Rule{
 
 			// Upstream: `isVisible = isHiddenFromScreenReader(...) === false`.
 			// Invert and early-return on the hidden case.
-			if jsxa11yutil.IsHiddenFromScreenReader(node, elementType) {
+			if jsxa11yutil.IsHiddenFromScreenReaderFromTagAttrs(nodeType, attrs) {
 				return
 			}
 

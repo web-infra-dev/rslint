@@ -1,8 +1,10 @@
-//nolint:misspell // cspell:ignore utton alse
+//nolint:misspell // cspell:ignore utton alse Clıck SSPROP ÜATTR üattr ONMOUSEDOWN ONDOUBLECLICK ondoubleclick
 package jsxa11yutil
 
 import (
+	"fmt"
 	"math"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -10,6 +12,8 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/react/reactutil"
+	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
 )
 
 func parseFirstJsxRoot(t *testing.T, code string) (*ast.Node, string) {
@@ -1178,5 +1182,526 @@ func TestIsContentEditable(t *testing.T) {
 		if IsContentEditable(attrs) {
 			t.Errorf("IsContentEditable(%s) = true, want false", code)
 		}
+	}
+}
+
+func referenceIsInteractiveElement(tagName string, attrs []*ast.Node) bool {
+	if !IsDOMElement(tagName) {
+		return false
+	}
+	for _, s := range interactiveElementRoleSchemas {
+		if s.Name == tagName && schemaMatchesAttrs(s, attrs) {
+			return true
+		}
+	}
+	for _, s := range nonInteractiveElementRoleSchemas {
+		if s.Name == tagName && schemaMatchesAttrs(s, attrs) {
+			return false
+		}
+	}
+	for _, s := range interactiveElementAXSchemas {
+		if s.Name == tagName && schemaMatchesAttrs(s, attrs) {
+			return true
+		}
+	}
+	return false
+}
+
+func referenceIsNonInteractiveElement(tagName string, attrs []*ast.Node) bool {
+	if !IsDOMElement(tagName) || tagName == "header" {
+		return false
+	}
+	if tagName != "td" {
+		for _, s := range strictNonInteractiveElementRoleSchemas {
+			if s.Name == tagName && schemaMatchesAttrs(s, attrs) {
+				return true
+			}
+		}
+		for _, s := range interactiveElementRoleSchemas {
+			if s.Name == tagName && schemaMatchesAttrs(s, attrs) {
+				return false
+			}
+		}
+	}
+	for _, s := range nonInteractiveElementAXSchemas {
+		if s.Name == tagName && schemaMatchesAttrs(s, attrs) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestPreIndexedElementSchemaParity(t *testing.T) {
+	attrVariants := []string{
+		"",
+		`href="/x"`,
+		`href=""`,
+		`type="button"`,
+		`type="checkbox"`,
+		`type="text"`,
+		`type="hidden"`,
+		`type="email" list="d"`,
+		`aria-label="x"`,
+		`aria-labelledby="id"`,
+		`name="f"`,
+		`alt=""`,
+		`alt="img"`,
+		`usemap="#m"`,
+		`multiple`,
+		`size="3"`,
+		`multiple size="3"`,
+		`scope="col"`,
+		`scope="row"`,
+		`{...props}`,
+		`{...{ href: "/x" }}`,
+	}
+	parsedAttrs := make([][]*ast.Node, len(attrVariants))
+	for i, v := range attrVariants {
+		attrs, _ := parseAttrs(t, "<x "+v+" />")
+		parsedAttrs[i] = attrs
+	}
+
+	tags := append([]string{"CustomComponent", "DIV", "Header", "A", ""}, DomElements...)
+	for _, tag := range tags {
+		for i, attrs := range parsedAttrs {
+			gotInter := IsInteractiveElement(tag, attrs)
+			wantInter := referenceIsInteractiveElement(tag, attrs)
+			if gotInter != wantInter {
+				t.Errorf("IsInteractiveElement(%q, %q) = %v, want %v", tag, attrVariants[i], gotInter, wantInter)
+			}
+			gotNonInter := IsNonInteractiveElement(tag, attrs)
+			wantNonInter := referenceIsNonInteractiveElement(tag, attrs)
+			if gotNonInter != wantNonInter {
+				t.Errorf("IsNonInteractiveElement(%q, %q) = %v, want %v", tag, attrVariants[i], gotNonInter, wantNonInter)
+			}
+		}
+	}
+}
+
+func TestPropNameSetParityAndZeroAlloc(t *testing.T) {
+	exact64 := "on" + strings.Repeat("a", 62)
+	exact65 := "on" + strings.Repeat("b", 63)
+	shrinkFrom66 := "ON" + strings.Repeat("I", 32) // matched by 66-byte "on" + 32x Turkish dotless ı
+	longName := "on" + strings.Repeat("VeryLongHandler", 6)
+	entries := append([]string{"", "onClick", "onKeyDown", "ßProp", "üAttr", exact64, exact65, shrinkFrom66, longName}, InteractiveEventHandlerNames...)
+	set := NewPropNameSet(entries)
+
+	queries := []string{
+		"",
+		"onClick",
+		"ONCLICK",
+		"onclick",
+		"onClıck", // Turkish dotless ı uppercases to I -> ONCLICK
+		"onKeyDown",
+		"onMouseMove",
+		"onChange",
+		"className",
+		"id",
+		"ssProp",
+		"SSPROP",
+		"ßProp",
+		"ÜATTR",
+		"üattr",
+		exact64,
+		strings.ToUpper(exact64),
+		exact64[:63] + "Z",
+		exact65,
+		strings.ToUpper(exact65),
+		exact65[:64] + "Z",
+		"on" + strings.Repeat("ı", 32), // 66 UTF-8 bytes -> 34 ASCII bytes "ON" + 32x "I"
+		longName,
+		strings.ToUpper(longName),
+		longName + "Extra",
+		"o",
+		"on",
+		"onSomethingWayTooLongForStandardHandlers",
+	}
+	for _, q := range queries {
+		want := false
+		for _, e := range entries {
+			if ecmascript.EqualsWhenUppercased(q, e) {
+				want = true
+				break
+			}
+		}
+		if got := set.Has(q); got != want {
+			t.Errorf("PropNameSet.Has(%q) = %v, want %v", q, got, want)
+		}
+	}
+
+	// Empty set always returns false.
+	var empty PropNameSet
+	if empty.Has("onClick") || empty.Has("") {
+		t.Error("empty PropNameSet.Has returned true")
+	}
+
+	// ASCII lookups (hits and misses, including 64-byte and 65-byte boundaries)
+	// must not allocate.
+	miss64 := "on" + strings.Repeat("z", 62)
+	miss65 := "on" + strings.Repeat("z", 63)
+	hit64Mixed := "On" + strings.Repeat("a", 62)
+	hit65Mixed := "On" + strings.Repeat("b", 63)
+	if allocs := testing.AllocsPerRun(50, func() {
+		if !InteractiveEventHandlerSet.Has("onClick") {
+			t.Fatal("expected hit")
+		}
+		if !InteractiveEventHandlerSet.Has("ONKEYDOWN") {
+			t.Fatal("expected hit")
+		}
+		if InteractiveEventHandlerSet.Has("className") {
+			t.Fatal("expected miss")
+		}
+		if InteractiveEventHandlerSet.Has("onChange") {
+			t.Fatal("expected miss")
+		}
+		if InteractiveEventHandlerSet.Has("on") {
+			t.Fatal("expected miss")
+		}
+		if InteractiveEventHandlerSet.Has(miss64) {
+			t.Fatal("expected 64-byte miss")
+		}
+		if InteractiveEventHandlerSet.Has(miss65) {
+			t.Fatal("expected 65-byte miss")
+		}
+		if !set.Has(hit64Mixed) {
+			t.Fatal("expected 64-byte hit")
+		}
+		if !set.Has(hit65Mixed) {
+			t.Fatal("expected 65-byte hit")
+		}
+		if set.Has(miss64) {
+			t.Fatal("expected 64-byte miss on set with long entries")
+		}
+		if set.Has(miss65) {
+			t.Fatal("expected 65-byte miss on set with long entries")
+		}
+	}); allocs != 0 {
+		t.Errorf("PropNameSet.Has allocated %v times, want 0", allocs)
+	}
+
+	// 128 distinct 65-byte ASCII handlers must resolve in O(1) with 0 allocs.
+	long128 := make([]string, 128)
+	for i := range 128 {
+		long128[i] = fmt.Sprintf("onHandler%03d%s", i, strings.Repeat("x", 53))
+	}
+	longSet := NewPropNameSet(long128)
+	hitFirst := "ON" + long128[0][2:]
+	hitLast := "ON" + long128[127][2:]
+	missLong := "onHandler999" + strings.Repeat("x", 53)
+	for _, h := range long128 {
+		if !longSet.Has(h) {
+			t.Fatalf("longSet.Has(%q) = false, want true", h)
+		}
+	}
+	if longSet.Has(missLong) {
+		t.Fatalf("longSet.Has(%q) = true, want false", missLong)
+	}
+	if allocs := testing.AllocsPerRun(50, func() {
+		if !longSet.Has(hitFirst) || !longSet.Has(hitLast) {
+			t.Fatal("expected 65-byte hit")
+		}
+		if longSet.Has(missLong) {
+			t.Fatal("expected 65-byte miss")
+		}
+	}); allocs != 0 {
+		t.Errorf("PropNameSet.Has (128x 65-byte entries) allocated %v times, want 0", allocs)
+	}
+}
+
+func TestHasNonNullInteractiveHandlerEdgeCases(t *testing.T) {
+	set := NewPropNameSet([]string{"onClick", "onMouseDown"})
+	cases := []struct {
+		code            string
+		wantWithSpreads bool
+		wantStrict      bool
+	}{
+		{`<div />`, false, false},
+		{`<div className="x" />`, false, false},
+		{`<div onClick={fn} />`, true, true},
+		{`<div onclick={fn} />`, true, true},
+		{`<div onClick={null} />`, false, false},
+		{`<div onClick={undefined} />`, false, false},
+		// Duplicate direct attributes: first occurrence wins per upstream getProp.
+		{`<div onClick={null} onClick={fn} />`, false, false},
+		{`<div onclick={null} onClick={fn} />`, false, false},
+		{`<div onClick={undefined} onClick={fn} />`, false, false},
+		// Multiple distinct nullish handlers followed by duplicates of each.
+		{`<div onClick={null} onMouseDown={null} ONCLICK={fn} ONMOUSEDOWN={fn} />`, false, false},
+		// First handler nullish, second distinct handler non-null.
+		{`<div onClick={null} onMouseDown={fn} />`, true, true},
+		// Spread-only: opaque under hasProp(spreadStrict: true) in both modes.
+		{`<div {...{ onClick: fn }} />`, false, false},
+		// Literal spread before direct: differs between resolveLiteralSpreads=true vs false.
+		{`<div {...{ onClick: null }} onClick={fn} />`, false, true},
+		{`<div {...{ onClick: fn }} onClick={null} />`, true, false},
+		{`<div {...{ onClick: null }} onClick={fn} onClick={fn2} />`, false, true},
+		{`<div {...{ onClick: null }} {...{ onMouseDown: fn }} onClick={fn} onMouseDown={null} />`, true, true},
+		// Duplicate keys inside the same literal spread: first key wins (matches FindAttributeByName).
+		{`<div {...{ onClick: null, onClick: fn }} onClick={fn2} />`, false, true},
+		{`<div {...{ onClick: fn, onClick: null }} onClick={null} />`, true, false},
+		// Nested spread + property inside literal spread (SpreadAssignment ignored, identifier matched).
+		{`<div {...{ ...inner, onClick: fn }} onClick={null} />`, true, false},
+		{`<div {...{ ...inner, onClick: null }} onClick={fn} />`, false, true},
+		// Methods, getters, shorthand, computed identifier vs computed string key in literal spread.
+		{`<div {...{ onClick() {} }} onClick={null} />`, true, false},
+		{`<div {...{ get onClick() { return fn; } }} onClick={null} />`, true, false},
+		{`<div {...{ onClick }} onClick={null} />`, true, false},
+		{`<div {...{ [onClick]: fn }} onClick={null} />`, true, false},
+		{`<div {...{ ["onClick"]: fn }} onClick={null} />`, false, false},
+		// Parenthesized object literal vs TS-wrapped (opaque) spread.
+		{`<div {...({ onClick: null })} onClick={fn} />`, false, true},
+		{`<div {...({ onClick: null } as any)} onClick={fn} />`, true, true},
+		// Direct before literal spread: first occurrence is direct in both modes.
+		{`<div onClick={null} {...{ onClick: fn }} />`, false, false},
+		{`<div onClick={null} {...{ onClick: fn }} onClick={fn2} />`, false, false},
+		// Non-literal spread before direct: opaque, falls through to direct.
+		{`<div {...props} onClick={fn} />`, true, true},
+		{`<div {...props} onClick={null} />`, false, false},
+		{`<li {...rest} onMouseDown={null} onMouseUp={null} onKeyDown={null} onClick={fn} />`, true, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.code, func(t *testing.T) {
+			attrs, _ := parseAttrs(t, tc.code)
+			if got := HasNonNullInteractiveHandler(attrs, &set, true); got != tc.wantWithSpreads {
+				t.Errorf("HasNonNullInteractiveHandler(%s, resolveLiteralSpreads=true) = %v, want %v", tc.code, got, tc.wantWithSpreads)
+			}
+			if got := HasNonNullInteractiveHandler(attrs, &set, false); got != tc.wantStrict {
+				t.Errorf("HasNonNullInteractiveHandler(%s, resolveLiteralSpreads=false) = %v, want %v", tc.code, got, tc.wantStrict)
+			}
+		})
+	}
+
+	// "key" is excluded from literal spread expansion in FindAttributeByName.
+	keySet := NewPropNameSet([]string{"key"})
+	keyAttrs, _ := parseAttrs(t, `<li {...{ key: null }} key="x" />`)
+	if !HasNonNullInteractiveHandler(keyAttrs, &keySet, true) {
+		t.Error(`HasNonNullInteractiveHandler(<li {...{ key: null }} key="x" />, {"key"}, true) = false, want true`)
+	}
+
+	// Non-literal spread followed by 127 distinct nullish handlers + final non-null
+	// handler must stay single-pass O(N) with exact parity.
+	manyHandlers := make([]string, 128)
+	var restSB strings.Builder
+	restSB.WriteString("<li {...rest} ")
+	for i := range 127 {
+		h := fmt.Sprintf("onCustom%d", i)
+		manyHandlers[i] = h
+		fmt.Fprintf(&restSB, "%s={null} ", h)
+	}
+	manyHandlers[127] = "onClick"
+	restSB.WriteString("onClick={fn} />")
+	manySet := NewPropNameSet(manyHandlers)
+	restAttrs, _ := parseAttrs(t, restSB.String())
+	if !HasNonNullInteractiveHandler(restAttrs, &manySet, true) {
+		t.Error("non-literal spread + 127 nullish handlers + onClick={fn} = false, want true")
+	}
+	if !HasNonNullInteractiveHandler(restAttrs, &manySet, false) {
+		t.Error("non-literal spread + 127 nullish handlers + onClick={fn} (strict) = false, want true")
+	}
+
+	// Regression for quadratic prefix re-scan: 512 unrelated data-* props
+	// followed by 512 duplicate casings of a nullish handler.
+	var sb strings.Builder
+	sb.WriteString("<div ")
+	for i := range 512 {
+		fmt.Fprintf(&sb, `data-p%d="v" `, i)
+	}
+	sb.WriteString(`onDoubleClick={null} `)
+	for i := range 511 {
+		if i%2 == 0 {
+			sb.WriteString(`ONDOUBLECLICK={fn} `)
+		} else {
+			sb.WriteString(`ondoubleclick={fn} `)
+		}
+	}
+	sb.WriteString("/>")
+	longAttrs, _ := parseAttrs(t, sb.String())
+	if HasNonNullInteractiveHandler(longAttrs, &InteractiveEventHandlerSet, true) {
+		t.Error("512 data-* + 512 duplicate nullish onDoubleClick (resolveLiteralSpreads=true) = true, want false")
+	}
+	if HasNonNullInteractiveHandler(longAttrs, &InteractiveEventHandlerSet, false) {
+		t.Error("512 data-* + 512 duplicate nullish onDoubleClick (resolveLiteralSpreads=false) = true, want false")
+	}
+	// Single nullish handler repeated 512 times must not allocate.
+	if allocs := testing.AllocsPerRun(20, func() {
+		if HasNonNullInteractiveHandler(longAttrs, &InteractiveEventHandlerSet, false) {
+			t.Fatal("expected false")
+		}
+	}); allocs != 0 {
+		t.Errorf("HasNonNullInteractiveHandler (single nullish handler duplicates) allocated %v times, want 0", allocs)
+	}
+
+	// Same stress shape with a preceding literal spread overriding to null.
+	var spreadSB strings.Builder
+	spreadSB.WriteString("<div {...{ onDoubleClick: null }} ")
+	for i := range 512 {
+		fmt.Fprintf(&spreadSB, `data-p%d="v" `, i)
+	}
+	for i := range 512 {
+		if i%2 == 0 {
+			spreadSB.WriteString(`onDoubleClick={fn} `)
+		} else {
+			spreadSB.WriteString(`ONDOUBLECLICK={fn} `)
+		}
+	}
+	spreadSB.WriteString("/>")
+	spreadLongAttrs, _ := parseAttrs(t, spreadSB.String())
+	if HasNonNullInteractiveHandler(spreadLongAttrs, &InteractiveEventHandlerSet, true) {
+		t.Error("literal spread null + 512 data-* + 512 direct onDoubleClick (resolveLiteralSpreads=true) = true, want false")
+	}
+	if !HasNonNullInteractiveHandler(spreadLongAttrs, &InteractiveEventHandlerSet, false) {
+		t.Error("literal spread null + 512 data-* + 512 direct onDoubleClick (resolveLiteralSpreads=false) = false, want true")
+	}
+
+	// Spread-only elements (and trailing spreads after a nullish direct handler)
+	// must not scan spread properties or allocate literalSpreadProps.
+	var spreadOnlySB strings.Builder
+	spreadOnlySB.WriteString("<li {...{ onClick")
+	for i := range 127 {
+		fmt.Fprintf(&spreadOnlySB, ", k%d: %d", i, i)
+	}
+	spreadOnlySB.WriteString(` }} className="x" />`)
+	spreadOnlyAttrs, _ := parseAttrs(t, spreadOnlySB.String())
+	if HasNonNullInteractiveHandler(spreadOnlyAttrs, &InteractiveEventHandlerSet, true) {
+		t.Error("spread-only literal element returned true, want false")
+	}
+	if allocs := testing.AllocsPerRun(50, func() {
+		if HasNonNullInteractiveHandler(spreadOnlyAttrs, &InteractiveEventHandlerSet, true) {
+			t.Fatal("expected false")
+		}
+	}); allocs != 0 {
+		t.Errorf("HasNonNullInteractiveHandler (spread-only element) allocated %v times, want 0", allocs)
+	}
+
+	// Interleaved literal spreads and multiple direct handlers preserve exact
+	// first-occurrence precedence when flushing the spread cursor monotonically.
+	interleavedFalse, _ := parseAttrs(t, `<li {...{ onClick: null }} onMouseDown={null} {...{ onMouseDown: fn }} onClick={fn2} />`)
+	if HasNonNullInteractiveHandler(interleavedFalse, &set, true) {
+		t.Error("interleaved nullish spreads + direct handlers = true, want false")
+	}
+	interleavedTrue, _ := parseAttrs(t, `<li onClick={null} {...{ onClick: fn, onMouseDown: fn2 }} onMouseDown={null} />`)
+	if !HasNonNullInteractiveHandler(interleavedTrue, &set, true) {
+		t.Error("direct nullish onClick + literal spread onMouseDown + direct nullish onMouseDown = false, want true")
+	}
+}
+
+func TestLiteralCoerceSingleNormalizationNonASCII(t *testing.T) {
+	// ASCII true/false variants coerce without allocating.
+	if allocs := testing.AllocsPerRun(50, func() {
+		if v := jsxAstUtilsLiteralCoerce("true"); v.Kind != jvBool || !v.Bool {
+			t.Fatal("expected true")
+		}
+		if v := jsxAstUtilsLiteralCoerce("TRUE"); v.Kind != jvBool || !v.Bool {
+			t.Fatal("expected true")
+		}
+		if v := jsxAstUtilsLiteralCoerce("FaLsE"); v.Kind != jvBool || v.Bool {
+			t.Fatal("expected false")
+		}
+		if v := jsxAstUtilsLiteralCoerce("Button"); v.Kind != jvString || v.Str != "Button" {
+			t.Fatal("expected string")
+		}
+	}); allocs != 0 {
+		t.Errorf("jsxAstUtilsLiteralCoerce (ASCII) allocated %v times, want 0", allocs)
+	}
+
+	// Non-ASCII strings must return unchanged and normalize at most once.
+	nonASCII := "打开菜单"
+	if v := jsxAstUtilsLiteralCoerce(nonASCII); v.Kind != jvString || v.Str != nonASCII {
+		t.Errorf("jsxAstUtilsLiteralCoerce(%q) = %+v, want jvString(%q)", nonASCII, v, nonASCII)
+	}
+	baselineAllocs := testing.AllocsPerRun(50, func() {
+		_ = ecmascript.StringToLowerCase(nonASCII)
+	})
+	gotAllocs := testing.AllocsPerRun(50, func() {
+		_ = jsxAstUtilsLiteralCoerce(nonASCII)
+	})
+	if gotAllocs > baselineAllocs {
+		t.Errorf("jsxAstUtilsLiteralCoerce(%q) allocated %v times, want <= %v (single StringToLowerCase)", nonASCII, gotAllocs, baselineAllocs)
+	}
+}
+
+func TestGetElementTypeSettingsCachingAndParity(t *testing.T) {
+	settingsCases := []struct {
+		name               string
+		settings           map[string]interface{}
+		wantCachedAllowMap bool
+	}{
+		{"nil settings", nil, false},
+		{"non-a11y settings", map[string]interface{}{"react": map[string]interface{}{"version": "18"}}, false},
+		{"empty a11y settings", map[string]interface{}{"jsx-a11y": map[string]interface{}{}}, false},
+		{"non-string components only", map[string]interface{}{"jsx-a11y": map[string]interface{}{"components": map[string]interface{}{"Foo": 123}}}, false},
+		{"components only", map[string]interface{}{"jsx-a11y": map[string]interface{}{"components": map[string]interface{}{"Link": "a", "Empty": ""}}}, false},
+		{"polymorphic only", map[string]interface{}{"jsx-a11y": map[string]interface{}{"polymorphicPropName": "as"}}, false},
+		{"polymorphic with empty allowList", map[string]interface{}{"jsx-a11y": map[string]interface{}{"polymorphicPropName": "as", "polymorphicAllowList": []interface{}{}}}, false},
+		{"polymorphic with allowList and components", map[string]interface{}{
+			"jsx-a11y": map[string]interface{}{
+				"polymorphicPropName":  "as",
+				"polymorphicAllowList": []interface{}{"Box", "Text"},
+				"components":           map[string]interface{}{"CustomImg": "img", "Link": "a"},
+			},
+		}, true},
+	}
+	jsxSnippets := []string{
+		`<div />`,
+		`<Link />`,
+		`<Empty />`,
+		`<Box as="button" />`,
+		`<Box as="CustomImg" />`,
+		`<Other as="button" />`,
+		`<Box as={dynamicVar} />`,
+		`<Box as={["img"]} />`,
+	}
+
+	for _, sc := range settingsCases {
+		t.Run(sc.name, func(t *testing.T) {
+			env := &rule.RuleEnvironment{Settings: sc.settings}
+			fc := rule.NewFileCacheWithEnvironment("/", env)
+			ctx := rule.RuleContext{Settings: sc.settings}.WithFileCache(fc)
+
+			first := GetElementTypeSettings(ctx)
+			second := GetElementTypeSettings(ctx)
+			if sc.wantCachedAllowMap {
+				if len(first.polymorphicAllowList) == 0 {
+					t.Fatal("expected non-empty polymorphicAllowList")
+				}
+				if reflect.ValueOf(first.polymorphicAllowList).Pointer() != reflect.ValueOf(second.polymorphicAllowList).Pointer() {
+					t.Error("GetElementTypeSettings did not reuse cached polymorphicAllowList across calls on same FileCache")
+				}
+			}
+			for _, snippet := range jsxSnippets {
+				root, _ := parseFirstJsxRoot(t, snippet)
+				opening, _ := OpeningElementOf(root)
+				got := first.ElementType(opening)
+				want := GetElementType(opening, sc.settings)
+				if got != want {
+					t.Errorf("ElementType(%s) = %q, want %q", snippet, got, want)
+				}
+			}
+		})
+	}
+
+	// Regression: GetElementTypeSettings with 128 configured components must
+	// borrow the immutable components map directly with 0 allocations per file
+	// (no per-file map copy or FileCache allocation).
+	largeComponents := make(map[string]interface{}, 128)
+	for i := range 128 {
+		largeComponents[fmt.Sprintf("Comp%d", i)] = "div"
+	}
+	largeSettings := map[string]interface{}{
+		"jsx-a11y": map[string]interface{}{
+			"components": largeComponents,
+		},
+	}
+	env := &rule.RuleEnvironment{Settings: largeSettings}
+	fc := rule.NewFileCacheWithEnvironment("/", env)
+	ctx := rule.RuleContext{Settings: largeSettings}.WithFileCache(fc)
+	var sink ElementTypeSettings
+	if allocs := testing.AllocsPerRun(50, func() {
+		sink = GetElementTypeSettings(ctx)
+	}); allocs != 0 {
+		t.Errorf("GetElementTypeSettings with 128 components allocated %v times, want 0", allocs)
+	}
+	if reflect.ValueOf(sink.components).Pointer() != reflect.ValueOf(largeComponents).Pointer() {
+		t.Error("GetElementTypeSettings copied components map instead of referencing settings directly")
 	}
 }

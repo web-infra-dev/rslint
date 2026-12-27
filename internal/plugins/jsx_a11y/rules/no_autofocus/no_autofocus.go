@@ -69,6 +69,10 @@ var NoAutofocusRule = rule.Rule{
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
 		opts := parseOptions(rawOptions)
+		var elemSettings jsxa11yutil.ElementTypeSettings
+		if opts.IgnoreNonDOM {
+			elemSettings = jsxa11yutil.GetElementTypeSettings(ctx)
+		}
 		return rule.RuleListeners{
 			ast.KindJsxAttribute: func(attr *ast.Node) {
 				// Upstream's `propName(attribute) === 'autoFocus'` is a strict
@@ -90,7 +94,7 @@ var NoAutofocusRule = rule.Rule{
 					if parent == nil {
 						return
 					}
-					elementType := jsxa11yutil.GetElementType(parent, ctx.Settings)
+					elementType := elemSettings.ElementType(parent)
 					if !jsxa11yutil.IsDOMElement(elementType) {
 						return
 					}

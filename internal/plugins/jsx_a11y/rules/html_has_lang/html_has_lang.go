@@ -16,9 +16,7 @@ var HtmlHasLangRule = rule.Rule{
 	Name:   "jsx-a11y/html-has-lang",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		elementType := func(node *ast.Node) string {
-			return jsxa11yutil.GetElementType(node, ctx.Settings)
-		}
+		elemSettings := jsxa11yutil.GetElementTypeSettings(ctx)
 
 		check := func(node *ast.Node) {
 			// Upstream: `if (type && type !== 'html') return;`. A truthy
@@ -28,7 +26,7 @@ var HtmlHasLangRule = rule.Rule{
 			// could be `<html>`. We mirror the logical-AND semantics
 			// verbatim so the listener gate matches upstream byte-for-
 			// byte.
-			t := elementType(node)
+			t := elemSettings.ElementType(node)
 			if t != "" && t != "html" {
 				return
 			}

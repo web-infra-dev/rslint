@@ -2398,6 +2398,26 @@ func assignmentOperatorText(k ast.Kind) (string, bool) {
 // `(altValue && !isNullValued) || altValue === ”` check. Skipping this
 // normalization would silently accept `alt="false"`.
 func jsxAstUtilsLiteralCoerce(text string) jsValue {
+	isASCII := true
+	for i := range len(text) {
+		if text[i] >= utf8.RuneSelf {
+			isASCII = false
+			break
+		}
+	}
+	if isASCII {
+		switch len(text) {
+		case 4:
+			if (text[0]|0x20) == 't' && (text[1]|0x20) == 'r' && (text[2]|0x20) == 'u' && (text[3]|0x20) == 'e' {
+				return jsValue{Kind: jvBool, Bool: true}
+			}
+		case 5:
+			if (text[0]|0x20) == 'f' && (text[1]|0x20) == 'a' && (text[2]|0x20) == 'l' && (text[3]|0x20) == 's' && (text[4]|0x20) == 'e' {
+				return jsValue{Kind: jvBool, Bool: false}
+			}
+		}
+		return jsValue{Kind: jvString, Str: text}
+	}
 	switch ecmascript.StringToLowerCase(text) {
 	case "true":
 		return jsValue{Kind: jvBool, Bool: true}

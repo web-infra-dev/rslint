@@ -67,9 +67,7 @@ var AnchorHasContentRule = rule.Rule{
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
 		typeCheck := getParsedOptions(ctx, rawOptions).typeCheck
 
-		elementType := func(node *ast.Node) string {
-			return jsxa11yutil.GetElementType(node, ctx.Settings)
-		}
+		elementType := jsxa11yutil.GetElementTypeSettings(ctx).ElementType
 
 		check := func(node *ast.Node) {
 			nodeType := elementType(node)

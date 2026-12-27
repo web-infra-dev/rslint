@@ -19,6 +19,7 @@ var LangRule = rule.Rule{
 	Name:   "jsx-a11y/lang",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
+		elemSettings := jsxa11yutil.GetElementTypeSettings(ctx)
 		return rule.RuleListeners{
 			ast.KindJsxAttribute: func(attr *ast.Node) {
 				// Upstream: `if (name && name.toUpperCase() !== 'LANG') return;`
@@ -38,7 +39,7 @@ var LangRule = rule.Rule{
 				// with truthy type — empty type falls through (computed
 				// member tag-name shapes tsgo can't resolve). Mirror byte-
 				// for-byte so the listener gate matches upstream.
-				tagType := jsxa11yutil.GetElementType(parent, ctx.Settings)
+				tagType := elemSettings.ElementType(parent)
 				if tagType != "" && tagType != "html" {
 					return
 				}

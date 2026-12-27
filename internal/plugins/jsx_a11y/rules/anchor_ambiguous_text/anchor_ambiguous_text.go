@@ -289,9 +289,7 @@ var AnchorAmbiguousTextRule = rule.Rule{
 
 		message := errorMessage(opts.words)
 
-		elementType := func(node *ast.Node) string {
-			return jsxa11yutil.GetElementType(node, ctx.Settings)
-		}
+		elementType := jsxa11yutil.GetElementTypeSettings(ctx).ElementType
 
 		check := func(node *ast.Node) {
 			// Upstream's `typesToValidate = ['a']` is a single literal — the

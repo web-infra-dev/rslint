@@ -211,9 +211,10 @@ var AutocompleteValidRule = rule.Rule{
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
 		inputTypes := getParsedOptions(ctx, rawOptions).inputTypes
+		elemSettings := jsxa11yutil.GetElementTypeSettings(ctx)
 
 		check := func(node *ast.Node) {
-			elType := jsxa11yutil.GetElementType(node, ctx.Settings)
+			elType := elemSettings.ElementType(node)
 			if _, ok := inputTypes[elType]; !ok {
 				return
 			}
