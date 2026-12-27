@@ -83,31 +83,24 @@ func parseOptions(options []any) resolvedOptions {
 	return opts
 }
 
-// VariantType labels a single "variant" we collect from a type's union
-// constituents. The exact set names match upstream's `VariantType` union so
-// determineReportType's combinatorial logic stays readable when cross-checked.
-type variantType string
+// variantSet is a compact bitmask of the "variant" categories collected from a
+// type's union constituents, matching upstream's `VariantType` set without
+// heap-allocating maps or slices per condition.
+type variantSet uint16
 
 const (
-	vtAny           variantType = "any"
-	vtBoolean       variantType = "boolean"
-	vtEnum          variantType = "enum"
-	vtNever         variantType = "never"
-	vtNullish       variantType = "nullish"
-	vtNumber        variantType = "number"
-	vtObject        variantType = "object"
-	vtString        variantType = "string"
-	vtTruthyBoolean variantType = "truthy boolean"
-	vtTruthyNumber  variantType = "truthy number"
-	vtTruthyString  variantType = "truthy string"
+	vtAny variantSet = 1 << iota
+	vtBoolean
+	vtEnum
+	vtNever
+	vtNullish
+	vtNumber
+	vtObject
+	vtString
+	vtTruthyBoolean
+	vtTruthyNumber
+	vtTruthyString
 )
-
-type variantSet map[variantType]struct{}
-
-func newVariantSet() variantSet             { return variantSet{} }
-func (s variantSet) add(v variantType)      { s[v] = struct{}{} }
-func (s variantSet) has(v variantType) bool { _, ok := s[v]; return ok }
-func (s variantSet) size() int              { return len(s) }
 
 // ----- Messages ---------------------------------------------------------
 
@@ -274,10 +267,12 @@ var StrictBooleanExpressionsRule = rule.CreateRule(rule.Rule{
 			ctx.ReportRange(core.NewTextRange(0, 0), msgNoStrictNullCheck())
 		}
 
-		// traversedNodes dedupes traverseNode entries so the listener for an
-		// inner LogicalExpression doesn't re-check operands that the outer
-		// `if`/`while`/... listener already processed.
-		traversed := map[*ast.Node]struct{}{}
+		// traversed dedupes logical (`&&`/`||`) expressions so the
+		// BinaryExpression listener doesn't re-traverse chains already walked
+		// top-down from an enclosing condition, negation, or assertion.
+		// Non-logical nodes are only ever reached through their single
+		// enclosing listener and do not need map tracking.
+		var traversed map[*ast.Node]struct{}
 
 		var traverseNode func(node *ast.Node, isCondition bool)
 		var traverseLogical func(node *ast.Node, isCondition bool)
@@ -300,10 +295,6 @@ var StrictBooleanExpressionsRule = rule.CreateRule(rule.Rule{
 			if node == nil {
 				return
 			}
-			if _, seen := traversed[node]; seen {
-				return
-			}
-			traversed[node] = struct{}{}
 
 			// tsgo models parens as explicit ParenthesizedExpression nodes
 			// that ESTree drops at parse time. Unwrap here so downstream code
@@ -314,6 +305,13 @@ var StrictBooleanExpressionsRule = rule.CreateRule(rule.Rule{
 			if ast.IsBinaryExpression(inner) {
 				op := inner.AsBinaryExpression().OperatorToken.Kind
 				if op == ast.KindAmpersandAmpersandToken || op == ast.KindBarBarToken {
+					if _, seen := traversed[inner]; seen {
+						return
+					}
+					if traversed == nil {
+						traversed = make(map[*ast.Node]struct{}, 8)
+					}
+					traversed[inner] = struct{}{}
 					traverseLogical(inner, isCondition)
 					return
 				}
@@ -326,9 +324,15 @@ var StrictBooleanExpressionsRule = rule.CreateRule(rule.Rule{
 		}
 
 		checkNode = func(node *ast.Node) {
+			// Pure primitive boolean expressions always evaluate to `boolean`,
+			// `true`, `false`, or `never` in TypeScript and are unconditionally
+			// accepted under every option combination.
+			if isAlwaysPrimitiveBoolean(node) {
+				return
+			}
 			nodeType := utils.GetConstrainedTypeAtLocation(tc, node)
 			parts := utils.UnionTypeParts(nodeType)
-			variants := inspectVariantTypes(tc, parts)
+			variants := inspectVariantTypes(parts)
 			reportID := determineReportType(variants, opts)
 			if reportID == "" {
 				return
@@ -378,12 +382,15 @@ var StrictBooleanExpressionsRule = rule.CreateRule(rule.Rule{
 				if _, seen := traversed[node]; seen {
 					return
 				}
+				if traversed == nil {
+					traversed = make(map[*ast.Node]struct{}, 8)
+				}
 				traversed[node] = struct{}{}
 				traverseLogical(node, false)
 			},
 			ast.KindCallExpression: func(node *ast.Node) {
 				callExpr := node.AsCallExpression()
-				if callExpr == nil {
+				if callExpr == nil || callExpr.Arguments == nil || len(callExpr.Arguments.Nodes) == 0 {
 					return
 				}
 				// (1) truthiness assertion: traverse the asserted argument
@@ -393,7 +400,7 @@ var StrictBooleanExpressionsRule = rule.CreateRule(rule.Rule{
 				}
 				// (2) array predicate: inspect the predicate function's return
 				// type against the same VariantType matrix.
-				if typescriptutil.IsArrayMethodCallWithPredicate(ctx, callExpr) && len(callExpr.Arguments.Nodes) > 0 {
+				if typescriptutil.IsArrayMethodCallWithPredicate(ctx, callExpr) {
 					checkArrayMethodPredicate(ctx, sf, tc, callExpr.Arguments.Nodes[0], opts)
 				}
 			},
@@ -401,212 +408,240 @@ var StrictBooleanExpressionsRule = rule.CreateRule(rule.Rule{
 	},
 })
 
+// isAlwaysPrimitiveBoolean reports whether node syntactically evaluates to a
+// non-nullable primitive boolean (or `never` for `!never`) in TypeScript.
+// Callers still visit operands of `!` via the PrefixUnaryExpression listener.
+// Expressions inside `with` statements are excluded because TypeScript's
+// checker returns `errorType` (treated as `any`) for them.
+func isAlwaysPrimitiveBoolean(node *ast.Node) bool {
+	if node == nil || node.Flags&ast.NodeFlagsInWithStatement != 0 {
+		return false
+	}
+	node = ast.SkipParentheses(node)
+	if node == nil {
+		return false
+	}
+	switch node.Kind {
+	case ast.KindTrueKeyword, ast.KindFalseKeyword, ast.KindDeleteExpression:
+		return true
+	case ast.KindPrefixUnaryExpression:
+		return node.AsPrefixUnaryExpression().Operator == ast.KindExclamationToken
+	case ast.KindBinaryExpression:
+		switch node.AsBinaryExpression().OperatorToken.Kind {
+		case ast.KindEqualsEqualsToken, ast.KindExclamationEqualsToken,
+			ast.KindEqualsEqualsEqualsToken, ast.KindExclamationEqualsEqualsToken,
+			ast.KindLessThanToken, ast.KindLessThanEqualsToken,
+			ast.KindGreaterThanToken, ast.KindGreaterThanEqualsToken,
+			ast.KindInstanceOfKeyword, ast.KindInKeyword:
+			return true
+		}
+	}
+	return false
+}
+
 // ----- Variant inspection -----------------------------------------------
 
-// inspectVariantTypes partitions the union constituents of a type into the
-// VariantType set determineReportType cares about. Mirrors upstream's
-// `inspectVariantTypes` modulo flag-name differences in tsgo.
-func inspectVariantTypes(tc *checker.Checker, types []*checker.Type) variantSet {
-	out := newVariantSet()
+const nonObjectVariantFlags = checker.TypeFlagsNull |
+	checker.TypeFlagsUndefined |
+	checker.TypeFlagsVoidLike |
+	checker.TypeFlagsBooleanLike |
+	checker.TypeFlagsStringLike |
+	checker.TypeFlagsNumberLike |
+	checker.TypeFlagsBigIntLike |
+	checker.TypeFlagsTypeParameter |
+	checker.TypeFlagsAny |
+	checker.TypeFlagsUnknown |
+	checker.TypeFlagsNever
 
-	if anyOf(types, func(t *checker.Type) bool {
-		return utils.IsTypeFlagSet(t, checker.TypeFlagsNull|checker.TypeFlagsUndefined|checker.TypeFlagsVoidLike)
-	}) {
-		out.add(vtNullish)
+// inspectVariantTypes partitions the union constituents of a type into the
+// VariantType bitmask determineReportType cares about in a single allocation-
+// free pass. Mirrors upstream's `inspectVariantTypes`.
+func inspectVariantTypes(types []*checker.Type) variantSet {
+	var out variantSet
+	var (
+		boolCount          int
+		firstBool          *checker.Type
+		hasString          bool
+		hasNonTruthyString bool
+		hasNumber          bool
+		hasNonTruthyNumber bool
+		hasObjectCandidate bool
+		hasBrandedBoolean  bool
+	)
+
+	for _, t := range types {
+		flags := checker.Type_flags(t)
+
+		if flags&(checker.TypeFlagsNull|checker.TypeFlagsUndefined|checker.TypeFlagsVoidLike) != 0 {
+			out |= vtNullish
+		}
+
+		if flags&checker.TypeFlagsBooleanLike != 0 {
+			if boolCount == 0 {
+				firstBool = t
+			}
+			boolCount++
+		}
+
+		if flags&checker.TypeFlagsStringLike != 0 {
+			hasString = true
+			if !hasNonTruthyString {
+				if flags&checker.TypeFlagsStringLiteral == 0 {
+					hasNonTruthyString = true
+				} else if s, ok := t.AsLiteralType().Value().(string); !ok || s == "" {
+					hasNonTruthyString = true
+				}
+			}
+		}
+
+		if flags&(checker.TypeFlagsNumberLike|checker.TypeFlagsBigIntLike) != 0 {
+			hasNumber = true
+			if !hasNonTruthyNumber {
+				if flags&checker.TypeFlagsNumberLiteral == 0 || utils.IsNumberLiteralZeroOrNaN(t.AsLiteralType().Value()) {
+					hasNonTruthyNumber = true
+				}
+			}
+		}
+
+		if flags&checker.TypeFlagsEnumLike != 0 {
+			out |= vtEnum
+		}
+
+		if flags&nonObjectVariantFlags == 0 {
+			hasObjectCandidate = true
+		}
+		if !hasBrandedBoolean && flags&checker.TypeFlagsIntersection != 0 && isBrandedBoolean(t) {
+			hasBrandedBoolean = true
+		}
+
+		if flags&(checker.TypeFlagsTypeParameter|checker.TypeFlagsAny|checker.TypeFlagsUnknown) != 0 {
+			out |= vtAny
+		}
+
+		if flags&checker.TypeFlagsNever != 0 {
+			out |= vtNever
+		}
 	}
 
-	booleans := filterTypes(types, func(t *checker.Type) bool {
-		return utils.IsTypeFlagSet(t, checker.TypeFlagsBooleanLike)
-	})
 	// "boolean" decomposes into `true | false` in tsgo's union constituents
 	// (same as ts-api-utils `unionConstituents`). One literal → narrow it;
 	// two literals → original was the full `boolean` type.
-	if len(booleans) == 1 {
-		if utils.IsTrueLiteralType(booleans[0]) {
-			out.add(vtTruthyBoolean)
+	if boolCount == 1 {
+		if utils.IsTrueLiteralType(firstBool) {
+			out |= vtTruthyBoolean
 		} else {
-			out.add(vtBoolean)
+			out |= vtBoolean
 		}
-	} else if len(booleans) >= 2 {
-		out.add(vtBoolean)
+	} else if boolCount >= 2 {
+		out |= vtBoolean
 	}
 
-	strings := filterTypes(types, func(t *checker.Type) bool {
-		return utils.IsTypeFlagSet(t, checker.TypeFlagsStringLike)
-	})
-	if len(strings) > 0 {
-		if everyType(strings, func(t *checker.Type) bool {
-			if !utils.IsTypeFlagSet(t, checker.TypeFlagsStringLiteral) {
-				return false
-			}
-			if s, ok := t.AsLiteralType().Value().(string); ok {
-				return s != ""
-			}
-			return false
-		}) {
-			out.add(vtTruthyString)
+	if hasString {
+		if !hasNonTruthyString {
+			out |= vtTruthyString
 		} else {
-			out.add(vtString)
+			out |= vtString
 		}
 	}
 
-	numbers := filterTypes(types, func(t *checker.Type) bool {
-		return utils.IsTypeFlagSet(t, checker.TypeFlagsNumberLike|checker.TypeFlagsBigIntLike)
-	})
-	if len(numbers) > 0 {
-		if everyType(numbers, func(t *checker.Type) bool {
-			if !utils.IsTypeFlagSet(t, checker.TypeFlagsNumberLiteral) {
-				return false
-			}
-			val := t.AsLiteralType().Value()
-			return !utils.IsNumberLiteralZeroOrNaN(val)
-		}) {
-			out.add(vtTruthyNumber)
+	if hasNumber {
+		if !hasNonTruthyNumber {
+			out |= vtTruthyNumber
 		} else {
-			out.add(vtNumber)
+			out |= vtNumber
 		}
-	}
-
-	if anyOf(types, func(t *checker.Type) bool {
-		return utils.IsTypeFlagSet(t, checker.TypeFlagsEnumLike)
-	}) {
-		out.add(vtEnum)
 	}
 
 	// "object" bucket: anything that is none of the primitive/nullish/never/
 	// type-parameter/any/unknown buckets. A branded boolean (e.g.
 	// `boolean & { __brand: 'X' }`) is conventionally treated as `boolean`,
 	// not `object`.
-	if anyOf(types, func(t *checker.Type) bool {
-		return !utils.IsTypeFlagSet(t, checker.TypeFlagsNull|
-			checker.TypeFlagsUndefined|
-			checker.TypeFlagsVoidLike|
-			checker.TypeFlagsBooleanLike|
-			checker.TypeFlagsStringLike|
-			checker.TypeFlagsNumberLike|
-			checker.TypeFlagsBigIntLike|
-			checker.TypeFlagsTypeParameter|
-			checker.TypeFlagsAny|
-			checker.TypeFlagsUnknown|
-			checker.TypeFlagsNever)
-	}) {
-		if anyOf(types, isBrandedBoolean) {
-			out.add(vtBoolean)
+	if hasObjectCandidate {
+		if hasBrandedBoolean {
+			out |= vtBoolean
 		} else {
-			out.add(vtObject)
+			out |= vtObject
 		}
-	}
-
-	if anyOf(types, func(t *checker.Type) bool {
-		return utils.IsTypeFlagSet(t, checker.TypeFlagsTypeParameter|checker.TypeFlagsAny|checker.TypeFlagsUnknown)
-	}) {
-		out.add(vtAny)
-	}
-
-	if anyOf(types, func(t *checker.Type) bool {
-		return utils.IsTypeFlagSet(t, checker.TypeFlagsNever)
-	}) {
-		out.add(vtNever)
 	}
 
 	return out
 }
 
-// determineReportType maps a VariantType set to the messageId we should report,
-// honoring the user's `allow*` options. Returns "" when the value is acceptable.
-// The branch order mirrors upstream so audits map 1:1.
+// determineReportType maps a VariantType bitmask to the messageId we should
+// report, honoring the user's `allow*` options. Returns "" when acceptable.
 func determineReportType(types variantSet, opts resolvedOptions) string {
-	is := func(wanted ...variantType) bool {
-		if types.size() != len(wanted) {
-			return false
-		}
-		for _, w := range wanted {
-			if !types.has(w) {
-				return false
-			}
-		}
-		return true
-	}
-
-	switch {
-	case is(vtBoolean), is(vtTruthyBoolean):
+	switch types {
+	case vtBoolean, vtTruthyBoolean, vtNever, vtNullish | vtTruthyBoolean:
 		return ""
-	case is(vtNever):
-		return ""
-	case is(vtNullish):
+	case vtNullish:
 		return "conditionErrorNullish"
-	case is(vtNullish, vtTruthyBoolean):
-		return ""
-	case is(vtNullish, vtBoolean):
+	case vtNullish | vtBoolean:
 		if !opts.allowNullableBoolean {
 			return "conditionErrorNullableBoolean"
 		}
 		return ""
-	}
-
-	// Truthy-primitive + nullish: only valid when the corresponding `allow*`
-	// option is on (the nullish branch is always false, so the expression
-	// reduces to a truthy value).
-	if opts.allowNumber && is(vtNullish, vtTruthyNumber) {
-		return ""
-	}
-	if opts.allowString && is(vtNullish, vtTruthyString) {
-		return ""
-	}
-
-	switch {
-	case is(vtString), is(vtTruthyString):
+	case vtNullish | vtTruthyNumber:
+		// Truthy-primitive + nullish: only valid when the corresponding `allow*`
+		// option is on (the nullish branch is always false, so the expression
+		// reduces to a truthy value).
+		if opts.allowNumber {
+			return ""
+		}
+		return "conditionErrorOther"
+	case vtNullish | vtTruthyString:
+		if opts.allowString {
+			return ""
+		}
+		return "conditionErrorOther"
+	case vtString, vtTruthyString:
 		if !opts.allowString {
 			return "conditionErrorString"
 		}
 		return ""
-	case is(vtNullish, vtString):
+	case vtNullish | vtString:
 		if !opts.allowNullableString {
 			return "conditionErrorNullableString"
 		}
 		return ""
-	case is(vtNumber), is(vtTruthyNumber):
+	case vtNumber, vtTruthyNumber:
 		if !opts.allowNumber {
 			return "conditionErrorNumber"
 		}
 		return ""
-	case is(vtNullish, vtNumber):
+	case vtNullish | vtNumber:
 		if !opts.allowNullableNumber {
 			return "conditionErrorNullableNumber"
 		}
 		return ""
-	case is(vtObject):
+	case vtObject:
 		return "conditionErrorObject"
-	case is(vtNullish, vtObject):
+	case vtNullish | vtObject:
 		if !opts.allowNullableObject {
 			return "conditionErrorNullableObject"
 		}
 		return ""
-	}
-
 	// Nullable enum variants — including the mixed-enum shapes where the enum
 	// members straddle string/number literal types.
-	switch {
-	case is(vtNullish, vtNumber, vtEnum),
-		is(vtNullish, vtString, vtEnum),
-		is(vtNullish, vtTruthyNumber, vtEnum),
-		is(vtNullish, vtTruthyString, vtEnum),
-		is(vtNullish, vtTruthyNumber, vtTruthyString, vtEnum),
-		is(vtNullish, vtTruthyNumber, vtString, vtEnum),
-		is(vtNullish, vtTruthyString, vtNumber, vtEnum),
-		is(vtNullish, vtNumber, vtString, vtEnum):
+	case vtNullish | vtNumber | vtEnum,
+		vtNullish | vtString | vtEnum,
+		vtNullish | vtTruthyNumber | vtEnum,
+		vtNullish | vtTruthyString | vtEnum,
+		vtNullish | vtTruthyNumber | vtTruthyString | vtEnum,
+		vtNullish | vtTruthyNumber | vtString | vtEnum,
+		vtNullish | vtTruthyString | vtNumber | vtEnum,
+		vtNullish | vtNumber | vtString | vtEnum:
 		if !opts.allowNullableEnum {
 			return "conditionErrorNullableEnum"
 		}
 		return ""
-	case is(vtAny):
+	case vtAny:
 		if !opts.allowAny {
 			return "conditionErrorAny"
 		}
 		return ""
+	default:
+		return "conditionErrorOther"
 	}
-
-	return "conditionErrorOther"
 }
 
 // ----- Reporting --------------------------------------------------------
@@ -902,26 +937,46 @@ func checkArrayMethodPredicate(
 		return
 	}
 
+	// Non-async concise arrow in TypeScript with no explicit return type
+	// annotation returning a syntactic primitive boolean always infers a
+	// boolean return type.
+	if ast.IsArrowFunction(predicateNode) && !ast.IsInJSFile(predicateNode) {
+		af := predicateNode.AsArrowFunction()
+		if af.Type == nil && af.Body != nil && !ast.IsBlock(af.Body) && isAlwaysPrimitiveBoolean(af.Body) {
+			return
+		}
+	}
+
 	predicateType := utils.GetConstrainedTypeAtLocation(tc, predicateNode)
 	sigs := utils.GetCallSignatures(tc, predicateType)
 	if len(sigs) == 0 {
 		return
 	}
 
-	var collected []*checker.Type
-	for _, sig := range sigs {
-		rt := checker.Checker_getReturnTypeOfSignature(tc, sig)
+	var flat []*checker.Type
+	if len(sigs) == 1 {
+		rt := checker.Checker_getReturnTypeOfSignature(tc, sigs[0])
 		if utils.IsTypeParameter(rt) {
 			if constraint := checker.Checker_getBaseConstraintOfType(tc, rt); constraint != nil {
 				rt = constraint
 			}
 		}
-		collected = append(collected, rt)
+		flat = utils.UnionTypeParts(rt)
+	} else {
+		collected := make([]*checker.Type, 0, len(sigs))
+		for _, sig := range sigs {
+			rt := checker.Checker_getReturnTypeOfSignature(tc, sig)
+			if utils.IsTypeParameter(rt) {
+				if constraint := checker.Checker_getBaseConstraintOfType(tc, rt); constraint != nil {
+					rt = constraint
+				}
+			}
+			collected = append(collected, rt)
+		}
+		// Flatten through union constituents and dedupe.
+		flat = dedupeTypes(flatMapTypes(collected, utils.UnionTypeParts))
 	}
-
-	// Flatten through union constituents and dedupe.
-	flat := dedupeTypes(flatMapTypes(collected, utils.UnionTypeParts))
-	variants := inspectVariantTypes(tc, flat)
+	variants := inspectVariantTypes(flat)
 	reportID := determineReportType(variants, opts)
 	if reportID == "" {
 		return
@@ -1315,34 +1370,6 @@ func isBrandedBoolean(t *checker.Type) bool {
 
 // ----- Type helpers (small slice utilities, kept local so they read on the
 // page next to the variant-inspection code).
-
-func anyOf(types []*checker.Type, pred func(*checker.Type) bool) bool {
-	for _, t := range types {
-		if pred(t) {
-			return true
-		}
-	}
-	return false
-}
-
-func filterTypes(types []*checker.Type, pred func(*checker.Type) bool) []*checker.Type {
-	out := types[:0:0]
-	for _, t := range types {
-		if pred(t) {
-			out = append(out, t)
-		}
-	}
-	return out
-}
-
-func everyType(types []*checker.Type, pred func(*checker.Type) bool) bool {
-	for _, t := range types {
-		if !pred(t) {
-			return false
-		}
-	}
-	return true
-}
 
 func flatMapTypes(types []*checker.Type, mapper func(*checker.Type) []*checker.Type) []*checker.Type {
 	var out []*checker.Type

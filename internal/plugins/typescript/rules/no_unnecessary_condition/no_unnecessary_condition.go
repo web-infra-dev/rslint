@@ -562,7 +562,37 @@ var NoUnnecessaryConditionRule = rule.CreateRule(rule.Rule{
 			}
 		}
 
+		const alwaysComparableFlags = checker.TypeFlagsAny |
+			checker.TypeFlagsUnknown |
+			checker.TypeFlagsTypeParameter |
+			checker.TypeFlagsTypeVariable |
+			checker.TypeFlagsConditional
+
 		checkBoolExpressionWithLeftType := func(node *ast.Node, leftType *checker.Type, leftStatic staticValue, right *ast.Node, operator string) {
+			// When left is not a static literal/null/undefined singleton, the
+			// literal-comparison branch cannot trigger and leftFlags cannot be
+			// strictly Null or Undefined. The only remaining report path is the
+			// strictNullChecks no-overlap check where right is strictly Null or
+			// Undefined and left is not comparable to it.
+			if !leftStatic.ok {
+				if !isStrictNullChecks || isSyntacticallyNonNullish(right) {
+					return
+				}
+				var leftUnionFlags checker.TypeFlags
+				for _, part := range utils.UnionTypeParts(leftType) {
+					leftUnionFlags |= checker.Type_flags(part)
+				}
+				if leftUnionFlags&alwaysComparableFlags != 0 {
+					return
+				}
+				if (operator == "==" || operator == "!=") && leftUnionFlags&(checker.TypeFlagsNull|checker.TypeFlagsUndefined|checker.TypeFlagsVoid) != 0 {
+					return
+				}
+				if leftUnionFlags&checker.TypeFlagsNull != 0 && leftUnionFlags&(checker.TypeFlagsUndefined|checker.TypeFlagsVoid) != 0 {
+					return
+				}
+			}
+
 			rightType := getConditionType(right)
 			rightStatic := toStaticValue(rightType)
 
@@ -584,7 +614,7 @@ var NoUnnecessaryConditionRule = rule.CreateRule(rule.Rule{
 			// Workaround for TypeScript issue #37160
 			if isStrictNullChecks {
 				isComparable := func(t *checker.Type, flag checker.TypeFlags) bool {
-					flag |= checker.TypeFlagsAny | checker.TypeFlagsUnknown | checker.TypeFlagsTypeParameter | checker.TypeFlagsTypeVariable | checker.TypeFlagsConditional
+					flag |= alwaysComparableFlags
 					if operator == "==" || operator == "!=" {
 						flag |= checker.TypeFlagsNull | checker.TypeFlagsUndefined | checker.TypeFlagsVoid
 					}
@@ -684,11 +714,6 @@ var NoUnnecessaryConditionRule = rule.CreateRule(rule.Rule{
 		}
 
 		isMemberExpressionNullableOriginFromObject := func(node *ast.Node) bool {
-			prevType := utils.GetConstrainedTypeAtLocation(tc, node.Expression())
-			if !prevType.IsUnion() {
-				return false
-			}
-
 			isComputed := ast.IsElementAccessExpression(node)
 			// Match upstream's `isIdentifier(node.property)` guard: a computed
 			// access is only attributed to its object when the key is an
@@ -700,8 +725,17 @@ var NoUnnecessaryConditionRule = rule.CreateRule(rule.Rule{
 			if isComputed && !ast.IsIdentifier(ast.SkipParentheses(node.AsElementAccessExpression().ArgumentExpression)) {
 				return false
 			}
+
+			prevType := utils.GetConstrainedTypeAtLocation(tc, node.Expression())
+			if !prevType.IsUnion() || !utils.IsNullableType(prevType) {
+				return false
+			}
+
 			propName := ""
-			if !isComputed {
+			var propertyType *checker.Type
+			if isComputed {
+				propertyType = utils.GetConstrainedTypeAtLocation(tc, node.AsElementAccessExpression().ArgumentExpression)
+			} else {
 				// Use Checker_getAccessedPropertyName for correct handling of
 				// private fields (#prop) and computed properties
 				var ok bool
@@ -713,7 +747,6 @@ var NoUnnecessaryConditionRule = rule.CreateRule(rule.Rule{
 
 			isOwnNullable := utils.Some(prevType.Types(), func(partType *checker.Type) bool {
 				if isComputed {
-					propertyType := utils.GetConstrainedTypeAtLocation(tc, node.AsElementAccessExpression().ArgumentExpression)
 					return isNullablePropertyType(tc, partType, propertyType)
 				}
 				propType := tc.GetTypeOfPropertyOfType(partType, propName)
@@ -727,13 +760,13 @@ var NoUnnecessaryConditionRule = rule.CreateRule(rule.Rule{
 					return isStringOrNumber && (isNoUncheckedIndexedAccess || utils.IsNullableType(info.ValueType()))
 				})
 			})
-			return !isOwnNullable && utils.IsNullableType(prevType)
+			return !isOwnNullable
 		}
 
 		isCallExpressionNullableOriginFromCallee := func(node *ast.Node) bool {
 			callExpr := node.AsCallExpression()
 			prevType := utils.GetConstrainedTypeAtLocation(tc, callExpr.Expression)
-			if !prevType.IsUnion() {
+			if !prevType.IsUnion() || !utils.IsNullableType(prevType) {
 				return false
 			}
 			isOwnNullable := utils.Some(prevType.Types(), func(partType *checker.Type) bool {
@@ -742,18 +775,24 @@ var NoUnnecessaryConditionRule = rule.CreateRule(rule.Rule{
 					return utils.IsNullableType(checker.Checker_getReturnTypeOfSignature(tc, sig))
 				})
 			})
-			return !isOwnNullable && utils.IsNullableType(prevType)
+			return !isOwnNullable
 		}
 
 		isOptionableExpression := func(node *ast.Node) bool {
 			t := getConditionType(node)
-			isOwnNullable := true
-			if ast.IsAccessExpression(node) {
-				isOwnNullable = !isMemberExpressionNullableOriginFromObject(node)
-			} else if ast.IsCallExpression(node) {
-				isOwnNullable = !isCallExpressionNullableOriginFromCallee(node)
+			if isConditionalAlwaysNecessary(t) {
+				return true
 			}
-			return isConditionalAlwaysNecessary(t) || (isOwnNullable && utils.IsNullableType(t))
+			if !utils.IsNullableType(t) {
+				return false
+			}
+			if ast.IsAccessExpression(node) {
+				return !isMemberExpressionNullableOriginFromObject(node)
+			}
+			if ast.IsCallExpression(node) {
+				return !isCallExpressionNullableOriginFromCallee(node)
+			}
+			return true
 		}
 
 		checkOptionalChain := func(node *ast.Node, fix string) {
@@ -1084,11 +1123,49 @@ func isNullablePropertyType(tc *checker.Checker, objType *checker.Type, property
 			}
 		}
 	}
-	typeName := utils.GetTypeName(tc, propertyType)
 	indexInfos := tc.GetIndexInfosOfType(objType)
+	if len(indexInfos) == 0 {
+		return false
+	}
+	typeName := utils.GetTypeName(tc, propertyType)
 	return utils.Some(indexInfos, func(info *checker.IndexInfo) bool {
 		return utils.GetTypeName(tc, info.KeyType()) == typeName
 	})
+}
+
+// isSyntacticallyNonNullish reports whether expr's TypeScript type under
+// strictNullChecks can never be strictly `null` or `undefined`. JSDoc type
+// casts (`/** @type {null} */ (0)`) are NOT stripped.
+func isSyntacticallyNonNullish(expr *ast.Node) bool {
+	if expr == nil {
+		return false
+	}
+	if expr.Kind == ast.KindParenthesizedExpression {
+		expr = ast.SkipOuterExpressions(expr, ast.OEKParentheses|ast.OEKExcludeJSDocTypeAssertion)
+		if expr == nil {
+			return false
+		}
+	}
+	switch expr.Kind {
+	case ast.KindNumericLiteral,
+		ast.KindStringLiteral,
+		ast.KindNoSubstitutionTemplateLiteral,
+		ast.KindTemplateExpression,
+		ast.KindBigIntLiteral,
+		ast.KindTrueKeyword,
+		ast.KindFalseKeyword,
+		ast.KindRegularExpressionLiteral,
+		ast.KindObjectLiteralExpression,
+		ast.KindArrayLiteralExpression,
+		ast.KindTypeOfExpression:
+		return true
+	case ast.KindPrefixUnaryExpression:
+		switch expr.AsPrefixUnaryExpression().Operator {
+		case ast.KindMinusToken, ast.KindPlusToken, ast.KindTildeToken, ast.KindExclamationToken:
+			return true
+		}
+	}
+	return false
 }
 
 func collectReturnTypes(tc *checker.Checker, callbackType *checker.Type) []*checker.Type {

@@ -5,10 +5,18 @@
 package prefer_find
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	lintprogram "github.com/web-infra-dev/rslint/internal/program"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestPreferFindExtras(t *testing.T) {
@@ -848,5 +856,158 @@ arr.find(x => x.length > 0);
 				},
 			},
 		},
+		// Multi-level parens around the `.filter(...)` call with `[0]` and `.at(0)`.
+		{
+			Code: `
+declare const arr: string[];
+((arr.filter(x => x.length > 0)))[0];
+`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "preferFind", Line: 3, Column: 1,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: "preferFindSuggestion",
+					Output: `
+declare const arr: string[];
+((arr.find(x => x.length > 0)));
+`,
+				}},
+			}},
+		},
+		{
+			Code: `
+declare const arr: string[];
+((arr.filter(x => x.length > 0))).at(0);
+`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "preferFind", Line: 3, Column: 1,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: "preferFindSuggestion",
+					Output: `
+declare const arr: string[];
+((arr.find(x => x.length > 0)));
+`,
+				}},
+			}},
+		},
+		// Parenthesized `.filter` callee and computed `'filter' as const` key.
+		{
+			Code: `
+declare const arr: string[];
+(arr.filter)(x => x.length > 0)[0];
+`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "preferFind", Line: 3, Column: 1,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: "preferFindSuggestion",
+					Output: `
+declare const arr: string[];
+(arr.find)(x => x.length > 0);
+`,
+				}},
+			}},
+		},
+		{
+			Code: `
+declare const arr: string[];
+arr['filter' as const](x => x.length > 0)[0];
+`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "preferFind", Line: 3, Column: 1,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: "preferFindSuggestion",
+					Output: `
+declare const arr: string[];
+arr["find"](x => x.length > 0);
+`,
+				}},
+			}},
+		},
+		// Optional inner member access `arr?.filter(...)[0]` still reports.
+		{
+			Code: `
+declare const arr: string[] | undefined;
+arr?.filter(x => x.length > 0)[0];
+`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "preferFind", Line: 3, Column: 1,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: "preferFindSuggestion",
+					Output: `
+declare const arr: string[] | undefined;
+arr?.find(x => x.length > 0);
+`,
+				}},
+			}},
+		},
 	})
+}
+
+func TestPreferFindOptionalAndSymbolCast(t *testing.T) {
+	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &PreferFindRule, []rule_tester.ValidTestCase{
+		// Optional chaining on outer `[0]` or `.at(0)` must stay valid.
+		{Code: `
+declare const arr: string[];
+arr.filter(x => x.length > 0)?.[0];
+arr.filter(x => x.length > 0)?.at(0);
+`},
+		// Symbol-typed cast on literal 0 must stay valid.
+		{Code: `
+declare const arr: string[];
+arr.filter(x => x.length > 0)[0 as unknown as symbol];
+`},
+	}, nil)
+}
+
+func BenchmarkPreferFind(b *testing.B) {
+	var sb strings.Builder
+	sb.WriteString(`
+export function exercise(arr: number[], dict: Record<string, (v: number) => number>, keys: string[], idx: number) {
+  let sum = 0;
+`)
+	for i := range 120 {
+		fmt.Fprintf(&sb, "  sum += arr[%d] + arr[idx] + dict[keys[%d]](%d);\n", i%5, i%3, i)
+		fmt.Fprintf(&sb, "  sum += (arr.at(%d) ?? 0) + (arr.at(idx) ?? 0);\n", i%5)
+	}
+	sb.WriteString("  const found = arr.filter(x => x > 10)[1];\n")
+	sb.WriteString("  return sum + (found ?? 0);\n}\n")
+
+	root := fixtures.GetRootDir()
+	filePath := tspath.ResolvePath(root.Dir, "bench_prefer_find.ts")
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{filePath: sb.String()})
+	host := hostfs.CreateCompilerHost(root.Dir, fs)
+	compilerProgram, err := hostfs.CreateProgram(true, fs, root.Dir, "tsconfig.json", host)
+	if err != nil {
+		b.Fatal(err)
+	}
+	sourceFile := compilerProgram.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath))
+	lintPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
+		Programs:         []*lintprogram.Program{lintprogram.NewFromCompiler(compilerProgram)},
+		TargetsByProgram: [][]string{{sourceFile.FileName().AsString()}},
+		SingleThreaded:   true,
+		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+			return []rule.ConfiguredRule{{
+				Name:             PreferFindRule.Name,
+				Severity:         rule.SeverityError,
+				RequiresTypeInfo: true,
+				Run: func(ctx rule.RuleContext) rule.RuleListeners {
+					return PreferFindRule.Run(ctx, nil)
+				},
+			}}
+		},
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if _, err := linter.RunLinter(linter.RunLinterOptions{
+			SingleThreaded: true,
+			LintPlan:       lintPlan,
+			Consumer:       rule.DiagnosticConsumer{Demand: rule.EditDemandNone, Report: func(rule.RuleDiagnostic) {}},
+		}); err != nil {
+			b.Fatal(err)
+		}
+	}
 }

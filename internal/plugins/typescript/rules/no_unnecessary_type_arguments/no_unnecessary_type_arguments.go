@@ -45,28 +45,31 @@ var NoUnnecessaryTypeArgumentsRule = rule.CreateRule(rule.Rule{
 				}
 			}
 
-			if symbol.Declarations() == nil {
+			declarations := symbol.Declarations()
+			if len(declarations) == 0 {
 				return nil
 			}
 
-			declarations := slices.Clone(symbol.Declarations())
+			if len(declarations) > 1 {
+				declarations = slices.Clone(declarations)
 
-			nodeInTypeContext := isInTypeContext(node)
-			slices.SortFunc(declarations, func(a *ast.Node, b *ast.Node) int {
-				if !nodeInTypeContext {
-					a, b = b, a
-				}
-				res := 0
+				nodeInTypeContext := isInTypeContext(node)
+				slices.SortFunc(declarations, func(a *ast.Node, b *ast.Node) int {
+					if !nodeInTypeContext {
+						a, b = b, a
+					}
+					res := 0
 
-				if isTypeContextDeclaration(a) {
-					res -= 1
-				}
-				if isTypeContextDeclaration(b) {
-					res += 1
-				}
+					if isTypeContextDeclaration(a) {
+						res -= 1
+					}
+					if isTypeContextDeclaration(b) {
+						res += 1
+					}
 
-				return res
-			})
+					return res
+				})
+			}
 
 			for _, decl := range declarations {
 				if ast.IsTypeAliasDeclaration(decl) || ast.IsInterfaceDeclaration(decl) || ast.IsClassLike(decl) {
@@ -163,6 +166,20 @@ var NoUnnecessaryTypeArgumentsRule = rule.CreateRule(rule.Rule{
 
 		}
 
+		checkWithType := func(node *ast.Node, nodeName *ast.Node, typeArgs *ast.NodeList) {
+			if typeArgs == nil || len(typeArgs.Nodes) == 0 || utils.IsJSDocSyntaxNode(typeArgs.Nodes[len(typeArgs.Nodes)-1]) {
+				return
+			}
+			checkArgsAndParameters(typeArgs, getTypeParametersFromType(node, nodeName))
+		}
+
+		checkWithCall := func(node *ast.Node, typeArgs *ast.NodeList) {
+			if typeArgs == nil || len(typeArgs.Nodes) == 0 || utils.IsJSDocSyntaxNode(typeArgs.Nodes[len(typeArgs.Nodes)-1]) {
+				return
+			}
+			checkArgsAndParameters(typeArgs, getTypeParametersFromCall(node))
+		}
+
 		return rule.RuleListeners{
 			ast.KindExpressionWithTypeArguments: func(node *ast.Node) {
 				// TypeScript instantiation expressions (e.g. `const Bar = Foo<number>;`)
@@ -172,32 +189,32 @@ var NoUnnecessaryTypeArgumentsRule = rule.CreateRule(rule.Rule{
 					return
 				}
 				expr := node.AsExpressionWithTypeArguments()
-				checkArgsAndParameters(expr.TypeArguments, getTypeParametersFromType(node, expr.Expression))
+				checkWithType(node, expr.Expression, expr.TypeArguments)
 			},
 			ast.KindTypeReference: func(node *ast.Node) {
 				expr := node.AsTypeReferenceNode()
-				checkArgsAndParameters(expr.TypeArguments, getTypeParametersFromType(node, expr.TypeName))
+				checkWithType(node, expr.TypeName, expr.TypeArguments)
 			},
 
 			ast.KindCallExpression: func(node *ast.Node) {
 				expr := node.AsCallExpression()
-				checkArgsAndParameters(expr.TypeArguments, getTypeParametersFromCall(node))
+				checkWithCall(node, expr.TypeArguments)
 			},
 			ast.KindNewExpression: func(node *ast.Node) {
 				expr := node.AsNewExpression()
-				checkArgsAndParameters(expr.TypeArguments, getTypeParametersFromCall(node))
+				checkWithCall(node, expr.TypeArguments)
 			},
 			ast.KindTaggedTemplateExpression: func(node *ast.Node) {
 				expr := node.AsTaggedTemplateExpression()
-				checkArgsAndParameters(expr.TypeArguments, getTypeParametersFromCall(node))
+				checkWithCall(node, expr.TypeArguments)
 			},
 			ast.KindJsxOpeningElement: func(node *ast.Node) {
 				expr := node.AsJsxOpeningElement()
-				checkArgsAndParameters(expr.TypeArguments, getTypeParametersFromCall(node))
+				checkWithCall(node, expr.TypeArguments)
 			},
 			ast.KindJsxSelfClosingElement: func(node *ast.Node) {
 				expr := node.AsJsxSelfClosingElement()
-				checkArgsAndParameters(expr.TypeArguments, getTypeParametersFromCall(node))
+				checkWithCall(node, expr.TypeArguments)
 			},
 		}
 	},

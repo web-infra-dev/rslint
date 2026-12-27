@@ -182,13 +182,16 @@ var PreferFindRule = rule.CreateRule(rule.Rule{
 					return nil
 				}
 				object = pae.Expression
+				if !couldBeArrayFilterExpression(object) {
+					return nil
+				}
 			case ast.KindElementAccessExpression:
 				eae := callee.AsElementAccessExpression()
 				if eae.QuestionDotToken != nil {
 					return nil
 				}
 				arg := eae.ArgumentExpression
-				if arg == nil {
+				if arg == nil || !couldBeArrayFilterExpression(eae.Expression) {
 					return nil
 				}
 				strVal, ok := resolveStaticString(ctx, arg)
@@ -203,22 +206,6 @@ var PreferFindRule = rule.CreateRule(rule.Rule{
 				return nil
 			}
 			return object
-		}
-
-		// isMemberAccessOfZero returns true for `<obj>[0]`, `<obj>['0']`,
-		// ``<obj>[`0`]`` and `<obj>[zeroVar]`-style accesses (non-optional).
-		// `<obj>?.[0]` is excluded because upstream specifically guards
-		// against rewriting the optional form (the autofix would change
-		// semantics).
-		isMemberAccessOfZero := func(node *ast.Node) bool {
-			eae := node.AsElementAccessExpression()
-			if eae == nil {
-				return false
-			}
-			if eae.QuestionDotToken != nil {
-				return false
-			}
-			return isTreatedAsZeroByMemberAccess(ctx, eae.ArgumentExpression)
 		}
 
 		buildSuggestion := func(object *ast.Node, flagged *ast.Node, filters []filterExpressionData) []rule.RuleFix {
@@ -266,23 +253,84 @@ var PreferFindRule = rule.CreateRule(rule.Rule{
 			// uses ElementAccessExpression for what ESTree calls
 			// `MemberExpression[computed=true]`.
 			ast.KindElementAccessExpression: func(node *ast.Node) {
-				if !isMemberAccessOfZero(node) {
-					return
-				}
 				eae := node.AsElementAccessExpression()
-				object := eae.Expression
-				if object == nil {
+				if eae == nil || eae.QuestionDotToken != nil || eae.Expression == nil {
 					return
 				}
-				filters := parseArrayFilterExpressions(object)
+				// Check the syntactic `<obj>.filter(...)` receiver shape first so
+				// ordinary bracket accesses skip symbol/type queries entirely.
+				if !couldBeArrayFilterExpression(eae.Expression) {
+					return
+				}
+				if !isTreatedAsZeroByMemberAccess(ctx, eae.ArgumentExpression) {
+					return
+				}
+				filters := parseArrayFilterExpressions(eae.Expression)
 				if len(filters) == 0 {
 					return
 				}
-				report(node, object, filters)
+				report(node, eae.Expression, filters)
 			},
 		}
 	},
 })
+
+// couldBeArrayFilterExpression is a zero-allocation syntactic pre-check that
+// mirrors the AST shapes accepted by parseArrayFilterExpressions (parens,
+// comma sequences, conditionals, and non-optional `.filter(...)` /
+// `['filter'](...)` / `[ident](...)` calls) without touching the type checker.
+func couldBeArrayFilterExpression(expression *ast.Node) bool {
+	node := ast.SkipParentheses(expression)
+	if node == nil {
+		return false
+	}
+
+	switch node.Kind {
+	case ast.KindBinaryExpression:
+		bin := node.AsBinaryExpression()
+		if bin.OperatorToken != nil && bin.OperatorToken.Kind == ast.KindCommaToken {
+			return couldBeArrayFilterExpression(bin.Right)
+		}
+		return false
+	case ast.KindConditionalExpression:
+		cond := node.AsConditionalExpression()
+		return couldBeArrayFilterExpression(cond.WhenTrue) && couldBeArrayFilterExpression(cond.WhenFalse)
+	case ast.KindCallExpression:
+		call := node.AsCallExpression()
+		if call.QuestionDotToken != nil {
+			return false
+		}
+		callee := ast.SkipParentheses(call.Expression)
+		if callee == nil {
+			return false
+		}
+		switch callee.Kind {
+		case ast.KindPropertyAccessExpression:
+			pae := callee.AsPropertyAccessExpression()
+			name := pae.Name()
+			return pae.Expression != nil && name != nil && name.Kind == ast.KindIdentifier && name.AsIdentifier().Text == "filter"
+		case ast.KindElementAccessExpression:
+			eae := callee.AsElementAccessExpression()
+			if eae.Expression == nil || eae.ArgumentExpression == nil {
+				return false
+			}
+			arg := ast.SkipOuterExpressions(eae.ArgumentExpression, ast.OEKAll)
+			if arg == nil {
+				return false
+			}
+			switch arg.Kind {
+			case ast.KindStringLiteral:
+				return arg.AsStringLiteral().Text == "filter"
+			case ast.KindNoSubstitutionTemplateLiteral:
+				return arg.AsNoSubstitutionTemplateLiteral().Text == "filter"
+			case ast.KindIdentifier:
+				return true
+			}
+			return false
+		}
+	}
+	return false
+}
 
 // isArrayish mirrors upstream's helper of the same name: returns true when
 // every non-null/undefined union constituent is an Array or Tuple type (or an
@@ -383,10 +431,11 @@ func isTreatedAsZeroByArrayAt(ctx rule.RuleContext, node *ast.Node) bool {
 // via the standard helpers so `0x0`, `0o0`, `0.0`, `0n`, `-0n` all canonicalize
 // to "0".
 func resolveStaticString(ctx rule.RuleContext, node *ast.Node) (string, bool) {
-	return resolveStaticStringRec(ctx, node, map[*ast.Symbol]bool{})
+	var seen map[*ast.Symbol]bool
+	return resolveStaticStringRec(ctx, node, &seen)
 }
 
-func resolveStaticStringRec(ctx rule.RuleContext, node *ast.Node, seen map[*ast.Symbol]bool) (string, bool) {
+func resolveStaticStringRec(ctx rule.RuleContext, node *ast.Node, seen *map[*ast.Symbol]bool) (string, bool) {
 	if node == nil {
 		return "", false
 	}
@@ -455,10 +504,11 @@ func resolveStaticStringRec(ctx rule.RuleContext, node *ast.Node, seen map[*ast.
 // math.NaN()/math.Inf(...). Returns ok=false for non-numeric resolvable
 // values (strings) — the caller should fall back to resolveStaticString.
 func resolveStaticNumber(ctx rule.RuleContext, node *ast.Node) (float64, bool) {
-	return resolveStaticNumberRec(ctx, node, map[*ast.Symbol]bool{})
+	var seen map[*ast.Symbol]bool
+	return resolveStaticNumberRec(ctx, node, &seen)
 }
 
-func resolveStaticNumberRec(ctx rule.RuleContext, node *ast.Node, seen map[*ast.Symbol]bool) (float64, bool) {
+func resolveStaticNumberRec(ctx rule.RuleContext, node *ast.Node, seen *map[*ast.Symbol]bool) (float64, bool) {
 	if node == nil {
 		return 0, false
 	}
@@ -513,15 +563,21 @@ func resolveStaticNumberRec(ctx rule.RuleContext, node *ast.Node, seen map[*ast.
 // that resolves (via the type checker) to a `const` variable declaration.
 // Returns nil for non-const bindings, declarations without initializers, and
 // cycles (e.g. `const a = a`).
-func resolveConstInitializer(ctx rule.RuleContext, idNode *ast.Node, seen map[*ast.Symbol]bool) *ast.Node {
+func resolveConstInitializer(ctx rule.RuleContext, idNode *ast.Node, seen *map[*ast.Symbol]bool) *ast.Node {
 	if ctx.TypeChecker == nil {
 		return nil
 	}
 	sym := ctx.TypeChecker.GetSymbolAtLocation(idNode)
-	if sym == nil || seen[sym] {
+	if sym == nil {
 		return nil
 	}
-	seen[sym] = true
+	if *seen == nil {
+		*seen = map[*ast.Symbol]bool{sym: true}
+	} else if (*seen)[sym] {
+		return nil
+	} else {
+		(*seen)[sym] = true
+	}
 	if sym.Declarations() == nil {
 		return nil
 	}

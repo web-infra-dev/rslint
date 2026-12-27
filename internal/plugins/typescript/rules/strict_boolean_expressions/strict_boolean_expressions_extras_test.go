@@ -8,10 +8,18 @@
 package strict_boolean_expressions
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	lintprogram "github.com/web-infra-dev/rslint/internal/program"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestStrictBooleanExpressionsExtras(t *testing.T) {
@@ -2079,4 +2087,297 @@ if (tag` + "`hi`" + ` !== "") {}`},
 			}},
 		},
 	})
+}
+
+func TestStrictBooleanExpressionsFastPathEdgeCases(t *testing.T) {
+	allStrict := map[string]any{
+		"allowString":          false,
+		"allowNumber":          false,
+		"allowNullableObject":  false,
+		"allowNullableBoolean": false,
+		"allowNullableString":  false,
+		"allowNullableNumber":  false,
+		"allowNullableEnum":    false,
+		"allowAny":             false,
+	}
+	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &StrictBooleanExpressionsRule, []rule_tester.ValidTestCase{
+		// Every syntactic primitive boolean form stays valid even with all allow* options disabled.
+		{
+			Code: `
+declare const a: number;
+declare const b: number;
+declare const o: { k?: number };
+declare const x: unknown;
+declare const flag: boolean;
+if (a === b) {}
+if (a !== b) {}
+if (a == b) {}
+if (a != b) {}
+if (a < b) {}
+if (a <= b) {}
+if (a > b) {}
+if (a >= b) {}
+if (x instanceof Error) {}
+if ('k' in o) {}
+if (delete o.k) {}
+if (!flag) {}
+if (!!flag) {}
+if (((a === b))) {}
+if (true) {}
+if (false) {}
+`,
+			Options: allStrict,
+		},
+		// Concise arrow array predicates returning syntactic primitive booleans.
+		{
+			Code: `
+declare const numbers: number[];
+numbers.filter(x => x === 1);
+numbers.some(x => x > 0);
+numbers.every(x => (x !== 0));
+numbers.find(x => !(x < 0));
+`,
+			Options: allStrict,
+		},
+		// Overloaded predicate callback where both overloads return `true` (dedupes to truthy boolean).
+		{
+			Code: `
+interface AlwaysTrue {
+  (x: number): true;
+  (x: string): true;
+}
+declare const pred: AlwaysTrue;
+[1, 2].filter(pred);
+`,
+			Options: allStrict,
+		},
+		// Zero-arg calls and dynamic import never trigger assertion checks.
+		{
+			Code: `
+declare function assert0(): void;
+assert0();
+import('./missing');
+`,
+			Options: allStrict,
+		},
+		// strictNullChecks: false opt-in stays clean on primitive booleans.
+		{
+			Code: `
+declare const a: number;
+declare const b: number;
+if (a === b) {}
+if (!(a < b)) {}
+`,
+			TSConfig: "tsconfig.strict-with-null-checks-off.json",
+			Options:  map[string]any{"allowRuleToRunWithoutStrictNullChecksIKnowWhatIAmDoing": true},
+		},
+		// JS `with` statement control: allowAny: true accepts errorType/any for both `===` and `assert(...)`.
+		{
+			Code: `/** @param {unknown} x
+ * @returns {asserts x}
+ */
+function assert(x) {}
+
+function check(record) {
+  with (record) {
+    if (value === 1) return;
+    assert(value);
+  }
+}
+`,
+			FileName: "with_control.js",
+			TSConfig: "tsconfig.allow-js-legacy-module-detection.json",
+			Options:  map[string]any{"allowAny": true},
+		},
+	}, []rule_tester.InvalidTestCase{
+		// Negation fast path still inspects operand of `!` via UnaryExpression listener.
+		{
+			Code:    "declare const s: string | null;\nif (!s) {}",
+			Options: allStrict,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "conditionErrorNullableString", Line: 2, Column: 6,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+					{MessageId: "conditionFixCompareNullish", Output: "declare const s: string | null;\nif (s == null) {}"},
+					{MessageId: "conditionFixDefaultEmptyString", Output: "declare const s: string | null;\nif (!(s ?? \"\")) {}"},
+					{MessageId: "conditionFixCastBoolean", Output: "declare const s: string | null;\nif (!Boolean(s)) {}"},
+				},
+			}},
+		},
+		// Array predicate concise arrow `!x` still checks `x` inside `!x`.
+		{
+			Code:    "declare const arr: (string | null)[];\narr.filter(x => !x);",
+			Options: allStrict,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "conditionErrorNullableString", Line: 2, Column: 18,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+					{MessageId: "conditionFixCompareNullish", Output: "declare const arr: (string | null)[];\narr.filter(x => x == null);"},
+					{MessageId: "conditionFixDefaultEmptyString", Output: "declare const arr: (string | null)[];\narr.filter(x => !(x ?? \"\"));"},
+					{MessageId: "conditionFixCastBoolean", Output: "declare const arr: (string | null)[];\narr.filter(x => !Boolean(x));"},
+				},
+			}},
+		},
+		// Explicit `: any` return annotation on concise boolean arrow MUST still report.
+		{
+			Code:    "[1, 2].filter((x): any => x === 1);",
+			Options: allStrict,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "conditionErrorAny", Line: 1, Column: 15,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+					{MessageId: "conditionFixCastBoolean", Output: "[1, 2].filter((x): any => Boolean((x === 1)));"},
+				},
+			}},
+		},
+		// Async concise boolean arrow MUST still report predicateCannotBeAsync.
+		{
+			Code:    "[1, 2].filter(async x => x === 1);",
+			Options: allStrict,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "predicateCannotBeAsync", Line: 1, Column: 15,
+			}},
+		},
+		// Overloaded assertion function: assertion overload still triggers.
+		{
+			Code: `
+declare function check(x: number): void;
+declare function check(x: string | null): asserts x;
+declare const s: string | null;
+check(1);
+check(s);
+`,
+			Options: allStrict,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "conditionErrorNullableString", Line: 6, Column: 7,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+					{MessageId: "conditionFixCompareNullish", Output: "\ndeclare function check(x: number): void;\ndeclare function check(x: string | null): asserts x;\ndeclare const s: string | null;\ncheck(1);\ncheck(s != null);\n"},
+					{MessageId: "conditionFixDefaultEmptyString", Output: "\ndeclare function check(x: number): void;\ndeclare function check(x: string | null): asserts x;\ndeclare const s: string | null;\ncheck(1);\ncheck(s ?? \"\");\n"},
+					{MessageId: "conditionFixCastBoolean", Output: "\ndeclare function check(x: number): void;\ndeclare function check(x: string | null): asserts x;\ndeclare const s: string | null;\ncheck(1);\ncheck(Boolean(s));\n"},
+				},
+			}},
+		},
+		// JS `with` statement: TypeScript returns errorType (treated as `any`) for
+		// expressions inside `with` while still resolving `assert(value)` to `asserts x`.
+		// Both `value === 1` and `assert(value)` must report `conditionErrorAny`.
+		{
+			Code: `/** @param {unknown} x
+ * @returns {asserts x}
+ */
+function assert(x) {}
+
+function check(record) {
+  with (record) {
+    if (value === 1) return;
+    assert(value);
+  }
+}
+`,
+			FileName: "with_errors.js",
+			TSConfig: "tsconfig.allow-js-legacy-module-detection.json",
+			Options:  map[string]any{"allowAny": false},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "conditionErrorAny", Line: 8, Column: 9,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{
+							MessageId: "conditionFixCastBoolean",
+							Output: `/** @param {unknown} x
+ * @returns {asserts x}
+ */
+function assert(x) {}
+
+function check(record) {
+  with (record) {
+    if (Boolean((value === 1))) return;
+    assert(value);
+  }
+}
+`,
+						},
+					},
+				},
+				{
+					MessageId: "conditionErrorAny", Line: 9, Column: 12,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{
+							MessageId: "conditionFixCastBoolean",
+							Output: `/** @param {unknown} x
+ * @returns {asserts x}
+ */
+function assert(x) {}
+
+function check(record) {
+  with (record) {
+    if (value === 1) return;
+    assert(Boolean(value));
+  }
+}
+`,
+						},
+					},
+				},
+			},
+		},
+	})
+}
+
+func BenchmarkStrictBooleanExpressions(b *testing.B) {
+	var sb strings.Builder
+	sb.WriteString(`
+function helper<T>(a: T, b: number, c: string) { return a; }
+function compute(x: number, y: number) { return x + y; }
+declare function overloaded(a: number): number;
+declare function overloaded(a: string): string;
+declare function overloaded(a: boolean): boolean;
+export function exercise(items: number[], n: number, s: string, flag: boolean, maybe: string | null) {
+  let out = 0;
+`)
+	for i := range 80 {
+		fmt.Fprintf(&sb, "  if (n === %d || n < %d || !flag || (s !== 'x%d' && n >= 0)) { out += compute(n, %d); }\n", i, i+5, i, i)
+		fmt.Fprintf(&sb, "  const v%d = helper(items, %d, s);\n", i, i)
+		fmt.Fprintf(&sb, "  const o%d = overloaded(%d);\n", i, i)
+		fmt.Fprintf(&sb, "  if (maybe !== null && o%d > 0) { out += v%d.length; }\n", i, i)
+	}
+	for i := range 20 {
+		fmt.Fprintf(&sb, "  out += items.filter(x => x > %d).length + (items.some(x => x === %d) ? 1 : 0);\n", i, i)
+	}
+	sb.WriteString("  return out;\n}\n")
+
+	root := fixtures.GetRootDir()
+	filePath := tspath.ResolvePath(root.Dir, "bench_strict_boolean_expressions.ts")
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{filePath: sb.String()})
+	host := hostfs.CreateCompilerHost(root.Dir, fs)
+	compilerProgram, err := hostfs.CreateProgram(true, fs, root.Dir, "tsconfig.json", host)
+	if err != nil {
+		b.Fatal(err)
+	}
+	sourceFile := compilerProgram.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath))
+	lintPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
+		Programs:         []*lintprogram.Program{lintprogram.NewFromCompiler(compilerProgram)},
+		TargetsByProgram: [][]string{{sourceFile.FileName().AsString()}},
+		SingleThreaded:   true,
+		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+			return []rule.ConfiguredRule{{
+				Name:             StrictBooleanExpressionsRule.Name,
+				Severity:         rule.SeverityError,
+				RequiresTypeInfo: true,
+				Run: func(ctx rule.RuleContext) rule.RuleListeners {
+					return StrictBooleanExpressionsRule.Run(ctx, nil)
+				},
+			}}
+		},
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if _, err := linter.RunLinter(linter.RunLinterOptions{
+			SingleThreaded: true,
+			LintPlan:       lintPlan,
+			Consumer:       rule.DiagnosticConsumer{Demand: rule.EditDemandNone, Report: func(rule.RuleDiagnostic) {}},
+		}); err != nil {
+			b.Fatal(err)
+		}
+	}
 }
