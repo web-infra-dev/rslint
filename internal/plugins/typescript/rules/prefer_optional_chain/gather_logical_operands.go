@@ -52,13 +52,14 @@ const (
 )
 
 type Operand struct {
-	Node           *ast.Node
-	ComparedNode   *ast.Node // the node being compared (e.g., `foo` in `foo != null`)
-	ComparisonType NullishComparisonType
-	Validity       OperandValidity
-	IsYoda         bool
-	IsTypeof       bool // whether this was a typeof check (typeof x !== 'undefined')
-	UsesNull       bool // for != / == comparisons, whether null was used (vs undefined)
+	Node                  *ast.Node
+	ComparedNode          *ast.Node // the node being compared (e.g., `foo` in `foo != null`)
+	ComparisonType        NullishComparisonType
+	Validity              OperandValidity
+	IsYoda                bool
+	IsTypeof              bool // whether this was a typeof check (typeof x !== 'undefined')
+	UsesNull              bool // for != / == comparisons, whether null was used (vs undefined)
+	NeedsBooleanTypeCheck bool // deferred isValidBooleanCheckType check for non-last boolean guards
 
 	// For OperandLast only: the expression ComparedNode is compared against,
 	// and the operator joining them.
@@ -95,28 +96,9 @@ func (a *OperandAnalyzer) GatherLogicalOperands(node *ast.Node) ([]Operand, ast.
 	operands := a.operands
 
 	// The last operand in the chain is not used as a guard — it's the chain
-	// target — so re-classify it without the boolean-check type restriction
-	// that only makes sense for a guard.
+	// target — so it is never subject to the boolean-check type restriction.
 	if len(operands) >= 2 {
-		last := &operands[len(operands)-1]
-		if last.Validity == OperandInvalid {
-			raw := ast.SkipParentheses(last.Node)
-			if operator == ast.KindBarBarToken && ast.IsPrefixUnaryExpression(raw) {
-				prefix := raw.AsPrefixUnaryExpression()
-				if prefix.Operator == ast.KindExclamationToken {
-					inner := ast.SkipParentheses(prefix.Operand)
-					if isValidChainTarget(inner, true) {
-						last.ComparedNode = inner
-						last.ComparisonType = ComparisonNotBoolean
-						last.Validity = OperandValid
-					}
-				}
-			} else if operator == ast.KindAmpersandAmpersandToken && isValidChainTarget(raw, true) {
-				last.ComparedNode = raw
-				last.ComparisonType = ComparisonBoolean
-				last.Validity = OperandValid
-			}
-		}
+		operands[len(operands)-1].NeedsBooleanTypeCheck = false
 	}
 
 	return operands, operator
@@ -152,65 +134,59 @@ func (a *OperandAnalyzer) flattenLogicalOperands(node *ast.Node, operator ast.Ki
 func (a *OperandAnalyzer) classifyOperand(node *ast.Node, chainOperator ast.Kind) Operand {
 	raw := ast.SkipParentheses(node)
 
-	// Handle `!expr` for || chains (DeMorgan)
+	// Handle `!expr` for || chains (DeMorgan). Defer the TypeChecker check
+	// until the syntactic run is known to contain at least one subset pair.
 	if chainOperator == ast.KindBarBarToken && ast.IsPrefixUnaryExpression(raw) {
 		prefix := raw.AsPrefixUnaryExpression()
 		if prefix.Operator == ast.KindExclamationToken {
 			inner := ast.SkipParentheses(prefix.Operand)
 			if isValidChainTarget(inner, true) {
-				if a.isValidBooleanCheckType(inner) {
-					return Operand{
-						Node:           node,
-						ComparedNode:   inner,
-						ComparisonType: ComparisonNotBoolean,
-						Validity:       OperandValid,
-					}
+				return Operand{
+					Node:                  node,
+					ComparedNode:          inner,
+					ComparisonType:        ComparisonNotBoolean,
+					Validity:              OperandValid,
+					NeedsBooleanTypeCheck: true,
 				}
 			}
 		}
 	}
 
-	// Handle comparison expressions: x != null, x !== undefined, etc.
+	// Handle binary comparisons: nullish checks, typeof checks, and trailing
+	// comparisons against arbitrary values. Binary expressions are never valid
+	// bare chain targets, so all binary forms can return from one branch.
 	if ast.IsBinaryExpression(raw) {
 		bin := raw.AsBinaryExpression()
-		result, ok := a.classifyComparisonOperand(bin, chainOperator)
-		if ok {
+		if result, ok := a.classifyComparisonOperand(bin, chainOperator); ok {
 			return result
 		}
-	}
-
-	// Handle typeof x !== 'undefined'
-	if ast.IsBinaryExpression(raw) {
-		bin := raw.AsBinaryExpression()
-		result, ok := a.classifyTypeofOperand(bin, chainOperator)
-		if ok {
+		if result, ok := a.classifyTypeofOperand(bin, chainOperator); ok {
 			return result
 		}
-	}
-
-	// Handle bare truthy check: `x` in && chain
-	if chainOperator == ast.KindAmpersandAmpersandToken && isValidChainTarget(raw, true) {
-		if a.isValidBooleanCheckType(raw) {
-			return Operand{
-				Node:           node,
-				ComparedNode:   raw,
-				ComparisonType: ComparisonBoolean,
-				Validity:       OperandValid,
-			}
-		}
-	}
-
-	// Handle `x.y != something` — a comparison against an arbitrary value.
-	// A comparison against `'undefined'` is only a nullish check with typeof,
-	// which was already handled above, so it never reaches this point valid.
-	if ast.IsBinaryExpression(raw) {
-		bin := raw.AsBinaryExpression()
+		// Handle `x.y != something` — a comparison against an arbitrary value.
+		// A comparison against `'undefined'` is only a nullish check with typeof,
+		// which was already handled above, so it never reaches this point valid.
 		if !isUndefinedStringLiteral(ast.SkipParentheses(bin.Left)) &&
 			!isUndefinedStringLiteral(ast.SkipParentheses(bin.Right)) {
-			result, ok := classifyLastChainOperand(bin)
-			if ok {
+			if result, ok := classifyLastChainOperand(bin); ok {
 				return result
 			}
+		}
+		return Operand{
+			Node:     node,
+			Validity: OperandInvalid,
+		}
+	}
+
+	// Handle bare truthy check: `x` in && chain. Defer the TypeChecker check
+	// until the syntactic run is known to contain at least one subset pair.
+	if chainOperator == ast.KindAmpersandAmpersandToken && isValidChainTarget(raw, true) {
+		return Operand{
+			Node:                  node,
+			ComparedNode:          raw,
+			ComparisonType:        ComparisonBoolean,
+			Validity:              OperandValid,
+			NeedsBooleanTypeCheck: true,
 		}
 	}
 
@@ -473,37 +449,8 @@ func isUndefinedStringLiteral(node *ast.Node) bool {
 	return ast.IsStringLiteral(node) && node.Text() == "undefined"
 }
 
-// isValidBooleanCheckType reports whether a truthiness check on this node can
-// stand in for a nullish guard. It rejects types that a chain would not narrow
-// the same way, and types the check* options have opted out of.
-func (a *OperandAnalyzer) isValidBooleanCheckType(node *ast.Node) bool {
-	if a.ctx.TypeChecker == nil {
-		return true
-	}
-
-	t := a.ctx.TypeChecker.GetTypeAtLocation(node)
-	if t == nil {
-		return true
-	}
-
-	// Intersection members are compared individually, so `({a: string} & {b: string}) | null`
-	// is judged by its object parts rather than by the intersection as a whole.
-	var parts []*checker.Type
-	for _, part := range utils.UnionTypeParts(t) {
-		parts = append(parts, utils.IntersectionTypeParts(part)...)
-	}
-
-	// A falsy literal (false, 0, '', 0n) means the check narrows out a
-	// non-nullish falsy value rather than guarding against null/undefined, so
-	// `declare const x: false | {a: string}; x && x.a` must stay as it is.
-	for _, part := range parts {
-		if isFalsyLiteralType(part) {
-			return false
-		}
-	}
-
+func buildAllowedBooleanCheckFlags(opts PreferOptionalChainOptions) checker.TypeFlags {
 	allowed := checker.TypeFlagsNull | checker.TypeFlagsUndefined | checker.TypeFlagsObject
-	opts := a.opts
 	if opts.CheckAny {
 		allowed |= checker.TypeFlagsAny
 	}
@@ -522,13 +469,57 @@ func (a *OperandAnalyzer) isValidBooleanCheckType(node *ast.Node) bool {
 	if opts.CheckBigInt {
 		allowed |= checker.TypeFlagsBigIntLike
 	}
+	return allowed
+}
 
-	for _, part := range parts {
-		if checker.Type_flags(part)&allowed == 0 {
-			return false
-		}
+func isValidBooleanCheckLeaf(part *checker.Type, allowed checker.TypeFlags) bool {
+	// A falsy literal (false, 0, '', 0n) means the check narrows out a
+	// non-nullish falsy value rather than guarding against null/undefined, so
+	// `declare const x: false | {a: string}; x && x.a` must stay as it is.
+	if isFalsyLiteralType(part) {
+		return false
 	}
-	return true
+	return checker.Type_flags(part)&allowed != 0
+}
+
+// isValidBooleanCheckConstituent checks a union constituent directly without
+// allocating intermediate slices. Intersection members are compared
+// individually, so `({a: string} & {b: string}) | null` is judged by its
+// object parts rather than by the intersection as a whole.
+func isValidBooleanCheckConstituent(t *checker.Type, allowed checker.TypeFlags) bool {
+	if utils.IsIntersectionType(t) {
+		for _, part := range t.Types() {
+			if !isValidBooleanCheckLeaf(part, allowed) {
+				return false
+			}
+		}
+		return true
+	}
+	return isValidBooleanCheckLeaf(t, allowed)
+}
+
+// isValidBooleanCheckType reports whether a truthiness check on this node can
+// stand in for a nullish guard. It rejects types that a chain would not narrow
+// the same way, and types the check* options have opted out of.
+func isValidBooleanCheckType(tc *checker.Checker, node *ast.Node, allowed checker.TypeFlags) bool {
+	if tc == nil {
+		return true
+	}
+
+	t := tc.GetTypeAtLocation(node)
+	if t == nil {
+		return true
+	}
+
+	if utils.IsUnionType(t) {
+		for _, part := range t.AsUnionType().Types() {
+			if !isValidBooleanCheckConstituent(part, allowed) {
+				return false
+			}
+		}
+		return true
+	}
+	return isValidBooleanCheckConstituent(t, allowed)
 }
 
 func isValidChainTarget(node *ast.Node, allowIdentifier bool) bool {

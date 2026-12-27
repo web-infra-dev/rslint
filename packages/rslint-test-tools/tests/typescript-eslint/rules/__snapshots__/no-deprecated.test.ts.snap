@@ -1608,7 +1608,7 @@ exports[`no-deprecated > invalid 50`] = `
 exports[`no-deprecated > invalid 51`] = `
 {
   "code": "
-        type A = () => {
+        export type A = () => {
           /** @deprecated */
           b: string;
         };
