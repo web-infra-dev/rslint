@@ -9,9 +9,14 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/fstest"
+	"time"
+	"unsafe"
+	"weak"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
@@ -664,30 +669,30 @@ func TestPlainRelativeFileFastPathParity(t *testing.T) {
 
 	const root = "/rel-fast-path"
 	initial := map[string]string{
-		root + "/package.json":                          `{"name":"app","exports":{".":"./src/a.ts"}}`,
-		root + "/src/a.ts":                              "export {};",
-		root + "/src/package.json":                      `{"name":"nested"}`,
-		root + "/src/package.ts":                        "export const pkg = 1;",
-		root + "/src/util.ts":                           "export {};",
-		root + "/src/util.js":                           "export {};",
-		root + "/src/only-ts.ts":                        "export {};",
-		root + "/src/only-js.js":                        "export {};",
-		root + "/src/exact-no-ext":                      "export {};",
-		root + "/src/style.css":                         "body {}",
-		root + "/src/types.d.ts":                        "export type T = 1;",
-		root + "/src/types.ts":                          "export const t = 1;",
-		root + "/src/multi.test.ts":                     "export {};",
-		root + "/src/double.ts.js":                      "export {};",
-		root + "/src/dir-only/package.json":             `{"main":"./entry.js"}`,
-		root + "/src/dir-only/entry.js":                 "export {};",
-		root + "/src/dir-and-file.js":                   "export {};",
-		root + "/src/dir-and-file/package.json":         `{"main":"./inner.js"}`,
-		root + "/src/dir-and-file/inner.js":             "export {};",
-		root + "/src/index.js":                          "export {};",
-		root + "/shared/helper.tsx":                     "export {};",
-		root + "/node_modules/bad-pkg/package.json":     `{invalid`,
-		root + "/node_modules/bad-pkg/ok.js":            "export {};",
-		root + "/node_modules/bad-pkg/importer.js":      "export {};",
+		root + "/package.json":                      `{"name":"app","exports":{".":"./src/a.ts"}}`,
+		root + "/src/a.ts":                          "export {};",
+		root + "/src/package.json":                  `{"name":"nested"}`,
+		root + "/src/package.ts":                    "export const pkg = 1;",
+		root + "/src/util.ts":                       "export {};",
+		root + "/src/util.js":                       "export {};",
+		root + "/src/only-ts.ts":                    "export {};",
+		root + "/src/only-js.js":                    "export {};",
+		root + "/src/exact-no-ext":                  "export {};",
+		root + "/src/style.css":                     "body {}",
+		root + "/src/types.d.ts":                    "export type T = 1;",
+		root + "/src/types.ts":                      "export const t = 1;",
+		root + "/src/multi.test.ts":                 "export {};",
+		root + "/src/double.ts.js":                  "export {};",
+		root + "/src/dir-only/package.json":         `{"main":"./entry.js"}`,
+		root + "/src/dir-only/entry.js":             "export {};",
+		root + "/src/dir-and-file.js":               "export {};",
+		root + "/src/dir-and-file/package.json":     `{"main":"./inner.js"}`,
+		root + "/src/dir-and-file/inner.js":         "export {};",
+		root + "/src/index.js":                      "export {};",
+		root + "/shared/helper.tsx":                 "export {};",
+		root + "/node_modules/bad-pkg/package.json": `{invalid`,
+		root + "/node_modules/bad-pkg/ok.js":        "export {};",
+		root + "/node_modules/bad-pkg/importer.js":  "export {};",
 	}
 
 	fsys := newCountingOverlayFS(initial)
@@ -862,6 +867,189 @@ func TestPlainRelativeFileFastPathParity(t *testing.T) {
 			t.Fatalf("PreserveSymlinks=true: got %+v, want %q", gotPreserved, normLink)
 		}
 	})
+}
+
+type cloningReadFS struct {
+	*countingOverlayFS
+}
+
+func (f cloningReadFS) ReadFile(path tspath.RootedFilePath) (string, bool) {
+	text, ok := f.countingOverlayFS.ReadFile(path)
+	if !ok {
+		return "", false
+	}
+	return strings.Clone(text), true
+}
+
+func TestRootUniverseSharesResolutionCacheWithoutPinningBatchASTs(t *testing.T) {
+	t.Parallel()
+
+	const (
+		root     = "/stream-resolver"
+		bodySize = 32 * 1024
+	)
+	padding := strings.Repeat("p", bodySize)
+	batch1File := root + "/src/batch1.ts"
+	batch2File := root + "/src/batch2.ts"
+	depPkg := root + "/node_modules/dep/package.json"
+	depEntry := root + "/node_modules/dep/esm.js"
+
+	initial := map[string]string{
+		root + "/package.json": `{"name":"app"}`,
+		depPkg:                 `{"name":"dep","exports":{".":{"import":"./esm.js"}}}`,
+		depEntry:               "export const dep = 1;\n",
+		batch1File:             fmt.Sprintf("import 'dep';\nimport 'missing-pkg-xyz';\nexport const pad1 = %q;\n", padding),
+		batch2File:             fmt.Sprintf("import 'dep';\nimport 'missing-pkg-xyz';\nexport const pad2 = %q;\n", padding),
+	}
+
+	countingFS := newCountingOverlayFS(initial)
+	fsys := cloningReadFS{countingOverlayFS: countingFS}
+	compilerOpts := &core.CompilerOptions{
+		NoLib:            core.TSTrue,
+		Module:           core.ModuleKindESNext,
+		ModuleResolution: core.ModuleResolutionKindBundler,
+	}
+
+	opts := Options{Conditions: []string{"node", "import"}, NodeExports: true}
+	var (
+		weakFile       weak.Pointer[ast.SourceFile]
+		weakText       weak.Pointer[byte]
+		textBase       uintptr
+		textEnd        uintptr
+		batch1Dep      Result
+		batch1Missing  Result
+		fileExistsHits atomic.Int64
+	)
+	countingFS.mu.Lock()
+	countingFS.onFileExists = func(string) { fileExistsHits.Add(1) }
+	countingFS.mu.Unlock()
+
+	func() {
+		universe, err := program.NewRootUniverse(program.RootUniverseOptions{
+			RootFileNames:   []string{batch1File, batch2File},
+			Host:            hostfs.CreateCompilerHost(root, fsys),
+			CompilerOptions: compilerOpts,
+		})
+		if err != nil {
+			t.Fatalf("NewRootUniverse: %v", err)
+		}
+
+		func() {
+			batch1, err := program.NewFromRoots(program.RootOptions{
+				RootFileNames:   []string{batch1File},
+				CompilerOptions: compilerOpts,
+				Universe:        universe,
+			})
+			if err != nil {
+				t.Fatalf("batch 1 NewFromRoots: %v", err)
+			}
+			sf := batch1.GetSourceFile(batch1File)
+			if sf == nil {
+				t.Fatalf("missing batch 1 source file %s", batch1File)
+			}
+			imports := sf.Imports()
+			if len(imports) != 2 {
+				t.Fatalf("expected 2 imports in batch 1, got %d", len(imports))
+			}
+			// Slice specifiers directly from sf.Text() to prove universe caching
+			// detaches keys and Result strings from the completed batch buffer.
+			depSpec := imports[0].Text()
+			missingSpec := imports[1].Text()
+			weakFile = weak.Make(sf)
+			txt := sf.Text()
+			textBase = uintptr(unsafe.Pointer(unsafe.StringData(txt)))
+			textEnd = textBase + uintptr(len(txt))
+			weakText = weak.Make(unsafe.StringData(txt))
+
+			countingFS.mu.Lock()
+			clear(countingFS.reads)
+			countingFS.mu.Unlock()
+			fileExistsHits.Store(0)
+
+			batch1Dep = Resolve(batch1, depSpec, batch1File, opts)
+			batch1Missing = Resolve(batch1, missingSpec, batch1File, opts)
+		}()
+
+		if batch1Dep.Error != "" || batch1Dep.Path != depEntry {
+			t.Fatalf("batch 1 Resolve(dep) = %+v, want %q", batch1Dep, depEntry)
+		}
+		if batch1Missing.Path != "" || batch1Missing.Error == "" {
+			t.Fatalf("batch 1 Resolve(missing) = %+v, want unresolved error", batch1Missing)
+		}
+		if reads := countingFS.readCount(depPkg); reads != 1 {
+			t.Fatalf("dep package.json ReadFile count after batch 1 = %d, want 1", reads)
+		}
+
+		// Prove batch 1's *ast.SourceFile is reclaimed while the shared
+		// RootUniverse stays alive for batch 2.
+		deadline := time.Now().Add(10 * time.Second)
+		for time.Now().Before(deadline) {
+			if weakFile.Value() == nil {
+				break
+			}
+			runtime.GC()
+			time.Sleep(5 * time.Millisecond)
+		}
+		if weakFile.Value() != nil {
+			t.Fatal("RootUniverse resolution cache pinned batch 1 *ast.SourceFile across GC")
+		}
+
+		// Batch 2 in the same directory hits the shared RootUniverse resolution
+		// cache with zero additional filesystem probes.
+		batch2, err := program.NewFromRoots(program.RootOptions{
+			RootFileNames:   []string{batch2File},
+			CompilerOptions: compilerOpts,
+			Universe:        universe,
+		})
+		if err != nil {
+			t.Fatalf("batch 2 NewFromRoots: %v", err)
+		}
+		countingFS.mu.Lock()
+		clear(countingFS.reads)
+		countingFS.mu.Unlock()
+		fileExistsHits.Store(0)
+
+		gotDep := Resolve(batch2, "dep", batch2File, opts)
+		gotMissing := Resolve(batch2, "missing-pkg-xyz", batch2File, opts)
+		if gotDep != batch1Dep {
+			t.Fatalf("batch 2 Resolve(dep) = %+v, want %+v", gotDep, batch1Dep)
+		}
+		if gotMissing != batch1Missing {
+			t.Fatalf("batch 2 Resolve(missing) = %+v, want %+v", gotMissing, batch1Missing)
+		}
+		if gotHits := fileExistsHits.Load(); gotHits != 0 {
+			t.Fatalf("batch 2 performed %d FileExists probes on cached universe resolutions, want 0", gotHits)
+		}
+		if reads := countingFS.readCount(depPkg); reads != 0 {
+			t.Fatalf("batch 2 re-read dep package.json %d times, want 0", reads)
+		}
+		runtime.KeepAlive(universe)
+	}()
+
+	// Verify neither cached Result aliases batch 1's 32 KiB source text buffer,
+	// and once RootUniverse finishes, the raw source buffer itself is reclaimed.
+	for _, s := range []string{batch1Dep.Path, batch1Dep.Error, batch1Missing.Path, batch1Missing.Error} {
+		if s == "" {
+			continue
+		}
+		ptr := uintptr(unsafe.Pointer(unsafe.StringData(s)))
+		if ptr >= textBase && ptr < textEnd {
+			t.Fatalf("cached Result string %q aliases batch 1 SourceFile.Text()", s)
+		}
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if weakText.Value() == nil {
+			break
+		}
+		runtime.GC()
+		time.Sleep(5 * time.Millisecond)
+	}
+	if weakText.Value() != nil {
+		t.Fatal("batch 1 32 KiB source text buffer was pinned across GC after RootUniverse dropped")
+	}
+	runtime.KeepAlive(batch1Dep)
+	runtime.KeepAlive(batch1Missing)
 }
 
 func BenchmarkResolvePlainRelativeFile(b *testing.B) {

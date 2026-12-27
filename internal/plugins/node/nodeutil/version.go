@@ -92,7 +92,7 @@ func ConfiguredNodeVersion(ctx rule.RuleContext, options map[string]any) npmsemv
 	}
 	if p := program.FromContext(&ctx); p != nil {
 		if pkg := packagejson.FindNearestValid(p, ctx.SourceFile.FileName().AsString()); pkg != nil {
-			resolved := program.Cached(p, packageNodeVersionKey(pkg.Directory()), func() packageNodeVersion {
+			resolved := program.CachedByUniverse(p, packageNodeVersionKey(pkg.Directory()), func() packageNodeVersion {
 				return parsePackageNodeVersion(pkg)
 			})
 			if resolved.ok {

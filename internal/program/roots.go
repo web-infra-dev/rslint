@@ -3,17 +3,1231 @@ package program
 import (
 	"errors"
 	"fmt"
+	"io/fs"
+	"maps"
+	"os"
+	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/binder"
 	"github.com/microsoft/TypeScript/tsc/shim/compiler"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/module"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
+	"github.com/web-infra-dev/rslint/internal/utils"
+	"golang.org/x/text/cases"
+	"golang.org/x/text/unicode/norm"
 )
+
+// RootUniverseOptions describes an immutable source-only root universe shared
+// across streamed batch Programs constructed via NewFromRoots.
+type RootUniverseOptions struct {
+	RootFileNames    []string
+	Host             compiler.CompilerHost
+	CurrentDirectory string
+	CompilerOptions  *core.CompilerOptions
+	SingleThreaded   bool
+}
+
+type snapshotDirEntries struct {
+	files       []string
+	directories []string
+}
+
+type snapshotAliasResult struct {
+	matchedName string
+	found       bool
+}
+
+type snapshotLiveDirEntries struct {
+	stat     fs.FileInfo
+	canonSet map[string]struct{}
+}
+
+type snapshotDirListing struct {
+	dir              tspath.RootedDirectoryPath
+	entries          vfs.Entries
+	files            map[string]struct{}
+	dirs             map[string]struct{}
+	authoritative    bool
+	hasNonASCIIFiles bool
+	hasNonASCIIDirs  bool
+
+	aliasMu              sync.RWMutex
+	fileAliases          map[string]snapshotAliasResult
+	dirAliases           map[string]snapshotAliasResult
+	fileCandidatesOnce   sync.Once
+	fileCandidates       map[string][]string
+	fileCandidatesBuilds atomic.Int32
+	dirCandidatesOnce    sync.Once
+	dirCandidates        map[string][]string
+	dirCandidatesBuilds  atomic.Int32
+
+	liveDirMu    sync.RWMutex
+	liveDir      *snapshotLiveDirEntries
+	liveDirReads atomic.Int32
+}
+
+type snapshotLookup uint8
+
+const (
+	snapshotUnknown snapshotLookup = iota
+	snapshotPresent
+	snapshotAbsent
+)
+
+type snapshotPathResolution struct {
+	status      snapshotLookup
+	capturedKey tspath.PathKey
+}
+
+type snapshotFileInfo struct {
+	name string
+	size int64
+	mode fs.FileMode
+}
+
+var _ vfs.FileInfo = (*snapshotFileInfo)(nil)
+
+func (fi *snapshotFileInfo) Name() string       { return fi.name }
+func (fi *snapshotFileInfo) Size() int64        { return fi.size }
+func (fi *snapshotFileInfo) Mode() fs.FileMode  { return fi.mode }
+func (fi *snapshotFileInfo) ModTime() time.Time { return time.Time{} }
+func (fi *snapshotFileInfo) IsDir() bool        { return fi.mode.IsDir() }
+func (fi *snapshotFileInfo) Sys() any           { return nil }
+
+// rootUniverseSnapshotFS overlays the captured immutable root files, their
+// ancestor directory tree, and upfront directory listings onto the underlying
+// VFS so module resolution and filesystem probes see a coherent directory view
+// even if files or directories are edited, deleted, replaced by the opposite
+// kind, or newly created mid-run between streamed batches.
+type rootUniverseSnapshotFS struct {
+	vfs.FS
+	caseSensitivity  tspath.CaseSensitivity
+	currentDirectory tspath.RootedDirectoryPath
+	sourceByPath     map[tspath.PathKey]string
+	bomByPath        map[tspath.PathKey]struct{}
+	bomErrByPath     map[tspath.PathKey]error
+	dirs             map[tspath.PathKey]struct{}
+	dirEntries       map[tspath.PathKey]snapshotDirEntries
+	dirListings      map[tspath.PathKey]*snapshotDirListing
+	ancestorMu       sync.RWMutex
+	ancestorEntries  map[tspath.PathKey]vfs.Entries
+}
+
+var (
+	_ vfs.FS          = (*rootUniverseSnapshotFS)(nil)
+	_ utils.BOMSource = (*rootUniverseSnapshotFS)(nil)
+)
+
+func isAncestorOrEqual(ancestor, descendant string, cs tspath.CaseSensitivity) bool {
+	if ancestor == "" || descendant == "" {
+		return false
+	}
+	canonAncestor := cs.Canonicalize(tspath.RemoveTrailingDirectorySeparator(ancestor))
+	canonDescendant := cs.Canonicalize(tspath.RemoveTrailingDirectorySeparator(descendant))
+	if canonAncestor == canonDescendant {
+		return true
+	}
+	if strings.HasSuffix(canonAncestor, "/") {
+		return strings.HasPrefix(canonDescendant, canonAncestor)
+	}
+	return len(canonDescendant) > len(canonAncestor) &&
+		strings.HasPrefix(canonDescendant, canonAncestor) &&
+		canonDescendant[len(canonAncestor)] == '/'
+}
+
+func commonAncestorDir(a, b string, cs tspath.CaseSensitivity) string {
+	cur := a
+	for !isAncestorOrEqual(cur, b, cs) {
+		parent := tspath.GetDirectoryPath(cur)
+		if parent == "" || parent == cur {
+			return cur
+		}
+		cur = parent
+	}
+	return cur
+}
+
+func computeSnapshotCeilings(
+	rootFileNames []tspath.RootedFilePath,
+	currentDirectory tspath.RootedDirectoryPath,
+	cs tspath.CaseSensitivity,
+) map[string]string {
+	ceilings := make(map[string]string, 1)
+	for _, fileName := range rootFileNames {
+		dirStr := fileName.Directory().AsString()
+		vol := cs.Canonicalize(dirStr[:tspath.GetRootLength(dirStr)])
+		if existing, ok := ceilings[vol]; ok {
+			ceilings[vol] = commonAncestorDir(existing, dirStr, cs)
+		} else {
+			ceilings[vol] = dirStr
+		}
+	}
+	if cwdStr := currentDirectory.AsString(); cwdStr != "" && tspath.GetDirectoryPath(cwdStr) != cwdStr {
+		vol := cs.Canonicalize(cwdStr[:tspath.GetRootLength(cwdStr)])
+		if existing, ok := ceilings[vol]; ok && isAncestorOrEqual(cwdStr, existing, cs) {
+			ceilings[vol] = cwdStr
+		}
+	}
+	return ceilings
+}
+
+func newRootUniverseSnapshotFS(
+	base vfs.FS,
+	currentDirectory tspath.RootedDirectoryPath,
+	rootFileNames []tspath.RootedFilePath,
+	sourceByPath map[tspath.PathKey]string,
+	bomByPath map[tspath.PathKey]struct{},
+	bomErrByPath map[tspath.PathKey]error,
+	singleThreaded bool,
+) *rootUniverseSnapshotFS {
+	cs := base.CaseSensitivity()
+	ceilings := computeSnapshotCeilings(rootFileNames, currentDirectory, cs)
+	dirs := make(map[tspath.PathKey]struct{})
+	dirEntries := make(map[tspath.PathKey]snapshotDirEntries)
+	var snapshottedDirPaths []tspath.RootedDirectoryPath
+
+	for _, fileName := range rootFileNames {
+		dir := fileName.Directory()
+		dirKey := cs.PathKey(dir.AsPath())
+		entry := dirEntries[dirKey]
+		entry.files = append(entry.files, tspath.GetBaseFileName(fileName.AsString()))
+		dirEntries[dirKey] = entry
+
+		cur := dir
+		for {
+			curKey := cs.PathKey(cur.AsPath())
+			if _, exists := dirs[curKey]; exists {
+				break
+			}
+			dirs[curKey] = struct{}{}
+			curStr := cur.AsString()
+			vol := cs.Canonicalize(curStr[:tspath.GetRootLength(curStr)])
+			if cur == dir || (ceilings[vol] != "" && isAncestorOrEqual(ceilings[vol], curStr, cs)) {
+				snapshottedDirPaths = append(snapshottedDirPaths, cur)
+			}
+			parent := tspath.GetDirectoryPath(curStr)
+			if parent == "" || parent == curStr {
+				break
+			}
+			childName := tspath.GetBaseFileName(curStr)
+			parentRooted := tspath.RootedDirectoryPathFromNormalized(parent)
+			parentKey := cs.PathKey(parentRooted.AsPath())
+			if childName != "" {
+				parentEntry := dirEntries[parentKey]
+				parentEntry.directories = append(parentEntry.directories, childName)
+				dirEntries[parentKey] = parentEntry
+			}
+			cur = parentRooted
+		}
+	}
+
+	rawListings := make([]vfs.Entries, len(snapshottedDirPaths))
+	readDir := func(index int) {
+		rawListings[index] = base.GetAccessibleEntries(snapshottedDirPaths[index])
+	}
+	workerCount := min(runtime.GOMAXPROCS(0), len(rawListings))
+	if singleThreaded || workerCount < 2 {
+		for index := range rawListings {
+			readDir(index)
+		}
+	} else {
+		chunkSize := (len(rawListings) + workerCount - 1) / workerCount
+		work := core.NewWorkGroup(0)
+		for worker := range workerCount {
+			start := worker * chunkSize
+			end := min(start+chunkSize, len(rawListings))
+			if start >= end {
+				continue
+			}
+			work.Queue(func() {
+				for index := start; index < end; index++ {
+					readDir(index)
+				}
+			})
+		}
+		work.RunAndWait()
+	}
+
+	dirListings := make(map[tspath.PathKey]*snapshotDirListing, len(snapshottedDirPaths))
+	for i, dir := range snapshottedDirPaths {
+		dirKey := cs.PathKey(dir.AsPath())
+		baseEntries := rawListings[i]
+		authoritative := len(baseEntries.Files) > 0 || len(baseEntries.Directories) > 0
+		merged := mergeDirectoryEntries(baseEntries, dirEntries[dirKey], cs)
+		listing := &snapshotDirListing{
+			dir:           dir,
+			entries:       merged,
+			authoritative: authoritative,
+		}
+		if authoritative {
+			if len(merged.Files) > 0 {
+				listing.files = make(map[string]struct{}, len(merged.Files))
+				for _, name := range merged.Files {
+					listing.files[cs.Canonicalize(name)] = struct{}{}
+					if !isASCII(name) {
+						listing.hasNonASCIIFiles = true
+					}
+				}
+			}
+			if len(merged.Directories) > 0 {
+				listing.dirs = make(map[string]struct{}, len(merged.Directories))
+				for _, name := range merged.Directories {
+					listing.dirs[cs.Canonicalize(name)] = struct{}{}
+					if !isASCII(name) {
+						listing.hasNonASCIIDirs = true
+					}
+				}
+			}
+		}
+		dirListings[dirKey] = listing
+		delete(dirEntries, dirKey)
+	}
+	if len(dirEntries) == 0 {
+		dirEntries = nil
+	}
+
+	return &rootUniverseSnapshotFS{
+		FS:               base,
+		caseSensitivity:  cs,
+		currentDirectory: currentDirectory,
+		sourceByPath:     sourceByPath,
+		bomByPath:        bomByPath,
+		bomErrByPath:     bomErrByPath,
+		dirs:             dirs,
+		dirEntries:       dirEntries,
+		dirListings:      dirListings,
+	}
+}
+
+func isASCII(s string) bool {
+	for i := range len(s) {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
+var unicodeCaseFolder = cases.Fold()
+
+func foldCandidateKey(name string) string {
+	if isASCII(name) {
+		return strings.ToLower(name)
+	}
+	return norm.NFC.String(unicodeCaseFolder.String(norm.NFC.String(name)))
+}
+
+func sameVFSFileInfo(a, b vfs.FileInfo) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	if os.SameFile(a, b) {
+		return true
+	}
+	// Synthetic non-OS VFS implementations (Sys() == nil) represent equivalent
+	// spellings by returning the same comparable FileInfo pointer.
+	if a.Sys() != nil || b.Sys() != nil {
+		return false
+	}
+	t := reflect.TypeOf(a)
+	return t != nil && t.Kind() == reflect.Pointer && sameInterfaceValue(a, b)
+}
+
+func (s *rootUniverseSnapshotFS) loadFoldCandidates(listing *snapshotDirListing, wantDir bool) map[string][]string {
+	if wantDir {
+		listing.dirCandidatesOnce.Do(func() {
+			listing.dirCandidatesBuilds.Add(1)
+			computed := make(map[string][]string, len(listing.entries.Directories))
+			for _, entryName := range listing.entries.Directories {
+				key := foldCandidateKey(entryName)
+				computed[key] = append(computed[key], entryName)
+			}
+			listing.dirCandidates = computed
+		})
+		return listing.dirCandidates
+	}
+	listing.fileCandidatesOnce.Do(func() {
+		listing.fileCandidatesBuilds.Add(1)
+		computed := make(map[string][]string, len(listing.entries.Files))
+		for _, entryName := range listing.entries.Files {
+			key := foldCandidateKey(entryName)
+			computed[key] = append(computed[key], entryName)
+		}
+		listing.fileCandidates = computed
+	})
+	return listing.fileCandidates
+}
+
+func sameDirSnapshot(prev, curr fs.FileInfo) bool {
+	return prev != nil && curr != nil &&
+		os.SameFile(prev, curr) &&
+		prev.Size() == curr.Size() &&
+		prev.ModTime().Equal(curr.ModTime())
+}
+
+func (s *rootUniverseSnapshotFS) loadLiveDirEntries(listing *snapshotDirListing) (map[string]struct{}, bool) {
+	nativeDir := filepath.FromSlash(listing.dir.AsString())
+	dirStat, err := os.Stat(nativeDir)
+	if err != nil || !dirStat.IsDir() {
+		return nil, false
+	}
+
+	listing.liveDirMu.RLock()
+	if listing.liveDir != nil && sameDirSnapshot(listing.liveDir.stat, dirStat) {
+		canonSet := listing.liveDir.canonSet
+		listing.liveDirMu.RUnlock()
+		return canonSet, true
+	}
+	listing.liveDirMu.RUnlock()
+
+	listing.liveDirMu.Lock()
+	defer listing.liveDirMu.Unlock()
+	if listing.liveDir != nil && sameDirSnapshot(listing.liveDir.stat, dirStat) {
+		return listing.liveDir.canonSet, true
+	}
+	beforeStat, err := os.Stat(nativeDir)
+	if err != nil || !beforeStat.IsDir() {
+		return nil, false
+	}
+	entries, err := os.ReadDir(nativeDir)
+	listing.liveDirReads.Add(1)
+	if err != nil {
+		return nil, false
+	}
+	canonSet := make(map[string]struct{}, len(entries))
+	for _, entry := range entries {
+		canonSet[s.caseSensitivity.Canonicalize(entry.Name())] = struct{}{}
+	}
+	listing.liveDir = &snapshotLiveDirEntries{
+		stat:     beforeStat,
+		canonSet: canonSet,
+	}
+	return canonSet, true
+}
+
+func (s *rootUniverseSnapshotFS) isLiveDistinctEntry(
+	listing *snapshotDirListing,
+	name string,
+	wantDir bool,
+	useOSLstat bool,
+) bool {
+	canonName := s.caseSensitivity.Canonicalize(name)
+	if useOSLstat {
+		canonSet, ok := s.loadLiveDirEntries(listing)
+		if !ok {
+			return false
+		}
+		_, exists := canonSet[canonName]
+		return exists
+	}
+	live := s.FS.GetAccessibleEntries(listing.dir)
+	var names []string
+	if wantDir {
+		names = live.Directories
+	} else {
+		names = live.Files
+	}
+	for _, entryName := range names {
+		if s.caseSensitivity.Canonicalize(entryName) == canonName {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *rootUniverseSnapshotFS) storeAliasResult(
+	listing *snapshotDirListing,
+	name string,
+	wantDir bool,
+	res snapshotAliasResult,
+) {
+	listing.aliasMu.Lock()
+	if wantDir {
+		if listing.dirAliases == nil {
+			listing.dirAliases = make(map[string]snapshotAliasResult)
+		}
+		listing.dirAliases[name] = res
+	} else {
+		if listing.fileAliases == nil {
+			listing.fileAliases = make(map[string]snapshotAliasResult)
+		}
+		listing.fileAliases[name] = res
+	}
+	listing.aliasMu.Unlock()
+}
+
+func (s *rootUniverseSnapshotFS) resolveAliasedEntry(
+	listing *snapshotDirListing,
+	name string,
+	wantDir bool,
+) (string, bool) {
+	if wantDir {
+		if len(listing.entries.Directories) == 0 {
+			return "", false
+		}
+		if !s.caseSensitivity.IsCaseSensitive() && isASCII(name) && !listing.hasNonASCIIDirs {
+			return "", false
+		}
+	} else {
+		if len(listing.entries.Files) == 0 {
+			return "", false
+		}
+		if !s.caseSensitivity.IsCaseSensitive() && isASCII(name) && !listing.hasNonASCIIFiles {
+			return "", false
+		}
+	}
+
+	listing.aliasMu.RLock()
+	var cached snapshotAliasResult
+	var hasCached bool
+	if wantDir {
+		cached, hasCached = listing.dirAliases[name]
+	} else {
+		cached, hasCached = listing.fileAliases[name]
+	}
+	listing.aliasMu.RUnlock()
+	if hasCached {
+		return cached.matchedName, cached.found
+	}
+
+	var probePath tspath.RootedPath
+	if wantDir {
+		probePath = listing.dir.ResolveDirectory(name).AsPath()
+	} else {
+		probePath = listing.dir.ResolveFile(name).AsPath()
+	}
+	probeInfo := s.FS.Stat(probePath)
+	if probeInfo == nil || probeInfo.IsDir() != wantDir {
+		return "", false
+	}
+
+	candidates := s.loadFoldCandidates(listing, wantDir)[foldCandidateKey(name)]
+	if len(candidates) == 0 {
+		s.storeAliasResult(listing, name, wantDir, snapshotAliasResult{})
+		return "", false
+	}
+
+	var (
+		probeLstat     fs.FileInfo
+		useOSLstat     bool
+		probeIsSymlink bool
+	)
+	if probeInfo.Sys() != nil {
+		nativeProbe := filepath.FromSlash(probePath.AsString())
+		if lstatInfo, err := os.Lstat(nativeProbe); err == nil {
+			hostMatchesProbe := false
+			if lstatInfo.Mode()&fs.ModeSymlink == 0 {
+				hostMatchesProbe = os.SameFile(lstatInfo, probeInfo)
+			} else if statInfo, statErr := os.Stat(nativeProbe); statErr == nil {
+				hostMatchesProbe = os.SameFile(statInfo, probeInfo)
+			}
+			if hostMatchesProbe {
+				probeLstat = lstatInfo
+				useOSLstat = true
+				probeIsSymlink = lstatInfo.Mode()&fs.ModeSymlink != 0
+			}
+		}
+	}
+
+	var res snapshotAliasResult
+	if useOSLstat {
+		for _, candName := range candidates {
+			var candPath tspath.RootedPath
+			if wantDir {
+				candPath = listing.dir.ResolveDirectory(candName).AsPath()
+			} else {
+				candPath = listing.dir.ResolveFile(candName).AsPath()
+			}
+			candLstat, err := os.Lstat(filepath.FromSlash(candPath.AsString()))
+			if err != nil || !os.SameFile(probeLstat, candLstat) {
+				continue
+			}
+			if (!wantDir || probeIsSymlink) && !isSingleHardLink(probeLstat) &&
+				s.isLiveDistinctEntry(listing, name, wantDir, true) {
+				break
+			}
+			res = snapshotAliasResult{
+				matchedName: candName,
+				found:       true,
+			}
+			break
+		}
+	} else {
+		var checkedRealpath bool
+		dirReal := s.FS.Realpath(listing.dir.AsPath())
+		probeReal := s.FS.Realpath(probePath)
+		if dirReal != "" && probeReal != "" {
+			checkedRealpath = true
+			dirRealDir := tspath.RootedDirectoryPathFromNormalized(dirReal.AsString())
+			var expected tspath.RootedPath
+			if wantDir {
+				expected = dirRealDir.ResolveDirectory(name).AsPath()
+			} else {
+				expected = dirRealDir.ResolveFile(name).AsPath()
+			}
+			probeIsSymlink = s.caseSensitivity.PathKey(expected) != s.caseSensitivity.PathKey(probeReal)
+		}
+
+		checkedLiveDistinct := false
+		for _, candName := range candidates {
+			var candPath tspath.RootedPath
+			if wantDir {
+				candPath = listing.dir.ResolveDirectory(candName).AsPath()
+			} else {
+				candPath = listing.dir.ResolveFile(candName).AsPath()
+			}
+			candInfo := s.FS.Stat(candPath)
+			if candInfo == nil || candInfo.IsDir() != wantDir || !sameVFSFileInfo(probeInfo, candInfo) {
+				continue
+			}
+			if !checkedLiveDistinct {
+				checkedLiveDistinct = true
+				if s.isLiveDistinctEntry(listing, name, wantDir, false) {
+					break
+				}
+			}
+			if checkedRealpath && listing.entries.Symlinks != nil {
+				_, isSym := listing.entries.Symlinks[candName]
+				if isSym != probeIsSymlink {
+					continue
+				}
+			}
+			res = snapshotAliasResult{
+				matchedName: candName,
+				found:       true,
+			}
+			break
+		}
+	}
+
+	s.storeAliasResult(listing, name, wantDir, res)
+	return res.matchedName, res.found
+}
+
+func (s *rootUniverseSnapshotFS) resolveSnapshotPath(path tspath.RootedPath, wantDir bool) snapshotPathResolution {
+	pathStr := tspath.RemoveTrailingDirectorySeparator(path.AsString())
+	remapped := false
+	for {
+		parentStr := tspath.GetDirectoryPath(pathStr)
+		if parentStr == "" || parentStr == pathStr {
+			return snapshotPathResolution{status: snapshotUnknown}
+		}
+		parentKey := s.caseSensitivity.PathKey(tspath.RootedDirectoryPathFromNormalized(parentStr).AsPath())
+		if listing, ok := s.dirListings[parentKey]; ok {
+			if !listing.authoritative {
+				return snapshotPathResolution{status: snapshotUnknown}
+			}
+			name := tspath.GetBaseFileName(pathStr)
+			canon := s.caseSensitivity.Canonicalize(name)
+			if wantDir {
+				if _, present := listing.dirs[canon]; present {
+					var capturedKey tspath.PathKey
+					if remapped {
+						capturedKey = s.caseSensitivity.PathKey(tspath.RootedPathFromNormalized(pathStr))
+					}
+					return snapshotPathResolution{status: snapshotPresent, capturedKey: capturedKey}
+				}
+			} else {
+				if _, present := listing.files[canon]; present {
+					var capturedKey tspath.PathKey
+					if remapped {
+						capturedKey = s.caseSensitivity.PathKey(tspath.RootedPathFromNormalized(pathStr))
+					}
+					return snapshotPathResolution{status: snapshotPresent, capturedKey: capturedKey}
+				}
+			}
+			matchedName, matched := s.resolveAliasedEntry(listing, name, wantDir)
+			if !matched {
+				return snapshotPathResolution{status: snapshotAbsent}
+			}
+			var canonicalPath tspath.RootedPath
+			if wantDir {
+				canonicalPath = listing.dir.ResolveDirectory(matchedName).AsPath()
+			} else {
+				canonicalPath = listing.dir.ResolveFile(matchedName).AsPath()
+			}
+			return snapshotPathResolution{
+				status:      snapshotPresent,
+				capturedKey: s.caseSensitivity.PathKey(canonicalPath),
+			}
+		}
+
+		curStr := parentStr
+		advanced := false
+		for {
+			ancStr := tspath.GetDirectoryPath(curStr)
+			if ancStr == "" || ancStr == curStr {
+				return snapshotPathResolution{status: snapshotUnknown}
+			}
+			ancKey := s.caseSensitivity.PathKey(tspath.RootedDirectoryPathFromNormalized(ancStr).AsPath())
+			if listing, ok := s.dirListings[ancKey]; ok {
+				if !listing.authoritative {
+					return snapshotPathResolution{status: snapshotUnknown}
+				}
+				childName := tspath.GetBaseFileName(curStr)
+				childCanon := s.caseSensitivity.Canonicalize(childName)
+				if _, present := listing.dirs[childCanon]; present {
+					return snapshotPathResolution{status: snapshotUnknown}
+				}
+				matchedDir, matched := s.resolveAliasedEntry(listing, childName, true)
+				if !matched {
+					return snapshotPathResolution{status: snapshotAbsent}
+				}
+				if matchedDir == childName {
+					return snapshotPathResolution{status: snapshotUnknown}
+				}
+				remappedStr := listing.dir.ResolveDirectory(matchedDir).AsString() + pathStr[len(curStr):]
+				remappedKey := s.caseSensitivity.PathKey(tspath.RootedPathFromNormalized(remappedStr))
+				if wantDir {
+					if _, ok := s.dirs[remappedKey]; ok {
+						return snapshotPathResolution{status: snapshotPresent, capturedKey: remappedKey}
+					}
+					if _, ok := s.sourceByPath[remappedKey]; ok {
+						return snapshotPathResolution{status: snapshotAbsent}
+					}
+				} else {
+					if _, ok := s.sourceByPath[remappedKey]; ok {
+						return snapshotPathResolution{status: snapshotPresent, capturedKey: remappedKey}
+					}
+					if _, ok := s.dirs[remappedKey]; ok {
+						return snapshotPathResolution{status: snapshotAbsent}
+					}
+				}
+				pathStr = remappedStr
+				remapped = true
+				advanced = true
+				break
+			}
+			curStr = ancStr
+		}
+		if !advanced {
+			return snapshotPathResolution{status: snapshotUnknown}
+		}
+	}
+}
+
+func (s *rootUniverseSnapshotFS) FileExists(path tspath.RootedFilePath) bool {
+	key := s.caseSensitivity.PathKey(path.AsPath())
+	if _, ok := s.sourceByPath[key]; ok {
+		return true
+	}
+	if _, ok := s.dirs[key]; ok {
+		return false
+	}
+	switch s.resolveSnapshotPath(path.AsPath(), false).status {
+	case snapshotPresent:
+		return true
+	case snapshotAbsent:
+		return false
+	default:
+		return s.FS.FileExists(path)
+	}
+}
+
+func (s *rootUniverseSnapshotFS) ReadFile(path tspath.RootedFilePath) (string, bool) {
+	key := s.caseSensitivity.PathKey(path.AsPath())
+	if text, ok := s.sourceByPath[key]; ok {
+		return text, true
+	}
+	if _, ok := s.dirs[key]; ok {
+		return "", false
+	}
+	fileRes := s.resolveSnapshotPath(path.AsPath(), false)
+	if fileRes.status == snapshotAbsent {
+		return "", false
+	}
+	if fileRes.capturedKey != "" {
+		if text, ok := s.sourceByPath[fileRes.capturedKey]; ok {
+			return text, true
+		}
+		if _, ok := s.dirs[fileRes.capturedKey]; ok {
+			return "", false
+		}
+	}
+	return s.FS.ReadFile(path)
+}
+
+func (s *rootUniverseSnapshotFS) DirectoryExists(path tspath.RootedDirectoryPath) bool {
+	key := s.caseSensitivity.PathKey(path.AsPath())
+	if _, ok := s.dirs[key]; ok {
+		return true
+	}
+	if _, ok := s.sourceByPath[key]; ok {
+		return false
+	}
+	switch s.resolveSnapshotPath(path.AsPath(), true).status {
+	case snapshotPresent:
+		return true
+	case snapshotAbsent:
+		return false
+	default:
+		return s.FS.DirectoryExists(path)
+	}
+}
+
+func (s *rootUniverseSnapshotFS) Stat(path tspath.RootedPath) vfs.FileInfo {
+	key := s.caseSensitivity.PathKey(path)
+	if text, ok := s.sourceByPath[key]; ok {
+		return &snapshotFileInfo{
+			name: tspath.GetBaseFileName(path.AsString()),
+			size: int64(len(text)),
+		}
+	}
+	if _, ok := s.dirs[key]; ok {
+		if info := s.FS.Stat(path); info != nil && info.IsDir() {
+			return info
+		}
+		name := tspath.GetBaseFileName(path.AsString())
+		if name == "" {
+			name = path.AsString()
+		}
+		return &snapshotFileInfo{
+			name: name,
+			mode: fs.ModeDir,
+		}
+	}
+	fileRes := s.resolveSnapshotPath(path, false)
+	if fileRes.capturedKey != "" {
+		if text, ok := s.sourceByPath[fileRes.capturedKey]; ok {
+			return &snapshotFileInfo{
+				name: tspath.GetBaseFileName(path.AsString()),
+				size: int64(len(text)),
+			}
+		}
+	}
+	dirRes := s.resolveSnapshotPath(path, true)
+	if dirRes.capturedKey != "" {
+		if _, ok := s.dirs[dirRes.capturedKey]; ok {
+			if info := s.FS.Stat(path); info != nil && info.IsDir() {
+				return info
+			}
+			name := tspath.GetBaseFileName(path.AsString())
+			if name == "" {
+				name = path.AsString()
+			}
+			return &snapshotFileInfo{
+				name: name,
+				mode: fs.ModeDir,
+			}
+		}
+	}
+	if fileRes.status == snapshotAbsent && dirRes.status == snapshotAbsent {
+		return nil
+	}
+	info := s.FS.Stat(path)
+	if info != nil {
+		if info.IsDir() && dirRes.status == snapshotAbsent {
+			return nil
+		}
+		if !info.IsDir() && fileRes.status == snapshotAbsent {
+			return nil
+		}
+	}
+	return info
+}
+
+func (s *rootUniverseSnapshotFS) GetAccessibleEntries(path tspath.RootedDirectoryPath) vfs.Entries {
+	key := s.caseSensitivity.PathKey(path.AsPath())
+	if _, ok := s.sourceByPath[key]; ok {
+		return vfs.Entries{}
+	}
+	if listing, ok := s.dirListings[key]; ok {
+		return listing.entries
+	}
+	if added, ok := s.dirEntries[key]; ok {
+		s.ancestorMu.RLock()
+		cached, found := s.ancestorEntries[key]
+		s.ancestorMu.RUnlock()
+		if found {
+			return cached
+		}
+		merged := mergeDirectoryEntries(s.FS.GetAccessibleEntries(path), added, s.caseSensitivity)
+		s.ancestorMu.Lock()
+		if existing, exists := s.ancestorEntries[key]; exists {
+			s.ancestorMu.Unlock()
+			return existing
+		}
+		if s.ancestorEntries == nil {
+			s.ancestorEntries = make(map[tspath.PathKey]vfs.Entries)
+		}
+		s.ancestorEntries[key] = merged
+		s.ancestorMu.Unlock()
+		return merged
+	}
+	dirRes := s.resolveSnapshotPath(path.AsPath(), true)
+	if dirRes.capturedKey != "" {
+		if listing, ok := s.dirListings[dirRes.capturedKey]; ok {
+			return listing.entries
+		}
+		if _, ok := s.sourceByPath[dirRes.capturedKey]; ok {
+			return vfs.Entries{}
+		}
+	}
+	if dirRes.status == snapshotAbsent {
+		return vfs.Entries{}
+	}
+	return s.FS.GetAccessibleEntries(path)
+}
+
+func (s *rootUniverseSnapshotFS) Realpath(path tspath.RootedPath) tspath.RootedPath {
+	key := s.caseSensitivity.PathKey(path)
+	if _, ok := s.sourceByPath[key]; ok {
+		if realPath := s.FS.Realpath(path); realPath != "" {
+			return realPath
+		}
+		return path
+	}
+	if _, ok := s.dirs[key]; ok {
+		if realPath := s.FS.Realpath(path); realPath != "" {
+			return realPath
+		}
+		return path
+	}
+	fileRes := s.resolveSnapshotPath(path, false)
+	if fileRes.capturedKey != "" {
+		if realPath := s.FS.Realpath(path); realPath != "" {
+			return realPath
+		}
+		return path
+	}
+	dirRes := s.resolveSnapshotPath(path, true)
+	if fileRes.status == snapshotAbsent && dirRes.status == snapshotAbsent {
+		return path
+	}
+	if dirRes.capturedKey != "" {
+		if realPath := s.FS.Realpath(path); realPath != "" {
+			return realPath
+		}
+		return path
+	}
+	return s.FS.Realpath(path)
+}
+
+func (s *rootUniverseSnapshotFS) ReadSourceBOM(path string) (bool, error) {
+	if path == "" {
+		return utils.ReadSourceBOM(s.FS, path)
+	}
+	rooted := tspath.ToRootedPath(path, s.currentDirectory)
+	key := s.caseSensitivity.PathKey(rooted)
+	if _, ok := s.sourceByPath[key]; ok {
+		if err, hasErr := s.bomErrByPath[key]; hasErr {
+			return false, err
+		}
+		_, hasBOM := s.bomByPath[key]
+		return hasBOM, nil
+	}
+	if _, ok := s.dirs[key]; ok {
+		return false, nil
+	}
+	fileRes := s.resolveSnapshotPath(rooted, false)
+	if fileRes.status == snapshotAbsent {
+		return false, nil
+	}
+	if fileRes.capturedKey != "" {
+		if _, ok := s.sourceByPath[fileRes.capturedKey]; ok {
+			if err, hasErr := s.bomErrByPath[fileRes.capturedKey]; hasErr {
+				return false, err
+			}
+			_, hasBOM := s.bomByPath[fileRes.capturedKey]
+			return hasBOM, nil
+		}
+		if _, ok := s.dirs[fileRes.capturedKey]; ok {
+			return false, nil
+		}
+	}
+	return utils.ReadSourceBOM(s.FS, path)
+}
+
+func mergeDirectoryEntries(result vfs.Entries, added snapshotDirEntries, cs tspath.CaseSensitivity) vfs.Entries {
+	var removed []string
+	result.Files, removed = filterSnapshotConflicts(result.Files, added.directories, cs, removed)
+	result.Directories, removed = filterSnapshotConflicts(result.Directories, added.files, cs, removed)
+	if len(removed) > 0 && len(result.Symlinks) > 0 {
+		var cloned map[string]struct{}
+		for _, name := range removed {
+			if _, exists := result.Symlinks[name]; exists {
+				if cloned == nil {
+					cloned = maps.Clone(result.Symlinks)
+				}
+				delete(cloned, name)
+			}
+		}
+		if cloned != nil {
+			result.Symlinks = cloned
+		}
+	}
+	result.Files = mergeSnapshotEntries(result.Files, added.files, cs)
+	result.Directories = mergeSnapshotEntries(result.Directories, added.directories, cs)
+	return result
+}
+
+func filterSnapshotConflicts(
+	base []string,
+	conflicts []string,
+	cs tspath.CaseSensitivity,
+	removed []string,
+) ([]string, []string) {
+	if len(base) == 0 || len(conflicts) == 0 {
+		return base, removed
+	}
+	conflictSet := make(map[string]struct{}, len(conflicts))
+	for _, name := range conflicts {
+		conflictSet[cs.Canonicalize(name)] = struct{}{}
+	}
+	var filtered []string
+	for i, name := range base {
+		if _, clash := conflictSet[cs.Canonicalize(name)]; clash {
+			if filtered == nil {
+				filtered = make([]string, 0, len(base)-1)
+				filtered = append(filtered, base[:i]...)
+			}
+			removed = append(removed, name)
+			continue
+		}
+		if filtered != nil {
+			filtered = append(filtered, name)
+		}
+	}
+	if filtered != nil {
+		return filtered, removed
+	}
+	return base, removed
+}
+
+func mergeSnapshotEntries(base []string, added []string, cs tspath.CaseSensitivity) []string {
+	if len(added) == 0 {
+		return base
+	}
+	var missing []string
+	if len(base) == 0 {
+		missing = added
+	} else {
+		seen := make(map[string]struct{}, len(base))
+		for _, name := range base {
+			seen[cs.Canonicalize(name)] = struct{}{}
+		}
+		for _, name := range added {
+			if _, ok := seen[cs.Canonicalize(name)]; !ok {
+				missing = append(missing, name)
+			}
+		}
+		if len(missing) == 0 {
+			return base
+		}
+	}
+	entries := append(slices.Clip(base), missing...)
+	slices.Sort(entries)
+	return entries
+}
+
+type rootUniverseSnapshotHost struct {
+	compiler.CompilerHost
+	fs               *rootUniverseSnapshotFS
+	currentDirectory tspath.RootedDirectoryPath
+}
+
+func (h *rootUniverseSnapshotHost) FS() vfs.FS {
+	return h.fs
+}
+
+func (h *rootUniverseSnapshotHost) GetCurrentDirectory() tspath.RootedDirectoryPath {
+	return h.currentDirectory
+}
+
+func (h *rootUniverseSnapshotHost) GetSourceFile(opts ast.SourceFileParseOptions) *ast.SourceFile {
+	if text, ok := h.fs.sourceByPath[opts.PathKey]; ok {
+		return parser.ParseSourceFile(opts, text, core.EnsureScriptKindFromFileName(opts.FileName))
+	}
+	return h.CompilerHost.GetSourceFile(opts)
+}
+
+// RootUniverse holds one coherent immutable raw-text snapshot, file membership,
+// module resolver, and AST-free derived caches shared across streamed
+// source-only root batches. It never retains batch *Program handles or
+// *ast.SourceFile references.
+type RootUniverse struct {
+	callerHost       compiler.CompilerHost
+	snapshotHost     compiler.CompilerHost
+	fs               vfs.FS
+	currentDirectory tspath.RootedDirectoryPath
+	options          *core.CompilerOptions
+	resolver         *module.DefaultResolver
+	files            []ModuleFileIdentity
+	fileByPath       map[tspath.PathKey]tspath.RootedFilePath
+	cache            *derivedCache
+}
+
+// NewRootUniverse validates, normalizes, and captures one immutable raw UTF-8
+// source-text snapshot of the complete source-only root set, failing upfront
+// if any root cannot be read (matching monolithic NewFromRoots). Batch Programs
+// constructed against the returned universe parse and bind only their own root
+// slice from this coherent snapshot without retaining sibling ASTs.
+func NewRootUniverse(opts RootUniverseOptions) (*RootUniverse, error) {
+	if isNilInterface(opts.Host) {
+		return nil, errors.New("program: root universe requires a compiler host")
+	}
+	if opts.CompilerOptions == nil {
+		return nil, errors.New("program: root universe requires compiler options")
+	}
+	fs := opts.Host.FS()
+	if isNilInterface(fs) {
+		return nil, errors.New("program: root universe requires a filesystem")
+	}
+	currentDirectory := resolveRootCurrentDirectory(opts.CurrentDirectory, opts.Host, opts.RootFileNames)
+	rootFileNames, err := normalizeRootFileNames(opts.RootFileNames, currentDirectory, fs)
+	if err != nil {
+		return nil, err
+	}
+
+	readSource := fs.ReadFile
+	if reader, ok := opts.Host.(interface {
+		ReadSourceText(path tspath.RootedFilePath) (string, bool)
+	}); ok {
+		readSource = reader.ReadSourceText
+	}
+
+	type rootReadResult struct {
+		text   string
+		ok     bool
+		hasBOM bool
+		bomErr error
+	}
+	reads := make([]rootReadResult, len(rootFileNames))
+	readOne := func(index int) {
+		rootFile := rootFileNames[index]
+		text, ok := readSource(rootFile)
+		if !ok {
+			return
+		}
+		hasBOM, bomErr := utils.ReadSourceBOM(fs, rootFile.AsString())
+		reads[index] = rootReadResult{
+			text:   text,
+			ok:     true,
+			hasBOM: hasBOM,
+			bomErr: bomErr,
+		}
+	}
+	workerCount := min(runtime.GOMAXPROCS(0), len(reads))
+	if opts.SingleThreaded || workerCount < 2 {
+		for index := range reads {
+			readOne(index)
+		}
+	} else {
+		chunkSize := (len(reads) + workerCount - 1) / workerCount
+		work := core.NewWorkGroup(0)
+		for worker := range workerCount {
+			start := worker * chunkSize
+			end := min(start+chunkSize, len(reads))
+			if start >= end {
+				continue
+			}
+			work.Queue(func() {
+				for index := start; index < end; index++ {
+					readOne(index)
+				}
+			})
+		}
+		work.RunAndWait()
+	}
+	for index, res := range reads {
+		if !res.ok {
+			return nil, fmt.Errorf("program: could not read root %q", rootFileNames[index])
+		}
+	}
+
+	cs := fs.CaseSensitivity()
+	files := make([]ModuleFileIdentity, len(rootFileNames))
+	fileByPath := make(map[tspath.PathKey]tspath.RootedFilePath, len(rootFileNames))
+	sourceByPath := make(map[tspath.PathKey]string, len(rootFileNames))
+	var bomByPath map[tspath.PathKey]struct{}
+	var bomErrByPath map[tspath.PathKey]error
+	for i, absolute := range rootFileNames {
+		pathKey := cs.PathKey(absolute.AsPath())
+		files[i] = ModuleFileIdentity{
+			PathKey:  pathKey,
+			FileName: absolute.AsString(),
+		}
+		fileByPath[pathKey] = absolute
+		sourceByPath[pathKey] = reads[i].text
+		if reads[i].bomErr != nil {
+			if bomErrByPath == nil {
+				bomErrByPath = make(map[tspath.PathKey]error)
+			}
+			bomErrByPath[pathKey] = reads[i].bomErr
+		} else if reads[i].hasBOM {
+			if bomByPath == nil {
+				bomByPath = make(map[tspath.PathKey]struct{})
+			}
+			bomByPath[pathKey] = struct{}{}
+		}
+	}
+
+	snapshotFS := newRootUniverseSnapshotFS(fs, currentDirectory, rootFileNames, sourceByPath, bomByPath, bomErrByPath, opts.SingleThreaded)
+	snapshotHost := &rootUniverseSnapshotHost{
+		CompilerHost:     opts.Host,
+		fs:               snapshotFS,
+		currentDirectory: currentDirectory,
+	}
+	return &RootUniverse{
+		callerHost:       opts.Host,
+		snapshotHost:     snapshotHost,
+		fs:               snapshotFS,
+		currentDirectory: currentDirectory,
+		options:          opts.CompilerOptions,
+		resolver: module.NewResolver(module.ResolverOptions{
+			Host:            &parsedResolutionHost{fs: snapshotFS, currentDirectory: currentDirectory},
+			CompilerOptions: opts.CompilerOptions,
+		}),
+		files:      files,
+		fileByPath: fileByPath,
+		cache:      &derivedCache{},
+	}, nil
+}
+
+func (u *RootUniverse) sourceFileMetaData(fileName tspath.RootedFilePath) ast.SourceFileMetaData {
+	return sourceFileMetaDataFor(u.resolver, u.options, fileName)
+}
+
+func (u *RootUniverse) transientFileView(path tspath.PathKey) (UniverseFileView, bool) {
+	fileName, ok := u.fileByPath[path]
+	if !ok {
+		return UniverseFileView{}, false
+	}
+	metadata := u.sourceFileMetaData(fileName)
+	file := u.snapshotHost.GetSourceFile(ast.SourceFileParseOptions{
+		FileName:                       fileName,
+		PathKey:                        path,
+		ExternalModuleIndicatorOptions: ast.GetExternalModuleIndicatorOptions(fileName, u.options, metadata),
+	})
+	if file == nil {
+		return UniverseFileView{}, false
+	}
+	hasSyntaxErr := hasSyntacticDiagnosticsFor(file, u.options)
+	return UniverseFileView{
+		File:                    file,
+		PathKey:                 file.PathKey(),
+		Metadata:                metadata,
+		HasSyntacticDiagnostics: hasSyntaxErr,
+		ResolutionMode: func(specifier *ast.StringLiteralLike) core.ResolutionMode {
+			if specifier == nil || !ast.IsStringLiteralLike(specifier) {
+				return core.ResolutionModeNone
+			}
+			baseMode := compiler.GetModeForUsageLocation(file.FileName(), metadata, specifier, u.options)
+			return resolutionModeFor(specifier, baseMode)
+		},
+	}, true
+}
 
 // RootOptions describes one parser/binder-built source universe.
 // RootFileNames are parsed exactly; imports may resolve to paths, but the
@@ -24,10 +1238,13 @@ type RootOptions struct {
 	CurrentDirectory string
 	CompilerOptions  *core.CompilerOptions
 	SingleThreaded   bool
-	// KnownRootPaths optionally records normalized file names from the complete
-	// unbound source universe when roots are streamed in batches, preserving
-	// relative path fallback resolution across batch boundaries without loading
-	// sibling ASTs.
+	// Universe optionally binds this batch Program to a shared immutable
+	// RootUniverse so cross-file universe queries span the complete root set
+	// while keeping only this batch's ASTs resident in memory.
+	Universe *RootUniverse
+	// KnownRootPaths optionally supplies normalized root filenames for sibling
+	// non-cross-file batches (when Universe is nil) so relative .mjs/.mts->.ts
+	// fallback resolution matches monolithic LoadCLI without retaining source text.
 	KnownRootPaths map[tspath.PathKey]string
 }
 
@@ -98,10 +1315,11 @@ type parsedBackend struct {
 	options                    *core.CompilerOptions
 	contentMappers             *module.ContentMapperResolution
 	resolver                   *module.DefaultResolver
+	universe                   *RootUniverse
+	knownRootPaths             map[tspath.PathKey]string
 	files                      []*ast.SourceFile
 	metadataByPath             map[tspath.PathKey]ast.SourceFileMetaData
 	sourcesByPath              map[tspath.PathKey]*ast.SourceFile
-	knownRootPaths             map[tspath.PathKey]string
 	defaultLibPaths            map[tspath.PathKey]struct{}
 	redirectsByPath            map[tspath.PathKey]parsedRedirect
 	resolvedModules            map[tspath.PathKey]module.ModeAwareCache[*module.ResolvedModule]
@@ -117,9 +1335,30 @@ type parsedResult struct {
 }
 
 // NewFromRoots parses, resolves direct imports for, and binds one immutable
-// source universe. The returned Program owns its source-file slice
-// and AST generation; callers must build a new Program after source changes.
+// source universe (or one streamed batch within opts.Universe). The returned
+// Program owns its source-file slice and AST generation; callers must build a
+// new Program after source changes.
 func NewFromRoots(opts RootOptions) (*Program, error) {
+	if opts.Universe != nil {
+		if opts.Universe.resolver == nil || opts.Universe.cache == nil ||
+			isNilInterface(opts.Universe.fs) || isNilInterface(opts.Universe.callerHost) ||
+			isNilInterface(opts.Universe.snapshotHost) || opts.Universe.options == nil {
+			return nil, errors.New("program: root universe must be created with NewRootUniverse")
+		}
+		if isNilInterface(opts.Host) ||
+			sameInterfaceValue(opts.Host, opts.Universe.callerHost) ||
+			sameInterfaceValue(opts.Host, opts.Universe.snapshotHost) {
+			opts.Host = opts.Universe.snapshotHost
+		} else {
+			return nil, errors.New("program: batch compiler host does not match root universe")
+		}
+		if opts.CompilerOptions == nil {
+			opts.CompilerOptions = opts.Universe.options
+		}
+		if opts.CurrentDirectory == "" {
+			opts.CurrentDirectory = opts.Universe.currentDirectory.AsString()
+		}
+	}
 	if isNilInterface(opts.Host) {
 		return nil, errors.New("program: root construction requires a compiler host")
 	}
@@ -136,19 +1375,58 @@ func NewFromRoots(opts RootOptions) (*Program, error) {
 		return nil, err
 	}
 
+	var resolver *module.DefaultResolver
+	var universeCache *derivedCache
+	if opts.Universe != nil {
+		if currentDirectory != opts.Universe.currentDirectory {
+			return nil, fmt.Errorf(
+				"program: batch current directory %q does not match root universe %q",
+				currentDirectory,
+				opts.Universe.currentDirectory,
+			)
+		}
+		if !opts.CompilerOptions.Equals(opts.Universe.options) {
+			return nil, errors.New("program: batch compiler options do not match root universe")
+		}
+		if fs.CaseSensitivity() != opts.Universe.fs.CaseSensitivity() {
+			return nil, errors.New("program: batch filesystem case sensitivity does not match root universe")
+		}
+		cs := fs.CaseSensitivity()
+		for _, absolute := range rootFileNames {
+			pathKey := cs.PathKey(absolute.AsPath())
+			universePath, ok := opts.Universe.fileByPath[pathKey]
+			if !ok {
+				return nil, fmt.Errorf("program: root %q is not a member of the root universe", absolute)
+			}
+			if universePath != absolute {
+				return nil, fmt.Errorf(
+					"program: root %q conflicts with root universe member %q for path %q",
+					absolute,
+					universePath,
+					pathKey,
+				)
+			}
+		}
+		resolver = opts.Universe.resolver
+		universeCache = opts.Universe.cache
+	} else {
+		resolver = module.NewResolver(module.ResolverOptions{
+			Host:            &parsedResolutionHost{fs: fs, currentDirectory: currentDirectory},
+			CompilerOptions: opts.CompilerOptions,
+		})
+	}
+
 	backend := &parsedBackend{
 		host:             opts.Host,
 		fs:               fs,
 		currentDirectory: currentDirectory,
 		options:          opts.CompilerOptions,
-		resolver: module.NewResolver(module.ResolverOptions{
-			Host:            &parsedResolutionHost{fs: fs, currentDirectory: currentDirectory},
-			CompilerOptions: opts.CompilerOptions,
-		}),
-		metadataByPath:  make(map[tspath.PathKey]ast.SourceFileMetaData, len(rootFileNames)),
-		sourcesByPath:   make(map[tspath.PathKey]*ast.SourceFile, len(rootFileNames)),
-		knownRootPaths:  opts.KnownRootPaths,
-		resolvedModules: make(map[tspath.PathKey]module.ModeAwareCache[*module.ResolvedModule], len(rootFileNames)),
+		resolver:         resolver,
+		universe:         opts.Universe,
+		knownRootPaths:   opts.KnownRootPaths,
+		metadataByPath:   make(map[tspath.PathKey]ast.SourceFileMetaData, len(rootFileNames)),
+		sourcesByPath:    make(map[tspath.PathKey]*ast.SourceFile, len(rootFileNames)),
+		resolvedModules:  make(map[tspath.PathKey]module.ModeAwareCache[*module.ResolvedModule], len(rootFileNames)),
 	}
 	results := make([]parsedResult, len(rootFileNames))
 
@@ -210,7 +1488,7 @@ func NewFromRoots(opts RootOptions) (*Program, error) {
 		backend.install(result.file, result.metadata, result.resolvedModules, result.syntacticDiagnostics)
 		backend.files = append(backend.files, result.file)
 	}
-	return &Program{source: backend, cache: &derivedCache{}}, nil
+	return &Program{source: backend, cache: &derivedCache{}, universeCache: universeCache}, nil
 }
 
 func normalizeRootFileNames(rootFileNames []string, currentDirectory tspath.RootedDirectoryPath, fs vfs.FS) ([]tspath.RootedFilePath, error) {
@@ -248,6 +1526,20 @@ func isNilInterface(value any) bool {
 	default:
 		return false
 	}
+}
+
+func sameInterfaceValue(left, right any) bool {
+	leftType, rightType := reflect.TypeOf(left), reflect.TypeOf(right)
+	if leftType != rightType {
+		return false
+	}
+	if leftType == nil {
+		return true
+	}
+	if leftType.Comparable() {
+		return left == right
+	}
+	return false
 }
 
 // NewFromBoundSources creates a source-only rslint Program from an already-
@@ -359,8 +1651,12 @@ func normalizeSourceFiles(files []*ast.SourceFile) ([]*ast.SourceFile, error) {
 }
 
 func (p *parsedBackend) sourceFileMetaData(fileName tspath.RootedFilePath) ast.SourceFileMetaData {
-	packageJSONScope := p.resolver.GetPackageScopeForPath(fileName.Directory())
-	moduleResolutionKind := p.options.GetModuleResolutionKind()
+	return sourceFileMetaDataFor(p.resolver, p.options, fileName)
+}
+
+func sourceFileMetaDataFor(resolver *module.DefaultResolver, options *core.CompilerOptions, fileName tspath.RootedFilePath) ast.SourceFileMetaData {
+	packageJSONScope := resolver.GetPackageScopeForPath(fileName.Directory())
+	moduleResolutionKind := options.GetModuleResolutionKind()
 
 	var packageJSONType string
 	var packageJSONDirectory tspath.RootedDirectoryPath
@@ -427,8 +1723,15 @@ func (p *parsedBackend) resolveImports(
 		if name == "" {
 			continue
 		}
+		cacheName := name
+		if p.universe != nil {
+			// Detach from file.Text() before caching inside the shared
+			// RootUniverse resolver so moduleResolutionCache keys never pin
+			// a completed batch's source buffer across GC.
+			cacheName = strings.Clone(name)
+		}
 		mode := compiler.GetModeForUsageLocation(file.FileName(), metadata, moduleName, options)
-		resolved, _, _ := p.resolver.ResolveModuleName(name, containingFile, mode, redirect)
+		resolved, _, _ := p.resolver.ResolveModuleName(cacheName, containingFile, mode, redirect)
 		resolutions[module.ModeAwareCacheKey{Name: name, Mode: mode}] = resolved
 	}
 	return resolutions
@@ -454,12 +1757,26 @@ func (p *parsedBackend) install(
 }
 
 func (p *parsedBackend) computeSyntacticDiagnostics(file *ast.SourceFile) []*ast.Diagnostic {
+	return computeSyntacticDiagnosticsFor(file, p.options)
+}
+
+func computeSyntacticDiagnosticsFor(file *ast.SourceFile, options *core.CompilerOptions) []*ast.Diagnostic {
 	diagnostics := append([]*ast.Diagnostic(nil), file.Diagnostics()...)
 	diagnostics = append(diagnostics, file.JSDiagnostics()...)
-	if ast.IsSourceFileJS(file) && !ast.IsCheckJSEnabledForFile(file, p.options) {
-		diagnostics = append(diagnostics, compiler.GetAdditionalJSSyntacticDiagnostics(file, p.options)...)
+	if ast.IsSourceFileJS(file) && !ast.IsCheckJSEnabledForFile(file, options) {
+		diagnostics = append(diagnostics, compiler.GetAdditionalJSSyntacticDiagnostics(file, options)...)
 	}
 	return compiler.SortAndDeduplicateDiagnostics(diagnostics)
+}
+
+func hasSyntacticDiagnosticsFor(file *ast.SourceFile, options *core.CompilerOptions) bool {
+	if len(file.Diagnostics()) != 0 || len(file.JSDiagnostics()) != 0 {
+		return true
+	}
+	if ast.IsSourceFileJS(file) && !ast.IsCheckJSEnabledForFile(file, options) {
+		return len(compiler.GetAdditionalJSSyntacticDiagnostics(file, options)) != 0
+	}
+	return false
 }
 
 func (p *parsedBackend) sourceFile(fileName string) *ast.SourceFile {

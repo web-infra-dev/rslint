@@ -528,7 +528,7 @@ func (s *Session) appendRootPrograms(
 		sort.Slice(group, func(left, right int) bool {
 			return group[left].Path < group[right].Path
 		})
-		if err := s.appendSortedRootGroupWithCache(binding, group, nil, currentDirectory, singleThreaded, true, cacheASTs); err != nil {
+		if err := s.appendSortedRootGroupWithCache(binding, group, nil, nil, currentDirectory, singleThreaded, true, cacheASTs); err != nil {
 			return err
 		}
 	}
@@ -539,13 +539,17 @@ func (s *Session) appendRootPrograms(
 // sorted, case-collision-free slice of targets. Reusable Sessions, coherent root
 // groups, and mixed plans set cacheSnapshots so configured projects and root
 // loads share one immutable source-text snapshot per file without retaining
-// bound ASTs, whereas OneShot purely source-only streamed batches leave
-// cacheSnapshots false so each batch releases its source text upon completion.
-// knownRootPaths preserves relative path fallback resolution across the full
-// unbound target universe and metadataFS shares package.json reads.
+// bound ASTs. On OneShot purely source-only streamed plans, cacheSnapshots is
+// false: without RequiresCrossFileAST rules (universe == nil), each batch
+// releases both ASTs and raw source text upon completion; with
+// RequiresCrossFileAST rules, universe shares one coherent raw-text snapshot
+// (released once the final batch completes) alongside complete root membership,
+// module resolution, and AST-free cross-file caches while completed batches
+// reclaim their parsed+bound ASTs.
 func (s *Session) appendSortedRootGroup(
 	binding *LoadResult,
 	group []target.File,
+	universe *lintprogram.RootUniverse,
 	knownRootPaths map[tspath.PathKey]string,
 	currentDirectory string,
 	singleThreaded bool,
@@ -554,6 +558,7 @@ func (s *Session) appendSortedRootGroup(
 	return s.appendSortedRootGroupWithCache(
 		binding,
 		group,
+		universe,
 		knownRootPaths,
 		currentDirectory,
 		singleThreaded,
@@ -565,6 +570,7 @@ func (s *Session) appendSortedRootGroup(
 func (s *Session) appendSortedRootGroupWithCache(
 	binding *LoadResult,
 	group []target.File,
+	universe *lintprogram.RootUniverse,
 	knownRootPaths map[tspath.PathKey]string,
 	currentDirectory string,
 	singleThreaded bool,
@@ -575,17 +581,23 @@ func (s *Session) appendSortedRootGroupWithCache(
 	for index, target := range group {
 		rootFileNames[index] = target.Path
 	}
-	host := s.context.newCompilerHost(currentDirectory)
-	if cacheASTs {
-		host = s.context.newCompilerHostWithCache(currentDirectory)
-	} else if cacheSnapshots {
-		host = s.context.newTransientCompilerHost(currentDirectory)
+	var host compiler.CompilerHost
+	if universe == nil || cacheASTs {
+		switch {
+		case cacheASTs:
+			host = s.context.newCompilerHostWithCache(currentDirectory)
+		case cacheSnapshots:
+			host = s.context.newTransientCompilerHost(currentDirectory)
+		default:
+			host = s.context.newCompilerHost(currentDirectory)
+		}
 	}
 	rootProgram, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
 		RootFileNames:   rootFileNames,
 		Host:            host,
 		CompilerOptions: lintprogram.SourceOnlyCompilerOptions(),
 		SingleThreaded:  singleThreaded,
+		Universe:        universe,
 		KnownRootPaths:  knownRootPaths,
 	})
 	if err != nil {

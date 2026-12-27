@@ -3,6 +3,7 @@ package program
 import (
 	"context"
 	"slices"
+	"strings"
 	"sync"
 	"weak"
 
@@ -29,6 +30,7 @@ type Program struct {
 	source          sourceBackend
 	types           typeBackend
 	cache           *derivedCache
+	universeCache   *derivedCache
 	externalTracker *ExternalReadTracker
 }
 
@@ -105,6 +107,11 @@ type sourceBackend interface {
 	contentMapperResolution(redirect module.ResolvedProjectReference) *module.ContentMapperResolution
 	packageNamesBySourceFile(getSourceFile func(string) *ast.SourceFile) map[tspath.PathKey][]string
 	sourceFilePackageNames() []PackageNameEntry
+	universeFiles() []ModuleFileIdentity
+	hasUniverseFile(path tspath.PathKey) bool
+	universeFileView(p *Program, path tspath.PathKey, ownedFile *ast.SourceFile) (UniverseFileView, bool)
+	universeTargetForPath(resolvedPath string) (ResolvedModuleTarget, bool)
+	universeFileNameByPath(path tspath.PathKey) string
 }
 
 // typeBackend is an optional private capability adapter. Its absence is not a
@@ -908,7 +915,38 @@ func buildContentMapperResolution(raw *compiler.Program, redirect module.Resolve
 	sources, extensions := contentMappedProjectReferenceSources(raw)
 	return composeContentMapperResolution(raw.CommandLine(), redirect, sources, extensions)
 }
-func (b *compilerBackend) knownSourceFileName(string) string { return "" }
+func (b *compilerBackend) knownSourceFileName(string) string   { return "" }
+func (b *compilerBackend) universeFiles() []ModuleFileIdentity { return nil }
+func (b *compilerBackend) hasUniverseFile(tspath.PathKey) bool { return false }
+func (b *compilerBackend) universeFileView(p *Program, path tspath.PathKey, ownedFile *ast.SourceFile) (UniverseFileView, bool) {
+	file := ownedFile
+	if file == nil {
+		file = b.sourceFileByPath(path)
+	}
+	if file == nil {
+		return UniverseFileView{}, false
+	}
+	return ownedUniverseFileView(p, b, file), true
+}
+func (b *compilerBackend) universeTargetForPath(string) (ResolvedModuleTarget, bool) {
+	return ResolvedModuleTarget{}, false
+}
+func (b *compilerBackend) universeFileNameByPath(tspath.PathKey) string { return "" }
+
+func ownedUniverseFileView(p *Program, backend sourceBackend, file *ast.SourceFile) UniverseFileView {
+	return UniverseFileView{
+		File:                    file,
+		PathKey:                 file.PathKey(),
+		Metadata:                backend.sourceFileMetadata(file),
+		HasSyntacticDiagnostics: len(backend.syntacticDiagnostics(context.Background(), file)) != 0,
+		ResolutionMode: func(specifier *ast.StringLiteralLike) core.ResolutionMode {
+			if specifier == nil || !ast.IsStringLiteralLike(specifier) {
+				return core.ResolutionModeNone
+			}
+			return resolutionMode(p, file, specifier)
+		},
+	}
+}
 
 // tsgo's DeclarationTransformer calls unlocked EmitResolver.*Unsafe methods
 // when isolatedDeclarations is enabled. Gate checker borrows with a shared
@@ -1037,7 +1075,11 @@ func (s *parsedBackend) modeForUsageLocation(file ast.HasFileName, location *ast
 	if entry, ok := s.redirectsByPath[file.PathKey()]; ok && entry.redirect != nil {
 		options = module.GetCompilerOptionsWithRedirect(s.options, entry.redirect)
 	}
-	return compiler.GetModeForUsageLocation(file.FileName(), s.metadataByPath[file.PathKey()], location, options)
+	metadata, ok := s.metadataByPath[file.PathKey()]
+	if !ok && s.universe != nil {
+		metadata = s.universe.sourceFileMetaData(file.FileName())
+	}
+	return compiler.GetModeForUsageLocation(file.FileName(), metadata, location, options)
 }
 func (s *parsedBackend) resolvedModule(file ast.HasFileName, name string, mode core.ResolutionMode) *module.ResolvedModule {
 	if file == nil {
@@ -1049,6 +1091,13 @@ func (s *parsedBackend) resolveModuleName(name string, containingFile string, mo
 	file, ok := tryToRootedFilePath(containingFile, s.currentDirectory)
 	if !ok {
 		return nil
+	}
+	if s.universe != nil {
+		// Detach both specifier and containing file strings from any caller
+		// AST's SourceFile.Text() before caching inside the shared
+		// RootUniverse resolver.
+		name = strings.Clone(name)
+		file = tspath.RootedFilePathFromNormalized(strings.Clone(file.AsString()))
 	}
 	resolved, _, _ := s.resolver.ResolveModuleName(name, file, mode, redirect)
 	return resolved
@@ -1066,14 +1115,79 @@ func (s *parsedBackend) sourceFileByPath(path tspath.PathKey) *ast.SourceFile {
 	return s.sourcesByPath[path]
 }
 func (s *parsedBackend) knownSourceFileName(fileName string) string {
-	if len(s.knownRootPaths) == 0 {
+	if s.universe == nil && len(s.knownRootPaths) == 0 {
 		return ""
 	}
 	rooted, ok := tryToRootedPath(fileName, s.currentDirectory)
 	if !ok {
 		return ""
 	}
-	return s.knownRootPaths[s.fs.CaseSensitivity().PathKey(rooted)]
+	pathKey := s.fs.CaseSensitivity().PathKey(rooted)
+	if s.universe != nil {
+		if target, exists := s.universe.fileByPath[pathKey]; exists {
+			return target.AsString()
+		}
+		return ""
+	}
+	return s.knownRootPaths[pathKey]
+}
+func (s *parsedBackend) universeFiles() []ModuleFileIdentity {
+	if s.universe == nil {
+		return nil
+	}
+	return s.universe.files
+}
+func (s *parsedBackend) hasUniverseFile(path tspath.PathKey) bool {
+	if s.universe == nil {
+		return false
+	}
+	_, ok := s.universe.fileByPath[path]
+	return ok
+}
+func (s *parsedBackend) universeFileView(p *Program, path tspath.PathKey, ownedFile *ast.SourceFile) (UniverseFileView, bool) {
+	file := ownedFile
+	if file == nil {
+		file = s.sourceFileByPath(path)
+	}
+	if file != nil {
+		return ownedUniverseFileView(p, s, file), true
+	}
+	if s.universe == nil {
+		return UniverseFileView{}, false
+	}
+	return s.universe.transientFileView(path)
+}
+func (s *parsedBackend) universeTargetForPath(resolvedPath string) (ResolvedModuleTarget, bool) {
+	if s.universe == nil {
+		return ResolvedModuleTarget{}, false
+	}
+	rooted, ok := tryToRootedPath(resolvedPath, s.currentDirectory)
+	if !ok {
+		return ResolvedModuleTarget{}, false
+	}
+	pathKey := s.fs.CaseSensitivity().PathKey(rooted)
+	targetFile, ok := s.universe.fileByPath[pathKey]
+	if !ok {
+		return ResolvedModuleTarget{}, false
+	}
+	return ResolvedModuleTarget{
+		ResolvedPath:      resolvedPath,
+		TargetFileName:    targetFile.AsString(),
+		TargetPathKey:     pathKey,
+		TargetMetadata:    s.universe.sourceFileMetaData(targetFile),
+		InUniverse:        true,
+		ContentMapperStub: false,
+		Resolved:          true,
+	}, true
+}
+func (s *parsedBackend) universeFileNameByPath(path tspath.PathKey) string {
+	if s.universe == nil {
+		return ""
+	}
+	if targetFile, ok := s.universe.fileByPath[path]; ok {
+		return targetFile.AsString()
+	}
+	return ""
 }
 func (s *parsedBackend) sourceFileMetadata(file *ast.SourceFile) ast.SourceFileMetaData {
 	return s.metadataByPath[file.PathKey()]

@@ -123,12 +123,21 @@ func resolveWithOptions(p *program.Program, name, containingFile string, options
 	if dirInvariant {
 		cacheFile = tspath.GetDirectoryPath(containingFile)
 	}
-	result := program.Cached(p, resolutionKey{name, cacheFile, optionsKey}, func() Result {
+	// Detach cache key and resolution inputs from any caller AST's
+	// SourceFile.Text() before publishing into the universe-scoped cache so
+	// neither keys nor cached Result strings can pin a completed batch's buffer.
+	name = strings.Clone(name)
+	cacheFile = strings.Clone(cacheFile)
+	result := program.CachedByUniverse(p, resolutionKey{name, cacheFile, optionsKey}, func() Result {
 		options = defaultOptions(options)
-		resolverFile := containingFile
-		if dirInvariant && len(options.MainFields) != 0 {
-			dir := tspath.ResolvePath(p.CurrentDirectory(), cacheFile)
-			resolverFile = tspath.ResolvePath(dir, "__import__.js")
+		resolverFile := cacheFile
+		if dirInvariant {
+			if len(options.MainFields) != 0 {
+				dir := tspath.ResolvePath(p.CurrentDirectory(), cacheFile)
+				resolverFile = tspath.ResolvePath(dir, "__import__.js")
+			} else {
+				resolverFile = strings.Clone(containingFile)
+			}
 		}
 		resolver := nodeResolver{program: p, fileName: resolverFile, options: options}
 		return resolver.resolve(name)

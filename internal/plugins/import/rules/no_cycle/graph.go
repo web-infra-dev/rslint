@@ -42,6 +42,12 @@ type moduleNode struct {
 	expand []int32
 }
 
+const (
+	nodeUnclaimed uint32 = iota
+	nodePopulating
+	nodePopulated
+)
+
 type moduleGraph struct {
 	nodes []moduleNode
 	index map[tspath.PathKey]int32
@@ -64,6 +70,15 @@ type moduleGraph struct {
 	// explored[i].Load() observes true, callers inspect i's reachable subgraph
 	// without acquiring mu.
 	explored []atomic.Bool
+
+	// nodeState and nodeOnce coordinate lock-free cooperative population of
+	// nodes[i] before Tarjan acquires mu. A worker claiming nodeState[i] via
+	// nodeUnclaimed->nodePopulating calls ensureNodePopulated, which populates
+	// nodes[i] inside nodeOnce[i].Do and publishes nodePopulated. Observing
+	// nodePopulated (or returning from ensureNodePopulated) establishes a
+	// happens-before edge to the completed immutable nodes[i].
+	nodeState []atomic.Uint32
+	nodeOnce  []sync.Once
 
 	referenceKinds     program.ModuleReferenceKinds
 	allowUnsafeDynamic bool
@@ -294,6 +309,8 @@ func newModuleGraph(sourceGraph program.ModuleGraph, settings *import_utils.Modu
 		index:              make(map[tspath.PathKey]int32, count),
 		group:              make([]int32, count),
 		explored:           make([]atomic.Bool, count),
+		nodeState:          make([]atomic.Uint32, count),
+		nodeOnce:           make([]sync.Once, count),
 		referenceKinds:     opts.referenceKinds,
 		allowUnsafeDynamic: opts.allowUnsafeDynamicCyclicDependency,
 		nextGroup:          1,
@@ -307,6 +324,165 @@ func newModuleGraph(sourceGraph program.ModuleGraph, settings *import_utils.Modu
 	return graph
 }
 
+// prefetchScratch mirrors tarjanScratch's dense-vs-sparse sizing strategy:
+// projects up to maxPooledTarjanNodes use a pooled dense bitset with O(touched)
+// reset, while larger projects switch to a pooled sparse visitedMap so each
+// search allocates proportionally to the nodes it actually visits.
+type prefetchScratch struct {
+	visitedWords []uint64
+	touchedWords []int
+	visitedMap   map[int32]struct{}
+	stack        []int32
+	useMap       bool
+}
+
+var prefetchScratchPool sync.Pool
+
+func acquirePrefetchScratch(count int) *prefetchScratch {
+	s, _ := prefetchScratchPool.Get().(*prefetchScratch)
+	if s == nil {
+		s = &prefetchScratch{}
+	}
+	s.prepare(count)
+	return s
+}
+
+func (s *prefetchScratch) prepare(count int) {
+	if count > maxPooledTarjanNodes {
+		s.useMap = true
+		if s.visitedMap == nil {
+			s.visitedMap = make(map[int32]struct{}, 16)
+		}
+		return
+	}
+	s.useMap = false
+	words := (count + 63) / 64
+	if cap(s.visitedWords) < words {
+		s.visitedWords = make([]uint64, words)
+	} else {
+		s.visitedWords = s.visitedWords[:words]
+	}
+}
+
+func (s *prefetchScratch) markVisited(node int32) bool {
+	if s.useMap {
+		if _, seen := s.visitedMap[node]; seen {
+			return false
+		}
+		s.visitedMap[node] = struct{}{}
+		return true
+	}
+	word := int(node) >> 6
+	bit := uint64(1) << (uint(node) & 63)
+	if s.visitedWords[word]&bit != 0 {
+		return false
+	}
+	if s.visitedWords[word] == 0 {
+		s.touchedWords = append(s.touchedWords, word)
+	}
+	s.visitedWords[word] |= bit
+	return true
+}
+
+func (s *prefetchScratch) reset() {
+	if s.useMap {
+		if len(s.visitedMap) > maxPooledTarjanMapEntries {
+			s.visitedMap = nil
+		} else {
+			clear(s.visitedMap)
+		}
+		s.useMap = false
+	} else {
+		for _, word := range s.touchedWords {
+			s.visitedWords[word] = 0
+		}
+		s.touchedWords = s.touchedWords[:0]
+	}
+	s.stack = s.stack[:0]
+}
+
+func releasePrefetchScratch(s *prefetchScratch) {
+	if cap(s.visitedWords) > maxPooledTarjanNodes/64 {
+		s.visitedWords = nil
+	}
+	if cap(s.touchedWords) > maxPooledTarjanNodes/64 {
+		s.touchedWords = nil
+	}
+	if cap(s.stack) > maxPooledTarjanNodes {
+		s.stack = nil
+	}
+	prefetchScratchPool.Put(s)
+}
+
+func (graph *moduleGraph) ensureNodePopulated(
+	sourceGraph program.ModuleGraph,
+	files []program.ModuleFileIdentity,
+	nodeIdx int32,
+) *moduleNode {
+	if graph.nodeState[nodeIdx].Load() == nodePopulated {
+		return &graph.nodes[nodeIdx]
+	}
+	graph.nodeState[nodeIdx].CompareAndSwap(nodeUnclaimed, nodePopulating)
+	graph.nodeOnce[nodeIdx].Do(func() {
+		graph.populateNode(sourceGraph, nodeIdx, files[nodeIdx].PathKey)
+		graph.nodeState[nodeIdx].Store(nodePopulated)
+	})
+	return &graph.nodes[nodeIdx]
+}
+
+// prefetchReachable cooperatively populates reachable nodes outside graph.mu
+// so concurrent lint workers parse and resolve out-of-batch files in parallel
+// across cores instead of serializing behind Tarjan's mutex. Nodes actively
+// being populated by another worker (nodePopulating) are skipped without
+// blocking so this worker steals unclaimed deeper nodes.
+func (graph *moduleGraph) prefetchReachable(
+	sourceGraph program.ModuleGraph,
+	files []program.ModuleFileIdentity,
+	self int32,
+) {
+	if graph.explored[self].Load() {
+		return
+	}
+	s := acquirePrefetchScratch(len(graph.nodes))
+	defer func() {
+		s.reset()
+		releasePrefetchScratch(s)
+	}()
+
+	s.markVisited(self)
+	s.stack = append(s.stack, self)
+	for len(s.stack) > 0 {
+		last := len(s.stack) - 1
+		v := s.stack[last]
+		s.stack = s.stack[:last]
+		if graph.explored[v].Load() {
+			continue
+		}
+		var node *moduleNode
+		switch graph.nodeState[v].Load() {
+		case nodeUnclaimed:
+			if !graph.nodeState[v].CompareAndSwap(nodeUnclaimed, nodePopulating) {
+				if graph.nodeState[v].Load() != nodePopulated {
+					continue
+				}
+				node = &graph.nodes[v]
+			} else {
+				node = graph.ensureNodePopulated(sourceGraph, files, v)
+			}
+		case nodePopulated:
+			node = &graph.nodes[v]
+		default:
+			// Another worker is actively populating v; skip without blocking.
+			continue
+		}
+		for _, target := range node.edge {
+			if target >= 0 && !graph.explored[target].Load() && s.markVisited(target) {
+				s.stack = append(s.stack, target)
+			}
+		}
+	}
+}
+
 // ensureExplored populates the outgoing edges and finalizes the strongly
 // connected components for self and every file reachable from it over edge.
 // Because Tarjan closes every SCC completely before returning from its root,
@@ -317,14 +493,18 @@ func (graph *moduleGraph) ensureExplored(sourceGraph program.ModuleGraph, self i
 	if graph.explored[self].Load() {
 		return
 	}
+	files := sourceGraph.UniverseFiles()
+	graph.prefetchReachable(sourceGraph, files, self)
+	if graph.explored[self].Load() {
+		return
+	}
 	graph.mu.Lock()
 	defer graph.mu.Unlock()
 	if graph.explored[self].Load() {
 		return
 	}
-	files := sourceGraph.UniverseFiles()
 	graph.tarjanVisit(self, func(nodeIdx int32) {
-		graph.populateNode(sourceGraph, nodeIdx, files[nodeIdx].PathKey)
+		graph.ensureNodePopulated(sourceGraph, files, nodeIdx)
 	})
 }
 

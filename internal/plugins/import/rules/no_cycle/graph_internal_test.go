@@ -1,10 +1,12 @@
 package no_cycle
 
 import (
+	"fmt"
 	"reflect"
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -41,10 +43,13 @@ func graphFor(adjacency [][]int32) *moduleGraph {
 		nodes:     make([]moduleNode, count),
 		group:     make([]int32, count),
 		explored:  make([]atomic.Bool, count),
+		nodeState: make([]atomic.Uint32, count),
+		nodeOnce:  make([]sync.Once, count),
 		nextGroup: 1,
 	}
 	for node, edges := range adjacency {
 		graph.nodes[node].edge = edges
+		graph.nodeState[node].Store(nodePopulated)
 	}
 	return graph
 }
@@ -385,6 +390,52 @@ func TestTarjanVisitPanicRestoresScratch(t *testing.T) {
 	}
 }
 
+func TestEnsureExploredAbovePoolLimitUsesSparsePrefetchAndTarjan(t *testing.T) {
+	const (
+		totalNodes = maxPooledTarjanNodes + 1
+		entries    = 512
+		leaf       = 0
+	)
+	adjacency := make([][]int32, totalNodes)
+	leafEdge := []int32{leaf}
+	for i := 1; i <= entries; i++ {
+		adjacency[i] = leafEdge
+	}
+
+	graph := graphFor(adjacency)
+	res := testing.Benchmark(func(b *testing.B) {
+		b.ReportAllocs()
+		for range b.N {
+			b.StopTimer()
+			for i := 0; i <= entries; i++ {
+				graph.group[i] = 0
+				graph.explored[i].Store(false)
+			}
+			graph.nextGroup = 1
+			b.StartTimer()
+			for i := 1; i <= entries; i++ {
+				graph.ensureExplored(program.ModuleGraph{}, int32(i))
+			}
+		}
+	})
+	if graph.group[leaf] == 0 {
+		t.Fatal("leaf was not explored")
+	}
+	for i := 1; i <= entries; i++ {
+		if graph.group[i] == 0 || graph.group[i] == graph.group[leaf] {
+			t.Fatalf("entry %d got unexpected group %d (leaf=%d)", i, graph.group[i], graph.group[leaf])
+		}
+	}
+	if graph.group[totalNodes-1] != 0 {
+		t.Fatal("unreferenced tail node should remain unexplored")
+	}
+	// Both prefetchReachable and tarjanVisit switch to pooled sparse maps above
+	// maxPooledTarjanNodes, keeping 512 full ensureExplored calls well under 1 MiB.
+	if bytesPerOp := res.AllocedBytesPerOp(); bytesPerOp > 1024*1024 {
+		t.Fatalf("512 ensureExplored calls over %d-node graph allocated %d B/op (want <= 1 MiB)", totalNodes, bytesPerOp)
+	}
+}
+
 func TestTarjanVisitAbovePoolLimitUsesSparseIndex(t *testing.T) {
 	const (
 		totalNodes = maxPooledTarjanNodes + 1
@@ -625,4 +676,177 @@ func TestModuleGraphDetachesSourceFilesAndText(t *testing.T) {
 		t.Fatalf("detectCycle after GC = (%+v, %v), want (%+v, true)", route, found, want)
 	}
 	runtime.KeepAlive(retainedGraph)
+}
+
+func TestModuleGraphConcurrentPrefetchAndExploreRaceFree(t *testing.T) {
+	t.Parallel()
+
+	const (
+		root      = "/no-cycle-concurrent"
+		fileCount = 48
+		batchSize = 4
+		workers   = 16
+	)
+
+	// Build a 48-file graph with multiple cycles, overlapping figure-eight
+	// cycles, a dynamic import cycle edge, cross edges between SCCs, and
+	// acyclic chains spanning across all streamed batches.
+	edges := map[int][]int{
+		// 4-cycle: 0 -> 1 -> 2 -> 3 -> 0, with cross edge 2 -> 4
+		0: {1},
+		1: {2},
+		2: {3, 4},
+		3: {0},
+		// Figure-eight SCC: {4, 5, 6, 7, 8} with cross edge 6 -> 9
+		4: {5},
+		5: {6, 7},
+		6: {4, 9},
+		7: {8},
+		8: {5},
+		// 6-cycle: 9 -> 10 -> 11 -> 12 -> 13 -> 14 -> 9 with tail 12 -> 21 -> 22
+		9:  {10},
+		10: {11},
+		11: {12},
+		12: {13, 21},
+		13: {14},
+		14: {9},
+		// Chains feeding into cycles
+		15: {16},
+		16: {0},
+		17: {18},
+		18: {4},
+		19: {20},
+		20: {9},
+		21: {22},
+	}
+	for i := 23; i < fileCount-1; i++ {
+		edges[i] = append(edges[i], i+1)
+		if i+5 < fileCount {
+			edges[i] = append(edges[i], i+5)
+		}
+	}
+
+	rootFiles := make([]string, fileCount)
+	overlay := make(map[string]string, fileCount)
+	for i := range fileCount {
+		name := tspath.ResolvePath(root, fmt.Sprintf("f_%02d.ts", i))
+		rootFiles[i] = name
+		var b strings.Builder
+		fmt.Fprintf(&b, "export const v%d = %d;\n", i, i)
+		for _, target := range edges[i] {
+			if i == 14 && target == 9 {
+				fmt.Fprintf(&b, "export const dyn = import('./f_%02d');\n", target)
+			} else {
+				fmt.Fprintf(&b, "import './f_%02d';\n", target)
+			}
+		}
+		overlay[name] = b.String()
+	}
+
+	fs := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), overlay)
+	compilerOpts := &core.CompilerOptions{
+		NoLib:            core.TSTrue,
+		Module:           core.ModuleKindESNext,
+		ModuleResolution: core.ModuleResolutionKindBundler,
+	}
+
+	monoProg, err := program.NewFromRoots(program.RootOptions{
+		RootFileNames:   rootFiles,
+		Host:            hostfs.CreateCompilerHost(root, fs),
+		CompilerOptions: compilerOpts,
+		SingleThreaded:  true,
+	})
+	if err != nil {
+		t.Fatalf("monolithic NewFromRoots: %v", err)
+	}
+
+	universe, err := program.NewRootUniverse(program.RootUniverseOptions{
+		RootFileNames:   rootFiles,
+		Host:            hostfs.CreateCompilerHost(root, fs),
+		CompilerOptions: compilerOpts,
+	})
+	if err != nil {
+		t.Fatalf("NewRootUniverse: %v", err)
+	}
+	batches := make([]*program.Program, 0, fileCount/batchSize)
+	for start := 0; start < fileCount; start += batchSize {
+		batchProg, err := program.NewFromRoots(program.RootOptions{
+			RootFileNames:   rootFiles[start : start+batchSize],
+			CompilerOptions: compilerOpts,
+			Universe:        universe,
+		})
+		if err != nil {
+			t.Fatalf("batch NewFromRoots(%d): %v", start, err)
+		}
+		batches = append(batches, batchProg)
+	}
+
+	opts := ruleOptions{
+		maxDepth:       unlimitedDepth,
+		referenceKinds: program.ESModuleReferences,
+	}
+	monoSettings := import_utils.SettingsFor(program.BindContext(rule.RuleContext{}, monoProg))
+	monoGraph := newModuleGraph(monoProg.ModuleGraph(), monoSettings, opts)
+	for i := range int32(fileCount) {
+		monoGraph.ensureExplored(monoProg.ModuleGraph(), i)
+	}
+
+	streamSettings := import_utils.SettingsFor(program.BindContext(rule.RuleContext{}, batches[0]))
+	streamGraph := newModuleGraph(batches[0].ModuleGraph(), streamSettings, opts)
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := range workers {
+		go func(workerID int) {
+			defer wg.Done()
+			<-start
+			// Each worker visits all nodes in a distinct stepped order using
+			// the batch Program owning each node so concurrent workers contend
+			// on prefetchReachable, ensureNodePopulated, and tarjanVisit.
+			stride := (workerID*2 + 1) % fileCount
+			if stride == 0 {
+				stride = 1
+			}
+			for step := range fileCount {
+				idx := (workerID*3 + step*stride) % fileCount
+				streamGraph.ensureExplored(batches[idx/batchSize].ModuleGraph(), int32(idx))
+			}
+		}(w)
+	}
+	close(start)
+	wg.Wait()
+
+	for i := range fileCount {
+		if !streamGraph.explored[i].Load() {
+			t.Fatalf("node %d was not marked explored", i)
+		}
+		if got := streamGraph.nodeState[i].Load(); got != nodePopulated {
+			t.Fatalf("node %d state = %d, want nodePopulated (%d)", i, got, nodePopulated)
+		}
+	}
+
+	wantComponents := componentsOf(monoGraph.group)
+	gotComponents := componentsOf(streamGraph.group)
+	if !reflect.DeepEqual(gotComponents, wantComponents) {
+		t.Fatalf("SCC partition mismatch:\ngot =%v\nwant=%v", gotComponents, wantComponents)
+	}
+
+	for i := range int32(fileCount) {
+		wantNode := &monoGraph.nodes[i]
+		gotNode := &streamGraph.nodes[i]
+		if !reflect.DeepEqual(gotNode.edge, wantNode.edge) {
+			t.Fatalf("node %d edges mismatch: got=%v want=%v", i, gotNode.edge, wantNode.edge)
+		}
+		for _, target := range wantNode.edge {
+			if target < 0 {
+				continue
+			}
+			wantRoute, wantFound := monoGraph.detectCycle(opts, i, make(map[int32]bool), target)
+			gotRoute, gotFound := streamGraph.detectCycle(opts, i, make(map[int32]bool), target)
+			if gotFound != wantFound || !reflect.DeepEqual(gotRoute, wantRoute) {
+				t.Fatalf("detectCycle(%d -> %d) mismatch: got=(%+v, %v) want=(%+v, %v)", i, target, gotRoute, gotFound, wantRoute, wantFound)
+			}
+		}
+	}
 }

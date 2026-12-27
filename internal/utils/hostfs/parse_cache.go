@@ -394,6 +394,18 @@ func (h *cachingCompilerHost) GetCurrentDirectory() tspath.RootedDirectoryPath {
 	return HostCurrentDirectory(h.CompilerHost)
 }
 
+// ReadSourceText reads raw source text for path through the host's bound
+// source snapshot generation when present, falling back to FS().ReadFile.
+// It does not parse or retain an AST.
+func (h *cachingCompilerHost) ReadSourceText(path tspath.RootedFilePath) (string, bool) {
+	if h.sources != nil {
+		generation := h.sources.currentSourceGeneration()
+		snapshot, ok := h.sources.acquireSourceSnapshot(h.FS(), generation, path)
+		return snapshot.text, ok
+	}
+	return h.FS().ReadFile(path)
+}
+
 // WithParseCache wraps host with the shared parse cache. A nil cache returns
 // the host unchanged, so callers need no branches. The cache must be created
 // at the pipeline entry and passed down explicitly (I9) — never stored in a
