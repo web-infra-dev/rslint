@@ -3,8 +3,6 @@
 package sort_comp
 
 import (
-	"fmt"
-	"strings"
 	"testing"
 
 	"github.com/web-infra-dev/rslint/internal/plugins/react/rules/fixtures"
@@ -12,19 +10,57 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
-func TestSortCompRejectsInvalidRegexPattern(t *testing.T) {
-	defer func() {
-		recovered := recover()
-		if recovered == nil {
-			t.Fatal("expected invalid regex pattern to panic")
+func TestSortCompMalformedRegexDoesNotPanic(t *testing.T) {
+	// Direct Run calls with invalid regex patterns in order or referenced groups
+	// must degrade cleanly to empty listeners instead of panicking.
+	for _, rawOptions := range [][]any{
+		{map[string]any{"order": []any{"/[unclosed/", "render"}}},
+		{map[string]any{"order": []any{"/[/", "render"}}},
+		{map[string]any{"order": []any{"/^on/ii", "render"}}},
+		{map[string]any{
+			"order":  []any{"custom", "render"},
+			"groups": map[string]any{"custom": []any{"/[unclosed/"}},
+		}},
+	} {
+		listeners := SortCompRule.Run(rule.RuleContext{}, rawOptions)
+		if len(listeners) != 0 {
+			t.Fatalf("expected empty listeners for invalid regex options %#v, got %d listeners", rawOptions, len(listeners))
 		}
-		if message := fmt.Sprint(recovered); !strings.Contains(message, `react/sort-comp: invalid regular expression "/[/"`) {
-			t.Fatalf("unexpected panic: %v", recovered)
-		}
-	}()
+	}
 
-	SortCompRule.Run(rule.RuleContext{}, []any{
-		map[string]any{"order": []any{"/[/", "render"}},
+	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &SortCompRule, []rule_tester.ValidTestCase{
+		// Malformed regex in order degrades to a no-op without panicking or emitting false positives.
+		{
+			Code:    `class Foo extends React.Component { render() {} displayName() {} }`,
+			Tsx:     true,
+			Options: sortCompOrder("/[unclosed/", "render"),
+		},
+		// Malformed regex in a referenced custom group degrades cleanly.
+		{
+			Code: `class Foo extends React.Component { render() {} componentDidMount() {} }`,
+			Tsx:  true,
+			Options: map[string]any{
+				"order":  []any{"custom", "render"},
+				"groups": map[string]any{"custom": []any{"/[unclosed/"}},
+			},
+		},
+		// Duplicate regex flags degrade cleanly.
+		{
+			Code:    `class Foo extends React.Component { render() {} onClick() {} }`,
+			Tsx:     true,
+			Options: sortCompOrder("/^on/ii", "render"),
+		},
+	}, []rule_tester.InvalidTestCase{
+		// Malformed regex in an unreferenced group does not disable valid order entries.
+		{
+			Code: `class Foo extends React.Component { render() {} componentDidMount() {} }`,
+			Tsx:  true,
+			Options: map[string]any{
+				"order":  []any{"lifecycle", "render"},
+				"groups": map[string]any{"unused": []any{"/[unclosed/"}},
+			},
+			Errors: []rule_tester.InvalidTestCaseError{sortCompError("render", "after", "componentDidMount")},
+		},
 	})
 }
 

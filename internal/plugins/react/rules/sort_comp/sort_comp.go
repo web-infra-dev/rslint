@@ -3,7 +3,6 @@ package sort_comp
 
 import (
 	_ "embed"
-	"fmt"
 	"math"
 	"slices"
 	"sort"
@@ -242,11 +241,11 @@ type pattern struct {
 	re   *esregexp.RegExp
 }
 
-func parsePattern(text string) (pattern, error) {
+func parsePattern(text string) (pattern, bool) {
 	first := strings.IndexByte(text, '/')
 	last := strings.LastIndexByte(text, '/')
 	if first < 0 || first == last || last == 0 {
-		return pattern{text: text}, nil
+		return pattern{text: text}, true
 	}
 	flags := text[last+1:]
 	flagEnd := 0
@@ -256,9 +255,38 @@ func parsePattern(text string) (pattern, error) {
 	flags = flags[:flagEnd]
 	re, err := esregexp.Compile(text[first+1:last], flags)
 	if err != nil {
-		return pattern{}, fmt.Errorf("invalid regular expression %q: %w", text, err)
+		return pattern{}, false
 	}
-	return pattern{re: re}, nil
+	return pattern{re: re}, true
+}
+
+type compiledOptions struct {
+	order []pattern
+	valid bool
+}
+
+var defaultCompiledOptions = compileOptions(parseOptions(nil))
+
+func compileOptions(opts options) compiledOptions {
+	expanded := expandedOrder(opts)
+	order := make([]pattern, len(expanded))
+	for index, entry := range expanded {
+		parsed, ok := parsePattern(entry)
+		if !ok {
+			return compiledOptions{}
+		}
+		order[index] = parsed
+	}
+	return compiledOptions{order: order, valid: true}
+}
+
+func getCompiledOptions(ctx rule.RuleContext, rawOptions []any) compiledOptions {
+	if len(rawOptions) == 0 {
+		return defaultCompiledOptions
+	}
+	return rule.CachedByOptions(ctx, rawOptions, func() compiledOptions {
+		return compileOptions(parseOptions(rawOptions))
+	})
 }
 
 func referenceIndexes(info memberInfo, order []pattern) []int {
@@ -513,16 +541,17 @@ var SortCompRule = rule.Rule{
 	Name:   "react/sort-comp",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
-		opts := parseOptions(rawOptions)
-		expanded := expandedOrder(opts)
-		order := make([]pattern, len(expanded))
-		for index, entry := range expanded {
-			parsed, err := parsePattern(entry)
-			if err != nil {
-				panic(fmt.Errorf("react/sort-comp: %w", err))
-			}
-			order[index] = parsed
+		compiled := getCompiledOptions(ctx, rawOptions)
+		if !compiled.valid {
+			// Upstream throws a SyntaxError from `new RegExp(...)` on a
+			// malformed pattern. Degrade to a no-op instead of panicking so one
+			// invalid config does not crash linting or emit false-positive
+			// ordering reports for members whose group failed to compile.
+			return rule.RuleListeners{}
 		}
+		order := compiled.order
+		// Keep ctx.Settings outside CachedByOptions because options cache keys
+		// solely on rule options, not settings.
 		pragma := reactutil.GetReactPragmaFromContext(ctx)
 		createClass := reactutil.GetReactCreateClass(ctx.Settings)
 		errors := map[int]*storedError{}

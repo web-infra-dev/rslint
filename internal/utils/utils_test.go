@@ -2,12 +2,21 @@ package utils
 
 import (
 	"math"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/bundled"
+	"github.com/microsoft/TypeScript/tsc/shim/checker"
+	"github.com/microsoft/TypeScript/tsc/shim/compiler"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
+	"github.com/microsoft/TypeScript/tsc/shim/tsoptions"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	"github.com/microsoft/TypeScript/tsc/shim/vfs/cachedvfs"
+	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 )
 
 func TestIsStrictCompilerOptionEnabled(t *testing.T) {
@@ -1307,6 +1316,211 @@ func TestTrimNodeTextRange(t *testing.T) {
 					t.Fatalf("JsxText TrimmedNodeText() = %q, want %q", got, tc.want)
 				}
 			})
+		}
+	})
+}
+
+func compileNoLibTestProgram(t *testing.T, code string) (*ast.SourceFile, *checker.Checker, func()) {
+	t.Helper()
+	tmpDir := t.TempDir()
+	normalizedDir := tspath.NormalizePath(tmpDir)
+	normalizedFile := tspath.NormalizePath(filepath.Join(tmpDir, "no_lib.ts"))
+	if err := os.WriteFile(filepath.Join(tmpDir, "no_lib.ts"), []byte(code), 0o600); err != nil {
+		t.Fatalf("write no_lib.ts: %v", err)
+	}
+	fs := bundled.WrapFS(cachedvfs.From(osvfs.FS()))
+	host := compiler.NewCompilerHost(fs, bundled.LibPath(), nil, nil, nil)
+	opts := &core.CompilerOptions{
+		Strict: core.TSTrue,
+		NoLib:  core.TSTrue,
+		Types:  []string{},
+	}
+	rootedDir := tspath.RootedDirectoryPathFromAbsolute(normalizedDir)
+	rootedFile := tspath.RootedFilePathFromAbsolute(normalizedFile)
+	parsed := tsoptions.NewParsedCommandLine(opts, []tspath.RootedFilePath{rootedFile}, nil, rootedDir, fs.CaseSensitivity())
+	prog, err := compiler.NewProgram(t.Context(), compiler.ProgramOptions{
+		Config:         parsed,
+		Host:           host,
+		SingleThreaded: core.TSTrue,
+	})
+	if err != nil {
+		t.Fatalf("NewProgram: %v", err)
+	}
+	prog.BindSourceFiles()
+	sf := prog.GetSourceFile(rootedFile)
+	if sf == nil {
+		t.Fatalf("GetSourceFile(%q) returned nil", normalizedFile)
+	}
+	tc, done := prog.GetTypeChecker(t.Context())
+	return sf, tc, done
+}
+
+func collectDeclaredVarTypes(sf *ast.SourceFile, tc *checker.Checker) map[string]*checker.Type {
+	types := make(map[string]*checker.Type)
+	for _, stmt := range sf.Statements.Nodes {
+		if stmt.Kind != ast.KindVariableStatement {
+			continue
+		}
+		for _, decl := range stmt.AsVariableStatement().DeclarationList.AsVariableDeclarationList().Declarations.Nodes {
+			vd := decl.AsVariableDeclaration()
+			types[vd.Name().Text()] = tc.GetTypeAtLocation(vd.Name())
+		}
+	}
+	return types
+}
+
+func TestIsTypeAnyAndUnknownArrayType(t *testing.T) {
+	t.Parallel()
+
+	t.Run("standard_lib", func(t *testing.T) {
+		t.Parallel()
+
+		code := `
+declare const anyArr: any[];
+declare const readonlyAnyArr: readonly any[];
+declare const unknownArr: unknown[];
+declare const readonlyUnknownArr: readonly unknown[];
+declare const strArr: string[];
+declare const num: number;
+declare const bareArray: Array;
+declare const emptyGenericArray: Array<>;
+declare const emptyGenericReadonlyArray: ReadonlyArray<>;
+`
+		sf, tc, done := compileTestProgramForTypes(t, code)
+		defer done()
+		types := collectDeclaredVarTypes(sf, tc)
+
+		cases := []struct {
+			name        string
+			wantAny     bool
+			wantUnknown bool
+		}{
+			{"anyArr", true, false},
+			{"readonlyAnyArr", true, false},
+			{"unknownArr", false, true},
+			{"readonlyUnknownArr", false, true},
+			{"strArr", false, false},
+			{"num", false, false},
+			{"bareArray", false, false},
+			{"emptyGenericArray", false, false},
+			{"emptyGenericReadonlyArray", false, false},
+		}
+		for _, tcCase := range cases {
+			typ := types[tcCase.name]
+			if typ == nil {
+				t.Fatalf("missing type for %q", tcCase.name)
+			}
+			if got := IsTypeAnyArrayType(typ, tc); got != tcCase.wantAny {
+				t.Errorf("IsTypeAnyArrayType(%s) = %v, want %v", tcCase.name, got, tcCase.wantAny)
+			}
+			if got := IsTypeUnknownArrayType(typ, tc); got != tcCase.wantUnknown {
+				t.Errorf("IsTypeUnknownArrayType(%s) = %v, want %v", tcCase.name, got, tcCase.wantUnknown)
+			}
+		}
+	})
+
+	t.Run("no_lib_zero_param_and_missing_array", func(t *testing.T) {
+		t.Parallel()
+
+		for _, tcCase := range []struct {
+			name        string
+			code        string
+			wantAny     bool
+			wantUnknown bool
+		}{
+			{
+				name: "zero_param_array_interface",
+				code: `
+interface Array {}
+declare const anyArr: any[];
+declare const unknownArr: unknown[];
+declare const bareArr: Array;
+`,
+				wantAny:     false,
+				wantUnknown: false,
+			},
+			{
+				name: "missing_array_interface",
+				code: `
+declare const anyArr: any[];
+declare const unknownArr: unknown[];
+declare const bareArr: Array;
+`,
+				wantAny:     false,
+				wantUnknown: false,
+			},
+			{
+				name: "single_param_array_without_index",
+				code: `
+interface Array<T> {}
+declare const anyArr: any[];
+declare const unknownArr: unknown[];
+declare const bareArr: Array;
+`,
+				wantAny:     true,
+				wantUnknown: true,
+			},
+		} {
+			t.Run(tcCase.name, func(t *testing.T) {
+				t.Parallel()
+				sf, tc, done := compileNoLibTestProgram(t, tcCase.code)
+				defer done()
+				types := collectDeclaredVarTypes(sf, tc)
+
+				if got := IsTypeAnyArrayType(types["anyArr"], tc); got != tcCase.wantAny {
+					t.Errorf("IsTypeAnyArrayType(anyArr) = %v, want %v", got, tcCase.wantAny)
+				}
+				if got := IsTypeUnknownArrayType(types["unknownArr"], tc); got != tcCase.wantUnknown {
+					t.Errorf("IsTypeUnknownArrayType(unknownArr) = %v, want %v", got, tcCase.wantUnknown)
+				}
+				if got := IsTypeAnyArrayType(types["bareArr"], tc); got {
+					t.Errorf("IsTypeAnyArrayType(bareArr) = true, want false")
+				}
+				if got := IsTypeUnknownArrayType(types["bareArr"], tc); got {
+					t.Errorf("IsTypeUnknownArrayType(bareArr) = true, want false")
+				}
+			})
+		}
+	})
+
+	t.Run("empty_type_args_guard_direct", func(t *testing.T) {
+		t.Parallel()
+
+		code := `
+declare const anyVal: any;
+declare const unknownVal: unknown;
+declare const strVal: string;
+`
+		sf, tc, done := compileTestProgramForTypes(t, code)
+		defer done()
+		types := collectDeclaredVarTypes(sf, tc)
+		anyType := types["anyVal"]
+		unknownType := types["unknownVal"]
+		strType := types["strVal"]
+
+		for _, tcCase := range []struct {
+			name     string
+			isArray  bool
+			typeArgs []*checker.Type
+			flag     checker.TypeFlags
+			want     bool
+		}{
+			{"nil typeArgs any", true, nil, checker.TypeFlagsAny, false},
+			{"empty typeArgs any", true, []*checker.Type{}, checker.TypeFlagsAny, false},
+			{"nil typeArgs unknown", true, nil, checker.TypeFlagsUnknown, false},
+			{"empty typeArgs unknown", true, []*checker.Type{}, checker.TypeFlagsUnknown, false},
+			{"non-array with any elem", false, []*checker.Type{anyType}, checker.TypeFlagsAny, false},
+			{"non-array with unknown elem", false, []*checker.Type{unknownType}, checker.TypeFlagsUnknown, false},
+			{"array with any elem matches any", true, []*checker.Type{anyType}, checker.TypeFlagsAny, true},
+			{"array with any elem rejects unknown", true, []*checker.Type{anyType}, checker.TypeFlagsUnknown, false},
+			{"array with unknown elem matches unknown", true, []*checker.Type{unknownType}, checker.TypeFlagsUnknown, true},
+			{"array with unknown elem rejects any", true, []*checker.Type{unknownType}, checker.TypeFlagsAny, false},
+			{"array with string elem rejects any", true, []*checker.Type{strType}, checker.TypeFlagsAny, false},
+			{"array with string elem rejects unknown", true, []*checker.Type{strType}, checker.TypeFlagsUnknown, false},
+		} {
+			if got := isArrayTypeWithElementFlag(tcCase.isArray, tcCase.typeArgs, tcCase.flag); got != tcCase.want {
+				t.Errorf("%s: isArrayTypeWithElementFlag() = %v, want %v", tcCase.name, got, tcCase.want)
+			}
 		}
 	})
 }

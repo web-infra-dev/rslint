@@ -4,6 +4,8 @@
 // regression it protects.
 package no_unsafe_argument
 
+// cspell:ignore Newable
+
 import (
 	"context"
 	"slices"
@@ -12,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/checker"
 	"github.com/microsoft/TypeScript/tsc/shim/compiler"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
@@ -1804,6 +1807,187 @@ const mustBeNumber: number = "bad";
 			}
 		})
 	}
+}
+
+func TestNoUnsafeArgumentUnresolvedSignatureDoesNotPanic(t *testing.T) {
+	t.Parallel()
+
+	t.Run("unresolved_signature_bails_out_cleanly", func(t *testing.T) {
+		t.Parallel()
+
+		root := fixtures.GetRootDir()
+		filePath := tspath.ResolvePath(root.Dir, "unresolved_signature.ts")
+		code := `
+declare function fn(a: string, b?: number): void;
+declare function fnBox(a: Array<string>): void;
+declare class Ctor { constructor(a: string); }
+declare function tag(strings: TemplateStringsArray, a: string): void;
+
+declare const anyVal: any;
+declare const anyArr: any[];
+declare const anyBox: Array<any>;
+declare const anyTuple: [any];
+
+fn(anyVal);
+fnBox(anyBox);
+fn(...anyVal);
+fn(...anyArr);
+fn(...anyTuple);
+new Ctor(anyVal);
+tag` + "`hello ${anyVal}`" + `;
+`
+		fs := hostfs.NewOverlayVFS(root.FS, map[string]string{filePath: code})
+		host := hostfs.CreateCompilerHost(root.Dir, fs)
+		compilerProgram, err := hostfs.CreateProgramFromOptionsLenient(
+			false,
+			&core.CompilerOptions{Strict: core.TSTrue},
+			[]string{filePath},
+			host,
+		)
+		if err != nil {
+			t.Fatalf("create lenient program: %v", err)
+		}
+		sourceFile := compilerProgram.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath))
+		if sourceFile == nil {
+			t.Fatal("missing source file")
+		}
+
+		var diagnostics []rule.RuleDiagnostic
+		linter.LintSingleFile(linter.LintSingleFileOptions{
+			Program:     lintprogram.NewFromCompiler(compilerProgram),
+			File:        sourceFile.FileName().AsString(),
+			HasTypeInfo: true,
+			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+				return []rule.ConfiguredRule{{
+					Name:             NoUnsafeArgumentRule.Name,
+					Severity:         rule.SeverityError,
+					RequiresTypeInfo: true,
+					Run: func(ctx rule.RuleContext) rule.RuleListeners {
+						return newNoUnsafeArgumentListeners(ctx, func(*checker.Checker, *ast.Node) (functionSignature, bool) {
+							return functionSignature{}, false
+						})
+					},
+				}}
+			},
+			Consumer: rule.DiagnosticConsumer{
+				Demand: rule.EditDemandNone,
+				Report: func(d rule.RuleDiagnostic) {
+					diagnostics = append(diagnostics, d)
+				},
+			},
+		})
+		if len(diagnostics) != 0 {
+			t.Fatalf("expected unresolved signature to bail out with 0 diagnostics, got %#v", diagnostics)
+		}
+
+		// Sanity check: the same code with the real signature resolver still
+		// reports unsafeArraySpread for `fn(...anyArr)`.
+		var realDiagnostics []rule.RuleDiagnostic
+		linter.LintSingleFile(linter.LintSingleFileOptions{
+			Program:     lintprogram.NewFromCompiler(compilerProgram),
+			File:        sourceFile.FileName().AsString(),
+			HasTypeInfo: true,
+			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+				return []rule.ConfiguredRule{{
+					Name:             NoUnsafeArgumentRule.Name,
+					Severity:         rule.SeverityError,
+					RequiresTypeInfo: true,
+					Run: func(ctx rule.RuleContext) rule.RuleListeners {
+						return NoUnsafeArgumentRule.Run(ctx, nil)
+					},
+				}}
+			},
+			Consumer: rule.DiagnosticConsumer{
+				Demand: rule.EditDemandNone,
+				Report: func(d rule.RuleDiagnostic) {
+					realDiagnostics = append(realDiagnostics, d)
+				},
+			},
+		})
+		sawUnsafeArraySpread := false
+		for _, d := range realDiagnostics {
+			if d.Message.Id == "unsafeArraySpread" {
+				sawUnsafeArraySpread = true
+				break
+			}
+		}
+		if !sawUnsafeArraySpread {
+			t.Fatalf("expected positive unsafeArraySpread diagnostic for fn(...anyArr), got %#v", realDiagnostics)
+		}
+	})
+
+	t.Run("malformed_and_no_lib_calls_do_not_panic", func(t *testing.T) {
+		t.Parallel()
+
+		root := fixtures.GetRootDir()
+		minimalPath := tspath.ResolvePath(root.Dir, "minimal.d.ts")
+		usePath := tspath.ResolvePath(root.Dir, "malformed.ts")
+		minimalDts := `
+interface Object {}
+interface Function {}
+interface CallableFunction extends Function {}
+interface NewableFunction extends Function {}
+interface IArguments {}
+interface Number {}
+interface String {}
+interface Boolean {}
+interface RegExp {}
+interface Array {}
+`
+		useCode := `
+declare function f(x: string): void;
+declare const a: any;
+declare const arr: any[];
+declare const notCallable: number;
+f(...arr);
+f(a,
+notCallable(a);
+new notCallable(a);
+super(a);
+`
+		fs := hostfs.NewOverlayVFS(root.FS, map[string]string{
+			minimalPath: minimalDts,
+			usePath:     useCode,
+		})
+		host := hostfs.CreateCompilerHost(root.Dir, fs)
+		compilerProgram, err := hostfs.CreateProgramFromOptionsLenient(
+			false,
+			&core.CompilerOptions{
+				Strict: core.TSTrue,
+				NoLib:  core.TSTrue,
+				Types:  []string{},
+			},
+			[]string{minimalPath, usePath},
+			host,
+		)
+		if err != nil {
+			t.Fatalf("create noLib program: %v", err)
+		}
+		sourceFile := compilerProgram.GetSourceFile(tspath.RootedFilePathFromAbsolute(usePath))
+		if sourceFile == nil {
+			t.Fatal("missing source file")
+		}
+
+		linter.LintSingleFile(linter.LintSingleFileOptions{
+			Program:     lintprogram.NewFromCompiler(compilerProgram),
+			File:        sourceFile.FileName().AsString(),
+			HasTypeInfo: true,
+			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+				return []rule.ConfiguredRule{{
+					Name:             NoUnsafeArgumentRule.Name,
+					Severity:         rule.SeverityError,
+					RequiresTypeInfo: true,
+					Run: func(ctx rule.RuleContext) rule.RuleListeners {
+						return NoUnsafeArgumentRule.Run(ctx, nil)
+					},
+				}}
+			},
+			Consumer: rule.DiagnosticConsumer{
+				Demand: rule.EditDemandNone,
+				Report: func(rule.RuleDiagnostic) {},
+			},
+		})
+	})
 }
 
 func BenchmarkNoUnsafeArgument(b *testing.B) {

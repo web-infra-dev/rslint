@@ -419,6 +419,142 @@ mergedUnion.toString();
 	}
 }
 
+func TestNoBaseToStringNoLibArrayWithoutNumberIndex(t *testing.T) {
+	t.Parallel()
+
+	runNoLib := func(minimalDts string, useCode string) []string {
+		t.Helper()
+		root := fixtures.GetRootDir()
+		minimalPath := tspath.ResolvePath(root.Dir, "minimal.d.ts")
+		usePath := tspath.ResolvePath(root.Dir, "use.ts")
+		fs := hostfs.NewOverlayVFS(root.FS, map[string]string{
+			minimalPath: minimalDts,
+			usePath:     useCode,
+		})
+		host := hostfs.CreateCompilerHost(root.Dir, fs)
+		compilerProgram, err := hostfs.CreateProgramFromOptionsLenient(
+			false,
+			&core.CompilerOptions{
+				Strict: core.TSTrue,
+				NoLib:  core.TSTrue,
+				Types:  []string{},
+			},
+			[]string{minimalPath, usePath},
+			host,
+		)
+		if err != nil {
+			t.Fatalf("create noLib program: %v", err)
+		}
+		sourceFile := compilerProgram.GetSourceFile(tspath.RootedFilePathFromAbsolute(usePath))
+		if sourceFile == nil {
+			t.Fatal("missing use.ts source file")
+		}
+		var ids []string
+		linter.LintSingleFile(linter.LintSingleFileOptions{
+			Program:     lintprogram.NewFromCompiler(compilerProgram),
+			File:        sourceFile.FileName().AsString(),
+			HasTypeInfo: true,
+			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+				return []rule.ConfiguredRule{{
+					Name:             NoBaseToStringRule.Name,
+					Severity:         rule.SeverityError,
+					RequiresTypeInfo: true,
+					Run: func(ctx rule.RuleContext) rule.RuleListeners {
+						return NoBaseToStringRule.Run(ctx, nil)
+					},
+				}}
+			},
+			Consumer: rule.DiagnosticConsumer{
+				Demand: rule.EditDemandNone,
+				Report: func(d rule.RuleDiagnostic) {
+					ids = append(ids, d.Message.Id)
+				},
+			},
+		})
+		return ids
+	}
+
+	const minimalArrayWithoutIndex = `
+interface Object { toString(): string; toLocaleString(): string; }
+interface Function {}
+interface CallableFunction extends Function {}
+interface NewableFunction extends Function {}
+interface IArguments {}
+interface Number { toString(): string; }
+interface String { toString(): string; }
+interface Boolean {}
+interface RegExp {}
+interface Array<T> { join(sep?: string): string; }
+interface ReadonlyArray<T> { join(sep?: string): string; }
+`
+	const arrayUseCode = `
+declare const arr: { a: number }[];
+declare const readonlyArr: readonly { a: number }[];
+const s1 = ` + "`${arr}`" + `;
+const s2 = '' + arr;
+const s3 = arr + '';
+arr.toString();
+arr.toLocaleString();
+arr.join();
+readonlyArr.toString();
+readonlyArr.join();
+void [s1, s2, s3];
+`
+	if got := runNoLib(minimalArrayWithoutIndex, arrayUseCode); len(got) != 0 {
+		t.Fatalf("noLib Array without number index diagnostics = %v, want none", got)
+	}
+
+	const minimalZeroParamArray = `
+interface Object { toString(): string; }
+interface Function {}
+interface CallableFunction extends Function {}
+interface NewableFunction extends Function {}
+interface IArguments {}
+interface Number { toString(): string; }
+interface String { toString(): string; }
+interface Boolean {}
+interface RegExp {}
+interface Array { join(sep?: string): string; }
+`
+	const zeroParamUseCode = `
+declare const arr: Array;
+const s = ` + "`${arr}`" + `;
+arr.join();
+void s;
+`
+	// A 0-type-parameter `interface Array` is not a TypeReference, so
+	// Checker_isArrayType is false: `${arr}` falls through to the Object.toString
+	// check (reporting baseToString) while arr.join() degrades cleanly with no panic.
+	if got := runNoLib(minimalZeroParamArray, zeroParamUseCode); len(got) != 1 || got[0] != "baseToString" {
+		t.Fatalf("noLib zero-param Array diagnostics = %v, want [baseToString]", got)
+	}
+
+	// Sanity check: when Array<T> defines a numeric index signature under noLib,
+	// arrays of plain objects still report both baseToString and baseArrayJoin.
+	const minimalArrayWithIndex = `
+interface Object { toString(): string; toLocaleString(): string; }
+interface Function {}
+interface CallableFunction extends Function {}
+interface NewableFunction extends Function {}
+interface IArguments {}
+interface Number { toString(): string; }
+interface String { toString(): string; }
+interface Boolean {}
+interface RegExp {}
+interface Array<T> { [n: number]: T; join(sep?: string): string; }
+`
+	const withIndexUseCode = `
+declare const arr: { a: number }[];
+const s = ` + "`${arr}`" + `;
+arr.join();
+void s;
+`
+	gotWithIndex := runNoLib(minimalArrayWithIndex, withIndexUseCode)
+	if len(gotWithIndex) != 2 || gotWithIndex[0] != "baseToString" || gotWithIndex[1] != "baseArrayJoin" {
+		t.Fatalf("noLib Array with number index diagnostics = %v, want [baseToString baseArrayJoin]", gotWithIndex)
+	}
+}
+
 func TestNoBaseToStringOptionsSchema(t *testing.T) {
 	if err := ruleschema.Validate(NoBaseToStringRule.Schema, []any{map[string]any{"checkUnknown": true}}); err != nil {
 		t.Fatalf("checkUnknown must be accepted: %v", err)
