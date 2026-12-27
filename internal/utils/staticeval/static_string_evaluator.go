@@ -3187,85 +3187,150 @@ func (staticEvaluator *StaticStringEvaluator) computeReferenceFlags() {
 		staticEvaluator.escapeFacts.collecting = true
 		defer func() { staticEvaluator.escapeFacts.collecting = false }()
 	}
+	trackCallEscapes := staticEvaluator.trackCallEscapes
 	var mutationCandidates []staticMutationCandidate
 	var calls []*ast.Node
 
-	var visit func(node *ast.Node)
-	visitChildren := func(node *ast.Node, skip func(*ast.Node) bool) {
-		// Collect stores on the right before calls in the pattern can use them.
-		pattern, source := destructuringParts(node)
-		node.ForEachChild(func(child *ast.Node) bool {
-			if skip != nil && skip(child) {
-				return false
+	var visit ast.Visitor
+	visitParameterBody := func(param *ast.Node) {
+		p := param.AsParameterDeclaration()
+		name := p.Name()
+		if name != nil && ast.IsBindingPattern(name) {
+			if p.Initializer != nil {
+				visit(p.Initializer)
 			}
-			if child == pattern && source != nil {
-				visit(source)
-			}
-			if child != source {
-				visit(child)
-			}
-			return false
-		})
+			visit(name)
+		} else if p.Initializer != nil {
+			visit(p.Initializer)
+		}
 	}
 	visitClassMemberHeader := func(member *ast.Node) {
-		name := member.Name()
-		member.ForEachChild(func(child *ast.Node) bool {
-			if ast.IsDecorator(child) || child == name {
-				visit(child)
-				return false
+		if mods := member.Modifiers(); mods != nil {
+			for _, mod := range mods.Nodes {
+				if ast.IsDecorator(mod) {
+					visit(mod)
+				}
 			}
-			if child.Kind == ast.KindParameter {
-				child.ForEachChild(func(paramChild *ast.Node) bool {
-					if ast.IsDecorator(paramChild) {
-						visit(paramChild)
+		}
+		if name := member.Name(); name != nil && name.Kind == ast.KindComputedPropertyName {
+			visit(name)
+		}
+		switch member.Kind {
+		case ast.KindMethodDeclaration, ast.KindConstructor, ast.KindGetAccessor, ast.KindSetAccessor:
+			for _, param := range member.Parameters() {
+				if pMods := param.Modifiers(); pMods != nil {
+					for _, mod := range pMods.Nodes {
+						if ast.IsDecorator(mod) {
+							visit(mod)
+						}
 					}
-					return false
-				})
+				}
 			}
-			return false
-		})
+		}
 	}
 	visitClassMemberBody := func(member *ast.Node) {
-		name := member.Name()
-		member.ForEachChild(func(child *ast.Node) bool {
-			if ast.IsDecorator(child) || child == name {
-				return false
+		switch member.Kind {
+		case ast.KindPropertyDeclaration:
+			if init := member.AsPropertyDeclaration().Initializer; init != nil {
+				visit(init)
 			}
-			if child.Kind == ast.KindParameter {
-				visitChildren(child, ast.IsDecorator)
-				return false
+		case ast.KindClassStaticBlockDeclaration:
+			if body := member.AsClassStaticBlockDeclaration().Body; body != nil {
+				visit(body)
 			}
-			visit(child)
-			return false
-		})
-	}
-	visit = func(node *ast.Node) {
-		if node == nil {
-			return
-		}
-		if ast.IsClassLike(node) {
-			// Class decorators, heritage clauses, member/parameter decorators,
-			// and computed member names evaluate before any static field
-			// initializer, static block, or member body runs.
-			var members []*ast.Node
-			node.ForEachChild(func(child *ast.Node) bool {
-				if ast.IsClassElement(child) {
-					members = append(members, child)
+		case ast.KindMethodDeclaration, ast.KindConstructor, ast.KindGetAccessor, ast.KindSetAccessor:
+			for _, param := range member.Parameters() {
+				visitParameterBody(param)
+			}
+			if body := member.Body(); body != nil {
+				visit(body)
+			}
+		case ast.KindIndexSignature, ast.KindSemicolonClassElement:
+			// Type-only or empty class element.
+		default:
+			name := member.Name()
+			member.ForEachChild(func(child *ast.Node) bool {
+				if ast.IsDecorator(child) || child == name {
+					return false
+				}
+				if child.Kind == ast.KindParameter {
+					visitParameterBody(child)
 					return false
 				}
 				visit(child)
 				return false
 			})
+		}
+	}
+	visit = func(node *ast.Node) bool {
+		if node == nil {
+			return false
+		}
+		kind := node.Kind
+		if kind <= ast.KindLastToken {
+			if kind == ast.KindIdentifier && utils.IsWriteReference(node) && !utils.IsNonReferenceIdentifier(node) {
+				staticEvaluator.markReference(node, staticReferenceWrite)
+			}
+			return false
+		}
+		if kind >= ast.KindFirstTypeNode && kind <= ast.KindLastTypeNode {
+			return false
+		}
+		switch kind {
+		case ast.KindTypeParameter,
+			ast.KindInterfaceDeclaration,
+			ast.KindTypeAliasDeclaration,
+			ast.KindImportDeclaration,
+			ast.KindExportDeclaration,
+			ast.KindQualifiedName,
+			ast.KindEmptyStatement,
+			ast.KindDebuggerStatement,
+			ast.KindBreakStatement,
+			ast.KindContinueStatement,
+			ast.KindOmittedExpression,
+			ast.KindSemicolonClassElement,
+			ast.KindJsxOpeningFragment,
+			ast.KindJsxClosingFragment:
+			return false
+
+		case ast.KindHeritageClause:
+			if node.AsHeritageClause().Token == ast.KindImplementsKeyword {
+				return false
+			}
+			node.ForEachChild(visit)
+			return false
+
+		case ast.KindClassDeclaration, ast.KindClassExpression:
+			// Class decorators, heritage clauses, member/parameter decorators,
+			// and computed member names evaluate before any static field
+			// initializer, static block, or member body runs.
+			classData := node.ClassLikeData()
+			if mods := node.Modifiers(); mods != nil {
+				for _, mod := range mods.Nodes {
+					if ast.IsDecorator(mod) {
+						visit(mod)
+					}
+				}
+			}
+			if classData.HeritageClauses != nil {
+				for _, clause := range classData.HeritageClauses.Nodes {
+					if clause.AsHeritageClause().Token != ast.KindImplementsKeyword {
+						visit(clause)
+					}
+				}
+			}
+			members := node.Members()
 			for _, member := range members {
 				visitClassMemberHeader(member)
 			}
 			for _, member := range members {
 				visitClassMemberBody(member)
 			}
-			return
-		}
-		if node.Kind == ast.KindCallExpression {
-			callee := utils.SkipAssertionsAndParens(node.Expression())
+			return false
+
+		case ast.KindCallExpression:
+			call := node.AsCallExpression()
+			callee := utils.SkipAssertionsAndParens(call.Expression)
 			if name, known := utils.AccessExpressionStaticName(callee); known {
 				if staticEvaluator.escapeFacts != nil {
 					staticEvaluator.escapeFacts.call = node
@@ -3277,30 +3342,53 @@ func (staticEvaluator *StaticStringEvaluator) computeReferenceFlags() {
 			} else if ast.IsAccessExpression(callee) {
 				mutationCandidates = append(mutationCandidates, staticMutationCandidate{call: node, access: callee})
 			}
-		}
-		if staticEvaluator.trackCallEscapes && node.Kind == ast.KindBinaryExpression {
+			visit(call.Expression)
+			if call.Arguments != nil {
+				for _, arg := range call.Arguments.Nodes {
+					visit(arg)
+				}
+			}
+			// Process calls after their callee and arguments so nested built-in
+			// stores are available when propagating the outer invocation's escapes.
+			if trackCallEscapes {
+				calls = append(calls, node)
+			}
+			return false
+
+		case ast.KindBinaryExpression:
 			assignment := node.AsBinaryExpression()
-			if ast.IsDestructuringAssignment(node) {
-				utils.VisitDestructuringIdentifiers(assignment.Left, func(target *ast.Node) {
-					staticEvaluator.recordBindingTransfer(target, assignment.Right, node)
-				})
-			} else if ast.IsIdentifier(utils.SkipAssertionsAndParens(assignment.Left)) && ast.IsAssignmentOperator(assignment.OperatorToken.Kind) {
-				staticEvaluator.recordBindingTransfer(assignment.Left, assignment.Right, node)
+			opKind := assignment.OperatorToken.Kind
+			isDestructuring := opKind == ast.KindEqualsToken && ast.IsDestructuringAssignment(node)
+			if trackCallEscapes {
+				if isDestructuring {
+					utils.VisitDestructuringIdentifiers(assignment.Left, func(target *ast.Node) {
+						staticEvaluator.recordBindingTransfer(target, assignment.Right, node)
+					})
+				} else if ast.IsAssignmentOperator(opKind) && ast.IsIdentifier(utils.SkipAssertionsAndParens(assignment.Left)) {
+					staticEvaluator.recordBindingTransfer(assignment.Left, assignment.Right, node)
+				}
 			}
-		}
-		if node.Kind == ast.KindIdentifier && !utils.IsNonReferenceIdentifier(node) {
-			if utils.IsWriteReference(node) {
-				staticEvaluator.markReference(node, staticReferenceWrite)
+			if isDestructuring {
+				// Collect stores on the right before calls in the pattern can use them.
+				visit(assignment.Right)
+				visit(assignment.Left)
+			} else {
+				visit(assignment.Left)
+				visit(assignment.Right)
 			}
-		}
-		if ast.IsAccessExpression(node) {
+			if trackCallEscapes && isEscapeSite(node) {
+				calls = append(calls, node)
+			}
+			return false
+
+		case ast.KindPropertyAccessExpression, ast.KindElementAccessExpression:
 			outer := node
 			for outer.Parent != nil && ast.IsOuterExpression(outer.Parent, ast.OEKParentheses|ast.OEKAssertions) {
 				outer = outer.Parent
 			}
 			if outer.Parent != nil && (ast.IsAssignmentTarget(outer) || outer.Parent.Kind == ast.KindDeleteExpression) {
 				staticEvaluator.markReference(utils.AccessExpressionObject(node), staticReferencePropertyMutation)
-				if staticEvaluator.trackCallEscapes && outer.Parent.Kind == ast.KindBinaryExpression {
+				if trackCallEscapes && outer.Parent.Kind == ast.KindBinaryExpression {
 					assignment := outer.Parent.AsBinaryExpression()
 					switch assignment.OperatorToken.Kind {
 					case ast.KindEqualsToken, ast.KindAmpersandAmpersandEqualsToken, ast.KindBarBarEqualsToken, ast.KindQuestionQuestionEqualsToken:
@@ -3308,13 +3396,71 @@ func (staticEvaluator *StaticStringEvaluator) computeReferenceFlags() {
 					}
 				}
 			}
+			if kind == ast.KindPropertyAccessExpression {
+				visit(node.AsPropertyAccessExpression().Expression)
+			} else {
+				ea := node.AsElementAccessExpression()
+				visit(ea.Expression)
+				visit(ea.ArgumentExpression)
+			}
+			return false
+
+		case ast.KindVariableDeclaration:
+			decl := node.AsVariableDeclaration()
+			name := decl.Name()
+			if name != nil && ast.IsBindingPattern(name) {
+				if decl.Initializer != nil {
+					visit(decl.Initializer)
+				}
+				visit(name)
+			} else if decl.Initializer != nil {
+				visit(decl.Initializer)
+			}
+			if trackCallEscapes && isEscapeSite(node) {
+				calls = append(calls, node)
+			}
+			return false
+
+		case ast.KindParameter:
+			if mods := node.Modifiers(); mods != nil {
+				for _, mod := range mods.Nodes {
+					if ast.IsDecorator(mod) {
+						visit(mod)
+					}
+				}
+			}
+			visitParameterBody(node)
+			return false
+
+		case ast.KindBindingElement:
+			elem := node.AsBindingElement()
+			if elem.PropertyName != nil {
+				visit(elem.PropertyName)
+			}
+			name := elem.Name()
+			if name != nil && ast.IsBindingPattern(name) {
+				if elem.Initializer != nil {
+					visit(elem.Initializer)
+				}
+				visit(name)
+			} else {
+				if name != nil {
+					visit(name)
+				}
+				if elem.Initializer != nil {
+					visit(elem.Initializer)
+				}
+			}
+			return false
 		}
-		visitChildren(node, nil)
+
+		node.ForEachChild(visit)
 		// Process calls after their callee and arguments so nested built-in
 		// stores are available when propagating the outer invocation's escapes.
-		if staticEvaluator.trackCallEscapes && isEscapeSite(node) {
+		if trackCallEscapes && isEscapeSite(node) {
 			calls = append(calls, node)
 		}
+		return false
 	}
 	visit(&staticEvaluator.sourceFile.Node)
 
@@ -3329,28 +3475,32 @@ func (staticEvaluator *StaticStringEvaluator) computeReferenceFlags() {
 			}
 		}
 	}
-	// First collect all explicit writes, so a call cannot be classified using
-	// a binding whose reassignment appears later in the file.
-	staticEvaluator.evaluation = &staticEvaluationState{
-		values:                make(map[*ast.Node]staticEvalResult),
-		optionalShortCircuits: make(map[*ast.Node]bool),
-	}
-	// Collect built-in property transfers before propagating call escapes so
-	// out-of-order execution roots (such as instance field initializers run
-	// via `new C()` in a static field) expose their stored references.
-	for _, call := range calls {
-		if call.Kind == ast.KindCallExpression {
-			staticEvaluator.recordBuiltinTransfers(call)
+	if len(calls) > 0 {
+		// First collect all explicit writes, so a call cannot be classified using
+		// a binding whose reassignment appears later in the file.
+		staticEvaluator.evaluation = &staticEvaluationState{
+			values:                make(map[*ast.Node]staticEvalResult),
+			optionalShortCircuits: make(map[*ast.Node]bool),
 		}
-	}
-	for _, call := range calls {
-		staticEvaluator.escapeFacts.call = call
-		staticEvaluator.escapeFacts.visited = make(map[*ast.Symbol]staticReferenceFlags)
+		// Collect built-in property transfers before propagating call escapes so
+		// out-of-order execution roots (such as instance field initializers run
+		// via `new C()` in a static field) expose their stored references.
+		for _, call := range calls {
+			if call.Kind == ast.KindCallExpression {
+				staticEvaluator.recordBuiltinTransfers(call)
+			}
+		}
+		for _, call := range calls {
+			staticEvaluator.escapeFacts.call = call
+			clear(staticEvaluator.escapeFacts.visited)
+			clear(staticEvaluator.markedReferences)
+			staticEvaluator.markCallEscapes(call)
+		}
 		staticEvaluator.markedReferences = nil
-		staticEvaluator.markCallEscapes(call)
 	}
 	if staticEvaluator.escapeFacts != nil {
 		staticEvaluator.escapeFacts.call = nil
+		staticEvaluator.escapeFacts.visited = nil
 	}
 }
 

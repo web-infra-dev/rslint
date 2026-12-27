@@ -1279,3 +1279,74 @@ func TestEvalControlFlowArrayValueDeepAliasDAG(t *testing.T) {
 		})
 	}
 }
+
+func TestComputeReferenceFlagsMultiCallIsolationAndTypeSkipping(t *testing.T) {
+	code := `
+		import { helper } from "./dep";
+		export { helper };
+		interface Base { tag: string; }
+		type Alias<T> = { value: T };
+		const escapedBefore = ["a"];
+		const escapedAfter = ["b"];
+		const stable = ["c"];
+		class Impl implements Base {
+			tag: string = "ok";
+			method(x: Alias<string>) {
+				return x;
+			}
+		}
+		unknownCall(escapedBefore);
+		const r1 = escapedBefore[0];
+		const r2 = escapedAfter[0];
+		unknownCall(escapedAfter);
+		const r3 = stable[0];
+		export default r3;
+	`
+	source := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/multi-call.ts",
+		PathKey:  "/multi-call.ts",
+	}, code, core.ScriptKindTS)
+	binder.BindSourceFile(source)
+	resolver := &staticEvaluatorTestResolver{resolver: binder.NameResolver{Globals: source.Locals}}
+	evaluator := NewStaticStringEvaluatorWithCallEscapes(nil, source, resolver)
+
+	if got, ok := evaluator.EvalAtRead(findVariableInitializer(t, source, "r1")); ok {
+		t.Fatalf("EvalAtRead(r1) = (%q, true), want (_, false) after earlier escape call", got)
+	}
+	if got, ok := evaluator.EvalAtRead(findVariableInitializer(t, source, "r2")); !ok || got != "b" {
+		t.Fatalf("EvalAtRead(r2) = (%q, %v), want (\"b\", true) before later escape call", got, ok)
+	}
+	if got, ok := evaluator.EvalAtRead(findVariableInitializer(t, source, "r3")); !ok || got != "c" {
+		t.Fatalf("EvalAtRead(r3) = (%q, %v), want (\"c\", true) for unescaped binding", got, ok)
+	}
+}
+
+func TestComputeReferenceFlagsClassHeaderBeforeBodyWithoutCallEscapes(t *testing.T) {
+	// Computed member names evaluate before static blocks in JS, so
+	// mutationCandidates must preserve header-before-body order even when
+	// trackCallEscapes is false. Otherwise alias[pop]() would mark ops mutated
+	// before sizes[ops[0]](3) resolves ops[0] to "push", leaving sizes
+	// erroneously treated as an unmodified empty array.
+	code := `
+		const ops = ['push'];
+		const alias = ops;
+		const pop = 'pop';
+		const sizes = [];
+		class C {
+			static { alias[pop](); }
+			[sizes[ops[0]](3)]() {}
+		}
+		const result = +sizes || 'empty';
+	`
+	source := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/class-header-order.js",
+		PathKey:  "/class-header-order.js",
+	}, code, core.ScriptKindJS)
+	binder.BindSourceFile(source)
+	resolver := &staticEvaluatorTestResolver{resolver: binder.NameResolver{Globals: source.Locals}}
+	evaluator := NewStaticStringEvaluatorWithReferenceResolver(nil, source, resolver)
+
+	if got, ok := evaluator.EvalControlFlowValue(findVariableInitializer(t, source, "result")); ok {
+		t.Fatalf("EvalControlFlowValue(result) = (%#v, true), want (_, false) because sizes is mutated by computed member name", got)
+	}
+}

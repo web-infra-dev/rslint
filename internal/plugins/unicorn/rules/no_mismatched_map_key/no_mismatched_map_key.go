@@ -9,6 +9,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval/rulectx"
 )
 
 var NoMismatchedMapKeyRule = rule.Rule{
@@ -27,7 +28,6 @@ var NoMismatchedMapKeyRule = rule.Rule{
 
 type analyzer struct {
 	ctx          rule.RuleContext
-	keyValues    *staticeval.StaticStringEvaluator
 	computedKeys unicornutil.ComputedKeyEvaluator
 	reported     map[*ast.Node]struct{}
 }
@@ -198,11 +198,7 @@ func (a *analyzer) isNestedGuard(node, receiver *ast.Node) bool {
 }
 
 func (a *analyzer) evaluateKey(node *ast.Node) (any, bool) {
-	if a.keyValues == nil {
-		a.keyValues = staticeval.NewStaticStringEvaluatorWithReferenceResolver(a.ctx.TypeChecker, a.ctx.SourceFile, a.ctx.Refs)
-		a.keyValues.GlobalAccess = a.ctx.Globals.Access
-	}
-	return a.keyValues.EvalValueIfNoSideEffects(node)
+	return rulectx.For(a.ctx).EvalValueIfNoSideEffects(node)
 }
 
 func (a *analyzer) differentKeys(left, right *ast.Node, leftValue any, leftKnown bool) bool {
@@ -237,7 +233,7 @@ func (a *analyzer) constantKeyInitializer(node *ast.Node) *ast.Node {
 		if !ast.IsVariableDeclaration(declaration) || !ast.IsVarConst(declaration) {
 			return nil
 		}
-		initializer, ok := a.keyValues.ResolveIdentifierInitializer(node)
+		initializer, ok := rulectx.For(a.ctx).ResolveIdentifierInitializer(node)
 		if !ok {
 			return nil
 		}

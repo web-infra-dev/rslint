@@ -11,6 +11,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
 	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval/rulectx"
 )
 
 //go:embed prefer_at.schema.json
@@ -51,14 +52,6 @@ var PreferAtRule = rule.Rule{
 		}
 		lastFunctions = append(lastFunctions, "_.last", "lodash.last", "underscore.last")
 
-		var evaluator *staticeval.StaticStringEvaluator
-		staticEvaluator := func() *staticeval.StaticStringEvaluator {
-			if evaluator == nil {
-				evaluator = staticeval.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
-				evaluator.GlobalAccess = ctx.Globals.Access
-			}
-			return evaluator
-		}
 		return rule.RuleListeners{
 			ast.KindElementAccessExpression: func(node *ast.Node) {
 				access := node.AsElementAccessExpression()
@@ -72,7 +65,7 @@ var PreferAtRule = rule.Rule{
 					if !checkAllIndexAccess {
 						return
 					}
-					value, _ := staticEvaluator().EvalValueIfNoSideEffects(index)
+					value, _ := rulectx.For(ctx).EvalValueIfNoSideEffects(index)
 					number, ok := value.(jsnum.Number)
 					if !ok || !unicornutil.IsNonNegativeSafeInteger(float64(number)) ||
 						isObviouslyUnsupportedReceiver(ctx, access.Expression) {
@@ -102,7 +95,7 @@ var PreferAtRule = rule.Rule{
 								break
 							}
 							length := negativeIndexLength(index, call.Object)
-							if length != nil || (checkAllIndexAccess && !isStaticallyNegative(staticEvaluator(), index)) {
+							if length != nil || (checkAllIndexAccess && !isStaticallyNegative(rulectx.For(ctx), index)) {
 								reportCharAt(ctx, call, index, length)
 							}
 						}

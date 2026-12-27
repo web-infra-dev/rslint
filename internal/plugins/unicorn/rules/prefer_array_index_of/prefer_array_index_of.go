@@ -11,6 +11,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/scope"
 	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval/rulectx"
 )
 
 type indexReplacement struct {
@@ -54,13 +55,8 @@ var PreferArrayIndexOfRule = rule.Rule{
 			RejectSpreadElement: true,
 			AllowOptionalMember: true,
 		}
-		var evaluator *staticeval.StaticStringEvaluator
 		getEvaluator := func() *staticeval.StaticStringEvaluator {
-			if evaluator == nil {
-				evaluator = staticeval.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
-				evaluator.GlobalAccess = ctx.Globals.Access
-			}
-			return evaluator
+			return rulectx.For(ctx)
 		}
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {

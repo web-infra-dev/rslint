@@ -10,7 +10,6 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/unicornutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
-	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
 //go:embed no_useless_undefined.schema.json
@@ -43,7 +42,6 @@ var NoUselessUndefinedRule = rule.Rule{
 		}
 		kind := core.GetScriptKindFromFileName(ctx.SourceFile.FileName())
 		isTypeScript := kind == core.ScriptKindTS || kind == core.ScriptKindTSX
-		var effects *staticeval.StaticStringEvaluator
 		var keys unicornutil.ComputedKeyEvaluator
 		visit := func(node *ast.Node) {
 			switch node.Kind {
@@ -95,7 +93,7 @@ var NoUselessUndefinedRule = rule.Rule{
 					}
 				}
 			case ast.KindConditionalExpression:
-				checkConditionalExpression(ctx, node, &effects)
+				checkConditionalExpression(ctx, node)
 			case ast.KindCallExpression:
 				checkLastArgument(ctx, node, &keys)
 			}

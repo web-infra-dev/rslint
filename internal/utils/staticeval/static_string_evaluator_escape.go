@@ -12,8 +12,8 @@ const staticCallEscapeFlags = staticReferencePropertyMutation | staticReferenceN
 // without letting its partial facts or values escape into ordinary evaluation.
 func (staticEvaluator *StaticStringEvaluator) invalidateMutationValues() {
 	if staticEvaluator.evaluation != nil {
-		staticEvaluator.evaluation.values = make(map[*ast.Node]staticEvalResult)
-		staticEvaluator.evaluation.optionalShortCircuits = make(map[*ast.Node]bool)
+		clear(staticEvaluator.evaluation.values)
+		clear(staticEvaluator.evaluation.optionalShortCircuits)
 	}
 }
 
