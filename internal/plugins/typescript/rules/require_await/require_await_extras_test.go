@@ -550,6 +550,25 @@ async function returnsThenable() {
   return value;
 }
       `},
+			{Code: `
+interface RestThenable {
+  then(...callbacks: Array<(value: number) => unknown>): unknown;
+}
+interface UnionCallbackThenable {
+  then(onfulfilled: ((value: number) => unknown) | { tag: string }): unknown;
+}
+interface UnionThenProp {
+  then: (() => void) | ((cb: (v: number) => void) => void);
+}
+declare const restVal: RestThenable;
+declare const unionCbVal: UnionCallbackThenable;
+declare const unionThenVal: UnionThenProp;
+declare const unionWithThenable: number | RestThenable;
+async function returnsRest() { return restVal; }
+const arrowUnionCb = async () => unionCbVal;
+async function returnsUnionThenProp() { return unionThenVal; }
+async function* yieldsUnionThenable() { yield unionWithThenable; }
+      `},
 		},
 		withRequireAwaitSuggestions([]rule_tester.InvalidTestCase{
 			{
@@ -776,34 +795,18 @@ const caseIntersection = null as GoodThenable & { tag: string };
 	seen := make(map[string]bool, len(expected))
 	var visit func(*ast.Node) bool
 	visit = func(node *ast.Node) bool {
-		if ast.IsExpressionNode(node) {
-			typ := typeChecker.GetTypeAtLocation(node)
-			got := isThenableType(typeChecker, node, typ)
-			shared := utils.IsThenableType(typeChecker, node, typ)
-			if got != shared {
-				t.Errorf(
-					"expression kind %v at [%d,%d): fast path = %t, shared helper = %t",
-					node.Kind,
-					node.Pos(),
-					node.End(),
-					got,
-					shared,
-				)
-			}
-		}
 		if node.Kind == ast.KindVariableDeclaration {
 			name := node.Name()
 			initializer := node.Initializer()
 			if name != nil && initializer != nil {
 				if want, ok := expected[name.Text()]; ok {
 					typ := typeChecker.GetTypeAtLocation(initializer)
-					got := isThenableType(typeChecker, initializer, typ)
-					shared := utils.IsThenableType(typeChecker, initializer, typ)
-					if got != shared {
-						t.Errorf("%s: fast path = %t, shared helper = %t", name.Text(), got, shared)
-					}
+					got := utils.IsThenableType(typeChecker, initializer, typ)
 					if got != want {
-						t.Errorf("%s: isThenableType = %t, want %t", name.Text(), got, want)
+						t.Errorf("%s: utils.IsThenableType = %t, want %t", name.Text(), got, want)
+					}
+					if gotNil := utils.IsThenableType(typeChecker, initializer, nil); gotNil != want {
+						t.Errorf("%s: utils.IsThenableType(nil) = %t, want %t", name.Text(), gotNil, want)
 					}
 					seen[name.Text()] = true
 				}

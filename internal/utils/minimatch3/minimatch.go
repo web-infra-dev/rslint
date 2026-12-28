@@ -344,6 +344,27 @@ func Match(pattern string, path string, options Options) bool {
 	return New(pattern, options).Match(path)
 }
 
+// ExpansionCount returns the number of compiled brace-expansion rows in m.
+func (m *Matcher) ExpansionCount() int {
+	if m == nil {
+		return 0
+	}
+	return len(m.set)
+}
+
+// CompiledPartCount returns the total number of compiled path-segment parts
+// across all brace-expansion rows in m.
+func (m *Matcher) CompiledPartCount() int {
+	if m == nil {
+		return 0
+	}
+	total := 0
+	for _, row := range m.set {
+		total += len(row)
+	}
+	return total
+}
+
 func (m *Matcher) make() {
 	if !m.options.NoComment && strings.HasPrefix(m.pattern, "#") {
 		m.comment = true

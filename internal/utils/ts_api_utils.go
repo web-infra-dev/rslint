@@ -194,13 +194,15 @@ func IsCallback(
 // HasCallableConstituent checks each member separately. An optional callback,
 // for example, has no call signatures on the union itself.
 func HasCallableConstituent(typeChecker *checker.Checker, t *checker.Type) bool {
-	for _, subType := range UnionTypeParts(t) {
-		if len(GetCallSignatures(typeChecker, subType)) != 0 {
-			return true
+	if IsUnionType(t) {
+		for _, subType := range t.AsUnionType().Types() {
+			if len(GetCallSignatures(typeChecker, subType)) != 0 {
+				return true
+			}
 		}
+		return false
 	}
-
-	return false
+	return len(GetCallSignatures(typeChecker, t)) != 0
 }
 
 // TODO(note): why there is no IntersectionTypeParts
@@ -211,6 +213,25 @@ func IsThenableType(
 ) bool {
 	thenable, _ := CheckThenableType(typeChecker, node, t)
 	return thenable
+}
+
+func hasThenCallbackSignature(typeChecker *checker.Checker, node *ast.Node, thenType *checker.Type) bool {
+	if !IsUnionType(thenType) {
+		for _, signature := range checker.Checker_getSignaturesOfType(typeChecker, thenType, checker.SignatureKindCall) {
+			if params := checker.Signature_parameters(signature); len(params) != 0 && IsCallback(typeChecker, params[0], node) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, subTypePart := range thenType.AsUnionType().Types() {
+		for _, signature := range checker.Checker_getSignaturesOfType(typeChecker, subTypePart, checker.SignatureKindCall) {
+			if params := checker.Signature_parameters(signature); len(params) != 0 && IsCallback(typeChecker, params[0], node) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // CheckThenableType also reports whether the check used node for a type
@@ -224,21 +245,22 @@ func CheckThenableType(
 		usedLocation = true
 		t = typeChecker.GetTypeAtLocation(node)
 	}
-	for _, typePart := range UnionTypeParts(checker.Checker_getApparentType(typeChecker, t)) {
+	apparent := checker.Checker_getApparentType(typeChecker, t)
+	if !IsUnionType(apparent) {
+		then := checker.Checker_getPropertyOfType(typeChecker, apparent, "then")
+		if then == nil {
+			return false, usedLocation
+		}
+		return hasThenCallbackSignature(typeChecker, node, typeChecker.GetTypeOfSymbolAtLocation(then, node)), true
+	}
+	for _, typePart := range apparent.AsUnionType().Types() {
 		then := checker.Checker_getPropertyOfType(typeChecker, typePart, "then")
 		if then == nil {
 			continue
 		}
-
 		usedLocation = true
-		thenType := typeChecker.GetTypeOfSymbolAtLocation(then, node)
-
-		for _, subTypePart := range UnionTypeParts(thenType) {
-			for _, signature := range checker.Checker_getSignaturesOfType(typeChecker, subTypePart, checker.SignatureKindCall) {
-				if len(checker.Signature_parameters(signature)) != 0 && IsCallback(typeChecker, checker.Signature_parameters(signature)[0], node) {
-					return true, usedLocation
-				}
-			}
+		if hasThenCallbackSignature(typeChecker, node, typeChecker.GetTypeOfSymbolAtLocation(then, node)) {
+			return true, true
 		}
 	}
 	return false, usedLocation

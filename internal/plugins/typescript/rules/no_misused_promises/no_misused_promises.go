@@ -17,15 +17,6 @@ import (
 var schemaJSON []byte
 
 const (
-	globalKindString uint8 = 1 << iota
-	globalKindNumber
-	globalKindBoolean
-	globalKindBigInt
-	globalKindRegExp
-	globalKindArray
-)
-
-const (
 	typeClassVoid uint8 = 1 << iota
 	typeClassThenable
 	typeClassLocationSensitive
@@ -48,13 +39,6 @@ func classToArgMask(class uint8) uint8 {
 	return 0
 }
 
-func skipParensNoJSDoc(expr *ast.Node) *ast.Node {
-	if expr == nil || expr.Kind != ast.KindParenthesizedExpression {
-		return expr
-	}
-	return ast.SkipOuterExpressions(expr, ast.OEKParentheses|ast.OEKExcludeJSDocTypeAssertion)
-}
-
 // isLocationSensitiveNode mirrors the AST shapes for which tsgo's
 // GetTypeOfSymbolAtLocation inspects `location` instead of returning the
 // symbol's declared type: identifiers, private identifiers, set-accessor
@@ -75,127 +59,6 @@ func isLocationSensitiveNode(node *ast.Node) bool {
 			ast.IsWriteAccess(node.Parent) {
 			return true
 		}
-	}
-	return false
-}
-
-// syntacticGlobalKinds classifies expressions whose resulting type can only be
-// primitive, null/undefined, or (when includeAggregates is true) a non-spread
-// object literal, array literal, RegExp literal, or logical/conditional/comma
-// combination thereof. It returns the bitmask of global builtin interfaces whose
-// augmentation could affect call signatures / `then` lookup, or ok=false otherwise.
-func syntacticGlobalKinds(expr *ast.Node, depth int, includeAggregates bool) (uint8, bool) {
-	if expr == nil || depth > 8 {
-		return 0, false
-	}
-	expr = skipParensNoJSDoc(expr)
-	switch expr.Kind {
-	case ast.KindNullKeyword, ast.KindVoidExpression:
-		return 0, true
-	case ast.KindStringLiteral, ast.KindNoSubstitutionTemplateLiteral,
-		ast.KindTemplateExpression, ast.KindTypeOfExpression:
-		return globalKindString, true
-	case ast.KindNumericLiteral:
-		return globalKindNumber, true
-	case ast.KindBigIntLiteral:
-		return globalKindBigInt, true
-	case ast.KindTrueKeyword, ast.KindFalseKeyword, ast.KindDeleteExpression:
-		return globalKindBoolean, true
-	case ast.KindRegularExpressionLiteral:
-		return globalKindRegExp, includeAggregates
-	case ast.KindArrayLiteralExpression:
-		return globalKindArray, includeAggregates
-	case ast.KindObjectLiteralExpression:
-		if !includeAggregates {
-			return 0, false
-		}
-		// Non-spread object literals always produce an anonymous type with
-		// empty call signatures (independent of global Object).
-		for _, prop := range expr.Properties() {
-			if prop.Kind == ast.KindSpreadAssignment {
-				return 0, false
-			}
-		}
-		return 0, true
-	case ast.KindPrefixUnaryExpression:
-		switch expr.AsPrefixUnaryExpression().Operator {
-		case ast.KindExclamationToken:
-			return globalKindBoolean, true
-		case ast.KindPlusToken:
-			return globalKindNumber, true
-		case ast.KindMinusToken, ast.KindTildeToken, ast.KindPlusPlusToken, ast.KindMinusMinusToken:
-			return globalKindNumber | globalKindBigInt, true
-		}
-		return 0, false
-	case ast.KindPostfixUnaryExpression:
-		return globalKindNumber | globalKindBigInt, true
-	case ast.KindBinaryExpression:
-		bin := expr.AsBinaryExpression()
-		switch bin.OperatorToken.Kind {
-		case ast.KindEqualsEqualsToken, ast.KindExclamationEqualsToken,
-			ast.KindEqualsEqualsEqualsToken, ast.KindExclamationEqualsEqualsToken,
-			ast.KindLessThanToken, ast.KindLessThanEqualsToken,
-			ast.KindGreaterThanToken, ast.KindGreaterThanEqualsToken,
-			ast.KindInstanceOfKeyword, ast.KindInKeyword:
-			return globalKindBoolean, true
-		case ast.KindMinusToken, ast.KindAsteriskToken, ast.KindAsteriskAsteriskToken,
-			ast.KindSlashToken, ast.KindPercentToken,
-			ast.KindLessThanLessThanToken, ast.KindGreaterThanGreaterThanToken,
-			ast.KindGreaterThanGreaterThanGreaterThanToken,
-			ast.KindAmpersandToken, ast.KindBarToken, ast.KindCaretToken,
-			ast.KindMinusEqualsToken, ast.KindAsteriskEqualsToken, ast.KindAsteriskAsteriskEqualsToken,
-			ast.KindSlashEqualsToken, ast.KindPercentEqualsToken,
-			ast.KindLessThanLessThanEqualsToken, ast.KindGreaterThanGreaterThanEqualsToken,
-			ast.KindGreaterThanGreaterThanGreaterThanEqualsToken,
-			ast.KindAmpersandEqualsToken, ast.KindBarEqualsToken, ast.KindCaretEqualsToken:
-			return globalKindNumber | globalKindBigInt, true
-		case ast.KindPlusToken, ast.KindPlusEqualsToken:
-			return globalKindNumber | globalKindBigInt | globalKindString, true
-		case ast.KindAmpersandAmpersandToken, ast.KindBarBarToken, ast.KindQuestionQuestionToken:
-			if !includeAggregates {
-				return 0, false
-			}
-			lk, lok := syntacticGlobalKinds(bin.Left, depth+1, true)
-			if !lok {
-				return 0, false
-			}
-			rk, rok := syntacticGlobalKinds(bin.Right, depth+1, true)
-			return lk | rk, rok
-		case ast.KindCommaToken:
-			if !includeAggregates {
-				return 0, false
-			}
-			return syntacticGlobalKinds(bin.Right, depth+1, true)
-		}
-		return 0, false
-	case ast.KindConditionalExpression:
-		if !includeAggregates {
-			return 0, false
-		}
-		cond := expr.AsConditionalExpression()
-		tk, tok := syntacticGlobalKinds(cond.WhenTrue, depth+1, true)
-		if !tok {
-			return 0, false
-		}
-		fk, fok := syntacticGlobalKinds(cond.WhenFalse, depth+1, true)
-		return tk | fk, fok
-	}
-	return 0, false
-}
-
-// In TypeScript files, unannotated function declarations, class methods, and
-// setters never receive a contextual return type (only function expressions,
-// arrow functions, object-literal methods, getters with typed setters, and
-// constructors can).
-func unannotatedFunctionHasNoContextualReturn(fn *ast.Node) bool {
-	if fn.Type() != nil || ast.IsInJSFile(fn) {
-		return false
-	}
-	switch fn.Kind {
-	case ast.KindFunctionDeclaration, ast.KindSetAccessor:
-		return true
-	case ast.KindMethodDeclaration:
-		return fn.Parent != nil && !ast.IsObjectLiteralExpression(fn.Parent)
 	}
 	return false
 }
@@ -368,10 +231,9 @@ type noMisusedPromisesChecker struct {
 	ctx  rule.RuleContext
 	opts NoMisusedPromisesOptions
 
-	callableProbed uint8
-	callableResult uint8
-	thenableProbed uint8
-	thenableResult uint8
+	nonCallable    typescriptutil.NonCallableChecker
+	thenableProbed typescriptutil.GlobalKindMask
+	thenableResult typescriptutil.GlobalKindMask
 
 	checkedNodes map[*ast.Node]struct{}
 	// Per-file memoization of function-type classification (void vs thenable
@@ -383,56 +245,12 @@ type noMisusedPromisesChecker struct {
 	sigAllNonFn map[*checker.Signature]struct{}
 }
 
-func (c *noMisusedPromisesChecker) globalApparentType(kind uint8) *checker.Type {
-	tc := c.ctx.TypeChecker
-	switch kind {
-	case globalKindString:
-		return tc.GetApparentType(tc.GetStringType())
-	case globalKindNumber:
-		return tc.GetApparentType(tc.GetNumberType())
-	case globalKindBoolean:
-		return tc.GetApparentType(tc.GetBooleanType())
-	case globalKindBigInt:
-		return tc.GetApparentType(tc.GetBigIntType())
-	case globalKindRegExp:
-		return checker.Checker_globalRegExpType(tc)
-	}
-	return nil
-}
-
-func (c *noMisusedPromisesChecker) isGlobalCallable(kind uint8) bool {
-	if c.callableProbed&kind != 0 {
-		return c.callableResult&kind != 0
-	}
-	c.callableProbed |= kind
-	tc := c.ctx.TypeChecker
-	var callable bool
-	if kind == globalKindArray {
-		for _, name := range [2]string{"Array", "ReadonlyArray"} {
-			sym := tc.GetGlobalSymbol(name, ast.SymbolFlagsType, nil)
-			if sym != nil && sym.Flags()&(ast.SymbolFlagsClass|ast.SymbolFlagsInterface) != 0 {
-				t := tc.GetDeclaredTypeOfSymbol(sym)
-				if t != nil && len(utils.GetCallSignatures(tc, t)) != 0 {
-					callable = true
-					break
-				}
-			}
-		}
-	} else if t := c.globalApparentType(kind); t != nil {
-		callable = len(utils.GetCallSignatures(tc, t)) != 0
-	}
-	if callable {
-		c.callableResult |= kind
-	}
-	return callable
-}
-
-func (c *noMisusedPromisesChecker) isGlobalHasThen(kind uint8) bool {
+func (c *noMisusedPromisesChecker) isGlobalHasThen(kind typescriptutil.GlobalKindMask) bool {
 	if c.thenableProbed&kind != 0 {
 		return c.thenableResult&kind != 0
 	}
 	c.thenableProbed |= kind
-	if t := c.globalApparentType(kind); t != nil && checker.Checker_getPropertyOfType(c.ctx.TypeChecker, t, "then") != nil {
+	if t := typescriptutil.GlobalApparentType(c.ctx.TypeChecker, kind); t != nil && checker.Checker_getPropertyOfType(c.ctx.TypeChecker, t, "then") != nil {
 		c.thenableResult |= kind
 		return true
 	}
@@ -440,29 +258,11 @@ func (c *noMisusedPromisesChecker) isGlobalHasThen(kind uint8) bool {
 }
 
 func (c *noMisusedPromisesChecker) isGuaranteedNonCallable(expr *ast.Node) bool {
-	kinds, ok := syntacticGlobalKinds(expr, 0, true)
-	if !ok {
-		return false
-	}
-	if kinds == 0 {
-		return true
-	}
-	if c.callableProbed&kinds == kinds {
-		return c.callableResult&kinds == 0
-	}
-	for bit := uint8(1); kinds != 0; bit <<= 1 {
-		if kinds&bit != 0 {
-			kinds &^= bit
-			if c.isGlobalCallable(bit) {
-				return false
-			}
-		}
-	}
-	return true
+	return c.nonCallable.IsGuaranteedNonCallable(c.ctx.TypeChecker, expr)
 }
 
 func (c *noMisusedPromisesChecker) isGuaranteedNotAlwaysThenable(expr *ast.Node) bool {
-	kinds, ok := syntacticGlobalKinds(expr, 0, false)
+	kinds, ok := typescriptutil.SyntacticGlobalKinds(expr, false)
 	if !ok {
 		return false
 	}
@@ -472,7 +272,7 @@ func (c *noMisusedPromisesChecker) isGuaranteedNotAlwaysThenable(expr *ast.Node)
 	if c.thenableProbed&kinds == kinds {
 		return c.thenableResult&kinds == 0
 	}
-	for bit := uint8(1); kinds != 0; bit <<= 1 {
+	for bit := typescriptutil.GlobalKindMask(1); kinds != 0; bit <<= 1 {
 		if kinds&bit != 0 {
 			kinds &^= bit
 			if c.isGlobalHasThen(bit) {
@@ -923,8 +723,12 @@ func (c *noMisusedPromisesChecker) checkArguments(node *ast.Expression) {
 						if lastCandidate < 0 {
 							continue
 						}
+						typeArgs := checker.Checker_getTypeArguments(tc, paramType)
+						if len(typeArgs) == 0 {
+							continue
+						}
 						ensureIndex(lastCandidate)
-						elemType := checker.Checker_getTypeArguments(tc, paramType)[0]
+						elemType := typeArgs[0]
 						mask := argTouched | classToArgMask(c.classifyFunctionType(callee, elemType))
 						if mask&argThenable != 0 {
 							for i := index; i <= lastCandidate; i++ {
@@ -1137,7 +941,7 @@ func (c *noMisusedPromisesChecker) checkReturnStatement(node *ast.Node) {
 	if functionNode.Type() != nil && !isPossiblyFunctionType(functionNode.Type()) {
 		return
 	}
-	if unannotatedFunctionHasNoContextualReturn(functionNode) {
+	if typescriptutil.UnannotatedFunctionHasNoContextualReturn(functionNode) {
 		return
 	}
 	if c.isThenableInVoidContext(ret.Expression) {

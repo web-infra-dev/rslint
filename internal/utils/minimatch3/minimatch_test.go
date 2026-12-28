@@ -1078,3 +1078,33 @@ func BenchmarkMatch(b *testing.B) {
 		})
 	}
 }
+
+func TestMatcherExpansionAndPartCounts(t *testing.T) {
+	var nilMatcher *minimatch3.Matcher
+	if got := nilMatcher.ExpansionCount(); got != 0 {
+		t.Fatalf("nil ExpansionCount() = %d, want 0", got)
+	}
+	if got := nilMatcher.CompiledPartCount(); got != 0 {
+		t.Fatalf("nil CompiledPartCount() = %d, want 0", got)
+	}
+
+	tests := []struct {
+		pattern    string
+		expansions int
+		parts      int
+	}{
+		{"", 0, 0},
+		{"**/src/*.ts", 1, 3},
+		{"**/*.{ts,tsx}", 2, 4},
+		{"src/{a,b}/{c,d,e}/*.ts", 6, 24},
+	}
+	for _, tt := range tests {
+		m := minimatch3.New(tt.pattern, minimatch3.Options{PreserveWhitespace: true})
+		if got := m.ExpansionCount(); got != tt.expansions {
+			t.Errorf("%q: ExpansionCount() = %d, want %d", tt.pattern, got, tt.expansions)
+		}
+		if got := m.CompiledPartCount(); got != tt.parts {
+			t.Errorf("%q: CompiledPartCount() = %d, want %d", tt.pattern, got, tt.parts)
+		}
+	}
+}

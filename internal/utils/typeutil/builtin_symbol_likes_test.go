@@ -397,6 +397,176 @@ function genericCheck<T extends Promise<number>, U>(constrained: T, unconstraine
 	}
 }
 
+func TestBuiltinSymbolLikePrimitivesAndClassHierarchyEdgeCases(t *testing.T) {
+	rootDir := fixtures.GetRootDir()
+	code := `
+interface LocalMarker { m: number; }
+interface MergedLocal { a: number; }
+interface MergedLocal { b: string; }
+class BareClass {}
+class ImplementsOnly implements PromiseLike<number> {
+  then<TResult1 = number, TResult2 = never>(): PromiseLike<TResult1 | TResult2> { return this as any; }
+}
+class MergedClass {}
+interface MergedClass extends Error {}
+const ExprSubError = class extends Error {};
+type ExprSubErrorInst = InstanceType<typeof ExprSubError>;
+type ReadonlyErr = Readonly<Error>;
+type NestedReadonlyErr = Readonly<Readonly<Error>>;
+type ReadonlyPlain = Readonly<{ a: number }>;
+
+declare const vAny: any;
+declare const vUnknown: unknown;
+declare const vVoid: void;
+declare const vUndefined: undefined;
+declare const vNull: null;
+declare const vNever: never;
+declare const vString: string;
+declare const vNumber: number;
+declare const vBigInt: bigint;
+declare const vSymbol: symbol;
+declare const vObject: object;
+declare const vBool: boolean;
+declare const vTrue: true;
+declare const vFalse: false;
+declare const vStrLit: "hello";
+declare const vNumLit: 42;
+declare const vBare: BareClass;
+declare const vImpl: ImplementsOnly;
+declare const vMergedClass: MergedClass;
+declare const vExprSubErr: ExprSubErrorInst;
+declare const vMergedLocal: MergedLocal;
+declare const vReadonlyErr: ReadonlyErr;
+declare const vNestedReadonlyErr: NestedReadonlyErr;
+declare const vReadonlyPlain: ReadonlyPlain;
+declare const vPromise: Promise<void>;
+`
+	filePath := tspath.ResolvePath(rootDir.Dir, "file.ts")
+	fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{filePath: code})
+	program, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", hostfs.CreateCompilerHost(rootDir.Dir, fs))
+	assert.NilError(t, err)
+	sourceFile := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath))
+	c, done := program.GetTypeChecker(t.Context())
+	defer done()
+	lp := lintprogram.NewFromCompiler(program)
+
+	typesByName := map[string]*checker.Type{}
+	var walk func(node *ast.Node)
+	walk = func(node *ast.Node) {
+		if ast.IsVariableDeclaration(node) && node.Name() != nil && ast.IsIdentifier(node.Name()) {
+			typesByName[node.Name().Text()] = c.GetTypeAtLocation(node.Name())
+		}
+		node.ForEachChild(func(child *ast.Node) bool {
+			walk(child)
+			return false
+		})
+	}
+	walk(sourceFile.AsNode())
+
+	for _, name := range []string{
+		"vAny", "vUnknown", "vVoid", "vUndefined", "vNull", "vNever",
+		"vString", "vNumber", "vBigInt", "vSymbol", "vObject",
+		"vBool", "vTrue", "vFalse", "vStrLit", "vNumLit",
+		"vBare", "vImpl", "vMergedLocal",
+	} {
+		typ := typesByName[name]
+		assert.Assert(t, typ != nil, "missing %s", name)
+		assert.Equal(t, IsPromiseLike(lp, c, typ), false, "IsPromiseLike(%s)", name)
+		assert.Equal(t, IsPromiseConstructorLike(lp, c, typ), false, "IsPromiseConstructorLike(%s)", name)
+		assert.Equal(t, IsErrorLike(lp, c, typ), false, "IsErrorLike(%s)", name)
+		assert.Equal(t, IsAnyBuiltinSymbolLike(lp, c, typ), false, "IsAnyBuiltinSymbolLike(%s)", name)
+	}
+
+	assert.Equal(t, IsErrorLike(lp, c, typesByName["vMergedClass"]), true)
+	assert.Equal(t, IsErrorLike(lp, c, typesByName["vExprSubErr"]), true)
+	assert.Equal(t, IsReadonlyErrorLike(lp, c, typesByName["vReadonlyErr"]), true)
+	assert.Equal(t, IsReadonlyErrorLike(lp, c, typesByName["vNestedReadonlyErr"]), true)
+	assert.Equal(t, IsReadonlyErrorLike(lp, c, typesByName["vReadonlyPlain"]), false)
+	assert.Equal(t, IsAnyBuiltinSymbolLike(lp, c, typesByName["vPromise"]), true)
+	assert.Equal(t, IsAnyBuiltinSymbolLike(lp, c, typesByName["vMergedClass"]), true)
+	assert.Equal(t, IsBuiltinSymbolLike(lp, c, typesByName["vPromise"]), false)
+	assert.Equal(t, IsSymbolFromDefaultLibrary(lp, checker.Type_symbol(typesByName["vMergedLocal"])), false)
+	assert.Equal(t, IsSymbolFromDefaultLibrary(lp, checker.Type_symbol(typesByName["vPromise"])), true)
+	assert.Equal(t, IsSymbolFromDefaultLibrary(lp, nil), false)
+}
+
+func TestBuiltinSymbolLikeClonedTypeReferenceDoesNotPanic(t *testing.T) {
+	rootDir := fixtures.GetRootDir()
+	filePath := tspath.ResolvePath(rootDir.Dir, "cloned_type_ref.ts")
+	tsconfigPath := tspath.ResolvePath(rootDir.Dir, "tsconfig.no-lib-cloned-ref.json")
+	code := `
+class Base { b = 1; }
+class Array<T> extends Base {
+  m(x: T) {
+    return [x];
+  }
+}
+interface Function {}
+interface Object {}
+interface Boolean {}
+interface Number {}
+interface String {}
+interface RegExp {}
+interface IArguments {}
+`
+	fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{
+		tsconfigPath: `{"compilerOptions":{"noLib":true,"strict":true,"types":[]},"files":["cloned_type_ref.ts"]}`,
+		filePath:     code,
+	})
+	program, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.no-lib-cloned-ref.json", hostfs.CreateCompilerHost(rootDir.Dir, fs))
+	assert.NilError(t, err)
+	sourceFile := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath))
+	c, done := program.GetTypeChecker(t.Context())
+	defer done()
+	lp := lintprogram.NewFromCompiler(program)
+
+	var arrayLiteral *ast.Node
+	var walk func(node *ast.Node)
+	walk = func(node *ast.Node) {
+		if node.Kind == ast.KindArrayLiteralExpression {
+			arrayLiteral = node
+			return
+		}
+		node.ForEachChild(func(child *ast.Node) bool {
+			if arrayLiteral == nil {
+				walk(child)
+			}
+			return false
+		})
+	}
+	walk(sourceFile.AsNode())
+	assert.Assert(t, arrayLiteral != nil, "expected array literal expression")
+
+	arrType := c.GetTypeAtLocation(arrayLiteral)
+	assert.Assert(t, arrType != nil)
+	// Confirm this fixture produces the cloned TypeReference shape whose objectFlags
+	// include ObjectFlagsClassOrInterface while AsInterfaceType() is nil.
+	assert.Assert(t, checker.Type_objectFlags(arrType)&checker.ObjectFlagsReference != 0)
+	assert.Assert(t, checker.Type_objectFlags(arrType)&checker.ObjectFlagsClassOrInterface != 0)
+	assert.Assert(t, arrType.AsInterfaceType() == nil)
+
+	// Must not panic when resolving base types through declaredTypeForBaseLookup.
+	assert.Equal(t, IsBuiltinSymbolLike(lp, c, arrType, "Base"), false)
+	assert.Equal(t, IsBuiltinSymbolLike(lp, c, arrType, "Array"), false)
+	assert.Equal(t, IsErrorLike(lp, c, arrType), false)
+	assert.Equal(t, IsPromiseLike(lp, c, arrType), false)
+
+	// Verify base-type traversal actually reaches both Array and Base via matchesBuiltinType.
+	visited := map[string]bool{}
+	matched := matchesBuiltinType(c, arrType, func(sub *checker.Type) builtinPredicateMatches {
+		if sym := checker.Type_symbol(sub); sym != nil {
+			visited[sym.Name()] = true
+			if sym.Name() == "Base" {
+				return builtinPredicateMatches_True
+			}
+		}
+		return builtinPredicateMatches_Unknown
+	})
+	assert.Equal(t, matched, true)
+	assert.Assert(t, visited["Array"], "expected Array to be visited")
+	assert.Assert(t, visited["Base"], "expected Base to be visited through cloned TypeReference")
+}
+
 func BenchmarkIsPromiseLike(b *testing.B) {
 	rootDir := fixtures.GetRootDir()
 	code := `
