@@ -45,6 +45,46 @@ func UnneededRejectResolveMessage(modifier string) rule.RuleMessage {
 	}
 }
 
+// IsNonPromiseLiteral reports whether node is a syntactic primitive literal
+// whose TypeScript type can never satisfy IsBuiltinSymbolLike("Promise"),
+// IsPromiseLike, or (when checkThenables is true) IsStrictThenable.
+//
+// Only parentheses are unwrapped: TypeScript assertions (`as`, `<T>`, `!`,
+// `satisfies`) can change the expression's type and are never unwrapped.
+func IsNonPromiseLiteral(node *ast.Node, checkThenables bool) bool {
+	node = ast.SkipParentheses(node)
+	if node == nil {
+		return false
+	}
+	if node.Kind == ast.KindNullKeyword || node.Kind == ast.KindVoidExpression {
+		return true
+	}
+	if checkThenables {
+		// Primitive wrapper interfaces (Number, String, Boolean, BigInt) can
+		// be augmented with a `then` method in ambient declarations, so only
+		// `null` and `void ...` are guaranteed non-thenable without consulting
+		// the checker.
+		return false
+	}
+	switch node.Kind {
+	case ast.KindNumericLiteral,
+		ast.KindBigIntLiteral,
+		ast.KindStringLiteral,
+		ast.KindNoSubstitutionTemplateLiteral,
+		ast.KindTemplateExpression,
+		ast.KindTrueKeyword,
+		ast.KindFalseKeyword,
+		ast.KindTypeOfExpression:
+		return true
+	case ast.KindPrefixUnaryExpression:
+		switch node.AsPrefixUnaryExpression().Operator {
+		case ast.KindExclamationToken, ast.KindPlusToken, ast.KindMinusToken, ast.KindTildeToken:
+			return true
+		}
+	}
+	return false
+}
+
 // IsStrictThenable reports whether typ has a `then` method accepting both a
 // fulfillment and a rejection callback. A single-callback chainable is
 // deliberately excluded, unlike utils.IsThenableType.

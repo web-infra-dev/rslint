@@ -3,7 +3,11 @@ package consistent_rstest_namespace
 import (
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/rstest/fixtures"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -399,6 +403,30 @@ rs.mock('./service');`},
 					namespaceError("rs", "rstest", 3, 1, 7),
 				},
 			},
+			// Unicode-escaped disallowed namespace must bypass the pre-filter gate.
+			{
+				Code:   `r\u0073test.mock('./service');`,
+				Output: []string{`rs.mock('./service');`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					namespaceError("rs", "rstest", 1, 1, 12),
+				},
+			},
 		},
 	)
+}
+
+func TestConsistentRstestNamespaceSkipsWhenDisallowedAbsent(t *testing.T) {
+	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/clean.ts",
+		PathKey:  "/clean.ts",
+	}, `import { rs } from 'rstack/test'; rs.mock('./service');`, core.ScriptKindTS)
+	ctx := rule.RuleContext{SourceFile: sf}.WithFileCache(rule.NewFileCache())
+	allocs := testing.AllocsPerRun(50, func() {
+		if listeners := ConsistentRstestNamespaceRule.Run(ctx, nil); len(listeners) != 0 {
+			t.Fatalf("expected 0 listeners when disallowed namespace is absent, got %d", len(listeners))
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("ConsistentRstestNamespaceRule.Run allocated %.0f times when gated out, want 0", allocs)
+	}
 }

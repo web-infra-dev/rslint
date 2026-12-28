@@ -6,6 +6,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/linter"
@@ -867,4 +868,46 @@ test("safe", async () => { await promise.then(checkFn); await promise.then(check
 	if want := []int{4, 5}; !slices.Equal(lines, want) {
 		t.Fatalf("source-only diagnostics on lines %v, want %v", lines, want)
 	}
+}
+
+func TestValidExpectInPromiseSharedGateOnJest(t *testing.T) {
+	t.Run("non-promise file skips analysis with zero allocations", func(t *testing.T) {
+		code := `test("case", () => { try { expect("a\tb").toMatch(/\d+/); } catch (e) { fail(e); } finally { cleanup(); } });`
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/no-promise.test.ts",
+			PathKey:  "/no-promise.test.ts",
+		}, code, core.ScriptKindTS)
+		ctx := rule.RuleContext{SourceFile: sf}.WithFileCache(rule.NewFileCache())
+		allocs := testing.AllocsPerRun(50, func() {
+			if listeners := valid_expect_in_promise.ValidExpectInPromiseRule.Run(ctx, nil); len(listeners) != 0 {
+				t.Fatalf("unexpected listeners: %d", len(listeners))
+			}
+		})
+		if allocs != 0 {
+			t.Fatalf("ValidExpectInPromiseRule.Run allocated %.0f times on non-promise file, want 0", allocs)
+		}
+	})
+
+	t.Run("escaped and parenthesized promise chains still report", func(t *testing.T) {
+		rule_tester.RunRuleTester(
+			fixtures.GetRootDir(),
+			"tsconfig.json",
+			t,
+			&valid_expect_in_promise.ValidExpectInPromiseRule,
+			[]rule_tester.ValidTestCase{
+				{Code: `test("case", async () => { await promise["\x74hen"](v => expect(v).toBe(1)); });`},
+				{Code: `test("case", () => { try { expect(1).toBe(1); } catch (e) {} finally {} });`},
+			},
+			[]rule_tester.InvalidTestCase{
+				{
+					Code:   `test("case", () => { promise["\x74hen"](v => expect(v).toBe(1)); });`,
+					Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}},
+				},
+				{
+					Code:   `test("case", () => { promise[("catch")](e => expect(e).toBeDefined()); });`,
+					Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectInFloatingPromise"}},
+				},
+			},
+		)
+	})
 }

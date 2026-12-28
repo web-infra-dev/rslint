@@ -5,6 +5,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/jest/fixtures"
@@ -219,8 +220,69 @@ test.only.each` + "`" + "`('my code', () => {\n  expect(1).toBe(1);\n});\n",
 					{MessageId: "unexpectedExport", Line: 1, Column: 38, EndColumn: 52},
 				},
 			},
+			{
+				Code:     `export const helper = 1; context("a suite", () => {});`,
+				Settings: map[string]any{"jest": map[string]any{"globalAliases": map[string]any{"describe": []any{"context"}}}},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedExport", Line: 1, Column: 1, EndColumn: 25},
+				},
+			},
+			{
+				Code: `import { test as spec } from '@jest/globals'; export const helper = 1; spec("a test", () => {});`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedExport", Line: 1, Column: 47, EndColumn: 71},
+				},
+			},
+			{
+				Code: `const { test: spec } = require('@jest/globals'); export const helper = 1; spec("a test", () => {});`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedExport", Line: 1, Column: 50, EndColumn: 74},
+				},
+			},
+			{
+				Code: `module["export\x73"] = {}; test("a test", () => {});`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedExport", Line: 1, Column: 1, EndColumn: 21},
+				},
+			},
 		},
 	)
+}
+
+func TestNoExportSkipsListenersOnNonTestAndExportFreeFiles(t *testing.T) {
+	nonTest := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/module.ts",
+		PathKey:  "/module.ts",
+	}, `export const a = 1; export function f() { return a + 1; } module.exports = { a };`, core.ScriptKindTS)
+	cache := rule.NewFileCache()
+	ctx := rule.RuleContext{SourceFile: nonTest}.WithFileCache(cache)
+	if listeners := no_export.NoExportRule.Run(ctx, nil); len(listeners) != 0 {
+		t.Fatalf("non-test file registered %d listeners, want 0", len(listeners))
+	}
+	allocs := testing.AllocsPerRun(50, func() {
+		if listeners := no_export.NoExportRule.Run(ctx, nil); len(listeners) != 0 {
+			t.Fatalf("non-test file registered %d listeners, want 0", len(listeners))
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("non-test file NoExportRule.Run allocated %.0f times, want 0", allocs)
+	}
+
+	exportFreeTest := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/clean.test.ts",
+		PathKey:  "/clean.test.ts",
+	}, `describe("suite", () => { test("case", () => { expect(1).toBe(1); }); });`, core.ScriptKindTS)
+	if listeners := no_export.NoExportRule.Run(rule.RuleContext{SourceFile: exportFreeTest}.WithFileCache(rule.NewFileCache()), nil); len(listeners) != 0 {
+		t.Fatalf("export-free test file registered %d listeners, want 0", len(listeners))
+	}
+
+	testWithExport := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/bad.test.ts",
+		PathKey:  "/bad.test.ts",
+	}, `export const helper = 1; test("case", () => {});`, core.ScriptKindTS)
+	if listeners := no_export.NoExportRule.Run(rule.RuleContext{SourceFile: testWithExport}.WithFileCache(rule.NewFileCache()), nil); len(listeners) == 0 {
+		t.Fatal("test file with export must register listeners")
+	}
 }
 
 func runNoExportWithProgram(t *testing.T, fileName string, code string, typed bool) []rule.RuleDiagnostic {

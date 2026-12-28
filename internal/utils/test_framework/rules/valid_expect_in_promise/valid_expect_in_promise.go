@@ -9,6 +9,7 @@ package valid_expect_in_promise
 import (
 	"cmp"
 	"slices"
+	"strings"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -98,19 +99,127 @@ func buildFloatingPromiseMessage(description string) rule.RuleMessage {
 	}
 }
 
+// sourceMayContainPromiseChain reports whether the file contains a call
+// accepted by testFramework.IsPromiseChainCall, which recognizes `then`,
+// `catch`, and `finally` reached either as a property access or as a bracket
+// access keyed by a string or no-substitution template literal (including
+// parenthesized keys and escaped spellings).
+//
+// Verbatim occurrences of `catch` and `finally` immediately following `}` (past
+// whitespace) are `try`/`catch`/`finally` keywords rather than member accesses
+// and do not open the AST walk. Backslash escapes that cannot decode to any
+// promise-chain member name (such as `\n`, `\t`, `/\d+/`) are likewise skipped
+// without allocating SourceFile's identifier table or walking the AST.
+func sourceMayContainPromiseChain(sourceFile *ast.SourceFile) bool {
+	if sourceFile == nil || sourceFile.AsNode().Kind != ast.KindSourceFile {
+		return true
+	}
+	if len(sourceFile.Diagnostics()) != 0 || len(sourceFile.JSDocDiagnostics()) != 0 {
+		return nodeContainsPromiseChain(sourceFile.AsNode())
+	}
+	text := sourceFile.Text()
+	if hasPromiseMemberVerbatim(text, "then", false) ||
+		hasPromiseMemberVerbatim(text, "catch", true) ||
+		hasPromiseMemberVerbatim(text, "finally", true) ||
+		internalUtils.SourceTextMayContainEscapedIdentifier(text, promiseChainMemberNames[:]...) {
+		return nodeContainsPromiseChain(sourceFile.AsNode())
+	}
+	return false
+}
+
+func hasPromiseMemberVerbatim(text string, name string, skipTryBlockKeyword bool) bool {
+	offset := 0
+	for {
+		rel := strings.Index(text[offset:], name)
+		if rel < 0 {
+			return false
+		}
+		idx := offset + rel
+		end := idx + len(name)
+		if (end == len(text) || !isASCIIIdentPart(text[end])) &&
+			(idx == 0 || !isASCIIIdentPart(text[idx-1])) {
+			if !skipTryBlockKeyword || !precededByCloseBrace(text, idx) {
+				return true
+			}
+		}
+		offset = idx + 1
+	}
+}
+
+func isASCIIIdentPart(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '$'
+}
+
+func precededByCloseBrace(text string, idx int) bool {
+	crossedNewline := false
+	for p := idx - 1; p >= 0; p-- {
+		switch text[p] {
+		case ' ', '\t':
+		case '\n', '\r':
+			crossedNewline = true
+		case '}':
+			if !crossedNewline {
+				return true
+			}
+			return !lineHasSingleLineCommentBefore(text, p)
+		default:
+			return false
+		}
+	}
+	return false
+}
+
+// lineHasSingleLineCommentBefore reports whether the line containing bracePos
+// has any single-line comment opener (`//`, Annex-B `<!--` / `-->`, or a
+// file-start `#!` shebang) before bracePos. When true, the `}` may belong to
+// a comment rather than a `try`/`catch` block (e.g. `promise. // }\ncatch(fn)`).
+func lineHasSingleLineCommentBefore(text string, bracePos int) bool {
+	lineStart := bracePos
+	for lineStart > 0 {
+		b := text[lineStart-1]
+		if b == '\n' || b == '\r' {
+			break
+		}
+		// UTF-8 Line Separator (U+2028 = E2 80 A8) and Paragraph Separator (U+2029 = E2 80 A9).
+		if (b == 0xA8 || b == 0xA9) && lineStart >= 3 && text[lineStart-2] == 0x80 && text[lineStart-3] == 0xE2 {
+			break
+		}
+		lineStart--
+	}
+	line := text[lineStart:bracePos]
+	if lineStart == 0 && strings.HasPrefix(line, "#!") {
+		return true
+	}
+	return strings.Contains(line, "//") ||
+		strings.Contains(line, "<!--") ||
+		strings.Contains(line, "-->")
+}
+
+var promiseChainMemberNames = [...]string{"then", "catch", "finally"}
+
+func nodeContainsPromiseChain(node *ast.Node) bool {
+	if node == nil {
+		return false
+	}
+	if testFramework.IsPromiseChainCall(node) {
+		return true
+	}
+	// ForEachChild reports whether any visit returned true, so passing the
+	// recursion itself keeps the walk free of a capturing closure.
+	return node.ForEachChild(nodeContainsPromiseChain)
+}
+
 func NewRule(config Config) rule.Rule {
 	return rule.Rule{
 		Name:   config.Name,
 		Schema: rule.EmptyArraySchema,
 		Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
+			if !sourceMayContainPromiseChain(ctx.SourceFile) {
+				return nil
+			}
 			runtime := config.Prepare(ctx)
-			analyzer := &analyzer{
-				ctx:               ctx,
-				runtime:           runtime,
-				functions:         map[*ast.Node]*functionSummary{},
-				groups:            map[*ast.Node]*chainGroup{},
-				resolvedFunctions: map[*ast.Symbol]*ast.Node{},
-				message:           buildFloatingPromiseMessage(config.MessageDescription),
+			if len(runtime.TestCallbackFunctions) == 0 {
+				return nil
 			}
 			callbacks := make([]*ast.Node, 0, len(runtime.TestCallbackFunctions))
 			for function, enabled := range runtime.TestCallbackFunctions {
@@ -119,13 +228,24 @@ func NewRule(config Config) rule.Rule {
 				}
 				callbacks = append(callbacks, function)
 			}
+			if len(callbacks) == 0 {
+				return nil
+			}
+			analyzer := &analyzer{
+				ctx:               ctx,
+				runtime:           runtime,
+				functions:         map[*ast.Node]*functionSummary{},
+				groups:            map[*ast.Node]*chainGroup{},
+				resolvedFunctions: map[*ast.Symbol]*ast.Node{},
+				message:           buildFloatingPromiseMessage(config.MessageDescription),
+			}
 			slices.SortFunc(callbacks, compareNodesByPosition)
 			for _, function := range callbacks {
 				analyzer.collectFunction(function, nil)
 			}
 			analyzer.resolveConsumption()
 			analyzer.propagateAndReport()
-			return rule.RuleListeners{}
+			return nil
 		},
 	}
 }

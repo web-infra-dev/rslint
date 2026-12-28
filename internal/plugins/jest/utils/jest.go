@@ -8,6 +8,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	internalUtils "github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
 	"github.com/web-infra-dev/rslint/internal/utils/packagejson"
 	testFramework "github.com/web-infra-dev/rslint/internal/utils/test_framework"
@@ -46,6 +47,34 @@ var JEST_METHOD_NAMES = map[string]bool{
 	"xdescribe":  true,
 	"xit":        true,
 	"xtest":      true,
+}
+
+var jestGlobalNames = [...]string{
+	"afterAll",
+	"afterEach",
+	"beforeAll",
+	"beforeEach",
+	"describe",
+	"expect",
+	"fdescribe",
+	"fit",
+	"it",
+	"jest",
+	"test",
+	"xdescribe",
+	"xit",
+	"xtest",
+}
+
+var jestBlockGlobalNames = [...]string{
+	"describe",
+	"fdescribe",
+	"fit",
+	"it",
+	"test",
+	"xdescribe",
+	"xit",
+	"xtest",
 }
 
 var EQUALITY_METHOD_NAMES = map[string]bool{
@@ -274,6 +303,99 @@ func globalJestAliases(settings map[string]interface{}) map[string]interface{} {
 	}
 	ga, _ := jm["globalAliases"].(map[string]interface{})
 	return ga
+}
+
+type jestGlobalAliasIndex struct {
+	aliasToCanon map[string]string
+	allAliases   []string
+	blockAliases []string
+}
+
+type jestGlobalAliasIndexKey struct {
+	env *rule.RuleEnvironment
+}
+
+func buildGlobalJestAliasIndex(settings map[string]interface{}) jestGlobalAliasIndex {
+	ga := globalJestAliases(settings)
+	if len(ga) == 0 {
+		return jestGlobalAliasIndex{}
+	}
+	var idx jestGlobalAliasIndex
+	for canonStr, aliasesVal := range ga {
+		if !JEST_METHOD_NAMES[canonStr] {
+			continue
+		}
+		list, ok := aliasesVal.([]interface{})
+		if !ok {
+			continue
+		}
+		kind := GetJestKind(canonStr)
+		isBlock := kind == JestFnTypeDescribe || kind == JestFnTypeTest
+		for _, a := range list {
+			alias, ok := a.(string)
+			if !ok || alias == "" {
+				continue
+			}
+			if idx.aliasToCanon == nil {
+				idx.aliasToCanon = make(map[string]string, len(ga))
+			}
+			idx.aliasToCanon[alias] = canonStr
+			idx.allAliases = append(idx.allAliases, alias)
+			if isBlock {
+				idx.blockAliases = append(idx.blockAliases, alias)
+			}
+		}
+	}
+	return idx
+}
+
+func globalJestAliasIndexForContext(ctx rule.RuleContext) jestGlobalAliasIndex {
+	if len(globalJestAliases(ctx.Settings)) == 0 {
+		return jestGlobalAliasIndex{}
+	}
+	if env := ctx.Environment(); env != nil {
+		return rule.CachedByFile(ctx, jestGlobalAliasIndexKey{env: env}, func() jestGlobalAliasIndex {
+			return buildGlobalJestAliasIndex(ctx.Settings)
+		})
+	}
+	return buildGlobalJestAliasIndex(ctx.Settings)
+}
+
+// MayContainJestCall reports whether ctx.SourceFile may contain any Jest API
+// call (via default globals, configured settings.jest.globalAliases, or
+// imports/requires from "@jest/globals"). Returning false guarantees that
+// ParseFnCall returns nil for every call in the file.
+func MayContainJestCall(ctx rule.RuleContext) bool {
+	if ctx.SourceFile == nil {
+		return true
+	}
+	if internalUtils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, jestGlobalNames[:]...) {
+		return true
+	}
+	if internalUtils.SourceFileMayHaveIdentifier(ctx.SourceFile, JestGlobalsModule) {
+		return true
+	}
+	aliases := globalJestAliasIndexForContext(ctx).allAliases
+	return len(aliases) > 0 && internalUtils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, aliases...)
+}
+
+// MayContainJestBlock reports whether ctx.SourceFile may contain a Jest
+// describe or test block (via default globals, configured
+// settings.jest.globalAliases, or imports/requires from "@jest/globals").
+// Returning false guarantees no call in the file parses as JestFnTypeDescribe
+// or JestFnTypeTest.
+func MayContainJestBlock(ctx rule.RuleContext) bool {
+	if ctx.SourceFile == nil {
+		return true
+	}
+	if internalUtils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, jestBlockGlobalNames[:]...) {
+		return true
+	}
+	if internalUtils.SourceFileMayHaveIdentifier(ctx.SourceFile, JestGlobalsModule) {
+		return true
+	}
+	aliases := globalJestAliasIndexForContext(ctx).blockAliases
+	return len(aliases) > 0 && internalUtils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, aliases...)
 }
 
 // hookGlobalAliases returns the names settings.jest.globalAliases maps to a

@@ -34,7 +34,18 @@ type restrictedMatcher struct {
 	message string
 }
 
-func parseOptions(options []any) []restrictedMatcher {
+type parsedRestrictions []restrictedMatcher
+
+func resolveOptions(ctx rule.RuleContext, options []any) parsedRestrictions {
+	if len(options) == 0 {
+		return nil
+	}
+	return rule.CachedByOptions(ctx, options, func() parsedRestrictions {
+		return parseOptions(options)
+	})
+}
+
+func parseOptions(options []any) parsedRestrictions {
 	if len(options) == 0 {
 		return nil
 	}
@@ -44,7 +55,7 @@ func parseOptions(options []any) []restrictedMatcher {
 		return nil
 	}
 
-	matchers := make([]restrictedMatcher, 0, len(raw))
+	matchers := make(parsedRestrictions, 0, len(raw))
 	for chain, rawMessage := range raw {
 		parts := strings.Split(chain, ".")
 		if chain == "" || slicesContainEmpty(parts) {
@@ -111,37 +122,40 @@ func NewRule(config Config) rule.Rule {
 		Name:   config.Name,
 		Schema: rule.NewSchema(schemaJSON),
 		Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-			restrictions := parseOptions(options)
+			restrictions := resolveOptions(ctx, options)
 			if len(restrictions) == 0 {
-				return rule.RuleListeners{}
+				return nil
+			}
+			return runNoRestrictedMatchers(ctx, config, restrictions)
+		},
+	}
+}
+
+func runNoRestrictedMatchers(ctx rule.RuleContext, config Config, restrictions parsedRestrictions) rule.RuleListeners {
+	runtime := config.Prepare(ctx)
+	return rule.RuleListeners{
+		ast.KindCallExpression: func(node *ast.Node) {
+			parsed := runtime.Parse(node)
+			if parsed == nil || len(parsed.Names) == 0 {
+				return
 			}
 
-			runtime := config.Prepare(ctx)
-			return rule.RuleListeners{
-				ast.KindCallExpression: func(node *ast.Node) {
-					parsed := runtime.Parse(node)
-					if parsed == nil || len(parsed.Names) == 0 {
-						return
-					}
+			chain := strings.Join(parsed.Names, ".")
+			for _, restriction := range restrictions {
+				if !isChainRestricted(chain, restriction, config.Modifiers) {
+					continue
+				}
 
-					chain := strings.Join(parsed.Names, ".")
-					for _, restriction := range restrictions {
-						if !isChainRestricted(chain, restriction, config.Modifiers) {
-							continue
-						}
-
-						reportRange, ok := testFramework.MemberEntriesRange(ctx.SourceFile, parsed.Entries)
-						if !ok {
-							return
-						}
-						if restriction.message == "" {
-							ctx.ReportRange(reportRange, restrictedChainMessage(restriction.chain))
-						} else {
-							ctx.ReportRange(reportRange, restrictedChainWithMessage(restriction.chain, restriction.message))
-						}
-						return
-					}
-				},
+				reportRange, ok := testFramework.MemberEntriesRange(ctx.SourceFile, parsed.Entries)
+				if !ok {
+					return
+				}
+				if restriction.message == "" {
+					ctx.ReportRange(reportRange, restrictedChainMessage(restriction.chain))
+				} else {
+					ctx.ReportRange(reportRange, restrictedChainWithMessage(restriction.chain, restriction.message))
+				}
+				return
 			}
 		},
 	}
