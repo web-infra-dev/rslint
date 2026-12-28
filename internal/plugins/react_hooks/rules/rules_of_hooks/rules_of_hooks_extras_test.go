@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/web-infra-dev/rslint/internal/plugins/react_hooks/rules/fixtures"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -1997,4 +1998,37 @@ func TestRulesOfHooksRule_Extras(t *testing.T) {
 		rulesOfHooksExtrasValid,
 		rulesOfHooksExtrasInvalid,
 	)
+}
+
+func TestRulesOfHooksAdditionalHooksOptionAndSettingsSeparation(t *testing.T) {
+	t.Parallel()
+	sharedOptions := new(rule.OptionCache)
+	opts := []any{map[string]any{}}
+	sA := map[string]any{"react-hooks": map[string]any{"additionalEffectHooks": "^useCustomA$"}}
+	sB := map[string]any{"react-hooks": map[string]any{"additionalEffectHooks": "^useCustomB$"}}
+	envA := &rule.RuleEnvironment{Settings: sA}
+	envB := &rule.RuleEnvironment{Settings: sB}
+	fcA := rule.NewFileCacheWithEnvironment("/", envA)
+	fcA.Options = sharedOptions
+	fcB := rule.NewFileCacheWithEnvironment("/", envB)
+	fcB.Options = sharedOptions
+	ctxA := rule.RuleContext{Settings: sA}.WithFileCache(fcA)
+	ctxB := rule.RuleContext{Settings: sB}.WithFileCache(fcB)
+
+	reA := resolveAdditionalHooks(ctxA, opts)
+	reB := resolveAdditionalHooks(ctxB, opts)
+	if reA == nil || !reA.Test("useCustomA") || reA.Test("useCustomB") {
+		t.Fatal("ctxA resolved wrong settings additionalEffectHooks")
+	}
+	if reB == nil || !reB.Test("useCustomB") || reB.Test("useCustomA") {
+		t.Fatal("ctxB collided with ctxA's settings in OptionCache")
+	}
+
+	// Rule-level additionalHooks option is cached and overrides settings fallback.
+	ruleOpts := []any{map[string]any{"additionalHooks": "^useRuleOnly$"}}
+	r1 := resolveAdditionalHooks(ctxA, ruleOpts)
+	r2 := resolveAdditionalHooks(ctxB, ruleOpts)
+	if r1 == nil || r1 != r2 || !r1.Test("useRuleOnly") || r1.Test("useCustomA") {
+		t.Fatal("expected rule-level additionalHooks to reuse cached regex and override settings")
+	}
 }

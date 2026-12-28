@@ -655,20 +655,22 @@ var RequireDefaultPropsRule = rule.Rule{
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, raw []any) rule.RuleListeners {
 		opts := parseOptions(raw)
-		pragma := reactutil.GetReactPragmaFromContext(ctx)
-		createClass := reactutil.GetReactCreateClass(ctx.Settings)
+		settings := reactutil.GetReactSettings(ctx)
+		pragma := settings.EffectivePragma(ctx)
+		createClass := settings.CreateClass
 		scopes := scopeAnalysis.For(ctx)
-		wrappers := reactutil.GetComponentWrapperFunctions(ctx.Settings, pragma)
+		wrappers := settings.ComponentWrappers(pragma)
+		siblings := reactutil.KnownSiblingComponentsFor(ctx)
 		a := &analyzer{
 			ctx:      ctx,
 			lookup:   reactutil.NewVariableDefinitionLookup(ctx, scopes),
-			wrappers: reactutil.GetPropWrapperFunctions(ctx.Settings),
+			wrappers: settings.PropWrappers,
 			byNode:   map[*ast.Node]*component{},
 			byTarget: map[componentKey][]*component{},
 			reported: map[diagnosticKey]struct{}{},
 		}
 		collect := func(n *ast.Node) {
-			if reactutil.IsAsyncGeneratorFunction(n) || !reactutil.IsDetectedComponent(n, pragma, createClass, wrappers, ctx.TypeChecker, scopes) {
+			if reactutil.IsAsyncGeneratorFunction(n) || !reactutil.IsDetectedComponentWithSiblings(n, pragma, createClass, wrappers, ctx.TypeChecker, scopes, siblings) {
 				return
 			}
 			original := n

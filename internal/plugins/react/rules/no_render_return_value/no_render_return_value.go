@@ -1,14 +1,13 @@
 package no_render_return_value
 
 import (
-	"regexp"
-
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/plugins/react/reactutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
-// calleeObjectRe selects the acceptable callee-object names by React version.
+// calleeObjectMode selects the acceptable callee-object names by React version.
 // Mirrors upstream's if/else-if chain:
 //
 //	default / >= 15.0.0 → ReactDOM
@@ -17,29 +16,53 @@ import (
 //
 // Anything else (e.g. 0.0.1) falls back to the default ReactDOM, matching
 // upstream's uninitialized-branch behavior.
-var (
-	reReactDOM   = regexp.MustCompile(`^ReactDOM$`)
-	reReactOrDOM = regexp.MustCompile(`^React(DOM)?$`)
-	reReact      = regexp.MustCompile(`^React$`)
+type calleeObjectMode uint8
+
+const (
+	calleeModeReactDOM calleeObjectMode = iota
+	calleeModeReactOrDOM
+	calleeModeReact
 )
 
-func calleeObjectRe(settings map[string]interface{}) *regexp.Regexp {
+func (m calleeObjectMode) matches(name string) bool {
+	switch m {
+	case calleeModeReactDOM:
+		return name == "ReactDOM"
+	case calleeModeReactOrDOM:
+		return name == "ReactDOM" || name == "React"
+	case calleeModeReact:
+		return name == "React"
+	}
+	return false
+}
+
+func (m calleeObjectMode) sourceMayMatch(sf *ast.SourceFile) bool {
+	switch m {
+	case calleeModeReactDOM:
+		return utils.SourceFileMayHaveIdentifier(sf, "ReactDOM")
+	case calleeModeReactOrDOM:
+		return utils.SourceFileMayHaveAnyIdentifier(sf, "ReactDOM", "React")
+	case calleeModeReact:
+		return utils.SourceFileMayHaveIdentifier(sf, "React")
+	}
+	return true
+}
+
+func selectCalleeObjectMode(settings *reactutil.ReactSettings) calleeObjectMode {
 	// >= 15.0.0 — the default branch when version is unset (ParseReactVersion
 	// returns 999,999,999) and therefore ≥ 15.
-	if !reactutil.ReactVersionLessThan(settings, 15, 0, 0) {
-		return reReactDOM
+	if !settings.VersionLessThan(15, 0, 0) {
+		return calleeModeReactDOM
 	}
 	// ^0.14.0 → [0.14.0, 0.15.0)
-	if !reactutil.ReactVersionLessThan(settings, 0, 14, 0) &&
-		reactutil.ReactVersionLessThan(settings, 0, 15, 0) {
-		return reReactOrDOM
+	if !settings.VersionLessThan(0, 14, 0) && settings.VersionLessThan(0, 15, 0) {
+		return calleeModeReactOrDOM
 	}
 	// ^0.13.0 → [0.13.0, 0.14.0)
-	if !reactutil.ReactVersionLessThan(settings, 0, 13, 0) &&
-		reactutil.ReactVersionLessThan(settings, 0, 14, 0) {
-		return reReact
+	if !settings.VersionLessThan(0, 13, 0) && settings.VersionLessThan(0, 14, 0) {
+		return calleeModeReact
 	}
-	return reReactDOM
+	return calleeModeReactDOM
 }
 
 // matchedObjectName reports the Identifier text of the call's callee object
@@ -59,7 +82,7 @@ func calleeObjectRe(settings map[string]interface{}) *regexp.Regexp {
 //
 // Parentheses on the callee, the pragma identifier, and the bracket argument
 // are transparently skipped.
-func matchedObjectName(call *ast.CallExpression, pattern *regexp.Regexp) string {
+func matchedObjectName(call *ast.CallExpression, mode calleeObjectMode) string {
 	callee := ast.SkipParentheses(call.Expression)
 	switch callee.Kind {
 	case ast.KindPropertyAccessExpression:
@@ -69,7 +92,7 @@ func matchedObjectName(call *ast.CallExpression, pattern *regexp.Regexp) string 
 			return ""
 		}
 		name := obj.AsIdentifier().Text
-		if !pattern.MatchString(name) {
+		if !mode.matches(name) {
 			return ""
 		}
 		nameNode := prop.Name()
@@ -87,7 +110,7 @@ func matchedObjectName(call *ast.CallExpression, pattern *regexp.Regexp) string 
 			return ""
 		}
 		name := obj.AsIdentifier().Text
-		if !pattern.MatchString(name) {
+		if !mode.matches(name) {
 			return ""
 		}
 		// ESTree's `'name' in callee.property` test: only Identifier nodes
@@ -117,12 +140,18 @@ var NoRenderReturnValueRule = rule.Rule{
 	Name:   "react/no-render-return-value",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		pattern := calleeObjectRe(ctx.Settings)
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "render") {
+			return nil
+		}
+		mode := selectCalleeObjectMode(reactutil.GetReactSettings(ctx))
+		if !mode.sourceMayMatch(ctx.SourceFile) {
+			return nil
+		}
 
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
 				call := node.AsCallExpression()
-				objName := matchedObjectName(call, pattern)
+				objName := matchedObjectName(call, mode)
 				if objName == "" {
 					return
 				}

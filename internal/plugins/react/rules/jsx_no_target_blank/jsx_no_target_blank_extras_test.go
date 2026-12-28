@@ -404,3 +404,34 @@ func TestJsxNoTargetBlankUnterminatedAttributeString(t *testing.T) {
 		})
 	}
 }
+
+func TestJsxNoTargetBlankFileGateEdgeCases(t *testing.T) {
+	// Spread without `target` must still report when warnOnSpreadAttributes is true,
+	// and HTML-entity-encoded `_blank` must still report under default options.
+	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &JsxNoTargetBlankRule, []rule_tester.ValidTestCase{
+		{Code: `<a href="https://example.com" />`, Tsx: true},
+		{Code: `<a href="https://example.com" target="_blank" />`, Tsx: true, Options: map[string]interface{}{"links": false, "forms": false}},
+	}, []rule_tester.InvalidTestCase{
+		{
+			Code:    `<a href="https://example.com" {...props} />`,
+			Tsx:     true,
+			Options: map[string]interface{}{"warnOnSpreadAttributes": true},
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "noTargetBlankWithoutNoreferrer"}},
+		},
+		{
+			Code:   `<a href="https://example.com" target="&#95;blank" />`,
+			Tsx:    true,
+			Output: []string{`<a href="https://example.com" target="&#95;blank" rel="noreferrer" />`},
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "noTargetBlankWithoutNoreferrer"}},
+		},
+	})
+
+	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/no_target.tsx", PathKey: "/no_target.tsx"}, `<a href="https://example.com" />`, core.ScriptKindTSX)
+	if listeners := JsxNoTargetBlankRule.Run(rule.RuleContext{SourceFile: sf}, nil); len(listeners) != 0 {
+		t.Fatalf("expected 0 listeners when `target` is absent under default options, got %d", len(listeners))
+	}
+	sfSpread := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/spread.tsx", PathKey: "/spread.tsx"}, `<a href="https://example.com" {...props} />`, core.ScriptKindTSX)
+	if listeners := JsxNoTargetBlankRule.Run(rule.RuleContext{SourceFile: sfSpread}, []any{map[string]any{"warnOnSpreadAttributes": true}}); len(listeners) == 0 {
+		t.Fatal("expected listeners when warnOnSpreadAttributes is true and file contains spread")
+	}
+}

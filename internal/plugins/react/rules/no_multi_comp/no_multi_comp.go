@@ -71,6 +71,7 @@ func collectComponents(
 	wrappers []reactutil.ComponentWrapperEntry,
 	tc *checker.Checker,
 	scopes scopeAnalysis.Provider,
+	siblings *reactutil.KnownSiblingComponents,
 ) []componentEntry {
 	seen := map[*ast.Node]bool{}
 	var entries []componentEntry
@@ -154,7 +155,7 @@ func collectComponents(
 			// thread the nodeWrapsComponent gate into Branch 11, so we
 			// guard here before consulting it. (The CallExpression arm
 			// below applies the same gate via `IsDetectedComponent`.)
-			if directInWrapper && reactutil.WrapperWrapsKnownSiblingComponent(directParent, n) {
+			if directInWrapper && siblings.WrapperWrapsKnownSiblingComponent(directParent, n) {
 				break
 			}
 			if reactutil.IsStatelessReactComponentWithWrappers(n, pragma, tc, wrappers, scopes) {
@@ -193,7 +194,7 @@ func collectComponents(
 			if !reactutil.MatchesAnyComponentWrapperWithChecker(n, inner, wrappers, pragma, tc, scopes) {
 				break
 			}
-			if reactutil.WrapperWrapsKnownSiblingComponent(n, inner) {
+			if siblings.WrapperWrapsKnownSiblingComponent(n, inner) {
 				break
 			}
 			add(n)
@@ -261,12 +262,14 @@ var NoMultiCompRule = rule.Rule{
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		opts := parseOptions(options)
-		pragma := reactutil.GetReactPragmaFromContext(ctx)
-		createClass := reactutil.GetReactCreateClass(ctx.Settings)
-		wrappers := reactutil.GetComponentWrapperFunctions(ctx.Settings, pragma)
+		settings := reactutil.GetReactSettings(ctx)
+		pragma := settings.EffectivePragma(ctx)
+		createClass := settings.CreateClass
+		wrappers := settings.ComponentWrappers(pragma)
 		scopes := scopeAnalysis.For(ctx)
+		siblings := reactutil.KnownSiblingComponentsFor(ctx)
 
-		entries := collectComponents(ctx.SourceFile, pragma, createClass, wrappers, ctx.TypeChecker, scopes)
+		entries := collectComponents(ctx.SourceFile, pragma, createClass, wrappers, ctx.TypeChecker, scopes, siblings)
 
 		kept := entries
 		if opts.IgnoreStateless {

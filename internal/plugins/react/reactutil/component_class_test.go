@@ -57,6 +57,13 @@ class C {}`, want: []bool{false}},
 class C {}`, want: []bool{false}},
 		{name: "adjacent line", code: `/** @extends React.Component */
 class C {}`, want: []bool{true}},
+		// Unterminated JSDoc comments: componentJSDoc re-parses the comment
+		// followed by `\nconst component = 0;`; without a closing `*/` the
+		// synthetic declaration is swallowed into the comment, leaving zero
+		// statements. Must return false without panicking.
+		{name: "unterminated jsdoc on object method", code: "const Box = { /** @extends React.Component\n C() {} };", want: []bool{}},
+		{name: "unterminated jsdoc before class", code: "/** @extends React.Component\nclass C {}", want: []bool{}},
+		{name: "unterminated jsdoc inside object literal before recovered method", code: "const Box = { a: 1, /** @extends React.Component", want: []bool{}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -85,6 +92,23 @@ class C {}`, want: []bool{true}},
 				})
 			}
 		})
+	}
+}
+
+func TestComponentJSDocUnterminatedCommentNoPanic(t *testing.T) {
+	t.Parallel()
+	// Exercise componentJSDoc directly with an unterminated `/**` comment that
+	// swallows the appended synthetic statement so fragment.Statements.Nodes is
+	// empty; must return nil cleanly instead of panicking.
+	for _, code := range []string{
+		"const x = { /** @extends React.Component",
+		"/** @extends React.Component\n",
+	} {
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/unterminated.tsx", PathKey: "/unterminated.tsx"}, code, core.ScriptKindTSX)
+		doc, _ := componentJSDoc(sf.AsNode(), 0, sf)
+		if doc != nil {
+			t.Fatalf("componentJSDoc(%q) = %v, want nil", code, doc)
+		}
 	}
 }
 

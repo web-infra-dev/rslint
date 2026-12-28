@@ -6,6 +6,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/plugins/react/reactutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils"
 	scopeAnalysis "github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
 )
 
@@ -29,6 +30,12 @@ var NoChildrenPropRule = rule.Rule{
 			allowFunctions, _ = optsMap["allowFunctions"].(bool)
 		}
 
+		hasChildren := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "children")
+		if !allowFunctions && !hasChildren {
+			return nil
+		}
+		hasCreateElement := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "createElement")
+
 		// Mirrors upstream `isFunction`: the value must be an arrow / non-arrow
 		// function literal AND the allowFunctions option must be on. We unwrap
 		// parentheses because tsgo preserves ParenthesizedExpression where
@@ -40,10 +47,9 @@ var NoChildrenPropRule = rule.Rule{
 			return ast.IsFunctionExpressionOrArrowFunction(ast.SkipParentheses(node))
 		}
 
-		isCreateElement := reactutil.NewCreateElementCallMatcher(ctx, scopeAnalysis.For(ctx))
-
-		return rule.RuleListeners{
-			ast.KindJsxAttribute: func(node *ast.Node) {
+		listeners := make(rule.RuleListeners, 3)
+		if hasChildren {
+			listeners[ast.KindJsxAttribute] = func(node *ast.Node) {
 				attr := node.AsJsxAttribute()
 				nameNode := attr.Name()
 				if nameNode == nil || nameNode.Kind != ast.KindIdentifier {
@@ -61,8 +67,11 @@ var NoChildrenPropRule = rule.Rule{
 					Id:          "nestChildren",
 					Description: msgNestChildren,
 				})
-			},
-			ast.KindCallExpression: func(node *ast.Node) {
+			}
+		}
+		if hasCreateElement && (hasChildren || allowFunctions) {
+			isCreateElement := reactutil.NewCreateElementCallMatcher(ctx, scopeAnalysis.For(ctx))
+			listeners[ast.KindCallExpression] = func(node *ast.Node) {
 				call := node.AsCallExpression()
 				if !isCreateElement(call.Expression) {
 					return
@@ -96,8 +105,10 @@ var NoChildrenPropRule = rule.Rule{
 						Description: msgPassFunctionAsArgs,
 					})
 				}
-			},
-			ast.KindJsxElement: func(node *ast.Node) {
+			}
+		}
+		if allowFunctions {
+			listeners[ast.KindJsxElement] = func(node *ast.Node) {
 				jsx := node.AsJsxElement()
 				if jsx.Children == nil || len(jsx.Children.Nodes) != 1 {
 					return
@@ -113,8 +124,9 @@ var NoChildrenPropRule = rule.Rule{
 					Id:          "nestFunction",
 					Description: msgNestFunction,
 				})
-			},
+			}
 		}
+		return listeners
 	},
 }
 

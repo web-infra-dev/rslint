@@ -3,7 +3,11 @@ package no_string_refs
 import (
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/react/rules/fixtures"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -50,4 +54,31 @@ class Hello extends React['Component'] {
 		{Code: `var Hello = new createReactClass({ componentDidMount() { var c = this.refs.foo; } });`, Tsx: true, Settings: legacy, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "thisRefsDeprecated", Line: 1, Column: 66}}},
 		{Code: `var Hello = new React.createClass({ componentDidMount() { var c = this.refs.foo; } });`, Tsx: true, Settings: map[string]interface{}{"react": map[string]interface{}{"version": "18.2.0", "createClass": "createClass"}}, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "thisRefsDeprecated", Line: 1, Column: 67}}},
 	})
+}
+
+func TestNoStringRefsListenerGating(t *testing.T) {
+	t.Parallel()
+	sfWithRefs := parser.ParseSourceFile(
+		ast.SourceFileParseOptions{FileName: "/refs.tsx", PathKey: "/refs.tsx"},
+		`class C extends React.Component { m() { return this.refs.foo; } }`,
+		core.ScriptKindTSX,
+	)
+	// React >= 18.3 (and default "latest"): must NOT register PropertyAccessExpression.
+	if listeners := NoStringRefsRule.Run(rule.RuleContext{SourceFile: sfWithRefs}, nil); listeners[ast.KindPropertyAccessExpression] != nil {
+		t.Fatal("expected PropertyAccessExpression listener to be skipped when checkRefsUsage is false")
+	}
+	// React < 18.3: must register PropertyAccessExpression when `refs` is present.
+	legacySettings := map[string]interface{}{"react": map[string]interface{}{"version": "18.2.0"}}
+	if listeners := NoStringRefsRule.Run(rule.RuleContext{SourceFile: sfWithRefs, Settings: legacySettings}, nil); listeners[ast.KindPropertyAccessExpression] == nil {
+		t.Fatal("expected PropertyAccessExpression listener when checkRefsUsage is true and `refs` is present")
+	}
+	// File with neither `ref` nor `refs`: returns nil listeners.
+	sfPlain := parser.ParseSourceFile(
+		ast.SourceFileParseOptions{FileName: "/plain.tsx", PathKey: "/plain.tsx"},
+		`export const App = () => <div className="a" />;`,
+		core.ScriptKindTSX,
+	)
+	if listeners := NoStringRefsRule.Run(rule.RuleContext{SourceFile: sfPlain, Settings: legacySettings}, nil); len(listeners) != 0 {
+		t.Fatalf("expected 0 listeners when ref and refs are absent, got %d", len(listeners))
+	}
 }

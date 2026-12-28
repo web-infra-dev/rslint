@@ -6,6 +6,8 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/compiler"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/react_hooks/rules/fixtures"
@@ -1489,4 +1491,41 @@ func TestExhaustiveDepsParityRegressions(t *testing.T) {
 						Suggestions: []rule_tester.InvalidTestCaseSuggestion{{Output: "function C(){const ref=(React?.useRef)();useEffect(()=>ref,[ref])}"}}},
 				},
 			}})
+}
+
+func TestExhaustiveDepsGateAndOptionCacheSeparation(t *testing.T) {
+	t.Parallel()
+	// Non-hook file with no additionalHooks must return nil listeners.
+	sfPlain := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/plain.tsx", PathKey: "/plain.tsx"}, `export const App = () => <div />;`, core.ScriptKindTSX)
+	if listeners := ExhaustiveDepsRule.Run(rule.RuleContext{SourceFile: sfPlain}, nil); len(listeners) != 0 {
+		t.Fatalf("expected 0 listeners on non-hook file without additionalHooks, got %d", len(listeners))
+	}
+	// Unicode-escaped useEffect must NOT be skipped by the file gate.
+	// cspell:disable-next-line
+	sfEscaped := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/esc.tsx", PathKey: "/esc.tsx"}, `function C({ x }) { use\u0045ffect(() => { console.log(x); }, []); }`, core.ScriptKindTSX)
+	if listeners := ExhaustiveDepsRule.Run(rule.RuleContext{SourceFile: sfEscaped}, nil); len(listeners) == 0 {
+		t.Fatal("expected listeners for Unicode-escaped useEffect")
+	}
+	// Same OptionCache and options slice with DIFFERENT settings must keep settings separate.
+	sharedOptions := new(rule.OptionCache)
+	opts := []any{map[string]any{"requireExplicitEffectDeps": true}}
+	sA := map[string]any{"react-hooks": map[string]any{"additionalEffectHooks": "^useCustomA$"}}
+	sB := map[string]any{"react-hooks": map[string]any{"additionalEffectHooks": "^useCustomB$"}}
+	envA := &rule.RuleEnvironment{Settings: sA}
+	envB := &rule.RuleEnvironment{Settings: sB}
+	fcA := rule.NewFileCacheWithEnvironment("/", envA)
+	fcA.Options = sharedOptions
+	fcB := rule.NewFileCacheWithEnvironment("/", envB)
+	fcB.Options = sharedOptions
+	ctxA := rule.RuleContext{SourceFile: sfPlain, Settings: sA}.WithFileCache(fcA)
+	ctxB := rule.RuleContext{SourceFile: sfPlain, Settings: sB}.WithFileCache(fcB)
+
+	resolvedA := resolveOptions(ctxA, opts)
+	resolvedB := resolveOptions(ctxB, opts)
+	if resolvedA.AdditionalHooks == nil || !resolvedA.AdditionalHooks.Test("useCustomA") || resolvedA.AdditionalHooks.Test("useCustomB") {
+		t.Fatal("ctxA resolved wrong settings additionalEffectHooks")
+	}
+	if resolvedB.AdditionalHooks == nil || !resolvedB.AdditionalHooks.Test("useCustomB") || resolvedB.AdditionalHooks.Test("useCustomA") {
+		t.Fatal("ctxB collided with ctxA's settings in OptionCache")
+	}
 }

@@ -232,17 +232,19 @@ func TestDisplayNameLazyTopBindingsFallback(t *testing.T) {
 						Environment: &rule.RuleEnvironment{Settings: settings},
 						Run: func(ctx rule.RuleContext) rule.RuleListeners {
 							opts := parseOptions([]any{options})
-							pragma := reactutil.GetReactPragmaFromContext(ctx)
+							reactSettings := reactutil.GetReactSettings(ctx)
+							pragma := reactSettings.EffectivePragma(ctx)
 							walker = &nodeWalker{
 								ctx:                 ctx,
 								opts:                opts,
 								pragma:              pragma,
-								createClass:         reactutil.GetReactCreateClass(ctx.Settings),
-								wrappers:            reactutil.GetComponentWrapperFunctions(ctx.Settings, pragma),
+								createClass:         reactSettings.CreateClass,
+								wrappers:            reactSettings.ComponentWrappers(pragma),
 								tc:                  ctx.TypeChecker,
 								scopes:              scopeAnalysis.For(ctx),
-								checkContextObjects: opts.CheckContextObjects && reactVersionAtLeast(ctx.Settings, 16, 3, 0),
-								nestedMemoSupported: supportsNestedMemo(ctx.Settings),
+								checkContextObjects: opts.CheckContextObjects && !reactSettings.VersionLessThan(16, 3, 0),
+								nestedMemoSupported: supportsNestedMemo(reactSettings),
+								knownSiblings:       reactutil.KnownSiblingComponentsFor(ctx),
 							}
 							return walker.listeners()
 						},

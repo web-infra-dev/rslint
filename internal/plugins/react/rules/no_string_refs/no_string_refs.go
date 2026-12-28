@@ -6,6 +6,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/plugins/react/reactutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
 //go:embed no_string_refs.schema.json
@@ -21,25 +22,22 @@ var NoStringRefsRule = rule.Rule{
 			detectTemplateLiterals, _ = optsMap["noTemplateLiterals"].(bool)
 		}
 
-		pragma := reactutil.GetReactPragmaFromContext(ctx)
-		createClass := reactutil.GetReactCreateClass(ctx.Settings)
+		settings := reactutil.GetReactSettings(ctx)
 		// `this.refs` is writable in React 18.3.0 and later, so only check on versions < 18.3.0.
 		// When `react.version` is absent, `react.defaultVersion` is used before
 		// falling back to "latest" (999.999.999), which disables the check.
-		checkRefsUsage := reactutil.ReactVersionLessThan(ctx.Settings, 18, 3, 0)
-
-		reportStringRef := func(node *ast.Node) {
-			ctx.ReportNode(node, rule.RuleMessage{
-				Id:          "stringInRefDeprecated",
-				Description: "Using string literals in ref attributes is deprecated.",
-			})
+		checkRefsUsage := settings.VersionLessThan(18, 3, 0)
+		hasRef := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "ref")
+		hasRefs := checkRefsUsage && utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "refs")
+		if !hasRef && !hasRefs {
+			return nil
 		}
 
-		return rule.RuleListeners{
-			ast.KindPropertyAccessExpression: func(node *ast.Node) {
-				if !checkRefsUsage {
-					return
-				}
+		listeners := make(rule.RuleListeners, 2)
+		if hasRefs {
+			pragma := settings.EffectivePragma(ctx)
+			createClass := settings.CreateClass
+			listeners[ast.KindPropertyAccessExpression] = func(node *ast.Node) {
 				prop := node.AsPropertyAccessExpression()
 				if ast.SkipParentheses(prop.Expression).Kind != ast.KindThisKeyword {
 					return
@@ -55,9 +53,17 @@ var NoStringRefsRule = rule.Rule{
 					Id:          "thisRefsDeprecated",
 					Description: "Using this.refs is deprecated.",
 				})
-			},
+			}
+		}
 
-			ast.KindJsxAttribute: func(node *ast.Node) {
+		if hasRef {
+			reportStringRef := func(node *ast.Node) {
+				ctx.ReportNode(node, rule.RuleMessage{
+					Id:          "stringInRefDeprecated",
+					Description: "Using string literals in ref attributes is deprecated.",
+				})
+			}
+			listeners[ast.KindJsxAttribute] = func(node *ast.Node) {
 				attr := node.AsJsxAttribute()
 				name := attr.Name()
 				if name == nil || name.Kind != ast.KindIdentifier || name.AsIdentifier().Text != "ref" {
@@ -93,7 +99,9 @@ var NoStringRefsRule = rule.Rule{
 						}
 					}
 				}
-			},
+			}
 		}
+
+		return listeners
 	},
 }

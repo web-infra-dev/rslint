@@ -3,6 +3,7 @@ package no_is_mounted
 import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
 // isPropertyOrMethodDefinition mirrors ESLint's check for an ancestor whose
@@ -30,6 +31,9 @@ var NoIsMountedRule = rule.Rule{
 	Name:   "react/no-is-mounted",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "isMounted") {
+			return nil
+		}
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
 				call := node.AsCallExpression()

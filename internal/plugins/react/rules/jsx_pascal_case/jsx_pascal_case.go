@@ -157,11 +157,22 @@ func ignoreCheck(patterns []compiledPattern, name string) bool {
 	return false
 }
 
+var defaultOptions pascalCaseOptions
+
+func getOptions(ctx rule.RuleContext, opts []any) pascalCaseOptions {
+	if len(opts) == 0 {
+		return defaultOptions
+	}
+	return rule.CachedByOptions(ctx, opts, func() pascalCaseOptions {
+		return parseOptions(opts)
+	})
+}
+
 var JsxPascalCaseRule = rule.Rule{
 	Name:   "react/jsx-pascal-case",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		cfg := parseOptions(options)
+		cfg := getOptions(ctx, options)
 
 		check := func(element *ast.Node) {
 			if reactutil.IsDOMComponent(element) {

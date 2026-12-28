@@ -113,7 +113,17 @@ var ExhaustiveDepsRule = rule.Rule{
 	Name:   "react-hooks/exhaustive-deps",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		opts := parseOptions(options, ctx.Settings)
+		opts := resolveOptions(ctx, options)
+		if opts.AdditionalHooks == nil && !utils.SourceFileMayHaveAnyIdentifier(
+			ctx.SourceFile,
+			"useEffect",
+			"useLayoutEffect",
+			"useCallback",
+			"useMemo",
+			"useImperativeHandle",
+		) {
+			return nil
+		}
 		caches := &runCaches{ctx: &ctx}
 		reporter := newSuggestionReporter(&ctx, opts.EnableDangerousAutofixThisMayCauseInfiniteLoops)
 		return rule.RuleListeners{ast.KindCallExpression: func(node *ast.Node) { visitCall(&ctx, opts, caches, node, reporter) }}

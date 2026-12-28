@@ -171,6 +171,30 @@ func TestIsDestructuredFromPragmaImportConsistency(t *testing.T) {
 			callee: "memo",
 			want:   false,
 		},
+		{
+			name:   "parameter default sees outer pragma import before body shadowing",
+			code:   `import { memo } from 'react'; declare const other: any; function f(x = memo(() => null)) { const memo = other; return x; }`,
+			callee: "memo",
+			want:   true,
+		},
+		{
+			name:   "named function expression shadows outer pragma import",
+			code:   `import { memo } from 'react'; const f = function memo() { memo(() => null); };`,
+			callee: "memo",
+			want:   false,
+		},
+		{
+			name:   "block lexical const shadows pragma import",
+			code:   `import { memo } from 'react'; declare const other: any; { const memo = other; memo(() => null); }`,
+			callee: "memo",
+			want:   false,
+		},
+		{
+			name:   "outer call after shadowed block still sees pragma import",
+			code:   `import { memo } from 'react'; declare const other: any; { const memo = other; void memo; } memo(() => null);`,
+			callee: "memo",
+			want:   true,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -207,5 +231,42 @@ func TestIsDestructuredFromPragmaImportConsistency(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestSourceOnlyPragmaBindingReusesDeclarationsScope(t *testing.T) {
+	t.Parallel()
+	code := `
+		import { memo, forwardRef, createElement } from 'react';
+		memo(() => null);
+		forwardRef(() => null);
+		createElement('div');
+	`
+	sf, _, done := createTypedProgram(t, map[string]string{"file.tsx": code}, "file.tsx")
+	defer done()
+
+	ctx := rule.RuleContext{SourceFile: sf}.WithFileCache(rule.NewFileCache())
+	scopes := scopeAnalysis.For(ctx)
+	before := scopes.Declarations()
+
+	var callees []*ast.Node
+	utils.VisitDescendants(sf.AsNode(), func(node *ast.Node) bool {
+		if node.Kind == ast.KindCallExpression {
+			if callee := node.AsCallExpression().Expression; callee != nil && callee.Kind == ast.KindIdentifier {
+				callees = append(callees, callee)
+			}
+		}
+		return true
+	})
+	if len(callees) != 3 {
+		t.Fatalf("expected 3 callees, got %d", len(callees))
+	}
+	for _, callee := range callees {
+		if !IsDestructuredFromPragmaImport(callee, "React", nil, scopes) {
+			t.Fatalf("expected %q to resolve as pragma import", callee.AsIdentifier().Text)
+		}
+	}
+	if after := scopes.Declarations(); after != before {
+		t.Fatal("expected sourceOnlyPragmaBinding to reuse the cached Declarations scope graph")
 	}
 }

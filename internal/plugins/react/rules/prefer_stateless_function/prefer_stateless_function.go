@@ -966,13 +966,19 @@ var PreferStatelessFunctionRule = rule.Rule{
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		opts := parseOptions(options)
-		pragma := reactutil.GetReactPragmaFromContext(ctx)
-		createClass := reactutil.GetReactCreateClass(ctx.Settings)
+		settings := reactutil.GetReactSettings(ctx)
+		pragma := settings.EffectivePragma(ctx)
+		createClass := settings.CreateClass
+		hasClassComp := utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "Component", "PureComponent")
+		hasES5Comp := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, createClass)
+		if !hasClassComp && !hasES5Comp {
+			return nil
+		}
 
 		// React >= 15 lets stateless components return null. Default version
 		// is "latest" (see reactutil.ParseReactVersion), so allowNull defaults
 		// to true. Older settings (< 15.0.0) flip it.
-		allowNull := !reactutil.ReactVersionLessThan(ctx.Settings, 15, 0, 0)
+		allowNull := !settings.VersionLessThan(15, 0, 0)
 
 		// Use TypeChecker when present for symbol-precise resolution of
 		// `<binding>.childContextTypes` references — required to honor
@@ -980,13 +986,21 @@ var PreferStatelessFunctionRule = rule.Rule{
 		// aliases (e.g. `const C = Foo; C.childContextTypes = {...}`).
 		// On gap files (no TypeChecker), fall back to the leftmost
 		// identifier name — covers the common unaliased pattern.
-		externalCCT := collectExternalChildContextTypes(ctx.SourceFile, ctx.TypeChecker)
+		// Gate the full-file AST walk on the presence of `childContextTypes`.
+		var externalCCT externalCCT
+		hasExternalCCTInFile := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "childContextTypes")
+		if hasExternalCCTInFile {
+			externalCCT = collectExternalChildContextTypes(ctx.SourceFile, ctx.TypeChecker)
+		}
 
 		// hasExternalCCT bridges the two indices: it returns true when an
 		// external `.childContextTypes` declaration was observed for the
 		// given component, preferring symbol-precise matching when
 		// TypeChecker is available and falling back to name match otherwise.
 		hasExternalCCT := func(componentNode *ast.Node) bool {
+			if !hasExternalCCTInFile {
+				return false
+			}
 			if ctx.TypeChecker != nil {
 				if sym := componentBindingSymbol(ctx.TypeChecker, componentNode); sym != nil {
 					return externalCCT.hasSymbol(sym)
@@ -998,45 +1012,48 @@ var PreferStatelessFunctionRule = rule.Rule{
 			return externalCCT.hasName(componentBindingName(componentNode))
 		}
 
-		runOnClass := func(node *ast.Node) {
-			if !reactutil.ExtendsReactComponent(node, pragma) {
-				return
+		listeners := make(rule.RuleListeners, 3)
+		if hasClassComp {
+			runOnClass := func(node *ast.Node) {
+				if !reactutil.ExtendsReactComponent(node, pragma) {
+					return
+				}
+				flags := &componentFlags{}
+				if opts.IgnorePureComponents && reactutil.ExtendsReactPureComponent(node, pragma) {
+					flags.hasSCU = true
+				}
+				analyzeES6Class(node, flags, pragma, createClass, allowNull)
+				if hasExternalCCT(node) {
+					flags.hasChildContextTypes = true
+				}
+				if shouldReport(flags) {
+					// Report at the `class` keyword, not at any preceding
+					// `export` / `export default` modifier. ESTree separates
+					// `ExportNamedDeclaration` / `ExportDefaultDeclaration` from
+					// the inner `ClassDeclaration` node, so upstream's
+					// `report({ node: component.node })` lands on `class …`.
+					// tsgo inlines `export` into the ClassDeclaration's modifier
+					// list, so we trim it back out to match upstream's report
+					// position.
+					start := reactutil.ClassKeywordStart(ctx.SourceFile.Text(), node)
+					ctx.ReportRange(core.NewTextRange(start, node.End()), rule.RuleMessage{
+						Id:          "componentShouldBePure",
+						Description: "Component should be written as a pure function",
+					})
+				}
 			}
-			flags := &componentFlags{}
-			if opts.IgnorePureComponents && reactutil.ExtendsReactPureComponent(node, pragma) {
-				flags.hasSCU = true
-			}
-			analyzeES6Class(node, flags, pragma, createClass, allowNull)
-			if hasExternalCCT(node) {
-				flags.hasChildContextTypes = true
-			}
-			if shouldReport(flags) {
-				// Report at the `class` keyword, not at any preceding
-				// `export` / `export default` modifier. ESTree separates
-				// `ExportNamedDeclaration` / `ExportDefaultDeclaration` from
-				// the inner `ClassDeclaration` node, so upstream's
-				// `report({ node: component.node })` lands on `class …`.
-				// tsgo inlines `export` into the ClassDeclaration's modifier
-				// list, so we trim it back out to match upstream's report
-				// position.
-				start := reactutil.ClassKeywordStart(ctx.SourceFile.Text(), node)
-				ctx.ReportRange(core.NewTextRange(start, node.End()), rule.RuleMessage{
-					Id:          "componentShouldBePure",
-					Description: "Component should be written as a pure function",
-				})
-			}
+			listeners[ast.KindClassDeclaration] = runOnClass
+			listeners[ast.KindClassExpression] = runOnClass
 		}
 
-		return rule.RuleListeners{
-			ast.KindClassDeclaration: runOnClass,
-			ast.KindClassExpression:  runOnClass,
+		if hasES5Comp {
 			// Listen on the ObjectLiteralExpression directly — same as
 			// upstream's `ObjectExpression(node)` listener that calls
 			// `componentUtil.isES5Component(node)`. This naturally covers
 			// both `createReactClass({...})` (CallExpression parent) and
 			// the rare `new createReactClass({...})` (NewExpression parent),
 			// because `isES5Component` checks both shapes.
-			ast.KindObjectLiteralExpression: func(node *ast.Node) {
+			listeners[ast.KindObjectLiteralExpression] = func(node *ast.Node) {
 				if !isES5Component(node, pragma, createClass) {
 					return
 				}
@@ -1051,8 +1068,10 @@ var PreferStatelessFunctionRule = rule.Rule{
 						Description: "Component should be written as a pure function",
 					})
 				}
-			},
+			}
 		}
+
+		return listeners
 	},
 }
 

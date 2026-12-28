@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/web-infra-dev/rslint/internal/plugins/react/rules/fixtures"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -51,4 +52,21 @@ func TestForbidComponentPropsRuleMinimatchPatterns(t *testing.T) {
 			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "propIsForbidden"}},
 		},
 	})
+}
+
+func TestForbidComponentPropsOptionCache(t *testing.T) {
+	t.Parallel()
+	if got := getOptions(rule.RuleContext{}, nil); got != defaultForbidConfig {
+		t.Fatal("expected empty options to reuse defaultForbidConfig singleton")
+	}
+	cache := new(rule.OptionCache)
+	opts := []any{map[string]any{"forbid": []any{map[string]any{"propNamePattern": "data-*"}}}}
+	ctx1 := (rule.RuleContext{}).WithFileCache(&rule.FileCache{Options: cache})
+	ctx2 := (rule.RuleContext{}).WithFileCache(&rule.FileCache{Options: cache})
+	if getOptions(ctx1, opts) != getOptions(ctx2, opts) {
+		t.Fatal("expected CachedByOptions to reuse *forbidConfig across files")
+	}
+	if listeners := ForbidComponentPropsRule.Run(ctx1, []any{map[string]any{"forbid": []any{}}}); len(listeners) != 0 {
+		t.Fatalf("expected 0 listeners for empty forbid list, got %d", len(listeners))
+	}
 }
