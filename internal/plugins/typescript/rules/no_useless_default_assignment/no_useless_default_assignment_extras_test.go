@@ -2262,6 +2262,30 @@ function f<T>(xs: [GrowDeferred<T>]) {
 }
 `,
 			},
+			// Depth-capped expanding union with a resolved sibling must stay conservative and avoid false positives.
+			{
+				Code: `
+interface Box<T> { a: T; }
+type GrowDeferred<T> = [T] extends [never] ? number : Readonly<GrowDeferred<Box<T> & T>>;
+function f<T>(xs: [GrowDeferred<T> | string]) {
+  const [x = 1] = xs;
+  return x;
+}
+`,
+			},
+			// Depth-capped branch paired with an actually undefined sibling must remain valid.
+			{
+				Code: `
+type Walk<T, N extends 0[] = []> =
+  N['length'] extends 22 ? object :
+  [T] extends [never] ? number : Readonly<Walk<T, [...N, 0]>>;
+
+function f<T, A extends Walk<T>>(xs: [A | undefined]) {
+  const [x = {}] = xs;
+  return x;
+}
+`,
+			},
 		},
 		[]rule_tester.InvalidTestCase{
 			// Mutual SCC whose anchor resolves non-undefined via intersection must invalidate tentative true entries.
@@ -2335,6 +2359,116 @@ function f<T extends Readonly<T> & { ok: true }, U extends Readonly<T>>(xs: [T |
 					},
 				},
 				Output: []string{buildDepthCappedCycleAnchorCode("(D0 & { ok: true }) | B", false)},
+			},
+			// Union order independence when one member hits the depth cap and another member resolves the shared tail.
+			{
+				Code: `
+type Walk<T, N extends 0[] = []> =
+  N['length'] extends 22 ? object :
+  [T] extends [never] ? number : Readonly<Walk<T, [...N, 0]>>;
+
+function first<T, A extends Walk<T>, M extends Walk<T, [0, 0, 0, 0]>>(xs: [A | M]) {
+  const [x = {}] = xs;
+  return x;
+}
+
+function second<T, Z extends Walk<T>, M extends Walk<T, [0, 0, 0, 0]>>(xs: [Z | M]) {
+  const [x = {}] = xs;
+  return x;
+}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "uselessDefaultAssignment",
+						Line:      7,
+						Column:    14,
+						EndColumn: 16,
+					},
+					{
+						MessageId: "uselessDefaultAssignment",
+						Line:      12,
+						Column:    14,
+						EndColumn: 16,
+					},
+				},
+				Output: []string{`
+type Walk<T, N extends 0[] = []> =
+  N['length'] extends 22 ? object :
+  [T] extends [never] ? number : Readonly<Walk<T, [...N, 0]>>;
+
+function first<T, A extends Walk<T>, M extends Walk<T, [0, 0, 0, 0]>>(xs: [A | M]) {
+  const [x] = xs;
+  return x;
+}
+
+function second<T, Z extends Walk<T>, M extends Walk<T, [0, 0, 0, 0]>>(xs: [Z | M]) {
+  const [x] = xs;
+  return x;
+}
+`},
+			},
+			// Multi-step union chain and intersection order independence across depth-capped branches.
+			{
+				Code: `
+type Walk<T, N extends 0[] = []> =
+  N['length'] extends 22 ? object :
+  [T] extends [never] ? number : Readonly<Walk<T, [...N, 0]>>;
+
+function chain<T, A extends Walk<T>, B extends Walk<T, [0, 0]>, M extends Walk<T, [0, 0, 0, 0]>>(xs: [A | B | M]) {
+  const [x = {}] = xs;
+  return x;
+}
+
+function interFirst<T, A extends Walk<T>, M extends Walk<T, [0, 0, 0, 0]>>(xs: [A & (M | undefined)]) {
+  const [x = {}] = xs;
+  return x;
+}
+
+function interSecond<T, Z extends Walk<T>, M extends Walk<T, [0, 0, 0, 0]>>(xs: [Z & (M | undefined)]) {
+  const [x = {}] = xs;
+  return x;
+}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "uselessDefaultAssignment",
+						Line:      7,
+						Column:    14,
+						EndColumn: 16,
+					},
+					{
+						MessageId: "uselessDefaultAssignment",
+						Line:      12,
+						Column:    14,
+						EndColumn: 16,
+					},
+					{
+						MessageId: "uselessDefaultAssignment",
+						Line:      17,
+						Column:    14,
+						EndColumn: 16,
+					},
+				},
+				Output: []string{`
+type Walk<T, N extends 0[] = []> =
+  N['length'] extends 22 ? object :
+  [T] extends [never] ? number : Readonly<Walk<T, [...N, 0]>>;
+
+function chain<T, A extends Walk<T>, B extends Walk<T, [0, 0]>, M extends Walk<T, [0, 0, 0, 0]>>(xs: [A | B | M]) {
+  const [x] = xs;
+  return x;
+}
+
+function interFirst<T, A extends Walk<T>, M extends Walk<T, [0, 0, 0, 0]>>(xs: [A & (M | undefined)]) {
+  const [x] = xs;
+  return x;
+}
+
+function interSecond<T, Z extends Walk<T>, M extends Walk<T, [0, 0, 0, 0]>>(xs: [Z & (M | undefined)]) {
+  const [x] = xs;
+  return x;
+}
+`},
 			},
 		},
 	)

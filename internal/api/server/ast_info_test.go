@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -134,5 +135,64 @@ func TestHandleGetAstInfoUsesRequestedSourceFileName(t *testing.T) {
 				t.Fatalf("source file = %v, want %s", astInfoProgramCache.sourceFile, wantFileName)
 			}
 		})
+	}
+}
+
+func TestHandleGetAstInfoNestedGenericExpansion(t *testing.T) {
+	const code = "interface Box<T> { value: T }\n" +
+		"declare const x: Box<Box<Box<Box<Box<string>>>>>;\n" +
+		"declare const deep: Box<Box<Box<Box<Box<Box<Box<Box<Box<Box<string>>>>>>>>>>;\n"
+
+	handler := &Handler{}
+
+	xPos := strings.Index(code, "x:")
+	resp, err := handler.HandleGetAstInfo(api.GetAstInfoRequest{
+		FileContent: code,
+		Position:    xPos,
+	})
+	if err != nil {
+		t.Fatalf("HandleGetAstInfo(x) error = %v", err)
+	}
+	cur := resp.Type
+	for i := range 4 {
+		if cur == nil || len(cur.TypeArguments) != 1 {
+			t.Fatalf("x TypeArguments[0] missing at hop %d: %+v", i, cur)
+		}
+		cur = cur.TypeArguments[0]
+	}
+	if cur.Id == 0 || cur.TypeString != "Box<string>" {
+		t.Fatalf("4th nested TypeArgument = %+v, want full Box<string>", cur)
+	}
+	if len(cur.TypeArguments) != 1 || cur.TypeArguments[0].TypeString != "string" {
+		t.Fatalf("Box<string>.TypeArguments = %+v, want [string]", cur.TypeArguments)
+	}
+
+	// Even past the recursion depth cap, LazyTypeView must never receive a Pos
+	// pointing back to the generic declaration `interface Box<T>`.
+	deepPos := strings.Index(code, "deep:")
+	deepResp, err := handler.HandleGetAstInfo(api.GetAstInfoRequest{
+		FileContent: code,
+		Position:    deepPos,
+	})
+	if err != nil {
+		t.Fatalf("HandleGetAstInfo(deep) error = %v", err)
+	}
+	cur = deepResp.Type
+	for cur != nil && cur.Id != 0 && len(cur.TypeArguments) > 0 {
+		cur = cur.TypeArguments[0]
+	}
+	if cur == nil || cur.Id != 0 {
+		t.Fatalf("expected depth-capped shallow Box<...> in Box^10<string>, got %+v", cur)
+	}
+	if cur.Pos != 0 {
+		refetch, err := handler.HandleGetAstInfo(api.GetAstInfoRequest{
+			FileContent: code,
+			Position:    cur.Pos,
+			FileName:    cur.FileName,
+		})
+		if err != nil {
+			t.Fatalf("refetch error = %v", err)
+		}
+		t.Fatalf("truncated %q unexpectedly emitted pos=%d (resolves to %+v)", cur.TypeString, cur.Pos, refetch.Type)
 	}
 }

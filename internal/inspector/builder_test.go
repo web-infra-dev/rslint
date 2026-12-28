@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/checker"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
@@ -13,16 +14,23 @@ func TestBuilderRecursiveTypesAndSignatures(t *testing.T) {
 	rootDir := fixtures.GetRootDir()
 	filePath := tspath.ResolvePath(rootDir.Dir, "recursive_inspector.ts")
 	code := `
+interface Box<T> { value: T }
 type Tree = { [key: string]: Tree };
 type Rec = Rec[];
 type Fn = () => Fn;
 type Grow<T> = () => Grow<T[]>;
+type GrowIdx<T> = { [key: string]: GrowIdx<Box<T>> };
+type GrowArr<T> = GrowArr<T[]>[];
+type GrowBranch<T> = [GrowBranch<[T, 0]>, GrowBranch<[T, 1]>];
 type Pair = [number, number];
 
 declare const tree: Tree;
 declare const rec: Rec;
 declare const fn: Fn;
 declare const grow: Grow<number>;
+declare const growIdx: GrowIdx<number>;
+declare const growArr: GrowArr<number>;
+declare const growBranch: GrowBranch<number>;
 declare const pair: Pair;
 `
 	fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{filePath: code})
@@ -83,6 +91,12 @@ declare const pair: Pair;
 		if backEdge.Id != 0 || len(backEdge.TypeArguments) != 0 {
 			t.Fatalf("expected recursive TypeArguments[0] to degrade to shallow TypeInfo, got %+v", backEdge)
 		}
+		if backEdge.ObjectFlags == 0 {
+			t.Fatalf("expected shallow back-edge TypeInfo to preserve ObjectFlags, got %+v", backEdge)
+		}
+		if backEdge.Pos != 0 || backEdge.FileName != "" {
+			t.Fatalf("expected instantiated recursive array back-edge to omit generic Array<T> declaration Pos/FileName, got pos=%d fileName=%q", backEdge.Pos, backEdge.FileName)
+		}
 	})
 
 	t.Run("recursive function signature type", func(t *testing.T) {
@@ -113,11 +127,13 @@ declare const pair: Pair;
 		}
 	})
 
-	t.Run("infinitely growing generic type is depth-bounded", func(t *testing.T) {
-		typ := GetTypeAtNode(typeChecker, decls["grow"])
-		info := builder.BuildTypeInfo(typ)
-		if info == nil || info.Id == 0 {
-			t.Fatalf("expected full TypeInfo for Grow<number>, got %+v", info)
+	t.Run("infinitely growing generic types are bounded", func(t *testing.T) {
+		for _, name := range []string{"grow", "growIdx", "growArr", "growBranch"} {
+			typ := GetTypeAtNode(typeChecker, decls[name])
+			info := builder.BuildTypeInfo(typ)
+			if info == nil || info.Id == 0 {
+				t.Fatalf("expected full top-level TypeInfo for %s, got %+v", name, info)
+			}
 		}
 	})
 
@@ -181,6 +197,195 @@ func TestBuilderCyclicSymbols(t *testing.T) {
 		backEdge := exportB.Exports[0]
 		if backEdge == nil || backEdge.Id != 0 || len(backEdge.Exports) != 0 || backEdge.Name != "ModA" {
 			t.Fatalf("expected cyclic export to degrade to shallow SymbolInfo, got %+v", backEdge)
+		}
+	})
+}
+
+func TestBuilderDepthBoundedTypesAndRefetchSafety(t *testing.T) {
+	rootDir := fixtures.GetRootDir()
+	filePath := tspath.ResolvePath(rootDir.Dir, "depth_bounded_inspector.ts")
+	code := `interface Box<T> { value: T }
+interface Plain { count: number }
+class Cls { value = 1 }
+const Merged = 1;
+interface Merged { tag: string }
+enum Color { Red = "red", Blue = "blue" }
+type Box5<T> = Box<Box<Box<Box<Box<T>>>>>;
+type Box8<T> = Box<Box<Box<Box<Box<Box<Box<Box<T>>>>>>>>;
+type Box10<T> = Box<Box<Box<Box<Box<Box<Box<Box<Box<Box<T>>>>>>>>>>;
+
+declare const nested5: Box5<string>;
+declare const nested10: Box10<string>;
+declare const deepStr: Box8<string>;
+declare const deepLitStr: Box8<"hello">;
+declare const deepLitNum: Box8<42>;
+declare const deepLitBool: Box8<true>;
+declare const deepUnion: Box8<"a" | "b">;
+declare const deepPlain: Box8<Plain>;
+declare const deepCls: Box8<Cls>;
+declare const deepClsCtor: Box8<typeof Cls>;
+declare const deepMerged: Box8<Merged>;
+declare const deepEnumLit: Box8<Color.Red>;
+`
+	fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{filePath: code})
+	program, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", hostfs.CreateCompilerHost(rootDir.Dir, fs))
+	if err != nil {
+		t.Fatalf("CreateProgram failed: %v", err)
+	}
+	sourceFile := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath))
+	if sourceFile == nil {
+		t.Fatal("missing source file")
+	}
+	typeChecker, done := program.GetTypeChecker(t.Context())
+	defer done()
+
+	builder := NewBuilder(typeChecker, sourceFile)
+
+	decls := map[string]*ast.Node{}
+	var walk func(node *ast.Node)
+	walk = func(node *ast.Node) {
+		if ast.IsVariableDeclaration(node) && node.Name() != nil && ast.IsIdentifier(node.Name()) {
+			decls[node.Name().Text()] = node.Name()
+		}
+		node.ForEachChild(func(child *ast.Node) bool {
+			walk(child)
+			return false
+		})
+	}
+	walk(sourceFile.AsNode())
+
+	followTypeArg0 := func(t *testing.T, info *TypeInfo, steps int) *TypeInfo {
+		t.Helper()
+		cur := info
+		for i := range steps {
+			if cur == nil || len(cur.TypeArguments) == 0 || cur.TypeArguments[0] == nil {
+				t.Fatalf("missing TypeArguments[0] at step %d: %+v", i, cur)
+			}
+			cur = cur.TypeArguments[0]
+		}
+		return cur
+	}
+
+	t.Run("Box^5<string> expands cleanly to Box<string> without reverting to Box<T>", func(t *testing.T) {
+		info := builder.BuildTypeInfo(GetTypeAtNode(typeChecker, decls["nested5"]))
+		leafBox := followTypeArg0(t, info, 4)
+		if leafBox.Id == 0 {
+			t.Fatalf("expected full TypeInfo for Box<string> at depth 4, got shallow %+v", leafBox)
+		}
+		if leafBox.TypeString != "Box<string>" {
+			t.Fatalf("TypeString = %q, want %q", leafBox.TypeString, "Box<string>")
+		}
+		if len(leafBox.TypeArguments) != 1 || leafBox.TypeArguments[0] == nil {
+			t.Fatalf("expected TypeArguments[0] = string on Box<string>, got %+v", leafBox.TypeArguments)
+		}
+		arg := leafBox.TypeArguments[0]
+		if arg.Id == 0 || arg.TypeString != "string" || arg.IntrinsicName != "string" {
+			t.Fatalf("expected full string TypeArgument, got %+v", arg)
+		}
+	})
+
+	t.Run("Box^10<string> beyond depth cap omits misleading generic declaration Pos", func(t *testing.T) {
+		info := builder.BuildTypeInfo(GetTypeAtNode(typeChecker, decls["nested10"]))
+		truncated := followTypeArg0(t, info, maxInspectDepth)
+		if truncated.Id != 0 || len(truncated.TypeArguments) != 0 {
+			t.Fatalf("expected truncated TypeInfo at maxInspectDepth=%d, got %+v", maxInspectDepth, truncated)
+		}
+		if truncated.TypeString != "Box<Box<string>>" {
+			t.Fatalf("TypeString = %q, want %q", truncated.TypeString, "Box<Box<string>>")
+		}
+		if truncated.ObjectFlags == 0 || len(truncated.ObjectFlagNames) == 0 {
+			t.Fatalf("expected truncated object type to retain ObjectFlags, got %+v", truncated)
+		}
+		if truncated.Pos != 0 || truncated.FileName != "" {
+			t.Fatalf("expected truncated instantiated Box<Box<string>> to omit declaration Pos/FileName, got pos=%d fileName=%q", truncated.Pos, truncated.FileName)
+		}
+	})
+
+	t.Run("intrinsics and literals at depth cap keep full scalar details", func(t *testing.T) {
+		strLeaf := followTypeArg0(t, builder.BuildTypeInfo(GetTypeAtNode(typeChecker, decls["deepStr"])), maxInspectDepth)
+		if strLeaf.Id == 0 || strLeaf.TypeString != "string" || strLeaf.IntrinsicName != "string" || strLeaf.Flags&uint32(checker.TypeFlagsString) == 0 {
+			t.Fatalf("expected complete string TypeInfo at depth cap, got %+v", strLeaf)
+		}
+
+		litStr := followTypeArg0(t, builder.BuildTypeInfo(GetTypeAtNode(typeChecker, decls["deepLitStr"])), maxInspectDepth)
+		if litStr.Id == 0 || litStr.TypeString != `"hello"` || litStr.Value != "hello" || litStr.FreshType == nil || litStr.RegularType == nil {
+			t.Fatalf("expected complete string literal TypeInfo at depth cap, got %+v", litStr)
+		}
+
+		litNum := followTypeArg0(t, builder.BuildTypeInfo(GetTypeAtNode(typeChecker, decls["deepLitNum"])), maxInspectDepth)
+		if litNum.Id == 0 || litNum.TypeString != "42" || litNum.Value == nil || litNum.FreshType == nil || litNum.RegularType == nil {
+			t.Fatalf("expected complete numeric literal TypeInfo at depth cap, got %+v", litNum)
+		}
+
+		litBool := followTypeArg0(t, builder.BuildTypeInfo(GetTypeAtNode(typeChecker, decls["deepLitBool"])), maxInspectDepth)
+		if litBool.Id == 0 || litBool.TypeString != "true" || litBool.Value != true {
+			t.Fatalf("expected complete boolean literal TypeInfo at depth cap, got %+v", litBool)
+		}
+	})
+
+	t.Run("union at depth cap degrades cleanly without bogus Pos", func(t *testing.T) {
+		u := followTypeArg0(t, builder.BuildTypeInfo(GetTypeAtNode(typeChecker, decls["deepUnion"])), maxInspectDepth)
+		if u.Id != 0 || u.Flags&uint32(checker.TypeFlagsUnion) == 0 || u.Pos != 0 || u.FileName != "" {
+			t.Fatalf("expected shallow union TypeInfo without Pos at depth cap, got %+v", u)
+		}
+		if u.TypeString == "" {
+			t.Fatalf("expected union TypeString at depth cap, got %+v", u)
+		}
+	})
+
+	t.Run("non-generic interface at depth cap round-trips to the same type", func(t *testing.T) {
+		shallow := followTypeArg0(t, builder.BuildTypeInfo(GetTypeAtNode(typeChecker, decls["deepPlain"])), maxInspectDepth)
+		if shallow.Id != 0 || shallow.TypeString != "Plain" || shallow.ObjectFlags == 0 || shallow.Pos == 0 {
+			t.Fatalf("expected shallow Plain TypeInfo with resolvable Pos, got %+v", shallow)
+		}
+		node := FindNodeAtPosition(sourceFile, shallow.Pos, 0, 0)
+		fetched := builder.BuildTypeInfo(GetTypeAtNode(typeChecker, node))
+		if fetched == nil || fetched.Id == 0 || fetched.TypeString != "Plain" || len(fetched.Properties) != 1 {
+			t.Fatalf("expected round-trip fetch to return full Plain TypeInfo, got %+v", fetched)
+		}
+	})
+
+	t.Run("class instance and constructor at depth cap enforce refetch identity", func(t *testing.T) {
+		clsInst := followTypeArg0(t, builder.BuildTypeInfo(GetTypeAtNode(typeChecker, decls["deepCls"])), maxInspectDepth)
+		if clsInst.Id != 0 || clsInst.TypeString != "Cls" || clsInst.ObjectFlags == 0 {
+			t.Fatalf("expected shallow Cls TypeInfo with ObjectFlags, got %+v", clsInst)
+		}
+		if clsInst.Pos != 0 {
+			node := FindNodeAtPosition(sourceFile, clsInst.Pos, 0, 0)
+			fetched := builder.BuildTypeInfo(GetTypeAtNode(typeChecker, node))
+			if fetched == nil || fetched.TypeString != "Cls" {
+				t.Fatalf("expected Cls Pos=%d to round-trip to Cls, got %+v", clsInst.Pos, fetched)
+			}
+		}
+
+		clsCtor := followTypeArg0(t, builder.BuildTypeInfo(GetTypeAtNode(typeChecker, decls["deepClsCtor"])), maxInspectDepth)
+		if clsCtor.Id != 0 || clsCtor.TypeString != "typeof Cls" || clsCtor.ObjectFlags == 0 {
+			t.Fatalf("expected shallow typeof Cls TypeInfo with ObjectFlags, got %+v", clsCtor)
+		}
+		if clsCtor.Pos != 0 {
+			t.Fatalf("expected typeof Cls to omit Pos (which resolves to instance Cls), got pos=%d", clsCtor.Pos)
+		}
+
+		merged := followTypeArg0(t, builder.BuildTypeInfo(GetTypeAtNode(typeChecker, decls["deepMerged"])), maxInspectDepth)
+		if merged.Id != 0 || merged.TypeString != "Merged" || merged.ObjectFlags == 0 {
+			t.Fatalf("expected shallow Merged TypeInfo with ObjectFlags, got %+v", merged)
+		}
+		if merged.Pos != 0 {
+			t.Fatalf("expected declaration-merged interface Merged to omit Pos (which resolves to const Merged: 1), got pos=%d", merged.Pos)
+		}
+	})
+
+	t.Run("enum literal at depth cap retains Value and safe Pos", func(t *testing.T) {
+		shallow := followTypeArg0(t, builder.BuildTypeInfo(GetTypeAtNode(typeChecker, decls["deepEnumLit"])), maxInspectDepth)
+		if shallow.Id != 0 || shallow.Value != "red" || shallow.FreshType == nil || shallow.RegularType == nil {
+			t.Fatalf("expected shallow Color.Red TypeInfo with Value and fresh/regular twins, got %+v", shallow)
+		}
+		if shallow.Pos != 0 {
+			node := FindNodeAtPosition(sourceFile, shallow.Pos, 0, 0)
+			fetched := builder.BuildTypeInfo(GetTypeAtNode(typeChecker, node))
+			if fetched == nil || fetched.Id == 0 || fetched.Value != "red" || fetched.TypeString != shallow.TypeString {
+				t.Fatalf("expected round-trip fetch to return matching Color.Red TypeInfo, got %+v", fetched)
+			}
 		}
 	})
 }

@@ -374,6 +374,7 @@ type undefinedCheckMemo struct {
 	tentative    []*checker.Type
 	activeCycles int
 	steps        int
+	resolved     int
 }
 
 // typeCanBeUndefined conservatively reports whether a runtime value of type `t`
@@ -436,13 +437,48 @@ func typeCanBeUndefinedVisit(tc *checker.Checker, t *checker.Type, memo *undefin
 	capped := false
 	switch {
 	case flags&checker.TypeFlagsUnion != 0:
+		var deferred []*checker.Type
+		retryNeeded := false
 		for _, part := range t.Types() {
+			hadDeferred := len(deferred) > 0
+			before := memo.resolved
 			partUndef, partCapped := typeCanBeUndefinedVisit(tc, part, memo, depth+1)
 			if partUndef {
-				result = true
-				capped = partCapped
-				break
+				if !partCapped {
+					result = true
+					capped = false
+					break
+				}
+				deferred = append(deferred, part)
 			}
+			if hadDeferred && memo.resolved > before {
+				retryNeeded = true
+			}
+		}
+		for !result && len(deferred) > 0 && retryNeeded && memo.steps < maxUndefinedCheckSteps {
+			retryNeeded = false
+			nextDeferred := deferred[:0]
+			for _, part := range deferred {
+				hadDeferred := len(nextDeferred) > 0
+				before := memo.resolved
+				partUndef, partCapped := typeCanBeUndefinedVisit(tc, part, memo, depth+1)
+				if partUndef {
+					if !partCapped {
+						result = true
+						capped = false
+						break
+					}
+					nextDeferred = append(nextDeferred, part)
+				}
+				if hadDeferred && memo.resolved > before {
+					retryNeeded = true
+				}
+			}
+			deferred = nextDeferred
+		}
+		if !result && len(deferred) > 0 {
+			result = true
+			capped = true
 		}
 	case flags&checker.TypeFlagsIntersection != 0:
 		parts := t.Types()
@@ -450,7 +486,11 @@ func typeCanBeUndefinedVisit(tc *checker.Checker, t *checker.Type, memo *undefin
 			result = true
 		} else {
 			result = true
+			var deferred []*checker.Type
+			retryNeeded := false
 			for _, part := range parts {
+				hadDeferred := len(deferred) > 0
+				before := memo.resolved
 				partUndef, partCapped := typeCanBeUndefinedVisit(tc, part, memo, depth+1)
 				if !partUndef {
 					result = false
@@ -458,8 +498,35 @@ func typeCanBeUndefinedVisit(tc *checker.Checker, t *checker.Type, memo *undefin
 					break
 				}
 				if partCapped {
-					capped = true
+					deferred = append(deferred, part)
 				}
+				if hadDeferred && memo.resolved > before {
+					retryNeeded = true
+				}
+			}
+			for result && len(deferred) > 0 && retryNeeded && memo.steps < maxUndefinedCheckSteps {
+				retryNeeded = false
+				nextDeferred := deferred[:0]
+				for _, part := range deferred {
+					hadDeferred := len(nextDeferred) > 0
+					before := memo.resolved
+					partUndef, partCapped := typeCanBeUndefinedVisit(tc, part, memo, depth+1)
+					if !partUndef {
+						result = false
+						capped = false
+						break
+					}
+					if partCapped {
+						nextDeferred = append(nextDeferred, part)
+					}
+					if hadDeferred && memo.resolved > before {
+						retryNeeded = true
+					}
+				}
+				deferred = nextDeferred
+			}
+			if result && len(deferred) > 0 {
+				capped = true
 			}
 		}
 	case isMappedObject:
@@ -493,6 +560,7 @@ func typeCanBeUndefinedVisit(tc *checker.Checker, t *checker.Type, memo *undefin
 	}
 	if !result {
 		memo.states[t] = undefinedCheckFalse
+		memo.resolved++
 	} else if capped {
 		delete(memo.states, t)
 		if memo.activeCycles == 0 {
@@ -504,6 +572,7 @@ func typeCanBeUndefinedVisit(tc *checker.Checker, t *checker.Type, memo *undefin
 			memo.tentative = append(memo.tentative, t)
 		} else {
 			memo.tentative = memo.tentative[:0]
+			memo.resolved++
 		}
 	}
 	return result, capped

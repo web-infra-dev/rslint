@@ -5,91 +5,36 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
 )
 
-// BuildShallowTypeInfo builds minimal TypeInfo for nested types
-// Note: ID is not included in shallow info as it changes on each request
-func (b *Builder) BuildShallowTypeInfo(t *checker.Type) *TypeInfo {
-	if t == nil {
-		return nil
+// isLeafType reports whether t is a primitive/intrinsic or non-enum literal
+// type with no recursive TypeInfo children (no symbol, alias, object members,
+// union/intersection members, type-parameter constraint, signatures, or target).
+func isLeafType(t *checker.Type) bool {
+	flags := t.Flags()
+	if flags&(checker.TypeFlagsIntrinsic|checker.TypeFlagsLiteral) == 0 {
+		return false
 	}
-	info := &TypeInfo{
-		Flags:      uint32(t.Flags()),
-		FlagNames:  GetTypeFlagNames(t.Flags()),
-		TypeString: b.checker.TypeToString(t),
+	if flags&(checker.TypeFlagsEnumLiteral|
+		checker.TypeFlagsObject|
+		checker.TypeFlagsUnion|
+		checker.TypeFlagsIntersection|
+		checker.TypeFlagsTypeParameter) != 0 {
+		return false
 	}
-	// Get position from symbol's declaration for fetching full info later
 	if symbol := t.Symbol(); symbol != nil && !IsInternalSymbol(symbol) {
-		var decl *ast.Node
-		if symbol.ValueDeclaration() != nil {
-			decl = symbol.ValueDeclaration()
-		} else if len(symbol.Declarations()) > 0 {
-			decl = symbol.Declarations()[0]
-		}
-		if decl != nil {
-			if name := decl.Name(); name != nil {
-				info.Pos = b.GetTokenPos(name.AsNode())
-			} else {
-				info.Pos = b.GetTokenPos(decl)
-			}
-			// Check if declaration is from external file
-			declFile := ast.GetSourceFileOfNode(decl)
-			if declFile != nil && declFile != b.sourceFile {
-				info.FileName = declFile.FileName().AsString()
-			}
+		return false
+	}
+	if alias := checker.Type_alias(t); alias != nil {
+		if aliasSymbol := alias.Symbol(); aliasSymbol != nil && !IsInternalSymbol(aliasSymbol) {
+			return false
 		}
 	}
-	return info
+	return true
 }
 
-// BuildTypeInfo builds TypeInfo from a Type
-func (b *Builder) BuildTypeInfo(t *checker.Type) *TypeInfo {
-	return b.buildTypeInfo(t, &inspectState{}, maxInspectDepth)
-}
-
-func (b *Builder) buildTypeInfo(t *checker.Type, state *inspectState, depth int) *TypeInfo {
-	if t == nil {
-		return nil
-	}
-	if depth <= 0 {
-		return b.BuildShallowTypeInfo(t)
-	}
-	if _, seen := state.types[t]; seen {
-		return b.BuildShallowTypeInfo(t)
-	}
-	if state.types == nil {
-		state.types = make(map[*checker.Type]struct{})
-	}
-	state.types[t] = struct{}{}
-	defer delete(state.types, t)
-
-	info := &TypeInfo{
-		Id:         uint32(t.Id()),
-		Flags:      uint32(t.Flags()),
-		FlagNames:  GetTypeFlagNames(t.Flags()),
-		TypeString: b.checker.TypeToString(t),
-	}
-
-	// Get position from symbol's declaration for fetching full info later
-	if symbol := t.Symbol(); symbol != nil {
-		var decl *ast.Node
-		if symbol.ValueDeclaration() != nil {
-			decl = symbol.ValueDeclaration()
-		} else if len(symbol.Declarations()) > 0 {
-			decl = symbol.Declarations()[0]
-		}
-		if decl != nil {
-			if name := decl.Name(); name != nil {
-				info.Pos = b.GetTokenPos(name.AsNode())
-			} else {
-				info.Pos = b.GetTokenPos(decl)
-			}
-			// Check if declaration is from external file
-			declFile := ast.GetSourceFileOfNode(decl)
-			if declFile != nil && declFile != b.sourceFile {
-				info.FileName = declFile.FileName().AsString()
-			}
-		}
-	}
-
+// populateNonRecursiveTypeInfo fills scalar TypeInfo metadata (object flags,
+// intrinsic name, literal value and shallow fresh/regular twins) that requires
+// no recursive traversal.
+func (b *Builder) populateNonRecursiveTypeInfo(info *TypeInfo, t *checker.Type) {
 	// Object flags
 	if t.Flags()&checker.TypeFlagsObject != 0 {
 		info.ObjectFlags = uint32(t.ObjectFlags())
@@ -119,6 +64,123 @@ func (b *Builder) buildTypeInfo(t *checker.Type, state *inspectState, depth int)
 			}
 		}
 	}
+}
+
+// resolveResolvableTypePos returns a declaration position (and external file
+// name, if any) only when looking up that position via HandleGetAstInfo's
+// FindNodeAtPosition + GetTypeAtNode resolves back to the exact same type t.
+// Instantiated generics (e.g. Box<string> whose symbol declares Box<T>), class
+// instance types (whose declaration identifier resolves to typeof C), and
+// declaration-merged symbols return (0, "") so LazyTypeView will not replace
+// the inspected type with a different type on expand.
+func (b *Builder) resolveResolvableTypePos(t *checker.Type) (int, string) {
+	if t == nil || b.checker == nil {
+		return 0, ""
+	}
+	symbol := t.Symbol()
+	if symbol == nil || IsInternalSymbol(symbol) {
+		return 0, ""
+	}
+	var decl *ast.Node
+	if symbol.ValueDeclaration() != nil {
+		decl = symbol.ValueDeclaration()
+	} else if len(symbol.Declarations()) > 0 {
+		decl = symbol.Declarations()[0]
+	}
+	if decl == nil {
+		return 0, ""
+	}
+	declFile := ast.GetSourceFileOfNode(decl)
+	if declFile == nil {
+		return 0, ""
+	}
+	targetNode := decl
+	if name := decl.Name(); name != nil {
+		targetNode = name.AsNode()
+	}
+	if targetNode.Flags&ast.NodeFlagsJSDoc != 0 {
+		return 0, ""
+	}
+	pos := b.GetTokenPos(targetNode)
+	if pos <= 0 {
+		return 0, ""
+	}
+	if ast.IsIdentifier(targetNode) {
+		if pos >= targetNode.End() || GetTypeAtNode(b.checker, targetNode) != t {
+			return 0, ""
+		}
+	} else {
+		resolved := FindNodeAtPosition(declFile, pos, 0, 0)
+		if resolved == nil || GetTypeAtNode(b.checker, resolved) != t {
+			return 0, ""
+		}
+	}
+	var fileName string
+	if declFile != b.sourceFile {
+		fileName = declFile.FileName().AsString()
+	}
+	return pos, fileName
+}
+
+// BuildShallowTypeInfo builds minimal TypeInfo for nested or truncated types.
+// Non-recursive metadata (object flags, intrinsic name, literal value/twins)
+// is preserved, and declaration Pos/FileName is only populated when refetching
+// that position resolves back to the exact same type.
+// Note: ID is not included in shallow info as it signals truncated data.
+func (b *Builder) BuildShallowTypeInfo(t *checker.Type) *TypeInfo {
+	if t == nil {
+		return nil
+	}
+	info := &TypeInfo{
+		Flags:      uint32(t.Flags()),
+		FlagNames:  GetTypeFlagNames(t.Flags()),
+		TypeString: b.checker.TypeToString(t),
+	}
+	b.populateNonRecursiveTypeInfo(info, t)
+	info.Pos, info.FileName = b.resolveResolvableTypePos(t)
+	return info
+}
+
+// BuildTypeInfo builds TypeInfo from a Type
+func (b *Builder) BuildTypeInfo(t *checker.Type) *TypeInfo {
+	return b.buildTypeInfo(t, &inspectState{}, maxInspectDepth)
+}
+
+func (b *Builder) buildTypeInfo(t *checker.Type, state *inspectState, depth int) *TypeInfo {
+	if t == nil {
+		return nil
+	}
+	if isLeafType(t) {
+		info := &TypeInfo{
+			Id:         uint32(t.Id()),
+			Flags:      uint32(t.Flags()),
+			FlagNames:  GetTypeFlagNames(t.Flags()),
+			TypeString: b.checker.TypeToString(t),
+		}
+		b.populateNonRecursiveTypeInfo(info, t)
+		return info
+	}
+	if depth <= 0 || state.typeVisits >= maxInspectTypes {
+		return b.BuildShallowTypeInfo(t)
+	}
+	if _, seen := state.types[t]; seen {
+		return b.BuildShallowTypeInfo(t)
+	}
+	state.typeVisits++
+	if state.types == nil {
+		state.types = make(map[*checker.Type]struct{})
+	}
+	state.types[t] = struct{}{}
+	defer delete(state.types, t)
+
+	info := &TypeInfo{
+		Id:         uint32(t.Id()),
+		Flags:      uint32(t.Flags()),
+		FlagNames:  GetTypeFlagNames(t.Flags()),
+		TypeString: b.checker.TypeToString(t),
+	}
+	info.Pos, info.FileName = b.resolveResolvableTypePos(t)
+	b.populateNonRecursiveTypeInfo(info, t)
 
 	// Symbol (full for detailed info)
 	if symbol := t.Symbol(); symbol != nil {
