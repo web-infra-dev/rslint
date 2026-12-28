@@ -2,51 +2,94 @@ package output
 
 import (
 	"bufio"
-	"fmt"
-	"strings"
+	"strconv"
 )
 
-type githubFormatter struct{}
+type githubFormatter struct {
+	numBuf [24]byte
+}
 
-func (githubFormatter) begin(_ *bufio.Writer, _ Report, _ bool) error { return nil }
+func (*githubFormatter) begin(_ *bufio.Writer, _ Report, _ bool) error { return nil }
 
-func (githubFormatter) diagnostic(w *bufio.Writer, diagnostic *Diagnostic, relativePath string) error {
-	severity := "notice"
+func (f *githubFormatter) diagnostic(w *bufio.Writer, diagnostic *Diagnostic, relativePath string) error {
+	prefix := "::notice file="
 	switch diagnostic.Severity {
 	case SeverityError:
-		severity = "error"
+		prefix = "::error file="
 	case SeverityWarning:
-		severity = "warning"
+		prefix = "::warning file="
 	}
 
-	fmt.Fprintf(w,
-		"::%s file=%s,line=%d,endLine=%d,col=%d,endColumn=%d,title=%s::%s\n",
-		severity,
-		escapeProperty(relativePath),
-		diagnostic.Start.Line+1,
-		diagnostic.End.Line+1,
-		diagnostic.Start.Column+1,
-		diagnostic.End.Column+1,
-		escapeProperty(diagnostic.RuleName),
-		escapeData(diagnostic.Message),
-	)
+	_, _ = w.WriteString(prefix)
+	writeGitHubProperty(w, relativePath)
+	_, _ = w.WriteString(",line=")
+	_, _ = w.Write(strconv.AppendInt(f.numBuf[:0], int64(diagnostic.Start.Line+1), 10))
+	_, _ = w.WriteString(",endLine=")
+	_, _ = w.Write(strconv.AppendInt(f.numBuf[:0], int64(diagnostic.End.Line+1), 10))
+	_, _ = w.WriteString(",col=")
+	_, _ = w.Write(strconv.AppendInt(f.numBuf[:0], int64(diagnostic.Start.Column+1), 10))
+	_, _ = w.WriteString(",endColumn=")
+	_, _ = w.Write(strconv.AppendInt(f.numBuf[:0], int64(diagnostic.End.Column+1), 10))
+	_, _ = w.WriteString(",title=")
+	writeGitHubProperty(w, diagnostic.RuleName)
+	_, _ = w.WriteString("::")
+	writeGitHubData(w, diagnostic.Message)
+	_ = w.WriteByte('\n')
 	return nil
 }
 
-func (githubFormatter) finish(_ *bufio.Writer, _ Report) error { return nil }
+func (*githubFormatter) finish(_ *bufio.Writer, _ Report) error { return nil }
 
-func escapeData(value string) string {
-	value = strings.ReplaceAll(value, "%", "%25")
-	value = strings.ReplaceAll(value, "\r", "%0D")
-	value = strings.ReplaceAll(value, "\n", "%0A")
-	return value
+func writeGitHubData(w *bufio.Writer, value string) {
+	start := 0
+	for i := range len(value) {
+		var esc string
+		switch value[i] {
+		case '%':
+			esc = "%25"
+		case '\r':
+			esc = "%0D"
+		case '\n':
+			esc = "%0A"
+		default:
+			continue
+		}
+		if start < i {
+			_, _ = w.WriteString(value[start:i])
+		}
+		_, _ = w.WriteString(esc)
+		start = i + 1
+	}
+	if start < len(value) {
+		_, _ = w.WriteString(value[start:])
+	}
 }
 
-func escapeProperty(value string) string {
-	value = strings.ReplaceAll(value, "%", "%25")
-	value = strings.ReplaceAll(value, "\r", "%0D")
-	value = strings.ReplaceAll(value, "\n", "%0A")
-	value = strings.ReplaceAll(value, ":", "%3A")
-	value = strings.ReplaceAll(value, ",", "%2C")
-	return value
+func writeGitHubProperty(w *bufio.Writer, value string) {
+	start := 0
+	for i := range len(value) {
+		var esc string
+		switch value[i] {
+		case '%':
+			esc = "%25"
+		case '\r':
+			esc = "%0D"
+		case '\n':
+			esc = "%0A"
+		case ':':
+			esc = "%3A"
+		case ',':
+			esc = "%2C"
+		default:
+			continue
+		}
+		if start < i {
+			_, _ = w.WriteString(value[start:i])
+		}
+		_, _ = w.WriteString(esc)
+		start = i + 1
+	}
+	if start < len(value) {
+		_, _ = w.WriteString(value[start:])
+	}
 }

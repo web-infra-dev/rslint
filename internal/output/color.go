@@ -1,47 +1,83 @@
 package output
 
-import "github.com/fatih/color"
+import (
+	"bufio"
+	"strings"
+
+	"github.com/fatih/color"
+)
+
+type colorSpan struct {
+	prefix string
+	suffix string
+}
+
+func (s colorSpan) wrap(value string) string {
+	if s.prefix == "" && s.suffix == "" {
+		return value
+	}
+	return s.prefix + value + s.suffix
+}
+
+func (s colorSpan) writeString(w *bufio.Writer, value string) {
+	if s.prefix != "" {
+		_, _ = w.WriteString(s.prefix)
+	}
+	_, _ = w.WriteString(value)
+	if s.suffix != "" {
+		_, _ = w.WriteString(s.suffix)
+	}
+}
+
+func (s colorSpan) writeBytes(w *bufio.Writer, value []byte) {
+	if s.prefix != "" {
+		_, _ = w.WriteString(s.prefix)
+	}
+	_, _ = w.Write(value)
+	if s.suffix != "" {
+		_, _ = w.WriteString(s.suffix)
+	}
+}
 
 type colorScheme struct {
-	enabled     bool
-	RuleName    func(format string, a ...interface{}) string
-	FileName    func(format string, a ...interface{}) string
-	StartText   func(format string, a ...interface{}) string
-	ErrorText   func(format string, a ...interface{}) string
-	SuccessText func(format string, a ...interface{}) string
-	DimText     func(format string, a ...interface{}) string
-	BorderText  func(format string, a ...interface{}) string
-	WarnText    func(format string, a ...interface{}) string
+	ruleName    colorSpan
+	fileName    colorSpan
+	startText   colorSpan
+	errorText   colorSpan
+	successText colorSpan
+	dimText     colorSpan
+	borderText  colorSpan
+	warnText    colorSpan
 }
 
-// With colors disabled, a single string span can go directly to the writer.
-func (c *colorScheme) textSpan(style func(string, ...interface{}) string, value string) string {
-	if c.enabled {
-		return style("%s", value)
-	}
-	return value
-}
-
-func newPinnedColor(enabled bool, attrs ...color.Attribute) *color.Color {
+func newPinnedColorSpan(attrs ...color.Attribute) colorSpan {
+	const sentinel = "\x00"
 	c := color.New(attrs...)
-	if enabled {
-		c.EnableColor()
-	} else {
-		c.DisableColor()
+	c.EnableColor()
+	prefix, suffix, ok := strings.Cut(c.Sprint(sentinel), sentinel)
+	if !ok {
+		return colorSpan{}
 	}
-	return c
+	return colorSpan{prefix: prefix, suffix: suffix}
 }
+
+var (
+	enabledColorScheme = colorScheme{
+		ruleName:    newPinnedColorSpan(color.FgHiGreen),
+		fileName:    newPinnedColorSpan(color.FgCyan, color.Italic),
+		startText:   newPinnedColorSpan(color.FgCyan, color.Bold),
+		errorText:   newPinnedColorSpan(color.FgRed, color.Bold),
+		successText: newPinnedColorSpan(color.FgGreen, color.Bold),
+		dimText:     newPinnedColorSpan(color.Faint),
+		borderText:  newPinnedColorSpan(color.Faint),
+		warnText:    newPinnedColorSpan(color.FgYellow),
+	}
+	disabledColorScheme = colorScheme{}
+)
 
 func newColorScheme(enabled bool) colorScheme {
-	return colorScheme{
-		enabled:     enabled,
-		RuleName:    newPinnedColor(enabled, color.FgHiGreen).SprintfFunc(),
-		FileName:    newPinnedColor(enabled, color.FgCyan, color.Italic).SprintfFunc(),
-		StartText:   newPinnedColor(enabled, color.FgCyan, color.Bold).SprintfFunc(),
-		ErrorText:   newPinnedColor(enabled, color.FgRed, color.Bold).SprintfFunc(),
-		SuccessText: newPinnedColor(enabled, color.FgGreen, color.Bold).SprintfFunc(),
-		DimText:     newPinnedColor(enabled, color.Faint).SprintfFunc(),
-		BorderText:  newPinnedColor(enabled, color.Faint).SprintfFunc(),
-		WarnText:    newPinnedColor(enabled, color.FgYellow).SprintfFunc(),
+	if enabled {
+		return enabledColorScheme
 	}
+	return disabledColorScheme
 }

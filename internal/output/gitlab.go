@@ -6,7 +6,6 @@ import (
 	"crypto/md5"
 	"encoding/hex"
 	"encoding/json"
-	"fmt"
 	"strconv"
 )
 
@@ -120,9 +119,12 @@ func (f *gitlabFormatter) finish(w *bufio.Writer, _ Report) error {
 	return err
 }
 
+const maxGitLabScratchCap = 4096
+
 type gitlabFingerprintState struct {
 	nextSalt map[string]int
 	emitted  map[[md5.Size]byte]struct{}
+	scratch  []byte
 }
 
 func newGitLabFingerprintState() gitlabFingerprintState {
@@ -132,16 +134,41 @@ func newGitLabFingerprintState() gitlabFingerprintState {
 }
 
 func (s *gitlabFingerprintState) fingerprint(filePath, ruleName, message string, startLine, startColumn, endLine, endColumn int) string {
-	input := fmt.Sprintf("%s:%s:%s:%d:%d:%d:%d", filePath, ruleName, message, startLine, startColumn, endLine, endColumn)
+	needed := len(filePath) + len(ruleName) + len(message) + 64
+	buf := s.scratch[:0]
+	if cap(buf) < needed {
+		buf = make([]byte, 0, needed)
+	}
+	buf = append(buf, filePath...)
+	buf = append(buf, ':')
+	buf = append(buf, ruleName...)
+	buf = append(buf, ':')
+	buf = append(buf, message...)
+	buf = append(buf, ':')
+	buf = strconv.AppendInt(buf, int64(startLine), 10)
+	buf = append(buf, ':')
+	buf = strconv.AppendInt(buf, int64(startColumn), 10)
+	buf = append(buf, ':')
+	buf = strconv.AppendInt(buf, int64(endLine), 10)
+	buf = append(buf, ':')
+	buf = strconv.AppendInt(buf, int64(endColumn), 10)
+	baseLen := len(buf)
+
 	// An ordinary first occurrence needs only its emitted digest. The first
 	// duplicate rediscovers that digest and starts at the same historical :1
 	// salt. Every candidate, including a salted one, checks all emitted IDs.
-	for salt := s.nextSalt[input]; ; salt++ {
-		value := input
+	salt := 0
+	if len(s.nextSalt) > 0 {
+		salt = s.nextSalt[string(buf)]
+	}
+	for ; ; salt++ {
+		candidate := buf
 		if salt > 0 {
-			value += ":" + strconv.Itoa(salt)
+			candidate = append(buf[:baseLen], ':')
+			candidate = strconv.AppendInt(candidate, int64(salt), 10)
+			buf = candidate
 		}
-		sum := md5.Sum([]byte(value)) //nolint:gosec // opaque identifier, not a security boundary
+		sum := md5.Sum(candidate) //nolint:gosec // opaque identifier, not a security boundary
 		if _, exists := s.emitted[sum]; exists {
 			continue
 		}
@@ -150,8 +177,15 @@ func (s *gitlabFingerprintState) fingerprint(filePath, ruleName, message string,
 			if s.nextSalt == nil {
 				s.nextSalt = make(map[string]int)
 			}
-			s.nextSalt[input] = salt + 1
+			s.nextSalt[string(buf[:baseLen])] = salt + 1
 		}
-		return hex.EncodeToString(sum[:])
+		if cap(buf) <= maxGitLabScratchCap {
+			s.scratch = buf[:0]
+		} else {
+			s.scratch = nil
+		}
+		var hexBuf [md5.Size * 2]byte
+		hex.Encode(hexBuf[:], sum[:])
+		return string(hexBuf[:])
 	}
 }

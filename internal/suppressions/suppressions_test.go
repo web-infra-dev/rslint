@@ -218,27 +218,150 @@ func TestFileKeyUsesNativeRelativePaths(t *testing.T) {
 func TestNormalizeDriveKeys(t *testing.T) {
 	owner := json.RawMessage(`"team"`)
 	ticket := json.RawMessage(`123`)
-	data := entries{
-		"D:/Other.js": {"x": {Count: 1}},
-		"D:/File.js": {
-			"x": {Count: 2, Extra: map[string]json.RawMessage{"owner": owner}},
-			"y": {Count: 1},
-		},
-		"d:/File.js": {
-			"x": {Count: 2, Extra: map[string]json.RawMessage{"ticket": ticket}},
-			"z": {Count: 1},
+	for range 50 {
+		data := entries{
+			"C:/Alpha.js": {"a": {Count: 1}},
+			"D:/Other.js": {"x": {Count: 1}},
+			"E:/Beta.js":  {"b": {Count: 3}},
+			"e:/Beta.js":  {"b": {Count: 3, Extra: map[string]json.RawMessage{"note": json.RawMessage(`"kept"`)}}},
+			"D:/File.js": {
+				"x": {Count: 2, Extra: map[string]json.RawMessage{"owner": owner}},
+				"y": {Count: 1},
+				"w": {Count: 4, Extra: map[string]json.RawMessage{"same": owner}},
+			},
+			"d:/File.js": {
+				"x": {Count: 2, Extra: map[string]json.RawMessage{"ticket": ticket}},
+				"z": {Count: 1},
+				"w": {Count: 4, Extra: map[string]json.RawMessage{"same": owner}},
+			},
+			"relative/kept.js": {"r": {Count: 1}},
+		}
+		assert.NilError(t, normalizeDriveKeys(data))
+		assert.DeepEqual(t, data, entries{
+			"c:/Alpha.js": {"a": {Count: 1}},
+			"d:/Other.js": {"x": {Count: 1}},
+			"e:/Beta.js":  {"b": {Count: 3, Extra: map[string]json.RawMessage{"note": json.RawMessage(`"kept"`)}}},
+			"d:/File.js": {
+				"x": {Count: 2, Extra: map[string]json.RawMessage{"owner": owner, "ticket": ticket}},
+				"y": {Count: 1},
+				"z": {Count: 1},
+				"w": {Count: 4, Extra: map[string]json.RawMessage{"same": owner}},
+			},
+			"relative/kept.js": {"r": {Count: 1}},
+		})
+		// Calling again on already-canonical keys is a no-op.
+		assert.NilError(t, normalizeDriveKeys(data))
+	}
+
+	// Deterministic error order across multiple files and multiple rules.
+	for range 20 {
+		conflict := entries{
+			"E:/Later.js": {"z": {Count: 1}},
+			"e:/Later.js": {"z": {Count: 2}},
+			"D:/First.js": {"b": {Count: 1}, "a": {Count: 1}},
+			"d:/First.js": {"b": {Count: 2}, "a": {Count: 2}},
+		}
+		err := normalizeDriveKeys(conflict)
+		assert.ErrorContains(t, err, `conflicting counts for rule "a" in "D:/First.js" and "d:/First.js"`)
+	}
+
+	// Conflicting extra field values are reported deterministically by field name.
+	for range 20 {
+		extraConflict := entries{
+			"D:/File.js": {"x": {Count: 2, Extra: map[string]json.RawMessage{
+				"zeta":  json.RawMessage(`"a"`),
+				"owner": json.RawMessage(`"a"`),
+				"alpha": json.RawMessage(`"a"`),
+			}}},
+			"d:/File.js": {"x": {Count: 2, Extra: map[string]json.RawMessage{
+				"zeta":  json.RawMessage(`"b"`),
+				"owner": json.RawMessage(`"b"`),
+				"alpha": json.RawMessage(`"b"`),
+			}}},
+		}
+		assert.ErrorContains(t, normalizeDriveKeys(extraConflict), `conflicting field "alpha" for rule "x" in "D:/File.js" and "d:/File.js"`)
+	}
+}
+
+func TestApplyUnusedEarlyExitAndRuleSets(t *testing.T) {
+	cwd := tempWorkingDirectory(t)
+	aPath := filepath.ToSlash(filepath.Join(cwd, "a.ts"))
+	bPath := filepath.ToSlash(filepath.Join(cwd, "b.ts"))
+	assert.NilError(t, os.WriteFile(filepath.Join(cwd, "a.ts"), nil, 0o644))
+	assert.NilError(t, os.WriteFile(filepath.Join(cwd, "b.ts"), nil, 0o644))
+
+	// Check mode: skipped rules do not count toward suppression or unused flags,
+	// while non-skipped reduced counts trigger unused=true.
+	skipped := make([]string, 64)
+	baseRules := make(map[string]entry, 66)
+	for i := range skipped {
+		id := fmt.Sprintf("plugin/skip-%02d", i)
+		skipped[i] = id
+		baseRules[id] = entry{Count: 2}
+	}
+	baseRules["kept"] = entry{Count: 1}
+	baseRules["stale"] = entry{Count: 2}
+
+	checkFile := &File{
+		cwd:     cwd,
+		options: Options{Mode: Check},
+		entries: entries{
+			"a.ts": baseRules,
+			"b.ts": {"kept": {Count: 1}},
 		},
 	}
-	assert.NilError(t, normalizeDriveKeys(data))
-	assert.DeepEqual(t, data, entries{
-		"d:/Other.js": {"x": {Count: 1}},
-		"d:/File.js": {
-			"x": {Count: 2, Extra: map[string]json.RawMessage{"owner": owner, "ticket": ticket}},
-			"y": {Count: 1}, "z": {Count: 1},
-		},
+	results := []FileResult{
+		{Path: aPath, SkippedRules: skipped},
+		{Path: bPath},
+	}
+	// Diagnostics for skipped rules remain visible; kept is suppressed; stale has 1 < 2 -> unused=true.
+	diags := []rule.RuleDiagnostic{
+		{FilePath: aPath, RuleName: skipped[63], Severity: rule.SeverityError, Origin: rule.DiagnosticOriginLint},
+		{FilePath: aPath, RuleName: "kept", Severity: rule.SeverityError, Origin: rule.DiagnosticOriginLint},
+		{FilePath: aPath, RuleName: "stale", Severity: rule.SeverityError, Origin: rule.DiagnosticOriginLint},
+		{FilePath: bPath, RuleName: "kept", Severity: rule.SeverityError, Origin: rule.DiagnosticOriginLint},
+	}
+	visible, unused, err := checkFile.Apply(t.Context(), results, append([]rule.RuleDiagnostic(nil), diags...))
+	assert.NilError(t, err)
+	assert.Assert(t, unused)
+	assert.Equal(t, len(visible), 1)
+	assert.Equal(t, visible[0].RuleName, skipped[63])
+
+	// When all non-skipped rules match recorded counts, unused must be false even if skipped rules have 0 diagnostics.
+	diags = append(diags, rule.RuleDiagnostic{
+		FilePath: aPath, RuleName: "stale", Severity: rule.SeverityError, Origin: rule.DiagnosticOriginLint,
 	})
-	data["D:/File.js"] = map[string]entry{"x": {Count: 1}}
-	assert.ErrorContains(t, normalizeDriveKeys(data), `conflicting counts for rule "x"`)
+	visible, unused, err = checkFile.Apply(t.Context(), results, append([]rule.RuleDiagnostic(nil), diags...))
+	assert.NilError(t, err)
+	assert.Assert(t, !unused)
+	assert.Equal(t, len(visible), 1)
+
+	// Record mode: empty non-nil Rules slice records nothing; non-empty Rules slice records only selected rules.
+	baselinePath := filepath.Join(cwd, DefaultFilename)
+	assert.NilError(t, os.WriteFile(baselinePath, []byte(`{"a.ts":{"existing":{"count":1}}}`), 0o644))
+
+	emptySel, err := Open(cwd, Options{Mode: Record, Rules: []string{}})
+	assert.NilError(t, err)
+	_, _, err = emptySel.Apply(t.Context(), []FileResult{{Path: aPath}}, []rule.RuleDiagnostic{
+		{FilePath: aPath, RuleName: "r1", Severity: rule.SeverityError, Origin: rule.DiagnosticOriginLint},
+	})
+	assert.NilError(t, err)
+	assert.DeepEqual(t, emptySel.entries, entries{"a.ts": {"existing": {Count: 1}}})
+
+	selectedRules := make([]string, 64)
+	for i := range selectedRules {
+		selectedRules[i] = fmt.Sprintf("sel-%02d", i)
+	}
+	subsetSel, err := Open(cwd, Options{Mode: Record, Rules: selectedRules})
+	assert.NilError(t, err)
+	_, _, err = subsetSel.Apply(t.Context(), []FileResult{{Path: aPath}}, []rule.RuleDiagnostic{
+		{FilePath: aPath, RuleName: "sel-63", Severity: rule.SeverityError, Origin: rule.DiagnosticOriginLint},
+		{FilePath: aPath, RuleName: "unselected", Severity: rule.SeverityError, Origin: rule.DiagnosticOriginLint},
+	})
+	assert.NilError(t, err)
+	assert.DeepEqual(t, subsetSel.entries, entries{
+		"a.ts": {"existing": {Count: 1}, "sel-63": {Count: 1}},
+	})
 }
 
 func makeDirectoryLink(t *testing.T, destination, link string) {
@@ -606,4 +729,145 @@ func TestUpdateDoesNotTouchCallerNamedLockFile(t *testing.T) {
 	dirEntries, err := os.ReadDir(cwd)
 	assert.NilError(t, err)
 	assert.Equal(t, len(dirEntries), 2)
+}
+
+func BenchmarkApplyCheckUnusedEarlyExit(b *testing.B) {
+	const (
+		fileCount = 1000
+		ruleCount = 20
+	)
+	ruleNames := make([]string, ruleCount)
+	for i := range ruleNames {
+		ruleNames[i] = fmt.Sprintf("rule-%02d", i)
+	}
+	baseEntries := make(entries, fileCount)
+	results := make([]FileResult, fileCount)
+	for i := range fileCount {
+		rel := fmt.Sprintf("src/file-%04d.ts", i)
+		abs := "/repo/" + rel
+		results[i] = FileResult{Path: abs}
+		rules := make(map[string]entry, ruleCount)
+		for _, ruleName := range ruleNames {
+			rules[ruleName] = entry{Count: 2}
+		}
+		baseEntries[rel] = rules
+	}
+	// Every file has 1 diagnostic per rule (< recorded 2), so every file is unused
+	// and early exit avoids scanning the remaining ~999 files × 20 rules.
+	diagnostics := make([]rule.RuleDiagnostic, 0, fileCount*ruleCount)
+	for i := range fileCount {
+		abs := results[i].Path
+		for _, ruleName := range ruleNames {
+			diagnostics = append(diagnostics, rule.RuleDiagnostic{
+				FilePath: abs,
+				RuleName: ruleName,
+				Severity: rule.SeverityError,
+				Origin:   rule.DiagnosticOriginLint,
+			})
+		}
+	}
+	f := &File{
+		cwd:     "/repo",
+		options: Options{Mode: Check},
+		entries: baseEntries,
+	}
+	scratch := make([]rule.RuleDiagnostic, len(diagnostics))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		copy(scratch, diagnostics)
+		_, unused, err := f.Apply(b.Context(), results, scratch)
+		if err != nil || !unused {
+			b.Fatalf("Apply() unused=%v err=%v", unused, err)
+		}
+	}
+}
+
+func BenchmarkApplyCheckSkippedRules(b *testing.B) {
+	const (
+		fileCount    = 200
+		skippedCount = 50
+		diagPerFile  = 25
+	)
+	skipped := make([]string, skippedCount)
+	for i := range skipped {
+		skipped[i] = fmt.Sprintf("plugin/skipped-rule-%02d", i)
+	}
+	baseEntries := make(entries, fileCount)
+	results := make([]FileResult, fileCount)
+	diagnostics := make([]rule.RuleDiagnostic, 0, fileCount*diagPerFile)
+	for i := range fileCount {
+		rel := fmt.Sprintf("src/file-%04d.ts", i)
+		abs := "/repo/" + rel
+		results[i] = FileResult{Path: abs, SkippedRules: skipped}
+		rules := make(map[string]entry, skippedCount+1)
+		for _, ruleName := range skipped {
+			rules[ruleName] = entry{Count: 1}
+		}
+		rules["active-rule"] = entry{Count: diagPerFile}
+		baseEntries[rel] = rules
+		for range diagPerFile {
+			diagnostics = append(diagnostics, rule.RuleDiagnostic{
+				FilePath: abs,
+				RuleName: "active-rule",
+				Severity: rule.SeverityError,
+				Origin:   rule.DiagnosticOriginLint,
+			})
+		}
+	}
+	f := &File{
+		cwd:     "/repo",
+		options: Options{Mode: Check},
+		entries: baseEntries,
+	}
+	scratch := make([]rule.RuleDiagnostic, len(diagnostics))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		copy(scratch, diagnostics)
+		_, unused, err := f.Apply(b.Context(), results, scratch)
+		if err != nil || unused {
+			b.Fatalf("Apply() unused=%v err=%v", unused, err)
+		}
+	}
+}
+
+func BenchmarkRecordSelectedRules(b *testing.B) {
+	const (
+		fileCount     = 200
+		ruleCount     = 50
+		selectedCount = 100
+	)
+	selected := make([]string, selectedCount)
+	for i := range selected {
+		selected[i] = fmt.Sprintf("selected-rule-%03d", i)
+	}
+	files := make(map[string]*checkedFile, fileCount)
+	for i := range fileCount {
+		rel := fmt.Sprintf("src/file-%04d.ts", i)
+		counts := make(map[string]int, ruleCount)
+		for j := range ruleCount {
+			if j%2 == 0 {
+				counts[selected[selectedCount-1-(j%selectedCount)]] = 2
+			} else {
+				counts[fmt.Sprintf("other-rule-%03d", j)] = 2
+			}
+		}
+		files["/repo/"+rel] = &checkedFile{
+			key:    rel,
+			counts: counts,
+		}
+	}
+	f := &File{
+		cwd:     "/repo",
+		options: Options{Mode: Record, Rules: selected},
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		data := make(entries, fileCount)
+		if !f.record(data, files) {
+			b.Fatal("expected record to report changes")
+		}
+	}
 }

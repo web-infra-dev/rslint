@@ -3,8 +3,11 @@ package output
 import (
 	"bufio"
 	"bytes"
+	"crypto/md5"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"go/scanner"
 	"go/token"
 	"io"
@@ -18,7 +21,9 @@ import (
 	"testing"
 	"text/template"
 	"time"
+	"unicode"
 
+	"github.com/fatih/color"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 )
 
@@ -212,7 +217,7 @@ func TestRenderDefaultCodeFrameRows(t *testing.T) {
 			name: "bare CR and LF", text: functionText,
 			lineStarts: []int{0, len(functionLine), len(functionLine + ";\n")},
 			diagnostic: Diagnostic{Range: TextRange{End: len(functionText)}, End: Position{Line: 2, Column: 1}},
-			rows:       []string{colors.ErrorText("function f(){"), colors.ErrorText(";"), colors.ErrorText("}")},
+			rows:       []string{colors.errorText.wrap("function f(){"), colors.errorText.wrap(";"), colors.errorText.wrap("}")},
 		},
 		{
 			name: "UTF-16 columns and mixed indentation", text: unicodeText,
@@ -221,22 +226,22 @@ func TestRenderDefaultCodeFrameRows(t *testing.T) {
 				Range: TextRange{Start: len(" 😀"), End: len(unicodeLine + "\u3000🍎")},
 				Start: Position{Column: 3}, End: Position{Line: 1, Column: 3},
 			},
-			rows: []string{"😀" + colors.ErrorText("x"), "\u3000" + colors.ErrorText("🍎") + "y", "z"},
+			rows: []string{"😀" + colors.errorText.wrap("x"), "\u3000" + colors.errorText.wrap("🍎") + "y", "z"},
 		},
 		{
 			name: "invalid byte after indentation", text: " \x80x",
 			lineStarts: []int{0},
 			diagnostic: Diagnostic{Range: TextRange{Start: 2, End: 3}, Start: Position{Column: 2}, End: Position{Column: 3}},
-			rows:       []string{"\x80" + colors.ErrorText("x")},
+			rows:       []string{"\x80" + colors.errorText.wrap("x")},
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			rendered := renderDefaultLineBreakFixture(t, test.text, test.lineStarts, test.diagnostic, true)
-			location := colors.FileName("test.ts:%d:%d", test.diagnostic.Start.Line+1, test.diagnostic.Start.Column+1)
+			location := colors.fileName.wrap(fmt.Sprintf("test.ts:%d:%d", test.diagnostic.Start.Line+1, test.diagnostic.Start.Column+1))
 			var frame strings.Builder
 			for i, row := range test.rows {
-				frame.WriteString("  " + colors.BorderText("│ ") + colors.DimText("%d", i+1) +
-					colors.BorderText(" │") + "  " + row + "\n")
+				frame.WriteString("  " + colors.borderText.wrap("│ ") + colors.dimText.wrap(strconv.Itoa(i+1)) +
+					colors.borderText.wrap(" │") + "  " + row + "\n")
 			}
 			if !strings.Contains(rendered, location) || !strings.Contains(rendered, frame.String()) {
 				t.Fatalf("wrong location or code frame: %q", rendered)
@@ -514,7 +519,7 @@ func TestLifecycleColors(t *testing.T) {
 	if err := RenderStart(&buf, ModeLint, options); err != nil {
 		t.Fatal(err)
 	}
-	if got, want := buf.String(), colors.StartText("%s", "start")+"   Linting...\n"; got != want {
+	if got, want := buf.String(), colors.startText.wrap("start")+"   Linting...\n"; got != want {
 		t.Fatalf("start output:\n got: %q\nwant: %q", got, want)
 	}
 	if got, want := buf.String(), "\x1b[36;1m"+"start"+"\x1b[0;22m   Linting...\n"; got != want {
@@ -528,8 +533,8 @@ func TestLifecycleColors(t *testing.T) {
 	if err := w.Flush(); err != nil {
 		t.Fatal(err)
 	}
-	want := colors.SuccessText("%s", "success") + " Lint passed in 12ms " +
-		colors.DimText("%s", "(2 files, 3 rules, 4 threads)") + "\n"
+	want := colors.successText.wrap("success") + " Lint passed in 12ms " +
+		colors.dimText.wrap("(2 files, 3 rules, 4 threads)") + "\n"
 	if got := buf.String(); got != want {
 		t.Fatalf("completed output:\n got: %q\nwant: %q", got, want)
 	}
@@ -565,11 +570,11 @@ func TestLifecycleColors(t *testing.T) {
 	if err := w.Flush(); err != nil {
 		t.Fatal(err)
 	}
-	want = colors.ErrorText("%s", "error") + "   Lint and type check failed with " +
-		colors.ErrorText("%d", 2) + " lint errors, " +
-		colors.ErrorText("%d", 1) + " TypeScript error, and " +
-		colors.WarnText("%d", 1) + " warning in 12ms " +
-		colors.DimText("%s", "(2 files, 3 rules, 4 threads)") + "\n"
+	want = colors.errorText.wrap("error") + "   Lint and type check failed with " +
+		colors.errorText.wrap("2") + " lint errors, " +
+		colors.errorText.wrap("1") + " TypeScript error, and " +
+		colors.warnText.wrap("1") + " warning in 12ms " +
+		colors.dimText.wrap("(2 files, 3 rules, 4 threads)") + "\n"
 	if got := buf.String(); got != want {
 		t.Fatalf("mixed diagnostics ANSI contract:\n got: %q\nwant: %q", got, want)
 	}
@@ -584,9 +589,9 @@ func TestLifecycleColors(t *testing.T) {
 	if err := w.Flush(); err != nil {
 		t.Fatal(err)
 	}
-	want = colors.SuccessText("%s", "success") + " Lint passed with " +
-		colors.WarnText("%d", 2) + " warnings in 12ms " +
-		colors.DimText("%s", "(2 files, 3 rules, 4 threads)") + "\n"
+	want = colors.successText.wrap("success") + " Lint passed with " +
+		colors.warnText.wrap("2") + " warnings in 12ms " +
+		colors.dimText.wrap("(2 files, 3 rules, 4 threads)") + "\n"
 	if got := buf.String(); got != want {
 		t.Fatalf("warning success ANSI contract:\n got: %q\nwant: %q", got, want)
 	}
@@ -598,9 +603,9 @@ func TestLifecycleColors(t *testing.T) {
 	if err := w.Flush(); err != nil {
 		t.Fatal(err)
 	}
-	want = colors.ErrorText("%s", "error") + "   Lint failed in 12ms: " +
-		colors.WarnText("%d", 2) + " warnings exceeded the configured limit of 0 " +
-		colors.DimText("%s", "(2 files, 3 rules, 4 threads)") + "\n"
+	want = colors.errorText.wrap("error") + "   Lint failed in 12ms: " +
+		colors.warnText.wrap("2") + " warnings exceeded the configured limit of 0 " +
+		colors.dimText.wrap("(2 files, 3 rules, 4 threads)") + "\n"
 	if got := buf.String(); got != want {
 		t.Fatalf("warning limit ANSI contract:\n got: %q\nwant: %q", got, want)
 	}
@@ -729,6 +734,444 @@ func TestGitHubEscapesEveryWorkflowCommandField(t *testing.T) {
 		"warning::message%25%0D%0A::error\n"
 	if got := buf.String(); got != want {
 		t.Fatalf("GitHub output:\n got: %q\nwant: %q", got, want)
+	}
+}
+
+func TestColorSchemeMatchesFatihColor(t *testing.T) {
+	for _, enabled := range []bool{true, false} {
+		scheme := newColorScheme(enabled)
+		check := func(name string, span colorSpan, attrs ...color.Attribute) {
+			t.Helper()
+			ref := color.New(attrs...)
+			if enabled {
+				ref.EnableColor()
+			} else {
+				ref.DisableColor()
+			}
+			for _, sample := range []string{"", "sample", " %s 123 "} {
+				want := ref.Sprintf("%s", sample)
+				if got := span.wrap(sample); got != want {
+					t.Errorf("enabled=%v %s.wrap(%q) = %q, want %q", enabled, name, sample, got, want)
+				}
+				var buf bytes.Buffer
+				w := bufio.NewWriter(&buf)
+				span.writeString(w, sample)
+				if err := w.Flush(); err != nil {
+					t.Fatal(err)
+				}
+				if got := buf.String(); got != want {
+					t.Errorf("enabled=%v %s.writeString(%q) = %q, want %q", enabled, name, sample, got, want)
+				}
+				buf.Reset()
+				span.writeBytes(w, []byte(sample))
+				if err := w.Flush(); err != nil {
+					t.Fatal(err)
+				}
+				if got := buf.String(); got != want {
+					t.Errorf("enabled=%v %s.writeBytes(%q) = %q, want %q", enabled, name, sample, got, want)
+				}
+			}
+		}
+		check("ruleName", scheme.ruleName, color.FgHiGreen)
+		check("fileName", scheme.fileName, color.FgCyan, color.Italic)
+		check("startText", scheme.startText, color.FgCyan, color.Bold)
+		check("errorText", scheme.errorText, color.FgRed, color.Bold)
+		check("successText", scheme.successText, color.FgGreen, color.Bold)
+		check("dimText", scheme.dimText, color.Faint)
+		check("borderText", scheme.borderText, color.Faint)
+		check("warnText", scheme.warnText, color.FgYellow)
+	}
+}
+
+func TestDefaultFormatterByteParityAndZeroAllocs(t *testing.T) {
+	// Build a 105-line source so we exercise 1-, 2-, and 3-digit line numbers,
+	// digit-width padding, folded spans, and indentation trimming.
+	var sb strings.Builder
+	lineStarts := []int{0}
+	for i := 1; i <= 105; i++ {
+		fmt.Fprintf(&sb, "    const line_%03d = %d;\n", i, i)
+		lineStarts = append(lineStarts, sb.Len())
+	}
+	sourceText := sb.String()
+	source, err := NewDiagnosticSource(sourceText, lineStarts)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	makeDiag := func(ruleName, message string, severity Severity, preFormatted bool, startLine, endLine int) Diagnostic {
+		start := lineStarts[startLine] + 4
+		end := lineStarts[endLine] + 18
+		return Diagnostic{
+			FilePath:     "/repo/src/nested/example.ts",
+			RuleName:     ruleName,
+			Message:      message,
+			Range:        TextRange{Start: start, End: end},
+			Start:        Position{Line: startLine, Column: 4},
+			End:          Position{Line: endLine, Column: 18},
+			Source:       source,
+			Severity:     severity,
+			PreFormatted: preFormatted,
+		}
+	}
+
+	longRule := strings.Repeat("long-rule-segment/", 5) + "end" // > 64 bytes to exercise chunked writeRepeated
+	diagnostics := []Diagnostic{
+		makeDiag("no-unused-vars", "Single line warning.", SeverityWarning, false, 8, 9),                     // crosses 9 -> 10
+		makeDiag("no-unused-vars", "Same rule back-to-back.\nSecond line.\n", SeverityError, false, 98, 99),  // crosses 99 -> 100
+		makeDiag(longRule, "Multiline with long rule.\nLine two.\nLine three.", SeverityError, false, 5, 12), // folded frame
+		makeDiag("preformatted-rule", "Header line\n  indented detail", SeverityWarning, true, 0, 0),
+		makeDiag("", "Empty rule name with SeverityOff.", SeverityOff, false, 104, 104),
+	}
+
+	// Reference renderer using fatih/color.SprintfFunc + strconv.Itoa + strings.Repeat.
+	referenceDiagnostic := func(d *Diagnostic, relativePath string, colorEnabled bool) string {
+		pin := func(attrs ...color.Attribute) func(string, ...any) string {
+			c := color.New(attrs...)
+			if colorEnabled {
+				c.EnableColor()
+			} else {
+				c.DisableColor()
+			}
+			return c.SprintfFunc()
+		}
+		ruleColor := pin(color.FgHiGreen)
+		fileColor := pin(color.FgCyan, color.Italic)
+		errColor := pin(color.FgRed, color.Bold)
+		warnColor := pin(color.FgYellow)
+		dimColor := pin(color.Faint)
+		borderColor := pin(color.Faint)
+		textSpan := func(style func(string, ...any) string, val string) string {
+			if colorEnabled {
+				return style("%s", val)
+			}
+			return val
+		}
+
+		var out strings.Builder
+		messageBar := borderColor("│")
+		frameHeading := borderColor("╭─┴──────────(")
+		frameHeadingEnd := borderColor(")─────")
+		lineLeft := borderColor("│ ")
+		lineRight := borderColor(" │")
+		frameBottom := borderColor("╰────────────────────────────────")
+
+		out.WriteByte(' ')
+		out.WriteString(ruleColor(" %s ", d.RuleName))
+		out.WriteString(" — ")
+		sevColor := warnColor
+		if d.Severity == SeverityError {
+			sevColor = errColor
+		}
+		out.WriteString(sevColor("[%s] ", d.Severity.String()))
+
+		msgStart := 0
+		for i, ch := range d.Message {
+			if ch == '\n' {
+				out.WriteString(d.Message[msgStart : i+1])
+				msgStart = i + 1
+				if d.PreFormatted {
+					out.WriteString("  ")
+				} else {
+					out.WriteString("    ")
+					out.WriteString(messageBar)
+					out.WriteString(strings.Repeat(" ", len(d.RuleName)+1))
+				}
+			}
+		}
+		if msgStart <= len(d.Message) {
+			out.WriteString(d.Message[msgStart:])
+		}
+
+		out.WriteString("\n  ")
+		out.WriteString(frameHeading)
+		out.WriteByte(' ')
+		loc := relativePath + ":" + strconv.Itoa(d.Start.Line+1) + ":" + strconv.Itoa(d.Start.Column+1)
+		out.WriteString(textSpan(fileColor, loc))
+		out.WriteByte(' ')
+		out.WriteString(frameHeadingEnd)
+		out.WriteByte('\n')
+
+		lm := d.Source.lineStarts
+		txt := d.Source.text
+		lineText := func(line int) string {
+			if line+1 < len(lm) {
+				return txt[lm[line]:lm[line+1]]
+			}
+			return txt[lm[line]:]
+		}
+		boxStart := max(d.Start.Line-1, 0)
+		boxEnd := min(d.End.Line+1, len(lm)-1)
+		indentSize := math.MaxInt
+		for line := boxStart; line <= boxEnd && indentSize != 0; line++ {
+			raw := lineText(line)
+			if content := strings.TrimLeftFunc(raw, unicode.IsSpace); content != "" {
+				indentSize = min(indentSize, len(raw)-len(content))
+			}
+		}
+		lastNum := strconv.Itoa(boxEnd + 1)
+		shouldFold := boxEnd-boxStart >= 4
+		for line := boxStart; line <= boxEnd; line++ {
+			if shouldFold && boxStart+1 < line && line < boxEnd-1 {
+				out.WriteString("  " + lineLeft + textSpan(dimColor, strings.Repeat(".", len(lastNum))) + lineRight + "\n")
+				line = boxEnd - 1
+			}
+			out.WriteString("  " + lineLeft)
+			if line == boxEnd {
+				out.WriteString(textSpan(dimColor, lastNum))
+			} else {
+				num := strconv.Itoa(line + 1)
+				if len(num) < len(lastNum) {
+					out.WriteByte(' ')
+				}
+				out.WriteString(textSpan(dimColor, num))
+			}
+			out.WriteString(lineRight + "  ")
+			if content := strings.TrimRightFunc(lineText(line), unicode.IsSpace); content != "" {
+				lineStart := int(lm[line])
+				lineTextStart := lineStart
+				for offset := range content {
+					if offset > indentSize {
+						break
+					}
+					lineTextStart = lineStart + offset
+				}
+				lineTextEnd := lineStart + len(content)
+				uStart := max(lineTextStart, d.Range.Start)
+				if d.Start.Line < line {
+					uStart = lineTextEnd - len(strings.TrimLeftFunc(content, unicode.IsSpace))
+				}
+				uEnd := min(lineTextEnd, d.Range.End)
+				if uStart < uEnd {
+					out.WriteString(txt[lineTextStart:uStart])
+					out.WriteString(textSpan(sevColor, txt[uStart:uEnd]))
+					out.WriteString(txt[uEnd:lineTextEnd])
+				} else {
+					out.WriteString(txt[lineTextStart:lineTextEnd])
+				}
+			}
+			out.WriteByte('\n')
+		}
+		out.WriteString("  " + frameBottom + "\n\n")
+		return out.String()
+	}
+
+	for _, colorEnabled := range []bool{true, false} {
+		t.Run(fmt.Sprintf("color_%v", colorEnabled), func(t *testing.T) {
+			f, err := newFormatter(Options{Format: FormatDefault, ColorEnabled: colorEnabled})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var gotBuf bytes.Buffer
+			w := bufio.NewWriter(&gotBuf)
+			if err := f.begin(w, Report{}, true); err != nil {
+				t.Fatal(err)
+			}
+			var wantBuf strings.Builder
+			wantBuf.WriteByte('\n')
+			for i := range diagnostics {
+				if err := f.diagnostic(w, &diagnostics[i], "src/nested/example.ts"); err != nil {
+					t.Fatal(err)
+				}
+				wantBuf.WriteString(referenceDiagnostic(&diagnostics[i], "src/nested/example.ts", colorEnabled))
+			}
+			if err := w.Flush(); err != nil {
+				t.Fatal(err)
+			}
+			if gotBuf.String() != wantBuf.String() {
+				t.Fatalf("default formatter parity mismatch (color=%v):\n got: %q\nwant: %q", colorEnabled, gotBuf.String(), wantBuf.String())
+			}
+
+			if !raceDetectorEnabled() {
+				discard := bufio.NewWriterSize(io.Discard, outputBufferSize)
+				if err := f.diagnostic(discard, &diagnostics[2], "src/nested/example.ts"); err != nil {
+					t.Fatal(err)
+				}
+				if allocs := testing.AllocsPerRun(100, func() {
+					for i := range diagnostics {
+						if err := f.diagnostic(discard, &diagnostics[i], "src/nested/example.ts"); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}); allocs != 0 {
+					t.Fatalf("defaultFormatter.diagnostic (color=%v) allocated %.1f objects per batch, want 0", colorEnabled, allocs)
+				}
+			}
+		})
+	}
+}
+
+func TestGitHubFormatterByteParityAndZeroAllocs(t *testing.T) {
+	refEscapeData := func(v string) string {
+		v = strings.ReplaceAll(v, "%", "%25")
+		v = strings.ReplaceAll(v, "\r", "%0D")
+		v = strings.ReplaceAll(v, "\n", "%0A")
+		return v
+	}
+	refEscapeProperty := func(v string) string {
+		v = strings.ReplaceAll(v, "%", "%25")
+		v = strings.ReplaceAll(v, "\r", "%0D")
+		v = strings.ReplaceAll(v, "\n", "%0A")
+		v = strings.ReplaceAll(v, ":", "%3A")
+		v = strings.ReplaceAll(v, ",", "%2C")
+		return v
+	}
+	refLine := func(d *Diagnostic, rel string) string {
+		sev := "notice"
+		switch d.Severity {
+		case SeverityError:
+			sev = "error"
+		case SeverityWarning:
+			sev = "warning"
+		}
+		return fmt.Sprintf("::%s file=%s,line=%d,endLine=%d,col=%d,endColumn=%d,title=%s::%s\n",
+			sev, refEscapeProperty(rel), d.Start.Line+1, d.End.Line+1, d.Start.Column+1, d.End.Column+1,
+			refEscapeProperty(d.RuleName), refEscapeData(d.Message))
+	}
+
+	cases := []struct {
+		name string
+		rel  string
+		diag Diagnostic
+	}{
+		{
+			name: "plain error",
+			rel:  "src/index.ts",
+			diag: Diagnostic{
+				RuleName: "no-unused-vars",
+				Message:  "Variable x is unused.",
+				Severity: SeverityError,
+				Start:    Position{Line: 9, Column: 4},
+				End:      Position{Line: 9, Column: 12},
+			},
+		},
+		{
+			name: "all special chars and already escaped tokens",
+			rel:  "%dir:with,comma\r\n%25/file.ts",
+			diag: Diagnostic{
+				RuleName: "%,:\r\n%25%0A:rule,",
+				Message:  "%\r\n%25%0D:still-colon,still-comma\nend%",
+				Severity: SeverityWarning,
+				Start:    Position{Line: 0, Column: 0},
+				End:      Position{Line: 123, Column: 456},
+			},
+		},
+		{
+			name: "empty fields and notice severity",
+			rel:  "",
+			diag: Diagnostic{
+				RuleName: "",
+				Message:  "",
+				Severity: SeverityOff,
+				Start:    Position{Line: 0, Column: 0},
+				End:      Position{Line: 0, Column: 0},
+			},
+		},
+		{
+			name: "unicode and consecutive escapes",
+			rel:  "src/日本語/😀:a,,b.tsx",
+			diag: Diagnostic{
+				RuleName: "plugin/规则%%::,,",
+				Message:  "line1\r\r\n\n😀%%done",
+				Severity: SeverityError,
+				Start:    Position{Line: 42, Column: 7},
+				End:      Position{Line: 44, Column: 19},
+			},
+		},
+	}
+
+	f, err := newFormatter(Options{Format: FormatGitHub})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotBuf bytes.Buffer
+			w := bufio.NewWriter(&gotBuf)
+			if err := f.diagnostic(w, &tc.diag, tc.rel); err != nil {
+				t.Fatal(err)
+			}
+			if err := w.Flush(); err != nil {
+				t.Fatal(err)
+			}
+			want := refLine(&tc.diag, tc.rel)
+			if gotBuf.String() != want {
+				t.Fatalf("GitHub parity mismatch:\n got: %q\nwant: %q", gotBuf.String(), want)
+			}
+		})
+	}
+
+	if !raceDetectorEnabled() {
+		discard := bufio.NewWriterSize(io.Discard, outputBufferSize)
+		if err := f.diagnostic(discard, &cases[1].diag, cases[1].rel); err != nil {
+			t.Fatal(err)
+		}
+		if allocs := testing.AllocsPerRun(100, func() {
+			for i := range cases {
+				if err := f.diagnostic(discard, &cases[i].diag, cases[i].rel); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}); allocs != 0 {
+			t.Fatalf("githubFormatter.diagnostic allocated %.1f objects per batch, want 0", allocs)
+		}
+	}
+}
+
+func TestGitLabFingerprintParityAndScratchReset(t *testing.T) {
+	type tuple struct {
+		file, rule, msg                    string
+		startLine, startCol, endLine, endC int
+	}
+	largeMsg := strings.Repeat("x", maxGitLabScratchCap+512)
+	inputs := []tuple{
+		{"a.ts", "rule", "msg", 1, 1, 1, 5},
+		{"a.ts", "rule", "msg", 1, 1, 1, 5},        // duplicate -> :1
+		{"a.ts", "rule", "msg", 1, 1, 1, 5},        // duplicate -> :2
+		{"a.ts", "rule", "msg:1", 1, 1, 5, 1},      // unsalted tuple matches a.ts salted :1 -> collides and salts to :1
+		{"f.ts", "rule", "msg", 1, 1, 1, 5},        // base
+		{"f.ts", "rule", "msg", 1, 1, 1, 5},        // salted :1 -> f.ts:rule:msg:1:1:1:5:1
+		{"f.ts", "rule", "msg:1", 1, 1, 5, 1},      // unsalted == f.ts:rule:msg:1:1:1:5:1 -> collides -> :1
+		{"f.ts", "rule", "msg", 1, 1, 1, 5},        // salted :2
+		{"big.ts", "rule", largeMsg, 10, 2, 10, 9}, // exceeds maxGitLabScratchCap -> drops scratch
+		{"big.ts", "rule", largeMsg, 10, 2, 10, 9}, // duplicate oversized -> salts cleanly
+		{"small.ts", "rule", "after-big", 2, 3, 2, 8},
+	}
+
+	// Reference implementation using fmt.Sprintf + md5.Sum + hex.EncodeToString.
+	refNextSalt := make(map[string]int)
+	refEmitted := make(map[[md5.Size]byte]struct{})
+	refFingerprint := func(in tuple) string {
+		base := fmt.Sprintf("%s:%s:%s:%d:%d:%d:%d", in.file, in.rule, in.msg, in.startLine, in.startCol, in.endLine, in.endC)
+		for salt := refNextSalt[base]; ; salt++ {
+			val := base
+			if salt > 0 {
+				val += ":" + strconv.Itoa(salt)
+			}
+			sum := md5.Sum([]byte(val))
+			if _, ok := refEmitted[sum]; ok {
+				continue
+			}
+			refEmitted[sum] = struct{}{}
+			if salt > 0 {
+				refNextSalt[base] = salt + 1
+			}
+			return hex.EncodeToString(sum[:])
+		}
+	}
+
+	state := newGitLabFingerprintState()
+	for i, in := range inputs {
+		got := state.fingerprint(in.file, in.rule, in.msg, in.startLine, in.startCol, in.endLine, in.endC)
+		want := refFingerprint(in)
+		if got != want {
+			t.Fatalf("case %d: fingerprint = %q, want %q", i, got, want)
+		}
+		if len(in.msg) > maxGitLabScratchCap && state.scratch != nil {
+			t.Fatalf("case %d: oversized scratch buffer was retained (cap=%d)", i, cap(state.scratch))
+		}
+	}
+	if state.scratch == nil || cap(state.scratch) > maxGitLabScratchCap {
+		t.Fatalf("small post-oversized scratch state unexpected: nil=%v cap=%d", state.scratch == nil, cap(state.scratch))
 	}
 }
 
@@ -1431,6 +1874,50 @@ func BenchmarkGitLabFormatter(b *testing.B) {
 			}
 		}
 	})
+	b.Run("render_10000", func(b *testing.B) {
+		diagnostics := make([]Diagnostic, 10000)
+		for i := range diagnostics {
+			d := diagnostic
+			d.FilePath = "/repo/" + paths[i%distinctPathCount]
+			d.Start.Line = i / distinctPathCount
+			d.End.Line = i / distinctPathCount
+			diagnostics[i] = d
+		}
+		report := NewReport(ModeLint, diagnostics, Counts{Warnings: len(diagnostics)}, nil, Outcome{Kind: OutcomePassed})
+		options := Options{
+			Format:           FormatGitLab,
+			CurrentDirectory: tspath.RootedDirectoryPathFromAbsolute("/repo"),
+			CaseSensitivity:  tspath.CaseSensitive,
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			if err := Render(io.Discard, report, options); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("render_2000_duplicates", func(b *testing.B) {
+		diagnostics := make([]Diagnostic, 2000)
+		for i := range diagnostics {
+			d := diagnostic
+			d.FilePath = "/repo/" + paths[i%100]
+			diagnostics[i] = d
+		}
+		report := NewReport(ModeLint, diagnostics, Counts{Warnings: len(diagnostics)}, nil, Outcome{Kind: OutcomePassed})
+		options := Options{
+			Format:           FormatGitLab,
+			CurrentDirectory: tspath.RootedDirectoryPathFromAbsolute("/repo"),
+			CaseSensitivity:  tspath.CaseSensitive,
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			if err := Render(io.Discard, report, options); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
 }
 
 func BenchmarkRenderPreallocatedWriter(b *testing.B) {
@@ -1443,5 +1930,178 @@ func BenchmarkRenderPreallocatedWriter(b *testing.B) {
 		if err := Render(writer, report, options); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+func makeBenchmarkDefaultDiagnostics(b *testing.B, count int) []Diagnostic {
+	b.Helper()
+	sourceText := strings.Join([]string{
+		"export function compute(input: number): number {",
+		"  const alpha = input + 1;",
+		"  const beta = alpha * 2;",
+		"  const gamma = beta + 3;",
+		"  const delta = gamma - 4;",
+		"  const epsilon = delta * 5;",
+		"  return epsilon;",
+		"}",
+		"",
+	}, "\n")
+	lineStarts := []int{0}
+	for i := range len(sourceText) {
+		if sourceText[i] == '\n' {
+			lineStarts = append(lineStarts, i+1)
+		}
+	}
+	source, err := NewDiagnosticSource(sourceText, lineStarts)
+	if err != nil {
+		b.Fatal(err)
+	}
+	rules := []string{
+		"@typescript-eslint/no-unused-vars",
+		"no-console",
+		"prefer-const",
+		"eqeqeq",
+	}
+	messages := []string{
+		"Unexpected unused variable 'alpha' in function body.",
+		"Unexpected console statement.\nConsider removing it before shipping.",
+	}
+	diagnostics := make([]Diagnostic, count)
+	for i := range diagnostics {
+		severity := SeverityWarning
+		if i%2 == 0 {
+			severity = SeverityError
+		}
+		// Alternate between single-line and multi-line (folded) spans.
+		startLine, endLine := 1, 1
+		if i%5 == 0 {
+			startLine, endLine = 1, 6
+		}
+		startOff := int(source.lineStarts[startLine]) + 2
+		endOff := int(source.lineStarts[endLine]) + 14
+		diagnostics[i] = Diagnostic{
+			RuleName: rules[i%len(rules)],
+			FilePath: "/repo/packages/app/src/components/file-" + strconv.Itoa(i%128) + ".tsx",
+			Range:    TextRange{Start: startOff, End: endOff},
+			Start:    Position{Line: startLine, Column: 2},
+			End:      Position{Line: endLine, Column: 14},
+			Source:   source,
+			Message:  messages[i%len(messages)],
+			Severity: severity,
+		}
+	}
+	return diagnostics
+}
+
+func BenchmarkDefaultFormatter(b *testing.B) {
+	for _, colorCase := range []struct {
+		name    string
+		enabled bool
+	}{
+		{name: "color", enabled: true},
+		{name: "no_color", enabled: false},
+	} {
+		b.Run(colorCase.name, func(b *testing.B) {
+			b.Run("row", func(b *testing.B) {
+				diagnostics := makeBenchmarkDefaultDiagnostics(b, 16)
+				formatter, err := newFormatter(Options{Format: FormatDefault, ColorEnabled: colorCase.enabled})
+				if err != nil {
+					b.Fatal(err)
+				}
+				writer := bufio.NewWriterSize(io.Discard, outputBufferSize)
+				if err := formatter.begin(writer, Report{}, true); err != nil {
+					b.Fatal(err)
+				}
+				index := 0
+				b.ReportAllocs()
+				b.ResetTimer()
+				for b.Loop() {
+					d := &diagnostics[index%len(diagnostics)]
+					if err := formatter.diagnostic(writer, d, "packages/app/src/components/App.tsx"); err != nil {
+						b.Fatal(err)
+					}
+					index++
+				}
+			})
+			for _, count := range []int{2000, 10000} {
+				b.Run("render_"+strconv.Itoa(count), func(b *testing.B) {
+					diagnostics := makeBenchmarkDefaultDiagnostics(b, count)
+					report := newTestReport(diagnostics, Summary{Files: 128, Rules: 4, Threads: 4})
+					options := Options{
+						Format:           FormatDefault,
+						ColorEnabled:     colorCase.enabled,
+						CurrentDirectory: tspath.RootedDirectoryPathFromAbsolute("/repo"),
+						CaseSensitivity:  tspath.CaseSensitive,
+					}
+					b.ReportAllocs()
+					b.ResetTimer()
+					for b.Loop() {
+						if err := Render(io.Discard, report, options); err != nil {
+							b.Fatal(err)
+						}
+					}
+				})
+			}
+		})
+	}
+}
+
+func BenchmarkGitHubFormatter(b *testing.B) {
+	diagnostics := make([]Diagnostic, 10000)
+	messages := []string{
+		"Unexpected unused variable 'value' in component.",
+		"Invalid syntax 100%: line 1\r\nline 2, expected ':'",
+	}
+	rules := []string{
+		"@typescript-eslint/no-unused-vars",
+		"custom:rule,name%1",
+	}
+	for i := range diagnostics {
+		severity := SeverityWarning
+		if i%2 == 0 {
+			severity = SeverityError
+		}
+		diagnostics[i] = Diagnostic{
+			RuleName: rules[i%len(rules)],
+			FilePath: "/repo/packages/app/src/components/file-" + strconv.Itoa(i%256) + ".tsx",
+			Start:    Position{Line: (i % 500) + 1, Column: 8},
+			End:      Position{Line: (i % 500) + 1, Column: 21},
+			Message:  messages[i%len(messages)],
+			Severity: severity,
+		}
+	}
+	b.Run("row", func(b *testing.B) {
+		formatter, err := newFormatter(Options{Format: FormatGitHub})
+		if err != nil {
+			b.Fatal(err)
+		}
+		writer := bufio.NewWriterSize(io.Discard, outputBufferSize)
+		index := 0
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			d := &diagnostics[index%2]
+			if err := formatter.diagnostic(writer, d, "packages/app/src/components/App.tsx"); err != nil {
+				b.Fatal(err)
+			}
+			index++
+		}
+	})
+	for _, count := range []int{2000, 10000} {
+		b.Run("render_"+strconv.Itoa(count), func(b *testing.B) {
+			report := NewReport(ModeLint, diagnostics[:count], Counts{Errors: count / 2, Warnings: count / 2}, nil, Outcome{Kind: OutcomeDiagnosticsFailed})
+			options := Options{
+				Format:           FormatGitHub,
+				CurrentDirectory: tspath.RootedDirectoryPathFromAbsolute("/repo"),
+				CaseSensitivity:  tspath.CaseSensitive,
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				if err := Render(io.Discard, report, options); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }

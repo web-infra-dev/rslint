@@ -104,7 +104,7 @@ func newFormatter(options Options) (formatter, error) {
 	case FormatJSONLine:
 		return newJSONLineFormatter(), nil
 	case FormatGitHub:
-		return githubFormatter{}, nil
+		return &githubFormatter{}, nil
 	case FormatGitLab:
 		return newGitLabFormatter(), nil
 	default:
