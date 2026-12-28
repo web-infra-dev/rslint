@@ -1370,3 +1370,208 @@ func TestCachingHost_ReadSourceTextSharesSourceSnapshot(t *testing.T) {
 		t.Fatalf("WithASTCache ReadSourceText = (%q, %v), want updated disk text", got, ok)
 	}
 }
+
+func TestWeakParseCachePinsBundledLibsUntilRetainOnly(t *testing.T) {
+	if !bundled.Embedded {
+		t.Skip("requires embedded bundled default libraries")
+	}
+	t.Setenv("RSLINT_DISABLE_PARSE_CACHE", "")
+
+	const userPath = "/virtual/ephemeral.ts"
+	const userText = "export const ephemeral = 1;\n"
+	libPath := tspath.CombinePaths(bundled.LibPath().AsString(), "lib.es5.d.ts")
+	if !bundled.IsBundled(libPath) {
+		t.Fatalf("expected %q to be a bundled lib path", libPath)
+	}
+
+	fs := bundled.WrapFS(newMemoryReadFS(map[string]string{userPath: userText}))
+	cache := NewWeakParseCache()
+	host := WithParseCache(CreateCompilerHost("/", fs), cache)
+
+	userOpts := testParseOpts(userPath, ast.ExternalModuleIndicatorOptions{})
+	libOpts := testParseOpts(libPath, ast.ExternalModuleIndicatorOptions{})
+	userKey := project.NewParseCacheKey(userOpts, xxh3.HashString128(userText), core.EnsureScriptKindFromFileName(userOpts.FileName))
+
+	var userWeak, libWeak weak.Pointer[ast.SourceFile]
+	func() {
+		userSF := host.GetSourceFile(userOpts)
+		libSF := host.GetSourceFile(libOpts)
+		if userSF == nil || libSF == nil {
+			t.Fatal("failed to parse initial user or bundled lib file")
+		}
+		userWeak = weak.Make(userSF)
+		libWeak = weak.Make(libSF)
+	}()
+
+	// Wait for the unreferenced non-bundled AST to be reclaimed AND its dead
+	// weak entry in ParseCache.m to be evicted by runtime.AddCleanup.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		_, userMapEntryPresent := cache.m.Load(userKey)
+		if userWeak.Value() == nil && !userMapEntryPresent {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for weak user AST collection/cleanup (live=%v, mapPresent=%v)",
+				userWeak.Value() != nil, userMapEntryPresent)
+		}
+		runtime.GC()
+		runtime.Gosched()
+	}
+
+	// Bundled lib AST must remain strongly pinned across GC under weakASTs = true.
+	func() {
+		pinnedLib := libWeak.Value()
+		if pinnedLib == nil {
+			t.Fatal("bundled default-lib AST was collected under weakASTs = true before RetainOnly(nil)")
+		}
+		if reused := host.GetSourceFile(libOpts); reused != pinnedLib {
+			t.Fatal("bundled default-lib AST was re-parsed instead of reusing pinned object")
+		}
+	}()
+
+	// RetainOnly(nil) / ReleaseBuildCache must release the strongly pinned lib AST.
+	cache.RetainOnly(nil)
+	deadline = time.Now().Add(5 * time.Second)
+	for libWeak.Value() != nil {
+		if time.Now().After(deadline) {
+			t.Fatal("bundled default-lib AST remained retained after RetainOnly(nil)")
+		}
+		runtime.GC()
+		runtime.Gosched()
+	}
+}
+
+func TestWeakParseCacheCleanupEvictsDeadEntriesAndDoesNotPinCache(t *testing.T) {
+	t.Setenv("RSLINT_DISABLE_PARSE_CACHE", "")
+
+	t.Run("cleanup evicts dead entry and never deletes a newer reparsed entry", func(t *testing.T) {
+		const filePath = "/virtual/reparse.ts"
+		const text = "export const v = 42;\n"
+		fs := newMemoryReadFS(map[string]string{filePath: text})
+		cache := NewWeakParseCache()
+		host := WithParseCache(CreateCompilerHost("/", fs), cache)
+		opts := testParseOpts(filePath, ast.ExternalModuleIndicatorOptions{})
+		key := project.NewParseCacheKey(opts, xxh3.HashString128(text), core.EnsureScriptKindFromFileName(opts.FileName))
+
+		var firstWeak weak.Pointer[ast.SourceFile]
+		func() {
+			sf := host.GetSourceFile(opts)
+			if sf == nil {
+				t.Fatal("first parse returned nil")
+			}
+			firstWeak = weak.Make(sf)
+		}()
+
+		deadline := time.Now().Add(5 * time.Second)
+		for firstWeak.Value() != nil {
+			if time.Now().After(deadline) {
+				t.Fatal("first weak AST was not collected")
+			}
+			runtime.GC()
+			runtime.Gosched()
+		}
+
+		// Re-parse immediately while cleanup may still be pending or finished,
+		// verify stale cleanup never evicts the new live weak entry, then drop
+		// it and verify its own entry is eventually evicted.
+		secondWeak := func() weak.Pointer[ast.SourceFile] {
+			second := host.GetSourceFile(opts)
+			if second == nil {
+				t.Fatal("second parse returned nil")
+			}
+			for range 5 {
+				runtime.GC()
+				runtime.Gosched()
+			}
+			if got := host.GetSourceFile(opts); got != second {
+				t.Fatal("stale cleanup evicted the newly parsed live weak entry")
+			}
+			return weak.Make(second)
+		}()
+		deadline = time.Now().Add(5 * time.Second)
+		for {
+			_, present := cache.m.Load(key)
+			if secondWeak.Value() == nil && !present {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("second dead weak entry was not evicted (live=%v, present=%v)",
+					secondWeak.Value() != nil, present)
+			}
+			runtime.GC()
+			runtime.Gosched()
+		}
+	})
+
+	t.Run("cleanup arg does not keep dropped ParseCache alive", func(t *testing.T) {
+		const filePath = "/virtual/pin-check.ts"
+		const text = "export const kept = 1;\n"
+		opts := testParseOpts(filePath, ast.ExternalModuleIndicatorOptions{})
+
+		var heldAST *ast.SourceFile
+		var cacheWeak weak.Pointer[ParseCache]
+		func() {
+			fs := newMemoryReadFS(map[string]string{filePath: text})
+			cache := NewWeakParseCache()
+			host := WithParseCache(CreateCompilerHost("/", fs), cache)
+			heldAST = host.GetSourceFile(opts)
+			cacheWeak = weak.Make(cache)
+		}()
+		if heldAST == nil {
+			t.Fatal("parse returned nil")
+		}
+
+		deadline := time.Now().Add(5 * time.Second)
+		for cacheWeak.Value() != nil {
+			if time.Now().After(deadline) {
+				t.Fatal("runtime.AddCleanup kept dropped ParseCache strongly reachable")
+			}
+			runtime.GC()
+			runtime.Gosched()
+		}
+		runtime.KeepAlive(heldAST)
+	})
+
+	t.Run("concurrent weak parse, GC, and RetainOnly", func(t *testing.T) {
+		const count = 32
+		files := make(map[string]string, count)
+		optsList := make([]ast.SourceFileParseOptions, count)
+		for i := range count {
+			p := fmt.Sprintf("/virtual/conc-%02d.ts", i)
+			files[p] = fmt.Sprintf("export const x%d = %d;\n", i, i)
+			optsList[i] = testParseOpts(p, ast.ExternalModuleIndicatorOptions{})
+		}
+		fs := newMemoryReadFS(files)
+		cache := NewWeakParseCache()
+		host := WithParseCache(CreateCompilerHost("/", fs), cache)
+
+		var wg sync.WaitGroup
+		for g := range 8 {
+			wg.Add(1)
+			go func(worker int) {
+				defer wg.Done()
+				for round := range 25 {
+					idx := (worker*7 + round) % count
+					sf := host.GetSourceFile(optsList[idx])
+					if sf == nil {
+						t.Errorf("GetSourceFile(%d) returned nil", idx)
+						return
+					}
+					if round%10 == 0 {
+						runtime.GC()
+					}
+				}
+			}(g)
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 10 {
+				cache.RetainOnly(nil)
+				runtime.Gosched()
+			}
+		}()
+		wg.Wait()
+	})
+}
