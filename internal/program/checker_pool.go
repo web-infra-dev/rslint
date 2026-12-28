@@ -69,10 +69,11 @@ func NewReclaimableCheckerPoolFactory(targetCount int, targetPaths []string) fun
 
 // NewFullProgramReclaimableCheckerPoolFactory returns a CreateCheckerPool
 // callback for one-shot full-program checking (--type-check / --type-check-only).
-// Demand is floored at max(minDemand, directRoots, checkedImplementationFiles)
+// Demand is floored at max(minDemand, directRoots, checkedFirstPartyFiles)
 // so checker count scales accurately for both tiny subprojects and thin-root
-// projects with many transitive .ts/.tsx files, while leaving targetPaths empty
-// so non-declaration files partition evenly across all checker slots.
+// projects with many transitive implementation or checked declaration files,
+// while leaving targetPaths empty so all files requiring semantic checking
+// partition evenly across all checker slots.
 func NewFullProgramReclaimableCheckerPoolFactory(minDemand int) func(*compiler.Program) compiler.CheckerPool {
 	return func(raw *compiler.Program) compiler.CheckerPool {
 		demand := max(0, minDemand)
@@ -82,7 +83,7 @@ func NewFullProgramReclaimableCheckerPoolFactory(minDemand int) func(*compiler.P
 		files := raw.SourceFiles()
 		checkedFiles := 0
 		for _, sf := range files {
-			if sf != nil && !sf.IsDeclarationFile && !raw.IsSourceFileFromExternalLibrary(sf) && !raw.SkipTypeChecking(sf, false) {
+			if sf != nil && !raw.IsSourceFileDefaultLibrary(sf.PathKey()) && !raw.IsSourceFileFromExternalLibrary(sf) && !raw.SkipTypeChecking(sf, false) {
 				checkedFiles++
 			}
 		}
@@ -424,6 +425,10 @@ func (p *reclaimableCheckerPool) initOrLoadView() *checkerPoolView {
 					_, ok := targetFiles[sf]
 					return ok
 				}
+			}
+		} else if p.fullProgram {
+			isTarget = func(sf *ast.SourceFile) bool {
+				return sf != nil && !p.program.SkipTypeChecking(sf, false)
 			}
 		}
 		fileAssociations = partitionFilesBySyntaxWeight(files, checkerCount, isTarget)

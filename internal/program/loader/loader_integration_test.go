@@ -7323,7 +7323,7 @@ func TestAllDeclaredOneShotReclaimableCheckerPoolSizingAndDiagnosticParity(t *te
 	dir := tspath.NormalizePath(t.TempDir())
 	files := map[string]string{
 		// Tiny project (4 roots): should use 1 checker instead of 4.
-		"tiny/tsconfig.json": `{"compilerOptions":{"strict":true,"declaration":true,"noLib":true},"files":["t0.ts","t1.ts","t2.ts","t3.ts"]}`,
+		"tiny/tsconfig.json": `{"compilerOptions":{"strict":true,"declaration":true,"lib":["es2022"],"skipLibCheck":true},"files":["t0.ts","t1.ts","t2.ts","t3.ts"]}`,
 		"tiny/t0.ts":         "export const t0: number = 'bad';\n",
 		"tiny/t1.ts":         "import { t0 } from './t0';\nexport const t1 = t0;\n",
 		"tiny/t2.ts":         "export const leak = (() => { class Secret { private x = 1; } return new Secret(); })();\n",
@@ -7342,7 +7342,7 @@ func TestAllDeclaredOneShotReclaimableCheckerPoolSizingAndDiagnosticParity(t *te
 		}
 	}
 	files["large/tsconfig.json"] = fmt.Sprintf(
-		`{"compilerOptions":{"strict":true,"declaration":true,"noLib":true},"files":[%s]}`,
+		`{"compilerOptions":{"strict":true,"declaration":true,"lib":["es2022"],"skipLibCheck":true},"files":[%s]}`,
 		strings.Join(largeRoots, ","),
 	)
 	// Thin-root project: 1 direct root importing 64 local files.
@@ -7355,23 +7355,44 @@ func TestAllDeclaredOneShotReclaimableCheckerPoolSizingAndDiagnosticParity(t *te
 		thinPaths = append(thinPaths, tspath.ResolvePath(dir, "thin/"+rel))
 	}
 	files["thin/entry.ts"] = thinImports.String()
-	files["thin/tsconfig.json"] = `{"compilerOptions":{"strict":true,"noLib":true},"files":["entry.ts"]}`
+	files["thin/tsconfig.json"] = `{"compilerOptions":{"strict":true,"lib":["es2022"],"skipLibCheck":true},"files":["entry.ts"]}`
+	// Project-reference fixture: 1-file app referencing a 64-root composite
+	// library without importing from it. Scheduling estimates the reference's
+	// roots, but the app's checker pool must still right-size to 1 checker.
+	refLibRoots := make([]string, 0, 64)
+	for i := range 64 {
+		rel := fmt.Sprintf("lib_%02d.ts", i)
+		refLibRoots = append(refLibRoots, fmt.Sprintf("%q", rel))
+		files["ref-lib/"+rel] = fmt.Sprintf("export const libVal%d: number = %d;\n", i, i)
+	}
+	files["ref-lib/tsconfig.json"] = fmt.Sprintf(
+		`{"compilerOptions":{"composite":true,"strict":true,"lib":["es2022"],"skipLibCheck":true},"files":[%s]}`,
+		strings.Join(refLibRoots, ","),
+	)
+	files["ref-app/tsconfig.json"] = `{"compilerOptions":{"strict":true,"lib":["es2022"],"skipLibCheck":true},"files":["index.ts"],"references":[{"path":"../ref-lib"}]}`
+	files["ref-app/index.ts"] = "export const appVal: number = 1;\n"
 	writeProgramTestFiles(t, dir, files)
 
 	fsys := bundled.WrapFS(osvfs.FS())
 
-	diagSigs := func(progs []*lintprogram.Program) []string {
-		var sigs []string
+	type diagSummary struct {
+		prog int
+		file string
+		code int32
+		pos  int
+	}
+	collectDiagSummaries := func(progs []*lintprogram.Program) []diagSummary {
+		var out []diagSummary
 		for idx, prog := range progs {
 			for _, d := range prog.NoEmitDiagnostics(t.Context()) {
 				file := ""
 				if d.File() != nil {
 					file = d.File().FileName().AsString()
 				}
-				sigs = append(sigs, fmt.Sprintf("%d:%s:%d:%d", idx, file, d.Code(), d.Pos()))
+				out = append(out, diagSummary{prog: idx, file: file, code: d.Code(), pos: d.Pos()})
 			}
 		}
-		return sigs
+		return out
 	}
 
 	t.Run("PlanLoads multi-project AllDeclared OneShot sizes by max(targets, roots) and matches diagnostics", func(t *testing.T) {
@@ -7418,10 +7439,22 @@ func TestAllDeclaredOneShotReclaimableCheckerPoolSizingAndDiagnosticParity(t *te
 				t.Fatalf("baseline prog[%d] unexpectedly has reclaimable pool when OneShot=false", i)
 			}
 		}
-		wantDiags := diagSigs(baseSet.Programs())
-		if len(wantDiags) == 0 {
-			t.Fatal("fixture expected at least one type-check diagnostic")
+		wantDiags := collectDiagSummaries(baseSet.Programs())
+		tinyErrPath := tspath.ResolvePath(dir, "tiny/t0.ts")
+		largeErrPath := largePaths[63]
+		assertExpectedTypeErrors := func(label string, diags []diagSummary) {
+			t.Helper()
+			if len(diags) != 2 {
+				t.Fatalf("%s: got %d diagnostics (%+v), want exactly 2 TS2322 diagnostics", label, len(diags), diags)
+			}
+			if diags[0].prog != 0 || diags[0].file != tinyErrPath || diags[0].code != 2322 {
+				t.Fatalf("%s: diags[0] = %+v, want prog=0 file=%q code=2322", label, diags[0], tinyErrPath)
+			}
+			if diags[1].prog != 1 || diags[1].file != largeErrPath || diags[1].code != 2322 {
+				t.Fatalf("%s: diags[1] = %+v, want prog=1 file=%q code=2322", label, diags[1], largeErrPath)
+			}
 		}
+		assertExpectedTypeErrors("baseline", wantDiags)
 
 		// Streamed PlanLoads with OneShot=true (both --type-check and --type-check-only).
 		for _, skipLint := range []bool{false, true} {
@@ -7459,14 +7492,80 @@ func TestAllDeclaredOneShotReclaimableCheckerPoolSizingAndDiagnosticParity(t *te
 				}
 				loadedProgs = append(loadedProgs, prog)
 			}
-			gotDiags := diagSigs(loadedProgs)
+			gotDiags := collectDiagSummaries(loadedProgs)
+			assertExpectedTypeErrors(fmt.Sprintf("skipLint=%v", skipLint), gotDiags)
 			if !slices.Equal(gotDiags, wantDiags) {
-				t.Fatalf("skipLint=%v: diagnostics mismatch:\ngot:  %v\nwant: %v", skipLint, gotDiags, wantDiags)
+				t.Fatalf("skipLint=%v: diagnostics mismatch:\ngot:  %+v\nwant: %+v", skipLint, gotDiags, wantDiags)
 			}
 			// Verify ShrinkCheckersAfterNative works on the 4-checker large project.
 			loadedProgs[1].ShrinkCheckersAfterNative(loadedProgs[1].GetSourceFile(largePaths[0]))
 			if got := loadedProgs[1].ConfiguredCheckerCount(); got != 1 {
 				t.Fatalf("skipLint=%v: post-shrink ConfiguredCheckerCount = %d, want 1", skipLint, got)
+			}
+		}
+	})
+
+	t.Run("referenced composite library does not inflate 1-file app checker count in BuildProjects or PlanLoads", func(t *testing.T) {
+		refCfg := rslintconfig.RslintConfig{{LanguageOptions: &rslintconfig.LanguageOptions{
+			ParserOptions: &rslintconfig.ParserOptions{Project: rslintconfig.ProjectPaths{
+				"ref-app/tsconfig.json",
+				"ref-lib/tsconfig.json",
+			}},
+		}}}
+		req := ProjectBuildRequest{
+			Configs:         map[string]rslintconfig.RslintConfig{dir: refCfg},
+			Scope:           AllDeclared,
+			SkipLintBinding: true,
+			OneShot:         true,
+		}
+
+		// BuildProjects: 1 checker for app, 4 checkers for 64-root composite library.
+		buildSession := NewSession(fsys)
+		buildSet, err := buildSession.BuildProjects(req)
+		if err != nil || buildSet.Len() != 2 {
+			t.Fatalf("BuildProjects: len=%d err=%v", buildSet.Len(), err)
+		}
+		if diags := buildSet.Programs()[0].NoEmitDiagnostics(t.Context()); len(diags) != 0 {
+			t.Fatalf("BuildProjects app unexpected diagnostics: %v", diags)
+		}
+		if diags := buildSet.Programs()[1].NoEmitDiagnostics(t.Context()); len(diags) != 0 {
+			t.Fatalf("BuildProjects lib unexpected diagnostics: %v", diags)
+		}
+		if got := buildSet.Programs()[0].ConfiguredCheckerCount(); got != 1 {
+			t.Fatalf("BuildProjects app ConfiguredCheckerCount = %d, want 1", got)
+		}
+		if got := buildSet.Programs()[1].ConfiguredCheckerCount(); got != 4 {
+			t.Fatalf("BuildProjects lib ConfiguredCheckerCount = %d, want 4", got)
+		}
+
+		// PlanLoads: RootFileCount keeps the 65-file scheduling estimate, while
+		// CheckerCount and the actual pool stay at 1 checker for app and 4 for lib.
+		planSession := NewSession(fsys)
+		loads, err := planSession.PlanLoads(req, dir, false)
+		if err != nil || len(loads) != 2 {
+			t.Fatalf("PlanLoads: len=%d err=%v", len(loads), err)
+		}
+		if loads[0].RootFileCount != 65 {
+			t.Fatalf("PlanLoads app RootFileCount = %d, want 65 (scheduling estimate)", loads[0].RootFileCount)
+		}
+		if loads[0].CheckerCount != 1 {
+			t.Fatalf("PlanLoads app PlannedCheckerCount = %d, want 1", loads[0].CheckerCount)
+		}
+		if loads[1].CheckerCount != 4 {
+			t.Fatalf("PlanLoads lib PlannedCheckerCount = %d, want 4", loads[1].CheckerCount)
+		}
+		wantCheckers := []int{1, 4}
+		for i, load := range loads {
+			res, loadErr := load.Load()
+			if loadErr != nil || len(res.Programs) != 1 {
+				t.Fatalf("PlanLoads load[%d]: len=%d err=%v", i, len(res.Programs), loadErr)
+			}
+			prog := res.Programs[0]
+			if diags := prog.NoEmitDiagnostics(t.Context()); len(diags) != 0 {
+				t.Fatalf("PlanLoads load[%d] unexpected diagnostics: %v", i, diags)
+			}
+			if got := prog.ConfiguredCheckerCount(); got != wantCheckers[i] {
+				t.Fatalf("PlanLoads load[%d] ConfiguredCheckerCount = %d, want %d", i, got, wantCheckers[i])
 			}
 		}
 	})

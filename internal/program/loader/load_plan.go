@@ -357,8 +357,11 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 			demand := len(files)
 			if request.Scope == AllDeclared {
 				// Full-program --type-check / --type-check-only checks the whole
-				// project graph, not only the selected lint targets.
-				demand = max(demand, rootFileCount)
+				// project graph, not only the selected lint targets. Keep
+				// rootFileCount strictly for pre-load scheduling so referenced
+				// project roots do not inflate the pool's minimum demand; the
+				// factory counts actual checked files in raw.SourceFiles().
+				demand = max(demand, directRoots)
 				poolFactory = lintprogram.NewFullProgramReclaimableCheckerPoolFactory(demand)
 			} else {
 				poolFactory = lintprogram.NewReclaimableCheckerPoolFactory(demand, reclaimableTargetPaths(files))

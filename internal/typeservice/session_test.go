@@ -3509,6 +3509,9 @@ func TestNewSyntaxOnlyWeakASTReuseAndGCReclamation(t *testing.T) {
 		if hits := parseHits.Load(); hits != 0 {
 			t.Fatalf("onParse fired %d times while original AST was alive, want 0", hits)
 		}
+		// Force GC while prog is still held via runtime.KeepAlive(prog) below so
+		// the weak AST reference must survive normal collection during queries.
+		runtime.GC()
 		if _, err := session.Query(t.Context(), Query{
 			Scope:   Scope{Generation: desc.Generation},
 			Request: &NodeRequest{Op: "nodeRecord", Node: NodeRef{File: entry, Index: 1}},
@@ -3518,6 +3521,7 @@ func TestNewSyntaxOnlyWeakASTReuseAndGCReclamation(t *testing.T) {
 		if hits := parseHits.Load(); hits != 0 {
 			t.Fatalf("onParse fired %d times after nodeRecord while original AST was alive, want 0", hits)
 		}
+		runtime.KeepAlive(prog)
 	}()
 	defer session.Close()
 
@@ -3632,6 +3636,9 @@ export declare const token: string;
 			t.Fatalf("Descriptor: %v", err)
 		}
 
+		// Force GC before pre-GC queries while prog is kept live below to verify
+		// weak AST references stay alive as long as prog is reachable.
+		runtime.GC()
 		beforeTrees = make(map[string][]byte, 2)
 		beforeRecords = make(map[string][][]byte, 2)
 		nodeIndices = make(map[string][]uint32, 2)
@@ -3666,6 +3673,7 @@ export declare const token: string;
 		if hits := parseHits.Load(); hits != 0 {
 			t.Fatalf("pre-GC onParse fired %d times, want 0", hits)
 		}
+		runtime.KeepAlive(prog)
 	}()
 	defer session.Close()
 

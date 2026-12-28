@@ -4195,6 +4195,164 @@ func TestCompilerQueriesGlobalAndDeclarationDiagnosticsReclaimableParity(t *test
 	if !foundExtra {
 		t.Fatalf("external pool GlobalDiagnostics lost collector global diagnostic: %+v", extGlobs)
 	}
+
+	t.Run("full-program pool distributes mixed declaration and implementation roots across checkers", func(t *testing.T) {
+		const mixedRoot = "/reclaimable-mixed-decl-roots"
+		mixedFiles := make(map[string]string, 65)
+		mixedNames := make([]string, 0, 65)
+		for i := range 64 {
+			name := tspath.ResolvePath(mixedRoot, fmt.Sprintf("d_%02d.d.ts", i))
+			mixedNames = append(mixedNames, name)
+			mixedFiles[name] = fmt.Sprintf("export declare const d%02d: UnknownDeclType%02d;\n", i, i)
+		}
+		indexName := tspath.ResolvePath(mixedRoot, "index.ts")
+		mixedNames = append(mixedNames, indexName)
+		mixedFiles[indexName] = "export const entry: number = 1;\n"
+
+		mixedFS := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), mixedFiles)
+		mixedHost := hostfs.CreateCompilerHost(mixedRoot, mixedFS)
+		mixedOpts := &core.CompilerOptions{
+			Module:              core.ModuleKindESNext,
+			Lib:                 []string{"lib.es2022.d.ts"},
+			SkipLibCheck:        core.TSFalse,
+			SkipDefaultLibCheck: core.TSTrue,
+		}
+		mixedCfg := testParsedCommandLine(mixedOpts, mixedNames, mixedHost)
+		mixedRaw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+			false,
+			mixedCfg,
+			mixedHost,
+			false,
+			lintprogram.NewFullProgramReclaimableCheckerPoolFactory(len(mixedNames)),
+		)
+		if err != nil {
+			t.Fatalf("mixed CreateProgram: %v", err)
+		}
+		if len(mixedRaw.SourceFiles()) <= len(mixedNames) {
+			t.Fatalf("fixture expected bundled default lib files in SourceFiles (got %d <= %d)", len(mixedRaw.SourceFiles()), len(mixedNames))
+		}
+		mixedProg := lintprogram.NewFromCompiler(mixedRaw)
+		if got := mixedProg.ConfiguredCheckerCount(); got != 4 {
+			t.Fatalf("mixed ConfiguredCheckerCount = %d, want 4", got)
+		}
+
+		countsByChecker := make(map[*checker.Checker]int, 4)
+		for _, name := range mixedNames {
+			sf := mixedProg.GetSourceFile(name)
+			if sf == nil {
+				t.Fatalf("missing source file %q", name)
+			}
+			c, done := mixedProg.TypeCheckerForFileExclusive(ctx, sf)
+			countsByChecker[c]++
+			done()
+		}
+		if len(countsByChecker) != 4 {
+			t.Fatalf("65 mixed roots used %d of 4 checkers (%v), want all 4 active", len(countsByChecker), countsByChecker)
+		}
+		for _, count := range countsByChecker {
+			if count < 14 || count > 19 {
+				t.Fatalf("mixed root checker distribution = %v, want balanced (~16-17 per checker)", countsByChecker)
+			}
+		}
+
+		gotSem := mixedProg.CompilerQueries().Diagnostics(ctx, lintprogram.SemanticDiagnostics, nil)
+		if len(gotSem) != 64 {
+			t.Fatalf("mixed SemanticDiagnostics count = %d, want 64 TS2304 diagnostics", len(gotSem))
+		}
+		seenDeclFiles := make(map[string]struct{}, 64)
+		for i, d := range gotSem {
+			if d.Code() != diagnostics.Cannot_find_name_0.Code() {
+				t.Fatalf("mixed SemanticDiagnostics[%d] code = %d, want 2304", i, d.Code())
+			}
+			if d.File() == nil {
+				t.Fatalf("mixed SemanticDiagnostics[%d] missing file", i)
+			}
+			seenDeclFiles[d.File().FileName().AsString()] = struct{}{}
+		}
+		if len(seenDeclFiles) != 64 {
+			t.Fatalf("mixed SemanticDiagnostics covered %d distinct .d.ts files, want 64", len(seenDeclFiles))
+		}
+
+		// Thin-root variant: 1 implementation root referencing 64 local .d.ts files
+		// with skipLibCheck: false and skipDefaultLibCheck: true must also scale to
+		// 4 checkers via checkedFirstPartyFiles and balance all 65 files across slots.
+		const thinDeclRoot = "/reclaimable-thin-decl-roots"
+		thinDeclFiles := make(map[string]string, 65)
+		var refs strings.Builder
+		thinDeclChecked := make([]string, 0, 65)
+		for i := range 64 {
+			rel := fmt.Sprintf("t_%02d.d.ts", i)
+			full := tspath.ResolvePath(thinDeclRoot, rel)
+			thinDeclFiles[full] = fmt.Sprintf("declare const t%02d: MissingThinType%02d;\n", i, i)
+			thinDeclChecked = append(thinDeclChecked, full)
+			fmt.Fprintf(&refs, "/// <reference path=%q />\n", "./"+rel)
+		}
+		thinEntry := tspath.ResolvePath(thinDeclRoot, "index.ts")
+		thinDeclFiles[thinEntry] = refs.String() + "export const ok: number = 1;\n"
+		thinDeclChecked = append(thinDeclChecked, thinEntry)
+
+		thinDeclFS := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), thinDeclFiles)
+		thinDeclHost := hostfs.CreateCompilerHost(thinDeclRoot, thinDeclFS)
+		thinDeclCfg := testParsedCommandLine(mixedOpts, []string{thinEntry}, thinDeclHost)
+		thinDeclRaw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+			false,
+			thinDeclCfg,
+			thinDeclHost,
+			false,
+			lintprogram.NewFullProgramReclaimableCheckerPoolFactory(1),
+		)
+		if err != nil {
+			t.Fatalf("thin-decl CreateProgram: %v", err)
+		}
+		thinDeclProg := lintprogram.NewFromCompiler(thinDeclRaw)
+		if got := thinDeclProg.ConfiguredCheckerCount(); got != 4 {
+			t.Fatalf("thin-decl ConfiguredCheckerCount = %d, want 4", got)
+		}
+		thinCounts := make(map[*checker.Checker]int, 4)
+		for _, name := range thinDeclChecked {
+			sf := thinDeclProg.GetSourceFile(name)
+			if sf == nil {
+				t.Fatalf("missing thin-decl source file %q", name)
+			}
+			c, done := thinDeclProg.TypeCheckerForFileExclusive(ctx, sf)
+			thinCounts[c]++
+			done()
+		}
+		if len(thinCounts) != 4 {
+			t.Fatalf("thin-decl 65 checked files used %d of 4 checkers (%v), want all 4 active", len(thinCounts), thinCounts)
+		}
+		if thinSem := thinDeclProg.CompilerQueries().Diagnostics(ctx, lintprogram.SemanticDiagnostics, nil); len(thinSem) != 64 {
+			t.Fatalf("thin-decl SemanticDiagnostics count = %d, want 64", len(thinSem))
+		}
+
+		// Tiny 1-file project with default lib checks enabled (skipLibCheck=false,
+		// skipDefaultLibCheck=false) must NOT count bundled default lib files as
+		// first-party demand and inflate to 4 checkers.
+		const tinyDefaultLibRoot = "/reclaimable-tiny-default-lib"
+		tinyEntry := tspath.ResolvePath(tinyDefaultLibRoot, "index.ts")
+		tinyFS := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
+			tinyEntry: "export const n: number = 1;\n",
+		})
+		tinyHost := hostfs.CreateCompilerHost(tinyDefaultLibRoot, tinyFS)
+		tinyCfg := testParsedCommandLine(&core.CompilerOptions{
+			Module: core.ModuleKindESNext,
+			Lib:    []string{"lib.es2022.d.ts"},
+		}, []string{tinyEntry}, tinyHost)
+		tinyRaw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+			false,
+			tinyCfg,
+			tinyHost,
+			false,
+			lintprogram.NewFullProgramReclaimableCheckerPoolFactory(1),
+		)
+		if err != nil {
+			t.Fatalf("tiny default-lib CreateProgram: %v", err)
+		}
+		tinyProg := lintprogram.NewFromCompiler(tinyRaw)
+		if got := tinyProg.ConfiguredCheckerCount(); got != 1 {
+			t.Fatalf("tiny default-lib ConfiguredCheckerCount = %d, want 1", got)
+		}
+	})
 }
 
 type countingExternalGlobalPool struct {
