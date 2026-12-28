@@ -1,6 +1,9 @@
 package loader
 
 import (
+	"runtime"
+	"sync"
+
 	"github.com/microsoft/TypeScript/tsc/shim/tsoptions"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
@@ -8,6 +11,35 @@ import (
 	"github.com/web-infra-dev/rslint/internal/config/target"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
+
+type parsedServiceConfig struct {
+	parsed      *tsoptions.ParsedCommandLine
+	err         error
+	speculative *speculativeParseRecord
+}
+
+type serviceParseTask struct {
+	path        string
+	speculative bool
+}
+
+type serviceTargetEntry struct {
+	file     target.File
+	root     string
+	normPath string
+	fileKey  tspath.PathKey
+}
+
+type serviceDirProbeKey struct {
+	dir  string
+	root string
+}
+
+type serviceDirProbe struct {
+	cursor  hostfs.ConfigProbeCursor
+	cfgPath string
+	targets []int
+}
 
 // discoverServiceProjects adds only directly selected configs to the existing
 // construction plan. Unmatched targets get an empty candidate list and remain
@@ -17,31 +49,63 @@ func (s *Session) discoverServiceProjects(
 	fsys vfs.FS,
 	targets target.Plan,
 	policies map[target.File]rslintconfig.ProjectPolicy,
+	singleThreaded bool,
 ) error {
 	if len(policies) == 0 {
 		return nil
 	}
-	var discovery *hostfs.TypeScriptProjectDiscovery
-	var projects map[string][]int
+	var serviceTargets []serviceTargetEntry
+	cs := hostfs.VFSCaseSensitivity(fsys)
 	for _, file := range targets.Files {
 		root := policies[file].ServiceRootDirectory
 		if root == "" {
 			continue
 		}
-		if discovery == nil {
-			discovery = hostfs.NewTypeScriptProjectDiscovery(fsys, func(path string) (*tsoptions.ParsedCommandLine, error) {
-				return s.context.parsePlanConfig(tspath.GetDirectoryPath(path), path, plan.configDeps)
-			})
-			projects = make(map[string][]int)
+		if serviceTargets == nil {
+			serviceTargets = make([]serviceTargetEntry, 0, len(targets.Files))
 		}
-		parsed, err := discovery.Find(file.Path, root)
+		norm := tspath.NormalizePath(file.Path)
+		serviceTargets = append(serviceTargets, serviceTargetEntry{
+			file:     file,
+			root:     root,
+			normPath: norm,
+			fileKey:  hostfs.PathKey(norm, "", cs),
+		})
+	}
+	if len(serviceTargets) == 0 {
+		return nil
+	}
+
+	// Key pre-parsed entries by exact requested path string so case-insensitive
+	// filesystems preserve exact sequential path casing for tsconfigPath,
+	// programCwd, FileNames(), and parse error messages.
+	var preParsed map[string]parsedServiceConfig
+	discovery := hostfs.NewTypeScriptProjectDiscovery(fsys, func(path string) (*tsoptions.ParsedCommandLine, error) {
+		if preParsed != nil {
+			if res, ok := preParsed[path]; ok {
+				if res.speculative != nil {
+					s.context.commitSpeculativeParse(res.speculative, plan.configDeps)
+				}
+				return res.parsed, res.err
+			}
+		}
+		return s.context.parsePlanConfig(tspath.GetDirectoryPath(path), path, plan.configDeps)
+	})
+
+	if !singleThreaded && runtime.GOMAXPROCS(0) > 1 {
+		preParsed = s.preParseServiceConfigs(discovery, plan.configDeps, serviceTargets, cs)
+	}
+
+	projects := make(map[string][]int)
+	if plan.targetProjects == nil {
+		plan.targetProjects = make(map[target.File][]int, len(serviceTargets))
+	}
+	for _, entry := range serviceTargets {
+		parsed, err := discovery.Find(entry.file.Path, entry.root)
 		if err != nil {
 			return err
 		}
-		if plan.targetProjects == nil {
-			plan.targetProjects = make(map[target.File][]int)
-		}
-		plan.targetProjects[file] = nil
+		plan.targetProjects[entry.file] = nil
 		if parsed == nil {
 			continue
 		}
@@ -58,7 +122,351 @@ func (s *Session) discoverServiceProjects(
 				parsed: parsed, sourceReferences: true,
 			})
 		}
-		plan.targetProjects[file] = indexes
+		plan.targetProjects[entry.file] = indexes
 	}
 	return nil
+}
+
+// preParseServiceConfigs concurrently parses candidate tsconfig/jsconfig files
+// in deterministic phases before sequential Find runs:
+//   - nearest: each target's nearest existing ancestor config (never shadowed,
+//     guaranteed to be reached by sequential Find in any non-error run).
+//   - directRefs + nextAncestors: fallthrough next-ancestor configs for targets
+//     missed by a config without active reference search (respecting
+//     disableSolutionSearching), plus predicted first-level project references
+//     (respecting disableReferencedProjectLoad and
+//     disableSourceOfProjectReferenceRedirect).
+//   - nestedRefs: predicted sub-references for pure nested solution configs
+//     discovered in directRefs, filtered to targets unresolved after directRefs.
+//
+// Speculative reference probes bypass dependency/input tracking, and
+// speculative reference parses isolate configDependencies and compilerInputs
+// until sequential Find actually consumes the pre-parsed entry.
+func (s *Session) preParseServiceConfigs(
+	discovery *hostfs.TypeScriptProjectDiscovery,
+	deps *configDependencies,
+	serviceTargets []serviceTargetEntry,
+	cs tspath.CaseSensitivity,
+) map[string]parsedServiceConfig {
+	preParsed := make(map[string]parsedServiceConfig)
+	isolateSpeculative := deps != nil || s.context.hasMetadataInputs()
+	probeFS := s.context.rawLookupFS()
+
+	parseOne := func(task serviceParseTask) parsedServiceConfig {
+		dir := tspath.GetDirectoryPath(task.path)
+		if task.speculative && isolateSpeculative {
+			parsed, rec, err := s.context.parseSpeculativePlanConfig(dir, task.path)
+			return parsedServiceConfig{parsed: parsed, err: err, speculative: rec}
+		}
+		parsed, err := s.context.parsePlanConfig(dir, task.path, deps)
+		return parsedServiceConfig{parsed: parsed, err: err}
+	}
+
+	parseBatch := func(tasks []serviceParseTask) {
+		if len(tasks) == 0 {
+			return
+		}
+		if len(tasks) == 1 {
+			preParsed[tasks[0].path] = parseOne(tasks[0])
+			return
+		}
+		s.context.enableConcurrentProgramQueries()
+		results := make([]parsedServiceConfig, len(tasks))
+		workerCount := min(runtime.GOMAXPROCS(0), len(tasks))
+		jobs := make(chan int, workerCount)
+		var workers sync.WaitGroup
+		workers.Add(workerCount)
+		for range workerCount {
+			go func() {
+				defer workers.Done()
+				for i := range jobs {
+					results[i] = parseOne(tasks[i])
+				}
+			}()
+		}
+		for i := range tasks {
+			jobs <- i
+		}
+		close(jobs)
+		workers.Wait()
+		for i, task := range tasks {
+			preParsed[task.path] = results[i]
+		}
+	}
+
+	// Phase 1 (nearest): group targets by (directory, serviceRoot) and probe
+	// only the nearest existing config along each directory's ancestor walk.
+	dirIndex := make(map[serviceDirProbeKey]int)
+	var dirProbes []serviceDirProbe
+	var nearest []serviceParseTask
+	queuedNearest := make(map[string]struct{})
+	for i, entry := range serviceTargets {
+		dirKey := serviceDirProbeKey{
+			dir:  tspath.GetDirectoryPath(entry.normPath),
+			root: entry.root,
+		}
+		idx, ok := dirIndex[dirKey]
+		if !ok {
+			idx = len(dirProbes)
+			dirIndex[dirKey] = idx
+			cursor := discovery.StartConfigProbe(entry.normPath, entry.root)
+			cfgPath := discovery.NextConfigPath(&cursor)
+			if cfgPath != "" {
+				if _, seen := queuedNearest[cfgPath]; !seen {
+					queuedNearest[cfgPath] = struct{}{}
+					nearest = append(nearest, serviceParseTask{path: cfgPath})
+				}
+			}
+			dirProbes = append(dirProbes, serviceDirProbe{
+				cursor:  cursor,
+				cfgPath: cfgPath,
+			})
+		}
+		dirProbes[idx].targets = append(dirProbes[idx].targets, i)
+	}
+	if len(nearest) == 0 {
+		return nil
+	}
+	parseBatch(nearest)
+
+	// Every nearest config is guaranteed to be reached unless an earlier target
+	// already fails; stop pre-parsing immediately if any nearest parse failed.
+	for _, task := range nearest {
+		res := preParsed[task.path]
+		if res.err != nil || res.parsed == nil {
+			return preParsed
+		}
+	}
+
+	// Phase 2 (nextAncestors + directRefs): collect guaranteed fallthrough
+	// ancestor configs and speculative first-level project references.
+	var directBatch []serviceParseTask
+	queuedDirect := make(map[string]struct{})
+	queueDirect := func(path string, speculative bool) {
+		if _, parsed := preParsed[path]; parsed {
+			return
+		}
+		if _, seen := queuedDirect[path]; seen {
+			return
+		}
+		queuedDirect[path] = struct{}{}
+		directBatch = append(directBatch, serviceParseTask{path: path, speculative: speculative})
+	}
+
+	var refOwnersOrder []string
+	refTargetsByConfig := make(map[string][]int)
+	for i := range dirProbes {
+		dp := &dirProbes[i]
+		if dp.cfgPath == "" {
+			continue
+		}
+		parsed := preParsed[dp.cfgPath].parsed
+		opts := parsed.CompilerOptions()
+		filePaths := parsed.FilePaths()
+		hasRefs := len(parsed.ProjectReferences()) > 0
+		disableRedirect := opts != nil && opts.DisableSourceOfProjectReferenceRedirect.IsTrue()
+		disableRefLoad := opts != nil && opts.DisableReferencedProjectLoad.IsTrue()
+		disableSolution := opts != nil && opts.DisableSolutionSearching.IsTrue()
+
+		needsNextAncestor := false
+		for _, targetIdx := range dp.targets {
+			inDirect := filePaths.Has(serviceTargets[targetIdx].fileKey)
+			if hasRefs && ((!inDirect && !disableRefLoad) || (inDirect && !disableRedirect)) {
+				if _, exists := refTargetsByConfig[dp.cfgPath]; !exists {
+					refOwnersOrder = append(refOwnersOrder, dp.cfgPath)
+				}
+				refTargetsByConfig[dp.cfgPath] = append(refTargetsByConfig[dp.cfgPath], targetIdx)
+			} else if !inDirect && !disableSolution {
+				needsNextAncestor = true
+			}
+		}
+		if needsNextAncestor {
+			if nextCfg := discovery.NextConfigPath(&dp.cursor); nextCfg != "" {
+				queueDirect(nextCfg, false)
+			}
+		}
+	}
+
+	type parentDirectRefs struct {
+		targets []int
+		refs    []string
+	}
+	var parentGroups []parentDirectRefs
+	for _, cfgPath := range refOwnersOrder {
+		parsed := preParsed[cfgPath].parsed
+		rawRefs := parsed.ResolvedProjectReferencePaths()
+		if len(rawRefs) == 0 {
+			continue
+		}
+		needed := refTargetsByConfig[cfgPath]
+		maxPos := maxPredictedRefPosition(rawRefs, serviceTargets, needed, cs, true)
+		if maxPos < 0 {
+			continue
+		}
+		groupRefs := make([]string, 0, maxPos+1)
+		for j := 0; j <= maxPos; j++ {
+			refPath := rawRefs[j]
+			refStr := refPath.AsString()
+			if _, parsed := preParsed[refStr]; parsed {
+				groupRefs = append(groupRefs, refStr)
+				continue
+			}
+			if _, seen := queuedDirect[refStr]; seen {
+				groupRefs = append(groupRefs, refStr)
+				continue
+			}
+			if !probeFS.FileExists(refPath) {
+				continue
+			}
+			queueDirect(refStr, true)
+			groupRefs = append(groupRefs, refStr)
+		}
+		if len(groupRefs) > 0 {
+			parentGroups = append(parentGroups, parentDirectRefs{
+				targets: needed,
+				refs:    groupRefs,
+			})
+		}
+	}
+	parseBatch(directBatch)
+	if len(parentGroups) == 0 {
+		return preParsed
+	}
+
+	// Phase 3 (nestedRefs): expand pure nested solution configs parsed in
+	// directRefs, filtering to targets not already owned by first-level
+	// non-solution configs and matching only sub-ref directories directly.
+	var nestedBatch []serviceParseTask
+	queuedNested := make(map[string]struct{})
+	for _, group := range parentGroups {
+		var nestedSolutions []*tsoptions.ParsedCommandLine
+		var directOwners []*tsoptions.ParsedCommandLine
+		for _, refStr := range group.refs {
+			res, ok := preParsed[refStr]
+			if !ok || res.err != nil || res.parsed == nil {
+				continue
+			}
+			if len(res.parsed.FileNames()) == 0 && len(res.parsed.ProjectReferences()) > 0 {
+				if opts := res.parsed.CompilerOptions(); opts == nil || !opts.DisableReferencedProjectLoad.IsTrue() {
+					nestedSolutions = append(nestedSolutions, res.parsed)
+				}
+				continue
+			}
+			if len(res.parsed.FileNames()) > 0 {
+				opts := res.parsed.CompilerOptions()
+				if len(res.parsed.ProjectReferences()) == 0 || (opts != nil && opts.DisableSourceOfProjectReferenceRedirect.IsTrue()) {
+					directOwners = append(directOwners, res.parsed)
+				}
+			}
+		}
+		if len(nestedSolutions) == 0 {
+			continue
+		}
+		unresolved := group.targets
+		if len(directOwners) > 0 {
+			unresolved = make([]int, 0, len(group.targets))
+			for _, targetIdx := range group.targets {
+				key := serviceTargets[targetIdx].fileKey
+				owned := false
+				for _, owner := range directOwners {
+					if owner.FilePaths().Has(key) {
+						owned = true
+						break
+					}
+				}
+				if !owned {
+					unresolved = append(unresolved, targetIdx)
+				}
+			}
+		}
+		if len(unresolved) == 0 {
+			continue
+		}
+		for _, sol := range nestedSolutions {
+			rawRefs := sol.ResolvedProjectReferencePaths()
+			maxPos := maxPredictedRefPosition(rawRefs, serviceTargets, unresolved, cs, false)
+			if maxPos < 0 {
+				continue
+			}
+			for j := 0; j <= maxPos; j++ {
+				refPath := rawRefs[j]
+				refStr := refPath.AsString()
+				if _, parsed := preParsed[refStr]; parsed {
+					continue
+				}
+				if _, seen := queuedNested[refStr]; seen {
+					continue
+				}
+				if !probeFS.FileExists(refPath) {
+					continue
+				}
+				queuedNested[refStr] = struct{}{}
+				nestedBatch = append(nestedBatch, serviceParseTask{path: refStr, speculative: true})
+			}
+		}
+	}
+	parseBatch(nestedBatch)
+	return preParsed
+}
+
+// maxPredictedRefPosition estimates the furthest reference index in rawRefs
+// that any target in targetIndexes may need to scan. Building a map from each
+// reference's directory to its last index and walking each distinct target
+// directory upward runs in O(refs + distinctTargetDirs * depth) without
+// O(targets * refs) path-component splitting. When fallbackAll is true, targets
+// outside all reference directories fall back to scanning all references; when
+// false, unmatched targets are skipped (under-prediction is safe because
+// sequential Find parses any missed reference on demand).
+func maxPredictedRefPosition(
+	rawRefs []tspath.RootedFilePath,
+	serviceTargets []serviceTargetEntry,
+	targetIndexes []int,
+	cs tspath.CaseSensitivity,
+	fallbackAll bool,
+) int {
+	if len(rawRefs) == 0 || len(targetIndexes) == 0 {
+		return -1
+	}
+	lastRefIdx := len(rawRefs) - 1
+	refDirLastPos := make(map[tspath.PathKey]int, len(rawRefs))
+	for pos, ref := range rawRefs {
+		dir := tspath.GetDirectoryPath(ref.AsString())
+		refDirLastPos[hostfs.PathKey(dir, "", cs)] = pos
+	}
+
+	checkedDirs := make(map[string]struct{})
+	maxPos := -1
+	for _, targetIdx := range targetIndexes {
+		targetDir := tspath.GetDirectoryPath(serviceTargets[targetIdx].normPath)
+		if _, seen := checkedDirs[targetDir]; seen {
+			continue
+		}
+		checkedDirs[targetDir] = struct{}{}
+
+		bestPos := -1
+		for cur := targetDir; ; {
+			if pos, ok := refDirLastPos[hostfs.PathKey(cur, "", cs)]; ok {
+				bestPos = pos
+				break
+			}
+			parent := tspath.GetDirectoryPath(cur)
+			if parent == cur {
+				break
+			}
+			cur = parent
+		}
+		if bestPos < 0 {
+			if fallbackAll {
+				return lastRefIdx
+			}
+			continue
+		}
+		if bestPos > maxPos {
+			maxPos = bestPos
+			if maxPos == lastRefIdx {
+				return lastRefIdx
+			}
+		}
+	}
+	return maxPos
 }

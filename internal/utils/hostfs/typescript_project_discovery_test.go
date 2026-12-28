@@ -1617,6 +1617,574 @@ func TestTypeScriptProjectDiscoveryLazyRefsAndBoundedRedirects(t *testing.T) {
 	})
 }
 
+func TestTypeScriptProjectDiscoveryIndexedSolutionReferences(t *testing.T) {
+	t.Run("wide-solution-overlapping-and-flags", func(t *testing.T) {
+		const root = "/workspace"
+		const numRefs = 120
+		files := map[string]string{
+			root + "/shared/overlap-leaf.ts":     "export const a = 1;\n",
+			root + "/shared/overlap-redirect.ts": "export const b = 2;\n",
+			root + "/shared/no-redirect.ts":      "export const c = 3;\n",
+			root + "/shared/no-ref-load.ts":      "export const d = 4;\n",
+			root + "/shared/unowned.ts":          "export const u = 5;\n",
+		}
+		refs := make([]string, 0, numRefs)
+		targets := make([]string, 0, numRefs*2+8)
+		for i := range numRefs {
+			dir := fmt.Sprintf("pkg%03d", i)
+			cfgRel := dir + "/tsconfig.app.json"
+			refs = append(refs, fmt.Sprintf(`{"path":"./%s"}`, cfgRel))
+			f1 := dir + "/src/a.ts"
+			f2 := dir + "/src/b.ts"
+			files[root+"/"+f1] = "export const a = 1;\n"
+			files[root+"/"+f2] = "export const b = 2;\n"
+			targets = append(targets, root+"/"+f1, root+"/"+f2)
+
+			cfgFiles := []string{`"src/a.ts"`, `"src/b.ts"`}
+			var subRefs []string
+			var extraOpts string
+			switch i {
+			case 10, 90:
+				// Overlapping leaf references: ref 10 must win over ref 90.
+				cfgFiles = append(cfgFiles, `"../shared/overlap-leaf.ts"`)
+			case 20:
+				// Non-leaf ref 20 redirects overlap-redirect.ts via grandchild
+				// sub-redirect.json (not an immediate ref of root), so immediate
+				// ref 50 (checked before subtrees) must win over sub-redirect.json.
+				cfgFiles = append(cfgFiles, `"../shared/overlap-redirect.ts"`)
+				subRefs = append(subRefs, `{"path":"./sub-redirect.json"}`)
+				files[root+"/"+dir+"/sub-redirect.json"] = `{"compilerOptions":{"noLib":true,"composite":true},"files":["../shared/overlap-redirect.ts"]}`
+			case 50:
+				cfgFiles = append(cfgFiles, `"../shared/overlap-redirect.ts"`)
+			case 30:
+				// disableSourceOfProjectReferenceRedirect keeps ownership at ref 30
+				// even though ref 31 and ref 60 also list no-redirect.ts.
+				cfgFiles = append(cfgFiles, `"../shared/no-redirect.ts"`)
+				subRefs = append(subRefs, `{"path":"../pkg031/tsconfig.app.json"}`)
+				extraOpts = `,"disableSourceOfProjectReferenceRedirect":true`
+			case 31, 60:
+				cfgFiles = append(cfgFiles, `"../shared/no-redirect.ts"`)
+			case 40:
+				// disableReferencedProjectLoad stops traversal into nested-only.json.
+				subRefs = append(subRefs, `{"path":"./nested-only.json"}`)
+				extraOpts = `,"disableReferencedProjectLoad":true`
+				files[root+"/"+dir+"/nested-only.json"] = `{"compilerOptions":{"noLib":true,"composite":true},"files":["../shared/no-ref-load.ts"]}`
+			}
+			body := fmt.Sprintf(`{"compilerOptions":{"noLib":true,"composite":true%s},"files":[%s]`, extraOpts, strings.Join(cfgFiles, ","))
+			if len(subRefs) > 0 {
+				body += fmt.Sprintf(`,"references":[%s]`, strings.Join(subRefs, ","))
+			}
+			body += "}"
+			files[root+"/"+cfgRel] = body
+		}
+		// Nested directory with disableSolutionSearching must not fall back to root solution.
+		files[root+"/isolated/tsconfig.json"] = `{"compilerOptions":{"noLib":true,"disableSolutionSearching":true},"files":["owned.ts"]}`
+		files[root+"/isolated/owned.ts"] = "export const owned = 1;\n"
+		files[root+"/isolated/skipped.ts"] = "export const skipped = 2;\n"
+		files[root+"/pkg005/tsconfig.app.json"] = `{"compilerOptions":{"noLib":true,"composite":true},"files":["src/a.ts","src/b.ts","../isolated/skipped.ts"]}`
+		files[root+"/tsconfig.json"] = fmt.Sprintf(`{"files":[],"references":[%s]}`, strings.Join(refs, ","))
+
+		targets = append(targets,
+			root+"/shared/overlap-leaf.ts",
+			root+"/shared/overlap-redirect.ts",
+			root+"/shared/no-redirect.ts",
+			root+"/shared/no-ref-load.ts",
+			root+"/shared/unowned.ts",
+			root+"/isolated/owned.ts",
+			root+"/isolated/skipped.ts",
+		)
+
+		fsys, parse := inMemoryDiscoveryHost(t, files, true)
+		indexed := hostfs.NewTypeScriptProjectDiscovery(fsys, parse)
+
+		// Compare every target against a fresh non-indexed discovery oracle across two passes.
+		for pass := range 2 {
+			for _, target := range targets {
+				got, gotErr := indexed.Find(target, root)
+				want, wantErr := hostfs.NewTypeScriptProjectDiscovery(fsys, parse).Find(target, root)
+				if (gotErr != nil) != (wantErr != nil) {
+					t.Fatalf("pass %d Find(%q): err=%v, want err=%v", pass, target, gotErr, wantErr)
+				}
+				var gotName, wantName string
+				if got != nil {
+					gotName = got.ConfigName().AsString()
+				}
+				if want != nil {
+					wantName = want.ConfigName().AsString()
+				}
+				if gotName != wantName {
+					t.Fatalf("pass %d Find(%q) = %q, want %q", pass, target, gotName, wantName)
+				}
+			}
+		}
+
+		// Explicitly assert the key precedence and flag outcomes.
+		assertSelectedConfig(t, indexed, root+"/shared/overlap-leaf.ts", root, root+"/pkg010/tsconfig.app.json")
+		assertSelectedConfig(t, indexed, root+"/shared/overlap-redirect.ts", root, root+"/pkg050/tsconfig.app.json")
+		assertSelectedConfig(t, indexed, root+"/shared/no-redirect.ts", root, root+"/pkg030/tsconfig.app.json")
+		assertSelectedConfig(t, indexed, root+"/shared/no-ref-load.ts", root, "")
+		assertSelectedConfig(t, indexed, root+"/shared/unowned.ts", root, "")
+		assertSelectedConfig(t, indexed, root+"/isolated/owned.ts", root, root+"/isolated/tsconfig.json")
+		assertSelectedConfig(t, indexed, root+"/isolated/skipped.ts", root, "")
+	})
+
+	t.Run("wide-solution-cyclic-and-diamond-references", func(t *testing.T) {
+		const root = "/workspace"
+		const numRefs = 104
+		files := map[string]string{
+			root + "/shared/cycle-ac.ts":     "export const ac = 1;\n",
+			root + "/shared/seen-overlap.ts": "export const so = 2;\n",
+			root + "/shared/self.ts":         "export const s = 3;\n",
+			root + "/shared/unowned.ts":      "export const u = 4;\n",
+		}
+		refs := make([]string, 0, numRefs)
+		targets := make([]string, 0, numRefs+8)
+		for i := range numRefs {
+			dir := fmt.Sprintf("p%03d", i)
+			cfgRel := dir + "/tsconfig.app.json"
+			refs = append(refs, fmt.Sprintf(`{"path":"./%s"}`, cfgRel))
+			f := dir + "/index.ts"
+			files[root+"/"+f] = "export const v = 1;\n"
+			targets = append(targets, root+"/"+f)
+
+			cfgFiles := []string{`"index.ts"`}
+			var subRefs []string
+			switch i {
+			case 0:
+				// 3-node cycle: p000 -> p001 -> p002 -> p000
+				cfgFiles = append(cfgFiles, `"../shared/cycle-ac.ts"`)
+				subRefs = append(subRefs, `{"path":"../p001/tsconfig.app.json"}`)
+			case 1:
+				subRefs = append(subRefs, `{"path":"../p002/tsconfig.app.json"}`)
+			case 2:
+				cfgFiles = append(cfgFiles, `"../shared/cycle-ac.ts"`)
+				subRefs = append(subRefs, `{"path":"../p000/tsconfig.app.json"}`)
+			case 10:
+				// Self-reference + back-reference to root solution
+				cfgFiles = append(cfgFiles, `"../shared/self.ts"`)
+				subRefs = append(subRefs, `{"path":"./tsconfig.app.json"}`, `{"path":"../tsconfig.json"}`)
+			case 20:
+				// Ancestor hub references cycle-entry p000 and fallback leaf p025 via p021.
+				subRefs = append(subRefs, `{"path":"../p021/tsconfig.app.json"}`)
+			case 21:
+				// References p000 (may already be seen!) and p025 (both own seen-overlap.ts).
+				subRefs = append(subRefs,
+					`{"path":"../p000/tsconfig.app.json"}`,
+					`{"path":"../p022/tsconfig.app.json"}`,
+					`{"path":"../p023/tsconfig.app.json"}`,
+					`{"path":"../p024/tsconfig.app.json"}`,
+					`{"path":"../p025/tsconfig.app.json"}`,
+				)
+			case 25:
+				cfgFiles = append(cfgFiles, `"../shared/seen-overlap.ts"`)
+			}
+			body := fmt.Sprintf(`{"compilerOptions":{"noLib":true,"composite":true},"files":[%s]`, strings.Join(cfgFiles, ","))
+			if len(subRefs) > 0 {
+				body += fmt.Sprintf(`,"references":[%s]`, strings.Join(subRefs, ","))
+			}
+			body += "}"
+			files[root+"/"+cfgRel] = body
+		}
+		files[root+"/tsconfig.json"] = fmt.Sprintf(`{"files":[],"references":[%s]}`, strings.Join(refs, ","))
+		targets = append(targets,
+			root+"/shared/cycle-ac.ts",
+			root+"/shared/seen-overlap.ts",
+			root+"/shared/self.ts",
+			root+"/shared/unowned.ts",
+		)
+
+		fsys, parse := inMemoryDiscoveryHost(t, files, true)
+		indexed := hostfs.NewTypeScriptProjectDiscovery(fsys, parse)
+
+		for pass := range 3 {
+			for _, target := range targets {
+				got, gotErr := indexed.Find(target, root)
+				want, wantErr := hostfs.NewTypeScriptProjectDiscovery(fsys, parse).Find(target, root)
+				if (gotErr != nil) != (wantErr != nil) {
+					t.Fatalf("pass %d Find(%q): err=%v, want err=%v", pass, target, gotErr, wantErr)
+				}
+				var gotName, wantName string
+				if got != nil {
+					gotName = got.ConfigName().AsString()
+				}
+				if want != nil {
+					wantName = want.ConfigName().AsString()
+				}
+				if gotName != wantName {
+					t.Fatalf("pass %d Find(%q) = %q, want %q", pass, target, gotName, wantName)
+				}
+			}
+		}
+	})
+
+	t.Run("wide-solution-broken-ref-stays-lazy-and-repeatable", func(t *testing.T) {
+		const root = "/workspace"
+		const numRefs = 100
+		const brokenIdx = 60
+		files := map[string]string{}
+		refs := make([]string, 0, numRefs)
+		for i := range numRefs {
+			dir := fmt.Sprintf("p%03d", i)
+			cfgRel := dir + "/tsconfig.app.json"
+			refs = append(refs, fmt.Sprintf(`{"path":"./%s"}`, cfgRel))
+			files[root+"/"+dir+"/index.ts"] = "export const v = 1;\n"
+			files[root+"/"+cfgRel] = `{"compilerOptions":{"noLib":true,"composite":true},"files":["index.ts"]}`
+		}
+		files[root+"/tsconfig.json"] = fmt.Sprintf(`{"files":[],"references":[%s]}`, strings.Join(refs, ","))
+
+		fsys, baseParse := inMemoryDiscoveryHost(t, files, true)
+		brokenPath := fmt.Sprintf("%s/p%03d/tsconfig.app.json", root, brokenIdx)
+		wantErr := errors.New("broken wide ref")
+		brokenCalls := 0
+		d := hostfs.NewTypeScriptProjectDiscovery(fsys, func(name string) (*tsoptions.ParsedCommandLine, error) {
+			if name == brokenPath {
+				brokenCalls++
+				return nil, wantErr
+			}
+			return baseParse(name)
+		})
+
+		// Queries for refs < brokenIdx populate the indexed prefix without touching brokenIdx.
+		for range 2 {
+			for i := range brokenIdx {
+				file := fmt.Sprintf("%s/p%03d/index.ts", root, i)
+				want := fmt.Sprintf("%s/p%03d/tsconfig.app.json", root, i)
+				assertSelectedConfig(t, d, file, root, want)
+			}
+		}
+		if brokenCalls != 0 {
+			t.Fatalf("broken ref parsed eagerly %d times, want 0", brokenCalls)
+		}
+
+		// Query past brokenIdx propagates error.
+		if _, err := d.Find(fmt.Sprintf("%s/p%03d/index.ts", root, brokenIdx+5), root); !errors.Is(err, wantErr) {
+			t.Fatalf("Find(past broken) err = %v, want %v", err, wantErr)
+		}
+		// Indexed prefix still resolves cleanly without retrying brokenIdx.
+		assertSelectedConfig(t, d, root+"/p059/index.ts", root, root+"/p059/tsconfig.app.json")
+		if brokenCalls != 1 {
+			t.Fatalf("brokenCalls = %d after prefix hit, want 1", brokenCalls)
+		}
+		// Subsequent query past brokenIdx repeats the error cleanly.
+		if _, err := d.Find(fmt.Sprintf("%s/p%03d/index.ts", root, brokenIdx+10), root); !errors.Is(err, wantErr) {
+			t.Fatalf("Find(second past broken) err = %v, want %v", err, wantErr)
+		}
+		if brokenCalls != 2 {
+			t.Fatalf("brokenCalls = %d, want 2", brokenCalls)
+		}
+	})
+
+	t.Run("root-include-all-with-wide-refs-indexes-redirect-visited", func(t *testing.T) {
+		const root = "/workspace"
+		const numRefs = 40
+		const filesPerPkg = 10
+		files := map[string]string{
+			root + "/root-only.ts": "export const r = 1;\n",
+		}
+		refs := make([]string, 0, numRefs)
+		targets := make([]string, 0, numRefs*filesPerPkg+1)
+		for i := range numRefs {
+			dir := fmt.Sprintf("pkg%02d", i)
+			cfgRel := dir + "/tsconfig.app.json"
+			refs = append(refs, fmt.Sprintf(`{"path":"./%s"}`, cfgRel))
+			pkgFiles := make([]string, 0, filesPerPkg)
+			for j := range filesPerPkg {
+				rel := fmt.Sprintf("%s/f%02d.ts", dir, j)
+				files[root+"/"+rel] = "export const v = 1;\n"
+				pkgFiles = append(pkgFiles, fmt.Sprintf(`"f%02d.ts"`, j))
+				targets = append(targets, root+"/"+rel)
+			}
+			files[root+"/"+cfgRel] = fmt.Sprintf(
+				`{"compilerOptions":{"noLib":true,"composite":true},"files":[%s]}`,
+				strings.Join(pkgFiles, ","),
+			)
+		}
+		targets = append(targets, root+"/root-only.ts")
+		files[root+"/tsconfig.json"] = fmt.Sprintf(
+			`{"compilerOptions":{"noLib":true},"include":["**/*.ts"],"references":[%s]}`,
+			strings.Join(refs, ","),
+		)
+
+		fsys, parse := inMemoryDiscoveryHost(t, files, true)
+		d := hostfs.NewTypeScriptProjectDiscovery(fsys, parse)
+		for _, target := range targets {
+			want := root + "/tsconfig.json"
+			if strings.Contains(target, "/pkg") {
+				pkgDir := tspath.GetDirectoryPath(target)
+				want = pkgDir + "/tsconfig.app.json"
+			}
+			assertSelectedConfig(t, d, target, root, want)
+		}
+
+		// Verify redirectSearch built its O(1) visitedFiles index on the root config.
+		configsMap := mustStructField(t, reflect.ValueOf(d), "configs")
+		rootKey := reflect.ValueOf(tspath.CaseSensitive.PathKey(tspath.RootedPathFromAbsolute(root + "/tsconfig.json")))
+		rootEntry := configsMap.MapIndex(rootKey)
+		redirect := mustStructField(t, mustStructField(t, rootEntry, "refs"), "redirect")
+		visitedFiles := mustStructField(t, redirect, "visitedFiles")
+		if visitedFiles.IsNil() || visitedFiles.Len() != numRefs*filesPerPkg {
+			t.Fatalf("root redirect visitedFiles len = %d (nil=%v), want %d", visitedFiles.Len(), visitedFiles.IsNil(), numRefs*filesPerPkg)
+		}
+	})
+
+	t.Run("config-probe-cursor-precedence-and-boundaries", func(t *testing.T) {
+		root := tspath.NormalizePath(t.TempDir())
+		writeDiscoveryFiles(t, root, map[string]string{
+			"tsconfig.json":               `{"compilerOptions":{"noLib":true}}`,
+			"pkg/tsconfig.json":           `{"compilerOptions":{"noLib":true}}`,
+			"pkg/jsconfig.json":           `{"compilerOptions":{"noLib":true}}`,
+			"pkg/src/a.ts":                "export const a = 1;\n",
+			"node_modules/lib/src/dep.ts": "export const dep = 1;\n",
+		})
+		counted := &countingDiscoveryFS{FS: bundled.WrapFS(osvfs.FS())}
+		host := newRecordingHost(counted)
+		d := hostfs.NewTypeScriptProjectDiscovery(counted, host.host().ParseConfig)
+
+		cursor := d.StartConfigProbe(tspath.ResolvePath(root, "pkg/src/a.ts"), root)
+		if got, want := d.NextConfigPath(&cursor), tspath.ResolvePath(root, "pkg/tsconfig.json"); got != want {
+			t.Fatalf("first NextConfigPath = %q, want %q", got, want)
+		}
+		// Shadowed jsconfig and root tsconfig must not have been parsed.
+		if len(host.parsed) != 0 {
+			t.Fatalf("NextConfigPath parsed configs: %v", host.parsed)
+		}
+		if got, want := d.NextConfigPath(&cursor), tspath.ResolvePath(root, "pkg/jsconfig.json"); got != want {
+			t.Fatalf("second NextConfigPath = %q, want %q", got, want)
+		}
+		if got, want := d.NextConfigPath(&cursor), tspath.ResolvePath(root, "tsconfig.json"); got != want {
+			t.Fatalf("third NextConfigPath = %q, want %q", got, want)
+		}
+		if got := d.NextConfigPath(&cursor); got != "" {
+			t.Fatalf("fourth NextConfigPath = %q, want empty", got)
+		}
+
+		// node_modules boundary stops before reaching outer tsconfig.json.
+		nmCursor := d.StartConfigProbe(tspath.ResolvePath(root, "node_modules/lib/src/dep.ts"), root)
+		if got := d.NextConfigPath(&nmCursor); got != "" {
+			t.Fatalf("node_modules NextConfigPath = %q, want empty", got)
+		}
+	})
+
+	t.Run("budget-exhaustion-fallback-parity", func(t *testing.T) {
+		const root = "/workspace"
+
+		t.Run("ref-index-file-budget", func(t *testing.T) {
+			const (
+				numSolutions = 55
+				numLeaves    = 4
+				filesPerLeaf = 2500
+				maxRefFiles  = 524288
+			)
+			files := make(map[string]string, numSolutions+numLeaves+4)
+			for li := range numLeaves {
+				files[fmt.Sprintf("%s/leaf%d/tsconfig.json", root, li)] = `{"compilerOptions":{"noLib":true,"composite":true},"files":[]}`
+			}
+			solRefs := `[{"path":"../leaf0/tsconfig.json"},{"path":"../leaf1/tsconfig.json"},{"path":"../leaf2/tsconfig.json"},{"path":"../leaf3/tsconfig.json"}]`
+			for si := range numSolutions {
+				files[fmt.Sprintf("%s/sol%02d/tsconfig.json", root, si)] = fmt.Sprintf(`{"files":[],"references":%s}`, solRefs)
+			}
+
+			input := make(fstest.MapFS, len(files))
+			for name, contents := range files {
+				input[strings.TrimPrefix(name, "/")] = &fstest.MapFile{Data: []byte(contents)}
+			}
+			fsys := bundled.WrapFS(cachedvfs.From(iovfs.From(input, tspath.CaseSensitive)))
+			baseParse := newRecordingHost(fsys).host().ParseConfig
+
+			configs := make(map[string]*tsoptions.ParsedCommandLine, numSolutions+numLeaves)
+			for li := range numLeaves {
+				cfgPath := fmt.Sprintf("%s/leaf%d/tsconfig.json", root, li)
+				baseCfg, err := baseParse(cfgPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				names := make([]tspath.RootedFilePath, 0, filesPerLeaf)
+				for si := range numSolutions {
+					names = append(names, tspath.RootedFilePathFromAbsolute(fmt.Sprintf("%s/sol%02d/t%d.ts", root, si, li)))
+				}
+				for fi := len(names); fi < filesPerLeaf; fi++ {
+					names = append(names, tspath.RootedFilePathFromAbsolute(fmt.Sprintf("%s/pad/l%d/f%04d.ts", root, li, fi)))
+				}
+				expanded := baseCfg.WithFileNames(names)
+				_ = expanded.FilePaths()
+				configs[cfgPath] = expanded
+			}
+			for si := range numSolutions {
+				cfgPath := fmt.Sprintf("%s/sol%02d/tsconfig.json", root, si)
+				cfg, err := baseParse(cfgPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_ = cfg.ResolvedProjectReferencePaths()
+				configs[cfgPath] = cfg
+			}
+			parse := func(path string) (*tsoptions.ParsedCommandLine, error) {
+				if cfg, ok := configs[path]; ok {
+					return cfg, nil
+				}
+				return nil, fmt.Errorf("unexpected parse %q", path)
+			}
+
+			d := hostfs.NewTypeScriptProjectDiscovery(fsys, parse)
+			leaf3Cfg := root + "/leaf3/tsconfig.json"
+			// Each solXX indexes 10,000 entries across leaf0..leaf3. After 52
+			// solutions (520,000 entries), sol52 indexes leaf0 (522,500) then
+			// exceeds maxDiscoveryRefIndexFiles (524,288) on leaf1 and falls
+			// back to linear scan for leaf1..leaf3.
+			for si := range numSolutions {
+				target := fmt.Sprintf("%s/sol%02d/t3.ts", root, si)
+				assertSelectedConfig(t, d, target, root, leaf3Cfg)
+				assertSelectedConfig(t, d, target, root, leaf3Cfg)
+			}
+
+			gotEntries := int(mustStructField(t, reflect.ValueOf(d), "refIndexEntries").Int())
+			if gotEntries != 522500 || gotEntries > maxRefFiles {
+				t.Fatalf("d.refIndexEntries = %d, want 522500 (<= %d)", gotEntries, maxRefFiles)
+			}
+
+			configsMap := mustStructField(t, reflect.ValueOf(d), "configs")
+			indexedCountFor := func(cfgPath string) int {
+				key := reflect.ValueOf(tspath.CaseSensitive.PathKey(tspath.RootedPathFromAbsolute(cfgPath)))
+				entry := configsMap.MapIndex(key)
+				refIdx := mustStructField(t, mustStructField(t, entry, "refs"), "refIndex")
+				return int(mustStructField(t, refIdx, "indexedCount").Int())
+			}
+			if got := indexedCountFor(root + "/sol51/tsconfig.json"); got != numLeaves {
+				t.Fatalf("sol51 indexedCount = %d, want %d", got, numLeaves)
+			}
+			if got := indexedCountFor(root + "/sol52/tsconfig.json"); got != 1 {
+				t.Fatalf("sol52 partial indexedCount = %d, want 1", got)
+			}
+			if got := indexedCountFor(root + "/sol53/tsconfig.json"); got != 0 {
+				t.Fatalf("sol53 overflowed indexedCount = %d, want 0", got)
+			}
+
+			// Verify exact fallback parity on both partially-indexed (sol52) and
+			// non-indexed-overflow (sol53) solutions across all 4 leaves and misses.
+			for _, si := range []int{52, 53} {
+				for li := range numLeaves {
+					target := fmt.Sprintf("%s/sol%02d/t%d.ts", root, si, li)
+					want := fmt.Sprintf("%s/leaf%d/tsconfig.json", root, li)
+					assertSelectedConfig(t, d, target, root, want)
+					assertSelectedConfig(t, hostfs.NewTypeScriptProjectDiscovery(fsys, parse), target, root, want)
+				}
+				miss := fmt.Sprintf("%s/sol%02d/unowned.ts", root, si)
+				assertSelectedConfig(t, d, miss, root, "")
+				assertSelectedConfig(t, hostfs.NewTypeScriptProjectDiscovery(fsys, parse), miss, root, "")
+			}
+		})
+
+		t.Run("redirect-file-budget", func(t *testing.T) {
+			const (
+				numParents       = 55
+				numEmptyRefs     = 4
+				filesInBigLeaf   = 5000
+				maxRedirectFiles = 262144
+			)
+			files := make(map[string]string, numParents+numEmptyRefs+2)
+			var refEntries []string
+			for ei := range numEmptyRefs {
+				rel := fmt.Sprintf("empty%d/tsconfig.json", ei)
+				files[root+"/"+rel] = `{"compilerOptions":{"noLib":true,"composite":true},"files":[]}`
+				refEntries = append(refEntries, fmt.Sprintf(`{"path":"../%s"}`, rel))
+			}
+			bigLeafCfg := root + "/big/tsconfig.json"
+			files[bigLeafCfg] = `{"compilerOptions":{"noLib":true,"composite":true},"files":[]}`
+			refEntries = append(refEntries, `{"path":"../big/tsconfig.json"}`)
+			refsJSON := strings.Join(refEntries, ",")
+			for pi := range numParents {
+				files[fmt.Sprintf("%s/p%02d/tsconfig.json", root, pi)] = fmt.Sprintf(
+					`{"compilerOptions":{"noLib":true},"files":["own.ts","hit.ts"],"references":[%s]}`,
+					refsJSON,
+				)
+				files[fmt.Sprintf("%s/p%02d/own.ts", root, pi)] = "export const own = 1;\n"
+				files[fmt.Sprintf("%s/p%02d/hit.ts", root, pi)] = "export const hit = 2;\n"
+			}
+
+			input := make(fstest.MapFS, len(files))
+			for name, contents := range files {
+				input[strings.TrimPrefix(name, "/")] = &fstest.MapFile{Data: []byte(contents)}
+			}
+			fsys := bundled.WrapFS(cachedvfs.From(iovfs.From(input, tspath.CaseSensitive)))
+			baseParse := newRecordingHost(fsys).host().ParseConfig
+
+			configs := make(map[string]*tsoptions.ParsedCommandLine, numParents+numEmptyRefs+1)
+			for path := range files {
+				if !strings.HasSuffix(path, ".json") {
+					continue
+				}
+				cfg, err := baseParse(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if path == bigLeafCfg {
+					names := make([]tspath.RootedFilePath, 0, filesInBigLeaf)
+					for pi := range numParents {
+						names = append(names, tspath.RootedFilePathFromAbsolute(fmt.Sprintf("%s/p%02d/hit.ts", root, pi)))
+					}
+					for fi := len(names); fi < filesInBigLeaf; fi++ {
+						names = append(names, tspath.RootedFilePathFromAbsolute(fmt.Sprintf("%s/big/pad%04d.ts", root, fi)))
+					}
+					cfg = cfg.WithFileNames(names)
+				}
+				_ = cfg.ResolvedProjectReferencePaths()
+				_ = cfg.FilePaths()
+				configs[path] = cfg
+			}
+			parse := func(path string) (*tsoptions.ParsedCommandLine, error) {
+				if cfg, ok := configs[path]; ok {
+					return cfg, nil
+				}
+				return nil, fmt.Errorf("unexpected parse %q", path)
+			}
+
+			d := hostfs.NewTypeScriptProjectDiscovery(fsys, parse)
+			// Each pXX visits 5 configs (4 empty + bigLeaf with 5,000 files).
+			// After 1,000 linear checks (5 checks per own.ts query), pXX crosses
+			// visitedChecks >= visitedFilesTotal and attempts to build visitedFiles.
+			// p00..p51 fill 52 * 5,000 = 260,000 entries; p52..p54 exceed
+			// maxDiscoveryRedirectFiles (262,144) and stay on linear scan fallback.
+			for pi := range numParents {
+				own := fmt.Sprintf("%s/p%02d/own.ts", root, pi)
+				wantParent := fmt.Sprintf("%s/p%02d/tsconfig.json", root, pi)
+				for range 1003 {
+					assertSelectedConfig(t, d, own, root, wantParent)
+				}
+			}
+
+			gotRedirectFiles := int(mustStructField(t, reflect.ValueOf(d), "redirectFileEntries").Int())
+			if gotRedirectFiles != 260000 || gotRedirectFiles > maxRedirectFiles {
+				t.Fatalf("d.redirectFileEntries = %d, want 260000 (<= %d)", gotRedirectFiles, maxRedirectFiles)
+			}
+
+			configsMap := mustStructField(t, reflect.ValueOf(d), "configs")
+			visitedFilesFor := func(cfgPath string) reflect.Value {
+				key := reflect.ValueOf(tspath.CaseSensitive.PathKey(tspath.RootedPathFromAbsolute(cfgPath)))
+				entry := configsMap.MapIndex(key)
+				redirect := mustStructField(t, mustStructField(t, entry, "refs"), "redirect")
+				return mustStructField(t, redirect, "visitedFiles")
+			}
+			if vf := visitedFilesFor(root + "/p51/tsconfig.json"); vf.IsNil() || vf.Len() != filesInBigLeaf {
+				t.Fatalf("p51 visitedFiles = (nil=%v, len=%d), want (false, %d)", vf.IsNil(), vf.Len(), filesInBigLeaf)
+			}
+			if vf := visitedFilesFor(root + "/p52/tsconfig.json"); !vf.IsNil() {
+				t.Fatalf("p52 overflowed visitedFiles should be nil, got len=%d", vf.Len())
+			}
+
+			// Verify redirect hits and non-redirect hits still match a fresh oracle.
+			for _, pi := range []int{51, 52, 54} {
+				own := fmt.Sprintf("%s/p%02d/own.ts", root, pi)
+				hit := fmt.Sprintf("%s/p%02d/hit.ts", root, pi)
+				wantParent := fmt.Sprintf("%s/p%02d/tsconfig.json", root, pi)
+				assertSelectedConfig(t, d, own, root, wantParent)
+				assertSelectedConfig(t, d, hit, root, bigLeafCfg)
+				assertSelectedConfig(t, hostfs.NewTypeScriptProjectDiscovery(fsys, parse), own, root, wantParent)
+				assertSelectedConfig(t, hostfs.NewTypeScriptProjectDiscovery(fsys, parse), hit, root, bigLeafCfg)
+			}
+		})
+	})
+}
+
 func mustStructField(tb testing.TB, v reflect.Value, name string) reflect.Value {
 	tb.Helper()
 	if v.Kind() == reflect.Pointer {

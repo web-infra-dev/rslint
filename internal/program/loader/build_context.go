@@ -330,6 +330,115 @@ func (c *buildContext) parseConfig(cwd string, tsconfigPath string) (*tsoptions.
 	return c.parsePlanConfig(cwd, tsconfigPath, nil)
 }
 
+func (c *buildContext) rawLookupFS() vfs.FS {
+	g := c.current.Load()
+	if g.metadata != nil {
+		return g.metadata.FS
+	}
+	return g.fs()
+}
+
+func (c *buildContext) hasMetadataInputs() bool {
+	if view := c.current.Load().metadata; view != nil {
+		return view.inputs != nil
+	}
+	return false
+}
+
+// speculativeParseRecord captures config-dependency and compiler-input
+// observations made during a speculative config parse so an unreached config
+// never pollutes plan.configDeps or programMetadataFS.inputs. Observations are
+// merged only if sequential discovery actually consumes the pre-parsed config.
+type speculativeParseRecord struct {
+	deps           *configDependencies
+	inputsUnstable bool
+	metadataReads  []string
+}
+
+type speculativeConfigFS struct {
+	*configDepTrackingFS
+	metadataFS *programMetadataFS
+	record     *speculativeParseRecord
+}
+
+func (f *speculativeConfigFS) ReadFile(path tspath.RootedFilePath) (string, bool) {
+	key := path.AsString()
+	f.record.deps.record(key)
+	var (
+		text     string
+		ok       bool
+		cached   bool
+		overlaid bool
+	)
+	if f.metadataFS != nil {
+		text, ok, cached, overlaid = f.metadataFS.readMetadata(path)
+		if cached && f.metadataFS.inputs != nil {
+			if !ok || overlaid {
+				f.record.inputsUnstable = true
+			} else {
+				f.record.metadataReads = append(f.record.metadataReads, key)
+			}
+		}
+	} else {
+		text, ok = f.FS.ReadFile(path)
+	}
+	if !ok {
+		f.record.deps.readFailed.Store(true)
+	}
+	return text, ok
+}
+
+func (c *buildContext) parseSpeculativePlanConfig(cwd, tsconfigPath string) (*tsoptions.ParsedCommandLine, *speculativeParseRecord, error) {
+	resolvedConfigPath := tspath.ResolvePath(cwd, tsconfigPath)
+	rootedConfigPath, ok := tspath.TryRootedFilePathFromAbsolute(resolvedConfigPath)
+	g := c.current.Load()
+	record := &speculativeParseRecord{
+		deps: &configDependencies{},
+	}
+	baseFS := g.compilerFS()
+	lookup := baseFS
+	if g.metadata != nil {
+		lookup = g.metadata.FS
+	}
+	fs := &speculativeConfigFS{
+		configDepTrackingFS: &configDepTrackingFS{
+			FS:                 baseFS,
+			lookup:             lookup,
+			configDependencies: record.deps,
+		},
+		metadataFS: g.metadata,
+		record:     record,
+	}
+	if !ok || !fs.FileExists(rootedConfigPath) {
+		return nil, record, fmt.Errorf("couldn't read tsconfig at %v", resolvedConfigPath)
+	}
+	c.registerTSConfig(resolvedConfigPath)
+
+	config, _ := tsoptions.GetParsedCommandLineOfConfigFile(
+		rootedConfigPath,
+		&core.CompilerOptions{},
+		nil,
+		tsoptions.NewDefaultParseConfigHost(fs),
+		c.extendedConfigCacheInterface(),
+	)
+	return config, record, nil
+}
+
+func (c *buildContext) commitSpeculativeParse(record *speculativeParseRecord, deps *configDependencies) {
+	if record == nil {
+		return
+	}
+	deps.merge(record.deps)
+	if view := c.current.Load().metadata; view != nil && view.inputs != nil {
+		if record.inputsUnstable {
+			view.inputs.unstable.Store(true)
+		}
+		for _, key := range record.metadataReads {
+			view.inputs.metadata.Add(key)
+		}
+	}
+}
+
 func (c *buildContext) parsePlanConfig(cwd, tsconfigPath string, deps *configDependencies) (*tsoptions.ParsedCommandLine, error) {
 	resolvedConfigPath := tspath.ResolvePath(cwd, tsconfigPath)
 	rootedConfigPath, ok := tspath.TryRootedFilePathFromAbsolute(resolvedConfigPath)
@@ -577,6 +686,56 @@ func (d *configDepTrackingFS) DirectoryExists(path tspath.RootedDirectoryPath) b
 	return exists
 }
 
+type extendedConfigTrackingFS interface {
+	extendedConfigEntries() *programExtendedConfigGeneration
+}
+
+func (d *configDepTrackingFS) extendedConfigEntries() *programExtendedConfigGeneration {
+	return &d.extended
+}
+
+func (d *configDependencies) merge(other *configDependencies) {
+	if d == nil || other == nil {
+		return
+	}
+	if other.readFailed.Load() {
+		d.readFailed.Store(true)
+	}
+	other.mu.Lock()
+	defer other.mu.Unlock()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for path := range other.missingFiles.Keys() {
+		d.missingFiles.Add(path)
+	}
+	for dir := range other.missingDirs.Keys() {
+		d.missingDirs.Add(dir)
+	}
+	for _, path := range other.paths {
+		if _, exists := d.seen[path]; !exists {
+			if d.seen == nil {
+				d.seen = make(map[string]struct{}, len(other.paths))
+			}
+			d.seen[path] = struct{}{}
+			d.paths = append(d.paths, path)
+		}
+	}
+	if len(other.directories) > 0 {
+		if d.directories == nil {
+			d.directories = make(map[string]string, len(other.directories))
+		}
+		for id, dir := range other.directories {
+			if _, exists := d.directories[id]; !exists {
+				d.directories[id] = dir
+			}
+		}
+	}
+	other.extended.Range(func(key string, entry *tsoptions.ExtendedConfigCacheEntry) bool {
+		d.extended.LoadOrStore(key, entry)
+		return true
+	})
+}
+
 var _ tsoptions.ExtendedConfigCache = (*programExtendedConfigCache)(nil)
 
 func (c *programExtendedConfigCache) GetExtendedConfig(
@@ -589,8 +748,8 @@ func (c *programExtendedConfigCache) GetExtendedConfig(
 	// extends. Share parsed entries only within that plan so a cache hit never
 	// hides dependencies from another plan. The base still shares file bytes.
 	entries := c.metadataFS.extendedConfigGeneration.Load()
-	if tracker, ok := fs.(*configDepTrackingFS); ok {
-		entries = &tracker.extended
+	if tracker, ok := fs.(extendedConfigTrackingFS); ok {
+		entries = tracker.extendedConfigEntries()
 	}
 	key := fileName.AsString()
 	c.metadataFS.registerTSConfig(key)
@@ -802,25 +961,32 @@ func (f *programMetadataFS) DirectoryExists(path tspath.RootedDirectoryPath) boo
 	return exists
 }
 
-func (f *programMetadataFS) ReadFile(fileName tspath.RootedFilePath) (string, bool) {
+func (f *programMetadataFS) readMetadata(fileName tspath.RootedFilePath) (text string, ok bool, cached bool, overlaid bool) {
 	key := fileName.AsString()
 	if !f.shouldCache(key) {
-		return f.FS.ReadFile(fileName)
+		text, ok = f.FS.ReadFile(fileName)
+		return text, ok, false, false
 	}
-
-	overlaid := f.isOverlaid(key)
+	overlaid = f.isOverlaid(key)
 	state := f.baseState
 	if overlaid {
 		state = f.programMetadataState
 	}
-	text, ok := state.read(fileName)
-	if inputs := f.inputs; inputs != nil {
-		// Failed reads can recover. They cannot certify a replay, even
-		// when the filesystem reports the same file names next round.
-		if !ok || overlaid {
-			inputs.unstable.Store(true)
-		} else {
-			inputs.metadata.Add(key)
+	text, ok = state.read(fileName)
+	return text, ok, true, overlaid
+}
+
+func (f *programMetadataFS) ReadFile(fileName tspath.RootedFilePath) (string, bool) {
+	text, ok, cached, overlaid := f.readMetadata(fileName)
+	if cached {
+		if inputs := f.inputs; inputs != nil {
+			// Failed reads can recover. They cannot certify a replay, even
+			// when the filesystem reports the same file names next round.
+			if !ok || overlaid {
+				inputs.unstable.Store(true)
+			} else {
+				inputs.metadata.Add(fileName.AsString())
+			}
 		}
 	}
 	return text, ok
